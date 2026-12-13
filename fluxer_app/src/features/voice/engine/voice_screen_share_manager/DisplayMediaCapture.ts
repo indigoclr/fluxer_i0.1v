@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import {
+	createRegionCroppedTrack,
+	hasStudioProfileBridge,
+	loadStudioRegionCropSettings,
+} from '@app/features/voice/engine/voice_screen_share_manager/RegionCrop';
+import {
 	type CapturedScreenShareTracks,
 	type DisplayScreenShareCaptureContext,
 	stopMediaTrack,
@@ -92,9 +97,23 @@ export async function createDisplayScreenShareTracks(
 				detail: 'display capture completed without the requested native audio track',
 			});
 		}
+		// Region crop (studio settings): applied to the actual capture
+		// before publish. Fail closed: an enabled-but-unapplicable
+		// region throws instead of sharing the full screen.
+		let publishVideoTrack = videoTrack;
+		if (hasStudioProfileBridge()) {
+			const region = await loadStudioRegionCropSettings();
+			if (region?.enabled) {
+				publishVideoTrack = createRegionCroppedTrack(
+					videoTrack,
+					region,
+					options?.resolution?.frameRate ?? videoTrack.getSettings().frameRate,
+				);
+			}
+		}
 		stopUnselectedStreamTracks(stream, [videoTrack, audioTrack]);
 		return {
-			videoTrack,
+			videoTrack: publishVideoTrack,
 			audioTrack,
 			displayCapture: captureContext,
 		};
