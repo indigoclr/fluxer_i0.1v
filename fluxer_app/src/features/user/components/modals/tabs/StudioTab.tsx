@@ -1194,6 +1194,14 @@ export default function StudioTab(): React.ReactElement {
 		[],
 	);
 
+	// Monitor mode while studio settings are open: capture+meters run
+	// outside a call so input/routing changes show on meters (no publish).
+	useEffect(() => {
+		if (!api) return;
+		void api.updateActivity({studioUiVisible: true}).catch(() => undefined);
+		return () => { void api.updateActivity({studioUiVisible: false}).catch(() => undefined); };
+	}, [api]);
+
 	// Peak-hold for engine level meters.
 	useEffect(() => {
 		const levels = engine?.levels;
