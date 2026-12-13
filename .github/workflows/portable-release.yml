@@ -7,14 +7,37 @@
 # provided as repository secrets and applied to the app BEFORE the
 # portable ZIP is produced. Without them the artifacts are unsigned and
 # will trigger SmartScreen / Gatekeeper warnings.
+#
+# Windows-first (2026-12-13): the default matrix is Windows x64/arm64
+# only, matching the current priority and avoiding private-repo Actions
+# minutes on platforms that cannot succeed yet:
+# - macOS stable builds set notarize: true in electron-builder.config.cjs
+#   and need Developer ID + notarization credentials.
+# - Linux packaging refuses to run without FLUXER_ELECTRON_DIST (patched
+#   Electron) or FLUXER_ALLOW_STOCK_ELECTRON=1.
+# To re-add them, restore matrix entries like:
+#   - {os: macos-latest, platform: mac, arch: universal,
+#      unpacked: dist-electron/mac-universal}
+#   - {os: ubuntu-latest, platform: linux, arch: x64,
+#      unpacked: dist-electron/linux-unpacked}  # + stock-electron env
+#   - {os: ubuntu-24.04-arm, platform: linux, arch: arm64,
+#      unpacked: dist-electron/linux-arm64-unpacked}
 name: portable-release
 
 on:
   workflow_dispatch:
     inputs:
       version:
-        description: Build version
+        description: 'Numeric build version, x.y.z only (e.g. 2026.1213.1). No leading v.'
         required: true
+        default: '2026.1213.1'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: portable-release
+  cancel-in-progress: false
 
 jobs:
   build:
@@ -30,21 +53,19 @@ jobs:
             platform: win
             arch: arm64
             unpacked: dist-electron/win-arm64-unpacked
-          - os: macos-latest
-            platform: mac
-            arch: universal
-            unpacked: dist-electron/mac-universal
-          - os: ubuntu-latest
-            platform: linux
-            arch: x64
-            unpacked: dist-electron/linux-unpacked
-          - os: ubuntu-24.04-arm
-            platform: linux
-            arch: arm64
-            unpacked: dist-electron/linux-arm64-unpacked
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
+      # scripts/build.mjs shells out to cargo (fluxer-ci helper and the
+      # native addons) and the renderer build needs the wasm32 target,
+      # so the pinned Rust toolchain must be installed explicitly;
+      # runner images do not guarantee it.
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: '1.100.1'
+          targets: wasm32-unknown-unknown
       - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
         with:

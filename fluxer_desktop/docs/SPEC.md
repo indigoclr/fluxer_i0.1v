@@ -114,9 +114,15 @@ instead of blocking, so work in progress is never lost.
   staged folder + `.portable` marker + `data/` + `PORTABLE.md` →
   ZIP + `.sha256`. Signing must happen before packaging; the script
   never modifies inside the app bundle.
-- `.github/workflows/portable-release.yml`: Windows/macOS/Linux,
-  x64/arm64 (mac universal). Unsigned until Azure Trusted Signing /
-  Apple Developer ID credentials are provided as CI secrets.
+- `.github/workflows/portable-release.yml`: Windows-first matrix
+  (x64/arm64) with the pinned Rust toolchain (1.100.1 + wasm32 target)
+  installed explicitly, since `scripts/build.mjs` shells out to cargo.
+  macOS (needs Developer ID + notarization credentials) and Linux
+  (needs patched Electron via `FLUXER_ELECTRON_DIST`, or
+  `FLUXER_ALLOW_STOCK_ELECTRON=1`) entries are documented in the
+  workflow header for re-adding. Unsigned until Azure Trusted Signing
+  credentials are provided as CI secrets. The version input must be
+  numeric x.y.z.
 
 ## 6. Not yet implemented / unverified
 
@@ -150,6 +156,7 @@ instead of blocking, so work in progress is never lost.
 
 ## 7. Change log
 
+- 2026-12-13: portable-release CI made Windows-first (x64/arm64) with explicit Rust setup; mac/Linux entries parked with their prerequisites documented in the workflow header.
 - 2026-12-13: Windows-first completion (Pro Tools preset, Discord token entry, studio window, unsigned-build note).
 - 2026-12-13: spec created from the implemented patch series above.
   Update this section with every behaviour change, newest first.
