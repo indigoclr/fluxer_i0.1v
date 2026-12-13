@@ -30,8 +30,8 @@ export function readVoiceInputDiagnostics() {
 	);
 	const capture = NoiseSuppressionAvailability.captureSettings;
 	return {
-		echoCancellation:
-			capture?.echoCancellation === undefined ? profile.echoCancellation : Boolean(capture.echoCancellation),
+		// Readback of the actual capture setting; AEC is never requested.
+		echoCancellation: capture?.echoCancellation === undefined ? false : Boolean(capture.echoCancellation),
 		browserNoiseSuppression: capture?.noiseSuppression ?? false,
 		autoGainControl: capture?.autoGainControl ?? profile.autoGainControl,
 		noiseSuppressionBackend: readEffectiveNoiseSuppressionBackend(),
