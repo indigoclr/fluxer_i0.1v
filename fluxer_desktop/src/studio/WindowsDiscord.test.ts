@@ -187,6 +187,14 @@ describe('activity power management', () => {
 		expect(share.discordAdapterActive).toBe(true);
 	});
 
+	it('monitor mode (studio UI visible) captures for meters outside a call', () => {
+		const monitor = powerPlanFor({...IDLE_ACTIVITY, studioUiVisible: true});
+		expect(monitor.dawCaptureActive).toBe(true);
+		expect(monitor.voiceFxActive).toBe(true);
+		expect(monitor.meterFps).toBeGreaterThan(0);
+		expect(monitor.discordAdapterActive).toBe(false);
+	});
+
 	it('activates immediately but deactivates after the grace period', () => {
 		const manager = new PowerManager({graceMs: 10000});
 		expect(manager.update({...IDLE_ACTIVITY, inCall: true}, 0).vst3Active).toBe(true);
