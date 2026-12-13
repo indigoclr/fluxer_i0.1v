@@ -24,7 +24,6 @@ import {
 } from '@app/features/user/utils/UserMessageDescriptors';
 import {
 	VOICE_DIRECT_INPUT_PROFILE_DESCRIPTOR,
-	VOICE_ECHO_CANCELLATION_DESCRIPTOR,
 	VOICE_FOCUSED_VOICE_PROFILE_DESCRIPTOR,
 	VOICE_INPUT_DEVICE_DESCRIPTOR,
 	VOICE_INPUT_VOLUME_DESCRIPTOR,
@@ -116,14 +115,6 @@ const AUTO_SENSITIVITY_DESCRIPTOR = msg({
 	comment: 'Settings search synonym. Used to match this term when the user types it in the settings search bar.',
 });
 
-const ECHO_DESCRIPTOR = msg({
-	message: 'Echo',
-	comment: 'Settings search synonym. Used to match this term when the user types it in the settings search bar.',
-});
-const CANCELLATION_DESCRIPTOR = msg({
-	message: 'Cancellation',
-	comment: 'Settings search synonym. Used to match this term when the user types it in the settings search bar.',
-});
 const INPUT_PROFILE_DESCRIPTOR = msg({
 	message: 'Input profile',
 	comment: 'Settings search synonym. Used to match this term when the user types it in the settings search bar.',
@@ -273,9 +264,6 @@ export const voiceVideoSections = [
 			AUTO_SENSITIVITY_DESCRIPTOR,
 			KEYBIND_DESCRIPTOR,
 			SHORTCUT_DESCRIPTOR,
-			ECHO_DESCRIPTOR,
-			VOICE_ECHO_CANCELLATION_DESCRIPTOR,
-			CANCELLATION_DESCRIPTOR,
 			INPUT_PROFILE_DESCRIPTOR,
 			VOICE_FOCUSED_VOICE_PROFILE_DESCRIPTOR,
 			VOICE_DIRECT_INPUT_PROFILE_DESCRIPTOR,
