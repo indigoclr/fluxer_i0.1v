@@ -413,7 +413,12 @@ class VoiceEngineV2AppConnectionHostAdapter extends Store {
 			onRoomClosed,
 			onHotSwapComplete,
 			onConnectFailed,
-		);
+		).catch((error) => {
+			// Never leave an unhandled rejection / stuck in-flight flag.
+			logger.error('Voice server update handling failed', {error});
+			this.throttle.setInFlightConnect(false);
+			notifyStudioRoomDisconnected();
+		});
 	}
 
 	private async handleVoiceServerUpdateAsync(
@@ -991,6 +996,7 @@ class VoiceEngineV2AppConnectionHostAdapter extends Store {
 	}
 
 	private disconnectRoomForTerminalUnload(room: Room | null, label: string): void {
+		notifyStudioRoomDisconnected();
 		if (!room) return;
 		try {
 			room.removeAllListeners();
@@ -1066,6 +1072,7 @@ class VoiceEngineV2AppConnectionHostAdapter extends Store {
 
 	resetConnectionState(): void {
 		assert.ok(this.connectionSnapshot !== null, 'resetConnectionState pre-condition: snapshot present');
+		notifyStudioRoomDisconnected();
 		this.abortHotSwap();
 		this.update(() => {
 			this.isLocalDisconnecting = false;
@@ -1082,6 +1089,7 @@ class VoiceEngineV2AppConnectionHostAdapter extends Store {
 
 	abortConnection(): void {
 		assert.ok(this.connectionSnapshot !== null, 'abortConnection pre-condition: snapshot present');
+		notifyStudioRoomDisconnected();
 		this.clearVoiceServerTimeout();
 		this.abortHotSwap();
 		this.update(() => {
@@ -1214,6 +1222,7 @@ class VoiceEngineV2AppConnectionHostAdapter extends Store {
 	}
 
 	cleanup(): void {
+		notifyStudioRoomDisconnected();
 		assert.ok(this.connectionSnapshot !== null, 'cleanup pre-condition: snapshot present');
 		assert.ok(this.hotSwapOperationQueue.length <= 4096, 'cleanup pre-condition: queue under cap');
 		const {room} = this.connectionState;
