@@ -3,10 +3,13 @@
 import type {VoiceFxChain} from './Types';
 
 /**
- * Built-in voice processing is intentionally gate-only (2026-12-14):
- * gain, high-pass, EQ, compressor and limiter were removed to keep the
- * portable build light and simple. Anything beyond a noise gate belongs
- * in the user's VST3 chain. No noise suppression is ever applied here.
+ * Built-in processing is intentionally preamp + gate only (2026-12-14):
+ * the preamp is a plain 0-200% input gain at the strip input, and this
+ * gate is the last stage on each input/bus strip (post-fader, just
+ * before the output; master has none). High-pass, EQ, compressor and
+ * limiter were removed to keep the portable build light and simple.
+ * Anything beyond the gate belongs in the user's VST3 chain (inserts,
+ * before the gate). No noise suppression is ever applied here.
  */
 
 export interface GateParams {
