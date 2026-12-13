@@ -27,7 +27,7 @@ import type {LocalParticipant} from 'livekit-client';
  */
 
 export interface StudioPcmFrame {
-	readonly bus: 0 | 1;
+	readonly bus: number;
 	readonly channels: number;
 	readonly sampleRate: number;
 	readonly samples: Float32Array;
@@ -77,9 +77,25 @@ class StudioPcmProcessor extends AudioWorkletProcessor {
 registerProcessor('fluxer-studio-pcm', StudioPcmProcessor);
 `;
 
+export interface StudioTrackAssignment {
+	/** Engine bus id (0 = voice mono, 1 = live stereo, 2+ = extra inputs). */
+	readonly bus: number;
+	readonly name: string;
+	readonly channels: 1 | 2;
+	readonly enabled: boolean;
+}
+
 export interface StudioBridgeSettings extends StudioMixPublishSettings {
 	readonly publishSeparateTracks?: boolean;
+	/**
+	 * Per-input track assignments using Fluxer's multi-track/multi-connection
+	 * publishing: each assigned input is published as its own track.
+	 * Cap 8; assignments beyond the cap are aggregated into the Mix bus.
+	 */
+	readonly trackAssignments?: ReadonlyArray<StudioTrackAssignment>;
 }
+
+export const MAX_STUDIO_TRACKS = 8;
 
 export interface StudioBridgeHandle {
 	stop(): Promise<void>;
@@ -117,23 +133,48 @@ export async function startStudioPcmBridge(
 	if (globalPcm == null) throw new Error('studio PCM bridge unavailable (not desktop)');
 	const context = new AudioContext({sampleRate: 48000});
 	const separate = settings.publishSeparateTracks !== false;
+	const assignments = (settings.trackAssignments ?? []).filter((a) => a.enabled).slice(0, MAX_STUDIO_TRACKS);
+	const extraTracks = new Map<number, {track: MediaStreamTrack; node: AudioWorkletNode}>();
+	for (const assignment of assignments) {
+		if (assignment.bus <= 1) continue;
+		extraTracks.set(assignment.bus, await createBusTrack(context, assignment.channels));
+	}
 	const voice = separate ? await createBusTrack(context, 1) : null;
 	const mix = await createBusTrack(context, 2);
 	const unsubscribe = globalPcm.subscribe((frame) => {
-		if (frame.bus === 0) voice?.node.port.postMessage(frame.samples);
+		const extra = extraTracks.get(frame.bus);
+		if (extra != null) extra.node.port.postMessage(frame.samples);
+		else if (frame.bus === 0) voice?.node.port.postMessage(frame.samples);
 		else mix.node.port.postMessage(frame.samples);
 	});
 	const publications = [];
 	if (voice != null) {
 		publications.push(
 			await participant.publishTrack(voice.track, {
+				name: assignments.find((a) => a.bus === 0)?.name ?? 'Voice',
 				dtx: false,
 				forceStereo: false,
 				audioPreset: {maxBitrate: 128000, priority: 'high'},
 			}),
 		);
 	}
-	publications.push(await participant.publishTrack(mix.track, buildStudioMixPublishOptions(settings)));
+	publications.push(
+		await participant.publishTrack(mix.track, {
+			...buildStudioMixPublishOptions(settings),
+			name: assignments.find((a) => a.bus === 1)?.name ?? 'Mix',
+		}),
+	);
+	for (const assignment of assignments) {
+		const extra = extraTracks.get(assignment.bus);
+		if (extra == null) continue;
+		publications.push(
+			await participant.publishTrack(extra.track, {
+				...buildStudioMixPublishOptions(settings),
+				name: assignment.name,
+				forceStereo: assignment.channels === 2,
+			}),
+		);
+	}
 	return {
 		async stop(): Promise<void> {
 			unsubscribe();
@@ -143,6 +184,7 @@ export async function startStudioPcmBridge(
 			}
 			voice?.track.stop();
 			mix.track.stop();
+			for (const extra of extraTracks.values()) extra.track.stop();
 			await context.close().catch(() => undefined);
 		},
 	};
