@@ -17,7 +17,7 @@
 #![cfg(windows)]
 
 use crate::capture::{CaptureKind, EventSink, Ring};
-use crate::dsp::Resampler;
+use crate::dsp::{DriftController, Resampler};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use windows::core::{Interface, Result as WinResult, GUID, HRESULT, HSTRING, PCWSTR, PROPVARIANT};
@@ -344,6 +344,10 @@ fn capture_once(kind: &CaptureKind, ring: &Arc<Ring>, stop: &Arc<AtomicBool>) ->
         let capture: IAudioCaptureClient = client.GetService()?;
         client.Start()?;
         let mut resampler = Resampler::new(format.sample_rate);
+        // Clock-drift correction: target ~20 ms of ring fill. The
+        // capture clock and the engine tick drift apart; without
+        // this the ring periodically drops or zero-fills (clicks).
+        let mut drift = DriftController::new(960);
         let mut raw: Vec<f32> = Vec::with_capacity(8192);
         let mut resampled: Vec<f32> = Vec::with_capacity(8192);
         let result = (|| -> WinResult<()> {
@@ -366,6 +370,7 @@ fn capture_once(kind: &CaptureKind, ring: &Arc<Ring>, stop: &Arc<AtomicBool>) ->
                             convert(data, frames as usize, &format, &mut raw);
                         }
                         resampled.clear();
+                        resampler.set_drift_ppm(drift.update(ring.fill_frames()));
                         resampler.process(&raw, format.channels, pair_start, &mut resampled);
                         if !resampled.is_empty() {
                             ring.push(&resampled);
