@@ -493,6 +493,9 @@ function StripMeter({
 	}, [levelsDb, peakHold]);
 
 	// Expire a 3 s peak even when the signal (and polling) stops.
+	// Primitive signature dep: levelsDb is a fresh array every poll
+	// render, which would reset this timer forever.
+	const levelsSignature = levelsDb.map((db) => (db == null ? 'x' : db.toFixed(1))).join(',');
 	useEffect(() => {
 		if (peakHold !== '3s') return;
 		const timer = setTimeout(() => {
@@ -508,7 +511,7 @@ function StripMeter({
 			if (changed) setTick((tick) => tick + 1);
 		}, 3100);
 		return () => clearTimeout(timer);
-	}, [levelsDb, peakHold]);
+	}, [levelsSignature, peakHold]);
 
 	const peakText = peaksRef.current
 		.map((peak) => (peak == null ? '—' : formatDb(Math.max(peak, -60))))
@@ -1919,20 +1922,23 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 	const [shareInputs, setShareInputs] = useState<Array<MixerShareInput> | null>(null);
 	const [shareInputsError, setShareInputsError] = useState<string | null>(null);
 	const [shareInputsLoading, setShareInputsLoading] = useState(false);
+	const shareInputsSeqRef = useRef(0);
 	const loadShareInputs = useCallback(async () => {
+		const seq = ++shareInputsSeqRef.current;
 		const api = (
 			window as unknown as {
 				fluxerStudio?: {listShareInputs?: () => Promise<unknown>};
 			}
 		).fluxerStudio;
 		if (api == null || typeof api.listShareInputs !== 'function') {
-			setShareInputs([]);
+			setShareInputs((previous) => previous ?? []);
 			setShareInputsError('入力一覧APIを利用できません（デスクトップ版のみ）。現在の入力は保持されます。');
 			return;
 		}
 		setShareInputsLoading(true);
 		try {
 			const raw = (await api.listShareInputs()) as Record<string, unknown> | null;
+			if (seq !== shareInputsSeqRef.current) return;
 			const lists =
 				raw != null && typeof raw === 'object'
 					? [
@@ -1946,12 +1952,13 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 				raw != null && typeof raw.error === 'string' && raw.error !== '' ? raw.error : null,
 			);
 		} catch (loadError) {
-			setShareInputs([]);
+			if (seq !== shareInputsSeqRef.current) return;
+			setShareInputs((previous) => previous ?? []);
 			setShareInputsError(
 				`入力一覧を取得できませんでした: ${loadError instanceof Error ? loadError.message : String(loadError)}（現在の入力は保持されます）`,
 			);
 		} finally {
-			setShareInputsLoading(false);
+			if (seq === shareInputsSeqRef.current) setShareInputsLoading(false);
 		}
 	}, []);
 	useEffect(() => {
@@ -1979,7 +1986,6 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 	};
 
 	const levels = props.levels;
-	const liveMax = levels == null ? null : Math.max(levels.liveLeftDb, levels.liveRightDb);
 	const anySolo = profile.strips.some((strip) => strip.solo) || profile.buses.some((bus) => bus.solo);
 	const nameOf = (id: string) =>
 		profile.sources.find((source) => source.id === id)?.name ??
@@ -2151,7 +2157,7 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 						if (target) Object.assign(target, patch);
 					}, immediate);
 				const sourceLevel = levels?.sources?.find((entry) => entry.sourceId === strip.sourceId);
-				const stripLevelDb = sourceLevel != null ? Math.max(sourceLevel.leftDb, sourceLevel.rightDb) : isVoice ? (levels?.voiceDb ?? null) : liveMax;
+				const stripLevelDb = sourceLevel != null ? Math.max(sourceLevel.leftDb, sourceLevel.rightDb) : isVoice ? (levels?.voiceDb ?? null) : null;
 				const sourceState = props.engineRunning === false ? 'エンジン停止中（UI表示でモニター起動）' : sourceLevel == null ? '入力状態: エンジン未報告' : sourceLevel.state === 'signal' ? '入力: 信号あり' : sourceLevel.state === 'unrouted' ? '入力: 未ルーティング（送信先なし）' : sourceLevel.state === 'no-input' ? '入力: 未選択' : sourceLevel.state === 'muted' ? '入力: ミュート中（メーターは入力タップ）' : '入力: 無音（ASIO排他/未再生の可能性）';
 
 				// I/O input selector: voice = mic capture device, DAW =
@@ -2266,26 +2272,20 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 									if (chosen == null) return;
 									edit((draft) => {
 										const selection = toSelection(chosen);
-										const existing = (draft.dawShare?.inputs ?? [])
-											.map(parseSelection)
-											.filter(
-												(entry): entry is ShareInputSelectionLike => entry != null,
-											);
-										while (existing.length <= index) existing.push(selection);
+										const existing: Array<ShareInputSelectionLike | null> = (draft.dawShare?.inputs ?? []).map(parseSelection);
+									while (existing.length <= index) existing.push(null);
 										existing[index] = selection;
 										const primary = existing[0] ?? selection;
-										const firstProcess = existing.find(
-											(entry) => entry.targetProcessId != null,
-										);
+										const firstProcess = primary.targetProcessId != null ? primary : null;
 										draft.dawShare = {
 											...draft.dawShare,
 											inputKind: primary.inputKind,
 											deviceId: primary.deviceId,
-											inputDeviceIds: existing.map((entry) => entry.id),
+											inputDeviceIds: existing.map((entry) => entry?.id ?? ''),
 											channelPair: draft.dawShare?.channelPair ?? [0, 1],
 											targetProcessId: firstProcess?.targetProcessId ?? null,
 											targetProcessName: firstProcess?.targetProcessName ?? null,
-											inputs: existing,
+											inputs: existing as Array<ShareInputSelectionLike>,
 										};
 										const target = draft.sources.find(
 											(candidate) => candidate.id === strip.sourceId,
@@ -2463,11 +2463,11 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 				const busLevels: Array<number | null> =
 					bus.id === 'voice-bus'
 						? [levels?.voiceDb ?? null]
-						: bus.id === 'monitor-bus' || bus.id === 'record-bus'
-							? [null]
-							: levels == null
+						: bus.id === 'mix-bus' || bus.id === 'live-bus'
+							? levels == null
 								? [null, null]
-								: [levels.liveLeftDb, levels.liveRightDb];
+								: [levels.liveLeftDb, levels.liveRightDb]
+							: [null, null];
 				return (
 					<ChannelStrip
 						key={bus.id}
@@ -2494,7 +2494,7 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 						stateLines={[
 							engineLine,
 							bus.soloSafe === true ? 'Solo Safe 有効' : 'Solo Safe 無効',
-							bus.id === 'monitor-bus' || bus.id === 'record-bus' ? 'メーター: 未計測' : 'メーター: バス計測',
+							bus.id === 'voice-bus' || bus.id === 'mix-bus' || bus.id === 'live-bus' ? 'メーター: バス計測' : 'メーター: 未計測',
 						]}
 						pan={bus.pan}
 						onPanChange={(pan) => patchBus({pan})}
