@@ -253,8 +253,8 @@ fn strip_for(profile: &Value, source_id: &str) -> Strip {
         for strip in strips {
             if strip.get("sourceId").and_then(Value::as_str) == Some(source_id) {
                 return Strip {
-                    gain_db: f32_of(strip.get("gainDb"), 0.0),
-                    pan: f32_of(strip.get("pan"), 0.0),
+                    gain_db: f32_of(strip.get("gainDb"), 0.0).clamp(-60.0, 12.0),
+                    pan: f32_of(strip.get("pan"), 0.0).clamp(-1.0, 1.0),
                     muted: bool_of(strip.get("muted"), false),
                     solo: bool_of(strip.get("solo"), false),
                     preamp_percent: f32_of(strip.get("preampPercent"), 100.0).clamp(0.0, 200.0),
@@ -272,14 +272,14 @@ impl EngineConfig {
         let settings = profile.get("settings");
         let get = |key: &str| settings.and_then(|s| s.get(key));
         config.settings = Settings {
-            latency_compensation_ms: f32_of(get("latencyCompensationMs"), 0.0),
+            latency_compensation_ms: f32_of(get("latencyCompensationMs"), 0.0).clamp(0.0, 1000.0),
             silence_warning_enabled: bool_of(get("silenceWarningEnabled"), true),
-            silence_threshold_db: f32_of(get("silenceThresholdDb"), -70.0),
-            silence_warn_after_ms: get("silenceWarnAfterMs").and_then(Value::as_u64).unwrap_or(3000),
+            silence_threshold_db: f32_of(get("silenceThresholdDb"), -70.0).clamp(-120.0, 0.0),
+            silence_warn_after_ms: get("silenceWarnAfterMs").and_then(Value::as_u64).unwrap_or(3000).min(60_000),
             power_grace_ms: get("powerGraceMs").and_then(Value::as_u64).unwrap_or(10000),
-            meter_fps: get("meterFps").and_then(Value::as_u64).unwrap_or(30) as u32,
-            daw_channel_pair_start: get("dawChannelPairStart").and_then(Value::as_u64).unwrap_or(0) as usize,
-            discord_gain_db: f32_of(get("discordGainDb"), 0.0),
+            meter_fps: get("meterFps").and_then(Value::as_u64).unwrap_or(30).min(60) as u32,
+            daw_channel_pair_start: (get("dawChannelPairStart").and_then(Value::as_u64).unwrap_or(0).min(62)) as usize,
+            discord_gain_db: f32_of(get("discordGainDb"), 0.0).clamp(-60.0, 12.0),
             publish_separate_tracks: bool_of(get("publishSeparateTracks"), true),
             music_preset: bool_of(get("musicPreset"), true),
         };
@@ -316,7 +316,7 @@ impl EngineConfig {
         }
 
         if let Some(blacklist) = profile.get("vst3Blacklist").and_then(Value::as_array) {
-            config.blacklist = blacklist.iter().filter_map(|v| v.as_str().map(str::to_string)).collect();
+            config.blacklist = blacklist.iter().take(1024).filter_map(|v| v.as_str().map(str::to_string)).collect();
         }
 
         config.voice_strip = strip_for(profile, "voice-mic");
@@ -324,7 +324,7 @@ impl EngineConfig {
         if let Some(buses) = profile.get("buses").and_then(Value::as_array) {
             for bus in buses {
                 if bus.get("id").and_then(Value::as_str) == Some("live-bus") {
-                    config.live_bus_gain_db = f32_of(bus.get("gainDb"), 0.0);
+                    config.live_bus_gain_db = f32_of(bus.get("gainDb"), 0.0).clamp(-60.0, 12.0);
                     config.live_bus_muted = bool_of(bus.get("muted"), false);
                     config.live_bus_preamp_percent =
                         f32_of(bus.get("preampPercent"), 100.0).clamp(0.0, 200.0);
@@ -338,30 +338,37 @@ impl EngineConfig {
             config.daw.input_kind = str_of(daw.get("inputKind")).unwrap_or_else(|| "asio-loopback".into());
             config.daw.device_id = str_of(daw.get("deviceId"));
             if let Some(pair) = daw.get("channelPair").and_then(Value::as_array) {
-                let start = pair.first().and_then(Value::as_u64).unwrap_or(0) as usize;
+                let start = pair.first().and_then(Value::as_u64).unwrap_or(0).min(62) as usize;
                 config.daw.channel_pair = [start, start + 1];
             } else {
                 let start = config.settings.daw_channel_pair_start;
                 config.daw.channel_pair = [start, start + 1];
             }
             config.daw.target_process_id =
-                daw.get("targetProcessId").and_then(Value::as_u64).map(|v| v as u32);
+                daw.get("targetProcessId").and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok());
             if let Some(inputs) = daw.get("inputs").and_then(Value::as_array) {
                 config.daw.inputs = inputs
                     .iter()
+                    // Null placeholder slots keep UI positions; skip them.
+                    .filter(|input| str_of(input.get("inputKind")).is_some_and(|k| !k.is_empty()))
                     .map(|input| DawInputConfig {
                         input_kind: str_of(input.get("inputKind")).unwrap_or_default(),
                         device_id: str_of(input.get("deviceId")),
                         target_process_id: input
                             .get("targetProcessId")
                             .and_then(Value::as_u64)
-                            .map(|v| v as u32),
+                            .and_then(|v| u32::try_from(v).ok()),
                     })
                     .collect();
+                config.daw.inputs.truncate(8);
+                let mut seen = std::collections::HashSet::new();
+                config.daw.inputs.retain(|input| {
+                    seen.insert((input.input_kind.clone(), input.device_id.clone(), input.target_process_id))
+                });
             }
         }
         if let Some(routes) = profile.get("routes").and_then(Value::as_array) {
-            config.routes = routes.iter().map(|r| RouteConfig {
+            config.routes = routes.iter().take(256).map(|r| RouteConfig {
                 from_id: str_of(r.get("fromId")).unwrap_or_default(),
                 to_id: str_of(r.get("toId")).unwrap_or_default(),
                 enabled: bool_of(r.get("enabled"), true),
@@ -369,7 +376,7 @@ impl EngineConfig {
                 muted: bool_of(r.get("muted"), false),
             }).collect();
         }
-        config.own_process_id = profile.get("ownProcessId").and_then(Value::as_u64).map(|v| v as u32);
+        config.own_process_id = profile.get("ownProcessId").and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok());
         config
     }
 
@@ -676,5 +683,28 @@ mod tests {
         let vst3 = &config.slots[4];
         assert_eq!(vst3.builtin_kind, None);
         assert_eq!(vst3.builtin_params, None);
+    }
+
+    #[test]
+    fn hostile_profile_values_are_clamped_and_capped() {
+        let inputs: Vec<serde_json::Value> = (0..100)
+            .map(|i| serde_json::json!({"inputKind": "wasapi-loopback", "deviceId": format!("d{i}")}))
+            .collect();
+        let profile = serde_json::json!({
+            "settings": {"latencyCompensationMs": 1e9, "silenceThresholdDb": -9999.0, "meterFps": 100000},
+            "strips": [{"sourceId": "voice-mic", "gainDb": 10000.0, "pan": 99.0}],
+            "buses": [{"id": "live-bus", "gainDb": -10000.0}],
+            "dawShare": {"inputs": inputs},
+            "ownProcessId": 9999999999u64,
+        });
+        let config = EngineConfig::from_profile(&profile);
+        assert_eq!(config.voice_strip.gain_db, 12.0);
+        assert_eq!(config.voice_strip.pan, 1.0);
+        assert_eq!(config.live_bus_gain_db, -60.0);
+        assert_eq!(config.settings.latency_compensation_ms, 1000.0);
+        assert_eq!(config.settings.silence_threshold_db, -120.0);
+        assert_eq!(config.settings.meter_fps, 60);
+        assert!(config.daw.inputs.len() <= 8);
+        assert_eq!(config.own_process_id, None);
     }
 }
