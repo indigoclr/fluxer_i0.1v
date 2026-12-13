@@ -9,12 +9,15 @@ import type {DawShareInputKind, Route, StudioProfile, StudioSource} from './Type
  * virtual mixer and shared as its own stereo source. On Windows the
  * practical capture endpoints are, in preference order:
  *
- * 1. ASIO driver loopback (RME TotalMix, MOTU, Focusrite, UAD Console…)
- *    — hears the DAW even in exclusive ASIO mode.
- * 2. A virtual audio cable (VB-CABLE, Voicemeeter) fed from Pro Tools
- *    via an aux send or a second playback engine.
- * 3. WASAPI loopback of the playback device — shared mode only; it
- *    cannot hear Pro Tools while it runs on exclusive ASIO.
+ * 1. Interface loopback input pair captured via WASAPI (RME TotalMix,
+ *    MOTU, Focusrite, UAD Console…) — hears the DAW even in exclusive
+ *    ASIO mode. This is the supported ASIO-DAW path.
+ * 2. WASAPI process loopback of the DAW process — shared mode only;
+ *    it cannot hear a DAW on exclusive ASIO (blind spot, silence
+ *    warning required).
+ * Virtual audio devices/drivers are NOT used or recommended
+ * (mandatory requirement); if one is already installed it is only
+ * classified so the UI can mark it unsupported.
  *
  * This module classifies the capture endpoints Windows reports, ranks
  * them for Pro Tools use, and applies the "Pro Tools Share" preset to a
@@ -109,7 +112,7 @@ export function classifyWindowsEndpoint(endpoint: WindowsCaptureEndpoint): Class
 	return {
 		...base,
 		kind: 'other',
-		inputKind: 'virtual-device',
+		inputKind: 'hardware-loopback',
 		hearsExclusiveDaw: false,
 		note: 'Unclassified input. Verify it carries the Pro Tools output before sharing.',
 	};
@@ -117,10 +120,10 @@ export function classifyWindowsEndpoint(endpoint: WindowsCaptureEndpoint): Class
 
 const KIND_RANK: Record<WindowsEndpointKind, number> = {
 	'asio-loopback': 0,
-	'virtual-device': 1,
-	'wasapi-loopback': 2,
-	other: 3,
-	microphone: 4,
+	'wasapi-loopback': 1,
+	'virtual-device': 4,
+	other: 2,
+	microphone: 3,
 };
 
 /** Rank endpoints for Pro Tools sharing: exclusive-ASIO capable, stereo first. */
@@ -184,8 +187,8 @@ export function applyProToolsSharePreset(profile: StudioProfile, endpoint: Class
 export const PRO_TOOLS_SETUP_GUIDE_JA: ReadonlyArray<string> = [
 	'Pro Tools の Setup > Playback Engine で使用中のオーディオIF（ASIO）を確認します。',
 	'IFにループバックがある場合: IFのミキサー（TotalMix / Focusrite Control 等）で、Pro Tools の出力ペア（通常 Out 1-2）をループバック入力へ送ります。',
-	'ループバックが無い場合: VB-CABLE 等の仮想ケーブルを入れ、Pro Tools の Master に aux send を作って仮想ケーブルへ送るか、Aux I/O で第二の出力先として指定します。',
-	'この画面の「Pro Tools Share」入力で、そのループバック／仮想ケーブルのステレオペアを選びます。',
+	'ループバックが無い場合: 仮想ケーブル等のドライバは使いません。IFの出力ペアを空き入力ペアへケーブルで戻す（ハードウェア・ループバック）か、ループバック搭載IFの入力ペアを選んでください。',
+	'この画面の「Pro Tools Share」入力で、そのループバック入力のステレオペアを選びます。',
 	'WASAPIループバック（ステレオミキサー）は共有モードのみで、排他ASIO中のPro Toolsは聞こえません。無音の場合はここが原因です。',
 	'DAW Shareは通話マイクとは独立経路です。Voice FX・ノイズ処理・AEC・AGCはかかりません。',
 ];
