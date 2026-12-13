@@ -16,6 +16,7 @@ import {
 import {clearStudioSecret, getStudioSecret, hasStudioSecret, setStudioSecret} from '@electron/main/StudioSecrets';
 import {connectDiscordBot, disconnectDiscordBot} from '@electron/main/DiscordBotAdapter';
 import {openStudioWindow} from '@electron/main/StudioWindow';
+import {IDLE_ACTIVITY, PowerManager, type ActivityState} from '@electron/studio/Activity';
 import {ipcMain} from 'electron';
 
 const logger = createChildLogger('StudioIpc');
@@ -43,9 +44,14 @@ export const STUDIO_IPC_CHANNELS = Object.freeze({
 	openWindow: 'fluxer-studio:open-window',
 	discordConnect: 'fluxer-studio:discord-connect',
 	discordDisconnect: 'fluxer-studio:discord-disconnect',
+	updateActivity: 'fluxer-studio:update-activity',
+	powerPlan: 'fluxer-studio:power-plan',
+	clearBlacklist: 'fluxer-studio:clear-blacklist',
 });
 
 let registered = false;
+const powerManager = new PowerManager();
+let lastActivity: ActivityState = IDLE_ACTIVITY;
 
 export function registerStudioIpcHandlers(): void {
 	if (registered) return;
@@ -137,6 +143,23 @@ export function registerStudioIpcHandlers(): void {
 	ipcMain.handle(STUDIO_IPC_CHANNELS.discordDisconnect, () => {
 		disconnectDiscordBot();
 		return {ok: true};
+	});
+	ipcMain.handle(STUDIO_IPC_CHANNELS.updateActivity, (_event, raw: unknown) => {
+		const a = (raw ?? {}) as Partial<ActivityState>;
+		lastActivity = {
+			inCall: a.inCall === true,
+			liveSharing: a.liveSharing === true,
+			discordSending: a.discordSending === true,
+			studioUiVisible: a.studioUiVisible === true,
+		};
+		return powerManager.update(lastActivity, Date.now());
+	});
+	ipcMain.handle(STUDIO_IPC_CHANNELS.powerPlan, () => powerManager.update(lastActivity, Date.now()));
+	ipcMain.handle(STUDIO_IPC_CHANNELS.clearBlacklist, () => {
+		const current = loadStudioProfile(dataBase()).profile;
+		const profile = {...current, vst3Blacklist: []};
+		saveStudioProfile(dataBase(), profile);
+		return {profile};
 	});
 	ipcMain.handle(STUDIO_IPC_CHANNELS.openWindow, () => {
 		openStudioWindow();
