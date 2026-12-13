@@ -4,9 +4,7 @@ import {APP_PROTOCOL} from '@electron/common/Constants';
 import {isPortableProtocolRegistrationOptedIn, shouldRegisterProtocolClient} from '@electron/common/PortableData';
 import {isPortableMode} from '@electron/common/UserDataPath';
 import {requestAccountSwitcher} from '@electron/main/DesktopTray';
-import {updateFromCommandLine} from '@electron/main/DesktopUpdatePrompt';
 import {type JumpListTaskId, parseJumpListTaskFromArgv} from '@electron/main/JumpList';
-import {isDesktopUpdateRequested} from '@electron/main/LaunchOptions';
 import {getMainWindow, isTrustedOrigin, showWindow} from '@electron/main/Window';
 import {app, ipcMain} from 'electron';
 import log from 'electron-log';
@@ -228,10 +226,7 @@ function isSquirrelOrSyntheticArg(arg: string): boolean {
 }
 
 export function handleSecondInstance(argv: Array<string>): void {
-	if (isDesktopUpdateRequested(argv)) {
-		void updateFromCommandLine();
-		return;
-	}
+	// --fluxer-update is ignored: official updater removed (2026-12-14).
 	const task = parseJumpListTaskFromArgv(argv);
 	if (task) {
 		dispatchJumpListTask(task);
