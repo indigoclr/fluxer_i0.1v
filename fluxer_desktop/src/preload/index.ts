@@ -1026,4 +1026,12 @@ contextBridge.exposeInMainWorld('fluxerStudioPcm', {
 		ipcRenderer.on('fluxer-studio:pcm', listener as never);
 		return () => ipcRenderer.removeListener('fluxer-studio:pcm', listener as never);
 	},
+	getState(): Promise<unknown> {
+		return ipcRenderer.invoke('fluxer-studio:bridge-state');
+	},
+	onState(callback: (state: unknown) => void): () => void {
+		const listener = (_event: unknown, state: unknown) => callback(state);
+		ipcRenderer.on('fluxer-studio:bridge-state-changed', listener as never);
+		return () => ipcRenderer.removeListener('fluxer-studio:bridge-state-changed', listener as never);
+	},
 });
