@@ -143,7 +143,18 @@ SmartScreenの案内を `PORTABLE.md` に明記する。
   放送。レンダラはバッジ＋トースト表示し、クリックで該当
   サーバー／チャンネルを指定してDiscordモードを開く。明示切断は
   自動ログインを抑制する（再ログイン／接続テストで解除）。
-- DAVE E2EE必須。非対応アダプタは拒否する。
+- DAVE E2EE必須（Discord公式: 2026-03-01以降DAVE非対応のボイス接続は
+  拒否される。`@discordjs/voice` 0.19系がDAVE対応）。非対応アダプタは拒否する。
+- 公式Change Log照合（2026-12-14確認、docs.discord.com）:
+  ピン留めは2026-02-23以降専用権限 `PIN_MESSAGES`（`1<<51`）が必要で
+  `MANAGE_MESSAGES` のみでは不可（2025-11-24権限分割）。能力マトリクス・
+  招待プリセット（モデレーション／管理）・事前権限チェックは
+  `PinMessages` に追随済み。`discord.js` は `PinMessages` フラグと新ピン
+  ルートを含む `^14.22.0` 以上を下限とする。2026-11-16以降、Botに
+  `VIEW_CHANNEL` が無いチャンネルは列挙から除外される（チャンネル
+  難読化）ため、「見えないチャンネルは出ない」前提でUI・案内を書く。
+  絵文字／イベントは一覧のみのため `CREATE_GUILD_EXPRESSIONS`／
+  `CREATE_EVENTS` 分割の影響を受けない。
 - Botトークンは平文でソース・ログ・設定に書かない。safeStorageで暗号化して
   ポータブルデータ内に保存する（ホスト鍵に紐付くため、別PCでは再入力が必要）。
 - Bot作成・トークン入力・招待URL生成・接続テストをアプリ内で完結させる。
@@ -330,7 +341,7 @@ SmartScreenの案内を `PORTABLE.md` に明記する。
   `screenShareSceneSource`、`audioShareEnabled/Destination/TrackName`
   （プロファイル `settings`、旧プロファイルは既定値で移行）。
 - 状態ラベル: 設定UI・下部フェーダー・オーディオ共有トグルは実装済み。
-  範囲クロップの実キャプチャ適用とオーディオ共有の実publishは配線未了・実機未検証。
+  範囲クロップ実適用（fail-closed）とオーディオ共有実publish／エンジンactivityは配線済み・実機未検証。maxTracksは設定clamp 1..16・既定8、trackFallback配線済み。bus2+個別入力トラックはエンジンPCM転送未配線。
 
 ### スタジオ設定と設定項目
 
@@ -431,9 +442,13 @@ SmartScreenの案内を `PORTABLE.md` に明記する。
   `heavyEffectsOff`、`detectedCores`、`detectedRamGB`、`detectedGpu`、
   `detectedHwEncoder`、`machineDetected`、`currentTierReason`。
 - 状態ラベル: 純モジュール＋単体テスト＋マシン検出IPC（`machine-info`/`machine-load`）＋
-  圧力サンプリング＋設定UI（スタジオタブ「低スペック・品質ティア」）＋シーン／メーター
-  設定への適用は実装済み。実キャプチャ／エンコード経路への最終適用と `heavyEffectsOff`
-  消費側は**配線未了**。熱（サーマル）は測定手段が無く自動劣化の入力に含めない。
+  設定UI（スタジオタブ「低スペック・品質ティア」）＋シーン／メーター設定への適用に加え、
+  main側の実適用を配線済み（2026-12-14）: エンジンへティア上限適用済みメーターfps＋
+  `effectiveQualityTier` 注入、PCMキュー上限のティア連動、通話／共有中の圧力サンプリング
+  （2秒間隔、自動劣化は即時反映＋`currentTierReason` 保存）、bridge stateへ
+  エンコード／プレビュー／メーター／simulcast／サムネイル／アニメーション上限フック
+  （`lowSpec`、`heavyEffectsOff` 含む）を公開。レンダラ共有側のフック消費と実エンコード
+  適用は**未検証**（共有領域）。熱（サーマル）は測定手段が無く自動劣化の入力に含めない。
   予算・最低環境は**未実測・未検証**（実低スペック機＋30分持続負荷で確認する）。
 
 ---
@@ -454,7 +469,7 @@ SmartScreenの案内を `PORTABLE.md` に明記する。
 
 - スタジオ中核はElectron非依存の純TypeScript（`fluxer_desktop/src/studio/`）とし、
   単体テストで検証する。Electron側はIPCとウィンドウの薄い殻に留める。
-- ネイティブ音声エンジン（VST3ホスト・キャプチャ・ゲート・リサンプル・ミキサーDSP）は
+- ネイティブ音声エンジン（VST3ホスト・キャプチャ・内蔵インサートDSP・リサンプル・ミキサーDSP）は
   別プロセスで動かす（Rustクレート `native/studio-engine/`、2026-12-14実装）。
   Electronとはstdin JSON制御＋stderr JSONイベント＋stdoutバイナリPCMフレーム
   （'FXP1'、bus0=声モノ／bus1=Liveステレオ、48kHz）で通信する。
@@ -477,7 +492,7 @@ SmartScreenの案内を `PORTABLE.md` に明記する。
 
 | 仕様 | 実装 |
 |---|---|
-| ポータブル基盤・事前チェック・temp・プロトコル抑止 | `src/main/PortableData.ts`, `UserDataPath.ts`, `Bootstrap.ts`, `DeepLinks.ts`, `LinuxDesktopEntry.ts` |
+| ポータブル基盤・事前チェック・temp・プロトコル抑止 | `src/common/PortableData.ts`, `src/main/UserDataPath.ts`, `Bootstrap.ts`, `DeepLinks.ts`, `LinuxDesktopEntry.ts` |
 | プロファイル（原子保存・バックアップ・秘密は名前参照） | `src/studio/Types.ts`, `ProfileStore.ts` |
 | ミキサー・ルーティング検証（循環/DAW混入/フィードバック） | `src/studio/Mixer.ts` |
 | 常設プリアンプのみ、内蔵インサート4種EQ/コンプ/リミッター/ゲート（型・既定値・応答曲線、NSなし） | `src/studio/VoiceFx.ts`, `Types.ts`, `native/studio-engine/src/dsp.rs` |
@@ -493,7 +508,7 @@ SmartScreenの案内を `PORTABLE.md` に明記する。
 | 安定化（バックオフ・サーキットブレーカー・ハートビート監視） | `src/studio/Stability.ts` |
 | IPC・スタジオタブ／下部ミキサー（ミキサー／インサート／設定／テストUI） | `src/main/StudioIpc.ts`, `StudioWindow.ts`（入口のみ）, preload、StudioTab／StudioMixerPanel |
 | ポータブル梱包（ZIP・SHA-256・軽量化strip） | `scripts/package-portable.mjs` |
-| ネイティブ音声エンジン（WASAPI・ゲート・VST3・ミキサー・無音警告） | `native/studio-engine/`（Rust、別プロセス） |
+| ネイティブ音声エンジン（WASAPI・内蔵インサート・VST3・ミキサー・無音警告） | `native/studio-engine/`（Rust、別プロセス） |
 | エンジン監督（起動・再起動バックオフ・ブラックリスト・PCM配線） | `src/main/StudioEngine.ts` |
 | Mix publish計画（forceStereo・DTX無効・APM全無効） | `fluxer_app/src/features/voice/utils/AudioPublishOptions.ts` |
 
@@ -530,7 +545,7 @@ SmartScreenの案内を `PORTABLE.md` に明記する。
 - テスト: スタジオ中核・内蔵インサート・ルーティング・Discord能力等の単体テストを
   追加済み（件数は変更毎に変動）。UI／設定はCIビルドと実機で確認する。
 
-### 単体実装済み・配線未了（純モジュール＋テスト止まり）
+### 配線済みだが実機未検証／一部配線未了（項目毎に明記）
 
 - 電源管理・無音警告・レイテンシ補正・リサンプラはネイティブエンジンへ配線済み
   （2026-12-14）。publish計画はMix用オプション生成まで実装し、エンジンPCMを
@@ -547,7 +562,27 @@ SmartScreenの案内を `PORTABLE.md` に明記する。
 - VST3スキャン: 設定UIスキャンはエンジンの使い捨てプロセス
   `studio-engine scan <path>` をプラグイン毎に実行する（15秒タイムアウト、
   クラッシュ/失敗はblacklistCandidateとして返す）。エンジンバイナリ欠落時は
-  フォルダ走査＋moduleinfoへフォールバックする（2026-12-14）。
+  フォルダ走査＋moduleinfoへフォールバックする（2026-12-14）。スキャンキャッシュ
+  （ポータブル内 `studio-vst3-scan-cache.json`、path+size+mtimeキー、バンドルは
+  内側バイナリで判定、WaveShellは全classを一括保持、破損時は再構築）により
+  未変更モジュールは再スキャンせず、並行スキャンは4並列に制限する。
+- VST3プリロード／ドライ通過（2026-12-14）: 新規・変更スロットはプリロード
+  スレッドで読み込み、その間は旧チェーン／ドライ音声を通し、ブロック境界で
+  差し替える。並び替え・内蔵調整では既存VST3インスタンスを再利用する。
+  エディタ要求もプリロード経由でキューする。モノ／補助バス付きプラグインは
+  バスアレンジメント交渉（ステレオ→モノ→既定）＋全バス分のバッファで適応し、
+  エディタは専用スレッドがHWNDとメッセージポンプを所有、`setComponentState`
+  同期と `IComponentHandler`（restartComponent→レイテンシ再読取）に対応。
+  実プラグイン／実Waves／エディタ実機確認は未了。
+- ミキサーグラフ実経路（2026-12-14）: エンジンが全ルートを実音声経路として
+  評価する（pre/postフェーダーセンド、センドパン／followMainPan、バス→バス、
+  バス→宛先、マスターゲイン／ミュート／パン、Solo Safe、バスメーター）。
+  循環は1ブロック遅延＋全段（プリアンプ＋フェーダー＋ルート）合計ゲイン上限
+  -12 dBで抑え、割当は保持する。出力ループバック自己キャプチャ（Fluxer再生音の
+  再取得）は検出して警告＋実効ゲイン制限し、プロセスループバックは対象外。
+  クロックドリフトはリング充填量→リサンプラ比率補正（±2000 ppm）で追従する。
+  Live PCMは単一共有バス（Fluxer Live優先、DiscordはElectron側トリム）で、
+  独立ミックスではない。実機確認は未了。
 - Waves WaveShell対応（2026-12-14）: エンジンスキャンはモジュール内の全classを
   列挙し（`moduleName`／`isWaveShell`付き）、IPCがAudio Module Class毎に
   展開して返すため、WaveShell内のWavesプラグインが個別（名前＋classId）に
@@ -562,9 +597,11 @@ SmartScreenの案内を `PORTABLE.md` に明記する。
 - 入力エンドポイント分類はラベル文字列マッチのヒューリスティックで、IFループバックペアの
   確実な同定は未検証。
 - 低スペック動作（§2.8）: `QualityTier.ts`（ティア定義・`detectInitialTier`・
-  `AutoTierController`・`applyTierToSettings`・`pluginLoadWarning`）と
-  設定項目・単体テスト・マシン検出IPC・圧力サンプリング・設定UI・シーン／メーター
-  設定適用は実装済み。実キャプチャ／エンコードへの最終適用は配線未了。予算・最低環境は未実測・未検証。
+  `AutoTierController`・`applyTierToSettings`・`pluginLoadWarning`・
+  `resolveQualityTier`／`lowSpecHooks`）と設定項目・単体テスト・マシン検出IPC・
+  設定UI・シーン／メーター設定適用に加え、main側実適用（エンジンメーター上限、
+  PCMキュー上限、圧力サンプリング自動劣化、bridge stateフック公開）は配線済み。
+  レンダラ共有側のフック消費・実エンコード適用は未検証。予算・最低環境は未実測・未検証。
 - 梱包時のロケール除去により、対応UI言語は英語・日本語に限定される。
 
 ### 未実装・未検証（正直に明記する）
@@ -677,8 +714,33 @@ SmartScreenの案内を `PORTABLE.md` に明記する。
 | `f137b1d` | スタジオウィンドウ生成の堅牢化（ready待ち・preload解決・エラー表示） |
 | `1ed0410` | 内蔵音声処理をゲートのみに単純化 |
 | `1956740` | コミュニティ探索（Discovery）全面撤廃 |
+| `d5af16f`〜`2f99ca1` | 要件書v0.2同期、ネイティブ音声エンジン実装 |
+| `590c408`／`b9bddd7` | VST3 IIDをSDKヘッダ照合で修正 |
+| `8b395f8`／`878452f` | エンジンPCM→LiveKit別トラック橋渡し、ライフサイクル接続・シーン編集UI・使い捨てスキャン |
+| `2d8f844`〜`ebca1a0` | スタジオタブ単一化・下部ミキサー・一ウィンドウ設計・画面／オーディオ共有 |
+| `6aded4e` | Pro Tools準拠ミキサーUI・入出力プリアンプ |
+| `873f164` | 閉じる＝終了、公式アップデート・canary／development除去 |
+| `883ee26`／`52854e4` | 優先順位訂正、macOS／Linux作成予定・OS別マトリクス |
+| `d39b643` | 低スペック品質ティア・マシン検出 |
+| `195c84b`／`8cf23f7` | DAW出力を入力選択可能に（3グループ）、WaveShell個別列挙 |
+| `e42287f` | 内蔵EQ／コンプ／リミッター／ゲート、直接入力のみ処理、全設定UI統一 |
+| `58d25c6`／`cd2151c` | プロファイル保存fsync・ミキサーモニター／メーター、パネル高さ可変・通話参加でエンジン起動 |
+| `ae42d7b` | 出力を入力に割当可能（循環時のみ警告・-12dB上限） |
+| `a9aef5e`〜`a829810` | Discord Botアクション・能力マトリクス・Discordモード・常時通知・不可視プレゼンス、バグ検閲修正 |
 
 ## 8. 変更履歴
+
+- 2026-12-14: 整合性監査・バグ検閲第二巡（Area C）。Discord公式Change Log
+  照合で、2026-02-23以降ピン留めに専用権限 `PIN_MESSAGES`（`1<<51`）が
+  必要なのに能力マトリクス・招待プリセット・事前チェックが旧
+  `ManageMessages` 前提だった問題を修正（`discord.js` 下限 `^14.22.0`、
+  回帰テスト追加）。ボイス受信が `selfDeaf: true` で無音化していた問題、
+  ログイン失敗時の半開Gatewayセッション漏れ、チャンネル編集の部分適用、
+  `@everyone` ロール操作、招待 `maxAge` 非整数、エラーコード誤判定を修正。
+  2026-11-16チャンネル難読化とDAVE必須化（2026-03-01）を§2.4へ明記。
+  陳腐化文書（`STUDIO_PORTABLE.md` Phase 0状態、`MAINTENANCE.md` の
+  Velopack／gate-only等）と状態ラベル見出し、モジュール表のパスを現行化。
+  実機・実Discord確認は未了。
 
 - 2026-12-14: バグ検閲（stability_verification: 仕様/参照/実装三点照合、重大度順）。
   PCMブリッジのworklet二重登録で声+Mix別トラックが起動不能だった問題、部分起動リーク、
@@ -773,3 +835,5 @@ SmartScreenの案内を `PORTABLE.md` に明記する。
 - モニターモード: スタジオUI/ミキサー表示中は通話外でもキャプチャと
   メーターを動かし送信はしない。無音は理由（無音/ASIO盲点、未ルーティング、
   未選択、ミュート、エンジン停止理由）を表示する。
+
+- 2026-12-14 コンプリート精査: 範囲クロップ実適用、オーディオ共有実publish、maxTracks/trackFallback、センド実経路（グラフ評価）、低スペック実適用、VST3スキャンキャッシュ／プリロード／バス交渉／エディタスレッド、クロックドリフト、フィードバック全段上限、自己キャプチャ循環検出、hotswap E2EE、Discord PIN_MESSAGES権限追随を実装。実機・実Discord・実VST3・予算実測は未検証。
