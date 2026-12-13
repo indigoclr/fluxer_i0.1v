@@ -101,11 +101,17 @@ export interface VoiceFxChain {
 }
 
 export type DawShareInputKind =
+	// Interface loopback input pair captured via WASAPI (the supported
+	// path for an ASIO-output DAW).
 	| 'asio-loopback'
+	// WASAPI process loopback of a target app (children included, own
+	// process tree always excluded). Cannot hear exclusive-ASIO DAWs.
+	| 'wasapi-process-loopback'
 	| 'wasapi-loopback'
 	| 'screen-capture-kit'
 	| 'pipewire-monitor'
 	| 'jack'
+	// Detected only so the UI can mark it unsupported; never recommended or required.
 	| 'virtual-device'
 	| 'hardware-loopback'
 	| 'daw-send-plugin';
@@ -137,6 +143,8 @@ export interface StudioProfile {
 	readonly dawShare: DawShareConfig;
 	readonly discord: DiscordBridgeConfig;
 	readonly sampleRate: number;
+	/** Crashed-plugin blacklist (classIds/paths), persisted across restarts. */
+	readonly vst3Blacklist: ReadonlyArray<string>;
 }
 
 export function defaultStudioProfile(): StudioProfile {
@@ -174,8 +182,9 @@ export function defaultStudioProfile(): StudioProfile {
 		scenes: [{id: 'scene-main', name: 'Main', placements: []}],
 		activeSceneId: 'scene-main',
 		voiceFx: {inputDeviceId: null, processors: [], vst3Slots: [], dryWet: 1, bypassed: false},
-		dawShare: {inputKind: 'virtual-device', deviceId: null, channelPair: [0, 1]},
+		dawShare: {inputKind: 'asio-loopback', deviceId: null, channelPair: [0, 1]},
 		discord: {applicationId: null, guildId: null, voiceChannelId: null, tokenSecretName: 'discord-bot-token', gainDb: 0},
 		sampleRate: 48000,
+		vst3Blacklist: [],
 	};
 }
