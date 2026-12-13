@@ -19,10 +19,6 @@ stable)
 	app_id=app.fluxer.Fluxer
 	product=Fluxer
 	;;
-canary)
-	app_id=app.fluxer.FluxerCanary
-	product=Fluxer-Canary
-	;;
 *)
 	echo "unsupported channel '${CHANNEL}'" >&2
 	exit 1
