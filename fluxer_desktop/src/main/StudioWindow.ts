@@ -75,6 +75,38 @@ ${guideList(PRO_TOOLS_SETUP_GUIDE_JA)}
 <button id="test-tone">左右テストトーン再生（L→R）</button>
 <p class="note" id="power"></p>
 
+<h2>音声・配信設定</h2>
+<label>デバイス サンプルレート（内部処理は常時48kHzステレオ）
+<select id="set-rate">
+<option value="auto">自動（デバイス追従）</option>
+<option value="44100">44.1kHz</option>
+<option value="48000">48kHz</option>
+<option value="96000">96kHz</option>
+</select></label>
+<label><input type="checkbox" id="set-separate"> 声（モノ）とMix（ステレオ）を別トラックで送信</label>
+<label><input type="checkbox" id="set-music"> 音楽用高音質プリセット（forceStereo・DTX無効）</label>
+<label>レイテンシ補正 ms <input type="number" id="set-latency" min="0" max="1000" step="1"></label>
+<label><input type="checkbox" id="set-silence"> 無音警告（ASIO盲点）を表示</label>
+<label>無音しきい値 dB <input type="number" id="set-silence-db" min="-90" max="-30" step="1"></label>
+<label>無音警告までの時間 ms <input type="number" id="set-silence-ms" min="500" max="30000" step="500"></label>
+<label>電源管理の停止猶予 ms <input type="number" id="set-grace" min="0" max="60000" step="1000"></label>
+<label>メーター fps <input type="number" id="set-meter" min="0" max="60" step="1"></label>
+<label>DAW入力チャンネルペア開始番号 <input type="number" id="set-dawpair" min="0" max="62" step="2"></label>
+<label>Discord送信ゲイン dB <input type="number" id="set-discord-gain" min="-60" max="12" step="0.5"></label>
+
+<h2>Voice FX設定</h2>
+<label><input type="checkbox" id="set-vfx-bypass"> Voice FXをバイパス</label>
+<label>Dry/Wet <input type="range" id="set-vfx-drywet" min="0" max="1" step="0.05"></label>
+
+<h2>シーン・画質設定</h2>
+<label>幅 px <input type="number" id="set-width" min="320" max="3840" step="2"></label>
+<label>高さ px <input type="number" id="set-height" min="240" max="2160" step="2"></label>
+<label>fps <input type="number" id="set-fps" min="1" max="60" step="1"></label>
+<label>映像ビットレート kbps <input type="number" id="set-vbitrate" min="500" max="20000" step="100"></label>
+<label>音声ビットレート kbps <input type="number" id="set-abitrate" min="64" max="510" step="16"></label>
+<button id="save-settings">設定を保存</button>
+<p id="settings-result"></p>
+
 <h2>Discord Bot 連携</h2>
 ${guideList(DISCORD_SETUP_GUIDE_JA)}
 <label for="token">Botトークン（暗号化保存・再表示されません）</label>
@@ -297,8 +329,60 @@ $('test-tone').onclick = async () => {
   }
   await ctx.close();
 };
+function renderSettings() {
+  const st = profile.settings;
+  $('set-rate').value = String(st.deviceSampleRate);
+  $('set-separate').checked = st.publishSeparateTracks;
+  $('set-music').checked = st.musicPreset;
+  $('set-latency').value = st.latencyCompensationMs;
+  $('set-silence').checked = st.silenceWarningEnabled;
+  $('set-silence-db').value = st.silenceThresholdDb;
+  $('set-silence-ms').value = st.silenceWarnAfterMs;
+  $('set-grace').value = st.powerGraceMs;
+  $('set-meter').value = st.meterFps;
+  $('set-dawpair').value = st.dawChannelPairStart;
+  $('set-discord-gain').value = st.discordGainDb;
+  $('set-vfx-bypass').checked = st.voiceFxBypassed;
+  $('set-vfx-drywet').value = st.voiceFxDryWet;
+  $('set-width').value = st.sceneWidth;
+  $('set-height').value = st.sceneHeight;
+  $('set-fps').value = st.sceneFps;
+  $('set-vbitrate').value = st.videoBitrateKbps;
+  $('set-abitrate').value = st.audioBitrateKbps;
+}
+$('save-settings').onclick = async () => {
+  const rate = $('set-rate').value;
+  profile.settings = {
+    deviceSampleRate: rate === 'auto' ? 'auto' : Number(rate),
+    publishSeparateTracks: $('set-separate').checked,
+    musicPreset: $('set-music').checked,
+    latencyCompensationMs: Number($('set-latency').value),
+    silenceWarningEnabled: $('set-silence').checked,
+    silenceThresholdDb: Number($('set-silence-db').value),
+    silenceWarnAfterMs: Number($('set-silence-ms').value),
+    powerGraceMs: Number($('set-grace').value),
+    meterFps: Number($('set-meter').value),
+    dawChannelPairStart: Number($('set-dawpair').value),
+    discordGainDb: Number($('set-discord-gain').value),
+    voiceFxBypassed: $('set-vfx-bypass').checked,
+    voiceFxDryWet: Number($('set-vfx-drywet').value),
+    sceneWidth: Number($('set-width').value),
+    sceneHeight: Number($('set-height').value),
+    sceneFps: Number($('set-fps').value),
+    videoBitrateKbps: Number($('set-vbitrate').value),
+    audioBitrateKbps: Number($('set-abitrate').value),
+  };
+  profile.voiceFx.bypassed = profile.settings.voiceFxBypassed;
+  profile.voiceFx.dryWet = profile.settings.voiceFxDryWet;
+  profile.dawShare.channelPair = [profile.settings.dawChannelPairStart, profile.settings.dawChannelPairStart + 1];
+  profile.discord.gainDb = profile.settings.discordGainDb;
+  const result = await api.saveProfile(profile);
+  profile = result.profile;
+  $('settings-result').textContent = '保存しました。';
+  $('settings-result').className = 'ok';
+};
 const origInit = init;
-init = async () => { await origInit(); renderMixer(); renderChain(); renderScenes(); await renderPower(); };
+init = async () => { await origInit(); renderMixer(); renderChain(); renderScenes(); renderSettings(); await renderPower(); };
 init();
 </script></body></html>`;
 }
