@@ -31,7 +31,7 @@
 	   StudioMixerPanel.tsx instead of scrolling the faders away. */
 	height: min(92vh, 60rem, calc(100vh - 1.5rem));
 	min-height: min(24rem, calc(100vh - 1.5rem));
-	padding: 0.75rem;
+	padding: 1rem 0.75rem 0.75rem;
 	border: 0.0625rem solid var(--mixer-border);
 	border-radius: 1rem;
 	background: var(--mixer-surface);
@@ -385,4 +385,36 @@ summary.sectionTitle {
 	.meterFill {
 		width: 4.5rem;
 	}
+}
+
+/* Top-edge resize handle: drag or focus + arrow keys (height persisted
+   in the shared profile). Sections collapse by height as before. */
+.resizeHandle {
+	position: absolute;
+	top: 0;
+	inset-inline: 0;
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	height: 1rem;
+	cursor: ns-resize;
+	touch-action: none;
+	border-radius: 1rem 1rem 0 0;
+}
+
+.resizeHandle:hover,
+.resizeHandle:focus-visible {
+	background: var(--mixer-hover);
+}
+
+.resizeGrip {
+	width: 3rem;
+	height: 0.25rem;
+	border-radius: 62.4375rem;
+	background: var(--mixer-border);
+}
+
+.resizeHandle:hover .resizeGrip,
+.resizeHandle:focus-visible .resizeGrip {
+	background: var(--mixer-text-muted);
 }
