@@ -121,3 +121,84 @@ export class PowerManager {
 		}
 	}
 }
+
+/**
+ * Who reported an activity change. Each surface owns only its own
+ * flags, so e.g. closing the mixer cannot clear the call flag and
+ * leaving a voice channel cannot clear the manual test toggles.
+ * (Root cause of "engine stays stopped in a voice channel",
+ * 2026-12-14: nothing reported inCall on voice connect at all, and
+ * all surfaces shared one flat flag set.)
+ */
+export type ActivitySource = 'voice' | 'mixer' | 'settings' | 'test' | 'discord' | 'legacy';
+
+export interface ActivityReport extends Partial<ActivityState> {
+	readonly source?: string;
+}
+
+const UI_SOURCES: ReadonlyArray<ActivitySource> = ['mixer', 'settings', 'legacy'];
+
+export class ActivityAggregator {
+	private voiceInCall = false;
+	private manualInCall = false;
+	private liveSharing = false;
+	private discordSending = false;
+	private readonly uiVisibleBySource = new Map<ActivitySource, boolean>();
+
+	public get state(): ActivityState {
+		return {
+			inCall: this.voiceInCall || this.manualInCall,
+			liveSharing: this.liveSharing,
+			discordSending: this.discordSending,
+			studioUiVisible: [...this.uiVisibleBySource.values()].some(Boolean),
+		};
+	}
+
+	/** Human-readable owners of the currently active flags (diagnostics). */
+	public activeSources(): Array<string> {
+		const sources: Array<string> = [];
+		if (this.voiceInCall) sources.push('voice-channel');
+		if (this.manualInCall) sources.push('manual-test');
+		if (this.liveSharing) sources.push('live-sharing');
+		if (this.discordSending) sources.push('discord');
+		for (const [source, visible] of this.uiVisibleBySource) {
+			if (visible) sources.push(`ui:${source}`);
+		}
+		return sources;
+	}
+
+	public update(report: ActivityReport): ActivityState {
+		const source = (report.source ?? 'legacy') as ActivitySource;
+		if (source === 'voice') {
+			// The voice connection owns only the call flag.
+			if (typeof report.inCall === 'boolean') this.voiceInCall = report.inCall;
+			return this.state;
+		}
+		if (source === 'discord') {
+			if (typeof report.discordSending === 'boolean') this.discordSending = report.discordSending;
+			return this.state;
+		}
+		// test / legacy own the manual flags.
+		if (typeof report.inCall === 'boolean') this.manualInCall = report.inCall;
+		if (typeof report.liveSharing === 'boolean') this.liveSharing = report.liveSharing;
+		if (typeof report.discordSending === 'boolean') this.discordSending = report.discordSending;
+		if (typeof report.studioUiVisible === 'boolean') {
+			const uiSource: ActivitySource = UI_SOURCES.includes(source)
+				? source
+				: source === 'test'
+					? 'settings'
+					: 'legacy';
+			this.uiVisibleBySource.set(uiSource, report.studioUiVisible);
+		}
+		return this.state;
+	}
+
+	public reset(): ActivityState {
+		this.voiceInCall = false;
+		this.manualInCall = false;
+		this.liveSharing = false;
+		this.discordSending = false;
+		this.uiVisibleBySource.clear();
+		return this.state;
+	}
+}
