@@ -1,0 +1,337 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+
+/*
+ * Side panel overlay. Colours come from host theme variables (with dark
+ * fallbacks) so the panel follows light/dark themes; state colours are
+ * unified: 有効 = --status-online, 警告 = --status-idle, エラー =
+ * --status-danger (ui_optimization).
+ */
+.panel {
+	--mixer-surface: var(--background-primary, #121214);
+	--mixer-surface-raised: var(--background-secondary, rgba(255, 255, 255, 0.04));
+	--mixer-border: var(--background-modifier-accent, rgba(255, 255, 255, 0.12));
+	--mixer-hover: var(--background-modifier-hover, rgba(255, 255, 255, 0.1));
+	--mixer-text: var(--text-primary, rgba(255, 255, 255, 0.92));
+	--mixer-text-muted: var(--text-secondary, rgba(255, 255, 255, 0.65));
+	--mixer-ok: var(--status-online, #30d158);
+	--mixer-warn: var(--status-idle, #ffb340);
+	--mixer-danger: var(--status-danger, #ff453a);
+
+	position: fixed;
+	top: 0.75rem;
+	inset-inline-end: 0.75rem;
+	z-index: 1000;
+	display: flex;
+	flex-direction: column;
+	box-sizing: border-box;
+	width: min(24rem, calc(100vw - 1.5rem));
+	max-height: calc(100vh - 1.5rem);
+	padding: 0.75rem;
+	border: 0.0625rem solid var(--mixer-border);
+	border-radius: 1rem;
+	background: var(--mixer-surface);
+	box-shadow: 0 1rem 2.5rem rgba(0, 0, 0, 0.45);
+	color: var(--mixer-text);
+	font-size: 0.8125rem;
+}
+
+.panel :focus-visible {
+	outline: 0.125rem solid var(--mixer-ok);
+	outline-offset: 0.125rem;
+}
+
+.header {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 0.5rem;
+	padding-bottom: 0.5rem;
+	border-bottom: 0.0625rem solid var(--mixer-border);
+}
+
+.title {
+	font-size: 0.9375rem;
+	font-weight: 700;
+	white-space: nowrap;
+}
+
+.engineStatus {
+	flex: 1;
+	min-width: 8rem;
+	color: var(--mixer-text-muted);
+	font-size: 0.75rem;
+}
+
+.saveState {
+	color: var(--mixer-ok);
+	font-size: 0.75rem;
+	white-space: nowrap;
+}
+
+.saveStateError {
+	color: var(--mixer-danger);
+}
+
+.iconButton {
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	width: 2rem;
+	height: 2rem;
+	padding: 0;
+	border: none;
+	border-radius: 0.5rem;
+	background: var(--mixer-surface-raised);
+	color: var(--mixer-text);
+	cursor: pointer;
+}
+
+.iconButton:hover {
+	background: var(--mixer-hover);
+}
+
+.icon {
+	width: 1rem;
+	height: 1rem;
+}
+
+.body {
+	overflow-y: auto;
+	padding-top: 0.25rem;
+}
+
+.section {
+	padding: 0.5rem 0;
+	border-bottom: 0.0625rem solid var(--mixer-border);
+}
+
+.section:last-child {
+	border-bottom: none;
+}
+
+.sectionTitle {
+	margin: 0 0 0.5rem;
+	color: var(--mixer-text-muted);
+	font-size: 0.75rem;
+	font-weight: 700;
+	letter-spacing: 0.04em;
+}
+
+summary.sectionTitle {
+	min-height: 2rem;
+	margin-bottom: 0;
+	cursor: pointer;
+}
+
+.strip {
+	padding: 0.5rem;
+	margin-bottom: 0.5rem;
+	border-radius: 0.75rem;
+	background: var(--mixer-surface-raised);
+}
+
+.stripHeader {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	justify-content: space-between;
+	gap: 0.5rem;
+	margin-bottom: 0.375rem;
+}
+
+.stripName {
+	font-weight: 600;
+}
+
+.row {
+	display: flex;
+	align-items: center;
+	flex-wrap: wrap;
+	gap: 0.375rem;
+	margin-top: 0.375rem;
+}
+
+.rowLabel {
+	color: var(--mixer-text-muted);
+	white-space: nowrap;
+}
+
+.gainControl {
+	display: flex;
+	flex: 1;
+	align-items: center;
+	gap: 0.375rem;
+	min-width: 0;
+}
+
+.slider {
+	flex: 1;
+	min-width: 4rem;
+	min-height: 2rem;
+	accent-color: var(--mixer-ok);
+}
+
+.numeric {
+	display: inline-flex;
+	align-items: center;
+	gap: 0.25rem;
+}
+
+.numericInput {
+	width: 4rem;
+	min-height: 2rem;
+	box-sizing: border-box;
+	padding: 0.1875rem 0.375rem;
+	border: 0.0625rem solid var(--mixer-border);
+	border-radius: 0.375rem;
+	background: var(--background-tertiary, rgba(0, 0, 0, 0.4));
+	color: inherit;
+	font: inherit;
+}
+
+.unit,
+.panLabel {
+	color: var(--mixer-text-muted);
+	font-size: 0.75rem;
+	white-space: nowrap;
+}
+
+.toggle {
+	min-height: 2rem;
+	padding: 0.25rem 0.625rem;
+	border: 0.0625rem solid var(--mixer-border);
+	border-radius: 62.4375rem;
+	background: var(--mixer-surface-raised);
+	color: var(--mixer-text-muted);
+	font: inherit;
+	cursor: pointer;
+}
+
+.toggle:hover {
+	background: var(--mixer-hover);
+}
+
+.toggleActive {
+	border-color: var(--mixer-ok);
+	background: color-mix(in srgb, var(--mixer-ok) 18%, transparent);
+	color: var(--mixer-ok);
+}
+
+.select {
+	min-height: 2rem;
+	padding: 0.1875rem 0.375rem;
+	border: 0.0625rem solid var(--mixer-border);
+	border-radius: 0.375rem;
+	background: var(--background-tertiary, rgba(0, 0, 0, 0.4));
+	color: inherit;
+	font: inherit;
+}
+
+.meterWrap {
+	display: inline-flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 0.375rem;
+}
+
+/* dB zones over -60..0 dB: green to -12 dB (80%), yellow to -3 dB (95%), red above. */
+.meterTrack {
+	position: relative;
+	display: block;
+	width: 6rem;
+	height: 0.5rem;
+	overflow: hidden;
+	border-radius: 62.4375rem;
+	background: var(--background-tertiary, rgba(255, 255, 255, 0.12));
+}
+
+.meterClip {
+	display: block;
+	height: 100%;
+	overflow: hidden;
+}
+
+.meterFill {
+	display: block;
+	width: 6rem;
+	height: 100%;
+	background: linear-gradient(
+		to right,
+		var(--mixer-ok) 0%,
+		var(--mixer-ok) 80%,
+		var(--mixer-warn) 80%,
+		var(--mixer-warn) 95%,
+		var(--mixer-danger) 95%,
+		var(--mixer-danger) 100%
+	);
+}
+
+.meterPeak {
+	position: absolute;
+	top: 0;
+	width: 0.125rem;
+	height: 100%;
+	background: var(--mixer-text);
+}
+
+.meterValue {
+	min-width: 5.5rem;
+	color: var(--mixer-text-muted);
+	font-size: 0.75rem;
+	font-variant-numeric: tabular-nums;
+	white-space: nowrap;
+}
+
+.routeLabel {
+	display: inline-flex;
+	flex: 1;
+	align-items: center;
+	gap: 0.375rem;
+	min-width: 0;
+	min-height: 2rem;
+	cursor: pointer;
+}
+
+.warning {
+	margin: 0.5rem 0 0;
+	padding: 0.5rem 0.625rem;
+	border-radius: 0.5rem;
+	background: color-mix(in srgb, var(--mixer-warn) 16%, transparent);
+	color: var(--mixer-warn);
+}
+
+.error {
+	margin: 0.5rem 0 0;
+	padding: 0.5rem 0.625rem;
+	border-radius: 0.5rem;
+	background: color-mix(in srgb, var(--mixer-danger) 16%, transparent);
+	color: var(--mixer-danger);
+}
+
+.note {
+	margin: 0.375rem 0 0;
+	color: var(--mixer-text-muted);
+	font-size: 0.75rem;
+}
+
+.footer {
+	padding-top: 0.5rem;
+	border-top: 0.0625rem solid var(--mixer-border);
+	color: var(--mixer-text-muted);
+	font-size: 0.75rem;
+}
+
+@media (max-width: 480px) {
+	.panel {
+		top: auto;
+		inset-inline: 0.5rem;
+		bottom: 0.5rem;
+		width: auto;
+		max-height: calc(100vh - 1rem);
+	}
+
+	.meterTrack,
+	.meterFill {
+		width: 4.5rem;
+	}
+}
