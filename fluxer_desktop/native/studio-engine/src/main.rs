@@ -31,7 +31,7 @@ mod vst3_windows;
 use capture::{spawn_capture, CaptureHandle, CaptureKind, EventSink, Ring};
 use config::{Activity, EngineConfig};
 use dsp::{
-    apply_preamp, encode_pcm_frame, mix_strip, peak_db, BuiltinKind, BuiltinProcessor, DelayLine,
+    apply_preamp, clamp_output, clipped, encode_pcm_frame, mix_strip, peak_db, peak_db_channel, BuiltinKind, BuiltinProcessor, DelayLine,
     SilenceDetector, BLOCK_FRAMES,
 };
 use std::io::{BufRead, Read, Write};
@@ -381,10 +381,18 @@ fn audio_loop(
         // points are defined in the project docs, not modelled
         // in-engine; no fixed gate sits on this path.
         let mut voice_level_db = -120.0f32;
+        let mut voice_clip = false;
+        let mut live_clip = false;
         let mut source_levels: Vec<serde_json::Value> = Vec::new();
         if activity.voice_capture() {
             let mut block = vec![0.0f32; BLOCK_FRAMES * 2];
             mic_ring.pull(&mut block);
+            // Source meter tap: raw input, before preamp/inserts/fader,
+            // so the strip meter moves when the source sounds even if
+            // muted or unrouted (state says why it is not heard).
+            let src_left = peak_db_channel(&block, 0);
+            let src_right = peak_db_channel(&block, 1);
+            let src_clip = clipped(&block);
             apply_preamp(&mut block, config.voice_strip.preamp_percent);
             for slot in chain.iter_mut() {
                 if slot.bypassed {
@@ -408,16 +416,21 @@ fn audio_loop(
                 }
             }
             let mut mixed = vec![0.0f32; BLOCK_FRAMES * 2];
-            let any_solo = config.voice_strip.solo || config.live_strip.solo;
-            mix_strip(&config.voice_strip, any_solo, &block, &mut mixed);
+            // Solo-in-place is per destination: voice and live are
+            // separate destinations, soloing one never mutes the other.
+            mix_strip(&config.voice_strip, config.voice_strip.solo, &block, &mut mixed);
             apply_preamp(&mut mixed, config.voice_strip.output_preamp_percent);
             apply_preamp(&mut mixed, config.master_output_preamp_percent);
-            match config.route_gain("voice-mic", "fluxer-voice") {
+            let voice_route = config.route_gain("voice-mic", "fluxer-voice");
+            match voice_route {
                 Some(gain_db) => { let g = dsp::db_to_gain(gain_db); for x in mixed.iter_mut() { *x = dsp::sanitize(*x * g); } }
                 None => mixed.fill(0.0),
             }
+            voice_clip = clipped(&mixed);
+            clamp_output(&mut mixed);
+            // Bus meter tap: final voice output after route gain.
             voice_level_db = peak_db(&mixed);
-            source_levels.push(serde_json::json!({"sourceId":"voice-mic","leftDb":voice_level_db,"rightDb":voice_level_db,"state": if voice_level_db > -70.0 {"signal"} else {"silent"}}));
+            source_levels.push(serde_json::json!({"sourceId":"voice-mic","leftDb":src_left,"rightDb":src_right,"clip":src_clip,"state": if voice_route.is_none() {"unrouted"} else if config.voice_strip.muted {"muted"} else if src_left.max(src_right) > -70.0 {"signal"} else {"silent"}}));
             let mono: Vec<f32> = mixed
                 .chunks_exact(2)
                 .map(|frame| (frame[0] + frame[1]) * 0.5)
@@ -440,10 +453,12 @@ fn audio_loop(
                 for (index, (_, ring)) in captures.daw.iter().enumerate() {
                     ring.pull(&mut part);
                     let source_id = if index == 0 { "daw-share".to_string() } else { format!("daw-share-{}", index + 1) };
-                    let left = peak_db(&part.iter().step_by(2).copied().collect::<Vec<_>>());
-                    let right = peak_db(&part.iter().skip(1).step_by(2).copied().collect::<Vec<_>>());
+                    // Source meter tap: raw capture, before route gain,
+                    // preamp and fader (same tap as the voice source).
+                    let left = peak_db_channel(&part, 0);
+                    let right = peak_db_channel(&part, 1);
                     let route = config.route_gain(&source_id, "live-bus");
-                    source_levels.push(serde_json::json!({"sourceId":source_id,"leftDb":left,"rightDb":right,"state": if route.is_none() {"unrouted"} else if left.max(right) > -70.0 {"signal"} else {"silent"}}));
+                    source_levels.push(serde_json::json!({"sourceId":source_id,"leftDb":left,"rightDb":right,"clip":clipped(&part),"state": if route.is_none() {"unrouted"} else if config.live_strip.muted || config.live_bus_muted {"muted"} else if left.max(right) > -70.0 {"signal"} else {"silent"}}));
                     if let Some(gain_db) = route {
                         let g = dsp::db_to_gain(gain_db);
                         for (dst, src) in block.iter_mut().zip(part.iter()) {
@@ -452,7 +467,7 @@ fn audio_loop(
                     }
                 }
                 if captures.daw.is_empty() {
-                    source_levels.push(serde_json::json!({"sourceId":"daw-share","leftDb":-120.0,"rightDb":-120.0,"state":"no-input"}));
+                    source_levels.push(serde_json::json!({"sourceId":"daw-share","leftDb":-120.0,"rightDb":-120.0,"clip":false,"state":"no-input"}));
                 }
             }
             if config.settings.silence_warning_enabled {
@@ -473,8 +488,7 @@ fn audio_loop(
             }
             apply_preamp(&mut block, config.live_strip.preamp_percent);
             let mut mixed = vec![0.0f32; BLOCK_FRAMES * 2];
-            let any_solo = config.voice_strip.solo || config.live_strip.solo;
-            mix_strip(&config.live_strip, any_solo, &block, &mut mixed);
+            mix_strip(&config.live_strip, config.live_strip.solo, &block, &mut mixed);
             apply_preamp(&mut mixed, config.live_strip.output_preamp_percent);
             apply_preamp(&mut mixed, config.live_bus_preamp_percent);
             if config.live_bus_muted {
@@ -487,14 +501,27 @@ fn audio_loop(
             }
             apply_preamp(&mut mixed, config.live_bus_output_preamp_percent);
             apply_preamp(&mut mixed, config.master_output_preamp_percent);
-            if config.route_gain("live-bus", "fluxer-live").is_none()
-                && config.route_gain("live-bus", "discord-bot").is_none() {
-                mixed.fill(0.0);
+            // Destination route gain reaches the audio path. Voice and
+            // live are separate PCM buses; Fluxer Live and Discord share
+            // the live bus, so when both are routed the Fluxer Live gain
+            // applies to the shared bus and Discord adds its own trim in
+            // Electron (documented limitation, never silent).
+            let dest_gain = config
+                .route_gain("live-bus", "fluxer-live")
+                .or_else(|| config.route_gain("live-bus", "discord-bot"));
+            match dest_gain {
+                Some(gain_db) => {
+                    let g = dsp::db_to_gain(gain_db);
+                    for x in mixed.iter_mut() { *x = dsp::sanitize(*x * g); }
+                }
+                None => mixed.fill(0.0),
             }
             live_delay.process(&mut mixed);
-            live_left_db = peak_db(&mixed.iter().step_by(2).copied().collect::<Vec<_>>());
-            live_right_db =
-                peak_db(&mixed.iter().skip(1).step_by(2).copied().collect::<Vec<_>>());
+            live_clip = clipped(&mixed);
+            clamp_output(&mut mixed);
+            // Bus meter tap: final live output after route gain/delay.
+            live_left_db = peak_db_channel(&mixed, 0);
+            live_right_db = peak_db_channel(&mixed, 1);
             encode_pcm_frame(1, 2, seq.fetch_add(1, Ordering::SeqCst) as u32, &mixed, &mut frame_bytes);
         }
 
@@ -517,6 +544,8 @@ fn audio_loop(
                 "voiceDb": voice_level_db,
                 "liveLeftDb": live_left_db,
                 "liveRightDb": live_right_db,
+                "voiceClip": voice_clip,
+                "liveClip": live_clip,
                 "sources": source_levels,
                 // Gain reduction, upward lift and clip for
                 // built-in slots only (0 / false while idle or
