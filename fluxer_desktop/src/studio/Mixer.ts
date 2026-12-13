@@ -132,6 +132,103 @@ export interface RoutingProblem {
 	readonly kind: RoutingProblemKind;
 	readonly routeId: string | null;
 	readonly message: string;
+	/** Node-id loop path for cycle problems, e.g. ['live-bus','mix-bus','live-bus']. */
+	readonly loopPath?: ReadonlyArray<string>;
+	/** Effective gain cap applied to loop routes (dB); assignment is kept. */
+	readonly gainCapDb?: number;
+}
+
+/**
+ * Exception (2026-12-14): assigning an output to an input is explicitly
+ * allowed. Output-device loopbacks, application outputs and bus outputs
+ * are legitimate input candidates and must never be rejected merely for
+ * being outputs. Only when an assignment actually closes a feedback loop
+ * back into itself do we intervene — and then only by warning, showing
+ * the loop path, capping the effective route gain and offering one-click
+ * mute. The assignment itself is the user's intent and is preserved;
+ * it is never auto-disabled or deleted. Own-app playback capture
+ * exclusion (process loopback) is unaffected by this exception.
+ */
+export const FEEDBACK_LOOP_GAIN_CAP_DB = -12;
+
+export interface FeedbackLoop {
+	readonly routeId: string;
+	/** Full loop: fromId -> toId -> ... -> fromId (node ids). */
+	readonly path: ReadonlyArray<string>;
+	readonly gainCapDb: number;
+}
+
+type RouteLike = Pick<Route, 'id' | 'fromId' | 'toId' | 'enabled' | 'muted' | 'gainDb'>;
+
+/** Shortest enabled/unmuted path from `from` to `to`, or null. */
+function findRoutePath(routes: ReadonlyArray<RouteLike>, from: string, to: string): Array<string> | null {
+	if (from === to) return [from];
+	const edges = new Map<string, Array<string>>();
+	for (const route of routes) {
+		if (!route.enabled || route.muted) continue;
+		const list = edges.get(route.fromId) ?? [];
+		list.push(route.toId);
+		edges.set(route.fromId, list);
+	}
+	const prev = new Map<string, string>();
+	const queue = [from];
+	const visited = new Set([from]);
+	while (queue.length > 0) {
+		const node = queue.shift() as string;
+		for (const next of edges.get(node) ?? []) {
+			if (visited.has(next)) continue;
+			visited.add(next);
+			prev.set(next, node);
+			if (next === to) {
+				const path = [to];
+				let cursor = to;
+				while (cursor !== from) {
+					cursor = prev.get(cursor) as string;
+					path.unshift(cursor);
+				}
+				return path;
+			}
+			queue.push(next);
+		}
+	}
+	return null;
+}
+
+/**
+ * Every enabled, unmuted route that closes a feedback loop, with the
+ * loop path. Output->input assignments that do not loop back are not
+ * reported here and need no warning.
+ */
+export function findFeedbackLoops(routes: ReadonlyArray<RouteLike>): Array<FeedbackLoop> {
+	const loops: Array<FeedbackLoop> = [];
+	for (const route of routes) {
+		if (!route.enabled || route.muted) continue;
+		if (route.fromId === route.toId) {
+			loops.push({routeId: route.id, path: [route.fromId, route.toId], gainCapDb: FEEDBACK_LOOP_GAIN_CAP_DB});
+			continue;
+		}
+		const back = findRoutePath(routes, route.toId, route.fromId);
+		if (back != null) {
+			loops.push({routeId: route.id, path: [route.fromId, ...back], gainCapDb: FEEDBACK_LOOP_GAIN_CAP_DB});
+		}
+	}
+	return loops;
+}
+
+export function routeInFeedbackLoop(routes: ReadonlyArray<RouteLike>, routeId: string): FeedbackLoop | null {
+	return findFeedbackLoops(routes).find((loop) => loop.routeId === routeId) ?? null;
+}
+
+/**
+ * Gain actually applied to a route. Loop routes are capped so a kept
+ * feedback assignment cannot howl at unity; the stored gainDb (user
+ * intent) is left untouched and takes effect again once the loop is
+ * broken or muted.
+ */
+export function effectiveRouteGainDb(routes: ReadonlyArray<RouteLike>, route: RouteLike): number {
+	return routeInFeedbackLoop(routes, route.id) != null
+		? Math.min(route.gainDb, FEEDBACK_LOOP_GAIN_CAP_DB)
+		: route.gainDb;
 }
 
 const DESTINATION_IDS: ReadonlySet<string> = new Set<StudioDestinationId>([
@@ -142,10 +239,13 @@ const DESTINATION_IDS: ReadonlySet<string> = new Set<StudioDestinationId>([
 ]);
 
 /**
- * Validates a routing graph: endpoints exist, no cycles, no duplicates,
- * and the two feedback hazards we must never ship silently — DAW Share
- * mixed into the voice mic path, and system audio sent back out where it
- * would be re-captured.
+ * Validates a routing graph: endpoints exist, no duplicates, feedback
+ * loops are warned about (path + gain cap, assignment preserved — see
+ * FEEDBACK_LOOP_GAIN_CAP_DB), and the two hazards we must never ship
+ * silently — DAW Share mixed into the voice mic path, and system audio
+ * sent back out where it would be re-captured. Output->input
+ * assignments (output loopback / app output / bus output as an input)
+ * are legitimate and are not problems by themselves.
  */
 export function validateRouting(profile: StudioProfile): Array<RoutingProblem> {
 	const problems: Array<RoutingProblem> = [];
@@ -190,21 +290,21 @@ export function validateRouting(profile: StudioProfile): Array<RoutingProblem> {
 		return false;
 	};
 
-	// Any node on a directed cycle (incl. self-loops) is feedback and
-	// must be warned about, never applied silently.
-	const cycleNodes = new Set<string>();
-	for (const route of profile.routes) {
-		if (!route.enabled) continue;
-		if (route.fromId === route.toId || reaches(route.toId, route.fromId)) {
-			cycleNodes.add(route.fromId);
-		}
-	}
-	for (const node of cycleNodes) {
-		const bus = profile.buses.find((candidate) => candidate.id === node);
+	// Feedback loops (incl. self-loops): warn with the loop path and cap
+	// the effective gain, but keep the assignment — never auto-disable.
+	const nameOf = (id: string): string =>
+		profile.sources.find((source) => source.id === id)?.name ??
+		profile.buses.find((bus) => bus.id === id)?.name ??
+		id;
+	for (const loop of findFeedbackLoops(profile.routes)) {
 		problems.push({
 			kind: 'cycle',
-			routeId: null,
-			message: bus != null ? `Bus ${bus.name} feeds back into itself` : `Route from ${node} forms a feedback cycle`,
+			routeId: loop.routeId,
+			loopPath: loop.path,
+			gainCapDb: loop.gainCapDb,
+			message:
+				`Feedback loop ${loop.path.map(nameOf).join(' -> ')}: assignment kept, ` +
+				`effective route gain capped at ${loop.gainCapDb} dB; mute the route to silence it`,
 		});
 	}
 	for (const source of profile.sources) {
