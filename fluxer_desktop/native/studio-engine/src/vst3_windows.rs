@@ -457,7 +457,15 @@ fn factory_classes(factory: &Factory) -> Vec<PClassInfo> {
 }
 
 pub fn scan_plugin(path: &str) -> Result<serde_json::Value, String> {
+    // Enumerate ALL classes in the module. A Waves WaveShell contains
+    // many plugins in one file; Electron expands this list into one
+    // selectable entry per contained plugin (name + classId).
     let factory = load_factory(path)?;
+    let module_name = std::path::Path::new(path)
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.to_string());
+    let is_waveshell = module_name.to_lowercase().contains("waveshell");
     let classes: Vec<serde_json::Value> = factory_classes(&factory)
         .iter()
         .map(|info| {
@@ -466,6 +474,8 @@ pub fn scan_plugin(path: &str) -> Result<serde_json::Value, String> {
                 "category": c_string(&info.category),
                 "name": c_string(&info.name),
                 "path": path,
+                "moduleName": module_name,
+                "isWaveShell": is_waveshell,
             })
         })
         .collect();
@@ -473,7 +483,12 @@ pub fn scan_plugin(path: &str) -> Result<serde_json::Value, String> {
         release(factory.factory);
         let _ = FreeLibrary(factory.module);
     }
-    Ok(serde_json::json!({"path": path, "classes": classes}))
+    Ok(serde_json::json!({
+        "path": path,
+        "moduleName": module_name,
+        "isWaveShell": is_waveshell,
+        "classes": classes,
+    }))
 }
 
 pub struct WindowsPlugin {
@@ -507,17 +522,24 @@ pub fn load_plugin(slot: &SlotConfig) -> Result<LoadedPlugin, String> {
         .iter()
         .filter(|info| c_string(&info.category).contains("Audio Module Class"))
         .collect();
-    let chosen = audio_classes
-        .iter()
-        .find(|info| {
-            slot.class_id
-                .as_deref()
-                .map(|id| id.eq_ignore_ascii_case(&tuid_to_hex(&info.cid)))
-                .unwrap_or(false)
-        })
-        .copied()
-        .or_else(|| audio_classes.first().copied())
-        .ok_or_else(|| format!("no Audio Module Class in {}", slot.path))?;
+    // A slot pinned to a classId (one Waves plugin inside a WaveShell)
+    // must instantiate exactly that class. Falling back to the first
+    // class would silently load a different plugin, so a missing
+    // classId is a load failure (slot bypassed, call continues).
+    // Old profiles without a classId keep first-class behaviour.
+    let chosen = match &slot.class_id {
+        Some(class_id) => audio_classes
+            .iter()
+            .find(|info| class_id.eq_ignore_ascii_case(&tuid_to_hex(&info.cid)))
+            .copied()
+            .ok_or_else(|| {
+                format!("classId {class_id} not found in {} (WaveShell contents changed?)", slot.path)
+            })?,
+        None => audio_classes
+            .first()
+            .copied()
+            .ok_or_else(|| format!("no Audio Module Class in {}", slot.path))?,
+    };
     let class_id = tuid_to_hex(&chosen.cid);
     let name = if slot.name.is_empty() { c_string(&chosen.name) } else { slot.name.clone() };
 
