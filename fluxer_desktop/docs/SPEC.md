@@ -252,6 +252,81 @@ SmartScreenの案内を `PORTABLE.md` に明記する。
   ゲート（有効／しきい値／アタック／ホールド／リリース／バイパス／Dry/Wet）、
   シーン幅・高さ・fps、映像／音声ビットレート、個別トラック上限/フォールバック、
   ステレオ確認トーン周波数/レベル/判定しきい値。エコー除去は削除済み常時無効。
+  低スペック（§2.8）: `qualityTier`（自動／高／バランス／低／最低）、
+  `qualityTierLocked`、`heavyEffectsOff`、検出値（`detectedCores`／
+  `detectedRamGB`／`detectedGpu`／`detectedHwEncoder`／`machineDetected`）、
+  `currentTierReason`。
+
+
+### 2.8 低スペック動作（2026-12-14 追加、要件書 §8.5）
+
+低スペック機で動くことは製品要件であり、優先順位は安定性 ＞ ポータブル性 ＞
+機能 ＞ 軽量・低CPU/メモリのまま、資源不足時は映像品質より音声継続を守る。
+以下の環境・予算数値は**目標値であり未実測**。実低スペック機で計測するまで
+最低環境の対応を主張せず、Windowsの結果をmacOS／Linuxへ流用しない。
+
+最低／推奨環境（OS別）:
+
+| 項目 | Windows 最低 | Windows 推奨 | macOS 最低（作成予定・未検証） | macOS 推奨（同） | Linux 最低（作成予定・未検証） | Linux 推奨（同） |
+|---|---|---|---|---|---|---|
+| CPU | 2コア 2.0GHz級（Celeron／Pentium／Athlon、Core i3 第8世代相当） | 6〜8コア（近年のCore i5／Ryzen 5級） | Apple M1、またはIntel Core i5 4コア | Apple M2級以上 | x86_64 2コア 2.0GHz級 | 6〜8コア（Core i5／Ryzen 5級） |
+| RAM | 4GB | 16GB | 8GB | 16GB | 4GB | 16GB |
+| GPU | DirectX 11対応iGPU（UHD Graphics 600級） | Iris Xe／Radeon 780M級以上、または単体GPU | Metal対応iGPU | M2級内蔵GPU以上 | VAAPI対応iGPU（無ければソフトウェアエンコードで最低ティア） | VAAPI対応iGPU／単体GPU |
+| ハードウェアエンコーダ | 不要（無い場合は自動で一段低く制限） | QuickSync／NVENC／AMF | VideoToolbox | VideoToolbox | 不要（VAAPI推奨） | VAAPI |
+| 空き容量 | 展開先に2GB（本体＋`data/`＋temp） | 4GB | 2GB | 4GB | 2GB | 4GB |
+| OS | Windows 10 22H2 64bit／Windows 11 | Windows 11 | macOS 13 Ventura以降 | macOS 14以降 | Ubuntu 22.04 LTS相当（Wayland＋PipeWire） | Ubuntu 24.04 LTS相当 |
+| ネットワーク（上り） | 音声のみ1Mbps、画面共有3Mbps | 25Mbps（高ティア12Mbps＋音声＋余裕） | 同左 | 同左 | 同左 | 同左 |
+
+最低ティアでの予算（目標値・未実測）と計測方法:
+
+| 項目 | 予算（最低環境・最低ティア） | 計測方法 |
+|---|---|---|
+| アイドル時メモリ／CPU | プロセスツリー合計RSS 700MB以下、CPU平均2%以下（全コア比） | 起動後5分放置。Windowsはタスクマネージャー／パフォーマンスモニター、macOSはアクティビティモニタ（メモリフットプリント）、Linuxは`smaps_rollup`でツリー合計を5分平均 |
+| 通話中（音声のみ）メモリ／CPU | RSS 900MB以下、CPU平均25%以下（全コア比） | 2人通話＋ゲート有効で10分平均。プラグインは警告目安（最低ティア4段）以内 |
+| 起動時間 | コールド10秒以下、ウォーム5秒以下（操作可能になるまで） | 内蔵SSDとUSB 3.0メモリの両方で各5回、中央値 |
+| 画面共有エンコード | 最低ティア854×480@15fpsでCPU追加30%以下（ソフトウェアエンコード含む） | 共有開始後5分のCPU平均から通話のみ平均を引く。ハードウェアエンコードは実効を確認 |
+| ディスク書き込み | アイドル時平均1MB/分以下（ログ含む。設定保存時を除く） | OSのプロセスI/Oカウンタで10分計測 |
+| 入力応答 | ミキサーフェーダー操作の反映遅延100ms以下 | 最低環境実機で操作し目視＋メーター応答で確認（自動計測は未整備） |
+
+品質ティア（`src/studio/QualityTier.ts` の `TIER_SETTINGS` が正。
+シーン値は `Scenes.ts` の `LIVE_SHARE_PRESETS` と整合）:
+
+| ティア | シーン | 映像ビットレート | メーター／プレビューfps | アニメ／装飾 | simulcast | サムネイル上限 | PCMキュー上限（20msフレーム） | プラグイン警告目安 |
+|---|---|---|---|---|---|---|---|---|
+| 高 (`high`) | 1920×1080@60 | 12000kbps | 30／30 | 有効 | 3層 | 128MB | 50 | 16段超 |
+| バランス (`balanced`) | 1920×1080@30 | 6000kbps | 20／15 | 有効 | 2層 | 64MB | 40 | 12段超 |
+| 低 (`low`) | 1280×720@30 | 2500kbps | 15／10 | 無効 | 1層 | 32MB | 25 | 8段超 |
+| 最低 (`minimum`) | 854×480@15 | 1200kbps | 10／5 | 無効 | 1層 | 16MB | 15 | 4段超 |
+
+- `detectInitialTier({cores, totalRamGB, gpuName, hwEncoder})`: 数値しきい値で
+  開始ティアを決める（2コア以下／RAM 4GB未満→最低、4コア以下／8GB未満→低、
+  8コア以上＋16GB以上＋ハードウェアエンコーダ＋非弱小GPU→高、その他→バランス。
+  ソフトウェアエンコードのみの中位機と弱小iGPUは低、検出失敗（0）は低）。
+  検出値は設定に表示しユーザーが上書きできる。
+- `applyTierToSettings(settings, tier, {hwEncoder})`: ユーザーのシーン／
+  メーター値をティア上限へ制限する（小さい値は尊重、アスペクト比維持・偶数化）。
+  ソフトウェアエンコードのみの場合は一段低いティアの上限を先回り適用する
+  （最低ティアでは最低の上限そのまま）。`hwEncodeRequired` は高ティアのみ真。
+- 劣化ラダー `DEGRADATION_ORDER`: 装飾アニメーション／効果 → プレビュー／
+  メーター更新 → 共有fps／解像度 → 任意処理。`PROTECTED_FROM_DEGRADATION`
+  （声の音声・ミキサー操作・通話安定性）は最後まで守り、黙って落とさない。
+- `AutoTierController`: CPU 85%以上／メモリ圧迫0.85以上／エンコード過負荷が
+  3サンプル続くと一段下げ、CPU 60%未満かつメモリ圧迫0.7未満が10サンプル
+  続くと一段戻す（開始時／手動ティアが上限）。手動ロック中は変更しない。
+  戻り値 `{tier, reason, changed}` の理由をUIに表示し `currentTierReason` へ保存する。
+- 低スペックプリセット `lowSpecPreset()`: 低ティア＋`heavyEffectsOff`。
+  未使用サブシステム停止は §2.6 の電源管理と組み合わせる。
+- `pluginLoadWarning(slotCount, tier)`: 警告目安超過で警告文を返すのみ。
+  プラグインの禁止・自動無効化はしない（10段以上要件は不変）。
+- 設定項目（プロファイル `settings`、旧プロファイルは既定値マージで移行）:
+  `qualityTier`（`'auto'` 既定／ティア固定）、`qualityTierLocked`、
+  `heavyEffectsOff`、`detectedCores`、`detectedRamGB`、`detectedGpu`、
+  `detectedHwEncoder`、`machineDetected`、`currentTierReason`。
+- 状態ラベル: 純モジュール＋単体テスト＋マシン検出IPC（`machine-info`/`machine-load`）＋
+  圧力サンプリング＋設定UI（スタジオタブ「低スペック・品質ティア」）＋シーン／メーター
+  設定への適用は実装済み。実キャプチャ／エンコード経路への最終適用と `heavyEffectsOff`
+  消費側は**配線未了**。熱（サーマル）は測定手段が無く自動劣化の入力に含めない。
+  予算・最低環境は**未実測・未検証**（実低スペック機＋30分持続負荷で確認する）。
 
 ---
 
@@ -306,6 +381,7 @@ SmartScreenの案内を `PORTABLE.md` に明記する。
 | ステレオ検証（左右テスト信号） | `src/studio/StereoCheck.ts` |
 | Discord（状態機械・DAVE必須・セットアップ・招待URL） | `src/studio/DiscordBridge.ts`, `DiscordSetup.ts`, `src/main/DiscordBotAdapter.ts`, `StudioSecrets.ts` |
 | 電源管理（通話外は全非アクティブ） | `src/studio/Activity.ts` |
+| 低スペック動作（品質ティア・検出・劣化ラダー・自動劣化・上限適用・プラグイン警告） | `src/studio/QualityTier.ts` |
 | 安定化（バックオフ・サーキットブレーカー・ハートビート監視） | `src/studio/Stability.ts` |
 | IPC・設定ウィンドウ（通常起動で表示、ミキサー／VST3／設定／通話テストUI） | `src/main/StudioIpc.ts`, `StudioWindow.ts`, `src/preload/StudioPreload.ts` |
 | ポータブル梱包（ZIP・SHA-256・軽量化strip） | `scripts/package-portable.mjs` |
@@ -364,6 +440,10 @@ SmartScreenの案内を `PORTABLE.md` に明記する。
   フォルダ走査＋moduleinfoへフォールバックする（2026-12-14）。
 - 入力エンドポイント分類はラベル文字列マッチのヒューリスティックで、IFループバックペアの
   確実な同定は未検証。
+- 低スペック動作（§2.8）: `QualityTier.ts`（ティア定義・`detectInitialTier`・
+  `AutoTierController`・`applyTierToSettings`・`pluginLoadWarning`）と
+  設定項目・単体テスト・マシン検出IPC・圧力サンプリング・設定UI・シーン／メーター
+  設定適用は実装済み。実キャプチャ／エンコードへの最終適用は配線未了。予算・最低環境は未実測・未検証。
 - 梱包時のロケール除去により、対応UI言語は英語・日本語に限定される。
 
 ### 未実装・未検証（正直に明記する）
@@ -428,6 +508,11 @@ SmartScreenの案内を `PORTABLE.md` に明記する。
 - [ ] クリーンなWindows環境でポータブルZIPが展開・起動でき、設定＞スタジオが開ける
 - [ ] 範囲取り込み・アプリ音声・オーディオ共有（単独/同時）・下部フェーダーが実機で動作する
 - [ ] ゲートのしきい値／アタック／ホールド／リリースが実音声に反映される
+- [ ] 低スペック（§2.8、単体: 検出／上限適用／自動劣化／ロック／警告テスト済み）:
+  最低環境／制限プロファイルで起動・通話・ステレオ・最低ティア共有ができ、
+  自動劣化＋理由表示＋回復、手動ロック、低スペックプリセット、
+  プラグイン警告（自動無効化なし）が実機で動作する。予算は計測方法どおりに
+  測ってから主張する（現時点は未実測）
 
 ---
 
@@ -484,3 +569,7 @@ SmartScreenの案内を `PORTABLE.md` に明記する。
   機能周りをすべて除去（§2.1・§2.5）。更新は手動ZIP置換、`data/` 保持。
 - 2026-12-14: canary／developmentチャンネルを除去しstable単一化（§2.5）。
   モジュール更新のネットワーク経路自体も削除しローカル起動のみとした。
+- 2026-12-14: 低スペック動作を追加（§2.8、要件書 §8.5）。最低／推奨環境と
+  最低ティア予算＋計測方法を数値定義し、品質ティア4段・劣化ラダー・
+  自動劣化＋手動ロック・低スペックプリセット・設定項目を仕様化。
+  中核モジュール `QualityTier.ts`＋検出／設定UI配線済み、予算は未実測。
