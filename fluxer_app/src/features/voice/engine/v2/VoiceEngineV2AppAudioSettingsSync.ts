@@ -22,7 +22,6 @@ export interface VoiceEngineV2AppAudioSettingsSnapshot {
 	readonly activeInputDeviceLabel: string | null;
 	readonly processingMode: VoiceProcessingMode;
 	readonly browserNoiseSuppression: boolean;
-	readonly autoGainControl: boolean;
 	readonly contentHint: '' | 'speech' | 'music';
 	readonly noiseSuppressionBackend: VoiceNoiseSuppressionBackend;
 	readonly stereoCapture: boolean;
@@ -47,7 +46,6 @@ function assertAudioSettingsSnapshot(snapshot: VoiceEngineV2AppAudioSettingsSnap
 	assert.equal(typeof snapshot.requestedInputDeviceId, 'string', `${name}.requestedInputDeviceId must be a string`);
 	assert.equal(typeof snapshot.effectiveInputDeviceId, 'string', `${name}.effectiveInputDeviceId must be a string`);
 	assert.equal(typeof snapshot.browserNoiseSuppression, 'boolean', `${name}.browserNoiseSuppression must be a boolean`);
-	assert.equal(typeof snapshot.autoGainControl, 'boolean', `${name}.autoGainControl must be a boolean`);
 	assert.equal(typeof snapshot.noiseSuppressionBackend, 'string', `${name}.noiseSuppressionBackend must be a string`);
 	assert.equal(typeof snapshot.stereoCapture, 'boolean', `${name}.stereoCapture must be a boolean`);
 }
@@ -66,7 +64,6 @@ export function createVoiceEngineV2AppAudioSettingsSnapshot(): VoiceEngineV2AppA
 		activeInputDeviceLabel,
 		processingMode: profile.mode,
 		browserNoiseSuppression: profile.browserNoiseSuppression,
-		autoGainControl: profile.autoGainControl,
 		contentHint: profile.contentHint,
 		noiseSuppressionBackend: profile.noiseSuppressionBackend,
 		stereoCapture: profile.stereoCapture,
@@ -101,7 +98,6 @@ export function hasVoiceEngineV2MicrophoneCaptureSettingsChanged(
 	assertAudioSettingsSnapshot(current, 'current');
 	if (previous.effectiveInputDeviceId !== current.effectiveInputDeviceId) return true;
 	if (previous.browserNoiseSuppression !== current.browserNoiseSuppression) return true;
-	if (previous.autoGainControl !== current.autoGainControl) return true;
 	if (previous.contentHint !== current.contentHint) return true;
 	return false;
 }
