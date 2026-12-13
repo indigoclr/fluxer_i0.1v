@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import Config from '@app/features/app/config/Config';
 import {
 	type RuntimeConfigIdentity,
 	type RuntimeConfigSnapshot,
@@ -140,7 +139,7 @@ function endpointHostname(endpoint: string): string | null {
 }
 
 function bootstrapReleaseChannel(): OfficialReleaseChannel {
-	return Config.RELEASE_CHANNEL === 'stable' ? 'stable' : 'canary';
+	return 'stable';
 }
 
 const SAME_ORIGIN_API_META_SELECTOR = 'meta[name="fluxer-api-origin"][content="self"]';
