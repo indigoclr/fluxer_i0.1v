@@ -22,9 +22,6 @@ export SOURCE_DATE_EPOCH
 id -u build >/dev/null 2>&1 || useradd -m build
 
 pkgname=fluxer
-if [[ ${FLUXER_CHANNEL} == canary ]]; then
-	pkgname=fluxer-canary
-fi
 
 for carch in ${FLUXER_CARCH_LIST}; do
 	sed -i "s/^CARCH=.*/CARCH=\"${carch}\"/" /etc/makepkg.conf
