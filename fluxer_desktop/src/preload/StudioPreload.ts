@@ -23,4 +23,6 @@ contextBridge.exposeInMainWorld('fluxerStudio', {
 	openEditor: (slotId: string) => ipcRenderer.invoke('fluxer-studio:open-editor', slotId),
 	applyInputs: (endpoints: unknown) => ipcRenderer.invoke('fluxer-studio:apply-inputs', endpoints),
 	selfTest: () => ipcRenderer.invoke('fluxer-studio:self-test'),
+	machineInfo: () => ipcRenderer.invoke('fluxer-studio:machine-info'),
+	machineLoad: () => ipcRenderer.invoke('fluxer-studio:machine-load'),
 });
