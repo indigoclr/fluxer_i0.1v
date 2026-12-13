@@ -22,6 +22,14 @@ import {
  */
 export const DISCORD_BOT_PERMISSIONS = Number(discordPresetPermissions('basic'));
 
+/**
+ * Fixed invisible presence (offline display, no activity). This is a
+ * product rule, NOT a user setting: there is deliberately no profile
+ * field or UI toggle for it. Gateway events, REST actions and voice
+ * all keep working while invisible.
+ */
+export const DISCORD_FIXED_PRESENCE = {status: 'invisible', activities: []} as const;
+
 export function discordInviteUrl(applicationId: string, preset: DiscordInvitePreset = 'basic'): string {
 	const params = new URLSearchParams({
 		client_id: applicationId.trim(),
