@@ -395,7 +395,7 @@ class VoiceEngineV2AppMediaExecutionAdapter extends Store {
 			return true;
 		}
 		try {
-			const stream = await navigator.mediaDevices.getUserMedia({audio: true});
+			const stream = await navigator.mediaDevices.getUserMedia({audio: {echoCancellation: false}});
 			stream.getTracks().forEach((track) => track.stop());
 			MediaPermission.updateMicrophonePermissionGranted();
 			this.transitionMediaState({type: 'permission.warmup.granted'});
@@ -592,7 +592,8 @@ class VoiceEngineV2AppMediaExecutionAdapter extends Store {
 		const stereo = sendsStereoMicrophone(this.resolveMicrophoneChannelBitrate(channelId), profile.stereoCapture);
 		return {
 			deviceId: options.deviceId ?? this.resolveInputDeviceId(),
-			echoCancellation: options.echoCancellation ?? profile.echoCancellation,
+			// Built-in echo cancellation is removed; ignore any caller request.
+			echoCancellation: false,
 			noiseSuppression: options.noiseSuppression ?? false,
 			autoGainControl: options.autoGainControl ?? profile.autoGainControl,
 			voiceIsolation: false,
