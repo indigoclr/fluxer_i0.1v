@@ -617,6 +617,7 @@ export const DesktopSettingsView: React.FC<DesktopSettingsViewProps> = observer(
 											{Object.entries(sidebarGroupedTabs).map(([category, tabs]) => (
 												<SettingsModalSidebarCategory
 													key={category}
+													category={category}
 													data-flx="app.desktop-settings-view.settings-modal-sidebar-category"
 												>
 													<SettingsModalSidebarCategoryTitle data-flx="app.desktop-settings-view.settings-modal-sidebar-category-title">
