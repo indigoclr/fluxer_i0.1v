@@ -4,6 +4,7 @@ import {rootRoute} from '@app/app/router/routes/AppRootRoute';
 import {appRouteTree} from '@app/app/router/routes/AppRoutes';
 import {authRouteTree} from '@app/app/router/routes/AuthRoutes';
 import {appRoute, homeRoute, notFoundRoute} from '@app/app/router/routes/RootRoutes';
+import {connectionCallbackRoute} from '@app/app/router/routes/CallbackRoutes';
 import type {RouteConfig} from '@app/features/platform/components/router/RouterTypes';
 
 const routeTree = rootRoute.addChildren([
