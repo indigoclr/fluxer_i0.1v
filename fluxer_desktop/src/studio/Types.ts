@@ -25,6 +25,14 @@ export interface StudioSource {
 	readonly enabled: boolean;
 	/** Device / window / application identifier, when the kind needs one. */
 	readonly deviceId: string | null;
+	readonly channelPairStart: number;
+	readonly mono: boolean;
+	readonly silenceThresholdDb: number;
+	readonly latencyCompensationMs: number;
+	readonly shareDestination: 'fluxer-mix' | 'discord' | 'both' | 'none';
+	/** Receiver-visible track name when published as its own track. */
+	readonly trackName: string;
+	readonly trackEnabled: boolean;
 }
 
 export interface ChannelStrip {
@@ -35,6 +43,8 @@ export interface ChannelStrip {
 	/** -1 (full left) .. 0 (centre) .. 1 (full right). */
 	readonly pan: number;
 	readonly monitor: boolean;
+	readonly monitorGainDb: number;
+	readonly busAssignment: 'voice' | 'mix' | 'discord' | 'monitor';
 }
 
 export interface StereoBus {
@@ -120,6 +130,8 @@ export type DawShareInputKind =
 export interface DawShareConfig {
 	readonly inputKind: DawShareInputKind;
 	readonly deviceId: string | null;
+	/** All simultaneously selected DAW/app inputs (multi-select). */
+	readonly inputDeviceIds: ReadonlyArray<string>;
 	readonly channelPair: readonly [number, number];
 }
 
@@ -157,6 +169,15 @@ export interface StudioSettings {
 	readonly gateAttackMs: number;
 	readonly gateHoldMs: number;
 	readonly gateReleaseMs: number;
+	readonly masterGainDb: number;
+	readonly masterMuted: boolean;
+	readonly mixerPresets: ReadonlyArray<{name: string; stripsJson: string}>;
+	readonly maxTracks: number;
+	readonly trackFallback: 'mix' | 'none';
+	readonly stereoTestLeftHz: number;
+	readonly stereoTestRightHz: number;
+	readonly stereoTestLevel: number;
+	readonly stereoSeparationDb: number;
 }
 
 export const DEFAULT_STUDIO_SETTINGS: StudioSettings = {
@@ -183,6 +204,15 @@ export const DEFAULT_STUDIO_SETTINGS: StudioSettings = {
 	gateAttackMs: 2,
 	gateHoldMs: 100,
 	gateReleaseMs: 150,
+	masterGainDb: 0,
+	masterMuted: false,
+	mixerPresets: [],
+	maxTracks: 8,
+	trackFallback: 'mix',
+	stereoTestLeftHz: 440,
+	stereoTestRightHz: 660,
+	stereoTestLevel: 0.2,
+	stereoSeparationDb: 6,
 };
 
 export interface StudioProfile {
@@ -209,6 +239,13 @@ export function defaultStudioProfile(): StudioProfile {
 		name: 'Voice Mic',
 		enabled: true,
 		deviceId: null,
+		channelPairStart: 0,
+		mono: false,
+		silenceThresholdDb: -70,
+		latencyCompensationMs: 0,
+		shareDestination: 'both',
+		trackName: '',
+		trackEnabled: true,
 	};
 	const dawShare: StudioSource = {
 		id: 'daw-share',
@@ -216,16 +253,30 @@ export function defaultStudioProfile(): StudioProfile {
 		name: 'DAW Share',
 		enabled: true,
 		deviceId: null,
+		channelPairStart: 0,
+		mono: false,
+		silenceThresholdDb: -70,
+		latencyCompensationMs: 0,
+		shareDestination: 'both',
+		trackName: '',
+		trackEnabled: true,
 	};
 	const liveBus: StereoBus = {id: 'live-bus', name: 'Live', gainDb: 0, muted: false, solo: false, pan: 0};
+	const extraBuses: Array<StereoBus> = [
+		{id: 'voice-bus', name: '声', gainDb: 0, muted: false, solo: false, pan: 0},
+		{id: 'mix-bus', name: 'Mix', gainDb: 0, muted: false, solo: false, pan: 0},
+		{id: 'discord-bus', name: 'Discord', gainDb: 0, muted: false, solo: false, pan: 0},
+		{id: 'monitor-bus', name: 'モニター', gainDb: 0, muted: false, solo: false, pan: 0},
+		{id: 'record-bus', name: '録音', gainDb: 0, muted: false, solo: false, pan: 0},
+	];
 	return {
 		version: STUDIO_PROFILE_VERSION,
 		sources: [voiceMic, dawShare],
 		strips: [
-			{sourceId: voiceMic.id, gainDb: 0, muted: false, solo: false, pan: 0, monitor: false},
-			{sourceId: dawShare.id, gainDb: 0, muted: false, solo: false, pan: 0, monitor: false},
+			{sourceId: voiceMic.id, gainDb: 0, muted: false, solo: false, pan: 0, monitor: false, monitorGainDb: 0, busAssignment: 'mix'},
+			{sourceId: dawShare.id, gainDb: 0, muted: false, solo: false, pan: 0, monitor: false, monitorGainDb: 0, busAssignment: 'mix'},
 		],
-		buses: [liveBus],
+		buses: [liveBus, ...extraBuses],
 		// Voice Mic goes to the Fluxer call only. DAW Share goes to the live
 		// bus only and is never mixed into the voice mic bus by default.
 		routes: [
@@ -250,7 +301,7 @@ export function defaultStudioProfile(): StudioProfile {
 			dryWet: 1,
 			bypassed: false,
 		},
-		dawShare: {inputKind: 'asio-loopback', deviceId: null, channelPair: [0, 1]},
+		dawShare: {inputDeviceIds: [], inputKind: 'asio-loopback', deviceId: null, channelPair: [0, 1]},
 		discord: {applicationId: null, guildId: null, voiceChannelId: null, tokenSecretName: 'discord-bot-token', gainDb: 0},
 		sampleRate: 48000,
 		vst3Blacklist: [],
