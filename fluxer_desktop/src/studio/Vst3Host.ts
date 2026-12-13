@@ -24,14 +24,87 @@ export interface DiscoveredPlugin {
 	readonly name: string;
 	readonly path: string;
 	readonly classId: string | null;
+	/** VST3 class category (e.g. "Audio Module Class"), when known. */
+	readonly category?: string | null;
+	/** Containing module file name, e.g. "WaveShell1-VST3 15.0_x64.vst3". */
+	readonly moduleName?: string;
+	/** True when the module is a Waves WaveShell containing many plugins. */
+	readonly isWaveShell?: boolean;
+}
+
+/** WaveShell modules bundle many Waves plugins in one .vst3 file. */
+export function isWaveShellModule(modulePath: string): boolean {
+	return /waveshell/iu.test(path.basename(modulePath));
+}
+
+export interface ScannedPluginClass {
+	readonly classId?: string | null;
+	readonly cid?: string | null;
+	readonly name?: string | null;
+	readonly category?: string | null;
+}
+
+/**
+ * Expands one scanned module into one entry per contained audio plugin.
+ * A WaveShell therefore lists every Waves plugin individually (name +
+ * classId, same module path) instead of a single shell entry. Non-audio
+ * classes (controllers etc.) are dropped; a module reporting no audio
+ * class keeps its single folder-scan entry so failures stay visible.
+ */
+export function expandScannedPluginClasses(
+	plugin: DiscoveredPlugin,
+	classes: ReadonlyArray<ScannedPluginClass> | null | undefined,
+): Array<DiscoveredPlugin> {
+	const audio = (classes ?? []).filter(
+		(entry) => entry.category == null || entry.category.includes('Audio Module Class'),
+	);
+	const moduleName = path.basename(plugin.path);
+	const isWaveShell = isWaveShellModule(plugin.path);
+	if (audio.length === 0) return [{...plugin, moduleName, isWaveShell}];
+	const seen = new Set<string>();
+	const expanded: Array<DiscoveredPlugin> = [];
+	for (const entry of audio) {
+		const classId = entry.classId ?? entry.cid ?? null;
+		const key = `${plugin.path}|${classId ?? entry.name ?? ''}`;
+		if (seen.has(key)) continue;
+		seen.add(key);
+		expanded.push({
+			name: entry.name?.trim() ? entry.name : plugin.name,
+			path: plugin.path,
+			classId,
+			category: entry.category ?? 'Audio Module Class',
+			moduleName,
+			isWaveShell,
+		});
+	}
+	return expanded.sort((a, b) => a.name.localeCompare(b.name));
+}
+
+/**
+ * Blacklist key for one plugin class inside one module. WaveShell holds
+ * many plugins, so keying by path alone would blacklist every Waves
+ * plugin when one crashes; keying by classId + module file name keeps
+ * the ban to that single plugin while surviving folder moves.
+ */
+export function vst3BlacklistKey(slot: {readonly classId: string | null; readonly path: string}): string {
+	return slot.classId != null
+		? `${slot.classId}|${path.basename(slot.path).toLowerCase()}`
+		: slot.path;
 }
 
 export function standardVst3Folders(platform: NodeJS.Platform = process.platform): Array<string> {
 	switch (platform) {
 		case 'win32':
-			return ['C:\\Program Files\\Common Files\\VST3'];
+			// WaveShell normally lands in Common Files\\VST3; the Waves
+			// install folders are added so a shell placed there is found
+			// too. Missing folders are skipped by the scanner.
+			return [
+				'C:\\Program Files\\Common Files\\VST3',
+				'C:\\Program Files (x86)\\Waves',
+				'C:\\Program Files\\Waves',
+			];
 		case 'darwin':
-			return ['/Library/Audio/Plug-Ins/VST3'];
+			return ['/Library/Audio/Plug-Ins/VST3', '/Applications/Waves'];
 		default:
 			return ['/usr/lib/vst3', '/usr/local/lib/vst3'];
 	}
@@ -51,9 +124,16 @@ export function scanVst3Folders(folders: ReadonlyArray<string>, maxDepth = 3): A
 		for (const entry of entries) {
 			const full = path.join(dir, entry.name);
 			if (entry.name.toLowerCase().endsWith('.vst3')) {
-				if (!seen.has(full)) {
-					seen.add(full);
-					found.push({name: entry.name.replace(/\.vst3$/iu, ''), path: full, classId: readClassId(full)});
+				const base: DiscoveredPlugin = {
+					name: entry.name.replace(/\.vst3$/iu, ''),
+					path: full,
+					classId: null,
+				};
+				for (const plugin of expandScannedPluginClasses(base, readModuleClasses(full))) {
+					const key = `${plugin.path}|${plugin.classId ?? plugin.name}`;
+					if (seen.has(key)) continue;
+					seen.add(key);
+					found.push(plugin);
 				}
 				continue;
 			}
@@ -69,22 +149,27 @@ export function scanVst3Folders(folders: ReadonlyArray<string>, maxDepth = 3): A
  * id comes from the helper when the plugin is actually loaded; this is
  * only so a saved chain can find its plugin again after folders move.
  */
-function readClassId(bundlePath: string): string | null {
+function readModuleClasses(bundlePath: string): Array<ScannedPluginClass> {
 	for (const candidate of [
 		path.join(bundlePath, 'Contents', 'Resources', 'moduleinfo.json'),
 		path.join(bundlePath, 'Contents', 'moduleinfo.json'),
 	]) {
 		try {
 			const parsed = JSON.parse(fs.readFileSync(candidate, 'utf8')) as {
-				Classes?: Array<{CID?: string; Category?: string}>;
+				Classes?: Array<{CID?: string; Category?: string; Name?: string}>;
 			};
-			const audioClass = parsed.Classes?.find((entry) => entry.Category === 'Audio Module Class');
-			if (audioClass?.CID) return audioClass.CID;
+			const classes = (parsed.Classes ?? []).map((entry) => ({
+				classId: entry.CID ?? null,
+				category: entry.Category ?? null,
+				name: entry.Name ?? null,
+			}));
+			if (classes.length > 0) return classes;
 		} catch {
-			// Not every bundle ships moduleinfo.json.
+			// Not every bundle ships moduleinfo.json (WaveShell usually
+			// does not; the engine scan enumerates its classes instead).
 		}
 	}
-	return null;
+	return [];
 }
 
 /**
@@ -97,10 +182,15 @@ export function resolvePluginSlots(
 	discovered: ReadonlyArray<DiscoveredPlugin>,
 ): Array<Vst3PluginSlot> {
 	return slots.map((slot) => {
+		// A slot pinned to a classId (e.g. one Waves plugin inside a
+		// WaveShell) must never be re-pointed at a different class that
+		// merely shares the module path or name.
+		const compatible = (plugin: DiscoveredPlugin): boolean =>
+			slot.classId == null || plugin.classId == null || plugin.classId === slot.classId;
 		const match =
 			(slot.classId != null ? discovered.find((plugin) => plugin.classId === slot.classId) : undefined) ??
-			discovered.find((plugin) => plugin.path === slot.path) ??
-			discovered.find((plugin) => plugin.name === slot.name);
+			discovered.find((plugin) => plugin.path === slot.path && compatible(plugin)) ??
+			discovered.find((plugin) => plugin.name === slot.name && compatible(plugin));
 		if (match == null) return {...slot, enabled: false};
 		return {...slot, path: match.path, classId: slot.classId ?? match.classId};
 	});
@@ -170,7 +260,8 @@ export function duplicateVst3Slot(
 
 /**
  * Blacklist of plugins that crashed the scan/helper process, keyed by
- * classId (preferred) or path. Blacklisted slots are bypassed and
+ * classId + module file name (see vst3BlacklistKey), so one bad Waves
+ * plugin does not blacklist the whole WaveShell. Blacklisted slots are bypassed and
  * never loaded again until the user clears the entry; the call is
  * never dropped because of a plugin.
  */
@@ -182,7 +273,7 @@ export class Vst3Blacklist {
 	}
 
 	private key(slot: Vst3PluginSlot): string {
-		return slot.classId ?? slot.path;
+		return vst3BlacklistKey(slot);
 	}
 
 	public add(slot: Vst3PluginSlot): void {
@@ -190,11 +281,15 @@ export class Vst3Blacklist {
 	}
 
 	public has(slot: Vst3PluginSlot): boolean {
-		return this.entries.has(this.key(slot)) || this.entries.has(slot.path);
+		if (this.entries.has(this.key(slot))) return true;
+		// Legacy entries: bare classId still matches that one plugin.
+		if (slot.classId != null) return this.entries.has(slot.classId);
+		return this.entries.has(slot.path);
 	}
 
 	public clear(slot: Vst3PluginSlot): void {
 		this.entries.delete(this.key(slot));
+		if (slot.classId != null) this.entries.delete(slot.classId);
 		this.entries.delete(slot.path);
 	}
 
