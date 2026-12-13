@@ -23,7 +23,6 @@ const DISABLE_SPELLCHECK_ARGS = new Set(['--fluxer-disable-spellcheck', '--fluxe
 const SPELLCHECK_MODE_ARGS = new Set(['--fluxer-spellcheck']);
 const DISABLE_V8_CODE_CACHE_ARGS = new Set(['--fluxer-disable-v8-code-cache']);
 const DISABLE_NATIVE_GATEWAY_ARGS = new Set(['--fluxer-disable-native-gateway']);
-const DESKTOP_UPDATE_ARGS = new Set(['--fluxer-update']);
 const DISABLE_MODULE_UPDATES_ARGS = new Set(['--fluxer-disable-module-updates', '--disable-module-updates']);
 const DISABLE_UPDATE_CHECK_ARGS = new Set(['--fluxer-disable-update-check']);
 
@@ -180,6 +179,4 @@ export function isUpdateCheckDisabledForLaunch(argv: ReadonlyArray<string> = pro
 	return hasFlag(argv, DISABLE_UPDATE_CHECK_ARGS) || truthyEnv('FLUXER_DISABLE_UPDATE_CHECK');
 }
 
-export function isDesktopUpdateRequested(argv: ReadonlyArray<string> = process.argv): boolean {
-	return hasFlag(argv, DESKTOP_UPDATE_ARGS);
-}
+// --fluxer-update removed with the official updater (2026-12-14); ignored if passed.
