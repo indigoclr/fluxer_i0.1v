@@ -31,7 +31,12 @@ impl Default for GateParams {
     }
 }
 
-/// Noise gate only — the sole built-in processor (2026-12-14 decision).
+/// Built-in processors are the preamp (input gain) and this gate only.
+/// The gate sits on each input/bus strip after the fader and before
+/// post-fader sends and the output preamp, so its threshold references
+/// the post-fader level before the output preamp. Post-fader sends
+/// carry the gated signal; pre-fader sends stay ungated (monitoring).
+/// Master has no gate and no input preamp, only an output preamp.
 /// Semantics mirror fluxer_desktop/src/studio/VoiceFx.ts GateProcessor.
 #[derive(Default)]
 pub struct Gate {
@@ -106,11 +111,37 @@ pub struct Strip {
     pub pan: f32,
     pub muted: bool,
     pub solo: bool,
+    /// Built-in preamp: linear input gain in percent (0-200, unity 100).
+    /// Applied at the input, before inserts; always present and
+    /// independent of the VST3 chain.
+    pub preamp_percent: f32,
+    /// Per-strip gate enable. The gate sits after the fader, before
+    /// post-fader sends and the output preamp (post-fader threshold,
+    /// before the output preamp).
+    pub gate_enabled: bool,
+    /// Built-in output preamp percent 0-200: final main-output trim
+    /// after the gate/post sends; send levels are unchanged.
+    pub output_preamp_percent: f32,
 }
 
 impl Default for Strip {
     fn default() -> Self {
-        Self { gain_db: 0.0, pan: 0.0, muted: false, solo: false }
+        Self { gain_db: 0.0, pan: 0.0, muted: false, solo: false, preamp_percent: 100.0, gate_enabled: false, output_preamp_percent: 100.0 }
+    }
+}
+
+/// Apply the built-in preamp gain (percent/100) in place.
+/// Signal order: input -> input preamp -> inserts -> pre sends
+/// (ungated) -> mute -> fader -> gate -> post sends (gated) ->
+/// output preamp -> output.
+pub fn apply_preamp(block: &mut [f32], preamp_percent: f32) {
+    let percent = if preamp_percent.is_finite() { preamp_percent.clamp(0.0, 200.0) } else { 100.0 };
+    if (percent - 100.0).abs() < f32::EPSILON {
+        return;
+    }
+    let gain = percent / 100.0;
+    for sample in block.iter_mut() {
+        *sample = sanitize(*sample * gain);
     }
 }
 
@@ -362,6 +393,27 @@ mod tests {
         assert_eq!(out2, vec![0.0; 4]);
         let (l, r) = pan_gains(-1.0);
         assert!(l > 0.99 && r.abs() < 0.01);
+    }
+
+    #[test]
+    fn preamp_percent_is_linear_input_gain() {
+        // 100% unity, 50% = -6.0 dB, 200% = +6.0 dB, 0% silence.
+        let mut unity = vec![0.25f32, -0.25];
+        apply_preamp(&mut unity, 100.0);
+        assert_eq!(unity, vec![0.25, -0.25]);
+        let mut half = vec![0.5f32, -0.5];
+        apply_preamp(&mut half, 50.0);
+        assert_eq!(half, vec![0.25, -0.25]);
+        let mut double = vec![0.25f32, -0.25];
+        apply_preamp(&mut double, 200.0);
+        assert_eq!(double, vec![0.5, -0.5]);
+        let mut silent = vec![0.5f32, -0.5];
+        apply_preamp(&mut silent, 0.0);
+        assert_eq!(silent, vec![0.0, 0.0]);
+        // Out-of-range values clamp instead of exploding.
+        let mut clamped = vec![0.25f32];
+        apply_preamp(&mut clamped, 10_000.0);
+        assert_eq!(clamped, vec![0.5]);
     }
 
     #[test]
