@@ -403,6 +403,8 @@ function StudioMixerPanel() {
 	const pendingProfileRef = useRef<StudioProfile | null>(null);
 
 	const saveInFlightRef = useRef(false);
+	const loadSeqRef = useRef(0);
+	const editSeqRef = useRef(0);
 	const flushSave = useCallback(async () => {
 		// Serialize saves: rapid mixer ops coalesce into the latest pending
 		// profile instead of racing concurrent save-profile IPC calls.
@@ -421,6 +423,9 @@ function StudioMixerPanel() {
 			setSaveState('saved');
 			setSavedAt(new Date().toLocaleTimeString('ja-JP', {hour12: false}));
 		} catch (saveError) {
+			// Requeue so closing/retrying does not lose the edit; a newer
+			// pending edit (whole profile) supersedes this one.
+			if (pendingProfileRef.current == null) pendingProfileRef.current = pending;
 			setSaveState('error');
 			setError(`エラー: 保存に失敗しました: ${errorText(saveError)}`);
 		} finally {
@@ -458,6 +463,7 @@ function StudioMixerPanel() {
 				setError(`エラー: 編集に失敗しました: ${errorText(editError)}`);
 				return;
 			}
+			editSeqRef.current += 1;
 			profileRef.current = draft;
 			setProfile(draft);
 			scheduleSave(draft, immediate);
@@ -466,6 +472,8 @@ function StudioMixerPanel() {
 	);
 
 	const load = useCallback(async () => {
+		const seq = ++loadSeqRef.current;
+		const editSeqAtStart = editSeqRef.current;
 		const api = getStudioApi();
 		if (api == null) {
 			setError('スタジオ機能はデスクトップ版でのみ利用できます。');
@@ -475,6 +483,9 @@ function StudioMixerPanel() {
 		setLoading(true);
 		try {
 			const loaded = unwrapProfile(await api.getProfile());
+			// A newer load, or edits made while loading, win over this
+			// stale snapshot (whole-profile saves would otherwise revert).
+			if (seq !== loadSeqRef.current || editSeqRef.current !== editSeqAtStart) return;
 			if (loaded == null) throw new Error('プロファイルの形式が不正です');
 			setProfile(loaded);
 			if (!heightLoadedRef.current) {
@@ -484,9 +495,11 @@ function StudioMixerPanel() {
 			}
 			setError(null);
 		} catch (loadError) {
-			setError(`プロファイルの読み込みに失敗しました: ${errorText(loadError)}`);
+			if (seq === loadSeqRef.current) {
+				setError(`プロファイルの読み込みに失敗しました: ${errorText(loadError)}`);
+			}
 		} finally {
-			setLoading(false);
+			if (seq === loadSeqRef.current) setLoading(false);
 		}
 	}, []);
 
@@ -505,7 +518,10 @@ function StudioMixerPanel() {
 	// Engine status / levels / silence warning polling while open.
 	useEffect(() => {
 		let cancelled = false;
+		let pollInFlight = false;
 		const poll = async () => {
+			if (pollInFlight) return;
+			pollInFlight = true;
 			const api = getStudioApi();
 			if (api == null) return;
 			try {
@@ -513,6 +529,8 @@ function StudioMixerPanel() {
 				if (!cancelled) setStatus(raw != null && typeof raw === 'object' ? raw : null);
 			} catch {
 				if (!cancelled) setStatus(null);
+			} finally {
+				pollInFlight = false;
 			}
 		};
 		void poll();
@@ -722,8 +740,8 @@ function StudioMixerPanel() {
 					{error}
 				</p>
 			)}
-			{problems.map((problem) => (
-				<p key={problem} className={styles.warning} data-flx="voice.mixer.problem">
+			{problems.map((problem, index) => (
+				<p key={`${problem}-${index}`} className={styles.warning} data-flx="voice.mixer.problem">
 					{problem}
 				</p>
 			))}
