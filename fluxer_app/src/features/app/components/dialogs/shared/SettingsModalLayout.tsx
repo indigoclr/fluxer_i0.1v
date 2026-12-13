@@ -246,13 +246,14 @@ export const SettingsModalSidebarNav: React.FC<SettingsModalSidebarNavProps> = o
 		);
 	},
 );
-export const SettingsModalSidebarCategory: React.FC<{children: React.ReactNode}> = observer(({children}) => {
+export const SettingsModalSidebarCategory: React.FC<{children: React.ReactNode; category?: string}> = observer(({children, category}) => {
 	const [titleId, setTitleId] = useState<string | null>(null);
 	const contextValue = useMemo<SidebarCategoryContextValue>(() => ({setTitleId}), []);
 	return (
 		<SidebarCategoryContext.Provider value={contextValue}>
 			<section
 				className={styles.sidebarCategory}
+				data-category={category}
 				role="group"
 				aria-labelledby={titleId ?? undefined}
 				data-flx="app.settings-modal-layout.settings-modal-sidebar-category.sidebar-category"
