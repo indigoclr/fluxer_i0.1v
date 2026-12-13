@@ -1,0 +1,97 @@
+# Portable release builds for the studio portable fork.
+#
+# This workflow builds the unpacked desktop app per OS/architecture and
+# wraps it with scripts/package-portable.mjs (ZIP + .portable marker +
+# SHA-256). It does NOT sign: Windows needs Azure Trusted Signing and
+# macOS needs Developer ID + notarization credentials, which must be
+# provided as repository secrets and applied to the app BEFORE the
+# portable ZIP is produced. Without them the artifacts are unsigned and
+# will trigger SmartScreen / Gatekeeper warnings.
+#
+# Windows-first (2026-12-13): the default matrix is Windows x64/arm64
+# only, matching the current priority and avoiding private-repo Actions
+# minutes on platforms that cannot succeed yet:
+# - macOS stable builds set notarize: true in electron-builder.config.cjs
+#   and need Developer ID + notarization credentials.
+# - Linux packaging refuses to run without FLUXER_ELECTRON_DIST (patched
+#   Electron) or FLUXER_ALLOW_STOCK_ELECTRON=1.
+# To re-add them, restore matrix entries like:
+#   - {os: macos-latest, platform: mac, arch: universal,
+#      unpacked: dist-electron/mac-universal}
+#   - {os: ubuntu-latest, platform: linux, arch: x64,
+#      unpacked: dist-electron/linux-unpacked}  # + stock-electron env
+#   - {os: ubuntu-24.04-arm, platform: linux, arch: arm64,
+#      unpacked: dist-electron/linux-arm64-unpacked}
+name: portable-release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Numeric build version, x.y.z only (e.g. 2026.1213.1). No leading v.'
+        required: true
+        default: '2026.1213.1'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: portable-release
+  cancel-in-progress: false
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            platform: win
+            arch: x64
+            unpacked: dist-electron/win-unpacked
+          - os: windows-11-arm
+            platform: win
+            arch: arm64
+            unpacked: dist-electron/win-arm64-unpacked
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: portable-phase1
+      # scripts/build.mjs shells out to cargo (fluxer-ci helper and the
+      # native addons) and the renderer build needs the wasm32 target,
+      # so the pinned Rust toolchain must be installed explicitly;
+      # runner images do not guarantee it.
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: '1.100.1'
+          targets: wasm32-unknown-unknown
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26
+          cache: pnpm
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile --filter 'fluxer_desktop...' --filter 'fluxer_app...'
+      - name: Build unpacked app
+        env:
+          BUILD_CHANNEL: stable
+          BUILD_VERSION: ${{ inputs.version }}
+          NODE_ENV: production
+        run: pnpm --filter fluxer_desktop package:dir --${{ matrix.platform }} --${{ matrix.arch }}
+      - name: Package portable ZIP
+        working-directory: fluxer_desktop
+        run: >-
+          node scripts/package-portable.mjs
+          --input ${{ matrix.unpacked }}
+          --output dist-portable
+          --name Fluxer-Portable-${{ matrix.platform }}-${{ matrix.arch }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Fluxer-Portable-${{ matrix.platform }}-${{ matrix.arch }}
+          path: |
+            fluxer_desktop/dist-portable/*.zip
+            fluxer_desktop/dist-portable/*.zip.sha256
+          if-no-files-found: error
