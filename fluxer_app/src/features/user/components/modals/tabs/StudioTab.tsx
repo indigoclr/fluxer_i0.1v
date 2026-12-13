@@ -201,7 +201,15 @@ interface StudioProfile {
 		dryWet: number;
 		bypassed: boolean;
 	};
-	dawShare: {inputKind: string; deviceId: string | null; inputDeviceIds: Array<string>; channelPair: [number, number]};
+	dawShare: {
+		inputKind: string;
+		deviceId: string | null;
+		inputDeviceIds: Array<string>;
+		channelPair: [number, number];
+		targetProcessId?: number | null;
+		targetProcessName?: string | null;
+		inputs?: Array<unknown>;
+	};
 	discord: {
 		applicationId: string | null;
 		guildId: string | null;
@@ -220,7 +228,19 @@ interface ClassifiedEndpoint {
 	channels?: number;
 	hearsExclusiveDaw?: boolean;
 	note?: string;
+	/** capture = 入力デバイス, render-loopback = 出力デバイスのループバック,
+	 * process-loopback = アプリ出力 (DAW app via WASAPI process loopback). */
+	group?: 'capture' | 'render-loopback' | 'process-loopback';
+	targetProcessId?: number | null;
+	targetProcessName?: string | null;
 	[key: string]: unknown;
+}
+
+interface ShareInputLists {
+	capture: Array<ClassifiedEndpoint>;
+	render: Array<ClassifiedEndpoint>;
+	processes: Array<ClassifiedEndpoint>;
+	error: string | null;
 }
 
 interface FoundPlugin {
@@ -281,6 +301,7 @@ interface FluxerStudioApi {
 	selfTest(): Promise<{checks: Array<{name: string; ok: boolean; detail: string}>}>;
 	machineInfo(): Promise<MachineInfo>;
 	machineLoad(): Promise<MachineLoad>;
+	listShareInputs(): Promise<ShareInputLists>;
 }
 
 function getStudioApi(): FluxerStudioApi | null {
@@ -295,7 +316,8 @@ const DAW_SHARE_SETUP_GUIDE_JA: ReadonlyArray<string> = [
 	'IFにループバックがある場合: IFのミキサー（TotalMix / Focusrite Control 等）で、DAW の出力ペア（通常 Out 1-2）をループバック入力へ送ります。',
 	'ループバックが無い場合: 仮想ケーブル等のドライバは使いません。IFの出力ペアを空き入力ペアへケーブルで戻す（ハードウェア・ループバック）か、ループバック搭載IFの入力ペアを選んでください。',
 	'この画面の「DAW出力共有」入力で、そのループバック入力のステレオペアを選びます。',
-	'WASAPIループバック（ステレオミキサー）は共有モードのみで、排他ASIO中のDAWは聞こえません。無音の場合はここが原因です。',
+	'DAWの出力そのものを入力にできます: 「アプリ出力」でDAWアプリを選ぶ（プロセスループバック）か、「出力デバイスのループバック」でDAWの出力先デバイスを選んでください。',
+	'ただしWASAPIループバックは共有モードのみで、排他ASIO中のDAWは聞こえません。無音警告が出たらIFループバック入力ペアへ切り替えてください。',
 	'DAW Shareは通話マイクとは独立経路です。既定ではゲート・ノイズ処理・エコー除去・AGCはかかりません（DAWストリップのゲートを有効化した場合のみ、フェーダー後の最後段でかかります）。',
 ];
 
@@ -512,8 +534,9 @@ export default function StudioTab(): React.ReactElement {
 	const [selfTestRows, setSelfTestRows] = useState<Array<{name: string; ok: boolean; detail: string}> | null>(null);
 	const [stereoMeters, setStereoMeters] = useState<{leftDb: number; rightDb: number} | null>(null);
 	const [stereoLines, setStereoLines] = useState<Array<{text: string; ok?: boolean}> | null>(null);
-	// DAW inputs
+	// DAW inputs (three groups: capture / render loopback / app output)
 	const [endpoints, setEndpoints] = useState<Array<ClassifiedEndpoint>>([]);
+	const [shareListError, setShareListError] = useState<string | null>(null);
 	const [endpointIndex, setEndpointIndex] = useState(0);
 	const [multiChecked, setMultiChecked] = useState<Array<boolean>>([]);
 	const [deviceInfo, setDeviceInfo] = useState('デバイス未列挙');
@@ -1091,22 +1114,39 @@ export default function StudioTab(): React.ReactElement {
 	};
 
 	const scanEndpoints = async (): Promise<void> => {
+		// Engine enumeration gives real WASAPI ids for capture AND render
+		// (output) endpoints plus running apps, so DAW outputs are
+		// selectable as inputs. Chromium enumeration is capture-only and
+		// is only a fallback when the engine is unavailable.
+		let lists: ShareInputLists | null = null;
 		try {
-			const s = await navigator.mediaDevices.getUserMedia({audio: true});
-			s.getTracks().forEach((t) => t.stop());
+			lists = await api.listShareInputs();
 		} catch {
-			// Labels may stay blank without permission; classification still runs.
+			lists = null;
 		}
-		const devices = await navigator.mediaDevices.enumerateDevices();
-		const inputs = devices
-			.filter((d) => d.kind === 'audioinput')
-			.map((d) => ({id: d.deviceId, name: d.label || '（名称不明の入力）', channels: 2}));
-		const classified = await api.classifyEndpoints(inputs);
-		setEndpoints(classified);
+		let capture = lists?.capture ?? [];
+		if (capture.length === 0) {
+			try {
+				const s = await navigator.mediaDevices.getUserMedia({audio: true});
+				s.getTracks().forEach((track) => track.stop());
+			} catch {
+				// Labels may stay blank without permission.
+			}
+			const devices = await navigator.mediaDevices.enumerateDevices();
+			const inputs = devices
+				.filter((d) => d.kind === 'audioinput')
+				.map((d) => ({id: d.deviceId, name: d.label || '（名称不明の入力）', channels: 2}));
+			capture = (await api.classifyEndpoints(inputs)).map((endpoint) => ({
+				...endpoint,
+				group: 'capture' as const,
+			}));
+		}
+		const all = [...capture, ...(lists?.render ?? []), ...(lists?.processes ?? [])];
+		setEndpoints(all);
+		setShareListError(lists?.error ?? null);
 		setEndpointIndex(0);
-		setMultiChecked(classified.map(() => false));
+		setMultiChecked(all.map(() => false));
 	};
-
 	const rescanDevices = async (): Promise<void> => {
 		setDeviceInfo('列挙中…');
 		try {
@@ -1507,8 +1547,21 @@ export default function StudioTab(): React.ReactElement {
 						))}
 					</ol>
 					<div className={styles.row}>
-						<Btn onClick={() => void scanEndpoints()}>入力デバイスを検出</Btn>
+						<Btn onClick={() => void scanEndpoints()}>入力・出力・アプリを検出</Btn>
 					</div>
+					{shareListError && <Note>⚠ {shareListError}</Note>}
+					<Note>
+						DAWの出力は入力として受け取れます。下の3グループから選んでください（複数選択可）:
+						①入力デバイス（IFループバック入力ペア等。ASIO出力DAWでも聞こえる唯一の経路）
+						②出力デバイスのループバック（その出力へ再生される音を取り込む）
+						③アプリ出力（DAWアプリ自体をプロセスループバック、子プロセス含む・自プロセス除外）。
+						②③はWASAPI共有モードのみで、DAWがASIO排他出力だと無音になります。その場合は無音警告が出るので①へ切り替えてください（取得できているふりはしません）。
+					</Note>
+					{engine?.silenceWarning?.silent && (
+						<Note>
+							⚠ 選択中の入力が無音です。DAWがASIO出力の場合、出力／アプリのループバックでは取得できません。IFのループバック入力ペア（①）を選んでください。
+						</Note>
+					)}
 					<label className={styles.label}>
 						DAW の出力を受け取る入力（単一選択プリセット）
 						<select
@@ -1516,11 +1569,23 @@ export default function StudioTab(): React.ReactElement {
 							value={endpointIndex}
 							onChange={(e) => setEndpointIndex(Number(e.target.value))}
 						>
-							{endpoints.map((endpoint, i) => (
-								<option key={endpoint.id + i} value={i}>
-									{endpoint.name}
-									{endpoint.hearsExclusiveDaw ? ' ★DAW対応' : ''}
-								</option>
+							{(
+								[
+									['capture', '① 入力デバイス'],
+									['render-loopback', '② 出力デバイスのループバック'],
+									['process-loopback', '③ アプリ出力（DAWアプリを選ぶ）'],
+								] as const
+							).map(([group, label]) => (
+								<optgroup key={group} label={label}>
+									{endpoints.map((endpoint, i) =>
+										(endpoint.group ?? 'capture') === group ? (
+											<option key={endpoint.id + i} value={i}>
+												{endpoint.name}
+												{endpoint.hearsExclusiveDaw ? ' ★ASIO DAW対応' : ''}
+											</option>
+										) : null,
+									)}
+								</optgroup>
 							))}
 						</select>
 					</label>
@@ -1544,16 +1609,32 @@ export default function StudioTab(): React.ReactElement {
 							この入力で共有を設定
 						</Btn>
 					</div>
-					<Note>複数入力を同時に使う場合は下でチェックして適用してください。各入力がミキサーのソースになります。</Note>
-					{endpoints.map((endpoint, i) => (
-						<Check
-							key={endpoint.id + i}
-							label={`${endpoint.name}${endpoint.hearsExclusiveDaw ? ' ★DAW対応' : ''}`}
-							checked={multiChecked[i] ?? false}
-							onChange={(checked) =>
-								setMultiChecked((prev) => prev.map((v, j) => (j === i ? checked : v)))
-							}
-						/>
+					<Note>複数入力を同時に使う場合はグループをまたいでチェックして適用してください。各入力がミキサーのソースになり、エンジンが全入力を同時に取り込んで合算します。</Note>
+					{(
+						[
+							['capture', '① 入力デバイス'],
+							['render-loopback', '② 出力デバイスのループバック'],
+							['process-loopback', '③ アプリ出力（DAWアプリを選ぶ）'],
+						] as const
+					).map(([group, label]) => (
+						<div key={group}>
+							<Note>{label}</Note>
+							{endpoints.map((endpoint, i) =>
+								(endpoint.group ?? 'capture') === group ? (
+									<Check
+										key={endpoint.id + i}
+										label={`${endpoint.name}${endpoint.hearsExclusiveDaw ? ' ★ASIO DAW対応' : ''}`}
+										checked={multiChecked[i] ?? false}
+										onChange={(checked) =>
+											setMultiChecked((prev) => prev.map((v, j) => (j === i ? checked : v)))
+									}
+									/>
+								) : null,
+							)}
+							{endpoints.every((endpoint) => (endpoint.group ?? 'capture') !== group) && (
+								<Note>（未検出。「入力・出力・アプリを検出」を押してください）</Note>
+							)}
+						</div>
 					))}
 					<div className={styles.row}>
 						<Btn
