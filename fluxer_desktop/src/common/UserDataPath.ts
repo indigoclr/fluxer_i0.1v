@@ -2,7 +2,7 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import {BUILD_CHANNEL, type BuildChannel} from '@electron/common/BuildChannel';
+import type {BuildChannel} from '@electron/common/BuildChannel';
 import {IS_OFFLINE_BUILD} from '@electron/common/OfflineBuild';
 import {
 	checkPortableDataDirectory,
@@ -37,14 +37,6 @@ export interface ConfigureUserDataPathOptions {
 	 */
 	readonly onPortableDataIssue?: (issue: PortableDataIssue, standardBase: string) => PortableDataDecision;
 }
-
-type ChannelStorageDirectoryMap = Record<BuildChannel, string>;
-
-const channelStorageDirectoryMap: ChannelStorageDirectoryMap = {
-	stable: 'fluxer',
-	canary: 'fluxercanary',
-	development: 'fluxerdevelopment',
-};
 
 let portableMode = false;
 let configuredPaths: UserDataPaths | null = null;
@@ -153,10 +145,10 @@ export function configureUserDataPath(options: ConfigureUserDataPathOptions = {}
 	if (configuredPaths != null) {
 		return configuredPaths;
 	}
-	const channel = BUILD_CHANNEL;
-	const directoryName = IS_OFFLINE_BUILD
-		? `${channelStorageDirectoryMap[channel]}-distro`
-		: channelStorageDirectoryMap[channel];
+	const channel: BuildChannel = 'stable';
+	// Stable data directory name is unchanged ('fluxer'), so existing
+	// portable data/ folders keep being picked up after the channel removal.
+	const directoryName = IS_OFFLINE_BUILD ? 'fluxer-distro' : 'fluxer';
 	const portable = detectPortableMode();
 	const standardBase = path.join(app.getPath('appData'), directoryName);
 	const resolved: ResolvedBase = portable
