@@ -424,7 +424,7 @@ export function plainDiscordError(error: unknown): string {
 	if (/disallowed intents|Used disallowed intents/i.test(message)) {
 		return '特権インテントが未許可のためログインできません。Developer Portal の Bot 設定で必要なインテントを有効化するか、このアプリの非特権インテント構成のまま再試行してください。';
 	}
-	if (/invalid token|token.*invalid|401|Unauthorized/i.test(message)) {
+	if (/invalid token|token.*invalid|\b401\b|Unauthorized/i.test(message)) {
 		return 'Botトークンが無効です。Developer Portal でトークンを再発行し、設定＞スタジオで貼り直してください（トークンは外部に送信されません）。';
 	}
 	if (/missing access|50001/i.test(message)) {
@@ -435,7 +435,9 @@ export function plainDiscordError(error: unknown): string {
 	}
 	if (/unknown guild|10004/i.test(message)) return 'サーバーが見つかりません（Bot未参加か削除済みです）。招待URLからBotを追加してください。';
 	if (/unknown channel|10003/i.test(message)) return 'チャンネルが見つかりません（削除済みかBotに見えません）。一覧を更新してください。';
-	if (/rate limit|429/i.test(message)) return 'Discordのレート制限に達しました。少し待ってから再試行してください。';
+	if (/unknown message|10008/i.test(message)) return 'メッセージが見つかりません（削除済みの可能性があります）。一覧を更新してください。';
+	if (/invalid form|50035/i.test(message)) return '入力値がDiscordの制限に合っていません（名前・長さ・範囲を確認してください）。';
+	if (/rate limit|\b429\b/i.test(message)) return 'Discordのレート制限に達しました。少し待ってから再試行してください。';
 	if (/cannot send messages to this user|50007/i.test(message)) {
 		return 'DMを送れません。相手がサーバーメンバーからのDMを閉じている可能性があります。';
 	}
@@ -473,20 +475,27 @@ export async function loginDiscordBot(): Promise<DiscordActionResult<DiscordBotS
 		const Client = discordJs.Client as new (options: unknown) => ClientLike;
 		// Partials.Channel lets DM channels (uncached) emit messageCreate.
 		const partials = discordJs.Partials as {Channel?: unknown} | undefined;
-		const next = new Client({
-			intents: [DISCORD_INTENTS],
-			partials: partials?.Channel != null ? [partials.Channel] : [],
-			// Fixed invisible from the very first Gateway identify.
-			presence: {...DISCORD_PRESENCE, activities: []},
-		});
-		registerGatewayHandlers(next);
-		await next.login(token);
-		client = next;
-		applyInvisiblePresence(next);
-		await next.guilds.fetch().catch(() => null);
-		lastError = null;
-		logger.info('Discord bot logged in (invisible presence)');
-		return {ok: true, data: getDiscordBotState()};
+		let next: ClientLike | null = null;
+		try {
+			next = new Client({
+				intents: [DISCORD_INTENTS],
+				partials: partials?.Channel != null ? [partials.Channel] : [],
+				// Fixed invisible from the very first Gateway identify.
+				presence: {...DISCORD_PRESENCE, activities: []},
+			});
+			registerGatewayHandlers(next);
+			await next.login(token);
+			client = next;
+			applyInvisiblePresence(next);
+			await next.guilds.fetch().catch(() => null);
+			lastError = null;
+			logger.info('Discord bot logged in (invisible presence)');
+			return {ok: true, data: getDiscordBotState()};
+		} catch (error) {
+			// Do not leak a half-open gateway session on login failure.
+			if (next != null) void next.destroy().catch(() => null);
+			throw error;
+		}
 	} catch (error) {
 		client = null;
 		return fail(error);
@@ -720,7 +729,9 @@ export async function joinDiscordVoice(
 			channelId,
 			guildId,
 			adapterCreator: guild.voiceAdapterCreator,
-			selfDeaf: true,
+			// Not self-deafened: a deafened bot receives no voice audio,
+			// which would silently break the receive/speaker display.
+			selfDeaf: false,
 			selfMute: false,
 		});
 		connection.subscribe(player);
@@ -1083,7 +1094,13 @@ export async function performDiscordAction(
 				const message = await fetchMessage();
 				if (!('id' in message)) return message;
 				const own = message.author?.id != null && message.author.id === active.user?.id;
-				if (!own || action !== 'message-delete') {
+				if (action !== 'message-delete') {
+					// Since 2026-02-23 pinning needs PIN_MESSAGES (1<<51);
+					// ManageMessages alone no longer suffices (Discord
+					// change log 2025-11-24 permission split).
+					const denied = missingPermission(guild, 'PinMessages', channel);
+					if (denied) return denied;
+				} else if (!own) {
 					const denied = missingPermission(guild, 'ManageMessages', channel);
 					if (denied) return denied;
 				}
@@ -1146,6 +1163,9 @@ export async function performDiscordAction(
 				const role =
 					roleId != null ? [...guild.roles.cache.values()].find((entry) => entry.id === roleId) : null;
 				if (role == null) return {ok: false, error: 'ロールを選択してください。'};
+				if (role.id === guild.id) {
+					return {ok: false, error: '@everyone ロールは付与／剥奪できません。'};
+				}
 				if (role.position >= (guild.members.me?.roles?.highest?.position ?? 0)) {
 					return {
 						ok: false,
@@ -1175,15 +1195,17 @@ export async function performDiscordAction(
 				if (!('id' in target)) return target;
 				const denied = missingPermission(guild, 'ManageChannels', target);
 				if (denied) return denied;
+				// Validate everything before mutating, so a bad slowmode
+				// value cannot leave a half-applied rename behind.
+				const slowmode = payloadNumber(payload, 'slowmodeSeconds');
+				if (slowmode != null && (slowmode < 0 || slowmode > 21600)) {
+					return {ok: false, error: '低速モードは0〜21600秒で指定してください。'};
+				}
 				const name = payloadText(payload, 'name', 100);
 				if (name != null) await target.setName?.(name, reason);
 				const topic = typeof payload.topic === 'string' ? payload.topic.slice(0, 1024) : null;
 				if (topic != null && target.type === 0) await target.setTopic?.(topic, reason);
-				const slowmode = payloadNumber(payload, 'slowmodeSeconds');
 				if (slowmode != null) {
-					if (slowmode < 0 || slowmode > 21600) {
-						return {ok: false, error: '低速モードは0〜21600秒で指定してください。'};
-					}
 					await target.setRateLimitPerUser?.(Math.floor(slowmode), reason);
 				}
 				return {ok: true, data: {channelId: target.id}};
@@ -1206,7 +1228,7 @@ export async function performDiscordAction(
 				const hours = payloadNumber(payload, 'maxAgeHours') ?? 24;
 				const maxUses = payloadNumber(payload, 'maxUses') ?? 0;
 				const invite = await target.createInvite({
-					maxAge: Math.max(0, Math.min(168, hours)) * 3600,
+					maxAge: Math.floor(Math.max(0, Math.min(168, hours)) * 3600),
 					maxUses: Math.max(0, Math.min(100, Math.floor(maxUses))),
 					unique: true,
 					reason,
