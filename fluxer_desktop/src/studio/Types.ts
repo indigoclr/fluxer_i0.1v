@@ -55,23 +55,23 @@ export interface ChannelStrip {
 	 * Built-in input preamp (always present, not removable): linear
 	 * gain 0-200%, default/unity 100% (50%=-6.0 dB, 150%=+3.5 dB,
 	 * 200%=+6.0 dB, 0%=silence), at the strip input before inserts.
-	 * Signal order: input -> input preamp -> inserts -> pre-fader
-	 * sends (ungated, for monitoring) -> mute -> fader -> gate ->
-	 * post-fader sends (gated, before the output preamp) -> output
-	 * preamp -> output. Gate threshold references the post-fader
-	 * level before the output preamp.
+	 * The preamps are the only always-on strip processors; the gate is
+	 * an optional built-in insert (builtinKind 'gate') that can sit
+	 * anywhere in the insert chain. Signal order: input -> input
+	 * preamp -> inserts -> pre-fader sends -> mute -> fader ->
+	 * post-fader sends -> output preamp -> output.
 	 */
 	readonly preampPercent?: number;
 	/**
 	 * Built-in output preamp: same 0-200% range, final trim after the
-	 * gate/post-fader sends, just before the output assignment. Trims
-	 * the main output only; send levels are unchanged.
+	 * post-fader sends, just before the output assignment. Trims the
+	 * main output only; send levels are unchanged.
 	 */
 	readonly outputPreampPercent?: number;
 	/**
-	 * Per-strip gate enable (input/bus strips only; master has no gate).
-	 * Gate parameters are the shared settings.gate* values. Default:
-	 * voice strip on, other input strips off.
+	 * Legacy per-strip gate enable, kept only as the migration source
+	 * for the gate insert (see ProfileStore.ts). Ignored after
+	 * migration; new profiles do not set it.
 	 */
 	readonly gateEnabled?: boolean;
 	/** Linked-fader group ('A' | 'B' | 'C'); absent/null = ungrouped. */
@@ -87,7 +87,7 @@ export interface StereoBus {
 	readonly pan: number;
 	/** Solo Safe: stays audible while other strips are soloed. */
 	readonly soloSafe?: boolean;
-	/** Per-bus gate enable (after the bus fader). Default off. */
+	/** Legacy per-bus gate enable; ignored after gate-insert migration. */
 	readonly gateEnabled?: boolean;
 	/** Built-in input preamp percent 0-200 (default/unity 100). */
 	readonly preampPercent?: number;
@@ -98,10 +98,10 @@ export interface StereoBus {
 /**
  * A single send: source or bus -> bus or destination.
  * Send semantics follow the mixer UI: a newly created send starts at
- * -inf (gainDb <= -60); pre-fader sends tap before mute/fader/gate
- * (ungated), post-fader sends tap after the gate and before the
- * output preamp (gated, unaffected by the output trim); send pan may
- * follow main pan.
+ * -inf (gainDb <= -60); pre-fader sends tap after the insert chain
+ * and before mute/fader, post-fader sends tap after the fader and
+ * before the output preamp (unaffected by the output trim); send pan
+ * may follow main pan.
  */
 export interface Route {
 	readonly id: string;
@@ -131,7 +131,13 @@ export interface Scene {
 	readonly placements: ReadonlyArray<SceneSourcePlacement>;
 }
 
-/** Gate only: other built-in processors were removed for lightness (2026-12-14). */
+/**
+ * Legacy always-on processor list. The only always-on strip processors
+ * are now the input/output preamps; the gate is an optional built-in
+ * insert (builtinKind 'gate', below) like the EQ / compressor /
+ * limiter. This list is retained so older profiles keep loading; new
+ * profiles leave it empty.
+ */
 export type VoiceFxProcessorKind = 'gate';
 
 export interface VoiceFxProcessor {
@@ -141,17 +147,360 @@ export interface VoiceFxProcessor {
 	readonly params: Readonly<Record<string, number>>;
 }
 
+/**
+ * Optional built-in insert plugins (2026-12-14, final): four kinds —
+ * an EQ of exactly three sections (each selectable HP / peaking / LP,
+ * defaulting HP -> peaking -> LP), a soft-knee compressor, a limiter
+ * with upward compression (signal below upwardThresholdDb is raised
+ * by up to upwardMaxBoostDb (0-18 dB) without raising peaks, so it can
+ * be used as a maximizer; upwardMaxBoostDb 0 dB is a protective
+ * limiter only) and a gate (threshold / attack / hold / release /
+ * range, stereo-linked, usable at any position in the chain). They
+ * share the insert chain with VST3 slots (max 16 slots total), need
+ * no plugin file, add zero latency (minimum-phase IIR / feedforward
+ * dynamics, no lookahead) and can never crash or be blacklisted.
+ * They are direct DSP nodes, not VST3 modules: no scan, helper
+ * process, classId or blacklist path. Distinct from the always-on
+ * strip preamps, which are not inserts.
+ */
+export type BuiltinPluginKind = 'eq' | 'compressor' | 'limiter' | 'gate';
+
+export type BuiltinPluginParams = Readonly<Record<string, number | boolean>>;
+
+export interface BuiltinPluginDef {
+	readonly kind: BuiltinPluginKind;
+	/** Display name used as the slot name. */
+	readonly label: string;
+	readonly description: string;
+	/** Built-ins are zero-latency by construction. */
+	readonly latencySamples: 0;
+}
+
+export const BUILTIN_PLUGIN_DEFS: Readonly<Record<BuiltinPluginKind, BuiltinPluginDef>> = {
+	eq: {
+		kind: 'eq',
+		label: '内蔵EQ',
+		description: '3セクションEQ（各セクションHP／ピーキング／LP切替、既定HP→ピーキング→LP）。追加レイテンシなし。',
+		latencySamples: 0,
+	},
+	compressor: {
+		kind: 'compressor',
+		label: '内蔵コンプレッサー',
+		description: 'ソフトニー・コンプレッサー（ピーク/RMS検出）。追加レイテンシなし。',
+		latencySamples: 0,
+	},
+	limiter: {
+		kind: 'limiter',
+		label: '内蔵リミッター',
+		description: 'アップワードコンプ: しきい値下を持ち上げ、ピークを上げず音量感を出すゼロレイテンシ・ピークリミッター（最大ブースト0〜18dB、0dBで保護用リミッター。シーリング／クリップ表示付き）。',
+		latencySamples: 0,
+	},
+	gate: {
+		kind: 'gate',
+		label: '内蔵ゲート',
+		description: 'ステレオリンク・ゲート（しきい値／アタック／ホールド／リリース／レンジ、開閉GR表示、チャタリング防止）。チェーン内任意位置に置ける。追加レイテンシなし。',
+		latencySamples: 0,
+	},
+};
+
+/**
+ * Neutral defaults: EQ / compressor / limiter are transparent at
+ * their defaults (EQ flat with sections 1/3 off and the peaking
+ * section 2 at 0 dB, compressor below typical voice level with no
+ * makeup, limiter ceiling -1 dBFS with upward max boost 0 dB, i.e. a
+ * protective limiter only). The gate defaults are the former strip
+ * gate's defaults (threshold -45 dB, range -60 dB closed attenuation),
+ * so a migrated gate sounds the same as before.
+ * EQ: exactly 3 sections, each type-selectable via sectionNType
+ * (0 = HP, 1 = peaking, 2 = LP), defaulting HP -> peaking -> LP.
+ * Gain/Q apply to peaking sections, slope (12/24 dB/oct) to HP/LP.
+ */
+export const DEFAULT_BUILTIN_PARAMS: Readonly<Record<BuiltinPluginKind, BuiltinPluginParams>> = {
+	eq: Object.freeze({
+		section1Type: 0,
+		section1Enabled: false,
+		section1Freq: 80,
+		section1GainDb: 0,
+		section1Q: 0.707,
+		section1Slope: 12,
+		section2Type: 1,
+		section2Enabled: true,
+		section2Freq: 1000,
+		section2GainDb: 0,
+		section2Q: 0.707,
+		section2Slope: 12,
+		section3Type: 2,
+		section3Enabled: false,
+		section3Freq: 18000,
+		section3GainDb: 0,
+		section3Q: 0.707,
+		section3Slope: 12,
+		outputTrimDb: 0,
+	}),
+	compressor: Object.freeze({
+		rms: false,
+		thresholdDb: -18,
+		ratio: 3,
+		kneeDb: 6,
+		attackMs: 10,
+		releaseMs: 120,
+		makeupDb: 0,
+	}),
+	limiter: Object.freeze({
+		ceilingDb: -1,
+		thresholdDb: -3,
+		releaseMs: 100,
+		upwardThresholdDb: -24,
+		upwardMaxBoostDb: 0,
+		upwardAttackMs: 100,
+		upwardReleaseMs: 300,
+	}),
+	gate: Object.freeze({
+		thresholdDb: -45,
+		attackMs: 2,
+		holdMs: 100,
+		releaseMs: 150,
+		rangeDb: -60,
+	}),
+};
+
+/** Inclusive [min, max] ranges; section types snap to 0/1/2, slopes to 12/24. */
+const BUILTIN_PARAM_RANGES: Readonly<Record<BuiltinPluginKind, Readonly<Record<string, readonly [number, number]>>>> = {
+	eq: {
+		section1Freq: [20, 20000],
+		section1GainDb: [-15, 15],
+		section1Q: [0.3, 10],
+		section2Freq: [20, 20000],
+		section2GainDb: [-15, 15],
+		section2Q: [0.3, 10],
+		section3Freq: [20, 20000],
+		section3GainDb: [-15, 15],
+		section3Q: [0.3, 10],
+		outputTrimDb: [-12, 12],
+	},
+	compressor: {
+		thresholdDb: [-60, 0],
+		ratio: [1, 20],
+		kneeDb: [0, 24],
+		attackMs: [0.1, 300],
+		releaseMs: [10, 1000],
+		makeupDb: [-12, 24],
+	},
+	limiter: {
+		ceilingDb: [-12, 0],
+		thresholdDb: [-24, 0],
+		releaseMs: [10, 1000],
+		upwardThresholdDb: [-60, 0],
+		// 0 dB = protective limiter only; above that, below-threshold
+		// signal is raised by at most this much, peaks unchanged.
+		upwardMaxBoostDb: [0, 18],
+		upwardAttackMs: [1, 1000],
+		upwardReleaseMs: [10, 2000],
+	},
+	gate: {
+		// Same ranges the legacy strip-gate settings UI offered, so
+		// migrated settings.gate* values are preserved as-is.
+		thresholdDb: [-80, 0],
+		attackMs: [0, 100],
+		holdMs: [0, 1000],
+		releaseMs: [10, 2000],
+		// Closed-state attenuation; 0 dB = gate never attenuates.
+		rangeDb: [-80, 0],
+	},
+};
+
+export function isBuiltinPluginKind(value: unknown): value is BuiltinPluginKind {
+	return value === 'eq' || value === 'compressor' || value === 'limiter' || value === 'gate';
+}
+
+/**
+ * Fill missing/invalid params from the defaults, clamp numerics to their
+ * safe ranges (section type snaps to 0/1/2, HP/LP slope to 12 or
+ * 24 dB/oct) and drop unknown
+ * keys, so a hand-edited or older profile can never destabilize the DSP.
+ */
+export function normalizeBuiltinParams(
+	kind: BuiltinPluginKind,
+	params: Readonly<Record<string, unknown>> | null | undefined,
+): BuiltinPluginParams {
+	const defaults = DEFAULT_BUILTIN_PARAMS[kind];
+	const ranges = BUILTIN_PARAM_RANGES[kind];
+	const normalized: Record<string, number | boolean> = {};
+	for (const [key, fallback] of Object.entries(defaults)) {
+		const value = params?.[key];
+		if (typeof fallback === 'boolean') {
+			normalized[key] = typeof value === 'boolean' ? value : fallback;
+		} else if (typeof value === 'number' && Number.isFinite(value)) {
+			if (/^section[123]Type$/.test(key)) {
+				normalized[key] = Math.min(2, Math.max(0, Math.round(value)));
+			} else if (/^section[123]Slope$/.test(key)) {
+				normalized[key] = value >= 18 ? 24 : 12;
+			} else {
+				const range = ranges[key];
+				normalized[key] = range == null ? value : Math.min(range[1], Math.max(range[0], value));
+			}
+		} else {
+			normalized[key] = fallback;
+		}
+	}
+	return normalized;
+}
+
 export interface Vst3PluginSlot {
 	readonly id: string;
-	/** VST3 class id when known; survives the plugin folder moving. */
+	/** VST3 class id when known; survives the plugin folder moving. Null for built-ins. */
 	readonly classId: string | null;
 	readonly name: string;
-	/** Last known path. May be stale after moving the portable folder. */
+	/** Last known path. May be stale after moving the portable folder. '' for built-ins. */
 	readonly path: string;
 	readonly enabled: boolean;
 	readonly bypassed: boolean;
-	/** Opaque plugin state, base64. Never contains licence secrets. */
+	/** Opaque plugin state, base64. Never contains licence secrets. Null for built-ins. */
 	readonly stateBase64: string | null;
+	/**
+	 * Set when this insert is a built-in plugin instead of a VST3 plugin.
+	 * Built-in slots have path '', classId/stateBase64 null, zero latency,
+	 * and are excluded from scanning, editors and the crash blacklist.
+	 * Absent/null = VST3 slot.
+	 */
+	readonly builtinKind?: BuiltinPluginKind | null;
+	/** Built-in parameters (see DEFAULT_BUILTIN_PARAMS); only for built-in slots. */
+	readonly builtinParams?: BuiltinPluginParams;
+}
+
+export function isBuiltinSlot(
+	slot: Pick<Vst3PluginSlot, 'builtinKind'> | null | undefined,
+): slot is {readonly builtinKind: BuiltinPluginKind} {
+	return slot != null && isBuiltinPluginKind(slot.builtinKind);
+}
+
+/** A fresh built-in insert slot with neutral default parameters. */
+export function createBuiltinSlot(kind: BuiltinPluginKind, id: string): Vst3PluginSlot {
+	return {
+		id,
+		classId: null,
+		name: BUILTIN_PLUGIN_DEFS[kind].label,
+		path: '',
+		enabled: true,
+		bypassed: false,
+		stateBase64: null,
+		builtinKind: kind,
+		builtinParams: {...DEFAULT_BUILTIN_PARAMS[kind]},
+	};
+}
+
+interface BiquadCoeffs {
+	readonly b0: number;
+	readonly b1: number;
+	readonly b2: number;
+	readonly a1: number;
+	readonly a2: number;
+}
+
+/**
+ * RBJ Audio EQ Cookbook biquad coefficients (a0 normalized to 1), the
+ * same formulas the native engine uses, so the UI curve is a view of the
+ * DSP rather than a separate approximation. Only the three EQ section
+ * types exist: high-pass, peaking and low-pass.
+ */
+function rbjBiquad(
+	type: 'highpass' | 'peaking' | 'lowpass',
+	freqHz: number,
+	q: number,
+	gainDb: number,
+	sampleRate: number,
+): BiquadCoeffs {
+	const freq = Math.min(Math.max(freqHz, 10), sampleRate / 2 - 10);
+	const w0 = (2 * Math.PI * freq) / sampleRate;
+	const cosW0 = Math.cos(w0);
+	const alpha = Math.sin(w0) / (2 * Math.max(q, 0.01));
+	const a = 10 ** (gainDb / 40);
+	let b0: number;
+	let b1: number;
+	let b2: number;
+	let a0: number;
+	let a1: number;
+	let a2: number;
+	switch (type) {
+		case 'highpass':
+			b0 = (1 + cosW0) / 2;
+			b1 = -(1 + cosW0);
+			b2 = (1 + cosW0) / 2;
+			a0 = 1 + alpha;
+			a1 = -2 * cosW0;
+			a2 = 1 - alpha;
+			break;
+		case 'lowpass':
+			b0 = (1 - cosW0) / 2;
+			b1 = 1 - cosW0;
+			b2 = (1 - cosW0) / 2;
+			a0 = 1 + alpha;
+			a1 = -2 * cosW0;
+			a2 = 1 - alpha;
+			break;
+		case 'peaking':
+			b0 = 1 + alpha * a;
+			b1 = -2 * cosW0;
+			b2 = 1 - alpha * a;
+			a0 = 1 + alpha / a;
+			a1 = -2 * cosW0;
+			a2 = 1 - alpha / a;
+			break;
+	}
+	return {b0: b0 / a0, b1: b1 / a0, b2: b2 / a0, a1: a1 / a0, a2: a2 / a0};
+}
+
+/** Magnitude response in dB of one biquad at `freqHz`. */
+function biquadResponseDb(coeffs: BiquadCoeffs, freqHz: number, sampleRate: number): number {
+	const w = (2 * Math.PI * freqHz) / sampleRate;
+	const cosW = Math.cos(w);
+	const sinW = Math.sin(w);
+	const cos2W = Math.cos(2 * w);
+	const sin2W = Math.sin(2 * w);
+	const numRe = coeffs.b0 + coeffs.b1 * cosW + coeffs.b2 * cos2W;
+	const numIm = -(coeffs.b1 * sinW + coeffs.b2 * sin2W);
+	const denRe = 1 + coeffs.a1 * cosW + coeffs.a2 * cos2W;
+	const denIm = -(coeffs.a1 * sinW + coeffs.a2 * sin2W);
+	const magnitude = Math.hypot(numRe, numIm) / Math.max(Math.hypot(denRe, denIm), 1e-12);
+	return 20 * Math.log10(Math.max(magnitude, 1e-9));
+}
+
+/**
+ * Combined magnitude response (dB) of the built-in EQ at `freqHz`, in
+ * signal order sections 1 -> 2 -> 3 (each HP cascade, peaking or LP
+ * cascade per its type; 12 dB/oct = one Butterworth biquad, 24 dB/oct
+ * = two cascaded), then the output trim, from the same RBJ
+ * coefficients as the audio path. For the UI response curve.
+ */
+export function eqResponseDb(
+	params: Readonly<Record<string, unknown>> | null | undefined,
+	freqHz: number,
+	sampleRate = 48000,
+): number {
+	const p = normalizeBuiltinParams('eq', params);
+	const freq = Math.min(Math.max(freqHz, 1), sampleRate / 2 - 1);
+	const num = (key: string): number => p[key] as number;
+	let totalDb = num('outputTrimDb');
+	const sections: Array<BiquadCoeffs> = [];
+	// Butterworth cascade Qs: 12 dB/oct = [0.7071], 24 dB/oct = [0.5412, 1.3065].
+	const cascadeQs = (slope: number): Array<number> => (slope >= 24 ? [0.5412, 1.3065] : [0.7071]);
+	for (const n of [1, 2, 3]) {
+		if (p[`section${n}Enabled`] !== true) continue;
+		const type = num(`section${n}Type`);
+		if (type === 1) {
+			sections.push(
+				rbjBiquad('peaking', num(`section${n}Freq`), num(`section${n}Q`), num(`section${n}GainDb`), sampleRate),
+			);
+		} else {
+			for (const q of cascadeQs(num(`section${n}Slope`))) {
+				sections.push(rbjBiquad(type === 2 ? 'lowpass' : 'highpass', num(`section${n}Freq`), q, 0, sampleRate));
+			}
+		}
+	}
+	for (const section of sections) {
+		totalDb += biquadResponseDb(section, freq, sampleRate);
+	}
+	return totalDb;
 }
 
 export interface VoiceFxChain {
@@ -236,18 +585,31 @@ export interface StudioSettings {
 	readonly discordGainDb: number;
 	readonly voiceFxDryWet: number;
 	readonly voiceFxBypassed: boolean;
+	/**
+	 * Legacy strip-gate settings, kept only as the migration source for
+	 * the gate insert. Ignored once gateInsertMigrated is true; the
+	 * gate insert's own builtinParams are authoritative from then on.
+	 */
 	readonly gateEnabled: boolean;
 	readonly gateThresholdDb: number;
 	readonly gateAttackMs: number;
 	readonly gateHoldMs: number;
 	readonly gateReleaseMs: number;
+	/**
+	 * True once the legacy strip gate has been migrated to a gate
+	 * insert (or the profile was created after that change, with no
+	 * gate). Absent/false in an existing profile triggers the one-time
+	 * migration in ProfileStore.ts; once true the gate insert is never
+	 * re-added, so deleting it stays deleted.
+	 */
+	readonly gateInsertMigrated?: boolean;
 	readonly masterGainDb: number;
 	readonly masterMuted: boolean;
 	/** -1 (full left) .. 0 (centre) .. 1 (full right). */
 	readonly masterPan: number;
 	/** Master Solo Safe: master stays audible while strips are soloed. */
 	readonly masterSoloSafe: boolean;
-	/** Master output preamp percent 0-200 (master has no input preamp/gate). */
+	/** Master output preamp percent 0-200 (master has no input preamp). */
 	readonly masterOutputPreampPercent: number;
 	/** Mixer view (Mix Window Views style), shared by panel and settings tab. */
 	readonly mixerShowInserts: boolean;
@@ -320,6 +682,10 @@ export const DEFAULT_STUDIO_SETTINGS: StudioSettings = {
 	gateAttackMs: 2,
 	gateHoldMs: 100,
 	gateReleaseMs: 150,
+	// Default false: settings alone do not claim the migration ran.
+	// defaultStudioProfile() overrides this to true (new profile, no
+	// gate), and ProfileStore sets it true after migrating an old one.
+	gateInsertMigrated: false,
 	masterGainDb: 0,
 	masterMuted: false,
 	masterPan: 0,
@@ -418,8 +784,8 @@ export function defaultStudioProfile(): StudioProfile {
 		version: STUDIO_PROFILE_VERSION,
 		sources: [voiceMic, dawShare],
 		strips: [
-			{sourceId: voiceMic.id, gainDb: 0, muted: false, solo: false, pan: 0, monitor: false, monitorGainDb: 0, busAssignment: 'mix', preampPercent: 100, outputPreampPercent: 100, gateEnabled: true},
-			{sourceId: dawShare.id, gainDb: 0, muted: false, solo: false, pan: 0, monitor: false, monitorGainDb: 0, busAssignment: 'mix', preampPercent: 100, outputPreampPercent: 100, gateEnabled: false},
+			{sourceId: voiceMic.id, gainDb: 0, muted: false, solo: false, pan: 0, monitor: false, monitorGainDb: 0, busAssignment: 'mix', preampPercent: 100, outputPreampPercent: 100},
+			{sourceId: dawShare.id, gainDb: 0, muted: false, solo: false, pan: 0, monitor: false, monitorGainDb: 0, busAssignment: 'mix', preampPercent: 100, outputPreampPercent: 100},
 		],
 		buses: [liveBus, ...extraBuses],
 		// Voice Mic goes to the Fluxer call only. DAW Share goes to the live
@@ -434,14 +800,9 @@ export function defaultStudioProfile(): StudioProfile {
 		activeSceneId: 'scene-main',
 		voiceFx: {
 			inputDeviceId: null,
-			processors: [
-				{
-					id: 'gate',
-					kind: 'gate',
-					enabled: true,
-					params: {thresholdDb: -45, attackMs: 2, holdMs: 100, releaseMs: 150},
-				},
-			],
+			// New profiles have no gate: the gate is an optional insert
+			// the user adds, not an always-on strip processor.
+			processors: [],
 			vst3Slots: [],
 			dryWet: 1,
 			bypassed: false,
@@ -450,6 +811,8 @@ export function defaultStudioProfile(): StudioProfile {
 		discord: {applicationId: null, guildId: null, voiceChannelId: null, tokenSecretName: 'discord-bot-token', gainDb: 0},
 		sampleRate: 48000,
 		vst3Blacklist: [],
-		settings: DEFAULT_STUDIO_SETTINGS,
+		// Born migrated: no legacy strip gate to convert, and the gate
+		// insert must not be auto-added on first load.
+		settings: {...DEFAULT_STUDIO_SETTINGS, gateInsertMigrated: true},
 	};
 }
