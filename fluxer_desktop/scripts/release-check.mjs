@@ -9,15 +9,13 @@ import {parseArgs} from 'node:util';
 
 const CHANNEL_DATA_DIRECTORIES = Object.freeze({
 	stable: 'fluxer',
-	canary: 'fluxercanary',
-	development: 'fluxerdevelopment',
 });
 const SERVED_RENDERER_PATTERN = /Serving the renderer: source=(\S+) version=(\S+) bundled=(\S+)/gu;
 const REPORTED_BUILD_PATTERN = /The renderer reported its build: (.+)$/gmu;
 const REPORTED_WEB_VERSION_PATTERN = /\bWeb (\d+\.\d+\.\d+)\b/u;
 const POLL_INTERVAL_MS = 500;
 const QUIT_GRACE_MS = 8000;
-const USAGE = `Usage: node scripts/release-check.mjs --app <packaged app> --channel <stable|canary|development> --expect-renderer <version>
+const USAGE = `Usage: node scripts/release-check.mjs --app <packaged app> --channel <stable> --expect-renderer <version>
 
 Runs a packaged desktop shell in a throwaway portable profile and fails unless the renderer
 it serves, and the renderer that reports back from the window, are both the expected version.
