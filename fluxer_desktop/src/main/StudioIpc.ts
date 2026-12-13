@@ -30,9 +30,9 @@ import {locateStudioEngineBinary, StudioEngine} from '@electron/main/StudioEngin
 import {execFile} from 'node:child_process';
 import * as os from 'node:os';
 import {openStudioWindow} from '@electron/main/StudioWindow';
-import {IDLE_ACTIVITY, PowerManager, type ActivityState} from '@electron/studio/Activity';
+import {ActivityAggregator, IDLE_ACTIVITY, PowerManager, type ActivityReport, type ActivityState} from '@electron/studio/Activity';
 import {dbToGain} from '@electron/studio/Mixer';
-import {isBuiltinSlot, type StudioProfile} from '@electron/studio/Types';
+import {defaultStudioProfile, isBuiltinSlot, type StudioProfile} from '@electron/studio/Types';
 import {app, BrowserWindow, ipcMain} from 'electron';
 
 const logger = createChildLogger('StudioIpc');
@@ -177,7 +177,47 @@ function machineLoad(): StudioMachineLoad {
 
 let registered = false;
 const powerManager = new PowerManager();
+const activityAggregator = new ActivityAggregator();
 let lastActivity: ActivityState = IDLE_ACTIVITY;
+
+/**
+ * Apply an activity report from one surface (voice connection, mixer,
+ * settings, manual test, Discord) and drive the engine. Transitions
+ * are logged with their owners so "engine stopped in a call" is
+ * diagnosable from the log/status instead of silent. Never throws:
+ * a profile that cannot be loaded yet falls back to the cached or
+ * default profile so joining a call still starts the engine.
+ */
+function applyActivityReport(report: ActivityReport, profile?: StudioProfile): ActivityState {
+	const previous = lastActivity;
+	lastActivity = activityAggregator.update(report);
+	const changed = JSON.stringify(previous) !== JSON.stringify(lastActivity);
+	if (changed) {
+		logger.info('Studio activity changed', {
+			source: report.source ?? 'legacy',
+			activity: lastActivity,
+			activeSources: activityAggregator.activeSources(),
+		});
+	}
+	powerManager.update(lastActivity, Date.now());
+	let effectiveProfile = profile ?? cachedProfile;
+	if (effectiveProfile == null) {
+		try {
+			const configured = getConfiguredUserDataPaths();
+			effectiveProfile =
+				configured != null ? loadStudioProfile(configured.base).profile : defaultStudioProfile();
+			cachedProfile = effectiveProfile;
+		} catch (error) {
+			logger.warn('Studio profile unavailable for activity; using defaults', {
+				message: error instanceof Error ? error.message : String(error),
+			});
+			effectiveProfile = defaultStudioProfile();
+		}
+	}
+	studioEngine.setActivity(lastActivity, effectiveProfile);
+	broadcastBridgeState();
+	return lastActivity;
+}
 /** Last known profile, so the realtime PCM path never touches disk. */
 let cachedProfile: StudioProfile | null = null;
 
@@ -316,7 +356,7 @@ function persistBlacklistedSlots(
  * close-to-quit never leaves the engine/Bot running (2026-12-14).
  */
 export function shutdownStudio(): void {
-	lastActivity = IDLE_ACTIVITY;
+	lastActivity = activityAggregator.reset();
 	studioEngine.shutdownNow();
 	disconnectDiscordBot();
 }
@@ -495,35 +535,23 @@ export function registerStudioIpcHandlers(): void {
 		if (status.connected) {
 			// A connected Bot is a sending destination: wake the engine so
 			// live-bus PCM actually flows to it.
-			lastActivity = {...lastActivity, discordSending: true};
-			powerManager.update(lastActivity, Date.now());
-			studioEngine.setActivity(lastActivity, currentProfile());
+			applyActivityReport({source: 'discord', discordSending: true}, currentProfile());
 		}
 		return status;
 	});
 	ipcMain.handle(STUDIO_IPC_CHANNELS.discordDisconnect, () => {
 		disconnectDiscordBot();
 		if (lastActivity.discordSending) {
-			lastActivity = {...lastActivity, discordSending: false};
-			powerManager.update(lastActivity, Date.now());
-			studioEngine.setActivity(lastActivity, currentProfile());
+			applyActivityReport({source: 'discord', discordSending: false}, currentProfile());
 		}
 		return {ok: true};
 	});
 	ipcMain.handle(STUDIO_IPC_CHANNELS.updateActivity, (_event, raw: unknown) => {
-		const a = (raw ?? {}) as Partial<ActivityState>;
-		// Partial merge: mixer/settings only report UI visibility and
-		// must not clear call/live flags owned by other surfaces.
-		lastActivity = {
-			inCall: typeof a.inCall === 'boolean' ? a.inCall : lastActivity.inCall,
-			liveSharing: typeof a.liveSharing === 'boolean' ? a.liveSharing : lastActivity.liveSharing,
-			discordSending: typeof a.discordSending === 'boolean' ? a.discordSending : lastActivity.discordSending,
-			studioUiVisible: typeof a.studioUiVisible === 'boolean' ? a.studioUiVisible : lastActivity.studioUiVisible,
-		};
-		const plan = powerManager.update(lastActivity, Date.now());
-		studioEngine.setActivity(lastActivity, currentProfile());
-		broadcastBridgeState();
-		return plan;
+		// Per-source ownership (ActivityAggregator): the voice
+		// connection owns inCall, mixer/settings own their UI
+		// visibility, manual test toggles own the manual flags.
+		applyActivityReport((raw ?? {}) as ActivityReport);
+		return powerManager.update(lastActivity, Date.now());
 	});
 	ipcMain.handle(STUDIO_IPC_CHANNELS.powerPlan, () => powerManager.update(lastActivity, Date.now()));
 	ipcMain.handle(STUDIO_IPC_CHANNELS.clearBlacklist, () => {
@@ -534,7 +562,10 @@ export function registerStudioIpcHandlers(): void {
 		studioEngine.configure(profile);
 		return {profile};
 	});
-	ipcMain.handle(STUDIO_IPC_CHANNELS.engineStatus, () => studioEngine.getStatus());
+	ipcMain.handle(STUDIO_IPC_CHANNELS.engineStatus, () => ({
+		...studioEngine.getStatus(),
+		activeSources: activityAggregator.activeSources(),
+	}));
 	ipcMain.handle(STUDIO_IPC_CHANNELS.openEditor, (_event, raw: unknown) => {
 		if (typeof raw !== 'string' || raw.length === 0) {
 			return {ok: false, error: 'スロットIDが指定されていません。'};
