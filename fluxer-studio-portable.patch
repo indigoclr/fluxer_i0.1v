@@ -1,7 +1,7 @@
 From 9001e5bc8f9444558a54bba1f9399634870a5260 Mon Sep 17 00:00:00 2001
 From: Muse <muse@localhost>
 Date: Sun, 13 Dec 2026 17:58:43 +0900
-Subject: [PATCH 01/10] feat(desktop): portable data foundation with host
+Subject: [PATCH 01/12] feat(desktop): portable data foundation with host
  isolation
 
 ---
@@ -904,7 +904,7 @@ index e30a181..0afe53e 100644
 From 917836e2d77c25c1d7a29f4eb21323d49827fbf7 Mon Sep 17 00:00:00 2001
 From: Muse <muse@localhost>
 Date: Sun, 13 Dec 2026 18:07:59 +0900
-Subject: [PATCH 02/10] feat(desktop): studio core for scenes, mixer, voice fx,
+Subject: [PATCH 02/12] feat(desktop): studio core for scenes, mixer, voice fx,
  daw share, discord
 
 ---
@@ -2708,7 +2708,7 @@ index 0000000..dae1023
 From 0deb1f3d7e96f5a62d1823d22f402656ca07996e Mon Sep 17 00:00:00 2001
 From: Muse <muse@localhost>
 Date: Sun, 13 Dec 2026 18:08:24 +0900
-Subject: [PATCH 03/10] feat(desktop): studio IPC and portable packaging script
+Subject: [PATCH 03/12] feat(desktop): studio IPC and portable packaging script
 
 ---
  fluxer_desktop/scripts/package-portable.mjs | 66 ++++++++++++++++++
@@ -2904,7 +2904,7 @@ index d88425d..330f8ad 100644
 From adfbd5daaec33fb1086189e99789fa15dcbe327c Mon Sep 17 00:00:00 2001
 From: Muse <muse@localhost>
 Date: Sun, 13 Dec 2026 18:15:23 +0900
-Subject: [PATCH 04/10] docs(desktop): studio portable design/status and
+Subject: [PATCH 04/12] docs(desktop): studio portable design/status and
  portable release CI
 
 ---
@@ -3074,7 +3074,7 @@ index 0000000..4c75b4c
 From 5c3a0ebc461ecd30601768b3dba184b6f255df4b Mon Sep 17 00:00:00 2001
 From: Muse <muse@localhost>
 Date: Sun, 13 Dec 2026 18:22:37 +0900
-Subject: [PATCH 05/10] docs(desktop): living specification and upstream
+Subject: [PATCH 05/12] docs(desktop): living specification and upstream
  maintenance guide
 
 ---
@@ -3313,7 +3313,7 @@ index 0000000..d01212d
 From d1c9408da6fb09f25fa3f9983a89b5687019d9cf Mon Sep 17 00:00:00 2001
 From: Muse <muse@localhost>
 Date: Sun, 13 Dec 2026 18:24:44 +0900
-Subject: [PATCH 06/10] feat(app): remove plutonium shop, gifts, neko, help
+Subject: [PATCH 06/12] feat(app): remove plutonium shop, gifts, neko, help
  centre, built-in noise suppression
 
 ---
@@ -297485,7 +297485,7 @@ index d01212d..fdf0a98 100644
 From e9873581a8398edfd3585a2bb58c02c5a1c763e9 Mon Sep 17 00:00:00 2001
 From: Muse <muse@localhost>
 Date: Sun, 13 Dec 2026 18:32:21 +0900
-Subject: [PATCH 07/10] feat(desktop): windows-first pro tools share preset,
+Subject: [PATCH 07/12] feat(desktop): windows-first pro tools share preset,
  discord bot token setup, studio window
 
 ---
@@ -298323,7 +298323,7 @@ index 0000000..156ecde
 From fe2a3575ff13461e13b92a745906ca6f0c29584e Mon Sep 17 00:00:00 2001
 From: Muse <muse@localhost>
 Date: Sun, 13 Dec 2026 18:32:43 +0900
-Subject: [PATCH 08/10] feat(desktop): discord bot voice adapter with encrypted
+Subject: [PATCH 08/12] feat(desktop): discord bot voice adapter with encrypted
  token and connection test
 
 ---
@@ -298559,7 +298559,7 @@ index 0f963db..dcab9e4 100644
 From 65f9dcb5f8c534e01b3be20fcdeca0d235ba642b Mon Sep 17 00:00:00 2001
 From: Muse <muse@localhost>
 Date: Sun, 13 Dec 2026 09:50:03 +0000
-Subject: [PATCH 09/10] ci(desktop): windows-first portable release with
+Subject: [PATCH 09/12] ci(desktop): windows-first portable release with
  explicit rust setup
 
 ---
@@ -298680,7 +298680,7 @@ index 1f771fb..b2fd2b5 100644
 From be0958f851673acf2e7452b289905ec99188ed16 Mon Sep 17 00:00:00 2001
 From: Muse <muse@localhost>
 Date: Sun, 13 Dec 2026 18:56:47 +0900
-Subject: [PATCH 10/10] feat(desktop): vst3 chain up to 16 slots with
+Subject: [PATCH 10/12] feat(desktop): vst3 chain up to 16 slots with
  per-plugin bypass
 
 ---
@@ -298880,6 +298880,494 @@ index 156ecde..f335574 100644
 +		expect(state.status).toBe('active');
 +		expect(state.failedSlotIds).toEqual(['slot-5']);
 +		expect(state.totalLatencySamples).toBe(11 * 64);
++		controller.dispose();
++	});
++});
+-- 
+2.43.0
+
+
+From d8f6db6ff7da1deb2369a607d935f7331eab4db9 Mon Sep 17 00:00:00 2001
+From: Muse <muse@localhost>
+Date: Sun, 13 Dec 2026 19:09:47 +0900
+Subject: [PATCH 11/12] feat(desktop): lightweight packaging strip and
+ stability guards
+
+---
+ fluxer_desktop/docs/SPEC.md                   | 12 +++
+ fluxer_desktop/scripts/package-portable.mjs   | 32 ++++++++
+ fluxer_desktop/src/studio/Stability.ts        | 77 +++++++++++++++++++
+ .../src/studio/WindowsDiscord.test.ts         | 30 ++++++++
+ 4 files changed, 151 insertions(+)
+ create mode 100644 fluxer_desktop/src/studio/Stability.ts
+
+diff --git a/fluxer_desktop/docs/SPEC.md b/fluxer_desktop/docs/SPEC.md
+index 3cd321b..6ea1778 100644
+--- a/fluxer_desktop/docs/SPEC.md
++++ b/fluxer_desktop/docs/SPEC.md
+@@ -156,6 +156,18 @@ instead of blocking, so work in progress is never lost.
+ - Builds are unsigned for now (no certificate); SmartScreen guidance
+   is in `PORTABLE.md`. Verify SHA-256 before running.
+ 
++## 6.2 Lightweight and stability (2026-12-13)
++
++- Removed features (Phase 7) cut ~12.4 MB of source/assets including
++  the ~24 MB noise-suppression models in the real tree.
++- Portable packaging strips source maps and Electron locales other
++  than en-US/ja, and reports the bytes saved.
++- Optional paths fail independently: VST3 per-plugin bypass, Discord
++  reconnect backoff + circuit breaker, helper heartbeat watchdog
++  (`src/studio/Stability.ts`). A failure never takes the call down.
++- Profile saves are atomic with backup; portable preflight refuses
++  silent fallback. Windows-only CI keeps the build surface small.
++
+ ## 7. Change log
+ 
+ - 2026-12-13: portable-release CI made Windows-first (x64/arm64) with explicit Rust setup; mac/Linux entries parked with their prerequisites documented in the workflow header.
+diff --git a/fluxer_desktop/scripts/package-portable.mjs b/fluxer_desktop/scripts/package-portable.mjs
+index a9268d1..98770dc 100644
+--- a/fluxer_desktop/scripts/package-portable.mjs
++++ b/fluxer_desktop/scripts/package-portable.mjs
+@@ -40,6 +40,38 @@ fs.rmSync(stage, {recursive: true, force: true});
+ fs.mkdirSync(stage, {recursive: true});
+ fs.cpSync(input, stage, {recursive: true});
+ 
++// Lightweighting: drop source maps and Electron locales other than
++// English/Japanese from the staged copy (never from the input). The
++// app itself is untouched; this only removes files it does not load
++// for our supported UI languages. Report what was saved.
++let strippedBytes = 0;
++let strippedFiles = 0;
++function stripWalk(dir) {
++	for (const entry of fs.readdirSync(dir, {withFileTypes: true})) {
++		const full = path.join(dir, entry.name);
++		if (entry.isDirectory()) {
++			stripWalk(full);
++		} else if (entry.name.endsWith('.map')) {
++			strippedBytes += fs.statSync(full).size;
++			strippedFiles++;
++			fs.rmSync(full);
++		}
++	}
++}
++stripWalk(stage);
++const localesDir = path.join(stage, 'locales');
++if (fs.existsSync(localesDir)) {
++	for (const file of fs.readdirSync(localesDir)) {
++		if (!/^(en-US|ja)\.pak$/.test(file)) {
++			const full = path.join(localesDir, file);
++			strippedBytes += fs.statSync(full).size;
++			strippedFiles++;
++			fs.rmSync(full);
++		}
++	}
++}
++console.log(`Stripped ${strippedFiles} files (${(strippedBytes / 1024 / 1024).toFixed(1)} MiB) for lightweight portable build`);
++
+ // Portable marker + data directory + docs, next to the executable.
+ fs.writeFileSync(path.join(stage, '.portable'), '');
+ fs.mkdirSync(path.join(stage, 'data'), {recursive: true});
+diff --git a/fluxer_desktop/src/studio/Stability.ts b/fluxer_desktop/src/studio/Stability.ts
+new file mode 100644
+index 0000000..2a06317
+--- /dev/null
++++ b/fluxer_desktop/src/studio/Stability.ts
+@@ -0,0 +1,77 @@
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++/**
++ * Stability helpers shared by the studio paths. The design rule: a
++ * failing optional path (Discord, VST3 helper, DAW capture) must never
++ * take the Fluxer call down, and retries must back off instead of
++ * hammering. Everything here is pure and unit-tested.
++ */
++
++/** Exponential backoff with cap and jitter, for reconnect attempts. */
++export function reconnectDelayMs(attempt: number, options: {baseMs?: number; maxMs?: number; jitter?: number} = {}): number {
++	const base = options.baseMs ?? 1000;
++	const max = options.maxMs ?? 60000;
++	const jitter = options.jitter ?? 0.2;
++	const exponential = Math.min(max, base * 2 ** Math.max(0, attempt));
++	// Deterministic jitter from the attempt count keeps tests stable;
++	// callers may pass their own random source via jitter=0.
++	const factor = 1 + jitter * (((attempt * 37) % 10) / 10 - 0.5) * 2;
++	return Math.round(exponential * factor);
++}
++
++/** Circuit breaker: opens after repeated failures, half-opens after cooldown. */
++export class CircuitBreaker {
++	private failures = 0;
++	private openedAt: number | null = null;
++	private readonly threshold: number;
++	private readonly cooldownMs: number;
++
++	public constructor(options: {threshold?: number; cooldownMs?: number} = {}) {
++		this.threshold = options.threshold ?? 3;
++		this.cooldownMs = options.cooldownMs ?? 30000;
++	}
++
++	public canAttempt(now: number): boolean {
++		if (this.openedAt == null) return true;
++		return now - this.openedAt >= this.cooldownMs;
++	}
++
++	public recordSuccess(): void {
++		this.failures = 0;
++		this.openedAt = null;
++	}
++
++	public recordFailure(now: number): void {
++		this.failures++;
++		if (this.failures >= this.threshold) {
++			this.openedAt = now;
++		}
++	}
++
++	public get isOpen(): boolean {
++		return this.openedAt != null;
++	}
++}
++
++/**
++ * Watchdog for realtime helpers: if no heartbeat arrives within the
++ * window, the path is considered dead and the caller falls back
++ * (dry bypass / silence-free mute) instead of hanging.
++ */
++export class HeartbeatWatchdog {
++	private lastBeat: number;
++	private readonly windowMs: number;
++
++	public constructor(windowMs = 3000, now = 0) {
++		this.windowMs = windowMs;
++		this.lastBeat = now;
++	}
++
++	public beat(now: number): void {
++		this.lastBeat = now;
++	}
++
++	public isAlive(now: number): boolean {
++		return now - this.lastBeat <= this.windowMs;
++	}
++}
+diff --git a/fluxer_desktop/src/studio/WindowsDiscord.test.ts b/fluxer_desktop/src/studio/WindowsDiscord.test.ts
+index f335574..87da012 100644
+--- a/fluxer_desktop/src/studio/WindowsDiscord.test.ts
++++ b/fluxer_desktop/src/studio/WindowsDiscord.test.ts
+@@ -134,3 +134,33 @@ describe('VST3 chain of 10+ plugins', () => {
+ 		controller.dispose();
+ 	});
+ });
++
++import {CircuitBreaker, HeartbeatWatchdog, reconnectDelayMs} from './Stability';
++
++describe('stability helpers', () => {
++	it('backs off reconnect attempts with a cap', () => {
++		expect(reconnectDelayMs(0, {jitter: 0})).toBe(1000);
++		expect(reconnectDelayMs(3, {jitter: 0})).toBe(8000);
++		expect(reconnectDelayMs(20, {jitter: 0})).toBe(60000);
++	});
++
++	it('opens the circuit after repeated failures and cools down', () => {
++		const breaker = new CircuitBreaker({threshold: 3, cooldownMs: 30000});
++		breaker.recordFailure(0);
++		breaker.recordFailure(1);
++		expect(breaker.canAttempt(2)).toBe(true);
++		breaker.recordFailure(2);
++		expect(breaker.isOpen).toBe(true);
++		expect(breaker.canAttempt(1000)).toBe(false);
++		expect(breaker.canAttempt(40000)).toBe(true);
++		breaker.recordSuccess();
++		expect(breaker.isOpen).toBe(false);
++	});
++
++	it('watchdog detects a dead helper', () => {
++		const watchdog = new HeartbeatWatchdog(3000, 0);
++		watchdog.beat(1000);
++		expect(watchdog.isAlive(3999)).toBe(true);
++		expect(watchdog.isAlive(4001)).toBe(false);
++	});
++});
+-- 
+2.43.0
+
+
+From 71b3126e76f84689b6c2cb6b5914cac3306015ca Mon Sep 17 00:00:00 2001
+From: Muse <muse@localhost>
+Date: Sun, 13 Dec 2026 19:17:36 +0900
+Subject: [PATCH 12/12] feat(desktop): activity power management, plugins
+ inactive outside calls
+
+---
+ fluxer_desktop/docs/SPEC.md                   |   8 ++
+ fluxer_desktop/src/studio/Activity.ts         | 123 ++++++++++++++++++
+ fluxer_desktop/src/studio/Vst3Host.ts         |  34 +++++
+ .../src/studio/WindowsDiscord.test.ts         |  57 ++++++++
+ 4 files changed, 222 insertions(+)
+ create mode 100644 fluxer_desktop/src/studio/Activity.ts
+
+diff --git a/fluxer_desktop/docs/SPEC.md b/fluxer_desktop/docs/SPEC.md
+index 6ea1778..af7cf52 100644
+--- a/fluxer_desktop/docs/SPEC.md
++++ b/fluxer_desktop/docs/SPEC.md
+@@ -168,6 +168,14 @@ instead of blocking, so work in progress is never lost.
+ - Profile saves are atomic with backup; portable preflight refuses
+   silent fallback. Windows-only CI keeps the build surface small.
+ 
++- CPU/memory: activity-based power management
++  (`src/studio/Activity.ts`). Not in a call = all VST3 plugins
++  bypassed and unloaded (helper exits, memory returned), Voice FX /
++  DAW capture / compositing / meters inactive. Only the paths in use
++  wake; deactivation is debounced (10 s grace) to avoid load/unload
++  thrash, activation is immediate and audio passes dry until the
++  chain is active, so savings never risk call stability.
++
+ ## 7. Change log
+ 
+ - 2026-12-13: portable-release CI made Windows-first (x64/arm64) with explicit Rust setup; mac/Linux entries parked with their prerequisites documented in the workflow header.
+diff --git a/fluxer_desktop/src/studio/Activity.ts b/fluxer_desktop/src/studio/Activity.ts
+new file mode 100644
+index 0000000..3523d24
+--- /dev/null
++++ b/fluxer_desktop/src/studio/Activity.ts
+@@ -0,0 +1,123 @@
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++/**
++ * Activity-based power management.
++ *
++ * Rule: nothing studio-related burns CPU or holds memory while it is
++ * not in use, and stability always wins over savings.
++ *
++ * - Not in a call: every VST3 plugin is bypassed and the helper
++ *   process is stopped after a short grace period, so plugins use
++ *   zero CPU and their memory is returned to the OS. Voice FX DSP,
++ *   DAW capture, scene compositing and meters are likewise inactive.
++ * - In a call: only the voice chain wakes. DAW Share capture runs
++ *   only while sharing; scene compositing only while live; the
++ *   Discord adapter only while sending.
++ * - Transitions are debounced with a grace period so joining/leaving
++ *   or brief mutes do not thrash plugin load/unload, and waking is
++ *   demand-driven: audio passes dry until the chain reports active,
++ *   so a slow plugin can never block or silence the call.
++ */
++
++export interface ActivityState {
++	readonly inCall: boolean;
++	readonly liveSharing: boolean;
++	readonly discordSending: boolean;
++	readonly studioUiVisible: boolean;
++}
++
++export interface PowerPlan {
++	/** Run VST3 plugins (false = all bypassed, helper stopped). */
++	readonly vst3Active: boolean;
++	readonly voiceFxActive: boolean;
++	readonly dawCaptureActive: boolean;
++	readonly sceneCompositingActive: boolean;
++	readonly discordAdapterActive: boolean;
++	/** Meter update rate; 0 = meters off. */
++	readonly meterFps: number;
++}
++
++export const IDLE_ACTIVITY: ActivityState = {
++	inCall: false,
++	liveSharing: false,
++	discordSending: false,
++	studioUiVisible: false,
++};
++
++export function powerPlanFor(activity: ActivityState): PowerPlan {
++	const sharing = activity.liveSharing || activity.discordSending;
++	return {
++		vst3Active: activity.inCall,
++		voiceFxActive: activity.inCall,
++		dawCaptureActive: sharing,
++		sceneCompositingActive: activity.liveSharing,
++		discordAdapterActive: activity.discordSending,
++		meterFps: activity.studioUiVisible ? (activity.inCall || sharing ? 30 : 5) : 0,
++	};
++}
++
++/**
++ * Debounces power-plan changes: activation is immediate (the user
++ * just joined a call), deactivation waits out the grace period so
++ * brief interruptions do not unload/reload plugins.
++ */
++export class PowerManager {
++	private current: PowerPlan = powerPlanFor(IDLE_ACTIVITY);
++	private pendingIdleSince: number | null = null;
++	private readonly graceMs: number;
++	private readonly listeners = new Set<(plan: PowerPlan) => void>();
++
++	public constructor(options: {graceMs?: number} = {}) {
++		this.graceMs = options.graceMs ?? 10000;
++	}
++
++	public get plan(): PowerPlan {
++		return this.current;
++	}
++
++	public onPlanChange(listener: (plan: PowerPlan) => void): void {
++		this.listeners.add(listener);
++	}
++
++	public update(activity: ActivityState, now: number): PowerPlan {
++		const next = powerPlanFor(activity);
++		const activating =
++			(next.vst3Active && !this.current.vst3Active) ||
++			(next.dawCaptureActive && !this.current.dawCaptureActive) ||
++			(next.sceneCompositingActive && !this.current.sceneCompositingActive) ||
++			(next.discordAdapterActive && !this.current.discordAdapterActive);
++		if (activating) {
++			this.pendingIdleSince = null;
++			this.apply(next);
++			return this.current;
++		}
++		const deactivating =
++			(!next.vst3Active && this.current.vst3Active) ||
++			(!next.dawCaptureActive && this.current.dawCaptureActive) ||
++			(!next.sceneCompositingActive && this.current.sceneCompositingActive) ||
++			(!next.discordAdapterActive && this.current.discordAdapterActive);
++		if (deactivating) {
++			if (this.pendingIdleSince == null) {
++				this.pendingIdleSince = now;
++				return this.current;
++			}
++			if (now - this.pendingIdleSince < this.graceMs) {
++				return this.current;
++			}
++			this.pendingIdleSince = null;
++			this.apply(next);
++			return this.current;
++		}
++		this.pendingIdleSince = null;
++		this.apply(next);
++		return this.current;
++	}
++
++	private apply(plan: PowerPlan): void {
++		const changed = JSON.stringify(plan) !== JSON.stringify(this.current);
++		this.current = plan;
++		if (changed) {
++			for (const listener of this.listeners) listener(plan);
++		}
++	}
++}
+diff --git a/fluxer_desktop/src/studio/Vst3Host.ts b/fluxer_desktop/src/studio/Vst3Host.ts
+index 3aeae8c..9fb6ead 100644
+--- a/fluxer_desktop/src/studio/Vst3Host.ts
++++ b/fluxer_desktop/src/studio/Vst3Host.ts
+@@ -207,6 +207,11 @@ export class Vst3ChainController {
+ 	}
+ 
+ 	public loadChain(slots: ReadonlyArray<Vst3PluginSlot>): void {
++		this.lastSlots = slots;
++		if (!this.active) {
++			this.setState({status: 'idle', failedSlotIds: [], totalLatencySamples: 0, reason: '非アクティブ（通話外）のため全プラグインをバイパス中'});
++			return;
++		}
+ 		const active = slots.filter((slot) => slot.enabled && !slot.bypassed);
+ 		this.pending = new Set(active.map((slot) => slot.id));
+ 		this.latencyBySlot.clear();
+@@ -222,6 +227,35 @@ export class Vst3ChainController {
+ 		this.armTimeout();
+ 	}
+ 
++	private lastSlots: ReadonlyArray<Vst3PluginSlot> = [];
++	private active = true;
++
++	/**
++	 * Power management: when inactive (not in a call) every plugin is
++	 * bypassed and unloaded so the helper can exit and return memory.
++	 * Reactivating reloads the last chain; audio passes dry until the
++	 * chain reports active, so waking never blocks the call.
++	 */
++	public setActive(active: boolean): void {
++		if (active === this.active) return;
++		this.active = active;
++		if (!active) {
++			if (this.timer != null) clearTimeout(this.timer);
++			for (const slot of this.lastSlots) {
++				if (slot.enabled && !slot.bypassed) {
++					this.transport.send({type: 'set-bypass', slotId: slot.id, bypassed: true});
++					this.transport.send({type: 'unload', slotId: slot.id});
++				}
++			}
++			this.pending.clear();
++			this.latencyBySlot.clear();
++			this.failed.clear();
++			this.setState({status: 'idle', failedSlotIds: [], totalLatencySamples: 0, reason: '非アクティブ（通話外）のため全プラグインをバイパス中'});
++			return;
++		}
++		this.loadChain(this.lastSlots);
++	}
++
+ 	public dispose(): void {
+ 		if (this.timer != null) clearTimeout(this.timer);
+ 		this.transport.dispose();
+diff --git a/fluxer_desktop/src/studio/WindowsDiscord.test.ts b/fluxer_desktop/src/studio/WindowsDiscord.test.ts
+index 87da012..ba1c011 100644
+--- a/fluxer_desktop/src/studio/WindowsDiscord.test.ts
++++ b/fluxer_desktop/src/studio/WindowsDiscord.test.ts
+@@ -164,3 +164,60 @@ describe('stability helpers', () => {
+ 		expect(watchdog.isAlive(4001)).toBe(false);
+ 	});
+ });
++
++import {IDLE_ACTIVITY, powerPlanFor, PowerManager} from './Activity';
++
++describe('activity power management', () => {
++	it('keeps everything inactive while not in a call', () => {
++		const plan = powerPlanFor(IDLE_ACTIVITY);
++		expect(plan.vst3Active).toBe(false);
++		expect(plan.voiceFxActive).toBe(false);
++		expect(plan.dawCaptureActive).toBe(false);
++		expect(plan.sceneCompositingActive).toBe(false);
++		expect(plan.discordAdapterActive).toBe(false);
++		expect(plan.meterFps).toBe(0);
++	});
++
++	it('wakes only what the activity needs', () => {
++		const call = powerPlanFor({...IDLE_ACTIVITY, inCall: true});
++		expect(call.vst3Active).toBe(true);
++		expect(call.dawCaptureActive).toBe(false);
++		const share = powerPlanFor({...IDLE_ACTIVITY, inCall: true, liveSharing: true, discordSending: true});
++		expect(share.dawCaptureActive).toBe(true);
++		expect(share.discordAdapterActive).toBe(true);
++	});
++
++	it('activates immediately but deactivates after the grace period', () => {
++		const manager = new PowerManager({graceMs: 10000});
++		expect(manager.update({...IDLE_ACTIVITY, inCall: true}, 0).vst3Active).toBe(true);
++		expect(manager.update(IDLE_ACTIVITY, 1000).vst3Active).toBe(true);
++		expect(manager.update(IDLE_ACTIVITY, 5000).vst3Active).toBe(true);
++		expect(manager.update(IDLE_ACTIVITY, 11001).vst3Active).toBe(false);
++	});
++
++	it('bypasses and unloads all plugins when deactivated, reloads on wake', () => {
++		const sent: Array<Vst3HelperRequest> = [];
++		const controller = new Vst3ChainController(
++			{send: (r) => sent.push(r), onEvent: () => {}, dispose: () => {}},
++			{timeoutMs: 1000},
++		);
++		const slots = Array.from({length: 12}, (_, i) => ({
++			id: `slot-${i}`,
++			classId: null,
++			name: `Plugin ${i}`,
++			path: `/vst3/${i}.vst3`,
++			enabled: true,
++			bypassed: false,
++			stateBase64: null,
++		}));
++		controller.loadChain(slots);
++		sent.length = 0;
++		controller.setActive(false);
++		expect(sent.filter((r) => r.type === 'unload')).toHaveLength(12);
++		expect(controller.getState().status).toBe('idle');
++		sent.length = 0;
++		controller.setActive(true);
++		expect(sent.filter((r) => r.type === 'load')).toHaveLength(12);
 +		controller.dispose();
 +	});
 +});
