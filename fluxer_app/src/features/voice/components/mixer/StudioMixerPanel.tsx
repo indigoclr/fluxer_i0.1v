@@ -124,6 +124,7 @@ interface StudioProfile {
 		mixerNarrow?: boolean;
 		mixerMeterMode?: 'pre' | 'post';
 		mixerPeakHold?: '3s' | 'infinite' | 'none';
+		mixerPanelHeightPx?: number;
 		audioShareEnabled?: boolean;
 		[key: string]: unknown;
 	};
@@ -145,6 +146,11 @@ interface EngineStatus {
 	latency: {totalMs: number} | null;
 	lastError: string | null;
 	restartCount: number;
+	desiredRunning?: boolean;
+	stopReason?: string | null;
+	activeSources?: Array<string>;
+	activity?: {inCall: boolean; liveSharing: boolean; discordSending: boolean; studioUiVisible: boolean};
+	monitorMode?: boolean;
 }
 
 interface FluxerStudioApi {
@@ -205,6 +211,12 @@ function errorText(error: unknown): string {
 
 const clamp = (value: number, min: number, max: number) =>
 	Number.isFinite(value) ? Math.min(max, Math.max(min, value)) : min;
+
+export const MIXER_PANEL_MIN_HEIGHT_PX = 320;
+export const MIXER_PANEL_MAX_HEIGHT_PX = 1600;
+export function clampMixerHeight(px: number): number {
+	return Math.round(clamp(px, MIXER_PANEL_MIN_HEIGHT_PX, MIXER_PANEL_MAX_HEIGHT_PX));
+}
 
 // ---------------------------------------------------------------------------
 // Open state: module store + localStorage, shared by every button/host.
@@ -377,6 +389,11 @@ function StudioMixerPanel() {
 	const [savedAt, setSavedAt] = useState<string | null>(null);
 	const panelRef = useRef<HTMLElement | null>(null);
 	const [collapseLevel, setCollapseLevel] = useState<0 | 1 | 2 | 3>(0);
+	// Resizable panel height (top-edge drag / arrow keys on the handle),
+	// persisted as settings.mixerPanelHeightPx in the shared profile.
+	// 0/absent = stylesheet default height.
+	const [panelHeightPx, setPanelHeightPx] = useState<number | null>(null);
+	const heightLoadedRef = useRef(false);
 	const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 	const pendingProfileRef = useRef<StudioProfile | null>(null);
 
@@ -455,6 +472,11 @@ function StudioMixerPanel() {
 			const loaded = unwrapProfile(await api.getProfile());
 			if (loaded == null) throw new Error('プロファイルの形式が不正です');
 			setProfile(loaded);
+			if (!heightLoadedRef.current) {
+				heightLoadedRef.current = true;
+				const saved = loaded.settings.mixerPanelHeightPx;
+				if (typeof saved === 'number' && saved > 0) setPanelHeightPx(clampMixerHeight(saved));
+			}
 			setError(null);
 		} catch (loadError) {
 			setError(`プロファイルの読み込みに失敗しました: ${errorText(loadError)}`);
@@ -471,8 +493,8 @@ function StudioMixerPanel() {
 	// call (no publish). Partial activity merge in main preserves call flags.
 	useEffect(() => {
 		const api = getStudioApi();
-		void api?.updateActivity?.({studioUiVisible: true}).catch(() => undefined);
-		return () => { void getStudioApi()?.updateActivity?.({studioUiVisible: false}).catch(() => undefined); };
+		void api?.updateActivity?.({studioUiVisible: true, source: 'mixer'}).catch(() => undefined);
+		return () => { void getStudioApi()?.updateActivity?.({studioUiVisible: false, source: 'mixer'}).catch(() => undefined); };
 	}, []);
 
 	// Engine status / levels / silence warning polling while open.
@@ -518,6 +540,57 @@ function StudioMixerPanel() {
 		[flushSave],
 	);
 
+	const persistPanelHeight = useCallback(
+		(px: number) => {
+			const next = clampMixerHeight(px);
+			setPanelHeightPx(next);
+			edit((draft) => {
+				draft.settings.mixerPanelHeightPx = next;
+			});
+		},
+		[edit],
+	);
+
+	const onResizePointerDown = useCallback(
+		(event: React.PointerEvent<HTMLDivElement>) => {
+			event.preventDefault();
+			const startY = event.clientY;
+			const startHeight = panelRef.current?.clientHeight ?? panelHeightPx ?? 720;
+			const target = event.currentTarget;
+			target.setPointerCapture?.(event.pointerId);
+			const onMove = (move: PointerEvent) => {
+				// Panel is anchored to the bottom: dragging up grows it.
+				setPanelHeightPx(clampMixerHeight(startHeight + (startY - move.clientY)));
+			};
+			const onUp = (up: PointerEvent) => {
+				target.removeEventListener('pointermove', onMove);
+				target.removeEventListener('pointerup', onUp);
+				target.removeEventListener('pointercancel', onUp);
+				persistPanelHeight(startHeight + (startY - up.clientY));
+			};
+			target.addEventListener('pointermove', onMove);
+			target.addEventListener('pointerup', onUp);
+			target.addEventListener('pointercancel', onUp);
+		},
+		[panelHeightPx, persistPanelHeight],
+	);
+
+	const onResizeKeyDown = useCallback(
+		(event: React.KeyboardEvent<HTMLDivElement>) => {
+			const current = panelHeightPx ?? panelRef.current?.clientHeight ?? 720;
+			const step = event.shiftKey ? 64 : 16;
+			let next: number | null = null;
+			if (event.key === 'ArrowUp') next = current + step;
+			else if (event.key === 'ArrowDown') next = current - step;
+			else if (event.key === 'Home') next = MIXER_PANEL_MIN_HEIGHT_PX;
+			else if (event.key === 'End') next = MIXER_PANEL_MAX_HEIGHT_PX;
+			if (next == null) return;
+			event.preventDefault();
+			persistPanelHeight(next);
+		},
+		[panelHeightPx, persistPanelHeight],
+	);
+
 	const levels = status?.levels ?? null;
 	const sourceName = (id: string) =>
 		profile?.sources.find((source) => source.id === id)?.name ??
@@ -526,7 +599,36 @@ function StudioMixerPanel() {
 		id;
 
 	return (
-		<aside ref={panelRef} className={styles.panel} aria-label="ミキサー" data-flx="voice.mixer.panel">
+		<aside
+			ref={panelRef}
+			className={styles.panel}
+			aria-label="ミキサー"
+			data-flx="voice.mixer.panel"
+			style={
+				panelHeightPx != null
+					? {
+							height: `min(${panelHeightPx}px, calc(100vh - 1.5rem))`,
+							minHeight: 'min(20rem, calc(100vh - 1.5rem))',
+						}
+					: undefined
+			}
+		>
+			<div
+				className={styles.resizeHandle}
+				role="separator"
+				aria-orientation="horizontal"
+				aria-label="ミキサーの高さを変更（上下キー、Shiftで大きく）"
+				aria-valuemin={MIXER_PANEL_MIN_HEIGHT_PX}
+				aria-valuemax={MIXER_PANEL_MAX_HEIGHT_PX}
+				aria-valuenow={panelHeightPx ?? undefined}
+				tabIndex={0}
+				title="ドラッグまたは上下キーでミキサーの高さを変更"
+				onPointerDown={onResizePointerDown}
+				onKeyDown={onResizeKeyDown}
+				data-flx="voice.mixer.resize-handle"
+			>
+				<span className={styles.resizeGrip} aria-hidden="true" data-flx="voice.mixer.resize-grip" />
+			</div>
 			<header className={styles.header} data-flx="voice.mixer.header">
 				<span className={styles.title} data-flx="voice.mixer.title">
 					ミキサー
@@ -547,10 +649,14 @@ function StudioMixerPanel() {
 					{status == null
 						? 'エンジン状態不明'
 						: status.running
-							? `エンジン: 稼働中（有効）${status.ready ? '' : '・準備中'}${status.version != null ? ` v${status.version}` : ''}${
+							? `エンジン: 稼働中（有効）${status.activity?.inCall ? '・通話接続中' : status.monitorMode ? '・モニター' : ''}${status.ready ? '' : '・準備中'}${status.version != null ? ` v${status.version}` : ''}${
 									status.latency != null ? ` / レイテンシ ${status.latency.totalMs.toFixed(1)} ms` : ''
 								}`
-							: 'エンジン: 停止中（ミキサー表示でモニター起動します）'}
+							: `エンジン: 停止中（${status.stopReason ?? 'ミキサー表示でモニター起動します'}）${
+									status.activeSources != null && status.activeSources.length > 0
+										? ` / 起動要因: ${status.activeSources.join(', ')}`
+										: ''
+								}`}
 				</span>
 				<span
 					className={clsx(styles.saveState, saveState === 'error' && styles.saveStateError)}
@@ -689,7 +795,7 @@ function StudioMixerPanel() {
 				</div>
 			)}
 			<footer className={styles.footer} data-flx="voice.mixer.footer">
-				Ctrl+Shift+M: 表示/非表示 ・ Esc: 閉じる ・ Alt+クリック: フェーダー0dB/パン中央/入出力プリアンプ100% ・ インサート並び替え（声ストリップのみ）: ドラッグ／Alt+↑↓ ・ Shift+ドラッグ: 微調整 ・ 変更は即時保存・エンジンへ反映されます
+				Ctrl+Shift+M: 表示/非表示 ・ Esc: 閉じる ・ 上端ドラッグ/上下キー: 高さ変更 ・ Alt+クリック: フェーダー0dB/パン中央/入出力プリアンプ100% ・ インサート並び替え（声ストリップのみ）: ドラッグ／Alt+↑↓ ・ Shift+ドラッグ: 微調整 ・ 変更は即時保存・エンジンへ反映されます
 			</footer>
 		</aside>
 	);
