@@ -7,62 +7,27 @@ const os = require('node:os');
 const path = require('node:path');
 const {promisify} = require('node:util');
 const execFileAsync = promisify(execFile);
-const CHANNELS = {
-	stable: {
-		productName: 'Fluxer',
-		linuxOptDirName: 'Fluxer',
-		artifactProductName: 'Fluxer',
-		appId: 'app.fluxer',
-		iconDirectory: 'icons-stable',
-		packageName: 'fluxer_desktop',
-		linuxPackageName: 'fluxer',
-		linuxDesktopId: 'app.fluxer.FluxerDesktop',
-		linuxComment: 'Instant messaging and VoIP',
-		protocolScheme: 'fluxer',
-		macEntitlements: 'build_resources/entitlements.mac.stable.plist',
-		notarize: true,
-		provisioningProfile: 'build_resources/profiles/Fluxer.provisionprofile',
-	},
-	canary: {
-		productName: 'Fluxer Canary',
-		linuxOptDirName: 'fluxer-canary',
-		artifactProductName: 'Fluxer-Canary',
-		appId: 'app.fluxer.canary',
-		iconDirectory: 'icons-canary',
-		packageName: 'fluxer_desktop_canary',
-		linuxPackageName: 'fluxer-canary',
-		linuxDesktopId: 'app.fluxer.FluxerDesktopCanary',
-		linuxComment: 'Canary build of Fluxer',
-		protocolScheme: 'fluxer',
-		macEntitlements: 'build_resources/entitlements.mac.canary.plist',
-		notarize: true,
-		provisioningProfile: 'build_resources/profiles/Fluxer_Canary.provisionprofile',
-	},
-	development: {
-		productName: 'Fluxer Development',
-		linuxOptDirName: 'fluxer-development',
-		artifactProductName: 'Fluxer-Development',
-		appId: 'app.fluxer.development',
-		iconDirectory: 'icons-development',
-		packageName: 'fluxer_desktop_development',
-		linuxPackageName: 'fluxer-development',
-		linuxDesktopId: 'app.fluxer.FluxerDesktopDevelopment',
-		linuxComment: 'Development build of Fluxer',
-		protocolScheme: 'fluxer-development',
-		macEntitlements: 'build_resources/entitlements.mac.development.plist',
-		notarize: false,
-		provisioningProfile: null,
-	},
-};
+// Stable-only portable build (2026-12-14): canary/development channels,
+// their icons, entitlements and provisioning profile were removed.
 const buildChannel = process.env.BUILD_CHANNEL || 'stable';
-const channel = CHANNELS[buildChannel];
-
-if (!channel) {
-	throw new Error(`Unsupported BUILD_CHANNEL: ${buildChannel}. Expected one of ${Object.keys(CHANNELS).join(', ')}`);
+if (buildChannel !== 'stable') {
+	throw new Error(`Unsupported BUILD_CHANNEL: ${buildChannel}. This build is stable-only.`);
 }
-
-const isCanary = buildChannel === 'canary';
-const isStable = buildChannel === 'stable';
+const channel = {
+	productName: 'Fluxer',
+	linuxOptDirName: 'Fluxer',
+	artifactProductName: 'Fluxer',
+	appId: 'app.fluxer',
+	iconDirectory: 'icons-stable',
+	packageName: 'fluxer_desktop',
+	linuxPackageName: 'fluxer',
+	linuxDesktopId: 'app.fluxer.FluxerDesktop',
+	linuxComment: 'Instant messaging and VoIP',
+	protocolScheme: 'fluxer',
+	macEntitlements: 'build_resources/entitlements.mac.stable.plist',
+	notarize: true,
+	provisioningProfile: 'build_resources/profiles/Fluxer.provisionprofile',
+};
 const platformArguments = new Set(process.argv.map((argument) => argument.split('=', 1)[0]));
 const linuxRequested = ['--linux', '-l'].some((selector) => platformArguments.has(selector));
 const macRequested = ['--mac', '--macos', '-m', '-o'].some((selector) => platformArguments.has(selector));
@@ -114,15 +79,18 @@ const legacyLinuxStablePackageNames = {
 	'.deb': legacyLinuxStableDebPackageName,
 	'.rpm': legacyLinuxStableRpmPackageName,
 };
-const legacyLinuxStableDebFpmArgs = isStable
-	? ['--replaces', legacyLinuxStableDebPackageName, '--conflicts', legacyLinuxStableDebPackageName]
-	: [];
-const legacyLinuxStableRpmFpmArgs = isStable
-	? ['--replaces', legacyLinuxStableRpmPackageName, '--conflicts', legacyLinuxStableRpmPackageName]
-	: [];
-const legacyLinuxCanaryOptDir = '/opt/Fluxer Canary';
-const legacyLinuxOptDirSweepScript = path.resolve(__dirname, 'packaging/linux/rpm-post-transaction.sh');
-const legacyLinuxOptDirRpmFpmArgs = isCanary ? ['--rpm-posttrans', legacyLinuxOptDirSweepScript] : [];
+const legacyLinuxStableDebFpmArgs = [
+	'--replaces',
+	legacyLinuxStableDebPackageName,
+	'--conflicts',
+	legacyLinuxStableDebPackageName,
+];
+const legacyLinuxStableRpmFpmArgs = [
+	'--replaces',
+	legacyLinuxStableRpmPackageName,
+	'--conflicts',
+	legacyLinuxStableRpmPackageName,
+];
 const macOSMinimumSystemVersion = '13.0';
 const metadataName = isLinuxBuild ? linuxPackageName : packageName;
 if (process.env.VERSION && !process.env.BUILD_VERSION) {
@@ -238,14 +206,6 @@ const fluxerNativePackagesByPlatform = {
 		'@fluxer/gateway-socket',
 	],
 };
-const velopackNativeFiles = [
-	'velopack_nodeffi_linux_arm64_gnu.node',
-	'velopack_nodeffi_linux_x64_gnu.node',
-	'velopack_nodeffi_osx.node',
-	'velopack_nodeffi_win_arm64_msvc.node',
-	'velopack_nodeffi_win_x64_msvc.node',
-	'velopack_nodeffi_win_x86_msvc.node',
-];
 const nativeRuntimeFilePatterns = [
 	'node_modules/@fluxer/mac-app-audio/package.json',
 	'node_modules/@fluxer/mac-app-audio/index.js',
@@ -454,14 +414,6 @@ const linuxDesktopActions = {
 	},
 };
 
-function velopackNativeFile(platform, arch) {
-	if (platform === 'darwin') return 'velopack_nodeffi_osx.node';
-	if (!arch) return null;
-	if (platform === 'win32') return `velopack_nodeffi_win_${arch}_msvc.node`;
-	if (platform === 'linux') return `velopack_nodeffi_linux_${arch}_gnu.node`;
-	return null;
-}
-
 function pnpmStoreDirName(packageName) {
 	return packageName.replace('/', '+');
 }
@@ -485,22 +437,11 @@ function platformNativeExcludes(platform, arch) {
 			`!node_modules/${packageName}/**/*`,
 			`!node_modules/.pnpm/${pnpmStoreDirName(packageName)}@*/**/*`,
 		]);
+	// Velopack/official updater removed (2026-12-14); never bundle it.
 	if (platform !== 'win32') {
 		return [...fluxerPackageExcludes, '!node_modules/velopack/**/*'];
 	}
-	const keepVelopackNativeFile = velopackNativeFile(platform, arch);
-	if (!keepVelopackNativeFile) {
-		throw new Error(
-			`Cannot determine the Velopack native module for win32 without a target architecture; set ELECTRON_ARCH or pass --x64/--arm64 (received ${JSON.stringify(arch)})`,
-		);
-	}
-	return [
-		...fluxerPackageExcludes,
-		...windowsGameCaptureArtifactExcludes(arch),
-		...velopackNativeFiles
-			.filter((fileName) => fileName !== keepVelopackNativeFile)
-			.map((fileName) => `!node_modules/velopack/lib/native/${fileName}`),
-	];
+	return [...fluxerPackageExcludes, ...windowsGameCaptureArtifactExcludes(arch), '!node_modules/velopack/**/*'];
 }
 
 function quoteDesktopExecArg(value) {
@@ -1571,54 +1512,6 @@ async function verifyRpmArtifactsSurviveASamePathUpgrade(buildResult) {
 	throw new Error(lines.join('\n'));
 }
 
-async function readRpmPostTransactionScriptlet(artifactPath) {
-	try {
-		const {stdout} = await execFileAsync('rpm', ['-qp', '--qf', '%{POSTTRANS}', artifactPath], {
-			maxBuffer: 16 * 1024 * 1024,
-		});
-		return stdout === '(none)' ? '' : stdout;
-	} catch (error) {
-		if (error && error.code === 'ENOENT') {
-			throw new Error(`Cannot inspect RPM artifact ${artifactPath}: rpm executable is not available.`);
-		}
-		const stderr = typeof error?.stderr === 'string' ? error.stderr.trim() : '';
-		throw new Error(`Cannot inspect RPM artifact ${artifactPath}: ${stderr || error?.message || String(error)}`);
-	}
-}
-
-async function verifyRpmArtifactsSweepTheRenamedInstallDirectory(buildResult) {
-	if (!isCanary) return;
-	const rpmArtifacts = (buildResult.artifactPaths ?? []).filter(
-		(artifactPath) => path.extname(artifactPath) === '.rpm',
-	);
-	const violations = [];
-	for (const artifactPath of rpmArtifacts) {
-		const scriptlet = await readRpmPostTransactionScriptlet(artifactPath);
-		let detail = null;
-		if (!scriptlet.includes(legacyLinuxCanaryOptDir)) {
-			detail = `does not reference ${legacyLinuxCanaryOptDir}`;
-		} else if (!scriptlet.includes('rmdir')) {
-			detail = 'does not sweep the directory with rmdir';
-		} else if (/\brm\s+-[a-zA-Z]*[rf]/.test(scriptlet)) {
-			detail = 'removes files rather than only empty directories';
-		}
-		if (detail !== null) {
-			violations.push({artifactPath, detail});
-		}
-	}
-	if (violations.length === 0) return;
-
-	const lines = [
-		`RPM %posttrans must sweep the empty ${legacyLinuxCanaryOptDir} skeleton left by the /opt rename.`,
-		'fpm emits no directory entries for rpm, so the old directories survive the upgrade unowned by any package and',
-		'survive a later uninstall too. The sweep must stay rmdir-based so it can never delete a live install.',
-	];
-	for (const {artifactPath, detail} of violations) {
-		lines.push(`  - ${path.basename(artifactPath)}: ${detail}`);
-	}
-	throw new Error(lines.join('\n'));
-}
-
 async function readDebControlField(artifactPath, field) {
 	try {
 		const {stdout} = await execFileAsync('dpkg-deb', ['-f', artifactPath, field], {
@@ -1682,12 +1575,7 @@ async function verifyLinuxPackagesDeclareTheLegacyStableReplacement(buildResult)
 			...(replaces.includes(legacyName) ? ['replaces'] : []),
 			...(conflicts.includes(legacyName) ? ['conflicts'] : []),
 		];
-		if (!isStable && declared.length > 0) {
-			violations.push({
-				artifactPath,
-				detail: `${buildChannel} declares ${declared.join(' and ')} on ${legacyName}, which belongs to stable only`,
-			});
-		} else if (isStable && declared.length !== 2) {
+		if (declared.length !== 2) {
 			violations.push({
 				artifactPath,
 				detail: `stable declares ${declared.join(' and ') || 'neither'} on ${legacyName}, expected both`,
@@ -1699,7 +1587,7 @@ async function verifyLinuxPackagesDeclareTheLegacyStableReplacement(buildResult)
 	const lines = [
 		'Stable Linux package artifact(s) must declare both the replaces and the conflicts relation on the legacy package.',
 		'Without both, dpkg aborts every legacy install on the file-overwrite check and dnf models the new package as a',
-		'second install that coexists with the old one. Canary never shipped under the legacy names, so it declares neither.',
+		'second install that coexists with the old one.',
 	];
 	for (const {artifactPath, detail} of violations) {
 		lines.push(`  - ${path.basename(artifactPath)}: ${detail}`);
@@ -1710,7 +1598,6 @@ async function verifyLinuxPackagesDeclareTheLegacyStableReplacement(buildResult)
 async function verifyLinuxArtifactContracts(buildResult) {
 	await verifyRpmArtifactsDoNotOwnBuildIds(buildResult);
 	await verifyRpmArtifactsSurviveASamePathUpgrade(buildResult);
-	await verifyRpmArtifactsSweepTheRenamedInstallDirectory(buildResult);
 	await verifyLinuxPackagesDeclareTheLegacyStableReplacement(buildResult);
 	await verifyLinuxPackagesContainAppArmorProfile(buildResult);
 	await verifyAppImageArtifactsGlibcCompatibility(buildResult);
@@ -1964,7 +1851,7 @@ module.exports = {
 			desktopActions: linuxDesktopActions,
 		},
 		afterRemove: 'packaging/linux/rpm-after-remove.tpl',
-		fpm: [...rpmBuildIdLinkFpmArgs, ...legacyLinuxStableRpmFpmArgs, ...legacyLinuxOptDirRpmFpmArgs],
+		fpm: [...rpmBuildIdLinkFpmArgs, ...legacyLinuxStableRpmFpmArgs],
 		depends: [
 			'gtk3',
 			'libnotify',
