@@ -1,7 +1,6 @@
 import {isRecord as isPlainObject} from '@fluxer/record_utils/src/RecordGuards';
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import {BUILD_CHANNEL} from '@electron/common/BuildChannel';
 import {getLegacyAppOrigin} from '@electron/common/DesktopConfig';
 import {errorMessage as describeError} from '@electron/common/ErrorMessage';
 import {createChildLogger} from '@electron/common/Logger';
@@ -273,10 +272,6 @@ async function recordHarvestFailure(
 }
 
 export async function initializeLegacyOriginHarvest(signal: AbortSignal): Promise<void> {
-	if (BUILD_CHANNEL === 'development') {
-		logger.info('Skipping the legacy origin harvest because the development channel never shipped a remote origin');
-		return;
-	}
 	const storage = getDesktopAppStorage();
 	if (storage === null) {
 		logger.warn('Skipping the legacy origin harvest because the desktop app store is unavailable');
