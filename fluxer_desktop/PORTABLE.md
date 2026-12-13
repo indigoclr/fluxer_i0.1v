@@ -1,0 +1,79 @@
+# Fluxer portable mode
+
+Portable mode keeps the app and its data in one movable folder and, by
+default, leaves the host computer untouched.
+
+## Turning it on
+
+Any one of these enables portable mode:
+
+- a `.portable` marker file next to the executable (next to the `.app`
+  bundle on macOS, next to the AppImage on Linux)
+- `--fluxer-portable`
+- `FLUXER_PORTABLE=1`
+- `--fluxer-portable-data=<path>` or `FLUXER_PORTABLE_DATA_DIR=<path>`
+  (also chooses where the data lives; see below)
+
+## Where data lives
+
+By default: `data/<channel>/` next to the executable, where `<channel>` is
+`fluxer`, `fluxercanary` or `fluxerdevelopment`. With
+`--fluxer-portable-data=<path>` / `FLUXER_PORTABLE_DATA_DIR=<path>`, the
+channel directory is created under `<path>` instead. Use this when the app
+folder itself is not writable but you still want portable data, for example
+from a shortcut:
+
+```text
+Fluxer.exe --fluxer-portable-data=D:\FluxerData
+```
+
+Inside the channel directory:
+
+```text
+session/       Chromium session data
+logs/          log files
+crash-dumps/   crash reports
+tmp/           temporary files (entries older than 7 days are cleaned up)
+...            settings, local database, caches
+```
+
+Temp files stay portable: Electron's `temp` path and the `TMPDIR` / `TEMP`
+/ `TMP` environment variables for child processes all point at `tmp/`.
+
+## What portable mode does not do to the host
+
+- It does not register the `fluxer://` protocol handler (no registry /
+  LaunchServices / `xdg-mime` writes) and does not write a Linux
+  `.desktop` entry.
+- It does not enable start-at-login.
+- It does not self-update; update by replacing the app files and keeping
+  the `data/` folder.
+
+The trade-off: `fluxer://` links in a browser will not open the portable
+copy. If you want that, opt in explicitly:
+
+```text
+Fluxer --fluxer-register-protocol
+# or
+FLUXER_PORTABLE_REGISTER_PROTOCOL=1
+```
+
+An existing registration from an installed copy is never removed or taken
+over by a portable copy that has not opted in.
+
+## When the data folder cannot be used
+
+At startup the data folder is checked with a real write probe and a free
+space check (256 MiB by default; override with
+`FLUXER_PORTABLE_MIN_FREE_MB`). If it is read-only, not writable, nearly
+full, or the path is too long, Fluxer explains the problem and offers:
+
+- **Continue anyway** (only when the folder is writable but low on space)
+- **Choose another folder…** for the portable data
+- **Use standard folder** — the normal per-user data folder on this
+  computer, only when you explicitly pick it
+- **Quit**
+
+Fluxer never silently switches to the standard folder. Note that a folder
+chosen in this dialog is used for that launch; to keep using it, start
+Fluxer with `--fluxer-portable-data=<path>` as shown above.

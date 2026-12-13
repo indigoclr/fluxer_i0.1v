@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import {APP_PROTOCOL} from '@electron/common/Constants';
+import {isPortableProtocolRegistrationOptedIn, shouldRegisterProtocolClient} from '@electron/common/PortableData';
+import {isPortableMode} from '@electron/common/UserDataPath';
 import {requestAccountSwitcher} from '@electron/main/DesktopTray';
 import {updateFromCommandLine} from '@electron/main/DesktopUpdatePrompt';
 import {type JumpListTaskId, parseJumpListTaskFromArgv} from '@electron/main/JumpList';
@@ -143,7 +145,20 @@ export function initializeDeepLinks(): void {
 		return;
 	}
 	if (app.isPackaged) {
-		app.setAsDefaultProtocolClient(APP_PROTOCOL);
+		// Portable mode leaves the host OS untouched by default: registering
+		// the protocol handler writes to the registry / LaunchServices, so
+		// it needs an explicit opt-in. An existing registration (for example
+		// from an installed copy) is deliberately left alone.
+		if (
+			shouldRegisterProtocolClient({
+				portable: isPortableMode(),
+				optedIn: isPortableProtocolRegistrationOptedIn(),
+			})
+		) {
+			app.setAsDefaultProtocolClient(APP_PROTOCOL);
+		} else {
+			log.info('[DeepLinks] Skipping protocol handler registration in portable mode');
+		}
 	}
 	registerInitialDeepLinkHandler();
 }

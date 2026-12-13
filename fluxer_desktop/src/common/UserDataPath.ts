@@ -4,13 +4,38 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {BUILD_CHANNEL, type BuildChannel} from '@electron/common/BuildChannel';
 import {IS_OFFLINE_BUILD} from '@electron/common/OfflineBuild';
+import {
+	checkPortableDataDirectory,
+	cleanupStalePortableTemp,
+	type PortableDataDecision,
+	type PortableDataIssue,
+	PortableDataUnavailableError,
+	portableTempEnv,
+	resolvePortableDataOverride,
+	resolvePortablePaths,
+} from '@electron/common/PortableData';
 import {app} from 'electron';
 
-interface UserDataPaths {
+export interface UserDataPaths {
 	readonly channel: BuildChannel;
 	readonly directoryName: string;
 	readonly base: string;
 	readonly portable: boolean;
+	/** Portable temp directory, or null for a standard install. */
+	readonly tempPath: string | null;
+	/** Issue the user chose to continue past (for example low free space). */
+	readonly portableIssue: PortableDataIssue | null;
+	/** True when the user explicitly chose the standard data folder. */
+	readonly usedStandardFallback: boolean;
+}
+
+export interface ConfigureUserDataPathOptions {
+	/**
+	 * Asked when the portable data directory cannot be used as-is. Without a
+	 * handler, configureUserDataPath throws PortableDataUnavailableError
+	 * instead of silently falling back to the standard data directory.
+	 */
+	readonly onPortableDataIssue?: (issue: PortableDataIssue, standardBase: string) => PortableDataDecision;
 }
 
 type ChannelStorageDirectoryMap = Record<BuildChannel, string>;
@@ -20,13 +45,6 @@ const channelStorageDirectoryMap: ChannelStorageDirectoryMap = {
 	canary: 'fluxercanary',
 	development: 'fluxerdevelopment',
 };
-
-class UserDataPathConflictError extends Error {
-	public constructor(configured: string, requested: string) {
-		super(`userData is already configured at ${configured} and cannot be reconfigured to ${requested}`);
-		this.name = 'UserDataPathConflictError';
-	}
-}
 
 let portableMode = false;
 let configuredPaths: UserDataPaths | null = null;
@@ -46,6 +64,7 @@ function getPortableBasePath(): string {
 
 function detectPortableMode(): boolean {
 	if (process.argv.includes('--fluxer-portable')) return true;
+	if (resolvePortableDataOverride() != null) return true;
 	const envValue = process.env.FLUXER_PORTABLE;
 	if (envValue && ['1', 'true', 'yes', 'on'].includes(envValue.trim().toLowerCase())) return true;
 	const markerLocations = [path.join(path.dirname(process.execPath), '.portable')];
@@ -67,63 +86,109 @@ function detectPortableMode(): boolean {
 	});
 }
 
-function resolveUserDataPaths(channel: BuildChannel): {
-	directoryName: string;
-	base: string;
-	portable: boolean;
-} {
-	const directoryName = IS_OFFLINE_BUILD
-		? `${channelStorageDirectoryMap[channel]}-distro`
-		: channelStorageDirectoryMap[channel];
-	const portable = detectPortableMode();
-	if (portable) {
-		const base = path.join(getPortableBasePath(), directoryName);
-		return {directoryName, base, portable};
-	}
-	const appDataPath = app.getPath('appData');
-	const base = path.join(appDataPath, directoryName);
-	return {directoryName, base, portable};
+function portableMinFreeBytes(): number | undefined {
+	const raw = Number.parseFloat(process.env.FLUXER_PORTABLE_MIN_FREE_MB ?? '');
+	return Number.isFinite(raw) && raw >= 0 ? Math.floor(raw * 1024 * 1024) : undefined;
 }
 
 export function isPortableMode(): boolean {
 	return portableMode;
 }
 
-export function configureUserDataPath(): UserDataPaths {
-	const channel = BUILD_CHANNEL;
-	const {directoryName, base, portable} = resolveUserDataPaths(channel);
-	if (configuredPaths != null) {
-		if (configuredPaths.base !== base) {
-			throw new UserDataPathConflictError(configuredPaths.base, base);
+export function getConfiguredUserDataPaths(): UserDataPaths | null {
+	return configuredPaths;
+}
+
+interface ResolvedBase {
+	readonly base: string;
+	readonly portableIssue: PortableDataIssue | null;
+	readonly usedStandardFallback: boolean;
+}
+
+function resolvePortableBase(
+	directoryName: string,
+	standardBase: string,
+	options: ConfigureUserDataPathOptions,
+): ResolvedBase {
+	const override = resolvePortableDataOverride();
+	let base = path.join(override ?? getPortableBasePath(), directoryName);
+	// The user may pick a replacement folder; allow a few rounds so a bad
+	// pick can be corrected, but never loop forever.
+	for (let attempt = 0; attempt < 4; attempt += 1) {
+		const check = checkPortableDataDirectory(base, {minFreeBytes: portableMinFreeBytes()});
+		if (check.ok) {
+			return {base, portableIssue: null, usedStandardFallback: false};
 		}
+		const decision = options.onPortableDataIssue?.(check.issue, standardBase);
+		if (decision == null || decision.action === 'quit') {
+			throw new PortableDataUnavailableError(check.issue);
+		}
+		if (decision.action === 'continue') {
+			// Continuing is only safe when the folder is writable but tight
+			// on space. Anything else would fail later, less clearly.
+			if (check.issue.kind !== 'insufficient-space') {
+				throw new PortableDataUnavailableError(check.issue);
+			}
+			return {base, portableIssue: check.issue, usedStandardFallback: false};
+		}
+		if (decision.action === 'standard') {
+			return {base: standardBase, portableIssue: check.issue, usedStandardFallback: true};
+		}
+		base = path.basename(decision.base) === directoryName ? decision.base : path.join(decision.base, directoryName);
+	}
+	throw new PortableDataUnavailableError({
+		kind: 'unknown',
+		base,
+		code: null,
+		freeBytes: null,
+		message: 'No usable portable data directory was chosen',
+	});
+}
+
+export function configureUserDataPath(options: ConfigureUserDataPathOptions = {}): UserDataPaths {
+	if (configuredPaths != null) {
 		return configuredPaths;
 	}
+	const channel = BUILD_CHANNEL;
+	const directoryName = IS_OFFLINE_BUILD
+		? `${channelStorageDirectoryMap[channel]}-distro`
+		: channelStorageDirectoryMap[channel];
+	const portable = detectPortableMode();
+	const standardBase = path.join(app.getPath('appData'), directoryName);
+	const resolved: ResolvedBase = portable
+		? resolvePortableBase(directoryName, standardBase, options)
+		: {base: standardBase, portableIssue: null, usedStandardFallback: false};
+	const {base} = resolved;
 	portableMode = portable;
-	if (portable) {
-		fs.mkdirSync(base, {recursive: true});
-	}
 	app.setPath('userData', base);
+	let tempPath: string | null = null;
 	if (portable) {
-		try {
-			app.setPath('sessionData', path.join(base, 'session'));
-			fs.mkdirSync(path.join(base, 'session'), {recursive: true});
-		} catch {}
-		try {
-			const logsPath = path.join(base, 'logs');
-			app.setPath('logs', logsPath);
-			fs.mkdirSync(logsPath, {recursive: true});
-		} catch {}
-		try {
-			const crashDumpsPath = path.join(base, 'crash-dumps');
-			app.setPath('crashDumps', crashDumpsPath);
-			fs.mkdirSync(crashDumpsPath, {recursive: true});
-		} catch {}
+		// Keep every writable location inside the chosen data directory,
+		// including temp files, so the host OS is left untouched.
+		const paths = resolvePortablePaths(base);
+		tempPath = paths.temp;
+		for (const [name, dir] of [
+			['sessionData', paths.session],
+			['logs', paths.logs],
+			['crashDumps', paths.crashDumps],
+			['temp', paths.temp],
+		] as const) {
+			try {
+				fs.mkdirSync(dir, {recursive: true});
+				app.setPath(name, dir);
+			} catch {}
+		}
+		Object.assign(process.env, portableTempEnv(paths.temp));
+		cleanupStalePortableTemp(paths.temp);
 	}
 	configuredPaths = {
 		channel,
 		directoryName,
 		base,
 		portable,
+		tempPath,
+		portableIssue: resolved.portableIssue,
+		usedStandardFallback: resolved.usedStandardFallback,
 	};
 	return configuredPaths;
 }

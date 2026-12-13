@@ -157,6 +157,8 @@ function isPortableLaunchFlag(argv: ReadonlyArray<string> = process.argv): boole
 export function describeLaunchDiagnosticOptions(argv: ReadonlyArray<string> = process.argv): Record<string, unknown> {
 	return {
 		portableFlag: isPortableLaunchFlag(argv),
+		portableRegisterProtocol: hasFlag(argv, new Set(['--fluxer-register-protocol'])),
+		portableDataOverride: hasFlag(argv, new Set(['--fluxer-portable-data'])),
 		safeMode: isSafeModeLaunch(argv),
 		linuxInputHook: getLinuxInputHookMode(argv),
 		linuxPortals: getLinuxPortalsMode(argv),

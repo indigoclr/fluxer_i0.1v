@@ -168,6 +168,19 @@ const FALLBACK_STRINGS: Readonly<Record<string, string>> = Object.freeze({
 	'desktop.splash.updateServerUnreachable':
 		"{appName} couldn't reach its update server to download app files. Check your internet connection, proxy or firewall. {appName} keeps retrying.",
 	'desktop.splash.notEnoughDiskSpace': 'Not enough disk space to install the update',
+	'desktop.portable.unusableTitle': '{appName} cannot use its portable data folder',
+	'desktop.portable.readOnly':
+		'The portable data folder is on read-only media, so {appName} cannot save anything there.',
+	'desktop.portable.notWritable': '{appName} does not have permission to write to its portable data folder.',
+	'desktop.portable.insufficientSpace': 'The portable data folder has very little free space left.',
+	'desktop.portable.pathTooLong': 'The portable data folder path is too long for this system.',
+	'desktop.portable.unknown': '{appName} could not prepare its portable data folder.',
+	'desktop.portable.detail':
+		'Folder: {path}\n\nChoose another folder for portable data, use the standard data folder on this computer instead, or quit. Nothing has been moved or deleted.',
+	'desktop.portable.chooseFolder': 'Choose another folder…',
+	'desktop.portable.useStandard': 'Use standard folder',
+	'desktop.portable.continueAnyway': 'Continue anyway',
+	'desktop.portable.chooseFolderTitle': 'Choose a folder for {appName} portable data',
 });
 const STORAGE_FILE_NAME = 'native-strings.json';
 const LOCALE_TAG_PATTERN = /^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{1,8})*$/;

@@ -15,6 +15,8 @@ import {
 } from '@electron/common/DesktopIdentity';
 import {createChildLogger} from '@electron/common/Logger';
 import {IS_OFFLINE_BUILD} from '@electron/common/OfflineBuild';
+import {isPortableProtocolRegistrationOptedIn, shouldRegisterProtocolClient} from '@electron/common/PortableData';
+import {isPortableMode} from '@electron/common/UserDataPath';
 import {getAppResourcesPath} from '@electron/main/DesktopDistributionPath';
 import {
 	desktopExecRunsPath,
@@ -386,6 +388,17 @@ export function ensureLinuxDesktopEntry(): void {
 	if (process.platform !== 'linux') return;
 	if (!app.isPackaged) {
 		logger.debug('Skipping .desktop entry management for an unpackaged run');
+		return;
+	}
+	if (
+		!shouldRegisterProtocolClient({
+			portable: isPortableMode(),
+			optedIn: isPortableProtocolRegistrationOptedIn(),
+		})
+	) {
+		// Portable mode must not write a .desktop entry or register the
+		// protocol handler on the host unless the user opted in.
+		logger.info('Skipping .desktop entry and protocol registration in portable mode');
 		return;
 	}
 	if (isFlatpakRuntime()) {

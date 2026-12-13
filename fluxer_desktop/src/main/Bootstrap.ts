@@ -12,6 +12,7 @@ import {
 	readBundledRendererVersion,
 	resolveModuleSystemLaunch,
 } from '@electron/common/ModuleSystem';
+import type {PortableDataDecision, PortableDataIssue} from '@electron/common/PortableData';
 import {configureUserDataPath} from '@electron/common/UserDataPath';
 import {isStartMinimizedLaunch} from '@electron/main/AutostartLaunch';
 import {decryptBootStatePrewarm, prewarmBootState, whenBootStatePrewarmed} from '@electron/main/BootState';
@@ -75,7 +76,7 @@ import {
 import {UpdateServerRetry} from '@electron/main/UpdateServerRetry';
 import {createWindow, getMainWindow} from '@electron/main/Window';
 import {repairWindowsShortcuts} from '@electron/main/WindowsShortcuts';
-import {app, clipboard, session, shell} from 'electron';
+import {app, clipboard, dialog, session, shell} from 'electron';
 
 declare const __FLUXER_MAIN_APP_OUTPUT_FILE__: string;
 
@@ -316,8 +317,72 @@ async function refuseUnsupportedBuild(reason: string): Promise<never> {
 	return new Promise<never>(() => {});
 }
 
+const PORTABLE_ISSUE_MESSAGE_KEYS: Readonly<Record<PortableDataIssue['kind'], string>> = Object.freeze({
+	'read-only': 'desktop.portable.readOnly',
+	'not-writable': 'desktop.portable.notWritable',
+	'insufficient-space': 'desktop.portable.insufficientSpace',
+	'path-too-long': 'desktop.portable.pathTooLong',
+	unknown: 'desktop.portable.unknown',
+});
+
+/**
+ * Portable data could not be used (read-only USB stick, no permission, disk
+ * nearly full...). Explain and let the user choose; never silently switch
+ * to the standard data folder.
+ */
+function askPortableDataDecision(issue: PortableDataIssue): PortableDataDecision {
+	const logger = createChildLogger('Bootstrap');
+	logger.warn('Portable data directory is not usable as-is', {...issue});
+	const canContinue = issue.kind === 'insufficient-space';
+	const buttons = [
+		...(canContinue ? [t('desktop.portable.continueAnyway')] : []),
+		t('desktop.portable.chooseFolder'),
+		t('desktop.portable.useStandard'),
+		t('desktop.splash.quit'),
+	];
+	let choice: number;
+	try {
+		choice = dialog.showMessageBoxSync({
+			type: 'warning',
+			title: t('desktop.portable.unusableTitle'),
+			message: t(PORTABLE_ISSUE_MESSAGE_KEYS[issue.kind]),
+			detail: t('desktop.portable.detail', {path: issue.base}),
+			buttons,
+			defaultId: 0,
+			cancelId: buttons.length - 1,
+			noLink: true,
+		});
+	} catch (error) {
+		logger.error('Failed to present the portable data notice', error);
+		process.stderr.write(`Fluxer cannot use its portable data folder: ${issue.base} (${issue.kind})\n`);
+		return {action: 'quit'};
+	}
+	const action = buttons[choice];
+	if (action === t('desktop.portable.continueAnyway')) return {action: 'continue'};
+	if (action === t('desktop.portable.useStandard')) return {action: 'standard'};
+	if (action === t('desktop.portable.chooseFolder')) {
+		try {
+			const picked = dialog.showOpenDialogSync({
+				title: t('desktop.portable.chooseFolderTitle'),
+				properties: ['openDirectory', 'createDirectory'],
+			});
+			if (picked?.[0]) return {action: 'custom', base: picked[0]};
+		} catch (error) {
+			logger.error('Failed to present the portable data folder picker', error);
+		}
+	}
+	return {action: 'quit'};
+}
+
 function configureProcessStorage(): ReturnType<typeof configureUserDataPath> {
-	const userDataConfig = configureUserDataPath();
+	const userDataConfig = configureUserDataPath({onPortableDataIssue: askPortableDataDecision});
+	if (userDataConfig.portableIssue != null) {
+		createChildLogger('Bootstrap').warn('Continuing with a portable data issue', {
+			...userDataConfig.portableIssue,
+			usedStandardFallback: userDataConfig.usedStandardFallback,
+			base: userDataConfig.base,
+		});
+	}
 	if (userDataConfig.portable) {
 		writeLogFilesUnder(app.getPath('logs'));
 	}
