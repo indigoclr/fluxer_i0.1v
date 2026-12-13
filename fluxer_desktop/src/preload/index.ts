@@ -1062,6 +1062,13 @@ contextBridge.exposeInMainWorld('fluxerStudio', {
 		ipcRenderer.invoke('fluxer-studio:discord-action', action, payload),
 	discordSetReceiving: (enabled: boolean) =>
 		ipcRenderer.invoke('fluxer-studio:discord-set-receiving', enabled),
+	discordValidate: () => ipcRenderer.invoke('fluxer-studio:discord-validate'),
+	discordNotifications: () => ipcRenderer.invoke('fluxer-studio:discord-notifications'),
+	onDiscordNotification: (callback: (notification: unknown) => void) => {
+		const listener = (_event: unknown, notification: unknown) => callback(notification);
+		ipcRenderer.on('fluxer-studio:discord-notification', listener as never);
+		return () => ipcRenderer.removeListener('fluxer-studio:discord-notification', listener as never);
+	},
 	scanVst3: (folders: unknown) => ipcRenderer.invoke('fluxer-studio:scan-vst3', folders),
 	updateActivity: (activity: unknown) => ipcRenderer.invoke('fluxer-studio:update-activity', activity),
 	powerPlan: () => ipcRenderer.invoke('fluxer-studio:power-plan'),
