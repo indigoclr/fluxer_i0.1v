@@ -20,7 +20,7 @@ import {openStudioWindow} from '@electron/main/StudioWindow';
 import {IDLE_ACTIVITY, PowerManager, type ActivityState} from '@electron/studio/Activity';
 import {dbToGain} from '@electron/studio/Mixer';
 import type {StudioProfile} from '@electron/studio/Types';
-import {ipcMain} from 'electron';
+import {BrowserWindow, ipcMain} from 'electron';
 
 const logger = createChildLogger('StudioIpc');
 
@@ -63,12 +63,48 @@ let cachedProfile: StudioProfile | null = null;
 /**
  * Native engine owner. Live-bus PCM goes to the Discord Bot adapter
  * (with the Discord send gain applied) while Discord sending is active.
- * Voice-bus PCM has no destination yet: bridging engine PCM into the
- * renderer for LiveKit publish is future work, so it is dropped here
- * rather than pretending it reaches the call.
+ * Voice/live PCM is forwarded to the renderer (batched, drop-oldest)
+ * for LiveKit separate-track publish; see StudioPcmBridge in fluxer_app.
  */
+/**
+ * Engine PCM -> renderer bridge for LiveKit publish.
+ * Batched (20 ms), bounded queue with drop-oldest backpressure; the
+ * engine is never blocked. Forwarding only happens while the studio
+ * activity flags say a call/live share is active, so the existing mic
+ * path is untouched when the engine is idle.
+ */
+const PCM_FORWARD_CHANNEL = 'fluxer-studio:pcm';
+interface PcmBatch {bus: 0 | 1; channels: number; samples: Float32Array}
+const pcmQueue: Array<PcmBatch> = [];
+let pcmTimer: ReturnType<typeof setTimeout> | null = null;
+function queuePcmForRenderer(bus: 0 | 1, channels: number, samples: Float32Array): void {
+	pcmQueue.push({bus, channels, samples});
+	while (pcmQueue.length > 50) pcmQueue.shift(); // drop oldest, ~500 ms max
+	if (pcmTimer != null) return;
+	pcmTimer = setTimeout(() => {
+		pcmTimer = null;
+		const batch = pcmQueue.splice(0, pcmQueue.length);
+		const target = BrowserWindow.getAllWindows().find(
+			(win) => !win.isDestroyed() && win.getTitle() !== 'Fluxer Studio 設定',
+		);
+		if (target == null || batch.length === 0) return;
+		for (const item of batch) {
+			target.webContents.send(PCM_FORWARD_CHANNEL, {
+				bus: item.bus,
+				channels: item.channels,
+				sampleRate: 48000,
+				samples: item.samples,
+			});
+		}
+	}, 20);
+}
+
 const studioEngine = new StudioEngine({
+	onVoicePcm: (samples) => {
+		if (lastActivity.inCall) queuePcmForRenderer(0, 1, samples);
+	},
 	onLivePcm: (samples) => {
+		if (lastActivity.liveSharing || lastActivity.inCall) queuePcmForRenderer(1, 2, samples);
 		if (!lastActivity.discordSending) return;
 		const gainDb = cachedProfile?.settings.discordGainDb ?? cachedProfile?.discord.gainDb ?? 0;
 		if (gainDb === 0) {
