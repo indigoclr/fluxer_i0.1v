@@ -54,8 +54,9 @@ impl Ring {
 pub enum CaptureKind {
     /// Default or specific capture endpoint (mic, IF loopback pair).
     Endpoint { device_id: Option<String>, channel_pair_start: usize },
-    /// Loopback of the default render endpoint (system audio).
-    RenderLoopback,
+    /// Loopback of a render (output) endpoint taken as input.
+    /// `device_id=None` is the default output device.
+    RenderLoopback { device_id: Option<String> },
     /// WASAPI process loopback. `exclude_tree=true` captures everything
     /// except the target tree (used to exclude Fluxer's own playback);
     /// `false` captures only the target tree incl. children (app audio).
