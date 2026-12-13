@@ -1,20 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import {PRODUCT_NAME} from '@app/features/app/config/I18nDisplayConstants';
-import {CLOSE_DESCRIPTOR} from '@app/features/i18n/utils/CommonMessageDescriptors';
 import {getElectronAPI, getNativePlatformSync, isDesktop, isNativeMacOS} from '@app/features/ui/utils/NativeUtils';
 import type {SearchableSettingDescriptor} from '@app/features/user/components/settings_utils/search_index/SearchIndexTypes';
 import {
-	BACKGROUND_DESCRIPTOR,
 	DESKTOP_WINDOW_DESCRIPTOR,
-	MINIMIZE_DESCRIPTOR as MINIMISE_DESCRIPTOR,
-	MINIMIZE_DESCRIPTOR,
 	SIZE_DESCRIPTOR,
 	TITLE_BAR_DESCRIPTOR,
 	TITLE_BAR_DESCRIPTOR as TITLEBAR_DESCRIPTOR,
 } from '@app/features/user/components/settings_utils/section_registry/SharedDescriptors';
 import {
-	DISABLE_AUTOMATIC_UPDATES_DESCRIPTOR,
 	DOWNLOAD_SOURCE_MAPS_DESCRIPTOR,
 	LAUNCH_AT_LOGIN_DESCRIPTOR,
 	USE_NATIVE_TITLE_BAR_DESCRIPTOR,
@@ -71,15 +66,6 @@ const TOGGLE_HARDWARE_ACCELERATION_DESCRIPTOR = msg({
 	comment: 'Settings search entry description. One-line summary of what the settings search entry controls.',
 });
 
-const UPDATES_DESCRIPTOR = msg({
-	message: 'Updates',
-	comment: 'Settings search synonym. Used to match this term when the user types it in the settings search bar.',
-});
-const INSTALL_UPDATES_ON_DEMAND_DESCRIPTOR = msg({
-	message:
-		"{productName} won't update while starting. When an update is available, you can install it from the app whenever you like. Takes effect the next time {productName} starts.",
-	comment: 'Settings search entry description. One-line summary of what the settings search entry controls.',
-});
 
 const AUTOMATIC_START_DESCRIPTOR = msg({
 	message: 'Automatic start',
@@ -175,67 +161,7 @@ const USE_THE_OPERATING_SYSTEM_S_WINDOW_CHROME_DESCRIPTOR = msg({
 	message: "Use the operating system's window chrome",
 	comment: 'Settings search entry description. One-line summary of what the settings search entry controls.',
 });
-const SHOW_TRAY_ICON_DESCRIPTOR = msg({
-	message: 'Show tray icon',
-	comment: 'Settings search entry label. Names the settings search entry in the settings UI.',
-});
-const TRAY_DESCRIPTOR = msg({
-	message: 'Tray',
-	comment: 'Settings search synonym. Used to match this term when the user types it in the settings search bar.',
-});
-const TRAY_ICON_DESCRIPTOR = msg({
-	message: 'Tray icon',
-	comment: 'Settings search synonym. Used to match this term when the user types it in the settings search bar.',
-});
-const SYSTEM_TRAY_DESCRIPTOR = msg({
-	message: 'System tray',
-	comment: 'Settings search synonym. Used to match this term when the user types it in the settings search bar.',
-});
-const MENU_BAR_DESCRIPTOR = msg({
-	message: 'Menu bar',
-	comment: 'Settings search synonym. Used to match this term when the user types it in the settings search bar.',
-});
-const STATUS_ICON_DESCRIPTOR = msg({
-	message: 'Status icon',
-	comment: 'Settings search synonym. Used to match this term when the user types it in the settings search bar.',
-});
-const NOTIFICATION_AREA_DESCRIPTOR = msg({
-	message: 'Notification area',
-	comment: 'Settings search synonym. Used to match this term when the user types it in the settings search bar.',
-});
-const SHOW_A_ICON_IN_THE_SYSTEM_TRAY_OR_DESCRIPTOR = msg({
-	message: 'Show a {productName} icon in the system tray or menu bar',
-	comment: 'Settings search entry description. One-line summary of what the settings search entry controls.',
-});
-const MINIMIZE_TO_TRAY_DESCRIPTOR = msg({
-	message: 'Minimize to tray',
-	comment: 'Settings search entry label. Also used as a search synonym in the settings search bar.',
-});
 
-const HIDE_WINDOW_DESCRIPTOR = msg({
-	message: 'Hide window',
-	comment: 'Settings search synonym. Used to match this term when the user types it in the settings search bar.',
-});
-const START_MINIMIZED_DESCRIPTOR = msg({
-	message: 'Start minimized',
-	comment: 'Settings search entry label. Names the settings search entry in the settings UI.',
-});
-const START_IN_THE_TRAY_WHEN_LAUNCHED_AT_LOGIN_DESCRIPTOR = msg({
-	message: 'Start in the tray instead of opening the window when launched at login',
-	comment: 'Settings search entry description. One-line summary of what the settings search entry controls.',
-});
-const HIDE_THE_WINDOW_WHEN_MINIMIZED_AND_REOPEN_FROM_DESCRIPTOR = msg({
-	message: 'Hide the window when minimized and reopen from the tray',
-	comment: 'Settings search entry description. One-line summary of what the settings search entry controls.',
-});
-const CLOSE_TO_TRAY_DESCRIPTOR = msg({
-	message: 'Close to tray',
-	comment: 'Settings search entry label. Also used as a search synonym in the settings search bar.',
-});
-const KEEP_RUNNING_DESCRIPTOR = msg({
-	message: 'Keep running',
-	comment: 'Settings search synonym. Used to match this term when the user types it in the settings search bar.',
-});
 const EXIT_DESCRIPTOR = msg({
 	message: 'Exit',
 	comment: 'Settings search synonym. Used to match this term when the user types it in the settings search bar.',
@@ -243,10 +169,6 @@ const EXIT_DESCRIPTOR = msg({
 const QUIT_DESCRIPTOR = msg({
 	message: 'Quit',
 	comment: 'Settings search synonym. Used to match this term when the user types it in the settings search bar.',
-});
-const KEEP_RUNNING_WHEN_THE_WINDOW_IS_CLOSED_DESCRIPTOR = msg({
-	message: 'Keep {productName} running when the window is closed',
-	comment: 'Settings search entry description. One-line summary of what the settings search entry controls.',
 });
 export const desktopSettingsIndex: Array<SearchableSettingDescriptor> = [
 	{
@@ -257,15 +179,6 @@ export const desktopSettingsIndex: Array<SearchableSettingDescriptor> = [
 		description: TOGGLE_HARDWARE_ACCELERATION_DESCRIPTOR,
 		tags: ['desktop'],
 		isVisible: () => isDesktop() && getElectronAPI()?.platform !== 'darwin',
-	},
-	{
-		id: 'advanced-automatic-updates',
-		tabType: 'desktop_settings',
-		label: DISABLE_AUTOMATIC_UPDATES_DESCRIPTOR,
-		keywords: [UPDATES_DESCRIPTOR],
-		description: {...INSTALL_UPDATES_ON_DEMAND_DESCRIPTOR, values: {productName: PRODUCT_NAME}},
-		tags: ['desktop'],
-		isVisible: () => isDesktop() && getElectronAPI()?.setDesktopDisableModuleUpdates != null,
 	},
 	{
 		id: 'advanced-autostart',
@@ -281,24 +194,6 @@ export const desktopSettingsIndex: Array<SearchableSettingDescriptor> = [
 			BOOT_DESCRIPTOR,
 		],
 		description: {...RUN_AUTOMATICALLY_WHEN_YOUR_COMPUTER_STARTS_DESCRIPTOR, values: {productName: PRODUCT_NAME}},
-		audience: 'primary',
-		tags: ['desktop'],
-		isVisible: isDesktop,
-	},
-	{
-		id: 'advanced-start-minimized',
-		tabType: 'desktop_settings',
-		label: START_MINIMIZED_DESCRIPTOR,
-		keywords: [
-			START_MINIMIZED_DESCRIPTOR,
-			MINIMIZE_DESCRIPTOR,
-			STARTUP_DESCRIPTOR,
-			LAUNCH_AT_LOGIN_2_DESCRIPTOR,
-			TRAY_DESCRIPTOR,
-			HIDE_WINDOW_DESCRIPTOR,
-			BACKGROUND_DESCRIPTOR,
-		],
-		description: START_IN_THE_TRAY_WHEN_LAUNCHED_AT_LOGIN_DESCRIPTOR,
 		audience: 'primary',
 		tags: ['desktop'],
 		isVisible: isDesktop,
@@ -356,60 +251,5 @@ export const desktopSettingsIndex: Array<SearchableSettingDescriptor> = [
 		description: USE_THE_OPERATING_SYSTEM_S_WINDOW_CHROME_DESCRIPTOR,
 		tags: ['desktop', 'appearance'],
 		isVisible: () => isDesktop() && !isNativeMacOS(getNativePlatformSync()),
-	},
-	{
-		id: 'advanced-tray-icon',
-		tabType: 'desktop_settings',
-		label: SHOW_TRAY_ICON_DESCRIPTOR,
-		keywords: [
-			TRAY_DESCRIPTOR,
-			TRAY_ICON_DESCRIPTOR,
-			SYSTEM_TRAY_DESCRIPTOR,
-			MENU_BAR_DESCRIPTOR,
-			STATUS_ICON_DESCRIPTOR,
-			NOTIFICATION_AREA_DESCRIPTOR,
-			DESKTOP_WINDOW_DESCRIPTOR,
-		],
-		description: {...SHOW_A_ICON_IN_THE_SYSTEM_TRAY_OR_DESCRIPTOR, values: {productName: PRODUCT_NAME}},
-		audience: 'primary',
-		tags: ['desktop'],
-		isVisible: isDesktop,
-	},
-	{
-		id: 'advanced-minimize-to-tray',
-		tabType: 'desktop_settings',
-		label: MINIMIZE_TO_TRAY_DESCRIPTOR,
-		keywords: [
-			MINIMIZE_DESCRIPTOR,
-			MINIMISE_DESCRIPTOR,
-			TRAY_DESCRIPTOR,
-			MINIMIZE_TO_TRAY_DESCRIPTOR,
-			HIDE_WINDOW_DESCRIPTOR,
-			BACKGROUND_DESCRIPTOR,
-			DESKTOP_WINDOW_DESCRIPTOR,
-		],
-		description: HIDE_THE_WINDOW_WHEN_MINIMIZED_AND_REOPEN_FROM_DESCRIPTOR,
-		audience: 'primary',
-		tags: ['desktop'],
-		isVisible: isDesktop,
-	},
-	{
-		id: 'advanced-close-to-tray',
-		tabType: 'desktop_settings',
-		label: CLOSE_TO_TRAY_DESCRIPTOR,
-		keywords: [
-			CLOSE_DESCRIPTOR,
-			TRAY_DESCRIPTOR,
-			CLOSE_TO_TRAY_DESCRIPTOR,
-			BACKGROUND_DESCRIPTOR,
-			KEEP_RUNNING_DESCRIPTOR,
-			EXIT_DESCRIPTOR,
-			QUIT_DESCRIPTOR,
-			DESKTOP_WINDOW_DESCRIPTOR,
-		],
-		description: {...KEEP_RUNNING_WHEN_THE_WINDOW_IS_CLOSED_DESCRIPTOR, values: {productName: PRODUCT_NAME}},
-		audience: 'primary',
-		tags: ['desktop'],
-		isVisible: isDesktop,
 	},
 ];
