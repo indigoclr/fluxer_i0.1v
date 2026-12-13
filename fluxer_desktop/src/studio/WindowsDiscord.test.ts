@@ -221,3 +221,108 @@ describe('activity power management', () => {
 		controller.dispose();
 	});
 });
+
+import {
+	asioBlindSpotWarning,
+	fromPortableRelative,
+	LatencyCompensator,
+	processLoopbackRequest,
+	publishPlan,
+	SilenceDetector,
+	toPortableRelative,
+} from './AudioPolicy';
+import {StereoResampler} from './Resampler';
+import {Vst3Blacklist} from './Vst3Host';
+
+describe('mandatory audio policy', () => {
+	it('process loopback always excludes own process and includes children', () => {
+		const request = processLoopbackRequest(1234);
+		expect(request.excludeOwnProcess).toBe(true);
+		expect(request.includeChildProcesses).toBe(true);
+	});
+
+	it('warns on silence for WASAPI loopback (ASIO blind spot)', () => {
+		const detector = new SilenceDetector({warnAfterMs: 3000});
+		const silence = new Float32Array(960);
+		expect(detector.observe(silence, 0)).toBe(false);
+		expect(detector.observe(silence, 3001)).toBe(true);
+		expect(asioBlindSpotWarning('wasapi-loopback')).toContain('ASIO');
+		expect(asioBlindSpotWarning('asio-loopback')).toBeNull();
+	});
+
+	it('publish plan is 48kHz stereo, forceStereo, DTX off, APM off on mix', () => {
+		const plan = publishPlan(true);
+		expect(plan.sampleRate).toBe(48000);
+		expect(plan.forceStereo).toBe(true);
+		expect(plan.dtx).toBe(false);
+		expect(plan.mixTrackConstraints.echoCancellation).toBe(false);
+		expect(plan.mixTrackConstraints.noiseSuppression).toBe(false);
+		expect(plan.mixTrackConstraints.autoGainControl).toBe(false);
+		expect(plan.trackLayout).toBe('separate');
+		expect(publishPlan(false).trackLayout).toBe('single-bus');
+	});
+
+	it('keeps plugin paths portable-relative', () => {
+		expect(toPortableRelative('E:/FluxerPortable/plugins/A.vst3', 'E:/FluxerPortable')).toBe('plugins/A.vst3');
+		expect(fromPortableRelative('plugins/A.vst3', 'F:/Moved')).toBe('F:/Moved/plugins/A.vst3');
+	});
+
+	it('latency compensator delays by the declared amount', () => {
+		const comp = new LatencyCompensator(4800);
+		comp.setDelaySamples(2);
+		const out = comp.process(new Float32Array([1, 1, 0, 0, 0, 0, 0, 0]));
+		expect(out[4]).toBe(1);
+		expect(out[5]).toBe(1);
+	});
+
+	it('blacklists crashed plugins by classId', () => {
+		const blacklist = new Vst3Blacklist();
+		const slot = {id: 's', classId: 'ABC', name: 'X', path: '/x.vst3', enabled: true, bypassed: false, stateBase64: null};
+		blacklist.add(slot);
+		expect(blacklist.has({...slot, path: '/moved/x.vst3'})).toBe(true);
+		blacklist.clear(slot);
+		expect(blacklist.has(slot)).toBe(false);
+	});
+});
+
+describe('48kHz resampling policy', () => {
+	function tone(rate: number, freq: number, seconds: number): Float32Array {
+		const frames = Math.floor(rate * seconds);
+		const out = new Float32Array(frames * 2);
+		for (let i = 0; i < frames; i++) {
+			const v = Math.sin((2 * Math.PI * freq * i) / rate) * 0.5;
+			out[i * 2] = v;
+			out[i * 2 + 1] = v;
+		}
+		return out;
+	}
+	function zeroCrossings(samples: Float32Array): number {
+		let count = 0;
+		for (let i = 2; i < samples.length; i += 2) {
+			if ((samples[i - 2] ?? 0) < 0 && (samples[i] ?? 0) >= 0) count++;
+		}
+		return count;
+	}
+
+	it.each([44100, 96000])('resamples %iHz to 48kHz without pitch shift', (rate) => {
+		const resampler = new StereoResampler(rate);
+		const out = resampler.process(tone(rate, 440, 1));
+		const frames = out.length / 2;
+		expect(frames).toBeGreaterThan(46000);
+		expect(frames).toBeLessThan(49000);
+		const crossings = zeroCrossings(out);
+		expect(crossings).toBeGreaterThan(420);
+		expect(crossings).toBeLessThan(460);
+		const peak = Math.max(...Array.from(out.filter((_, i) => i % 97 === 0)).map(Math.abs));
+		expect(peak).toBeGreaterThan(0.3);
+	});
+
+	it('follows a mid-stream rate change without dropping', () => {
+		const resampler = new StereoResampler(96000);
+		expect(resampler.process(tone(96000, 440, 0.5)).length).toBeGreaterThan(0);
+		resampler.setInputRate(44100);
+		expect(resampler.process(tone(44100, 440, 0.5)).length).toBeGreaterThan(0);
+		resampler.setInputRate(48000);
+		expect(resampler.process(tone(48000, 440, 0.5)).length).toBe(48000);
+	});
+});
