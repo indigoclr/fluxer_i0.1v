@@ -15,12 +15,12 @@
 OBS型シーン共有・仮想ステレオミキサー・ゲート・VST3ホスト・DAW Share・
 Discord Bot送信を備えた完全機能ポータブル版を作る。
 
-優先順位（衝突時は上位が勝つ）:
+優先順位（衝突時は上位が勝つ、2026-12-14 訂正: 安定性 ＞ ポータブル性 ＞ 機能 ＞ 軽量・低CPU/メモリ）:
 
 1. **安定性** — 通話が落ちないこと。失敗は経路ごとに隔離し、波及させない。
-2. **軽量・低CPU/メモリ** — 使っていない部分は非アクティブ。数値主張は実測のみ。
-3. **ポータブル性** — ホストOSに痕跡を残さない。データはアプリと共に移動する。
-4. **機能** — 上記を損なわない範囲で追加する。
+2. **ポータブル性** — ホストOSに痕跡を残さない。データはアプリと共に移動する。
+3. **機能** — 上記を損なわない範囲で追加する。
+4. **軽量・低CPU/メモリ** — 使っていない部分は非アクティブ。数値主張は実測のみ。
 
 対象プラットフォーム: **Windows優先**（x64 / arm64）で、Windows側を完成まで進める。
 **Linux実装は一度停止**（2026-12-14 決定。再開指示があるまで進めない。
@@ -40,15 +40,20 @@ SmartScreenの案内を `PORTABLE.md` に明記する。
 - ポータブル時は `fluxer://` プロトコルハンドラをホストへ登録しない
   （`--fluxer-register-protocol` / `FLUXER_PORTABLE_REGISTER_PROTOCOL=1` の明示オプトイン時のみ。
   既存の通常版登録は奪わない・消さない）。Linuxの `.desktop` 生成も同様に抑止する。
-- tempはポータブルフォルダ内（`data/<channel>/tmp/`）に完結させる。
+- tempはポータブルフォルダ内（`data/fluxer/tmp/`）に完結させる。
   Electronのtempと子プロセス向け `TMPDIR`/`TEMP`/`TMP` を向け、7日超の残骸は起動時に掃除する。
 - 起動時に実書き込みプローブ＋空き容量チェック（既定256MiB）を行う。
   書き込み不可・容量不足時は理由を表示し、続行（容量不足時のみ）／別フォルダ選択／
   明示同意時のみ通常フォルダ／終了を選ばせる。黙って切り替えない。
 - 設定とプラグインのパスはポータブルフォルダ相対で保持し、レジストリに書かない。
   （プラグイン自体がAppDataやライセンス認証を使う点は対象外として明記する。）
-- アップデートでデータを壊さない。USB・ドライブレター変更・日本語/空白/長いパス・
-  読み取り専用メディアを検証対象とする。
+- **公式アップデート機能は全面除去（2026-12-14）**。起動時・常駐中・手動のいずれでも
+  アップデート確認／ダウンロード／自己更新の通信を行わない。更新は新しいポータブル
+  ZIPへの手動置換とし、アプリ隣の `data/` はそのまま引き継ぐ（壊さない）。
+  USB・ドライブレター変更・日本語/空白/長いパス・読み取り専用メディアを検証対象とする。
+- **閉じる＝終了が標準（2026-12-14）**。タスクトレイ常駐は廃止し、トレイアイコンは
+  生成しない。閉じるボタンは全プラットフォーム（macOS含む）で終了し、最小化で
+  隠れることもない。終了時はスタジオエンジンとDiscord Botを停止する。
 
 ### 2.2 音声（必須条件）
 
@@ -112,6 +117,57 @@ SmartScreenの案内を `PORTABLE.md` に明記する。
   過去の参加経路ラベルは対象外として残す。旧 `/channels/@explore` リンクへの
   リダイレクトは設けない。
 - プレミアム権限ゲート自体は残す。
+- **公式アップデート機能の全面除去（2026-12-14）**: `DesktopUpdateGate/Poll/Prompt/Run`・
+  `Updater`（main）・`ShellSelfUpdate`・`ShellUpdateCapability/Splash`・`AppImageUpdate`・
+  `UpdaterDownloads/ApplyState`・`UpdateServerRetry` を削除し、Velopack依存・起動フック・
+  梱包同梱、Electron `autoUpdater` ハンドラ、メニュー／トレイの「アップデートを確認」、
+  `desktop-update:*` IPC・preload `desktopUpdate` API・`updater-check` IPC、
+  レンダラのアップデート確認／モーダル（`features/updater/` 削除、レンダラ `Updater`
+  ストアはバージョン表示のみの無効ストア化）・クラッシュ画面の更新確認・自動
+  アップデート設定UIを除去する。`--fluxer-update` は無視する。モジュールシステムは
+  ローカル同梱／インストール済みモジュールのみで起動し、更新サーバ接続・
+  オンデマンド取得の経路自体を削除した（下記モジュール更新ネットワーク経路の削除）。
+  更新は手動ZIP置換で `data/` を保持する。バージョン／ビルド情報表示は残す。
+- **canary／developmentチャンネル除去・stable単一化（2026-12-14）**:
+  `BuildChannel` は `'stable'` のみの型・定数。`Constants`／`DesktopIdentity`／
+  `Logger`（debugレベル削除、常時info）／`UserDataPath`（データ名 `fluxer` 不変）／
+  `DesktopConfig`（公式originはstableのみ）／`ChromiumRuntime`（Linux flags
+  ファイル名はstableのみ）／`DesktopTray`（アイコン・GUIDはstableのみ）の
+  チャンネル表を削除。development専用分岐（Autostart初期化・旧origin harvest
+  スキップ・モジュールシステム無効化許可・`localDevelopmentInstanceUrl`）も削除
+  （preloadは常時 `null`）。ビルドは `BUILD_CHANNEL` がstable以外でエラー
+  （`scripts/build.mjs`・`electron-builder.config.cjs`・`fluxer_app/rspack.config.mjs`。
+  rspack既定はcanary→stableに変更）。資産削除: `build_resources/icons-canary`
+  （約1.9MB）・`icons-development`（約8.7MB）・canary／development用
+  entitlements・`Fluxer_Canary.provisionprofile`・Flatpak canary一式・
+  RPM canary掃除スクリプト。梱包は従来もstableアイコンのみ
+  （electron-builder `extraResources`）で、canary資産はZIPに入っていなかった。
+  レンダラは `RELEASE_CHANNEL` 常時stable（配信meta上書き削除）、
+  `isCanaryDesktop` とBuildEnvironment nagbar一式を削除。
+  残存（共存保護）: 他チャンネル `.desktop` 名一覧
+  （`OTHER_CHANNEL_LINUX_DESKTOP_FILES`）、自プロセス除外用の製品名認識
+  （`FluxerAudioIdentity`・native自己識別）、DesktopEntryTextテストのcanary例、
+  i18n文字列・ClientInfo例文、metainfoの履歴文。sparse checkout外
+  （`fluxer_common`・`desktop_ipc` 等）のチャンネル型は未変更。
+- **モジュール更新ネットワーク経路の削除（2026-12-14）**: `ModuleUpdater` は
+  ローカル起動専用に縮小（1,281→376行）。`ModuleManifestRepository`・
+  `ModulePackageInstaller`・`ModuleDownloadRate`・`ModuleRollout`・
+  `ModuleNetworkFetch`・`ModuleManifest`・`ShellDownloadFormats` を削除し、
+  マニフェスト取得・パッケージDL／インストール・ステージング有効化・
+  ロールアウト・更新プローブ・オンデマンド取得（IPCは常時 `DISABLED` 応答）を
+  除去。起動判定は従来の `moduleUpdatesDisabled` 時と同一
+  （同梱／インストール済みローカルモジュールのみ、フロア未満・描画物なしは
+  ブロック）。`ModuleStore` の状態形式（staged／manifestメタデータ）は
+  既存データ互換のため残すが、書き手・有効化経路はない。
+- **タスクトレイ常駐の廃止（2026-12-14）**: `showTrayIcon`／`closeToTray`／
+  `minimizeToTray`／`startMinimized` は既定・正規化とも常時 `false`（保存済み `true`
+  は移行時に無効化）。`MainWindowClose` は常時 `quit`（終了処理中のみ `close`）、
+  `window-all-closed` は起動待機ガードを除き常時終了、最小化は通常最小化。
+  設定UIのトレイ関連トグル（アイコン表示／色／最小化・閉じてトレイ／起動時最小化）と
+  設定検索項目を削除。`DesktopTray.ts` はアカウント切替／Dockメニュー用コントローラ
+  としてのみ残し、トレイアイコンは生成しない（休眠）。終了時（`will-quit`）に
+  `shutdownStudio()` でエンジン即時停止＋Discord Bot切断を行う。二重起動は
+  既存ウィンドウ表示のまま。
 
 ### 2.6 CPU・メモリ効率
 
@@ -270,6 +326,11 @@ SmartScreenの案内を `PORTABLE.md` に明記する。
   削除ファイルへのimport残りなしを確認済み。型チェック・フルビルドはCIで確認する。
 - Phase 7削除: 185ファイル削除・136編集、抽出コピー実測で約-12.4MB。実ツリーではDeepFilterNet3モデル約24MB分が追加で減る見込み（未実測）。
 - 軽量化梱包: ソースマップと英・日以外のロケールを除去し削減量を表示。
+- canary／development除去・stable単一化（2026-12-14）: 95ファイル削除
+  （アイコン資産78件含む、削除ファイル実測約10.7MiB。ただしアイコンは従来も
+  ZIP未同梱）、差分約-3,100行。モジュール更新ネットワーク経路も削除。
+  編集TS/TSXの構文チェック（bun transpiler）とelectron-builder設定読込
+  （stableのみ・canary拒否）は確認済み。型チェック・フルビルド・実機は未検証。
 - テスト: スタジオ中核50件パス（2026-12-13時点）。以降のUI／設定／ゲート単体化／探索撤廃はCIビルドで確認する。
 
 ### 単体実装済み・配線未了（純モジュール＋テスト止まり）
@@ -408,3 +469,7 @@ SmartScreenの案内を `PORTABLE.md` に明記する。
   （`~/workspace/fluxer-portable/REQUIREMENTS.md` v0.2）と本仕様書を精査して並行編集する。
 - 2026-12-14: ミキサーUIをPro Tools Mixウィンドウに機能的準拠（§2.7、共通
   チャンネルストリップを下部パネルとスタジオタブで共有）。入出力両方に内蔵プリアンプ（0%〜200%）を追加し、ゲートのみ方針の例外として明記。
+- 2026-12-14: 閉じるボタンで終了を標準化しタスクトレイ常駐を廃止。公式アップデート
+  機能周りをすべて除去（§2.1・§2.5）。更新は手動ZIP置換、`data/` 保持。
+- 2026-12-14: canary／developmentチャンネルを除去しstable単一化（§2.5）。
+  モジュール更新のネットワーク経路自体も削除しローカル起動のみとした。
