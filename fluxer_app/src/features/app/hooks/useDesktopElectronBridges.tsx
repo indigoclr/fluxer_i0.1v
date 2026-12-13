@@ -52,12 +52,34 @@ export function useDesktopElectronBridges(): void {
 				});
 		});
 		startLiveResizeTracking();
+		const unsubOpenStudioSettings = electronApi.onOpenStudioSettings?.(() => {
+			if (!Authentication.isAuthenticated) return;
+			if (isClientBooting() || Initialization.isStale) return;
+			void loadLazyModule(() => import('@app/features/user/components/modals/UserSettingsModal'))
+				.then(({UserSettingsModal}) => {
+					ModalCommands.push(
+						ModalCommands.modal(
+							() => (
+								<UserSettingsModal
+									initialTab="studio"
+									data-flx="app.app.use-desktop-electron-bridges.user-settings-modal-studio"
+								/>
+							),
+							'user-settings',
+						),
+					);
+				})
+				.catch((error: unknown) => {
+					logger.error('Failed to open studio settings', error);
+				});
+		});
 		const disposeTrayBridge = initializeDesktopTrayBridge();
 		return () => {
 			unsubZoomIn?.();
 			unsubZoomOut?.();
 			unsubZoomReset?.();
 			unsubOpenSettings?.();
+			unsubOpenStudioSettings?.();
 			disposeTrayBridge?.();
 			disposeLinkedFileSync();
 			disposeFolderSync();
