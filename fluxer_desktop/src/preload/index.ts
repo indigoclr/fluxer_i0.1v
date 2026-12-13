@@ -1035,8 +1035,8 @@ contextBridge.exposeInMainWorld('fluxerStudio', {
 	discordStatus: () => ipcRenderer.invoke('fluxer-studio:discord-status'),
 	setDiscordToken: (token: string) => ipcRenderer.invoke('fluxer-studio:discord-set-token', token),
 	clearDiscordToken: () => ipcRenderer.invoke('fluxer-studio:discord-clear-token'),
-	discordInviteUrl: (applicationId: string) =>
-		ipcRenderer.invoke('fluxer-studio:discord-invite-url', applicationId),
+	discordInviteUrl: (applicationId: string, preset?: string) =>
+		ipcRenderer.invoke('fluxer-studio:discord-invite-url', applicationId, preset),
 	classifyEndpoints: (endpoints: unknown) => ipcRenderer.invoke('fluxer-studio:classify-endpoints', endpoints),
 	applyDawSharePreset: (endpoint: unknown) => ipcRenderer.invoke('fluxer-studio:apply-daw-preset', endpoint),
 	applyInputs: (endpoints: unknown) => ipcRenderer.invoke('fluxer-studio:apply-inputs', endpoints),
@@ -1057,6 +1057,11 @@ contextBridge.exposeInMainWorld('fluxerStudio', {
 		ipcRenderer.invoke('fluxer-studio:discord-send-message', channelId, content),
 	discordMessages: (channelId: string, limit: number) =>
 		ipcRenderer.invoke('fluxer-studio:discord-messages', channelId, limit),
+	discordOverview: (guildId: string) => ipcRenderer.invoke('fluxer-studio:discord-overview', guildId),
+	discordAction: (action: string, payload: unknown) =>
+		ipcRenderer.invoke('fluxer-studio:discord-action', action, payload),
+	discordSetReceiving: (enabled: boolean) =>
+		ipcRenderer.invoke('fluxer-studio:discord-set-receiving', enabled),
 	scanVst3: (folders: unknown) => ipcRenderer.invoke('fluxer-studio:scan-vst3', folders),
 	updateActivity: (activity: unknown) => ipcRenderer.invoke('fluxer-studio:update-activity', activity),
 	powerPlan: () => ipcRenderer.invoke('fluxer-studio:power-plan'),
