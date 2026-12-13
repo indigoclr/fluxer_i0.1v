@@ -13,7 +13,12 @@
  * try/catch and surface as text inside the panel instead of throwing.
  */
 
-import {MixerStripBank, MixerViewControls} from '@app/features/voice/components/mixer/ChannelStrip';
+import {
+	FEEDBACK_LOOP_GAIN_CAP_DB,
+	feedbackLoopPath,
+	MixerStripBank,
+	MixerViewControls,
+} from '@app/features/voice/components/mixer/ChannelStrip';
 import styles from '@app/features/voice/components/mixer/StudioMixerPanel.module.css';
 import {SlidersHorizontalIcon, XIcon} from '@phosphor-icons/react';
 import {clsx} from 'clsx';
@@ -750,7 +755,21 @@ function StudioMixerPanel() {
 						<summary className={styles.sectionTitle} data-flx="voice.mixer.routes-title">
 							ルーティング（詳細）
 						</summary>
-						{profile.routes.map((route) => (
+						<p className={styles.note} data-flx="voice.mixer.routes-note">
+							出力（出力ループバック／アプリ出力／バス出力）を入力に割り当てることは正規の使い方です。実際にフィードバック循環になる割当だけ警告し、経路表示＋実効ゲイン上限{FEEDBACK_LOOP_GAIN_CAP_DB}dB＋ワンクリックミュートで対処します。割当は保持され自動無効化されません。
+						</p>
+						{profile.routes.map((route) => {
+							const loop =
+								route.enabled && !route.muted
+									? feedbackLoopPath(
+											profile.routes.filter((candidate) => candidate.id !== route.id),
+											route.fromId,
+											route.toId,
+										)
+									: null;
+							const effectiveGainDb =
+								loop != null ? Math.min(route.gainDb, FEEDBACK_LOOP_GAIN_CAP_DB) : route.gainDb;
+							return (
 							<div key={route.id} className={styles.row} data-flx="voice.mixer.route">
 								<label className={styles.routeLabel} data-flx="voice.mixer.route-label">
 									<input
@@ -767,21 +786,43 @@ function StudioMixerPanel() {
 									{sourceName(route.fromId)} → {sourceName(route.toId)}
 								</label>
 								<NumericInput
-									value={route.gainDb}
+									value={effectiveGainDb}
 									min={-60}
-									max={12}
+									max={loop != null ? FEEDBACK_LOOP_GAIN_CAP_DB : 12}
 									step={0.5}
 									unit="dB"
 									label={`${sourceName(route.fromId)} から ${sourceName(route.toId)} へのゲイン`}
 									onChange={(gainDb) =>
 										edit((draft) => {
 											const target = draft.routes.find((r) => r.id === route.id);
-											if (target) target.gainDb = gainDb;
+											if (target) {
+												target.gainDb =
+													loop != null ? Math.min(gainDb, FEEDBACK_LOOP_GAIN_CAP_DB) : gainDb;
+											}
 										})
 									}
 								/>
+								{loop != null && (
+									<span role="alert" data-flx="voice.mixer.route-loop-warning">
+										⚠ フィードバック循環: {loop.map(sourceName).join(' → ')}（割当保持・実効上限
+										{FEEDBACK_LOOP_GAIN_CAP_DB}dB、保存値 {route.gainDb}dB）{' '}
+										<button
+											type="button"
+											onClick={() =>
+												edit((draft) => {
+													const target = draft.routes.find((r) => r.id === route.id);
+													if (target) target.muted = true;
+												}, true)
+											}
+											data-flx="voice.mixer.route-loop-mute"
+										>
+											ワンクリックでミュート
+										</button>
+									</span>
+								)}
 							</div>
-						))}
+							);
+						})}
 					</details>
 
 					<details className={styles.section} open data-flx="voice.mixer.insert-note">
