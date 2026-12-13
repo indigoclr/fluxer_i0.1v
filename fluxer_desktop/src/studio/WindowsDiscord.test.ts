@@ -46,10 +46,10 @@ describe('DAW出力共有 preset', () => {
 });
 
 describe('Discord setup', () => {
-	it('builds a minimal-permission invite URL', () => {
+	it('builds a minimal-permission invite URL (view/send/history/connect/speak)', () => {
 		const url = discordInviteUrl('123456789012345678');
 		expect(url).toContain('client_id=123456789012345678');
-		expect(url).toContain('permissions=3146752');
+		expect(url).toContain('permissions=3214336');
 		expect(url).toContain('scope=bot');
 	});
 
