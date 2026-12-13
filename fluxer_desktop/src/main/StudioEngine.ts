@@ -54,13 +54,16 @@ export interface StudioEngineSourceLevel {
 	readonly sourceId: string;
 	readonly leftDb: number;
 	readonly rightDb: number;
-	readonly state: 'signal' | 'silent' | 'unrouted' | 'no-input';
+	readonly state: 'signal' | 'silent' | 'unrouted' | 'no-input' | 'muted';
+	readonly clip?: boolean;
 }
 export interface StudioEngineLevels {
 	readonly sources?: ReadonlyArray<StudioEngineSourceLevel>;
 	readonly voiceDb: number;
 	readonly liveLeftDb: number;
 	readonly liveRightDb: number;
+	readonly voiceClip?: boolean;
+	readonly liveClip?: boolean;
 	/** Per-slot built-in GR, when the engine reports it. */
 	readonly builtinGr?: ReadonlyArray<StudioEngineBuiltinGr>;
 }
@@ -108,6 +111,10 @@ export interface StudioEngineStatus {
 	readonly droppedPcmFrames: number;
 	readonly activity: ActivityState;
 	readonly monitorMode: boolean;
+	/** True while activity demands the engine (call/live/Discord/UI). */
+	readonly desiredRunning: boolean;
+	/** Why the engine is not running, or null while running/starting. */
+	readonly stopReason: string | null;
 }
 
 export interface StudioEngineCallbacks {
@@ -212,9 +219,11 @@ function parseEngineEvent(line: string): StudioEngineEvent | null {
 				voiceDb: num(raw.voiceDb),
 				liveLeftDb: num(raw.liveLeftDb),
 				liveRightDb: num(raw.liveRightDb),
+				voiceClip: raw.voiceClip === true,
+				liveClip: raw.liveClip === true,
 				...(Array.isArray(raw.sources) ? {sources: raw.sources.filter(isRecord).map((e) => ({
 					sourceId: str(e.sourceId), leftDb: num(e.leftDb), rightDb: num(e.rightDb),
-					state: (['signal','silent','unrouted','no-input'].includes(str(e.state)) ? str(e.state) : 'silent') as StudioEngineSourceLevel['state'],
+					state: (['signal','silent','unrouted','no-input','muted'].includes(str(e.state)) ? str(e.state) : 'silent') as StudioEngineSourceLevel['state'], clip: e.clip === true,
 				}))} : {}),
 				...(Array.isArray(raw.builtinGr)
 					? {
@@ -314,6 +323,15 @@ export class StudioEngine {
 			droppedPcmFrames: this.droppedPcmFrames,
 			activity: this.activity,
 			monitorMode: this.activity.studioUiVisible && !this.activity.inCall && !this.activity.liveSharing && !this.activity.discordSending,
+			desiredRunning: this.desiredRunning,
+			stopReason:
+				this.child != null
+					? null
+					: binaryPath == null
+						? (this.lastError ?? ENGINE_NOT_FOUND_ERROR)
+						: this.desiredRunning
+							? (this.lastError ?? '起動待ち（再起動バックオフ中、または起動失敗）')
+							: '通話・共有・Discord送信・スタジオUI表示のいずれも無いため停止中',
 		};
 	}
 
@@ -323,6 +341,9 @@ export class StudioEngine {
 	 * and shuts the process down after the profile grace period.
 	 */
 	public setActivity(activity: ActivityState, profile: StudioProfile): void {
+		if (JSON.stringify(activity) !== JSON.stringify(this.activity)) {
+			logger.info('Studio engine activity', {activity});
+		}
 		this.activity = activity;
 		this.profile = profile;
 		const active = activity.inCall || activity.liveSharing || activity.discordSending || activity.studioUiVisible; // monitor mode
@@ -597,6 +618,8 @@ export class StudioEngine {
 					voiceDb: event.voiceDb,
 					liveLeftDb: event.liveLeftDb,
 					liveRightDb: event.liveRightDb,
+					voiceClip: event.voiceClip,
+					liveClip: event.liveClip,
 					...(event.sources != null ? {sources: event.sources} : {}),
 					...(event.builtinGr != null ? {builtinGr: event.builtinGr} : {}),
 				};
