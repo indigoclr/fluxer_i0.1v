@@ -1,7 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import {SettingsTabContainer} from '@app/features/app/components/dialogs/shared/SettingsTabLayout';
-import {MixerStripBank, MixerViewControls} from '@app/features/voice/components/mixer/ChannelStrip';
+import {
+	FEEDBACK_LOOP_GAIN_CAP_DB,
+	feedbackLoopPath,
+	MixerStripBank,
+	MixerViewControls,
+} from '@app/features/voice/components/mixer/ChannelStrip';
 import styles from '@app/features/user/components/modals/tabs/StudioTab.module.css';
 import type React from 'react';
 import {useCallback, useEffect, useRef, useState} from 'react';
@@ -1954,6 +1959,23 @@ export default function StudioTab(): React.ReactElement {
 			Object.assign(route, patch);
 		});
 	};
+	// Exception: outputs are legitimate inputs. Only routes that actually
+	// close a feedback loop are warned about (path shown, effective gain
+	// capped, one-click mute); the assignment is kept, never auto-disabled.
+	const matrixNameOf = (id: string): string =>
+		profile.sources.find((src) => src.id === id)?.name ??
+		profile.buses.find((bus) => bus.id === id)?.name ??
+		matrixOutputs.find((output) => output.id === id)?.name ??
+		id;
+	const loopRoutes = profile.routes.flatMap((route) => {
+		if (!route.enabled || route.muted) return [];
+		const loop = feedbackLoopPath(
+			profile.routes.filter((candidate) => candidate.id !== route.id),
+			route.fromId,
+			route.toId,
+		);
+		return loop == null ? [] : [{route, path: loop.map(matrixNameOf).join(' → ')}];
+	});
 
 	return (
 		<SettingsTabContainer data-flx="user.studio-tab.settings-tab-container">
@@ -2732,8 +2754,17 @@ export default function StudioTab(): React.ReactElement {
 
 				<Section title="ルーティングマトリクス（入力→出力割当）">
 					<Note>
-						単一ユーザーの複数トラック／複数接続を活用し、入力ごとに個別トラックとして割り当てられます。出力バスを別の入力として再割当（サブミックス）も可能です。循環（フィードバック）経路は保存時に警告され無効化してください。
+						単一ユーザーの複数トラック／複数接続を活用し、入力ごとに個別トラックとして割り当てられます。出力（出力デバイスのループバック／アプリ出力／バス出力）を入力として割り当てることは正規の使い方で、出力であることを理由に拒否されません。実際にフィードバック循環になる割当だけ、経路を表示して警告し、実効ゲインを-12dBに制限します。割当自体は保持され自動無効化されません（止める場合はワンクリックでミュート）。自アプリ再生音のキャプチャ除外は維持されます。
 					</Note>
+					{loopRoutes.map(({route, path}) => (
+						<p key={route.id} className={styles.alert} role="alert">
+							⚠ フィードバック循環: {path}（割当保持・実効ゲイン上限{FEEDBACK_LOOP_GAIN_CAP_DB}dB、保存値{' '}
+							{route.gainDb}dB）{' '}
+							<Btn onClick={() => upsertRoute(route.fromId, route.toId, {muted: true})}>
+								ワンクリックでミュート
+							</Btn>
+						</p>
+					))}
 					{profile.buses.map((bus, i) => (
 						<div key={bus.id} className={styles.row}>
 							<RangeField
@@ -2775,8 +2806,7 @@ export default function StudioTab(): React.ReactElement {
 									<tr key={input.id}>
 										<td>{input.name}</td>
 										{matrixOutputs.map((output) => {
-											if (input.id === output.id) return <td key={output.id}>—</td>;
-											const route = routeFor(input.id, output.id);
+												const route = routeFor(input.id, output.id);
 											return (
 												<td key={output.id}>
 													<label className={styles.checkLabel}>
@@ -2793,9 +2823,19 @@ export default function StudioTab(): React.ReactElement {
 														className={styles.matrixGain}
 														type="number"
 														min={-60}
-														max={12}
+														max={
+															route != null && loopRoutes.some((entry) => entry.route.id === route.id)
+																? FEEDBACK_LOOP_GAIN_CAP_DB
+																: 12
+															}
 														step={0.5}
-														value={route ? route.gainDb : 0}
+														value={
+															route
+																? loopRoutes.some((entry) => entry.route.id === route.id)
+																	? Math.min(route.gainDb, FEEDBACK_LOOP_GAIN_CAP_DB)
+																	: route.gainDb
+																: 0
+														}
 														onChange={(e) =>
 															upsertRoute(input.id, output.id, {
 																enabled: true,
