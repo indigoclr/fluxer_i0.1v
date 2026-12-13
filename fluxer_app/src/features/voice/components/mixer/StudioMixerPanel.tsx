@@ -135,6 +135,7 @@ interface EngineStatus {
 	ready: boolean;
 	version: string | null;
 	levels: {
+		sources?: Array<{sourceId: string; leftDb: number; rightDb: number; state: string}>;
 		voiceDb: number;
 		liveLeftDb: number;
 		liveRightDb: number;
@@ -150,6 +151,7 @@ interface FluxerStudioApi {
 	getProfile: () => Promise<unknown>;
 	saveProfile: (profile: unknown) => Promise<unknown>;
 	engineStatus: () => Promise<unknown>;
+	updateActivity?: (activity: unknown) => Promise<unknown>;
 }
 
 export function getStudioApi(): FluxerStudioApi | null {
@@ -378,12 +380,17 @@ function StudioMixerPanel() {
 	const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 	const pendingProfileRef = useRef<StudioProfile | null>(null);
 
+	const saveInFlightRef = useRef(false);
 	const flushSave = useCallback(async () => {
+		// Serialize saves: rapid mixer ops coalesce into the latest pending
+		// profile instead of racing concurrent save-profile IPC calls.
+		if (saveInFlightRef.current) return;
 		const pending = pendingProfileRef.current;
 		pendingProfileRef.current = null;
 		if (pending == null) return;
 		const api = getStudioApi();
 		if (api == null) return;
+		saveInFlightRef.current = true;
 		setSaveState('saving');
 		try {
 			const result = await api.saveProfile(pending);
@@ -394,6 +401,9 @@ function StudioMixerPanel() {
 		} catch (saveError) {
 			setSaveState('error');
 			setError(`エラー: 保存に失敗しました: ${errorText(saveError)}`);
+		} finally {
+			saveInFlightRef.current = false;
+			if (pendingProfileRef.current != null) void flushSave();
 		}
 	}, []);
 
@@ -456,6 +466,14 @@ function StudioMixerPanel() {
 	useEffect(() => {
 		void load();
 	}, [load]);
+
+	// Monitor mode: opening the mixer starts capture+meters outside a
+	// call (no publish). Partial activity merge in main preserves call flags.
+	useEffect(() => {
+		const api = getStudioApi();
+		void api?.updateActivity?.({studioUiVisible: true}).catch(() => undefined);
+		return () => { void getStudioApi()?.updateActivity?.({studioUiVisible: false}).catch(() => undefined); };
+	}, []);
 
 	// Engine status / levels / silence warning polling while open.
 	useEffect(() => {
@@ -532,7 +550,7 @@ function StudioMixerPanel() {
 							? `エンジン: 稼働中（有効）${status.ready ? '' : '・準備中'}${status.version != null ? ` v${status.version}` : ''}${
 									status.latency != null ? ` / レイテンシ ${status.latency.totalMs.toFixed(1)} ms` : ''
 								}`
-							: 'エンジン: 停止中（無効・通話外は省電力のため停止）'}
+							: 'エンジン: 停止中（ミキサー表示でモニター起動します）'}
 				</span>
 				<span
 					className={clsx(styles.saveState, saveState === 'error' && styles.saveStateError)}
@@ -620,7 +638,7 @@ function StudioMixerPanel() {
 						onEdit={edit}
 					/>
 					<p className={styles.note} data-flx="voice.mixer.meter-note">
-						信号順序（直接入力＝声ストリップのみ）: 入力→入力プリアンプ→インサートチェーン（内蔵/VST3混在）→Preセンド→ミュート→フェーダー→Postセンド→出力プリアンプ→出力。音声処理（内蔵インサート＋VST3チェーン）は直接入力（声）専用で、DAW共有／アプリ音声／バス／マスターには処理チェーンも処理設定もありません（プリアンプ・フェーダー・パン・ミュート・ソロ・ルーティング・センド、マスターはトリムのみ）。プリアンプは入出力とも内蔵常設（入力/バスは両方、マスターは出力のみ）で、出力プリアンプはメイン出力のみをトリムし、センドレベルは変わりません。ゲートは常設ではなく直接入力専用チェーンの内蔵インサートです。声ストリップのインサート欄で内蔵ゲートを追加し、ドラッグ／Alt+上下キーで任意の位置へ並び替えます。メーターはエンジン計測の声バス／Liveバス（L/R）による近似で、入力単体の計測は未対応です。マスターは右端に固定されます。
+						信号順序（直接入力＝声ストリップのみ）: 入力→入力プリアンプ→インサートチェーン（内蔵/VST3混在）→Preセンド→ミュート→フェーダー→Postセンド→出力プリアンプ→出力。音声処理（内蔵インサート＋VST3チェーン）は直接入力（声）専用で、DAW共有／アプリ音声／バス／マスターには処理チェーンも処理設定もありません（プリアンプ・フェーダー・パン・ミュート・ソロ・ルーティング・センド、マスターはトリムのみ）。プリアンプは入出力とも内蔵常設（入力/バスは両方、マスターは出力のみ）で、出力プリアンプはメイン出力のみをトリムし、センドレベルは変わりません。ゲートは常設ではなく直接入力専用チェーンの内蔵インサートです。声ストリップのインサート欄で内蔵ゲートを追加し、ドラッグ／Alt+上下キーで任意の位置へ並び替えます。メーターはエンジン計測の入力ソース別レベルです。ミキサー表示中は通話外でもモニターモードでキャプチャし（送信はしません）、入力・ルーティング変更は即時反映されます。マスターは右端に固定されます。
 					</p>
 					<details className={styles.section} data-flx="voice.mixer.routes">
 						<summary className={styles.sectionTitle} data-flx="voice.mixer.routes-title">
