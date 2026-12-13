@@ -9,17 +9,23 @@
  * the format check the caller performs before saving.
  */
 
-/**
- * View Channel + Send Messages + Read Message History + Connect +
- * Speak — voice sending plus the text actions in the studio tab.
- * No administrator / manage permissions are requested.
- */
-export const DISCORD_BOT_PERMISSIONS = 1024 + 2048 + 65536 + 1048576 + 2097152;
+import {
+	discordPresetPermissions,
+	type DiscordInvitePreset,
+} from './DiscordCapabilities';
 
-export function discordInviteUrl(applicationId: string): string {
+/**
+ * Least-privilege invite presets (see DiscordCapabilities.ts):
+ * basic = view/send/history/connect/speak; moderation and management
+ * add only the powers the action panel uses. Administrator is never
+ * requested.
+ */
+export const DISCORD_BOT_PERMISSIONS = Number(discordPresetPermissions('basic'));
+
+export function discordInviteUrl(applicationId: string, preset: DiscordInvitePreset = 'basic'): string {
 	const params = new URLSearchParams({
 		client_id: applicationId.trim(),
-		permissions: String(DISCORD_BOT_PERMISSIONS),
+		permissions: discordPresetPermissions(preset).toString(),
 		scope: 'bot',
 	});
 	return `https://discord.com/oauth2/authorize?${params.toString()}`;
@@ -75,7 +81,7 @@ export const DISCORD_SETUP_GUIDE_JA: ReadonlyArray<string> = [
 	'Discord Developer Portal で New Application を作成します。',
 	'Bot タブで Add Bot し、Reset Token でトークンを発行してコピーします。',
 	'この画面にトークンを貼り付けます（暗号化してポータブルフォルダ内に保存され、平文では残りません）。',
-	'Application ID を入力すると招待URLが生成されます。ブラウザで開いて、対象サーバーへBotを招待します（権限はチャンネル表示・メッセージ送信／履歴表示・接続・発言のみ。管理者権限は不要です）。',
+	'Application ID を入力すると招待URLが生成されます。ブラウザで開いて、対象サーバーへBotを招待します（基本権限はチャンネル表示・メッセージ送信／履歴表示・接続・発言のみ。モデレーション／管理操作を使う場合は招待プリセットで必要権限だけ追加できます。管理者権限は要求しません）。',
 	'Discordの設定で開発者モードをONにし、サーバーとボイスチャンネルを右クリックしてIDをコピーし、ここに入力します。',
-	'「Botにログイン」すると招待済みサーバー／チャンネル／メンバーが一覧表示され、参加・音声送信・メッセージ送信をこの画面から操作できます。Botはアカウントのフレンド一覧やDMは見られません（見えるのは招待されたサーバーとそのメンバーだけです）。',
+	'「Botにログイン」すると招待済みサーバー／チャンネル／メンバー／ロールが一覧表示され、ボイス参加・音声送受信・メッセージ・モデレーション・チャンネル管理・DMをこの画面から操作できます。Botはアカウントのフレンド一覧や自分のDM・グループDMは扱えません（見えるのは招待されたサーバーとそのメンバーだけです）。',
 ];
