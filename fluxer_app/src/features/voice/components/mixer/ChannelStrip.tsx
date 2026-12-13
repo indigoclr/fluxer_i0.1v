@@ -892,6 +892,8 @@ function builtinInsertDefaults(kind: BuiltinInsertKind): Record<string, number |
 export interface MixerSendSlot {
 	routeId: string;
 	destName: string;
+	/** Destination bus/source no longer exists: kept, warned, deletable. */
+	destMissing?: boolean;
 	gainDb: number;
 	/** Feedback loop path (display names) when this send loops back. */
 	loopPath?: string;
@@ -990,7 +992,7 @@ export function ChannelStrip(props: ChannelStripProps) {
 	const [dropInsertIndex, setDropInsertIndex] = useState<number | null>(null);
 	const openSend = props.sends.find((send) => send.routeId === openSendId) ?? null;
 	const activeSendCount = props.sends.filter(
-		(send) => send.enabled && !send.muted && send.gainDb > -60,
+		(send) => send.enabled && !send.muted && !send.destMissing && send.gainDb > -60,
 	).length;
 	const cycleDestinations = props.sendDestinations.filter((dest) => dest.reason === 'cycle');
 	const loopSends = props.sends.filter((send) => send.loopPath != null);
@@ -1271,6 +1273,11 @@ export function ChannelStrip(props: ChannelStripProps) {
 								警告: フィードバック循環になります（
 								{cycleDestinations.map((dest) => dest.loopPath ?? dest.name).join(' / ')}
 								）。割当は保持され、実効ゲインは{FEEDBACK_LOOP_GAIN_CAP_DB}dBに制限されます。止める場合はセンドをミュートしてください。
+							</p>
+						)}
+						{props.sends.some((send) => send.destMissing) && (
+							<p className={styles.cycleWarning} role="alert" data-flx="voice.mixer.strip.send-missing-warning">
+								⚠ 送り先が存在しないセンドがあります（割当は保持され、音声は送られません。センドを開くと削除できます）
 							</p>
 						)}
 						{loopSends.length > 0 && (
@@ -2015,9 +2022,14 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 								route.toId,
 							)
 						: null;
+				const destKnown =
+					profile.sources.some((source) => source.id === route.toId) ||
+					profile.buses.some((bus) => bus.id === route.toId) ||
+					DESTINATION_IDS.includes(route.toId);
 				return {
 				routeId: route.id,
-				destName: nameOf(route.toId),
+				destName: destKnown ? nameOf(route.toId) : `⚠ 送り先なし (${route.toId})`,
+				destMissing: !destKnown,
 				gainDb: route.gainDb,
 				loopPath: loop?.map((id) => nameOf(id)).join(' → '),
 				effectiveGainDb: loop != null ? Math.min(route.gainDb, FEEDBACK_LOOP_GAIN_CAP_DB) : route.gainDb,
@@ -2028,6 +2040,12 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 				pan: route.pan ?? 0,
 				};
 			});
+
+	const knownFromIds = new Set([
+		...profile.strips.map((strip) => strip.sourceId),
+		...profile.buses.map((bus) => bus.id),
+	]);
+	const orphanRoutes = profile.routes.filter((route) => !knownFromIds.has(route.fromId));
 
 	const destinationsFor = (fromId: string): Array<MixerSendDestination> => {
 		// Outputs are legitimate input candidates, including a bus feeding
@@ -2557,6 +2575,31 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 					}, true)
 				}
 			/>
+			{orphanRoutes.length > 0 && (
+				<div data-flx="voice.mixer.orphan-routes">
+					<p role="alert" data-flx="voice.mixer.orphan-routes-warning">
+						⚠ 送り元が存在しないセンドが {orphanRoutes.length} 件あります（割当は保持され、音声は送られません）:
+					</p>
+					{orphanRoutes.map((route) => (
+						<div key={route.id} data-flx="voice.mixer.orphan-route">
+							<span>
+								{route.fromId} → {nameOf(route.toId)}
+							</span>
+							<button
+								type="button"
+								onClick={() =>
+									edit((draft) => {
+										draft.routes = draft.routes.filter((candidate) => candidate.id !== route.id);
+									}, true)
+								}
+								data-flx="voice.mixer.orphan-route-delete"
+							>
+								削除
+							</button>
+						</div>
+					))}
+				</div>
+			)}
 		</div>
 	);
 }
