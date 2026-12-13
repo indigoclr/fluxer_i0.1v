@@ -51,6 +51,7 @@ export function migrateStudioProfile(raw: unknown): StudioProfile {
 		voiceFx: {...defaults.voiceFx, ...(isRecord(raw.voiceFx) ? raw.voiceFx : {})},
 		dawShare: {...defaults.dawShare, ...(isRecord(raw.dawShare) ? raw.dawShare : {})},
 		discord: {...defaults.discord, ...(isRecord(raw.discord) ? raw.discord : {})},
+		// Gate only: legacy non-gate processors are dropped on load.
 		settings: {...defaults.settings, ...(isRecord(raw.settings) ? raw.settings : {})},
 	};
 	// A token must never ride along in the profile, even if a hand-edited
