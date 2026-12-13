@@ -79,7 +79,10 @@ pub struct DawConfig {
 }
 
 #[derive(Clone, Debug)]
+pub struct RouteConfig { pub from_id: String, pub to_id: String, pub enabled: bool, pub gain_db: f32, pub muted: bool }
+#[derive(Clone, Debug)]
 pub struct EngineConfig {
+    pub routes: Vec<RouteConfig>,
     pub slots: Vec<SlotConfig>,
     pub blacklist: Vec<String>,
     pub voice_strip: Strip,
@@ -100,6 +103,7 @@ pub struct EngineConfig {
 impl Default for EngineConfig {
     fn default() -> Self {
         Self {
+            routes: Vec::new(),
             slots: Vec::new(),
             blacklist: Vec::new(),
             voice_strip: Strip::default(),
@@ -349,10 +353,27 @@ impl EngineConfig {
                     .collect();
             }
         }
+        if let Some(routes) = profile.get("routes").and_then(Value::as_array) {
+            config.routes = routes.iter().map(|r| RouteConfig {
+                from_id: str_of(r.get("fromId")).unwrap_or_default(),
+                to_id: str_of(r.get("toId")).unwrap_or_default(),
+                enabled: bool_of(r.get("enabled"), true),
+                gain_db: f32_of(r.get("gainDb"), 0.0).clamp(-60.0, 12.0),
+                muted: bool_of(r.get("muted"), false),
+            }).collect();
+        }
         config.own_process_id = profile.get("ownProcessId").and_then(Value::as_u64).map(|v| v as u32);
         config
     }
 
+    /// Route gain if an enabled, unmuted route exists; None = not routed.
+    /// Missing route table (legacy) defaults to routed at unity for the
+    /// canonical paths so old profiles keep sounding.
+    pub fn route_gain(&self, from: &str, to: &str) -> Option<f32> {
+        if self.routes.is_empty() { return Some(0.0); }
+        self.routes.iter().find(|r| r.from_id == from && r.to_id == to)
+            .and_then(|r| if r.enabled && !r.muted { Some(r.gain_db) } else { None })
+    }
     pub fn slot_blacklisted(&self, slot: &SlotConfig) -> bool {
         // Built-in inserts cannot fail to load and are never
         // blacklisted (their empty path must not match legacy
@@ -397,11 +418,16 @@ impl Activity {
             studio_ui_visible: bool_of(value.get("studioUiVisible"), false),
         }
     }
+    /// Monitor mode: studio UI visible runs capture+levels so input
+    /// selection/routing changes are audible on meters outside a call.
+    /// PCM publish stays gated in Electron by inCall/live/discord.
+    pub fn monitor(&self) -> bool { self.studio_ui_visible }
     pub fn any_audio(&self) -> bool {
-        self.in_call || self.live_sharing || self.discord_sending
+        self.in_call || self.live_sharing || self.discord_sending || self.studio_ui_visible
     }
+    pub fn voice_capture(&self) -> bool { self.in_call || self.studio_ui_visible }
     pub fn daw_capture(&self) -> bool {
-        self.live_sharing || self.discord_sending
+        self.live_sharing || self.discord_sending || self.studio_ui_visible
     }
 }
 
@@ -436,6 +462,23 @@ mod tests {
         assert_eq!(config.live_bus_output_preamp_percent, 100.0);
         assert_eq!(config.master_output_preamp_percent, 50.0);
         assert_eq!(config.daw.channel_pair, [2, 3]);
+    }
+
+    #[test]
+    fn monitor_activity_and_route_gains() {
+        let monitor = Activity { studio_ui_visible: true, ..Default::default() };
+        assert!(monitor.any_audio() && monitor.voice_capture() && monitor.daw_capture());
+        assert!(!Activity::default().any_audio());
+        let profile = json!({"routes": [
+            {"fromId":"daw-share","toId":"live-bus","enabled":true,"gainDb":-6},
+            {"fromId":"daw-share-2","toId":"live-bus","enabled":false,"gainDb":0},
+            {"fromId":"voice-mic","toId":"fluxer-voice","enabled":true,"gainDb":3,"muted":true}
+        ]});
+        let config = EngineConfig::from_profile(&profile);
+        assert_eq!(config.route_gain("daw-share", "live-bus"), Some(-6.0));
+        assert_eq!(config.route_gain("daw-share-2", "live-bus"), None);
+        assert_eq!(config.route_gain("voice-mic", "fluxer-voice"), None);
+        assert_eq!(EngineConfig::default().route_gain("daw-share", "live-bus"), Some(0.0));
     }
 
     #[test]
