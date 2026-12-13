@@ -2,7 +2,6 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import {getDesktopWindowBehaviorSettings} from '@electron/common/DesktopConfig';
 import {DESKTOP_APP_NAME} from '@electron/common/DesktopIdentity';
 import {errorMessage} from '@electron/common/ErrorMessage';
 import {configureUserDataPath} from '@electron/common/UserDataPath';
@@ -62,7 +61,9 @@ import {recordDesktopLastRoute} from '@electron/main/DesktopLastRoute';
 import {cleanupDesktopOutboundHTTP} from '@electron/main/DesktopOutboundHTTP';
 import {registerDesktopRuntimeConfigHandlers} from '@electron/main/DesktopRuntimeConfigIpc';
 import {installDesktopCertificateVerifier} from '@electron/main/DesktopSystemTrustVerifier';
-import {destroyDesktopTray, hasActiveDesktopTray, initializeDesktopTray} from '@electron/main/DesktopTray';
+// DesktopTray module is retained only as the account-switcher/dock-menu
+// controller host; with showTrayIcon forced false it never creates a tray icon.
+import {destroyDesktopTray, initializeDesktopTray} from '@electron/main/DesktopTray';
 import {cleanupDesktopTrustedCertificates} from '@electron/main/DesktopTrustedCertificates';
 import {registerDisplayMediaHandlers} from '@electron/main/DisplayMedia';
 import {initializeDockMenu} from '@electron/main/DockMenu';
@@ -77,7 +78,7 @@ import {
 	warmGatewayTransport,
 } from '@electron/main/IpcHandlers';
 import {initializeJumpList} from '@electron/main/JumpList';
-import {describeLaunchDiagnosticOptions, shouldDisableModuleUpdatesForLaunch} from '@electron/main/LaunchOptions';
+import {describeLaunchDiagnosticOptions} from '@electron/main/LaunchOptions';
 import {cleanupLegacyHarvestHandlers, registerLegacyHarvestHandlers} from '@electron/main/LegacyHarvestIpc';
 import {initializeLegacyOriginHarvest} from '@electron/main/LegacyOriginHarvest';
 import {cleanupVirtmic, registerVirtmicHandlers} from '@electron/main/LinuxAudioCapture';
@@ -103,8 +104,7 @@ import {type NativeModulePreflightResult, runNativeModulePreflight} from '@elect
 import {isPrivilegedRendererDocumentSender} from '@electron/main/PrivilegedRendererDocuments';
 import {settleShutdownCleanups} from '@electron/main/ShutdownCleanup';
 import {cleanupLinuxChromiumSpellcheckDictionaries} from '@electron/main/Spellcheck';
-import {registerStudioIpcHandlers} from '@electron/main/StudioIpc';
-import {registerUpdater} from '@electron/main/Updater';
+import {registerStudioIpcHandlers, shutdownStudio} from '@electron/main/StudioIpc';
 import {
 	clearSavedWindowBounds,
 	createWindow,
@@ -133,7 +133,7 @@ import {
 	GLOBAL_STORAGE_SCOPE,
 	readDesktopLegacyImportPhase,
 } from '@fluxer/desktop_ipc/src/StorageContract';
-import {app, autoUpdater, dialog, ipcMain, netLog, session, shell} from 'electron';
+import {app, dialog, ipcMain, netLog, session, shell} from 'electron';
 import log from 'electron-log';
 
 log.transports.file.level = 'info';
@@ -476,16 +476,9 @@ export function initializeMainWindowStartup(): void {
 			log.info('[Shutdown] All windows closed before startup created the main window, keeping app alive');
 			return;
 		}
-		const settings = getDesktopWindowBehaviorSettings();
-		if (process.platform !== 'darwin' && !(hasActiveDesktopTray() && settings.showTrayIcon && settings.closeToTray)) {
-			app.quit();
-		} else if (process.platform !== 'darwin') {
-			log.info('[Shutdown] All windows closed; keeping app alive because close-to-tray is enabled');
-		}
-	});
-	autoUpdater.on('before-quit-for-update', () => {
-		log.info('[Shutdown] before-quit-for-update received');
-		setQuitting(true);
+		// Portable build: no tray residence on any platform; closing the
+		// last window always quits (2026-12-14).
+		app.quit();
 	});
 	app.on('before-quit', (event) => {
 		finishSyncAnswers();
@@ -532,6 +525,12 @@ export function initializeMainWindowStartup(): void {
 		cleanupNativeHardwareEncoderHandlers();
 		cleanupVirtmic();
 		destroyDesktopTray();
+		try {
+			shutdownStudio();
+			log.info('[Shutdown] Studio engine and Discord Bot stopped');
+		} catch (error) {
+			log.error('[Shutdown] Failed to stop studio engine/Discord Bot:', error);
+		}
 		const asyncCleanups = [
 			{name: 'local-app-protocol', run: cleanupDesktopLocalAppProtocol},
 			{name: 'account-engine', run: stopAccountEngine},
@@ -826,9 +825,8 @@ export async function startMainApp(
 export {readBootSession};
 
 export async function finishMainAppStartup(): Promise<void> {
-	if (process.env.FLUXER_OFFLINE !== '1' && !shouldDisableModuleUpdatesForLaunch()) {
-		runStartupPhase('updater', () => registerUpdater(getMainWindow));
-	}
+	// Official updater removed (2026-12-14): no update check at startup or
+	// ever. Portable updates are manual ZIP replacement; data/ is preserved.
 	await new Promise<void>((resolve) => setImmediate(resolve));
 	await new Promise<void>((resolve) => onMainWindowReady(resolve));
 	const launchNetLog = startLaunchNetLog();
