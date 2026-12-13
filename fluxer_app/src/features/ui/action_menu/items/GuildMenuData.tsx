@@ -307,7 +307,6 @@ export function useGuildMenuData(guild: Guild, options: UseGuildMenuDataOptions)
 		}),
 		[channels, deleteMyMessagesInGuild, guild, i18n.locale, leaveGuild, onClose],
 	);
-	const discoveryEnabled = RuntimeConfig.discoveryEnabled;
 	const availableSettingsTabs = useMemo(() => {
 		const allTabs = getGuildSettingsTabs(i18n);
 		return allTabs.filter((tab) => {
@@ -320,12 +319,9 @@ export function useGuildMenuData(guild: Guild, options: UseGuildMenuDataOptions)
 			if (tab.requireFeature && !guild.features.has(tab.requireFeature)) {
 				return false;
 			}
-			if (tab.requireDiscovery && !discoveryEnabled) {
-				return false;
-			}
 			return true;
 		});
-	}, [discoveryEnabled, guild.features, guild.id, i18n.locale]);
+	}, [guild.features, guild.id, i18n.locale]);
 	const groups = useMemo(() => {
 		if (guild.visiting) {
 			return [
