@@ -30,6 +30,11 @@ interface StudioSource {
 	kind: string;
 	name: string;
 	enabled: boolean;
+	deviceId?: string | null;
+	inputKind?: string;
+	targetProcessId?: number | null;
+	targetProcessName?: string | null;
+	trackName?: string;
 	[key: string]: unknown;
 }
 
@@ -44,7 +49,6 @@ interface ChannelStrip {
 	busAssignment: string;
 	preampPercent?: number;
 	outputPreampPercent?: number;
-	gateEnabled?: boolean;
 	groupId?: string | null;
 	[key: string]: unknown;
 }
@@ -57,7 +61,6 @@ interface StereoBus {
 	solo: boolean;
 	pan: number;
 	soloSafe?: boolean;
-	gateEnabled?: boolean;
 	preampPercent?: number;
 	outputPreampPercent?: number;
 	[key: string]: unknown;
@@ -90,13 +93,25 @@ interface StudioProfile {
 	buses: Array<StereoBus>;
 	routes: Array<StudioRoute>;
 	voiceFx: {
+		/** Mic capture endpoint id selected in the voice strip I/O section. */
+		inputDeviceId?: string | null;
 		processors: Array<VoiceFxProcessor>;
 		vst3Slots: Array<{id: string; name: string; enabled: boolean; bypassed: boolean; [key: string]: unknown}>;
 		[key: string]: unknown;
 	};
+	/** DAW/app share inputs selected in the DAW strip I/O section (same
+	 * fields as the スタジオ settings tab; round-tripped on save). */
+	dawShare?: {
+		inputKind?: string;
+		deviceId?: string | null;
+		inputDeviceIds?: Array<string>;
+		channelPair?: [number, number];
+		targetProcessId?: number | null;
+		targetProcessName?: string | null;
+		inputs?: Array<unknown>;
+		[key: string]: unknown;
+	};
 	settings: {
-		gateEnabled: boolean;
-		gateThresholdDb: number;
 		masterGainDb: number;
 		masterMuted: boolean;
 		masterPan?: number;
@@ -119,7 +134,12 @@ interface EngineStatus {
 	running: boolean;
 	ready: boolean;
 	version: string | null;
-	levels: {voiceDb: number; liveLeftDb: number; liveRightDb: number} | null;
+	levels: {
+		voiceDb: number;
+		liveLeftDb: number;
+		liveRightDb: number;
+		builtinGr?: Array<{slotId: string; grDb: number; clip: boolean; upwardGainDb?: number; gateOpen?: boolean}>;
+	} | null;
 	silenceWarning: {source: string; silent: boolean; message: string} | null;
 	latency: {totalMs: number} | null;
 	lastError: string | null;
@@ -167,7 +187,7 @@ function unwrapProfile(raw: unknown): StudioProfile | null {
 	profile.settings =
 		profile.settings != null && typeof profile.settings === 'object'
 			? profile.settings
-			: {gateEnabled: true, gateThresholdDb: -45, masterGainDb: 0, masterMuted: false};
+			: {masterGainDb: 0, masterMuted: false};
 	return profile;
 }
 
@@ -552,7 +572,7 @@ function StudioMixerPanel() {
 					<MixerViewControls profile={profile} onEdit={edit} />
 					{collapseLevel > 0 && (
 						<span className={styles.collapseNote} data-flx="voice.mixer.collapse-note">
-							高さ不足のため{collapseLevel >= 3 ? 'インサート/センド/I/O/状態' : collapseLevel >= 2 ? 'インサート/センド/I/O' : 'インサート/センド'}を非表示中（パネルを高くすると表示）
+							高さ不足のため{collapseLevel >= 3 ? 'インサート（声専用）/センド/I/O/状態' : collapseLevel >= 2 ? 'インサート（声専用）/センド/I/O' : 'インサート（声専用）/センド'}を非表示中（パネルを高くすると表示）
 						</span>
 					)}
 				</div>
@@ -600,7 +620,7 @@ function StudioMixerPanel() {
 						onEdit={edit}
 					/>
 					<p className={styles.note} data-flx="voice.mixer.meter-note">
-						信号順序: 入力→入力プリアンプ→インサート（VST3）→Preセンド（ゲート前・未ゲート、モニター用）→ミュート→フェーダー→ゲート（入力/バス、マスターには無し）→Postセンド（ゲート済み・出力プリアンプ前）→出力プリアンプ→出力。プリアンプは入出力とも内蔵常設（入力/バスは両方、マスターは出力のみ）。出力プリアンプはメイン出力のみをトリムし、センドレベルは変わりません。ゲートのしきい値はポストフェーダー・出力プリアンプ前基準のため、フェーダーを下げるとゲートが閉じやすくなります。メーターはエンジン計測の声バス／Liveバス（L/R）による近似で、入力単体の計測は未対応です。マスターは右端に固定されます。
+						信号順序（直接入力＝声ストリップのみ）: 入力→入力プリアンプ→インサートチェーン（内蔵/VST3混在）→Preセンド→ミュート→フェーダー→Postセンド→出力プリアンプ→出力。音声処理（内蔵インサート＋VST3チェーン）は直接入力（声）専用で、DAW共有／アプリ音声／バス／マスターには処理チェーンも処理設定もありません（プリアンプ・フェーダー・パン・ミュート・ソロ・ルーティング・センド、マスターはトリムのみ）。プリアンプは入出力とも内蔵常設（入力/バスは両方、マスターは出力のみ）で、出力プリアンプはメイン出力のみをトリムし、センドレベルは変わりません。ゲートは常設ではなく直接入力専用チェーンの内蔵インサートです。声ストリップのインサート欄で内蔵ゲートを追加し、ドラッグ／Alt+上下キーで任意の位置へ並び替えます。メーターはエンジン計測の声バス／Liveバス（L/R）による近似で、入力単体の計測は未対応です。マスターは右端に固定されます。
 					</p>
 					<details className={styles.section} data-flx="voice.mixer.routes">
 						<summary className={styles.sectionTitle} data-flx="voice.mixer.routes-title">
@@ -640,67 +660,18 @@ function StudioMixerPanel() {
 						))}
 					</details>
 
-					<details className={styles.section} open data-flx="voice.mixer.gate">
-						<summary className={styles.sectionTitle} data-flx="voice.mixer.gate-title">
-							ゲート設定（全ストリップ共通パラメータ／各ストリップ出力直前で適用）
+					<details className={styles.section} open data-flx="voice.mixer.insert-note">
+						<summary className={styles.sectionTitle} data-flx="voice.mixer.insert-note-title">
+							直接入力（声）専用インサート（内蔵ゲート／EQ／コンプレッサー／リミッター＋VST3）
 						</summary>
-						<p className={styles.note} data-flx="voice.mixer.gate-note">
-							しきい値はポストフェーダーレベル基準です。フェーダーを下げるとゲートが閉じやすくなります。各ストリップの有効/バイパスはストリップ下部のゲート段で切り替えます（既定: 声のみ有効、DAW/バスは無効）。しきい値は出力プリアンプ前のレベル基準です。
+						<p className={styles.note} data-flx="voice.mixer.insert-note-body">
+							音声処理は直接入力（声）専用です。DAW共有／アプリ音声／バス／マスターにはインサートも処理設定もありません。ゲートは常設段ではなく、直接入力専用チェーンへ追加する内蔵ゲートです。声ストリップのインサート欄下のピッカーで「内蔵ゲート」を選んで追加し、スロットのドラッグまたはフォーカスしてAlt+↑／Alt+↓で任意の位置へ並び替えます（パラメータは保持されます）。内蔵4種はすべて「内蔵」表示でVST3ではなくレイテンシ0です。しきい値・アタック・ホールド・リリース・レンジの編集と開閉／GR表示は設定＞スタジオ＞直接入力（声）専用インサートチェーンの各段エディタで行います。合計レイテンシは並び替え・追加・削除のたびに再計算され、ヘッダーと各ストリップのエンジン行に表示されます。
 						</p>
-						<div className={styles.row} data-flx="voice.mixer.gate-row">
-							<ToggleButton
-								active={profile.settings.gateEnabled}
-								label="ゲート有効"
-								onClick={() =>
-									edit((draft) => {
-										draft.settings.gateEnabled = !draft.settings.gateEnabled;
-										const gate = draft.voiceFx.processors.find((p) => p.kind === 'gate');
-										if (gate) gate.enabled = draft.settings.gateEnabled;
-									}, true)
-								}
-							/>
-							<span className={styles.rowLabel} data-flx="voice.mixer.gate-threshold-label">
-								しきい値
-							</span>
-							<input
-								type="range"
-								className={styles.slider}
-								aria-label="ゲートしきい値"
-								min={-80}
-								max={0}
-								step={1}
-								value={clamp(profile.settings.gateThresholdDb, -80, 0)}
-								onChange={(event) =>
-									edit((draft) => {
-										const thresholdDb = clamp(Number.parseFloat(event.target.value), -80, 0);
-										draft.settings.gateThresholdDb = thresholdDb;
-										const gate = draft.voiceFx.processors.find((p) => p.kind === 'gate');
-										if (gate) gate.params = {...gate.params, thresholdDb};
-									})
-								}
-								data-flx="voice.mixer.gate-slider"
-							/>
-							<NumericInput
-								value={profile.settings.gateThresholdDb}
-								min={-80}
-								max={0}
-								step={1}
-								unit="dB"
-								label="ゲートしきい値数値"
-								onChange={(thresholdDb) =>
-									edit((draft) => {
-										draft.settings.gateThresholdDb = thresholdDb;
-										const gate = draft.voiceFx.processors.find((p) => p.kind === 'gate');
-										if (gate) gate.params = {...gate.params, thresholdDb};
-									})
-								}
-							/>
-						</div>
 					</details>
 				</div>
 			)}
 			<footer className={styles.footer} data-flx="voice.mixer.footer">
-				Ctrl+Shift+M: 表示/非表示 ・ Esc: 閉じる ・ Alt+クリック: フェーダー0dB/パン中央/入出力プリアンプ100% ・ Shift+ドラッグ: 微調整 ・ 変更は即時保存・エンジンへ反映されます
+				Ctrl+Shift+M: 表示/非表示 ・ Esc: 閉じる ・ Alt+クリック: フェーダー0dB/パン中央/入出力プリアンプ100% ・ インサート並び替え（声ストリップのみ）: ドラッグ／Alt+↑↓ ・ Shift+ドラッグ: 微調整 ・ 変更は即時保存・エンジンへ反映されます
 			</footer>
 		</aside>
 	);
