@@ -50,6 +50,7 @@ export class StereoResampler {
 		if (rate > 0 && rate !== this.inputRate) {
 			this.inputRate = rate;
 			this.phase = 0;
+			this.history = new Float32Array(0);
 		}
 	}
 
@@ -90,8 +91,10 @@ export class StereoResampler {
 			out[n * 2 + 1] = right;
 		}
 		const consumed = this.phase + outFrames * ratio;
-		this.phase = consumed - Math.floor(consumed);
 		const keepFrom = Math.max(0, Math.floor(consumed) - KERNEL_HALF_WIDTH);
+		// Phase is relative to the retained history start; losing the
+		// keepFrom offset re-emitted kernel history every block.
+		this.phase = consumed - keepFrom;
 		this.history = merged.slice(keepFrom * 2);
 		return out;
 	}
