@@ -3,14 +3,40 @@
 import type {VoiceFxChain} from './Types';
 
 /**
- * Built-in processing is intentionally preamp + gate only (2026-12-14):
- * the preamp is a plain 0-200% input gain at the strip input, and this
- * gate is the last stage on each input/bus strip (post-fader, just
- * before the output; master has none). High-pass, EQ, compressor and
- * limiter were removed to keep the portable build light and simple.
- * Anything beyond the gate belongs in the user's VST3 chain (inserts,
- * before the gate). No noise suppression is ever applied here.
+ * Built-in processing has two layers (2026-12-14, final):
+ * - Always-on strip controls: only the 0-200% input/output preamps
+ *   (input/bus strips have both, master output only). These are not
+ *   inserts and cannot be removed.
+ * - Optional built-in inserts, four kinds living in the same insert
+ *   chain as VST3 plugins at any position (see BuiltinPluginKind in
+ *   Types.ts): EQ (3 sections, each HP/peaking/LP selectable, default
+ *   HP -> peaking -> LP), soft-knee compressor, upward-compression
+ *   limiter (below-threshold signal raised without raising peaks; max
+ *   boost 0 dB = protective limiter only) and gate (threshold /
+ *   attack / hold / release / range; existing profiles migrate their
+ *   former strip gate to a gate insert at the chain end, new profiles
+ *   start with no gate). They are direct DSP nodes, not VST3 modules:
+ *   no plugin file, scan, helper process, classId, editor or crash
+ *   blacklist, and zero added latency.
+ * Anything beyond those belongs in the user's VST3 chain. No noise
+ * suppression is ever applied here.
  */
+
+// Built-in insert model (defaults, normalization, EQ response curve)
+// lives in Types.ts next to the slot schema; re-exported here so UI code
+// has one import site for built-in processing.
+export {
+	BUILTIN_PLUGIN_DEFS,
+	createBuiltinSlot,
+	DEFAULT_BUILTIN_PARAMS,
+	eqResponseDb,
+	isBuiltinPluginKind,
+	isBuiltinSlot,
+	normalizeBuiltinParams,
+	type BuiltinPluginDef,
+	type BuiltinPluginKind,
+	type BuiltinPluginParams,
+} from './Types';
 
 export interface GateParams {
 	readonly thresholdDb: number;
