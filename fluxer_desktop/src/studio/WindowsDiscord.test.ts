@@ -8,11 +8,11 @@ import {
 	validateDiscordSetup,
 } from './DiscordSetup';
 import {defaultStudioProfile} from './Types';
-import {applyProToolsSharePreset, classifyWindowsEndpoint, rankEndpointsForProTools} from './WindowsAudio';
+import {applyDawSharePreset, classifyWindowsEndpoint, rankEndpointsForDawShare} from './WindowsAudio';
 
 describe('Windows endpoint classification', () => {
 	it('ranks ASIO loopback and virtual cable above WASAPI loopback', () => {
-		const ranked = rankEndpointsForProTools([
+		const ranked = rankEndpointsForDawShare([
 			{id: 'a', name: 'Stereo Mix (Realtek Audio)', channels: 2},
 			{id: 'b', name: 'CABLE Output (VB-Audio Virtual Cable)', channels: 2},
 			{id: 'c', name: 'Loopback 1-2 (RME Fireface UCX)', channels: 2},
@@ -30,17 +30,17 @@ describe('Windows endpoint classification', () => {
 	});
 });
 
-describe('Pro Tools Share preset', () => {
+describe('DAW出力共有 preset', () => {
 	it('routes DAW share to live/discord and never to the voice call', () => {
 		const endpoint = classifyWindowsEndpoint({id: 'c', name: 'Loopback 1-2 (RME Fireface UCX)', channels: 2});
-		const profile = applyProToolsSharePreset(defaultStudioProfile(), endpoint);
+		const profile = applyDawSharePreset(defaultStudioProfile(), endpoint);
 		expect(profile.dawShare.deviceId).toBe('c');
 		expect(profile.dawShare.inputKind).toBe('asio-loopback');
-		expect(profile.sources.find((s) => s.id === 'daw-share')?.name).toBe('Pro Tools Share');
+		expect(profile.sources.find((s) => s.id === 'daw-share')?.name).toBe('DAW出力共有');
 		expect(profile.routes.some((r) => r.fromId === 'daw-share' && r.toId === 'fluxer-voice')).toBe(false);
 		expect(profile.routes.find((r) => r.id === 'route-live-discord')?.enabled).toBe(true);
 		// Idempotent
-		const again = applyProToolsSharePreset(profile, endpoint);
+		const again = applyDawSharePreset(profile, endpoint);
 		expect(again.routes).toHaveLength(profile.routes.length);
 	});
 });
