@@ -10,7 +10,7 @@ import {loadStudioProfile, migrateStudioProfile, saveStudioProfile} from '@elect
 import {createScene, livePlacements, switchScene, upsertPlacement} from '@electron/studio/Scenes';
 import {classifyLeftOnlyResult, stereoTestSignal} from '@electron/studio/StereoCheck';
 import {defaultStudioProfile, type StudioProfile} from '@electron/studio/Types';
-import {VoiceFxEngine} from '@electron/studio/VoiceFx';
+import {GateProcessor} from '@electron/studio/VoiceFx';
 import {
 	resolvePluginSlots,
 	scanVst3Folders,
@@ -68,33 +68,30 @@ describe('routing validation', () => {
 	});
 });
 
-describe('voice fx', () => {
-	it('gain, high-pass and limiter process stereo without mono-ing it', () => {
-		const engine = new VoiceFxEngine(
-			{
-				inputDeviceId: null,
-				dryWet: 1,
-				bypassed: false,
-				vst3Slots: [],
-				processors: [
-					{id: 'g', kind: 'gain', enabled: true, params: {gainDb: 12}},
-					{id: 'l', kind: 'limiter', enabled: true, params: {thresholdDb: -6}},
-				],
-			},
-			48000,
-		);
-		const out = engine.process(new Float32Array([0.5, 0, 0, 0.5]));
-		expect(Math.abs(out[0])).toBeLessThanOrEqual(dbToGain(-6) + 0.001);
-		expect(out[1]).toBe(0);
-		expect(out[2]).toBe(0);
+describe('gate (only built-in processor)', () => {
+	it('opens above threshold and closes below it, keeping stereo', () => {
+		const gate = new GateProcessor(48000);
+		const chain = {
+			inputDeviceId: null,
+			dryWet: 1,
+			bypassed: false,
+			vst3Slots: [],
+			processors: [
+				{id: 'gate', kind: 'gate' as const, enabled: true, params: {thresholdDb: -20, attackMs: 1, holdMs: 10, releaseMs: 10}},
+			],
+		};
+		const loud = new Float32Array(4800).fill(0.5);
+		const out = gate.process(chain, loud);
+		expect(Math.abs(out[out.length - 1]!)).toBeGreaterThan(0.4);
+		const quiet = new Float32Array(48000).fill(0.001);
+		const out2 = gate.process(chain, quiet);
+		expect(Math.abs(out2[out2.length - 1]!)).toBeLessThan(0.0005);
 	});
 
 	it('bypass returns the dry signal untouched', () => {
-		const engine = new VoiceFxEngine(
-			{inputDeviceId: null, dryWet: 1, bypassed: true, vst3Slots: [], processors: []},
-			48000,
-		);
-		expect([...engine.process(new Float32Array([0.25, -0.25]))]).toEqual([0.25, -0.25]);
+		const gate = new GateProcessor(48000);
+		const chain = {inputDeviceId: null, dryWet: 1, bypassed: true, vst3Slots: [], processors: []};
+		expect([...gate.process(chain, new Float32Array([0.25, -0.25]))]).toEqual([0.25, -0.25]);
 	});
 });
 
