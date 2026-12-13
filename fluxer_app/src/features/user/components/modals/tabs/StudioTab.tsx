@@ -247,7 +247,11 @@ interface FoundPlugin {
 	name: string;
 	path: string;
 	classId?: string | null;
+	category?: string | null;
+	moduleName?: string;
+	isWaveShell?: boolean;
 	scanError?: string | null;
+	blacklistCandidate?: boolean;
 }
 
 interface EngineStatus {
@@ -547,6 +551,7 @@ export default function StudioTab(): React.ReactElement {
 	const [vst3Folder, setVst3Folder] = useState('');
 	const [foundPlugins, setFoundPlugins] = useState<Array<FoundPlugin>>([]);
 	const [foundIndex, setFoundIndex] = useState(0);
+	const [pluginFilter, setPluginFilter] = useState('');
 	const [scanStatus, setScanStatus] = useState('未スキャン');
 	// Scenes
 	const [newSceneName, setNewSceneName] = useState('');
@@ -1259,6 +1264,16 @@ export default function StudioTab(): React.ReactElement {
 				: tierSelection,
 			settings.detectedHwEncoder,
 		);
+	const filteredPlugins = foundPlugins
+		.map((plugin, index) => ({plugin, index}))
+		.filter(({plugin}) => {
+			const query = pluginFilter.trim().toLowerCase();
+			if (!query) return true;
+			return [plugin.name, plugin.moduleName ?? '', plugin.path, plugin.category ?? '']
+				.join(' ')
+				.toLowerCase()
+				.includes(query);
+		});
 	const vst3SlotCount = profile.voiceFx.vst3Slots.length;
 	const pluginWarnAbove = TIER_TABLE[displayedTier].pluginWarnAbove;
 	const onTierSelectionChange = (value: QualityTierSetting): void => {
@@ -1843,15 +1858,34 @@ export default function StudioTab(): React.ReactElement {
 							</Btn>
 						</div>
 						<Note>{scanStatus}</Note>
+						<Note>
+							Waves WaveShellは1ファイルに多数のプラグインを含むため、スキャン結果には中のプラグインが個別に表示されます。同じWaveShellから異なるプラグインを複数スロットへ追加できます。Wavesのライセンス認証・AppData利用はプラグイン側の仕様で、ポータブル範囲外です。
+						</Note>
+						<label className={styles.label}>
+							プラグイン検索（名前・モジュール名）
+							<input
+								className={styles.input}
+								type="text"
+								placeholder="例: CLA-2A / WaveShell"
+								value={pluginFilter}
+								onChange={(e) => setPluginFilter(e.target.value)}
+							/>
+						</label>
+						<Note>
+							{foundPlugins.length
+								? `${filteredPlugins.length} / ${foundPlugins.length} 件を表示中`
+								: 'スキャンするとプラグイン一覧が表示されます。'}
+						</Note>
 						<select
 							className={styles.select}
-							size={6}
+							size={8}
 							value={foundIndex}
 							onChange={(e) => setFoundIndex(Number(e.target.value))}
 						>
-							{foundPlugins.map((plugin, i) => (
-								<option key={plugin.path + i} value={i}>
+							{filteredPlugins.map(({plugin, index}) => (
+								<option key={`${plugin.path}|${plugin.classId ?? plugin.name}`} value={index}>
 									{plugin.name}
+									{plugin.isWaveShell ? `（WaveShell: ${plugin.moduleName ?? ''}）` : ''}
 									{plugin.scanError ? `（エラー: ${plugin.scanError}）` : ''}
 								</option>
 							))}
@@ -1867,7 +1901,7 @@ export default function StudioTab(): React.ReactElement {
 									}
 									update((draft) => {
 										draft.voiceFx.vst3Slots.push({
-											id: `slot-${Date.now()}`,
+											id: `slot-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
 											classId: found.classId ?? null,
 											name: found.name,
 											path: found.path,
@@ -1944,7 +1978,7 @@ export default function StudioTab(): React.ReactElement {
 											}
 											update((draft) => {
 												const copy = structuredClone(draft.voiceFx.vst3Slots[i]!);
-												copy.id = `slot-${Date.now()}`;
+												copy.id = `slot-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 												draft.voiceFx.vst3Slots.splice(i + 1, 0, copy);
 											});
 										}}
