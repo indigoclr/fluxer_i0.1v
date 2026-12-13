@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import {SettingsTabContainer} from '@app/features/app/components/dialogs/shared/SettingsTabLayout';
+import {MixerStripBank, MixerViewControls} from '@app/features/voice/components/mixer/ChannelStrip';
 import styles from '@app/features/user/components/modals/tabs/StudioTab.module.css';
 import type React from 'react';
 import {useCallback, useEffect, useRef, useState} from 'react';
@@ -47,6 +48,10 @@ interface ChannelStrip {
 	monitor: boolean;
 	monitorGainDb: number;
 	busAssignment: 'voice' | 'mix' | 'discord' | 'monitor';
+	preampPercent?: number;
+	outputPreampPercent?: number;
+	gateEnabled?: boolean;
+	groupId?: string | null;
 }
 
 interface StereoBus {
@@ -56,6 +61,10 @@ interface StereoBus {
 	muted: boolean;
 	solo: boolean;
 	pan: number;
+	soloSafe?: boolean;
+	gateEnabled?: boolean;
+	preampPercent?: number;
+	outputPreampPercent?: number;
 }
 
 interface Route {
@@ -64,6 +73,10 @@ interface Route {
 	toId: string;
 	enabled: boolean;
 	gainDb: number;
+	preFader?: boolean;
+	followMainPan?: boolean;
+	pan?: number;
+	muted?: boolean;
 }
 
 interface ScenePlacement {
@@ -117,6 +130,16 @@ interface StudioSettings {
 	gateReleaseMs: number;
 	masterGainDb: number;
 	masterMuted: boolean;
+	masterPan: number;
+	masterSoloSafe: boolean;
+	masterOutputPreampPercent: number;
+	mixerShowInserts: boolean;
+	mixerShowSends: boolean;
+	mixerShowIo: boolean;
+	mixerShowState: boolean;
+	mixerNarrow: boolean;
+	mixerMeterMode: 'pre' | 'post';
+	mixerPeakHold: '3s' | 'infinite' | 'none';
 	mixerPresets: Array<{name: string; stripsJson: string}>;
 	maxTracks: number;
 	trackFallback: 'mix' | 'none';
@@ -244,7 +267,7 @@ const DAW_SHARE_SETUP_GUIDE_JA: ReadonlyArray<string> = [
 	'ループバックが無い場合: 仮想ケーブル等のドライバは使いません。IFの出力ペアを空き入力ペアへケーブルで戻す（ハードウェア・ループバック）か、ループバック搭載IFの入力ペアを選んでください。',
 	'この画面の「DAW出力共有」入力で、そのループバック入力のステレオペアを選びます。',
 	'WASAPIループバック（ステレオミキサー）は共有モードのみで、排他ASIO中のDAWは聞こえません。無音の場合はここが原因です。',
-	'DAW Shareは通話マイクとは独立経路です。ゲート・ノイズ処理・エコー除去・AGCはかかりません。',
+	'DAW Shareは通話マイクとは独立経路です。既定ではゲート・ノイズ処理・エコー除去・AGCはかかりません（DAWストリップのゲートを有効化した場合のみ、フェーダー後の最後段でかかります）。',
 ];
 
 const DISCORD_SETUP_GUIDE_JA: ReadonlyArray<string> = [
@@ -907,6 +930,16 @@ export default function StudioTab(): React.ReactElement {
 			stereoSeparationDb: 6,
 			masterGainDb: 0,
 			masterMuted: false,
+			masterPan: 0,
+			masterSoloSafe: true,
+			masterOutputPreampPercent: 100,
+			mixerShowInserts: true,
+			mixerShowSends: true,
+			mixerShowIo: true,
+			mixerShowState: true,
+			mixerNarrow: false,
+			mixerMeterMode: 'post',
+			mixerPeakHold: '3s',
 		};
 		setProfile(next);
 		await saveProfileNow('settings', next);
@@ -1279,110 +1312,18 @@ export default function StudioTab(): React.ReactElement {
 
 <Section id="studio-mixer" title="ミキサー" defaultOpen>
 					<Note>
-						ソース毎のゲイン（数値表示）／パン／ミュート／ソロ／モニター／バス割当。変更は保存で即時エンジンへ反映されます。
+						通話画面下部ミキサーと同一プロファイル・同一ストリップです。信号順序: 入力→入力プリアンプ（内蔵・常設、0〜200%、100%がユニティ）→インサート（VST3）→Preセンド（ゲート前・未ゲート、モニター用）→ミュート→フェーダー→ゲート（入力/バス）→Postセンド（ゲート済み・出力プリアンプ前）→出力プリアンプ→出力。入力/バスは入出力両プリアンプ、マスターは出力プリアンプのみでゲートはありません。出力プリアンプはメイン出力のみをトリムしセンドレベルは変わりません。ゲートのしきい値はポストフェーダー・出力プリアンプ前基準のため、フェーダーを下げるとゲートが閉じやすくなります。各ストリップのゲート有効/バイパスはストリップ下部で切り替え（既定: 声のみ有効）、しきい値等のパラメータは下のゲート設定で共通です。変更は自動保存で即時エンジンへ反映されます。メーターは声バス／Liveバス（L/R）計測による近似です。
 					</Note>
-					{profile.strips.map((strip, i) => {
-						const src = profile.sources.find((s) => s.id === strip.sourceId);
-						const patchStrip = (patch: Partial<ChannelStrip>): void =>
-							update((draft) => {
-								Object.assign(draft.strips[i]!, patch);
-							});
-						return (
-							<div key={strip.sourceId + i} className={styles.card}>
-								<strong>{src ? src.name : strip.sourceId}</strong>
-								<label className={styles.label}>
-									ゲイン dB
-									<span className={styles.row}>
-										<input
-											className={styles.range}
-											type="range"
-											min={-60}
-											max={12}
-											step={0.5}
-											value={strip.gainDb}
-											onChange={(e) => patchStrip({gainDb: Number(e.target.value)})}
-										/>
-										<input
-											className={styles.numberInput}
-											type="number"
-											min={-60}
-											max={12}
-											step={0.5}
-											value={strip.gainDb}
-											onChange={(e) => patchStrip({gainDb: Number(e.target.value)})}
-										/>
-									</span>
-								</label>
-								<RangeField
-									label="パン"
-									value={strip.pan}
-									min={-1}
-									max={1}
-									step={0.05}
-									valueLabel={Number(strip.pan).toFixed(2)}
-									onChange={(v) => patchStrip({pan: v})}
-								/>
-								<div className={styles.row}>
-									<Check label="ミュート" checked={strip.muted} onChange={(v) => patchStrip({muted: v})} />
-									<Check label="ソロ" checked={strip.solo} onChange={(v) => patchStrip({solo: v})} />
-									<Check label="モニター" checked={strip.monitor} onChange={(v) => patchStrip({monitor: v})} />
-								</div>
-								<RangeField
-									label="モニター音量 dB"
-									value={strip.monitorGainDb ?? 0}
-									min={-60}
-									max={12}
-									step={0.5}
-									valueLabel={`${strip.monitorGainDb ?? 0} dB`}
-									onChange={(v) => patchStrip({monitorGainDb: v})}
-								/>
-								<label className={styles.label}>
-									バス割当
-									<select
-										className={styles.select}
-										value={strip.busAssignment}
-										onChange={(e) =>
-											patchStrip({busAssignment: e.target.value as ChannelStrip['busAssignment']})
-										}
-									>
-										<option value="voice">声</option>
-										<option value="mix">Mix</option>
-										<option value="discord">Discord</option>
-										<option value="monitor">モニター</option>
-									</select>
-								</label>
-							</div>
-						);
-					})}
-					<label className={styles.label}>
-						マスター音量 dB
-						<span className={styles.row}>
-							<input
-								className={styles.range}
-								type="range"
-								min={-60}
-								max={12}
-								step={0.5}
-								value={settings.masterGainDb ?? 0}
-								onChange={(e) => setSetting('masterGainDb', Number(e.target.value))}
-							/>
-							<input
-								className={styles.numberInput}
-								type="number"
-								min={-60}
-								max={12}
-								step={0.5}
-								value={settings.masterGainDb ?? 0}
-								onChange={(e) => setSetting('masterGainDb', Number(e.target.value))}
-							/>
-						</span>
-					</label>
-					<Check
-						label="マスター ミュート"
-						checked={settings.masterMuted ?? false}
-						onChange={(v) => setSetting('masterMuted', v)}
+					<MixerViewControls profile={profile} onEdit={update} />
+					<MixerStripBank
+						profile={profile}
+						levels={engine?.levels ?? null}
+						engineRunning={engine == null ? null : engine.running}
+						silenceSilent={engine?.silenceWarning?.silent === true}
+						latencyMs={engine?.latency?.totalMs ?? null}
+						onEdit={update}
 					/>
-					<Note>内蔵処理はゲートのみのため、マスター リミッターはありません（必要ならVST3で）。</Note>
+					<Note>内蔵処理はプリアンプ（単純入力ゲイン）とゲートのみのため、マスター リミッターはありません（必要ならVST3で）。プリセットは入出力プリアンプを含むストリップ設定を保存します。</Note>
 					<div className={styles.row}>
 						<Btn onClick={() => void saveProfileNow('mixer')}>ミキサーを保存（即時反映）</Btn>
 						<Btn
@@ -1395,9 +1336,21 @@ export default function StudioTab(): React.ReactElement {
 									strip.solo = false;
 									strip.monitor = false;
 									strip.monitorGainDb = 0;
+									strip.preampPercent = 100;
+								strip.outputPreampPercent = 100;
+									strip.groupId = null;
 								}
 								next.settings.masterGainDb = 0;
 								next.settings.masterMuted = false;
+								next.settings.masterPan = 0;
+								next.settings.masterSoloSafe = true;
+								for (const bus of next.buses) {
+								bus.soloSafe = false;
+								bus.gateEnabled = false;
+								bus.preampPercent = 100;
+								bus.outputPreampPercent = 100;
+							}
+							next.settings.masterOutputPreampPercent = 100;
 								setProfile(next);
 							profileRef.current = next;
 								profileRef.current = next;
@@ -2058,9 +2011,9 @@ export default function StudioTab(): React.ReactElement {
 					<NumField label="Discord送信ゲイン dB" value={settings.discordGainDb} min={-60} max={12} step={0.5} onChange={(v) => setSetting('discordGainDb', v)} />
 				</Section>
 
-				<Section id="studio-gate" title="ゲート設定（内蔵音声処理はゲートのみ）">
+				<Section id="studio-gate" title="ゲート設定（プリアンプとゲートのみ内蔵）">
 					<Note>
-						ゲイン・HPF・EQ・コンプレッサー・リミッターは軽量化のため削除しました。それ以上はVST3チェーンで処理してください。
+						ゲートは各入力/バスストリップのフェーダー後・出力プリアンプ前にあり、マスターにはありません。しきい値はポストフェーダー・出力プリアンプ前のレベル基準のため、フェーダーを下げるとゲートが閉じやすくなります。Preセンドはゲート前（未ゲート、モニター用）、Postセンドはゲート済み信号で出力プリアンプの影響を受けません。各ストリップの有効/バイパスはミキサーのストリップ下部で切り替えます（既定: 声のみ有効、DAW/バスは無効）。ここでは全ストリップ共通のパラメータを設定します。HPF・EQ・コンプレッサー・リミッターは軽量化のため削除しました。それ以上はVST3チェーンで処理してください。
 					</Note>
 					<Check label="ゲート有効" checked={settings.gateEnabled} onChange={(v) => setSetting('gateEnabled', v)} />
 					<NumField label="しきい値 dB" value={settings.gateThresholdDb} min={-80} max={0} onChange={(v) => setSetting('gateThresholdDb', v)} />
