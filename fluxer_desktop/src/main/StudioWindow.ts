@@ -68,6 +68,10 @@ ${guideList(PRO_TOOLS_SETUP_GUIDE_JA)}
 
 <h2>シーン</h2>
 <div id="scenes"></div>
+<label>新しいシーン名 <input type="text" id="new-scene-name" placeholder="シーン名"></label>
+<button id="add-scene">シーンを追加</button>
+<button id="save-scenes">シーンを保存</button>
+<p id="scenes-result"></p>
 
 <h2>通話テスト（機能有効化）</h2>
 <p class="note">テスト時は各機能を有効化して動作確認できます。有効化すると電源プランが切り替わり、VST3チェーン・DAWキャプチャ・Discord送信がアクティブになります。</p>
@@ -304,13 +308,94 @@ $('clear-blacklist').onclick = async () => {
   profile = result.profile;
   renderChain();
 };
-function renderScenes() {
-  $('scenes').innerHTML = profile.scenes.length ? profile.scenes.map(scene =>
-    '<div style="border:1px solid #ddd;padding:8px;margin:6px 0">' +
-    (profile.activeSceneId === scene.id ? '● ' : '○ ') + '<strong>' + scene.name + '</strong> ' +
-    '<span class="note">ソース ' + scene.sources.length + ' 件</span></div>').join('')
-    : '<p class="note">シーン未作成（シーン編集UIは次の作業です）</p>';
+function esc(text) {
+  return String(text).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/"/g, '&quot;');
 }
+function renderScenes() {
+  const sourceOptions = (selectedId) => profile.sources.map(src =>
+    '<option value="' + esc(src.id) + '"' + (src.id === selectedId ? ' selected' : '') + '>' +
+    esc(src.name) + ' (' + esc(src.kind) + ')</option>').join('');
+  $('scenes').innerHTML = profile.scenes.length ? profile.scenes.map((scene, si) =>
+    '<div style="border:1px solid #ddd;padding:8px;margin:6px 0">' +
+    (profile.activeSceneId === scene.id ? '● ' : '○ ') +
+    '<input type="text" data-scene-name="' + si + '" value="' + esc(scene.name) + '"> ' +
+    '<button data-scene-activate="' + si + '">アクティブにする</button> ' +
+    '<button data-scene-remove="' + si + '">シーン削除</button>' +
+    '<div>' + (scene.placements.length ? scene.placements.map((pl, pi) =>
+      '<div><label><input type="checkbox" data-pl-visible="' + si + ':' + pi + '"' +
+      (pl.visible ? ' checked' : '') + '> 表示</label> ' +
+      '<select data-pl-source="' + si + ':' + pi + '">' + sourceOptions(pl.sourceId) + '</select> ' +
+      '<button data-pl-remove="' + si + ':' + pi + '">ソース削除</button></div>').join('')
+      : '<p class="note">ソース未配置</p>') + '</div>' +
+    '<button data-pl-add="' + si + '">ソースを追加</button>' +
+    '</div>').join('')
+    : '<p class="note">シーン未作成</p>';
+  document.querySelectorAll('[data-scene-name]').forEach(el => {
+    el.onchange = () => { profile.scenes[Number(el.dataset.sceneName)].name = el.value; };
+  });
+  document.querySelectorAll('[data-scene-activate]').forEach(el => {
+    el.onclick = () => {
+      profile.activeSceneId = profile.scenes[Number(el.dataset.sceneActivate)].id;
+      renderScenes();
+    };
+  });
+  document.querySelectorAll('[data-scene-remove]').forEach(el => {
+    el.onclick = () => {
+      const removed = profile.scenes.splice(Number(el.dataset.sceneRemove), 1)[0];
+      if (profile.activeSceneId === removed.id) {
+        profile.activeSceneId = profile.scenes.length ? profile.scenes[0].id : null;
+      }
+      renderScenes();
+    };
+  });
+  document.querySelectorAll('[data-pl-add]').forEach(el => {
+    el.onclick = () => {
+      const scene = profile.scenes[Number(el.dataset.plAdd)];
+      const source = profile.sources.find(src => !scene.placements.some(pl => pl.sourceId === src.id))
+        || profile.sources[0];
+      if (!source) return;
+      scene.placements.push({
+        sourceId: source.id, visible: true,
+        x: 0, y: 0,
+        width: profile.settings.sceneWidth || 1920,
+        height: profile.settings.sceneHeight || 1080,
+      });
+      renderScenes();
+    };
+  });
+  document.querySelectorAll('[data-pl-remove]').forEach(el => {
+    el.onclick = () => {
+      const parts = el.dataset.plRemove.split(':').map(Number);
+      profile.scenes[parts[0]].placements.splice(parts[1], 1);
+      renderScenes();
+    };
+  });
+  document.querySelectorAll('[data-pl-visible]').forEach(el => {
+    el.onchange = () => {
+      const parts = el.dataset.plVisible.split(':').map(Number);
+      profile.scenes[parts[0]].placements[parts[1]].visible = el.checked;
+    };
+  });
+  document.querySelectorAll('[data-pl-source]').forEach(el => {
+    el.onchange = () => {
+      const parts = el.dataset.plSource.split(':').map(Number);
+      profile.scenes[parts[0]].placements[parts[1]].sourceId = el.value;
+    };
+  });
+}
+$('add-scene').onclick = () => {
+  const name = $('new-scene-name').value.trim() || ('シーン ' + (profile.scenes.length + 1));
+  profile.scenes.push({id: 'scene-' + Date.now(), name, placements: []});
+  $('new-scene-name').value = '';
+  renderScenes();
+};
+$('save-scenes').onclick = async () => {
+  const result = await api.saveProfile(profile);
+  profile = result.profile;
+  $('scenes-result').textContent = '保存しました。';
+  $('scenes-result').className = 'ok';
+  renderScenes();
+};
 async function renderPower() {
   const plan = await api.updateActivity({
     inCall: $('test-call').checked,
