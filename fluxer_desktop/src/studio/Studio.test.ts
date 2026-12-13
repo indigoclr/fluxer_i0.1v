@@ -5,7 +5,17 @@ import os from 'node:os';
 import path from 'node:path';
 import {defaultDawShareInputKind, validateDawShareConfig} from '@electron/studio/DawShare';
 import {DiscordBridge, missingDiscordPermissions, type DiscordVoiceAdapter} from '@electron/studio/DiscordBridge';
-import {dbToGain, downmixToMono, measureStereo, mixStrips, panGains, validateRouting} from '@electron/studio/Mixer';
+import {
+	dbToGain,
+	downmixToMono,
+	effectiveRouteGainDb,
+	FEEDBACK_LOOP_GAIN_CAP_DB,
+	findFeedbackLoops,
+	measureStereo,
+	mixStrips,
+	panGains,
+	validateRouting,
+} from '@electron/studio/Mixer';
 import {loadStudioProfile, migrateStudioProfile, saveStudioProfile, tryFsyncSync} from '@electron/studio/ProfileStore';
 import {
 	applyTierToSettings,
@@ -93,6 +103,55 @@ describe('routing validation', () => {
 		expect(kinds).toContain('daw-into-voice-mic');
 		expect(kinds).toContain('duplicate-route');
 		expect(kinds).toContain('cycle');
+	});
+
+	it('output-as-input is legitimate: output loopback / app output / bus output need no warning', () => {
+		const base = defaultStudioProfile();
+		const profile: StudioProfile = {
+			...base,
+			sources: [
+				...base.sources,
+				{...base.sources[1]!, id: 'render-out', name: '出力ループバック', inputKind: 'wasapi-loopback'},
+				{...base.sources[1]!, id: 'app-out', name: 'アプリ出力', inputKind: 'wasapi-process-loopback'},
+			],
+			routes: [
+				{id: 'r-out', fromId: 'render-out', toId: 'live-bus', enabled: true, gainDb: 3},
+				{id: 'r-app', fromId: 'app-out', toId: 'mix-bus', enabled: true, gainDb: 0},
+				// Bus output re-assigned as an input (submix), no loop back.
+				{id: 'r-bus', fromId: 'mix-bus', toId: 'record-bus', enabled: true, gainDb: 6},
+			],
+		};
+		expect(validateRouting(profile).filter((problem) => problem.kind === 'cycle')).toEqual([]);
+		expect(findFeedbackLoops(profile.routes)).toEqual([]);
+		expect(effectiveRouteGainDb(profile.routes, profile.routes[0]!)).toBe(3);
+	});
+
+	it('feedback loop: path shown, gain capped, assignment preserved (never auto-disabled)', () => {
+		const routes = [
+			{id: 'r1', fromId: 'live-bus', toId: 'mix-bus', enabled: true, gainDb: 6},
+			{id: 'r2', fromId: 'mix-bus', toId: 'live-bus', enabled: true, gainDb: 0},
+			{id: 'r3', fromId: 'daw-share', toId: 'live-bus', enabled: true, gainDb: 3},
+		];
+		const loops = findFeedbackLoops(routes);
+		expect(loops.map((loop) => loop.routeId).sort()).toEqual(['r1', 'r2']);
+		expect(loops.find((loop) => loop.routeId === 'r1')?.path).toEqual(['live-bus', 'mix-bus', 'live-bus']);
+		expect(effectiveRouteGainDb(routes, routes[0]!)).toBe(FEEDBACK_LOOP_GAIN_CAP_DB);
+		expect(effectiveRouteGainDb(routes, routes[2]!)).toBe(3);
+		// Stored intent untouched: assignment and gainDb survive validation.
+		const profile: StudioProfile = {...defaultStudioProfile(), routes};
+		const problems = validateRouting(profile).filter((problem) => problem.kind === 'cycle');
+		expect(problems).toHaveLength(2);
+		expect(problems[0]?.loopPath).toContain('live-bus');
+		expect(problems[0]?.gainCapDb).toBe(FEEDBACK_LOOP_GAIN_CAP_DB);
+		expect(profile.routes.every((route) => route.enabled)).toBe(true);
+		expect(profile.routes[0]?.gainDb).toBe(6);
+		// One-click mute breaks the loop and restores the stored gain.
+		const muted = routes.map((route) => (route.id === 'r2' ? {...route, muted: true} : route));
+		expect(findFeedbackLoops(muted)).toEqual([]);
+		expect(effectiveRouteGainDb(muted, muted[0]!)).toBe(6);
+		// Self-loop is a loop too.
+		expect(findFeedbackLoops([{id: 's', fromId: 'live-bus', toId: 'live-bus', enabled: true, gainDb: 12}])[0]?.path)
+			.toEqual(['live-bus', 'live-bus']);
 	});
 });
 
