@@ -6,7 +6,7 @@ import path from 'node:path';
 import {defaultDawShareInputKind, validateDawShareConfig} from '@electron/studio/DawShare';
 import {DiscordBridge, missingDiscordPermissions, type DiscordVoiceAdapter} from '@electron/studio/DiscordBridge';
 import {dbToGain, downmixToMono, measureStereo, mixStrips, panGains, validateRouting} from '@electron/studio/Mixer';
-import {loadStudioProfile, migrateStudioProfile, saveStudioProfile} from '@electron/studio/ProfileStore';
+import {loadStudioProfile, migrateStudioProfile, saveStudioProfile, tryFsyncSync} from '@electron/studio/ProfileStore';
 import {
 	applyTierToSettings,
 	AutoTierController,
@@ -631,6 +631,26 @@ describe('profile store', () => {
 		const recovered = loadStudioProfile(root);
 		expect(recovered.source).toBe('backup');
 		expect(recovered.profile.sampleRate).toBe(48000);
+	});
+
+	it('fsync EPERM/EINVAL/ENOTSUP does not fail the save', () => {
+		for (const code of ['EPERM', 'EINVAL', 'ENOTSUP']) {
+			const failing = () => {
+				throw Object.assign(new Error(`operation not permitted, fsync`), {code});
+			};
+			expect(tryFsyncSync(0, failing)).toBe(false);
+		}
+		expect(tryFsyncSync(0, () => {})).toBe(true);
+		expect(() =>
+			tryFsyncSync(0, () => {
+				throw Object.assign(new Error('io'), {code: 'EIO'});
+			}),
+		).toThrow();
+		// Rapid successive saves (mixer drags) all land, latest wins.
+		for (let i = 0; i < 5; i += 1) {
+			saveStudioProfile(root, {...defaultStudioProfile(), sampleRate: 48000 + i});
+		}
+		expect(loadStudioProfile(root).profile.sampleRate).toBe(48004);
 	});
 
 	it('strips any plain-text token and rejects newer versions', () => {
