@@ -1,0 +1,180 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+/**
+ * Shared data model for the portable "studio" feature set: OBS-style
+ * scenes/sources, a virtual stereo mixer with routing, Voice FX, DAW
+ * Share and the Discord Bot bridge.
+ *
+ * Everything here is plain serializable data. The profile that holds it is
+ * stored in the portable data directory (see ProfileStore.ts), never in a
+ * host OS location, and secrets are referenced by name only — a bot token
+ * or plugin licence must never be written into the profile as plain text.
+ */
+
+export const STUDIO_PROFILE_VERSION = 1;
+
+export type StudioSourceKind =
+	'voice-mic' | 'daw-share' | 'display' | 'window' | 'application-audio' | 'system-audio' | 'camera' | 'microphone';
+
+export type StudioDestinationId = 'fluxer-voice' | 'fluxer-live' | 'discord-bot' | 'local-monitor';
+
+export interface StudioSource {
+	readonly id: string;
+	readonly kind: StudioSourceKind;
+	readonly name: string;
+	readonly enabled: boolean;
+	/** Device / window / application identifier, when the kind needs one. */
+	readonly deviceId: string | null;
+}
+
+export interface ChannelStrip {
+	readonly sourceId: string;
+	readonly gainDb: number;
+	readonly muted: boolean;
+	readonly solo: boolean;
+	/** -1 (full left) .. 0 (centre) .. 1 (full right). */
+	readonly pan: number;
+	readonly monitor: boolean;
+}
+
+export interface StereoBus {
+	readonly id: string;
+	readonly name: string;
+	readonly gainDb: number;
+	readonly muted: boolean;
+	readonly solo: boolean;
+	readonly pan: number;
+}
+
+/** A single send: source or bus -> bus or destination. */
+export interface Route {
+	readonly id: string;
+	readonly fromId: string;
+	readonly toId: string;
+	readonly enabled: boolean;
+	readonly gainDb: number;
+}
+
+export interface SceneSourcePlacement {
+	readonly sourceId: string;
+	readonly visible: boolean;
+	readonly x: number;
+	readonly y: number;
+	readonly width: number;
+	readonly height: number;
+}
+
+export interface Scene {
+	readonly id: string;
+	readonly name: string;
+	readonly placements: ReadonlyArray<SceneSourcePlacement>;
+}
+
+export type VoiceFxProcessorKind = 'gain' | 'high-pass' | 'eq' | 'compressor' | 'gate' | 'limiter';
+
+export interface VoiceFxProcessor {
+	readonly id: string;
+	readonly kind: VoiceFxProcessorKind;
+	readonly enabled: boolean;
+	readonly params: Readonly<Record<string, number>>;
+}
+
+export interface Vst3PluginSlot {
+	readonly id: string;
+	/** VST3 class id when known; survives the plugin folder moving. */
+	readonly classId: string | null;
+	readonly name: string;
+	/** Last known path. May be stale after moving the portable folder. */
+	readonly path: string;
+	readonly enabled: boolean;
+	readonly bypassed: boolean;
+	/** Opaque plugin state, base64. Never contains licence secrets. */
+	readonly stateBase64: string | null;
+}
+
+export interface VoiceFxChain {
+	readonly inputDeviceId: string | null;
+	readonly processors: ReadonlyArray<VoiceFxProcessor>;
+	readonly vst3Slots: ReadonlyArray<Vst3PluginSlot>;
+	readonly dryWet: number;
+	readonly bypassed: boolean;
+}
+
+export type DawShareInputKind =
+	| 'asio-loopback'
+	| 'wasapi-loopback'
+	| 'screen-capture-kit'
+	| 'pipewire-monitor'
+	| 'jack'
+	| 'virtual-device'
+	| 'hardware-loopback'
+	| 'daw-send-plugin';
+
+export interface DawShareConfig {
+	readonly inputKind: DawShareInputKind;
+	readonly deviceId: string | null;
+	readonly channelPair: readonly [number, number];
+}
+
+export interface DiscordBridgeConfig {
+	readonly guildId: string | null;
+	readonly voiceChannelId: string | null;
+	/** Name of the secret in the OS credential store / encrypted backup. */
+	readonly tokenSecretName: string;
+	readonly gainDb: number;
+}
+
+export interface StudioProfile {
+	readonly version: typeof STUDIO_PROFILE_VERSION;
+	readonly sources: ReadonlyArray<StudioSource>;
+	readonly strips: ReadonlyArray<ChannelStrip>;
+	readonly buses: ReadonlyArray<StereoBus>;
+	readonly routes: ReadonlyArray<Route>;
+	readonly scenes: ReadonlyArray<Scene>;
+	readonly activeSceneId: string | null;
+	readonly voiceFx: VoiceFxChain;
+	readonly dawShare: DawShareConfig;
+	readonly discord: DiscordBridgeConfig;
+	readonly sampleRate: number;
+}
+
+export function defaultStudioProfile(): StudioProfile {
+	const voiceMic: StudioSource = {
+		id: 'voice-mic',
+		kind: 'voice-mic',
+		name: 'Voice Mic',
+		enabled: true,
+		deviceId: null,
+	};
+	const dawShare: StudioSource = {
+		id: 'daw-share',
+		kind: 'daw-share',
+		name: 'DAW Share',
+		enabled: true,
+		deviceId: null,
+	};
+	const liveBus: StereoBus = {id: 'live-bus', name: 'Live', gainDb: 0, muted: false, solo: false, pan: 0};
+	return {
+		version: STUDIO_PROFILE_VERSION,
+		sources: [voiceMic, dawShare],
+		strips: [
+			{sourceId: voiceMic.id, gainDb: 0, muted: false, solo: false, pan: 0, monitor: false},
+			{sourceId: dawShare.id, gainDb: 0, muted: false, solo: false, pan: 0, monitor: false},
+		],
+		buses: [liveBus],
+		// Voice Mic goes to the Fluxer call only. DAW Share goes to the live
+		// bus only and is never mixed into the voice mic bus by default.
+		routes: [
+			{id: 'route-voice-mic-call', fromId: voiceMic.id, toId: 'fluxer-voice', enabled: true, gainDb: 0},
+			{id: 'route-daw-live', fromId: dawShare.id, toId: liveBus.id, enabled: true, gainDb: 0},
+			{id: 'route-live-fluxer', fromId: liveBus.id, toId: 'fluxer-live', enabled: true, gainDb: 0},
+			{id: 'route-live-discord', fromId: liveBus.id, toId: 'discord-bot', enabled: false, gainDb: 0},
+		],
+		scenes: [{id: 'scene-main', name: 'Main', placements: []}],
+		activeSceneId: 'scene-main',
+		voiceFx: {inputDeviceId: null, processors: [], vst3Slots: [], dryWet: 1, bypassed: false},
+		dawShare: {inputKind: 'virtual-device', deviceId: null, channelPair: [0, 1]},
+		discord: {guildId: null, voiceChannelId: null, tokenSecretName: 'discord-bot-token', gainDb: 0},
+		sampleRate: 48000,
+	};
+}

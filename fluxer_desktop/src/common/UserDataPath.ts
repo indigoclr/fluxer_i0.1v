@@ -62,7 +62,11 @@ function getPortableBasePath(): string {
 	return path.join(appDir, 'data');
 }
 
-function detectPortableMode(): boolean {
+/**
+ * Portable detection that works before configureUserDataPath() has run, for
+ * early startup code that must not write to the host in portable mode.
+ */
+export function detectPortableMode(): boolean {
 	if (process.argv.includes('--fluxer-portable')) return true;
 	if (resolvePortableDataOverride() != null) return true;
 	const envValue = process.env.FLUXER_PORTABLE;

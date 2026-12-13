@@ -10,6 +10,7 @@ import {
 	WINDOWS_SHORTCUT_AUTHOR,
 	WINDOWS_TOAST_ACTIVATOR_CLSID,
 } from '@electron/common/DesktopIdentity';
+import {detectPortableMode} from '@electron/common/UserDataPath';
 import {loadOptionalNativeAddon} from '@electron/main/NativeAddon';
 
 const requireModule = createRequire(import.meta.url);
@@ -152,6 +153,10 @@ async function repairWindowsShortcutsAsync(repairPaths: WindowsShortcutRepairPat
 
 export function repairWindowsShortcuts(): void {
 	if (process.platform !== 'win32') return;
+	// Shortcut repair writes to the host Start Menu/Desktop. A portable
+	// copy (even one placed inside an installed layout) must not do that.
+	// This runs before configureUserDataPath(), hence detectPortableMode().
+	if (detectPortableMode()) return;
 	const repairPaths = getWindowsShortcutRepairPaths();
 	if (!repairPaths) return;
 	repairWindowsShortcutsAsync(repairPaths).catch((error) => {

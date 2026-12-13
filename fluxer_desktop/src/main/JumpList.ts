@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import {createChildLogger} from '@electron/common/Logger';
+import {isPortableMode} from '@electron/common/UserDataPath';
 import {onLocaleChange, t} from '@electron/main/MainI18n';
 import {app} from 'electron';
 
@@ -87,6 +88,9 @@ function refreshJumpList(): void {
 
 export function initializeJumpList(): void {
 	if (process.platform !== 'win32') return;
+	// JumpList tasks are stored by Windows per executable path; a portable
+	// copy must not leave them behind on the host.
+	if (isPortableMode()) return;
 	if (installed) return;
 	installed = true;
 	refreshJumpList();
