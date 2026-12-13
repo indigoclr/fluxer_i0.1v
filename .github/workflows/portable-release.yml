@@ -1,0 +1,74 @@
+# Portable release builds for the studio portable fork.
+#
+# This workflow builds the unpacked desktop app per OS/architecture and
+# wraps it with scripts/package-portable.mjs (ZIP + .portable marker +
+# SHA-256). It does NOT sign: Windows needs Azure Trusted Signing and
+# macOS needs Developer ID + notarization credentials, which must be
+# provided as repository secrets and applied to the app BEFORE the
+# portable ZIP is produced. Without them the artifacts are unsigned and
+# will trigger SmartScreen / Gatekeeper warnings.
+name: portable-release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Build version
+        required: true
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            platform: win
+            arch: x64
+            unpacked: dist-electron/win-unpacked
+          - os: windows-11-arm
+            platform: win
+            arch: arm64
+            unpacked: dist-electron/win-arm64-unpacked
+          - os: macos-latest
+            platform: mac
+            arch: universal
+            unpacked: dist-electron/mac-universal
+          - os: ubuntu-latest
+            platform: linux
+            arch: x64
+            unpacked: dist-electron/linux-unpacked
+          - os: ubuntu-24.04-arm
+            platform: linux
+            arch: arm64
+            unpacked: dist-electron/linux-arm64-unpacked
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26
+          cache: pnpm
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile --filter 'fluxer_desktop...' --filter 'fluxer_app...'
+      - name: Build unpacked app
+        env:
+          BUILD_CHANNEL: stable
+          BUILD_VERSION: ${{ inputs.version }}
+          NODE_ENV: production
+        run: pnpm --filter fluxer_desktop package:dir --${{ matrix.platform }} --${{ matrix.arch }}
+      - name: Package portable ZIP
+        working-directory: fluxer_desktop
+        run: >-
+          node scripts/package-portable.mjs
+          --input ${{ matrix.unpacked }}
+          --output dist-portable
+          --name Fluxer-Portable-${{ matrix.platform }}-${{ matrix.arch }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Fluxer-Portable-${{ matrix.platform }}-${{ matrix.arch }}
+          path: |
+            fluxer_desktop/dist-portable/*.zip
+            fluxer_desktop/dist-portable/*.zip.sha256
+          if-no-files-found: error
