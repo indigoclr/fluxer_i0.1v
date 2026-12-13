@@ -53,6 +53,14 @@ jobs:
             platform: win
             arch: arm64
             unpacked: dist-electron/win-arm64-unpacked
+          - os: ubuntu-latest
+            platform: linux
+            arch: x64
+            unpacked: dist-electron/linux-unpacked
+          - os: ubuntu-24.04-arm
+            platform: linux
+            arch: arm64
+            unpacked: dist-electron/linux-arm64-unpacked
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
     steps:
@@ -81,6 +89,7 @@ jobs:
           BUILD_VERSION: ${{ inputs.version }}
           NODE_ENV: production
           FLUXER_DESKTOP_RENDERER: 'true'
+          FLUXER_ALLOW_STOCK_ELECTRON: '1'
         run: pnpm --filter fluxer_desktop package:dir --${{ matrix.platform }} --${{ matrix.arch }}
       - name: Package portable ZIP
         working-directory: fluxer_desktop
