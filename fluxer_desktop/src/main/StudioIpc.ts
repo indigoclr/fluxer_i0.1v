@@ -10,8 +10,12 @@ import {scanVst3Folders, standardVst3Folders} from '@electron/studio/Vst3Host';
 import {
 	applyMultipleShareInputs,
 	applyDawSharePreset,
+	captureShareInput,
+	processLoopbackShareInput,
+	renderLoopbackShareInput,
 	type ClassifiedEndpoint,
 	rankEndpointsForDawShare,
+	type ShareInput,
 	type WindowsCaptureEndpoint,
 } from '@electron/studio/WindowsAudio';
 import {clearStudioSecret, getStudioSecret, hasStudioSecret, setStudioSecret} from '@electron/main/StudioSecrets';
@@ -60,6 +64,7 @@ export const STUDIO_IPC_CHANNELS = Object.freeze({
 	selfTest: 'fluxer-studio:self-test',
 	machineInfo: 'fluxer-studio:machine-info',
 	machineLoad: 'fluxer-studio:machine-load',
+	listShareInputs: 'fluxer-studio:list-share-inputs',
 });
 
 /**
@@ -512,6 +517,59 @@ export function registerStudioIpcHandlers(): void {
 		cachedProfile = profile;
 		studioEngine.configure(profile);
 		return {profile, problems: validateRouting(profile).map((problem) => problem.message)};
+	});
+
+	// Enumerate capture endpoints, render (output) endpoints and running
+	// apps via the native engine (`list-audio`), so DAW outputs can be
+	// selected as mixer inputs: 入力デバイス / 出力デバイスのループバック /
+	// アプリ出力 (process loopback). Fluxer's own process tree is removed
+	// from the app list (echo prevention). Never throws.
+	ipcMain.handle(STUDIO_IPC_CHANNELS.listShareInputs, async () => {
+		const empty = {capture: [] as Array<ShareInput>, render: [] as Array<ShareInput>, processes: [] as Array<ShareInput>, error: null as string | null};
+		const binary = locateStudioEngineBinary();
+		if (binary == null) {
+			return {...empty, error: '音声エンジンが見つからないため出力・アプリを列挙できません。入力デバイスのみ表示します。'};
+		}
+		const raw = await new Promise<string>((resolve) => {
+			execFile(binary, ['list-audio'], {timeout: 15000, windowsHide: true, maxBuffer: 4 * 1024 * 1024}, (_error, stdout) =>
+				resolve(stdout ?? ''),
+			);
+		});
+		let parsed: {
+			capture?: Array<WindowsCaptureEndpoint & {isDefault?: boolean}>;
+			render?: Array<WindowsCaptureEndpoint & {isDefault?: boolean}>;
+			processes?: Array<{pid: number; parentPid: number; name: string}>;
+			error?: string | null;
+		};
+		try {
+			parsed = JSON.parse(raw) as typeof parsed;
+		} catch {
+			return {...empty, error: '出力・アプリの列挙結果を読めませんでした。'};
+		}
+		const processes = parsed.processes ?? [];
+		const parentOf = new Map(processes.map((proc) => [proc.pid, proc.parentPid]));
+		const inOwnTree = (pid: number): boolean => {
+			let current: number | undefined = pid;
+			for (let depth = 0; depth < 32 && current != null && current !== 0; depth += 1) {
+				if (current === process.pid) return true;
+				current = parentOf.get(current);
+			}
+			return false;
+		};
+		const dawHints = ['cubase', 'nuendo', 'protools', 'pro tools', 'studio one', 'reaper', 'ableton', 'live', 'logic', 'fl studio', 'fl64', 'bitwig', 'reason', 'cakewalk', 'sonar', 'samplitude', 'waveform', 'audition', 'wavelab', 'sound forge', 'vegas', 'premiere', 'resolve', 'obs'];
+		const apps = processes
+			.filter((proc) => proc.pid !== process.pid && !inOwnTree(proc.pid))
+			.sort((a, b) => {
+				const hint = (name: string): number => (dawHints.some((h) => name.toLowerCase().includes(h)) ? 0 : 1);
+				return hint(a.name) - hint(b.name) || a.name.localeCompare(b.name);
+			})
+			.map((proc) => processLoopbackShareInput({pid: proc.pid, name: proc.name}));
+		return {
+			capture: rankEndpointsForDawShare(parsed.capture ?? []).map(captureShareInput),
+			render: (parsed.render ?? []).map(renderLoopbackShareInput),
+			processes: apps,
+			error: parsed.error ?? null,
+		};
 	});
 	ipcMain.handle(STUDIO_IPC_CHANNELS.selfTest, async () => {
 		const checks: Array<{name: string; ok: boolean; detail: string}> = [];
