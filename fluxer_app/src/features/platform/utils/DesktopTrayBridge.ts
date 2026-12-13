@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import Updater from '@app/features/app/state/Updater';
 import {openAccountSwitcherModal} from '@app/features/auth/commands/AccountSwitcherModalCommands';
 import Authentication from '@app/features/auth/state/Authentication';
 import {switchToSavedAccount} from '@app/features/auth/utils/AccountSwitcherModalUtils';
@@ -121,10 +120,6 @@ export function initializeDesktopTrayBridge(): (() => void) | null {
 			}
 			case 'disconnect-voice': {
 				void VoiceRuntime.engine?.disconnectFromVoiceChannel('user');
-				break;
-			}
-			case 'check-for-updates': {
-				void Updater.checkForUpdates(true, true);
 				break;
 			}
 			case 'switch-account': {
