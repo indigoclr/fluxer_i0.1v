@@ -451,6 +451,17 @@ SmartScreenの案内を `PORTABLE.md` に明記する。
   `studio-engine scan <path>` をプラグイン毎に実行する（15秒タイムアウト、
   クラッシュ/失敗はblacklistCandidateとして返す）。エンジンバイナリ欠落時は
   フォルダ走査＋moduleinfoへフォールバックする（2026-12-14）。
+- Waves WaveShell対応（2026-12-14）: エンジンスキャンはモジュール内の全classを
+  列挙し（`moduleName`／`isWaveShell`付き）、IPCがAudio Module Class毎に
+  展開して返すため、WaveShell内のWavesプラグインが個別（名前＋classId）に
+  表示・検索・追加できる。標準フォルダにWavesインストールフォルダも含む。
+  スロットはパス＋classId保持、エンジンは指定classを生成し、不在時は
+  先頭classへ黙って落とさずロード失敗（その段バイパス）とする。classId無しの
+  旧プロファイルは先頭class。ブラックリストキーは `classId|モジュール名`
+  （TS `vst3BlacklistKey`／Rust `slot_blacklisted` 共通）で、旧・裸classIdは
+  そのプラグインのみ、旧・裸パスはclassId無しスロットのみに一致する。
+  モノ／ステレオ変種は別classとして列挙、レイテンシはスロット毎申告・合算。
+  Wavesライセンス／AppDataはポータブル範囲外。実Waves実機確認は未了。
 - 入力エンドポイント分類はラベル文字列マッチのヒューリスティックで、IFループバックペアの
   確実な同定は未検証。
 - 低スペック動作（§2.8）: `QualityTier.ts`（ティア定義・`detectInitialTier`・
@@ -591,3 +602,6 @@ SmartScreenの案内を `PORTABLE.md` に明記する。
   最低ティア予算＋計測方法を数値定義し、品質ティア4段・劣化ラダー・
   自動劣化＋手動ロック・低スペックプリセット・設定項目を仕様化。
   中核モジュール `QualityTier.ts`＋検出／設定UI配線済み、予算は未実測。
+- 2026-12-14: Waves WaveShell対応。スキャン全class列挙＋IPC展開＋検索UI、
+  classId指定ロード（不在時は失敗）、ブラックリストclass＋モジュール単位化。
+  実Wavesライセンス／実機確認は未了。
