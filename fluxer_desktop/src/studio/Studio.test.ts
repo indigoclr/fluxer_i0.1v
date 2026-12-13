@@ -7,6 +7,16 @@ import {defaultDawShareInputKind, validateDawShareConfig} from '@electron/studio
 import {DiscordBridge, missingDiscordPermissions, type DiscordVoiceAdapter} from '@electron/studio/DiscordBridge';
 import {dbToGain, downmixToMono, measureStereo, mixStrips, panGains, validateRouting} from '@electron/studio/Mixer';
 import {loadStudioProfile, migrateStudioProfile, saveStudioProfile} from '@electron/studio/ProfileStore';
+import {
+	applyTierToSettings,
+	AutoTierController,
+	DEGRADATION_ORDER,
+	detectInitialTier,
+	pluginLoadWarning,
+	PROTECTED_FROM_DEGRADATION,
+	QUALITY_TIER_LABELS,
+	TIER_SETTINGS,
+} from '@electron/studio/QualityTier';
 import {createScene, livePlacements, switchScene, upsertPlacement} from '@electron/studio/Scenes';
 import {classifyLeftOnlyResult, stereoTestSignal} from '@electron/studio/StereoCheck';
 import {defaultStudioProfile, type StudioProfile} from '@electron/studio/Types';
@@ -260,5 +270,150 @@ describe('discord bridge', () => {
 			new DiscordBridge(fakeAdapter(), {readSecret: async () => null}).connectAndJoin(config),
 		).rejects.toThrow(/not available/);
 		expect(missingDiscordPermissions(['Connect'])).toEqual(['Speak']);
+	});
+});
+
+describe('quality tiers (low-spec operation)', () => {
+	it('detects the initial tier from numeric thresholds', () => {
+		expect(detectInitialTier({cores: 16, totalRamGB: 32, gpuName: 'NVIDIA GeForce RTX 4070', hwEncoder: true})).toBe('high');
+		expect(detectInitialTier({cores: 8, totalRamGB: 16, gpuName: 'Intel Iris Xe Graphics', hwEncoder: true})).toBe('high');
+		expect(detectInitialTier({cores: 6, totalRamGB: 16, gpuName: 'Intel Iris Xe Graphics', hwEncoder: true})).toBe('balanced');
+		expect(detectInitialTier({cores: 6, totalRamGB: 8, gpuName: 'Intel UHD Graphics 620', hwEncoder: true})).toBe('low');
+		expect(detectInitialTier({cores: 4, totalRamGB: 8, gpuName: 'Intel UHD Graphics', hwEncoder: true})).toBe('low');
+		expect(detectInitialTier({cores: 6, totalRamGB: 8, gpuName: 'AMD Radeon Graphics', hwEncoder: false})).toBe('low');
+		expect(detectInitialTier({cores: 2, totalRamGB: 4, gpuName: 'Intel HD Graphics 520', hwEncoder: false})).toBe('minimum');
+		expect(detectInitialTier({cores: 4, totalRamGB: 3, gpuName: '', hwEncoder: false})).toBe('minimum');
+		// Detection failure starts conservative, never assuming a fast machine.
+		expect(detectInitialTier({cores: 0, totalRamGB: 0, gpuName: '', hwEncoder: false})).toBe('low');
+	});
+
+	it('tier sets are coherent and monotonic, labels are Japanese', () => {
+		expect(QUALITY_TIER_LABELS).toEqual({high: '高', balanced: 'バランス', low: '低', minimum: '最低'});
+		const order = ['high', 'balanced', 'low', 'minimum'] as const;
+		for (let i = 1; i < order.length; i++) {
+			const upper = TIER_SETTINGS[order[i - 1]];
+			const lower = TIER_SETTINGS[order[i]];
+			expect(lower.sceneWidth).toBeLessThanOrEqual(upper.sceneWidth);
+			expect(lower.sceneFps).toBeLessThanOrEqual(upper.sceneFps);
+			expect(lower.videoBitrateKbps).toBeLessThan(upper.videoBitrateKbps);
+			expect(lower.meterFps).toBeLessThanOrEqual(upper.meterFps);
+			expect(lower.thumbnailCacheCapMB).toBeLessThan(upper.thumbnailCacheCapMB);
+			expect(lower.pcmQueueCapFrames).toBeLessThan(upper.pcmQueueCapFrames);
+			expect(lower.maxPluginsWarn).toBeLessThan(upper.maxPluginsWarn);
+		}
+		expect(TIER_SETTINGS.low.animationsEnabled).toBe(false);
+		expect(TIER_SETTINGS.minimum.decorativeEffects).toBe(false);
+	});
+
+	it('sheds decorative load first and protects audio/mixer/call', () => {
+		expect(DEGRADATION_ORDER).toEqual([
+			'decorative-animation-effects',
+			'preview-meter-refresh',
+			'share-fps-resolution',
+			'optional-processing',
+		]);
+		expect(PROTECTED_FROM_DEGRADATION).toEqual(['voice-audio', 'mixer-control', 'call-stability']);
+	});
+
+	it('caps scene/meter values at the tier, keeping lower user values', () => {
+		const user = {sceneWidth: 3840, sceneHeight: 2160, sceneFps: 60, videoBitrateKbps: 20000, meterFps: 60};
+		const balanced = applyTierToSettings(user, 'balanced', {hwEncoder: true});
+		expect(balanced).toMatchObject({
+			sceneWidth: 1920,
+			sceneHeight: 1080,
+			sceneFps: 30,
+			videoBitrateKbps: 6000,
+			meterFps: 20,
+			effectiveTier: 'balanced',
+			softwareCapped: false,
+		});
+		const small = {sceneWidth: 1280, sceneHeight: 720, sceneFps: 24, videoBitrateKbps: 2000, meterFps: 12};
+		expect(applyTierToSettings(small, 'high', {hwEncoder: true})).toMatchObject(small);
+	});
+
+	it('software-only encoding preemptively caps one tier lower', () => {
+		const user = {sceneWidth: 1920, sceneHeight: 1080, sceneFps: 30, videoBitrateKbps: 6000, meterFps: 30};
+		const capped = applyTierToSettings(user, 'balanced', {hwEncoder: false});
+		expect(capped.effectiveTier).toBe('low');
+		expect(capped.softwareCapped).toBe(true);
+		expect(capped).toMatchObject({sceneWidth: 1280, sceneHeight: 720, videoBitrateKbps: 2500, meterFps: 15});
+		// No step below minimum: minimum caps apply as-is.
+		const floor = applyTierToSettings(user, 'minimum', {hwEncoder: false});
+		expect(floor.effectiveTier).toBe('minimum');
+		expect(floor.softwareCapped).toBe(false);
+		expect(floor).toMatchObject({sceneWidth: 854, sceneHeight: 480, sceneFps: 15});
+	});
+
+	it('steps down under sustained pressure and recovers after a clear period', () => {
+		const controller = new AutoTierController('balanced', {pressureSamplesToDegrade: 3, clearSamplesToRecover: 2});
+		const hot = {cpuPercent: 95, memoryPressure01: 0.5, encodeOverload: false};
+		expect(controller.sample(hot)).toMatchObject({tier: 'balanced', changed: false});
+		expect(controller.sample(hot).changed).toBe(false);
+		const degraded = controller.sample(hot);
+		expect(degraded).toMatchObject({tier: 'low', changed: true});
+		expect(degraded.reason).toContain('低');
+		// One step at a time: another sustained burst reaches minimum, then holds.
+		controller.sample(hot);
+		controller.sample(hot);
+		expect(controller.sample(hot)).toMatchObject({tier: 'minimum', changed: true});
+		controller.sample(hot);
+		controller.sample(hot);
+		expect(controller.sample(hot)).toMatchObject({tier: 'minimum', changed: false});
+		const cool = {cpuPercent: 30, memoryPressure01: 0.4, encodeOverload: false};
+		expect(controller.sample(cool).changed).toBe(false);
+		expect(controller.sample(cool)).toMatchObject({tier: 'low', changed: true});
+		controller.sample(cool);
+		expect(controller.sample(cool)).toMatchObject({tier: 'balanced', changed: true});
+		// Recovery never rises above the starting/manual ceiling.
+		controller.sample(cool);
+		expect(controller.sample(cool)).toMatchObject({tier: 'balanced', changed: false});
+	});
+
+	it('encode overload and memory pressure also degrade; neutral samples reset streaks', () => {
+		const controller = new AutoTierController('high', {pressureSamplesToDegrade: 2, clearSamplesToRecover: 2});
+		expect(controller.sample({cpuPercent: 40, memoryPressure01: 0.4, encodeOverload: true}).changed).toBe(false);
+		expect(controller.sample({cpuPercent: 70, memoryPressure01: 0.75, encodeOverload: false}).changed).toBe(false);
+		expect(controller.sample({cpuPercent: 40, memoryPressure01: 0.95, encodeOverload: false}).changed).toBe(false);
+		expect(controller.sample({cpuPercent: 40, memoryPressure01: 0.95, encodeOverload: false})).toMatchObject({
+			tier: 'balanced',
+			changed: true,
+		});
+	});
+
+	it('manual lock blocks automatic changes and manual choice sets the ceiling', () => {
+		const controller = new AutoTierController('low', {pressureSamplesToDegrade: 1, clearSamplesToRecover: 1, locked: true});
+		const hot = {cpuPercent: 99, memoryPressure01: 0.99, encodeOverload: true};
+		expect(controller.sample(hot)).toMatchObject({tier: 'low', changed: false});
+		controller.setLocked(false);
+		expect(controller.sample(hot)).toMatchObject({tier: 'minimum', changed: true});
+		expect(controller.setTierManual('high')).toMatchObject({tier: 'high', changed: true});
+		const cool = {cpuPercent: 10, memoryPressure01: 0.2, encodeOverload: false};
+		expect(controller.sample(cool)).toMatchObject({tier: 'high', changed: false});
+	});
+
+	it('warns (only) when the plugin chain exceeds the tier expectation', () => {
+		expect(pluginLoadWarning(8, 'low')).toBeNull();
+		expect(pluginLoadWarning(16, 'high')).toBeNull();
+		const warning = pluginLoadWarning(12, 'low');
+		expect(warning).toContain('12段');
+		expect(warning).toContain('8段');
+		expect(warning).toContain('自動では無効化されません');
+		expect(pluginLoadWarning(5, 'minimum')).not.toBeNull();
+	});
+
+	it('old profiles gain low-spec defaults through the settings merge', () => {
+		const migrated = migrateStudioProfile({version: 1, settings: {meterFps: 24}});
+		expect(migrated.settings.meterFps).toBe(24);
+		expect(migrated.settings).toMatchObject({
+			qualityTier: 'auto',
+			qualityTierLocked: false,
+			heavyEffectsOff: false,
+			detectedCores: 0,
+			detectedRamGB: 0,
+			detectedGpu: '',
+			detectedHwEncoder: false,
+			machineDetected: false,
+			currentTierReason: '',
+		});
 	});
 });
