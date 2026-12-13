@@ -26,7 +26,7 @@ mod vst3_windows;
 
 use capture::{spawn_capture, CaptureHandle, CaptureKind, EventSink, Ring};
 use config::{Activity, EngineConfig};
-use dsp::{encode_pcm_frame, mix_strip, peak_db, DelayLine, Gate, SilenceDetector, BLOCK_FRAMES};
+use dsp::{apply_preamp, encode_pcm_frame, mix_strip, peak_db, DelayLine, Gate, SilenceDetector, BLOCK_FRAMES};
 use std::io::{BufRead, Read, Write};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -172,7 +172,10 @@ fn audio_loop(
     let mic_ring = Arc::new(Ring::new(48_000));
     let daw_ring = Arc::new(Ring::new(48_000));
     let mut captures = Captures { mic: None, daw: None, generation: u64::MAX };
-    let mut gate = Gate::new();
+    // One gate state per strip path (gate is post-fader, last stage).
+    let mut voice_gate = Gate::new();
+    let mut live_gate = Gate::new();
+    let mut live_bus_gate = Gate::new();
     let mut chain: Vec<ChainSlot> = Vec::new();
     let mut chain_version = u64::MAX;
     let mut silence = SilenceDetector::new(-70.0, 3000);
@@ -310,12 +313,16 @@ fn audio_loop(
 
         let mut frame_bytes: Vec<u8> = Vec::with_capacity(8192);
 
-        // Voice path: mic -> gate -> VST3 chain -> strip -> mono bus.
+        // Voice path: mic -> input preamp -> VST3 inserts -> pre sends
+        // (ungated, not modelled in-engine) -> mute/fader (mix_strip) ->
+        // gate -> post sends (gated, before output preamp) -> strip
+        // output preamp -> master output preamp -> mono output.
+        // Threshold is post-fader, before the output preamp.
         let mut voice_level_db = -120.0f32;
         if activity.in_call {
             let mut block = vec![0.0f32; BLOCK_FRAMES * 2];
             mic_ring.pull(&mut block);
-            gate.process(&config.gate, &mut block);
+            apply_preamp(&mut block, config.voice_strip.preamp_percent);
             for slot in chain.iter_mut() {
                 if slot.bypassed {
                     continue;
@@ -335,6 +342,11 @@ fn audio_loop(
             let mut mixed = vec![0.0f32; BLOCK_FRAMES * 2];
             let any_solo = config.voice_strip.solo || config.live_strip.solo;
             mix_strip(&config.voice_strip, any_solo, &block, &mut mixed);
+            let mut voice_gate_params = config.gate.clone();
+            voice_gate_params.enabled = config.gate.enabled && config.voice_strip.gate_enabled;
+            voice_gate.process(&voice_gate_params, &mut mixed);
+            apply_preamp(&mut mixed, config.voice_strip.output_preamp_percent);
+            apply_preamp(&mut mixed, config.master_output_preamp_percent);
             voice_level_db = peak_db(&mixed);
             let mono: Vec<f32> = mixed
                 .chunks_exact(2)
@@ -343,7 +355,11 @@ fn audio_loop(
             encode_pcm_frame(0, 1, seq.fetch_add(1, Ordering::SeqCst) as u32, &mono, &mut frame_bytes);
         }
 
-        // Live path: DAW/app capture -> strip -> bus gain -> delay -> stereo.
+        // Live path: DAW/app capture -> input preamp -> mute/fader
+        // (mix_strip) -> strip gate -> strip output preamp -> live bus
+        // input preamp -> bus fader -> bus gate -> bus output preamp ->
+        // master output preamp -> delay -> stereo.
+        // (Silence detection above observes the raw input, before the preamp.)
         let mut live_left_db = -120.0f32;
         let mut live_right_db = -120.0f32;
         if activity.daw_capture() {
@@ -365,9 +381,15 @@ fn audio_loop(
                     }));
                 }
             }
+            apply_preamp(&mut block, config.live_strip.preamp_percent);
             let mut mixed = vec![0.0f32; BLOCK_FRAMES * 2];
             let any_solo = config.voice_strip.solo || config.live_strip.solo;
             mix_strip(&config.live_strip, any_solo, &block, &mut mixed);
+            let mut live_gate_params = config.gate.clone();
+            live_gate_params.enabled = config.gate.enabled && config.live_strip.gate_enabled;
+            live_gate.process(&live_gate_params, &mut mixed);
+            apply_preamp(&mut mixed, config.live_strip.output_preamp_percent);
+            apply_preamp(&mut mixed, config.live_bus_preamp_percent);
             if config.live_bus_muted {
                 mixed.fill(0.0);
             } else {
@@ -376,6 +398,11 @@ fn audio_loop(
                     *sample = dsp::sanitize(*sample * gain);
                 }
             }
+            let mut live_bus_gate_params = config.gate.clone();
+            live_bus_gate_params.enabled = config.gate.enabled && config.live_bus_gate_enabled;
+            live_bus_gate.process(&live_bus_gate_params, &mut mixed);
+            apply_preamp(&mut mixed, config.live_bus_output_preamp_percent);
+            apply_preamp(&mut mixed, config.master_output_preamp_percent);
             live_delay.process(&mut mixed);
             live_left_db = peak_db(&mixed.iter().step_by(2).copied().collect::<Vec<_>>());
             live_right_db =
