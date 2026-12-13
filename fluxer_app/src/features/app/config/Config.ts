@@ -2,14 +2,16 @@
 
 import * as v from 'valibot';
 
+// Stable-only portable build (2026-12-14): the canary/development release
+// channels were removed, including the served-release-channel meta override.
 const buildInfoSchema = v.object({
 	BUILD_VERSION: v.nullish(v.string(), 'dev'),
-	BUILD_CHANNEL: v.picklist(['stable', 'canary', 'development']),
+	BUILD_CHANNEL: v.picklist(['stable']),
 });
 class BuildInfoInvariantError extends Error {
 	constructor(issues: string) {
 		super(
-			`Invalid build info: ${issues}. rspack injects BUILD_VERSION and BUILD_CHANNEL at build time. BUILD_CHANNEL must be stable, canary or development.`,
+			`Invalid build info: ${issues}. rspack injects BUILD_VERSION and BUILD_CHANNEL at build time. BUILD_CHANNEL must be stable.`,
 		);
 		this.name = 'BuildInfoInvariantError';
 	}
@@ -24,27 +26,7 @@ if (!parsedBuildInfo.success) {
 }
 const buildInfo = parsedBuildInfo.output;
 
-const SERVED_RELEASE_CHANNEL_META_SELECTOR = 'meta[name="fluxer-release-channel"]';
-
-function servedReleaseChannel(): 'stable' | 'canary' | null {
-	if (typeof document === 'undefined') {
-		return null;
-	}
-	const value = document.querySelector<HTMLMetaElement>(SERVED_RELEASE_CHANNEL_META_SELECTOR)?.content;
-	return value === 'stable' || value === 'canary' ? value : null;
-}
-
-function clientReleaseChannel(value: (typeof buildInfo)['BUILD_CHANNEL']): 'stable' | 'canary' {
-	switch (value) {
-		case 'stable':
-			return 'stable';
-		case 'canary':
-		case 'development':
-			return 'canary';
-	}
-}
-
 export default {
 	BUILD_VERSION: buildInfo.BUILD_VERSION,
-	RELEASE_CHANNEL: servedReleaseChannel() ?? clientReleaseChannel(buildInfo.BUILD_CHANNEL),
+	RELEASE_CHANNEL: 'stable',
 } as const;
