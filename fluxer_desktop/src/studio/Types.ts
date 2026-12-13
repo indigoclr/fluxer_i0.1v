@@ -178,6 +178,18 @@ export interface StudioSettings {
 	readonly stereoTestRightHz: number;
 	readonly stereoTestLevel: number;
 	readonly stereoSeparationDb: number;
+	/** Screen share (one-window): OBS-style region crop + app audio. */
+	readonly screenShareRegionEnabled: boolean;
+	readonly screenShareRegionX: number;
+	readonly screenShareRegionY: number;
+	readonly screenShareRegionWidth: number;
+	readonly screenShareRegionHeight: number;
+	readonly screenShareAppAudio: boolean;
+	readonly screenShareSceneSource: boolean;
+	/** Audio share: separate slot from screen share (audio-only). */
+	readonly audioShareEnabled: boolean;
+	readonly audioShareDestination: 'fluxer' | 'discord' | 'both';
+	readonly audioShareTrackName: string;
 }
 
 export const DEFAULT_STUDIO_SETTINGS: StudioSettings = {
@@ -213,6 +225,16 @@ export const DEFAULT_STUDIO_SETTINGS: StudioSettings = {
 	stereoTestRightHz: 660,
 	stereoTestLevel: 0.2,
 	stereoSeparationDb: 6,
+	screenShareRegionEnabled: false,
+	screenShareRegionX: 0,
+	screenShareRegionY: 0,
+	screenShareRegionWidth: 1280,
+	screenShareRegionHeight: 720,
+	screenShareAppAudio: true,
+	screenShareSceneSource: false,
+	audioShareEnabled: false,
+	audioShareDestination: 'fluxer',
+	audioShareTrackName: 'オーディオ共有',
 };
 
 export interface StudioProfile {
