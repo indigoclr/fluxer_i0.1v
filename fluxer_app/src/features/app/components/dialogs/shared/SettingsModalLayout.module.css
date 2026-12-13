@@ -675,3 +675,56 @@
 		transition: none;
 	}
 }
+
+/* Category color coding (2026-12-14): every settings category gets a
+   theme-variable accent. Color is never the only signal: the category
+   title text, item icons and the selected item's bold label + accent
+   bar all carry the same information. Tints use color-mix against the
+   surface so light and dark themes both stay readable. */
+.sidebarCategory {
+	--settings-category-accent: var(--accent-primary);
+}
+.sidebarCategory[data-category='user_settings'] {
+	--settings-category-accent: var(--accent-primary);
+}
+.sidebarCategory[data-category='app_settings'] {
+	--settings-category-accent: var(--accent-purple);
+}
+.sidebarCategory[data-category='developer'] {
+	--settings-category-accent: var(--accent-warning);
+}
+.sidebarCategory[data-category='billing'] {
+	--settings-category-accent: var(--accent-info);
+}
+.sidebarCategoryTitle {
+	display: flex;
+	align-items: center;
+	gap: 0.4375rem;
+	color: var(--text-secondary);
+	letter-spacing: 0.02em;
+	text-transform: uppercase;
+}
+.sidebarCategoryTitle::before {
+	content: '';
+	flex: 0 0 auto;
+	width: 0.5rem;
+	height: 0.5rem;
+	border-radius: 999px;
+	background: var(--settings-category-accent);
+}
+.sidebarCategory .sidebarItemIcon {
+	color: color-mix(in srgb, var(--settings-category-accent) 72%, var(--text-tertiary));
+}
+.sidebarCategory .sidebarItemSelected {
+	box-shadow: inset 0.1875rem 0 0 var(--settings-category-accent);
+	font-weight: 600;
+}
+.sidebarCategory .sidebarItemSelected .sidebarItemIcon {
+	color: var(--settings-category-accent);
+}
+.sidebarItem:focus-visible,
+.sidebarSubItem:focus-visible,
+.closeButton:focus-visible {
+	outline: 0.125rem solid var(--accent-primary);
+	outline-offset: 0.0625rem;
+}
