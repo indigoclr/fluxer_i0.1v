@@ -230,19 +230,73 @@ export function loadStudioProfile(dataBase: string): ProfileLoadResult {
 	}
 }
 
+const FSYNC_UNSUPPORTED = new Set(['EPERM', 'EINVAL', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS']);
+
+/**
+ * Best-effort fsync. Some filesystems (removable / network / Windows
+ * volumes) reject fsync with EPERM/EINVAL/ENOTSUP even though the write
+ * itself succeeded; durability is a nice-to-have, so that must never
+ * fail the save. Returns whether the fsync actually happened.
+ */
+export function tryFsyncSync(fd: number, fsync: (fd: number) => void = fs.fsyncSync): boolean {
+	try {
+		fsync(fd);
+		return true;
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException | null)?.code;
+		if (code != null && FSYNC_UNSUPPORTED.has(code)) return false;
+		throw error;
+	}
+}
+
+let saveCounter = 0;
+
 export function saveStudioProfile(dataBase: string, profile: StudioProfile): void {
 	fs.mkdirSync(dataBase, {recursive: true});
 	const file = studioProfilePath(dataBase);
-	const temp = `${file}.tmp-${process.pid}`;
-	fs.writeFileSync(temp, `${JSON.stringify(relativizePaths(profile, dataBase), null, '\t')}\n`, {encoding: 'utf8', mode: 0o600});
-	const fd = fs.openSync(temp, 'r');
-	try {
-		fs.fsyncSync(fd);
-	} finally {
-		fs.closeSync(fd);
+	const contents = `${JSON.stringify(relativizePaths(profile, dataBase), null, '\t')}\n`;
+	let lastError: unknown = null;
+	// One retry: a transient lock/antivirus scan on Windows can fail the
+	// first rename while the file itself is perfectly writable.
+	for (let attempt = 0; attempt < 2; attempt += 1) {
+		saveCounter += 1;
+		const temp = `${file}.tmp-${process.pid}-${saveCounter}`;
+		try {
+			// Write through an open fd so fsync runs on a writable handle
+			// (fsync on a read-only fd is EPERM on Windows — the original
+			// mixer save failure).
+			const fd = fs.openSync(temp, 'w', 0o600);
+			try {
+				fs.writeFileSync(fd, contents, {encoding: 'utf8'});
+				tryFsyncSync(fd);
+			} finally {
+				fs.closeSync(fd);
+			}
+			if (fs.existsSync(file)) {
+				try {
+					fs.copyFileSync(file, `${file}.bak`);
+				} catch {
+					// Backup is best-effort; never block the actual save.
+				}
+			}
+			try {
+				fs.renameSync(temp, file);
+			} catch {
+				// Rename can fail where direct write works (cross-device
+				// quirks, locked destination): fall back to writing the
+				// profile file directly, then clean up the temp.
+				fs.writeFileSync(file, contents, {encoding: 'utf8', mode: 0o600});
+				fs.rmSync(temp, {force: true});
+			}
+			return;
+		} catch (error) {
+			lastError = error;
+			try {
+				fs.rmSync(temp, {force: true});
+			} catch {
+				// Ignore cleanup failure; the retry uses a fresh temp name.
+			}
+		}
 	}
-	if (fs.existsSync(file)) {
-		fs.copyFileSync(file, `${file}.bak`);
-	}
-	fs.renameSync(temp, file);
+	throw lastError instanceof Error ? lastError : new Error(String(lastError));
 }
