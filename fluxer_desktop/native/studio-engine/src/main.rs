@@ -42,7 +42,32 @@ use vst3::LoadedPlugin;
 struct Shared {
     config: EngineConfig,
     activity: Activity,
-    config_version: u64,
+    /// Bumped only when capture-relevant fields change, so a fader
+    /// tweak never restarts captures or reloads plugins.
+    capture_version: u64,
+    chain_version: u64,
+    capture_key: String,
+    chain_key: String,
+}
+
+fn capture_key(profile: &serde_json::Value, activity: &Activity) -> String {
+    serde_json::json!({
+        "mic": profile.get("voiceFx").and_then(|v| v.get("inputDeviceId")),
+        "daw": profile.get("dawShare"),
+        "own": profile.get("ownProcessId"),
+        "voice": activity.voice_capture(),
+        "dawCap": activity.daw_capture(),
+    })
+    .to_string()
+}
+
+fn chain_key(profile: &serde_json::Value, activity: &Activity) -> String {
+    serde_json::json!({
+        "slots": profile.get("voiceFx").and_then(|v| v.get("vst3Slots")),
+        "blacklist": profile.get("vst3Blacklist"),
+        "voice": activity.voice_capture(),
+    })
+    .to_string()
 }
 
 struct ChainSlot {
@@ -122,8 +147,12 @@ fn serve() {
     let shared = Arc::new(Mutex::new(Shared {
         config: EngineConfig::default(),
         activity: Activity::default(),
-        config_version: 0,
+        capture_version: 0,
+        chain_version: 0,
+        capture_key: String::new(),
+        chain_key: String::new(),
     }));
+    let last_profile: Arc<Mutex<serde_json::Value>> = Arc::new(Mutex::new(serde_json::json!({})));
     let shutdown = Arc::new(AtomicBool::new(false));
     let editor_requests: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
 
@@ -158,19 +187,39 @@ fn serve() {
         match command.get("type").and_then(|v| v.as_str()) {
             Some("configure") => {
                 if let Some(profile) = command.get("profile") {
+                    *last_profile.lock().unwrap() = profile.clone();
                     let mut guard = shared.lock().unwrap();
                     guard.config = EngineConfig::from_profile(profile);
-                    guard.config_version += 1;
+                    let cap = capture_key(profile, &guard.activity);
+                    if cap != guard.capture_key {
+                        guard.capture_key = cap;
+                        guard.capture_version += 1;
+                    }
+                    let chain = chain_key(profile, &guard.activity);
+                    if chain != guard.chain_key {
+                        guard.chain_key = chain;
+                        guard.chain_version += 1;
+                    }
                 }
             }
             Some("activity") => {
+                let profile = last_profile.lock().unwrap().clone();
                 let mut guard = shared.lock().unwrap();
                 guard.activity = Activity::from_value(&command);
-                guard.config_version += 1;
+                let cap = capture_key(&profile, &guard.activity);
+                if cap != guard.capture_key {
+                    guard.capture_key = cap;
+                    guard.capture_version += 1;
+                }
+                let chain = chain_key(&profile, &guard.activity);
+                if chain != guard.chain_key {
+                    guard.chain_key = chain;
+                    guard.chain_version += 1;
+                }
             }
             Some("open-editor") => {
                 if let Some(slot_id) = command.get("slotId").and_then(|v| v.as_str()) {
-                    editor_requests.lock().unwrap().push(slot_id.to_string());
+                    { let mut queue = editor_requests.lock().unwrap(); if queue.len() < 16 { queue.push(slot_id.to_string()); } }
                 }
             }
             Some("ping") => events(serde_json::json!({"type": "pong"})),
@@ -220,23 +269,30 @@ fn audio_loop(
     let mut silence = SilenceDetector::new(-70.0, 3000);
     let mut silence_warned = false;
     let mut live_delay = DelayLine::new(48_000);
-    let seq = AtomicU64::new(0);
+    let voice_seq = AtomicU64::new(0);
+    let live_seq = AtomicU64::new(0);
     let stdout = std::io::stdout();
     let started = std::time::Instant::now();
     let mut last_levels_ms = 0u64;
     let mut next_tick = std::time::Instant::now();
 
     while !shutdown.load(Ordering::SeqCst) {
-        let (config, activity, version) = {
+        let (config, activity, capture_version, chain_version_now) = {
             let guard = shared.lock().unwrap();
-            (guard.config.clone(), guard.activity, guard.config_version)
+            (
+                guard.config.clone(),
+                guard.activity,
+                guard.capture_version,
+                guard.chain_version,
+            )
         };
 
         // (Re)build captures + chain when config/activity changes.
-        if version != captures.generation {
-            captures.generation = version;
+        if capture_version != captures.generation {
+            captures.generation = capture_version;
             captures.stop_all();
             mic_ring.clear();
+            silence.configure(config.settings.silence_threshold_db, config.settings.silence_warn_after_ms);
             if activity.voice_capture() {
                 captures.mic = Some(spawn_capture(
                     CaptureKind::Endpoint {
@@ -256,8 +312,8 @@ fn audio_loop(
                 }
             }
         }
-        if version != chain_version {
-            chain_version = version;
+        if chain_version_now != chain_version {
+            chain_version = chain_version_now;
             chain = rebuild_chain(
                 &config,
                 activity.voice_capture(),
@@ -426,16 +482,22 @@ fn audio_loop(
                 Some(gain_db) => { let g = dsp::db_to_gain(gain_db); for x in mixed.iter_mut() { *x = dsp::sanitize(*x * g); } }
                 None => mixed.fill(0.0),
             }
-            voice_clip = clipped(&mixed);
             clamp_output(&mut mixed);
-            // Bus meter tap: final voice output after route gain.
-            voice_level_db = peak_db(&mixed);
             source_levels.push(serde_json::json!({"sourceId":"voice-mic","leftDb":src_left,"rightDb":src_right,"clip":src_clip,"state": if voice_route.is_none() {"unrouted"} else if config.voice_strip.muted {"muted"} else if src_left.max(src_right) > -70.0 {"signal"} else {"silent"}}));
             let mono: Vec<f32> = mixed
                 .chunks_exact(2)
                 .map(|frame| (frame[0] + frame[1]) * 0.5)
                 .collect();
-            encode_pcm_frame(0, 1, seq.fetch_add(1, Ordering::SeqCst) as u32, &mono, &mut frame_bytes);
+            // Meter the published mono signal, not the stereo sum:
+            // anti-phase stereo is silent in mono and must read so.
+            voice_clip = mono.iter().any(|x| x.abs() >= 1.0);
+            voice_level_db = mono
+                .iter()
+                .fold(0.0f32, |peak, x| peak.max(x.abs()))
+                .max(1e-6)
+                .log10()
+                * 20.0;
+            encode_pcm_frame(0, 1, voice_seq.fetch_add(1, Ordering::SeqCst) as u32, &mono, &mut frame_bytes);
         }
 
         // Live path: DAW/app capture -> input preamp -> mute/fader
@@ -448,6 +510,7 @@ fn audio_loop(
         let mut live_right_db = -120.0f32;
         if activity.daw_capture() {
             let mut block = vec![0.0f32; BLOCK_FRAMES * 2];
+            let mut raw_block = vec![0.0f32; BLOCK_FRAMES * 2];
             {
                 let mut part = vec![0.0f32; BLOCK_FRAMES * 2];
                 for (index, (_, ring)) in captures.daw.iter().enumerate() {
@@ -459,6 +522,9 @@ fn audio_loop(
                     let right = peak_db_channel(&part, 1);
                     let route = config.route_gain(&source_id, "live-bus");
                     source_levels.push(serde_json::json!({"sourceId":source_id,"leftDb":left,"rightDb":right,"clip":clipped(&part),"state": if route.is_none() {"unrouted"} else if config.live_strip.muted || config.live_bus_muted {"muted"} else if left.max(right) > -70.0 {"signal"} else {"silent"}}));
+                    for (dst, src) in raw_block.iter_mut().zip(part.iter()) {
+                        *dst = dsp::sanitize(*dst + *src);
+                    }
                     if let Some(gain_db) = route {
                         let g = dsp::db_to_gain(gain_db);
                         for (dst, src) in block.iter_mut().zip(part.iter()) {
@@ -471,7 +537,8 @@ fn audio_loop(
                 }
             }
             if config.settings.silence_warning_enabled {
-                let warning = silence.observe(&block, now_ms);
+                // Raw input tap: muted/unrouted must not fake ASIO silence.
+                let warning = !captures.daw.is_empty() && silence.observe(&raw_block, now_ms);
                 if warning != silence_warned {
                     silence_warned = warning;
                     events(serde_json::json!({
@@ -485,6 +552,9 @@ fn audio_loop(
                         },
                     }));
                 }
+            } else if silence_warned {
+                silence_warned = false;
+                events(serde_json::json!({"type": "silence-warning", "source": "daw-share", "silent": false, "message": "無音警告は無効です。"}));
             }
             apply_preamp(&mut block, config.live_strip.preamp_percent);
             let mut mixed = vec![0.0f32; BLOCK_FRAMES * 2];
@@ -522,7 +592,7 @@ fn audio_loop(
             // Bus meter tap: final live output after route gain/delay.
             live_left_db = peak_db_channel(&mixed, 0);
             live_right_db = peak_db_channel(&mixed, 1);
-            encode_pcm_frame(1, 2, seq.fetch_add(1, Ordering::SeqCst) as u32, &mixed, &mut frame_bytes);
+            encode_pcm_frame(1, 2, live_seq.fetch_add(1, Ordering::SeqCst) as u32, &mixed, &mut frame_bytes);
         }
 
         if !frame_bytes.is_empty() {
