@@ -136,7 +136,6 @@ export interface ActivityReport extends Partial<ActivityState> {
 	readonly source?: string;
 }
 
-const UI_SOURCES: ReadonlyArray<ActivitySource> = ['mixer', 'settings', 'legacy'];
 
 export class ActivityAggregator {
 	private voiceInCall = false;
@@ -169,26 +168,40 @@ export class ActivityAggregator {
 
 	public update(report: ActivityReport): ActivityState {
 		const source = (report.source ?? 'legacy') as ActivitySource;
-		if (source === 'voice') {
-			// The voice connection owns only the call flag.
-			if (typeof report.inCall === 'boolean') this.voiceInCall = report.inCall;
-			return this.state;
-		}
-		if (source === 'discord') {
-			if (typeof report.discordSending === 'boolean') this.discordSending = report.discordSending;
-			return this.state;
-		}
-		// test / legacy own the manual flags.
-		if (typeof report.inCall === 'boolean') this.manualInCall = report.inCall;
-		if (typeof report.liveSharing === 'boolean') this.liveSharing = report.liveSharing;
-		if (typeof report.discordSending === 'boolean') this.discordSending = report.discordSending;
-		if (typeof report.studioUiVisible === 'boolean') {
-			const uiSource: ActivitySource = UI_SOURCES.includes(source)
-				? source
-				: source === 'test'
-					? 'settings'
-					: 'legacy';
-			this.uiVisibleBySource.set(uiSource, report.studioUiVisible);
+		// Per-source field whitelist: a surface may only change the
+		// flags it owns. Test toggles must never clear the real
+		// Discord-sending or settings-UI flags, and unknown sources
+		// are ignored entirely.
+		switch (source) {
+			case 'voice':
+				if (typeof report.inCall === 'boolean') this.voiceInCall = report.inCall;
+				break;
+			case 'discord':
+				if (typeof report.discordSending === 'boolean') this.discordSending = report.discordSending;
+				break;
+			case 'mixer':
+			case 'settings':
+				if (typeof report.studioUiVisible === 'boolean') {
+					this.uiVisibleBySource.set(source, report.studioUiVisible);
+				}
+				break;
+			case 'test':
+				if (typeof report.inCall === 'boolean') this.manualInCall = report.inCall;
+				if (typeof report.liveSharing === 'boolean') this.liveSharing = report.liveSharing;
+				if (typeof report.studioUiVisible === 'boolean') {
+					this.uiVisibleBySource.set('test', report.studioUiVisible);
+				}
+				break;
+			case 'legacy':
+				if (typeof report.inCall === 'boolean') this.manualInCall = report.inCall;
+				if (typeof report.liveSharing === 'boolean') this.liveSharing = report.liveSharing;
+				if (typeof report.discordSending === 'boolean') this.discordSending = report.discordSending;
+				if (typeof report.studioUiVisible === 'boolean') {
+					this.uiVisibleBySource.set('legacy', report.studioUiVisible);
+				}
+				break;
+			default:
+				break;
 		}
 		return this.state;
 	}
