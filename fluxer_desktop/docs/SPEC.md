@@ -113,7 +113,7 @@ SmartScreenの案内を `PORTABLE.md` に明記する。
 
 ```
 [入力デバイス/プロセス] --(デバイスレート)--> [48kHzリサンプル]
-  マイク -----------> Voice FX -> VST3チェーン(別プロセス, 最大16段) -> 声バス(モノ)
+  マイク -----------> ゲート -> VST3チェーン(別プロセス, 最大16段) -> 声バス(モノ)
   DAW Share --------> (IFループバック入力ペア / プロセスループバック) -> Liveバス(ステレオ)
   アプリ/画面/システム -> WASAPIプロセスループバック(自プロセス除外) -> Liveバス
   カメラ/画面/ウィンドウ -> シーン合成(共有中のみ)
@@ -144,7 +144,7 @@ SmartScreenの案内を `PORTABLE.md` に明記する。
 | ポータブル基盤・事前チェック・temp・プロトコル抑止 | `src/main/PortableData.ts`, `UserDataPath.ts`, `Bootstrap.ts`, `DeepLinks.ts`, `LinuxDesktopEntry.ts` |
 | プロファイル（原子保存・バックアップ・秘密は名前参照） | `src/studio/Types.ts`, `ProfileStore.ts` |
 | ミキサー・ルーティング検証（循環/DAW混入/フィードバック） | `src/studio/Mixer.ts` |
-| Voice FX（ゲイン/HPF/EQ/コンプ/ゲート/リミッター、NSなし） | `src/studio/VoiceFx.ts` |
+| ゲートのみ（ゲイン/HPF/EQ/コンプ/リミッターは2026-12-14に軽量化のため削除、NSなし。それ以上はVST3） | `src/studio/VoiceFx.ts` |
 | VST3（スキャン・classId再解決・最大16段・部分バイパス・ブラックリスト・レイテンシ合算） | `src/studio/Vst3Host.ts` |
 | 48kHzリサンプル | `src/studio/Resampler.ts` |
 | 音声必須条件（プロセスループバック・無音警告・レイテンシ補正・publish計画・相対パス） | `src/studio/AudioPolicy.ts` |
