@@ -466,3 +466,163 @@ export class Vst3ChainController {
 		for (const listener of this.listeners) listener(state);
 	}
 }
+
+/**
+ * VST3 scan cache (vst3_host_performance): scan results keyed by
+ * module path + size + mtime, so rescanning only re-runs the
+ * throwaway scan process for modules that actually changed. A
+ * WaveShell's whole class list is cached under its one module
+ * fingerprint. The cache lives in the portable data folder,
+ * is versioned, and a corrupt cache is rebuilt, never fatal.
+ */
+export interface Vst3ModuleFingerprint {
+	readonly size: number;
+	readonly mtimeMs: number;
+}
+
+export interface Vst3ScanCacheEntry {
+	readonly path: string;
+	readonly size: number;
+	readonly mtimeMs: number;
+	readonly plugins: ReadonlyArray<DiscoveredPlugin & {scanError?: string; blacklistCandidate?: boolean}>;
+}
+
+export interface Vst3ScanCache {
+	readonly version: 1;
+	readonly entries: Readonly<Record<string, Vst3ScanCacheEntry>>;
+}
+
+export const VST3_SCAN_CACHE_FILE = 'studio-vst3-scan-cache.json';
+const MAX_SCAN_CACHE_ENTRIES = 4096;
+
+export function vst3ScanCacheKey(modulePath: string): string {
+	// Windows paths are case-insensitive; keep the original path in
+	// the entry itself for display/loading.
+	return process.platform === 'win32' ? modulePath.toLowerCase() : modulePath;
+}
+
+/**
+ * Fingerprint a .vst3 module: file size + mtime. For bundle
+ * directories the inner binary (Contents/<arch>/*.vst3) is what
+ * actually loads, so its size/mtime (summed/max over candidates)
+ * is the fingerprint; a bundle update therefore invalidates.
+ */
+export function vst3ModuleFingerprint(modulePath: string): Vst3ModuleFingerprint | null {
+	try {
+		const stat = fs.statSync(modulePath);
+		if (!stat.isDirectory()) return {size: stat.size, mtimeMs: Math.round(stat.mtimeMs)};
+		let size = 0;
+		let mtimeMs = Math.round(stat.mtimeMs);
+		const contents = path.join(modulePath, 'Contents');
+		for (const arch of fs.readdirSync(contents)) {
+			const dir = path.join(contents, arch);
+			let entries: Array<string>;
+			try {
+				entries = fs.readdirSync(dir);
+			} catch {
+				continue;
+			}
+			for (const entry of entries) {
+				if (!entry.toLowerCase().endsWith('.vst3')) continue;
+				const inner = fs.statSync(path.join(dir, entry));
+				size += inner.size;
+				mtimeMs = Math.max(mtimeMs, Math.round(inner.mtimeMs));
+			}
+		}
+		return {size, mtimeMs};
+	} catch {
+		return null;
+	}
+}
+
+export function emptyVst3ScanCache(): Vst3ScanCache {
+	return {version: 1, entries: {}};
+}
+
+/** Tolerant parse: anything unexpected yields an empty cache. */
+export function parseVst3ScanCache(raw: unknown): Vst3ScanCache {
+	if (raw == null || typeof raw !== 'object') return emptyVst3ScanCache();
+	const record = raw as {version?: unknown; entries?: unknown};
+	if (record.version !== 1 || record.entries == null || typeof record.entries !== 'object') {
+		return emptyVst3ScanCache();
+	}
+	const entries: Record<string, Vst3ScanCacheEntry> = {};
+	for (const [key, value] of Object.entries(record.entries as Record<string, unknown>)) {
+		if (Object.keys(entries).length >= MAX_SCAN_CACHE_ENTRIES) break;
+		if (value == null || typeof value !== 'object') continue;
+		const entry = value as Partial<Vst3ScanCacheEntry>;
+		if (
+			typeof entry.path !== 'string' ||
+			typeof entry.size !== 'number' ||
+			typeof entry.mtimeMs !== 'number' ||
+			!Array.isArray(entry.plugins)
+		) {
+			continue;
+		}
+		entries[key] = {
+			path: entry.path,
+			size: entry.size,
+			mtimeMs: entry.mtimeMs,
+			plugins: entry.plugins.filter(
+				(plugin): plugin is DiscoveredPlugin =>
+					plugin != null && typeof plugin === 'object' && typeof plugin.path === 'string',
+			),
+		};
+	}
+	return {version: 1, entries};
+}
+
+export function lookupVst3ScanCache(
+	cache: Vst3ScanCache,
+	modulePath: string,
+	fingerprint: Vst3ModuleFingerprint | null,
+): Vst3ScanCacheEntry | null {
+	if (fingerprint == null) return null;
+	const entry = cache.entries[vst3ScanCacheKey(modulePath)];
+	if (entry == null) return null;
+	// Precise invalidation: size or mtime change means rescan.
+	if (entry.size !== fingerprint.size || entry.mtimeMs !== fingerprint.mtimeMs) return null;
+	return entry;
+}
+
+export function storeVst3ScanCache(
+	cache: Vst3ScanCache,
+	modulePath: string,
+	fingerprint: Vst3ModuleFingerprint,
+	plugins: Vst3ScanCacheEntry['plugins'],
+): Vst3ScanCache {
+	const entries = {...cache.entries};
+	entries[vst3ScanCacheKey(modulePath)] = {
+		path: modulePath,
+		size: fingerprint.size,
+		mtimeMs: fingerprint.mtimeMs,
+		plugins,
+	};
+	// Bound the cache: drop arbitrary oldest-inserted entries.
+	const keys = Object.keys(entries);
+	for (const key of keys.slice(0, Math.max(0, keys.length - MAX_SCAN_CACHE_ENTRIES))) {
+		delete entries[key];
+	}
+	return {version: 1, entries};
+}
+
+/** Load the scan cache from the portable data folder; never throws. */
+export function loadVst3ScanCache(dataBase: string): Vst3ScanCache {
+	try {
+		return parseVst3ScanCache(JSON.parse(fs.readFileSync(path.join(dataBase, VST3_SCAN_CACHE_FILE), 'utf8')));
+	} catch {
+		return emptyVst3ScanCache();
+	}
+}
+
+/** Persist atomically (tmp + rename); failure is non-fatal. */
+export function saveVst3ScanCache(dataBase: string, cache: Vst3ScanCache): void {
+	try {
+		const target = path.join(dataBase, VST3_SCAN_CACHE_FILE);
+		const tmp = `${target}.tmp`;
+		fs.writeFileSync(tmp, JSON.stringify(cache));
+		fs.renameSync(tmp, target);
+	} catch {
+		// A read-only portable folder must not break scanning.
+	}
+}
