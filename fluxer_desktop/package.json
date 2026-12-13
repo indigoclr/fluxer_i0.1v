@@ -28,8 +28,7 @@
 		"discord.js": "^14.16.0",
 		"franc-min": "6.2.0",
 		"hunspell-asm": "4.0.2",
-		"undici": "catalog:",
-		"velopack": "1.2.0"
+		"undici": "catalog:"
 	},
 	"devDependencies": {
 		"@types/node": "24.19.2",
