@@ -243,12 +243,22 @@ export function faderPositionToDb(position: number): number {
 const meterPosition = (db: number) => clamp((db + 60) / 60, 0, 1);
 
 /**
- * Would adding/enabling a send fromId -> toId close a routing cycle?
- * Mirrors the reachability check in fluxer_desktop/src/studio/Mixer.ts
- * (validateRouting), which the renderer cannot import.
+ * Exception: assigning an output to an input is explicitly allowed
+ * (output loopback / app output / bus output are legitimate inputs).
+ * Only an assignment that actually closes a feedback loop is warned
+ * about, with the loop path shown and the effective gain capped;
+ * the assignment is kept, never auto-disabled. Mirrors
+ * fluxer_desktop/src/studio/Mixer.ts, which the renderer cannot import.
  */
-export function routeWouldCycle(routes: ReadonlyArray<MixerRouteLike>, fromId: string, toId: string): boolean {
-	if (fromId === toId) return true;
+export const FEEDBACK_LOOP_GAIN_CAP_DB = -12;
+
+/** Loop path (node ids) if enabling fromId -> toId closes a cycle. */
+export function feedbackLoopPath(
+	routes: ReadonlyArray<MixerRouteLike>,
+	fromId: string,
+	toId: string,
+): Array<string> | null {
+	if (fromId === toId) return [fromId, toId];
 	const edges = new Map<string, Array<string>>();
 	for (const route of routes) {
 		if (!route.enabled || route.muted) continue;
@@ -256,16 +266,33 @@ export function routeWouldCycle(routes: ReadonlyArray<MixerRouteLike>, fromId: s
 		list.push(route.toId);
 		edges.set(route.fromId, list);
 	}
-	const visited = new Set<string>();
-	const stack = [toId];
-	while (stack.length > 0) {
-		const node = stack.pop() as string;
-		if (node === fromId) return true;
-		if (visited.has(node)) continue;
-		visited.add(node);
-		for (const next of edges.get(node) ?? []) stack.push(next);
+	const prev = new Map<string, string>();
+	const queue = [toId];
+	const visited = new Set([toId]);
+	while (queue.length > 0) {
+		const node = queue.shift() as string;
+		for (const next of edges.get(node) ?? []) {
+			if (visited.has(next)) continue;
+			visited.add(next);
+			prev.set(next, node);
+			if (next === fromId) {
+				const back = [fromId];
+				let cursor = fromId;
+				while (cursor !== toId) {
+					cursor = prev.get(cursor) as string;
+					back.unshift(cursor);
+				}
+				return [fromId, ...back];
+			}
+			queue.push(next);
+		}
 	}
-	return false;
+	return null;
+}
+
+/** Would adding/enabling a send fromId -> toId close a routing cycle? */
+export function routeWouldCycle(routes: ReadonlyArray<MixerRouteLike>, fromId: string, toId: string): boolean {
+	return feedbackLoopPath(routes, fromId, toId) != null;
 }
 
 // Alt-clicking any meter (or the header button) clears every meter.
@@ -863,6 +890,10 @@ export interface MixerSendSlot {
 	routeId: string;
 	destName: string;
 	gainDb: number;
+	/** Feedback loop path (display names) when this send loops back. */
+	loopPath?: string;
+	/** Gain actually applied (capped on loop routes). */
+	effectiveGainDb?: number;
 	enabled: boolean;
 	muted: boolean;
 	preFader: boolean;
@@ -875,6 +906,8 @@ export interface MixerSendDestination {
 	name: string;
 	disabled: boolean;
 	reason?: string;
+	/** Feedback loop path (display names); selectable, warned + capped. */
+	loopPath?: string;
 }
 
 export interface ChannelStripProps {
@@ -956,7 +989,8 @@ export function ChannelStrip(props: ChannelStripProps) {
 	const activeSendCount = props.sends.filter(
 		(send) => send.enabled && !send.muted && send.gainDb > -60,
 	).length;
-	const hasCycleDestination = props.sendDestinations.some((dest) => dest.reason === 'cycle');
+	const cycleDestinations = props.sendDestinations.filter((dest) => dest.reason === 'cycle');
+	const loopSends = props.sends.filter((send) => send.loopPath != null);
 
 	// Post-fader metering shows what the output receives (mute cuts it).
 	const displayedLevels = props.levelsDb.map((db) => {
@@ -1208,7 +1242,7 @@ export function ChannelStrip(props: ChannelStripProps) {
 									{props.sendDestinations.map((dest) => (
 										<option key={dest.id} value={dest.id} disabled={dest.disabled} data-flx="voice.mixer.strip.add-send-option">
 											{dest.name}
-											{dest.reason === 'cycle' ? '（循環のため不可）' : dest.reason === 'exists' ? '（設定済み）' : ''}
+											{dest.reason === 'cycle' ? '（フィードバック循環・警告）' : dest.reason === 'exists' ? '（設定済み）' : ''}
 										</option>
 									))}
 								</select>
@@ -1229,9 +1263,17 @@ export function ChannelStrip(props: ChannelStripProps) {
 								</button>
 							</div>
 						)}
-						{hasCycleDestination && (
+						{cycleDestinations.length > 0 && (
 							<p className={styles.cycleWarning} role="note" data-flx="voice.mixer.strip.cycle-warning">
-								警告: 循環になる送り先は無効化されています
+								警告: フィードバック循環になります（
+								{cycleDestinations.map((dest) => dest.loopPath ?? dest.name).join(' / ')}
+								）。割当は保持され、実効ゲインは{FEEDBACK_LOOP_GAIN_CAP_DB}dBに制限されます。止める場合はセンドをミュートしてください。
+							</p>
+						)}
+						{loopSends.length > 0 && (
+							<p className={styles.cycleWarning} role="alert" data-flx="voice.mixer.strip.loop-warning">
+								⚠ フィードバック循環中: {loopSends.map((send) => send.loopPath).join(' / ')}
+								（割当保持・実効ゲイン上限{FEEDBACK_LOOP_GAIN_CAP_DB}dB。センドを開くとワンクリックでミュートできます）
 							</p>
 						)}
 					</div>
@@ -1509,12 +1551,19 @@ export function ChannelStrip(props: ChannelStripProps) {
 							<div className={styles.popoverFader} data-flx="voice.mixer.strip.send-popover-fader">
 								<VerticalFader
 									compact
-									valueDb={openSend.gainDb}
+									valueDb={openSend.effectiveGainDb ?? openSend.gainDb}
 									label={`${openSend.destName} センドレベル`}
-									onChange={(gainDb) => props.onSendChange?.(openSend.routeId, {gainDb})}
+									onChange={(gainDb) =>
+										props.onSendChange?.(openSend.routeId, {
+											gainDb:
+												openSend.loopPath != null
+													? Math.min(gainDb, FEEDBACK_LOOP_GAIN_CAP_DB)
+													: gainDb,
+										})
+									}
 								/>
 								<span className={styles.popoverReadout} data-flx="voice.mixer.strip.send-popover-readout">
-									{formatDb(openSend.gainDb)} dB
+									{formatDb(openSend.effectiveGainDb ?? openSend.gainDb)} dB
 								</span>
 							</div>
 							<div className={styles.popoverControls} data-flx="voice.mixer.strip.send-popover-controls">
@@ -1524,6 +1573,24 @@ export function ChannelStrip(props: ChannelStripProps) {
 										? '（直接入力専用チェーン内のゲートは、その位置で適用）'
 										: '（このストリップに処理チェーンはありません）'}
 								</p>
+								{openSend.loopPath != null && (
+									<div data-flx="voice.mixer.strip.send-loop-warning">
+										<p className={styles.cycleWarning} role="alert">
+											⚠ フィードバック循環: {openSend.loopPath}。割当は保持され、実効ゲインは
+											{FEEDBACK_LOOP_GAIN_CAP_DB}dBに制限されています（保存値 {formatDb(openSend.gainDb)} dB）。
+										</p>
+										{!openSend.muted && (
+											<button
+												type="button"
+												className={styles.miniButton}
+												onClick={() => props.onSendChange?.(openSend.routeId, {muted: true})}
+												data-flx="voice.mixer.strip.send-loop-mute"
+											>
+												ワンクリックでミュート
+											</button>
+										)}
+									</div>
+								)}
 								<div className={styles.popoverRow} data-flx="voice.mixer.strip.send-popover-row">
 									<button
 										type="button"
@@ -1933,28 +2000,49 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 	const sendsFor = (fromId: string): Array<MixerSendSlot> =>
 		profile.routes
 			.filter((route) => route.fromId === fromId)
-			.map((route) => ({
+			.map((route) => {
+				const loop =
+					route.enabled && !route.muted
+						? feedbackLoopPath(
+								profile.routes.filter((candidate) => candidate.id !== route.id),
+								route.fromId,
+								route.toId,
+							)
+						: null;
+				return {
 				routeId: route.id,
 				destName: nameOf(route.toId),
 				gainDb: route.gainDb,
+				loopPath: loop?.map((id) => nameOf(id)).join(' → '),
+				effectiveGainDb: loop != null ? Math.min(route.gainDb, FEEDBACK_LOOP_GAIN_CAP_DB) : route.gainDb,
 				enabled: route.enabled,
 				muted: route.muted === true,
 				preFader: route.preFader === true,
 				followMainPan: route.followMainPan === true,
 				pan: route.pan ?? 0,
-			}));
+				};
+			});
 
 	const destinationsFor = (fromId: string): Array<MixerSendDestination> => {
+		// Outputs are legitimate input candidates, including a bus feeding
+		// itself; a loop-closing destination stays selectable (warned,
+		// gain-capped), it is never disabled for being an output/cycle.
 		const candidates = [
-			...profile.buses.filter((bus) => bus.id !== fromId).map((bus) => ({id: bus.id, name: `${bus.name}バス`})),
+			...profile.buses.map((bus) => ({id: bus.id, name: `${bus.name}バス`})),
 			...DESTINATION_IDS.map((id) => ({id, name: DESTINATION_LABELS[id] as string})),
 		];
 		return candidates.map((candidate) => {
 			if (profile.routes.some((route) => route.fromId === fromId && route.toId === candidate.id)) {
 				return {...candidate, disabled: true, reason: 'exists'};
 			}
-			if (routeWouldCycle(profile.routes, fromId, candidate.id)) {
-				return {...candidate, disabled: true, reason: 'cycle'};
+			const loop = feedbackLoopPath(profile.routes, fromId, candidate.id);
+			if (loop != null) {
+				return {
+					...candidate,
+					disabled: false,
+					reason: 'cycle',
+					loopPath: loop.map((id) => nameOf(id)).join(' → '),
+				};
 			}
 			return {...candidate, disabled: false};
 		});
@@ -1964,7 +2052,8 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 		onAddSend: (toId: string) =>
 			edit((draft) => {
 				if (draft.routes.some((route) => route.fromId === fromId && route.toId === toId)) return;
-				if (routeWouldCycle(draft.routes, fromId, toId)) return;
+				// Loop-closing sends are kept as user intent (warned +
+				// gain-capped), never rejected or auto-disabled.
 				// A newly created send always starts silent (-inf).
 				draft.routes.push({
 					id: `route-${fromId}-${toId}-${Date.now()}`,
