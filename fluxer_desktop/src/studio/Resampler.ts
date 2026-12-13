@@ -30,7 +30,34 @@ function blackman(x: number): number {
 	return 0.42 + 0.5 * Math.cos(Math.PI * x) + 0.08 * Math.cos(2 * Math.PI * x);
 }
 
+/**
+ * Clock-drift correction for one capture ring (mirrors the native
+ * DriftController): observes ring fill against a target and
+ * produces a smoothed resampler ratio correction clamped to
+ * +-2000 ppm. Zero until the ring first reaches the target, so
+ * startup fill is not mistaken for a slow clock.
+ */
+export class DriftController {
+	private primed = false;
+	private correctionPpm = 0;
+
+	public constructor(private readonly targetFrames: number) {}
+
+	public update(fillFrames: number): number {
+		const target = Math.max(1, this.targetFrames);
+		if (!this.primed) {
+			if (fillFrames >= target) this.primed = true;
+			else return 0;
+		}
+		const error = (fillFrames - target) / target;
+		const targetPpm = Math.abs(error) < 0.02 ? 0 : Math.max(-2000, Math.min(2000, error * 5000));
+		this.correctionPpm += (targetPpm - this.correctionPpm) * 0.02;
+		return this.correctionPpm;
+	}
+}
+
 export class StereoResampler {
+	private driftPpm = 0;
 	private inputRate: number;
 	private readonly outputRate: number;
 	private history: Float32Array = new Float32Array(0);
@@ -45,6 +72,11 @@ export class StereoResampler {
 		return this.inputRate;
 	}
 
+	/** Clock-drift correction in ppm (see DriftController); clamped. */
+	public setDriftPpm(ppm: number): void {
+		this.driftPpm = Number.isFinite(ppm) ? Math.max(-2000, Math.min(2000, ppm)) : 0;
+	}
+
 	/** Follow a device rate change without resetting the stream. */
 	public setInputRate(rate: number): void {
 		if (rate > 0 && rate !== this.inputRate) {
@@ -56,14 +88,14 @@ export class StereoResampler {
 
 	/** Process interleaved stereo float32; returns interleaved stereo at outputRate. */
 	public process(input: Float32Array): Float32Array {
-		if (this.inputRate === this.outputRate) {
+		if (this.inputRate === this.outputRate && Math.abs(this.driftPpm) < 1) {
 			return input.slice();
 		}
 		const merged = new Float32Array(this.history.length + input.length);
 		merged.set(this.history);
 		merged.set(input, this.history.length);
 		const inputFrames = merged.length / 2;
-		const ratio = this.inputRate / this.outputRate;
+		const ratio = (this.inputRate / this.outputRate) * (1 + this.driftPpm / 1_000_000);
 		// Anti-alias cutoff when downsampling.
 		const cutoff = Math.min(1, this.outputRate / this.inputRate);
 		const outFrames = Math.max(0, Math.floor((inputFrames - KERNEL_HALF_WIDTH - this.phase) / ratio));
