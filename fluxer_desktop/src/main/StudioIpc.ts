@@ -35,6 +35,9 @@ import {
 	listDiscordGuilds,
 	listDiscordMembers,
 	listDiscordMessages,
+	getDiscordGuildOverview,
+	performDiscordAction,
+	setDiscordReceiving,
 	loginDiscordBot,
 	pushDiscordPcm,
 	sendDiscordMessage,
@@ -84,6 +87,9 @@ export const STUDIO_IPC_CHANNELS = Object.freeze({
 	discordSetSending: 'fluxer-studio:discord-set-sending',
 	discordSendMessage: 'fluxer-studio:discord-send-message',
 	discordMessages: 'fluxer-studio:discord-messages',
+	discordOverview: 'fluxer-studio:discord-overview',
+	discordAction: 'fluxer-studio:discord-action',
+	discordSetReceiving: 'fluxer-studio:discord-set-receiving',
 	updateActivity: 'fluxer-studio:update-activity',
 	powerPlan: 'fluxer-studio:power-plan',
 	clearBlacklist: 'fluxer-studio:clear-blacklist',
@@ -531,11 +537,12 @@ export function registerStudioIpcHandlers(): void {
 		clearStudioSecret(dataBase(), tokenName());
 		return {ok: true};
 	});
-	ipcMain.handle(STUDIO_IPC_CHANNELS.discordInviteUrl, (_event, raw: unknown) => {
+	ipcMain.handle(STUDIO_IPC_CHANNELS.discordInviteUrl, (_event, raw: unknown, preset: unknown) => {
 		if (typeof raw !== 'string' || !isPlausibleApplicationId(raw)) {
 			return {ok: false, error: 'Application ID（17〜20桁の数字）を入力してください。'};
 		}
-		return {ok: true, url: discordInviteUrl(raw)};
+		const chosen = preset === 'moderation' || preset === 'management' ? preset : 'basic';
+		return {ok: true, url: discordInviteUrl(raw, chosen)};
 	});
 	ipcMain.handle(STUDIO_IPC_CHANNELS.classifyEndpoints, (_event, raw: unknown) => {
 		const endpoints = (Array.isArray(raw) ? raw : []).filter(
@@ -609,6 +616,17 @@ export function registerStudioIpcHandlers(): void {
 	);
 	ipcMain.handle(STUDIO_IPC_CHANNELS.discordMessages, async (_event, channelId: unknown, limit: unknown) =>
 		listDiscordMessages(channelId, limit),
+	);
+	ipcMain.handle(STUDIO_IPC_CHANNELS.discordOverview, async (_event, guildId: unknown) =>
+		getDiscordGuildOverview(guildId),
+	);
+	// Destructive actions are confirmed in the UI with the target named;
+	// the adapter re-checks permission + hierarchy before calling Discord.
+	ipcMain.handle(STUDIO_IPC_CHANNELS.discordAction, async (_event, action: unknown, payload: unknown) =>
+		performDiscordAction(action, payload),
+	);
+	ipcMain.handle(STUDIO_IPC_CHANNELS.discordSetReceiving, (_event, enabled: unknown) =>
+		setDiscordReceiving(enabled),
 	);
 	ipcMain.handle(STUDIO_IPC_CHANNELS.updateActivity, (_event, raw: unknown) => {
 		// Per-source ownership (ActivityAggregator): the voice
