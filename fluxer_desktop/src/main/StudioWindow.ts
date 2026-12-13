@@ -60,6 +60,8 @@ ${guideList(DISCORD_SETUP_GUIDE_JA)}
 <label for="channel">ボイスチャンネルID</label>
 <input id="channel" inputmode="numeric">
 <button id="save-discord">Discord設定を保存</button>
+<button id="connect-discord">接続テスト（ボイスチャンネルへ参加）</button>
+<button id="disconnect-discord">切断</button>
 <p id="discord-result"></p>
 
 <script>
@@ -132,6 +134,13 @@ $('save-discord').onclick = async () => {
     ? '保存しました（警告: ' + result.problems.join(' / ') + '）' : '保存しました。';
   $('discord-result').className = 'ok';
 };
+$('connect-discord').onclick = async () => {
+  $('discord-result').textContent = '接続中…';
+  const result = await api.discordConnect();
+  $('discord-result').textContent = result.connected ? '接続しました。Liveバスの音声がDiscordへ送られます。' : result.error;
+  $('discord-result').className = result.connected ? 'ok' : 'err';
+};
+$('disconnect-discord').onclick = async () => { await api.discordDisconnect(); $('discord-result').textContent = '切断しました。'; };
 init();
 </script></body></html>`;
 }

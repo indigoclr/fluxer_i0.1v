@@ -16,6 +16,7 @@
 		"typecheck": "tsc --noEmit"
 	},
 	"dependencies": {
+		"@discordjs/voice": "^0.19.2",
 		"@fluxer/constants": "workspace:*",
 		"@fluxer/desktop_ipc": "workspace:*",
 		"@fluxer/instance_bootstrap": "workspace:*",
@@ -23,6 +24,7 @@
 		"@fluxer/record_utils": "workspace:*",
 		"@fluxer/voice_engine_v2": "workspace:*",
 		"@simplewebauthn/browser": "catalog:",
+		"discord.js": "^14.16.0",
 		"franc-min": "6.2.0",
 		"hunspell-asm": "4.0.2",
 		"undici": "catalog:",

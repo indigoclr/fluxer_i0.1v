@@ -14,6 +14,7 @@ import {
 	type WindowsCaptureEndpoint,
 } from '@electron/studio/WindowsAudio';
 import {clearStudioSecret, getStudioSecret, hasStudioSecret, setStudioSecret} from '@electron/main/StudioSecrets';
+import {connectDiscordBot, disconnectDiscordBot} from '@electron/main/DiscordBotAdapter';
 import {openStudioWindow} from '@electron/main/StudioWindow';
 import {ipcMain} from 'electron';
 
@@ -40,6 +41,8 @@ export const STUDIO_IPC_CHANNELS = Object.freeze({
 	classifyEndpoints: 'fluxer-studio:classify-endpoints',
 	applyProToolsPreset: 'fluxer-studio:apply-protools-preset',
 	openWindow: 'fluxer-studio:open-window',
+	discordConnect: 'fluxer-studio:discord-connect',
+	discordDisconnect: 'fluxer-studio:discord-disconnect',
 });
 
 let registered = false;
@@ -129,6 +132,11 @@ export function registerStudioIpcHandlers(): void {
 		saveStudioProfile(dataBase(), profile);
 		logger.info('Applied Pro Tools Share preset', {inputKind: endpoint.inputKind});
 		return {profile, problems: validateRouting(profile).map((problem) => problem.message)};
+	});
+	ipcMain.handle(STUDIO_IPC_CHANNELS.discordConnect, () => connectDiscordBot());
+	ipcMain.handle(STUDIO_IPC_CHANNELS.discordDisconnect, () => {
+		disconnectDiscordBot();
+		return {ok: true};
 	});
 	ipcMain.handle(STUDIO_IPC_CHANNELS.openWindow, () => {
 		openStudioWindow();

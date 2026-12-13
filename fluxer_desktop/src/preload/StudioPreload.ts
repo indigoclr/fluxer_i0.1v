@@ -13,4 +13,6 @@ contextBridge.exposeInMainWorld('fluxerStudio', {
 	classifyEndpoints: (endpoints: unknown) => ipcRenderer.invoke('fluxer-studio:classify-endpoints', endpoints),
 	applyProToolsPreset: (endpoint: unknown) => ipcRenderer.invoke('fluxer-studio:apply-protools-preset', endpoint),
 	portableStatus: () => ipcRenderer.invoke('fluxer-studio:portable-status'),
+	discordConnect: () => ipcRenderer.invoke('fluxer-studio:discord-connect'),
+	discordDisconnect: () => ipcRenderer.invoke('fluxer-studio:discord-disconnect'),
 });
