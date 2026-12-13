@@ -11,7 +11,6 @@ import {
 	useVisibleInstanceNotice,
 } from '@app/features/app/components/layout/app_layout/nagbars/InstanceNoticeState';
 import {isScheduledMaintenanceNagbarDismissed} from '@app/features/app/components/layout/app_layout/ScheduledMaintenanceDismissal';
-import Config from '@app/features/app/config/Config';
 import DomainMovedNotice from '@app/features/app/domain_migration/DomainMovedNotice';
 import {isClientReconnecting} from '@app/features/app/state/ClientReadiness';
 import Initialization from '@app/features/app/state/Initialization';
@@ -52,16 +51,12 @@ function sortNagbarsByPriority(a: NagbarState, b: NagbarState): number {
 
 function selectVisibleNagbars(nagbars: Array<NagbarState>): Array<NagbarState> {
 	const visibleNagbars = nagbars.filter((nagbar) => nagbar.visible).sort(sortNagbarsByPriority);
-	const pinned = visibleNagbars.filter((nagbar) => nagbar.type === NagbarType.BUILD_ENVIRONMENT);
-	const selectable = visibleNagbars.filter((nagbar) => nagbar.type !== NagbarType.BUILD_ENVIRONMENT);
-	const nonDismissible = selectable.filter((nagbar) => !nagbar.dismissible);
-	const dismissible = selectable.filter((nagbar) => nagbar.dismissible);
+	const nonDismissible = visibleNagbars.filter((nagbar) => !nagbar.dismissible);
+	const dismissible = visibleNagbars.filter((nagbar) => nagbar.dismissible);
 	const selectedNonDismissible = nonDismissible.slice(0, 1);
 	const selectedDismissible = dismissible.slice(0, 1);
-	return [...pinned, ...selectedNonDismissible, ...selectedDismissible].sort(sortNagbarsByPriority);
+	return [...selectedNonDismissible, ...selectedDismissible].sort(sortNagbarsByPriority);
 }
-
-const BUILD_ENVIRONMENT_HIDDEN_RELEASE_CHANNELS = new Set<string>(['stable', 'canary']);
 
 export const useAppLayoutState = (): AppLayoutState => {
 	const [isStandalone, setIsStandalone] = useState(isStandalonePwa());
@@ -208,9 +203,6 @@ export const useNagbarConditions = (): NagbarConditions => {
 	} else {
 		canShowDomainMoved = DomainMovedNotice.shouldShow(Date.now());
 	}
-	const canShowBuildEnvironment =
-		!BUILD_ENVIRONMENT_HIDDEN_RELEASE_CHANNELS.has(Config.RELEASE_CHANNEL) &&
-		!nagbarState.buildEnvironmentDismissedThisSession;
 	let canShowConnection: boolean;
 	if (nagbarState.forceHideConnectionNotice) {
 		canShowConnection = false;
@@ -281,7 +273,6 @@ export const useNagbarConditions = (): NagbarConditions => {
 			shouldShowDesktopNotification && syncedDismissalsLoaded && !nagbarState.desktopNotificationDismissed;
 	}
 	return {
-		canShowBuildEnvironment,
 		canShowConnection,
 		canShowCorruptedInstallation,
 		canShowScheduledMaintenance,
@@ -305,12 +296,6 @@ export const useNagbarConditions = (): NagbarConditions => {
 export const useActiveNagbars = (conditions: NagbarConditions): Array<NagbarState> => {
 	return useMemo(() => {
 		const nagbars: Array<NagbarState> = [
-			{
-				type: NagbarType.BUILD_ENVIRONMENT,
-				priority: -1000,
-				visible: conditions.canShowBuildEnvironment,
-				dismissible: true,
-			},
 			{
 				type: NagbarType.CONNECTION,
 				priority: -100,
