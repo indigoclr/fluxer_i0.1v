@@ -1166,11 +1166,43 @@ pub fn db_to_gain(db: f32) -> f32 {
     10f32.powf(db / 20.0)
 }
 
-/// Constant-power pan gains, matching Mixer.ts panGains intent.
+/// Balance pan law for stereo sources, identical to Mixer.ts panGains:
+/// centre is unity on both sides, turning toward one side attenuates
+/// the other to silence at the extreme, favoured side never boosted
+/// (panning cannot clip, stereo image/level preserved at centre).
+/// This is the one pan law for monitor, send and output paths.
 pub fn pan_gains(pan: f32) -> (f32, f32) {
-    let pan = pan.clamp(-1.0, 1.0);
-    let angle = (pan + 1.0) * std::f32::consts::FRAC_PI_4;
-    (angle.cos(), angle.sin())
+    let pan = if pan.is_finite() { pan.clamp(-1.0, 1.0) } else { 0.0 };
+    (
+        if pan <= 0.0 { 1.0 } else { 1.0 - pan },
+        if pan >= 0.0 { 1.0 } else { 1.0 + pan },
+    )
+}
+
+/// Peak dB of one channel (0=L, 1=R) of interleaved stereo, no alloc.
+/// Meter tap helper: source meters read the raw input tap, bus meters
+/// read the summed bus; neither approximates from the other.
+pub fn peak_db_channel(interleaved: &[f32], channel: usize) -> f32 {
+    let peak = interleaved
+        .iter()
+        .skip(channel)
+        .step_by(2)
+        .fold(0.0f32, |acc, s| acc.max(s.abs()));
+    if peak > 0.0 { 20.0 * peak.log10() } else { -120.0 }
+}
+
+/// True when any sample reaches/exceeds 0 dBFS (clip indication).
+pub fn clipped(interleaved: &[f32]) -> bool {
+    interleaved.iter().any(|s| s.abs() >= 1.0)
+}
+
+/// Final output ceiling: hard clamp to +-1.0 so summed buses never
+/// emit over-0dBFS samples to the encoder. Clip is reported from the
+/// pre-clamp signal; gain staging remains the user's faders/preamps.
+pub fn clamp_output(block: &mut [f32]) {
+    for sample in block.iter_mut() {
+        *sample = sanitize(*sample).clamp(-1.0, 1.0);
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1437,7 +1469,10 @@ mod tests {
         let input = vec![1.0f32, 0.0, 0.0, 1.0];
         let mut out = vec![0.0f32; 4];
         mix_strip(&Strip::default(), false, &input, &mut out);
-        assert!(out[0] > 0.6 && out[1] == 0.0 && out[3] > 0.6);
+        // Balance law: centre is unity on both sides (no -3 dB dip).
+        assert_eq!(out, vec![1.0, 0.0, 0.0, 1.0]);
+        assert_eq!(pan_gains(0.0), (1.0, 1.0));
+        assert_eq!(pan_gains(1.0), (0.0, 1.0));
         let mut out2 = vec![0.0f32; 4];
         mix_strip(&Strip { muted: true, ..Default::default() }, false, &input, &mut out2);
         assert_eq!(out2, vec![0.0; 4]);
