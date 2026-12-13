@@ -512,11 +512,13 @@ export function registerStudioIpcHandlers(): void {
 	});
 	ipcMain.handle(STUDIO_IPC_CHANNELS.updateActivity, (_event, raw: unknown) => {
 		const a = (raw ?? {}) as Partial<ActivityState>;
+		// Partial merge: mixer/settings only report UI visibility and
+		// must not clear call/live flags owned by other surfaces.
 		lastActivity = {
-			inCall: a.inCall === true,
-			liveSharing: a.liveSharing === true,
-			discordSending: a.discordSending === true,
-			studioUiVisible: a.studioUiVisible === true,
+			inCall: typeof a.inCall === 'boolean' ? a.inCall : lastActivity.inCall,
+			liveSharing: typeof a.liveSharing === 'boolean' ? a.liveSharing : lastActivity.liveSharing,
+			discordSending: typeof a.discordSending === 'boolean' ? a.discordSending : lastActivity.discordSending,
+			studioUiVisible: typeof a.studioUiVisible === 'boolean' ? a.studioUiVisible : lastActivity.studioUiVisible,
 		};
 		const plan = powerManager.update(lastActivity, Date.now());
 		studioEngine.setActivity(lastActivity, currentProfile());
