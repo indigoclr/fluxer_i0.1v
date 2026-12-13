@@ -6,7 +6,6 @@ import {SettingsSection} from '@app/features/app/components/dialogs/shared/Setti
 import {SettingsTabContainer, SettingsTabContent} from '@app/features/app/components/dialogs/shared/SettingsTabLayout';
 import {DESKTOP_DOWNLOAD_URL} from '@app/features/app/config/I18nDisplayConstants';
 import RuntimeConfig from '@app/features/app/state/RuntimeConfig';
-import Updater from '@app/features/app/state/Updater';
 import {exportFavorites, pickAndImportFavorites} from '@app/features/favorites/commands/FavoritesTransferCommands';
 import {hasFavoritesShortcut} from '@app/features/favorites/components/FavoriteDisplay';
 import {
@@ -111,10 +110,6 @@ const COPIES_NEED_UPDATE_DESCRIPTOR = msg({
 	message: 'Update the desktop app to keep a copy of every favorite in a folder you choose.',
 	comment:
 		'Note in Favorites settings in an older desktop app that cannot keep copies of favorites yet, under the heading Copies on this computer.',
-});
-const CHECK_FOR_UPDATES_DESCRIPTOR = msg({
-	message: 'Check for updates',
-	comment: 'Button in Favorites settings in an older desktop app that looks for a desktop app update.',
 });
 const EXPORT_AND_IMPORT_TEXT_DESCRIPTOR = msg({
 	message:
@@ -422,17 +417,7 @@ const TransferSection = observer(() => {
 								{i18n._(needsUpdate ? COPIES_NEED_UPDATE_DESCRIPTOR : COPIES_DESKTOP_ONLY_DESCRIPTOR)}
 							</span>
 						</span>
-						{needsUpdate ? (
-							<Button
-								variant="secondary"
-								small
-								submitting={Updater.isChecking}
-								onClick={() => void Updater.checkForUpdates(true, true)}
-								data-flx="favorites.settings.transfer.update-button"
-							>
-								{i18n._(CHECK_FOR_UPDATES_DESCRIPTOR)}
-							</Button>
-						) : (
+						{needsUpdate ? null : (
 							<Button
 								variant="secondary"
 								small
