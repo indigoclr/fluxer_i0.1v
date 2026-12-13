@@ -1,0 +1,26 @@
+name: bootstrap source tree
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  bootstrap:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: patch-repo
+      - name: Clone upstream at pinned base and apply studio patch series
+        run: |
+          git clone --filter=blob:none https://github.com/fluxerapp/fluxer.git source
+          cd source
+          git checkout -b portable-phase1 3f98a80d66706abfe752dc363235b414f1681c63
+          git config user.name "Muse"
+          git config user.email "muse@localhost"
+          git am ../patch-repo/fluxer-studio-portable.patch
+          git log --oneline -10
+      - name: Push full tree back to this repository
+        run: |
+          cd source
+          git remote add target "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git"
+          git push --force target portable-phase1
