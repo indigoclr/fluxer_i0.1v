@@ -18,7 +18,7 @@ patch series on top of a pinned upstream commit.
 4. **Spec moves with code.** Every behaviour change updates
    `docs/SPEC.md` (including its change log) in the same commit.
 5. **Tests pin the invariants.** `PortableData.test.ts` and
-   `Studio.test.ts` encode the rules in SPEC §1. A rebase that breaks
+   `Studio.test.ts` encode the rules in SPEC §2. A rebase that breaks
    them is wrong even if it compiles.
 
 ## Updating to a new upstream
@@ -31,7 +31,7 @@ git rebase origin/main portable-phase1   # resolve per commit
 
 Then, in order:
 
-1. Check the files this fork touches upstream-side (SPEC §2 table).
+1. Check the files this fork touches upstream-side (SPEC §3 module table).
    If upstream renamed/moved them, re-apply the hook at the new
    location instead of resurrecting the old file.
 2. Re-run the unit tests and typecheck; fix adapter-layer breakage
@@ -51,18 +51,22 @@ Then, in order:
   `DeepLinks.ts`, `LinuxDesktopEntry.ts` — portable hooks.
 - `fluxer_desktop/src/main/index.ts` — one `studio-ipc` phase line.
 - `fluxer_app` settings/routing registries — Phase 7 removals.
-- Voice settings UI — noise-suppression options removed; upstream
-  audio changes land here often. Keep `none`/`gate` only.
+- Voice settings UI — noise-suppression/AEC/AGC options removed; upstream
+  audio changes land here often. Keep built-in processing to the four
+  inserts (EQ/comp/limiter/gate) plus always-on preamps (SPEC §2.5).
 
 ## Version-sensitive dependencies
 
 Re-verify against official docs before each release; do not trust
-snapshots: Electron, electron-builder, Velopack (update replaces the
-app directory — portable data must stay outside it), VST3 SDK
-(3.8+ MIT; older SDKs keep old terms), ASIO licence path, Discord
-DAVE enforcement and `@discordjs/voice` version, LiveKit stereo/Opus
-behaviour. Licence inventory is per shipped artifact, including
-native modules and models (AGPL outbound).
+snapshots: Electron, electron-builder, VST3 SDK (3.8+ MIT; older SDKs
+keep old terms), ASIO licence path, Discord change log (DAVE
+enforcement, permission splits such as `PIN_MESSAGES`, channel
+obfuscation, privileged intents) and `discord.js` / `@discordjs/voice`
+versions, LiveKit stereo/Opus behaviour. Official auto-update and
+Velopack are removed from this fork; updates are manual ZIP replacement
+keeping `data/`, so never reintroduce an updater that replaces the app
+folder. Licence inventory is per shipped artifact, including native
+modules and models (AGPL outbound).
 
 ## Studio engine (native)
 
@@ -72,14 +76,14 @@ native modules and models (AGPL outbound).
   (arm64: `aarch64-pc-windows-msvc`). electron-builder copies
   `dist-bin/studio-engine.exe` to `resources/studio-engine/` only when
   present — CI must build it or the portable ZIP ships without audio.
-- Re-verify VST3 IID constants against vendored SDK 3.8 headers before
-  first real-plugin acceptance; they are marked TODO in vst3_windows.rs.
+- VST3 IID constants were verified against SDK headers (`590c408`,
+  `b9bddd7`); re-verify on SDK bumps and at first real-plugin acceptance.
 
 ## Release checklist
 
 - [ ] Tests + typecheck green on the rebased branch
 - [ ] SPEC.md base commit and change log updated
-- [ ] Portable ZIPs per OS/arch with SHA-256 from final bytes
+- [ ] Portable ZIPs per shipped OS/arch (currently Windows x64/arm64 only) with SHA-256 from final bytes
 - [ ] Signing/notarization status stated honestly (unsigned is a
       release decision, not a silent default)
 - [ ] Clean-environment smoke per artifact (see SPEC §6 limits)
