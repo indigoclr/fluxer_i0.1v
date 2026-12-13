@@ -1085,6 +1085,23 @@ describe('activity ownership (bug hunt 2026-12-14)', () => {
 		agg.update({source: 'mixer', studioUiVisible: false});
 		expect(agg.state.inCall).toBe(true);
 	});
+
+	it('audio-share slot owns its liveSharing flag independently', async () => {
+		const {ActivityAggregator} = await import('@electron/studio/Activity');
+		const agg = new ActivityAggregator();
+		agg.update({source: 'share', liveSharing: true});
+		expect(agg.state.liveSharing).toBe(true);
+		expect(agg.activeSources()).toContain('audio-share');
+		// Manual test toggle off must not kill the audio share, and
+		// disabling the share must not kill a manual live test.
+		agg.update({source: 'test', liveSharing: false});
+		expect(agg.state.liveSharing).toBe(true);
+		agg.update({source: 'test', liveSharing: true});
+		agg.update({source: 'share', liveSharing: false});
+		expect(agg.state.liveSharing).toBe(true);
+		agg.update({source: 'test', liveSharing: false});
+		expect(agg.state.liveSharing).toBe(false);
+	});
 });
 
 describe('bug hunt regressions 2026-12-14 (desktop core)', () => {
