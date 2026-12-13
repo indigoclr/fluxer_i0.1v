@@ -748,6 +748,11 @@ const api: ElectronAPI = {
 		ipcRenderer.on('open-settings', handler);
 		return () => ipcRenderer.removeListener('open-settings', handler);
 	},
+	onOpenStudioSettings: (callback: () => void): (() => void) => {
+		const handler = (): void => callback();
+		ipcRenderer.on('open-studio-settings', handler);
+		return () => ipcRenderer.removeListener('open-studio-settings', handler);
+	},
 	setTrayRuntimeState: (state: Partial<TrayRuntimeStatePayload>): void => {
 		ipcRenderer.send('tray-runtime-state-update', state);
 	},
@@ -1034,4 +1039,29 @@ contextBridge.exposeInMainWorld('fluxerStudioPcm', {
 		ipcRenderer.on('fluxer-studio:bridge-state-changed', listener as never);
 		return () => ipcRenderer.removeListener('fluxer-studio:bridge-state-changed', listener as never);
 	},
+});
+
+// Studio settings API for the in-app settings tab (unified settings;
+// the separate studio window was retired 2026-12-14).
+contextBridge.exposeInMainWorld('fluxerStudio', {
+	getProfile: () => ipcRenderer.invoke('fluxer-studio:get-profile'),
+	saveProfile: (profile: unknown) => ipcRenderer.invoke('fluxer-studio:save-profile', profile),
+	discordStatus: () => ipcRenderer.invoke('fluxer-studio:discord-status'),
+	setDiscordToken: (token: string) => ipcRenderer.invoke('fluxer-studio:discord-set-token', token),
+	clearDiscordToken: () => ipcRenderer.invoke('fluxer-studio:discord-clear-token'),
+	discordInviteUrl: (applicationId: string) =>
+		ipcRenderer.invoke('fluxer-studio:discord-invite-url', applicationId),
+	classifyEndpoints: (endpoints: unknown) => ipcRenderer.invoke('fluxer-studio:classify-endpoints', endpoints),
+	applyDawSharePreset: (endpoint: unknown) => ipcRenderer.invoke('fluxer-studio:apply-daw-preset', endpoint),
+	applyInputs: (endpoints: unknown) => ipcRenderer.invoke('fluxer-studio:apply-inputs', endpoints),
+	selfTest: () => ipcRenderer.invoke('fluxer-studio:self-test'),
+	portableStatus: () => ipcRenderer.invoke('fluxer-studio:portable-status'),
+	discordConnect: () => ipcRenderer.invoke('fluxer-studio:discord-connect'),
+	discordDisconnect: () => ipcRenderer.invoke('fluxer-studio:discord-disconnect'),
+	scanVst3: (folders: unknown) => ipcRenderer.invoke('fluxer-studio:scan-vst3', folders),
+	updateActivity: (activity: unknown) => ipcRenderer.invoke('fluxer-studio:update-activity', activity),
+	powerPlan: () => ipcRenderer.invoke('fluxer-studio:power-plan'),
+	clearBlacklist: () => ipcRenderer.invoke('fluxer-studio:clear-blacklist'),
+	engineStatus: () => ipcRenderer.invoke('fluxer-studio:engine-status'),
+	openEditor: (slotId: string) => ipcRenderer.invoke('fluxer-studio:open-editor', slotId),
 });
