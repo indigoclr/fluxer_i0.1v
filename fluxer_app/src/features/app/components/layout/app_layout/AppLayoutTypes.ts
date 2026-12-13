@@ -3,7 +3,6 @@
 import type {ValueOf} from '@fluxer/constants/src/ValueOf';
 
 export const NagbarType = {
-	BUILD_ENVIRONMENT: 'build-environment',
 	CONNECTION: 'connection',
 	CORRUPTED_INSTALLATION: 'corrupted-installation',
 	SCHEDULED_MAINTENANCE: 'scheduled-maintenance',
@@ -38,7 +37,6 @@ export interface AppLayoutState {
 }
 
 export interface NagbarConditions {
-	canShowBuildEnvironment: boolean;
 	canShowConnection: boolean;
 	canShowCorruptedInstallation: boolean;
 	canShowScheduledMaintenance: boolean;
