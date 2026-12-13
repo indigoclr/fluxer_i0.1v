@@ -302,6 +302,9 @@ export class StudioEngine {
 	private lastSeqByBus = new Map<number, number>();
 	/** Slots the engine confirmed loaded (via a latency event, not failed). */
 	private confirmedLoadedSlotIds = new Set<string>();
+	private confirmedSlotSignatures = new Map<string, string>();
+	private lastConfigureJson: string | null = null;
+	private lastActivityJson: string | null = null;
 
 	public constructor(callbacks: StudioEngineCallbacks = {}) {
 		this.callbacks = callbacks;
@@ -348,11 +351,14 @@ export class StudioEngine {
 		this.profile = profile;
 		const active = activity.inCall || activity.liveSharing || activity.discordSending || activity.studioUiVisible; // monitor mode
 		if (active) {
+			const wasDesired = this.desiredRunning;
 			this.desiredRunning = true;
 			this.clearShutdownTimer();
 			if (this.child == null) {
-				this.restartCount = 0;
-				this.spawnEngine();
+				// Budget resets only on idle->active; repeated reports
+				// during a crash loop must not defeat backoff/limit.
+				if (!wasDesired) this.restartCount = 0;
+				if (this.restartTimer == null && this.restartCount < MAX_RESTARTS) this.spawnEngine();
 			} else {
 				this.sendConfigure();
 				this.sendActivity();
@@ -377,9 +383,21 @@ export class StudioEngine {
 		this.confirmedLoadedSlotIds = new Set(
 			[...this.confirmedLoadedSlotIds].filter((slotId) => enabledIds.has(slotId)),
 		);
+		// A slot whose identity changed (path/classId/enabled) must be
+		// re-confirmed; a stale confirmation would skip blacklisting
+		// when the newly enabled plugin crashes on load.
+		for (const slot of profile.voiceFx.vst3Slots) {
+			const signature = `${slot.path}|${slot.classId ?? ''}|${slot.enabled}|${slot.bypassed}`;
+			if (this.confirmedSlotSignatures.get(slot.id) !== signature) {
+				this.confirmedLoadedSlotIds.delete(slot.id);
+				this.confirmedSlotSignatures.set(slot.id, signature);
+			}
+		}
 		if (this.child != null) {
 			this.sendConfigure();
-		} else if (this.desiredRunning) {
+		} else if (this.desiredRunning && this.restartTimer == null) {
+			// During restart backoff a save must not respawn immediately
+			// (crash-loop); the pending restart picks up this profile.
 			this.spawnEngine();
 		}
 	}
@@ -397,6 +415,9 @@ export class StudioEngine {
 			return {ok: false, error: '内蔵プラグインには外部エディタがありません。アプリ内で編集してください。'};
 		}
 		if (this.child == null) {
+			if (this.restartTimer != null) {
+				return {ok: false, error: 'エンジン再起動待ちのため、少し待ってから開いてください。'};
+			}
 			if (!this.spawnEngine()) {
 				return {ok: false, error: this.lastError ?? ENGINE_NOT_FOUND_ERROR};
 			}
@@ -454,14 +475,24 @@ export class StudioEngine {
 
 	private sendConfigure(): void {
 		if (this.profile != null) {
-				// ownProcessId: engine excludes Fluxer's own process tree
-				// from process-loopback capture (echo prevention).
-				this.send({type: 'configure', profile: {...this.profile, ownProcessId: process.pid}});
-			}
+			// ownProcessId: engine excludes Fluxer's own process tree
+			// from process-loopback capture (echo prevention).
+			const command = {type: 'configure', profile: {...this.profile, ownProcessId: process.pid}};
+			const json = JSON.stringify(command);
+			// Identical configure would restart captures/reload plugins
+			// in the engine for nothing; skip it.
+			if (json === this.lastConfigureJson) return;
+			this.lastConfigureJson = json;
+			this.send(command);
+		}
 	}
 
 	private sendActivity(): void {
-		this.send({type: 'activity', ...this.activity});
+		const command = {type: 'activity', ...this.activity};
+		const json = JSON.stringify(command);
+		if (json === this.lastActivityJson) return;
+		this.lastActivityJson = json;
+		this.send(command);
 	}
 
 	private spawnEngine(): boolean {
@@ -488,6 +519,8 @@ export class StudioEngine {
 		this.pcmBuffer = Buffer.alloc(0);
 		this.lastSeqByBus.clear();
 		this.confirmedLoadedSlotIds.clear();
+		this.lastConfigureJson = null;
+		this.lastActivityJson = null;
 		child.stdout.on('data', (chunk: Buffer) => this.handlePcmChunk(chunk));
 		child.stderr.on('data', (chunk: Buffer) => this.handleStderrChunk(chunk));
 		child.stdin.on('error', () => undefined); // EPIPE on engine death is expected
@@ -496,6 +529,9 @@ export class StudioEngine {
 			logger.warn('Studio engine process error', {message: error.message});
 		});
 		child.on('exit', (code, signal) => this.handleExit(child, code, signal));
+		// Spawn failure (ENOENT/EACCES/wrong arch) emits 'error'+'close'
+		// but no 'exit'; without this the dead child blocks respawn.
+		child.on('close', (code, signal) => this.handleExit(child, code, signal));
 		logger.info('Studio engine spawned', {binaryPath, pid: child.pid});
 		// stdin is an ordered pipe: configure/activity land before any
 		// later command even if the engine is still starting up.
@@ -528,12 +564,23 @@ export class StudioEngine {
 		this.child = null;
 		this.ready = false;
 		this.levels = null;
+		this.latency = null;
+		this.silenceWarning = null;
+		this.lastConfigureJson = null;
+		this.lastActivityJson = null;
 		if (this.stableTimer != null) clearTimeout(this.stableTimer);
 		this.stableTimer = null;
 		if (this.killTimer != null) clearTimeout(this.killTimer);
 		this.killTimer = null;
 		if (this.intentionalStop || !this.desiredRunning) {
 			logger.info('Studio engine stopped', {code, signal});
+			if (this.desiredRunning) {
+				// Re-activated while the old process was shutting down:
+				// setActivity saw a live child and only reconfigured it,
+				// so without this the engine would stay stopped in-call.
+				this.intentionalStop = false;
+				this.spawnEngine();
+			}
 			return;
 		}
 		// Unexpected exit while wanted. Slots that were enabled but never
@@ -636,7 +683,10 @@ export class StudioEngine {
 					slots: event.slots,
 				};
 				for (const slot of event.slots) {
-					if (!slot.failed) this.confirmedLoadedSlotIds.add(slot.slotId);
+					if (slot.failed) continue;
+					const profileSlot = this.profile?.voiceFx.vst3Slots.find((c) => c.id === slot.slotId);
+					if (profileSlot == null || !profileSlot.enabled || profileSlot.bypassed) continue;
+					this.confirmedLoadedSlotIds.add(slot.slotId);
 				}
 				break;
 			case 'plugin-crashed':
@@ -704,9 +754,10 @@ export class StudioEngine {
 				samples[i] = this.pcmBuffer.readFloatLE(PCM_HEADER_BYTES + i * 4);
 			}
 			this.pcmBuffer = this.pcmBuffer.subarray(PCM_HEADER_BYTES + sampleBytes);
+			if ((bus === PCM_BUS_VOICE && channels !== 1) || (bus === PCM_BUS_LIVE && channels !== 2)) continue;
 			const lastSeq = this.lastSeqByBus.get(bus);
 			if (lastSeq != null && seq > lastSeq + 1) this.droppedPcmFrames += seq - lastSeq - 1;
-			this.lastSeqByBus.set(bus, seq);
+			if (lastSeq == null || seq > lastSeq) this.lastSeqByBus.set(bus, seq);
 			try {
 				if (bus === PCM_BUS_LIVE) this.callbacks.onLivePcm?.(samples);
 				else if (bus === PCM_BUS_VOICE) this.callbacks.onVoicePcm?.(samples);
