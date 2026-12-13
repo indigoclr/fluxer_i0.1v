@@ -14,7 +14,7 @@ Linux on x64 and arm64 is supported. We build the macOS and Windows apps ourselv
 
 Package the stable version our own Linux packages ship. It's `shell.latest_version` in [the stable feed](https://pkgs.fluxer.com/desktop/stable/linux/x64/modules.json), and you can read it with `curl -fsS https://pkgs.fluxer.com/desktop/stable/linux/x64/modules.json | jq -r .shell.latest_version`. Build that version from the tag `fluxer-desktop-stable@<version>`, which points at its source commit.
 
-Don't take the newest `fluxer-desktop-stable@` tag instead. We also tag releases that only update the web app inside our own installs, and builds we hold back, and neither of them is a version we shipped as a desktop app. Please package stable, because canary comes out several times a day.
+Don't take the newest `fluxer-desktop-stable@` tag instead. We also tag releases that only update the web app inside our own installs, and builds we hold back, and neither of them is a version we shipped as a desktop app. This portable build is stable-only; the canary/development channels were removed (2026-12-14).
 
 This page and the build steps on it apply from the first stable release whose tag contains this file. Older tags need our patched Electron and don't have the `package:dir` script.
 
@@ -92,7 +92,7 @@ pnpm install --offline --frozen-lockfile --filter 'fluxer_desktop...' --filter '
 pnpm --filter fluxer_desktop package:dir -c.electronDist=/path/to/electron -c.electronVersion=44.10.0
 ```
 
-The result is in `fluxer_desktop/dist-electron/linux-unpacked/`, or `linux-arm64-unpacked/` on arm64. The executable is `fluxer` for stable, `fluxer-canary` for canary.
+The result is in `fluxer_desktop/dist-electron/linux-unpacked/`, or `linux-arm64-unpacked/` on arm64. The executable is `fluxer`.
 
 `package:dir` runs `node scripts/build.mjs` and then `electron-builder --dir`. The build script runs these steps in order.
 
@@ -105,7 +105,7 @@ The result is in `fluxer_desktop/dist-electron/linux-unpacked/`, or `linux-arm64
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `BUILD_CHANNEL` | `stable` | `stable`, `canary` or `development`. It picks the app name, app ID, icons, data directory and the instance the app opens. The build passes the same value to the web app. |
+| `BUILD_CHANNEL` | `stable` | Stable only; any other value fails the build. The build passes the same value to the web app. |
 | `BUILD_VERSION` | empty | The release version. Without it the app reports a development version. |
 | `NODE_ENV` | `development` | Set it to `production` for minified bundles and release native builds. |
 | `FLUXER_OFFLINE` | off | `1` turns off the built-in updater, its "Check for updates" menu items and the app's own `.desktop` file, gives the app its own data directory (see [Desktop integration](#desktop-integration)) and turns the WebAssembly size budgets into warnings. Distribution builds should set it. |
@@ -190,9 +190,8 @@ A build with `FLUXER_OFFLINE=1` doesn't check for updates and doesn't write its 
 | Channel | Desktop entry | Icons |
 | --- | --- | --- |
 | stable | `app.fluxer.FluxerDesktop.desktop` | `fluxer_desktop/build_resources/icons-stable/<size>x<size>.png`, for example `128x128.png` |
-| canary | `app.fluxer.FluxerDesktopCanary.desktop` | `fluxer_desktop/build_resources/icons-canary/<size>x<size>.png` |
 
-The entry needs `MimeType=x-scheme-handler/fluxer;` so `fluxer://` links open the app, and the app registers itself as the handler only when that entry exists. The icons come in 16, 24, 32, 48, 64, 128, 256, 512 and 1024 px, which you can install into the hicolor theme without resizing. The icon name the app uses is `fluxer` for stable and `fluxer-canary` for canary.
+The entry needs `MimeType=x-scheme-handler/fluxer;` so `fluxer://` links open the app, and the app registers itself as the handler only when that entry exists. The icons come in 16, 24, 32, 48, 64, 128, 256, 512 and 1024 px, which you can install into the hicolor theme without resizing. The icon name the app uses is `fluxer`.
 
 `fluxer_desktop/packaging/linux/app.fluxer.Fluxer.desktop` and the matching metainfo files are for our Flatpak, which uses a different app ID. Use them as a template if you like, but install the entry under the desktop entry ID above.
 
@@ -200,7 +199,7 @@ When you repack one of our AppImage or tar.gz releases, which aren't offline bui
 
 A build that isn't an offline build still updates the web app inside the user's data directory, but it never offers a new desktop version when it runs in a Flatpak or a Snap, or when the user can't write to the directory of the executable, as with a package installed under `/usr` or `/opt`. A manual update check then says that updates come from the package manager. If your package installs somewhere the user can write, set `FLUXER_DISABLE_UPDATE_CHECK=1` at runtime, for example in your wrapper script, or pass `--fluxer-disable-update-check`.
 
-An offline build keeps its data in its own directory, `~/.config/fluxer-distro` for stable and `~/.config/fluxercanary-distro` for canary. Our own packages use `~/.config/fluxer` and update the web app inside it, so a distribution build that lags behind would otherwise open data written by a newer version. Users who switch from our packages to yours sign in again.
+An offline build keeps its data in its own directory, `~/.config/fluxer-distro`. Our own packages use `~/.config/fluxer` and update the web app inside it, so a distribution build that lags behind would otherwise open data written by a newer version. Users who switch from our packages to yours sign in again.
 
 If a user also runs our AppImage or tar.gz, that copy writes `~/.local/share/applications/app.fluxer.FluxerDesktop.desktop`, which hides your system entry with the same ID, and `fluxer://` links then open our copy.
 
