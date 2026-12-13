@@ -13,6 +13,15 @@ export const ModuleUpdaterBlockReason = Object.freeze({
 
 export type ModuleUpdaterBlockReason = (typeof ModuleUpdaterBlockReason)[keyof typeof ModuleUpdaterBlockReason];
 
+export const ModuleUnreachableLaunchDecision = Object.freeze({
+	LAUNCH: 'launch',
+	BLOCK: 'block',
+} as const);
+
+export type ModuleUnreachableLaunchDecision =
+	| {readonly kind: typeof ModuleUnreachableLaunchDecision.LAUNCH}
+	| {readonly kind: typeof ModuleUnreachableLaunchDecision.BLOCK; readonly reason: ModuleUpdaterBlockReason};
+
 const ServedRendererSource = Object.freeze({
 	BUNDLED: 'bundled',
 	MODULE: 'module',
