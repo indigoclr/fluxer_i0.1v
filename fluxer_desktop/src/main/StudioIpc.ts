@@ -15,7 +15,8 @@ import {
 } from '@electron/studio/WindowsAudio';
 import {clearStudioSecret, getStudioSecret, hasStudioSecret, setStudioSecret} from '@electron/main/StudioSecrets';
 import {connectDiscordBot, disconnectDiscordBot, pushDiscordPcm} from '@electron/main/DiscordBotAdapter';
-import {StudioEngine} from '@electron/main/StudioEngine';
+import {locateStudioEngineBinary, StudioEngine} from '@electron/main/StudioEngine';
+import {execFile} from 'node:child_process';
 import {openStudioWindow} from '@electron/main/StudioWindow';
 import {IDLE_ACTIVITY, PowerManager, type ActivityState} from '@electron/studio/Activity';
 import {dbToGain} from '@electron/studio/Mixer';
@@ -52,6 +53,7 @@ export const STUDIO_IPC_CHANNELS = Object.freeze({
 	clearBlacklist: 'fluxer-studio:clear-blacklist',
 	engineStatus: 'fluxer-studio:engine-status',
 	openEditor: 'fluxer-studio:open-editor',
+	bridgeState: 'fluxer-studio:bridge-state',
 });
 
 let registered = false;
@@ -97,6 +99,26 @@ function queuePcmForRenderer(bus: 0 | 1, channels: number, samples: Float32Array
 			});
 		}
 	}, 20);
+}
+
+function bridgeState(): unknown {
+	const settings = cachedProfile?.settings;
+	return {
+		activity: {inCall: lastActivity.inCall, liveSharing: lastActivity.liveSharing},
+		settings: {
+			publishSeparateTracks: settings?.publishSeparateTracks ?? true,
+			musicPreset: settings?.musicPreset ?? true,
+			audioBitrateKbps: settings?.audioBitrateKbps ?? null,
+		},
+	};
+}
+
+function broadcastBridgeState(): void {
+	for (const win of BrowserWindow.getAllWindows()) {
+		if (!win.isDestroyed() && win.getTitle() !== 'Fluxer Studio 設定') {
+			win.webContents.send('fluxer-studio:bridge-state-changed', bridgeState());
+		}
+	}
 }
 
 const studioEngine = new StudioEngine({
@@ -196,6 +218,7 @@ export function registerStudioIpcHandlers(): void {
 		saveStudioProfile(dataBase(), profile);
 		cachedProfile = profile;
 		studioEngine.configure(profile);
+		broadcastBridgeState();
 		if (problems.length > 0) {
 			logger.warn('Saved studio profile with routing problems for the UI to surface', {problems});
 		}
@@ -204,14 +227,60 @@ export function registerStudioIpcHandlers(): void {
 	ipcMain.handle(STUDIO_IPC_CHANNELS.validateRouting, (_event, raw: unknown) =>
 		validateRouting(migrateStudioProfile(raw)),
 	);
-	ipcMain.handle(STUDIO_IPC_CHANNELS.scanVst3, (_event, extraFolders: unknown) => {
+	ipcMain.handle(STUDIO_IPC_CHANNELS.bridgeState, () => {
+		if (cachedProfile == null) {
+			try {
+				currentProfile();
+			} catch {
+				// Profile unavailable yet; defaults apply.
+			}
+		}
+		return bridgeState();
+	});
+	ipcMain.handle(STUDIO_IPC_CHANNELS.scanVst3, async (_event, extraFolders: unknown) => {
 		const folders = [
 			...standardVst3Folders(),
 			...(Array.isArray(extraFolders)
 				? extraFolders.filter((folder): folder is string => typeof folder === 'string')
 				: []),
 		];
-		return scanVst3Folders(folders);
+		const found = scanVst3Folders(folders);
+		const binary = locateStudioEngineBinary();
+		if (binary == null) return found; // folder-scan fallback
+		// Throwaway-process scan per plugin: a crashing plugin cannot
+		// take down the app; crash/timeout marks a blacklist candidate.
+		const scanned = await Promise.all(
+			found.map(
+				(plugin) =>
+					new Promise<typeof plugin & {scanError?: string; blacklistCandidate?: boolean}>((resolve) => {
+						execFile(binary, ['scan', plugin.path], {timeout: 15000, windowsHide: true}, (error, stdout) => {
+							try {
+								const parsed = JSON.parse(stdout) as {
+									classes?: Array<{cid?: string; classId?: string; name?: string}>;
+									error?: string;
+								};
+								const first = parsed.classes?.[0];
+								if (error == null && first != null) {
+									resolve({
+										...plugin,
+										name: first.name ?? plugin.name,
+										classId: first.cid ?? first.classId ?? plugin.classId,
+									});
+									return;
+								}
+								resolve({
+									...plugin,
+									scanError: parsed.error ?? (error != null ? error.message : 'scan failed'),
+									blacklistCandidate: error != null,
+								});
+							} catch {
+								resolve({...plugin, scanError: 'scan output unreadable', blacklistCandidate: error != null});
+							}
+						});
+					}),
+			),
+		);
+		return scanned;
 	});
 	ipcMain.handle(STUDIO_IPC_CHANNELS.dawShareOptions, () => dawShareOptionsForPlatform(process.platform));
 	ipcMain.handle(STUDIO_IPC_CHANNELS.portableStatus, () => {
@@ -297,6 +366,7 @@ export function registerStudioIpcHandlers(): void {
 		};
 		const plan = powerManager.update(lastActivity, Date.now());
 		studioEngine.setActivity(lastActivity, currentProfile());
+		broadcastBridgeState();
 		return plan;
 	});
 	ipcMain.handle(STUDIO_IPC_CHANNELS.powerPlan, () => powerManager.update(lastActivity, Date.now()));
