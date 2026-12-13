@@ -296,6 +296,45 @@ interface SaveResult {
 	problems: Array<string>;
 }
 
+interface DiscordActionResult<T> {
+	ok: boolean;
+	error?: string;
+	data?: T;
+}
+interface DiscordBotStateInfo {
+	loggedIn: boolean;
+	botTag: string | null;
+	voiceGuildId: string | null;
+	voiceChannelId: string | null;
+	sending: boolean;
+	error: string | null;
+}
+interface DiscordGuildInfo {
+	id: string;
+	name: string;
+	memberCount: number | null;
+}
+interface DiscordChannelInfo {
+	id: string;
+	name: string;
+	kind: 'text' | 'voice' | 'other';
+}
+interface DiscordMemberInfo {
+	id: string;
+	displayName: string;
+	bot: boolean;
+	voiceChannelId: string | null;
+	voiceChannelName: string | null;
+	selfMute: boolean;
+	selfDeaf: boolean;
+}
+interface DiscordMessageInfo {
+	id: string;
+	author: string;
+	content: string;
+	createdAt: string;
+}
+
 interface FluxerStudioApi {
 	getProfile(): Promise<{profile: StudioProfile} | StudioProfile>;
 	saveProfile(profile: StudioProfile): Promise<SaveResult>;
@@ -309,6 +348,16 @@ interface FluxerStudioApi {
 	portableStatus(): Promise<{portable: boolean}>;
 	discordConnect(): Promise<{connected: boolean; error?: string}>;
 	discordDisconnect(): Promise<unknown>;
+	discordLogin(): Promise<DiscordActionResult<DiscordBotStateInfo>>;
+	discordState(): Promise<DiscordBotStateInfo>;
+	discordGuilds(): Promise<DiscordActionResult<Array<DiscordGuildInfo>>>;
+	discordChannels(guildId: string): Promise<DiscordActionResult<Array<DiscordChannelInfo>>>;
+	discordMembers(guildId: string): Promise<DiscordActionResult<Array<DiscordMemberInfo>>>;
+	discordJoinVoice(guildId: string, channelId: string): Promise<DiscordActionResult<DiscordBotStateInfo>>;
+	discordLeaveVoice(): Promise<DiscordActionResult<DiscordBotStateInfo>>;
+	discordSetSending(enabled: boolean): Promise<DiscordActionResult<DiscordBotStateInfo>>;
+	discordSendMessage(channelId: string, content: string): Promise<DiscordActionResult<{messageId: string}>>;
+	discordMessages(channelId: string, limit: number): Promise<DiscordActionResult<Array<DiscordMessageInfo>>>;
 	scanVst3(folders: Array<string>): Promise<Array<FoundPlugin>>;
 	updateActivity(activity: unknown): Promise<PowerPlan>;
 	powerPlan(): Promise<PowerPlan>;
@@ -342,9 +391,9 @@ const DISCORD_SETUP_GUIDE_JA: ReadonlyArray<string> = [
 	'Discord Developer Portal で New Application を作成します。',
 	'Bot タブで Add Bot し、Reset Token でトークンを発行してコピーします。',
 	'この画面にトークンを貼り付けます（暗号化してポータブルフォルダ内に保存され、平文では残りません）。',
-	'Application ID を入力すると招待URLが生成されます。ブラウザで開いて、対象サーバーへBotを招待します（権限はチャンネル表示・接続・発言のみ）。',
+	'Application ID を入力すると招待URLが生成されます。ブラウザで開いて、対象サーバーへBotを招待します（権限はチャンネル表示・メッセージ送信／履歴表示・接続・発言のみ。管理者権限は不要です）。',
 	'Discordの設定で開発者モードをONにし、サーバーとボイスチャンネルを右クリックしてIDをコピーし、ここに入力します。',
-	'接続テストでBotがボイスチャンネルへ入れることを確認してから、送信を有効にします。',
+	'「Botにログイン」すると招待済みサーバー／チャンネル／メンバーが一覧表示され、参加・音声送信・メッセージ送信をこの画面から操作できます。Botはアカウントのフレンド一覧やDMは見られません（見えるのは招待されたサーバーとそのメンバーだけです）。',
 ];
 
 const STUDIO_SEEN_KEY = 'fluxer-studio-tab-seen';
@@ -1156,6 +1205,17 @@ export default function StudioTab(): React.ReactElement {
 	const [channelId, setChannelId] = useState('');
 	const [inviteUrl, setInviteUrl] = useState('');
 	const [discordConn, setDiscordConn] = useState('未接続／未確認');
+	// Discord Bot actions (guild/channel/member lists are read-only;
+	// join/send/message run only on explicit clicks with confirmation)
+	const [discordBot, setDiscordBot] = useState<DiscordBotStateInfo | null>(null);
+	const [discordGuilds, setDiscordGuilds] = useState<Array<DiscordGuildInfo>>([]);
+	const [discordChannels, setDiscordChannels] = useState<Array<DiscordChannelInfo>>([]);
+	const [discordMembers, setDiscordMembers] = useState<Array<DiscordMemberInfo>>([]);
+	const [discordSelGuild, setDiscordSelGuild] = useState('');
+	const [discordSelVoice, setDiscordSelVoice] = useState('');
+	const [discordSelText, setDiscordSelText] = useState('');
+	const [discordDraft, setDiscordDraft] = useState('');
+	const [discordHistory, setDiscordHistory] = useState<Array<DiscordMessageInfo>>([]);
 	const [dirty, setDirty] = useState(false);
 	const [savedText, setSavedText] = useState('');
 	const [peaks, setPeaks] = useState<{voice: number; left: number; right: number} | null>(null);
@@ -2160,6 +2220,11 @@ export default function StudioTab(): React.ReactElement {
 						<Btn
 							onClick={() => {
 								void api.discordDisconnect().then(() => {
+									setDiscordBot(null);
+									setDiscordGuilds([]);
+									setDiscordChannels([]);
+									setDiscordMembers([]);
+									setDiscordHistory([]);
 									setDiscordConn('未接続（切断済み）');
 									setMsg('discord', '切断しました。');
 								});
@@ -2169,6 +2234,256 @@ export default function StudioTab(): React.ReactElement {
 						</Btn>
 					</div>
 					{msg('discord')}
+					<Note>
+						Bot操作: ログインすると招待済みサーバー／チャンネル／メンバーを一覧でき、ボイス参加・Mix音声送信・テキスト送信をこの画面から操作できます。
+						Botはアカウントのフレンド一覧やDMは見られません。見えるのは招待されたサーバーとそのメンバーだけです。
+						参加とメッセージ送信は確認ダイアログの後にだけ実行されます。
+					</Note>
+					<div className={styles.row}>
+						<Btn
+							onClick={() => {
+								void (async () => {
+									const login = await api.discordLogin();
+									if (!login.ok) {
+										setMsg('discord', login.error ?? 'ログインに失敗しました。', false);
+										return;
+									}
+									setDiscordBot(login.data ?? null);
+									setDiscordConn(`ログイン済み（${login.data?.botTag ?? 'Bot'}）`);
+									const guilds = await api.discordGuilds();
+									if (guilds.ok) {
+										setDiscordGuilds(guilds.data ?? []);
+										setMsg(
+											'discord',
+											(guilds.data ?? []).length > 0
+												? 'サーバー一覧を取得しました。サーバーを選んでください。'
+												: '招待済みサーバーがありません。招待URLからBotを追加してください。',
+										);
+									} else {
+										setMsg('discord', guilds.error ?? 'サーバー一覧の取得に失敗しました。', false);
+									}
+								})();
+							}}
+						>
+							Botにログインしてサーバー一覧
+						</Btn>
+						<Btn
+							onClick={() => {
+								void api.discordState().then((state) => {
+									setDiscordBot(state);
+									setMsg(
+										'discord',
+										state.loggedIn
+											? `ログイン中: ${state.botTag ?? 'Bot'}／ボイス: ${state.voiceChannelId ?? '未参加'}／送信: ${state.sending ? '中' : '停止'}`
+											: '未ログインです。',
+									);
+								});
+							}}
+						>
+							状態を更新
+						</Btn>
+					</div>
+					{discordGuilds.length > 0 && (
+						<>
+							<label className={styles.label}>
+								サーバー（Bot招待済み）
+								<select
+									className={styles.select}
+									value={discordSelGuild}
+									onChange={(e) => {
+										const nextGuild = e.target.value;
+										setDiscordSelGuild(nextGuild);
+										setDiscordSelVoice('');
+										setDiscordSelText('');
+										setDiscordHistory([]);
+										if (!nextGuild) return;
+										void (async () => {
+											const [channels, members] = await Promise.all([
+												api.discordChannels(nextGuild),
+												api.discordMembers(nextGuild),
+											]);
+											if (channels.ok) setDiscordChannels(channels.data ?? []);
+											else setMsg('discord', channels.error ?? 'チャンネル取得に失敗しました。', false);
+											if (members.ok) setDiscordMembers(members.data ?? []);
+										})();
+									}}
+								>
+									<option value="">選択してください</option>
+									{discordGuilds.map((guild) => (
+										<option key={guild.id} value={guild.id}>
+											{guild.name}
+											{guild.memberCount != null ? `（メンバー約${guild.memberCount}人）` : ''}
+										</option>
+									))}
+								</select>
+							</label>
+							{discordMembers.length > 0 && (
+								<Note>
+									メンバー（ボイス参加中を先に表示。特権インテント未使用のため全員分ではない場合があります）:{' '}
+									{discordMembers
+										.slice(0, 30)
+										.map(
+											(member) =>
+												`${member.displayName}${member.bot ? ' [Bot]' : ''}${
+													member.voiceChannelName ? ` @${member.voiceChannelName}` : ''
+												}${member.selfMute ? '（ミュート）' : ''}${member.selfDeaf ? '（スピーカーミュート）' : ''}`,
+										)
+										.join('、')}
+								</Note>
+							)}
+							<label className={styles.label}>
+								ボイスチャンネル
+								<select
+									className={styles.select}
+									value={discordSelVoice}
+									onChange={(e) => setDiscordSelVoice(e.target.value)}
+								>
+									<option value="">選択してください</option>
+									{discordChannels
+										.filter((channel) => channel.kind === 'voice')
+										.map((channel) => (
+											<option key={channel.id} value={channel.id}>
+												{channel.name}
+											</option>
+										))}
+								</select>
+							</label>
+							<div className={styles.row}>
+								<Btn
+									onClick={() => {
+										if (!discordSelGuild || !discordSelVoice) {
+											setMsg('discord', 'サーバーとボイスチャンネルを選択してください。', false);
+											return;
+										}
+										const name =
+											discordChannels.find((channel) => channel.id === discordSelVoice)?.name ?? discordSelVoice;
+										if (!window.confirm(`Botをボイスチャンネル「${name}」に参加させますか？`)) return;
+										void api.discordJoinVoice(discordSelGuild, discordSelVoice).then((result) => {
+											if (result.ok) {
+												setDiscordBot(result.data ?? null);
+												setDiscordConn('ボイス参加中（送信は停止中）');
+												setMsg('discord', '参加しました。音声を送るには「Mix音声の送信を開始」を押してください。');
+											} else {
+												setMsg('discord', result.error ?? '参加に失敗しました。', false);
+											}
+										});
+									}}
+								>
+									ボイスチャンネルに参加
+								</Btn>
+								<Btn
+									onClick={() => {
+										void api.discordLeaveVoice().then((result) => {
+											setDiscordBot(result.data ?? null);
+											setDiscordConn('ログイン済み（ボイス未参加）');
+											setMsg('discord', 'ボイスチャンネルから退出しました。');
+										});
+									}}
+								>
+									退出
+								</Btn>
+								<Btn
+									onClick={() => {
+										const nextSending = !(discordBot?.sending ?? false);
+										if (
+											nextSending &&
+											!window.confirm('Mix（Liveバス）音声のDiscordへの送信を開始しますか？')
+										) {
+											return;
+										}
+										void api.discordSetSending(nextSending).then((result) => {
+											if (result.ok) {
+												setDiscordBot(result.data ?? null);
+												setMsg('discord', nextSending ? 'Mix音声を送信中です。' : '送信を停止しました。');
+											} else {
+												setMsg('discord', result.error ?? '送信切替に失敗しました。', false);
+											}
+										});
+									}}
+								>
+									{discordBot?.sending ? 'Mix音声の送信を停止' : 'Mix音声の送信を開始'}
+								</Btn>
+							</div>
+							<label className={styles.label}>
+								テキストチャンネル
+								<select
+									className={styles.select}
+									value={discordSelText}
+									onChange={(e) => setDiscordSelText(e.target.value)}
+								>
+									<option value="">選択してください</option>
+									{discordChannels
+										.filter((channel) => channel.kind === 'text')
+										.map((channel) => (
+											<option key={channel.id} value={channel.id}>
+												#{channel.name}
+											</option>
+										))}
+								</select>
+							</label>
+							<label className={styles.label}>
+								Botとして送信するメッセージ
+								<input
+									className={styles.input}
+									value={discordDraft}
+									maxLength={2000}
+									placeholder="メッセージを入力"
+									onChange={(e) => setDiscordDraft(e.target.value)}
+								/>
+							</label>
+							<div className={styles.row}>
+								<Btn
+									onClick={() => {
+										if (!discordSelText || !discordDraft.trim()) {
+											setMsg('discord', 'テキストチャンネルとメッセージを入力してください。', false);
+											return;
+										}
+										const name =
+											discordChannels.find((channel) => channel.id === discordSelText)?.name ?? discordSelText;
+										if (!window.confirm(`#${name} にBotとして送信しますか？\n\n${discordDraft}`)) return;
+										void api.discordSendMessage(discordSelText, discordDraft).then((result) => {
+											if (result.ok) {
+												setDiscordDraft('');
+												setMsg('discord', 'メッセージを送信しました。');
+											} else {
+												setMsg('discord', result.error ?? '送信に失敗しました。', false);
+											}
+										});
+									}}
+								>
+									メッセージを送信
+								</Btn>
+								<Btn
+									onClick={() => {
+										if (!discordSelText) {
+											setMsg('discord', 'テキストチャンネルを選択してください。', false);
+											return;
+										}
+										void api.discordMessages(discordSelText, 20).then((result) => {
+											if (result.ok) {
+												setDiscordHistory(result.data ?? []);
+												setMsg(
+													'discord',
+													'直近メッセージを取得しました（本文が空の場合はMessageContent特権インテント未許可のためです）。',
+												);
+											} else {
+												setMsg('discord', result.error ?? '履歴取得に失敗しました。', false);
+											}
+										});
+									}}
+								>
+									直近メッセージを表示
+								</Btn>
+							</div>
+							{discordHistory.length > 0 && (
+								<Note>
+									{discordHistory
+										.map((message) => `${message.author}: ${message.content || '（本文なし）'}`)
+										.join(' ／ ')}
+								</Note>
+							)}
+						</>
+					)}
 				</Section>
 				<Section id="studio-test" title="セルフテスト" defaultOpen>
 					<Note>テスト環境が無くても、この画面だけで主要機能を確認できます。</Note>
