@@ -10,7 +10,11 @@
 //!   bus 1 = live stereo, 48 kHz f32 LE)
 //! - `studio-engine scan <path>`: throwaway VST3 scan, JSON to stdout.
 //!
-//! Power: idle activity stops all capture and unloads every plugin.
+//! Power: idle activity stops all capture, unloads every VST3 plugin
+//! and drops every built-in insert processor (EQ/compressor/limiter/
+//! gate are direct DSP nodes in the same chain, not VST3 modules:
+//! no scan, helper, classId or blacklist; load instantly, 0 latency).
+//! There is no fixed strip/bus gate; gating is a gate insert.
 //! Electron additionally stops this process after the grace period, so
 //! idle CPU/memory is zero. Stability first: any plugin/source failure
 //! degrades to dry/silence for that path only, never a crash loop.
@@ -26,7 +30,10 @@ mod vst3_windows;
 
 use capture::{spawn_capture, CaptureHandle, CaptureKind, EventSink, Ring};
 use config::{Activity, EngineConfig};
-use dsp::{apply_preamp, encode_pcm_frame, mix_strip, peak_db, DelayLine, Gate, SilenceDetector, BLOCK_FRAMES};
+use dsp::{
+    apply_preamp, encode_pcm_frame, mix_strip, peak_db, BuiltinKind, BuiltinProcessor, DelayLine,
+    SilenceDetector, BLOCK_FRAMES,
+};
 use std::io::{BufRead, Read, Write};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -41,8 +48,25 @@ struct Shared {
 struct ChainSlot {
     slot_id: String,
     bypassed: bool,
+    /// Loaded VST3 instance (None for built-in slots).
     plugin: Option<LoadedPlugin>,
+    /// Built-in kind for built-in slots, None for VST3 slots. Kept
+    /// even when idle/bypassed so levels can report the slot.
+    builtin: Option<BuiltinKind>,
+    /// Live built-in processor; Some only while active and not
+    /// bypassed (dropped on idle/bypass, like VST3 unload).
+    builtin_processor: Option<BuiltinProcessor>,
     failed: bool,
+}
+
+impl ChainSlot {
+    /// Chain latency contribution: built-ins are exactly 0 samples.
+    fn latency_samples(&self) -> u32 {
+        match &self.builtin_processor {
+            Some(processor) => processor.latency_samples(),
+            None => self.plugin.as_ref().map(|p| p.latency_samples).unwrap_or(0),
+        }
+    }
 }
 
 fn main() {
@@ -191,10 +215,6 @@ fn audio_loop(
 ) {
     let mic_ring = Arc::new(Ring::new(48_000));
     let mut captures = Captures { mic: None, daw: Vec::new(), generation: u64::MAX };
-    // One gate state per strip path (gate is post-fader, last stage).
-    let mut voice_gate = Gate::new();
-    let mut live_gate = Gate::new();
-    let mut live_bus_gate = Gate::new();
     let mut chain: Vec<ChainSlot> = Vec::new();
     let mut chain_version = u64::MAX;
     let mut silence = SilenceDetector::new(-70.0, 3000);
@@ -238,18 +258,21 @@ fn audio_loop(
         }
         if version != chain_version {
             chain_version = version;
-            chain = rebuild_chain(&config, activity.in_call, &events);
-            let total_latency: u32 = chain
-                .iter()
-                .filter_map(|slot| slot.plugin.as_ref().map(|p| p.latency_samples))
-                .sum();
+            chain = rebuild_chain(
+                &config,
+                activity.in_call,
+                &events,
+                std::mem::take(&mut chain),
+            );
+            // Built-in slots contribute exactly 0 samples.
+            let total_latency: u32 = chain.iter().map(|slot| slot.latency_samples()).sum();
             events(serde_json::json!({
                 "type": "latency",
                 "totalSamples": total_latency,
                 "totalMs": total_latency as f64 * 1000.0 / 48_000.0,
                 "slots": chain.iter().map(|slot| serde_json::json!({
                     "slotId": slot.slot_id,
-                    "latencySamples": slot.plugin.as_ref().map(|p| p.latency_samples).unwrap_or(0),
+                    "latencySamples": slot.latency_samples(),
                     "failed": slot.failed,
                 })).collect::<Vec<_>>(),
             }));
@@ -266,6 +289,25 @@ fn audio_loop(
         // Editor requests (floating windows owned by this process).
         let requests: Vec<String> = editor_requests.lock().unwrap().drain(..).collect();
         for slot_id in requests {
+            // Built-ins have no floating editor; their parameters are
+            // edited in the settings UI. Report that, never crash.
+            if let Some(slot_config) = config.slots.iter().find(|slot| slot.id == slot_id) {
+                if slot_config.builtin_kind.is_some() {
+                    let name = if slot_config.name.is_empty() {
+                        slot_id.as_str()
+                    } else {
+                        slot_config.name.as_str()
+                    };
+                    events(serde_json::json!({
+                        "type": "error",
+                        "slotId": slot_id,
+                        "message": format!(
+                            "内蔵プラグイン「{name}」の編集は設定UI（スタジオタブ）で行ってください (builtin editor is in the settings UI)"
+                        ),
+                    }));
+                    continue;
+                }
+            }
             match chain.iter_mut().find(|slot| slot.slot_id == slot_id) {
                 Some(slot) => {
                     // Editor opened while idle: load on demand so the
@@ -332,11 +374,12 @@ fn audio_loop(
 
         let mut frame_bytes: Vec<u8> = Vec::with_capacity(8192);
 
-        // Voice path: mic -> input preamp -> VST3 inserts -> pre sends
-        // (ungated, not modelled in-engine) -> mute/fader (mix_strip) ->
-        // gate -> post sends (gated, before output preamp) -> strip
-        // output preamp -> master output preamp -> mono output.
-        // Threshold is post-fader, before the output preamp.
+        // Voice path: mic -> input preamp -> insert chain
+        // (built-in EQ/compressor/limiter/gate and VST3 mixed in
+        // slot order) -> mute/fader (mix_strip) -> strip output
+        // preamp -> master output preamp -> mono output. Send tap
+        // points are defined in the project docs, not modelled
+        // in-engine; no fixed gate sits on this path.
         let mut voice_level_db = -120.0f32;
         if activity.in_call {
             let mut block = vec![0.0f32; BLOCK_FRAMES * 2];
@@ -344,6 +387,11 @@ fn audio_loop(
             apply_preamp(&mut block, config.voice_strip.preamp_percent);
             for slot in chain.iter_mut() {
                 if slot.bypassed {
+                    continue;
+                }
+                if let Some(processor) = slot.builtin_processor.as_mut() {
+                    // Built-ins cannot fail; no crash/blacklist path.
+                    processor.process(&mut block);
                     continue;
                 }
                 if let Some(plugin) = slot.plugin.as_mut() {
@@ -361,9 +409,6 @@ fn audio_loop(
             let mut mixed = vec![0.0f32; BLOCK_FRAMES * 2];
             let any_solo = config.voice_strip.solo || config.live_strip.solo;
             mix_strip(&config.voice_strip, any_solo, &block, &mut mixed);
-            let mut voice_gate_params = config.gate.clone();
-            voice_gate_params.enabled = config.gate.enabled && config.voice_strip.gate_enabled;
-            voice_gate.process(&voice_gate_params, &mut mixed);
             apply_preamp(&mut mixed, config.voice_strip.output_preamp_percent);
             apply_preamp(&mut mixed, config.master_output_preamp_percent);
             voice_level_db = peak_db(&mixed);
@@ -375,9 +420,10 @@ fn audio_loop(
         }
 
         // Live path: DAW/app capture -> input preamp -> mute/fader
-        // (mix_strip) -> strip gate -> strip output preamp -> live bus
-        // input preamp -> bus fader -> bus gate -> bus output preamp ->
-        // master output preamp -> delay -> stereo.
+        // (mix_strip) -> strip output preamp -> live bus input
+        // preamp -> bus mute/fader -> bus output preamp -> master
+        // output preamp -> delay -> stereo. No fixed gate on the
+        // strip or bus.
         // (Silence detection above observes the raw input, before the preamp.)
         let mut live_left_db = -120.0f32;
         let mut live_right_db = -120.0f32;
@@ -412,9 +458,6 @@ fn audio_loop(
             let mut mixed = vec![0.0f32; BLOCK_FRAMES * 2];
             let any_solo = config.voice_strip.solo || config.live_strip.solo;
             mix_strip(&config.live_strip, any_solo, &block, &mut mixed);
-            let mut live_gate_params = config.gate.clone();
-            live_gate_params.enabled = config.gate.enabled && config.live_strip.gate_enabled;
-            live_gate.process(&live_gate_params, &mut mixed);
             apply_preamp(&mut mixed, config.live_strip.output_preamp_percent);
             apply_preamp(&mut mixed, config.live_bus_preamp_percent);
             if config.live_bus_muted {
@@ -425,9 +468,6 @@ fn audio_loop(
                     *sample = dsp::sanitize(*sample * gain);
                 }
             }
-            let mut live_bus_gate_params = config.gate.clone();
-            live_bus_gate_params.enabled = config.gate.enabled && config.live_bus_gate_enabled;
-            live_bus_gate.process(&live_bus_gate_params, &mut mixed);
             apply_preamp(&mut mixed, config.live_bus_output_preamp_percent);
             apply_preamp(&mut mixed, config.master_output_preamp_percent);
             live_delay.process(&mut mixed);
@@ -456,6 +496,21 @@ fn audio_loop(
                 "voiceDb": voice_level_db,
                 "liveLeftDb": live_left_db,
                 "liveRightDb": live_right_db,
+                // Gain reduction, upward lift and clip for
+                // built-in slots only (0 / false while idle or
+                // bypassed; upwardGainDb is 0 except limiter).
+                "builtinGr": chain.iter()
+                    .filter(|slot| slot.builtin.is_some())
+                    .map(|slot| serde_json::json!({
+                        "slotId": slot.slot_id,
+                        "grDb": slot.builtin_processor.as_ref()
+                            .map(|p| p.gain_reduction_db()).unwrap_or(0.0),
+                        "upwardGainDb": slot.builtin_processor.as_ref()
+                            .map(|p| p.upward_gain_db()).unwrap_or(0.0),
+                        "clip": slot.builtin_processor.as_ref()
+                            .map(|p| p.clip()).unwrap_or(false),
+                    }))
+                    .collect::<Vec<_>>(),
             }));
         }
     }
@@ -532,16 +587,36 @@ fn daw_capture_kinds(config: &EngineConfig, events: &EventSink) -> Vec<CaptureKi
     }
     kinds
 }
-fn rebuild_chain(config: &EngineConfig, active: bool, events: &EventSink) -> Vec<ChainSlot> {
+/// Rebuild the insert chain (VST3 + built-in, same slots, max 16).
+/// `old` is the previous chain. Reorder preserves built-in state:
+/// a still-active built-in slot reuses its processor matched by
+/// slot id (not position), with parameter changes smoothed.
+/// VST3 slots are not preserved across a rebuild: they unload and
+/// reload (state restored from the slot's saved state by the
+/// loader), which is why built-in tweaks/reorders are seamless
+/// and VST3 ones may click. Everything else in `old` is dropped
+/// here. Total chain latency is recalculated and reported by the
+/// caller after every rebuild (built-ins contribute 0).
+fn rebuild_chain(
+    config: &EngineConfig,
+    active: bool,
+    events: &EventSink,
+    mut old: Vec<ChainSlot>,
+) -> Vec<ChainSlot> {
     if !active {
-        // Idle: every plugin bypassed + unloaded (memory returned).
+        // Idle: every slot bypassed, VST3 unloaded and built-in
+        // processors dropped (memory returned, zero idle cost).
+        drop(old);
         return config
             .slots
             .iter()
+            .take(16)
             .map(|slot| ChainSlot {
                 slot_id: slot.id.clone(),
                 bypassed: true,
                 plugin: None,
+                builtin: slot.builtin_kind,
+                builtin_processor: None,
                 failed: false,
             })
             .collect();
@@ -551,33 +626,59 @@ fn rebuild_chain(config: &EngineConfig, active: bool, events: &EventSink) -> Vec
         .iter()
         .take(16)
         .map(|slot| {
-            if !slot.enabled || slot.bypassed || config.slot_blacklisted(slot) {
+            let base = ChainSlot {
+                slot_id: slot.id.clone(),
+                bypassed: true,
+                plugin: None,
+                builtin: slot.builtin_kind,
+                builtin_processor: None,
+                failed: false,
+            };
+            if !slot.enabled || slot.bypassed {
+                return base;
+            }
+            if let (Some(kind), Some(params)) = (slot.builtin_kind, &slot.builtin_params) {
+                // Built-in direct DSP node: instant load, no scan,
+                // helper, classId or blacklist, never fails. Reuse
+                // the previous processor matched by slot id when
+                // the kind matches, so reordering and tweaks keep
+                // state and smooth instead of resetting.
+                let reused = old
+                    .iter()
+                    .position(|candidate| {
+                        candidate.slot_id == slot.id
+                            && candidate
+                                .builtin_processor
+                                .as_ref()
+                                .is_some_and(|processor| processor.kind() == kind)
+                    })
+                    .and_then(|index| old.swap_remove(index).builtin_processor);
+                let mut processor = match reused {
+                    Some(mut processor) => {
+                        processor.set_params(params);
+                        processor
+                    }
+                    None => BuiltinProcessor::new(*params),
+                };
+                processor.set_bypassed(false);
                 return ChainSlot {
-                    slot_id: slot.id.clone(),
-                    bypassed: true,
-                    plugin: None,
-                    failed: false,
+                    bypassed: false,
+                    builtin_processor: Some(processor),
+                    ..base
                 };
             }
+            if config.slot_blacklisted(slot) {
+                return base;
+            }
             match vst3::load_plugin(slot) {
-                Ok(plugin) => ChainSlot {
-                    slot_id: slot.id.clone(),
-                    bypassed: false,
-                    plugin: Some(plugin),
-                    failed: false,
-                },
+                Ok(plugin) => ChainSlot { bypassed: false, plugin: Some(plugin), ..base },
                 Err(error) => {
                     events(serde_json::json!({
                         "type": "load-failed",
                         "slotId": slot.id,
                         "reason": error,
                     }));
-                    ChainSlot {
-                        slot_id: slot.id.clone(),
-                        bypassed: true,
-                        plugin: None,
-                        failed: true,
-                    }
+                    ChainSlot { failed: true, ..base }
                 }
             }
         })
