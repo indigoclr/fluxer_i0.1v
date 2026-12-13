@@ -35,6 +35,9 @@ ol{padding-left:20px}
 </style></head><body>
 <h1>Fluxer Studio 設定</h1>
 <p class="note" id="portable"></p>
+<p class="note" id="engine-status">音声エンジン: 状態を確認中…</p>
+<p id="engine-silence" class="err" style="display:none;border:1px solid #b00020;padding:8px"></p>
+<p class="note" id="engine-latency"></p>
 
 <h2>Pro Tools Share（仮想ミキサー入力）</h2>
 ${guideList(PRO_TOOLS_SETUP_GUIDE_JA)}
@@ -242,6 +245,7 @@ function renderChain() {
   $('vst3-chain').innerHTML = slots.length ? slots.map((slot, i) =>
     '<div style="border:1px solid #ddd;padding:8px;margin:6px 0">' + (i + 1) + '. <strong>' + slot.name + '</strong> ' +
     '<span class="note">' + slot.path + '</span><br>' +
+    '<button data-act="editor" data-i="' + i + '" data-slot="' + String(slot.id).replace(/"/g, '') + '">エディタを開く</button>' +
     '<button data-act="bypass" data-i="' + i + '">' + (slot.bypassed ? 'バイパス解除' : 'バイパス') + '</button>' +
     '<button data-act="up" data-i="' + i + '">↑</button>' +
     '<button data-act="down" data-i="' + i + '">↓</button>' +
@@ -251,8 +255,15 @@ function renderChain() {
   $('blacklist').textContent = profile.vst3Blacklist && profile.vst3Blacklist.length
     ? 'ブラックリスト: ' + profile.vst3Blacklist.join(', ') : 'ブラックリスト: なし';
   $('vst3-chain').querySelectorAll('button').forEach(btn => {
-    btn.onclick = () => {
+    btn.onclick = async () => {
       const i = Number(btn.dataset.i);
+      if (btn.dataset.act === 'editor') {
+        $('vst3-result').textContent = 'エディタを開いています…（エンジン未起動の場合は起動します）';
+        const result = await api.openEditor(btn.dataset.slot);
+        $('vst3-result').textContent = result.ok ? 'エディタを開きました。' : result.error;
+        $('vst3-result').className = result.ok ? 'ok' : 'err';
+        return;
+      }
       const slots = profile.voiceFx.vst3Slots;
       if (btn.dataset.act === 'bypass') slots[i].bypassed = !slots[i].bypassed;
       if (btn.dataset.act === 'remove') slots.splice(i, 1);
@@ -407,8 +418,42 @@ $('save-settings').onclick = async () => {
   $('settings-result').textContent = '保存しました。';
   $('settings-result').className = 'ok';
 };
+async function refreshEngine() {
+  try {
+    const s = await api.engineStatus();
+    $('engine-status').textContent = !s.binaryPath
+      ? '音声エンジン: ' + (s.lastError || 'バイナリが見つかりません')
+      : s.running
+        ? '音声エンジン: ' + (s.ready ? '動作中' : '起動中…') +
+          (s.version ? ' v' + s.version : '') + (s.platform ? ' (' + s.platform + ')' : '') +
+          (s.restartCount ? ' / 再起動 ' + s.restartCount + ' 回' : '') +
+          (s.levels ? ' / レベル 声 ' + s.levels.voiceDb.toFixed(1) + 'dB Live L ' +
+            s.levels.liveLeftDb.toFixed(1) + 'dB R ' + s.levels.liveRightDb.toFixed(1) + 'dB' : '')
+        : '音声エンジン: 停止中（通話・共有・Discord送信で自動起動、通話外はCPU/メモリを占有しません）';
+    $('engine-status').className = s.binaryPath && (!s.lastError || s.ready) ? 'note' : 'err';
+    const silence = $('engine-silence');
+    if (s.silenceWarning && s.silenceWarning.silent) {
+      silence.textContent = '⚠ 無音警告: ' + (s.silenceWarning.message ||
+        'DAW Share入力が無音です。ASIO出力のDAWはWASAPIループバックで取得できません。IFのループバック入力ペアを選んでください。');
+      silence.style.display = 'block';
+    } else {
+      silence.style.display = 'none';
+    }
+    $('engine-latency').textContent = s.latency
+      ? 'VST3合計レイテンシ: ' + s.latency.totalMs.toFixed(2) + 'ms（' + s.latency.totalSamples + ' samples）' +
+        (s.latency.slots.some(slot => slot.failed)
+          ? ' / 読み込み失敗スロット: ' + s.latency.slots.filter(slot => slot.failed).length + ' 件（バイパス中）' : '')
+      : '';
+    if (s.latency) {
+      $('vst3-latency').textContent = '合計レイテンシ: ' + s.latency.totalMs.toFixed(2) + 'ms（' +
+        s.latency.totalSamples + ' samples @48kHz）。Mix/画面共有とのズレ補正に使われます。';
+    }
+  } catch {
+    $('engine-status').textContent = '音声エンジン: 状態を取得できませんでした。';
+  }
+}
 const origInit = init;
-init = async () => { await origInit(); renderMixer(); renderChain(); renderScenes(); renderSettings(); await renderPower(); };
+init = async () => { await origInit(); renderMixer(); renderChain(); renderScenes(); renderSettings(); await renderPower(); await refreshEngine(); setInterval(refreshEngine, 1000); };
 init();
 </script></body></html>`;
 }
