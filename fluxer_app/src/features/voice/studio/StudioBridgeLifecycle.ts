@@ -35,6 +35,26 @@ interface StudioActivityGlobal {
 	updateActivity?: (activity: unknown) => Promise<unknown>;
 }
 
+function studioGlobal(): StudioPcmGlobal | null {
+	try {
+		return (window as unknown as {fluxerStudioPcm?: StudioPcmGlobal}).fluxerStudioPcm ?? null;
+	} catch {
+		return null;
+	}
+}
+
+/**
+ * The bridge should run while in a call / live sharing, or while the
+ * audio-share slot targets Fluxer (its Mix track is published by this
+ * bridge even without screen share).
+ */
+function bridgeWanted(state: StudioBridgeState | null): boolean {
+	if (state == null) return false;
+	if (state.activity.inCall || state.activity.liveSharing) return true;
+	const share = state.settings.audioShare;
+	return share?.enabled === true && share.destination !== 'discord';
+}
+
 /** Report call activity to main; contained so it can never break a call. */
 function reportCallActivity(inCall: boolean): void {
 	try {
@@ -68,7 +88,7 @@ function bridgeKey(state: StudioBridgeState): string {
 async function reconcileNow(): Promise<void> {
 	const state = latestState;
 	const gen = generation;
-	const want = participant != null && state != null && (state.activity.inCall || state.activity.liveSharing);
+	const want = participant != null && bridgeWanted(state);
 	if (!want || state == null || participant == null) {
 		if (handle != null) {
 			const current = handle;
@@ -95,8 +115,7 @@ async function reconcileNow(): Promise<void> {
 		const stillWanted =
 			gen === generation &&
 			participant === target &&
-			latestState != null &&
-			(latestState.activity.inCall || latestState.activity.liveSharing) &&
+			bridgeWanted(latestState) &&
 			bridgeKey(latestState) === key;
 		if (!stillWanted) {
 			await started.stop().catch(() => undefined);
@@ -123,12 +142,24 @@ function reconcile(state: StudioBridgeState | null): Promise<void> {
 export function notifyStudioRoomConnected(localParticipant: LocalParticipant): void {
 	participant = localParticipant;
 	generation++;
+	const gen = generation;
 	reportCallActivity(true);
 	const globalPcm = studioGlobal();
 	if (globalPcm?.getState == null) return;
 	unsubscribeState?.();
-	unsubscribeState = globalPcm.onState?.((state) => void reconcile(state)) ?? null;
-	void globalPcm.getState().then(reconcile).catch(() => undefined);
+	unsubscribeState =
+		globalPcm.onState?.((state) => {
+			// Ignore state pushes for a superseded room (hot-swap /
+			// reconnect): only the latest participant drives the bridge.
+			if (gen === generation && participant === localParticipant) void reconcile(state);
+		}) ?? null;
+	void globalPcm
+		.getState()
+		.then((state) => {
+			if (gen === generation && participant === localParticipant) return reconcile(state);
+			return undefined;
+		})
+		.catch(() => undefined);
 }
 
 export function notifyStudioRoomDisconnected(): void {
