@@ -95,8 +95,14 @@ ${guideList(PRO_TOOLS_SETUP_GUIDE_JA)}
 <label>DAW入力チャンネルペア開始番号 <input type="number" id="set-dawpair" min="0" max="62" step="2"></label>
 <label>Discord送信ゲイン dB <input type="number" id="set-discord-gain" min="-60" max="12" step="0.5"></label>
 
-<h2>Voice FX設定</h2>
-<label><input type="checkbox" id="set-vfx-bypass"> Voice FXをバイパス</label>
+<h2>ゲート設定（内蔵音声処理はゲートのみ）</h2>
+<p class="note">ゲイン・HPF・EQ・コンプレッサー・リミッターは軽量化のため削除しました。それ以上はVST3チェーンで処理してください。</p>
+<label><input type="checkbox" id="set-gate-enabled"> ゲート有効</label>
+<label>しきい値 dB <input type="number" id="set-gate-threshold" min="-80" max="0" step="1"></label>
+<label>アタック ms <input type="number" id="set-gate-attack" min="0" max="100" step="1"></label>
+<label>ホールド ms <input type="number" id="set-gate-hold" min="0" max="1000" step="10"></label>
+<label>リリース ms <input type="number" id="set-gate-release" min="10" max="2000" step="10"></label>
+<label><input type="checkbox" id="set-vfx-bypass"> ゲートをバイパス</label>
 <label>Dry/Wet <input type="range" id="set-vfx-drywet" min="0" max="1" step="0.05"></label>
 
 <h2>シーン・画質設定</h2>
@@ -344,6 +350,11 @@ function renderSettings() {
   $('set-dawpair').value = st.dawChannelPairStart;
   $('set-discord-gain').value = st.discordGainDb;
   $('set-vfx-bypass').checked = st.voiceFxBypassed;
+  $('set-gate-enabled').checked = st.gateEnabled;
+  $('set-gate-threshold').value = st.gateThresholdDb;
+  $('set-gate-attack').value = st.gateAttackMs;
+  $('set-gate-hold').value = st.gateHoldMs;
+  $('set-gate-release').value = st.gateReleaseMs;
   $('set-vfx-drywet').value = st.voiceFxDryWet;
   $('set-width').value = st.sceneWidth;
   $('set-height').value = st.sceneHeight;
@@ -367,6 +378,11 @@ $('save-settings').onclick = async () => {
     discordGainDb: Number($('set-discord-gain').value),
     voiceFxBypassed: $('set-vfx-bypass').checked,
     voiceFxDryWet: Number($('set-vfx-drywet').value),
+    gateEnabled: $('set-gate-enabled').checked,
+    gateThresholdDb: Number($('set-gate-threshold').value),
+    gateAttackMs: Number($('set-gate-attack').value),
+    gateHoldMs: Number($('set-gate-hold').value),
+    gateReleaseMs: Number($('set-gate-release').value),
     sceneWidth: Number($('set-width').value),
     sceneHeight: Number($('set-height').value),
     sceneFps: Number($('set-fps').value),
@@ -375,6 +391,15 @@ $('save-settings').onclick = async () => {
   };
   profile.voiceFx.bypassed = profile.settings.voiceFxBypassed;
   profile.voiceFx.dryWet = profile.settings.voiceFxDryWet;
+  profile.voiceFx.processors = [{
+    id: 'gate', kind: 'gate', enabled: profile.settings.gateEnabled,
+    params: {
+      thresholdDb: profile.settings.gateThresholdDb,
+      attackMs: profile.settings.gateAttackMs,
+      holdMs: profile.settings.gateHoldMs,
+      releaseMs: profile.settings.gateReleaseMs,
+    },
+  }];
   profile.dawShare.channelPair = [profile.settings.dawChannelPairStart, profile.settings.dawChannelPairStart + 1];
   profile.discord.gainDb = profile.settings.discordGainDb;
   const result = await api.saveProfile(profile);
