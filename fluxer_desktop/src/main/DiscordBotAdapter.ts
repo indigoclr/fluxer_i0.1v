@@ -4,6 +4,14 @@ import {createChildLogger} from '@electron/common/Logger';
 import {getConfiguredUserDataPaths} from '@electron/common/UserDataPath';
 import {loadStudioProfile} from '@electron/studio/ProfileStore';
 import {getStudioSecret} from '@electron/main/StudioSecrets';
+import {
+	discordHierarchyAllows,
+	DISCORD_PERMISSION_LABELS_JA,
+	evaluateDiscordCapabilities,
+	isDiscordSnowflake,
+	type DiscordCapabilityState,
+	type DiscordPermissionName,
+} from '@electron/studio/DiscordCapabilities';
 
 const logger = createChildLogger('DiscordBotAdapter');
 
@@ -25,10 +33,17 @@ const logger = createChildLogger('DiscordBotAdapter');
  *   Bot API only exposes guilds the bot was invited to and their
  *   members. The UI states this instead of faking a friend list.
  * - Intents are non-privileged only (Guilds, GuildVoiceStates,
- *   GuildMessages). Privileged intents (GuildMembers, MessageContent)
- *   are NOT requested, so login never fails with "disallowed
- *   intents"; the trade-off is that member lists come from cache /
- *   REST best-effort and message bodies may be empty. The UI says so.
+ *   GuildMessages). Privileged intents (GuildMembers, MessageContent,
+ *   GuildPresences) are NOT requested, so login never fails with
+ *   "disallowed intents"; the trade-off is that member lists come
+ *   from cache / REST best-effort and message bodies may be empty.
+ *   The UI labels this instead of pretending completeness.
+ * - Actions are permission- and hierarchy-checked before calling
+ *   Discord; missing permission / above-hierarchy returns the reason
+ *   and remedy, never a silent failure. Destructive actions are
+ *   confirmed in the UI with the target named, and carry an audit
+ *   reason. No temporary/private channel or dedicated-server chat is
+ *   created: 1:1 contact is a direct Bot DM to a same-server user.
  * - Discord failures are isolated: nothing here touches the Fluxer
  *   call, and every entry point returns {ok:false,error} instead of
  *   throwing across IPC.
@@ -55,6 +70,9 @@ export interface DiscordBotState {
 	readonly voiceGuildId: string | null;
 	readonly voiceChannelId: string | null;
 	readonly sending: boolean;
+	readonly receiving: boolean;
+	readonly receivedBytes: number;
+	readonly lastSpeakerId: string | null;
 	readonly error: string | null;
 }
 
@@ -68,21 +86,56 @@ export interface DiscordChannelInfo {
 	readonly id: string;
 	readonly name: string;
 	readonly kind: 'text' | 'voice' | 'other';
+	readonly topic: string | null;
+	readonly slowmodeSeconds: number | null;
+	readonly parentId: string | null;
+	readonly position: number | null;
+}
+
+export interface DiscordRoleInfo {
+	readonly id: string;
+	readonly name: string;
+	readonly position: number;
+	readonly memberCount: number | null;
+	readonly managed: boolean;
+}
+
+export interface DiscordGuildOverview {
+	readonly guildId: string;
+	readonly botPermissions: Array<string>;
+	readonly capabilities: Array<DiscordCapabilityState>;
+	readonly roles: Array<DiscordRoleInfo>;
+	readonly emojis: Array<{id: string; name: string; animated: boolean}>;
+	readonly events: Array<{id: string; name: string; startsAt: string | null; channelId: string | null}>;
+	readonly webhooks: Array<{id: string; name: string; channelId: string | null}>;
+	readonly webhooksError: string | null;
+	readonly invites: Array<{code: string; channelId: string | null; uses: number | null; expiresAt: string | null}>;
+	readonly invitesError: string | null;
 }
 
 export interface DiscordMemberInfo {
 	readonly id: string;
 	readonly displayName: string;
+	readonly nickname: string | null;
 	readonly bot: boolean;
+	readonly roleIds: Array<string>;
+	readonly topRolePosition: number | null;
+	readonly isOwner: boolean;
+	readonly timeoutUntil: string | null;
 	readonly voiceChannelId: string | null;
 	readonly voiceChannelName: string | null;
 	readonly selfMute: boolean;
 	readonly selfDeaf: boolean;
+	readonly serverMute: boolean;
+	readonly serverDeaf: boolean;
 }
 
 export interface DiscordMessageInfo {
 	readonly id: string;
 	readonly author: string;
+	readonly authorId: string | null;
+	readonly own: boolean;
+	readonly pinned: boolean;
 	readonly content: string;
 	readonly createdAt: string;
 }
@@ -92,53 +145,136 @@ export interface DiscordMessageInfo {
 interface CollectionLike<V> {
 	values(): IterableIterator<V>;
 }
+interface PermissionsLike {
+	has(permission: string): boolean;
+	toArray(): Array<string>;
+}
 interface ChannelLike {
 	id: string;
 	name?: string;
 	type: number;
+	topic?: string | null;
+	rateLimitPerUser?: number;
+	parentId?: string | null;
+	position?: number;
 	isTextBased?: () => boolean;
 	send?: (content: string) => Promise<{id: string}>;
-	messages?: {fetch(options: {limit: number}): Promise<CollectionLike<MessageLike>>};
+	messages?: {
+		fetch(options: {limit: number} | string): Promise<CollectionLike<MessageLike> | MessageLike>;
+	};
+	threads?: {create(options: unknown): Promise<{id: string; name?: string}>};
+	setName?: (name: string, reason?: string) => Promise<unknown>;
+	setTopic?: (topic: string, reason?: string) => Promise<unknown>;
+	setRateLimitPerUser?: (seconds: number, reason?: string) => Promise<unknown>;
+	delete?: (reason?: string) => Promise<unknown>;
+	createInvite?: (options: unknown) => Promise<{code: string; url?: string}>;
+	createWebhook?: (options: unknown) => Promise<{id: string; url?: string}>;
+	permissionsFor?: (member: MemberLike) => PermissionsLike | null;
 }
 interface MessageLike {
 	id: string;
 	content?: string;
+	pinned?: boolean;
 	createdAt?: Date;
-	author?: {username?: string; tag?: string};
+	author?: {id?: string; username?: string; tag?: string};
+	delete?: () => Promise<unknown>;
+	pin?: (reason?: string) => Promise<unknown>;
+	unpin?: (reason?: string) => Promise<unknown>;
+	startThread?: (options: unknown) => Promise<{id: string; name?: string}>;
+}
+interface RoleLike {
+	id: string;
+	name: string;
+	position: number;
+	managed?: boolean;
+	members?: CollectionLike<MemberLike>;
 }
 interface MemberLike {
 	id: string;
 	displayName?: string;
-	user?: {username?: string; bot?: boolean};
-	voice?: {channelId?: string | null; channel?: {name?: string} | null; selfMute?: boolean; selfDeaf?: boolean};
+	nickname?: string | null;
+	communicationDisabledUntil?: Date | null;
+	permissions?: PermissionsLike;
+	roles?: {
+		cache: CollectionLike<RoleLike>;
+		highest?: RoleLike;
+		add(roleId: string, reason?: string): Promise<unknown>;
+		remove(roleId: string, reason?: string): Promise<unknown>;
+	};
+	user?: {
+		id?: string;
+		username?: string;
+		bot?: boolean;
+		createDM?: () => Promise<{send(content: string): Promise<{id: string}>}>;
+	};
+	send?: (content: string) => Promise<{id: string}>;
+	kick?: (reason?: string) => Promise<unknown>;
+	ban?: (options: unknown) => Promise<unknown>;
+	timeout?: (ms: number | null, reason?: string) => Promise<unknown>;
+	voice?: {
+		channelId?: string | null;
+		channel?: {name?: string} | null;
+		selfMute?: boolean;
+		selfDeaf?: boolean;
+		serverMute?: boolean;
+		serverDeaf?: boolean;
+		setChannel?: (channelId: string | null, reason?: string) => Promise<unknown>;
+		disconnect?: (reason?: string) => Promise<unknown>;
+		setMute?: (mute: boolean, reason?: string) => Promise<unknown>;
+	};
 }
 interface GuildLike {
 	id: string;
 	name: string;
+	ownerId?: string;
 	memberCount?: number;
 	voiceAdapterCreator: unknown;
 	channels: {
 		cache: CollectionLike<ChannelLike>;
-		fetch(): Promise<CollectionLike<ChannelLike | null>>;
+		fetch(id?: string): Promise<CollectionLike<ChannelLike | null> | ChannelLike | null>;
+		create(options: unknown): Promise<ChannelLike>;
 	};
 	members: {
 		cache: CollectionLike<MemberLike>;
-		fetch(options?: {limit?: number}): Promise<CollectionLike<MemberLike>>;
+		me?: MemberLike | null;
+		fetch(options?: {limit?: number} | string): Promise<CollectionLike<MemberLike> | MemberLike>;
+	};
+	roles: {cache: CollectionLike<RoleLike>; fetch(): Promise<CollectionLike<RoleLike | null>>};
+	emojis: {cache: CollectionLike<{id: string; name?: string; animated?: boolean}>};
+	scheduledEvents: {
+		cache: CollectionLike<{id: string; name: string; scheduledStartAt?: Date | null; channelId?: string | null}>;
+		fetch(): Promise<unknown>;
+	};
+	fetchWebhooks?: () => Promise<
+		CollectionLike<{id: string; name?: string; channelId?: string; delete?: (reason?: string) => Promise<unknown>}>
+	>;
+	invites?: {
+		fetch(): Promise<
+			CollectionLike<{code: string; channelId?: string; uses?: number; expiresAt?: Date | null}>
+		>;
 	};
 }
 interface ClientLike {
 	login(token: string): Promise<string>;
 	destroy(): Promise<void>;
-	user?: {tag?: string; username?: string} | null;
+	user?: {id?: string; tag?: string; username?: string} | null;
 	guilds: {
 		cache: CollectionLike<GuildLike>;
 		fetch(id?: string): Promise<GuildLike | CollectionLike<GuildLike>>;
 	};
 	channels: {fetch(id: string): Promise<ChannelLike | null>};
 }
+interface VoiceReceiverLike {
+	speaking: {on(event: string, handler: (userId: string) => void): void};
+	subscribe(
+		userId: string,
+		options?: unknown,
+	): {on(event: string, handler: (chunk: Buffer) => void): void; destroy?: () => void};
+}
 interface VoiceConnectionLike {
 	destroy(): void;
 	subscribe(player: unknown): unknown;
+	receiver?: VoiceReceiverLike;
 }
 interface AudioPlayerLike {
 	play(resource: unknown): void;
@@ -165,6 +301,10 @@ let voiceGuildId: string | null = null;
 let voiceChannelId: string | null = null;
 let lastError: string | null = null;
 let lastMessageAt = 0;
+let receiving = false;
+let receivedBytes = 0;
+let lastSpeakerId: string | null = null;
+const receiveStreams = new Map<string, {destroy?: () => void}>();
 
 function float32ToS16le(samples: Float32Array): Buffer {
 	const buffer = Buffer.alloc(samples.length * 2);
@@ -188,6 +328,9 @@ export function getDiscordBotState(): DiscordBotState {
 		voiceGuildId,
 		voiceChannelId,
 		sending,
+		receiving,
+		receivedBytes,
+		lastSpeakerId,
 		error: lastError,
 	};
 }
@@ -271,7 +414,15 @@ export async function listDiscordChannels(
 			// 13 StageVoice, 15 Forum. Threads/categories are not action targets.
 			const kind = channel.type === 0 || channel.type === 5 ? 'text' : channel.type === 2 || channel.type === 13 ? 'voice' : 'other';
 			if (kind === 'other') continue;
-			channels.push({id: channel.id, name: channel.name ?? channel.id, kind});
+			channels.push({
+				id: channel.id,
+				name: channel.name ?? channel.id,
+				kind,
+				topic: channel.topic ?? null,
+				slowmodeSeconds: channel.rateLimitPerUser ?? null,
+				parentId: channel.parentId ?? null,
+				position: channel.position ?? null,
+			});
 		}
 		channels.sort((a, b) => a.kind.localeCompare(b.kind) || a.name.localeCompare(b.name, 'ja'));
 		return {ok: true, data: channels};
@@ -293,15 +444,25 @@ export async function listDiscordMembers(
 	if (!isSnowflake(guildId)) return {ok: false, error: 'サーバーを選択してください。'};
 	try {
 		const guild = (await active.guilds.fetch(guildId)) as GuildLike;
-		await guild.members.fetch({limit: 100}).catch(() => null);
+		await (guild.members.fetch({limit: 100}) as Promise<unknown>).catch(() => null);
 		const members = [...guild.members.cache.values()].map((member) => ({
 			id: member.id,
 			displayName: member.displayName ?? member.user?.username ?? member.id,
+			nickname: member.nickname ?? null,
 			bot: member.user?.bot ?? false,
+			roleIds: member.roles ? [...member.roles.cache.values()].map((role) => role.id) : [],
+			topRolePosition: member.roles?.highest?.position ?? null,
+			isOwner: guild.ownerId === member.id,
+			timeoutUntil:
+				member.communicationDisabledUntil instanceof Date
+					? member.communicationDisabledUntil.toISOString()
+					: null,
 			voiceChannelId: member.voice?.channelId ?? null,
 			voiceChannelName: member.voice?.channel?.name ?? null,
 			selfMute: member.voice?.selfMute ?? false,
 			selfDeaf: member.voice?.selfDeaf ?? false,
+			serverMute: member.voice?.serverMute ?? false,
+			serverDeaf: member.voice?.serverDeaf ?? false,
 		}));
 		members.sort(
 			(a, b) =>
@@ -346,6 +507,26 @@ export async function joinDiscordVoice(
 			selfMute: false,
 		});
 		connection.subscribe(player);
+		receiving = false;
+		receivedBytes = 0;
+		lastSpeakerId = null;
+		// Receive path: speaking events + per-user opus streams from the
+		// official voice gateway (DAVE). We count bytes and report the
+		// speaker; audio is not routed to playback/mixer.
+		connection.receiver?.speaking.on('start', (userId) => {
+			lastSpeakerId = userId;
+			if (!receiving || connection?.receiver == null || receiveStreams.has(userId)) return;
+			try {
+				const stream = connection.receiver.subscribe(userId, {end: {behavior: 1, duration: 1000}});
+				receiveStreams.set(userId, stream);
+				stream.on('data', (chunk: Buffer) => {
+					receivedBytes += chunk.length;
+				});
+				stream.on('end', () => receiveStreams.delete(userId));
+			} catch {
+				// A failed per-user stream must not drop the voice connection.
+			}
+		});
 		player.play(createAudioResource(stream, {inputType: StreamType.Raw}));
 		player.pause();
 		sending = false;
@@ -363,6 +544,9 @@ export async function joinDiscordVoice(
 /** Leave voice (stops sending). Login stays, so listing/actions remain available. */
 export function leaveDiscordVoice(): DiscordBotState {
 	sending = false;
+	receiving = false;
+	for (const stream of receiveStreams.values()) stream.destroy?.();
+	receiveStreams.clear();
 	pcmPush = null;
 	player?.stop();
 	player = null;
@@ -432,15 +616,465 @@ export async function listDiscordMessages(
 		if (channel == null || channel.messages == null) {
 			return {ok: false, error: 'そのチャンネルの履歴は読めません（権限を確認してください）。'};
 		}
-		const fetched = await channel.messages.fetch({limit: capped});
+		const fetched = (await channel.messages.fetch({limit: capped})) as CollectionLike<MessageLike>;
 		const messages = [...fetched.values()].map((message) => ({
 			id: message.id,
 			author: message.author?.tag ?? message.author?.username ?? '(不明)',
+			authorId: message.author?.id ?? null,
+			own: message.author?.id != null && message.author.id === (active.user as {id?: string} | null)?.id,
+			pinned: message.pinned ?? false,
 			content: message.content ?? '',
 			createdAt: message.createdAt instanceof Date ? message.createdAt.toISOString() : '',
 		}));
 		messages.reverse();
 		return {ok: true, data: messages};
+	} catch (error) {
+		return fail(error);
+	}
+}
+
+const AUDIT_REASON = 'Fluxer studio Bot action (explicit user operation)';
+
+type Payload = Record<string, unknown>;
+
+function payloadId(payload: Payload, key: string): string | null {
+	const value = payload[key];
+	return isDiscordSnowflake(value) ? value.trim() : null;
+}
+function payloadText(payload: Payload, key: string, max: number): string | null {
+	const value = payload[key];
+	if (typeof value !== 'string') return null;
+	const trimmed = value.trim();
+	return trimmed === '' || trimmed.length > max ? null : trimmed;
+}
+function payloadNumber(payload: Payload, key: string): number | null {
+	const value = payload[key];
+	return typeof value === 'number' && Number.isFinite(value) ? value : null;
+}
+
+async function fetchGuild(active: ClientLike, guildId: string): Promise<GuildLike> {
+	return (await active.guilds.fetch(guildId)) as GuildLike;
+}
+
+function botPermissions(guild: GuildLike): Array<string> {
+	return guild.members.me?.permissions?.toArray() ?? [];
+}
+
+function missingPermission<T>(
+	guild: GuildLike,
+	permission: DiscordPermissionName,
+	channel?: ChannelLike | null,
+): DiscordActionResult<T> | null {
+	const me = guild.members.me;
+	if (me?.permissions == null) {
+		return {ok: false, error: 'Botの権限を取得できませんでした。ログインし直してください。'};
+	}
+	const channelPerms = channel?.permissionsFor?.(me) ?? null;
+	const granted = channelPerms != null ? channelPerms.has(permission) : me.permissions.has(permission);
+	if (granted || me.permissions.has('Administrator')) return null;
+	return {
+		ok: false,
+		error: `権限「${DISCORD_PERMISSION_LABELS_JA[permission]}」がありません。招待プリセット（モデレーション／管理）で招待し直すか、Discord側でBotのロールに権限を足してください。`,
+	};
+}
+
+async function fetchMember(guild: GuildLike, memberId: string): Promise<MemberLike | null> {
+	const fetched = await (guild.members.fetch(memberId) as Promise<MemberLike>).catch(() => null);
+	return fetched ?? [...guild.members.cache.values()].find((member) => member.id === memberId) ?? null;
+}
+
+function hierarchyGuard<T>(guild: GuildLike, target: MemberLike): DiscordActionResult<T> | null {
+	const check = discordHierarchyAllows({
+		botTopRolePosition: guild.members.me?.roles?.highest?.position ?? 0,
+		targetTopRolePosition: target.roles?.highest?.position ?? 0,
+		targetIsOwner: guild.ownerId === target.id,
+		targetIsBotSelf: client?.user?.id === target.id,
+	});
+	return check.allowed ? null : {ok: false, error: check.reasonJa};
+}
+
+/**
+ * Per-guild overview: bot permissions + evaluated capability matrix,
+ * roles, emojis, events, webhooks and invites. Sections the bot may
+ * not read return an error string instead of failing the whole call.
+ */
+export async function getDiscordGuildOverview(
+	guildId: unknown,
+): Promise<DiscordActionResult<DiscordGuildOverview>> {
+	const active = requireClient<DiscordGuildOverview>();
+	if (!('guilds' in active)) return active;
+	if (!isDiscordSnowflake(guildId)) return {ok: false, error: 'サーバーを選択してください。'};
+	try {
+		const guild = await fetchGuild(active, guildId);
+		await guild.roles.fetch().catch(() => null);
+		await guild.scheduledEvents.fetch().catch(() => null);
+		const permissions = botPermissions(guild);
+		let webhooks: DiscordGuildOverview['webhooks'] = [];
+		let webhooksError: string | null = null;
+		if (guild.fetchWebhooks != null) {
+			try {
+				const fetched = await guild.fetchWebhooks();
+				webhooks = [...fetched.values()].map((hook) => ({
+					id: hook.id,
+					name: hook.name ?? hook.id,
+					channelId: hook.channelId ?? null,
+				}));
+			} catch (error) {
+				webhooksError =
+					'ウェブフック一覧を読めません（「ウェブフックの管理」権限が必要です）。' +
+					(error instanceof Error ? ` ${error.message}` : '');
+			}
+		}
+		let invites: DiscordGuildOverview['invites'] = [];
+		let invitesError: string | null = null;
+		if (guild.invites != null) {
+			try {
+				const fetched = await guild.invites.fetch();
+				invites = [...fetched.values()].map((invite) => ({
+					code: invite.code,
+					channelId: invite.channelId ?? null,
+					uses: invite.uses ?? null,
+					expiresAt: invite.expiresAt instanceof Date ? invite.expiresAt.toISOString() : null,
+				}));
+			} catch (error) {
+				invitesError =
+					'招待一覧を読めません（「サーバーの管理」権限が必要です）。' +
+					(error instanceof Error ? ` ${error.message}` : '');
+			}
+		}
+		return {
+			ok: true,
+			data: {
+				guildId: guild.id,
+				botPermissions: permissions,
+				capabilities: evaluateDiscordCapabilities(permissions),
+				roles: [...guild.roles.cache.values()]
+					.map((role) => ({
+						id: role.id,
+						name: role.name,
+						position: role.position,
+						memberCount: role.members ? [...role.members.values()].length : null,
+						managed: role.managed ?? false,
+					}))
+					.sort((a, b) => b.position - a.position),
+				emojis: [...guild.emojis.cache.values()].map((emoji) => ({
+					id: emoji.id,
+					name: emoji.name ?? emoji.id,
+					animated: emoji.animated ?? false,
+				})),
+				events: [...guild.scheduledEvents.cache.values()].map((event) => ({
+					id: event.id,
+					name: event.name,
+					startsAt: event.scheduledStartAt instanceof Date ? event.scheduledStartAt.toISOString() : null,
+					channelId: event.channelId ?? null,
+				})),
+				webhooks,
+				webhooksError,
+				invites,
+				invitesError,
+			},
+		};
+	} catch (error) {
+		return fail(error);
+	}
+}
+
+/** Explicit user action: start/stop receiving voice (speaker + byte count). */
+export function setDiscordReceiving(enabled: unknown): DiscordActionResult<DiscordBotState> {
+	if (connection == null) {
+		return {ok: false, error: 'ボイスチャンネルに参加していません。先に参加してください。'};
+	}
+	receiving = enabled === true;
+	if (!receiving) {
+		for (const stream of receiveStreams.values()) stream.destroy?.();
+		receiveStreams.clear();
+	}
+	return {ok: true, data: getDiscordBotState()};
+}
+
+export type DiscordBotAction =
+	| 'message-delete'
+	| 'message-pin'
+	| 'message-unpin'
+	| 'thread-create'
+	| 'member-kick'
+	| 'member-ban'
+	| 'member-timeout'
+	| 'role-add'
+	| 'role-remove'
+	| 'channel-create'
+	| 'channel-edit'
+	| 'channel-delete'
+	| 'invite-create'
+	| 'webhook-create'
+	| 'webhook-delete'
+	| 'member-move'
+	| 'member-disconnect'
+	| 'member-server-mute'
+	| 'dm-send';
+
+/**
+ * One dispatcher for the action panel. Every branch validates IDs,
+ * checks permission + hierarchy first, and returns {ok:false,error}
+ * with reason + remedy. The UI confirms destructive actions with the
+ * target named before calling this.
+ */
+export async function performDiscordAction(
+	action: unknown,
+	rawPayload: unknown,
+): Promise<DiscordActionResult<Record<string, unknown>>> {
+	const active = requireClient<Record<string, unknown>>();
+	if (!('guilds' in active)) return active;
+	const payload: Payload =
+		rawPayload != null && typeof rawPayload === 'object' ? (rawPayload as Payload) : {};
+	const guildId = payloadId(payload, 'guildId');
+	if (guildId == null) return {ok: false, error: 'サーバーを選択してください。'};
+	try {
+		const guild = await fetchGuild(active, guildId);
+		const channelId = payloadId(payload, 'channelId');
+		const channel = channelId != null ? await active.channels.fetch(channelId).catch(() => null) : null;
+		const memberId = payloadId(payload, 'memberId') ?? payloadId(payload, 'userId');
+		const reason = payloadText(payload, 'reason', 400) ?? AUDIT_REASON;
+
+		const needChannel = (): ChannelLike | DiscordActionResult<Record<string, unknown>> =>
+			channel ?? {ok: false, error: 'チャンネルを選択してください（Botに見えるチャンネルのみ操作できます）。'};
+		const needMember = async (): Promise<MemberLike | DiscordActionResult<Record<string, unknown>>> => {
+			if (memberId == null) return {ok: false, error: 'メンバーを選択してください。'};
+			const member = await fetchMember(guild, memberId);
+			return (
+				member ?? {
+					ok: false,
+					error: 'そのユーザーはこのサーバーのメンバーとして確認できません（Botと共通サーバーにいるユーザーのみ対象です）。',
+				}
+			);
+		};
+		const fetchMessage = async (): Promise<MessageLike | DiscordActionResult<Record<string, unknown>>> => {
+			const target = needChannel();
+			if (!('id' in target)) return target;
+			const messageId = payloadId(payload, 'messageId');
+			if (messageId == null || target.messages == null) {
+				return {ok: false, error: '対象メッセージを選択してください。'};
+			}
+			const message = (await target.messages.fetch(messageId).catch(() => null)) as MessageLike | null;
+			return message ?? {ok: false, error: 'メッセージが見つかりません（削除済みか権限不足です）。'};
+		};
+
+		switch (action as DiscordBotAction) {
+			case 'message-delete':
+			case 'message-pin':
+			case 'message-unpin': {
+				const message = await fetchMessage();
+				if (!('id' in message)) return message;
+				const own = message.author?.id != null && message.author.id === active.user?.id;
+				if (!own || action !== 'message-delete') {
+					const denied = missingPermission(guild, 'ManageMessages', channel);
+					if (denied) return denied;
+				}
+				if (action === 'message-delete') await message.delete?.();
+				else if (action === 'message-pin') await message.pin?.(reason);
+				else await message.unpin?.(reason);
+				return {ok: true, data: {messageId: message.id}};
+			}
+			case 'thread-create': {
+				const denied = missingPermission(guild, 'CreatePublicThreads', channel);
+				if (denied) return denied;
+				const name = payloadText(payload, 'name', 100);
+				if (name == null) return {ok: false, error: 'スレッド名を入力してください（100文字まで）。'};
+				if (payloadId(payload, 'messageId') != null) {
+					const message = await fetchMessage();
+					if (!('id' in message)) return message;
+					const thread = await message.startThread?.({name, autoArchiveDuration: 1440, reason});
+					return {ok: true, data: {threadId: thread?.id ?? null, name}};
+				}
+				const target = needChannel();
+				if (!('id' in target) || target.threads == null) {
+					return {ok: false, error: 'スレッドを作れるテキストチャンネルを選択してください。'};
+				}
+				const thread = await target.threads.create({name, autoArchiveDuration: 1440, reason});
+				return {ok: true, data: {threadId: thread.id, name}};
+			}
+			case 'member-kick':
+			case 'member-ban':
+			case 'member-timeout': {
+				const permission: DiscordPermissionName =
+					action === 'member-kick' ? 'KickMembers' : action === 'member-ban' ? 'BanMembers' : 'ModerateMembers';
+				const denied = missingPermission(guild, permission);
+				if (denied) return denied;
+				const member = await needMember();
+				if (!('id' in member)) return member;
+				const blocked = hierarchyGuard(guild, member);
+				if (blocked) return blocked;
+				if (action === 'member-kick') await member.kick?.(reason);
+				else if (action === 'member-ban') {
+					const days = payloadNumber(payload, 'deleteMessageDays') ?? 0;
+					await member.ban?.({reason, deleteMessageSeconds: Math.max(0, Math.min(7, days)) * 86400});
+				} else {
+					const minutes = payloadNumber(payload, 'minutes');
+					if (minutes == null || minutes < 0 || minutes > 28 * 24 * 60) {
+						return {ok: false, error: 'タイムアウトは0（解除）〜40320分（28日）で指定してください。'};
+					}
+					await member.timeout?.(minutes === 0 ? null : minutes * 60000, reason);
+				}
+				return {ok: true, data: {memberId: member.id}};
+			}
+			case 'role-add':
+			case 'role-remove': {
+				const denied = missingPermission(guild, 'ManageRoles');
+				if (denied) return denied;
+				const member = await needMember();
+				if (!('id' in member)) return member;
+				const blocked = hierarchyGuard(guild, member);
+				if (blocked) return blocked;
+				const roleId = payloadId(payload, 'roleId');
+				const role =
+					roleId != null ? [...guild.roles.cache.values()].find((entry) => entry.id === roleId) : null;
+				if (role == null) return {ok: false, error: 'ロールを選択してください。'};
+				if (role.position >= (guild.members.me?.roles?.highest?.position ?? 0)) {
+					return {
+						ok: false,
+						error: 'そのロールはBotの最上位ロール以上です。Discord側でBotのロールを上げてください。',
+					};
+				}
+				if (action === 'role-add') await member.roles?.add(role.id, reason);
+				else await member.roles?.remove(role.id, reason);
+				return {ok: true, data: {memberId: member.id, roleId: role.id}};
+			}
+			case 'channel-create': {
+				const denied = missingPermission(guild, 'ManageChannels');
+				if (denied) return denied;
+				const name = payloadText(payload, 'name', 100);
+				if (name == null) return {ok: false, error: 'チャンネル名を入力してください（100文字まで）。'};
+				const kind = payload.kind === 'voice' ? 2 : 0;
+				const created = await guild.channels.create({
+					name,
+					type: kind,
+					topic: kind === 0 ? (payloadText(payload, 'topic', 1024) ?? undefined) : undefined,
+					reason,
+				});
+				return {ok: true, data: {channelId: created.id, name: created.name ?? name}};
+			}
+			case 'channel-edit': {
+				const target = needChannel();
+				if (!('id' in target)) return target;
+				const denied = missingPermission(guild, 'ManageChannels', target);
+				if (denied) return denied;
+				const name = payloadText(payload, 'name', 100);
+				if (name != null) await target.setName?.(name, reason);
+				const topic = typeof payload.topic === 'string' ? payload.topic.slice(0, 1024) : null;
+				if (topic != null && target.type === 0) await target.setTopic?.(topic, reason);
+				const slowmode = payloadNumber(payload, 'slowmodeSeconds');
+				if (slowmode != null) {
+					if (slowmode < 0 || slowmode > 21600) {
+						return {ok: false, error: '低速モードは0〜21600秒で指定してください。'};
+					}
+					await target.setRateLimitPerUser?.(Math.floor(slowmode), reason);
+				}
+				return {ok: true, data: {channelId: target.id}};
+			}
+			case 'channel-delete': {
+				const target = needChannel();
+				if (!('id' in target)) return target;
+				const denied = missingPermission(guild, 'ManageChannels', target);
+				if (denied) return denied;
+				await target.delete?.(reason);
+				return {ok: true, data: {channelId: target.id}};
+			}
+			case 'invite-create': {
+				const target = needChannel();
+				if (!('id' in target) || target.createInvite == null) {
+					return {ok: false, error: '招待を作れるチャンネルを選択してください。'};
+				}
+				const denied = missingPermission(guild, 'CreateInstantInvite', target);
+				if (denied) return denied;
+				const hours = payloadNumber(payload, 'maxAgeHours') ?? 24;
+				const maxUses = payloadNumber(payload, 'maxUses') ?? 0;
+				const invite = await target.createInvite({
+					maxAge: Math.max(0, Math.min(168, hours)) * 3600,
+					maxUses: Math.max(0, Math.min(100, Math.floor(maxUses))),
+					unique: true,
+					reason,
+				});
+				return {ok: true, data: {code: invite.code, url: invite.url ?? `https://discord.gg/${invite.code}`}};
+			}
+			case 'webhook-create': {
+				const target = needChannel();
+				if (!('id' in target) || target.createWebhook == null) {
+					return {ok: false, error: 'ウェブフックを作れるテキストチャンネルを選択してください。'};
+				}
+				const denied = missingPermission(guild, 'ManageWebhooks', target);
+				if (denied) return denied;
+				const name = payloadText(payload, 'name', 80) ?? 'Fluxer';
+				const hook = await target.createWebhook({name, reason});
+				// URL is a secret: returned once for display, never stored/logged.
+				return {ok: true, data: {webhookId: hook.id, url: hook.url ?? null}};
+			}
+			case 'webhook-delete': {
+				const denied = missingPermission(guild, 'ManageWebhooks');
+				if (denied) return denied;
+				const webhookId = payloadId(payload, 'webhookId');
+				if (webhookId == null || guild.fetchWebhooks == null) {
+					return {ok: false, error: '削除するウェブフックを選択してください。'};
+				}
+				const hooks = await guild.fetchWebhooks();
+				const hook = [...hooks.values()].find((entry) => entry.id === webhookId);
+				if (hook == null) return {ok: false, error: 'ウェブフックが見つかりません。'};
+				await hook.delete?.(reason);
+				return {ok: true, data: {webhookId}};
+			}
+			case 'member-move':
+			case 'member-disconnect':
+			case 'member-server-mute': {
+				const permission: DiscordPermissionName =
+					action === 'member-server-mute' ? 'MuteMembers' : 'MoveMembers';
+				const denied = missingPermission(guild, permission);
+				if (denied) return denied;
+				const member = await needMember();
+				if (!('id' in member)) return member;
+				if (member.voice?.channelId == null) {
+					return {ok: false, error: '対象メンバーはボイスチャンネルに参加していません。'};
+				}
+				if (action === 'member-move') {
+					const destination = payloadId(payload, 'destinationChannelId');
+					if (destination == null) return {ok: false, error: '移動先ボイスチャンネルを選択してください。'};
+					await member.voice.setChannel?.(destination, reason);
+				} else if (action === 'member-disconnect') {
+					await member.voice.disconnect?.(reason);
+				} else {
+					await member.voice.setMute?.(payload.muted === true, reason);
+				}
+				return {ok: true, data: {memberId: member.id}};
+			}
+			case 'dm-send': {
+				// 1:1 only: direct Bot DM to a user sharing this server.
+				// No dedicated/temporary server or channel is created.
+				const member = await needMember();
+				if (!('id' in member)) return member;
+				const content = payloadText(payload, 'content', MAX_MESSAGE_LENGTH);
+				if (content == null) return {ok: false, error: 'DM本文を入力してください（2000文字まで）。'};
+				const now = Date.now();
+				if (now - lastMessageAt < SEND_MESSAGE_COOLDOWN_MS) {
+					return {ok: false, error: '送信間隔が短すぎます。少し待ってから再送してください（レート制限対策）。'};
+				}
+				lastMessageAt = now;
+				try {
+					const sent =
+						member.send != null
+							? await member.send(content)
+							: await (await member.user?.createDM?.())?.send(content);
+					if (sent == null) throw new Error('DMチャンネルを開けませんでした。');
+					return {ok: true, data: {messageId: sent.id, userId: member.id}};
+				} catch (error) {
+					return {
+						ok: false,
+						error:
+							'DMを送れませんでした。相手がサーバーメンバーからのDMを閉じている可能性があります。' +
+							(error instanceof Error ? `（${error.message}）` : ''),
+					};
+				}
+			}
+			default:
+				return {ok: false, error: '未対応のBotアクションです。'};
+		}
 	} catch (error) {
 		return fail(error);
 	}
