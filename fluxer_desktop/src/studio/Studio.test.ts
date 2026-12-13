@@ -1028,3 +1028,122 @@ describe('DAW output as input (three groups)', () => {
 		expect(profile.sources.find((s) => s.id === 'daw-share-2')?.deviceId).toBe('{render-1}');
 	});
 });
+
+describe('profile robustness (bug hunt 2026-12-14)', () => {
+	it('migrates corrupt array fields instead of throwing', () => {
+		const migrated = migrateStudioProfile({
+			version: 1,
+			sources: 'nope',
+			strips: [null, 42],
+			buses: null,
+			routes: 'x',
+			scenes: [null],
+			vst3Blacklist: ['a', 7, null],
+			voiceFx: {vst3Slots: [null, 'x']},
+			discord: {token: 'secret', botToken: 'secret2'},
+		});
+		expect(migrated.sources.length).toBeGreaterThan(0);
+		expect(migrated.strips).toEqual([]);
+		expect(migrated.buses.length).toBeGreaterThan(0);
+		expect(migrated.routes.length).toBeGreaterThan(0);
+		expect(migrated.scenes).toEqual([]);
+		expect(migrated.vst3Blacklist).toEqual(['a']);
+		expect(migrated.voiceFx.vst3Slots.every((slot) => slot.builtinKind === 'gate')).toBe(true);
+		expect(JSON.stringify(migrated)).not.toContain('secret');
+	});
+
+	it('never writes a token to disk on save', () => {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fluxer-profile-'));
+		try {
+			const profile = defaultStudioProfile() as unknown as Record<string, unknown>;
+			profile.discord = {...(profile.discord as Record<string, unknown>), token: 'do-not-write'};
+			saveStudioProfile(dir, profile as unknown as StudioProfile);
+			const raw = fs.readFileSync(path.join(dir, 'studio-profile.json'), 'utf8');
+			expect(raw).not.toContain('do-not-write');
+			expect(loadStudioProfile(dir).source).toBe('profile');
+		} finally {
+			fs.rmSync(dir, {recursive: true, force: true});
+		}
+	});
+});
+
+describe('activity ownership (bug hunt 2026-12-14)', () => {
+	it('test toggles cannot clear discord/settings flags', async () => {
+		const {ActivityAggregator} = await import('@electron/studio/Activity');
+		const agg = new ActivityAggregator();
+		agg.update({source: 'discord', discordSending: true});
+		agg.update({source: 'settings', studioUiVisible: true});
+		agg.update({source: 'test', inCall: false, liveSharing: false, discordSending: false, studioUiVisible: false});
+		expect(agg.state.discordSending).toBe(true);
+		expect(agg.state.studioUiVisible).toBe(true);
+		agg.update({source: 'mixer', inCall: true, discordSending: false});
+		expect(agg.state.inCall).toBe(false);
+		agg.update({source: 'bogus', inCall: true});
+		expect(agg.state.inCall).toBe(false);
+		agg.update({source: 'voice', inCall: true});
+		expect(agg.state.inCall).toBe(true);
+		agg.update({source: 'mixer', studioUiVisible: false});
+		expect(agg.state.inCall).toBe(true);
+	});
+});
+
+describe('bug hunt regressions 2026-12-14 (desktop core)', () => {
+	it('resampler conserves frame count in small blocks', async () => {
+		const {StereoResampler} = await import('@electron/studio/Resampler');
+		const resampler = new StereoResampler(96000, 48000);
+		let outFrames = 0;
+		for (let block = 0; block < 960; block += 1) {
+			outFrames += resampler.process(new Float32Array(10 * 2)).length / 2;
+		}
+		expect(Math.abs(outFrames - 4800)).toBeLessThan(40);
+	});
+
+	it('portable paths: UNC/root/empty stay absolute', async () => {
+		const {fromPortableRelative} = await import('@electron/studio/AudioPolicy');
+		expect(fromPortableRelative('\\\\NAS\\plugins\\X.vst3', 'C:/Fluxer')).toBe('\\\\NAS\\plugins\\X.vst3');
+		expect(fromPortableRelative('\\plugins\\X.vst3', 'C:/Fluxer')).toBe('\\plugins\\X.vst3');
+		expect(fromPortableRelative('', 'C:/Fluxer')).toBe('');
+		expect(fromPortableRelative('plugins/X.vst3', 'C:/Fluxer')).toBe('C:/Fluxer/plugins/X.vst3');
+	});
+
+	it('virtual devices rank last and brand-only is not loopback', async () => {
+		const {rankEndpointsForDawShare, classifyWindowsEndpoint} = await import('@electron/studio/WindowsAudio');
+		const ranked = rankEndpointsForDawShare([
+			{id: 'vb', name: 'CABLE Output (VB-Audio Virtual Cable)', channels: 2},
+			{id: 'mic', name: 'Microphone (USB)', channels: 1},
+		]);
+		expect(ranked[ranked.length - 1]?.id).toBe('vb');
+		expect(classifyWindowsEndpoint({id: 'rme', name: 'Analog 1/2 (RME Babyface)', channels: 2}).kind).toBe('other');
+		expect(classifyWindowsEndpoint({id: 'lb', name: 'Loopback (RME Babyface)', channels: 2}).kind).toBe('asio-loopback');
+	});
+
+	it('shrinking DAW inputs prunes stale sources; empty clears', () => {
+		const three = applyMultipleShareInputs(defaultStudioProfile(), [
+			renderLoopbackShareInput({id: 'a', name: 'A', channels: 2}),
+			renderLoopbackShareInput({id: 'b', name: 'B', channels: 2}),
+			renderLoopbackShareInput({id: 'c', name: 'C', channels: 2}),
+		]);
+		expect(three.sources.some((src) => src.id === 'daw-share-3')).toBe(true);
+		const one = applyMultipleShareInputs(three, [renderLoopbackShareInput({id: 'a', name: 'A', channels: 2})]);
+		expect(one.sources.some((src) => src.id === 'daw-share-2')).toBe(false);
+		expect(one.routes.some((r) => r.fromId === 'daw-share-2')).toBe(false);
+		const none = applyMultipleShareInputs(three, []);
+		expect(none.dawShare.inputs).toEqual([]);
+		expect(none.dawShare.deviceId).toBeNull();
+		expect(none.sources.some((src) => src.id.startsWith('daw-share'))).toBe(false);
+	});
+
+	it('muted routes do not trigger hazard warnings', () => {
+		const profile = defaultStudioProfile();
+		const withRoute = {
+			...profile,
+			routes: [...profile.routes, {id: 'r-x', fromId: 'daw-share', toId: 'fluxer-voice', enabled: true, gainDb: 0, muted: true}],
+		};
+		expect(validateRouting(withRoute).some((p) => p.kind === 'daw-into-voice-mic')).toBe(false);
+		const unmuted = {
+			...withRoute,
+			routes: withRoute.routes.map((r) => (r.id === 'r-x' ? {...r, muted: false} : r)),
+		};
+		expect(validateRouting(unmuted).some((p) => p.kind === 'daw-into-voice-mic')).toBe(true);
+	});
+});
