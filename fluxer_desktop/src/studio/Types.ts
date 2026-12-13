@@ -131,6 +131,49 @@ export interface DiscordBridgeConfig {
 	readonly gainDb: number;
 }
 
+export interface StudioSettings {
+	/** Internal processing is always 48 kHz stereo; this is the device rate preference. */
+	readonly deviceSampleRate: 'auto' | 44100 | 48000 | 96000;
+	readonly publishSeparateTracks: boolean;
+	readonly musicPreset: boolean;
+	readonly latencyCompensationMs: number;
+	readonly silenceWarningEnabled: boolean;
+	readonly silenceThresholdDb: number;
+	readonly silenceWarnAfterMs: number;
+	readonly powerGraceMs: number;
+	readonly meterFps: number;
+	readonly sceneWidth: number;
+	readonly sceneHeight: number;
+	readonly sceneFps: number;
+	readonly videoBitrateKbps: number;
+	readonly audioBitrateKbps: number;
+	readonly dawChannelPairStart: number;
+	readonly discordGainDb: number;
+	readonly voiceFxDryWet: number;
+	readonly voiceFxBypassed: boolean;
+}
+
+export const DEFAULT_STUDIO_SETTINGS: StudioSettings = {
+	deviceSampleRate: 'auto',
+	publishSeparateTracks: true,
+	musicPreset: true,
+	latencyCompensationMs: 0,
+	silenceWarningEnabled: true,
+	silenceThresholdDb: -70,
+	silenceWarnAfterMs: 3000,
+	powerGraceMs: 10000,
+	meterFps: 30,
+	sceneWidth: 1920,
+	sceneHeight: 1080,
+	sceneFps: 30,
+	videoBitrateKbps: 6000,
+	audioBitrateKbps: 320,
+	dawChannelPairStart: 0,
+	discordGainDb: 0,
+	voiceFxDryWet: 1,
+	voiceFxBypassed: false,
+};
+
 export interface StudioProfile {
 	readonly version: typeof STUDIO_PROFILE_VERSION;
 	readonly sources: ReadonlyArray<StudioSource>;
@@ -145,6 +188,7 @@ export interface StudioProfile {
 	readonly sampleRate: number;
 	/** Crashed-plugin blacklist (classIds/paths), persisted across restarts. */
 	readonly vst3Blacklist: ReadonlyArray<string>;
+	readonly settings: StudioSettings;
 }
 
 export function defaultStudioProfile(): StudioProfile {
@@ -186,5 +230,6 @@ export function defaultStudioProfile(): StudioProfile {
 		discord: {applicationId: null, guildId: null, voiceChannelId: null, tokenSecretName: 'discord-bot-token', gainDb: 0},
 		sampleRate: 48000,
 		vst3Blacklist: [],
+		settings: DEFAULT_STUDIO_SETTINGS,
 	};
 }
