@@ -207,6 +207,11 @@ export class Vst3ChainController {
 	}
 
 	public loadChain(slots: ReadonlyArray<Vst3PluginSlot>): void {
+		this.lastSlots = slots;
+		if (!this.active) {
+			this.setState({status: 'idle', failedSlotIds: [], totalLatencySamples: 0, reason: '非アクティブ（通話外）のため全プラグインをバイパス中'});
+			return;
+		}
 		const active = slots.filter((slot) => slot.enabled && !slot.bypassed);
 		this.pending = new Set(active.map((slot) => slot.id));
 		this.latencyBySlot.clear();
@@ -220,6 +225,35 @@ export class Vst3ChainController {
 			this.transport.send({type: 'load', slotId: slot.id, path: slot.path, stateBase64: slot.stateBase64});
 		}
 		this.armTimeout();
+	}
+
+	private lastSlots: ReadonlyArray<Vst3PluginSlot> = [];
+	private active = true;
+
+	/**
+	 * Power management: when inactive (not in a call) every plugin is
+	 * bypassed and unloaded so the helper can exit and return memory.
+	 * Reactivating reloads the last chain; audio passes dry until the
+	 * chain reports active, so waking never blocks the call.
+	 */
+	public setActive(active: boolean): void {
+		if (active === this.active) return;
+		this.active = active;
+		if (!active) {
+			if (this.timer != null) clearTimeout(this.timer);
+			for (const slot of this.lastSlots) {
+				if (slot.enabled && !slot.bypassed) {
+					this.transport.send({type: 'set-bypass', slotId: slot.id, bypassed: true});
+					this.transport.send({type: 'unload', slotId: slot.id});
+				}
+			}
+			this.pending.clear();
+			this.latencyBySlot.clear();
+			this.failed.clear();
+			this.setState({status: 'idle', failedSlotIds: [], totalLatencySamples: 0, reason: '非アクティブ（通話外）のため全プラグインをバイパス中'});
+			return;
+		}
+		this.loadChain(this.lastSlots);
 	}
 
 	public dispose(): void {

@@ -168,6 +168,14 @@ instead of blocking, so work in progress is never lost.
 - Profile saves are atomic with backup; portable preflight refuses
   silent fallback. Windows-only CI keeps the build surface small.
 
+- CPU/memory: activity-based power management
+  (`src/studio/Activity.ts`). Not in a call = all VST3 plugins
+  bypassed and unloaded (helper exits, memory returned), Voice FX /
+  DAW capture / compositing / meters inactive. Only the paths in use
+  wake; deactivation is debounced (10 s grace) to avoid load/unload
+  thrash, activation is immediate and audio passes dry until the
+  chain is active, so savings never risk call stability.
+
 ## 7. Change log
 
 - 2026-12-13: portable-release CI made Windows-first (x64/arm64) with explicit Rust setup; mac/Linux entries parked with their prerequisites documented in the workflow header.

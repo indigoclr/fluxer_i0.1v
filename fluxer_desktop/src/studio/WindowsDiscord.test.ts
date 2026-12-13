@@ -164,3 +164,60 @@ describe('stability helpers', () => {
 		expect(watchdog.isAlive(4001)).toBe(false);
 	});
 });
+
+import {IDLE_ACTIVITY, powerPlanFor, PowerManager} from './Activity';
+
+describe('activity power management', () => {
+	it('keeps everything inactive while not in a call', () => {
+		const plan = powerPlanFor(IDLE_ACTIVITY);
+		expect(plan.vst3Active).toBe(false);
+		expect(plan.voiceFxActive).toBe(false);
+		expect(plan.dawCaptureActive).toBe(false);
+		expect(plan.sceneCompositingActive).toBe(false);
+		expect(plan.discordAdapterActive).toBe(false);
+		expect(plan.meterFps).toBe(0);
+	});
+
+	it('wakes only what the activity needs', () => {
+		const call = powerPlanFor({...IDLE_ACTIVITY, inCall: true});
+		expect(call.vst3Active).toBe(true);
+		expect(call.dawCaptureActive).toBe(false);
+		const share = powerPlanFor({...IDLE_ACTIVITY, inCall: true, liveSharing: true, discordSending: true});
+		expect(share.dawCaptureActive).toBe(true);
+		expect(share.discordAdapterActive).toBe(true);
+	});
+
+	it('activates immediately but deactivates after the grace period', () => {
+		const manager = new PowerManager({graceMs: 10000});
+		expect(manager.update({...IDLE_ACTIVITY, inCall: true}, 0).vst3Active).toBe(true);
+		expect(manager.update(IDLE_ACTIVITY, 1000).vst3Active).toBe(true);
+		expect(manager.update(IDLE_ACTIVITY, 5000).vst3Active).toBe(true);
+		expect(manager.update(IDLE_ACTIVITY, 11001).vst3Active).toBe(false);
+	});
+
+	it('bypasses and unloads all plugins when deactivated, reloads on wake', () => {
+		const sent: Array<Vst3HelperRequest> = [];
+		const controller = new Vst3ChainController(
+			{send: (r) => sent.push(r), onEvent: () => {}, dispose: () => {}},
+			{timeoutMs: 1000},
+		);
+		const slots = Array.from({length: 12}, (_, i) => ({
+			id: `slot-${i}`,
+			classId: null,
+			name: `Plugin ${i}`,
+			path: `/vst3/${i}.vst3`,
+			enabled: true,
+			bypassed: false,
+			stateBase64: null,
+		}));
+		controller.loadChain(slots);
+		sent.length = 0;
+		controller.setActive(false);
+		expect(sent.filter((r) => r.type === 'unload')).toHaveLength(12);
+		expect(controller.getState().status).toBe('idle');
+		sent.length = 0;
+		controller.setActive(true);
+		expect(sent.filter((r) => r.type === 'load')).toHaveLength(12);
+		controller.dispose();
+	});
+});
