@@ -5,7 +5,16 @@ import {getConfiguredUserDataPaths, isPortableMode} from '@electron/common/UserD
 import {dawShareOptionsForPlatform, validateDawShareConfig} from '@electron/studio/DawShare';
 import {validateRouting} from '@electron/studio/Mixer';
 import {loadStudioProfile, migrateStudioProfile, saveStudioProfile} from '@electron/studio/ProfileStore';
+import {discordInviteUrl, isPlausibleApplicationId, isPlausibleBotToken} from '@electron/studio/DiscordSetup';
 import {scanVst3Folders, standardVst3Folders} from '@electron/studio/Vst3Host';
+import {
+	applyProToolsSharePreset,
+	type ClassifiedEndpoint,
+	rankEndpointsForProTools,
+	type WindowsCaptureEndpoint,
+} from '@electron/studio/WindowsAudio';
+import {clearStudioSecret, getStudioSecret, hasStudioSecret, setStudioSecret} from '@electron/main/StudioSecrets';
+import {openStudioWindow} from '@electron/main/StudioWindow';
 import {ipcMain} from 'electron';
 
 const logger = createChildLogger('StudioIpc');
@@ -24,6 +33,13 @@ export const STUDIO_IPC_CHANNELS = Object.freeze({
 	scanVst3: 'fluxer-studio:scan-vst3',
 	dawShareOptions: 'fluxer-studio:daw-share-options',
 	portableStatus: 'fluxer-studio:portable-status',
+	discordStatus: 'fluxer-studio:discord-status',
+	discordSetToken: 'fluxer-studio:discord-set-token',
+	discordClearToken: 'fluxer-studio:discord-clear-token',
+	discordInviteUrl: 'fluxer-studio:discord-invite-url',
+	classifyEndpoints: 'fluxer-studio:classify-endpoints',
+	applyProToolsPreset: 'fluxer-studio:apply-protools-preset',
+	openWindow: 'fluxer-studio:open-window',
 });
 
 let registered = false;
@@ -73,5 +89,53 @@ export function registerStudioIpcHandlers(): void {
 			portableIssue: configured?.portableIssue ?? null,
 		};
 	});
+	const tokenName = (): string => loadStudioProfile(dataBase()).profile.discord.tokenSecretName;
+	ipcMain.handle(STUDIO_IPC_CHANNELS.discordStatus, () => ({
+		hasToken: hasStudioSecret(dataBase(), tokenName()),
+		decryptable: getStudioSecret(dataBase(), tokenName()) != null,
+	}));
+	ipcMain.handle(STUDIO_IPC_CHANNELS.discordSetToken, (_event, raw: unknown) => {
+		if (typeof raw !== 'string' || !isPlausibleBotToken(raw)) {
+			return {ok: false, error: 'トークンの形式が正しくありません。Developer Portalで発行したBotトークンを貼り付けてください。'};
+		}
+		try {
+			setStudioSecret(dataBase(), tokenName(), raw.trim());
+			return {ok: true};
+		} catch (error) {
+			return {ok: false, error: error instanceof Error ? error.message : '保存に失敗しました。'};
+		}
+	});
+	ipcMain.handle(STUDIO_IPC_CHANNELS.discordClearToken, () => {
+		clearStudioSecret(dataBase(), tokenName());
+		return {ok: true};
+	});
+	ipcMain.handle(STUDIO_IPC_CHANNELS.discordInviteUrl, (_event, raw: unknown) => {
+		if (typeof raw !== 'string' || !isPlausibleApplicationId(raw)) {
+			return {ok: false, error: 'Application ID（17〜20桁の数字）を入力してください。'};
+		}
+		return {ok: true, url: discordInviteUrl(raw)};
+	});
+	ipcMain.handle(STUDIO_IPC_CHANNELS.classifyEndpoints, (_event, raw: unknown) => {
+		const endpoints = (Array.isArray(raw) ? raw : []).filter(
+			(e): e is WindowsCaptureEndpoint =>
+				e != null && typeof e === 'object' && typeof (e as WindowsCaptureEndpoint).id === 'string',
+		);
+		return rankEndpointsForProTools(endpoints);
+	});
+	ipcMain.handle(STUDIO_IPC_CHANNELS.applyProToolsPreset, (_event, raw: unknown) => {
+		const endpoint = raw as ClassifiedEndpoint;
+		const current = loadStudioProfile(dataBase()).profile;
+		const profile = applyProToolsSharePreset(current, endpoint);
+		saveStudioProfile(dataBase(), profile);
+		logger.info('Applied Pro Tools Share preset', {inputKind: endpoint.inputKind});
+		return {profile, problems: validateRouting(profile).map((problem) => problem.message)};
+	});
+	ipcMain.handle(STUDIO_IPC_CHANNELS.openWindow, () => {
+		openStudioWindow();
+		return {ok: true};
+	});
+	if (process.argv.includes('--fluxer-studio')) {
+		openStudioWindow();
+	}
 	logger.info('Studio IPC handlers registered', {portable: isPortableMode()});
 }

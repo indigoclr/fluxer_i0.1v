@@ -77,3 +77,12 @@ full, or the path is too long, Fluxer explains the problem and offers:
 Fluxer never silently switches to the standard folder. Note that a folder
 chosen in this dialog is used for that launch; to keep using it, start
 Fluxer with `--fluxer-portable-data=<path>` as shown above.
+
+## Unsigned Windows builds
+
+Test builds are currently unsigned (no code-signing certificate).
+Windows SmartScreen will warn on first launch ("Windows protected
+your PC"); choose "More info" → "Run anyway" only for builds whose
+SHA-256 you verified against the published checksum. Signing via
+Azure Trusted Signing can be added in CI later without changing the
+portable layout.

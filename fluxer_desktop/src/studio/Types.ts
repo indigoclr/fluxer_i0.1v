@@ -117,6 +117,7 @@ export interface DawShareConfig {
 }
 
 export interface DiscordBridgeConfig {
+	readonly applicationId: string | null;
 	readonly guildId: string | null;
 	readonly voiceChannelId: string | null;
 	/** Name of the secret in the OS credential store / encrypted backup. */
@@ -174,7 +175,7 @@ export function defaultStudioProfile(): StudioProfile {
 		activeSceneId: 'scene-main',
 		voiceFx: {inputDeviceId: null, processors: [], vst3Slots: [], dryWet: 1, bypassed: false},
 		dawShare: {inputKind: 'virtual-device', deviceId: null, channelPair: [0, 1]},
-		discord: {guildId: null, voiceChannelId: null, tokenSecretName: 'discord-bot-token', gainDb: 0},
+		discord: {applicationId: null, guildId: null, voiceChannelId: null, tokenSecretName: 'discord-bot-token', gainDb: 0},
 		sampleRate: 48000,
 	};
 }

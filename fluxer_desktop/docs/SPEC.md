@@ -132,7 +132,24 @@ instead of blocking, so work in progress is never lost.
   real VST3 plugins, Discord server, Fluxer stereo end to end.
 - Full workspace build/typecheck (needs Node 26 + pnpm + Rust).
 
+## 6.1 Windows-first completion (2026-12-13)
+
+- Pro Tools Share: Windows capture endpoints are classified and ranked
+  (ASIO loopback > virtual cable > WASAPI loopback); the preset routes
+  the chosen stereo input into the live bus for Fluxer Live + Discord,
+  never into the voice call (`src/studio/WindowsAudio.ts`).
+- Discord Bot: token is entered in the studio settings window
+  (`--fluxer-studio`), encrypted with Electron safeStorage (DPAPI on
+  Windows) inside the portable data folder, never stored in the
+  profile; invite URL uses minimum permissions
+  (`src/studio/DiscordSetup.ts`, `src/main/StudioSecrets.ts`).
+  Note: safeStorage keys are host-bound, so the token must be
+  re-entered when the portable folder moves to another PC.
+- Builds are unsigned for now (no certificate); SmartScreen guidance
+  is in `PORTABLE.md`. Verify SHA-256 before running.
+
 ## 7. Change log
 
+- 2026-12-13: Windows-first completion (Pro Tools preset, Discord token entry, studio window, unsigned-build note).
 - 2026-12-13: spec created from the implemented patch series above.
   Update this section with every behaviour change, newest first.
