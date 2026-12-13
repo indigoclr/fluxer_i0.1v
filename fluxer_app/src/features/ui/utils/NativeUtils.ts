@@ -27,10 +27,6 @@ export function isDesktop(): boolean {
 	return isElectron();
 }
 
-export function isCanaryDesktop(): boolean {
-	return getElectronAPI()?.buildChannel === 'canary';
-}
-
 export type NativePlatform = 'macos' | 'windows' | 'linux' | 'unknown';
 
 const normalizePlatform = (platform: string | null | undefined): NativePlatform => {
