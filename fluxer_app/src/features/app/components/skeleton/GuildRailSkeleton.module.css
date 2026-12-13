@@ -262,3 +262,15 @@
 	width: 1.75rem;
 	color: currentColor;
 }
+
+.outageSlot {
+	min-height: var(--guild-list-item-box-size);
+}
+
+.sectionTrailingGap {
+	padding-bottom: var(--guild-list-item-gap);
+}
+
+.itemsTrailingGapCancel {
+	margin-bottom: calc(-1 * var(--guild-list-item-gap));
+}
