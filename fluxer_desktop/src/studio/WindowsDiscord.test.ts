@@ -165,7 +165,7 @@ describe('stability helpers', () => {
 	});
 });
 
-import {IDLE_ACTIVITY, powerPlanFor, PowerManager} from './Activity';
+import {ActivityAggregator, IDLE_ACTIVITY, powerPlanFor, PowerManager} from './Activity';
 
 describe('activity power management', () => {
 	it('keeps everything inactive while not in a call', () => {
@@ -193,6 +193,34 @@ describe('activity power management', () => {
 		expect(monitor.voiceFxActive).toBe(true);
 		expect(monitor.meterFps).toBeGreaterThan(0);
 		expect(monitor.discordAdapterActive).toBe(false);
+	});
+
+	it('voice connection owns inCall; UI surfaces cannot clear it', () => {
+		const agg = new ActivityAggregator();
+		// Joining a voice channel starts the engine (regression:
+		// nothing reported inCall on join, engine stayed stopped).
+		expect(agg.update({source: 'voice', inCall: true}).inCall).toBe(true);
+		expect(agg.activeSources()).toContain('voice-channel');
+		// Closing mixer/settings (monitor mode off) keeps the call.
+		agg.update({source: 'mixer', studioUiVisible: true});
+		expect(agg.update({source: 'mixer', studioUiVisible: false}).inCall).toBe(true);
+		expect(agg.state.studioUiVisible).toBe(false);
+		// Manual test toggle off does not end the real call either.
+		expect(agg.update({source: 'test', inCall: false}).inCall).toBe(true);
+		// Leaving the channel clears only the voice flag.
+		expect(agg.update({source: 'voice', inCall: false}).inCall).toBe(false);
+	});
+
+	it('manual test and monitor visibility are independent per surface', () => {
+		const agg = new ActivityAggregator();
+		agg.update({source: 'test', inCall: true});
+		agg.update({source: 'settings', studioUiVisible: true});
+		agg.update({source: 'mixer', studioUiVisible: true});
+		// Settings closes while mixer stays open: still visible.
+		expect(agg.update({source: 'settings', studioUiVisible: false}).studioUiVisible).toBe(true);
+		// Voice disconnect does not clear the manual test call.
+		expect(agg.update({source: 'voice', inCall: false}).inCall).toBe(true);
+		expect(agg.reset()).toEqual(IDLE_ACTIVITY);
 	});
 
 	it('activates immediately but deactivates after the grace period', () => {
