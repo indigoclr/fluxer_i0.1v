@@ -49,12 +49,22 @@ impl Default for Settings {
 }
 
 #[derive(Clone, Debug, Default)]
+pub struct DawInputConfig {
+    pub input_kind: String,
+    pub device_id: Option<String>,
+    pub target_process_id: Option<u32>,
+}
+
+#[derive(Clone, Debug, Default)]
 pub struct DawConfig {
     pub input_kind: String,
     pub device_id: Option<String>,
     pub channel_pair: [usize; 2],
     /// Optional target process for WASAPI process loopback (app capture).
     pub target_process_id: Option<u32>,
+    /// All simultaneously selected inputs across capture / render
+    /// loopback / process loopback groups (empty = primary only).
+    pub inputs: Vec<DawInputConfig>,
 }
 
 #[derive(Clone, Debug)]
@@ -97,6 +107,7 @@ impl Default for EngineConfig {
                 device_id: None,
                 channel_pair: [0, 1],
                 target_process_id: None,
+                inputs: Vec::new(),
             },
             mic_device_id: None,
             settings: Settings::default(),
@@ -217,6 +228,19 @@ impl EngineConfig {
             }
             config.daw.target_process_id =
                 daw.get("targetProcessId").and_then(Value::as_u64).map(|v| v as u32);
+            if let Some(inputs) = daw.get("inputs").and_then(Value::as_array) {
+                config.daw.inputs = inputs
+                    .iter()
+                    .map(|input| DawInputConfig {
+                        input_kind: str_of(input.get("inputKind")).unwrap_or_default(),
+                        device_id: str_of(input.get("deviceId")),
+                        target_process_id: input
+                            .get("targetProcessId")
+                            .and_then(Value::as_u64)
+                            .map(|v| v as u32),
+                    })
+                    .collect();
+            }
         }
         config.own_process_id = profile.get("ownProcessId").and_then(Value::as_u64).map(|v| v as u32);
         config
