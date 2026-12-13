@@ -8,7 +8,7 @@ function hostedMarketingUrl(path: string): string | null {
 	return RuntimeConfig.isSelfHosted() ? null : marketingUrl(path);
 }
 
-const CHANNEL_SCOPE_ROOTS: ReadonlySet<string> = new Set(['@me', '@favorites', '@explore', '@discover']);
+const CHANNEL_SCOPE_ROOTS: ReadonlySet<string> = new Set(['@me', '@favorites']);
 
 function channelsRoot(pathname: string): string | null {
 	return pathname.startsWith('/channels/') ? (pathname.split('/')[2] ?? '') : null;
@@ -34,8 +34,6 @@ export const Routes = {
 	THEME_LOGIN: '/theme/:themeId/login',
 	ME: '/channels/@me',
 	FAVORITES: '/channels/@favorites',
-	DISCOVER: '/channels/@explore',
-	LEGACY_DISCOVER: '/channels/@discover',
 	BOOKMARKS: '/bookmarks',
 	MENTIONS: '/mentions',
 	NOTIFICATIONS: '/notifications',
@@ -76,8 +74,6 @@ export const Routes = {
 	isDMRoute: (pathname: string) => pathname.startsWith('/channels/@me'),
 	isHomeRoute: (pathname: string) => Routes.isDMRoute(pathname) || Routes.isSpecialPage(pathname),
 	isFavoritesRoute: (pathname: string) => pathname.startsWith('/channels/@favorites'),
-	isDiscoverRoute: (pathname: string) =>
-		pathname.startsWith(Routes.DISCOVER) || pathname.startsWith(Routes.LEGACY_DISCOVER),
 	isChannelRoute: (pathname: string) => {
 		const root = channelsRoot(pathname);
 		return root !== null && (!root.startsWith('@') || CHANNEL_SCOPE_ROOTS.has(root));
