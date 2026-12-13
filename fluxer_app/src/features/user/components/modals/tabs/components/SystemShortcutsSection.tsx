@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import {CANARY_DESKTOP_ENTRY_NAME, DESKTOP_ENTRY_NAME} from '@app/features/app/config/I18nDisplayConstants';
+import {DESKTOP_ENTRY_NAME} from '@app/features/app/config/I18nDisplayConstants';
 import RuntimeConfig from '@app/features/app/state/RuntimeConfig';
 import {TRY_AGAIN_DESCRIPTOR} from '@app/features/i18n/utils/CommonMessageDescriptors';
 import GlobalShortcuts from '@app/features/input/state/GlobalShortcuts';
@@ -9,7 +9,6 @@ import {Button} from '@app/features/ui/button/Button';
 import * as TextCopyCommands from '@app/features/ui/commands/TextCopyCommands';
 import {Switch} from '@app/features/ui/components/form/FormSwitch';
 import {Spinner} from '@app/features/ui/components/Spinner';
-import {isCanaryDesktop} from '@app/features/ui/utils/NativeUtils';
 import {WarningAlert} from '@app/features/ui/warning_alert/WarningAlert';
 import styles from '@app/features/user/components/modals/tabs/KeybindsTab.module.css';
 import type {I18n, MessageDescriptor} from '@lingui/core';
@@ -309,7 +308,7 @@ function getHyprlandConfBindLines(portalAppId: string, actions: ReadonlyArray<st
 }
 
 function getDesktopEntryName(): string {
-	return isCanaryDesktop() ? CANARY_DESKTOP_ENTRY_NAME : DESKTOP_ENTRY_NAME;
+	return DESKTOP_ENTRY_NAME;
 }
 
 function getPushToTalkUnassignedText(i18n: I18n): string {
