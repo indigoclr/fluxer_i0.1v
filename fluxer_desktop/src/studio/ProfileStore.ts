@@ -54,12 +54,31 @@ export function migrateStudioProfile(raw: unknown): StudioProfile {
 		// Gate only: legacy non-gate processors are dropped on load.
 		settings: {...defaults.settings, ...(isRecord(raw.settings) ? raw.settings : {})},
 	};
+	// Fill fields added after profile v1 so old profiles keep loading.
+	const withDefaults: StudioProfile = {
+		...merged,
+		sources: merged.sources.map((source) => ({
+			channelPairStart: 0,
+			mono: false,
+			silenceThresholdDb: -70,
+			latencyCompensationMs: 0,
+			shareDestination: 'both' as const,
+			trackName: '',
+			trackEnabled: true,
+			...source,
+		})),
+		strips: merged.strips.map((strip) => ({
+			monitorGainDb: 0,
+			busAssignment: 'mix' as const,
+			...strip,
+		})),
+	};
 	// A token must never ride along in the profile, even if a hand-edited
 	// or imported file contains one.
-	const discord = {...merged.discord} as Record<string, unknown>;
+	const discord = {...withDefaults.discord} as Record<string, unknown>;
 	delete discord.token;
 	delete discord.botToken;
-	return {...merged, discord: discord as unknown as StudioProfile['discord']};
+	return {...withDefaults, discord: discord as unknown as StudioProfile['discord']};
 }
 
 function readProfileFile(file: string): StudioProfile {
