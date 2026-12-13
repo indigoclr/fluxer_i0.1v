@@ -36,6 +36,7 @@ import type {User} from '@app/features/user/models/User';
 import UserSettings from '@app/features/user/state/UserSettings';
 import * as NicknameUtils from '@app/features/user/utils/NicknameUtils';
 import {LazyVoiceAudioSettingsMenu} from '@app/features/voice/components/LazyVoiceComponents';
+import {getStudioApi, StudioMixerButton, StudioMixerHost} from '@app/features/voice/components/mixer/StudioMixerPanel';
 import {VoiceConnectionStatus} from '@app/features/voice/components/VoiceConnectionStatus';
 import {getEffectiveAudioState} from '@app/features/voice/engine/VoiceEffectiveAudioState';
 import VoiceRuntime from '@app/features/voice/engine/VoiceRuntime';
@@ -461,6 +462,18 @@ const UserAreaInner = observer(
 								</div>
 							</FocusRing>
 						</Tooltip>
+						{getStudioApi() != null && (
+							<Tooltip text="ミキサー (Ctrl+Shift+M)" data-flx="app.user-area.user-area-inner.tooltip.mixer">
+								<FocusRing offset={-2} data-flx="app.user-area.user-area-inner.focus-ring.mixer">
+									<StudioMixerButton
+										className={styles.controlButton}
+										activeClassName={styles.active}
+										iconClassName={styles.controlIcon}
+										data-flx="app.user-area.user-area-inner.studio-mixer-button"
+									/>
+								</FocusRing>
+							</Tooltip>
+						)}
 						<Tooltip
 							text={() => (
 								<TooltipWithKeybind
@@ -505,6 +518,7 @@ const UserAreaInner = observer(
 						</Tooltip>
 					</div>
 				</div>
+			<StudioMixerHost data-flx="app.user-area.user-area-inner.studio-mixer-host" />
 			</section>
 		);
 	},
