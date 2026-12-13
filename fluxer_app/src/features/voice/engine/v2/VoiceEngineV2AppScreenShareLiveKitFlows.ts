@@ -28,6 +28,10 @@ import {
 import {createDeviceReplacementTracks} from '@app/features/voice/engine/voice_screen_share_manager/DeviceMediaCapture';
 import {createDisplayScreenShareTracks} from '@app/features/voice/engine/voice_screen_share_manager/DisplayMediaCapture';
 import {
+	hasStudioProfileBridge,
+	loadStudioRegionCropSettings,
+} from '@app/features/voice/engine/voice_screen_share_manager/RegionCrop';
+import {
 	ensureNativeCameraPermissionForDeviceShare,
 	ensureNativeMediaPermission,
 	ensureNativeMicrophonePermissionForDeviceShare,
@@ -335,12 +339,25 @@ export class VoiceEngineV2AppScreenShareLiveKitFlows {
 		if (enabled) this.adapter.setStreamingPriorityInternal(true);
 		try {
 			const requestedPublishOptions = await this.adapter.getEffectivePublishOptionsInternal(enabled, publishOptions);
-			await participant.setScreenShareEnabled(
-				enabled,
-				withScreenShareAudioCaptureConstraints(restOptions),
-				requestedPublishOptions,
-				SCREEN_SHARE_AUDIO_PUBLISH_OPTIONS,
-			);
+			// Region crop: LiveKit's setScreenShareEnabled captures
+			// internally, so a cropped share must capture + publish
+			// manually (createDisplayScreenShareTracks applies the crop
+			// and fails closed). Stop still goes through
+			// setScreenShareEnabled(false), which unpublishes by source.
+			const regionCropEnabled =
+				enabled &&
+				hasStudioProfileBridge() &&
+				(await loadStudioRegionCropSettings().catch(() => null))?.enabled === true;
+			if (regionCropEnabled) {
+				await this.startRegionCroppedDisplayShare(participant, restOptions, requestedPublishOptions);
+			} else {
+				await participant.setScreenShareEnabled(
+					enabled,
+					withScreenShareAudioCaptureConstraints(restOptions),
+					requestedPublishOptions,
+					SCREEN_SHARE_AUDIO_PUBLISH_OPTIONS,
+				);
+			}
 			const effectivePublishOptions = enabled
 				? (await this.enforcePublishCodecPolicy(participant, requestedPublishOptions)).effectivePublishOptions
 				: requestedPublishOptions;
@@ -356,6 +373,35 @@ export class VoiceEngineV2AppScreenShareLiveKitFlows {
 			await this.adapter.reconcileScreenShareCodecInternal(room);
 		} catch (error) {
 			await this.handleSetEnabledFailure(room, participant, enabled, stopCleanupSnapshot, applyState, playSound, error);
+		}
+	}
+
+	private async startRegionCroppedDisplayShare(
+		participant: LocalParticipant,
+		options: ScreenShareCaptureOptions,
+		requestedPublishOptions: TrackPublishOptions | undefined,
+	): Promise<void> {
+		const tracks = await createDisplayScreenShareTracks(withScreenShareAudioCaptureConstraints(options));
+		const published: Array<MediaStreamTrack> = [];
+		try {
+			await participant.publishTrack(tracks.videoTrack, {
+				...requestedPublishOptions,
+				source: Track.Source.ScreenShare,
+				stream: VoiceTrackSource.ScreenShare,
+			});
+			published.push(tracks.videoTrack);
+			if (tracks.audioTrack) {
+				prepareHighFidelityScreenShareAudioTrack(tracks.audioTrack);
+				await participant.publishTrack(tracks.audioTrack, SCREEN_SHARE_AUDIO_PUBLISH_OPTIONS);
+				published.push(tracks.audioTrack);
+			}
+		} catch (error) {
+			for (const track of published) {
+				await participant.unpublishTrack(track).catch(() => undefined);
+			}
+			stopMediaTrack(tracks.videoTrack);
+			stopMediaTrack(tracks.audioTrack);
+			throw error;
 		}
 	}
 
