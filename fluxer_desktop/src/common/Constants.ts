@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import {BUILD_CHANNEL, type BuildChannel} from '@electron/common/BuildChannel';
 import {
 	DESKTOP_LOCAL_APP_HOST,
 	DESKTOP_LOCAL_APP_ORIGIN,
@@ -8,28 +7,9 @@ import {
 	DESKTOP_LOCAL_APP_URL,
 } from '@fluxer/desktop_ipc/src/LocalAppRouteContract';
 
-const CHANNEL_APP_PROTOCOLS: Record<BuildChannel, string> = {
-	stable: 'fluxer',
-	canary: 'fluxer',
-	development: 'fluxer-development',
-};
-export const APP_PROTOCOL = CHANNEL_APP_PROTOCOLS[BUILD_CHANNEL];
+export const APP_PROTOCOL = 'fluxer';
 export const STABLE_APP_URL = 'https://web.fluxer.app';
-const CANARY_APP_URL = 'https://web.canary.fluxer.app';
-const DEVELOPMENT_APP_URL = 'http://localhost:8088';
-export const CHANNEL_APP_URLS: Record<BuildChannel, string> = {
-	stable: STABLE_APP_URL,
-	canary: CANARY_APP_URL,
-	development: DEVELOPMENT_APP_URL,
-};
-export const LOCAL_DEVELOPMENT_INSTANCE_URL = BUILD_CHANNEL === 'development' ? DEVELOPMENT_APP_URL : null;
-export const DOWNLOAD_PAGE_URLS: Record<BuildChannel, string> = {
-	stable: 'https://fluxer.com/download',
-	canary: 'https://canary.fluxer.com/download',
-	development: 'http://localhost:8088/download',
-};
 export const STABLE_MIGRATED_APP_ORIGIN = 'https://fluxer.com';
-export const CANARY_MIGRATED_APP_ORIGIN = 'https://canary.fluxer.com';
 export const DESKTOP_APP_SCHEME = DESKTOP_LOCAL_APP_SCHEME;
 export const DESKTOP_APP_HOST = DESKTOP_LOCAL_APP_HOST;
 export const DESKTOP_APP_ORIGIN = DESKTOP_LOCAL_APP_ORIGIN;
