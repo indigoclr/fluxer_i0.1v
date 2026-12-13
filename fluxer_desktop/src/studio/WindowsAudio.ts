@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import type {DawShareInputKind, Route, StudioProfile, StudioSource} from './Types';
+import type {DawShareInputKind, Route, ShareInputGroup, ShareInputSelection, StudioProfile, StudioSource} from './Types';
 
 /**
  * Windows-first DAW Share input handling.
@@ -79,7 +79,7 @@ export function classifyWindowsEndpoint(endpoint: WindowsCaptureEndpoint): Class
 			kind: 'virtual-device',
 			inputKind: 'virtual-device',
 			hearsExclusiveDaw: true,
-			note: 'Virtual cable. Route a DAW aux send (or second playback engine) into it.',
+			note: '仮想デバイスは非対応です（推奨・既定にしません）。IFループバック入力ペアかプロセスループバックを選んでください。',
 		};
 	}
 	if (ASIO_LOOPBACK_HINTS.some((hint) => name.includes(hint)) && !MIC_HINTS.some((hint) => name.includes(hint))) {
@@ -141,6 +141,66 @@ export function rankEndpointsForDawShare(
 		);
 }
 
+/** Unified selectable input across the three groups shown in the UI. */
+export interface ShareInput extends ClassifiedEndpoint {
+	readonly group: ShareInputGroup;
+	readonly targetProcessId: number | null;
+	readonly targetProcessName: string | null;
+}
+
+export function captureShareInput(endpoint: ClassifiedEndpoint): ShareInput {
+	return {...endpoint, group: 'capture', targetProcessId: null, targetProcessName: null};
+}
+
+/** A render (output) endpoint taken as input via WASAPI loopback. */
+export function renderLoopbackShareInput(endpoint: WindowsCaptureEndpoint): ShareInput {
+	return {
+		...endpoint,
+		kind: 'wasapi-loopback',
+		inputKind: 'wasapi-loopback',
+		hearsExclusiveDaw: false,
+		stereo: endpoint.channels >= 2,
+		note: '出力デバイスのループバック（WASAPI共有モード）。この出力へ再生される音を取り込みます。ASIO排他出力のDAWは聞こえません（無音警告対象）。',
+		group: 'render-loopback',
+		targetProcessId: null,
+		targetProcessName: null,
+	};
+}
+
+/** A running app (e.g. the DAW) taken as input via process loopback. */
+export function processLoopbackShareInput(process: {
+	pid: number;
+	name: string;
+	title?: string;
+}): ShareInput {
+	const label = process.title ? `${process.title} (${process.name})` : process.name;
+	return {
+		id: `process:${process.pid}:${process.name}`,
+		name: label,
+		channels: 2,
+		kind: 'wasapi-loopback',
+		inputKind: 'wasapi-process-loopback',
+		hearsExclusiveDaw: false,
+		stereo: true,
+		note: 'アプリ出力のプロセスループバック（子プロセス含む、自プロセスツリー除外）。DAWがASIO排他出力の場合は聞こえません（無音警告対象）。その場合はIFループバック入力ペアを選んでください。',
+		group: 'process-loopback',
+		targetProcessId: process.pid,
+		targetProcessName: process.name,
+	};
+}
+
+export function toSelection(input: ShareInput): ShareInputSelection {
+	return {
+		id: input.id,
+		group: input.group,
+		inputKind: input.inputKind,
+		name: input.name,
+		deviceId: input.group === 'process-loopback' ? null : input.id,
+		targetProcessId: input.targetProcessId,
+		targetProcessName: input.targetProcessName,
+	};
+}
+
 export const DAW_SHARE_SOURCE_ID = 'daw-share';
 
 /**
@@ -148,13 +208,25 @@ export const DAW_SHARE_SOURCE_ID = 'daw-share';
  * Share source, routed into the live bus (Fluxer Live Share + Discord)
  * and never into the voice-mic destination. Idempotent.
  */
-export function applyDawSharePreset(profile: StudioProfile, endpoint: ClassifiedEndpoint): StudioProfile {
+export function applyDawSharePreset(
+	profile: StudioProfile,
+	endpoint: ClassifiedEndpoint & Partial<Pick<ShareInput, 'group' | 'targetProcessId' | 'targetProcessName'>>,
+): StudioProfile {
+	const input: ShareInput = {
+		...endpoint,
+		group: endpoint.group ?? 'capture',
+		targetProcessId: endpoint.targetProcessId ?? null,
+		targetProcessName: endpoint.targetProcessName ?? null,
+	};
 	const source: StudioSource = {
 		id: DAW_SHARE_SOURCE_ID,
 		kind: 'daw-share',
 		name: 'DAW出力共有',
 		enabled: true,
-		deviceId: endpoint.id,
+		deviceId: input.group === 'process-loopback' ? null : endpoint.id,
+		inputKind: endpoint.inputKind,
+		targetProcessId: input.targetProcessId,
+		targetProcessName: input.targetProcessName,
 		channelPairStart: 0,
 		mono: false,
 		silenceThresholdDb: -70,
@@ -187,7 +259,15 @@ export function applyDawSharePreset(profile: StudioProfile, endpoint: Classified
 		sources,
 		strips,
 		routes,
-		dawShare: {inputKind: endpoint.inputKind, deviceId: endpoint.id, inputDeviceIds: [endpoint.id], channelPair: [0, 1]},
+		dawShare: {
+			inputKind: endpoint.inputKind,
+			deviceId: input.group === 'process-loopback' ? null : endpoint.id,
+			inputDeviceIds: [endpoint.id],
+			channelPair: [0, 1],
+			targetProcessId: input.targetProcessId,
+			targetProcessName: input.targetProcessName,
+			inputs: [toSelection(input)],
+		},
 	};
 }
 
@@ -196,14 +276,15 @@ export const DAW_SHARE_SETUP_GUIDE_JA: ReadonlyArray<string> = [
 	'IFにループバックがある場合: IFのミキサー（TotalMix / Focusrite Control 等）で、DAW の出力ペア（通常 Out 1-2）をループバック入力へ送ります。',
 	'ループバックが無い場合: 仮想ケーブル等のドライバは使いません。IFの出力ペアを空き入力ペアへケーブルで戻す（ハードウェア・ループバック）か、ループバック搭載IFの入力ペアを選んでください。',
 	'この画面の「DAW出力共有」入力で、そのループバック入力のステレオペアを選びます。',
-	'WASAPIループバック（ステレオミキサー）は共有モードのみで、排他ASIO中のDAWは聞こえません。無音の場合はここが原因です。',
+	'DAWの出力そのものを入力にできます: 「アプリ出力」でDAWアプリを選ぶ（プロセスループバック）か、「出力デバイスのループバック」でDAWの出力先デバイスを選んでください。',
+	'ただしWASAPIループバックは共有モードのみで、排他ASIO中のDAWは聞こえません。無音警告が出たらIFループバック入力ペアへ切り替えてください。',
 	'DAW Shareは通話マイクとは独立経路です。ゲート・ノイズ処理・エコー除去・AGCはかかりません。',
 ];
 
 /** Apply multiple simultaneously selected DAW/app inputs as mixer sources. */
 export function applyMultipleShareInputs(
 	profile: StudioProfile,
-	endpoints: ReadonlyArray<ClassifiedEndpoint>,
+	endpoints: ReadonlyArray<ClassifiedEndpoint & Partial<Pick<ShareInput, 'group' | 'targetProcessId' | 'targetProcessName'>>>,
 ): StudioProfile {
 	let next = profile;
 	for (const [index, endpoint] of endpoints.entries()) {
@@ -217,7 +298,17 @@ export function applyMultipleShareInputs(
 			kind: 'daw-share',
 			name: endpoint.name,
 			enabled: true,
-			deviceId: endpoint.id,
+			deviceId: endpoint.group === 'process-loopback' ? null : endpoint.id,
+			inputKind: endpoint.inputKind,
+			targetProcessId: endpoint.targetProcessId ?? null,
+			targetProcessName: endpoint.targetProcessName ?? null,
+			channelPairStart: 0,
+			mono: false,
+			silenceThresholdDb: -70,
+			latencyCompensationMs: 0,
+			shareDestination: 'both',
+			trackName: endpoint.name,
+			trackEnabled: true,
 		};
 		const sources = next.sources.some((src) => src.id === sourceId)
 			? next.sources.map((src) => (src.id === sourceId ? source : src))
@@ -238,7 +329,19 @@ export function applyMultipleShareInputs(
 		dawShare: {
 			...next.dawShare,
 			inputDeviceIds: endpoints.map((endpoint) => endpoint.id),
-			deviceId: endpoints[0]?.id ?? next.dawShare.deviceId,
+			deviceId:
+				endpoints[0]?.group === 'process-loopback' ? null : (endpoints[0]?.id ?? next.dawShare.deviceId),
+			inputKind: endpoints[0]?.inputKind ?? next.dawShare.inputKind,
+			targetProcessId: endpoints.find((e) => e.targetProcessId != null)?.targetProcessId ?? null,
+			targetProcessName: endpoints.find((e) => e.targetProcessName != null)?.targetProcessName ?? null,
+			inputs: endpoints.map((endpoint) =>
+				toSelection({
+					...endpoint,
+					group: endpoint.group ?? 'capture',
+					targetProcessId: endpoint.targetProcessId ?? null,
+					targetProcessName: endpoint.targetProcessName ?? null,
+				}),
+			),
 		},
 	};
 }
