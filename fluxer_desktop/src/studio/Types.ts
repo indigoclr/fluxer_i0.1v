@@ -620,6 +620,8 @@ export interface StudioSettings {
 	/** Metering point: 'pre' = post-insert/pre-fader, 'post' = what the output receives. */
 	readonly mixerMeterMode: 'pre' | 'post';
 	readonly mixerPeakHold: '3s' | 'infinite' | 'none';
+	/** Mixer panel height in px (drag top edge / arrow keys); 0 = default. */
+	readonly mixerPanelHeightPx: number;
 	readonly mixerPresets: ReadonlyArray<{name: string; stripsJson: string}>;
 	readonly maxTracks: number;
 	readonly trackFallback: 'mix' | 'none';
@@ -698,6 +700,7 @@ export const DEFAULT_STUDIO_SETTINGS: StudioSettings = {
 	mixerNarrow: false,
 	mixerMeterMode: 'post',
 	mixerPeakHold: '3s',
+	mixerPanelHeightPx: 0,
 	mixerPresets: [],
 	maxTracks: 8,
 	trackFallback: 'mix',
