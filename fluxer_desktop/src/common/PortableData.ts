@@ -109,7 +109,14 @@ export function checkPortableDataDirectory(base: string, options: PortableDataCh
 		const fd = fs.openSync(probe, 'w');
 		try {
 			fs.writeSync(fd, 'fluxer-portable');
-			fs.fsyncSync(fd);
+			try {
+				fs.fsyncSync(fd);
+			} catch (error) {
+				// fsync unsupported (EPERM/EINVAL/ENOTSUP on some removable
+				// or network volumes) does not mean "not writable".
+				const code = (error as NodeJS.ErrnoException | null)?.code;
+				if (code !== 'EPERM' && code !== 'EINVAL' && code !== 'ENOTSUP' && code !== 'EOPNOTSUPP') throw error;
+			}
 		} finally {
 			fs.closeSync(fd);
 			fs.rmSync(probe, {force: true});
