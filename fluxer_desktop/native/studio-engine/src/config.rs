@@ -247,8 +247,22 @@ impl EngineConfig {
     }
 
     pub fn slot_blacklisted(&self, slot: &SlotConfig) -> bool {
-        self.blacklist.iter().any(|entry| {
-            entry == &slot.path || slot.class_id.as_deref() == Some(entry.as_str())
+        // Keyed by classId + module file name (mirrors vst3BlacklistKey
+        // in Vst3Host.ts) so one bad Waves plugin does not blacklist the
+        // whole WaveShell. Legacy bare-classId entries still match that
+        // one plugin; legacy bare-path entries only match slots without
+        // a classId.
+        let module = slot
+            .path
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(&slot.path)
+            .to_lowercase();
+        self.blacklist.iter().any(|entry| match &slot.class_id {
+            Some(class_id) => {
+                entry == &format!("{class_id}|{module}") || entry == class_id
+            }
+            None => entry == &slot.path,
         })
     }
 }
@@ -314,5 +328,27 @@ mod tests {
         assert_eq!(config.live_bus_output_preamp_percent, 100.0);
         assert_eq!(config.master_output_preamp_percent, 50.0);
         assert_eq!(config.daw.channel_pair, [2, 3]);
+    }
+
+    #[test]
+    fn waveshell_blacklist_is_per_class_not_per_shell() {
+        let shell = "C:/Program Files/Common Files/VST3/WaveShell1-VST3 15.0_x64.vst3";
+        let slot = |class_id: &str| SlotConfig {
+            id: class_id.into(),
+            class_id: Some(class_id.into()),
+            name: class_id.into(),
+            path: shell.into(),
+            enabled: true,
+            bypassed: false,
+            state_base64: None,
+        };
+        let mut config = EngineConfig::default();
+        config.blacklist = vec!["BAD|waveshell1-vst3 15.0_x64.vst3".into()];
+        assert!(config.slot_blacklisted(&slot("BAD")));
+        // Another Waves plugin in the same shell stays loadable.
+        assert!(!config.slot_blacklisted(&slot("GOOD")));
+        // A legacy whole-path entry must not kill every class either.
+        config.blacklist = vec![shell.into()];
+        assert!(!config.slot_blacklisted(&slot("GOOD")));
     }
 }
