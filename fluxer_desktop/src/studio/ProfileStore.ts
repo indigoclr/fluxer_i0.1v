@@ -70,7 +70,18 @@ export function migrateStudioProfile(raw: unknown): StudioProfile {
 		strips: merged.strips.map((strip) => ({
 			monitorGainDb: 0,
 			busAssignment: 'mix' as const,
+			preampPercent: 100,
+			outputPreampPercent: 100,
+			// Gate defaults on for the voice strip only (DAW/music stays ungated).
+			gateEnabled: strip.sourceId === 'voice-mic',
 			...strip,
+		})),
+		buses: merged.buses.map((bus) => ({
+			soloSafe: false,
+			gateEnabled: false,
+			preampPercent: 100,
+			outputPreampPercent: 100,
+			...bus,
 		})),
 	};
 	// A token must never ride along in the profile, even if a hand-edited
