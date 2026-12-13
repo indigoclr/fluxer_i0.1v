@@ -3,7 +3,10 @@
 //! engine configuration. Unknown fields are ignored; missing fields fall
 //! back to the same defaults as DEFAULT_STUDIO_SETTINGS.
 
-use crate::dsp::{GateParams, Strip};
+use crate::dsp::{
+    BuiltinKind, BuiltinParams, CompressorParams, EqParams, EqSectionParams, GateParams,
+    LimiterParams, Strip,
+};
 use serde_json::Value;
 
 #[derive(Clone, Debug)]
@@ -15,6 +18,14 @@ pub struct SlotConfig {
     pub enabled: bool,
     pub bypassed: bool,
     pub state_base64: Option<String>,
+    /// Built-in insert kind ('eq' | 'compressor' | 'limiter' |
+    /// 'gate'); None for VST3 slots. The four built-ins are direct
+    /// DSP nodes, not VST3 modules: path '' and classId null, no
+    /// scan, helper process or blacklist, load instantly, 0 latency.
+    pub builtin_kind: Option<BuiltinKind>,
+    /// Parsed built-in parameters (defaults applied, ranges clamped);
+    /// Some exactly when `builtin_kind` is Some.
+    pub builtin_params: Option<BuiltinParams>,
 }
 
 #[derive(Clone, Debug)]
@@ -69,14 +80,12 @@ pub struct DawConfig {
 
 #[derive(Clone, Debug)]
 pub struct EngineConfig {
-    pub gate: GateParams,
     pub slots: Vec<SlotConfig>,
     pub blacklist: Vec<String>,
     pub voice_strip: Strip,
     pub live_strip: Strip,
     pub live_bus_gain_db: f32,
     pub live_bus_muted: bool,
-    pub live_bus_gate_enabled: bool,
     pub live_bus_preamp_percent: f32,
     pub live_bus_output_preamp_percent: f32,
     pub master_output_preamp_percent: f32,
@@ -91,14 +100,12 @@ pub struct EngineConfig {
 impl Default for EngineConfig {
     fn default() -> Self {
         Self {
-            gate: GateParams::default(),
             slots: Vec::new(),
             blacklist: Vec::new(),
             voice_strip: Strip::default(),
             live_strip: Strip::default(),
             live_bus_gain_db: 0.0,
             live_bus_muted: false,
-            live_bus_gate_enabled: false,
             live_bus_preamp_percent: 100.0,
             live_bus_output_preamp_percent: 100.0,
             master_output_preamp_percent: 100.0,
@@ -126,7 +133,110 @@ fn str_of(value: Option<&Value>) -> Option<String> {
     value.and_then(Value::as_str).map(str::to_string)
 }
 
-fn strip_for(profile: &Value, source_id: &str, default_gate_enabled: bool) -> Strip {
+/// Parse `builtinKind` + flat `builtinParams` (number|boolean record)
+/// from a slot. Missing/invalid kind means a VST3 slot; missing
+/// params fall back to the shared defaults, values are clamped to
+/// safe ranges by `sanitized()`.
+fn parse_builtin(slot: &Value) -> (Option<BuiltinKind>, Option<BuiltinParams>) {
+    let Some(kind) = slot
+        .get("builtinKind")
+        .and_then(Value::as_str)
+        .and_then(BuiltinKind::from_name)
+    else {
+        return (None, None);
+    };
+    let params = slot.get("builtinParams");
+    let num = |key: &str, fallback: f32| f32_of(params.and_then(|p| p.get(key)), fallback);
+    let boolean = |key: &str, fallback: bool| bool_of(params.and_then(|p| p.get(key)), fallback);
+    let parsed = match kind {
+        BuiltinKind::Eq => {
+            // 3 sections, each sectionNType 0=high-pass /
+            // 1=peaking / 2=low-pass with sectionNEnabled,
+            // sectionNFreq, sectionNGainDb, sectionNQ and
+            // sectionNSlope, plus outputTrimDb.
+            let defaults = EqParams::default();
+            let section = |n: usize| {
+                let fallback = defaults.sections[n - 1];
+                let raw_type = num(&format!("section{n}Type"), fallback.filter_type as f32);
+                EqSectionParams {
+                    filter_type: if (0.0..=2.0).contains(&raw_type) {
+                        raw_type.round() as u8
+                    } else {
+                        fallback.filter_type
+                    },
+                    enabled: boolean(&format!("section{n}Enabled"), fallback.enabled),
+                    freq: num(&format!("section{n}Freq"), fallback.freq),
+                    gain_db: num(&format!("section{n}GainDb"), fallback.gain_db),
+                    q: num(&format!("section{n}Q"), fallback.q),
+                    slope: if num(&format!("section{n}Slope"), fallback.slope as f32) >= 24.0 {
+                        24
+                    } else {
+                        12
+                    },
+                }
+            };
+            BuiltinParams::Eq(
+                EqParams {
+                    sections: [section(1), section(2), section(3)],
+                    output_trim_db: num("outputTrimDb", defaults.output_trim_db),
+                }
+                .sanitized(),
+            )
+        }
+        BuiltinKind::Compressor => {
+            let defaults = CompressorParams::default();
+            BuiltinParams::Compressor(
+                CompressorParams {
+                    rms: boolean("rms", defaults.rms),
+                    threshold_db: num("thresholdDb", defaults.threshold_db),
+                    ratio: num("ratio", defaults.ratio),
+                    knee_db: num("kneeDb", defaults.knee_db),
+                    attack_ms: num("attackMs", defaults.attack_ms),
+                    release_ms: num("releaseMs", defaults.release_ms),
+                    makeup_db: num("makeupDb", defaults.makeup_db),
+                }
+                .sanitized(),
+            )
+        }
+        BuiltinKind::Limiter => {
+            let defaults = LimiterParams::default();
+            BuiltinParams::Limiter(
+                LimiterParams {
+                    ceiling_db: num("ceilingDb", defaults.ceiling_db),
+                    threshold_db: num("thresholdDb", defaults.threshold_db),
+                    release_ms: num("releaseMs", defaults.release_ms),
+                    upward_threshold_db: num(
+                        "upwardThresholdDb",
+                        defaults.upward_threshold_db,
+                    ),
+                    upward_max_boost_db: num(
+                        "upwardMaxBoostDb",
+                        defaults.upward_max_boost_db,
+                    ),
+                    upward_attack_ms: num("upwardAttackMs", defaults.upward_attack_ms),
+                    upward_release_ms: num("upwardReleaseMs", defaults.upward_release_ms),
+                }
+                .sanitized(),
+            )
+        }
+        BuiltinKind::Gate => {
+            let defaults = GateParams::default();
+            BuiltinParams::Gate(
+                GateParams {
+                    threshold_db: num("thresholdDb", defaults.threshold_db),
+                    attack_ms: num("attackMs", defaults.attack_ms),
+                    hold_ms: num("holdMs", defaults.hold_ms),
+                    release_ms: num("releaseMs", defaults.release_ms),
+                    range_db: num("rangeDb", defaults.range_db),
+                }
+                .sanitized(),
+            )
+        }
+    };
+    (Some(kind), Some(parsed))
+}
+
+fn strip_for(profile: &Value, source_id: &str) -> Strip {
     let strips = profile.get("strips").and_then(Value::as_array);
     if let Some(strips) = strips {
         for strip in strips {
@@ -137,13 +247,12 @@ fn strip_for(profile: &Value, source_id: &str, default_gate_enabled: bool) -> St
                     muted: bool_of(strip.get("muted"), false),
                     solo: bool_of(strip.get("solo"), false),
                     preamp_percent: f32_of(strip.get("preampPercent"), 100.0).clamp(0.0, 200.0),
-                    gate_enabled: bool_of(strip.get("gateEnabled"), default_gate_enabled),
                     output_preamp_percent: f32_of(strip.get("outputPreampPercent"), 100.0).clamp(0.0, 200.0),
                 };
             }
         }
     }
-    Strip { gate_enabled: default_gate_enabled, ..Strip::default() }
+    Strip::default()
 }
 
 impl EngineConfig {
@@ -164,16 +273,10 @@ impl EngineConfig {
             music_preset: bool_of(get("musicPreset"), true),
         };
 
-        // Gate: settings win, profile processors are the fallback shape.
-        config.gate = GateParams {
-            enabled: bool_of(get("gateEnabled"), true),
-            bypassed: bool_of(get("voiceFxBypassed"), false),
-            threshold_db: f32_of(get("gateThresholdDb"), -45.0),
-            attack_ms: f32_of(get("gateAttackMs"), 2.0),
-            hold_ms: f32_of(get("gateHoldMs"), 100.0),
-            release_ms: f32_of(get("gateReleaseMs"), 150.0),
-            dry_wet: f32_of(get("voiceFxDryWet"), 1.0),
-        };
+        // No fixed strip/bus gate settings are read: gating is a
+        // 'gate' insert in the chain. Legacy gate* settings in
+        // older profiles are ignored here (profile migration to
+        // a chain gate slot happens on the Electron side).
         config.master_output_preamp_percent =
             f32_of(get("masterOutputPreampPercent"), 100.0).clamp(0.0, 200.0);
 
@@ -183,14 +286,19 @@ impl EngineConfig {
                 config.slots = slots
                     .iter()
                     .take(16)
-                    .map(|slot| SlotConfig {
-                        id: str_of(slot.get("id")).unwrap_or_default(),
-                        class_id: str_of(slot.get("classId")),
-                        name: str_of(slot.get("name")).unwrap_or_default(),
-                        path: str_of(slot.get("path")).unwrap_or_default(),
-                        enabled: bool_of(slot.get("enabled"), true),
-                        bypassed: bool_of(slot.get("bypassed"), false),
-                        state_base64: str_of(slot.get("stateBase64")),
+                    .map(|slot| {
+                        let (builtin_kind, builtin_params) = parse_builtin(slot);
+                        SlotConfig {
+                            id: str_of(slot.get("id")).unwrap_or_default(),
+                            class_id: str_of(slot.get("classId")),
+                            name: str_of(slot.get("name")).unwrap_or_default(),
+                            path: str_of(slot.get("path")).unwrap_or_default(),
+                            enabled: bool_of(slot.get("enabled"), true),
+                            bypassed: bool_of(slot.get("bypassed"), false),
+                            state_base64: str_of(slot.get("stateBase64")),
+                            builtin_kind,
+                            builtin_params,
+                        }
                     })
                     .collect();
             }
@@ -200,14 +308,13 @@ impl EngineConfig {
             config.blacklist = blacklist.iter().filter_map(|v| v.as_str().map(str::to_string)).collect();
         }
 
-        config.voice_strip = strip_for(profile, "voice-mic", true);
-        config.live_strip = strip_for(profile, "daw-share", false);
+        config.voice_strip = strip_for(profile, "voice-mic");
+        config.live_strip = strip_for(profile, "daw-share");
         if let Some(buses) = profile.get("buses").and_then(Value::as_array) {
             for bus in buses {
                 if bus.get("id").and_then(Value::as_str) == Some("live-bus") {
                     config.live_bus_gain_db = f32_of(bus.get("gainDb"), 0.0);
                     config.live_bus_muted = bool_of(bus.get("muted"), false);
-                    config.live_bus_gate_enabled = bool_of(bus.get("gateEnabled"), false);
                     config.live_bus_preamp_percent =
                         f32_of(bus.get("preampPercent"), 100.0).clamp(0.0, 200.0);
                     config.live_bus_output_preamp_percent =
@@ -247,6 +354,12 @@ impl EngineConfig {
     }
 
     pub fn slot_blacklisted(&self, slot: &SlotConfig) -> bool {
+        // Built-in inserts cannot fail to load and are never
+        // blacklisted (their empty path must not match legacy
+        // bare-path entries either).
+        if slot.builtin_kind.is_some() {
+            return false;
+        }
         // Keyed by classId + module file name (mirrors vst3BlacklistKey
         // in Vst3Host.ts) so one bad Waves plugin does not blacklist the
         // whole WaveShell. Legacy bare-classId entries still match that
@@ -300,17 +413,16 @@ mod tests {
     #[test]
     fn parses_profile_shape() {
         let profile = json!({
-            "settings": {"gateThresholdDb": -30, "silenceWarnAfterMs": 1500, "masterOutputPreampPercent": 50},
+            "settings": {"silenceWarnAfterMs": 1500, "masterOutputPreampPercent": 50},
             "voiceFx": {"inputDeviceId": null, "vst3Slots": [
                 {"id": "s1", "classId": "ABC", "name": "Plug", "path": "C:/x.vst3",
                  "enabled": true, "bypassed": false, "stateBase64": null}
             ]},
             "vst3Blacklist": ["ABC"],
-            "strips": [{"sourceId": "daw-share", "gainDb": -6, "pan": 0.5, "muted": false, "solo": false, "preampPercent": 150, "outputPreampPercent": 25, "gateEnabled": true}],
+            "strips": [{"sourceId": "daw-share", "gainDb": -6, "pan": 0.5, "muted": false, "solo": false, "preampPercent": 150, "outputPreampPercent": 25}],
             "dawShare": {"inputKind": "wasapi-process-loopback", "deviceId": null, "channelPair": [2, 3]}
         });
         let config = EngineConfig::from_profile(&profile);
-        assert_eq!(config.gate.threshold_db, -30.0);
         assert_eq!(config.settings.silence_warn_after_ms, 1500);
         assert_eq!(config.slots.len(), 1);
         assert!(config.slot_blacklisted(&config.slots[0]));
@@ -318,10 +430,6 @@ mod tests {
         assert_eq!(config.live_strip.preamp_percent, 150.0);
         // Missing preampPercent (older profiles) defaults to unity.
         assert_eq!(config.voice_strip.preamp_percent, 100.0);
-        assert!(config.live_strip.gate_enabled);
-        // Voice strip gate defaults on; DAW strip defaults off (above is explicit).
-        assert!(config.voice_strip.gate_enabled);
-        assert!(!config.live_bus_gate_enabled);
         assert_eq!(config.live_strip.output_preamp_percent, 25.0);
         assert_eq!(config.voice_strip.output_preamp_percent, 100.0);
         assert_eq!(config.live_bus_preamp_percent, 100.0);
@@ -341,6 +449,8 @@ mod tests {
             enabled: true,
             bypassed: false,
             state_base64: None,
+            builtin_kind: None,
+            builtin_params: None,
         };
         let mut config = EngineConfig::default();
         config.blacklist = vec!["BAD|waveshell1-vst3 15.0_x64.vst3".into()];
@@ -350,5 +460,119 @@ mod tests {
         // A legacy whole-path entry must not kill every class either.
         config.blacklist = vec![shell.into()];
         assert!(!config.slot_blacklisted(&slot("GOOD")));
+    }
+
+    #[test]
+    fn parses_builtin_slots_and_never_blacklists_them() {
+        let profile = json!({
+            "voiceFx": {"vst3Slots": [
+                {"id": "b1", "classId": null, "name": "内蔵EQ", "path": "",
+                 "enabled": true, "bypassed": false, "stateBase64": null,
+                 "builtinKind": "eq",
+                 "builtinParams": {"section1Type": 1, "section1Enabled": true,
+                                   "section1Freq": 120, "section1GainDb": -4,
+                                   "section1Q": 0.9, "section1Slope": 24,
+                                   "section2Type": 1, "section2GainDb": 6,
+                                   "section2Freq": 2000, "section2Q": 1.5,
+                                   "outputTrimDb": -3}},
+                {"id": "b2", "classId": null, "name": "内蔵コンプレッサー", "path": "",
+                 "enabled": true, "bypassed": false,
+                 "builtinKind": "compressor",
+                 "builtinParams": {"thresholdDb": -12, "rms": true, "makeupDb": 3}},
+                {"id": "b3", "classId": null, "name": "内蔵リミッター", "path": "",
+                 "enabled": true, "bypassed": true, "builtinKind": "limiter",
+                 "builtinParams": {"upwardThresholdDb": -30, "upwardMaxBoostDb": 12}},
+                {"id": "b4", "classId": null, "name": "内蔵ゲート", "path": "",
+                 "enabled": true, "bypassed": false,
+                 "builtinKind": "gate",
+                 "builtinParams": {"thresholdDb": -40, "rangeDb": -30}},
+                {"id": "v1", "classId": "ABC", "name": "Plug", "path": "C:/x.vst3",
+                 "enabled": true, "bypassed": false, "builtinKind": null, "builtinParams": null}
+            ]},
+            // Legacy bare-path entry matching the built-ins' empty path.
+            "vst3Blacklist": [""]
+        });
+        let config = EngineConfig::from_profile(&profile);
+        assert_eq!(config.slots.len(), 5);
+
+        let eq = &config.slots[0];
+        assert_eq!(eq.builtin_kind, Some(BuiltinKind::Eq));
+        assert!(!config.slot_blacklisted(eq));
+        let Some(BuiltinParams::Eq(params)) = eq.builtin_params else {
+            panic!("expected EQ params, got {:?}", eq.builtin_params);
+        };
+        // Section 1 was switched to peaking explicitly; section 2
+        // keeps its peaking type and enabled default; section 3
+        // is untouched and keeps every default.
+        assert_eq!(params.sections[0].filter_type, 1);
+        assert!(params.sections[0].enabled);
+        assert_eq!(params.sections[0].freq, 120.0);
+        assert_eq!(params.sections[0].gain_db, -4.0);
+        assert_eq!(params.sections[0].q, 0.9);
+        assert_eq!(params.sections[0].slope, 24);
+        assert_eq!(params.sections[1].filter_type, 1);
+        assert!(params.sections[1].enabled);
+        assert_eq!(params.sections[1].freq, 2000.0);
+        assert_eq!(params.sections[1].gain_db, 6.0);
+        assert_eq!(params.sections[1].q, 1.5);
+        assert_eq!(params.sections[1].slope, 12);
+        assert_eq!(params.sections[2].filter_type, 2);
+        assert!(!params.sections[2].enabled);
+        assert_eq!(params.sections[2].freq, 18_000.0);
+        assert_eq!(params.sections[2].gain_db, 0.0);
+        assert_eq!(params.sections[2].q, 0.707);
+        assert_eq!(params.sections[2].slope, 12);
+        assert_eq!(params.output_trim_db, -3.0);
+
+        let comp = &config.slots[1];
+        assert_eq!(comp.builtin_kind, Some(BuiltinKind::Compressor));
+        assert!(!config.slot_blacklisted(comp));
+        let Some(BuiltinParams::Compressor(params)) = comp.builtin_params else {
+            panic!("expected compressor params, got {:?}", comp.builtin_params);
+        };
+        assert!(params.rms);
+        assert_eq!(params.threshold_db, -12.0);
+        // Untouched fields keep the shared defaults.
+        assert_eq!(params.ratio, 3.0);
+        assert_eq!(params.knee_db, 6.0);
+        assert_eq!(params.attack_ms, 10.0);
+        assert_eq!(params.release_ms, 120.0);
+        assert_eq!(params.makeup_db, 3.0);
+
+        // Upward params parse; untouched limiter fields keep
+        // the shared defaults (protective ceiling, lift times).
+        let limiter = &config.slots[2];
+        assert_eq!(limiter.builtin_kind, Some(BuiltinKind::Limiter));
+        assert!(limiter.bypassed);
+        assert!(!config.slot_blacklisted(limiter));
+        let Some(BuiltinParams::Limiter(params)) = limiter.builtin_params else {
+            panic!("expected limiter params, got {:?}", limiter.builtin_params);
+        };
+        assert_eq!(params.ceiling_db, -1.0);
+        assert_eq!(params.threshold_db, -3.0);
+        assert_eq!(params.release_ms, 100.0);
+        assert_eq!(params.upward_threshold_db, -30.0);
+        assert_eq!(params.upward_max_boost_db, 12.0);
+        assert_eq!(params.upward_attack_ms, 100.0);
+        assert_eq!(params.upward_release_ms, 300.0);
+
+        // Gate is the fourth built-in kind; untouched fields
+        // keep the shared defaults.
+        let gate = &config.slots[3];
+        assert_eq!(gate.builtin_kind, Some(BuiltinKind::Gate));
+        assert!(!config.slot_blacklisted(gate));
+        let Some(BuiltinParams::Gate(params)) = gate.builtin_params else {
+            panic!("expected gate params, got {:?}", gate.builtin_params);
+        };
+        assert_eq!(params.threshold_db, -40.0);
+        assert_eq!(params.attack_ms, 2.0);
+        assert_eq!(params.hold_ms, 100.0);
+        assert_eq!(params.release_ms, 150.0);
+        assert_eq!(params.range_db, -30.0);
+
+        // VST3 slot stays a VST3 slot.
+        let vst3 = &config.slots[4];
+        assert_eq!(vst3.builtin_kind, None);
+        assert_eq!(vst3.builtin_params, None);
     }
 }
