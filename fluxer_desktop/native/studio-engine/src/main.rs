@@ -237,7 +237,7 @@ fn audio_loop(
             captures.generation = version;
             captures.stop_all();
             mic_ring.clear();
-            if activity.in_call {
+            if activity.voice_capture() {
                 captures.mic = Some(spawn_capture(
                     CaptureKind::Endpoint {
                         device_id: config.mic_device_id.clone(),
@@ -260,7 +260,7 @@ fn audio_loop(
             chain_version = version;
             chain = rebuild_chain(
                 &config,
-                activity.in_call,
+                activity.voice_capture(),
                 &events,
                 std::mem::take(&mut chain),
             );
@@ -381,7 +381,8 @@ fn audio_loop(
         // points are defined in the project docs, not modelled
         // in-engine; no fixed gate sits on this path.
         let mut voice_level_db = -120.0f32;
-        if activity.in_call {
+        let mut source_levels: Vec<serde_json::Value> = Vec::new();
+        if activity.voice_capture() {
             let mut block = vec![0.0f32; BLOCK_FRAMES * 2];
             mic_ring.pull(&mut block);
             apply_preamp(&mut block, config.voice_strip.preamp_percent);
@@ -411,7 +412,12 @@ fn audio_loop(
             mix_strip(&config.voice_strip, any_solo, &block, &mut mixed);
             apply_preamp(&mut mixed, config.voice_strip.output_preamp_percent);
             apply_preamp(&mut mixed, config.master_output_preamp_percent);
+            match config.route_gain("voice-mic", "fluxer-voice") {
+                Some(gain_db) => { let g = dsp::db_to_gain(gain_db); for x in mixed.iter_mut() { *x = dsp::sanitize(*x * g); } }
+                None => mixed.fill(0.0),
+            }
             voice_level_db = peak_db(&mixed);
+            source_levels.push(serde_json::json!({"sourceId":"voice-mic","leftDb":voice_level_db,"rightDb":voice_level_db,"state": if voice_level_db > -70.0 {"signal"} else {"silent"}}));
             let mono: Vec<f32> = mixed
                 .chunks_exact(2)
                 .map(|frame| (frame[0] + frame[1]) * 0.5)
@@ -431,11 +437,22 @@ fn audio_loop(
             let mut block = vec![0.0f32; BLOCK_FRAMES * 2];
             {
                 let mut part = vec![0.0f32; BLOCK_FRAMES * 2];
-                for (_, ring) in &captures.daw {
+                for (index, (_, ring)) in captures.daw.iter().enumerate() {
                     ring.pull(&mut part);
-                    for (dst, src) in block.iter_mut().zip(part.iter()) {
-                        *dst = dsp::sanitize(*dst + *src);
+                    let source_id = if index == 0 { "daw-share".to_string() } else { format!("daw-share-{}", index + 1) };
+                    let left = peak_db(&part.iter().step_by(2).copied().collect::<Vec<_>>());
+                    let right = peak_db(&part.iter().skip(1).step_by(2).copied().collect::<Vec<_>>());
+                    let route = config.route_gain(&source_id, "live-bus");
+                    source_levels.push(serde_json::json!({"sourceId":source_id,"leftDb":left,"rightDb":right,"state": if route.is_none() {"unrouted"} else if left.max(right) > -70.0 {"signal"} else {"silent"}}));
+                    if let Some(gain_db) = route {
+                        let g = dsp::db_to_gain(gain_db);
+                        for (dst, src) in block.iter_mut().zip(part.iter()) {
+                            *dst = dsp::sanitize(*dst + *src * g);
+                        }
                     }
+                }
+                if captures.daw.is_empty() {
+                    source_levels.push(serde_json::json!({"sourceId":"daw-share","leftDb":-120.0,"rightDb":-120.0,"state":"no-input"}));
                 }
             }
             if config.settings.silence_warning_enabled {
@@ -470,6 +487,10 @@ fn audio_loop(
             }
             apply_preamp(&mut mixed, config.live_bus_output_preamp_percent);
             apply_preamp(&mut mixed, config.master_output_preamp_percent);
+            if config.route_gain("live-bus", "fluxer-live").is_none()
+                && config.route_gain("live-bus", "discord-bot").is_none() {
+                mixed.fill(0.0);
+            }
             live_delay.process(&mut mixed);
             live_left_db = peak_db(&mixed.iter().step_by(2).copied().collect::<Vec<_>>());
             live_right_db =
@@ -496,6 +517,7 @@ fn audio_loop(
                 "voiceDb": voice_level_db,
                 "liveLeftDb": live_left_db,
                 "liveRightDb": live_right_db,
+                "sources": source_levels,
                 // Gain reduction, upward lift and clip for
                 // built-in slots only (0 / false while idle or
                 // bypassed; upwardGainDb is 0 except limiter).
