@@ -5,11 +5,11 @@ import type {DawShareConfig, DawShareInputKind} from '@electron/studio/Types';
 /**
  * DAW Share input selection.
  *
- * Pro Tools Master/Bus audio reaches us through the OS or the audio
- * driver, never by inserting Pro Tools into the voice mic path and never
+ * DAW Master/Bus audio reaches us through the OS or the audio
+ * driver, never by inserting DAW into the voice mic path and never
  * by assuming one capture method works everywhere:
  *
- * - Windows: WASAPI loopback only hears shared-mode rendering. Pro Tools
+ * - Windows: WASAPI loopback only hears shared-mode rendering. DAW
  *   on an exclusive ASIO driver is inaudible to it; the ASIO driver's own
  *   loopback input channels (when it offers them), a hardware loopback or a
  *   hardware loopback are the working routes.
@@ -18,8 +18,8 @@ import type {DawShareConfig, DawShareInputKind} from '@electron/studio/Types';
  *   loop back another app; otherwise use a hardware loopback.
  * - Linux: PipeWire sink monitors or JACK ports.
  *
- * A VST3 "DAW send" plugin is an optional extra for VST3 hosts; Pro Tools
- * cannot load VST3, so it is never presented as a Pro Tools route.
+ * A VST3 "DAW send" plugin is an optional extra for VST3 hosts; DAW
+ * cannot load VST3, so it is never presented as a DAW route.
  */
 
 export interface DawShareInputOption {
@@ -44,7 +44,7 @@ export const DAW_SHARE_INPUT_OPTIONS: ReadonlyArray<DawShareInputOption> = Objec
 		label: 'WASAPI loopback (shared mode)',
 		platforms: ['win32'],
 		hearsExclusiveDaw: false,
-		note: 'Hears shared-mode Windows audio only. It cannot hear Pro Tools running on an exclusive ASIO driver.',
+		note: 'Hears shared-mode Windows audio only. It cannot hear DAW running on an exclusive ASIO driver.',
 	},
 	{
 		kind: 'screen-capture-kit',
@@ -79,7 +79,7 @@ export const DAW_SHARE_INPUT_OPTIONS: ReadonlyArray<DawShareInputOption> = Objec
 		label: 'DAW send plugin (VST3 hosts only)',
 		platforms: ['win32', 'darwin', 'linux'],
 		hearsExclusiveDaw: true,
-		note: 'Optional extra for VST3-capable DAWs. Pro Tools cannot load VST3; do not use this as a Pro Tools route.',
+		note: 'Optional extra for VST3-capable DAWs. DAW cannot load VST3; do not use this as a DAW route.',
 	},
 ]);
 
