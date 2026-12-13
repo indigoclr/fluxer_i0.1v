@@ -937,6 +937,9 @@ class VoiceEngineV2AppConnectionHostAdapter extends Store {
 
 	markReconnected(): void {
 		assert.ok(this.connectionSnapshot !== null, 'markReconnected pre-condition: connection snapshot present');
+		if (this.connectionState.room != null) {
+			notifyStudioRoomConnected(this.connectionState.room.localParticipant);
+		}
 		this.update(() => {
 			this.transitionConnection({type: 'connection.reconnected'});
 		});
@@ -946,6 +949,7 @@ class VoiceEngineV2AppConnectionHostAdapter extends Store {
 
 	disconnectFromVoiceChannel(reason: 'user' | 'error' | 'server' = 'user'): void {
 		assertDisconnectReason(reason, 'disconnectFromVoiceChannel.reason');
+		notifyStudioRoomDisconnected();
 		const {room} = this.connectionState;
 		this.update(() => {
 			this.isLocalDisconnecting = reason === 'user';
