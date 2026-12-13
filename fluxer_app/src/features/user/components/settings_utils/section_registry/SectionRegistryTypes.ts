@@ -23,6 +23,7 @@ export type UserSettingsTabType =
 	| 'chat_settings'
 	| 'favorites'
 	| 'voice_video'
+	| 'studio'
 	| 'notifications'
 	| 'desktop_settings'
 	| 'advanced_settings'
