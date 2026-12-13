@@ -24,7 +24,6 @@ export interface VoiceEngineV2AppAudioSettingsSnapshot {
 	readonly echoCancellation: boolean;
 	readonly browserNoiseSuppression: boolean;
 	readonly autoGainControl: boolean;
-	readonly deepFilter: boolean;
 	readonly contentHint: '' | 'speech' | 'music';
 	readonly noiseSuppressionBackend: VoiceNoiseSuppressionBackend;
 	readonly stereoCapture: boolean;
@@ -51,7 +50,6 @@ function assertAudioSettingsSnapshot(snapshot: VoiceEngineV2AppAudioSettingsSnap
 	assert.equal(typeof snapshot.echoCancellation, 'boolean', `${name}.echoCancellation must be a boolean`);
 	assert.equal(typeof snapshot.browserNoiseSuppression, 'boolean', `${name}.browserNoiseSuppression must be a boolean`);
 	assert.equal(typeof snapshot.autoGainControl, 'boolean', `${name}.autoGainControl must be a boolean`);
-	assert.equal(typeof snapshot.deepFilter, 'boolean', `${name}.deepFilter must be a boolean`);
 	assert.equal(typeof snapshot.noiseSuppressionBackend, 'string', `${name}.noiseSuppressionBackend must be a string`);
 	assert.equal(typeof snapshot.stereoCapture, 'boolean', `${name}.stereoCapture must be a boolean`);
 }
@@ -72,7 +70,6 @@ export function createVoiceEngineV2AppAudioSettingsSnapshot(): VoiceEngineV2AppA
 		echoCancellation: profile.echoCancellation,
 		browserNoiseSuppression: profile.browserNoiseSuppression,
 		autoGainControl: profile.autoGainControl,
-		deepFilter: profile.deepFilter,
 		contentHint: profile.contentHint,
 		noiseSuppressionBackend: profile.noiseSuppressionBackend,
 		stereoCapture: profile.stereoCapture,

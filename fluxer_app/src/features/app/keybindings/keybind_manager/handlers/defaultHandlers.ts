@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import {Routes} from '@app/app/Routes';
 import Accessibility from '@app/features/accessibility/state/Accessibility';
 import {moveToAdjacentJumpSection} from '@app/features/accessibility/utils/JumpSections';
 import {openContextMenuForFocusedElement} from '@app/features/accessibility/utils/KeyboardContextMenu';
@@ -31,7 +30,6 @@ import Keybind, {type KeybindCommand} from '@app/features/input/state/InputKeybi
 import MessageEdit from '@app/features/messaging/state/MessageEdit';
 import SavedMessages from '@app/features/messaging/state/SavedMessages';
 import {focusChannelTextareaFromKeybind} from '@app/features/messaging/utils/ChannelTextareaFocusUtils';
-import {openExternalUrlWithWarning} from '@app/features/messaging/utils/ExternalLinkUtils';
 import {buildChannelLink} from '@app/features/messaging/utils/MessageLinkUtils';
 import {goToMessage} from '@app/features/messaging/utils/MessageNavigator';
 import {focusEnclosingMessage} from '@app/features/messaging/utils/MessageNodeSelectors';
@@ -131,12 +129,6 @@ export function registerDefaultKeybindHandlers(host: HandlerHost, i18n: I18n): v
 		);
 	});
 	registerAccountKeybindHandlers(host, i18n);
-	host.register('misc_help', ({type}) => {
-		if (type !== 'press') return;
-		const helpUrl = Routes.help();
-		if (!helpUrl) return;
-		openExternalUrlWithWarning(helpUrl);
-	});
 	host.register('misc_search', ({type}) => {
 		if (type !== 'press') return;
 		ComponentBus.dispatch('MESSAGE_SEARCH_OPEN');

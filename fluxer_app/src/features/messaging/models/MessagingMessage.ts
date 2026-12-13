@@ -3,13 +3,13 @@
 import RuntimeConfig from '@app/features/app/state/RuntimeConfig';
 import Authentication from '@app/features/auth/state/Authentication';
 import Channels from '@app/features/channel/state/Channels';
-import * as GiftCodeUtils from '@app/features/gift/utils/GiftCodeUtils';
 import Guilds from '@app/features/guild/state/Guilds';
 import * as InviteUtils from '@app/features/invite/utils/InviteUtils';
 import GuildMembers from '@app/features/member/state/GuildMembers';
 import MessagePollVotes, {type PollAnswerCount} from '@app/features/messaging/state/MessagePollVotes';
 import MessageReactions from '@app/features/messaging/state/MessageReactions';
 import {extractEmbeddableCodeLinkContent} from '@app/features/messaging/utils/EmbeddableCodeLinkContent';
+import {findLegacyGiftCodes} from '@app/features/messaging/utils/LegacyGiftLinks';
 import {emojiEquals} from '@app/features/messaging/utils/ReactionUtils';
 import Relationships from '@app/features/relationship/state/Relationships';
 import * as ThemeUtils from '@app/features/theme/utils/ThemeUtils';
@@ -251,7 +251,7 @@ export class Message {
 		this.call = transformMessageCall(message.call);
 		const embeddableCodeLinkContent = extractEmbeddableCodeLinkContent(message.content);
 		this.invites = Object.freeze(InviteUtils.findInvites(embeddableCodeLinkContent));
-		this.gifts = Object.freeze(GiftCodeUtils.findGifts(embeddableCodeLinkContent));
+		this.gifts = Object.freeze(findLegacyGiftCodes(embeddableCodeLinkContent));
 		this.themes = Object.freeze(ThemeUtils.findThemes(embeddableCodeLinkContent));
 		this._allowedMentions = message._allowedMentions;
 		this._favoriteMemeId = message._favoriteMemeId;

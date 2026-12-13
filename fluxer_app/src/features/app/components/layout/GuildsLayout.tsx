@@ -44,7 +44,6 @@ import {FluxerButton} from '@app/features/app/components/layout/sidebar_nav/Flux
 import {GuildFolderItem} from '@app/features/app/components/layout/sidebar_nav/GuildFolderItem';
 import {resolveDMListItemUnreadState} from '@app/features/app/components/layout/sidebar_nav/GuildListDMItem';
 import {GuildListItem} from '@app/features/app/components/layout/sidebar_nav/GuildListItem';
-import {HelpButton} from '@app/features/app/components/layout/sidebar_nav/HelpButton';
 import {
 	DragItemType,
 	DropPlacement,
@@ -204,15 +203,13 @@ type GuildNavigationRow =
 	| (NavigationRow & {readonly kind: 'visiting-guild'; readonly guild: Guild})
 	| (NavigationRow & {readonly kind: 'discovery'})
 	| (NavigationRow & {readonly kind: 'add-guild'})
-	| (NavigationRow & {readonly kind: 'download'})
-	| (NavigationRow & {readonly kind: 'help'});
+	| (NavigationRow & {readonly kind: 'download'});
 
 interface GuildNavigationVisibility {
 	readonly favoritesVisible: boolean;
 	readonly discoveryVisible: boolean;
 	readonly addGuildVisible: boolean;
 	readonly downloadVisible: boolean;
-	readonly helpVisible: boolean;
 }
 
 function useGuildNavigationVisibility(): GuildNavigationVisibility {
@@ -220,7 +217,6 @@ function useGuildNavigationVisibility(): GuildNavigationVisibility {
 	const discoveryVisible = RuntimeConfig.discoveryAvailable;
 	const favoritesVisible = Accessibility.showFavorites;
 	const downloadVisible = !Platform.isElectron && !Platform.isPWA && !HiddenGuildListButtons.downloadButtonHidden;
-	const helpVisible = !HiddenGuildListButtons.helpButtonHidden && Routes.help() != null;
 	return useMemo(
 		() =>
 			Object.freeze({
@@ -228,9 +224,8 @@ function useGuildNavigationVisibility(): GuildNavigationVisibility {
 				discoveryVisible,
 				addGuildVisible: communityActionsVisible,
 				downloadVisible,
-				helpVisible,
 			}),
-		[communityActionsVisible, discoveryVisible, downloadVisible, favoritesVisible, helpVisible],
+		[communityActionsVisible, discoveryVisible, downloadVisible, favoritesVisible],
 	);
 }
 
@@ -359,14 +354,6 @@ function createGuildNavigationRows({
 			key: 'download',
 			focusable: true,
 			focusTargetIdentity: 'download',
-		});
-	}
-	if (visibility.helpVisible) {
-		rows.push({
-			kind: 'help',
-			key: 'help',
-			focusable: true,
-			focusTargetIdentity: 'help',
 		});
 	}
 	return rows;
@@ -1304,7 +1291,6 @@ const SKELETON_NAGBAR_ROW_SHAPES: Record<NagbarType, SkeletonNagbarRowShape> = {
 	[NagbarType.PREMIUM_ONBOARDING]: {tone: SkeletonNagbarTone.BRAND, hasActions: true},
 	[NagbarType.PRICE_ANNOUNCEMENT]: {tone: SkeletonNagbarTone.BRAND, hasActions: true},
 	[NagbarType.LEGACY_PRICE_OPT_IN]: {tone: SkeletonNagbarTone.BRAND, hasActions: true},
-	[NagbarType.GIFT_INVENTORY]: {tone: SkeletonNagbarTone.BRAND, hasActions: true},
 	[NagbarType.DESKTOP_DOWNLOAD]: {tone: SkeletonNagbarTone.BRAND, hasActions: true},
 	[NagbarType.MOBILE_APP]: {tone: SkeletonNagbarTone.BRAND, hasActions: true},
 	[NagbarType.VISIONARY_MFA]: {tone: SkeletonNagbarTone.BRAND, hasActions: true},
@@ -1521,7 +1507,6 @@ function createGuildRailSkeletonLayout({
 		discoveryVisible: visibility.discoveryVisible,
 		addGuildVisible: visibility.addGuildVisible,
 		downloadVisible: visibility.downloadVisible,
-		helpVisible: visibility.helpVisible,
 		selectedItemIndex,
 		organizedItems: Object.freeze(projectedItems),
 	});
@@ -2110,8 +2095,6 @@ const GuildList = observer(({inert}: {inert: boolean}) => {
 				return <AddGuildButton data-flx="app.guilds-layout.render-guild-navigation-row.add-guild-button" />;
 			case 'download':
 				return <DownloadButton data-flx="app.guilds-layout.render-guild-navigation-row.download-button" />;
-			case 'help':
-				return <HelpButton data-flx="app.guilds-layout.render-guild-navigation-row.help-button" />;
 		}
 	};
 	const renderGuildNavigationListItem = (row: GuildNavigationRow, index: number): React.ReactNode => {

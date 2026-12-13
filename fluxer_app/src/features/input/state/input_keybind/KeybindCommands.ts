@@ -71,7 +71,6 @@ const KEYBIND_COMMAND_VALUES = [
 	'voice_start_dm_call',
 	'voice_toggle_soundboard',
 	'voice_toggle_compact_call_view',
-	'misc_help',
 	'misc_search',
 	'misc_open_context_menu',
 	'message_bookmark',

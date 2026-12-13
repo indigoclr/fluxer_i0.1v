@@ -78,7 +78,6 @@ export interface StatsForNerdsData {
 		requestedNoiseSuppressionBackend: VoiceNoiseSuppressionBackend;
 		browserNoiseSuppression: boolean;
 		voiceInputGraphUnavailable: boolean;
-		deepFilterLevels: {inputRms: number; outputRms: number; contextTime: number} | null;
 		processingMode: string;
 	};
 	screenShareSettings: {

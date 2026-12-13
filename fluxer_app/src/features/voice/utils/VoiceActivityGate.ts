@@ -5,6 +5,7 @@ import {
 } from '@app/features/voice/engine/VoiceSpeakingThreshold';
 
 const GATE_STARTUP_TIMEOUT_MS = 8000;
+const VOICE_GATE_WORKLET_URL = new URL('./voiceGateProcessor.worklet.js', import.meta.url).href;
 const modules = new WeakMap<AudioContext, Promise<void>>();
 
 export interface VoiceActivityGateConfig {
@@ -27,9 +28,7 @@ export interface VoiceInputLevel {
 export function loadVoiceActivityGate(context: AudioContext, signal: AbortSignal): Promise<void> {
 	let pending = modules.get(context);
 	if (!pending) {
-		pending = import('@app/features/voice/utils/noise_suppression/NoiseSuppressionWorkletAssets').then((assets) =>
-			context.audioWorklet.addModule(assets.VOICE_GATE_WORKLET_URL),
-		);
+		pending = context.audioWorklet.addModule(VOICE_GATE_WORKLET_URL);
 		modules.set(context, pending);
 		void pending.catch(() => {
 			if (modules.get(context) === pending) modules.delete(context);

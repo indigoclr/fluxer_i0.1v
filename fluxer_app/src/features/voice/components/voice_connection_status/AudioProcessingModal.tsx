@@ -2,29 +2,16 @@
 
 import * as Modal from '@app/features/app/components/dialogs/Modal';
 import * as ModalCommands from '@app/features/ui/commands/ModalCommands';
-import type {ComboboxOption} from '@app/features/ui/components/form/FormCombobox';
 import {Switch} from '@app/features/ui/components/form/FormSwitch';
 import {RadioGroup, type RadioOption} from '@app/features/ui/radio_group/RadioGroup';
-import {CompactComboboxRow} from '@app/features/user/components/modals/tabs/components/CompactComboboxRow';
 import * as VoiceSettingsCommands from '@app/features/voice/commands/VoiceSettingsCommands';
 import styles from '@app/features/voice/components/VoiceConnectionStatus.module.css';
 import VoiceSettings from '@app/features/voice/state/VoiceSettings';
-import type {VoiceNoiseSuppressionBackend} from '@app/features/voice/utils/noise_suppression/NoiseSuppressionBackends';
-import {
-	getNoiseSuppressionChoiceValues,
-	getSelectedNoiseSuppressionChoice,
-	setNoiseSuppressionChoice,
-} from '@app/features/voice/utils/noise_suppression/NoiseSuppressionChoices';
-import {
-	getNoiseSuppressionChoiceLabel,
-	getNoiseSuppressionFallbackMessage,
-} from '@app/features/voice/utils/noise_suppression/NoiseSuppressionLabels';
 import {
 	VOICE_AUTOMATIC_GAIN_CONTROL_DESCRIPTOR,
 	VOICE_DIRECT_INPUT_PROFILE_DESCRIPTOR,
 	VOICE_ECHO_CANCELLATION_DESCRIPTOR,
 	VOICE_FOCUSED_VOICE_PROFILE_DESCRIPTOR,
-	VOICE_NOISE_SUPPRESSION_DESCRIPTOR,
 } from '@app/features/voice/utils/VoiceMessageDescriptors';
 import {getActiveVoiceProcessingMode, type VoiceProcessingMode} from '@app/features/voice/utils/VoiceProcessingProfile';
 import {CUSTOM_DESCRIPTOR_2 as CUSTOM_DESCRIPTOR} from '@app/features/voice/utils/VoiceSharedMessageDescriptors';
@@ -64,8 +51,6 @@ const AUTO_GAIN_DESCRIPTION_DESCRIPTOR = msg({
 export const AudioProcessingModal = observer(() => {
 	const {i18n} = useLingui();
 	const mode = getActiveVoiceProcessingMode(VoiceSettings);
-	const noiseSuppressionChoice = getSelectedNoiseSuppressionChoice();
-	const noiseSuppressionFallbackMessage = getNoiseSuppressionFallbackMessage(i18n);
 	const modeOptions: Array<RadioOption<VoiceProcessingMode>> = [
 		{
 			value: 'voice',
@@ -83,11 +68,6 @@ export const AudioProcessingModal = observer(() => {
 			desc: i18n._(TUNE_THE_PROCESSING_YOURSELF_DESCRIPTOR),
 		},
 	];
-	const noiseSuppressionOptions: Array<ComboboxOption<VoiceNoiseSuppressionBackend>> =
-		getNoiseSuppressionChoiceValues().map((backend) => ({
-			value: backend,
-			label: getNoiseSuppressionChoiceLabel(i18n, backend),
-		}));
 	return (
 		<Modal.Root
 			size="small"
@@ -111,25 +91,11 @@ export const AudioProcessingModal = observer(() => {
 						aria-label={i18n._(VOICE_PROCESSING_DESCRIPTOR)}
 						data-flx="voice.voice-connection-status.audio-processing-modal.radio-group.update"
 					/>
-					{mode === 'voice' && noiseSuppressionFallbackMessage && (
-						<p data-flx="voice.voice-connection-status.audio-processing-modal.p">{noiseSuppressionFallbackMessage}</p>
-					)}
 					{mode === 'custom' && (
 						<div
 							className={styles.nsOptions}
 							data-flx="voice.voice-connection-status.audio-processing-modal.ns-options"
 						>
-							<CompactComboboxRow<VoiceNoiseSuppressionBackend>
-								label={i18n._(VOICE_NOISE_SUPPRESSION_DESCRIPTOR)}
-								description={noiseSuppressionFallbackMessage}
-								value={noiseSuppressionChoice}
-								options={noiseSuppressionOptions}
-								onChange={setNoiseSuppressionChoice}
-								isSearchable={false}
-								controlWidth="small"
-								dataFlx="voice.voice-connection-status.audio-processing-modal.select.set-noise-suppression-method"
-								data-flx="voice.voice-connection-status.audio-processing-modal.compact-select-row.set-noise-suppression-method"
-							/>
 							<Switch
 								label={i18n._(VOICE_ECHO_CANCELLATION_DESCRIPTOR)}
 								description={i18n._(STOPS_YOUR_SPEAKERS_FROM_LOOPING_BACK_INTO_YOUR_DESCRIPTOR)}

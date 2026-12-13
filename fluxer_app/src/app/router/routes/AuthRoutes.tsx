@@ -9,8 +9,6 @@ import RuntimeConfig from '@app/features/app/state/RuntimeConfig';
 import {type AuthRoutePage, createAuthRoutePage} from '@app/features/auth/flow/AuthLoadableRoutePage';
 import {createRoute, type RouteBuilder} from '@app/features/platform/components/router/RouterBuilder';
 import {NotFound, Redirect, type RouteContext} from '@app/features/platform/components/router/RouterTypes';
-import {planForCheckoutProduct, rememberPurchaseIntent} from '@app/features/premium/state/PurchaseIntent';
-import {shouldShowPremiumFeatures} from '@app/features/premium/utils/PremiumUtils';
 
 const AuthorizeIPPage = createAuthRoutePage(
 	'AuthorizeIPPage',
@@ -48,14 +46,6 @@ const SSOCallbackPage = createAuthRoutePage(
 const VerifyEmailPage = createAuthRoutePage(
 	'VerifyEmailPage',
 	() => import('@app/features/auth/components/pages/VerifyEmailPage'),
-);
-const GiftLoginPage = createAuthRoutePage(
-	'GiftLoginPage',
-	() => import('@app/features/expressions/components/pages/GiftLoginPage'),
-);
-const GiftRegisterPage = createAuthRoutePage(
-	'GiftRegisterPage',
-	() => import('@app/features/expressions/components/pages/GiftRegisterPage'),
 );
 const InviteLoginPage = createAuthRoutePage(
 	'InviteLoginPage',
@@ -103,12 +93,12 @@ function createAuthPageRoute({id, path, page: Page, dataFlx, onEnter}: AuthPageR
 	});
 }
 
-function createAuthRedirectRoute(id: string, path: string): RouteBuilder {
+function createAuthRedirectRoute(id: string, path: string, target: string = Routes.ME): RouteBuilder {
 	return createRoute({
 		getParentRoute: () => authLayoutRoute,
 		id,
 		path,
-		onEnter: () => new Redirect(Routes.ME),
+		onEnter: () => new Redirect(target),
 	});
 }
 
@@ -170,29 +160,7 @@ const inviteRouteEnterHandlers = {
 	),
 	onLoginEnter: inviteShortLinkHandlers.onLoginEnter,
 };
-const giftShortLinkHandlers = ShortLinkRouteEnterPolicy.createHandlers({
-	paramName: 'code',
-	openAcceptModal: ShortLinkAcceptModalOpener.openGift,
-});
 
-function whenGiftingAvailable(handler: AuthRouteRedirectPolicy.AuthRouteEnterHandler): AuthPageEnterHandler {
-	return (context: RouteContext): Redirect | NotFound | undefined => {
-		if (RuntimeConfig.getSnapshotOrNull() !== null && !shouldShowPremiumFeatures()) {
-			return new NotFound();
-		}
-		return handler(context);
-	};
-}
-
-const giftRouteEnterHandlers = {
-	onRegisterEnter: whenGiftingAvailable(
-		AuthRouteRedirectPolicy.redirectRegisterToSignIn(
-			shortLinkSignInPath('code', Routes.giftLogin),
-			giftShortLinkHandlers.onRegisterEnter,
-		),
-	),
-	onLoginEnter: whenGiftingAvailable(giftShortLinkHandlers.onLoginEnter),
-};
 const themeRouteEnterHandlers = ShortLinkRouteEnterPolicy.createHandlers({
 	paramName: 'themeId',
 	openAcceptModal: ShortLinkAcceptModalOpener.openTheme,
@@ -212,7 +180,7 @@ const ssoCallbackRoute = createAuthPageRoute({
 	dataFlx: 'app.router.auth-routes.sso-callback-page',
 });
 const inviteBaseRoute = createAuthRedirectRoute('inviteBase', '/invite');
-const giftBaseRoute = createAuthRedirectRoute('giftBase', '/gift');
+const giftBaseRoute = createAuthRedirectRoute('giftBase', '/gift', Routes.LOGIN);
 const themeBaseRoute = createAuthRedirectRoute('themeBase', '/theme');
 const registerRoute = createAuthPageRoute({
 	id: 'register',
@@ -236,14 +204,10 @@ const inviteRoutes = createShortLinkAuthRoutes({
 	loginPage: InviteLoginPage,
 	handlers: inviteRouteEnterHandlers,
 });
-const giftRoutes = createShortLinkAuthRoutes({
-	id: 'gift',
-	dataFlxPrefix: 'app.router.auth-routes.gift',
-	paths: {register: Routes.GIFT_REGISTER, login: Routes.GIFT_LOGIN},
-	registerPage: GiftRegisterPage,
-	loginPage: GiftLoginPage,
-	handlers: giftRouteEnterHandlers,
-});
+const giftRoutes = [
+	createAuthRedirectRoute('giftRegister', '/gift/:code', Routes.LOGIN),
+	createAuthRedirectRoute('giftLogin', '/gift/:code/login', Routes.LOGIN),
+];
 const forgotPasswordRoute = createAuthPageRoute({
 	id: 'forgotPassword',
 	path: Routes.FORGOT_PASSWORD,
@@ -286,19 +250,6 @@ const authorizeIPRoute = createAuthPageRoute({
 	dataFlx: 'app.router.auth-routes.authorize-ip-page',
 });
 const pendingRoute = createAuthRedirectRoute('pending', Routes.PENDING);
-const checkoutRoute = createRoute({
-	getParentRoute: () => authLayoutRoute,
-	id: 'checkout',
-	path: Routes.CHECKOUT,
-	onEnter: (context) => {
-		const plan = planForCheckoutProduct(context.params['product'] ?? '');
-		if (plan === null || (RuntimeConfig.getSnapshotOrNull() !== null && !shouldShowPremiumFeatures())) {
-			return new Redirect(Routes.ME);
-		}
-		rememberPurchaseIntent(plan);
-		return new Redirect(Routes.PLUTONIUM);
-	},
-});
 const reportRoute = createAuthPageRoute({
 	id: 'report',
 	path: Routes.REPORT,
@@ -342,6 +293,5 @@ export const authRouteTree = authLayoutRoute.addChildren([
 	verifyEmailRoute,
 	authorizeIPRoute,
 	pendingRoute,
-	checkoutRoute,
 	reportRoute,
 ]);

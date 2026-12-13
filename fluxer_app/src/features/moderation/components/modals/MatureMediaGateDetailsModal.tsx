@@ -1,11 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import * as Modal from '@app/features/app/components/dialogs/Modal';
-import {ExternalLink} from '@app/features/app/components/shared/ExternalLink';
-import {HelpCenterArticleSlug} from '@app/features/app/config/HelpCenterConstants';
-import * as HelpCenterUtils from '@app/features/ui/utils/HelpCenterUtils';
 import {msg} from '@lingui/core/macro';
-import {Trans, useLingui} from '@lingui/react/macro';
+import {useLingui} from '@lingui/react/macro';
 import {observer} from 'mobx-react-lite';
 
 const MATURE_MEDIA_DESCRIPTOR = msg({
@@ -18,9 +15,13 @@ const MATURE_MEDIA_NOT_AVAILABLE_DESCRIPTOR = msg({
 	comment: 'Body text in the mature media gate details modal when the viewer cannot open mature media.',
 });
 
+const MATURE_CONTENT_AGE_DESCRIPTOR = msg({
+	message: 'Mature content is only available to accounts that meet the minimum age for it.',
+	comment: 'Inline explanation on mature content gates, shown instead of a help article link.',
+});
+
 export const MatureMediaGateDetailsModal = observer(() => {
 	const {i18n} = useLingui();
-	const learnMoreUrl = HelpCenterUtils.getURL(HelpCenterArticleSlug.ChangeDateOfBirth);
 	return (
 		<Modal.Root size="small" centered data-flx="moderation.mature-media-gate-details-modal.modal-root--2">
 			<Modal.Header
@@ -30,16 +31,7 @@ export const MatureMediaGateDetailsModal = observer(() => {
 			<Modal.Content data-flx="moderation.mature-media-gate-details-modal.modal-content--2">
 				<Modal.ContentLayout data-flx="moderation.mature-media-gate-details-modal.modal-content-layout--2">
 					<Modal.Description data-flx="moderation.mature-media-gate-details-modal.modal-description--4">
-						{learnMoreUrl ? (
-							<Trans>
-								This mature media is not available to your account.{' '}
-								<ExternalLink href={learnMoreUrl} data-flx="moderation.mature-media-gate-details-modal.external-link">
-									Learn more
-								</ExternalLink>
-							</Trans>
-						) : (
-							i18n._(MATURE_MEDIA_NOT_AVAILABLE_DESCRIPTOR)
-						)}
+						{i18n._(MATURE_MEDIA_NOT_AVAILABLE_DESCRIPTOR)} {' '} {i18n._(MATURE_CONTENT_AGE_DESCRIPTOR)}
 					</Modal.Description>
 				</Modal.ContentLayout>
 			</Modal.Content>

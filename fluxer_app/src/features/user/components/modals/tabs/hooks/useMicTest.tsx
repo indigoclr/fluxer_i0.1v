@@ -12,17 +12,13 @@ import {
 	acquireIdleVoiceInputSource,
 	type VoiceInputContextLease,
 } from '@app/features/voice/engine/VoiceInputAudioContext';
-import {beginMicrophoneSession} from '@app/features/voice/utils/noise_suppression/DeepFilter';
-import NoiseSuppressionAvailability from '@app/features/voice/utils/noise_suppression/NoiseSuppressionAvailability';
-import type {VoiceNoiseSuppressionBackend} from '@app/features/voice/utils/noise_suppression/NoiseSuppressionBackends';
-import {readRequestedNoiseSuppressionBackend} from '@app/features/voice/utils/noise_suppression/NoiseSuppressionRuntime';
 import {
 	applyContentHintToTrack,
 	resolveVoiceProcessing,
 	type VoiceProcessingMode,
 } from '@app/features/voice/utils/VoiceProcessingProfile';
 import {boostedVoiceVolumePercentToTrackVolume} from '@app/features/voice/utils/VoiceVolumeUtils';
-import {useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore} from 'react';
+import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 
 const logger = new Logger('useMicTest');
 
@@ -37,10 +33,6 @@ export interface MicTestSettings {
 	autoGainControl: boolean;
 	voiceProcessingMode: VoiceProcessingMode;
 	stereoMicrophone: boolean;
-}
-
-function readEffectiveNoiseSuppressionBackend(): VoiceNoiseSuppressionBackend {
-	return NoiseSuppressionAvailability.resolveEffectiveBackend(readRequestedNoiseSuppressionBackend());
 }
 
 function normalizeOutputDeviceId(deviceId: string): string {
@@ -66,10 +58,6 @@ export const useMicTest = (settings: MicTestSettings) => {
 	const abortRef = useRef<AbortController | null>(null);
 	const activeCaptureSignatureRef = useRef<string | null>(null);
 	const micExplicitlyDenied = MediaPermission.microphoneExplicitlyDenied;
-	const noiseSuppressionBackend = useSyncExternalStore(
-		NoiseSuppressionAvailability.subscribe,
-		readEffectiveNoiseSuppressionBackend,
-	);
 	const captureSignature = useMemo(
 		() =>
 			JSON.stringify({
@@ -79,7 +67,6 @@ export const useMicTest = (settings: MicTestSettings) => {
 				autoGainControl: settings.autoGainControl,
 				voiceProcessingMode: settings.voiceProcessingMode,
 				stereoMicrophone: settings.stereoMicrophone,
-				noiseSuppressionBackend,
 			}),
 		[
 			settings.autoGainControl,
@@ -88,7 +75,6 @@ export const useMicTest = (settings: MicTestSettings) => {
 			settings.outputDeviceId,
 			settings.stereoMicrophone,
 			settings.voiceProcessingMode,
-			noiseSuppressionBackend,
 		],
 	);
 	const updateLevel = useCallback(() => {
@@ -163,7 +149,6 @@ export const useMicTest = (settings: MicTestSettings) => {
 		isStartingRef.current = true;
 		setIsStarting(true);
 		try {
-			beginMicrophoneSession(controller.signal);
 			const nativeResult = await ensureMacPermission('microphone', {behavior: 'interactive'});
 			if (!isCurrent()) return;
 			switch (nativeResult) {
@@ -179,14 +164,10 @@ export const useMicTest = (settings: MicTestSettings) => {
 					return exhaustive;
 				}
 			}
-			const profile = resolveVoiceProcessing(
-				settings,
-				readEffectiveNoiseSuppressionBackend(),
-				settings.stereoMicrophone,
-			);
+			const profile = resolveVoiceProcessing(settings, settings.stereoMicrophone);
 			const baseAudioConstraints: MediaTrackConstraints & {voiceIsolation?: boolean} = {
 				echoCancellation: profile.echoCancellation,
-				noiseSuppression: profile.browserNoiseSuppression,
+				noiseSuppression: false,
 				autoGainControl: profile.autoGainControl,
 				voiceIsolation: false,
 				...(profile.stereoCapture ? {channelCount: {ideal: 2}} : {}),
@@ -236,8 +217,7 @@ export const useMicTest = (settings: MicTestSettings) => {
 				sourceTrack,
 				channelCount: profile.stereoCapture ? 2 : 1,
 				resolveConfig: () => ({
-					backend: resolveVoiceProcessing(settings, readEffectiveNoiseSuppressionBackend(), false)
-						.noiseSuppressionBackend,
+					backend: resolveVoiceProcessing(settings, false).noiseSuppressionBackend,
 					inputVolumePercent: inputVolumeRef.current,
 					gateEnabled: false,
 					gateAuto: true,
@@ -282,9 +262,6 @@ export const useMicTest = (settings: MicTestSettings) => {
 			setIsTesting(true);
 			activeCaptureSignatureRef.current = captureSignature;
 			updateLevel();
-			if (profile.deepFilter) {
-				logger.debug('Applied DeepFilterNet3 noise suppression for mic test');
-			}
 		} catch (error) {
 			if (!isCurrent()) return;
 			logger.error('Error starting mic test', error);

@@ -19,16 +19,13 @@ import {formatImageUploadMinimumHint} from '@app/features/expressions/utils/Asse
 import {downloadGifAsImageFile} from '@app/features/expressions/utils/GifFileDownload';
 import {isSvgFile, readImageFileAsUploadDataUrl} from '@app/features/expressions/utils/ImageUploadFileUtils';
 import {
-	CANCEL_DESCRIPTOR,
 	FAILED_TO_PROCESS_CROPPED_IMAGE_DESCRIPTOR,
-	GET_PREMIUM_DESCRIPTOR,
 	INVALID_IMAGE_TRY_ANOTHER_DESCRIPTOR,
 } from '@app/features/i18n/utils/CommonMessageDescriptors';
 import {openFilePicker} from '@app/features/messaging/utils/FilePickerUtils';
 import {formatFileSize} from '@app/features/messaging/utils/FileUtils';
 import {readBlobAsDataUrl} from '@app/features/platform/utils/BlobDataUrl';
 import {canDecodeAnimatedAvif} from '@app/features/platform/utils/ImageDecoderInterop';
-import * as PremiumModalCommands from '@app/features/premium/commands/PremiumModalCommands';
 import {getPremiumProductName, shouldShowPremiumFeatures} from '@app/features/premium/utils/PremiumUtils';
 import {Button} from '@app/features/ui/button/Button';
 import * as ModalCommands from '@app/features/ui/commands/ModalCommands';
@@ -124,7 +121,6 @@ export const BannerUploader = observer(
 		bannerMode = 'inherit',
 		onBannerModeChange,
 	}: BannerUploaderProps) => {
-		const PREMIUM_PRODUCT_NAME = getPremiumProductName();
 		const {i18n} = useLingui();
 		const hasPremiumBannerEntitlement = isLimitToggleEnabled(
 			{feature_animated_banner: LimitResolver.resolve({key: 'feature_animated_banner', fallback: 0})},
@@ -152,30 +148,12 @@ export const BannerUploader = observer(
 			],
 			[canUploadBanner, i18n],
 		);
-		const showBannerPremiumUpsell = useCallback(() => {
-			if (!shouldShowPremiumFeatures()) return;
-			ModalCommands.push(
-				modal(() => (
-					<ConfirmModal
-						title={i18n._(PROFILE_BANNERS_REQUIRE_DESCRIPTOR, {premiumProductName: getPremiumProductName()})}
-						description={
-							<Trans>
-								Profile banners are a {PREMIUM_PRODUCT_NAME} feature. Get {PREMIUM_PRODUCT_NAME} to add a banner to your
-								profile.
-							</Trans>
-						}
-						primaryText={i18n._(GET_PREMIUM_DESCRIPTOR, {premiumProductName: getPremiumProductName()})}
-						primaryVariant="primary"
-						secondaryText={i18n._(CANCEL_DESCRIPTOR)}
-						onPrimary={() => {
-							window.setTimeout(() => {
-								PremiumModalCommands.open();
-							}, 0);
-						}}
-						data-flx="user.my-profile-tab.banner-uploader.show-banner-premium-upsell.confirm-modal"
-					/>
-				)),
-			);
+		const showBannerEntitlementNotice = useCallback(() => {
+			showGenericErrorModal({
+				title: i18n._(PROFILE_BANNERS_REQUIRE_DESCRIPTOR, {premiumProductName: getPremiumProductName()}),
+				message: i18n._(PROFILE_BANNERS_REQUIRE_PREMIUM_DESCRIPTOR, {premiumProductName: getPremiumProductName()}),
+				dataFlx: 'user.my-profile-tab.banner-uploader.show-banner-premium-upsell.generic-error-modal',
+			});
 		}, [i18n]);
 		const processBannerFile = useCallback(
 			async (file: File) => {
@@ -258,7 +236,7 @@ export const BannerUploader = observer(
 		);
 		const handleBannerUpload = useCallback(() => {
 			if (!canUploadBanner) {
-				showBannerPremiumUpsell();
+				showBannerEntitlementNotice();
 				return;
 			}
 			openAssetSourceModal({
@@ -272,7 +250,7 @@ export const BannerUploader = observer(
 				onPickUpload: handlePickBannerFile,
 				onSelectGif: (gif) => void handleSelectBannerGif(gif),
 			});
-		}, [canUploadBanner, handlePickBannerFile, handleSelectBannerGif, i18n, showBannerPremiumUpsell]);
+		}, [canUploadBanner, handlePickBannerFile, handleSelectBannerGif, i18n, showBannerEntitlementNotice]);
 		const handleModeChange = useCallback(
 			(mode: BannerMode) => {
 				if (mode === 'custom') {

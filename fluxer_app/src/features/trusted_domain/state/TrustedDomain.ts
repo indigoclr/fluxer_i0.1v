@@ -30,7 +30,6 @@ function configuredTrustedDomainPatterns(): Array<string> {
 			RuntimeConfig.marketingEndpoint,
 			RuntimeConfig.apiPublicEndpoint,
 			RuntimeConfig.inviteEndpoint,
-			RuntimeConfig.giftEndpoint,
 			RuntimeConfig.mediaEndpoint,
 			RuntimeConfig.staticCdnEndpoint,
 			RuntimeConfig.statusPageUrl,

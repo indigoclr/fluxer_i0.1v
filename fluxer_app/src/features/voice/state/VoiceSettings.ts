@@ -11,10 +11,6 @@ import type {
 	ScreenShareEncoderMode,
 	ScreenShareScalabilityModePreference,
 } from '@app/features/voice/utils/CodecCapabilityDetector';
-import {
-	isVoiceNoiseSuppressionBackend,
-	type VoiceNoiseSuppressionBackend,
-} from '@app/features/voice/utils/noise_suppression/NoiseSuppressionBackends';
 import {capScreenShareResolution, type ScreenShareBitrateBudget} from '@app/features/voice/utils/ScreenShareOptions';
 import {
 	getScreenShareBitrateCeilingBps,
@@ -70,7 +66,6 @@ export type VoiceSettingsUpdate = Partial<{
 	outputVolume: number;
 	echoCancellation: boolean;
 	autoGainControl: boolean;
-	noiseSuppressionBackend: VoiceNoiseSuppressionBackend | null;
 	stereoMicrophone: boolean | null;
 	voiceProcessingMode: VoiceProcessingMode;
 	cameraResolution: CameraResolution;
@@ -361,17 +356,13 @@ function applyVideoQualityNormalisationMigration(parsed: Record<string, unknown>
 	return changed;
 }
 
-function applyLegacyNoiseSuppressionNoneMigrationV1(parsed: Record<string, unknown>): boolean {
+// Built-in noise suppression was removed; discard its saved preferences
+// (including the former backend choice) instead of migrating them.
+function applyNoiseSuppressionRemovalMigration(parsed: Record<string, unknown>): boolean {
 	let changed = false;
-	if (
-		parsed.noiseSuppressionBackendPrefV1 == null &&
-		parsed.noiseSuppression === false &&
-		parsed.deepFilterNoiseSuppressionPrefV2 !== true
-	) {
-		parsed.noiseSuppressionBackendPrefV1 = 'none';
-		changed = true;
-	}
 	for (const key of [
+		'noiseSuppressionBackendPrefV1',
+		'deepFilterDefaultRetiredMigratedV1',
 		'noiseSuppression',
 		'deepFilterNoiseSuppressionPrefV2',
 		'deepFilterNoiseSuppressionLevelPrefV2',
@@ -382,21 +373,6 @@ function applyLegacyNoiseSuppressionNoneMigrationV1(parsed: Record<string, unkno
 		changed = true;
 	}
 	return changed;
-}
-
-function applyDeepFilterDefaultRetiredMigrationV1(parsed: Record<string, unknown>): boolean {
-	if (parsed.deepFilterDefaultRetiredMigratedV1 === true) {
-		return false;
-	}
-	if (parsed.noiseSuppressionBackendPrefV1 === 'deep_filter') {
-		parsed.noiseSuppressionBackendPrefV1 = null;
-	}
-	parsed.deepFilterDefaultRetiredMigratedV1 = true;
-	return true;
-}
-
-function validateNoiseSuppressionBackend(value: unknown): VoiceNoiseSuppressionBackend | null {
-	return isVoiceNoiseSuppressionBackend(value) ? value : null;
 }
 
 function validateStereoMicrophone(value: unknown): boolean | null {
@@ -430,7 +406,6 @@ class VoiceSettings {
 	outputVolume = 100;
 	echoCancellation = true;
 	autoGainControl = true;
-	noiseSuppressionBackendPrefV1: VoiceNoiseSuppressionBackend | null = null;
 	stereoMicrophonePrefV1: boolean | null = null;
 	voiceProcessingMode: VoiceProcessingMode = DEFAULT_VOICE_PROCESSING_MODE;
 	voiceProcessingModeByDeviceLabel: Record<string, VoiceProcessingMode> = {};
@@ -472,7 +447,6 @@ class VoiceSettings {
 	screenShareHevcOptIn = false;
 	screenShareAv1OptOutMigratedV1 = false;
 	screenShareHevcOptOutMigratedV1 = false;
-	deepFilterDefaultRetiredMigratedV1 = false;
 	screenShareContentHintPrefV2: ScreenShareContentHint = DEFAULT_SCREEN_SHARE_CONTENT_HINT;
 	screenShareContentHintDefaultMigratedV1 = false;
 	screenShareSoftwareQualityRetiredV1 = false;
@@ -583,8 +557,7 @@ class VoiceSettings {
 			changed = applyScreenShareHevcOptOutMigrationV1(parsed) || changed;
 			changed = applyScreenShareSoftwareQualityRetiredMigrationV1(parsed) || changed;
 			changed = applyScreenShareBackupCodecModeRetiredMigrationV1(parsed) || changed;
-			changed = applyLegacyNoiseSuppressionNoneMigrationV1(parsed) || changed;
-			changed = applyDeepFilterDefaultRetiredMigrationV1(parsed) || changed;
+			changed = applyNoiseSuppressionRemovalMigration(parsed) || changed;
 			if (changed) {
 				AppStorage.setItem('VoiceSettings', JSON.stringify(parsed));
 			}
@@ -592,7 +565,6 @@ class VoiceSettings {
 			this.screenShareAv1OptOutMigratedV1 = parsed.screenShareAv1OptOutMigratedV1 === true;
 			this.screenShareHevcOptOutMigratedV1 = parsed.screenShareHevcOptOutMigratedV1 === true;
 			this.manualAudioSourcesOptOutResetMigratedV1 = parsed.manualAudioSourcesOptOutResetMigratedV1 === true;
-			this.deepFilterDefaultRetiredMigratedV1 = parsed.deepFilterDefaultRetiredMigratedV1 === true;
 		} catch (error) {
 			logger.warn('Failed to migrate persisted voice settings:', error);
 		}
@@ -609,7 +581,6 @@ class VoiceSettings {
 				'outputVolume',
 				'echoCancellation',
 				'autoGainControl',
-				'noiseSuppressionBackendPrefV1',
 				'stereoMicrophonePrefV1',
 				'voiceProcessingMode',
 				'voiceProcessingModeByDeviceLabel',
@@ -649,7 +620,6 @@ class VoiceSettings {
 				'screenShareHevcOptIn',
 				'screenShareAv1OptOutMigratedV1',
 				'screenShareHevcOptOutMigratedV1',
-				'deepFilterDefaultRetiredMigratedV1',
 				'screenShareContentHintPrefV2',
 				'screenShareContentHintDefaultMigratedV1',
 				'screenShareSoftwareQualityRetiredV1',
@@ -691,18 +661,6 @@ class VoiceSettings {
 
 	set pauseOwnScreenSharePreviewOnUnfocus(value: boolean) {
 		this.pauseOwnScreenSharePreviewOnUnfocusPrefV2 = value;
-	}
-
-	get noiseSuppressionBackend(): VoiceNoiseSuppressionBackend | null {
-		return this.noiseSuppressionBackendPrefV1;
-	}
-
-	set noiseSuppressionBackend(value: VoiceNoiseSuppressionBackend | null) {
-		this.noiseSuppressionBackendPrefV1 = value;
-	}
-
-	getNoiseSuppressionBackend(): VoiceNoiseSuppressionBackend | null {
-		return this.noiseSuppressionBackendPrefV1;
 	}
 
 	get stereoMicrophone(): boolean | null {
@@ -991,8 +949,6 @@ class VoiceSettings {
 		if (validated.outputVolume !== undefined) this.outputVolume = validated.outputVolume;
 		if (validated.echoCancellation !== undefined) this.echoCancellation = validated.echoCancellation;
 		if (validated.autoGainControl !== undefined) this.autoGainControl = validated.autoGainControl;
-		if (validated.noiseSuppressionBackend !== undefined)
-			this.noiseSuppressionBackend = validated.noiseSuppressionBackend;
 		if (validated.stereoMicrophone !== undefined) this.stereoMicrophone = validated.stereoMicrophone;
 		if (validated.voiceProcessingMode !== undefined) this.voiceProcessingMode = validated.voiceProcessingMode;
 		if (validated.cameraResolution !== undefined) this.cameraResolution = validated.cameraResolution;
@@ -1118,10 +1074,6 @@ class VoiceSettings {
 			outputVolume: clampVoiceVolumePercent(data.outputVolume ?? this.outputVolume),
 			echoCancellation: data.echoCancellation ?? this.echoCancellation,
 			autoGainControl: data.autoGainControl ?? this.autoGainControl,
-			noiseSuppressionBackend:
-				data.noiseSuppressionBackend === undefined
-					? this.noiseSuppressionBackend
-					: validateNoiseSuppressionBackend(data.noiseSuppressionBackend),
 			stereoMicrophone:
 				data.stereoMicrophone === undefined ? this.stereoMicrophone : validateStereoMicrophone(data.stereoMicrophone),
 			voiceProcessingMode,

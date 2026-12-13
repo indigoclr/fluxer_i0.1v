@@ -37,7 +37,6 @@ import {
 import {BannerUploader} from '@app/features/user/components/modals/tabs/my_profile_tab/BannerUploader';
 import {BIO_MARKDOWN_PARSER_FLAGS, BioEditor} from '@app/features/user/components/modals/tabs/my_profile_tab/BioEditor';
 import {UsernameSection} from '@app/features/user/components/modals/tabs/my_profile_tab/MyProfileTabUsernameSection';
-import {PerGuildPremiumUpsell} from '@app/features/user/components/modals/tabs/my_profile_tab/PerGuildPremiumUpsell';
 import {
 	assignProfileAssetUploadPatch,
 	createGlobalProfileAssetRemoteState,
@@ -900,9 +899,6 @@ const MyProfileTabComponent = observer(function MyProfileTabComponent({
 											}
 											data-flx="user.my-profile-tab.my-profile-tab-component.timezone-profile-settings"
 										/>
-									)}
-									{isPerGuildProfile && !hasPerGuildProfiles && (
-										<PerGuildPremiumUpsell data-flx="user.my-profile-tab.my-profile-tab-component.per-guild-premium-upsell" />
 									)}
 									<div data-flx="user.my-profile-tab.my-profile-tab-component.div--4">
 										<AvatarUploader

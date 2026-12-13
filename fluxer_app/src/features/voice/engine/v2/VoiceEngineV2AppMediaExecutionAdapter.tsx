@@ -97,9 +97,7 @@ import {
 	buildCameraPublishOptions,
 	findVideoPublishCodecPolicyViolation,
 } from '@app/features/voice/utils/CodecCapabilityDetector';
-import {awaitMicrophoneSessionWarmup} from '@app/features/voice/utils/noise_suppression/DeepFilter';
 import NoiseSuppressionAvailability from '@app/features/voice/utils/noise_suppression/NoiseSuppressionAvailability';
-import {readCaptureNoiseSuppressionBackend} from '@app/features/voice/utils/noise_suppression/NoiseSuppressionRuntime';
 import {applyBackgroundProcessor, clearCameraVideoProcessor} from '@app/features/voice/utils/VideoBackgroundProcessor';
 import {readVoiceInputProcessor, VoiceInputTrackProcessor} from '@app/features/voice/utils/VoiceInputProcessor';
 import {isVoiceSpeakPermissionDenied} from '@app/features/voice/utils/VoicePermissionUtils';
@@ -595,7 +593,7 @@ class VoiceEngineV2AppMediaExecutionAdapter extends Store {
 		return {
 			deviceId: options.deviceId ?? this.resolveInputDeviceId(),
 			echoCancellation: options.echoCancellation ?? profile.echoCancellation,
-			noiseSuppression: options.noiseSuppression ?? profile.browserNoiseSuppression,
+			noiseSuppression: options.noiseSuppression ?? false,
 			autoGainControl: options.autoGainControl ?? profile.autoGainControl,
 			voiceIsolation: false,
 			...(stereo ? {channelCount: {ideal: 2}} : {}),
@@ -705,12 +703,7 @@ class VoiceEngineV2AppMediaExecutionAdapter extends Store {
 
 	private reportRawMicrophoneRuntime(track: LocalAudioTrack): void {
 		const rawTrack = track.mediaStreamTrack;
-		NoiseSuppressionAvailability.setVoiceInputRuntime(
-			track,
-			readCaptureNoiseSuppressionBackend(rawTrack),
-			rawTrack.getSettings(),
-			null,
-		);
+		NoiseSuppressionAvailability.setVoiceInputRuntime(track, 'none', rawTrack.getSettings(), null);
 	}
 
 	private applyMicrophoneContentHint(audioTrack: LocalAudioTrack): void {
@@ -944,7 +937,6 @@ class VoiceEngineV2AppMediaExecutionAdapter extends Store {
 	private async publishMicrophoneAudioTrack(ctx: MicrophoneEnableContext, state: MicrophoneEnableState): Promise<void> {
 		assertObjectLike<MicrophoneEnableContext>(ctx, 'publishMicrophoneAudioTrack.ctx');
 		assertObjectLike<MicrophoneEnableState>(state, 'publishMicrophoneAudioTrack.state');
-		await awaitMicrophoneSessionWarmup();
 		const tracks = await ctx.room.localParticipant.createTracks({
 			audio: {
 				...this.getMicrophoneCaptureOptions(ctx.options, ctx.channelId),

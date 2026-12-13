@@ -17,15 +17,9 @@ const AUDIO_PROCESSING_FOCUSED_VOICE_DESCRIPTOR = msg({
 	message: 'Audio processing (focused voice)',
 	comment: 'Tooltip in the voice status popout. Describes the focused-voice mic processing profile.',
 });
-const AUDIO_PROCESSING_CUSTOM_ENHANCED_DESCRIPTOR = msg({
-	message: 'Audio processing (custom, enhanced)',
-	comment:
-		'Tooltip in the voice status popout. Describes the custom mic processing profile with enhanced (DeepFilterNet3) noise suppression.',
-});
 const AUDIO_PROCESSING_CUSTOM_DESCRIPTOR = msg({
 	message: 'Audio processing (custom)',
-	comment:
-		'Tooltip in the voice status popout. Describes the custom mic processing profile with browser-built-in noise suppression.',
+	comment: 'Tooltip in the voice status popout. Describes the custom mic processing profile.',
 });
 const AUDIO_PROCESSING_CUSTOM_NO_SUPPRESSION_DESCRIPTOR = msg({
 	message: 'Audio processing (custom, no suppression)',
@@ -186,12 +180,6 @@ export function formatMilliseconds(milliseconds: number, locale: string): string
 	return formatUnit(locale, normalizedMilliseconds, 'millisecond', 'ms', 0);
 }
 
-const ENHANCED_NOISE_SUPPRESSION_BACKENDS: ReadonlySet<VoiceNoiseSuppressionBackend> = new Set([
-	'deep_filter',
-	'gtcrn',
-	'rnnoise',
-]);
-
 export function getAudioProcessingTooltip(
 	i18n: I18n,
 	mode: VoiceProcessingMode,
@@ -199,7 +187,6 @@ export function getAudioProcessingTooltip(
 ): string {
 	if (mode === 'studio') return i18n._(AUDIO_PROCESSING_DIRECT_INPUT_RAW_DESCRIPTOR);
 	if (mode === 'voice') return i18n._(AUDIO_PROCESSING_FOCUSED_VOICE_DESCRIPTOR);
-	if (ENHANCED_NOISE_SUPPRESSION_BACKENDS.has(backend)) return i18n._(AUDIO_PROCESSING_CUSTOM_ENHANCED_DESCRIPTOR);
 	if (backend === 'none') return i18n._(AUDIO_PROCESSING_CUSTOM_NO_SUPPRESSION_DESCRIPTOR);
 	return i18n._(AUDIO_PROCESSING_CUSTOM_DESCRIPTOR);
 }

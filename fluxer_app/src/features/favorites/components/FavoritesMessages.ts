@@ -119,14 +119,6 @@ export const FAVORITES_SETTINGS_DESCRIPTOR = msg({
 	message: 'Favorites settings',
 	comment: 'Menu item that opens the Favorites tab in settings.',
 });
-export const HOW_FAVORITES_WORKS_DESCRIPTOR = msg({
-	message: 'How Favorites works',
-	comment: 'Link to the help article about Favorites.',
-});
-export const LEARN_MORE_DESCRIPTOR = msg({
-	message: 'Learn more',
-	comment: 'Link to the section of the Favorites help article about this setting.',
-});
 export const OPEN_FAVORITES_DESCRIPTOR = msg({
 	message: 'Open Favorites',
 	comment: 'Shown next to the keyboard shortcut that opens the Favorites tab.',

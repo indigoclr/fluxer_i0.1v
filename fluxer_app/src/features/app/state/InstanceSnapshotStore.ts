@@ -102,7 +102,6 @@ export function runtimeSnapshotFromDiscovery(document: InstanceDiscoveryDocument
 		marketingEndpoint: endpoints.marketingEndpoint,
 		adminEndpoint: endpoints.adminEndpoint,
 		inviteEndpoint: endpoints.inviteEndpoint,
-		giftEndpoint: endpoints.giftEndpoint,
 		webAppEndpoint: endpoints.webAppEndpoint,
 		uploadRelayEndpoint: endpoints.uploadRelayEndpoint,
 		gifProvider: discovery.gif.provider,

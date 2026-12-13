@@ -257,10 +257,6 @@ class RuntimeConfig {
 		return this.readableSnapshot().inviteEndpoint;
 	}
 
-	get giftEndpoint(): string {
-		return this.readableSnapshot().giftEndpoint;
-	}
-
 	get webAppEndpoint(): string {
 		return this.readableSnapshot().webAppEndpoint;
 	}
@@ -968,12 +964,6 @@ class RuntimeConfig {
 
 	get inviteUrlBase(): string {
 		const url = new URL(this.inviteEndpoint);
-		const path = url.pathname === '/' ? '' : url.pathname;
-		return `${url.host}${path}`;
-	}
-
-	get giftUrlBase(): string {
-		const url = new URL(this.giftEndpoint);
 		const path = url.pathname === '/' ? '' : url.pathname;
 		return `${url.host}${path}`;
 	}

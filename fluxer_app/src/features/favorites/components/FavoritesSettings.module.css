@@ -683,22 +683,7 @@
 	line-height: 1.25rem;
 }
 
-.helpLink {
-	display: inline-flex;
-	align-items: center;
-	gap: 0.375rem;
-	padding: 0;
-	border: none;
-	background: none;
-	color: var(--text-link);
-	font: inherit;
-	font-weight: 500;
-	cursor: pointer;
-}
 
-.helpLink:hover {
-	text-decoration: underline;
-}
 
 .footerKeys {
 	--keybind-hint-background: var(--background-modifier-accent);

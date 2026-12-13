@@ -3,14 +3,8 @@
 import VoiceDevicePermissionState from '@app/features/voice/engine/VoiceDevicePermissionState';
 import type VoiceSettings from '@app/features/voice/state/VoiceSettings';
 import NoiseSuppressionAvailability from '@app/features/voice/utils/noise_suppression/NoiseSuppressionAvailability';
-import {
-	getNoiseSuppressionBackendDescriptor,
-	type VoiceNoiseSuppressionBackend,
-} from '@app/features/voice/utils/noise_suppression/NoiseSuppressionBackends';
-import {
-	resolveNoiseSuppressionBackend,
-	resolveStereoCapture,
-} from '@app/features/voice/utils/noise_suppression/NoiseSuppressionSelection';
+import type {VoiceNoiseSuppressionBackend} from '@app/features/voice/utils/noise_suppression/NoiseSuppressionBackends';
+import {resolveStereoCapture} from '@app/features/voice/utils/noise_suppression/NoiseSuppressionSelection';
 import {resolveEffectiveDeviceId} from '@app/features/voice/utils/VoiceDeviceManager';
 
 export type VoiceProcessingMode = 'voice' | 'studio' | 'custom';
@@ -24,9 +18,11 @@ export interface VoiceProcessingSettingsLike {
 export interface ResolvedVoiceProcessing {
 	mode: VoiceProcessingMode;
 	echoCancellation: boolean;
+	// Browser-standard noise suppression is never requested; the capture
+	// constraint is always false. Kept on the profile so capture options and
+	// diagnostics read one resolved value.
 	browserNoiseSuppression: boolean;
 	autoGainControl: boolean;
-	deepFilter: boolean;
 	contentHint: '' | 'speech' | 'music';
 	noiseSuppressionBackend: VoiceNoiseSuppressionBackend;
 	stereoCapture: boolean;
@@ -34,20 +30,7 @@ export interface ResolvedVoiceProcessing {
 
 export const DEFAULT_VOICE_PROCESSING_MODE: VoiceProcessingMode = 'voice';
 
-function resolveBaseVoiceProcessing(
-	settings: VoiceProcessingSettingsLike,
-	backend: VoiceNoiseSuppressionBackend,
-): ResolvedVoiceProcessing {
-	const effectiveBackend =
-		settings.voiceProcessingMode === 'voice'
-			? NoiseSuppressionAvailability.resolveEffectiveBackend(resolveNoiseSuppressionBackend(null))
-			: backend;
-	const noiseSuppression = {
-		browserNoiseSuppression: getNoiseSuppressionBackendDescriptor(effectiveBackend).browserNoiseSuppression,
-		deepFilter: effectiveBackend === 'deep_filter',
-		noiseSuppressionBackend: effectiveBackend,
-		stereoCapture: false,
-	};
+function resolveBaseVoiceProcessing(settings: VoiceProcessingSettingsLike): ResolvedVoiceProcessing {
 	switch (settings.voiceProcessingMode) {
 		case 'studio':
 			return {
@@ -55,36 +38,41 @@ function resolveBaseVoiceProcessing(
 				echoCancellation: false,
 				browserNoiseSuppression: false,
 				autoGainControl: false,
-				deepFilter: false,
 				contentHint: 'music',
 				noiseSuppressionBackend: 'none',
 				stereoCapture: false,
 			};
 		case 'custom':
 			return {
-				...noiseSuppression,
 				mode: 'custom',
 				echoCancellation: settings.echoCancellation,
+				browserNoiseSuppression: false,
 				autoGainControl: settings.autoGainControl,
 				contentHint: '',
+				noiseSuppressionBackend: 'none',
+				stereoCapture: false,
 			};
 		default:
 			return {
-				...noiseSuppression,
 				mode: 'voice',
 				echoCancellation: true,
+				browserNoiseSuppression: false,
 				autoGainControl: settings.autoGainControl,
 				contentHint: 'speech',
+				// The focused-voice profile gates background noise with the
+				// in-house noise gate; it falls back to passthrough when the
+				// gate cannot run.
+				noiseSuppressionBackend: NoiseSuppressionAvailability.resolveEffectiveBackend('gate'),
+				stereoCapture: false,
 			};
 	}
 }
 
 export function resolveVoiceProcessing(
 	settings: VoiceProcessingSettingsLike,
-	backend: VoiceNoiseSuppressionBackend,
 	stereoPreferred: boolean,
 ): ResolvedVoiceProcessing {
-	const profile = resolveBaseVoiceProcessing(settings, backend);
+	const profile = resolveBaseVoiceProcessing(settings);
 	return {...profile, stereoCapture: resolveStereoCapture(profile, stereoPreferred)};
 }
 
@@ -92,22 +80,12 @@ export function resolveVoiceProcessingFromStateForDeviceLabel(
 	store: typeof VoiceSettings,
 	label: string | null | undefined,
 ): ResolvedVoiceProcessing {
-	return resolveVoiceProcessingFromStateForMode(store, store.getVoiceProcessingModeForDeviceLabel(label));
-}
-
-function resolveVoiceProcessingFromStateForMode(
-	store: typeof VoiceSettings,
-	voiceProcessingMode: VoiceProcessingMode,
-): ResolvedVoiceProcessing {
 	return resolveVoiceProcessing(
 		{
-			voiceProcessingMode,
+			voiceProcessingMode: store.getVoiceProcessingModeForDeviceLabel(label),
 			echoCancellation: store.echoCancellation,
 			autoGainControl: store.autoGainControl,
 		},
-		NoiseSuppressionAvailability.resolveEffectiveBackend(
-			resolveNoiseSuppressionBackend(store.getNoiseSuppressionBackend()),
-		),
 		store.getStereoMicrophone() === true,
 	);
 }
@@ -128,7 +106,7 @@ export function buildRecordingAudioConstraints(store: typeof VoiceSettings): Med
 	const profile = resolveVoiceProcessingFromStateForDeviceLabel(store, getActiveInputDeviceLabel(store));
 	return {
 		echoCancellation: profile.echoCancellation,
-		noiseSuppression: profile.noiseSuppressionBackend !== 'none',
+		noiseSuppression: false,
 		autoGainControl: profile.autoGainControl,
 		...(store.inputDeviceId === 'default' ? {} : {deviceId: {ideal: store.inputDeviceId}}),
 	};

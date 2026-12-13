@@ -3,13 +3,11 @@
 import RuntimeConfig from '@app/features/app/state/RuntimeConfig';
 import {
 	CAMERA_DESCRIPTOR as CAMERA_2_DESCRIPTOR,
-	GET_PREMIUM_DESCRIPTOR,
 	INSTANCE_WITHOUT_HTTPS_DESCRIPTOR,
 	MEDIA_NEEDS_HTTPS_DESCRIPTOR,
 } from '@app/features/i18n/utils/CommonMessageDescriptors';
 import {ComponentBus} from '@app/features/platform/utils/ComponentBus';
 import {isInsecureBrowserContext} from '@app/features/platform/utils/SecureContext';
-import * as PremiumModalCommands from '@app/features/premium/commands/PremiumModalCommands';
 import {getPremiumProductName, shouldShowPremiumFeatures} from '@app/features/premium/utils/PremiumUtils';
 import {remFromPx} from '@app/features/theme/layout/RemFromPx';
 import {Button} from '@app/features/ui/button/Button';
@@ -72,10 +70,6 @@ const HIGH_1080P_LABEL = '1080p';
 const PRODUCT_NEEDS_CAMERA_ACCESS_DESCRIPTOR = msg({
 	message: '{productName} needs camera access to list your devices.',
 	comment: 'Camera settings notice shown when camera permission has not been granted.',
-});
-const UNLOCK_HD_SCREEN_SHARE_DESCRIPTOR = msg({
-	message: 'Unlock HD screen share with {premiumProductName}',
-	comment: 'Premium upsell title in video settings.',
 });
 const HIGH_FRAME_RATE_REQUIRES_PREMIUM_DESCRIPTOR = msg({
 	message: 'Frame rates above 30 FPS require {premiumProductName}',
@@ -342,35 +336,6 @@ export const VideoTab: React.FC<VideoTabProps> = observer(({voiceSettings}) => {
 					dataFlx="user.video-tab.select.screenshare-resolution-change"
 					data-flx="user.user-video-tab.video-tab.compact-combobox-row.screenshare-resolution-change"
 				/>
-				{!hasHigherQuality && showPremium && (
-					<div className={styles.premiumCard} data-flx="user.video-tab.premium-card">
-						<div className={styles.premiumHeader} data-flx="user.video-tab.premium-header">
-							<AtomIcon
-								weight="fill"
-								size={remFromPx(18)}
-								className={styles.premiumIcon}
-								data-flx="user.video-tab.premium-icon"
-							/>
-							<span className={styles.premiumTitle} data-flx="user.video-tab.premium-title">
-								{i18n._(UNLOCK_HD_SCREEN_SHARE_DESCRIPTOR, {premiumProductName: getPremiumProductName()})}
-							</span>
-						</div>
-						<p className={styles.premiumDescription} data-flx="user.video-tab.premium-description">
-							<Trans>
-								Share your screen in high definition (1080p), quad HD (1440p), or native source resolution, at up to 60
-								FPS.
-							</Trans>
-						</p>
-						<Button
-							variant="secondary"
-							small={true}
-							onClick={() => PremiumModalCommands.open()}
-							data-flx="user.video-tab.button.open"
-						>
-							{i18n._(GET_PREMIUM_DESCRIPTOR, {premiumProductName: getPremiumProductName()})}
-						</Button>
-					</div>
-				)}
 				<CompactComboboxRow<SupportedScreenShareFrameRate>
 					label={<Trans>Frame rate</Trans>}
 					options={frameRateOptions}

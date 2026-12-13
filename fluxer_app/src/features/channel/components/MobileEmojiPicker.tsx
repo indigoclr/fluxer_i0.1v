@@ -8,10 +8,8 @@ import {EMOJI_ROW_HEIGHT, type EmojiRowKind} from '@app/features/channel/compone
 import {EmojiPickerSearchBar} from '@app/features/channel/components/emoji_picker/EmojiPickerSearchBar';
 import {useEmojiCategories} from '@app/features/channel/components/emoji_picker/hooks/useEmojiCategories';
 import {getPickerRowItems, useVirtualRows} from '@app/features/channel/components/emoji_picker/hooks/useVirtualRows';
-import {renderEmojiPickerPreviewItem} from '@app/features/channel/components/emoji_picker/PickerPreviewItem';
 import {VirtualizedRow} from '@app/features/channel/components/emoji_picker/VirtualRow';
 import mobileStyles from '@app/features/channel/components/MobileEmojiPicker.module.css';
-import {PremiumUpsellBanner} from '@app/features/channel/components/PremiumUpsellBanner';
 import {getMobileEmojiGridColumns} from '@app/features/channel/components/pickers/shared/MobilePickerGridLayout';
 import {
 	buildRowOffsets,
@@ -32,16 +30,13 @@ import {
 } from '@app/features/expressions/components/popouts/ExpressionPickerPopout';
 import {
 	checkEmojiAvailability,
-	shouldShowEmojiPremiumUpsell,
 } from '@app/features/expressions/utils/ExpressionPermissionUtils';
 import {EMOJIS_DESCRIPTOR} from '@app/features/i18n/utils/CommonMessageDescriptors';
 import Permission from '@app/features/permissions/state/Permission';
 import {ComponentBus} from '@app/features/platform/utils/ComponentBus';
-import {usePremiumUpsellData} from '@app/features/premium/hooks/usePremiumUpsellData';
-import {getPremiumProductName, shouldShowPremiumFeatures} from '@app/features/premium/utils/PremiumUtils';
 import {Scroller, type ScrollerHandle} from '@app/features/ui/components/Scroller';
 import {getAppRemScale} from '@app/features/ui/utils/AppZoomUtils';
-import {Plural, Trans, useLingui} from '@lingui/react/macro';
+import {useLingui} from '@lingui/react/macro';
 import {observer} from 'mobx-react-lite';
 
 import {useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore} from 'react';
@@ -67,7 +62,6 @@ export const MobileEmojiPicker = observer(
 		externalSetSearchTerm?: (term: string) => void;
 		usageHistory?: EmojiUsageHistory;
 	}) => {
-		const PREMIUM_PRODUCT_NAME = getPremiumProductName();
 		const headerPortalContext = useExpressionPickerHeaderPortal();
 		const hasPortal = Boolean(headerPortalContext?.headerPortalElement);
 		const {i18n} = useLingui();
@@ -87,7 +81,6 @@ export const MobileEmojiPicker = observer(
 			(emoji: FlatEmoji) => checkEmojiAvailability(i18n, emoji, channel),
 			[channel, i18n, permissionVersion],
 		);
-		const getEmojiGuildId = useCallback((emoji: FlatEmoji) => emoji.guildId, []);
 		const skinTone = Emoji.skinTone;
 		const shouldAnimateEmoji = useShouldAnimate({kind: 'emoji'});
 		const searchTerm = externalSearchTerm ?? internalSearchTerm;
@@ -118,27 +111,18 @@ export const MobileEmojiPicker = observer(
 			() => Emoji.search(channel, normalizedSearchTerm, 0, {history: usageHistory}).slice(),
 			[channel, normalizedSearchTerm, emojiDataVersion, usageHistory],
 		);
-		const searchUpsell = usePremiumUpsellData({
-			items: searchItems,
-			getAvailability: getEmojiAvailability,
-			getGuildId: getEmojiGuildId,
-		});
-		const renderedEmojis = searchUpsell.accessibleItems;
-		const allItems = useMemo(() => Emoji.getAllEmojis(channel).slice(), [channel, emojiDataVersion]);
-		const renderEmojiPreviewItem = useCallback(
-			(emoji: FlatEmoji) => renderEmojiPickerPreviewItem(emoji, skinTone, shouldAnimateEmoji),
-			[skinTone, shouldAnimateEmoji],
+		const renderedEmojis = useMemo(
+			() => searchItems.filter((item) => getEmojiAvailability(item).canUse),
+			[searchItems, getEmojiAvailability],
 		);
-		const allUpsell = usePremiumUpsellData({
-			items: allItems,
-			getAvailability: getEmojiAvailability,
-			getGuildId: getEmojiGuildId,
-			renderPreviewItem: renderEmojiPreviewItem,
-			previewLimit: 4,
-		});
+		const allItems = useMemo(() => Emoji.getAllEmojis(channel).slice(), [channel, emojiDataVersion]);
+		const accessibleAllEmojis = useMemo(
+			() => allItems.filter((item) => getEmojiAvailability(item).canUse),
+			[allItems, getEmojiAvailability],
+		);
 		useSearchInputAutofocus(searchInputRef);
 		const {customEmojisByGuildId, unicodeEmojisByCategory, favoriteEmojis, frequentlyUsedEmojis} = useEmojiCategories(
-			allUpsell.accessibleItems,
+			accessibleAllEmojis,
 			renderedEmojis,
 			usageHistory,
 		);
@@ -170,33 +154,6 @@ export const MobileEmojiPicker = observer(
 			unicodeEmojisByCategory,
 			gridColumns,
 		);
-		const lockedEmojiCount = allUpsell.summary.lockedItems.length;
-		const communityCount = allUpsell.summary.communityCount;
-		const previewContent = allUpsell.previewContent;
-		const emojiUpsellMessage = (
-			<Trans>
-				Unlock{' '}
-				<Plural
-					value={lockedEmojiCount}
-					one="# custom emoji"
-					other="# custom emojis"
-					data-flx="channel.mobile-emoji-picker.plural"
-				/>{' '}
-				from{' '}
-				<Plural
-					value={communityCount}
-					one="# community"
-					other="# communities"
-					data-flx="channel.mobile-emoji-picker.plural--2"
-				/>{' '}
-				with {PREMIUM_PRODUCT_NAME}.
-			</Trans>
-		);
-		const showPremiumUpsell =
-			shouldShowPremiumFeatures() &&
-			shouldShowEmojiPremiumUpsell(channel) &&
-			!normalizedSearchTerm &&
-			lockedEmojiCount > 0;
 
 		const remScale = getAppRemScale();
 		const rowOffsets = useMemo(() => {
@@ -256,15 +213,6 @@ export const MobileEmojiPicker = observer(
 								onResize={handleResize}
 								data-flx="channel.mobile-emoji-picker.scroller"
 							>
-								{showPremiumUpsell && (
-									<PremiumUpsellBanner
-										message={emojiUpsellMessage}
-										communityIds={allUpsell.summary.lockedCommunityIds}
-										communityCount={communityCount}
-										previewContent={previewContent}
-										data-flx="channel.mobile-emoji-picker.premium-upsell-banner"
-									/>
-								)}
 								<div
 									ref={rowListRef}
 									role="grid"

@@ -63,7 +63,6 @@ export interface RuntimeConfigSnapshot extends RuntimeConfigIdentity {
 	readonly marketingEndpoint: string;
 	readonly adminEndpoint: string;
 	readonly inviteEndpoint: string;
-	readonly giftEndpoint: string;
 	readonly webAppEndpoint: string;
 	readonly uploadRelayEndpoint: string | null;
 	readonly gifProvider: GifProvider;
@@ -692,7 +691,6 @@ export function requireRuntimeConfigSnapshot(value: unknown): RuntimeConfigSnaps
 		marketingEndpoint: readEndpoint(source, 'marketingEndpoint', 'marketingEndpoint', InstanceEndpointKind.SERVICE),
 		adminEndpoint: readEndpoint(source, 'adminEndpoint', 'adminEndpoint', InstanceEndpointKind.SERVICE),
 		inviteEndpoint: readEndpoint(source, 'inviteEndpoint', 'inviteEndpoint', InstanceEndpointKind.SERVICE),
-		giftEndpoint: readEndpoint(source, 'giftEndpoint', 'giftEndpoint', InstanceEndpointKind.SERVICE),
 		webAppEndpoint: readEndpoint(source, 'webAppEndpoint', 'webAppEndpoint', InstanceEndpointKind.WEBAPP),
 		uploadRelayEndpoint: readNullableEndpoint(source, 'uploadRelayEndpoint', 'uploadRelayEndpoint'),
 		gifProvider: readNonEmptyString(source, 'gifProvider', 'gifProvider'),

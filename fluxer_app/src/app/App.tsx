@@ -3,7 +3,6 @@
 import styles from '@app/app/App.module.css';
 import {router} from '@app/app/Router';
 import {AppSkipLinks, SkipToContentLink} from '@app/app/SkipToContentLink';
-import {NekoSprite} from '@app/features/accessibility/components/NekoSprite';
 import {ScreenReaderAnnouncer} from '@app/features/accessibility/components/ScreenReaderAnnouncer';
 import Accessibility from '@app/features/accessibility/state/Accessibility';
 import AccountEngine from '@app/features/account_engine/state/AccountEngine';
@@ -83,11 +82,6 @@ const GlobalOverlays = createNamedLoadableComponent<Record<string, never>>({
 const IncomingCallManager = createNamedLoadableComponent<Record<string, never>>({
 	displayName: 'IncomingCallManager',
 	load: async () => (await import('@app/features/voice/components/IncomingCallManager')).IncomingCallManager,
-});
-const PremiumCheckoutReturnWatcher = createNamedLoadableComponent<Record<string, never>>({
-	displayName: 'PremiumCheckoutReturnWatcher',
-	load: async () =>
-		(await import('@app/features/premium/components/PremiumCheckoutReturnWatcher')).PremiumCheckoutReturnWatcher,
 });
 
 const logger = new Logger('App');
@@ -256,7 +250,6 @@ export const AppWrapper = observer(({children}: AppWrapperProps) => {
 					</FocusRingScope>
 				</div>
 				<div className={styles.overlayScope} data-flx="app.app.app-wrapper.overlay-scope">
-					<NekoSprite data-flx="app.app.app-wrapper.neko-sprite" />
 					<ScreenReaderAnnouncer data-flx="app.app.app-wrapper.screen-reader-announcer" />
 					<div
 						id={QUICK_SWITCHER_PORTAL_ID}
@@ -285,7 +278,6 @@ export const App = observer((): React.ReactElement => {
 	return (
 		<AppI18nProvider i18n={i18n}>
 			<IconContext.Provider value={{color: 'currentColor', weight: 'fill'}}>
-				<PremiumCheckoutReturnWatcher data-flx="app.app.premium-checkout-return-watcher" />
 				<DndContext data-flx="app.app.dnd-context">
 					<RouterProvider router={router}>
 						<AppWrapper data-flx="app.app.app-wrapper">

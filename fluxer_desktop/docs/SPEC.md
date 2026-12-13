@@ -124,7 +124,10 @@ instead of blocking, so work in progress is never lost.
 - Renderer UI for scenes/mixer/routing (IPC is ready).
 - Live transport wiring: LiveKit publish of the live bus, Discord
   voice adapter (`@discordjs/voice` with DAVE).
-- Phase 7 deletions in `fluxer_app` (in progress; see deletion audit).
+- Phase 7 deletions in `fluxer_app` are applied (185 files removed,
+  136 edited; esbuild syntax-checked, residual references audited).
+  Still pending: full typecheck/build, `package.json` dependency
+  removal, lingui re-extraction, theme variable regeneration.
 - Real-device verification: Windows/macOS, Pro Tools + interface,
   real VST3 plugins, Discord server, Fluxer stereo end to end.
 - Full workspace build/typecheck (needs Node 26 + pnpm + Rust).

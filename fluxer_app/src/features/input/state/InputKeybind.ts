@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import type {HoldAction} from '@app/features/app/keybindings/utils/RuntimeKeybinds';
-import RuntimeConfig from '@app/features/app/state/RuntimeConfig';
 import FavoritesRollout from '@app/features/favorites/state/FavoritesRollout';
 import {COPY_TEXT_DESCRIPTOR, DELETE_MESSAGE_DESCRIPTOR} from '@app/features/i18n/utils/CommonMessageDescriptors';
 import AccountKeybinds from '@app/features/input/state/AccountKeybinds';
@@ -66,7 +65,6 @@ import {
 	MOVE_DESCRIPTOR,
 	MOVE_FORWARD_THROUGH_VIEWED_CHANNEL_HISTORY_DESCRIPTOR,
 	OPEN_ACCOUNT_SWITCHER_DESCRIPTOR,
-	OPEN_HELP_DESCRIPTOR,
 	OPEN_THE_CONTEXT_MENU_DESCRIPTOR,
 	OPEN_YOUR_SETTINGS_DESCRIPTOR,
 	PIN_MESSAGE_DESCRIPTOR,
@@ -775,16 +773,6 @@ const getDefaultKeybinds = (
 			assignable: true,
 			section: 'voice_and_video',
 		},
-		...(RuntimeConfig.getSnapshotOrNull()?.features.self_hosted
-			? []
-			: [
-					{
-						action: 'misc_help',
-						label: i18n._(OPEN_HELP_DESCRIPTOR),
-						combo: {key: 'h', ctrlOrMeta: true, shift: true},
-						section: 'misc',
-					} as const,
-				]),
 		{
 			action: 'misc_search',
 			label: i18n._(SEARCH_MESSAGES_DESCRIPTOR),

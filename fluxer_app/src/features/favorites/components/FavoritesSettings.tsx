@@ -4,7 +4,6 @@ import * as AccessibilityCommands from '@app/features/accessibility/commands/Acc
 import Accessibility from '@app/features/accessibility/state/Accessibility';
 import {SettingsSection} from '@app/features/app/components/dialogs/shared/SettingsSection';
 import {SettingsTabContainer, SettingsTabContent} from '@app/features/app/components/dialogs/shared/SettingsTabLayout';
-import {HelpCenterArticleSlug} from '@app/features/app/config/HelpCenterConstants';
 import {DESKTOP_DOWNLOAD_URL} from '@app/features/app/config/I18nDisplayConstants';
 import RuntimeConfig from '@app/features/app/state/RuntimeConfig';
 import Updater from '@app/features/app/state/Updater';
@@ -24,9 +23,7 @@ import {
 	FAVORITES_DISPLAY_DESCRIPTOR,
 	FAVORITES_TRANSFER_DESCRIPTOR,
 	GET_DESKTOP_APP_DESCRIPTOR,
-	HOW_FAVORITES_WORKS_DESCRIPTOR,
 	IMPORT_FAVORITES_DESCRIPTOR,
-	LEARN_MORE_DESCRIPTOR,
 	OPEN_FAVORITES_DESCRIPTOR,
 	RESTORED_FILES_DESCRIPTOR,
 	TRANSFER_PREPARING_DESCRIPTOR,
@@ -45,14 +42,13 @@ import {Switch} from '@app/features/ui/components/form/FormSwitch';
 import {KeybindHint} from '@app/features/ui/keybind_hint/KeybindHint';
 import MobileLayout from '@app/features/ui/state/MobileLayout';
 import {Tooltip} from '@app/features/ui/tooltip/Tooltip';
-import * as HelpCenterUtils from '@app/features/ui/utils/HelpCenterUtils';
 import {isDesktop} from '@app/features/ui/utils/NativeUtils';
 import {WarningAlert} from '@app/features/ui/warning_alert/WarningAlert';
 import inlineStyles from '@app/features/user/components/modals/tabs/TabInline.module.css';
 import {getFormattingLocale} from '@app/features/user/utils/LocaleUtils';
 import {msg} from '@lingui/core/macro';
 import {useLingui} from '@lingui/react/macro';
-import {DesktopIcon, QuestionIcon} from '@phosphor-icons/react';
+import {DesktopIcon} from '@phosphor-icons/react';
 import {clsx} from 'clsx';
 import {observer} from 'mobx-react-lite';
 import type React from 'react';
@@ -207,28 +203,6 @@ const StatusStrip = observer(() => {
 	);
 });
 
-type HelpAnchor = 'copies' | 'file-missing' | 'export';
-
-function favoritesHelpUrl(anchor?: HelpAnchor): string | null {
-	const url = HelpCenterUtils.getURL(HelpCenterArticleSlug.Favorites);
-	return url && anchor ? `${url}#${anchor}` : url;
-}
-
-const LearnMoreLink = ({anchor}: {anchor: HelpAnchor}) => {
-	const {i18n} = useLingui();
-	const url = favoritesHelpUrl(anchor);
-	if (!url) return null;
-	return (
-		<button
-			type="button"
-			className={styles.helpLink}
-			onClick={() => openExternalUrlWithWarning(url)}
-			data-flx={`favorites.settings.help.${anchor}`}
-		>
-			{i18n._(LEARN_MORE_DESCRIPTOR)}
-		</button>
-	);
-};
 
 const RestoreBanner = observer(() => {
 	const {i18n} = useLingui();
@@ -259,8 +233,7 @@ const RestoreBanner = observer(() => {
 			}
 			data-flx="favorites.settings.restore-banner"
 		>
-			{i18n._(RESTORE_BANNER_DESCRIPTOR, {count: missing.length})}{' '}
-			<LearnMoreLink anchor="file-missing" data-flx="favorites.favorites-settings.restore-banner.learn-more-link" />
+			{i18n._(RESTORE_BANNER_DESCRIPTOR, {count: missing.length})}
 		</WarningAlert>
 	);
 });
@@ -346,8 +319,7 @@ const CopiesSection = observer(() => {
 								))}
 							</dl>
 							<p className={styles.note} data-flx="favorites.settings.copies.note">
-								{i18n._(REMOVED_NOTE_DESCRIPTOR)}{' '}
-								<LearnMoreLink anchor="copies" data-flx="favorites.favorites-settings.copies-section.learn-more-link" />
+								{i18n._(REMOVED_NOTE_DESCRIPTOR)}
 							</p>
 						</>
 					)}
@@ -393,11 +365,6 @@ const TransferSection = observer(() => {
 						{i18n._(IMPORT_FAVORITES_DESCRIPTOR)}
 					</Button>
 				</div>
-				{favoritesHelpUrl('export') && (
-					<p className={styles.note} data-flx="favorites.settings.transfer.help">
-						<LearnMoreLink anchor="export" data-flx="favorites.favorites-settings.transfer-section.learn-more-link" />
-					</p>
-				)}
 				{busy && FavoritesTransfer.kind && (
 					<div className={styles.progressRow} data-flx="favorites.settings.transfer.progress-row">
 						<span id={progressId} className={styles.progressText} data-flx="favorites.settings.transfer.progress">
@@ -531,27 +498,12 @@ const TopNotices = observer(() => {
 
 const FavoritesSettingsSections = observer(() => {
 	const desktop = FavoritesCopies.available;
-	const {i18n} = useLingui();
-	const helpUrl = favoritesHelpUrl();
 	return (
 		<>
 			{desktop && <TopNotices data-flx="favorites.settings.top" />}
 			<DisplaySection data-flx="favorites.settings.picker-wrap" />
 			{desktop && <CopiesSection data-flx="favorites.settings.copies-wrap" />}
 			<TransferSection data-flx="favorites.settings.transfer-wrap" />
-			{helpUrl && (
-				<div className={styles.footer} data-flx="favorites.settings.footer.help-row">
-					<button
-						type="button"
-						className={styles.helpLink}
-						onClick={() => openExternalUrlWithWarning(helpUrl)}
-						data-flx="favorites.settings.footer.help"
-					>
-						<QuestionIcon weight="fill" size={16} data-flx="favorites.settings.footer.help-icon" />
-						{i18n._(HOW_FAVORITES_WORKS_DESCRIPTOR)}
-					</button>
-				</div>
-			)}
 			<FavoritesLibrary data-flx="favorites.settings.library-wrap" />
 		</>
 	);

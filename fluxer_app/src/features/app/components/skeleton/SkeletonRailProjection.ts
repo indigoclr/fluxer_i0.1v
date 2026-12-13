@@ -26,7 +26,6 @@ export interface SkeletonRailProjection {
 	readonly discoveryVisible: boolean;
 	readonly addGuildVisible: boolean;
 	readonly downloadVisible: boolean;
-	readonly helpVisible: boolean;
 	readonly scrollTopPx: number;
 }
 
@@ -54,7 +53,6 @@ export function resolveSkeletonRailProjection(
 		discoveryVisible: skeletonDiscoveryAvailable() && (layout?.discoveryVisible ?? true),
 		addGuildVisible: communityActionsAvailable && (layout?.addGuildVisible ?? true),
 		downloadVisible: layout?.downloadVisible ?? SHOWS_DOWNLOAD_ACTION,
-		helpVisible: layout?.helpVisible ?? true,
 		scrollTopPx: layout?.scrollTopPx ?? 0,
 	};
 }

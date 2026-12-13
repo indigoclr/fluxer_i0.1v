@@ -28,7 +28,6 @@ import {
 	VOICE_FOCUSED_VOICE_PROFILE_DESCRIPTOR,
 	VOICE_INPUT_DEVICE_DESCRIPTOR,
 	VOICE_INPUT_VOLUME_DESCRIPTOR,
-	VOICE_NOISE_SUPPRESSION_DESCRIPTOR,
 	VOICE_OUTPUT_DEVICE_DESCRIPTOR,
 	VOICE_OUTPUT_VOLUME_DESCRIPTOR,
 } from '@app/features/voice/utils/VoiceMessageDescriptors';
@@ -117,20 +116,8 @@ const AUTO_SENSITIVITY_DESCRIPTOR = msg({
 	comment: 'Settings search synonym. Used to match this term when the user types it in the settings search bar.',
 });
 
-const NOISE_DESCRIPTOR = msg({
-	message: 'Noise',
-	comment: 'Settings search synonym. Used to match this term when the user types it in the settings search bar.',
-});
-const SUPPRESSION_DESCRIPTOR = msg({
-	message: 'Suppression',
-	comment: 'Settings search synonym. Used to match this term when the user types it in the settings search bar.',
-});
 const ECHO_DESCRIPTOR = msg({
 	message: 'Echo',
-	comment: 'Settings search synonym. Used to match this term when the user types it in the settings search bar.',
-});
-const BACKGROUND_NOISE_DESCRIPTOR = msg({
-	message: 'Background noise',
 	comment: 'Settings search synonym. Used to match this term when the user types it in the settings search bar.',
 });
 const CANCELLATION_DESCRIPTOR = msg({
@@ -286,14 +273,8 @@ export const voiceVideoSections = [
 			AUTO_SENSITIVITY_DESCRIPTOR,
 			KEYBIND_DESCRIPTOR,
 			SHORTCUT_DESCRIPTOR,
-			NOISE_DESCRIPTOR,
-			SUPPRESSION_DESCRIPTOR,
-			VOICE_NOISE_SUPPRESSION_DESCRIPTOR,
-			'DeepFilter',
-			'DeepFilterNet',
 			ECHO_DESCRIPTOR,
 			VOICE_ECHO_CANCELLATION_DESCRIPTOR,
-			BACKGROUND_NOISE_DESCRIPTOR,
 			CANCELLATION_DESCRIPTOR,
 			INPUT_PROFILE_DESCRIPTOR,
 			VOICE_FOCUSED_VOICE_PROFILE_DESCRIPTOR,

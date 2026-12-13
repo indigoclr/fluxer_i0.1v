@@ -31,39 +31,14 @@ export const KEYBOARD_HINTS_DESCRIPTOR = msg({
 	message: 'Keyboard hints',
 	comment: 'Toggle label and settings search entry for controlling tooltip keyboard shortcut hints.',
 });
-export const SHOW_NEKO_DESCRIPTOR = msg({
-	message: 'Show Neko',
-	comment: 'Toggle label and settings search entry for showing the Neko sprite that chases the cursor.',
-});
 export const USE_FLUXER_SANS_ON_WINDOWS_DESCRIPTOR = msg({
 	message: 'Use Fluxer Sans on Windows',
 	comment:
 		'Toggle label and settings search entry for showing app text in the Fluxer Sans font instead of the Windows system font. Fluxer Sans is a font name and must not be translated.',
 });
-export const KEEP_NEKO_STILL_DESCRIPTOR = msg({
-	message: 'Keep Neko still',
-	comment: 'Toggle label and settings search entry for stopping the Neko sprite from chasing the cursor.',
-});
 export const ENABLE_FAVORITES_DESCRIPTOR = msg({
 	message: 'Enable favorites',
 	comment: 'Toggle label and settings search entry for controlling whether favorites are visible throughout the app.',
-});
-export const SHOW_PLUTONIUM_BUTTON_DESCRIPTOR = msg({
-	message: 'Show {premiumProductName} button',
-	comment:
-		'Toggle label and settings search entry for showing the premium button in the direct messages list. Preserve {premiumProductName}; it is inserted by code.',
-});
-export const SHOW_HELP_CENTER_BUTTON_DESCRIPTOR = msg({
-	message: 'Show help center button',
-	comment: 'Toggle label and settings search entry for showing the help center button in the sidebar.',
-});
-export const NEKO_DESCRIPTOR = msg({
-	message: 'Neko',
-	comment: 'Settings search synonym. Proper name of the optional cat sprite that chases the cursor.',
-});
-export const CHAT_INPUT_DESCRIPTOR = msg({
-	message: 'chat input',
-	comment: 'Settings search synonym. Refers to the message composer area.',
 });
 export const MUTED_CHANNELS_DESCRIPTOR = msg({
 	message: 'Muted channels',
@@ -532,15 +507,7 @@ export const LINKED_DEVICES_DESCRIPTOR = msg({
 	comment: 'Settings search synonym. Used to match this term when the user types it in the settings search bar.',
 });
 
-export const REDEEM_A_GIFT_DESCRIPTOR = msg({
-	message: 'Redeem a gift',
-	comment: 'Settings search entry label. Names the settings search entry in the settings UI.',
-});
 
-export const PURCHASED_GIFTS_DESCRIPTOR = msg({
-	message: 'Purchased gifts',
-	comment: 'Settings search synonym. Used to match this term when the user types it in the settings search bar.',
-});
 
 export const KEYBOARD_SHORTCUTS_DESCRIPTOR = msg({
 	message: 'Keyboard shortcuts',

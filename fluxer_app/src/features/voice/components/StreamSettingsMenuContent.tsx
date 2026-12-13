@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import {Logger} from '@app/features/platform/utils/AppLogger';
-import * as PremiumModalCommands from '@app/features/premium/commands/PremiumModalCommands';
 import {shouldShowPremiumFeatures} from '@app/features/premium/utils/PremiumUtils';
 import {remFromPx} from '@app/features/theme/layout/RemFromPx';
 import {CheckboxItem, MenuGroupLabel, SubMenu as MenuItemSubmenu} from '@app/features/ui/action_menu/ContextMenu';
@@ -457,10 +456,7 @@ export const StreamSettingsMenuContent = observer(
 		);
 		const applyQualityWrite = useCallback(
 			(write: StreamSettingsQualityWrite) => {
-				if (write.kind === 'premium') {
-					PremiumModalCommands.open();
-					return;
-				}
+				if (write.kind === 'premium') return;
 				if (write.kind === 'none') return;
 				VoiceSettingsCommands.update(write.patch);
 				runApply();
@@ -491,17 +487,12 @@ export const StreamSettingsMenuContent = observer(
 		);
 		const handleModeSelect = useCallback(
 			(option: Option<StreamingMode>) => {
-				if (option.isPremium && !isFullVideoQuality(videoQualityCaps)) {
-					if (showPremiumFeatures) {
-						PremiumModalCommands.open();
-					}
-					return;
-				}
+				if (option.isPremium && !isFullVideoQuality(videoQualityCaps)) return;
 				if (target.mode === option.value) return;
 				VoiceSettingsCommands.update({streamingMode: option.value});
 				runApply();
 			},
-			[videoQualityCaps, runApply, showPremiumFeatures, target.mode],
+			[videoQualityCaps, runApply, target.mode],
 		);
 		const handleCaptureAudioToggle = useCallback(
 			(checked: boolean) => {
@@ -555,7 +546,7 @@ export const StreamSettingsMenuContent = observer(
 										{i18n._(FRAMERATE_DESCRIPTOR)}
 									</MenuGroupLabel>
 									{qualityMenuState.frameRates.map((option) => {
-										const isPlutoniumReserved = showPremiumFeatures && option.premium;
+										const isPremiumReserved = showPremiumFeatures && option.premium;
 										return (
 											<MenuItemRadio
 												key={option.value}
@@ -573,7 +564,7 @@ export const StreamSettingsMenuContent = observer(
 													>
 														{i18n._(FPS_DESCRIPTOR, {frameRate: option.value})}
 													</span>
-													{isPlutoniumReserved && (
+													{isPremiumReserved && (
 														<PremiumBadge data-flx="voice.stream-settings-menu-content.compact-live.frame-rate-premium-badge" />
 													)}
 												</span>
@@ -589,7 +580,7 @@ export const StreamSettingsMenuContent = observer(
 										{i18n._(RESOLUTION_DESCRIPTOR)}
 									</MenuGroupLabel>
 									{qualityMenuState.resolutions.map((option) => {
-										const isPlutoniumReserved = showPremiumFeatures && option.premium;
+										const isPremiumReserved = showPremiumFeatures && option.premium;
 										return (
 											<MenuItemRadio
 												key={option.value}
@@ -607,7 +598,7 @@ export const StreamSettingsMenuContent = observer(
 													>
 														{getScreenShareResolutionLabel(i18n, option.value)}
 													</span>
-													{isPlutoniumReserved && (
+													{isPremiumReserved && (
 														<PremiumBadge data-flx="voice.stream-settings-menu-content.compact-live.resolution-premium-badge" />
 													)}
 												</span>
@@ -644,7 +635,7 @@ export const StreamSettingsMenuContent = observer(
 						{i18n._(STREAMING_MODE_DESCRIPTOR)}
 					</MenuGroupLabel>
 					{modeOptions.map((option) => {
-						const isPlutoniumReserved = showPremiumFeatures && option.isPremium;
+						const isPremiumReserved = showPremiumFeatures && option.isPremium;
 						return (
 							<MenuItemRadio
 								key={option.value}
@@ -677,7 +668,7 @@ export const StreamSettingsMenuContent = observer(
 											</span>
 										)}
 									</span>
-									{isPlutoniumReserved && <PremiumBadge data-flx="voice.stream-settings-menu-content.premium-badge" />}
+									{isPremiumReserved && <PremiumBadge data-flx="voice.stream-settings-menu-content.premium-badge" />}
 								</span>
 							</MenuItemRadio>
 						);
@@ -690,7 +681,7 @@ export const StreamSettingsMenuContent = observer(
 							render={() => (
 								<MenuGroup data-flx="voice.stream-settings-menu-content.menu-group--3">
 									{qualityMenuState.resolutions.map((option) => {
-										const isPlutoniumReserved = showPremiumFeatures && option.premium;
+										const isPremiumReserved = showPremiumFeatures && option.premium;
 										return (
 											<MenuItemRadio
 												key={option.value}
@@ -702,7 +693,7 @@ export const StreamSettingsMenuContent = observer(
 													<span className={styles.rowLabel} data-flx="voice.stream-settings-menu-content.row-label">
 														{getScreenShareResolutionLabel(i18n, option.value)}
 													</span>
-													{isPlutoniumReserved && (
+													{isPremiumReserved && (
 														<PremiumBadge data-flx="voice.stream-settings-menu-content.premium-badge--2" />
 													)}
 												</span>
@@ -718,7 +709,7 @@ export const StreamSettingsMenuContent = observer(
 							render={() => (
 								<MenuGroup data-flx="voice.stream-settings-menu-content.menu-group--4">
 									{qualityMenuState.frameRates.map((option) => {
-										const isPlutoniumReserved = showPremiumFeatures && option.premium;
+										const isPremiumReserved = showPremiumFeatures && option.premium;
 										return (
 											<MenuItemRadio
 												key={option.value}
@@ -730,7 +721,7 @@ export const StreamSettingsMenuContent = observer(
 													<span className={styles.rowLabel} data-flx="voice.stream-settings-menu-content.row-label--2">
 														{i18n._(FPS_DESCRIPTOR, {frameRate: option.value})}
 													</span>
-													{isPlutoniumReserved && (
+													{isPremiumReserved && (
 														<PremiumBadge data-flx="voice.stream-settings-menu-content.premium-badge--3" />
 													)}
 												</span>

@@ -25,7 +25,7 @@ import {
 	EXPRESSION_INFO_SURFACE_OPEN_IS_INTERACTION,
 	STICKER_PREVIEW_SIZE,
 } from '@app/features/expressions/utils/ExpressionPreviewConstants';
-import * as GiftCodeUtils from '@app/features/gift/utils/GiftCodeUtils';
+import {findSpoileredLegacyGiftLinks} from '@app/features/messaging/utils/LegacyGiftLinks';
 import {GuildIcon} from '@app/features/guild/components/popouts/GuildIcon';
 import * as InviteUtils from '@app/features/invite/utils/InviteUtils';
 import {SafeMarkdown} from '@app/features/messaging/components/markdown';
@@ -594,7 +594,7 @@ export const MessageAttachments = observer(() => {
 		return {
 			invites: buildSpoileredCodeLinkMap(InviteUtils.findSpoileredInvites(embeddableCodeLinkContent), 'invite'),
 			themes: buildSpoileredCodeLinkMap(ThemeUtils.findSpoileredThemes(embeddableCodeLinkContent), 'theme'),
-			gifts: buildSpoileredCodeLinkMap(GiftCodeUtils.findSpoileredGifts(embeddableCodeLinkContent), 'gift'),
+			gifts: buildSpoileredCodeLinkMap(findSpoileredLegacyGiftLinks(embeddableCodeLinkContent), 'gift'),
 		};
 	}, [message.content]);
 	return (

@@ -1,9 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import {StatusSlate} from '@app/features/app/components/dialogs/shared/StatusSlate';
-import {ExternalLink} from '@app/features/app/components/shared/ExternalLink';
-import {HelpCenterArticleSlug} from '@app/features/app/config/HelpCenterConstants';
-import * as HelpCenterUtils from '@app/features/ui/utils/HelpCenterUtils';
 import {DiscoveryApplicationStatus} from '@fluxer/constants/src/DiscoveryConstants';
 import {Trans} from '@lingui/react/macro';
 import {PauseCircleIcon} from '@phosphor-icons/react';
@@ -44,7 +41,6 @@ function ListingNote({applicationStatus}: {applicationStatus: string | null}) {
 }
 
 export const GuildDiscoveryPausedSlate: React.FC<Props> = observer(({applicationStatus, onWithdraw, withdrawing}) => {
-	const helpUrl = HelpCenterUtils.getURL(HelpCenterArticleSlug.VerificationAndExplore);
 	const canWithdraw =
 		applicationStatus === DiscoveryApplicationStatus.APPROVED ||
 		applicationStatus === DiscoveryApplicationStatus.PENDING;
@@ -66,19 +62,9 @@ export const GuildDiscoveryPausedSlate: React.FC<Props> = observer(({application
 							/>{' '}
 						</>
 					)}
-					{helpUrl ? (
-						<Trans comment="Shown in the Explore tab in community settings while applications to Explore are paused. 'Learn more' links to a help article about the new Explore.">
-							We're rebuilding Explore so communities can be listed without a manual review. The new Explore will make
-							it easier to get noticed and let our team focus on other work.{' '}
-							<ExternalLink href={helpUrl} data-flx="guild.guild-tabs.guild-discovery-paused-slate.learn-more-link">
-								Learn more
-							</ExternalLink>
-						</Trans>
-					) : (
-						<Trans comment="Shown in the Explore tab in community settings on a self-hosted instance whose admins paused applications to Explore.">
-							Applications to Explore are paused on this instance.
-						</Trans>
-					)}
+					<Trans comment="Shown in the Explore tab in community settings while applications to Explore are paused on the instance.">
+						Applications to Explore are paused on this instance.
+					</Trans>
 				</>
 			}
 			actions={

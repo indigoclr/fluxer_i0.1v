@@ -54,8 +54,6 @@ import * as ChannelDisplayUtils from '@app/features/channel/utils/ChannelUtils';
 import ExpressionPicker from '@app/features/emoji/state/ExpressionPicker';
 import type {FlatEmoji} from '@app/features/emoji/types/EmojiTypes';
 import {ExpressionPickerSheet} from '@app/features/expressions/components/modals/ExpressionPickerSheet';
-import {ChatGiftSendBar} from '@app/features/gift/components/ChatGiftSendBar';
-import {getChatGiftSendOffer} from '@app/features/gift/state/ChatGiftSend';
 import GuildGuilds from '@app/features/guild/state/Guilds';
 import {CANCEL_DESCRIPTOR, CONTINUE_DESCRIPTOR} from '@app/features/i18n/utils/CommonMessageDescriptors';
 import type {ComposerHandle} from '@app/features/lexical/composer/ComposerHandle';
@@ -1175,7 +1173,6 @@ export const LexicalChannelTextareaContent = observer(
 					plusButton,
 					() => (
 						<TextareaPlusMenu
-							giftChannelId={draftChannelId == null ? channel.id : undefined}
 							onUploadFile={handleFileButtonClick}
 							canAttachFiles={canAttachFilesInChannel(channel)}
 							canSendMessages={!textareaInputDisabled}
@@ -1277,9 +1274,7 @@ export const LexicalChannelTextareaContent = observer(
 		const presentableTypingUsers = usePresentableTypingUsers(channel);
 		const isTypingStatusVisible = draftChannelId == null && !isAutocompleteVisible && presentableTypingUsers.length > 0;
 		const isSlowmodeIndicatorVisible = isSlowmodeEnabled;
-		const chatGiftSendOffer = getChatGiftSendOffer(channel.id);
-		const hasLeadingStatusContent =
-			isMobileEditBarVisible || isReplyBarVisible || isSlashParamBarVisible || chatGiftSendOffer !== null;
+		const hasLeadingStatusContent = isMobileEditBarVisible || isReplyBarVisible || isSlashParamBarVisible;
 		let shouldReplyMention = false;
 		if (replyingMessage !== null && replyingMessage !== undefined) {
 			shouldReplyMention = replyingMessage.mentioning;
@@ -1378,15 +1373,6 @@ export const LexicalChannelTextareaContent = observer(
 					)}
 					{hasLeadingStatusContent && (
 						<div className={wrapperStyles.composerActionStack} data-flx="channel.textarea.composer-action-stack">
-							{chatGiftSendOffer !== null && (
-								<div className={wrapperStyles.composerActionRow} data-flx="channel.textarea.chat-gift-send-action-row">
-									<ChatGiftSendBar
-										channel={channel}
-										offer={chatGiftSendOffer}
-										data-flx="channel.lexical-channel-textarea-content.chat-gift-send-bar"
-									/>
-								</div>
-							)}
 							{topBarContent !== null && (
 								<div className={wrapperStyles.composerActionRow} data-flx="channel.textarea.composer-action-row">
 									{topBarContent}
@@ -1555,7 +1541,6 @@ export const LexicalChannelTextareaContent = observer(
 							data-flx="channel.lexical-channel-textarea-content.expression-picker-sheet"
 						/>
 						<MobileTextareaPlusBottomSheet
-							giftChannelId={draftChannelId == null ? channel.id : undefined}
 							isOpen={mobilePlusSheetOpen}
 							onClose={handleCloseMobilePlusSheet}
 							onUploadFile={handleFileButtonClick}

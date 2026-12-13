@@ -2,7 +2,6 @@
 
 import * as Modal from '@app/features/app/components/dialogs/Modal';
 import {Logger} from '@app/features/platform/utils/AppLogger';
-import * as PremiumModalCommands from '@app/features/premium/commands/PremiumModalCommands';
 import {shouldShowPremiumFeatures} from '@app/features/premium/utils/PremiumUtils';
 import {Button} from '@app/features/ui/button/Button';
 import * as ModalCommands from '@app/features/ui/commands/ModalCommands';
@@ -110,10 +109,7 @@ function getModeTitle(i18n: I18n, mode: StreamingMode): string {
 }
 
 function applyQualityWrite(write: StreamSettingsQualityWrite): void {
-	if (write.kind === 'premium') {
-		PremiumModalCommands.open();
-		return;
-	}
+	if (write.kind === 'premium') return;
 	if (write.kind === 'write') {
 		VoiceSettingsCommands.update(write.patch);
 	}

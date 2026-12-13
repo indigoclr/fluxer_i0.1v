@@ -10,10 +10,8 @@ import {isLimitToggleEnabled} from '@app/features/app/utils/LimitUtils';
 import {
 	CANCEL_DESCRIPTOR,
 	CONTINUE_DESCRIPTOR,
-	GET_PREMIUM_DESCRIPTOR,
 	USERNAME_DESCRIPTOR,
 } from '@app/features/i18n/utils/CommonMessageDescriptors';
-import * as PremiumModalCommands from '@app/features/premium/commands/PremiumModalCommands';
 import {getPremiumProductName, shouldShowPremiumFeatures} from '@app/features/premium/utils/PremiumUtils';
 import {Button} from '@app/features/ui/button/Button';
 import * as ModalCommands from '@app/features/ui/commands/ModalCommands';
@@ -23,7 +21,6 @@ import {Form} from '@app/features/ui/components/form/Form';
 import {Input} from '@app/features/ui/components/form/FormInput';
 import {UsernameValidationRules} from '@app/features/ui/components/form/UsernameValidationRules';
 import FocusRing from '@app/features/ui/focus_ring/FocusRing';
-import {PlutoniumUpsell} from '@app/features/ui/plutonium_upsell/PlutoniumUpsell';
 import {Tooltip} from '@app/features/ui/tooltip/Tooltip';
 import {WarningAlert} from '@app/features/ui/warning_alert/WarningAlert';
 import * as UserCommands from '@app/features/user/commands/UserCommands';
@@ -50,12 +47,6 @@ const USERNAME_UPDATED_DESCRIPTOR = msg({
 const CHANGE_USERNAME_FORM_DESCRIPTOR = msg({
 	message: 'Change username form',
 	comment: 'Short label in the FluxerTag change modal. Keep it concise.',
-});
-
-const GET_TO_CUSTOMIZE_YOUR_TAG_OR_KEEP_IT_DESCRIPTOR = msg({
-	message: 'Get {premiumProductName} to customize your tag or keep it when changing your username',
-	comment:
-		'Description text in the FluxerTag change modal. Preserve {premiumProductName}; it is inserted by code. Keep the tone plain and specific.',
 });
 
 const CUSTOM_DISCRIMINATORS_ARE_NOT_AVAILABLE_ON_THIS_INSTANCE_DESCRIPTOR = msg({
@@ -229,47 +220,7 @@ export const FluxerTagChangeModal = observer(({user}: FluxerTagChangeModalProps)
 	);
 	let discriminatorInput: ReactNode = null;
 	if (!usernameOnly) {
-		if (!hasCustomDiscriminator && showPremium) {
-			discriminatorInput = (
-				<Tooltip
-					text={i18n._(GET_TO_CUSTOMIZE_YOUR_TAG_OR_KEEP_IT_DESCRIPTOR, {
-						premiumProductName: PREMIUM_PRODUCT_NAME,
-					})}
-					data-flx="user.fluxer-tag-change-modal.tooltip"
-				>
-					<div
-						className={styles.discriminatorInputDisabled}
-						data-flx="user.fluxer-tag-change-modal.discriminator-input-disabled"
-					>
-						<Input
-							data-flx="user.fluxer-tag-change-modal.input.set-value.text"
-							{...form.register('discriminator')}
-							aria-label={i18n._(TAG_DESCRIPTOR)}
-							maxLength={4}
-							placeholder="0000"
-							required={true}
-							type="text"
-							disabled={true}
-							onChange={(e) => {
-								const value = e.target.value.replace(/\D/g, '');
-								form.setValue('discriminator', value);
-							}}
-						/>
-						<FocusRing offset={-2} data-flx="user.fluxer-tag-change-modal.focus-ring">
-							<button
-								type="button"
-								onClick={() => {
-									PremiumModalCommands.open();
-								}}
-								className={styles.discriminatorOverlay}
-								aria-label={i18n._(GET_PREMIUM_DESCRIPTOR, {premiumProductName: PREMIUM_PRODUCT_NAME})}
-								data-flx="user.fluxer-tag-change-modal.discriminator-overlay.open.button"
-							/>
-						</FocusRing>
-					</div>
-				</Tooltip>
-			);
-		} else if (!hasCustomDiscriminator) {
+		if (!hasCustomDiscriminator) {
 			discriminatorInput = (
 				<Tooltip
 					text={i18n._(CUSTOM_DISCRIMINATORS_ARE_NOT_AVAILABLE_ON_THIS_INSTANCE_DESCRIPTOR)}
@@ -412,14 +363,6 @@ export const FluxerTagChangeModal = observer(({user}: FluxerTagChangeModalProps)
 								>
 									{premiumWarningContent}
 								</WarningAlert>
-							)}
-							{!usernameOnly && !hasCustomDiscriminator && (
-								<PlutoniumUpsell
-									className={styles.premiumUpsell}
-									data-flx="user.fluxer-tag-change-modal.premium-upsell"
-								>
-									<Trans>Customize your tag or keep it when changing your username</Trans>
-								</PlutoniumUpsell>
 							)}
 						</div>
 					</Modal.ContentLayout>

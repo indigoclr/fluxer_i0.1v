@@ -50,18 +50,11 @@ import {
 	type ExternalAudioProcessorMatch,
 	findExternalProcessorForDevice,
 } from '@app/features/voice/utils/ExternalAudioProcessor';
-import {prefetchDeepFilterAssets} from '@app/features/voice/utils/noise_suppression/DeepFilter';
-import type {VoiceNoiseSuppressionBackend} from '@app/features/voice/utils/noise_suppression/NoiseSuppressionBackends';
 import {
-	getNoiseSuppressionChoiceValues,
-	getSelectedNoiseSuppressionChoice,
 	isStereoMicrophoneChoiceAvailable,
 	isStereoMicrophoneEnabled,
-	setNoiseSuppressionChoice,
 } from '@app/features/voice/utils/noise_suppression/NoiseSuppressionChoices';
 import {
-	getNoiseSuppressionChoiceLabel,
-	getNoiseSuppressionFallbackMessage,
 	STEREO_MICROPHONE_DESCRIPTION_DESCRIPTOR,
 	STEREO_MICROPHONE_DESCRIPTOR,
 } from '@app/features/voice/utils/noise_suppression/NoiseSuppressionLabels';
@@ -74,7 +67,6 @@ import {
 	VOICE_FOCUSED_VOICE_PROFILE_DESCRIPTOR,
 	VOICE_INPUT_DEVICE_DESCRIPTOR,
 	VOICE_INPUT_VOLUME_DESCRIPTOR,
-	VOICE_NOISE_SUPPRESSION_DESCRIPTOR,
 	VOICE_OUTPUT_DEVICE_DESCRIPTOR,
 	VOICE_OUTPUT_VOLUME_DESCRIPTOR,
 } from '@app/features/voice/utils/VoiceMessageDescriptors';
@@ -104,7 +96,7 @@ const CUSTOM_DESCRIPTOR = msg({
 	comment: 'Voice input processing profile where the user configures processing manually.',
 });
 const CUSTOM_PROFILE_DESCRIPTION_DESCRIPTOR = msg({
-	message: 'Adjust noise suppression, echo cancellation, and gain yourself.',
+	message: 'Adjust echo cancellation and gain yourself.',
 	comment: 'Description for the custom profile option in the voice tab.',
 });
 const PUSH_TO_TALK_LIMITED_DESCRIPTOR = msg({
@@ -245,9 +237,6 @@ export const VoiceTab: React.FC<VoiceTabProps> = observer(({voiceSettings}) => {
 	useEffect(() => {
 		if (pttReleaseDelay !== selectedPttReleaseDelay) Keybind.setPushToTalkReleaseDelay(selectedPttReleaseDelay);
 	}, [pttReleaseDelay, selectedPttReleaseDelay]);
-	useEffect(() => {
-		prefetchDeepFilterAssets();
-	}, [voiceProcessingMode]);
 	const handleInputDeviceChange = (value: string) => {
 		VoiceSettingsCommands.update({inputDeviceId: value});
 	};
@@ -285,13 +274,6 @@ export const VoiceTab: React.FC<VoiceTabProps> = observer(({voiceSettings}) => {
 			desc: i18n._(CUSTOM_PROFILE_DESCRIPTION_DESCRIPTOR),
 		},
 	];
-	const noiseSuppressionChoice = getSelectedNoiseSuppressionChoice();
-	const noiseSuppressionFallbackMessage = getNoiseSuppressionFallbackMessage(i18n);
-	const noiseSuppressionOptions: Array<ComboboxOption<VoiceNoiseSuppressionBackend>> =
-		getNoiseSuppressionChoiceValues().map((backend) => ({
-			value: backend,
-			label: getNoiseSuppressionChoiceLabel(i18n, backend),
-		}));
 	const stereoMicrophoneAvailable = isStereoMicrophoneChoiceAvailable(activeInputLabel);
 	const setPushToTalkEnabled = (enabled: boolean) => {
 		const mode = enabled ? 'voice_push_to_talk' : 'voice_activity';
@@ -497,17 +479,6 @@ export const VoiceTab: React.FC<VoiceTabProps> = observer(({voiceSettings}) => {
 					/>
 				</div>
 			)}
-			<CompactComboboxRow<VoiceNoiseSuppressionBackend>
-				label={i18n._(VOICE_NOISE_SUPPRESSION_DESCRIPTOR)}
-				description={noiseSuppressionFallbackMessage}
-				value={noiseSuppressionChoice}
-				options={noiseSuppressionOptions}
-				onChange={setNoiseSuppressionChoice}
-				isSearchable={false}
-				controlWidth="medium"
-				dataFlx="user.voice-tab.render-custom-profile.select.set-noise-suppression-method"
-				data-flx="user.user-voice-tab.render-custom-profile.compact-combobox-row.set-noise-suppression-method"
-			/>
 			{renderStereoMicrophoneSwitch('user.voice-tab.render-custom-profile.switch.set-stereo-microphone')}
 			<Switch
 				label={i18n._(VOICE_ECHO_CANCELLATION_DESCRIPTOR)}
@@ -690,14 +661,6 @@ export const VoiceTab: React.FC<VoiceTabProps> = observer(({voiceSettings}) => {
 							aria-label={i18n._(SELECT_VOICE_PROCESSING_DESCRIPTOR)}
 							data-flx="user.voice-tab.radio-group.voice-processing-mode-change"
 						/>
-						{voiceProcessingMode === 'voice' && noiseSuppressionFallbackMessage && (
-							<p
-								className={styles.pttSettingDescription}
-								data-flx="user.user-voice-tab.voice-tab.ptt-setting-description"
-							>
-								{noiseSuppressionFallbackMessage}
-							</p>
-						)}
 						{voiceProcessingMode === 'voice' && (
 							<div className={styles.profileSubSection} data-flx="user.voice-tab.profile-sub-section">
 								{renderPttControls()}

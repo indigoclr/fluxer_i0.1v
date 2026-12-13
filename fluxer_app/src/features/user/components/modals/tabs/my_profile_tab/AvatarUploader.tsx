@@ -30,16 +30,13 @@ import {
 	readImageFileAsUploadDataUrl,
 } from '@app/features/expressions/utils/ImageUploadFileUtils';
 import {
-	CANCEL_DESCRIPTOR,
 	FAILED_TO_PROCESS_CROPPED_IMAGE_DESCRIPTOR,
-	GET_PREMIUM_DESCRIPTOR,
 	INVALID_IMAGE_TRY_ANOTHER_DESCRIPTOR,
 } from '@app/features/i18n/utils/CommonMessageDescriptors';
 import {openFilePicker} from '@app/features/messaging/utils/FilePickerUtils';
 import {formatFileSize} from '@app/features/messaging/utils/FileUtils';
 import {readBlobAsDataUrl} from '@app/features/platform/utils/BlobDataUrl';
 import {canDecodeAnimatedAvif} from '@app/features/platform/utils/ImageDecoderInterop';
-import * as PremiumModalCommands from '@app/features/premium/commands/PremiumModalCommands';
 import {getPremiumProductName, shouldShowPremiumFeatures} from '@app/features/premium/utils/PremiumUtils';
 import {Button} from '@app/features/ui/button/Button';
 import * as ModalCommands from '@app/features/ui/commands/ModalCommands';
@@ -131,7 +128,6 @@ export function useChangeAvatarAction({
 	requireAnimatedAvatarEntitlement = true,
 }: ChangeAvatarActionOptions) {
 	const {i18n} = useLingui();
-	const PREMIUM_PRODUCT_NAME = getPremiumProductName();
 	const hasAnimatedAvatarEntitlement = isLimitToggleEnabled(
 		{feature_animated_avatar: LimitResolver.resolve({key: 'feature_animated_avatar', fallback: 0})},
 		'feature_animated_avatar',
@@ -161,50 +157,6 @@ export function useChangeAvatarAction({
 			}
 			const {format, animated} = svg ? {format: 'unknown', animated: false} : await inspectImageFile(file);
 			if (animated && !canUploadAnimatedAvatar) {
-				if (shouldShowPremiumFeatures()) {
-					ModalCommands.push(
-						modal(() => (
-							<ConfirmModal
-								title={i18n._(ANIMATED_AVATARS_REQUIRE_DESCRIPTOR, {premiumProductName: getPremiumProductName()})}
-								description={
-									<>
-										<p data-flx="user.my-profile-tab.avatar-uploader.handle-avatar-upload.p">
-											<Trans>
-												Animated avatars ({ANIMATED_AVATAR_FORMATS}) are exclusively available to {PREMIUM_PRODUCT_NAME}{' '}
-												subscribers.
-											</Trans>
-										</p>
-										<p
-											className={styles.spacedParagraph}
-											data-flx="user.my-profile-tab.avatar-uploader.handle-avatar-upload.spaced-paragraph"
-										>
-											{RuntimeConfig.usesUniqueUsernames ? (
-												<Trans>
-													With {PREMIUM_PRODUCT_NAME}, you can use animated avatars ({ANIMATED_AVATAR_FORMATS}) and
-													profile banners, and unlock many other {PREMIUM_PRODUCT_NAME} perks.
-												</Trans>
-											) : (
-												<Trans>
-													With {PREMIUM_PRODUCT_NAME}, you can use animated avatars ({ANIMATED_AVATAR_FORMATS}) and
-													profile banners, customize your tag, and unlock many other {PREMIUM_PRODUCT_NAME} perks.
-												</Trans>
-											)}
-										</p>
-									</>
-								}
-								primaryText={i18n._(GET_PREMIUM_DESCRIPTOR, {premiumProductName: getPremiumProductName()})}
-								primaryVariant="primary"
-								secondaryText={i18n._(CANCEL_DESCRIPTOR)}
-								onPrimary={() => {
-									window.setTimeout(() => {
-										PremiumModalCommands.open();
-									}, 0);
-								}}
-								data-flx="user.my-profile-tab.avatar-uploader.handle-avatar-upload.confirm-modal"
-							/>
-						)),
-					);
-				} else {
 					ModalCommands.push(
 						modal(() => (
 							<GenericErrorModal
@@ -219,7 +171,6 @@ export function useChangeAvatarAction({
 							/>
 						)),
 					);
-				}
 				return;
 			}
 			const isAnimatedAvif = animated && format === 'avif';

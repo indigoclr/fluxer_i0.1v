@@ -8,10 +8,6 @@ import {
 } from '@app/features/accessibility/state/MessageGroupSpacing';
 import {DEFAULT_MESSAGE_GUTTER_PX} from '@app/features/accessibility/state/MessagePresentationDefaults';
 import type {AnimatedMediaKind} from '@app/features/accessibility/state/MotionPreferencesMachine';
-import {
-	AuthSessionStorageKey,
-	readStoredSessionUserId,
-} from '@app/features/platform/state/auth_session/AuthSessionStorage';
 import AppStorage from '@app/features/platform/state/PersistentStorage';
 import {
 	readRawStorageItem,
@@ -42,12 +38,8 @@ const ACCESSIBILITY_ZOOM_STORAGE_KEY = 'Accessibility:zoomLevel';
 export const ACCESSIBILITY_CUSTOM_THEME_STORAGE_KEY = 'Accessibility:customThemeCss';
 export const ACCESSIBILITY_CUSTOM_THEME_SYNC_STORAGE_KEY = 'Accessibility:customThemeCssSyncAcrossDevices';
 const ACCESSIBILITY_MOTION_STORAGE_KEY = 'Accessibility:motion';
-const ACCESSIBILITY_SHOW_NEKO_STORAGE_KEY = 'Accessibility:showNeko';
-const ACCESSIBILITY_KEEP_NEKO_STILL_STORAGE_KEY = 'Accessibility:keepNekoStill';
 const ACCESSIBILITY_VIDEO_SEEK_PREVIEW_THUMBNAILS_STORAGE_KEY = 'Accessibility:videoSeekPreviewThumbnails';
 const SYNCED_PREFERENCES_LOCAL_STORAGE_KEY = 'UserSettings:syncedPreferencesLocal';
-const getShowNekoStorageKey = (userId: string): string => `${ACCESSIBILITY_SHOW_NEKO_STORAGE_KEY}:${userId}`;
-const getKeepNekoStillStorageKey = (userId: string): string => `${ACCESSIBILITY_KEEP_NEKO_STILL_STORAGE_KEY}:${userId}`;
 
 interface AccessibilityStartupSettings {
 	zoomLevel: number;
@@ -260,93 +252,8 @@ function readCachedSyncedMotionSettings(
 	};
 }
 
-function readLocalShowNeko(
-	storage: StartupSettingsStorage = AppStorage,
-	userId: string | null = readStoredSessionUserId(storage),
-): boolean {
-	if (userId !== null) {
-		const userValue = readStoredBoolean(storage, getShowNekoStorageKey(userId));
-		if (userValue !== null) {
-			return userValue;
-		}
-	}
-	return readStoredBoolean(storage, ACCESSIBILITY_SHOW_NEKO_STORAGE_KEY) ?? false;
-}
-
-function readLocalKeepNekoStill(
-	storage: StartupSettingsStorage = AppStorage,
-	userId: string | null = readStoredSessionUserId(storage),
-): boolean {
-	if (userId !== null) {
-		const userValue = readStoredBoolean(storage, getKeepNekoStillStorageKey(userId));
-		if (userValue !== null) {
-			return userValue;
-		}
-	}
-	return readStoredBoolean(storage, ACCESSIBILITY_KEEP_NEKO_STILL_STORAGE_KEY) ?? false;
-}
-
 function readLocalVideoSeekPreviewThumbnails(storage: StartupSettingsStorage = AppStorage): boolean {
 	return readStoredBoolean(storage, ACCESSIBILITY_VIDEO_SEEK_PREVIEW_THUMBNAILS_STORAGE_KEY) ?? false;
-}
-
-function readAndMigrateLocalShowNeko(userId: string | null = readStoredSessionUserId(AppStorage)): boolean {
-	const value = readLocalShowNeko(AppStorage, userId);
-	if (userId === null) {
-		return value;
-	}
-	try {
-		const userKey = getShowNekoStorageKey(userId);
-		const legacyValue = AppStorage.getItem(ACCESSIBILITY_SHOW_NEKO_STORAGE_KEY);
-		if (legacyValue !== null) {
-			if (AppStorage.getItem(userKey) === null) {
-				AppStorage.setItem(userKey, JSON.stringify(value));
-			}
-			AppStorage.removeItem(ACCESSIBILITY_SHOW_NEKO_STORAGE_KEY);
-		}
-	} catch {}
-	return value;
-}
-
-function readAndMigrateLocalKeepNekoStill(userId: string | null = readStoredSessionUserId(AppStorage)): boolean {
-	const value = readLocalKeepNekoStill(AppStorage, userId);
-	if (userId === null) {
-		return value;
-	}
-	try {
-		const userKey = getKeepNekoStillStorageKey(userId);
-		if (AppStorage.getItem(ACCESSIBILITY_KEEP_NEKO_STILL_STORAGE_KEY) !== null) {
-			if (AppStorage.getItem(userKey) === null) {
-				AppStorage.setItem(userKey, JSON.stringify(value));
-			}
-			AppStorage.removeItem(ACCESSIBILITY_KEEP_NEKO_STILL_STORAGE_KEY);
-		}
-	} catch {}
-	return value;
-}
-
-function persistLocalShowNeko(value: boolean, userId: string | null = readStoredSessionUserId(AppStorage)): void {
-	try {
-		AppStorage.setItem(
-			userId === null ? ACCESSIBILITY_SHOW_NEKO_STORAGE_KEY : getShowNekoStorageKey(userId),
-			JSON.stringify(value),
-		);
-		if (userId !== null) {
-			AppStorage.removeItem(ACCESSIBILITY_SHOW_NEKO_STORAGE_KEY);
-		}
-	} catch {}
-}
-
-function persistLocalKeepNekoStill(value: boolean, userId: string | null = readStoredSessionUserId(AppStorage)): void {
-	try {
-		AppStorage.setItem(
-			userId === null ? ACCESSIBILITY_KEEP_NEKO_STILL_STORAGE_KEY : getKeepNekoStillStorageKey(userId),
-			JSON.stringify(value),
-		);
-		if (userId !== null) {
-			AppStorage.removeItem(ACCESSIBILITY_KEEP_NEKO_STILL_STORAGE_KEY);
-		}
-	} catch {}
 }
 
 function persistLocalVideoSeekPreviewThumbnails(value: boolean): void {
@@ -626,8 +533,6 @@ export interface AccessibilitySettings {
 	scrollToBottomOnMessageSend: boolean;
 	messageDoubleClickActions: boolean;
 	sequentialFileSend: boolean;
-	showNeko: boolean;
-	keepNekoStill: boolean;
 	showVideoSeekPreviewThumbnails: boolean;
 }
 
@@ -732,14 +637,10 @@ class Accessibility {
 	scrollToBottomOnMessageSend = true;
 	messageDoubleClickActions = false;
 	sequentialFileSend = false;
-	showNeko = false;
-	keepNekoStill = false;
 	showVideoSeekPreviewThumbnails = false;
 	mediaQuery: MediaQueryList | null = null;
 	private unsubscribeZoomStorage: (() => void) | null = null;
 	private unsubscribeMotionStorage: (() => void) | null = null;
-	private unsubscribeShowNekoSession: (() => void) | null = null;
-	private unsubscribeShowNekoStorage: (() => void) | null = null;
 	private unsubscribeVideoSeekPreviewThumbnailsStorage: (() => void) | null = null;
 
 	constructor() {
@@ -755,8 +656,6 @@ class Accessibility {
 			persistLocalZoomLevel(this.zoomLevel);
 			persistLocalMotionSettings(this.localMotionSettingsSnapshot);
 		}
-		this.showNeko = readAndMigrateLocalShowNeko();
-		this.keepNekoStill = readAndMigrateLocalKeepNekoStill();
 		this.showVideoSeekPreviewThumbnails = readLocalVideoSeekPreviewThumbnails();
 		makeAutoObservable(this, {mediaQuery: false}, {autoBind: true});
 		initializeStore(this, () => this.initPersistence());
@@ -767,8 +666,6 @@ class Accessibility {
 		this.initializeMotionDetection();
 		this.initializeZoomStorageSync();
 		this.initializeMotionStorageSync();
-		this.initializeShowNekoSessionSync();
-		this.initializeShowNekoStorageSync();
 		this.initializeVideoSeekPreviewThumbnailsStorageSync();
 		this.applyStartupPresentationSettings();
 	}
@@ -1011,26 +908,6 @@ class Accessibility {
 		this.systemReducedMotion = event.matches;
 	};
 
-	private applyStoredShowNeko(userId: string | null = readStoredSessionUserId(AppStorage)): void {
-		const showNeko = readAndMigrateLocalShowNeko(userId);
-		if (showNeko === this.showNeko) {
-			return;
-		}
-		runInAction(() => {
-			this.showNeko = showNeko;
-		});
-	}
-
-	private applyStoredKeepNekoStill(userId: string | null = readStoredSessionUserId(AppStorage)): void {
-		const keepNekoStill = readAndMigrateLocalKeepNekoStill(userId);
-		if (keepNekoStill === this.keepNekoStill) {
-			return;
-		}
-		runInAction(() => {
-			this.keepNekoStill = keepNekoStill;
-		});
-	}
-
 	private initializeZoomStorageSync(): void {
 		this.unsubscribeZoomStorage = AppStorage.subscribe(
 			() => {
@@ -1095,42 +972,6 @@ class Accessibility {
 		);
 	}
 
-	private initializeShowNekoSessionSync(): void {
-		this.unsubscribeShowNekoSession = AppStorage.subscribe(
-			() => {
-				this.applyStoredShowNeko();
-				this.applyStoredKeepNekoStill();
-			},
-			{
-				key: AuthSessionStorageKey.UserId,
-				source: 'any',
-			},
-		);
-	}
-
-	private initializeShowNekoStorageSync(): void {
-		this.unsubscribeShowNekoStorage = AppStorage.subscribe(
-			(event) => {
-				if (
-					event.key !== null &&
-					event.key !== ACCESSIBILITY_SHOW_NEKO_STORAGE_KEY &&
-					event.key !== ACCESSIBILITY_KEEP_NEKO_STILL_STORAGE_KEY
-				) {
-					const userId = readStoredSessionUserId(AppStorage);
-					if (
-						userId === null ||
-						(event.key !== getShowNekoStorageKey(userId) && event.key !== getKeepNekoStillStorageKey(userId))
-					) {
-						return;
-					}
-				}
-				this.applyStoredShowNeko();
-				this.applyStoredKeepNekoStill();
-			},
-			{source: 'external'},
-		);
-	}
-
 	private applyStoredVideoSeekPreviewThumbnails(): void {
 		const showVideoSeekPreviewThumbnails = readLocalVideoSeekPreviewThumbnails();
 		if (showVideoSeekPreviewThumbnails === this.showVideoSeekPreviewThumbnails) {
@@ -1162,10 +1003,6 @@ class Accessibility {
 		this.unsubscribeZoomStorage = null;
 		this.unsubscribeMotionStorage?.();
 		this.unsubscribeMotionStorage = null;
-		this.unsubscribeShowNekoSession?.();
-		this.unsubscribeShowNekoSession = null;
-		this.unsubscribeShowNekoStorage?.();
-		this.unsubscribeShowNekoStorage = null;
 		this.unsubscribeVideoSeekPreviewThumbnailsStorage?.();
 		this.unsubscribeVideoSeekPreviewThumbnailsStorage = null;
 	}
@@ -1313,14 +1150,6 @@ class Accessibility {
 		if (validated.messageDoubleClickActions !== undefined)
 			this.messageDoubleClickActions = validated.messageDoubleClickActions;
 		if (validated.sequentialFileSend !== undefined) this.sequentialFileSend = validated.sequentialFileSend;
-		if (validated.showNeko !== undefined && validated.showNeko !== this.showNeko) {
-			this.showNeko = validated.showNeko;
-			persistLocalShowNeko(validated.showNeko);
-		}
-		if (validated.keepNekoStill !== undefined && validated.keepNekoStill !== this.keepNekoStill) {
-			this.keepNekoStill = validated.keepNekoStill;
-			persistLocalKeepNekoStill(validated.keepNekoStill);
-		}
 		if (
 			validated.showVideoSeekPreviewThumbnails !== undefined &&
 			validated.showVideoSeekPreviewThumbnails !== this.showVideoSeekPreviewThumbnails
@@ -1416,8 +1245,6 @@ class Accessibility {
 			scrollToBottomOnMessageSend: data.scrollToBottomOnMessageSend ?? this.scrollToBottomOnMessageSend,
 			messageDoubleClickActions: data.messageDoubleClickActions ?? this.messageDoubleClickActions,
 			sequentialFileSend: data.sequentialFileSend ?? this.sequentialFileSend,
-			showNeko: data.showNeko ?? this.showNeko,
-			keepNekoStill: data.keepNekoStill ?? this.keepNekoStill,
 			showVideoSeekPreviewThumbnails: data.showVideoSeekPreviewThumbnails ?? this.showVideoSeekPreviewThumbnails,
 		};
 	}
