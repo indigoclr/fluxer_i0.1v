@@ -2,13 +2,11 @@
 
 import * as Modal from '@app/features/app/components/dialogs/Modal';
 import * as ModalCommands from '@app/features/ui/commands/ModalCommands';
-import {Switch} from '@app/features/ui/components/form/FormSwitch';
 import {RadioGroup, type RadioOption} from '@app/features/ui/radio_group/RadioGroup';
 import * as VoiceSettingsCommands from '@app/features/voice/commands/VoiceSettingsCommands';
 import styles from '@app/features/voice/components/VoiceConnectionStatus.module.css';
 import VoiceSettings from '@app/features/voice/state/VoiceSettings';
 import {
-	VOICE_AUTOMATIC_GAIN_CONTROL_DESCRIPTOR,
 	VOICE_DIRECT_INPUT_PROFILE_DESCRIPTOR,
 	VOICE_FOCUSED_VOICE_PROFILE_DESCRIPTOR,
 } from '@app/features/voice/utils/VoiceMessageDescriptors';
@@ -38,10 +36,6 @@ const AUDIO_PROCESSING_DESCRIPTOR = msg({
 const VOICE_PROCESSING_DESCRIPTOR = msg({
 	message: 'Voice processing',
 	comment: 'Voice settings radio group label for microphone processing profile.',
-});
-const AUTO_GAIN_DESCRIPTION_DESCRIPTOR = msg({
-	message: 'Evens out your mic volume so you are not too quiet.',
-	comment: 'Description for the automatic gain control toggle in the voice processing settings.',
 });
 export const AudioProcessingModal = observer(() => {
 	const {i18n} = useLingui();
@@ -86,21 +80,6 @@ export const AudioProcessingModal = observer(() => {
 						aria-label={i18n._(VOICE_PROCESSING_DESCRIPTOR)}
 						data-flx="voice.voice-connection-status.audio-processing-modal.radio-group.update"
 					/>
-					{mode === 'custom' && (
-						<div
-							className={styles.nsOptions}
-							data-flx="voice.voice-connection-status.audio-processing-modal.ns-options"
-						>
-							<Switch
-								label={i18n._(VOICE_AUTOMATIC_GAIN_CONTROL_DESCRIPTOR)}
-								description={i18n._(AUTO_GAIN_DESCRIPTION_DESCRIPTOR)}
-								value={VoiceSettings.autoGainControl}
-								onChange={(checked) => VoiceSettingsCommands.update({autoGainControl: checked})}
-								compact
-								data-flx="voice.voice-connection-status.audio-processing-modal.switch.update--2"
-							/>
-						</div>
-					)}
 				</div>
 			</Modal.Content>
 		</Modal.Root>
