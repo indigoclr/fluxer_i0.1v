@@ -47,6 +47,11 @@ impl Ring {
         }
     }
 
+    /// Current fill in stereo frames (drift-correction feedback).
+    pub fn fill_frames(&self) -> usize {
+        self.inner.lock().map(|guard| guard.len() / 2).unwrap_or(0)
+    }
+
     pub fn clear(&self) {
         if let Ok(mut guard) = self.inner.lock() {
             guard.clear();
