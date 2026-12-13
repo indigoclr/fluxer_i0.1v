@@ -9,8 +9,12 @@
  * the format check the caller performs before saving.
  */
 
-/** View Channel + Connect + Speak — the minimum to send voice. */
-export const DISCORD_BOT_PERMISSIONS = 1024 + 1048576 + 2097152;
+/**
+ * View Channel + Send Messages + Read Message History + Connect +
+ * Speak — voice sending plus the text actions in the studio tab.
+ * No administrator / manage permissions are requested.
+ */
+export const DISCORD_BOT_PERMISSIONS = 1024 + 2048 + 65536 + 1048576 + 2097152;
 
 export function discordInviteUrl(applicationId: string): string {
 	const params = new URLSearchParams({
@@ -71,7 +75,7 @@ export const DISCORD_SETUP_GUIDE_JA: ReadonlyArray<string> = [
 	'Discord Developer Portal で New Application を作成します。',
 	'Bot タブで Add Bot し、Reset Token でトークンを発行してコピーします。',
 	'この画面にトークンを貼り付けます（暗号化してポータブルフォルダ内に保存され、平文では残りません）。',
-	'Application ID を入力すると招待URLが生成されます。ブラウザで開いて、対象サーバーへBotを招待します（権限はチャンネル表示・接続・発言のみ）。',
+	'Application ID を入力すると招待URLが生成されます。ブラウザで開いて、対象サーバーへBotを招待します（権限はチャンネル表示・メッセージ送信／履歴表示・接続・発言のみ。管理者権限は不要です）。',
 	'Discordの設定で開発者モードをONにし、サーバーとボイスチャンネルを右クリックしてIDをコピーし、ここに入力します。',
-	'接続テストでBotがボイスチャンネルへ入れることを確認してから、送信を有効にします。',
+	'「Botにログイン」すると招待済みサーバー／チャンネル／メンバーが一覧表示され、参加・音声送信・メッセージ送信をこの画面から操作できます。Botはアカウントのフレンド一覧やDMは見られません（見えるのは招待されたサーバーとそのメンバーだけです）。',
 ];
