@@ -8,9 +8,10 @@ import {loadStudioProfile, migrateStudioProfile, saveStudioProfile} from '@elect
 import {discordInviteUrl, isPlausibleApplicationId, isPlausibleBotToken} from '@electron/studio/DiscordSetup';
 import {scanVst3Folders, standardVst3Folders} from '@electron/studio/Vst3Host';
 import {
-	applyProToolsSharePreset,
+	applyMultipleShareInputs,
+	applyDawSharePreset,
 	type ClassifiedEndpoint,
-	rankEndpointsForProTools,
+	rankEndpointsForDawShare,
 	type WindowsCaptureEndpoint,
 } from '@electron/studio/WindowsAudio';
 import {clearStudioSecret, getStudioSecret, hasStudioSecret, setStudioSecret} from '@electron/main/StudioSecrets';
@@ -21,7 +22,7 @@ import {openStudioWindow} from '@electron/main/StudioWindow';
 import {IDLE_ACTIVITY, PowerManager, type ActivityState} from '@electron/studio/Activity';
 import {dbToGain} from '@electron/studio/Mixer';
 import type {StudioProfile} from '@electron/studio/Types';
-import {BrowserWindow, ipcMain} from 'electron';
+import {app, BrowserWindow, ipcMain} from 'electron';
 
 const logger = createChildLogger('StudioIpc');
 
@@ -44,7 +45,7 @@ export const STUDIO_IPC_CHANNELS = Object.freeze({
 	discordClearToken: 'fluxer-studio:discord-clear-token',
 	discordInviteUrl: 'fluxer-studio:discord-invite-url',
 	classifyEndpoints: 'fluxer-studio:classify-endpoints',
-	applyProToolsPreset: 'fluxer-studio:apply-protools-preset',
+	applyDawSharePreset: 'fluxer-studio:apply-daw-preset',
 	openWindow: 'fluxer-studio:open-window',
 	discordConnect: 'fluxer-studio:discord-connect',
 	discordDisconnect: 'fluxer-studio:discord-disconnect',
@@ -54,6 +55,8 @@ export const STUDIO_IPC_CHANNELS = Object.freeze({
 	engineStatus: 'fluxer-studio:engine-status',
 	openEditor: 'fluxer-studio:open-editor',
 	bridgeState: 'fluxer-studio:bridge-state',
+	applyInputs: 'fluxer-studio:apply-inputs',
+	selfTest: 'fluxer-studio:self-test',
 });
 
 let registered = false;
@@ -324,16 +327,16 @@ export function registerStudioIpcHandlers(): void {
 			(e): e is WindowsCaptureEndpoint =>
 				e != null && typeof e === 'object' && typeof (e as WindowsCaptureEndpoint).id === 'string',
 		);
-		return rankEndpointsForProTools(endpoints);
+		return rankEndpointsForDawShare(endpoints);
 	});
-	ipcMain.handle(STUDIO_IPC_CHANNELS.applyProToolsPreset, (_event, raw: unknown) => {
+	ipcMain.handle(STUDIO_IPC_CHANNELS.applyDawSharePreset, (_event, raw: unknown) => {
 		const endpoint = raw as ClassifiedEndpoint;
 		const current = loadStudioProfile(dataBase()).profile;
-		const profile = applyProToolsSharePreset(current, endpoint);
+		const profile = applyDawSharePreset(current, endpoint);
 		saveStudioProfile(dataBase(), profile);
 		cachedProfile = profile;
 		studioEngine.configure(profile);
-		logger.info('Applied Pro Tools Share preset', {inputKind: endpoint.inputKind});
+		logger.info('Applied DAW出力共有 preset', {inputKind: endpoint.inputKind});
 		return {profile, problems: validateRouting(profile).map((problem) => problem.message)};
 	});
 	ipcMain.handle(STUDIO_IPC_CHANNELS.discordConnect, async () => {
@@ -385,12 +388,71 @@ export function registerStudioIpcHandlers(): void {
 		}
 		return studioEngine.openEditor(raw, currentProfile());
 	});
+	ipcMain.handle(STUDIO_IPC_CHANNELS.applyInputs, (_event, raw: unknown) => {
+		const endpoints = (Array.isArray(raw) ? raw : []) as Array<ClassifiedEndpoint>;
+		const current = loadStudioProfile(dataBase()).profile;
+		const profile = applyMultipleShareInputs(current, endpoints);
+		saveStudioProfile(dataBase(), profile);
+		cachedProfile = profile;
+		studioEngine.configure(profile);
+		return {profile, problems: validateRouting(profile).map((problem) => problem.message)};
+	});
+	ipcMain.handle(STUDIO_IPC_CHANNELS.selfTest, async () => {
+		const checks: Array<{name: string; ok: boolean; detail: string}> = [];
+		const configured = getConfiguredUserDataPaths();
+		checks.push({
+			name: 'ポータブルデータ書き込み',
+			ok: configured != null,
+			detail: configured ? configured.base : 'データパス未設定',
+		});
+		const engine = studioEngine.getStatus();
+		checks.push({
+			name: '音声エンジン バイナリ',
+			ok: engine.binaryPath != null,
+			detail: engine.binaryPath ?? (engine.lastError ?? '見つかりません'),
+		});
+		checks.push({
+			name: '音声エンジン 動作',
+			ok: engine.running && engine.ready,
+			detail: engine.running ? (engine.ready ? `動作中 v${engine.version ?? '?'}` : '起動中') : '停止中（全機能有効化で起動）',
+		});
+		let pluginCount = -1;
+		try {
+			pluginCount = scanVst3Folders(standardVst3Folders()).length;
+		} catch {
+			pluginCount = -1;
+		}
+		checks.push({
+			name: 'VST3スキャン',
+			ok: pluginCount >= 0,
+			detail: pluginCount >= 0 ? `${pluginCount} 件検出（標準フォルダ）` : 'スキャン失敗',
+		});
+		checks.push({
+			name: '無音検知',
+			ok: true,
+			detail: engine.silenceWarning?.silent ? '現在 無音警告中（ASIO盲点の可能性）' : '無音警告なし',
+		});
+		let hasToken = false;
+		try {
+			hasToken = hasStudioSecret(dataBase(), tokenName());
+		} catch {
+			hasToken = false;
+		}
+		checks.push({name: 'Discord Botトークン', ok: hasToken, detail: hasToken ? '保存済み' : '未保存'});
+		return {checks};
+	});
 	ipcMain.handle(STUDIO_IPC_CHANNELS.openWindow, () => {
 		openStudioWindow();
 		return {ok: true};
 	});
 	// Studio settings open by default; --fluxer-studio is accepted for
-	// compatibility but no longer required.
+	// compatibility but no longer required. Open now and again after a
+	// short delay so the window is not lost behind the main window
+	// during startup; openStudioWindow is idempotent (focus if open).
 	openStudioWindow();
+	setTimeout(() => openStudioWindow(), 3000);
+	// Re-launching the app (second instance) reopens the studio window:
+	// covers the case where it was closed or hidden behind the main window.
+	app.on('second-instance', () => openStudioWindow());
 	logger.info('Studio IPC handlers registered', {portable: isPortableMode()});
 }
