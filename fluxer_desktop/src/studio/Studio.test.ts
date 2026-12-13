@@ -19,7 +19,16 @@ import {
 } from '@electron/studio/QualityTier';
 import {createScene, livePlacements, switchScene, upsertPlacement} from '@electron/studio/Scenes';
 import {classifyLeftOnlyResult, stereoTestSignal} from '@electron/studio/StereoCheck';
-import {defaultStudioProfile, type StudioProfile} from '@electron/studio/Types';
+import {
+	BUILTIN_PLUGIN_DEFS,
+	createBuiltinSlot,
+	DEFAULT_BUILTIN_PARAMS,
+	defaultStudioProfile,
+	eqResponseDb,
+	isBuiltinSlot,
+	normalizeBuiltinParams,
+	type StudioProfile,
+} from '@electron/studio/Types';
 import {GateProcessor} from '@electron/studio/VoiceFx';
 import {
 	expandScannedPluginClasses,
@@ -87,7 +96,7 @@ describe('routing validation', () => {
 	});
 });
 
-describe('gate (only built-in processor)', () => {
+describe('gate (legacy strip processor DSP; now a built-in insert)', () => {
 	it('opens above threshold and closes below it, keeping stereo', () => {
 		const gate = new GateProcessor(48000);
 		const chain = {
@@ -111,6 +120,467 @@ describe('gate (only built-in processor)', () => {
 		const gate = new GateProcessor(48000);
 		const chain = {inputDeviceId: null, dryWet: 1, bypassed: true, vst3Slots: [], processors: []};
 		expect([...gate.process(chain, new Float32Array([0.25, -0.25]))]).toEqual([0.25, -0.25]);
+	});
+});
+
+describe('built-in insert plugins (EQ / compressor / limiter / gate)', () => {
+	it('createBuiltinSlot makes a zero-latency slot with neutral defaults and no file', () => {
+		const eq = createBuiltinSlot('eq', 'builtin-1');
+		expect(eq).toMatchObject({
+			id: 'builtin-1',
+			classId: null,
+			name: '内蔵EQ',
+			path: '',
+			enabled: true,
+			bypassed: false,
+			stateBase64: null,
+			builtinKind: 'eq',
+		});
+		expect(eq.builtinParams).toEqual(DEFAULT_BUILTIN_PARAMS.eq);
+		// Exactly three type-selectable sections (0=HP, 1=peaking, 2=LP),
+		// defaulting HP -> peaking -> LP, plus output trim.
+		expect(eq.builtinParams).toEqual({
+			section1Type: 0,
+			section1Enabled: false,
+			section1Freq: 80,
+			section1GainDb: 0,
+			section1Q: 0.707,
+			section1Slope: 12,
+			section2Type: 1,
+			section2Enabled: true,
+			section2Freq: 1000,
+			section2GainDb: 0,
+			section2Q: 0.707,
+			section2Slope: 12,
+			section3Type: 2,
+			section3Enabled: false,
+			section3Freq: 18000,
+			section3GainDb: 0,
+			section3Q: 0.707,
+			section3Slope: 12,
+			outputTrimDb: 0,
+		});
+		expect(BUILTIN_PLUGIN_DEFS.eq.description).toContain('各セクションHP／ピーキング／LP切替');
+		expect(BUILTIN_PLUGIN_DEFS.eq.description).toContain('既定HP→ピーキング→LP');
+		expect(createBuiltinSlot('compressor', 'c1').name).toBe('内蔵コンプレッサー');
+		expect(createBuiltinSlot('compressor', 'c1').builtinParams).toEqual({
+			rms: false,
+			thresholdDb: -18,
+			ratio: 3,
+			kneeDb: 6,
+			attackMs: 10,
+			releaseMs: 120,
+			makeupDb: 0,
+		});
+		expect(Object.keys(DEFAULT_BUILTIN_PARAMS.compressor).sort()).toEqual(
+			['attackMs', 'kneeDb', 'makeupDb', 'ratio', 'releaseMs', 'rms', 'thresholdDb'].sort(),
+		);
+		expect(createBuiltinSlot('limiter', 'l1').name).toBe('内蔵リミッター');
+		// Upward compression, not input gain: below-threshold signal is
+		// raised by up to upwardMaxBoostDb; the 0 dB default is a
+		// protective limiter only.
+		expect(createBuiltinSlot('limiter', 'l1').builtinParams).toEqual({
+			ceilingDb: -1,
+			thresholdDb: -3,
+			releaseMs: 100,
+			upwardThresholdDb: -24,
+			upwardMaxBoostDb: 0,
+			upwardAttackMs: 100,
+			upwardReleaseMs: 300,
+		});
+		expect(BUILTIN_PLUGIN_DEFS.limiter.description).toContain(
+			'アップワードコンプ: しきい値下を持ち上げ、ピークを上げず音量感',
+		);
+		expect(BUILTIN_PLUGIN_DEFS.limiter.description).toContain('最大ブースト0〜18dB');
+		expect(BUILTIN_PLUGIN_DEFS.limiter.description).toContain('0dBで保護用リミッター');
+		// Gate is the fourth built-in insert (not an always-on strip
+		// processor), with the former strip gate's defaults plus range.
+		const gate = createBuiltinSlot('gate', 'g1');
+		expect(gate).toMatchObject({
+			id: 'g1',
+			classId: null,
+			name: '内蔵ゲート',
+			path: '',
+			enabled: true,
+			bypassed: false,
+			stateBase64: null,
+			builtinKind: 'gate',
+		});
+		expect(gate.builtinParams).toEqual({
+			thresholdDb: -45,
+			attackMs: 2,
+			holdMs: 100,
+			releaseMs: 150,
+			rangeDb: -60,
+		});
+		expect(Object.keys(DEFAULT_BUILTIN_PARAMS.gate).sort()).toEqual(
+			['attackMs', 'holdMs', 'rangeDb', 'releaseMs', 'thresholdDb'].sort(),
+		);
+		expect(BUILTIN_PLUGIN_DEFS.gate.label).toBe('内蔵ゲート');
+		expect(isBuiltinSlot(gate)).toBe(true);
+		for (const def of Object.values(BUILTIN_PLUGIN_DEFS)) {
+			expect(def.latencySamples).toBe(0);
+			expect(def.description.length).toBeGreaterThan(0);
+		}
+		expect(isBuiltinSlot(eq)).toBe(true);
+		expect(isBuiltinSlot({builtinKind: null})).toBe(false);
+		expect(isBuiltinSlot({})).toBe(false);
+		expect(isBuiltinSlot(null)).toBe(false);
+		// Mutating a slot's params must not touch the shared defaults.
+		(eq.builtinParams as Record<string, number>).section2GainDb = 9;
+		expect(DEFAULT_BUILTIN_PARAMS.eq.section2GainDb).toBe(0);
+	});
+
+	it('normalizeBuiltinParams fills defaults, clamps ranges and drops unknown keys', () => {
+		const eq = normalizeBuiltinParams('eq', {
+			section1Enabled: 'yes',
+			section1Type: -2,
+			section2Type: 1.6,
+			section3Type: 99,
+			section1Freq: 5,
+			section1Slope: 24,
+			section3Slope: 13,
+			section2Freq: 999999,
+			section2GainDb: 40,
+			section2Q: 0,
+			outputTrimDb: Number.NaN,
+			bogusKey: 123,
+		});
+		expect(eq.section1Enabled).toBe(false);
+		// Types snap to integers 0..2 (0=HP, 1=peaking, 2=LP).
+		expect(eq.section1Type).toBe(0);
+		expect(eq.section2Type).toBe(2);
+		expect(eq.section3Type).toBe(2);
+		expect(normalizeBuiltinParams('eq', {section2Type: 0.4}).section2Type).toBe(0);
+		expect(eq.section1Freq).toBe(20);
+		expect(eq.section1Slope).toBe(24);
+		expect(eq.section3Slope).toBe(12);
+		expect(eq.section2Freq).toBe(20000);
+		expect(eq.section2GainDb).toBe(15);
+		expect(eq.section2Q).toBe(0.3);
+		expect(eq.outputTrimDb).toBe(0);
+		expect(eq).not.toHaveProperty('bogusKey');
+		expect(Object.keys(eq).sort()).toEqual(Object.keys(DEFAULT_BUILTIN_PARAMS.eq).sort());
+
+		const comp = normalizeBuiltinParams('compressor', {ratio: 100, attackMs: 0, makeupDb: 99, bogusKey: 1});
+		expect(comp.ratio).toBe(20);
+		expect(comp.attackMs).toBe(0.1);
+		expect(comp.makeupDb).toBe(24);
+		expect(comp.thresholdDb).toBe(-18);
+		expect(Object.keys(comp).sort()).toEqual(Object.keys(DEFAULT_BUILTIN_PARAMS.compressor).sort());
+
+		const limiter = normalizeBuiltinParams('limiter', {
+			ceilingDb: 3,
+			upwardThresholdDb: -99,
+			upwardMaxBoostDb: 99,
+			upwardAttackMs: 0,
+			upwardReleaseMs: 99999,
+		});
+		expect(limiter.ceilingDb).toBe(0);
+		expect(limiter.upwardThresholdDb).toBe(-60);
+		expect(limiter.upwardMaxBoostDb).toBe(18);
+		expect(limiter.upwardAttackMs).toBe(1);
+		expect(limiter.upwardReleaseMs).toBe(2000);
+		expect(normalizeBuiltinParams('limiter', {upwardMaxBoostDb: -2}).upwardMaxBoostDb).toBe(0);
+		expect(normalizeBuiltinParams('limiter', {upwardThresholdDb: 3}).upwardThresholdDb).toBe(0);
+		expect(normalizeBuiltinParams('limiter', {upwardAttackMs: 99999}).upwardAttackMs).toBe(1000);
+		expect(normalizeBuiltinParams('limiter', {upwardReleaseMs: 0}).upwardReleaseMs).toBe(10);
+		expect(Object.keys(limiter).sort()).toEqual(Object.keys(DEFAULT_BUILTIN_PARAMS.limiter).sort());
+		expect(normalizeBuiltinParams('limiter', null)).toEqual(DEFAULT_BUILTIN_PARAMS.limiter);
+		expect(normalizeBuiltinParams('eq', undefined)).toEqual(DEFAULT_BUILTIN_PARAMS.eq);
+
+		const gate = normalizeBuiltinParams('gate', {
+			thresholdDb: -999,
+			attackMs: 999,
+			holdMs: -5,
+			releaseMs: 0,
+			rangeDb: 12,
+			bogusKey: 1,
+		});
+		expect(gate).toEqual({thresholdDb: -80, attackMs: 100, holdMs: 0, releaseMs: 10, rangeDb: 0});
+		expect(gate).not.toHaveProperty('bogusKey');
+		expect(normalizeBuiltinParams('gate', {thresholdDb: 3, attackMs: -1, holdMs: 99999, releaseMs: 99999, rangeDb: -999})).toEqual({
+			thresholdDb: 0,
+			attackMs: 0,
+			holdMs: 1000,
+			releaseMs: 2000,
+			rangeDb: -80,
+		});
+		expect(normalizeBuiltinParams('gate', null)).toEqual(DEFAULT_BUILTIN_PARAMS.gate);
+		expect(normalizeBuiltinParams('gate', {thresholdDb: Number.NaN}).thresholdDb).toBe(-45);
+	});
+
+	it('eqResponseDb is flat at defaults, three peaking sections boost, and HP/LP attenuate', () => {
+		for (const freq of [20, 100, 1000, 8000, 16000]) {
+			expect(eqResponseDb(DEFAULT_BUILTIN_PARAMS.eq, freq)).toBeCloseTo(0, 6);
+		}
+		expect(eqResponseDb(null, 1000)).toBeCloseTo(0, 6);
+
+		const boosted = {...DEFAULT_BUILTIN_PARAMS.eq, section2GainDb: 6};
+		expect(eqResponseDb(boosted, 1000)).toBeCloseTo(6, 1);
+		expect(eqResponseDb(boosted, 100)).toBeLessThan(1);
+		const cut = {...DEFAULT_BUILTIN_PARAMS.eq, section2GainDb: -6, section2Enabled: false};
+		expect(eqResponseDb(cut, 1000)).toBeCloseTo(0, 6);
+
+		// All three sections switched to peaking: each bell boosts at its
+		// centre (200 Hz / 1 kHz / 5 kHz, +6 dB each).
+		const threeBells = {
+			...DEFAULT_BUILTIN_PARAMS.eq,
+			section1Type: 1,
+			section1Enabled: true,
+			section1Freq: 200,
+			section1GainDb: 6,
+			section2GainDb: 6,
+			section3Type: 1,
+			section3Enabled: true,
+			section3Freq: 5000,
+			section3GainDb: 6,
+		};
+		for (const freq of [200, 1000, 5000]) {
+			expect(eqResponseDb(threeBells, freq)).toBeGreaterThan(5);
+			expect(eqResponseDb(threeBells, freq)).toBeLessThan(10);
+		}
+
+		const hp = {...DEFAULT_BUILTIN_PARAMS.eq, section1Enabled: true};
+		expect(eqResponseDb(hp, 20)).toBeLessThan(-12);
+		expect(eqResponseDb(hp, 1000)).toBeCloseTo(0, 1);
+		const hp24 = {...hp, section1Slope: 24};
+		expect(eqResponseDb(hp24, 20)).toBeLessThan(eqResponseDb(hp, 20));
+
+		const lp = {...DEFAULT_BUILTIN_PARAMS.eq, section3Enabled: true, section3Freq: 8000};
+		expect(eqResponseDb(lp, 16000)).toBeLessThan(-6);
+		// Types are selectable in any position, not tied to the defaults:
+		// section 1 as LP and section 3 as HP behave the same way.
+		const swappedLp = {...DEFAULT_BUILTIN_PARAMS.eq, section1Type: 2, section1Enabled: true, section1Freq: 8000};
+		expect(eqResponseDb(swappedLp, 16000)).toBeLessThan(-6);
+		const swappedHp = {...DEFAULT_BUILTIN_PARAMS.eq, section3Type: 0, section3Enabled: true, section3Freq: 80};
+		expect(eqResponseDb(swappedHp, 20)).toBeLessThan(-12);
+		expect(eqResponseDb({...DEFAULT_BUILTIN_PARAMS.eq, outputTrimDb: -3}, 1000)).toBeCloseTo(-3, 6);
+		// Sample-rate aware: same shape at 44.1 kHz.
+		expect(eqResponseDb(boosted, 1000, 44100)).toBeCloseTo(6, 1);
+	});
+
+	it('profile migration preserves built-in slots and params, path stays empty', () => {
+		// EQ migration: partial/foreign params normalize to the 3-section
+		// type-selectable model (default HP -> peaking -> LP), unknown
+		// keys dropped.
+		const eqMigrated = migrateStudioProfile({
+			...defaultStudioProfile(),
+			voiceFx: {
+				...defaultStudioProfile().voiceFx,
+				vst3Slots: [
+					{
+						...createBuiltinSlot('eq', 'builtin-eq-mig'),
+						builtinParams: {section1Enabled: true, section2GainDb: 3, bogusKey: 1},
+						path: '/somewhere/Eq.vst3',
+					},
+				],
+			},
+		});
+		expect(eqMigrated.voiceFx.vst3Slots[0]).toMatchObject({builtinKind: 'eq', path: '', classId: null});
+		expect(eqMigrated.voiceFx.vst3Slots[0]!.builtinParams).toEqual({
+			...DEFAULT_BUILTIN_PARAMS.eq,
+			section1Enabled: true,
+			section2GainDb: 3,
+		});
+		const base = defaultStudioProfile();
+		const migrated = migrateStudioProfile({
+			...base,
+			voiceFx: {
+				...base.voiceFx,
+				vst3Slots: [
+					{
+						...createBuiltinSlot('compressor', 'builtin-comp'),
+						builtinParams: {thresholdDb: -24, ratio: 4},
+						// Stale file fields on a built-in are cleared.
+						path: '/somewhere/Comp.vst3',
+						classId: 'ABC',
+						stateBase64: 'AAAA',
+					},
+					{
+						...createBuiltinSlot('limiter', 'builtin-limiter'),
+						builtinParams: {upwardThresholdDb: -30, upwardMaxBoostDb: 6, bogusKey: 1},
+					},
+					{
+						id: 'vst-1',
+						classId: 'XYZ',
+						name: 'External',
+						path: '/plugins/External.vst3',
+						enabled: true,
+						bypassed: false,
+						stateBase64: null,
+					},
+					{
+						id: 'future-1',
+						classId: null,
+						name: 'Future',
+						path: '',
+						enabled: true,
+						bypassed: false,
+						stateBase64: null,
+						builtinKind: 'reverb',
+						builtinParams: {wet: 50},
+					},
+				],
+			},
+		});
+		const [comp, limiter, vst, future] = migrated.voiceFx.vst3Slots;
+		expect(comp).toMatchObject({builtinKind: 'compressor', path: '', classId: null, stateBase64: null});
+		expect(comp!.builtinParams).toEqual({...DEFAULT_BUILTIN_PARAMS.compressor, thresholdDb: -24, ratio: 4});
+		expect(limiter).toMatchObject({builtinKind: 'limiter', path: '', classId: null, stateBase64: null});
+		expect(limiter!.builtinParams).toEqual({
+			...DEFAULT_BUILTIN_PARAMS.limiter,
+			upwardThresholdDb: -30,
+			upwardMaxBoostDb: 6,
+		});
+		expect(vst).toMatchObject({path: '/plugins/External.vst3', classId: 'XYZ'});
+		// Unknown kind: slot kept, kind dropped to null, params removed.
+		expect(future).toMatchObject({id: 'future-1', builtinKind: null});
+		expect(future).not.toHaveProperty('builtinParams');
+	});
+
+	it('built-in slots survive a save/load round trip with path empty', () => {
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), 'fluxer-builtin-test-'));
+		try {
+			const base = defaultStudioProfile();
+			const profile: StudioProfile = {
+				...base,
+				voiceFx: {
+					...base.voiceFx,
+					vst3Slots: [
+						{...createBuiltinSlot('eq', 'builtin-eq'), builtinParams: {...DEFAULT_BUILTIN_PARAMS.eq, section2GainDb: 3}},
+					],
+				},
+			};
+			saveStudioProfile(root, profile);
+			const stored = JSON.parse(fs.readFileSync(path.join(root, 'studio-profile.json'), 'utf8')) as StudioProfile;
+			expect(stored.voiceFx.vst3Slots[0]!.path).toBe('');
+			const loaded = loadStudioProfile(root).profile;
+			expect(loaded.voiceFx.vst3Slots[0]).toMatchObject({builtinKind: 'eq', path: '', name: '内蔵EQ'});
+			expect(loaded.voiceFx.vst3Slots[0]!.builtinParams?.section2GainDb).toBe(3);
+		} finally {
+			fs.rmSync(root, {recursive: true, force: true});
+		}
+	});
+
+	it('new default profile has no gate insert and is born migrated', () => {
+		const profile = defaultStudioProfile();
+		expect(profile.settings.gateInsertMigrated).toBe(true);
+		expect(profile.voiceFx.vst3Slots.some((slot) => slot.builtinKind === 'gate')).toBe(false);
+		expect(profile.voiceFx.processors).toEqual([]);
+		// Loading it back must not auto-add a gate either.
+		const migrated = migrateStudioProfile(profile);
+		expect(migrated.voiceFx.vst3Slots).toEqual([]);
+		expect(migrated.settings.gateInsertMigrated).toBe(true);
+	});
+
+	it('existing profile migrates its strip gate to a gate insert at the chain end', () => {
+		const base = defaultStudioProfile();
+		const {gateInsertMigrated: _absent, ...legacySettings} = base.settings;
+		const legacy: StudioProfile = {
+			...base,
+			settings: {
+				...legacySettings,
+				gateEnabled: true,
+				gateThresholdDb: -38,
+				gateAttackMs: 5,
+				gateHoldMs: 200,
+				gateReleaseMs: 300,
+			},
+			strips: base.strips.map((strip) =>
+				strip.sourceId === 'voice-mic' ? {...strip, gateEnabled: true} : {...strip, gateEnabled: false},
+			),
+			voiceFx: {
+				...base.voiceFx,
+				vst3Slots: [
+					createBuiltinSlot('eq', 'builtin-eq-legacy'),
+					{
+						id: 'vst-legacy',
+						classId: 'XYZ',
+						name: 'External',
+						path: '/plugins/External.vst3',
+						enabled: true,
+						bypassed: false,
+						stateBase64: null,
+					},
+				],
+			},
+		};
+		const migrated = migrateStudioProfile(legacy);
+		expect(migrated.settings.gateInsertMigrated).toBe(true);
+		expect(migrated.voiceFx.vst3Slots.map((slot) => slot.id)).toEqual([
+			'builtin-eq-legacy',
+			'vst-legacy',
+			'builtin-gate-migrated',
+		]);
+		const gate = migrated.voiceFx.vst3Slots[2]!;
+		expect(gate).toMatchObject({
+			name: '内蔵ゲート',
+			path: '',
+			classId: null,
+			stateBase64: null,
+			enabled: true,
+			bypassed: false,
+			builtinKind: 'gate',
+		});
+		// Legacy settings.gate* params carry over; rangeDb is the new default.
+		expect(gate.builtinParams).toEqual({
+			thresholdDb: -38,
+			attackMs: 5,
+			holdMs: 200,
+			releaseMs: 300,
+			rangeDb: -60,
+		});
+	});
+
+	it('migrated gate is bypassed when the old voice-strip gate was off', () => {
+		const base = defaultStudioProfile();
+		const legacy: StudioProfile = {
+			...base,
+			settings: {...base.settings, gateInsertMigrated: false, gateThresholdDb: -50},
+			strips: base.strips.map((strip) =>
+				strip.sourceId === 'voice-mic' ? {...strip, gateEnabled: false} : strip,
+			),
+		};
+		const migrated = migrateStudioProfile(legacy);
+		const gate = migrated.voiceFx.vst3Slots.at(-1)!;
+		expect(gate.builtinKind).toBe('gate');
+		// Present and enabled in the chain, but bypassed: sound preserved.
+		expect(gate.enabled).toBe(true);
+		expect(gate.bypassed).toBe(true);
+		expect(gate.builtinParams?.thresholdDb).toBe(-50);
+		expect(migrated.settings.gateInsertMigrated).toBe(true);
+	});
+
+	it('gate migration is idempotent and never re-adds a deleted gate', () => {
+		const base = defaultStudioProfile();
+		const legacy: StudioProfile = {
+			...base,
+			settings: {...base.settings, gateInsertMigrated: false},
+			strips: base.strips.map((strip) =>
+				strip.sourceId === 'voice-mic' ? {...strip, gateEnabled: true} : strip,
+			),
+		};
+		const once = migrateStudioProfile(legacy);
+		expect(once.voiceFx.vst3Slots.filter((slot) => slot.builtinKind === 'gate')).toHaveLength(1);
+		const twice = migrateStudioProfile(once);
+		expect(twice.voiceFx.vst3Slots).toEqual(once.voiceFx.vst3Slots);
+		expect(twice.settings.gateInsertMigrated).toBe(true);
+		// User deletes the gate insert: the flag keeps it deleted.
+		const deleted: StudioProfile = {
+			...once,
+			voiceFx: {...once.voiceFx, vst3Slots: once.voiceFx.vst3Slots.filter((slot) => slot.builtinKind !== 'gate')},
+		};
+		expect(migrateStudioProfile(deleted).voiceFx.vst3Slots.some((slot) => slot.builtinKind === 'gate')).toBe(false);
+		// A gate insert already present (flag not yet set) is not duplicated.
+		const alreadyHasGate: StudioProfile = {
+			...base,
+			settings: {...base.settings, gateInsertMigrated: false},
+			voiceFx: {...base.voiceFx, vst3Slots: [createBuiltinSlot('gate', 'my-gate')]},
+		};
+		const marked = migrateStudioProfile(alreadyHasGate);
+		expect(marked.voiceFx.vst3Slots.map((slot) => slot.id)).toEqual(['my-gate']);
+		expect(marked.settings.gateInsertMigrated).toBe(true);
 	});
 });
 
