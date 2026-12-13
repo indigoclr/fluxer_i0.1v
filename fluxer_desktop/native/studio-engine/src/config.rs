@@ -66,6 +66,10 @@ pub struct EngineConfig {
     pub live_strip: Strip,
     pub live_bus_gain_db: f32,
     pub live_bus_muted: bool,
+    pub live_bus_gate_enabled: bool,
+    pub live_bus_preamp_percent: f32,
+    pub live_bus_output_preamp_percent: f32,
+    pub master_output_preamp_percent: f32,
     pub daw: DawConfig,
     pub mic_device_id: Option<String>,
     pub settings: Settings,
@@ -84,6 +88,10 @@ impl Default for EngineConfig {
             live_strip: Strip::default(),
             live_bus_gain_db: 0.0,
             live_bus_muted: false,
+            live_bus_gate_enabled: false,
+            live_bus_preamp_percent: 100.0,
+            live_bus_output_preamp_percent: 100.0,
+            master_output_preamp_percent: 100.0,
             daw: DawConfig {
                 input_kind: "asio-loopback".into(),
                 device_id: None,
@@ -107,7 +115,7 @@ fn str_of(value: Option<&Value>) -> Option<String> {
     value.and_then(Value::as_str).map(str::to_string)
 }
 
-fn strip_for(profile: &Value, source_id: &str) -> Strip {
+fn strip_for(profile: &Value, source_id: &str, default_gate_enabled: bool) -> Strip {
     let strips = profile.get("strips").and_then(Value::as_array);
     if let Some(strips) = strips {
         for strip in strips {
@@ -117,11 +125,14 @@ fn strip_for(profile: &Value, source_id: &str) -> Strip {
                     pan: f32_of(strip.get("pan"), 0.0),
                     muted: bool_of(strip.get("muted"), false),
                     solo: bool_of(strip.get("solo"), false),
+                    preamp_percent: f32_of(strip.get("preampPercent"), 100.0).clamp(0.0, 200.0),
+                    gate_enabled: bool_of(strip.get("gateEnabled"), default_gate_enabled),
+                    output_preamp_percent: f32_of(strip.get("outputPreampPercent"), 100.0).clamp(0.0, 200.0),
                 };
             }
         }
     }
-    Strip::default()
+    Strip { gate_enabled: default_gate_enabled, ..Strip::default() }
 }
 
 impl EngineConfig {
@@ -152,6 +163,8 @@ impl EngineConfig {
             release_ms: f32_of(get("gateReleaseMs"), 150.0),
             dry_wet: f32_of(get("voiceFxDryWet"), 1.0),
         };
+        config.master_output_preamp_percent =
+            f32_of(get("masterOutputPreampPercent"), 100.0).clamp(0.0, 200.0);
 
         if let Some(voice_fx) = profile.get("voiceFx") {
             config.mic_device_id = str_of(voice_fx.get("inputDeviceId"));
@@ -176,13 +189,18 @@ impl EngineConfig {
             config.blacklist = blacklist.iter().filter_map(|v| v.as_str().map(str::to_string)).collect();
         }
 
-        config.voice_strip = strip_for(profile, "voice-mic");
-        config.live_strip = strip_for(profile, "daw-share");
+        config.voice_strip = strip_for(profile, "voice-mic", true);
+        config.live_strip = strip_for(profile, "daw-share", false);
         if let Some(buses) = profile.get("buses").and_then(Value::as_array) {
             for bus in buses {
                 if bus.get("id").and_then(Value::as_str) == Some("live-bus") {
                     config.live_bus_gain_db = f32_of(bus.get("gainDb"), 0.0);
                     config.live_bus_muted = bool_of(bus.get("muted"), false);
+                    config.live_bus_gate_enabled = bool_of(bus.get("gateEnabled"), false);
+                    config.live_bus_preamp_percent =
+                        f32_of(bus.get("preampPercent"), 100.0).clamp(0.0, 200.0);
+                    config.live_bus_output_preamp_percent =
+                        f32_of(bus.get("outputPreampPercent"), 100.0).clamp(0.0, 200.0);
                 }
             }
         }
@@ -244,13 +262,13 @@ mod tests {
     #[test]
     fn parses_profile_shape() {
         let profile = json!({
-            "settings": {"gateThresholdDb": -30, "silenceWarnAfterMs": 1500},
+            "settings": {"gateThresholdDb": -30, "silenceWarnAfterMs": 1500, "masterOutputPreampPercent": 50},
             "voiceFx": {"inputDeviceId": null, "vst3Slots": [
                 {"id": "s1", "classId": "ABC", "name": "Plug", "path": "C:/x.vst3",
                  "enabled": true, "bypassed": false, "stateBase64": null}
             ]},
             "vst3Blacklist": ["ABC"],
-            "strips": [{"sourceId": "daw-share", "gainDb": -6, "pan": 0.5, "muted": false, "solo": false}],
+            "strips": [{"sourceId": "daw-share", "gainDb": -6, "pan": 0.5, "muted": false, "solo": false, "preampPercent": 150, "outputPreampPercent": 25, "gateEnabled": true}],
             "dawShare": {"inputKind": "wasapi-process-loopback", "deviceId": null, "channelPair": [2, 3]}
         });
         let config = EngineConfig::from_profile(&profile);
@@ -259,6 +277,18 @@ mod tests {
         assert_eq!(config.slots.len(), 1);
         assert!(config.slot_blacklisted(&config.slots[0]));
         assert_eq!(config.live_strip.gain_db, -6.0);
+        assert_eq!(config.live_strip.preamp_percent, 150.0);
+        // Missing preampPercent (older profiles) defaults to unity.
+        assert_eq!(config.voice_strip.preamp_percent, 100.0);
+        assert!(config.live_strip.gate_enabled);
+        // Voice strip gate defaults on; DAW strip defaults off (above is explicit).
+        assert!(config.voice_strip.gate_enabled);
+        assert!(!config.live_bus_gate_enabled);
+        assert_eq!(config.live_strip.output_preamp_percent, 25.0);
+        assert_eq!(config.voice_strip.output_preamp_percent, 100.0);
+        assert_eq!(config.live_bus_preamp_percent, 100.0);
+        assert_eq!(config.live_bus_output_preamp_percent, 100.0);
+        assert_eq!(config.master_output_preamp_percent, 50.0);
         assert_eq!(config.daw.channel_pair, [2, 3]);
     }
 }
