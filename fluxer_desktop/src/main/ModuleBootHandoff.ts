@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import {createChildLogger} from '@electron/common/Logger';
-import type {DesktopModuleEnsureResult} from '@fluxer/desktop_ipc/src/ModuleContract';
 import {app, type BrowserWindow} from 'electron';
 
 const logger = createChildLogger('ModuleBootHandoff');
@@ -9,8 +8,6 @@ const logger = createChildLogger('ModuleBootHandoff');
 type MainWindowListener = (window: BrowserWindow | null) => void;
 
 type MainWindowReadyListener = () => void;
-
-type OnDemandModuleInstaller = (moduleName: string) => Promise<DesktopModuleEnsureResult>;
 
 type SecondInstanceSink = (argv: Array<string>) => void;
 
@@ -30,7 +27,6 @@ interface ModuleBootHandoffState {
 	mainWindowSignalled: boolean;
 	mainWindowReadySignalled: boolean;
 	mainWindow: BrowserWindow | null;
-	onDemandModuleInstaller: OnDemandModuleInstaller | null;
 	mainWindowFactory: MainWindowFactory | null;
 	secondInstanceForwarding: boolean;
 	secondInstanceSink: SecondInstanceSink | null;
@@ -52,7 +48,6 @@ const handoffState: ModuleBootHandoffState = {
 	mainWindowSignalled: false,
 	mainWindowReadySignalled: false,
 	mainWindow: null,
-	onDemandModuleInstaller: null,
 	mainWindowFactory: null,
 	secondInstanceForwarding: false,
 	secondInstanceSink: null,
@@ -199,14 +194,6 @@ export function observeCommittedModuleFiles(listener: CommittedModuleFilesListen
 	return () => {
 		handoffState.committedModuleFilesListeners.delete(listener);
 	};
-}
-
-export function setOnDemandModuleInstaller(installer: OnDemandModuleInstaller | null): void {
-	handoffState.onDemandModuleInstaller = installer;
-}
-
-export function getOnDemandModuleInstaller(): OnDemandModuleInstaller | null {
-	return handoffState.onDemandModuleInstaller;
 }
 
 export function setMainWindowFactory(factory: MainWindowFactory): void {
