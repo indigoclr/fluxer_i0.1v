@@ -3,7 +3,6 @@
 import type {ResolvedVoiceProcessing} from '@app/features/voice/utils/VoiceProcessingProfile';
 
 export function supportsStereoCapture(profile: ResolvedVoiceProcessing): boolean {
-	if (profile.autoGainControl) return false;
 	// No processing at all keeps both input channels; the noise gate is mono.
 	return profile.noiseSuppressionBackend === 'none';
 }
