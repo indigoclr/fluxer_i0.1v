@@ -1044,6 +1044,19 @@ contextBridge.exposeInMainWorld('fluxerStudio', {
 	portableStatus: () => ipcRenderer.invoke('fluxer-studio:portable-status'),
 	discordConnect: () => ipcRenderer.invoke('fluxer-studio:discord-connect'),
 	discordDisconnect: () => ipcRenderer.invoke('fluxer-studio:discord-disconnect'),
+	discordLogin: () => ipcRenderer.invoke('fluxer-studio:discord-login'),
+	discordState: () => ipcRenderer.invoke('fluxer-studio:discord-state'),
+	discordGuilds: () => ipcRenderer.invoke('fluxer-studio:discord-guilds'),
+	discordChannels: (guildId: string) => ipcRenderer.invoke('fluxer-studio:discord-channels', guildId),
+	discordMembers: (guildId: string) => ipcRenderer.invoke('fluxer-studio:discord-members', guildId),
+	discordJoinVoice: (guildId: string, channelId: string) =>
+		ipcRenderer.invoke('fluxer-studio:discord-join-voice', guildId, channelId),
+	discordLeaveVoice: () => ipcRenderer.invoke('fluxer-studio:discord-leave-voice'),
+	discordSetSending: (enabled: boolean) => ipcRenderer.invoke('fluxer-studio:discord-set-sending', enabled),
+	discordSendMessage: (channelId: string, content: string) =>
+		ipcRenderer.invoke('fluxer-studio:discord-send-message', channelId, content),
+	discordMessages: (channelId: string, limit: number) =>
+		ipcRenderer.invoke('fluxer-studio:discord-messages', channelId, limit),
 	scanVst3: (folders: unknown) => ipcRenderer.invoke('fluxer-studio:scan-vst3', folders),
 	updateActivity: (activity: unknown) => ipcRenderer.invoke('fluxer-studio:update-activity', activity),
 	powerPlan: () => ipcRenderer.invoke('fluxer-studio:power-plan'),
