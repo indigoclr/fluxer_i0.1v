@@ -1,0 +1,633 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+import {spawn, type ChildProcessWithoutNullStreams} from 'node:child_process';
+import {existsSync} from 'node:fs';
+import {dirname, join} from 'node:path';
+import {createChildLogger} from '@electron/common/Logger';
+import {IDLE_ACTIVITY, type ActivityState} from '@electron/studio/Activity';
+import type {StudioProfile} from '@electron/studio/Types';
+import {app} from 'electron';
+
+const logger = createChildLogger('StudioEngine');
+
+/**
+ * Electron-side owner of the native studio engine (`studio-engine`).
+ *
+ * The engine is a separate process on purpose: VST3 plugins, WASAPI
+ * process-loopback capture and the mixer never run inside Electron, so a
+ * plugin crash can at worst kill this child — never the call. Electron
+ * owns power: the engine is spawned on activation (call / live share /
+ * Discord send) and sent `shutdown` after the profile grace period when
+ * activity goes idle, which returns all plugin CPU/memory to the OS.
+ *
+ * Wire protocol (must match the Rust crate exactly):
+ * - stdin: JSON-lines commands (`configure`, `activity`, `open-editor`,
+ *   `ping`, `shutdown`).
+ * - stderr: JSON-lines events (`ready`, `levels`, `silence-warning`,
+ *   `latency`, `plugin-crashed`, `load-failed`, `error`, `pong`).
+ *   Anything non-JSON on stderr is treated as a plain log line.
+ * - stdout: binary PCM frames at 48 kHz — magic `FXP1`, bus u8
+ *   (0 = voice mono, 1 = live stereo), channels u8, frames u16 LE,
+ *   seq u32 LE, then `frames * channels` interleaved f32 LE samples.
+ *
+ * A missing binary is a status, not an exception: the app keeps running
+ * and the studio UI shows the build hint.
+ */
+
+export interface StudioEngineLevels {
+	readonly voiceDb: number;
+	readonly liveLeftDb: number;
+	readonly liveRightDb: number;
+}
+
+export interface StudioEngineSilenceWarning {
+	readonly source: string;
+	readonly silent: boolean;
+	readonly message: string;
+}
+
+export interface StudioEngineLatencySlot {
+	readonly slotId: string;
+	readonly latencySamples: number;
+	readonly failed: boolean;
+}
+
+export interface StudioEngineLatency {
+	readonly totalSamples: number;
+	readonly totalMs: number;
+	readonly slots: ReadonlyArray<StudioEngineLatencySlot>;
+}
+
+export type StudioEngineEvent =
+	| {readonly type: 'ready'; readonly version: string; readonly platform: string}
+	| ({readonly type: 'levels'} & StudioEngineLevels)
+	| ({readonly type: 'silence-warning'} & StudioEngineSilenceWarning)
+	| ({readonly type: 'latency'} & StudioEngineLatency)
+	| {readonly type: 'plugin-crashed'; readonly slotId: string; readonly reason: string}
+	| {readonly type: 'load-failed'; readonly slotId: string; readonly reason: string}
+	| {readonly type: 'error'; readonly message: string}
+	| {readonly type: 'pong'};
+
+export interface StudioEngineStatus {
+	readonly running: boolean;
+	readonly ready: boolean;
+	readonly binaryPath: string | null;
+	readonly version: string | null;
+	readonly platform: string | null;
+	readonly levels: StudioEngineLevels | null;
+	readonly silenceWarning: StudioEngineSilenceWarning | null;
+	readonly latency: StudioEngineLatency | null;
+	readonly lastError: string | null;
+	readonly restartCount: number;
+	/** PCM frames dropped because a sequence gap was observed. */
+	readonly droppedPcmFrames: number;
+}
+
+export interface StudioEngineCallbacks {
+	/** Live-bus PCM: interleaved stereo float32, 48 kHz. */
+	readonly onLivePcm?: (samples: Float32Array) => void;
+	/** Voice-bus PCM: mono float32, 48 kHz. No renderer bridge yet. */
+	readonly onVoicePcm?: (samples: Float32Array) => void;
+	/** Every parsed engine event, for UI/logging. */
+	readonly onEvent?: (event: StudioEngineEvent) => void;
+	/**
+	 * Slots that must be blacklisted (plugin crashed, failed to load, or
+	 * the engine died before confirming them loaded). Return the updated
+	 * profile so a restart configures without the blacklisted slots.
+	 */
+	readonly onBlacklistSlots?: (
+		slotIds: ReadonlyArray<string>,
+		reason: string,
+	) => StudioProfile | null | undefined;
+}
+
+const PCM_MAGIC = Buffer.from('FXP1', 'ascii');
+const PCM_HEADER_BYTES = 12; // magic(4) + bus(1) + channels(1) + frames u16 + seq u32
+const PCM_BUS_VOICE = 0;
+const PCM_BUS_LIVE = 1;
+const MAX_PCM_CHANNELS = 8;
+const MAX_PCM_FRAMES_PER_PACKET = 48000; // 1 s at 48 kHz; anything larger is corruption
+const MAX_RESTARTS = 5;
+const RESTART_BASE_DELAY_MS = 500;
+const RESTART_MAX_DELAY_MS = 30000;
+/** Ready for this long counts as stable and resets the restart budget. */
+const STABLE_AFTER_MS = 30000;
+const SHUTDOWN_KILL_AFTER_MS = 2000;
+/** Editor sessions hold the engine at least this long while otherwise idle. */
+const EDITOR_HOLD_MIN_MS = 120000;
+
+export const ENGINE_NOT_FOUND_ERROR =
+	'engine binary not found: studio-engine が見つかりません。' +
+	'`pnpm --filter fluxer_desktop build:studio-engine` でビルドするか、' +
+	'FLUXER_STUDIO_ENGINE 環境変数でパスを指定してください。';
+
+function engineBinaryName(): string {
+	return process.platform === 'win32' ? 'studio-engine.exe' : 'studio-engine';
+}
+
+function appPath(): string | null {
+	try {
+		return app.getAppPath();
+	} catch {
+		return null;
+	}
+}
+
+/**
+ * Locate the engine binary, in priority order: explicit env override,
+ * packaged extraResources, next to the portable executable, then dev
+ * build outputs. Returns null when absent (never throws).
+ */
+export function locateStudioEngineBinary(): string | null {
+	const name = engineBinaryName();
+	const candidates: Array<string> = [];
+	const fromEnv = process.env.FLUXER_STUDIO_ENGINE;
+	if (fromEnv != null && fromEnv.length > 0) candidates.push(fromEnv);
+	if (typeof process.resourcesPath === 'string' && process.resourcesPath.length > 0) {
+		candidates.push(join(process.resourcesPath, 'studio-engine', name));
+	}
+	// Portable folder: binary dropped next to the app executable.
+	const execDir = dirname(process.execPath);
+	candidates.push(join(execDir, 'studio-engine', name), join(execDir, name));
+	const base = appPath();
+	if (base != null) {
+		candidates.push(
+			join(base, 'native', 'studio-engine', 'dist-bin', name),
+			join(base, 'native', 'studio-engine', 'target', 'release', name),
+			// Dev: app path may be dist/ or the repo subdir layout.
+			join(base, '..', 'native', 'studio-engine', 'dist-bin', name),
+			join(base, '..', 'native', 'studio-engine', 'target', 'release', name),
+		);
+	}
+	return candidates.find((candidate) => existsSync(candidate)) ?? null;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+	return value != null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function parseEngineEvent(line: string): StudioEngineEvent | null {
+	let raw: unknown;
+	try {
+		raw = JSON.parse(line);
+	} catch {
+		return null;
+	}
+	if (!isRecord(raw) || typeof raw.type !== 'string') return null;
+	const num = (value: unknown): number => (typeof value === 'number' && Number.isFinite(value) ? value : 0);
+	const str = (value: unknown): string => (typeof value === 'string' ? value : '');
+	switch (raw.type) {
+		case 'ready':
+			return {type: 'ready', version: str(raw.version), platform: str(raw.platform)};
+		case 'levels':
+			return {
+				type: 'levels',
+				voiceDb: num(raw.voiceDb),
+				liveLeftDb: num(raw.liveLeftDb),
+				liveRightDb: num(raw.liveRightDb),
+			};
+		case 'silence-warning':
+			return {
+				type: 'silence-warning',
+				source: str(raw.source),
+				silent: raw.silent === true,
+				message: str(raw.message),
+			};
+		case 'latency':
+			return {
+				type: 'latency',
+				totalSamples: num(raw.totalSamples),
+				totalMs: num(raw.totalMs),
+				slots: (Array.isArray(raw.slots) ? raw.slots : [])
+					.filter(isRecord)
+					.map((slot) => ({
+						slotId: str(slot.slotId),
+						latencySamples: num(slot.latencySamples),
+						failed: slot.failed === true,
+					})),
+			};
+		case 'plugin-crashed':
+			return {type: 'plugin-crashed', slotId: str(raw.slotId), reason: str(raw.reason)};
+		case 'load-failed':
+			return {type: 'load-failed', slotId: str(raw.slotId), reason: str(raw.reason)};
+		case 'error':
+			return {type: 'error', message: str(raw.message)};
+		case 'pong':
+			return {type: 'pong'};
+		default:
+			return null;
+	}
+}
+
+export class StudioEngine {
+	private readonly callbacks: StudioEngineCallbacks;
+	private child: ChildProcessWithoutNullStreams | null = null;
+	private binaryPath: string | null = null;
+	private ready = false;
+	private version: string | null = null;
+	private platform: string | null = null;
+	private levels: StudioEngineLevels | null = null;
+	private silenceWarning: StudioEngineSilenceWarning | null = null;
+	private latency: StudioEngineLatency | null = null;
+	private lastError: string | null = null;
+	private restartCount = 0;
+	private droppedPcmFrames = 0;
+
+	private profile: StudioProfile | null = null;
+	private activity: ActivityState = IDLE_ACTIVITY;
+	/** True while activity demands the engine (call/live/Discord). */
+	private desiredRunning = false;
+	private intentionalStop = false;
+	private shutdownTimer: NodeJS.Timeout | null = null;
+	private restartTimer: NodeJS.Timeout | null = null;
+	private stableTimer: NodeJS.Timeout | null = null;
+	private killTimer: NodeJS.Timeout | null = null;
+
+	private stderrBuffer = '';
+	private pcmBuffer: Buffer = Buffer.alloc(0);
+	private lastSeqByBus = new Map<number, number>();
+	/** Slots the engine confirmed loaded (via a latency event, not failed). */
+	private confirmedLoadedSlotIds = new Set<string>();
+
+	public constructor(callbacks: StudioEngineCallbacks = {}) {
+		this.callbacks = callbacks;
+	}
+
+	public getStatus(): StudioEngineStatus {
+		const binaryPath = this.child != null ? this.binaryPath : locateStudioEngineBinary();
+		return {
+			running: this.child != null,
+			ready: this.ready,
+			binaryPath,
+			version: this.version,
+			platform: this.platform,
+			levels: this.levels,
+			silenceWarning: this.silenceWarning,
+			latency: this.latency,
+			lastError: binaryPath == null ? (this.lastError ?? ENGINE_NOT_FOUND_ERROR) : this.lastError,
+			restartCount: this.restartCount,
+			droppedPcmFrames: this.droppedPcmFrames,
+		};
+	}
+
+	/**
+	 * Activity integration: activation spawns immediately; going idle
+	 * sends the activity update (engine stops capture / unloads plugins)
+	 * and shuts the process down after the profile grace period.
+	 */
+	public setActivity(activity: ActivityState, profile: StudioProfile): void {
+		this.activity = activity;
+		this.profile = profile;
+		const active = activity.inCall || activity.liveSharing || activity.discordSending;
+		if (active) {
+			this.desiredRunning = true;
+			this.clearShutdownTimer();
+			if (this.child == null) {
+				this.restartCount = 0;
+				this.spawnEngine();
+			} else {
+				this.sendConfigure();
+				this.sendActivity();
+			}
+			return;
+		}
+		this.desiredRunning = false;
+		if (this.child != null) {
+			this.sendActivity();
+			this.scheduleShutdown(Math.max(0, profile.settings.powerGraceMs));
+		}
+	}
+
+	/** Profile saved: reconfigure a running engine; never spawn just for a save. */
+	public configure(profile: StudioProfile): void {
+		this.profile = profile;
+		// Slots that are no longer enabled/bypassed-free need re-confirmation
+		// only if they are new; keep confirmations for surviving slot ids.
+		const enabledIds = new Set(
+			profile.voiceFx.vst3Slots.filter((slot) => slot.enabled && !slot.bypassed).map((slot) => slot.id),
+		);
+		this.confirmedLoadedSlotIds = new Set(
+			[...this.confirmedLoadedSlotIds].filter((slotId) => enabledIds.has(slotId)),
+		);
+		if (this.child != null) {
+			this.sendConfigure();
+		} else if (this.desiredRunning) {
+			this.spawnEngine();
+		}
+	}
+
+	/**
+	 * Open a plugin editor. Spawns the engine if needed (holding it for at
+	 * least EDITOR_HOLD_MIN_MS while otherwise idle) and queues commands
+	 * on stdin in order: configure, activity, open-editor.
+	 */
+	public openEditor(slotId: string, profile?: StudioProfile): {ok: boolean; error: string | null} {
+		if (profile != null) this.profile = profile;
+		if (this.child == null) {
+			if (!this.spawnEngine()) {
+				return {ok: false, error: this.lastError ?? ENGINE_NOT_FOUND_ERROR};
+			}
+			if (!this.desiredRunning) {
+				const grace = this.profile?.settings.powerGraceMs ?? 0;
+				this.scheduleShutdown(Math.max(grace, EDITOR_HOLD_MIN_MS));
+			}
+		}
+		this.send({type: 'open-editor', slotId});
+		return {ok: true, error: null};
+	}
+
+	public ping(): void {
+		this.send({type: 'ping'});
+	}
+
+	/** Immediate stop (app quit / explicit teardown). No restart, no blacklist. */
+	public shutdownNow(): void {
+		this.desiredRunning = false;
+		this.clearShutdownTimer();
+		this.clearRestartTimer();
+		this.stopChild();
+	}
+
+	private scheduleShutdown(delayMs: number): void {
+		this.clearShutdownTimer();
+		this.shutdownTimer = setTimeout(() => {
+			this.shutdownTimer = null;
+			if (!this.desiredRunning) this.stopChild();
+		}, delayMs);
+		this.shutdownTimer.unref?.();
+	}
+
+	private clearShutdownTimer(): void {
+		if (this.shutdownTimer != null) clearTimeout(this.shutdownTimer);
+		this.shutdownTimer = null;
+	}
+
+	private clearRestartTimer(): void {
+		if (this.restartTimer != null) clearTimeout(this.restartTimer);
+		this.restartTimer = null;
+	}
+
+	private send(command: Record<string, unknown>): void {
+		const child = this.child;
+		if (child == null || child.stdin.destroyed || !child.stdin.writable) return;
+		try {
+			child.stdin.write(`${JSON.stringify(command)}\n`);
+		} catch (error) {
+			logger.warn('Failed to write studio engine command', {
+				message: error instanceof Error ? error.message : String(error),
+			});
+		}
+	}
+
+	private sendConfigure(): void {
+		if (this.profile != null) {
+				// ownProcessId: engine excludes Fluxer's own process tree
+				// from process-loopback capture (echo prevention).
+				this.send({type: 'configure', profile: {...this.profile, ownProcessId: process.pid}});
+			}
+	}
+
+	private sendActivity(): void {
+		this.send({type: 'activity', ...this.activity});
+	}
+
+	private spawnEngine(): boolean {
+		if (this.child != null) return true;
+		const binaryPath = locateStudioEngineBinary();
+		this.binaryPath = binaryPath;
+		if (binaryPath == null) {
+			this.lastError = ENGINE_NOT_FOUND_ERROR;
+			logger.warn('Studio engine binary not found; studio audio unavailable');
+			return false;
+		}
+		let child: ChildProcessWithoutNullStreams;
+		try {
+			child = spawn(binaryPath, [], {stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true});
+		} catch (error) {
+			this.lastError = `studio-engine の起動に失敗しました: ${error instanceof Error ? error.message : String(error)}`;
+			logger.warn('Failed to spawn studio engine', {binaryPath, message: this.lastError});
+			return false;
+		}
+		this.child = child;
+		this.intentionalStop = false;
+		this.ready = false;
+		this.stderrBuffer = '';
+		this.pcmBuffer = Buffer.alloc(0);
+		this.lastSeqByBus.clear();
+		this.confirmedLoadedSlotIds.clear();
+		child.stdout.on('data', (chunk: Buffer) => this.handlePcmChunk(chunk));
+		child.stderr.on('data', (chunk: Buffer) => this.handleStderrChunk(chunk));
+		child.stdin.on('error', () => undefined); // EPIPE on engine death is expected
+		child.on('error', (error) => {
+			this.lastError = `studio-engine エラー: ${error.message}`;
+			logger.warn('Studio engine process error', {message: error.message});
+		});
+		child.on('exit', (code, signal) => this.handleExit(child, code, signal));
+		logger.info('Studio engine spawned', {binaryPath, pid: child.pid});
+		// stdin is an ordered pipe: configure/activity land before any
+		// later command even if the engine is still starting up.
+		this.sendConfigure();
+		this.sendActivity();
+		return true;
+	}
+
+	private stopChild(): void {
+		const child = this.child;
+		if (child == null) return;
+		this.intentionalStop = true;
+		this.send({type: 'shutdown'});
+		if (this.killTimer != null) clearTimeout(this.killTimer);
+		this.killTimer = setTimeout(() => {
+			this.killTimer = null;
+			if (this.child === child) {
+				try {
+					child.kill();
+				} catch {
+					// Already gone.
+				}
+			}
+		}, SHUTDOWN_KILL_AFTER_MS);
+		this.killTimer.unref?.();
+	}
+
+	private handleExit(child: ChildProcessWithoutNullStreams, code: number | null, signal: string | null): void {
+		if (this.child !== child) return;
+		this.child = null;
+		this.ready = false;
+		this.levels = null;
+		if (this.stableTimer != null) clearTimeout(this.stableTimer);
+		this.stableTimer = null;
+		if (this.killTimer != null) clearTimeout(this.killTimer);
+		this.killTimer = null;
+		if (this.intentionalStop || !this.desiredRunning) {
+			logger.info('Studio engine stopped', {code, signal});
+			return;
+		}
+		// Unexpected exit while wanted. Slots that were enabled but never
+		// confirmed loaded are the prime suspects (a crash during plugin
+		// load cannot name the slot), so blacklist them and restart
+		// without them. Confirmed-loaded slots are left alone.
+		const reason = `studio-engine が予期せず終了しました (code=${code ?? 'null'}, signal=${signal ?? 'null'})`;
+		this.lastError = reason;
+		logger.warn('Studio engine exited unexpectedly', {code, signal, restartCount: this.restartCount});
+		const profile = this.profile;
+		if (profile != null) {
+			const blacklist = new Set(profile.vst3Blacklist);
+			const unconfirmed = profile.voiceFx.vst3Slots
+				.filter(
+					(slot) =>
+						slot.enabled &&
+						!slot.bypassed &&
+						!blacklist.has(slot.classId ?? slot.path) &&
+						!blacklist.has(slot.path) &&
+						!this.confirmedLoadedSlotIds.has(slot.id),
+				)
+				.map((slot) => slot.id);
+			if (unconfirmed.length > 0) {
+				const updated = this.callbacks.onBlacklistSlots?.(unconfirmed, reason);
+				if (updated != null) this.profile = updated;
+			}
+		}
+		if (this.restartCount >= MAX_RESTARTS) {
+			this.lastError = `${reason} 再起動上限（${MAX_RESTARTS}回）に達したため停止しました。通話・共有を再開すると再試行します。`;
+			logger.warn('Studio engine restart budget exhausted');
+			return;
+		}
+		this.restartCount += 1;
+		const delay = Math.min(RESTART_BASE_DELAY_MS * 2 ** (this.restartCount - 1), RESTART_MAX_DELAY_MS);
+		this.clearRestartTimer();
+		this.restartTimer = setTimeout(() => {
+			this.restartTimer = null;
+			if (this.desiredRunning && this.child == null) this.spawnEngine();
+		}, delay);
+		this.restartTimer.unref?.();
+	}
+
+	private handleStderrChunk(chunk: Buffer): void {
+		this.stderrBuffer += chunk.toString('utf8');
+		let newline = this.stderrBuffer.indexOf('\n');
+		while (newline >= 0) {
+			const line = this.stderrBuffer.slice(0, newline).trim();
+			this.stderrBuffer = this.stderrBuffer.slice(newline + 1);
+			if (line.length > 0) this.handleEventLine(line);
+			newline = this.stderrBuffer.indexOf('\n');
+		}
+		// Guard against an engine spewing newline-free garbage.
+		if (this.stderrBuffer.length > 1024 * 1024) this.stderrBuffer = '';
+	}
+
+	private handleEventLine(line: string): void {
+		const event = parseEngineEvent(line);
+		if (event == null) {
+			logger.debug('Studio engine log', {line});
+			return;
+		}
+		switch (event.type) {
+			case 'ready': {
+				this.ready = true;
+				this.version = event.version;
+				this.platform = event.platform;
+				this.lastError = null;
+				if (this.stableTimer != null) clearTimeout(this.stableTimer);
+				this.stableTimer = setTimeout(() => {
+					this.stableTimer = null;
+					this.restartCount = 0;
+				}, STABLE_AFTER_MS);
+				this.stableTimer.unref?.();
+				logger.info('Studio engine ready', {version: event.version, platform: event.platform});
+				break;
+			}
+			case 'levels':
+				this.levels = {voiceDb: event.voiceDb, liveLeftDb: event.liveLeftDb, liveRightDb: event.liveRightDb};
+				break;
+			case 'silence-warning':
+				this.silenceWarning = event.silent
+					? {source: event.source, silent: true, message: event.message}
+					: null;
+				break;
+			case 'latency':
+				this.latency = {
+					totalSamples: event.totalSamples,
+					totalMs: event.totalMs,
+					slots: event.slots,
+				};
+				for (const slot of event.slots) {
+					if (!slot.failed) this.confirmedLoadedSlotIds.add(slot.slotId);
+				}
+				break;
+			case 'plugin-crashed':
+			case 'load-failed': {
+				const reason =
+					event.type === 'plugin-crashed'
+						? `プラグインがクラッシュしました: ${event.reason}`
+						: `プラグインの読み込みに失敗しました: ${event.reason}`;
+				this.lastError = reason;
+				logger.warn('Studio engine plugin failure', {slotId: event.slotId, reason: event.reason});
+				if (event.slotId.length > 0) {
+					const updated = this.callbacks.onBlacklistSlots?.([event.slotId], reason);
+					if (updated != null) {
+						this.profile = updated;
+						// Reconfigure so the slot is bypassed from now on.
+						this.sendConfigure();
+					}
+				}
+				break;
+			}
+			case 'error':
+				this.lastError = event.message;
+				logger.warn('Studio engine error event', {message: event.message});
+				break;
+			case 'pong':
+				break;
+		}
+		try {
+			this.callbacks.onEvent?.(event);
+		} catch (error) {
+			logger.warn('Studio engine event callback failed', {
+				message: error instanceof Error ? error.message : String(error),
+			});
+		}
+	}
+
+	/** Incremental FXP1 frame parser; tolerates arbitrary chunk splits. */
+	private handlePcmChunk(chunk: Buffer): void {
+		this.pcmBuffer = this.pcmBuffer.length === 0 ? chunk : Buffer.concat([this.pcmBuffer, chunk]);
+		for (;;) {
+			const magicAt = this.pcmBuffer.indexOf(PCM_MAGIC);
+			if (magicAt < 0) {
+				// Keep a possible partial magic at the tail.
+				this.pcmBuffer = this.pcmBuffer.subarray(Math.max(0, this.pcmBuffer.length - (PCM_MAGIC.length - 1)));
+				return;
+			}
+			if (magicAt > 0) this.pcmBuffer = this.pcmBuffer.subarray(magicAt);
+			if (this.pcmBuffer.length < PCM_HEADER_BYTES) return;
+			const bus = this.pcmBuffer[4]!;
+			const channels = this.pcmBuffer[5]!;
+			const frames = this.pcmBuffer.readUInt16LE(6);
+			const seq = this.pcmBuffer.readUInt32LE(8);
+			if (channels === 0 || channels > MAX_PCM_CHANNELS || frames > MAX_PCM_FRAMES_PER_PACKET) {
+				// Corrupt header: skip one byte and resync on the next magic.
+				this.pcmBuffer = this.pcmBuffer.subarray(1);
+				continue;
+			}
+			const sampleBytes = frames * channels * 4;
+			if (this.pcmBuffer.length < PCM_HEADER_BYTES + sampleBytes) return;
+			const samples = new Float32Array(frames * channels);
+			for (let i = 0; i < samples.length; i++) {
+				samples[i] = this.pcmBuffer.readFloatLE(PCM_HEADER_BYTES + i * 4);
+			}
+			this.pcmBuffer = this.pcmBuffer.subarray(PCM_HEADER_BYTES + sampleBytes);
+			const lastSeq = this.lastSeqByBus.get(bus);
+			if (lastSeq != null && seq > lastSeq + 1) this.droppedPcmFrames += seq - lastSeq - 1;
+			this.lastSeqByBus.set(bus, seq);
+			try {
+				if (bus === PCM_BUS_LIVE) this.callbacks.onLivePcm?.(samples);
+				else if (bus === PCM_BUS_VOICE) this.callbacks.onVoicePcm?.(samples);
+			} catch (error) {
+				logger.warn('Studio engine PCM callback failed', {
+					message: error instanceof Error ? error.message : String(error),
+				});
+			}
+		}
+	}
+}
