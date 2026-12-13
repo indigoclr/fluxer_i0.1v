@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+import {existsSync} from 'node:fs';
 import {join} from 'node:path';
-import {BrowserWindow} from 'electron';
+import {app, BrowserWindow, dialog} from 'electron';
 import {DISCORD_SETUP_GUIDE_JA} from '@electron/studio/DiscordSetup';
 import {PRO_TOOLS_SETUP_GUIDE_JA} from '@electron/studio/WindowsAudio';
 
@@ -387,25 +388,48 @@ init();
 </script></body></html>`;
 }
 
+function studioPreloadPath(): string {
+	const candidates = [
+		join(__dirname, '..', 'preload', 'studio.cjs'),
+		join(__dirname, '..', '..', 'preload', 'studio.cjs'),
+		join(app.getAppPath(), 'dist', 'preload', 'studio.cjs'),
+		join(process.resourcesPath, 'app.asar', 'dist', 'preload', 'studio.cjs'),
+	];
+	return candidates.find((candidate) => existsSync(candidate)) ?? candidates[0]!;
+}
+
 export function openStudioWindow(): void {
+	if (!app.isReady()) {
+		void app.whenReady().then(() => openStudioWindow());
+		return;
+	}
 	if (studioWindow != null && !studioWindow.isDestroyed()) {
+		studioWindow.show();
 		studioWindow.focus();
 		return;
 	}
-	studioWindow = new BrowserWindow({
-		width: 760,
-		height: 900,
-		title: 'Fluxer Studio 設定',
-		webPreferences: {
-			preload: join(__dirname, '..', 'preload', 'studio.cjs'),
-			contextIsolation: true,
-			nodeIntegration: false,
-			sandbox: true,
-		},
-	});
-	studioWindow.setMenuBarVisibility(false);
-	void studioWindow.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(studioHtml())}`);
-	studioWindow.on('closed', () => {
-		studioWindow = null;
-	});
+	try {
+		studioWindow = new BrowserWindow({
+			width: 860,
+			height: 960,
+			show: true,
+			title: 'Fluxer Studio 設定',
+			webPreferences: {
+				preload: studioPreloadPath(),
+				contextIsolation: true,
+				nodeIntegration: false,
+				sandbox: true,
+			},
+		});
+		studioWindow.setMenuBarVisibility(false);
+		void studioWindow.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(studioHtml())}`);
+		studioWindow.on('closed', () => {
+			studioWindow = null;
+		});
+	} catch (error) {
+		dialog.showErrorBox(
+			'Fluxer Studio 設定を開けませんでした',
+			error instanceof Error ? error.message : String(error),
+		);
+	}
 }
