@@ -16,10 +16,10 @@ Any one of these enables portable mode:
 
 ## Where data lives
 
-By default: `data/<channel>/` next to the executable, where `<channel>` is
-`fluxer`, `fluxercanary` or `fluxerdevelopment`. With
+By default: `data/fluxer/` next to the executable (stable-only build;
+the directory name is unchanged from the stable channel). With
 `--fluxer-portable-data=<path>` / `FLUXER_PORTABLE_DATA_DIR=<path>`, the
-channel directory is created under `<path>` instead. Use this when the app
+`fluxer` directory is created under `<path>` instead. Use this when the app
 folder itself is not writable but you still want portable data, for example
 from a shortcut:
 
@@ -27,7 +27,7 @@ from a shortcut:
 Fluxer.exe --fluxer-portable-data=D:\FluxerData
 ```
 
-Inside the channel directory:
+Inside the data directory:
 
 ```text
 session/       Chromium session data
