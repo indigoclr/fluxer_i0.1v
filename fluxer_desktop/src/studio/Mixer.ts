@@ -269,10 +269,10 @@ export function validateRouting(profile: StudioProfile): Array<RoutingProblem> {
 		seen.add(key);
 	}
 
-	// Reachability from each node, following enabled routes only.
+	// Reachability from each node, following enabled, unmuted routes.
 	const edges = new Map<string, Array<string>>();
 	for (const route of profile.routes) {
-		if (!route.enabled) continue;
+		if (!route.enabled || route.muted) continue;
 		const list = edges.get(route.fromId) ?? [];
 		list.push(route.toId);
 		edges.set(route.fromId, list);
@@ -326,7 +326,7 @@ export function validateRouting(profile: StudioProfile): Array<RoutingProblem> {
 	return problems;
 }
 
-/** Enabled routes that feed one destination, directly or through buses. */
+/** Enabled, unmuted routes that feed one destination directly. */
 export function routesInto(profile: StudioProfile, destination: StudioDestinationId): Array<Route> {
-	return profile.routes.filter((route) => route.enabled && route.toId === destination);
+	return profile.routes.filter((route) => route.enabled && !route.muted && route.toId === destination);
 }
