@@ -50,7 +50,14 @@ export interface StudioEngineBuiltinGr {
 	readonly upwardGainDb?: number;
 }
 
+export interface StudioEngineSourceLevel {
+	readonly sourceId: string;
+	readonly leftDb: number;
+	readonly rightDb: number;
+	readonly state: 'signal' | 'silent' | 'unrouted' | 'no-input';
+}
 export interface StudioEngineLevels {
+	readonly sources?: ReadonlyArray<StudioEngineSourceLevel>;
 	readonly voiceDb: number;
 	readonly liveLeftDb: number;
 	readonly liveRightDb: number;
@@ -99,6 +106,8 @@ export interface StudioEngineStatus {
 	readonly restartCount: number;
 	/** PCM frames dropped because a sequence gap was observed. */
 	readonly droppedPcmFrames: number;
+	readonly activity: ActivityState;
+	readonly monitorMode: boolean;
 }
 
 export interface StudioEngineCallbacks {
@@ -203,6 +212,10 @@ function parseEngineEvent(line: string): StudioEngineEvent | null {
 				voiceDb: num(raw.voiceDb),
 				liveLeftDb: num(raw.liveLeftDb),
 				liveRightDb: num(raw.liveRightDb),
+				...(Array.isArray(raw.sources) ? {sources: raw.sources.filter(isRecord).map((e) => ({
+					sourceId: str(e.sourceId), leftDb: num(e.leftDb), rightDb: num(e.rightDb),
+					state: (['signal','silent','unrouted','no-input'].includes(str(e.state)) ? str(e.state) : 'silent') as StudioEngineSourceLevel['state'],
+				}))} : {}),
 				...(Array.isArray(raw.builtinGr)
 					? {
 							builtinGr: raw.builtinGr.filter(isRecord).map((entry) => ({
@@ -299,6 +312,8 @@ export class StudioEngine {
 			lastError: binaryPath == null ? (this.lastError ?? ENGINE_NOT_FOUND_ERROR) : this.lastError,
 			restartCount: this.restartCount,
 			droppedPcmFrames: this.droppedPcmFrames,
+			activity: this.activity,
+			monitorMode: this.activity.studioUiVisible && !this.activity.inCall && !this.activity.liveSharing && !this.activity.discordSending,
 		};
 	}
 
@@ -310,7 +325,7 @@ export class StudioEngine {
 	public setActivity(activity: ActivityState, profile: StudioProfile): void {
 		this.activity = activity;
 		this.profile = profile;
-		const active = activity.inCall || activity.liveSharing || activity.discordSending;
+		const active = activity.inCall || activity.liveSharing || activity.discordSending || activity.studioUiVisible; // monitor mode
 		if (active) {
 			this.desiredRunning = true;
 			this.clearShutdownTimer();
@@ -582,6 +597,7 @@ export class StudioEngine {
 					voiceDb: event.voiceDb,
 					liveLeftDb: event.liveLeftDb,
 					liveRightDb: event.liveRightDb,
+					...(event.sources != null ? {sources: event.sources} : {}),
 					...(event.builtinGr != null ? {builtinGr: event.builtinGr} : {}),
 				};
 				break;
