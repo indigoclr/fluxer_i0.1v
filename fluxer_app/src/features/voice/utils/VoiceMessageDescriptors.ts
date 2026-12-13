@@ -214,10 +214,6 @@ export const VOICE_DIRECT_INPUT_PROFILE_DESCRIPTOR = msg({
 	message: 'Direct input',
 	comment: 'Voice input processing profile with raw microphone audio.',
 });
-export const VOICE_ECHO_CANCELLATION_DESCRIPTOR = msg({
-	message: 'Echo cancellation',
-	comment: 'Voice setting label for preventing speaker audio from feeding into the microphone.',
-});
 export const VOICE_AUTOMATIC_GAIN_CONTROL_DESCRIPTOR = msg({
 	message: 'Automatic gain control',
 	comment: 'Voice setting label for automatically evening out microphone volume.',
