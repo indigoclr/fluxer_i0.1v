@@ -19,7 +19,8 @@ export const SCREEN_SHARE_AUDIO_CAPTURE_CONSTRAINTS = {
 function normaliseAudioBitrateBps(value: number | null | undefined): number | undefined {
 	if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) return undefined;
 	const rounded = Math.round(value);
-	const bitsPerSecond = rounded >= 8 && rounded <= 512 ? rounded * 1000 : rounded;
+	// Below the 8 kbps floor a value can only be kbps; clamp, don't cliff.
+	const bitsPerSecond = rounded < VOICE_CHANNEL_MIN_AUDIO_BITRATE_BPS ? rounded * 1000 : rounded;
 	return Math.min(Math.max(bitsPerSecond, VOICE_CHANNEL_MIN_AUDIO_BITRATE_BPS), OPUS_MAX_AUDIO_BITRATE_BPS);
 }
 
@@ -93,7 +94,10 @@ export interface StudioMixPublishSettings {
 const STUDIO_MIX_DEFAULT_MUSIC_BITRATE_BPS = 320000;
 
 export function buildStudioMixPublishOptions(settings: StudioMixPublishSettings = {}): TrackPublishOptions {
-	const requested = normaliseAudioBitrateBps(settings.audioBitrateKbps);
+	const requested =
+		typeof settings.audioBitrateKbps === 'number' && Number.isFinite(settings.audioBitrateKbps)
+			? Math.min(Math.max(Math.round(settings.audioBitrateKbps), 8), 510) * 1000
+			: undefined;
 	const maxBitrate =
 		settings.musicPreset === false
 			? Math.min(requested ?? SCREEN_SHARE_AUDIO_BITRATE_BPS, SCREEN_SHARE_AUDIO_BITRATE_BPS)
