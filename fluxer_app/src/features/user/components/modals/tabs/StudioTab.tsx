@@ -267,6 +267,11 @@ interface EngineStatus {
 		builtinGr?: Array<{slotId: string; grDb: number; clip: boolean; upwardGainDb?: number; gateOpen?: boolean}>;
 	} | null;
 	silenceWarning?: {silent: boolean; message?: string} | null;
+	desiredRunning?: boolean;
+	stopReason?: string | null;
+	activeSources?: Array<string>;
+	activity?: {inCall: boolean; liveSharing: boolean; discordSending: boolean; studioUiVisible: boolean};
+	monitorMode?: boolean;
 	latency?: {
 		totalMs: number;
 		totalSamples: number;
@@ -1198,8 +1203,8 @@ export default function StudioTab(): React.ReactElement {
 	// outside a call so input/routing changes show on meters (no publish).
 	useEffect(() => {
 		if (!api) return;
-		void api.updateActivity({studioUiVisible: true}).catch(() => undefined);
-		return () => { void api.updateActivity({studioUiVisible: false}).catch(() => undefined); };
+		void api.updateActivity({studioUiVisible: true, source: 'settings'}).catch(() => undefined);
+		return () => { void api.updateActivity({studioUiVisible: false, source: 'settings'}).catch(() => undefined); };
 	}, [api]);
 
 	// Peak-hold for engine level meters.
@@ -1533,14 +1538,18 @@ export default function StudioTab(): React.ReactElement {
 			: !engine.binaryPath
 				? `音声エンジン: ${engine.lastError || 'バイナリが見つかりません'}`
 				: engine.running
-					? `音声エンジン: ${engine.ready ? '動作中' : '起動中…'}${engine.version ? ` v${engine.version}` : ''}${
+					? `音声エンジン: ${engine.ready ? '動作中' : '起動中…'}${engine.activity?.inCall ? '（通話接続中）' : engine.monitorMode ? '（モニター）' : ''}${engine.version ? ` v${engine.version}` : ''}${
 							engine.platform ? ` (${engine.platform})` : ''
 						}${engine.restartCount ? ` / 再起動 ${engine.restartCount} 回` : ''}${
 							engine.levels
 								? ` / レベル 声 ${engine.levels.voiceDb.toFixed(1)}dB Live L ${engine.levels.liveLeftDb.toFixed(1)}dB R ${engine.levels.liveRightDb.toFixed(1)}dB`
 								: ''
 						}`
-					: '音声エンジン: 停止中（通話・共有・Discord送信で自動起動、通話外はCPU/メモリを占有しません）';
+					: `音声エンジン: 停止中（${engine.stopReason ?? '通話・共有・Discord送信で自動起動、通話外はCPU/メモリを占有しません'}）${
+							engine.activeSources != null && engine.activeSources.length > 0
+								? ` / 起動要因: ${engine.activeSources.join(', ')}`
+								: ''
+						}`;
 	const engineIsError = engineError || (engine != null && !engine.binaryPath) || (engine?.lastError != null && !engine.ready);
 	const latencyText = engine?.latency
 		? `直接入力（声）専用インサート合計レイテンシ: ${engine.latency.totalMs.toFixed(2)}ms（${engine.latency.totalSamples} samples、内蔵ゲート／EQ／コンプレッサー／リミッターは0ms）${
@@ -1766,7 +1775,7 @@ export default function StudioTab(): React.ReactElement {
 	const applyActivity = async (next: typeof activity): Promise<void> => {
 		setActivity(next);
 		try {
-			const plan = await api.updateActivity({...next, studioUiVisible: true});
+			const plan = await api.updateActivity({...next, studioUiVisible: true, source: 'test'});
 			setPowerText(powerPlanText(plan));
 		} catch (error) {
 			setPowerText(`電源プラン取得失敗: ${String(error)}`);
