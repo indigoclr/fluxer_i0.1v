@@ -3,6 +3,7 @@ on:
   workflow_dispatch:
 permissions:
   contents: write
+  workflows: write
 jobs:
   bootstrap:
     runs-on: ubuntu-latest
@@ -18,7 +19,7 @@ jobs:
           git config user.name "Muse"
           git config user.email "muse@localhost"
           git am ../patch-repo/fluxer-studio-portable.patch
-          git log --oneline -10
+          git log --oneline -12
       - name: Push full tree back to this repository
         run: |
           cd source
