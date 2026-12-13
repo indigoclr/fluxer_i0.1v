@@ -46,7 +46,7 @@ declare global {
 		readonly DEV: boolean;
 		readonly PROD: boolean;
 		readonly BUILD_VERSION?: string;
-		readonly BUILD_CHANNEL?: 'stable' | 'canary' | 'development';
+		readonly BUILD_CHANNEL?: 'stable';
 	}
 	interface ImportMetaHot {
 		readonly data: Record<string, unknown>;
