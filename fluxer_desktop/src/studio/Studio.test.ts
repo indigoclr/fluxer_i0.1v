@@ -22,8 +22,12 @@ import {classifyLeftOnlyResult, stereoTestSignal} from '@electron/studio/StereoC
 import {defaultStudioProfile, type StudioProfile} from '@electron/studio/Types';
 import {GateProcessor} from '@electron/studio/VoiceFx';
 import {
+	expandScannedPluginClasses,
+	isWaveShellModule,
 	resolvePluginSlots,
 	scanVst3Folders,
+	standardVst3Folders,
+	Vst3Blacklist,
 	Vst3ChainController,
 	type Vst3HelperTransport,
 } from '@electron/studio/Vst3Host';
@@ -200,6 +204,41 @@ describe('vst3 host', () => {
 		} finally {
 			fs.rmSync(root, {recursive: true, force: true});
 		}
+	});
+
+	it('expands a WaveShell into individual Waves plugins', () => {
+		const shellPath = 'C:/Program Files/Common Files/VST3/WaveShell1-VST3 15.0_x64.vst3';
+		expect(isWaveShellModule(shellPath)).toBe(true);
+		expect(standardVst3Folders('win32').some((folder) => folder.includes('Waves'))).toBe(true);
+		const expanded = expandScannedPluginClasses(
+			{name: 'WaveShell1-VST3 15.0_x64', path: shellPath, classId: null},
+			[
+				{classId: 'AAA', name: 'CLA-2A Stereo', category: 'Audio Module Class'},
+				{classId: 'BBB', name: 'CLA-2A Mono', category: 'Audio Module Class'},
+				{classId: 'CCC', name: 'Controller', category: 'Component Controller Class'},
+				{classId: 'AAA', name: 'CLA-2A Stereo', category: 'Audio Module Class'},
+			],
+		);
+		expect(expanded.map((plugin) => plugin.name)).toEqual(['CLA-2A Mono', 'CLA-2A Stereo']);
+		expect(expanded.every((plugin) => plugin.isWaveShell && plugin.path === shellPath)).toBe(true);
+		// Blacklisting one Waves plugin must not blacklist the whole shell.
+		const slot = (classId: string) => ({
+			id: classId,
+			classId,
+			name: classId,
+			path: shellPath,
+			enabled: true,
+			bypassed: false,
+			stateBase64: null,
+		});
+		const blacklist = new Vst3Blacklist();
+		blacklist.add(slot('AAA'));
+		expect(blacklist.has(slot('AAA'))).toBe(true);
+		expect(blacklist.has(slot('BBB'))).toBe(false);
+		expect(new Vst3Blacklist([shellPath]).has(slot('BBB'))).toBe(false);
+		// A classId-pinned slot never resolves to a different shell class.
+		const resolved = resolvePluginSlots([slot('ZZZ')], expanded);
+		expect(resolved[0].enabled).toBe(false);
 	});
 
 	it('falls back to dry bypass when a plugin fails to load', () => {
