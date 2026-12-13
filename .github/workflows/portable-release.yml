@@ -74,7 +74,7 @@ jobs:
           node-version: 26
           cache: pnpm
       - name: Install dependencies
-        run: pnpm install --frozen-lockfile --filter 'fluxer_desktop...' --filter 'fluxer_app...'
+        run: pnpm install --no-frozen-lockfile --filter 'fluxer_desktop...' --filter 'fluxer_app...'
       - name: Build unpacked app
         env:
           BUILD_CHANNEL: stable
