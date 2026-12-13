@@ -36,6 +36,9 @@ export const DISCORD_PERMISSIONS = {
 	ModerateMembers: 1n << 40n,
 	CreatePublicThreads: 1n << 35n,
 	ManageEvents: 1n << 33n,
+	// Split from ManageMessages; required to pin/unpin since 2026-02-23
+	// (Discord change log 2025-11-24). ManageMessages alone no longer pins.
+	PinMessages: 1n << 51n,
 } as const;
 
 export type DiscordPermissionName = keyof typeof DISCORD_PERMISSIONS;
@@ -63,6 +66,7 @@ export const DISCORD_PERMISSION_LABELS_JA: Record<DiscordPermissionName, string>
 	ModerateMembers: 'メンバーをタイムアウト',
 	CreatePublicThreads: '公開スレッドの作成',
 	ManageEvents: 'イベントの管理',
+	PinMessages: 'メッセージのピン留め',
 };
 
 /**
@@ -81,6 +85,7 @@ export const DISCORD_INVITE_PRESETS = {
 		'Connect',
 		'Speak',
 		'ManageMessages',
+		'PinMessages',
 		'CreatePublicThreads',
 		'KickMembers',
 		'BanMembers',
@@ -98,6 +103,7 @@ export const DISCORD_INVITE_PRESETS = {
 		'Connect',
 		'Speak',
 		'ManageMessages',
+		'PinMessages',
 		'CreatePublicThreads',
 		'KickMembers',
 		'BanMembers',
@@ -146,8 +152,8 @@ export const DISCORD_CAPABILITY_MATRIX: ReadonlyArray<DiscordCapability> = [
 	{id: 'message-delete', labelJa: 'メッセージ削除', klass: 'bot', permission: 'ManageMessages',
 		noteJa: '自分のメッセージは権限なしで削除可。他人のものはメッセージ管理権限が必要。',
 		remedyJa: 'モデレーション招待プリセットで招待し直すか、ロールに権限を足す。'},
-	{id: 'message-pin', labelJa: 'ピン留め／解除', klass: 'bot', permission: 'ManageMessages',
-		noteJa: 'ピン留めはメッセージ管理権限が必要。', remedyJa: '同上。'},
+	{id: 'message-pin', labelJa: 'ピン留め／解除', klass: 'bot', permission: 'PinMessages',
+		noteJa: '2026-02-23以降、ピン留めは専用のピン留め権限（PIN_MESSAGES）が必要で、メッセージ管理権限だけでは不可。', remedyJa: 'モデレーション招待プリセットで招待し直すか、ロールにピン留め権限を足す。'},
 	{id: 'thread-create', labelJa: 'スレッド作成', klass: 'bot', permission: 'CreatePublicThreads',
 		noteJa: 'メッセージから、またはチャンネルに作成。', remedyJa: '同上。'},
 	{id: 'kick', labelJa: 'キック', klass: 'bot', permission: 'KickMembers',
