@@ -44,6 +44,10 @@ import {
 import {VoiceEngineV2AppReconnectPolicy} from '@app/features/voice/engine/v2/VoiceEngineV2AppReconnectPolicy';
 import VoiceRegionTeleport from '@app/features/voice/state/VoiceRegionTeleport';
 import {
+	notifyStudioRoomConnected,
+	notifyStudioRoomDisconnected,
+} from '@app/features/voice/studio/StudioBridgeLifecycle';
+import {
 	findVideoPublishCodecPolicyViolation,
 	getRoomVideoPublishDefaults,
 } from '@app/features/voice/utils/CodecCapabilityDetector';
@@ -903,12 +907,17 @@ class VoiceEngineV2AppConnectionHostAdapter extends Store {
 		this.reconnect.setLastConnectedChannel(guildId, channelId);
 		this.throttle.setInFlightConnect(false);
 		this.reconnect.resetOnConnection();
+		// Studio PCM bridge: starts only if studio activity is enabled.
+		if (this.connectionState.room != null) {
+			notifyStudioRoomConnected(this.connectionState.room.localParticipant);
+		}
 		assert.ok(this.connectionState.connected, 'markConnected post-condition: connection state reflects connected');
 		logger.debug('Connection established');
 	}
 
 	markDisconnected(reason: 'user' | 'error' | 'server' = 'user'): void {
 		assertDisconnectReason(reason, 'markDisconnected.reason');
+		notifyStudioRoomDisconnected();
 		this.update(() => {
 			this.transitionConnection({type: 'connection.disconnected', reason});
 		});
@@ -960,6 +969,7 @@ class VoiceEngineV2AppConnectionHostAdapter extends Store {
 	}
 
 	disconnectForChannelMove(): void {
+		notifyStudioRoomDisconnected();
 		assert.ok(this.connectionSnapshot !== null, 'disconnectForChannelMove pre-condition: connection snapshot present');
 		const {room} = this.connectionState;
 		this.clearVoiceServerTimeout();
