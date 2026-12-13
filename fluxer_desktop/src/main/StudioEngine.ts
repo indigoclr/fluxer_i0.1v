@@ -6,6 +6,7 @@ import {dirname, join} from 'node:path';
 import {createChildLogger} from '@electron/common/Logger';
 import {IDLE_ACTIVITY, type ActivityState} from '@electron/studio/Activity';
 import type {StudioProfile} from '@electron/studio/Types';
+import {vst3BlacklistKey} from '@electron/studio/Vst3Host';
 import {app} from 'electron';
 
 const logger = createChildLogger('StudioEngine');
@@ -478,8 +479,9 @@ export class StudioEngine {
 					(slot) =>
 						slot.enabled &&
 						!slot.bypassed &&
-						!blacklist.has(slot.classId ?? slot.path) &&
-						!blacklist.has(slot.path) &&
+						!blacklist.has(vst3BlacklistKey(slot)) &&
+						!(slot.classId != null && blacklist.has(slot.classId)) &&
+						!(slot.classId == null && blacklist.has(slot.path)) &&
 						!this.confirmedLoadedSlotIds.has(slot.id),
 				)
 				.map((slot) => slot.id);
