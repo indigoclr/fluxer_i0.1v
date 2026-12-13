@@ -103,6 +103,7 @@ import {type NativeModulePreflightResult, runNativeModulePreflight} from '@elect
 import {isPrivilegedRendererDocumentSender} from '@electron/main/PrivilegedRendererDocuments';
 import {settleShutdownCleanups} from '@electron/main/ShutdownCleanup';
 import {cleanupLinuxChromiumSpellcheckDictionaries} from '@electron/main/Spellcheck';
+import {registerStudioIpcHandlers} from '@electron/main/StudioIpc';
 import {registerUpdater} from '@electron/main/Updater';
 import {
 	clearSavedWindowBounds,
@@ -792,6 +793,11 @@ export async function startMainApp(
 			runStartupPhase('deep-links', initializeDeepLinks);
 		} catch (error) {
 			log.error('[Init] Failed to initialize deep links:', error);
+		}
+		try {
+			runStartupPhase('studio-ipc', registerStudioIpcHandlers);
+		} catch (error) {
+			log.error('[Init] Failed to register studio IPC handlers:', error);
 		}
 		runStartupPhase('native-addons', resolveDesktopCapabilityManifest);
 	} finally {
