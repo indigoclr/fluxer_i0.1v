@@ -7,6 +7,7 @@ import {appearanceSections} from '@app/features/user/components/settings_utils/s
 import {chatSettingsSections} from '@app/features/user/components/settings_utils/section_registry/ChatSettingsSections';
 import {generalSettingsSections} from '@app/features/user/components/settings_utils/section_registry/GeneralSettingsSections';
 import {notificationsSections} from '@app/features/user/components/settings_utils/section_registry/NotificationsSections';
+import {studioSections} from '@app/features/user/components/settings_utils/section_registry/StudioSections';
 import {privacySafetySections} from '@app/features/user/components/settings_utils/section_registry/PrivacySafetySections';
 import type {
 	SearchableSettingItem,
@@ -34,6 +35,7 @@ const SECTION_REGISTRY = [
 	...privacySafetySections,
 	...accountSecuritySections,
 	...notificationsSections,
+	...studioSections,
 ] as const satisfies ReadonlyArray<SectionDefinition>;
 
 export type SettingsSectionId = (typeof SECTION_REGISTRY)[number]['id'];
