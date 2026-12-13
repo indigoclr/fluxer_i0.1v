@@ -33,7 +33,9 @@ export function readVoiceInputDiagnostics() {
 		// Readback of the actual capture setting; AEC is never requested.
 		echoCancellation: capture?.echoCancellation === undefined ? false : Boolean(capture.echoCancellation),
 		browserNoiseSuppression: capture?.noiseSuppression ?? false,
-		autoGainControl: capture?.autoGainControl ?? profile.autoGainControl,
+		// Automatic gain control is removed and never requested; the field
+		// stays for the stats diagnostics shape, always false.
+		autoGainControl: false,
 		noiseSuppressionBackend: readEffectiveNoiseSuppressionBackend(),
 		requestedNoiseSuppressionBackend: readRequestedNoiseSuppressionBackend(),
 		processingMode: profile.mode,
