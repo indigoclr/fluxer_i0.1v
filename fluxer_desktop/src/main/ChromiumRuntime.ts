@@ -4,7 +4,6 @@ import {isObjectLike as isRecord} from '@fluxer/record_utils/src/RecordGuards';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import type {BuildChannel} from '@electron/common/BuildChannel';
 import {app} from 'electron';
 import log from 'electron-log';
 
@@ -73,11 +72,7 @@ const CHROMIUM_FEATURE_SWITCHES = new Set([
 	'enable-features',
 ]);
 
-const LINUX_FLAGS_CONFIG_FILE_NAMES: Record<BuildChannel, Array<string>> = {
-	stable: ['fluxer_desktop-flags.conf', 'fluxer-flags.conf'],
-	canary: ['fluxer_desktop_canary-flags.conf', 'fluxer-canary-flags.conf'],
-	development: ['fluxer_desktop_development-flags.conf', 'fluxer-development-flags.conf'],
-};
+const LINUX_FLAGS_CONFIG_FILE_NAMES: ReadonlyArray<string> = ['fluxer_desktop-flags.conf', 'fluxer-flags.conf'];
 
 export const MIDDLE_CLICK_AUTOSCROLL_BLINK_FEATURE = 'MiddleClickAutoscroll';
 
@@ -247,14 +242,14 @@ export function appendDisabledChromiumFeatures(features: Iterable<string>): void
 	appendChromiumFeatureSwitch('disable-features', features);
 }
 
-export function appendLinuxChromiumFlagsConfig(channel: BuildChannel): void {
+export function appendLinuxChromiumFlagsConfig(): void {
 	if (process.platform !== 'linux') return;
 	const configHome = getLinuxConfigHome();
 	if (!configHome) {
 		log.warn('[ChromiumRuntime] Cannot resolve Linux Chromium flags config directory');
 		return;
 	}
-	for (const fileName of LINUX_FLAGS_CONFIG_FILE_NAMES[channel]) {
+	for (const fileName of LINUX_FLAGS_CONFIG_FILE_NAMES) {
 		const filePath = path.join(configHome, fileName);
 		if (!fs.existsSync(filePath)) continue;
 		try {
