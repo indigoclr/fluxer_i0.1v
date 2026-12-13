@@ -60,23 +60,19 @@ for (const [oldName, newName] of Object.entries(RENAMED_BUILD_ENV)) {
 		throw new Error(`The desktop build no longer reads ${oldName}. Set ${newName} instead.`);
 	}
 }
-const BUILD_CHANNELS = Object.freeze(['stable', 'canary', 'development']);
-const BUILD_CHANNEL_DEFINE = '__FLUXER_BUILD_CHANNEL__';
-function resolveBuildChannel() {
-	const channel = process.env.BUILD_CHANNEL || 'stable';
-	if (!BUILD_CHANNELS.includes(channel)) {
-		throw new Error(`BUILD_CHANNEL must be one of ${BUILD_CHANNELS.join(', ')}, got ${JSON.stringify(channel)}.`);
-	}
-	return channel;
+// Stable-only portable build (2026-12-14): canary/development channels removed.
+const buildChannel = 'stable';
+if (process.env.BUILD_CHANNEL && process.env.BUILD_CHANNEL !== buildChannel) {
+	throw new Error(
+		`BUILD_CHANNEL must be stable in this build, got ${JSON.stringify(process.env.BUILD_CHANNEL)}.`,
+	);
 }
-const buildChannel = resolveBuildChannel();
 let embeddedBuildVersion = process.env.BUILD_VERSION || '';
 const modulesEnabled = process.env.FLUXER_MODULES === '1' || process.env.FLUXER_MODULES === 'true';
 const offlineBuild = process.env.FLUXER_OFFLINE === '1' || process.env.FLUXER_OFFLINE === 'true';
 const packageLaunchCommand = process.env.FLUXER_LAUNCH_COMMAND || '';
 function buildInfoDefines() {
 	return {
-		[BUILD_CHANNEL_DEFINE]: JSON.stringify(buildChannel),
 		'process.env.BUILD_VERSION': JSON.stringify(embeddedBuildVersion),
 		'process.env.FLUXER_MODULES': JSON.stringify(modulesEnabled ? '1' : ''),
 		'process.env.FLUXER_OFFLINE': JSON.stringify(offlineBuild ? '1' : ''),
@@ -86,7 +82,6 @@ function buildInfoDefines() {
 const electronExternals = [
 	'electron',
 	'electron-log',
-	'velopack',
 	'@fluxer/app-store',
 	'@fluxer/gateway-socket',
 	'@fluxer/hardware-encoder',
@@ -909,8 +904,7 @@ export function accountEngineBuildOptions({outfile, minify = isProduction, sourc
 		],
 		define: {
 			'process.env.NODE_ENV': JSON.stringify(isProduction ? 'production' : 'development'),
-			[BUILD_CHANNEL_DEFINE]: JSON.stringify(buildChannel),
-		},
+			},
 	};
 }
 
@@ -996,24 +990,10 @@ async function build() {
 		prunePackedRendererModules();
 	}
 	await Promise.all([buildMain(), buildPreload(), buildAccountEngine(), buildFavoritesCopier()]);
-	assertBuildChannelDefined();
 	copySplashAssets();
 	writeBuildInfo();
 	fs.rmSync(BUILD_IN_PROGRESS_FILE, {force: true});
 	console.log('Build complete!');
-}
-
-function assertBuildChannelDefined() {
-	for (const bundleDir of ['main', 'preload', 'engine']) {
-		for (const entry of fs.readdirSync(path.join(DIST_DIR, bundleDir), {recursive: true})) {
-			if (!/\.c?js$/u.test(entry)) continue;
-			if (fs.readFileSync(path.join(DIST_DIR, bundleDir, entry), 'utf8').includes(BUILD_CHANNEL_DEFINE)) {
-				throw new Error(
-					`dist/${bundleDir}/${entry} still references ${BUILD_CHANNEL_DEFINE}, so its esbuild options miss the channel define.`,
-				);
-			}
-		}
-	}
 }
 
 function writeBuildInfo() {
