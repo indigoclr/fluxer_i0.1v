@@ -2,7 +2,17 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import {defaultStudioProfile, STUDIO_PROFILE_VERSION, type StudioProfile} from '@electron/studio/Types';
+import {
+	BUILTIN_PLUGIN_DEFS,
+	createBuiltinSlot,
+	defaultStudioProfile,
+	isBuiltinPluginKind,
+	isBuiltinSlot,
+	normalizeBuiltinParams,
+	STUDIO_PROFILE_VERSION,
+	type StudioProfile,
+	type Vst3PluginSlot,
+} from '@electron/studio/Types';
 import {fromPortableRelative, toPortableRelative} from '@electron/studio/AudioPolicy';
 
 /**
@@ -23,6 +33,33 @@ export interface ProfileLoadResult {
 }
 
 const PROFILE_FILE = 'studio-profile.json';
+
+/**
+ * Normalize one insert slot on load. Built-in slots get their parameter
+ * defaults filled and clamped, and always keep path '' with null
+ * classId/state. An unknown builtinKind (newer/foreign profile) is
+ * dropped to null but the slot itself is kept, so nothing silently
+ * disappears from the chain.
+ */
+function migratePluginSlot(slot: Vst3PluginSlot): Vst3PluginSlot {
+	if (isBuiltinPluginKind(slot.builtinKind)) {
+		const kind = slot.builtinKind;
+		return {
+			...slot,
+			name: typeof slot.name === 'string' && slot.name.length > 0 ? slot.name : BUILTIN_PLUGIN_DEFS[kind].label,
+			path: '',
+			classId: null,
+			stateBase64: null,
+			builtinKind: kind,
+			builtinParams: normalizeBuiltinParams(kind, isRecord(slot.builtinParams) ? slot.builtinParams : null),
+		};
+	}
+	if (slot.builtinKind != null) {
+		const {builtinParams: _droppedParams, ...rest} = slot;
+		return {...rest, builtinKind: null};
+	}
+	return slot;
+}
 
 export function studioProfilePath(dataBase: string): string {
 	return path.join(dataBase, PROFILE_FILE);
@@ -51,7 +88,6 @@ export function migrateStudioProfile(raw: unknown): StudioProfile {
 		voiceFx: {...defaults.voiceFx, ...(isRecord(raw.voiceFx) ? raw.voiceFx : {})},
 		dawShare: {...defaults.dawShare, ...(isRecord(raw.dawShare) ? raw.dawShare : {})},
 		discord: {...defaults.discord, ...(isRecord(raw.discord) ? raw.discord : {})},
-		// Gate only: legacy non-gate processors are dropped on load.
 		settings: {...defaults.settings, ...(isRecord(raw.settings) ? raw.settings : {})},
 	};
 	// Fill fields added after profile v1 so old profiles keep loading.
@@ -72,37 +108,98 @@ export function migrateStudioProfile(raw: unknown): StudioProfile {
 			busAssignment: 'mix' as const,
 			preampPercent: 100,
 			outputPreampPercent: 100,
-			// Gate defaults on for the voice strip only (DAW/music stays ungated).
-			gateEnabled: strip.sourceId === 'voice-mic',
+			// Legacy strip gateEnabled is preserved if present (it is the
+			// gate-insert migration source below) but never filled in:
+			// after migration it is ignored.
 			...strip,
 		})),
 		buses: merged.buses.map((bus) => ({
 			soloSafe: false,
-			gateEnabled: false,
 			preampPercent: 100,
 			outputPreampPercent: 100,
 			...bus,
 		})),
+		voiceFx: {
+			...merged.voiceFx,
+			vst3Slots: (Array.isArray(merged.voiceFx.vst3Slots) ? merged.voiceFx.vst3Slots : []).map(migratePluginSlot),
+		},
+	};
+	// Gate-as-insert migration (2026-12-14 final): the gate used to be
+	// an always-on strip processor (settings.gate* params, per-strip
+	// gateEnabled); it is now an optional built-in insert. An existing
+	// profile (gateInsertMigrated absent/false — read from the raw
+	// settings, since the defaults merge would mask its absence) with
+	// no gate insert yet gets one appended at the END of the chain,
+	// carrying the legacy settings.gate* params (rangeDb takes the new
+	// -60 dB default), so the sound is preserved. The slot is enabled
+	// and bypassed exactly when the old voice-strip gate was off
+	// (absent gateEnabled on the voice strip means the old default:
+	// on; no voice strip falls back to settings.gateEnabled). The flag
+	// is then set true, so the gate is never re-added — deleting the
+	// insert later stays deleted, and strip/settings gateEnabled is
+	// legacy data that is ignored from here on. A profile that already
+	// has a gate insert is only marked migrated, never duplicated.
+	const rawSettings = isRecord(raw.settings) ? raw.settings : {};
+	const gateAlreadyMigrated = rawSettings.gateInsertMigrated === true;
+	const slots = withDefaults.voiceFx.vst3Slots;
+	const hasGateInsert = slots.some((slot) => slot.builtinKind === 'gate');
+	let migratedSlots = slots;
+	if (!gateAlreadyMigrated && !hasGateInsert) {
+		const voiceStrip = withDefaults.strips.find((strip) => strip.sourceId === 'voice-mic');
+		const legacyGateOn =
+			voiceStrip != null ? voiceStrip.gateEnabled !== false : withDefaults.settings.gateEnabled !== false;
+		const takenIds = new Set(slots.map((slot) => slot.id));
+		let gateId = 'builtin-gate-migrated';
+		for (let suffix = 2; takenIds.has(gateId); suffix += 1) {
+			gateId = `builtin-gate-migrated-${suffix}`;
+		}
+		const settings = withDefaults.settings;
+		migratedSlots = [
+			...slots,
+			{
+				...createBuiltinSlot('gate', gateId),
+				enabled: true,
+				bypassed: !legacyGateOn,
+				builtinParams: normalizeBuiltinParams('gate', {
+					thresholdDb: settings.gateThresholdDb,
+					attackMs: settings.gateAttackMs,
+					holdMs: settings.gateHoldMs,
+					releaseMs: settings.gateReleaseMs,
+					rangeDb: -60,
+				}),
+			},
+		];
+	}
+	const gateMigrated: StudioProfile = {
+		...withDefaults,
+		voiceFx: {...withDefaults.voiceFx, vst3Slots: migratedSlots},
+		settings: {...withDefaults.settings, gateInsertMigrated: true},
 	};
 	// A token must never ride along in the profile, even if a hand-edited
 	// or imported file contains one.
-	const discord = {...withDefaults.discord} as Record<string, unknown>;
+	const discord = {...gateMigrated.discord} as Record<string, unknown>;
 	delete discord.token;
 	delete discord.botToken;
-	return {...withDefaults, discord: discord as unknown as StudioProfile['discord']};
+	return {...gateMigrated, discord: discord as unknown as StudioProfile['discord']};
 }
 
 function readProfileFile(file: string): StudioProfile {
 	return migrateStudioProfile(JSON.parse(fs.readFileSync(file, 'utf8')));
 }
 
-/** Plugin paths are stored portable-relative to the data directory. */
+/**
+ * Plugin paths are stored portable-relative to the data directory.
+ * Built-in slots have no file: their path stays '' in both directions
+ * (absolutizing '' would invent a bogus path inside the data folder).
+ */
 function relativizePaths(profile: StudioProfile, dataBase: string): StudioProfile {
 	return {
 		...profile,
 		voiceFx: {
 			...profile.voiceFx,
-			vst3Slots: profile.voiceFx.vst3Slots.map((slot) => ({...slot, path: toPortableRelative(slot.path, dataBase)})),
+			vst3Slots: profile.voiceFx.vst3Slots.map((slot) =>
+				isBuiltinSlot(slot) ? {...slot, path: ''} : {...slot, path: toPortableRelative(slot.path, dataBase)},
+			),
 		},
 	};
 }
@@ -112,7 +209,9 @@ function absolutizePaths(profile: StudioProfile, dataBase: string): StudioProfil
 		...profile,
 		voiceFx: {
 			...profile.voiceFx,
-			vst3Slots: profile.voiceFx.vst3Slots.map((slot) => ({...slot, path: fromPortableRelative(slot.path, dataBase)})),
+			vst3Slots: profile.voiceFx.vst3Slots.map((slot) =>
+				isBuiltinSlot(slot) ? {...slot, path: ''} : {...slot, path: fromPortableRelative(slot.path, dataBase)},
+			),
 		},
 	};
 }
