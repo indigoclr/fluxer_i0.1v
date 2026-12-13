@@ -32,17 +32,8 @@ import type {
 	DesktopRuntimeTransactionRequest,
 } from '@fluxer/desktop_ipc/src/LocalAppRuntimeContract';
 import {DESKTOP_RUNTIME_CONFIG_CHANNELS} from '@fluxer/desktop_ipc/src/LocalAppRuntimeContract';
-import type {
-	DesktopModuleAPI,
-	DesktopModuleEnsureResult,
-	DesktopUpdateAPI,
-	DesktopUpdateState,
-} from '@fluxer/desktop_ipc/src/ModuleContract';
-import {
-	DESKTOP_MODULE_CHANNELS,
-	DESKTOP_UPDATE_CHANNELS,
-	DESKTOP_UPDATE_EVENTS,
-} from '@fluxer/desktop_ipc/src/ModuleContract';
+import type {DesktopModuleAPI, DesktopModuleEnsureResult} from '@fluxer/desktop_ipc/src/ModuleContract';
+import {DESKTOP_MODULE_CHANNELS} from '@fluxer/desktop_ipc/src/ModuleContract';
 
 interface LocalAppPreloadRenderer {
 	invoke: (channel: string, ...args: Array<unknown>) => Promise<unknown>;
@@ -64,7 +55,6 @@ interface DesktopLocalAppUploadPreloadAPI {
 interface LocalAppPreloadAPI {
 	readonly desktopLegacyHarvest: DesktopLegacyHarvestPreloadAPI;
 	readonly desktopModules: DesktopModuleAPI;
-	readonly desktopUpdate: DesktopUpdateAPI;
 	readonly desktopRuntimeConfig: DesktopRuntimeConfigAPI;
 	readonly desktopInstanceCertificates: DesktopInstanceCertificateAPI;
 	readonly localAppUpload: DesktopLocalAppUploadPreloadAPI;
@@ -82,12 +72,6 @@ export function createLocalAppPreloadAPI(renderer: LocalAppPreloadRenderer): Loc
 		desktopModules: Object.freeze<DesktopModuleAPI>({
 			ensure: (moduleName: string) => invoke<DesktopModuleEnsureResult>(DESKTOP_MODULE_CHANNELS.ensure, moduleName),
 			confirmLaunch: () => invoke<void>(DESKTOP_MODULE_CHANNELS.confirmLaunch),
-		}),
-		desktopUpdate: Object.freeze<DesktopUpdateAPI>({
-			state: () => invoke<DesktopUpdateState>(DESKTOP_UPDATE_CHANNELS.state),
-			start: () => invoke<void>(DESKTOP_UPDATE_CHANNELS.start),
-			onStateChanged: (listener: (state: DesktopUpdateState) => void) =>
-				subscribeToChannel<DesktopUpdateState>(renderer, DESKTOP_UPDATE_EVENTS.stateChanged, listener),
 		}),
 		desktopRuntimeConfig: Object.freeze<DesktopRuntimeConfigAPI>({
 			initialInput: () => invoke<string | null>(DESKTOP_RUNTIME_CONFIG_CHANNELS.initialInput),
