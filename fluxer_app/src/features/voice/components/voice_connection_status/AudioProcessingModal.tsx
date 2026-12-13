@@ -10,7 +10,6 @@ import VoiceSettings from '@app/features/voice/state/VoiceSettings';
 import {
 	VOICE_AUTOMATIC_GAIN_CONTROL_DESCRIPTOR,
 	VOICE_DIRECT_INPUT_PROFILE_DESCRIPTOR,
-	VOICE_ECHO_CANCELLATION_DESCRIPTOR,
 	VOICE_FOCUSED_VOICE_PROFILE_DESCRIPTOR,
 } from '@app/features/voice/utils/VoiceMessageDescriptors';
 import {getActiveVoiceProcessingMode, type VoiceProcessingMode} from '@app/features/voice/utils/VoiceProcessingProfile';
@@ -39,10 +38,6 @@ const AUDIO_PROCESSING_DESCRIPTOR = msg({
 const VOICE_PROCESSING_DESCRIPTOR = msg({
 	message: 'Voice processing',
 	comment: 'Voice settings radio group label for microphone processing profile.',
-});
-const STOPS_YOUR_SPEAKERS_FROM_LOOPING_BACK_INTO_YOUR_DESCRIPTOR = msg({
-	message: 'Stops your speakers from looping back into your mic.',
-	comment: 'Description for the echo cancellation toggle in the custom voice processing settings.',
 });
 const AUTO_GAIN_DESCRIPTION_DESCRIPTOR = msg({
 	message: 'Evens out your mic volume so you are not too quiet.',
@@ -96,14 +91,6 @@ export const AudioProcessingModal = observer(() => {
 							className={styles.nsOptions}
 							data-flx="voice.voice-connection-status.audio-processing-modal.ns-options"
 						>
-							<Switch
-								label={i18n._(VOICE_ECHO_CANCELLATION_DESCRIPTOR)}
-								description={i18n._(STOPS_YOUR_SPEAKERS_FROM_LOOPING_BACK_INTO_YOUR_DESCRIPTOR)}
-								value={VoiceSettings.echoCancellation}
-								onChange={(checked) => VoiceSettingsCommands.update({echoCancellation: checked})}
-								compact
-								data-flx="voice.voice-connection-status.audio-processing-modal.switch.update"
-							/>
 							<Switch
 								label={i18n._(VOICE_AUTOMATIC_GAIN_CONTROL_DESCRIPTOR)}
 								description={i18n._(AUTO_GAIN_DESCRIPTION_DESCRIPTOR)}
