@@ -165,8 +165,8 @@ export function registerStudioIpcHandlers(): void {
 		openStudioWindow();
 		return {ok: true};
 	});
-	if (process.argv.includes('--fluxer-studio')) {
-		openStudioWindow();
-	}
+	// Studio settings open by default; --fluxer-studio is accepted for
+	// compatibility but no longer required.
+	openStudioWindow();
 	logger.info('Studio IPC handlers registered', {portable: isPortableMode()});
 }
