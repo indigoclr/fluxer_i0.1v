@@ -11,13 +11,11 @@ export type VoiceProcessingMode = 'voice' | 'studio' | 'custom';
 
 export interface VoiceProcessingSettingsLike {
 	voiceProcessingMode: VoiceProcessingMode;
-	echoCancellation: boolean;
 	autoGainControl: boolean;
 }
 
 export interface ResolvedVoiceProcessing {
 	mode: VoiceProcessingMode;
-	echoCancellation: boolean;
 	// Browser-standard noise suppression is never requested; the capture
 	// constraint is always false. Kept on the profile so capture options and
 	// diagnostics read one resolved value.
@@ -35,7 +33,6 @@ function resolveBaseVoiceProcessing(settings: VoiceProcessingSettingsLike): Reso
 		case 'studio':
 			return {
 				mode: 'studio',
-				echoCancellation: false,
 				browserNoiseSuppression: false,
 				autoGainControl: false,
 				contentHint: 'music',
@@ -45,7 +42,6 @@ function resolveBaseVoiceProcessing(settings: VoiceProcessingSettingsLike): Reso
 		case 'custom':
 			return {
 				mode: 'custom',
-				echoCancellation: settings.echoCancellation,
 				browserNoiseSuppression: false,
 				autoGainControl: settings.autoGainControl,
 				contentHint: '',
@@ -55,7 +51,6 @@ function resolveBaseVoiceProcessing(settings: VoiceProcessingSettingsLike): Reso
 		default:
 			return {
 				mode: 'voice',
-				echoCancellation: true,
 				browserNoiseSuppression: false,
 				autoGainControl: settings.autoGainControl,
 				contentHint: 'speech',
@@ -83,7 +78,6 @@ export function resolveVoiceProcessingFromStateForDeviceLabel(
 	return resolveVoiceProcessing(
 		{
 			voiceProcessingMode: store.getVoiceProcessingModeForDeviceLabel(label),
-			echoCancellation: store.echoCancellation,
 			autoGainControl: store.autoGainControl,
 		},
 		store.getStereoMicrophone() === true,
@@ -105,7 +99,8 @@ export function getActiveVoiceProcessingMode(store: typeof VoiceSettings): Voice
 export function buildRecordingAudioConstraints(store: typeof VoiceSettings): MediaTrackConstraints {
 	const profile = resolveVoiceProcessingFromStateForDeviceLabel(store, getActiveInputDeviceLabel(store));
 	return {
-		echoCancellation: profile.echoCancellation,
+		// Built-in echo cancellation is removed; never request it.
+		echoCancellation: false,
 		noiseSuppression: false,
 		autoGainControl: profile.autoGainControl,
 		...(store.inputDeviceId === 'default' ? {} : {deviceId: {ideal: store.inputDeviceId}}),
