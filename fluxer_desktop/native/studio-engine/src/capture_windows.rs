@@ -275,10 +275,13 @@ fn open_client(kind: &CaptureKind) -> WinResult<(IAudioClient, Format, usize)> {
                 init?;
                 Ok((client, format, *channel_pair_start))
             }
-            CaptureKind::RenderLoopback => {
+            CaptureKind::RenderLoopback { device_id } => {
                 let enumerator: IMMDeviceEnumerator =
                     CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-                let device = enumerator.GetDefaultAudioEndpoint(eRender, eConsole)?;
+                let device = match device_id {
+                    Some(id) => enumerator.GetDevice(&HSTRING::from(id.as_str()))?,
+                    None => enumerator.GetDefaultAudioEndpoint(eRender, eConsole)?,
+                };
                 let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
                 let mix = client.GetMixFormat()?;
                 let format = parse_format(mix).ok_or_else(windows::core::Error::from_win32)?;
@@ -382,3 +385,124 @@ fn capture_once(kind: &CaptureKind, ring: &Arc<Ring>, stop: &Arc<AtomicBool>) ->
 // Keep HANDLE/PCWSTR referenced for feature completeness checks.
 #[allow(dead_code)]
 fn _unused(_: HANDLE, _: PCWSTR) {}
+
+/// Enumerate WASAPI capture + render endpoints and running processes as
+/// JSON, so the UI can offer outputs and apps as mixer inputs (the
+/// capture-only list made DAW outputs unselectable). Friendly names come
+/// from the endpoint property store; ids are real WASAPI endpoint ids
+/// usable with GetDevice. Processes carry parent pid so Electron can
+/// exclude Fluxer's own tree. Failures degrade to empty lists + error.
+pub fn list_audio_json() -> serde_json::Value {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+    }
+    let mut error: Option<String> = None;
+    let mut endpoints = |flow: EDataFlow| -> Vec<serde_json::Value> {
+        let mut out = Vec::new();
+        unsafe {
+            let enumerator: std::result::Result<IMMDeviceEnumerator, _> =
+                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL);
+            let enumerator = match enumerator {
+                Ok(e) => e,
+                Err(e) => {
+                    error = Some(format!("device enumerator failed: {e}"));
+                    return out;
+                }
+            };
+            let default_id = enumerator
+                .GetDefaultAudioEndpoint(flow, eConsole)
+                .and_then(|device| device.GetId())
+                .map(|id| id.to_string().unwrap_or_default())
+                .unwrap_or_default();
+            if let Ok(collection) = enumerator.EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE) {
+                let count = collection.GetCount().unwrap_or(0);
+                for index in 0..count {
+                    let Ok(device) = collection.Item(index) else { continue };
+                    let id = device
+                        .GetId()
+                        .map(|id| id.to_string().unwrap_or_default())
+                        .unwrap_or_default();
+                    if id.is_empty() {
+                        continue;
+                    }
+                    let name = device
+                        .OpenPropertyStore(windows::Win32::System::Com::STGM_READ)
+                        .and_then(|store| {
+                            store.GetValue(
+                                &windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName,
+                            )
+                        })
+                        .map(|value| format!("{value}"))
+                        .unwrap_or_else(|_| id.clone());
+                    let channels = device
+                        .Activate::<IAudioClient>(CLSCTX_ALL, None)
+                        .and_then(|client| client.GetMixFormat())
+                        .map(|mix| {
+                            let channels = parse_format(mix).map(|f| f.channels).unwrap_or(2);
+                            CoTaskMemFree(Some(mix as *const _));
+                            channels
+                        })
+                        .unwrap_or(2);
+                    out.push(serde_json::json!({
+                        "id": id,
+                        "name": name,
+                        "channels": channels,
+                        "isDefault": id == default_id,
+                    }));
+                }
+            }
+        }
+        out
+    };
+    let capture = endpoints(eCapture);
+    let render = endpoints(eRender);
+    let processes = list_processes_json();
+    unsafe {
+        CoUninitialize();
+    }
+    serde_json::json!({
+        "capture": capture,
+        "render": render,
+        "processes": processes,
+        "error": error,
+    })
+}
+
+fn list_processes_json() -> Vec<serde_json::Value> {
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+    let mut out = Vec::new();
+    unsafe {
+        let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+            return out;
+        };
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        if Process32FirstW(snapshot, &mut entry).is_ok() {
+            loop {
+                let name_len = entry
+                    .szExeFile
+                    .iter()
+                    .position(|c| *c == 0)
+                    .unwrap_or(entry.szExeFile.len());
+                let name = String::from_utf16_lossy(&entry.szExeFile[..name_len]);
+                if entry.th32ProcessID != 0 && !name.is_empty() {
+                    out.push(serde_json::json!({
+                        "pid": entry.th32ProcessID,
+                        "parentPid": entry.th32ParentProcessID,
+                        "name": name,
+                    }));
+                }
+                if Process32NextW(snapshot, &mut entry).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = windows::Win32::Foundation::CloseHandle(snapshot);
+    }
+    out
+}
