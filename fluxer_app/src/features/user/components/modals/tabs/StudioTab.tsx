@@ -124,6 +124,16 @@ interface StudioSettings {
 	stereoTestRightHz: number;
 	stereoTestLevel: number;
 	stereoSeparationDb: number;
+	screenShareRegionEnabled: boolean;
+	screenShareRegionX: number;
+	screenShareRegionY: number;
+	screenShareRegionWidth: number;
+	screenShareRegionHeight: number;
+	screenShareAppAudio: boolean;
+	screenShareSceneSource: boolean;
+	audioShareEnabled: boolean;
+	audioShareDestination: 'fluxer' | 'discord' | 'both';
+	audioShareTrackName: string;
 }
 
 interface StudioProfile {
@@ -250,9 +260,9 @@ const STUDIO_SEEN_KEY = 'fluxer-studio-tab-seen';
 
 // ---- Small form primitives (plain inputs, theme CSS variables) ----
 
-function Section(props: {title: string; defaultOpen?: boolean; children: React.ReactNode}): React.ReactElement {
+function Section(props: {title: string; id?: string; defaultOpen?: boolean; children: React.ReactNode}): React.ReactElement {
 	return (
-		<details className={styles.section} open={props.defaultOpen ?? false}>
+		<details id={props.id} className={styles.section} open={props.defaultOpen ?? false}>
 			<summary className={styles.sectionSummary}>
 				<span className={styles.sectionTitle}>{props.title}</span>
 			</summary>
@@ -975,7 +985,22 @@ export default function StudioTab(): React.ReactElement {
 					</div>
 				)}
 
-				<Section title="Discord Bot 連携（APIトークン入力はここ）" defaultOpen>
+								<nav aria-label="スタジオ設定ナビゲーション" className={styles.row}>
+					{[
+						['Discord', 'studio-discord'],
+						['画面共有・シーン', 'studio-screen-share'],
+						['オーディオ共有', 'studio-audio-share'],
+						['ミキサー', 'studio-mixer'],
+						['VST3', 'studio-vst3'],
+						['ゲート', 'studio-gate'],
+						['テスト', 'studio-test'],
+					].map(([label, id]) => (
+						<button key={id} type="button" className={styles.button} onClick={() => document.getElementById(id)?.scrollIntoView({behavior: 'smooth'})}>
+							{label}
+						</button>
+					))}
+				</nav>
+<Section id="studio-discord" title="Discord Bot 連携（APIトークン入力はここ）" defaultOpen>
 					<Note>
 						手順: ① Discord Developer Portal で Bot を作成 → ② Botトークンを下に入力して保存 →
 						③ Application ID から招待URLを生成してサーバーへBotを追加 → ④ サーバーID／ボイスチャンネルIDを入力して保存 →
@@ -1110,7 +1135,7 @@ export default function StudioTab(): React.ReactElement {
 					</div>
 					{msg('discord')}
 				</Section>
-				<Section title="セルフテスト" defaultOpen>
+				<Section id="studio-test" title="セルフテスト" defaultOpen>
 					<Note>テスト環境が無くても、この画面だけで主要機能を確認できます。</Note>
 					<div className={styles.row}>
 						<Btn onClick={() => void runSelfTest()}>セルフテストを実行</Btn>
@@ -1139,7 +1164,7 @@ export default function StudioTab(): React.ReactElement {
 					))}
 				</Section>
 
-				<Section title="DAW出力共有（仮想ミキサー入力・複数選択可）" defaultOpen>
+				<Section id="studio-audio-share" title="DAW出力共有（仮想ミキサー入力・複数選択可）" defaultOpen>
 					<ol className={styles.guide}>
 						{DAW_SHARE_SETUP_GUIDE_JA.map((item, i) => (
 							<li key={i}>{item}</li>
@@ -1219,7 +1244,40 @@ export default function StudioTab(): React.ReactElement {
 					{msg('preset')}
 				</Section>
 
-				<Section title="ミキサー" defaultOpen>
+								<Section id="studio-screen-share" title="画面共有・シーン（OBS型取り込み統合）" defaultOpen>
+					<Note>既存の画面共有をベースに、範囲取り込みとアプリケーション音声取り込みを組み合わせます。シーンのソース配置は下の「シーン」で編集します。</Note>
+					<Check label="範囲取り込み（リージョンクロップ）を有効化" checked={settings.screenShareRegionEnabled ?? false} onChange={(v) => setSetting('screenShareRegionEnabled', v)} />
+					<div className={styles.row}>
+						<Btn onClick={() => { setSetting('screenShareRegionWidth', 1920); setSetting('screenShareRegionHeight', 1080); }}>プリセット 1920×1080</Btn>
+						<Btn onClick={() => { setSetting('screenShareRegionWidth', 1280); setSetting('screenShareRegionHeight', 720); }}>プリセット 1280×720</Btn>
+						<Btn onClick={() => { setSetting('screenShareRegionWidth', 854); setSetting('screenShareRegionHeight', 480); }}>プリセット 854×480</Btn>
+					</div>
+					<NumField label="範囲 X px" value={settings.screenShareRegionX ?? 0} min={0} max={7680} onChange={(v) => setSetting('screenShareRegionX', v)} />
+					<NumField label="範囲 Y px" value={settings.screenShareRegionY ?? 0} min={0} max={4320} onChange={(v) => setSetting('screenShareRegionY', v)} />
+					<NumField label="範囲 幅 px" value={settings.screenShareRegionWidth ?? 1280} min={16} max={7680} step={2} onChange={(v) => setSetting('screenShareRegionWidth', v)} />
+					<NumField label="範囲 高さ px" value={settings.screenShareRegionHeight ?? 720} min={16} max={4320} step={2} onChange={(v) => setSetting('screenShareRegionHeight', v)} />
+					<Check label="アプリケーション音声を取り込む（プロセスループバック・自プロセス除外）" checked={settings.screenShareAppAudio ?? true} onChange={(v) => setSetting('screenShareAppAudio', v)} />
+					<Check label="シーン合成を画面共有ソースにする" checked={settings.screenShareSceneSource ?? false} onChange={(v) => setSetting('screenShareSceneSource', v)} />
+				</Section>
+
+				<Section title="オーディオ共有（画面共有とは別枠）" defaultOpen>
+					<Note>画面共有とは別枠の音声専用共有です。単独でも画面共有と同時でも使えます。入力は下のDAW出力共有・共有インプットで複数選択します。</Note>
+					<Check label="オーディオ共有を有効化" checked={settings.audioShareEnabled ?? false} onChange={(v) => setSetting('audioShareEnabled', v)} />
+					<label className={styles.label}>
+						共有先
+						<select className={styles.select} value={settings.audioShareDestination ?? 'fluxer'} onChange={(e) => setSetting('audioShareDestination', e.target.value as StudioSettings['audioShareDestination'])}>
+							<option value="fluxer">Fluxer</option>
+							<option value="discord">Discord</option>
+							<option value="both">両方</option>
+						</select>
+					</label>
+					<label className={styles.label}>
+						トラック名（受信側表示）
+						<input className={styles.numberInput} type="text" value={settings.audioShareTrackName ?? 'オーディオ共有'} onChange={(e) => setSetting('audioShareTrackName', e.target.value)} />
+					</label>
+				</Section>
+
+<Section id="studio-mixer" title="ミキサー" defaultOpen>
 					<Note>
 						ソース毎のゲイン（数値表示）／パン／ミュート／ソロ／モニター／バス割当。変更は保存で即時エンジンへ反映されます。
 					</Note>
@@ -1409,7 +1467,7 @@ export default function StudioTab(): React.ReactElement {
 					{msg('mixer')}
 				</Section>
 
-				<Section title="VST3チェーン（最大16段）" defaultOpen>
+				<Section id="studio-vst3" title="VST3チェーン（最大16段）" defaultOpen>
 					<Note>
 						通話していない時は全プラグインがバイパス＋アンロードされ、CPU/メモリを占有しません。クラッシュしたプラグインはブラックリスト化され、その段だけバイパスされます。
 					</Note>
@@ -1783,7 +1841,7 @@ export default function StudioTab(): React.ReactElement {
 					{msg('inputs')}
 				</Section>
 
-				<Section title="シーン">
+				<Section id="studio-scene" title="シーン">
 					{profile.scenes.length ? (
 						profile.scenes.map((scene, si) => (
 							<div key={scene.id} className={styles.card}>
@@ -2000,7 +2058,7 @@ export default function StudioTab(): React.ReactElement {
 					<NumField label="Discord送信ゲイン dB" value={settings.discordGainDb} min={-60} max={12} step={0.5} onChange={(v) => setSetting('discordGainDb', v)} />
 				</Section>
 
-				<Section title="ゲート設定（内蔵音声処理はゲートのみ）">
+				<Section id="studio-gate" title="ゲート設定（内蔵音声処理はゲートのみ）">
 					<Note>
 						ゲイン・HPF・EQ・コンプレッサー・リミッターは軽量化のため削除しました。それ以上はVST3チェーンで処理してください。
 					</Note>
