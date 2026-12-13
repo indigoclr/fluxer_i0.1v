@@ -8,11 +8,22 @@ import {loadStudioProfile, migrateStudioProfile, saveStudioProfile} from '@elect
 import {discordInviteUrl, isPlausibleApplicationId, isPlausibleBotToken} from '@electron/studio/DiscordSetup';
 import {
 	expandScannedPluginClasses,
+	loadVst3ScanCache,
+	lookupVst3ScanCache,
+	saveVst3ScanCache,
 	scanVst3Folders,
 	standardVst3Folders,
+	storeVst3ScanCache,
 	vst3BlacklistKey,
+	vst3ModuleFingerprint,
 	type DiscoveredPlugin,
 } from '@electron/studio/Vst3Host';
+import {
+	AutoTierController,
+	lowSpecHooks,
+	resolveQualityTier,
+	type QualityTier,
+} from '@electron/studio/QualityTier';
 import {
 	applyMultipleShareInputs,
 	applyDawSharePreset,
@@ -211,6 +222,7 @@ function machineLoad(): StudioMachineLoad {
 }
 
 let registered = false;
+let lastEncodeOverload = false;
 const powerManager = new PowerManager();
 const activityAggregator = new ActivityAggregator();
 let lastActivity: ActivityState = IDLE_ACTIVITY;
@@ -224,6 +236,7 @@ let lastActivity: ActivityState = IDLE_ACTIVITY;
  * default profile so joining a call still starts the engine.
  */
 function applyActivityReport(report: ActivityReport, profile?: StudioProfile): ActivityState {
+	if (typeof report.encodeOverload === 'boolean') lastEncodeOverload = report.encodeOverload;
 	const previous = lastActivity;
 	lastActivity = activityAggregator.update(report);
 	const changed = JSON.stringify(previous) !== JSON.stringify(lastActivity);
@@ -250,9 +263,72 @@ function applyActivityReport(report: ActivityReport, profile?: StudioProfile): A
 		}
 	}
 	studioEngine.setActivity(lastActivity, effectiveProfile);
+	ensureAutoTierSampler();
 	broadcastBridgeState();
 	return lastActivity;
 }
+/**
+ * Low-spec auto-degradation sampling (main process): while a call /
+ * live share is active, sample machine load every 2 s and drive the
+ * AutoTierController. A tier change is applied immediately (engine
+ * meter throttling + bridge hooks for encode/preview), persisted
+ * once as currentTierReason, and never locks out a manual tier.
+ * Idle stops sampling (zero idle cost). encodeOverload only comes
+ * from the share surface's activity reports; it is never invented.
+ */
+let autoTierController: AutoTierController | null = null;
+let autoTierKey = '';
+let autoTierTimer: ReturnType<typeof setInterval> | null = null;
+
+function sampleAutoTier(): void {
+	const profile = cachedProfile;
+	if (profile == null) return;
+	const settings = profile.settings;
+	const active = lastActivity.inCall || lastActivity.liveSharing || lastActivity.discordSending;
+	if (!active || settings.qualityTier !== 'auto') {
+		if (studioEngine.getTierOverride() != null) {
+			studioEngine.setTierOverride(null);
+			broadcastBridgeState();
+		}
+		return;
+	}
+	const key = `${settings.qualityTierLocked}|${resolveQualityTier(settings)}`;
+	if (autoTierController == null || key !== autoTierKey) {
+		autoTierKey = key;
+		autoTierController = new AutoTierController(resolveQualityTier(settings), {
+			locked: settings.qualityTierLocked,
+		});
+	}
+	const load = machineLoad();
+	const result = autoTierController.sample({
+		cpuPercent: load.cpuPercent,
+		memoryPressure01: load.memoryPressure01,
+		encodeOverload: lastEncodeOverload,
+	});
+	if (!result.changed) return;
+	const tier: QualityTier = result.tier;
+	studioEngine.setTierOverride(tier);
+	const updated: StudioProfile = {
+		...profile,
+		settings: {...settings, currentTierReason: result.reason},
+	};
+	cachedProfile = updated;
+	try {
+		const configured = getConfiguredUserDataPaths();
+		if (configured != null) saveStudioProfile(configured.base, updated);
+	} catch {
+		// Persisting the reason is best-effort; the tier still applies.
+	}
+	logger.info('Studio quality tier changed', {tier, reason: result.reason});
+	broadcastBridgeState();
+}
+
+function ensureAutoTierSampler(): void {
+	if (autoTierTimer != null) return;
+	autoTierTimer = setInterval(sampleAutoTier, 2000);
+	autoTierTimer.unref?.();
+}
+
 /** Last known profile, so the realtime PCM path never touches disk. */
 let cachedProfile: StudioProfile | null = null;
 
@@ -275,7 +351,14 @@ const pcmQueue: Array<PcmBatch> = [];
 let pcmTimer: ReturnType<typeof setTimeout> | null = null;
 function queuePcmForRenderer(bus: 0 | 1, channels: number, samples: Float32Array): void {
 	pcmQueue.push({bus, channels, samples});
-	while (pcmQueue.length > 50) pcmQueue.shift(); // drop oldest, ~500 ms max
+	// Drop-oldest cap from the quality tier (low-spec): minimum
+	// tier holds ~150 ms instead of ~500 ms of queued PCM.
+	const cap =
+		cachedProfile != null
+			? lowSpecHooks(cachedProfile.settings, studioEngine.getTierOverride() ?? undefined)
+					.pcmQueueCapBatches
+			: 50;
+	while (pcmQueue.length > cap) pcmQueue.shift();
 	if (pcmTimer != null) return;
 	pcmTimer = setTimeout(() => {
 		pcmTimer = null;
@@ -297,14 +380,60 @@ function queuePcmForRenderer(bus: 0 | 1, channels: number, samples: Float32Array
 
 function bridgeState(): unknown {
 	const settings = cachedProfile?.settings;
+	const sources = cachedProfile?.sources ?? [];
+	const assignmentFor = (kind: string, bus: number, channels: 1 | 2) => {
+		const source = sources.find((candidate) => candidate.kind === kind);
+		if (source == null) return null;
+		return {
+			bus,
+			name: source.trackName.trim() !== '' ? source.trackName : source.name,
+			channels,
+			enabled: source.enabled && source.trackEnabled,
+		};
+	};
 	return {
 		activity: {inCall: lastActivity.inCall, liveSharing: lastActivity.liveSharing},
 		settings: {
 			publishSeparateTracks: settings?.publishSeparateTracks ?? true,
 			musicPreset: settings?.musicPreset ?? true,
 			audioBitrateKbps: settings?.audioBitrateKbps ?? null,
+			maxTracks: settings?.maxTracks ?? 8,
+			trackFallback: settings?.trackFallback ?? 'mix',
+			audioShare: {
+				enabled: settings?.audioShareEnabled ?? false,
+				destination: settings?.audioShareDestination ?? 'fluxer',
+				trackName: settings?.audioShareTrackName ?? 'オーディオ共有',
+			},
+			// Bus 0/1 naming from the profile sources. Extra per-input
+			// buses (2+) are not forwarded by the engine yet, so no
+			// silent extra tracks are promised here.
+			trackAssignments: [
+				assignmentFor('voice-mic', 0, 1),
+				assignmentFor('daw-share', 1, 2),
+			].filter((assignment) => assignment != null),
+			// Low-spec hooks for encode/preview/meter consumers:
+			// tier-capped scene/fps/bitrate, preview + meter
+			// throttling, simulcast layers, thumbnail cap and
+			// animation/decorative switches. Consumers apply
+			// these caps; voice audio is never capped.
+			lowSpec:
+				settings != null
+					? lowSpecHooks(settings, studioEngine.getTierOverride() ?? undefined)
+					: null,
+			currentTierReason: settings?.currentTierReason ?? '',
 		},
 	};
+}
+
+/**
+ * Audio-share slot -> engine activity. Enabling the slot (from the
+ * settings tab or the mixer panel toggle, both save the profile)
+ * wakes the engine's live capture even without screen share;
+ * disabling releases only the share-owned flag.
+ */
+function syncAudioShareActivity(profile: StudioProfile): void {
+	const enabled = profile.settings.audioShareEnabled === true;
+	applyActivityReport({source: 'share', liveSharing: enabled}, profile);
 }
 
 function broadcastBridgeState(): void {
@@ -457,6 +586,7 @@ export function registerStudioIpcHandlers(): void {
 		saveStudioProfile(dataBase(), profile);
 		cachedProfile = profile;
 		studioEngine.configure(profile);
+		syncAudioShareActivity(profile);
 		broadcastBridgeState();
 		if (profile.discord.notificationsEnabled !== false) maybeAutoLoginDiscord('profile-save');
 		if (problems.length > 0) {
@@ -498,41 +628,64 @@ export function registerStudioIpcHandlers(): void {
 		// take down the app; crash/timeout marks a blacklist candidate
 		// for that module entry only.
 		type ScannedPlugin = DiscoveredPlugin & {scanError?: string; blacklistCandidate?: boolean};
-		const scanned = await Promise.all(
-			found.map(
-				(plugin) =>
-					new Promise<Array<ScannedPlugin>>((resolve) => {
-						execFile(binary, ['scan', plugin.path], {timeout: 15000, windowsHide: true}, (error, stdout) => {
-							try {
-								const parsed = JSON.parse(stdout) as {
-									classes?: Array<{
-										cid?: string;
-										classId?: string;
-										name?: string;
-										category?: string;
-									}>;
-									error?: string;
-								};
-								if (error == null && (parsed.classes?.length ?? 0) > 0) {
-									resolve(expandScannedPluginClasses(plugin, parsed.classes));
-										return;
-									}
-									resolve([
-										{
-											...plugin,
-											scanError: parsed.error ?? (error != null ? error.message : 'scan failed'),
-											blacklistCandidate: error != null,
-										},
-									]);
-								} catch {
-									resolve([
-										{...plugin, scanError: 'scan output unreadable', blacklistCandidate: error != null},
-									]);
-								}
-							});
-						}),
-			),
+		// Scan cache (path+size+mtime): unchanged modules never
+		// re-run the throwaway scan process; a changed module
+		// (including a WaveShell update) rescans exactly once.
+		// Parallelism is bounded so a large plugin folder cannot
+		// saturate a low-spec machine.
+		let scanCache = loadVst3ScanCache(dataBase());
+		const scanOne = (plugin: DiscoveredPlugin): Promise<Array<ScannedPlugin>> => {
+			const fingerprint = vst3ModuleFingerprint(plugin.path);
+			const cached = lookupVst3ScanCache(scanCache, plugin.path, fingerprint);
+			if (cached != null) return Promise.resolve([...cached.plugins]);
+			return new Promise<Array<ScannedPlugin>>((resolve) => {
+				execFile(binary, ['scan', plugin.path], {timeout: 15000, windowsHide: true}, (error, stdout) => {
+					let result: Array<ScannedPlugin>;
+					try {
+						const parsed = JSON.parse(stdout) as {
+							classes?: Array<{
+								cid?: string;
+								classId?: string;
+								name?: string;
+								category?: string;
+							}>;
+							error?: string;
+						};
+						if (error == null && (parsed.classes?.length ?? 0) > 0) {
+							result = expandScannedPluginClasses(plugin, parsed.classes);
+						} else {
+							result = [
+								{
+									...plugin,
+									scanError: parsed.error ?? (error != null ? error.message : 'scan failed'),
+									blacklistCandidate: error != null,
+								},
+							];
+						}
+					} catch {
+						result = [
+							{...plugin, scanError: 'scan output unreadable', blacklistCandidate: error != null},
+						];
+					}
+					if (fingerprint != null) {
+						scanCache = storeVst3ScanCache(scanCache, plugin.path, fingerprint, result);
+					}
+					resolve(result);
+				});
+			});
+		};
+		const scanned: Array<Array<ScannedPlugin>> = [];
+		const queue = [...found];
+		await Promise.all(
+			Array.from({length: Math.min(4, queue.length)}, async () => {
+				for (;;) {
+					const plugin = queue.shift();
+					if (plugin == null) return;
+					scanned.push(await scanOne(plugin));
+				}
+			}),
 		);
+		saveVst3ScanCache(dataBase(), scanCache);
 		const seen = new Set<string>();
 		return scanned
 			.flat()
