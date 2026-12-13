@@ -32,6 +32,10 @@ export interface StudioSource {
 	readonly silenceThresholdDb: number;
 	readonly latencyCompensationMs: number;
 	readonly shareDestination: 'fluxer-mix' | 'discord' | 'both' | 'none';
+	/** How this source is captured (DAW/app share inputs). */
+	readonly inputKind?: DawShareInputKind;
+	readonly targetProcessId?: number | null;
+	readonly targetProcessName?: string | null;
 	/** Receiver-visible track name when published as its own track. */
 	readonly trackName: string;
 	readonly trackEnabled: boolean;
@@ -174,12 +178,33 @@ export type DawShareInputKind =
 	| 'hardware-loopback'
 	| 'daw-send-plugin';
 
+export type ShareInputGroup = 'capture' | 'render-loopback' | 'process-loopback';
+
+/** One selectable DAW/app output taken as a mixer input. */
+export interface ShareInputSelection {
+	/** Stable selection id: WASAPI endpoint id, or `process:<pid>:<exe>`. */
+	readonly id: string;
+	readonly group: ShareInputGroup;
+	readonly inputKind: DawShareInputKind;
+	readonly name: string;
+	/** WASAPI endpoint id for capture / render-loopback; null for process. */
+	readonly deviceId: string | null;
+	/** Target pid for WASAPI process loopback (children included). */
+	readonly targetProcessId: number | null;
+	readonly targetProcessName: string | null;
+}
+
 export interface DawShareConfig {
 	readonly inputKind: DawShareInputKind;
 	readonly deviceId: string | null;
 	/** All simultaneously selected DAW/app inputs (multi-select). */
 	readonly inputDeviceIds: ReadonlyArray<string>;
 	readonly channelPair: readonly [number, number];
+	/** Primary process-loopback target (first selected app), if any. */
+	readonly targetProcessId?: number | null;
+	readonly targetProcessName?: string | null;
+	/** Full multi-select across capture / render / process groups. */
+	readonly inputs?: ReadonlyArray<ShareInputSelection>;
 }
 
 export interface DiscordBridgeConfig {
@@ -421,7 +446,7 @@ export function defaultStudioProfile(): StudioProfile {
 			dryWet: 1,
 			bypassed: false,
 		},
-		dawShare: {inputDeviceIds: [], inputKind: 'asio-loopback', deviceId: null, channelPair: [0, 1]},
+		dawShare: {inputDeviceIds: [], inputKind: 'asio-loopback', deviceId: null, channelPair: [0, 1], targetProcessId: null, targetProcessName: null, inputs: []},
 		discord: {applicationId: null, guildId: null, voiceChannelId: null, tokenSecretName: 'discord-bot-token', gainDb: 0},
 		sampleRate: 48000,
 		vst3Blacklist: [],
