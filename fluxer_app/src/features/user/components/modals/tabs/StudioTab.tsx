@@ -157,6 +157,33 @@ interface StudioSettings {
 	audioShareEnabled: boolean;
 	audioShareDestination: 'fluxer' | 'discord' | 'both';
 	audioShareTrackName: string;
+	/** Low-spec quality tier (mirror fluxer_desktop/src/studio/Types.ts; optional for old profiles). */
+	qualityTier?: 'auto' | 'high' | 'balanced' | 'low' | 'minimum';
+	qualityTierLocked?: boolean;
+	heavyEffectsOff?: boolean;
+	detectedCores?: number;
+	detectedRamGB?: number;
+	detectedGpu?: string;
+	detectedHwEncoder?: boolean;
+	machineDetected?: boolean;
+	currentTierReason?: string;
+}
+
+interface MachineInfo {
+	cores: number;
+	cpuModel: string;
+	totalRamGB: number;
+	freeRamGB: number;
+	gpuName: string;
+	hwEncoder: boolean;
+	platform: string;
+	osRelease: string;
+}
+
+interface MachineLoad {
+	cpuPercent: number;
+	memoryPressure01: number;
+	rssMB: number;
 }
 
 interface StudioProfile {
@@ -252,6 +279,8 @@ interface FluxerStudioApi {
 	engineStatus(): Promise<EngineStatus>;
 	openEditor(slotId: string): Promise<{ok: boolean; error?: string}>;
 	selfTest(): Promise<{checks: Array<{name: string; ok: boolean; detail: string}>}>;
+	machineInfo(): Promise<MachineInfo>;
+	machineLoad(): Promise<MachineLoad>;
 }
 
 function getStudioApi(): FluxerStudioApi | null {
@@ -280,6 +309,58 @@ const DISCORD_SETUP_GUIDE_JA: ReadonlyArray<string> = [
 ];
 
 const STUDIO_SEEN_KEY = 'fluxer-studio-tab-seen';
+
+// ---- Low-spec quality tiers (mirror fluxer_desktop/src/studio/QualityTier.ts) ----
+// Renderer cannot import desktop studio modules, so the tier table and the
+// detection thresholds are mirrored here; keep both in sync. Degradation
+// only ever touches scene/video/meter values — audio and mixer settings
+// are never changed by tier logic (audio continuity outranks visuals).
+
+type QualityTierName = 'high' | 'balanced' | 'low' | 'minimum';
+type QualityTierSetting = 'auto' | QualityTierName;
+
+const TIER_ORDER: ReadonlyArray<QualityTierName> = ['minimum', 'low', 'balanced', 'high'];
+const TIER_LABELS: Record<QualityTierSetting, string> = {
+	auto: '自動',
+	high: '高',
+	balanced: 'バランス',
+	low: '低',
+	minimum: '最低',
+};
+const TIER_TABLE: Record<
+	QualityTierName,
+	{sceneWidth: number; sceneHeight: number; sceneFps: number; videoBitrateKbps: number; meterFps: number; pluginWarnAbove: number}
+> = {
+	high: {sceneWidth: 1920, sceneHeight: 1080, sceneFps: 60, videoBitrateKbps: 12000, meterFps: 30, pluginWarnAbove: 16},
+	balanced: {sceneWidth: 1920, sceneHeight: 1080, sceneFps: 30, videoBitrateKbps: 6000, meterFps: 20, pluginWarnAbove: 12},
+	low: {sceneWidth: 1280, sceneHeight: 720, sceneFps: 30, videoBitrateKbps: 2500, meterFps: 15, pluginWarnAbove: 8},
+	minimum: {sceneWidth: 854, sceneHeight: 480, sceneFps: 15, videoBitrateKbps: 1200, meterFps: 10, pluginWarnAbove: 4},
+};
+
+const WEAK_GPU_PATTERN = /hd graphics|uhd graphics 6|llvmpipe|swiftshader|microsoft basic|mali-g[0-5]|adreno \(tm\) [0-5]/i;
+const DISCRETE_GPU_PATTERN = /geforce|rtx|gtx|radeon rx|radeon pro|intel arc|quadro/i;
+
+/** Mirror of detectInitialTier in QualityTier.ts (keep thresholds in sync). */
+function baseTierForMachine(cores: number, ramGB: number, gpuName: string, hwEncoder: boolean): QualityTierName {
+	if (cores <= 0 || ramGB <= 0) return 'low';
+	if (cores <= 2 || ramGB < 4) return 'minimum';
+	if (cores <= 4 || ramGB < 8) return 'low';
+	const weakGpu = WEAK_GPU_PATTERN.test(gpuName);
+	if (hwEncoder && !weakGpu && ramGB >= 16 && (cores >= 8 || DISCRETE_GPU_PATTERN.test(gpuName))) return 'high';
+	if (!hwEncoder && (cores < 8 || ramGB < 16)) return 'low';
+	if (weakGpu) return 'low';
+	return 'balanced';
+}
+
+function stepTier(tier: QualityTierName, delta: number): QualityTierName {
+	const index = TIER_ORDER.indexOf(tier);
+	return TIER_ORDER[Math.min(TIER_ORDER.length - 1, Math.max(0, index + delta))] ?? tier;
+}
+
+/** Software-only encode caps the applied tier one step lower. */
+function capTierForSoftware(tier: QualityTierName, hwEncoder: boolean | undefined): QualityTierName {
+	return hwEncoder === false ? stepTier(tier, -1) : tier;
+}
 
 // ---- Small form primitives (plain inputs, theme CSS variables) ----
 
@@ -460,6 +541,12 @@ export default function StudioTab(): React.ReactElement {
 	const [dirty, setDirty] = useState(false);
 	const [savedText, setSavedText] = useState('');
 	const [peaks, setPeaks] = useState<{voice: number; left: number; right: number} | null>(null);
+	const [machineNotice, setMachineNotice] = useState<string | null>(null);
+	const [effectiveTier, setEffectiveTier] = useState<QualityTierName | null>(null);
+	const [loadSample, setLoadSample] = useState<MachineLoad | null>(null);
+	const detectStartedRef = useRef(false);
+	const loadCountersRef = useRef({hot: 0, clear: 0});
+	const effectiveTierRef = useRef<QualityTierName | null>(null);
 	const profileRef = useRef<StudioProfile | null>(null);
 	const versionRef = useRef(0);
 	const autosaveTimer = useRef<number | null>(null);
@@ -605,6 +692,173 @@ export default function StudioTab(): React.ReactElement {
 		[api, profile, scheduleAutosave, setMsg],
 	);
 	saveRef.current = saveProfileNow;
+
+	// ---- Low-spec quality tier (detection, apply, auto degrade) ----
+	// Applying a tier writes only sceneWidth/Height/Fps, videoBitrateKbps
+	// and meterFps plus currentTierReason. Audio/mixer settings are never
+	// touched here.
+	const applyEffectiveTier = useCallback(
+		(tier: QualityTierName, reason: string, extra?: (settings: StudioSettings) => void) => {
+			effectiveTierRef.current = tier;
+			setEffectiveTier(tier);
+			update((draft) => {
+				const table = TIER_TABLE[tier];
+				draft.settings.sceneWidth = table.sceneWidth;
+				draft.settings.sceneHeight = table.sceneHeight;
+				draft.settings.sceneFps = table.sceneFps;
+				draft.settings.videoBitrateKbps = table.videoBitrateKbps;
+				draft.settings.meterFps = table.meterFps;
+				draft.settings.currentTierReason = reason;
+				extra?.(draft.settings);
+			});
+		},
+		[update],
+	);
+
+	const applyRequestedTier = useCallback(
+		(
+			requested: QualityTierName,
+			reason: string,
+			hwEncoder: boolean | undefined,
+			extra?: (settings: StudioSettings) => void,
+		) => {
+			const capped = capTierForSoftware(requested, hwEncoder);
+			const fullReason =
+				capped !== requested
+					? `${reason}（HWエンコード無効・ソフトウェアのため「${TIER_LABELS[requested]}」から1段下げて適用）`
+					: reason;
+			applyEffectiveTier(capped, fullReason, extra);
+		},
+		[applyEffectiveTier],
+	);
+
+	const detectMachine = useCallback(
+		async (initial: boolean): Promise<void> => {
+			if (!api) return;
+			try {
+				const info = await api.machineInfo();
+				if (!info || !(info.cores > 0) || !(info.totalRamGB > 0)) {
+					throw new Error('検出結果が不正です');
+				}
+				const selection = profileRef.current?.settings.qualityTier ?? 'auto';
+				update((draft) => {
+					draft.settings.detectedCores = info.cores;
+					draft.settings.detectedRamGB = info.totalRamGB;
+					draft.settings.detectedGpu = info.gpuName;
+					draft.settings.detectedHwEncoder = info.hwEncoder;
+					draft.settings.machineDetected = true;
+				});
+				const base = baseTierForMachine(info.cores, info.totalRamGB, info.gpuName, info.hwEncoder);
+				if (initial || selection === 'auto') {
+					applyRequestedTier(
+						selection === 'auto' ? base : selection,
+						initial
+							? `初回検出: ${info.cores}コア / RAM ${info.totalRamGB}GB から初期ティアを設定`
+							: `再検出: ${info.cores}コア / RAM ${info.totalRamGB}GB から自動ティアを設定`,
+						info.hwEncoder,
+					);
+				} else {
+					const eff = capTierForSoftware(selection, info.hwEncoder);
+					effectiveTierRef.current = eff;
+					setEffectiveTier(eff);
+				}
+				setMachineNotice(
+					`このPCを検出しました: ${info.cpuModel}（${info.cores}コア） / RAM ${info.totalRamGB}GB / GPU ${info.gpuName} / HWエンコード ${
+						info.hwEncoder ? '有効' : '無効（ソフトウェア）'
+					}。${initial ? '初期品質ティアを自動設定しました。変更はこのセクションでできます。' : ''}`,
+				);
+				setMsg('low-spec', 'マシン検出を保存しました。');
+			} catch (error) {
+				setMsg('low-spec', `マシン検出に失敗しました: ${String(error)}。ティアは手動で選べます。`, false);
+			}
+		},
+		[api, applyRequestedTier, setMsg, update],
+	);
+	const detectMachineRef = useRef(detectMachine);
+	detectMachineRef.current = detectMachine;
+
+	// First load: detect once and set the initial tier; afterwards just
+	// restore the effective-tier display from persisted settings.
+	useEffect(() => {
+		if (!profile || detectStartedRef.current) return;
+		detectStartedRef.current = true;
+		const s = profile.settings;
+		if (s.machineDetected) {
+			const selection = s.qualityTier ?? 'auto';
+			const requested =
+				selection === 'auto'
+					? baseTierForMachine(s.detectedCores ?? 0, s.detectedRamGB ?? 0, s.detectedGpu ?? '', s.detectedHwEncoder ?? false)
+					: selection;
+			const eff = capTierForSoftware(requested, s.detectedHwEncoder);
+			effectiveTierRef.current = eff;
+			setEffectiveTier(eff);
+		} else {
+			void detectMachineRef.current(true);
+		}
+	}, [profile]);
+
+	// Auto degrade/recover under sustained load (auto + unlocked only).
+	const pollMachineLoad = useCallback(async (): Promise<void> => {
+		if (!api) return;
+		const load = await api.machineLoad().catch(() => null);
+		if (!load) return;
+		setLoadSample(load);
+		const s = profileRef.current?.settings;
+		if (!s || (s.qualityTier ?? 'auto') !== 'auto' || s.qualityTierLocked) return;
+		const current = effectiveTierRef.current;
+		if (!current) return;
+		const counters = loadCountersRef.current;
+		const hot = load.cpuPercent >= 85 || load.memoryPressure01 >= 0.85;
+		if (hot) {
+			counters.clear = 0;
+			counters.hot += 1;
+			if (counters.hot >= 3) {
+				counters.hot = 0;
+				const lower = stepTier(current, -1);
+				if (lower !== current) {
+					applyEffectiveTier(
+						lower,
+						`自動降格: CPU ${load.cpuPercent}% / メモリ圧迫 ${Math.round(load.memoryPressure01 * 100)}% が続いたため「${TIER_LABELS[current]}」→「${TIER_LABELS[lower]}」（映像・メーターのみ、音声は不変）`,
+					);
+				}
+			}
+		} else if (load.cpuPercent < 60 && load.memoryPressure01 < 0.7) {
+			counters.hot = 0;
+			counters.clear += 1;
+			if (counters.clear >= 10) {
+				counters.clear = 0;
+				const ceiling = capTierForSoftware(
+					baseTierForMachine(s.detectedCores ?? 0, s.detectedRamGB ?? 0, s.detectedGpu ?? '', s.detectedHwEncoder ?? false),
+					s.detectedHwEncoder,
+				);
+				const higher = stepTier(current, 1);
+				if (TIER_ORDER.indexOf(current) < TIER_ORDER.indexOf(ceiling) && higher !== current) {
+					applyEffectiveTier(
+						higher,
+						`自動回復: 負荷が下がったため「${TIER_LABELS[current]}」→「${TIER_LABELS[higher]}」`,
+					);
+				}
+			}
+		} else {
+			// Moderate load: hold tier, reset streaks (AutoTierController).
+			counters.hot = 0;
+			counters.clear = 0;
+		}
+	}, [api, applyEffectiveTier]);
+	const pollMachineLoadRef = useRef(pollMachineLoad);
+	pollMachineLoadRef.current = pollMachineLoad;
+
+	const autoDegradeActive =
+		profile != null &&
+		(profile.settings.qualityTier ?? 'auto') === 'auto' &&
+		!profile.settings.qualityTierLocked &&
+		profile.settings.machineDetected === true;
+	useEffect(() => {
+		if (!autoDegradeActive) return;
+		loadCountersRef.current = {hot: 0, clear: 0};
+		const timer = window.setInterval(() => void pollMachineLoadRef.current(), 5000);
+		return () => window.clearInterval(timer);
+	}, [autoDegradeActive]);
 
 	const dismissGuide = useCallback(() => {
 		setShowGuide(false);
@@ -951,6 +1205,54 @@ export default function StudioTab(): React.ReactElement {
 		});
 	};
 
+	const tierSelection: QualityTierSetting = settings.qualityTier ?? 'auto';
+	const displayedTier: QualityTierName =
+		effectiveTier ??
+		capTierForSoftware(
+			tierSelection === 'auto'
+				? baseTierForMachine(
+						settings.detectedCores ?? 0,
+						settings.detectedRamGB ?? 0,
+						settings.detectedGpu ?? '',
+						settings.detectedHwEncoder ?? false,
+					)
+				: tierSelection,
+			settings.detectedHwEncoder,
+		);
+	const vst3SlotCount = profile.voiceFx.vst3Slots.length;
+	const pluginWarnAbove = TIER_TABLE[displayedTier].pluginWarnAbove;
+	const onTierSelectionChange = (value: QualityTierSetting): void => {
+		loadCountersRef.current = {hot: 0, clear: 0};
+		update((draft) => {
+			draft.settings.qualityTier = value;
+		});
+		if (value === 'auto') {
+			if (settings.machineDetected) {
+				applyRequestedTier(
+					baseTierForMachine(settings.detectedCores ?? 0, settings.detectedRamGB ?? 0, settings.detectedGpu ?? '', settings.detectedHwEncoder ?? false),
+					'自動（検出スペック基準）',
+					settings.detectedHwEncoder,
+				);
+			} else {
+				void detectMachine(false);
+			}
+		} else {
+			applyRequestedTier(value, '手動選択', settings.detectedHwEncoder);
+		}
+	};
+	const applyLowSpecPreset = (): void => {
+		loadCountersRef.current = {hot: 0, clear: 0};
+		const previousMeterFps = settings.meterFps;
+		update((draft) => {
+			draft.settings.qualityTier = 'low';
+		});
+		applyRequestedTier('low', '低スペックプリセット', settings.detectedHwEncoder, (s) => {
+			s.heavyEffectsOff = true;
+			s.meterFps = Math.min(previousMeterFps, TIER_TABLE.low.meterFps);
+		});
+		setMsg('low-spec', '低スペックプリセットを適用しました。');
+	};
+
 	const matrixInputs = [
 		...profile.sources.map((src) => ({id: src.id, name: src.name})),
 		...profile.buses.map((bus) => ({id: bus.id, name: `バス: ${bus.name}`})),
@@ -1026,6 +1328,7 @@ export default function StudioTab(): React.ReactElement {
 						['ミキサー', 'studio-mixer'],
 						['VST3', 'studio-vst3'],
 						['ゲート', 'studio-gate'],
+						['低スペック', 'studio-low-spec'],
 						['テスト', 'studio-test'],
 					].map(([label, id]) => (
 						<button key={id} type="button" className={styles.button} onClick={() => document.getElementById(id)?.scrollIntoView({behavior: 'smooth'})}>
@@ -2034,6 +2337,85 @@ export default function StudioTab(): React.ReactElement {
 						valueLabel={settings.voiceFxDryWet.toFixed(2)}
 						onChange={(v) => setSetting('voiceFxDryWet', v)}
 					/>
+				</Section>
+
+				<Section id="studio-low-spec" title="低スペック・品質ティア" defaultOpen>
+					<Note>
+						低スペックPCでも安定動作させるための品質ティアです。ティア変更・自動降格で変わるのは映像解像度・fps・ビットレート・メーター更新のみで、音声・ミキサー設定は変更しません（音声の継続を最優先します）。
+					</Note>
+					{machineNotice && (
+						<p className={styles.ok} role="status">
+							{machineNotice}
+						</p>
+					)}
+					<p className={styles.note}>
+						検出スペック:{' '}
+						{settings.machineDetected
+							? `${settings.detectedCores ?? '?'}コア / RAM ${settings.detectedRamGB ?? '?'}GB / GPU ${settings.detectedGpu || '不明'} / HWエンコード ${
+									settings.detectedHwEncoder ? '有効' : '無効（ソフトウェア）'
+								}`
+							: '未検出'}
+					</p>
+					<div className={styles.row}>
+						<Btn onClick={() => void detectMachine(false)}>再検出</Btn>
+					</div>
+					{settings.machineDetected && settings.detectedHwEncoder === false && (
+						<p className={styles.alert}>
+							⚠ HWエンコードが無効（ソフトウェアエンコード）のため、CPU負荷を抑える目的で適用ティアは選択より1段下げられます。
+						</p>
+					)}
+					<label className={styles.label}>
+						品質ティア
+						<select
+							className={styles.select}
+							value={tierSelection}
+							onChange={(e) => onTierSelectionChange(e.target.value as QualityTierSetting)}
+						>
+							<option value="auto">自動（検出スペック＋負荷で調整）</option>
+							<option value="high">高（1920x1080 / 60fps / 12000kbps）</option>
+							<option value="balanced">バランス（1920x1080 / 30fps / 6000kbps）</option>
+							<option value="low">低（1280x720 / 30fps / 2500kbps）</option>
+							<option value="minimum">最低（854x480 / 15fps / 1200kbps）</option>
+						</select>
+					</label>
+					<Check
+						label="ティアを固定（自動降格しない）"
+						checked={settings.qualityTierLocked ?? false}
+						onChange={(v) => setSetting('qualityTierLocked', v)}
+					/>
+					<Check
+						label="重い演出をオフ（シーン演出・アニメーション等）"
+						checked={settings.heavyEffectsOff ?? false}
+						onChange={(v) => setSetting('heavyEffectsOff', v)}
+					/>
+					<p className={styles.note} role="status">
+						現在の有効ティア: {TIER_LABELS[displayedTier]}（{settings.sceneWidth}x{settings.sceneHeight} /{' '}
+						{settings.sceneFps}fps / {settings.videoBitrateKbps}kbps / メーター{settings.meterFps}fps）
+						{settings.currentTierReason ? ` — 理由: ${settings.currentTierReason}` : ''}
+					</p>
+					{loadSample && tierSelection === 'auto' && !settings.qualityTierLocked && (
+						<Note>
+							負荷サンプル: CPU {loadSample.cpuPercent}% / メモリ圧迫{' '}
+							{Math.round(loadSample.memoryPressure01 * 100)}% / RSS {loadSample.rssMB}MB（5秒毎に測定。CPU
+							85%以上またはメモリ圧迫85%以上が3回続くと1段降格、負荷が下がった状態が10回続くと1段回復します）
+						</Note>
+					)}
+					<div className={styles.row}>
+						<Btn big onClick={applyLowSpecPreset}>
+							低スペックプリセットを適用
+						</Btn>
+					</div>
+					<Note>
+						プリセット: ティア「低」＋重い演出オフ＋メーターfps上限。未使用のサブシステム（通話外のVST3・DAWキャプチャ・シーン合成・メーター）は既存の電源管理で自動停止し、CPU/メモリを占有しません。
+					</Note>
+					{vst3SlotCount > pluginWarnAbove && (
+						<p className={styles.alert}>
+							⚠ VST3スロットが{vst3SlotCount}段あります。現在のティア「{TIER_LABELS[displayedTier]}
+							」の目安は{pluginWarnAbove}
+							段までです。プラグイン負荷で音声が不安定になる場合は段数を減らしてください（自動では無効化しません）。
+						</p>
+					)}
+					{msg('low-spec')}
 				</Section>
 
 				<Section title="シーン・画質設定">
