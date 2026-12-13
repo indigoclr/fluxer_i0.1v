@@ -61,7 +61,6 @@ import {
 import {buildSettingsDeviceOptions} from '@app/features/voice/utils/SettingsDeviceOptions';
 import {hasDeviceLabels, resolveEffectiveDeviceId} from '@app/features/voice/utils/VoiceDeviceManager';
 import {
-	VOICE_AUTOMATIC_GAIN_CONTROL_DESCRIPTOR,
 	VOICE_DIRECT_INPUT_PROFILE_DESCRIPTOR,
 	VOICE_FOCUSED_VOICE_PROFILE_DESCRIPTOR,
 	VOICE_INPUT_DEVICE_DESCRIPTOR,
@@ -95,7 +94,7 @@ const CUSTOM_DESCRIPTOR = msg({
 	comment: 'Voice input processing profile where the user configures processing manually.',
 });
 const CUSTOM_PROFILE_DESCRIPTION_DESCRIPTOR = msg({
-	message: 'Adjust echo cancellation and gain yourself.',
+	message: 'Adjust activity detection and stereo yourself.',
 	comment: 'Description for the custom profile option in the voice tab.',
 });
 const PUSH_TO_TALK_LIMITED_DESCRIPTOR = msg({
@@ -168,10 +167,6 @@ const resolvePushToTalkReleaseDelayInput = (
 		Math.abs(option.value - valueInMs) < Math.abs(nearest.value - valueInMs) ? option : nearest,
 	).value;
 };
-const AUTO_GAIN_DESCRIPTION_DESCRIPTOR = msg({
-	message: 'Evens out your mic volume so you are not too quiet.',
-	comment: 'Description for the automatic gain control toggle in the voice processing settings.',
-});
 const INPUT_AND_OUTPUT_DESCRIPTOR = msg({
 	message: 'Input and output',
 	comment: 'Subsection title in the voice tab. Keep it concise.',
@@ -192,7 +187,6 @@ export const VoiceTab: React.FC<VoiceTabProps> = observer(({voiceSettings}) => {
 		outputDeviceId,
 		inputVolume,
 		outputVolume,
-		autoGainControl,
 		vadThreshold,
 		vadAutoSensitivity,
 	} = voiceSettings;
@@ -415,16 +409,6 @@ export const VoiceTab: React.FC<VoiceTabProps> = observer(({voiceSettings}) => {
 			)}
 		</>
 	);
-	const renderAutoGainControlSwitch = () => (
-		<Switch
-			label={i18n._(VOICE_AUTOMATIC_GAIN_CONTROL_DESCRIPTOR)}
-			description={i18n._(AUTO_GAIN_DESCRIPTION_DESCRIPTOR)}
-			value={autoGainControl}
-			onChange={(value) => VoiceSettingsCommands.update({autoGainControl: value})}
-			ariaLabel={i18n._(VOICE_AUTOMATIC_GAIN_CONTROL_DESCRIPTOR)}
-			data-flx="user.voice-tab.render-auto-gain-control-switch.switch.update-auto-gain-control"
-		/>
-	);
 	const renderStereoMicrophoneSwitch = (dataFlx: string) =>
 		stereoMicrophoneAvailable && (
 			<Switch
@@ -478,7 +462,6 @@ export const VoiceTab: React.FC<VoiceTabProps> = observer(({voiceSettings}) => {
 				</div>
 			)}
 			{renderStereoMicrophoneSwitch('user.voice-tab.render-custom-profile.switch.set-stereo-microphone')}
-			{renderAutoGainControlSwitch()}
 		</div>
 	);
 	const devicesSectionTitle = i18n._(INPUT_AND_OUTPUT_DESCRIPTOR);
@@ -655,7 +638,6 @@ export const VoiceTab: React.FC<VoiceTabProps> = observer(({voiceSettings}) => {
 						{voiceProcessingMode === 'voice' && (
 							<div className={styles.profileSubSection} data-flx="user.voice-tab.profile-sub-section">
 								{renderPttControls()}
-								{renderAutoGainControlSwitch()}
 							</div>
 						)}
 						{voiceProcessingMode === 'studio' && stereoMicrophoneAvailable && (
@@ -679,7 +661,6 @@ export const VoiceTab: React.FC<VoiceTabProps> = observer(({voiceSettings}) => {
 						outputDeviceId: effectiveOutputDeviceId,
 						inputVolume,
 						outputVolume,
-						autoGainControl,
 						voiceProcessingMode,
 						stereoMicrophone: isStereoMicrophoneEnabled(),
 					}}
