@@ -218,6 +218,7 @@ interface StudioProfile {
 		voiceChannelId: string | null;
 		tokenSecretName: string;
 		gainDb: number;
+		notificationsEnabled?: boolean;
 	};
 	sampleRate: number;
 	vst3Blacklist: Array<string>;
@@ -304,6 +305,10 @@ interface DiscordActionResult<T> {
 interface DiscordBotStateInfo {
 	loggedIn: boolean;
 	botTag: string | null;
+	botId?: string | null;
+	applicationId?: string | null;
+	guildCount?: number;
+	presence?: string;
 	voiceGuildId: string | null;
 	voiceChannelId: string | null;
 	sending: boolean;
@@ -377,7 +382,8 @@ interface DiscordMessageInfo {
 interface FluxerStudioApi {
 	getProfile(): Promise<{profile: StudioProfile} | StudioProfile>;
 	saveProfile(profile: StudioProfile): Promise<SaveResult>;
-	discordStatus(): Promise<{hasToken: boolean; decryptable: boolean}>;
+	discordStatus(): Promise<{hasToken: boolean; decryptable: boolean; notificationsEnabled?: boolean}>;
+	discordValidate(): Promise<DiscordActionResult<DiscordBotStateInfo & {guildNames: Array<string>}>>;
 	setDiscordToken(token: string): Promise<{ok: boolean; error?: string}>;
 	clearDiscordToken(): Promise<unknown>;
 	discordInviteUrl(applicationId: string, preset?: string): Promise<{ok: boolean; url?: string; error?: string}>;
@@ -434,8 +440,10 @@ const DISCORD_SETUP_GUIDE_JA: ReadonlyArray<string> = [
 	'Bot タブで Add Bot し、Reset Token でトークンを発行してコピーします。',
 	'この画面にトークンを貼り付けます（暗号化してポータブルフォルダ内に保存され、平文では残りません）。',
 	'Application ID を入力すると招待URLが生成されます。ブラウザで開いて、対象サーバーへBotを招待します（基本権限はチャンネル表示・メッセージ送信／履歴表示・接続・発言のみ。モデレーション／管理操作は招待プリセットで必要権限だけ追加。管理者権限は要求しません）。',
-	'Discordの設定で開発者モードをONにし、サーバーとボイスチャンネルを右クリックしてIDをコピーし、ここに入力します。',
-	'「Botにログイン」すると招待済みサーバー／チャンネル／メンバー／ロールが一覧表示され、ボイス参加・音声送受信・メッセージ・モデレーション・チャンネル管理・Bot DMをこの画面から操作できます。Botはフレンド一覧や自分のDM・グループDMは扱えません（1:1は同じサーバーのユーザーへのBot DMのみ）。',
+	'接続テストでトークンを検証するとBot情報と参加サーバーが読み取れ、招待URLは検証済みClient IDから生成できます（Application ID手入力も可）。サーバー／チャンネルIDの手入力は任意です。',
+	'Bot操作は左下の「Discordモード」ボタンから専用画面へ遷移して行います。通知（メンション／Bot DM／ボイス参加）はDiscordモード外でも常時受け取れます。Botは常時オフライン表示（不可視・アクティビティなし、設定不可）で、オンラインはこのアプリ起動中のみです（ホスティングなし）。',
+	'特権インテント（GuildMembers／GuildPresences／MessageContent）は要求しません。未許可で要求するとログイン自体が失敗するため、メンバー全件・プレゼンス・本文が取得できない機能は理由付きで無効化／注記されます。必要な場合はDeveloper PortalのBot設定で有効化してください。',
+	'Botはフレンド一覧や自分のDM・グループDMは扱えません（1:1は同じサーバーのユーザーへのBot DMのみ）。自分のサーバー一覧（OAuth2 guilds）は必須ではなく将来の任意機能です。',
 ];
 
 const STUDIO_SEEN_KEY = 'fluxer-studio-tab-seen';
@@ -2207,6 +2215,49 @@ export default function StudioTab(): React.ReactElement {
 						接続状態: {discordConn}
 						{tokenStatus ? ` ／ ${tokenStatus.text}` : ''}
 					</p>
+					<Note>
+						Bot操作は左下の「Discordモード」ボタンから専用画面へ遷移してください（この設定はトークン入力用です）。
+						Botは常時オフライン表示（不可視・アクティビティなし）で、これは設定では変更できません。
+						オンラインはこのアプリ起動中のみです（外部ホスティングなし）。トークンはsafeStorageで暗号化保存され、
+						平文・ログ・外部送信はされません。
+					</Note>
+					<label className={styles.label}>
+						<input
+							type="checkbox"
+							checked={profile.discord.notificationsEnabled !== false}
+							onChange={(e) =>
+								update((draft) => {
+									draft.discord = {...draft.discord, notificationsEnabled: e.target.checked};
+								})
+							}
+						/>{' '}
+						通知を常時受け取る（トークン保存時はアプリ起動中に自動ログインし、メンション／Bot
+						DM／ボイス参加をDiscordモード外でも通知。ボイス参加・送信・投稿は明示操作のみ）
+					</label>
+					<div className={styles.row}>
+						<Btn
+							onClick={() => {
+								setMsg('discord', '接続テスト中…');
+								void api.discordValidate().then((result) => {
+									if (result.ok && result.data != null) {
+										setDiscordBot(result.data);
+										setDiscordConn(`ログイン済み（${result.data.botTag ?? 'Bot'}）`);
+										if (result.data.applicationId) setAppId(result.data.applicationId);
+										setMsg(
+											'discord',
+											`接続テスト成功: ${result.data.botTag ?? 'Bot'}／参加サーバー${result.data.guildCount ?? 0}件${
+												result.data.guildNames.length > 0 ? `（${result.data.guildNames.join('、')}）` : ''
+											}。招待URLは検証済みClient IDから生成できます。`,
+										);
+									} else {
+										setMsg('discord', result.error ?? '接続テストに失敗しました。', false);
+									}
+								});
+							}}
+						>
+							接続テスト（トークン検証）
+						</Btn>
+					</div>
 					<ol className={styles.guide}>
 						{DISCORD_SETUP_GUIDE_JA.map((item, i) => (
 							<li key={i}>{item}</li>
@@ -2268,7 +2319,7 @@ export default function StudioTab(): React.ReactElement {
 								});
 							}}
 						>
-							招待URLを表示
+							招待URLを表示（検証済みClient IDでも可）
 						</Btn>
 					</div>
 					{inviteUrl && (
