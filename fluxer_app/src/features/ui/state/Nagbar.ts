@@ -89,7 +89,6 @@ export class Nagbar implements NagbarSettings {
 	priceAnnouncementDismissed: Record<string, boolean> = {};
 	legacyPriceOptInDismissed: Record<string, boolean> = {};
 	visionaryMfaDismissed = false;
-	buildEnvironmentDismissedThisSession = false;
 	scheduledMaintenanceDismissalVersion = 0;
 	unclaimedAccountDismissedThisSession = false;
 	forceEmailVerification = false;
@@ -219,10 +218,6 @@ export class Nagbar implements NagbarSettings {
 		this.scheduledMaintenanceDismissalVersion++;
 	}
 
-	dismissBuildEnvironmentNagbar(): void {
-		this.buildEnvironmentDismissedThisSession = true;
-	}
-
 	dismissUnclaimedAccountForSession(): void {
 		this.unclaimedAccountDismissedThisSession = true;
 	}
@@ -288,7 +283,6 @@ export class Nagbar implements NagbarSettings {
 		this.priceAnnouncementDismissed = {};
 		this.legacyPriceOptInDismissed = {};
 		this.visionaryMfaDismissed = false;
-		this.buildEnvironmentDismissedThisSession = false;
 		this.unclaimedAccountDismissedThisSession = false;
 		this.forceEmailVerification = false;
 		this.forceAccountLimited = false;
