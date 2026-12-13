@@ -80,6 +80,12 @@ jobs:
           sudo apt-get install -y libfido2-dev libudev-dev libasound2-dev libdbus-1-dev libx11-dev libxkbcommon-dev libwayland-dev pkg-config
       - name: Install dependencies
         run: pnpm install --no-frozen-lockfile --filter 'fluxer_desktop...' --filter 'fluxer_app...'
+      - name: Build native studio engine
+        shell: pwsh
+        run: |
+          $target = if ('${{ matrix.arch }}' -eq 'arm64') { 'aarch64-pc-windows-msvc' } else { 'x86_64-pc-windows-msvc' }
+          rustup target add $target
+          node fluxer_desktop/scripts/build-studio-engine.mjs --target $target
       - name: Build unpacked app
         env:
           BUILD_CHANNEL: stable
