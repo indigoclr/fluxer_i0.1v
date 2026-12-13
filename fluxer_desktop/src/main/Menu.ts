@@ -3,7 +3,6 @@
 import {DESKTOP_APP_NAME} from '@electron/common/DesktopIdentity';
 import {registeredDesktopInstanceOrigins} from '@electron/main/DesktopOutboundHTTP';
 import {quitFromTray} from '@electron/main/DesktopTray';
-import {canCheckForUpdatesFromShell, checkForUpdatesFromShell} from '@electron/main/DesktopUpdatePrompt';
 import {onLocaleChange, t} from '@electron/main/MainI18n';
 import {openExternalDeduped} from '@electron/main/OpenExternal';
 import {buildTroubleshootingMenuItems} from '@electron/main/Troubleshooting';
@@ -18,15 +17,6 @@ import {app, type BaseWindow, BrowserWindow, Menu, type MenuItem, type MenuItemC
 
 const MACOS_HELP_MENU_TITLE_AUTODETECT_OPT_OUT = '\u200C';
 
-function checkForUpdatesItem(): MenuItemConstructorOptions {
-	return {
-		label: t('desktop.appMenu.checkForUpdates'),
-		click: () => {
-			void checkForUpdatesFromShell();
-		},
-	};
-}
-
 function buildTemplate(): Array<MenuItemConstructorOptions> {
 	const appName = DESKTOP_APP_NAME;
 	const isMac = process.platform === 'darwin';
@@ -39,7 +29,6 @@ function buildTemplate(): Array<MenuItemConstructorOptions> {
 					role: 'about',
 					label: t('desktop.appMenu.about', {appName}),
 				},
-				...(canCheckForUpdatesFromShell() ? [checkForUpdatesItem()] : []),
 				{type: 'separator'},
 				{
 					label: t('desktop.appMenu.preferences'),
@@ -234,7 +223,6 @@ function buildTemplate(): Array<MenuItemConstructorOptions> {
 			? `${t('desktop.appMenu.help')}${MACOS_HELP_MENU_TITLE_AUTODETECT_OPT_OUT}`
 			: t('desktop.appMenu.help'),
 		submenu: [
-			...(isMac || !canCheckForUpdatesFromShell() ? [] : [checkForUpdatesItem(), {type: 'separator' as const}]),
 			{
 				label: t('desktop.appMenu.website'),
 				click: async () => {
