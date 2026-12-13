@@ -2,6 +2,7 @@
 
 import {describe, expect, it} from 'vitest';
 import {
+	DISCORD_FIXED_PRESENCE,
 	discordInviteUrl,
 	isPlausibleApplicationId,
 	isPlausibleBotToken,
@@ -11,16 +12,17 @@ import {defaultStudioProfile} from './Types';
 import {applyDawSharePreset, classifyWindowsEndpoint, rankEndpointsForDawShare} from './WindowsAudio';
 
 describe('Windows endpoint classification', () => {
-	it('ranks ASIO loopback and virtual cable above WASAPI loopback', () => {
+	it('ranks ASIO loopback first and virtual cable last (unsupported)', () => {
 		const ranked = rankEndpointsForDawShare([
 			{id: 'a', name: 'Stereo Mix (Realtek Audio)', channels: 2},
 			{id: 'b', name: 'CABLE Output (VB-Audio Virtual Cable)', channels: 2},
 			{id: 'c', name: 'Loopback 1-2 (RME Fireface UCX)', channels: 2},
 			{id: 'd', name: 'Microphone (USB)', channels: 1},
 		]);
-		expect(ranked.map((e) => e.id)).toEqual(['c', 'b', 'a', 'd']);
+		expect(ranked.map((e) => e.id)).toEqual(['c', 'a', 'd', 'b']);
 		expect(ranked[0]?.hearsExclusiveDaw).toBe(true);
-		expect(ranked[2]?.hearsExclusiveDaw).toBe(false);
+		expect(ranked[1]?.hearsExclusiveDaw).toBe(false);
+		expect(ranked[3]?.hearsExclusiveDaw).toBe(false);
 	});
 
 	it('classifies Focusrite loopback as ASIO loopback', () => {
@@ -38,7 +40,9 @@ describe('DAW出力共有 preset', () => {
 		expect(profile.dawShare.inputKind).toBe('asio-loopback');
 		expect(profile.sources.find((s) => s.id === 'daw-share')?.name).toBe('DAW出力共有');
 		expect(profile.routes.some((r) => r.fromId === 'daw-share' && r.toId === 'fluxer-voice')).toBe(false);
-		expect(profile.routes.find((r) => r.id === 'route-live-discord')?.enabled).toBe(true);
+		// Discord sending is explicit-action only: preset preserves the
+		// default disabled state instead of force-enabling it.
+		expect(profile.routes.find((r) => r.id === 'route-live-discord')?.enabled).toBe(false);
 		// Idempotent
 		const again = applyDawSharePreset(profile, endpoint);
 		expect(again.routes).toHaveLength(profile.routes.length);
@@ -58,6 +62,14 @@ describe('Discord setup', () => {
 		expect(isPlausibleApplicationId('abc')).toBe(false);
 		expect(isPlausibleBotToken(`${'A'.repeat(24)}.${'b'.repeat(6)}.${'c'.repeat(38)}`)).toBe(true);
 		expect(isPlausibleBotToken('not-a-token')).toBe(false);
+	});
+
+	it('fixes presence invisible (not a setting) and defaults notifications on', () => {
+		expect(DISCORD_FIXED_PRESENCE).toEqual({status: 'invisible', activities: []});
+		const profile = defaultStudioProfile();
+		expect(profile.discord.notificationsEnabled).toBe(true);
+		// No presence field exists in the profile: it cannot be changed.
+		expect('presence' in profile.discord).toBe(false);
 	});
 
 	it('reports missing setup pieces', () => {
