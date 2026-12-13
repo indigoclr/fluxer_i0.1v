@@ -1211,6 +1211,8 @@ pub struct Strip {
     pub pan: f32,
     pub muted: bool,
     pub solo: bool,
+    /// Solo Safe: stays audible while other strips are soloed.
+    pub solo_safe: bool,
     /// Built-in preamp: linear input gain in percent (0-200, unity 100).
     /// Applied at the input, before inserts; always present and
     /// independent of the VST3 chain.
@@ -1227,6 +1229,7 @@ impl Default for Strip {
             pan: 0.0,
             muted: false,
             solo: false,
+            solo_safe: false,
             preamp_percent: 100.0,
             output_preamp_percent: 100.0,
         }
@@ -1250,7 +1253,7 @@ pub fn apply_preamp(block: &mut [f32], preamp_percent: f32) {
 
 /// Apply strip gain/pan/mute/solo into `out` (additive mix).
 pub fn mix_strip(strip: &Strip, any_solo: bool, input: &[f32], out: &mut [f32]) {
-    if strip.muted || (any_solo && !strip.solo) {
+    if strip.muted || (any_solo && !strip.solo && !strip.solo_safe) {
         return;
     }
     let gain = db_to_gain(strip.gain_db);
@@ -1282,6 +1285,58 @@ pub struct Resampler {
     phase: f64,             // fractional read position within history stream
     consumed: u64,          // total input frames appended
     emitted_base: u64,      // input-frame index of history[0]
+    /// Clock-drift correction in ppm: positive consumes input faster
+    /// (capture clock running fast relative to the 48 kHz tick).
+    drift_ppm: f64,
+}
+
+/// Clock-drift correction for one capture ring.
+///
+/// The capture device clock and the engine 48 kHz tick are independent
+/// crystals; even 50 ppm of drift fills or drains a ring by ~2.4
+/// frames/s, which without correction becomes a periodic drop-oldest
+/// or zero-fill click. This controller observes ring fill against a
+/// target and produces a smoothed resampler ratio correction
+/// (clamped to +-2000 ppm, far above real crystal drift but below
+/// audible pitch shift). It stays at zero until the ring first
+/// reaches the target (priming), so startup fill is not mistaken
+/// for a slow clock.
+pub struct DriftController {
+    target_frames: usize,
+    primed: bool,
+    correction_ppm: f64,
+}
+
+impl DriftController {
+    pub fn new(target_frames: usize) -> Self {
+        Self { target_frames: target_frames.max(1), primed: false, correction_ppm: 0.0 }
+    }
+
+    pub fn correction_ppm(&self) -> f64 {
+        self.correction_ppm
+    }
+
+    /// Feed the current ring fill; returns the correction to apply
+    /// to the resampler ratio.
+    pub fn update(&mut self, fill_frames: usize) -> f64 {
+        if !self.primed {
+            if fill_frames >= self.target_frames {
+                self.primed = true;
+            } else {
+                return 0.0;
+            }
+        }
+        let error = (fill_frames as f64 - self.target_frames as f64) / self.target_frames as f64;
+        // Deadband: +-2% of target is normal packet jitter.
+        let target_ppm = if error.abs() < 0.02 {
+            0.0
+        } else {
+            (error * 5000.0).clamp(-2000.0, 2000.0)
+        };
+        // Smooth so the ratio never steps audibly (tau ~50 updates).
+        self.correction_ppm += (target_ppm - self.correction_ppm) * 0.02;
+        self.correction_ppm
+    }
 }
 
 const SINC_RADIUS: usize = 16;
@@ -1294,7 +1349,18 @@ impl Resampler {
             phase: 0.0,
             consumed: 0,
             emitted_base: 0,
+            drift_ppm: 0.0,
         }
+    }
+
+    /// Apply a clock-drift correction (see DriftController). Clamped
+    /// so a bogus value can never pitch-shift the stream audibly.
+    pub fn set_drift_ppm(&mut self, ppm: f64) {
+        self.drift_ppm = if ppm.is_finite() { ppm.clamp(-2000.0, 2000.0) } else { 0.0 };
+    }
+
+    pub fn drift_ppm(&self) -> f64 {
+        self.drift_ppm
     }
 
     pub fn set_input_rate(&mut self, input_rate: u32) {
@@ -1329,7 +1395,7 @@ impl Resampler {
             self.history.push([sanitize(left), sanitize(right)]);
             self.consumed += 1;
         }
-        if self.input_rate == SAMPLE_RATE {
+        if self.input_rate == SAMPLE_RATE && self.drift_ppm.abs() < 1.0 {
             // Fast path: still go through history so rate switches are seamless.
             let available = self.history.len();
             for frame in self.history.drain(..available) {
@@ -1340,7 +1406,7 @@ impl Resampler {
             self.phase = 0.0;
             return;
         }
-        let step = self.input_rate as f64 / SAMPLE_RATE as f64;
+        let step = self.input_rate as f64 / SAMPLE_RATE as f64 * (1.0 + self.drift_ppm / 1_000_000.0);
         // Need SINC_RADIUS frames of lookahead.
         while self.phase + SINC_RADIUS as f64 + 1.0 < self.history.len() as f64 {
             let center = self.phase;
@@ -1536,6 +1602,52 @@ mod tests {
         resampler.process(&vec![0.1f32; 4800 * 2], 2, 0, &mut out);
         assert!(!out.is_empty());
         assert!(out.iter().all(|s| s.is_finite()));
+    }
+
+    #[test]
+    fn drift_controller_primes_then_corrects_both_directions() {
+        let mut controller = DriftController::new(960);
+        // Startup fill below target is not a slow clock.
+        assert_eq!(controller.update(100), 0.0);
+        assert_eq!(controller.update(959), 0.0);
+        // Primed at target; fill growing (fast capture clock) must
+        // produce a positive correction (consume input faster).
+        let mut ppm = 0.0;
+        for _ in 0..200 {
+            ppm = controller.update(1200);
+        }
+        assert!(ppm > 500.0 && ppm <= 2000.0, "ppm={ppm}");
+        // Fill draining (slow clock) reverses the correction.
+        for _ in 0..400 {
+            ppm = controller.update(600);
+        }
+        assert!(ppm < -500.0 && ppm >= -2000.0, "ppm={ppm}");
+        // Inside the deadband the correction decays toward zero.
+        for _ in 0..400 {
+            ppm = controller.update(960);
+        }
+        assert!(ppm.abs() < 50.0, "ppm={ppm}");
+    }
+
+    #[test]
+    fn resampler_drift_correction_changes_frame_count() {
+        // +2000 ppm consumes input faster: fewer output frames from
+        // the same input than the uncorrected resampler.
+        let input = vec![0.1f32; 48_000 * 2];
+        let mut plain = Resampler::new(48_000);
+        let mut plain_out = Vec::new();
+        plain.process(&input, 2, 0, &mut plain_out);
+        let mut corrected = Resampler::new(48_000);
+        corrected.set_drift_ppm(2000.0);
+        let mut corrected_out = Vec::new();
+        corrected.process(&input, 2, 0, &mut corrected_out);
+        assert!(corrected_out.len() < plain_out.len(), "{} vs {}", corrected_out.len(), plain_out.len());
+        assert!(corrected_out.iter().all(|s| s.is_finite()));
+        // Bogus corrections clamp instead of pitch-shifting.
+        corrected.set_drift_ppm(f64::NAN);
+        assert_eq!(corrected.drift_ppm(), 0.0);
+        corrected.set_drift_ppm(1e9);
+        assert_eq!(corrected.drift_ppm(), 2000.0);
     }
 
     #[test]
