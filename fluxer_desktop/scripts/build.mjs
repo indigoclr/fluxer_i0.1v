@@ -92,6 +92,13 @@ const electronExternals = [
 	'@fluxer/hardware-encoder',
 	'@fluxer/webauthn',
 	'hunspell-asm',
+	// Discord bot adapter: loaded at runtime from node_modules; its
+	// native DAVE binding (.node) cannot be bundled by esbuild.
+	'discord.js',
+	'@discordjs/voice',
+	'@snazzah/davey',
+	'prism-media',
+	'ffmpeg-static',
 ];
 class UnsupportedDesktopBuildArgumentError extends Error {
 	constructor(argument) {
