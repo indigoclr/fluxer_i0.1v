@@ -36,6 +36,7 @@ import type {User} from '@app/features/user/models/User';
 import UserSettings from '@app/features/user/state/UserSettings';
 import * as NicknameUtils from '@app/features/user/utils/NicknameUtils';
 import {LazyVoiceAudioSettingsMenu} from '@app/features/voice/components/LazyVoiceComponents';
+import {DiscordModeButton, DiscordModeHost} from '@app/features/voice/components/discord/DiscordMode';
 import {getStudioApi, StudioMixerButton, StudioMixerHost} from '@app/features/voice/components/mixer/StudioMixerPanel';
 import {VoiceConnectionStatus} from '@app/features/voice/components/VoiceConnectionStatus';
 import {getEffectiveAudioState} from '@app/features/voice/engine/VoiceEffectiveAudioState';
@@ -300,6 +301,9 @@ const UserAreaInner = observer(
 						)}
 					</div>
 				)}
+				{getStudioApi() != null && (
+					<DiscordModeButton data-flx="app.user-area.user-area-inner.discord-mode-button" />
+				)}
 				<div className={styles.userAreaContainer} data-flx="app.user-area.user-area-inner.user-area-container">
 					<Popout
 						data-flx="app.user-area.user-area-inner.popout"
@@ -519,6 +523,7 @@ const UserAreaInner = observer(
 					</div>
 				</div>
 			<StudioMixerHost data-flx="app.user-area.user-area-inner.studio-mixer-host" />
+			<DiscordModeHost data-flx="app.user-area.user-area-inner.discord-mode-host" />
 			</section>
 		);
 	},
