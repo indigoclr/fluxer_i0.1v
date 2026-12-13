@@ -307,6 +307,9 @@ interface DiscordBotStateInfo {
 	voiceGuildId: string | null;
 	voiceChannelId: string | null;
 	sending: boolean;
+	receiving?: boolean;
+	receivedBytes?: number;
+	lastSpeakerId?: string | null;
 	error: string | null;
 }
 interface DiscordGuildInfo {
@@ -318,19 +321,55 @@ interface DiscordChannelInfo {
 	id: string;
 	name: string;
 	kind: 'text' | 'voice' | 'other';
+	topic?: string | null;
+	slowmodeSeconds?: number | null;
+}
+interface DiscordRoleInfo {
+	id: string;
+	name: string;
+	position: number;
+	memberCount: number | null;
+	managed: boolean;
+}
+interface DiscordCapabilityInfo {
+	id: string;
+	labelJa: string;
+	klass: 'bot' | 'oauth2' | 'approval' | 'impossible';
+	available: boolean;
+	reasonJa: string;
+}
+interface DiscordOverviewInfo {
+	guildId: string;
+	botPermissions: Array<string>;
+	capabilities: Array<DiscordCapabilityInfo>;
+	roles: Array<DiscordRoleInfo>;
+	emojis: Array<{id: string; name: string; animated: boolean}>;
+	events: Array<{id: string; name: string; startsAt: string | null; channelId: string | null}>;
+	webhooks: Array<{id: string; name: string; channelId: string | null}>;
+	webhooksError: string | null;
+	invites: Array<{code: string; channelId: string | null; uses: number | null; expiresAt: string | null}>;
+	invitesError: string | null;
 }
 interface DiscordMemberInfo {
 	id: string;
 	displayName: string;
+	nickname?: string | null;
 	bot: boolean;
+	roleIds?: Array<string>;
+	isOwner?: boolean;
+	timeoutUntil?: string | null;
 	voiceChannelId: string | null;
 	voiceChannelName: string | null;
 	selfMute: boolean;
 	selfDeaf: boolean;
+	serverMute?: boolean;
 }
 interface DiscordMessageInfo {
 	id: string;
 	author: string;
+	authorId?: string | null;
+	own?: boolean;
+	pinned?: boolean;
 	content: string;
 	createdAt: string;
 }
@@ -341,7 +380,7 @@ interface FluxerStudioApi {
 	discordStatus(): Promise<{hasToken: boolean; decryptable: boolean}>;
 	setDiscordToken(token: string): Promise<{ok: boolean; error?: string}>;
 	clearDiscordToken(): Promise<unknown>;
-	discordInviteUrl(applicationId: string): Promise<{ok: boolean; url?: string; error?: string}>;
+	discordInviteUrl(applicationId: string, preset?: string): Promise<{ok: boolean; url?: string; error?: string}>;
 	classifyEndpoints(endpoints: unknown): Promise<Array<ClassifiedEndpoint>>;
 	applyDawSharePreset(endpoint: unknown): Promise<{profile: StudioProfile}>;
 	applyInputs(endpoints: unknown): Promise<{profile: StudioProfile}>;
@@ -358,6 +397,9 @@ interface FluxerStudioApi {
 	discordSetSending(enabled: boolean): Promise<DiscordActionResult<DiscordBotStateInfo>>;
 	discordSendMessage(channelId: string, content: string): Promise<DiscordActionResult<{messageId: string}>>;
 	discordMessages(channelId: string, limit: number): Promise<DiscordActionResult<Array<DiscordMessageInfo>>>;
+	discordOverview(guildId: string): Promise<DiscordActionResult<DiscordOverviewInfo>>;
+	discordAction(action: string, payload: unknown): Promise<DiscordActionResult<Record<string, unknown>>>;
+	discordSetReceiving(enabled: boolean): Promise<DiscordActionResult<DiscordBotStateInfo>>;
 	scanVst3(folders: Array<string>): Promise<Array<FoundPlugin>>;
 	updateActivity(activity: unknown): Promise<PowerPlan>;
 	powerPlan(): Promise<PowerPlan>;
@@ -391,9 +433,9 @@ const DISCORD_SETUP_GUIDE_JA: ReadonlyArray<string> = [
 	'Discord Developer Portal で New Application を作成します。',
 	'Bot タブで Add Bot し、Reset Token でトークンを発行してコピーします。',
 	'この画面にトークンを貼り付けます（暗号化してポータブルフォルダ内に保存され、平文では残りません）。',
-	'Application ID を入力すると招待URLが生成されます。ブラウザで開いて、対象サーバーへBotを招待します（権限はチャンネル表示・メッセージ送信／履歴表示・接続・発言のみ。管理者権限は不要です）。',
+	'Application ID を入力すると招待URLが生成されます。ブラウザで開いて、対象サーバーへBotを招待します（基本権限はチャンネル表示・メッセージ送信／履歴表示・接続・発言のみ。モデレーション／管理操作は招待プリセットで必要権限だけ追加。管理者権限は要求しません）。',
 	'Discordの設定で開発者モードをONにし、サーバーとボイスチャンネルを右クリックしてIDをコピーし、ここに入力します。',
-	'「Botにログイン」すると招待済みサーバー／チャンネル／メンバーが一覧表示され、参加・音声送信・メッセージ送信をこの画面から操作できます。Botはアカウントのフレンド一覧やDMは見られません（見えるのは招待されたサーバーとそのメンバーだけです）。',
+	'「Botにログイン」すると招待済みサーバー／チャンネル／メンバー／ロールが一覧表示され、ボイス参加・音声送受信・メッセージ・モデレーション・チャンネル管理・Bot DMをこの画面から操作できます。Botはフレンド一覧や自分のDM・グループDMは扱えません（1:1は同じサーバーのユーザーへのBot DMのみ）。',
 ];
 
 const STUDIO_SEEN_KEY = 'fluxer-studio-tab-seen';
@@ -591,11 +633,22 @@ function RangeField(props: {
 	);
 }
 
+function capAvailable(overview: DiscordOverviewInfo | null, id: string): boolean {
+	return overview?.capabilities.find((cap) => cap.id === id)?.available ?? false;
+}
+function capReason(overview: DiscordOverviewInfo | null, id: string): string {
+	const cap = overview?.capabilities.find((entry) => entry.id === id);
+	if (cap == null) return 'サーバーを選ぶと権限を確認できます。';
+	return cap.available ? cap.labelJa : cap.reasonJa;
+}
+
 function Btn(props: {
 	children: React.ReactNode;
 	onClick: () => void;
 	big?: boolean;
 	ariaLabel?: string;
+	disabled?: boolean;
+	title?: string;
 	/** Insert kind for colour coding; the button label always names the kind. */
 	insertKind?: string;
 }): React.ReactElement {
@@ -603,6 +656,8 @@ function Btn(props: {
 		<button
 			type="button"
 			aria-label={props.ariaLabel}
+			disabled={props.disabled}
+			title={props.title}
 			data-insert-kind={props.insertKind}
 			className={props.big ? `${styles.button} ${styles.bigButton}` : styles.button}
 			onClick={props.onClick}
@@ -1216,6 +1271,19 @@ export default function StudioTab(): React.ReactElement {
 	const [discordSelText, setDiscordSelText] = useState('');
 	const [discordDraft, setDiscordDraft] = useState('');
 	const [discordHistory, setDiscordHistory] = useState<Array<DiscordMessageInfo>>([]);
+	const [discordOverview, setDiscordOverview] = useState<DiscordOverviewInfo | null>(null);
+	const [discordSelMember, setDiscordSelMember] = useState('');
+	const [discordSelRole, setDiscordSelRole] = useState('');
+	const [discordSelMessage, setDiscordSelMessage] = useState('');
+	const [discordManualUserId, setDiscordManualUserId] = useState('');
+	const [discordDmDraft, setDiscordDmDraft] = useState('');
+	const [discordNewChannelName, setDiscordNewChannelName] = useState('');
+	const [discordNewChannelKind, setDiscordNewChannelKind] = useState<'text' | 'voice'>('text');
+	const [discordThreadName, setDiscordThreadName] = useState('');
+	const [discordTimeoutMinutes, setDiscordTimeoutMinutes] = useState(10);
+	const [discordSlowmode, setDiscordSlowmode] = useState(0);
+	const [discordInvitePreset, setDiscordInvitePreset] = useState('basic');
+	const [discordActionOutput, setDiscordActionOutput] = useState('');
 	const [dirty, setDirty] = useState(false);
 	const [savedText, setSavedText] = useState('');
 	const [peaks, setPeaks] = useState<{voice: number; left: number; right: number} | null>(null);
@@ -1233,6 +1301,40 @@ export default function StudioTab(): React.ReactElement {
 	const setMsg = useCallback((section: string, text: string, ok = true) => {
 		setMessages((prev) => ({...prev, [section]: {text, ok}}));
 	}, []);
+
+	// Discord Bot action runner: destructive actions confirm with the
+	// target named; the adapter re-checks permission + hierarchy.
+	const runDiscordAction = useCallback(
+		async (
+			action: string,
+			payload: Record<string, unknown>,
+			confirmText: string | null,
+			successText: string,
+		): Promise<void> => {
+			const api = getStudioApi();
+			if (api == null) return;
+			if (confirmText != null && !window.confirm(confirmText)) return;
+			const result = await api.discordAction(action, payload);
+			if (result.ok) {
+				setMsg('discord', successText);
+				const url = result.data?.url;
+				setDiscordActionOutput(typeof url === 'string' ? url : '');
+				if (typeof payload.guildId === 'string') {
+					const [channels, members, overview] = await Promise.all([
+						api.discordChannels(payload.guildId),
+						api.discordMembers(payload.guildId),
+						api.discordOverview(payload.guildId),
+					]);
+					if (channels.ok) setDiscordChannels(channels.data ?? []);
+					if (members.ok) setDiscordMembers(members.data ?? []);
+					if (overview.ok) setDiscordOverview(overview.data ?? null);
+				}
+			} else {
+				setMsg('discord', result.error ?? 'Botアクションに失敗しました。', false);
+			}
+		},
+		[setMsg],
+	);
 
 	const scheduleAutosave = useCallback(() => {
 		if (autosaveTimer.current != null) window.clearTimeout(autosaveTimer.current);
@@ -2146,10 +2248,22 @@ export default function StudioTab(): React.ReactElement {
 						Application ID
 						<input className={styles.input} inputMode="numeric" value={appId} onChange={(e) => setAppId(e.target.value)} />
 					</label>
+					<label className={styles.label}>
+						招待プリセット（最小権限。管理者は要求しません）
+						<select
+							className={styles.select}
+							value={discordInvitePreset}
+							onChange={(e) => setDiscordInvitePreset(e.target.value)}
+						>
+							<option value="basic">基本（表示・送信・履歴・接続・発言）</option>
+							<option value="moderation">モデレーション（＋削除／ピン／スレッド／キック／BAN／タイムアウト／ロール／移動／ミュート／招待）</option>
+							<option value="management">管理（＋チャンネル／ウェブフック／絵文字／イベント管理）</option>
+						</select>
+					</label>
 					<div className={styles.row}>
 						<Btn
 							onClick={() => {
-								void api.discordInviteUrl(appId).then((result) => {
+								void api.discordInviteUrl(appId, discordInvitePreset).then((result) => {
 									setInviteUrl(result.ok ? (result.url ?? '') : (result.error ?? ''));
 								});
 							}}
@@ -2235,9 +2349,10 @@ export default function StudioTab(): React.ReactElement {
 					</div>
 					{msg('discord')}
 					<Note>
-						Bot操作: ログインすると招待済みサーバー／チャンネル／メンバーを一覧でき、ボイス参加・Mix音声送信・テキスト送信をこの画面から操作できます。
-						Botはアカウントのフレンド一覧やDMは見られません。見えるのは招待されたサーバーとそのメンバーだけです。
-						参加とメッセージ送信は確認ダイアログの後にだけ実行されます。
+						Bot操作: ログインすると招待済みサーバー／チャンネル／メンバー／ロールを一覧でき、ボイス参加・音声送受信・メッセージ・
+						モデレーション・チャンネル管理・招待・ウェブフック・Bot DMをこの画面から操作できます。
+						Botはフレンド一覧や自分のDM・グループDMは扱えません。1:1は同じサーバーのユーザーへのBot DMのみで、専用／一時サーバーやチャンネルは作りません。
+						権限が無い操作は無効化され理由と対処が表示されます。破壊的操作は対象名を確認してから実行されます。
 					</Note>
 					<div className={styles.row}>
 						<Btn
@@ -2482,6 +2597,494 @@ export default function StudioTab(): React.ReactElement {
 										.join(' ／ ')}
 								</Note>
 							)}
+							{discordOverview && (
+								<>
+									<Note>
+										Bot権限: {discordOverview.botPermissions.join(', ') || '（取得できません）'}
+										／ロール: {discordOverview.roles.map((role) => `${role.name}(${role.position})`).join('、')}
+									</Note>
+									<Note>
+										絵文字: {discordOverview.emojis.map((emoji) => emoji.name).join('、') || 'なし'}／イベント:{' '}
+										{discordOverview.events
+											.map((event) => `${event.name}${event.startsAt ? ` ${event.startsAt}` : ''}`)
+											.join('、') || 'なし'}
+										／ウェブフック:{' '}
+										{discordOverview.webhooksError ??
+											(discordOverview.webhooks.map((hook) => hook.name).join('、') || 'なし')}
+										／招待:{' '}
+										{discordOverview.invitesError ??
+											(discordOverview.invites.map((invite) => invite.code).join('、') || 'なし')}
+									</Note>
+									<Note>
+										能力マトリクス:{' '}
+										{discordOverview.capabilities
+											.map(
+												(cap) =>
+													`${cap.available ? '✓' : '✗'}${cap.labelJa}${
+														cap.klass === 'bot' ? '' : `（${cap.klass}）`
+													}`,
+											)
+											.join(' ／ ')}
+									</Note>
+								</>
+							)}
+							<label className={styles.label}>
+								対象メンバー（同じサーバー。フレンド一覧は取得できません）
+								<select
+									className={styles.select}
+									value={discordSelMember}
+									onChange={(e) => setDiscordSelMember(e.target.value)}
+								>
+									<option value="">選択してください</option>
+									{discordMembers.map((member) => (
+										<option key={member.id} value={member.id}>
+											{member.displayName}
+											{member.bot ? ' [Bot]' : ''}
+											{member.isOwner ? ' [所有者]' : ''}
+											{member.voiceChannelName ? ` @${member.voiceChannelName}` : ''}
+											{member.serverMute ? '（サーバーミュート）' : ''}
+											{member.timeoutUntil ? '（タイムアウト中）' : ''}
+										</option>
+									))}
+								</select>
+							</label>
+							<label className={styles.label}>
+								対象ロール
+								<select
+									className={styles.select}
+									value={discordSelRole}
+									onChange={(e) => setDiscordSelRole(e.target.value)}
+								>
+									<option value="">選択してください</option>
+									{(discordOverview?.roles ?? []).map((role) => (
+										<option key={role.id} value={role.id}>
+											{role.name}（位置{role.position}）
+										</option>
+									))}
+								</select>
+							</label>
+							<div className={styles.row}>
+								<Btn
+									disabled={!capAvailable(discordOverview, 'role-assign') || !discordSelMember || !discordSelRole}
+									title={capReason(discordOverview, 'role-assign')}
+									onClick={() =>
+										void runDiscordAction(
+											'role-add',
+											{guildId: discordSelGuild, memberId: discordSelMember, roleId: discordSelRole},
+											`「${discordMembers.find((m) => m.id === discordSelMember)?.displayName}」にロール「${discordOverview?.roles.find((r) => r.id === discordSelRole)?.name}」を付与しますか？`,
+											'ロールを付与しました。',
+										)
+									}
+								>
+									ロール付与
+								</Btn>
+								<Btn
+									disabled={!capAvailable(discordOverview, 'role-assign') || !discordSelMember || !discordSelRole}
+									title={capReason(discordOverview, 'role-assign')}
+									onClick={() =>
+										void runDiscordAction(
+											'role-remove',
+											{guildId: discordSelGuild, memberId: discordSelMember, roleId: discordSelRole},
+											`「${discordMembers.find((m) => m.id === discordSelMember)?.displayName}」からロール「${discordOverview?.roles.find((r) => r.id === discordSelRole)?.name}」を剥奪しますか？`,
+											'ロールを剥奪しました。',
+										)
+									}
+								>
+									ロール剥奪
+								</Btn>
+								<Btn
+									disabled={!capAvailable(discordOverview, 'kick') || !discordSelMember}
+									title={capReason(discordOverview, 'kick')}
+									onClick={() =>
+										void runDiscordAction(
+											'member-kick',
+											{guildId: discordSelGuild, memberId: discordSelMember},
+											`「${discordMembers.find((m) => m.id === discordSelMember)?.displayName}」をキックしますか？`,
+											'キックしました。',
+										)
+									}
+								>
+									キック
+								</Btn>
+								<Btn
+									disabled={!capAvailable(discordOverview, 'ban') || !discordSelMember}
+									title={capReason(discordOverview, 'ban')}
+									onClick={() =>
+										void runDiscordAction(
+											'member-ban',
+											{guildId: discordSelGuild, memberId: discordSelMember},
+											`「${discordMembers.find((m) => m.id === discordSelMember)?.displayName}」をBANしますか？`,
+											'BANしました。',
+										)
+									}
+								>
+								BAN
+								</Btn>
+							</div>
+							<label className={styles.label}>
+								タイムアウト（分。0で解除、最大40320）
+								<input
+									className={styles.input}
+									type="number"
+									min={0}
+									max={40320}
+									value={discordTimeoutMinutes}
+									onChange={(e) => setDiscordTimeoutMinutes(Number(e.target.value))}
+								/>
+							</label>
+							<div className={styles.row}>
+								<Btn
+									disabled={!capAvailable(discordOverview, 'timeout') || !discordSelMember}
+									title={capReason(discordOverview, 'timeout')}
+									onClick={() =>
+										void runDiscordAction(
+											'member-timeout',
+											{guildId: discordSelGuild, memberId: discordSelMember, minutes: discordTimeoutMinutes},
+											`「${discordMembers.find((m) => m.id === discordSelMember)?.displayName}」を${discordTimeoutMinutes}分タイムアウトしますか？`,
+											'タイムアウトを設定しました。',
+										)
+									}
+								>
+									タイムアウト
+								</Btn>
+								<Btn
+									disabled={!capAvailable(discordOverview, 'member-move') || !discordSelMember || !discordSelVoice}
+									title={capReason(discordOverview, 'member-move')}
+									onClick={() =>
+										void runDiscordAction(
+											'member-move',
+											{
+												guildId: discordSelGuild,
+												memberId: discordSelMember,
+												destinationChannelId: discordSelVoice,
+											},
+											`「${discordMembers.find((m) => m.id === discordSelMember)?.displayName}」を選択中ボイスチャンネルへ移動しますか？`,
+											'メンバーを移動しました。',
+										)
+									}
+								>
+									ボイス移動
+								</Btn>
+								<Btn
+									disabled={!capAvailable(discordOverview, 'member-move') || !discordSelMember}
+									title={capReason(discordOverview, 'member-move')}
+									onClick={() =>
+										void runDiscordAction(
+											'member-disconnect',
+											{guildId: discordSelGuild, memberId: discordSelMember},
+											`「${discordMembers.find((m) => m.id === discordSelMember)?.displayName}」をボイスから切断しますか？`,
+											'ボイスから切断しました。',
+										)
+									}
+								>
+									ボイス切断
+								</Btn>
+								<Btn
+									disabled={!capAvailable(discordOverview, 'server-mute') || !discordSelMember}
+									title={capReason(discordOverview, 'server-mute')}
+									onClick={() => {
+										const member = discordMembers.find((m) => m.id === discordSelMember);
+										void runDiscordAction(
+											'member-server-mute',
+											{guildId: discordSelGuild, memberId: discordSelMember, muted: !(member?.serverMute ?? false)},
+											`「${member?.displayName}」をサーバー${member?.serverMute ? 'ミュート解除' : 'ミュート'}しますか？`,
+											'サーバーミュートを切り替えました。',
+										);
+									}}
+								>
+									サーバーミュート切替
+								</Btn>
+								<Btn
+									onClick={() => {
+										const nextReceiving = !(discordBot?.receiving ?? false);
+										void api.discordSetReceiving(nextReceiving).then((result) => {
+											if (result.ok) {
+												setDiscordBot(result.data ?? null);
+												setMsg(
+													'discord',
+													nextReceiving
+														? 'ボイス受信中です（発言者と受信量を表示。再生経路へは流しません）。'
+														: 'ボイス受信を停止しました。',
+												);
+											} else {
+												setMsg('discord', result.error ?? '受信切替に失敗しました。', false);
+											}
+										});
+									}}
+								>
+									{discordBot?.receiving ? 'ボイス受信を停止' : 'ボイス受信を開始'}
+								</Btn>
+							</div>
+							{discordBot?.receiving && (
+								<Note>
+									受信中: {discordBot.receivedBytes ?? 0} bytes／直近の発言者:{' '}
+									{discordMembers.find((m) => m.id === discordBot.lastSpeakerId)?.displayName ??
+										discordBot.lastSpeakerId ??
+										'（まだ発言なし）'}
+								</Note>
+							)}
+							<label className={styles.label}>
+								対象メッセージ（直近メッセージ取得後に選択）
+								<select
+									className={styles.select}
+									value={discordSelMessage}
+									onChange={(e) => setDiscordSelMessage(e.target.value)}
+								>
+									<option value="">選択してください</option>
+									{discordHistory.map((message) => (
+										<option key={message.id} value={message.id}>
+											{message.author}: {(message.content || '（本文なし）').slice(0, 60)}
+											{message.pinned ? ' [ピン]' : ''}
+										</option>
+									))}
+								</select>
+							</label>
+							<div className={styles.row}>
+								<Btn
+									disabled={!discordSelText || !discordSelMessage}
+									title={capReason(discordOverview, 'message-delete')}
+									onClick={() =>
+										void runDiscordAction(
+											'message-delete',
+											{guildId: discordSelGuild, channelId: discordSelText, messageId: discordSelMessage},
+											'選択したメッセージを削除しますか？',
+											'メッセージを削除しました。',
+										)
+									}
+								>
+									メッセージ削除
+								</Btn>
+								<Btn
+									disabled={!capAvailable(discordOverview, 'message-pin') || !discordSelText || !discordSelMessage}
+									title={capReason(discordOverview, 'message-pin')}
+									onClick={() =>
+										void runDiscordAction(
+											'message-pin',
+											{guildId: discordSelGuild, channelId: discordSelText, messageId: discordSelMessage},
+											null,
+											'ピン留めしました。',
+										)
+									}
+								>
+									ピン留め
+								</Btn>
+								<Btn
+									disabled={!capAvailable(discordOverview, 'message-pin') || !discordSelText || !discordSelMessage}
+									title={capReason(discordOverview, 'message-pin')}
+									onClick={() =>
+										void runDiscordAction(
+											'message-unpin',
+											{guildId: discordSelGuild, channelId: discordSelText, messageId: discordSelMessage},
+											null,
+											'ピン留めを解除しました。',
+										)
+									}
+								>
+									ピン解除
+								</Btn>
+							</div>
+							<label className={styles.label}>
+								スレッド名
+								<input
+									className={styles.input}
+									value={discordThreadName}
+									maxLength={100}
+									onChange={(e) => setDiscordThreadName(e.target.value)}
+								/>
+							</label>
+							<div className={styles.row}>
+								<Btn
+									disabled={!capAvailable(discordOverview, 'thread-create') || !discordSelText || !discordThreadName.trim()}
+									title={capReason(discordOverview, 'thread-create')}
+									onClick={() =>
+										void runDiscordAction(
+											'thread-create',
+											{
+												guildId: discordSelGuild,
+												channelId: discordSelText,
+												messageId: discordSelMessage || undefined,
+												name: discordThreadName,
+											},
+											null,
+											'スレッドを作成しました。',
+										)
+									}
+								>
+									スレッド作成
+								</Btn>
+								<Btn
+									disabled={!capAvailable(discordOverview, 'invite-create') || !discordSelText}
+									title={capReason(discordOverview, 'invite-create')}
+									onClick={() =>
+										void runDiscordAction(
+											'invite-create',
+											{guildId: discordSelGuild, channelId: discordSelText, maxAgeHours: 24, maxUses: 0},
+											null,
+											'招待リンクを作成しました（下に表示）。',
+										)
+									}
+								>
+									招待リンク作成（24時間）
+								</Btn>
+								<Btn
+									disabled={!capAvailable(discordOverview, 'webhook-manage') || !discordSelText}
+									title={capReason(discordOverview, 'webhook-manage')}
+									onClick={() =>
+										void runDiscordAction(
+											'webhook-create',
+											{guildId: discordSelGuild, channelId: discordSelText, name: 'Fluxer'},
+											'選択中テキストチャンネルにウェブフックを作成しますか？URLは秘密情報です。',
+											'ウェブフックを作成しました（URLは下に一度だけ表示、保存されません）。',
+										)
+									}
+								>
+									ウェブフック作成
+								</Btn>
+							</div>
+							{(discordOverview?.webhooks ?? []).length > 0 && (
+								<div className={styles.row}>
+									{discordOverview?.webhooks.map((hook) => (
+										<Btn
+											key={hook.id}
+											disabled={!capAvailable(discordOverview, 'webhook-manage')}
+											title={capReason(discordOverview, 'webhook-manage')}
+											onClick={() =>
+												void runDiscordAction(
+													'webhook-delete',
+													{guildId: discordSelGuild, webhookId: hook.id},
+													`ウェブフック「${hook.name}」を削除しますか？`,
+													'ウェブフックを削除しました。',
+												)
+											}
+										>
+											ウェブフック削除: {hook.name}
+										</Btn>
+									))}
+								</div>
+							)}
+							{discordActionOutput && <Note>{discordActionOutput}</Note>}
+							<label className={styles.label}>
+								新規チャンネル名
+								<input
+									className={styles.input}
+									value={discordNewChannelName}
+									maxLength={100}
+									onChange={(e) => setDiscordNewChannelName(e.target.value)}
+								/>
+							</label>
+							<label className={styles.label}>
+								新規チャンネル種別
+								<select
+									className={styles.select}
+									value={discordNewChannelKind}
+									onChange={(e) => setDiscordNewChannelKind(e.target.value as 'text' | 'voice')}
+								>
+									<option value="text">テキスト</option>
+									<option value="voice">ボイス</option>
+								</select>
+							</label>
+							<label className={styles.label}>
+								低速モード（秒。選択中テキストチャンネルへ適用、0で無効）
+								<input
+									className={styles.input}
+									type="number"
+									min={0}
+									max={21600}
+									value={discordSlowmode}
+									onChange={(e) => setDiscordSlowmode(Number(e.target.value))}
+								/>
+							</label>
+							<div className={styles.row}>
+								<Btn
+									disabled={!capAvailable(discordOverview, 'channel-manage') || !discordNewChannelName.trim()}
+									title={capReason(discordOverview, 'channel-manage')}
+									onClick={() =>
+										void runDiscordAction(
+											'channel-create',
+											{guildId: discordSelGuild, name: discordNewChannelName, kind: discordNewChannelKind},
+											`チャンネル「${discordNewChannelName}」を作成しますか？`,
+											'チャンネルを作成しました。',
+										)
+									}
+								>
+									チャンネル作成
+								</Btn>
+								<Btn
+									disabled={!capAvailable(discordOverview, 'channel-manage') || !discordSelText}
+									title={capReason(discordOverview, 'channel-manage')}
+									onClick={() =>
+										void runDiscordAction(
+											'channel-edit',
+											{
+												guildId: discordSelGuild,
+												channelId: discordSelText,
+												name: discordNewChannelName.trim() || undefined,
+												slowmodeSeconds: discordSlowmode,
+											},
+											null,
+											'チャンネルを編集しました（名前は入力時のみ変更）。',
+										)
+									}
+								>
+									チャンネル編集／低速モード
+								</Btn>
+								<Btn
+									disabled={!capAvailable(discordOverview, 'channel-manage') || !(discordSelText || discordSelVoice)}
+									title={capReason(discordOverview, 'channel-manage')}
+									onClick={() => {
+										const targetId = discordSelText || discordSelVoice;
+										const targetName = discordChannels.find((c) => c.id === targetId)?.name ?? targetId;
+										void runDiscordAction(
+											'channel-delete',
+											{guildId: discordSelGuild, channelId: targetId},
+											`チャンネル「${targetName}」を削除しますか？元に戻せません。`,
+											'チャンネルを削除しました。',
+										);
+									}}
+								>
+									チャンネル削除
+								</Btn>
+							</div>
+							<Note>
+								1:1 DM: Botから同じサーバーのユーザーへ直接送ります（専用サーバー・一時チャンネルは作りません）。
+								相手にはBotからのDMとして届き、相手がDMを閉じていると届きません。ユーザーID手入力でも共通サーバー所属を確認します。
+							</Note>
+							<label className={styles.label}>
+								DM宛先ユーザーID（手入力。空なら対象メンバー）
+								<input
+									className={styles.input}
+									inputMode="numeric"
+									value={discordManualUserId}
+									onChange={(e) => setDiscordManualUserId(e.target.value)}
+								/>
+							</label>
+							<label className={styles.label}>
+								DM本文
+								<input
+									className={styles.input}
+									value={discordDmDraft}
+									maxLength={2000}
+									onChange={(e) => setDiscordDmDraft(e.target.value)}
+								/>
+							</label>
+							<div className={styles.row}>
+								<Btn
+									disabled={!(discordManualUserId.trim() || discordSelMember) || !discordDmDraft.trim()}
+									onClick={() => {
+										const targetId = discordManualUserId.trim() || discordSelMember;
+										const targetName =
+											discordMembers.find((m) => m.id === targetId)?.displayName ?? targetId;
+										void runDiscordAction(
+											'dm-send',
+											{guildId: discordSelGuild, userId: targetId, content: discordDmDraft},
+											`「${targetName}」へBotとしてDMを送りますか？\n\n${discordDmDraft}`,
+											'DMを送信しました。',
+										).then(() => setDiscordDmDraft(''));
+									}}
+								>
+									Bot DMを送信
+								</Btn>
+							</div>
 						</>
 					)}
 				</Section>
