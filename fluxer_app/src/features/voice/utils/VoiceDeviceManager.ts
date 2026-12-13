@@ -679,7 +679,7 @@ class VoiceDeviceManager {
 					logger.debug('No labels found, requesting permissions via getUserMedia');
 					try {
 						const stream = await navigator.mediaDevices.getUserMedia({
-							audio: browserPermissionTypes.includes('audio'),
+							audio: browserPermissionTypes.includes('audio') ? {echoCancellation: false} : false,
 							video: browserPermissionTypes.includes('video'),
 						});
 						logger.debug('getUserMedia succeeded, stopping tracks');
