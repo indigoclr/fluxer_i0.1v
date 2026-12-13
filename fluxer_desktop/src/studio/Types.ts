@@ -372,7 +372,7 @@ export interface StudioProfile {
 	readonly dawShare: DawShareConfig;
 	readonly discord: DiscordBridgeConfig;
 	readonly sampleRate: number;
-	/** Crashed-plugin blacklist (classIds/paths), persisted across restarts. */
+	/** Crashed-plugin blacklist (classId|module keys; legacy classId/path), persisted. */
 	readonly vst3Blacklist: ReadonlyArray<string>;
 	readonly settings: StudioSettings;
 }
