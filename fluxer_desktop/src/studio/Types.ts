@@ -70,7 +70,8 @@ export interface Scene {
 	readonly placements: ReadonlyArray<SceneSourcePlacement>;
 }
 
-export type VoiceFxProcessorKind = 'gain' | 'high-pass' | 'eq' | 'compressor' | 'gate' | 'limiter';
+/** Gate only: other built-in processors were removed for lightness (2026-12-14). */
+export type VoiceFxProcessorKind = 'gate';
 
 export interface VoiceFxProcessor {
 	readonly id: string;
@@ -151,6 +152,11 @@ export interface StudioSettings {
 	readonly discordGainDb: number;
 	readonly voiceFxDryWet: number;
 	readonly voiceFxBypassed: boolean;
+	readonly gateEnabled: boolean;
+	readonly gateThresholdDb: number;
+	readonly gateAttackMs: number;
+	readonly gateHoldMs: number;
+	readonly gateReleaseMs: number;
 }
 
 export const DEFAULT_STUDIO_SETTINGS: StudioSettings = {
@@ -172,6 +178,11 @@ export const DEFAULT_STUDIO_SETTINGS: StudioSettings = {
 	discordGainDb: 0,
 	voiceFxDryWet: 1,
 	voiceFxBypassed: false,
+	gateEnabled: true,
+	gateThresholdDb: -45,
+	gateAttackMs: 2,
+	gateHoldMs: 100,
+	gateReleaseMs: 150,
 };
 
 export interface StudioProfile {
@@ -225,7 +236,20 @@ export function defaultStudioProfile(): StudioProfile {
 		],
 		scenes: [{id: 'scene-main', name: 'Main', placements: []}],
 		activeSceneId: 'scene-main',
-		voiceFx: {inputDeviceId: null, processors: [], vst3Slots: [], dryWet: 1, bypassed: false},
+		voiceFx: {
+			inputDeviceId: null,
+			processors: [
+				{
+					id: 'gate',
+					kind: 'gate',
+					enabled: true,
+					params: {thresholdDb: -45, attackMs: 2, holdMs: 100, releaseMs: 150},
+				},
+			],
+			vst3Slots: [],
+			dryWet: 1,
+			bypassed: false,
+		},
 		dawShare: {inputKind: 'asio-loopback', deviceId: null, channelPair: [0, 1]},
 		discord: {applicationId: null, guildId: null, voiceChannelId: null, tokenSecretName: 'discord-bot-token', gainDb: 0},
 		sampleRate: 48000,
