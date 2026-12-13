@@ -168,6 +168,41 @@ export function duplicateVst3Slot(
 	return addVst3Slot(slots, {...source, id: newSlotId});
 }
 
+/**
+ * Blacklist of plugins that crashed the scan/helper process, keyed by
+ * classId (preferred) or path. Blacklisted slots are bypassed and
+ * never loaded again until the user clears the entry; the call is
+ * never dropped because of a plugin.
+ */
+export class Vst3Blacklist {
+	private readonly entries = new Set<string>();
+
+	public constructor(initial: ReadonlyArray<string> = []) {
+		for (const entry of initial) this.entries.add(entry);
+	}
+
+	private key(slot: Vst3PluginSlot): string {
+		return slot.classId ?? slot.path;
+	}
+
+	public add(slot: Vst3PluginSlot): void {
+		this.entries.add(this.key(slot));
+	}
+
+	public has(slot: Vst3PluginSlot): boolean {
+		return this.entries.has(this.key(slot)) || this.entries.has(slot.path);
+	}
+
+	public clear(slot: Vst3PluginSlot): void {
+		this.entries.delete(this.key(slot));
+		this.entries.delete(slot.path);
+	}
+
+	public toJSON(): ReadonlyArray<string> {
+		return [...this.entries];
+	}
+}
+
 export type Vst3ChainStatus = 'idle' | 'loading' | 'active' | 'dry-bypass';
 
 export interface Vst3ChainState {
@@ -191,6 +226,7 @@ export class Vst3ChainController {
 	private pending = new Set<string>();
 	private latencyBySlot = new Map<string, number>();
 	private failed = new Set<string>();
+	public readonly blacklist = new Vst3Blacklist();
 
 	public constructor(transport: Vst3HelperTransport, options: {readonly timeoutMs?: number} = {}) {
 		this.transport = transport;
@@ -212,7 +248,7 @@ export class Vst3ChainController {
 			this.setState({status: 'idle', failedSlotIds: [], totalLatencySamples: 0, reason: '非アクティブ（通話外）のため全プラグインをバイパス中'});
 			return;
 		}
-		const active = slots.filter((slot) => slot.enabled && !slot.bypassed);
+		const active = slots.filter((slot) => slot.enabled && !slot.bypassed && !this.blacklist.has(slot));
 		this.pending = new Set(active.map((slot) => slot.id));
 		this.latencyBySlot.clear();
 		this.failed.clear();
@@ -297,6 +333,8 @@ export class Vst3ChainController {
 				// chain (10+ plugins) keeps working with the rest.
 				this.pending.delete(event.slotId);
 				this.failed.add(event.slotId);
+				const failedSlot = this.lastSlots.find((slot) => slot.id === event.slotId);
+				if (failedSlot != null) this.blacklist.add(failedSlot);
 				this.transport.send({type: 'set-bypass', slotId: event.slotId, bypassed: true});
 				if (this.pending.size === 0) {
 					if (this.timer != null) clearTimeout(this.timer);
