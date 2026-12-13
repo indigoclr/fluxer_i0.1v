@@ -11,7 +11,7 @@ contextBridge.exposeInMainWorld('fluxerStudio', {
 	clearDiscordToken: () => ipcRenderer.invoke('fluxer-studio:discord-clear-token'),
 	discordInviteUrl: (applicationId: string) => ipcRenderer.invoke('fluxer-studio:discord-invite-url', applicationId),
 	classifyEndpoints: (endpoints: unknown) => ipcRenderer.invoke('fluxer-studio:classify-endpoints', endpoints),
-	applyProToolsPreset: (endpoint: unknown) => ipcRenderer.invoke('fluxer-studio:apply-protools-preset', endpoint),
+	applyDawSharePreset: (endpoint: unknown) => ipcRenderer.invoke('fluxer-studio:apply-daw-preset', endpoint),
 	portableStatus: () => ipcRenderer.invoke('fluxer-studio:portable-status'),
 	discordConnect: () => ipcRenderer.invoke('fluxer-studio:discord-connect'),
 	discordDisconnect: () => ipcRenderer.invoke('fluxer-studio:discord-disconnect'),
@@ -21,4 +21,6 @@ contextBridge.exposeInMainWorld('fluxerStudio', {
 	clearBlacklist: () => ipcRenderer.invoke('fluxer-studio:clear-blacklist'),
 	engineStatus: () => ipcRenderer.invoke('fluxer-studio:engine-status'),
 	openEditor: (slotId: string) => ipcRenderer.invoke('fluxer-studio:open-editor', slotId),
+	applyInputs: (endpoints: unknown) => ipcRenderer.invoke('fluxer-studio:apply-inputs', endpoints),
+	selfTest: () => ipcRenderer.invoke('fluxer-studio:self-test'),
 });
