@@ -23,9 +23,8 @@
  * strips have both preamps; the master strip has the output preamp
  * only.
  *
- * Honest metering: the engine only reports voiceDb and live L/R levels,
- * so per-strip meters are bus approximations (labelled in the UI), not
- * per-input measurements. Pre/post metering, solo-safe dimming, send
+ * Metering: engine reports per-source levels (sources[]) plus voice/live
+ * bus levels; strips use their own source level, buses use bus levels. Pre/post metering, solo-safe dimming, send
  * pre/post + follow-pan and fader groups are profile/UI semantics;
  * engine-side enforcement is not verified here.
  */
@@ -153,6 +152,7 @@ export interface MixerProfileLike {
 }
 
 export interface MixerLevels {
+	sources?: Array<{sourceId: string; leftDb: number; rightDb: number; state: string}>;
 	voiceDb: number;
 	liveLeftDb: number;
 	liveRightDb: number;
@@ -2061,7 +2061,9 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 						const target = draft.strips.find((candidate) => candidate.sourceId === strip.sourceId);
 						if (target) Object.assign(target, patch);
 					}, immediate);
-				const stripLevelDb = isVoice ? (levels?.voiceDb ?? null) : liveMax;
+				const sourceLevel = levels?.sources?.find((entry) => entry.sourceId === strip.sourceId);
+				const stripLevelDb = sourceLevel != null ? Math.max(sourceLevel.leftDb, sourceLevel.rightDb) : isVoice ? (levels?.voiceDb ?? null) : liveMax;
+				const sourceState = props.engineRunning === false ? 'エンジン停止中（UI表示でモニター起動）' : sourceLevel == null ? '入力状態: エンジン未報告' : sourceLevel.state === 'signal' ? '入力: 信号あり' : sourceLevel.state === 'unrouted' ? '入力: 未ルーティング（送信先なし）' : sourceLevel.state === 'no-input' ? '入力: 未選択' : '入力: 無音（ASIO排他/未再生の可能性）';
 
 				// I/O input selector: voice = mic capture device, DAW =
 				// ①②③ three-group select. Other strips keep plain text.
@@ -2317,7 +2319,7 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 						onGroupChange={(groupId) => patchStrip({groupId}, true)}
 						monitorGainDb={strip.monitorGainDb}
 						onMonitorGainChange={(monitorGainDb) => patchStrip({monitorGainDb})}
-						stateLines={[engineLine, ...(silenceLine != null ? [silenceLine] : []), 'メーター: バス計測（近似）']}
+						stateLines={[engineLine, ...(silenceLine != null ? [silenceLine] : []), sourceState]}
 						inputEnabled={source?.enabled ?? true}
 						inputEnabledLabel={isDaw ? 'DAW Share入力' : '入力有効'}
 						onInputEnabledChange={
@@ -2403,7 +2405,7 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 						stateLines={[
 							engineLine,
 							bus.soloSafe === true ? 'Solo Safe 有効' : 'Solo Safe 無効',
-							bus.id === 'monitor-bus' || bus.id === 'record-bus' ? 'メーター: 未計測' : 'メーター: バス計測（近似）',
+							bus.id === 'monitor-bus' || bus.id === 'record-bus' ? 'メーター: 未計測' : 'メーター: バス計測',
 						]}
 						pan={bus.pan}
 						onPanChange={(pan) => patchBus({pan})}
