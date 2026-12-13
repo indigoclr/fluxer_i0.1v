@@ -3,7 +3,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {isolateBidiText} from '@electron/common/BidiIsolation';
-import {BUILD_CHANNEL, type BuildChannel} from '@electron/common/BuildChannel';
 import {getDesktopWindowBehaviorSettings} from '@electron/common/DesktopConfig';
 import {DESKTOP_APP_NAME} from '@electron/common/DesktopIdentity';
 import {createChildLogger} from '@electron/common/Logger';
@@ -19,12 +18,6 @@ import {
 } from '@electron/main/AccountEngineHost';
 import {buildAccountMenuEntries, buildAccountMenuItems, createRefreshThrottle} from '@electron/main/AccountMenu';
 import {getAppResourcesPath} from '@electron/main/DesktopDistributionPath';
-import {getDesktopUpdateState, observeDesktopUpdateState} from '@electron/main/DesktopUpdateGate';
-import {
-	canCheckForUpdatesFromShell,
-	checkForUpdatesFromShell,
-	startDesktopUpdateFromShell,
-} from '@electron/main/DesktopUpdatePrompt';
 import {readKdePanelDark, readKdePanelDarkSync, watchKdePanelTheme} from '@electron/main/KdePanelTheme';
 import {relaunchStableLaunchPath} from '@electron/main/LinuxLaunchPath';
 import {getLinuxDesktop} from '@electron/main/LinuxSession';
@@ -34,19 +27,9 @@ import {describeUnreadBadge} from '@electron/main/UnreadBadge';
 import {app, type BrowserWindow, clipboard, Menu, nativeImage, nativeTheme, Tray} from 'electron';
 
 const logger = createChildLogger('DesktopTray');
-const ICON_DIR_NAMES: Record<BuildChannel, string> = {
-	stable: 'icons-stable',
-	canary: 'icons-canary',
-	development: 'icons-development',
-};
-const TRAY_POSITION_GUIDS: Record<BuildChannel, string> = {
-	stable: '11c70c9f-a35d-4328-9040-f722dc5fa0a0',
-	canary: '1a39981b-b4cc-46a4-8f7e-9fce187110f5',
-	development: 'd0070fe2-067b-419c-af26-6fd197700d63',
-};
 const APP_NAME = DESKTOP_APP_NAME;
-const ICON_DIR_NAME = ICON_DIR_NAMES[BUILD_CHANNEL];
-const TRAY_POSITION_GUID = TRAY_POSITION_GUIDS[BUILD_CHANNEL];
+const ICON_DIR_NAME = 'icons-stable';
+const TRAY_POSITION_GUID = '11c70c9f-a35d-4328-9040-f722dc5fa0a0';
 
 interface DesktopTrayController {
 	createWindow: () => BrowserWindow;
@@ -530,24 +513,6 @@ function buildTrayMenu(): Menu {
 			click: () => runTrayMenuAction(() => dispatchTrayAction({action: 'toggle-custom-css'})),
 		});
 	}
-	const desktopUpdate = getDesktopUpdateState();
-	if (desktopUpdate.available) {
-		menuTemplate.push({
-			label: t(desktopUpdate.replacesShell === true ? 'desktop.tray.restartToUpdate' : 'desktop.tray.reloadToUpdate', {
-				appName: APP_NAME,
-			}),
-			click: () => runTrayMenuAction(startDesktopUpdateFromShell),
-		});
-	}
-	if (canCheckForUpdatesFromShell()) {
-		menuTemplate.push({
-			label: t('desktop.tray.checkForUpdates'),
-			click: () =>
-				runTrayMenuAction(() => {
-					void checkForUpdatesFromShell();
-				}),
-		});
-	}
 	if (trayState.buildInfo) {
 		menuTemplate.push({
 			label: t('desktop.tray.copyBuildInfo'),
@@ -696,7 +661,6 @@ export function initializeDesktopTray(nextController: DesktopTrayController): vo
 			watchKdePanelTheme(refreshKdePanelTheme);
 			refreshKdePanelTheme();
 		}
-		observeDesktopUpdateState(refreshDesktopTrayMenu);
 		onAccountEngineSummaries(accountMenuRefresh.schedule);
 	}
 }
