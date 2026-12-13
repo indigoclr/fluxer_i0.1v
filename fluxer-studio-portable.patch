@@ -1,7 +1,7 @@
 From 9001e5bc8f9444558a54bba1f9399634870a5260 Mon Sep 17 00:00:00 2001
 From: Muse <muse@localhost>
 Date: Sun, 13 Dec 2026 17:58:43 +0900
-Subject: [PATCH 1/8] feat(desktop): portable data foundation with host
+Subject: [PATCH 01/10] feat(desktop): portable data foundation with host
  isolation
 
 ---
@@ -904,7 +904,7 @@ index e30a181..0afe53e 100644
 From 917836e2d77c25c1d7a29f4eb21323d49827fbf7 Mon Sep 17 00:00:00 2001
 From: Muse <muse@localhost>
 Date: Sun, 13 Dec 2026 18:07:59 +0900
-Subject: [PATCH 2/8] feat(desktop): studio core for scenes, mixer, voice fx,
+Subject: [PATCH 02/10] feat(desktop): studio core for scenes, mixer, voice fx,
  daw share, discord
 
 ---
@@ -2708,7 +2708,7 @@ index 0000000..dae1023
 From 0deb1f3d7e96f5a62d1823d22f402656ca07996e Mon Sep 17 00:00:00 2001
 From: Muse <muse@localhost>
 Date: Sun, 13 Dec 2026 18:08:24 +0900
-Subject: [PATCH 3/8] feat(desktop): studio IPC and portable packaging script
+Subject: [PATCH 03/10] feat(desktop): studio IPC and portable packaging script
 
 ---
  fluxer_desktop/scripts/package-portable.mjs | 66 ++++++++++++++++++
@@ -2904,8 +2904,8 @@ index d88425d..330f8ad 100644
 From adfbd5daaec33fb1086189e99789fa15dcbe327c Mon Sep 17 00:00:00 2001
 From: Muse <muse@localhost>
 Date: Sun, 13 Dec 2026 18:15:23 +0900
-Subject: [PATCH 4/8] docs(desktop): studio portable design/status and portable
- release CI
+Subject: [PATCH 04/10] docs(desktop): studio portable design/status and
+ portable release CI
 
 ---
  .github/workflows/portable-release.yml | 74 ++++++++++++++++++++++++++
@@ -3074,7 +3074,7 @@ index 0000000..4c75b4c
 From 5c3a0ebc461ecd30601768b3dba184b6f255df4b Mon Sep 17 00:00:00 2001
 From: Muse <muse@localhost>
 Date: Sun, 13 Dec 2026 18:22:37 +0900
-Subject: [PATCH 5/8] docs(desktop): living specification and upstream
+Subject: [PATCH 05/10] docs(desktop): living specification and upstream
  maintenance guide
 
 ---
@@ -3313,7 +3313,7 @@ index 0000000..d01212d
 From d1c9408da6fb09f25fa3f9983a89b5687019d9cf Mon Sep 17 00:00:00 2001
 From: Muse <muse@localhost>
 Date: Sun, 13 Dec 2026 18:24:44 +0900
-Subject: [PATCH 6/8] feat(app): remove plutonium shop, gifts, neko, help
+Subject: [PATCH 06/10] feat(app): remove plutonium shop, gifts, neko, help
  centre, built-in noise suppression
 
 ---
@@ -297485,7 +297485,7 @@ index d01212d..fdf0a98 100644
 From e9873581a8398edfd3585a2bb58c02c5a1c763e9 Mon Sep 17 00:00:00 2001
 From: Muse <muse@localhost>
 Date: Sun, 13 Dec 2026 18:32:21 +0900
-Subject: [PATCH 7/8] feat(desktop): windows-first pro tools share preset,
+Subject: [PATCH 07/10] feat(desktop): windows-first pro tools share preset,
  discord bot token setup, studio window
 
 ---
@@ -298323,7 +298323,7 @@ index 0000000..156ecde
 From fe2a3575ff13461e13b92a745906ca6f0c29584e Mon Sep 17 00:00:00 2001
 From: Muse <muse@localhost>
 Date: Sun, 13 Dec 2026 18:32:43 +0900
-Subject: [PATCH 8/8] feat(desktop): discord bot voice adapter with encrypted
+Subject: [PATCH 08/10] feat(desktop): discord bot voice adapter with encrypted
  token and connection test
 
 ---
@@ -298552,6 +298552,337 @@ index 0f963db..dcab9e4 100644
 +	discordConnect: () => ipcRenderer.invoke('fluxer-studio:discord-connect'),
 +	discordDisconnect: () => ipcRenderer.invoke('fluxer-studio:discord-disconnect'),
  });
+-- 
+2.43.0
+
+
+From 65f9dcb5f8c534e01b3be20fcdeca0d235ba642b Mon Sep 17 00:00:00 2001
+From: Muse <muse@localhost>
+Date: Sun, 13 Dec 2026 09:50:03 +0000
+Subject: [PATCH 09/10] ci(desktop): windows-first portable release with
+ explicit rust setup
+
+---
+ .github/workflows/portable-release.yml | 47 +++++++++++++++++++-------
+ fluxer_desktop/docs/SPEC.md            | 13 +++++--
+ 2 files changed, 44 insertions(+), 16 deletions(-)
+
+diff --git a/.github/workflows/portable-release.yml b/.github/workflows/portable-release.yml
+index b58a3a4..e36567a 100644
+--- a/.github/workflows/portable-release.yml
++++ b/.github/workflows/portable-release.yml
+@@ -7,14 +7,37 @@
+ # provided as repository secrets and applied to the app BEFORE the
+ # portable ZIP is produced. Without them the artifacts are unsigned and
+ # will trigger SmartScreen / Gatekeeper warnings.
++#
++# Windows-first (2026-12-13): the default matrix is Windows x64/arm64
++# only, matching the current priority and avoiding private-repo Actions
++# minutes on platforms that cannot succeed yet:
++# - macOS stable builds set notarize: true in electron-builder.config.cjs
++#   and need Developer ID + notarization credentials.
++# - Linux packaging refuses to run without FLUXER_ELECTRON_DIST (patched
++#   Electron) or FLUXER_ALLOW_STOCK_ELECTRON=1.
++# To re-add them, restore matrix entries like:
++#   - {os: macos-latest, platform: mac, arch: universal,
++#      unpacked: dist-electron/mac-universal}
++#   - {os: ubuntu-latest, platform: linux, arch: x64,
++#      unpacked: dist-electron/linux-unpacked}  # + stock-electron env
++#   - {os: ubuntu-24.04-arm, platform: linux, arch: arm64,
++#      unpacked: dist-electron/linux-arm64-unpacked}
+ name: portable-release
+ 
+ on:
+   workflow_dispatch:
+     inputs:
+       version:
+-        description: Build version
++        description: 'Numeric build version, x.y.z only (e.g. 2026.1213.1). No leading v.'
+         required: true
++        default: '2026.1213.1'
++
++permissions:
++  contents: read
++
++concurrency:
++  group: portable-release
++  cancel-in-progress: false
+ 
+ jobs:
+   build:
+@@ -30,21 +53,19 @@ jobs:
+             platform: win
+             arch: arm64
+             unpacked: dist-electron/win-arm64-unpacked
+-          - os: macos-latest
+-            platform: mac
+-            arch: universal
+-            unpacked: dist-electron/mac-universal
+-          - os: ubuntu-latest
+-            platform: linux
+-            arch: x64
+-            unpacked: dist-electron/linux-unpacked
+-          - os: ubuntu-24.04-arm
+-            platform: linux
+-            arch: arm64
+-            unpacked: dist-electron/linux-arm64-unpacked
+     runs-on: ${{ matrix.os }}
++    timeout-minutes: 120
+     steps:
+       - uses: actions/checkout@v4
++      # scripts/build.mjs shells out to cargo (fluxer-ci helper and the
++      # native addons) and the renderer build needs the wasm32 target,
++      # so the pinned Rust toolchain must be installed explicitly;
++      # runner images do not guarantee it.
++      - name: Set up Rust toolchain
++        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
++        with:
++          toolchain: '1.100.1'
++          targets: wasm32-unknown-unknown
+       - uses: pnpm/action-setup@v4
+       - uses: actions/setup-node@v4
+         with:
+diff --git a/fluxer_desktop/docs/SPEC.md b/fluxer_desktop/docs/SPEC.md
+index 1f771fb..b2fd2b5 100644
+--- a/fluxer_desktop/docs/SPEC.md
++++ b/fluxer_desktop/docs/SPEC.md
+@@ -114,9 +114,15 @@ instead of blocking, so work in progress is never lost.
+   staged folder + `.portable` marker + `data/` + `PORTABLE.md` →
+   ZIP + `.sha256`. Signing must happen before packaging; the script
+   never modifies inside the app bundle.
+-- `.github/workflows/portable-release.yml`: Windows/macOS/Linux,
+-  x64/arm64 (mac universal). Unsigned until Azure Trusted Signing /
+-  Apple Developer ID credentials are provided as CI secrets.
++- `.github/workflows/portable-release.yml`: Windows-first matrix
++  (x64/arm64) with the pinned Rust toolchain (1.100.1 + wasm32 target)
++  installed explicitly, since `scripts/build.mjs` shells out to cargo.
++  macOS (needs Developer ID + notarization credentials) and Linux
++  (needs patched Electron via `FLUXER_ELECTRON_DIST`, or
++  `FLUXER_ALLOW_STOCK_ELECTRON=1`) entries are documented in the
++  workflow header for re-adding. Unsigned until Azure Trusted Signing
++  credentials are provided as CI secrets. The version input must be
++  numeric x.y.z.
+ 
+ ## 6. Not yet implemented / unverified
+ 
+@@ -150,6 +156,7 @@ instead of blocking, so work in progress is never lost.
+ 
+ ## 7. Change log
+ 
++- 2026-12-13: portable-release CI made Windows-first (x64/arm64) with explicit Rust setup; mac/Linux entries parked with their prerequisites documented in the workflow header.
+ - 2026-12-13: Windows-first completion (Pro Tools preset, Discord token entry, studio window, unsigned-build note).
+ - 2026-12-13: spec created from the implemented patch series above.
+   Update this section with every behaviour change, newest first.
+-- 
+2.43.0
+
+
+From be0958f851673acf2e7452b289905ec99188ed16 Mon Sep 17 00:00:00 2001
+From: Muse <muse@localhost>
+Date: Sun, 13 Dec 2026 18:56:47 +0900
+Subject: [PATCH 10/10] feat(desktop): vst3 chain up to 16 slots with
+ per-plugin bypass
+
+---
+ fluxer_desktop/docs/SPEC.md                   |  6 +-
+ fluxer_desktop/src/studio/Vst3Host.ts         | 68 ++++++++++++++++---
+ .../src/studio/WindowsDiscord.test.ts         | 61 +++++++++++++++++
+ 3 files changed, 125 insertions(+), 10 deletions(-)
+
+diff --git a/fluxer_desktop/docs/SPEC.md b/fluxer_desktop/docs/SPEC.md
+index b2fd2b5..3cd321b 100644
+--- a/fluxer_desktop/docs/SPEC.md
++++ b/fluxer_desktop/docs/SPEC.md
+@@ -89,8 +89,10 @@ so it survives upstream renderer/main restructuring:
+   placements, live-share quality presets (48 kHz stereo).
+ - `Vst3Host.ts` — `.vst3` scanning, `moduleinfo.json` class IDs, slot
+   re-resolution by classId → path → name, helper-process protocol
+-  (JSON control + shared-memory audio), dry-bypass on load
+-  failure/crash/timeout (5 s). Plugins are never bundled or copied.
++  (JSON control + shared-memory audio), dry-bypass on helper
++  crash/timeout (5 s); a single plugin failing to load is bypassed
++  individually so long chains keep working. Chains hold up to 16
++  slots (requirement: 10+) with add/remove/reorder/duplicate. Plugins are never bundled or copied.
+ - `DawShare.ts` — per-OS input matrix with `hearsExclusiveDaw` flags.
+   Defaults: Windows ASIO loopback, macOS ScreenCaptureKit, Linux
+   PipeWire monitor. Mono channel pairs are rejected.
+diff --git a/fluxer_desktop/src/studio/Vst3Host.ts b/fluxer_desktop/src/studio/Vst3Host.ts
+index dae1023..3aeae8c 100644
+--- a/fluxer_desktop/src/studio/Vst3Host.ts
++++ b/fluxer_desktop/src/studio/Vst3Host.ts
+@@ -127,6 +127,47 @@ export interface Vst3HelperTransport {
+ 	dispose(): void;
+ }
+ 
++/** Maximum VST3 slots in one chain. Requirement: at least 10; we allow 16. */
++export const MAX_VST3_CHAIN_SLOTS = 16;
++
++export function addVst3Slot(
++	slots: ReadonlyArray<Vst3PluginSlot>,
++	slot: Vst3PluginSlot,
++): ReadonlyArray<Vst3PluginSlot> {
++	if (slots.length >= MAX_VST3_CHAIN_SLOTS) {
++		throw new Error(`VST3チェーンは最大${MAX_VST3_CHAIN_SLOTS}段までです。`);
++	}
++	return [...slots, slot];
++}
++
++export function removeVst3Slot(slots: ReadonlyArray<Vst3PluginSlot>, slotId: string): ReadonlyArray<Vst3PluginSlot> {
++	return slots.filter((slot) => slot.id !== slotId);
++}
++
++export function moveVst3Slot(
++	slots: ReadonlyArray<Vst3PluginSlot>,
++	slotId: string,
++	direction: -1 | 1,
++): ReadonlyArray<Vst3PluginSlot> {
++	const index = slots.findIndex((slot) => slot.id === slotId);
++	const target = index + direction;
++	if (index < 0 || target < 0 || target >= slots.length) return slots;
++	const next = [...slots];
++	const [moved] = next.splice(index, 1);
++	next.splice(target, 0, moved as Vst3PluginSlot);
++	return next;
++}
++
++export function duplicateVst3Slot(
++	slots: ReadonlyArray<Vst3PluginSlot>,
++	slotId: string,
++	newSlotId: string,
++): ReadonlyArray<Vst3PluginSlot> {
++	const source = slots.find((slot) => slot.id === slotId);
++	if (source == null) return slots;
++	return addVst3Slot(slots, {...source, id: newSlotId});
++}
++
+ export type Vst3ChainStatus = 'idle' | 'loading' | 'active' | 'dry-bypass';
+ 
+ export interface Vst3ChainState {
+@@ -149,6 +190,7 @@ export class Vst3ChainController {
+ 	private timer: ReturnType<typeof setTimeout> | null = null;
+ 	private pending = new Set<string>();
+ 	private latencyBySlot = new Map<string, number>();
++	private failed = new Set<string>();
+ 
+ 	public constructor(transport: Vst3HelperTransport, options: {readonly timeoutMs?: number} = {}) {
+ 		this.transport = transport;
+@@ -168,6 +210,7 @@ export class Vst3ChainController {
+ 		const active = slots.filter((slot) => slot.enabled && !slot.bypassed);
+ 		this.pending = new Set(active.map((slot) => slot.id));
+ 		this.latencyBySlot.clear();
++		this.failed.clear();
+ 		if (active.length === 0) {
+ 			this.setState({status: 'idle', failedSlotIds: [], totalLatencySamples: 0, reason: null});
+ 			return;
+@@ -208,7 +251,7 @@ export class Vst3ChainController {
+ 					if (this.timer != null) clearTimeout(this.timer);
+ 					this.setState({
+ 						status: 'active',
+-						failedSlotIds: [],
++						failedSlotIds: [...this.failed],
+ 						totalLatencySamples: [...this.latencyBySlot.values()].reduce((sum, value) => sum + value, 0),
+ 						reason: null,
+ 					});
+@@ -216,14 +259,23 @@ export class Vst3ChainController {
+ 				return;
+ 			}
+ 			case 'load-failed': {
++				// Partial bypass: only the failed slot is skipped so a long
++				// chain (10+ plugins) keeps working with the rest.
+ 				this.pending.delete(event.slotId);
+-				if (this.timer != null) clearTimeout(this.timer);
+-				this.setState({
+-					status: 'dry-bypass',
+-					failedSlotIds: [event.slotId],
+-					totalLatencySamples: 0,
+-					reason: `Plugin failed to load (${event.reason}); using dry input`,
+-				});
++				this.failed.add(event.slotId);
++				this.transport.send({type: 'set-bypass', slotId: event.slotId, bypassed: true});
++				if (this.pending.size === 0) {
++					if (this.timer != null) clearTimeout(this.timer);
++					const anyLoaded = this.latencyBySlot.size > 0;
++					this.setState({
++						status: anyLoaded ? 'active' : 'dry-bypass',
++						failedSlotIds: [...this.failed],
++						totalLatencySamples: [...this.latencyBySlot.values()].reduce((sum, value) => sum + value, 0),
++						reason: anyLoaded
++							? `一部のプラグインが読み込めずバイパスしました (${event.reason})`
++							: `Plugin failed to load (${event.reason}); using dry input`,
++					});
++				}
+ 				return;
+ 			}
+ 			case 'crashed': {
+diff --git a/fluxer_desktop/src/studio/WindowsDiscord.test.ts b/fluxer_desktop/src/studio/WindowsDiscord.test.ts
+index 156ecde..f335574 100644
+--- a/fluxer_desktop/src/studio/WindowsDiscord.test.ts
++++ b/fluxer_desktop/src/studio/WindowsDiscord.test.ts
+@@ -73,3 +73,64 @@ describe('Discord setup', () => {
+ 		expect(ok.ready).toBe(true);
+ 	});
+ });
++
++import {addVst3Slot, duplicateVst3Slot, MAX_VST3_CHAIN_SLOTS, moveVst3Slot, Vst3ChainController} from './Vst3Host';
++import type {Vst3HelperEvent, Vst3HelperRequest} from './Vst3Host';
++import type {Vst3PluginSlot} from './Types';
++
++describe('VST3 chain of 10+ plugins', () => {
++	const slot = (n: number): Vst3PluginSlot => ({
++		id: `slot-${n}`,
++		classId: null,
++		name: `Plugin ${n}`,
++		path: `C:/Program Files/Common Files/VST3/Plugin${n}.vst3`,
++		enabled: true,
++		bypassed: false,
++		stateBase64: null,
++	});
++
++	it('holds at least 10 slots and caps at 16', () => {
++		let slots: ReadonlyArray<Vst3PluginSlot> = [];
++		for (let i = 0; i < 12; i++) slots = addVst3Slot(slots, slot(i));
++		expect(slots).toHaveLength(12);
++		expect(MAX_VST3_CHAIN_SLOTS).toBeGreaterThanOrEqual(10);
++		for (let i = 12; i < MAX_VST3_CHAIN_SLOTS; i++) slots = addVst3Slot(slots, slot(i));
++		expect(() => addVst3Slot(slots, slot(99))).toThrow();
++	});
++
++	it('reorders and duplicates slots', () => {
++		const slots = [slot(0), slot(1), slot(2)];
++		expect(moveVst3Slot(slots, 'slot-2', -1).map((s) => s.id)).toEqual(['slot-0', 'slot-2', 'slot-1']);
++		expect(duplicateVst3Slot(slots, 'slot-1', 'slot-1-copy')).toHaveLength(4);
++	});
++
++	it('keeps a 12-plugin chain active when one plugin fails', () => {
++		const sent: Array<Vst3HelperRequest> = [];
++		let listener: ((event: Vst3HelperEvent) => void) | null = null;
++		const controller = new Vst3ChainController(
++			{
++				send: (request) => sent.push(request),
++				onEvent: (l) => {
++					listener = l;
++				},
++				dispose: () => {},
++			},
++			{timeoutMs: 1000},
++		);
++		const slots = Array.from({length: 12}, (_, i) => slot(i));
++		controller.loadChain(slots);
++		expect(sent.filter((r) => r.type === 'load')).toHaveLength(12);
++		for (const s of slots) {
++			listener?.(
++				s.id === 'slot-5'
++					? {type: 'load-failed', slotId: s.id, reason: 'broken'}
++					: {type: 'loaded', slotId: s.id, classId: 'x', latencySamples: 64},
++			);
++		}
++		const state = controller.getState();
++		expect(state.status).toBe('active');
++		expect(state.failedSlotIds).toEqual(['slot-5']);
++		expect(state.totalLatencySamples).toBe(11 * 64);
++		controller.dispose();
++	});
++});
 -- 
 2.43.0
 
