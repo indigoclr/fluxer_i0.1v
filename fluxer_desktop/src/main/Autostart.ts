@@ -4,7 +4,6 @@ import fs from 'node:fs';
 import {createRequire} from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
-import {BUILD_CHANNEL} from '@electron/common/BuildChannel';
 import {
 	DESKTOP_APP_NAME,
 	LEGACY_LINUX_DESKTOP_ENTRY_ID,
@@ -38,7 +37,6 @@ function getInitializedFilePath(): string {
 }
 
 function isInitialized(): boolean {
-	if (BUILD_CHANNEL === 'development') return true;
 	try {
 		return fs.existsSync(getInitializedFilePath());
 	} catch {
