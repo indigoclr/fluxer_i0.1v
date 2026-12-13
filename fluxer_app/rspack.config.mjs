@@ -572,11 +572,12 @@ function rejectRenamedBuildEnv() {
 }
 
 function resolveBuildChannel() {
-	const value = envString('BUILD_CHANNEL', 'canary').trim().toLowerCase();
-	if (value === 'stable' || value === 'canary' || value === 'development') {
+	// Stable-only portable build (2026-12-14): canary/development removed.
+	const value = envString('BUILD_CHANNEL', 'stable').trim().toLowerCase();
+	if (value === 'stable') {
 		return value;
 	}
-	throw new Error(`BUILD_CHANNEL must be stable, canary, or development, received ${JSON.stringify(value)}`);
+	throw new Error(`BUILD_CHANNEL must be stable in this build, received ${JSON.stringify(value)}`);
 }
 
 function resolveBuildInfo() {
