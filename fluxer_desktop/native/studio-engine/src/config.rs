@@ -80,6 +80,13 @@ pub struct DawConfig {
 
 #[derive(Clone, Debug)]
 pub struct RouteConfig { pub from_id: String, pub to_id: String, pub enabled: bool, pub gain_db: f32, pub muted: bool }
+
+/// Exception: output->input assignments (output loopback / app output /
+/// bus output as an input) are legitimate and kept. Only an assignment
+/// that actually closes a feedback loop is intervened on, by capping
+/// its effective gain here (mirrors FEEDBACK_LOOP_GAIN_CAP_DB in
+/// Mixer.ts); the assignment is never auto-disabled.
+pub const FEEDBACK_LOOP_GAIN_CAP_DB: f32 = -12.0;
 #[derive(Clone, Debug)]
 pub struct EngineConfig {
     pub routes: Vec<RouteConfig>,
@@ -371,8 +378,30 @@ impl EngineConfig {
     /// canonical paths so old profiles keep sounding.
     pub fn route_gain(&self, from: &str, to: &str) -> Option<f32> {
         if self.routes.is_empty() { return Some(0.0); }
-        self.routes.iter().find(|r| r.from_id == from && r.to_id == to)
-            .and_then(|r| if r.enabled && !r.muted { Some(r.gain_db) } else { None })
+        let route = self.routes.iter().find(|r| r.from_id == from && r.to_id == to)?;
+        if !route.enabled || route.muted { return None; }
+        Some(if self.route_in_feedback_loop(route) {
+            route.gain_db.min(FEEDBACK_LOOP_GAIN_CAP_DB)
+        } else {
+            route.gain_db
+        })
+    }
+    /// True when this enabled, unmuted route closes a loop back into
+    /// itself (directly or through other enabled, unmuted routes).
+    pub fn route_in_feedback_loop(&self, route: &RouteConfig) -> bool {
+        if !route.enabled || route.muted { return false; }
+        if route.from_id == route.to_id { return true; }
+        let mut visited: Vec<&str> = Vec::new();
+        let mut stack: Vec<&str> = vec![route.to_id.as_str()];
+        while let Some(node) = stack.pop() {
+            if node == route.from_id { return true; }
+            if visited.contains(&node) { continue; }
+            visited.push(node);
+            for next in self.routes.iter().filter(|r| r.enabled && !r.muted && r.from_id == node) {
+                stack.push(next.to_id.as_str());
+            }
+        }
+        false
     }
     pub fn slot_blacklisted(&self, slot: &SlotConfig) -> bool {
         // Built-in inserts cannot fail to load and are never
@@ -479,6 +508,36 @@ mod tests {
         assert_eq!(config.route_gain("daw-share-2", "live-bus"), None);
         assert_eq!(config.route_gain("voice-mic", "fluxer-voice"), None);
         assert_eq!(EngineConfig::default().route_gain("daw-share", "live-bus"), Some(0.0));
+    }
+
+    #[test]
+    fn feedback_loop_route_gain_capped_assignment_kept() {
+        // Output (bus) assigned back as an input forming a loop: kept
+        // and audible, but effective gain capped; non-loop output->input
+        // assignment is untouched.
+        let profile = json!({"routes": [
+            {"fromId":"live-bus","toId":"mix-bus","enabled":true,"gainDb":6},
+            {"fromId":"mix-bus","toId":"live-bus","enabled":true,"gainDb":0},
+            {"fromId":"daw-share","toId":"live-bus","enabled":true,"gainDb":3}
+        ]});
+        let config = EngineConfig::from_profile(&profile);
+        assert_eq!(config.route_gain("live-bus", "mix-bus"), Some(FEEDBACK_LOOP_GAIN_CAP_DB));
+        assert_eq!(config.route_gain("mix-bus", "live-bus"), Some(FEEDBACK_LOOP_GAIN_CAP_DB));
+        assert_eq!(config.route_gain("daw-share", "live-bus"), Some(3.0));
+        // Muting one leg breaks the loop and restores stored gain.
+        let muted = json!({"routes": [
+            {"fromId":"live-bus","toId":"mix-bus","enabled":true,"gainDb":6},
+            {"fromId":"mix-bus","toId":"live-bus","enabled":true,"gainDb":0,"muted":true}
+        ]});
+        let config = EngineConfig::from_profile(&muted);
+        assert_eq!(config.route_gain("live-bus", "mix-bus"), Some(6.0));
+        assert_eq!(config.route_gain("mix-bus", "live-bus"), None);
+        // Self-loop capped too.
+        let self_loop = json!({"routes": [
+            {"fromId":"live-bus","toId":"live-bus","enabled":true,"gainDb":12}
+        ]});
+        let config = EngineConfig::from_profile(&self_loop);
+        assert_eq!(config.route_gain("live-bus", "live-bus"), Some(FEEDBACK_LOOP_GAIN_CAP_DB));
     }
 
     #[test]
