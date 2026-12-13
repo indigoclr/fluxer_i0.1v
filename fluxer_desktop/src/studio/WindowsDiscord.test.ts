@@ -362,3 +362,63 @@ describe('48kHz resampling policy', () => {
 		expect(resampler.process(tone(48000, 440, 0.5)).length).toBe(48000);
 	});
 });
+
+import {
+	discordHierarchyAllows,
+	discordPresetPermissions,
+	DISCORD_CAPABILITY_MATRIX,
+	evaluateDiscordCapabilities,
+} from './DiscordCapabilities';
+
+describe('Discord Bot capabilities', () => {
+	it('invite presets are least-privilege and never Administrator', () => {
+		expect(discordPresetPermissions('basic')).toBe(3214336n);
+		for (const preset of ['basic', 'moderation', 'management'] as const) {
+			expect(discordPresetPermissions(preset) & (1n << 3n)).toBe(0n);
+		}
+		expect(discordPresetPermissions('moderation')).toBeGreaterThan(discordPresetPermissions('basic'));
+		expect(discordInviteUrl('123456789012345678', 'moderation')).toContain(
+			`permissions=${discordPresetPermissions('moderation').toString()}`,
+		);
+	});
+
+	it('matrix classifies friends/group DM honestly and has no temp channel', () => {
+		const byId = new Map(DISCORD_CAPABILITY_MATRIX.map((cap) => [cap.id, cap]));
+		expect(byId.get('friend-list')?.klass).toBe('approval');
+		expect(byId.get('group-dm')?.klass).toBe('impossible');
+		expect(byId.get('user-guild-list')?.klass).toBe('oauth2');
+		expect(byId.get('dm-same-server')?.klass).toBe('bot');
+		expect([...byId.keys()].some((id) => id.includes('temp'))).toBe(false);
+	});
+
+	it('evaluates availability from granted permissions with remedy', () => {
+		const basic = evaluateDiscordCapabilities(['ViewChannel', 'SendMessages', 'Connect', 'Speak']);
+		expect(basic.find((cap) => cap.id === 'message-send')?.available).toBe(true);
+		const kick = basic.find((cap) => cap.id === 'kick');
+		expect(kick?.available).toBe(false);
+		expect(kick?.reasonJa).toContain('キック');
+		expect(basic.find((cap) => cap.id === 'friend-list')?.available).toBe(false);
+		const admin = evaluateDiscordCapabilities(['Administrator']);
+		expect(admin.find((cap) => cap.id === 'kick')?.available).toBe(true);
+	});
+
+	it('hierarchy guard blocks owner, self and equal/higher roles', () => {
+		expect(
+			discordHierarchyAllows({botTopRolePosition: 5, targetTopRolePosition: 3, targetIsOwner: false}).allowed,
+		).toBe(true);
+		expect(
+			discordHierarchyAllows({botTopRolePosition: 5, targetTopRolePosition: 5, targetIsOwner: false}).allowed,
+		).toBe(false);
+		expect(
+			discordHierarchyAllows({botTopRolePosition: 5, targetTopRolePosition: 1, targetIsOwner: true}).allowed,
+		).toBe(false);
+		expect(
+			discordHierarchyAllows({
+				botTopRolePosition: 5,
+				targetTopRolePosition: 1,
+				targetIsOwner: false,
+				targetIsBotSelf: true,
+			}).allowed,
+		).toBe(false);
+	});
+});
