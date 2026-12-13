@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 const {execFile} = require('node:child_process');
-const {readFileSync} = require('node:fs');
+const {existsSync, readFileSync} = require('node:fs');
 const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
@@ -153,6 +153,21 @@ const targetArchs = electronArch && electronArch !== 'universal' ? [electronArch
 const macTargetArchs = targetNativeArch ? [targetNativeArch] : supportedTargetArchs;
 const winGameCaptureTargetArchs =
 	targetPlatform === 'win32' && targetNativeArch ? [targetNativeArch] : supportedTargetArchs;
+// Native studio engine (Rust, native/studio-engine). Built separately via
+// `pnpm build:studio-engine`, which copies the binary into dist-bin/.
+// Packaging must not fail when it has not been built yet — the app then
+// reports "engine binary not found" at runtime instead — so the
+// extraResources entry below is conditional on the file existing. The
+// binary in dist-bin/ must match the target platform/arch being packaged.
+const studioEngineBinaryName = targetPlatform === 'win32' ? 'studio-engine.exe' : 'studio-engine';
+const studioEngineDistBinDir = path.join(__dirname, 'native', 'studio-engine', 'dist-bin');
+const hasStudioEngineBinary = existsSync(path.join(studioEngineDistBinDir, studioEngineBinaryName));
+if (!hasStudioEngineBinary) {
+	console.warn(
+		`[fluxer] studio-engine binary not found at ${path.join(studioEngineDistBinDir, studioEngineBinaryName)}; ` +
+			'packaging without it (run `pnpm build:studio-engine` first for studio audio).',
+	);
+}
 const winTargets = [
 	{
 		target: 'dir',
@@ -1757,6 +1772,15 @@ module.exports = {
 		},
 		...(targetPlatform === 'darwin'
 			? [{from: `build_resources/${iconDir}/_compiled/Assets.car`, to: 'Assets.car'}]
+			: []),
+		...(hasStudioEngineBinary
+			? [
+					{
+						from: 'native/studio-engine/dist-bin/',
+						to: 'studio-engine',
+						filter: [studioEngineBinaryName],
+					},
+				]
 			: []),
 	],
 	asar: {
