@@ -11,6 +11,8 @@
  * or plugin licence must never be written into the profile as plain text.
  */
 
+import type {QualityTier} from '@electron/studio/QualityTier';
+
 export const STUDIO_PROFILE_VERSION = 1;
 
 export type StudioSourceKind =
@@ -250,6 +252,23 @@ export interface StudioSettings {
 	readonly audioShareEnabled: boolean;
 	readonly audioShareDestination: 'fluxer' | 'discord' | 'both';
 	readonly audioShareTrackName: string;
+	/**
+	 * Low-spec operation (QualityTier.ts): 'auto' = detected tier with
+	 * automatic degradation under pressure; a fixed tier is the ceiling.
+	 */
+	readonly qualityTier: 'auto' | QualityTier;
+	/** Manual lock: automatic degradation never changes the tier. */
+	readonly qualityTierLocked: boolean;
+	/** Low-spec preset: decorative/heavy effects off regardless of tier. */
+	readonly heavyEffectsOff: boolean;
+	/** First-run machine detection, shown in settings; 0/'' = not detected. */
+	readonly detectedCores: number;
+	readonly detectedRamGB: number;
+	readonly detectedGpu: string;
+	readonly detectedHwEncoder: boolean;
+	readonly machineDetected: boolean;
+	/** Why the current tier is in effect (user-visible, may be ''). */
+	readonly currentTierReason: string;
 }
 
 export const DEFAULT_STUDIO_SETTINGS: StudioSettings = {
@@ -305,6 +324,15 @@ export const DEFAULT_STUDIO_SETTINGS: StudioSettings = {
 	audioShareEnabled: false,
 	audioShareDestination: 'fluxer',
 	audioShareTrackName: 'オーディオ共有',
+	qualityTier: 'auto',
+	qualityTierLocked: false,
+	heavyEffectsOff: false,
+	detectedCores: 0,
+	detectedRamGB: 0,
+	detectedGpu: '',
+	detectedHwEncoder: false,
+	machineDetected: false,
+	currentTierReason: '',
 };
 
 export interface StudioProfile {
