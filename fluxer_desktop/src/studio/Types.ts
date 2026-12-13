@@ -45,6 +45,31 @@ export interface ChannelStrip {
 	readonly monitor: boolean;
 	readonly monitorGainDb: number;
 	readonly busAssignment: 'voice' | 'mix' | 'discord' | 'monitor';
+	/**
+	 * Built-in input preamp (always present, not removable): linear
+	 * gain 0-200%, default/unity 100% (50%=-6.0 dB, 150%=+3.5 dB,
+	 * 200%=+6.0 dB, 0%=silence), at the strip input before inserts.
+	 * Signal order: input -> input preamp -> inserts -> pre-fader
+	 * sends (ungated, for monitoring) -> mute -> fader -> gate ->
+	 * post-fader sends (gated, before the output preamp) -> output
+	 * preamp -> output. Gate threshold references the post-fader
+	 * level before the output preamp.
+	 */
+	readonly preampPercent?: number;
+	/**
+	 * Built-in output preamp: same 0-200% range, final trim after the
+	 * gate/post-fader sends, just before the output assignment. Trims
+	 * the main output only; send levels are unchanged.
+	 */
+	readonly outputPreampPercent?: number;
+	/**
+	 * Per-strip gate enable (input/bus strips only; master has no gate).
+	 * Gate parameters are the shared settings.gate* values. Default:
+	 * voice strip on, other input strips off.
+	 */
+	readonly gateEnabled?: boolean;
+	/** Linked-fader group ('A' | 'B' | 'C'); absent/null = ungrouped. */
+	readonly groupId?: string | null;
 }
 
 export interface StereoBus {
@@ -54,15 +79,35 @@ export interface StereoBus {
 	readonly muted: boolean;
 	readonly solo: boolean;
 	readonly pan: number;
+	/** Solo Safe: stays audible while other strips are soloed. */
+	readonly soloSafe?: boolean;
+	/** Per-bus gate enable (after the bus fader). Default off. */
+	readonly gateEnabled?: boolean;
+	/** Built-in input preamp percent 0-200 (default/unity 100). */
+	readonly preampPercent?: number;
+	/** Built-in output preamp percent 0-200 (default/unity 100). */
+	readonly outputPreampPercent?: number;
 }
 
-/** A single send: source or bus -> bus or destination. */
+/**
+ * A single send: source or bus -> bus or destination.
+ * Send semantics follow the mixer UI: a newly created send starts at
+ * -inf (gainDb <= -60); pre-fader sends tap before mute/fader/gate
+ * (ungated), post-fader sends tap after the gate and before the
+ * output preamp (gated, unaffected by the output trim); send pan may
+ * follow main pan.
+ */
 export interface Route {
 	readonly id: string;
 	readonly fromId: string;
 	readonly toId: string;
 	readonly enabled: boolean;
 	readonly gainDb: number;
+	readonly preFader?: boolean;
+	readonly followMainPan?: boolean;
+	/** -1 (full left) .. 0 (centre) .. 1 (full right). */
+	readonly pan?: number;
+	readonly muted?: boolean;
 }
 
 export interface SceneSourcePlacement {
@@ -171,6 +216,21 @@ export interface StudioSettings {
 	readonly gateReleaseMs: number;
 	readonly masterGainDb: number;
 	readonly masterMuted: boolean;
+	/** -1 (full left) .. 0 (centre) .. 1 (full right). */
+	readonly masterPan: number;
+	/** Master Solo Safe: master stays audible while strips are soloed. */
+	readonly masterSoloSafe: boolean;
+	/** Master output preamp percent 0-200 (master has no input preamp/gate). */
+	readonly masterOutputPreampPercent: number;
+	/** Mixer view (Mix Window Views style), shared by panel and settings tab. */
+	readonly mixerShowInserts: boolean;
+	readonly mixerShowSends: boolean;
+	readonly mixerShowIo: boolean;
+	readonly mixerShowState: boolean;
+	readonly mixerNarrow: boolean;
+	/** Metering point: 'pre' = post-insert/pre-fader, 'post' = what the output receives. */
+	readonly mixerMeterMode: 'pre' | 'post';
+	readonly mixerPeakHold: '3s' | 'infinite' | 'none';
 	readonly mixerPresets: ReadonlyArray<{name: string; stripsJson: string}>;
 	readonly maxTracks: number;
 	readonly trackFallback: 'mix' | 'none';
@@ -218,6 +278,16 @@ export const DEFAULT_STUDIO_SETTINGS: StudioSettings = {
 	gateReleaseMs: 150,
 	masterGainDb: 0,
 	masterMuted: false,
+	masterPan: 0,
+	masterSoloSafe: true,
+	masterOutputPreampPercent: 100,
+	mixerShowInserts: true,
+	mixerShowSends: true,
+	mixerShowIo: true,
+	mixerShowState: true,
+	mixerNarrow: false,
+	mixerMeterMode: 'post',
+	mixerPeakHold: '3s',
 	mixerPresets: [],
 	maxTracks: 8,
 	trackFallback: 'mix',
@@ -295,8 +365,8 @@ export function defaultStudioProfile(): StudioProfile {
 		version: STUDIO_PROFILE_VERSION,
 		sources: [voiceMic, dawShare],
 		strips: [
-			{sourceId: voiceMic.id, gainDb: 0, muted: false, solo: false, pan: 0, monitor: false, monitorGainDb: 0, busAssignment: 'mix'},
-			{sourceId: dawShare.id, gainDb: 0, muted: false, solo: false, pan: 0, monitor: false, monitorGainDb: 0, busAssignment: 'mix'},
+			{sourceId: voiceMic.id, gainDb: 0, muted: false, solo: false, pan: 0, monitor: false, monitorGainDb: 0, busAssignment: 'mix', preampPercent: 100, outputPreampPercent: 100, gateEnabled: true},
+			{sourceId: dawShare.id, gainDb: 0, muted: false, solo: false, pan: 0, monitor: false, monitorGainDb: 0, busAssignment: 'mix', preampPercent: 100, outputPreampPercent: 100, gateEnabled: false},
 		],
 		buses: [liveBus, ...extraBuses],
 		// Voice Mic goes to the Fluxer call only. DAW Share goes to the live
