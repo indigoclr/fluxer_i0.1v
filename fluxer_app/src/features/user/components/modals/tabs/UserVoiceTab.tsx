@@ -63,7 +63,6 @@ import {hasDeviceLabels, resolveEffectiveDeviceId} from '@app/features/voice/uti
 import {
 	VOICE_AUTOMATIC_GAIN_CONTROL_DESCRIPTOR,
 	VOICE_DIRECT_INPUT_PROFILE_DESCRIPTOR,
-	VOICE_ECHO_CANCELLATION_DESCRIPTOR,
 	VOICE_FOCUSED_VOICE_PROFILE_DESCRIPTOR,
 	VOICE_INPUT_DEVICE_DESCRIPTOR,
 	VOICE_INPUT_VOLUME_DESCRIPTOR,
@@ -193,7 +192,6 @@ export const VoiceTab: React.FC<VoiceTabProps> = observer(({voiceSettings}) => {
 		outputDeviceId,
 		inputVolume,
 		outputVolume,
-		echoCancellation,
 		autoGainControl,
 		vadThreshold,
 		vadAutoSensitivity,
@@ -480,13 +478,6 @@ export const VoiceTab: React.FC<VoiceTabProps> = observer(({voiceSettings}) => {
 				</div>
 			)}
 			{renderStereoMicrophoneSwitch('user.voice-tab.render-custom-profile.switch.set-stereo-microphone')}
-			<Switch
-				label={i18n._(VOICE_ECHO_CANCELLATION_DESCRIPTOR)}
-				value={echoCancellation}
-				onChange={(value) => VoiceSettingsCommands.update({echoCancellation: value})}
-				ariaLabel={i18n._(VOICE_ECHO_CANCELLATION_DESCRIPTOR)}
-				data-flx="user.voice-tab.render-custom-profile.switch.update--2"
-			/>
 			{renderAutoGainControlSwitch()}
 		</div>
 	);
@@ -688,7 +679,6 @@ export const VoiceTab: React.FC<VoiceTabProps> = observer(({voiceSettings}) => {
 						outputDeviceId: effectiveOutputDeviceId,
 						inputVolume,
 						outputVolume,
-						echoCancellation,
 						autoGainControl,
 						voiceProcessingMode,
 						stereoMicrophone: isStereoMicrophoneEnabled(),
