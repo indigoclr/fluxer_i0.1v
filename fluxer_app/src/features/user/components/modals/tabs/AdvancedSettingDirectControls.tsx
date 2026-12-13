@@ -37,7 +37,6 @@ import {
 } from '@app/features/user/components/modals/tabs/advanced_settings_tab/AdvancedChatControls';
 import {DeveloperModeControl} from '@app/features/user/components/modals/tabs/advanced_settings_tab/AdvancedClientDeveloperControls';
 import {
-	AutomaticUpdatesControl,
 	HardwareAccelerationControl,
 	NativeTitleBarControl,
 	SourceMapsControl,
@@ -346,10 +345,6 @@ export const AdvancedSettingControl = observer(({item}: {item: SearchableSetting
 		case 'advanced-hardware-acceleration':
 			return (
 				<HardwareAccelerationControl data-flx="user.advanced-setting-direct-controls.advanced-setting-control.hardware-acceleration-control" />
-			);
-		case 'advanced-automatic-updates':
-			return (
-				<AutomaticUpdatesControl data-flx="user.advanced-setting-direct-controls.advanced-setting-control.automatic-updates-control" />
 			);
 		default:
 			return null;
