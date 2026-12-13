@@ -192,6 +192,17 @@ function persistBlacklistedSlots(
 	}
 }
 
+/**
+ * App-quit teardown: stop the native studio engine immediately and
+ * disconnect the Discord Bot. Registered from index.ts will-quit so
+ * close-to-quit never leaves the engine/Bot running (2026-12-14).
+ */
+export function shutdownStudio(): void {
+	lastActivity = IDLE_ACTIVITY;
+	studioEngine.shutdownNow();
+	disconnectDiscordBot();
+}
+
 export function registerStudioIpcHandlers(): void {
 	if (registered) return;
 	registered = true;
