@@ -32,6 +32,13 @@
 	background-color: var(--background-tertiary);
 }
 
+.bannerTint {
+	position: absolute;
+	inset: 0;
+	display: block;
+	background-color: var(--background-tertiary);
+}
+
 .bannerImage {
 	position: absolute;
 	inset: 0;
