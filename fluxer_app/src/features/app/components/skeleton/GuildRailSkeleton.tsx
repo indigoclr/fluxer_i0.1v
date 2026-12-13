@@ -19,7 +19,6 @@ import Dimension from '@app/features/ui/state/Dimension';
 import {flxElementClassName} from '@app/lib/react';
 import {
 	ChatCircleIcon,
-	CompassIcon,
 	DownloadSimpleIcon,
 	type Icon,
 	type IconWeight,
@@ -424,13 +423,11 @@ function renderOrganizedItem(
 interface GuildRailSkeletonProps {
 	readonly isFluxerSelected: boolean;
 	readonly isFavoritesSelected: boolean;
-	readonly isDiscoverySelected: boolean;
 }
 
 export const GuildRailSkeleton: React.FC<GuildRailSkeletonProps> = ({
 	isFluxerSelected,
 	isFavoritesSelected,
-	isDiscoverySelected,
 }) => {
 	const [mountState] = useState(() => {
 		const rememberedLayout = getRememberedSkeletonGuildRailLayout();
@@ -455,7 +452,6 @@ export const GuildRailSkeleton: React.FC<GuildRailSkeletonProps> = ({
 		outageVisible,
 		organizedItems,
 		selectedItemIndex,
-		discoveryVisible,
 		addGuildVisible,
 		downloadVisible,
 	} = mountState.rail;
@@ -463,17 +459,16 @@ export const GuildRailSkeleton: React.FC<GuildRailSkeletonProps> = ({
 	const inlineDmPlaceholders = Array.from({length: inlineDmRowCount}, (_, index) => index);
 	const hasGuildItems = outageVisible || organizedItems.length > 0;
 	const fluxerIsLastTopRow = fluxerVisible && !favoritesVisible && inlineDmRowCount === 0;
-	const hasBottomRailButtons = discoveryVisible || addGuildVisible || downloadVisible;
+	const hasBottomRailButtons = addGuildVisible || downloadVisible;
 	const itemsEndWithoutGap = outageVisible && organizedItems.length === 0 && hasBottomRailButtons;
 	let guildsSectionTrailingGap: boolean;
-	if (discoveryVisible || addGuildVisible || downloadVisible) {
+	if (addGuildVisible || downloadVisible) {
 		guildsSectionTrailingGap = true;
 	} else {
 		guildsSectionTrailingGap = organizedItems.length > 0;
 	}
 	const topRowCount = (fluxerVisible ? 1 : 0) + (favoritesVisible ? 1 : 0) + inlineDmRowCount;
-	const bottomButtonCount =
-		(discoveryVisible ? 1 : 0) + (addGuildVisible ? 1 : 0) + (downloadVisible ? 1 : 0);
+	const bottomButtonCount = (addGuildVisible ? 1 : 0) + (downloadVisible ? 1 : 0);
 	const scrollTop = resolveDrawableRailScrollTopPx({
 		bottomButtonCount,
 		organizedItems,
@@ -548,14 +543,6 @@ export const GuildRailSkeleton: React.FC<GuildRailSkeletonProps> = ({
 								{outageVisible && <OutagePlaceholder data-flx="app.skeleton.guild-rail-skeleton.outage-placeholder" />}
 								{organizedItems.map((item, index) => renderOrganizedItem(item, index, selectedItemIndex))}
 							</flx-app-guild-rail-skeleton-items>
-						)}
-						{discoveryVisible && (
-							<RailActionButton
-								icon={CompassIcon}
-								weight="fill"
-								selected={isDiscoverySelected}
-								data-flx="app.skeleton.guild-rail-skeleton.rail-action-button"
-							/>
 						)}
 						{addGuildVisible && (
 							<RailActionButton icon={PlusIcon} data-flx="app.skeleton.guild-rail-skeleton.rail-action-button--2" />
