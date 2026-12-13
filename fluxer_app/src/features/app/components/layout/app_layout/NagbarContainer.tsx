@@ -3,7 +3,6 @@
 import {type NagbarState, NagbarType} from '@app/features/app/components/layout/app_layout/AppLayoutTypes';
 import styles from '@app/features/app/components/layout/app_layout/NagbarContainer.module.css';
 import {AccountLimitedNagbar} from '@app/features/app/components/layout/app_layout/nagbars/AccountLimitedNagbar';
-import {BuildEnvironmentNagbar} from '@app/features/app/components/layout/app_layout/nagbars/BuildEnvironmentNagbar';
 import {ConnectionNagbar} from '@app/features/app/components/layout/app_layout/nagbars/ConnectionNagbar';
 import {CorruptedInstallationNagbar} from '@app/features/app/components/layout/app_layout/nagbars/CorruptedInstallationNagbar';
 import {CustomCssOffNagbar} from '@app/features/app/components/layout/app_layout/nagbars/CustomCssOffNagbar';
@@ -43,7 +42,6 @@ class UnexpectedNagbarTypeError extends Error {
 }
 
 const NAGBARS: Record<NagbarType, NagbarEntry> = {
-	[NagbarType.BUILD_ENVIRONMENT]: {Component: BuildEnvironmentNagbar},
 	[NagbarType.CONNECTION]: {Component: ConnectionNagbar},
 	[NagbarType.CORRUPTED_INSTALLATION]: {Component: CorruptedInstallationNagbar},
 	[NagbarType.TERMS_ACCEPTANCE]: {Component: TermsAcceptanceNagbar},
