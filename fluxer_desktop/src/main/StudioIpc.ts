@@ -38,8 +38,11 @@ import {
 	getDiscordGuildOverview,
 	performDiscordAction,
 	setDiscordReceiving,
+	getDiscordNotifications,
 	loginDiscordBot,
 	pushDiscordPcm,
+	setDiscordNotificationSink,
+	validateDiscordToken,
 	sendDiscordMessage,
 	setDiscordSending,
 } from '@electron/main/DiscordBotAdapter';
@@ -90,6 +93,8 @@ export const STUDIO_IPC_CHANNELS = Object.freeze({
 	discordOverview: 'fluxer-studio:discord-overview',
 	discordAction: 'fluxer-studio:discord-action',
 	discordSetReceiving: 'fluxer-studio:discord-set-receiving',
+	discordValidate: 'fluxer-studio:discord-validate',
+	discordNotifications: 'fluxer-studio:discord-notifications',
 	updateActivity: 'fluxer-studio:update-activity',
 	powerPlan: 'fluxer-studio:power-plan',
 	clearBlacklist: 'fluxer-studio:clear-blacklist',
@@ -406,6 +411,38 @@ export function registerStudioIpcHandlers(): void {
 		return profile;
 	};
 
+	// Discord always-on notifications: Gateway events broadcast to every
+	// window so the renderer can badge/toast outside Discord mode and
+	// open Discord mode at the relevant channel on click.
+	setDiscordNotificationSink((notification) => {
+		for (const win of BrowserWindow.getAllWindows()) {
+			if (!win.isDestroyed()) {
+				win.webContents.send('fluxer-studio:discord-notification', notification);
+			}
+		}
+	});
+	// Token-only, no hosting: with a saved token + notifications enabled
+	// the bot logs in at app start (fixed invisible presence) and is
+	// online only while the app runs. Explicit disconnect suppresses
+	// auto-login until the user logs in / validates again.
+	let discordAutoLoginSuppressed = false;
+	const maybeAutoLoginDiscord = (reason: string): void => {
+		if (discordAutoLoginSuppressed || getDiscordBotState().loggedIn) return;
+		try {
+			const profile = currentProfile();
+			if (profile.discord.notificationsEnabled === false) return;
+			if (getStudioSecret(dataBase(), profile.discord.tokenSecretName) == null) return;
+		} catch {
+			return;
+		}
+		void loginDiscordBot().then((result) => {
+			if (result.ok) logger.info('Discord bot auto-login for notifications', {reason});
+			else logger.warn('Discord bot auto-login failed', {reason, error: result.error});
+		});
+	};
+	const autoLoginTimer = setTimeout(() => maybeAutoLoginDiscord('app-start'), 3000);
+	autoLoginTimer.unref?.();
+
 	ipcMain.handle(STUDIO_IPC_CHANNELS.getProfile, () => {
 		const loaded = loadStudioProfile(dataBase());
 		cachedProfile = loaded.profile;
@@ -421,6 +458,7 @@ export function registerStudioIpcHandlers(): void {
 		cachedProfile = profile;
 		studioEngine.configure(profile);
 		broadcastBridgeState();
+		if (profile.discord.notificationsEnabled !== false) maybeAutoLoginDiscord('profile-save');
 		if (problems.length > 0) {
 			logger.warn('Saved studio profile with routing problems for the UI to surface', {problems});
 		}
@@ -521,28 +559,48 @@ export function registerStudioIpcHandlers(): void {
 	ipcMain.handle(STUDIO_IPC_CHANNELS.discordStatus, () => ({
 		hasToken: hasStudioSecret(dataBase(), tokenName()),
 		decryptable: getStudioSecret(dataBase(), tokenName()) != null,
+		notificationsEnabled: currentProfile().discord.notificationsEnabled !== false,
+		// Fixed invisible presence, app-running only. Not settings.
+		presence: 'invisible' as const,
+		onlineOnlyWhileAppRuns: true,
+		state: getDiscordBotState(),
 	}));
 	ipcMain.handle(STUDIO_IPC_CHANNELS.discordSetToken, (_event, raw: unknown) => {
 		if (typeof raw !== 'string' || !isPlausibleBotToken(raw)) {
 			return {ok: false, error: 'トークンの形式が正しくありません。Developer Portalで発行したBotトークンを貼り付けてください。'};
 		}
 		try {
+			// Replace any session using the old token; the token itself is
+			// only written to encrypted storage, never logged/returned.
+			if (getDiscordBotState().loggedIn) disconnectDiscordBot();
 			setStudioSecret(dataBase(), tokenName(), raw.trim());
+			discordAutoLoginSuppressed = false;
+			maybeAutoLoginDiscord('token-saved');
 			return {ok: true};
 		} catch (error) {
 			return {ok: false, error: error instanceof Error ? error.message : '保存に失敗しました。'};
 		}
 	});
 	ipcMain.handle(STUDIO_IPC_CHANNELS.discordClearToken, () => {
+		disconnectDiscordBot();
+		discordAutoLoginSuppressed = true;
 		clearStudioSecret(dataBase(), tokenName());
 		return {ok: true};
 	});
 	ipcMain.handle(STUDIO_IPC_CHANNELS.discordInviteUrl, (_event, raw: unknown, preset: unknown) => {
-		if (typeof raw !== 'string' || !isPlausibleApplicationId(raw)) {
-			return {ok: false, error: 'Application ID（17〜20桁の数字）を入力してください。'};
+		// After token validation the client/application id is known from
+		// the bot itself, so an empty input falls back to it.
+		const fromBot = getDiscordBotState().applicationId;
+		const applicationId =
+			typeof raw === 'string' && isPlausibleApplicationId(raw) ? raw : fromBot;
+		if (applicationId == null || !isPlausibleApplicationId(applicationId)) {
+			return {
+				ok: false,
+				error: 'Application ID（17〜20桁の数字）を入力するか、先に接続テストでトークンを検証してください。',
+			};
 		}
 		const chosen = preset === 'moderation' || preset === 'management' ? preset : 'basic';
-		return {ok: true, url: discordInviteUrl(raw, chosen)};
+		return {ok: true, url: discordInviteUrl(applicationId, chosen), applicationId};
 	});
 	ipcMain.handle(STUDIO_IPC_CHANNELS.classifyEndpoints, (_event, raw: unknown) => {
 		const endpoints = (Array.isArray(raw) ? raw : []).filter(
@@ -571,6 +629,7 @@ export function registerStudioIpcHandlers(): void {
 		return status;
 	});
 	ipcMain.handle(STUDIO_IPC_CHANNELS.discordDisconnect, () => {
+		discordAutoLoginSuppressed = true;
 		disconnectDiscordBot();
 		if (lastActivity.discordSending) {
 			applyActivityReport({source: 'discord', discordSending: false}, currentProfile());
@@ -587,7 +646,16 @@ export function registerStudioIpcHandlers(): void {
 			applyActivityReport({source: 'discord', discordSending: sendingNow}, currentProfile());
 		}
 	};
-	ipcMain.handle(STUDIO_IPC_CHANNELS.discordLogin, async () => loginDiscordBot());
+	ipcMain.handle(STUDIO_IPC_CHANNELS.discordLogin, async () => {
+		discordAutoLoginSuppressed = false;
+		return loginDiscordBot();
+	});
+	// Connection test: token validation + bot info + joined servers.
+	ipcMain.handle(STUDIO_IPC_CHANNELS.discordValidate, async () => {
+		discordAutoLoginSuppressed = false;
+		return validateDiscordToken();
+	});
+	ipcMain.handle(STUDIO_IPC_CHANNELS.discordNotifications, () => getDiscordNotifications());
 	ipcMain.handle(STUDIO_IPC_CHANNELS.discordState, () => getDiscordBotState());
 	ipcMain.handle(STUDIO_IPC_CHANNELS.discordGuilds, async () => listDiscordGuilds());
 	ipcMain.handle(STUDIO_IPC_CHANNELS.discordChannels, async (_event, guildId: unknown) =>
