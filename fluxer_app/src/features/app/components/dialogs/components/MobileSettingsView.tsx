@@ -445,6 +445,7 @@ const MobileSettingsList = observer(
 					<div
 						key={category}
 						className={styles.categorySection}
+						data-category={category}
 						data-flx="app.mobile-settings-view.mobile-settings-list.category-section"
 					>
 						<h2
