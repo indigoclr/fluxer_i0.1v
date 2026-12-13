@@ -25,7 +25,21 @@ import {
 	type WindowsCaptureEndpoint,
 } from '@electron/studio/WindowsAudio';
 import {clearStudioSecret, getStudioSecret, hasStudioSecret, setStudioSecret} from '@electron/main/StudioSecrets';
-import {connectDiscordBot, disconnectDiscordBot, pushDiscordPcm} from '@electron/main/DiscordBotAdapter';
+import {
+	connectDiscordBot,
+	disconnectDiscordBot,
+	getDiscordBotState,
+	joinDiscordVoice,
+	leaveDiscordVoice,
+	listDiscordChannels,
+	listDiscordGuilds,
+	listDiscordMembers,
+	listDiscordMessages,
+	loginDiscordBot,
+	pushDiscordPcm,
+	sendDiscordMessage,
+	setDiscordSending,
+} from '@electron/main/DiscordBotAdapter';
 import {locateStudioEngineBinary, StudioEngine} from '@electron/main/StudioEngine';
 import {execFile} from 'node:child_process';
 import * as os from 'node:os';
@@ -60,6 +74,16 @@ export const STUDIO_IPC_CHANNELS = Object.freeze({
 	openWindow: 'fluxer-studio:open-window',
 	discordConnect: 'fluxer-studio:discord-connect',
 	discordDisconnect: 'fluxer-studio:discord-disconnect',
+	discordLogin: 'fluxer-studio:discord-login',
+	discordState: 'fluxer-studio:discord-state',
+	discordGuilds: 'fluxer-studio:discord-guilds',
+	discordChannels: 'fluxer-studio:discord-channels',
+	discordMembers: 'fluxer-studio:discord-members',
+	discordJoinVoice: 'fluxer-studio:discord-join-voice',
+	discordLeaveVoice: 'fluxer-studio:discord-leave-voice',
+	discordSetSending: 'fluxer-studio:discord-set-sending',
+	discordSendMessage: 'fluxer-studio:discord-send-message',
+	discordMessages: 'fluxer-studio:discord-messages',
 	updateActivity: 'fluxer-studio:update-activity',
 	powerPlan: 'fluxer-studio:power-plan',
 	clearBlacklist: 'fluxer-studio:clear-blacklist',
@@ -546,6 +570,46 @@ export function registerStudioIpcHandlers(): void {
 		}
 		return {ok: true};
 	});
+	// Discord Bot actions (2026-12-14): login/list are read-only;
+	// join/send/message run only from explicit UI clicks (the UI
+	// confirms before joining voice and before posting). Failures
+	// return {ok:false,error} and never touch the Fluxer call.
+	const syncDiscordActivity = (): void => {
+		const sendingNow = getDiscordBotState().sending;
+		if (sendingNow !== lastActivity.discordSending) {
+			applyActivityReport({source: 'discord', discordSending: sendingNow}, currentProfile());
+		}
+	};
+	ipcMain.handle(STUDIO_IPC_CHANNELS.discordLogin, async () => loginDiscordBot());
+	ipcMain.handle(STUDIO_IPC_CHANNELS.discordState, () => getDiscordBotState());
+	ipcMain.handle(STUDIO_IPC_CHANNELS.discordGuilds, async () => listDiscordGuilds());
+	ipcMain.handle(STUDIO_IPC_CHANNELS.discordChannels, async (_event, guildId: unknown) =>
+		listDiscordChannels(guildId),
+	);
+	ipcMain.handle(STUDIO_IPC_CHANNELS.discordMembers, async (_event, guildId: unknown) =>
+		listDiscordMembers(guildId),
+	);
+	ipcMain.handle(STUDIO_IPC_CHANNELS.discordJoinVoice, async (_event, guildId: unknown, channelId: unknown) => {
+		const result = await joinDiscordVoice(guildId, channelId);
+		syncDiscordActivity();
+		return result;
+	});
+	ipcMain.handle(STUDIO_IPC_CHANNELS.discordLeaveVoice, () => {
+		const state = leaveDiscordVoice();
+		syncDiscordActivity();
+		return {ok: true, data: state};
+	});
+	ipcMain.handle(STUDIO_IPC_CHANNELS.discordSetSending, (_event, enabled: unknown) => {
+		const result = setDiscordSending(enabled);
+		syncDiscordActivity();
+		return result;
+	});
+	ipcMain.handle(STUDIO_IPC_CHANNELS.discordSendMessage, async (_event, channelId: unknown, content: unknown) =>
+		sendDiscordMessage(channelId, content),
+	);
+	ipcMain.handle(STUDIO_IPC_CHANNELS.discordMessages, async (_event, channelId: unknown, limit: unknown) =>
+		listDiscordMessages(channelId, limit),
+	);
 	ipcMain.handle(STUDIO_IPC_CHANNELS.updateActivity, (_event, raw: unknown) => {
 		// Per-source ownership (ActivityAggregator): the voice
 		// connection owns inCall, mixer/settings own their UI
