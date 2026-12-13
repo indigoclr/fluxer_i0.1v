@@ -4,6 +4,7 @@ import {createChildLogger} from '@electron/common/Logger';
 import {getConfiguredUserDataPaths} from '@electron/common/UserDataPath';
 import {loadStudioProfile} from '@electron/studio/ProfileStore';
 import {getStudioSecret} from '@electron/main/StudioSecrets';
+import {DISCORD_FIXED_PRESENCE} from '@electron/studio/DiscordSetup';
 import {
 	discordHierarchyAllows,
 	DISCORD_PERMISSION_LABELS_JA,
@@ -26,9 +27,16 @@ const logger = createChildLogger('DiscordBotAdapter');
  *   self-bot / user-account token path exists.
  * - The token comes from encrypted storage (StudioSecrets), is used
  *   only for login, and is never logged or returned over IPC.
- * - Every action (login, join, send audio, send message) happens
- *   only on an explicit user click in the UI; nothing auto-joins or
- *   auto-posts. Listing guilds/channels/members is read-only.
+ * - Join/send/post actions happen only on explicit user clicks;
+ *   nothing auto-joins voice or auto-posts. The one automatic part is
+ *   the Gateway login itself when a token is saved and notifications
+ *   are enabled, so mention/DM/voice notifications arrive while the
+ *   app runs (token-only, no hosting: closing the app takes the bot
+ *   offline). Listing guilds/channels/members is read-only.
+ * - Presence is FIXED invisible (offline display), no activity, not a
+ *   setting. It is set in the client options, re-applied after login
+ *   and on every Gateway ready/resume. Events, REST actions and voice
+ *   all keep working while invisible.
  * - A bot cannot see the account owner's friend list or DMs: the
  *   Bot API only exposes guilds the bot was invited to and their
  *   members. The UI states this instead of faking a friend list.
@@ -67,6 +75,12 @@ export interface DiscordActionResult<T = Record<string, never>> {
 export interface DiscordBotState {
 	readonly loggedIn: boolean;
 	readonly botTag: string | null;
+	/** Bot user id = client/application id used for the invite URL. */
+	readonly botId: string | null;
+	readonly applicationId: string | null;
+	readonly guildCount: number;
+	/** Fixed: the bot always displays offline/invisible. Not a setting. */
+	readonly presence: 'invisible';
 	readonly voiceGuildId: string | null;
 	readonly voiceChannelId: string | null;
 	readonly sending: boolean;
@@ -137,6 +151,17 @@ export interface DiscordMessageInfo {
 	readonly own: boolean;
 	readonly pinned: boolean;
 	readonly content: string;
+	readonly createdAt: string;
+}
+
+/** Gateway event surfaced to the renderer as an in-app notification. */
+export interface DiscordNotification {
+	readonly id: string;
+	readonly kind: 'mention' | 'dm' | 'voice' | 'guild';
+	readonly title: string;
+	readonly body: string;
+	readonly guildId: string | null;
+	readonly channelId: string | null;
 	readonly createdAt: string;
 }
 
@@ -257,7 +282,13 @@ interface GuildLike {
 interface ClientLike {
 	login(token: string): Promise<string>;
 	destroy(): Promise<void>;
-	user?: {id?: string; tag?: string; username?: string} | null;
+	on(event: string, handler: (...args: Array<never>) => void): void;
+	user?: {
+		id?: string;
+		tag?: string;
+		username?: string;
+		setPresence?: (presence: unknown) => unknown;
+	} | null;
 	guilds: {
 		cache: CollectionLike<GuildLike>;
 		fetch(id?: string): Promise<GuildLike | CollectionLike<GuildLike>>;
@@ -283,11 +314,17 @@ interface AudioPlayerLike {
 	unpause(): boolean;
 }
 
-// Guilds (1) + GuildVoiceStates (128) + GuildMessages (512).
-// Deliberately no privileged intents (GuildMembers 2, MessageContent
-// 32768): requesting them without Developer Portal approval makes
-// login fail outright, which is worse than best-effort listings.
-const DISCORD_INTENTS = 1 + 128 + 512;
+// Guilds (1) + GuildVoiceStates (128) + GuildMessages (512) +
+// DirectMessages (4096, for Bot DM notifications).
+// Deliberately no privileged intents (GuildMembers 2, GuildPresences
+// 256, MessageContent 32768): requesting them without Developer
+// Portal approval makes login fail outright ("disallowed intents"),
+// which is worse than best-effort listings. Features that need them
+// (full member list, presences, message bodies) are labelled with
+// the reason in the UI instead of silently pretending.
+const DISCORD_INTENTS = 1 + 128 + 512 + 4096;
+/** Fixed invisible presence: offline display, no activity. Not a setting. */
+export const DISCORD_PRESENCE = DISCORD_FIXED_PRESENCE;
 const SEND_MESSAGE_COOLDOWN_MS = 1500;
 const MAX_MESSAGE_LENGTH = 2000;
 
@@ -305,6 +342,45 @@ let receiving = false;
 let receivedBytes = 0;
 let lastSpeakerId: string | null = null;
 const receiveStreams = new Map<string, {destroy?: () => void}>();
+let notificationSink: ((notification: DiscordNotification) => void) | null = null;
+const recentNotifications: Array<DiscordNotification> = [];
+let notificationSeq = 0;
+
+/** Renderer notification bridge (StudioIpc broadcasts to all windows). */
+export function setDiscordNotificationSink(
+	sink: ((notification: DiscordNotification) => void) | null,
+): void {
+	notificationSink = sink;
+}
+
+export function getDiscordNotifications(): Array<DiscordNotification> {
+	return [...recentNotifications];
+}
+
+function emitNotification(notification: Omit<DiscordNotification, 'id' | 'createdAt'>): void {
+	notificationSeq += 1;
+	const full: DiscordNotification = {
+		...notification,
+		id: `discord-notification-${notificationSeq}`,
+		createdAt: new Date().toISOString(),
+	};
+	recentNotifications.unshift(full);
+	if (recentNotifications.length > 50) recentNotifications.length = 50;
+	try {
+		notificationSink?.(full);
+	} catch {
+		// A broken notification consumer must not affect the bot.
+	}
+}
+
+/** Re-apply the fixed invisible presence (login / ready / resume). */
+function applyInvisiblePresence(active: ClientLike): void {
+	try {
+		void active.user?.setPresence?.({...DISCORD_PRESENCE, activities: []});
+	} catch {
+		// Presence failure must not break events/REST/voice.
+	}
+}
 
 function float32ToS16le(samples: Float32Array): Buffer {
 	const buffer = Buffer.alloc(samples.length * 2);
@@ -325,6 +401,10 @@ export function getDiscordBotState(): DiscordBotState {
 	return {
 		loggedIn: client != null,
 		botTag: client?.user?.tag ?? client?.user?.username ?? null,
+		botId: client?.user?.id ?? null,
+		applicationId: client?.user?.id ?? null,
+		guildCount: client != null ? [...client.guilds.cache.values()].length : 0,
+		presence: 'invisible',
 		voiceGuildId,
 		voiceChannelId,
 		sending,
@@ -335,11 +415,35 @@ export function getDiscordBotState(): DiscordBotState {
 	};
 }
 
-function fail<T>(error: unknown): DiscordActionResult<T> {
+/** Plain-language error reasons; raw library text only as a suffix. */
+export function plainDiscordError(error: unknown): string {
 	const message = error instanceof Error ? error.message : String(error);
-	lastError = message.includes('Cannot find')
-		? 'Discord連携ライブラリ（discord.js / @discordjs/voice）が含まれていません。'
-		: message;
+	if (message.includes('Cannot find')) {
+		return 'Discord連携ライブラリ（discord.js / @discordjs/voice）が含まれていません。';
+	}
+	if (/disallowed intents|Used disallowed intents/i.test(message)) {
+		return '特権インテントが未許可のためログインできません。Developer Portal の Bot 設定で必要なインテントを有効化するか、このアプリの非特権インテント構成のまま再試行してください。';
+	}
+	if (/invalid token|token.*invalid|401|Unauthorized/i.test(message)) {
+		return 'Botトークンが無効です。Developer Portal でトークンを再発行し、設定＞スタジオで貼り直してください（トークンは外部に送信されません）。';
+	}
+	if (/missing access|50001/i.test(message)) {
+		return 'そのサーバー／チャンネルへBotがアクセスできません。招待済みか、チャンネルの権限上書きでBotが見えるか確認してください。';
+	}
+	if (/missing permissions|50013/i.test(message)) {
+		return 'Botの権限が不足しています。招待プリセットで招待し直すか、Discord側でBotのロールに権限を足してください。';
+	}
+	if (/unknown guild|10004/i.test(message)) return 'サーバーが見つかりません（Bot未参加か削除済みです）。招待URLからBotを追加してください。';
+	if (/unknown channel|10003/i.test(message)) return 'チャンネルが見つかりません（削除済みかBotに見えません）。一覧を更新してください。';
+	if (/rate limit|429/i.test(message)) return 'Discordのレート制限に達しました。少し待ってから再試行してください。';
+	if (/cannot send messages to this user|50007/i.test(message)) {
+		return 'DMを送れません。相手がサーバーメンバーからのDMを閉じている可能性があります。';
+	}
+	return message;
+}
+
+function fail<T>(error: unknown): DiscordActionResult<T> {
+	lastError = plainDiscordError(error);
 	logger.warn('Discord bot action failed', {message: lastError});
 	return {ok: false, error: lastError};
 }
@@ -367,16 +471,129 @@ export async function loginDiscordBot(): Promise<DiscordActionResult<DiscordBotS
 		const discordJs = (await import(/* @vite-ignore */ 'discord.js')) as Record<string, unknown>;
 		voiceLib = (await import(/* @vite-ignore */ '@discordjs/voice')) as Record<string, unknown>;
 		const Client = discordJs.Client as new (options: unknown) => ClientLike;
-		const next = new Client({intents: [DISCORD_INTENTS]});
+		// Partials.Channel lets DM channels (uncached) emit messageCreate.
+		const partials = discordJs.Partials as {Channel?: unknown} | undefined;
+		const next = new Client({
+			intents: [DISCORD_INTENTS],
+			partials: partials?.Channel != null ? [partials.Channel] : [],
+			// Fixed invisible from the very first Gateway identify.
+			presence: {...DISCORD_PRESENCE, activities: []},
+		});
+		registerGatewayHandlers(next);
 		await next.login(token);
 		client = next;
+		applyInvisiblePresence(next);
+		await next.guilds.fetch().catch(() => null);
 		lastError = null;
-		logger.info('Discord bot logged in');
+		logger.info('Discord bot logged in (invisible presence)');
 		return {ok: true, data: getDiscordBotState()};
 	} catch (error) {
 		client = null;
 		return fail(error);
 	}
+}
+
+interface GatewayMessageLike {
+	author?: {id?: string; username?: string; tag?: string; bot?: boolean};
+	guildId?: string | null;
+	channelId?: string;
+	channel?: {type?: number; name?: string};
+	mentions?: {users?: {has?: (id: string) => boolean}};
+	content?: string;
+}
+interface GatewayVoiceStateLike {
+	id?: string;
+	channelId?: string | null;
+	channel?: {name?: string} | null;
+	member?: {displayName?: string; user?: {username?: string; bot?: boolean}};
+	guild?: {id?: string; name?: string};
+}
+
+/**
+ * Always-on Gateway listeners (registered before login): invisible
+ * presence re-apply on ready/resume, and notifications for mentions,
+ * Bot DMs and voice join/leave/move. These fire whether or not the
+ * Discord mode screen is open; StudioIpc broadcasts them to the
+ * renderer, which badges/toasts and opens Discord mode on click.
+ */
+function registerGatewayHandlers(active: ClientLike): void {
+	const reapply = (): void => applyInvisiblePresence(active);
+	active.on('ready', reapply as never);
+	active.on('clientReady', reapply as never);
+	active.on('shardResume', reapply as never);
+	active.on('shardReconnecting', reapply as never);
+	active.on('error', ((error: unknown) => {
+		lastError = plainDiscordError(error);
+		logger.warn('Discord gateway error', {message: lastError});
+	}) as never);
+	active.on('guildCreate', ((guild: {id?: string; name?: string}) => {
+		emitNotification({
+			kind: 'guild',
+			title: 'Discord: サーバーへ追加されました',
+			body: guild.name ?? guild.id ?? '',
+			guildId: guild.id ?? null,
+			channelId: null,
+		});
+	}) as never);
+	active.on('messageCreate', ((message: GatewayMessageLike) => {
+		const botId = active.user?.id;
+		if (message.author?.bot || (botId != null && message.author?.id === botId)) return;
+		const isDm = message.guildId == null || message.channel?.type === 1;
+		const mentioned = botId != null && (message.mentions?.users?.has?.(botId) ?? false);
+		if (!isDm && !mentioned) return;
+		const author = message.author?.tag ?? message.author?.username ?? '不明なユーザー';
+		emitNotification({
+			kind: isDm ? 'dm' : 'mention',
+			title: isDm ? `Discord DM: ${author}` : `Discord メンション: ${author}`,
+			// Body may be empty without the privileged MessageContent
+			// intent; say so instead of showing a blank notification.
+			body:
+				message.content != null && message.content !== ''
+					? message.content.slice(0, 200)
+					: '（本文は特権インテント未許可のため表示できません。Discordモードでチャンネルを開いてください）',
+			guildId: message.guildId ?? null,
+			channelId: message.channelId ?? null,
+		});
+	}) as never);
+	active.on('voiceStateUpdate', ((
+		oldState: GatewayVoiceStateLike,
+		newState: GatewayVoiceStateLike,
+	) => {
+		if (newState.member?.user?.bot) return;
+		if ((oldState.channelId ?? null) === (newState.channelId ?? null)) return;
+		const name =
+			newState.member?.displayName ?? newState.member?.user?.username ?? newState.id ?? 'メンバー';
+		const guildName = newState.guild?.name ?? '';
+		const body =
+			newState.channelId == null
+				? `${name} がボイスから退出しました${guildName ? `（${guildName}）` : ''}`
+				: `${name} が ${newState.channel?.name ?? 'ボイスチャンネル'} に参加しました${guildName ? `（${guildName}）` : ''}`;
+		emitNotification({
+			kind: 'voice',
+			title: 'Discord ボイス',
+			body,
+			guildId: newState.guild?.id ?? null,
+			channelId: newState.channelId ?? oldState.channelId ?? null,
+		});
+	}) as never);
+}
+
+/**
+ * Connection test (explicit user action): validate the saved token by
+ * logging in, then report bot info + joined-server count. The invite
+ * URL is built from applicationId in the returned state. Does not
+ * join voice or send anything.
+ */
+export async function validateDiscordToken(): Promise<
+	DiscordActionResult<DiscordBotState & {guildNames: Array<string>}>
+> {
+	const login = await loginDiscordBot();
+	if (!login.ok || login.data == null) return {ok: false, error: login.error};
+	const guilds = await listDiscordGuilds();
+	return {
+		ok: true,
+		data: {...getDiscordBotState(), guildNames: (guilds.data ?? []).map((guild) => guild.name)},
+	};
 }
 
 /** Guilds (servers) the bot has been invited to. Read-only. */
