@@ -1,82 +1,1150 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Pure DSP: gate (matching TS GateProcessor semantics), mixer strip,
-//! resampler to 48 kHz, silence detection, latency delay, PCM framing.
-//! No allocation-heavy work beyond caller-provided buffers where practical.
+//! Pure DSP: built-in insert plugins (EQ / compressor / limiter /
+//! gate, zero latency), mixer strip, resampler to 48 kHz, silence
+//! detection, latency delay, PCM
+//! framing. No allocation-heavy work beyond caller-provided buffers
+//! where practical; built-in `process` paths never allocate, lock,
+//! do IO or log.
 
 pub const SAMPLE_RATE: u32 = 48_000;
 pub const BLOCK_FRAMES: usize = 480; // 10 ms at 48 kHz
 
+// ---------------------------------------------------------------------------
+// Built-in insert plugins: EQ (3 sections, each selectable
+// high-pass / peaking / low-pass), soft-knee compressor, limiter
+// with upward compression, and gate. The four built-ins are
+// direct DSP nodes in the same insert chain as VST3 slots (max
+// 16, interleaved in chain order), not VST3 modules: no scan, no
+// helper process, no classId, no blacklist. They load instantly,
+// report exactly 0 samples latency (minimum-phase IIR +
+// feedforward dynamics, no lookahead / oversampling / delay),
+// and can never fail. Idle/bypassed slots drop the processor
+// entirely, like VST3 unload. `process` is realtime-safe: no
+// allocation, locking, IO or logging; parameter changes are
+// smoothed with bounded cost. There is no fixed strip/bus gate:
+// gating happens only where a gate insert sits in the chain.
+// Signal order: input -> input preamp -> insert chain (built-in
+// and VST3 mixed) -> mute/fader -> output preamp -> master.
+// Send tap points are defined in the project docs and are not
+// modelled in this engine.
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BuiltinKind {
+    Eq,
+    Compressor,
+    Limiter,
+    Gate,
+}
+
+impl BuiltinKind {
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "eq" => Some(Self::Eq),
+            "compressor" => Some(Self::Compressor),
+            "limiter" => Some(Self::Limiter),
+            "gate" => Some(Self::Gate),
+            _ => None,
+        }
+    }
+
+    #[allow(dead_code)] // protocol name; used by tests / future events
+    pub fn as_name(self) -> &'static str {
+        match self {
+            Self::Eq => "eq",
+            Self::Compressor => "compressor",
+            Self::Limiter => "limiter",
+            Self::Gate => "gate",
+        }
+    }
+}
+
+/// Clamp to a safe range, substituting `fallback` for non-finite input
+/// (profile JSON is user-editable, so never trust raw values).
+fn clamp_finite(value: f32, min: f32, max: f32, fallback: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(min, max)
+    } else {
+        fallback
+    }
+}
+
+/// Filter frequency clamp: 10 Hz..20 kHz and always below Nyquist.
+fn clamp_freq(value: f32, fallback: f32) -> f32 {
+    clamp_finite(value, 10.0, 20_000.0, fallback).min(SAMPLE_RATE as f32 * 0.49)
+}
+
+fn flush_denormal(value: f32) -> f32 {
+    if value.is_finite() && value.abs() >= 1e-20 {
+        value
+    } else {
+        0.0
+    }
+}
+
+/// Bound filter state so extreme settings stay finite instead of
+/// overflowing to inf/NaN; far above any sane audio level.
+fn flush_state(value: f32) -> f32 {
+    if value.is_finite() {
+        if value.abs() < 1e-20 {
+            0.0
+        } else {
+            value.clamp(-1e6, 1e6)
+        }
+    } else {
+        0.0
+    }
+}
+
+/// Per-frame one-pole smoothing coefficient (~5 ms time constant at
+/// 48 kHz) for coefficients and gains: zipper-free, bounded cost.
+const PARAM_SMOOTH: f32 = 0.0042;
+/// Clip indicator hold time (frames): long enough for the meter
+/// event rate to observe it, then it clears by itself.
+const CLIP_HOLD_FRAMES: usize = SAMPLE_RATE as usize / 2;
+
+/// EQ section type codes (profile `sectionNType` values).
+pub const EQ_TYPE_HIGH_PASS: u8 = 0;
+pub const EQ_TYPE_PEAKING: u8 = 1;
+pub const EQ_TYPE_LOW_PASS: u8 = 2;
+
+/// One EQ section. `gain_db` applies only to peaking sections and
+/// `slope` (12 or 24 dB/oct) only to high-pass / low-pass sections;
+/// the inapplicable value is kept but ignored, so switching type
+/// back restores it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EqSectionParams {
+    /// 0 = high-pass, 1 = peaking, 2 = low-pass.
+    pub filter_type: u8,
+    pub enabled: bool,
+    pub freq: f32,
+    pub gain_db: f32,
+    pub q: f32,
+    pub slope: u8,
+}
+
+/// Built-in EQ parameters: exactly 3 sections in series, each
+/// independently high-pass, peaking or low-pass (any combination,
+/// e.g. three peaking sections). Defaults are high-pass -> peaking
+/// -> low-pass with only the peaking section enabled.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EqParams {
+    pub sections: [EqSectionParams; 3],
+    pub output_trim_db: f32,
+}
+
+impl Default for EqParams {
+    fn default() -> Self {
+        let section = |filter_type: u8, enabled: bool, freq: f32| EqSectionParams {
+            filter_type,
+            enabled,
+            freq,
+            gain_db: 0.0,
+            q: 0.707,
+            slope: 12,
+        };
+        Self {
+            sections: [
+                section(EQ_TYPE_HIGH_PASS, false, 80.0),
+                section(EQ_TYPE_PEAKING, true, 1000.0),
+                section(EQ_TYPE_LOW_PASS, false, 18_000.0),
+            ],
+            output_trim_db: 0.0,
+        }
+    }
+}
+
+impl EqParams {
+    pub fn sanitized(mut self) -> Self {
+        let defaults = Self::default();
+        for (section, fallback) in self.sections.iter_mut().zip(defaults.sections.iter()) {
+            if section.filter_type > EQ_TYPE_LOW_PASS {
+                section.filter_type = fallback.filter_type;
+            }
+            section.freq = clamp_freq(section.freq, fallback.freq);
+            section.gain_db = clamp_finite(section.gain_db, -24.0, 24.0, 0.0);
+            section.q = clamp_finite(section.q, 0.1, 18.0, 0.707);
+            section.slope = if section.slope >= 24 { 24 } else { 12 };
+        }
+        self.output_trim_db = clamp_finite(self.output_trim_db, -24.0, 24.0, 0.0);
+        self
+    }
+}
+
+/// Built-in compressor parameters: detector (peak/RMS), threshold,
+/// ratio, knee, attack, release and makeup only.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CompressorParams {
+    /// false = peak detector, true = RMS detector.
+    pub rms: bool,
+    pub threshold_db: f32,
+    pub ratio: f32,
+    pub knee_db: f32,
+    pub attack_ms: f32,
+    pub release_ms: f32,
+    pub makeup_db: f32,
+}
+
+impl Default for CompressorParams {
+    fn default() -> Self {
+        Self {
+            rms: false,
+            threshold_db: -18.0,
+            ratio: 3.0,
+            knee_db: 6.0,
+            attack_ms: 10.0,
+            release_ms: 120.0,
+            makeup_db: 0.0,
+        }
+    }
+}
+
+impl CompressorParams {
+    pub fn sanitized(mut self) -> Self {
+        let defaults = Self::default();
+        self.threshold_db = clamp_finite(self.threshold_db, -60.0, 0.0, defaults.threshold_db);
+        self.ratio = clamp_finite(self.ratio, 1.0, 20.0, defaults.ratio);
+        self.knee_db = clamp_finite(self.knee_db, 0.0, 24.0, defaults.knee_db);
+        self.attack_ms = clamp_finite(self.attack_ms, 0.01, 500.0, defaults.attack_ms);
+        self.release_ms = clamp_finite(self.release_ms, 1.0, 2000.0, defaults.release_ms);
+        self.makeup_db = clamp_finite(self.makeup_db, -24.0, 24.0, 0.0);
+        self
+    }
+}
+
+/// Built-in limiter parameters: ceiling limiting plus optional
+/// upward compression. The upward stage lifts signal below
+/// `upward_threshold_db` by up to `upward_max_boost_db`
+/// (0 = plain protective limiter, the default); it is not a
+/// fixed input gain, so loud signal is not pushed harder into
+/// the ceiling.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LimiterParams {
+    pub ceiling_db: f32,
+    pub threshold_db: f32,
+    pub release_ms: f32,
+    /// RMS envelope level below which upward lift applies.
+    pub upward_threshold_db: f32,
+    /// Maximum upward lift, 0..18 dB.
+    pub upward_max_boost_db: f32,
+    /// How fast upward lift engages when the target rises.
+    pub upward_attack_ms: f32,
+    /// How fast upward lift backs off when the target falls.
+    pub upward_release_ms: f32,
+}
+
+impl Default for LimiterParams {
+    fn default() -> Self {
+        Self {
+            ceiling_db: -1.0,
+            threshold_db: -3.0,
+            release_ms: 100.0,
+            upward_threshold_db: -24.0,
+            upward_max_boost_db: 0.0,
+            upward_attack_ms: 100.0,
+            upward_release_ms: 300.0,
+        }
+    }
+}
+
+impl LimiterParams {
+    pub fn sanitized(mut self) -> Self {
+        let defaults = Self::default();
+        self.ceiling_db = clamp_finite(self.ceiling_db, -24.0, 0.0, defaults.ceiling_db);
+        self.threshold_db = clamp_finite(self.threshold_db, -48.0, 0.0, defaults.threshold_db);
+        self.release_ms = clamp_finite(self.release_ms, 1.0, 1000.0, defaults.release_ms);
+        self.upward_threshold_db =
+            clamp_finite(self.upward_threshold_db, -60.0, 0.0, defaults.upward_threshold_db);
+        self.upward_max_boost_db =
+            clamp_finite(self.upward_max_boost_db, 0.0, 18.0, defaults.upward_max_boost_db);
+        self.upward_attack_ms =
+            clamp_finite(self.upward_attack_ms, 10.0, 2000.0, defaults.upward_attack_ms);
+        self.upward_release_ms =
+            clamp_finite(self.upward_release_ms, 10.0, 5000.0, defaults.upward_release_ms);
+        self
+    }
+
+    /// Output cap in dBFS: the lower of ceiling and threshold.
+    pub fn cap_db(&self) -> f32 {
+        self.ceiling_db.min(self.threshold_db)
+    }
+}
+
+/// Built-in gate insert parameters. `range_db` is the floor
+/// attenuation while closed (-60 dB default, effectively silent;
+/// 0 would make the gate transparent).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GateParams {
-    pub enabled: bool,
-    pub bypassed: bool,
     pub threshold_db: f32,
+    /// Opening time once the detector crosses the threshold.
     pub attack_ms: f32,
+    /// Time the gate stays open after the detector falls below
+    /// the close threshold.
     pub hold_ms: f32,
+    /// Closing time after hold expires.
     pub release_ms: f32,
-    pub dry_wet: f32,
+    /// Closed-state gain in dB (<= 0).
+    pub range_db: f32,
 }
 
 impl Default for GateParams {
     fn default() -> Self {
         Self {
-            enabled: true,
-            bypassed: false,
             threshold_db: -45.0,
             attack_ms: 2.0,
             hold_ms: 100.0,
             release_ms: 150.0,
-            dry_wet: 1.0,
+            range_db: -60.0,
         }
     }
 }
 
-/// Built-in processors are the preamp (input gain) and this gate only.
-/// The gate sits on each input/bus strip after the fader and before
-/// post-fader sends and the output preamp, so its threshold references
-/// the post-fader level before the output preamp. Post-fader sends
-/// carry the gated signal; pre-fader sends stay ungated (monitoring).
-/// Master has no gate and no input preamp, only an output preamp.
-/// Semantics mirror fluxer_desktop/src/studio/VoiceFx.ts GateProcessor.
-#[derive(Default)]
-pub struct Gate {
-    envelope: f32,
-    hold_frames_remaining: usize,
-    gain: f32,
+impl GateParams {
+    pub fn sanitized(mut self) -> Self {
+        let defaults = Self::default();
+        self.threshold_db = clamp_finite(self.threshold_db, -90.0, 0.0, defaults.threshold_db);
+        self.attack_ms = clamp_finite(self.attack_ms, 0.1, 500.0, defaults.attack_ms);
+        self.hold_ms = clamp_finite(self.hold_ms, 0.0, 2000.0, defaults.hold_ms);
+        self.release_ms = clamp_finite(self.release_ms, 1.0, 2000.0, defaults.release_ms);
+        self.range_db = clamp_finite(self.range_db, -90.0, 0.0, defaults.range_db);
+        self
+    }
 }
 
-impl Gate {
-    pub fn new() -> Self {
-        Self::default()
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum BuiltinParams {
+    Eq(EqParams),
+    Compressor(CompressorParams),
+    Limiter(LimiterParams),
+    Gate(GateParams),
+}
+
+impl BuiltinParams {
+    #[allow(dead_code)] // used by tests
+    pub fn default_for(kind: BuiltinKind) -> Self {
+        match kind {
+            BuiltinKind::Eq => Self::Eq(EqParams::default()),
+            BuiltinKind::Compressor => Self::Compressor(CompressorParams::default()),
+            BuiltinKind::Limiter => Self::Limiter(LimiterParams::default()),
+            BuiltinKind::Gate => Self::Gate(GateParams::default()),
+        }
     }
 
-    pub fn process(&mut self, params: &GateParams, interleaved_stereo: &mut [f32]) {
-        if params.bypassed || !params.enabled {
+    #[allow(dead_code)] // used by tests
+    pub fn kind(&self) -> BuiltinKind {
+        match self {
+            Self::Eq(_) => BuiltinKind::Eq,
+            Self::Compressor(_) => BuiltinKind::Compressor,
+            Self::Limiter(_) => BuiltinKind::Limiter,
+            Self::Gate(_) => BuiltinKind::Gate,
+        }
+    }
+
+    pub fn sanitized(self) -> Self {
+        match self {
+            Self::Eq(params) => Self::Eq(params.sanitized()),
+            Self::Compressor(params) => Self::Compressor(params.sanitized()),
+            Self::Limiter(params) => Self::Limiter(params.sanitized()),
+            Self::Gate(params) => Self::Gate(params.sanitized()),
+        }
+    }
+}
+
+/// RBJ Audio EQ Cookbook biquad coefficients, normalized to a0 = 1.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct BiquadCoeffs {
+    b0: f32,
+    b1: f32,
+    b2: f32,
+    a1: f32,
+    a2: f32,
+}
+
+impl BiquadCoeffs {
+    const IDENTITY: Self = Self { b0: 1.0, b1: 0.0, b2: 0.0, a1: 0.0, a2: 0.0 };
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FilterKind {
+    HighPass,
+    LowPass,
+    Peaking,
+}
+
+fn rbj_coeffs(kind: FilterKind, freq: f32, gain_db: f32, q: f32) -> BiquadCoeffs {
+    let freq = clamp_freq(freq, 1000.0);
+    let q = clamp_finite(q, 0.1, 18.0, 0.707);
+    let w0 = 2.0 * std::f32::consts::PI * freq / SAMPLE_RATE as f32;
+    let (sin_w0, cos_w0) = w0.sin_cos();
+    let alpha = sin_w0 / (2.0 * q);
+    let a_amp = 10f32.powf(clamp_finite(gain_db, -24.0, 24.0, 0.0) / 40.0);
+    let (b0, b1, b2, a0, a1, a2) = match kind {
+        FilterKind::HighPass => (
+            (1.0 + cos_w0) / 2.0,
+            -(1.0 + cos_w0),
+            (1.0 + cos_w0) / 2.0,
+            1.0 + alpha,
+            -2.0 * cos_w0,
+            1.0 - alpha,
+        ),
+        FilterKind::LowPass => (
+            (1.0 - cos_w0) / 2.0,
+            1.0 - cos_w0,
+            (1.0 - cos_w0) / 2.0,
+            1.0 + alpha,
+            -2.0 * cos_w0,
+            1.0 - alpha,
+        ),
+        FilterKind::Peaking => (
+            1.0 + alpha * a_amp,
+            -2.0 * cos_w0,
+            1.0 - alpha * a_amp,
+            1.0 + alpha / a_amp,
+            -2.0 * cos_w0,
+            1.0 - alpha / a_amp,
+        ),
+    };
+    if a0.is_finite() && a0.abs() > 1e-12 {
+        BiquadCoeffs { b0: b0 / a0, b1: b1 / a0, b2: b2 / a0, a1: a1 / a0, a2: a2 / a0 }
+    } else {
+        BiquadCoeffs::IDENTITY
+    }
+}
+
+/// Direct Form II transposed stereo biquad, identical coefficients per
+/// channel. Coefficients smooth toward the target each frame (bounded
+/// cost, no zipper noise); the first target snaps so a freshly loaded
+/// instance is immediately exact. Minimum phase, zero added latency.
+#[derive(Clone, Copy)]
+struct Biquad {
+    coeffs: BiquadCoeffs,
+    target: BiquadCoeffs,
+    z1: [f32; 2],
+    z2: [f32; 2],
+    initialized: bool,
+}
+
+impl Default for Biquad {
+    fn default() -> Self {
+        Self {
+            coeffs: BiquadCoeffs::IDENTITY,
+            target: BiquadCoeffs::IDENTITY,
+            z1: [0.0; 2],
+            z2: [0.0; 2],
+            initialized: false,
+        }
+    }
+}
+
+impl Biquad {
+    fn set_target(&mut self, target: BiquadCoeffs) {
+        self.target = target;
+        if !self.initialized {
+            self.coeffs = target;
+            self.initialized = true;
+        }
+    }
+
+    fn process_frame(&mut self, input: [f32; 2]) -> [f32; 2] {
+        let c = &mut self.coeffs;
+        let t = self.target;
+        c.b0 += (t.b0 - c.b0) * PARAM_SMOOTH;
+        c.b1 += (t.b1 - c.b1) * PARAM_SMOOTH;
+        c.b2 += (t.b2 - c.b2) * PARAM_SMOOTH;
+        c.a1 += (t.a1 - c.a1) * PARAM_SMOOTH;
+        c.a2 += (t.a2 - c.a2) * PARAM_SMOOTH;
+        let mut out = [0.0f32; 2];
+        for ch in 0..2 {
+            let x = flush_denormal(input[ch]);
+            // Bound inter-section level so extreme boosts stay finite;
+            // only reachable far beyond 0 dBFS.
+            let y = flush_state(c.b0 * x + self.z1[ch]).clamp(-64.0, 64.0);
+            self.z1[ch] = flush_state(c.b1 * x - c.a1 * y + self.z2[ch]);
+            self.z2[ch] = flush_state(c.b2 * x - c.a2 * y);
+            out[ch] = flush_denormal(y);
+        }
+        out
+    }
+}
+
+/// One EQ filter chain: [section 1 a, section 1 b, section 2 a,
+/// section 2 b, section 3 a, section 3 b]. The b biquad of each
+/// section is identity except for 24 dB/oct high-pass / low-pass,
+/// where the pair cascades.
+#[derive(Clone, Copy)]
+struct EqChain {
+    sections: [Biquad; 6],
+}
+
+impl EqChain {
+    fn new() -> Self {
+        Self { sections: [Biquad::default(); 6] }
+    }
+
+    fn process_frame(&mut self, input: [f32; 2]) -> [f32; 2] {
+        let mut sample = input;
+        for section in self.sections.iter_mut() {
+            sample = section.process_frame(sample);
+        }
+        sample
+    }
+}
+
+/// Crossfade length for EQ type / enable / slope switches
+/// (10 ms at 48 kHz).
+const EQ_SWITCH_FADE_FRAMES: f32 = 480.0;
+
+/// Built-in EQ: 3 sections in series, each high-pass, peaking or
+/// low-pass, plus output trim. Disabled sections are identity.
+/// Frequency, gain and Q changes smooth the biquad coefficients
+/// per frame with state preserved. Type, enable and slope
+/// switches instead crossfade over 10 ms between the old chain
+/// (kept running with its state) and a fresh chain snapped to
+/// the new coefficients: interpolating coefficients between
+/// filter types can pass through a high-gain resonance, while a
+/// crossfade is bounded by the two endpoint responses, so
+/// switching type mid-signal is click-free and stable.
+pub struct BuiltinEq {
+    params: EqParams,
+    chain: EqChain,
+    fade_chain: Option<EqChain>,
+    fade_progress: f32,
+    trim_gain: f32,
+    trim_target: f32,
+    bypassed: bool,
+    clip_hold_frames: usize,
+}
+
+impl BuiltinEq {
+    pub fn new(params: EqParams) -> Self {
+        let mut eq = Self {
+            params: params.sanitized(),
+            chain: EqChain::new(),
+            fade_chain: None,
+            fade_progress: 1.0,
+            trim_gain: 1.0,
+            trim_target: 1.0,
+            bypassed: false,
+            clip_hold_frames: 0,
+        };
+        eq.retarget();
+        eq.trim_gain = eq.trim_target;
+        eq
+    }
+
+    pub fn set_params(&mut self, params: EqParams) {
+        let params = params.sanitized();
+        // Structural switches crossfade; continuous parameters
+        // (freq / gain / Q / trim) just move coefficient targets.
+        let structural = self
+            .params
+            .sections
+            .iter()
+            .zip(params.sections.iter())
+            .any(|(old, new)| {
+                old.filter_type != new.filter_type
+                    || old.enabled != new.enabled
+                    || old.slope != new.slope
+            });
+        self.params = params;
+        if structural {
+            // Keep the current chain running as the fade source
+            // and start the new chain from zero state with
+            // snapped coefficients.
+            self.fade_chain = Some(self.chain);
+            self.fade_progress = 0.0;
+            self.chain = EqChain::new();
+        }
+        self.retarget();
+    }
+
+    fn retarget(&mut self) {
+        let p = self.params;
+        for (index, section) in p.sections.iter().enumerate() {
+            // 24 dB/oct: two cascaded biquads forming the
+            // Butterworth pair (0.5412 / 1.3065) at Q 0.707, with
+            // stage Qs scaled by sqrt(Q / 0.707) so the pair's
+            // gain at the cutoff stays Q (not Q squared);
+            // 12 dB/oct: one biquad at the section Q
+            // plus identity. Peaking ignores slope and uses the
+            // first biquad only; high-pass / low-pass ignore gain.
+            let targets = if !section.enabled {
+                [BiquadCoeffs::IDENTITY, BiquadCoeffs::IDENTITY]
+            } else {
+                match section.filter_type {
+                    EQ_TYPE_PEAKING => [
+                        rbj_coeffs(FilterKind::Peaking, section.freq, section.gain_db, section.q),
+                        BiquadCoeffs::IDENTITY,
+                    ],
+                    EQ_TYPE_LOW_PASS => Self::slope_targets(FilterKind::LowPass, section),
+                    _ => Self::slope_targets(FilterKind::HighPass, section),
+                }
+            };
+            self.chain.sections[index * 2].set_target(targets[0]);
+            self.chain.sections[index * 2 + 1].set_target(targets[1]);
+        }
+        self.trim_target = db_to_gain(p.output_trim_db);
+    }
+
+    fn slope_targets(kind: FilterKind, section: &EqSectionParams) -> [BiquadCoeffs; 2] {
+        if section.slope >= 24 {
+            let scale = (section.q / 0.7071).sqrt();
+            [
+                rbj_coeffs(kind, section.freq, 0.0, 0.5412 * scale),
+                rbj_coeffs(kind, section.freq, 0.0, 1.3065 * scale),
+            ]
+        } else {
+            [rbj_coeffs(kind, section.freq, 0.0, section.q), BiquadCoeffs::IDENTITY]
+        }
+    }
+
+    pub fn process(&mut self, interleaved_stereo: &mut [f32]) {
+        if self.bypassed {
             return;
         }
-        let sr = SAMPLE_RATE as f32;
-        let threshold = 10f32.powf(params.threshold_db / 20.0);
-        let attack_coeff = 1.0 - (-1.0f32 / ((params.attack_ms / 1000.0) * sr).max(1.0)).exp();
-        let release_coeff = 1.0 - (-1.0f32 / ((params.release_ms / 1000.0) * sr).max(1.0)).exp();
-        let hold_frames = ((params.hold_ms / 1000.0) * sr).round() as usize;
-        let dry_wet = params.dry_wet.clamp(0.0, 1.0);
-
         for frame in interleaved_stereo.chunks_exact_mut(2) {
-            let (left, right) = (frame[0], frame[1]);
-            let level = left.abs().max(right.abs());
-            self.envelope = level.max(self.envelope * 0.9995);
-            if self.envelope >= threshold {
+            let input = [sanitize(frame[0]), sanitize(frame[1])];
+            let mut sample = self.chain.process_frame(input);
+            if let Some(fade_chain) = self.fade_chain.as_mut() {
+                let faded = fade_chain.process_frame(input);
+                self.fade_progress =
+                    (self.fade_progress + 1.0 / EQ_SWITCH_FADE_FRAMES).min(1.0);
+                // Smoothstep: zero slope at both ends of the fade.
+                let t = self.fade_progress;
+                let weight = t * t * (3.0 - 2.0 * t);
+                sample = [
+                    faded[0] * (1.0 - weight) + sample[0] * weight,
+                    faded[1] * (1.0 - weight) + sample[1] * weight,
+                ];
+                if self.fade_progress >= 1.0 {
+                    self.fade_chain = None;
+                }
+            }
+            self.trim_gain += (self.trim_target - self.trim_gain) * PARAM_SMOOTH;
+            let out = [sample[0] * self.trim_gain, sample[1] * self.trim_gain];
+            if out[0].abs() > 1.0 || out[1].abs() > 1.0 {
+                self.clip_hold_frames = CLIP_HOLD_FRAMES;
+            } else if self.clip_hold_frames > 0 {
+                self.clip_hold_frames -= 1;
+            }
+            frame[0] = sanitize(out[0]);
+            frame[1] = sanitize(out[1]);
+        }
+    }
+
+    pub fn gain_reduction_db(&self) -> f32 {
+        0.0
+    }
+
+    pub fn clip(&self) -> bool {
+        self.clip_hold_frames > 0
+    }
+}
+
+/// Soft-knee gain computer: gain reduction in dB (<= 0) for a
+/// detector level. Smooth quadratic transition across the knee.
+fn soft_knee_gain_reduction_db(level_db: f32, threshold_db: f32, ratio: f32, knee_db: f32) -> f32 {
+    let over = level_db - threshold_db;
+    let slope = 1.0 / ratio.max(1.0) - 1.0;
+    if knee_db <= 0.0 {
+        if over <= 0.0 {
+            0.0
+        } else {
+            over * slope
+        }
+    } else if 2.0 * over < -knee_db {
+        0.0
+    } else if 2.0 * over.abs() <= knee_db {
+        slope * (over + knee_db / 2.0).powi(2) / (2.0 * knee_db)
+    } else {
+        over * slope
+    }
+}
+
+fn envelope_coeff(time_ms: f32) -> f32 {
+    let frames = (time_ms / 1000.0 * SAMPLE_RATE as f32).max(1.0);
+    1.0 - (-1.0f32 / frames).exp()
+}
+
+/// Built-in compressor: feedforward, stereo-linked peak or RMS
+/// detector on the input itself, soft knee, attack / release
+/// smoothing on the gain reduction itself (which also bounds
+/// threshold/ratio/knee changes), smoothed makeup. Zero latency:
+/// no lookahead.
+pub struct BuiltinCompressor {
+    params: CompressorParams,
+    gain_reduction_db: f32,
+    rms_mean_square: f32,
+    makeup_gain: f32,
+    makeup_target: f32,
+    bypassed: bool,
+    clip_hold_frames: usize,
+}
+
+impl BuiltinCompressor {
+    pub fn new(params: CompressorParams) -> Self {
+        let mut comp = Self {
+            params: params.sanitized(),
+            gain_reduction_db: 0.0,
+            rms_mean_square: 0.0,
+            makeup_gain: 1.0,
+            makeup_target: 1.0,
+            bypassed: false,
+            clip_hold_frames: 0,
+        };
+        comp.retarget();
+        comp.makeup_gain = comp.makeup_target;
+        comp
+    }
+
+    pub fn set_params(&mut self, params: CompressorParams) {
+        self.params = params.sanitized();
+        self.retarget();
+    }
+
+    fn retarget(&mut self) {
+        self.makeup_target = db_to_gain(self.params.makeup_db);
+    }
+
+    pub fn process(&mut self, interleaved_stereo: &mut [f32]) {
+        if self.bypassed {
+            return;
+        }
+        let p = self.params;
+        let attack = envelope_coeff(p.attack_ms);
+        let release = envelope_coeff(p.release_ms);
+        // Fixed ~10 ms RMS averaging window; attack/release then shape
+        // the gain reduction, same as the peak path.
+        let rms_coeff = envelope_coeff(10.0);
+        for frame in interleaved_stereo.chunks_exact_mut(2) {
+            let dry = [sanitize(frame[0]), sanitize(frame[1])];
+            let level = if p.rms {
+                let mean_square = (dry[0] * dry[0] + dry[1] * dry[1]) / 2.0;
+                self.rms_mean_square += (mean_square - self.rms_mean_square) * rms_coeff;
+                self.rms_mean_square = flush_denormal(self.rms_mean_square).max(0.0);
+                self.rms_mean_square.sqrt()
+            } else {
+                dry[0].abs().max(dry[1].abs())
+            };
+            let level_db = if level > 1e-12 { 20.0 * level.log10() } else { -240.0 };
+            let target_gr =
+                soft_knee_gain_reduction_db(level_db, p.threshold_db, p.ratio, p.knee_db);
+            let coeff = if target_gr < self.gain_reduction_db { attack } else { release };
+            self.gain_reduction_db += (target_gr - self.gain_reduction_db) * coeff;
+            if self.gain_reduction_db.abs() < 1e-6 {
+                self.gain_reduction_db = 0.0;
+            }
+            self.makeup_gain += (self.makeup_target - self.makeup_gain) * PARAM_SMOOTH;
+            let scale = db_to_gain(self.gain_reduction_db) * self.makeup_gain;
+            let out = [dry[0] * scale, dry[1] * scale];
+            if out[0].abs() > 1.0 || out[1].abs() > 1.0 {
+                self.clip_hold_frames = CLIP_HOLD_FRAMES;
+            } else if self.clip_hold_frames > 0 {
+                self.clip_hold_frames -= 1;
+            }
+            frame[0] = sanitize(out[0]);
+            frame[1] = sanitize(out[1]);
+        }
+    }
+
+    pub fn gain_reduction_db(&self) -> f32 {
+        self.gain_reduction_db
+    }
+
+    pub fn clip(&self) -> bool {
+        self.clip_hold_frames > 0
+    }
+}
+
+/// RMS envelope time constant for the upward detector (ms):
+/// long enough that waveform ripple does not modulate the lift.
+const UPWARD_ENV_MS: f32 = 50.0;
+/// Envelope level at and below which upward lift is fully faded
+/// out, so silence and the noise floor are never lifted. Lift
+/// fades in linearly (in dB) between -70 and -60 dBFS RMS.
+const UPWARD_FLOOR_DB: f32 = -70.0;
+
+/// Built-in limiter with upward compression: zero-latency
+/// feedforward peak limiter preceded by an upward stage.
+///
+/// Upward stage: a stereo-linked RMS envelope (`env_db`) is
+/// compared with `upward_threshold_db`; the target lift is
+/// `clamp((upward_threshold_db - env_db) * 0.5, 0,
+/// upward_max_boost_db)`, faded to zero at the noise floor
+/// (env at or below -70 dBFS). The applied lift
+/// (`upward_gain_db`, reported separately from gain reduction)
+/// is smoothed toward the target with the upward attack /
+/// release times, and the envelope itself is smoothed, so lift
+/// changes neither pump nor zipper, including parameter sweeps.
+/// With `upward_max_boost_db` 0 this is a plain protective
+/// limiter. Loud signal above the upward threshold gets no
+/// lift; only below-threshold signal is raised.
+///
+/// Ceiling stage (unchanged, after the upward gain): gain
+/// attacks instantly so it never exceeds the current frame's
+/// target and the output cap min(ceiling, threshold) is never
+/// exceeded, even while lift is engaged or a loud burst follows
+/// quiet lifted signal. Release is exponential in the dB
+/// domain (relative recovery), keeping gain modulation between
+/// waveform peaks small and avoiding excessive pumping.
+/// Stereo-linked. Clip flag is separate from limiting: it
+/// reports a pre-limit (post-upward) peak above 0 dBFS, so
+/// protective limiting below 0 dBFS shows gain reduction
+/// without clip.
+pub struct BuiltinLimiter {
+    params: LimiterParams,
+    /// Ceiling-stage gain (<= 1).
+    gain: f32,
+    /// Smoothed RMS mean-square envelope of the input.
+    env_mean_square: f32,
+    /// Currently applied upward lift in dB (>= 0).
+    upward_gain_db: f32,
+    bypassed: bool,
+    clip_hold_frames: usize,
+}
+
+impl BuiltinLimiter {
+    pub fn new(params: LimiterParams) -> Self {
+        Self {
+            params: params.sanitized(),
+            gain: 1.0,
+            env_mean_square: 0.0,
+            upward_gain_db: 0.0,
+            bypassed: false,
+            clip_hold_frames: 0,
+        }
+    }
+
+    pub fn set_params(&mut self, params: LimiterParams) {
+        // State (envelope, lift, limiter gain) is preserved; the
+        // lift smoothing bounds how fast parameter changes act.
+        self.params = params.sanitized();
+    }
+
+    pub fn process(&mut self, interleaved_stereo: &mut [f32]) {
+        if self.bypassed {
+            return;
+        }
+        let p = self.params;
+        let cap = db_to_gain(p.cap_db());
+        let release = envelope_coeff(p.release_ms);
+        // Per-frame exponential (dB-linear) release factor for a
+        // release time constant of release_ms.
+        let release_factor = 1.0 / (1.0 - release);
+        let env_coeff = envelope_coeff(UPWARD_ENV_MS);
+        let upward_attack = envelope_coeff(p.upward_attack_ms);
+        let upward_release = envelope_coeff(p.upward_release_ms);
+        for frame in interleaved_stereo.chunks_exact_mut(2) {
+            let dry = [sanitize(frame[0]), sanitize(frame[1])];
+            // Upward detector: smoothed RMS envelope of the input
+            // (before any lift, so lift cannot feed itself).
+            let mean_square = (dry[0] * dry[0] + dry[1] * dry[1]) / 2.0;
+            self.env_mean_square += (mean_square - self.env_mean_square) * env_coeff;
+            self.env_mean_square = flush_denormal(self.env_mean_square).max(0.0);
+            let env_db = if self.env_mean_square > 1e-24 {
+                10.0 * self.env_mean_square.log10()
+            } else {
+                -240.0
+            };
+            // Noise-floor fade: no lift at or below -70 dBFS RMS,
+            // full lift from -60 dBFS up.
+            let floor_fade = ((env_db - UPWARD_FLOOR_DB) / 10.0).clamp(0.0, 1.0);
+            let target_lift = ((p.upward_threshold_db - env_db) * 0.5)
+                .clamp(0.0, p.upward_max_boost_db)
+                * floor_fade;
+            let coeff = if target_lift > self.upward_gain_db {
+                upward_attack
+            } else {
+                upward_release
+            };
+            self.upward_gain_db += (target_lift - self.upward_gain_db) * coeff;
+            if self.upward_gain_db.abs() < 1e-6 {
+                self.upward_gain_db = 0.0;
+            }
+            let upward_gain = db_to_gain(self.upward_gain_db);
+            let lifted = [dry[0] * upward_gain, dry[1] * upward_gain];
+            let pre_peak = lifted[0].abs().max(lifted[1].abs());
+            if pre_peak > 1.0 {
+                self.clip_hold_frames = CLIP_HOLD_FRAMES;
+            } else if self.clip_hold_frames > 0 {
+                self.clip_hold_frames -= 1;
+            }
+            let target_gain = if pre_peak > cap && pre_peak > 0.0 {
+                cap / pre_peak
+            } else {
+                1.0
+            };
+            if target_gain < self.gain {
+                // Instant attack: gain never exceeds this frame's
+                // target, so |output| <= cap on every frame.
+                self.gain = target_gain;
+            } else {
+                self.gain = (self.gain * release_factor).min(target_gain);
+            }
+            frame[0] = sanitize(lifted[0] * self.gain);
+            frame[1] = sanitize(lifted[1] * self.gain);
+        }
+    }
+
+    /// Ceiling-stage gain reduction in dB (<= 0).
+    pub fn gain_reduction_db(&self) -> f32 {
+        if self.gain >= 1.0 {
+            0.0
+        } else {
+            20.0 * self.gain.max(1e-12).log10()
+        }
+    }
+
+    /// Currently applied upward lift in dB (>= 0), reported
+    /// separately from gain reduction.
+    pub fn upward_gain_db(&self) -> f32 {
+        self.upward_gain_db
+    }
+
+    pub fn clip(&self) -> bool {
+        self.clip_hold_frames > 0
+    }
+}
+
+/// Detector hysteresis: the gate opens at `threshold_db` and
+/// only starts its hold/close sequence below
+/// `threshold_db - GATE_HYSTERESIS_DB`, so a signal hovering at
+/// the threshold does not chatter.
+const GATE_HYSTERESIS_DB: f32 = 3.0;
+/// Peak-detector envelope decay time constant (ms): bridges
+/// waveform cycles so low tones do not modulate the gate.
+const GATE_ENV_MS: f32 = 30.0;
+
+/// Built-in gate insert: stereo-linked peak detector (the louder
+/// channel controls both, so the image never shifts), hysteresis
+/// plus hold against chatter, attack/release smoothing of the
+/// gain in the dB domain, and a closed floor of `range_db`
+/// instead of hard silence. Gain reduction reporting is the
+/// current gate gain in dB (0 open, `range_db` closed), shown
+/// through the same builtinGr grDb field as the dynamics
+/// built-ins. Zero latency: no lookahead.
+pub struct BuiltinGate {
+    params: GateParams,
+    envelope: f32,
+    open: bool,
+    hold_frames_remaining: usize,
+    gain_db: f32,
+    bypassed: bool,
+    clip_hold_frames: usize,
+}
+
+impl BuiltinGate {
+    pub fn new(params: GateParams) -> Self {
+        let params = params.sanitized();
+        Self {
+            params,
+            envelope: 0.0,
+            open: false,
+            hold_frames_remaining: 0,
+            // Start closed at the range floor; attack opens
+            // within milliseconds on real signal.
+            gain_db: params.range_db,
+            bypassed: false,
+            clip_hold_frames: 0,
+        }
+    }
+
+    pub fn set_params(&mut self, params: GateParams) {
+        self.params = params.sanitized();
+        // Keep the current gain inside the (possibly new) range.
+        self.gain_db = self.gain_db.clamp(self.params.range_db, 0.0);
+    }
+
+    pub fn process(&mut self, interleaved_stereo: &mut [f32]) {
+        if self.bypassed {
+            return;
+        }
+        let p = self.params;
+        let attack = envelope_coeff(p.attack_ms);
+        let release = envelope_coeff(p.release_ms);
+        let env_decay = 1.0 - envelope_coeff(GATE_ENV_MS);
+        let hold_frames = ((p.hold_ms / 1000.0) * SAMPLE_RATE as f32).round() as usize;
+        for frame in interleaved_stereo.chunks_exact_mut(2) {
+            let dry = [sanitize(frame[0]), sanitize(frame[1])];
+            // Stereo-linked detector: one envelope, one gain.
+            let level = dry[0].abs().max(dry[1].abs());
+            self.envelope = level.max(self.envelope * env_decay);
+            self.envelope = flush_denormal(self.envelope);
+            let env_db = if self.envelope > 1e-12 {
+                20.0 * self.envelope.log10()
+            } else {
+                -240.0
+            };
+            if !self.open {
+                if env_db >= p.threshold_db {
+                    self.open = true;
+                    self.hold_frames_remaining = hold_frames;
+                }
+            } else if env_db >= p.threshold_db - GATE_HYSTERESIS_DB {
                 self.hold_frames_remaining = hold_frames;
-            }
-            let target = if self.hold_frames_remaining > 0 { 1.0 } else { 0.0 };
-            if self.hold_frames_remaining > 0 {
+            } else if self.hold_frames_remaining > 0 {
                 self.hold_frames_remaining -= 1;
+            } else {
+                self.open = false;
             }
-            let coeff = if target > self.gain { attack_coeff } else { release_coeff };
-            self.gain += (target - self.gain) * coeff;
-            let scale = 1.0 - dry_wet + dry_wet * self.gain;
-            frame[0] = sanitize(left * scale);
-            frame[1] = sanitize(right * scale);
+            let target_db = if self.open { 0.0 } else { p.range_db };
+            let coeff = if target_db > self.gain_db { attack } else { release };
+            self.gain_db += (target_db - self.gain_db) * coeff;
+            if (target_db - self.gain_db).abs() < 1e-4 {
+                self.gain_db = target_db;
+            }
+            let gain = db_to_gain(self.gain_db);
+            let out = [dry[0] * gain, dry[1] * gain];
+            if out[0].abs() > 1.0 || out[1].abs() > 1.0 {
+                self.clip_hold_frames = CLIP_HOLD_FRAMES;
+            } else if self.clip_hold_frames > 0 {
+                self.clip_hold_frames -= 1;
+            }
+            frame[0] = sanitize(out[0]);
+            frame[1] = sanitize(out[1]);
+        }
+    }
+
+    /// Current gate gain in dB (0 open, range_db closed).
+    pub fn gain_reduction_db(&self) -> f32 {
+        if self.bypassed {
+            0.0
+        } else {
+            self.gain_db
+        }
+    }
+
+    pub fn clip(&self) -> bool {
+        self.clip_hold_frames > 0
+    }
+}
+
+/// One loaded built-in insert instance. Created instantly on chain
+/// rebuild when the slot is active; dropped when idle/bypassed.
+pub enum BuiltinProcessor {
+    Eq(BuiltinEq),
+    Compressor(BuiltinCompressor),
+    Limiter(BuiltinLimiter),
+    Gate(BuiltinGate),
+}
+
+impl BuiltinProcessor {
+    pub fn new(params: BuiltinParams) -> Self {
+        match params.sanitized() {
+            BuiltinParams::Eq(params) => Self::Eq(BuiltinEq::new(params)),
+            BuiltinParams::Compressor(params) => Self::Compressor(BuiltinCompressor::new(params)),
+            BuiltinParams::Limiter(params) => Self::Limiter(BuiltinLimiter::new(params)),
+            BuiltinParams::Gate(params) => Self::Gate(BuiltinGate::new(params)),
+        }
+    }
+
+    pub fn kind(&self) -> BuiltinKind {
+        match self {
+            Self::Eq(_) => BuiltinKind::Eq,
+            Self::Compressor(_) => BuiltinKind::Compressor,
+            Self::Limiter(_) => BuiltinKind::Limiter,
+            Self::Gate(_) => BuiltinKind::Gate,
+        }
+    }
+
+    /// Update parameters in place (state preserved, changes smoothed).
+    /// Returns false when the kind differs; caller then recreates.
+    pub fn set_params(&mut self, params: &BuiltinParams) -> bool {
+        match (self, params) {
+            (Self::Eq(eq), BuiltinParams::Eq(params)) => eq.set_params(*params),
+            (Self::Compressor(comp), BuiltinParams::Compressor(params)) => {
+                comp.set_params(*params)
+            }
+            (Self::Limiter(limiter), BuiltinParams::Limiter(params)) => {
+                limiter.set_params(*params)
+            }
+            (Self::Gate(gate), BuiltinParams::Gate(params)) => gate.set_params(*params),
+            _ => return false,
+        }
+        true
+    }
+
+    /// Built-ins add exactly zero samples of latency by construction.
+    pub fn latency_samples(&self) -> u32 {
+        0
+    }
+
+    pub fn set_bypassed(&mut self, bypassed: bool) {
+        match self {
+            Self::Eq(eq) => {
+                eq.bypassed = bypassed;
+                if bypassed {
+                    eq.clip_hold_frames = 0;
+                }
+            }
+            Self::Compressor(comp) => {
+                comp.bypassed = bypassed;
+                if bypassed {
+                    comp.gain_reduction_db = 0.0;
+                    comp.clip_hold_frames = 0;
+                }
+            }
+            Self::Limiter(limiter) => {
+                limiter.bypassed = bypassed;
+                if bypassed {
+                    limiter.gain = 1.0;
+                    limiter.upward_gain_db = 0.0;
+                    limiter.clip_hold_frames = 0;
+                }
+            }
+            Self::Gate(gate) => {
+                gate.bypassed = bypassed;
+                if bypassed {
+                    gate.clip_hold_frames = 0;
+                }
+            }
+        }
+    }
+
+    #[allow(dead_code)] // used by tests
+    pub fn is_bypassed(&self) -> bool {
+        match self {
+            Self::Eq(eq) => eq.bypassed,
+            Self::Compressor(comp) => comp.bypassed,
+            Self::Limiter(limiter) => limiter.bypassed,
+            Self::Gate(gate) => gate.bypassed,
+        }
+    }
+
+    pub fn process(&mut self, interleaved_stereo: &mut [f32]) {
+        match self {
+            Self::Eq(eq) => eq.process(interleaved_stereo),
+            Self::Compressor(comp) => comp.process(interleaved_stereo),
+            Self::Limiter(limiter) => limiter.process(interleaved_stereo),
+            Self::Gate(gate) => gate.process(interleaved_stereo),
+        }
+    }
+
+    /// Current gain reduction in dB (<= 0; EQ always 0).
+    pub fn gain_reduction_db(&self) -> f32 {
+        match self {
+            Self::Eq(eq) => eq.gain_reduction_db(),
+            Self::Compressor(comp) => comp.gain_reduction_db(),
+            Self::Limiter(limiter) => limiter.gain_reduction_db(),
+            Self::Gate(gate) => gate.gain_reduction_db(),
+        }
+    }
+
+    pub fn clip(&self) -> bool {
+        match self {
+            Self::Eq(eq) => eq.clip(),
+            Self::Compressor(comp) => comp.clip(),
+            Self::Limiter(limiter) => limiter.clip(),
+            Self::Gate(gate) => gate.clip(),
+        }
+    }
+
+    /// Currently applied upward lift in dB (>= 0; only the
+    /// limiter lifts, EQ and compressor always report 0).
+    pub fn upward_gain_db(&self) -> f32 {
+        match self {
+            Self::Limiter(limiter) => limiter.upward_gain_db(),
+            _ => 0.0,
         }
     }
 }
@@ -115,25 +1183,28 @@ pub struct Strip {
     /// Applied at the input, before inserts; always present and
     /// independent of the VST3 chain.
     pub preamp_percent: f32,
-    /// Per-strip gate enable. The gate sits after the fader, before
-    /// post-fader sends and the output preamp (post-fader threshold,
-    /// before the output preamp).
-    pub gate_enabled: bool,
-    /// Built-in output preamp percent 0-200: final main-output trim
-    /// after the gate/post sends; send levels are unchanged.
+    /// Built-in output preamp percent 0-200: final main-output
+    /// trim after the fader; send levels are unchanged.
     pub output_preamp_percent: f32,
 }
 
 impl Default for Strip {
     fn default() -> Self {
-        Self { gain_db: 0.0, pan: 0.0, muted: false, solo: false, preamp_percent: 100.0, gate_enabled: false, output_preamp_percent: 100.0 }
+        Self {
+            gain_db: 0.0,
+            pan: 0.0,
+            muted: false,
+            solo: false,
+            preamp_percent: 100.0,
+            output_preamp_percent: 100.0,
+        }
     }
 }
 
 /// Apply the built-in preamp gain (percent/100) in place.
-/// Signal order: input -> input preamp -> inserts -> pre sends
-/// (ungated) -> mute -> fader -> gate -> post sends (gated) ->
-/// output preamp -> output.
+/// Signal order: input -> input preamp -> insert chain ->
+/// mute/fader -> output preamp -> master. Send taps are defined
+/// in the project docs, not modelled here.
 pub fn apply_preamp(block: &mut [f32], preamp_percent: f32) {
     let percent = if preamp_percent.is_finite() { preamp_percent.clamp(0.0, 200.0) } else { 100.0 };
     if (percent - 100.0).abs() < f32::EPSILON {
@@ -362,27 +1433,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn gate_opens_loud_and_closes_quiet() {
-        let mut gate = Gate::new();
-        let params = GateParams { threshold_db: -20.0, attack_ms: 1.0, hold_ms: 10.0, release_ms: 10.0, ..Default::default() };
-        let mut loud = vec![0.5f32; 4800 * 2];
-        gate.process(&params, &mut loud);
-        assert!(loud[loud.len() - 1].abs() > 0.4);
-        let mut quiet = vec![0.001f32; 48000 * 2];
-        gate.process(&params, &mut quiet);
-        assert!(quiet[quiet.len() - 1].abs() < 0.0005);
-    }
-
-    #[test]
-    fn gate_bypass_untouched() {
-        let mut gate = Gate::new();
-        let params = GateParams { bypassed: true, ..Default::default() };
-        let mut buf = vec![0.25f32, -0.25];
-        gate.process(&params, &mut buf);
-        assert_eq!(buf, vec![0.25, -0.25]);
-    }
-
-    #[test]
     fn mixer_pan_and_solo() {
         let input = vec![1.0f32, 0.0, 0.0, 1.0];
         let mut out = vec![0.0f32; 4];
@@ -481,5 +1531,756 @@ mod tests {
         let mut buf = vec![1.0f32, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
         delay.process(&mut buf);
         assert_eq!(buf[4], 1.0);
+    }
+
+    fn sine_stereo(freq: f32, amp: f32, frames: usize) -> Vec<f32> {
+        let mut buf = Vec::with_capacity(frames * 2);
+        for i in 0..frames {
+            let s = (2.0 * std::f32::consts::PI * freq * i as f32 / SAMPLE_RATE as f32).sin() * amp;
+            buf.push(s);
+            buf.push(s);
+        }
+        buf
+    }
+
+    fn rms_left(buf: &[f32]) -> f32 {
+        let frames = buf.len() / 2;
+        let sum: f32 = buf.iter().step_by(2).map(|s| s * s).sum();
+        (sum / frames.max(1) as f32).sqrt()
+    }
+
+    #[test]
+    fn builtin_impulse_latency_is_zero() {
+        // First nonzero output frame must be index 0 for every kind.
+        let mut eq_params = EqParams::default();
+        eq_params.sections[1].gain_db = 12.0;
+        eq_params.sections[0].enabled = true;
+        let cases = [
+            BuiltinParams::Eq(eq_params),
+            BuiltinParams::Compressor(CompressorParams::default()),
+            BuiltinParams::Limiter(LimiterParams::default()),
+            BuiltinParams::Gate(GateParams::default()),
+        ];
+        for params in cases {
+            let kind = params.kind();
+            let mut processor = BuiltinProcessor::new(params);
+            assert_eq!(processor.latency_samples(), 0, "{kind:?}");
+            let mut buf = vec![0.0f32; 64 * 2];
+            buf[0] = 0.5;
+            buf[1] = 0.5;
+            processor.process(&mut buf);
+            let first_nonzero = buf
+                .chunks_exact(2)
+                .position(|frame| frame[0] != 0.0 || frame[1] != 0.0);
+            assert_eq!(first_nonzero, Some(0), "{kind:?} buf[0]={}", buf[0]);
+        }
+    }
+
+    #[test]
+    fn builtin_eq_defaults_are_hp_peaking_lp() {
+        let params = EqParams::default();
+        let types: Vec<u8> = params.sections.iter().map(|s| s.filter_type).collect();
+        assert_eq!(types, vec![EQ_TYPE_HIGH_PASS, EQ_TYPE_PEAKING, EQ_TYPE_LOW_PASS]);
+        let enabled: Vec<bool> = params.sections.iter().map(|s| s.enabled).collect();
+        assert_eq!(enabled, vec![false, true, false]);
+        let freqs: Vec<f32> = params.sections.iter().map(|s| s.freq).collect();
+        assert_eq!(freqs, vec![80.0, 1000.0, 18_000.0]);
+        for section in params.sections {
+            assert_eq!(section.gain_db, 0.0);
+            assert_eq!(section.q, 0.707);
+            assert_eq!(section.slope, 12);
+        }
+        assert_eq!(params.output_trim_db, 0.0);
+        // Invalid type codes fall back to that position's default;
+        // slopes snap to 12 or 24.
+        let mut invalid = EqParams::default();
+        invalid.sections[0].filter_type = 9;
+        invalid.sections[1].filter_type = 9;
+        invalid.sections[2].filter_type = 9;
+        invalid.sections[0].slope = 18;
+        invalid.sections[2].slope = 99;
+        let invalid = invalid.sanitized();
+        assert_eq!(invalid.sections[0].filter_type, EQ_TYPE_HIGH_PASS);
+        assert_eq!(invalid.sections[1].filter_type, EQ_TYPE_PEAKING);
+        assert_eq!(invalid.sections[2].filter_type, EQ_TYPE_LOW_PASS);
+        assert_eq!(invalid.sections[0].slope, 12);
+        assert_eq!(invalid.sections[2].slope, 24);
+    }
+
+    fn eq_steady_gain_db(params: EqParams, freq: f32) -> f32 {
+        let mut eq = BuiltinProcessor::new(BuiltinParams::Eq(params));
+        let input = sine_stereo(freq, 0.05, SAMPLE_RATE as usize);
+        let mut buf = input.clone();
+        eq.process(&mut buf);
+        let half = buf.len() / 2;
+        20.0 * (rms_left(&buf[half..]) / rms_left(&input[half..])).log10()
+    }
+
+    #[test]
+    fn builtin_eq_peaking_gain_and_hp_attenuation() {
+        // +12 dB peaking (section 2) at 1 kHz: steady gain ~ +12 dB.
+        let mut params = EqParams::default();
+        params.sections[1].gain_db = 12.0;
+        let gain = eq_steady_gain_db(params, 1000.0);
+        assert!((gain - 12.0).abs() < 1.0, "gain={gain}");
+
+        // 24 dB/oct high-pass (section 1) at 200 Hz strongly
+        // attenuates a 50 Hz sine.
+        let mut hp_params = EqParams::default();
+        hp_params.sections[0].enabled = true;
+        hp_params.sections[0].freq = 200.0;
+        hp_params.sections[0].slope = 24;
+        let gain = eq_steady_gain_db(hp_params, 50.0);
+        assert!(gain < -30.0, "hp gain={gain}");
+    }
+
+    #[test]
+    fn builtin_eq_three_peaking_sections() {
+        // All three sections switched to peaking: each boosts its
+        // own centre frequency.
+        let mut params = EqParams::default();
+        for (section, freq) in params.sections.iter_mut().zip([200.0, 1000.0, 5000.0]) {
+            section.filter_type = EQ_TYPE_PEAKING;
+            section.enabled = true;
+            section.freq = freq;
+            section.gain_db = 9.0;
+            section.q = 1.0;
+        }
+        for freq in [200.0, 1000.0, 5000.0] {
+            let gain = eq_steady_gain_db(params, freq);
+            assert!(gain > 7.0, "three-peaking gain at {freq} Hz = {gain} dB");
+        }
+        // Between centres the boost is much smaller.
+        let between = eq_steady_gain_db(params, 450.0);
+        assert!(between < 6.0, "between-centres gain={between}");
+    }
+
+    #[test]
+    fn builtin_eq_any_type_combination() {
+        // Reversed order low-pass -> high-pass -> peaking still
+        // works as a series chain: lows and highs are cut, the
+        // peaking centre is boosted.
+        let mut params = EqParams::default();
+        params.sections[0].filter_type = EQ_TYPE_LOW_PASS;
+        params.sections[0].enabled = true;
+        params.sections[0].freq = 8000.0;
+        params.sections[0].slope = 24;
+        params.sections[1].filter_type = EQ_TYPE_HIGH_PASS;
+        params.sections[1].enabled = true;
+        params.sections[1].freq = 150.0;
+        params.sections[1].slope = 24;
+        params.sections[2].filter_type = EQ_TYPE_PEAKING;
+        params.sections[2].enabled = true;
+        params.sections[2].freq = 1000.0;
+        params.sections[2].gain_db = 9.0;
+        assert!(eq_steady_gain_db(params, 40.0) < -20.0);
+        assert!(eq_steady_gain_db(params, 16_000.0) < -10.0);
+        assert!(eq_steady_gain_db(params, 1000.0) > 7.0);
+
+        // Two high-passes plus a low-pass (no peaking at all).
+        let mut params = EqParams::default();
+        for section in params.sections.iter_mut() {
+            section.enabled = true;
+        }
+        params.sections[0].freq = 100.0;
+        params.sections[1].filter_type = EQ_TYPE_HIGH_PASS;
+        params.sections[1].freq = 200.0;
+        params.sections[2].freq = 6000.0;
+        assert!(eq_steady_gain_db(params, 50.0) < -20.0);
+        assert!(eq_steady_gain_db(params, 1000.0).abs() < 1.5);
+        assert!(eq_steady_gain_db(params, 15_000.0) < -12.0);
+    }
+
+    #[test]
+    fn builtin_eq_type_switch_is_click_free_and_stable() {
+        // Steady 1 kHz sine; cycle every section through
+        // peaking (+6 dB each) -> high-pass -> low-pass mid-signal.
+        // Coefficient smoothing with preserved state must keep
+        // sample-to-sample steps bounded (no click) and finite.
+        let mut params = EqParams::default();
+        for section in params.sections.iter_mut() {
+            section.enabled = true;
+            section.freq = 1000.0;
+            section.gain_db = 6.0;
+            section.q = 2.0;
+            section.slope = 24;
+        }
+        let mut eq = BuiltinProcessor::new(BuiltinParams::Eq(params));
+        let mut previous = 0.0f32;
+        let mut max_step = 0.0f32;
+        let mut phase = 0usize;
+        for round in 0..12 {
+            let filter_type = [EQ_TYPE_PEAKING, EQ_TYPE_HIGH_PASS, EQ_TYPE_LOW_PASS][round % 3];
+            for section in params.sections.iter_mut() {
+                section.filter_type = filter_type;
+            }
+            assert!(eq.set_params(&BuiltinParams::Eq(params)));
+            // 20 ms per type, phase-continuous input.
+            let mut buf = Vec::with_capacity(960 * 2);
+            for i in 0..960 {
+                let s = (2.0 * std::f32::consts::PI * 1000.0 * (phase + i) as f32
+                    / SAMPLE_RATE as f32)
+                    .sin()
+                    * 0.1;
+                buf.push(s);
+                buf.push(s);
+            }
+            phase += 960;
+            eq.process(&mut buf);
+            for frame in buf.chunks_exact(2) {
+                assert!(frame[0].is_finite() && frame[0].abs() <= 1.5);
+                max_step = max_step.max((frame[0] - previous).abs());
+                previous = frame[0];
+            }
+        }
+        // The boosted sine itself steps up to ~0.11/sample at
+        // +18 dB total boost; a click would step far beyond the
+        // signal slope. Bound generously but below a discontinuity.
+        assert!(max_step < 0.25, "max_step={max_step}");
+
+        // Constant input switched high-pass <-> low-pass: output
+        // must glide, never jump.
+        let mut params = EqParams::default();
+        params.sections[0].enabled = true;
+        params.sections[0].freq = 500.0;
+        params.sections[1].enabled = false;
+        let mut eq = BuiltinProcessor::new(BuiltinParams::Eq(params));
+        // Warm up on the constant input first so the input's own
+        // onset step is not counted as a switch click.
+        let mut warmup = vec![0.5f32; 4800 * 2];
+        eq.process(&mut warmup);
+        let mut previous = warmup[warmup.len() - 2];
+        let mut max_step = 0.0f32;
+        for round in 0..6 {
+            params.sections[0].filter_type =
+                if round % 2 == 0 { EQ_TYPE_LOW_PASS } else { EQ_TYPE_HIGH_PASS };
+            assert!(eq.set_params(&BuiltinParams::Eq(params)));
+            let mut buf = vec![0.5f32; 4800 * 2];
+            eq.process(&mut buf);
+            for frame in buf.chunks_exact(2) {
+                assert!(frame[0].is_finite());
+                max_step = max_step.max((frame[0] - previous).abs());
+                previous = frame[0];
+            }
+        }
+        assert!(max_step < 0.02, "dc max_step={max_step}");
+    }
+
+    #[test]
+    fn builtin_compressor_static_curve() {
+        // Peak detector, sine amp 0.5 (-6.02 dB), threshold -18,
+        // ratio 3, knee 6: over threshold by ~12 dB (past the knee),
+        // GR ~ -(1 - 1/3) * 11.98 ~ -8.0 dB.
+        let mut comp =
+            BuiltinProcessor::new(BuiltinParams::Compressor(CompressorParams::default()));
+        let mut buf = sine_stereo(1000.0, 0.5, SAMPLE_RATE as usize * 2);
+        comp.process(&mut buf);
+        let gr = comp.gain_reduction_db();
+        assert!((gr - (-8.0)).abs() < 1.0, "peak gr={gr}");
+        assert!(!comp.clip());
+
+        // RMS detector: sine RMS is -9.03 dB, GR ~ -(2/3) * 8.97 ~ -6.0 dB.
+        let rms_params = CompressorParams { rms: true, ..Default::default() };
+        let mut comp = BuiltinProcessor::new(BuiltinParams::Compressor(rms_params));
+        let mut buf = sine_stereo(1000.0, 0.5, SAMPLE_RATE as usize * 2);
+        comp.process(&mut buf);
+        let gr = comp.gain_reduction_db();
+        assert!((gr - (-6.0)).abs() < 1.5, "rms gr={gr}");
+    }
+
+    #[test]
+    fn builtin_limiter_ceiling_never_exceeded_and_clip_flag() {
+        // Defaults are a plain protective limiter: upward lift
+        // off, cap = min(ceiling -1, threshold -3) = -3 dBFS.
+        let defaults = LimiterParams::default();
+        assert_eq!(defaults.ceiling_db, -1.0);
+        assert_eq!(defaults.threshold_db, -3.0);
+        assert_eq!(defaults.release_ms, 100.0);
+        assert_eq!(defaults.upward_threshold_db, -24.0);
+        assert_eq!(defaults.upward_max_boost_db, 0.0);
+        assert_eq!(defaults.upward_attack_ms, 100.0);
+        assert_eq!(defaults.upward_release_ms, 300.0);
+        let mut limiter = BuiltinProcessor::new(BuiltinParams::Limiter(defaults));
+        let mut buf = sine_stereo(440.0, 0.9, SAMPLE_RATE as usize);
+        limiter.process(&mut buf);
+        let peak = buf.iter().fold(0.0f32, |acc, s| acc.max(s.abs()));
+        assert!(peak <= db_to_gain(-3.0) + 1e-6, "peak={peak}");
+        assert!(peak > db_to_gain(-3.0) * 0.9, "should reach the cap, peak={peak}");
+        assert_eq!(limiter.upward_gain_db(), 0.0);
+        assert!(limiter.gain_reduction_db() < 0.0);
+        // Pre-limit peak 0.9 is below 0 dBFS: no clip flag.
+        assert!(!limiter.clip());
+
+        // Full-scale input into a 0 dBFS ceiling: ceiling never
+        // exceeded, and the over-0 dBFS pre-limit peak raises the
+        // separate clip flag.
+        let mut limiter = BuiltinProcessor::new(BuiltinParams::Limiter(LimiterParams {
+            ceiling_db: 0.0,
+            threshold_db: 0.0,
+            ..Default::default()
+        }));
+        let mut buf = sine_stereo(110.0, 1.2, SAMPLE_RATE as usize);
+        limiter.process(&mut buf);
+        let peak = buf.iter().fold(0.0f32, |acc, s| acc.max(s.abs()));
+        assert!(peak <= 1.0 + 1e-6, "peak={peak}");
+        assert!(peak > 0.99, "should reach the ceiling, peak={peak}");
+        assert!(limiter.clip());
+        assert!(limiter.gain_reduction_db() < 0.0);
+
+        // Protective limiting below 0 dBFS: gain reduction
+        // without clip, and quiet input passes untouched.
+        let mut limiter = BuiltinProcessor::new(BuiltinParams::Limiter(LimiterParams {
+            ceiling_db: -1.0,
+            threshold_db: 0.0,
+            ..Default::default()
+        }));
+        let mut buf = sine_stereo(440.0, 0.95, SAMPLE_RATE as usize / 2);
+        limiter.process(&mut buf);
+        let peak = buf.iter().fold(0.0f32, |acc, s| acc.max(s.abs()));
+        assert!(peak <= db_to_gain(-1.0) + 1e-6, "peak={peak}");
+        assert!(limiter.gain_reduction_db() < 0.0);
+        assert!(!limiter.clip());
+        let quiet = sine_stereo(440.0, 0.1, 4800);
+        let mut buf = quiet.clone();
+        limiter.process(&mut buf);
+        let tail = &buf[buf.len() - 960..];
+        let quiet_tail = &quiet[quiet.len() - 960..];
+        for (out, input) in tail.iter().zip(quiet_tail.iter()) {
+            assert!((out - input).abs() < 0.01, "out={out} input={input}");
+        }
+
+        // Upward boost range is exactly 0..18 dB.
+        let clamped = LimiterParams { upward_max_boost_db: 30.0, ..Default::default() }
+            .sanitized();
+        assert_eq!(clamped.upward_max_boost_db, 18.0);
+        let clamped = LimiterParams { upward_max_boost_db: -6.0, ..Default::default() }
+            .sanitized();
+        assert_eq!(clamped.upward_max_boost_db, 0.0);
+    }
+
+    #[test]
+    fn builtin_limiter_upward_lifts_quiet_signal() {
+        // Quiet sine amp 0.01: RMS envelope -43.0 dBFS, upward
+        // threshold -24, so target lift = (-24 + 43.0) * 0.5
+        // = 9.5 dB (under the 18 dB max).
+        let params = LimiterParams { upward_max_boost_db: 18.0, ..Default::default() };
+        let mut limiter = BuiltinProcessor::new(BuiltinParams::Limiter(params));
+        let input = sine_stereo(440.0, 0.01, SAMPLE_RATE as usize * 2);
+        let mut buf = input.clone();
+        limiter.process(&mut buf);
+        let tail = buf.len() - SAMPLE_RATE as usize; // last 0.5 s
+        let gain_db = 20.0 * (rms_left(&buf[tail..]) / rms_left(&input[tail..])).log10();
+        assert!((gain_db - 9.5).abs() < 1.5, "lift gain={gain_db} dB");
+        assert!((limiter.upward_gain_db() - 9.5).abs() < 1.5);
+        // Lifted peak is still far below the cap: no limiting.
+        assert_eq!(limiter.gain_reduction_db(), 0.0);
+        assert!(!limiter.clip());
+
+        // The max boost caps the lift.
+        let params = LimiterParams { upward_max_boost_db: 4.0, ..Default::default() };
+        let mut limiter = BuiltinProcessor::new(BuiltinParams::Limiter(params));
+        let mut buf = input.clone();
+        limiter.process(&mut buf);
+        assert!((limiter.upward_gain_db() - 4.0).abs() < 0.5);
+
+        // Signal above the upward threshold gets no lift: amp
+        // 0.5 RMS envelope is -9 dBFS, above -24.
+        let params = LimiterParams {
+            ceiling_db: 0.0,
+            threshold_db: 0.0,
+            upward_max_boost_db: 18.0,
+            ..Default::default()
+        };
+        let mut limiter = BuiltinProcessor::new(BuiltinParams::Limiter(params));
+        let loud = sine_stereo(440.0, 0.5, SAMPLE_RATE as usize);
+        let mut buf = loud.clone();
+        limiter.process(&mut buf);
+        assert!(limiter.upward_gain_db() < 0.5, "upward={}", limiter.upward_gain_db());
+        let tail = buf.len() - 9600;
+        let gain_db = 20.0 * (rms_left(&buf[tail..]) / rms_left(&loud[tail..])).log10();
+        assert!(gain_db.abs() < 0.5, "loud gain={gain_db} dB");
+    }
+
+    #[test]
+    fn builtin_limiter_upward_still_respects_ceiling() {
+        // Engage lift on quiet signal, then a full-scale burst
+        // arrives while lift is still up: the ceiling stage
+        // after the upward gain must still cap every sample.
+        let params = LimiterParams {
+            ceiling_db: -1.0,
+            threshold_db: 0.0,
+            upward_max_boost_db: 18.0,
+            ..Default::default()
+        };
+        let mut limiter = BuiltinProcessor::new(BuiltinParams::Limiter(params));
+        let mut quiet = sine_stereo(440.0, 0.01, SAMPLE_RATE as usize);
+        limiter.process(&mut quiet);
+        assert!(limiter.upward_gain_db() > 5.0);
+        let mut burst = sine_stereo(440.0, 1.0, SAMPLE_RATE as usize / 2);
+        limiter.process(&mut burst);
+        let peak = burst.iter().fold(0.0f32, |acc, s| acc.max(s.abs()));
+        assert!(peak <= db_to_gain(-1.0) + 1e-6, "peak={peak}");
+        assert!(limiter.clip());
+        assert!(limiter.gain_reduction_db() < 0.0);
+
+        // Lift and limiting at once, reported separately: amp
+        // 0.2 (RMS -17 dBFS) with upward threshold 0 targets
+        // 8.5 dB lift, pushing peaks into a -6 dBFS ceiling.
+        let params = LimiterParams {
+            ceiling_db: -6.0,
+            threshold_db: 0.0,
+            upward_threshold_db: 0.0,
+            upward_max_boost_db: 18.0,
+            ..Default::default()
+        };
+        let mut limiter = BuiltinProcessor::new(BuiltinParams::Limiter(params));
+        let mut buf = sine_stereo(440.0, 0.2, SAMPLE_RATE as usize * 2);
+        limiter.process(&mut buf);
+        let peak = buf.iter().fold(0.0f32, |acc, s| acc.max(s.abs()));
+        assert!(peak <= db_to_gain(-6.0) + 1e-6, "peak={peak}");
+        assert!(limiter.upward_gain_db() > 5.0, "upward={}", limiter.upward_gain_db());
+        assert!(limiter.gain_reduction_db() < 0.0);
+    }
+
+    #[test]
+    fn builtin_limiter_silence_and_noise_floor_not_lifted() {
+        // -80 dBFS sine (RMS envelope about -83 dBFS, below the
+        // -70 floor): no lift at all, output equals input.
+        let params = LimiterParams { upward_max_boost_db: 18.0, ..Default::default() };
+        let mut limiter = BuiltinProcessor::new(BuiltinParams::Limiter(params));
+        let input = sine_stereo(440.0, db_to_gain(-80.0), SAMPLE_RATE as usize * 2);
+        let mut buf = input.clone();
+        limiter.process(&mut buf);
+        assert!(limiter.upward_gain_db() < 0.1, "upward={}", limiter.upward_gain_db());
+        let gain_db = 20.0 * (rms_left(&buf) / rms_left(&input)).log10();
+        assert!(gain_db.abs() < 0.5, "noise floor gain={gain_db} dB");
+
+        // True silence stays silent and unlifted.
+        let mut limiter = BuiltinProcessor::new(BuiltinParams::Limiter(params));
+        let mut buf = vec![0.0f32; 48_000 * 2];
+        limiter.process(&mut buf);
+        assert!(buf.iter().all(|s| *s == 0.0));
+        assert_eq!(limiter.upward_gain_db(), 0.0);
+
+        // Lift engaged on quiet signal fades back to zero when
+        // the signal drops to the noise floor.
+        let mut limiter = BuiltinProcessor::new(BuiltinParams::Limiter(params));
+        let mut quiet = sine_stereo(440.0, 0.01, SAMPLE_RATE as usize);
+        limiter.process(&mut quiet);
+        assert!(limiter.upward_gain_db() > 5.0);
+        let mut floor = sine_stereo(440.0, db_to_gain(-80.0), SAMPLE_RATE as usize * 2);
+        limiter.process(&mut floor);
+        assert!(limiter.upward_gain_db() < 0.5, "upward={}", limiter.upward_gain_db());
+        let tail = floor.len() - 9600;
+        let peak = floor[tail..].iter().fold(0.0f32, |acc, s| acc.max(s.abs()));
+        assert!(peak < db_to_gain(-80.0) * 1.5, "floor peak={peak}");
+    }
+
+    #[test]
+    fn builtin_limiter_upward_param_sweep_has_no_zipper() {
+        // Constant quiet input (RMS envelope -40 dBFS, target
+        // lift 8 dB at full max boost), ceiling high enough
+        // that nothing limits: output tracks the smoothed lift.
+        let base = LimiterParams {
+            ceiling_db: 0.0,
+            threshold_db: 0.0,
+            upward_max_boost_db: 0.0,
+            ..Default::default()
+        };
+        let mut limiter = BuiltinProcessor::new(BuiltinParams::Limiter(base));
+        let mut previous = 0.01f32;
+        let mut max_relative_step = 0.0f32;
+        // Sweep max boost 0 -> 18 dB in 1 dB steps every 10 ms,
+        // then hold for the lift to settle.
+        for step in 0..=68 {
+            let upward_max_boost_db = (step as f32).min(18.0);
+            assert!(limiter.set_params(&BuiltinParams::Limiter(LimiterParams {
+                upward_max_boost_db,
+                ..base
+            })));
+            let mut buf = vec![0.01f32; 480 * 2];
+            limiter.process(&mut buf);
+            for frame in buf.chunks_exact(2) {
+                assert!(frame[0].is_finite() && frame[0] > 0.0);
+                max_relative_step =
+                    max_relative_step.max((frame[0] / previous - 1.0).abs());
+                previous = frame[0];
+            }
+        }
+        // Lift smoothing bounds each sample to a tiny fraction
+        // of a dB; an unsmoothed 1 dB step would jump 12%.
+        assert!(max_relative_step < 0.01, "max_relative_step={max_relative_step}");
+        assert!(
+            (limiter.upward_gain_db() - 8.0).abs() < 1.0,
+            "upward={}",
+            limiter.upward_gain_db()
+        );
+
+        // A single 0 -> 18 dB max-boost jump also glides.
+        let mut limiter = BuiltinProcessor::new(BuiltinParams::Limiter(base));
+        let mut buf = vec![0.01f32; 4800 * 2];
+        limiter.process(&mut buf);
+        assert!(limiter.set_params(&BuiltinParams::Limiter(LimiterParams {
+            upward_max_boost_db: 18.0,
+            ..base
+        })));
+        let mut buf = vec![0.01f32; 480 * 2];
+        limiter.process(&mut buf);
+        assert!(buf[0] < 0.01 * 1.01, "first sample after jump={}", buf[0]);
+    }
+
+    #[test]
+    fn builtin_limiter_release_avoids_excessive_pumping() {
+        // Sustained low sine limited hard (upward off): gain
+        // reduction sampled every 1 ms in steady state must stay
+        // nearly constant (no audible pumping between peaks).
+        let params = LimiterParams {
+            ceiling_db: -12.0,
+            threshold_db: 0.0,
+            ..Default::default()
+        };
+        let mut limiter = BuiltinProcessor::new(BuiltinParams::Limiter(params));
+        let input = sine_stereo(50.0, 0.9, SAMPLE_RATE as usize * 2);
+        let mut gr_min = 0.0f32;
+        let mut gr_max = f32::NEG_INFINITY;
+        for (index, block) in input.chunks(48 * 2).enumerate() {
+            let mut buf = block.to_vec();
+            limiter.process(&mut buf);
+            let peak = buf.iter().fold(0.0f32, |acc, s| acc.max(s.abs()));
+            assert!(peak <= db_to_gain(-12.0) + 1e-6, "peak={peak}");
+            if index >= 1000 {
+                let gr = limiter.gain_reduction_db();
+                gr_min = gr_min.min(gr);
+                gr_max = gr_max.max(gr);
+            }
+        }
+        assert!(gr_max < -8.0, "should be limiting hard, gr_max={gr_max}");
+        assert!(gr_max - gr_min < 1.5, "gr range {}..{}", gr_min, gr_max);
+
+        // After a loud burst, gain recovers gradually (not
+        // instantly, which would pump) and fully within about a
+        // second at 100 ms release.
+        let mut limiter = BuiltinProcessor::new(BuiltinParams::Limiter(params));
+        let mut burst = sine_stereo(440.0, 0.9, SAMPLE_RATE as usize / 4);
+        limiter.process(&mut burst);
+        let gr_after_burst = limiter.gain_reduction_db();
+        assert!(gr_after_burst < -8.0, "gr={gr_after_burst}");
+        let mut quiet = vec![0.001f32; 4800 * 2]; // 100 ms of near-silence
+        limiter.process(&mut quiet);
+        let gr_100ms = limiter.gain_reduction_db();
+        assert!(gr_100ms > gr_after_burst + 3.0, "recovery too slow: {gr_100ms}");
+        assert!(gr_100ms < -2.0, "recovery too fast (pumping): {gr_100ms}");
+        let mut quiet = vec![0.001f32; 48_000 * 2]; // 1 s more
+        limiter.process(&mut quiet);
+        assert!(limiter.gain_reduction_db() > -0.5);
+    }
+
+    #[test]
+    fn builtin_gate_defaults() {
+        let params = GateParams::default();
+        assert_eq!(params.threshold_db, -45.0);
+        assert_eq!(params.attack_ms, 2.0);
+        assert_eq!(params.hold_ms, 100.0);
+        assert_eq!(params.release_ms, 150.0);
+        assert_eq!(params.range_db, -60.0);
+        assert_eq!(BuiltinKind::from_name("gate"), Some(BuiltinKind::Gate));
+        assert_eq!(BuiltinKind::Gate.as_name(), "gate");
+    }
+
+    #[test]
+    fn builtin_gate_opens_on_loud_and_floors_quiet_at_range() {
+        // Loud sine opens fully: unity gain, GR back to 0.
+        let mut gate = BuiltinProcessor::new(BuiltinParams::Gate(GateParams::default()));
+        let input = sine_stereo(440.0, 0.5, SAMPLE_RATE as usize);
+        let mut buf = input.clone();
+        gate.process(&mut buf);
+        let tail = buf.len() - 9600;
+        let gain_db = 20.0 * (rms_left(&buf[tail..]) / rms_left(&input[tail..])).log10();
+        assert!(gain_db.abs() < 0.5, "open gain={gain_db} dB");
+        assert!(gate.gain_reduction_db() > -0.5);
+        assert!(!gate.clip());
+
+        // Quiet sine below threshold stays at the range floor:
+        // -20 dB range attenuates by 20 dB, GR reports -20.
+        let params = GateParams { range_db: -20.0, ..Default::default() };
+        let mut gate = BuiltinProcessor::new(BuiltinParams::Gate(params));
+        let input = sine_stereo(440.0, 0.001, SAMPLE_RATE as usize);
+        let mut buf = input.clone();
+        gate.process(&mut buf);
+        let gain_db = 20.0 * (rms_left(&buf) / rms_left(&input)).log10();
+        assert!((gain_db - (-20.0)).abs() < 1.0, "range gain={gain_db} dB");
+        assert!((gate.gain_reduction_db() - (-20.0)).abs() < 1.0);
+
+        // Default -60 dB range is effectively silent.
+        let mut gate = BuiltinProcessor::new(BuiltinParams::Gate(GateParams::default()));
+        let mut buf = input.clone();
+        gate.process(&mut buf);
+        let gain_db = 20.0 * (rms_left(&buf) / rms_left(&input)).log10();
+        assert!(gain_db < -55.0, "default range gain={gain_db} dB");
+        assert!(gate.gain_reduction_db() < -55.0);
+    }
+
+    #[test]
+    fn builtin_gate_hysteresis_and_hold_prevent_chatter() {
+        let mut gate = BuiltinProcessor::new(BuiltinParams::Gate(GateParams::default()));
+        // Open with a loud burst.
+        let mut loud = sine_stereo(440.0, 0.5, SAMPLE_RATE as usize / 2);
+        gate.process(&mut loud);
+        assert!(gate.gain_reduction_db() > -0.5);
+        // Hover 2 dB below threshold (inside the 3 dB
+        // hysteresis region) far longer than the hold time: the
+        // gate must stay open instead of chattering shut.
+        let hover_amp = db_to_gain(-47.0);
+        let hover = sine_stereo(440.0, hover_amp, SAMPLE_RATE as usize);
+        let mut buf = hover.clone();
+        gate.process(&mut buf);
+        assert!(
+            gate.gain_reduction_db() > -1.0,
+            "hover GR={}",
+            gate.gain_reduction_db()
+        );
+        let tail = buf.len() - 9600;
+        let gain_db = 20.0 * (rms_left(&buf[tail..]) / rms_left(&hover[tail..])).log10();
+        assert!(gain_db.abs() < 1.0, "hover gain={gain_db} dB");
+        // A brief dip below the close threshold shorter than
+        // hold (100 ms) must not close the gate either.
+        let mut dip = sine_stereo(440.0, 0.0001, 2400); // 50 ms
+        gate.process(&mut dip);
+        assert!(gate.gain_reduction_db() > -3.0, "dip GR={}", gate.gain_reduction_db());
+        // Sustained quiet well below the close threshold closes
+        // to the range floor after hold + release.
+        let mut quiet = sine_stereo(440.0, 0.0001, SAMPLE_RATE as usize);
+        gate.process(&mut quiet);
+        assert!(
+            gate.gain_reduction_db() < -50.0,
+            "closed GR={}",
+            gate.gain_reduction_db()
+        );
+    }
+
+    #[test]
+    fn builtin_gate_detector_is_stereo_linked() {
+        // Loud left, quiet right: one shared gain opens both
+        // channels, so the quiet right channel passes at unity
+        // instead of being gated on its own level.
+        let mut gate = BuiltinProcessor::new(BuiltinParams::Gate(GateParams::default()));
+        let frames = SAMPLE_RATE as usize;
+        let mut buf = Vec::with_capacity(frames * 2);
+        for i in 0..frames {
+            let phase = 2.0 * std::f32::consts::PI * 440.0 * i as f32 / SAMPLE_RATE as f32;
+            buf.push(phase.sin() * 0.5);
+            buf.push(phase.sin() * 0.001);
+        }
+        let input = buf.clone();
+        gate.process(&mut buf);
+        let tail = buf.len() - 9600;
+        let right_rms = |b: &[f32]| {
+            let sum: f32 = b.iter().skip(1).step_by(2).map(|s| s * s).sum();
+            (sum / (b.len() / 2) as f32).sqrt()
+        };
+        let gain_db = 20.0 * (right_rms(&buf[tail..]) / right_rms(&input[tail..])).log10();
+        assert!(gain_db.abs() < 0.5, "right gain={gain_db} dB");
+    }
+
+    #[test]
+    fn builtin_bypass_is_transparent() {
+        let mut bypass_eq = EqParams::default();
+        bypass_eq.sections[0].enabled = true;
+        let cases = [
+            BuiltinParams::Eq(bypass_eq),
+            BuiltinParams::Compressor(CompressorParams::default()),
+            BuiltinParams::Limiter(LimiterParams {
+                upward_max_boost_db: 18.0,
+                ..Default::default()
+            }),
+            BuiltinParams::Gate(GateParams::default()),
+        ];
+        for params in cases {
+            let mut processor = BuiltinProcessor::new(params);
+            processor.set_bypassed(true);
+            assert!(processor.is_bypassed());
+            let original = sine_stereo(440.0, 0.9, 4800);
+            let mut buf = original.clone();
+            processor.process(&mut buf);
+            assert_eq!(buf, original);
+            assert_eq!(processor.gain_reduction_db(), 0.0);
+            assert_eq!(processor.upward_gain_db(), 0.0);
+            assert!(!processor.clip());
+        }
+    }
+
+    #[test]
+    fn builtin_extreme_settings_stay_finite() {
+        let mut eq_params = EqParams::default();
+        for section in eq_params.sections.iter_mut() {
+            section.enabled = true;
+            section.gain_db = 24.0;
+            section.q = 18.0;
+            section.slope = 24;
+        }
+        eq_params.sections[0].freq = 20_000.0;
+        eq_params.sections[1].freq = 1000.0;
+        eq_params.sections[2].freq = 10.0;
+        eq_params.output_trim_db = 24.0;
+        let cases = [
+            BuiltinParams::Eq(eq_params),
+            BuiltinParams::Compressor(CompressorParams {
+                rms: true,
+                threshold_db: -60.0,
+                ratio: 20.0,
+                knee_db: 24.0,
+                attack_ms: 0.01,
+                release_ms: 1.0,
+                makeup_db: 24.0,
+            }),
+            BuiltinParams::Limiter(LimiterParams {
+                ceiling_db: 0.0,
+                threshold_db: -48.0,
+                release_ms: 1.0,
+                upward_threshold_db: 0.0,
+                upward_max_boost_db: 18.0,
+                upward_attack_ms: 10.0,
+                upward_release_ms: 10.0,
+            }),
+            BuiltinParams::Gate(GateParams {
+                threshold_db: 0.0,
+                attack_ms: 0.1,
+                hold_ms: 2000.0,
+                release_ms: 1.0,
+                range_db: -90.0,
+            }),
+            // Non-finite / out-of-range params clamp instead of exploding.
+            BuiltinParams::Eq({
+                let mut params = EqParams::default();
+                params.sections[0].freq = f32::NAN;
+                params.sections[1].gain_db = f32::INFINITY;
+                params.output_trim_db = f32::INFINITY;
+                params
+            }),
+        ];
+        for params in cases {
+            let kind = params.kind();
+            let mut processor = BuiltinProcessor::new(params);
+            // Deterministic full-scale pseudo-noise, then near-silence
+            // (denormal territory), then a live param swing.
+            let mut buf = Vec::with_capacity(48_000 * 2);
+            let mut state = 0x1234_5678u32;
+            for _ in 0..48_000 {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let s = (state >> 8) as f32 / (1u32 << 24) as f32 * 3.0 - 1.5;
+                buf.push(s);
+                buf.push(-s);
+            }
+            processor.process(&mut buf);
+            assert!(buf.iter().all(|s| s.is_finite() && s.abs() <= 1.5), "{kind:?} noise");
+            let mut tiny = vec![1e-30f32; 4800 * 2];
+            processor.process(&mut tiny);
+            assert!(tiny.iter().all(|s| s.is_finite()), "{kind:?} tiny");
+            assert!(processor.set_params(&BuiltinParams::default_for(kind)));
+            let mut buf = sine_stereo(1000.0, 1.0, 48_000);
+            processor.process(&mut buf);
+            assert!(buf.iter().all(|s| s.is_finite() && s.abs() <= 1.5), "{kind:?} swing");
+            assert!(processor.gain_reduction_db().is_finite());
+        }
     }
 }
