@@ -19,4 +19,6 @@ contextBridge.exposeInMainWorld('fluxerStudio', {
 	updateActivity: (activity: unknown) => ipcRenderer.invoke('fluxer-studio:update-activity', activity),
 	powerPlan: () => ipcRenderer.invoke('fluxer-studio:power-plan'),
 	clearBlacklist: () => ipcRenderer.invoke('fluxer-studio:clear-blacklist'),
+	engineStatus: () => ipcRenderer.invoke('fluxer-studio:engine-status'),
+	openEditor: (slotId: string) => ipcRenderer.invoke('fluxer-studio:open-editor', slotId),
 });
