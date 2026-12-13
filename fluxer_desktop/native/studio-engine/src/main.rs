@@ -24,6 +24,7 @@ mod capture;
 mod capture_windows;
 mod config;
 mod dsp;
+mod graph;
 mod vst3;
 #[cfg(windows)]
 mod vst3_windows;
@@ -31,9 +32,11 @@ mod vst3_windows;
 use capture::{spawn_capture, CaptureHandle, CaptureKind, EventSink, Ring};
 use config::{Activity, EngineConfig};
 use dsp::{
-    apply_preamp, clamp_output, clipped, encode_pcm_frame, mix_strip, peak_db, peak_db_channel, BuiltinKind, BuiltinProcessor, DelayLine,
+    apply_preamp, clamp_output, clipped, encode_pcm_frame, peak_db_channel, BuiltinKind, BuiltinProcessor, DelayLine,
     SilenceDetector, BLOCK_FRAMES,
 };
+use graph::MixerGraph;
+use std::collections::HashMap;
 use std::io::{BufRead, Read, Write};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -72,6 +75,8 @@ fn chain_key(profile: &serde_json::Value, activity: &Activity) -> String {
 
 struct ChainSlot {
     slot_id: String,
+    /// path|classId identity for VST3 instance reuse across rebuilds.
+    signature: String,
     bypassed: bool,
     /// Loaded VST3 instance (None for built-in slots).
     plugin: Option<LoadedPlugin>,
@@ -82,6 +87,10 @@ struct ChainSlot {
     /// bypassed (dropped on idle/bypass, like VST3 unload).
     builtin_processor: Option<BuiltinProcessor>,
     failed: bool,
+}
+
+fn slot_signature(slot: &config::SlotConfig) -> String {
+    format!("{}|{}", slot.path, slot.class_id.as_deref().unwrap_or(""))
 }
 
 impl ChainSlot {
@@ -256,6 +265,30 @@ impl Captures {
     }
 }
 
+fn emit_latency(
+    chain: &[ChainSlot],
+    config: &EngineConfig,
+    events: &EventSink,
+    live_delay: &mut DelayLine,
+) {
+    // Built-in slots contribute exactly 0 samples.
+    let total_latency: u32 = chain.iter().map(|slot| slot.latency_samples()).sum();
+    events(serde_json::json!({
+        "type": "latency",
+        "totalSamples": total_latency,
+        "totalMs": total_latency as f64 * 1000.0 / 48_000.0,
+        "slots": chain.iter().map(|slot| serde_json::json!({
+            "slotId": slot.slot_id,
+            "latencySamples": slot.latency_samples(),
+            "failed": slot.failed,
+        })).collect::<Vec<_>>(),
+    }));
+    // Compensate live bus against plugin-chain latency + user offset.
+    let compensation = total_latency as usize
+        + (config.settings.latency_compensation_ms.max(0.0) * 48.0) as usize;
+    live_delay.set_delay_frames(compensation);
+}
+
 fn audio_loop(
     shared: Arc<Mutex<Shared>>,
     events: EventSink,
@@ -269,6 +302,13 @@ fn audio_loop(
     let mut silence = SilenceDetector::new(-70.0, 3000);
     let mut silence_warned = false;
     let mut live_delay = DelayLine::new(48_000);
+    let mut mixer_graph = MixerGraph::new();
+    let mut self_capture_warned = false;
+    // VST3 preload: new/changed plugins load on a side thread while
+    // the previous chain (or dry audio) keeps passing; the swap
+    // happens at a block boundary when loading finishes.
+    let mut preload_rx: Option<std::sync::mpsc::Receiver<HashMap<String, LoadedPlugin>>> = None;
+    let mut pending_editors: Vec<String> = Vec::new();
     let voice_seq = AtomicU64::new(0);
     let live_seq = AtomicU64::new(0);
     let stdout = std::io::stdout();
@@ -312,38 +352,139 @@ fn audio_loop(
                 }
             }
         }
+        // Preload finished? Swap the chain in at this block boundary.
+        if let Some(rx) = &preload_rx {
+            match rx.try_recv() {
+                Ok(mut preloaded) => {
+                    preload_rx = None;
+                    // Plugins loaded only for a pending editor (idle
+                    // or bypassed slot) survive the rebuild by being
+                    // attached afterwards; the rebuild itself would
+                    // drop them.
+                    let editor_plugins: HashMap<String, LoadedPlugin> = pending_editors
+                        .iter()
+                        .filter_map(|slot_id| {
+                            preloaded.remove(slot_id).map(|plugin| (slot_id.clone(), plugin))
+                        })
+                        .collect();
+                    chain = rebuild_chain(
+                        &config,
+                        activity.voice_capture() || !pending_editors.is_empty(),
+                        &events,
+                        std::mem::take(&mut chain),
+                        &mut preloaded,
+                    );
+                    for (slot_id, plugin) in editor_plugins {
+                        if let Some(slot) = chain.iter_mut().find(|slot| slot.slot_id == slot_id) {
+                            if slot.plugin.is_none() {
+                                slot.plugin = Some(plugin);
+                                slot.failed = false;
+                            }
+                        }
+                    }
+                    emit_latency(&chain, &config, &events, &mut live_delay);
+                    silence.configure(
+                        config.settings.silence_threshold_db,
+                        config.settings.silence_warn_after_ms,
+                    );
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    preload_rx = None;
+                }
+            }
+        }
         if chain_version_now != chain_version {
             chain_version = chain_version_now;
-            chain = rebuild_chain(
-                &config,
-                activity.voice_capture(),
-                &events,
-                std::mem::take(&mut chain),
-            );
-            // Built-in slots contribute exactly 0 samples.
-            let total_latency: u32 = chain.iter().map(|slot| slot.latency_samples()).sum();
-            events(serde_json::json!({
-                "type": "latency",
-                "totalSamples": total_latency,
-                "totalMs": total_latency as f64 * 1000.0 / 48_000.0,
-                "slots": chain.iter().map(|slot| serde_json::json!({
-                    "slotId": slot.slot_id,
-                    "latencySamples": slot.latency_samples(),
-                    "failed": slot.failed,
-                })).collect::<Vec<_>>(),
-            }));
-            // Compensate live bus against plugin-chain latency + user offset.
-            let compensation = total_latency as usize
-                + (config.settings.latency_compensation_ms.max(0.0) * 48.0) as usize;
-            live_delay.set_delay_frames(compensation);
-            silence.configure(
-                config.settings.silence_threshold_db,
-                config.settings.silence_warn_after_ms,
-            );
+            // Which VST3 slots need a (re)load? Reusable live
+            // instances and built-ins rebuild instantly.
+            let needed: Vec<config::SlotConfig> = if activity.voice_capture() {
+                config
+                    .slots
+                    .iter()
+                    .take(16)
+                    .filter(|slot| {
+                        slot.enabled
+                            && !slot.bypassed
+                            && slot.builtin_kind.is_none()
+                            && !config.slot_blacklisted(slot)
+                            && !chain.iter().any(|candidate| {
+                                candidate.slot_id == slot.id
+                                    && candidate.signature == slot_signature(slot)
+                                    && candidate.plugin.is_some()
+                            })
+                    })
+                    .cloned()
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            if needed.is_empty() {
+                let mut preloaded = HashMap::new();
+                chain = rebuild_chain(
+                    &config,
+                    activity.voice_capture(),
+                    &events,
+                    std::mem::take(&mut chain),
+                    &mut preloaded,
+                );
+                emit_latency(&chain, &config, &events, &mut live_delay);
+                silence.configure(
+                    config.settings.silence_threshold_db,
+                    config.settings.silence_warn_after_ms,
+                );
+            } else if preload_rx.is_none() {
+                // Dry pass: keep the current chain processing while
+                // the preload thread loads. A slow/licensing plugin
+                // can never silence or stall the call.
+                let (tx, rx) = std::sync::mpsc::channel();
+                preload_rx = Some(rx);
+                let preload_events = events.clone();
+                std::thread::Builder::new()
+                    .name("vst3-preload".into())
+                    .spawn(move || {
+                        let mut loaded = HashMap::new();
+                        for slot in &needed {
+                            match vst3::load_plugin(slot) {
+                                Ok(plugin) => {
+                                    loaded.insert(slot.id.clone(), plugin);
+                                }
+                                Err(error) => preload_events(serde_json::json!({
+                                    "type": "load-failed",
+                                    "slotId": slot.id,
+                                    "reason": error,
+                                })),
+                            }
+                        }
+                        let _ = tx.send(loaded);
+                    })
+                    .ok();
+            }
+            // If a preload is already running for an older config,
+            // its completion rebuild uses the latest config and any
+            // still-missing slots load then (next version bump or
+            // editor request); dry audio passes meanwhile.
+        }
+        // Plugin-reported latency changes (restartComponent with
+        // kLatencyChanged, e.g. lookahead toggled in the editor).
+        let mut latency_changed = false;
+        for slot in chain.iter_mut() {
+            if let Some(plugin) = slot.plugin.as_mut() {
+                if let Some(samples) = plugin.poll_latency_change() {
+                    if samples != plugin.latency_samples {
+                        plugin.latency_samples = samples;
+                        latency_changed = true;
+                    }
+                }
+            }
+        }
+        if latency_changed {
+            emit_latency(&chain, &config, &events, &mut live_delay);
         }
 
         // Editor requests (floating windows owned by this process).
-        let requests: Vec<String> = editor_requests.lock().unwrap().drain(..).collect();
+        let mut requests: Vec<String> = std::mem::take(&mut pending_editors);
+        requests.extend(editor_requests.lock().unwrap().drain(..));
         for slot_id in requests {
             // Built-ins have no floating editor; their parameters are
             // edited in the settings UI. Report that, never crash.
@@ -366,26 +507,47 @@ fn audio_loop(
             }
             match chain.iter_mut().find(|slot| slot.slot_id == slot_id) {
                 Some(slot) => {
-                    // Editor opened while idle: load on demand so the
-                    // editor works without a call (unloaded again on
-                    // next activity/config rebuild).
+                    // Editor for an unloaded plugin: load on the
+                    // preload thread (dry audio keeps passing) and
+                    // retry the editor when it lands. Never load
+                    // synchronously on the audio loop.
                     if slot.plugin.is_none() {
-                        if let Some(slot_config) =
-                            config.slots.iter().find(|candidate| candidate.id == slot_id)
-                        {
-                            if slot_config.enabled && !config.slot_blacklisted(slot_config) {
-                                match vst3::load_plugin(slot_config) {
-                                    Ok(plugin) => {
-                                        slot.plugin = Some(plugin);
-                                        slot.failed = false;
-                                    }
-                                    Err(error) => events(serde_json::json!({
-                                        "type": "load-failed",
-                                        "slotId": slot_id,
-                                        "reason": error,
-                                    })),
-                                }
+                        let loadable = config
+                            .slots
+                            .iter()
+                            .find(|candidate| candidate.id == slot_id)
+                            .filter(|slot_config| {
+                                slot_config.enabled && !config.slot_blacklisted(slot_config)
+                            })
+                            .cloned();
+                        if let Some(slot_config) = loadable {
+                            if preload_rx.is_none() {
+                                let (tx, rx) = std::sync::mpsc::channel();
+                                preload_rx = Some(rx);
+                                let preload_events = events.clone();
+                                let editor_slot_id = slot_id.clone();
+                                std::thread::Builder::new()
+                                    .name("vst3-preload-editor".into())
+                                    .spawn(move || {
+                                        let mut loaded = HashMap::new();
+                                        match vst3::load_plugin(&slot_config) {
+                                            Ok(plugin) => {
+                                                loaded.insert(editor_slot_id, plugin);
+                                            }
+                                            Err(error) => preload_events(serde_json::json!({
+                                                "type": "load-failed",
+                                                "slotId": editor_slot_id,
+                                                "reason": error,
+                                            })),
+                                        }
+                                        let _ = tx.send(loaded);
+                                    })
+                                    .ok();
                             }
+                            if !pending_editors.contains(&slot_id) {
+                                pending_editors.push(slot_id);
+                            }
+                            continue;
                         }
                     }
                     match slot.plugin.as_mut() {
@@ -430,22 +592,33 @@ fn audio_loop(
 
         let mut frame_bytes: Vec<u8> = Vec::with_capacity(8192);
 
-        // Voice path: mic -> input preamp -> insert chain
-        // (built-in EQ/compressor/limiter/gate and VST3 mixed in
-        // slot order) -> mute/fader (mix_strip) -> strip output
-        // preamp -> master output preamp -> mono output. Send tap
-        // points are defined in the project docs, not modelled
-        // in-engine; no fixed gate sits on this path.
+        // Collect source blocks, then evaluate the whole mixer
+        // graph: every send (pre/post fader, pan, follow-main-pan,
+        // bus->bus, bus->destination) is a real audio path.
+        // Voice: mic -> input preamp -> insert chain -> graph
+        // (preamp already applied, graph must not re-apply it).
+        // DAW/app inputs enter the graph raw at their strip input.
         let mut voice_level_db = -120.0f32;
         let mut voice_clip = false;
         let mut live_clip = false;
+        let mut live_left_db = -120.0f32;
+        let mut live_right_db = -120.0f32;
         let mut source_levels: Vec<serde_json::Value> = Vec::new();
+        let mut inputs: HashMap<String, Vec<f32>> = HashMap::new();
+
+        if config.render_loopback_self_capture() != self_capture_warned {
+            self_capture_warned = config.render_loopback_self_capture();
+            if self_capture_warned {
+                events(serde_json::json!({
+                    "type": "error",
+                    "message": "出力デバイスのループバックはFluxer自身の再生音（相手の声）も拾います。送信先へ戻る自己キャプチャ循環のため、DAW入力の実効ゲインを制限しました。割当は保持されます。アプリ出力（プロセスループバック、自ツリー除外）への切替を推奨します。",
+                }));
+            }
+        }
+
         if activity.voice_capture() {
             let mut block = vec![0.0f32; BLOCK_FRAMES * 2];
             mic_ring.pull(&mut block);
-            // Source meter tap: raw input, before preamp/inserts/fader,
-            // so the strip meter moves when the source sounds even if
-            // muted or unrouted (state says why it is not heard).
             let src_left = peak_db_channel(&block, 0);
             let src_right = peak_db_channel(&block, 1);
             let src_clip = clipped(&block);
@@ -455,7 +628,6 @@ fn audio_loop(
                     continue;
                 }
                 if let Some(processor) = slot.builtin_processor.as_mut() {
-                    // Built-ins cannot fail; no crash/blacklist path.
                     processor.process(&mut block);
                     continue;
                 }
@@ -471,73 +643,31 @@ fn audio_loop(
                     }
                 }
             }
-            let mut mixed = vec![0.0f32; BLOCK_FRAMES * 2];
-            // Solo-in-place is per destination: voice and live are
-            // separate destinations, soloing one never mutes the other.
-            mix_strip(&config.voice_strip, config.voice_strip.solo, &block, &mut mixed);
-            apply_preamp(&mut mixed, config.voice_strip.output_preamp_percent);
-            apply_preamp(&mut mixed, config.master_output_preamp_percent);
-            let voice_route = config.route_gain("voice-mic", "fluxer-voice");
-            match voice_route {
-                Some(gain_db) => { let g = dsp::db_to_gain(gain_db); for x in mixed.iter_mut() { *x = dsp::sanitize(*x * g); } }
-                None => mixed.fill(0.0),
-            }
-            clamp_output(&mut mixed);
-            source_levels.push(serde_json::json!({"sourceId":"voice-mic","leftDb":src_left,"rightDb":src_right,"clip":src_clip,"state": if voice_route.is_none() {"unrouted"} else if config.voice_strip.muted {"muted"} else if src_left.max(src_right) > -70.0 {"signal"} else {"silent"}}));
-            let mono: Vec<f32> = mixed
-                .chunks_exact(2)
-                .map(|frame| (frame[0] + frame[1]) * 0.5)
-                .collect();
-            // Meter the published mono signal, not the stereo sum:
-            // anti-phase stereo is silent in mono and must read so.
-            voice_clip = mono.iter().any(|x| x.abs() >= 1.0);
-            voice_level_db = mono
-                .iter()
-                .fold(0.0f32, |peak, x| peak.max(x.abs()))
-                .max(1e-6)
-                .log10()
-                * 20.0;
-            encode_pcm_frame(0, 1, voice_seq.fetch_add(1, Ordering::SeqCst) as u32, &mono, &mut frame_bytes);
+            let routed = config.route_gain("voice-mic", "fluxer-voice").is_some()
+                || config.routes.iter().any(|r| r.enabled && !r.muted && r.from_id == "voice-mic");
+            source_levels.push(serde_json::json!({"sourceId":"voice-mic","leftDb":src_left,"rightDb":src_right,"clip":src_clip,"state": if !routed {"unrouted"} else if config.voice_strip.muted {"muted"} else if src_left.max(src_right) > -70.0 {"signal"} else {"silent"}}));
+            inputs.insert("voice-mic".to_string(), block);
         }
 
-        // Live path: DAW/app capture -> input preamp -> mute/fader
-        // (mix_strip) -> strip output preamp -> live bus input
-        // preamp -> bus mute/fader -> bus output preamp -> master
-        // output preamp -> delay -> stereo. No fixed gate on the
-        // strip or bus.
-        // (Silence detection above observes the raw input, before the preamp.)
-        let mut live_left_db = -120.0f32;
-        let mut live_right_db = -120.0f32;
         if activity.daw_capture() {
-            let mut block = vec![0.0f32; BLOCK_FRAMES * 2];
             let mut raw_block = vec![0.0f32; BLOCK_FRAMES * 2];
-            {
-                let mut part = vec![0.0f32; BLOCK_FRAMES * 2];
-                for (index, (_, ring)) in captures.daw.iter().enumerate() {
-                    ring.pull(&mut part);
-                    let source_id = if index == 0 { "daw-share".to_string() } else { format!("daw-share-{}", index + 1) };
-                    // Source meter tap: raw capture, before route gain,
-                    // preamp and fader (same tap as the voice source).
-                    let left = peak_db_channel(&part, 0);
-                    let right = peak_db_channel(&part, 1);
-                    let route = config.route_gain(&source_id, "live-bus");
-                    source_levels.push(serde_json::json!({"sourceId":source_id,"leftDb":left,"rightDb":right,"clip":clipped(&part),"state": if route.is_none() {"unrouted"} else if config.live_strip.muted || config.live_bus_muted {"muted"} else if left.max(right) > -70.0 {"signal"} else {"silent"}}));
-                    for (dst, src) in raw_block.iter_mut().zip(part.iter()) {
-                        *dst = dsp::sanitize(*dst + *src);
-                    }
-                    if let Some(gain_db) = route {
-                        let g = dsp::db_to_gain(gain_db);
-                        for (dst, src) in block.iter_mut().zip(part.iter()) {
-                            *dst = dsp::sanitize(*dst + *src * g);
-                        }
-                    }
+            let mut part = vec![0.0f32; BLOCK_FRAMES * 2];
+            for (index, (_, ring)) in captures.daw.iter().enumerate() {
+                ring.pull(&mut part);
+                let source_id = if index == 0 { "daw-share".to_string() } else { format!("daw-share-{}", index + 1) };
+                let left = peak_db_channel(&part, 0);
+                let right = peak_db_channel(&part, 1);
+                let route = config.route_gain(&source_id, "live-bus");
+                source_levels.push(serde_json::json!({"sourceId":source_id.clone(),"leftDb":left,"rightDb":right,"clip":clipped(&part),"state": if route.is_none() && index > 0 {"unrouted"} else if config.live_strip.muted || config.live_bus_muted {"muted"} else if left.max(right) > -70.0 {"signal"} else {"silent"}}));
+                for (dst, src) in raw_block.iter_mut().zip(part.iter()) {
+                    *dst = dsp::sanitize(*dst + *src);
                 }
-                if captures.daw.is_empty() {
-                    source_levels.push(serde_json::json!({"sourceId":"daw-share","leftDb":-120.0,"rightDb":-120.0,"clip":false,"state":"no-input"}));
-                }
+                inputs.insert(source_id, part.clone());
+            }
+            if captures.daw.is_empty() {
+                source_levels.push(serde_json::json!({"sourceId":"daw-share","leftDb":-120.0,"rightDb":-120.0,"clip":false,"state":"no-input"}));
             }
             if config.settings.silence_warning_enabled {
-                // Raw input tap: muted/unrouted must not fake ASIO silence.
                 let warning = !captures.daw.is_empty() && silence.observe(&raw_block, now_ms);
                 if warning != silence_warned {
                     silence_warned = warning;
@@ -556,40 +686,57 @@ fn audio_loop(
                 silence_warned = false;
                 events(serde_json::json!({"type": "silence-warning", "source": "daw-share", "silent": false, "message": "無音警告は無効です。"}));
             }
-            apply_preamp(&mut block, config.live_strip.preamp_percent);
-            let mut mixed = vec![0.0f32; BLOCK_FRAMES * 2];
-            mix_strip(&config.live_strip, config.live_strip.solo, &block, &mut mixed);
-            apply_preamp(&mut mixed, config.live_strip.output_preamp_percent);
-            apply_preamp(&mut mixed, config.live_bus_preamp_percent);
-            if config.live_bus_muted {
-                mixed.fill(0.0);
-            } else {
-                let gain = dsp::db_to_gain(config.live_bus_gain_db);
-                for sample in mixed.iter_mut() {
-                    *sample = dsp::sanitize(*sample * gain);
-                }
-            }
-            apply_preamp(&mut mixed, config.live_bus_output_preamp_percent);
-            apply_preamp(&mut mixed, config.master_output_preamp_percent);
-            // Destination route gain reaches the audio path. Voice and
-            // live are separate PCM buses; Fluxer Live and Discord share
-            // the live bus, so when both are routed the Fluxer Live gain
-            // applies to the shared bus and Discord adds its own trim in
-            // Electron (documented limitation, never silent).
-            let dest_gain = config
-                .route_gain("live-bus", "fluxer-live")
-                .or_else(|| config.route_gain("live-bus", "discord-bot"));
-            match dest_gain {
-                Some(gain_db) => {
-                    let g = dsp::db_to_gain(gain_db);
-                    for x in mixed.iter_mut() { *x = dsp::sanitize(*x * g); }
-                }
-                None => mixed.fill(0.0),
-            }
+        }
+
+        let graph_out = mixer_graph.evaluate(&config, &inputs, &["voice-mic"]);
+        let bus_levels: Vec<serde_json::Value> = graph_out
+            .node_outputs
+            .iter()
+            .filter(|(id, _)| config.buses.iter().any(|bus| &bus.id == *id))
+            .map(|(id, buffer)| serde_json::json!({
+                "busId": id,
+                "leftDb": peak_db_channel(buffer, 0),
+                "rightDb": peak_db_channel(buffer, 1),
+                "clip": clipped(buffer),
+            }))
+            .collect();
+
+        if activity.voice_capture() {
+            let mut mixed = graph_out
+                .destinations
+                .get("fluxer-voice")
+                .cloned()
+                .unwrap_or_else(|| vec![0.0; BLOCK_FRAMES * 2]);
+            clamp_output(&mut mixed);
+            let mono: Vec<f32> = mixed
+                .chunks_exact(2)
+                .map(|frame| (frame[0] + frame[1]) * 0.5)
+                .collect();
+            voice_clip = mono.iter().any(|x| x.abs() >= 1.0);
+            voice_level_db = mono
+                .iter()
+                .fold(0.0f32, |peak, x| peak.max(x.abs()))
+                .max(1e-6)
+                .log10()
+                * 20.0;
+            encode_pcm_frame(0, 1, voice_seq.fetch_add(1, Ordering::SeqCst) as u32, &mono, &mut frame_bytes);
+        }
+
+        if activity.daw_capture() {
+            // One shared live PCM bus: Fluxer Live and Discord share
+            // it (Discord adds its own trim in Electron). Prefer the
+            // fluxer-live destination sum; fall back to discord-bot
+            // when only Discord is routed.
+            let has_fluxer_live = config.routes.is_empty()
+                || config.routes.iter().any(|r| r.enabled && !r.muted && r.to_id == "fluxer-live");
+            let mut mixed = graph_out
+                .destinations
+                .get(if has_fluxer_live { "fluxer-live" } else { "discord-bot" })
+                .cloned()
+                .unwrap_or_else(|| vec![0.0; BLOCK_FRAMES * 2]);
             live_delay.process(&mut mixed);
             live_clip = clipped(&mixed);
             clamp_output(&mut mixed);
-            // Bus meter tap: final live output after route gain/delay.
             live_left_db = peak_db_channel(&mixed, 0);
             live_right_db = peak_db_channel(&mixed, 1);
             encode_pcm_frame(1, 2, live_seq.fetch_add(1, Ordering::SeqCst) as u32, &mixed, &mut frame_bytes);
@@ -602,10 +749,10 @@ fn audio_loop(
             }
         }
 
-        let meter_interval = if config.settings.meter_fps == 0 {
+        let meter_interval = if config.settings.effective_meter_fps() == 0 {
             u64::MAX
         } else {
-            1000 / config.settings.meter_fps.max(1) as u64
+            1000 / config.settings.effective_meter_fps().max(1) as u64
         };
         if activity.studio_ui_visible && now_ms.saturating_sub(last_levels_ms) >= meter_interval {
             last_levels_ms = now_ms;
@@ -617,6 +764,7 @@ fn audio_loop(
                 "voiceClip": voice_clip,
                 "liveClip": live_clip,
                 "sources": source_levels,
+                "buses": bus_levels,
                 // Gain reduction, upward lift and clip for
                 // built-in slots only (0 / false while idle or
                 // bypassed; upwardGainDb is 0 except limiter).
@@ -712,10 +860,12 @@ fn daw_capture_kinds(config: &EngineConfig, events: &EventSink) -> Vec<CaptureKi
 /// `old` is the previous chain. Reorder preserves built-in state:
 /// a still-active built-in slot reuses its processor matched by
 /// slot id (not position), with parameter changes smoothed.
-/// VST3 slots are not preserved across a rebuild: they unload and
-/// reload (state restored from the slot's saved state by the
-/// loader), which is why built-in tweaks/reorders are seamless
-/// and VST3 ones may click. Everything else in `old` is dropped
+/// VST3 instances are preserved across a rebuild when slot id and
+/// path|classId signature match (reorder / built-in tweak never
+/// reloads a plugin). New or changed VST3 slots are loaded by the
+/// preload thread while dry/previous audio passes, then swapped in
+/// at a block boundary via `preloaded`. Everything else in `old`
+/// is dropped
 /// here. Total chain latency is recalculated and reported by the
 /// caller after every rebuild (built-ins contribute 0).
 fn rebuild_chain(
@@ -723,6 +873,7 @@ fn rebuild_chain(
     active: bool,
     events: &EventSink,
     mut old: Vec<ChainSlot>,
+    preloaded: &mut HashMap<String, LoadedPlugin>,
 ) -> Vec<ChainSlot> {
     if !active {
         // Idle: every slot bypassed, VST3 unloaded and built-in
@@ -734,6 +885,7 @@ fn rebuild_chain(
             .take(16)
             .map(|slot| ChainSlot {
                 slot_id: slot.id.clone(),
+                signature: slot_signature(slot),
                 bypassed: true,
                 plugin: None,
                 builtin: slot.builtin_kind,
@@ -749,6 +901,7 @@ fn rebuild_chain(
         .map(|slot| {
             let base = ChainSlot {
                 slot_id: slot.id.clone(),
+                signature: slot_signature(slot),
                 bypassed: true,
                 plugin: None,
                 builtin: slot.builtin_kind,
@@ -790,6 +943,20 @@ fn rebuild_chain(
             }
             if config.slot_blacklisted(slot) {
                 return base;
+            }
+            // Reuse the live instance (same slot id + signature) or
+            // the preload thread's freshly loaded instance.
+            let reused = old
+                .iter()
+                .position(|candidate| {
+                    candidate.slot_id == slot.id
+                        && candidate.signature == base.signature
+                        && candidate.plugin.is_some()
+                })
+                .and_then(|index| old.swap_remove(index).plugin)
+                .or_else(|| preloaded.remove(&slot.id));
+            if let Some(plugin) = reused {
+                return ChainSlot { bypassed: false, plugin: Some(plugin), ..base };
             }
             match vst3::load_plugin(slot) {
                 Ok(plugin) => ChainSlot { bypassed: false, plugin: Some(plugin), ..base },
