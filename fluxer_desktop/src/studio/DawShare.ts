@@ -11,12 +11,12 @@ import type {DawShareConfig, DawShareInputKind} from '@electron/studio/Types';
  *
  * - Windows: WASAPI loopback only hears shared-mode rendering. Pro Tools
  *   on an exclusive ASIO driver is inaudible to it; the ASIO driver's own
- *   loopback input channels (when it offers them), a virtual device or a
+ *   loopback input channels (when it offers them), a hardware loopback or a
  *   hardware loopback are the working routes.
  * - macOS: ScreenCaptureKit can capture an app's audio on supported OS
  *   versions with screen-recording permission. CoreAudio alone does not
- *   loop back another app; otherwise use a virtual device / aggregate.
- * - Linux: PipeWire sink monitors / virtual sources, or JACK ports.
+ *   loop back another app; otherwise use a hardware loopback.
+ * - Linux: PipeWire sink monitors or JACK ports.
  *
  * A VST3 "DAW send" plugin is an optional extra for VST3 hosts; Pro Tools
  * cannot load VST3, so it is never presented as a Pro Tools route.
@@ -55,10 +55,10 @@ export const DAW_SHARE_INPUT_OPTIONS: ReadonlyArray<DawShareInputOption> = Objec
 	},
 	{
 		kind: 'pipewire-monitor',
-		label: 'PipeWire sink monitor / virtual source',
+		label: 'PipeWire sink monitor',
 		platforms: ['linux'],
 		hearsExclusiveDaw: true,
-		note: 'Route the DAW output node to a monitor or virtual sink in the PipeWire graph.',
+		note: 'Capture the DAW output node monitor in the PipeWire graph. No virtual device is installed.',
 	},
 	{
 		kind: 'jack',
@@ -66,13 +66,6 @@ export const DAW_SHARE_INPUT_OPTIONS: ReadonlyArray<DawShareInputOption> = Objec
 		platforms: ['linux'],
 		hearsExclusiveDaw: true,
 		note: 'Connect the DAW output ports to the Fluxer input ports.',
-	},
-	{
-		kind: 'virtual-device',
-		label: 'Virtual audio device',
-		platforms: ['win32', 'darwin', 'linux'],
-		hearsExclusiveDaw: true,
-		note: 'Send the DAW Master/Bus to a virtual device and capture it here. Driver install and signing are the vendor\u2019s.',
 	},
 	{
 		kind: 'hardware-loopback',
