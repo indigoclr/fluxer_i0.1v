@@ -6,7 +6,13 @@ import {dawShareOptionsForPlatform, validateDawShareConfig} from '@electron/stud
 import {validateRouting} from '@electron/studio/Mixer';
 import {loadStudioProfile, migrateStudioProfile, saveStudioProfile} from '@electron/studio/ProfileStore';
 import {discordInviteUrl, isPlausibleApplicationId, isPlausibleBotToken} from '@electron/studio/DiscordSetup';
-import {scanVst3Folders, standardVst3Folders} from '@electron/studio/Vst3Host';
+import {
+	expandScannedPluginClasses,
+	scanVst3Folders,
+	standardVst3Folders,
+	vst3BlacklistKey,
+	type DiscoveredPlugin,
+} from '@electron/studio/Vst3Host';
 import {
 	applyMultipleShareInputs,
 	applyDawSharePreset,
@@ -261,7 +267,8 @@ const studioEngine = new StudioEngine({
 
 /**
  * Append crashed/failed slots to the persisted blacklist (keyed by
- * classId, falling back to path — same keying as Vst3Blacklist) and
+ * classId + module file name — same keying as Vst3Blacklist, so one
+ * bad Waves plugin does not blacklist the whole WaveShell) and
  * return the updated profile so the engine reconfigures/restarts
  * without them. Returns null when nothing changed or persistence is
  * unavailable; never throws into the engine event path.
@@ -279,7 +286,7 @@ function persistBlacklistedSlots(
 		for (const slotId of slotIds) {
 			const slot = current.voiceFx.vst3Slots.find((candidate) => candidate.id === slotId);
 			if (slot == null) continue;
-			const key = slot.classId ?? slot.path;
+			const key = vst3BlacklistKey(slot);
 			if (!blacklist.has(key)) {
 				blacklist.add(key);
 				changed = true;
@@ -368,43 +375,65 @@ export function registerStudioIpcHandlers(): void {
 				? extraFolders.filter((folder): folder is string => typeof folder === 'string')
 				: []),
 		];
-		const found = scanVst3Folders(folders);
+		// One entry per module file here; a WaveShell module expands to
+		// one entry per contained Waves plugin after the engine scan.
+		const modules = scanVst3Folders(folders);
+		const byModule = new Map<string, DiscoveredPlugin>();
+		for (const plugin of modules) {
+			if (!byModule.has(plugin.path)) byModule.set(plugin.path, plugin);
+		}
+		const found = [...byModule.values()];
 		const binary = locateStudioEngineBinary();
-		if (binary == null) return found; // folder-scan fallback
-		// Throwaway-process scan per plugin: a crashing plugin cannot
-		// take down the app; crash/timeout marks a blacklist candidate.
+		if (binary == null) return modules; // folder/moduleinfo fallback
+		// Throwaway-process scan per module: a crashing module cannot
+		// take down the app; crash/timeout marks a blacklist candidate
+		// for that module entry only.
+		type ScannedPlugin = DiscoveredPlugin & {scanError?: string; blacklistCandidate?: boolean};
 		const scanned = await Promise.all(
 			found.map(
 				(plugin) =>
-					new Promise<typeof plugin & {scanError?: string; blacklistCandidate?: boolean}>((resolve) => {
+					new Promise<Array<ScannedPlugin>>((resolve) => {
 						execFile(binary, ['scan', plugin.path], {timeout: 15000, windowsHide: true}, (error, stdout) => {
 							try {
 								const parsed = JSON.parse(stdout) as {
-									classes?: Array<{cid?: string; classId?: string; name?: string}>;
+									classes?: Array<{
+										cid?: string;
+										classId?: string;
+										name?: string;
+										category?: string;
+									}>;
 									error?: string;
 								};
-								const first = parsed.classes?.[0];
-								if (error == null && first != null) {
-									resolve({
-										...plugin,
-										name: first.name ?? plugin.name,
-										classId: first.cid ?? first.classId ?? plugin.classId,
-									});
-									return;
+								if (error == null && (parsed.classes?.length ?? 0) > 0) {
+									resolve(expandScannedPluginClasses(plugin, parsed.classes));
+										return;
+									}
+									resolve([
+										{
+											...plugin,
+											scanError: parsed.error ?? (error != null ? error.message : 'scan failed'),
+											blacklistCandidate: error != null,
+										},
+									]);
+								} catch {
+									resolve([
+										{...plugin, scanError: 'scan output unreadable', blacklistCandidate: error != null},
+									]);
 								}
-								resolve({
-									...plugin,
-									scanError: parsed.error ?? (error != null ? error.message : 'scan failed'),
-									blacklistCandidate: error != null,
-								});
-							} catch {
-								resolve({...plugin, scanError: 'scan output unreadable', blacklistCandidate: error != null});
-							}
-						});
-					}),
+							});
+						}),
 			),
 		);
-		return scanned;
+		const seen = new Set<string>();
+		return scanned
+			.flat()
+			.filter((plugin) => {
+				const key = `${plugin.path}|${plugin.classId ?? plugin.name}`;
+				if (seen.has(key)) return false;
+				seen.add(key);
+				return true;
+			})
+			.sort((a, b) => a.name.localeCompare(b.name));
 	});
 	ipcMain.handle(STUDIO_IPC_CHANNELS.dawShareOptions, () => dawShareOptionsForPlatform(process.platform));
 	ipcMain.handle(STUDIO_IPC_CHANNELS.portableStatus, () => {
