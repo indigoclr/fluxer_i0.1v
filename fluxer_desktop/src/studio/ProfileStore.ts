@@ -77,13 +77,17 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 export function migrateStudioProfile(raw: unknown): StudioProfile {
 	if (!isRecord(raw)) throw new Error('Studio profile is not an object');
 	const version = raw.version;
-	if (typeof version !== 'number' || version > STUDIO_PROFILE_VERSION) {
+	if (typeof version !== 'number' || !Number.isInteger(version) || version < 1 || version > STUDIO_PROFILE_VERSION) {
 		throw new Error(`Unsupported studio profile version: ${String(version)}`);
 	}
 	const defaults = defaultStudioProfile();
+	const knownRaw: Record<string, unknown> = {};
+	for (const key of Object.keys(defaults)) {
+		if (key in raw) knownRaw[key] = raw[key];
+	}
 	const merged: StudioProfile = {
 		...defaults,
-		...(raw as Partial<StudioProfile>),
+		...(knownRaw as Partial<StudioProfile>),
 		version: STUDIO_PROFILE_VERSION,
 		voiceFx: {...defaults.voiceFx, ...(isRecord(raw.voiceFx) ? raw.voiceFx : {})},
 		dawShare: {...defaults.dawShare, ...(isRecord(raw.dawShare) ? raw.dawShare : {})},
@@ -93,7 +97,7 @@ export function migrateStudioProfile(raw: unknown): StudioProfile {
 	// Fill fields added after profile v1 so old profiles keep loading.
 	const withDefaults: StudioProfile = {
 		...merged,
-		sources: merged.sources.map((source) => ({
+		sources: (Array.isArray(merged.sources) ? merged.sources : defaults.sources).filter(isRecord).map((source) => ({
 			channelPairStart: 0,
 			mono: false,
 			silenceThresholdDb: -70,
@@ -102,8 +106,8 @@ export function migrateStudioProfile(raw: unknown): StudioProfile {
 			trackName: '',
 			trackEnabled: true,
 			...source,
-		})),
-		strips: merged.strips.map((strip) => ({
+		}) as StudioProfile['sources'][number]),
+		strips: (Array.isArray(merged.strips) ? merged.strips : defaults.strips).filter(isRecord).map((strip) => ({
 			monitorGainDb: 0,
 			busAssignment: 'mix' as const,
 			preampPercent: 100,
@@ -112,16 +116,16 @@ export function migrateStudioProfile(raw: unknown): StudioProfile {
 			// gate-insert migration source below) but never filled in:
 			// after migration it is ignored.
 			...strip,
-		})),
-		buses: merged.buses.map((bus) => ({
+		}) as StudioProfile['strips'][number]),
+		buses: (Array.isArray(merged.buses) ? merged.buses : defaults.buses).filter(isRecord).map((bus) => ({
 			soloSafe: false,
 			preampPercent: 100,
 			outputPreampPercent: 100,
 			...bus,
-		})),
+		}) as StudioProfile['buses'][number]),
 		voiceFx: {
 			...merged.voiceFx,
-			vst3Slots: (Array.isArray(merged.voiceFx.vst3Slots) ? merged.voiceFx.vst3Slots : []).map(migratePluginSlot),
+			vst3Slots: (Array.isArray(merged.voiceFx.vst3Slots) ? merged.voiceFx.vst3Slots : []).filter(isRecord).map((slot) => migratePluginSlot(slot as Vst3PluginSlot)),
 		},
 	};
 	// Gate-as-insert migration (2026-12-14 final): the gate used to be
@@ -180,7 +184,15 @@ export function migrateStudioProfile(raw: unknown): StudioProfile {
 	const discord = {...gateMigrated.discord} as Record<string, unknown>;
 	delete discord.token;
 	delete discord.botToken;
-	return {...gateMigrated, discord: discord as unknown as StudioProfile['discord']};
+	return {
+		...gateMigrated,
+		routes: Array.isArray(gateMigrated.routes) ? gateMigrated.routes.filter(isRecord) : defaults.routes,
+		scenes: Array.isArray(gateMigrated.scenes) ? gateMigrated.scenes.filter(isRecord) : defaults.scenes,
+		vst3Blacklist: Array.isArray(gateMigrated.vst3Blacklist)
+			? gateMigrated.vst3Blacklist.filter((entry): entry is string => typeof entry === 'string')
+			: [],
+		discord: discord as unknown as StudioProfile['discord'],
+	} as StudioProfile;
 }
 
 function readProfileFile(file: string): StudioProfile {
@@ -254,7 +266,8 @@ let saveCounter = 0;
 export function saveStudioProfile(dataBase: string, profile: StudioProfile): void {
 	fs.mkdirSync(dataBase, {recursive: true});
 	const file = studioProfilePath(dataBase);
-	const contents = `${JSON.stringify(relativizePaths(profile, dataBase), null, '\t')}\n`;
+	const safeProfile = migrateStudioProfile(relativizePaths(profile, dataBase));
+	const contents = `${JSON.stringify(safeProfile, null, '\t')}\n`;
 	let lastError: unknown = null;
 	// One retry: a transient lock/antivirus scan on Windows can fail the
 	// first rename while the file itself is perfectly writable.
@@ -274,9 +287,17 @@ export function saveStudioProfile(dataBase: string, profile: StudioProfile): voi
 			}
 			if (fs.existsSync(file)) {
 				try {
+					// Never overwrite a good .bak with a corrupt/newer
+					// main file: quarantine the unreadable original so
+					// it stays recoverable, keep .bak untouched.
+					readProfileFile(file);
 					fs.copyFileSync(file, `${file}.bak`);
 				} catch {
-					// Backup is best-effort; never block the actual save.
+					try {
+						fs.renameSync(file, `${file}.corrupt-${Date.now()}`);
+					} catch {
+						// Best-effort; the save itself still proceeds.
+					}
 				}
 			}
 			try {
