@@ -76,7 +76,7 @@
 }
 
 .errorText {
-	color: var(--accent-danger, #ef4444);
+	color: var(--accent-danger);
 	font-size: 0.875rem;
 }
 
