@@ -67,6 +67,12 @@ fn iid_iplug_view() -> Tuid {
     // 0x5BC32507, 0xD06049EA, 0xA6151B52, 0x2B755B29
     guid_bytes(0x5BC32507, 0xD060, 0x49EA, [0xA6, 0x15, 0x1B, 0x52, 0x2B, 0x75, 0x5B, 0x29])
 }
+fn iid_icomponent_handler() -> Tuid {
+    // IComponentHandler: DECLARE_CLASS_IID (ivsteditcontroller.h,
+    // verified against SDK 3.8 interface inventory 2026-12-14)
+    // 0x93A0BEA3, 0x0BD045DB, 0x8E890B0C, 0xC1E46AC6
+    guid_bytes(0x93A0BEA3, 0x0BD0, 0x45DB, [0x8E, 0x89, 0x0B, 0x0C, 0xC1, 0xE4, 0x6A, 0xC6])
+}
 fn iid_ibstream() -> Tuid {
     // IBStream: DECLARE_CLASS_IID (ibstream.h, verified 2026-12-14)
     // 0xC3BF6EA2, 0x30994752, 0x9B6BF990, 0x1EE33E9B
@@ -351,6 +357,90 @@ fn memory_stream(data: Vec<u8>) -> *mut c_void {
     })) as *mut c_void
 }
 
+// IComponentHandler: the controller reports parameter edits and
+// restartComponent (latency/bus changes) here. Edits need no host
+// automation in this engine; restart flags set an atomic the audio
+// loop polls to re-read latency and re-compensate the live bus.
+#[repr(C)]
+struct IComponentHandlerVTable {
+    unknown: FUnknownVTable,
+    begin_edit: unsafe extern "system" fn(*mut c_void, u32) -> Tresult,
+    perform_edit: unsafe extern "system" fn(*mut c_void, u32, f64) -> Tresult,
+    end_edit: unsafe extern "system" fn(*mut c_void, u32) -> Tresult,
+    restart_component: unsafe extern "system" fn(*mut c_void, i32) -> Tresult,
+}
+
+#[repr(C)]
+struct ComponentHandler {
+    vtable: *const IComponentHandlerVTable,
+    ref_count: u32,
+    restart_flags: std::sync::Arc<std::sync::atomic::AtomicI32>,
+}
+
+unsafe extern "system" fn handler_qi(this: *mut c_void, iid: *const Tuid, out: *mut *mut c_void) -> Tresult {
+    let iid = &*iid;
+    if *iid == iid_funknown() || *iid == iid_icomponent_handler() {
+        *out = this;
+        handler_add_ref(this);
+        K_RESULT_OK
+    } else {
+        *out = std::ptr::null_mut();
+        -1
+    }
+}
+unsafe extern "system" fn handler_add_ref(this: *mut c_void) -> u32 {
+    let handler = &mut *(this as *mut ComponentHandler);
+    handler.ref_count += 1;
+    handler.ref_count
+}
+unsafe extern "system" fn handler_release(this: *mut c_void) -> u32 {
+    let handler = &mut *(this as *mut ComponentHandler);
+    handler.ref_count = handler.ref_count.saturating_sub(1);
+    let count = handler.ref_count;
+    if count == 0 {
+        drop(Box::from_raw(this as *mut ComponentHandler));
+    }
+    count
+}
+unsafe extern "system" fn handler_begin_edit(_this: *mut c_void, _id: u32) -> Tresult {
+    K_RESULT_OK
+}
+unsafe extern "system" fn handler_perform_edit(_this: *mut c_void, _id: u32, _value: f64) -> Tresult {
+    K_RESULT_OK
+}
+unsafe extern "system" fn handler_end_edit(_this: *mut c_void, _id: u32) -> Tresult {
+    K_RESULT_OK
+}
+unsafe extern "system" fn handler_restart_component(this: *mut c_void, flags: i32) -> Tresult {
+    let handler = &*(this as *const ComponentHandler);
+    handler
+        .restart_flags
+        .fetch_or(flags, std::sync::atomic::Ordering::SeqCst);
+    K_RESULT_OK
+}
+
+static HANDLER_VTABLE: IComponentHandlerVTable = IComponentHandlerVTable {
+    unknown: FUnknownVTable {
+        query_interface: handler_qi,
+        add_ref: handler_add_ref,
+        release: handler_release,
+    },
+    begin_edit: handler_begin_edit,
+    perform_edit: handler_perform_edit,
+    end_edit: handler_end_edit,
+    restart_component: handler_restart_component,
+};
+
+fn component_handler(
+    restart_flags: std::sync::Arc<std::sync::atomic::AtomicI32>,
+) -> *mut c_void {
+    Box::into_raw(Box::new(ComponentHandler {
+        vtable: &HANDLER_VTABLE,
+        ref_count: 1,
+        restart_flags,
+    })) as *mut c_void
+}
+
 fn base64_decode(input: &str) -> Vec<u8> {
     let mut table = [255u8; 256];
     for (i, c) in b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
@@ -491,19 +581,51 @@ pub fn scan_plugin(path: &str) -> Result<serde_json::Value, String> {
     }))
 }
 
+/// Editor/controller state shared with the dedicated editor
+/// thread, which owns the HWND and its message pump (a window's
+/// messages only arrive on the thread that created it; the old
+/// code created the window on the audio loop and pumped on
+/// another thread, so editors could not receive input).
+pub struct EditorShared {
+    factory: *mut c_void,
+    component: *mut c_void,
+    controller: *mut c_void,
+    view: *mut c_void,
+    editor_hwnd: Option<isize>,
+    handler: *mut c_void,
+    name: String,
+}
+
+// COM pointers are only dereferenced under the shared Mutex or on
+// the editor thread that owns the view.
+unsafe impl Send for EditorShared {}
+
 pub struct WindowsPlugin {
     module: HMODULE,
     factory: *mut c_void,
     component: *mut c_void,
     processor: *mut c_void,
-    controller: *mut c_void,
-    view: *mut c_void,
-    editor_hwnd: Option<HWND>,
+    editor: std::sync::Arc<std::sync::Mutex<EditorShared>>,
+    editor_thread: Option<std::thread::JoinHandle<()>>,
+    restart_flags: std::sync::Arc<std::sync::atomic::AtomicI32>,
     name: String,
+    /// Main-bus channel counts after arrangement negotiation
+    /// (1 = mono plugin, 2 = stereo). Mismatched plugins are
+    /// adapted (mono sum in, duplicate out), never silently
+    /// fed a bus shape they rejected.
+    in_channels: usize,
+    out_channels: usize,
+    input_buses: i32,
+    output_buses: i32,
+    /// Channel count per bus (main first), for aux/sidechain buses.
+    in_bus_channels: Vec<usize>,
+    out_bus_channels: Vec<usize>,
     in_left: Vec<f32>,
     in_right: Vec<f32>,
     out_left: Vec<f32>,
     out_right: Vec<f32>,
+    silence: Vec<f32>,
+    aux_out: Vec<f32>,
 }
 
 // Plugin objects are only touched under the chain Mutex / audio thread.
@@ -514,6 +636,7 @@ const K_AUDIO: i32 = 0;
 const K_INPUT: i32 = 0;
 const K_OUTPUT: i32 = 1;
 const SPEAKER_STEREO: u64 = 0x3; // kSpeakerL | kSpeakerR
+const SPEAKER_MONO: u64 = 0x4; // kSpeakerC
 
 pub fn load_plugin(slot: &SlotConfig) -> Result<LoadedPlugin, String> {
     let factory = load_factory(&slot.path)?;
@@ -576,23 +699,68 @@ pub fn load_plugin(slot: &SlotConfig) -> Result<LoadedPlugin, String> {
         };
         let processor_vtable = &**(processor as *const *const IAudioProcessorVTable);
 
-        // Stereo bus arrangement; failure is tolerated (some plugins
-        // only accept their default arrangement).
-        let mut arrangement = SPEAKER_STEREO;
-        let _ = (processor_vtable.set_bus_arrangements)(
-            processor,
-            &mut arrangement,
-            1,
-            &mut arrangement,
-            1,
-        );
+        // Bus arrangement negotiation. Prefer stereo; mono-only
+        // plugins get a mono arrangement and are adapted in
+        // process() (sum in, duplicate out); plugins rejecting
+        // both keep their default arrangement and we adapt to
+        // whatever channel counts they report. Feeding a stereo
+        // bus to a plugin that rejected it is never done silently.
         let input_buses = (component_vtable.get_bus_count)(component, K_AUDIO, K_INPUT);
         let output_buses = (component_vtable.get_bus_count)(component, K_AUDIO, K_OUTPUT);
+        if output_buses < 1 {
+            (component_vtable.terminate)(component);
+            release(processor);
+            release(component);
+            release(factory.factory);
+            let _ = FreeLibrary(factory.module);
+            return Err("plugin has no audio output bus".into());
+        }
+        let bus_channels = |direction: i32, index: i32| -> usize {
+            let mut arrangement: u64 = 0;
+            if (processor_vtable.get_bus_arrangement)(processor, direction, index, &mut arrangement)
+                == K_RESULT_OK
+            {
+                (arrangement.count_ones() as usize).clamp(1, 8)
+            } else {
+                2
+            }
+        };
+        let try_arrangement = |arrangement_value: u64| -> bool {
+            // One arrangement entry per bus (main + aux/sidechain).
+            let mut in_arr = vec![arrangement_value; input_buses.max(0) as usize];
+            let mut out_arr = vec![arrangement_value; output_buses.max(0) as usize];
+            (processor_vtable.set_bus_arrangements)(
+                processor,
+                if input_buses > 0 { in_arr.as_mut_ptr() } else { std::ptr::null_mut() },
+                input_buses.max(0),
+                out_arr.as_mut_ptr(),
+                output_buses.max(0),
+            ) == K_RESULT_OK
+        };
+        if !try_arrangement(SPEAKER_STEREO) {
+            let _ = try_arrangement(SPEAKER_MONO);
+        }
+        let in_bus_channels: Vec<usize> =
+            (0..input_buses.max(0)).map(|index| bus_channels(K_INPUT, index)).collect();
+        let out_bus_channels: Vec<usize> =
+            (0..output_buses.max(0)).map(|index| bus_channels(K_OUTPUT, index)).collect();
+        let in_channels = in_bus_channels.first().copied().unwrap_or(0);
+        let out_channels = out_bus_channels.first().copied().unwrap_or(2);
         for index in 0..input_buses {
             let _ = (component_vtable.activate_bus)(component, K_AUDIO, K_INPUT, index, 1);
         }
         for index in 0..output_buses {
             let _ = (component_vtable.activate_bus)(component, K_AUDIO, K_OUTPUT, index, 1);
+        }
+        // 32-bit float only; a 64-bit-only plugin fails this slot
+        // (dry bypass) instead of processing garbage.
+        if (processor_vtable.can_process_sample_size)(processor, 0) != K_RESULT_OK {
+            (component_vtable.terminate)(component);
+            release(processor);
+            release(component);
+            release(factory.factory);
+            let _ = FreeLibrary(factory.module);
+            return Err("plugin cannot process 32-bit float".into());
         }
         let mut setup = ProcessSetup {
             process_mode: 0,
@@ -624,19 +792,40 @@ pub fn load_plugin(slot: &SlotConfig) -> Result<LoadedPlugin, String> {
             slot_id: slot.id.clone(),
             class_id,
             latency_samples,
-            inner: WindowsPlugin {
-                module: factory.module,
-                factory: factory.factory,
-                component,
-                processor,
-                controller: std::ptr::null_mut(),
-                view: std::ptr::null_mut(),
-                editor_hwnd: None,
-                name,
-                in_left: vec![0.0; MAX_BLOCK],
-                in_right: vec![0.0; MAX_BLOCK],
-                out_left: vec![0.0; MAX_BLOCK],
-                out_right: vec![0.0; MAX_BLOCK],
+            inner: {
+                let restart_flags =
+                    std::sync::Arc::new(std::sync::atomic::AtomicI32::new(0));
+                let handler = component_handler(restart_flags.clone());
+                WindowsPlugin {
+                    module: factory.module,
+                    factory: factory.factory,
+                    component,
+                    processor,
+                    editor: std::sync::Arc::new(std::sync::Mutex::new(EditorShared {
+                        factory: factory.factory,
+                        component,
+                        controller: std::ptr::null_mut(),
+                        view: std::ptr::null_mut(),
+                        editor_hwnd: None,
+                        handler,
+                        name: name.clone(),
+                    })),
+                    editor_thread: None,
+                    restart_flags,
+                    name,
+                    in_channels,
+                    out_channels,
+                    input_buses,
+                    output_buses,
+                    in_bus_channels,
+                    out_bus_channels,
+                    in_left: vec![0.0; MAX_BLOCK],
+                    in_right: vec![0.0; MAX_BLOCK],
+                    out_left: vec![0.0; MAX_BLOCK],
+                    out_right: vec![0.0; MAX_BLOCK],
+                    silence: vec![0.0; MAX_BLOCK],
+                    aux_out: vec![0.0; MAX_BLOCK],
+                }
             },
         })
     }
@@ -648,32 +837,73 @@ impl WindowsPlugin {
         if frames == 0 || frames > MAX_BLOCK {
             return false;
         }
+        // Adapt to the negotiated main-bus shape: mono plugins get
+        // the L+R sum, stereo plugins get L/R as-is.
         for (index, frame) in interleaved_stereo.chunks_exact(2).enumerate() {
-            self.in_left[index] = frame[0];
-            self.in_right[index] = frame[1];
+            if self.in_channels == 1 {
+                self.in_left[index] = (frame[0] + frame[1]) * 0.5;
+                self.in_right[index] = self.in_left[index];
+            } else {
+                self.in_left[index] = frame[0];
+                self.in_right[index] = frame[1];
+            }
         }
+        self.silence[..frames].fill(0.0);
+        self.aux_out[..frames].fill(0.0);
         unsafe {
-            let mut in_channels: [*mut f32; 2] = [self.in_left.as_mut_ptr(), self.in_right.as_mut_ptr()];
-            let mut out_channels: [*mut f32; 2] =
-                [self.out_left.as_mut_ptr(), self.out_right.as_mut_ptr()];
-            let mut input_bus = AudioBusBuffers {
-                num_channels: 2,
-                silence_flags: 0,
-                channel_buffers: in_channels.as_mut_ptr(),
-            };
-            let mut output_bus = AudioBusBuffers {
-                num_channels: 2,
-                silence_flags: 0,
-                channel_buffers: out_channels.as_mut_ptr(),
-            };
+            // One AudioBusBuffers per bus. Main bus carries the
+            // signal; aux/sidechain inputs are silence (flagged),
+            // aux outputs are discarded into a scratch buffer.
+            // Providing fewer buses than the plugin declared is a
+            // common host crash with sidechain plugins.
+            let mut in_ptrs: Vec<Vec<*mut f32>> = Vec::new();
+            let mut in_buses: Vec<AudioBusBuffers> = Vec::new();
+            for (bus_index, &channels) in self.in_bus_channels.iter().enumerate() {
+                let mut ptrs: Vec<*mut f32> = Vec::new();
+                for channel in 0..channels {
+                    ptrs.push(if bus_index == 0 && channel == 0 {
+                        self.in_left.as_mut_ptr()
+                    } else if bus_index == 0 && channel == 1 {
+                        self.in_right.as_mut_ptr()
+                    } else {
+                        self.silence.as_mut_ptr()
+                    });
+                }
+                in_buses.push(AudioBusBuffers {
+                    num_channels: channels as i32,
+                    silence_flags: if bus_index == 0 { 0 } else { (1u64 << channels.min(63)) - 1 },
+                    channel_buffers: ptrs.as_mut_ptr(),
+                });
+                in_ptrs.push(ptrs);
+            }
+            let mut out_ptrs: Vec<Vec<*mut f32>> = Vec::new();
+            let mut out_buses: Vec<AudioBusBuffers> = Vec::new();
+            for (bus_index, &channels) in self.out_bus_channels.iter().enumerate() {
+                let mut ptrs: Vec<*mut f32> = Vec::new();
+                for channel in 0..channels {
+                    ptrs.push(if bus_index == 0 && channel == 0 {
+                        self.out_left.as_mut_ptr()
+                    } else if bus_index == 0 && channel == 1 {
+                        self.out_right.as_mut_ptr()
+                    } else {
+                        self.aux_out.as_mut_ptr()
+                    });
+                }
+                out_buses.push(AudioBusBuffers {
+                    num_channels: channels as i32,
+                    silence_flags: 0,
+                    channel_buffers: ptrs.as_mut_ptr(),
+                });
+                out_ptrs.push(ptrs);
+            }
             let mut data = ProcessData {
                 process_mode: 0,
                 symbolic_sample_size: 0,
                 num_samples: frames as i32,
-                num_inputs: 1,
-                num_outputs: 1,
-                inputs: &mut input_bus,
-                outputs: &mut output_bus,
+                num_inputs: self.input_buses.max(0),
+                num_outputs: self.output_buses.max(0),
+                inputs: if in_buses.is_empty() { std::ptr::null_mut() } else { in_buses.as_mut_ptr() },
+                outputs: out_buses.as_mut_ptr(),
                 input_parameter_changes: std::ptr::null_mut(),
                 output_parameter_changes: std::ptr::null_mut(),
                 input_events: std::ptr::null_mut(),
@@ -684,35 +914,81 @@ impl WindowsPlugin {
             if (vtable.process)(self.processor, &mut data) != K_RESULT_OK {
                 return false;
             }
+            // Keep pointer vectors alive until process returns.
+            drop(in_ptrs);
+            drop(out_ptrs);
         }
         for (index, frame) in interleaved_stereo.chunks_exact_mut(2).enumerate() {
             frame[0] = crate::dsp::sanitize(self.out_left[index]);
-            frame[1] = crate::dsp::sanitize(self.out_right[index]);
+            // Mono output duplicates to both channels.
+            frame[1] = crate::dsp::sanitize(if self.out_channels == 1 {
+                self.out_left[index]
+            } else {
+                self.out_right[index]
+            });
         }
         true
     }
 
-    fn ensure_controller(&mut self) -> Result<*mut c_void, String> {
-        if !self.controller.is_null() {
-            return Ok(self.controller);
+    /// Some(samples) after restartComponent reported a change;
+    /// latency is re-read from the processor.
+    pub fn poll_latency_change(&mut self) -> Option<u32> {
+        let flags = self
+            .restart_flags
+            .swap(0, std::sync::atomic::Ordering::SeqCst);
+        if flags == 0 {
+            return None;
         }
         unsafe {
-            // Single-component plugins expose the controller directly.
-            if let Some(controller) = query_interface(self.component, &iid_iedit_controller()) {
-                self.controller = controller;
-                return Ok(controller);
-            }
-            let component_vtable = &**(self.component as *const *const IComponentVTable);
+            let vtable = &**(self.processor as *const *const IAudioProcessorVTable);
+            Some((vtable.get_latency_samples)(self.processor))
+        }
+    }
+
+    pub fn open_editor(&mut self) -> Result<(), String> {
+        if self.editor_thread.as_ref().is_some_and(|thread| !thread.is_finished()) {
+            return Ok(());
+        }
+        self.editor_thread = None;
+        // Dedicated editor thread owns controller creation, the
+        // HWND, view attach and the message pump. The audio loop
+        // never blocks on editor creation or plugin GUI code.
+        let shared = self.editor.clone();
+        let thread = std::thread::Builder::new()
+            .name(format!("vst3-editor-{}", self.name))
+            .spawn(move || editor_thread_main(shared))
+            .map_err(|error| format!("editor thread spawn failed: {error}"))?;
+        self.editor_thread = Some(thread);
+        Ok(())
+    }
+}
+
+/// Ensure the edit controller exists, is initialized, has the
+/// component handler registered, and has received the component
+/// state (setComponentState) so its UI shows current values
+/// instead of defaults. Runs on the editor thread.
+fn ensure_controller(shared: &mut EditorShared) -> Result<*mut c_void, String> {
+    if !shared.controller.is_null() {
+        return Ok(shared.controller);
+    }
+    unsafe {
+        // Single-component plugins expose the controller directly.
+        let controller = if let Some(controller) =
+            query_interface(shared.component, &iid_iedit_controller())
+        {
+            controller
+        } else {
+            let component_vtable = &**(shared.component as *const *const IComponentVTable);
             let mut controller_cid: Tuid = [0; 16];
-            if (component_vtable.get_controller_class_id)(self.component, &mut controller_cid)
+            if (component_vtable.get_controller_class_id)(shared.component, &mut controller_cid)
                 != K_RESULT_OK
             {
                 return Err("plugin has no edit controller".into());
             }
-            let factory_vtable = &**(self.factory as *const *const IPluginFactoryVTable);
+            let factory_vtable = &**(shared.factory as *const *const IPluginFactoryVTable);
             let mut controller: *mut c_void = std::ptr::null_mut();
             let result = (factory_vtable.create_instance)(
-                self.factory,
+                shared.factory,
                 &controller_cid,
                 &iid_iedit_controller(),
                 &mut controller,
@@ -722,34 +998,61 @@ impl WindowsPlugin {
             }
             let controller_vtable = &**(controller as *const *const IEditControllerVTable);
             let _ = (controller_vtable.initialize)(controller, std::ptr::null_mut());
-            self.controller = controller;
-            Ok(controller)
+            controller
+        };
+        let controller_vtable = &**(controller as *const *const IEditControllerVTable);
+        // Handler first: state sync must not trigger edit callbacks
+        // into a handler that is not registered yet.
+        let _ = (controller_vtable.set_component_handler)(controller, shared.handler);
+        // Sync controller UI from the processor's current state.
+        let component_vtable = &**(shared.component as *const *const IComponentVTable);
+        let state_stream = memory_stream(Vec::new());
+        if (component_vtable.get_state)(shared.component, state_stream) == K_RESULT_OK {
+            // Rewind and hand the same blob to the controller.
+            let stream = &mut *(state_stream as *mut MemoryStream);
+            let data = stream.data.clone();
+            if !data.is_empty() {
+                let sync_stream = memory_stream(data);
+                let _ = (controller_vtable.set_component_state)(controller, sync_stream);
+                release(sync_stream);
+            }
         }
+        release(state_stream);
+        shared.controller = controller;
+        Ok(controller)
     }
+}
 
-    pub fn open_editor(&mut self) -> Result<(), String> {
-        if self.editor_hwnd.is_some() {
-            return Ok(());
+fn editor_thread_main(shared: std::sync::Arc<std::sync::Mutex<EditorShared>>) {
+    // Create controller + view + window under the lock, pump
+    // without it, tear down under it again.
+    let hwnd = {
+        let Ok(mut guard) = shared.lock() else { return };
+        if guard.editor_hwnd.is_some() {
+            return;
         }
-        let controller = self.ensure_controller()?;
+        let controller = match ensure_controller(&mut guard) {
+            Ok(controller) => controller,
+            Err(_) => return,
+        };
         unsafe {
             let controller_vtable = &**(controller as *const *const IEditControllerVTable);
-            let view = (controller_vtable.create_view)(controller, b"editor\0".as_ptr() as *const c_char);
+            let view =
+                (controller_vtable.create_view)(controller, b"editor\0".as_ptr() as *const c_char);
             if view.is_null() {
-                return Err("plugin provides no editor view".into());
+                return;
             }
             let view_vtable = &**(view as *const *const IPlugViewVTable);
             if (view_vtable.is_platform_type_supported)(view, b"HWND\0".as_ptr() as *const c_char)
                 != K_RESULT_OK
             {
                 release(view);
-                return Err("editor does not support HWND".into());
+                return;
             }
             let mut rect = ViewRect { left: 0, top: 0, right: 800, bottom: 600 };
             let _ = (view_vtable.get_size)(view, &mut rect);
             let width = (rect.right - rect.left).clamp(200, 2400);
             let height = (rect.bottom - rect.top).clamp(150, 1600);
-
             let class_name = wide("FluxerStudioVst3Editor");
             let instance = HINSTANCE(std::ptr::null_mut());
             let window_class = WNDCLASSW {
@@ -761,8 +1064,8 @@ impl WindowsPlugin {
                 ..Default::default()
             };
             RegisterClassW(&window_class);
-            let title = wide(&format!("{} — VST3", self.name));
-            let hwnd = CreateWindowExW(
+            let title = wide(&format!("{} — VST3", guard.name));
+            let hwnd = match CreateWindowExW(
                 WINDOW_EX_STYLE::default(),
                 windows::core::PCWSTR(class_name.as_ptr()),
                 windows::core::PCWSTR(title.as_ptr()),
@@ -775,26 +1078,45 @@ impl WindowsPlugin {
                 None,
                 instance,
                 None,
-            )
-            .map_err(|e| format!("editor window creation failed: {e}"))?;
+            ) {
+                Ok(hwnd) => hwnd,
+                Err(_) => {
+                    release(view);
+                    return;
+                }
+            };
             if (view_vtable.attached)(view, hwnd.0 as *mut c_void, b"HWND\0".as_ptr() as *const c_char)
                 != K_RESULT_OK
             {
                 let _ = DestroyWindow(hwnd);
                 release(view);
-                return Err("IPlugView::attached failed".into());
+                return;
             }
-            self.view = view;
-            self.editor_hwnd = Some(hwnd);
-            // Pump messages on a dedicated thread so audio never blocks.
-            std::thread::spawn(move || {
-                let mut message = MSG::default();
-                while GetMessageW(&mut message, None, 0, 0).as_bool() {
-                    let _ = TranslateMessage(&message);
-                    DispatchMessageW(&message);
-                }
-            });
-            Ok(())
+            guard.view = view;
+            guard.editor_hwnd = Some(hwnd.0 as isize);
+            hwnd
+        }
+    };
+    let _ = hwnd;
+    // Message pump on the thread that created the window.
+    unsafe {
+        let mut message = MSG::default();
+        while GetMessageW(&mut message, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+    }
+    // Window closed: detach and release the view here, on the
+    // editor thread, never on the audio loop.
+    if let Ok(mut guard) = shared.lock() {
+        unsafe {
+            if !guard.view.is_null() {
+                let view_vtable = &**(guard.view as *const *const IPlugViewVTable);
+                let _ = (view_vtable.removed)(guard.view);
+                release(guard.view);
+                guard.view = std::ptr::null_mut();
+            }
+            guard.editor_hwnd = None;
         }
     }
 }
@@ -805,6 +1127,10 @@ unsafe extern "system" fn editor_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if message == WM_CLOSE {
+        let _ = DestroyWindow(hwnd);
+        return LRESULT(0);
+    }
     if message == WM_DESTROY {
         PostQuitMessage(0);
         return LRESULT(0);
@@ -814,19 +1140,45 @@ unsafe extern "system" fn editor_wnd_proc(
 
 impl Drop for WindowsPlugin {
     fn drop(&mut self) {
+        // Close the editor window and join its thread first, so
+        // the view/controller are gone before the component and
+        // module are released.
+        let hwnd = self
+            .editor
+            .lock()
+            .ok()
+            .and_then(|guard| guard.editor_hwnd);
+        if let Some(hwnd) = hwnd {
+            unsafe {
+                let _ = PostMessageW(HWND(hwnd as *mut c_void), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+        }
+        if let Some(thread) = self.editor_thread.take() {
+            let _ = thread.join();
+        }
         unsafe {
-            if !self.view.is_null() {
-                let view_vtable = &**(self.view as *const *const IPlugViewVTable);
-                let _ = (view_vtable.removed)(self.view);
-                release(self.view);
-            }
-            if let Some(hwnd) = self.editor_hwnd.take() {
-                let _ = DestroyWindow(hwnd);
-            }
-            if !self.controller.is_null() {
-                let controller_vtable = &**(self.controller as *const *const IEditControllerVTable);
-                let _ = (controller_vtable.terminate)(self.controller);
-                release(self.controller);
+            if let Ok(mut guard) = self.editor.lock() {
+                if !guard.view.is_null() {
+                    let view_vtable = &**(guard.view as *const *const IPlugViewVTable);
+                    let _ = (view_vtable.removed)(guard.view);
+                    release(guard.view);
+                    guard.view = std::ptr::null_mut();
+                }
+                if !guard.controller.is_null() {
+                    let controller_vtable =
+                        &**(guard.controller as *const *const IEditControllerVTable);
+                    let _ = (controller_vtable.set_component_handler)(
+                        guard.controller,
+                        std::ptr::null_mut(),
+                    );
+                    let _ = (controller_vtable.terminate)(guard.controller);
+                    release(guard.controller);
+                    guard.controller = std::ptr::null_mut();
+                }
+                if !guard.handler.is_null() {
+                    release(guard.handler);
+                    guard.handler = std::ptr::null_mut();
+                }
             }
             if !self.processor.is_null() {
                 let processor_vtable = &**(self.processor as *const *const IAudioProcessorVTable);
