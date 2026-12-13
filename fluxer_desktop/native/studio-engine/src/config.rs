@@ -40,6 +40,11 @@ pub struct Settings {
     pub discord_gain_db: f32,
     pub publish_separate_tracks: bool,
     pub music_preset: bool,
+    /// Low-spec quality tier ('auto'|'high'|'balanced'|'low'|'minimum').
+    /// Caps meter fps in-engine (see meter_fps_cap) so a hand-edited
+    /// profile cannot defeat the tier's meter throttling.
+    pub quality_tier: String,
+    pub heavy_effects_off: bool,
 }
 
 impl Default for Settings {
@@ -55,7 +60,28 @@ impl Default for Settings {
             discord_gain_db: 0.0,
             publish_separate_tracks: true,
             music_preset: true,
+            quality_tier: "auto".into(),
+            heavy_effects_off: false,
         }
+    }
+}
+
+impl Settings {
+    /// Meter fps ceiling for the quality tier (QualityTier.ts
+    /// TIER_SETTINGS parity). 'auto' without a resolved tier from
+    /// Electron caps at the low tier: never assume a fast machine.
+    pub fn meter_fps_cap(&self) -> u32 {
+        match self.quality_tier.as_str() {
+            "high" => 30,
+            "balanced" => 20,
+            "low" => 15,
+            "minimum" => 10,
+            _ => 15,
+        }
+    }
+    /// Effective meter fps: user value capped by the tier.
+    pub fn effective_meter_fps(&self) -> u32 {
+        self.meter_fps.min(self.meter_fps_cap())
     }
 }
 
@@ -78,8 +104,28 @@ pub struct DawConfig {
     pub inputs: Vec<DawInputConfig>,
 }
 
+/// One send/route: source or bus -> bus or destination. Pre-fader
+/// sends tap after inserts, before mute/fader; post-fader sends tap
+/// after the fader, before the output preamp (send levels are
+/// unaffected by the output trim). New sends start at -inf in the UI.
 #[derive(Clone, Debug)]
-pub struct RouteConfig { pub from_id: String, pub to_id: String, pub enabled: bool, pub gain_db: f32, pub muted: bool }
+pub struct RouteConfig {
+    pub id: String,
+    pub from_id: String,
+    pub to_id: String,
+    pub enabled: bool,
+    pub gain_db: f32,
+    pub muted: bool,
+    pub pre_fader: bool,
+    pub follow_main_pan: bool,
+    pub pan: f32,
+}
+
+#[derive(Clone, Debug)]
+pub struct BusConfig {
+    pub id: String,
+    pub strip: Strip,
+}
 
 /// Exception: output->input assignments (output loopback / app output /
 /// bus output as an input) are legitimate and kept. Only an assignment
@@ -92,6 +138,13 @@ pub struct EngineConfig {
     pub routes: Vec<RouteConfig>,
     pub slots: Vec<SlotConfig>,
     pub blacklist: Vec<String>,
+    /// Every channel strip by source id (voice-mic, daw-share, ...).
+    pub strips: Vec<(String, Strip)>,
+    /// Every bus by id (live-bus, mix-bus, ...), strip-shaped.
+    pub buses: Vec<BusConfig>,
+    pub master_gain_db: f32,
+    pub master_muted: bool,
+    pub master_pan: f32,
     pub voice_strip: Strip,
     pub live_strip: Strip,
     pub live_bus_gain_db: f32,
@@ -113,6 +166,11 @@ impl Default for EngineConfig {
             routes: Vec::new(),
             slots: Vec::new(),
             blacklist: Vec::new(),
+            strips: Vec::new(),
+            buses: Vec::new(),
+            master_gain_db: 0.0,
+            master_muted: false,
+            master_pan: 0.0,
             voice_strip: Strip::default(),
             live_strip: Strip::default(),
             live_bus_gain_db: 0.0,
@@ -247,19 +305,23 @@ fn parse_builtin(slot: &Value) -> (Option<BuiltinKind>, Option<BuiltinParams>) {
     (Some(kind), Some(parsed))
 }
 
+fn strip_from_value(strip: &Value) -> Strip {
+    Strip {
+        gain_db: f32_of(strip.get("gainDb"), 0.0).clamp(-60.0, 12.0),
+        pan: f32_of(strip.get("pan"), 0.0).clamp(-1.0, 1.0),
+        muted: bool_of(strip.get("muted"), false),
+        solo: bool_of(strip.get("solo"), false),
+        solo_safe: bool_of(strip.get("soloSafe"), false),
+        preamp_percent: f32_of(strip.get("preampPercent"), 100.0).clamp(0.0, 200.0),
+        output_preamp_percent: f32_of(strip.get("outputPreampPercent"), 100.0).clamp(0.0, 200.0),
+    }
+}
+
 fn strip_for(profile: &Value, source_id: &str) -> Strip {
-    let strips = profile.get("strips").and_then(Value::as_array);
-    if let Some(strips) = strips {
+    if let Some(strips) = profile.get("strips").and_then(Value::as_array) {
         for strip in strips {
             if strip.get("sourceId").and_then(Value::as_str) == Some(source_id) {
-                return Strip {
-                    gain_db: f32_of(strip.get("gainDb"), 0.0).clamp(-60.0, 12.0),
-                    pan: f32_of(strip.get("pan"), 0.0).clamp(-1.0, 1.0),
-                    muted: bool_of(strip.get("muted"), false),
-                    solo: bool_of(strip.get("solo"), false),
-                    preamp_percent: f32_of(strip.get("preampPercent"), 100.0).clamp(0.0, 200.0),
-                    output_preamp_percent: f32_of(strip.get("outputPreampPercent"), 100.0).clamp(0.0, 200.0),
-                };
+                return strip_from_value(strip);
             }
         }
     }
@@ -282,7 +344,17 @@ impl EngineConfig {
             discord_gain_db: f32_of(get("discordGainDb"), 0.0).clamp(-60.0, 12.0),
             publish_separate_tracks: bool_of(get("publishSeparateTracks"), true),
             music_preset: bool_of(get("musicPreset"), true),
+            // Electron may inject the resolved tier as
+            // effectiveQualityTier (auto already degraded); it wins
+            // over the stored preference for meter throttling.
+            quality_tier: str_of(get("effectiveQualityTier"))
+                .or_else(|| str_of(get("qualityTier")))
+                .unwrap_or_else(|| "auto".into()),
+            heavy_effects_off: bool_of(get("heavyEffectsOff"), false),
         };
+        config.master_gain_db = f32_of(get("masterGainDb"), 0.0).clamp(-60.0, 12.0);
+        config.master_muted = bool_of(get("masterMuted"), false);
+        config.master_pan = f32_of(get("masterPan"), 0.0).clamp(-1.0, 1.0);
 
         // No fixed strip/bus gate settings are read: gating is a
         // 'gate' insert in the chain. Legacy gate* settings in
@@ -321,7 +393,23 @@ impl EngineConfig {
 
         config.voice_strip = strip_for(profile, "voice-mic");
         config.live_strip = strip_for(profile, "daw-share");
+        if let Some(strips) = profile.get("strips").and_then(Value::as_array) {
+            config.strips = strips
+                .iter()
+                .take(64)
+                .filter_map(|strip| {
+                    str_of(strip.get("sourceId")).map(|id| (id, strip_from_value(strip)))
+                })
+                .collect();
+        }
         if let Some(buses) = profile.get("buses").and_then(Value::as_array) {
+            config.buses = buses
+                .iter()
+                .take(64)
+                .filter_map(|bus| {
+                    str_of(bus.get("id")).map(|id| BusConfig { id, strip: strip_from_value(bus) })
+                })
+                .collect();
             for bus in buses {
                 if bus.get("id").and_then(Value::as_str) == Some("live-bus") {
                     config.live_bus_gain_db = f32_of(bus.get("gainDb"), 0.0).clamp(-60.0, 12.0);
@@ -369,46 +457,223 @@ impl EngineConfig {
         }
         if let Some(routes) = profile.get("routes").and_then(Value::as_array) {
             config.routes = routes.iter().take(256).map(|r| RouteConfig {
+                id: str_of(r.get("id")).unwrap_or_default(),
                 from_id: str_of(r.get("fromId")).unwrap_or_default(),
                 to_id: str_of(r.get("toId")).unwrap_or_default(),
                 enabled: bool_of(r.get("enabled"), true),
                 gain_db: f32_of(r.get("gainDb"), 0.0).clamp(-60.0, 12.0),
                 muted: bool_of(r.get("muted"), false),
+                pre_fader: bool_of(r.get("preFader"), false),
+                follow_main_pan: bool_of(r.get("followMainPan"), false),
+                pan: f32_of(r.get("pan"), 0.0).clamp(-1.0, 1.0),
             }).collect();
         }
         config.own_process_id = profile.get("ownProcessId").and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok());
         config
     }
 
+    /// Strip/bus settings for a node id, if known.
+    pub fn node_strip(&self, id: &str) -> Option<Strip> {
+        if let Some((_, strip)) = self.strips.iter().find(|(source_id, _)| source_id == id) {
+            return Some(*strip);
+        }
+        if let Some(bus) = self.buses.iter().find(|bus| bus.id == id) {
+            return Some(bus.strip);
+        }
+        match id {
+            "voice-mic" => Some(self.voice_strip),
+            "daw-share" => Some(self.live_strip),
+            "live-bus" => Some(Strip {
+                gain_db: self.live_bus_gain_db,
+                muted: self.live_bus_muted,
+                preamp_percent: self.live_bus_preamp_percent,
+                output_preamp_percent: self.live_bus_output_preamp_percent,
+                ..Strip::default()
+            }),
+            _ => None,
+        }
+    }
+
+    /// Gain a signal picks up traversing a node to a route's tap
+    /// point: input preamp always, fader only for post-fader sends.
+    /// The output preamp is after the send taps, so it is not part
+    /// of a send loop. Insert-chain gain is user/plugin dependent
+    /// and cannot be bounded here; the cap below covers every
+    /// mixer gain stage (preamps, faders, route gains).
+    fn node_tap_gain_db(&self, route: &RouteConfig) -> f32 {
+        let Some(strip) = self.node_strip(&route.from_id) else { return 0.0 };
+        let preamp_db = if strip.preamp_percent > 0.0 {
+            20.0 * (strip.preamp_percent / 100.0).log10()
+        } else {
+            -60.0
+        };
+        preamp_db + if route.pre_fader { 0.0 } else { strip.gain_db }
+    }
+
+    /// Shortest enabled/unmuted route path from `from` to `to` as
+    /// route indices, or None.
+    fn route_path(&self, from: &str, to: &str) -> Option<Vec<usize>> {
+        if from == to {
+            return Some(Vec::new());
+        }
+        // BFS over nodes; reached_by[node] = route index used to
+        // first reach it, so the path is a true shortest path.
+        let mut reached_by: Vec<(&str, usize)> = Vec::new();
+        let mut visited: Vec<&str> = vec![from];
+        let mut queue: Vec<&str> = vec![from];
+        while !queue.is_empty() {
+            let node = queue.remove(0);
+            for (index, route) in self.routes.iter().enumerate() {
+                if !route.enabled || route.muted || route.from_id != node {
+                    continue;
+                }
+                if visited.contains(&route.to_id.as_str()) {
+                    continue;
+                }
+                visited.push(route.to_id.as_str());
+                reached_by.push((route.to_id.as_str(), index));
+                if route.to_id == to {
+                    let mut path = Vec::new();
+                    let mut cursor = to;
+                    while cursor != from {
+                        let &(_, route_index) =
+                            reached_by.iter().find(|(node, _)| *node == cursor)?;
+                        path.push(route_index);
+                        cursor = self.routes[route_index].from_id.as_str();
+                    }
+                    path.reverse();
+                    return Some(path);
+                }
+                queue.push(route.to_id.as_str());
+            }
+        }
+        None
+    }
+
+    /// True when this enabled, unmuted route closes a loop back into
+    /// itself (directly or through other enabled, unmuted routes).
+    pub fn route_in_feedback_loop(&self, route: &RouteConfig) -> bool {
+        if !route.enabled || route.muted {
+            return false;
+        }
+        route.from_id == route.to_id || self.route_path(&route.to_id, &route.from_id).is_some()
+    }
+
+    /// Render-loopback self-capture cycle: an output device taken
+    /// as input via WASAPI render loopback also captures Fluxer's
+    /// own playback (the other party's voice, monitor), unlike
+    /// process loopback which excludes the own tree. If that input
+    /// reaches a send destination or the local monitor, the remote
+    /// voice is sent back / monitored into itself. The assignment
+    /// is kept (output-as-input exception); outgoing gains are
+    /// capped by effective_route_gains and the UI/engine warn.
+    pub fn render_loopback_self_capture(&self) -> bool {
+        let render_loopback = self.daw.input_kind == "wasapi-loopback"
+            || self.daw.inputs.iter().any(|input| input.input_kind == "wasapi-loopback");
+        if !render_loopback {
+            return false;
+        }
+        ["fluxer-live", "fluxer-voice", "discord-bot", "local-monitor"]
+            .iter()
+            .any(|dest| {
+                self.routes.iter().any(|route| {
+                    route.enabled
+                        && !route.muted
+                        && route.from_id == "daw-share"
+                        && (route.to_id == *dest
+                            || self.route_path(&route.to_id, dest).is_some())
+                }) || self.routes.is_empty()
+            })
+    }
+
+    /// Effective gain per route (None = disabled/muted), with the
+    /// feedback cap applied across ALL mixer gain stages: the
+    /// total loop gain (every route gain plus each node's preamp
+    /// and, for post-fader sends, fader gain along the cycle) is
+    /// capped at FEEDBACK_LOOP_GAIN_CAP_DB, not just each route
+    /// gain in isolation. A +12 dB fader and 200% preamps can no
+    /// longer defeat the -12 dB route cap. The correction is
+    /// applied to one deterministic route per cycle (smallest id)
+    /// so the loop stays audible at the cap instead of being
+    /// attenuated once per leg. Assignments are never disabled.
+    pub fn effective_route_gains(&self) -> Vec<Option<f32>> {
+        let mut gains: Vec<Option<f32>> = self
+            .routes
+            .iter()
+            .map(|route| {
+                if !route.enabled || route.muted {
+                    None
+                } else if self.route_in_feedback_loop(route) {
+                    Some(route.gain_db.min(FEEDBACK_LOOP_GAIN_CAP_DB))
+                } else {
+                    Some(route.gain_db)
+                }
+            })
+            .collect();
+        // Distinct cycles (by sorted route-index set), shortest
+        // cycle through each loop route.
+        let mut cycles: Vec<Vec<usize>> = Vec::new();
+        for (index, route) in self.routes.iter().enumerate() {
+            if gains[index].is_none() || !self.route_in_feedback_loop(route) {
+                continue;
+            }
+            let mut cycle = vec![index];
+            if route.from_id != route.to_id {
+                if let Some(back) = self.route_path(&route.to_id, &route.from_id) {
+                    cycle.extend(back);
+                }
+            }
+            cycle.sort_unstable();
+            cycle.dedup();
+            if !cycles.contains(&cycle) {
+                cycles.push(cycle);
+            }
+        }
+        // Two passes: overlapping cycles share legs, so re-check
+        // totals after the first corrections.
+        for _ in 0..2 {
+            for cycle in &cycles {
+                let total: f32 = cycle
+                    .iter()
+                    .map(|&index| {
+                        gains[index].unwrap_or(0.0) + self.node_tap_gain_db(&self.routes[index])
+                    })
+                    .sum();
+                if total > FEEDBACK_LOOP_GAIN_CAP_DB {
+                    let excess = total - FEEDBACK_LOOP_GAIN_CAP_DB;
+                    let target = cycle
+                        .iter()
+                        .min_by(|&&a, &&b| self.routes[a].id.cmp(&self.routes[b].id))
+                        .copied()
+                        .unwrap_or(cycle[0]);
+                    if let Some(gain) = gains[target].as_mut() {
+                        *gain -= excess;
+                    }
+                }
+            }
+        }
+        if self.render_loopback_self_capture() {
+            for (index, route) in self.routes.iter().enumerate() {
+                if route.from_id == "daw-share" {
+                    if let Some(gain) = gains[index].as_mut() {
+                        let cap = FEEDBACK_LOOP_GAIN_CAP_DB - self.node_tap_gain_db(route);
+                        *gain = gain.min(cap);
+                    }
+                }
+            }
+        }
+        gains
+    }
+
     /// Route gain if an enabled, unmuted route exists; None = not routed.
     /// Missing route table (legacy) defaults to routed at unity for the
     /// canonical paths so old profiles keep sounding.
     pub fn route_gain(&self, from: &str, to: &str) -> Option<f32> {
-        if self.routes.is_empty() { return Some(0.0); }
-        let route = self.routes.iter().find(|r| r.from_id == from && r.to_id == to)?;
-        if !route.enabled || route.muted { return None; }
-        Some(if self.route_in_feedback_loop(route) {
-            route.gain_db.min(FEEDBACK_LOOP_GAIN_CAP_DB)
-        } else {
-            route.gain_db
-        })
-    }
-    /// True when this enabled, unmuted route closes a loop back into
-    /// itself (directly or through other enabled, unmuted routes).
-    pub fn route_in_feedback_loop(&self, route: &RouteConfig) -> bool {
-        if !route.enabled || route.muted { return false; }
-        if route.from_id == route.to_id { return true; }
-        let mut visited: Vec<&str> = Vec::new();
-        let mut stack: Vec<&str> = vec![route.to_id.as_str()];
-        while let Some(node) = stack.pop() {
-            if node == route.from_id { return true; }
-            if visited.contains(&node) { continue; }
-            visited.push(node);
-            for next in self.routes.iter().filter(|r| r.enabled && !r.muted && r.from_id == node) {
-                stack.push(next.to_id.as_str());
-            }
+        if self.routes.is_empty() {
+            return Some(0.0);
         }
-        false
+        let index = self.routes.iter().position(|r| r.from_id == from && r.to_id == to)?;
+        self.effective_route_gains()[index]
     }
     pub fn slot_blacklisted(&self, slot: &SlotConfig) -> bool {
         // Built-in inserts cannot fail to load and are never
@@ -545,6 +810,106 @@ mod tests {
         ]});
         let config = EngineConfig::from_profile(&self_loop);
         assert_eq!(config.route_gain("live-bus", "live-bus"), Some(FEEDBACK_LOOP_GAIN_CAP_DB));
+    }
+
+    #[test]
+    fn feedback_cap_covers_all_gain_stages() {
+        // Route gains alone are capped at -12, but +12 dB faders and
+        // 200% (+6 dB) preamps on both legs would give a loop gain
+        // of -24 + 36 = +12 dB (howling). The total must cap at -12.
+        let profile = json!({
+            "strips": [],
+            "buses": [
+                {"id":"live-bus","gainDb":12,"preampPercent":200,"outputPreampPercent":200},
+                {"id":"mix-bus","gainDb":12,"preampPercent":200,"outputPreampPercent":200}
+            ],
+            "routes": [
+                {"id":"a","fromId":"live-bus","toId":"mix-bus","enabled":true,"gainDb":12},
+                {"id":"b","fromId":"mix-bus","toId":"live-bus","enabled":true,"gainDb":12}
+            ]
+        });
+        let config = EngineConfig::from_profile(&profile);
+        let gains = config.effective_route_gains();
+        // Node tap gain per leg: +6 preamp +12 fader = +18.
+        let total = gains[0].unwrap() + gains[1].unwrap() + 36.0;
+        assert!(total <= FEEDBACK_LOOP_GAIN_CAP_DB + 0.01, "total={total} gains={gains:?}");
+        // Still audible (not muted/disabled) and assignment kept.
+        assert!(gains.iter().all(|gain| gain.is_some()));
+        // Pre-fader sends do not traverse the fader: only the
+        // preamp counts toward the loop total.
+        let pre = json!({
+            "buses": [
+                {"id":"live-bus","gainDb":12,"preampPercent":200},
+                {"id":"mix-bus","gainDb":12,"preampPercent":200}
+            ],
+            "routes": [
+                {"id":"a","fromId":"live-bus","toId":"mix-bus","enabled":true,"gainDb":0,"preFader":true},
+                {"id":"b","fromId":"mix-bus","toId":"live-bus","enabled":true,"gainDb":0,"preFader":true}
+            ]
+        });
+        let config = EngineConfig::from_profile(&pre);
+        let gains = config.effective_route_gains();
+        let total = gains[0].unwrap() + gains[1].unwrap() + 12.0; // preamps only
+        assert!(total <= FEEDBACK_LOOP_GAIN_CAP_DB + 0.01, "pre total={total}");
+        assert!(gains[0].unwrap() > -30.0, "pre-fader cap must not over-attenuate: {gains:?}");
+    }
+
+    #[test]
+    fn render_loopback_self_capture_detected_and_capped() {
+        let profile = json!({
+            "dawShare": {"inputKind":"wasapi-loopback","inputs":[
+                {"inputKind":"wasapi-loopback","deviceId":null,"targetProcessId":null}
+            ]},
+            "strips": [{"sourceId":"daw-share","gainDb":12,"preampPercent":200}],
+            "routes": [
+                {"id":"r1","fromId":"daw-share","toId":"live-bus","enabled":true,"gainDb":12},
+                {"id":"r2","fromId":"live-bus","toId":"fluxer-live","enabled":true,"gainDb":0}
+            ]
+        });
+        let config = EngineConfig::from_profile(&profile);
+        assert!(config.render_loopback_self_capture());
+        // Outgoing daw gain capped so node tap (+18) + route <= -12.
+        assert!(config.route_gain("daw-share", "live-bus").unwrap() <= -30.0 + 0.01);
+        // Process loopback excludes the own tree: no self-capture.
+        let process = json!({
+            "dawShare": {"inputKind":"wasapi-process-loopback","inputs":[
+                {"inputKind":"wasapi-process-loopback","deviceId":null,"targetProcessId":1234}
+            ]},
+            "routes": [
+                {"id":"r1","fromId":"daw-share","toId":"live-bus","enabled":true,"gainDb":3},
+                {"id":"r2","fromId":"live-bus","toId":"fluxer-live","enabled":true,"gainDb":0}
+            ]
+        });
+        let config = EngineConfig::from_profile(&process);
+        assert!(!config.render_loopback_self_capture());
+        assert_eq!(config.route_gain("daw-share", "live-bus"), Some(3.0));
+        // Render loopback routed nowhere near a destination: kept, no cap.
+        let monitor_only = json!({
+            "dawShare": {"inputKind":"wasapi-loopback","inputs":[
+                {"inputKind":"wasapi-loopback","deviceId":null,"targetProcessId":null}
+            ]},
+            "routes": [
+                {"id":"r1","fromId":"daw-share","toId":"record-bus","enabled":true,"gainDb":3}
+            ]
+        });
+        let config = EngineConfig::from_profile(&monitor_only);
+        assert!(!config.render_loopback_self_capture());
+        assert_eq!(config.route_gain("daw-share", "record-bus"), Some(3.0));
+    }
+
+    #[test]
+    fn quality_tier_caps_meter_fps_in_engine() {
+        for (tier, cap) in [("high", 30), ("balanced", 20), ("low", 15), ("minimum", 10), ("auto", 15)] {
+            let profile = json!({"settings": {"meterFps": 60, "qualityTier": tier}});
+            let config = EngineConfig::from_profile(&profile);
+            assert_eq!(config.settings.effective_meter_fps(), cap, "tier={tier}");
+        }
+        // Electron-injected resolved tier wins over stored preference.
+        let profile = json!({"settings": {"meterFps": 60, "qualityTier": "high", "effectiveQualityTier": "minimum"}});
+        assert_eq!(EngineConfig::from_profile(&profile).settings.effective_meter_fps(), 10);
+        // A smaller user value is respected (tier is a ceiling).
+        let profile = json!({"settings": {"meterFps": 5, "qualityTier": "high"}});
+        assert_eq!(EngineConfig::from_profile(&profile).settings.effective_meter_fps(), 5);
     }
 
     #[test]
