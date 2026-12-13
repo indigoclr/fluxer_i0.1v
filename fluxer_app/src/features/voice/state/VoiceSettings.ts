@@ -64,7 +64,6 @@ export type VoiceSettingsUpdate = Partial<{
 	videoDeviceId: string;
 	inputVolume: number;
 	outputVolume: number;
-	echoCancellation: boolean;
 	autoGainControl: boolean;
 	stereoMicrophone: boolean | null;
 	voiceProcessingMode: VoiceProcessingMode;
@@ -356,8 +355,8 @@ function applyVideoQualityNormalisationMigration(parsed: Record<string, unknown>
 	return changed;
 }
 
-// Built-in noise suppression was removed; discard its saved preferences
-// (including the former backend choice) instead of migrating them.
+// Built-in noise suppression and echo cancellation were removed; discard
+// their saved preferences instead of migrating them.
 function applyNoiseSuppressionRemovalMigration(parsed: Record<string, unknown>): boolean {
 	let changed = false;
 	for (const key of [
@@ -367,6 +366,7 @@ function applyNoiseSuppressionRemovalMigration(parsed: Record<string, unknown>):
 		'deepFilterNoiseSuppressionPrefV2',
 		'deepFilterNoiseSuppressionLevelPrefV2',
 		'noiseSuppressionStandardDefaultMigratedV1',
+		'echoCancellation',
 	]) {
 		if (!(key in parsed)) continue;
 		delete parsed[key];
@@ -404,7 +404,6 @@ class VoiceSettings {
 	videoDeviceId = 'default';
 	inputVolume = 100;
 	outputVolume = 100;
-	echoCancellation = true;
 	autoGainControl = true;
 	stereoMicrophonePrefV1: boolean | null = null;
 	voiceProcessingMode: VoiceProcessingMode = DEFAULT_VOICE_PROCESSING_MODE;
@@ -579,7 +578,6 @@ class VoiceSettings {
 				'videoDeviceId',
 				'inputVolume',
 				'outputVolume',
-				'echoCancellation',
 				'autoGainControl',
 				'stereoMicrophonePrefV1',
 				'voiceProcessingMode',
@@ -947,7 +945,6 @@ class VoiceSettings {
 		if (validated.videoDeviceId !== undefined) this.videoDeviceId = validated.videoDeviceId;
 		if (validated.inputVolume !== undefined) this.inputVolume = validated.inputVolume;
 		if (validated.outputVolume !== undefined) this.outputVolume = validated.outputVolume;
-		if (validated.echoCancellation !== undefined) this.echoCancellation = validated.echoCancellation;
 		if (validated.autoGainControl !== undefined) this.autoGainControl = validated.autoGainControl;
 		if (validated.stereoMicrophone !== undefined) this.stereoMicrophone = validated.stereoMicrophone;
 		if (validated.voiceProcessingMode !== undefined) this.voiceProcessingMode = validated.voiceProcessingMode;
@@ -1072,7 +1069,6 @@ class VoiceSettings {
 			videoDeviceId: data.videoDeviceId ?? this.videoDeviceId,
 			inputVolume: clampVoiceVolumePercent(data.inputVolume ?? this.inputVolume),
 			outputVolume: clampVoiceVolumePercent(data.outputVolume ?? this.outputVolume),
-			echoCancellation: data.echoCancellation ?? this.echoCancellation,
 			autoGainControl: data.autoGainControl ?? this.autoGainControl,
 			stereoMicrophone:
 				data.stereoMicrophone === undefined ? this.stereoMicrophone : validateStereoMicrophone(data.stereoMicrophone),
