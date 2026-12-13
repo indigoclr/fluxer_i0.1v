@@ -27,6 +27,11 @@ import {
 	Vst3ChainController,
 	type Vst3HelperTransport,
 } from '@electron/studio/Vst3Host';
+import {
+	applyMultipleShareInputs,
+	processLoopbackShareInput,
+	renderLoopbackShareInput,
+} from '@electron/studio/WindowsAudio';
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
 
 describe('mixer', () => {
@@ -415,5 +420,23 @@ describe('quality tiers (low-spec operation)', () => {
 			machineDetected: false,
 			currentTierReason: '',
 		});
+	});
+});
+
+describe('DAW output as input (three groups)', () => {
+	it('selects render loopback and app process loopback across groups', () => {
+		const render = renderLoopbackShareInput({id: '{render-1}', name: 'Speakers (IF Out 1-2)', channels: 2});
+		const app = processLoopbackShareInput({pid: 4242, name: 'Cubase13.exe'});
+		expect(render.group).toBe('render-loopback');
+		expect(render.inputKind).toBe('wasapi-loopback');
+		expect(render.hearsExclusiveDaw).toBe(false);
+		expect(app.group).toBe('process-loopback');
+		expect(app.inputKind).toBe('wasapi-process-loopback');
+		expect(app.targetProcessId).toBe(4242);
+		const profile = applyMultipleShareInputs(defaultStudioProfile(), [app, render]);
+		expect(profile.dawShare.inputs?.map((input) => input.group)).toEqual(['process-loopback', 'render-loopback']);
+		expect(profile.dawShare.targetProcessId).toBe(4242);
+		expect(profile.sources.find((s) => s.id === 'daw-share')?.targetProcessId).toBe(4242);
+		expect(profile.sources.find((s) => s.id === 'daw-share-2')?.deviceId).toBe('{render-1}');
 	});
 });
