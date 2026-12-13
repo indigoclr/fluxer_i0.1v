@@ -235,8 +235,10 @@ SmartScreenの案内を `PORTABLE.md` に明記する。
 
 - 電源管理・無音警告・レイテンシ補正・リサンプラはネイティブエンジンへ配線済み
   （2026-12-14）。publish計画はMix用オプション生成まで実装し、エンジンPCMを
-  レンダラのLiveKitトラックへ橋渡しする配線は未了（声モノは既存マイク経路、
-  Mixは画面共有音声ソース相乗りが現行。別トラック化は橋渡し実装後）。
+  レンダラ橋渡しは実装済み（main: 20msバッチ・drop-oldest転送、preload
+  `fluxerStudioPcm`、renderer: AudioWorkletリングバッファ→別トラックpublish
+  `StudioPcmBridge.ts`）。ただし音声エンジンのルームライフサイクルへの
+  start/stop接続と実機検証は未了で、現行通話経路は不変。
   安定化ガード（Stability）の実挙動配線はエンジン再起動バックオフで代替済み。
 - ブラックリストはプロファイルへ永続化し、表示／解除UIも配線済み。
   エンジンのload-failed／plugin-crashed／予期せぬ終了（未確認スロット）で
@@ -256,7 +258,7 @@ SmartScreenの案内を `PORTABLE.md` に明記する。
   実VST3プラグイン、エディタ表示、IPlugView／IBStream IIDのSDK照合）。
   コードはWindowsターゲットでコンパイル確認済み、DSP単体テスト9件パス、
   ホスト上スモーク（プロトコル・PCMフレーム・無音警告）確認済み。
-- エンジンPCM→レンダラLiveKitトラック橋渡し（声モノ／Mixステレオ別トラックの実publish）、
+- 橋渡しの音声エンジン ルームライフサイクル接続（start/stop）と実publish実機検証、
   シーン編集UI、レンダラ側スタジオUI統合。DiscordへのLive PCM投入は配線済み。
 - フルビルド・型チェック（Node 26 + pnpm + Rustが必要。CIで実施する）。
 - Windows実機検証（Pro Tools + IF、Discord実接続、実VST3プラグイン、ステレオE2E）。
