@@ -5,7 +5,7 @@ import {existsSync} from 'node:fs';
 import {dirname, join} from 'node:path';
 import {createChildLogger} from '@electron/common/Logger';
 import {IDLE_ACTIVITY, type ActivityState} from '@electron/studio/Activity';
-import type {StudioProfile} from '@electron/studio/Types';
+import {isBuiltinSlot, type StudioProfile} from '@electron/studio/Types';
 import {vst3BlacklistKey} from '@electron/studio/Vst3Host';
 import {app} from 'electron';
 
@@ -35,10 +35,27 @@ const logger = createChildLogger('StudioEngine');
  * and the studio UI shows the build hint.
  */
 
+/** Gain reduction of one built-in dynamics insert (compressor/limiter). */
+export interface StudioEngineBuiltinGr {
+	readonly slotId: string;
+	/** Gain reduction in dB (<= 0; 0 = no reduction). */
+	readonly grDb: number;
+	/** Limiter clip indication, separate from limiting. */
+	readonly clip: boolean;
+	/**
+	 * Limiter upward-compression boost currently applied, in dB (>= 0).
+	 * Present only when the engine reports it (limiter slots); absent
+	 * for compressor slots and older engines.
+	 */
+	readonly upwardGainDb?: number;
+}
+
 export interface StudioEngineLevels {
 	readonly voiceDb: number;
 	readonly liveLeftDb: number;
 	readonly liveRightDb: number;
+	/** Per-slot built-in GR, when the engine reports it. */
+	readonly builtinGr?: ReadonlyArray<StudioEngineBuiltinGr>;
 }
 
 export interface StudioEngineSilenceWarning {
@@ -186,6 +203,20 @@ function parseEngineEvent(line: string): StudioEngineEvent | null {
 				voiceDb: num(raw.voiceDb),
 				liveLeftDb: num(raw.liveLeftDb),
 				liveRightDb: num(raw.liveRightDb),
+				...(Array.isArray(raw.builtinGr)
+					? {
+							builtinGr: raw.builtinGr.filter(isRecord).map((entry) => ({
+								slotId: str(entry.slotId),
+								grDb: num(entry.grDb),
+								clip: entry.clip === true,
+								// Passthrough only when reported; never fabricate
+								// a boost value for slots that do not have one.
+								...(typeof entry.upwardGainDb === 'number' && Number.isFinite(entry.upwardGainDb)
+									? {upwardGainDb: entry.upwardGainDb}
+									: {}),
+							})),
+						}
+					: {}),
 			};
 		case 'silence-warning':
 			return {
@@ -324,6 +355,11 @@ export class StudioEngine {
 	 */
 	public openEditor(slotId: string, profile?: StudioProfile): {ok: boolean; error: string | null} {
 		if (profile != null) this.profile = profile;
+		// Built-in inserts are edited in the app UI; they have no editor window.
+		const slot = this.profile?.voiceFx.vst3Slots.find((candidate) => candidate.id === slotId);
+		if (isBuiltinSlot(slot)) {
+			return {ok: false, error: '内蔵プラグインには外部エディタがありません。アプリ内で編集してください。'};
+		}
 		if (this.child == null) {
 			if (!this.spawnEngine()) {
 				return {ok: false, error: this.lastError ?? ENGINE_NOT_FOUND_ERROR};
@@ -477,6 +513,8 @@ export class StudioEngine {
 			const unconfirmed = profile.voiceFx.vst3Slots
 				.filter(
 					(slot) =>
+						// Built-ins cannot crash on load and are never blacklisted.
+						!isBuiltinSlot(slot) &&
 						slot.enabled &&
 						!slot.bypassed &&
 						!blacklist.has(vst3BlacklistKey(slot)) &&
@@ -540,7 +578,12 @@ export class StudioEngine {
 				break;
 			}
 			case 'levels':
-				this.levels = {voiceDb: event.voiceDb, liveLeftDb: event.liveLeftDb, liveRightDb: event.liveRightDb};
+				this.levels = {
+					voiceDb: event.voiceDb,
+					liveLeftDb: event.liveLeftDb,
+					liveRightDb: event.liveRightDb,
+					...(event.builtinGr != null ? {builtinGr: event.builtinGr} : {}),
+				};
 				break;
 			case 'silence-warning':
 				this.silenceWarning = event.silent
@@ -565,7 +608,10 @@ export class StudioEngine {
 						: `プラグインの読み込みに失敗しました: ${event.reason}`;
 				this.lastError = reason;
 				logger.warn('Studio engine plugin failure', {slotId: event.slotId, reason: event.reason});
-				if (event.slotId.length > 0) {
+				// Built-in inserts fail impossible-by-construction and are
+				// never blacklisted, even if an engine build reports one.
+				const failedSlot = this.profile?.voiceFx.vst3Slots.find((slot) => slot.id === event.slotId);
+				if (event.slotId.length > 0 && !isBuiltinSlot(failedSlot)) {
 					const updated = this.callbacks.onBlacklistSlots?.([event.slotId], reason);
 					if (updated != null) {
 						this.profile = updated;
