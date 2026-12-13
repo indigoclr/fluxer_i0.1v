@@ -65,7 +65,14 @@ ${guideList(PRO_TOOLS_SETUP_GUIDE_JA)}
 <h2>シーン</h2>
 <div id="scenes"></div>
 
-<h2>電源管理</h2>
+<h2>通話テスト（機能有効化）</h2>
+<p class="note">テスト時は各機能を有効化して動作確認できます。有効化すると電源プランが切り替わり、VST3チェーン・DAWキャプチャ・Discord送信がアクティブになります。</p>
+<label><input type="checkbox" id="test-call"> 通話中（VST3チェーン・Voice FX 有効）</label>
+<label><input type="checkbox" id="test-live"> Live共有中（DAWキャプチャ・シーン合成 有効）</label>
+<label><input type="checkbox" id="test-discord"> Discord送信中（Botアダプタ 有効）</label>
+<button id="test-all-on">全機能を有効化</button>
+<button id="test-all-off">全て無効化（通話外・低CPU）</button>
+<button id="test-tone">左右テストトーン再生（L→R）</button>
 <p class="note" id="power"></p>
 
 <h2>Discord Bot 連携</h2>
@@ -255,11 +262,41 @@ function renderScenes() {
     : '<p class="note">シーン未作成（シーン編集UIは次の作業です）</p>';
 }
 async function renderPower() {
-  const plan = await api.updateActivity({inCall: false, liveSharing: false, discordSending: false, studioUiVisible: true});
+  const plan = await api.updateActivity({
+    inCall: $('test-call').checked,
+    liveSharing: $('test-live').checked,
+    discordSending: $('test-discord').checked,
+    studioUiVisible: true,
+  });
   $('power').textContent = '現在の電源プラン: VST3 ' + (plan.vst3Active ? '有効' : '全バイパス（通話外）') +
     ' / DAWキャプチャ ' + (plan.dawCaptureActive ? '有効' : '停止') +
     ' / メーター ' + plan.meterFps + 'fps';
 }
+['test-call', 'test-live', 'test-discord'].forEach(id => { $(id).onchange = renderPower; });
+$('test-all-on').onclick = async () => {
+  $('test-call').checked = true; $('test-live').checked = true; $('test-discord').checked = true;
+  await renderPower();
+};
+$('test-all-off').onclick = async () => {
+  $('test-call').checked = false; $('test-live').checked = false; $('test-discord').checked = false;
+  await renderPower();
+};
+$('test-tone').onclick = async () => {
+  const ctx = new AudioContext({sampleRate: 48000});
+  for (const pan of [-1, 1]) {
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    const panner = ctx.createStereoPanner();
+    osc.frequency.value = pan < 0 ? 440 : 660;
+    gain.gain.value = 0.15;
+    panner.pan.value = pan;
+    osc.connect(gain).connect(panner).connect(ctx.destination);
+    osc.start();
+    await new Promise(r => setTimeout(r, 700));
+    osc.stop();
+  }
+  await ctx.close();
+};
 const origInit = init;
 init = async () => { await origInit(); renderMixer(); renderChain(); renderScenes(); await renderPower(); };
 init();
