@@ -3,6 +3,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {defaultStudioProfile, STUDIO_PROFILE_VERSION, type StudioProfile} from '@electron/studio/Types';
+import {fromPortableRelative, toPortableRelative} from '@electron/studio/AudioPolicy';
 
 /**
  * Persists the studio profile inside the portable data directory.
@@ -63,14 +64,35 @@ function readProfileFile(file: string): StudioProfile {
 	return migrateStudioProfile(JSON.parse(fs.readFileSync(file, 'utf8')));
 }
 
+/** Plugin paths are stored portable-relative to the data directory. */
+function relativizePaths(profile: StudioProfile, dataBase: string): StudioProfile {
+	return {
+		...profile,
+		voiceFx: {
+			...profile.voiceFx,
+			vst3Slots: profile.voiceFx.vst3Slots.map((slot) => ({...slot, path: toPortableRelative(slot.path, dataBase)})),
+		},
+	};
+}
+
+function absolutizePaths(profile: StudioProfile, dataBase: string): StudioProfile {
+	return {
+		...profile,
+		voiceFx: {
+			...profile.voiceFx,
+			vst3Slots: profile.voiceFx.vst3Slots.map((slot) => ({...slot, path: fromPortableRelative(slot.path, dataBase)})),
+		},
+	};
+}
+
 export function loadStudioProfile(dataBase: string): ProfileLoadResult {
 	const file = studioProfilePath(dataBase);
 	try {
-		return {profile: readProfileFile(file), source: 'profile', error: null};
+		return {profile: absolutizePaths(readProfileFile(file), dataBase), source: 'profile', error: null};
 	} catch (error) {
 		const message = error instanceof Error ? error.message : String(error);
 		try {
-			return {profile: readProfileFile(`${file}.bak`), source: 'backup', error: message};
+			return {profile: absolutizePaths(readProfileFile(`${file}.bak`), dataBase), source: 'backup', error: message};
 		} catch {
 			return {profile: defaultStudioProfile(), source: 'default', error: message};
 		}
@@ -81,7 +103,7 @@ export function saveStudioProfile(dataBase: string, profile: StudioProfile): voi
 	fs.mkdirSync(dataBase, {recursive: true});
 	const file = studioProfilePath(dataBase);
 	const temp = `${file}.tmp-${process.pid}`;
-	fs.writeFileSync(temp, `${JSON.stringify(profile, null, '\t')}\n`, {encoding: 'utf8', mode: 0o600});
+	fs.writeFileSync(temp, `${JSON.stringify(relativizePaths(profile, dataBase), null, '\t')}\n`, {encoding: 'utf8', mode: 0o600});
 	const fd = fs.openSync(temp, 'r');
 	try {
 		fs.fsyncSync(fd);
