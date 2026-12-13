@@ -563,6 +563,14 @@ export interface DiscordBridgeConfig {
 	/** Name of the secret in the OS credential store / encrypted backup. */
 	readonly tokenSecretName: string;
 	readonly gainDb: number;
+	/**
+	 * Always-on notifications (default true): with a saved token the
+	 * bot logs into the Gateway at app start (invisible presence) so
+	 * mention/DM/voice notifications arrive outside Discord mode.
+	 * Token-only, no hosting: it is online only while the app runs.
+	 * Presence itself is fixed invisible and is NOT a setting.
+	 */
+	readonly notificationsEnabled?: boolean;
 }
 
 export interface StudioSettings {
@@ -811,7 +819,7 @@ export function defaultStudioProfile(): StudioProfile {
 			bypassed: false,
 		},
 		dawShare: {inputDeviceIds: [], inputKind: 'asio-loopback', deviceId: null, channelPair: [0, 1], targetProcessId: null, targetProcessName: null, inputs: []},
-		discord: {applicationId: null, guildId: null, voiceChannelId: null, tokenSecretName: 'discord-bot-token', gainDb: 0},
+		discord: {applicationId: null, guildId: null, voiceChannelId: null, tokenSecretName: 'discord-bot-token', gainDb: 0, notificationsEnabled: true},
 		sampleRate: 48000,
 		vst3Blacklist: [],
 		// Born migrated: no legacy strip gate to convert, and the gate
