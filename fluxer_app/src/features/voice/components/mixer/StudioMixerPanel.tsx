@@ -13,6 +13,7 @@
  * try/catch and surface as text inside the panel instead of throwing.
  */
 
+import {MixerStripBank, MixerViewControls} from '@app/features/voice/components/mixer/ChannelStrip';
 import styles from '@app/features/voice/components/mixer/StudioMixerPanel.module.css';
 import {SlidersHorizontalIcon, XIcon} from '@phosphor-icons/react';
 import {clsx} from 'clsx';
@@ -41,6 +42,10 @@ interface ChannelStrip {
 	monitor: boolean;
 	monitorGainDb: number;
 	busAssignment: string;
+	preampPercent?: number;
+	outputPreampPercent?: number;
+	gateEnabled?: boolean;
+	groupId?: string | null;
 	[key: string]: unknown;
 }
 
@@ -51,6 +56,10 @@ interface StereoBus {
 	muted: boolean;
 	solo: boolean;
 	pan: number;
+	soloSafe?: boolean;
+	gateEnabled?: boolean;
+	preampPercent?: number;
+	outputPreampPercent?: number;
 	[key: string]: unknown;
 }
 
@@ -60,6 +69,10 @@ interface StudioRoute {
 	toId: string;
 	enabled: boolean;
 	gainDb: number;
+	preFader?: boolean;
+	followMainPan?: boolean;
+	pan?: number;
+	muted?: boolean;
 	[key: string]: unknown;
 }
 
@@ -76,12 +89,26 @@ interface StudioProfile {
 	strips: Array<ChannelStrip>;
 	buses: Array<StereoBus>;
 	routes: Array<StudioRoute>;
-	voiceFx: {processors: Array<VoiceFxProcessor>; [key: string]: unknown};
+	voiceFx: {
+		processors: Array<VoiceFxProcessor>;
+		vst3Slots: Array<{id: string; name: string; enabled: boolean; bypassed: boolean; [key: string]: unknown}>;
+		[key: string]: unknown;
+	};
 	settings: {
 		gateEnabled: boolean;
 		gateThresholdDb: number;
 		masterGainDb: number;
 		masterMuted: boolean;
+		masterPan?: number;
+		masterSoloSafe?: boolean;
+		masterOutputPreampPercent?: number;
+		mixerShowInserts?: boolean;
+		mixerShowSends?: boolean;
+		mixerShowIo?: boolean;
+		mixerShowState?: boolean;
+		mixerNarrow?: boolean;
+		mixerMeterMode?: 'pre' | 'post';
+		mixerPeakHold?: '3s' | 'infinite' | 'none';
 		audioShareEnabled?: boolean;
 		[key: string]: unknown;
 	};
@@ -134,8 +161,9 @@ function unwrapProfile(raw: unknown): StudioProfile | null {
 	profile.voiceFx =
 		profile.voiceFx != null && typeof profile.voiceFx === 'object'
 			? profile.voiceFx
-			: {processors: []};
+			: {processors: [], vst3Slots: []};
 	profile.voiceFx.processors = Array.isArray(profile.voiceFx.processors) ? profile.voiceFx.processors : [];
+	profile.voiceFx.vst3Slots = Array.isArray(profile.voiceFx.vst3Slots) ? profile.voiceFx.vst3Slots : [];
 	profile.settings =
 		profile.settings != null && typeof profile.settings === 'object'
 			? profile.settings
@@ -280,33 +308,6 @@ function NumericInput({
 	);
 }
 
-function GainControl({
-	value,
-	label,
-	onChange,
-}: {
-	value: number;
-	label: string;
-	onChange: (value: number) => void;
-}) {
-	return (
-		<span className={styles.gainControl} data-flx="voice.mixer.gain-control">
-			<input
-				type="range"
-				className={styles.slider}
-				aria-label={label}
-				min={-60}
-				max={12}
-				step={0.5}
-				value={clamp(value, -60, 12)}
-				onChange={(event) => onChange(Number.parseFloat(event.target.value))}
-				data-flx="voice.mixer.gain-slider"
-			/>
-			<NumericInput value={value} min={-60} max={12} step={0.5} unit="dB" label={label} onChange={onChange} />
-		</span>
-	);
-}
-
 function ToggleButton({
 	active,
 	label,
@@ -332,54 +333,6 @@ function ToggleButton({
 	);
 }
 
-/** Level meter: engine only reports voice-bus and live-bus (L/R) levels.
- * Colour zones (green/yellow/red) + peak hold + numeric + text state, so
- * level is never conveyed by colour alone (ui_optimization). */
-function LevelMeter({db, label}: {db: number | null; label: string}) {
-	const percent = db == null || !Number.isFinite(db) ? 0 : clamp(((db + 60) / 60) * 100, 0, 100);
-	const [peakDb, setPeakDb] = useState<number | null>(null);
-	const peakAtRef = useRef(0);
-	useEffect(() => {
-		if (db == null || !Number.isFinite(db)) return;
-		const now = Date.now();
-		setPeakDb((current) => {
-			if (current == null || db >= current || now - peakAtRef.current > 1500) {
-				peakAtRef.current = now;
-				return db;
-			}
-			return current;
-		});
-	}, [db]);
-	const peakPercent = peakDb == null ? 0 : clamp(((peakDb + 60) / 60) * 100, 0, 100);
-	const stateText =
-		db == null || !Number.isFinite(db) || db <= -59
-			? '無音'
-			: db > -3
-				? 'クリップ注意'
-				: db > -12
-					? '大きい'
-					: '適正';
-	return (
-		<span className={styles.meterWrap} title={`${label}: ${stateText}`} data-flx="voice.mixer.meter">
-			<span className={styles.meterTrack} data-flx="voice.mixer.meter-track">
-				<span className={styles.meterClip} style={{width: `${percent}%`}} data-flx="voice.mixer.meter-clip">
-					<span className={styles.meterFill} data-flx="voice.mixer.meter-fill" />
-				</span>
-				{peakDb != null && (
-					<span
-						className={styles.meterPeak}
-						style={{insetInlineStart: `calc(${peakPercent}% - 0.0625rem)`}}
-						data-flx="voice.mixer.meter-peak"
-					/>
-				)}
-			</span>
-			<span className={styles.meterValue} data-flx="voice.mixer.meter-value">
-				{db == null || !Number.isFinite(db) ? '—' : `${db.toFixed(1)} dB`} {stateText}
-			</span>
-		</span>
-	);
-}
-
 const DESTINATION_LABELS: Record<string, string> = {
 	'fluxer-voice': 'Fluxer通話',
 	'fluxer-live': 'Fluxer Live',
@@ -387,12 +340,6 @@ const DESTINATION_LABELS: Record<string, string> = {
 	'local-monitor': 'ローカルモニター',
 };
 
-const BUS_ASSIGNMENTS: Array<{value: string; label: string}> = [
-	{value: 'voice', label: '声'},
-	{value: 'mix', label: 'Mix'},
-	{value: 'discord', label: 'Discord'},
-	{value: 'monitor', label: 'モニター'},
-];
 
 // ---------------------------------------------------------------------------
 // Panel
@@ -406,6 +353,8 @@ function StudioMixerPanel() {
 	const [loading, setLoading] = useState(true);
 	const [saveState, setSaveState] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle');
 	const [savedAt, setSavedAt] = useState<string | null>(null);
+	const panelRef = useRef<HTMLElement | null>(null);
+	const [collapseLevel, setCollapseLevel] = useState<0 | 1 | 2 | 3>(0);
 	const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 	const pendingProfileRef = useRef<StudioProfile | null>(null);
 
@@ -509,6 +458,19 @@ function StudioMixerPanel() {
 		};
 	}, []);
 
+	// Height collapse (Mix window priority): inserts/sends first, then
+	// I/O, then state. Pan/fader/meter/S/M/name always stay.
+	useEffect(() => {
+		const element = panelRef.current;
+		if (element == null || typeof ResizeObserver === 'undefined') return;
+		const observer = new ResizeObserver((entries) => {
+			const height = entries[0]?.contentRect.height ?? element.clientHeight;
+			setCollapseLevel(height >= 940 ? 0 : height >= 660 ? 1 : height >= 540 ? 2 : 3);
+		});
+		observer.observe(element);
+		return () => observer.disconnect();
+	}, []);
+
 	// Flush any pending slider edit when the panel closes/unmounts.
 	useEffect(
 		() => () => {
@@ -519,19 +481,14 @@ function StudioMixerPanel() {
 	);
 
 	const levels = status?.levels ?? null;
-	const liveDb = levels == null ? null : Math.max(levels.liveLeftDb, levels.liveRightDb);
 	const sourceName = (id: string) =>
 		profile?.sources.find((source) => source.id === id)?.name ??
 		profile?.buses.find((bus) => bus.id === id)?.name ??
 		DESTINATION_LABELS[id] ??
 		id;
-	const stripMeterDb = (source: StudioSource | undefined) =>
-		source?.kind === 'voice-mic' || source?.kind === 'microphone' ? (levels?.voiceDb ?? null) : liveDb;
-	const busMeterDb = (bus: StereoBus) =>
-		bus.id === 'voice-bus' ? (levels?.voiceDb ?? null) : bus.id === 'monitor-bus' || bus.id === 'record-bus' ? null : liveDb;
 
 	return (
-		<aside className={styles.panel} aria-label="ミキサー" data-flx="voice.mixer.panel">
+		<aside ref={panelRef} className={styles.panel} aria-label="ミキサー" data-flx="voice.mixer.panel">
 			<header className={styles.header} data-flx="voice.mixer.header">
 				<span className={styles.title} data-flx="voice.mixer.title">
 					ミキサー
@@ -590,6 +547,16 @@ function StudioMixerPanel() {
 					<XIcon weight="bold" className={styles.icon} data-flx="voice.mixer.close-icon" />
 				</button>
 			</header>
+			{profile != null && (
+				<div className={styles.viewRow} data-flx="voice.mixer.view-row">
+					<MixerViewControls profile={profile} onEdit={edit} />
+					{collapseLevel > 0 && (
+						<span className={styles.collapseNote} data-flx="voice.mixer.collapse-note">
+							高さ不足のため{collapseLevel >= 3 ? 'インサート/センド/I/O/状態' : collapseLevel >= 2 ? 'インサート/センド/I/O' : 'インサート/センド'}を非表示中（パネルを高くすると表示）
+						</span>
+					)}
+				</div>
+			)}
 
 			{status?.silenceWarning?.silent && (
 				<p className={styles.warning} role="alert" data-flx="voice.mixer.silence-warning">
@@ -622,272 +589,19 @@ function StudioMixerPanel() {
 				</p>
 			) : (
 				<div className={styles.body} data-flx="voice.mixer.body">
-					<section className={styles.section} data-flx="voice.mixer.inputs">
-						<h3 className={styles.sectionTitle} data-flx="voice.mixer.inputs-title">
-							入力
-						</h3>
-						{profile.strips.map((strip) => {
-							const source = profile.sources.find((candidate) => candidate.id === strip.sourceId);
-							const name = source?.name ?? strip.sourceId;
-							const isDaw = source?.kind === 'daw-share';
-							return (
-								<div key={strip.sourceId} className={styles.strip} data-flx="voice.mixer.strip">
-									<div className={styles.stripHeader} data-flx="voice.mixer.strip-header">
-										<span className={styles.stripName} data-flx="voice.mixer.strip-name">
-											{name}
-										</span>
-										<LevelMeter db={stripMeterDb(source)} label={`${name} レベル（バス計測）`} />
-									</div>
-									<div className={styles.row} data-flx="voice.mixer.strip-gain-row">
-										<span className={styles.rowLabel} data-flx="voice.mixer.strip-gain-label">
-											ゲイン
-										</span>
-										<GainControl
-											value={strip.gainDb}
-											label={`${name} ゲイン`}
-											onChange={(gainDb) =>
-												edit((draft) => {
-													const target = draft.strips.find((s) => s.sourceId === strip.sourceId);
-													if (target) target.gainDb = gainDb;
-												})
-											}
-										/>
-									</div>
-									<div className={styles.row} data-flx="voice.mixer.strip-pan-row">
-										<span className={styles.rowLabel} data-flx="voice.mixer.strip-pan-label">
-											パン
-										</span>
-										<input
-											type="range"
-											className={styles.slider}
-											aria-label={`${name} パン`}
-											min={-1}
-											max={1}
-											step={0.01}
-											value={clamp(strip.pan, -1, 1)}
-											onChange={(event) =>
-												edit((draft) => {
-													const target = draft.strips.find((s) => s.sourceId === strip.sourceId);
-													if (target) target.pan = clamp(Number.parseFloat(event.target.value), -1, 1);
-												})
-											}
-											data-flx="voice.mixer.strip-pan-slider"
-										/>
-										<NumericInput
-											value={strip.pan}
-											min={-1}
-											max={1}
-											step={0.01}
-											label={`${name} パン数値`}
-											onChange={(pan) =>
-												edit((draft) => {
-													const target = draft.strips.find((s) => s.sourceId === strip.sourceId);
-													if (target) target.pan = pan;
-												})
-											}
-										/>
-										<span className={styles.panLabel} data-flx="voice.mixer.strip-pan-text">
-											{strip.pan < -0.01
-												? `L${Math.round(-strip.pan * 100)}`
-												: strip.pan > 0.01
-													? `R${Math.round(strip.pan * 100)}`
-													: 'C'}
-										</span>
-									</div>
-									<div className={styles.row} data-flx="voice.mixer.strip-toggles">
-										<ToggleButton
-											active={strip.muted}
-											label="ミュート"
-											onClick={() =>
-												edit((draft) => {
-													const target = draft.strips.find((s) => s.sourceId === strip.sourceId);
-													if (target) target.muted = !target.muted;
-												}, true)
-											}
-										/>
-										<ToggleButton
-											active={strip.solo}
-											label="ソロ"
-											onClick={() =>
-												edit((draft) => {
-													const target = draft.strips.find((s) => s.sourceId === strip.sourceId);
-													if (target) target.solo = !target.solo;
-												}, true)
-											}
-										/>
-										<button
-											type="button"
-											className={styles.toggle}
-											title="ゲイン0dB・パン中央・ミュート/ソロ解除に戻す"
-											onClick={() =>
-												edit((draft) => {
-													const target = draft.strips.find((s) => s.sourceId === strip.sourceId);
-													if (target) {
-														target.gainDb = 0;
-														target.pan = 0;
-														target.muted = false;
-														target.solo = false;
-													}
-												}, true)
-											}
-											data-flx="voice.mixer.strip-reset"
-										>
-											リセット
-										</button>
-										<ToggleButton
-											active={strip.monitor}
-											label="モニター"
-											onClick={() =>
-												edit((draft) => {
-													const target = draft.strips.find((s) => s.sourceId === strip.sourceId);
-													if (target) target.monitor = !target.monitor;
-												}, true)
-											}
-										/>
-										{source != null && (
-											<ToggleButton
-												active={source.enabled}
-												label={isDaw ? 'DAW Share入力' : '入力有効'}
-												title={isDaw ? 'DAW Share入力の有効/無効' : 'この入力の有効/無効'}
-												onClick={() =>
-													edit((draft) => {
-														const target = draft.sources.find((s) => s.id === source.id);
-														if (target) target.enabled = !target.enabled;
-													}, true)
-												}
-											/>
-										)}
-									</div>
-									<div className={styles.row} data-flx="voice.mixer.strip-bus-row">
-										<span className={styles.rowLabel} data-flx="voice.mixer.strip-bus-label">
-											送り先バス
-										</span>
-										<select
-											className={styles.select}
-											aria-label={`${name} 送り先バス`}
-											value={strip.busAssignment}
-											onChange={(event) =>
-												edit((draft) => {
-													const target = draft.strips.find((s) => s.sourceId === strip.sourceId);
-													if (target) target.busAssignment = event.target.value;
-												}, true)
-											}
-											data-flx="voice.mixer.strip-bus-select"
-										>
-											{BUS_ASSIGNMENTS.map((option) => (
-												<option key={option.value} value={option.value} data-flx="voice.mixer.strip-bus-option">
-													{option.label}
-												</option>
-											))}
-										</select>
-										<span className={styles.rowLabel} data-flx="voice.mixer.strip-monitor-gain-label">
-											モニター音量
-										</span>
-										<NumericInput
-											value={strip.monitorGainDb}
-											min={-60}
-											max={12}
-											step={0.5}
-											unit="dB"
-											label={`${name} モニター音量`}
-											onChange={(monitorGainDb) =>
-												edit((draft) => {
-													const target = draft.strips.find((s) => s.sourceId === strip.sourceId);
-													if (target) target.monitorGainDb = monitorGainDb;
-												})
-											}
-										/>
-									</div>
-								</div>
-							);
-						})}
-						<p className={styles.note} data-flx="voice.mixer.meter-note">
-							レベルはエンジン計測の声バス／Liveバス（L/R最大）です。入力単体の計測は未対応です。
-						</p>
-					</section>
-
-					<section className={styles.section} data-flx="voice.mixer.buses">
-						<h3 className={styles.sectionTitle} data-flx="voice.mixer.buses-title">
-							バス / マスター
-						</h3>
-						{profile.buses.map((bus) => (
-							<div key={bus.id} className={styles.strip} data-flx="voice.mixer.bus">
-								<div className={styles.stripHeader} data-flx="voice.mixer.bus-header">
-									<span className={styles.stripName} data-flx="voice.mixer.bus-name">
-										{bus.name}
-									</span>
-									<LevelMeter db={busMeterDb(bus)} label={`${bus.name} レベル`} />
-								</div>
-								<div className={styles.row} data-flx="voice.mixer.bus-gain-row">
-									<span className={styles.rowLabel} data-flx="voice.mixer.bus-gain-label">
-										ゲイン
-									</span>
-									<GainControl
-										value={bus.gainDb}
-										label={`${bus.name} ゲイン`}
-										onChange={(gainDb) =>
-											edit((draft) => {
-												const target = draft.buses.find((b) => b.id === bus.id);
-												if (target) target.gainDb = gainDb;
-											})
-										}
-									/>
-									<ToggleButton
-										active={bus.muted}
-										label="ミュート"
-										onClick={() =>
-											edit((draft) => {
-												const target = draft.buses.find((b) => b.id === bus.id);
-												if (target) target.muted = !target.muted;
-											}, true)
-										}
-									/>
-									<ToggleButton
-										active={bus.solo}
-										label="ソロ"
-										onClick={() =>
-											edit((draft) => {
-												const target = draft.buses.find((b) => b.id === bus.id);
-												if (target) target.solo = !target.solo;
-											}, true)
-										}
-									/>
-								</div>
-							</div>
-						))}
-						<div className={styles.strip} data-flx="voice.mixer.master">
-							<div className={styles.stripHeader} data-flx="voice.mixer.master-header">
-								<span className={styles.stripName} data-flx="voice.mixer.master-name">
-									マスター
-								</span>
-								<LevelMeter db={liveDb} label="マスター（Liveバス）レベル" />
-							</div>
-							<div className={styles.row} data-flx="voice.mixer.master-gain-row">
-								<span className={styles.rowLabel} data-flx="voice.mixer.master-gain-label">
-									ゲイン
-								</span>
-								<GainControl
-									value={profile.settings.masterGainDb}
-									label="マスターゲイン"
-									onChange={(masterGainDb) =>
-										edit((draft) => {
-											draft.settings.masterGainDb = masterGainDb;
-										})
-									}
-								/>
-								<ToggleButton
-									active={profile.settings.masterMuted}
-									label="ミュート"
-									onClick={() =>
-										edit((draft) => {
-											draft.settings.masterMuted = !draft.settings.masterMuted;
-										}, true)
-									}
-								/>
-							</div>
-						</div>
-					</section>
-
+					<MixerStripBank
+						profile={profile}
+						levels={levels}
+						engineRunning={status == null ? null : status.running}
+						silenceSilent={status?.silenceWarning?.silent === true}
+						latencyMs={status?.latency?.totalMs ?? null}
+						collapseLevel={collapseLevel}
+						fillHeight
+						onEdit={edit}
+					/>
+					<p className={styles.note} data-flx="voice.mixer.meter-note">
+						信号順序: 入力→入力プリアンプ→インサート（VST3）→Preセンド（ゲート前・未ゲート、モニター用）→ミュート→フェーダー→ゲート（入力/バス、マスターには無し）→Postセンド（ゲート済み・出力プリアンプ前）→出力プリアンプ→出力。プリアンプは入出力とも内蔵常設（入力/バスは両方、マスターは出力のみ）。出力プリアンプはメイン出力のみをトリムし、センドレベルは変わりません。ゲートのしきい値はポストフェーダー・出力プリアンプ前基準のため、フェーダーを下げるとゲートが閉じやすくなります。メーターはエンジン計測の声バス／Liveバス（L/R）による近似で、入力単体の計測は未対応です。マスターは右端に固定されます。
+					</p>
 					<details className={styles.section} data-flx="voice.mixer.routes">
 						<summary className={styles.sectionTitle} data-flx="voice.mixer.routes-title">
 							ルーティング（詳細）
@@ -928,8 +642,11 @@ function StudioMixerPanel() {
 
 					<details className={styles.section} open data-flx="voice.mixer.gate">
 						<summary className={styles.sectionTitle} data-flx="voice.mixer.gate-title">
-							ゲート
+							ゲート設定（全ストリップ共通パラメータ／各ストリップ出力直前で適用）
 						</summary>
+						<p className={styles.note} data-flx="voice.mixer.gate-note">
+							しきい値はポストフェーダーレベル基準です。フェーダーを下げるとゲートが閉じやすくなります。各ストリップの有効/バイパスはストリップ下部のゲート段で切り替えます（既定: 声のみ有効、DAW/バスは無効）。しきい値は出力プリアンプ前のレベル基準です。
+						</p>
 						<div className={styles.row} data-flx="voice.mixer.gate-row">
 							<ToggleButton
 								active={profile.settings.gateEnabled}
@@ -983,7 +700,7 @@ function StudioMixerPanel() {
 				</div>
 			)}
 			<footer className={styles.footer} data-flx="voice.mixer.footer">
-				Ctrl+Shift+M: 表示/非表示 ・ Esc: 閉じる ・ 変更は即時保存・エンジンへ反映されます
+				Ctrl+Shift+M: 表示/非表示 ・ Esc: 閉じる ・ Alt+クリック: フェーダー0dB/パン中央/入出力プリアンプ100% ・ Shift+ドラッグ: 微調整 ・ 変更は即時保存・エンジンへ反映されます
 			</footer>
 		</aside>
 	);
