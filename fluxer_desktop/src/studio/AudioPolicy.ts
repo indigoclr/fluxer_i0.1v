@@ -151,6 +151,9 @@ export function toPortableRelative(absolutePath: string, portableRoot: string): 
 }
 
 export function fromPortableRelative(storedPath: string, portableRoot: string): string {
-	if (/^[a-zA-Z]:[\\/]/.test(storedPath) || storedPath.startsWith('/')) return storedPath;
+	if (storedPath === '') return '';
+	// Drive-absolute, UNC (\\server\share) and root-relative paths are
+	// already absolute; never prepend the portable root to them.
+	if (/^[a-zA-Z]:[\\/]/.test(storedPath) || storedPath.startsWith('/') || storedPath.startsWith('\\')) return storedPath;
 	return `${portableRoot.replace(/[\\/]$/, '')}/${storedPath}`;
 }
