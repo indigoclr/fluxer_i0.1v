@@ -30,6 +30,19 @@ impl LoadedPlugin {
         }
     }
 
+    /// Some(samples) when the plugin reported a latency change
+    /// (restartComponent / kLatencyChanged) since the last poll.
+    pub fn poll_latency_change(&mut self) -> Option<u32> {
+        #[cfg(windows)]
+        {
+            self.inner.poll_latency_change()
+        }
+        #[cfg(not(windows))]
+        {
+            None
+        }
+    }
+
     pub fn open_editor(&mut self) -> Result<(), String> {
         #[cfg(windows)]
         {
