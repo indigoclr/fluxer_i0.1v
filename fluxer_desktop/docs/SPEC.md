@@ -1,184 +1,265 @@
-# Fluxer Studio Portable — living specification
+# Fluxer Studio Portable — 仕様書
 
-This is the authoritative specification of this fork. It is updated in
-the same commit as any behaviour change. If code and this document
-disagree, that is a bug in one of them; fix both together.
+最終更新: 2026-12-13 / 対象: `portable-phase1` ブランチ（上流ベース `3f98a80`）
+この仕様書は「生きた仕様書」であり、挙動を変えるコミットは同じコミットでこの文書も更新する。
+保守手順は `MAINTENANCE.md`、利用者向け説明は `../PORTABLE.md` を参照。
 
-- Upstream: `fluxerapp/fluxer` (Electron desktop: `fluxer_desktop` +
-  `fluxer_app`). The Flutter client is out of scope.
-- Current upstream base: `3f98a80d66706abfe752dc363235b414f1681c63`
-  (2026-12-13). Branch: `portable-phase1`.
-- Original requirements: `FLUXER_FULL_FEATURE_PORTABLE_DEVELOPMENT_REQUIREMENTS_v0.1.md`
-  (user-supplied). This spec records what is actually built.
+---
 
-## 1. Invariants (never break these)
+## 1. 目的と優先順位
 
-1. Portable mode writes nothing to the host outside its data folder:
-   no protocol-handler registration, no `.desktop` entry, no autostart,
-   no shortcuts/JumpList, temp files inside the data folder. Opt-in
-   flags exist for protocol registration only.
-2. No silent fallback: if the portable data folder is unwritable or
-   out of space, the user chooses (other folder / continue when only
-   low on space / standard folder with explicit consent / quit).
-3. The call-mic path never requires Pro Tools or any DAW:
-   mic → Voice FX / VST3 host → Fluxer transport.
-4. DAW Share is an independent source, never routed into the voice-mic
-   destination by default, and never processed by Voice FX, noise
-   suppression, AEC or AGC.
-5. Stereo is preserved end to end (interleaved float32, 48 kHz). Mono
-   downmix is explicit only, never a side effect.
-6. No built-in noise suppression/removal. User-added VST3 processing
-   is allowed. No Plutonium shop funnel, gifts, cat feature or in-app
-   help centre. Premium entitlement checks (feature gates) stay.
-7. Discord integration uses the official Bot API only (no self-bot),
-   requires DAVE E2EE, and never stores the bot token in plaintext.
-8. Secrets are referenced by name in profiles, never stored in them.
-9. Unverified OS/DAW/plugin/device combinations are labelled
-   unverified; numeric claims require measurements.
+公式Fluxer Desktop（Electron、`fluxer_desktop/` + `fluxer_app/`）を基に、
+OBS型シーン共有・仮想ステレオミキサー・Voice FX・VST3ホスト・DAW Share・
+Discord Bot送信を備えた完全機能ポータブル版を作る。
 
-## 2. Patch series (one concern per commit)
+優先順位（衝突時は上位が勝つ）:
 
-| Commit | Scope | Upstream files touched |
-| --- | --- | --- |
-| `9001e5b` | Portable foundation: data preflight, temp containment, protocol opt-in, fallback dialog, `PORTABLE.md` | `UserDataPath.ts`, `Bootstrap.ts`, `DeepLinks.ts`, `LinuxDesktopEntry.ts`, `LaunchOptions.ts`, `MainI18n.ts` |
-| `917836e` | Host-isolation guards + studio core (`src/studio/*`) | `JumpList.ts`, `WindowsShortcuts.ts`; rest is new files |
-| `0deb1f3` | Studio IPC + portable packaging script | `index.ts` (one phase line); rest is new files |
-| `adfbd5d` | Design/status doc + portable release CI | new files only |
+1. **安定性** — 通話が落ちないこと。失敗は経路ごとに隔離し、波及させない。
+2. **軽量・低CPU/メモリ** — 使っていない部分は非アクティブ。数値主張は実測のみ。
+3. **ポータブル性** — ホストOSに痕跡を残さない。データはアプリと共に移動する。
+4. **機能** — 上記を損なわない範囲で追加する。
 
-Design rule for maintainability: **new behaviour lives in new files**
-(`src/studio/`, `src/common/PortableData.ts`, scripts, docs). Edits to
-upstream files stay minimal and mechanical so rebasing onto a new
-upstream is mostly conflict-free. Phase 7 deletions in `fluxer_app`
-are the exception; they are kept as separate, clearly-scoped commits.
+対象プラットフォーム: **Windows優先**（x64 / arm64）。macOS / Linuxは設計上対応するが、
+署名・公証・実機検証が揃うまで配布対象にしない（未検証と明記する）。
+署名証明書は無い（テスト用も含め）。Windows配布物は未署名であり、
+SmartScreenの案内を `PORTABLE.md` に明記する。
 
-## 3. Portable behaviour (implemented)
+---
 
-- Detection: `--fluxer-portable`, `FLUXER_PORTABLE`, or `.portable`
-  marker next to the executable (upstream mechanism, kept).
-- Data: `data/<channel>/` next to the executable; `userData`,
-  `sessionData`, logs, crash dumps and **temp** (`tmp/`) inside it.
-  `TMPDIR`/`TEMP`/`TMP` are set for child processes. Temp entries
-  older than 7 days are cleaned at startup.
-- Preflight (`PortableData.checkPortableDataDirectory`): real write
-  probe + free-space check (default minimum 256 MiB,
-  `FLUXER_PORTABLE_MIN_FREE_MB`). Issue kinds: `read-only`,
-  `not-writable`, `insufficient-space`, `path-too-long`, `unknown`.
-- Override: `--fluxer-portable-data=<path>` /
-  `FLUXER_PORTABLE_DATA_DIR` for read-only app folders.
-- Protocol: `fluxer://` registration skipped in portable mode unless
-  `--fluxer-register-protocol` / `FLUXER_PORTABLE_REGISTER_PROTOCOL=1`.
-  An existing installed registration is never removed or stolen.
-- Also suppressed in portable mode: Linux desktop entry, Windows
-  JumpList tasks, Windows shortcut repair, autostart (upstream).
+## 2. 不変条件（必須条件）
 
-## 4. Studio core (implemented, unit-tested)
+### 2.1 ポータブル
 
-Pure TypeScript in `fluxer_desktop/src/studio/`, no Electron imports,
-so it survives upstream renderer/main restructuring:
+- インストーラ不要、管理者権限不要。`.portable` マーカーでポータブルモードになる。
+- データはアプリ隣の `data/` に置く。黙ってAppData等へフォールバックしない。
+- ポータブル時は `fluxer://` プロトコルハンドラをホストへ登録しない
+  （`--fluxer-register-protocol` / `FLUXER_PORTABLE_REGISTER_PROTOCOL=1` の明示オプトイン時のみ。
+  既存の通常版登録は奪わない・消さない）。Linuxの `.desktop` 生成も同様に抑止する。
+- tempはポータブルフォルダ内（`data/<channel>/tmp/`）に完結させる。
+  Electronのtempと子プロセス向け `TMPDIR`/`TEMP`/`TMP` を向け、7日超の残骸は起動時に掃除する。
+- 起動時に実書き込みプローブ＋空き容量チェック（既定256MiB）を行う。
+  書き込み不可・容量不足時は理由を表示し、続行（容量不足時のみ）／別フォルダ選択／
+  明示同意時のみ通常フォルダ／終了を選ばせる。黙って切り替えない。
+- 設定とプラグインのパスはポータブルフォルダ相対で保持し、レジストリに書かない。
+  （プラグイン自体がAppDataやライセンス認証を使う点は対象外として明記する。）
+- アップデートでデータを壊さない。USB・ドライブレター変更・日本語/空白/長いパス・
+  読み取り専用メディアを検証対象とする。
 
-- `Types.ts` — profile schema v1: sources, strips, buses, routes,
-  scenes, Voice FX chain, VST3 slots, DAW Share, Discord (secrets by
-  name only). `defaultStudioProfile()` encodes invariant 4.
-- `Mixer.ts` — dB/gain, balance pan law (centre unity, favoured side
-  never boosted), peak/RMS/clip meters, solo/mute mixing, bus gain,
-  routing validation (cycles, duplicates, unknown endpoints,
-  DAW-into-voice, system-audio feedback risk).
-- `VoiceFx.ts` — stateful stereo DSP: gain, high-pass, peaking EQ,
-  compressor, gate, limiter; dry/wet and bypass.
-- `Scenes.ts` — scene CRUD/switching without stream restart,
-  placements, live-share quality presets (48 kHz stereo).
-- `Vst3Host.ts` — `.vst3` scanning, `moduleinfo.json` class IDs, slot
-  re-resolution by classId → path → name, helper-process protocol
-  (JSON control + shared-memory audio), dry-bypass on helper
-  crash/timeout (5 s); a single plugin failing to load is bypassed
-  individually so long chains keep working. Chains hold up to 16
-  slots (requirement: 10+) with add/remove/reorder/duplicate. Plugins are never bundled or copied.
-- `DawShare.ts` — per-OS input matrix with `hearsExclusiveDaw` flags.
-  Defaults: Windows ASIO loopback, macOS ScreenCaptureKit, Linux
-  PipeWire monitor. Mono channel pairs are rejected.
-- `DiscordBridge.ts` — state machine; adapters without DAVE are
-  rejected; token via credential store by name; Fluxer and Discord
-  sending fail independently.
-- `ProfileStore.ts` — atomic save (temp + fsync + rename, `.bak`
-  kept), load fallback profile → backup → default with source
-  reported, plain-text tokens stripped, newer schema rejected.
-- `StereoCheck.ts` — L-only/R-only test signal and verdict
-  (preserved/swapped/mono/duplicated/silent).
+### 2.2 音声（必須条件）
 
-IPC (`src/main/StudioIpc.ts`): `fluxer-studio:get-profile`,
-`save-profile`, `validate-routing`, `scan-vst3`, `daw-share-options`,
-`portable-status`. Saving returns routing/DAW problems as warnings
-instead of blocking, so work in progress is never lost.
+1. **仮想オーディオデバイス／ドライバ／管理者権限は使わない。** ミキサーはアプリ内で完結させる。
+   既にインストール済みの仮想デバイスは検出して「非対応」と表示するだけであり、
+   推奨・要求・既定にしない。
+2. **アプリ音声の取得はWASAPIプロセスループバック**（対象アプリ指定・子プロセス含む）。
+   自プロセスの再生音は必ず除外し、相手の声を拾って送り返すエコーを防ぐ。
+3. **ASIO出力のDAWはWASAPIループバックでは取得できない**（Windowsミキサー迂回の盲点）。
+   この場合の入力として、オーディオインターフェースのループバック入力ペアを
+   WASAPIキャプチャとして選べるようにし、無音検知時はその旨をUIで警告する。
+   取得できているふりをしない。ループバックが無いIFではハードウェア・ループバック
+   （出力ペア→空き入力ペアのケーブル）を案内する。
+4. **VST3ホストはElectron本体に入れず、C++/Rustのネイティブ音声エンジンを別プロセスで動かす。**
+   プラグインのスキャンは使い捨てプロセスで行い、クラッシュしたプラグインは
+   ブラックリスト化してスロットをバイパスし、通話は落とさない。
+   エディタは埋め込みでなくフローティングウィンドウでよい。
+5. **プラグインのレイテンシを申告・表示し**、Mix音声や画面共有とのズレを補正できるようにする。
+6. **送信は48kHzステレオ。** LiveKitのpublishでforceStereoと音楽用高音質プリセットを指定し、
+   DTXは無効。Mix側トラックではechoCancellation / noiseSuppression / autoGainControlを
+   すべて無効にする。可能なら声（モノラル）とMix（ステレオ）は別トラックでpublishし、
+   無理なら単一ステレオバスにフォールバックする。
+7. 設定とプラグインのパスはポータブル相対（2.1参照）。
+8. **サンプルレート方針**: 入力はデバイスのレート（44.1 / 48 / 96kHz等）のまま受け取り、
+   入力直後に48kHzへリサンプルし、以降のVST3チェーン・ミキサー・送信はすべて
+   48kHzステレオで処理する。96kHzのまま内部保持はしない（Opus上限48kHzのため）。
+   デバイスのレートが途中で変わっても落ちずに追従する。
 
-## 5. Packaging (implemented)
+### 2.3 経路の分離
 
-- `scripts/package-portable.mjs`: electron-builder unpacked dir →
-  staged folder + `.portable` marker + `data/` + `PORTABLE.md` →
-  ZIP + `.sha256`. Signing must happen before packaging; the script
-  never modifies inside the app bundle.
-- `.github/workflows/portable-release.yml`: Windows-first matrix
-  (x64/arm64) with the pinned Rust toolchain (1.100.1 + wasm32 target)
-  installed explicitly, since `scripts/build.mjs` shells out to cargo.
-  macOS (needs Developer ID + notarization credentials) and Linux
-  (needs patched Electron via `FLUXER_ELECTRON_DIST`, or
-  `FLUXER_ALLOW_STOCK_ELECTRON=1`) entries are documented in the
-  workflow header for re-adding. Unsigned until Azure Trusted Signing
-  credentials are provided as CI secrets. The version input must be
-  numeric x.y.z.
+- Pro Tools等のDAW出力は仮想ミキサーの独立ソース（DAW Share）として共有する。
+  **Pro Toolsを通話マイク経路の必須リレーにしない。**
+- DAW Shareを既定で通話マイクバスに入れない。DAW音声にVoice FX／ノイズ抑制／AEC／AGCをかけない。
+- ルーティングは source → bus → destination で保存・復元し、循環・フィードバックを検出する。
+- Fluxer送信とDiscord送信は同時可能で、片方の失敗が他方を落とさない。
 
-## 6. Not yet implemented / unverified
+### 2.4 Discord
 
-- Native VST3 helper binary + shared-memory audio transport.
-- Renderer UI for scenes/mixer/routing (IPC is ready).
-- Live transport wiring: LiveKit publish of the live bus, Discord
-  voice adapter (`@discordjs/voice` with DAVE).
-- Phase 7 deletions in `fluxer_app` are applied (185 files removed,
-  136 edited; esbuild syntax-checked, residual references audited).
-  Still pending: full typecheck/build, `package.json` dependency
-  removal, lingui re-extraction, theme variable regeneration.
-- Real-device verification: Windows/macOS, Pro Tools + interface,
-  real VST3 plugins, Discord server, Fluxer stereo end to end.
-- Full workspace build/typecheck (needs Node 26 + pnpm + Rust).
+- 公式Botのみ。self-bot禁止。送信は明示的なユーザー操作でのみ開始する（初期は一方向送信）。
+- DAVE E2EE必須。非対応アダプタは拒否する。
+- Botトークンは平文でソース・ログ・設定に書かない。safeStorageで暗号化して
+  ポータブルデータ内に保存する（ホスト鍵に紐付くため、別PCでは再入力が必要）。
+- Bot作成・トークン入力・招待URL生成・接続テストをアプリ内で完結させる。
 
-## 6.1 Windows-first completion (2026-12-13)
+### 2.5 削除対象（同梱しない）
 
-- Pro Tools Share: Windows capture endpoints are classified and ranked
-  (ASIO loopback > virtual cable > WASAPI loopback); the preset routes
-  the chosen stereo input into the live bus for Fluxer Live + Discord,
-  never into the voice call (`src/studio/WindowsAudio.ts`).
-- Discord Bot: token is entered in the studio settings window
-  (`--fluxer-studio`), encrypted with Electron safeStorage (DPAPI on
-  Windows) inside the portable data folder, never stored in the
-  profile; invite URL uses minimum permissions
-  (`src/studio/DiscordSetup.ts`, `src/main/StudioSecrets.ts`).
-  Note: safeStorage keys are host-bound, so the token must be
-  re-entered when the portable folder moves to another PC.
-- Builds are unsigned for now (no certificate); SmartScreen guidance
-  is in `PORTABLE.md`. Verify SHA-256 before running.
+- Plutoniumショップへの案内・購入誘導・nagbar、課金/購読設定タブ。
+- ギフト機能、ネコ機能、アプリ内ヘルプセンター
+  （開発ドキュメント・README・リリースノートは対象外。インライン説明は残す）。
+- 内蔵ノイズ抑制（モデル・ワーカー・依存含む）。ユーザーのVST3による処理は禁止対象ではない。
+- プレミアム権限ゲート自体は残す。
 
-## 6.2 Lightweight and stability (2026-12-13)
+### 2.6 CPU・メモリ効率
 
-- Removed features (Phase 7) cut ~12.4 MB of source/assets including
-  the ~24 MB noise-suppression models in the real tree.
-- Portable packaging strips source maps and Electron locales other
-  than en-US/ja, and reports the bytes saved.
-- Optional paths fail independently: VST3 per-plugin bypass, Discord
-  reconnect backoff + circuit breaker, helper heartbeat watchdog
-  (`src/studio/Stability.ts`). A failure never takes the call down.
-- Profile saves are atomic with backup; portable preflight refuses
-  silent fallback. Windows-only CI keeps the build surface small.
+- **音声通話していない時は全プラグインを常時バイパス＋アンロード**し、
+  ヘルパープロセスを終了してメモリを返却する。Voice FX・DAWキャプチャ・
+  シーン合成・メーターも非アクティブにする。
+- 通話中も必要な経路だけ起動する（DAWキャプチャは共有中のみ、合成はLive中のみ、
+  Discordアダプタは送信中のみ、メーターはUI表示中のみ）。
+- 起動は即時、停止は猶予付き（既定10秒）で、短い切断で読み込み直しを繰り返さない。
+- プラグイン読み込み中はドライ音声を通し、重いプラグインで通話を無音・遅延させない。
+- ただし安定性が最優先であり、効率化のために通話経路へリスクを持ち込まない。
 
-- CPU/memory: activity-based power management
-  (`src/studio/Activity.ts`). Not in a call = all VST3 plugins
-  bypassed and unloaded (helper exits, memory returned), Voice FX /
-  DAW capture / compositing / meters inactive. Only the paths in use
-  wake; deactivation is debounced (10 s grace) to avoid load/unload
-  thrash, activation is immediate and audio passes dry until the
-  chain is active, so savings never risk call stability.
+---
 
-## 7. Change log
+## 3. アーキテクチャ
 
-- 2026-12-13: portable-release CI made Windows-first (x64/arm64) with explicit Rust setup; mac/Linux entries parked with their prerequisites documented in the workflow header.
-- 2026-12-13: Windows-first completion (Pro Tools preset, Discord token entry, studio window, unsigned-build note).
-- 2026-12-13: spec created from the implemented patch series above.
-  Update this section with every behaviour change, newest first.
+```
+[入力デバイス/プロセス] --(デバイスレート)--> [48kHzリサンプル]
+  マイク -----------> Voice FX -> VST3チェーン(別プロセス, 最大16段) -> 声バス(モノ)
+  DAW Share --------> (IFループバック入力ペア / プロセスループバック) -> Liveバス(ステレオ)
+  アプリ/画面/システム -> WASAPIプロセスループバック(自プロセス除外) -> Liveバス
+  カメラ/画面/ウィンドウ -> シーン合成(共有中のみ)
+仮想ミキサー(アプリ内): ソース毎フェーダー/メーター/ミュート/ソロ/パン/ルーティング/モニタリング/マスター
+送信: 声(モノ) + Mix(ステレオ) 別トラック優先 / 単一ステレオバス
+      LiveKit forceStereo・音楽プリセット・DTX無効・Mix側APM全無効
+      Discord公式Bot(DAVE)へはLiveバスを独立送信
+```
+
+- スタジオ中核はElectron非依存の純TypeScript（`fluxer_desktop/src/studio/`）とし、
+  単体テストで検証する。Electron側はIPCとウィンドウの薄い殻に留める。
+- ネイティブ音声エンジン（VST3ホスト・キャプチャ・Voice FX・リサンプル・ミキサーDSP）は
+  別プロセスで動かす。ElectronとはJSON制御＋共有メモリPCMで通信する設計
+  （プロトコル型定義のみ実装済み、実体は未実装）。
+  純TypeScriptのDSP実装（VoiceFx / Resampler / Mixer）は参照実装・単体検証用であり、
+  実運用の音声処理をElectron/レンダラのTSで回さない（CPU効率条件のため）。
+- 「自プロセス」とはFluxerのプロセスツリー全体（main / renderer / helper）を指す。
+  プロセスループバックの除外はこのツリー全体に適用する。
+- デバイスのレート変更の検知主体はネイティブ音声エンジンであり、
+  検知したらリサンプラへ新レートを通知して追従させる。
+- 新規ファイル中心・上流ファイルへの最小フック・1関心1コミットで、
+  上流の根本変更時にパッチを再適用しやすくする。
+
+### モジュール対応表
+
+| 仕様 | 実装 |
+|---|---|
+| ポータブル基盤・事前チェック・temp・プロトコル抑止 | `src/main/PortableData.ts`, `UserDataPath.ts`, `Bootstrap.ts`, `DeepLinks.ts`, `LinuxDesktopEntry.ts` |
+| プロファイル（原子保存・バックアップ・秘密は名前参照） | `src/studio/Types.ts`, `ProfileStore.ts` |
+| ミキサー・ルーティング検証（循環/DAW混入/フィードバック） | `src/studio/Mixer.ts` |
+| Voice FX（ゲイン/HPF/EQ/コンプ/ゲート/リミッター、NSなし） | `src/studio/VoiceFx.ts` |
+| VST3（スキャン・classId再解決・最大16段・部分バイパス・ブラックリスト・レイテンシ合算） | `src/studio/Vst3Host.ts` |
+| 48kHzリサンプル | `src/studio/Resampler.ts` |
+| 音声必須条件（プロセスループバック・無音警告・レイテンシ補正・publish計画・相対パス） | `src/studio/AudioPolicy.ts` |
+| DAW Share入力定義・ASIO盲点 | `src/studio/DawShare.ts`, `WindowsAudio.ts` |
+| シーン・品質プリセット（48kHzステレオ） | `src/studio/Scenes.ts` |
+| ステレオ検証（左右テスト信号） | `src/studio/StereoCheck.ts` |
+| Discord（状態機械・DAVE必須・セットアップ・招待URL） | `src/studio/DiscordBridge.ts`, `DiscordSetup.ts`, `src/main/DiscordBotAdapter.ts`, `StudioSecrets.ts` |
+| 電源管理（通話外は全非アクティブ） | `src/studio/Activity.ts` |
+| 安定化（バックオフ・サーキットブレーカー・ハートビート監視） | `src/studio/Stability.ts` |
+| IPC・設定ウィンドウ（`--fluxer-studio`） | `src/main/StudioIpc.ts`, `StudioWindow.ts`, `src/preload/StudioPreload.ts` |
+| ポータブル梱包（ZIP・SHA-256・軽量化strip） | `scripts/package-portable.mjs` |
+
+---
+
+## 4. 現在の実装状態
+
+### 実装済み（単体テストで検証）
+
+- ポータブル基盤＋3条件（プロトコル抑止・temp完結・書き込み不可案内）。
+- スタジオ中核一式（ミキサー、Voice FX、シーン、DAW Share定義、Discord状態機械）。
+- VST3チェーン最大16段（10段以上の要件を満たす）、追加/削除/並び替え/複製、
+  1段失敗時はその段だけバイパス、ブラックリスト、レイテンシ合算。
+- 48kHzリサンプラ（44.1/96kHz入力でピッチずれ・無音なしをテスト済み）、レート変更追従。
+- 音声ポリシー（自プロセス除外の型強制、無音警告、レイテンシ補正、publish計画、相対パス）。
+- 電源管理（通話外は全プラグイン バイパス＋アンロード、猶予付き停止）。
+- Windows優先: Pro Tools出力→仮想ミキサーの入力分類/推奨順/プリセット/設定ガイド、
+  Discord Botトークン入力（暗号化保存・招待URL・接続テスト・アダプタ）、スタジオ設定ウィンドウ。
+- Phase 7削除: 185ファイル削除・136編集、抽出コピー実測で約-12.4MB。実ツリーではDeepFilterNet3モデル約24MB分が追加で減る見込み（未実測）。
+- 軽量化梱包: ソースマップと英・日以外のロケールを除去し削減量を表示。
+- テスト: スタジオ中核50件パス（2026-12-13時点）。
+
+### 単体実装済み・配線未了（純モジュール＋テスト止まり）
+
+- 電源管理（Activity）、無音警告・レイテンシ補正・publish計画（AudioPolicy）、
+  リサンプラ、安定化ガード（Stability）は main/preload から未参照であり、
+  実挙動への配線が残っている。
+- ブラックリストはプロファイルへ永続化する型を追加済みだが、保存・復元・解除UIは未配線。
+  読み込み失敗全般で登録するため、一時的失敗の扱いと解除手段を配線時に決める。
+- ポータブル相対パス変換は実装済みだが、プロファイル保存経路への適用は未了
+  （VST3スロットのpathは現状絶対パス）。
+- VST3スキャンは現状同一プロセス内のファイル走査＋moduleinfo読み取りであり、
+  使い捨てプロセス化は未実装。
+- 入力エンドポイント分類はラベル文字列マッチのヒューリスティックで、IFループバックペアの
+  確実な同定は未検証。
+- 梱包時のロケール除去により、対応UI言語は英語・日本語に限定される。
+
+### 未実装・未検証（正直に明記する）
+
+- ネイティブ音声エンジン実体（VST3ヘルパーバイナリ、共有メモリPCM、WASAPIプロセス
+  ループバック実装、IFループバック入力の実キャプチャ配線）。
+- LiveバスPCMの実キャプチャ配線、LiveKitへの実publish、レンダラ側スタジオUI。
+- フルビルド・型チェック（Node 26 + pnpm + Rustが必要。CIで実施する）。
+- Windows実機検証（Pro Tools + IF、Discord実接続、実VST3プラグイン、ステレオE2E）。
+- macOS / Linux配布（署名・公証・実機検証が未了）。
+- Phase 7後始末: `package.json` 依存除去、lingui再抽出、テーマ変数再生成。
+
+未検証の組み合わせは「未検証」と表示し、実測のない数値主張をしない。
+
+---
+
+## 5. 配布
+
+- CIはWindows x64 / arm64のみ（`.github/workflows/portable-release.yml`、手動実行）。
+  Linuxはパッチ済みElectron要件、macOSは署名・公証要件のため現時点では対象外。
+- 成果物はポータブルZIP＋SHA-256。未署名でありSmartScreen警告が出る旨を案内する。
+- フォーク側リポジトリではワークフローはmainブランチに置き、
+  ソースツリー（`portable-phase1`）からはワークフローを除く
+  （GitHub App権限でワークフローファイルを含むpushが弾かれるため）。
+
+---
+
+## 6. 受け入れテスト
+
+実機項目はWindowsビルド後に検証する。単体で確認できるものはテスト済みと明記する。
+
+- [ ] 左右に振ったトーンが相手側でステレオのまま届く
+- [ ] ASIO出力のDAWをWASAPIループバックで選ぶと無音警告が出る（単体: 警告判定テスト済み）
+- [ ] 相手の声がエコーバックしない（単体: 自プロセス除外の型強制テスト済み）
+- [ ] プラグインをクラッシュさせても通話が継続する（単体: 部分バイパス＋ブラックリスト テスト済み）
+- [ ] 44.1kHz、48kHz、96kHzの切り替えで落ちない（単体: レート変更追従テスト済み）
+- [ ] 96kHzデバイス入力で無音・ノイズ・ピッチずれが起きない（単体: リサンプル テスト済み）
+- [ ] 通話外でプラグインが全バイパスされCPU/メモリを占有しない（単体: 電源管理テスト済み）
+- [ ] ポータブルフォルダを移動・ドライブレター変更しても設定とプラグインパスが追従する
+- [ ] 書き込み不可メディアで案内が出て、黙って通常モードにならない
+- [ ] USB・日本語/空白/長いパス・読み取り専用メディアで起動と案内が正しい
+- [ ] ルーティングが保存・復元され、循環ルートが検出される
+- [ ] シーン切替で配信が再起動しない
+- [ ] Discord Botへ接続・送信でき、失敗してもFluxer通話が継続する
+- [ ] 削除対象（Plutonium誘導・ギフト・ネコ・ヘルプ・内蔵ノイズ抑制）が同梱されていない
+- [ ] クリーンなWindows環境でポータブルZIPが展開・起動できる
+
+---
+
+## 7. パッチ系列
+
+上流 `3f98a80` に対するコミット列（1関心1コミット）:
+
+| コミット | 内容 |
+|---|---|
+| `9001e5b` | ポータブル基盤＋3条件 |
+| `917836e` | ホスト分離ガード＋スタジオ中核 |
+| `0deb1f3` | スタジオIPC＋ポータブル梱包 |
+| `adfbd5d` | 設計ドキュメント＋配布CI |
+| `5c3a0eb` | 生きた仕様書＋保守手順 |
+| `d1c9408` | Phase 7削除（Plutonium/ギフト/ネコ/ヘルプ/内蔵ノイズ抑制） |
+| `e987358` | Windows優先: Pro Tools共有プリセット、Discordトークン設定、スタジオウィンドウ |
+| `fe2a357` | Discord Bot音声アダプタ |
+| `65f9dcb` | CIをWindowsのみに絞りRustセットアップ明示 |
+| `be0958f` | VST3チェーン最大16段・部分バイパス |
+| `d8f6db6` | 軽量化梱包strip＋安定化ガード |
+| `71b3126` | 電源管理（通話外は全非アクティブ） |
+| `e1b9de9` | 音声必須条件・48kHzリサンプル・ブラックリスト |
+
+## 8. 変更履歴
+
+- 2026-12-13: 初版。要件書v0.1＋追加条件（ポータブル3条件、Windows優先、署名なし、
+  VST3 10段以上、軽量・安定・低CPU、音声必須条件8項目＋サンプルレート方針）を統合し全面改訂。
+  仮想ケーブル推奨の旧記述を必須条件1に合わせて修正。
