@@ -413,3 +413,90 @@ export function pluginLoadWarning(slotCount: number, tier: QualityTier): string 
 		'プラグインは自動では無効化されません。'
 	);
 }
+
+/** Settings fields the low-spec hooks read (StudioSettings subset). */
+export interface LowSpecSettingsLike extends TierCappableSettings {
+	readonly qualityTier: 'auto' | QualityTier;
+	readonly qualityTierLocked: boolean;
+	readonly heavyEffectsOff: boolean;
+	readonly detectedCores: number;
+	readonly detectedRamGB: number;
+	readonly detectedGpu: string;
+	readonly detectedHwEncoder: boolean;
+	readonly machineDetected: boolean;
+}
+
+/**
+ * Resolve the tier in effect: a fixed choice wins; 'auto' uses the
+ * first-run detection values, and undetected machines start low
+ * (never assume a fast machine).
+ */
+export function resolveQualityTier(settings: LowSpecSettingsLike): QualityTier {
+	if (settings.qualityTier !== 'auto') return settings.qualityTier;
+	if (!settings.machineDetected) return 'low';
+	return detectInitialTier({
+		cores: settings.detectedCores,
+		totalRamGB: settings.detectedRamGB,
+		gpuName: settings.detectedGpu,
+		hwEncoder: settings.detectedHwEncoder,
+	});
+}
+
+/**
+ * Everything a consumer needs to actually apply a tier, in one
+ * object: encode caps (scene/fps/bitrate/simulcast), preview and
+ * meter throttling, animation/decorative switches, thumbnail and
+ * PCM queue caps. Main applies meter/PCM caps itself and exposes
+ * the rest through bridge state for the share/preview consumers;
+ * heavyEffectsOff forces the decorative step of the degradation
+ * ladder regardless of tier. Voice audio is never capped here.
+ */
+export interface LowSpecHooks {
+	readonly tier: QualityTier;
+	readonly effectiveTier: QualityTier;
+	readonly softwareCapped: boolean;
+	readonly sceneWidth: number;
+	readonly sceneHeight: number;
+	readonly sceneFps: number;
+	readonly videoBitrateKbps: number;
+	readonly meterFps: number;
+	readonly previewFps: number;
+	readonly animationsEnabled: boolean;
+	readonly decorativeEffects: boolean;
+	readonly simulcastLayers: number;
+	readonly thumbnailCacheCapMB: number;
+	/** Drop-oldest PCM queue cap in 20 ms frames. */
+	readonly pcmQueueCapFrames: number;
+	/** Same cap in 10 ms engine batches (the main-process queue unit). */
+	readonly pcmQueueCapBatches: number;
+	readonly maxPluginsWarn: number;
+	readonly heavyEffectsOff: boolean;
+}
+
+export function lowSpecHooks(
+	settings: LowSpecSettingsLike,
+	tierOverride?: QualityTier,
+): LowSpecHooks {
+	const tier = tierOverride ?? resolveQualityTier(settings);
+	const applied = applyTierToSettings(settings, tier, {hwEncoder: settings.detectedHwEncoder});
+	const caps = applied.tierSettings;
+	return {
+		tier,
+		effectiveTier: applied.effectiveTier,
+		softwareCapped: applied.softwareCapped,
+		sceneWidth: applied.sceneWidth,
+		sceneHeight: applied.sceneHeight,
+		sceneFps: applied.sceneFps,
+		videoBitrateKbps: applied.videoBitrateKbps,
+		meterFps: applied.meterFps,
+		previewFps: caps.previewFps,
+		animationsEnabled: caps.animationsEnabled && !settings.heavyEffectsOff,
+		decorativeEffects: caps.decorativeEffects && !settings.heavyEffectsOff,
+		simulcastLayers: caps.simulcastLayers,
+		thumbnailCacheCapMB: caps.thumbnailCacheCapMB,
+		pcmQueueCapFrames: caps.pcmQueueCapFrames,
+		pcmQueueCapBatches: Math.max(10, caps.pcmQueueCapFrames * 2),
+		maxPluginsWarn: caps.maxPluginsWarn,
+		heavyEffectsOff: settings.heavyEffectsOff,
+	};
+}
