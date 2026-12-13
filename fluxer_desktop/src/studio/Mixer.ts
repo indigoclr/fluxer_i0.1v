@@ -126,7 +126,12 @@ export function applyBus(buffer: Float32Array, bus: StereoBus): Float32Array {
 }
 
 export type RoutingProblemKind =
-	'cycle' | 'unknown-endpoint' | 'duplicate-route' | 'daw-into-voice-mic' | 'system-audio-feedback-risk';
+	| 'cycle'
+	| 'unknown-endpoint'
+	| 'duplicate-route'
+	| 'daw-into-voice-mic'
+	| 'system-audio-feedback-risk'
+	| 'render-loopback-self-capture';
 
 export interface RoutingProblem {
 	readonly kind: RoutingProblemKind;
@@ -225,7 +230,144 @@ export function routeInFeedbackLoop(routes: ReadonlyArray<RouteLike>, routeId: s
  * intent) is left untouched and takes effect again once the loop is
  * broken or muted.
  */
-export function effectiveRouteGainDb(routes: ReadonlyArray<RouteLike>, route: RouteLike): number {
+export interface RouteGainContext {
+	readonly strips: ReadonlyArray<{
+		readonly sourceId: string;
+		readonly gainDb: number;
+		readonly preampPercent?: number;
+	}>;
+	readonly buses: ReadonlyArray<{
+		readonly id: string;
+		readonly gainDb: number;
+		readonly preampPercent?: number;
+	}>;
+	readonly dawShare?: {
+		readonly inputKind: string;
+		readonly inputs?: ReadonlyArray<{readonly inputKind: string}>;
+	};
+}
+
+type RouteLikeFull = RouteLike & {readonly preFader?: boolean};
+
+/** Gain picked up traversing a node to a send tap (preamp, plus fader for post sends). */
+function nodeTapGainDb(context: RouteGainContext, route: RouteLikeFull): number {
+	const strip =
+		context.strips.find((candidate) => candidate.sourceId === route.fromId) ??
+		context.buses.find((candidate) => candidate.id === route.fromId);
+	if (strip == null) return 0;
+	const preampPercent = strip.preampPercent ?? 100;
+	const preampDb = preampPercent > 0 ? 20 * Math.log10(preampPercent / 100) : -60;
+	return preampDb + (route.preFader === true ? 0 : strip.gainDb);
+}
+
+/**
+ * Render-loopback self-capture: an output device taken as input
+ * also captures Fluxer's own playback (remote voices), unlike
+ * process loopback which excludes the own tree. When that input
+ * reaches a send destination or the local monitor it is a cycle
+ * through the OS mixer. Assignment is kept; gains are capped.
+ */
+export function renderLoopbackSelfCapture(profile: {
+	readonly routes: ReadonlyArray<RouteLike>;
+	readonly dawShare?: RouteGainContext['dawShare'];
+}): boolean {
+	const daw = profile.dawShare;
+	if (daw == null) return false;
+	const renderLoopback =
+		daw.inputKind === 'wasapi-loopback' ||
+		(daw.inputs ?? []).some((input) => input.inputKind === 'wasapi-loopback');
+	if (!renderLoopback) return false;
+	const destinations = ['fluxer-live', 'fluxer-voice', 'discord-bot', 'local-monitor'];
+	return profile.routes.some(
+		(route) =>
+			route.enabled &&
+			!route.muted &&
+			route.fromId === 'daw-share' &&
+			destinations.some(
+				(dest) => route.toId === dest || findRoutePath(profile.routes, route.toId, dest) != null,
+			),
+	);
+}
+
+/**
+ * Effective gain per route id with the feedback cap applied across
+ * ALL mixer gain stages (mirrors the native engine): total loop
+ * gain (route gains + each node's preamp and, for post-fader
+ * sends, fader) is capped at FEEDBACK_LOOP_GAIN_CAP_DB, so +12 dB
+ * faders and 200% preamps cannot defeat the route cap. The
+ * correction lands on one deterministic route per cycle.
+ */
+export function effectiveRouteGainsDb(
+	routes: ReadonlyArray<RouteLikeFull>,
+	context: RouteGainContext,
+): Map<string, number> {
+	const gains = new Map<string, number>();
+	for (const route of routes) {
+		if (!route.enabled || route.muted) continue;
+		gains.set(
+			route.id,
+			routeInFeedbackLoop(routes, route.id) != null
+				? Math.min(route.gainDb, FEEDBACK_LOOP_GAIN_CAP_DB)
+				: route.gainDb,
+		);
+	}
+	const cycles: Array<Array<RouteLikeFull>> = [];
+	for (const loop of findFeedbackLoops(routes)) {
+		const route = routes.find((candidate) => candidate.id === loop.routeId);
+		if (route == null) continue;
+		const cycleRoutes: Array<RouteLikeFull> = [route];
+		if (route.fromId !== route.toId) {
+			const back = findRoutePath(routes, route.toId, route.fromId);
+			if (back != null) {
+				for (let i = 0; i + 1 < back.length; i++) {
+					const leg = routes.find(
+						(candidate) =>
+							candidate.enabled &&
+							!candidate.muted &&
+							candidate.fromId === back[i] &&
+							candidate.toId === back[i + 1],
+					);
+					if (leg != null && !cycleRoutes.some((candidate) => candidate.id === leg.id)) {
+						cycleRoutes.push(leg);
+					}
+				}
+			}
+		}
+		const key = cycleRoutes.map((candidate) => candidate.id).sort().join('|');
+		if (!cycles.some((cycle) => cycle.map((candidate) => candidate.id).sort().join('|') === key)) {
+			cycles.push(cycleRoutes);
+		}
+	}
+	for (let pass = 0; pass < 2; pass++) {
+		for (const cycle of cycles) {
+			const total = cycle.reduce(
+				(sum, route) => sum + (gains.get(route.id) ?? 0) + nodeTapGainDb(context, route),
+				0,
+			);
+			if (total > FEEDBACK_LOOP_GAIN_CAP_DB) {
+				const target = [...cycle].sort((a, b) => a.id.localeCompare(b.id))[0] as RouteLikeFull;
+				gains.set(target.id, (gains.get(target.id) ?? 0) - (total - FEEDBACK_LOOP_GAIN_CAP_DB));
+			}
+		}
+	}
+	if (renderLoopbackSelfCapture({routes, dawShare: context.dawShare})) {
+		for (const route of routes) {
+			if (route.fromId !== 'daw-share' || !gains.has(route.id)) continue;
+			const cap = FEEDBACK_LOOP_GAIN_CAP_DB - nodeTapGainDb(context, route);
+			gains.set(route.id, Math.min(gains.get(route.id) as number, cap));
+		}
+	}
+	return gains;
+}
+
+export function effectiveRouteGainDb(
+	routes: ReadonlyArray<RouteLikeFull>,
+	route: RouteLikeFull,
+	context?: RouteGainContext,
+): number {
+	if (context != null) {
+		return effectiveRouteGainsDb(routes, context).get(route.id) ?? route.gainDb;
+	}
 	return routeInFeedbackLoop(routes, route.id) != null
 		? Math.min(route.gainDb, FEEDBACK_LOOP_GAIN_CAP_DB)
 		: route.gainDb;
@@ -322,6 +464,17 @@ export function validateRouting(profile: StudioProfile): Array<RoutingProblem> {
 				message: 'System audio is routed to a send destination; remote voices may be re-captured and echoed',
 			});
 		}
+	}
+	if (renderLoopbackSelfCapture(profile)) {
+		problems.push({
+			kind: 'render-loopback-self-capture',
+			routeId: null,
+			gainCapDb: FEEDBACK_LOOP_GAIN_CAP_DB,
+			message:
+				'出力デバイスのループバックはFluxer自身の再生音（相手の声）も拾い、送信先へ戻る自己キャプチャ循環になります。' +
+				`割当は保持し、DAW入力の実効ゲインを制限します（上限 ${FEEDBACK_LOOP_GAIN_CAP_DB} dB）。` +
+				'アプリ出力（プロセスループバック、自ツリー除外）への切替を推奨します',
+		});
 	}
 	return problems;
 }
