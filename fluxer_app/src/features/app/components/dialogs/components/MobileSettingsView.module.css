@@ -250,3 +250,11 @@
 .profileSection {
 	margin-bottom: 1rem;
 }
+
+/* Category color coding matching desktop sidebar (2026-12-14). */
+.categorySection { --settings-category-accent: var(--accent-primary); }
+.categorySection[data-category='app_settings'] { --settings-category-accent: var(--accent-purple); }
+.categorySection[data-category='developer'] { --settings-category-accent: var(--accent-warning); }
+.categorySection[data-category='billing'] { --settings-category-accent: var(--accent-info); }
+.categoryTitle { display: flex; align-items: center; gap: 0.4375rem; color: var(--text-secondary); letter-spacing: 0.02em; text-transform: uppercase; }
+.categoryTitle::before { content: ''; flex: 0 0 auto; width: 0.5rem; height: 0.5rem; border-radius: 999px; background: var(--settings-category-accent); }
