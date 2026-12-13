@@ -25,8 +25,6 @@ import {getAppResourcesPath, getDesktopDistributionPath} from '@electron/main/De
 import {resolveDesktopLandingUrl} from '@electron/main/DesktopLastRoute';
 import {allowRememberedRuntimePlans} from '@electron/main/DesktopRuntimeDiscovery';
 import {DesktopRuntimeSecurity} from '@electron/main/DesktopRuntimeSecurity';
-import {hasActiveDesktopTray, refreshDesktopTrayMenu} from '@electron/main/DesktopTray';
-import {wakeDesktopUpdatePoll} from '@electron/main/DesktopUpdatePoll';
 import {drainPendingDisplayMediaRequests, registerDisplayMediaRequestHandler} from '@electron/main/DisplayMedia';
 import {isNativeGatewayPermitted} from '@electron/main/GatewaySocketNativeBoundary';
 import {armHiddenWindowMemoryRelease} from '@electron/main/HiddenWindowMemory';
@@ -349,18 +347,17 @@ export function clearSavedWindowBounds(): void {
 	}
 }
 
+// Portable build: no tray residence; close always quits, minimize never hides.
 function shouldKeepMainWindowInTrayOnClose(): boolean {
-	const settings = getDesktopWindowBehaviorSettings();
-	return hasActiveDesktopTray() && settings.showTrayIcon && settings.closeToTray;
+	return false;
 }
 
 function shouldHideMainWindowOnClose(): boolean {
-	return process.platform === 'darwin' || shouldKeepMainWindowInTrayOnClose();
+	return false;
 }
 
 function shouldHideMainWindowOnMinimize(): boolean {
-	const settings = getDesktopWindowBehaviorSettings();
-	return hasActiveDesktopTray() && settings.showTrayIcon && settings.minimizeToTray;
+	return false;
 }
 
 export function closeWindowFromUser(window: BrowserWindow): void {
@@ -985,13 +982,8 @@ export function createWindow(options: CreateWindowOptions = {}): BrowserWindow {
 	mainWindow.on('minimize', () => {
 		if (!isQuitting && shouldHideMainWindowOnMinimize()) {
 			mainWindow?.hide();
-			refreshDesktopTrayMenu();
 		}
 	});
-	mainWindow.on('restore', refreshDesktopTrayMenu);
-	mainWindow.on('show', refreshDesktopTrayMenu);
-	mainWindow.on('show', wakeDesktopUpdatePoll);
-	mainWindow.on('hide', refreshDesktopTrayMenu);
 	if (process.platform === 'win32') {
 		mainWindow.hookWindowMessage(WM_SYSCOMMAND, (wParam) => {
 			if (readSystemCommand(wParam) === SC_CLOSE) {
@@ -1021,7 +1013,6 @@ export function createWindow(options: CreateWindowOptions = {}): BrowserWindow {
 					: 'Window close hid the app to the tray. Use Quit to terminate the process',
 			);
 			if (mainWindow) hideWindowLeavingFullScreen(mainWindow);
-			refreshDesktopTrayMenu();
 		}
 	});
 	mainWindow.on('closed', () => {
