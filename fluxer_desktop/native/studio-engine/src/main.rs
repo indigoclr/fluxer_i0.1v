@@ -50,6 +50,24 @@ fn main() {
     if args.get(1).map(String::as_str) == Some("scan") {
         std::process::exit(scan_main(args.get(2).map(String::as_str)));
     }
+    if args.get(1).map(String::as_str) == Some("list-audio") {
+        // Enumerate WASAPI capture + render endpoints and running
+        // processes so outputs/apps can be selected as mixer inputs.
+        #[cfg(windows)]
+        {
+            println!("{}", crate::capture_windows::list_audio_json());
+            return;
+        }
+        #[cfg(not(windows))]
+        {
+            println!(
+                "{}",
+                serde_json::json!({"capture": [], "render": [], "processes": [],
+                    "error": "audio enumeration is Windows-only in this engine"})
+            );
+            return;
+        }
+    }
     serve();
 }
 
@@ -148,7 +166,9 @@ fn serve() {
 
 struct Captures {
     mic: Option<CaptureHandle>,
-    daw: Option<CaptureHandle>,
+    /// One capture per selected DAW/app input, each with its own ring;
+    /// the audio loop sums them into the live bus.
+    daw: Vec<(CaptureHandle, Arc<Ring>)>,
     generation: u64,
 }
 
@@ -157,7 +177,7 @@ impl Captures {
         if let Some(handle) = self.mic.take() {
             handle.stop();
         }
-        if let Some(handle) = self.daw.take() {
+        for (handle, _) in self.daw.drain(..) {
             handle.stop();
         }
     }
@@ -170,8 +190,7 @@ fn audio_loop(
     editor_requests: Arc<Mutex<Vec<String>>>,
 ) {
     let mic_ring = Arc::new(Ring::new(48_000));
-    let daw_ring = Arc::new(Ring::new(48_000));
-    let mut captures = Captures { mic: None, daw: None, generation: u64::MAX };
+    let mut captures = Captures { mic: None, daw: Vec::new(), generation: u64::MAX };
     // One gate state per strip path (gate is post-fader, last stage).
     let mut voice_gate = Gate::new();
     let mut live_gate = Gate::new();
@@ -198,7 +217,6 @@ fn audio_loop(
             captures.generation = version;
             captures.stop_all();
             mic_ring.clear();
-            daw_ring.clear();
             if activity.in_call {
                 captures.mic = Some(spawn_capture(
                     CaptureKind::Endpoint {
@@ -211,9 +229,10 @@ fn audio_loop(
                 ));
             }
             if activity.daw_capture() {
-                let kind = daw_capture_kind(&config, &events);
-                if let Some(kind) = kind {
-                    captures.daw = Some(spawn_capture(kind, daw_ring.clone(), events.clone(), "daw-share"));
+                for kind in daw_capture_kinds(&config, &events) {
+                    let ring = Arc::new(Ring::new(48_000));
+                    let handle = spawn_capture(kind, ring.clone(), events.clone(), "daw-share");
+                    captures.daw.push((handle, ring));
                 }
             }
         }
@@ -364,7 +383,15 @@ fn audio_loop(
         let mut live_right_db = -120.0f32;
         if activity.daw_capture() {
             let mut block = vec![0.0f32; BLOCK_FRAMES * 2];
-            daw_ring.pull(&mut block);
+            {
+                let mut part = vec![0.0f32; BLOCK_FRAMES * 2];
+                for (_, ring) in &captures.daw {
+                    ring.pull(&mut part);
+                    for (dst, src) in block.iter_mut().zip(part.iter()) {
+                        *dst = dsp::sanitize(*dst + *src);
+                    }
+                }
+            }
             if config.settings.silence_warning_enabled {
                 let warning = silence.observe(&block, now_ms);
                 if warning != silence_warned {
@@ -437,63 +464,74 @@ fn audio_loop(
     drop(chain);
 }
 
-fn daw_capture_kind(config: &EngineConfig, events: &EventSink) -> Option<CaptureKind> {
-    match config.daw.input_kind.as_str() {
-        // IF loopback pair / hardware loopback: plain WASAPI capture.
-        "asio-loopback" | "hardware-loopback" => Some(CaptureKind::Endpoint {
-            device_id: config.daw.device_id.clone(),
-            channel_pair_start: config.daw.channel_pair[0],
-        }),
-        "wasapi-loopback" => Some(CaptureKind::RenderLoopback),
-        "wasapi-process-loopback" => {
-            match config.daw.target_process_id {
-                Some(target) => {
-                    if Some(target) == config.own_process_id {
-                        events(serde_json::json!({
-                            "type": "error",
-                            "message": "process loopback target is Fluxer itself; refusing (echo prevention)",
-                        }));
-                        None
-                    } else {
-                        Some(CaptureKind::ProcessLoopback {
-                            target_process_id: target,
-                            exclude_tree: false,
-                        })
-                    }
+fn daw_capture_kinds(config: &EngineConfig, events: &EventSink) -> Vec<CaptureKind> {
+    // Selected inputs across all three groups; fall back to the primary
+    // dawShare fields for profiles saved before multi-group selection.
+    let inputs: Vec<(String, Option<String>, Option<u32>)> = if config.daw.inputs.is_empty() {
+        vec![(
+            config.daw.input_kind.clone(),
+            config.daw.device_id.clone(),
+            config.daw.target_process_id,
+        )]
+    } else {
+        config
+            .daw
+            .inputs
+            .iter()
+            .map(|input| (input.input_kind.clone(), input.device_id.clone(), input.target_process_id))
+            .collect()
+    };
+    let mut kinds = Vec::new();
+    for (input_kind, device_id, target_process_id) in inputs {
+        let kind = match input_kind.as_str() {
+            // IF loopback pair / hardware loopback: plain WASAPI capture.
+            "asio-loopback" | "hardware-loopback" => Some(CaptureKind::Endpoint {
+                device_id,
+                channel_pair_start: config.daw.channel_pair[0],
+            }),
+            // Output device taken as input via render loopback.
+            "wasapi-loopback" => Some(CaptureKind::RenderLoopback { device_id }),
+            "wasapi-process-loopback" => match target_process_id {
+                Some(target) if Some(target) != config.own_process_id => {
+                    Some(CaptureKind::ProcessLoopback { target_process_id: target, exclude_tree: false })
                 }
-                // No target app: system audio excluding Fluxer's own tree.
-                None => match config.own_process_id {
-                    Some(own) => Some(CaptureKind::ProcessLoopback {
-                        target_process_id: own,
-                        exclude_tree: true,
-                    }),
-                    None => {
-                        events(serde_json::json!({
-                            "type": "error",
-                            "message": "ownProcessId unknown; refusing process loopback without own-tree exclusion",
-                        }));
-                        None
-                    }
-                },
+                Some(_) => {
+                    events(serde_json::json!({
+                        "type": "error",
+                        "message": "process loopback target is Fluxer itself; refusing (echo prevention)",
+                    }));
+                    None
+                }
+                None => {
+                    // Never pretend: no target app selected means no capture.
+                    events(serde_json::json!({
+                        "type": "error",
+                        "message": "アプリ出力が選択されていません。「アプリ出力」でDAWアプリを選んでください。",
+                    }));
+                    None
+                }
+            },
+            "virtual-device" => {
+                events(serde_json::json!({
+                    "type": "error",
+                    "message": "virtual audio devices are unsupported; use IF loopback pair or process loopback",
+                }));
+                None
             }
-        }
-        "virtual-device" => {
-            events(serde_json::json!({
-                "type": "error",
-                "message": "virtual audio devices are unsupported; use IF loopback pair or process loopback",
-            }));
-            None
-        }
-        other => {
-            events(serde_json::json!({
-                "type": "error",
-                "message": format!("DAW input kind '{other}' not supported by Windows engine"),
-            }));
-            None
+            other => {
+                events(serde_json::json!({
+                    "type": "error",
+                    "message": format!("DAW input kind '{other}' not supported by Windows engine"),
+                }));
+                None
+            }
+        };
+        if let Some(kind) = kind {
+            kinds.push(kind);
         }
     }
+    kinds
 }
-
 fn rebuild_chain(config: &EngineConfig, active: bool, events: &EventSink) -> Vec<ChainSlot> {
     if !active {
         // Idle: every plugin bypassed + unloaded (memory returned).
