@@ -1018,3 +1018,12 @@ ipcRenderer.on(RELEASE_RENDERER_MEMORY_CHANNEL, () => {
 });
 
 contextBridge.exposeInMainWorld('electron', api);
+
+// Studio engine PCM bridge (separate global; existing ElectronAPI untouched).
+contextBridge.exposeInMainWorld('fluxerStudioPcm', {
+	subscribe(callback: (frame: unknown) => void): () => void {
+		const listener = (_event: unknown, frame: unknown) => callback(frame);
+		ipcRenderer.on('fluxer-studio:pcm', listener as never);
+		return () => ipcRenderer.removeListener('fluxer-studio:pcm', listener as never);
+	},
+});
