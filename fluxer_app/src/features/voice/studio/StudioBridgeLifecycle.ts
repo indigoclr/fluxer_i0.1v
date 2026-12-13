@@ -11,11 +11,13 @@ import type {LocalParticipant} from 'livekit-client';
  * Room-lifecycle hook for the studio PCM bridge.
  *
  * The voice engine calls notifyStudioRoomConnected/Disconnected from its
- * connection state transitions. The bridge starts only when BOTH a room
- * is connected AND studio activity (call/live toggles in the studio
- * settings window, owned by the main process) is enabled; otherwise the
- * existing mic/screen-share publish path is completely untouched.
- * Activity changes while connected start/stop the bridge live.
+ * connection state transitions. Connecting REPORTS inCall to the main
+ * process (source 'voice'), which starts the native studio engine;
+ * disconnecting clears only that flag. (Before 2026-12-14 nothing
+ * reported inCall on join, so the engine stayed stopped in calls
+ * unless the manual test toggle or monitor mode happened to run it.)
+ * The PCM bridge then starts while a room is connected; activity
+ * changes while connected start/stop it live.
  * All failures are contained: a bridge error never breaks the call.
  */
 
@@ -27,6 +29,20 @@ interface StudioBridgeState {
 interface StudioPcmGlobal {
 	getState?: () => Promise<StudioBridgeState>;
 	onState?: (callback: (state: StudioBridgeState) => void) => () => void;
+}
+
+interface StudioActivityGlobal {
+	updateActivity?: (activity: unknown) => Promise<unknown>;
+}
+
+/** Report call activity to main; contained so it can never break a call. */
+function reportCallActivity(inCall: boolean): void {
+	try {
+		const api = (window as unknown as {fluxerStudio?: StudioActivityGlobal}).fluxerStudio;
+		void api?.updateActivity?.({inCall, source: 'voice'}).catch(() => undefined);
+	} catch {
+		// Desktop bridge absent (web): nothing to start.
+	}
 }
 
 let participant: LocalParticipant | null = null;
@@ -70,6 +86,7 @@ async function reconcile(state: StudioBridgeState | null): Promise<void> {
 export function notifyStudioRoomConnected(localParticipant: LocalParticipant): void {
 	participant = localParticipant;
 	generation++;
+	reportCallActivity(true);
 	const globalPcm = studioGlobal();
 	if (globalPcm?.getState == null) return;
 	unsubscribeState?.();
@@ -80,6 +97,7 @@ export function notifyStudioRoomConnected(localParticipant: LocalParticipant): v
 export function notifyStudioRoomDisconnected(): void {
 	participant = null;
 	generation++;
+	reportCallActivity(false);
 	unsubscribeState?.();
 	unsubscribeState = null;
 	void reconcile(null);
