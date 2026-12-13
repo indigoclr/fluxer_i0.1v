@@ -1050,4 +1050,6 @@ contextBridge.exposeInMainWorld('fluxerStudio', {
 	clearBlacklist: () => ipcRenderer.invoke('fluxer-studio:clear-blacklist'),
 	engineStatus: () => ipcRenderer.invoke('fluxer-studio:engine-status'),
 	openEditor: (slotId: string) => ipcRenderer.invoke('fluxer-studio:open-editor', slotId),
+	machineInfo: () => ipcRenderer.invoke('fluxer-studio:machine-info'),
+	machineLoad: () => ipcRenderer.invoke('fluxer-studio:machine-load'),
 });
