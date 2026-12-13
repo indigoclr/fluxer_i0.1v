@@ -47,40 +47,77 @@ function reportCallActivity(inCall: boolean): void {
 
 let participant: LocalParticipant | null = null;
 let handle: StudioBridgeHandle | null = null;
-let starting = false;
+let handleKey: string | null = null;
+let handleParticipant: LocalParticipant | null = null;
 let generation = 0;
 let unsubscribeState: (() => void) | null = null;
+// Reconciles are serialized: a stop fully completes before a start,
+// and the latest desired state always wins (activity-off arriving
+// during a start stops the just-started bridge instead of leaking it).
+let reconcileChain: Promise<void> = Promise.resolve();
+let latestState: StudioBridgeState | null = null;
 
-function studioGlobal(): StudioPcmGlobal | null {
-	if (typeof window === 'undefined') return null;
-	return (window as unknown as {fluxerStudioPcm?: StudioPcmGlobal}).fluxerStudioPcm ?? null;
+function bridgeKey(state: StudioBridgeState): string {
+	try {
+		return JSON.stringify(state.settings);
+	} catch {
+		return '';
+	}
 }
 
-async function reconcile(state: StudioBridgeState | null): Promise<void> {
+async function reconcileNow(): Promise<void> {
+	const state = latestState;
 	const gen = generation;
 	const want = participant != null && state != null && (state.activity.inCall || state.activity.liveSharing);
-	if (!want) {
+	if (!want || state == null || participant == null) {
 		if (handle != null) {
 			const current = handle;
 			handle = null;
+			handleKey = null;
+			handleParticipant = null;
 			await current.stop().catch(() => undefined);
 		}
 		return;
 	}
-	if (handle != null || starting || participant == null || state == null) return;
-	starting = true;
+	const key = bridgeKey(state);
+	if (handle != null && handleKey === key && handleParticipant === participant) return;
+	if (handle != null) {
+		// Settings or participant changed: restart with the new shape.
+		const current = handle;
+		handle = null;
+		handleKey = null;
+		handleParticipant = null;
+		await current.stop().catch(() => undefined);
+	}
+	const target = participant;
 	try {
-		const started = await startStudioPcmBridge(participant, state.settings);
-		if (gen !== generation) {
+		const started = await startStudioPcmBridge(target, state.settings);
+		const stillWanted =
+			gen === generation &&
+			participant === target &&
+			latestState != null &&
+			(latestState.activity.inCall || latestState.activity.liveSharing) &&
+			bridgeKey(latestState) === key;
+		if (!stillWanted) {
 			await started.stop().catch(() => undefined);
+			// A newer desired state arrived while starting; apply it now.
+			void reconcile(latestState);
 			return;
 		}
 		handle = started;
-	} catch {
-		// Contained: studio bridge failure must not affect the call.
-	} finally {
-		starting = false;
+		handleKey = key;
+		handleParticipant = target;
+	} catch (error) {
+		// Contained: studio bridge failure must not affect the call,
+		// but it must be visible in logs instead of silently dead.
+		console.warn('[studio] PCM bridge start failed', error);
 	}
+}
+
+function reconcile(state: StudioBridgeState | null): Promise<void> {
+	latestState = state;
+	reconcileChain = reconcileChain.then(reconcileNow, reconcileNow);
+	return reconcileChain;
 }
 
 export function notifyStudioRoomConnected(localParticipant: LocalParticipant): void {
