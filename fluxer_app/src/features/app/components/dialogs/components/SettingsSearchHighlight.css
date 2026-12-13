@@ -1,7 +1,10 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 
 ::highlight(settings-search-highlight) {
-	background-color: rgba(255, 230, 0, 0.4);
+	background-color: color-mix(in srgb, var(--accent-warning) 38%, transparent);
 	color: inherit;
 	border-radius: 0.125rem;
+	text-decoration: underline;
+	text-decoration-color: var(--accent-warning);
+	text-underline-offset: 0.125rem;
 }
