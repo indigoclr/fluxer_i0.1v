@@ -64,6 +64,17 @@ DAVE enforcement and `@discordjs/voice` version, LiveKit stereo/Opus
 behaviour. Licence inventory is per shipped artifact, including
 native modules and models (AGPL outbound).
 
+## Studio engine (native)
+
+- Crate: `fluxer_desktop/native/studio-engine/` (detached `[workspace]`,
+  protocol in its README). Build per arch before packaging:
+  `node scripts/build-studio-engine.mjs --target x86_64-pc-windows-msvc`
+  (arm64: `aarch64-pc-windows-msvc`). electron-builder copies
+  `dist-bin/studio-engine.exe` to `resources/studio-engine/` only when
+  present — CI must build it or the portable ZIP ships without audio.
+- Re-verify VST3 IID constants against vendored SDK 3.8 headers before
+  first real-plugin acceptance; they are marked TODO in vst3_windows.rs.
+
 ## Release checklist
 
 - [ ] Tests + typecheck green on the rebased branch
