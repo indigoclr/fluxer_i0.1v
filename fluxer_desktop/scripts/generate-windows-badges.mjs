@@ -17,7 +17,7 @@ const FONT_FILE = path.join(
 	'FluxerSans',
 	'FluxerSans-SemiBold.woff2',
 );
-const ICON_DIRECTORIES = Object.freeze(['icons-stable', 'icons-canary', 'icons-development']);
+const ICON_DIRECTORIES = Object.freeze(['icons-stable']);
 const FRAME_SIZES = Object.freeze([16, 20, 24, 32, 40, 48]);
 const SUPERSAMPLE = 8;
 const BADGE_COUNT = 11;
