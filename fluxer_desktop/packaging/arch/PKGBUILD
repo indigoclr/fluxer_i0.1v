@@ -1,16 +1,9 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-_channel="${FLUXER_CHANNEL:-stable}"
-if [[ $_channel == canary ]]; then
-	pkgname=fluxer-canary
-	_desktopid=app.fluxer.FluxerDesktopCanary
-	_appname='Fluxer Canary'
-	_comment='Canary build of Fluxer'
-else
-	pkgname=fluxer
-	_desktopid=app.fluxer.FluxerDesktop
-	_appname='Fluxer'
-	_comment='Instant messaging and VoIP'
-fi
+# Stable-only build (2026-12-14): canary channel removed.
+pkgname=fluxer
+_desktopid=app.fluxer.FluxerDesktop
+_appname='Fluxer'
+_comment='Instant messaging and VoIP'
 pkgver="${FLUXER_VERSION:?FLUXER_VERSION must be set}"
 pkgrel=1
 pkgdesc='Instant messaging and VoIP application'
