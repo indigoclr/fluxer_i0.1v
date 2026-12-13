@@ -34,6 +34,7 @@ import {
 	openScreenSharePickerModal,
 	preloadScreenSharePickerSources,
 } from '@app/features/voice/components/modals/ScreenSharePickerModal';
+import {getStudioApi, StudioMixerButton} from '@app/features/voice/components/mixer/StudioMixerPanel';
 import {getStreamKey} from '@app/features/voice/components/StreamKeys';
 import {StreamSettingsMenuContent} from '@app/features/voice/components/StreamSettingsMenuContent';
 import {StageMenuButton} from '@app/features/voice/components/stage/StageHeader';
@@ -1052,6 +1053,21 @@ const VoiceControlBarInner = observer(function VoiceControlBarInner() {
 						data-flx="voice.voice-control-bar.voice-control-bar-inner.stage-hand-button"
 					/>
 				</StageControlSlot>
+			)}
+			{getStudioApi() != null && (
+				<Tooltip
+					text="ミキサー (Ctrl+Shift+M)"
+					data-flx="voice.voice-control-bar.voice-control-bar-inner.tooltip.mixer"
+				>
+					<FocusRing offset={-2} data-flx="voice.voice-control-bar.voice-control-bar-inner.focus-ring.mixer">
+						<StudioMixerButton
+							className={clsx(styles.button, styles.buttonMoreOptions)}
+							activeClassName={styles.buttonCameraOn}
+							iconClassName={styles.icon}
+							data-flx="voice.voice-control-bar.voice-control-bar-inner.studio-mixer-button"
+						/>
+					</FocusRing>
+				</Tooltip>
 			)}
 			{moreControl}
 			{separator}
