@@ -27,11 +27,9 @@ import {cleanupDesktopRuntimeConfigHandlers} from '@electron/main/DesktopRuntime
 import {
 	applyDesktopWindowBehaviorSettings,
 	desktopTrayChangePendingRestart,
-	hasActiveDesktopTray,
 	setDesktopTrayUnreadBadge,
 	updateTrayRuntimeState,
 } from '@electron/main/DesktopTray';
-import {getDesktopUpdateState, observeDesktopUpdateState, startDesktopUpdate} from '@electron/main/DesktopUpdateGate';
 import {registerFavoritesCopiesHandlers} from '@electron/main/FavoritesCopiesIpc';
 import {DownloadChecksumError} from '@electron/main/FileDownloads';
 import {getGatewayOriginRegistry} from '@electron/main/GatewayOriginRegistry';
@@ -80,7 +78,6 @@ import {
 	relaunchAndExit,
 	setHardwareAccelerationDisabled,
 	setHardwareAccelerationDisabledAndRestart,
-	setModuleUpdatesDisabledAndRestart,
 } from '@electron/main/Troubleshooting';
 import {parseUnreadBadge, UNREAD_BADGE_DOT} from '@electron/main/UnreadBadge';
 import {registerVoiceBackgroundMediaCacheHandlers} from '@electron/main/VoiceBackgroundMediaCache';
@@ -109,11 +106,7 @@ import {isWindowShown} from '@electron/main/WindowShown';
 import {refreshWindowsBadgeOverlay, setWindowsBadgeOverlay} from '@electron/main/WindowsBadge';
 import {DESKTOP_DIRECT_MESSAGES_AVAILABLE_CHANNEL} from '@fluxer/desktop_ipc/src/DirectMessagesContract';
 import {DESKTOP_INSTANCE_PRODUCT_NAME_CHANNEL} from '@fluxer/desktop_ipc/src/InstanceProductNameContract';
-import {
-	DESKTOP_MODULE_CHANNELS,
-	DESKTOP_UPDATE_CHANNELS,
-	DESKTOP_UPDATE_EVENTS,
-} from '@fluxer/desktop_ipc/src/ModuleContract';
+import {DESKTOP_MODULE_CHANNELS} from '@fluxer/desktop_ipc/src/ModuleContract';
 import {isObjectLike as isRecord} from '@fluxer/record_utils/src/RecordGuards';
 import {app, BrowserWindow, clipboard, dialog, ipcMain, powerMonitor, shell, systemPreferences} from 'electron';
 import log from 'electron-log';
@@ -211,14 +204,7 @@ export function registerIpcHandlers(): void {
 		requirePrivilegedRendererDocumentSender(event, DESKTOP_MODULE_CHANNELS.ensure);
 		return ensureDesktopModule(moduleName);
 	});
-	ipcMain.handle(DESKTOP_UPDATE_CHANNELS.state, (event) => {
-		requirePrivilegedRendererDocumentSender(event, DESKTOP_UPDATE_CHANNELS.state);
-		return getDesktopUpdateState();
-	});
-	ipcMain.handle(DESKTOP_UPDATE_CHANNELS.start, (event) => {
-		requirePrivilegedRendererDocumentSender(event, DESKTOP_UPDATE_CHANNELS.start);
-		startDesktopUpdate();
-	});
+	// desktop-update IPC removed (2026-12-14): no official updater.
 	ipcMain.handle(DESKTOP_MODULE_CHANNELS.confirmLaunch, (event) => {
 		requirePrivilegedRendererDocumentSender(event, DESKTOP_MODULE_CHANNELS.confirmLaunch);
 		const mainWindow = getMainWindow();
@@ -231,13 +217,6 @@ export function registerIpcHandlers(): void {
 			return;
 		}
 		signalRendererLaunchConfirmed();
-	});
-	observeDesktopUpdateState((state) => {
-		const mainWindow = getMainWindow();
-		if (mainWindow == null || mainWindow.isDestroyed()) {
-			return;
-		}
-		mainWindow.webContents.send(DESKTOP_UPDATE_EVENTS.stateChanged, state);
 	});
 	ipcMain.handle('get-desktop-info', () => getDesktopInfo());
 	ipcMain.handle('get-gpu-info', () => getGpuInfo());
@@ -273,13 +252,6 @@ export function registerIpcHandlers(): void {
 			} else {
 				setHardwareAccelerationDisabled(disable);
 			}
-			return getLaunchDesktopTroubleshootingSettings();
-		},
-	);
-	ipcMain.handle(
-		'desktop-troubleshooting-set-disable-module-updates',
-		(_event, payload: {disable: boolean}): DesktopTroubleshootingSettings => {
-			setModuleUpdatesDisabledAndRestart(Boolean(payload?.disable));
 			return getLaunchDesktopTroubleshootingSettings();
 		},
 	);
@@ -380,11 +352,7 @@ export function registerIpcHandlers(): void {
 	ipcMain.on('window-minimize', (event) => {
 		const win = BrowserWindow.fromWebContents(event.sender);
 		if (!win) return;
-		const settings = getDesktopWindowBehaviorSettings();
-		if (win === getMainWindow() && hasActiveDesktopTray() && settings.showTrayIcon && settings.minimizeToTray) {
-			win.hide();
-			return;
-		}
+		// No minimize-to-tray in the portable build (2026-12-14).
 		win.minimize();
 	});
 	ipcMain.on('window-maximize', (event) => {
