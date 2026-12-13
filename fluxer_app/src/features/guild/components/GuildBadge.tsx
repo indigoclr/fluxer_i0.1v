@@ -214,10 +214,7 @@ const BuiltInGuildBadge = observer(function BuiltInGuildBadge({
 	const hidden = RuntimeConfig.hiddenBuiltInGuildBadges;
 	const isVerified = hasFeature(features, GuildFeatures.VERIFIED) && !hidden.includes('verified');
 	const isPartnered = hasFeature(features, GuildFeatures.PARTNERED) && !hidden.includes('partnered');
-	const isDiscoverable =
-		hasFeature(features, GuildFeatures.DISCOVERABLE) &&
-		RuntimeConfig.discoveryAvailable &&
-		!hidden.includes('discoverable');
+	const isDiscoverable = hasFeature(features, GuildFeatures.DISCOVERABLE) && !hidden.includes('discoverable');
 	if (!isVerified && !isPartnered && !isDiscoverable) {
 		return null;
 	}
