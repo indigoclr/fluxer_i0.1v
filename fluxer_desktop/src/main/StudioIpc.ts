@@ -18,6 +18,7 @@ import {clearStudioSecret, getStudioSecret, hasStudioSecret, setStudioSecret} fr
 import {connectDiscordBot, disconnectDiscordBot, pushDiscordPcm} from '@electron/main/DiscordBotAdapter';
 import {locateStudioEngineBinary, StudioEngine} from '@electron/main/StudioEngine';
 import {execFile} from 'node:child_process';
+import * as os from 'node:os';
 import {openStudioWindow} from '@electron/main/StudioWindow';
 import {IDLE_ACTIVITY, PowerManager, type ActivityState} from '@electron/studio/Activity';
 import {dbToGain} from '@electron/studio/Mixer';
@@ -57,7 +58,111 @@ export const STUDIO_IPC_CHANNELS = Object.freeze({
 	bridgeState: 'fluxer-studio:bridge-state',
 	applyInputs: 'fluxer-studio:apply-inputs',
 	selfTest: 'fluxer-studio:self-test',
+	machineInfo: 'fluxer-studio:machine-info',
+	machineLoad: 'fluxer-studio:machine-load',
 });
+
+/**
+ * Low-spec machine detection / load sampling (2026-12-14). Both handlers
+ * are defensive and never throw: on any failure they return neutral
+ * values (cores/totalRamGB 0 = detection failed) so the settings UI can
+ * say so instead of crashing or pretending.
+ */
+export interface StudioMachineInfo {
+	cores: number;
+	cpuModel: string;
+	totalRamGB: number;
+	freeRamGB: number;
+	gpuName: string;
+	/** True only when Chromium reports hardware video encode enabled. */
+	hwEncoder: boolean;
+	platform: string;
+	osRelease: string;
+}
+
+export interface StudioMachineLoad {
+	/** Main-process CPU percent since the previous sample (getCPUUsage delta). */
+	cpuPercent: number;
+	/** 0..1, 1 - free/total system memory. */
+	memoryPressure01: number;
+	rssMB: number;
+}
+
+const GIB = 1024 * 1024 * 1024;
+const round1 = (value: number): number => Math.round(value * 10) / 10;
+
+async function machineInfo(): Promise<StudioMachineInfo> {
+	const fallback: StudioMachineInfo = {
+		cores: 0,
+		cpuModel: 'unknown',
+		totalRamGB: 0,
+		freeRamGB: 0,
+		gpuName: 'unknown',
+		hwEncoder: false,
+		platform: process.platform,
+		osRelease: '',
+	};
+	try {
+		const cpus = os.cpus();
+		let gpuName = 'unknown';
+		try {
+			const raw = (await app.getGPUInfo('basic')) as {
+				gpuDevice?: ReadonlyArray<{
+					active?: boolean;
+					vendorId?: number;
+					deviceId?: number;
+					deviceString?: string;
+				}>;
+			};
+			const devices = raw.gpuDevice ?? [];
+			const device = devices.find((candidate) => candidate.active === true) ?? devices[0];
+			if (device != null) {
+				gpuName =
+					device.deviceString?.trim() ||
+					`vendor 0x${(device.vendorId ?? 0).toString(16)} / device 0x${(device.deviceId ?? 0).toString(16)}`;
+			}
+		} catch {
+			// GPU name is display-only; keep 'unknown'.
+		}
+		let hwEncoder = false;
+		try {
+			// 'enabled' / 'enabled_on' / 'enabled_force' all mean the
+			// hardware encoder is engaged; anything else (disabled_*,
+			// unavailable_software, ...) is software-only.
+			hwEncoder = String(app.getGPUFeatureStatus().video_encode ?? '').startsWith('enabled');
+		} catch {
+			hwEncoder = false;
+		}
+		return {
+			cores: cpus.length,
+			cpuModel: cpus[0]?.model?.trim() || 'unknown',
+			totalRamGB: round1(os.totalmem() / GIB),
+			freeRamGB: round1(os.freemem() / GIB),
+			gpuName,
+			hwEncoder,
+			platform: process.platform,
+			osRelease: os.release(),
+		};
+	} catch (error) {
+		logger.warn('Machine detection failed', {
+			message: error instanceof Error ? error.message : String(error),
+		});
+		return fallback;
+	}
+}
+
+function machineLoad(): StudioMachineLoad {
+	try {
+		// Electron's getCPUUsage reports the delta since the previous call.
+		const cpuPercent = Math.max(0, round1(process.getCPUUsage().percentCPUUsage));
+		const total = os.totalmem();
+		const memoryPressure01 =
+			total > 0 ? Math.min(1, Math.max(0, Math.round((1 - os.freemem() / total) * 1000) / 1000)) : 0;
+		return {cpuPercent, memoryPressure01, rssMB: round1(process.memoryUsage().rss / (1024 * 1024))};
+	} catch {
+		return {cpuPercent: 0, memoryPressure01: 0, rssMB: 0};
+	}
+}
 
 let registered = false;
 const powerManager = new PowerManager();
@@ -452,6 +557,8 @@ export function registerStudioIpcHandlers(): void {
 		checks.push({name: 'Discord Botトークン', ok: hasToken, detail: hasToken ? '保存済み' : '未保存'});
 		return {checks};
 	});
+	ipcMain.handle(STUDIO_IPC_CHANNELS.machineInfo, () => machineInfo());
+	ipcMain.handle(STUDIO_IPC_CHANNELS.machineLoad, () => machineLoad());
 	ipcMain.handle(STUDIO_IPC_CHANNELS.openWindow, () => {
 		openStudioWindow();
 		return {ok: true};
