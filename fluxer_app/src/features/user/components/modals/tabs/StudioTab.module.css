@@ -1,6 +1,25 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 
+/* Settings colour pass: theme variables only (no hard-coded colours).
+   Local aliases resolve through the settings-layout variables when present
+   (--settings-*, defined by SettingsModalLayout) and fall back to the core
+   Fluxer theme variables, so light and dark themes both stay readable.
+   Status text is mixed toward --text-primary, which darkens it on light
+   surfaces and lightens it on dark surfaces (WCAG AA contrast intent);
+   state is always also carried by text labels/badges, never colour alone. */
 .root {
+	--studio-border: var(--settings-border-color, var(--background-modifier-accent));
+	--studio-surface: var(--settings-surface-background, var(--background-secondary));
+	--studio-input-background: var(--form-surface-background, var(--background-primary));
+	--studio-hover-background: var(--settings-hover-background, var(--background-modifier-hover));
+	--studio-selected-background: var(--settings-selected-background, var(--background-modifier-selected));
+	--studio-focus: var(--focus-primary, var(--accent-primary));
+	--studio-success-text: color-mix(in srgb, var(--accent-success) 68%, var(--text-primary));
+	--studio-warning-text: color-mix(in srgb, var(--accent-warning) 62%, var(--text-primary));
+	--studio-danger-text: var(
+		--settings-danger-text,
+		color-mix(in srgb, var(--status-danger) 78%, var(--text-primary))
+	);
 	display: flex;
 	flex-direction: column;
 	gap: 1.5rem;
@@ -8,9 +27,9 @@
 }
 
 .banner {
-	border: 0.0625rem solid var(--background-modifier-accent);
+	border: 0.0625rem solid var(--studio-border);
 	border-radius: 0.5rem;
-	background-color: var(--background-secondary);
+	background-color: var(--studio-surface);
 	padding: 0.75rem 1rem;
 	display: flex;
 	gap: 1rem;
@@ -19,46 +38,69 @@
 }
 
 .section {
+	--studio-section-accent: var(--accent-primary);
 	display: flex;
 	flex-direction: column;
 	gap: 0.5rem;
+}
+
+/* Section colour coding: accent bar + title text (never colour alone).
+   Groups: connection/scene = purple, sharing/routing = info,
+   test/low-spec = success, mixer/inserts = primary, quality = warning. */
+.section[data-accent='purple'] {
+	--studio-section-accent: var(--accent-purple);
+}
+
+.section[data-accent='info'] {
+	--studio-section-accent: var(--accent-info);
+}
+
+.section[data-accent='success'] {
+	--studio-section-accent: var(--accent-success);
+}
+
+.section[data-accent='warning'] {
+	--studio-section-accent: var(--accent-warning);
 }
 
 .sectionTitle {
 	font-size: 1.125rem;
 	font-weight: 700;
 	margin: 0;
+	color: var(--text-primary);
 }
 
 .note {
-	color: var(--text-secondary, var(--text-primary));
+	color: var(--text-secondary);
 	font-size: 0.875rem;
 	margin: 0;
-	opacity: 0.85;
 }
 
 .ok {
-	color: var(--accent-success, #0a7d2c);
+	color: var(--studio-success-text);
+	font-weight: 600;
 	margin: 0;
 }
 
 .err {
-	color: var(--settings-danger-text, #b00020);
+	color: var(--studio-danger-text);
+	font-weight: 600;
 	margin: 0;
 }
 
 .alert {
-	border: 0.0625rem solid var(--settings-danger-text, #b00020);
+	border: 0.0625rem solid color-mix(in srgb, var(--status-danger) 55%, var(--studio-border));
+	background-color: color-mix(in srgb, var(--status-danger) 8%, var(--studio-surface));
 	border-radius: 0.5rem;
 	padding: 0.5rem 0.75rem;
-	color: var(--settings-danger-text, #b00020);
+	color: var(--studio-danger-text);
 	margin: 0;
 }
 
 .card {
-	border: 0.0625rem solid var(--background-modifier-accent);
+	border: 0.0625rem solid var(--studio-border);
 	border-radius: 0.5rem;
-	background-color: var(--background-secondary);
+	background-color: var(--studio-surface);
 	padding: 0.75rem 1rem;
 	display: flex;
 	flex-direction: column;
@@ -66,9 +108,9 @@
 }
 
 .scanCard {
-	border: 0.125rem solid var(--background-modifier-accent);
+	border: 0.125rem solid var(--studio-border);
 	border-radius: 0.5rem;
-	background-color: var(--background-secondary);
+	background-color: var(--studio-surface);
 	padding: 1rem;
 	display: flex;
 	flex-direction: column;
@@ -105,8 +147,8 @@
 	padding: 0.5rem;
 	box-sizing: border-box;
 	border-radius: 0.375rem;
-	border: 0.0625rem solid var(--background-modifier-accent);
-	background-color: var(--background-primary, transparent);
+	border: 0.0625rem solid var(--studio-border);
+	background-color: var(--studio-input-background);
 	color: var(--text-primary);
 }
 
@@ -115,8 +157,8 @@
 	padding: 0.375rem;
 	box-sizing: border-box;
 	border-radius: 0.375rem;
-	border: 0.0625rem solid var(--background-modifier-accent);
-	background-color: var(--background-primary, transparent);
+	border: 0.0625rem solid var(--studio-border);
+	background-color: var(--studio-input-background);
 	color: var(--text-primary);
 }
 
@@ -130,15 +172,29 @@
 	min-height: 2rem;
 	padding: 0.5rem 1rem;
 	border-radius: 0.375rem;
-	border: 0.0625rem solid var(--background-modifier-accent);
-	background-color: var(--background-secondary);
+	border: 0.0625rem solid var(--studio-border);
+	background-color: var(--studio-surface);
 	color: var(--text-primary);
 	cursor: pointer;
 	font-weight: 600;
 }
 
 .button:hover {
-	filter: brightness(1.1);
+	background-color: var(--studio-hover-background);
+	border-color: color-mix(in srgb, var(--studio-border) 65%, var(--text-tertiary));
+}
+
+.button:active {
+	background-color: var(--studio-selected-background);
+}
+
+.input::placeholder {
+	color: var(--text-tertiary);
+}
+
+.checkLabel input,
+.range {
+	accent-color: var(--accent-primary);
 }
 
 .bigButton {
@@ -150,7 +206,7 @@
 	margin: 0;
 	padding-left: 1.25rem;
 	font-size: 0.875rem;
-	opacity: 0.9;
+	color: var(--text-secondary);
 }
 
 .matrixWrap {
@@ -162,9 +218,14 @@
 	font-size: 0.8125rem;
 }
 
+.matrix th {
+	background-color: var(--background-tertiary);
+	color: var(--text-primary);
+}
+
 .matrix th,
 .matrix td {
-	border: 0.0625rem solid var(--background-modifier-accent);
+	border: 0.0625rem solid var(--studio-border);
 	padding: 0.25rem 0.375rem;
 	text-align: left;
 	vertical-align: middle;
@@ -175,8 +236,8 @@
 	padding: 0.25rem;
 	box-sizing: border-box;
 	border-radius: 0.25rem;
-	border: 0.0625rem solid var(--background-modifier-accent);
-	background-color: var(--background-primary, transparent);
+	border: 0.0625rem solid var(--studio-border);
+	background-color: var(--studio-input-background);
 	color: var(--text-primary);
 }
 
@@ -189,15 +250,35 @@
 	min-height: 2rem;
 	display: flex;
 	align-items: center;
-	padding: 0.25rem 0;
+	gap: 0.5rem;
+	padding: 0.25rem 0.375rem;
+	border-radius: 0.375rem;
+}
+
+.sectionSummary::before {
+	content: '';
+	flex: 0 0 auto;
+	align-self: stretch;
+	width: 0.1875rem;
+	min-height: 1.375rem;
+	border-radius: 999px;
+	background-color: var(--studio-section-accent);
+}
+
+.sectionSummary:hover {
+	background-color: var(--studio-hover-background);
 }
 
 .sectionSummary:focus-visible,
 .button:focus-visible,
 .input:focus-visible,
 .select:focus-visible,
-.numberInput:focus-visible {
-	outline: 0.125rem solid var(--accent-success, currentColor);
+.numberInput:focus-visible,
+.range:focus-visible,
+.matrixGain:focus-visible,
+.checkLabel input:focus-visible,
+.card:focus-visible {
+	outline: 0.125rem solid var(--studio-focus);
 	outline-offset: 0.125rem;
 }
 
@@ -209,11 +290,12 @@
 }
 
 .meterTrack {
+	background-color: var(--background-tertiary);
 	display: inline-block;
 	width: 12rem;
 	max-width: 50vw;
 	height: 0.75rem;
-	border: 0.0625rem solid var(--background-modifier-accent);
+	border: 0.0625rem solid var(--studio-border);
 	border-radius: 0.25rem;
 	overflow: hidden;
 	vertical-align: middle;
@@ -224,10 +306,10 @@
 	height: 100%;
 	background: linear-gradient(
 		to right,
-		var(--accent-success, #0a7d2c) 0%,
-		var(--accent-success, #0a7d2c) 70%,
-		var(--text-warning, #b58900) 88%,
-		var(--settings-danger-text, #b00020) 100%
+		var(--accent-success) 0%,
+		var(--accent-success) 70%,
+		var(--accent-warning) 88%,
+		var(--status-danger) 100%
 	);
 	background-size: 12rem 100%;
 	transition: width 80ms linear;
@@ -246,5 +328,197 @@
 
 	.button {
 		min-height: 2.5rem;
+	}
+}
+
+.badge {
+	display: inline-block;
+	padding: 0.0625rem 0.4375rem;
+	border: 0.0625rem solid var(--studio-border);
+	border-radius: 999px;
+	background-color: var(--studio-input-background);
+	font-size: 0.75rem;
+	font-weight: 700;
+	vertical-align: middle;
+}
+
+.builtinEditor {
+	display: flex;
+	flex-direction: column;
+	gap: 0.5rem;
+	border-top: 0.0625rem solid var(--studio-border);
+	padding-top: 0.5rem;
+}
+
+.builtinSection {
+	display: flex;
+	flex-direction: column;
+	gap: 0.25rem;
+	border: 0.0625rem solid var(--studio-border);
+	border-radius: 0.375rem;
+	padding: 0.5rem;
+}
+
+.eqCurve {
+	width: 100%;
+	max-width: 40rem;
+	height: auto;
+	color: var(--text-secondary);
+}
+
+.upwardFill {
+	display: block;
+	height: 100%;
+	background: var(--accent-success);
+	transition: width 80ms linear;
+}
+
+.grFill {
+	display: block;
+	height: 100%;
+	background: var(--accent-warning);
+	transition: width 80ms linear;
+}
+
+.clipOn {
+	color: var(--studio-danger-text);
+	font-weight: 700;
+}
+
+.clipOff {
+	color: var(--text-secondary);
+}
+
+.cardDragging {
+	opacity: 0.55;
+}
+
+.cardDropTarget {
+	outline: 0.125rem dashed var(--studio-focus);
+	outline-offset: 0.125rem;
+}
+
+.dragHandle {
+	display: inline-block;
+	padding: 0.125rem 0.375rem;
+	border: 0.0625rem solid var(--studio-border);
+	border-radius: 0.375rem;
+	cursor: grab;
+	user-select: none;
+	touch-action: none;
+}
+
+.dragHandle:active {
+	cursor: grabbing;
+}
+
+/* Insert-type colour coding (built-in vs VST3, and per built-in kind).
+   Each kind gets a distinct theme accent AND a text badge; built-in cards
+   use a solid accent edge, VST3 cards a dashed edge, so the distinction
+   survives colour-vision differences and forced-colours mode. */
+.root [data-insert-kind='gate'] {
+	--studio-insert-accent: var(--accent-success);
+}
+
+.root [data-insert-kind='eq'] {
+	--studio-insert-accent: var(--accent-info);
+}
+
+.root [data-insert-kind='compressor'] {
+	--studio-insert-accent: var(--accent-purple);
+}
+
+.root [data-insert-kind='limiter'] {
+	--studio-insert-accent: var(--accent-warning);
+}
+
+.root [data-insert-kind='vst3'] {
+	--studio-insert-accent: var(--accent-primary);
+}
+
+.card[data-insert-kind],
+.scanCard[data-insert-kind] {
+	border-inline-start: 0.25rem solid var(--studio-insert-accent);
+	background-color: color-mix(in srgb, var(--studio-insert-accent) 6%, var(--studio-surface));
+}
+
+.card[data-insert-kind='vst3'],
+.scanCard[data-insert-kind='vst3'] {
+	border-inline-start-style: dashed;
+}
+
+.badge[data-insert-kind] {
+	border-color: color-mix(in srgb, var(--studio-insert-accent) 60%, var(--studio-border));
+	background-color: color-mix(in srgb, var(--studio-insert-accent) 16%, var(--studio-surface));
+	color: var(--text-primary);
+}
+
+.badgeBypass {
+	border-style: dashed;
+	border-color: color-mix(in srgb, var(--accent-warning) 65%, var(--studio-border));
+	background-color: color-mix(in srgb, var(--accent-warning) 16%, var(--studio-surface));
+	color: var(--studio-warning-text);
+}
+
+.button[data-insert-kind] {
+	border-inline-start: 0.25rem solid var(--studio-insert-accent);
+}
+
+.builtinEditor {
+	border-top-color: color-mix(
+		in srgb,
+		var(--studio-insert-accent, var(--studio-border)) 55%,
+		var(--studio-border)
+	);
+}
+
+.builtinSection {
+	background-color: color-mix(
+		in srgb,
+		var(--studio-insert-accent, var(--studio-surface)) 5%,
+		var(--studio-surface)
+	);
+}
+
+.dragHandle {
+	background-color: var(--studio-input-background);
+	color: var(--text-secondary);
+}
+
+.dragHandle:hover {
+	background-color: var(--studio-hover-background);
+	color: var(--text-primary);
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.meterFill,
+	.upwardFill,
+	.grFill {
+		transition: none;
+	}
+}
+
+@media (forced-colors: active) {
+	.badge,
+	.card[data-insert-kind],
+	.scanCard[data-insert-kind],
+	.button[data-insert-kind] {
+		border-color: CanvasText;
+	}
+
+	.sectionSummary::before {
+		background-color: CanvasText;
+	}
+
+	.sectionSummary:focus-visible,
+	.button:focus-visible,
+	.input:focus-visible,
+	.select:focus-visible,
+	.numberInput:focus-visible,
+	.range:focus-visible,
+	.matrixGain:focus-visible,
+	.checkLabel input:focus-visible,
+	.card:focus-visible {
+		outline-color: Highlight;
 	}
 }
