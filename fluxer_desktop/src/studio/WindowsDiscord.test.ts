@@ -394,6 +394,19 @@ describe('Discord Bot capabilities', () => {
 		);
 	});
 
+	it('pinning requires PinMessages (1<<51), not ManageMessages, since 2026-02-23', () => {
+		const pin = DISCORD_CAPABILITY_MATRIX.find((cap) => cap.id === 'message-pin');
+		expect(pin?.permission).toBe('PinMessages');
+		const manageOnly = evaluateDiscordCapabilities(['ManageMessages']);
+		expect(manageOnly.find((cap) => cap.id === 'message-pin')?.available).toBe(false);
+		expect(manageOnly.find((cap) => cap.id === 'message-delete')?.available).toBe(true);
+		const withPin = evaluateDiscordCapabilities(['PinMessages']);
+		expect(withPin.find((cap) => cap.id === 'message-pin')?.available).toBe(true);
+		expect(discordPresetPermissions('basic') & (1n << 51n)).toBe(0n);
+		expect(discordPresetPermissions('moderation') & (1n << 51n)).toBe(1n << 51n);
+		expect(discordPresetPermissions('management') & (1n << 51n)).toBe(1n << 51n);
+	});
+
 	it('matrix classifies friends/group DM honestly and has no temp channel', () => {
 		const byId = new Map(DISCORD_CAPABILITY_MATRIX.map((cap) => [cap.id, cap]));
 		expect(byId.get('friend-list')?.klass).toBe('approval');
