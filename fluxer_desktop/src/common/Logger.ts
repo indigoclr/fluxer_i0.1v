@@ -1,20 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import path from 'node:path';
-import {BUILD_CHANNEL, type BuildChannel} from '@electron/common/BuildChannel';
 import log from 'electron-log';
 
 const DEFAULT_LOG_FILE_NAME = 'main.log';
 
-const CHANNEL_LOG_LEVELS: Record<BuildChannel, 'debug' | 'info'> = {
-	stable: 'info',
-	canary: 'debug',
-	development: 'debug',
-};
+// Stable-only build: the canary/development debug log level is gone.
+log.transports.file.level = 'info';
 
-log.transports.file.level = CHANNEL_LOG_LEVELS[BUILD_CHANNEL];
-
-log.transports.console.level = CHANNEL_LOG_LEVELS[BUILD_CHANNEL];
+log.transports.console.level = 'info';
 
 export const Logger = {
 	debug: (...args: Array<unknown>) => log.debug(...args),
