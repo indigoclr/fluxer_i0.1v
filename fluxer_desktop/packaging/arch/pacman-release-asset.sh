@@ -19,10 +19,6 @@ stable)
 	pkgname=fluxer
 	product=Fluxer
 	;;
-canary)
-	pkgname=fluxer-canary
-	product=Fluxer-Canary
-	;;
 *)
 	echo "unsupported channel '${CHANNEL}'" >&2
 	exit 1
