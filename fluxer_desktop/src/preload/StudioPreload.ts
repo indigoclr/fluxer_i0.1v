@@ -15,4 +15,8 @@ contextBridge.exposeInMainWorld('fluxerStudio', {
 	portableStatus: () => ipcRenderer.invoke('fluxer-studio:portable-status'),
 	discordConnect: () => ipcRenderer.invoke('fluxer-studio:discord-connect'),
 	discordDisconnect: () => ipcRenderer.invoke('fluxer-studio:discord-disconnect'),
+	scanVst3: (folders: unknown) => ipcRenderer.invoke('fluxer-studio:scan-vst3', folders),
+	updateActivity: (activity: unknown) => ipcRenderer.invoke('fluxer-studio:update-activity', activity),
+	powerPlan: () => ipcRenderer.invoke('fluxer-studio:power-plan'),
+	clearBlacklist: () => ipcRenderer.invoke('fluxer-studio:clear-blacklist'),
 });
