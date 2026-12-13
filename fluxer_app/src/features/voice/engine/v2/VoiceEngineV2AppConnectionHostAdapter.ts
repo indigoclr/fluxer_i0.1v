@@ -47,6 +47,7 @@ import {
 	notifyStudioRoomConnected,
 	notifyStudioRoomDisconnected,
 } from '@app/features/voice/studio/StudioBridgeLifecycle';
+import {isStudioBridgeTrack} from '@app/features/voice/studio/StudioPcmBridge';
 import {
 	findVideoPublishCodecPolicyViolation,
 	getRoomVideoPublishDefaults,
@@ -683,18 +684,45 @@ class VoiceEngineV2AppConnectionHostAdapter extends Store {
 		const connectionId = raw.connection_id ?? null;
 		this.abortHotSwap();
 		const cachedExclusions = getVideoDecoderExclusionsSync();
-		const roomOptions: RoomOptions = {
-			adaptiveStream: false,
-			dynacast: true,
-			webAudioMix: createWebAudioMixOption(),
-			publishDefaults: createRoomPublishDefaults(),
-			subscriberVideoCodecExclusions: cachedExclusions && cachedExclusions.length > 0 ? cachedExclusions : undefined,
-		};
+		// E2EE must carry over to the new room: a hot-swap that drops
+		// encryption would publish plaintext into an E2EE channel.
+		// Fail closed: if the key cannot be set up, keep the old room.
+		const e2eeKey = raw.e2ee_key ?? null;
+		const {roomOptions, e2eeKeyProvider, e2eeWorker} = createRoomOptions(
+			e2eeKey,
+			cachedExclusions && cachedExclusions.length > 0 ? cachedExclusions : undefined,
+		);
+		if (e2eeKey && !e2eeKeyProvider) {
+			logger.error('Region hot-swap: E2EE setup failed; keeping old room instead of swapping unencrypted');
+			e2eeWorker?.terminate();
+			return;
+		}
 		if (!this.isLatestConnectionAttempt(attemptId) || this.connectionState.room !== existingRoom) {
 			logger.warn('Region hot-swap: aborted before room creation because attempt is stale', {attemptId});
+			e2eeWorker?.terminate();
 			return;
 		}
 		const newRoom = new LiveKitRoom(roomOptions);
+		ownE2EEWorker(newRoom, e2eeWorker);
+		if (e2eeKey && e2eeKeyProvider) {
+			try {
+				await e2eeKeyProvider.setKey(e2eeKey);
+				await newRoom.setE2EEEnabled(true);
+			} catch (error) {
+				logger.error('Region hot-swap: E2EE key initialization failed; keeping old room', error);
+				releaseE2EEWorker(newRoom);
+				return;
+			}
+			if (
+				!this.isLatestConnectionAttempt(attemptId) ||
+				this.connectionState.room !== existingRoom ||
+				this.hotSwapState.inProgress
+			) {
+				logger.warn('Region hot-swap: aborted during E2EE setup because attempt is stale');
+				releaseE2EEWorker(newRoom);
+				return;
+			}
+		}
 		this.update(() => {
 			this.transitionConnection({type: 'hotSwap.start', pendingRoom: newRoom, previousRoom: existingRoom});
 		});
@@ -723,11 +751,21 @@ class VoiceEngineV2AppConnectionHostAdapter extends Store {
 					} catch (error) {
 						logger.warn('Region hot-swap: cancelled cleanup disconnect failed', {error});
 					}
+					releaseE2EEWorker(newRoom);
 					return;
 				}
 				logger.debug('Region hot-swap: new room connected, republishing tracks');
 				try {
-					await this.republishLocalTracks(existingRoom, newRoom);
+					await this.republishLocalTracks(
+						existingRoom,
+						newRoom,
+						() =>
+							this.hotSwapState.inProgress &&
+							this.hotSwapState.pendingRoom === newRoom &&
+							this.hotSwapState.previousRoom === existingRoom &&
+							this.connectionState.room === existingRoom &&
+							this.isLatestConnectionAttempt(attemptId),
+					);
 				} catch (error) {
 					logger.warn('Region hot-swap: failed to republish tracks, aborting', {error});
 					if (
@@ -752,6 +790,7 @@ class VoiceEngineV2AppConnectionHostAdapter extends Store {
 					} catch (error) {
 						logger.warn('Region hot-swap: cancelled-during-republish disconnect failed', {error});
 					}
+					releaseE2EEWorker(newRoom);
 					return;
 				}
 				logger.debug('Region hot-swap: swapping room pointer');
@@ -768,6 +807,10 @@ class VoiceEngineV2AppConnectionHostAdapter extends Store {
 					});
 				});
 				this.clearHotSwapTimeout();
+				// Studio PCM bridge moves to the new room's participant
+				// (restart with fresh tracks; old bridge unpublishes from
+				// the previous participant before it disconnects below).
+				notifyStudioRoomConnected(newRoom.localParticipant);
 				onHotSwapComplete?.(newRoom, attemptId, guildId, channelId);
 				await this.drainHotSwapQueue();
 				try {
@@ -783,6 +826,7 @@ class VoiceEngineV2AppConnectionHostAdapter extends Store {
 			})
 			.catch((error) => {
 				logger.error('Region hot-swap: failed to connect to new endpoint', {error, endpoint});
+				releaseE2EEWorker(newRoom);
 				onRoomClosed?.(newRoom, attemptId);
 				try {
 					newRoom.removeAllListeners();
@@ -807,7 +851,7 @@ class VoiceEngineV2AppConnectionHostAdapter extends Store {
 			});
 	}
 
-	private async republishLocalTracks(oldRoom: Room, newRoom: Room): Promise<void> {
+	private async republishLocalTracks(oldRoom: Room, newRoom: Room, isCurrent: () => boolean): Promise<void> {
 		const oldParticipant = oldRoom.localParticipant;
 		const newParticipant = newRoom.localParticipant;
 		if (!oldParticipant || !newParticipant) {
@@ -819,12 +863,23 @@ class VoiceEngineV2AppConnectionHostAdapter extends Store {
 			Array.from(oldParticipant.trackPublications.values()),
 		).filter(
 			(publication) =>
-				!isMeshConversion ||
-				(publication.source !== Track.Source.ScreenShare && publication.source !== Track.Source.ScreenShareAudio),
+				// Studio bridge tracks restart on the new participant;
+				// republishing the same track objects would be killed
+				// when the old bridge stops.
+				!isStudioBridgeTrack(publication.track?.mediaStreamTrack) &&
+				(!isMeshConversion ||
+					(publication.source !== Track.Source.ScreenShare &&
+						publication.source !== Track.Source.ScreenShareAudio)),
 		);
 		const errors: Array<{source: string; error: unknown}> = [];
 		let codecPolicyFailure: Error | null = null;
 		for (const publication of publications) {
+			// Old-room race guard: the user may leave / move / abort
+			// while republishing; never publish into a superseded room
+			// or resurrect tracks from a room that is no longer current.
+			if (!isCurrent()) {
+				throw new Error('Region hot-swap superseded during track republishing');
+			}
 			const track = publication.track as LocalTrack | undefined;
 			if (!isReadyToRepublishTrack(track)) {
 				logger.debug('Region hot-swap: skipping ended or missing track', {
@@ -893,6 +948,7 @@ class VoiceEngineV2AppConnectionHostAdapter extends Store {
 			} catch (error) {
 				logger.warn('Failed to disconnect pending hot-swap room', {error});
 			}
+			releaseE2EEWorker(pendingRoom);
 		}
 		this.update(() => {
 			this.transitionConnection({type: 'hotSwap.abort'});
