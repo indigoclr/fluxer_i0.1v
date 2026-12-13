@@ -10,6 +10,7 @@
 	"main": "dist/main/index.js",
 	"scripts": {
 		"build": "node scripts/build.mjs",
+		"build:studio-engine": "node scripts/build-studio-engine.mjs",
 		"generate:windows-badges": "electron scripts/generate-windows-badges.mjs",
 		"package:dir": "node scripts/build.mjs && electron-builder --config electron-builder.config.cjs --dir",
 		"test": "vitest run",
