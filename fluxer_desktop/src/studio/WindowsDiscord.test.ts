@@ -134,3 +134,33 @@ describe('VST3 chain of 10+ plugins', () => {
 		controller.dispose();
 	});
 });
+
+import {CircuitBreaker, HeartbeatWatchdog, reconnectDelayMs} from './Stability';
+
+describe('stability helpers', () => {
+	it('backs off reconnect attempts with a cap', () => {
+		expect(reconnectDelayMs(0, {jitter: 0})).toBe(1000);
+		expect(reconnectDelayMs(3, {jitter: 0})).toBe(8000);
+		expect(reconnectDelayMs(20, {jitter: 0})).toBe(60000);
+	});
+
+	it('opens the circuit after repeated failures and cools down', () => {
+		const breaker = new CircuitBreaker({threshold: 3, cooldownMs: 30000});
+		breaker.recordFailure(0);
+		breaker.recordFailure(1);
+		expect(breaker.canAttempt(2)).toBe(true);
+		breaker.recordFailure(2);
+		expect(breaker.isOpen).toBe(true);
+		expect(breaker.canAttempt(1000)).toBe(false);
+		expect(breaker.canAttempt(40000)).toBe(true);
+		breaker.recordSuccess();
+		expect(breaker.isOpen).toBe(false);
+	});
+
+	it('watchdog detects a dead helper', () => {
+		const watchdog = new HeartbeatWatchdog(3000, 0);
+		watchdog.beat(1000);
+		expect(watchdog.isAlive(3999)).toBe(true);
+		expect(watchdog.isAlive(4001)).toBe(false);
+	});
+});

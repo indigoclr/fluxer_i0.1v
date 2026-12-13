@@ -40,6 +40,38 @@ fs.rmSync(stage, {recursive: true, force: true});
 fs.mkdirSync(stage, {recursive: true});
 fs.cpSync(input, stage, {recursive: true});
 
+// Lightweighting: drop source maps and Electron locales other than
+// English/Japanese from the staged copy (never from the input). The
+// app itself is untouched; this only removes files it does not load
+// for our supported UI languages. Report what was saved.
+let strippedBytes = 0;
+let strippedFiles = 0;
+function stripWalk(dir) {
+	for (const entry of fs.readdirSync(dir, {withFileTypes: true})) {
+		const full = path.join(dir, entry.name);
+		if (entry.isDirectory()) {
+			stripWalk(full);
+		} else if (entry.name.endsWith('.map')) {
+			strippedBytes += fs.statSync(full).size;
+			strippedFiles++;
+			fs.rmSync(full);
+		}
+	}
+}
+stripWalk(stage);
+const localesDir = path.join(stage, 'locales');
+if (fs.existsSync(localesDir)) {
+	for (const file of fs.readdirSync(localesDir)) {
+		if (!/^(en-US|ja)\.pak$/.test(file)) {
+			const full = path.join(localesDir, file);
+			strippedBytes += fs.statSync(full).size;
+			strippedFiles++;
+			fs.rmSync(full);
+		}
+	}
+}
+console.log(`Stripped ${strippedFiles} files (${(strippedBytes / 1024 / 1024).toFixed(1)} MiB) for lightweight portable build`);
+
 // Portable marker + data directory + docs, next to the executable.
 fs.writeFileSync(path.join(stage, '.portable'), '');
 fs.mkdirSync(path.join(stage, 'data'), {recursive: true});

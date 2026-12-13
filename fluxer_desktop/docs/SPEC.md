@@ -156,6 +156,18 @@ instead of blocking, so work in progress is never lost.
 - Builds are unsigned for now (no certificate); SmartScreen guidance
   is in `PORTABLE.md`. Verify SHA-256 before running.
 
+## 6.2 Lightweight and stability (2026-12-13)
+
+- Removed features (Phase 7) cut ~12.4 MB of source/assets including
+  the ~24 MB noise-suppression models in the real tree.
+- Portable packaging strips source maps and Electron locales other
+  than en-US/ja, and reports the bytes saved.
+- Optional paths fail independently: VST3 per-plugin bypass, Discord
+  reconnect backoff + circuit breaker, helper heartbeat watchdog
+  (`src/studio/Stability.ts`). A failure never takes the call down.
+- Profile saves are atomic with backup; portable preflight refuses
+  silent fallback. Windows-only CI keeps the build surface small.
+
 ## 7. Change log
 
 - 2026-12-13: portable-release CI made Windows-first (x64/arm64) with explicit Rust setup; mac/Linux entries parked with their prerequisites documented in the workflow header.
