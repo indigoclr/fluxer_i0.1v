@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import type {BuildChannel} from '@electron/common/BuildChannel';
 import {
 	getConfiguredChromiumSwitches,
 	getDesktopTroubleshootingSettings,
@@ -28,7 +27,7 @@ import log from 'electron-log';
 
 let preReadyChromiumConfigured = false;
 
-export function applyPreReadyChromiumConfiguration(channel: BuildChannel, argv: ReadonlyArray<string>): void {
+export function applyPreReadyChromiumConfiguration(argv: ReadonlyArray<string>): void {
 	if (preReadyChromiumConfigured) return;
 	preReadyChromiumConfigured = true;
 	if (app.isReady()) {
@@ -64,6 +63,6 @@ export function applyPreReadyChromiumConfiguration(channel: BuildChannel, argv: 
 	}
 	appendConfiguredChromiumSwitches(getConfiguredChromiumSwitches());
 	if (!isSafeModeLaunch(argv)) {
-		appendLinuxChromiumFlagsConfig(channel);
+		appendLinuxChromiumFlagsConfig();
 	}
 }
