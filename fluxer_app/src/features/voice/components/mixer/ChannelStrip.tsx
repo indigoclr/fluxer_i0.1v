@@ -2063,7 +2063,7 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 					}, immediate);
 				const sourceLevel = levels?.sources?.find((entry) => entry.sourceId === strip.sourceId);
 				const stripLevelDb = sourceLevel != null ? Math.max(sourceLevel.leftDb, sourceLevel.rightDb) : isVoice ? (levels?.voiceDb ?? null) : liveMax;
-				const sourceState = props.engineRunning === false ? 'エンジン停止中（UI表示でモニター起動）' : sourceLevel == null ? '入力状態: エンジン未報告' : sourceLevel.state === 'signal' ? '入力: 信号あり' : sourceLevel.state === 'unrouted' ? '入力: 未ルーティング（送信先なし）' : sourceLevel.state === 'no-input' ? '入力: 未選択' : '入力: 無音（ASIO排他/未再生の可能性）';
+				const sourceState = props.engineRunning === false ? 'エンジン停止中（UI表示でモニター起動）' : sourceLevel == null ? '入力状態: エンジン未報告' : sourceLevel.state === 'signal' ? '入力: 信号あり' : sourceLevel.state === 'unrouted' ? '入力: 未ルーティング（送信先なし）' : sourceLevel.state === 'no-input' ? '入力: 未選択' : sourceLevel.state === 'muted' ? '入力: ミュート中（メーターは入力タップ）' : '入力: 無音（ASIO排他/未再生の可能性）';
 
 				// I/O input selector: voice = mic capture device, DAW =
 				// ①②③ three-group select. Other strips keep plain text.
