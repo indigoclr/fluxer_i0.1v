@@ -4,7 +4,6 @@ import {isRecord} from '@fluxer/record_utils/src/RecordGuards';
 import {BUILD_CHANNEL} from '@electron/common/BuildChannel';
 import {
 	DESKTOP_PREBOOT_THEME_CHANNEL,
-	LOCAL_DEVELOPMENT_INSTANCE_URL,
 	RELEASE_RENDERER_MEMORY_CHANNEL,
 	WINDOW_SHOWN_CHANGE_CHANNEL,
 } from '@electron/common/Constants';
@@ -51,7 +50,6 @@ import type {
 	NotificationOptions,
 	NotificationResult,
 	SetDesktopTroubleshootingDisableHardwareAccelerationOptions,
-	SetDesktopTroubleshootingDisableModuleUpdatesOptions,
 	SpellcheckBundledDictionary,
 	SpellcheckResolvedEngineInfo,
 	SpellcheckState,
@@ -62,8 +60,6 @@ import type {
 	ThemeLinkedFileChange,
 	TrayActionPayload,
 	TrayRuntimeStatePayload,
-	UpdaterContext,
-	UpdaterEvent,
 	VirtmicAvailability,
 	VirtmicNode,
 } from '@electron/common/Types';
@@ -425,7 +421,7 @@ applyStartupAccessibilitySettings();
 const api: ElectronAPI = {
 	platform: process.platform,
 	buildChannel: BUILD_CHANNEL,
-	localDevelopmentInstanceUrl: LOCAL_DEVELOPMENT_INSTANCE_URL,
+	localDevelopmentInstanceUrl: null,
 	capabilities: readDesktopCapabilityManifest(),
 	offlineBuild: IS_OFFLINE_BUILD,
 	...createDesktopStoragePreloadAPI(ipcRenderer),
@@ -505,16 +501,6 @@ const api: ElectronAPI = {
 		options: SetDesktopTroubleshootingDisableHardwareAccelerationOptions,
 	): Promise<DesktopTroubleshootingSettings> =>
 		ipcRenderer.invoke('desktop-troubleshooting-set-disable-hardware-acceleration', options),
-	setDesktopDisableModuleUpdates: (
-		options: SetDesktopTroubleshootingDisableModuleUpdatesOptions,
-	): Promise<DesktopTroubleshootingSettings> =>
-		ipcRenderer.invoke('desktop-troubleshooting-set-disable-module-updates', options),
-	onUpdaterEvent: (callback: (event: UpdaterEvent) => void): (() => void) => {
-		const handler = (_event: Electron.IpcRendererEvent, data: UpdaterEvent) => callback(data);
-		ipcRenderer.on('updater-event', handler);
-		return () => ipcRenderer.removeListener('updater-event', handler);
-	},
-	updaterCheck: (context: UpdaterContext): Promise<void> => ipcRenderer.invoke('updater-check', context),
 	windowMinimize: (): void => {
 		ipcRenderer.send('window-minimize');
 	},
