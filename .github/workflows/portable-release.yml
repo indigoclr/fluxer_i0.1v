@@ -53,14 +53,6 @@ jobs:
             platform: win
             arch: arm64
             unpacked: dist-electron/win-arm64-unpacked
-          - os: ubuntu-latest
-            platform: linux
-            arch: x64
-            unpacked: dist-electron/linux-unpacked
-          - os: ubuntu-24.04-arm
-            platform: linux
-            arch: arm64
-            unpacked: dist-electron/linux-arm64-unpacked
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
     steps:
