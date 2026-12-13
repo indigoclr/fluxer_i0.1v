@@ -49,11 +49,17 @@ class StudioPcmProcessor extends AudioWorkletProcessor {
 		this.available = 0;
 		this.port.onmessage = (event) => {
 			const samples = event.data;
-			for (let i = 0; i < samples.length; i++) {
+			// Whole frames only: a partial frame would swap L/R forever.
+			const usable = samples.length - (samples.length % this.channels);
+			for (let i = 0; i < usable; i++) {
+				if (this.available >= this.capacity) {
+					// Drop the oldest whole frame, never a single sample.
+					this.read = (this.read + this.channels) % this.capacity;
+					this.available -= this.channels;
+				}
 				this.ring[this.write] = samples[i];
 				this.write = (this.write + 1) % this.capacity;
-				if (this.available < this.capacity) this.available++;
-				else this.read = (this.read + 1) % this.capacity; // drop oldest
+				this.available++;
 			}
 		};
 	}
@@ -61,14 +67,14 @@ class StudioPcmProcessor extends AudioWorkletProcessor {
 		const output = outputs[0];
 		const frames = output[0].length;
 		for (let frame = 0; frame < frames; frame++) {
-			for (let ch = 0; ch < output.length; ch++) {
-				if (this.available >= this.channels) {
-					output[ch][frame] = this.ring[this.read];
-					this.read = (this.read + 1) % this.capacity;
-					this.available--;
-				} else {
-					output[ch][frame] = 0;
+			if (this.available >= this.channels) {
+				for (let ch = 0; ch < output.length; ch++) {
+					output[ch][frame] = ch < this.channels ? this.ring[(this.read + ch) % this.capacity] : 0;
 				}
+				this.read = (this.read + this.channels) % this.capacity;
+				this.available -= this.channels;
+			} else {
+				for (let ch = 0; ch < output.length; ch++) output[ch][frame] = 0;
 			}
 		}
 		return true;
@@ -101,17 +107,30 @@ export interface StudioBridgeHandle {
 	stop(): Promise<void>;
 }
 
+const workletReadyByContext = new WeakMap<AudioContext, Promise<void>>();
+
+/**
+ * Register the worklet processor exactly once per AudioContext.
+ * Registering the same processor name twice on one context throws
+ * NotSupportedError (Web Audio spec), which previously made every
+ * multi-bus (voice+Mix) bridge start fail.
+ */
+function ensureWorklet(context: AudioContext): Promise<void> {
+	let ready = workletReadyByContext.get(context);
+	if (ready == null) {
+		const blob = new Blob([WORKLET_SOURCE], {type: 'application/javascript'});
+		const url = URL.createObjectURL(blob);
+		ready = context.audioWorklet.addModule(url).finally(() => URL.revokeObjectURL(url));
+		workletReadyByContext.set(context, ready);
+	}
+	return ready;
+}
+
 async function createBusTrack(
 	context: AudioContext,
 	channels: number,
 ): Promise<{track: MediaStreamTrack; node: AudioWorkletNode}> {
-	const blob = new Blob([WORKLET_SOURCE], {type: 'application/javascript'});
-	const url = URL.createObjectURL(blob);
-	try {
-		await context.audioWorklet.addModule(url);
-	} finally {
-		URL.revokeObjectURL(url);
-	}
+	await ensureWorklet(context);
 	const node = new AudioWorkletNode(context, 'fluxer-studio-pcm', {
 		numberOfInputs: 0,
 		numberOfOutputs: 1,
@@ -135,57 +154,84 @@ export async function startStudioPcmBridge(
 	const separate = settings.publishSeparateTracks !== false;
 	const assignments = (settings.trackAssignments ?? []).filter((a) => a.enabled).slice(0, MAX_STUDIO_TRACKS);
 	const extraTracks = new Map<number, {track: MediaStreamTrack; node: AudioWorkletNode}>();
-	for (const assignment of assignments) {
-		if (assignment.bus <= 1) continue;
-		extraTracks.set(assignment.bus, await createBusTrack(context, assignment.channels));
-	}
-	const voice = separate ? await createBusTrack(context, 1) : null;
-	const mix = await createBusTrack(context, 2);
-	const unsubscribe = globalPcm.subscribe((frame) => {
-		const extra = extraTracks.get(frame.bus);
-		if (extra != null) extra.node.port.postMessage(frame.samples);
-		else if (frame.bus === 0) voice?.node.port.postMessage(frame.samples);
-		else mix.node.port.postMessage(frame.samples);
-	});
-	const publications = [];
-	if (voice != null) {
+	let voice: {track: MediaStreamTrack; node: AudioWorkletNode} | null = null;
+	let mix: {track: MediaStreamTrack; node: AudioWorkletNode} | null = null;
+	let unsubscribe: (() => void) | null = null;
+	const publications: Array<{track?: MediaStreamTrack | null}> = [];
+	const cleanup = async (): Promise<void> => {
+		unsubscribe?.();
+		for (const publication of publications) {
+			if (publication.track != null) await participant.unpublishTrack(publication.track).catch(() => undefined);
+		}
+		voice?.track.stop();
+		mix?.track.stop();
+		for (const extra of extraTracks.values()) extra.track.stop();
+		await context.close().catch(() => undefined);
+	};
+	try {
+		if (context.state === 'suspended') await context.resume().catch(() => undefined);
+		for (const assignment of assignments) {
+			if (assignment.bus <= 1 || extraTracks.has(assignment.bus)) continue;
+			extraTracks.set(assignment.bus, await createBusTrack(context, assignment.channels));
+		}
+		voice = separate ? await createBusTrack(context, 1) : null;
+		mix = await createBusTrack(context, 2);
+		const mixNode = mix.node;
+		const voiceNode = voice?.node ?? null;
+		unsubscribe = globalPcm.subscribe((frame) => {
+			// Only known buses at the engine rate; anything else is dropped,
+			// never folded into Mix (that would contaminate the stereo bus).
+			if (frame.sampleRate !== 48000 || frame.samples.length === 0) return;
+			const extra = extraTracks.get(frame.bus);
+			if (extra != null) {
+				if (frame.channels === (assignments.find((a) => a.bus === frame.bus)?.channels ?? frame.channels)) {
+					extra.node.port.postMessage(frame.samples);
+				}
+			} else if (frame.bus === 0) {
+				if (frame.channels === 1) voiceNode?.port.postMessage(frame.samples);
+			} else if (frame.bus === 1) {
+				if (frame.channels === 2) mixNode.port.postMessage(frame.samples);
+			}
+		});
+		if (voice != null) {
+			publications.push(
+				await participant.publishTrack(voice.track, {
+					name: assignments.find((a) => a.bus === 0)?.name ?? 'Voice',
+					dtx: false,
+					forceStereo: false,
+					audioPreset: {maxBitrate: 128000, priority: 'high'},
+				}),
+			);
+		}
 		publications.push(
-			await participant.publishTrack(voice.track, {
-				name: assignments.find((a) => a.bus === 0)?.name ?? 'Voice',
-				dtx: false,
-				forceStereo: false,
-				audioPreset: {maxBitrate: 128000, priority: 'high'},
-			}),
-		);
-	}
-	publications.push(
-		await participant.publishTrack(mix.track, {
-			...buildStudioMixPublishOptions(settings),
-			name: assignments.find((a) => a.bus === 1)?.name ?? 'Mix',
-		}),
-	);
-	for (const assignment of assignments) {
-		const extra = extraTracks.get(assignment.bus);
-		if (extra == null) continue;
-		publications.push(
-			await participant.publishTrack(extra.track, {
+			await participant.publishTrack(mix.track, {
 				...buildStudioMixPublishOptions(settings),
-				name: assignment.name,
-				forceStereo: assignment.channels === 2,
+				name: assignments.find((a) => a.bus === 1)?.name ?? 'Mix',
 			}),
 		);
+		for (const assignment of assignments) {
+			const extra = extraTracks.get(assignment.bus);
+			if (extra == null) continue;
+			publications.push(
+				await participant.publishTrack(extra.track, {
+					...buildStudioMixPublishOptions(settings),
+					name: assignment.name,
+					forceStereo: assignment.channels === 2,
+				}),
+			);
+		}
+	} catch (error) {
+		// Partial start must not leak nodes, subscription, publications
+		// or the context: the caller never receives a handle to stop.
+		await cleanup();
+		throw error;
 	}
+	let stopped = false;
 	return {
 		async stop(): Promise<void> {
-			unsubscribe();
-			for (const publication of publications) {
-				const track = publication.track;
-				if (track != null) await participant.unpublishTrack(track).catch(() => undefined);
-			}
-			voice?.track.stop();
-			mix.track.stop();
-			for (const extra of extraTracks.values()) extra.track.stop();
-			await context.close().catch(() => undefined);
+			if (stopped) return;
+			stopped = true;
+			await cleanup();
 		},
 	};
 }
