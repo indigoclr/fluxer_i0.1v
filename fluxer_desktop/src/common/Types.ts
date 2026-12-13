@@ -32,7 +32,6 @@ import type {
 	NativeAudioStartResult,
 	NativeScreenCaptureLifecycleMessage,
 	SetDesktopTroubleshootingDisableHardwareAccelerationOptions,
-	SetDesktopTroubleshootingDisableModuleUpdatesOptions,
 	SpellcheckBundledDictionary,
 	SpellcheckEngine,
 	SpellcheckResolvedEngineInfo,
@@ -64,7 +63,7 @@ import type {DesktopCapabilityManifest} from '@fluxer/desktop_ipc/src/Capability
 import type {DesktopFavoritesCopiesAPI} from '@fluxer/desktop_ipc/src/FavoritesCopiesContract';
 import type {NativeGatewayTransportAPI} from '@fluxer/desktop_ipc/src/GatewayTransportContract';
 import type {DesktopKnownInstanceStorageAPI} from '@fluxer/desktop_ipc/src/KnownInstanceContract';
-import type {DesktopModuleAPI, DesktopUpdateAPI} from '@fluxer/desktop_ipc/src/ModuleContract';
+import type {DesktopModuleAPI} from '@fluxer/desktop_ipc/src/ModuleContract';
 import type {OtherPlatformTemplateAPI} from '@fluxer/desktop_ipc/src/OtherPlatformTemplateContract';
 import type {DesktopStorageAPI} from '@fluxer/desktop_ipc/src/StorageContract';
 import type {VoiceEngineV2BridgeHardwareEncoderApi} from '@fluxer/voice_engine_v2/bridge';
@@ -91,7 +90,6 @@ export interface DesktopInfo {
 	portable: boolean;
 	flatpak: boolean;
 	flatpakAppId: string | null;
-	shellUpdates: 'app' | 'download' | 'package-manager';
 	chromiumRuntime: ChromiumRuntimeInfo;
 }
 
@@ -116,36 +114,6 @@ export interface DesktopWindowBehaviorSettings {
 	middleClickAutoscroll: boolean;
 	activeMiddleClickAutoscroll: boolean;
 }
-
-export type UpdaterContext = 'user' | 'background' | 'focus';
-
-export type UpdaterEvent =
-	| {
-			type: 'checking';
-			context: UpdaterContext;
-	  }
-	| {
-			type: 'available';
-			context: UpdaterContext;
-			version: string | null;
-			downloadUrl?: string;
-			sha256?: string | null;
-	  }
-	| {
-			type: 'not-available';
-			context: UpdaterContext;
-	  }
-	| {
-			type: 'error';
-			context: UpdaterContext;
-			message: string;
-	  }
-	| {
-			type: 'unsupported';
-			context: UpdaterContext;
-			reason: 'platform' | 'unpackaged';
-			downloadUrl?: string;
-	  };
 
 export interface DownloadFileResult {
 	success: boolean;
@@ -256,9 +224,6 @@ export type TrayActionPayload =
 			action: 'disconnect-voice';
 	  }
 	| {
-			action: 'check-for-updates';
-	  }
-	| {
 			action: 'switch-account';
 			accountKey: string;
 	  }
@@ -302,11 +267,6 @@ export interface ElectronAPI {
 	setDesktopDisableHardwareAcceleration: (
 		options: SetDesktopTroubleshootingDisableHardwareAccelerationOptions,
 	) => Promise<DesktopTroubleshootingSettings>;
-	setDesktopDisableModuleUpdates: (
-		options: SetDesktopTroubleshootingDisableModuleUpdatesOptions,
-	) => Promise<DesktopTroubleshootingSettings>;
-	onUpdaterEvent: (callback: (event: UpdaterEvent) => void) => () => void;
-	updaterCheck: (context: UpdaterContext) => Promise<void>;
 	windowMinimize: () => void;
 	windowMaximize: () => void;
 	windowClose: () => void;
@@ -435,7 +395,6 @@ export interface ElectronAPI {
 	getAppMetrics?: () => Promise<AppMetricsSnapshot>;
 	capabilities: DesktopCapabilityManifest;
 	desktopModules: DesktopModuleAPI;
-	desktopUpdate: DesktopUpdateAPI;
 	reportLastRoute: (routePath: string) => void;
 	setApiAttachmentAuthorization: (apiEndpoint: string, token: string | null) => Promise<boolean>;
 	reportInstanceProductName: (instanceKey: string, productName: string) => void;
