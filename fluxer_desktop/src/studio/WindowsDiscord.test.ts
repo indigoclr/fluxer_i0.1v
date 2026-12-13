@@ -73,3 +73,64 @@ describe('Discord setup', () => {
 		expect(ok.ready).toBe(true);
 	});
 });
+
+import {addVst3Slot, duplicateVst3Slot, MAX_VST3_CHAIN_SLOTS, moveVst3Slot, Vst3ChainController} from './Vst3Host';
+import type {Vst3HelperEvent, Vst3HelperRequest} from './Vst3Host';
+import type {Vst3PluginSlot} from './Types';
+
+describe('VST3 chain of 10+ plugins', () => {
+	const slot = (n: number): Vst3PluginSlot => ({
+		id: `slot-${n}`,
+		classId: null,
+		name: `Plugin ${n}`,
+		path: `C:/Program Files/Common Files/VST3/Plugin${n}.vst3`,
+		enabled: true,
+		bypassed: false,
+		stateBase64: null,
+	});
+
+	it('holds at least 10 slots and caps at 16', () => {
+		let slots: ReadonlyArray<Vst3PluginSlot> = [];
+		for (let i = 0; i < 12; i++) slots = addVst3Slot(slots, slot(i));
+		expect(slots).toHaveLength(12);
+		expect(MAX_VST3_CHAIN_SLOTS).toBeGreaterThanOrEqual(10);
+		for (let i = 12; i < MAX_VST3_CHAIN_SLOTS; i++) slots = addVst3Slot(slots, slot(i));
+		expect(() => addVst3Slot(slots, slot(99))).toThrow();
+	});
+
+	it('reorders and duplicates slots', () => {
+		const slots = [slot(0), slot(1), slot(2)];
+		expect(moveVst3Slot(slots, 'slot-2', -1).map((s) => s.id)).toEqual(['slot-0', 'slot-2', 'slot-1']);
+		expect(duplicateVst3Slot(slots, 'slot-1', 'slot-1-copy')).toHaveLength(4);
+	});
+
+	it('keeps a 12-plugin chain active when one plugin fails', () => {
+		const sent: Array<Vst3HelperRequest> = [];
+		let listener: ((event: Vst3HelperEvent) => void) | null = null;
+		const controller = new Vst3ChainController(
+			{
+				send: (request) => sent.push(request),
+				onEvent: (l) => {
+					listener = l;
+				},
+				dispose: () => {},
+			},
+			{timeoutMs: 1000},
+		);
+		const slots = Array.from({length: 12}, (_, i) => slot(i));
+		controller.loadChain(slots);
+		expect(sent.filter((r) => r.type === 'load')).toHaveLength(12);
+		for (const s of slots) {
+			listener?.(
+				s.id === 'slot-5'
+					? {type: 'load-failed', slotId: s.id, reason: 'broken'}
+					: {type: 'loaded', slotId: s.id, classId: 'x', latencySamples: 64},
+			);
+		}
+		const state = controller.getState();
+		expect(state.status).toBe('active');
+		expect(state.failedSlotIds).toEqual(['slot-5']);
+		expect(state.totalLatencySamples).toBe(11 * 64);
+		controller.dispose();
+	});
+});

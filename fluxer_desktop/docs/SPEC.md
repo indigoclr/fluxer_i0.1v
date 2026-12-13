@@ -89,8 +89,10 @@ so it survives upstream renderer/main restructuring:
   placements, live-share quality presets (48 kHz stereo).
 - `Vst3Host.ts` — `.vst3` scanning, `moduleinfo.json` class IDs, slot
   re-resolution by classId → path → name, helper-process protocol
-  (JSON control + shared-memory audio), dry-bypass on load
-  failure/crash/timeout (5 s). Plugins are never bundled or copied.
+  (JSON control + shared-memory audio), dry-bypass on helper
+  crash/timeout (5 s); a single plugin failing to load is bypassed
+  individually so long chains keep working. Chains hold up to 16
+  slots (requirement: 10+) with add/remove/reorder/duplicate. Plugins are never bundled or copied.
 - `DawShare.ts` — per-OS input matrix with `hearsExclusiveDaw` flags.
   Defaults: Windows ASIO loopback, macOS ScreenCaptureKit, Linux
   PipeWire monitor. Mono channel pairs are rejected.

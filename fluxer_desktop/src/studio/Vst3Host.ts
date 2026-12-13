@@ -127,6 +127,47 @@ export interface Vst3HelperTransport {
 	dispose(): void;
 }
 
+/** Maximum VST3 slots in one chain. Requirement: at least 10; we allow 16. */
+export const MAX_VST3_CHAIN_SLOTS = 16;
+
+export function addVst3Slot(
+	slots: ReadonlyArray<Vst3PluginSlot>,
+	slot: Vst3PluginSlot,
+): ReadonlyArray<Vst3PluginSlot> {
+	if (slots.length >= MAX_VST3_CHAIN_SLOTS) {
+		throw new Error(`VST3チェーンは最大${MAX_VST3_CHAIN_SLOTS}段までです。`);
+	}
+	return [...slots, slot];
+}
+
+export function removeVst3Slot(slots: ReadonlyArray<Vst3PluginSlot>, slotId: string): ReadonlyArray<Vst3PluginSlot> {
+	return slots.filter((slot) => slot.id !== slotId);
+}
+
+export function moveVst3Slot(
+	slots: ReadonlyArray<Vst3PluginSlot>,
+	slotId: string,
+	direction: -1 | 1,
+): ReadonlyArray<Vst3PluginSlot> {
+	const index = slots.findIndex((slot) => slot.id === slotId);
+	const target = index + direction;
+	if (index < 0 || target < 0 || target >= slots.length) return slots;
+	const next = [...slots];
+	const [moved] = next.splice(index, 1);
+	next.splice(target, 0, moved as Vst3PluginSlot);
+	return next;
+}
+
+export function duplicateVst3Slot(
+	slots: ReadonlyArray<Vst3PluginSlot>,
+	slotId: string,
+	newSlotId: string,
+): ReadonlyArray<Vst3PluginSlot> {
+	const source = slots.find((slot) => slot.id === slotId);
+	if (source == null) return slots;
+	return addVst3Slot(slots, {...source, id: newSlotId});
+}
+
 export type Vst3ChainStatus = 'idle' | 'loading' | 'active' | 'dry-bypass';
 
 export interface Vst3ChainState {
@@ -149,6 +190,7 @@ export class Vst3ChainController {
 	private timer: ReturnType<typeof setTimeout> | null = null;
 	private pending = new Set<string>();
 	private latencyBySlot = new Map<string, number>();
+	private failed = new Set<string>();
 
 	public constructor(transport: Vst3HelperTransport, options: {readonly timeoutMs?: number} = {}) {
 		this.transport = transport;
@@ -168,6 +210,7 @@ export class Vst3ChainController {
 		const active = slots.filter((slot) => slot.enabled && !slot.bypassed);
 		this.pending = new Set(active.map((slot) => slot.id));
 		this.latencyBySlot.clear();
+		this.failed.clear();
 		if (active.length === 0) {
 			this.setState({status: 'idle', failedSlotIds: [], totalLatencySamples: 0, reason: null});
 			return;
@@ -208,7 +251,7 @@ export class Vst3ChainController {
 					if (this.timer != null) clearTimeout(this.timer);
 					this.setState({
 						status: 'active',
-						failedSlotIds: [],
+						failedSlotIds: [...this.failed],
 						totalLatencySamples: [...this.latencyBySlot.values()].reduce((sum, value) => sum + value, 0),
 						reason: null,
 					});
@@ -216,14 +259,23 @@ export class Vst3ChainController {
 				return;
 			}
 			case 'load-failed': {
+				// Partial bypass: only the failed slot is skipped so a long
+				// chain (10+ plugins) keeps working with the rest.
 				this.pending.delete(event.slotId);
-				if (this.timer != null) clearTimeout(this.timer);
-				this.setState({
-					status: 'dry-bypass',
-					failedSlotIds: [event.slotId],
-					totalLatencySamples: 0,
-					reason: `Plugin failed to load (${event.reason}); using dry input`,
-				});
+				this.failed.add(event.slotId);
+				this.transport.send({type: 'set-bypass', slotId: event.slotId, bypassed: true});
+				if (this.pending.size === 0) {
+					if (this.timer != null) clearTimeout(this.timer);
+					const anyLoaded = this.latencyBySlot.size > 0;
+					this.setState({
+						status: anyLoaded ? 'active' : 'dry-bypass',
+						failedSlotIds: [...this.failed],
+						totalLatencySamples: [...this.latencyBySlot.values()].reduce((sum, value) => sum + value, 0),
+						reason: anyLoaded
+							? `一部のプラグインが読み込めずバイパスしました (${event.reason})`
+							: `Plugin failed to load (${event.reason}); using dry input`,
+					});
+				}
 				return;
 			}
 			case 'crashed': {
