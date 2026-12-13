@@ -228,7 +228,10 @@ export const AllSettingsRenderer: React.FC<AllSettingsRendererProps> = observer(
 				}
 				setHighlightRanges(allRanges);
 			}, 50);
-			return () => clearTimeout(timer);
+			return () => {
+				clearTimeout(timer);
+				clearHighlights();
+			};
 		}, [searchQuery, expandedTabs]);
 		const handleToggleExpand = useCallback((tabType: UserSettingsTabType) => {
 			setExpandedTabs((prev) => {
