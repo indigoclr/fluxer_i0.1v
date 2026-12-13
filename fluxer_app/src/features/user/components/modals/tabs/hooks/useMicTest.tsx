@@ -29,7 +29,6 @@ export interface MicTestSettings {
 	outputDeviceId: string;
 	inputVolume: number;
 	outputVolume: number;
-	echoCancellation: boolean;
 	autoGainControl: boolean;
 	voiceProcessingMode: VoiceProcessingMode;
 	stereoMicrophone: boolean;
@@ -63,14 +62,12 @@ export const useMicTest = (settings: MicTestSettings) => {
 			JSON.stringify({
 				inputDeviceId: settings.inputDeviceId,
 				outputDeviceId: settings.outputDeviceId,
-				echoCancellation: settings.echoCancellation,
 				autoGainControl: settings.autoGainControl,
 				voiceProcessingMode: settings.voiceProcessingMode,
 				stereoMicrophone: settings.stereoMicrophone,
 			}),
 		[
 			settings.autoGainControl,
-			settings.echoCancellation,
 			settings.inputDeviceId,
 			settings.outputDeviceId,
 			settings.stereoMicrophone,
@@ -166,7 +163,7 @@ export const useMicTest = (settings: MicTestSettings) => {
 			}
 			const profile = resolveVoiceProcessing(settings, settings.stereoMicrophone);
 			const baseAudioConstraints: MediaTrackConstraints & {voiceIsolation?: boolean} = {
-				echoCancellation: profile.echoCancellation,
+				echoCancellation: false,
 				noiseSuppression: false,
 				autoGainControl: profile.autoGainControl,
 				voiceIsolation: false,
