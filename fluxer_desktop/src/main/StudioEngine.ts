@@ -7,6 +7,7 @@ import {createChildLogger} from '@electron/common/Logger';
 import {IDLE_ACTIVITY, type ActivityState} from '@electron/studio/Activity';
 import {isBuiltinSlot, type StudioProfile} from '@electron/studio/Types';
 import {vst3BlacklistKey} from '@electron/studio/Vst3Host';
+import {lowSpecHooks, type QualityTier} from '@electron/studio/QualityTier';
 import {app} from 'electron';
 
 const logger = createChildLogger('StudioEngine');
@@ -57,8 +58,15 @@ export interface StudioEngineSourceLevel {
 	readonly state: 'signal' | 'silent' | 'unrouted' | 'no-input' | 'muted';
 	readonly clip?: boolean;
 }
+export interface StudioEngineBusLevel {
+	readonly busId: string;
+	readonly leftDb: number;
+	readonly rightDb: number;
+	readonly clip?: boolean;
+}
 export interface StudioEngineLevels {
 	readonly sources?: ReadonlyArray<StudioEngineSourceLevel>;
+	readonly buses?: ReadonlyArray<StudioEngineBusLevel>;
 	readonly voiceDb: number;
 	readonly liveLeftDb: number;
 	readonly liveRightDb: number;
@@ -225,6 +233,9 @@ function parseEngineEvent(line: string): StudioEngineEvent | null {
 					sourceId: str(e.sourceId), leftDb: num(e.leftDb), rightDb: num(e.rightDb),
 					state: (['signal','silent','unrouted','no-input','muted'].includes(str(e.state)) ? str(e.state) : 'silent') as StudioEngineSourceLevel['state'], clip: e.clip === true,
 				}))} : {}),
+				...(Array.isArray(raw.buses) ? {buses: raw.buses.filter(isRecord).map((e) => ({
+					busId: str(e.busId), leftDb: num(e.leftDb), rightDb: num(e.rightDb), clip: e.clip === true,
+				}))} : {}),
 				...(Array.isArray(raw.builtinGr)
 					? {
 							builtinGr: raw.builtinGr.filter(isRecord).map((entry) => ({
@@ -304,6 +315,19 @@ export class StudioEngine {
 	private confirmedLoadedSlotIds = new Set<string>();
 	private confirmedSlotSignatures = new Map<string, string>();
 	private lastConfigureJson: string | null = null;
+	/** Auto-degraded tier from main-process pressure sampling. */
+	private tierOverride: QualityTier | null = null;
+
+	/** Apply an auto-degraded tier (meter throttling) and reconfigure. */
+	public setTierOverride(tier: QualityTier | null): void {
+		if (tier === this.tierOverride) return;
+		this.tierOverride = tier;
+		if (this.child != null) this.sendConfigure();
+	}
+
+	public getTierOverride(): QualityTier | null {
+		return this.tierOverride;
+	}
 	private lastActivityJson: string | null = null;
 
 	public constructor(callbacks: StudioEngineCallbacks = {}) {
@@ -477,7 +501,23 @@ export class StudioEngine {
 		if (this.profile != null) {
 			// ownProcessId: engine excludes Fluxer's own process tree
 			// from process-loopback capture (echo prevention).
-			const command = {type: 'configure', profile: {...this.profile, ownProcessId: process.pid}};
+			// Low-spec real application: the engine receives the
+			// tier-capped meter fps and the resolved effective tier
+			// (auto-degradation included), never the raw user value
+			// alone. The stored profile is not mutated.
+			const hooks = lowSpecHooks(this.profile.settings, this.tierOverride ?? undefined);
+			const command = {
+				type: 'configure',
+				profile: {
+					...this.profile,
+					ownProcessId: process.pid,
+					settings: {
+						...this.profile.settings,
+						meterFps: hooks.meterFps,
+						effectiveQualityTier: hooks.effectiveTier,
+					},
+				},
+			};
 			const json = JSON.stringify(command);
 			// Identical configure would restart captures/reload plugins
 			// in the engine for nothing; skip it.
@@ -668,6 +708,7 @@ export class StudioEngine {
 					voiceClip: event.voiceClip,
 					liveClip: event.liveClip,
 					...(event.sources != null ? {sources: event.sources} : {}),
+					...(event.buses != null ? {buses: event.buses} : {}),
 					...(event.builtinGr != null ? {builtinGr: event.builtinGr} : {}),
 				};
 				break;
