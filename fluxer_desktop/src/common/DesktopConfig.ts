@@ -2,8 +2,7 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import {BUILD_CHANNEL} from '@electron/common/BuildChannel';
-import {CANARY_MIGRATED_APP_ORIGIN, CHANNEL_APP_URLS, STABLE_MIGRATED_APP_ORIGIN} from '@electron/common/Constants';
+import {STABLE_APP_URL, STABLE_MIGRATED_APP_ORIGIN} from '@electron/common/Constants';
 import {
 	GLOBAL_SHORTCUT_DESCRIPTION_MAX_LENGTH,
 	type GlobalShortcutAction,
@@ -105,19 +104,21 @@ let configPath: string | null = null;
 function getDefaultDesktopTroubleshootingSettings(): DesktopTroubleshootingSettings {
 	return {
 		disableHardwareAcceleration: false,
-		disableModuleUpdates: false,
+		// Official update mechanism removed; module updates are always off.
+		disableModuleUpdates: true,
 	};
 }
 
 function getDefaultDesktopWindowBehaviorSettings(): DesktopWindowBehaviorSettings {
 	return {
-		showTrayIcon: true,
+		// Portable build: no system tray. Close always quits (2026-12-14).
+		showTrayIcon: false,
 		coloredTrayIcon: false,
 		monochromeTrayIconTone: 'auto',
 		darkTaskbarBadge: false,
 		unreadLauncherBadge: false,
 		minimizeToTray: false,
-		closeToTray: true,
+		closeToTray: false,
 		startMinimized: false,
 		useNativeTitleBar: false,
 		activeUseNativeTitleBar: false,
@@ -280,11 +281,11 @@ function serializeGlobalShortcutsSettings(settings: GlobalShortcutsSettings): Pe
 }
 
 function getLegacyWebAppOrigin(): string {
-	return new URL(CHANNEL_APP_URLS[BUILD_CHANNEL]).origin;
+	return new URL(STABLE_APP_URL).origin;
 }
 
 function getMigratedAppOrigin(): string {
-	return BUILD_CHANNEL === 'canary' ? CANARY_MIGRATED_APP_ORIGIN : STABLE_MIGRATED_APP_ORIGIN;
+	return STABLE_MIGRATED_APP_ORIGIN;
 }
 
 function getOfficialAppOrigins(): Array<string> {
@@ -440,11 +441,13 @@ function normalizeDesktopWindowBehaviorSettings(
 			settings?.middleClickAutoscroll,
 		),
 	};
-	if (!normalized.showTrayIcon) {
-		normalized.minimizeToTray = false;
-		normalized.closeToTray = false;
-		normalized.startMinimized = false;
-	}
+	// Portable build: tray residence is removed. Saved true values from
+	// older builds are ignored/migrated to false so closing the window
+	// always quits and no tray icon is ever created (2026-12-14).
+	normalized.showTrayIcon = false;
+	normalized.minimizeToTray = false;
+	normalized.closeToTray = false;
+	normalized.startMinimized = false;
 	return normalized;
 }
 
@@ -477,7 +480,7 @@ function normalizeDesktopTroubleshootingSettings(
 			defaults.disableHardwareAcceleration,
 			settings?.disableHardwareAcceleration,
 		),
-		disableModuleUpdates: firstBoolean(defaults.disableModuleUpdates, settings?.disableModuleUpdates),
+		disableModuleUpdates: true,
 	};
 }
 
