@@ -47,9 +47,9 @@ export const IDLE_ACTIVITY: ActivityState = {
 export function powerPlanFor(activity: ActivityState): PowerPlan {
 	const sharing = activity.liveSharing || activity.discordSending;
 	return {
-		vst3Active: activity.inCall,
-		voiceFxActive: activity.inCall,
-		dawCaptureActive: sharing,
+		vst3Active: activity.inCall || activity.studioUiVisible,
+		voiceFxActive: activity.inCall || activity.studioUiVisible,
+		dawCaptureActive: sharing || activity.studioUiVisible,
 		sceneCompositingActive: activity.liveSharing,
 		discordAdapterActive: activity.discordSending,
 		meterFps: activity.studioUiVisible ? (activity.inCall || sharing ? 30 : 5) : 0,
