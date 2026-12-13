@@ -14,9 +14,12 @@ import {
 	type WindowsCaptureEndpoint,
 } from '@electron/studio/WindowsAudio';
 import {clearStudioSecret, getStudioSecret, hasStudioSecret, setStudioSecret} from '@electron/main/StudioSecrets';
-import {connectDiscordBot, disconnectDiscordBot} from '@electron/main/DiscordBotAdapter';
+import {connectDiscordBot, disconnectDiscordBot, pushDiscordPcm} from '@electron/main/DiscordBotAdapter';
+import {StudioEngine} from '@electron/main/StudioEngine';
 import {openStudioWindow} from '@electron/main/StudioWindow';
 import {IDLE_ACTIVITY, PowerManager, type ActivityState} from '@electron/studio/Activity';
+import {dbToGain} from '@electron/studio/Mixer';
+import type {StudioProfile} from '@electron/studio/Types';
 import {ipcMain} from 'electron';
 
 const logger = createChildLogger('StudioIpc');
@@ -47,11 +50,86 @@ export const STUDIO_IPC_CHANNELS = Object.freeze({
 	updateActivity: 'fluxer-studio:update-activity',
 	powerPlan: 'fluxer-studio:power-plan',
 	clearBlacklist: 'fluxer-studio:clear-blacklist',
+	engineStatus: 'fluxer-studio:engine-status',
+	openEditor: 'fluxer-studio:open-editor',
 });
 
 let registered = false;
 const powerManager = new PowerManager();
 let lastActivity: ActivityState = IDLE_ACTIVITY;
+/** Last known profile, so the realtime PCM path never touches disk. */
+let cachedProfile: StudioProfile | null = null;
+
+/**
+ * Native engine owner. Live-bus PCM goes to the Discord Bot adapter
+ * (with the Discord send gain applied) while Discord sending is active.
+ * Voice-bus PCM has no destination yet: bridging engine PCM into the
+ * renderer for LiveKit publish is future work, so it is dropped here
+ * rather than pretending it reaches the call.
+ */
+const studioEngine = new StudioEngine({
+	onLivePcm: (samples) => {
+		if (!lastActivity.discordSending) return;
+		const gainDb = cachedProfile?.settings.discordGainDb ?? cachedProfile?.discord.gainDb ?? 0;
+		if (gainDb === 0) {
+			pushDiscordPcm(samples);
+			return;
+		}
+		const gain = dbToGain(gainDb);
+		const scaled = new Float32Array(samples.length);
+		for (let i = 0; i < samples.length; i++) scaled[i] = (samples[i] ?? 0) * gain;
+		pushDiscordPcm(scaled);
+	},
+	onBlacklistSlots: (slotIds, reason) => persistBlacklistedSlots(slotIds, reason),
+	onEvent: (event) => {
+		if (event.type === 'silence-warning' && event.silent) {
+			logger.warn('Studio engine silence warning', {source: event.source, message: event.message});
+		}
+	},
+});
+
+/**
+ * Append crashed/failed slots to the persisted blacklist (keyed by
+ * classId, falling back to path — same keying as Vst3Blacklist) and
+ * return the updated profile so the engine reconfigures/restarts
+ * without them. Returns null when nothing changed or persistence is
+ * unavailable; never throws into the engine event path.
+ */
+function persistBlacklistedSlots(
+	slotIds: ReadonlyArray<string>,
+	reason: string,
+): StudioProfile | null {
+	try {
+		const configured = getConfiguredUserDataPaths();
+		if (configured == null) return null;
+		const current = loadStudioProfile(configured.base).profile;
+		const blacklist = new Set(current.vst3Blacklist);
+		let changed = false;
+		for (const slotId of slotIds) {
+			const slot = current.voiceFx.vst3Slots.find((candidate) => candidate.id === slotId);
+			if (slot == null) continue;
+			const key = slot.classId ?? slot.path;
+			if (!blacklist.has(key)) {
+				blacklist.add(key);
+				changed = true;
+			}
+		}
+		if (!changed) {
+			cachedProfile = current;
+			return current;
+		}
+		const profile: StudioProfile = {...current, vst3Blacklist: [...blacklist]};
+		saveStudioProfile(configured.base, profile);
+		cachedProfile = profile;
+		logger.warn('Blacklisted studio plugin slots', {slotIds, reason});
+		return profile;
+	} catch (error) {
+		logger.warn('Failed to persist studio plugin blacklist', {
+			message: error instanceof Error ? error.message : String(error),
+		});
+		return null;
+	}
+}
 
 export function registerStudioIpcHandlers(): void {
 	if (registered) return;
@@ -62,7 +140,17 @@ export function registerStudioIpcHandlers(): void {
 		return configured.base;
 	};
 
-	ipcMain.handle(STUDIO_IPC_CHANNELS.getProfile, () => loadStudioProfile(dataBase()));
+	const currentProfile = (): StudioProfile => {
+		const profile = loadStudioProfile(dataBase()).profile;
+		cachedProfile = profile;
+		return profile;
+	};
+
+	ipcMain.handle(STUDIO_IPC_CHANNELS.getProfile, () => {
+		const loaded = loadStudioProfile(dataBase());
+		cachedProfile = loaded.profile;
+		return loaded;
+	});
 	ipcMain.handle(STUDIO_IPC_CHANNELS.saveProfile, (_event, raw: unknown) => {
 		const profile = migrateStudioProfile(raw);
 		const problems = [
@@ -70,6 +158,8 @@ export function registerStudioIpcHandlers(): void {
 			...validateDawShareConfig(profile.dawShare, process.platform).map((problem) => problem.message),
 		];
 		saveStudioProfile(dataBase(), profile);
+		cachedProfile = profile;
+		studioEngine.configure(profile);
 		if (problems.length > 0) {
 			logger.warn('Saved studio profile with routing problems for the UI to surface', {problems});
 		}
@@ -136,12 +226,29 @@ export function registerStudioIpcHandlers(): void {
 		const current = loadStudioProfile(dataBase()).profile;
 		const profile = applyProToolsSharePreset(current, endpoint);
 		saveStudioProfile(dataBase(), profile);
+		cachedProfile = profile;
+		studioEngine.configure(profile);
 		logger.info('Applied Pro Tools Share preset', {inputKind: endpoint.inputKind});
 		return {profile, problems: validateRouting(profile).map((problem) => problem.message)};
 	});
-	ipcMain.handle(STUDIO_IPC_CHANNELS.discordConnect, () => connectDiscordBot());
+	ipcMain.handle(STUDIO_IPC_CHANNELS.discordConnect, async () => {
+		const status = await connectDiscordBot();
+		if (status.connected) {
+			// A connected Bot is a sending destination: wake the engine so
+			// live-bus PCM actually flows to it.
+			lastActivity = {...lastActivity, discordSending: true};
+			powerManager.update(lastActivity, Date.now());
+			studioEngine.setActivity(lastActivity, currentProfile());
+		}
+		return status;
+	});
 	ipcMain.handle(STUDIO_IPC_CHANNELS.discordDisconnect, () => {
 		disconnectDiscordBot();
+		if (lastActivity.discordSending) {
+			lastActivity = {...lastActivity, discordSending: false};
+			powerManager.update(lastActivity, Date.now());
+			studioEngine.setActivity(lastActivity, currentProfile());
+		}
 		return {ok: true};
 	});
 	ipcMain.handle(STUDIO_IPC_CHANNELS.updateActivity, (_event, raw: unknown) => {
@@ -152,14 +259,25 @@ export function registerStudioIpcHandlers(): void {
 			discordSending: a.discordSending === true,
 			studioUiVisible: a.studioUiVisible === true,
 		};
-		return powerManager.update(lastActivity, Date.now());
+		const plan = powerManager.update(lastActivity, Date.now());
+		studioEngine.setActivity(lastActivity, currentProfile());
+		return plan;
 	});
 	ipcMain.handle(STUDIO_IPC_CHANNELS.powerPlan, () => powerManager.update(lastActivity, Date.now()));
 	ipcMain.handle(STUDIO_IPC_CHANNELS.clearBlacklist, () => {
 		const current = loadStudioProfile(dataBase()).profile;
 		const profile = {...current, vst3Blacklist: []};
 		saveStudioProfile(dataBase(), profile);
+		cachedProfile = profile;
+		studioEngine.configure(profile);
 		return {profile};
+	});
+	ipcMain.handle(STUDIO_IPC_CHANNELS.engineStatus, () => studioEngine.getStatus());
+	ipcMain.handle(STUDIO_IPC_CHANNELS.openEditor, (_event, raw: unknown) => {
+		if (typeof raw !== 'string' || raw.length === 0) {
+			return {ok: false, error: 'スロットIDが指定されていません。'};
+		}
+		return studioEngine.openEditor(raw, currentProfile());
 	});
 	ipcMain.handle(STUDIO_IPC_CHANNELS.openWindow, () => {
 		openStudioWindow();
