@@ -21,7 +21,6 @@ export interface VoiceEngineV2AppAudioSettingsSnapshot {
 	readonly effectiveInputDeviceId: string;
 	readonly activeInputDeviceLabel: string | null;
 	readonly processingMode: VoiceProcessingMode;
-	readonly echoCancellation: boolean;
 	readonly browserNoiseSuppression: boolean;
 	readonly autoGainControl: boolean;
 	readonly contentHint: '' | 'speech' | 'music';
@@ -47,7 +46,6 @@ function assertAudioSettingsSnapshot(snapshot: VoiceEngineV2AppAudioSettingsSnap
 	assert.equal(typeof snapshot.voiceActivityGate, 'boolean', `${name}.voiceActivityGate must be a boolean`);
 	assert.equal(typeof snapshot.requestedInputDeviceId, 'string', `${name}.requestedInputDeviceId must be a string`);
 	assert.equal(typeof snapshot.effectiveInputDeviceId, 'string', `${name}.effectiveInputDeviceId must be a string`);
-	assert.equal(typeof snapshot.echoCancellation, 'boolean', `${name}.echoCancellation must be a boolean`);
 	assert.equal(typeof snapshot.browserNoiseSuppression, 'boolean', `${name}.browserNoiseSuppression must be a boolean`);
 	assert.equal(typeof snapshot.autoGainControl, 'boolean', `${name}.autoGainControl must be a boolean`);
 	assert.equal(typeof snapshot.noiseSuppressionBackend, 'string', `${name}.noiseSuppressionBackend must be a string`);
@@ -67,7 +65,6 @@ export function createVoiceEngineV2AppAudioSettingsSnapshot(): VoiceEngineV2AppA
 		effectiveInputDeviceId: resolveEffectiveInputDeviceId(),
 		activeInputDeviceLabel,
 		processingMode: profile.mode,
-		echoCancellation: profile.echoCancellation,
 		browserNoiseSuppression: profile.browserNoiseSuppression,
 		autoGainControl: profile.autoGainControl,
 		contentHint: profile.contentHint,
@@ -103,7 +100,6 @@ export function hasVoiceEngineV2MicrophoneCaptureSettingsChanged(
 	assertAudioSettingsSnapshot(previous, 'previous');
 	assertAudioSettingsSnapshot(current, 'current');
 	if (previous.effectiveInputDeviceId !== current.effectiveInputDeviceId) return true;
-	if (previous.echoCancellation !== current.echoCancellation) return true;
 	if (previous.browserNoiseSuppression !== current.browserNoiseSuppression) return true;
 	if (previous.autoGainControl !== current.autoGainControl) return true;
 	if (previous.contentHint !== current.contentHint) return true;
