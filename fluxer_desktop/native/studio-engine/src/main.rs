@@ -1,0 +1,524 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! Fluxer Studio native audio engine (separate process).
+//!
+//! Protocol (see README.md in this crate):
+//! - stdin:  JSON-lines commands (configure / activity / open-editor /
+//!   ping / shutdown)
+//! - stderr: JSON-lines events (ready / levels / silence-warning /
+//!   latency / load-failed / plugin-crashed / error / pong)
+//! - stdout: binary PCM frames 'FXP1' (bus 0 = voice mono,
+//!   bus 1 = live stereo, 48 kHz f32 LE)
+//! - `studio-engine scan <path>`: throwaway VST3 scan, JSON to stdout.
+//!
+//! Power: idle activity stops all capture and unloads every plugin.
+//! Electron additionally stops this process after the grace period, so
+//! idle CPU/memory is zero. Stability first: any plugin/source failure
+//! degrades to dry/silence for that path only, never a crash loop.
+
+mod capture;
+#[cfg(windows)]
+mod capture_windows;
+mod config;
+mod dsp;
+mod vst3;
+#[cfg(windows)]
+mod vst3_windows;
+
+use capture::{spawn_capture, CaptureHandle, CaptureKind, EventSink, Ring};
+use config::{Activity, EngineConfig};
+use dsp::{encode_pcm_frame, mix_strip, peak_db, DelayLine, Gate, SilenceDetector, BLOCK_FRAMES};
+use std::io::{BufRead, Read, Write};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use vst3::LoadedPlugin;
+
+struct Shared {
+    config: EngineConfig,
+    activity: Activity,
+    config_version: u64,
+}
+
+struct ChainSlot {
+    slot_id: String,
+    bypassed: bool,
+    plugin: Option<LoadedPlugin>,
+    failed: bool,
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("scan") {
+        std::process::exit(scan_main(args.get(2).map(String::as_str)));
+    }
+    serve();
+}
+
+fn scan_main(path: Option<&str>) -> i32 {
+    let Some(path) = path else {
+        eprintln!("usage: studio-engine scan <path-to-vst3>");
+        return 2;
+    };
+    match vst3::scan_plugin(path) {
+        Ok(value) => {
+            println!("{value}");
+            0
+        }
+        Err(error) => {
+            println!("{}", serde_json::json!({"path": path, "error": error, "classes": []}));
+            1
+        }
+    }
+}
+
+fn serve() {
+    let events: EventSink = Arc::new(|value: serde_json::Value| {
+        let stderr = std::io::stderr();
+        let mut lock = stderr.lock();
+        let _ = writeln!(lock, "{value}");
+        let _ = lock.flush();
+    });
+    let shared = Arc::new(Mutex::new(Shared {
+        config: EngineConfig::default(),
+        activity: Activity::default(),
+        config_version: 0,
+    }));
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let editor_requests: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+    events(serde_json::json!({
+        "type": "ready",
+        "version": env!("CARGO_PKG_VERSION"),
+        "platform": if cfg!(windows) { "windows" } else { "unsupported" },
+    }));
+
+    let audio = {
+        let shared = shared.clone();
+        let events = events.clone();
+        let shutdown = shutdown.clone();
+        let editor_requests = editor_requests.clone();
+        std::thread::Builder::new()
+            .name("studio-audio".into())
+            .spawn(move || audio_loop(shared, events, shutdown, editor_requests))
+            .expect("spawn audio thread")
+    };
+
+    let stdin = std::io::stdin();
+    let mut lines = stdin.lock().lines();
+    while let Some(Ok(line)) = lines.next() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Ok(command) = serde_json::from_str::<serde_json::Value>(line) else {
+            events(serde_json::json!({"type": "error", "message": "invalid JSON command"}));
+            continue;
+        };
+        match command.get("type").and_then(|v| v.as_str()) {
+            Some("configure") => {
+                if let Some(profile) = command.get("profile") {
+                    let mut guard = shared.lock().unwrap();
+                    guard.config = EngineConfig::from_profile(profile);
+                    guard.config_version += 1;
+                }
+            }
+            Some("activity") => {
+                let mut guard = shared.lock().unwrap();
+                guard.activity = Activity::from_value(&command);
+                guard.config_version += 1;
+            }
+            Some("open-editor") => {
+                if let Some(slot_id) = command.get("slotId").and_then(|v| v.as_str()) {
+                    editor_requests.lock().unwrap().push(slot_id.to_string());
+                }
+            }
+            Some("ping") => events(serde_json::json!({"type": "pong"})),
+            Some("shutdown") => break,
+            other => {
+                events(serde_json::json!({
+                    "type": "error",
+                    "message": format!("unknown command: {other:?}"),
+                }));
+            }
+        }
+    }
+    // stdin closed (Electron died) or shutdown: exit cleanly, never orphan.
+    shutdown.store(true, Ordering::SeqCst);
+    let _ = audio.join();
+}
+
+struct Captures {
+    mic: Option<CaptureHandle>,
+    daw: Option<CaptureHandle>,
+    generation: u64,
+}
+
+impl Captures {
+    fn stop_all(&mut self) {
+        if let Some(handle) = self.mic.take() {
+            handle.stop();
+        }
+        if let Some(handle) = self.daw.take() {
+            handle.stop();
+        }
+    }
+}
+
+fn audio_loop(
+    shared: Arc<Mutex<Shared>>,
+    events: EventSink,
+    shutdown: Arc<AtomicBool>,
+    editor_requests: Arc<Mutex<Vec<String>>>,
+) {
+    let mic_ring = Arc::new(Ring::new(48_000));
+    let daw_ring = Arc::new(Ring::new(48_000));
+    let mut captures = Captures { mic: None, daw: None, generation: u64::MAX };
+    let mut gate = Gate::new();
+    let mut chain: Vec<ChainSlot> = Vec::new();
+    let mut chain_version = u64::MAX;
+    let mut silence = SilenceDetector::new(-70.0, 3000);
+    let mut silence_warned = false;
+    let mut live_delay = DelayLine::new(48_000);
+    let seq = AtomicU64::new(0);
+    let stdout = std::io::stdout();
+    let started = std::time::Instant::now();
+    let mut last_levels_ms = 0u64;
+    let mut next_tick = std::time::Instant::now();
+
+    while !shutdown.load(Ordering::SeqCst) {
+        let (config, activity, version) = {
+            let guard = shared.lock().unwrap();
+            (guard.config.clone(), guard.activity, guard.config_version)
+        };
+
+        // (Re)build captures + chain when config/activity changes.
+        if version != captures.generation {
+            captures.generation = version;
+            captures.stop_all();
+            mic_ring.clear();
+            daw_ring.clear();
+            if activity.in_call {
+                captures.mic = Some(spawn_capture(
+                    CaptureKind::Endpoint {
+                        device_id: config.mic_device_id.clone(),
+                        channel_pair_start: 0,
+                    },
+                    mic_ring.clone(),
+                    events.clone(),
+                    "voice-mic",
+                ));
+            }
+            if activity.daw_capture() {
+                let kind = daw_capture_kind(&config, &events);
+                if let Some(kind) = kind {
+                    captures.daw = Some(spawn_capture(kind, daw_ring.clone(), events.clone(), "daw-share"));
+                }
+            }
+        }
+        if version != chain_version {
+            chain_version = version;
+            chain = rebuild_chain(&config, activity.in_call, &events);
+            let total_latency: u32 = chain
+                .iter()
+                .filter_map(|slot| slot.plugin.as_ref().map(|p| p.latency_samples))
+                .sum();
+            events(serde_json::json!({
+                "type": "latency",
+                "totalSamples": total_latency,
+                "totalMs": total_latency as f64 * 1000.0 / 48_000.0,
+                "slots": chain.iter().map(|slot| serde_json::json!({
+                    "slotId": slot.slot_id,
+                    "latencySamples": slot.plugin.as_ref().map(|p| p.latency_samples).unwrap_or(0),
+                    "failed": slot.failed,
+                })).collect::<Vec<_>>(),
+            }));
+            // Compensate live bus against plugin-chain latency + user offset.
+            let compensation = total_latency as usize
+                + (config.settings.latency_compensation_ms.max(0.0) * 48.0) as usize;
+            live_delay.set_delay_frames(compensation);
+            silence.configure(
+                config.settings.silence_threshold_db,
+                config.settings.silence_warn_after_ms,
+            );
+        }
+
+        // Editor requests (floating windows owned by this process).
+        let requests: Vec<String> = editor_requests.lock().unwrap().drain(..).collect();
+        for slot_id in requests {
+            match chain.iter_mut().find(|slot| slot.slot_id == slot_id) {
+                Some(slot) => {
+                    // Editor opened while idle: load on demand so the
+                    // editor works without a call (unloaded again on
+                    // next activity/config rebuild).
+                    if slot.plugin.is_none() {
+                        if let Some(slot_config) =
+                            config.slots.iter().find(|candidate| candidate.id == slot_id)
+                        {
+                            if slot_config.enabled && !config.slot_blacklisted(slot_config) {
+                                match vst3::load_plugin(slot_config) {
+                                    Ok(plugin) => {
+                                        slot.plugin = Some(plugin);
+                                        slot.failed = false;
+                                    }
+                                    Err(error) => events(serde_json::json!({
+                                        "type": "load-failed",
+                                        "slotId": slot_id,
+                                        "reason": error,
+                                    })),
+                                }
+                            }
+                        }
+                    }
+                    match slot.plugin.as_mut() {
+                    Some(plugin) => {
+                        if let Err(error) = plugin.open_editor() {
+                            events(serde_json::json!({
+                                "type": "error",
+                                "message": format!("editor for {slot_id}: {error}"),
+                            }));
+                        }
+                    }
+                    None => events(serde_json::json!({
+                        "type": "error",
+                        "message": format!("editor for {slot_id}: plugin not loaded (bypassed/blacklisted)"),
+                    })),
+                    }
+                }
+                None => events(serde_json::json!({
+                    "type": "error",
+                    "message": format!("editor for unknown slot {slot_id}"),
+                })),
+            }
+        }
+
+        if !activity.any_audio() {
+            // Idle: no capture threads (stopped above), plugins unloaded
+            // by rebuild_chain, no PCM. Sleep cheaply.
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            next_tick = std::time::Instant::now();
+            continue;
+        }
+
+        // 10 ms tick.
+        next_tick += std::time::Duration::from_millis(10);
+        let now = std::time::Instant::now();
+        if next_tick > now {
+            std::thread::sleep(next_tick - now);
+        } else {
+            next_tick = now;
+        }
+        let now_ms = started.elapsed().as_millis() as u64;
+
+        let mut frame_bytes: Vec<u8> = Vec::with_capacity(8192);
+
+        // Voice path: mic -> gate -> VST3 chain -> strip -> mono bus.
+        let mut voice_level_db = -120.0f32;
+        if activity.in_call {
+            let mut block = vec![0.0f32; BLOCK_FRAMES * 2];
+            mic_ring.pull(&mut block);
+            gate.process(&config.gate, &mut block);
+            for slot in chain.iter_mut() {
+                if slot.bypassed {
+                    continue;
+                }
+                if let Some(plugin) = slot.plugin.as_mut() {
+                    if !plugin.process(&mut block) && !slot.failed {
+                        slot.failed = true;
+                        events(serde_json::json!({
+                            "type": "plugin-crashed",
+                            "slotId": slot.slot_id,
+                            "reason": "process() failed; slot bypassed, call continues dry",
+                        }));
+                        slot.plugin = None;
+                    }
+                }
+            }
+            let mut mixed = vec![0.0f32; BLOCK_FRAMES * 2];
+            let any_solo = config.voice_strip.solo || config.live_strip.solo;
+            mix_strip(&config.voice_strip, any_solo, &block, &mut mixed);
+            voice_level_db = peak_db(&mixed);
+            let mono: Vec<f32> = mixed
+                .chunks_exact(2)
+                .map(|frame| (frame[0] + frame[1]) * 0.5)
+                .collect();
+            encode_pcm_frame(0, 1, seq.fetch_add(1, Ordering::SeqCst) as u32, &mono, &mut frame_bytes);
+        }
+
+        // Live path: DAW/app capture -> strip -> bus gain -> delay -> stereo.
+        let mut live_left_db = -120.0f32;
+        let mut live_right_db = -120.0f32;
+        if activity.daw_capture() {
+            let mut block = vec![0.0f32; BLOCK_FRAMES * 2];
+            daw_ring.pull(&mut block);
+            if config.settings.silence_warning_enabled {
+                let warning = silence.observe(&block, now_ms);
+                if warning != silence_warned {
+                    silence_warned = warning;
+                    events(serde_json::json!({
+                        "type": "silence-warning",
+                        "source": "daw-share",
+                        "silent": warning,
+                        "message": if warning {
+                            "入力が無音です。DAWがASIO出力の場合、WASAPIループバックでは取得できません。オーディオインターフェースのループバック入力ペアを選択してください。"
+                        } else {
+                            "DAW入力の音声を検出しました。"
+                        },
+                    }));
+                }
+            }
+            let mut mixed = vec![0.0f32; BLOCK_FRAMES * 2];
+            let any_solo = config.voice_strip.solo || config.live_strip.solo;
+            mix_strip(&config.live_strip, any_solo, &block, &mut mixed);
+            if config.live_bus_muted {
+                mixed.fill(0.0);
+            } else {
+                let gain = dsp::db_to_gain(config.live_bus_gain_db);
+                for sample in mixed.iter_mut() {
+                    *sample = dsp::sanitize(*sample * gain);
+                }
+            }
+            live_delay.process(&mut mixed);
+            live_left_db = peak_db(&mixed.iter().step_by(2).copied().collect::<Vec<_>>());
+            live_right_db =
+                peak_db(&mixed.iter().skip(1).step_by(2).copied().collect::<Vec<_>>());
+            encode_pcm_frame(1, 2, seq.fetch_add(1, Ordering::SeqCst) as u32, &mixed, &mut frame_bytes);
+        }
+
+        if !frame_bytes.is_empty() {
+            let mut lock = stdout.lock();
+            if lock.write_all(&frame_bytes).is_err() || lock.flush().is_err() {
+                break; // Electron gone.
+            }
+        }
+
+        let meter_interval = if config.settings.meter_fps == 0 {
+            u64::MAX
+        } else {
+            1000 / config.settings.meter_fps.max(1) as u64
+        };
+        if activity.studio_ui_visible && now_ms.saturating_sub(last_levels_ms) >= meter_interval {
+            last_levels_ms = now_ms;
+            events(serde_json::json!({
+                "type": "levels",
+                "voiceDb": voice_level_db,
+                "liveLeftDb": live_left_db,
+                "liveRightDb": live_right_db,
+            }));
+        }
+    }
+    captures.stop_all();
+    // Dropping chain unloads plugins before exit.
+    drop(chain);
+}
+
+fn daw_capture_kind(config: &EngineConfig, events: &EventSink) -> Option<CaptureKind> {
+    match config.daw.input_kind.as_str() {
+        // IF loopback pair / hardware loopback: plain WASAPI capture.
+        "asio-loopback" | "hardware-loopback" => Some(CaptureKind::Endpoint {
+            device_id: config.daw.device_id.clone(),
+            channel_pair_start: config.daw.channel_pair[0],
+        }),
+        "wasapi-loopback" => Some(CaptureKind::RenderLoopback),
+        "wasapi-process-loopback" => {
+            match config.daw.target_process_id {
+                Some(target) => {
+                    if Some(target) == config.own_process_id {
+                        events(serde_json::json!({
+                            "type": "error",
+                            "message": "process loopback target is Fluxer itself; refusing (echo prevention)",
+                        }));
+                        None
+                    } else {
+                        Some(CaptureKind::ProcessLoopback {
+                            target_process_id: target,
+                            exclude_tree: false,
+                        })
+                    }
+                }
+                // No target app: system audio excluding Fluxer's own tree.
+                None => match config.own_process_id {
+                    Some(own) => Some(CaptureKind::ProcessLoopback {
+                        target_process_id: own,
+                        exclude_tree: true,
+                    }),
+                    None => {
+                        events(serde_json::json!({
+                            "type": "error",
+                            "message": "ownProcessId unknown; refusing process loopback without own-tree exclusion",
+                        }));
+                        None
+                    }
+                },
+            }
+        }
+        "virtual-device" => {
+            events(serde_json::json!({
+                "type": "error",
+                "message": "virtual audio devices are unsupported; use IF loopback pair or process loopback",
+            }));
+            None
+        }
+        other => {
+            events(serde_json::json!({
+                "type": "error",
+                "message": format!("DAW input kind '{other}' not supported by Windows engine"),
+            }));
+            None
+        }
+    }
+}
+
+fn rebuild_chain(config: &EngineConfig, active: bool, events: &EventSink) -> Vec<ChainSlot> {
+    if !active {
+        // Idle: every plugin bypassed + unloaded (memory returned).
+        return config
+            .slots
+            .iter()
+            .map(|slot| ChainSlot {
+                slot_id: slot.id.clone(),
+                bypassed: true,
+                plugin: None,
+                failed: false,
+            })
+            .collect();
+    }
+    config
+        .slots
+        .iter()
+        .take(16)
+        .map(|slot| {
+            if !slot.enabled || slot.bypassed || config.slot_blacklisted(slot) {
+                return ChainSlot {
+                    slot_id: slot.id.clone(),
+                    bypassed: true,
+                    plugin: None,
+                    failed: false,
+                };
+            }
+            match vst3::load_plugin(slot) {
+                Ok(plugin) => ChainSlot {
+                    slot_id: slot.id.clone(),
+                    bypassed: false,
+                    plugin: Some(plugin),
+                    failed: false,
+                },
+                Err(error) => {
+                    events(serde_json::json!({
+                        "type": "load-failed",
+                        "slotId": slot.id,
+                        "reason": error,
+                    }));
+                    ChainSlot {
+                        slot_id: slot.id.clone(),
+                        bypassed: true,
+                        plugin: None,
+                        failed: true,
+                    }
+                }
+            }
+        })
+        .collect()
+}
+
+// Keep Read in scope for stdin lock lines on all platforms.
+#[allow(dead_code)]
+fn _unused_read<R: Read>(_: R) {}
