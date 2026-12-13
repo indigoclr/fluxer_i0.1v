@@ -22,9 +22,13 @@ impl Ring {
     }
 
     pub fn push(&self, interleaved_stereo: &[f32]) {
+        // Whole frames only, and drop whole frames on overrun:
+        // dropping a single sample swaps L/R permanently.
+        let usable = interleaved_stereo.len() - (interleaved_stereo.len() % 2);
         if let Ok(mut guard) = self.inner.lock() {
-            guard.extend(interleaved_stereo.iter().copied());
+            guard.extend(interleaved_stereo[..usable].iter().copied());
             while guard.len() > self.capacity_samples {
+                guard.pop_front();
                 guard.pop_front();
             }
         }
