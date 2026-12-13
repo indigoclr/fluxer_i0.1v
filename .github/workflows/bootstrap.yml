@@ -18,12 +18,8 @@ jobs:
           git config user.name "Muse"
           git config user.email "muse@localhost"
           git am ../patch-repo/fluxer-studio-portable.patch
-          cp .github/workflows/portable-release.yml /tmp/portable-release.yml
           git rm -r -q .github/workflows
-          mkdir -p .github/workflows
-          cp /tmp/portable-release.yml .github/workflows/portable-release.yml
-          git add .github/workflows/portable-release.yml
-          git commit -q -m "ci: keep only portable-release workflow in this fork"
+          git commit -q -m "ci: workflows live on main in this fork"
           git log --oneline -12
       - name: Push full tree back to this repository
         run: |
