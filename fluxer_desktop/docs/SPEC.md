@@ -164,8 +164,15 @@ SmartScreenの案内を `PORTABLE.md` に明記する。
 - スタジオ中核はElectron非依存の純TypeScript（`fluxer_desktop/src/studio/`）とし、
   単体テストで検証する。Electron側はIPCとウィンドウの薄い殻に留める。
 - ネイティブ音声エンジン（VST3ホスト・キャプチャ・ゲート・リサンプル・ミキサーDSP）は
-  別プロセスで動かす。ElectronとはJSON制御＋共有メモリPCMで通信する設計
-  （プロトコル型定義のみ実装済み、実体は未実装）。
+  別プロセスで動かす（Rustクレート `native/studio-engine/`、2026-12-14実装）。
+  Electronとはstdin JSON制御＋stderr JSONイベント＋stdoutバイナリPCMフレーム
+  （'FXP1'、bus0=声モノ／bus1=Liveステレオ、48kHz）で通信する。
+  詳細プロトコルは `native/studio-engine/README.md` が正。
+  WASAPIキャプチャ（マイク／IFループバックペア／レンダーループバック／
+  プロセスループバック自ツリー除外）、VST3ホスト（最大16段・部分バイパス・
+  レイテンシ申告・フローティングエディタ・使い捨てスキャン）、無音警告、
+  電源管理配線（通話外はキャプチャ停止＋全プラグイン アンロード＋猶予後プロセス終了）、
+  DiscordへのLive PCM投入まで実装済み。Windows実機・実プラグインでの検証は未了（§6）。
   純TypeScriptのDSP実装（VoiceFx / Resampler / Mixer）は参照実装・単体検証用であり、
   実運用の音声処理をElectron/レンダラのTSで回さない（CPU効率条件のため）。
 - 「自プロセス」とはFluxerのプロセスツリー全体（main / renderer / helper）を指す。
@@ -194,6 +201,9 @@ SmartScreenの案内を `PORTABLE.md` に明記する。
 | 安定化（バックオフ・サーキットブレーカー・ハートビート監視） | `src/studio/Stability.ts` |
 | IPC・設定ウィンドウ（通常起動で表示、ミキサー／VST3／設定／通話テストUI） | `src/main/StudioIpc.ts`, `StudioWindow.ts`, `src/preload/StudioPreload.ts` |
 | ポータブル梱包（ZIP・SHA-256・軽量化strip） | `scripts/package-portable.mjs` |
+| ネイティブ音声エンジン（WASAPI・ゲート・VST3・ミキサー・無音警告） | `native/studio-engine/`（Rust、別プロセス） |
+| エンジン監督（起動・再起動バックオフ・ブラックリスト・PCM配線） | `src/main/StudioEngine.ts` |
+| Mix publish計画（forceStereo・DTX無効・APM全無効） | `fluxer_app/src/features/voice/utils/AudioPublishOptions.ts` |
 
 ---
 
@@ -223,26 +233,31 @@ SmartScreenの案内を `PORTABLE.md` に明記する。
 
 ### 単体実装済み・配線未了（純モジュール＋テスト止まり）
 
-- 電源管理（Activity）はIPC／通話テストパネル経由で電源プランを切り替えられるが、
-  実音声経路（プラグインのアンロード等）への配線はネイティブエンジン未実装のため未了。
-  無音警告・レイテンシ補正・publish計画（AudioPolicy）、リサンプラ、安定化ガード
-  （Stability）も実挙動への配線が残っている。
+- 電源管理・無音警告・レイテンシ補正・リサンプラはネイティブエンジンへ配線済み
+  （2026-12-14）。publish計画はMix用オプション生成まで実装し、エンジンPCMを
+  レンダラのLiveKitトラックへ橋渡しする配線は未了（声モノは既存マイク経路、
+  Mixは画面共有音声ソース相乗りが現行。別トラック化は橋渡し実装後）。
+  安定化ガード（Stability）の実挙動配線はエンジン再起動バックオフで代替済み。
 - ブラックリストはプロファイルへ永続化し、表示／解除UIも配線済み。
-  ただしヘルパー側での強制（クラッシュ検知→登録）はネイティブエンジン未実装のため未了。
-  読み込み失敗全般で登録するため、一時的失敗の扱いは配線時に決める。
+  エンジンのload-failed／plugin-crashed／予期せぬ終了（未確認スロット）で
+  自動登録し、再起動時はそのスロットを除いて継続する（2026-12-14）。
 - ポータブル相対パス変換はプロファイル保存時に適用し、読み込み時に絶対化する
   （dataBase基準）。実プラグインでの移動後再解決は未検証。
-- VST3スキャンは現状同一プロセス内のファイル走査＋moduleinfo読み取りであり、
-  使い捨てプロセス化は未実装。
+- VST3スキャン: エンジンに使い捨てプロセス `studio-engine scan <path>` を実装済み。
+  設定UIのスキャンは現状フォルダ走査＋moduleinfoのままで、エンジンスキャンへの
+  切替は未了。
 - 入力エンドポイント分類はラベル文字列マッチのヒューリスティックで、IFループバックペアの
   確実な同定は未検証。
 - 梱包時のロケール除去により、対応UI言語は英語・日本語に限定される。
 
 ### 未実装・未検証（正直に明記する）
 
-- ネイティブ音声エンジン実体（VST3ヘルパーバイナリ、共有メモリPCM、WASAPIプロセス
-  ループバック実装、IFループバック入力の実キャプチャ配線）。
-- LiveバスPCMの実キャプチャ配線、LiveKitへの実publish、シーン編集UI、レンダラ側スタジオUI統合。
+- ネイティブ音声エンジンのWindows実機検証（実WASAPIデバイス、Pro Tools＋IF、
+  実VST3プラグイン、エディタ表示、IPlugView／IBStream IIDのSDK照合）。
+  コードはWindowsターゲットでコンパイル確認済み、DSP単体テスト9件パス、
+  ホスト上スモーク（プロトコル・PCMフレーム・無音警告）確認済み。
+- エンジンPCM→レンダラLiveKitトラック橋渡し（声モノ／Mixステレオ別トラックの実publish）、
+  シーン編集UI、レンダラ側スタジオUI統合。DiscordへのLive PCM投入は配線済み。
 - フルビルド・型チェック（Node 26 + pnpm + Rustが必要。CIで実施する）。
 - Windows実機検証（Pro Tools + IF、Discord実接続、実VST3プラグイン、ステレオE2E）。
 - macOS配布（署名・公証・実機検証が未了）。Linuxは一度停止中（2026-12-14 決定）。
@@ -259,6 +274,13 @@ SmartScreenの案内を `PORTABLE.md` に明記する。
   Linuxは一度停止中（2026-12-14 決定。ネイティブアドオン用システムライブラリ不足で
   失敗した段階で停止）、macOSは署名・公証要件のため現時点では対象外。
 - 成果物はポータブルZIP＋SHA-256。未署名でありSmartScreen警告が出る旨を案内する。
+- **CI追加手順（必須）**: portable-releaseワークフロー（mainブランチ）で
+  electron-builder実行前に、対象アーキ毎に
+  `node fluxer_desktop/scripts/build-studio-engine.mjs --target x86_64-pc-windows-msvc`
+  （arm64は `aarch64-pc-windows-msvc`）を実行し、
+  `native/studio-engine/dist-bin/studio-engine.exe` を生成する。
+  electron-builderは存在する場合のみ `resources/studio-engine/` へ同梱する
+  （無ければ警告して継続するが、音声エンジン無し配布になるためCIでは必須）。
 - フォーク側リポジトリではワークフローはmainブランチに置き、
   ソースツリー（`portable-phase1`）からはワークフローを除く
   （GitHub App権限でワークフローファイルを含むpushが弾かれるため）。
@@ -327,5 +349,8 @@ SmartScreenの案内を `PORTABLE.md` に明記する。
   通話テスト（機能有効化）パネルを追加。
 - 2026-12-14: 内蔵音声処理をゲートのみに単純化（ゲイン／HPF／EQ／コンプ／リミッター削除）。
 - 2026-12-14: コミュニティを探す（探索／Discovery）機能を全面撤廃。
+- 2026-12-14: ネイティブ音声エンジン実装（Rust別プロセス、WASAPI／VST3／ゲート／
+  ミキサー／無音警告／電源管理／Discord PCM配線、Mix publish計画）。
+  Windows実機受け入れは未了。
 - 2026-12-14: 運用ルール追加。追加要件は全て反映し、要件書
   （`~/workspace/fluxer-portable/REQUIREMENTS.md` v0.2）と本仕様書を精査して並行編集する。
