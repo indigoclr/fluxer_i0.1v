@@ -82,6 +82,7 @@ interface StudioProfile {
 		gateThresholdDb: number;
 		masterGainDb: number;
 		masterMuted: boolean;
+		audioShareEnabled?: boolean;
 		[key: string]: unknown;
 	};
 	[key: string]: unknown;
@@ -535,6 +536,18 @@ function StudioMixerPanel() {
 				<span className={styles.title} data-flx="voice.mixer.title">
 					ミキサー
 				</span>
+				{profile != null && (
+					<ToggleButton
+						active={profile.settings.audioShareEnabled === true}
+						label={profile.settings.audioShareEnabled === true ? 'オーディオ共有中' : 'オーディオ共有'}
+						title="画面共有とは別枠の音声専用共有を開始/停止"
+						onClick={() =>
+							edit((draft) => {
+								draft.settings.audioShareEnabled = draft.settings.audioShareEnabled !== true;
+							}, true)
+						}
+					/>
+				)}
 				<span className={styles.engineStatus} data-flx="voice.mixer.engine-status">
 					{status == null
 						? 'エンジン状態不明'
