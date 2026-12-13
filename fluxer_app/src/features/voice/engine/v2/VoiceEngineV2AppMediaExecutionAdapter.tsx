@@ -592,10 +592,11 @@ class VoiceEngineV2AppMediaExecutionAdapter extends Store {
 		const stereo = sendsStereoMicrophone(this.resolveMicrophoneChannelBitrate(channelId), profile.stereoCapture);
 		return {
 			deviceId: options.deviceId ?? this.resolveInputDeviceId(),
-			// Built-in echo cancellation is removed; ignore any caller request.
+			// Built-in echo cancellation and automatic gain control are
+			// removed; ignore any caller request for them.
 			echoCancellation: false,
 			noiseSuppression: options.noiseSuppression ?? false,
-			autoGainControl: options.autoGainControl ?? profile.autoGainControl,
+			autoGainControl: false,
 			voiceIsolation: false,
 			...(stereo ? {channelCount: {ideal: 2}} : {}),
 		};
