@@ -945,3 +945,16 @@
 	visibility: visible;
 	will-change: transform;
 }
+
+.guildListScrollContainer.guildListScrollContainer {
+	overflow-anchor: auto;
+	padding-bottom: calc(
+		var(--layout-user-area-overlay-height, var(--layout-user-area-reserved-height, 0px)) +
+		var(--spacing-2)
+	);
+}
+
+.messageBubbleIcon {
+	height: 1.75rem;
+	width: 1.75rem;
+}
