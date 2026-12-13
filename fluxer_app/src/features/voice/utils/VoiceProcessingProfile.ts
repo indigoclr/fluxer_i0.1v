@@ -11,7 +11,6 @@ export type VoiceProcessingMode = 'voice' | 'studio' | 'custom';
 
 export interface VoiceProcessingSettingsLike {
 	voiceProcessingMode: VoiceProcessingMode;
-	autoGainControl: boolean;
 }
 
 export interface ResolvedVoiceProcessing {
@@ -20,7 +19,6 @@ export interface ResolvedVoiceProcessing {
 	// constraint is always false. Kept on the profile so capture options and
 	// diagnostics read one resolved value.
 	browserNoiseSuppression: boolean;
-	autoGainControl: boolean;
 	contentHint: '' | 'speech' | 'music';
 	noiseSuppressionBackend: VoiceNoiseSuppressionBackend;
 	stereoCapture: boolean;
@@ -34,7 +32,6 @@ function resolveBaseVoiceProcessing(settings: VoiceProcessingSettingsLike): Reso
 			return {
 				mode: 'studio',
 				browserNoiseSuppression: false,
-				autoGainControl: false,
 				contentHint: 'music',
 				noiseSuppressionBackend: 'none',
 				stereoCapture: false,
@@ -43,7 +40,6 @@ function resolveBaseVoiceProcessing(settings: VoiceProcessingSettingsLike): Reso
 			return {
 				mode: 'custom',
 				browserNoiseSuppression: false,
-				autoGainControl: settings.autoGainControl,
 				contentHint: '',
 				noiseSuppressionBackend: 'none',
 				stereoCapture: false,
@@ -52,7 +48,6 @@ function resolveBaseVoiceProcessing(settings: VoiceProcessingSettingsLike): Reso
 			return {
 				mode: 'voice',
 				browserNoiseSuppression: false,
-				autoGainControl: settings.autoGainControl,
 				contentHint: 'speech',
 				// The focused-voice profile gates background noise with the
 				// in-house noise gate; it falls back to passthrough when the
@@ -78,7 +73,6 @@ export function resolveVoiceProcessingFromStateForDeviceLabel(
 	return resolveVoiceProcessing(
 		{
 			voiceProcessingMode: store.getVoiceProcessingModeForDeviceLabel(label),
-			autoGainControl: store.autoGainControl,
 		},
 		store.getStereoMicrophone() === true,
 	);
@@ -97,12 +91,12 @@ export function getActiveVoiceProcessingMode(store: typeof VoiceSettings): Voice
 }
 
 export function buildRecordingAudioConstraints(store: typeof VoiceSettings): MediaTrackConstraints {
-	const profile = resolveVoiceProcessingFromStateForDeviceLabel(store, getActiveInputDeviceLabel(store));
 	return {
-		// Built-in echo cancellation is removed; never request it.
+		// Built-in echo cancellation and automatic gain control are removed;
+		// never request them.
 		echoCancellation: false,
 		noiseSuppression: false,
-		autoGainControl: profile.autoGainControl,
+		autoGainControl: false,
 		...(store.inputDeviceId === 'default' ? {} : {deviceId: {ideal: store.inputDeviceId}}),
 	};
 }
