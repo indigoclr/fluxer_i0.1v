@@ -90,3 +90,35 @@ cargo test                       # DSP/config unit tests
 CI: see `fluxer_desktop/scripts/build-studio-engine.mjs` and SPEC §5.
 The binary ships via electron-builder `extraResources` into
 `resources/studio-engine/` inside the portable folder.
+
+## Mixer graph, safety caps, drift (2026-12-14)
+
+- Every profile route is a real audio path (`src/graph.rs`): pre/post-fader
+  sends, send pan / follow-main-pan, bus-to-bus and bus-to-destination
+  routes, master gain/mute/pan, Solo Safe. `levels` events include per-bus
+  `buses: [{busId,leftDb,rightDb,clip}]`. Extra DAW inputs (`daw-share-2`…)
+  mirror the `daw-share` send when they have no explicit route. The live
+  PCM bus is shared: `fluxer-live` destination wins, `discord-bot` is the
+  fallback (Discord adds its own trim in Electron; not an independent mix).
+- Feedback cap covers all mixer gain stages: total loop gain (route gains
+  + input preamps + post-fader fader gains) is capped at -12 dB; cycle
+  legs read the previous block (10 ms loop delay). Assignments are kept.
+  Insert-chain gain is user/plugin dependent and not bounded by this cap.
+- Render-loopback self-capture: `wasapi-loopback` input reaching a send
+  destination or local monitor is detected, warned about, and gain-capped
+  (it recaptures Fluxer playback; process loopback excludes the own tree
+  and is not capped).
+- Clock drift: capture ring fill drives a smoothed resampler ratio
+  correction (priming-aware, deadband, clamped to ±2000 ppm).
+- VST3 preload: new/changed slots load on a preload thread while the
+  previous chain / dry audio passes; swap at a block boundary. Existing
+  instances are reused across reorder/built-in tweaks. Editor requests
+  queue through the same preload. Mono/aux-bus plugins are adapted via
+  bus-arrangement negotiation and full bus buffer sets; the editor thread
+  owns its HWND/message pump; controller state is synced via
+  `setComponentState` and `IComponentHandler` restart flags re-read
+  latency. Meter fps is capped by the effective quality tier injected by
+  Electron (`settings.effectiveQualityTier`).
+- Honest labels: implemented + unit-tested + Windows-target type-checked;
+  real WASAPI devices, real VST3/WaveShell plugins and editors are not
+  yet verified on a real Windows machine.
