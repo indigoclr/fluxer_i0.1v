@@ -57,6 +57,60 @@ export const SCREEN_SHARE_AUDIO_PUBLISH_OPTIONS: TrackPublishOptions = {
 	stream: 'screen_share',
 };
 
+/**
+ * Studio Mix (native engine live bus) publish plan.
+ *
+ * Intended topology: the voice mic stays its own (mono) track via
+ * buildMicrophonePublishOptions, and the studio Mix is a separate
+ * stereo track with APM fully off, forceStereo, DTX off and the music
+ * preset bitrate from the studio profile settings. If separate tracks
+ * prove impossible, the fallback is a single stereo bus published with
+ * these same options.
+ *
+ * Limitation (honest state): the renderer cannot read the studio
+ * profile yet and engine PCM is not bridged into the renderer, so
+ * nothing calls this builder in the live call path today. When the
+ * bridge lands, the Mix should ride the screen-share-audio source
+ * track (hence `source`/`stream` below) until a dedicated studio-mix
+ * track source exists server-side. Do not wire this into the mic path:
+ * forceStereo/DTX-off on the voice track would change call behaviour.
+ */
+export const STUDIO_MIX_CAPTURE_CONSTRAINTS = {
+	channelCount: 2,
+	sampleRate: 48000,
+	echoCancellation: false,
+	noiseSuppression: false,
+	autoGainControl: false,
+} as const satisfies MediaTrackConstraints;
+
+/** Shape mirrors the relevant StudioSettings fields (fluxer_desktop). */
+export interface StudioMixPublishSettings {
+	readonly musicPreset?: boolean;
+	/** Studio profile audio bitrate, kbps (default 320). */
+	readonly audioBitrateKbps?: number | null;
+}
+
+const STUDIO_MIX_DEFAULT_MUSIC_BITRATE_BPS = 320000;
+
+export function buildStudioMixPublishOptions(settings: StudioMixPublishSettings = {}): TrackPublishOptions {
+	const requested = normaliseAudioBitrateBps(settings.audioBitrateKbps);
+	const maxBitrate =
+		settings.musicPreset === false
+			? Math.min(requested ?? SCREEN_SHARE_AUDIO_BITRATE_BPS, SCREEN_SHARE_AUDIO_BITRATE_BPS)
+			: (requested ?? STUDIO_MIX_DEFAULT_MUSIC_BITRATE_BPS);
+	return {
+		audioPreset: {
+			maxBitrate,
+			priority: 'high',
+		},
+		dtx: false,
+		forceStereo: true,
+		red: true,
+		source: VoiceTrackSource.ScreenShareAudio as TrackPublishOptions['source'],
+		stream: 'screen_share',
+	};
+}
+
 export function withScreenShareAudioCaptureConstraints(options: ScreenShareCaptureOptions): ScreenShareCaptureOptions {
 	if (!options.audio) return options;
 	const baseAudio = typeof options.audio === 'object' ? options.audio : {};
