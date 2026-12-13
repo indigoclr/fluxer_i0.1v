@@ -58,7 +58,7 @@ const requestMicrophoneDirectly = async (): Promise<boolean> => {
 			}
 		}
 		logger.debug('Requesting microphone permission via getUserMedia');
-		const stream = await navigator.mediaDevices.getUserMedia({audio: true});
+		const stream = await navigator.mediaDevices.getUserMedia({audio: {echoCancellation: false}});
 		stream.getTracks().forEach((track) => track.stop());
 		MediaPermission.updateMicrophonePermissionGranted();
 		logger.debug('Microphone permission granted via getUserMedia');
