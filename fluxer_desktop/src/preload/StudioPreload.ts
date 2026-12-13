@@ -25,4 +25,5 @@ contextBridge.exposeInMainWorld('fluxerStudio', {
 	selfTest: () => ipcRenderer.invoke('fluxer-studio:self-test'),
 	machineInfo: () => ipcRenderer.invoke('fluxer-studio:machine-info'),
 	machineLoad: () => ipcRenderer.invoke('fluxer-studio:machine-load'),
+	listShareInputs: () => ipcRenderer.invoke('fluxer-studio:list-share-inputs'),
 });
