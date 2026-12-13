@@ -88,9 +88,11 @@ export interface MixInput {
 }
 
 /**
- * Mixes channel strips into one stereo bus buffer. Solo wins over mute
- * groups the usual way: if anything is soloed, only soloed (and unmuted)
- * strips are heard.
+ * Mixes channel strips into one stereo bus buffer. Solo-in-place is
+ * per destination bus: if anything on THIS bus is soloed, only soloed
+ * (and unmuted) strips are heard on it; other destinations (voice vs
+ * live) are unaffected. Mute silences the strip's main output on the
+ * bus; source meters still read the raw input tap in the engine.
  */
 export function mixStrips(inputs: ReadonlyArray<MixInput>, frames: number): Float32Array {
 	const out = new Float32Array(frames * 2);
@@ -188,10 +190,22 @@ export function validateRouting(profile: StudioProfile): Array<RoutingProblem> {
 		return false;
 	};
 
-	for (const bus of profile.buses) {
-		if ((edges.get(bus.id) ?? []).some((next) => reaches(next, bus.id))) {
-			problems.push({kind: 'cycle', routeId: null, message: `Bus ${bus.name} feeds back into itself`});
+	// Any node on a directed cycle (incl. self-loops) is feedback and
+	// must be warned about, never applied silently.
+	const cycleNodes = new Set<string>();
+	for (const route of profile.routes) {
+		if (!route.enabled) continue;
+		if (route.fromId === route.toId || reaches(route.toId, route.fromId)) {
+			cycleNodes.add(route.fromId);
 		}
+	}
+	for (const node of cycleNodes) {
+		const bus = profile.buses.find((candidate) => candidate.id === node);
+		problems.push({
+			kind: 'cycle',
+			routeId: null,
+			message: bus != null ? `Bus ${bus.name} feeds back into itself` : `Route from ${node} forms a feedback cycle`,
+		});
 	}
 	for (const source of profile.sources) {
 		if (source.kind === 'daw-share' && reaches(source.id, 'fluxer-voice')) {
