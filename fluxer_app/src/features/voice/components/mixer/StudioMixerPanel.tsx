@@ -131,6 +131,7 @@ interface StudioProfile {
 		mixerPeakHold?: '3s' | 'infinite' | 'none';
 		mixerPanelHeightPx?: number;
 		audioShareEnabled?: boolean;
+		audioShareDestination?: 'fluxer' | 'discord' | 'both';
 		[key: string]: unknown;
 	};
 	[key: string]: unknown;
@@ -659,8 +660,12 @@ function StudioMixerPanel() {
 				{profile != null && (
 					<ToggleButton
 						active={profile.settings.audioShareEnabled === true}
-						label={profile.settings.audioShareEnabled === true ? 'オーディオ共有中' : 'オーディオ共有'}
-						title="画面共有とは別枠の音声専用共有を開始/停止"
+						label={
+							profile.settings.audioShareEnabled === true
+								? `オーディオ共有中（${profile.settings.audioShareDestination === 'discord' ? 'Discord' : profile.settings.audioShareDestination === 'both' ? 'Fluxer+Discord' : 'Fluxer'}）`
+								: 'オーディオ共有'
+						}
+						title="画面共有とは別枠の音声専用共有を開始/停止（共有先は設定＞スタジオ＞オーディオ共有）"
 						onClick={() =>
 							edit((draft) => {
 								draft.settings.audioShareEnabled = draft.settings.audioShareEnabled !== true;
