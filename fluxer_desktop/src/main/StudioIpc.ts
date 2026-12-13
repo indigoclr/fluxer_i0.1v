@@ -32,7 +32,7 @@ import * as os from 'node:os';
 import {openStudioWindow} from '@electron/main/StudioWindow';
 import {IDLE_ACTIVITY, PowerManager, type ActivityState} from '@electron/studio/Activity';
 import {dbToGain} from '@electron/studio/Mixer';
-import type {StudioProfile} from '@electron/studio/Types';
+import {isBuiltinSlot, type StudioProfile} from '@electron/studio/Types';
 import {app, BrowserWindow, ipcMain} from 'electron';
 
 const logger = createChildLogger('StudioIpc');
@@ -285,7 +285,8 @@ function persistBlacklistedSlots(
 		let changed = false;
 		for (const slotId of slotIds) {
 			const slot = current.voiceFx.vst3Slots.find((candidate) => candidate.id === slotId);
-			if (slot == null) continue;
+			// Built-in inserts are never blacklisted (no file, cannot crash).
+			if (slot == null || isBuiltinSlot(slot)) continue;
 			const key = vst3BlacklistKey(slot);
 			if (!blacklist.has(key)) {
 				blacklist.add(key);
