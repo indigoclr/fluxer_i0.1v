@@ -37,7 +37,6 @@ import type {
 	NativeAudioStartResult,
 	NativeScreenCaptureLifecycleMessage,
 	SetDesktopTroubleshootingDisableHardwareAccelerationOptions,
-	SetDesktopTroubleshootingDisableModuleUpdatesOptions,
 	SpellcheckBundledDictionary,
 	SpellcheckEngine,
 	SpellcheckResolvedEngineInfo,
@@ -51,7 +50,6 @@ import type {
 	ThemeLocalFileReference,
 	TrayPresenceStatus,
 	TrayRuntimeStatePayload,
-	UpdaterDownloadOption,
 	VirtmicBackend,
 	VirtmicNode,
 	VoiceBackgroundMediaCacheRequest,
@@ -65,7 +63,7 @@ import type {DesktopKnownInstanceStorageAPI} from '@fluxer/desktop_ipc/src/Known
 import type {DesktopLegacyHarvest} from '@fluxer/desktop_ipc/src/LegacyHarvestContract';
 import type {DesktopLocalAppUploadProgress} from '@fluxer/desktop_ipc/src/LocalAppRouteContract';
 import type {DesktopRuntimeConfigAPI} from '@fluxer/desktop_ipc/src/LocalAppRuntimeContract';
-import type {DesktopModuleAPI, DesktopUpdateAPI} from '@fluxer/desktop_ipc/src/ModuleContract';
+import type {DesktopModuleAPI} from '@fluxer/desktop_ipc/src/ModuleContract';
 import type {OtherPlatformTemplateAPI} from '@fluxer/desktop_ipc/src/OtherPlatformTemplateContract';
 import type {DesktopStorageAPI} from '@fluxer/desktop_ipc/src/StorageContract';
 import type {VoiceEngineV2BridgeHardwareEncoderApi} from '@fluxer/voice_engine_v2/bridge';
@@ -86,7 +84,7 @@ export interface DesktopSource {
 
 export interface DesktopInfo {
 	version: string;
-	channel: 'stable' | 'canary';
+	channel: 'stable';
 	arch: string;
 	hardwareArch: string;
 	runningUnderRosetta: boolean;
@@ -100,7 +98,6 @@ export interface DesktopInfo {
 	portable: boolean;
 	flatpak: boolean;
 	flatpakAppId: string | null;
-	shellUpdates?: 'app' | 'download' | 'package-manager';
 	chromiumRuntime: ChromiumRuntimeInfo;
 }
 
@@ -131,7 +128,6 @@ export type TrayActionPayload =
 	| {action: 'toggle-mute'}
 	| {action: 'toggle-deafen'}
 	| {action: 'disconnect-voice'}
-	| {action: 'check-for-updates'}
 	| {action: 'switch-account'; accountKey: string}
 	| {action: 'open-account-switcher'}
 	| {action: 'toggle-custom-css'};
@@ -212,17 +208,6 @@ export interface DisplayMediaRequestInfo {
 	supportsLoopbackAudio?: boolean;
 }
 
-export interface UpdaterEvent {
-	type: 'checking' | 'available' | 'not-available' | 'downloaded' | 'progress' | 'error' | 'unsupported';
-	context?: 'user' | 'background' | 'focus';
-	version?: string | null;
-	message?: string;
-	reason?: 'platform' | 'unpackaged' | 'managed-package';
-	downloadUrl?: string;
-	sha256?: string | null;
-	downloadOptions?: Array<UpdaterDownloadOption>;
-}
-
 export interface DownloadResult {
 	success: boolean;
 	canceled?: boolean;
@@ -258,15 +243,11 @@ interface DesktopLegacyHarvestAPI {
 
 export interface ElectronAPI {
 	platform: 'darwin' | 'win32' | 'linux' | string;
-	buildChannel: 'stable' | 'canary' | 'development';
+	buildChannel: 'stable';
 	localDevelopmentInstanceUrl?: string | null;
 	offlineBuild?: boolean;
 	openExternal(url: string): Promise<void>;
 	downloadFile(url: string, suggestedName: string, sha256?: string | null): Promise<DownloadResult>;
-	onUpdaterEvent(callback: (event: UpdaterEvent) => void): () => void;
-	updaterCheck(context: 'user' | 'background'): Promise<void>;
-	updaterDownload?(context: 'user' | 'background'): Promise<void>;
-	updaterInstall?(): Promise<void>;
 	getDesktopSources(
 		types: Array<'screen' | 'window'>,
 		requestId?: string,
@@ -304,9 +285,6 @@ export interface ElectronAPI {
 	getDesktopTroubleshootingSettings?(): Promise<DesktopTroubleshootingSettings>;
 	setDesktopDisableHardwareAcceleration?(
 		options: SetDesktopTroubleshootingDisableHardwareAccelerationOptions,
-	): Promise<DesktopTroubleshootingSettings>;
-	setDesktopDisableModuleUpdates?(
-		options: SetDesktopTroubleshootingDisableModuleUpdatesOptions,
 	): Promise<DesktopTroubleshootingSettings>;
 	getStreamerModeCaptureAppStatus?(): Promise<StreamerModeCaptureAppStatus>;
 	getInitialDeepLink(): Promise<string | null>;
@@ -431,7 +409,6 @@ export interface ElectronAPI {
 	desktopInstanceCertificates?: DesktopInstanceCertificateAPI;
 	desktopLegacyHarvest?: DesktopLegacyHarvestAPI;
 	desktopModules?: DesktopModuleAPI;
-	desktopUpdate?: DesktopUpdateAPI;
 	reportLastRoute?: (routePath: string) => void;
 	setApiAttachmentAuthorization?: (apiEndpoint: string, token: string | null) => Promise<boolean>;
 	reportInstanceProductName?: (instanceKey: string, productName: string) => void;
