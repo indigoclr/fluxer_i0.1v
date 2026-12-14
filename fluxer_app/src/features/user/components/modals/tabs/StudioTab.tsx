@@ -37,8 +37,8 @@ import {useCallback, useEffect, useId, useRef, useState} from 'react';
  * (fluxer_desktop/src/main/StudioWindow.ts): engine status / silence /
  * latency, self-test + stereo test, DAW output share inputs,
  * mixer-wide settings only (strip/routing/insert editing lives in
- * the mixer panel), shared-input settings, direct-input-only insert chain (built-in + VST3; DAW/app/bus/master have no processing), scenes,
- * call-test (feature enable) panel, audio/publish + scene quality
+ * the mixer panel), shared-input settings, direct-input-only insert chain (built-in + VST3; DAW/app/bus/master have no processing),
+ * call-test (feature enable) panel, audio/publish + video quality
  * + track assignment settings, Discord Bot and portable status.
  *
  * Talks to the main process through the `fluxerStudio` preload bridge
@@ -112,21 +112,6 @@ interface Route {
 	muted?: boolean;
 	mainOutput?: boolean;
 	masterDestination?: string;
-}
-
-interface ScenePlacement {
-	sourceId: string;
-	visible: boolean;
-	x: number;
-	y: number;
-	width: number;
-	height: number;
-}
-
-interface Scene {
-	id: string;
-	name: string;
-	placements: Array<ScenePlacement>;
 }
 
 interface Vst3Slot {
@@ -228,8 +213,6 @@ interface StudioProfile {
 	strips: Array<ChannelStrip>;
 	buses: Array<StereoBus>;
 	routes: Array<Route>;
-	scenes: Array<Scene>;
-	activeSceneId: string | null;
 	masterInserts?: Array<Vst3Slot>;
 	voiceFx: {
 		inputDeviceId?: string | null;
@@ -369,9 +352,9 @@ interface PowerPlan {
 	/** Main-process quality controller output (the only controller). */
 	quality?: {
 		effectiveTier: QualityTierName;
-		sceneWidth: number;
-		sceneHeight: number;
-		sceneFps: number;
+		videoWidth: number;
+		videoHeight: number;
+		videoFps: number;
 		videoBitrateKbps: number;
 		meterFps: number;
 		previewFps?: number;
@@ -434,10 +417,10 @@ const STUDIO_SEEN_KEY = 'fluxer-studio-tab-seen';
 // ---- Low-spec quality tiers ----
 // SINGLE CONTROLLER: the main process (QualityTier.ts +
 // AutoTierController in StudioIpc) resolves the effective tier and caps
-// scene/video/meter values. This renderer only writes the user's tier
+// video/meter values. This renderer only writes the user's tier
 // selection / lock / heavy-effects choice and detected machine facts,
 // and displays main's effective tier from powerPlan().quality. It must
-// never sample load to degrade/recover, nor write scene/meter fields:
+// never sample load to degrade/recover, nor write video/meter fields:
 // two controllers used to fight over the same settings. The table below
 // is a display fallback until the first powerPlan reply arrives.
 
@@ -454,12 +437,12 @@ const TIER_LABELS: Record<QualityTierSetting, string> = {
 };
 const TIER_TABLE: Record<
 	QualityTierName,
-	{sceneWidth: number; sceneHeight: number; sceneFps: number; videoBitrateKbps: number; meterFps: number; pluginWarnAbove: number}
+	{videoWidth: number; videoHeight: number; videoFps: number; videoBitrateKbps: number; meterFps: number; pluginWarnAbove: number}
 > = {
-	high: {sceneWidth: 1920, sceneHeight: 1080, sceneFps: 60, videoBitrateKbps: 12000, meterFps: 60, pluginWarnAbove: 16},
-	balanced: {sceneWidth: 1920, sceneHeight: 1080, sceneFps: 30, videoBitrateKbps: 6000, meterFps: 30, pluginWarnAbove: 12},
-	low: {sceneWidth: 1280, sceneHeight: 720, sceneFps: 30, videoBitrateKbps: 2500, meterFps: 20, pluginWarnAbove: 8},
-	minimum: {sceneWidth: 854, sceneHeight: 480, sceneFps: 15, videoBitrateKbps: 1200, meterFps: 10, pluginWarnAbove: 4},
+	high: {videoWidth: 1920, videoHeight: 1080, videoFps: 60, videoBitrateKbps: 12000, meterFps: 60, pluginWarnAbove: 16},
+	balanced: {videoWidth: 1920, videoHeight: 1080, videoFps: 30, videoBitrateKbps: 6000, meterFps: 30, pluginWarnAbove: 12},
+	low: {videoWidth: 1280, videoHeight: 720, videoFps: 30, videoBitrateKbps: 2500, meterFps: 20, pluginWarnAbove: 8},
+	minimum: {videoWidth: 854, videoHeight: 480, videoFps: 15, videoBitrateKbps: 1200, meterFps: 10, pluginWarnAbove: 4},
 };
 
 const WEAK_GPU_PATTERN = /hd graphics|uhd graphics 6|llvmpipe|swiftshader|microsoft basic|mali-g[0-5]|adreno \(tm\) [0-5]/i;
@@ -730,8 +713,6 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 	const [foundIndex, setFoundIndex] = useState(0);
 	const [pluginFilter, setPluginFilter] = useState('');
 	const [scanStatus, setScanStatus] = useState('未スキャン');
-	// Scenes
-	const [newSceneName, setNewSceneName] = useState('');
 	// Call test panel
 	const [activity, setActivity] = useState({inCall: false, liveSharing: false, discordSending: false});
 	const [powerText, setPowerText] = useState('');
@@ -1073,7 +1054,7 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 	// ---- Low-spec quality tier: detection facts only ----
 	// Main resolves/applies the effective tier (single controller).
 	// Detection writes detected* facts; tier selection writes only
-	// qualityTier/lock/heavyEffectsOff. Scene/meter fields are never
+	// qualityTier/lock/heavyEffectsOff. Video/meter fields are never
 	// written here.
 	const detectMachine = useCallback(
 		async (initial: boolean): Promise<void> => {
@@ -1406,7 +1387,7 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 	};
 
 	const resetSettings = async (): Promise<void> => {
-		if (!window.confirm('マスター・ミキサー表示設定を初期化しますか？ プリセット・シーン・画質・Discord・品質ティア・ルーティングは保持。Ctrl+Z可。')) return;
+		if (!window.confirm('マスター・ミキサー表示設定を初期化しますか？ プリセット・画質・Discord・品質ティア・ルーティングは保持。Ctrl+Z可。')) return;
 		update((next) => {
 		next.settings = {
 			...next.settings,
@@ -1462,7 +1443,7 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 	const pluginWarnAbove = mainQuality?.pluginWarnAbove ?? TIER_TABLE[displayedTier].pluginWarnAbove;
 	const onTierSelectionChange = (value: QualityTierSetting): void => {
 		// Selection only: main resolves caps/degrade from this + detected
-		// facts. Writing scene/meter fields here was the second controller.
+		// facts. Writing video/meter fields here was the second controller.
 		update((draft) => {
 			draft.settings.qualityTier = value;
 		});
@@ -1969,7 +1950,7 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 				</>}
 					outputExtras={<>
 				<Section id="studio-tracks" title="出力（Master OUT）">
-					<Note>全トラックはMasterIN（Out）へ集約し、Master OUTがFluxer（Voice＋Live別トラック）とDiscordへ同時に出力。マイクテスト返しも同信号。音声共有は指定アウトプットを画面共有（画面なし）で直接共有し、開始・停止と指定はミキサーのAudio。</Note>
+					<Note>全トラックはMasterIN（Out）へ集約し、Master OUTがFluxer（Voice＋Live別トラック）とDiscordへ同時に出力。マイクテスト返しも同信号。音声共有は指定アウトプットを画面共有（画面なし）で直接共有し、開始・停止と指定は画面共有ピッカーのスタジオタブとミキサーのAudio（同一状態）。</Note>
 					<Note>AEC常時無効。自アプリ音の除外は維持。</Note>
 					<Note>レートはデバイス追従（内部48kHz）。デバイス・音量は音声設定。</Note>
 					<label className={styles.label}>
@@ -2008,7 +1989,7 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 						onChange={(v) => void applyActivity({...activity, inCall: v})}
 					/>
 					<Check
-						label="Live共有中（DAWキャプチャ・シーン合成 有効）"
+						label="Live共有中（DAWキャプチャ 有効）"
 						checked={activity.liveSharing}
 						onChange={(v) => void applyActivity({...activity, liveSharing: v})}
 					/>
@@ -2060,7 +2041,7 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 					data-flx="user.studio-tab.video-settings-section"
 					sourceExtras={<>
 								<Section id="studio-screen-share" title="画面共有" defaultOpen>
-					<Note>開始・停止はピッカー。範囲はドラッグ枠指定、シーンのみ。</Note>
+					<Note>開始・停止はピッカー。範囲はドラッグ枠指定。</Note>
 					<div className={styles.row}>
 						<Btn big onClick={() => { void import('@app/features/voice/components/modals/ScreenSharePickerModal').then((m) => m.openScreenSharePickerModal()); }}>画面共有ピッカーを開く</Btn>
 					</div>
@@ -2070,130 +2051,6 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 							? `前回の範囲: ${settings.screenShareRegionWidth} × ${settings.screenShareRegionHeight} px`
 							: '範囲はまだ指定されていません。'}
 					</Note>
-				</Section>
-				<Section id="studio-scene" title="シーン">
-					{profile.scenes.length ? (
-						profile.scenes.map((scene, si) => (
-							<div key={scene.id} className={styles.card}>
-								<div className={styles.row}>
-									<span>{profile.activeSceneId === scene.id ? '●' : '○'}</span>
-									<input
-										className={styles.input}
-										type="text"
-										value={scene.name}
-										onChange={(e) =>
-											update((draft) => {
-												draft.scenes[si]!.name = e.target.value;
-											})
-										}
-									/>
-									<Btn
-										onClick={() =>
-											update((draft) => {
-												const removed = draft.scenes.splice(si, 1)[0]!;
-												if (draft.activeSceneId === removed.id) {
-													draft.activeSceneId = draft.scenes.length ? draft.scenes[0]!.id : null;
-												}
-											})
-										}
-									>
-										シーン削除
-									</Btn>
-								</div>
-								{scene.placements.length ? (
-									scene.placements.map((placement, pi) => (
-										<div key={pi} className={styles.row}>
-											<Check
-												label="表示"
-												checked={placement.visible}
-												onChange={(v) =>
-													update((draft) => {
-														draft.scenes[si]!.placements[pi]!.visible = v;
-													})
-												}
-											/>
-											<select
-												className={styles.select}
-												value={placement.sourceId}
-												onChange={(e) =>
-													update((draft) => {
-														draft.scenes[si]!.placements[pi]!.sourceId = e.target.value;
-													})
-												}
-											>
-												{profile.sources.map((src) => (
-													<option key={src.id} value={src.id}>
-														{src.name} ({src.kind})
-													</option>
-												))}
-											</select>
-											<Btn
-												onClick={() =>
-													update((draft) => {
-														draft.scenes[si]!.placements.splice(pi, 1);
-													})
-												}
-											>
-												ソース削除
-											</Btn>
-										</div>
-									))
-								) : (
-									<Note>ソース未配置</Note>
-								)}
-								<div className={styles.row}>
-									<Btn
-										onClick={() =>
-											update((draft) => {
-												const draftScene = draft.scenes[si]!;
-												const source =
-													draft.sources.find(
-														(src) => !draftScene.placements.some((pl) => pl.sourceId === src.id),
-													) || draft.sources[0];
-												if (!source) return;
-												draftScene.placements.push({
-													sourceId: source.id,
-													visible: true,
-													x: 0,
-													y: 0,
-													width: 1920,
-													height: 1080,
-												});
-											})
-										}
-									>
-										ソースを追加
-									</Btn>
-								</div>
-							</div>
-						))
-					) : (
-						<Note>シーン未作成</Note>
-					)}
-					<label className={styles.label}>
-						新しいシーン名
-						<input
-							className={styles.input}
-							type="text"
-							placeholder="シーン名"
-							value={newSceneName}
-							onChange={(e) => setNewSceneName(e.target.value)}
-						/>
-					</label>
-					<div className={styles.row}>
-						<Btn
-							onClick={() => {
-								const name = newSceneName.trim() || `シーン ${profile.scenes.length + 1}`;
-								update((draft) => {
-									draft.scenes.push({id: `scene-${Date.now()}`, name, placements: []});
-								});
-								setNewSceneName('');
-							}}
-						>
-							シーンを追加
-						</Btn>
-					</div>
-					{msg('scenes')}
 				</Section>
 				</>}
 					qualityExtras={<>
@@ -2240,22 +2097,22 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 						onChange={(v) => setSetting('qualityTierLocked', v)}
 					/>
 					<Check
-						label="重い演出をオフ（シーン演出・アニメーション等）"
+						label="重い演出をオフ（アニメーション等）"
 						checked={settings.heavyEffectsOff ?? false}
 						onChange={(v) => setSetting('heavyEffectsOff', v)}
 					/>
 					<p className={styles.note} role="status">
 						現在の有効ティア: {TIER_LABELS[displayedTier]}（
-						{mainQuality?.sceneWidth ?? TIER_TABLE[displayedTier].sceneWidth}x{mainQuality?.sceneHeight ?? TIER_TABLE[displayedTier].sceneHeight} /{' '}
-						{mainQuality?.sceneFps ?? TIER_TABLE[displayedTier].sceneFps}fps / {mainQuality?.videoBitrateKbps ?? TIER_TABLE[displayedTier].videoBitrateKbps}kbps /
+						{mainQuality?.videoWidth ?? TIER_TABLE[displayedTier].videoWidth}x{mainQuality?.videoHeight ?? TIER_TABLE[displayedTier].videoHeight} /{' '}
+						{mainQuality?.videoFps ?? TIER_TABLE[displayedTier].videoFps}fps / {mainQuality?.videoBitrateKbps ?? TIER_TABLE[displayedTier].videoBitrateKbps}kbps /
 						メーター{mainQuality?.meterFps ?? TIER_TABLE[displayedTier].meterFps}fps）
 						{mainQuality?.reason || settings.currentTierReason
 							? ` — 理由: ${mainQuality?.reason || settings.currentTierReason}`
 							: ''}
 					</p>
 					<Note>
-						上限として適用: 画面共有・カメラ {mainQuality?.sceneWidth ?? TIER_TABLE[displayedTier].sceneWidth}x
-						{mainQuality?.sceneHeight ?? TIER_TABLE[displayedTier].sceneHeight} / {mainQuality?.sceneFps ?? TIER_TABLE[displayedTier].sceneFps}fps /{' '}
+						上限として適用: 画面共有・カメラ {mainQuality?.videoWidth ?? TIER_TABLE[displayedTier].videoWidth}x
+						{mainQuality?.videoHeight ?? TIER_TABLE[displayedTier].videoHeight} / {mainQuality?.videoFps ?? TIER_TABLE[displayedTier].videoFps}fps /{' '}
 						{mainQuality?.videoBitrateKbps ?? TIER_TABLE[displayedTier].videoBitrateKbps}kbps、プレビュー{mainQuality?.previewFps ?? '-'}fps、
 						simulcast {mainQuality?.simulcastLayers ?? '-'}層、アニメーション
 						{mainQuality?.animationsEnabled === false ? 'オフ' : 'オン'}（設定値は書き換えず、使用時に上限で抑えます）
