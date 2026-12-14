@@ -42,17 +42,41 @@ const REMOTE_SPEAKING_ANALYSER_HANDLES_CAP = 256;
 
 interface AnalyserHandle {
 	identity: string;
+	/** Map key: identity + publication source (mic vs Mix/screen audio). */
+	key: string;
+	/** Only microphone tracks drive speaking state; other audio is meter-only. */
+	speaking: boolean;
 	track: MediaStreamTrack;
 	source: MediaStreamAudioSourceNode;
 	analyser: AnalyserNode;
+	/** Per-channel L/R analysers via splitter (stereo receive meter). */
+	splitter: ChannelSplitterNode | null;
+	analyserLeft: AnalyserNode | null;
+	analyserRight: AnalyserNode | null;
 	samples: Float32Array<ArrayBuffer>;
+	samplesLeft: Float32Array<ArrayBuffer>;
+	samplesRight: Float32Array<ArrayBuffer>;
+	leftDb: number | null;
+	rightDb: number | null;
 	nextTickAtMs: number;
+}
+
+export interface RemoteStereoLevel {
+	identity: string;
+	key: string;
+	leftDb: number | null;
+	rightDb: number | null;
 }
 
 class VoiceEngineV2AppRemoteSpeakingAdapter {
 	private audioContext: AudioContext | null = null;
 	private audioContextIsShared = false;
 	private analysers = new Map<string, AnalyserHandle>();
+
+	/** Per-remote L/R receive levels (dBFS peak-ish RMS), null = no signal yet. */
+	getStereoLevels(): Array<RemoteStereoLevel> {
+		return [...this.analysers.values()].map((h) => ({identity: h.identity, key: h.key, leftDb: h.leftDb, rightDb: h.rightDb}));
+	}
 	private hydratedRoom: Room | null = null;
 	private machineSnapshot: VoiceRemoteSpeakingSnapshot = createVoiceRemoteSpeakingSnapshot();
 	private autoScheduleTimerId: number | null = null;
@@ -131,13 +155,14 @@ class VoiceEngineV2AppRemoteSpeakingAdapter {
 			'remote speaking analyser registry exceeded cap',
 		);
 		if (participant.isLocal) return;
-		if (publication.source !== VoiceTrackSource.Microphone) return;
 		if (track.kind !== VoiceTrackKind.Audio) return;
+		const speaking = publication.source === VoiceTrackSource.Microphone;
 		const audioTrack = track as RemoteAudioTrack;
 		const mediaStreamTrack = audioTrack.mediaStreamTrack;
 		if (!mediaStreamTrack || mediaStreamTrack.readyState === 'ended') return;
 		const identity = participant.identity;
-		const existing = this.analysers.get(identity);
+		const key = `${identity}|${String(publication.source)}`;
+		const existing = this.analysers.get(key);
 		if (existing && existing.track === mediaStreamTrack) {
 			return;
 		}
@@ -155,20 +180,49 @@ class VoiceEngineV2AppRemoteSpeakingAdapter {
 		}
 		try {
 			const source = ctx.createMediaStreamSource(new MediaStream([mediaStreamTrack]));
+			source.channelCount = 2;
+			source.channelCountMode = 'explicit';
+			source.channelInterpretation = 'speakers';
 			const analyser = createSpeakingAnalyser(ctx);
 			source.connect(analyser);
+			// L/R split so a stereo remote is metered per channel and
+			// never judged from a mono downmix.
+			let splitter: ChannelSplitterNode | null = null;
+			let analyserLeft: AnalyserNode | null = null;
+			let analyserRight: AnalyserNode | null = null;
+			try {
+				splitter = ctx.createChannelSplitter(2);
+				analyserLeft = createSpeakingAnalyser(ctx);
+				analyserRight = createSpeakingAnalyser(ctx);
+				source.connect(splitter);
+				splitter.connect(analyserLeft, 0);
+				splitter.connect(analyserRight, 1);
+			} catch {
+				splitter = null;
+				analyserLeft = null;
+				analyserRight = null;
+			}
 			const handle: AnalyserHandle = {
 				identity,
+				key,
+				speaking,
 				track: mediaStreamTrack,
 				source,
 				analyser,
+				splitter,
+				analyserLeft,
+				analyserRight,
 				samples: createSpeakingSamples(),
+				samplesLeft: createSpeakingSamples(),
+				samplesRight: createSpeakingSamples(),
+				leftDb: null,
+				rightDb: null,
 				nextTickAtMs: this.nowMs() + SPEAKING_ANALYSER_INTERVAL_MS,
 			};
-			this.analysers.set(identity, handle);
-			this.applyCommands(this.transition({type: 'remote.attach', identity, track: mediaStreamTrack}));
+			this.analysers.set(key, handle);
+			if (speaking) this.applyCommands(this.transition({type: 'remote.attach', identity, track: mediaStreamTrack}));
 			this.ensureAutoSchedule();
-			assert.ok(this.analysers.has(identity), 'attachIfApplicable post-condition: handle registered');
+			assert.ok(this.analysers.has(key), 'attachIfApplicable post-condition: handle registered');
 		} catch (error) {
 			logger.warn('Failed to attach remote analyser', {identity, error});
 		}
@@ -176,10 +230,12 @@ class VoiceEngineV2AppRemoteSpeakingAdapter {
 
 	detachByIdentity(identity: string): void {
 		assertNonEmptyString(identity, 'detachByIdentity.identity');
-		const handle = this.analysers.get(identity);
-		if (!handle) return;
-		this.disposeHandle(handle);
-		this.analysers.delete(identity);
+		const handles = [...this.analysers.values()].filter((h) => h.identity === identity);
+		if (handles.length === 0) return;
+		for (const handle of handles) {
+			this.disposeHandle(handle);
+			this.analysers.delete(handle.key);
+		}
 		this.applyCommands(this.transition({type: 'remote.detach', identity}));
 		if (this.analysers.size === 0) {
 			this.closeAudioContext();
@@ -193,8 +249,7 @@ class VoiceEngineV2AppRemoteSpeakingAdapter {
 		assertObjectLike<RemoteTrackPublication>(publication, 'detachIfTrackMatches.publication');
 		assertNonEmptyString(participant.identity, 'detachIfTrackMatches.participant.identity');
 		if (participant.isLocal) return;
-		if (publication.source !== VoiceTrackSource.Microphone) return;
-		const handle = this.analysers.get(participant.identity);
+		const handle = this.analysers.get(`${participant.identity}|${String(publication.source)}`);
 		if (!handle) return;
 		const track = publication.track as RemoteAudioTrack | undefined;
 		if (!track || track.mediaStreamTrack === handle.track) {
@@ -253,7 +308,7 @@ class VoiceEngineV2AppRemoteSpeakingAdapter {
 			}
 		}
 		for (const handle of expired) {
-			if (this.analysers.get(handle.identity) !== handle) continue;
+			if (this.analysers.get(handle.key) !== handle) continue;
 			this.processHandleTick(handle, nowMs);
 		}
 		assert.ok(this.analysers.size <= sizeBefore, 'tickHost post-condition: handles only removed');
@@ -264,8 +319,8 @@ class VoiceEngineV2AppRemoteSpeakingAdapter {
 		assertNonNegativeFinite(nowMs, 'processHandleTick.nowMs');
 		if (handle.track.readyState === 'ended') {
 			this.disposeHandle(handle);
-			this.analysers.delete(handle.identity);
-			this.applyCommands(
+			this.analysers.delete(handle.key);
+			if (handle.speaking) this.applyCommands(
 				this.transition({
 					type: 'remote.tick',
 					identity: handle.identity,
@@ -282,7 +337,17 @@ class VoiceEngineV2AppRemoteSpeakingAdapter {
 		}
 		handle.analyser.getFloatTimeDomainData(handle.samples);
 		const rms = computeTimeDomainRms(handle.samples);
-		this.applyCommands(this.transition({type: 'remote.tick', identity: handle.identity, rms, nowMs}));
+		const toDb = (v: number) => (v > 0 ? Math.max(-120, 20 * Math.log10(v)) : null);
+		if (handle.analyserLeft && handle.analyserRight) {
+			handle.analyserLeft.getFloatTimeDomainData(handle.samplesLeft);
+			handle.analyserRight.getFloatTimeDomainData(handle.samplesRight);
+			handle.leftDb = toDb(computeTimeDomainRms(handle.samplesLeft));
+			handle.rightDb = toDb(computeTimeDomainRms(handle.samplesRight));
+		} else {
+			handle.leftDb = toDb(rms);
+			handle.rightDb = handle.leftDb;
+		}
+		if (handle.speaking) this.applyCommands(this.transition({type: 'remote.tick', identity: handle.identity, rms, nowMs}));
 		handle.nextTickAtMs = nowMs + SPEAKING_ANALYSER_INTERVAL_MS;
 	}
 
@@ -294,6 +359,9 @@ class VoiceEngineV2AppRemoteSpeakingAdapter {
 		}
 		try {
 			handle.analyser.disconnect();
+			handle.splitter?.disconnect();
+			handle.analyserLeft?.disconnect();
+			handle.analyserRight?.disconnect();
 		} catch (error) {
 			logger.debug('Failed to disconnect remote analyser node', {identity: handle.identity, error});
 		}
