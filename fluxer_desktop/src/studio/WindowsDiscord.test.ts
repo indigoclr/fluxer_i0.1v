@@ -202,11 +202,33 @@ describe('activity power management', () => {
 	});
 
 	it('monitor mode (studio UI visible) captures for meters outside a call', () => {
-		const monitor = powerPlanFor({...IDLE_ACTIVITY, studioUiVisible: true});
+		const monitor = powerPlanFor({...IDLE_ACTIVITY, studioUiVisible: true, metersVisible: true});
 		expect(monitor.dawCaptureActive).toBe(true);
 		expect(monitor.voiceFxActive).toBe(true);
 		expect(monitor.meterFps).toBeGreaterThan(0);
 		expect(monitor.discordAdapterActive).toBe(false);
+	});
+
+	it('invisible meters stop display only; audio processing continues', () => {
+		// Minimized/background/stored: studio UI still open (monitor
+		// capture + chain keep running) but no meter on screen.
+		const hidden = powerPlanFor({...IDLE_ACTIVITY, inCall: true, studioUiVisible: true, metersVisible: false});
+		expect(hidden.meterFps).toBe(0);
+		expect(hidden.vst3Active).toBe(true);
+		expect(hidden.voiceFxActive).toBe(true);
+		expect(hidden.dawCaptureActive).toBe(true);
+		const agg = new ActivityAggregator();
+		agg.update({source: 'mixer', studioUiVisible: true, metersVisible: true});
+		expect(agg.state.metersVisible).toBe(true);
+		// Background: meters off, monitor/audio ownership unchanged.
+		const background = agg.update({source: 'mixer', metersVisible: false});
+		expect(background.metersVisible).toBe(false);
+		expect(background.studioUiVisible).toBe(true);
+		// Another visible surface keeps meters running.
+		agg.update({source: 'settings', studioUiVisible: true, metersVisible: true});
+		expect(agg.update({source: 'mixer', studioUiVisible: false}).metersVisible).toBe(true);
+		// Closing the last surface stops its meters too.
+		expect(agg.update({source: 'settings', studioUiVisible: false}).metersVisible).toBe(false);
 	});
 
 	it('voice connection owns inCall; UI surfaces cannot clear it', () => {
