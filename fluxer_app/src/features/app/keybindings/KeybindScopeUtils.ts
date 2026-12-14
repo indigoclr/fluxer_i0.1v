@@ -17,6 +17,9 @@ const VOICE_CALL_FULLSCREEN_ALLOWED_ACTIONS = new Set<KeybindCommand>([
 	'voice_disconnect',
 	'studio_toggle_mixer',
 	'studio_toggle_discord_mode',
+	'studio_open_discord_settings',
+	'studio_mixer_undo',
+	'studio_mixer_redo',
 ]);
 export const isKeybindAllowedDuringVoiceCallFullscreen = (action: KeybindCommand): boolean =>
 	VOICE_CALL_FULLSCREEN_ALLOWED_ACTIONS.has(action);
