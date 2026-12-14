@@ -23,6 +23,7 @@ use std::ffi::{c_char, c_void, OsStr};
 use std::os::windows::ffi::OsStrExt;
 use windows::core::GUID;
 use windows::Win32::Foundation::{FreeLibrary, HINSTANCE, HMODULE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{UpdateWindow, COLOR_WINDOW, HBRUSH};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryExW, LOAD_WITH_ALTERED_SEARCH_PATH};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -862,9 +863,16 @@ unsafe extern "system" fn frame_resize_view(this: *mut c_void, view: *mut c_void
     if rect.is_null() { return 2; }
     let (width, height) = ((*rect).right - (*rect).left, (*rect).bottom - (*rect).top);
     if let Some(hwnd) = frame.hwnd {
+        // rect is the client size; convert to outer frame size or
+        // the window shrinks by the frame on every resize.
+        let mut outer = RECT {
+            left: 0, top: 0,
+            right: width.clamp(200, 2400), bottom: height.clamp(150, 1600),
+        };
+        let _ = AdjustWindowRectEx(&mut outer, WS_OVERLAPPEDWINDOW, false, WINDOW_EX_STYLE::default());
         let _ = SetWindowPos(
             HWND(hwnd as *mut c_void), None, 0, 0,
-            width.clamp(200, 2400), height.clamp(150, 1600),
+            outer.right - outer.left, outer.bottom - outer.top,
             SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
         );
     }
@@ -1165,6 +1173,20 @@ impl Drop for crate::vst3::ComGuard {
     }
 }
 
+/// Per-monitor DPI awareness, set once before any editor/vendor
+/// window exists in this process. Without it plug-in child windows
+/// are bitmap-scaled and offset on scaled displays.
+pub fn init_dpi_awareness() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| unsafe {
+        extern "system" {
+            fn SetProcessDpiAwarenessContext(value: isize) -> i32;
+        }
+        // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4
+        let _ = SetProcessDpiAwarenessContext(-4);
+    });
+}
+
 /// Module cache: InitDll must run once after the first LoadLibrary
 /// (before GetPluginFactory) and ExitDll once before the final
 /// FreeLibrary, even when several slots share one DLL (WaveShell).
@@ -1394,11 +1416,13 @@ pub fn scan_plugin(path: &str) -> Result<serde_json::Value, String> {
     }))
 }
 
-/// Editor/controller state shared with the dedicated editor
-/// thread, which owns the HWND and its message pump (a window's
-/// messages only arrive on the thread that created it; the old
-/// code created the window on the audio loop and pumped on
-/// another thread, so editors could not receive input).
+/// Editor/controller state shared with the plug-in's persistent UI
+/// thread. That thread loads and initializes the component, creates
+/// the controller/view/HWND and pumps messages for the plug-in's
+/// whole life: VST3 GUI objects capture their creating thread
+/// (timers, async updates, peer creation), so initializing on a
+/// throwaway preload thread that then exits/OleUninitializes left
+/// editors unable to open even though audio loading worked.
 pub struct EditorShared {
     factory: *mut c_void,
     host: *mut c_void,
@@ -1415,6 +1439,12 @@ pub struct EditorShared {
     slot_id: String,
     always_on_top: bool,
     position: Option<(i32, i32)>,
+    processor: *mut c_void,
+    input_events: *mut c_void,
+    output_events: *mut c_void,
+    dll_path: String,
+    editor_opening: bool,
+    torn_down: bool,
 }
 
 // COM pointers are only dereferenced under the shared Mutex or on
@@ -1430,7 +1460,9 @@ pub struct WindowsPlugin {
     component: *mut c_void,
     processor: *mut c_void,
     editor: std::sync::Arc<std::sync::Mutex<EditorShared>>,
-    editor_thread: Option<std::thread::JoinHandle<()>>,
+    ui_tx: Option<std::sync::mpsc::Sender<UiJob>>,
+    ui_thread_id: u32,
+    ui_thread: Option<std::thread::JoinHandle<()>>,
     restart_flags: std::sync::Arc<std::sync::atomic::AtomicI32>,
     name: String,
     /// Main-bus channel counts after arrangement negotiation
@@ -1465,7 +1497,61 @@ const K_OUTPUT: i32 = 1;
 const SPEAKER_STEREO: u64 = 0x3; // kSpeakerL | kSpeakerR
 const SPEAKER_MONO: u64 = 0x4; // kSpeakerC
 
+/// Jobs for a plug-in's persistent UI thread (see EditorShared).
+enum UiJob {
+    OpenEditor { always_on_top: bool, position: Option<(i32, i32)> },
+    CloseEditor,
+    SetAlwaysOnTop(bool),
+    Shutdown(std::sync::mpsc::Sender<()>),
+}
+
+const WM_UI_JOB: u32 = WM_APP + 1;
+
+fn wake_ui_thread(thread_id: u32) {
+    if thread_id != 0 {
+        unsafe {
+            extern "system" {
+                fn PostThreadMessageW(thread_id: u32, message: u32, wparam: usize, lparam: isize) -> i32;
+            }
+            let _ = PostThreadMessageW(thread_id, WM_UI_JOB, 0, 0);
+        }
+    }
+}
+
+/// Load on the plug-in's own persistent UI thread and keep that
+/// thread pumping for controller/editor/teardown. The caller
+/// (preload thread) only waits for the load result; process()
+/// still runs on the audio loop.
 pub fn load_plugin(slot: &SlotConfig) -> Result<LoadedPlugin, String> {
+    init_dpi_awareness();
+    let (job_tx, job_rx) = std::sync::mpsc::channel::<UiJob>();
+    let (load_tx, load_rx) = std::sync::mpsc::channel::<Result<LoadedPlugin, String>>();
+    let thread_id = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let thread_id_writer = thread_id.clone();
+    let slot = slot.clone();
+    let thread = std::thread::Builder::new()
+        .name(format!("vst3-ui-{}", slot.name))
+        .spawn(move || ui_thread_main(slot, job_rx, load_tx, thread_id_writer))
+        .map_err(|error| format!("plug-in UI thread spawn failed: {error} (stage=ui-thread)"))?;
+    match load_rx.recv() {
+        Ok(Ok(mut plugin)) => {
+            plugin.inner.ui_tx = Some(job_tx);
+            plugin.inner.ui_thread_id = thread_id.load(std::sync::atomic::Ordering::SeqCst);
+            plugin.inner.ui_thread = Some(thread);
+            Ok(plugin)
+        }
+        Ok(Err(error)) => {
+            let _ = thread.join();
+            Err(error)
+        }
+        Err(_) => {
+            let _ = thread.join();
+            Err("plug-in UI thread died during load (stage=ui-thread)".into())
+        }
+    }
+}
+
+fn load_plugin_inner(slot: &SlotConfig) -> Result<LoadedPlugin, String> {
     let factory = load_factory(&slot.path)
         .map_err(|error| format!("{error} (stage=load-library path={})", slot.path))?;
     let classes = factory_classes(&factory);
@@ -1711,6 +1797,8 @@ pub fn load_plugin(slot: &SlotConfig) -> Result<LoadedPlugin, String> {
                     std::sync::Arc::new(std::sync::atomic::AtomicI32::new(0));
                 let param_edits = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
                 let handler = component_handler(restart_flags.clone(), param_edits.clone());
+                let input_events = empty_event_list();
+                let output_events = empty_event_list();
                 WindowsPlugin {
                     module: factory.module,
                     dll_path: factory.dll_path.clone(),
@@ -1735,8 +1823,16 @@ pub fn load_plugin(slot: &SlotConfig) -> Result<LoadedPlugin, String> {
                         slot_id: slot.id.clone(),
                         always_on_top: false,
                         position: None,
+                        processor,
+                        input_events,
+                        output_events,
+                        dll_path: factory.dll_path.clone(),
+                        editor_opening: false,
+                        torn_down: false,
                     })),
-                    editor_thread: None,
+                    ui_tx: None,
+                    ui_thread_id: 0,
+                    ui_thread: None,
                     restart_flags,
                     name,
                     in_channels,
@@ -1751,8 +1847,8 @@ pub fn load_plugin(slot: &SlotConfig) -> Result<LoadedPlugin, String> {
                     out_right: vec![0.0; MAX_BLOCK],
                     silence: vec![0.0; MAX_BLOCK],
                     aux_out: vec![0.0; MAX_BLOCK * 64],
-                    input_events: empty_event_list(),
-                    output_events: empty_event_list(),
+                    input_events,
+                    output_events,
                     process_samples: 0,
                 }
             },
@@ -1936,50 +2032,37 @@ impl WindowsPlugin {
         }
     }
 
-    pub fn open_editor(&mut self, always_on_top: bool, position: Option<(i32, i32)>) -> Result<(), String> {
-        if let Ok(mut guard) = self.editor.try_lock() {
-            guard.always_on_top = always_on_top;
-            if position.is_some() { guard.position = position; }
-            if let Some(hwnd) = guard.editor_hwnd {
-                // Already open: focus it (multiple popups, one per slot).
-                unsafe {
-                    let hwnd = HWND(hwnd as *mut c_void);
-                    let _ = ShowWindow(hwnd, SW_RESTORE);
-                    let _ = SetForegroundWindow(hwnd);
-                    apply_topmost(hwnd, always_on_top);
-                }
-                return Ok(());
+    fn send_ui_job(&self, job: UiJob) -> Result<(), String> {
+        match &self.ui_tx {
+            Some(tx) => {
+                tx.send(job)
+                    .map_err(|_| "plug-in UI thread is gone (stage=ui-thread)".to_string())?;
+                wake_ui_thread(self.ui_thread_id);
+                Ok(())
             }
+            None => Err("plug-in UI thread not started (stage=ui-thread)".into()),
         }
-        if self.editor_thread.as_ref().is_some_and(|thread| !thread.is_finished()) {
-            return Ok(());
-        }
-        self.editor_thread = None;
-        // Dedicated editor thread owns controller creation, the
-        // HWND, view attach and the message pump. The audio loop
-        // never blocks on editor creation or plugin GUI code.
-        let shared = self.editor.clone();
-        let thread = std::thread::Builder::new()
-            .name(format!("vst3-editor-{}", self.name))
-            .spawn(move || editor_thread_main(shared))
-            .map_err(|error| format!("editor thread spawn failed: {error}"))?;
-        self.editor_thread = Some(thread);
-        Ok(())
+    }
+    /// True while an editor window is open or being created; the
+    /// chain rebuild must keep such slots loaded even when idle.
+    pub fn has_editor(&self) -> bool {
+        self.editor
+            .try_lock()
+            .map(|guard| guard.editor_hwnd.is_some() || guard.editor_opening)
+            .unwrap_or(true)
+    }
+    pub fn open_editor(&mut self, always_on_top: bool, position: Option<(i32, i32)>) -> Result<(), String> {
+        // Controller/view/HWND creation happens on the plug-in UI
+        // thread that initialized the component; the audio loop
+        // never blocks on vendor GUI code. Success/failure arrives
+        // as editor-opened / editor-failed events with the stage.
+        self.send_ui_job(UiJob::OpenEditor { always_on_top, position })
     }
     pub fn close_editor(&mut self) {
-        if let Ok(guard) = self.editor.lock() {
-            if let Some(hwnd) = guard.editor_hwnd {
-                unsafe { let _ = PostMessageW(HWND(hwnd as *mut c_void), WM_CLOSE, WPARAM(0), LPARAM(0)); }
-            }
-        }
+        let _ = self.send_ui_job(UiJob::CloseEditor);
     }
     pub fn set_always_on_top(&mut self, always_on_top: bool) {
-        if let Ok(mut guard) = self.editor.lock() {
-            guard.always_on_top = always_on_top;
-            if let Some(hwnd) = guard.editor_hwnd {
-                unsafe { apply_topmost(HWND(hwnd as *mut c_void), always_on_top); }
-            }
-        }
+        let _ = self.send_ui_job(UiJob::SetAlwaysOnTop(always_on_top));
     }
 }
 unsafe fn apply_topmost(hwnd: HWND, always_on_top: bool) {
@@ -2006,10 +2089,13 @@ fn ensure_controller(shared: &mut EditorShared) -> Result<*mut c_void, String> {
             separated = true;
             let component_vtable = &**(shared.component as *const *const IComponentVTable);
             let mut controller_cid: Tuid = [0; 16];
-            if (component_vtable.get_controller_class_id)(shared.component, &mut controller_cid)
-                != K_RESULT_OK
-            {
-                return Err("getControllerClassId failed; plugin has no edit controller".into());
+            let cid_result =
+                (component_vtable.get_controller_class_id)(shared.component, &mut controller_cid);
+            if cid_result != K_RESULT_OK || !crate::vst3::controller_cid_valid(&controller_cid) {
+                return Err(format!(
+                    "no-controller: getControllerClassId result={cid_result} cidValid={}",
+                    crate::vst3::controller_cid_valid(&controller_cid)
+                ));
             }
             let factory_vtable = &**(shared.factory as *const *const IPluginFactoryVTable);
             let mut controller: *mut c_void = std::ptr::null_mut();
@@ -2020,14 +2106,19 @@ fn ensure_controller(shared: &mut EditorShared) -> Result<*mut c_void, String> {
                 &mut controller,
             );
             if result != K_RESULT_OK || controller.is_null() {
-                return Err(format!("createInstance(IEditController) failed ({result})"));
+                return Err(format!(
+                    "create-controller: createInstance(IEditController) result={result} controllerCid={}",
+                    tuid_to_hex(&controller_cid)
+                ));
             }
             let controller_vtable = &**(controller as *const *const IEditControllerVTable);
             // Same host context as factory/component, consistently.
             let initialize_result = (controller_vtable.initialize)(controller, shared.host);
             if initialize_result != K_RESULT_OK {
                 release(controller);
-                return Err(format!("IEditController::initialize failed result={initialize_result}"));
+                return Err(format!(
+                    "controller-initialize: IEditController::initialize result={initialize_result}"
+                ));
             }
             controller
         };
@@ -2081,182 +2172,451 @@ struct EditorWindowData {
 
 fn report_editor_error(slot_id: &str, stage: &str, detail: &str) {
     eprintln!("{}", serde_json::json!({
-        "type": "error", "slotId": slot_id,
+        "type": "editor-failed", "slotId": slot_id, "stage": stage,
         "message": format!("editor failed (stage={stage}): {detail}"),
     }));
 }
 
-fn editor_thread_main(shared: std::sync::Arc<std::sync::Mutex<EditorShared>>) {
-    // Editor windows / vendor GUIs require COM/OLE STA + a message
-    // pump on this thread.
-    let _com = init_com_sta();
-    // Create controller + view + window under the lock, pump
-    // without it, tear down under it again.
+fn show_editor_window(hwnd: HWND, always_on_top: bool) -> bool {
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        // Background-process windows lose the foreground race: a
+        // temporary topmost toggle plus BringWindowToTop makes the
+        // editor actually appear in front of the app window.
+        let _ = SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+        if !always_on_top {
+            let _ = SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+        }
+        let _ = BringWindowToTop(hwnd);
+        let _ = SetForegroundWindow(hwnd);
+        let _ = UpdateWindow(hwnd);
+        IsWindowVisible(hwnd).as_bool()
+    }
+}
+
+/// Open (or focus) the editor. Runs ONLY on the plug-in UI thread
+/// that loaded/initialized the component.
+fn open_editor_on_ui(
+    shared: &std::sync::Arc<std::sync::Mutex<EditorShared>>,
+    always_on_top: bool,
+    position: Option<(i32, i32)>,
+) {
+    let (slot_id, name, existing_hwnd) = {
+        let Ok(mut guard) = shared.lock() else { return };
+        guard.always_on_top = always_on_top;
+        if position.is_some() {
+            guard.position = position;
+        }
+        (guard.slot_id.clone(), guard.name.clone(), guard.editor_hwnd)
+    };
+    if let Some(hwnd) = existing_hwnd {
+        let hwnd = HWND(hwnd as *mut c_void);
+        let visible = show_editor_window(hwnd, always_on_top);
+        eprintln!("{}", serde_json::json!({
+            "type": "editor-opened", "slotId": slot_id, "name": name,
+            "hwnd": hwnd.0 as isize, "visible": visible, "focused": true,
+            "diagnostics": "stage=focus existing editor window",
+        }));
+        return;
+    }
+    if let Ok(mut guard) = shared.lock() {
+        guard.editor_opening = true;
+    }
+    let fail = |stage: &str, detail: &str| {
+        if let Ok(mut guard) = shared.lock() {
+            guard.editor_opening = false;
+        }
+        report_editor_error(&slot_id, stage, detail);
+    };
+    // Snapshot pointers, then create controller/view/window WITHOUT
+    // holding the lock: vendor GUI creation/popups can take seconds
+    // and the audio loop must not block on this lock.
+    let mut guard = {
+        let Ok(snapshot) = shared.lock() else { return };
+        EditorShared {
+            factory: snapshot.factory,
+            host: snapshot.host,
+            component: snapshot.component,
+            controller: snapshot.controller,
+            component_connection: snapshot.component_connection,
+            controller_connection: snapshot.controller_connection,
+            controller_separated: snapshot.controller_separated,
+            view: std::ptr::null_mut(),
+            frame: std::ptr::null_mut(),
+            editor_hwnd: None,
+            handler: snapshot.handler,
+            name: snapshot.name.clone(),
+            slot_id: snapshot.slot_id.clone(),
+            always_on_top: snapshot.always_on_top,
+            position: snapshot.position,
+            processor: snapshot.processor,
+            input_events: snapshot.input_events,
+            output_events: snapshot.output_events,
+            dll_path: snapshot.dll_path.clone(),
+            editor_opening: true,
+            torn_down: snapshot.torn_down,
+        }
+    };
+    let controller = match ensure_controller(&mut guard) {
+        Ok(controller) => controller,
+        Err(error) => {
+            // Write back even on failure so a retry reuses the same
+            // controller instead of double-creating/connecting.
+            if let Ok(mut shared_guard) = shared.lock() {
+                shared_guard.controller = guard.controller;
+                shared_guard.component_connection = guard.component_connection;
+                shared_guard.controller_connection = guard.controller_connection;
+                shared_guard.controller_separated = guard.controller_separated;
+            }
+            let stage = error.split(':').next().unwrap_or("controller");
+            fail(stage, &error);
+            return;
+        }
+    };
+    // Controller exists: persist it immediately, before createView.
+    if let Ok(mut shared_guard) = shared.lock() {
+        shared_guard.controller = guard.controller;
+        shared_guard.component_connection = guard.component_connection;
+        shared_guard.controller_connection = guard.controller_connection;
+        shared_guard.controller_separated = guard.controller_separated;
+    }
+    let separated = guard.controller_separated;
     let window_data = Box::into_raw(Box::new(EditorWindowData {
-        slot_id: shared.lock().map(|guard| guard.slot_id.clone()).unwrap_or_default(),
+        slot_id: slot_id.clone(),
         shared: shared.clone(),
     }));
-    let hwnd = {
-        // Snapshot under the lock, then create controller/view/window
-        // WITHOUT holding it: GUI creation and vendor popups can take
-        // seconds and the audio loop must not block on this lock.
-        let mut guard = {
-            let Ok(snapshot) = shared.lock() else {
-                unsafe { drop(Box::from_raw(window_data)) };
-                return;
-            };
-            if snapshot.editor_hwnd.is_some() {
-                unsafe { drop(Box::from_raw(window_data)) };
-                return;
-            }
-            EditorShared {
-                factory: snapshot.factory,
-                host: snapshot.host,
-                component: snapshot.component,
-                controller: snapshot.controller,
-                component_connection: snapshot.component_connection,
-                controller_connection: snapshot.controller_connection,
-                controller_separated: snapshot.controller_separated,
-                view: std::ptr::null_mut(),
-                frame: std::ptr::null_mut(),
-                editor_hwnd: None,
-                handler: snapshot.handler,
-                name: snapshot.name.clone(),
-                slot_id: snapshot.slot_id.clone(),
-                always_on_top: snapshot.always_on_top,
-                position: snapshot.position,
-            }
+    unsafe {
+        let controller_vtable = &**(controller as *const *const IEditControllerVTable);
+        let view =
+            (controller_vtable.create_view)(controller, b"editor\0".as_ptr() as *const c_char);
+        if view.is_null() {
+            drop(Box::from_raw(window_data));
+            fail("create-view", &format!(
+                "IEditController::createView(editor) returned null separated={separated} name={name}"
+            ));
+            return;
+        }
+        let view_vtable = &**(view as *const *const IPlugViewVTable);
+        let frame = plug_frame(view);
+        let _ = (view_vtable.set_frame)(view, frame);
+        let platform_result =
+            (view_vtable.is_platform_type_supported)(view, b"HWND\0".as_ptr() as *const c_char);
+        if platform_result != K_RESULT_OK {
+            fail("platform-type", &format!(
+                "IPlugView::isPlatformTypeSupported(HWND) result={platform_result}"
+            ));
+            let _ = (view_vtable.set_frame)(view, std::ptr::null_mut());
+            release(frame);
+            release(view);
+            drop(Box::from_raw(window_data));
+            return;
+        }
+        let mut rect = ViewRect { left: 0, top: 0, right: 800, bottom: 600 };
+        let get_size_result = (view_vtable.get_size)(view, &mut rect);
+        let (width, height) =
+            crate::vst3::editor_view_size(rect.left, rect.top, rect.right, rect.bottom);
+        let class_name = wide("FluxerStudioVst3Editor");
+        let instance =
+            HINSTANCE(GetModuleHandleW(None).map(|module| module.0).unwrap_or(std::ptr::null_mut()));
+        let window_class = WNDCLASSW {
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(editor_wnd_proc),
+            hInstance: instance,
+            lpszClassName: windows::core::PCWSTR(class_name.as_ptr()),
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            hbrBackground: HBRUSH((COLOR_WINDOW.0 + 1) as *mut c_void),
+            ..Default::default()
         };
-        let controller = match ensure_controller(&mut guard) {
-            Ok(controller) => controller,
+        // Re-registering the same class fails harmlessly; a first
+        // failure surfaces as CreateWindowExW error below.
+        let _ = RegisterClassW(&window_class);
+        let mut outer = RECT { left: 0, top: 0, right: width, bottom: height };
+        let _ = AdjustWindowRectEx(&mut outer, WS_OVERLAPPEDWINDOW, false, WINDOW_EX_STYLE::default());
+        let outer_width = outer.right - outer.left;
+        let outer_height = outer.bottom - outer.top;
+        let title = wide(&format!("{name} — VST3"));
+        let (pos_x, pos_y) = match guard.position {
+            Some((x, y)) => crate::vst3::clamp_editor_position(
+                x,
+                y,
+                outer_width,
+                GetSystemMetrics(SM_XVIRTUALSCREEN),
+                GetSystemMetrics(SM_YVIRTUALSCREEN),
+                GetSystemMetrics(SM_CXVIRTUALSCREEN),
+                GetSystemMetrics(SM_CYVIRTUALSCREEN),
+            ),
+            None => (CW_USEDEFAULT, CW_USEDEFAULT),
+        };
+        let ex_style = if guard.always_on_top { WS_EX_TOPMOST } else { WINDOW_EX_STYLE::default() };
+        // Create hidden, attach, size, then show explicitly: relying
+        // on WS_VISIBLE alone left editors created-but-invisible.
+        let hwnd = match CreateWindowExW(
+            ex_style,
+            windows::core::PCWSTR(class_name.as_ptr()),
+            windows::core::PCWSTR(title.as_ptr()),
+            WS_OVERLAPPEDWINDOW,
+            pos_x,
+            pos_y,
+            outer_width,
+            outer_height,
+            None,
+            None,
+            instance,
+            Some(window_data as *const c_void),
+        ) {
+            Ok(hwnd) => hwnd,
             Err(error) => {
-                report_editor_error(&guard.slot_id.clone(), "controller", &error);
-                unsafe { drop(Box::from_raw(window_data)) };
-                return;
-            }
-        };
-        unsafe {
-            let controller_vtable = &**(controller as *const *const IEditControllerVTable);
-            let view =
-                (controller_vtable.create_view)(controller, b"editor\0".as_ptr() as *const c_char);
-            if view.is_null() {
-                report_editor_error(&guard.slot_id.clone(), "create-view", "IEditController::createView(editor) returned null");
-                unsafe { drop(Box::from_raw(window_data)) };
-                return;
-            }
-            let view_vtable = &**(view as *const *const IPlugViewVTable);
-            // Frame first: plug-in-initiated resize must reach us.
-            let frame = plug_frame(view);
-            let _ = (view_vtable.set_frame)(view, frame);
-            if (view_vtable.is_platform_type_supported)(view, b"HWND\0".as_ptr() as *const c_char)
-                != K_RESULT_OK
-            {
-                report_editor_error(&guard.slot_id.clone(), "platform-type", "IPlugView does not support HWND");
+                fail("create-window", &error.to_string());
                 let _ = (view_vtable.set_frame)(view, std::ptr::null_mut());
                 release(frame);
                 release(view);
                 drop(Box::from_raw(window_data));
                 return;
             }
-            let mut rect = ViewRect { left: 0, top: 0, right: 800, bottom: 600 };
-            let _ = (view_vtable.get_size)(view, &mut rect);
-            let width = (rect.right - rect.left).clamp(200, 2400);
-            let height = (rect.bottom - rect.top).clamp(150, 1600);
-            let class_name = wide("FluxerStudioVst3Editor");
-            let instance = HINSTANCE(GetModuleHandleW(None).map(|module| module.0).unwrap_or(std::ptr::null_mut()));
-            let window_class = WNDCLASSW {
-                style: CS_HREDRAW | CS_VREDRAW,
-                lpfnWndProc: Some(editor_wnd_proc),
-                hInstance: instance,
-                lpszClassName: windows::core::PCWSTR(class_name.as_ptr()),
-                hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-                ..Default::default()
-            };
-            RegisterClassW(&window_class);
-            // getSize is the client size; expand to the outer frame.
-            let mut outer = RECT { left: 0, top: 0, right: width, bottom: height };
-            let _ = AdjustWindowRectEx(&mut outer, WS_OVERLAPPEDWINDOW, false, WINDOW_EX_STYLE::default());
-            let outer_width = outer.right - outer.left;
-            let outer_height = outer.bottom - outer.top;
-            let title = wide(&format!("{} — VST3", guard.name));
-            let (pos_x, pos_y) = guard.position.unwrap_or((CW_USEDEFAULT, CW_USEDEFAULT));
-            let ex_style = if guard.always_on_top { WS_EX_TOPMOST } else { WINDOW_EX_STYLE::default() };
-            let hwnd = match CreateWindowExW(
-                ex_style,
-                windows::core::PCWSTR(class_name.as_ptr()),
-                windows::core::PCWSTR(title.as_ptr()),
-                WS_OVERLAPPEDWINDOW | WS_VISIBLE,
-                pos_x,
-                pos_y,
-                outer_width,
-                outer_height,
-                None,
-                None,
-                instance,
-                Some(window_data as *const c_void),
-            ) {
-                Ok(hwnd) => hwnd,
-                Err(error) => {
-                    report_editor_error(&guard.slot_id.clone(), "create-window", &error.to_string());
-                    let _ = (view_vtable.set_frame)(view, std::ptr::null_mut());
-                    release(frame);
-                    release(view);
-                    drop(Box::from_raw(window_data));
-                    return;
-                }
-            };
-            (*(frame as *mut PlugFrame)).hwnd = Some(hwnd.0 as isize);
-            let attached_result = (view_vtable.attached)(view, hwnd.0 as *mut c_void, b"HWND\0".as_ptr() as *const c_char);
-            if attached_result != K_RESULT_OK {
-                report_editor_error(&guard.slot_id.clone(), "attached", &format!("IPlugView::attached result={attached_result}"));
-                let _ = DestroyWindow(hwnd);
-                let _ = (view_vtable.set_frame)(view, std::ptr::null_mut());
-                release(frame);
-                release(view);
-                return;
-            }
-            // Host-initiated size: onSize after attached.
-            let mut size = ViewRect { left: 0, top: 0, right: width, bottom: height };
-            let _ = (view_vtable.on_size)(view, &mut size);
-            if let Ok(mut shared_guard) = shared.lock() {
-                shared_guard.controller = guard.controller;
-                shared_guard.component_connection = guard.component_connection;
-                shared_guard.controller_connection = guard.controller_connection;
-                shared_guard.controller_separated = guard.controller_separated;
-                shared_guard.view = view;
-                shared_guard.frame = frame;
-                shared_guard.editor_hwnd = Some(hwnd.0 as isize);
-            }
-            hwnd
+        };
+        (*(frame as *mut PlugFrame)).hwnd = Some(hwnd.0 as isize);
+        let attached_result =
+            (view_vtable.attached)(view, hwnd.0 as *mut c_void, b"HWND\0".as_ptr() as *const c_char);
+        if attached_result != K_RESULT_OK {
+            fail("attached", &format!("IPlugView::attached result={attached_result} separated={separated}"));
+            let _ = DestroyWindow(hwnd);
+            let _ = (view_vtable.set_frame)(view, std::ptr::null_mut());
+            release(frame);
+            release(view);
+            return;
         }
-    };
-    let _ = hwnd;
-    // Message pump on the thread that created the window.
+        // Re-read size after attached (many plug-ins only report
+        // their real size then), resize the container to match.
+        let mut rect_after = ViewRect { left: 0, top: 0, right: width, bottom: height };
+        let get_size_after = (view_vtable.get_size)(view, &mut rect_after);
+        let (width, height) = if get_size_after == K_RESULT_OK {
+            crate::vst3::editor_view_size(
+                rect_after.left, rect_after.top, rect_after.right, rect_after.bottom,
+            )
+        } else {
+            (width, height)
+        };
+        let mut outer = RECT { left: 0, top: 0, right: width, bottom: height };
+        let _ = AdjustWindowRectEx(&mut outer, WS_OVERLAPPEDWINDOW, false, WINDOW_EX_STYLE::default());
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            0,
+            0,
+            outer.right - outer.left,
+            outer.bottom - outer.top,
+            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+        let mut size = ViewRect { left: 0, top: 0, right: width, bottom: height };
+        let on_size_result = (view_vtable.on_size)(view, &mut size);
+        if let Ok(mut shared_guard) = shared.lock() {
+            shared_guard.view = view;
+            shared_guard.frame = frame;
+            shared_guard.editor_hwnd = Some(hwnd.0 as isize);
+            shared_guard.editor_opening = false;
+        }
+        let visible = show_editor_window(hwnd, guard.always_on_top);
+        let mut window_rect = RECT::default();
+        let _ = GetWindowRect(hwnd, &mut window_rect);
+        if !visible {
+            report_editor_error(&slot_id, "show-window", &format!(
+                "editor window created and attached but not visible hwnd={} rect={},{},{},{}",
+                hwnd.0 as isize, window_rect.left, window_rect.top, window_rect.right, window_rect.bottom
+            ));
+            return;
+        }
+        eprintln!("{}", serde_json::json!({
+            "type": "editor-opened", "slotId": slot_id, "name": name,
+            "hwnd": hwnd.0 as isize, "visible": visible, "focused": true,
+            "diagnostics": format!(
+                "stage=attached separated={separated} getSize={get_size_result} getSizeAfter={get_size_after} attached={attached_result} onSize={on_size_result} size={width}x{height} rect={},{},{},{}",
+                window_rect.left, window_rect.top, window_rect.right, window_rect.bottom
+            ),
+        }));
+    }
+}
+
+/// Full plug-in teardown on the UI thread (editor removed first,
+/// audio stopped, halves disconnected, controller/component
+/// terminated once). Idempotent via torn_down.
+fn teardown_plugin(shared: &std::sync::Arc<std::sync::Mutex<EditorShared>>) {
+    let Ok(mut guard) = shared.lock() else { return };
+    if guard.torn_down {
+        return;
+    }
+    guard.torn_down = true;
+    let editor_hwnd = guard.editor_hwnd.take();
+    drop(guard);
+    if let Some(hwnd) = editor_hwnd {
+        // WM_CLOSE detaches the view while its parent exists; same
+        // thread, so SendMessage runs it synchronously. The lock
+        // must not be held here: the window proc takes it.
+        unsafe {
+            let _ = SendMessageW(HWND(hwnd as *mut c_void), WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+    }
+    let Ok(mut guard) = shared.lock() else { return };
+    unsafe {
+        if !guard.view.is_null() {
+            let view_vtable = &**(guard.view as *const *const IPlugViewVTable);
+            let _ = (view_vtable.removed)(guard.view);
+            let _ = (view_vtable.set_frame)(guard.view, std::ptr::null_mut());
+            release(guard.view);
+            guard.view = std::ptr::null_mut();
+        }
+        if !guard.frame.is_null() {
+            release(guard.frame);
+            guard.frame = std::ptr::null_mut();
+        }
+        guard.editor_opening = false;
+        if !guard.processor.is_null() {
+            let processor_vtable = &**(guard.processor as *const *const IAudioProcessorVTable);
+            let _ = (processor_vtable.set_processing)(guard.processor, 0);
+        }
+        if !guard.component.is_null() {
+            let component_vtable = &**(guard.component as *const *const IComponentVTable);
+            let _ = (component_vtable.set_active)(guard.component, 0);
+        }
+        if !guard.component_connection.is_null() && !guard.controller_connection.is_null() {
+            let component_vtable =
+                &**(guard.component_connection as *const *const IConnectionPointVTable);
+            let controller_vtable =
+                &**(guard.controller_connection as *const *const IConnectionPointVTable);
+            let _ = (component_vtable.disconnect)(guard.component_connection, guard.controller_connection);
+            let _ = (controller_vtable.disconnect)(guard.controller_connection, guard.component_connection);
+        }
+        if !guard.component_connection.is_null() {
+            release(guard.component_connection);
+            guard.component_connection = std::ptr::null_mut();
+        }
+        if !guard.controller_connection.is_null() {
+            release(guard.controller_connection);
+            guard.controller_connection = std::ptr::null_mut();
+        }
+        if !guard.controller.is_null() {
+            let controller_vtable = &**(guard.controller as *const *const IEditControllerVTable);
+            let _ = (controller_vtable.set_component_handler)(guard.controller, std::ptr::null_mut());
+            // Combined controller == component: terminate once, below.
+            if guard.controller_separated {
+                let _ = (controller_vtable.terminate)(guard.controller);
+            }
+            release(guard.controller);
+            guard.controller = std::ptr::null_mut();
+        }
+        if !guard.handler.is_null() {
+            release(guard.handler);
+            guard.handler = std::ptr::null_mut();
+        }
+        if !guard.processor.is_null() {
+            release(guard.processor);
+            guard.processor = std::ptr::null_mut();
+        }
+        if !guard.component.is_null() {
+            let component_vtable = &**(guard.component as *const *const IComponentVTable);
+            let _ = (component_vtable.terminate)(guard.component);
+            release(guard.component);
+            guard.component = std::ptr::null_mut();
+        }
+        if !guard.input_events.is_null() {
+            release(guard.input_events);
+            guard.input_events = std::ptr::null_mut();
+        }
+        if !guard.output_events.is_null() {
+            release(guard.output_events);
+            guard.output_events = std::ptr::null_mut();
+        }
+        if !guard.factory.is_null() {
+            release(guard.factory);
+            guard.factory = std::ptr::null_mut();
+        }
+        if !guard.host.is_null() {
+            release(guard.host);
+            guard.host = std::ptr::null_mut();
+        }
+        release_module(&guard.dll_path.clone());
+    }
+}
+
+/// Persistent per-plug-in UI thread: STA + message pump for the
+/// plug-in's whole life. Loads/initializes the component here,
+/// then serves editor jobs until Shutdown.
+fn ui_thread_main(
+    slot: SlotConfig,
+    job_rx: std::sync::mpsc::Receiver<UiJob>,
+    load_tx: std::sync::mpsc::Sender<Result<LoadedPlugin, String>>,
+    thread_id: std::sync::Arc<std::sync::atomic::AtomicU32>,
+) {
+    extern "system" {
+        fn GetCurrentThreadId() -> u32;
+    }
+    thread_id.store(unsafe { GetCurrentThreadId() }, std::sync::atomic::Ordering::SeqCst);
+    let _com = init_com_sta();
+    init_dpi_awareness();
+    // Create the message queue before loading so PostThreadMessage
+    // wake-ups are never lost.
     unsafe {
         let mut message = MSG::default();
-        while GetMessageW(&mut message, None, 0, 0).as_bool() {
+        let _ = PeekMessageW(&mut message, None, 0, 0, PM_NOREMOVE);
+    }
+    let plugin = match load_plugin_inner(&slot) {
+        Ok(plugin) => plugin,
+        Err(error) => {
+            let _ = load_tx.send(Err(error));
+            return;
+        }
+    };
+    let shared = plugin.inner.editor.clone();
+    if load_tx.send(Ok(plugin)).is_err() {
+        teardown_plugin(&shared);
+        return;
+    }
+    unsafe {
+        let mut message = MSG::default();
+        loop {
+            let result = GetMessageW(&mut message, None, 0, 0);
+            if result.0 <= 0 {
+                break; // WM_QUIT or error; never spin on -1
+            }
+            if message.message == WM_UI_JOB {
+                while let Ok(job) = job_rx.try_recv() {
+                    match job {
+                        UiJob::OpenEditor { always_on_top, position } => {
+                            open_editor_on_ui(&shared, always_on_top, position)
+                        }
+                        UiJob::CloseEditor => {
+                            if let Ok(guard) = shared.lock() {
+                                if let Some(hwnd) = guard.editor_hwnd {
+                                    let _ = PostMessageW(
+                                        HWND(hwnd as *mut c_void),
+                                        WM_CLOSE,
+                                        WPARAM(0),
+                                        LPARAM(0),
+                                    );
+                                }
+                            }
+                        }
+                        UiJob::SetAlwaysOnTop(always_on_top) => {
+                            if let Ok(mut guard) = shared.lock() {
+                                guard.always_on_top = always_on_top;
+                                if let Some(hwnd) = guard.editor_hwnd {
+                                    apply_topmost(HWND(hwnd as *mut c_void), always_on_top);
+                                }
+                            }
+                        }
+                        UiJob::Shutdown(ack) => {
+                            teardown_plugin(&shared);
+                            let _ = ack.send(());
+                            return;
+                        }
+                    }
+                }
+                continue;
+            }
             let _ = TranslateMessage(&message);
             DispatchMessageW(&message);
         }
     }
-    // Window closed: detach and release the view here, on the
-    // editor thread, never on the audio loop.
-    if let Ok(mut guard) = shared.lock() {
-        unsafe {
-            if !guard.view.is_null() {
-                let view_vtable = &**(guard.view as *const *const IPlugViewVTable);
-                let _ = (view_vtable.removed)(guard.view);
-                let _ = (view_vtable.set_frame)(guard.view, std::ptr::null_mut());
-                release(guard.view);
-                guard.view = std::ptr::null_mut();
-            }
-            if !guard.frame.is_null() {
-                release(guard.frame);
-                guard.frame = std::ptr::null_mut();
-            }
-            guard.editor_hwnd = None;
-        }
-    }
+    teardown_plugin(&shared);
 }
 
 unsafe extern "system" fn editor_wnd_proc(
@@ -2321,7 +2681,9 @@ unsafe extern "system" fn editor_wnd_proc(
         }
         // Detach the view while its parent still exists.
         if !slot_ptr.is_null() {
-            if let Ok(mut guard) = (*slot_ptr).shared.try_lock() {
+            if let Ok(mut guard) = (*slot_ptr).shared.lock() {
+                guard.editor_hwnd = None;
+                guard.editor_opening = false;
                 unsafe {
                     if !guard.view.is_null() {
                         let view_vtable = &**(guard.view as *const *const IPlugViewVTable);
@@ -2343,7 +2705,8 @@ unsafe extern "system" fn editor_wnd_proc(
     if message == WM_DESTROY {
         let slot_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut EditorWindowData;
         if !slot_ptr.is_null() { drop(Box::from_raw(slot_ptr)); SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0); }
-        PostQuitMessage(0);
+        // No PostQuitMessage: the plug-in UI thread outlives the
+        // editor window and keeps pumping for reopen/teardown.
         return LRESULT(0);
     }
     DefWindowProcW(hwnd, message, wparam, lparam)
@@ -2351,100 +2714,41 @@ unsafe extern "system" fn editor_wnd_proc(
 
 impl Drop for WindowsPlugin {
     fn drop(&mut self) {
-        // Close the editor window and join its thread first, so
-        // the view/controller are gone before the component and
-        // module are released.
-        let hwnd = self
-            .editor
-            .lock()
-            .ok()
-            .and_then(|guard| guard.editor_hwnd);
-        if let Some(hwnd) = hwnd {
-            unsafe {
-                let _ = PostMessageW(HWND(hwnd as *mut c_void), WM_CLOSE, WPARAM(0), LPARAM(0));
+        // Teardown runs on the plug-in UI thread that owns the
+        // component/controller/editor. Wait briefly for its ack; a
+        // vendor GUI hang must never stall the audio loop forever,
+        // so on timeout the thread is detached (objects leak until
+        // process exit, audio keeps flowing).
+        let (ack_tx, ack_rx) = std::sync::mpsc::channel::<()>();
+        let sent = self
+            .ui_tx
+            .as_ref()
+            .map(|tx| tx.send(UiJob::Shutdown(ack_tx)).is_ok())
+            .unwrap_or(false);
+        if sent {
+            wake_ui_thread(self.ui_thread_id);
+            if ack_rx
+                .recv_timeout(std::time::Duration::from_secs(3))
+                .is_ok()
+            {
+                if let Some(thread) = self.ui_thread.take() {
+                    let _ = thread.join();
+                }
+                return;
             }
+            eprintln!("{}", serde_json::json!({
+                "type": "error",
+                "message": "plug-in UI thread did not ack shutdown in 3s; detaching (stage=ui-thread-shutdown)",
+            }));
+            // Detach: forget the handle instead of joining.
+            let _ = self.ui_thread.take();
+            return;
         }
-        if let Some(thread) = self.editor_thread.take() {
+        if let Some(thread) = self.ui_thread.take() {
             let _ = thread.join();
         }
-        unsafe {
-            if let Ok(mut guard) = self.editor.lock() {
-                if !guard.view.is_null() {
-                    let view_vtable = &**(guard.view as *const *const IPlugViewVTable);
-                    let _ = (view_vtable.removed)(guard.view);
-                    let _ = (view_vtable.set_frame)(guard.view, std::ptr::null_mut());
-                    release(guard.view);
-                    guard.view = std::ptr::null_mut();
-                }
-                if !guard.frame.is_null() {
-                    release(guard.frame);
-                    guard.frame = std::ptr::null_mut();
-                }
-                // Stop audio before either half terminates.
-                if !self.processor.is_null() {
-                    let processor_vtable = &**(self.processor as *const *const IAudioProcessorVTable);
-                    let _ = (processor_vtable.set_processing)(self.processor, 0);
-                }
-                if !self.component.is_null() {
-                    let component_vtable = &**(self.component as *const *const IComponentVTable);
-                    let _ = (component_vtable.set_active)(self.component, 0);
-                }
-                // Disconnect the halves before either terminates.
-                if !guard.component_connection.is_null() && !guard.controller_connection.is_null() {
-                    let component_vtable = &**(guard.component_connection as *const *const IConnectionPointVTable);
-                    let controller_vtable = &**(guard.controller_connection as *const *const IConnectionPointVTable);
-                    let _ = (component_vtable.disconnect)(guard.component_connection, guard.controller_connection);
-                    let _ = (controller_vtable.disconnect)(guard.controller_connection, guard.component_connection);
-                }
-                if !guard.component_connection.is_null() {
-                    release(guard.component_connection);
-                    guard.component_connection = std::ptr::null_mut();
-                }
-                if !guard.controller_connection.is_null() {
-                    release(guard.controller_connection);
-                    guard.controller_connection = std::ptr::null_mut();
-                }
-                if !guard.controller.is_null() {
-                    let controller_vtable =
-                        &**(guard.controller as *const *const IEditControllerVTable);
-                    let _ = (controller_vtable.set_component_handler)(
-                        guard.controller,
-                        std::ptr::null_mut(),
-                    );
-                    // Combined controller == component object: its
-                    // terminate happens once, with the component
-                    // below. Terminating twice crashes real plug-ins
-                    // on unload/reload.
-                    if guard.controller_separated {
-                        let _ = (controller_vtable.terminate)(guard.controller);
-                    }
-                    release(guard.controller);
-                    guard.controller = std::ptr::null_mut();
-                }
-                if !guard.handler.is_null() {
-                    release(guard.handler);
-                    guard.handler = std::ptr::null_mut();
-                }
-            }
-            if !self.processor.is_null() {
-                release(self.processor);
-            }
-            if !self.component.is_null() {
-                let component_vtable = &**(self.component as *const *const IComponentVTable);
-                let _ = (component_vtable.terminate)(self.component);
-                release(self.component);
-            }
-            if !self.input_events.is_null() { release(self.input_events); }
-            if !self.output_events.is_null() { release(self.output_events); }
-            if !self.factory.is_null() {
-                release(self.factory);
-            }
-            if !self.host.is_null() {
-                release(self.host);
-            }
-            release_module(&self.dll_path.clone());
-            let _ = RECT::default();
-            let _ = GUID::zeroed();
-        }
+        // UI thread already gone: tear down here as a fallback.
+        teardown_plugin(&self.editor);
+        let _ = GUID::zeroed();
     }
 }
