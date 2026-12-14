@@ -27,6 +27,15 @@ export interface AudioShareOutputSelection {
 
 export interface AudioShareOutputCandidate extends AudioShareOutputSelection {
 	hearsExclusiveDaw: boolean;
+	/** Endpoint channel count when enumeration reports it; capture
+	 * candidates expand into one selectable pair per 2 channels. */
+	channelCount?: number;
+}
+
+/** Normalize an IF channel-pair start: even, 0..62. */
+export function normalizeChannelPairStart(value: unknown): number {
+	const n = typeof value === 'number' && Number.isFinite(value) ? Math.floor(value) : 0;
+	return Math.min(62, Math.max(0, n - (n % 2)));
 }
 
 const GROUP_INPUT_KIND_FALLBACK: Record<AudioShareOutputGroup, string> = {
@@ -50,7 +59,13 @@ function parseCandidates(raw: unknown, group: AudioShareOutputGroup): Array<Audi
 		// carry an output back in (IF loopback pair / stereo-mix
 		// style loopback); plain mic/line inputs are not outputs.
 		if (group === 'capture' && inputKind !== 'asio-loopback' && inputKind !== 'wasapi-loopback') continue;
-		out.push({
+		const channelCount =
+			typeof record.channels === 'number' && Number.isFinite(record.channels)
+				? Math.max(0, Math.floor(record.channels))
+				: typeof record.channelCount === 'number' && Number.isFinite(record.channelCount)
+					? Math.max(0, Math.floor(record.channelCount))
+					: undefined;
+		const base: AudioShareOutputCandidate = {
 			id: record.id,
 			group,
 			inputKind,
@@ -59,7 +74,20 @@ function parseCandidates(raw: unknown, group: AudioShareOutputGroup): Array<Audi
 			targetProcessId: typeof record.targetProcessId === 'number' ? record.targetProcessId : null,
 			targetProcessName: typeof record.targetProcessName === 'string' ? record.targetProcessName : null,
 			hearsExclusiveDaw: record.hearsExclusiveDaw === true,
-		});
+			...(channelCount != null ? {channelCount} : {}),
+		};
+		if (group === 'capture' && channelCount != null && channelCount > 2) {
+			// One selectable candidate per IF pair (1-2, 3-4, ...):
+			// the pair rides in the candidate value and persists in
+			// the selection, instead of pair 1-2 being assumed.
+			for (let pair = 0; pair + 1 < channelCount && pair <= 62; pair += 2) {
+				out.push({...base, channelPairStart: pair});
+			}
+		} else if (group === 'capture') {
+			out.push({...base, channelPairStart: normalizeChannelPairStart(record.channelPairStart)});
+		} else {
+			out.push(base);
+		}
 	}
 	return out;
 }
@@ -93,19 +121,32 @@ export function parseAudioShareOutput(raw: unknown): AudioShareOutputSelection |
 		targetProcessId: typeof record.targetProcessId === 'number' ? record.targetProcessId : null,
 		targetProcessName: typeof record.targetProcessName === 'string' ? record.targetProcessName : null,
 		...(typeof record.channelPairStart === 'number' && Number.isFinite(record.channelPairStart)
-			? {channelPairStart: Math.min(62, Math.max(0, Math.floor(record.channelPairStart)))}
+			? {channelPairStart: normalizeChannelPairStart(record.channelPairStart)}
 			: {}),
 	};
 }
 
 export function audioShareOutputValue(selection: AudioShareOutputSelection | null): string {
-	return selection == null ? '' : `${selection.group}:${selection.id}`;
+	if (selection == null) return '';
+	// Capture identity includes the IF pair: pair 3-4 of one
+	// endpoint is a different designation from pair 1-2.
+	return selection.group === 'capture'
+		? `${selection.group}:${selection.id}@${normalizeChannelPairStart(selection.channelPairStart)}`
+		: `${selection.group}:${selection.id}`;
+}
+
+/** Candidate option label, with the pair when the endpoint has more. */
+export function audioShareCandidateLabel(candidate: AudioShareOutputCandidate): string {
+	const pair = candidate.group === 'capture' ? normalizeChannelPairStart(candidate.channelPairStart) : null;
+	const pairLabel =
+		pair != null && (candidate.channelCount ?? 0) > 2 ? `（Ch ${pair + 1}-${pair + 2}）` : '';
+	return `${candidate.name}${pairLabel}${candidate.hearsExclusiveDaw ? ' ★' : ''}`;
 }
 
 export function toAudioShareOutputSelection(
 	candidate: AudioShareOutputCandidate,
 ): AudioShareOutputSelection {
-	const {hearsExclusiveDaw: _hearsExclusiveDaw, ...selection} = candidate;
+	const {hearsExclusiveDaw: _hearsExclusiveDaw, channelCount: _channelCount, ...selection} = candidate;
 	return selection;
 }
 
