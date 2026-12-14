@@ -310,6 +310,7 @@ fn strip_from_value(strip: &Value) -> Strip {
         gain_db: f32_of(strip.get("gainDb"), 0.0).clamp(-60.0, 12.0),
         pan: f32_of(strip.get("pan"), 0.0).clamp(-1.0, 1.0),
         muted: bool_of(strip.get("muted"), false),
+        inactive: bool_of(strip.get("inactive"), false),
         solo: bool_of(strip.get("solo"), false),
         solo_safe: bool_of(strip.get("soloSafe"), false),
         preamp_percent: f32_of(strip.get("preampPercent"), 100.0).clamp(0.0, 200.0),
