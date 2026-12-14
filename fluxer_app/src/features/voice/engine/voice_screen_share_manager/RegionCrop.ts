@@ -95,16 +95,6 @@ export async function loadStudioRegionCropSettings(): Promise<StudioRegionCropSe
 	return parseRegionSettings(raw);
 }
 
-/** Studio app-audio toggle; null when no desktop profile bridge. */
-export async function loadStudioScreenShareAppAudio(): Promise<boolean | null> {
-	if (!hasStudioProfileBridge()) return null;
-	const api = (window as unknown as {fluxerStudio?: StudioProfileGlobal}).fluxerStudio;
-	const raw = await api?.getProfile?.();
-	const profile = (raw as {profile?: unknown} | null)?.profile ?? raw;
-	const settings = (profile as {settings?: Record<string, unknown>} | null)?.settings;
-	return typeof settings?.screenShareAppAudio === 'boolean' ? settings.screenShareAppAudio : null;
-}
-
 /**
  * Wrap a captured display track in a cropped canvas track.
  * Stopping the returned track stops the source capture and the draw
