@@ -963,16 +963,36 @@ fn audio_loop(
         if voice_needed {
             let mut block = vec![0.0f32; BLOCK_FRAMES * 2];
             mic_ring.pull(&mut block);
-            let src_left = peak_db_channel(&block, 0);
-            let src_right = peak_db_channel(&block, 1);
-            let src_clip = clipped(&block);
+            // Display-only metering: skip peak/clip computation
+            // while no meter is on screen. Capture, preamp, chain
+            // and routing below run exactly as before.
+            let meters_visible = activity.meters_visible;
+            let (src_left, src_right, src_clip) = if meters_visible {
+                (peak_db_channel(&block, 0), peak_db_channel(&block, 1), clipped(&block))
+            } else {
+                (-120.0, -120.0, false)
+            };
             apply_preamp(&mut block, config.voice_strip.preamp_percent);
             // Whole-chain Dry/Wet around the insert chain.
             let dry_block = if config.chain_dry_wet < 1.0 { Some(block.clone()) } else { None };
             for slot in chain.iter_mut() {
                 slot.diag_processed = false;
-                slot.diag_in_db = peak_db_channel(&block, 0).max(peak_db_channel(&block, 1));
+                slot.diag_in_db = if meters_visible {
+                    peak_db_channel(&block, 0).max(peak_db_channel(&block, 1))
+                } else {
+                    -120.0
+                };
                 slot.diag_out_db = slot.diag_in_db;
+                if !meters_visible {
+                    // No stale GR/clip/operating point may surface on
+                    // resume; the processor itself keeps running.
+                    slot.held_builtin_gr_db = 0.0;
+                    slot.held_builtin_upward_db = 0.0;
+                    slot.held_builtin_clip = false;
+                    slot.held_builtin_in_db = -120.0;
+                    slot.held_builtin_out_db = -120.0;
+                    slot.held_builtin_gate_open = None;
+                }
                 if slot.bypassed {
                     if slot.builtin.is_some() {
                         // Bypassed built-in: operating point sits on
@@ -980,8 +1000,10 @@ fn audio_loop(
                         slot.held_builtin_gr_db = 0.0;
                         slot.held_builtin_upward_db = 0.0;
                         slot.held_builtin_clip = false;
-                        slot.held_builtin_in_db = slot.held_builtin_in_db.max(slot.diag_in_db);
-                        slot.held_builtin_out_db = slot.held_builtin_out_db.max(slot.diag_in_db);
+                        if meters_visible {
+                            slot.held_builtin_in_db = slot.held_builtin_in_db.max(slot.diag_in_db);
+                            slot.held_builtin_out_db = slot.held_builtin_out_db.max(slot.diag_in_db);
+                        }
                         slot.held_builtin_gate_open = None;
                     }
                     continue;
@@ -989,20 +1011,24 @@ fn audio_loop(
                 if let Some(processor) = slot.builtin_processor.as_mut() {
                     processor.process(&mut block);
                     slot.diag_processed = true;
-                    slot.diag_out_db = peak_db_channel(&block, 0).max(peak_db_channel(&block, 1));
-                    slot.held_builtin_gr_db = slot.held_builtin_gr_db.min(processor.gain_reduction_db());
-                    slot.held_builtin_upward_db = slot.held_builtin_upward_db.max(processor.upward_gain_db());
-                    slot.held_builtin_clip |= processor.clip();
-                    slot.held_builtin_in_db = slot.held_builtin_in_db.max(slot.diag_in_db);
-                    slot.held_builtin_out_db = slot.held_builtin_out_db.max(slot.diag_out_db);
-                    slot.held_builtin_gate_open = processor.gate_open();
+                    if meters_visible {
+                        slot.diag_out_db = peak_db_channel(&block, 0).max(peak_db_channel(&block, 1));
+                        slot.held_builtin_gr_db = slot.held_builtin_gr_db.min(processor.gain_reduction_db());
+                        slot.held_builtin_upward_db = slot.held_builtin_upward_db.max(processor.upward_gain_db());
+                        slot.held_builtin_clip |= processor.clip();
+                        slot.held_builtin_in_db = slot.held_builtin_in_db.max(slot.diag_in_db);
+                        slot.held_builtin_out_db = slot.held_builtin_out_db.max(slot.diag_out_db);
+                        slot.held_builtin_gate_open = processor.gate_open();
+                    }
                     continue;
                 }
                 if !slot.failed {
                     if let Some(plugin) = slot.plugin.as_mut() {
                         let processed = plugin.process(&mut block);
                         slot.diag_processed = processed;
-                        slot.diag_out_db = peak_db_channel(&block, 0).max(peak_db_channel(&block, 1));
+                        if meters_visible {
+                            slot.diag_out_db = peak_db_channel(&block, 0).max(peak_db_channel(&block, 1));
+                        }
                         if !processed {
                             // A non-OK tresult from process() is NOT a
                             // confirmed crash (many plug-ins return
@@ -1029,9 +1055,9 @@ fn audio_loop(
             }
             let routed = config.route_gain("voice-mic", "fluxer-voice").is_some()
                 || config.routes.iter().any(|r| r.enabled && !r.muted && r.from_id == "voice-mic");
-            source_levels.push(serde_json::json!({"sourceId":"voice-mic","leftDb":src_left,"rightDb":src_right,"clip":src_clip,"state": if !routed {"unrouted"} else if config.voice_strip.muted {"muted"} else if src_left.max(src_right) > -70.0 {"signal"} else {"silent"}}));
+            if meters_visible { source_levels.push(serde_json::json!({"sourceId":"voice-mic","leftDb":src_left,"rightDb":src_right,"clip":src_clip,"state": if !routed {"unrouted"} else if config.voice_strip.muted {"muted"} else if src_left.max(src_right) > -70.0 {"signal"} else {"silent"}})); }
             inputs.insert("voice-mic".to_string(), block);
-        } else if config.voice_strip.inactive {
+        } else if config.voice_strip.inactive && activity.meters_visible {
             source_levels.push(serde_json::json!({"sourceId":"voice-mic","leftDb":-120.0,"rightDb":-120.0,"clip":false,"state":"inactive"}));
         }
 
@@ -1041,16 +1067,18 @@ fn audio_loop(
             for (index, (_, ring)) in captures.daw.iter().enumerate() {
                 ring.pull(&mut part);
                 let source_id = if index == 0 { "daw-share".to_string() } else { format!("daw-share-{}", index + 1) };
-                let left = peak_db_channel(&part, 0);
-                let right = peak_db_channel(&part, 1);
-                let route = config.route_gain(&source_id, "live-bus");
-                source_levels.push(serde_json::json!({"sourceId":source_id.clone(),"leftDb":left,"rightDb":right,"clip":clipped(&part),"state": if route.is_none() && index > 0 {"unrouted"} else if config.live_strip.muted || config.live_bus_muted {"muted"} else if left.max(right) > -70.0 {"signal"} else {"silent"}}));
+                if activity.meters_visible {
+                    let left = peak_db_channel(&part, 0);
+                    let right = peak_db_channel(&part, 1);
+                    let route = config.route_gain(&source_id, "live-bus");
+                    source_levels.push(serde_json::json!({"sourceId":source_id.clone(),"leftDb":left,"rightDb":right,"clip":clipped(&part),"state": if route.is_none() && index > 0 {"unrouted"} else if config.live_strip.muted || config.live_bus_muted {"muted"} else if left.max(right) > -70.0 {"signal"} else {"silent"}}));
+                }
                 for (dst, src) in raw_block.iter_mut().zip(part.iter()) {
                     *dst = dsp::sanitize(*dst + *src);
                 }
                 inputs.insert(source_id, part.clone());
             }
-            if captures.daw.is_empty() {
+            if captures.daw.is_empty() && activity.meters_visible {
                 source_levels.push(serde_json::json!({"sourceId":"daw-share","leftDb":-120.0,"rightDb":-120.0,"clip":false,"state":"no-input"}));
             }
             if config.settings.silence_warning_enabled {
@@ -1073,7 +1101,7 @@ fn audio_loop(
                 events(serde_json::json!({"type": "silence-warning", "source": "daw-share", "silent": false, "message": "無音警告は無効です。"}));
             }
         } else {
-            if config.live_strip.inactive {
+            if config.live_strip.inactive && activity.meters_visible {
                 source_levels.push(serde_json::json!({"sourceId":"daw-share","leftDb":-120.0,"rightDb":-120.0,"clip":false,"state":"inactive"}));
             }
             if silence_warned {
@@ -1085,17 +1113,21 @@ fn audio_loop(
         }
 
         let graph_out = mixer_graph.evaluate(&config, &inputs, &["voice-mic"]);
-        let bus_levels: Vec<serde_json::Value> = graph_out
-            .node_outputs
-            .iter()
-            .filter(|(id, _)| config.buses.iter().any(|bus| &bus.id == *id))
-            .map(|(id, buffer)| serde_json::json!({
-                "busId": id,
-                "leftDb": peak_db_channel(buffer, 0),
-                "rightDb": peak_db_channel(buffer, 1),
-                "clip": clipped(buffer),
-            }))
-            .collect();
+        let bus_levels: Vec<serde_json::Value> = if activity.meters_visible {
+            graph_out
+                .node_outputs
+                .iter()
+                .filter(|(id, _)| config.buses.iter().any(|bus| &bus.id == *id))
+                .map(|(id, buffer)| serde_json::json!({
+                    "busId": id,
+                    "leftDb": peak_db_channel(buffer, 0),
+                    "rightDb": peak_db_channel(buffer, 1),
+                    "clip": clipped(buffer),
+                }))
+                .collect()
+        } else {
+            Vec::new()
+        };
 
         // Destination sums are computed every tick so meters tell
         // the truth even when a source track is off (other sources
@@ -1109,7 +1141,7 @@ fn audio_loop(
             .get("fluxer-voice")
             .cloned()
             .unwrap_or_else(|| vec![0.0; BLOCK_FRAMES * 2]);
-        {
+        if activity.meters_visible {
             let mono_peak = voice_dest
                 .chunks_exact(2)
                 .map(|frame| ((frame[0] + frame[1]) * 0.5).abs())
@@ -1166,10 +1198,14 @@ fn audio_loop(
                     *dst = dsp::sanitize(*dst + *src);
                 }
             }
-            live_clip = clipped(&mixed);
+            if activity.meters_visible {
+                live_clip = clipped(&mixed);
+            }
             clamp_output(&mut mixed);
-            live_left_db = peak_db_channel(&mixed, 0);
-            live_right_db = peak_db_channel(&mixed, 1);
+            if activity.meters_visible {
+                live_left_db = peak_db_channel(&mixed, 0);
+                live_right_db = peak_db_channel(&mixed, 1);
+            }
             if activity.in_call || activity.live_sharing || activity.discord_sending || mic_test_monitor {
                 encode_pcm_frame(1, 2, live_seq.fetch_add(1, Ordering::SeqCst) as u32, &mixed, &mut frame_bytes);
             }
@@ -1182,12 +1218,12 @@ fn audio_loop(
             }
         }
 
-        // Meter peaks accumulate every tick while the UI is visible
+        // Meter peaks accumulate every tick while a meter is on screen
         // and are reported (then reset) at the tier's meter rate:
         // high 60 / balanced 30 / low 20 / minimum 10 fps. Hidden UI
         // emits nothing and holds nothing, so reopening never shows a
         // stale peak from while it was closed.
-        if activity.studio_ui_visible {
+        if activity.meters_visible {
             for entry in &source_levels {
                 if let (Some(id), Some(left), Some(right)) = (
                     entry.get("sourceId").and_then(|v| v.as_str()),
@@ -1221,7 +1257,7 @@ fn audio_loop(
             held_clips = (false, false);
             next_levels_deadline_ms = 0.0;
         }
-        let levels_due = if activity.studio_ui_visible {
+        let levels_due = if activity.meters_visible {
             levels_deadline(now_ms, next_levels_deadline_ms, config.settings.effective_meter_fps())
         } else {
             None
