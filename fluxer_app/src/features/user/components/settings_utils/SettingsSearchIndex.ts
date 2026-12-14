@@ -40,6 +40,7 @@ import type {
 	SearchableSettingKeyword,
 } from '@app/features/user/components/settings_utils/search_index/SearchIndexTypes';
 import {themesIndex} from '@app/features/user/components/settings_utils/search_index/ThemesIndex';
+import {studioIndex} from '@app/features/user/components/settings_utils/search_index/StudioIndex';
 import {voiceVideoIndex} from '@app/features/user/components/settings_utils/search_index/VoiceVideoIndex';
 import type {I18n} from '@lingui/core';
 
@@ -103,6 +104,7 @@ const ADDITIONAL_SEARCHABLE_ITEMS: Array<SearchableSettingDescriptor> = [
 	...notificationsIndex,
 	...chatSettingsIndex,
 	...voiceVideoIndex,
+	...studioIndex,
 	...accessibilityIndex,
 	...languageIndex,
 	...keybindsIndex,
@@ -237,11 +239,6 @@ export function searchSettings(query: string, tabs: Array<SettingsTab>): Array<S
 					sourceSectionId: item.sourceSectionId ?? item.sectionId,
 					tabType: 'advanced_settings',
 				} satisfies SearchableSettingItem;
-			}
-			if (item.tabType === 'studio' && !tabsByType.has('studio') && tabsByType.has('voice_video')) {
-				// Non-desktop: standard audio/video search lands in the
-				// legacy tab; studio-only sections are not visible there.
-				return {...item, tabType: 'voice_video'} satisfies SearchableSettingItem;
 			}
 			if (isAccountNestedSettingsTab(item.tabType)) {
 				return {
