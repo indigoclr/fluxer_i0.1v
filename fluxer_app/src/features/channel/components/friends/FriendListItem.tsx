@@ -23,7 +23,7 @@ import {
 	OUTGOING_FRIEND_REQUEST_STATUS_DESCRIPTOR,
 } from '@app/features/relationship/utils/RelationshipMessageDescriptors';
 import {remFromPx} from '@app/features/theme/layout/RemFromPx';
-import {StartVideoCallMenuItem, StartVoiceCallMenuItem} from '@app/features/ui/action_menu/items/CallMenuItems';
+import {StartVoiceCallMenuItem} from '@app/features/ui/action_menu/items/CallMenuItems';
 import {RemoveFriendMenuItem} from '@app/features/ui/action_menu/items/RelationshipMenuItems';
 import {MenuGroup} from '@app/features/ui/action_menu/MenuGroup';
 import {UserContextMenu} from '@app/features/ui/action_menu/UserContextMenu';
@@ -208,11 +208,6 @@ export const FriendListItem: React.FC<FriendListItemProps> = observer((props) =>
 								user={user}
 								onClose={onClose}
 								data-flx="channel.friends.friend-list-item.handle-context-menu-click.start-voice-call-menu-item"
-							/>
-							<StartVideoCallMenuItem
-								user={user}
-								onClose={onClose}
-								data-flx="channel.friends.friend-list-item.handle-context-menu-click.start-video-call-menu-item"
 							/>
 						</MenuGroup>
 						<MenuGroup data-flx="channel.friends.friend-list-item.handle-context-menu-click.menu-group--2">
