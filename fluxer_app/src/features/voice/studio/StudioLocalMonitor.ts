@@ -95,6 +95,11 @@ async function startPlayer(bus: number): Promise<void> {
 			numberOfInputs: 0,
 			numberOfOutputs: 1,
 			outputChannelCount: [2],
+			// Discord receive is network-paced 20 ms chunks: a 60 ms
+			// jitter prebuffer keeps the ring from underrunning at
+			// every chunk boundary. Local monitor is engine-paced
+			// 5 ms frames and keeps the low-latency default.
+			processorOptions: {channels: 2, jitterBufferMs: bus === DISCORD_RECEIVE_BUS ? 60 : 0},
 		});
 		const path = studioLatencyPathForBus(bus);
 		node.port.onmessage = (event) => recordStudioWorkletStats(path, event.data);
