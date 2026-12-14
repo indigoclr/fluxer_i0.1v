@@ -2046,24 +2046,6 @@ impl WindowsPlugin {
     pub fn set_always_on_top(&mut self, always_on_top: bool) {
         let _ = self.send_ui_job(UiJob::SetAlwaysOnTop(always_on_top));
     }
-    /// Drain editor parameter edits not yet applied by process()
-    /// (see LoadedPlugin::take_param_edits).
-    pub fn take_param_edits(&mut self) -> Vec<(u32, f64)> {
-        self.param_edits
-            .lock()
-            .map(|mut queue| std::mem::take(&mut *queue))
-            .unwrap_or_default()
-    }
-    /// Queue replicated editor parameter edits for process().
-    pub fn queue_param_edits(&mut self, edits: &[(u32, f64)]) {
-        if let Ok(mut queue) = self.param_edits.lock() {
-            queue.extend_from_slice(edits);
-            if queue.len() > crate::vst3::PARAM_EDIT_QUEUE_CAP {
-                let excess = queue.len() - crate::vst3::PARAM_EDIT_QUEUE_CAP;
-                queue.drain(..excess);
-            }
-        }
-    }
 }
 unsafe fn apply_topmost(hwnd: HWND, always_on_top: bool) {
     let insert_after = if always_on_top { HWND_TOPMOST } else { HWND_NOTOPMOST };
