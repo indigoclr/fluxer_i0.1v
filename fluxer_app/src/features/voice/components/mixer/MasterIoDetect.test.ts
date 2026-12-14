@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import {describe, expect, it} from 'vitest';
-import {masterIoDetectLine} from './MasterIoDetect';
+import {isIoDetectErrorResponse, masterIoDetectLine, retainPreviousOnIoDetectError} from './MasterIoDetect';
 
 describe('master I/O detection status', () => {
 	it('shows input/output/app counts in wide and compact form', () => {
@@ -26,5 +26,18 @@ describe('master I/O detection status', () => {
 		expect(line.detail).toContain('現在の入力は保持');
 		expect(line.isError).toBe(true);
 		expect(masterIoDetectLine({loading: false, counts: null, error: '列挙失敗'}).full).toBe('! エラー');
+	});
+});
+
+describe('IO detect retains previous on error/empty-error response', () => {
+	it('error payload with empty lists is an error response; success replaces', () => {
+		expect(isIoDetectErrorResponse({capture: [], render: [], processes: [], error: 'engine down'}, 0)).toBe(true);
+		expect(isIoDetectErrorResponse(null, 0)).toBe(true);
+		expect(isIoDetectErrorResponse({error: null}, 3)).toBe(false);
+		expect(isIoDetectErrorResponse({error: 'partial'}, 3)).toBe(false);
+		const previous = ['a', 'b'];
+		expect(retainPreviousOnIoDetectError(previous, null)).toBe(previous);
+		expect(retainPreviousOnIoDetectError(previous, ['c'])).toEqual(['c']);
+		expect(retainPreviousOnIoDetectError(null, null)).toBeNull();
 	});
 });
