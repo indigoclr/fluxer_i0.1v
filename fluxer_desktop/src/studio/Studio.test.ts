@@ -606,6 +606,34 @@ describe('built-in insert plugins (EQ / compressor / limiter / gate)', () => {
 		expect(withMaster.masterInserts[0]).toMatchObject({builtinKind: 'limiter', path: ''});
 	});
 
+	it('output preamp removal migrates to legacy backups; input preamp extends to 398%', () => {
+		const base = defaultStudioProfile();
+		expect(base.settings.legacyMasterOutputPreampPercent).toBeUndefined();
+		expect(base.strips.every((strip) => strip.preampPercent === 100)).toBe(true);
+		const legacy = {
+			...base,
+			strips: base.strips.map((strip, i) => ({...strip, preampPercent: i === 0 ? 398 : 999, outputPreampPercent: 25})),
+			buses: base.buses.map((bus, i) => (i === 0 ? {...bus, preampPercent: 200, outputPreampPercent: 0} : bus)),
+			settings: {...base.settings, masterOutputPreampPercent: 50, gateInsertMigrated: true},
+		};
+		const migrated = migrateStudioProfile(legacy);
+		// Current gain preserved: 398% kept, over-range clamped to 398.
+		expect(migrated.strips[0]?.preampPercent).toBe(398);
+		expect(migrated.strips[1]?.preampPercent).toBe(398);
+		expect(migrated.buses[0]?.preampPercent).toBe(200);
+		// Legacy output values preserved as backup only, live fields gone.
+		expect(migrated.strips[0]?.legacyOutputPreampPercent).toBe(25);
+		expect(migrated.buses[0]?.legacyOutputPreampPercent).toBe(0);
+		expect(migrated.settings.legacyMasterOutputPreampPercent).toBe(50);
+		expect((migrated.strips[0] as unknown as Record<string, unknown>).outputPreampPercent).toBeUndefined();
+		expect((migrated.buses[0] as unknown as Record<string, unknown>).outputPreampPercent).toBeUndefined();
+		expect((migrated.settings as unknown as Record<string, unknown>).masterOutputPreampPercent).toBeUndefined();
+		// Idempotent.
+		const again = migrateStudioProfile(migrated);
+		expect(again.settings.legacyMasterOutputPreampPercent).toBe(50);
+		expect(again.strips[0]?.legacyOutputPreampPercent).toBe(25);
+	});
+
 	it('existing profile migrates its strip gate to a gate insert at the chain end', () => {
 		const base = defaultStudioProfile();
 		const {gateInsertMigrated: _absent, ...legacySettings} = base.settings;
