@@ -200,10 +200,6 @@ export function setMainWindowFactory(factory: MainWindowFactory): void {
 	handoffState.mainWindowFactory = factory;
 }
 
-export function getMainWindowFactory(): MainWindowFactory | null {
-	return handoffState.mainWindowFactory;
-}
-
 export function signalMainWindowCreated(window: BrowserWindow | null): void {
 	handoffState.mainWindow = window;
 	window?.once('closed', () => {
