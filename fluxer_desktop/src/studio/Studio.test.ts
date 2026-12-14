@@ -119,7 +119,7 @@ describe('routing validation', () => {
 		expect(validateRouting(defaultStudioProfile())).toEqual([]);
 	});
 
-	it('MasterIN: defaults route Out to Master OUT (voice-channel audio)', () => {
+	it('MasterIN: defaults route Out to Master OUT (Fluxer+Discord), no Discord route', () => {
 		const profile = defaultStudioProfile();
 		expect(profile.settings.masterInMigrated).toBe(true);
 		expect(profile.routes).toContainEqual(
@@ -130,15 +130,16 @@ describe('routing validation', () => {
 		);
 	});
 
-	it('MasterIN migration preserves audible paths; direct Discord bypass stays after', () => {
+	it('MasterIN canonicalization: no direct bypass, Discord joins Live, unset stays unset', () => {
 		const base = defaultStudioProfile();
 		const legacy = {
 			...base,
-			settings: {...base.settings, masterInMigrated: false},
+			settings: {...base.settings, masterInMigrated: false, audioShareDestination: 'discord' as const},
 			routes: [
 				{id: 'a', fromId: 'voice-mic', toId: 'fluxer-voice', enabled: true, gainDb: -3, mainOutput: true},
 				{id: 'b', fromId: 'live-bus', toId: 'discord-bot', enabled: true, gainDb: -6},
 				{id: 'c', fromId: 'voice-mic', toId: 'local-monitor', enabled: true, gainDb: 0},
+				{id: 'u', fromId: 'daw-share', toId: 'master-in', enabled: true, gainDb: 0},
 			],
 		};
 		const migrated = migrateStudioProfile(legacy);
@@ -146,23 +147,29 @@ describe('routing validation', () => {
 		expect(migrated.routes).toContainEqual(
 			expect.objectContaining({id: 'a', toId: 'master-in', masterDestination: 'fluxer-voice', gainDb: -3, mainOutput: true}),
 		);
+		// Legacy Discord joins Live: Discord receives Master OUT whole.
 		expect(migrated.routes).toContainEqual(
-			expect.objectContaining({id: 'b', toId: 'master-in', masterDestination: 'discord-bot', gainDb: -6}),
+			expect.objectContaining({id: 'b', toId: 'master-in', masterDestination: 'fluxer-live', gainDb: -6}),
 		);
 		expect(migrated.routes).toContainEqual(
 			expect.objectContaining({id: 'c', toId: 'master-in', masterDestination: 'local-monitor'}),
 		);
-		// Deliberate direct Discord route after migration bypasses
-		// the master and is not reconverted; voice-channel routes
-		// always enter MasterIN (Master OUT = VC audio).
+		// Unset Out never assumes Voice/Live from the source kind.
+		expect(migrated.routes.find((r) => r.id === 'u')?.masterDestination).toBeUndefined();
+		// Audio-share destination choice removed, old value preserved.
+		expect(migrated.settings.audioShareDestination).toBe('both');
+		expect(migrated.settings.legacyAudioShareDestination).toBe('discord');
+		// Always canonicalized, even after migration; a converted
+		// Discord route next to an existing Live route is dropped
+		// instead of doubling into Master OUT.
 		const again = migrateStudioProfile({
 			...migrated,
 			routes: [
 				{id: 'd', fromId: 'live-bus', toId: 'discord-bot', enabled: true, gainDb: 0},
-				{id: 'e', fromId: 'live-bus', toId: 'fluxer-live', enabled: true, gainDb: 0},
+				{id: 'e', fromId: 'live-bus', toId: 'fluxer-live', enabled: true, gainDb: 0, mainOutput: true},
 			],
 		});
-		expect(again.routes).toContainEqual(expect.objectContaining({id: 'd', toId: 'discord-bot'}));
+		expect(again.routes.some((r) => r.id === 'd')).toBe(false);
 		expect(again.routes).toContainEqual(
 			expect.objectContaining({id: 'e', toId: 'master-in', masterDestination: 'fluxer-live'}),
 		);
@@ -1303,6 +1310,25 @@ describe('activity ownership (bug hunt 2026-12-14)', () => {
 		agg.update({source: 'share', liveSharing: false});
 		agg.update({source: 'test', liveSharing: false});
 		expect(agg.state.liveSharing).toBe(true);
+		agg.update({source: 'screen', liveSharing: false});
+		expect(agg.state.liveSharing).toBe(false);
+	});
+
+	it('direct share/screen audio flags are owned independently', async () => {
+		const {ActivityAggregator} = await import('@electron/studio/Activity');
+		const agg = new ActivityAggregator();
+		agg.update({source: 'share', liveSharing: true});
+		expect(agg.state.shareAudioDirect).toBe(true);
+		expect(agg.state.screenShareAudioDirect).toBe(false);
+		agg.update({source: 'screen', liveSharing: true, screenShareAudioDirect: true});
+		expect(agg.state.screenShareAudioDirect).toBe(true);
+		// Stopping the audio-share slot must not clear screen direct.
+		agg.update({source: 'share', liveSharing: false});
+		expect(agg.state.shareAudioDirect).toBe(true);
+		// Screen video without audio is not direct share audio.
+		agg.update({source: 'screen', liveSharing: true, screenShareAudioDirect: false});
+		expect(agg.state.liveSharing).toBe(true);
+		expect(agg.state.shareAudioDirect).toBe(false);
 		agg.update({source: 'screen', liveSharing: false});
 		expect(agg.state.liveSharing).toBe(false);
 	});
