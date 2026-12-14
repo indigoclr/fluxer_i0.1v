@@ -5,9 +5,12 @@ import path from 'node:path';
 import {
 	BUILTIN_PLUGIN_DEFS,
 	createBuiltinSlot,
+	defaultMasterDestination,
 	defaultStudioProfile,
+	FIXED_STUDIO_SETTING_KEYS,
 	isBuiltinPluginKind,
 	isBuiltinSlot,
+	MASTER_IN_ID,
 	MASTER_INSERT_CAPACITY,
 	normalizeBuiltinParams,
 	STUDIO_PROFILE_VERSION,
@@ -164,16 +167,34 @@ export function migrateStudioProfile(raw: unknown): StudioProfile {
 		discord: {
 			...defaults.discord,
 			...(isRecord(raw.discord) ? raw.discord : {}),
-			// Legacy profiles had no autoLoginEnabled and notifications
-			// OFF also suppressed auto-login; derive once from the raw
-			// value (defaults would mask absence) to preserve behaviour.
-			...(isRecord(raw.discord) && typeof raw.discord.autoLoginEnabled !== 'boolean'
-				? {autoLoginEnabled: raw.discord.notificationsEnabled !== false}
+			// One toggle: notifications is primary. Legacy autoLoginEnabled
+			// is only a fallback when notifications was never stored.
+			...(isRecord(raw.discord) && typeof raw.discord.notificationsEnabled !== 'boolean' && typeof raw.discord.autoLoginEnabled === 'boolean'
+				? {notificationsEnabled: raw.discord.autoLoginEnabled}
 				: {}),
 		},
 		// Existing profiles without panDepthDb keep the legacy 0 dB
 		// balance law (no silent level change); new profiles get -3.
-		settings: {...defaults.settings, ...(isRecord(raw.settings) ? raw.settings : {}), ...(isRecord(raw.settings) && !('panDepthDb' in raw.settings) ? {panDepthDb: 0} : {})},
+		settings: (() => {
+			const rawSettings = isRecord(raw.settings) ? raw.settings : {};
+			const fixedKeys = FIXED_STUDIO_SETTING_KEYS;
+			const legacyFixedSettings: Record<string, unknown> = {
+				...(isRecord(rawSettings.legacyFixedSettings) ? rawSettings.legacyFixedSettings : {}),
+			};
+			const liveSettings: Record<string, unknown> = {...rawSettings};
+			for (const key of fixedKeys) {
+				if (key in liveSettings && !(key in legacyFixedSettings)) {
+					legacyFixedSettings[key] = liveSettings[key];
+				}
+				delete liveSettings[key];
+			}
+			return {
+				...defaults.settings,
+				...liveSettings,
+				...(Object.keys(legacyFixedSettings).length > 0 ? {legacyFixedSettings} : {}),
+				...(!('panDepthDb' in rawSettings) ? {panDepthDb: 0} : {}),
+			};
+		})(),
 	};
 	// Fill fields added after profile v1 so old profiles keep loading.
 	const withDefaults: StudioProfile = {
@@ -191,14 +212,14 @@ export function migrateStudioProfile(raw: unknown): StudioProfile {
 					: source.kind === 'daw-share' && trackName !== '' && trackName === source.targetProcessName
 						? trackName
 						: null;
+			const {silenceThresholdDb: legacySilenceThresholdDb, ...liveSource} = source as typeof source & {silenceThresholdDb?: unknown};
 			return {
 				channelPairStart: 0,
 				mono: false,
-				silenceThresholdDb: -70,
 				latencyCompensationMs: 0,
-				shareDestination: 'both' as const,
 				trackEnabled: true,
-				...source,
+				...liveSource,
+				...(typeof legacySilenceThresholdDb === 'number' && Number.isFinite(legacySilenceThresholdDb) ? {legacySilenceThresholdDb} : {}),
 				deviceName,
 				trackName: deviceName != null && trackName === deviceName && source.deviceName == null
 					? ''
@@ -291,23 +312,32 @@ export function migrateStudioProfile(raw: unknown): StudioProfile {
 		},
 		voiceFx: {
 			...merged.voiceFx,
-			// Single fields: voiceFx.bypassed / voiceFx.dryWet (what the
-			// engine reads). Legacy settings.voiceFx* copies were the
-			// effective values when present; they win once and are
-			// dropped from settings (below).
+			// Single field: voiceFx.bypassed (what the engine reads).
+			// The legacy settings.voiceFxBypassed copy was the
+			// effective value when present; it wins once and is
+			// dropped from settings (below). Voice-chain Dry/Wet was
+			// removed (2026-12-15): the old effective value
+			// (settings.voiceFxDryWet, else voiceFx.dryWet) is kept
+			// only as voiceFx.legacyDryWet backup and never applied;
+			// the live dryWet field is deleted below.
 			bypassed:
 				'voiceFxBypassed' in rawSettingsEarly
 					? rawSettingsEarly.voiceFxBypassed === true
 					: merged.voiceFx.bypassed === true,
-			dryWet: finiteClamped(
-				'voiceFxDryWet' in rawSettingsEarly ? rawSettingsEarly.voiceFxDryWet : merged.voiceFx.dryWet,
-				1,
-				0,
-				1,
-			),
+			...(() => {
+				const legacyDryWet =
+					merged.voiceFx.legacyDryWet ??
+					('voiceFxDryWet' in rawSettingsEarly
+						? rawSettingsEarly.voiceFxDryWet
+						: (merged.voiceFx as {dryWet?: unknown}).dryWet);
+				return typeof legacyDryWet === 'number' && Number.isFinite(legacyDryWet)
+					? {legacyDryWet: Math.min(1, Math.max(0, legacyDryWet))}
+					: {};
+			})(),
 			vst3Slots: migrateSlotList(merged.voiceFx.vst3Slots, 1024),
 		},
 	};
+	delete (withDefaults.voiceFx as {dryWet?: unknown}).dryWet;
 	// Master inserts: absent in older profiles -> empty chain.
 	// Occupied capacity is exactly 5; empty wells keep positions,
 	// so keep at most 5 wells total in the stored list.
@@ -395,14 +425,9 @@ export function migrateStudioProfile(raw: unknown): StudioProfile {
 	// Discord-Fluxer bridge was removed (2026-12-14): a legacy
 	// profile's mappings are ignored and dropped on load/save.
 	delete discord.bridgeMappings;
-	// Notification delivery and startup auto-login are separate
-	// switches. Legacy profiles only had notificationsEnabled, which
-	// also gated auto-login; derive autoLoginEnabled from it once so
-	// migration does not change behaviour, then honour each switch
-	// independently.
-	if (typeof discord.autoLoginEnabled !== 'boolean') {
-		discord.autoLoginEnabled = discord.notificationsEnabled !== false;
-	}
+	// Notification delivery + startup auto-login are one toggle;
+	// notificationsEnabled is primary, legacy autoLoginEnabled dropped.
+	delete discord.autoLoginEnabled;
 	if (typeof discord.notificationsEnabled !== 'boolean') {
 		discord.notificationsEnabled = true;
 	}
@@ -430,11 +455,30 @@ export function migrateStudioProfile(raw: unknown): StudioProfile {
 	).filter((entry) => (strikesByLowerKey.get(entry.toLowerCase()) ?? 0) >= 2);
 	// --- Duplicate-state unwind (single source of truth per field) ---
 	// Settings: drop legacy copies whose canonical field lives
-	// elsewhere (discord.gainDb, voiceFx.dryWet/bypassed).
+	// elsewhere (discord.gainDb, voiceFx.bypassed; removed Dry/Wet
+	// survives only as voiceFx.legacyDryWet backup).
 	const cleanSettings = {...gateMigrated.settings} as Record<string, unknown>;
 	delete cleanSettings.discordGainDb;
 	delete cleanSettings.voiceFxDryWet;
 	delete cleanSettings.voiceFxBypassed;
+	// Dead scene-source flag: activeSceneId is the only scene selection.
+	delete cleanSettings.screenShareSceneSource;
+	// Pre/Post switching removed (2026-12-15): meters are fixed
+	// post-fader; the old tap is backup-only, in settings and in
+	// saved window configs alike.
+	if (cleanSettings.mixerMeterMode === 'pre' || cleanSettings.mixerMeterMode === 'post') {
+		cleanSettings.legacyMixerMeterMode = cleanSettings.mixerMeterMode;
+	}
+	delete cleanSettings.mixerMeterMode;
+	if (Array.isArray(cleanSettings.mixerWindowConfigs)) {
+		cleanSettings.mixerWindowConfigs = cleanSettings.mixerWindowConfigs.map((config) => {
+			if (!isRecord(config)) return config;
+			const {meterMode, ...rest} = config;
+			return meterMode === 'pre' || meterMode === 'post'
+				? {...rest, legacyMeterMode: meterMode}
+				: rest;
+		});
+	}
 	// Mono voice channel: absent/invalid -> ch1 duplicated to L/R.
 	if (!['left', 'right', 'stereo'].includes(cleanSettings.voiceInputChannel as string)) {
 		cleanSettings.voiceInputChannel = 'left';
@@ -454,26 +498,49 @@ export function migrateStudioProfile(raw: unknown): StudioProfile {
 		);
 	}
 	cleanSettings.mixerFrozenInsertEnabled = frozen;
-	// VCA true offset: legacy saves stored the offset AND rewrote every
-	// member fader by the delta (double save; clamping also ate the
-	// offset). Unwind once: member base = current - offset, then the
-	// engine applies the offset on top. Sound is preserved.
-	const vcaGainDb: Record<string, number> = isRecord(cleanSettings.mixerVcaGainDb)
+	// VCA removed (2026-12-15): fold the effective offset into each
+	// member's gainDb once, then keep group/offset only as legacy
+	// backup (never applied again). Two old save shapes exist:
+	// - mixerVcaOffsetMigrated=true: gainDb is the member base and the
+	//   engine added the offset, so folding adds it.
+	// - absent/false (double-save): gainDb already includes the offset,
+	//   so folding leaves it unchanged.
+	// A profile already carrying only the legacy backup was folded by
+	// this migration; do not fold again.
+	const liveVcaGainDb: Record<string, number> = isRecord(cleanSettings.mixerVcaGainDb)
 		? Object.fromEntries(
 				Object.entries(cleanSettings.mixerVcaGainDb as Record<string, unknown>)
 					.filter((entry): entry is [string, number] => typeof entry[1] === 'number' && Number.isFinite(entry[1]))
 					.map(([group, gain]) => [group, finiteClamped(gain, 0, -60, 12)]),
 			)
 		: {};
-	cleanSettings.mixerVcaGainDb = vcaGainDb;
-	const vcaAlreadyMigrated = rawSettings.mixerVcaOffsetMigrated === true;
+	const legacyVcaGainDb: Record<string, number> = isRecord(cleanSettings.legacyMixerVcaGainDb)
+		? Object.fromEntries(
+				Object.entries(cleanSettings.legacyMixerVcaGainDb as Record<string, unknown>)
+					.filter((entry): entry is [string, number] => typeof entry[1] === 'number' && Number.isFinite(entry[1]))
+					.map(([group, gain]) => [group, finiteClamped(gain, 0, -60, 12)]),
+			)
+		: {};
+	const hasLiveVca = 'mixerVcaGainDb' in cleanSettings || 'mixerVcaOffsetMigrated' in cleanSettings;
+	const vcaOffsetWasSeparate = rawSettings.mixerVcaOffsetMigrated === true;
 	const migratedStrips = gateMigrated.strips.map((strip) => {
-		if (vcaAlreadyMigrated || strip.groupId == null) return strip;
-		const offset = vcaGainDb[strip.groupId] ?? 0;
-		if (offset === 0) return strip;
-		return {...strip, gainDb: finiteClamped(strip.gainDb - offset, 0, -60, 12)};
+		const rawStrip = strip as typeof strip & {groupId?: string | null};
+		const groupId = typeof rawStrip.groupId === 'string' && rawStrip.groupId !== '' ? rawStrip.groupId : null;
+		const {groupId: _removedGroupId, ...rest} = rawStrip;
+		const legacyGroupId = groupId ?? rest.legacyGroupId ?? null;
+		const offset = hasLiveVca && groupId != null && vcaOffsetWasSeparate ? (liveVcaGainDb[groupId] ?? 0) : 0;
+		return {
+			...rest,
+			gainDb: finiteClamped(rest.gainDb + offset, 0, -60, 12),
+			...(legacyGroupId != null ? {legacyGroupId} : {}),
+		};
 	});
-	cleanSettings.mixerVcaOffsetMigrated = true;
+	delete cleanSettings.mixerVcaGainDb;
+	delete cleanSettings.mixerVcaOffsetMigrated;
+	const backupVcaGainDb = {...legacyVcaGainDb, ...liveVcaGainDb};
+	if (Object.keys(backupVcaGainDb).length > 0) cleanSettings.legacyMixerVcaGainDb = backupVcaGainDb;
+	else delete cleanSettings.legacyMixerVcaGainDb;
+	if (hasLiveVca) cleanSettings.legacyMixerVcaOffsetMigrated = vcaOffsetWasSeparate;
 	// Routes are the only output assignment. Legacy dead busAssignment /
 	// monitor editors never reached the engine, so migration must not
 	// invent audible routes from them: it only flags an EXISTING route
@@ -508,11 +575,29 @@ export function migrateStudioProfile(raw: unknown): StudioProfile {
 				...route,
 				enabled: route.enabled !== false,
 				muted: route.muted === true,
-				preFader: route.preFader === true,
+				// Pre/Post switching removed (2026-12-15): sends are
+				// fixed post-fader; the old tap is backup-only.
+				preFader: undefined,
+				...(route.preFader === true || route.legacyPreFader === true
+					? {legacyPreFader: true}
+					: {legacyPreFader: undefined}),
 				followMainPan: route.followMainPan === true,
 				gainDb: finiteClamped(route.gainDb, 0, -60, 12),
 				pan: finiteClamped(route.pan, 0, -1, 1),
 				mainOutput: route.mainOutput === true,
+				// MasterIN routes keep a valid final destination;
+				// anything else drops the field (direct route).
+				...(route.toId === MASTER_IN_ID
+					? {
+							masterDestination: (
+								['fluxer-voice', 'fluxer-live', 'discord-bot', 'local-monitor'].includes(
+									route.masterDestination as string,
+								)
+									? route.masterDestination
+									: defaultMasterDestination(route.fromId as string)
+							) as string,
+						}
+					: {masterDestination: undefined}),
 			})),
 	) as unknown as Array<
 		Record<string, unknown> & {id: string; fromId: string; toId: string; mainOutput: boolean}
@@ -541,11 +626,36 @@ export function migrateStudioProfile(raw: unknown): StudioProfile {
 		...route,
 		mainOutput: mainRouteIdByFrom.get(route.fromId) === route.id,
 	}));
+	// MasterIN migration (one-time): before this change every
+	// destination sum passed the master stage implicitly. Convert
+	// each existing route to a final destination into an "Out"
+	// route to MasterIN carrying that destination, so the audible
+	// path (including master mute/fader/inserts) is preserved
+	// exactly. Afterwards (flag set) a deliberate direct
+	// destination route bypasses the master and stays direct.
+	const masterInAlreadyMigrated = rawSettings.masterInMigrated === true;
+	const FINAL_DESTINATIONS = ['fluxer-voice', 'fluxer-live', 'discord-bot', 'local-monitor'];
+	const routesFinal = routesWithMain.map((route) => {
+		// Master OUT is the voice-channel audio: a route to a
+		// Fluxer voice-channel destination (voice / Mix track)
+		// always enters MasterIN, so voice-channel audio is
+		// always post-master and the mic-test return (Master
+		// OUT) is exactly the voice-channel audio. Discord /
+		// monitor direct routes bypass the master once migrated.
+		if (route.toId === 'fluxer-voice' || route.toId === 'fluxer-live') {
+			return {...route, toId: MASTER_IN_ID, masterDestination: route.toId};
+		}
+		if (!masterInAlreadyMigrated && FINAL_DESTINATIONS.includes(route.toId)) {
+			return {...route, toId: MASTER_IN_ID, masterDestination: route.toId};
+		}
+		return route;
+	});
+	cleanSettings.masterInMigrated = true;
 	return {
 		...gateMigrated,
 		strips: migratedStrips,
 		settings: cleanSettings as unknown as StudioProfile['settings'],
-		routes: routesWithMain as unknown as StudioProfile['routes'],
+		routes: routesFinal as unknown as StudioProfile['routes'],
 		scenes: Array.isArray(gateMigrated.scenes) ? gateMigrated.scenes.filter(isRecord) : defaults.scenes,
 		vst3Blacklist,
 		vst3CrashStrikes: crashStrikes,
@@ -563,9 +673,14 @@ export function migrateStudioProfile(raw: unknown): StudioProfile {
  * can no longer revert another surface's save with a whole-profile
  * overwrite. The result still goes through migrateStudioProfile.
  */
+let knownProfileKeys: Set<string> | null = null;
+
 export function applyProfilePatch(current: StudioProfile, patch: unknown): StudioProfile {
 	if (!isRecord(patch)) throw new Error('Studio profile patch is not an object');
-	const known = new Set(Object.keys(defaultStudioProfile()));
+	// The default profile's key set is static; rebuilding the whole
+	// default profile just to list its keys taxed every patch save.
+	knownProfileKeys ??= new Set(Object.keys(defaultStudioProfile()));
+	const known = knownProfileKeys;
 	const merge = (base: unknown, change: unknown): unknown => {
 		if (isRecord(base) && isRecord(change)) {
 			const out: Record<string, unknown> = {...base};
@@ -637,14 +752,26 @@ interface ProfileCacheEntry {
 	mtimeMs: number;
 	size: number;
 	contents: string | null;
+	/** contents with the revision value zeroed, for identical-save checks. */
+	contentsSansRevision: string | null;
 	result: ProfileLoadResult;
 }
 const profileCache = new Map<string, ProfileCacheEntry>();
 
+function stripRevision(text: string): string {
+	return text.replace(/"revision": \d+/, '"revision": 0');
+}
+
 function cacheProfileResult(file: string, contents: string | null, result: ProfileLoadResult): void {
 	try {
 		const stat = fs.statSync(file);
-		profileCache.set(file, {mtimeMs: stat.mtimeMs, size: stat.size, contents, result});
+		profileCache.set(file, {
+			mtimeMs: stat.mtimeMs,
+			size: stat.size,
+			contents,
+			contentsSansRevision: contents == null ? null : stripRevision(contents),
+			result,
+		});
 	} catch {
 		profileCache.delete(file);
 	}
@@ -664,7 +791,13 @@ export function loadStudioProfile(dataBase: string): ProfileLoadResult {
 			source: 'profile',
 			error: null,
 		};
-		profileCache.set(file, {mtimeMs: stat.mtimeMs, size: stat.size, contents, result});
+		profileCache.set(file, {
+			mtimeMs: stat.mtimeMs,
+			size: stat.size,
+			contents,
+			contentsSansRevision: stripRevision(contents),
+			result,
+		});
 		return result;
 	} catch (error) {
 		const message = error instanceof Error ? error.message : String(error);
@@ -699,13 +832,24 @@ let saveCounter = 0;
 
 const ensuredDirs = new Set<string>();
 
-export function saveStudioProfile(dataBase: string, profile: StudioProfile): StudioProfile {
+export function saveStudioProfile(
+	dataBase: string,
+	profile: StudioProfile,
+	options: {preMigrated?: boolean} = {},
+): StudioProfile {
 	if (!ensuredDirs.has(dataBase)) {
 		fs.mkdirSync(dataBase, {recursive: true});
 		ensuredDirs.add(dataBase);
 	}
 	const file = studioProfilePath(dataBase);
-	const migrated = migrateStudioProfile(relativizePaths(profile, dataBase));
+	// Callers that just ran migrateStudioProfile/applyProfilePatch on
+	// this exact profile (the save IPC) pass preMigrated so the save
+	// does not migrate a second time; only path relativization (which
+	// migration does not undo) still applies. Default stays safe for
+	// callers handing over an unvalidated profile.
+	const migrated = options.preMigrated
+		? relativizePaths(profile, dataBase)
+		: migrateStudioProfile(relativizePaths(profile, dataBase));
 	// Revision is main-owned and monotonic: every persisted change
 	// bumps it past both the caller's base and what is on disk, so
 	// surfaces can tell their snapshot is stale.
@@ -739,11 +883,12 @@ export function saveStudioProfile(dataBase: string, profile: StudioProfile): Stu
 	// same profile): the file already holds exactly this, so skip the
 	// write + fsync + backup rotation entirely.
 	const cached = profileCache.get(file);
-	if (cached?.contents != null) {
+	if (cached?.contentsSansRevision != null) {
 		// Identical apart from the revision bump: nothing to persist,
-		// keep the on-disk revision instead of churning it.
-		const stripRevision = (text: string): string => text.replace(/"revision": \d+/, '"revision": 0');
-		if (stripRevision(cached.contents) === stripRevision(contents)) {
+		// keep the on-disk revision instead of churning it. The cached
+		// side is pre-stripped once (plugin state can make this file
+		// hundreds of KB; regexing both sides per save was waste).
+		if (cached.contentsSansRevision === stripRevision(contents)) {
 			try {
 				const stat = fs.statSync(file);
 				if (stat.mtimeMs === cached.mtimeMs && stat.size === cached.size) {
