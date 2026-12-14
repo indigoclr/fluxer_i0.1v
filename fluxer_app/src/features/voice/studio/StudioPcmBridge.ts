@@ -100,7 +100,6 @@ export interface StudioBridgeSettings extends StudioMixPublishSettings {
 	readonly trackAssignments?: ReadonlyArray<StudioTrackAssignment>;
 }
 
-export const MAX_STUDIO_TRACKS = 16;
 export const DEFAULT_STUDIO_MAX_TRACKS = 8;
 
 export interface StudioTrackPublishPlan {
