@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import {describe, expect, it} from 'vitest';
-import {botCanViewChannel, discordVoiceBlockReason, getDiscordBotState, pcmPeakDb} from './DiscordBotAdapter';
+import {botCanViewChannel, discordChannelGuildMismatch, discordVoiceBlockReason, getDiscordBotState, invalidateMembers, pcmPeakDb} from './DiscordBotAdapter';
 
 function guildWithMe(): never {
 	return {members: {me: {id: '1'}}} as never;
@@ -63,5 +63,17 @@ describe('Discord voice numeric diagnostics', () => {
 		expect(state.connectionStatus).toBe('none');
 		expect(state.botServerMute).toBe(false);
 		expect(state.botSelfDeaf).toBe(false);
+	});
+});
+
+describe('Discord cache/action audit fixes', () => {
+	it('member invalidation terminates (no self-recursion)', () => {
+		expect(() => invalidateMembers('123456789012345678')).not.toThrow();
+	});
+	it('cross-guild channels are mismatches, unknown guild is not', () => {
+		expect(discordChannelGuildMismatch('111111111111111111', '222222222222222222')).toBe(true);
+		expect(discordChannelGuildMismatch('111111111111111111', '111111111111111111')).toBe(false);
+		expect(discordChannelGuildMismatch(null, '111111111111111111')).toBe(false);
+		expect(discordChannelGuildMismatch(undefined, '111111111111111111')).toBe(false);
 	});
 });
