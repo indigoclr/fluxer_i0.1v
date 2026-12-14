@@ -162,14 +162,6 @@ const USE_THE_OPERATING_SYSTEM_S_WINDOW_CHROME_DESCRIPTOR = msg({
 	comment: 'Settings search entry description. One-line summary of what the settings search entry controls.',
 });
 
-const EXIT_DESCRIPTOR = msg({
-	message: 'Exit',
-	comment: 'Settings search synonym. Used to match this term when the user types it in the settings search bar.',
-});
-const QUIT_DESCRIPTOR = msg({
-	message: 'Quit',
-	comment: 'Settings search synonym. Used to match this term when the user types it in the settings search bar.',
-});
 export const desktopSettingsIndex: Array<SearchableSettingDescriptor> = [
 	{
 		id: 'advanced-hardware-acceleration',
