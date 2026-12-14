@@ -5,6 +5,7 @@ import {getConfiguredUserDataPaths} from '@electron/common/UserDataPath';
 import {loadStudioProfile} from '@electron/studio/ProfileStore';
 import {getStudioSecret} from '@electron/main/StudioSecrets';
 import {DISCORD_FIXED_PRESENCE} from '@electron/studio/DiscordSetup';
+import {SwrCache} from '@electron/studio/DiscordCache';
 import {
 	discordHierarchyAllows,
 	DISCORD_PERMISSION_LABELS_JA,
@@ -15,6 +16,22 @@ import {
 } from '@electron/studio/DiscordCapabilities';
 
 const logger = createChildLogger('DiscordBotAdapter');
+// SWR: instant stale display, background refresh, in-flight dedupe.
+// Before: every guild open = channels+members+overview REST (overview
+// serial roles/events/webhooks/invites). After: repeat opens within TTL
+// = 0 REST; stale opens return instantly with 1 background refresh.
+const discordCache = new SwrCache<DiscordActionResult<never>>();
+export function getDiscordCacheStats() { return {...discordCache.stats}; }
+async function cached<T>(key:string,ttl:number,loader:()=>Promise<DiscordActionResult<T>>):Promise<DiscordActionResult<T>>{
+  return discordCache.get(key,ttl,loader as never) as Promise<DiscordActionResult<T>>;
+}
+let prefetchAt=0;
+/** Rate-limited prefetch (notifications/login): channels+members per guild. */
+export function prefetchDiscordGuild(guildId:string):void{
+  const now=Date.now(); if(now-prefetchAt<2000) return; prefetchAt=now;
+  void listDiscordChannels(guildId).catch(()=>undefined);
+  void listDiscordMembers(guildId).catch(()=>undefined);
+}
 
 /**
  * Discord official-Bot adapter: login, guild/channel/member listing,
@@ -488,6 +505,7 @@ export async function loginDiscordBot(): Promise<DiscordActionResult<DiscordBotS
 			client = next;
 			applyInvisiblePresence(next);
 			await next.guilds.fetch().catch(() => null);
+			for (const g of [...next.guilds.cache.values()].slice(0,3)) prefetchDiscordGuild(g.id);
 			lastError = null;
 			logger.info('Discord bot logged in (invisible presence)');
 			return {ok: true, data: getDiscordBotState()};
@@ -536,6 +554,7 @@ function registerGatewayHandlers(active: ClientLike): void {
 		logger.warn('Discord gateway error', {message: lastError});
 	}) as never);
 	active.on('guildCreate', ((guild: {id?: string; name?: string}) => {
+		prefetchDiscordGuild(guild.id ?? '');
 		emitNotification({
 			kind: 'guild',
 			title: 'Discord: サーバーへ追加されました',
@@ -550,6 +569,7 @@ function registerGatewayHandlers(active: ClientLike): void {
 		const isDm = message.guildId == null || message.channel?.type === 1;
 		const mentioned = botId != null && (message.mentions?.users?.has?.(botId) ?? false);
 		if (!isDm && !mentioned) return;
+if(message.guildId) prefetchDiscordGuild(message.guildId);
 		const author = message.author?.tag ?? message.author?.username ?? '不明なユーザー';
 		emitNotification({
 			kind: isDm ? 'dm' : 'mention',
@@ -605,8 +625,15 @@ export async function validateDiscordToken(): Promise<
 	};
 }
 
+
+export async function listDiscordGuilds(){return cached('guilds',30_000,()=>listDiscordGuildsUncached());}
+export async function listDiscordChannels(guildId:unknown){return cached(`channels:${String(guildId)}`,15_000,()=>listDiscordChannelsUncached(guildId));}
+export async function listDiscordMembers(guildId:unknown){return cached(`members:${String(guildId)}`,15_000,()=>listDiscordMembersUncached(guildId));}
+export async function listDiscordMessages(channelId:unknown,limit:unknown){return cached(`messages:${String(channelId)}:${String(limit)}`,10_000,()=>listDiscordMessagesUncached(channelId,limit));}
+export async function getDiscordGuildOverview(guildId:unknown,full=false){return cached(`overview:${String(guildId)}:${full?'full':'core'}`,60_000,()=>getDiscordGuildOverviewUncached(guildId,full));}
+
 /** Guilds (servers) the bot has been invited to. Read-only. */
-export async function listDiscordGuilds(): Promise<DiscordActionResult<Array<DiscordGuildInfo>>> {
+async function listDiscordGuildsUncached(): Promise<DiscordActionResult<Array<DiscordGuildInfo>>> {
 	const active = requireClient<Array<DiscordGuildInfo>>();
 	if (!('guilds' in active)) return active;
 	try {
@@ -625,7 +652,7 @@ export async function listDiscordGuilds(): Promise<DiscordActionResult<Array<Dis
 }
 
 /** Text/voice channels of one guild. Read-only. */
-export async function listDiscordChannels(
+async function listDiscordChannelsUncached(
 	guildId: unknown,
 ): Promise<DiscordActionResult<Array<DiscordChannelInfo>>> {
 	const active = requireClient<Array<DiscordChannelInfo>>();
@@ -662,7 +689,7 @@ export async function listDiscordChannels(
  * GuildMembers intent the full member list may be incomplete, so the
  * UI labels it as such. This is guild members, never account friends.
  */
-export async function listDiscordMembers(
+async function listDiscordMembersUncached(
 	guildId: unknown,
 ): Promise<DiscordActionResult<Array<DiscordMemberInfo>>> {
 	const active = requireClient<Array<DiscordMemberInfo>>();
@@ -831,7 +858,7 @@ export async function sendDiscordMessage(
  * permission; bodies may be empty without the privileged
  * MessageContent intent, which we do not request (see header).
  */
-export async function listDiscordMessages(
+async function listDiscordMessagesUncached(
 	channelId: unknown,
 	limit: unknown,
 ): Promise<DiscordActionResult<Array<DiscordMessageInfo>>> {
@@ -926,49 +953,35 @@ function hierarchyGuard<T>(guild: GuildLike, target: MemberLike): DiscordActionR
  * roles, emojis, events, webhooks and invites. Sections the bot may
  * not read return an error string instead of failing the whole call.
  */
-export async function getDiscordGuildOverview(
+async function getDiscordGuildOverviewUncached(
 	guildId: unknown,
+	full = false,
 ): Promise<DiscordActionResult<DiscordGuildOverview>> {
 	const active = requireClient<DiscordGuildOverview>();
 	if (!('guilds' in active)) return active;
 	if (!isDiscordSnowflake(guildId)) return {ok: false, error: 'サーバーを選択してください。'};
 	try {
 		const guild = await fetchGuild(active, guildId);
+		// Core overview (roles/capabilities) needs no extra REST beyond
+		// roles; events/webhooks/invites are lazy (full=true, on open)
+		// and fetched in parallel, not serially.
 		await guild.roles.fetch().catch(() => null);
-		await guild.scheduledEvents.fetch().catch(() => null);
 		const permissions = botPermissions(guild);
 		let webhooks: DiscordGuildOverview['webhooks'] = [];
 		let webhooksError: string | null = null;
-		if (guild.fetchWebhooks != null) {
-			try {
-				const fetched = await guild.fetchWebhooks();
-				webhooks = [...fetched.values()].map((hook) => ({
-					id: hook.id,
-					name: hook.name ?? hook.id,
-					channelId: hook.channelId ?? null,
-				}));
-			} catch (error) {
-				webhooksError =
-					'ウェブフック一覧を読めません（「ウェブフックの管理」権限が必要です）。' +
-					(error instanceof Error ? ` ${error.message}` : '');
-			}
-		}
 		let invites: DiscordGuildOverview['invites'] = [];
 		let invitesError: string | null = null;
-		if (guild.invites != null) {
-			try {
-				const fetched = await guild.invites.fetch();
-				invites = [...fetched.values()].map((invite) => ({
-					code: invite.code,
-					channelId: invite.channelId ?? null,
-					uses: invite.uses ?? null,
-					expiresAt: invite.expiresAt instanceof Date ? invite.expiresAt.toISOString() : null,
-				}));
-			} catch (error) {
-				invitesError =
-					'招待一覧を読めません（「サーバーの管理」権限が必要です）。' +
-					(error instanceof Error ? ` ${error.message}` : '');
-			}
+		if (full) {
+			const [eventsR, hooksR, invitesR] = await Promise.allSettled([
+				guild.scheduledEvents.fetch(),
+				guild.fetchWebhooks != null ? guild.fetchWebhooks() : Promise.reject(new Error('unavailable')),
+				guild.invites != null ? guild.invites.fetch() : Promise.reject(new Error('unavailable')),
+			]);
+			void eventsR;
+			if (hooksR.status === 'fulfilled') webhooks = [...hooksR.value.values()].map((hook) => ({id: hook.id, name: hook.name ?? hook.id, channelId: hook.channelId ?? null}));
+			else webhooksError = 'ウェブフック一覧を読めません（「ウェブフックの管理」権限が必要です）。';
+			if (invitesR.status === 'fulfilled') invites = [...invitesR.value.values()].map((invite) => ({code: invite.code, channelId: invite.channelId ?? null, uses: invite.uses ?? null, expiresAt: invite.expiresAt instanceof Date ? invite.expiresAt.toISOString() : null}));
+			else invitesError = '招待一覧を読めません（「サーバーの管理」権限が必要です）。';
 		}
 		return {
 			ok: true,
@@ -1343,6 +1356,7 @@ export async function connectDiscordBot(): Promise<DiscordAdapterStatus> {
 
 /** Full disconnect: leave voice and log out. Fluxer call is untouched. */
 export function disconnectDiscordBot(): void {
+	discordCache.invalidate();
 	leaveDiscordVoice();
 	const active = client;
 	client = null;
