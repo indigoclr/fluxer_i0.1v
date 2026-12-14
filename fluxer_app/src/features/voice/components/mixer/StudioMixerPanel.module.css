@@ -491,3 +491,7 @@ summary.sectionTitle {
    counts or digits change. */
 .warningBadge { flex: none; width: 1.625rem; box-sizing: border-box; padding-inline: 0; }
 .meterValue { width: 5.5rem; }
+
+/* Designated audio-share output: fixed width so selecting a
+   longer output name never shifts the mixer header. */
+.audioShareOutputSelect { width: 11rem; max-width: 11rem; text-overflow: ellipsis; }
