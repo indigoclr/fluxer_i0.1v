@@ -189,6 +189,46 @@ function rememberStartedCapture(capture: NativeAudioStartedCaptureDiagnostic): v
 	};
 }
 
+/**
+ * Identity of the output the live screen-share direct audio
+ * captures, for same-output suppression in the studio engine.
+ * Specific capture = that app process; system capture with one
+ * known endpoint = that render endpoint. Unknown/system-wide
+ * identity returns null and suppresses nothing.
+ */
+export function getActiveScreenShareAudioOutputIdentity(): {
+	inputKind: string;
+	inputGroup?: string | null;
+	deviceId?: string | null;
+	targetProcessId?: number | null;
+	targetProcessName?: string | null;
+	channelPairStart?: number | null;
+} | null {
+	const started = lastStartedCapture;
+	if (started == null) return null;
+	if (started.sourceMode === 'specific' && started.targetPid != null && started.targetPid > 0) {
+		return {
+			inputKind: 'wasapi-process-loopback',
+			inputGroup: 'process-loopback',
+			deviceId: null,
+			targetProcessId: started.targetPid,
+			targetProcessName: null,
+			channelPairStart: null,
+		};
+	}
+	if (started.sourceMode === 'system' && started.winEndpoints?.length === 1) {
+		return {
+			inputKind: 'wasapi-loopback',
+			inputGroup: 'render-loopback',
+			deviceId: started.winEndpoints[0] ?? null,
+			targetProcessId: null,
+			targetProcessName: null,
+			channelPairStart: null,
+		};
+	}
+	return null;
+}
+
 export async function refreshWindowsPlaybackDeviceListing(): Promise<Array<NativeAudioPlaybackDevice>> {
 	const nativeAudioApi = getNativeAudioApi();
 	if (getElectronAPI()?.platform !== 'win32' || typeof nativeAudioApi?.listPlaybackDevices !== 'function') {
