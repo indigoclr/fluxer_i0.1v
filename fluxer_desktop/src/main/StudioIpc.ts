@@ -343,47 +343,37 @@ let cachedProfile: StudioProfile | null = null;
 /**
  * Native engine owner. Live-bus PCM goes to the Discord Bot adapter
  * (with the Discord send gain applied) while Discord sending is active.
- * Voice/live PCM is forwarded to the renderer (batched, drop-oldest)
+ * Voice/live PCM is forwarded to the renderer immediately
  * for LiveKit separate-track publish; see StudioPcmBridge in fluxer_app.
  */
 /**
  * Engine PCM -> renderer bridge for LiveKit publish.
- * Batched (20 ms), bounded queue with drop-oldest backpressure; the
- * engine is never blocked. Forwarding only happens while the studio
- * activity flags say a call/live share is active, so the existing mic
- * path is untouched when the engine is idle.
+ * Immediate forward, no batching (2026-12-14 latency redesign):
+ * the previous 20 ms batch timer added 0-20 ms (avg 10 ms) plus a
+ * drop-oldest queue that could hold 150-500 ms of standing PCM
+ * after a main-thread stall. Realtime audio is never queued here:
+ * each 10 ms engine frame goes straight to the renderer worklet,
+ * whose bounded ring trims any backlog oldest-first. If no window
+ * is available the frame is dropped, never stored for later.
+ * Forwarding only happens while the studio activity flags say a
+ * call/live share is active, so the existing mic path is untouched
+ * when the engine is idle.
  */
 const PCM_FORWARD_CHANNEL = 'fluxer-studio:pcm';
-interface PcmBatch {bus: 0 | 1; channels: number; samples: Float32Array}
-const pcmQueue: Array<PcmBatch> = [];
-let pcmTimer: ReturnType<typeof setTimeout> | null = null;
+let pcmTargetWindow: BrowserWindow | null = null;
 function queuePcmForRenderer(bus: 0 | 1, channels: number, samples: Float32Array): void {
-	pcmQueue.push({bus, channels, samples});
-	// Drop-oldest cap from the quality tier (low-spec): minimum
-	// tier holds ~150 ms instead of ~500 ms of queued PCM.
-	const cap =
-		cachedProfile != null
-			? lowSpecHooks(cachedProfile.settings, studioEngine.getTierOverride() ?? undefined)
-					.pcmQueueCapBatches
-			: 50;
-	while (pcmQueue.length > cap) pcmQueue.shift();
-	if (pcmTimer != null) return;
-	pcmTimer = setTimeout(() => {
-		pcmTimer = null;
-		const batch = pcmQueue.splice(0, pcmQueue.length);
-		const target = BrowserWindow.getAllWindows().find(
-			(win) => !win.isDestroyed() && win.getTitle() !== 'Fluxer Studio 設定',
-		);
-		if (target == null || batch.length === 0) return;
-		for (const item of batch) {
-			target.webContents.send(PCM_FORWARD_CHANNEL, {
-				bus: item.bus,
-				channels: item.channels,
-				sampleRate: 48000,
-				samples: item.samples,
-			});
-		}
-	}, 20);
+	if (pcmTargetWindow == null || pcmTargetWindow.isDestroyed()) {
+		pcmTargetWindow =
+			BrowserWindow.getAllWindows().find(
+				(win) => !win.isDestroyed() && win.getTitle() !== 'Fluxer Studio 設定',
+			) ?? null;
+	}
+	pcmTargetWindow?.webContents.send(PCM_FORWARD_CHANNEL, {
+		bus,
+		channels,
+		sampleRate: 48000,
+		samples,
+	});
 }
 
 function bridgeState(): unknown {
