@@ -38,6 +38,7 @@ export {
 	mixerPanelMinHeightPx,
 } from '@app/features/voice/components/mixer/MixerHistory';
 import Keybind from '@app/features/input/state/InputKeybind';
+import {observeDynamicDisplay} from '@app/features/voice/studio/DynamicDisplayVisibility';
 import {formatKeyCombo} from '@app/features/input/utils/KeybindUtils';
 import styles from '@app/features/voice/components/mixer/StudioMixerPanel.module.css';
 import {useLingui} from '@lingui/react/macro';
@@ -411,6 +412,7 @@ function StudioMixerPanel() {
 	const [savedAt, setSavedAt] = useState<string | null>(null);
 	const [warningsOpen, setWarningsOpen] = useState(false);
 	const panelRef = useRef<HTMLElement | null>(null);
+	const [displayVisible, setDisplayVisible] = useState(true);
 	// Resizable panel height (top-edge drag / arrow keys on the handle),
 	// persisted as settings.mixerPanelHeightPx in the shared profile.
 	// 0/absent = stylesheet default height.
@@ -588,18 +590,27 @@ function StudioMixerPanel() {
 		void load();
 	}, [load]);
 
-	// Monitor mode: opening the mixer starts capture+meters outside a
-	// call (no publish). Partial activity merge in main preserves call flags.
+	// Dynamic display gate: minimized/background/stored/off-screen
+	// stops meters + status poll only. studioUiVisible stays true
+	// while the panel is open so capture/plugin/mix processing
+	// continues exactly as before; metersVisible is display-only.
+	useEffect(() => observeDynamicDisplay(panelRef.current, setDisplayVisible), []);
+	// Monitor mode: opening the mixer starts capture outside a call
+	// (no publish); meters run only while actually on screen.
+	// Partial activity merge in main preserves call flags.
 	useEffect(() => {
 		const api = getStudioApi();
-		void api?.updateActivity?.({studioUiVisible: true, source: 'mixer'}).catch(() => undefined);
-		return () => { void getStudioApi()?.updateActivity?.({studioUiVisible: false, source: 'mixer'}).catch(() => undefined); };
+		void api?.updateActivity?.({studioUiVisible: true, metersVisible: displayVisible, source: 'mixer'}).catch(() => undefined);
+	}, [displayVisible]);
+	useEffect(() => () => {
+		void getStudioApi()?.updateActivity?.({studioUiVisible: false, metersVisible: false, source: 'mixer'}).catch(() => undefined);
 	}, []);
 
 	// Engine status / silence warning polling while open (250 ms).
 	// Meters do NOT use this poll: pushed levels fan out in the strip
 	// bank at display rate (see publishMixerLevels).
 	useEffect(() => {
+		if (!displayVisible) return;
 		let cancelled = false;
 		let pollInFlight = false;
 		const poll = async () => {
@@ -622,7 +633,7 @@ function StudioMixerPanel() {
 			cancelled = true;
 			clearInterval(timer);
 		};
-	}, []);
+	}, [displayVisible]);
 
 
 	// Flush any pending slider edit when the panel closes/unmounts.
