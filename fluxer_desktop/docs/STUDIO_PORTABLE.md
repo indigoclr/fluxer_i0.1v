@@ -25,10 +25,11 @@
   exclusive output is a documented blind spot with a silence warning.
   Virtual audio devices/drivers are never required or recommended.
   See `src/studio/DawShare.ts` and SPEC §2.3.
-- **Scenes / Live Share**: scene model with instant switching that does
-  not restart the stream (`src/studio/Scenes.ts`). Existing OS capture
-  modules (win-process-loopback, mac-app-audio, linux-audio-capture)
-  already emit 48 kHz stereo PCM and are the capture layer to reuse.
+- **Live Share**: screen/window/app/camera/region capture plus audio
+  share (designated output, no video). The former scene feature was
+  removed completely on 2026-12-15. Existing OS capture modules
+  (win-process-loopback, mac-app-audio, linux-audio-capture) already
+  emit 48 kHz stereo PCM and are the capture layer to reuse.
 - **Mixer / routing**: virtual stereo buses, per-source strips
   (fader/mute/solo/pan/monitor), route graph validation including cycle
   and feedback detection (`src/studio/Mixer.ts`). Stereo is interleaved
@@ -51,7 +52,7 @@ Implemented and unit-tested in this branch:
 
 - Portable foundation: protocol-handler opt-in, temp containment,
   writable/space preflight with user choice, JumpList/shortcut guards.
-- Studio core: types, mixer/routing, scenes, Voice FX DSP, VST3
+- Studio core: types, mixer/routing, Voice FX DSP, VST3
   discovery + helper controller, DAW Share input model, Discord bridge
   state machine, profile persistence, stereo verification helpers.
 - Main-process IPC (`src/main/StudioIpc.ts`) and portable packaging
