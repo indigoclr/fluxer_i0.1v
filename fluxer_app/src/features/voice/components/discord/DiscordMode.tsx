@@ -187,6 +187,10 @@ export function openDiscordMode(target?: Partial<DiscordModeTarget>): void {
 	emit();
 }
 
+export function isDiscordModeOpen(): boolean {
+	return modeOpen;
+}
+
 export function closeDiscordMode(): void {
 	modeOpen = false;
 	emit();
