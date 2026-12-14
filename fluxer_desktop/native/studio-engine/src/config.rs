@@ -315,6 +315,12 @@ fn strip_from_value(strip: &Value) -> Strip {
     Strip {
         gain_db: f32_of(strip.get("gainDb"), 0.0).clamp(-60.0, 12.0),
         pan: f32_of(strip.get("pan"), 0.0).clamp(-1.0, 1.0),
+        // Dual pan only when the profile carries both knobs (stereo
+        // strips/buses after migration); absent = legacy balance,
+        // so an unmigrated profile sounds exactly as before.
+        pan_left: strip.get("panLeft").and_then(Value::as_f64).filter(|v| v.is_finite()).map(|v| (v as f32).clamp(-1.0, 1.0)),
+        pan_right: strip.get("panRight").and_then(Value::as_f64).filter(|v| v.is_finite()).map(|v| (v as f32).clamp(-1.0, 1.0)),
+        legacy_pan_depth_db: f32_of(strip.get("legacyPanDepthDb"), 0.0).clamp(-6.0, 0.0),
         pan_depth_db: 0.0, // injected from settings in graph strip_of
         muted: bool_of(strip.get("muted"), false),
         inactive: bool_of(strip.get("inactive"), false),
