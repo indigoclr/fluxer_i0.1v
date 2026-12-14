@@ -72,7 +72,6 @@ const INLINE_TAB_COMPONENTS: Partial<Record<UserSettingsTabType, React.Component
 	accessibility: AccessibilityInlineContent,
 	chat_settings: ChatSettingsInlineContent,
 	favorites: FavoritesSettingsInlineContent,
-	voice_video: StudioInlineContent,
 	studio: StudioInlineContent,
 	notifications: NotificationsInlineContent,
 	language: LanguageTab,
