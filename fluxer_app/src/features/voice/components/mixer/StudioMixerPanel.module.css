@@ -418,3 +418,9 @@ summary.sectionTitle {
 .resizeHandle:focus-visible .resizeGrip {
 	background: var(--mixer-text-muted);
 }
+
+/* Bottom explanation/settings: collapsible, strips get priority space */
+.bottomArea { flex: none; border-top: 0.0625rem solid var(--mixer-border); }
+.bottomToggle { display: flex; align-items: center; gap: 0.375rem; width: 100%; min-height: 1.75rem; padding: 0.25rem 0.375rem; border: none; background: transparent; color: var(--mixer-text-muted); font: inherit; font-size: 0.75rem; font-weight: 700; cursor: pointer; text-align: start; }
+.bottomToggle:hover { color: var(--mixer-text); background: var(--mixer-hover); }
+.bottomContent { max-height: min(38%, 16rem); overflow-y: auto; scrollbar-width: thin; padding-bottom: 0.25rem; }
