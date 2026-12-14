@@ -31,7 +31,7 @@ import {
 import {msg} from '@lingui/core/macro';
 
 const CONFIGURE_YOUR_MICROPHONE_SPEAKERS_INPUT_MODE_PROCESSING_AND_DESCRIPTOR = msg({
-	message: 'Configure your microphone, speakers, custom processing, and voice sounds.',
+	message: 'Input, processing, mixer, then output.',
 	comment: 'Settings section description. One-line summary of what the settings section controls.',
 });
 const MICROPHONE_DESCRIPTOR = msg({
@@ -128,11 +128,11 @@ const VOICE_ENTRANCE_SOUND_DESCRIPTOR = msg({
 	comment: 'Settings search synonym. Used to match this term when the user types it in the settings search bar.',
 });
 const CONFIGURE_YOUR_CAMERA_SCREEN_SHARING_QUALITY_PREVIEWS_AND_DESCRIPTOR = msg({
-	message: 'Configure your camera, screen sharing quality, previews, and frame rate.',
+	message: 'Camera and share sources, scene, then quality.',
 	comment: 'Settings section description. One-line summary of what the settings section controls.',
 });
 const CHOOSE_WHETHER_JOINING_A_PEER_TO_PEER_CALL_DESCRIPTOR = msg({
-	message: 'Choose whether joining a peer-to-peer call asks for confirmation first.',
+	message: 'Call joining and connection display.',
 	comment: 'Settings section description. One-line summary of what the settings section controls.',
 });
 
