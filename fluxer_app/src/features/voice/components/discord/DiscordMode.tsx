@@ -23,10 +23,11 @@
  */
 
 import styles from '@app/features/voice/components/discord/DiscordMode.module.css';
+import {groupDiscordChannels, groupUnreadCount} from '@app/features/voice/components/discord/DiscordChannelGroups';
 import {isStudioMixerOpen, StudioMixerButton} from '@app/features/voice/components/mixer/StudioMixerPanel';
 import {ArrowLeftIcon, ChatCircleDotsIcon, GearIcon} from '@phosphor-icons/react';
 import {clsx} from 'clsx';
-import {useCallback, useEffect, useRef, useState} from 'react';
+import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import type {KeyboardEvent as ReactKeyboardEvent} from 'react';
 import {createPortal} from 'react-dom';
 
@@ -90,6 +91,9 @@ interface DiscordBotStateInfo {
 	presence?: string;
 	voiceGuildId: string | null;
 	voiceChannelId: string | null;
+	voiceStatus?: 'idle' | 'connecting' | 'ready' | 'disconnected' | 'error';
+	voiceError?: string | null;
+	memberSync?: 'gateway' | 'rest';
 	sending: boolean;
 	receiving?: boolean;
 	receivedBytes?: number;
@@ -105,9 +109,11 @@ interface DiscordGuildInfo {
 interface DiscordChannelInfo {
 	id: string;
 	name: string;
-	kind: 'text' | 'voice' | 'other';
+	kind: 'text' | 'voice' | 'category' | 'other';
 	topic?: string | null;
 	slowmodeSeconds?: number | null;
+	parentId?: string | null;
+	position?: number | null;
 }
 interface DiscordMemberInfo {
 	id: string;
@@ -358,7 +364,11 @@ export function DiscordModeButton({className}: {className?: string}) {
 // ---------------------------------------------------------------------------
 
 // Renderer SWR: per-guild/channel instant display + background refresh.
-const guildCache=new Map<string,{channels:Array<DiscordChannelInfo>;members:Array<DiscordMemberInfo>;overview:DiscordOverviewInfo|null}>();
+// Channels render first; members/overview load lazily behind them and
+// never block the channel list. Fresh entries skip IPC entirely.
+interface GuildCacheEntry {channels:Array<DiscordChannelInfo>;members:Array<DiscordMemberInfo>;overview:DiscordOverviewInfo|null;channelsAt:number;metaAt:number}
+const guildCache=new Map<string,GuildCacheEntry>();
+const CHANNEL_FRESH_MS=30_000;
 const historyCache=new Map<string,Array<DiscordMessageInfo>>();
 const inflight=new Map<string,Promise<unknown>>();
 function dedupe<T>(key:string,fn:()=>Promise<T>):Promise<T>{const e=inflight.get(key) as Promise<T>|undefined;if(e)return e;const pr=fn().finally(()=>inflight.delete(key));inflight.set(key,pr);return pr;}
@@ -406,6 +416,18 @@ function DiscordModeScreen() {
 	const say = useCallback((text: string, ok = true) => setMessage({text, ok}), []);
 	// Settings screen (all Discord settings aggregate here).
 	const [view, setView] = useState<'main' | 'settings'>('main');
+	// Center operation/message panel is stored away by default on every
+	// entry; selecting a channel/DM/voice (below) or the header toggle
+	// opens it when needed. Manual collapse stays until the next selection.
+	const [centerOpen, setCenterOpen] = useState(false);
+	const [channelsLoading, setChannelsLoading] = useState(false);
+	const [dmExpanded, setDmExpanded] = useState(false);
+	const [unreadByChannel, setUnreadByChannel] = useState<ReadonlyMap<string, number>>(new Map());
+	const [collapsedCats, setCollapsedCats] = useState<ReadonlySet<string>>(() => {
+		try { return new Set(JSON.parse(window.localStorage.getItem('fluxer-discord-collapsed-categories') ?? '[]') as Array<string>); } catch { return new Set(); }
+	});
+	const selGuildRef = useRef('');
+	const seenNoticeIdsRef = useRef<Set<string> | null>(null);
 	const [settingsCategory, setSettingsCategory] = useState<'connection' | 'invite' | 'notifications' | 'guide'>('connection');
 	const [settingsSearch, setSettingsSearch] = useState('');
 	const [tokenDraft, setTokenDraft] = useState('');
@@ -465,20 +487,113 @@ function DiscordModeScreen() {
 	const refreshGuild = useCallback(
 		async (guildId: string, fullOverview = false) => {
 			if (api == null || !guildId) return;
+			selGuildRef.current = guildId;
 			const cached = guildCache.get(guildId);
 			if (cached) { setChannels(cached.channels); setMembers(cached.members); setOverview(cached.overview); }
-			// Channels+members first (chat skeleton), overview core in
-			// parallel; webhooks/invites/events only when fullOverview.
-			const [nextChannels, nextMembers, nextOverview] = await dedupe(`guild:${guildId}:${fullOverview}`, () => Promise.all([
-				api.discordChannels(guildId), api.discordMembers(guildId), api.discordOverview(guildId, fullOverview),
-			]));
-			const entry = {channels: nextChannels.ok ? nextChannels.data ?? [] : cached?.channels ?? [], members: nextMembers.ok ? nextMembers.data ?? [] : cached?.members ?? [], overview: nextOverview.ok ? nextOverview.data ?? null : cached?.overview ?? null};
-			guildCache.set(guildId, entry);
-			setChannels(entry.channels); setMembers(entry.members); setOverview(entry.overview);
-			if (!nextChannels.ok && !cached) say(nextChannels.error ?? 'チャンネル取得に失敗しました。', false);
+			const now = Date.now();
+			// 1) Channels first and alone: the list must not wait for the
+			// member list (REST pagination) or the overview. Fresh cache
+			// skips IPC entirely; stale cache shows instantly (SWR).
+			if (cached == null || now - cached.channelsAt > CHANNEL_FRESH_MS) {
+				if (cached == null) setChannelsLoading(true);
+				try {
+					const nextChannels = await dedupe(`channels:${guildId}`, () => api.discordChannels(guildId));
+					const entry: GuildCacheEntry = {
+						channels: nextChannels.ok ? nextChannels.data ?? [] : cached?.channels ?? [],
+						members: cached?.members ?? [],
+						overview: cached?.overview ?? null,
+						channelsAt: nextChannels.ok ? Date.now() : cached?.channelsAt ?? 0,
+						metaAt: cached?.metaAt ?? 0,
+					};
+					guildCache.set(guildId, entry);
+					if (selGuildRef.current === guildId) setChannels(entry.channels);
+					if (!nextChannels.ok && cached == null) say(nextChannels.error ?? 'チャンネル取得に失敗しました。', false);
+				} finally {
+					if (selGuildRef.current === guildId) setChannelsLoading(false);
+				}
+			}
+			// 2) Members + overview lazily in the background (deduped).
+			const meta = guildCache.get(guildId);
+			if (fullOverview || meta == null || Date.now() - meta.metaAt > CHANNEL_FRESH_MS) {
+				void dedupe(`guild-meta:${guildId}:${fullOverview}`, async () => {
+					const [nextMembers, nextOverview] = await Promise.all([
+						api.discordMembers(guildId), api.discordOverview(guildId, fullOverview),
+					]);
+					const current = guildCache.get(guildId);
+					const entry: GuildCacheEntry = {
+						channels: current?.channels ?? [],
+						members: nextMembers.ok ? nextMembers.data ?? [] : current?.members ?? [],
+						overview: nextOverview.ok ? nextOverview.data ?? null : current?.overview ?? null,
+						channelsAt: current?.channelsAt ?? 0,
+						metaAt: Date.now(),
+					};
+					guildCache.set(guildId, entry);
+					if (selGuildRef.current === guildId) { setMembers(entry.members); setOverview(entry.overview); }
+				}).catch(() => undefined);
+			}
 		},
 		[api, say],
 	);
+
+	// Hover/focus prefetch on the server rail: warm the channel cache
+	// before the click, without touching the visible selection.
+	const prefetchGuild = useCallback((guildId: string) => {
+		if (api == null || !guildId) return;
+		const cached = guildCache.get(guildId);
+		if (cached != null && Date.now() - cached.channelsAt <= CHANNEL_FRESH_MS) return;
+		void dedupe(`channels:${guildId}`, () => api.discordChannels(guildId)).then((next) => {
+			if (!next.ok) return;
+			const current = guildCache.get(guildId);
+			guildCache.set(guildId, {
+				channels: next.data ?? [], members: current?.members ?? [],
+				overview: current?.overview ?? null, channelsAt: Date.now(), metaAt: current?.metaAt ?? 0,
+			});
+		}).catch(() => undefined);
+	}, [api]);
+
+	// Member sync: gateway events invalidate the main-process cache;
+	// this periodic refresh (channels stay fresh-skipped) picks the
+	// changes up while the mode is open, REST mode included.
+	useEffect(() => {
+		if (!selGuild) return;
+		const timer = window.setInterval(() => { void refreshGuild(selGuild); }, 30_000);
+		return () => window.clearInterval(timer);
+	}, [refreshGuild, selGuild]);
+
+	// Unread per channel from live notifications (Fluxer bold + dot +
+	// mention badge). History loaded at startup is not counted.
+	useEffect(() => {
+		if (seenNoticeIdsRef.current == null) {
+			seenNoticeIdsRef.current = new Set(noticeList.map((notice) => notice.id));
+			return;
+		}
+		const fresh = noticeList.filter((notice) => !seenNoticeIdsRef.current!.has(notice.id));
+		for (const notice of fresh) seenNoticeIdsRef.current.add(notice.id);
+		const counted = fresh.filter((notice) => notice.channelId != null && notice.channelId !== selText && notice.kind !== 'voice');
+		if (counted.length === 0) return;
+		setUnreadByChannel((previous) => {
+			const next = new Map(previous);
+			for (const notice of counted) next.set(notice.channelId!, (next.get(notice.channelId!) ?? 0) + 1);
+			return next;
+		});
+	}, [noticeList, selText]);
+	const clearUnread = useCallback((channelId: string) => {
+		setUnreadByChannel((previous) => {
+			if (!previous.has(channelId)) return previous;
+			const next = new Map(previous);
+			next.delete(channelId);
+			return next;
+		});
+	}, []);
+	const toggleCategory = useCallback((guildId: string, categoryId: string) => {
+		setCollapsedCats((previous) => {
+			const next = new Set(previous);
+			const key = `${guildId}:${categoryId}`;
+			if (next.has(key)) next.delete(key); else next.add(key);
+			try { window.localStorage.setItem('fluxer-discord-collapsed-categories', JSON.stringify([...next])); } catch { /* layout persistence is best-effort */ }
+			return next;
+		});
+	}, []);
 
 	const refreshAll = useCallback(async () => {
 		if (api == null) return;
@@ -514,8 +629,10 @@ function DiscordModeScreen() {
 			setSelGuild(target.guildId);
 			void refreshGuild(target.guildId).then(() => {
 				if (target.channelId != null) {
-					setSelText(target.channelId);
-					setSelVoice(target.channelId);
+					const targetChannel = guildCache.get(target.guildId!)?.channels.find((c) => c.id === target.channelId);
+					if (targetChannel?.kind === 'voice') setSelVoice(target.channelId);
+					else setSelText(target.channelId);
+					clearUnread(target.channelId);
 					void api
 						?.discordMessages(target.channelId, 20)
 						.then((result) => {
@@ -525,7 +642,7 @@ function DiscordModeScreen() {
 				}
 			});
 		}
-	}, [api, guilds, refreshGuild, target]);
+	}, [api, clearUnread, guilds, refreshGuild, target]);
 
 	const loadHistory = useCallback(async (channelId: string) => {
 		if (api == null || !channelId) return;
@@ -535,6 +652,9 @@ function DiscordModeScreen() {
 		if (result.ok) { historyCache.set(channelId, result.data ?? []); setHistory(result.data ?? []); }
 	}, [api]);
 	useEffect(() => { if (selText) void loadHistory(selText); }, [loadHistory, selText]);
+	// Open the stored center panel when a destination is chosen (sidebar,
+	// DM list, member double-click via openDm, or notification target).
+	useEffect(() => { if (selText || selVoice || activeDm) setCenterOpen(true); }, [selText, selVoice, activeDm]);
 	const runAction = useCallback(
 		async (
 			action: string,
@@ -584,6 +704,7 @@ function DiscordModeScreen() {
 		}
 	};
 	const openDm = useCallback((memberId: string) => {
+		setCenterOpen(true);
 		setSelMember(memberId);
 		setActiveDm(memberId);
 		requestAnimationFrame(() => composerRef.current?.focus());
@@ -629,6 +750,66 @@ function DiscordModeScreen() {
 	const botName = bot?.botDisplayName ?? bot?.botUsername ?? 'Bot';
 	const botSubline = [bot?.botUsername ? `@${bot.botUsername}` : null, 'オフライン表示'].filter(Boolean).join(' ・ ');
 	const loggedIn = bot?.loggedIn ?? false;
+	// Fluxer channel grouping: root, then categories in Discord
+	// position order, exact position order inside each group.
+	const channelGroups = useMemo(() => groupDiscordChannels(channels), [channels]);
+	const membersByVoice = useMemo(() => {
+		const map = new Map<string, Array<DiscordMemberInfo>>();
+		for (const member of members) {
+			if (member.voiceChannelId == null) continue;
+			const list = map.get(member.voiceChannelId) ?? [];
+			list.push(member);
+			map.set(member.voiceChannelId, list);
+		}
+		return map;
+	}, [members]);
+	// DM list is capped for render speed on large servers; the active
+	// DM always stays visible.
+	const dmMembers = useMemo(() => {
+		if (dmExpanded || members.length <= 20) return members;
+		const head = members.slice(0, 20);
+		const active = members.find((m) => m.id === activeDm);
+		return active != null && !head.some((m) => m.id === active.id) ? [...head, active] : head;
+	}, [activeDm, dmExpanded, members]);
+	const renderChannelRow = (channel: DiscordChannelInfo) => {
+		if (channel.kind === 'voice') {
+			const occupants = membersByVoice.get(channel.id) ?? [];
+			const joined = bot?.voiceChannelId === channel.id;
+			return (
+				<div key={channel.id}>
+					<button type="button" title={channel.name} aria-current={selVoice === channel.id || undefined}
+						aria-label={`ボイスチャンネル ${channel.name}${joined ? '（参加中）' : ''}${occupants.length > 0 ? `（${occupants.length}人）` : ''}`}
+						className={selVoice === channel.id ? `${styles.channelRow} ${styles.channelActive}` : styles.channelRow}
+						onClick={() => setSelVoice(channel.id)} data-nav="true" data-flx="discord.mode.sidebar.voice">
+						<span className={styles.channelIcon} aria-hidden="true">🔊</span>
+						<span className={styles.channelName}>{channel.name}</span>
+						{joined ? <span className={styles.joinedBadge}>参加中</span> : occupants.length > 0 ? <span className={styles.occupantCount}>{occupants.length}</span> : null}
+					</button>
+					{occupants.map((m) => (
+						<div key={m.id} className={styles.voiceMember} title={memberSubline(m) ? `${m.displayName}（${memberSubline(m)}）` : m.displayName}>
+							<Avatar url={m.avatarUrl} name={m.displayName} />
+							<UserText name={m.displayName} sub={m.username ? `@${m.username}` : undefined} />
+							{m.selfMute || m.serverMute ? <span aria-label="ミュート">🔇</span> : null}
+							{m.selfDeaf ? <span aria-label="スピーカーミュート">🎧</span> : null}
+						</div>
+					))}
+				</div>
+			);
+		}
+		const unread = unreadByChannel.get(channel.id) ?? 0;
+		return (
+			<button key={channel.id} type="button" title={channel.topic ? `${channel.name} — ${channel.topic}` : channel.name}
+				aria-current={selText === channel.id || undefined}
+				aria-label={`テキストチャンネル ${channel.name}${unread > 0 ? `（未読${unread}件）` : ''}`}
+				className={`${styles.channelRow}${selText === channel.id ? ` ${styles.channelActive}` : ''}${unread > 0 && selText !== channel.id ? ` ${styles.channelUnread}` : ''}`}
+				onClick={() => { setSelText(channel.id); setActiveDm(''); clearUnread(channel.id); }} data-nav="true" data-flx="discord.mode.sidebar.text">
+				{unread > 0 && selText !== channel.id ? <span className={styles.unreadDot} aria-hidden="true" /> : null}
+				<span className={styles.channelIcon} aria-hidden="true">#</span>
+				<span className={styles.channelName}>{channel.name}</span>
+				{unread > 0 ? <span className={styles.mentionBadge}>{unread > 99 ? '99+' : unread}</span> : null}
+			</button>
+		);
+	};
 
 	const actionButton = (
 		label: string,
@@ -850,11 +1031,12 @@ function DiscordModeScreen() {
 				</span>
 			</header>
 			{view === 'settings' ? settingsScreen : (
-			<div className={styles.layout} data-flx="discord.mode.layout">
+			<div className={centerOpen ? styles.layout : `${styles.layout} ${styles.layoutCenterCollapsed}`} data-flx="discord.mode.layout">
 				<nav className={styles.rail} aria-label="サーバー" onKeyDown={navKeyDown} data-flx="discord.mode.rail">
 					{guilds.map((guild) => (
 						<button key={guild.id} type="button" title={guild.name} aria-label={guild.name} aria-current={selGuild === guild.id || undefined}
 							className={selGuild === guild.id ? `${styles.railIcon} ${styles.railActive}` : styles.railIcon}
+							onMouseEnter={() => prefetchGuild(guild.id)} onFocus={() => prefetchGuild(guild.id)}
 							onClick={() => { setSelGuild(guild.id); setActiveDm(''); void refreshGuild(guild.id); }} data-nav="true" data-flx="discord.mode.rail.guild">
 							{guild.iconUrl ? <img className={styles.railImg} src={guild.iconUrl} alt="" loading="lazy" /> : guild.name.slice(0, 2)}
 						</button>
@@ -862,8 +1044,9 @@ function DiscordModeScreen() {
 				</nav>
 				<aside className={styles.sidebar} aria-label="チャンネル" onKeyDown={navKeyDown} data-flx="discord.mode.sidebar">
 					<div className={styles.sidebarHead}>{guilds.find((g) => g.id === selGuild)?.name ?? 'Discord'}</div>
+					<div className={styles.sidebarScroll} data-flx="discord.mode.sidebar.scroll">
 					<div className={styles.category}>ダイレクトメッセージ</div>
-					{members.map((m) => (
+					{dmMembers.map((m) => (
 						<button key={`dm-${m.id}`} type="button" title={`${m.displayName}へBot DM`} aria-label={`${m.displayName}へBot DM`} aria-current={activeDm === m.id || undefined}
 							className={activeDm === m.id ? `${styles.dmRow} ${styles.channelActive}` : styles.dmRow}
 							onClick={() => openDm(m.id)} data-nav="true" data-flx="discord.mode.sidebar.dm">
@@ -871,35 +1054,63 @@ function DiscordModeScreen() {
 							<UserText name={m.displayName} sub={memberSubline(m) || undefined} />
 						</button>
 					))}
-					<div className={styles.category}>テキスト</div>
-					{textChannels.map((channel) => (
-						<button key={channel.id} type="button" title={channel.name} aria-current={selText === channel.id || undefined}
-							className={selText === channel.id ? `${styles.channelRow} ${styles.channelActive}` : styles.channelRow}
-							onClick={() => { setSelText(channel.id); setActiveDm(''); }} data-nav="true" data-flx="discord.mode.sidebar.text"># {channel.name}</button>
-					))}
-					<div className={styles.category}>ボイス</div>
-					{voiceChannels.map((channel) => (
-						<div key={channel.id}>
-							<button type="button" title={channel.name} aria-current={selVoice === channel.id || undefined}
-								className={selVoice === channel.id ? `${styles.channelRow} ${styles.channelActive}` : styles.channelRow}
-								onClick={() => setSelVoice(channel.id)} data-nav="true" data-flx="discord.mode.sidebar.voice">🔊 {channel.name}</button>
-							{members.filter((m) => m.voiceChannelId === channel.id).map((m) => (
-								<div key={m.id} className={styles.voiceMember} title={memberSubline(m) ? `${m.displayName}（${memberSubline(m)}）` : m.displayName}>
-									<Avatar url={m.avatarUrl} name={m.displayName} />
-									<UserText name={m.displayName} sub={m.username ? `@${m.username}` : undefined} />
-									{m.selfMute || m.serverMute ? <span aria-label="ミュート">🔇</span> : null}
-									{m.selfDeaf ? <span aria-label="スピーカーミュート">🎧</span> : null}
-								</div>
-							))}
+					{members.length > 20 && (
+						<button type="button" className={styles.channelRow} aria-expanded={dmExpanded}
+							onClick={() => setDmExpanded((open) => !open)} data-flx="discord.mode.sidebar.dm-expand">
+							{dmExpanded ? 'DM一覧を畳む' : `他${members.length - dmMembers.length}人を表示`}
+						</button>
+					)}
+					{channelsLoading && channels.length === 0 ? (
+						<div aria-label="チャンネル読み込み中" data-flx="discord.mode.sidebar.loading">
+							{[0, 1, 2, 3, 4, 5].map((index) => <div key={index} className={styles.channelSkeleton} aria-hidden="true" />)}
 						</div>
-					))}
+					) : channelGroups.map((group) => {
+						const collapsed = group.id !== '' && collapsedCats.has(`${selGuild}:${group.id}`);
+						const groupUnread = groupUnreadCount(group, unreadByChannel);
+						const visible = collapsed
+							? group.channels.filter((channel) =>
+								channel.id === selText || channel.id === selVoice || channel.id === bot?.voiceChannelId || (unreadByChannel.get(channel.id) ?? 0) > 0)
+							: group.channels;
+						if (group.id === '' && group.channels.length === 0) return null;
+						return (
+							<div key={group.id || 'root'} data-flx="discord.mode.sidebar.group">
+								{group.name != null && (
+									<button type="button" className={styles.categoryHeader} aria-expanded={!collapsed}
+										aria-label={`カテゴリ ${group.name}${collapsed ? '（折りたたみ中）' : ''}${groupUnread > 0 ? `（未読${groupUnread}件）` : ''}`}
+										onClick={() => toggleCategory(selGuild, group.id)} data-nav="true" data-flx="discord.mode.sidebar.category">
+										<span className={styles.categoryChevron} aria-hidden="true">{collapsed ? '▸' : '▾'}</span>
+										<span className={styles.channelName}>{group.name}</span>
+										{collapsed && groupUnread > 0 ? <span className={styles.mentionBadge}>{groupUnread > 99 ? '99+' : groupUnread}</span> : null}
+									</button>
+								)}
+								{visible.map(renderChannelRow)}
+							</div>
+						);
+					})}
+					{selGuild !== '' && !channelsLoading && channels.length === 0 && (
+						<p className={styles.note} data-flx="discord.mode.sidebar.empty">チャンネルがありません（Botの権限で見えない場合があります）。</p>
+					)}
+					</div>
 					<div className={styles.userPanel} data-flx="discord.mode.user-panel"><Avatar url={bot?.botAvatarUrl} name={botName} /><UserText name={loggedIn ? botName : 'Bot'} sub={loggedIn ? botSubline : '未ログイン'} /><button type="button" className={styles.userPanelGear} aria-label="Discord設定" title="Discord設定" onClick={() => setView('settings')} data-flx="discord.mode.user-panel.settings"><GearIcon weight="bold" className={styles.mixerButtonIcon} /></button></div>
 			</aside>
-			<div className={styles.body} data-flx="discord.mode.body">
+			<div className={centerOpen ? styles.body : `${styles.body} ${styles.bodyCollapsed}`} data-flx="discord.mode.body">
 				<div className={styles.channelHeader} data-flx="discord.mode.channel-header">
 					<strong>{activeDm ? `@ ${memberName}` : selText ? `# ${channelName}` : selVoice ? `🔊 ${voiceName}` : selGuild ? guildName : 'Discord'}</strong>
 					<span className={styles.note}>{bot?.voiceChannelId ? `🔊 ${joinedVoiceName} に参加中` : ''}</span>
+					<button type="button" className={`${styles.button} ${styles.centerToggle}`}
+						aria-expanded={centerOpen} aria-controls="discord-mode-center"
+						aria-label={centerOpen ? '中央の操作表示を格納' : '中央の操作表示を開く'}
+						title={centerOpen ? '中央の操作表示を格納' : '中央の操作表示を開く'}
+						onClick={() => setCenterOpen((open) => !open)} data-flx="discord.mode.center-toggle">
+						{centerOpen ? '格納' : '操作を開く'}
+					</button>
 				</div>
+				{message != null && (
+					<p className={message.ok ? styles.ok : styles.error} role="status" data-flx="discord.mode.message">
+						{message.text}
+					</p>
+				)}
+				<div id="discord-mode-center" className={styles.centerContent} hidden={!centerOpen} data-flx="discord.mode.center">
 				{bot?.voiceChannelId && (
 					<div className={styles.callBar} data-flx="discord.mode.call-bar">
 						{members.filter((m)=>m.voiceChannelId===bot.voiceChannelId).map((m)=>(<span key={m.id} className={styles.tile} title={memberSubline(m)}><Avatar url={m.avatarUrl} name={m.displayName} large /><UserText name={m.displayName} sub={memberSubline(m) || undefined} /></span>))}
@@ -933,11 +1144,6 @@ function DiscordModeScreen() {
 								<div>{entry.pinned?'📌 ':''}{entry.content||'（本文表示不可）'}</div>
 							</div>))}
 					</div>
-				)}
-				{message != null && (
-					<p className={message.ok ? styles.ok : styles.error} role="status" data-flx="discord.mode.message">
-						{message.text}
-					</p>
 				)}
 				<section className={styles.card} data-flx="discord.mode.connection">
 					<h3 className={styles.cardTitle}>接続</h3>
@@ -1110,14 +1316,15 @@ function DiscordModeScreen() {
 								</select>
 							</label>
 							<p className={styles.note} role="status">
-								参加中: {bot?.voiceChannelId ? `🔊 ${joinedVoiceName}` : 'なし'} ／ Mix送信: {bot?.sending ? '中' : '停止'} ／ 受信:{' '}
+								{bot?.voiceStatus === 'connecting' ? 'ボイス接続中…' : bot?.voiceStatus === 'ready' && bot?.voiceChannelId ? `参加中: 🔊 ${joinedVoiceName}` : bot?.voiceStatus === 'disconnected' ? 'ボイス切断（再接続中）' : '参加中: なし'} ／ Mix送信: {bot?.sending ? '中' : '停止'} ／ 受信:{' '}
 								{bot?.receiving ? `中（${bot.receivedBytes ?? 0} bytes）` : '停止'}
 							</p>
+							{bot?.voiceError ? <p className={styles.error} role="alert" data-flx="discord.mode.voice-error">{bot.voiceError}</p> : null}
 							<div className={styles.row}>
 								<button
 									type="button"
 									className={styles.button}
-									disabled={!selVoice}
+									disabled={!selVoice || bot?.voiceStatus === 'connecting'}
 									onClick={() => {
 										const name = voiceName;
 										if (!window.confirm(`ボイスチャンネル「${name}」へBotが参加しますか？`)) return;
@@ -1618,9 +1825,10 @@ function DiscordModeScreen() {
 						disabled={(activeDm ? dmDraft : draft).trim() === '' || (!activeDm && !selText)}
 						onClick={activeDm ? sendDm : sendChannel} data-flx="discord.mode.composer-send">送信</button>
 				</div>
+				</div>
 			</div>
 			<aside className={styles.memberList} aria-label="メンバー" onKeyDown={navKeyDown} data-flx="discord.mode.member-list">
-				<div className={styles.category}>メンバー — {members.length}</div>
+				<div className={styles.category}>メンバー — {members.length}{bot?.memberSync === 'gateway' ? '（同期中）' : '（REST同期・ステータスは取得できた場合のみ）'}</div>
 				{members.map((m) => (
 					<button key={m.id} type="button" title={`${m.displayName}${memberSubline(m) ? `（${memberSubline(m)}）` : ''}`} aria-label={`${m.displayName}${memberSubline(m) ? `、${memberSubline(m)}` : ''}`} aria-current={selMember === m.id || undefined}
 						className={selMember === m.id ? `${styles.memberRow} ${styles.memberActive}` : styles.memberRow}
