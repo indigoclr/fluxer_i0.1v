@@ -4,7 +4,6 @@ import {MemeGridItem} from '@app/features/channel/components/pickers/memes/MemeG
 import {computeMasonryColumns} from '@app/features/channel/components/pickers/shared/ComputeColumns';
 import {MasonryVirtualGrid} from '@app/features/channel/components/pickers/shared/MasonryVirtualGrid';
 import type {FavoriteMeme} from '@app/features/expressions/models/FavoriteMeme';
-import QuickSwitcher from '@app/features/search/state/QuickSwitcher';
 import {observer} from 'mobx-react-lite';
 import {useMemo} from 'react';
 
@@ -45,7 +44,7 @@ export const MemesGrid = observer(
 				viewportHeight={viewportHeight}
 				scrollTop={scrollTop}
 				onContentSizeChange={onContentSizeChange}
-				checkSuspension={() => QuickSwitcher.isOpen}
+				checkSuspension={() => false}
 				tileKeyOf={(item) => item.id}
 				tileHeightOf={(item, _index, laneWidth) => laneWidth * (item.height / item.width)}
 				renderItem={({item, itemKey, coords, isFocused}) => (
