@@ -15,7 +15,7 @@
 //! real-device acceptance (SPEC §6).
 
 #![cfg(windows)]
-#![allow(non_snake_case, dead_code)]
+#![allow(non_snake_case)]
 
 use crate::config::SlotConfig;
 use crate::vst3::LoadedPlugin;
@@ -60,11 +60,6 @@ fn iid_iedit_controller() -> Tuid {
     // IEditController: DECLARE_CLASS_IID (ivsteditcontroller.h, verified 2026-12-14)
     // 0xDCD7BBE3, 0x7742448D, 0xA874AACC, 0x979C759E
     guid_bytes(0xDCD7BBE3, 0x7742, 0x448D, [0xA8, 0x74, 0xAA, 0xCC, 0x97, 0x9C, 0x75, 0x9E])
-}
-fn iid_iplug_view() -> Tuid {
-    // IPlugView: DECLARE_CLASS_IID (iplugview.h, verified 2026-12-14)
-    // 0x5BC32507, 0xD06049EA, 0xA6151B52, 0x2B755B29
-    guid_bytes(0x5BC32507, 0xD060, 0x49EA, [0xA6, 0x15, 0x1B, 0x52, 0x2B, 0x75, 0x5B, 0x29])
 }
 fn iid_icomponent_handler() -> Tuid {
     // IComponentHandler: DECLARE_CLASS_IID (ivsteditcontroller.h,
@@ -1236,7 +1231,6 @@ fn release_module(dll_path: &str) {
 }
 
 struct Factory {
-    module: HMODULE,
     factory: *mut c_void,
     host: *mut c_void,
     dll_path: String,
@@ -1284,7 +1278,7 @@ fn load_factory(path: &str) -> Result<Factory, String> {
             release(factory3);
             format!("IPluginFactory3::setHostContext result={result}")
         } else { "IPluginFactory3 unavailable; setHostContext not called".to_string() };
-        Ok(Factory { module, factory, host, dll_path, host_context })
+        Ok(Factory { factory, host, dll_path, host_context })
     }
 }
 
@@ -1452,10 +1446,6 @@ pub struct EditorShared {
 unsafe impl Send for EditorShared {}
 
 pub struct WindowsPlugin {
-    module: HMODULE,
-    dll_path: String,
-    factory: *mut c_void,
-    host: *mut c_void,
     param_edits: std::sync::Arc<std::sync::Mutex<Vec<(u32, f64)>>>,
     component: *mut c_void,
     processor: *mut c_void,
@@ -1464,7 +1454,6 @@ pub struct WindowsPlugin {
     ui_thread_id: u32,
     ui_thread: Option<std::thread::JoinHandle<()>>,
     restart_flags: std::sync::Arc<std::sync::atomic::AtomicI32>,
-    name: String,
     /// Main-bus channel counts after arrangement negotiation
     /// (1 = mono plugin, 2 = stereo). Mismatched plugins are
     /// adapted (mono sum in, duplicate out), never silently
@@ -1789,8 +1778,6 @@ fn load_plugin_inner(slot: &SlotConfig) -> Result<LoadedPlugin, String> {
         }));
 
         Ok(LoadedPlugin {
-            slot_id: slot.id.clone(),
-            class_id,
             latency_samples,
             inner: {
                 let restart_flags =
@@ -1800,10 +1787,6 @@ fn load_plugin_inner(slot: &SlotConfig) -> Result<LoadedPlugin, String> {
                 let input_events = empty_event_list();
                 let output_events = empty_event_list();
                 WindowsPlugin {
-                    module: factory.module,
-                    dll_path: factory.dll_path.clone(),
-                    factory: factory.factory,
-                    host: factory.host,
                     param_edits,
                     component,
                     processor,
@@ -1834,7 +1817,6 @@ fn load_plugin_inner(slot: &SlotConfig) -> Result<LoadedPlugin, String> {
                     ui_thread_id: 0,
                     ui_thread: None,
                     restart_flags,
-                    name,
                     in_channels,
                     out_channels,
                     input_buses,
@@ -2063,6 +2045,24 @@ impl WindowsPlugin {
     }
     pub fn set_always_on_top(&mut self, always_on_top: bool) {
         let _ = self.send_ui_job(UiJob::SetAlwaysOnTop(always_on_top));
+    }
+    /// Drain editor parameter edits not yet applied by process()
+    /// (see LoadedPlugin::take_param_edits).
+    pub fn take_param_edits(&mut self) -> Vec<(u32, f64)> {
+        self.param_edits
+            .lock()
+            .map(|mut queue| std::mem::take(&mut *queue))
+            .unwrap_or_default()
+    }
+    /// Queue replicated editor parameter edits for process().
+    pub fn queue_param_edits(&mut self, edits: &[(u32, f64)]) {
+        if let Ok(mut queue) = self.param_edits.lock() {
+            queue.extend_from_slice(edits);
+            if queue.len() > crate::vst3::PARAM_EDIT_QUEUE_CAP {
+                let excess = queue.len() - crate::vst3::PARAM_EDIT_QUEUE_CAP;
+                queue.drain(..excess);
+            }
+        }
     }
 }
 unsafe fn apply_topmost(hwnd: HWND, always_on_top: bool) {
