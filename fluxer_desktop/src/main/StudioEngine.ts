@@ -163,6 +163,13 @@ export interface StudioEngineCallbacks {
 	readonly onLivePcm?: (samples: Float32Array) => void;
 	/** Voice-bus PCM: mono float32, 48 kHz. No renderer bridge yet. */
 	readonly onVoicePcm?: (samples: Float32Array) => void;
+	/**
+	 * Mic-test final-output monitor PCM (reserved bus 255):
+	 * interleaved stereo float32, 48 kHz. Monitor only, never
+	 * published; kept off bus 1 so folding the voice destination
+	 * in for the test cannot contaminate the published Mix.
+	 */
+	readonly onMonitorPcm?: (samples: Float32Array) => void;
 	/** Every parsed engine event, for UI/logging. */
 	readonly onEvent?: (event: StudioEngineEvent) => void;
 	/**
@@ -180,6 +187,8 @@ const PCM_MAGIC = Buffer.from('FXP1', 'ascii');
 const PCM_HEADER_BYTES = 12; // magic(4) + bus(1) + channels(1) + frames u16 + seq u32
 const PCM_BUS_VOICE = 0;
 const PCM_BUS_LIVE = 1;
+/** Reserved mic-test monitor bus; extra publish buses stay <= 16. */
+const PCM_BUS_MONITOR = 255;
 const MAX_PCM_CHANNELS = 8;
 const MAX_PCM_FRAMES_PER_PACKET = 48000; // 1 s at 48 kHz; anything larger is corruption
 const MAX_RESTARTS = 5;
@@ -942,7 +951,11 @@ export class StudioEngine {
 				samples[i] = this.pcmBuffer.readFloatLE(PCM_HEADER_BYTES + i * 4);
 			}
 			this.pcmBuffer = this.pcmBuffer.subarray(PCM_HEADER_BYTES + sampleBytes);
-			if ((bus === PCM_BUS_VOICE && channels !== 1) || (bus === PCM_BUS_LIVE && channels !== 2)) continue;
+			if (
+				(bus === PCM_BUS_VOICE && channels !== 1) ||
+				((bus === PCM_BUS_LIVE || bus === PCM_BUS_MONITOR) && channels !== 2)
+			)
+				continue;
 			if (frames === 0) continue;
 			const lastSeq = this.lastSeqByBus.get(bus);
 			if (lastSeq != null) {
@@ -957,6 +970,7 @@ export class StudioEngine {
 			try {
 				if (bus === PCM_BUS_LIVE) this.callbacks.onLivePcm?.(samples);
 				else if (bus === PCM_BUS_VOICE) this.callbacks.onVoicePcm?.(samples);
+				else if (bus === PCM_BUS_MONITOR) this.callbacks.onMonitorPcm?.(samples);
 			} catch (error) {
 				logger.warn('Studio engine PCM callback failed', {
 					message: error instanceof Error ? error.message : String(error),
