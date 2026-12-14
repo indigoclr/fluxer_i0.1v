@@ -22,50 +22,35 @@
 	);
 	display: flex;
 	flex-direction: column;
-	gap: 1.5rem;
+	gap: 0;
 	color: var(--text-primary);
+	font-family: var(--font-sans);
+	font-size: 0.875rem;
+	line-height: 1.35;
 }
 
 .banner {
 	border: 0.0625rem solid var(--studio-border);
 	border-radius: var(--radius-lg);
 	background-color: var(--studio-surface);
-	padding: 0.75rem 1rem;
+	padding: var(--spacing-3) var(--spacing-4);
 	display: flex;
-	gap: 1rem;
+	gap: var(--spacing-4);
 	align-items: flex-start;
 	justify-content: space-between;
 }
 
-.section {
-	--studio-section-accent: var(--accent-primary);
-	display: flex;
-	flex-direction: column;
-	gap: 0.5rem;
-}
-
-/* Section colour coding: accent bar + title text (never colour alone).
-   Groups: connection/scene = purple, sharing/routing = info,
-   test/low-spec = success, mixer/inserts = primary, quality = warning. */
-.section[data-accent='purple'] {
-	--studio-section-accent: var(--accent-purple);
-}
-
-.section[data-accent='info'] {
-	--studio-section-accent: var(--accent-info);
-}
-
-.section[data-accent='success'] {
-	--studio-section-accent: var(--accent-success);
-}
-
-.section[data-accent='warning'] {
-	--studio-section-accent: var(--accent-warning);
+/* Top-level sections are the original SettingsSection/Accordion; nested
+   subsections use the compact Accordion with tighter padding. */
+.subsection {
+	padding-top: var(--spacing-3);
+	padding-bottom: var(--spacing-3);
 }
 
 .sectionTitle {
 	font-size: 1.125rem;
-	font-weight: 700;
+	font-weight: 600;
+	line-height: 1.3;
 	margin: 0;
 	color: var(--text-primary);
 }
@@ -73,6 +58,7 @@
 .note {
 	color: var(--text-secondary);
 	font-size: 0.875rem;
+	line-height: 1.35;
 	margin: 0;
 }
 
@@ -92,7 +78,7 @@
 	border: 0.0625rem solid color-mix(in srgb, var(--status-danger) 55%, var(--studio-border));
 	background-color: color-mix(in srgb, var(--status-danger) 8%, var(--studio-surface));
 	border-radius: var(--radius-lg);
-	padding: 0.5rem 0.75rem;
+	padding: var(--spacing-2) var(--spacing-3);
 	color: var(--studio-danger-text);
 	margin: 0;
 }
@@ -101,34 +87,35 @@
 	border: 0.0625rem solid var(--studio-border);
 	border-radius: var(--radius-lg);
 	background-color: var(--studio-surface);
-	padding: 0.75rem 1rem;
+	padding: var(--spacing-3) var(--spacing-4);
 	display: flex;
 	flex-direction: column;
-	gap: 0.5rem;
+	gap: var(--spacing-2);
 }
 
 .scanCard {
 	border: 0.125rem solid var(--studio-border);
 	border-radius: var(--radius-lg);
 	background-color: var(--studio-surface);
-	padding: 1rem;
+	padding: var(--spacing-4);
 	display: flex;
 	flex-direction: column;
-	gap: 0.5rem;
+	gap: var(--spacing-2);
 }
 
 .label {
 	display: flex;
 	flex-direction: column;
-	gap: 0.25rem;
-	font-weight: 600;
-	font-size: 0.9375rem;
+	gap: var(--spacing-1);
+	font-weight: 500;
+	font-size: 0.875rem;
+	line-height: 1.25rem;
 }
 
 .checkLabel {
 	display: flex;
 	align-items: center;
-	gap: 0.5rem;
+	gap: var(--spacing-2);
 	font-weight: 600;
 	font-size: 0.9375rem;
 }
@@ -136,7 +123,7 @@
 .row {
 	display: flex;
 	flex-wrap: wrap;
-	gap: 0.5rem;
+	gap: var(--spacing-2);
 	align-items: center;
 }
 
@@ -144,9 +131,14 @@
 .select {
 	width: 100%;
 	max-width: 32rem;
-	padding: 0.5rem;
+	min-height: 2.75rem;
+	padding: 0.625rem var(--spacing-4);
 	box-sizing: border-box;
-	border-radius: var(--radius-md);
+	border-radius: var(--radius-lg);
+	font: inherit;
+	font-size: 0.875rem;
+	line-height: 1.25rem;
+	transition: color 150ms cubic-bezier(0.4, 0, 0.2, 1), background-color 150ms cubic-bezier(0.4, 0, 0.2, 1), border-color 150ms cubic-bezier(0.4, 0, 0.2, 1);
 	border: 0.0625rem solid var(--studio-border);
 	background-color: var(--studio-input-background);
 	color: var(--text-primary);
@@ -154,9 +146,13 @@
 
 .numberInput {
 	width: 7rem;
-	padding: 0.375rem;
+	min-height: 2.25rem;
+	padding: 0.4375rem var(--spacing-3);
 	box-sizing: border-box;
-	border-radius: var(--radius-md);
+	border-radius: var(--radius-lg);
+	font: inherit;
+	font-size: 0.8125rem;
+	line-height: 1.125rem;
 	border: 0.0625rem solid var(--studio-border);
 	background-color: var(--studio-input-background);
 	color: var(--text-primary);
@@ -169,14 +165,23 @@
 }
 
 .button {
-	min-height: 2rem;
-	padding: 0.5rem 1rem;
-	border-radius: var(--radius-md);
+	min-height: 2.25rem;
+	padding: 0.4375rem var(--spacing-3);
+	border-radius: var(--radius-lg);
 	border: 0.0625rem solid var(--studio-border);
-	background-color: var(--studio-surface);
-	color: var(--text-primary);
+	background-color: var(--form-surface-background, var(--studio-surface));
+	color: var(--button-secondary-text, var(--text-primary));
 	cursor: pointer;
+	font: inherit;
+	font-size: 0.8125rem;
 	font-weight: 600;
+	line-height: 1.125rem;
+	transition: background-color 0.12s ease, border-color 0.12s ease, color 0.12s ease, opacity 0.12s ease;
+}
+
+.button:disabled {
+	cursor: not-allowed;
+	opacity: 0.5;
 }
 
 .button:hover {
@@ -199,13 +204,14 @@
 
 .bigButton {
 	font-size: 1rem;
-	padding: 0.75rem 1.5rem;
+	padding: var(--spacing-3) var(--spacing-6);
 }
 
 .guide {
 	margin: 0;
-	padding-left: 1.25rem;
+	padding-inline-start: var(--spacing-5);
 	font-size: 0.875rem;
+	line-height: 1.5;
 	color: var(--text-secondary);
 }
 
@@ -226,14 +232,14 @@
 .matrix th,
 .matrix td {
 	border: 0.0625rem solid var(--studio-border);
-	padding: 0.25rem 0.375rem;
+	padding: var(--spacing-1) var(--spacing-1-5);
 	text-align: left;
 	vertical-align: middle;
 }
 
 .matrixGain {
 	width: 4rem;
-	padding: 0.25rem;
+	padding: var(--spacing-1);
 	box-sizing: border-box;
 	border-radius: var(--radius-sm);
 	border: 0.0625rem solid var(--studio-border);
@@ -245,31 +251,13 @@
 	width: 12rem;
 }
 
-.sectionSummary {
-	cursor: pointer;
-	min-height: 2rem;
-	display: flex;
-	align-items: center;
-	gap: 0.5rem;
-	padding: 0.25rem 0.375rem;
-	border-radius: var(--radius-md);
+.input:focus,
+.select:focus,
+.numberInput:focus,
+.matrixGain:focus {
+	border-color: var(--background-modifier-accent-focus, var(--studio-focus));
 }
 
-.sectionSummary::before {
-	content: '';
-	flex: 0 0 auto;
-	align-self: stretch;
-	width: 0.1875rem;
-	min-height: 1.375rem;
-	border-radius: var(--radius-full);
-	background-color: var(--studio-section-accent);
-}
-
-.sectionSummary:hover {
-	background-color: var(--studio-hover-background);
-}
-
-.sectionSummary:focus-visible,
 .button:focus-visible,
 .input:focus-visible,
 .select:focus-visible,
@@ -280,13 +268,6 @@
 .card:focus-visible {
 	outline: 0.125rem solid var(--studio-focus);
 	outline-offset: 0.125rem;
-}
-
-.sectionBody {
-	display: flex;
-	flex-direction: column;
-	gap: 0.5rem;
-	padding-top: 0.5rem;
 }
 
 .meterTrack {
@@ -345,18 +326,18 @@
 .builtinEditor {
 	display: flex;
 	flex-direction: column;
-	gap: 0.5rem;
+	gap: var(--spacing-2);
 	border-top: 0.0625rem solid var(--studio-border);
-	padding-top: 0.5rem;
+	padding-top: var(--spacing-2);
 }
 
 .builtinSection {
 	display: flex;
 	flex-direction: column;
-	gap: 0.25rem;
+	gap: var(--spacing-1);
 	border: 0.0625rem solid var(--studio-border);
 	border-radius: var(--radius-md);
-	padding: 0.5rem;
+	padding: var(--spacing-2);
 }
 
 .eqCurve {
@@ -400,7 +381,7 @@
 
 .dragHandle {
 	display: inline-block;
-	padding: 0.125rem 0.375rem;
+	padding: 0.125rem var(--spacing-1-5);
 	border: 0.0625rem solid var(--studio-border);
 	border-radius: var(--radius-md);
 	cursor: grab;
@@ -506,12 +487,7 @@
 		border-color: CanvasText;
 	}
 
-	.sectionSummary::before {
-		background-color: CanvasText;
-	}
-
-	.sectionSummary:focus-visible,
-	.button:focus-visible,
+		.button:focus-visible,
 	.input:focus-visible,
 	.select:focus-visible,
 	.numberInput:focus-visible,
