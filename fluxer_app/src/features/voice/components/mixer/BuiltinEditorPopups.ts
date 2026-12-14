@@ -27,6 +27,14 @@ export interface PopupViewport {
 
 export const BUILTIN_EDITOR_WIDTH_PX = 392;
 export const BUILTIN_EDITOR_HEIGHT_PX = 540;
+/**
+ * Dragging may park most of the editor beyond the right/bottom edge,
+ * like a native plug-in window. Keep enough of the header visible to
+ * grab it again; the initial anchor still places the whole editor
+ * inside the viewport.
+ */
+export const BUILTIN_EDITOR_MIN_VISIBLE_WIDTH_PX = 96;
+export const BUILTIN_EDITOR_MIN_VISIBLE_HEIGHT_PX = 48;
 
 const clamp = (value: number, min: number, max: number) =>
 	Number.isFinite(value) ? Math.min(max, Math.max(min, value)) : min;
@@ -36,8 +44,12 @@ export function clampBuiltinEditorPosition(
 	viewport: PopupViewport,
 ): {x: number; y: number} {
 	return {
-		x: clamp(position.x, 8, Math.max(8, viewport.width - BUILTIN_EDITOR_WIDTH_PX - 8)),
-		y: clamp(position.y, viewport.minTop, Math.max(viewport.minTop, viewport.height - BUILTIN_EDITOR_HEIGHT_PX - 8)),
+		x: clamp(position.x, 8, Math.max(8, viewport.width - BUILTIN_EDITOR_MIN_VISIBLE_WIDTH_PX)),
+		y: clamp(
+			position.y,
+			viewport.minTop,
+			Math.max(viewport.minTop, viewport.height - BUILTIN_EDITOR_MIN_VISIBLE_HEIGHT_PX),
+		),
 	};
 }
 
