@@ -23,8 +23,6 @@ import {
 	SCREEN_SHARE_QUALITY_DESCRIPTOR,
 } from '@app/features/user/utils/UserMessageDescriptors';
 import {
-	VOICE_DIRECT_INPUT_PROFILE_DESCRIPTOR,
-	VOICE_FOCUSED_VOICE_PROFILE_DESCRIPTOR,
 	VOICE_INPUT_DEVICE_DESCRIPTOR,
 	VOICE_INPUT_VOLUME_DESCRIPTOR,
 	VOICE_OUTPUT_DEVICE_DESCRIPTOR,
@@ -33,7 +31,7 @@ import {
 import {msg} from '@lingui/core/macro';
 
 const CONFIGURE_YOUR_MICROPHONE_SPEAKERS_INPUT_MODE_PROCESSING_AND_DESCRIPTOR = msg({
-	message: 'Configure your microphone, speakers, input mode, processing, and voice sounds.',
+	message: 'Configure your microphone, speakers, custom processing, and voice sounds.',
 	comment: 'Settings section description. One-line summary of what the settings section controls.',
 });
 const MICROPHONE_DESCRIPTOR = msg({
@@ -115,10 +113,6 @@ const AUTO_SENSITIVITY_DESCRIPTOR = msg({
 	comment: 'Settings search synonym. Used to match this term when the user types it in the settings search bar.',
 });
 
-const INPUT_PROFILE_DESCRIPTOR = msg({
-	message: 'Input profile',
-	comment: 'Settings search synonym. Used to match this term when the user types it in the settings search bar.',
-});
 const CUSTOM_PROFILE_DESCRIPTOR = msg({
 	message: 'Custom profile',
 	comment: 'Settings search synonym. Used to match this term when the user types it in the settings search bar.',
@@ -230,7 +224,7 @@ const IN_CALL_BEHAVIOR_DESCRIPTOR = msg({
 export const voiceVideoSections = [
 	{
 		id: 'audio',
-		tabType: 'voice_video',
+		tabType: 'studio',
 		label: AUDIO_DESCRIPTOR,
 		description: CONFIGURE_YOUR_MICROPHONE_SPEAKERS_INPUT_MODE_PROCESSING_AND_DESCRIPTOR,
 		keywords: [
@@ -264,9 +258,6 @@ export const voiceVideoSections = [
 			AUTO_SENSITIVITY_DESCRIPTOR,
 			KEYBIND_DESCRIPTOR,
 			SHORTCUT_DESCRIPTOR,
-			INPUT_PROFILE_DESCRIPTOR,
-			VOICE_FOCUSED_VOICE_PROFILE_DESCRIPTOR,
-			VOICE_DIRECT_INPUT_PROFILE_DESCRIPTOR,
 			CUSTOM_PROFILE_DESCRIPTOR,
 			MIC_TEST_DESCRIPTOR,
 			MICROPHONE_TEST_DESCRIPTOR,
@@ -277,7 +268,7 @@ export const voiceVideoSections = [
 	},
 	{
 		id: 'video',
-		tabType: 'voice_video',
+		tabType: 'studio',
 		label: VIDEO_DESCRIPTOR,
 		description: CONFIGURE_YOUR_CAMERA_SCREEN_SHARING_QUALITY_PREVIEWS_AND_DESCRIPTOR,
 		keywords: [
@@ -311,7 +302,7 @@ export const voiceVideoSections = [
 	},
 	{
 		id: 'in-call-behavior',
-		tabType: 'voice_video',
+		tabType: 'studio',
 		label: IN_CALL_BEHAVIOR_DESCRIPTOR,
 		description: CHOOSE_WHETHER_JOINING_A_PEER_TO_PEER_CALL_DESCRIPTOR,
 		keywords: [],
