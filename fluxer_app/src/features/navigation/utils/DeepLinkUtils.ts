@@ -171,10 +171,6 @@ const navigateForTarget = (target: DeepLinkTarget) => {
 	}
 };
 
-export function isAppDeepLink(rawUrl: string): boolean {
-	return isAppProtocolUrl(rawUrl) && parseDeepLink(rawUrl) !== null;
-}
-
 export function handleDeepLinkUrl(rawUrl: string): boolean {
 	const target = parseDeepLink(rawUrl);
 	if (!target) return false;
