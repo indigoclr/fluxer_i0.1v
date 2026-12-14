@@ -48,6 +48,7 @@ pub struct Settings {
     /// profile cannot defeat the tier's meter throttling.
     pub quality_tier: String,
     pub heavy_effects_off: bool,
+    pub pan_depth_db: f32,
 }
 
 impl Default for Settings {
@@ -66,6 +67,7 @@ impl Default for Settings {
             music_preset: true,
             quality_tier: "auto".into(),
             heavy_effects_off: false,
+            pan_depth_db: 0.0,
         }
     }
 }
@@ -313,6 +315,7 @@ fn strip_from_value(strip: &Value) -> Strip {
     Strip {
         gain_db: f32_of(strip.get("gainDb"), 0.0).clamp(-60.0, 12.0),
         pan: f32_of(strip.get("pan"), 0.0).clamp(-1.0, 1.0),
+        pan_depth_db: 0.0, // injected from settings in graph strip_of
         muted: bool_of(strip.get("muted"), false),
         inactive: bool_of(strip.get("inactive"), false),
         solo: bool_of(strip.get("solo"), false),
@@ -357,6 +360,7 @@ impl EngineConfig {
                 .or_else(|| str_of(get("qualityTier")))
                 .unwrap_or_else(|| "auto".into()),
             heavy_effects_off: bool_of(get("heavyEffectsOff"), false),
+            pan_depth_db: f32_of(get("panDepthDb"), 0.0).clamp(-6.0, 0.0),
         };
         config.master_gain_db = f32_of(get("masterGainDb"), 0.0).clamp(-60.0, 12.0);
         config.master_muted = bool_of(get("masterMuted"), false);
@@ -378,6 +382,9 @@ impl EngineConfig {
             if let Some(slots) = voice_fx.get("vst3Slots").and_then(Value::as_array) {
                 config.slots = slots
                     .iter()
+                    // Empty-well placeholders keep insert positions in
+                    // the UI; they are not plug-ins and never load.
+                    .filter(|slot| slot.get("empty").and_then(Value::as_bool) != Some(true))
                     .take(16)
                     .map(|slot| {
                         let (builtin_kind, builtin_params) = parse_builtin(slot);
