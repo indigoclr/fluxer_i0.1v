@@ -35,6 +35,7 @@ export interface DiscoveredPlugin {
 	readonly subCategories?: string | null;
 	readonly sdkVersion?: string | null;
 	readonly authorization?: PluginAuthorizationInfo;
+	readonly scanDiagnostics?: string;
 }
 
 /** License/authorization state as far as it can be read without
@@ -70,8 +71,10 @@ export function pluginAuthorizationInfo(plugin: {
 	// hint (licenses not activated in Waves Central), not proof of a
 	// broken module.
 	if (plugin.isWaveShell && /zero classes|0 classes|クラス.*0|1件も返|列挙できません/i.test(error)) {
-		return {status: 'unauthorized', source: 'WaveShell zero classes', detail: error,
-			guidance: 'WaveShellがプラグインを返していません。Waves CentralのManage LicensesでライセンスをこのPCまたはUSBへ送り、再スキャンしてください。シェルはCommon Files\\VST3に置かれている必要があります（Waves Central更新後は再コピーが必要な場合があります）。'};
+		// Do NOT infer unauthorized: license may be valid and this is
+		// a host enumeration failure until diagnostics prove otherwise.
+		return {status: 'error', source: 'WaveShell enumeration (host diagnostics)', detail: error,
+			guidance: 'ライセンス有効でも表示されない場合はホスト側列挙の問題として扱います。診断（シェルパス／countClasses／Audio Module数／失敗段階）を確認し、再スキャンで旧キャッシュを破棄してください。未認証とは断定しません。'};
 	}
 	if (/licen[cs]e|authori[sz]|activation|activate|expired|demo|trial|not authorized|unauthorized/i.test(error)) {
 		return {status: 'unauthorized', source: 'scan/load error', detail: error,
@@ -130,9 +133,12 @@ export function expandScannedPluginClasses(
 	plugin: DiscoveredPlugin,
 	classes: ReadonlyArray<ScannedPluginClass> | null | undefined,
 ): Array<DiscoveredPlugin> {
-	const audio = (classes ?? []).filter(
+	let audio = (classes ?? []).filter(
 		(entry) => entry.category == null || entry.category.includes('Audio Module Class'),
 	);
+	if (audio.length === 0 && (classes?.length ?? 0) > 0) {
+		audio = (classes ?? []).filter((entry) => !/controller|view/iu.test(entry.category ?? '') && (entry.name?.trim() ?? '') !== '');
+	}
 	const moduleName = moduleBaseName(plugin.path);
 	const isWaveShell = isWaveShellModule(plugin.path);
 	if (audio.length === 0) return [withAuthorizationInfo({...plugin, moduleName, isWaveShell})];
@@ -589,7 +595,7 @@ export class Vst3ChainController {
  * WaveShell) vanishes behind "scan output unreadable". Accept the
  * last JSON object in the output instead.
  */
-export function parseVst3ScanOutput(stdout: string): {classes?: Array<ScannedPluginClass>; error?: string} | null {
+export function parseVst3ScanOutput(stdout: string): {classes?: Array<ScannedPluginClass>; error?: string; diagnostics?: Record<string, unknown>} | null {
 	const trimmed = stdout.trim();
 	if (!trimmed) return null;
 	const candidates = [trimmed];
@@ -603,11 +609,12 @@ export function parseVst3ScanOutput(stdout: string): {classes?: Array<ScannedPlu
 	}
 	for (const candidate of candidates) {
 		try {
-			const parsed = JSON.parse(candidate) as {classes?: unknown; error?: unknown};
+			const parsed = JSON.parse(candidate) as {classes?: unknown; error?: unknown; diagnostics?: unknown};
 			if (parsed != null && typeof parsed === 'object' && (Array.isArray(parsed.classes) || typeof parsed.error === 'string')) {
 				return {
 					classes: Array.isArray(parsed.classes) ? (parsed.classes as Array<ScannedPluginClass>) : undefined,
 					error: typeof parsed.error === 'string' ? parsed.error : undefined,
+					diagnostics: parsed.diagnostics != null && typeof parsed.diagnostics === 'object' ? parsed.diagnostics as Record<string, unknown> : undefined,
 				};
 			}
 		} catch {
@@ -638,7 +645,7 @@ export interface Vst3ScanCacheEntry {
 }
 
 export interface Vst3ScanCache {
-	readonly version: 1;
+	readonly version: 2;
 	readonly entries: Readonly<Record<string, Vst3ScanCacheEntry>>;
 }
 
@@ -686,14 +693,14 @@ export function vst3ModuleFingerprint(modulePath: string): Vst3ModuleFingerprint
 }
 
 export function emptyVst3ScanCache(): Vst3ScanCache {
-	return {version: 1, entries: {}};
+	return {version: 2, entries: {}};
 }
 
 /** Tolerant parse: anything unexpected yields an empty cache. */
 export function parseVst3ScanCache(raw: unknown): Vst3ScanCache {
 	if (raw == null || typeof raw !== 'object') return emptyVst3ScanCache();
 	const record = raw as {version?: unknown; entries?: unknown};
-	if (record.version !== 1 || record.entries == null || typeof record.entries !== 'object') {
+	if (record.version !== 2 || record.entries == null || typeof record.entries !== 'object') {
 		return emptyVst3ScanCache();
 	}
 	const entries: Record<string, Vst3ScanCacheEntry> = {};
@@ -719,7 +726,7 @@ export function parseVst3ScanCache(raw: unknown): Vst3ScanCache {
 			),
 		};
 	}
-	return {version: 1, entries};
+	return {version: 2, entries};
 }
 
 export function lookupVst3ScanCache(
@@ -753,7 +760,7 @@ export function storeVst3ScanCache(
 	for (const key of keys.slice(0, Math.max(0, keys.length - MAX_SCAN_CACHE_ENTRIES))) {
 		delete entries[key];
 	}
-	return {version: 1, entries};
+	return {version: 2, entries};
 }
 
 /** Load the scan cache from the portable data folder; never throws. */
