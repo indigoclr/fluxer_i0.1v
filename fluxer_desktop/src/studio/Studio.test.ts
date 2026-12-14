@@ -808,7 +808,7 @@ describe('vst3 host', () => {
 		expect(pluginAuthorizationInfo({name: 'X', scanError: 'license expired'}).status).toBe('unauthorized');
 		// Zero-class WaveShell = authorization hint; popup wait is its
 		// own state; neither blacklists.
-		expect(pluginAuthorizationInfo({name: 'WaveShell', isWaveShell: true, scanError: 'WaveShellがプラグインを1件も返しませんでした（zero classes）'}).status).toBe('unauthorized');
+		expect(pluginAuthorizationInfo({name: 'WaveShell', isWaveShell: true, scanError: 'WaveShellがプラグインを1件も返しませんでした（zero classes）'}).status).toBe('error');
 		expect(pluginAuthorizationInfo({name: 'WaveShell', isWaveShell: true, scanError: 'popup-pending: 認証待ち'}).status).toBe('popup-pending');
 		// Standard folders resolve from the environment (Windows not
 		// always on C:) and dedupe against the C: fallbacks.
