@@ -74,26 +74,26 @@ export interface PanMatrix {
  * Dual pan (Pro Tools stereo track): each channel has its own mono
  * pan knob (L knob default L100, R knob default R100), so the image
  * can narrow as well as move. Each knob uses the same panGains law
- * (panDepth centre attenuation). The legacy single-pan balance trim
- * is applied after the dual matrix: an old profile migrated with
- * L100/R100 defaults therefore sounds exactly as before, and
- * Alt-resetting both knobs returns to that sound (reversible).
+ * (panDepth centre attenuation). The balance trim is applied after
+ * the dual matrix under the 0 dB law (migration folds any legacy
+ * pan-depth attenuation into the trim + gainDb), so Alt-resetting
+ * both knobs returns to the migrated sound (reversible).
  * Identical formula in Rust dsp::dual_pan_matrix.
  */
-export function dualPanMatrix(panLeft: number, panRight: number, depthDb = 0, legacyPan = 0, legacyDepthDb = 0): PanMatrix {
+export function dualPanMatrix(panLeft: number, panRight: number, depthDb = 0, balancePan = 0): PanMatrix {
 	const l = panGains(panLeft, depthDb);
 	const r = panGains(panRight, depthDb);
-	const bal = panGains(legacyPan, legacyDepthDb);
+	const bal = panGains(balancePan, 0);
 	return {ll: l.left * bal.left, lr: l.right * bal.right, rl: r.left * bal.left, rr: r.right * bal.right};
 }
 
-/** Matrix for a strip/bus: dual when panLeft/panRight present, else legacy balance. */
+/** Matrix for a strip/bus: dual when panLeft/panRight present, else balance. */
 export function stripPanMatrix(
-	strip: {readonly pan: number; readonly panLeft?: number; readonly panRight?: number; readonly legacyPanDepthDb?: number},
+	strip: {readonly pan: number; readonly panLeft?: number; readonly panRight?: number},
 	depthDb = 0,
 ): PanMatrix {
 	if (strip.panLeft != null && strip.panRight != null) {
-		return dualPanMatrix(strip.panLeft, strip.panRight, depthDb, strip.pan, strip.legacyPanDepthDb ?? 0);
+		return dualPanMatrix(strip.panLeft, strip.panRight, depthDb, strip.pan);
 	}
 	const bal = panGains(strip.pan, depthDb);
 	return {ll: bal.left, lr: 0, rl: 0, rr: bal.right};
@@ -203,7 +203,7 @@ export type RoutingProblemKind =
 	| 'cycle'
 	| 'unknown-endpoint'
 	| 'duplicate-route'
-	| 'daw-into-voice-mic'
+	| 'input-into-voice-mic'
 	| 'system-audio-feedback-risk'
 	| 'render-loopback-self-capture';
 
@@ -315,10 +315,12 @@ export interface RouteGainContext {
 		readonly gainDb: number;
 		readonly preampPercent?: number;
 	}>;
-	readonly dawShare?: {
-		readonly inputKind: string;
-		readonly inputs?: ReadonlyArray<{readonly inputKind: string}>;
-	};
+	/** Mixer input sources, for render-loopback self-capture. */
+	readonly sources?: ReadonlyArray<{
+		readonly id: string;
+		readonly kind: string;
+		readonly inputKind?: string;
+	}>;
 	/** Master stages on every destination (self-capture loop). */
 	readonly settings?: {
 		readonly masterGainDb?: number;
@@ -334,10 +336,6 @@ type RouteLikeFull = RouteLike & {readonly mainOutput?: boolean};
 function nodeTapGainDb(context: RouteGainContext, route: RouteLikeFull): number {
 	const strip =
 		context.strips.find((candidate) => candidate.sourceId === route.fromId) ??
-		// Extra DAW inputs (daw-share-2...) share the daw-share strip.
-		(route.fromId.startsWith('daw-share-')
-			? context.strips.find((candidate) => candidate.sourceId === 'daw-share')
-			: undefined) ??
 		context.buses.find((candidate) => candidate.id === route.fromId);
 	if (strip == null) return 0;
 	const preampPercent = strip.preampPercent ?? 100;
@@ -353,22 +351,32 @@ function nodeTapGainDb(context: RouteGainContext, route: RouteLikeFull): number 
  * reaches a send destination or the local monitor it is a cycle
  * through the OS mixer. Assignment is kept; gains are capped.
  */
+/**
+ * Mixer input strips fed by an output-device (render) loopback:
+ * the only capture kind that also hears Fluxer's own playback.
+ * Process loopback excludes the own tree, capture endpoints hear
+ * only what the interface routes into them.
+ */
+function renderLoopbackInputIds(sources: RouteGainContext['sources']): Set<string> {
+	return new Set(
+		(sources ?? [])
+			.filter((source) => source.kind === 'mixer-input' && source.inputKind === 'wasapi-loopback')
+			.map((source) => source.id),
+	);
+}
+
 export function renderLoopbackSelfCapture(profile: {
 	readonly routes: ReadonlyArray<RouteLike>;
-	readonly dawShare?: RouteGainContext['dawShare'];
+	readonly sources?: RouteGainContext['sources'];
 }): boolean {
-	const daw = profile.dawShare;
-	if (daw == null) return false;
-	const renderLoopback =
-		daw.inputKind === 'wasapi-loopback' ||
-		(daw.inputs ?? []).some((input) => input.inputKind === 'wasapi-loopback');
-	if (!renderLoopback) return false;
+	const renderInputIds = renderLoopbackInputIds(profile.sources);
+	if (renderInputIds.size === 0) return false;
 	const destinations = ['fluxer-live', 'fluxer-voice', 'local-monitor', MASTER_IN_ID];
 	return profile.routes.some(
 		(route) =>
 			route.enabled &&
 			!route.muted &&
-			route.fromId === 'daw-share' &&
+			renderInputIds.has(route.fromId) &&
 			destinations.some(
 				(dest) => route.toId === dest || findRoutePath(profile.routes, route.toId, dest) != null,
 			),
@@ -479,9 +487,9 @@ export function effectiveRouteGainsDb(
 			if (!corrected) break;
 		}
 	}
-	if (renderLoopbackSelfCapture({routes, dawShare: context.dawShare})) {
+	if (renderLoopbackSelfCapture({routes, sources: context.sources})) {
 		// The loop runs destination playback -> render loopback ->
-		// daw strip -> ... -> destination: downstream bus taps,
+		// input strip -> ... -> destination: downstream bus taps,
 		// route gains, master stages, coherent extra render inputs
 		// and parallel outgoing sends all count.
 		const settings = context.settings;
@@ -524,22 +532,15 @@ export function effectiveRouteGainsDb(
 			}
 			return best;
 		};
-		const daw = context.dawShare;
-		const renderInputs =
-			daw == null
-				? 1
-				: daw.inputs != null && daw.inputs.length > 0
-					? Math.max(1, daw.inputs.filter((input) => input.inputKind === 'wasapi-loopback').length)
-					: daw.inputKind === 'wasapi-loopback'
-						? 1
-						: 1;
+		const renderInputIds = renderLoopbackInputIds(context.sources);
+		const renderInputs = Math.max(1, renderInputIds.size);
 		const outgoing = Math.max(
 			1,
-			active.filter((route) => route.fromId === 'daw-share').length,
+			active.filter((route) => renderInputIds.has(route.fromId)).length,
 		);
 		const coherentDb = 20 * Math.log10(renderInputs * outgoing);
 		for (const route of routes) {
-			if (route.fromId !== 'daw-share' || !gains.has(route.id)) continue;
+			if (!renderInputIds.has(route.fromId) || !gains.has(route.id)) continue;
 			const downstream = worstDownstream(route.toId);
 			if (!Number.isFinite(downstream)) continue;
 			const cap =
@@ -576,7 +577,7 @@ const DESTINATION_IDS: ReadonlySet<string> = new Set<string>([
  * Validates a routing graph: endpoints exist, no duplicates, feedback
  * loops are warned about (path + gain cap, assignment preserved — see
  * FEEDBACK_LOOP_GAIN_CAP_DB), and the two hazards we must never ship
- * silently — DAW Share mixed into the voice mic path, and system audio
+ * silently — a mixer input mixed into the voice mic path, and system audio
  * sent back out where it would be re-captured. Output->input
  * assignments (output loopback / app output / bus output as an input)
  * are legitimate and are not problems by themselves.
@@ -677,11 +678,11 @@ export function validateRouting(profile: StudioProfile): Array<RoutingProblem> {
 		});
 	}
 	for (const source of profile.sources) {
-		if (source.kind === 'daw-share' && reaches(source.id, 'fluxer-voice')) {
+		if (source.kind === 'mixer-input' && reaches(source.id, 'fluxer-voice')) {
 			problems.push({
-				kind: 'daw-into-voice-mic',
+				kind: 'input-into-voice-mic',
 				routeId: null,
-				message: 'DAW Share reaches the Fluxer voice (mic) destination; this must be an explicit choice',
+				message: 'Mixer input reaches the Fluxer voice (mic) destination; this must be an explicit choice',
 			});
 		}
 		if (source.kind === 'system-audio' && reaches(source.id, 'discord-bot')) {
@@ -699,7 +700,7 @@ export function validateRouting(profile: StudioProfile): Array<RoutingProblem> {
 			gainCapDb: FEEDBACK_LOOP_GAIN_CAP_DB,
 			message:
 				'出力デバイスのループバックはFluxer自身の再生音（相手の声）も拾い、送信先へ戻る自己キャプチャ循環になります。' +
-				`割当は保持し、DAW入力の実効ゲインを制限します（上限 ${FEEDBACK_LOOP_GAIN_CAP_DB} dB）。` +
+				`割当は保持し、入力の実効ゲインを制限します（上限 ${FEEDBACK_LOOP_GAIN_CAP_DB} dB）。` +
 				'アプリ出力（プロセスループバック、自ツリー除外）への切替を推奨します',
 		});
 	}
