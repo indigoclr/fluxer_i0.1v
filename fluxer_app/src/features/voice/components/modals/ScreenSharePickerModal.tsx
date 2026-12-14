@@ -26,6 +26,7 @@ import {
 import {
 	audioShareIsActive,
 	parseAudioShareOutput,
+	planRegionShareAudio,
 	type AudioShareOutputSelection,
 } from '@app/features/voice/components/mixer/AudioShareOutput';
 import styles from '@app/features/voice/components/modals/ScreenSharePickerModal.module.css';
@@ -1437,6 +1438,10 @@ const ScreenSharePickerModalLoadedContent = observer(
 		const audioShareOutputs = useAudioShareOutputCandidates(activeTab === 'studio');
 		const [audioShareError, setAudioShareError] = useState<string | null>(null);
 		const [regionError, setRegionError] = useState<string | null>(null);
+	// Region-share audio toggle (null = follow the running direct
+	// share). The source itself is the shared designated output;
+	// selecting an app/output in the region section arms this.
+	const [regionAudioArmed, setRegionAudioArmed] = useState<boolean | null>(null);
 		useEffect(() => {
 			if (activeTab !== 'studio') return;
 			let cancelled = false;
@@ -1492,6 +1497,16 @@ const ScreenSharePickerModalLoadedContent = observer(
 			},
 			[patchStudioAndRefresh],
 		);
+		const handleRegionAudioSelect = useCallback(
+			(selection: AudioShareOutputSelection | null) => {
+				// Choosing a source for the region share arms its audio;
+				// clearing the designation disarms it. The designation
+				// itself is the shared audio-share field (no copy).
+				setRegionAudioArmed(selection != null);
+				handleAudioShareSelect(selection);
+			},
+			[handleAudioShareSelect],
+		);
 		const handleAudioShareToggle = useCallback(async () => {
 			const settings = studioProfile?.settings ?? {};
 			const designated = parseAudioShareOutput(settings.audioShareOutput);
@@ -1514,6 +1529,9 @@ const ScreenSharePickerModalLoadedContent = observer(
 	// display (overlay dims everything outside it), confirm there,
 	// then start the cropped share of that display. Cancel returns
 	// to this picker untouched; nothing is shared on cancel.
+	// Audio: the app/output chosen in the region section rides the
+	// direct designated-output share path only; the cropped
+	// display capture carries no audio, so nothing doubles.
 	const handleRegionDragStart = useCallback(async () => {
 		if (pendingSelectionIdRef.current) return;
 		const api = getStudioShareApi();
@@ -1541,8 +1559,11 @@ const ScreenSharePickerModalLoadedContent = observer(
 				void loadDesktopSources({force: true, silent: true});
 				return;
 			}
-			await patchStudioShareProfile((profile) => {
+			const regionAudio = planRegionShareAudio(studioProfile?.settings, regionAudioArmed);
+			const previousAudioShareEnabled = studioProfile?.settings?.audioShareEnabled === true;
+			const patched = await patchStudioShareProfile((profile) => {
 				if (!profile.settings) return;
+				profile.settings.audioShareEnabled = regionAudio.audioShareEnabled;
 				profile.settings.screenShareRegionEnabled = true;
 				profile.settings.screenShareRegionX = selection.native.x;
 				profile.settings.screenShareRegionY = selection.native.y;
@@ -1552,19 +1573,35 @@ const ScreenSharePickerModalLoadedContent = observer(
 				profile.settings.screenShareRegionScaleFactor = selection.scaleFactor;
 				profile.settings.screenShareRegionNormalized = selection.normalized;
 			});
+			if (!patched) {
+				setRegionError('範囲共有の設定を保存できませんでした。');
+				return;
+			}
 			const didSelect =
 				mode === 'switch'
 					? await switchConfiguredDisplayScreenShare(source.id, {
 							preferredDisplaySurface: 'monitor',
 							isOwnWindow: source.isOwnWindow === true,
+							// Direct designated-output audio only (above);
+							// display/system audio would double it.
+							includeAudio: regionAudio.includeDisplayAudio,
 						})
 					: await startConfiguredDisplayScreenShare(source.id, {
 							preferredDisplaySurface: 'monitor',
 							isOwnWindow: source.isOwnWindow === true,
+							includeAudio: regionAudio.includeDisplayAudio,
 						});
 			if (didSelect) {
 				ModalCommands.pop();
 			} else {
+				// The region video never started: restore the direct
+				// share state instead of leaving audio-only sharing
+				// running (or stopped) behind the user's back.
+				if (regionAudio.audioShareEnabled !== previousAudioShareEnabled) {
+					await patchStudioShareProfile((profile) => {
+						if (profile.settings) profile.settings.audioShareEnabled = previousAudioShareEnabled;
+					}).catch(() => false);
+				}
 				setRegionError('範囲共有を開始できませんでした。');
 				setStudioProfile(await loadStudioShareProfile());
 			}
@@ -1575,7 +1612,7 @@ const ScreenSharePickerModalLoadedContent = observer(
 			pendingSelectionIdRef.current = null;
 			setPendingSelectionId(null);
 		}
-	}, [loadDesktopSources, mode]);
+	}, [loadDesktopSources, mode, regionAudioArmed, studioProfile]);
 	const handleSettingsClick = useCallback(
 			(event: ReactMouseEvent<HTMLButtonElement>) => {
 				ContextMenuCommands.openAboveElementBottomRight(event, () => (
@@ -1778,6 +1815,28 @@ const ScreenSharePickerModalLoadedContent = observer(
 					<div className={styles.stateTitle} data-flx="voice.screen-share-picker-modal.studio.region-note">
 					スクリーンショットのように、画面上でドラッグして枠を指定します。
 				</div>
+				<div className={styles.stateActions} data-flx="voice.screen-share-picker-modal.studio.region-audio-actions">
+					<Switch
+						label="範囲共有に音声を付ける"
+						value={planRegionShareAudio(settings, regionAudioArmed).audioShareEnabled}
+						disabled={studioBusy || studioProfile == null || audioShareDesignated == null || pendingSelectionId != null}
+						onChange={setRegionAudioArmed}
+						data-flx="voice.screen-share-picker-modal.studio.region-audio-toggle"
+					/>
+					<AudioShareOutputSelect
+						className={styles.audioShareOutputSelect}
+						designatedRaw={settings.audioShareOutput}
+						candidates={audioShareOutputs}
+						disabled={studioBusy || studioProfile == null || pendingSelectionId != null}
+						dataFlxPrefix="voice.screen-share-picker-modal.studio.region"
+						onSelect={handleRegionAudioSelect}
+					/>
+				</div>
+				<div className={styles.stateTitle} data-flx="voice.screen-share-picker-modal.studio.region-audio-note">
+					{audioShareDesignated == null
+						? '音声を付ける場合は、共有するアプリ出力を選んでください。'
+						: `選択中の音声を直接共有します（画面・システム音声とは二重にしません）: ${audioShareDesignated.name}`}
+				</div>
 				<div className={styles.stateActions} data-flx="voice.screen-share-picker-modal.studio.region-actions">
 					<Button
 						variant="primary"
@@ -1799,20 +1858,12 @@ const ScreenSharePickerModalLoadedContent = observer(
 					音声共有（画面なし）
 				</div>
 				<div className={styles.stateTitle} data-flx="voice.screen-share-picker-modal.studio.audio-share-note">
-					指定したアウトプットを、画面なしの画面共有として直接共有します。
+					上で選んだアプリ出力を、画面なしの画面共有として直接共有します。
 					{audioShareActive && audioShareDesignated != null
 						? `共有中: ${audioShareDesignated.name}`
 						: ''}
 				</div>
 				<div className={styles.stateActions} data-flx="voice.screen-share-picker-modal.studio.audio-share-actions">
-					<AudioShareOutputSelect
-						className={styles.audioShareOutputSelect}
-						designatedRaw={settings.audioShareOutput}
-						candidates={audioShareOutputs}
-						disabled={studioBusy || studioProfile == null}
-						dataFlxPrefix="voice.screen-share-picker-modal.studio"
-						onSelect={handleAudioShareSelect}
-					/>
 					<Button
 						variant={audioShareActive ? 'secondary' : 'primary'}
 						disabled={studioBusy || studioProfile == null || (!audioShareActive && audioShareDesignated == null)}
