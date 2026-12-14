@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import {buildStudioMixPublishOptions, type StudioMixPublishSettings} from '@app/features/voice/utils/AudioPublishOptions';
-import type {LocalParticipant} from 'livekit-client';
+import {Track, type LocalParticipant, type LocalTrackPublication} from 'livekit-client';
 
 /**
  * Engine PCM -> LiveKit bridge (renderer side).
@@ -14,8 +14,16 @@ import type {LocalParticipant} from 'livekit-client';
  * buildStudioMixPublishOptions). If separate tracks are disabled in
  * settings, only the Mix stereo bus is published (single-bus fallback).
  *
- * Stability: nothing here runs until startStudioPcmBridge is called
- * with a connected room; the existing mic path is untouched. Frames
+ * Single voice send: the studio voice track is published as the
+ * Microphone source and starts MUTED. It only becomes the audible
+ * voice send after engine PCM actually arrives and the lifecycle
+ * has unpublished the standard mic (see StudioBridgeLifecycle);
+ * until then the standard mic is the one audible send, and if PCM
+ * never arrives the standard mic stays as the explicit fallback.
+ * Mute/PTT therefore apply to whichever send is audible, and the
+ * engine additionally gates voice-mic out of send destinations
+ * while effectively muted (single-bus fold / Discord included).
+ * Frames
  * arriving faster than playback are trimmed oldest-first in the
  * worklet ring to a 30 ms standing target (bounded latency, never
  * blocks, never accumulates after a stall).
@@ -142,6 +150,13 @@ export interface StudioTrackPublishPlan {
 	readonly trackFallback: 'mix' | 'none';
 	/** Audio share wants a Fluxer-side track (destination fluxer/both). */
 	readonly audioShareToFluxer: boolean;
+	/**
+	 * How the studio voice reaches Fluxer: its own track
+	 * ('separate'), folded into the Mix track by the engine
+	 * ('single-bus'), or not at all ('none' — the standard mic
+	 * remains the voice send).
+	 */
+	readonly voiceSend: 'separate' | 'single-bus' | 'none';
 }
 
 /**
@@ -177,6 +192,11 @@ export function planStudioTrackPublish(settings: StudioBridgeSettings): StudioTr
 		const name = assignments.find((a) => a.bus === bus)?.name.trim();
 		return name != null && name !== '' ? name : fallback;
 	};
+	const voiceSend: StudioTrackPublishPlan['voiceSend'] = publishVoice
+		? 'separate'
+		: publishMix && assignmentEnabled(0) && (!separate || cap < 2)
+			? 'single-bus'
+			: 'none';
 	const extras = assignments.filter((a) => a.bus >= 2);
 	const used = (publishMix ? 1 : 0) + (publishVoice ? 1 : 0);
 	const extraSlots = Math.max(0, cap - used);
@@ -192,6 +212,7 @@ export function planStudioTrackPublish(settings: StudioBridgeSettings): StudioTr
 		overflowAssignments: extras.slice(extraSlots),
 		trackFallback: settings.trackFallback === 'none' ? 'none' : 'mix',
 		audioShareToFluxer,
+		voiceSend,
 	};
 }
 
@@ -208,6 +229,22 @@ export function isStudioBridgeTrack(track: MediaStreamTrack | null | undefined):
 
 export interface StudioBridgeHandle {
 	stop(): Promise<void>;
+	readonly voiceSend: StudioTrackPublishPlan['voiceSend'];
+	/**
+	 * Resolves true when the first PCM frame for the voice send
+	 * (bus 0 separate, bus 1 single-bus) actually arrives; false
+	 * when the bridge stops first. The lifecycle uses this to
+	 * switch the audible send from standard mic to studio voice,
+	 * or to keep the standard mic as explicit fallback.
+	 */
+	readonly firstVoicePcm: Promise<boolean>;
+	/**
+	 * Apply the effective call mute to the studio voice track.
+	 * The track starts muted; the lifecycle unmutes it only after
+	 * PCM confirmation and standard-mic removal. No-op for
+	 * single-bus (engine mute gate) and 'none'.
+	 */
+	setVoiceSendMuted(muted: boolean): void;
 }
 
 const workletReadyByContext = new WeakMap<AudioContext, Promise<void>>();
@@ -270,11 +307,16 @@ export async function startStudioPcmBridge(
 			},
 		);
 	}
+	let resolveFirstVoicePcm: (value: boolean) => void = () => undefined;
+	const firstVoicePcm = new Promise<boolean>((resolve) => {
+		resolveFirstVoicePcm = resolve;
+	});
+	let firstVoicePcmSeen = false;
 	const extraTracks = new Map<number, {track: MediaStreamTrack; node: AudioWorkletNode}>();
 	let voice: {track: MediaStreamTrack; node: AudioWorkletNode} | null = null;
 	let mix: {track: MediaStreamTrack; node: AudioWorkletNode} | null = null;
 	let unsubscribe: (() => void) | null = null;
-	const publications: Array<{track?: MediaStreamTrack | null}> = [];
+	const publications: Array<LocalTrackPublication> = [];
 	const cleanup = async (): Promise<void> => {
 		unsubscribe?.();
 		for (const publication of publications) {
@@ -302,6 +344,14 @@ export async function startStudioPcmBridge(
 			// Only known buses at the engine rate; anything else is dropped,
 			// never folded into Mix (that would contaminate the stereo bus).
 			if (frame.sampleRate !== 48000 || frame.samples.length === 0) return;
+			if (
+				!firstVoicePcmSeen &&
+				((plan.voiceSend === 'separate' && frame.bus === 0 && frame.channels === 1) ||
+					(plan.voiceSend === 'single-bus' && frame.bus === 1 && frame.channels === 2))
+			) {
+				firstVoicePcmSeen = true;
+				resolveFirstVoicePcm(true);
+			}
 			const extra = extraTracks.get(frame.bus);
 			if (extra != null) {
 				if (frame.channels === (assignments.find((a) => a.bus === frame.bus)?.channels ?? frame.channels)) {
@@ -314,14 +364,21 @@ export async function startStudioPcmBridge(
 			}
 		});
 		if (voice != null) {
-			publications.push(
-				await participant.publishTrack(voice.track, {
-					name: plan.voiceName,
-					dtx: false,
-					forceStereo: false,
-					audioPreset: {maxBitrate: 128000, priority: 'high'},
-				}),
-			);
+			// Starts muted (track disabled + publication muted):
+			// the standard mic stays the one audible send until
+			// the lifecycle confirms PCM and removes it. Source
+			// Microphone puts this publication under the same
+			// mute/PTT/server-mute handling as the standard mic.
+			voice.track.enabled = false;
+			const publication = await participant.publishTrack(voice.track, {
+				name: plan.voiceName,
+				source: Track.Source.Microphone,
+				dtx: false,
+				forceStereo: false,
+				audioPreset: {maxBitrate: 128000, priority: 'high'},
+			});
+			publications.push(publication);
+			await publication.mute().catch(() => undefined);
 		}
 		if (mix != null) {
 			publications.push(
@@ -350,9 +407,22 @@ export async function startStudioPcmBridge(
 	}
 	let stopped = false;
 	return {
+		voiceSend: plan.voiceSend,
+		firstVoicePcm,
+		setVoiceSendMuted(muted: boolean): void {
+			if (voice == null || stopped) return;
+			voice.track.enabled = !muted;
+			const publication = publications.find(
+				(pub) => pub.track?.mediaStreamTrack === voice?.track,
+			);
+			if (publication != null) {
+				void (muted ? publication.mute() : publication.unmute()).catch(() => undefined);
+			}
+		},
 		async stop(): Promise<void> {
 			if (stopped) return;
 			stopped = true;
+			if (!firstVoicePcmSeen) resolveFirstVoicePcm(false);
 			await cleanup();
 		},
 	};
