@@ -131,7 +131,7 @@ interface DiscordModeApi {
 	discordSetSending(enabled: boolean): Promise<DiscordActionResult<DiscordBotStateInfo>>;
 	discordSendMessage(channelId: string, content: string): Promise<DiscordActionResult<{messageId: string}>>;
 	discordMessages(channelId: string, limit: number): Promise<DiscordActionResult<Array<DiscordMessageInfo>>>;
-	discordOverview(guildId: string): Promise<DiscordActionResult<DiscordOverviewInfo>>;
+	discordOverview(guildId: string, full?: boolean): Promise<DiscordActionResult<DiscordOverviewInfo>>;
 	discordAction(action: string, payload: unknown): Promise<DiscordActionResult<Record<string, unknown>>>;
 	discordSetReceiving(enabled: boolean): Promise<DiscordActionResult<DiscordBotStateInfo>>;
 	discordNotifications(): Promise<Array<DiscordNotificationInfo>>;
@@ -288,6 +288,11 @@ export function DiscordModeButton({className}: {className?: string}) {
 // Screen
 // ---------------------------------------------------------------------------
 
+// Renderer SWR: per-guild/channel instant display + background refresh.
+const guildCache=new Map<string,{channels:Array<DiscordChannelInfo>;members:Array<DiscordMemberInfo>;overview:DiscordOverviewInfo|null}>();
+const historyCache=new Map<string,Array<DiscordMessageInfo>>();
+const inflight=new Map<string,Promise<unknown>>();
+function dedupe<T>(key:string,fn:()=>Promise<T>):Promise<T>{const e=inflight.get(key) as Promise<T>|undefined;if(e)return e;const pr=fn().finally(()=>inflight.delete(key));inflight.set(key,pr);return pr;}
 function capAvailable(overview: DiscordOverviewInfo | null, id: string): boolean {
 	if (overview == null) return true;
 	return overview.capabilities.find((cap) => cap.id === id)?.available ?? true;
@@ -329,17 +334,19 @@ function DiscordModeScreen() {
 	const say = useCallback((text: string, ok = true) => setMessage({text, ok}), []);
 
 	const refreshGuild = useCallback(
-		async (guildId: string) => {
+		async (guildId: string, fullOverview = false) => {
 			if (api == null || !guildId) return;
-			const [nextChannels, nextMembers, nextOverview] = await Promise.all([
-				api.discordChannels(guildId),
-				api.discordMembers(guildId),
-				api.discordOverview(guildId),
-			]);
-			if (nextChannels.ok) setChannels(nextChannels.data ?? []);
-			else say(nextChannels.error ?? 'チャンネル取得に失敗しました。', false);
-			if (nextMembers.ok) setMembers(nextMembers.data ?? []);
-			if (nextOverview.ok) setOverview(nextOverview.data ?? null);
+			const cached = guildCache.get(guildId);
+			if (cached) { setChannels(cached.channels); setMembers(cached.members); setOverview(cached.overview); }
+			// Channels+members first (chat skeleton), overview core in
+			// parallel; webhooks/invites/events only when fullOverview.
+			const [nextChannels, nextMembers, nextOverview] = await dedupe(`guild:${guildId}:${fullOverview}`, () => Promise.all([
+				api.discordChannels(guildId), api.discordMembers(guildId), api.discordOverview(guildId, fullOverview),
+			]));
+			const entry = {channels: nextChannels.ok ? nextChannels.data ?? [] : cached?.channels ?? [], members: nextMembers.ok ? nextMembers.data ?? [] : cached?.members ?? [], overview: nextOverview.ok ? nextOverview.data ?? null : cached?.overview ?? null};
+			guildCache.set(guildId, entry);
+			setChannels(entry.channels); setMembers(entry.members); setOverview(entry.overview);
+			if (!nextChannels.ok && !cached) say(nextChannels.error ?? 'チャンネル取得に失敗しました。', false);
 		},
 		[api, say],
 	);
@@ -391,6 +398,14 @@ function DiscordModeScreen() {
 		}
 	}, [api, guilds, refreshGuild, target]);
 
+	const loadHistory = useCallback(async (channelId: string) => {
+		if (api == null || !channelId) return;
+		const cached = historyCache.get(channelId);
+		if (cached) setHistory(cached);
+		const result = await dedupe(`history:${channelId}`, () => api.discordMessages(channelId, 20));
+		if (result.ok) { historyCache.set(channelId, result.data ?? []); setHistory(result.data ?? []); }
+	}, [api]);
+	useEffect(() => { if (selText) void loadHistory(selText); }, [loadHistory, selText]);
 	const runAction = useCallback(
 		async (
 			action: string,
@@ -502,6 +517,24 @@ function DiscordModeScreen() {
 					<div className={styles.userPanel} data-flx="discord.mode.user-panel">{loggedIn ? `● ${bot?.botTag ?? 'Bot'}` : '○ Bot'}</div>
 			</aside>
 			<div className={styles.body} data-flx="discord.mode.body">
+				<div className={styles.channelHeader} data-flx="discord.mode.channel-header">
+					<strong>{selText ? `# ${channelName}` : selVoice ? `🔊 ${voiceChannels.find((c)=>c.id===selVoice)?.name ?? ''}` : guilds.find((g)=>g.id===selGuild)?.name ?? 'Discord'}</strong>
+					<span className={styles.note}>{bot?.voiceChannelId ? 'ボイス参加中' : ''}</span>
+				</div>
+				{bot?.voiceChannelId && (
+					<div className={styles.callBar} data-flx="discord.mode.call-bar">
+						{members.filter((m)=>m.voiceChannelId===bot.voiceChannelId).map((m)=>(<span key={m.id} className={styles.tile}><span className={styles.avatar}>{m.displayName.slice(0,1)}</span>{m.displayName}</span>))}
+					</div>
+				)}
+				{history.length>0 && (
+					<div className={styles.messageList} data-flx="discord.mode.message-list">
+						{history.map((entry,i)=>(
+							<div key={entry.id} className={styles.messageRow} onClick={()=>setSelMessage(entry.id)}>
+								{(i===0||history[i-1]?.author!==entry.author)&&<div className={styles.messageAuthor}>{entry.author} <span className={styles.note}>{entry.createdAt?.slice(11,16)}</span></div>}
+								<div>{entry.pinned?'📌 ':''}{entry.content||'（本文表示不可）'}</div>
+							</div>))}
+					</div>
+				)}
 				{message != null && (
 					<p className={message.ok ? styles.ok : styles.error} role="status" data-flx="discord.mode.message">
 						{message.text}
@@ -692,7 +725,7 @@ function DiscordModeScreen() {
 						</p></details>
 					)}
 					{overview != null && (
-						<details className={styles.details} open={persistedDetailsOpen('overview')} onToggle={(e) => persistDetailsOpen('overview', e)}><summary>ロール・絵文字・招待</summary>
+						<details className={styles.details} open={persistedDetailsOpen('overview')} onToggle={(e) => { persistDetailsOpen('overview', e); if (e.currentTarget.open && selGuild) void refreshGuild(selGuild, true); }}><summary>ロール・絵文字・招待</summary>
 							<p className={styles.note} data-flx="discord.mode.overview">
 								ロール: {overview.roles.map((role) => role.name).join('、') || 'なし'} ／ 絵文字:{' '}
 								{overview.emojis.map((emoji) => emoji.name).join('、') || 'なし'} ／ イベント:{' '}
