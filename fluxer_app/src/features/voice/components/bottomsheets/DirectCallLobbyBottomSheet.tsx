@@ -23,10 +23,7 @@ import {
 	VoiceLobbyControls,
 } from '@app/features/voice/components/bottomsheets/VoiceLobbyShared';
 import {CompactVoiceCallView} from '@app/features/voice/components/CompactVoiceCallView';
-import {CameraPreviewModalInRoom} from '@app/features/voice/components/modals/CameraPreviewModal';
 import MediaEngine, {useMediaEngineVersion} from '@app/features/voice/engine/MediaEngineFacade';
-import {VOICE_CAMERA_USER_LIMIT_REACHED_DESCRIPTOR} from '@app/features/voice/engine/media_engine_facade/shared';
-import {useCameraUserCapBlocked} from '@app/features/voice/hooks/useCameraUserCapBlocked';
 import LocalVoiceState from '@app/features/voice/state/LocalVoiceState';
 import VoiceSettings from '@app/features/voice/state/VoiceSettings';
 import {
@@ -38,7 +35,6 @@ import {
 	VOICE_UNDEAFEN_DESCRIPTOR,
 } from '@app/features/voice/utils/VoiceMessageDescriptors';
 import {
-	CAMERA_OFF_DESCRIPTOR,
 	CONNECTING_DESCRIPTOR,
 	CONNECTION_ID_DESCRIPTOR,
 	ENDPOINT_DESCRIPTOR,
@@ -50,7 +46,6 @@ import {
 	PING_DESCRIPTOR,
 	UNMUTE_DESCRIPTOR,
 } from '@app/features/voice/utils/VoiceSharedMessageDescriptors';
-import {VOICE_CHANNEL_CAMERA_USER_LIMIT} from '@fluxer/constants/src/LimitConstants';
 import {msg} from '@lingui/core/macro';
 import {useLingui} from '@lingui/react/macro';
 import {observer} from 'mobx-react-lite';
@@ -107,7 +102,6 @@ export const DirectCallLobbyBottomSheet = observer(function DirectCallLobbyBotto
 	const voiceState = MediaEngine.getCurrentUserVoiceState(channel.guildId ?? null);
 	const localSelfMute = VoiceStateCommands.getCurrentSelfMute();
 	const localSelfDeaf = LocalVoiceState.getSelfDeaf();
-	const localSelfVideo = LocalVoiceState.getSelfVideo();
 	const currentLatency = MediaEngine.currentLatency;
 	const voiceStats = MediaEngine.voiceStats;
 	const voiceServerEndpoint = MediaEngine.voiceServerEndpoint;
@@ -115,11 +109,6 @@ export const DirectCallLobbyBottomSheet = observer(function DirectCallLobbyBotto
 	const isConnected = MediaEngine.connected && MediaEngine.channelId === channel.id;
 	const isMuted = localSelfMute;
 	const isDeafened = voiceState ? voiceState.self_deaf : localSelfDeaf;
-	const isCameraOn = voiceState ? Boolean(voiceState.self_video) : localSelfVideo;
-	const cameraCapBlocked = useCameraUserCapBlocked(isCameraOn);
-	const cameraCapBlockedLabel = i18n._(VOICE_CAMERA_USER_LIMIT_REACHED_DESCRIPTOR, {
-		voiceChannelCameraUserLimit: VOICE_CHANNEL_CAMERA_USER_LIMIT,
-	});
 	const callStatusLabel = useMemo(() => {
 		switch (callHeaderState.controlsVariant) {
 			case 'incoming':
@@ -172,21 +161,7 @@ export const DirectCallLobbyBottomSheet = observer(function DirectCallLobbyBotto
 	const handleIgnoreIncomingCall = useCallback(() => {
 		CallCommands.ignoreCall(channel.id);
 	}, [channel.id]);
-	const handleToggleCamera = useCallback(async () => {
-		try {
-			if (isCameraOn) {
-				await MediaEngine.setCameraEnabled(false);
-			} else {
-				ModalCommands.push(
-					modal(() => (
-						<CameraPreviewModalInRoom data-flx="voice.direct-call-lobby-bottom-sheet.handle-toggle-camera.camera-preview-modal-in-room" />
-					)),
-				);
-			}
-		} catch (err) {
-			logger.error('Failed to toggle camera:', err);
-		}
-	}, [isCameraOn]);
+
 	const handlePrimaryAction = useCallback(() => {
 		switch (callHeaderState.controlsVariant) {
 			case 'incoming':
@@ -313,15 +288,10 @@ export const DirectCallLobbyBottomSheet = observer(function DirectCallLobbyBotto
 					isConnected={isConnected}
 					isMuted={isMuted}
 					isDeafened={isDeafened}
-					isCameraOn={isCameraOn}
 					muteLabel={isMuted ? i18n._(UNMUTE_DESCRIPTOR) : i18n._(MUTE_DESCRIPTOR)}
 					deafenLabel={i18n._(isDeafened ? VOICE_UNDEAFEN_DESCRIPTOR : VOICE_DEAFEN_DESCRIPTOR)}
-					cameraCapBlocked={cameraCapBlocked}
-					cameraCapBlockedLabel={cameraCapBlockedLabel}
-					cameraOffLabel={i18n._(CAMERA_OFF_DESCRIPTOR)}
 					onToggleMute={handleToggleMute}
 					onToggleDeafen={handleToggleDeafen}
-					onToggleCamera={handleToggleCamera}
 					onOpenVoiceSettings={handleOpenVoiceSettings}
 				/>
 				{isConnected && (
