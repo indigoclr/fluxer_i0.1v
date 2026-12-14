@@ -1284,7 +1284,6 @@ export function ChannelStrip(props: ChannelStripProps) {
 							);
 						})}
 					</div>
-								)}
 					</div>
 				)}
 
