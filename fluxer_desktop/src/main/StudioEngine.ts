@@ -25,8 +25,9 @@ const logger = createChildLogger('StudioEngine');
  * - stdin: JSON-lines commands (`configure`, `activity`, `open-editor`,
  *   `ping`, `shutdown`).
  * - stderr: JSON-lines events (`ready`, `levels`, `silence-warning`,
- *   `latency`, `latency-diagnostics`, `plugin-crashed`,
- *   `load-failed`, `error`, `pong`).
+ *   `latency`, `latency-diagnostics`, `load-failed`, `error`, `pong`).
+ *   A native plugin crash kills this process, so no event can name
+ *   it; crash identification happens on unexpected exit (below).
  *   Anything non-JSON on stderr is treated as a plain log line.
  * - stdout: binary PCM frames at 48 kHz — magic `FXP1`, bus u8
  *   (0 = voice mono, 1 = live stereo), channels u8, frames u16 LE,
@@ -157,7 +158,6 @@ export type StudioEngineEvent =
 	| ({readonly type: 'silence-warning'} & StudioEngineSilenceWarning)
 	| ({readonly type: 'latency'} & StudioEngineLatency)
 	| ({readonly type: 'latency-diagnostics'} & StudioEngineLatencyDiagnostics)
-	| {readonly type: 'plugin-crashed'; readonly slotId: string; readonly reason: string}
 	| {readonly type: 'load-failed'; readonly slotId: string; readonly reason: string}
 	| {readonly type: 'plugin-loaded'; readonly slotId: string; readonly name: string; readonly classId: string; readonly path: string; readonly diagnostics: string}
 	| {readonly type: 'error'; readonly message: string; readonly slotId?: string}
@@ -222,9 +222,10 @@ export interface StudioEngineCallbacks {
 	/** Every parsed engine event, for UI/logging. */
 	readonly onEvent?: (event: StudioEngineEvent) => void;
 	/**
-	 * Slots that must be blacklisted (confirmed plugin crash only:
-	 * a plugin-crashed event naming the slot). Return the updated
-	 * profile so a restart configures without the blacklisted slots.
+	 * Record a crash strike for an unambiguously identified culprit
+	 * slot (see identifyCrashCulprit). The callback persists strikes
+	 * and blacklists only on repeated crashes; return the updated
+	 * profile so a restart configures with it.
 	 */
 	readonly onBlacklistSlots?: (
 		slotIds: ReadonlyArray<string>,
@@ -508,8 +509,6 @@ export function parseEngineEvent(line: string): StudioEngineEvent | null {
 				captureRingInputMs: num(raw.captureRingInputMs),
 				engineProcessMsMax: num(raw.engineProcessMsMax),
 			};
-		case 'plugin-crashed':
-			return {type: 'plugin-crashed', slotId: str(raw.slotId), reason: str(raw.reason)};
 		case 'load-failed':
 			return {type: 'load-failed', slotId: str(raw.slotId), reason: str(raw.reason)};
 		case 'plugin-loaded':
@@ -585,9 +584,6 @@ export class StudioEngine {
 	private stderrBuffer = '';
 	private pcmBuffer: Buffer = Buffer.alloc(0);
 	private lastSeqByBus = new Map<number, number>();
-	/** Slots the engine confirmed loaded (via a latency event, not failed). */
-	private confirmedLoadedSlotIds = new Set<string>();
-	private confirmedSlotSignatures = new Map<string, string>();
 	private lastConfigureJson: string | null = null;
 	/**
 	 * Identity of the profile object last sent as configure (+ tier
@@ -753,26 +749,6 @@ export class StudioEngine {
 	/** Profile saved: reconfigure a running engine; never spawn just for a save. */
 	public configure(profile: StudioProfile): void {
 		this.profile = profile;
-		// Slots that are no longer enabled/bypassed-free need re-confirmation
-		// only if they are new; keep confirmations for surviving slot ids.
-		// Bypassed slots stay loaded (only inactive slots unload),
-		// so they need load confirmation / crash suspicion too.
-		const enabledIds = new Set(
-			allInsertSlots(profile).filter((slot) => slot.enabled).map((slot) => slot.id),
-		);
-		this.confirmedLoadedSlotIds = new Set(
-			[...this.confirmedLoadedSlotIds].filter((slotId) => enabledIds.has(slotId)),
-		);
-		// A slot whose identity changed (path/classId/enabled) must be
-		// re-confirmed; a stale confirmation would skip blacklisting
-		// when the newly enabled plugin crashes on load.
-		for (const slot of allInsertSlots(profile)) {
-			const signature = `${slot.path}|${slot.classId ?? ''}|${slot.enabled}|${slot.bypassed}`;
-			if (this.confirmedSlotSignatures.get(slot.id) !== signature) {
-				this.confirmedLoadedSlotIds.delete(slot.id);
-				this.confirmedSlotSignatures.set(slot.id, signature);
-			}
-		}
 		if (this.child != null && this.stoppingChild !== this.child) {
 			this.sendConfigure();
 		} else if (this.child == null && this.wantsEngine() && this.restartTimer == null) {
@@ -847,11 +823,6 @@ export class StudioEngine {
 		this.sendActivity();
 		this.sendOpenEditor(slotId);
 		return {ok: true, error: null};
-	}
-
-	/** Focus an already-open editor popup (opens it if needed). */
-	public focusEditor(slotId: string, profile?: StudioProfile): {ok: boolean; error: string | null} {
-		return this.openEditor(slotId, profile);
 	}
 	/** Close one editor popup; other popups stay open. */
 	public closeEditor(slotId: string): {ok: boolean; error: string | null} {
@@ -1025,7 +996,6 @@ export class StudioEngine {
 		this.stderrBuffer = '';
 		this.pcmBuffer = Buffer.alloc(0);
 		this.lastSeqByBus.clear();
-		this.confirmedLoadedSlotIds.clear();
 		this.lastConfigureJson = null;
 		this.lastConfigureProfile = null;
 		this.lastActivityJson = null;
@@ -1129,6 +1099,25 @@ export class StudioEngine {
 		this.killTimer.unref?.();
 	}
 
+	/**
+	 * The one enabled external slot that unambiguously caused an
+	 * engine crash, or null when elimination cannot name one.
+	 * Built-in inserts cannot crash the process and never count.
+	 */
+	private identifyCrashCulprit(): string | null {
+		if (this.profile == null) return null;
+		const suspects = allInsertSlots(this.profile).filter(
+			(slot) => slot.enabled && !isBuiltinSlot(slot),
+		);
+		if (suspects.length === 0) return null;
+		const editorSuspects = suspects.filter(
+			(slot) => this.openEditorSlotIds.has(slot.id) || this.pendingEditorSlotIds.has(slot.id),
+		);
+		if (editorSuspects.length === 1) return editorSuspects[0]?.id ?? null;
+		if (suspects.length === 1) return suspects[0]?.id ?? null;
+		return null;
+	}
+
 	private handleExit(child: ChildProcessWithoutNullStreams, code: number | null, signal: string | null): void {
 		if (this.child !== child) return;
 		this.child = null;
@@ -1167,15 +1156,31 @@ export class StudioEngine {
 			}
 			return;
 		}
-		// Unexpected exit while wanted. An engine exit cannot name a
-		// culprit slot, so it is NOT a confirmed plugin crash: never
-		// persist a blacklist from unconfirmed slots (that falsely
-		// blacklisted every enabled plugin, incl. Waves, and blocked
-		// their editors). Only a plugin-crashed event naming a slot
-		// blacklists. Restart with backoff; budget stops crash loops.
+		// Unexpected exit while wanted. A native plugin crash kills
+		// the engine process, so identification is by elimination
+		// only, never by suspicion: a culprit is named solely when
+		// exactly one enabled external slot could have done it (the
+		// only such slot, or the only one with an editor open /
+		// opening). With several suspects nothing is recorded —
+		// blacklisting unconfirmed slots falsely blacklisted every
+		// enabled plugin, incl. Waves, and blocked their editors.
+		// Watchdog/startup kills (killReason set) are hangs, not
+		// crashes, and never strike. The callback strikes first and
+		// blacklists only on a repeat, so one false strike retries
+		// the slot once; the restart then configures without a
+		// blacklisted slot (dry bypass) and the call survives.
 		const reason =
 			killReason ??
 			`studio-engine が予期せず終了しました (code=${code ?? 'null'}, signal=${signal ?? 'null'})`;
+		if (killReason == null) {
+			const culprit = this.identifyCrashCulprit();
+			if (culprit != null) {
+				const strikeReason = `プラグインのクラッシュと特定しました（スロット ${culprit}）: ${reason}`;
+				logger.warn('Studio engine crash culprit identified', {slotId: culprit, code, signal});
+				const updated = this.callbacks.onBlacklistSlots?.([culprit], strikeReason);
+				if (updated != null) this.profile = updated;
+			}
+		}
 		this.lastError = reason;
 		logger.warn('Studio engine exited unexpectedly', {code, signal, restartCount: this.restartCount});
 		if (this.restartCount >= MAX_RESTARTS) {
@@ -1247,13 +1252,6 @@ export class StudioEngine {
 					path: event.path,
 					slots: event.slots,
 				};
-				for (const slot of event.slots) {
-					if (slot.failed) continue;
-					const profileSlot = this.profile != null ? allInsertSlots(this.profile).find((c) => c.id === slot.slotId) : undefined;
-					// Bypassed slots are loaded and confirmed too.
-					if (profileSlot == null || !profileSlot.enabled) continue;
-					this.confirmedLoadedSlotIds.add(slot.slotId);
-				}
 				// Log the declared/estimated breakdown whenever it
 				// changes (chain rebuild, plug-in latency change,
 				// compensation setting). Compensation method itself
@@ -1311,21 +1309,6 @@ export class StudioEngine {
 			case 'plugin-loaded':
 				logger.info('Studio engine plugin loaded', {slotId: event.slotId, name: event.name, classId: event.classId, path: event.path, diagnostics: event.diagnostics});
 				break;
-			case 'plugin-crashed': {
-				// Confirmed crash naming the slot: the only blacklist path.
-				const reason = `プラグインがクラッシュしました: ${event.reason}`;
-				this.lastError = reason;
-				logger.warn('Studio engine plugin failure', {slotId: event.slotId, reason: event.reason});
-				const failedSlot = this.profile != null ? allInsertSlots(this.profile).find((slot) => slot.id === event.slotId) : undefined;
-				if (event.slotId.length > 0 && !isBuiltinSlot(failedSlot)) {
-					const updated = this.callbacks.onBlacklistSlots?.([event.slotId], reason);
-					if (updated != null) {
-						this.profile = updated;
-						this.sendConfigure();
-					}
-				}
-				break;
-			}
 			case 'error':
 				this.lastError = event.message;
 				logger.warn('Studio engine error event', {message: event.message});
