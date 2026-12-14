@@ -1218,3 +1218,12 @@ button.slotEmpty:hover { background: #222224; color: var(--strip-muted); border-
 .pluginItem, .menuItem { border-radius: 0.125rem; min-height: 1.5rem; }
 .viewControls { gap: 0.1875rem; }
 .stripSelected { outline: 0.125rem solid #d9d9d9; outline-offset: -0.125rem; }
+
+/* Dual pan: two knobs in the same pan row height as mono. */
+.dualPan { display: flex; align-items: center; justify-content: center; gap: 0.25rem; box-sizing: border-box; height: 2.5rem; padding: 0.25rem 0; }
+.dualPan .panWrap { height: auto; padding: 0; gap: 0.125rem; }
+.dualPan .panReadout { min-width: 1.625rem; font-size: 0.625rem; }
+.stripNarrow .dualPan .panReadout { display: none; }
+/* Per-channel clip lights above the meter bars (L/R separate). */
+.clipRow { position: absolute; top: -0.875rem; left: 50%; transform: translateX(-50%); display: flex; gap: 0.1875rem; }
+.clipRow .clipLight { position: static; transform: none; width: 0.5rem; height: 0.5rem; }
