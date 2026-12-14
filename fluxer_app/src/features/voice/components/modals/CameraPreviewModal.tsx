@@ -400,7 +400,7 @@ const CameraEffectStrengthSlider = ({label, value, onChange, resetLabel, dataFlx
 const CameraPreviewModalContent = observer((props: CameraPreviewModalProps) => {
 	const {i18n} = useLingui();
 	useMediaEngineVersion();
-	const {localParticipant, onEnableCamera, isCameraEnabled, showEnableCameraButton = true} = props;
+	const {localParticipant, onEnableCamera, isCameraEnabled, showEnableCameraButton = false} = props;
 	const cameraAlreadyOn = isCameraEnabled === true;
 	const voiceBackgroundsAvailable = areVoiceBackgroundsAvailable();
 	const channelId = MediaEngine.channelId;
@@ -887,18 +887,6 @@ const CameraPreviewModalContent = observer((props: CameraPreviewModalProps) => {
 		</Modal.Root>
 	);
 });
-export const CameraPreviewModalInRoom: React.FC<Omit<CameraPreviewModalProps, 'localParticipant' | 'isCameraEnabled'>> =
-	observer((props) => {
-		const {localParticipant, isCameraEnabled} = useCameraPreviewParticipantState();
-		return (
-			<CameraPreviewModalContent
-				localParticipant={localParticipant}
-				isCameraEnabled={isCameraEnabled}
-				data-flx="voice.camera-preview-modal.camera-preview-modal-in-room.camera-preview-modal-content"
-				{...props}
-			/>
-		);
-	});
 export const CameraPreviewModalStandalone: React.FC<CameraPreviewModalProps> = observer((props) => {
 	return (
 		<CameraPreviewModalContent
