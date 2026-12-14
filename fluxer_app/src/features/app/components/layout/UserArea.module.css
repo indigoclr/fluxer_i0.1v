@@ -242,6 +242,11 @@
 	color: var(--control-button-hover-text);
 }
 
+.controlButton.pushToTalkActive {
+	background-color: var(--control-button-active-bg);
+	color: var(--control-button-active-text);
+}
+
 .controlButton.active {
 	background-color: color-mix(in srgb, var(--control-button-danger-text) 10%, transparent);
 	color: var(--control-button-danger-text);
