@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import type {CaptureInputKind, ShareInputGroup, ShareInputSelection} from './Types';
+import type {CaptureInputKind, ShareInputGroup} from './Types';
 
 /**
  * Windows-first mixer capture-input handling.
@@ -207,17 +207,5 @@ export function processLoopbackShareInput(process: {
 		group: 'process-loopback',
 		targetProcessId: process.pid,
 		targetProcessName: process.name,
-	};
-}
-
-export function toSelection(input: ShareInput): ShareInputSelection {
-	return {
-		id: input.id,
-		group: input.group,
-		inputKind: input.inputKind,
-		name: input.name,
-		deviceId: input.group === 'process-loopback' ? null : input.id,
-		targetProcessId: input.targetProcessId,
-		targetProcessName: input.targetProcessName,
 	};
 }
