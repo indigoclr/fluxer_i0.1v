@@ -102,7 +102,23 @@ export function AudioShareOutputSelect({
 				const chosen = list.find(
 					(candidate) => audioShareOutputValue(candidate) === event.target.value,
 				);
-				onSelect(chosen == null ? null : toAudioShareOutputSelection(chosen));
+				if (chosen == null) {
+				onSelect(null);
+				return;
+			}
+			const selection = toAudioShareOutputSelection(chosen);
+			// Candidates carry no IF pair; re-selecting the same
+			// designated device keeps its saved pair instead of
+			// silently resetting capture to pair 1-2.
+			if (
+				designated != null &&
+				designated.id === selection.id &&
+				designated.group === selection.group &&
+				designated.channelPairStart != null
+			) {
+				selection.channelPairStart = designated.channelPairStart;
+			}
+			onSelect(selection);
 			}}
 			data-flx={`${dataFlxPrefix}.audio-share-output`}
 		>
