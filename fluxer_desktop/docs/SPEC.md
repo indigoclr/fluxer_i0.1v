@@ -1841,3 +1841,11 @@ Windows実機・実プラグイン・実Discord未検証。
   `DiscordBotAdapter.test.ts`・desktop型検査）、実Discord／
   Windows実機確認は未了。fluxer_app型検査はコード生成物不足の
   既存エラーがあり、DiscordMode起因のエラーは無いことを確認。
+
+## 2026-12-15 Discord/ミキサー/設定修正・形骸削除（実装済み・実機未確認）
+- Discord: チャンネルアイコン1.25rem・Fluxerサイドバー/メンバー幅。`DiscordMarkdown`（SafeMarkdown＋markup＋絵文字画像）、Embed/添付/リアクション（message-react能力）/スレッド（kind=thread、親配下）/ロールグループ（hoist/color）/右ペイン選択チャンネル・接続中一覧。通知バッジはguild/category/channel/DM集計。操作カードはDiscord設定「操作」カテゴリへ移設、中央はチャットのみ。ポップオーバーは`createPortal(document.body)`、内蔵z1150+。ボイス送信プライム60ms・滞留160ms上限→80ms、受信話者FIFO 20msペーシング・bus252ジッタ60ms。
+- マスター: `sync_master_param_edits`でLiveコピー編集を全宛先へ複製、構造変更即時再構築＋読み込み中プレースホルダ。ナロー用コンパクトレイテンシー行。既定プロファイルのバス入出力ルートなし。ゲートRange下限-90dBセンチネル=-∞（正確無音）。内蔵ゲイン`gain`（-∞〜+48dB）5種目。
+- 設定: スタジオ上部バナー削除。`PAN_DEPTH_DB=-3`固定（TS/Rust、設定項目削除、固定19件）。音声チェック直前に`MixerStripBank`埋め込み（同一プロファイル）。範囲共有音声は`audioShareOutput`選択＋直接共有、`includeAudio:false`で二重防止。
+- PTT: `modifierSide`左右区別、Windows既定右Ctrl、記録済み選択が既定を抑制、クリア/復元可。Discord側トグルは同一`transmitMode`共有。SEは`PushToTalkSound`生成トーン、ローカル出力のみ、単一ボイス＋40msデバウンス、設定`pushToTalkSoundEnabled/Volume`（既定ON/35%）。
+- 形骸削除: トレイ（DesktopTray等・設定6項目）削除しアカウント/ドックメニューのみ`DesktopAccountMenu`へ、死にモジュール/IPC/項目/CSS/export、エンジン未読設定・死にプロトコル項目削除（警告0）。クラッシュ特定は`identifyCrashCulprit`（容疑者一意時のみストライク、2回でブラックリスト・ドライバイパス）。
+- 状態: 実装済み（desktop vitest/tsc、Rust 84件、app関連テスト）、Windows実機・実Discord・実プラグイン確認未了。
