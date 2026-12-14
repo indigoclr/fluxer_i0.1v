@@ -807,6 +807,52 @@ export function lookupVst3ScanCache(
 	return entry;
 }
 
+/**
+ * How a catalog request may treat one module (operation-delay fix):
+ * the scan cache is authoritative. A plain catalog request (picker
+ * opening, settings listing) never spawns a scan process — cached
+ * entries are served as-is and anything else becomes a visible
+ * unscanned placeholder. Only an explicit user rescan runs scan
+ * processes: 'explicit' rescans misses/errors/changed modules
+ * (mixer ↻ / retry click), 'force' rescans everything and discards
+ * the cache first (settings 強制再スキャン).
+ */
+export type Vst3ScanMode = 'catalog' | 'explicit' | 'force';
+
+export type Vst3CatalogDecision =
+	| {readonly action: 'cache'; readonly entry: Vst3ScanCacheEntry}
+	| {readonly action: 'scan'}
+	| {readonly action: 'placeholder'; readonly reason: string};
+
+export function vst3CatalogDecision(
+	cache: Vst3ScanCache,
+	modulePath: string,
+	fingerprint: Vst3ModuleFingerprint | null,
+	mode: Vst3ScanMode,
+): Vst3CatalogDecision {
+	if (mode === 'force') return {action: 'scan'};
+	const entry = lookupVst3ScanCache(cache, modulePath, fingerprint);
+	// A cached entry is only servable when it is a complete success:
+	// every contained plug-in enumerated with a classId. Shell-only
+	// or partial entries from older builds are never served.
+	const servable =
+		entry != null &&
+		entry.plugins.length > 0 &&
+		!(isWaveShellModule(modulePath) && entry.plugins.length <= 1) &&
+		entry.plugins.every((plugin) => plugin.scanError == null && plugin.classId != null);
+	if (servable) return {action: 'cache', entry};
+	if (mode === 'explicit') return {action: 'scan'};
+	// Catalog mode: no scan process. Say exactly why this module is
+	// not listed yet, so the placeholder is actionable (↻ / retry).
+	const stale = entry == null && cache.entries[vst3ScanCacheKey(modulePath)] != null;
+	return {
+		action: 'placeholder',
+		reason: stale
+			? 'プラグインが更新されています。再スキャンしてください。'
+			: '未スキャンです。再スキャンしてください。',
+	};
+}
+
 export function storeVst3ScanCache(
 	cache: Vst3ScanCache,
 	modulePath: string,
