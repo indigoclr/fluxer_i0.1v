@@ -985,12 +985,14 @@ describe('quality tiers (low-spec operation)', () => {
 			sceneHeight: 1080,
 			sceneFps: 30,
 			videoBitrateKbps: 6000,
-			meterFps: 20,
+			meterFps: 30,
 			effectiveTier: 'balanced',
 			softwareCapped: false,
 		});
 		const small = {sceneWidth: 1280, sceneHeight: 720, sceneFps: 24, videoBitrateKbps: 2000, meterFps: 12};
-		expect(applyTierToSettings(small, 'high', {hwEncoder: true})).toMatchObject(small);
+		// Scene values below the cap are kept; meter fps is tier-owned
+		// (stored 12 from an older table must not pin the meters).
+		expect(applyTierToSettings(small, 'high', {hwEncoder: true})).toMatchObject({...small, meterFps: 60});
 	});
 
 	it('software-only encoding preemptively caps one tier lower', () => {
@@ -998,7 +1000,9 @@ describe('quality tiers (low-spec operation)', () => {
 		const capped = applyTierToSettings(user, 'balanced', {hwEncoder: false});
 		expect(capped.effectiveTier).toBe('low');
 		expect(capped.softwareCapped).toBe(true);
-		expect(capped).toMatchObject({sceneWidth: 1280, sceneHeight: 720, videoBitrateKbps: 2500, meterFps: 15});
+		// Encode caps step down; meter fps stays at the balanced tier
+		// rate (transform-only drawing is not encode load).
+		expect(capped).toMatchObject({sceneWidth: 1280, sceneHeight: 720, videoBitrateKbps: 2500, meterFps: 30});
 		// No step below minimum: minimum caps apply as-is.
 		const floor = applyTierToSettings(user, 'minimum', {hwEncoder: false});
 		expect(floor.effectiveTier).toBe('minimum');
