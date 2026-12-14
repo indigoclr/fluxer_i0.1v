@@ -9,8 +9,9 @@ import {
 	MEDIA_NEEDS_HTTPS_DESCRIPTOR,
 } from '@app/features/i18n/utils/CommonMessageDescriptors';
 import {getCachedNumberFormat} from '@app/features/i18n/utils/IntlCache';
-import {KeybindRecorder} from '@app/features/input/components/KeybindRecorder';
-import Keybind, {getDefaultKeybind} from '@app/features/input/state/InputKeybind';
+import {formatKeyCombo} from '@app/features/input/utils/KeybindUtils';
+import {ComponentBus} from '@app/features/platform/utils/ComponentBus';
+import Keybind from '@app/features/input/state/InputKeybind';
 import {openMacPermissionsModal} from '@app/features/permissions/system/commands/MacPermissionsModalCommands';
 import {macPermissionNameDescriptor} from '@app/features/permissions/system/components/useMacPermissionControl';
 import MacPermissions from '@app/features/permissions/system/state/MacPermissions';
@@ -215,7 +216,6 @@ export const VoiceTab: React.FC<VoiceTabProps> = observer(
 		return PUSH_TO_TALK_RELEASE_DELAY_OPTIONS.map((value) => ({value, label: formatter.format(value)}));
 	}, [i18n.locale]);
 	const isPttLimited = !isNativeDesktop || (isNativeMac && !inputMonitoringGranted);
-	const defaultPttCombo = getDefaultKeybind('voice_push_to_talk', i18n);
 	const effectiveInputDeviceId = resolveEffectiveDeviceId(inputDeviceId, inputDevices) ?? 'default';
 	const canSelectOutputDevice = supportsVoiceOutputDeviceSelection();
 	const effectiveOutputDeviceId = canSelectOutputDevice
@@ -308,28 +308,12 @@ export const VoiceTab: React.FC<VoiceTabProps> = observer(
 						</Trans>
 					</p>
 					<div className={styles.pttSettingRow} data-flx="user.voice-tab.render-ptt-controls.ptt-setting-row">
-						<KeybindRecorder
-							label={<Trans>Keybind</Trans>}
-							labelPlacement="inline"
-							action="voice_push_to_talk"
-							value={pttCombo}
-							defaultValue={defaultPttCombo}
-							onChange={(combo) => {
-								Keybind.setPrimaryCustomKeybindCombo('voice_push_to_talk', {
-									...combo,
-									global: pttCombo.global ?? true,
-								});
-							}}
-							onReset={() => {
-								if (defaultPttCombo) {
-									Keybind.setPrimaryCustomKeybindCombo('voice_push_to_talk', {
-										...defaultPttCombo,
-										global: pttCombo.global ?? true,
-									});
-								}
-							}}
-							data-flx="user.voice-tab.render-ptt-controls.keybind-recorder.set-primary-custom-keybind-combo"
-						/>
+						<span data-flx="user.voice-tab.ptt-keybind-display">
+							<Trans>Keybind</Trans>: {pttCombo.key ? formatKeyCombo(i18n, pttCombo) : <Trans>Unassigned</Trans>}
+						</span>
+						<Button variant="secondary" small onClick={() => ComponentBus.dispatch('USER_SETTINGS_TAB_SELECT', {tab: 'keybinds'})} data-flx="user.voice-tab.ptt-open-keybinds">
+							<Trans>Edit in Keybinds</Trans>
+						</Button>
 						<SystemShortcutRowHint
 							action="voice_push_to_talk"
 							variant="voice-tab"
@@ -442,7 +426,8 @@ export const VoiceTab: React.FC<VoiceTabProps> = observer(
 					/>
 				</div>
 			)}
-			{renderStereoMicrophoneSwitch('user.voice-tab.render-custom-profile.switch.set-stereo-microphone')}
+			{!isNativeDesktop &&
+				renderStereoMicrophoneSwitch('user.voice-tab.render-custom-profile.switch.set-stereo-microphone')}
 		</div>
 	);
 	const mediaBlocked = isInsecureBrowserContext();
