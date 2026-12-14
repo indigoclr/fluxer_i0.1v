@@ -7,7 +7,7 @@
 //! do IO or log.
 
 pub const SAMPLE_RATE: u32 = 48_000;
-pub const BLOCK_FRAMES: usize = 480; // 10 ms at 48 kHz
+pub const BLOCK_FRAMES: usize = 240; // 5 ms at 48 kHz (2026-12-15 latency pass; was 480/10 ms)
 
 // ---------------------------------------------------------------------------
 // Built-in insert plugins: EQ (3 sections, each selectable
@@ -1286,13 +1286,11 @@ pub struct Strip {
     pub solo: bool,
     /// Solo Safe: stays audible while other strips are soloed.
     pub solo_safe: bool,
-    /// Built-in preamp: linear input gain in percent (0-200, unity 100).
-    /// Applied at the input, before inserts; always present and
-    /// independent of the VST3 chain.
+    /// Built-in input preamp: linear gain in percent (0-398,
+    /// +12.0 dB max, unity 100). Applied at the input, before
+    /// inserts; always present, independent of the VST3 chain.
+    /// There is no output preamp.
     pub preamp_percent: f32,
-    /// Built-in output preamp percent 0-200: final main-output
-    /// trim after the fader; send levels are unchanged.
-    pub output_preamp_percent: f32,
 }
 
 impl Default for Strip {
@@ -1309,7 +1307,6 @@ impl Default for Strip {
             solo: false,
             solo_safe: false,
             preamp_percent: 100.0,
-            output_preamp_percent: 100.0,
         }
     }
 }
@@ -1324,12 +1321,11 @@ impl Strip {
     }
 }
 
-/// Apply the built-in preamp gain (percent/100) in place.
+/// Apply the built-in input preamp gain (percent/100) in place.
 /// Signal order: input -> input preamp -> insert chain ->
-/// mute/fader -> output preamp -> master. Send taps are defined
-/// in the project docs, not modelled here.
+/// mute/fader -> output -> master. No output preamp exists.
 pub fn apply_preamp(block: &mut [f32], preamp_percent: f32) {
-    let percent = if preamp_percent.is_finite() { preamp_percent.clamp(0.0, 200.0) } else { 100.0 };
+    let percent = if preamp_percent.is_finite() { preamp_percent.clamp(0.0, 398.0) } else { 100.0 };
     if (percent - 100.0).abs() < f32::EPSILON {
         return;
     }
@@ -1654,7 +1650,7 @@ mod tests {
 
     #[test]
     fn preamp_percent_is_linear_input_gain() {
-        // 100% unity, 50% = -6.0 dB, 200% = +6.0 dB, 0% silence.
+        // 100% unity, 50% = -6.0 dB, 200% = +6.0 dB, 398% = +12.0 dB, 0% silence.
         let mut unity = vec![0.25f32, -0.25];
         apply_preamp(&mut unity, 100.0);
         assert_eq!(unity, vec![0.25, -0.25]);
@@ -1667,10 +1663,13 @@ mod tests {
         let mut silent = vec![0.5f32, -0.5];
         apply_preamp(&mut silent, 0.0);
         assert_eq!(silent, vec![0.0, 0.0]);
-        // Out-of-range values clamp instead of exploding.
+        // 398% = +12.0 dB max; out-of-range clamps to it.
+        let mut max = vec![0.25f32];
+        apply_preamp(&mut max, 398.0);
+        assert_eq!(max, vec![0.995]);
         let mut clamped = vec![0.25f32];
         apply_preamp(&mut clamped, 10_000.0);
-        assert_eq!(clamped, vec![0.5]);
+        assert_eq!(clamped, vec![0.995]);
     }
 
     #[test]
