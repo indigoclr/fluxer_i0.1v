@@ -49,6 +49,14 @@ pub struct Settings {
     pub quality_tier: String,
     pub heavy_effects_off: bool,
     pub pan_depth_db: f32,
+    /// Mono voice input channel: 0 = left (ch1), 1 = right (ch2),
+    /// 2 = stereo as-is. Mono selections are duplicated to L/R
+    /// before preamp/inserts/pan so voice is never left-only.
+    pub voice_input_channel: u8,
+    /// Audio-share slot destination ('fluxer'|'discord'|'both');
+    /// a discord-only share mix is excluded from the mic-test
+    /// master tap (sharing itself is exempt from master routing).
+    pub audio_share_discord_only: bool,
 }
 
 impl Default for Settings {
@@ -68,6 +76,8 @@ impl Default for Settings {
             quality_tier: "auto".into(),
             heavy_effects_off: false,
             pan_depth_db: 0.0,
+            voice_input_channel: 0,
+            audio_share_discord_only: false,
         }
     }
 }
@@ -459,6 +469,13 @@ impl EngineConfig {
                 .unwrap_or_else(|| "auto".into()),
             heavy_effects_off: bool_of(get("heavyEffectsOff"), false),
             pan_depth_db: f32_of(get("panDepthDb"), 0.0).clamp(-6.0, 0.0),
+            voice_input_channel: match str_of(get("voiceInputChannel")).as_deref() {
+                Some("right") => 1,
+                Some("stereo") => 2,
+                _ => 0,
+            },
+            audio_share_discord_only: bool_of(get("audioShareEnabled"), false)
+                && str_of(get("audioShareDestination")).as_deref() == Some("discord"),
         };
         config.master_gain_db = f32_of(get("masterGainDb"), 0.0).clamp(-60.0, 12.0);
         config.master_muted = bool_of(get("masterMuted"), false);
