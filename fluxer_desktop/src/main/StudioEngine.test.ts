@@ -49,6 +49,28 @@ describe('parseEngineEvent editor diagnostics', () => {
 		});
 	});
 
+	it('parses the whole-path latency budget, not just plugin latency', () => {
+		const event = parseEngineEvent(
+			JSON.stringify({
+				type: 'latency',
+				totalSamples: 0,
+				totalMs: 0,
+				path: {
+					captureRingMs: 15,
+					engineBlockMs: 10,
+					pluginMs: 0,
+					compensationMs: 0,
+					bridgeMs: 0,
+					workletMs: 30,
+					estimatedVoiceMs: 55,
+					estimatedLiveMs: 55,
+				},
+				slots: [],
+			}),
+		);
+		expect(event).toMatchObject({type: 'latency', path: {estimatedLiveMs: 55, bridgeMs: 0}});
+	});
+
 	it('keeps slotId on plain error events when present', () => {
 		expect(parseEngineEvent(JSON.stringify({type: 'error', slotId: 's', message: 'm'}))).toEqual({
 			type: 'error',
