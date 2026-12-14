@@ -22,6 +22,7 @@ pub type EventSink = Arc<dyn Fn(serde_json::Value) + Send + Sync>;
 /// (2026-12-15 latency pass). Observed pre-push, so mean standing
 /// fill is ~7.5-10 ms with a 5-10 ms WASAPI packet and the 5 ms
 /// engine block (was: 480 trough / ~15 ms mean).
+#[cfg_attr(not(windows), allow(dead_code))] // drift target, Windows capture only
 pub const CAPTURE_RING_TARGET_FRAMES: usize = 240;
 /// Hard standing-fill cap after each push: 480 frames = 10 ms
 /// (producer widens it to 2x packet for large-period devices, so a
@@ -99,10 +100,10 @@ pub enum CaptureKind {
     /// Loopback of a render (output) endpoint taken as input.
     /// `device_id=None` is the default output device.
     RenderLoopback { device_id: Option<String> },
-    /// WASAPI process loopback. `exclude_tree=true` captures everything
-    /// except the target tree (used to exclude Fluxer's own playback);
-    /// `false` captures only the target tree incl. children (app audio).
-    ProcessLoopback { target_process_id: u32, exclude_tree: bool },
+    /// WASAPI process loopback: only the target tree incl.
+    /// children (app audio). Fluxer's own tree is rejected as a
+    /// target in config validation, never captured.
+    ProcessLoopback { target_process_id: u32 },
 }
 
 pub struct CaptureHandle {
