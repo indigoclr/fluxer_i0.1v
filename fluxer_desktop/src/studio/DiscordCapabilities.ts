@@ -121,6 +121,8 @@ export const DISCORD_CAPABILITY_MATRIX: ReadonlyArray<DiscordCapability> = [
 		remedyJa: 'Discord側でBotのロールに権限を足す。'},
 	{id: 'message-pin', labelJa: 'ピン留め／解除', klass: 'bot', permission: 'PinMessages', permissions: ['ViewChannel', 'PinMessages'],
 		noteJa: '2026-02-23以降、ピン留めは専用のピン留め権限（PIN_MESSAGES）が必要で、メッセージ管理権限だけでは不可。', remedyJa: 'Discord側でBotのロールに不足権限を足す。'},
+	{id: 'message-react', labelJa: 'リアクション追加／解除', klass: 'bot', permission: 'AddReactions', permissions: ['ViewChannel', 'AddReactions', 'ReadMessageHistory'],
+		noteJa: 'Botとしてリアクションする。既存リアクションの表示は履歴権限のみ。', remedyJa: 'Discord側でBotのロールに「リアクションの追加」を足す。'},
 	{id: 'thread-create', labelJa: 'スレッド作成', klass: 'bot', permission: 'CreatePublicThreads', permissions: ['ViewChannel', 'SendMessages', 'CreatePublicThreads'],
 		noteJa: 'メッセージから、またはチャンネルに作成。', remedyJa: '同上。'},
 	{id: 'kick', labelJa: 'キック', klass: 'bot', permission: 'KickMembers',
