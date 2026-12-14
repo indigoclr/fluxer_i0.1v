@@ -31,9 +31,10 @@ export {isStudioBridgeTrack} from '@app/features/voice/studio/StudioBridgeTracks
  * has unpublished the standard mic (see StudioBridgeLifecycle);
  * until then the standard mic is the one audible send, and if PCM
  * never arrives the standard mic stays as the explicit fallback.
- * Mute/PTT therefore apply to whichever send is audible, and the
- * engine additionally gates voice-mic out of send destinations
- * while effectively muted (Voice/Live/Discord included).
+ * Mute applies to whichever send is audible; the engine gates
+ * voice-mic before the master while muted (PTT excluded) and
+ * gates the whole Master OUT after the master while PTT is
+ * closed (Voice/Live/Discord included).
  * Frames
  * arriving faster than playback are trimmed oldest-first in the
  * worklet ring to a 20 ms standing target (bounded latency, never
@@ -79,6 +80,9 @@ export interface StudioAudioShareSettings {
 	readonly enabled: boolean;
 	readonly destination: 'fluxer' | 'discord' | 'both';
 	readonly trackName: string;
+	/** Designated output name; absent/empty = not designated,
+	 * so no silent audio-share track is published. */
+	readonly outputName?: string | null;
 }
 
 export interface StudioBridgeSettings extends StudioMixPublishSettings {
@@ -87,7 +91,8 @@ export interface StudioBridgeSettings extends StudioMixPublishSettings {
 	readonly publishSeparateTracks?: boolean;
 	readonly maxTracks?: number;
 	readonly trackFallback?: 'mix' | 'none';
-	/** Audio-only share slot: direct output, bypassing routing/master. */
+	/** Audio share: designated output as screen share without
+	 * video, direct, bypassing routing/master/PTT. */
 	readonly audioShare?: StudioAudioShareSettings;
 	/** Extra bus 3+ assignments only. Bus 0/1 are the fixed
 	 * Voice/Live Master OUT tracks and bus 2 is direct share
@@ -107,10 +112,11 @@ export interface StudioTrackPublishPlan {
 	readonly extraAssignments: ReadonlyArray<StudioTrackAssignment>;
 	readonly overflowAssignments: ReadonlyArray<StudioTrackAssignment>;
 	readonly trackFallback: 'mix';
-	/** Audio share enabled: direct ScreenShareAudio track (bus 2),
-	 * bypassing mixer routing/master (no destination choice). */
+	/** Audio share with a designated output: screen-share
+	 * audio-only track (bus 2, ScreenShareAudio source, no
+	 * video track), bypassing routing/master/PTT. */
 	readonly publishShareDirect: boolean;
-	readonly shareDirectName: 'オーディオ共有';
+	readonly shareDirectName: string;
 	/** Back-compat alias for publishShareDirect. */
 	readonly audioShareToFluxer: boolean;
 	readonly voiceSend: 'separate';
@@ -118,14 +124,16 @@ export interface StudioTrackPublishPlan {
 
 /**
  * Pure publish plan: Voice and Live (Master OUT, other audio)
- * always publish as separate tracks; audio share publishes its
- * own direct track bypassing routing/master. Source
+ * always publish as separate tracks; audio share publishes the
+ * designated output as its own screen-share audio-only track
+ * bypassing routing/master/PTT. Source
  * trackEnabled, legacy separate/cap/fallback settings and the
  * removed audio-share destination never suppress a track.
  */
 export function planStudioTrackPublish(settings: StudioBridgeSettings): StudioTrackPublishPlan {
 	const cap = DEFAULT_STUDIO_MAX_TRACKS;
-	const publishShareDirect = settings.audioShare?.enabled === true;
+	const outputName = settings.audioShare?.outputName?.trim() ?? '';
+	const publishShareDirect = settings.audioShare?.enabled === true && outputName !== '';
 	const assignments = (settings.trackAssignments ?? []).filter((a) => a.enabled);
 	const extras = assignments.filter((a) => a.bus >= 3);
 	const extraSlots = Math.max(0, cap - 2 - (publishShareDirect ? 1 : 0));
@@ -139,7 +147,7 @@ export function planStudioTrackPublish(settings: StudioBridgeSettings): StudioTr
 		overflowAssignments: extras.slice(extraSlots),
 		trackFallback: 'mix',
 		publishShareDirect,
-		shareDirectName: 'オーディオ共有',
+		shareDirectName: outputName === '' ? 'オーディオ共有' : `音声共有: ${outputName}`,
 		audioShareToFluxer: publishShareDirect,
 		voiceSend: 'separate',
 	};
@@ -160,7 +168,8 @@ export interface StudioBridgeHandle {
 	 * Apply the effective call mute to the studio voice track.
 	 * The track starts muted; the lifecycle unmutes it only after
 	 * PCM confirmation and standard-mic removal. The engine
-	 * mute gate additionally keeps voice-mic out of Master OUT.
+	 * mute gate keeps voice-mic out before the master; PTT gates
+	 * the whole Master OUT after the master.
 	 */
 	setVoiceSendMuted(muted: boolean): void;
 }
