@@ -43,6 +43,7 @@ import {
 import {GateProcessor} from '@electron/studio/VoiceFx';
 import {
 	expandScannedPluginClasses,
+	pluginAuthorizationInfo,
 	isWaveShellModule,
 	resolvePluginSlots,
 	scanVst3Folders,
@@ -799,6 +800,11 @@ describe('vst3 host', () => {
 		);
 		expect(expanded.map((plugin) => plugin.name)).toEqual(['CLA-2A Mono', 'CLA-2A Stereo']);
 		expect(expanded.every((plugin) => plugin.isWaveShell && plugin.path === shellPath)).toBe(true);
+		// Authorization: VST3 has no license API, so Waves is honestly
+		// 'unknown' with Waves Central guidance, never claimed authorized.
+		expect(expanded[0]?.authorization?.status).toBe('unknown');
+		expect(expanded[0]?.authorization?.guidance).toContain('Waves Central');
+		expect(pluginAuthorizationInfo({name: 'X', scanError: 'license expired'}).status).toBe('unauthorized');
 		// Blacklisting one Waves plugin must not blacklist the whole shell.
 		const slot = (classId: string) => ({
 			id: classId,
