@@ -105,6 +105,40 @@ function finiteClamped(value: unknown, fallback: number, min: number, max: numbe
 		: fallback;
 }
 
+const SHARE_INPUT_GROUPS = ['capture', 'render-loopback', 'process-loopback'] as const;
+const DAW_INPUT_KINDS = [
+	'asio-loopback',
+	'wasapi-process-loopback',
+	'wasapi-loopback',
+	'screen-capture-kit',
+	'pipewire-monitor',
+	'jack',
+	'virtual-device',
+	'hardware-loopback',
+	'daw-send-plugin',
+] as const;
+
+/** Sanitize a designated-output / share-input selection. */
+function sanitizeShareInputSelection(raw: unknown): Record<string, unknown> | null {
+	if (!isRecord(raw)) return null;
+	if (typeof raw.id !== 'string' || raw.id === '') return null;
+	if (!SHARE_INPUT_GROUPS.includes(raw.group as (typeof SHARE_INPUT_GROUPS)[number])) return null;
+	if (!DAW_INPUT_KINDS.includes(raw.inputKind as (typeof DAW_INPUT_KINDS)[number])) return null;
+	return {
+		id: raw.id,
+		group: raw.group,
+		inputKind: raw.inputKind,
+		name: typeof raw.name === 'string' && raw.name !== '' ? raw.name : raw.id,
+		deviceId: typeof raw.deviceId === 'string' && raw.deviceId !== '' ? raw.deviceId : null,
+		targetProcessId:
+			typeof raw.targetProcessId === 'number' && Number.isInteger(raw.targetProcessId) && raw.targetProcessId > 0
+				? raw.targetProcessId
+				: null,
+		targetProcessName:
+			typeof raw.targetProcessName === 'string' && raw.targetProcessName !== '' ? raw.targetProcessName : null,
+	};
+}
+
 function dedupeById<T extends Record<string, unknown>>(items: ReadonlyArray<T>): Array<T> {
 	const seen = new Set<string>();
 	const out: Array<T> = [];
@@ -675,6 +709,51 @@ export function migrateStudioProfile(raw: unknown): StudioProfile {
 		cleanSettings.legacyAudioShareDestination = cleanSettings.audioShareDestination;
 	}
 	cleanSettings.audioShareDestination = 'both';
+	// Audio share designated output (2026-12-15): audio share is
+	// the designated output shared as screen share without video,
+	// captured directly outside routing/master/PTT. Profiles from
+	// before the designation inherit the first selected DAW/app
+	// output as the designated output, so an enabled audio share
+	// keeps sounding the same output; the mixer header selector
+	// can then re-designate it independently of mixer inputs.
+	{
+		const designated = sanitizeShareInputSelection(cleanSettings.audioShareOutput);
+		if (designated != null) {
+			cleanSettings.audioShareOutput = designated;
+		} else if ('audioShareOutput' in rawSettings) {
+			// Explicitly cleared/invalid designation stays cleared.
+			cleanSettings.audioShareOutput = null;
+		} else {
+			const daw = gateMigrated.dawShare;
+			const firstInput = Array.isArray(daw.inputs)
+				? daw.inputs.map(sanitizeShareInputSelection).find((entry) => entry != null)
+				: null;
+			cleanSettings.audioShareOutput =
+				firstInput ??
+				(daw.targetProcessId != null
+					? {
+							id: `process:${daw.targetProcessId}:${daw.targetProcessName ?? ''}`,
+							group: 'process-loopback',
+							inputKind: daw.inputKind,
+							name: daw.targetProcessName ?? `PID ${daw.targetProcessId}`,
+							deviceId: null,
+							targetProcessId: daw.targetProcessId,
+							targetProcessName: daw.targetProcessName ?? null,
+						}
+					: daw.deviceId != null && daw.deviceId !== ''
+						? {
+								id: daw.deviceId,
+								group: daw.inputKind === 'wasapi-loopback' ? 'render-loopback' : 'capture',
+								inputKind: daw.inputKind,
+								name: daw.deviceId,
+								deviceId: daw.deviceId,
+								targetProcessId: null,
+								targetProcessName: null,
+							}
+						: null);
+		}
+		cleanSettings.audioShareEnabled = cleanSettings.audioShareEnabled === true;
+	}
 	cleanSettings.masterInMigrated = true;
 	return {
 		...gateMigrated,
