@@ -128,3 +128,41 @@ export const AUDIO_SHARE_OUTPUT_GROUPS: ReadonlyArray<readonly [AudioShareOutput
 	['process-loopback', 'アプリ出力'],
 	['capture', 'IFループバック入力'],
 ];
+
+export interface RegionShareAudioPlan {
+	/** Direct-share state to write when the region share starts. */
+	audioShareEnabled: boolean;
+	/** Chosen app/output source, or null when none is designated. */
+	designated: AudioShareOutputSelection | null;
+	/**
+	 * The cropped display capture itself never carries audio:
+	 * region audio rides only the direct designated-output path
+	 * (bus 2), so the same app/output can never arrive twice
+	 * (display/system audio + direct share, or direct + master).
+	 */
+	includeDisplayAudio: false;
+}
+
+/**
+ * Region-share audio plan. The source is the same designated
+ * output the audio-only share and the mixer header edit (one
+ * state, no region-only copy): choosing an app output in the
+ * region section arms it, and starting the region share enables
+ * the direct share path for exactly that source. `armed` is the
+ * region section's toggle; null/undefined follows the current
+ * direct-share state, so an already-running audio share keeps
+ * sounding with the region video and an idle one stays off
+ * until the user selects/arms a source.
+ */
+export function planRegionShareAudio(
+	settings: AudioShareSettingsState | null | undefined,
+	armed: boolean | null | undefined,
+): RegionShareAudioPlan {
+	const designated = parseAudioShareOutput(settings?.audioShareOutput);
+	const want = armed ?? audioShareIsActive(settings);
+	return {
+		audioShareEnabled: want && designated != null,
+		designated,
+		includeDisplayAudio: false,
+	};
+}
