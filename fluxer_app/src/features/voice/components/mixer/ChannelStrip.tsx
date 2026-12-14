@@ -2215,6 +2215,22 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 	const [pluginError, setPluginError] = useState<string | null>(null);
 	const [pluginScanned, setPluginScanned] = useState(false);
 	const [editorNote, setEditorNote] = useState<string | null>(null);
+	// Editor open success/failure arrives asynchronously from the
+	// engine with its stage; surface failures in the ! badge instead
+	// of failing silently.
+	useEffect(() => {
+		const api = (window as unknown as {fluxerStudio?: {onEditorEvent?: (cb: (event: unknown) => void) => () => void}}).fluxerStudio;
+		if (api?.onEditorEvent == null) return;
+		return api.onEditorEvent((raw) => {
+			if (raw == null || typeof raw !== 'object') return;
+			const event = raw as {type?: string; stage?: string; message?: string};
+			if (event.type === 'editor-failed') {
+				setEditorNote(`エディタを開けませんでした（${event.stage ?? 'unknown'}）: ${event.message ?? ''}`);
+			} else if (event.type === 'editor-opened') {
+				setEditorNote(null);
+			}
+		});
+	}, []);
 	const [dragTrack, setDragTrack] = useState<{group: 'strip'|'bus'; id: string} | null>(null);
 	const clutchRef = useRef(false);
 	const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
@@ -2522,7 +2538,7 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 
 	return (
 		<div className={clsx(styles.bank, props.fillHeight && styles.bankFill)} data-flx="voice.mixer.bank">
-			{editorNote != null && <button type="button" className={styles.warningBadge} aria-label="警告" title={editorNote} onClick={() => setEditorNote(null)} data-flx="voice.mixer.editor-note">!</button>}
+			{editorNote != null && <button type="button" className={styles.warningBadge} aria-label={`警告: ${editorNote}`} title={editorNote} onClick={() => setEditorNote(null)} data-flx="voice.mixer.editor-note">!</button>}
 			{profile.strips.map((strip, stripIndex) => {
 				const source = profile.sources.find((candidate) => candidate.id === strip.sourceId);
 				const name = source?.name ?? strip.sourceId;
