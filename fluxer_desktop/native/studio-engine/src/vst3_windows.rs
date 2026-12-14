@@ -23,7 +23,7 @@ use std::ffi::{c_char, c_void, OsStr};
 use std::os::windows::ffi::OsStrExt;
 use windows::core::GUID;
 use windows::Win32::Foundation::{FreeLibrary, HINSTANCE, HMODULE, HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_WITH_ALTERED_SEARCH_PATH};
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryExW, LOAD_WITH_ALTERED_SEARCH_PATH};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 type Tresult = i32;
@@ -31,13 +31,7 @@ const K_RESULT_OK: Tresult = 0;
 type Tuid = [u8; 16];
 
 fn guid_bytes(data1: u32, data2: u16, data3: u16, data4: [u8; 8]) -> Tuid {
-    // VST3 TUID layout: first three fields big-endian (FUID::toTUID).
-    let mut out = [0u8; 16];
-    out[0..4].copy_from_slice(&data1.to_be_bytes());
-    out[4..6].copy_from_slice(&data2.to_be_bytes());
-    out[6..8].copy_from_slice(&data3.to_be_bytes());
-    out[8..16].copy_from_slice(&data4);
-    out
+    crate::vst3::guid_bytes(data1, data2, data3, data4)
 }
 
 fn iid_funknown() -> Tuid {
@@ -167,6 +161,16 @@ struct IComponentVTable {
     set_active: unsafe extern "system" fn(*mut c_void, u8) -> Tresult,
     set_state: unsafe extern "system" fn(*mut c_void, *mut c_void) -> Tresult,
     get_state: unsafe extern "system" fn(*mut c_void, *mut c_void) -> Tresult,
+}
+
+#[repr(C)]
+struct BusInfo {
+    media_type: i32,
+    direction: i32,
+    channel_count: i32,
+    name: [u16; 128],
+    bus_type: i32,
+    flags: u32, // kDefaultActive = 1
 }
 
 #[repr(C)]
@@ -549,13 +553,13 @@ unsafe extern "system" fn host_release(this: *mut c_void) -> u32 {
 }
 // Support sub-object thunks: adjust back to the HostApplication base.
 unsafe extern "system" fn support_qi(this: *mut c_void, iid: *const Tuid, out: *mut *mut c_void) -> Tresult {
-    host_qi((this as *mut u8).sub(8) as *mut c_void, iid, out)
+    host_qi((this as *mut u8).sub(std::mem::offset_of!(HostApplication, support_vtable)) as *mut c_void, iid, out)
 }
 unsafe extern "system" fn support_add_ref(this: *mut c_void) -> u32 {
-    host_add_ref((this as *mut u8).sub(8) as *mut c_void)
+    host_add_ref((this as *mut u8).sub(std::mem::offset_of!(HostApplication, support_vtable)) as *mut c_void)
 }
 unsafe extern "system" fn support_release(this: *mut c_void) -> u32 {
-    host_release((this as *mut u8).sub(8) as *mut c_void)
+    host_release((this as *mut u8).sub(std::mem::offset_of!(HostApplication, support_vtable)) as *mut c_void)
 }
 unsafe extern "system" fn host_get_name(_this: *mut c_void, name: *mut u16) -> Tresult {
     if name.is_null() { return 2; }
@@ -586,10 +590,12 @@ unsafe extern "system" fn host_create_instance(
 unsafe extern "system" fn support_is_supported(_this: *mut c_void, iid: *const Tuid) -> Tresult {
     if iid.is_null() { return 1; }
     let iid = &*iid;
+    // Only what this host context can actually hand out via QI or
+    // createInstance; claiming more makes plug-ins take paths that
+    // then fail.
     let supported = [
         iid_ihost_application(), iid_iplug_interface_support(), iid_imessage(),
-        iid_iattribute_list(), iid_iconnection_point(), iid_icomponent_handler(),
-        iid_iplug_frame(), iid_iparameter_changes(), iid_iparam_value_queue(),
+        iid_iattribute_list(),
     ];
     if supported.contains(iid) { K_RESULT_OK } else { 1 } // kResultFalse
 }
@@ -881,6 +887,76 @@ fn plug_frame(view: *mut c_void) -> *mut c_void {
     })) as *mut c_void
 }
 
+fn iid_ievent_list() -> Tuid { guid_bytes(0x3A2C4214, 0x346E, 0x4527, [0xB7, 0x52, 0x6E, 0x2F, 0xB0, 0xE7, 0x3F, 0x5B]) }
+
+// Empty IEventList: passing null event lists / a null process
+// context is legal on paper, but real plug-ins dereference them and
+// then return failure (or crash) for every authorized plug-in.
+#[repr(C)]
+struct IEventListVTable {
+    unknown: FUnknownVTable,
+    get_event_count: unsafe extern "system" fn(*mut c_void) -> i32,
+    get_event: unsafe extern "system" fn(*mut c_void, i32, *mut c_void) -> Tresult,
+    add_event: unsafe extern "system" fn(*mut c_void, *mut c_void) -> Tresult,
+}
+#[repr(C)]
+struct EmptyEventList {
+    vtable: *const IEventListVTable,
+    ref_count: u32,
+}
+unsafe extern "system" fn events_qi(this: *mut c_void, iid: *const Tuid, out: *mut *mut c_void) -> Tresult {
+    let iid = &*iid;
+    if *iid == iid_funknown() || *iid == iid_ievent_list() {
+        *out = this; events_add_ref(this); K_RESULT_OK
+    } else { *out = std::ptr::null_mut(); -1 }
+}
+unsafe extern "system" fn events_add_ref(this: *mut c_void) -> u32 {
+    let list = &mut *(this as *mut EmptyEventList);
+    list.ref_count += 1; list.ref_count
+}
+unsafe extern "system" fn events_release(this: *mut c_void) -> u32 {
+    let list = &mut *(this as *mut EmptyEventList);
+    list.ref_count = list.ref_count.saturating_sub(1);
+    let count = list.ref_count;
+    if count == 0 { drop(Box::from_raw(this as *mut EmptyEventList)); }
+    count
+}
+unsafe extern "system" fn events_count(_this: *mut c_void) -> i32 { 0 }
+unsafe extern "system" fn events_get(_this: *mut c_void, _index: i32, _event: *mut c_void) -> Tresult { 1 }
+unsafe extern "system" fn events_add(_this: *mut c_void, _event: *mut c_void) -> Tresult { K_RESULT_OK }
+static EVENTS_VTABLE: IEventListVTable = IEventListVTable {
+    unknown: FUnknownVTable { query_interface: events_qi, add_ref: events_add_ref, release: events_release },
+    get_event_count: events_count,
+    get_event: events_get,
+    add_event: events_add,
+};
+fn empty_event_list() -> *mut c_void {
+    Box::into_raw(Box::new(EmptyEventList { vtable: &EVENTS_VTABLE, ref_count: 1 })) as *mut c_void
+}
+
+#[repr(C)]
+struct ProcessContext {
+    state: u32,
+    sample_rate: f64,
+    project_time_samples: i64,
+    system_time: i64,
+    continous_time_samples: f64,
+    project_time_music: f64,
+    bar_position_music: f64,
+    cycle_start_music: f64,
+    cycle_end_music: f64,
+    tempo: f64,
+    time_sig_numerator: i32,
+    time_sig_denominator: i32,
+    chord_key_note: u8,
+    chord_root_note: u8,
+    chord_mask: i16,
+    smpte_offset_subframes: i32,
+    frame_rate_fps: u32,
+    frame_rate_flags: u32,
+    samples_to_next_clock: i32,
+}
+
 // Parameter changes: editor performEdit values reach the processor
 // through ProcessData inputParameterChanges, or the editor is
 // decorative for separated plug-ins.
@@ -1061,7 +1137,80 @@ fn c_string(chars: &[c_char]) -> String {
 }
 
 fn tuid_to_hex(tuid: &Tuid) -> String {
-    tuid.iter().map(|b| format!("{b:02X}")).collect()
+    crate::vst3::tuid_to_hex(tuid)
+}
+
+/// Initialize COM/OLE (STA) on this thread. Plug-in DLLs and editor
+/// windows assume it; loading without it fails authorized plug-ins
+/// en masse (GUI, drag-drop, licensing helpers).
+pub fn init_com_sta() -> crate::vst3::ComGuard {
+    extern "system" {
+        fn OleInitialize(reserved: *mut c_void) -> i32;
+    }
+    let result = unsafe { OleInitialize(std::ptr::null_mut()) };
+    // S_OK (0) or S_FALSE (1, already initialized) both need the
+    // matching OleUninitialize; RPC_E_CHANGED_MODE means another
+    // apartment already owns this thread, leave it alone.
+    crate::vst3::ComGuard { initialized: result == 0 || result == 1 }
+}
+
+impl Drop for crate::vst3::ComGuard {
+    fn drop(&mut self) {
+        if self.initialized {
+            extern "system" {
+                fn OleUninitialize();
+            }
+            unsafe { OleUninitialize() };
+        }
+    }
+}
+
+/// Module cache: InitDll must run once after the first LoadLibrary
+/// (before GetPluginFactory) and ExitDll once before the final
+/// FreeLibrary, even when several slots share one DLL (WaveShell).
+static MODULE_CACHE: std::sync::Mutex<Option<std::collections::HashMap<String, (isize, usize)>>> =
+    std::sync::Mutex::new(None);
+
+fn acquire_module(dll_path: &str) -> Result<HMODULE, String> {
+    let mut guard = MODULE_CACHE.lock().unwrap();
+    let cache = guard.get_or_insert_with(std::collections::HashMap::new);
+    if let Some((handle, count)) = cache.get_mut(dll_path) {
+        *count += 1;
+        return Ok(HMODULE(*handle as *mut c_void));
+    }
+    unsafe {
+        let module = LoadLibraryExW(
+            windows::core::PCWSTR(wide(dll_path).as_ptr()),
+            None,
+            LOAD_WITH_ALTERED_SEARCH_PATH,
+        )
+        .map_err(|e| format!("LoadLibrary failed for {dll_path}: {e}"))?;
+        if let Some(init) = GetProcAddress(module, windows::core::PCSTR(b"InitDll\0".as_ptr())) {
+            let init_dll: unsafe extern "system" fn() -> bool = std::mem::transmute(init);
+            let _ = init_dll();
+        }
+        cache.insert(dll_path.to_string(), (module.0 as isize, 1));
+        Ok(module)
+    }
+}
+
+fn release_module(dll_path: &str) {
+    let mut guard = MODULE_CACHE.lock().unwrap();
+    let Some(cache) = guard.as_mut() else { return };
+    let Some((handle, count)) = cache.get_mut(dll_path) else { return };
+    *count = count.saturating_sub(1);
+    if *count > 0 {
+        return;
+    }
+    let module = HMODULE(*handle as *mut c_void);
+    cache.remove(dll_path);
+    unsafe {
+        if let Some(exit) = GetProcAddress(module, windows::core::PCSTR(b"ExitDll\0".as_ptr())) {
+            let exit_dll: unsafe extern "system" fn() -> bool = std::mem::transmute(exit);
+            let _ = exit_dll();
+        }
+        let _ = FreeLibrary(module);
+    }
 }
 
 struct Factory {
@@ -1074,24 +1223,24 @@ struct Factory {
 
 fn load_factory(path: &str) -> Result<Factory, String> {
     // .vst3 bundle on Windows: Contents/x86_64-win/<name>.vst3 (DLL).
-    let dll_path = resolve_bundle_dll(path);
+    let resolved = resolve_bundle_dll(path);
+    // LOAD_WITH_ALTERED_SEARCH_PATH is undefined for relative paths.
+    let dll_path = std::fs::canonicalize(&resolved)
+        .map(|absolute| absolute.to_string_lossy().into_owned())
+        .unwrap_or(resolved);
     unsafe {
-        // LOAD_WITH_ALTERED_SEARCH_PATH: resolve the module's own
-        // dependency DLLs from its folder. WaveShell and other shell
-        // modules ship sibling DLLs; the default search path misses
-        // them and the whole shell fails to load (no plugins listed).
-        let module = LoadLibraryExW(
-            windows::core::PCWSTR(wide(&dll_path).as_ptr()),
-            None,
-            LOAD_WITH_ALTERED_SEARCH_PATH,
-        )
-        .map_err(|e| format!("LoadLibrary failed for {dll_path}: {e}"))?;
-        let proc = GetProcAddress(module, windows::core::PCSTR(b"GetPluginFactory\0".as_ptr()))
-            .ok_or_else(|| "GetPluginFactory export not found".to_string())?;
+        let module = acquire_module(&dll_path)?;
+        let proc = match GetProcAddress(module, windows::core::PCSTR(b"GetPluginFactory\0".as_ptr())) {
+            Some(proc) => proc,
+            None => {
+                release_module(&dll_path);
+                return Err("GetPluginFactory export not found".into());
+            }
+        };
         let get_factory: unsafe extern "system" fn() -> *mut c_void = std::mem::transmute(proc);
         let factory = get_factory();
         if factory.is_null() {
-            let _ = FreeLibrary(module);
+            release_module(&dll_path);
             return Err("GetPluginFactory returned null".into());
         }
         // Verify it really is an IPluginFactory.
@@ -1123,11 +1272,22 @@ fn resolve_bundle_dll(path: &str) -> String {
         for arch in ["x86_64-win", "arm64-win", "x86-win"] {
             let contents = candidate.join("Contents").join(arch);
             if let Ok(entries) = std::fs::read_dir(&contents) {
+                let bundle_stem = candidate.file_stem().map(|stem| stem.to_string_lossy().to_lowercase());
+                let mut fallback: Option<String> = None;
                 for entry in entries.flatten() {
                     let entry_path = entry.path();
                     if entry_path.extension().map(|e| e == "vst3").unwrap_or(false) {
-                        return entry_path.to_string_lossy().into_owned();
+                        let stem = entry_path.file_stem().map(|stem| stem.to_string_lossy().to_lowercase());
+                        if stem.is_some() && stem == bundle_stem {
+                            return entry_path.to_string_lossy().into_owned();
+                        }
+                        if fallback.is_none() {
+                            fallback = Some(entry_path.to_string_lossy().into_owned());
+                        }
                     }
+                }
+                if let Some(fallback) = fallback {
+                    return fallback;
                 }
             }
         }
@@ -1221,7 +1381,7 @@ pub fn scan_plugin(path: &str) -> Result<serde_json::Value, String> {
     unsafe {
         release(factory.factory);
         release(factory.host);
-        let _ = FreeLibrary(factory.module);
+        release_module(&factory.dll_path);
     }
     Ok(serde_json::json!({
         "factoryVendor": factory_vendor,
@@ -1246,6 +1406,7 @@ pub struct EditorShared {
     controller: *mut c_void,
     component_connection: *mut c_void,
     controller_connection: *mut c_void,
+    controller_separated: bool,
     view: *mut c_void,
     frame: *mut c_void,
     editor_hwnd: Option<isize>,
@@ -1262,6 +1423,7 @@ unsafe impl Send for EditorShared {}
 
 pub struct WindowsPlugin {
     module: HMODULE,
+    dll_path: String,
     factory: *mut c_void,
     host: *mut c_void,
     param_edits: std::sync::Arc<std::sync::Mutex<Vec<(u32, f64)>>>,
@@ -1288,6 +1450,9 @@ pub struct WindowsPlugin {
     out_right: Vec<f32>,
     silence: Vec<f32>,
     aux_out: Vec<f32>,
+    input_events: *mut c_void,
+    output_events: *mut c_void,
+    process_samples: i64,
 }
 
 // Plugin objects are only touched under the chain Mutex / audio thread.
@@ -1301,35 +1466,37 @@ const SPEAKER_STEREO: u64 = 0x3; // kSpeakerL | kSpeakerR
 const SPEAKER_MONO: u64 = 0x4; // kSpeakerC
 
 pub fn load_plugin(slot: &SlotConfig) -> Result<LoadedPlugin, String> {
-    let factory = load_factory(&slot.path)?;
+    let factory = load_factory(&slot.path)
+        .map_err(|error| format!("{error} (stage=load-library path={})", slot.path))?;
     let classes = factory_classes(&factory);
-    let mut audio_classes: Vec<&PClassInfo> = classes
+    let inventory: Vec<crate::vst3::ClassInfo> = classes
         .iter()
-        .filter(|info| c_string(&info.category).contains("Audio Module Class"))
+        .map(|info| crate::vst3::ClassInfo {
+            cid: info.cid,
+            category: c_string(&info.category),
+            name: c_string(&info.name),
+        })
         .collect();
-    if audio_classes.is_empty() {
-        // Some shells label classes differently; never instantiate a
-        // controller/view class, but do not hide named component classes.
-        audio_classes = classes.iter().filter(|info| { let c=c_string(&info.category).to_lowercase(); !c.contains("controller") && !c.contains("view") && !c_string(&info.name).is_empty() }).collect();
-    }
-    // A slot pinned to a classId (one Waves plugin inside a WaveShell)
-    // must instantiate exactly that class. Falling back to the first
-    // class would silently load a different plugin, so a missing
-    // classId is a load failure (slot bypassed, call continues).
-    // Old profiles without a classId keep first-class behaviour.
-    let chosen = match &slot.class_id {
-        Some(class_id) => audio_classes
-            .iter()
-            .find(|info| class_id.eq_ignore_ascii_case(&tuid_to_hex(&info.cid)))
-            .copied()
-            .ok_or_else(|| {
-                format!("classId {class_id} not found in {} (WaveShell contents changed?)", slot.path)
-            })?,
-        None => audio_classes
-            .first()
-            .copied()
-            .ok_or_else(|| format!("no Audio Module Class in {}", slot.path))?,
+    let chosen_info = match crate::vst3::choose_class(&inventory, slot.class_id.as_deref()) {
+        Ok(info) => info.clone(),
+        Err(error) => {
+            unsafe {
+                release(factory.factory);
+                release(factory.host);
+                release_module(&factory.dll_path);
+            }
+            return Err(format!(
+                "{error} path={} classes={} audioClasses={}",
+                slot.path,
+                inventory.len(),
+                crate::vst3::audio_classes(&inventory).len()
+            ));
+        }
     };
+    let chosen = classes
+        .iter()
+        .find(|info| info.cid == chosen_info.cid)
+        .expect("chosen class came from this inventory");
     let class_id = tuid_to_hex(&chosen.cid);
     // Verify identity: classId resolved after setHostContext (never a
     // cached index); the factory-reported name is the truth, not the
@@ -1352,16 +1519,26 @@ pub fn load_plugin(slot: &SlotConfig) -> Result<LoadedPlugin, String> {
         if result != K_RESULT_OK || component.is_null() {
             release(factory.factory);
             release(factory.host);
-            let _ = FreeLibrary(factory.module);
-            return Err(format!("createInstance(IComponent) failed ({result})"));
+            release_module(&factory.dll_path);
+            return Err(format!("createInstance(IComponent) failed result={result} (stage=create-instance classId={class_id} name={name} path={})", slot.path));
         }
         let component_vtable = &**(component as *const *const IComponentVTable);
-        if (component_vtable.initialize)(component, factory.host) != K_RESULT_OK {
+        let initialize_result = (component_vtable.initialize)(component, factory.host);
+        if initialize_result != K_RESULT_OK {
             release(component);
             release(factory.factory);
             release(factory.host);
-            let _ = FreeLibrary(factory.module);
-            return Err("IComponent::initialize failed".into());
+            release_module(&factory.dll_path);
+            return Err(format!("IComponent::initialize failed result={initialize_result} (stage=initialize classId={class_id} name={name})"));
+        }
+        // Restore state before bus negotiation: state may change the
+        // bus configuration or latency.
+        if let Some(state) = &slot.state_base64 {
+            if !state.is_empty() {
+                let stream = memory_stream(base64_decode(state));
+                let _ = (component_vtable.set_state)(component, stream);
+                release(stream);
+            }
         }
         let processor = match query_interface(component, &iid_iaudio_processor()) {
             Some(processor) => processor,
@@ -1369,8 +1546,9 @@ pub fn load_plugin(slot: &SlotConfig) -> Result<LoadedPlugin, String> {
                 (component_vtable.terminate)(component);
                 release(component);
                 release(factory.factory);
-                let _ = FreeLibrary(factory.module);
-                return Err("plugin has no IAudioProcessor".into());
+                release(factory.host);
+                release_module(&factory.dll_path);
+                return Err(format!("plugin has no IAudioProcessor (stage=query-processor classId={class_id} name={name})"));
             }
         };
         let processor_vtable = &**(processor as *const *const IAudioProcessorVTable);
@@ -1389,15 +1567,15 @@ pub fn load_plugin(slot: &SlotConfig) -> Result<LoadedPlugin, String> {
             release(component);
             release(factory.factory);
             release(factory.host);
-            let _ = FreeLibrary(factory.module);
-            return Err("plugin has no audio output bus".into());
+            release_module(&factory.dll_path);
+            return Err(format!("plugin has no audio output bus inputBuses={input_buses} outputBuses={output_buses} (stage=bus-count classId={class_id} name={name})"));
         }
         let bus_channels = |direction: i32, index: i32| -> usize {
             let mut arrangement: u64 = 0;
             if (processor_vtable.get_bus_arrangement)(processor, direction, index, &mut arrangement)
                 == K_RESULT_OK
             {
-                (arrangement.count_ones() as usize).clamp(1, 8)
+                arrangement.count_ones() as usize
             } else {
                 2
             }
@@ -1437,11 +1615,41 @@ pub fn load_plugin(slot: &SlotConfig) -> Result<LoadedPlugin, String> {
         // in/out. Unrouted aux/sidechain/multi-out buses stay
         // inactive (valid silent buffers are still provided in
         // process) until a routing assignment activates them.
-        if input_buses > 0 {
-            let _ = (component_vtable.activate_bus)(component, K_AUDIO, K_INPUT, 0, 1);
+        let mut activate_failed: Option<String> = None;
+        for (direction, count) in [(K_INPUT, input_buses), (K_OUTPUT, output_buses)] {
+            for index in 0..count.max(0) {
+                let mut info = BusInfo { media_type: 0, direction, channel_count: 0, name: [0; 128], bus_type: 0, flags: 0 };
+                let info_ok = (component_vtable.get_bus_info)(component, K_AUDIO, direction, index, &mut info as *mut BusInfo as *mut c_void) == K_RESULT_OK;
+                // Main bus always; aux buses only when the plug-in
+                // declares them default-active (sidechain/multi-out
+                // some plug-ins refuse process() without).
+                if index == 0 || (info_ok && info.flags & 1 != 0) {
+                    let result = (component_vtable.activate_bus)(component, K_AUDIO, direction, index, 1);
+                    if index == 0 && result != K_RESULT_OK && activate_failed.is_none() {
+                        activate_failed = Some(format!("activateBus direction={direction} result={result}"));
+                    }
+                }
+            }
         }
-        if output_buses > 0 {
-            let _ = (component_vtable.activate_bus)(component, K_AUDIO, K_OUTPUT, 0, 1);
+        // Event buses: activate default-active ones so event-input
+        // plug-ins do not refuse process().
+        for direction in [K_INPUT, K_OUTPUT] {
+            let event_buses = (component_vtable.get_bus_count)(component, 1, direction);
+            for index in 0..event_buses.max(0) {
+                let mut info = BusInfo { media_type: 1, direction, channel_count: 0, name: [0; 128], bus_type: 0, flags: 0 };
+                if (component_vtable.get_bus_info)(component, 1, direction, index, &mut info as *mut BusInfo as *mut c_void) == K_RESULT_OK && info.flags & 1 != 0 {
+                    let _ = (component_vtable.activate_bus)(component, 1, direction, index, 1);
+                }
+            }
+        }
+        if let Some(failure) = activate_failed {
+            (component_vtable.terminate)(component);
+            release(processor);
+            release(component);
+            release(factory.factory);
+            release(factory.host);
+            release_module(&factory.dll_path);
+            return Err(format!("{failure} (stage=activate-bus classId={class_id} name={name})"));
         }
         // 32-bit float only; a 64-bit-only plugin fails this slot
         // (dry bypass) instead of processing garbage.
@@ -1451,8 +1659,8 @@ pub fn load_plugin(slot: &SlotConfig) -> Result<LoadedPlugin, String> {
             release(component);
             release(factory.factory);
             release(factory.host);
-            let _ = FreeLibrary(factory.module);
-            return Err("plugin cannot process 32-bit float".into());
+            release_module(&factory.dll_path);
+            return Err(format!("plugin cannot process 32-bit float (stage=sample-size classId={class_id} name={name})"));
         }
         let mut setup = ProcessSetup {
             process_mode: 0,
@@ -1466,20 +1674,33 @@ pub fn load_plugin(slot: &SlotConfig) -> Result<LoadedPlugin, String> {
             release(component);
             release(factory.factory);
             release(factory.host);
-            let _ = FreeLibrary(factory.module);
-            return Err("setupProcessing failed".into());
+            release_module(&factory.dll_path);
+            return Err(format!("setupProcessing failed (stage=setup-processing classId={class_id} name={name} inChannels={in_channels} outChannels={out_channels})"));
         }
 
-        // Restore state if provided (component state blob).
-        if let Some(state) = &slot.state_base64 {
-            let stream = memory_stream(base64_decode(state));
-            let _ = (component_vtable.set_state)(component, stream);
-            release(stream);
+        let active_result = (component_vtable.set_active)(component, 1);
+        let processing_result = (processor_vtable.set_processing)(processor, 1);
+        if active_result != K_RESULT_OK || processing_result != K_RESULT_OK {
+            let _ = (processor_vtable.set_processing)(processor, 0);
+            let _ = (component_vtable.set_active)(component, 0);
+            (component_vtable.terminate)(component);
+            release(processor);
+            release(component);
+            release(factory.factory);
+            release(factory.host);
+            release_module(&factory.dll_path);
+            return Err(format!(
+                "setActive result={active_result} setProcessing result={processing_result} (stage=activate classId={class_id} name={name})"
+            ));
         }
-
-        let _ = (component_vtable.set_active)(component, 1);
-        let _ = (processor_vtable.set_processing)(processor, 1);
         let latency_samples = (processor_vtable.get_latency_samples)(processor);
+        eprintln!("{}", serde_json::json!({
+            "type": "plugin-loaded", "slotId": slot.id, "name": name,
+            "classId": class_id, "path": slot.path,
+            "inputBuses": input_buses, "outputBuses": output_buses,
+            "inChannels": in_channels, "outChannels": out_channels,
+            "latencySamples": latency_samples, "hostContext": factory.host_context,
+        }));
 
         Ok(LoadedPlugin {
             slot_id: slot.id.clone(),
@@ -1492,6 +1713,7 @@ pub fn load_plugin(slot: &SlotConfig) -> Result<LoadedPlugin, String> {
                 let handler = component_handler(restart_flags.clone(), param_edits.clone());
                 WindowsPlugin {
                     module: factory.module,
+                    dll_path: factory.dll_path.clone(),
                     factory: factory.factory,
                     host: factory.host,
                     param_edits,
@@ -1504,6 +1726,7 @@ pub fn load_plugin(slot: &SlotConfig) -> Result<LoadedPlugin, String> {
                         controller: std::ptr::null_mut(),
                         component_connection: std::ptr::null_mut(),
                         controller_connection: std::ptr::null_mut(),
+                        controller_separated: false,
                         view: std::ptr::null_mut(),
                         frame: std::ptr::null_mut(),
                         editor_hwnd: None,
@@ -1527,7 +1750,10 @@ pub fn load_plugin(slot: &SlotConfig) -> Result<LoadedPlugin, String> {
                     out_left: vec![0.0; MAX_BLOCK],
                     out_right: vec![0.0; MAX_BLOCK],
                     silence: vec![0.0; MAX_BLOCK],
-                    aux_out: vec![0.0; MAX_BLOCK],
+                    aux_out: vec![0.0; MAX_BLOCK * 64],
+                    input_events: empty_event_list(),
+                    output_events: empty_event_list(),
+                    process_samples: 0,
                 }
             },
         })
@@ -1552,7 +1778,11 @@ impl WindowsPlugin {
             }
         }
         self.silence[..frames].fill(0.0);
-        self.aux_out[..frames].fill(0.0);
+        self.aux_out.fill(0.0);
+        // Pre-zero outputs: a plug-in that writes nothing must not
+        // replay the previous block.
+        self.out_left[..frames].fill(0.0);
+        self.out_right[..frames].fill(0.0);
         unsafe {
             // One AudioBusBuffers per bus. Main bus carries the
             // signal; aux/sidechain inputs are silence (flagged),
@@ -1581,6 +1811,7 @@ impl WindowsPlugin {
             }
             let mut out_ptrs: Vec<Vec<*mut f32>> = Vec::new();
             let mut out_buses: Vec<AudioBusBuffers> = Vec::new();
+            let mut aux_channel = 0usize;
             for (bus_index, &channels) in self.out_bus_channels.iter().enumerate() {
                 let mut ptrs: Vec<*mut f32> = Vec::new();
                 for channel in 0..channels {
@@ -1589,7 +1820,11 @@ impl WindowsPlugin {
                     } else if bus_index == 0 && channel == 1 {
                         self.out_right.as_mut_ptr()
                     } else {
-                        self.aux_out.as_mut_ptr()
+                        // Distinct buffer per aux channel: aliasing
+                        // one scratch makes channels overwrite.
+                        let offset = (aux_channel * MAX_BLOCK).min(self.aux_out.len().saturating_sub(MAX_BLOCK));
+                        aux_channel += 1;
+                        self.aux_out.as_mut_ptr().add(offset)
                     });
                 }
                 out_buses.push(AudioBusBuffers {
@@ -1600,24 +1835,55 @@ impl WindowsPlugin {
                 out_ptrs.push(ptrs);
             }
             let edits: Vec<(u32, f64)> = self.param_edits.lock().map(|mut queue| std::mem::take(&mut *queue)).unwrap_or_default();
-            let changes = if edits.is_empty() { std::ptr::null_mut() } else { parameter_changes(&edits) };
+            let changes = parameter_changes(&edits);
+            let changes_out = parameter_changes(&[]);
+            // kPlaying | kTempoValid | kTimeSigValid | kProjectTimeMusicValid | kBarPositionValid
+            let mut context = ProcessContext {
+                state: (1 << 1) | (1 << 10) | (1 << 13) | (1 << 9) | (1 << 11),
+                sample_rate: 48_000.0,
+                project_time_samples: self.process_samples,
+                system_time: 0,
+                continous_time_samples: self.process_samples as f64,
+                project_time_music: self.process_samples as f64 / 48_000.0 * 2.0,
+                bar_position_music: 0.0,
+                cycle_start_music: 0.0,
+                cycle_end_music: 0.0,
+                tempo: 120.0,
+                time_sig_numerator: 4,
+                time_sig_denominator: 4,
+                chord_key_note: 0,
+                chord_root_note: 0,
+                chord_mask: 0,
+                smpte_offset_subframes: 0,
+                frame_rate_fps: 30,
+                frame_rate_flags: 0,
+                samples_to_next_clock: 0,
+            };
+            self.process_samples += frames as i64;
             let mut data = ProcessData {
                 process_mode: 0,
                 symbolic_sample_size: 0,
                 num_samples: frames as i32,
                 num_inputs: self.input_buses.max(0),
                 num_outputs: self.output_buses.max(0),
-                inputs: if in_buses.is_empty() { std::ptr::null_mut() } else { in_buses.as_mut_ptr() },
+                inputs: in_buses.as_mut_ptr(), // non-null even with 0 buses
                 outputs: out_buses.as_mut_ptr(),
                 input_parameter_changes: changes,
-                output_parameter_changes: std::ptr::null_mut(),
-                input_events: std::ptr::null_mut(),
-                output_events: std::ptr::null_mut(),
-                process_context: std::ptr::null_mut(),
+                output_parameter_changes: changes_out,
+                input_events: self.input_events,
+                output_events: self.output_events,
+                process_context: &mut context as *mut ProcessContext as *mut c_void,
             };
             let vtable = &**(self.processor as *const *const IAudioProcessorVTable);
             let processed = (vtable.process)(self.processor, &mut data) == K_RESULT_OK;
-            if !changes.is_null() { release(changes); }
+            if processed {
+                if let Some(main_out) = out_buses.first() {
+                    if main_out.silence_flags & 1 != 0 { self.out_left[..frames].fill(0.0); }
+                    if main_out.silence_flags & 2 != 0 { self.out_right[..frames].fill(0.0); }
+                }
+            }
+            release(changes);
+            release(changes_out);
             if !processed {
                 return false;
             }
@@ -1657,7 +1923,7 @@ impl WindowsPlugin {
                     (0..count).map(|index| {
                         let mut arrangement: u64 = 0;
                         if (vtable.get_bus_arrangement)(self.processor, direction, index, &mut arrangement) == K_RESULT_OK {
-                            (arrangement.count_ones() as usize).clamp(1, 8)
+                            arrangement.count_ones() as usize
                         } else { 2 }
                     }).collect()
                 };
@@ -1671,7 +1937,7 @@ impl WindowsPlugin {
     }
 
     pub fn open_editor(&mut self, always_on_top: bool, position: Option<(i32, i32)>) -> Result<(), String> {
-        if let Ok(mut guard) = self.editor.lock() {
+        if let Ok(mut guard) = self.editor.try_lock() {
             guard.always_on_top = always_on_top;
             if position.is_some() { guard.position = position; }
             if let Some(hwnd) = guard.editor_hwnd {
@@ -1743,7 +2009,7 @@ fn ensure_controller(shared: &mut EditorShared) -> Result<*mut c_void, String> {
             if (component_vtable.get_controller_class_id)(shared.component, &mut controller_cid)
                 != K_RESULT_OK
             {
-                return Err("plugin has no edit controller".into());
+                return Err("getControllerClassId failed; plugin has no edit controller".into());
             }
             let factory_vtable = &**(shared.factory as *const *const IPluginFactoryVTable);
             let mut controller: *mut c_void = std::ptr::null_mut();
@@ -1758,7 +2024,11 @@ fn ensure_controller(shared: &mut EditorShared) -> Result<*mut c_void, String> {
             }
             let controller_vtable = &**(controller as *const *const IEditControllerVTable);
             // Same host context as factory/component, consistently.
-            let _ = (controller_vtable.initialize)(controller, shared.host);
+            let initialize_result = (controller_vtable.initialize)(controller, shared.host);
+            if initialize_result != K_RESULT_OK {
+                release(controller);
+                return Err(format!("IEditController::initialize failed result={initialize_result}"));
+            }
             controller
         };
         // Connect separated halves through IConnectionPoint both
@@ -1799,6 +2069,7 @@ fn ensure_controller(shared: &mut EditorShared) -> Result<*mut c_void, String> {
         }
         release(state_stream);
         shared.controller = controller;
+        shared.controller_separated = separated;
         Ok(controller)
     }
 }
@@ -1808,7 +2079,17 @@ struct EditorWindowData {
     shared: std::sync::Arc<std::sync::Mutex<EditorShared>>,
 }
 
+fn report_editor_error(slot_id: &str, stage: &str, detail: &str) {
+    eprintln!("{}", serde_json::json!({
+        "type": "error", "slotId": slot_id,
+        "message": format!("editor failed (stage={stage}): {detail}"),
+    }));
+}
+
 fn editor_thread_main(shared: std::sync::Arc<std::sync::Mutex<EditorShared>>) {
+    // Editor windows / vendor GUIs require COM/OLE STA + a message
+    // pump on this thread.
+    let _com = init_com_sta();
     // Create controller + view + window under the lock, pump
     // without it, tear down under it again.
     let window_data = Box::into_raw(Box::new(EditorWindowData {
@@ -1816,19 +2097,51 @@ fn editor_thread_main(shared: std::sync::Arc<std::sync::Mutex<EditorShared>>) {
         shared: shared.clone(),
     }));
     let hwnd = {
-        let Ok(mut guard) = shared.lock() else { return };
-        if guard.editor_hwnd.is_some() {
-            return;
-        }
+        // Snapshot under the lock, then create controller/view/window
+        // WITHOUT holding it: GUI creation and vendor popups can take
+        // seconds and the audio loop must not block on this lock.
+        let mut guard = {
+            let Ok(snapshot) = shared.lock() else {
+                unsafe { drop(Box::from_raw(window_data)) };
+                return;
+            };
+            if snapshot.editor_hwnd.is_some() {
+                unsafe { drop(Box::from_raw(window_data)) };
+                return;
+            }
+            EditorShared {
+                factory: snapshot.factory,
+                host: snapshot.host,
+                component: snapshot.component,
+                controller: snapshot.controller,
+                component_connection: snapshot.component_connection,
+                controller_connection: snapshot.controller_connection,
+                controller_separated: snapshot.controller_separated,
+                view: std::ptr::null_mut(),
+                frame: std::ptr::null_mut(),
+                editor_hwnd: None,
+                handler: snapshot.handler,
+                name: snapshot.name.clone(),
+                slot_id: snapshot.slot_id.clone(),
+                always_on_top: snapshot.always_on_top,
+                position: snapshot.position,
+            }
+        };
         let controller = match ensure_controller(&mut guard) {
             Ok(controller) => controller,
-            Err(_) => return,
+            Err(error) => {
+                report_editor_error(&guard.slot_id.clone(), "controller", &error);
+                unsafe { drop(Box::from_raw(window_data)) };
+                return;
+            }
         };
         unsafe {
             let controller_vtable = &**(controller as *const *const IEditControllerVTable);
             let view =
                 (controller_vtable.create_view)(controller, b"editor\0".as_ptr() as *const c_char);
             if view.is_null() {
+                report_editor_error(&guard.slot_id.clone(), "create-view", "IEditController::createView(editor) returned null");
+                unsafe { drop(Box::from_raw(window_data)) };
                 return;
             }
             let view_vtable = &**(view as *const *const IPlugViewVTable);
@@ -1838,9 +2151,11 @@ fn editor_thread_main(shared: std::sync::Arc<std::sync::Mutex<EditorShared>>) {
             if (view_vtable.is_platform_type_supported)(view, b"HWND\0".as_ptr() as *const c_char)
                 != K_RESULT_OK
             {
+                report_editor_error(&guard.slot_id.clone(), "platform-type", "IPlugView does not support HWND");
                 let _ = (view_vtable.set_frame)(view, std::ptr::null_mut());
                 release(frame);
                 release(view);
+                drop(Box::from_raw(window_data));
                 return;
             }
             let mut rect = ViewRect { left: 0, top: 0, right: 800, bottom: 600 };
@@ -1848,7 +2163,7 @@ fn editor_thread_main(shared: std::sync::Arc<std::sync::Mutex<EditorShared>>) {
             let width = (rect.right - rect.left).clamp(200, 2400);
             let height = (rect.bottom - rect.top).clamp(150, 1600);
             let class_name = wide("FluxerStudioVst3Editor");
-            let instance = HINSTANCE(std::ptr::null_mut());
+            let instance = HINSTANCE(GetModuleHandleW(None).map(|module| module.0).unwrap_or(std::ptr::null_mut()));
             let window_class = WNDCLASSW {
                 style: CS_HREDRAW | CS_VREDRAW,
                 lpfnWndProc: Some(editor_wnd_proc),
@@ -1858,6 +2173,11 @@ fn editor_thread_main(shared: std::sync::Arc<std::sync::Mutex<EditorShared>>) {
                 ..Default::default()
             };
             RegisterClassW(&window_class);
+            // getSize is the client size; expand to the outer frame.
+            let mut outer = RECT { left: 0, top: 0, right: width, bottom: height };
+            let _ = AdjustWindowRectEx(&mut outer, WS_OVERLAPPEDWINDOW, false, WINDOW_EX_STYLE::default());
+            let outer_width = outer.right - outer.left;
+            let outer_height = outer.bottom - outer.top;
             let title = wide(&format!("{} — VST3", guard.name));
             let (pos_x, pos_y) = guard.position.unwrap_or((CW_USEDEFAULT, CW_USEDEFAULT));
             let ex_style = if guard.always_on_top { WS_EX_TOPMOST } else { WINDOW_EX_STYLE::default() };
@@ -1868,25 +2188,27 @@ fn editor_thread_main(shared: std::sync::Arc<std::sync::Mutex<EditorShared>>) {
                 WS_OVERLAPPEDWINDOW | WS_VISIBLE,
                 pos_x,
                 pos_y,
-                width,
-                height,
+                outer_width,
+                outer_height,
                 None,
                 None,
                 instance,
                 Some(window_data as *const c_void),
             ) {
                 Ok(hwnd) => hwnd,
-                Err(_) => {
+                Err(error) => {
+                    report_editor_error(&guard.slot_id.clone(), "create-window", &error.to_string());
                     let _ = (view_vtable.set_frame)(view, std::ptr::null_mut());
                     release(frame);
                     release(view);
+                    drop(Box::from_raw(window_data));
                     return;
                 }
             };
             (*(frame as *mut PlugFrame)).hwnd = Some(hwnd.0 as isize);
-            if (view_vtable.attached)(view, hwnd.0 as *mut c_void, b"HWND\0".as_ptr() as *const c_char)
-                != K_RESULT_OK
-            {
+            let attached_result = (view_vtable.attached)(view, hwnd.0 as *mut c_void, b"HWND\0".as_ptr() as *const c_char);
+            if attached_result != K_RESULT_OK {
+                report_editor_error(&guard.slot_id.clone(), "attached", &format!("IPlugView::attached result={attached_result}"));
                 let _ = DestroyWindow(hwnd);
                 let _ = (view_vtable.set_frame)(view, std::ptr::null_mut());
                 release(frame);
@@ -1896,9 +2218,15 @@ fn editor_thread_main(shared: std::sync::Arc<std::sync::Mutex<EditorShared>>) {
             // Host-initiated size: onSize after attached.
             let mut size = ViewRect { left: 0, top: 0, right: width, bottom: height };
             let _ = (view_vtable.on_size)(view, &mut size);
-            guard.view = view;
-            guard.frame = frame;
-            guard.editor_hwnd = Some(hwnd.0 as isize);
+            if let Ok(mut shared_guard) = shared.lock() {
+                shared_guard.controller = guard.controller;
+                shared_guard.component_connection = guard.component_connection;
+                shared_guard.controller_connection = guard.controller_connection;
+                shared_guard.controller_separated = guard.controller_separated;
+                shared_guard.view = view;
+                shared_guard.frame = frame;
+                shared_guard.editor_hwnd = Some(hwnd.0 as isize);
+            }
             hwnd
         }
     };
@@ -1991,6 +2319,24 @@ unsafe extern "system" fn editor_wnd_proc(
         if GetWindowRect(hwnd, &mut rect).is_ok() {
             eprintln!("{}", serde_json::json!({"type": "editor-closed", "slotId": slot_id, "x": rect.left, "y": rect.top}));
         }
+        // Detach the view while its parent still exists.
+        if !slot_ptr.is_null() {
+            if let Ok(mut guard) = (*slot_ptr).shared.try_lock() {
+                unsafe {
+                    if !guard.view.is_null() {
+                        let view_vtable = &**(guard.view as *const *const IPlugViewVTable);
+                        let _ = (view_vtable.removed)(guard.view);
+                        let _ = (view_vtable.set_frame)(guard.view, std::ptr::null_mut());
+                        release(guard.view);
+                        guard.view = std::ptr::null_mut();
+                    }
+                    if !guard.frame.is_null() {
+                        release(guard.frame);
+                        guard.frame = std::ptr::null_mut();
+                    }
+                }
+            }
+        }
         let _ = DestroyWindow(hwnd);
         return LRESULT(0);
     }
@@ -2034,6 +2380,15 @@ impl Drop for WindowsPlugin {
                     release(guard.frame);
                     guard.frame = std::ptr::null_mut();
                 }
+                // Stop audio before either half terminates.
+                if !self.processor.is_null() {
+                    let processor_vtable = &**(self.processor as *const *const IAudioProcessorVTable);
+                    let _ = (processor_vtable.set_processing)(self.processor, 0);
+                }
+                if !self.component.is_null() {
+                    let component_vtable = &**(self.component as *const *const IComponentVTable);
+                    let _ = (component_vtable.set_active)(self.component, 0);
+                }
                 // Disconnect the halves before either terminates.
                 if !guard.component_connection.is_null() && !guard.controller_connection.is_null() {
                     let component_vtable = &**(guard.component_connection as *const *const IConnectionPointVTable);
@@ -2056,7 +2411,13 @@ impl Drop for WindowsPlugin {
                         guard.controller,
                         std::ptr::null_mut(),
                     );
-                    let _ = (controller_vtable.terminate)(guard.controller);
+                    // Combined controller == component object: its
+                    // terminate happens once, with the component
+                    // below. Terminating twice crashes real plug-ins
+                    // on unload/reload.
+                    if guard.controller_separated {
+                        let _ = (controller_vtable.terminate)(guard.controller);
+                    }
                     release(guard.controller);
                     guard.controller = std::ptr::null_mut();
                 }
@@ -2066,23 +2427,22 @@ impl Drop for WindowsPlugin {
                 }
             }
             if !self.processor.is_null() {
-                let processor_vtable = &**(self.processor as *const *const IAudioProcessorVTable);
-                let _ = (processor_vtable.set_processing)(self.processor, 0);
                 release(self.processor);
             }
             if !self.component.is_null() {
                 let component_vtable = &**(self.component as *const *const IComponentVTable);
-                let _ = (component_vtable.set_active)(self.component, 0);
                 let _ = (component_vtable.terminate)(self.component);
                 release(self.component);
             }
+            if !self.input_events.is_null() { release(self.input_events); }
+            if !self.output_events.is_null() { release(self.output_events); }
             if !self.factory.is_null() {
                 release(self.factory);
             }
             if !self.host.is_null() {
                 release(self.host);
             }
-            let _ = FreeLibrary(self.module);
+            release_module(&self.dll_path.clone());
             let _ = RECT::default();
             let _ = GUID::zeroed();
         }
