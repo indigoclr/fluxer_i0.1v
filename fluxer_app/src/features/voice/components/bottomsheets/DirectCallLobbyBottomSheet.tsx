@@ -137,7 +137,7 @@ export const DirectCallLobbyBottomSheet = observer(function DirectCallLobbyBotto
 			modal(
 				() => (
 					<UserSettingsModal
-						initialTab="voice_video"
+						initialTab="studio"
 						data-flx="voice.direct-call-lobby-bottom-sheet.handle-open-voice-settings.user-settings-modal"
 					/>
 				),
