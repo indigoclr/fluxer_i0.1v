@@ -4,7 +4,6 @@ import {setDesktopTroubleshootingSettings} from '@electron/common/DesktopConfig'
 import {createChildLogger} from '@electron/common/Logger';
 import {wipeAllBootState} from '@electron/main/BootState';
 import {getLaunchDesktopTroubleshootingSettings} from '@electron/main/DesktopDebugInfo';
-import {destroyDesktopTray} from '@electron/main/DesktopTray';
 import {relaunchStableLaunchPath} from '@electron/main/LinuxLaunchPath';
 import {t} from '@electron/main/MainI18n';
 import {clearSavedWindowBounds, getMainWindow, setQuitting} from '@electron/main/Window';
@@ -21,7 +20,6 @@ export function relaunchAndExit(): void {
 	}
 	relaunchRequested = true;
 	setQuitting(true);
-	destroyDesktopTray();
 	relaunchStableLaunchPath();
 	app.exit(0);
 }
