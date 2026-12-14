@@ -16,6 +16,7 @@ import {
 	storeVst3ScanCache,
 	vst3BlacklistKey,
 	vst3ModuleFingerprint,
+	withAuthorizationInfo,
 	type DiscoveredPlugin,
 } from '@electron/studio/Vst3Host';
 import {
@@ -111,6 +112,8 @@ export const STUDIO_IPC_CHANNELS = Object.freeze({
 	clearBlacklist: 'fluxer-studio:clear-blacklist',
 	engineStatus: 'fluxer-studio:engine-status',
 	openEditor: 'fluxer-studio:open-editor',
+	closeEditor: 'fluxer-studio:close-editor',
+	focusEditor: 'fluxer-studio:focus-editor',
 	bridgeState: 'fluxer-studio:bridge-state',
 	applyInputs: 'fluxer-studio:apply-inputs',
 	selfTest: 'fluxer-studio:self-test',
@@ -463,6 +466,13 @@ const studioEngine = new StudioEngine({
 	},
 	onBlacklistSlots: (slotIds, reason) => persistBlacklistedSlots(slotIds, reason),
 	onEvent: (event) => {
+		if (event.type === 'editor-closed' && event.x != null && event.y != null && cachedProfile != null) {
+			// Remember popup position per slot for next open.
+			const updated: StudioProfile = {...cachedProfile, settings: {...cachedProfile.settings,
+				pluginEditorPositions: {...(cachedProfile.settings.pluginEditorPositions ?? {}), [event.slotId]: {x: event.x, y: event.y}}}};
+			cachedProfile = updated;
+			try { const c = getConfiguredUserDataPaths(); if (c != null) saveStudioProfile(c.base, updated); } catch { /* best-effort */ }
+		}
 		if (event.type === 'silence-warning' && event.silent) {
 			logger.warn('Studio engine silence warning', {source: event.source, message: event.message});
 		}
@@ -626,7 +636,7 @@ export function registerStudioIpcHandlers(): void {
 		}
 		const found = [...byModule.values()];
 		const binary = locateStudioEngineBinary();
-		if (binary == null) return modules; // folder/moduleinfo fallback
+		if (binary == null) return modules.map((plugin) => withAuthorizationInfo(plugin)); // folder/moduleinfo fallback
 		// Throwaway-process scan per module: a crashing module cannot
 		// take down the app; crash/timeout marks a blacklist candidate
 		// for that module entry only.
@@ -653,6 +663,10 @@ export function registerStudioIpcHandlers(): void {
 								classId?: string;
 								name?: string;
 								category?: string;
+								vendor?: string;
+								version?: string;
+								subCategories?: string;
+								sdkVersion?: string;
 							}>;
 							error?: string;
 						};
@@ -660,16 +674,16 @@ export function registerStudioIpcHandlers(): void {
 							result = expandScannedPluginClasses(plugin, parsed.classes);
 						} else {
 							result = [
-								{
+								withAuthorizationInfo({
 									...plugin,
 									scanError: parsed.error ?? (error != null ? error.message : 'scan failed'),
 									blacklistCandidate: error != null,
-								},
+								}),
 							];
 						}
 					} catch {
 						result = [
-							{...plugin, scanError: 'scan output unreadable', blacklistCandidate: error != null},
+							withAuthorizationInfo({...plugin, scanError: 'scan output unreadable', blacklistCandidate: error != null}),
 						];
 					}
 					// Cache successes only; errors/timeouts retry next scan.
@@ -881,6 +895,10 @@ export function registerStudioIpcHandlers(): void {
 		}
 		return studioEngine.openEditor(raw, currentProfile());
 	});
+	ipcMain.handle(STUDIO_IPC_CHANNELS.closeEditor, (_event, raw: unknown) =>
+		typeof raw === 'string' && raw ? studioEngine.closeEditor(raw) : {ok: false, error: 'スロットIDが指定されていません。'});
+	ipcMain.handle(STUDIO_IPC_CHANNELS.focusEditor, (_event, raw: unknown) =>
+		typeof raw === 'string' && raw ? studioEngine.focusEditor(raw, currentProfile()) : {ok: false, error: 'スロットIDが指定されていません。'});
 	ipcMain.handle(STUDIO_IPC_CHANNELS.applyInputs, (_event, raw: unknown) => {
 		const endpoints = (Array.isArray(raw) ? raw : []) as Array<ClassifiedEndpoint>;
 		const current = loadStudioProfile(dataBase()).profile;
