@@ -8,8 +8,8 @@
  * engine). These tests pin the single-source decisions so the copies
  * cannot silently drift apart again:
  * - one field per fact (discord.gainDb, voiceFx.bypassed; Dry/Wet
- *   removed, legacyDryWet backup only,
- *   routes[] for output/monitor, VCA removed (legacy backup only),
+ *   and VCA removed with every legacy backup field deleted after
+ *   migration, routes[] for output/monitor,
  *   freeze by slotId,
  *   display/publish/device names)
  * - partial profile updates + revision instead of whole-profile saves
@@ -47,7 +47,7 @@ describe('single-field migration', () => {
 		expect('discordGainDb' in migrated.settings).toBe(false);
 	});
 
-	it('dryWet removed: old effective value becomes legacy backup only; bypass copy wins once', () => {
+	it('dryWet removed and deleted; bypass copy wins once', () => {
 		const migrated = migrateStudioProfile(
 			legacyRaw((raw) => {
 				raw.voiceFx.dryWet = 1;
@@ -57,7 +57,7 @@ describe('single-field migration', () => {
 			}),
 		);
 		expect('dryWet' in migrated.voiceFx).toBe(false);
-		expect(migrated.voiceFx.legacyDryWet).toBe(0.25);
+		expect('legacyDryWet' in migrated.voiceFx).toBe(false);
 		expect(migrated.voiceFx.bypassed).toBe(true);
 		expect('voiceFxDryWet' in migrated.settings).toBe(false);
 		expect('voiceFxBypassed' in migrated.settings).toBe(false);
@@ -101,7 +101,7 @@ describe('single-field migration', () => {
 		expect(migrated.settings.mixerFrozenInsertEnabled).toEqual({'slot-a': true, 'slot-b': false});
 	});
 
-	it('VCA removal folds the effective offset into gainDb once, backup unapplied', () => {
+	it('VCA removal folds the effective offset into gainDb once, then deletes group/offset', () => {
 		// Separate-offset shape: base -9 + offset +6 = effective -3.
 		const migrated = migrateStudioProfile(
 			legacyRaw((raw) => {
@@ -112,16 +112,27 @@ describe('single-field migration', () => {
 			}),
 		);
 		expect(migrated.strips[0].gainDb).toBe(-3);
-		expect(migrated.strips[0].legacyGroupId).toBe('A');
+		expect('legacyGroupId' in migrated.strips[0]).toBe(false);
 		expect('groupId' in migrated.strips[0]).toBe(false);
 		expect('mixerVcaGainDb' in migrated.settings).toBe(false);
 		expect('mixerVcaOffsetMigrated' in migrated.settings).toBe(false);
-		expect(migrated.settings.legacyMixerVcaGainDb).toEqual({A: 6});
-		expect(migrated.settings.legacyMixerVcaOffsetMigrated).toBe(true);
-		// Second migration must not fold the backup again.
+		expect('legacyMixerVcaGainDb' in migrated.settings).toBe(false);
+		expect('legacyMixerVcaOffsetMigrated' in migrated.settings).toBe(false);
+		// Second migration must not fold again; a profile carrying only
+		// legacy backups was already folded and is just scrubbed.
 		const again = migrateStudioProfile(structuredClone(migrated));
 		expect(again.strips[0].gainDb).toBe(-3);
-		expect(again.settings.legacyMixerVcaGainDb).toEqual({A: 6});
+		const backupOnly = migrateStudioProfile(
+			legacyRaw((raw) => {
+				raw.strips[0].legacyGroupId = 'A';
+				raw.strips[0].gainDb = -3;
+				raw.settings.legacyMixerVcaGainDb = {A: 6};
+				raw.settings.legacyMixerVcaOffsetMigrated = true;
+			}),
+		);
+		expect(backupOnly.strips[0].gainDb).toBe(-3);
+		expect('legacyGroupId' in backupOnly.strips[0]).toBe(false);
+		expect('legacyMixerVcaGainDb' in backupOnly.settings).toBe(false);
 
 		// Double-save shape: gainDb already includes the offset.
 		const doubleSaved = migrateStudioProfile(
@@ -133,9 +144,9 @@ describe('single-field migration', () => {
 			}),
 		);
 		expect(doubleSaved.strips[0].gainDb).toBe(-3);
-		expect(doubleSaved.strips[0].legacyGroupId).toBe('B');
-		expect(doubleSaved.settings.legacyMixerVcaGainDb).toEqual({B: 6});
-		expect(doubleSaved.settings.legacyMixerVcaOffsetMigrated).toBe(false);
+		expect('legacyGroupId' in doubleSaved.strips[0]).toBe(false);
+		expect('legacyMixerVcaGainDb' in doubleSaved.settings).toBe(false);
+		expect('legacyMixerVcaOffsetMigrated' in doubleSaved.settings).toBe(false);
 	});
 
 	it('trackName splits into display / publish / device', () => {
@@ -163,11 +174,12 @@ describe('single-field migration', () => {
 			}),
 		);
 		const voice = migrated.sources.find((source) => source.id === 'voice-mic');
-		const daw = migrated.sources.find((source) => source.id === 'daw-share');
+		const input = migrated.sources.find((source) => source.id === 'input-1');
 		expect(voice?.trackName).toBe('');
 		expect(voice?.deviceName).toBe('マイク (USB)');
-		expect(daw?.trackName).toBe('');
-		expect(daw?.deviceName).toBe('DAW.exe');
+		expect(input?.kind).toBe('mixer-input');
+		expect(input?.trackName).toBe('');
+		expect(input?.deviceName).toBe('DAW.exe');
 	});
 
 	it('revision is preserved, invalid revision resets to 0', () => {
@@ -259,7 +271,7 @@ describe('shared defaults', () => {
 });
 
 describe('fixed settings list completeness', () => {
-	it('all 18 fixed keys migrate to legacy backup and leave no live field', () => {
+	it('all 18 fixed keys are deleted and leave no live or backup field', () => {
 		expect(Object.keys(FIXED_STUDIO_SETTINGS)).toHaveLength(13);
 		expect(TIER_OWNED_FIXED_SETTING_KEYS).toHaveLength(5);
 		expect(FIXED_STUDIO_SETTING_KEYS).toHaveLength(18);
@@ -271,10 +283,10 @@ describe('fixed settings list completeness', () => {
 		}));
 		for (const key of FIXED_STUDIO_SETTING_KEYS) {
 			expect(key in migrated.settings, key).toBe(false);
-			expect(migrated.settings.legacyFixedSettings?.[key], key).toBe(`legacy-${key}`);
 		}
+		expect('legacyFixedSettings' in migrated.settings).toBe(false);
 		expect('silenceThresholdDb' in migrated.sources[0]).toBe(false);
-		expect(migrated.sources[0].legacySilenceThresholdDb).toBe(-55);
+		expect('legacySilenceThresholdDb' in migrated.sources[0]).toBe(false);
 		// New profiles generate none of the fixed keys.
 		const fresh = defaultStudioProfile();
 		for (const key of FIXED_STUDIO_SETTING_KEYS) expect(key in fresh.settings, key).toBe(false);
