@@ -206,17 +206,13 @@ export const VOICE_OUTPUT_VOLUME_DESCRIPTOR = msg({
 	message: 'Output volume',
 	comment: 'Voice settings slider label for speaker or output volume.',
 });
-export const VOICE_FOCUSED_VOICE_PROFILE_DESCRIPTOR = msg({
-	message: 'Focused voice',
-	comment: 'Voice input processing profile optimized for spoken voice.',
+export const STEREO_MICROPHONE_DESCRIPTOR = msg({
+	message: 'Stereo microphone',
+	comment: 'Switch label in the voice settings that sends both channels of a stereo microphone. Keep it concise.',
 });
-export const VOICE_DIRECT_INPUT_PROFILE_DESCRIPTOR = msg({
-	message: 'Direct input',
-	comment: 'Voice input processing profile with raw microphone audio.',
-});
-export const VOICE_AUTOMATIC_GAIN_CONTROL_DESCRIPTOR = msg({
-	message: 'Automatic gain control',
-	comment: 'Voice setting label for automatically evening out microphone volume.',
+export const STEREO_MICROPHONE_DESCRIPTION_DESCRIPTOR = msg({
+	message: 'Sends both channels of a stereo microphone. Needs a channel at 64 kbps or higher.',
+	comment: 'Description for the stereo microphone switch in the voice settings.',
 });
 export const VOICE_TURN_ON_CAMERA_DESCRIPTOR = msg({
 	message: 'Turn on camera',
