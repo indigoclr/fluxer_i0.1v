@@ -76,6 +76,10 @@ export interface ChannelStrip {
 	readonly gateEnabled?: boolean;
 	/** Linked-fader group ('A' | 'B' | 'C'); absent/null = ungrouped. */
 	readonly groupId?: string | null;
+	/** Track colour (palette hex); absent/null = kind default. */
+	readonly color?: string | null;
+	/** Track off/inactive: no voice, capture/processing released, state preserved. Distinct from mute. */
+	readonly inactive?: boolean;
 }
 
 export interface StereoBus {
@@ -93,6 +97,8 @@ export interface StereoBus {
 	readonly preampPercent?: number;
 	/** Built-in output preamp percent 0-200 (default/unity 100). */
 	readonly outputPreampPercent?: number;
+	readonly color?: string | null;
+	readonly inactive?: boolean;
 }
 
 /**
@@ -366,6 +372,8 @@ export interface Vst3PluginSlot {
 	readonly builtinKind?: BuiltinPluginKind | null;
 	/** Built-in parameters (see DEFAULT_BUILTIN_PARAMS); only for built-in slots. */
 	readonly builtinParams?: BuiltinPluginParams;
+	/** Empty well placeholder: insert position kept, engine skips it. */
+	readonly empty?: boolean;
 }
 
 export function isBuiltinSlot(
@@ -611,6 +619,8 @@ export interface StudioSettings {
 	 * re-added, so deleting it stays deleted.
 	 */
 	readonly gateInsertMigrated?: boolean;
+	/** Pan depth (centre attenuation): -2.5/-3/-4.5/-6 dB, 0 = legacy balance law. New profiles -3; existing profiles keep 0. */
+	readonly panDepthDb?: number;
 	readonly masterGainDb: number;
 	readonly masterMuted: boolean;
 	/** -1 (full left) .. 0 (centre) .. 1 (full right). */
@@ -619,7 +629,9 @@ export interface StudioSettings {
 	readonly masterSoloSafe: boolean;
 	/** Master output preamp percent 0-200 (master has no input preamp). */
 	readonly masterOutputPreampPercent: number;
-	/** Mixer view (Mix Window Views style), shared by panel and settings tab. */
+	/** Legacy mixerShow* section-visibility fields: kept for profile
+	 * compatibility only and ignored (all sections always shown, bank
+	 * scrolls). mixerNarrow is live, shared by panel and settings tab. */
 	readonly mixerShowInserts: boolean;
 	readonly mixerShowSends: boolean;
 	readonly mixerShowIo: boolean;
@@ -630,6 +642,12 @@ export interface StudioSettings {
 	readonly mixerPeakHold: '3s' | 'infinite' | 'none';
 	/** Mixer panel height in px (drag top edge / arrow keys); 0 = default. */
 	readonly mixerPanelHeightPx: number;
+	/** Mixer bottom explanation/settings collapsed (default true). */
+	readonly mixerBottomCollapsed: boolean;
+	readonly mixerWideMeters: boolean;
+	readonly mixerWindowConfigs: ReadonlyArray<{narrow: boolean; wideMeters: boolean; meterMode: 'pre'|'post'; peakHold: '3s'|'infinite'|'none'; heightPx: number; bottomCollapsed: boolean} | null>;
+	readonly mixerVcaGainDb: Readonly<Record<string, number>>;
+	readonly mixerFrozenInsertEnabled: ReadonlyArray<boolean> | null;
 	readonly mixerPresets: ReadonlyArray<{name: string; stripsJson: string}>;
 	readonly maxTracks: number;
 	readonly trackFallback: 'mix' | 'none';
@@ -637,7 +655,9 @@ export interface StudioSettings {
 	readonly stereoTestRightHz: number;
 	readonly stereoTestLevel: number;
 	readonly stereoSeparationDb: number;
-	/** Screen share (one-window): OBS-style region crop + app audio. */
+	/** Screen share (one-window): region crop is wired; screenShareAppAudio is consumed by the share start flow (OFF forces
+	 * video-only); screenShareSceneSource selection is saved but scene
+	 * composite publish is NOT yet wired. */
 	readonly screenShareRegionEnabled: boolean;
 	readonly screenShareRegionX: number;
 	readonly screenShareRegionY: number;
@@ -696,6 +716,7 @@ export const DEFAULT_STUDIO_SETTINGS: StudioSettings = {
 	// defaultStudioProfile() overrides this to true (new profile, no
 	// gate), and ProfileStore sets it true after migrating an old one.
 	gateInsertMigrated: false,
+	panDepthDb: -3,
 	masterGainDb: 0,
 	masterMuted: false,
 	masterPan: 0,
@@ -709,6 +730,11 @@ export const DEFAULT_STUDIO_SETTINGS: StudioSettings = {
 	mixerMeterMode: 'post',
 	mixerPeakHold: '3s',
 	mixerPanelHeightPx: 0,
+	mixerBottomCollapsed: true,
+	mixerWideMeters: false,
+	mixerWindowConfigs: [],
+	mixerVcaGainDb: {},
+	mixerFrozenInsertEnabled: null,
 	mixerPresets: [],
 	maxTracks: 8,
 	trackFallback: 'mix',
