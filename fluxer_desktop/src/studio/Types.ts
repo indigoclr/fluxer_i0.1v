@@ -74,21 +74,17 @@ export interface ChannelStrip {
 	readonly busAssignment?: 'voice' | 'mix' | 'discord' | 'monitor';
 	/**
 	 * Built-in input preamp (always present, not removable): linear
-	 * gain 0-200%, default/unity 100% (50%=-6.0 dB, 150%=+3.5 dB,
-	 * 200%=+6.0 dB, 0%=silence), at the strip input before inserts.
-	 * The preamps are the only always-on strip processors; the gate is
-	 * an optional built-in insert (builtinKind 'gate') that can sit
-	 * anywhere in the insert chain. Signal order: input -> input
-	 * preamp -> inserts -> pre-fader sends -> mute -> fader ->
-	 * post-fader sends -> output preamp -> output.
+	 * gain 0-398%, default/unity 100% (50%=-6.0 dB, 150%=+3.5 dB,
+	 * 200%=+6.0 dB, 398%=+12.0 dB, 0%=silence), at the strip input
+	 * before inserts. It is the only always-on strip processor; the
+	 * gate is an optional built-in insert (builtinKind 'gate') that
+	 * can sit anywhere in the insert chain. Signal order: input ->
+	 * input preamp -> inserts -> pre-fader sends -> mute -> fader ->
+	 * post-fader sends -> output. There is no output preamp.
 	 */
 	readonly preampPercent?: number;
-	/**
-	 * Built-in output preamp: same 0-200% range, final trim after the
-	 * post-fader sends, just before the output assignment. Trims the
-	 * main output only; send levels are unchanged.
-	 */
-	readonly outputPreampPercent?: number;
+	/** Removed output preamp, migration backup only (never applied). */
+	readonly legacyOutputPreampPercent?: number;
 	/**
 	 * Legacy per-strip gate enable, kept only as the migration source
 	 * for the gate insert (see ProfileStore.ts). Ignored after
@@ -118,10 +114,10 @@ export interface StereoBus {
 	readonly soloSafe?: boolean;
 	/** Legacy per-bus gate enable; ignored after gate-insert migration. */
 	readonly gateEnabled?: boolean;
-	/** Built-in input preamp percent 0-200 (default/unity 100). */
+	/** Built-in input preamp percent 0-398 (+12.0 dB max; unity 100). */
 	readonly preampPercent?: number;
-	/** Built-in output preamp percent 0-200 (default/unity 100). */
-	readonly outputPreampPercent?: number;
+	/** Removed output preamp, migration backup only (never applied). */
+	readonly legacyOutputPreampPercent?: number;
 	readonly color?: string | null;
 	readonly inactive?: boolean;
 }
@@ -130,8 +126,7 @@ export interface StereoBus {
  * A single send: source or bus -> bus or destination.
  * Send semantics follow the mixer UI: a newly created send starts at
  * -inf (gainDb <= -60); pre-fader sends tap after the insert chain
- * and before mute/fader, post-fader sends tap after the fader and
- * before the output preamp (unaffected by the output trim); send pan
+ * and before mute/fader, post-fader sends tap after the fader; send pan
  * may follow main pan.
  */
 export interface Route {
@@ -167,7 +162,7 @@ export interface Scene {
 
 /**
  * Legacy always-on processor list. The only always-on strip processors
- * are now the input/output preamps; the gate is an optional built-in
+ * is now the input preamp; the gate is an optional built-in
  * insert (builtinKind 'gate', below) like the EQ / compressor /
  * limiter. This list is retained so older profiles keep loading and
  * round-trip unchanged; new profiles do not generate it at all.
@@ -676,8 +671,8 @@ export interface StudioSettings {
 	readonly legacyMasterPan?: number;
 	/** Master Solo Safe: master stays audible while strips are soloed. */
 	readonly masterSoloSafe: boolean;
-	/** Master output preamp percent 0-200 (master has no input preamp). */
-	readonly masterOutputPreampPercent: number;
+	/** Removed master output preamp, migration backup only. */
+	readonly legacyMasterOutputPreampPercent?: number;
 	/**
 	 * Mono voice input channel: 'left' (ch1) / 'right' (ch2) is
 	 * duplicated to L/R before preamp/inserts/pan so voice is
@@ -791,7 +786,6 @@ export const DEFAULT_STUDIO_SETTINGS: StudioSettings = {
 	masterGainDb: 0,
 	masterMuted: false,
 	masterSoloSafe: true,
-	masterOutputPreampPercent: 100,
 	voiceInputChannel: 'left',
 	mixerNarrow: false,
 	mixerMeterMode: 'post',
@@ -917,8 +911,8 @@ export function defaultStudioProfile(): StudioProfile {
 		revision: 0,
 		sources: [voiceMic, dawShare],
 		strips: [
-			{sourceId: voiceMic.id, gainDb: 0, muted: false, solo: false, pan: 0, preampPercent: 100, outputPreampPercent: 100},
-			{sourceId: dawShare.id, gainDb: 0, muted: false, solo: false, pan: 0, panLeft: -1, panRight: 1, preampPercent: 100, outputPreampPercent: 100},
+			{sourceId: voiceMic.id, gainDb: 0, muted: false, solo: false, pan: 0, preampPercent: 100},
+			{sourceId: dawShare.id, gainDb: 0, muted: false, solo: false, pan: 0, panLeft: -1, panRight: 1, preampPercent: 100},
 		],
 		buses: [liveBus, ...extraBuses],
 		// Voice Mic goes to the Fluxer call only. DAW Share goes to the live
