@@ -75,7 +75,9 @@ describe('Discord setup', () => {
 	it('reports missing setup pieces', () => {
 		const result = validateDiscordSetup({hasToken: false, applicationId: null, guildId: null, voiceChannelId: null});
 		expect(result.ready).toBe(false);
-		expect(result.problems.length).toBeGreaterThanOrEqual(3);
+		expect(result.problems.length).toBeGreaterThanOrEqual(1);
+		// Token-only: guild/channel IDs are optional.
+		expect(validateDiscordSetup({hasToken: true, applicationId: null, guildId: null, voiceChannelId: null}).ready).toBe(true);
 		const ok = validateDiscordSetup({
 			hasToken: true,
 			applicationId: '123456789012345678',
