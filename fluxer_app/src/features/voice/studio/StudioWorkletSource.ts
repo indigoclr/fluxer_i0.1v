@@ -10,6 +10,12 @@
  * capacity 80 ms, backlog trimmed oldest-first to a 20 ms target
  * once it exceeds 40 ms. Diagnostics never shrink these buffers.
  *
+ * Network-fed paths (Discord Bot receive) may pass
+ * processorOptions.jitterBufferMs: capacity/target scale up and
+ * draining waits for a prebuffer fill (re-armed after underrun),
+ * because 20 ms network chunks arriving at jittered cadence into
+ * a zero-standing ring underrun at every chunk boundary.
+ *
  * Underrun: instead of cutting straight to silence (a click when
  * the last sample was non-zero), the last output value fades to
  * zero over 128 frames (~2.7 ms at 48 kHz) and the first 32
@@ -48,12 +54,22 @@ class StudioRingProcessor extends AudioWorkletProcessor {
 			: undefined;
 		this.channels = requested === 1 || requested === 2 ? requested : ${options.defaultChannels};
 		this.duplicateLastChannel = ${duplicate};
+		const jitterMs = processorOptions && processorOptions.processorOptions
+			? processorOptions.processorOptions.jitterBufferMs
+			: undefined;
+		this.jitterBufferMs = typeof jitterMs === 'number' && jitterMs > 0 ? jitterMs : 0;
 		// Bounded standing latency: capacity 80 ms, backlog trimmed
 		// oldest-first to a 20 ms target (four 5 ms engine frames of
-		// jitter headroom) once it exceeds 40 ms.
-		this.capacity = 3840 * this.channels;
-		this.maxStanding = 1920 * this.channels; // 40 ms
-		this.targetStanding = 960 * this.channels; // 20 ms
+		// jitter headroom) once it exceeds 40 ms. With a jitter
+		// buffer (Discord receive): prebuffer = jitterBufferMs,
+		// target = prebuffer + 20 ms, trim above target + 80 ms,
+		// capacity = trim threshold + 40 ms.
+		const prebufferFrames = Math.round(this.jitterBufferMs * 48);
+		this.prebuffer = prebufferFrames * this.channels;
+		this.primed = this.prebuffer === 0;
+		this.capacity = (3840 + prebufferFrames * 2) * this.channels;
+		this.maxStanding = (1920 + prebufferFrames * 2) * this.channels;
+		this.targetStanding = (960 + prebufferFrames) * this.channels;
 		this.ring = new Float32Array(this.capacity);
 		this.write = 0;
 		this.read = 0;
@@ -96,8 +112,18 @@ class StudioRingProcessor extends AudioWorkletProcessor {
 	process(_inputs, outputs) {
 		const output = outputs[0];
 		const frames = output[0].length;
+		if (!this.primed && this.available >= this.prebuffer) this.primed = true;
+		if (!this.primed) {
+			// Prebuffering is not an underrun: plain silence, no
+			// fade state, no underrun diagnostics.
+			for (let ch = 0; ch < output.length; ch++) output[ch].fill(0);
+			this.lastOut[0] = 0;
+			this.lastOut[1] = 0;
+			this.framesSinceReport += frames;
+			return true;
+		}
 		for (let frame = 0; frame < frames; frame++) {
-			if (this.available >= this.channels) {
+			if (this.primed && this.available >= this.channels) {
 				if (this.underrunning) {
 					this.underrunning = false;
 					this.fadeInStep = 0;
@@ -115,6 +141,7 @@ class StudioRingProcessor extends AudioWorkletProcessor {
 				this.read = (this.read + this.channels) % this.capacity;
 				this.available -= this.channels;
 			} else {
+				if (this.prebuffer > 0) this.primed = false;
 				if (!this.underrunning) {
 					this.underrunning = true;
 					this.fadeOutStep = 0;
