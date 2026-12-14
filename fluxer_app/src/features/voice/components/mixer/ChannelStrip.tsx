@@ -15,13 +15,16 @@
  * anywhere in the chain, not a fixed strip stage) -> pre-fader sends
  * -> mute -> fader -> post-fader sends -> output preamp (final
  * main-output trim; send levels unchanged) -> output.
- * Audio processing applies to the direct input only. DAW share / app
- * audio / other input strips, buses and the master are mixer-only
- * (preamp / fader / pan / mute / solo / routing / sends; master
- * trim): they have NO insert chain, processing settings or insert UI,
- * and the insert section is never rendered for them. Input and bus
- * strips have both preamps; the master strip has the output preamp
- * only.
+ * Audio processing applies to the direct input and the master only.
+ * DAW share / app audio / other input strips and buses are
+ * mixer-only (preamp / fader / pan / mute / solo / routing / sends):
+ * they have NO insert chain or insert UI. The master strip shows
+ * exactly 5 insert slots (built-in + VST3 mixed, same picker / No
+ * Insert / bypass / deactivate / reorder / params / editor system);
+ * signal order per destination: sends sum -> master mute/fader ->
+ * master inserts -> master output preamp -> output. Master has no
+ * pan (removed; legacy value is migration backup only) and only
+ * the output preamp. Input and bus strips have both preamps.
  *
  * Metering: engine reports per-source levels (sources[]) plus voice/live
  * bus levels; strips use their own source level, buses use bus levels. Pre/post metering, solo-safe dimming, send
@@ -33,6 +36,7 @@ import styles from '@app/features/voice/components/mixer/ChannelStrip.module.css
 import {
 	INSERT_CHAIN_CAPACITY,
 	insertSlotDisplayCount,
+	MASTER_INSERT_CAPACITY,
 	isEmptyInsertSlot,
 	moveInsert,
 	occupiedInsertCount,
@@ -46,12 +50,15 @@ export {
 	historyCoalesceKey,
 	INSERT_CHAIN_CAPACITY,
 	INSERT_SLOT_COUNT,
+	MASTER_INSERT_CAPACITY,
 	insertSlotDisplayCount,
 	ProfileHistory,
 	sendSlotDisplayCount,
 	shouldRecordHistory,
 } from '@app/features/voice/components/mixer/MixerHistory';
 import {observeDynamicDisplay} from '@app/features/voice/studio/DynamicDisplayVisibility';
+import {builtinInsertDefaults, type BuiltinInsertKind} from '@app/features/voice/studio/BuiltinDefaults';
+import {ambiguousMicBadge, syncStudioMicToStandard} from '@app/features/voice/studio/MicDeviceSync';
 import {clsx} from 'clsx';
 import type {
 	KeyboardEvent as ReactKeyboardEvent,
@@ -74,7 +81,9 @@ export interface MixerSourceLike {
 	inputKind?: string;
 	targetProcessId?: number | null;
 	targetProcessName?: string | null;
+	deviceName?: string | null;
 	trackName?: string;
+	mono?: boolean;
 }
 
 export interface MixerStripLike {
@@ -86,9 +95,6 @@ export interface MixerStripLike {
 	panLeft?: number;
 	panRight?: number;
 	legacyPanDepthDb?: number;
-	monitor: boolean;
-	monitorGainDb: number;
-	busAssignment: string;
 	/** Built-in input preamp percent 0-200 (default/unity 100). */
 	preampPercent?: number;
 	/** Built-in output preamp percent 0-200 (default/unity 100). */
@@ -126,52 +132,55 @@ export interface MixerRouteLike {
 	followMainPan?: boolean;
 	pan?: number;
 	muted?: boolean;
+	/** Main-output assignment (I/O OUT selector); sends omit this. */
+	mainOutput?: boolean;
 }
 
 export interface MixerSettingsLike {
 	masterGainDb?: number;
 	masterMuted?: boolean;
-	masterPan?: number;
+	legacyMasterPan?: number;
+	panDepthDb?: number;
 	masterSoloSafe?: boolean;
 	masterOutputPreampPercent?: number;
-	mixerShowInserts?: boolean;
-	mixerShowSends?: boolean;
-	mixerShowIo?: boolean;
-	mixerShowState?: boolean;
 	mixerNarrow?: boolean;
 	mixerMeterMode?: 'pre' | 'post';
 	mixerPeakHold?: '3s' | 'infinite' | 'none';
 	mixerBottomCollapsed?: boolean;
 	mixerWideMeters?: boolean;
 	mixerPanelHeightPx?: number;
-	mixerWindowConfigs?: Array<MixerWindowConfig | null>;
+	mixerWindowConfigs?: Array<unknown>;
 	mixerVcaGainDb?: Record<string, number>;
-	mixerFrozenInsertEnabled?: Array<boolean> | null;
+	mixerFrozenInsertEnabled?: Record<string, boolean> | null;
 }
 export interface MixerWindowConfig {narrow: boolean; wideMeters: boolean; meterMode: 'pre'|'post'; peakHold: '3s'|'infinite'|'none'; heightPx: number; bottomCollapsed: boolean;}
+
+export interface MixerProfileInsertSlot {
+	id: string;
+	name: string;
+	enabled: boolean;
+	bypassed: boolean;
+	classId?: string | null;
+	path?: string;
+	stateBase64?: string | null;
+	builtinKind?: 'gate' | 'eq' | 'compressor' | 'limiter' | null;
+	builtinParams?: Record<string, number | boolean>;
+	/** Empty well placeholder: position kept, engine skips it. */
+	empty?: boolean;
+}
 
 export interface MixerProfileLike {
 	sources: Array<MixerSourceLike>;
 	strips: Array<MixerStripLike>;
 	buses: Array<MixerBusLike>;
 	routes: Array<MixerRouteLike>;
+	/** Master insert chain, exactly 5 slots max (see header). */
+	masterInserts?: Array<MixerProfileInsertSlot>;
 	voiceFx: {
 		/** Mic capture endpoint id (WASAPI); null = system default. */
 		inputDeviceId?: string | null;
-		processors: Array<{id: string; kind: string; enabled: boolean; params: Record<string, number>}>;
-		vst3Slots?: Array<{
-			id: string;
-			name: string;
-			enabled: boolean;
-			bypassed: boolean;
-			classId?: string | null;
-			path?: string;
-			stateBase64?: string | null;
-			builtinKind?: 'gate' | 'eq' | 'compressor' | 'limiter' | null;
-			builtinParams?: Record<string, number | boolean>;
-			/** Empty well placeholder: position kept, engine skips it. */
-			empty?: boolean;
-		}>;
+		processors?: Array<{id: string; kind: string; enabled: boolean; params: Record<string, number>}>;
+		vst3Slots?: Array<MixerProfileInsertSlot>;
 	};
 	/**
 	 * DAW/app share input selection — the exact same fields the
@@ -871,7 +880,7 @@ function PreampControl({
 	label,
 	title,
 	narrowTitle,
-	narrow,
+	narrow: _narrow,
 	clipApprox,
 	onChange,
 }: {
@@ -1022,68 +1031,12 @@ export interface MixerInsertSlot {
 	onToggleActive?: () => void;
 }
 
-export type BuiltinInsertKind = 'gate' | 'eq' | 'compressor' | 'limiter';
-
 const BUILTIN_INSERT_NAMES: Record<BuiltinInsertKind, string> = {
 	gate: 'Gate',
 	eq: 'EQ',
 	compressor: 'Comp',
 	limiter: 'Limiter',
 };
-
-/** Mirrors builtinDefaults in StudioTab.tsx (shared profile schema). */
-function builtinInsertDefaults(kind: BuiltinInsertKind): Record<string, number | boolean> {
-	if (kind === 'gate') {
-		return {thresholdDb: -45, attackMs: 2, holdMs: 100, releaseMs: 150, rangeDb: -60};
-	}
-	if (kind === 'eq') {
-		// 3 sections; type 0 = HP, 1 = peaking, 2 = LP (any combination).
-		// Defaults: HP (off, 80 Hz) -> peaking (on, 1000 Hz) -> LP (off, 18000 Hz).
-		return {
-			section1Type: 0,
-			section1Enabled: false,
-			section1Freq: 80,
-			section1GainDb: 0,
-			section1Q: 0.707,
-			section1Slope: 12,
-			section2Type: 1,
-			section2Enabled: true,
-			section2Freq: 1000,
-			section2GainDb: 0,
-			section2Q: 0.707,
-			section2Slope: 12,
-			section3Type: 2,
-			section3Enabled: false,
-			section3Freq: 18000,
-			section3GainDb: 0,
-			section3Q: 0.707,
-			section3Slope: 12,
-			outputTrimDb: 0,
-		};
-	}
-	if (kind === 'compressor') {
-		return {
-			rms: false,
-			thresholdDb: -18,
-			ratio: 3,
-			kneeDb: 6,
-			attackMs: 10,
-			releaseMs: 120,
-			makeupDb: 0,
-		};
-	}
-	// limiter (mirrors StudioTab builtinDefaults)
-	return {
-		ceilingDb: -1,
-		thresholdDb: -3,
-		releaseMs: 100,
-		upwardThresholdDb: -24,
-		upwardMaxBoostDb: 0,
-		upwardAttackMs: 50,
-		upwardReleaseMs: 200,
-	};
-}
-
 
 export interface MixerSendSlot {
 	routeId: string;
@@ -1122,14 +1075,14 @@ export interface ChannelStripProps {
 	inputPreamp?: {percent: number; onChange: (percent: number) => void} | null;
 	/** Built-in output preamp (all strips; master has this one only). */
 	outputPreamp?: {percent: number; onChange: (percent: number) => void} | null;
-	/** Insert section visibility; rendered for the voice (direct input) strip only, never for DAW/app/input/bus/master. */
+	/** Insert section visibility; rendered for voice (direct input, 16) and master (exactly 5) only. */
 	showInserts: boolean;
 	showSends: boolean;
 	showIo: boolean;
 	showState: boolean;
 	inserts: Array<MixerInsertSlot>;
 	insertNote?: string;
-	/** Add a built-in insert (voice strip only); omit to hide the picker. */
+	/** Add a built-in insert (voice/master); omit to hide the picker. */
 	onAddBuiltinInsert?: (kind: BuiltinInsertKind) => void;
 	pluginChoices?: Array<MixerPluginChoice>;
 	pluginCatalogLoading?: boolean;
@@ -1168,14 +1121,13 @@ export interface ChannelStripProps {
 	onIoOutputChange?: (value: string, scope?: 'all'|'selected') => void;
 	groupId?: string | null;
 	onGroupChange?: (groupId: string | null) => void;
-	monitorGainDb?: number;
-	onMonitorGainChange?: (db: number) => void;
 	stateLines: Array<string>;
 	inputEnabled?: boolean;
 	inputEnabledLabel?: string;
 	onInputEnabledChange?: (enabled: boolean) => void;
-	pan: number;
-	onPanChange: (pan: number) => void;
+	/** Omit on master/VCA: master pan was removed entirely. */
+	pan?: number;
+	onPanChange?: (pan: number) => void;
 	/** Stereo dual pan; omit for mono (single knob) and master/VCA (none). */
 	dualPan?: {left: number; right: number; onChange: (side: 'left' | 'right', pan: number) => void} | null;
 	/** levelsDb already post-fader (bus/master node output): no gain re-add. */
@@ -1207,6 +1159,14 @@ export interface ChannelStripProps {
 	onDragTrackStart?: () => void;
 	onDropTrack?: () => void;
 	dropTrackActive?: boolean;
+	selected?: boolean;
+	frozen?: boolean;
+	wideMeters?: boolean;
+	onToggleWideMeters?: () => void;
+	onSoloGesture?: (scope: 'all' | 'selected', solo: boolean) => void;
+	onMuteGesture?: (scope: 'all' | 'selected', muted: boolean) => void;
+	onSelectTrack?: (additive: boolean) => void;
+	onToggleFreeze?: () => void;
 }
 
 const BANK_LETTERS = 'ABCDEFGHIJKLMNOPQRST';
@@ -2157,10 +2117,10 @@ export function ChannelStrip(props: ChannelStripProps) {
 						onChange={props.inputPreamp.onChange}
 					/>
 				)}
-				{!(props.kind === 'voice' && props.showInserts) && <div className={styles.insertSpacer} aria-hidden="true" />}
-				{props.kind === 'voice' && props.showInserts && (
+				{!((props.kind === 'voice' || props.kind === 'master') && props.showInserts) && <div className={styles.insertSpacer} aria-hidden="true" />}
+				{(props.kind === 'voice' || props.kind === 'master') && props.showInserts && (
 					<div className={clsx(styles.section, styles.insertSection)} data-flx="voice.mixer.strip.inserts">
-						<div className={styles.insertSlotList} aria-label="インサート A-J（10スロット表示、最大16段、11段目以降は領域内スクロール）" data-flx="voice.mixer.strip.insert-slot-list">
+						<div className={styles.insertSlotList} aria-label={props.kind === 'master' ? 'マスターインサート A-E（5スロット）' : 'インサート A-J（10スロット表示、最大16段、11段目以降は領域内スクロール）'} data-flx="voice.mixer.strip.insert-slot-list">
 						{props.inserts.map((insert, index) => {
 							const letter = BANK_LETTERS[index] ?? String(index + 1);
 							if (insert.empty || insert.onToggle == null) {
@@ -2241,9 +2201,9 @@ export function ChannelStrip(props: ChannelStripProps) {
 											props.onReorderInsert(index, index + (event.key === 'ArrowUp' ? -1 : 1));
 										} else if (event.key === 'Delete' || event.key === 'Backspace') {
 											event.preventDefault(); props.onRemoveInsert?.(index);
-										} else if (!event.ctrlKey && !event.metaKey && !event.altKey && event.key.toLowerCase() === 'b') {
+										} else if (!event.repeat && !event.ctrlKey && !event.metaKey && !event.altKey && event.key.toLowerCase() === 'b') {
 											event.preventDefault(); insert.onToggle?.();
-										} else if (!event.ctrlKey && !event.metaKey && !event.altKey && event.key.toLowerCase() === 'i') {
+										} else if (!event.repeat && !event.ctrlKey && !event.metaKey && !event.altKey && event.key.toLowerCase() === 'i') {
 											event.preventDefault(); insert.onToggleActive?.();
 										} else if (event.key === 'Enter') {
 											event.preventDefault();
@@ -2368,7 +2328,7 @@ export function ChannelStrip(props: ChannelStripProps) {
 						<PanKnob value={props.dualPan.right} resetValue={1} label={`${props.name} Rパン`} onChange={(pan) => props.dualPan?.onChange('right', pan)} />
 					</div>
 				)}
-				{props.kind !== 'vca' && props.kind !== 'master' && props.dualPan == null && <PanKnob value={props.pan} label={`${props.name} パン`} onChange={props.onPanChange} />}
+				{props.kind !== 'vca' && props.kind !== 'master' && props.dualPan == null && props.onPanChange != null && <PanKnob value={props.pan ?? 0} label={`${props.name} パン`} onChange={props.onPanChange} />}
 
 				<div className={styles.faderUnit} data-flx="voice.mixer.strip.fader-unit">
 					<VerticalFader valueDb={props.gainDb} label={`${props.name} フェーダー`} onChange={props.onGainChange} />
@@ -2600,7 +2560,7 @@ export function ChannelStrip(props: ChannelStripProps) {
 						{sendPicker.replaceRouteId != null && <button type="button" className={clsx(styles.menuItem, styles.menuItemDanger)} onClick={() => {props.onDeleteSend?.(sendPicker.replaceRouteId as string); setSendPicker(null);}} data-flx="voice.mixer.strip.no-send">No Send</button>}
 						{props.sendDestinations.length === 0 && <p className={styles.stateLine}>—</p>}
 						{props.sendDestinations.map((dest) => (
-							<button key={dest.id} type="button" className={styles.menuItem} disabled={dest.disabled} title={dest.loopPath != null ? `フィードバック循環: ${dest.loopPath}（割当保持・実効ゲイン上限${FEEDBACK_LOOP_GAIN_CAP_DB}dB）` : dest.reason === 'exists' ? '設定済み' : dest.name} onClick={() => {if (sendPicker.replaceRouteId != null) props.onReplaceSend?.(sendPicker.replaceRouteId, dest.id); else props.onAddSend?.(dest.id, event.altKey ? (event.shiftKey ? 'selected' : 'all') : undefined); setSendPicker(null);}} data-flx="voice.mixer.strip.send-picker-item">
+							<button key={dest.id} type="button" className={styles.menuItem} disabled={dest.disabled} title={dest.loopPath != null ? `フィードバック循環: ${dest.loopPath}（割当保持・実効ゲイン上限${FEEDBACK_LOOP_GAIN_CAP_DB}dB）` : dest.reason === 'exists' ? '設定済み' : dest.name} onClick={(e) => {if (sendPicker.replaceRouteId != null) props.onReplaceSend?.(sendPicker.replaceRouteId, dest.id); else props.onAddSend?.(dest.id, e.altKey ? (e.shiftKey ? 'selected' : 'all') : undefined); setSendPicker(null);}} data-flx="voice.mixer.strip.send-picker-item">
 								<span className={styles.slotName}>{dest.name}</span>
 								{dest.reason === 'cycle' && <span className={styles.slotState}>循環・警告</span>}
 								{dest.reason === 'exists' && <span className={styles.slotState}>設定済み</span>}
@@ -2735,7 +2695,7 @@ export function ChannelStrip(props: ChannelStripProps) {
 										max={1}
 										step={0.01}
 										disabled={openSend.followMainPan}
-										value={openSend.followMainPan ? (props.dualPan != null ? 0 : props.pan) : openSend.pan}
+										value={openSend.followMainPan ? (props.dualPan != null ? 0 : (props.pan ?? 0)) : openSend.pan}
 										onChange={(event) =>
 											props.onSendChange?.(openSend.routeId, {
 												pan: clamp(Number.parseFloat(event.target.value), -1, 1),
@@ -2744,7 +2704,7 @@ export function ChannelStrip(props: ChannelStripProps) {
 										data-flx="voice.mixer.strip.send-pan"
 									/>
 									<span data-flx="voice.mixer.strip.send-popover-pan-value">
-										{openSend.followMainPan && props.dualPan != null ? `${formatPan(props.dualPan.left)}/${formatPan(props.dualPan.right)}` : formatPan(openSend.followMainPan ? props.pan : openSend.pan)}
+										{openSend.followMainPan && props.dualPan != null ? `${formatPan(props.dualPan.left)}/${formatPan(props.dualPan.right)}` : formatPan(openSend.followMainPan ? (props.pan ?? 0) : openSend.pan)}
 									</span>
 								</div>
 								<div className={styles.popoverRow} data-flx="voice.mixer.strip.send-popover-actions">
@@ -2839,12 +2799,9 @@ export interface MixerStripBankProps<P extends MixerProfileLike> {
 	onEdit: MixerEdit<P>;
 }
 
-const BUS_ASSIGNMENTS: Array<{value: string; label: string}> = [
-	{value: 'voice', label: '声'},
-	{value: 'mix', label: 'Mix'},
-	{value: 'discord', label: 'Discord'},
-	{value: 'monitor', label: 'モニター'},
-];
+// I/O OUT is the main-output route (routes[] with mainOutput), not a
+// separate busAssignment field: options are the actual buses and
+// destinations, value is the main route's toId.
 
 // ---------------------------------------------------------------------------
 // Per-strip input selection (I/O section only).
@@ -3095,6 +3052,18 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 	// two WaveShell versions must not merge into one picker group.
 	// Explicit insert/replace of a blacklisted plugin is a retry:
 	// clear only that plugin's entries in the same edit (undoable).
+	// Blacklist/strikes are main-owned: explicit retry clears via
+	// main IPC first, then the insert edit saves (a draft-only clear
+	// would be ignored by the main-owned save path).
+	const clearBlacklistMain = async (slot: {path: string; classId: string | null}): Promise<void> => {
+		if (slot.path === '') return;
+		const api = (window as unknown as {fluxerStudio?: {clearBlacklistEntry?: (entry: unknown) => Promise<unknown>}}).fluxerStudio;
+		try {
+			await api?.clearBlacklistEntry?.({path: slot.path, classId: slot.classId});
+		} catch {
+			// Insert still proceeds; engine keeps the blacklist gate.
+		}
+	};
 	const clearBlacklistForChoice = (draft: MixerProfileLike, slot: {path: string; classId: string | null}) => {
 		if (slot.path === '') return;
 		const base = slot.path.split(/[\\/]/).pop()?.toLowerCase() ?? '';
@@ -3186,14 +3155,263 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 		id;
 
 	const vst3Slots = profile.voiceFx.vst3Slots ?? [];
-	const occupiedSlots = occupiedInsertCount(vst3Slots);
 	const makeEmptySlot = () => ({id: `empty-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`, name: '', enabled: false, bypassed: true, classId: null, path: '', stateBase64: null, builtinKind: null, builtinParams: undefined, empty: true});
+	// Shared insert system for the voice chain (capacity 16) and the
+	// master chain (exactly 5): same picker / No Insert / bypass /
+	// deactivate / reorder / duplicate / copy / params / editor.
+	const buildInsertSlots = (
+		slots: Array<MixerProfileInsertSlot>,
+		draftSlots: (draft: MixerProfileLike) => Array<MixerProfileInsertSlot>,
+	): Array<MixerInsertSlot> =>
+		slots.map((slot) =>
+			isEmptyInsertSlot(slot)
+				? {label: '—', empty: true}
+				: {
+						id: slot.id,
+						builtinKind: slot.builtinKind ?? undefined,
+						builtinParams: slot.builtinParams,
+						label: slot.builtinKind != null ? BUILTIN_INSERT_NAMES[slot.builtinKind] : slot.name,
+						bypassed: slot.bypassed,
+						inactive: !slot.enabled,
+						badge: slot.builtinKind != null ? '内蔵' : undefined,
+						gr: levels?.builtinGr?.find((entry) => entry.slotId === slot.id),
+						title: slot.name,
+						onToggle: () =>
+							edit((draft) => {
+								const target = draftSlots(draft).find((candidate) => candidate.id === slot.id);
+								if (target) target.bypassed = !target.bypassed;
+							}, true),
+						onToggleActive: () =>
+							edit((draft) => {
+								const target = draftSlots(draft).find((candidate) => candidate.id === slot.id);
+								if (target) target.enabled = !target.enabled;
+							}, true),
+					},
+		);
+	const insertHandlers = (
+		slots: Array<MixerProfileInsertSlot>,
+		draftSlots: (draft: MixerProfileLike) => Array<MixerProfileInsertSlot>,
+		capacity: number,
+	) => ({
+		onAddBuiltinInsert: (kind: BuiltinInsertKind) =>
+			edit((draft) => {
+				const target = draftSlots(draft);
+				if (occupiedInsertCount(target) >= capacity) return;
+				const emptyIndex = target.findIndex((x) => isEmptyInsertSlot(x));
+				placeInsertAt(
+					target,
+					emptyIndex >= 0 ? emptyIndex : target.length,
+					{
+						id: `slot-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+						name: BUILTIN_INSERT_NAMES[kind],
+						enabled: true,
+						bypassed: false,
+						classId: null,
+						path: '',
+						stateBase64: null,
+						builtinKind: kind,
+						builtinParams: builtinInsertDefaults(kind),
+					},
+					makeEmptySlot,
+					capacity,
+				);
+			}, true),
+		pluginChoices,
+		pluginCatalogLoading: pluginLoading,
+		pluginCatalogError: pluginError,
+		pluginCatalogScanned: pluginScanned,
+		onScanPlugins: () => void scanPlugins(),
+		onInsertPlugin: (index: number, choiceId: string) => {
+			const slot = makeSlot(choiceId);
+			if (slot == null) {
+				setEditorNote('WaveShellファイル自体は挿入できません。個別プラグインを選んでください。');
+				return;
+			}
+			void clearBlacklistMain(slot).then(() => {
+				edit((draft) => {
+					clearBlacklistForChoice(draft, slot);
+					placeInsertAt(draftSlots(draft), index, slot, makeEmptySlot, capacity);
+				}, true);
+			});
+		},
+		onReplaceInsert: (index: number, choiceId: string) => {
+			const slot = makeSlot(choiceId);
+			if (slot == null) return;
+			void clearBlacklistMain(slot).then(() => {
+				edit((draft) => {
+					clearBlacklistForChoice(draft, slot);
+					const target = draftSlots(draft);
+					if (target[index]) target[index] = {...slot, bypassed: target[index].bypassed, enabled: true};
+				}, true);
+			});
+		},
+		onRemoveInsert: (index: number) =>
+			edit((draft) => {
+				removeInsertAt(draftSlots(draft), index, makeEmptySlot);
+			}, true),
+		onDuplicateInsert: (index: number) =>
+			edit((draft) => {
+				const target = draftSlots(draft);
+				const src = target[index];
+				if (src == null || isEmptyInsertSlot(src)) return;
+				const copy = {...JSON.parse(JSON.stringify(src)), id: `slot-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`};
+				const nextEmpty = target.findIndex((x, i) => i > index && isEmptyInsertSlot(x));
+				placeInsertAt(target, nextEmpty >= 0 ? nextEmpty : index + 1, copy, makeEmptySlot, capacity);
+			}, true),
+		onCloseInsertEditor: (index: number) => {
+			const slot = slots[index];
+			if (slot == null) return;
+			const api = (window as unknown as {fluxerStudio?: {closeEditor?: (id: string) => Promise<unknown>}}).fluxerStudio;
+			void api?.closeEditor?.(slot.id);
+		},
+		onOpenInsertEditor: (index: number) => {
+			const slot = slots[index];
+			if (slot == null || slot.builtinKind != null || isEmptyInsertSlot(slot)) return;
+			const api = (window as unknown as {fluxerStudio?: {openEditor?: (id: string) => Promise<{ok: boolean; error?: string; note?: string}>}}).fluxerStudio;
+			if (api?.openEditor == null) {
+				setEditorNote('エディタはデスクトップ版でのみ開けます。');
+				return;
+			}
+			void api
+				.openEditor(slot.id)
+				.then((r) => setEditorNote(r.ok ? (r.note ?? null) : `エディタを開けませんでした: ${r.error ?? 'エンジン停止中／未ロードの可能性'}`))
+				.catch((e) => setEditorNote(`エディタを開けませんでした: ${e instanceof Error ? e.message : String(e)}`));
+		},
+		onInsertParamChange: (index: number, key: string, value: number | boolean) =>
+			edit((draft) => {
+				const target = draftSlots(draft)[index];
+				if (target == null || target.builtinKind == null) return;
+				target.builtinParams = {...builtinInsertDefaults(target.builtinKind), ...target.builtinParams, [key]: value};
+			}),
+		onCopyInsert: (fromIndex: number, toIndex: number) =>
+			edit((draft) => {
+				const target = draftSlots(draft);
+				const src = target[fromIndex];
+				if (src == null || isEmptyInsertSlot(src)) return;
+				placeInsertAt(
+					target,
+					toIndex,
+					{...JSON.parse(JSON.stringify(src)), id: `slot-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`},
+					makeEmptySlot,
+					capacity,
+				);
+			}, true),
+		insertAddDisabled: occupiedInsertCount(slots) >= capacity,
+		onReorderInsert: (fromIndex: number, toIndex: number) =>
+			edit((draft) => {
+				moveInsert(draftSlots(draft), fromIndex, toIndex, makeEmptySlot, capacity);
+			}, true),
+	});
+	const voiceDraftSlots = (draft: MixerProfileLike): Array<MixerProfileInsertSlot> =>
+		draft.voiceFx.vst3Slots ?? (draft.voiceFx.vst3Slots = []);
+	const masterDraftSlots = (draft: MixerProfileLike): Array<MixerProfileInsertSlot> =>
+		draft.masterInserts ?? (draft.masterInserts = []);
+	const masterSlots = (profile.masterInserts ?? []).slice(0, MASTER_INSERT_CAPACITY);
+	const masterInserts: Array<MixerInsertSlot> = buildInsertSlots(masterSlots, masterDraftSlots);
+	while (masterInserts.length < MASTER_INSERT_CAPACITY) masterInserts.push({label: '—', empty: true});
+
+	// Sends exclude the main-output route (edited in I/O OUT) so one
+	// route never has two editors. The monitor route IS a send (its
+	// gain is edited in the send slot; the I button toggles it).
 	const sendSlotCountFor = (fromId: string) =>
-		sendSlotDisplayCount(profile.routes.filter((route) => route.fromId === fromId).length);
+		sendSlotDisplayCount(
+			profile.routes.filter((route) => route.fromId === fromId && route.mainOutput !== true).length,
+		);
+
+	const mainRouteFor = (fromId: string) =>
+		profile.routes.find((route) => route.fromId === fromId && route.mainOutput === true);
+	const monitorRouteFor = (fromId: string) =>
+		profile.routes.find(
+			(route) => route.fromId === fromId && route.toId === 'local-monitor' && route.mainOutput !== true,
+		);
+	const mainOutputOptions = [
+		{value: '', label: '—'},
+		...profile.buses.map((bus) => ({value: bus.id, label: bus.name})),
+		...DESTINATION_IDS.map((id) => ({value: id, label: DESTINATION_LABELS[id] as string})),
+	];
+	/** Retarget/create/remove the main-output route for each fromId. */
+	const setMainOutput = (fromIds: Array<string>, toId: string) =>
+		edit((draft) => {
+			for (const fromId of fromIds) {
+				const main = draft.routes.find((r) => r.fromId === fromId && r.mainOutput === true);
+				if (toId === '') {
+					if (main) main.mainOutput = false;
+					continue;
+				}
+				const existingSend = draft.routes.find(
+					(r) => r.fromId === fromId && r.toId === toId && r !== main,
+				);
+				if (main) {
+					// Promoting a send target: drop the duplicate send,
+					// retarget the main route (gain/enabled preserved).
+					if (existingSend) draft.routes = draft.routes.filter((r) => r !== existingSend);
+					main.toId = toId;
+					main.enabled = true;
+				} else if (existingSend) {
+					existingSend.mainOutput = true;
+					existingSend.enabled = true;
+				} else {
+					draft.routes.push({
+						id: `route-${fromId}-${toId}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+						fromId,
+						toId,
+						enabled: true,
+						gainDb: 0,
+						preFader: false,
+						followMainPan: true,
+						pan: 0,
+						muted: false,
+						mainOutput: true,
+					});
+				}
+			}
+		}, true);
+	const ioOutputHandlers = (fromId: string) => ({
+		ioOutputValue: mainRouteFor(fromId)?.toId ?? '',
+		ioOutputOptions: mainOutputOptions,
+		onIoOutputChange: (toId: string, scope?: 'all' | 'selected') =>
+			setMainOutput(
+				scope == null
+					? [fromId]
+					: [...profile.strips.map((x) => x.sourceId), ...profile.buses.map((x) => x.id)].filter(
+							(id) => scope === 'all' || selectedIds.has(id),
+						),
+				toId,
+			),
+	});
+	/** Input monitor (I): a pre-fader route to local-monitor. */
+	const monitorHandlers = (fromId: string) => {
+		const route = monitorRouteFor(fromId);
+		return {
+			monitor: route != null && route.enabled && route.muted !== true,
+			onMonitorChange: (on: boolean) =>
+				edit((draft) => {
+					const existing = draft.routes.find(
+						(r) => r.fromId === fromId && r.toId === 'local-monitor' && r.mainOutput !== true,
+					);
+					if (existing) {
+						existing.enabled = on;
+						existing.muted = false;
+					} else if (on) {
+						draft.routes.push({
+							id: `route-${fromId}-local-monitor-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+							fromId,
+							toId: 'local-monitor',
+							enabled: true,
+							gainDb: 0,
+							preFader: true,
+							followMainPan: true,
+							pan: 0,
+							muted: false,
+						});
+					}
+				}, true),
+		};
+	};
 
 	const sendsFor = (fromId: string): Array<MixerSendSlot> =>
 		profile.routes
-			.filter((route) => route.fromId === fromId)
+			.filter((route) => route.fromId === fromId && route.mainOutput !== true)
 			.map((route) => {
 				const loop =
 					route.enabled && !route.muted
@@ -3347,28 +3565,7 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 				// empty slots); ChannelStrip also refuses to render the
 				// section for any non-voice kind.
 				const inserts: Array<MixerInsertSlot> = isVoice
-					? vst3Slots.slice(0, INSERT_CHAIN_CAPACITY).map((slot) => isEmptyInsertSlot(slot) ? {label: '—', empty: true} : ({
-							id: slot.id,
-							builtinKind: slot.builtinKind ?? undefined,
-							builtinParams: slot.builtinParams,
-							label:
-								slot.builtinKind != null ? BUILTIN_INSERT_NAMES[slot.builtinKind] : slot.name,
-							bypassed: slot.bypassed,
-							inactive: !slot.enabled,
-							badge: slot.builtinKind != null ? '内蔵' : undefined,
-							gr: levels?.builtinGr?.find((entry) => entry.slotId === slot.id),
-							title: slot.name,
-							onToggle: () =>
-								edit((draft) => {
-									const target = (draft.voiceFx.vst3Slots ?? []).find((s) => s.id === slot.id);
-									if (target) target.bypassed = !target.bypassed;
-								}, true),
-							onToggleActive: () =>
-								edit((draft) => {
-									const target = (draft.voiceFx.vst3Slots ?? []).find((s) => s.id === slot.id);
-									if (target) target.enabled = !target.enabled;
-								}, true),
-						}))
+					? buildInsertSlots(vst3Slots.slice(0, INSERT_CHAIN_CAPACITY), voiceDraftSlots)
 					: [];
 				if (isVoice) {
 					while (inserts.length < insertSlotDisplayCount(vst3Slots.length)) inserts.push({label: '—', empty: true});
@@ -3427,13 +3624,26 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 								disabled={shareInputs == null || (captureInputs.length === 0 && currentInList)}
 								onChange={(event) => {
 									const deviceId = event.target.value === '' ? null : event.target.value;
+									const chosen = captureInputs.find((input) => input.id === deviceId);
 									edit((draft) => {
 										draft.voiceFx.inputDeviceId = deviceId;
 										const target = draft.sources.find(
 											(candidate) => candidate.id === strip.sourceId,
 										);
-										if (target) target.deviceId = deviceId;
+										if (target) {
+											target.deviceId = deviceId;
+											target.deviceName = chosen?.name ?? null;
+										}
 									}, true);
+									// Sync the standard mic selection by NAME (IDs are
+									// different namespaces); ambiguous = badge, no guess.
+									if (chosen != null) {
+										void syncStudioMicToStandard(chosen.name).then((match) => {
+											if (match?.kind === 'ambiguous') {
+												setEditorNote(ambiguousMicBadge(chosen.name, match.count));
+											}
+										});
+									}
 								}}
 								data-flx="voice.mixer.strip.io-input-select"
 							>
@@ -3442,7 +3652,7 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 								</option>
 								{!currentInList && currentMicId != null && (
 									<option value={currentMicId} data-flx="voice.mixer.strip.io-input-option">
-										現在: {source?.trackName || currentMicId}（一覧に未検出）
+										現在: {source?.deviceName || currentMicId}（一覧に未検出）
 									</option>
 								)}
 								{captureInputs.map((input) => (
@@ -3479,7 +3689,7 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 					} else if (source?.deviceId != null && source.deviceId !== '') {
 						const found = inputs.find((input) => input.id === source.deviceId);
 						currentValue = found != null ? `${found.group}:${found.id}` : `capture:${source.deviceId}`;
-						currentLabel = found?.name ?? source.trackName ?? source.deviceId;
+						currentLabel = found?.name ?? source.deviceName ?? source.deviceId;
 					}
 					const currentInList = inputs.some(
 						(input) => `${input.group}:${input.id}` === currentValue,
@@ -3530,7 +3740,7 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 											target.inputKind = selection.inputKind;
 											target.targetProcessId = selection.targetProcessId;
 											target.targetProcessName = selection.targetProcessName;
-											target.trackName = chosen.name;
+											target.deviceName = chosen.name;
 											// Primary keeps its DAW出力共有 name
 											// (settings preset); extra inputs are
 											// named after the chosen endpoint.
@@ -3597,50 +3807,10 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 						}}
 						inserts={inserts}
 						insertNote={undefined}
-						onAddBuiltinInsert={
-							isVoice
-								? (kind) =>
-										edit((draft) => {
-											const slots = draft.voiceFx.vst3Slots ?? (draft.voiceFx.vst3Slots = []);
-											if (occupiedInsertCount(slots) >= 16) return;
-											placeInsertAt(slots, slots.findIndex((x) => isEmptyInsertSlot(x)) >= 0 ? slots.findIndex((x) => isEmptyInsertSlot(x)) : slots.length, {
-												id: `slot-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-												name: BUILTIN_INSERT_NAMES[kind],
-												enabled: true,
-												bypassed: false,
-												classId: null,
-												path: '',
-												stateBase64: null,
-												builtinKind: kind,
-												builtinParams: builtinInsertDefaults(kind),
-											}, makeEmptySlot);
-										}, true)
-								: undefined
-						}
-						pluginChoices={isVoice ? pluginChoices : undefined}
-						pluginCatalogLoading={pluginLoading}
-						pluginCatalogError={pluginError}
-						pluginCatalogScanned={pluginScanned}
-						onScanPlugins={isVoice ? () => void scanPlugins() : undefined}
-						onInsertPlugin={isVoice ? (index, choiceId) => {const slot = makeSlot(choiceId); if (slot == null) {setEditorNote('WaveShellファイル自体は挿入できません。個別プラグインを選んでください。'); return;} edit((draft) => {clearBlacklistForChoice(draft, slot); const slots = draft.voiceFx.vst3Slots ?? (draft.voiceFx.vst3Slots = []); placeInsertAt(slots, index, slot, makeEmptySlot);}, true);} : undefined}
-						onReplaceInsert={isVoice ? (index, choiceId) => {const slot = makeSlot(choiceId); if (slot == null) return; edit((draft) => {clearBlacklistForChoice(draft, slot); const slots = draft.voiceFx.vst3Slots ?? []; if (slots[index]) slots[index] = {...slot, bypassed: slots[index].bypassed, enabled: true};}, true);} : undefined}
-						onRemoveInsert={isVoice ? (index) => edit((draft) => {const slots = draft.voiceFx.vst3Slots ?? []; removeInsertAt(slots, index, makeEmptySlot);}, true) : undefined}
-						onDuplicateInsert={isVoice ? (index) => edit((draft) => {const slots = draft.voiceFx.vst3Slots ?? []; const src = slots[index]; if (src == null || isEmptyInsertSlot(src)) return; const copy = {...JSON.parse(JSON.stringify(src)), id: `slot-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`}; const nextEmpty = slots.findIndex((x, i) => i > index && isEmptyInsertSlot(x)); placeInsertAt(slots, nextEmpty >= 0 ? nextEmpty : index + 1, copy, makeEmptySlot);}, true) : undefined}
-						onCloseInsertEditor={isVoice ? (index) => {const slot = vst3Slots[index]; if (slot == null) return; const api = (window as unknown as {fluxerStudio?: {closeEditor?: (id: string) => Promise<unknown>}}).fluxerStudio; void api?.closeEditor?.(slot.id);} : undefined}
-						onOpenInsertEditor={isVoice ? (index) => {const slot = vst3Slots[index]; if (slot == null) return; if (slot.builtinKind != null || isEmptyInsertSlot(slot)) return; const api = (window as unknown as {fluxerStudio?: {openEditor?: (id: string) => Promise<{ok: boolean; error?: string; note?: string}>}}).fluxerStudio; if (api?.openEditor == null) {setEditorNote('エディタはデスクトップ版でのみ開けます。'); return;} void api.openEditor(slot.id).then((r) => setEditorNote(r.ok ? (r.note ?? null) : `エディタを開けませんでした: ${r.error ?? 'エンジン停止中／未ロードの可能性'}`)).catch((e) => setEditorNote(`エディタを開けませんでした: ${e instanceof Error ? e.message : String(e)}`));} : undefined}
-						onInsertParamChange={isVoice ? (index, key, value) => edit((draft) => {const target = (draft.voiceFx.vst3Slots ?? [])[index]; if (target == null || target.builtinKind == null) return; target.builtinParams = {...builtinInsertDefaults(target.builtinKind), ...target.builtinParams, [key]: value};}) : undefined}
+						{...(isVoice
+							? insertHandlers(vst3Slots, voiceDraftSlots, INSERT_CHAIN_CAPACITY)
+							: {pluginCatalogLoading: pluginLoading, pluginCatalogError: pluginError, pluginCatalogScanned: pluginScanned})}
 						warnings={[...(silenceLine != null && isVoice ? [silenceLine] : []), ...(ioInputNote != null ? [ioInputNote] : [])]}
-						onCopyInsert={isVoice ? (fromIndex, toIndex) => edit((draft) => {const slots = draft.voiceFx.vst3Slots ?? []; const src = slots[fromIndex]; if (src == null || isEmptyInsertSlot(src)) return; placeInsertAt(slots, toIndex, {...JSON.parse(JSON.stringify(src)), id: `slot-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`}, makeEmptySlot);}, true) : undefined}
-					insertAddDisabled={occupiedSlots >= 16}
-						onReorderInsert={
-							isVoice
-								? (fromIndex, toIndex) =>
-										edit((draft) => {
-											const slots = draft.voiceFx.vst3Slots ?? [];
-											moveInsert(slots, fromIndex, toIndex, makeEmptySlot);
-										}, true)
-								: undefined
-						}
 						sends={sendsFor(strip.sourceId)}
 						sendSlotCount={sendSlotCountFor(strip.sourceId)}
 						sendDestinations={destinationsFor(strip.sourceId)}
@@ -3648,13 +3818,9 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 						ioInput={source == null ? strip.sourceId : `${source.name}（${source.kind}）`}
 						ioInputSelector={ioInputSelector}
 						ioInputNote={undefined}
-						ioOutputValue={strip.busAssignment}
-						ioOutputOptions={BUS_ASSIGNMENTS}
-						onIoOutputChange={(busAssignment, scope) => scope == null ? patchStrip({busAssignment}, true) : edit((draft) => {for (const x of draft.strips) if (scope === 'all' || selectedIds.has(x.sourceId)) x.busAssignment = busAssignment;}, true)}
+						{...ioOutputHandlers(strip.sourceId)}
 						groupId={strip.groupId ?? null}
 						onGroupChange={(groupId) => patchStrip({groupId}, true)}
-						monitorGainDb={strip.monitorGainDb}
-						onMonitorGainChange={(monitorGainDb) => patchStrip({monitorGainDb})}
 						stateLines={[engineLine, sourceState]}
 						inputEnabled={source?.enabled ?? true}
 						inputEnabledLabel="In"
@@ -3693,8 +3859,7 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 						onSoloChange={(solo) => patchStrip({solo}, true)}
 						soloSafe={strip.soloSafe === true}
 						onSoloSafeChange={(soloSafe) => patchStrip({soloSafe}, true)}
-						monitor={strip.monitor}
-						onMonitorChange={(monitor) => patchStrip({monitor}, true)}
+						{...monitorHandlers(strip.sourceId)}
 						trackColor={strip.color ?? null}
 						onTrackColorChange={(color) => patchStrip({color}, true)}
 						inactive={strip.inactive === true}
@@ -3707,15 +3872,14 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 											const target = draft.sources.find((candidate) => candidate.id === source.id);
 											if (target) {
 												target.name = name;
-												target.trackName = name;
 											}
 										}, true)
 						}
 						frozen={isVoice && settings.mixerFrozenInsertEnabled != null}
 						onToggleFreeze={isVoice ? () => edit((draft) => {
 							const slots = draft.voiceFx.vst3Slots ?? [];
-							if (draft.settings.mixerFrozenInsertEnabled == null) {draft.settings.mixerFrozenInsertEnabled = slots.map((x) => x.enabled); for (const x of slots) x.enabled = false;}
-							else {const saved = draft.settings.mixerFrozenInsertEnabled; slots.forEach((x, i) => {x.enabled = saved[i] ?? x.enabled;}); draft.settings.mixerFrozenInsertEnabled = null;}
+							if (draft.settings.mixerFrozenInsertEnabled == null) {draft.settings.mixerFrozenInsertEnabled = Object.fromEntries(slots.map((x) => [x.id, x.enabled])); for (const x of slots) x.enabled = false;}
+							else {const saved = draft.settings.mixerFrozenInsertEnabled; for (const x of slots) x.enabled = saved[x.id] ?? x.enabled; draft.settings.mixerFrozenInsertEnabled = null;}
 						}, true) : undefined}
 						onMoveTrack={(direction) => moveStrip(stripIndex, direction)}
 						onDragTrackStart={() => setDragTrack({group: 'strip', id: strip.sourceId})}
@@ -3731,9 +3895,6 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 						const target = draft.buses.find((candidate) => candidate.id === bus.id);
 						if (target) Object.assign(target, patch);
 					}, immediate);
-				const outputs = profile.routes
-					.filter((route) => route.fromId === bus.id && route.enabled && !route.muted)
-					.map((route) => nameOf(route.toId));
 				const busMeterFeed = (live: MixerLevels): Array<number | null> => {
 					const entry = live.buses?.find((candidate) => candidate.busId === bus.id);
 					return bus.id === 'voice-bus'
@@ -3772,7 +3933,8 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 						sendDestinations={destinationsFor(bus.id)}
 						{...sendHandlers(bus.id)}
 						ioInput={bus.name}
-						ioOutputText={outputs.length > 0 ? outputs.join(' / ') : '—'}
+						{...ioOutputHandlers(bus.id)}
+						{...monitorHandlers(bus.id)}
 						stateLines={[
 							engineLine,
 							bus.soloSafe === true ? 'Safe' : '—',
@@ -3807,7 +3969,7 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 			{['A','B','C'].filter((g) => profile.strips.some((x) => x.groupId === g)).map((g) => {
 				const members = profile.strips.filter((x) => x.groupId === g);
 				const vcaGain = settings.mixerVcaGainDb?.[g] ?? 0;
-				return (<ChannelStrip key={`vca-${g}`} {...view} name={`VCA ${g}`} typeLabel="VCA" kind="vca" showSends={false} inserts={[]} sends={[]} sendSlotCount={0} sendDestinations={[]} ioInput={g} ioOutputText="—" stateLines={[]} pan={0} onPanChange={() => undefined} gainDb={vcaGain} onGainChange={(next) => edit((draft) => {const delta = next - (draft.settings.mixerVcaGainDb?.[g] ?? 0); draft.settings.mixerVcaGainDb = {...draft.settings.mixerVcaGainDb, [g]: next}; for (const m of draft.strips) if (m.groupId === g) m.gainDb = clamp(round1(m.gainDb + delta), -60, 12);})} levelsDb={[null]} muted={members.every((m) => m.muted)} onMuteChange={(muted) => edit((draft) => {for (const m of draft.strips) if (m.groupId === g) m.muted = muted;}, true)} solo={members.some((m) => m.solo)} onSoloChange={(solo) => edit((draft) => {for (const m of draft.strips) if (m.groupId === g) m.solo = solo;}, true)} />);
+				return (<ChannelStrip key={`vca-${g}`} {...view} name={`VCA ${g}`} typeLabel="VCA" kind="vca" showSends={false} inserts={[]} sends={[]} sendSlotCount={0} sendDestinations={[]} ioInput={g} ioOutputText="—" stateLines={[]} gainDb={vcaGain} onGainChange={(next) => edit((draft) => {draft.settings.mixerVcaGainDb = {...draft.settings.mixerVcaGainDb, [g]: next};})} levelsDb={[null]} muted={members.every((m) => m.muted)} onMuteChange={(muted) => edit((draft) => {for (const m of draft.strips) if (m.groupId === g) m.muted = muted;}, true)} solo={members.some((m) => m.solo)} onSoloChange={(solo) => edit((draft) => {for (const m of draft.strips) if (m.groupId === g) m.solo = solo;}, true)} />);
 			})}
 			<ChannelStrip
 				{...view}
@@ -3830,12 +3992,6 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 				ioInput="Bus"
 				ioOutputText="Out"
 				stateLines={[engineLine]}
-				pan={settings.masterPan ?? 0}
-				onPanChange={(masterPan) =>
-					edit((draft) => {
-						draft.settings.masterPan = masterPan;
-					})
-				}
 				gainDb={settings.masterGainDb ?? 0}
 				onGainChange={(masterGainDb) =>
 					edit((draft) => {
