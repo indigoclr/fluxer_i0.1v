@@ -455,10 +455,23 @@ interface StudioShareProfile {
 	[key: string]: unknown;
 }
 
+interface ScreenRegionSelectResult {
+	ok: boolean;
+	cancelled?: boolean;
+	error?: string;
+	selection?: {
+		displayId: string;
+		scaleFactor: number;
+		native: {x: number; y: number; width: number; height: number};
+		normalized: {x: number; y: number; width: number; height: number};
+	};
+}
+
 function getStudioShareApi(): {
 	getProfile: () => Promise<unknown>;
 	saveProfile: (profile: unknown) => Promise<unknown>;
 	updateProfile?: (patch: unknown) => Promise<unknown>;
+	selectScreenRegion?: () => Promise<ScreenRegionSelectResult>;
 } | null {
 	try {
 		const api = (window as unknown as {fluxerStudio?: Record<string, unknown>}).fluxerStudio;
@@ -467,6 +480,7 @@ function getStudioShareApi(): {
 				getProfile: () => Promise<unknown>;
 				saveProfile: (profile: unknown) => Promise<unknown>;
 				updateProfile?: (patch: unknown) => Promise<unknown>;
+				selectScreenRegion?: () => Promise<ScreenRegionSelectResult>;
 			};
 		}
 	} catch {
@@ -1426,37 +1440,73 @@ const ScreenSharePickerModalLoadedContent = observer(
 				setStudioBusy(false);
 			}
 		}, []);
-		const handleRegionStart = useCallback(
-			async (cardId: string) => {
-				if (pendingSelectionIdRef.current) return;
-				pendingSelectionIdRef.current = cardId;
-				setPendingSelectionId(cardId);
-				try {
-					await patchStudioShareProfile((profile) => {
-						if (profile.settings) profile.settings.screenShareRegionEnabled = true;
-					});
-					const source = desktopSourcesRef.current.find((item) => item.id === cardId);
-					const didSelect =
-						mode === 'switch'
-							? await switchConfiguredDisplayScreenShare(cardId, {
-									preferredDisplaySurface: 'monitor',
-									isOwnWindow: source?.isOwnWindow === true,
-								})
-							: await startConfiguredDisplayScreenShare(cardId, {
-									preferredDisplaySurface: 'monitor',
-									isOwnWindow: source?.isOwnWindow === true,
-								});
-					if (didSelect) ModalCommands.pop();
-				} catch (error) {
-					logger.warn('Region share start failed', {error, cardId});
-				} finally {
-					pendingSelectionIdRef.current = null;
-					setPendingSelectionId(null);
+		// Screenshot-style region share: drag a frame on the actual
+	// display (overlay dims everything outside it), confirm there,
+	// then start the cropped share of that display. Cancel returns
+	// to this picker untouched; nothing is shared on cancel.
+	const handleRegionDragStart = useCallback(async () => {
+		if (pendingSelectionIdRef.current) return;
+		const api = getStudioShareApi();
+		if (typeof api?.selectScreenRegion !== 'function') {
+			setRegionError('この環境ではドラッグ範囲指定を使えません。');
+			return;
+		}
+		pendingSelectionIdRef.current = 'region';
+		setPendingSelectionId('region');
+		setRegionError(null);
+		try {
+			const result = await api.selectScreenRegion();
+			if (!result.ok || result.selection == null) {
+				if (!result.cancelled) {
+					setRegionError(result.error ?? '範囲指定に失敗しました。');
 				}
-			},
-			[mode],
-		);
-		const handleSettingsClick = useCallback(
+				return;
+			}
+			const {selection} = result;
+			const source = desktopSourcesRef.current.find(
+				(item) => isDisplaySource(item) && item.display_id === selection.displayId,
+			);
+			if (source == null) {
+				setRegionError('指定した画面が見つかりません。画面一覧を更新して再度お試しください。');
+				void loadDesktopSources({force: true, silent: true});
+				return;
+			}
+			await patchStudioShareProfile((profile) => {
+				if (!profile.settings) return;
+				profile.settings.screenShareRegionEnabled = true;
+				profile.settings.screenShareRegionX = selection.native.x;
+				profile.settings.screenShareRegionY = selection.native.y;
+				profile.settings.screenShareRegionWidth = selection.native.width;
+				profile.settings.screenShareRegionHeight = selection.native.height;
+				profile.settings.screenShareRegionDisplayId = selection.displayId;
+				profile.settings.screenShareRegionScaleFactor = selection.scaleFactor;
+				profile.settings.screenShareRegionNormalized = selection.normalized;
+			});
+			const didSelect =
+				mode === 'switch'
+					? await switchConfiguredDisplayScreenShare(source.id, {
+							preferredDisplaySurface: 'monitor',
+							isOwnWindow: source.isOwnWindow === true,
+						})
+					: await startConfiguredDisplayScreenShare(source.id, {
+							preferredDisplaySurface: 'monitor',
+							isOwnWindow: source.isOwnWindow === true,
+						});
+			if (didSelect) {
+				ModalCommands.pop();
+			} else {
+				setRegionError('範囲共有を開始できませんでした。');
+				setStudioProfile(await loadStudioShareProfile());
+			}
+		} catch (error) {
+			logger.warn('Region drag share failed', {error});
+			setRegionError('範囲指定に失敗しました。');
+		} finally {
+			pendingSelectionIdRef.current = null;
+			setPendingSelectionId(null);
+		}
+	}, [loadDesktopSources, mode]);
+	const handleSettingsClick = useCallback(
 			(event: ReactMouseEvent<HTMLButtonElement>) => {
 				ContextMenuCommands.openAboveElementBottomRight(event, () => (
 					<StreamSettingsMenuContent
@@ -1613,30 +1663,68 @@ const ScreenSharePickerModalLoadedContent = observer(
 		if (activeTab === 'studio') {
 			const settings = studioProfile?.settings ?? {};
 			const scenes = Array.isArray(studioProfile?.scenes) ? studioProfile.scenes : [];
+			// Last framed region preview: the display thumbnail cropped
+			// by the same normalized fractions the share will apply.
+			const regionNormalized = settings.screenShareRegionNormalized as
+				| {x: number; y: number; width: number; height: number}
+				| null
+				| undefined;
+			const regionSource = desktopSources.find(
+				(item) => isDisplaySource(item) && item.display_id === settings.screenShareRegionDisplayId,
+			);
+			const regionPreview =
+				regionNormalized != null &&
+				regionNormalized.width > 0 &&
+				regionNormalized.height > 0 &&
+				typeof settings.screenShareRegionWidth === 'number' ? (
+					<div data-flx="voice.screen-share-picker-modal.studio.region-preview">
+						<div
+							className={styles.regionPreview}
+							style={{
+								aspectRatio: `${String(settings.screenShareRegionWidth)} / ${String(settings.screenShareRegionHeight)}`,
+								backgroundImage:
+									regionSource?.thumbnailDataUrl != null && isUsableImageDataUrl(regionSource.thumbnailDataUrl)
+										? `url(${regionSource.thumbnailDataUrl})`
+										: undefined,
+								backgroundSize: `${100 / regionNormalized.width}% ${100 / regionNormalized.height}%`,
+								backgroundPosition: `${regionNormalized.width >= 1 ? 0 : (regionNormalized.x / (1 - regionNormalized.width)) * 100}% ${
+									regionNormalized.height >= 1 ? 0 : (regionNormalized.y / (1 - regionNormalized.height)) * 100
+								}%`,
+							}}
+							data-flx="voice.screen-share-picker-modal.studio.region-preview-image"
+						/>
+						<div className={styles.stateTitle} data-flx="voice.screen-share-picker-modal.studio.region-preview-size">
+							前回の範囲 {String(settings.screenShareRegionWidth)} × {String(settings.screenShareRegionHeight)} px
+							{regionSource != null ? `（${regionSource.name}）` : ''}
+						</div>
+					</div>
+				) : null;
 			pickerContent = (
 				<div className={styles.state} data-flx="voice.screen-share-picker-modal.studio">
 					<div className={styles.stateHeading} data-flx="voice.screen-share-picker-modal.studio.region-heading">
 						範囲
 					</div>
-					<div className={styles.stateActions} data-flx="voice.screen-share-picker-modal.studio.region-actions">
-						{displayCards.length === 0 ? (
-							<span data-flx="voice.screen-share-picker-modal.studio.region-empty">画面なし</span>
-						) : (
-							displayCards.map((card) => (
-								<Button
-									key={card.id}
-									variant="secondary"
-									disabled={pendingSelectionId != null}
-									submitting={pendingSelectionId === card.id}
-									onClick={() => void handleRegionStart(card.id)}
-									data-flx="voice.screen-share-picker-modal.studio.region-start"
-								>
-									{card.title}
-								</Button>
-							))
-						)}
+					<div className={styles.stateTitle} data-flx="voice.screen-share-picker-modal.studio.region-note">
+					スクリーンショットのように、画面上でドラッグして枠を指定します。
+				</div>
+				<div className={styles.stateActions} data-flx="voice.screen-share-picker-modal.studio.region-actions">
+					<Button
+						variant="primary"
+						disabled={pendingSelectionId != null}
+						submitting={pendingSelectionId === 'region'}
+						onClick={() => void handleRegionDragStart()}
+						data-flx="voice.screen-share-picker-modal.studio.region-drag-start"
+					>
+						ドラッグで範囲を指定
+					</Button>
+				</div>
+				{regionError != null && (
+					<div className={styles.stateTitle} role="alert" data-flx="voice.screen-share-picker-modal.studio.region-error">
+						{regionError}
 					</div>
-					<div className={styles.stateHeading} data-flx="voice.screen-share-picker-modal.studio.scene-heading">
+				)}
+				{regionPreview}
+				<div className={styles.stateHeading} data-flx="voice.screen-share-picker-modal.studio.scene-heading">
 						シーン
 					</div>
 					<div className={styles.stateActions} data-flx="voice.screen-share-picker-modal.studio.scene-actions">
