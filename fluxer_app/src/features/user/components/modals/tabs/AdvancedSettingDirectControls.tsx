@@ -103,7 +103,6 @@ export const DIRECT_CONTROL_ITEM_IDS = new Set([
 	'accessibility-stay-interactive-unfocused',
 	'advanced-native-title-bar',
 	'advanced-hardware-acceleration',
-	'advanced-automatic-updates',
 	'desktop-source-maps',
 ]);
 
@@ -144,7 +143,6 @@ export const COMPACT_SWITCH_CONTROL_ITEM_IDS = new Set([
 	'accessibility-stay-interactive-unfocused',
 	'advanced-native-title-bar',
 	'advanced-hardware-acceleration',
-	'advanced-automatic-updates',
 	'desktop-source-maps',
 ]);
 
