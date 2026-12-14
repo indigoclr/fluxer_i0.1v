@@ -46,10 +46,6 @@
 	background-color: var(--background-tertiary);
 }
 
-.iconContainerSuccess {
-	background-color: #22c55e;
-}
-
 .actionIcon {
 	color: white;
 }
