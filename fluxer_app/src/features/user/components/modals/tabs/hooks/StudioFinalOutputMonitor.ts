@@ -1,11 +1,20 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 /**
- * Mic-test final-output monitor: plays the native engine's Mix bus
- * (bus 1, post insert-chain / mixer / master) so the user hears
- * exactly what will be sent, not the raw microphone. Falls back to
- * the standard mic graph when the studio bridge is unavailable.
+ * Mic-test final-output monitor: plays the native engine's monitor
+ * bus (reserved bus 255: Mix final output with the voice destination
+ * folded in, post insert-chain / mixer / master) so the user hears
+ * exactly what will be sent, not the raw microphone. Bus 255 is
+ * monitor-only and never published, so the test return works during
+ * a call/share/Discord sending without contaminating the Mix track.
+ * Falls back to the standard mic graph when the studio bridge is
+ * unavailable, the context cannot run, or the selected output
+ * device cannot be routed (never silently plays to the wrong
+ * device while reporting success).
  */
+
+/** Reserved engine PCM bus for the mic-test monitor. */
+export const FINAL_OUTPUT_MONITOR_BUS = 255;
 
 interface StudioPcmFrame {
 	bus: number;
@@ -45,10 +54,16 @@ export interface FinalOutputMonitor {
 export async function startFinalOutputMonitor(options: {
 	outputGain: number;
 	delaySeconds: number;
+	/** Selected standard output device; ''/'default' = system default. */
+	outputDeviceId?: string;
 }): Promise<FinalOutputMonitor | null> {
 	const globals = window as unknown as StudioGlobals;
 	if (globals.fluxerStudio == null || globals.fluxerStudioPcm == null) return null;
+	const sinkId =
+		options.outputDeviceId == null || options.outputDeviceId === 'default' ? '' : options.outputDeviceId;
 	const context = new AudioContext({sampleRate: 48000, latencyHint: 'interactive'});
+	let element: HTMLAudioElement | null = null;
+	let elementDestination: MediaStreamAudioDestinationNode | null = null;
 	try {
 		const blob = new Blob([WORKLET_SOURCE], {type: 'application/javascript'});
 		const url = URL.createObjectURL(blob);
@@ -68,16 +83,51 @@ export async function startFinalOutputMonitor(options: {
 		node.connect(analyser);
 		analyser.connect(delay);
 		delay.connect(gain);
-		gain.connect(context.destination);
+		// Route to the SELECTED output device. Previously the monitor
+		// always played to the system default destination, so with a
+		// non-default output (e.g. an audio interface) the mic-test
+		// return was inaudible while the test reported running.
+		let routed = false;
+		if (sinkId !== '') {
+			const sinkable = context as AudioContext & {setSinkId?: (id: string) => Promise<void>};
+			if (typeof sinkable.setSinkId === 'function') {
+				try {
+					await sinkable.setSinkId(sinkId);
+					routed = true;
+				} catch {
+					routed = false;
+				}
+			}
+			if (!routed) {
+				// Media-element route (same as the standard mic graph).
+				elementDestination = context.createMediaStreamDestination();
+				elementDestination.channelCount = 2;
+				elementDestination.channelCountMode = 'explicit';
+				elementDestination.channelInterpretation = 'speakers';
+				element = new Audio();
+				element.autoplay = true;
+				element.muted = false;
+				element.volume = 1;
+				element.srcObject = elementDestination.stream;
+				if (typeof element.setSinkId !== 'function') throw new Error('setSinkId unavailable');
+				await element.setSinkId(sinkId);
+				gain.connect(elementDestination);
+				await element.play();
+				routed = true;
+			}
+		}
+		if (!routed) gain.connect(context.destination);
 		if (context.state === 'suspended') await context.resume().catch(() => undefined);
+		// A suspended/interrupted context plays nothing; do not claim
+		// the final-output path and block the standard fallback.
+		if (context.state !== 'running') throw new Error(`AudioContext not running (${context.state})`);
 		let resolveReady: (value: boolean) => void = () => undefined;
 		const ready = new Promise<boolean>((resolve) => {
 			resolveReady = resolve;
 		});
 		const timeout = setTimeout(() => resolveReady(false), 2500);
 		const unsubscribe = globals.fluxerStudioPcm.subscribe((frame) => {
-			// Bus 1 = Mix final output (post chain/mixer/master).
-			if (frame.bus !== 1 || frame.channels !== 2 || frame.sampleRate !== 48000) return;
+			if (frame.bus !== FINAL_OUTPUT_MONITOR_BUS || frame.channels !== 2 || frame.sampleRate !== 48000) return;
 			clearTimeout(timeout);
 			resolveReady(true);
 			node.port.postMessage(frame.samples);
@@ -102,10 +152,28 @@ export async function startFinalOutputMonitor(options: {
 				analyser.disconnect();
 				delay.disconnect();
 				gain.disconnect();
+				if (element != null) {
+					element.pause();
+					element.srcObject = null;
+					element = null;
+				}
+				if (elementDestination != null) {
+					elementDestination.disconnect();
+					elementDestination.stream.getTracks().forEach((track) => track.stop());
+					elementDestination = null;
+				}
 				void context.close().catch(() => undefined);
 			},
 		};
 	} catch {
+		if (element != null) {
+			element.pause();
+			element.srcObject = null;
+		}
+		if (elementDestination != null) {
+			elementDestination.disconnect();
+			elementDestination.stream.getTracks().forEach((track) => track.stop());
+		}
 		await context.close().catch(() => undefined);
 		return null;
 	}
