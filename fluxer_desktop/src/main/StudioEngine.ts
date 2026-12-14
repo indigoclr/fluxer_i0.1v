@@ -55,7 +55,7 @@ export interface StudioEngineSourceLevel {
 	readonly sourceId: string;
 	readonly leftDb: number;
 	readonly rightDb: number;
-	readonly state: 'signal' | 'silent' | 'unrouted' | 'no-input' | 'muted';
+	readonly state: 'signal' | 'silent' | 'unrouted' | 'no-input' | 'muted' | 'inactive';
 	readonly clip?: boolean;
 }
 export interface StudioEngineBusLevel {
@@ -231,7 +231,7 @@ function parseEngineEvent(line: string): StudioEngineEvent | null {
 				liveClip: raw.liveClip === true,
 				...(Array.isArray(raw.sources) ? {sources: raw.sources.filter(isRecord).map((e) => ({
 					sourceId: str(e.sourceId), leftDb: num(e.leftDb), rightDb: num(e.rightDb),
-					state: (['signal','silent','unrouted','no-input','muted'].includes(str(e.state)) ? str(e.state) : 'silent') as StudioEngineSourceLevel['state'], clip: e.clip === true,
+					state: (['signal','silent','unrouted','no-input','muted','inactive'].includes(str(e.state)) ? str(e.state) : 'silent') as StudioEngineSourceLevel['state'], clip: e.clip === true,
 				}))} : {}),
 				...(Array.isArray(raw.buses) ? {buses: raw.buses.filter(isRecord).map((e) => ({
 					busId: str(e.busId), leftDb: num(e.leftDb), rightDb: num(e.rightDb), clip: e.clip === true,
@@ -401,8 +401,10 @@ export class StudioEngine {
 		this.profile = profile;
 		// Slots that are no longer enabled/bypassed-free need re-confirmation
 		// only if they are new; keep confirmations for surviving slot ids.
+		// Bypassed slots stay loaded (only inactive slots unload),
+		// so they need load confirmation / crash suspicion too.
 		const enabledIds = new Set(
-			profile.voiceFx.vst3Slots.filter((slot) => slot.enabled && !slot.bypassed).map((slot) => slot.id),
+			profile.voiceFx.vst3Slots.filter((slot) => slot.enabled).map((slot) => slot.id),
 		);
 		this.confirmedLoadedSlotIds = new Set(
 			[...this.confirmedLoadedSlotIds].filter((slotId) => enabledIds.has(slotId)),
@@ -419,9 +421,14 @@ export class StudioEngine {
 		}
 		if (this.child != null) {
 			this.sendConfigure();
-		} else if (this.desiredRunning && this.restartTimer == null) {
+		} else if (
+			this.desiredRunning &&
+			this.restartTimer == null &&
+			this.restartCount < MAX_RESTARTS
+		) {
 			// During restart backoff a save must not respawn immediately
 			// (crash-loop); the pending restart picks up this profile.
+			// An exhausted restart budget is not reset by saving either.
 			this.spawnEngine();
 		}
 	}
@@ -438,6 +445,23 @@ export class StudioEngine {
 		if (isBuiltinSlot(slot)) {
 			return {ok: false, error: '内蔵プラグインには外部エディタがありません。アプリ内で編集してください。'};
 		}
+		if (slot != null && !slot.enabled) {
+			return {
+				ok: false,
+				error: 'このスロットは無効化（アンロード）されています。再有効化してからエディタを開いてください。',
+			};
+		}
+		if (
+			slot != null &&
+			this.profile != null &&
+			(this.profile.vst3Blacklist.includes(vst3BlacklistKey(slot)) ||
+				(slot.classId != null && this.profile.vst3Blacklist.includes(slot.classId)))
+		) {
+			return {
+				ok: false,
+				error: 'このプラグインはブラックリストに入っています。解除してからエディタを開いてください。',
+			};
+		}
 		if (this.child == null) {
 			if (this.restartTimer != null) {
 				return {ok: false, error: 'エンジン再起動待ちのため、少し待ってから開いてください。'};
@@ -449,6 +473,12 @@ export class StudioEngine {
 				const grace = this.profile?.settings.powerGraceMs ?? 0;
 				this.scheduleShutdown(Math.max(grace, EDITOR_HOLD_MIN_MS));
 			}
+		} else if (!this.desiredRunning) {
+			// Engine already running inside its idle grace period:
+			// opening an editor must extend the hold, or the engine
+			// (and the editor window) dies seconds later.
+			const grace = this.profile?.settings.powerGraceMs ?? 0;
+			this.scheduleShutdown(Math.max(grace, EDITOR_HOLD_MIN_MS));
 		}
 		this.send({type: 'open-editor', slotId});
 		return {ok: true, error: null};
@@ -631,7 +661,16 @@ export class StudioEngine {
 		this.lastError = reason;
 		logger.warn('Studio engine exited unexpectedly', {code, signal, restartCount: this.restartCount});
 		const profile = this.profile;
-		if (profile != null) {
+		// The chain is only loaded while voice capture is needed
+		// (call or monitor UI, voice track not off). Crashes during
+		// share/Discord-only activity must not blacklist plugins
+		// that were never loaded. Bypassed slots ARE loaded, so a
+		// bypassed plugin crashing on load is a suspect too.
+		const voiceStripInactive =
+			profile?.strips.find((strip) => strip.sourceId === 'voice-mic')?.inactive === true;
+		const chainLoaded =
+			(this.activity.inCall || this.activity.studioUiVisible) && !voiceStripInactive;
+		if (profile != null && chainLoaded) {
 			const blacklist = new Set(profile.vst3Blacklist);
 			const unconfirmed = profile.voiceFx.vst3Slots
 				.filter(
@@ -639,7 +678,6 @@ export class StudioEngine {
 						// Built-ins cannot crash on load and are never blacklisted.
 						!isBuiltinSlot(slot) &&
 						slot.enabled &&
-						!slot.bypassed &&
 						!blacklist.has(vst3BlacklistKey(slot)) &&
 						!(slot.classId != null && blacklist.has(slot.classId)) &&
 						!(slot.classId == null && blacklist.has(slot.path)) &&
@@ -726,7 +764,8 @@ export class StudioEngine {
 				for (const slot of event.slots) {
 					if (slot.failed) continue;
 					const profileSlot = this.profile?.voiceFx.vst3Slots.find((c) => c.id === slot.slotId);
-					if (profileSlot == null || !profileSlot.enabled || profileSlot.bypassed) continue;
+					// Bypassed slots are loaded and confirmed too.
+					if (profileSlot == null || !profileSlot.enabled) continue;
 					this.confirmedLoadedSlotIds.add(slot.slotId);
 				}
 				break;
@@ -796,9 +835,17 @@ export class StudioEngine {
 			}
 			this.pcmBuffer = this.pcmBuffer.subarray(PCM_HEADER_BYTES + sampleBytes);
 			if ((bus === PCM_BUS_VOICE && channels !== 1) || (bus === PCM_BUS_LIVE && channels !== 2)) continue;
+			if (frames === 0) continue;
 			const lastSeq = this.lastSeqByBus.get(bus);
-			if (lastSeq != null && seq > lastSeq + 1) this.droppedPcmFrames += seq - lastSeq - 1;
-			if (lastSeq == null || seq > lastSeq) this.lastSeqByBus.set(bus, seq);
+			if (lastSeq != null) {
+				// Signed u32 difference: duplicates and out-of-order
+				// frames are dropped (never replayed into the bridge),
+				// and sequence wrap does not wedge the tracker.
+				const diff = ((seq - lastSeq + 0x80000000) >>> 0) - 0x80000000;
+				if (diff <= 0) continue;
+				if (diff > 1) this.droppedPcmFrames += diff - 1;
+			}
+			this.lastSeqByBus.set(bus, seq);
 			try {
 				if (bus === PCM_BUS_LIVE) this.callbacks.onLivePcm?.(samples);
 				else if (bus === PCM_BUS_VOICE) this.callbacks.onVoicePcm?.(samples);
