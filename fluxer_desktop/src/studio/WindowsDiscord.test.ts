@@ -88,30 +88,29 @@ describe('Discord setup', () => {
 		expect(DISCORD_FIXED_PRESENCE).toEqual({status: 'invisible', activities: []});
 		const profile = defaultStudioProfile();
 		expect(profile.discord.notificationsEnabled).toBe(true);
-		expect(profile.discord.autoLoginEnabled).toBe(true);
+		expect('autoLoginEnabled' in profile.discord).toBe(false);
 		// No presence field exists in the profile: it cannot be changed.
 		expect('presence' in profile.discord).toBe(false);
 	});
 
-	it('keeps notification delivery and auto-login separate', () => {
-		// Legacy: notifications OFF also suppressed auto-login; migration
-		// derives autoLoginEnabled from it so behaviour is preserved.
+	it('merges notification delivery and auto-login, notifications primary', () => {
 		const legacy = migrateStudioProfile({version: 1, discord: {notificationsEnabled: false}});
 		expect(legacy.discord.notificationsEnabled).toBe(false);
-		expect(legacy.discord.autoLoginEnabled).toBe(false);
-		// After migration each switch is independent.
+		expect('autoLoginEnabled' in legacy.discord).toBe(false);
+		// Notifications wins over a conflicting legacy auto-login value.
 		const split = migrateStudioProfile({
 			version: 1,
 			discord: {notificationsEnabled: false, autoLoginEnabled: true},
 		});
 		expect(split.discord.notificationsEnabled).toBe(false);
-		expect(split.discord.autoLoginEnabled).toBe(true);
 		const split2 = migrateStudioProfile({
 			version: 1,
 			discord: {notificationsEnabled: true, autoLoginEnabled: false},
 		});
 		expect(split2.discord.notificationsEnabled).toBe(true);
-		expect(split2.discord.autoLoginEnabled).toBe(false);
+		// Auto-login is only a fallback when notifications was absent.
+		const fallback = migrateStudioProfile({version: 1, discord: {autoLoginEnabled: false}});
+		expect(fallback.discord.notificationsEnabled).toBe(false);
 	});
 
 	it('reports missing setup pieces', () => {
