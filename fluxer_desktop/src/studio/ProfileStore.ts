@@ -83,7 +83,10 @@ const PROFILE_FILE = 'studio-profile.json';
  * disappears from the chain.
  */
 function migratePluginSlot(slot: Vst3PluginSlot): Vst3PluginSlot {
-	if (slot.empty === true) return {...slot, name: '', path: '', classId: null, stateBase64: null, builtinKind: null, enabled: false, bypassed: true};
+	if (slot.empty === true) {
+		const {builtinParams: _emptyParams, ...emptyRest} = slot;
+		return {...emptyRest, name: '', path: '', classId: null, stateBase64: null, builtinKind: null, enabled: false, bypassed: true};
+	}
 	if (isBuiltinPluginKind(slot.builtinKind)) {
 		const kind = slot.builtinKind;
 		return {
@@ -98,9 +101,12 @@ function migratePluginSlot(slot: Vst3PluginSlot): Vst3PluginSlot {
 	}
 	if (slot.builtinKind != null) {
 		const {builtinParams: _droppedParams, ...rest} = slot;
-		return {...rest, builtinKind: null};
+		return {...rest, builtinKind: null, stateBase64: typeof slot.stateBase64 === 'string' ? slot.stateBase64 : null};
 	}
-	return slot;
+	// Plain VST3 slot: stale built-in params and non-string state
+	// never reach the engine.
+	const {builtinParams: _staleParams, ...rest} = slot;
+	return {...rest, stateBase64: typeof slot.stateBase64 === 'string' ? slot.stateBase64 : null};
 }
 
 
@@ -141,6 +147,50 @@ function finiteClamped(value: unknown, fallback: number, min: number, max: numbe
 	return typeof value === 'number' && Number.isFinite(value)
 		? Math.min(max, Math.max(min, value))
 		: fallback;
+}
+
+function boolOr(value: unknown, fallback: boolean): boolean {
+	return typeof value === 'boolean' ? value : fallback;
+}
+function stringOrNull(value: unknown): string | null {
+	return typeof value === 'string' && value !== '' ? value : null;
+}
+function snowflakeOrNull(value: unknown): string | null {
+	return typeof value === 'string' && /^\d{17,20}$/.test(value.trim()) ? value.trim() : null;
+}
+/** Same rule as StudioSecrets.isValidStudioSecretName (kept local:
+ * ProfileStore must not import Electron main modules). */
+function validSecretName(value: unknown): string {
+	return typeof value === 'string' &&
+		/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(value) &&
+		value !== 'constructor' && value !== 'prototype'
+		? value
+		: 'discord-bot-token';
+}
+/**
+ * Editor positions are a maintained feature: every finite saved
+ * position is preserved exactly. Only entries that could never be
+ * a window position (non-finite / non-numeric / absurd magnitude /
+ * prototype keys) are dropped, so a hand-edited profile cannot
+ * send the engine a string coordinate or grow without bound.
+ */
+export function sanitizePluginEditorPositions(
+	raw: unknown,
+): Record<string, {x: number; y: number}> {
+	if (!isRecord(raw)) return {};
+	const out: Record<string, {x: number; y: number}> = {};
+	for (const [slotId, value] of Object.entries(raw)) {
+		if (Object.keys(out).length >= 512) break;
+		if (slotId === '' || slotId.length > 256) continue;
+		if (slotId === '__proto__' || slotId === 'constructor' || slotId === 'prototype') continue;
+		if (!isRecord(value)) continue;
+		const {x, y} = value;
+		if (typeof x !== 'number' || typeof y !== 'number') continue;
+		if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
+		if (Math.abs(x) > 100_000 || Math.abs(y) > 100_000) continue;
+		out[slotId] = {x, y};
+	}
+	return out;
 }
 
 /** Settings keys deleted on migration after any live value is read. */
@@ -257,6 +307,9 @@ function sanitizeShareInputSelection(raw: unknown): Record<string, unknown> | nu
 				: null,
 		targetProcessName:
 			typeof raw.targetProcessName === 'string' && raw.targetProcessName !== '' ? raw.targetProcessName : null,
+		...(typeof raw.channelPairStart === 'number' && Number.isFinite(raw.channelPairStart)
+			? {channelPairStart: Math.min(62, Math.max(0, Math.floor(raw.channelPairStart)))}
+			: {}),
 	};
 }
 
@@ -541,12 +594,29 @@ export function migrateStudioProfile(raw: unknown): StudioProfile {
 						? trackName
 						: null;
 			const {silenceThresholdDb: _deadSilence, legacySilenceThresholdDb: _deadLegacySilence, ...liveSource} = source as typeof source & {silenceThresholdDb?: unknown; legacySilenceThresholdDb?: unknown};
+			const SOURCE_KINDS = ['voice-mic', 'mixer-input', 'display', 'window', 'application-audio', 'system-audio', 'camera', 'microphone'];
 			return {
-				channelPairStart: 0,
-				mono: false,
-				latencyCompensationMs: 0,
-				trackEnabled: true,
 				...liveSource,
+				kind: SOURCE_KINDS.includes(source.kind as string) ? source.kind : 'mixer-input',
+				name: typeof source.name === 'string' && source.name !== '' ? source.name : String(source.id),
+				enabled: source.enabled !== false,
+				deviceId: stringOrNull(source.deviceId),
+				channelPairStart: Math.floor(finiteClamped(source.channelPairStart, 0, 0, 62)),
+				mono: source.mono === true,
+				latencyCompensationMs: finiteClamped(source.latencyCompensationMs, 0, -1000, 1000),
+				inputKind: CAPTURE_INPUT_KINDS.includes(source.inputKind as (typeof CAPTURE_INPUT_KINDS)[number])
+					? source.inputKind
+					: undefined,
+				inputGroup: SHARE_INPUT_GROUPS.includes(source.inputGroup as (typeof SHARE_INPUT_GROUPS)[number])
+					? source.inputGroup
+					: undefined,
+				targetProcessId:
+					typeof source.targetProcessId === 'number' &&
+					Number.isInteger(source.targetProcessId) && source.targetProcessId > 0
+						? source.targetProcessId
+						: null,
+				targetProcessName: stringOrNull(source.targetProcessName),
+				trackEnabled: source.trackEnabled !== false,
 				deviceName,
 				trackName: deviceName != null && trackName === deviceName && source.deviceName == null
 					? ''
@@ -598,6 +668,7 @@ export function migrateStudioProfile(raw: unknown): StudioProfile {
 				muted: strip.muted === true,
 				solo: strip.solo === true,
 				inactive: strip.inactive === true,
+				color: stringOrNull(strip.color),
 				preampPercent: finiteClamped(strip.preampPercent, 100, 0, 398),
 			};
 		}) as unknown as StudioProfile['strips'],
@@ -620,6 +691,8 @@ export function migrateStudioProfile(raw: unknown): StudioProfile {
 			);
 			return {
 				...bus,
+				name: typeof bus.name === 'string' && bus.name !== '' ? bus.name : String(bus.id),
+				color: stringOrNull(bus.color),
 				gainDb: folded.gainDb,
 				pan: folded.pan,
 				panLeft: finiteClamped(bus.panLeft, -1, -1, 1),
@@ -645,6 +718,7 @@ export function migrateStudioProfile(raw: unknown): StudioProfile {
 		},
 		voiceFx: {
 			...merged.voiceFx,
+			inputDeviceId: 'inputDeviceId' in merged.voiceFx ? stringOrNull(merged.voiceFx.inputDeviceId) : undefined,
 			// Single field: voiceFx.bypassed (what the engine reads).
 			// Legacy settings.voiceFxBypassed wins once, then is
 			// deleted; removed Dry/Wet and the legacy processors list
@@ -657,6 +731,11 @@ export function migrateStudioProfile(raw: unknown): StudioProfile {
 			vst3Slots: migrateSlotList(merged.voiceFx.vst3Slots, 1024),
 		},
 	};
+	// Absent stays absent (an explicit undefined key would become
+	// null on the next migration and break save idempotency).
+	if (withDefaults.voiceFx.inputDeviceId === undefined) {
+		delete (withDefaults.voiceFx as {inputDeviceId?: unknown}).inputDeviceId;
+	}
 	delete (withDefaults.voiceFx as {dryWet?: unknown}).dryWet;
 	delete (withDefaults.voiceFx as {legacyDryWet?: unknown}).legacyDryWet;
 	delete (withDefaults.voiceFx as {processors?: unknown}).processors;
@@ -729,18 +808,20 @@ export function migrateStudioProfile(raw: unknown): StudioProfile {
 	};
 	// A token must never ride along in the profile, even if a hand-edited
 	// or imported file contains one.
-	const discord = {...gateMigrated.discord} as Record<string, unknown>;
-	delete discord.token;
-	delete discord.botToken;
-	// Discord-Fluxer bridge was removed (2026-12-14): a legacy
-	// profile's mappings are ignored and dropped on load/save.
-	delete discord.bridgeMappings;
-	// Notification delivery + startup auto-login are one toggle;
-	// notificationsEnabled is primary, legacy autoLoginEnabled dropped.
-	delete discord.autoLoginEnabled;
-	if (typeof discord.notificationsEnabled !== 'boolean') {
-		discord.notificationsEnabled = true;
-	}
+	// Discord config is a closed set: token/bridge/autoLogin legacy
+	// fields and any unknown key (a hand-edited profile must not
+	// smuggle a secret-shaped field back into storage) are dropped,
+	// ids must be snowflakes, and the secret name must be a plain
+	// identifier (see StudioSecrets).
+	const rawDiscord = gateMigrated.discord as unknown as Record<string, unknown>;
+	const discord: Record<string, unknown> = {
+		applicationId: snowflakeOrNull(rawDiscord.applicationId),
+		guildId: snowflakeOrNull(rawDiscord.guildId),
+		voiceChannelId: snowflakeOrNull(rawDiscord.voiceChannelId),
+		tokenSecretName: validSecretName(rawDiscord.tokenSecretName),
+		gainDb: gateMigrated.discord.gainDb,
+		notificationsEnabled: boolOr(rawDiscord.notificationsEnabled, true),
+	};
 	// Legacy blacklist entries were written by the old false-positive
 	// paths (load/scan failure, unconfirmed engine exit) that banned
 	// every enabled plugin at once. Only entries backed by repeated
@@ -751,18 +832,24 @@ export function migrateStudioProfile(raw: unknown): StudioProfile {
 	const crashStrikes: Record<string, number> =
 		gateMigrated.vst3CrashStrikes != null && typeof gateMigrated.vst3CrashStrikes === 'object'
 			? Object.fromEntries(
-					Object.entries(gateMigrated.vst3CrashStrikes as Record<string, unknown>).filter(
-						(entry): entry is [string, number] => typeof entry[1] === 'number' && Number.isFinite(entry[1]),
-					),
+					Object.entries(gateMigrated.vst3CrashStrikes as Record<string, unknown>)
+						.filter(
+							(entry): entry is [string, number] =>
+								entry[0] !== '__proto__' &&
+								typeof entry[1] === 'number' && Number.isFinite(entry[1]) && entry[1] > 0,
+						)
+						.map(([key, count]) => [key, Math.min(999, Math.floor(count))]),
 				)
 			: {};
 	const strikesByLowerKey = new Map(
 		Object.entries(crashStrikes).map(([key, count]) => [key.toLowerCase(), count]),
 	);
-	const vst3Blacklist = (Array.isArray(gateMigrated.vst3Blacklist)
-		? gateMigrated.vst3Blacklist.filter((entry): entry is string => typeof entry === 'string')
-		: []
-	).filter((entry) => (strikesByLowerKey.get(entry.toLowerCase()) ?? 0) >= 2);
+	const vst3Blacklist = [...new Set(
+		(Array.isArray(gateMigrated.vst3Blacklist)
+			? gateMigrated.vst3Blacklist.filter((entry): entry is string => typeof entry === 'string' && entry !== '')
+			: []
+		).filter((entry) => (strikesByLowerKey.get(entry.toLowerCase()) ?? 0) >= 2),
+	)];
 	// --- Duplicate-state unwind (single source of truth per field) ---
 	// Every dead/legacy-backup settings key is deleted here, after
 	// the migrations above read any live value they carried
@@ -774,8 +861,83 @@ export function migrateStudioProfile(raw: unknown): StudioProfile {
 	// load hints (legacyProfileHints), never as stored fields.
 	const cleanSettings = {...gateMigrated.settings} as Record<string, unknown>;
 	for (const key of DEAD_SETTINGS_KEYS) delete cleanSettings[key];
-	if (Array.isArray(cleanSettings.mixerPresets)) {
-		cleanSettings.mixerPresets = cleanSettings.mixerPresets.map(scrubMixerPreset);
+	// Mixer presets are a maintained feature: valid presets pass
+	// through scrubbed; malformed entries (non-string payloads the
+	// loader would choke on) are dropped, never the whole list.
+	cleanSettings.mixerPresets = (Array.isArray(cleanSettings.mixerPresets)
+		? cleanSettings.mixerPresets.map(scrubMixerPreset)
+		: []
+	).filter(
+		(preset): preset is {name: string; stripsJson: string; mixerJson?: string} =>
+			isRecord(preset) &&
+			typeof preset.name === 'string' &&
+			typeof preset.stripsJson === 'string' &&
+			(preset.mixerJson === undefined || typeof preset.mixerJson === 'string'),
+	);
+	// Core settings type/range hardening: a hand-edited or partially
+	// written profile must not hand the engine/UI a string gain, an
+	// unknown tier, or a non-boolean toggle. Valid values are
+	// preserved; invalid ones fall back to the documented default.
+	{
+		const d = defaults.settings;
+		cleanSettings.latencyCompensationMs = finiteClamped(cleanSettings.latencyCompensationMs, d.latencyCompensationMs, -1000, 1000);
+		cleanSettings.panDepthDb = finiteClamped(cleanSettings.panDepthDb, 0, -6, 0);
+		cleanSettings.masterGainDb = finiteClamped(cleanSettings.masterGainDb, d.masterGainDb, -60, 12);
+		cleanSettings.masterMuted = boolOr(cleanSettings.masterMuted, d.masterMuted);
+		cleanSettings.masterSoloSafe = boolOr(cleanSettings.masterSoloSafe, d.masterSoloSafe);
+		cleanSettings.mixerNarrow = boolOr(cleanSettings.mixerNarrow, d.mixerNarrow);
+		if (!['3s', 'infinite', 'none'].includes(cleanSettings.mixerPeakHold as string)) {
+			cleanSettings.mixerPeakHold = d.mixerPeakHold;
+		}
+		cleanSettings.mixerPanelHeightPx = finiteClamped(cleanSettings.mixerPanelHeightPx, d.mixerPanelHeightPx, 0, 1600);
+		cleanSettings.mixerBottomCollapsed = boolOr(cleanSettings.mixerBottomCollapsed, d.mixerBottomCollapsed);
+		cleanSettings.mixerWideMeters = boolOr(cleanSettings.mixerWideMeters, d.mixerWideMeters);
+		cleanSettings.screenShareRegionEnabled = boolOr(cleanSettings.screenShareRegionEnabled, d.screenShareRegionEnabled);
+		cleanSettings.screenShareRegionX = finiteClamped(cleanSettings.screenShareRegionX, d.screenShareRegionX, -100_000, 100_000);
+		cleanSettings.screenShareRegionY = finiteClamped(cleanSettings.screenShareRegionY, d.screenShareRegionY, -100_000, 100_000);
+		cleanSettings.screenShareRegionWidth = finiteClamped(cleanSettings.screenShareRegionWidth, d.screenShareRegionWidth, 1, 100_000);
+		cleanSettings.screenShareRegionHeight = finiteClamped(cleanSettings.screenShareRegionHeight, d.screenShareRegionHeight, 1, 100_000);
+		cleanSettings.screenShareRegionDisplayId = stringOrNull(cleanSettings.screenShareRegionDisplayId);
+		if (typeof cleanSettings.screenShareRegionScaleFactor !== 'number' ||
+			!Number.isFinite(cleanSettings.screenShareRegionScaleFactor) ||
+			cleanSettings.screenShareRegionScaleFactor <= 0) {
+			delete cleanSettings.screenShareRegionScaleFactor;
+		}
+		const normalized = cleanSettings.screenShareRegionNormalized;
+		cleanSettings.screenShareRegionNormalized = isRecord(normalized) &&
+			['x', 'y', 'width', 'height'].every((key) => typeof normalized[key] === 'number' && Number.isFinite(normalized[key] as number))
+			? {
+					x: finiteClamped(normalized.x, 0, 0, 1),
+					y: finiteClamped(normalized.y, 0, 0, 1),
+					width: finiteClamped(normalized.width, 0, 0, 1),
+					height: finiteClamped(normalized.height, 0, 0, 1),
+				}
+			: null;
+		if (!['auto', 'high', 'balanced', 'low', 'minimum'].includes(cleanSettings.qualityTier as string)) {
+			cleanSettings.qualityTier = d.qualityTier;
+		}
+		cleanSettings.qualityTierLocked = boolOr(cleanSettings.qualityTierLocked, d.qualityTierLocked);
+		cleanSettings.heavyEffectsOff = boolOr(cleanSettings.heavyEffectsOff, d.heavyEffectsOff);
+		cleanSettings.pluginEditorAlwaysOnTop = boolOr(cleanSettings.pluginEditorAlwaysOnTop, false);
+		cleanSettings.pluginEditorPositions = sanitizePluginEditorPositions(cleanSettings.pluginEditorPositions);
+		const ui = cleanSettings.uiState;
+		cleanSettings.uiState = isRecord(ui)
+			? {
+					mixerOpen: boolOr(ui.mixerOpen, false),
+					studioSeen: boolOr(ui.studioSeen, false),
+					discordCollapsedCategories: (Array.isArray(ui.discordCollapsedCategories)
+						? ui.discordCollapsedCategories.filter((entry): entry is string => typeof entry === 'string')
+						: []
+					).slice(0, 1024),
+					discordDetailsOpen: isRecord(ui.discordDetailsOpen)
+						? Object.fromEntries(
+								Object.entries(ui.discordDetailsOpen)
+									.filter((entry): entry is [string, boolean] => typeof entry[1] === 'boolean')
+									.slice(0, 1024),
+							)
+						: {},
+				}
+			: undefined;
 	}
 	// Mono voice channel: absent/invalid -> ch1 duplicated to L/R.
 	if (!['left', 'right', 'stereo'].includes(cleanSettings.voiceInputChannel as string)) {
@@ -792,7 +954,10 @@ export function migrateStudioProfile(raw: unknown): StudioProfile {
 		});
 	} else if (isRecord(rawFreeze)) {
 		frozen = Object.fromEntries(
-			Object.entries(rawFreeze).filter((entry): entry is [string, boolean] => typeof entry[1] === 'boolean'),
+			Object.entries(rawFreeze)
+				.filter((entry): entry is [string, boolean] =>
+					entry[0] !== '__proto__' && typeof entry[1] === 'boolean')
+				.slice(0, 512),
 		);
 	}
 	cleanSettings.mixerFrozenInsertEnabled = frozen;
@@ -986,6 +1151,7 @@ export function migrateStudioProfile(raw: unknown): StudioProfile {
 						deviceId: first.deviceId,
 						targetProcessId: first.targetProcessId ?? null,
 						targetProcessName: first.targetProcessName ?? null,
+						channelPairStart: first.channelPairStart,
 					});
 		}
 		cleanSettings.audioShareEnabled = cleanSettings.audioShareEnabled === true;
