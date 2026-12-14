@@ -665,7 +665,8 @@ export function registerStudioIpcHandlers(): void {
 	// the process is never killed for waiting on the user; it keeps
 	// running in the background and its result lands in the cache.
 	const pendingShellScans = new Map<string, Promise<Array<DiscoveredPlugin & {scanError?: string; blacklistCandidate?: boolean}>>>();
-	ipcMain.handle(STUDIO_IPC_CHANNELS.scanVst3, async (_event, extraFolders: unknown) => {
+	ipcMain.handle(STUDIO_IPC_CHANNELS.scanVst3, async (_event, extraFolders: unknown, forceRescan?: unknown) => {
+		const force = forceRescan === true;
 		const folders = [
 			...standardVst3Folders(),
 			...(Array.isArray(extraFolders)
@@ -710,9 +711,13 @@ export function registerStudioIpcHandlers(): void {
 				// plug-ins-folder / licence dialog; hidden or killed,
 				// no Waves plugin is ever listed. The engine detaches
 				// its console in scan mode, so no console remains.
+				const startedAt = Date.now();
 				execFile(binary, ['scan', plugin.path], {timeout: isShell ? 0 : 15000, maxBuffer: 16 * 1024 * 1024, windowsHide: !isShell}, (error, stdout) => {
 					let result: Array<ScannedPlugin>;
 					const parsed = parseVst3ScanOutput(stdout);
+					const diag = parsed?.diagnostics;
+					const diagText = `shell=${plugin.path}; countClasses=${String(diag?.countClasses ?? '不明')}; audioModule=${String(diag?.audioModuleCount ?? '不明')}; enumerated=${String(diag?.enumeratedClasses ?? parsed?.classes?.length ?? 0)}; method=${String(diag?.enumerationMethod ?? 'factory enumerate')}; hostContext=${String(diag?.hostContext ?? '不明')}; cache=${force ? 'force-rescan(old discarded)' : 'miss'}; scan=${error ? 'failed/timeout' : 'success'} ${Date.now() - startedAt}ms; failedStage=${String(diag?.failedStage || (error ? 'scan-process' : 'none'))}${error ? `; error=${error.message}` : ''}`;
+					logger.info('VST3 scan diagnostics', {path: plugin.path, diagnostics: diag ?? null, diagText});
 					if (parsed != null && (parsed.classes?.length ?? 0) > 0) {
 						result = expandScannedPluginClasses(plugin, parsed.classes);
 						if (result.length === 1 && result[0]?.classId == null) {
@@ -721,7 +726,7 @@ export function registerStudioIpcHandlers(): void {
 					} else if (isShell && parsed != null && parsed.error == null) {
 						// Zero classes from the gateway shell: likely
 						// unlicensed, not a broken module.
-						result = [withAuthorizationInfo({...plugin, isWaveShell: true, scanError: 'WaveShellがプラグインを1件も返しませんでした（zero classes）。ライセンス未認証の可能性があります。', blacklistCandidate: false})];
+						result = [withAuthorizationInfo({...plugin, isWaveShell: true, scanError: 'WaveShellがプラグインを1件も返しませんでした（zero classes）。ライセンス有効な場合はホスト側列挙の問題です。診断を確認してください。', blacklistCandidate: false})];
 					} else {
 						result = [
 							withAuthorizationInfo({
@@ -732,6 +737,7 @@ export function registerStudioIpcHandlers(): void {
 							}),
 						];
 					}
+					result = result.map((entry) => ({...entry, scanDiagnostics: diagText}));
 					// Cache successes only; errors retry next scan. A
 					// background shell scan that finishes after the
 					// catalog returned still lands in the cache file.
@@ -744,10 +750,10 @@ export function registerStudioIpcHandlers(): void {
 			});
 		const scanOne = async (plugin: DiscoveredPlugin): Promise<Array<ScannedPlugin>> => {
 			const fingerprint = vst3ModuleFingerprint(plugin.path);
-			const cached = lookupVst3ScanCache(scanCache, plugin.path, fingerprint);
-			// Never serve a cached failure: a WaveShell scan that failed
-			// once (slow licence check) must retry, not stay hidden.
-			if (cached != null && cached.plugins.length > 0 && cached.plugins.every((entry) => entry.scanError == null && entry.classId != null)) return [...cached.plugins];
+			const cached = force ? null : lookupVst3ScanCache(scanCache, plugin.path, fingerprint);
+			// Old shell-only / incomplete cache is discarded, never served.
+			const shellOnlyCache = cached != null && isWaveShellModule(plugin.path) && cached.plugins.length <= 1;
+			if (!shellOnlyCache && cached != null && cached.plugins.length > 0 && cached.plugins.every((entry) => entry.scanError == null && entry.classId != null)) return cached.plugins.map((entry) => ({...entry, scanDiagnostics: `shell=${plugin.path}; cache=hit; entries=${cached.plugins.length}; scan=not-run(cached)`}));
 			if (!isWaveShellModule(plugin.path)) return runScan(plugin, fingerprint);
 			// Popup wait is indefinite for the process, bounded for the
 			// catalog: after 25s the shell shows as 認証待ち and the scan
@@ -762,7 +768,7 @@ export function registerStudioIpcHandlers(): void {
 				new Promise<null>((resolve) => setTimeout(() => resolve(null), 25000)),
 			]);
 			if (waited != null) return waited;
-			return [withAuthorizationInfo({...plugin, isWaveShell: true, scanError: 'popup-pending: WaveShellスキャン継続中（認証待ちの可能性）。ポップアップが表示されている場合は認証を完了し、しばらくして再スキャンしてください。', blacklistCandidate: false})];
+			return [withAuthorizationInfo({...plugin, isWaveShell: true, scanError: 'popup-pending: WaveShellスキャン継続中。ポップアップが表示されている場合は完了し、しばらくして再スキャンしてください。', blacklistCandidate: false, scanDiagnostics: `shell=${plugin.path}; cache=${force ? 'force-rescan' : 'miss'}; scan=catalog-timeout-25s(background continues); failedStage=catalog-wait`})];
 		};
 		const scanned: Array<Array<ScannedPlugin>> = [];
 		// WaveShell first: it is the slowest scan and the one users
@@ -792,7 +798,13 @@ export function registerStudioIpcHandlers(): void {
 				seen.add(key);
 				return true;
 			})
-			.map((plugin) => plugin.authorization ? {...plugin, authorization: {...plugin.authorization, checkedAt: new Date().toISOString(), method: 'enumeration/instantiation', hints}} : plugin)
+			.map((plugin) => {
+				const bl = (() => { try { return currentProfile().vst3Blacklist ?? []; } catch { return []; } })();
+				const base = plugin.path.split(/[\\/]/).pop()?.toLowerCase() ?? '';
+				const hidden = bl.filter((e) => { const k=e.toLowerCase(); return plugin.classId != null && (k === plugin.classId.toLowerCase() || k === `${plugin.classId}|${base}`.toLowerCase()); }).length;
+				const withDiag = plugin.isWaveShell ? {...plugin, scanDiagnostics: `${plugin.scanDiagnostics ?? `shell=${plugin.path}`}; blacklistMatching=${hidden} (not hidden, retryable)`} : plugin;
+				return withDiag.authorization ? {...withDiag, authorization: {...withDiag.authorization, checkedAt: new Date().toISOString(), method: 'enumeration/instantiation', hints}} : withDiag;
+			})
 			.sort((a, b) => a.name.localeCompare(b.name));
 	});
 	ipcMain.handle(STUDIO_IPC_CHANNELS.dawShareOptions, () => dawShareOptionsForPlatform(process.platform));
