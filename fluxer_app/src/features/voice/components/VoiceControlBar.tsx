@@ -2,7 +2,7 @@
 
 import Channels from '@app/features/channel/state/Channels';
 import * as VoiceStateCommands from '@app/features/devtools/commands/VoiceStateCommands';
-import {MORE_OPTIONS_DESCRIPTOR, TURN_OFF_CAMERA_DESCRIPTOR} from '@app/features/i18n/utils/CommonMessageDescriptors';
+import {MORE_OPTIONS_DESCRIPTOR} from '@app/features/i18n/utils/CommonMessageDescriptors';
 import Keybind from '@app/features/input/state/InputKeybind';
 import {getPushToTalkHoldLabel} from '@app/features/input/utils/PushToTalkHint';
 import {SoundType} from '@app/features/notification/utils/SoundUtils';
@@ -12,8 +12,6 @@ import {Logger} from '@app/features/platform/utils/AppLogger';
 import {MenuGroup} from '@app/features/ui/action_menu/MenuGroup';
 import {MenuItem} from '@app/features/ui/action_menu/MenuItem';
 import * as ContextMenuCommands from '@app/features/ui/commands/ContextMenuCommands';
-import * as ModalCommands from '@app/features/ui/commands/ModalCommands';
-import {modal} from '@app/features/ui/commands/ModalCommands';
 import * as SoundCommands from '@app/features/ui/commands/SoundCommands';
 import FocusRing from '@app/features/ui/focus_ring/FocusRing';
 import {TooltipWithKeybind} from '@app/features/ui/keybind_hint/KeybindHint';
@@ -23,13 +21,8 @@ import {isDesktop} from '@app/features/ui/utils/NativeUtils';
 import {ActiveScreenShareMenu} from '@app/features/voice/components/ActiveScreenShareMenu';
 import {
 	VoiceAudioSettingsBottomSheet,
-	VoiceCameraSettingsBottomSheet,
 	VoiceMoreOptionsBottomSheet,
 } from '@app/features/voice/components/bottomsheets/VoiceSettingsBottomSheets';
-import {
-	CameraPreviewModalInRoom,
-	CameraPreviewModalStandalone,
-} from '@app/features/voice/components/modals/CameraPreviewModal';
 import {
 	openScreenSharePickerModal,
 	preloadScreenSharePickerSources,
@@ -43,7 +36,6 @@ import {leaveStageOrConfirm} from '@app/features/voice/components/stage/StageTop
 import styles from '@app/features/voice/components/VoiceControlBar.module.css';
 import {
 	transitionVoiceControlBarState,
-	type VoiceControlBarCameraLabel,
 	type VoiceControlBarDeafenLabel,
 	type VoiceControlBarMuteLabel,
 	type VoiceControlBarScreenShareLabel,
@@ -51,13 +43,11 @@ import {
 import {useMaybeVoiceRoom} from '@app/features/voice/components/VoiceRoomContext';
 import {
 	openVoiceVideoSettings,
-	VoiceCameraSettingsMenu,
 	VoiceInputSettingsMenu,
 	VoiceMoreOptionsMenu,
 	VoiceOutputSettingsMenu,
 } from '@app/features/voice/components/VoiceSettingsMenus';
 import MediaEngine, {useMediaEngineVersion} from '@app/features/voice/engine/MediaEngineFacade';
-import {VOICE_CAMERA_USER_LIMIT_REACHED_DESCRIPTOR} from '@app/features/voice/engine/media_engine_facade/shared';
 import {getEffectiveAudioState} from '@app/features/voice/engine/VoiceEffectiveAudioState';
 import {selectVoiceMediaGraphViewerStreamKeys} from '@app/features/voice/engine/VoiceMediaGraph';
 import {voiceMediaGraphStore} from '@app/features/voice/engine/VoiceMediaGraphStore';
@@ -65,19 +55,16 @@ import type {LivekitParticipantSnapshot} from '@app/features/voice/engine/VoiceP
 import VoiceRuntime from '@app/features/voice/engine/VoiceRuntime';
 import {stopWatchingStreamKey} from '@app/features/voice/engine/VoiceStreamWatchState';
 import {VoiceTrackSource} from '@app/features/voice/engine/VoiceTrackSource';
-import {useCameraUserCapBlocked} from '@app/features/voice/hooks/useCameraUserCapBlocked';
 import {useMediaDevices} from '@app/features/voice/hooks/useMediaDevices';
 import ActiveScreenShareSource from '@app/features/voice/state/ActiveScreenShareSource';
 import LocalVoiceState from '@app/features/voice/state/LocalVoiceState';
 import StageOptimisticRoles from '@app/features/voice/state/StageOptimisticRoles';
 import StageStartDraft from '@app/features/voice/state/StageStartDraft';
 import VoiceCallLayout from '@app/features/voice/state/VoiceCallLayout';
-import VoiceSettings from '@app/features/voice/state/VoiceSettings';
 import {resolveDisplayShareEnvironment} from '@app/features/voice/utils/ScreenShareEnvironment';
 import {canManageStageSpeakers, isStageChannelId, isStageSpeakerState} from '@app/features/voice/utils/StageUtils';
 import {
 	getVoiceDeafenedByModeratorsStatusLabel,
-	VOICE_CAMERA_SETTINGS_DESCRIPTOR,
 	VOICE_DEAFEN_DESCRIPTOR,
 	VOICE_DISCONNECT_DESCRIPTOR,
 	VOICE_INPUT_SETTINGS_DESCRIPTOR,
@@ -86,19 +73,16 @@ import {
 	VOICE_OUTPUT_SETTINGS_DESCRIPTOR,
 	VOICE_SCREEN_SHARE_SETTINGS_DESCRIPTOR,
 	VOICE_SHARE_SCREEN_DESCRIPTOR,
-	VOICE_TURN_ON_CAMERA_DESCRIPTOR,
 	VOICE_UNDEAFEN_DESCRIPTOR,
 } from '@app/features/voice/utils/VoiceMessageDescriptors';
 import {parseVoiceParticipantIdentity} from '@app/features/voice/utils/VoiceParticipantIdentity';
 import {getVoiceChannelPermissions, isStageVideoAllowed} from '@app/features/voice/utils/VoicePermissionUtils';
 import {
 	MUTE_DESCRIPTOR,
-	YOU_DON_T_HAVE_PERMISSION_TO_TURN_ON_DESCRIPTOR as NO_CAMERA_PERMISSION_DESCRIPTOR,
 	NO_SCREEN_SHARE_PERMISSION_DESCRIPTOR,
 	UNMUTE_DESCRIPTOR,
 } from '@app/features/voice/utils/VoiceSharedMessageDescriptors';
 import {Permissions} from '@fluxer/constants/src/ChannelConstants';
-import {VOICE_CHANNEL_CAMERA_USER_LIMIT} from '@fluxer/constants/src/LimitConstants';
 import {msg} from '@lingui/core/macro';
 import {useLingui} from '@lingui/react/macro';
 import {
@@ -113,13 +97,12 @@ import {
 	SpeakerHighIcon,
 	SpeakerSlashIcon,
 	VideoCameraIcon,
-	VideoCameraSlashIcon,
 } from '@phosphor-icons/react';
 import {clsx} from 'clsx';
 import {type LocalParticipant, type Room, RoomEvent} from 'livekit-client';
 import {observer} from 'mobx-react-lite';
 import type React from 'react';
-import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
+import {useCallback, useEffect, useMemo, useState} from 'react';
 
 const END_SCREEN_SHARE_DESCRIPTOR = msg({
 	message: 'End screen share',
@@ -129,12 +112,6 @@ const PUSH_TO_TALK_HOLD_HINT_DESCRIPTOR = msg({
 	message: 'Push-to-talk is on. Hold {pushToTalkHint} to speak.',
 	comment:
 		'Tooltip on the mic button in the voice control bar when push-to-talk is enabled. {pushToTalkHint} is the formatted shortcut key combo.',
-});
-
-const CAMERAS_DISABLED_LIMIT_DESCRIPTOR = msg({
-	message: 'Cameras are off above {voiceChannelCameraUserLimit} participants',
-	comment:
-		'Tooltip in the voice control bar when cameras are disabled because the participant count exceeds the limit. {voiceChannelCameraUserLimit} is the configured threshold.',
 });
 
 const AUDIO_SETTINGS_DESCRIPTOR = msg({
@@ -222,18 +199,15 @@ function useVoiceControlLocalMediaState(): VoiceControlLocalMediaState {
 const VoiceControlBarInner = observer(function VoiceControlBarInner() {
 	const {i18n} = useLingui();
 	useMediaEngineVersion();
-	const {localParticipant, isCameraEnabled, isScreenShareEnabled, isConnected} = useVoiceControlLocalMediaState();
+	const {isCameraEnabled, isScreenShareEnabled, isConnected} = useVoiceControlLocalMediaState();
 	const voiceState = MediaEngine.getCurrentUserVoiceState();
 	const localSelfMute = LocalVoiceState.getSelfMute();
 	const localSelfDeaf = LocalVoiceState.getSelfDeaf();
-	const voiceSettings = VoiceSettings;
-	const previousVideoDeviceIdRef = useRef(voiceSettings.videoDeviceId);
 	const channelId = MediaEngine.channelId;
 	const guildId = MediaEngine.guildId;
 	const isMobile = MobileLayout.isMobileLayout();
-	const {inputDevices, outputDevices, videoDevices} = useMediaDevices();
+	const {inputDevices, outputDevices} = useMediaDevices();
 	const [audioSettingsOpen, setAudioSettingsOpen] = useState(false);
-	const [cameraSettingsOpen, setCameraSettingsOpen] = useState(false);
 	const [moreOptionsOpen, setMoreOptionsOpen] = useState(false);
 	const isMuted = localSelfMute;
 	const isDeafened = localSelfDeaf;
@@ -285,83 +259,56 @@ const VoiceControlBarInner = observer(function VoiceControlBarInner() {
 		),
 		[outputDevices],
 	);
-	const renderCameraSettingsMenu = useCallback(
-		({onClose}: {onClose: () => void}) => (
-			<VoiceCameraSettingsMenu
-				videoDevices={videoDevices}
-				onClose={onClose}
-				data-flx="voice.voice-control-bar.render-camera-settings-menu.voice-camera-settings-menu"
-			/>
-		),
-		[videoDevices],
-	);
 	const openAnchoredMenu = useCallback((event: React.MouseEvent<HTMLElement>, renderMenu: VoiceControlMenuRenderer) => {
 		ContextMenuCommands.openAboveElementBottomLeft(event, renderMenu);
 	}, []);
 	const openPointerMenu = useCallback((event: React.MouseEvent<HTMLElement>, renderMenu: VoiceControlMenuRenderer) => {
 		ContextMenuCommands.openFromEvent(event, renderMenu);
 	}, []);
-	useEffect(() => {
-		const previousVideoDeviceId = previousVideoDeviceIdRef.current;
-		previousVideoDeviceIdRef.current = voiceSettings.videoDeviceId;
-		if (!isConnected) return;
-		if (!isCameraEnabled) return;
-		if (!voiceSettings.videoDeviceId) return;
-		if (voiceSettings.videoDeviceId === previousVideoDeviceId) return;
-		const deviceId = voiceSettings.videoDeviceId === 'default' ? undefined : voiceSettings.videoDeviceId;
-		const switchCamera = async () => {
-			try {
-				await MediaEngine.updateActiveCameraCapture({deviceId});
-			} catch (error) {
-				logger.error('Failed to switch camera:', error);
-			}
-		};
-		void switchCamera();
-	}, [voiceSettings.videoDeviceId, isConnected, isCameraEnabled]);
 	const handleToggleMute = useCallback(() => {
 		VoiceStateCommands.toggleSelfMute(null);
 	}, []);
 	const handleToggleDeafen = useCallback(() => {
 		VoiceStateCommands.toggleSelfDeaf(null);
 	}, []);
-	const handleToggleVideo = useCallback(async () => {
-		if (!isConnected) return;
-		try {
-			if (isCameraEnabled) {
-				await MediaEngine.setCameraEnabled(false);
-			} else {
-				const voiceStates = MediaEngine.getAllVoiceStatesInChannel(
-					MediaEngine.guildId ?? '',
-					MediaEngine.channelId ?? '',
-				);
-				const participantCount = Object.keys(voiceStates).length;
-				if (!isStageChannelId(MediaEngine.channelId) && participantCount > VOICE_CHANNEL_CAMERA_USER_LIMIT) {
-					return;
-				}
-				ModalCommands.push(
-					modal(() =>
-						localParticipant ? (
-							<CameraPreviewModalInRoom data-flx="voice.voice-control-bar.handle-toggle-video.camera-preview-modal-in-room" />
-						) : (
-							<CameraPreviewModalStandalone
-								isCameraEnabled={false}
-								onEnableCamera={() => MediaEngine.setCameraEnabled(true)}
-								data-flx="voice.voice-control-bar.handle-toggle-video.camera-preview-modal-standalone"
-							/>
-						),
-					),
-				);
-			}
-		} catch (error) {
-			logger.error('Failed to toggle camera:', error);
-		}
-	}, [localParticipant, isCameraEnabled, isConnected]);
 	const renderScreenShareMenu = useCallback(
 		({onClose}: {onClose: () => void}) => {
 			const shareContext = ActiveScreenShareSource.getShareContext() ?? 'display';
 			const shareContextResolved = ActiveScreenShareSource.getPublishedSource() != null;
 			const screenShareSettingsMenu = (
 				<MenuGroup data-flx="voice.voice-control-bar.render-screen-share-menu.menu-group--2">
+					<MenuItem
+						icon={
+							<VideoCameraIcon
+								weight="fill"
+								className={styles.icon}
+								data-flx="voice.voice-control-bar.render-screen-share-menu.camera-icon"
+							/>
+						}
+						onClick={() => {
+							onClose();
+							void openScreenSharePickerModal({initialTab: 'devices'});
+						}}
+						data-flx="voice.voice-control-bar.render-screen-share-menu.menu-item.camera"
+					>
+						カメラ
+					</MenuItem>
+					<MenuItem
+						icon={
+							<MonitorArrowUpIcon
+								weight="bold"
+								className={styles.icon}
+								data-flx="voice.voice-control-bar.render-screen-share-menu.studio-icon"
+							/>
+						}
+						onClick={() => {
+							onClose();
+							void openScreenSharePickerModal({initialTab: 'studio'});
+						}}
+						data-flx="voice.voice-control-bar.render-screen-share-menu.menu-item.studio"
+					>
+						範囲・シーン・オーディオ共有
+					</MenuItem>
 					<MenuItem
 						icon={
 							<GearIcon
@@ -523,28 +470,6 @@ const VoiceControlBarInner = observer(function VoiceControlBarInner() {
 		},
 		[isMobile, openPointerMenu, renderOutputSettingsMenu],
 	);
-	const handleCameraSettingsClick = useCallback(
-		(event: React.MouseEvent<HTMLButtonElement>) => {
-			if (isMobile) {
-				setCameraSettingsOpen(true);
-			} else {
-				openAnchoredMenu(event, renderCameraSettingsMenu);
-			}
-		},
-		[isMobile, openAnchoredMenu, renderCameraSettingsMenu],
-	);
-	const handleCameraSettingsContextMenu = useCallback(
-		(event: React.MouseEvent<HTMLButtonElement>) => {
-			event.preventDefault();
-			event.stopPropagation();
-			if (isMobile) {
-				setCameraSettingsOpen(true);
-				return;
-			}
-			openPointerMenu(event, renderCameraSettingsMenu);
-		},
-		[isMobile, openPointerMenu, renderCameraSettingsMenu],
-	);
 	const handleMoreOptionsClick = useCallback(
 		(event: React.MouseEvent<HTMLButtonElement>) => {
 			if (isMobile) {
@@ -560,12 +485,6 @@ const VoiceControlBarInner = observer(function VoiceControlBarInner() {
 		},
 		[isMobile, openAnchoredMenu],
 	);
-	const isCameraLimitReached = useMemo(() => {
-		if (isCameraEnabled || isStageChannelId(MediaEngine.channelId)) return false;
-		const voiceStates = MediaEngine.getAllVoiceStatesInChannel(MediaEngine.guildId ?? '', MediaEngine.channelId ?? '');
-		return Object.keys(voiceStates).length > VOICE_CHANNEL_CAMERA_USER_LIMIT;
-	}, [isCameraEnabled]);
-	const isCameraUserCapReached = useCameraUserCapBlocked(isCameraEnabled);
 	const controlState = transitionVoiceControlBarState({
 		isDeafened,
 		isGuildMuted,
@@ -576,8 +495,8 @@ const VoiceControlBarInner = observer(function VoiceControlBarInner() {
 		effectiveMuted,
 		canStream,
 		isCameraEnabled,
-		isCameraLimitReached,
-		isCameraUserCapReached,
+		isCameraLimitReached: false,
+		isCameraUserCapReached: false,
 		isScreenShareEnabled,
 		screenShareDisabled,
 	});
@@ -613,27 +532,6 @@ const VoiceControlBarInner = observer(function VoiceControlBarInner() {
 		},
 		[i18n],
 	);
-	const getCameraTooltipLabel = useCallback(
-		(label: VoiceControlBarCameraLabel) => {
-			switch (label) {
-				case 'noPermission':
-					return i18n._(NO_CAMERA_PERMISSION_DESCRIPTOR);
-				case 'limitReached':
-					return i18n._(CAMERAS_DISABLED_LIMIT_DESCRIPTOR, {
-						voiceChannelCameraUserLimit: VOICE_CHANNEL_CAMERA_USER_LIMIT,
-					});
-				case 'userCapReached':
-					return i18n._(VOICE_CAMERA_USER_LIMIT_REACHED_DESCRIPTOR, {
-						voiceChannelCameraUserLimit: VOICE_CHANNEL_CAMERA_USER_LIMIT,
-					});
-				case 'turnOff':
-					return i18n._(TURN_OFF_CAMERA_DESCRIPTOR);
-				default:
-					return i18n._(VOICE_TURN_ON_CAMERA_DESCRIPTOR);
-			}
-		},
-		[i18n],
-	);
 	const getScreenShareTooltipLabel = useCallback(
 		(label: VoiceControlBarScreenShareLabel) => {
 			switch (label) {
@@ -649,17 +547,14 @@ const VoiceControlBarInner = observer(function VoiceControlBarInner() {
 	);
 	const muteControlLabel = getMuteTooltipLabel(controlState.mute.label);
 	const deafenControlLabel = getDeafenTooltipLabel(controlState.deafen.label);
-	const cameraControlLabel = getCameraTooltipLabel(controlState.camera.label);
 	const screenShareControlLabel = getScreenShareTooltipLabel(controlState.screenShare.label);
 	const isMuteToggleLocked = controlState.mute.disabled;
 	const isMutePressed = controlState.mute.pressed;
 	const isDeafenLocked = controlState.deafen.disabled;
 	const isDeafenPressed = controlState.deafen.pressed;
-	const cameraDisabled = controlState.camera.disabled;
 	const resolvedScreenShareDisabled = controlState.screenShare.disabled;
 	const inputSettingsLabel = isMobile ? i18n._(AUDIO_SETTINGS_DESCRIPTOR) : i18n._(VOICE_INPUT_SETTINGS_DESCRIPTOR);
 	const outputSettingsLabel = isMobile ? i18n._(AUDIO_SETTINGS_DESCRIPTOR) : i18n._(VOICE_OUTPUT_SETTINGS_DESCRIPTOR);
-	const cameraSettingsLabel = i18n._(VOICE_CAMERA_SETTINGS_DESCRIPTOR);
 	const screenShareSettingsLabel = i18n._(VOICE_SCREEN_SHARE_SETTINGS_DESCRIPTOR);
 	const stageChannel = channelId && isStageChannelId(channelId) ? (Channels.getChannel(channelId) ?? null) : null;
 	const handleLeaveClick = () => {
@@ -802,59 +697,6 @@ const VoiceControlBarInner = observer(function VoiceControlBarInner() {
 			</Tooltip>
 		</div>
 	);
-	const cameraControl = (
-		<div
-			className={styles.buttonContainer}
-			data-flx="voice.voice-control-bar.voice-control-bar-inner.button-container--2"
-		>
-			<Tooltip text={cameraControlLabel} data-flx="voice.voice-control-bar.voice-control-bar-inner.tooltip--4">
-				<FocusRing offset={-2} data-flx="voice.voice-control-bar.voice-control-bar-inner.focus-ring--4">
-					<button
-						type="button"
-						className={clsx(styles.button, isCameraEnabled ? styles.buttonCameraOn : styles.buttonCameraOff)}
-						onClick={cameraDisabled ? undefined : handleToggleVideo}
-						onContextMenu={cameraDisabled ? undefined : handleCameraSettingsContextMenu}
-						disabled={cameraDisabled}
-						aria-label={cameraControlLabel}
-						aria-pressed={isCameraEnabled}
-						data-flx="voice.voice-control-bar.voice-control-bar-inner.button.undefined--3"
-					>
-						{isCameraEnabled ? (
-							<VideoCameraIcon
-								weight="fill"
-								className={styles.icon}
-								data-flx="voice.voice-control-bar.voice-control-bar-inner.icon--5"
-							/>
-						) : (
-							<VideoCameraSlashIcon
-								weight="fill"
-								className={styles.icon}
-								data-flx="voice.voice-control-bar.voice-control-bar-inner.icon--6"
-							/>
-						)}
-					</button>
-				</FocusRing>
-			</Tooltip>
-			<Tooltip text={cameraSettingsLabel} data-flx="voice.voice-control-bar.voice-control-bar-inner.tooltip--5">
-				<FocusRing offset={-2} data-flx="voice.voice-control-bar.voice-control-bar-inner.focus-ring--5">
-					<button
-						type="button"
-						className={styles.settingsButton}
-						onClick={handleCameraSettingsClick}
-						aria-label={cameraSettingsLabel}
-						aria-haspopup={isMobile ? 'dialog' : 'menu'}
-						data-flx="voice.voice-control-bar.voice-control-bar-inner.settings-button.camera-settings-click"
-					>
-						<CaretDownIcon
-							weight="bold"
-							className={styles.iconSmall}
-							data-flx="voice.voice-control-bar.voice-control-bar-inner.icon-small--2"
-						/>
-					</button>
-				</FocusRing>
-			</Tooltip>
-		</div>
-	);
 	const screenShareControl = (
 		<div
 			className={styles.buttonContainer}
@@ -866,7 +708,7 @@ const VoiceControlBarInner = observer(function VoiceControlBarInner() {
 						type="button"
 						className={clsx(
 							styles.button,
-							isScreenShareEnabled ? styles.buttonScreenShareOn : styles.buttonScreenShareOff,
+							isScreenShareEnabled || isCameraEnabled ? styles.buttonScreenShareOn : styles.buttonScreenShareOff,
 						)}
 						onClick={resolvedScreenShareDisabled ? undefined : () => void handleScreenShare()}
 						onContextMenu={resolvedScreenShareDisabled ? undefined : openScreenShareMenu}
@@ -874,7 +716,7 @@ const VoiceControlBarInner = observer(function VoiceControlBarInner() {
 						onPointerEnter={resolvedScreenShareDisabled ? undefined : handleScreenSharePreload}
 						disabled={resolvedScreenShareDisabled}
 						aria-label={screenShareControlLabel}
-						aria-pressed={isScreenShareEnabled}
+						aria-pressed={isScreenShareEnabled || isCameraEnabled}
 						data-flx="voice.voice-control-bar.voice-control-bar-inner.button.undefined--4"
 					>
 						<MonitorArrowUpIcon
@@ -947,11 +789,6 @@ const VoiceControlBarInner = observer(function VoiceControlBarInner() {
 				onClose={() => setAudioSettingsOpen(false)}
 				data-flx="voice.voice-control-bar.voice-control-bar-inner.voice-audio-settings-bottom-sheet"
 			/>
-			<VoiceCameraSettingsBottomSheet
-				isOpen={cameraSettingsOpen}
-				onClose={() => setCameraSettingsOpen(false)}
-				data-flx="voice.voice-control-bar.voice-control-bar-inner.voice-camera-settings-bottom-sheet"
-			/>
 			<VoiceMoreOptionsBottomSheet
 				isOpen={moreOptionsOpen}
 				onClose={() => setMoreOptionsOpen(false)}
@@ -1009,26 +846,6 @@ const VoiceControlBarInner = observer(function VoiceControlBarInner() {
 				micControl
 			)}
 			{outputControl}
-			{stageChannel ? (
-				<StageControlSlot
-					shown={stageSpeaker}
-					data-flx="voice.voice-control-bar.voice-control-bar-inner.stage-control-slot.camera"
-				>
-					{cameraControl}
-				</StageControlSlot>
-			) : (
-				cameraControl
-			)}
-			{stageChannel ? (
-				<StageControlSlot
-					shown={stageSpeaker}
-					data-flx="voice.voice-control-bar.voice-control-bar-inner.stage-control-slot.screen-share"
-				>
-					{screenShareControl}
-				</StageControlSlot>
-			) : (
-				screenShareControl
-			)}
 			{stageChannel && (
 				<StageRoleControls
 					channel={stageChannel}
@@ -1074,6 +891,16 @@ const VoiceControlBarInner = observer(function VoiceControlBarInner() {
 						/>
 					</FocusRing>
 				</Tooltip>
+			)}
+			{stageChannel ? (
+				<StageControlSlot
+					shown={stageSpeaker}
+					data-flx="voice.voice-control-bar.voice-control-bar-inner.stage-control-slot.screen-share"
+				>
+					{screenShareControl}
+				</StageControlSlot>
+			) : (
+				screenShareControl
 			)}
 			{moreControl}
 			{separator}
