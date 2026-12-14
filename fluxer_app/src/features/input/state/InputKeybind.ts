@@ -78,7 +78,6 @@ import {
 	SCROLL_CHAT_DOWN_DESCRIPTOR,
 	SCROLL_CHAT_UP_DESCRIPTOR,
 	SEARCH_MESSAGES_DESCRIPTOR,
-	SEARCH_OTHER_ACCOUNTS_DESCRIPTOR,
 	SEND_VOICE_MESSAGE_DESCRIPTOR,
 	SHOW_KEYBOARD_SHORTCUTS_LIST_DESCRIPTOR,
 	START_A_CALL_IN_A_DM_OR_GROUP_DESCRIPTOR,
@@ -99,7 +98,6 @@ import {
 	TOGGLE_FAVORITES_DESCRIPTOR,
 	TOGGLE_MUTE_DESCRIPTOR,
 	TOGGLE_PINNED_MESSAGES_DESCRIPTOR,
-	TOGGLE_QUICK_SWITCHER_DESCRIPTOR,
 	TOGGLE_SAVED_MEDIA_DESCRIPTOR,
 	TOGGLE_THE_DOWNLOADS_PANEL_DESCRIPTOR,
 	TOGGLE_THE_EMOJI_PICKER_DESCRIPTOR,
@@ -245,7 +243,6 @@ const ACCOUNT_KEYBIND_LABEL_DESCRIPTORS: Partial<Record<KeybindCommand, KeybindL
 	system_switch_account_prev: SWITCH_TO_PREVIOUS_ACCOUNT_DESCRIPTOR,
 	system_switch_account_recent: SWITCH_BACK_TO_LAST_ACCOUNT_DESCRIPTOR,
 	system_jump_account_mention: JUMP_TO_NEWEST_OTHER_ACCOUNT_MENTION_DESCRIPTOR,
-	nav_quick_switcher_accounts: SEARCH_OTHER_ACCOUNTS_DESCRIPTOR,
 };
 
 function accountKeybindLabel(i18n: KeybindLabelI18n, action: KeybindCommand): string {
@@ -564,12 +561,6 @@ const getDefaultKeybinds = (
 			action: 'nav_guild_slot_9',
 			label: i18n._(GO_TO_EIGHTH_COMMUNITY_DESCRIPTOR),
 			combo: {key: '9', ctrlOrMeta: true},
-			section: 'navigation',
-		},
-		{
-			action: 'nav_quick_switcher',
-			label: i18n._(TOGGLE_QUICK_SWITCHER_DESCRIPTOR),
-			combo: {key: 'k', ctrlOrMeta: true},
 			section: 'navigation',
 		},
 		{
@@ -1057,6 +1048,7 @@ class Keybind {
 				const markerIds = new Set(store.customKeybinds.filter(isBuiltinDisableMarker).map((entry) => entry.id));
 				store.customKeybinds = message.customKeybinds
 					.map(fromSyncedCustomKeybind)
+					.filter((entry) => entry.action === null || isKeybindCommand(entry.action))
 					.map((entry) =>
 						entry.action != null && markerIds.has(entry.id) && !keyComboHasTriggerInput(entry.combo)
 							? createBuiltinDisableMarker(entry.action, entry.combo.global, entry.id)
@@ -1139,6 +1131,9 @@ class Keybind {
 				this.migrateGlobalCapableKeybindsToGlobal();
 				this.migrateEmptyCustomKeybindsToBuiltinDisableMarkers();
 				this.migrateRenamedKeybindActions();
+				this.customKeybinds = this.customKeybinds.filter(
+					(entry) => entry.action === null || isKeybindCommand(entry.action),
+				);
 				AccountKeybinds.adopt(this.customKeybinds.filter((entry) => isAccountKeybindCommand(entry.action)));
 				this.initialized = true;
 			});
