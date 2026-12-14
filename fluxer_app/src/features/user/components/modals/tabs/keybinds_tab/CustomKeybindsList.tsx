@@ -74,7 +74,7 @@ export const CustomKeybindsList: React.FC<{searchQuery: string}> = observer(({se
 	}, [customKeybinds, labelByAction, normalized, i18n, i18n.locale]);
 	const conflictLabels = useMemo(
 		() =>
-			findKeybindConflicts(customKeybinds, Keybind.getDefaults(), (action) =>
+			findKeybindConflicts(allCustomKeybinds, Keybind.getDefaults(), (action) =>
 				resolveActionLabel(labelByAction, action) ?? i18n._(UNASSIGNED_2_DESCRIPTOR),
 			),
 		[customKeybinds, labelByAction, i18n],
@@ -98,7 +98,7 @@ export const CustomKeybindsList: React.FC<{searchQuery: string}> = observer(({se
 			)),
 		);
 	};
-	const hasAnyAssignments = allCustomKeybinds.length > 0;
+	const hasAnyAssignments = customKeybinds.length > 0;
 	let customList: React.ReactNode;
 	if (customKeybinds.length === 0) {
 		customList = (
