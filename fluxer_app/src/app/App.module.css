@@ -27,8 +27,8 @@
 	pointer-events: none;
 }
 
-:global(html.platform-native:not(.platform-macos)) :local(.overlayScope) {
-	top: var(--native-titlebar-height);
+:global(html.platform-native) :local(.overlayScope) {
+	top: var(--window-bar-reserved);
 }
 
 :global(html) :local(.overlayScope) > :not([data-overlay-pass-through]) {
@@ -83,7 +83,7 @@
 }
 .quickSwitcherPortal {
 	position: fixed;
-	inset: 0;
+	inset: var(--window-bar-reserved, 0px) 0 0;
 	pointer-events: none;
 }
 :global(html:not(.window-focused):not(.unfocused-fully-interactive)) :local(.appContainer),
