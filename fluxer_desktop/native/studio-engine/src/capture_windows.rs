@@ -6,9 +6,9 @@
 //!   faked).
 //! - Render loopback: default output device loopback (system audio).
 //! - Process loopback: ActivateAudioInterfaceAsync with
-//!   AUDIOCLIENT_ACTIVATION_PARAMS. Include-tree captures one app incl.
-//!   children; exclude-tree captures everything except Fluxer's own
-//!   process tree so the other party's voice is never echoed back.
+//!   AUDIOCLIENT_ACTIVATION_PARAMS, include-tree only: captures one
+//!   app incl. children. Fluxer's own tree is rejected as a target
+//!   before capture, so the other party's voice is never echoed.
 //!
 //! Device invalidation / format change: the loop tears down and
 //! re-initializes with backoff, following the new device rate through
@@ -34,8 +34,7 @@ use crate::config::ProcessInfo;
 use crate::dsp::{DriftController, Resampler};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use windows::core::{Interface, Result as WinResult, GUID, HRESULT, HSTRING, PCWSTR, PROPVARIANT};
-use windows::Win32::Foundation::HANDLE;
+use windows::core::{Interface, Result as WinResult, GUID, HRESULT, HSTRING, PROPVARIANT};
 use windows::Win32::Media::Audio::*;
 use windows::Win32::Media::Multimedia::KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
 const WAVE_FORMAT_PCM: u16 = 0x0001;
@@ -185,17 +184,13 @@ static HANDLER_VTABLE: ActivationHandlerVTable = ActivationHandlerVTable {
     activate_completed: handler_completed,
 };
 
-fn activate_process_loopback(target_process_id: u32, exclude_tree: bool) -> WinResult<IAudioClient> {
+fn activate_process_loopback(target_process_id: u32) -> WinResult<IAudioClient> {
     let mut params = AUDIOCLIENT_ACTIVATION_PARAMS {
         ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
         Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
             ProcessLoopbackParams: AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS {
                 TargetProcessId: target_process_id,
-                ProcessLoopbackMode: if exclude_tree {
-                    PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE
-                } else {
-                    PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE
-                },
+                ProcessLoopbackMode: PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
             },
         },
     };
@@ -270,7 +265,7 @@ fn classify_capture_error(error: &windows::core::Error) -> (&'static str, &'stat
 
 /// One activated (not yet initialized) WASAPI client plus everything
 /// initialization needs. `free_ptr` is the CoTaskMem mix format to
-/// release after Initialize; `owned_format` keeps the stack format
+/// release after Initialize; `_owned_format` keeps the stack format
 /// for process loopback alive until then.
 struct ActivatedClient {
     client: IAudioClient,
@@ -279,7 +274,9 @@ struct ActivatedClient {
     flags: u32,
     format_ptr: *const WAVEFORMATEX,
     free_ptr: Option<*mut WAVEFORMATEX>,
-    owned_format: Option<Box<WAVEFORMATEX>>,
+    // Keep-alive only: format_ptr points into this box until
+    // Initialize has run (finish consumes the struct after).
+    _owned_format: Option<Box<WAVEFORMATEX>>,
 }
 
 impl ActivatedClient {
@@ -348,8 +345,8 @@ fn open_client(kind: &CaptureKind, event_callback: bool) -> WinResult<(IAudioCli
     let activate = || -> WinResult<ActivatedClient> {
         unsafe {
             match kind {
-                CaptureKind::ProcessLoopback { target_process_id, exclude_tree } => {
-                    let client = activate_process_loopback(*target_process_id, *exclude_tree)?;
+                CaptureKind::ProcessLoopback { target_process_id } => {
+                    let client = activate_process_loopback(*target_process_id)?;
                     // Process loopback has no mix format; request 48 kHz float stereo.
                     let format = Box::new(WAVEFORMATEX {
                         wFormatTag: WAVE_FORMAT_IEEE_FLOAT,
@@ -371,7 +368,7 @@ fn open_client(kind: &CaptureKind, event_callback: bool) -> WinResult<(IAudioCli
                             | event_flag,
                         format_ptr,
                         free_ptr: None,
-                        owned_format: Some(format),
+                        _owned_format: Some(format),
                     })
                 }
                 CaptureKind::Endpoint { device_id, channel_pair_start } => {
@@ -394,7 +391,7 @@ fn open_client(kind: &CaptureKind, event_callback: bool) -> WinResult<(IAudioCli
                         flags: event_flag,
                         format_ptr: mix,
                         free_ptr: Some(mix),
-                        owned_format: None,
+                        _owned_format: None,
                     })
                 }
                 CaptureKind::RenderLoopback { device_id } => {
@@ -417,7 +414,7 @@ fn open_client(kind: &CaptureKind, event_callback: bool) -> WinResult<(IAudioCli
                         flags: AUDCLNT_STREAMFLAGS_LOOPBACK | event_flag,
                         format_ptr: mix,
                         free_ptr: Some(mix),
-                        owned_format: None,
+                        _owned_format: None,
                     })
                 }
             }
@@ -603,10 +600,6 @@ fn capture_once(kind: &CaptureKind, ring: &Arc<Ring>, stop: &Arc<AtomicBool>) ->
         result
     }
 }
-
-// Keep HANDLE/PCWSTR referenced for feature completeness checks.
-#[allow(dead_code)]
-fn _unused(_: HANDLE, _: PCWSTR) {}
 
 /// Enumerate WASAPI capture + render endpoints and running processes as
 /// JSON, so the UI can offer outputs and apps as mixer inputs (the
