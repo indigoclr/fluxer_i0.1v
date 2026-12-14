@@ -85,6 +85,13 @@ export interface StudioAudioShareSettings {
 	/** Designated output name; absent/empty = not designated,
 	 * so no silent audio-share track is published. */
 	readonly outputName?: string | null;
+	/** Designated output identity (endpoint/process id + group +
+	 * IF channel pair): part of the bridge restart key, so
+	 * re-designating to a same-named output or another pair
+	 * restarts instead of silently keeping the old capture. */
+	readonly outputId?: string | null;
+	readonly outputGroup?: string | null;
+	readonly channelPairStart?: number | null;
 }
 
 export interface StudioBridgeSettings extends StudioMixPublishSettings {
@@ -249,14 +256,33 @@ export async function startStudioPcmBridge(
 	const publications: Array<LocalTrackPublication> = [];
 	const cleanup = async (): Promise<void> => {
 		unsubscribe?.();
-		for (const publication of publications) {
-			if (publication.track != null) await participant.unpublishTrack(publication.track).catch(() => undefined);
+		unsubscribe = null;
+		// Unpublish failures are surfaced, not swallowed: the
+		// lifecycle must not publish a replacement bridge while
+		// these tracks may still be live (double publish).
+		// Successfully unpublished entries are removed so a retry
+		// only re-attempts what actually remains.
+		const failures: Array<unknown> = [];
+		for (const publication of [...publications]) {
+			if (publication.track == null) {
+				publications.splice(publications.indexOf(publication), 1);
+				continue;
+			}
+			try {
+				await participant.unpublishTrack(publication.track);
+				publications.splice(publications.indexOf(publication), 1);
+			} catch (error) {
+				failures.push(error);
+			}
 		}
 		voice?.track.stop();
 		mix?.track.stop();
 		shareDirect?.track.stop();
 		for (const extra of extraTracks.values()) extra.track.stop();
 		await context.close().catch(() => undefined);
+		if (failures.length > 0) {
+			throw new Error(`studio bridge unpublish failed for ${failures.length} track(s)`);
+		}
 	};
 	try {
 		if (context.state === 'suspended') await context.resume().catch(() => undefined);
@@ -345,7 +371,7 @@ export async function startStudioPcmBridge(
 	} catch (error) {
 		// Partial start must not leak nodes, subscription, publications
 		// or the context: the caller never receives a handle to stop.
-		await cleanup();
+		await cleanup().catch(() => undefined);
 		throw error;
 	}
 	let stopped = false;
@@ -364,9 +390,12 @@ export async function startStudioPcmBridge(
 		},
 		async stop(): Promise<void> {
 			if (stopped) return;
-			stopped = true;
 			if (!firstVoicePcmSeen) resolveFirstVoicePcm(false);
+			// Only mark stopped after cleanup actually unpublished:
+			// a failed stop stays retryable instead of leaking live
+			// tracks the lifecycle believes are gone.
 			await cleanup();
+			stopped = true;
 		},
 	};
 }
