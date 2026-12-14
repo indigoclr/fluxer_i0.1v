@@ -8,12 +8,21 @@
 use crate::config::SlotConfig;
 
 pub struct LoadedPlugin {
-    pub slot_id: String,
-    pub class_id: String,
     pub latency_samples: u32,
     #[cfg(windows)]
     pub inner: crate::vst3_windows::WindowsPlugin,
+    /// Editor parameter edits queued for process() (non-Windows
+    /// test double; on Windows the queue lives in WindowsPlugin,
+    /// fed by the component handler's performEdit).
+    #[cfg(not(windows))]
+    pub param_edits: Vec<(u32, f64)>,
 }
+
+/// Cap on queued editor parameter edits per instance. Edits are
+/// absolute values, so dropping the oldest when a destination
+/// copy is not being processed (bypassed / unrouted monitor)
+/// loses nothing that matters and bounds memory.
+pub const PARAM_EDIT_QUEUE_CAP: usize = 8192;
 
 impl LoadedPlugin {
     /// Process interleaved stereo in place. Returns false on failure
@@ -70,6 +79,37 @@ impl LoadedPlugin {
         #[cfg(windows)]
         self.inner.close_editor();
     }
+    /// Drain editor parameter edits (param id, normalized value)
+    /// not yet applied by process(). The master editor drives the
+    /// fluxer-live instance; main.rs replicates these edits to
+    /// the other destination copies so a tweak is audible on
+    /// Voice / Monitor too, not only on Live.
+    pub fn take_param_edits(&mut self) -> Vec<(u32, f64)> {
+        #[cfg(windows)]
+        {
+            self.inner.take_param_edits()
+        }
+        #[cfg(not(windows))]
+        {
+            std::mem::take(&mut self.param_edits)
+        }
+    }
+
+    /// Queue editor parameter edits for the next process() call
+    /// (replicated from the master editor instance).
+    pub fn queue_param_edits(&mut self, edits: &[(u32, f64)]) {
+        #[cfg(windows)]
+        self.inner.queue_param_edits(edits);
+        #[cfg(not(windows))]
+        {
+            self.param_edits.extend_from_slice(edits);
+            if self.param_edits.len() > PARAM_EDIT_QUEUE_CAP {
+                let excess = self.param_edits.len() - PARAM_EDIT_QUEUE_CAP;
+                self.param_edits.drain(..excess);
+            }
+        }
+    }
+
     pub fn set_always_on_top(&mut self, always_on_top: bool) {
         #[cfg(windows)]
         self.inner.set_always_on_top(always_on_top);
