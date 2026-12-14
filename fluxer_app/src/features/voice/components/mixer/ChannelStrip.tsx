@@ -90,6 +90,7 @@ export interface MixerStripLike {
 	/** Built-in output preamp percent 0-200 (default/unity 100). */
 	outputPreampPercent?: number;
 	groupId?: string | null;
+	soloSafe?: boolean;
 	color?: string | null;
 	inactive?: boolean;
 }
@@ -134,7 +135,13 @@ export interface MixerSettingsLike {
 	mixerMeterMode?: 'pre' | 'post';
 	mixerPeakHold?: '3s' | 'infinite' | 'none';
 	mixerBottomCollapsed?: boolean;
+	mixerWideMeters?: boolean;
+	mixerPanelHeightPx?: number;
+	mixerWindowConfigs?: Array<MixerWindowConfig | null>;
+	mixerVcaGainDb?: Record<string, number>;
+	mixerFrozenInsertEnabled?: Array<boolean> | null;
 }
+export interface MixerWindowConfig {narrow: boolean; wideMeters: boolean; meterMode: 'pre'|'post'; peakHold: '3s'|'infinite'|'none'; heightPx: number; bottomCollapsed: boolean;}
 
 export interface MixerProfileLike {
 	sources: Array<MixerSourceLike>;
@@ -385,13 +392,13 @@ function VerticalFader({
 		}
 		event.preventDefault();
 		trackRef.current?.setPointerCapture(event.pointerId);
-		dragRef.current = {startY: event.clientY, startDb: valueDb, lastY: event.clientY, fine: event.shiftKey};
-		if (!event.shiftKey) onChange(dbFromClientY(event.clientY));
+		dragRef.current = {startY: event.clientY, startDb: valueDb, lastY: event.clientY, fine: event.shiftKey || event.ctrlKey || event.metaKey};
+		if (!(event.shiftKey || event.ctrlKey || event.metaKey)) onChange(dbFromClientY(event.clientY));
 	};
 	const onPointerMove = (event: ReactPointerEvent<HTMLDivElement>) => {
 		const drag = dragRef.current;
 		if (drag == null) return;
-		if (drag.fine || event.shiftKey) {
+		if (drag.fine || event.shiftKey || event.ctrlKey || event.metaKey) {
 			// Fine drag: small dB-per-pixel from the grab point.
 			onChange(clamp(round1(drag.startDb + (drag.startY - event.clientY) * 0.02), -60, 12));
 		} else {
@@ -430,7 +437,7 @@ function VerticalFader({
 			aria-valuemax={12}
 			aria-valuenow={round1(clamp(valueDb, -60, 12))}
 			aria-valuetext={`${formatDb(valueDb)} dB`}
-			title={`${label}: ${formatDb(valueDb)} dB（Alt+クリックで0dB、Shift+ドラッグで微調整）`}
+			title={`${label}: ${formatDb(valueDb)} dB（Alt+クリックで0dB、Ctrl+ドラッグで微調整）`}
 			onPointerDown={onPointerDown}
 			onPointerMove={onPointerMove}
 			onPointerUp={endDrag}
@@ -467,11 +474,15 @@ function StripMeter({
 	peakHold,
 	label,
 	grDb,
+	wide,
+	onToggleWide,
 }: {
 	levelsDb: Array<number | null>;
 	peakHold: '3s' | 'infinite' | 'none';
 	label: string;
 	grDb?: number | null;
+	wide?: boolean;
+	onToggleWide?: () => void;
 }) {
 	const barRefs = useRef<Array<HTMLSpanElement | null>>([]);
 	const innerRefs = useRef<Array<HTMLSpanElement | null>>([]);
@@ -551,11 +562,12 @@ function StripMeter({
 	return (
 		<button
 			type="button"
-			className={styles.meter}
+			className={clsx(styles.meter, wide && styles.meterWide)}
 			aria-label={`${label} メーター ${levelText} ピーク ${peakText}${clipRef.current ? ' クリップ' : ''}（クリックでクリア、Alt+クリックで全クリア）`}
 			title={`${label}: ${levelText}（バス計測・近似）クリックでクリア / Alt+クリックで全クリア`}
 			onClick={(event) => {
 				if (event.altKey) clearAllMeters();
+				else if (event.ctrlKey || event.metaKey) onToggleWide?.();
 				else clear();
 			}}
 			data-flx="voice.mixer.strip.meter"
@@ -665,7 +677,7 @@ function PanKnob({
 				aria-valuemax={100}
 				aria-valuenow={Math.round(clamp(value, -1, 1) * 100)}
 				aria-valuetext={formatPan(value)}
-				title={`${label}: ${formatPan(value)}（Alt+クリックで中央、Shift+ドラッグで微調整）`}
+				title={`${label}: ${formatPan(value)}（Alt+クリックで中央、Ctrl+ドラッグで微調整）`}
 				onPointerDown={(event) => {
 					if (event.altKey) {
 						event.preventDefault();
@@ -679,7 +691,7 @@ function PanKnob({
 				onPointerMove={(event) => {
 					const drag = dragRef.current;
 					if (drag == null) return;
-					const range = event.shiftKey ? 600 : 140;
+					const range = event.shiftKey || event.ctrlKey || event.metaKey ? 600 : 140;
 					onChange(clamp(Math.round((drag.startValue + (drag.startY - event.clientY) / range) * 100) / 100, -1, 1));
 				}}
 				onPointerUp={() => {
@@ -736,6 +748,14 @@ function PreampControl({
 	title: string;
 	narrowTitle: string;
 	narrow: boolean;
+	wideMeters?: boolean;
+	onToggleWideMeters?: () => void;
+	selected?: boolean;
+	onSelectTrack?: (additive: boolean) => void;
+	frozen?: boolean;
+	onToggleFreeze?: () => void;
+	onMuteGesture?: (scope: 'all'|'selected', muted: boolean) => void;
+	onSoloGesture?: (scope: 'all'|'selected', solo: boolean) => void;
 	clipApprox: boolean;
 	onChange: (percent: number) => void;
 }) {
@@ -766,7 +786,7 @@ function PreampControl({
 		<div className={styles.preamp} data-flx="voice.mixer.strip.preamp">
 			<div className={styles.preampHeader} data-flx="voice.mixer.strip.preamp-header">
 				<span className={styles.sectionLabel} data-flx="voice.mixer.strip.preamp-label">
-					{narrow ? narrowTitle : title}
+					{narrowTitle}
 				</span>
 				<span
 					className={clsx(styles.preampClip, clipApprox && styles.preampClipOn)}
@@ -774,7 +794,7 @@ function PreampControl({
 					data-flx="voice.mixer.strip.preamp-clip"
 				>
 					<span className={styles.preampClipLight} aria-hidden="true" data-flx="voice.mixer.strip.preamp-clip-light" />
-					{narrow ? 'CLIP' : 'クリップ近似'}
+
 				</span>
 			</div>
 			<div className={styles.preampControl} data-flx="voice.mixer.strip.preamp-control">
@@ -788,7 +808,7 @@ function PreampControl({
 					aria-valuemax={200}
 					aria-valuenow={clamped}
 					aria-valuetext={`${clamped}% (${formatPreampDb(clamped)})`}
-					title={`${label}: ${clamped}% (${formatPreampDb(clamped)}) 内蔵・常設（Alt+クリックで100%、Shift+ドラッグで微調整）`}
+					title={`${label}: ${clamped}% (${formatPreampDb(clamped)}) 内蔵・常設（Alt+クリックで100%、Ctrl+ドラッグで微調整）`}
 					onPointerDown={(event) => {
 						if (event.altKey) {
 							event.preventDefault();
@@ -802,7 +822,7 @@ function PreampControl({
 					onPointerMove={(event) => {
 						const drag = dragRef.current;
 						if (drag == null) return;
-						const range = event.shiftKey ? 1000 : 200;
+						const range = event.shiftKey || event.ctrlKey || event.metaKey ? 1000 : 200;
 						onChange(clamp(Math.round(drag.startPercent + ((drag.startY - event.clientY) / range) * 200), 0, 200));
 					}}
 					onPointerUp={() => {
@@ -853,7 +873,7 @@ function PreampControl({
 // One channel strip
 // ---------------------------------------------------------------------------
 
-export type MixerStripKind = 'voice' | 'daw' | 'input' | 'bus' | 'master';
+export type MixerStripKind = 'voice' | 'daw' | 'input' | 'bus' | 'master' | 'vca';
 
 export interface MixerPluginChoice {
 	id: string;
@@ -1012,7 +1032,7 @@ export interface ChannelStripProps {
 	sends: Array<MixerSendSlot>;
 	sendSlotCount: number;
 	sendDestinations: Array<MixerSendDestination>;
-	onAddSend?: (toId: string) => void;
+	onAddSend?: (toId: string, scope?: 'all'|'selected') => void;
 	onSendChange?: (routeId: string, patch: Partial<MixerRouteLike>) => void;
 	onDeleteSend?: (routeId: string) => void;
 	onReplaceSend?: (routeId: string, toId: string) => void;
@@ -1024,7 +1044,7 @@ export interface ChannelStripProps {
 	ioOutputText?: string;
 	ioOutputValue?: string;
 	ioOutputOptions?: Array<{value: string; label: string}>;
-	onIoOutputChange?: (value: string) => void;
+	onIoOutputChange?: (value: string, scope?: 'all'|'selected') => void;
 	groupId?: string | null;
 	onGroupChange?: (groupId: string | null) => void;
 	monitorGainDb?: number;
@@ -1195,9 +1215,6 @@ export function ChannelStrip(props: ChannelStripProps) {
 	const [dragInsertIndex, setDragInsertIndex] = useState<number | null>(null);
 	const [dropInsertIndex, setDropInsertIndex] = useState<number | null>(null);
 	const openSend = props.sends.find((send) => send.routeId === openSendId) ?? null;
-	const activeSendCount = props.sends.filter(
-		(send) => send.enabled && !send.muted && !send.destMissing && send.gainDb > -60,
-	).length;
 	const cycleDestinations = props.sendDestinations.filter((dest) => dest.reason === 'cycle');
 	const loopSends = props.sends.filter((send) => send.loopPath != null);
 	// Warnings never occupy strip layout: they live behind a ! badge
@@ -1243,6 +1260,7 @@ export function ChannelStrip(props: ChannelStripProps) {
 				props.narrow && styles.stripNarrow,
 				props.kind === 'master' && styles.stripMaster,
 				props.fillHeight && styles.stripFill,
+				props.selected && styles.stripSelected,
 			)}
 			data-kind={props.kind}
 			aria-label={`${props.name}（${props.typeLabel}）`}
@@ -1261,7 +1279,7 @@ export function ChannelStrip(props: ChannelStripProps) {
 			)}
 			<div className={styles.typeRow} draggable={props.onMoveTrack != null} title={props.onMoveTrack ? 'ドラッグでトラック並び替え（名前フォーカス時 Alt+左右キーでも可）' : undefined} style={props.dropTrackActive ? {outline: '2px dashed currentColor', outlineOffset: '-2px'} : undefined} onDragStart={(e) => {e.dataTransfer.effectAllowed = 'move'; props.onDragTrackStart?.();}} onDragOver={(e) => {if (props.onDropTrack) {e.preventDefault(); e.dataTransfer.dropEffect = 'move';}}} onDrop={(e) => {e.preventDefault(); props.onDropTrack?.();}} data-flx="voice.mixer.strip.type-row">
 				<span className={styles.typeLabel} data-flx="voice.mixer.strip.type-label">
-					{props.typeLabel}{props.inactive ? ' ・ OFF' : ''}
+					{props.typeLabel}{props.frozen ? ' FRZ' : props.inactive ? ' OFF' : ''}
 				</span>
 				<button type="button" className={styles.warningBadge} style={stripWarnings.length === 0 ? {visibility: 'hidden'} : undefined} aria-label={stripWarnings.length > 0 ? `警告 ${stripWarnings.length}件` : undefined} aria-hidden={stripWarnings.length === 0} tabIndex={stripWarnings.length === 0 ? -1 : 0} aria-expanded={warningsOpen} title="警告"
 					onClick={(e) => {if (stripWarnings.length === 0) return; setAnchor(anchorFor(e.currentTarget, 256, 240)); setWarningsOpen((v) => !v);}} data-flx="voice.mixer.strip.warning-badge">
@@ -1288,14 +1306,6 @@ export function ChannelStrip(props: ChannelStripProps) {
 				)}
 				{props.kind === 'voice' && props.showInserts && (
 					<div className={styles.section} data-flx="voice.mixer.strip.inserts">
-						<div className={styles.sectionLabel} data-flx="voice.mixer.strip.inserts-label">
-							Inserts
-							{props.insertNote != null && (
-								<span className={styles.sectionNote} data-flx="voice.mixer.strip.inserts-note">
-									{props.insertNote}
-								</span>
-							)}
-						</div>
 						<div className={styles.insertSlotList} aria-label="インサート A-J（10スロット表示、最大16段、11段目以降は領域内スクロール）" data-flx="voice.mixer.strip.insert-slot-list">
 						{props.inserts.map((insert, index) => {
 							const letter = BANK_LETTERS[index] ?? String(index + 1);
@@ -1390,7 +1400,7 @@ export function ChannelStrip(props: ChannelStripProps) {
 									onClick={(event) => {
 										setInsertPicker(null);
 										if ((event.target as HTMLElement).closest('[data-insert-selector]') != null) {setInsertMenu(insertMenu?.index === index ? null : {index, ...anchorFor(event.currentTarget, 224, 340)}); return;}
-										if (event.ctrlKey || event.metaKey) {insert.onToggle?.(); return;}
+										if ((event.ctrlKey || event.metaKey) && event.altKey) {insert.onToggleActive?.(); return;} if (event.ctrlKey || event.metaKey) {insert.onToggle?.(); return;}
 										setInsertMenu(null);
 										if (insert.builtinKind != null) {setParamAnchor(anchorFor(event.currentTarget, 288, 460)); setParamIndex(paramIndex === index ? null : index); return;}
 										props.onOpenInsertEditor?.(index);
@@ -1409,7 +1419,6 @@ export function ChannelStrip(props: ChannelStripProps) {
 										<span className={styles.slotState} data-flx="voice.mixer.strip.slot-state">BYP</span>
 									)}
 									<span data-insert-selector="" className={styles.slotState} title="セレクタ（No Insert／置き換え／バイパス／無効化）" data-flx="voice.mixer.strip.insert-selector">▾</span>
-										<span aria-hidden="true" className={styles.slotRemove} title={`${insert.label} を削除（デインサート、キーボードはDelete）`} onClick={(event) => {event.stopPropagation(); props.onRemoveInsert?.(index);}} data-flx="voice.mixer.strip.insert-remove">×</span>
 								</button>
 							);
 						})}
@@ -1419,9 +1428,6 @@ export function ChannelStrip(props: ChannelStripProps) {
 
 				{props.showSends ? (
 					<div className={styles.section} data-flx="voice.mixer.strip.sends">
-						<div className={styles.sectionLabel} data-flx="voice.mixer.strip.sends-label">
-							Sends
-						</div>
 						{Array.from({length: props.sendSlotCount}, (_, index) => {
 							const letter = BANK_LETTERS[index] ?? String(index + 1);
 							const send = props.sends[index];
@@ -1463,28 +1469,16 @@ export function ChannelStrip(props: ChannelStripProps) {
 							);
 						})}
 					</div>
-				) : (
-					activeSendCount > 0 && (
-						<p className={styles.hiddenSendsNote} data-flx="voice.mixer.strip.sends-hidden-note">
-							センド {activeSendCount} 件有効（非表示中）
-						</p>
-					)
-				)}
+				) : null}
 
-				{props.showIo && (
+				{props.showIo && props.kind !== 'vca' && (
 					<div className={styles.section} data-flx="voice.mixer.strip.io">
-						<div className={styles.sectionLabel} data-flx="voice.mixer.strip.io-label">I/O</div>
 						<div className={styles.ioRow} title={`入力: ${props.ioInput}`} data-flx="voice.mixer.strip.io-input">
 							<span className={styles.ioTag} data-flx="voice.mixer.strip.io-tag">IN</span>
 							{props.ioInputSelector ?? (
 								<span className={styles.ioName} data-flx="voice.mixer.strip.io-name">{props.ioInput}</span>
 							)}
 						</div>
-						{props.ioInputNote != null && props.ioInputNote !== '' && (
-							<p className={styles.stateLine} title={props.ioInputNote} data-flx="voice.mixer.strip.io-input-note">
-								{props.ioInputNote}
-							</p>
-						)}
 						<div className={styles.ioRow} data-flx="voice.mixer.strip.io-output">
 							<span className={styles.ioTag} data-flx="voice.mixer.strip.io-tag">OUT</span>
 							{props.ioOutputOptions != null && props.onIoOutputChange != null ? (
@@ -1492,7 +1486,7 @@ export function ChannelStrip(props: ChannelStripProps) {
 									className={styles.miniSelect}
 									aria-label={`${props.name} 送り先バス`}
 									value={props.ioOutputValue}
-									onChange={(event) => props.onIoOutputChange?.(event.target.value)}
+									onChange={(event) => props.onIoOutputChange?.(event.target.value, (event.nativeEvent as MouseEvent).altKey ? ((event.nativeEvent as MouseEvent).shiftKey ? 'selected' : 'all') : undefined)}
 									data-flx="voice.mixer.strip.io-output-select"
 								>
 									{props.ioOutputOptions.map((option) => (
@@ -1507,78 +1501,11 @@ export function ChannelStrip(props: ChannelStripProps) {
 								</span>
 							)}
 						</div>
-						{props.onGroupChange != null && (
-							<div className={styles.ioRow} data-flx="voice.mixer.strip.group-row">
-								<span className={styles.ioTag} data-flx="voice.mixer.strip.io-tag">GRP</span>
-								<select
-									className={styles.miniSelect}
-									aria-label={`${props.name} フェーダーグループ`}
-									value={props.groupId ?? ''}
-									onChange={(event) =>
-										props.onGroupChange?.(event.target.value === '' ? null : event.target.value)
-									}
-									data-flx="voice.mixer.strip.group-select"
-								>
-									<option value="" data-flx="voice.mixer.strip.group-option">なし</option>
-									<option value="A" data-flx="voice.mixer.strip.group-option">A</option>
-									<option value="B" data-flx="voice.mixer.strip.group-option">B</option>
-									<option value="C" data-flx="voice.mixer.strip.group-option">C</option>
-								</select>
-							</div>
-						)}
-						{props.monitorGainDb != null && props.onMonitorGainChange != null && (
-							<div className={styles.ioRow} data-flx="voice.mixer.strip.monitor-gain-row">
-								<span className={styles.ioTag} data-flx="voice.mixer.strip.io-tag">MON</span>
-								<input
-									type="number"
-									className={styles.miniNumber}
-									aria-label={`${props.name} モニター音量 dB`}
-									min={-60}
-									max={12}
-									step={0.5}
-									value={props.monitorGainDb}
-									onChange={(event) => {
-										const parsed = Number.parseFloat(event.target.value);
-										if (Number.isFinite(parsed)) props.onMonitorGainChange?.(clamp(parsed, -60, 12));
-									}}
-									data-flx="voice.mixer.strip.monitor-gain"
-								/>
-								<span className={styles.unit} data-flx="voice.mixer.strip.unit">dB</span>
-							</div>
-						)}
 					</div>
 				)}
 
-				{props.showState && (
-					<div className={styles.section} data-flx="voice.mixer.strip.state">
-						<div className={styles.sectionLabel} data-flx="voice.mixer.strip.state-label">
-							State
-						</div>
-						{props.stateLines.map((line, index) => (
-							<p key={index} className={styles.stateLine} title={line} data-flx="voice.mixer.strip.state-line">
-								{line}
-							</p>
-						))}
-						{props.onInputEnabledChange != null && (
-							<button
-								type="button"
-								className={clsx(styles.miniToggle, props.inputEnabled && styles.miniToggleActive)}
-								aria-pressed={props.inputEnabled === true}
-								onClick={() => props.onInputEnabledChange?.(props.inputEnabled !== true)}
-								data-flx="voice.mixer.strip.input-enabled"
-							>
-								{props.inputEnabledLabel ?? '入力有効'}
-							</button>
-						)}
-						{props.dimmed && (
-							<p className={styles.stateLine} data-flx="voice.mixer.strip.solo-dim-note">
-								ソロにより消音（表示）
-							</p>
-						)}
-					</div>
-				)}
 
-				<PanKnob value={props.pan} label={`${props.name} パン`} onChange={props.onPanChange} />
+				{props.kind !== 'vca' && <PanKnob value={props.pan} label={`${props.name} パン`} onChange={props.onPanChange} />}
 
 				<div className={styles.faderUnit} data-flx="voice.mixer.strip.fader-unit">
 					<VerticalFader valueDb={props.gainDb} label={`${props.name} フェーダー`} onChange={props.onGainChange} />
@@ -1614,6 +1541,8 @@ export function ChannelStrip(props: ChannelStripProps) {
 						peakHold={props.peakHold}
 						label={`${props.name}（${props.meterMode === 'pre' ? 'Pre' : 'Post'}）`}
 						grDb={props.grDb}
+						wide={props.wideMeters}
+						onToggleWide={props.onToggleWideMeters}
 					/>
 				</div>
 
@@ -1662,11 +1591,11 @@ export function ChannelStrip(props: ChannelStripProps) {
 				{props.onSoloChange != null && (
 					<button
 						type="button"
-						className={clsx(styles.stateButton, styles.soloButton, props.solo && styles.soloActive)}
+						className={clsx(styles.stateButton, styles.soloButton, props.solo && styles.soloActive, props.soloSafe && styles.safeActive)}
 						aria-pressed={props.solo === true}
 						aria-label={`${props.name} ソロ`}
 						title="ソロ"
-						onClick={() => props.onSoloChange?.(props.solo !== true)}
+						onClick={(e) => {if ((e.ctrlKey || e.metaKey) && props.onSoloSafeChange) props.onSoloSafeChange(props.soloSafe !== true); else if (e.altKey && props.onSoloGesture) props.onSoloGesture(e.shiftKey ? 'selected' : 'all', props.solo !== true); else props.onSoloChange?.(props.solo !== true);}}
 						data-flx="voice.mixer.strip.solo"
 					>
 						S
@@ -1678,7 +1607,7 @@ export function ChannelStrip(props: ChannelStripProps) {
 					aria-pressed={props.muted}
 					aria-label={`${props.name} ミュート`}
 					title="ミュート"
-					onClick={() => props.onMuteChange(!props.muted)}
+					onClick={(e) => {if (e.altKey && props.onMuteGesture) props.onMuteGesture(e.shiftKey ? 'selected' : 'all', !props.muted); else props.onMuteChange(!props.muted);}}
 					data-flx="voice.mixer.strip.mute"
 				>
 					M
@@ -1693,20 +1622,7 @@ export function ChannelStrip(props: ChannelStripProps) {
 						onClick={() => props.onMonitorChange?.(props.monitor !== true)}
 						data-flx="voice.mixer.strip.monitor"
 					>
-						Mon
-					</button>
-				)}
-				{props.onSoloSafeChange != null && (
-					<button
-						type="button"
-						className={clsx(styles.stateButton, styles.safeButton, props.soloSafe && styles.safeActive)}
-						aria-pressed={props.soloSafe === true}
-						aria-label={`${props.name} Solo Safe`}
-						title="Solo Safe: 他をソロにしても消音されません"
-						onClick={() => props.onSoloSafeChange?.(props.soloSafe !== true)}
-						data-flx="voice.mixer.strip.solo-safe"
-					>
-						Safe
+						I
 					</button>
 				)}
 			</div>
@@ -1719,7 +1635,7 @@ export function ChannelStrip(props: ChannelStripProps) {
 						{props.name}
 					</span>
 				) : (
-					<button type="button" className={styles.trackName} style={props.trackColor ? {borderTop: `0.1875rem solid ${props.trackColor}`} : undefined} title={`${props.name}${props.onRename ? '（ダブルクリック/F2で改名）' : ''}${props.onMoveTrack ? ' Alt+左右で並び替え' : ''}`} onDoubleClick={() => {if (props.onRename) setRenameText(props.name);}} onKeyDown={(e) => {if (e.altKey && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {e.preventDefault(); props.onMoveTrack?.(e.key === 'ArrowLeft' ? -1 : 1);} if (e.key === 'F2' && props.onRename) setRenameText(props.name);}} data-flx="voice.mixer.strip.track-name">
+					<button type="button" className={styles.trackName} style={props.trackColor ? {borderTop: `0.1875rem solid ${props.trackColor}`} : undefined} title={`${props.name}${props.onRename ? '（ダブルクリック/F2で改名）' : ''}${props.onMoveTrack ? ' Alt+左右で並び替え' : ''}`} onClick={(e) => props.onSelectTrack?.(e.shiftKey)} onContextMenu={(e) => {if (props.onToggleFreeze) {e.preventDefault(); props.onToggleFreeze();}}} onDoubleClick={() => {if (props.onRename) setRenameText(props.name);}} onKeyDown={(e) => {if (e.altKey && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {e.preventDefault(); props.onMoveTrack?.(e.key === 'ArrowLeft' ? -1 : 1);} if (e.key === 'F2' && props.onRename) setRenameText(props.name);}} data-flx="voice.mixer.strip.track-name">
 						{props.name}
 					</button>
 				)
@@ -1730,15 +1646,14 @@ export function ChannelStrip(props: ChannelStripProps) {
 				<>
 					<button type="button" className={styles.popoverBackdrop} aria-label="プラグイン一覧を閉じる" onClick={() => setInsertPicker(null)} data-flx="voice.mixer.strip.insert-picker-backdrop" />
 					<div className={styles.pluginPicker} role="dialog" aria-label={`インサート ${BANK_LETTERS[insertPicker.index] ?? ''} プラグイン一覧`} style={{left: insertPicker.x, top: insertPicker.y}} onKeyDown={(e) => {if (e.key === 'Escape') setInsertPicker(null);}} data-flx="voice.mixer.strip.insert-picker">
-						<div className={styles.popoverTitle}>{insertPicker.mode === 'replace' ? 'プラグインを置き換え' : `インサート ${BANK_LETTERS[insertPicker.index] ?? ''} に追加`}</div>
-						{insertPicker.mode === 'replace' && <button type="button" className={clsx(styles.menuItem, styles.menuItemDanger)} onClick={() => {props.onRemoveInsert?.(insertPicker.index); setInsertPicker(null);}} data-flx="voice.mixer.strip.no-insert">No Insert（デインサート）</button>}
-						{shellFilter != null && <button type="button" className={styles.menuItem} onClick={() => setShellFilter(null)} data-flx="voice.mixer.strip.shell-back">← 全プラグインに戻る（WaveShell内を表示中）</button>}
+						{insertPicker.mode === 'replace' && <button type="button" className={clsx(styles.menuItem, styles.menuItemDanger)} onClick={() => {props.onRemoveInsert?.(insertPicker.index); setInsertPicker(null);}} data-flx="voice.mixer.strip.no-insert">No Insert</button>}
+						{shellFilter != null && <button type="button" className={styles.menuItem} onClick={() => setShellFilter(null)} data-flx="voice.mixer.strip.shell-back">←</button>}
 						<input autoFocus type="search" className={styles.pluginSearch} placeholder="プラグインを検索…" aria-label="プラグインを検索" value={pluginQuery} onChange={(e) => setPluginQuery(e.target.value)} data-flx="voice.mixer.strip.insert-picker-search" />
 						<div className={styles.pluginList} role="listbox" aria-label="プラグイン">
 							{(() => {
 								const q = pluginQuery.trim().toLowerCase();
 								const choices = (props.pluginChoices ?? []).filter((c) => (shellFilter == null || (c.groupKey === shellFilter && !c.isShellGroup)) && (q === '' || `${c.name} ${c.category} ${c.badge ?? ''}`.toLowerCase().includes(q)));
-								if (choices.length === 0) return <p className={styles.stateLine}>{props.pluginCatalogLoading ? 'VST3をスキャン中…' : '該当するプラグインがありません。↻スキャンするか、設定＞スタジオでフォルダを指定してください。'}</p>;
+								if (choices.length === 0) return <p className={styles.stateLine}>{props.pluginCatalogLoading ? '…' : '—'}</p>;
 								let lastCategory = '';
 								return choices.map((choice) => {
 									const header = choice.category !== lastCategory ? choice.category : null;
@@ -1761,7 +1676,7 @@ export function ChannelStrip(props: ChannelStripProps) {
 						</div>
 						{props.pluginCatalogError != null && <p className={styles.cycleWarning} role="alert">{props.pluginCatalogError}</p>}
 						<div className={styles.popoverRow}>
-							<button type="button" className={styles.miniButton} disabled={props.pluginCatalogLoading} onClick={() => props.onScanPlugins?.()}>{props.pluginCatalogLoading ? 'スキャン中…' : '↻ VST3をスキャン'}</button>
+							<button type="button" className={styles.miniButton} disabled={props.pluginCatalogLoading} onClick={() => props.onScanPlugins?.()}>{props.pluginCatalogLoading ? '…' : '↻'}</button>
 							<button type="button" className={styles.miniButton} onClick={() => setInsertPicker(null)}>閉じる</button>
 						</div>
 					</div>
@@ -1771,16 +1686,15 @@ export function ChannelStrip(props: ChannelStripProps) {
 				<>
 					<button type="button" className={styles.popoverBackdrop} aria-label="インサートメニューを閉じる" onClick={() => setInsertMenu(null)} data-flx="voice.mixer.strip.insert-menu-backdrop" />
 					<div className={styles.slotMenu} role="menu" aria-label={`${props.inserts[insertMenu.index]?.label} メニュー`} style={{left: insertMenu.x, top: insertMenu.y}} onKeyDown={(e) => {if (e.key === 'Escape') setInsertMenu(null);}} data-flx="voice.mixer.strip.insert-menu">
-						<button type="button" role="menuitem" className={clsx(styles.menuItem, styles.menuItemDanger)} autoFocus onClick={() => {props.onRemoveInsert?.(insertMenu.index); setInsertMenu(null);}}>No Insert（デインサート）</button>
-						{props.inserts[insertMenu.index]?.inactive && <div className={styles.stateLine}>無効化中（アンロード済み・CPU解放、設定保持）</div>}
-						<button type="button" role="menuitem" className={styles.menuItem} onClick={(e) => {const idx = insertMenu.index; setInsertMenu(null); if (props.inserts[idx]?.builtinKind != null) {setParamAnchor(anchorFor(e.currentTarget, 288, 460)); setParamIndex(idx);} else props.onOpenInsertEditor?.(idx);}}>パラメータ…</button>
+						<button type="button" role="menuitem" className={clsx(styles.menuItem, styles.menuItemDanger)} autoFocus onClick={() => {props.onRemoveInsert?.(insertMenu.index); setInsertMenu(null);}}>No Insert</button>
+						{props.inserts[insertMenu.index]?.inactive && <div className={styles.stateLine}>OFF</div>}
+						<button type="button" role="menuitem" className={styles.menuItem} onClick={(e) => {const idx = insertMenu.index; setInsertMenu(null); if (props.inserts[idx]?.builtinKind != null) {setParamAnchor(anchorFor(e.currentTarget, 288, 460)); setParamIndex(idx);} else props.onOpenInsertEditor?.(idx);}}>Params</button>
 						<button type="button" role="menuitem" className={styles.menuItem} onClick={() => {props.inserts[insertMenu.index]?.onToggle?.(); setInsertMenu(null);}}>{props.inserts[insertMenu.index]?.bypassed ? 'バイパス解除' : 'バイパス'}</button>
-						<button type="button" role="menuitem" className={styles.menuItem} onClick={() => {props.inserts[insertMenu.index]?.onToggleActive?.(); setInsertMenu(null);}}>{props.inserts[insertMenu.index]?.inactive ? '有効化（再ロード）' : '無効化（アンロード・CPU解放）'}</button>
-						<button type="button" role="menuitem" className={styles.menuItem} onClick={(e) => openInsertPicker(insertMenu.index, 'replace', e.currentTarget)}>置き換え…</button>
+						<button type="button" role="menuitem" className={styles.menuItem} onClick={() => {props.inserts[insertMenu.index]?.onToggleActive?.(); setInsertMenu(null);}}>{props.inserts[insertMenu.index]?.inactive ? 'Active' : 'Inactive'}</button>
+						<button type="button" role="menuitem" className={styles.menuItem} onClick={(e) => openInsertPicker(insertMenu.index, 'replace', e.currentTarget)}>Replace</button>
 						<button type="button" role="menuitem" className={styles.menuItem} disabled={props.insertAddDisabled} title={props.insertAddDisabled ? '最大16段までです' : undefined} onClick={() => {props.onDuplicateInsert?.(insertMenu.index); setInsertMenu(null);}}>複製</button>
-						<button type="button" role="menuitem" className={styles.menuItem} disabled={insertMenu.index <= 0} onClick={() => {props.onReorderInsert?.(insertMenu.index, insertMenu.index - 1); setInsertMenu(null);}}>上へ移動</button>
-						<button type="button" role="menuitem" className={styles.menuItem} disabled={props.inserts[insertMenu.index + 1] == null || props.inserts[insertMenu.index + 1]?.empty === true} onClick={() => {props.onReorderInsert?.(insertMenu.index, insertMenu.index + 1); setInsertMenu(null);}}>下へ移動</button>
-						<button type="button" role="menuitem" className={clsx(styles.menuItem, styles.menuItemDanger)} onClick={() => {props.onRemoveInsert?.(insertMenu.index); setInsertMenu(null);}}>削除（デインサート）</button>
+						<button type="button" role="menuitem" className={styles.menuItem} disabled={insertMenu.index <= 0} onClick={() => {props.onReorderInsert?.(insertMenu.index, insertMenu.index - 1); setInsertMenu(null);}}>Move ↑</button>
+						<button type="button" role="menuitem" className={styles.menuItem} disabled={props.inserts[insertMenu.index + 1] == null || props.inserts[insertMenu.index + 1]?.empty === true} onClick={() => {props.onReorderInsert?.(insertMenu.index, insertMenu.index + 1); setInsertMenu(null);}}>Move ↓</button>
 					</div>
 				</>
 			)}
@@ -1789,7 +1703,6 @@ export function ChannelStrip(props: ChannelStripProps) {
 					<button type="button" className={styles.popoverBackdrop} aria-label="警告を閉じる" onClick={() => setWarningsOpen(false)} />
 					<div className={styles.slotMenu} role="alertdialog" aria-label="警告" style={{left: anchor.x, top: anchor.y, width: '16rem'}} onKeyDown={(e) => {if (e.key === 'Escape') setWarningsOpen(false);}} data-flx="voice.mixer.strip.warnings">
 						{stripWarnings.map((warning, i) => <p key={i} className={styles.cycleWarning} role="alert">{warning}</p>)}
-						<button type="button" className={styles.miniButton} onClick={() => setWarningsOpen(false)}>閉じる</button>
 					</div>
 				</>
 			)}
@@ -1812,9 +1725,7 @@ export function ChannelStrip(props: ChannelStripProps) {
 							onParam={(key, value) => props.onInsertParamChange?.(paramIndex, key, value)} />
 						<div className={styles.popoverRow}>
 							<button type="button" className={styles.miniButton} aria-pressed={props.inserts[paramIndex]?.bypassed === true} title="Bypass" onClick={() => props.inserts[paramIndex]?.onToggle?.()}>BYP</button>
-							<button type="button" className={styles.miniButton} title="Compare（BYP切替でA/B）" onClick={() => props.inserts[paramIndex]?.onToggle?.()}>Compare</button>
 							<button type="button" className={styles.miniButton} aria-pressed={props.inserts[paramIndex]?.inactive === true} onClick={() => props.inserts[paramIndex]?.onToggleActive?.()}>OFF</button>
-							<button type="button" className={styles.miniButton} onClick={() => setParamIndex(null)}>閉じる</button>
 						</div>
 					</div>
 				</>
@@ -1824,16 +1735,15 @@ export function ChannelStrip(props: ChannelStripProps) {
 					<button type="button" className={styles.popoverBackdrop} aria-label="送り先一覧を閉じる" onClick={() => setSendPicker(null)} data-flx="voice.mixer.strip.send-picker-backdrop" />
 					<div className={styles.slotMenu} role="dialog" aria-label="センド送り先一覧" style={{left: sendPicker.x, top: sendPicker.y, width: '16rem'}} onKeyDown={(e) => {if (e.key === 'Escape') setSendPicker(null);}} data-flx="voice.mixer.strip.send-picker">
 						<div className={styles.popoverTitle}>{sendPicker.replaceRouteId != null ? 'センド送り先を変更' : 'センド送り先（新規は -∞）'}</div>
-						{sendPicker.replaceRouteId != null && <button type="button" className={clsx(styles.menuItem, styles.menuItemDanger)} onClick={() => {props.onDeleteSend?.(sendPicker.replaceRouteId as string); setSendPicker(null);}} data-flx="voice.mixer.strip.no-send">No Send（センド削除）</button>}
-						{props.sendDestinations.length === 0 && <p className={styles.stateLine}>送り先がありません。</p>}
+						{sendPicker.replaceRouteId != null && <button type="button" className={clsx(styles.menuItem, styles.menuItemDanger)} onClick={() => {props.onDeleteSend?.(sendPicker.replaceRouteId as string); setSendPicker(null);}} data-flx="voice.mixer.strip.no-send">No Send</button>}
+						{props.sendDestinations.length === 0 && <p className={styles.stateLine}>—</p>}
 						{props.sendDestinations.map((dest) => (
-							<button key={dest.id} type="button" className={styles.menuItem} disabled={dest.disabled} title={dest.loopPath != null ? `フィードバック循環: ${dest.loopPath}（割当保持・実効ゲイン上限${FEEDBACK_LOOP_GAIN_CAP_DB}dB）` : dest.reason === 'exists' ? '設定済み' : dest.name} onClick={() => {if (sendPicker.replaceRouteId != null) props.onReplaceSend?.(sendPicker.replaceRouteId, dest.id); else props.onAddSend?.(dest.id); setSendPicker(null);}} data-flx="voice.mixer.strip.send-picker-item">
+							<button key={dest.id} type="button" className={styles.menuItem} disabled={dest.disabled} title={dest.loopPath != null ? `フィードバック循環: ${dest.loopPath}（割当保持・実効ゲイン上限${FEEDBACK_LOOP_GAIN_CAP_DB}dB）` : dest.reason === 'exists' ? '設定済み' : dest.name} onClick={() => {if (sendPicker.replaceRouteId != null) props.onReplaceSend?.(sendPicker.replaceRouteId, dest.id); else props.onAddSend?.(dest.id, event.altKey ? (event.shiftKey ? 'selected' : 'all') : undefined); setSendPicker(null);}} data-flx="voice.mixer.strip.send-picker-item">
 								<span className={styles.slotName}>{dest.name}</span>
 								{dest.reason === 'cycle' && <span className={styles.slotState}>循環・警告</span>}
 								{dest.reason === 'exists' && <span className={styles.slotState}>設定済み</span>}
 							</button>
 						))}
-						<button type="button" className={styles.miniButton} onClick={() => setSendPicker(null)}>閉じる</button>
 					</div>
 				</>
 			)}
@@ -1841,12 +1751,11 @@ export function ChannelStrip(props: ChannelStripProps) {
 				<>
 					<button type="button" className={styles.popoverBackdrop} aria-label="センドメニューを閉じる" onClick={() => setSendMenu(null)} />
 					<div className={styles.slotMenu} role="menu" aria-label={`${send.destName} センドメニュー`} style={{left: sendMenu.x, top: sendMenu.y}} onKeyDown={(e) => {if (e.key === 'Escape') setSendMenu(null);}} data-flx="voice.mixer.strip.send-menu">
-						<button type="button" role="menuitem" className={clsx(styles.menuItem, styles.menuItemDanger)} autoFocus onClick={() => {props.onDeleteSend?.(send.routeId); setSendMenu(null);}}>No Send（センド削除）</button>
-						<button type="button" role="menuitem" className={styles.menuItem} onClick={(e) => {setSendMenu(null); setAnchor(anchorFor(e.currentTarget, 208, 340)); setOpenSendId(send.routeId);}}>レベル／パン調整…</button>
-						<button type="button" role="menuitem" className={styles.menuItem} onClick={(e) => {setSendMenu(null); setSendPicker({...anchorFor(e.currentTarget, 256, 360), replaceRouteId: send.routeId});}}>送り先を変更…</button>
-						<button type="button" role="menuitem" className={styles.menuItem} onClick={() => {props.onSendChange?.(send.routeId, {muted: !send.muted}); setSendMenu(null);}}>{send.muted ? 'ミュート解除' : 'ミュート'}</button>
-						<button type="button" role="menuitem" className={styles.menuItem} onClick={() => {props.onSendChange?.(send.routeId, {preFader: !send.preFader}); setSendMenu(null);}}>{send.preFader ? 'Postに切替' : 'Preに切替'}</button>
-						<button type="button" role="menuitem" className={clsx(styles.menuItem, styles.menuItemDanger)} onClick={() => {props.onDeleteSend?.(send.routeId); setSendMenu(null);}}>センド削除</button>
+						<button type="button" role="menuitem" className={clsx(styles.menuItem, styles.menuItemDanger)} autoFocus onClick={() => {props.onDeleteSend?.(send.routeId); setSendMenu(null);}}>No Send</button>
+						<button type="button" role="menuitem" className={styles.menuItem} onClick={(e) => {setSendMenu(null); setAnchor(anchorFor(e.currentTarget, 208, 340)); setOpenSendId(send.routeId);}}>Send</button>
+						<button type="button" role="menuitem" className={styles.menuItem} onClick={(e) => {setSendMenu(null); setSendPicker({...anchorFor(e.currentTarget, 256, 360), replaceRouteId: send.routeId});}}>Replace</button>
+						<button type="button" role="menuitem" className={styles.menuItem} onClick={() => {props.onSendChange?.(send.routeId, {muted: !send.muted}); setSendMenu(null);}}>{send.muted ? 'Unmute' : 'Mute'}</button>
+						<button type="button" role="menuitem" className={styles.menuItem} onClick={() => {props.onSendChange?.(send.routeId, {preFader: !send.preFader}); setSendMenu(null);}}>{send.preFader ? 'Post' : 'Pre'}</button>
 					</div>
 				</>
 			); })()}
@@ -2026,49 +1935,30 @@ export function MixerViewControls<P extends MixerProfileLike>({
 			Object.assign((draft as unknown as MixerProfileLike).settings, patch);
 		}, true);
 	const toggle = (label: string, active: boolean, patch: Partial<MixerSettingsLike>, title?: string) => (
-		<button
-			type="button"
-			className={clsx(styles.viewToggle, active && styles.viewToggleActive)}
-			aria-pressed={active}
-			title={title ?? label}
-			onClick={() => edit(patch)}
-			data-flx="voice.mixer.view-toggle"
-		>
-			{label}
-		</button>
+		<button type="button" className={clsx(styles.viewToggle, active && styles.viewToggleActive)} aria-pressed={active} title={title ?? label} onClick={() => edit(patch)} data-flx="voice.mixer.view-toggle">{label}</button>
 	);
 	const meterMode = settings.mixerMeterMode ?? 'post';
+	const configs = settings.mixerWindowConfigs ?? [];
 	return (
-		<div className={styles.viewControls} aria-label="ミキサー表示設定" data-flx="voice.mixer.view-controls">
-			{toggle(settings.mixerNarrow ? 'Narrow' : 'Wide', settings.mixerNarrow === true, {mixerNarrow: settings.mixerNarrow !== true}, 'ストリップ幅 Wide/Narrow 切替')}
-			<span className={styles.viewGroup} data-flx="voice.mixer.view-meter-mode">
-				<span className={styles.viewLabel} data-flx="voice.mixer.view-label">Meter</span>
-				{toggle('Pre', meterMode === 'pre', {mixerMeterMode: 'pre'}, 'Preフェーダー計測（直接入力はインサート後、その他はフェーダー前）')}
-				{toggle('Post', meterMode === 'post', {mixerMeterMode: 'post'}, 'Postフェーダー計測（出力が受けるレベル）')}
-			</span>
-			<label className={styles.viewGroup} data-flx="voice.mixer.view-peak-hold">
-				<span className={styles.viewLabel} data-flx="voice.mixer.view-label">Peak</span>
-				<select
-					className={styles.miniSelect}
-					aria-label="ピークホールド"
-					value={settings.mixerPeakHold ?? '3s'}
-					onChange={(event) => edit({mixerPeakHold: event.target.value as '3s' | 'infinite' | 'none'})}
-					data-flx="voice.mixer.view-peak-hold-select"
-				>
-					<option value="3s" data-flx="voice.mixer.view-peak-hold-option">3s</option>
-					<option value="infinite" data-flx="voice.mixer.view-peak-hold-option">∞</option>
-					<option value="none" data-flx="voice.mixer.view-peak-hold-option">Off</option>
-				</select>
-			</label>
-			<button
-				type="button"
-				className={styles.viewToggle}
-				title="全メーターのピーク/クリップ表示をクリア（Alt+メータークリックでも可）"
-				onClick={clearAllMeters}
-				data-flx="voice.mixer.view-clear-meters"
-			>
-				ピーク/クリップ クリア
-			</button>
+		<div className={styles.viewControls} aria-label="View" data-flx="voice.mixer.view-controls">
+			{toggle(settings.mixerNarrow ? 'Narrow' : 'Wide', settings.mixerNarrow === true, {mixerNarrow: settings.mixerNarrow !== true}, 'Narrow')}
+			{toggle('Meters', settings.mixerWideMeters === true, {mixerWideMeters: settings.mixerWideMeters !== true}, 'Wide Meters')}
+			{toggle(meterMode === 'pre' ? 'Pre' : 'Post', meterMode === 'pre', {mixerMeterMode: meterMode === 'pre' ? 'post' : 'pre'}, 'Meter Pre/Post')}
+			<select className={styles.miniSelect} aria-label="Peak" title="Peak" value={settings.mixerPeakHold ?? '3s'} onChange={(event) => edit({mixerPeakHold: event.target.value as '3s' | 'infinite' | 'none'})} data-flx="voice.mixer.view-peak-hold-select">
+				<option value="3s">3s</option><option value="infinite">∞</option><option value="none">Off</option>
+			</select>
+			{[0,1,2,3].map((i) => (
+				<button key={i} type="button" className={clsx(styles.viewToggle, configs[i] != null && styles.viewToggleActive)} title={`Window ${i+1} (Alt: Save)`} aria-label={`Window ${i+1}`} onClick={(e) => {
+					if (e.altKey) {
+						const next = [...configs]; while (next.length < 4) next.push(null);
+						next[i] = {narrow: settings.mixerNarrow === true, wideMeters: settings.mixerWideMeters === true, meterMode, peakHold: settings.mixerPeakHold ?? '3s', heightPx: settings.mixerPanelHeightPx ?? 0, bottomCollapsed: settings.mixerBottomCollapsed !== false};
+						edit({mixerWindowConfigs: next});
+					} else if (configs[i] != null) {
+						const c = configs[i] as MixerWindowConfig;
+						edit({mixerNarrow: c.narrow, mixerWideMeters: c.wideMeters, mixerMeterMode: c.meterMode, mixerPeakHold: c.peakHold, mixerPanelHeightPx: c.heightPx, mixerBottomCollapsed: c.bottomCollapsed});
+					}
+				}} data-flx="voice.mixer.window-config">{i+1}</button>
+			))}
 		</div>
 	);
 }
@@ -2277,6 +2167,14 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 	const [editorNote, setEditorNote] = useState<string | null>(null);
 	const [dragTrack, setDragTrack] = useState<{group: 'strip'|'bus'; id: string} | null>(null);
 	const clutchRef = useRef(false);
+	const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+	const [orphanOpen, setOrphanOpen] = useState(false);
+	const selectTrack = (id: string, additive: boolean) => setSelectedIds((prev) => {const next = additive ? new Set(prev) : new Set<string>(); if (additive && next.has(id)) next.delete(id); else next.add(id); return next;});
+	const gesture = (kind: 'muted'|'solo', scope: 'all'|'selected', value: boolean) => edit((draft) => {
+		const hit = (id: string) => scope === 'all' || selectedIds.has(id);
+		for (const strip of draft.strips) if (hit(strip.sourceId)) strip[kind] = value;
+		for (const bus of draft.buses) if (hit(bus.id)) bus[kind] = value;
+	}, true);
 	useEffect(() => {
 		const down = (e: KeyboardEvent) => {if (e.key === 'Control') clutchRef.current = true;};
 		const up = (e: KeyboardEvent) => {if (e.key === 'Control') clutchRef.current = false;};
@@ -2367,6 +2265,8 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 		showIo: true,
 		showState: true,
 		narrow,
+		wideMeters: settings.mixerWideMeters === true,
+		onToggleWideMeters: () => edit((draft) => {draft.settings.mixerWideMeters = draft.settings.mixerWideMeters !== true;}, true),
 		fillHeight: props.fillHeight,
 		meterMode,
 		peakHold,
@@ -2449,15 +2349,17 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 	};
 
 	const sendHandlers = (fromId: string) => ({
-		onAddSend: (toId: string) =>
+		onAddSend: (toId: string, scope?: 'all'|'selected') =>
 			edit((draft) => {
-				if (draft.routes.some((route) => route.fromId === fromId && route.toId === toId)) return;
+				const fromIds = scope == null ? [fromId] : [...draft.strips.map((x) => x.sourceId), ...draft.buses.map((x) => x.id)].filter((id) => scope === 'all' || selectedIds.has(id));
+				for (const fid of fromIds) {
+				if (draft.routes.some((route) => route.fromId === fid && route.toId === toId)) continue;
 				// Loop-closing sends are kept as user intent (warned +
 				// gain-capped), never rejected or auto-disabled.
 				// A newly created send always starts silent (-inf).
 				draft.routes.push({
-					id: `route-${fromId}-${toId}-${Date.now()}`,
-					fromId,
+					id: `route-${fid}-${toId}-${Date.now()}-${Math.random().toString(36).slice(2,6)}`,
+					fromId: fid,
 					toId,
 					enabled: true,
 					gainDb: -60,
@@ -2466,6 +2368,7 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 					pan: 0,
 					muted: false,
 				});
+				}
 			}, true),
 		onSendChange: (routeId: string, patch: Partial<MixerRouteLike>) =>
 			edit((draft) => {
@@ -2786,7 +2689,11 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 						name={name}
 						typeLabel={typeLabel}
 						kind={kind}
-						dimmed={anySolo && !strip.solo}
+						dimmed={anySolo && !strip.solo && strip.soloSafe !== true}
+						selected={selectedIds.has(strip.sourceId)}
+						onSelectTrack={(additive) => selectTrack(strip.sourceId, additive)}
+						onMuteGesture={(scope, muted) => gesture('muted', scope, muted)}
+						onSoloGesture={(scope, solo) => gesture('solo', scope, solo)}
 						inputPreamp={{
 							percent: strip.preampPercent ?? 100,
 							onChange: (preampPercent) => patchStrip({preampPercent}),
@@ -2849,7 +2756,7 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 						ioInputNote={undefined}
 						ioOutputValue={strip.busAssignment}
 						ioOutputOptions={BUS_ASSIGNMENTS}
-						onIoOutputChange={(busAssignment) => patchStrip({busAssignment}, true)}
+						onIoOutputChange={(busAssignment, scope) => scope == null ? patchStrip({busAssignment}, true) : edit((draft) => {for (const x of draft.strips) if (scope === 'all' || selectedIds.has(x.sourceId)) x.busAssignment = busAssignment;}, true)}
 						groupId={strip.groupId ?? null}
 						onGroupChange={(groupId) => patchStrip({groupId}, true)}
 						monitorGainDb={strip.monitorGainDb}
@@ -2889,6 +2796,8 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 						onMuteChange={(muted) => patchStrip({muted}, true)}
 						solo={strip.solo}
 						onSoloChange={(solo) => patchStrip({solo}, true)}
+						soloSafe={strip.soloSafe === true}
+						onSoloSafeChange={(soloSafe) => patchStrip({soloSafe}, true)}
 						monitor={strip.monitor}
 						onMonitorChange={(monitor) => patchStrip({monitor}, true)}
 						trackColor={strip.color ?? null}
@@ -2907,6 +2816,12 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 											}
 										}, true)
 						}
+						frozen={isVoice && settings.mixerFrozenInsertEnabled != null}
+						onToggleFreeze={isVoice ? () => edit((draft) => {
+							const slots = draft.voiceFx.vst3Slots ?? [];
+							if (draft.settings.mixerFrozenInsertEnabled == null) {draft.settings.mixerFrozenInsertEnabled = slots.map((x) => x.enabled); for (const x of slots) x.enabled = false;}
+							else {const saved = draft.settings.mixerFrozenInsertEnabled; slots.forEach((x, i) => {x.enabled = saved[i] ?? x.enabled;}); draft.settings.mixerFrozenInsertEnabled = null;}
+						}, true) : undefined}
 						onMoveTrack={(direction) => moveStrip(stripIndex, direction)}
 						onDragTrackStart={() => setDragTrack({group: 'strip', id: strip.sourceId})}
 						onDropTrack={() => dropTrack('strip', stripIndex)}
@@ -2940,6 +2855,10 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 						typeLabel="Bus"
 						kind="bus"
 						dimmed={anySolo && !bus.solo && bus.soloSafe !== true}
+						selected={selectedIds.has(bus.id)}
+						onSelectTrack={(additive) => selectTrack(bus.id, additive)}
+						onMuteGesture={(scope, muted) => gesture('muted', scope, muted)}
+						onSoloGesture={(scope, solo) => gesture('solo', scope, solo)}
 						inputPreamp={{
 							percent: bus.preampPercent ?? 100,
 							onChange: (preampPercent) => patchBus({preampPercent}),
@@ -2983,6 +2902,11 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 				);
 			})}
 
+			{['A','B','C'].filter((g) => profile.strips.some((x) => x.groupId === g)).map((g) => {
+				const members = profile.strips.filter((x) => x.groupId === g);
+				const vcaGain = settings.mixerVcaGainDb?.[g] ?? 0;
+				return (<ChannelStrip key={`vca-${g}`} {...view} name={`VCA ${g}`} typeLabel="VCA" kind="vca" showSends={false} inserts={[]} sends={[]} sendSlotCount={0} sendDestinations={[]} ioInput={g} ioOutputText="—" stateLines={[]} pan={0} onPanChange={() => undefined} gainDb={vcaGain} onGainChange={(next) => edit((draft) => {const delta = next - (draft.settings.mixerVcaGainDb?.[g] ?? 0); draft.settings.mixerVcaGainDb = {...draft.settings.mixerVcaGainDb, [g]: next}; for (const m of draft.strips) if (m.groupId === g) m.gainDb = clamp(round1(m.gainDb + delta), -60, 12);})} levelsDb={[null]} muted={members.every((m) => m.muted)} onMuteChange={(muted) => edit((draft) => {for (const m of draft.strips) if (m.groupId === g) m.muted = muted;}, true)} solo={members.some((m) => m.solo)} onSoloChange={(solo) => edit((draft) => {for (const m of draft.strips) if (m.groupId === g) m.solo = solo;}, true)} />);
+			})}
 			<ChannelStrip
 				{...view}
 				name="Master"
@@ -3032,9 +2956,8 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 			/>
 			{orphanRoutes.length > 0 && (
 				<div data-flx="voice.mixer.orphan-routes">
-					<p role="alert" data-flx="voice.mixer.orphan-routes-warning">
-						⚠ 送り元が存在しないセンドが {orphanRoutes.length} 件あります（割当は保持され、音声は送られません）:
-					</p>
+					<button type="button" className={styles.warningBadge} aria-expanded={orphanOpen} aria-label="警告" title="警告" onClick={() => setOrphanOpen((v) => !v)}>!{orphanRoutes.length}</button>
+					{orphanOpen && <>
 					{orphanRoutes.map((route) => (
 						<div key={route.id} data-flx="voice.mixer.orphan-route">
 							<span>
@@ -3051,7 +2974,7 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 								削除
 							</button>
 						</div>
-					))}
+					))}</>}
 				</div>
 			)}
 		</div>
