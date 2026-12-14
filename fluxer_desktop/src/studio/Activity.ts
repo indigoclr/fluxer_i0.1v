@@ -24,11 +24,11 @@ export interface ActivityState {
 	readonly liveSharing: boolean;
 	/**
 	 * Direct share/screen audio is live (screen-share audio
-	 * publication or the audio-share slot). It bypasses mixer
-	 * routing and the master; while set, the engine keeps the
-	 * share-origin (DAW/app/system) input out of Master OUT so
-	 * the same audio is never heard twice. Other audio still
-	 * exits through the master.
+	 * publication, or audio share = the designated output as
+	 * screen share without video). It bypasses mixer routing,
+	 * the master and PTT; while set, the engine keeps the same
+	 * output out of Master OUT so it is never heard twice.
+	 * Other audio still exits through the master.
 	 */
 	readonly shareAudioDirect?: boolean;
 	/** Screen-share audio specifically (wins over audio-share). */
@@ -45,13 +45,21 @@ export interface ActivityState {
 	/** Mic test monitoring the final (post-chain/mixer) output. */
 	readonly micTestMonitor?: boolean;
 	/**
-	 * Effective call voice mute (self/server/deafen/PTT/push-to-
-	 * mute/permission). The engine gates voice-mic out of every
-	 * send destination while set (local-monitor cue exempt), so
-	 * the studio voice path cannot bypass mute/PTT the way it did
-	 * when only the standard mic publication was muted.
+	 * Effective call voice mute excluding PTT (self/server/deafen/
+	 * push-to-mute/permission/microphone disable). The engine
+	 * gates voice-mic before the master while set; other strips
+	 * routed to Out still sound. Local-monitor cue exempt.
 	 */
 	readonly voiceSendMuted?: boolean;
+	/**
+	 * Push-to-talk closed (PTT mode active, key not held). Applied
+	 * after the master stage: the whole Master OUT (Fluxer
+	 * Voice+Live and Discord, mic-test return and master meter
+	 * while a send is live) is silent. Local-monitor cue and
+	 * direct share/screen audio bypass it; a mic test with no
+	 * live send stays audible for checking.
+	 */
+	readonly pushToTalkGated?: boolean;
 }
 
 export interface PowerPlan {
@@ -73,6 +81,7 @@ export const IDLE_ACTIVITY: ActivityState = {
 	metersVisible: false,
 	micTestMonitor: false,
 	voiceSendMuted: false,
+	pushToTalkGated: false,
 };
 
 export function powerPlanFor(activity: ActivityState): PowerPlan {
@@ -177,7 +186,7 @@ export class ActivityAggregator {
 	private voiceInCall = false;
 	private manualInCall = false;
 	private liveSharing = false;
-	/** Audio-share slot enabled (profile-driven, source 'share'). */
+	/** Audio share enabled with a designated output (source 'share'). */
 	private shareLiveSharing = false;
 	/** Real screen share live (renderer, source 'screen'). */
 	private screenLiveSharing = false;
@@ -188,6 +197,7 @@ export class ActivityAggregator {
 	private manualDiscordSending = false;
 	private micTestMonitor = false;
 	private voiceSendMuted = false;
+	private pushToTalkGated = false;
 	private readonly uiVisibleBySource = new Map<ActivitySource, boolean>();
 	private readonly metersVisibleBySource = new Map<ActivitySource, boolean>();
 
@@ -195,8 +205,9 @@ export class ActivityAggregator {
 		return {
 			inCall: this.voiceInCall || this.manualInCall,
 			liveSharing: this.liveSharing || this.shareLiveSharing || this.screenLiveSharing,
-			// Audio-share slot is itself a direct output; screen
-			// audio is direct only while its publication exists.
+			// Audio share (designated output, screen share without
+			// video) is itself direct; screen audio is direct only
+			// while its publication exists.
 			shareAudioDirect: this.shareLiveSharing || this.screenShareAudioDirect,
 			screenShareAudioDirect: this.screenShareAudioDirect,
 			discordSending: this.discordSending || this.manualDiscordSending,
@@ -204,6 +215,7 @@ export class ActivityAggregator {
 			metersVisible: [...this.metersVisibleBySource.values()].some(Boolean),
 			micTestMonitor: this.micTestMonitor,
 			voiceSendMuted: this.voiceSendMuted,
+			pushToTalkGated: this.pushToTalkGated,
 		};
 	}
 
@@ -219,6 +231,7 @@ export class ActivityAggregator {
 		if (this.discordSending) sources.push('discord');
 		if (this.manualDiscordSending) sources.push('manual-test-discord');
 		if (this.micTestMonitor) sources.push('mic-test');
+		if (this.pushToTalkGated) sources.push('ptt-gated');
 		for (const [source, visible] of this.uiVisibleBySource) {
 			if (visible) sources.push(`ui:${source}`);
 		}
@@ -238,9 +251,13 @@ export class ActivityAggregator {
 			case 'voice':
 				if (typeof report.inCall === 'boolean') this.voiceInCall = report.inCall;
 				if (typeof report.voiceSendMuted === 'boolean') this.voiceSendMuted = report.voiceSendMuted;
-				// Leaving the call clears the mute gate: Discord-only
-				// sending afterwards is a separate explicit send and
-				// must not stay silently gated by a stale call mute.
+				if (typeof report.pushToTalkGated === 'boolean') this.pushToTalkGated = report.pushToTalkGated;
+				// Leaving the call clears the voice-mic mute gate:
+				// Discord-only sending afterwards is a separate
+				// explicit send and must not stay silently gated by a
+				// stale call mute. The PTT gate is not cleared: it is
+				// current key/mode state and Discord sending re-reports
+				// it on start.
 				if (report.inCall === false) this.voiceSendMuted = false;
 				break;
 			case 'share':
@@ -326,6 +343,7 @@ export class ActivityAggregator {
 		this.manualDiscordSending = false;
 		this.micTestMonitor = false;
 		this.voiceSendMuted = false;
+		this.pushToTalkGated = false;
 		this.uiVisibleBySource.clear();
 		this.metersVisibleBySource.clear();
 		return this.state;
