@@ -35,3 +35,24 @@ describe('SwrCache generation + failure TTL',()=>{
   expect(stale.ok).toBe(false);
  });
 });
+describe('SwrCache expire (soft invalidation)',()=>{
+ it('serves stale instantly and refreshes in background',async()=>{
+  let now=0;const cache=new SwrCache<number>(()=>now);let loads=0;
+  const loader=async()=>{loads++;return loads;};
+  expect(await cache.get('overview:1:full',60000,loader)).toBe(1);
+  now=1000;cache.expire('overview:1:');
+  // Stale copy answers immediately; refresh lands behind it.
+  expect(await cache.get('overview:1:full',60000,loader)).toBe(1);
+  await new Promise((r)=>setTimeout(r,0));
+  expect(loads).toBe(2);expect(cache.peek('overview:1:full')).toBe(2);
+ });
+ it('expire during in-flight load does not store pre-change data',async()=>{
+  const cache=new SwrCache<string>(()=>0);
+  let resolveLoad:(v:string)=>void=()=>undefined;
+  const pending=cache.get('overview:1:core',60000,()=>new Promise<string>((r)=>{resolveLoad=r;}));
+  cache.expire('overview:1:');
+  resolveLoad('pre-change');
+  expect(await pending).toBe('pre-change');
+  expect(cache.peek('overview:1:core')).toBeUndefined();
+ });
+});
