@@ -176,7 +176,8 @@ export type KeybindSection =
 	| 'chat'
 	| 'voice_and_video'
 	| 'accounts'
-	| 'misc';
+	| 'misc'
+	| 'studio';
 type DefaultsShortcutDisplayKind = 'any_key' | 'space_or_enter';
 type EditableFocusShortcutBehavior = 'allow' | 'allow_when_empty';
 
@@ -967,6 +968,27 @@ const getDefaultKeybinds = (
 			assignable: true,
 			section: 'voice_and_video',
 			hideFromDefaults: true,
+		},
+		{
+			action: 'studio_toggle_mixer',
+			label: 'ミキサー表示/非表示',
+			combo: {key: 'm', code: 'KeyM', ctrlOrMeta: true, alt: true},
+			assignable: true,
+			section: 'studio',
+		},
+		{
+			action: 'studio_open_settings',
+			label: 'スタジオ設定を開く',
+			combo: {key: 's', code: 'KeyS', ctrlOrMeta: true, shift: true},
+			assignable: true,
+			section: 'studio',
+		},
+		{
+			action: 'studio_toggle_discord_mode',
+			label: 'Discordモード表示/非表示',
+			combo: {key: 'd', code: 'KeyD', ctrlOrMeta: true, alt: true},
+			assignable: true,
+			section: 'studio',
 		},
 		...getAccountKeybindConfigs(i18n),
 	]);
