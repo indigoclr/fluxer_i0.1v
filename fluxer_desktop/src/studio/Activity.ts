@@ -24,6 +24,13 @@ export interface ActivityState {
 	readonly liveSharing: boolean;
 	readonly discordSending: boolean;
 	readonly studioUiVisible: boolean;
+	/**
+	 * A meter/dynamic-display surface is actually on screen.
+	 * Display only: false (minimized/background/stored/off-screen)
+	 * stops levels emission and rAF, never capture, plugin
+	 * processing, mixing or sending.
+	 */
+	readonly metersVisible?: boolean;
 	/** Mic test monitoring the final (post-chain/mixer) output. */
 	readonly micTestMonitor?: boolean;
 }
@@ -44,6 +51,7 @@ export const IDLE_ACTIVITY: ActivityState = {
 	liveSharing: false,
 	discordSending: false,
 	studioUiVisible: false,
+	metersVisible: false,
 	micTestMonitor: false,
 };
 
@@ -58,7 +66,7 @@ export function powerPlanFor(activity: ActivityState): PowerPlan {
 		// Visible mixer/settings meters target display rate; the
 		// quality tier caps the actual engine rate (CPU guard) and
 		// hidden UI stops meter emission entirely.
-		meterFps: activity.studioUiVisible ? 60 : 0,
+		meterFps: (activity.metersVisible ?? activity.studioUiVisible) ? 60 : 0,
 	};
 }
 
@@ -156,6 +164,7 @@ export class ActivityAggregator {
 	private discordSending = false;
 	private micTestMonitor = false;
 	private readonly uiVisibleBySource = new Map<ActivitySource, boolean>();
+	private readonly metersVisibleBySource = new Map<ActivitySource, boolean>();
 
 	public get state(): ActivityState {
 		return {
@@ -163,6 +172,7 @@ export class ActivityAggregator {
 			liveSharing: this.liveSharing || this.shareLiveSharing || this.screenLiveSharing,
 			discordSending: this.discordSending,
 			studioUiVisible: [...this.uiVisibleBySource.values()].some(Boolean),
+			metersVisible: [...this.metersVisibleBySource.values()].some(Boolean),
 			micTestMonitor: this.micTestMonitor,
 		};
 	}
@@ -179,6 +189,9 @@ export class ActivityAggregator {
 		if (this.micTestMonitor) sources.push('mic-test');
 		for (const [source, visible] of this.uiVisibleBySource) {
 			if (visible) sources.push(`ui:${source}`);
+		}
+		for (const [source, visible] of this.metersVisibleBySource) {
+			if (visible) sources.push(`meters:${source}`);
 		}
 		return sources;
 	}
@@ -213,6 +226,14 @@ export class ActivityAggregator {
 			case 'settings':
 				if (typeof report.studioUiVisible === 'boolean') {
 					this.uiVisibleBySource.set(source, report.studioUiVisible);
+					// Closing/storing the surface also stops its meters;
+					// an explicit metersVisible in the same report wins.
+					if (!report.studioUiVisible && typeof report.metersVisible !== 'boolean') {
+						this.metersVisibleBySource.set(source, false);
+					}
+				}
+				if (typeof report.metersVisible === 'boolean') {
+					this.metersVisibleBySource.set(source, report.metersVisible);
 				}
 				break;
 			case 'test':
@@ -220,6 +241,12 @@ export class ActivityAggregator {
 				if (typeof report.liveSharing === 'boolean') this.liveSharing = report.liveSharing;
 				if (typeof report.studioUiVisible === 'boolean') {
 					this.uiVisibleBySource.set('test', report.studioUiVisible);
+					if (!report.studioUiVisible && typeof report.metersVisible !== 'boolean') {
+						this.metersVisibleBySource.set('test', false);
+					}
+				}
+				if (typeof report.metersVisible === 'boolean') {
+					this.metersVisibleBySource.set('test', report.metersVisible);
 				}
 				break;
 			case 'legacy':
@@ -228,6 +255,12 @@ export class ActivityAggregator {
 				if (typeof report.discordSending === 'boolean') this.discordSending = report.discordSending;
 				if (typeof report.studioUiVisible === 'boolean') {
 					this.uiVisibleBySource.set('legacy', report.studioUiVisible);
+					if (!report.studioUiVisible && typeof report.metersVisible !== 'boolean') {
+						this.metersVisibleBySource.set('legacy', false);
+					}
+				}
+				if (typeof report.metersVisible === 'boolean') {
+					this.metersVisibleBySource.set('legacy', report.metersVisible);
 				}
 				break;
 			default:
@@ -245,6 +278,7 @@ export class ActivityAggregator {
 		this.discordSending = false;
 		this.micTestMonitor = false;
 		this.uiVisibleBySource.clear();
+		this.metersVisibleBySource.clear();
 		return this.state;
 	}
 }
