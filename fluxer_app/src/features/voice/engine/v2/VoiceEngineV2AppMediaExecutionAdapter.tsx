@@ -629,7 +629,7 @@ class VoiceEngineV2AppMediaExecutionAdapter extends Store {
 	/**
 	 * Report the effective call mute to the studio engine, which
 	 * gates voice-mic out of every send destination (Fluxer
-	 * voice/live incl. single-bus fold, Discord) while set. The
+	 * Voice/Live Master OUT incl. Discord) while set. The
 	 * local-monitor cue stays audible. Without this, mute/PTT
 	 * only muted the standard publication and studio voice
 	 * bypassed them.
