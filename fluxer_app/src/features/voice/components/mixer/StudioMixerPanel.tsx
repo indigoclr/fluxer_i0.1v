@@ -44,7 +44,7 @@ import {
 import {audioShareIsActive, parseAudioShareOutput} from '@app/features/voice/components/mixer/AudioShareOutput';
 import Keybind from '@app/features/input/state/InputKeybind';
 import {observeDynamicDisplay} from '@app/features/voice/studio/DynamicDisplayVisibility';
-import {applyProfilePatch, flushDeferredProfileSave, PROFILE_SAVED_EVENT, profilePatch, saveProfilePatch} from '@app/features/voice/studio/ProfilePatch';
+import {applyProfilePatch, flushDeferredProfileSave, PROFILE_SAVED_EVENT, profilePatch, saveProfilePatch, saveRetryDelayMs} from '@app/features/voice/studio/ProfilePatch';
 import {loadStudioUiState, patchStudioUiState} from '@app/features/voice/studio/StudioUiState';
 import {formatKeyCombo} from '@app/features/input/utils/KeybindUtils';
 import styles from '@app/features/voice/components/mixer/StudioMixerPanel.module.css';
@@ -56,8 +56,9 @@ import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {createPortal} from 'react-dom';
 
 // ---------------------------------------------------------------------------
-// Bridge + profile shapes (mirrors fluxer_desktop/src/studio/Types.ts; kept
-// local and loose so unknown profile fields round-trip untouched).
+// Bridge + profile shapes (mirrors fluxer_desktop/src/studio/Types.ts).
+// Closed records: unknown profile fields are dropped by main-process
+// normalization and never round-trip through the renderer.
 // ---------------------------------------------------------------------------
 
 interface StudioSource {
@@ -72,8 +73,6 @@ interface StudioSource {
 	targetProcessName?: string | null;
 	deviceName?: string | null;
 	channelPairStart?: number;
-	trackName?: string;
-	[key: string]: unknown;
 }
 
 interface ChannelStrip {
@@ -81,11 +80,13 @@ interface ChannelStrip {
 	gainDb: number;
 	muted: boolean;
 	solo: boolean;
+	soloSafe?: boolean;
 	pan: number;
+	panLeft?: number;
+	panRight?: number;
 	preampPercent?: number;
 	color?: string | null;
 	inactive?: boolean;
-	[key: string]: unknown;
 }
 
 interface StereoBus {
@@ -99,7 +100,6 @@ interface StereoBus {
 	preampPercent?: number;
 	color?: string | null;
 	inactive?: boolean;
-	[key: string]: unknown;
 }
 
 interface StudioRoute {
@@ -112,7 +112,20 @@ interface StudioRoute {
 	pan?: number;
 	muted?: boolean;
 	mainOutput?: boolean;
-	[key: string]: unknown;
+	masterDestination?: string;
+}
+
+interface StudioInsertSlot {
+	id: string;
+	name: string;
+	enabled: boolean;
+	bypassed: boolean;
+	classId?: string | null;
+	path?: string;
+	stateBase64?: string | null;
+	builtinKind?: 'gate' | 'eq' | 'compressor' | 'limiter' | 'gain' | null;
+	builtinParams?: Record<string, number | boolean>;
+	empty?: boolean;
 }
 
 interface StudioProfile {
@@ -121,12 +134,12 @@ interface StudioProfile {
 	strips: Array<ChannelStrip>;
 	buses: Array<StereoBus>;
 	routes: Array<StudioRoute>;
-	masterInserts?: Array<{id: string; name: string; enabled: boolean; bypassed: boolean; empty?: boolean; [key: string]: unknown}>;
+	masterInserts?: Array<StudioInsertSlot>;
 	voiceFx: {
 		/** Mic capture endpoint id selected in the voice strip I/O section. */
 		inputDeviceId?: string | null;
-		vst3Slots: Array<{id: string; name: string; enabled: boolean; bypassed: boolean; empty?: boolean; [key: string]: unknown}>;
-		[key: string]: unknown;
+		vst3Slots: Array<StudioInsertSlot>;
+		bypassed?: boolean;
 	};
 	settings: {
 		masterGainDb: number;
@@ -141,9 +154,8 @@ interface StudioProfile {
 		audioShareEnabled?: boolean;
 		/** Designated output shared as screen share without video. */
 		audioShareOutput?: unknown;
-		[key: string]: unknown;
+		pluginEditorPositions?: Record<string, {x: number; y: number}>;
 	};
-	[key: string]: unknown;
 }
 
 interface EngineStatus {
@@ -460,6 +472,15 @@ function StudioMixerPanel() {
 	const baseProfileRef = useRef<StudioProfile | null>(null);
 
 	const saveInFlightRef = useRef(false);
+	// Exponential-backoff save retry: a failed save requeues the
+	// edit and retries after 1 s, 2 s, 4 s, ... (cap 30 s)
+	// instead of an immediate tight IPC loop. Success clears it.
+	const saveRetryAttemptRef = useRef(0);
+	const saveRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+	const clearSaveRetry = useCallback(() => {
+		if (saveRetryTimerRef.current != null) clearTimeout(saveRetryTimerRef.current);
+		saveRetryTimerRef.current = null;
+	}, []);
 	const historyRef = useRef(new ProfileHistory<StudioProfile>());
 	const lastEditAtRef = useRef(0);
 	const lastEditKeyRef = useRef<string | null>(null);
@@ -476,6 +497,15 @@ function StudioMixerPanel() {
 	}, []);
 	const loadSeqRef = useRef(0);
 	const editSeqRef = useRef(0);
+	const flushSaveRef = useRef<(() => Promise<void>) | null>(null);
+	const armSaveRetry = useCallback(() => {
+		saveRetryAttemptRef.current += 1;
+		clearSaveRetry();
+		saveRetryTimerRef.current = setTimeout(() => {
+			saveRetryTimerRef.current = null;
+			void flushSaveRef.current?.();
+		}, saveRetryDelayMs(saveRetryAttemptRef.current));
+	}, [clearSaveRetry]);
 	const flushSave = useCallback(async () => {
 		// Serialize saves: rapid mixer ops coalesce into the latest pending
 		// profile instead of racing concurrent save-profile IPC calls.
@@ -512,15 +542,24 @@ function StudioMixerPanel() {
 				}
 			}
 			if (result?.persistError != null) {
-				// An earlier deferred write failed in main; the edit
-				// is retained there and the drag-end commit retries.
+				// An earlier deferred write failed in main; the
+				// edit is retained there. Retry the commit with
+				// exponential backoff (main also retries itself).
 				setSaveState('error');
-				setError(`保存できません。もう一度操作してください。（${result.persistError}）`);
+				setError(`保存できません。自動で再試行します。（${result.persistError}）`);
+				saveRetryAttemptRef.current += 1;
+				clearSaveRetry();
+				saveRetryTimerRef.current = setTimeout(() => {
+					saveRetryTimerRef.current = null;
+					commitSaveRef.current?.();
+				}, saveRetryDelayMs(saveRetryAttemptRef.current));
 			} else if (result?.persisted === false) {
 				// Engine applied, disk write deferred to drag end.
 				setError(null);
 				setSaveState('saving');
 			} else {
+				saveRetryAttemptRef.current = 0;
+				clearSaveRetry();
 				setError(null);
 				setSaveState('saved');
 				setSavedAt(new Date().toLocaleTimeString('ja-JP', {hour12: false}));
@@ -530,16 +569,20 @@ function StudioMixerPanel() {
 			// pending edit supersedes this one.
 			if (pendingProfileRef.current == null) pendingProfileRef.current = pending;
 			setSaveState('error');
-			setError(`保存できません。もう一度操作してください。（${errorText(saveError)}）`);
+			setError(`保存できません。自動で再試行します。（${errorText(saveError)}）`);
+			armSaveRetry();
 		} finally {
 			saveInFlightRef.current = false;
-			if (pendingProfileRef.current != null) void flushSave();
+			// A newer edit during flight flushes at once; a
+			// requeued failed edit waits for the backoff timer.
+			if (pendingProfileRef.current != null && saveRetryTimerRef.current == null) void flushSave();
 			else if (commitAfterFlightRef.current) {
 				commitAfterFlightRef.current = false;
 				commitSaveRef.current?.();
 			}
 		}
-	}, []);
+	}, [armSaveRetry, clearSaveRetry]);
+	flushSaveRef.current = flushSave;
 
 	/**
 	 * Commit deferred drag edits to disk exactly once: send any
@@ -572,6 +615,8 @@ function StudioMixerPanel() {
 				// arrived meanwhile; that edit diffs against it.
 				if (pendingProfileRef.current == null) {
 					baseProfileRef.current = result.profile;
+					saveRetryAttemptRef.current = 0;
+					clearSaveRetry();
 					setError(null);
 					setSaveState('saved');
 					setSavedAt(new Date().toLocaleTimeString('ja-JP', {hour12: false}));
@@ -579,9 +624,15 @@ function StudioMixerPanel() {
 			})
 			.catch((saveError: unknown) => {
 				setSaveState('error');
-				setError(`保存できません。もう一度操作してください。（${errorText(saveError)}）`);
+				setError(`保存できません。自動で再試行します。（${errorText(saveError)}）`);
+				saveRetryAttemptRef.current += 1;
+				clearSaveRetry();
+				saveRetryTimerRef.current = setTimeout(() => {
+					saveRetryTimerRef.current = null;
+					commitSaveRef.current?.();
+				}, saveRetryDelayMs(saveRetryAttemptRef.current));
 			});
-	}, [flushSave]);
+	}, [flushSave, clearSaveRetry]);
 	commitSaveRef.current = commitSave;
 
 	const scheduleSave = useCallback(
