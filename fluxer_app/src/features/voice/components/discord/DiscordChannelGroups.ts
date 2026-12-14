@@ -71,6 +71,8 @@ export function groupUnreadCount<T extends DiscordChannelLike>(
 	unread: ReadonlyMap<string, number>,
 ): number {
 	let total = 0;
-	for (const channel of group.textChannels) total += unread.get(channel.id) ?? 0;
+	// Voice channels carry badges too (voice join/leave notices):
+	// the category total must include them, not just text.
+	for (const channel of group.channels) total += unread.get(channel.id) ?? 0;
 	return total;
 }
