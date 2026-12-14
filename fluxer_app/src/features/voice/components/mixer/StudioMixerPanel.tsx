@@ -170,6 +170,7 @@ interface EngineStatus {
 	version: string | null;
 	levels: {
 		sources?: Array<{sourceId: string; leftDb: number; rightDb: number; state: string}>;
+		buses?: Array<{busId: string; leftDb: number; rightDb: number}>;
 		voiceDb: number;
 		liveLeftDb: number;
 		liveRightDb: number;
