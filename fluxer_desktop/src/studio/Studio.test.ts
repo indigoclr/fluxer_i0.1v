@@ -12,6 +12,7 @@ import {
 	findFeedbackLoops,
 	measureStereo,
 	mixStrips,
+	PAN_DEPTH_DB,
 	panGains,
 	validateRouting,
 } from '@electron/studio/Mixer';
@@ -19,10 +20,7 @@ import {legacyProfileHints, loadStudioProfile, migrateStudioProfile, saveStudioP
 import {
 	applyTierToSettings,
 	AutoTierController,
-	DEGRADATION_ORDER,
 	detectInitialTier,
-	pluginLoadWarning,
-	PROTECTED_FROM_DEGRADATION,
 	QUALITY_TIER_LABELS,
 	TIER_SETTINGS,
 } from '@electron/studio/QualityTier';
@@ -37,31 +35,32 @@ import {
 	normalizeBuiltinParams,
 	type StudioProfile,
 } from '@electron/studio/Types';
-import {GateProcessor} from '@electron/studio/VoiceFx';
 import {
 	expandScannedPluginClasses,
 	parseVst3ScanOutput,
 	pluginAuthorizationInfo,
 	isWaveShellModule,
-	resolvePluginSlots,
-	scanVst3Folders,
+	scanVst3FoldersAsync,
 	standardVst3Folders,
-	Vst3Blacklist,
-	Vst3ChainController,
-	type Vst3HelperTransport,
+	vst3BlacklistKey,
 } from '@electron/studio/Vst3Host';
 import {
 	processLoopbackShareInput,
 	renderLoopbackShareInput,
-	toSelection,
 } from '@electron/studio/WindowsAudio';
-import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
+import {afterEach, beforeEach, describe, expect, it} from 'vitest';
 
 describe('mixer', () => {
 	it('keeps left and right separate through gain and pan', () => {
 		const strip = {sourceId: 'a', gainDb: 0, muted: false, solo: false, pan: 0, monitor: false};
 		const out = mixStrips([{strip, buffer: new Float32Array([1, 0, 0, 1])}], 2);
-		expect([...out]).toEqual([1, 0, 0, 1]);
+		// Fixed -3 dB pan depth: centre strip is 0.707 on both sides.
+		expect(out[0]).toBeCloseTo(0.707, 2);
+		expect(out[1]).toBe(0);
+		expect(out[2]).toBe(0);
+		expect(out[3]).toBeCloseTo(0.707, 2);
+		expect(PAN_DEPTH_DB).toBe(-3);
+		expect(panGains(0).left).toBeCloseTo(0.707, 2);
 		expect(panGains(-1)).toEqual({left: 1, right: 0});
 		expect(panGains(1)).toEqual({left: 0, right: 1});
 		expect(dbToGain(-6)).toBeCloseTo(0.501, 3);
@@ -70,15 +69,15 @@ describe('mixer', () => {
 	});
 
 	it('dual pan defaults are identity and legacy balance is preserved', () => {
-		expect(dualPanMatrix(-1, 1, -3, 0)).toEqual({ll: 1, lr: 0, rl: 0, rr: 1});
+		expect(dualPanMatrix(-1, 1, 0)).toEqual({ll: 1, lr: 0, rl: 0, rr: 1});
 		// Migrated old profile: defaults + legacy pan 0.5 = old balance.
-		const m = dualPanMatrix(-1, 1, 0, 0.5);
+		const m = dualPanMatrix(-1, 1, 0.5);
 		expect(m.ll).toBeCloseTo(0.5);
 		expect(m.rr).toBeCloseTo(1);
 		expect(m.lr).toBe(0);
 		expect(m.rl).toBe(0);
-		// Narrowing: both knobs centre (depth -3) folds toward mono.
-		const narrow = dualPanMatrix(0, 0, -3, 0);
+		// Narrowing: both knobs centre (fixed depth -3) folds toward mono.
+		const narrow = dualPanMatrix(0, 0, 0);
 		expect(narrow.ll).toBeCloseTo(0.707, 2);
 		expect(narrow.rl).toBeCloseTo(0.707, 2);
 		// Migration fills dual defaults on stereo, not voice; pan kept.
@@ -104,7 +103,9 @@ describe('mixer', () => {
 			],
 			1,
 		);
-		expect([...out]).toEqual([0.5, 0.25]);
+		// Solo strip only, centre pan at fixed -3 dB depth (x0.707).
+		expect(out[0]).toBeCloseTo(0.5 * 0.707, 2);
+		expect(out[1]).toBeCloseTo(0.25 * 0.707, 2);
 		const meter = measureStereo(new Float32Array([1, 0.5, -1, 0]));
 		expect(meter.peakLeft).toBe(1);
 		expect(meter.clipped).toBe(true);
@@ -117,15 +118,21 @@ describe('routing validation', () => {
 		expect(validateRouting(defaultStudioProfile())).toEqual([]);
 	});
 
-	it('MasterIN: defaults route Out to Master OUT (Fluxer+Discord), no Discord route', () => {
+	it('MasterIN: defaults route voice to Master OUT; every bus starts empty', () => {
 		const profile = defaultStudioProfile();
 		expect(profile.settings.masterInMigrated).toBe(true);
-		expect(profile.routes).toContainEqual(
+		expect(profile.routes).toEqual([
 			expect.objectContaining({fromId: 'voice-mic', toId: 'master-in', masterDestination: 'fluxer-voice', mainOutput: true}),
-		);
-		expect(profile.routes).toContainEqual(
-			expect.objectContaining({fromId: 'live-bus', toId: 'master-in', masterDestination: 'fluxer-live', mainOutput: true}),
-		);
+		]);
+		// No initial routing into or out of any bus track, and the
+		// generic input is unrouted until the user assigns it.
+		const busIds = new Set(profile.buses.map((bus) => bus.id));
+		expect(profile.buses.length).toBeGreaterThan(0);
+		for (const route of profile.routes) {
+			expect(busIds.has(route.fromId)).toBe(false);
+			expect(busIds.has(route.toId)).toBe(false);
+		}
+		expect(profile.routes.some((route) => route.fromId === 'input-1')).toBe(false);
 	});
 
 	it('MasterIN canonicalization: no direct bypass, Discord joins Live, unset stays unset', () => {
@@ -307,32 +314,6 @@ describe('routing validation', () => {
 	});
 });
 
-describe('gate (built-in insert DSP)', () => {
-	it('opens above threshold and closes below it, keeping stereo', () => {
-		const gate = new GateProcessor(48000);
-		const chain = {
-			inputDeviceId: null,
-			bypassed: false,
-			vst3Slots: [{
-				...createBuiltinSlot('gate', 'gate-1'),
-				builtinParams: {...DEFAULT_BUILTIN_PARAMS.gate, thresholdDb: -20, attackMs: 1, holdMs: 10, releaseMs: 10},
-			}],
-		};
-		const loud = new Float32Array(4800).fill(0.5);
-		const out = gate.process(chain, loud);
-		expect(Math.abs(out[out.length - 1]!)).toBeGreaterThan(0.4);
-		const quiet = new Float32Array(48000).fill(0.001);
-		const out2 = gate.process(chain, quiet);
-		expect(Math.abs(out2[out2.length - 1]!)).toBeLessThan(0.0005);
-	});
-
-	it('bypass returns the dry signal untouched', () => {
-		const gate = new GateProcessor(48000);
-		const chain = {inputDeviceId: null, bypassed: true, vst3Slots: []};
-		expect([...gate.process(chain, new Float32Array([0.25, -0.25]))]).toEqual([0.25, -0.25]);
-	});
-});
-
 describe('built-in insert plugins (EQ / compressor / limiter / gate)', () => {
 	it('createBuiltinSlot makes a zero-latency slot with neutral defaults and no file', () => {
 		const eq = createBuiltinSlot('eq', 'builtin-1');
@@ -403,7 +384,7 @@ describe('built-in insert plugins (EQ / compressor / limiter / gate)', () => {
 		);
 		expect(BUILTIN_PLUGIN_DEFS.limiter.description).toContain('最大ブースト0〜18dB');
 		expect(BUILTIN_PLUGIN_DEFS.limiter.description).toContain('0dBで保護用リミッター');
-		// Gate is the fourth built-in insert (not an always-on strip
+		// Gate is a built-in insert (not an always-on strip
 		// processor), with the former strip gate's defaults plus range.
 		const gate = createBuiltinSlot('gate', 'g1');
 		expect(gate).toMatchObject({
@@ -428,6 +409,21 @@ describe('built-in insert plugins (EQ / compressor / limiter / gate)', () => {
 		);
 		expect(BUILTIN_PLUGIN_DEFS.gate.label).toBe('内蔵ゲート');
 		expect(isBuiltinSlot(gate)).toBe(true);
+		// Gain is the fifth built-in: -inf to +48 dB, 0 dB default.
+		const gain = createBuiltinSlot('gain', 'gain-1');
+		expect(gain).toMatchObject({
+			id: 'gain-1',
+			classId: null,
+			name: '内蔵ゲイン',
+			path: '',
+			enabled: true,
+			bypassed: false,
+			stateBase64: null,
+			builtinKind: 'gain',
+		});
+		expect(gain.builtinParams).toEqual({gainDb: 0});
+		expect(BUILTIN_PLUGIN_DEFS.gain.label).toBe('内蔵ゲイン');
+		expect(isBuiltinSlot(gain)).toBe(true);
 		for (const def of Object.values(BUILTIN_PLUGIN_DEFS)) {
 			expect(def.latencySamples).toBe(0);
 			expect(def.description.length).toBeGreaterThan(0);
@@ -514,10 +510,18 @@ describe('built-in insert plugins (EQ / compressor / limiter / gate)', () => {
 			attackMs: 0,
 			holdMs: 1000,
 			releaseMs: 2000,
-			rangeDb: -80,
+			// Range bottom is the -90 dB -inf sentinel (exact
+			// silence), matching the editor knob.
+			rangeDb: -90,
 		});
 		expect(normalizeBuiltinParams('gate', null)).toEqual(DEFAULT_BUILTIN_PARAMS.gate);
 		expect(normalizeBuiltinParams('gate', {thresholdDb: Number.NaN}).thresholdDb).toBe(-45);
+		expect(normalizeBuiltinParams('gate', {rangeDb: -90}).rangeDb).toBe(-90);
+		// Gain: -inf sentinel to +48 dB, unknown keys dropped.
+		expect(normalizeBuiltinParams('gain', {gainDb: 999, bogusKey: 1})).toEqual({gainDb: 48});
+		expect(normalizeBuiltinParams('gain', {gainDb: -999})).toEqual({gainDb: -90});
+		expect(normalizeBuiltinParams('gain', {gainDb: Number.NaN})).toEqual({gainDb: 0});
+		expect(normalizeBuiltinParams('gain', null)).toEqual(DEFAULT_BUILTIN_PARAMS.gain);
 	});
 
 	it('eqResponseDb is flat at defaults, three peaking sections boost, and HP/LP attenuate', () => {
@@ -593,6 +597,33 @@ describe('built-in insert plugins (EQ / compressor / limiter / gate)', () => {
 			section1Enabled: true,
 			section2GainDb: 3,
 		});
+		// Gain on the master chain (A-E) survives migration with
+		// params clamped to -inf..+48, and a mixer preset that
+		// references it by slot id keeps its enabled/bypassed state.
+		const gainBase = defaultStudioProfile();
+		const gainMigrated = migrateStudioProfile({
+			...gainBase,
+			masterInserts: [
+				{...createBuiltinSlot('gain', 'master-gain'), builtinParams: {gainDb: 999}},
+				{...createBuiltinSlot('gate', 'master-gate'), builtinParams: {rangeDb: -90}},
+			],
+			settings: {
+				...gainBase.settings,
+				mixerPresets: [{
+					name: 'gain preset',
+					stripsJson: '[]',
+					mixerJson: JSON.stringify({
+						version: 2,
+						master: {insertSlots: [{id: 'master-gain', enabled: true, bypassed: true}]},
+					}),
+				}],
+			},
+		});
+		expect(gainMigrated.masterInserts[0]).toMatchObject({builtinKind: 'gain', path: '', classId: null});
+		expect(gainMigrated.masterInserts[0]!.builtinParams).toEqual({gainDb: 48});
+		expect(gainMigrated.masterInserts[1]!.builtinParams).toMatchObject({rangeDb: -90});
+		const presetJson = JSON.parse(gainMigrated.settings.mixerPresets[0]!.mixerJson!);
+		expect(presetJson.master.insertSlots).toEqual([{id: 'master-gain', enabled: true, bypassed: true}]);
 		const base = defaultStudioProfile();
 		const migrated = migrateStudioProfile({
 			...base,
@@ -796,10 +827,10 @@ describe('built-in insert plugins (EQ / compressor / limiter / gate)', () => {
 		const strip = migrated.strips.find((entry) => entry.sourceId === 'input-1')!;
 		expect('legacyPanDepthDb' in strip).toBe(false);
 		// Effective matrix (fader gain x dual matrix) is preserved.
-		const before = dualPanMatrix(-1, 1, 0, 0);
+		const before = dualPanMatrix(-1, 1, 0);
 		const bal = panGains(0.5, -3);
 		const expected = {ll: before.ll * bal.left, lr: before.lr * bal.right, rl: before.rl * bal.left, rr: before.rr * bal.right};
-		const after = dualPanMatrix(strip.panLeft!, strip.panRight!, 0, strip.pan);
+		const after = dualPanMatrix(strip.panLeft!, strip.panRight!, strip.pan);
 		const gainRatio = dbToGain(strip.gainDb - -3);
 		for (const key of ['ll', 'lr', 'rl', 'rr'] as const) {
 			expect(after[key] * gainRatio).toBeCloseTo(expected[key], 6);
@@ -809,6 +840,18 @@ describe('built-in insert plugins (EQ / compressor / limiter / gate)', () => {
 		const againStrip = again.strips.find((entry) => entry.sourceId === 'input-1')!;
 		expect(againStrip.gainDb).toBeCloseTo(strip.gainDb, 9);
 		expect(againStrip.pan).toBeCloseTo(strip.pan, 9);
+	});
+
+	it('settings panDepthDb is ignored and deleted (fixed -3 dB)', () => {
+		const base = defaultStudioProfile();
+		expect('panDepthDb' in base.settings).toBe(false);
+		const migrated = migrateStudioProfile({
+			...base,
+			settings: {...base.settings, panDepthDb: -6},
+		});
+		expect('panDepthDb' in migrated.settings).toBe(false);
+		const again = migrateStudioProfile(migrated);
+		expect('panDepthDb' in again.settings).toBe(false);
 	});
 
 	it('preset JSON legacy backups are scrubbed and pan depth folded', () => {
@@ -822,7 +865,7 @@ describe('built-in insert plugins (EQ / compressor / limiter / gate)', () => {
 				version: 2,
 				strips: [{sourceId: 'input-1', gainDb: 0, pan: 0, panLeft: -1, panRight: 1, legacyPanDepthDb: -6}],
 				routes: [{id: 'r', fromId: 'input-1', toId: 'live-bus', legacyPreFader: true}],
-				master: {gainDb: 0, legacyMasterPan: 0.5},
+				master: {gainDb: 0, legacyMasterPan: 0.5, panDepthDb: -6},
 			}),
 		};
 		const migrated = migrateStudioProfile({
@@ -832,6 +875,7 @@ describe('built-in insert plugins (EQ / compressor / limiter / gate)', () => {
 		const saved = migrated.settings.mixerPresets[0]!;
 		expect(saved.stripsJson).not.toContain('legacy');
 		expect(saved.mixerJson).not.toContain('legacy');
+		expect(saved.mixerJson).not.toContain('panDepthDb');
 		const strips = JSON.parse(saved.stripsJson) as Array<{gainDb: number; pan: number}>;
 		// Centre pan under -6 dB depth = -6 dB both sides -> gain -6.
 		expect(strips[0]!.gainDb).toBeCloseTo(-6, 6);
@@ -1061,7 +1105,7 @@ describe('profile store', () => {
 });
 
 describe('vst3 host', () => {
-	it('scans bundles and re-resolves slots by class id after a move', () => {
+	it('scans bundles and reads class ids from moduleinfo', async () => {
 		const root = fs.mkdtempSync(path.join(os.tmpdir(), 'fluxer-vst3-test-'));
 		try {
 			const bundle = path.join(root, 'MyEq.vst3', 'Contents', 'Resources');
@@ -1070,24 +1114,9 @@ describe('vst3 host', () => {
 				path.join(bundle, 'moduleinfo.json'),
 				JSON.stringify({Classes: [{CID: 'ABC123', Category: 'Audio Module Class'}]}),
 			);
-			const discovered = scanVst3Folders([root]);
+			const discovered = await scanVst3FoldersAsync([root]);
 			expect(discovered).toHaveLength(1);
 			expect(discovered[0].classId).toBe('ABC123');
-			const resolved = resolvePluginSlots(
-				[
-					{
-						id: 's1',
-						classId: 'ABC123',
-						name: 'MyEq',
-						path: '/old/place/MyEq.vst3',
-						enabled: true,
-						bypassed: false,
-						stateBase64: null,
-					},
-				],
-				discovered,
-			);
-			expect(resolved[0].path).toBe(path.join(root, 'MyEq.vst3'));
 		} finally {
 			fs.rmSync(root, {recursive: true, force: true});
 		}
@@ -1141,14 +1170,10 @@ describe('vst3 host', () => {
 			bypassed: false,
 			stateBase64: null,
 		});
-		const blacklist = new Vst3Blacklist();
-		blacklist.add(slot('AAA'));
-		expect(blacklist.has(slot('AAA'))).toBe(true);
-		expect(blacklist.has(slot('BBB'))).toBe(false);
-		expect(new Vst3Blacklist([shellPath]).has(slot('BBB'))).toBe(false);
-		// A classId-pinned slot never resolves to a different shell class.
-		const resolved = resolvePluginSlots([slot('ZZZ')], expanded);
-		expect(resolved[0].enabled).toBe(false);
+		const blacklist = new Set([vst3BlacklistKey(slot('AAA'))]);
+		expect(blacklist.has(vst3BlacklistKey(slot('AAA')))).toBe(true);
+		expect(blacklist.has(vst3BlacklistKey(slot('BBB')))).toBe(false);
+		expect(new Set([shellPath]).has(vst3BlacklistKey(slot('BBB')))).toBe(false);
 	});
 
 	it('discards legacy false-positive blacklist entries on migration', () => {
@@ -1162,31 +1187,6 @@ describe('vst3 host', () => {
 		});
 		expect(migrated.vst3Blacklist).toEqual(['AAA|synth.vst3']);
 		expect(migrated.vst3CrashStrikes).toEqual({'AAA|synth.vst3': 2, 'BBB|synth.vst3': 1});
-	});
-
-	it('falls back to dry bypass when a plugin fails to load', () => {
-		let listener: ((event: {type: 'load-failed'; slotId: string; reason: string}) => void) | null = null;
-		const transport: Vst3HelperTransport = {
-			send: vi.fn(),
-			onEvent: (fn) => {
-				listener = fn as typeof listener;
-			},
-			dispose: vi.fn(),
-		};
-		const controller = new Vst3ChainController(transport, {timeoutMs: 1000});
-		controller.loadChain([
-			{id: 's1', classId: null, name: 'X', path: '/x.vst3', enabled: true, bypassed: false, stateBase64: null},
-		]);
-		expect(controller.getState().status).toBe('loading');
-		(listener as unknown as (event: {type: 'load-failed'; slotId: string; reason: string}) => void)({
-			type: 'load-failed',
-			slotId: 's1',
-			reason: 'bad binary',
-		});
-		expect(controller.getState().status).toBe('dry-bypass');
-		// Load failure is not a confirmed crash: never blacklisted.
-		expect(controller.blacklist.toJSON()).toEqual([]);
-		controller.dispose();
 	});
 });
 
@@ -1220,16 +1220,6 @@ describe('quality tiers (low-spec operation)', () => {
 		}
 		expect(TIER_SETTINGS.low.animationsEnabled).toBe(false);
 		expect(TIER_SETTINGS.minimum.decorativeEffects).toBe(false);
-	});
-
-	it('sheds decorative load first and protects audio/mixer/call', () => {
-		expect(DEGRADATION_ORDER).toEqual([
-			'decorative-animation-effects',
-			'preview-meter-refresh',
-			'share-fps-resolution',
-			'optional-processing',
-		]);
-		expect(PROTECTED_FROM_DEGRADATION).toEqual(['voice-audio', 'mixer-control', 'call-stability']);
 	});
 
 	it('caps video/meter values at the tier, keeping lower user values', () => {
@@ -1312,16 +1302,6 @@ describe('quality tiers (low-spec operation)', () => {
 		expect(controller.sample(cool)).toMatchObject({tier: 'high', changed: false});
 	});
 
-	it('warns (only) when the plugin chain exceeds the tier expectation', () => {
-		expect(pluginLoadWarning(8, 'low')).toBeNull();
-		expect(pluginLoadWarning(16, 'high')).toBeNull();
-		const warning = pluginLoadWarning(12, 'low');
-		expect(warning).toContain('12段');
-		expect(warning).toContain('8段');
-		expect(warning).toContain('自動では無効化されません');
-		expect(pluginLoadWarning(5, 'minimum')).not.toBeNull();
-	});
-
 	it('old profiles gain low-spec defaults through the settings merge', () => {
 		const migrated = migrateStudioProfile({version: 1, settings: {meterFps: 24, musicPreset: false, maxTracks: 2}});
 		expect('meterFps' in migrated.settings).toBe(false);
@@ -1348,8 +1328,6 @@ describe('mixer input / audio-share output selections (three groups)', () => {
 		expect(app.group).toBe('process-loopback');
 		expect(app.inputKind).toBe('wasapi-process-loopback');
 		expect(app.targetProcessId).toBe(4242);
-		expect(toSelection(app)).toMatchObject({group: 'process-loopback', targetProcessId: 4242, deviceId: null});
-		expect(toSelection(render)).toMatchObject({group: 'render-loopback', deviceId: '{render-1}'});
 	});
 
 	it('legacy dawShare migrates to generic mixer inputs and is not re-saved', () => {
