@@ -112,6 +112,17 @@ struct ChainSlot {
     diag_in_db: f32,
     diag_out_db: f32,
     diag_processed: bool,
+    /// Built-in editor meter peaks held since the last levels
+    /// report, so a transient between reports (low-spec tiers
+    /// report at 10-30 fps) is never lost; the renderer then
+    /// interpolates to display rate. Display only: holding these
+    /// values never touches the audio path.
+    held_builtin_gr_db: f32,
+    held_builtin_upward_db: f32,
+    held_builtin_clip: bool,
+    held_builtin_in_db: f32,
+    held_builtin_out_db: f32,
+    held_builtin_gate_open: Option<bool>,
 }
 
 fn slot_signature(slot: &config::SlotConfig) -> String {
@@ -157,6 +168,12 @@ fn ensure_editor_chain_slot(chain: &mut Vec<ChainSlot>, config: &EngineConfig, s
         diag_in_db: -120.0,
         diag_out_db: -120.0,
         diag_processed: false,
+        held_builtin_gr_db: 0.0,
+        held_builtin_upward_db: 0.0,
+        held_builtin_clip: false,
+        held_builtin_in_db: -120.0,
+        held_builtin_out_db: -120.0,
+        held_builtin_gate_open: None,
     });
     true
 }
@@ -462,6 +479,53 @@ fn spawn_preload(
     Some((requested, rx))
 }
 
+/// Meter emission schedule (2026-12-14): the audio tick is 10 ms, so
+/// an integer-millisecond interval cannot express 60 fps (16 ms would
+/// quantize to every second tick = 50 fps). Keep a fractional
+/// deadline instead: emissions land on alternating 10/20 ms ticks and
+/// average the requested rate. Returns the next deadline when due.
+/// A long stall (hidden UI, scheduling hiccup) resynchronizes instead
+/// of bursting catch-up emissions.
+fn levels_deadline(now_ms: u64, deadline_ms: f64, fps: u32) -> Option<f64> {
+    if fps == 0 || (now_ms as f64) < deadline_ms {
+        return None;
+    }
+    let interval = 1000.0 / fps as f64;
+    let next = deadline_ms + interval;
+    Some(if next <= now_ms as f64 { now_ms as f64 + interval } else { next })
+}
+
+/// Peak-hold between meter emissions: at 60 fps a frame spans ~1.7
+/// audio blocks, and at lower tier rates many more, so reporting only
+/// the current 10 ms block would miss transients between frames.
+/// Accumulate the max per channel (and clip OR) since the last
+/// emission; the renderer applies the fall ballistics.
+fn accumulate_peak(
+    peaks: &mut HashMap<String, (f32, f32, bool)>,
+    id: &str,
+    left_db: f32,
+    right_db: f32,
+    clip: bool,
+) {
+    let entry = peaks.entry(id.to_string()).or_insert((-120.0, -120.0, false));
+    entry.0 = entry.0.max(left_db);
+    entry.1 = entry.1.max(right_db);
+    entry.2 |= clip;
+}
+
+/// Overwrite a levels array's leftDb/rightDb/clip with the held peaks.
+fn apply_held_peaks(levels: &mut [serde_json::Value], id_key: &str, peaks: &HashMap<String, (f32, f32, bool)>) {
+    for entry in levels.iter_mut() {
+        let Some(id) = entry.get(id_key).and_then(|v| v.as_str()) else { continue };
+        let Some((left, right, clip)) = peaks.get(id) else { continue };
+        if let Some(obj) = entry.as_object_mut() {
+            obj.insert("leftDb".into(), serde_json::json!(left));
+            obj.insert("rightDb".into(), serde_json::json!(right));
+            obj.insert("clip".into(), serde_json::json!(clip));
+        }
+    }
+}
+
 fn audio_loop(
     shared: Arc<Mutex<Shared>>,
     events: EventSink,
@@ -506,7 +570,13 @@ fn audio_loop(
     let live_seq = AtomicU64::new(0);
     let stdout = std::io::stdout();
     let started = std::time::Instant::now();
-    let mut last_levels_ms = 0u64;
+    let mut next_levels_deadline_ms = 0.0f64;
+    // Held peaks since the last levels emission (see accumulate_peak).
+    let mut held_source_peaks: HashMap<String, (f32, f32, bool)> = HashMap::new();
+    let mut held_bus_peaks: HashMap<String, (f32, f32, bool)> = HashMap::new();
+    let mut held_voice_db = -120.0f32;
+    let mut held_live_db = (-120.0f32, -120.0f32);
+    let mut held_clips = (false, false);
     let mut next_tick = std::time::Instant::now();
 
     while !shutdown.load(Ordering::SeqCst) {
@@ -904,12 +974,28 @@ fn audio_loop(
                 slot.diag_in_db = peak_db_channel(&block, 0).max(peak_db_channel(&block, 1));
                 slot.diag_out_db = slot.diag_in_db;
                 if slot.bypassed {
+                    if slot.builtin.is_some() {
+                        // Bypassed built-in: operating point sits on
+                        // the unity diagonal (in == out), GR zero.
+                        slot.held_builtin_gr_db = 0.0;
+                        slot.held_builtin_upward_db = 0.0;
+                        slot.held_builtin_clip = false;
+                        slot.held_builtin_in_db = slot.held_builtin_in_db.max(slot.diag_in_db);
+                        slot.held_builtin_out_db = slot.held_builtin_out_db.max(slot.diag_in_db);
+                        slot.held_builtin_gate_open = None;
+                    }
                     continue;
                 }
                 if let Some(processor) = slot.builtin_processor.as_mut() {
                     processor.process(&mut block);
                     slot.diag_processed = true;
                     slot.diag_out_db = peak_db_channel(&block, 0).max(peak_db_channel(&block, 1));
+                    slot.held_builtin_gr_db = slot.held_builtin_gr_db.min(processor.gain_reduction_db());
+                    slot.held_builtin_upward_db = slot.held_builtin_upward_db.max(processor.upward_gain_db());
+                    slot.held_builtin_clip |= processor.clip();
+                    slot.held_builtin_in_db = slot.held_builtin_in_db.max(slot.diag_in_db);
+                    slot.held_builtin_out_db = slot.held_builtin_out_db.max(slot.diag_out_db);
+                    slot.held_builtin_gate_open = processor.gate_open();
                     continue;
                 }
                 if !slot.failed {
@@ -1096,20 +1182,70 @@ fn audio_loop(
             }
         }
 
-        let meter_interval = if config.settings.effective_meter_fps() == 0 {
-            u64::MAX
+        // Meter peaks accumulate every tick while the UI is visible
+        // and are reported (then reset) at the tier's meter rate:
+        // high 60 / balanced 30 / low 20 / minimum 10 fps. Hidden UI
+        // emits nothing and holds nothing, so reopening never shows a
+        // stale peak from while it was closed.
+        if activity.studio_ui_visible {
+            for entry in &source_levels {
+                if let (Some(id), Some(left), Some(right)) = (
+                    entry.get("sourceId").and_then(|v| v.as_str()),
+                    entry.get("leftDb").and_then(|v| v.as_f64()),
+                    entry.get("rightDb").and_then(|v| v.as_f64()),
+                ) {
+                    accumulate_peak(&mut held_source_peaks, id, left as f32, right as f32,
+                        entry.get("clip").and_then(|v| v.as_bool()).unwrap_or(false));
+                }
+            }
+            for entry in &bus_levels {
+                if let (Some(id), Some(left), Some(right)) = (
+                    entry.get("busId").and_then(|v| v.as_str()),
+                    entry.get("leftDb").and_then(|v| v.as_f64()),
+                    entry.get("rightDb").and_then(|v| v.as_f64()),
+                ) {
+                    accumulate_peak(&mut held_bus_peaks, id, left as f32, right as f32,
+                        entry.get("clip").and_then(|v| v.as_bool()).unwrap_or(false));
+                }
+            }
+            held_voice_db = held_voice_db.max(voice_level_db);
+            held_live_db.0 = held_live_db.0.max(live_left_db);
+            held_live_db.1 = held_live_db.1.max(live_right_db);
+            held_clips.0 |= voice_clip;
+            held_clips.1 |= live_clip;
+        } else if !held_source_peaks.is_empty() || !held_bus_peaks.is_empty() {
+            held_source_peaks.clear();
+            held_bus_peaks.clear();
+            held_voice_db = -120.0;
+            held_live_db = (-120.0, -120.0);
+            held_clips = (false, false);
+            next_levels_deadline_ms = 0.0;
+        }
+        let levels_due = if activity.studio_ui_visible {
+            levels_deadline(now_ms, next_levels_deadline_ms, config.settings.effective_meter_fps())
         } else {
-            1000 / config.settings.effective_meter_fps().max(1) as u64
+            None
         };
-        if activity.studio_ui_visible && now_ms.saturating_sub(last_levels_ms) >= meter_interval {
-            last_levels_ms = now_ms;
+        if let Some(next_deadline) = levels_due {
+            next_levels_deadline_ms = next_deadline;
+            let mut source_levels = source_levels;
+            let mut bus_levels = bus_levels;
+            apply_held_peaks(&mut source_levels, "sourceId", &held_source_peaks);
+            apply_held_peaks(&mut bus_levels, "busId", &held_bus_peaks);
+            let (report_voice_db, report_live_db, report_clips) =
+                (held_voice_db, held_live_db, held_clips);
+            held_source_peaks.clear();
+            held_bus_peaks.clear();
+            held_voice_db = -120.0;
+            held_live_db = (-120.0, -120.0);
+            held_clips = (false, false);
             events(serde_json::json!({
                 "type": "levels",
-                "voiceDb": voice_level_db,
-                "liveLeftDb": live_left_db,
-                "liveRightDb": live_right_db,
-                "voiceClip": voice_clip,
-                "liveClip": live_clip,
+                "voiceDb": report_voice_db,
+                "liveLeftDb": report_live_db.0,
+                "liveRightDb": report_live_db.1,
+                "voiceClip": report_clips.0,
+                "liveClip": report_clips.1,
                 "sources": source_levels,
                 "buses": bus_levels,
                 // Gain reduction, upward lift and clip for
@@ -1130,17 +1266,29 @@ fn audio_loop(
                         "outDb": slot.diag_out_db,
                     }))
                     .collect::<Vec<_>>(),
-                "builtinGr": chain.iter()
+                // Held peaks since the previous report (see
+                // ChainSlot): inDb/outDb feed the editor operating
+                // point and in/out meters, gateOpen the gate lamp.
+                "builtinGr": chain.iter_mut()
                     .filter(|slot| slot.builtin.is_some())
-                    .map(|slot| serde_json::json!({
-                        "slotId": slot.slot_id,
-                        "grDb": slot.builtin_processor.as_ref()
-                            .map(|p| p.gain_reduction_db()).unwrap_or(0.0),
-                        "upwardGainDb": slot.builtin_processor.as_ref()
-                            .map(|p| p.upward_gain_db()).unwrap_or(0.0),
-                        "clip": slot.builtin_processor.as_ref()
-                            .map(|p| p.clip()).unwrap_or(false),
-                    }))
+                    .map(|slot| {
+                        let report = serde_json::json!({
+                            "slotId": slot.slot_id,
+                            "grDb": slot.held_builtin_gr_db,
+                            "upwardGainDb": slot.held_builtin_upward_db,
+                            "clip": slot.held_builtin_clip,
+                            "inDb": slot.held_builtin_in_db,
+                            "outDb": slot.held_builtin_out_db,
+                            "gateOpen": slot.held_builtin_gate_open,
+                        });
+                        slot.held_builtin_gr_db = 0.0;
+                        slot.held_builtin_upward_db = 0.0;
+                        slot.held_builtin_clip = false;
+                        slot.held_builtin_in_db = -120.0;
+                        slot.held_builtin_out_db = -120.0;
+                        slot.held_builtin_gate_open = None;
+                        report
+                    })
                     .collect::<Vec<_>>(),
             }));
         }
@@ -1260,6 +1408,12 @@ fn rebuild_chain(
                 diag_in_db: -120.0,
                 diag_out_db: -120.0,
                 diag_processed: false,
+                held_builtin_gr_db: 0.0,
+                held_builtin_upward_db: 0.0,
+                held_builtin_clip: false,
+                held_builtin_in_db: -120.0,
+                held_builtin_out_db: -120.0,
+                held_builtin_gate_open: None,
             })
             .collect();
     }
@@ -1279,6 +1433,12 @@ fn rebuild_chain(
                 diag_in_db: -120.0,
                 diag_out_db: -120.0,
                 diag_processed: false,
+                held_builtin_gr_db: 0.0,
+                held_builtin_upward_db: 0.0,
+                held_builtin_clip: false,
+                held_builtin_in_db: -120.0,
+                held_builtin_out_db: -120.0,
+                held_builtin_gate_open: None,
             };
             if !slot.enabled {
                 // Inactive: unloaded, CPU released, state kept in
@@ -1396,6 +1556,12 @@ mod editor_slot_tests {
             diag_in_db: -120.0,
             diag_out_db: -120.0,
             diag_processed: false,
+            held_builtin_gr_db: 0.0,
+            held_builtin_upward_db: 0.0,
+            held_builtin_clip: false,
+            held_builtin_in_db: -120.0,
+            held_builtin_out_db: -120.0,
+            held_builtin_gate_open: None,
         }];
         assert!(ensure_editor_chain_slot(&mut chain, &config, "new"));
         assert_eq!(chain.iter().map(|s| s.slot_id.as_str()).collect::<Vec<_>>(), ["old", "new"]);
@@ -1427,5 +1593,50 @@ mod editor_slot_tests {
         assert!(!ensure_editor_chain_slot(&mut chain, &config, "slot-16"));
         assert!(chain.is_empty());
         assert_eq!(editor_slot_position(&config, "slot-15"), Some(15));
+    }
+
+    #[test]
+    fn levels_schedule_averages_60fps_on_10ms_ticks() {
+        // Simulate 1 s of 10 ms ticks at 60 fps: ~60 emissions, never
+        // two on the same tick, gaps only 10 or 20 ms.
+        let mut deadline = 0.0;
+        let mut emitted = Vec::new();
+        for tick in 0..100u64 {
+            if let Some(next) = levels_deadline(tick * 10, deadline, 60) {
+                emitted.push(tick * 10);
+                deadline = next;
+            }
+        }
+        assert!((59..=61).contains(&emitted.len()), "emissions={}", emitted.len());
+        assert!(emitted.windows(2).all(|w| w[1] - w[0] == 10 || w[1] - w[0] == 20));
+        // Lower tier rates and off.
+        assert!(levels_deadline(0, 0.0, 0).is_none());
+        let mut deadline = 0.0;
+        let mut count = 0;
+        for tick in 0..100u64 {
+            if let Some(next) = levels_deadline(tick * 10, deadline, 10) {
+                count += 1;
+                deadline = next;
+            }
+        }
+        assert_eq!(count, 10);
+        // A stall resynchronizes: one emission, next a full interval out.
+        let next = levels_deadline(10_000, 0.0, 60).unwrap();
+        assert!(next > 10_000.0 && next < 10_017.0);
+    }
+
+    #[test]
+    fn held_peaks_keep_transients_between_emissions() {
+        let mut peaks = HashMap::new();
+        accumulate_peak(&mut peaks, "voice-mic", -30.0, -32.0, false);
+        accumulate_peak(&mut peaks, "voice-mic", -3.0, -40.0, true);
+        accumulate_peak(&mut peaks, "voice-mic", -20.0, -21.0, false);
+        let mut levels = vec![serde_json::json!({
+            "sourceId": "voice-mic", "leftDb": -20.0, "rightDb": -21.0, "clip": false,
+        })];
+        apply_held_peaks(&mut levels, "sourceId", &peaks);
+        assert_eq!(levels[0]["leftDb"], -3.0);
+        assert_eq!(levels[0]["rightDb"], -21.0);
+        assert_eq!(levels[0]["clip"], true);
     }
 }
