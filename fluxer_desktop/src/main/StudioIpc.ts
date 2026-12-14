@@ -9,6 +9,8 @@ import {loadStudioProfile, migrateStudioProfile, saveStudioProfile} from '@elect
 import {discordInviteUrl, isPlausibleApplicationId, isPlausibleBotToken} from '@electron/studio/DiscordSetup';
 import {
 	expandScannedPluginClasses,
+	isWaveShellModule,
+	parseVst3ScanOutput,
 	loadVst3ScanCache,
 	lookupVst3ScanCache,
 	saveVst3ScanCache,
@@ -497,25 +499,31 @@ function persistBlacklistedSlots(
 		if (configured == null) return null;
 		const current = loadStudioProfile(configured.base).profile;
 		const blacklist = new Set(current.vst3Blacklist);
+		const strikes: Record<string, number> = {...(current.vst3CrashStrikes ?? {})};
 		let changed = false;
 		for (const slotId of slotIds) {
 			const slot = current.voiceFx.vst3Slots.find((candidate) => candidate.id === slotId);
 			// Built-in inserts are never blacklisted (no file, cannot crash).
 			if (slot == null || isBuiltinSlot(slot)) continue;
 			const key = vst3BlacklistKey(slot);
-			if (!blacklist.has(key)) {
+			// Only REPEATED confirmed crashes blacklist (deep-hosting):
+			// first crash records a strike and retries once; crash,
+			// popup-waiting and unauthorized are distinct states and
+			// the latter two never reach this path.
+			strikes[key] = (strikes[key] ?? 0) + 1;
+			changed = true;
+			if (strikes[key] >= 2 && !blacklist.has(key)) {
 				blacklist.add(key);
-				changed = true;
 			}
 		}
 		if (!changed) {
 			cachedProfile = current;
 			return current;
 		}
-		const profile: StudioProfile = {...current, vst3Blacklist: [...blacklist]};
+		const profile: StudioProfile = {...current, vst3Blacklist: [...blacklist], vst3CrashStrikes: strikes};
 		saveStudioProfile(configured.base, profile);
 		cachedProfile = profile;
-		logger.warn('Blacklisted studio plugin slots', {slotIds, reason});
+		logger.warn('Recorded studio plugin crash strike / blacklist', {slotIds, reason, strikes});
 		return profile;
 	} catch (error) {
 		logger.warn('Failed to persist studio plugin blacklist', {
@@ -653,6 +661,10 @@ export function registerStudioIpcHandlers(): void {
 		}
 		return bridgeState();
 	});
+	// WaveShell scans that outlive the catalog wait (vendor popup):
+	// the process is never killed for waiting on the user; it keeps
+	// running in the background and its result lands in the cache.
+	const pendingShellScans = new Map<string, Promise<Array<DiscoveredPlugin & {scanError?: string; blacklistCandidate?: boolean}>>>();
 	ipcMain.handle(STUDIO_IPC_CHANNELS.scanVst3, async (_event, extraFolders: unknown) => {
 		const folders = [
 			...standardVst3Folders(),
@@ -669,7 +681,17 @@ export function registerStudioIpcHandlers(): void {
 		}
 		const found = [...byModule.values()];
 		const binary = locateStudioEngineBinary();
-		if (binary == null) return modules.map((plugin) => withAuthorizationInfo(plugin)); // folder/moduleinfo fallback
+		if (binary == null) {
+			// Folder/moduleinfo fallback. A WaveShell without moduleinfo
+			// would be a single generic entry with no classId and no
+			// error, which the picker hides: attach the reason so the
+			// shell stays visible with a retry path instead.
+			return modules.map((plugin) =>
+				isWaveShellModule(plugin.path) && plugin.classId == null
+					? withAuthorizationInfo({...plugin, isWaveShell: true, scanError: '音声エンジンが見つからないためWaveShell内の個別プラグインを列挙できません。再スキャンしてください。', blacklistCandidate: false})
+					: withAuthorizationInfo(plugin),
+			);
+		}
 		// Throwaway-process scan per module: a crashing module cannot
 		// take down the app; crash/timeout marks a blacklist candidate
 		// for that module entry only.
@@ -680,55 +702,73 @@ export function registerStudioIpcHandlers(): void {
 		// Parallelism is bounded so a large plugin folder cannot
 		// saturate a low-spec machine.
 		let scanCache = loadVst3ScanCache(dataBase());
-		const scanOne = (plugin: DiscoveredPlugin): Promise<Array<ScannedPlugin>> => {
-			const fingerprint = vst3ModuleFingerprint(plugin.path);
-			const cached = lookupVst3ScanCache(scanCache, plugin.path, fingerprint);
-			// Never serve a cached failure: a WaveShell scan that timed
-			// out once (slow licence check) must retry, not stay hidden.
-			if (cached != null && cached.plugins.length > 0 && cached.plugins.every((entry) => entry.scanError == null && entry.classId != null)) return Promise.resolve([...cached.plugins]);
-			return new Promise<Array<ScannedPlugin>>((resolve) => {
-				execFile(binary, ['scan', plugin.path], {timeout: /waveshell/iu.test(plugin.path) ? 60000 : 15000, maxBuffer: 16 * 1024 * 1024, windowsHide: true}, (error, stdout) => {
+		const runScan = (plugin: DiscoveredPlugin, fingerprint: ReturnType<typeof vst3ModuleFingerprint>): Promise<Array<ScannedPlugin>> =>
+			new Promise<Array<ScannedPlugin>>((resolve) => {
+				const isShell = isWaveShellModule(plugin.path);
+				// WaveShell: do not hide the scan process window and do
+				// not time out the user. First run may show the vendor
+				// plug-ins-folder / licence dialog; hidden or killed,
+				// no Waves plugin is ever listed. The engine detaches
+				// its console in scan mode, so no console remains.
+				execFile(binary, ['scan', plugin.path], {timeout: isShell ? 0 : 15000, maxBuffer: 16 * 1024 * 1024, windowsHide: !isShell}, (error, stdout) => {
 					let result: Array<ScannedPlugin>;
-					try {
-						const parsed = JSON.parse(stdout) as {
-							classes?: Array<{
-								cid?: string;
-								classId?: string;
-								name?: string;
-								category?: string;
-								vendor?: string;
-								version?: string;
-								subCategories?: string;
-								sdkVersion?: string;
-							}>;
-							error?: string;
-						};
-						if ((parsed.classes?.length ?? 0) > 0) {
-							result = expandScannedPluginClasses(plugin, parsed.classes);
-						} else {
-							result = [
-								withAuthorizationInfo({
-									...plugin,
-									scanError: parsed.error ?? (error != null ? error.message : 'scan failed'),
-									blacklistCandidate: false /* scan failure never blacklists */,
-								}),
-							];
+					const parsed = parseVst3ScanOutput(stdout);
+					if (parsed != null && (parsed.classes?.length ?? 0) > 0) {
+						result = expandScannedPluginClasses(plugin, parsed.classes);
+						if (result.length === 1 && result[0]?.classId == null) {
+							result = [withAuthorizationInfo({...result[0], scanError: 'このモジュールからオーディオプラグインを列挙できませんでした。再スキャンしてください。', blacklistCandidate: false})];
 						}
-					} catch {
+					} else if (isShell && parsed != null && parsed.error == null) {
+						// Zero classes from the gateway shell: likely
+						// unlicensed, not a broken module.
+						result = [withAuthorizationInfo({...plugin, isWaveShell: true, scanError: 'WaveShellがプラグインを1件も返しませんでした（zero classes）。ライセンス未認証の可能性があります。', blacklistCandidate: false})];
+					} else {
 						result = [
-							withAuthorizationInfo({...plugin, scanError: 'scan output unreadable', blacklistCandidate: false /* scan failure never blacklists */}),
+							withAuthorizationInfo({
+								...plugin,
+								isWaveShell: isShell || plugin.isWaveShell,
+								scanError: parsed?.error ?? (error != null ? error.message : 'scan failed'),
+								blacklistCandidate: false /* scan failure never blacklists */,
+							}),
 						];
 					}
-					// Cache successes only; errors/timeouts retry next scan.
+					// Cache successes only; errors retry next scan. A
+					// background shell scan that finishes after the
+					// catalog returned still lands in the cache file.
 					if (fingerprint != null && result.length > 0 && result.every((entry) => entry.scanError == null && entry.classId != null)) {
-						scanCache = storeVst3ScanCache(scanCache, plugin.path, fingerprint, result);
+						scanCache = storeVst3ScanCache(loadVst3ScanCache(dataBase()), plugin.path, fingerprint, result);
+						saveVst3ScanCache(dataBase(), scanCache);
 					}
 					resolve(result);
 				});
 			});
+		const scanOne = async (plugin: DiscoveredPlugin): Promise<Array<ScannedPlugin>> => {
+			const fingerprint = vst3ModuleFingerprint(plugin.path);
+			const cached = lookupVst3ScanCache(scanCache, plugin.path, fingerprint);
+			// Never serve a cached failure: a WaveShell scan that failed
+			// once (slow licence check) must retry, not stay hidden.
+			if (cached != null && cached.plugins.length > 0 && cached.plugins.every((entry) => entry.scanError == null && entry.classId != null)) return [...cached.plugins];
+			if (!isWaveShellModule(plugin.path)) return runScan(plugin, fingerprint);
+			// Popup wait is indefinite for the process, bounded for the
+			// catalog: after 25s the shell shows as 認証待ち and the scan
+			// continues in the background (no duplicate spawn).
+			let pending = pendingShellScans.get(plugin.path);
+			if (pending == null) {
+				pending = runScan(plugin, fingerprint).finally(() => pendingShellScans.delete(plugin.path));
+				pendingShellScans.set(plugin.path, pending);
+			}
+			const waited = await Promise.race([
+				pending,
+				new Promise<null>((resolve) => setTimeout(() => resolve(null), 25000)),
+			]);
+			if (waited != null) return waited;
+			return [withAuthorizationInfo({...plugin, isWaveShell: true, scanError: 'popup-pending: WaveShellスキャン継続中（認証待ちの可能性）。ポップアップが表示されている場合は認証を完了し、しばらくして再スキャンしてください。', blacklistCandidate: false})];
 		};
 		const scanned: Array<Array<ScannedPlugin>> = [];
-		const queue = [...found];
+		// WaveShell first: it is the slowest scan and the one users
+		// wait for; starting it last behind dozens of small modules
+		// (and their failures) delays every Waves entry.
+		const queue = [...found].sort((a, b) => Number(isWaveShellModule(b.path)) - Number(isWaveShellModule(a.path)));
 		await Promise.all(
 			Array.from({length: Math.min(4, queue.length)}, async () => {
 				for (;;) {
