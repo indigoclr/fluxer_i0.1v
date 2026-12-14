@@ -9,7 +9,8 @@ import {
 	validateDiscordSetup,
 } from './DiscordSetup';
 import {defaultStudioProfile} from './Types';
-import {applyDawSharePreset, classifyWindowsEndpoint, rankEndpointsForDawShare} from './WindowsAudio';
+import {migrateStudioProfile} from './ProfileStore';
+import {applyDawSharePreset, classifyWindowsEndpoint, isLikelyDawProcessName, rankEndpointsForDawShare} from './WindowsAudio';
 
 describe('Windows endpoint classification', () => {
 	it('ranks ASIO loopback first and virtual cable last (unsupported)', () => {
@@ -25,6 +26,23 @@ describe('Windows endpoint classification', () => {
 		expect(ranked[3]?.hearsExclusiveDaw).toBe(false);
 	});
 
+	it('plain loopback without interface brand does not claim exclusive ASIO', () => {
+		const endpoint = classifyWindowsEndpoint({id: 'x', name: 'Loopback (USB Audio Device)', channels: 2});
+		expect(endpoint.hearsExclusiveDaw).toBe(false);
+		expect(endpoint.kind).toBe('wasapi-loopback');
+		const totalmix = classifyWindowsEndpoint({id: 'y', name: 'TotalMix Loopback', channels: 2});
+		expect(totalmix.hearsExclusiveDaw).toBe(true);
+	});
+
+	it('DAW process heuristic is exact-name, not substring', () => {
+		for (const name of ['Cubase14.exe', 'Studio One 6', 'REAPER', 'Ableton Live 12', 'FL64.exe', 'obs64.exe', 'Pro Tools']) {
+			expect(isLikelyDawProcessName(name), name).toBe(true);
+		}
+		for (const name of ['Alive.exe', 'Logical.exe', 'Reasonable.exe', 'Observer.exe', 'LiveWallpaper.exe', 'ResolveDNS.exe']) {
+			expect(isLikelyDawProcessName(name), name).toBe(false);
+		}
+	});
+
 	it('classifies Focusrite loopback as ASIO loopback', () => {
 		const endpoint = classifyWindowsEndpoint({id: 'x', name: 'Loopback 1-2 (Focusrite USB Audio)', channels: 2});
 		expect(endpoint.kind).toBe('asio-loopback');
@@ -38,7 +56,9 @@ describe('DAW出力共有 preset', () => {
 		const profile = applyDawSharePreset(defaultStudioProfile(), endpoint);
 		expect(profile.dawShare.deviceId).toBe('c');
 		expect(profile.dawShare.inputKind).toBe('asio-loopback');
-		expect(profile.sources.find((s) => s.id === 'daw-share')?.name).toBe('DAW出力共有');
+		// Preset preserves the existing display name (default 'DAW Share');
+		// re-selection only updates the device label.
+		expect(profile.sources.find((s) => s.id === 'daw-share')?.name).toBe('DAW Share');
 		expect(profile.routes.some((r) => r.fromId === 'daw-share' && r.toId === 'fluxer-voice')).toBe(false);
 		// Discord sending is explicit-action only: preset preserves the
 		// default disabled state instead of force-enabling it.
@@ -68,8 +88,30 @@ describe('Discord setup', () => {
 		expect(DISCORD_FIXED_PRESENCE).toEqual({status: 'invisible', activities: []});
 		const profile = defaultStudioProfile();
 		expect(profile.discord.notificationsEnabled).toBe(true);
+		expect(profile.discord.autoLoginEnabled).toBe(true);
 		// No presence field exists in the profile: it cannot be changed.
 		expect('presence' in profile.discord).toBe(false);
+	});
+
+	it('keeps notification delivery and auto-login separate', () => {
+		// Legacy: notifications OFF also suppressed auto-login; migration
+		// derives autoLoginEnabled from it so behaviour is preserved.
+		const legacy = migrateStudioProfile({version: 1, discord: {notificationsEnabled: false}});
+		expect(legacy.discord.notificationsEnabled).toBe(false);
+		expect(legacy.discord.autoLoginEnabled).toBe(false);
+		// After migration each switch is independent.
+		const split = migrateStudioProfile({
+			version: 1,
+			discord: {notificationsEnabled: false, autoLoginEnabled: true},
+		});
+		expect(split.discord.notificationsEnabled).toBe(false);
+		expect(split.discord.autoLoginEnabled).toBe(true);
+		const split2 = migrateStudioProfile({
+			version: 1,
+			discord: {notificationsEnabled: true, autoLoginEnabled: false},
+		});
+		expect(split2.discord.notificationsEnabled).toBe(true);
+		expect(split2.discord.autoLoginEnabled).toBe(false);
 	});
 
 	it('reports missing setup pieces', () => {
@@ -135,7 +177,7 @@ describe('VST3 chain of 10+ plugins', () => {
 		controller.loadChain(slots);
 		expect(sent.filter((r) => r.type === 'load')).toHaveLength(12);
 		for (const s of slots) {
-			listener?.(
+			(listener as unknown as (event: Vst3HelperEvent) => void)(
 				s.id === 'slot-5'
 					? {type: 'load-failed', slotId: s.id, reason: 'broken'}
 					: {type: 'loaded', slotId: s.id, classId: 'x', latencySamples: 64},
@@ -424,7 +466,9 @@ describe('Discord Bot capabilities', () => {
 		const manageOnly = evaluateDiscordCapabilities(['ManageMessages']);
 		expect(manageOnly.find((cap) => cap.id === 'message-pin')?.available).toBe(false);
 		expect(manageOnly.find((cap) => cap.id === 'message-delete')?.available).toBe(true);
-		const withPin = evaluateDiscordCapabilities(['PinMessages']);
+		const pinOnly = evaluateDiscordCapabilities(['PinMessages']);
+		expect(pinOnly.find((cap) => cap.id === 'message-pin')?.available).toBe(false);
+		const withPin = evaluateDiscordCapabilities(['ViewChannel', 'PinMessages']);
 		expect(withPin.find((cap) => cap.id === 'message-pin')?.available).toBe(true);
 		expect(discordPresetPermissions('basic') & (1n << 51n)).toBe(0n);
 		expect(discordPresetPermissions('moderation') & (1n << 51n)).toBe(1n << 51n);
@@ -449,6 +493,11 @@ describe('Discord Bot capabilities', () => {
 		expect(basic.find((cap) => cap.id === 'friend-list')?.available).toBe(false);
 		const admin = evaluateDiscordCapabilities(['Administrator']);
 		expect(admin.find((cap) => cap.id === 'kick')?.available).toBe(true);
+		// Voice sending needs Speak as well as Connect/ViewChannel.
+		const noSpeak = evaluateDiscordCapabilities(['ViewChannel', 'Connect']);
+		expect(noSpeak.find((cap) => cap.id === 'voice-join-send')?.available).toBe(false);
+		expect(noSpeak.find((cap) => cap.id === 'voice-join-send')?.reasonJa).toContain('発言');
+		expect(noSpeak.find((cap) => cap.id === 'voice-receive')?.available).toBe(true);
 	});
 
 	it('hierarchy guard blocks owner, self and equal/higher roles', () => {
