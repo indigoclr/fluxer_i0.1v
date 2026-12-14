@@ -116,7 +116,7 @@ export const VoiceLobbyBottomSheet = observer(function VoiceLobbyBottomSheet({
 			modal(
 				() => (
 					<UserSettingsModal
-						initialTab="voice_video"
+						initialTab="studio"
 						data-flx="voice.voice-lobby-bottom-sheet.handle-open-voice-settings.user-settings-modal"
 					/>
 				),
