@@ -1849,3 +1849,18 @@ Windows実機・実プラグイン・実Discord未検証。
 - PTT: `modifierSide`左右区別、Windows既定右Ctrl、記録済み選択が既定を抑制、クリア/復元可。Discord側トグルは同一`transmitMode`共有。SEは`PushToTalkSound`生成トーン、ローカル出力のみ、単一ボイス＋40msデバウンス、設定`pushToTalkSoundEnabled/Volume`（既定ON/35%）。
 - 形骸削除: トレイ（DesktopTray等・設定6項目）削除しアカウント/ドックメニューのみ`DesktopAccountMenu`へ、死にモジュール/IPC/項目/CSS/export、エンジン未読設定・死にプロトコル項目削除（警告0）。クラッシュ特定は`identifyCrashCulprit`（容疑者一意時のみストライク、2回でブラックリスト・ドライバイパス）。
 - 状態: 実装済み（desktop vitest/tsc、Rust 84件、app関連テスト）、Windows実機・実Discord・実プラグイン確認未了。
+
+### Windowsビルド失敗修正（2026-12-15、run 49401573284）
+
+- 失敗箇所: 両arch「Build unpacked app」→
+  `pnpm --filter fluxer_app build:desktop` → `pnpm codegen` →
+  `tsx scripts/GenerateColorSystem.ts` が
+  `BRAND_PRESSED_RATIO` のmissing-export SyntaxErrorで終了。
+- 原因: 形骸削除が `ColorSystemPalette.ts` から
+  `BRAND_PRESSED_RATIO`（90）と `brandTintMix` を削除したが、
+  コード生成スクリプトが `--brand-primary-pressed` と
+  `--brand-tint` / `--brand-tint-hover` 生成に両方を使う。
+- 修正: 両exportを元の定義で復元し、コード生成専用コメントと
+  `ColorSystemPalette.test.ts` 回帰テストを追加。
+  他の削除exportに `scripts/` からの参照が無いことも確認済み。
+- 状態: 実装済み（単体テスト）、再ビルド・実機確認は未了。
