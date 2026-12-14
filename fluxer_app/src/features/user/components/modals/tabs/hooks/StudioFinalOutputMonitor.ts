@@ -21,10 +21,11 @@ interface StudioGlobals {
 
 const WORKLET_SOURCE = `
 class FinalOutputProcessor extends AudioWorkletProcessor {
-	constructor() { super(); this.channels = 2; this.capacity = 48000 * 2; this.ring = new Float32Array(this.capacity); this.write = 0; this.read = 0; this.available = 0;
+	constructor() { super(); this.channels = 2; this.capacity = 5760 * 2; this.maxStanding = 2880 * 2; this.targetStanding = 1440 * 2; this.ring = new Float32Array(this.capacity); this.write = 0; this.read = 0; this.available = 0;
 		this.port.onmessage = (e) => { const s = e.data; const usable = s.length - (s.length % 2);
 			for (let i = 0; i < usable; i++) { if (this.available >= this.capacity) { this.read = (this.read + 2) % this.capacity; this.available -= 2; }
-				this.ring[this.write] = s[i]; this.write = (this.write + 1) % this.capacity; this.available++; } }; }
+				this.ring[this.write] = s[i]; this.write = (this.write + 1) % this.capacity; this.available++; }
+			if (this.available > this.maxStanding) { const drop = this.available - this.targetStanding; this.read = (this.read + drop) % this.capacity; this.available = this.targetStanding; } }; }
 	process(_i, outputs) { const out = outputs[0]; const frames = out[0].length;
 		for (let f = 0; f < frames; f++) { if (this.available >= 2) { for (let ch = 0; ch < out.length; ch++) out[ch][f] = this.ring[(this.read + Math.min(ch, 1)) % this.capacity];
 			this.read = (this.read + 2) % this.capacity; this.available -= 2; } else { for (let ch = 0; ch < out.length; ch++) out[ch][f] = 0; } }
@@ -47,7 +48,7 @@ export async function startFinalOutputMonitor(options: {
 }): Promise<FinalOutputMonitor | null> {
 	const globals = window as unknown as StudioGlobals;
 	if (globals.fluxerStudio == null || globals.fluxerStudioPcm == null) return null;
-	const context = new AudioContext({sampleRate: 48000});
+	const context = new AudioContext({sampleRate: 48000, latencyHint: 'interactive'});
 	try {
 		const blob = new Blob([WORKLET_SOURCE], {type: 'application/javascript'});
 		const url = URL.createObjectURL(blob);
