@@ -478,12 +478,14 @@ const studioEngine = new StudioEngine({
 	},
 	onBlacklistSlots: (slotIds, reason) => persistBlacklistedSlots(slotIds, reason),
 	onEvent: (event) => {
-		if (event.type === 'levels') {
+		if (event.type === 'levels' && lastActivity.metersVisible === true) {
 			// Meter push (2026-12-14): levels go straight to visible
 			// windows at the engine's tier-capped rate (high 60 fps)
 			// instead of waiting for the renderer's 250 ms status
 			// poll, which capped meters at ~4 fps. Hidden/minimized
-			// windows get nothing; the renderer coalesces to rAF and
+			// windows and stored/off-screen meter surfaces get
+			// nothing (engine also stops emitting); audio/PCM paths
+			// above are unaffected. The renderer coalesces to rAF and
 			// drops intermediates, so this never queues up.
 			for (const win of BrowserWindow.getAllWindows()) {
 				if (!win.isDestroyed() && win.isVisible() && !win.isMinimized()) {
