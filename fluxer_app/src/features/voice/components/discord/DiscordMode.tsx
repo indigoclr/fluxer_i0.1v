@@ -574,6 +574,8 @@ function DiscordModeScreen() {
 		});
 	}, []);
 	const selGuildRef = useRef('');
+	const selTextRef = useRef('');
+	useEffect(() => { selTextRef.current = selText; }, [selText]);
 	const seenNoticeIdsRef = useRef<Set<string> | null>(null);
 	const [settingsCategory, setSettingsCategory] = useState<'connection' | 'invite' | 'notifications' | 'guide'>('connection');
 	const [settingsSearch, setSettingsSearch] = useState('');
@@ -584,6 +586,7 @@ function DiscordModeScreen() {
 	const [discordGainDb, setDiscordGainDb] = useState(0);
 	const profileRef = useRef<StudioProfileLike | null>(null);
 	const gainSaveTimerRef = useRef<number | null>(null);
+	const discordSettingsSaveChainRef = useRef<Promise<boolean>>(Promise.resolve(true));
 
 	useEffect(() => { if (target.settings) setView('settings'); else if (target.guildId != null || target.channelId != null) setView('main'); }, [target.settings, target.guildId, target.channelId]);
 	useEffect(() => {
@@ -595,7 +598,7 @@ function DiscordModeScreen() {
 		return () => window.removeEventListener('keydown', onKey, true);
 	}, [view]);
 
-	const saveDiscordSettings = useCallback(async (mutate: (profile: StudioProfileLike) => void): Promise<boolean> => {
+	const saveDiscordSettingsNow = useCallback(async (mutate: (profile: StudioProfileLike) => void): Promise<boolean> => {
 		if (api == null) return false;
 		if (profileRef.current == null) {
 			const loaded = await api.getProfile().catch(() => null);
@@ -609,13 +612,27 @@ function DiscordModeScreen() {
 		// Partial update + the one save contract ({ok, profile, ...}):
 		// main used to return {profile, problems} with no ok, so every
 		// Discord settings save reported failure and kept a stale base.
-		const result = await saveProfilePatch(api, base, next).catch(() => null);
+		const result = await saveProfilePatch(api, base, next, {source: 'discord'}).catch(() => null);
 		if (result == null) return true;
 		if (result.ok) { profileRef.current = result.profile; return true; }
 		say(result.error ?? '保存に失敗しました。', false);
 		return false;
 	}, [api, say]);
 
+	// Serialize settings saves: concurrent mutations diffed against
+	// the same stale profileRef base could revert each other when
+	// the slower save landed last.
+	const saveDiscordSettings = useCallback(
+		(mutate: (profile: StudioProfileLike) => void): Promise<boolean> => {
+			const run = discordSettingsSaveChainRef.current.then(
+				() => saveDiscordSettingsNow(mutate),
+				() => saveDiscordSettingsNow(mutate),
+			);
+			discordSettingsSaveChainRef.current = run;
+			return run;
+		},
+		[saveDiscordSettingsNow],
+	);
 	const loadDiscordSettings = useCallback(async () => {
 		if (api == null) return;
 		const [status, loaded] = await Promise.all([
@@ -799,7 +816,7 @@ function DiscordModeScreen() {
 					void api
 						?.discordMessages(target.channelId, 20)
 						.then((result) => {
-							if (result.ok) setHistory(result.data ?? []);
+							if (result.ok && selTextRef.current === target.channelId) setHistory(result.data ?? []);
 						})
 						.catch(() => undefined);
 				}
@@ -816,15 +833,17 @@ function DiscordModeScreen() {
 		}
 		const generation = historyGeneration.get(channelId) ?? 0;
 		const cached = historyCache.get(channelId);
-		if (cached) setHistory(cached);
+		if (cached && selTextRef.current === channelId) setHistory(cached);
 		try {
 			const result = await dedupe(`history:${channelId}:${generation}`, () => api.discordMessages(channelId, 20));
 			if (result.ok && (historyGeneration.get(channelId) ?? 0) === generation) {
 				historyCache.set(channelId, result.data ?? []);
-				setHistory(result.data ?? []);
+				// A slow load for a channel the user already left must
+				// not overwrite the current channel's history.
+				if (selTextRef.current === channelId) setHistory(result.data ?? []);
 			}
 		} finally {
-			setHistoryLoading(false);
+			if (selTextRef.current === channelId) setHistoryLoading(false);
 		}
 	}, [api]);
 	useEffect(() => { if (selText) void loadHistory(selText); }, [loadHistory, selText]);
