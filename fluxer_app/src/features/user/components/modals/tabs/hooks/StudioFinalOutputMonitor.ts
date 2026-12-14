@@ -13,6 +13,13 @@
  * device while reporting success).
  */
 
+import {
+	recordStudioContextLatency,
+	recordStudioPcmReceipt,
+	recordStudioWorkletStats,
+} from '@app/features/voice/studio/LatencyDiagnostics';
+import {studioRingWorkletSource} from '@app/features/voice/studio/StudioWorkletSource';
+
 /** Reserved engine PCM bus for the mic-test monitor. */
 export const FINAL_OUTPUT_MONITOR_BUS = 255;
 
@@ -21,6 +28,7 @@ interface StudioPcmFrame {
 	channels: number;
 	sampleRate: number;
 	samples: Float32Array;
+	sentAtMs?: number;
 }
 
 interface StudioGlobals {
@@ -28,20 +36,11 @@ interface StudioGlobals {
 	fluxerStudioPcm?: {subscribe(callback: (frame: StudioPcmFrame) => void): () => void};
 }
 
-const WORKLET_SOURCE = `
-class FinalOutputProcessor extends AudioWorkletProcessor {
-	constructor() { super(); this.channels = 2; this.capacity = 3840 * 2; this.maxStanding = 1920 * 2; this.targetStanding = 960 * 2; this.ring = new Float32Array(this.capacity); this.write = 0; this.read = 0; this.available = 0;
-		this.port.onmessage = (e) => { const s = e.data; const usable = s.length - (s.length % 2);
-			for (let i = 0; i < usable; i++) { if (this.available >= this.capacity) { this.read = (this.read + 2) % this.capacity; this.available -= 2; }
-				this.ring[this.write] = s[i]; this.write = (this.write + 1) % this.capacity; this.available++; }
-			if (this.available > this.maxStanding) { const drop = this.available - this.targetStanding; this.read = (this.read + drop) % this.capacity; this.available = this.targetStanding; } }; }
-	process(_i, outputs) { const out = outputs[0]; const frames = out[0].length;
-		for (let f = 0; f < frames; f++) { if (this.available >= 2) { for (let ch = 0; ch < out.length; ch++) out[ch][f] = this.ring[(this.read + Math.min(ch, 1)) % this.capacity];
-			this.read = (this.read + 2) % this.capacity; this.available -= 2; } else { for (let ch = 0; ch < out.length; ch++) out[ch][f] = 0; } }
-		return true; }
-}
-registerProcessor('fluxer-final-output', FinalOutputProcessor);
-`;
+const WORKLET_SOURCE = studioRingWorkletSource({
+	processorName: 'fluxer-final-output',
+	defaultChannels: 2,
+	duplicateLastChannel: true,
+});
 
 export interface FinalOutputMonitor {
 	analyser: AnalyserNode;
@@ -73,6 +72,8 @@ export async function startFinalOutputMonitor(options: {
 			numberOfOutputs: 1,
 			outputChannelCount: [2],
 		});
+		node.port.onmessage = (event) => recordStudioWorkletStats('mic-test', event.data);
+		recordStudioContextLatency('mic-test', context);
 		const analyser = context.createAnalyser();
 		analyser.fftSize = 2048;
 		analyser.smoothingTimeConstant = 0.2;
@@ -128,6 +129,7 @@ export async function startFinalOutputMonitor(options: {
 		const timeout = setTimeout(() => resolveReady(false), 2500);
 		const unsubscribe = globals.fluxerStudioPcm.subscribe((frame) => {
 			if (frame.bus !== FINAL_OUTPUT_MONITOR_BUS || frame.channels !== 2 || frame.sampleRate !== 48000) return;
+			recordStudioPcmReceipt(frame.bus, frame.sentAtMs);
 			clearTimeout(timeout);
 			resolveReady(true);
 			node.port.postMessage(frame.samples);
