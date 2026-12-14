@@ -38,6 +38,20 @@ function pushUserSettingsModal(): void {
 	);
 }
 
+export function openStudioSettingsModal(): void {
+	ModalCommands.push(
+		modal(
+			() => (
+				<UserSettingsModal
+					initialTab="studio"
+					data-flx="user.user-settings-modal-commands.open-studio-settings-modal.user-settings-modal"
+				/>
+			),
+			'user-settings',
+		),
+	);
+}
+
 export function preloadUserSettingsModal(): void {
 	void UserSettingsModal.preload();
 }
