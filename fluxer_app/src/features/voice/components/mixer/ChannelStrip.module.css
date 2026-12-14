@@ -1083,3 +1083,9 @@ button.panReadout, button.preampReadout { border: none; background: transparent;
 /* Pre-fader sends: blue, readable across the console (Post uncolored). */
 .slotPre { border-inline-start: 0.1875rem solid var(--accent-info, #4da3ff); }
 .slotPre .slotState { color: var(--accent-info, #4da3ff); }
+
+.stripSelected { outline: 0.125rem solid var(--strip-ok); outline-offset: -0.125rem; }
+.meterWide .meterBar { width: 1rem; }
+.stripNarrow .meterWide .meterBar { width: 0.75rem; }
+.safeActive { box-shadow: inset 0 0 0 0.125rem var(--accent-info, #4da3ff); }
+.strip[data-kind='vca'] .colorBar { background: #8a8f98; }
