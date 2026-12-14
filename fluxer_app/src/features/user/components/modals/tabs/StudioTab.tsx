@@ -25,7 +25,7 @@ import {
 	formatStudioLatencyDiagnostics,
 	getStudioLatencySnapshot,
 } from '@app/features/voice/studio/LatencyDiagnostics';
-import {applyProfilePatch, flushDeferredProfileSave, profilePatch, saveProfilePatch} from '@app/features/voice/studio/ProfilePatch';
+import {announceProfileSaved, applyProfilePatch, flushDeferredProfileSave, PROFILE_SAVED_EVENT, profilePatch, saveProfilePatch} from '@app/features/voice/studio/ProfilePatch';
 import {loadStudioUiState, patchStudioUiState} from '@app/features/voice/studio/StudioUiState';
 import type React from 'react';
 import {useCallback, useEffect, useId, useRef, useState} from 'react';
@@ -696,6 +696,7 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 	const [displayVisible, setDisplayVisible] = useState(true);
 	useEffect(() => observeDynamicDisplay(rootRef.current, setDisplayVisible), []);
 	const dirtyRef = useRef(false);
+	const savingRef = useRef(false);
 	const [, setHistoryTick] = useState(0);
 	const historyFlagsRef = useRef('');
 	const syncHistoryTick = useCallback(() => {
@@ -763,6 +764,30 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 		window.addEventListener('keydown', onKey);
 		return () => window.removeEventListener('keydown', onKey);
 	}, [undo, redo]);
+
+	// Cross-surface sync: adopt a confirmed save from another
+	// surface (mixer panel, picker, Discord settings) while this
+	// tab has no unsaved edits, instead of showing the stale
+	// loaded profile (whose next array patch would revert it).
+	// Adopting clears undo history (snapshots predate the edit).
+	useEffect(() => {
+		const onProfileSaved = (event: Event) => {
+			if (dirtyRef.current || savingRef.current) return;
+			const detail = (event as CustomEvent<{profile?: StudioProfile; source?: string}>).detail;
+			if (detail?.source === 'settings' || detail?.profile == null) return;
+			const confirmed = detail.profile;
+			if ((confirmed.revision ?? 0) <= (baseProfileRef.current?.revision ?? profileRef.current?.revision ?? 0)) return;
+			profileRef.current = confirmed;
+			baseProfileRef.current = confirmed;
+			setProfile(confirmed);
+			historyRef.current.clear();
+			lastEditAtRef.current = 0;
+			lastEditKeyRef.current = null;
+			syncHistoryTick();
+		};
+		window.addEventListener(PROFILE_SAVED_EVENT, onProfileSaved);
+		return () => window.removeEventListener(PROFILE_SAVED_EVENT, onProfileSaved);
+	}, [syncHistoryTick]);
 
 	// Commit deferred drag edits on unmount (screen transition)
 	// and when the window is hidden/minimized.
@@ -891,7 +916,20 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 		return () => window.clearInterval(timer);
 	}, [api, refreshEngine, displayVisible]);
 
+	const saveInnerRef = useRef<((section: string, override?: StudioProfile, deferPersist?: boolean) => Promise<SaveResult | null>) | null>(null);
 	const saveProfileNow = useCallback(
+		async (section: string, override?: StudioProfile, deferPersist = false): Promise<SaveResult | null> => {
+			if (!api || saveInnerRef.current == null) return null;
+			savingRef.current = true;
+			try {
+				return await saveInnerRef.current(section, override, deferPersist);
+			} finally {
+				savingRef.current = false;
+			}
+		},
+		[api],
+	);
+	const saveProfileNowInner = useCallback(
 		async (section: string, override?: StudioProfile, deferPersist = false): Promise<SaveResult | null> => {
 			if (!api) return null;
 			const target = override ?? profileRef.current ?? profile;
@@ -901,12 +939,12 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 			try {
 				// Partial update against the last main-confirmed profile:
 				// whole-profile saves let stale surfaces revert each other.
-				const result = await saveProfilePatch(api, base, target, {deferPersist});
+				const result = await saveProfilePatch(api, base, target, {deferPersist, source: 'settings'});
 				if (result == null) {
 					// Nothing new to send; a commit still has to land
 					// any edit main deferred during the drag.
 					if (!deferPersist && deferredRef.current) {
-						const flushed = await flushDeferredProfileSave(api, base);
+						const flushed = await flushDeferredProfileSave(api, base, 'settings');
 						if (flushed != null && !flushed.ok) {
 							setMsg(section, `保存に失敗しました: ${flushed.error ?? '競合'}`, false);
 							return flushed;
@@ -972,6 +1010,7 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 		},
 		[api, profile, scheduleAutosave, setMsg],
 	);
+	saveInnerRef.current = saveProfileNowInner;
 	saveRef.current = saveProfileNow;
 
 	// ---- Low-spec quality tier: runtime detection only ----
@@ -1603,6 +1642,7 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 										master: {
 											gainDb: next.settings.masterGainDb,
 											muted: next.settings.masterMuted,
+											panDepthDb: next.settings.panDepthDb ?? null,
 										insertSlots: (next.masterInserts ?? []).map((slot) => ({id: slot.id, enabled: slot.enabled, bypassed: slot.bypassed})),
 											soloSafe: next.settings.masterSoloSafe,
 										},
@@ -1699,6 +1739,7 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 												next.settings.masterGainDb = full.master.gainDb ?? 0;
 												next.settings.masterMuted = full.master.muted === true;
 												next.settings.masterSoloSafe = full.master.soloSafe !== false;
+												if (typeof full.master.panDepthDb === 'number') next.settings.panDepthDb = full.master.panDepthDb;
 											}
 											// Freeze snapshot keyed by slotId; convert legacy positional
 										// arrays against current slot order.
