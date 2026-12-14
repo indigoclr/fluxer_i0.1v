@@ -481,7 +481,7 @@ const studioEngine = new StudioEngine({
 });
 
 /**
- * Append crashed/failed slots to the persisted blacklist (keyed by
+ * Append confirmed-crashed slots to the persisted blacklist (keyed by
  * classId + module file name — same keying as Vst3Blacklist, so one
  * bad Waves plugin does not blacklist the whole WaveShell) and
  * return the updated profile so the engine reconfigures/restarts
@@ -534,6 +534,38 @@ export function shutdownStudio(): void {
 	lastActivity = activityAggregator.reset();
 	studioEngine.shutdownNow();
 	disconnectDiscordBot();
+}
+
+
+/**
+ * Explicit editor open/focus is a user retry: clear this slot's
+ * blacklist entries (per-plugin key, legacy classId, legacy path for
+ * non-shell) and reconfigure, so a false-positive entry can never
+ * block the editor. Returns the profile + whether anything cleared.
+ */
+function clearBlacklistForSlot(slotId: string): {profile: StudioProfile; cleared: boolean} {
+	const configured = getConfiguredUserDataPaths();
+	const current = configured != null ? loadStudioProfile(configured.base).profile : (cachedProfile as StudioProfile);
+	const slot = current.voiceFx.vst3Slots.find((candidate) => candidate.id === slotId);
+	if (slot == null || isBuiltinSlot(slot) || current.vst3Blacklist.length === 0) {
+		return {profile: current, cleared: false};
+	}
+	const key = vst3BlacklistKey(slot).toLowerCase();
+	const base = slot.path.split(/[\\/]/).pop()?.toLowerCase() ?? '';
+	const kept = current.vst3Blacklist.filter((entry) => {
+		const e = entry.toLowerCase();
+		if (e === key) return false;
+		if (slot.classId != null && (e === slot.classId.toLowerCase() || e === `${slot.classId}|${base}`.toLowerCase())) return false;
+		if (!/waveshell/iu.test(slot.path) && e === slot.path.toLowerCase()) return false;
+		return true;
+	});
+	if (kept.length === current.vst3Blacklist.length) return {profile: current, cleared: false};
+	const profile: StudioProfile = {...current, vst3Blacklist: kept};
+	if (configured != null) saveStudioProfile(configured.base, profile);
+	cachedProfile = profile;
+	studioEngine.configure(profile);
+	logger.info('Cleared blacklist entry for editor retry', {slotId});
+	return {profile, cleared: true};
 }
 
 export function registerStudioIpcHandlers(): void {
@@ -678,13 +710,13 @@ export function registerStudioIpcHandlers(): void {
 								withAuthorizationInfo({
 									...plugin,
 									scanError: parsed.error ?? (error != null ? error.message : 'scan failed'),
-									blacklistCandidate: error != null,
+									blacklistCandidate: false /* scan failure never blacklists */,
 								}),
 							];
 						}
 					} catch {
 						result = [
-							withAuthorizationInfo({...plugin, scanError: 'scan output unreadable', blacklistCandidate: error != null}),
+							withAuthorizationInfo({...plugin, scanError: 'scan output unreadable', blacklistCandidate: false /* scan failure never blacklists */}),
 						];
 					}
 					// Cache successes only; errors/timeouts retry next scan.
@@ -899,12 +931,22 @@ export function registerStudioIpcHandlers(): void {
 		if (typeof raw !== 'string' || raw.length === 0) {
 			return {ok: false, error: 'スロットIDが指定されていません。'};
 		}
-		return studioEngine.openEditor(raw, currentProfile());
+		const {profile, cleared} = clearBlacklistForSlot(raw);
+		const result = studioEngine.openEditor(raw, profile);
+		return cleared && result.ok
+			? {...result, note: 'ブラックリストを解除してエディタを再試行しました。'}
+			: result;
 	});
 	ipcMain.handle(STUDIO_IPC_CHANNELS.closeEditor, (_event, raw: unknown) =>
 		typeof raw === 'string' && raw ? studioEngine.closeEditor(raw) : {ok: false, error: 'スロットIDが指定されていません。'});
-	ipcMain.handle(STUDIO_IPC_CHANNELS.focusEditor, (_event, raw: unknown) =>
-		typeof raw === 'string' && raw ? studioEngine.focusEditor(raw, currentProfile()) : {ok: false, error: 'スロットIDが指定されていません。'});
+	ipcMain.handle(STUDIO_IPC_CHANNELS.focusEditor, (_event, raw: unknown) => {
+		if (typeof raw !== 'string' || !raw) return {ok: false, error: 'スロットIDが指定されていません。'};
+		const {profile, cleared} = clearBlacklistForSlot(raw);
+		const result = studioEngine.focusEditor(raw, profile);
+		return cleared && result.ok
+			? {...result, note: 'ブラックリストを解除してエディタを再試行しました。'}
+			: result;
+	});
 	ipcMain.handle(STUDIO_IPC_CHANNELS.applyInputs, (_event, raw: unknown) => {
 		const endpoints = (Array.isArray(raw) ? raw : []) as Array<ClassifiedEndpoint>;
 		const current = loadStudioProfile(dataBase()).profile;
