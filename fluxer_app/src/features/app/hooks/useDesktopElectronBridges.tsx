@@ -5,7 +5,7 @@ import {isClientBooting} from '@app/features/app/state/ClientReadiness';
 import Initialization from '@app/features/app/state/Initialization';
 import Authentication from '@app/features/auth/state/Authentication';
 import {Logger} from '@app/features/platform/utils/AppLogger';
-import {initializeDesktopTrayBridge} from '@app/features/platform/utils/DesktopTrayBridge';
+import {initializeDesktopAccountMenuBridge} from '@app/features/platform/utils/DesktopAccountMenuBridge';
 import {loadLazyModule} from '@app/features/platform/utils/LazyModuleLoader';
 import ThemeLibrary from '@app/features/theme/state/ThemeLibrary';
 import * as ModalCommands from '@app/features/ui/commands/ModalCommands';
@@ -52,35 +52,13 @@ export function useDesktopElectronBridges(): void {
 				});
 		});
 		startLiveResizeTracking();
-		const unsubOpenStudioSettings = electronApi.onOpenStudioSettings?.(() => {
-			if (!Authentication.isAuthenticated) return;
-			if (isClientBooting() || Initialization.isStale) return;
-			void loadLazyModule(() => import('@app/features/user/components/modals/UserSettingsModal'))
-				.then(({UserSettingsModal}) => {
-					ModalCommands.push(
-						ModalCommands.modal(
-							() => (
-								<UserSettingsModal
-									initialTab="studio"
-									data-flx="app.app.use-desktop-electron-bridges.user-settings-modal-studio"
-								/>
-							),
-							'user-settings',
-						),
-					);
-				})
-				.catch((error: unknown) => {
-					logger.error('Failed to open studio settings', error);
-				});
-		});
-		const disposeTrayBridge = initializeDesktopTrayBridge();
+		const disposeAccountMenuBridge = initializeDesktopAccountMenuBridge();
 		return () => {
 			unsubZoomIn?.();
 			unsubZoomOut?.();
 			unsubZoomReset?.();
 			unsubOpenSettings?.();
-			unsubOpenStudioSettings?.();
-			disposeTrayBridge?.();
+			disposeAccountMenuBridge?.();
 			disposeLinkedFileSync();
 			disposeFolderSync();
 		};
