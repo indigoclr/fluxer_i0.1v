@@ -12,6 +12,10 @@ export const GLOBAL_SHORTCUT_ACTIONS = [
 	'voice_switch_channel',
 	'voice_disconnect',
 	'system_open_account_switcher',
+	'studio_toggle_mixer',
+	'studio_open_settings',
+	'studio_toggle_discord_mode',
+	'studio_open_discord_settings',
 ] as const;
 
 export type GlobalShortcutAction = (typeof GLOBAL_SHORTCUT_ACTIONS)[number];
@@ -35,9 +39,13 @@ export const GLOBAL_SHORTCUT_DEFAULT_DESCRIPTIONS: Readonly<Record<GlobalShortcu
 	voice_switch_channel: 'Switch voice channel',
 	voice_disconnect: 'Disconnect from voice',
 	system_open_account_switcher: 'Open the account switcher',
+	studio_toggle_mixer: 'Toggle mixer',
+	studio_open_settings: 'Open studio settings',
+	studio_toggle_discord_mode: 'Toggle Discord mode',
+	studio_open_discord_settings: 'Open Discord settings',
 };
 
-const GLOBAL_SHORTCUT_WINDOW_ACTIONS: ReadonlySet<GlobalShortcutAction> = new Set(['system_open_account_switcher']);
+const GLOBAL_SHORTCUT_WINDOW_ACTIONS: ReadonlySet<GlobalShortcutAction> = new Set(['system_open_account_switcher', 'studio_toggle_mixer', 'studio_open_settings', 'studio_toggle_discord_mode', 'studio_open_discord_settings']);
 
 export function globalShortcutEventRevealsWindow(channel: string, payload: unknown): boolean {
 	if (channel !== 'global-shortcut-event' || typeof payload !== 'object' || payload === null) return false;
