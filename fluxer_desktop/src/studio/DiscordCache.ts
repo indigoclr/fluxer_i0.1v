@@ -100,6 +100,26 @@ export class SwrCache<T> {
 		}
 	}
 
+	/**
+	 * Soft invalidation for gateway-driven changes: keep the stale
+	 * copy so the next get() still answers instantly (SWR) while a
+	 * background refresh runs, instead of deleting it and making the
+	 * next UI read block on REST. The generation bump still stops a
+	 * pre-change in-flight load from storing its result. Use hard
+	 * invalidate() for the user's own mutations, where the next read
+	 * must already show the change.
+	 */
+	expire(prefix = ''): void {
+		const keys = new Set([...this.entries.keys(), ...this.inflight.keys(), ...this.generations.keys()]);
+		for (const key of keys) {
+			if (!key.startsWith(prefix)) continue;
+			const entry = this.entries.get(key);
+			if (entry != null) entry.at = Number.NEGATIVE_INFINITY;
+			this.inflight.delete(key);
+			this.generations.set(key, (this.generations.get(key) ?? 0) + 1);
+		}
+	}
+
 	peek(key: string): T | undefined {
 		return this.entries.get(key)?.data;
 	}
