@@ -49,9 +49,14 @@ pub struct Settings {
     /// 2 = stereo as-is. Mono selections are duplicated to L/R
     /// before preamp/inserts/pan so voice is never left-only.
     pub voice_input_channel: u8,
-    /// Audio-share slot: share-origin input exits direct
-    /// (bus 2), bypassing mixer routing and the master.
+    /// Audio share: the designated output exits direct (bus 2)
+    /// as screen share without video, bypassing mixer routing,
+    /// strip controls, the master and PTT.
     pub audio_share_enabled: bool,
+    /// Designated output for audio share (output-device
+    /// loopback / app output / IF loopback pair carrying a DAW
+    /// output). None = not designated; nothing is published.
+    pub audio_share_output: Option<DawInputConfig>,
 }
 
 impl Default for Settings {
@@ -71,6 +76,7 @@ impl Default for Settings {
             pan_depth_db: 0.0,
             voice_input_channel: 0,
             audio_share_enabled: false,
+            audio_share_output: None,
         }
     }
 }
@@ -408,6 +414,20 @@ fn strip_for(profile: &Value, source_id: &str) -> Strip {
     Strip::default()
 }
 
+/// Parse one share-input selection (designated output / DAW input).
+fn parse_daw_input(input: &Value) -> Option<DawInputConfig> {
+    let input_kind = str_of(input.get("inputKind")).filter(|kind| !kind.is_empty())?;
+    Some(DawInputConfig {
+        input_kind,
+        device_id: str_of(input.get("deviceId")),
+        target_process_id: input
+            .get("targetProcessId")
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok()),
+        target_process_name: str_of(input.get("targetProcessName")),
+    })
+}
+
 /// Master insert capacity: exactly 5 slots (display and engine).
 pub const MASTER_INSERT_CAPACITY: usize = 5;
 
@@ -471,6 +491,7 @@ impl EngineConfig {
                 _ => 0,
             },
             audio_share_enabled: bool_of(get("audioShareEnabled"), false),
+            audio_share_output: get("audioShareOutput").and_then(parse_daw_input),
         };
         config.master_gain_db = f32_of(get("masterGainDb"), 0.0).clamp(-60.0, 12.0);
         config.master_muted = bool_of(get("masterMuted"), false);
@@ -553,16 +574,7 @@ impl EngineConfig {
                 config.daw.inputs = inputs
                     .iter()
                     // Null placeholder slots keep UI positions; skip them.
-                    .filter(|input| str_of(input.get("inputKind")).is_some_and(|k| !k.is_empty()))
-                    .map(|input| DawInputConfig {
-                        input_kind: str_of(input.get("inputKind")).unwrap_or_default(),
-                        device_id: str_of(input.get("deviceId")),
-                        target_process_id: input
-                            .get("targetProcessId")
-                            .and_then(Value::as_u64)
-                            .and_then(|v| u32::try_from(v).ok()),
-                        target_process_name: str_of(input.get("targetProcessName")),
-                    })
+                    .filter_map(parse_daw_input)
                     .collect();
                 config.daw.inputs.truncate(8);
                 let mut seen = std::collections::HashSet::new();
@@ -570,6 +582,24 @@ impl EngineConfig {
                     seen.insert((input.input_kind.clone(), input.device_id.clone(), input.target_process_id))
                 });
             }
+        }
+        // Profiles from before the designated output existed:
+        // inherit the first selected DAW/app output so an enabled
+        // audio share keeps sounding the same output. An explicit
+        // null designation (field present) stays undesignated.
+        if config.settings.audio_share_output.is_none()
+            && get("audioShareOutput").is_none()
+        {
+            config.settings.audio_share_output = config.daw.inputs.first().cloned().or_else(|| {
+                (config.daw.device_id.is_some() || config.daw.target_process_id.is_some()).then(|| {
+                    DawInputConfig {
+                        input_kind: config.daw.input_kind.clone(),
+                        device_id: config.daw.device_id.clone(),
+                        target_process_id: config.daw.target_process_id,
+                        target_process_name: config.daw.target_process_name.clone(),
+                    }
+                })
+            });
         }
         if let Some(routes) = profile.get("routes").and_then(Value::as_array) {
             config.routes = routes.iter().take(256).map(|r| RouteConfig {
@@ -904,17 +934,10 @@ impl EngineConfig {
         if activity.studio_ui_visible || activity.mic_test_monitor {
             return true;
         }
-        // Direct share/screen audio bypasses routing/master.
-        // The audio-share slot captures even with no Out route;
-        // while screen-share audio is direct, the share-origin
-        // input is kept out of the master (double prevention),
-        // so it only captures for the direct audio-share output.
-        if self.settings.audio_share_enabled
-            && (activity.in_call || activity.live_sharing || activity.discord_sending)
-        {
-            return true;
-        }
-        if activity.share_audio_direct {
+        // Screen-share audio direct: the share-origin input is
+        // kept out of the master (double prevention), so routing
+        // alone does not wake its capture.
+        if activity.screen_share_audio_direct {
             return false;
         }
         (activity.in_call || activity.live_sharing || activity.discord_sending)
@@ -922,6 +945,75 @@ impl EngineConfig {
                 "daw-share",
                 &["fluxer-voice", "fluxer-live", "local-monitor"],
             )
+    }
+
+    /// Audio-share capture need: the designated output is
+    /// captured directly (its own capture, never a mixer strip)
+    /// while a send is live. Screen-share audio direct wins:
+    /// only one direct ScreenShareAudio track sounds at a time.
+    /// No designated output = no capture, nothing published.
+    pub fn audio_share_capture_needed(&self, activity: &Activity) -> bool {
+        self.settings.audio_share_enabled
+            && self.settings.audio_share_output.is_some()
+            && !activity.screen_share_audio_direct
+            && (activity.in_call || activity.live_sharing || activity.discord_sending)
+    }
+
+    /// True when two selections capture the same output: same
+    /// endpoint, or same app (pid, or exe name across restarts).
+    fn same_output(a: &DawInputConfig, b: &DawInputConfig) -> bool {
+        if a.input_kind != b.input_kind {
+            return false;
+        }
+        if a.input_kind == "wasapi-process-loopback" {
+            return (a.target_process_id.is_some()
+                && a.target_process_id == b.target_process_id)
+                || (a.target_process_name.is_some()
+                    && a.target_process_name
+                        .as_deref()
+                        .map(str::to_lowercase)
+                        == b.target_process_name
+                            .as_deref()
+                            .map(str::to_lowercase));
+        }
+        a.device_id.is_some() && a.device_id == b.device_id
+    }
+
+    /// Mixer source ids capturing the designated audio-share
+    /// output. While audio share sounds direct, exactly these
+    /// sends stay out of buses/master so the same output is
+    /// never heard twice; other DAW/app inputs keep sounding
+    /// through the master. Assignments are preserved.
+    pub fn audio_share_suppressed_source_ids(&self) -> Vec<String> {
+        let Some(designated) = &self.settings.audio_share_output else {
+            return Vec::new();
+        };
+        if self.daw.inputs.is_empty() {
+            let primary = DawInputConfig {
+                input_kind: self.daw.input_kind.clone(),
+                device_id: self.daw.device_id.clone(),
+                target_process_id: self.daw.target_process_id,
+                target_process_name: self.daw.target_process_name.clone(),
+            };
+            return if Self::same_output(designated, &primary) {
+                vec!["daw-share".to_string()]
+            } else {
+                Vec::new()
+            };
+        }
+        self.daw
+            .inputs
+            .iter()
+            .enumerate()
+            .filter(|(_, input)| Self::same_output(designated, input))
+            .map(|(index, _)| {
+                if index == 0 {
+                    "daw-share".to_string()
+                } else {
+                    format!("daw-share-{}", index + 1)
+                }
+            })
+            .collect()
     }
 
     /// Effective gain per route (None = disabled/muted), with the
@@ -1224,13 +1316,18 @@ pub struct Activity {
     /// mixing or PCM; it only stops level computation/emission.
     pub meters_visible: bool,
     pub mic_test_monitor: bool,
-    /// Effective Fluxer-call voice mute (self/server/deafen/PTT/
-    /// push-to-mute/permission) reported by the renderer. The graph
-    /// gates voice-mic out of every send destination while set;
-    /// the local-monitor cue route stays audible. Without this the
-    /// studio voice path bypassed mute/PTT entirely (only the
-    /// standard mic publication was muted).
+    /// Effective Fluxer-call voice mute excluding PTT
+    /// (self/server/deafen/push-to-mute/permission/microphone
+    /// disable) reported by the renderer. The graph gates
+    /// voice-mic before the master while set; other Out-routed
+    /// strips still sound and the local-monitor cue stays audible.
     pub voice_send_muted: bool,
+    /// Push-to-talk closed. Applied after the master stage in
+    /// main.rs: the whole Master OUT (Fluxer Voice+Live and
+    /// Discord) is silent while a send is live. Local-monitor
+    /// cue and direct share/screen audio bypass it; mic test
+    /// with no live send stays audible.
+    pub push_to_talk_gated: bool,
 }
 
 impl Activity {
@@ -1250,6 +1347,7 @@ impl Activity {
             ),
             mic_test_monitor: bool_of(value.get("micTestMonitor"), false),
             voice_send_muted: bool_of(value.get("voiceSendMuted"), false),
+            push_to_talk_gated: bool_of(value.get("pushToTalkGated"), false),
         }
     }
     /// Monitor mode: studio UI visible runs capture+levels so input
@@ -1763,13 +1861,66 @@ mod tests {
         let monitor = Activity { studio_ui_visible: true, ..Default::default() };
         assert!(!config.voice_capture_needed(&monitor));
         assert!(!config.daw_capture_needed(&monitor));
-        // Direct share/screen audio: audio-share captures with
-        // no Out route at all; screen direct alone does not wake
-        // the share-origin capture (it is kept out of the master).
-        let profile = json!({"settings": {"audioShareEnabled": true}, "routes": []});
+        // Audio share is the designated output shared as screen
+        // share without video: its own direct capture wakes with
+        // no Out route and no mixer strip, while the DAW strip
+        // capture does not. No designated output = no capture.
+        let profile = json!({
+            "settings": {
+                "audioShareEnabled": true,
+                "audioShareOutput": {
+                    "id": "{render-1}", "group": "render-loopback",
+                    "inputKind": "wasapi-loopback", "name": "Speakers",
+                    "deviceId": "{render-1}",
+                    "targetProcessId": null, "targetProcessName": null
+                }
+            },
+            "routes": [
+                {"id":"v","fromId":"voice-mic","toId":"fluxer-voice","enabled":true,"gainDb":0}
+            ]
+        });
         let config = EngineConfig::from_profile(&profile);
         assert!(config.settings.audio_share_enabled);
-        assert!(config.daw_capture_needed(&call));
+        assert!(config.audio_share_capture_needed(&call));
+        assert!(!config.daw_capture_needed(&call));
+        // Screen-share audio direct wins: one direct track only.
+        let screen_direct_activity = Activity {
+            in_call: true,
+            live_sharing: true,
+            share_audio_direct: true,
+            screen_share_audio_direct: true,
+            ..Default::default()
+        };
+        assert!(!config.audio_share_capture_needed(&screen_direct_activity));
+        let profile = json!({
+            "settings": {"audioShareEnabled": true, "audioShareOutput": null},
+            "routes": []
+        });
+        let config = EngineConfig::from_profile(&profile);
+        assert!(!config.audio_share_capture_needed(&call));
+        // Legacy profile without a designation inherits the first
+        // selected DAW/app output; only that same output's mixer
+        // sends are suppressed while audio share sounds direct.
+        let profile = json!({
+            "settings": {"audioShareEnabled": true},
+            "dawShare": {"inputs": [
+                {"id": "process:200:DAW.exe", "group": "process-loopback",
+                 "inputKind": "wasapi-process-loopback", "name": "DAW",
+                 "deviceId": null, "targetProcessId": 200,
+                 "targetProcessName": "DAW.exe"},
+                {"id": "{render-2}", "group": "render-loopback",
+                 "inputKind": "wasapi-loopback", "name": "Other",
+                 "deviceId": "{render-2}",
+                 "targetProcessId": null, "targetProcessName": null}
+            ]},
+            "routes": []
+        });
+        let config = EngineConfig::from_profile(&profile);
+        assert!(config.audio_share_capture_needed(&call));
+        assert_eq!(
+            config.audio_share_suppressed_source_ids(),
+            vec!["daw-share".to_string()]
+        );
         let profile = json!({
             "routes": [
                 {"id":"d","fromId":"daw-share","toId":"fluxer-live","enabled":true,"gainDb":0}
