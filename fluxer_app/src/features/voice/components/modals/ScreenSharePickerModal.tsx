@@ -20,6 +20,7 @@ import {type TabItem, Tabs} from '@app/features/ui/tabs/Tabs';
 import {getElectronAPI, supportsDesktopScreenShareAudioCapture} from '@app/features/ui/utils/NativeUtils';
 import PrivacyPreferences from '@app/features/user/state/PrivacyPreferences';
 import styles from '@app/features/voice/components/modals/ScreenSharePickerModal.module.css';
+import {saveProfilePatch} from '@app/features/voice/studio/ProfilePatch';
 import {
 	loadScreenShareDesktopSourceList,
 	loadScreenShareDesktopSources,
@@ -447,6 +448,7 @@ function getScreenSharePreviewPrivacyBodyDescriptor(context: ScreenSharePreviewC
 }
 
 interface StudioShareProfile {
+	revision?: number;
 	settings?: Record<string, unknown>;
 	scenes?: Array<{id: string; name: string}>;
 	activeSceneId?: string | null;
@@ -456,11 +458,16 @@ interface StudioShareProfile {
 function getStudioShareApi(): {
 	getProfile: () => Promise<unknown>;
 	saveProfile: (profile: unknown) => Promise<unknown>;
+	updateProfile?: (patch: unknown) => Promise<unknown>;
 } | null {
 	try {
 		const api = (window as unknown as {fluxerStudio?: Record<string, unknown>}).fluxerStudio;
 		if (api && typeof api.getProfile === 'function' && typeof api.saveProfile === 'function') {
-			return api as {getProfile: () => Promise<unknown>; saveProfile: (profile: unknown) => Promise<unknown>};
+			return api as {
+				getProfile: () => Promise<unknown>;
+				saveProfile: (profile: unknown) => Promise<unknown>;
+				updateProfile?: (patch: unknown) => Promise<unknown>;
+			};
 		}
 	} catch {
 		// Bridge access must never break the picker.
@@ -481,10 +488,13 @@ async function patchStudioShareProfile(patch: (profile: StudioShareProfile) => v
 	if (!api) return false;
 	const profile = await loadStudioShareProfile();
 	if (!profile) return false;
-	profile.settings = profile.settings != null && typeof profile.settings === 'object' ? profile.settings : {};
-	patch(profile);
-	await api.saveProfile(profile);
-	return true;
+	const next = structuredClone(profile);
+	next.settings = next.settings != null && typeof next.settings === 'object' ? next.settings : {};
+	patch(next);
+	// Partial update: the picker must not revert mixer/settings edits
+	// made since it loaded the profile.
+	const result = await saveProfilePatch(api, profile, next);
+	return result == null || result.ok;
 }
 
 function getPickerShareContext(tab: ScreenSharePickerTab): ScreenShareContext {
@@ -1384,9 +1394,17 @@ const ScreenSharePickerModalLoadedContent = observer(
 				.then((profile) => {
 					// Legacy migration: studio app-audio OFF was a veto.
 					// Fold it into the single source (standard settings)
-					// so removing the veto does not re-enable audio.
-					if (profile?.settings?.screenShareAppAudio === false && VoiceSettings.getShareAppAudio()) {
-						VoiceSettingsCommands.update({shareAppAudio: false, muteStreamAudio: true});
+					// so removing the veto does not re-enable audio, then
+					// consume the mirror so it can never veto again after
+					// the user re-enables app audio in standard settings.
+					if (typeof profile?.settings?.screenShareAppAudio === 'boolean') {
+						if (profile.settings.screenShareAppAudio === false && VoiceSettings.getShareAppAudio()) {
+							VoiceSettingsCommands.update({shareAppAudio: false, muteStreamAudio: true});
+						}
+						delete profile.settings.screenShareAppAudio;
+						void patchStudioShareProfile((draft) => {
+							if (draft.settings) delete draft.settings.screenShareAppAudio;
+						});
 					}
 					if (!cancelled) setStudioProfile(profile);
 				})
@@ -1667,12 +1685,15 @@ const ScreenSharePickerModalLoadedContent = observer(
 							aria-pressed={VoiceSettings.getShareAppAudio()}
 							onClick={() => {
 								// Single source: standard VoiceSettings.shareAppAudio.
-								// Studio screenShareAppAudio is a legacy mirror only.
+								// The legacy studio mirror is never written again;
+								// drop it if an old profile still carries one.
 								const next = !VoiceSettings.getShareAppAudio();
 								VoiceSettingsCommands.update({shareAppAudio: next, muteStreamAudio: !next});
-								void patchStudioAndRefresh((profile) => {
-									if (profile.settings) profile.settings.screenShareAppAudio = next;
-								});
+								if (typeof studioProfile?.settings?.screenShareAppAudio === 'boolean') {
+									void patchStudioAndRefresh((profile) => {
+										if (profile.settings) delete profile.settings.screenShareAppAudio;
+									});
+								}
 							}}
 							data-flx="voice.screen-share-picker-modal.studio.app-audio"
 						>
