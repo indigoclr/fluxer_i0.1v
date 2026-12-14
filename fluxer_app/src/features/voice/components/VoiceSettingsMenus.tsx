@@ -3,7 +3,6 @@
 import {UserSettingsModal} from '@app/features/app/components/dialogs/LoadableSettingsModals';
 import Channels from '@app/features/channel/state/Channels';
 import * as VoiceStateCommands from '@app/features/devtools/commands/VoiceStateCommands';
-import {CAMERA_DESCRIPTOR} from '@app/features/i18n/utils/CommonMessageDescriptors';
 import Keybind from '@app/features/input/state/InputKeybind';
 import {Logger} from '@app/features/platform/utils/AppLogger';
 import {CheckboxItem, SubMenu as MenuItemSubmenu} from '@app/features/ui/action_menu/ContextMenu';
@@ -22,7 +21,6 @@ import * as CallCommands from '@app/features/voice/commands/CallCommands';
 import * as VoiceCallLayoutCommands from '@app/features/voice/commands/VoiceCallLayoutCommands';
 import * as VoiceDebugEventSinkCommands from '@app/features/voice/commands/VoiceDebugEventSinkCommands';
 import * as VoiceSettingsCommands from '@app/features/voice/commands/VoiceSettingsCommands';
-import {CameraPreviewModalInRoom} from '@app/features/voice/components/modals/CameraPreviewModal';
 import {HideOwnCameraConfirmModal} from '@app/features/voice/components/modals/HideOwnCameraConfirmModal';
 import styles from '@app/features/voice/components/VoiceSettingsMenus.module.css';
 import MediaEngine, {useMediaEngineVersion} from '@app/features/voice/engine/MediaEngineFacade';
@@ -38,7 +36,6 @@ import VoicePrompts from '@app/features/voice/state/VoicePrompts';
 import VoiceSettings from '@app/features/voice/state/VoiceSettings';
 import {hasDeviceLabels, resolveEffectiveDeviceId} from '@app/features/voice/utils/VoiceDeviceManager';
 import {
-	formatFallbackCameraLabel,
 	formatVoiceAudioDeviceLabel,
 	getVoiceDeafenedByModeratorsStatusLabel,
 	getVoiceVideoSettingsLabel,
@@ -52,9 +49,7 @@ import {
 import {
 	DEFAULT_3_DESCRIPTOR,
 	MICROPHONE_DESCRIPTOR as MICROPHONE_2_DESCRIPTOR,
-	MIRROR_CAMERA_DESCRIPTOR,
 	SPEAKER_2_DESCRIPTOR,
-	VIDEO_SETTINGS_DESCRIPTOR,
 	VOICE_SETTINGS_DESCRIPTOR,
 } from '@app/features/voice/utils/VoiceSharedMessageDescriptors';
 import {VOICE_VOLUME_MAX_PERCENT} from '@app/features/voice/utils/VoiceVolumeUtils';
@@ -64,9 +59,7 @@ import {msg} from '@lingui/core/macro';
 import {Trans, useLingui} from '@lingui/react/macro';
 import {
 	ArrowsLeftRightIcon,
-	CameraIcon,
 	ChartBarIcon,
-	EyeIcon,
 	GearIcon,
 	GridFourIcon,
 	HandTapIcon,
@@ -453,131 +446,6 @@ export const VoiceOutputSettingsMenu: React.FC<VoiceOutputSettingsMenuProps> = o
 			onClose={onClose}
 			data-flx="voice.voice-settings-menus.voice-output-settings-menu.voice-device-settings-menu"
 		/>
-	);
-});
-
-interface VoiceCameraDeviceSubmenuProps {
-	videoDevices: Array<MediaDeviceInfo>;
-}
-
-const VoiceCameraDeviceSubmenu: React.FC<VoiceCameraDeviceSubmenuProps> = observer(({videoDevices}) => {
-	const {i18n} = useLingui();
-	const effectiveVideoDeviceId = resolveEffectiveDeviceId(VoiceSettings.videoDeviceId, videoDevices);
-	const effectiveVideoDevice = videoDevices.find((device) => device.deviceId === effectiveVideoDeviceId) ?? null;
-	return (
-		<MenuItemSubmenu
-			label={i18n._(CAMERA_DESCRIPTOR)}
-			hint={effectiveVideoDevice?.label || i18n._(DEFAULT_3_DESCRIPTOR)}
-			render={() =>
-				hasDeviceLabels(videoDevices) ? (
-					videoDevices.map((device) => (
-						<MenuItemRadio
-							key={device.deviceId}
-							icon={
-								<CameraIcon
-									weight="fill"
-									className={styles.icon}
-									data-flx="voice.voice-settings-menus.voice-camera-device-submenu.icon"
-								/>
-							}
-							selected={effectiveVideoDeviceId === device.deviceId}
-							onSelect={() => VoiceSettingsCommands.update({videoDeviceId: device.deviceId})}
-							data-flx="voice.voice-settings-menus.voice-camera-settings-menu.menu-item-radio.update"
-						>
-							{device.deviceId === 'default'
-								? i18n._(DEFAULT_3_DESCRIPTOR)
-								: device.label || formatFallbackCameraLabel(i18n)}
-						</MenuItemRadio>
-					))
-				) : (
-					<MenuItemRadio
-						key="default"
-						icon={
-							<CameraIcon
-								weight="fill"
-								className={styles.icon}
-								data-flx="voice.voice-settings-menus.voice-camera-device-submenu.icon--2"
-							/>
-						}
-						selected={VoiceSettings.videoDeviceId === 'default'}
-						onSelect={() => VoiceSettingsCommands.update({videoDeviceId: 'default'})}
-						data-flx="voice.voice-settings-menus.voice-camera-settings-menu.menu-item-radio"
-					>
-						{i18n._(DEFAULT_3_DESCRIPTOR)}
-					</MenuItemRadio>
-				)
-			}
-			data-flx="voice.voice-settings-menus.voice-camera-settings-menu.menu-item-submenu"
-		/>
-	);
-});
-
-interface VoiceCameraSettingsMenuProps {
-	videoDevices: Array<MediaDeviceInfo>;
-	onClose: () => void;
-}
-
-export const VoiceCameraSettingsMenu: React.FC<VoiceCameraSettingsMenuProps> = observer(({videoDevices, onClose}) => {
-	const {i18n} = useLingui();
-	return (
-		<>
-			<MenuGroup data-flx="voice.voice-settings-menus.voice-camera-settings-menu.menu-group">
-				<VoiceCameraDeviceSubmenu
-					videoDevices={videoDevices}
-					data-flx="voice.voice-settings-menus.voice-camera-settings-menu.voice-camera-device-submenu"
-				/>
-				<CheckboxItem
-					checked={VoiceSettings.mirrorCamera}
-					onCheckedChange={(checked) => VoiceSettingsCommands.update({mirrorCamera: checked})}
-					data-flx="voice.voice-settings-menus.voice-camera-settings-menu.checkbox-item.mirror-camera"
-				>
-					{i18n._(MIRROR_CAMERA_DESCRIPTOR)}
-				</CheckboxItem>
-			</MenuGroup>
-			<MenuGroup data-flx="voice.voice-settings-menus.voice-camera-settings-menu.menu-group--2">
-				<MenuItem
-					onClick={() => {
-						ModalCommands.pushAfterBottomSheetClose(
-							onClose,
-							modal(() => (
-								<CameraPreviewModalInRoom data-flx="voice.voice-settings-menus.voice-camera-settings-menu.camera-preview-modal-in-room" />
-							)),
-						);
-					}}
-					data-flx="voice.voice-settings-menus.voice-camera-settings-menu.menu-item.close"
-				>
-					<span
-						className={styles.leadingActionLabel}
-						data-flx="voice.voice-settings-menus.voice-camera-settings-menu.leading-action-label"
-					>
-						<EyeIcon
-							weight="fill"
-							className={styles.icon}
-							data-flx="voice.voice-settings-menus.voice-camera-settings-menu.icon"
-						/>
-						<Trans>Preview camera</Trans>
-					</span>
-				</MenuItem>
-			</MenuGroup>
-			<MenuGroup data-flx="voice.voice-settings-menus.voice-camera-settings-menu.menu-group--3">
-				<MenuItem
-					onClick={() => openVoiceVideoSettings(onClose, 'video')}
-					data-flx="voice.voice-settings-menus.voice-camera-settings-menu.menu-item.close--2"
-				>
-					<span
-						className={styles.leadingActionLabel}
-						data-flx="voice.voice-settings-menus.voice-camera-settings-menu.leading-action-label--2"
-					>
-						<GearIcon
-							weight="fill"
-							className={styles.icon}
-							data-flx="voice.voice-settings-menus.voice-camera-settings-menu.icon--2"
-						/>
-						{i18n._(VIDEO_SETTINGS_DESCRIPTOR)}
-					</span>
-				</MenuItem>
-			</MenuGroup>
-		</>
 	);
 });
 
