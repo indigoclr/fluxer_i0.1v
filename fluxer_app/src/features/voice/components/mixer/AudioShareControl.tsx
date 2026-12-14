@@ -94,8 +94,8 @@ export function AudioShareOutputSelect({
 	return (
 		<select
 			className={className}
-			aria-label="音声共有で共有するアウトプット"
-			title="音声共有で共有するアウトプット（出力デバイス／アプリ出力／IFループバック入力）。画面共有（画面なし）で直接共有します"
+			aria-label="共有する音声（アプリ出力／アウトプット）"
+			title="共有する音声（アプリ出力／出力デバイス／IFループバック入力）。直接共有経路で送り、画面・システム音声とは二重にしません"
 			value={designatedValue}
 			disabled={disabled || candidates == null}
 			onChange={(event) => {
