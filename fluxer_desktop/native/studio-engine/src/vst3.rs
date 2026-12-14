@@ -54,6 +54,18 @@ impl LoadedPlugin {
             Err("VST3 editor unsupported on this platform".into())
         }
     }
+    /// Editor window open or being created: keep this slot loaded
+    /// across idle rebuilds instead of dropping its editor.
+    pub fn has_editor(&self) -> bool {
+        #[cfg(windows)]
+        {
+            self.inner.has_editor()
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
     pub fn close_editor(&mut self) {
         #[cfg(windows)]
         self.inner.close_editor();
@@ -163,6 +175,44 @@ pub fn choose_class<'a>(
     }
 }
 
+/// A controller class id of all zeroes means "no separate
+/// controller" (SDK: check `controllerCID.isValid()`); creating an
+/// instance from it fails with a misleading error.
+pub fn controller_cid_valid(cid: &[u8; 16]) -> bool {
+    cid.iter().any(|byte| *byte != 0)
+}
+
+/// Editor client size from IPlugView::getSize, clamped to a usable
+/// window. Some plug-ins report left/top offsets or absurd sizes
+/// before attached; never trust them raw.
+pub fn editor_view_size(left: i32, top: i32, right: i32, bottom: i32) -> (i32, i32) {
+    (
+        (right - left).clamp(200, 2400),
+        (bottom - top).clamp(150, 1600),
+    )
+}
+
+/// Clamp a remembered editor position into the virtual screen so a
+/// stale coordinate (monitor unplugged) cannot open the editor
+/// off-screen where it looks like it never opened. Keeps at least
+/// 100px of the window reachable.
+pub fn clamp_editor_position(
+    x: i32,
+    y: i32,
+    width: i32,
+    virtual_left: i32,
+    virtual_top: i32,
+    virtual_width: i32,
+    virtual_height: i32,
+) -> (i32, i32) {
+    let max_x = virtual_left + virtual_width - 100;
+    let max_y = virtual_top + virtual_height - 60;
+    (
+        x.clamp(virtual_left - width + 100, max_x.max(virtual_left)),
+        y.clamp(virtual_top, max_y.max(virtual_top)),
+    )
+}
+
 /// COM/OLE STA guard for threads that load plug-ins or own editor
 /// windows. Dropping it uninitializes on the same thread.
 pub struct ComGuard {
@@ -226,6 +276,27 @@ mod tests {
         let controller = tuid_to_hex(&classes[2].cid);
         assert!(choose_class(&classes, Some(&controller)).is_err());
         assert_eq!(choose_class(&classes, None).unwrap().name, "Synth EQ");
+    }
+
+    #[test]
+    fn synthetic_editor_controller_and_size_rules() {
+        // Zero controller CID = no separate controller, never create.
+        assert!(!controller_cid_valid(&[0; 16]));
+        assert!(controller_cid_valid(&guid_bytes(1, 2, 3, [4; 8])));
+        // getSize offsets and absurd sizes clamp to a usable window.
+        assert_eq!(editor_view_size(0, 0, 800, 600), (800, 600));
+        assert_eq!(editor_view_size(100, 50, 900, 650), (800, 600));
+        assert_eq!(editor_view_size(0, 0, 0, 0), (200, 150));
+        assert_eq!(editor_view_size(0, 0, 99999, 99999), (2400, 1600));
+        // Stale off-screen position clamps back into the virtual screen.
+        assert_eq!(
+            clamp_editor_position(5000, -3000, 800, 0, 0, 1920, 1080),
+            (1820, 0)
+        );
+        assert_eq!(
+            clamp_editor_position(100, 100, 800, -1920, 0, 3840, 1080),
+            (100, 100)
+        );
     }
 
     #[test]
