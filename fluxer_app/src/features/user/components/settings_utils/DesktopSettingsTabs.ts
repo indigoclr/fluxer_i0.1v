@@ -17,7 +17,7 @@ import LinkedAccountsTab from '@app/features/user/components/modals/tabs/LinkedA
 import MyProfileTab from '@app/features/user/components/modals/tabs/MyProfileTab';
 import NotificationsTab from '@app/features/user/components/modals/tabs/NotificationsTab';
 import PrivacySafetyTab from '@app/features/user/components/modals/tabs/PrivacySafetyTab';
-import VoiceVideoTab from '@app/features/user/components/modals/tabs/VoiceVideoTab';
+import StudioSettingsTab from '@app/features/user/components/modals/tabs/StudioSettingsTab';
 import type {UserSettingsTabType} from '@app/features/user/components/settings_utils/SettingsSectionRegistry';
 import type React from 'react';
 
@@ -34,9 +34,10 @@ const DESKTOP_TAB_COMPONENTS: Partial<Record<UserSettingsTabType, React.Componen
 	accessibility: AccessibilityTab,
 	chat_settings: ChatSettingsTab,
 	favorites: FavoritesSettingsTab,
-	voice_video: VoiceVideoTab,
-	// Unified: studio lives inside 音声・ビデオ; legacy 'studio' deep links land there.
-	studio: VoiceVideoTab,
+	// Single studio home: standard audio/video lives inside スタジオ;
+	// legacy 'voice_video' entry points land there too.
+	voice_video: StudioSettingsTab,
+	studio: StudioSettingsTab,
 	keybinds: KeybindsTab,
 	notifications: NotificationsTab,
 	language: LanguageTab,
