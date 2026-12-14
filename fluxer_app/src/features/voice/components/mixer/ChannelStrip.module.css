@@ -1272,3 +1272,20 @@ button.panReadout:hover, button.preampReadout:hover { text-decoration: underline
 .knobUnit { color: var(--strip-muted, rgba(255,255,255,0.55)); font-size: 0.625rem; }
 .knobDisabled { opacity: 0.4; }
 .knobDisabled .knob { cursor: not-allowed; }
+
+/* Master inserts: exactly five always-visible wells A-E. The label
+   sits inside the fixed insert section so strip alignment is kept. */
+.masterInsertSection { position: relative; }
+.masterInsertLabel {
+	position: absolute;
+	inset-inline: 0.25rem;
+	top: 0.125rem;
+	z-index: 1;
+	color: var(--strip-muted);
+	font-size: 0.5625rem;
+	font-weight: 800;
+	letter-spacing: 0.04em;
+	line-height: 0.75rem;
+	pointer-events: none;
+}
+.masterInsertSection .insertSlotList { padding-top: 0.875rem; box-sizing: border-box; }
