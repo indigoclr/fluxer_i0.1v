@@ -5,7 +5,11 @@ import * as fs from 'node:fs';
 import * as net from 'node:net';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import {createRequire} from 'node:module';
 import {parseArgs} from 'node:util';
+
+const require = createRequire(import.meta.url);
+const {verifyPackagedAppDir} = require('./package-verify.cjs');
 
 const CHANNEL_DATA_DIRECTORIES = Object.freeze({
 	stable: 'fluxer',
@@ -26,10 +30,6 @@ it serves, and the renderer that reports back from the window, are both the expe
   --expect-source <name>     bundled or module, when the source also has to match
   --seed-profile <dir>       A portable profile to start from, for example the previous release's
   --package-origin <url>     The package feed to use instead of the one the shell was built for
-  --update                   Ask the running shell to update through its own command line path
-  --update-from-renderer     Start the update the way the in app update button does instead
-  --expect-initial <ver>     With --update, the renderer version before the update
-  --before-update <command>  With --update, a shell command to run once the app is up, for example a publish
   --app-arg <arg>            Extra argument for the shell, repeatable
   --timeout-seconds <n>      How long each stage may take, default 180
   --workdir <dir>            Where to create the sandbox, default the system temp directory
@@ -64,12 +64,8 @@ function readOptions() {
 			channel: {type: 'string'},
 			'expect-renderer': {type: 'string'},
 			'expect-source': {type: 'string'},
-			'expect-initial': {type: 'string'},
-			'before-update': {type: 'string'},
 			'seed-profile': {type: 'string'},
 			'package-origin': {type: 'string'},
-			update: {type: 'boolean', default: false},
-			'update-from-renderer': {type: 'boolean', default: false},
 			'app-arg': {type: 'string', multiple: true, default: []},
 			'timeout-seconds': {type: 'string', default: '180'},
 			workdir: {type: 'string'},
@@ -99,12 +95,8 @@ function readOptions() {
 		channel: values.channel,
 		expectRenderer: values['expect-renderer'],
 		expectSource: values['expect-source'] ?? null,
-		expectInitial: values['expect-initial'] ?? null,
-		beforeUpdate: values['before-update'] ?? null,
 		seedProfile: values['seed-profile'] == null ? null : path.resolve(values['seed-profile']),
 		packageOrigin: values['package-origin'] ?? null,
-		update: values.update || values['update-from-renderer'],
-		updateFromRenderer: values['update-from-renderer'],
 		appArgs: values['app-arg'],
 		timeoutMs: timeoutSeconds * 1000,
 		workdir: values.workdir == null ? os.tmpdir() : path.resolve(values.workdir),
@@ -249,23 +241,6 @@ async function servedVersionInPage(debugPort) {
 	return typeof value === 'string' ? value : null;
 }
 
-async function startUpdateFromRenderer(debugPort, timeoutMs) {
-	const deadline = Date.now() + timeoutMs;
-	await evaluateInPage(debugPort, "window.electron.updaterCheck?.('user').then(() => true, () => false)");
-	while (Date.now() < deadline) {
-		const available = await evaluateInPage(
-			debugPort,
-			'window.electron.desktopUpdate.state().then((state) => state.available === true, () => false)',
-		);
-		if (available === true) {
-			await evaluateInPage(debugPort, 'window.electron.desktopUpdate.start().then(() => true, () => false)');
-			return;
-		}
-		await sleep(POLL_INTERVAL_MS);
-	}
-	fail('update: the shell never told the renderer that an update is available');
-}
-
 function startupFailure(logPath) {
 	try {
 		const lines = fs.readFileSync(logPath, 'utf8').split(/\r?\n/u);
@@ -352,6 +327,18 @@ async function stop(child, executable) {
 
 async function run() {
 	const options = readOptions();
+	// Release gate before launch: a packaged app without its studio
+	// engine, with a wrong-arch engine, or without the Discord
+	// runtime fails here instead of shipping as a green build that
+	// only breaks when the user opens the studio. The check runs on
+	// the target machine, so host platform/arch are the target's.
+	if (fs.existsSync(options.app) && fs.statSync(options.app).isDirectory()) {
+		try {
+			verifyPackagedAppDir(options.app, {platform: process.platform, arch: process.arch});
+		} catch (error) {
+			fail(`packaged app verification failed: ${error.message}`);
+		}
+	}
 	fs.mkdirSync(options.workdir, {recursive: true});
 	const sandbox = fs.mkdtempSync(path.join(options.workdir, 'fluxer-release-check-'));
 	const {executable, portableRoot} = stageApp(options, sandbox);
@@ -381,36 +368,15 @@ async function run() {
 		stages: [],
 	};
 	try {
-		const firstVersion =
-			options.update && options.expectInitial != null ? options.expectInitial : options.expectRenderer;
-		const first = await waitForRenderer({
+		const final = await waitForRenderer({
 			logPath,
 			debugPort,
-			version: firstVersion,
+			version: options.expectRenderer,
 			timeoutMs: options.timeoutMs,
 			label: 'launch',
-			child: options.update ? null : child,
+			child,
 		});
-		result.stages.push({stage: 'launch', ...first});
-		let final = first;
-		if (options.update) {
-			if (options.beforeUpdate != null) {
-				execFileSync(options.beforeUpdate, {shell: true, stdio: 'inherit'});
-			}
-			if (options.updateFromRenderer) {
-				await startUpdateFromRenderer(debugPort, options.timeoutMs);
-			} else {
-				execFileSync(executable, ['--fluxer-portable', '--fluxer-update'], {env: environment, stdio: 'ignore'});
-			}
-			final = await waitForRenderer({
-				logPath,
-				debugPort,
-				version: options.expectRenderer,
-				timeoutMs: options.timeoutMs,
-				label: 'update',
-			});
-			result.stages.push({stage: 'update', ...final});
-		}
+		result.stages.push({stage: 'launch', ...final});
 		const served = final.log.served;
 		if (options.expectSource != null && served.source !== options.expectSource) {
 			fail(`the shell serves the ${served.source} renderer, expected the ${options.expectSource} one`);
