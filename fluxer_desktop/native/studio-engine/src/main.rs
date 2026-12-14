@@ -60,6 +60,7 @@ fn capture_key(profile: &serde_json::Value, activity: &Activity) -> String {
         "own": profile.get("ownProcessId"),
         "voice": activity.voice_capture(),
         "dawCap": activity.daw_capture(),
+        "inactive": profile.get("strips").and_then(|v| v.as_array()).map(|a| a.iter().map(|st| st.get("inactive").cloned().unwrap_or(serde_json::Value::Bool(false))).collect::<Vec<_>>()),
     })
     .to_string()
 }
@@ -69,6 +70,7 @@ fn chain_key(profile: &serde_json::Value, activity: &Activity) -> String {
         "slots": profile.get("voiceFx").and_then(|v| v.get("vst3Slots")),
         "blacklist": profile.get("vst3Blacklist"),
         "voice": activity.voice_capture(),
+        "voiceInactive": profile.get("strips").and_then(|v| v.as_array()).and_then(|a| a.iter().find(|st| st.get("sourceId").and_then(|x| x.as_str()) == Some("voice-mic"))).and_then(|st| st.get("inactive")).cloned(),
     })
     .to_string()
 }
@@ -336,7 +338,7 @@ fn audio_loop(
             captures.stop_all();
             mic_ring.clear();
             silence.configure(config.settings.silence_threshold_db, config.settings.silence_warn_after_ms);
-            if activity.voice_capture() {
+            if (activity.voice_capture() && !config.voice_strip.inactive) {
                 captures.mic = Some(spawn_capture(
                     CaptureKind::Endpoint {
                         device_id: config.mic_device_id.clone(),
@@ -347,7 +349,7 @@ fn audio_loop(
                     "voice-mic",
                 ));
             }
-            if activity.daw_capture() {
+            if (activity.daw_capture() && !config.live_strip.inactive) {
                 for kind in daw_capture_kinds(&config, &events) {
                     let ring = Arc::new(Ring::new(48_000));
                     let handle = spawn_capture(kind, ring.clone(), events.clone(), "daw-share");
@@ -372,7 +374,7 @@ fn audio_loop(
                         .collect();
                     chain = rebuild_chain(
                         &config,
-                        activity.voice_capture() || !pending_editors.is_empty(),
+                        (activity.voice_capture() && !config.voice_strip.inactive) || !pending_editors.is_empty(),
                         &events,
                         std::mem::take(&mut chain),
                         &mut preloaded,
@@ -401,7 +403,7 @@ fn audio_loop(
             chain_version = chain_version_now;
             // Which VST3 slots need a (re)load? Reusable live
             // instances and built-ins rebuild instantly.
-            let needed: Vec<config::SlotConfig> = if activity.voice_capture() {
+            let needed: Vec<config::SlotConfig> = if (activity.voice_capture() && !config.voice_strip.inactive) {
                 config
                     .slots
                     .iter()
@@ -427,7 +429,7 @@ fn audio_loop(
                 let mut preloaded = HashMap::new();
                 chain = rebuild_chain(
                     &config,
-                    activity.voice_capture(),
+                    (activity.voice_capture() && !config.voice_strip.inactive),
                     &events,
                     std::mem::take(&mut chain),
                     &mut preloaded,
@@ -620,7 +622,7 @@ fn audio_loop(
             }
         }
 
-        if activity.voice_capture() {
+        if (activity.voice_capture() && !config.voice_strip.inactive) {
             let mut block = vec![0.0f32; BLOCK_FRAMES * 2];
             mic_ring.pull(&mut block);
             let src_left = peak_db_channel(&block, 0);
@@ -653,7 +655,7 @@ fn audio_loop(
             inputs.insert("voice-mic".to_string(), block);
         }
 
-        if activity.daw_capture() {
+        if (activity.daw_capture() && !config.live_strip.inactive) {
             let mut raw_block = vec![0.0f32; BLOCK_FRAMES * 2];
             let mut part = vec![0.0f32; BLOCK_FRAMES * 2];
             for (index, (_, ring)) in captures.daw.iter().enumerate() {
@@ -705,7 +707,7 @@ fn audio_loop(
             }))
             .collect();
 
-        if activity.voice_capture() {
+        if (activity.voice_capture() && !config.voice_strip.inactive) {
             let mut mixed = graph_out
                 .destinations
                 .get("fluxer-voice")
@@ -726,7 +728,7 @@ fn audio_loop(
             encode_pcm_frame(0, 1, voice_seq.fetch_add(1, Ordering::SeqCst) as u32, &mono, &mut frame_bytes);
         }
 
-        if activity.daw_capture() {
+        if (activity.daw_capture() && !config.live_strip.inactive) {
             // One shared live PCM bus: Fluxer Live and Discord share
             // it (Discord adds its own trim in Electron). Prefer the
             // fluxer-live destination sum; fall back to discord-bot
