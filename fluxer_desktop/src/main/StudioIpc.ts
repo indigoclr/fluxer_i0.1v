@@ -896,8 +896,8 @@ export function registerStudioIpcHandlers(): void {
 	ipcMain.handle(STUDIO_IPC_CHANNELS.discordMessages, async (_event, channelId: unknown, limit: unknown) =>
 		listDiscordMessages(channelId, limit),
 	);
-	ipcMain.handle(STUDIO_IPC_CHANNELS.discordOverview, async (_event, guildId: unknown) =>
-		getDiscordGuildOverview(guildId),
+	ipcMain.handle(STUDIO_IPC_CHANNELS.discordOverview, async (_event, guildId: unknown, full?: unknown) =>
+		getDiscordGuildOverview(guildId, full === true),
 	);
 	// Destructive actions are confirmed in the UI with the target named;
 	// the adapter re-checks permission + hierarchy before calling Discord.
