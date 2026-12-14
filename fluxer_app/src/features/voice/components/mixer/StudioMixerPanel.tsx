@@ -315,7 +315,7 @@ export function StudioMixerButton({
 			onClick={toggleStudioMixer}
 			aria-label="ミキサー"
 			aria-pressed={open}
-			title="ミキサー (Ctrl+Shift+M)"
+			title="ミキサー"
 			data-flx="voice.mixer.studio-mixer-button"
 		>
 			<SlidersHorizontalIcon weight="bold" className={iconClassName} data-flx="voice.mixer.studio-mixer-button.icon" />
@@ -824,7 +824,7 @@ function StudioMixerPanel() {
 
 // ---------------------------------------------------------------------------
 // Host: mount once in an always-present layout spot. Owns the keyboard
-// shortcut (Ctrl/Cmd+Shift+M, Esc closes) and portals the panel to body so
+// Esc-to-close (toggle shortcut is registered in Settings > Keybinds) and portals the panel to body so
 // it works identically inside and outside a call.
 // ---------------------------------------------------------------------------
 
@@ -836,15 +836,7 @@ export function StudioMixerHost() {
 		if (!available) return;
 		const onKeyDown = (event: KeyboardEvent) => {
 			try {
-				if ((event.ctrlKey || event.metaKey) && event.shiftKey && event.key.toLowerCase() === 'm') {
-					const target = event.target as HTMLElement | null;
-					const typing =
-						target != null &&
-						(target.tagName === 'TEXTAREA' || target.isContentEditable === true);
-					if (typing) return;
-					event.preventDefault();
-					toggleStudioMixer();
-				} else if (event.key === 'Escape' && readMixerOpen()) {
+				if (event.key === 'Escape' && readMixerOpen()) {
 					setStudioMixerOpen(false);
 				}
 			} catch {
