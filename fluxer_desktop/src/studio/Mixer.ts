@@ -286,14 +286,12 @@ export interface RouteGainContext {
 		readonly sourceId: string;
 		readonly gainDb: number;
 		readonly preampPercent?: number;
-		readonly outputPreampPercent?: number;
 		readonly groupId?: string | null;
 	}>;
 	readonly buses: ReadonlyArray<{
 		readonly id: string;
 		readonly gainDb: number;
 		readonly preampPercent?: number;
-		readonly outputPreampPercent?: number;
 	}>;
 	readonly dawShare?: {
 		readonly inputKind: string;
@@ -303,7 +301,6 @@ export interface RouteGainContext {
 	readonly settings?: {
 		readonly masterGainDb?: number;
 		readonly masterMuted?: boolean;
-		readonly masterOutputPreampPercent?: number;
 		readonly mixerVcaGainDb?: Readonly<Record<string, number>>;
 	};
 }
@@ -325,10 +322,9 @@ export function effectiveStripGainDb(
 	return Math.min(24, Math.max(-60, strip.gainDb + finite));
 }
 
-/** Gain picked up traversing a node to a route tap: input preamp,
- * fader for post-fader routes, and the output preamp only for the
- * main-output assignment (send taps sit before it). Mirrors
- * config.rs node_tap_gain_db. */
+/** Gain picked up traversing a node to a route tap: input preamp
+ * and, for post-fader routes, the fader. No output preamp exists.
+ * Mirrors config.rs node_tap_gain_db. */
 function nodeTapGainDb(context: RouteGainContext, route: RouteLikeFull): number {
 	const strip =
 		context.strips.find((candidate) => candidate.sourceId === route.fromId) ??
@@ -344,14 +340,7 @@ function nodeTapGainDb(context: RouteGainContext, route: RouteLikeFull): number 
 		'groupId' in strip
 			? effectiveStripGainDb(strip, context.settings)
 			: strip.gainDb;
-	const outputPreampPercent = strip.outputPreampPercent ?? 100;
-	const outputPreampDb =
-		route.mainOutput === true && route.preFader !== true
-			? outputPreampPercent > 0
-				? 20 * Math.log10(outputPreampPercent / 100)
-				: -60
-			: 0;
-	return preampDb + (route.preFader === true ? 0 : faderDb) + outputPreampDb;
+	return preampDb + (route.preFader === true ? 0 : faderDb);
 }
 
 /**
@@ -388,7 +377,7 @@ export function renderLoopbackSelfCapture(profile: {
  * ALL mixer gain stages (mirrors the native engine): total loop
  * gain (route gains + each node's preamp and, for post-fader
  * sends, fader) is capped at FEEDBACK_LOOP_GAIN_CAP_DB, so +12 dB
- * faders and 200% preamps cannot defeat the route cap. The
+ * faders and 398% (+12 dB) preamps cannot defeat the route cap. The
  * correction lands on one deterministic route per cycle.
  */
 export function effectiveRouteGainsDb(
@@ -497,10 +486,7 @@ export function effectiveRouteGainsDb(
 		const masterDb =
 			settings?.masterMuted === true
 				? -120
-				: (settings?.masterGainDb ?? 0) +
-					((settings?.masterOutputPreampPercent ?? 100) > 0
-						? 20 * Math.log10((settings?.masterOutputPreampPercent ?? 100) / 100)
-						: -60);
+				: (settings?.masterGainDb ?? 0);
 		const destinations = ['fluxer-live', 'fluxer-voice', 'discord-bot', 'local-monitor'];
 		const worstDownstream = (start: string): number => {
 			if (destinations.includes(start)) return masterDb;
