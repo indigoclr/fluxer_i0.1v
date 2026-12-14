@@ -19,7 +19,7 @@ interface ShortcutModifiers {
 type ShortcutTrigger =
 	| {kind: 'key'; layoutKey: string | null; code: string | null}
 	| {kind: 'mouse'; button: number}
-	| {kind: 'modifier-only'; modifiers: Array<ModifierKind>; bothSides: boolean};
+	| {kind: 'modifier-only'; modifiers: Array<ModifierKind>; bothSides: boolean; side: 'left' | 'right' | null};
 
 export interface ShortcutBinding {
 	sourceId: string;
@@ -38,6 +38,7 @@ export interface ShortcutComboInput {
 	mouseButton?: number;
 	modifierOnly?: boolean;
 	bothSides?: boolean;
+	modifierSide?: 'left' | 'right';
 }
 
 export interface HookKeyEvent {
@@ -91,7 +92,8 @@ export function bindingFromCombo(sourceId: string, action: string, combo: Shortc
 		const kinds = MODIFIER_ORDER.filter((kind) => modifiers[kind] || kind === codeKind);
 		if (kinds.length === 0) return null;
 		const bothSides = combo.bothSides === true && kinds.length === 1;
-		return {sourceId, action, trigger: {kind: 'modifier-only', modifiers: kinds, bothSides}, modifiers};
+		const side = !bothSides && kinds.length === 1 ? (combo.modifierSide ?? null) : null;
+		return {sourceId, action, trigger: {kind: 'modifier-only', modifiers: kinds, bothSides, side}, modifiers};
 	}
 	const layoutName = shouldPreferLayoutKey(combo) ? hookKeyNameForLayoutKey(combo.key) : null;
 	const layoutKey = layoutName !== null && SINGLE_CHARACTER_KEY.test(layoutName) ? layoutName : null;
@@ -122,8 +124,12 @@ function keyTriggerMatches(trigger: {layoutKey: string | null; code: string | nu
 }
 
 function heldModifierCode(event: HookKeyEvent): string | null {
-	const identity = event.key ?? event.code;
-	return modifierKindForCode(identity) !== null ? identity : null;
+	// The physical code carries the side (ControlRight); prefer it
+	// over the layout key name when both are present.
+	for (const identity of [event.code, event.key]) {
+		if (identity !== null && modifierKindForCode(identity) !== null) return identity;
+	}
+	return null;
 }
 
 function modifierFlag(kind: ModifierKind, event: HookKeyEvent | HookMouseEvent): boolean {
@@ -301,12 +307,21 @@ export class GlobalShortcutMatcher {
 		return satisfied;
 	}
 
-	private isModifierOnlySatisfied(trigger: {modifiers: Array<ModifierKind>; bothSides: boolean}): boolean {
+	private isModifierOnlySatisfied(trigger: {
+		modifiers: Array<ModifierKind>;
+		bothSides: boolean;
+		side: 'left' | 'right' | null;
+	}): boolean {
 		return trigger.modifiers.every((kind) => {
 			const [left, right] = MODIFIER_KEY_CODES[kind];
 			const leftHeld = this.heldModifierCodes.has(left);
 			const rightHeld = this.heldModifierCodes.has(right);
-			return trigger.bothSides ? leftHeld && rightHeld : leftHeld || rightHeld;
+			if (trigger.bothSides) return leftHeld && rightHeld;
+			// Side-specific (PTT right Ctrl): only that physical
+			// side satisfies; the other side never triggers.
+			if (trigger.side === 'right') return rightHeld;
+			if (trigger.side === 'left') return leftHeld;
+			return leftHeld || rightHeld;
 		});
 	}
 }
