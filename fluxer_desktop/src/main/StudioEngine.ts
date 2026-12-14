@@ -102,6 +102,7 @@ export type StudioEngineEvent =
 	| {readonly type: 'plugin-crashed'; readonly slotId: string; readonly reason: string}
 	| {readonly type: 'load-failed'; readonly slotId: string; readonly reason: string}
 	| {readonly type: 'error'; readonly message: string}
+	| {readonly type: 'editor-closed'; readonly slotId: string; readonly x?: number; readonly y?: number}
 	| {readonly type: 'pong'};
 
 export interface StudioEngineStatus {
@@ -277,6 +278,10 @@ function parseEngineEvent(line: string): StudioEngineEvent | null {
 			return {type: 'load-failed', slotId: str(raw.slotId), reason: str(raw.reason)};
 		case 'error':
 			return {type: 'error', message: str(raw.message)};
+		case 'editor-closed':
+			return {type: 'editor-closed', slotId: str(raw.slotId),
+				...(typeof raw.x === 'number' ? {x: raw.x} : {}),
+				...(typeof raw.y === 'number' ? {y: raw.y} : {})};
 		case 'pong':
 			return {type: 'pong'};
 		default:
@@ -480,10 +485,26 @@ export class StudioEngine {
 			const grace = this.profile?.settings.powerGraceMs ?? 0;
 			this.scheduleShutdown(Math.max(grace, EDITOR_HOLD_MIN_MS));
 		}
-		this.send({type: 'open-editor', slotId});
+		const position = this.profile?.settings.pluginEditorPositions?.[slotId];
+		this.send({type: 'open-editor', slotId, alwaysOnTop: this.profile?.settings.pluginEditorAlwaysOnTop === true,
+			...(position != null ? {x: position.x, y: position.y} : {})});
 		return {ok: true, error: null};
 	}
 
+	/** Focus an already-open editor popup (opens it if needed). */
+	public focusEditor(slotId: string, profile?: StudioProfile): {ok: boolean; error: string | null} {
+		return this.openEditor(slotId, profile);
+	}
+	/** Close one editor popup; other popups stay open. */
+	public closeEditor(slotId: string): {ok: boolean; error: string | null} {
+		if (this.child == null) return {ok: true, error: null};
+		this.send({type: 'close-editor', slotId});
+		return {ok: true, error: null};
+	}
+	/** Apply always-on-top to all open popups immediately. */
+	public setEditorAlwaysOnTop(alwaysOnTop: boolean): void {
+		this.send({type: 'editor-always-on-top', alwaysOnTop});
+	}
 	public ping(): void {
 		this.send({type: 'ping'});
 	}
