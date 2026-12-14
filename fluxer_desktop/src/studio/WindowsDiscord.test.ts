@@ -10,11 +10,11 @@ import {
 } from './DiscordSetup';
 import {defaultStudioProfile} from './Types';
 import {migrateStudioProfile} from './ProfileStore';
-import {applyDawSharePreset, classifyWindowsEndpoint, isLikelyDawProcessName, rankEndpointsForDawShare} from './WindowsAudio';
+import {classifyWindowsEndpoint, isLikelyDawProcessName, rankShareInputEndpoints} from './WindowsAudio';
 
 describe('Windows endpoint classification', () => {
 	it('ranks ASIO loopback first and virtual cable last (unsupported)', () => {
-		const ranked = rankEndpointsForDawShare([
+		const ranked = rankShareInputEndpoints([
 			{id: 'a', name: 'Stereo Mix (Realtek Audio)', channels: 2},
 			{id: 'b', name: 'CABLE Output (VB-Audio Virtual Cable)', channels: 2},
 			{id: 'c', name: 'Loopback 1-2 (RME Fireface UCX)', channels: 2},
@@ -47,27 +47,6 @@ describe('Windows endpoint classification', () => {
 		const endpoint = classifyWindowsEndpoint({id: 'x', name: 'Loopback 1-2 (Focusrite USB Audio)', channels: 2});
 		expect(endpoint.kind).toBe('asio-loopback');
 		expect(endpoint.stereo).toBe(true);
-	});
-});
-
-describe('DAW出力共有 preset', () => {
-	it('routes DAW share to Live bus -> Out·Live (Master OUT to Fluxer+Discord), never Voice', () => {
-		const endpoint = classifyWindowsEndpoint({id: 'c', name: 'Loopback 1-2 (RME Fireface UCX)', channels: 2});
-		const profile = applyDawSharePreset(defaultStudioProfile(), endpoint);
-		expect(profile.dawShare.deviceId).toBe('c');
-		expect(profile.dawShare.inputKind).toBe('asio-loopback');
-		// Preset preserves the existing display name (default 'DAW Share');
-		// re-selection only updates the device label.
-		expect(profile.sources.find((s) => s.id === 'daw-share')?.name).toBe('DAW Share');
-		expect(profile.routes.some((r) => r.fromId === 'daw-share' && r.toId === 'fluxer-voice')).toBe(false);
-		// No Discord route exists: Master OUT feeds Discord.
-		expect(profile.routes.some((r) => r.toId === 'discord-bot')).toBe(false);
-		expect(profile.routes).toContainEqual(
-			expect.objectContaining({fromId: 'live-bus', toId: 'master-in', masterDestination: 'fluxer-live'}),
-		);
-		// Idempotent
-		const again = applyDawSharePreset(profile, endpoint);
-		expect(again.routes).toHaveLength(profile.routes.length);
 	});
 });
 
@@ -229,7 +208,7 @@ describe('activity power management', () => {
 		const plan = powerPlanFor(IDLE_ACTIVITY);
 		expect(plan.vst3Active).toBe(false);
 		expect(plan.voiceFxActive).toBe(false);
-		expect(plan.dawCaptureActive).toBe(false);
+		expect(plan.inputCaptureActive).toBe(false);
 		expect(plan).not.toHaveProperty('sceneCompositingActive');
 		expect(plan.discordAdapterActive).toBe(false);
 		expect(plan.meterFps).toBe(0);
@@ -238,15 +217,15 @@ describe('activity power management', () => {
 	it('wakes only what the activity needs', () => {
 		const call = powerPlanFor({...IDLE_ACTIVITY, inCall: true});
 		expect(call.vst3Active).toBe(true);
-		expect(call.dawCaptureActive).toBe(false);
+		expect(call.inputCaptureActive).toBe(false);
 		const share = powerPlanFor({...IDLE_ACTIVITY, inCall: true, liveSharing: true, discordSending: true});
-		expect(share.dawCaptureActive).toBe(true);
+		expect(share.inputCaptureActive).toBe(true);
 		expect(share.discordAdapterActive).toBe(true);
 	});
 
 	it('monitor mode (studio UI visible) captures for meters outside a call', () => {
 		const monitor = powerPlanFor({...IDLE_ACTIVITY, studioUiVisible: true, metersVisible: true});
-		expect(monitor.dawCaptureActive).toBe(true);
+		expect(monitor.inputCaptureActive).toBe(true);
 		expect(monitor.voiceFxActive).toBe(true);
 		expect(monitor.meterFps).toBeGreaterThan(0);
 		expect(monitor.discordAdapterActive).toBe(false);
@@ -259,7 +238,7 @@ describe('activity power management', () => {
 		expect(hidden.meterFps).toBe(0);
 		expect(hidden.vst3Active).toBe(true);
 		expect(hidden.voiceFxActive).toBe(true);
-		expect(hidden.dawCaptureActive).toBe(true);
+		expect(hidden.inputCaptureActive).toBe(true);
 		const agg = new ActivityAggregator();
 		agg.update({source: 'mixer', studioUiVisible: true, metersVisible: true});
 		expect(agg.state.metersVisible).toBe(true);
@@ -443,21 +422,24 @@ describe('48kHz resampling policy', () => {
 
 import {
 	discordHierarchyAllows,
-	discordPresetPermissions,
+	discordBasicInvitePermissions,
+	DISCORD_BASIC_INVITE_PERMISSIONS,
 	DISCORD_CAPABILITY_MATRIX,
 	evaluateDiscordCapabilities,
 } from './DiscordCapabilities';
 
 describe('Discord Bot capabilities', () => {
-	it('invite presets are least-privilege and never Administrator', () => {
-		expect(discordPresetPermissions('basic')).toBe(3214336n);
-		for (const preset of ['basic', 'moderation', 'management'] as const) {
-			expect(discordPresetPermissions(preset) & (1n << 3n)).toBe(0n);
-		}
-		expect(discordPresetPermissions('moderation')).toBeGreaterThan(discordPresetPermissions('basic'));
-		expect(discordInviteUrl('123456789012345678', 'moderation')).toContain(
-			`permissions=${discordPresetPermissions('moderation').toString()}`,
-		);
+	it('invite URL is fixed to basic least-privilege and never Administrator', () => {
+		expect(DISCORD_BASIC_INVITE_PERMISSIONS).toEqual([
+			'ViewChannel',
+			'SendMessages',
+			'ReadMessageHistory',
+			'Connect',
+			'Speak',
+		]);
+		expect(discordBasicInvitePermissions()).toBe(3214336n);
+		expect(discordBasicInvitePermissions() & (1n << 3n)).toBe(0n);
+		expect(discordInviteUrl('123456789012345678')).toContain('permissions=3214336');
 	});
 
 	it('pinning requires PinMessages (1<<51), not ManageMessages, since 2026-02-23', () => {
@@ -470,9 +452,8 @@ describe('Discord Bot capabilities', () => {
 		expect(pinOnly.find((cap) => cap.id === 'message-pin')?.available).toBe(false);
 		const withPin = evaluateDiscordCapabilities(['ViewChannel', 'PinMessages']);
 		expect(withPin.find((cap) => cap.id === 'message-pin')?.available).toBe(true);
-		expect(discordPresetPermissions('basic') & (1n << 51n)).toBe(0n);
-		expect(discordPresetPermissions('moderation') & (1n << 51n)).toBe(1n << 51n);
-		expect(discordPresetPermissions('management') & (1n << 51n)).toBe(1n << 51n);
+		// Fixed basic invite does not request PinMessages; grant it via role if needed.
+		expect(discordBasicInvitePermissions() & (1n << 51n)).toBe(0n);
 	});
 
 	it('matrix classifies friends/group DM honestly and has no temp channel', () => {
