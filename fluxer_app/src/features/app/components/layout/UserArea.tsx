@@ -467,7 +467,16 @@ const UserAreaInner = observer(
 							</FocusRing>
 						</Tooltip>
 						{getStudioApi() != null && (
-							<Tooltip text="ミキサー (Ctrl+Shift+M)" data-flx="app.user-area.user-area-inner.tooltip.mixer">
+							<Tooltip
+							text={() => (
+								<TooltipWithKeybind
+									label="ミキサー"
+									action="studio_toggle_mixer"
+									data-flx="app.user-area.user-area-inner.tooltip-with-keybind.mixer"
+								/>
+							)}
+							data-flx="app.user-area.user-area-inner.tooltip.mixer"
+						>
 								<FocusRing offset={-2} data-flx="app.user-area.user-area-inner.focus-ring.mixer">
 									<StudioMixerButton
 										className={styles.controlButton}
