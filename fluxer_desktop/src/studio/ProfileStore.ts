@@ -5,7 +5,6 @@ import path from 'node:path';
 import {
 	BUILTIN_PLUGIN_DEFS,
 	createBuiltinSlot,
-	defaultMasterDestination,
 	defaultStudioProfile,
 	FIXED_STUDIO_SETTING_KEYS,
 	isBuiltinPluginKind,
@@ -585,22 +584,33 @@ export function migrateStudioProfile(raw: unknown): StudioProfile {
 				gainDb: finiteClamped(route.gainDb, 0, -60, 12),
 				pan: finiteClamped(route.pan, 0, -1, 1),
 				mainOutput: route.mainOutput === true,
-				// MasterIN routes keep a valid final destination;
-				// anything else drops the field (direct route).
+				// MasterIN routes keep a valid master subset;
+				// legacy discord-bot joins Live (Discord always
+				// receives the whole Master OUT). Missing/invalid
+				// stays unset (Out·未設定, sends nowhere) — never
+				// a source-kind default.
 				...(route.toId === MASTER_IN_ID
 					? {
 							masterDestination: (
-								['fluxer-voice', 'fluxer-live', 'discord-bot', 'local-monitor'].includes(
+								['fluxer-voice', 'fluxer-live', 'local-monitor'].includes(
 									route.masterDestination as string,
 								)
 									? route.masterDestination
-									: defaultMasterDestination(route.fromId as string)
-							) as string,
+									: route.masterDestination === 'discord-bot'
+										? 'fluxer-live'
+										: undefined
+							) as string | undefined,
 						}
 					: {masterDestination: undefined}),
 			})),
 	) as unknown as Array<
-		Record<string, unknown> & {id: string; fromId: string; toId: string; mainOutput: boolean}
+		Record<string, unknown> & {
+		id: string;
+		fromId: string;
+		toId: string;
+		mainOutput: boolean;
+		masterDestination?: string;
+	}
 	>;
 	// Priority: explicit flag > known default route > legacy dead
 	// busAssignment target. A send must never steal the main slot
@@ -626,30 +636,45 @@ export function migrateStudioProfile(raw: unknown): StudioProfile {
 		...route,
 		mainOutput: mainRouteIdByFrom.get(route.fromId) === route.id,
 	}));
-	// MasterIN migration (one-time): before this change every
-	// destination sum passed the master stage implicitly. Convert
-	// each existing route to a final destination into an "Out"
-	// route to MasterIN carrying that destination, so the audible
-	// path (including master mute/fader/inserts) is preserved
-	// exactly. Afterwards (flag set) a deliberate direct
-	// destination route bypasses the master and stays direct.
-	const masterInAlreadyMigrated = rawSettings.masterInMigrated === true;
-	const FINAL_DESTINATIONS = ['fluxer-voice', 'fluxer-live', 'discord-bot', 'local-monitor'];
-	const routesFinal = routesWithMain.map((route) => {
-		// Master OUT is the voice-channel audio: a route to a
-		// Fluxer voice-channel destination (voice / Mix track)
-		// always enters MasterIN, so voice-channel audio is
-		// always post-master and the mic-test return (Master
-		// OUT) is exactly the voice-channel audio. Discord /
-		// monitor direct routes bypass the master once migrated.
-		if (route.toId === 'fluxer-voice' || route.toId === 'fluxer-live') {
-			return {...route, toId: MASTER_IN_ID, masterDestination: route.toId};
+	// MasterIN canonicalization (always): every non-share track
+	// gathers at MasterIN and Master OUT exits to Fluxer+Discord
+	// at once. Legacy direct destination routes therefore become
+	// Out routes (Discord joins the Live subset, since Discord
+	// receives the whole Master OUT); no direct bypass remains.
+	// A Discord route converted next to an existing Live route
+	// from the same node would double that node into both voice
+	// outputs, so the converted duplicate is dropped (the Live
+	// route already reaches Discord via Master OUT).
+	const convertedDiscordIds = new Set<string>();
+	const canonicalRoutes = routesWithMain.map((route) => {
+		if (route.toId === 'discord-bot') {
+			convertedDiscordIds.add(route.id);
+			return {...route, toId: MASTER_IN_ID, masterDestination: 'fluxer-live'};
 		}
-		if (!masterInAlreadyMigrated && FINAL_DESTINATIONS.includes(route.toId)) {
+		if (['fluxer-voice', 'fluxer-live', 'local-monitor'].includes(route.toId)) {
 			return {...route, toId: MASTER_IN_ID, masterDestination: route.toId};
 		}
 		return route;
 	});
+	const routesFinal = canonicalRoutes.filter((route) => {
+		if (!convertedDiscordIds.has(route.id)) return true;
+		return !canonicalRoutes.some(
+			(other) =>
+				other.id !== route.id &&
+				other.fromId === route.fromId &&
+				other.toId === MASTER_IN_ID &&
+				other.masterDestination === 'fluxer-live',
+		);
+	});
+	// Audio-share destination choice removed: mixer audio exits
+	// via Master OUT to both. Preserve the old choice unapplied.
+	if (
+		cleanSettings.audioShareDestination !== 'both' &&
+		cleanSettings.legacyAudioShareDestination == null
+	) {
+		cleanSettings.legacyAudioShareDestination = cleanSettings.audioShareDestination;
+	}
+	cleanSettings.audioShareDestination = 'both';
 	cleanSettings.masterInMigrated = true;
 	return {
 		...gateMigrated,
@@ -752,14 +777,43 @@ interface ProfileCacheEntry {
 	mtimeMs: number;
 	size: number;
 	contents: string | null;
-	/** contents with the revision value zeroed, for identical-save checks. */
-	contentsSansRevision: string | null;
 	result: ProfileLoadResult;
 }
 const profileCache = new Map<string, ProfileCacheEntry>();
 
-function stripRevision(text: string): string {
-	return text.replace(/"revision": \d+/, '"revision": 0');
+/**
+ * Byte equality of two serialized profiles ignoring the revision
+ * value, without copying either string (plug-in stateBase64 can
+ * make the file hundreds of KB; the old regex-replace copied both
+ * sides on every save). Only the first `"revision": <digits>`
+ * occurrence is the main-owned field — it is serialized before any
+ * plug-in state, and state is base64, which cannot contain the
+ * quoted key. Anything unexpected falls back to strict equality.
+ */
+export function profileContentsEqualSansRevision(a: string, b: string): boolean {
+	if (a === b) return true;
+	const marker = '"revision": ';
+	const aAt = a.indexOf(marker);
+	const bAt = b.indexOf(marker);
+	if (aAt < 0 || bAt < 0 || aAt !== bAt) return false;
+	let aEnd = aAt + marker.length;
+	let bEnd = bAt + marker.length;
+	while (aEnd < a.length && a[aEnd] >= '0' && a[aEnd] <= '9') aEnd += 1;
+	while (bEnd < b.length && b[bEnd] >= '0' && b[bEnd] <= '9') bEnd += 1;
+	if (aEnd === aAt + marker.length || bEnd === bAt + marker.length) return false;
+	return a.slice(0, aAt) === b.slice(0, bAt) && a.slice(aEnd) === b.slice(bEnd);
+}
+
+/**
+ * Revision from serialized profile contents without JSON-parsing
+ * the whole file (same first-occurrence reasoning as above).
+ * Returns 0 when absent/invalid, matching migrateStudioProfile.
+ */
+export function profileRevisionFromContents(contents: string): number {
+	const match = /"revision": (\d+)/.exec(contents);
+	if (match == null) return 0;
+	const revision = Number(match[1]);
+	return Number.isInteger(revision) && revision > 0 ? revision : 0;
 }
 
 function cacheProfileResult(file: string, contents: string | null, result: ProfileLoadResult): void {
@@ -769,7 +823,6 @@ function cacheProfileResult(file: string, contents: string | null, result: Profi
 			mtimeMs: stat.mtimeMs,
 			size: stat.size,
 			contents,
-			contentsSansRevision: contents == null ? null : stripRevision(contents),
 			result,
 		});
 	} catch {
@@ -795,7 +848,6 @@ export function loadStudioProfile(dataBase: string): ProfileLoadResult {
 			mtimeMs: stat.mtimeMs,
 			size: stat.size,
 			contents,
-			contentsSansRevision: stripRevision(contents),
 			result,
 		});
 		return result;
@@ -866,10 +918,9 @@ export function saveStudioProfile(
 			}
 		}
 		try {
-			const parsed = JSON.parse(fs.readFileSync(file, 'utf8')) as {revision?: unknown};
-			return typeof parsed.revision === 'number' && Number.isInteger(parsed.revision) && parsed.revision > 0
-				? parsed.revision
-				: 0;
+			// Revision only; parsing the whole profile (plug-in state
+			// included) just for this number taxed every cache miss.
+			return profileRevisionFromContents(fs.readFileSync(file, 'utf8'));
 		} catch {
 			return 0;
 		}
@@ -883,12 +934,10 @@ export function saveStudioProfile(
 	// same profile): the file already holds exactly this, so skip the
 	// write + fsync + backup rotation entirely.
 	const cached = profileCache.get(file);
-	if (cached?.contentsSansRevision != null) {
+	if (cached?.contents != null) {
 		// Identical apart from the revision bump: nothing to persist,
-		// keep the on-disk revision instead of churning it. The cached
-		// side is pre-stripped once (plugin state can make this file
-		// hundreds of KB; regexing both sides per save was waste).
-		if (cached.contentsSansRevision === stripRevision(contents)) {
+		// keep the on-disk revision instead of churning it.
+		if (profileContentsEqualSansRevision(cached.contents, contents)) {
 			try {
 				const stat = fs.statSync(file);
 				if (stat.mtimeMs === cached.mtimeMs && stat.size === cached.size) {
@@ -900,6 +949,13 @@ export function saveStudioProfile(
 		}
 	}
 	let lastError: unknown = null;
+	let firstError: unknown = null;
+	// Directory fsync only matters for the very first creation:
+	// replacing an existing profile, a power loss can at worst
+	// revert the directory entry to the previous profile/.bak,
+	// both loadable. The temp file itself is still fsynced before
+	// every rename, so the new contents are durable either way.
+	const existedBefore = fs.existsSync(file);
 	// One retry: a transient lock/antivirus scan on Windows can fail the
 	// first rename while the file itself is perfectly writable.
 	for (let attempt = 0; attempt < 2; attempt += 1) {
@@ -965,24 +1021,36 @@ export function saveStudioProfile(
 			}
 			try {
 				fs.renameSync(temp, file);
-				// Best-effort directory fsync so the rename itself
-				// survives power loss (unsupported on some volumes).
-				try {
-					const dirFd = fs.openSync(dataBase, 'r');
+				if (!existedBefore) {
+					// First creation: best-effort directory fsync so
+					// the new directory entry itself survives power
+					// loss (unsupported on some volumes; never a
+					// save failure).
 					try {
-						tryFsyncSync(dirFd);
-					} finally {
-						fs.closeSync(dirFd);
+						const dirFd = fs.openSync(dataBase, 'r');
+						try {
+							tryFsyncSync(dirFd);
+						} finally {
+							fs.closeSync(dirFd);
+						}
+					} catch {
+						// Durability gravy only.
 					}
-				} catch {
-					// Directory fsync is durability gravy, never a
-					// save failure.
 				}
-			} catch {
+			} catch (renameError) {
 				// Rename can fail where direct write works (cross-device
 				// quirks, locked destination): fall back to writing the
-				// profile file directly, then clean up the temp.
-				fs.writeFileSync(file, contents, {encoding: 'utf8', mode: 0o600});
+				// profile file directly, then clean up the temp. If the
+				// fallback also fails, keep the rename failure as the
+				// cause so the reported reason is the original one.
+				try {
+					fs.writeFileSync(file, contents, {encoding: 'utf8', mode: 0o600});
+				} catch (writeError) {
+					throw new Error(
+						`profile save failed: rename: ${renameError instanceof Error ? renameError.message : String(renameError)}; direct write: ${writeError instanceof Error ? writeError.message : String(writeError)}`,
+						{cause: renameError},
+					);
+				}
 				fs.rmSync(temp, {force: true});
 			}
 			cacheProfileResult(file, contents, {
@@ -992,6 +1060,7 @@ export function saveStudioProfile(
 			});
 			return absolutizePaths(safeProfile, dataBase);
 		} catch (error) {
+			if (firstError == null) firstError = error;
 			lastError = error;
 			ensuredDirs.delete(dataBase);
 			try {
@@ -1007,5 +1076,13 @@ export function saveStudioProfile(
 			}
 		}
 	}
-	throw lastError instanceof Error ? lastError : new Error(String(lastError));
+	// Preserve both failure reasons: the retry's error is thrown,
+	// the first attempt's rides as its cause when they differ.
+	if (lastError instanceof Error) {
+		if (firstError != null && firstError !== lastError && lastError.cause == null) {
+			lastError.cause = firstError;
+		}
+		throw lastError;
+	}
+	throw new Error(String(lastError), firstError != null ? {cause: firstError} : undefined);
 }
