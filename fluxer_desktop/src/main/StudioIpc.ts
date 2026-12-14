@@ -471,6 +471,11 @@ const studioEngine = new StudioEngine({
 	},
 	onBlacklistSlots: (slotIds, reason) => persistBlacklistedSlots(slotIds, reason),
 	onEvent: (event) => {
+		if (event.type === 'editor-opened' || event.type === 'editor-failed') {
+			for (const win of BrowserWindow.getAllWindows()) {
+				if (!win.isDestroyed()) win.webContents.send('fluxer-studio:editor-event', event);
+			}
+		}
 		if (event.type === 'editor-closed' && event.x != null && event.y != null && cachedProfile != null) {
 			// Remember popup position per slot for next open.
 			const updated: StudioProfile = {...cachedProfile, settings: {...cachedProfile.settings,
@@ -1073,7 +1078,9 @@ export function registerStudioIpcHandlers(): void {
 			return {...empty, error: '音声エンジンが見つからないため出力・アプリを列挙できません。入力デバイスのみ表示します。'};
 		}
 		const raw = await new Promise<string>((resolve) => {
-			execFile(binary, ['list-audio'], {timeout: 15000, windowsHide: true, maxBuffer: 4 * 1024 * 1024}, (_error, stdout) =>
+			// GUI-subsystem engine: no console to hide, and windowsHide
+			// would SW_HIDE any vendor popup this process might show.
+			execFile(binary, ['list-audio'], {timeout: 15000, windowsHide: false, maxBuffer: 4 * 1024 * 1024}, (_error, stdout) =>
 				resolve(stdout ?? ''),
 			);
 		});
