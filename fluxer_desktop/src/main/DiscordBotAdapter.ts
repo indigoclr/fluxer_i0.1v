@@ -154,6 +154,25 @@ export interface DiscordBotState {
 	/** Decoded receive PCM bytes actually played to the output device. */
 	readonly receivedPcmBytes: number;
 	readonly lastSpeakerId: string | null;
+	/** Numeric voice diagnostics (2026-12-15): distinguish silent
+	 * master (sent bytes grow, peak -120) from Discord-side block
+	 * (peak present, player playing, still inaudible), and no
+	 * receive packets (self/server deaf) from decode/playback loss. */
+	readonly sentFrames: number;
+	readonly sendPeakDb: number;
+	readonly droppedSendBytes: number;
+	readonly receivedPackets: number;
+	readonly decodedPackets: number;
+	readonly decodeErrors: number;
+	readonly receivePeakDb: number;
+	readonly connectionStatus: string;
+	readonly rejoinAttempts: number;
+	/** Bot's own voice state as Discord reports it. Server mute/deaf
+	 * blocks speak/listen no matter what the mixer does. */
+	readonly botSelfMute: boolean;
+	readonly botSelfDeaf: boolean;
+	readonly botServerMute: boolean;
+	readonly botServerDeaf: boolean;
 	readonly error: string | null;
 }
 
@@ -443,6 +462,17 @@ let receiving = false;
 let receivedBytes = 0;
 let sentPcmBytes = 0;
 let receivedPcmBytes = 0;
+let sentFrames = 0;
+let sendPeakDb = -120;
+let droppedSendBytes = 0;
+let receivedPackets = 0;
+let decodedPackets = 0;
+let decodeErrors = 0;
+let receivePeakDb = -120;
+let botSelfMute = false;
+let botSelfDeaf = false;
+let botServerMute = false;
+let botServerDeaf = false;
 let lastSpeakerId: string | null = null;
 const receiveStreams = new Map<string, {destroy?: () => void}>();
 /** Rebuilds the send stream+resource (player idle recovery). */
@@ -581,11 +611,46 @@ function float32ToS16le(samples: Float32Array): Buffer {
 	return buffer;
 }
 
-/** Feed live-bus audio (interleaved stereo float32, 48 kHz). No-op unless sending. */
+/** Peak level of interleaved float samples in dBFS (-120 = silence). */
+export function pcmPeakDb(samples: Float32Array): number {
+	let peak = 0;
+	for (let i = 0; i < samples.length; i++) {
+		const v = Math.abs(samples[i] ?? 0);
+		if (v > peak) peak = v;
+	}
+	return peak > 0 ? Math.max(-120, 20 * Math.log10(peak)) : -120;
+}
+
+/** Why Discord voice cannot speak/listen despite a Ready connection. */
+export function discordVoiceBlockReason(state: {
+	botSelfMute: boolean;
+	botSelfDeaf: boolean;
+	botServerMute: boolean;
+	botServerDeaf: boolean;
+}): string | null {
+	if (state.botServerMute && state.botServerDeaf) {
+		return 'Botがサーバーミュート＋サーバースピーカーミュートされています。Discord側で解除してください（送信・受信とも届きません）。';
+	}
+	if (state.botServerMute) return 'Botがサーバーミュートされています。Discord側で解除してください（Mix送信が届きません）。';
+	if (state.botServerDeaf) return 'Botがサーバースピーカーミュートされています。Discord側で解除してください（受信音声が届きません）。';
+	if (state.botSelfMute) return 'Botが自己ミュート状態です。再度参加し直してください（Mix送信が届きません）。';
+	if (state.botSelfDeaf) return 'Botが自己スピーカーミュート状態です。再度参加し直してください（受信音声が届きません）。';
+	return null;
+}
+
+function refreshBotVoiceBlockError(): void {
+	const reason = discordVoiceBlockReason({botSelfMute, botSelfDeaf, botServerMute, botServerDeaf});
+	if (reason != null) voiceError = reason;
+	else if (voiceError != null && /ミュート/.test(voiceError)) voiceError = null;
+}
+
+/** Feed Master OUT audio (interleaved stereo float32, 48 kHz). No-op unless sending. */
 export function pushDiscordPcm(samples: Float32Array): void {
 	if (!sending || voiceStatus !== 'ready') return;
 	const chunk = float32ToS16le(samples);
 	sentPcmBytes += chunk.length;
+	sentFrames += 1;
+	sendPeakDb = pcmPeakDb(samples);
 	pcmPush?.(chunk);
 }
 
@@ -622,6 +687,19 @@ export function getDiscordBotState(): DiscordBotState {
 		playerStatus: player?.state?.status ?? 'idle',
 		receivedPcmBytes,
 		lastSpeakerId,
+		sentFrames,
+		sendPeakDb: Math.round(sendPeakDb * 10) / 10,
+		droppedSendBytes,
+		receivedPackets,
+		decodedPackets,
+		decodeErrors,
+		receivePeakDb: Math.round(receivePeakDb * 10) / 10,
+		connectionStatus: connection?.state?.status ?? 'none',
+		rejoinAttempts: (connection as {rejoinAttempts?: number} | null)?.rejoinAttempts ?? 0,
+		botSelfMute,
+		botSelfDeaf,
+		botServerMute,
+		botServerDeaf,
 		error: lastError,
 	};
 }
@@ -753,7 +831,11 @@ interface GatewayVoiceStateLike {
 	id?: string;
 	channelId?: string | null;
 	channel?: {name?: string} | null;
-	member?: {displayName?: string; user?: {username?: string; bot?: boolean}};
+	selfMute?: boolean;
+	selfDeaf?: boolean;
+	serverMute?: boolean;
+	serverDeaf?: boolean;
+	member?: {displayName?: string; user?: {id?: string; username?: string; bot?: boolean}};
 	guild?: {id?: string; name?: string};
 }
 
@@ -841,6 +923,18 @@ if(message.guildId) prefetchDiscordGuild(message.guildId);
 		oldState: GatewayVoiceStateLike,
 		newState: GatewayVoiceStateLike,
 	) => {
+		// The Bot's own mute/deaf state decides whether speak/listen
+		// can work at all; track it (and surface the block reason)
+		// instead of silently sending into a server mute.
+		if (active.user?.id != null && (newState.id === active.user.id || newState.member?.user?.id === active.user.id)) {
+			botSelfMute = newState.selfMute ?? false;
+			botSelfDeaf = newState.selfDeaf ?? false;
+			botServerMute = newState.serverMute ?? false;
+			botServerDeaf = newState.serverDeaf ?? false;
+			if (voiceStatus === 'ready') refreshBotVoiceBlockError();
+			notifyVoiceStateChanged();
+			return;
+		}
 		if (newState.member?.user?.bot) return;
 		// Voice state is overlaid live per listing; no invalidation
 		// (it used to force a full REST member re-pagination).
@@ -1183,6 +1277,18 @@ export async function joinDiscordVoice(
 	try {
 		leaveDiscordVoice();
 		const guild = await fetchGuild(active, guildId);
+		// discord.js forwards Gateway VOICE_STATE_UPDATE to the
+		// @discordjs/voice adapter only when the Bot's own member is
+		// in guild.members.cache. Without the privileged
+		// GuildMembers intent that cache can be empty until a member
+		// listing happens, and the join then stalls in signalling
+		// until the Ready timeout. Fetching the Bot member once
+		// (REST, cached afterwards) makes the forwarding — and the
+		// permission checks below — real instead of skipped.
+		if (guild.members.me == null && active.user?.id != null) {
+			restCalls++;
+			await guild.members.fetch(active.user.id).catch(() => null);
+		}
 		if (collectionSize(guild.channels.cache) === 0) { restCalls++; await guild.channels.fetch().catch(() => null); }
 		const channel = [...guild.channels.cache.values()].find((entry) => entry.id === channelId);
 		if (channel == null) {
@@ -1238,7 +1344,9 @@ export async function joinDiscordVoice(
 			const stream = new Readable({read() {}, highWaterMark: 3840});
 			pcmPush = (chunk) => {
 				while (stream.readableLength > 3840) {
-					if (stream.read(1920) == null) break;
+					const dropped = stream.read(1920) as Buffer | null;
+					if (dropped == null) break;
+					droppedSendBytes += dropped.length;
 				}
 				stream.push(chunk);
 			};
@@ -1269,6 +1377,13 @@ export async function joinDiscordVoice(
 		}) as never);
 		sentPcmBytes = 0;
 		receivedPcmBytes = 0;
+		sentFrames = 0;
+		sendPeakDb = -120;
+		droppedSendBytes = 0;
+		receivedPackets = 0;
+		decodedPackets = 0;
+		decodeErrors = 0;
+		receivePeakDb = -120;
 		// Opus decoder for receive playback (direct dependency,
 		// shipped in the portable build). Missing decoder degrades
 		// to byte-count only with a named error, never a crash.
@@ -1374,18 +1489,30 @@ export async function joinDiscordVoice(
 				}
 				userStream.on('data', (chunk: Buffer) => {
 					receivedBytes += chunk.length;
+					receivedPackets += 1;
 					if (decoder == null || receivePcmSink == null) return;
 					try {
 						const pcm = decoder.decode(chunk);
 						receivedPcmBytes += pcm.length;
+						decodedPackets += 1;
 						const samples = new Float32Array(Math.floor(pcm.length / 2));
 						for (let i = 0; i < samples.length; i++) {
 							samples[i] = pcm.readInt16LE(i * 2) / 32768;
 						}
+						receivePeakDb = pcmPeakDb(samples);
 						mixReceivedPcm(samples);
 					} catch {
-						// One bad packet must not drop receive.
+						// One bad packet must not drop receive; count it
+						// so DAVE/decode loss is visible numerically.
+						decodeErrors += 1;
 					}
+				});
+				// An 'error' event without a listener throws in the
+				// main process; a decrypt/stream failure must only
+				// end this speaker's subscription.
+				userStream.on('error', () => {
+					decodeErrors += 1;
+					receiveStreams.delete(userId);
 				});
 				userStream.on('end', () => {
 					receiveStreams.delete(userId);
@@ -1418,7 +1545,12 @@ export async function joinDiscordVoice(
 		voiceGuildId = guildId;
 		voiceChannelId = channelId;
 		lastError = null;
-		if (channelPerms != null && !channelPerms.has('Speak') && !channelPerms.has('Administrator')) {
+		botSelfMute = guild.members.me?.voice?.selfMute ?? false;
+		botSelfDeaf = guild.members.me?.voice?.selfDeaf ?? false;
+		botServerMute = guild.members.me?.voice?.serverMute ?? false;
+		botServerDeaf = guild.members.me?.voice?.serverDeaf ?? false;
+		refreshBotVoiceBlockError();
+		if (voiceError == null && channelPerms != null && !channelPerms.has('Speak') && !channelPerms.has('Administrator')) {
 			voiceError = '参加しましたが、Botに「発言」権限が無いためMix音声を送信できません。';
 		}
 		logger.info('Discord bot joined voice channel');
@@ -1437,6 +1569,10 @@ export function leaveDiscordVoice(): DiscordBotState {
 	sending = false;
 	voiceStatus = 'idle';
 	receiving = false;
+	botSelfMute = false;
+	botSelfDeaf = false;
+	botServerMute = false;
+	botServerDeaf = false;
 	for (const stream of receiveStreams.values()) {
 		try { stream.destroy?.(); } catch { /* keep cleaning up */ }
 	}
@@ -1734,7 +1870,7 @@ async function getDiscordGuildOverviewUncached(
 
 /** Explicit user action: start/stop receiving voice (speaker + byte count). */
 export function setDiscordReceiving(enabled: unknown): DiscordActionResult<DiscordBotState> {
-	if (connection == null) {
+	if (connection == null && enabled === true) {
 		return {ok: false, error: 'ボイスチャンネルに参加していません。先に参加してください。'};
 	}
 	receiving = enabled === true;
@@ -1745,7 +1881,7 @@ export function setDiscordReceiving(enabled: unknown): DiscordActionResult<Disco
 	} else {
 		// Subscribe to anyone already speaking: speaking 'start'
 		// only fires on the next utterance otherwise.
-		const speaking = connection.receiver?.speaking as
+		const speaking = connection?.receiver?.speaking as
 			| {keys?: () => Iterable<string>}
 			| undefined;
 		try {
