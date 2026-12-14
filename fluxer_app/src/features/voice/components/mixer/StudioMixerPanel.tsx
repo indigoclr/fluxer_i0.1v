@@ -47,7 +47,7 @@ import {useLingui} from '@lingui/react/macro';
 import {observer} from 'mobx-react-lite';
 import {SlidersHorizontalIcon, XIcon} from '@phosphor-icons/react';
 import {clsx} from 'clsx';
-import {useCallback, useEffect, useRef, useState} from 'react';
+import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {createPortal} from 'react-dom';
 
 // ---------------------------------------------------------------------------
@@ -77,7 +77,7 @@ interface ChannelStrip {
 	pan: number;
 	preampPercent?: number;
 	legacyOutputPreampPercent?: number;
-	groupId?: string | null;
+	legacyGroupId?: string | null;
 	color?: string | null;
 	inactive?: boolean;
 	[key: string]: unknown;
@@ -104,7 +104,7 @@ interface StudioRoute {
 	toId: string;
 	enabled: boolean;
 	gainDb: number;
-	preFader?: boolean;
+	legacyPreFader?: boolean;
 	followMainPan?: boolean;
 	pan?: number;
 	muted?: boolean;
@@ -154,13 +154,13 @@ interface StudioProfile {
 		masterSoloSafe?: boolean;
 		legacyMasterOutputPreampPercent?: number;
 		mixerNarrow?: boolean;
-		mixerMeterMode?: 'pre' | 'post';
+		legacyMixerMeterMode?: 'pre' | 'post';
 		mixerPeakHold?: '3s' | 'infinite' | 'none';
 		mixerPanelHeightPx?: number;
 		mixerBottomCollapsed?: boolean;
 		mixerWideMeters?: boolean;
 		mixerWindowConfigs?: Array<unknown>;
-		mixerVcaGainDb?: Record<string, number>;
+		legacyMixerVcaGainDb?: Record<string, number>;
 		mixerFrozenInsertEnabled?: Record<string, boolean> | null;
 		audioShareEnabled?: boolean;
 		audioShareDestination?: 'fluxer' | 'discord' | 'both';
@@ -384,6 +384,7 @@ function ToggleButton({
 }
 
 const DESTINATION_LABELS: Record<string, string> = {
+	'master-in': 'Out',
 	'fluxer-voice': 'Voice',
 	'fluxer-live': 'Live',
 	'discord-bot': 'Discord',
@@ -462,6 +463,16 @@ function StudioMixerPanel() {
 	const lastEditAtRef = useRef(0);
 	const lastEditKeyRef = useRef<string | null>(null);
 	const [, setHistoryTick] = useState(0);
+	const historyFlagsRef = useRef('');
+	const syncHistoryTick = useCallback(() => {
+		// Undo/redo buttons only care about the two flags; ticking on
+		// every drag frame re-rendered the whole panel for nothing.
+		const flags = `${historyRef.current.canUndo}/${historyRef.current.canRedo}`;
+		if (flags !== historyFlagsRef.current) {
+			historyFlagsRef.current = flags;
+			setHistoryTick((t) => t + 1);
+		}
+	}, []);
 	const loadSeqRef = useRef(0);
 	const editSeqRef = useRef(0);
 	const flushSave = useCallback(async () => {
@@ -515,12 +526,21 @@ function StudioMixerPanel() {
 		(next: StudioProfile, immediate = false) => {
 			pendingProfileRef.current = next;
 			setSaveState('saving');
-			if (saveTimerRef.current != null) clearTimeout(saveTimerRef.current);
 			if (immediate) {
+				if (saveTimerRef.current != null) clearTimeout(saveTimerRef.current);
+				saveTimerRef.current = null;
 				void flushSave();
-			} else {
-				// Slider drags: coalesce, but still reflect in the engine fast.
-				saveTimerRef.current = setTimeout(() => void flushSave(), 120);
+			} else if (saveTimerRef.current == null) {
+				// Throttle with a max wait, NOT a resetting debounce:
+				// a debounce starved the engine for the whole drag
+				// (audio only changed 120 ms after the pointer paused).
+				// The first edit arms the timer; later edits ride it, so
+				// the engine tracks a continuous drag every ~80 ms and
+				// the trailing flush still lands the final value.
+				saveTimerRef.current = setTimeout(() => {
+					saveTimerRef.current = null;
+					void flushSave();
+				}, 80);
 			}
 		},
 		[flushSave],
@@ -533,7 +553,9 @@ function StudioMixerPanel() {
 		(mutator: (draft: StudioProfile) => void, immediate = false, recordHistory = true) => {
 			const current = profileRef.current;
 			if (current == null) return;
-			const draft = JSON.parse(JSON.stringify(current)) as StudioProfile;
+			// structuredClone, not JSON round-trip: plug-in stateBase64
+			// strings make JSON cloning ~20x slower on large profiles.
+			const draft = structuredClone(current);
 			try {
 				mutator(draft);
 			} catch (editError) {
@@ -561,13 +583,13 @@ function StudioMixerPanel() {
 				lastEditAtRef.current = now;
 				lastEditKeyRef.current = immediate ? null : key;
 			}
-			setHistoryTick((t) => t + 1);
+			syncHistoryTick();
 			editSeqRef.current += 1;
 			profileRef.current = draft;
 			setProfile(draft);
 			scheduleSave(draft, immediate);
 		},
-		[scheduleSave],
+		[scheduleSave, syncHistoryTick],
 	);
 
 	const applyHistory = useCallback((next: StudioProfile | null) => {
@@ -579,9 +601,9 @@ function StudioMixerPanel() {
 		setProfile(next);
 		const saved = next.settings.mixerPanelHeightPx;
 		setPanelHeightPx(typeof saved === 'number' && saved > 0 ? saved : null);
-		setHistoryTick((t) => t + 1);
+		syncHistoryTick();
 		scheduleSave(next, true);
-	}, [scheduleSave]);
+	}, [scheduleSave, syncHistoryTick]);
 	const undo = useCallback(() => { const cur = profileRef.current; if (cur) applyHistory(historyRef.current.undo(cur)); }, [applyHistory]);
 	const redo = useCallback(() => { const cur = profileRef.current; if (cur) applyHistory(historyRef.current.redo(cur)); }, [applyHistory]);
 	useEffect(() => {
@@ -615,7 +637,7 @@ function StudioMixerPanel() {
 			historyRef.current.clear();
 			lastEditAtRef.current = 0;
 			lastEditKeyRef.current = null;
-			setHistoryTick((t) => t + 1);
+			syncHistoryTick();
 			const saved = loaded.settings.mixerPanelHeightPx;
 			setPanelHeightPx(typeof saved === 'number' && saved > 0 ? saved : null);
 			setError(null);
@@ -626,7 +648,7 @@ function StudioMixerPanel() {
 		} finally {
 			if (seq === loadSeqRef.current) setLoading(false);
 		}
-	}, []);
+	}, [syncHistoryTick]);
 
 	useEffect(() => {
 		void load();
@@ -655,16 +677,38 @@ function StudioMixerPanel() {
 		if (!displayVisible) return;
 		let cancelled = false;
 		let pollInFlight = false;
+		// The 250 ms poll used to setStatus a fresh object every time,
+		// re-rendering the whole strip bank 4x/s even when nothing
+		// visible changed (live meters arrive via the push feed, not
+		// this poll). Material changes apply at once; the levels
+		// snapshot (aria text / source state / GR fallback) refreshes
+		// at 1 Hz instead.
+		let lastStatusKey = '';
+		let lastStatusAt = 0;
 		const poll = async () => {
 			if (pollInFlight) return;
 			pollInFlight = true;
 			const api = getStudioApi();
-			if (api == null) return;
+			if (api == null) { pollInFlight = false; return; }
 			try {
 				const raw = (await api.engineStatus()) as EngineStatus | null;
-				if (!cancelled) setStatus(raw != null && typeof raw === 'object' ? raw : null);
+				if (cancelled) return;
+				const next = raw != null && typeof raw === 'object' ? raw : null;
+				const key = next == null ? 'null' : [
+					next.running, next.ready, next.version, next.restartCount,
+					next.desiredRunning, next.stopReason, next.monitorMode,
+					next.lastError, next.silenceWarning?.silent, next.silenceWarning?.message,
+					next.latency == null ? '' : Math.round(next.latency.path?.estimatedLiveMs ?? next.latency.totalMs),
+					(next.activeSources ?? []).join(','),
+				].join('|');
+				const now = Date.now();
+				if (key !== lastStatusKey || now - lastStatusAt >= 1000) {
+					lastStatusKey = key;
+					lastStatusAt = now;
+					setStatus(next);
+				}
 			} catch {
-				if (!cancelled) setStatus(null);
+				if (!cancelled && lastStatusKey !== 'null') { lastStatusKey = 'null'; setStatus(null); }
 			} finally {
 				pollInFlight = false;
 			}
@@ -729,11 +773,21 @@ function StudioMixerPanel() {
 			const startHeight = panelRef.current?.clientHeight ?? panelHeightPx ?? 720;
 			const target = event.currentTarget;
 			target.setPointerCapture?.(event.pointerId);
+			let raf: number | null = null;
+			let lastY = startY;
 			const onMove = (move: PointerEvent) => {
 				// Panel is anchored to the bottom: dragging up grows it.
-				setPanelHeightPx(clampMixerHeight(startHeight + (startY - move.clientY)));
+				// Coalesce to one layout-affecting render per frame.
+				lastY = move.clientY;
+				if (raf == null) {
+					raf = requestAnimationFrame(() => {
+						raf = null;
+						setPanelHeightPx(clampMixerHeight(startHeight + (startY - lastY)));
+					});
+				}
 			};
 			const onUp = (up: PointerEvent) => {
+				if (raf != null) cancelAnimationFrame(raf);
 				target.removeEventListener('pointermove', onMove);
 				target.removeEventListener('pointerup', onUp);
 				target.removeEventListener('pointercancel', onUp);
@@ -767,22 +821,31 @@ function StudioMixerPanel() {
 		if (typeof saved === 'number') setPanelHeightPx(saved > 0 ? saved : null);
 	}, [profile?.settings.mixerPanelHeightPx]);
 	const levels = status?.levels ?? null;
-	const sourceName = (id: string) =>
-		profile?.sources.find((source) => source.id === id)?.name ??
-		profile?.buses.find((bus) => bus.id === id)?.name ??
-		DESTINATION_LABELS[id] ??
-		id;
-
+	// Feedback-loop warnings depend only on routes + names, not on
+	// fader values: keying by content keeps drag frames from
+	// re-running the cycle search for every route.
+	const routesKey = profile == null ? '' : JSON.stringify(profile.routes);
+	const namesKey = profile == null ? '' : profile.sources.map((x) => `${x.id}=${x.name}`).join('|') + '#' + profile.buses.map((x) => `${x.id}=${x.name}`).join('|');
+	const loopWarnings = useMemo<Array<string>>(() => {
+		if (profile == null) return [];
+		const nameById = new Map<string, string>([
+			...profile.buses.map((bus) => [bus.id, bus.name] as const),
+			...profile.sources.map((source) => [source.id, source.name] as const),
+		]);
+		const sourceName = (id: string) => nameById.get(id) ?? DESTINATION_LABELS[id] ?? id;
+		return profile.routes.flatMap((route) => {
+			if (!route.enabled || route.muted) return [];
+			const loop = feedbackLoopPath(profile.routes.filter((c) => c.id !== route.id), route.fromId, route.toId);
+			return loop != null ? [`循環: ${loop.map(sourceName).join(' → ')}。発振防止に実効${FEEDBACK_LOOP_GAIN_CAP_DB}dB上限。割当は保持。`] : [];
+		});
+		// eslint-disable-next-line react-hooks/exhaustive-deps -- content keys above
+	}, [routesKey, namesKey]);
 	const panelWarnings: Array<string> = [
 		...(status?.silenceWarning?.silent ? [`無音です。入力を確認してください。${status.silenceWarning.message}`] : []),
 		...(status?.lastError ? [`エンジン警告。設定＞スタジオで状態を確認してください。${status.lastError}`] : []),
 		...(error != null ? [error] : []),
 		...problems,
-		...(profile?.routes ?? []).flatMap((route) => {
-			if (!route.enabled || route.muted) return [];
-			const loop = feedbackLoopPath((profile?.routes ?? []).filter((c) => c.id !== route.id), route.fromId, route.toId);
-			return loop != null ? [`循環: ${loop.map(sourceName).join(' → ')}。発振防止に実効${FEEDBACK_LOOP_GAIN_CAP_DB}dB上限。割当は保持。`] : [];
-		}),
+		...loopWarnings,
 	];
 
 	return (
@@ -865,7 +928,7 @@ function StudioMixerPanel() {
 
 
 			{warningsOpen && panelWarnings.length > 0 && (
-				<div className={styles.warningsPopover} role="alertdialog" aria-label="警告" tabIndex={-1} autoFocus onKeyDown={(e) => {if (e.key === 'Escape') {e.stopPropagation(); setWarningsOpen(false);}}} data-flx="voice.mixer.warnings">
+				<div className={styles.warningsPopover} role="alertdialog" aria-label="警告" tabIndex={-1} ref={(el) => el?.focus({preventScroll: true})} onKeyDown={(e) => {if (e.key === 'Escape') {e.stopPropagation(); setWarningsOpen(false);}}} data-flx="voice.mixer.warnings">
 					{panelWarnings.map((warning, i) => <p key={i} className={styles.warning} role="alert">{warning}</p>)}
 				</div>
 			)}
