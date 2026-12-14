@@ -3,7 +3,7 @@
 import {createChildLogger} from '@electron/common/Logger';
 import {onAccountEngineSummaries} from '@electron/main/AccountEngineHost';
 import {createRefreshThrottle} from '@electron/main/AccountMenu';
-import {buildAccountSwitchMenuItems, onAccountMenuPrivacyChange} from '@electron/main/DesktopTray';
+import {buildAccountSwitchMenuItems, onAccountMenuPrivacyChange} from '@electron/main/DesktopAccountMenu';
 import {isDirectMessagesAvailable, onDirectMessagesAvailabilityChange} from '@electron/main/JumpList';
 import {onLocaleChange, t} from '@electron/main/MainI18n';
 import {getMainWindow, showWindow} from '@electron/main/Window';
