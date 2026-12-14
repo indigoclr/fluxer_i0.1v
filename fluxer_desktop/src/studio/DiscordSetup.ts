@@ -15,14 +15,6 @@ import {
 } from './DiscordCapabilities';
 
 /**
- * Least-privilege invite presets (see DiscordCapabilities.ts):
- * basic = view/send/history/connect/speak; moderation and management
- * add only the powers the action panel uses. Administrator is never
- * requested.
- */
-export const DISCORD_BOT_PERMISSIONS = Number(discordPresetPermissions('basic'));
-
-/**
  * Fixed invisible presence (offline display, no activity). This is a
  * product rule, NOT a user setting: there is deliberately no profile
  * field or UI toggle for it. Gateway events, REST actions and voice
@@ -90,12 +82,3 @@ export function validateDiscordSetup(input: {
 	}
 	return {problems, ready: problems.length === 0};
 }
-
-export const DISCORD_SETUP_GUIDE_JA: ReadonlyArray<string> = [
-	'Discord Developer Portal で New Application を作成します。',
-	'Bot タブで Add Bot し、Reset Token でトークンを発行してコピーします。',
-	'この画面にトークンを貼り付けます（暗号化してポータブルフォルダ内に保存され、平文では残りません）。',
-	'接続テストでトークンを検証するとBot情報と参加サーバーが読み取れ、招待URLは検証済みClient IDから生成できます（Application ID手入力も可）。ブラウザで開いて対象サーバーへBotを招待します（基本権限は表示・送信・履歴・接続・発言のみ。モデレーション／管理は招待プリセットで追加。管理者権限は要求しません。ピン留めには専用権限PIN_MESSAGESが必要です）。',
-	'サーバー／チャンネルIDの手入力は任意です（保存済みIDへの直接参加用）。通常はログイン後に一覧から選びます。Botは常時オフライン表示（不可視・アクティビティなし、設定不可）で、オンラインはアプリ起動中のみです。通知は既定ONでDiscordモード外でも受け取れます。',
-	'Bot操作の主経路は「Discordモード」専用画面です（設定＞スタジオにも同じ操作パネルがあります）。ログインすると招待済みサーバー／チャンネル／メンバー／ロールが一覧表示され、ボイス参加・音声送受信・メッセージ・モデレーション・チャンネル管理・Bot DMを操作できます。フレンド一覧・自分のDM・グループDMは扱えません（1:1はBot DMのみ、一時サーバー／チャンネルは作りません）。特権インテントは要求しません。',
-];
