@@ -24,12 +24,19 @@ export function gainToDb(gain: number): number {
  * toward one side attenuates the other to silence at the extreme. The
  * favoured side is never boosted, so panning cannot cause clipping.
  */
-export function panGains(pan: number): {left: number; right: number} {
+export function panGains(pan: number, depthDb = 0): {left: number; right: number} {
 	const clamped = Math.max(-1, Math.min(1, pan));
-	return {
-		left: clamped <= 0 ? 1 : 1 - clamped,
-		right: clamped >= 0 ? 1 : 1 + clamped,
-	};
+	if (!(depthDb < 0)) {
+		return {
+			left: clamped <= 0 ? 1 : 1 - clamped,
+			right: clamped >= 0 ? 1 : 1 + clamped,
+		};
+	}
+	// Pan depth: centre attenuated by depthDb, hard sides unity/0.
+	const centre = Math.pow(10, depthDb / 20);
+	const k = Math.log(centre) / Math.log(Math.SQRT1_2);
+	const t = (clamped + 1) / 2;
+	return {left: Math.pow(Math.cos((t * Math.PI) / 2), k), right: Math.pow(Math.sin((t * Math.PI) / 2), k)};
 }
 
 export interface MeterReading {
