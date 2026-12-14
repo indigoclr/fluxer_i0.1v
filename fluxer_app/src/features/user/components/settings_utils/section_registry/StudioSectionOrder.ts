@@ -15,10 +15,9 @@ export const STUDIO_SECTION_ORDER = [
 	'studio-tracks',
 	'studio-discord',
 	'studio-test',
-	// Video: camera/share sources -> scene -> tier -> quality/output.
+	// Video: camera/share sources -> tier -> quality/output.
 	'video',
 	'studio-screen-share',
-	'studio-scene',
 	'studio-low-spec',
 	// Call behavior last.
 	'in-call-behavior',
