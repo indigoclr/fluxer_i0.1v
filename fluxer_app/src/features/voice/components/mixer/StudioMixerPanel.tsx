@@ -37,7 +37,11 @@ export {
 	mixerPanelMaxHeightPx,
 	mixerPanelMinHeightPx,
 } from '@app/features/voice/components/mixer/MixerHistory';
+import Keybind from '@app/features/input/state/InputKeybind';
+import {formatKeyCombo} from '@app/features/input/utils/KeybindUtils';
 import styles from '@app/features/voice/components/mixer/StudioMixerPanel.module.css';
+import {useLingui} from '@lingui/react/macro';
+import {observer} from 'mobx-react-lite';
 import {SlidersHorizontalIcon, XIcon} from '@phosphor-icons/react';
 import {clsx} from 'clsx';
 import {useCallback, useEffect, useRef, useState} from 'react';
@@ -174,7 +178,7 @@ interface EngineStatus {
 		voiceDb: number;
 		liveLeftDb: number;
 		liveRightDb: number;
-		builtinGr?: Array<{slotId: string; grDb: number; clip: boolean; upwardGainDb?: number; gateOpen?: boolean}>;
+		builtinGr?: Array<{slotId: string; grDb: number; clip: boolean; upwardGainDb?: number; gateOpen?: boolean | null; inDb?: number; outDb?: number}>;
 	} | null;
 	silenceWarning: {source: string; silent: boolean; message: string} | null;
 	latency: {totalMs: number; path?: {estimatedLiveMs: number; estimatedVoiceMs: number} | null} | null;
@@ -281,6 +285,13 @@ export function toggleStudioMixer(): void {
 	setStudioMixerOpen(!readMixerOpen());
 }
 
+const MIXER_HISTORY_EVENT = 'fluxer-studio-mixer-history';
+
+export function requestStudioMixerHistory(direction: 'undo' | 'redo'): void {
+	if (!readMixerOpen()) return;
+	window.dispatchEvent(new CustomEvent(MIXER_HISTORY_EVENT, {detail: direction}));
+}
+
 function useStudioMixerOpen(): boolean {
 	const [, setTick] = useState(0);
 	useEffect(() => {
@@ -359,6 +370,32 @@ const DESTINATION_LABELS: Record<string, string> = {
 	'local-monitor': 'Monitor',
 };
 
+
+const MixerHistoryButtons = observer(
+	({
+		canUndo,
+		canRedo,
+		onUndo,
+		onRedo,
+	}: {
+		canUndo: boolean;
+		canRedo: boolean;
+		onUndo: () => void;
+		onRedo: () => void;
+	}) => {
+		const {i18n} = useLingui();
+		const undoCombo = Keybind.getActiveCombosForAction('studio_mixer_undo')[0];
+		const redoCombo = Keybind.getActiveCombosForAction('studio_mixer_redo')[0];
+		const undoTitle = undoCombo ? `元に戻す (${formatKeyCombo(i18n, undoCombo)})` : '元に戻す';
+		const redoTitle = redoCombo ? `やり直す (${formatKeyCombo(i18n, redoCombo)})` : 'やり直す';
+		return (
+			<>
+				<button type="button" className={styles.iconButton} aria-label="元に戻す" title={undoTitle} disabled={!canUndo} onClick={onUndo} data-flx="voice.mixer.undo">↩</button>
+				<button type="button" className={styles.iconButton} aria-label="やり直す" title={redoTitle} disabled={!canRedo} onClick={onRedo} data-flx="voice.mixer.redo">↪</button>
+			</>
+		);
+	},
+);
 
 // ---------------------------------------------------------------------------
 // Panel
@@ -505,17 +542,14 @@ function StudioMixerPanel() {
 	const undo = useCallback(() => { const cur = profileRef.current; if (cur) applyHistory(historyRef.current.undo(cur)); }, [applyHistory]);
 	const redo = useCallback(() => { const cur = profileRef.current; if (cur) applyHistory(historyRef.current.redo(cur)); }, [applyHistory]);
 	useEffect(() => {
-		const onKey = (e: KeyboardEvent) => {
-			const target = e.target as HTMLElement | null;
-			if (target == null || panelRef.current == null || !panelRef.current.contains(target)) return;
-			if (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT' || target.isContentEditable) return;
-			if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') { e.preventDefault(); if (e.shiftKey) redo(); else undo(); }
-			else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'y') { e.preventDefault(); redo(); }
+		const onHistory = (event: Event) => {
+			const direction = (event as CustomEvent<'undo' | 'redo'>).detail;
+			if (direction === 'undo') undo();
+			else if (direction === 'redo') redo();
 		};
-		window.addEventListener('keydown', onKey);
-		return () => window.removeEventListener('keydown', onKey);
+		window.addEventListener(MIXER_HISTORY_EVENT, onHistory);
+		return () => window.removeEventListener(MIXER_HISTORY_EVENT, onHistory);
 	}, [undo, redo]);
-
 	const load = useCallback(async () => {
 		const seq = ++loadSeqRef.current;
 		const editSeqAtStart = editSeqRef.current;
@@ -562,7 +596,9 @@ function StudioMixerPanel() {
 		return () => { void getStudioApi()?.updateActivity?.({studioUiVisible: false, source: 'mixer'}).catch(() => undefined); };
 	}, []);
 
-	// Engine status / levels / silence warning polling while open.
+	// Engine status / silence warning polling while open (250 ms).
+	// Meters do NOT use this poll: pushed levels fan out in the strip
+	// bank at display rate (see publishMixerLevels).
 	useEffect(() => {
 		let cancelled = false;
 		let pollInFlight = false;
@@ -777,12 +813,12 @@ function StudioMixerPanel() {
 				<button type="button" className={styles.warningBadge} style={panelWarnings.length === 0 ? {visibility: 'hidden'} : undefined} aria-hidden={panelWarnings.length === 0} tabIndex={panelWarnings.length === 0 ? -1 : 0} aria-label={panelWarnings.length > 0 ? `警告 ${panelWarnings.length}件` : undefined} aria-expanded={warningsOpen} title="警告" onClick={() => {if (panelWarnings.length > 0) setWarningsOpen((v) => !v);}} data-flx="voice.mixer.warning-badge">
 					!{panelWarnings.length > 1 ? panelWarnings.length : ''}
 				</button>
-				<button type="button" className={styles.iconButton} aria-label="元に戻す" title="元に戻す (Ctrl+Z)" disabled={!historyRef.current.canUndo} onClick={undo} data-flx="voice.mixer.undo">↩</button>
-				<button type="button" className={styles.iconButton} aria-label="やり直す" title="やり直す (Ctrl+Y)" disabled={!historyRef.current.canRedo} onClick={redo} data-flx="voice.mixer.redo">↪</button>
+				<MixerHistoryButtons canUndo={historyRef.current.canUndo} canRedo={historyRef.current.canRedo} onUndo={undo} onRedo={redo} />
 				<button
 					type="button"
 					className={styles.iconButton}
 					aria-label="ミキサーを閉じる"
+					title="ミキサーを閉じる (Esc)"
 					onClick={() => setStudioMixerOpen(false)}
 					data-flx="voice.mixer.close"
 				>
