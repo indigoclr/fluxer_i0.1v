@@ -10,7 +10,7 @@ const MODAL_ALLOWED_TARGET_SELECTORS = new Map<KeybindCommand, string>([
 	['system_open_account_switcher', '[data-account-switcher-overlay="true"]'],
 ]);
 const MODAL_ALLOWED_ACTIONS = new Set<KeybindCommand>(['system_open_theme_studio_popout', 'system_toggle_custom_css']);
-const MODAL_ALLOWED_SECTIONS = new Set<KeybindSection>(['voice_and_video']);
+const MODAL_ALLOWED_SECTIONS = new Set<KeybindSection>(['voice_and_video', 'studio']);
 export const shouldSuppressLocalShortcutForModalFocus = (
 	entry: Pick<KeybindConfig, 'action' | 'section'>,
 	target: EventTarget | null,
