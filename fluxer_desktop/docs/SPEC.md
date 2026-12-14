@@ -720,6 +720,7 @@ SmartScreenの案内を `PORTABLE.md` に明記する。
 ### アクティブUI簡素化（2026-12-14、実装済み・実機未検証）
 
 - 説明は設定のみ。Discordモードの説明注記・能力マトリクス表示を削除し状態表示のみ。ミキサーパネル下部説明・フッター説明を削除（Routesのみ）。
+- 設定説明の短縮（2026-12-14）: `StudioTab.tsx`（DAW手順・各節Note・ミキサー長文・WaveShell・ルーティング・低スペック・テスト・レイテンシ内訳）、`DiscordMode.tsx`設定画面（接続・招待・通知・案内）、`StudioSections.ts`と本文セクション説明を原則1行へ要約。結果・制限・安全条件は保持。対象3ファイルの日本語文字数は約8901→約5609。実機表示未検証。
 - 警告「!」バッジ: ストリップ（無音・循環・欠落センド・I/O注記）とパネル（エンジンエラー・問題・フィードバック経路）。件数表示、無警告時も不可視バッジで場所確保（レイアウトシフトなし）、本文はポップオーバーのみ。
 - 空きインサートウェル: プロファイルの `empty:true` プレースホルダ。`placeInsertAt/removeInsertAt/moveInsert`（MixerHistory.ts、単体テスト済み）で位置保持、エンジン `config.rs` が空きをスキップ。設定側チェーンも同じ意味論。
 - ミキサー内パラメータ: `BuiltinParamEditor`（EQ3セクション/Gate/Comp/Limiter全項目）、ヘッダー（トラック・位置選択・置き換え▾・Target◎）、BYP/Compare/OFF。`onInsertParamChange` 経由で保存・履歴（連続編集は合体）。VST3はエディタ起動＋BYP/OFF。
@@ -1105,3 +1106,18 @@ SmartScreenの案内を `PORTABLE.md` に明記する。
   メーター横GRバー・読み取り行GRラベル・専用CSSを削除。`builtinGr`は
   内蔵プラグインエディタ（BuiltinHero）のGR表示用に維持。実機確認未了。
 - 外部プラグイン無効化不具合（2026-12-14）: `chain_key` に `voiceFx.bypassed`／`voiceFx.dryWet` を含め全体バイパス切替で必ず再構築。`EngineConfig.chain_dry_wet` を追加し音声ループでチェーン前後のDry/Wetブレンドを実適用（従来は保存のみ）。`ensure_editor_chain_slot` のplaceholderとエディタ用preload attach時の bypass を設定値へ同期（従来placeholderは bypassed 固定）。マイクテスト（inCall/liveSharing/discordSendingいずれでもない micTestMonitor）では bus1 へ fluxer-voice 宛先を折り込んでPCM出力し、最終出力モニターでインサートチェーンが聞こえるようにする（公開Mix不変）。levelsイベントに `chainSlots`（slotId/loaded/bypassed/failed/processed/inDb/outDb）を追加し、StudioEngineで型付きパース、設定＞スタジオにスロット毎の状態と入出力dBを表示。Rustテスト59件パス、Windowsターゲット型検査・TS構文確認済み、実機確認未了。
+- 内蔵プラグインUI EQIII／DynIII準拠化（2026-12-14）:
+  `ChannelStrip` の `BuiltinParamEditor`／`BuiltinHero` を動的
+  グラフ＋回転ツマミ（`ParamKnob`、role=slider）へ置換し横
+  スライダー（旧ParamRange）を削除。EQはグリッド・塗り曲線・
+  セクション色分け番号ハンドル（ドラッグ／矢印キー、選択連動
+  タブでFreq/Gain/Q/Trimツマミ）、ダイナミクスは伝達曲線・
+  ユニティ対角・ニー／ヒステリシス（3dB）／Upward帯・天井線・
+  しきい値／シーリングハンドル・GRバー（builtinGr連動、
+  ストリップGR削除は維持）。ツマミは上下ドラッグ160px全域・
+  矢印1%／Page10%・Home/End・Alt/ダブルクリック既定値・数値
+  入力、対数（周波数・時間・Q・レシオ）／log0（Hold）／中央
+  微細（ゲイン系）テーパー、ステップ吸着。ホイール調整と
+  修飾キー微調整は廃止のまま。ポップオーバー幅24.5remへ拡大
+  （ウィンドウバー予約・画面内クランプ維持）。DSP・保存形式
+  不変、描画オリジナル。実機確認未了。
