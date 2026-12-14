@@ -802,6 +802,9 @@ export interface StudioProfile {
 	readonly sampleRate: number;
 	/** Crashed-plugin blacklist (classId|module keys; legacy classId/path), persisted. */
 	readonly vst3Blacklist: ReadonlyArray<string>;
+	/** Confirmed-crash strike count per blacklist key. Only repeated
+	 * crashes (>=2) blacklist; unauthorized/popup/timeout never do. */
+	readonly vst3CrashStrikes?: Readonly<Record<string, number>>;
 	readonly settings: StudioSettings;
 }
 
@@ -873,6 +876,7 @@ export function defaultStudioProfile(): StudioProfile {
 		discord: {applicationId: null, guildId: null, voiceChannelId: null, tokenSecretName: 'discord-bot-token', gainDb: 0, notificationsEnabled: true},
 		sampleRate: 48000,
 		vst3Blacklist: [],
+		vst3CrashStrikes: {},
 		// Born migrated: no legacy strip gate to convert, and the gate
 		// insert must not be auto-added on first load.
 		settings: {...DEFAULT_STUDIO_SETTINGS, gateInsertMigrated: true},
