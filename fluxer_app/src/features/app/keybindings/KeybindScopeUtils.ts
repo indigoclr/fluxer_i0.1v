@@ -16,6 +16,7 @@ const VOICE_CALL_FULLSCREEN_ALLOWED_ACTIONS = new Set<KeybindCommand>([
 	'voice_toggle_camera',
 	'voice_disconnect',
 	'studio_toggle_mixer',
+	'studio_open_settings',
 	'studio_toggle_discord_mode',
 	'studio_open_discord_settings',
 	'studio_mixer_undo',
