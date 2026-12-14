@@ -31,9 +31,9 @@
 	/* Height cap: always leave the drag handle + call bar reachable
 	   (85vh and 96px above the panel incl. the 0.75rem bottom offset), even for a stale
 	   persisted height, so the panel can always be shrunk back. */
-	height: min(85vh, calc(100vh - 6rem));
-	min-height: min(20rem, 85vh, calc(100vh - 6rem));
-	max-height: min(85vh, calc(100vh - 6rem));
+	height: min(85vh, calc(100vh - var(--window-bar-reserved, 0px) - 6rem));
+	min-height: min(20rem, 85vh, calc(100vh - var(--window-bar-reserved, 0px) - 6rem));
+	max-height: min(85vh, calc(100vh - var(--window-bar-reserved, 0px) - 6rem));
 	padding: 1rem 0.75rem 0.75rem;
 	border: 0.0625rem solid var(--mixer-border);
 	border-radius: 0; border-inline: none; border-bottom: none;
