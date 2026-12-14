@@ -594,8 +594,6 @@ export interface DiscordBridgeConfig {
 	 * Presence itself is fixed invisible and is NOT a setting.
 	 */
 	readonly notificationsEnabled?: boolean;
-	/** Discord-Fluxer bridge mappings. Default none; explicit only. */
-	readonly bridgeMappings?: ReadonlyArray<import('@electron/studio/DiscordFluxerBridge').BridgeMapping>;
 }
 
 export interface StudioSettings {
