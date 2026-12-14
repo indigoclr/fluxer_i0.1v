@@ -95,7 +95,9 @@ SmartScreenの案内を `PORTABLE.md` に明記する。
 
 ### 2.3 経路の分離
 
-- DAW出力は仮想ミキサーの独立ソース（DAW Share）として共有する。
+- DAW等のアウトプットは汎用ミキサー入力ソース
+  （`kind: 'mixer-input'`、`input-1`／`input-2`…）として取り込む。
+  専用のDAW共有構造・設定UIは持たない（2026-12-15削除）。
   **DAWを通話マイク経路の必須リレーにしない。**
 - **入力選択は3グループ（2026-12-14修正）**: ①入力デバイス（IFループバック
   入力ペア等）、②出力デバイスのループバック（`wasapi-loopback`、レンダー
@@ -105,8 +107,9 @@ SmartScreenの案内を `PORTABLE.md` に明記する。
   エンドポイントの実ID・フレンドリ名・チャンネル数、実行中プロセスpid／親pid／
   exe名）→ IPC `list-share-inputs`（自ツリー除去、DAW系を先頭）→ スタジオタブ。
   エンジン不在時はChromiumキャプチャ列挙へフォールバックし、その旨を表示する。
-  選択は `dawShare.inputs[]`（group/inputKind/deviceId/targetProcessId）に保存し、
-  エンジンが入力毎にキャプチャを起動して合算する。無音検知は合算入力に対して
+  選択は各ソース自身（`inputGroup`/`inputKind`/`deviceId`/
+  `targetProcessId`/`channelPairStart`）に保存し、ミキサーI/O（In）で
+  変更する。エンジンが入力毎にキャプチャを起動する。無音検知は入力に対して
   警告し、ASIO盲点とIFループバックペアへの切替をUIに表示する。
   状態: 実装済み（単体テスト＋Windowsターゲット型チェック）。実DAW・実IFでの
   ②③実音声確認は未了。
@@ -121,7 +124,8 @@ SmartScreenの案内を `PORTABLE.md` に明記する。
   抑制、バックオフ250ms→5s上限、10秒以上正常稼働後の失敗は
   バックオフを初期化。`list-audio` はエンドポイント毎に `sampleRate` も返す。
   状態: 実装済み（Windows型検査・Rustテスト54件）、実DAW確認未了。
-- DAW Shareを既定で通話マイクバスに入れない。DAW音声にゲート／ノイズ抑制／AEC／AGCをかけない。
+- ミキサー入力を既定で通話マイクバスに入れない（既定Live）。
+  ミキサー入力音声にゲート／ノイズ抑制／AEC／AGCをかけない。
 - ルーティングは source → bus → destination で保存・復元し、循環・フィードバックを検出する。
 - Fluxer送信とDiscord送信は同時可能で、片方の失敗が他方を落とさない。
 
@@ -134,7 +138,7 @@ SmartScreenの案内を `PORTABLE.md` に明記する。
   （`discord-validate`: トークン検証＋Bot情報＋参加サーバー）／切断→
   Gatewayイベント＋RESTアクション。外部ホスティングは無く、オンラインは
   アプリ起動中のみ（UI明示）。招待URLは検証済みClient ID
-  （BotユーザーID）から最小権限プリセットで生成（手入力も可）。
+  （BotユーザーID）から基本最小権限固定で生成（手入力も可。招待プリセット選択は2026-12-15削除）。
   エラーは `plainDiscordError` で平易な理由に変換する。
 - プレゼンス不可視固定: `DISCORD_FIXED_PRESENCE`
   （invisible、アクティビティなし、設定項目なし）。クライアント生成時
@@ -149,7 +153,7 @@ SmartScreenの案内を `PORTABLE.md` に明記する。
 - Discordモード設定画面（2026-12-14）: 歯車（ヘッダー／左下ユーザーパネル）から
   2ペイン＋検索の設定画面（接続／招待／通知／案内、Escで戻る）。
   トークン貼り付け（書き込み専用・safeStorage・削除・接続テスト）、
-  Application/サーバー/ボイスID、招待プリセット・URLコピー、通知ON/OFF、
+  Application/サーバー/ボイスID、基本最小権限固定の招待URLコピー、通知ON/OFF、
   Discord送信ゲイン（正は `discord.gainDb` のみ。旧 `settings.discordGainDb` は移行時に一度だけ勝ち、その後削除）、
   手順・特権インテント案内を集約。Fluxerデザインシステム変数のみ。
   設定＞スタジオは入口リンク（設定モーダルを閉じて設定画面を開く）のみで、
@@ -168,8 +172,7 @@ SmartScreenの案内を `PORTABLE.md` に明記する。
 - 公式Change Log照合（2026-12-14確認、docs.discord.com）:
   ピン留めは2026-02-23以降専用権限 `PIN_MESSAGES`（`1<<51`）が必要で
   `MANAGE_MESSAGES` のみでは不可（2025-11-24権限分割）。能力マトリクス・
-  招待プリセット（モデレーション／管理）・事前権限チェックは
-  `PinMessages` に追随済み。`discord.js` は `PinMessages` フラグと新ピン
+  事前権限チェックは `PinMessages` に追随済み。招待URLは基本最小権限固定のため、ピン留め等の追加権限はDiscord側のロールで付与する。`discord.js` は `PinMessages` フラグと新ピン
   ルートを含む `^14.22.0` 以上を下限とする。2026-11-16以降、Botに
   `VIEW_CHANNEL` が無いチャンネルは列挙から除外される（チャンネル
   難読化）ため、「見えないチャンネルは出ない」前提でUI・案内を書く。
@@ -205,8 +208,7 @@ SmartScreenの案内を `PORTABLE.md` に明記する。
   Bot可能（上記一式）／OAuth2補助（自分のサーバー一覧、`guilds`スコープ、必須ではなく将来の任意機能・未実装）／
   承認必要（フレンド一覧、`relationships.read`はSocial SDK承認制）／
   不可能（グループDM・自分のDM・未参加サーバー・階層より上）。UI・文書に明示し、
-  フレンド一覧があるふりはしない。招待権限は最小権限プリセット
-  （基本／モデレーション／管理、Administratorなし）。
+  フレンド一覧があるふりはしない。招待権限は基本最小権限固定（表示・送信・履歴・接続・発言、Administratorなし）。追加権限はDiscord側のロールで付与する。
 - ボイス送受信の実音声（2026-12-15）: 送信は専用バス253／無効時は
   マスター後タップ。Discord単独送信でも既定ルート（声→fluxer-voice）で
   マイクをキャプチャする（エンジン `voice_capture_needed`）。
@@ -418,7 +420,7 @@ SmartScreenの案内を `PORTABLE.md` に明記する。
   0〜-60dB・-6dB黄・クリップ赤ラッチ・ピークホールド・L/R別・
   ポストフェーダー固定（Pre/Post切替は2026-12-15削除）。ミキサーストライプのGRメーター（バー＋GRラベル）は
   2026-12-14指定で削除し、内蔵プラグインエディタ内のGR表示のみ維持する。Solo Safe、マスター右端固定・幅広・
-  Wide/Narrow。省略なし: 高さによらず全セクション（プリアンプ／インサート10枠／センド／I/O／Pan／フェーダー+メーター／S/M/OFF／名前）を常時表示し、ストリップバンク全体がパネル高さ制限内で縦スクロールする（インサート11〜16段目は領域内スクロールからバンクスクロールへ連鎖）。信号順序（直接入力）: 入力→入力プリアンプ→インサートチェーン（内蔵/VST3混在、ドラッグ＋キーボードで並び替え、状態保持・クリックなし・レイテンシ再計算）→Mute→フェーダー→Sends（ポストフェーダー固定）→出力。入力/バスは入力プリアンプのみ・マスターはプリアンプ無しで同欄にレイテンシー表示（出力プリアンプは2026-12-15削除、旧値はlegacy退避のみ）、エンジン処理順序も同一。常設は入力プリアンプのみで、EQ/コンプ/リミッター/ゲートは内蔵インサート。
+  Wide/Narrow。省略なし: 高さによらず全セクション（プリアンプ／インサート10枠／センド／I/O／Pan／フェーダー+メーター／S/M/OFF／名前）を常時表示し、ストリップバンク全体がパネル高さ制限内で縦スクロールする（インサート11〜16段目は領域内スクロールからバンクスクロールへ連鎖）。信号順序（直接入力）: 入力→入力プリアンプ→インサートチェーン（内蔵/VST3混在、ドラッグ＋キーボードで並び替え、状態保持・クリックなし・レイテンシ再計算）→Mute→フェーダー→Sends（ポストフェーダー固定）→出力。入力/バスは入力プリアンプのみ・マスターはプリアンプ無しで同欄にレイテンシー表示（出力プリアンプは2026-12-15削除、旧値は移行時に削除）、エンジン処理順序も同一。常設は入力プリアンプのみで、EQ/コンプ/リミッター/ゲートは内蔵インサート。
 - ミキサー操作（Pro Tools式、2026-12-14追加）: 空きインサート枠クリック／右クリックで
   プラグイン一覧（内蔵4種＋スキャン済みVST3、検索・カテゴリ別、WaveShellは個別
   プラグイン名+classIdで列挙し選択時にclassIdをスロットへ保持。WaveShellファイル
@@ -430,7 +432,7 @@ SmartScreenの案内を `PORTABLE.md` に明記する。
   空きセンド枠クリックで送り先一覧、使用中クリックでセンドフェーダー窓（ミュート／パン／Follow Main Pan）、Ctrl/Cmd+クリックでミュート、右クリックで最上段No Send／送り先変更／ミュート。Alt+ドラッグでインサートコピー、Altクリックで既定値リセット。
   パン／プリアンプ／フェーダーはAltクリックリセット・通常ドラッグ（修飾キーによるドラッグ微調整は廃止）・
   クリック数値入力（フェーダーは常時数値欄）。ミキサー下部の説明・Routes重複は廃止しストリップのみ表示。トラック操作（Pro Tools式）: ヘッダードラッグ／名前Alt+左右キーで並び替え（マスター右端固定・並び替え不可）、OFF（トラックオフ／無効化: 音声停止・キャプチャ/処理解放・設定保持、ミュートと別。マスターは対象外）、色バーからパレットでトラック色変更、名前ダブルクリック／F2で改名（source/bus名とtrackNameへ同期・保存）。可逆性要件: 全操作（並び替え／OFF／色／改名、インサート削除・置換・バイパス・無効化、センド削除、ルーティング、ミキサー高さ／下部折りたたみ、設定）はプロファイル履歴で割当可能なミキサーUndo／Redoアクションまたはボタン（上限50、スライダー連続操作は集約）によりUndo/Redo可能。破壊的操作（初期化・送り元なしセンド削除）は確認付き。OFF／無効化でも設定・状態は保持され再有効化で復帰し、不可逆な喪失を作らない。 監査是正（2026-12-14）: トラック操作はストリップ/バスへ実際に配線し（マスターは色バー・名前とも非操作表示、センド欄なし）、インサートは占有数+1の空き枠を容量16まで常時用意して11段目以降を領域内スクロール、センド枠はA-J 10枠表示、No Insert/No Sendはピッカー・メニューとも最上段、置換はバイパス/無効化状態を保持、WaveShellはモジュールファイル単位で個別classIdを安定IDで保持しシェル自体は選択不可、スキャンエラー・ブラックリストは理由表示のうえ選択可（再試行）、フィードバック上限は実効値のみで保存ゲインを書き換えない、履歴は上限50・同一項目800ms集約・離散操作は常時記録・無変更操作は記録せず・再読込で履歴破棄・Undo／Redoアクションは表示中サーフェス内のみ、パネル高さ上限min(1600,85vh,100vh-96)は下部オフセット込みで確保し表示縮小クランプは履歴に残さない。
-- Mix Window監査（2026-12-14）: 1機能1コントロール。セクション見出し・状態文・I/O注記・下部Routes・再読込・Safeボタン・×削除・Compare重複を除去し、位置・名前・色で示す。警告は!バッジのみ。表示はWide/Narrow・Wide Meters（Ctrl+メーター）・Peak・Window 1-4（クリック呼出、Alt+クリック保存: 幅/メーター/高さ）。修飾文法: Alt=既定値/全ストリップ割当、Alt+Shift=選択ストリップ（名前クリック選択）、Ctrl=バイパス/Solo Safe（ドラッグ微調整なし）、Ctrl+Alt=インサート無効化、Altドラッグ=コピー、メータークリック=クリア、Alt+メーター=全クリア。VCA／グループ連動は2026-12-15指定で全面削除（旧オフセットは移行時に各メンバー `gainDb` へ焼き込み、legacy退避は未適用）。声トラック名右クリックでFreeze/Unfreeze（有効状態保存・可逆）。説明は設定のみ、アクティブ面は状態のみ。実機ジェスチャ未検証。
+- Mix Window監査（2026-12-14）: 1機能1コントロール。セクション見出し・状態文・I/O注記・下部Routes・再読込・Safeボタン・×削除・Compare重複を除去し、位置・名前・色で示す。警告は!バッジのみ。表示はWide/Narrow・Wide Meters（Ctrl+メーター）・Peak（Window 1-4構成保存は2026-12-15削除、表示状態は単一保存）。修飾文法: Alt=既定値/全ストリップ割当、Alt+Shift=選択ストリップ（名前クリック選択）、Ctrl=バイパス/Solo Safe（ドラッグ微調整なし）、Ctrl+Alt=インサート無効化、Altドラッグ=コピー、メータークリック=クリア、Alt+メーター=全クリア。VCA／グループ連動は2026-12-15指定で全面削除（旧オフセットは移行時に各メンバー `gainDb` へ焼き込み、退避フィールドも削除）。声トラック名右クリックでFreeze/Unfreeze（有効状態保存・可逆）。説明は設定のみ、アクティブ面は状態のみ。実機ジェスチャ未検証。
   状態: 実装済み、実機確認未了。
 - 画面共有統合: 既存Fluxer画面共有publish経路をベースに取り込みを改良統合。
   範囲取り込み（スクリーンショット式ドラッグ枠）、アプリ音声取り込み
@@ -440,9 +442,10 @@ SmartScreenの案内を `PORTABLE.md` に明記する。
   実行入口は画面共有ピッカーのスタジオタブ（指定＋開始／停止）。
   直接キャプチャし、ルーティング・ストリップ・マスター・PTTを
   経由しない。他音声はMaster OUT。障害隔離。
-- 設定項目追加: `screenShareRegion*`、`screenShareAppAudio`、
-  `audioShareEnabled`＋`audioShareOutput`（旧Destination/
-  TrackNameは退避のみ）。
+- 設定項目追加: `screenShareRegion*`、
+  `audioShareEnabled`＋`audioShareOutput`（旧 `screenShareAppAudio`／
+  Destination／TrackNameは移行時に削除。旧アプリ音声OFFはmain実行時
+  ヒントとしてピッカーが一度だけ標準設定へ移行し消費する）。
 - 状態ラベル: 画面共有ピッカーのスタジオタブ「音声共有
   （画面なし）」指定＋開始／停止と、同一状態のミキサーAudio
   トグル＋指定アウトプットセレクタは実装済み。範囲クロップ実適用（fail-closed）と音声共有実
@@ -481,9 +484,9 @@ SmartScreenの案内を `PORTABLE.md` に明記する。
   映像幅・高さ・fps・映像ビットレート・メーターfpsは品質ティア
   所有（§固定18件）。エコー除去は削除済み常時無効。
   低スペック（§2.8）: `qualityTier`（自動／高／バランス／低／最低）、
-  `qualityTierLocked`、`heavyEffectsOff`、検出値（`detectedCores`／
-  `detectedRamGB`／`detectedGpu`／`detectedHwEncoder`／`machineDetected`）、
-  `currentTierReason`。
+  `qualityTierLocked`、`heavyEffectsOff`。マシン検出値とティア変更理由は
+  main実行時状態でプロファイルへ保存しない（旧検出値は移行時に削除し、
+  現在PCの初回検出までの種としてのみ使う）。
 
 
 ### 2.8 低スペック動作（2026-12-14 追加、要件書 §8.5）
@@ -543,20 +546,19 @@ SmartScreenの案内を `PORTABLE.md` に明記する。
 - `AutoTierController`: CPU 85%以上／メモリ圧迫0.85以上／エンコード過負荷が
   3サンプル続くと一段下げ、CPU 60%未満かつメモリ圧迫0.7未満が10サンプル
   続くと一段戻す（開始時／手動ティアが上限）。手動ロック中は変更しない。
-  戻り値 `{tier, reason, changed}` の理由をUIに表示し `currentTierReason` へ保存する。
+  戻り値 `{tier, reason, changed}` の理由はmain実行時状態としてUIに表示し、保存しない。
 - 低スペックプリセット `lowSpecPreset()`: 低ティア＋`heavyEffectsOff`。
   未使用サブシステム停止は §2.6 の電源管理と組み合わせる。
 - `pluginLoadWarning(slotCount, tier)`: 警告目安超過で警告文を返すのみ。
   プラグインの禁止・自動無効化はしない（10段以上要件は不変）。
 - 設定項目（プロファイル `settings`、旧プロファイルは既定値マージで移行）:
   `qualityTier`（`'auto'` 既定／ティア固定）、`qualityTierLocked`、
-  `heavyEffectsOff`、`detectedCores`、`detectedRamGB`、`detectedGpu`、
-  `detectedHwEncoder`、`machineDetected`、`currentTierReason`。
+  `heavyEffectsOff` のみ。検出値・変更理由は実行時状態。
 - 状態ラベル: 純モジュール＋単体テスト＋マシン検出IPC（`machine-info`/`machine-load`）＋
   設定UI（スタジオタブ「低スペック・品質ティア」）＋映像／メーター上限への適用に加え、
   main側の実適用を配線済み（2026-12-14）: エンジンへティア上限適用済みメーターfps＋
   `effectiveQualityTier` 注入、PCMキュー上限のティア連動、通話／共有中の圧力サンプリング
-  （2秒間隔、自動劣化は即時反映＋`currentTierReason` 保存）、bridge stateへ
+  （2秒間隔、自動劣化は即時反映＋理由は実行時表示）、bridge stateへ
   エンコード／プレビュー／メーター／simulcast／サムネイル／アニメーション上限フック
   （`lowSpec`、`heavyEffectsOff` 含む）を公開。レンダラ共有側のフック消費と実エンコード
   適用は**未検証**（共有領域）。熱（サーマル）は測定手段が無く自動劣化の入力に含めない。
@@ -569,7 +571,7 @@ SmartScreenの案内を `PORTABLE.md` に明記する。
 ```
 [入力デバイス/プロセス] --(デバイスレート)--> [48kHzリサンプル]
   マイク(直接入力) ---> 入力プリアンプ -> インサートチェーン(内蔵4種/VST3混在, 最大16段) -> 声バス(モノ)
-  DAW Share --------> (IFループバック入力ペア / プロセスループバック) -> Liveバス(ステレオ)
+  ミキサー入力 -----> (IFループバック入力ペア / プロセスループバック) -> Liveバス(ステレオ)
   アプリ/画面/システム -> WASAPIプロセスループバック(自プロセス除外) -> Liveバス
 仮想ミキサー(アプリ内): ソース毎フェーダー/メーター/ミュート/ソロ/パン/ルーティング/モニタリング/マスター
 送信: 声(モノ) + Mix(ステレオ) 別トラック優先 / 単一ステレオバス
@@ -609,7 +611,7 @@ SmartScreenの案内を `PORTABLE.md` に明記する。
 | VST3（スキャン・classId再解決・最大16段・部分バイパス・ブラックリスト・レイテンシ合算） | `src/studio/Vst3Host.ts` |
 | 48kHzリサンプル | `src/studio/Resampler.ts` |
 | 音声必須条件（プロセスループバック・無音警告・レイテンシ補正・publish計画・相対パス） | `src/studio/AudioPolicy.ts` |
-| DAW Share入力定義・ASIO盲点 | `src/studio/DawShare.ts`, `WindowsAudio.ts` |
+| ミキサー入力分類・ASIO盲点 | `src/studio/WindowsAudio.ts`, `ProfileStore.ts`（旧`dawShare`移行） |
 | ステレオ検証（左右テスト信号） | `src/studio/StereoCheck.ts` |
 | Discord（Bot操作・DAVE必須・セットアップ・招待URL・能力マトリクス・キャッシュ） | `src/studio/DiscordCapabilities.ts`, `DiscordCache.ts`, `DiscordSetup.ts`, `src/main/DiscordBotAdapter.ts`, `StudioSecrets.ts`（ブリッジモジュールは削除済み） |
 | 電源管理（通話外は全非アクティブ） | `src/studio/Activity.ts` |
@@ -731,11 +733,12 @@ SmartScreenの案内を `PORTABLE.md` に明記する。
   .po残存）とテーマ変数再生成（`--discovery-card-*`）は未了で、生成系の
   実行環境（Node 26+pnpm）で実施する。
 
-- 未配線設定（保存のみ・UIに明記、効いているふりをしない）:
-  `deviceSampleRate`（エンジンはデバイスレート追従固定）、
-  （全体バイパスの正は `voiceFx.bypassed` のみでエンジン配線済み。旧 `settings.voiceFxBypassed` は移行時に一度だけ勝ち、その後削除。声チェーンDry/Wetは2026-12-15削除済みで、旧実効値は `voiceFx.legacyDryWet` 退避のみ・不適用）、
-  `screenShareAppAudio`（範囲クロップは配線済み）、
-  旧`mixerShowInserts/Sends/Io/State`（互換保持のみ、全セクション常時表示）。
+- 削除済み旧設定（移行時に読み取り後削除、保存継続しない）:
+  `deviceSampleRate`、`screenShareAppAudio`、旧`mixerShowInserts/Sends/Io/State`、
+  `mixerWindowConfigs`、マシン検出値、`currentTierReason`、音声共有旧宛先・
+  トラック名、全 `legacy*` バックアップ（プリセットJSON内含む。旧パン深度は
+  バランストリム＋ゲインへ畳み込んで音を保持）。
+  （全体バイパスの正は `voiceFx.bypassed` のみでエンジン配線済み。旧 `settings.voiceFxBypassed` は移行時に一度だけ勝ち、その後削除。声チェーンDry/Wetは2026-12-15削除済みで、旧実効値は削除・不適用）。
   レンダラ共有側の低スペックフック消費・実エンコード適用も未検証（§2.8）。
 
 未検証の組み合わせは「未検証」と表示し、実測のない数値主張をしない。
@@ -889,7 +892,7 @@ SmartScreenの案内を `PORTABLE.md` に明記する。
 
 - 2026-12-14: 整合性監査・バグ検閲第二巡（Area C）。Discord公式Change Log
   照合で、2026-02-23以降ピン留めに専用権限 `PIN_MESSAGES`（`1<<51`）が
-  必要なのに能力マトリクス・招待プリセット・事前チェックが旧
+  必要なのに能力マトリクス・当時の招待プリセット・事前チェックが旧
   `ManageMessages` 前提だった問題を修正（`discord.js` 下限 `^14.22.0`、
   回帰テスト追加）。ボイス受信が `selfDeaf: true` で無音化していた問題、
   ログイン失敗時の半開Gatewayセッション漏れ、チャンネル編集の部分適用、
@@ -969,7 +972,7 @@ SmartScreenの案内を `PORTABLE.md` に明記する。
 - 信号順序（直接入力）: 入力→入力プリアンプ→インサートチェーン→Mute→
   フェーダー→Pan→Sends（ポストフェーダー固定、2026-12-15にPre/Post切替削除。
   全てミキサーを通る前提で、センド・メーターともミュート／フェーダー／
-  パン／ソロ後。旧`preFader`／`mixerMeterMode`はlegacy退避のみ不適用、
+  パン／ソロ後。旧`preFader`／`mixerMeterMode`／`mixerWindowConfigs`は移行時に削除し不適用、
   FMPは維持、入力モニターもポストフェーダー経由）→出力割当。
   他経路は入力プリアンプ/フェーダー/パン/ルーティングのみで処理を持たない。
 - パン法則: モノラル／センド／旧バランスはバランス法則、ステレオは
@@ -1040,7 +1043,7 @@ SmartScreenの案内を `PORTABLE.md` に明記する。
 
 - 2026-12-14: ミキサーは分割表示（`--studio-mixer-split-height`でAppLayout縮小、被せない）。割合はドラッグ／キー、保存、ダブルクリック既定45%、上限で通話バー到達。UXライティング適用（設定説明1行、警告=問題→対処、エラー=事象→次操作）。
 
-内蔵4種エディタは外部VST3エディタと挙動を統一した独立ポップアップ窓（`BuiltinEditorPopups.ts` 状態機械＋`ChannelStrip.tsx`）で、スロットID単位に複数同時表示、背景幕なし、再クリック／Enterで前面化（閉じない）、ヘッダードラッグ移動・位置は `pluginEditorPositions` へ保存、×／Esc／メニューで閉じ、並び替え追随・削除／外部置換で自動閉鎖、メニュー／ピッカーは窓より前面（z 1200、窓は1100+正規化z）。共通枠で可視化を最大化し、EQハンドル（ドラッグ周波数/ゲイン、Qは数値/スライダー）、Comp伝達曲線とGR、Limiter天井線とUpward/GR分離表示、Gateしきい値・ヒステリシス帯・開閉ランプを持つ。周波数/時間は対数、ゲインは微細テーパー、数値入力・Alt/ダブルクリック既定値対応（ホイール調整なし）。認証状態は列挙・実体化結果・ベンダーポップアップ・環境ヒント（Waves Central/iLok License Manager検出）のみで示し、Wavesはプラグイン個別、iLokはUSB/マシン/Cloud案内。未認証も一覧・選択可、失敗は永続キャッシュせず再試行、スロットはドライ通過し!バッジ警告。ベンダーパスワード/コードは収集しない。ライセンス等はポータブル範囲外と設定に一度明記。
+内蔵4種エディタは外部VST3エディタと挙動を統一した独立ポップアップ窓（`BuiltinEditorPopups.ts` 状態機械＋`ChannelStrip.tsx`）で、スロットID単位に複数同時表示、背景幕なし、再クリック／Enterで前面化（閉じない）、ヘッダードラッグ移動・位置は `pluginEditorPositions` へ保存し、×／Esc／メニューで閉じ、並び替え追随・削除／外部置換で自動閉鎖、メニュー／ピッカーは窓より前面（z 1200、窓は1100+正規化z）。共通枠で可視化を最大化し、EQハンドル（ドラッグ周波数/ゲイン、Qは数値/スライダー）、Comp伝達曲線とGR、Limiter天井線とUpward/GR分離表示、Gateしきい値・ヒステリシス帯・開閉ランプを持つ。周波数/時間は対数、ゲインは微細テーパー、数値入力・Alt/ダブルクリック既定値対応（ホイール調整なし）。認証状態は列挙・実体化結果・ベンダーポップアップ・環境ヒント（Waves Central/iLok License Manager検出）のみで示し、Wavesはプラグイン個別、iLokはUSB/マシン/Cloud案内。未認証も一覧・選択可、失敗は永続キャッシュせず再試行、スロットはドライ通過し!バッジ警告。ベンダーパスワード/コードは収集しない。ライセンス等はポータブル範囲外と設定に一度明記。
 画面ガタつき対策（2026-12-15）: ミキサー内の全フォーカス（メニュー／検索／数値／改名／警告／内蔵窓）は `focus({preventScroll:true})` とし、入れ子スクローラー（バンク／インサート領域／設定）の自動スクロール跳びを防ぐ。バンク・インサート領域・ピッカー・メニュー・ポップアップ・パネルヘッダーは `scrollbar-gutter: stable`。パネルヘッダーは折り返し禁止＋横スクロール、保存状態は固定幅・等幅数字、Audioトグルは最小幅固定で動的ラベル変化による再折り返しを防ぐ。トラック色パレットは絶対配置の浮動表示。状態: 実装済み（BuiltinEditorPopups単体4件・bun構文・diff確認）、Windows実機の操作感確認未了。
 マスターレイテンシー表示（2026-12-15）: `MasterLatency.ts` が固定桁整形し、`ChannelStrip.tsx` のマスター上部（他ストリップのプリアンプ欄と同高4rem）に推定合計・`PLG／補正`・実測キャプチャ滞留を表示する。`StudioMixerPanel.tsx` がエンジン `latency.path`／`slots` と levels の `captureRingMs`／`tickLateMs` を渡し、ストリップバンクがスロット名へ解決してホバー／aria内訳（キャプチャ・ブロック・プラグイン・補正・再生、ティック遅れ、プラグイン別申告）を作る。等幅数字・固定幅・折り返しなしで値変化によるガタつきを防ぐ。ヘッダー／状態行の重複表示は削除。状態: 実装済み（MasterLatency単体テスト・構文確認）、Windows実機表示確認未了。
 マスターI/O検出集約（2026-12-15）: 同じマスター上部欄（固定高4rem、レイテンシー3行の下）に `MasterIoDetect.ts` 整形の「I/O検出」ボタン＋状態を置く。押下でストリップバンクの `loadShareInputs`（`listShareInputs`: capture／render／processes）を再実行し、声・DAW全ストリップのI/Oセレクタへ同時反映する。各ストリップの再検出ボタンは削除し、未検出注記もマスター上部を案内する。状態は件数 `INn OUTn APPn`（Narrowは `n/n/n`）／検出中／未検出／エラー（!＋前回件数保持、詳細はtitle／aria）で、ボタン幅・行高固定のため状態変化でレイアウトは動かない。設定DAW複数選択の検出ボタンは設定内リスト取得用に残置。状態: 実装済み（MasterIoDetect単体テスト3件・bun構文確認）、Windows実機表示・検出確認未了。
@@ -1236,7 +1239,7 @@ Windows実機・実プラグイン・実Discord未検証。
   `QuickSwitcherConstants.ts`、`fluxer_desktop/src/studio/DiscordBridge.ts`
   （型 `DiscordBridgeConfig`→`DiscordBotConfig`）、OperatorPass
   showcase画像。死に参照grepでは移行コード（`bridgeMappings` 破棄、
-  `masterPan`→`legacyMasterPan`、`discordGainDb`/`voiceFxDryWet`
+  `masterPan`（削除）、`discordGainDb`/`voiceFxDryWet`
   一度勝ち、`busAssignment` 対象解決、保存済み `voice_video` の
   `studio` 移行解決）のみ残存。
 - 保存: `ProfileStore`（revision main所有・単調増加・同一内容
@@ -1248,12 +1251,12 @@ Windows実機・実プラグイン・実Discord未検証。
   `forceScanGeneration`）。レンダラ側は `ProfilePatch.ts` で
   基準revisionとの差分だけ送る。
 - ルーティング／信号: `Types.ts`（`mainOutput`、`MASTER_INSERT_CAPACITY=5`、
-  `legacyMasterPan`、`uiState`、`discord.autoLoginEnabled`）、
+  `uiState`、`discord.autoLoginEnabled`）、
   `Mixer.ts`（main判定はmainOutputフラグ）、
   `ChannelStrip.tsx`（I/O OUT=mainOutputルート、モニター=
   `local-monitor` 非mainルート）、エンジン `config.rs`/`graph.rs`
   （master_slots最大5、フェーダー→インサート→出力、
-  masterPan/legacyMasterPan・旧出力プリアンプ不読、
+  旧masterPan・旧出力プリアンプ不読、
   グラフ計画はrevision＋入力キーでキャッシュしrevision 0は
   キャッシュしない、自プロセスツリー除外 `own_process_id`）。
 - PCMバス: 0=声（別トラック時モノラル）、1=Live/Mixステレオ、
@@ -1264,7 +1267,7 @@ Windows実機・実プラグイン・実Discord未検証。
 - マイク／ティア: `MicDeviceSync.ts`（標準ID↔WASAPI ID同期・
   曖昧バッジ）、`LowSpecCaps.ts`（main単一コントローラのcapsを
   上限として消費、保存値不変、共有/カメラ/ビットレート/キャプチャ枠）。
-- Discord: `DiscordCapabilities.ts`（能力マトリクス・招待プリセット・
+- Discord: `DiscordCapabilities.ts`（能力マトリクス・基本最小権限固定の招待権限・
   PinMessages・階層ガード）、`DiscordCache.ts`（SWR・in-flight集約・
   無効化）、`DiscordBotAdapter.ts`（権限不足は型付き失敗で返す）、
   自動ログイン／通知の独立スイッチと旧導出。
@@ -1326,8 +1329,7 @@ Windows実機・実プラグイン・実Discord未検証。
   実機確認未了。
 - 出力プリアンプ削除＋入力プリアンプ上限+12dB（2026-12-15）:
   ストリップ／バス／マスターの出力プリアンプをUI・エンジン・
-  信号経路から全面削除（旧値は `legacyOutputPreampPercent`／
-  `legacyMasterOutputPreampPercent` へ移行退避のみで不適用、
+  信号経路から全面削除（旧出力プリアンプ値は移行時に削除し不適用、
   プリセット旧値も同様）。入力プリアンプは0%〜398%リニア
   （398%=+12.0dB、既定100%ユニティ、既存%値はゲイン不変で保持、
   ツマミは平方根テーパーでユニティ中央、数値入力・矢印・
@@ -1385,8 +1387,7 @@ Windows実機・実プラグイン・実Discord未検証。
   （直接／`masterDestination: discord-bot`）はLiveへ正規化し、
   既存Liveルートと重なる変換分は二重送り防止で落とす。
   移行は `ProfileStore` で常時正規化し、オーディオ共有先
-  選択は削除して旧値を `legacyAudioShareDestination` へ退避、
-  `audioShareDestination` は `both` 固定。設定UIの共有先・
+  選択と旧宛先・トラック名項目は削除。設定UIの共有先・
   公開トラック名・個別publishも削除し、出力節はMaster OUT
   説明のみ。
 - エンジン: グラフ合算は `master_destinations`（Voice／Live／
@@ -1575,17 +1576,14 @@ Windows実機・実プラグイン・実Discord未検証。
 
 - `StudioTab` のDry/Wetスライダー・数値入力・注記、検索索引の
   Dry/Wetキーワード、ミキサー初期化・プリセット保存での生成を削除。
-  旧プリセット読込は `voiceFx.dryWet`／`legacyDryWet` を
-  `voiceFx.legacyDryWet` 退避のみで不適用。
+  旧プリセット読込は `voiceFx.dryWet`／`legacyDryWet` を削除し不適用。
 - 型・既定値: `VoiceFxChain.dryWet` と既定プロファイルの生成を削除し、
-  `legacyDryWet?`（退避専用）のみ残す。`ProfileStore` 移行は旧実効値
-  （`settings.voiceFxDryWet` 優先、無ければ `voiceFx.dryWet`）を
-  `legacyDryWet` へ移し、ライブ `dryWet` と設定複写を削除する
+  `ProfileStore` 移行は旧Dry/Wet実効値・ライブ `dryWet`・設定複写をすべて削除する
   （冪等、新規生成なし）。
 - エンジン: `EngineConfig.chain_dry_wet`、プロファイル読込、
   `chain_key` の `chainDryWet`、音声ループのチェーン前後ブレンドを
   削除。声チェーン出力は常に完全ウェットで、旧 `dryWet`／
-  `legacyDryWet` 値は再構築も音も変えない。レガシー
+  旧Dry/Wet値は再構築も音も変えない。レガシー
   `GateProcessor` もブレンドなしでゲートゲインのみ適用する。
 - 状態: 実装済み（単体テスト・構文確認）、実機確認未了。
 
@@ -1599,11 +1597,11 @@ Windows実機・実プラグイン・実Discord未検証。
   （`TIER_OWNED_FIXED_SETTING_KEYS`: `meterFps`／`videoWidth`／
   `videoHeight`／`videoFps`／`videoBitrateKbps`）はティア表のみ。
   合計18件（`FIXED_STUDIO_SETTING_KEYS`）を `ProfileStore` 移行が
-  全件 `legacyFixedSettings` へ退避して現行フィールドを削除し、
+  全件、現行フィールドと旧退避を削除し、
   新規プロファイルは生成しない。`StudioIpc` のブリッジ値は定数を参照、
   エンジンは無音警告・電源猶予・別トラック・上限・音楽プリセットを
   固定値で持ち、`meterFps` はティア注入のみ。ソース毎の旧
-  `silenceThresholdDb` は `legacySilenceThresholdDb` 退避のみ。
+  `silenceThresholdDb` と旧退避は削除。
   設定UI・検索に固定項目の操作は無い。契約テストが18件全件の
   移行・現行フィールド不在・消費側定数参照を検証する。
 - `qualityTierLocked` / `heavyEffectsOff`、フリーズ、
@@ -1614,10 +1612,9 @@ Windows実機・実プラグイン・実Discord未検証。
   適用、型の現行 `groupId`／`mixerVcaGainDb` を削除。移行は分離保存形
   （マーカー有効）で `gainDb + offset` を-60〜+12dBクランプして
   焼き込み、二重保存形（マーカー無し）は `gainDb` を変えない。
-  旧値は `legacyGroupId`／`legacyMixerVcaGainDb`／
-  `legacyMixerVcaOffsetMigrated` へ退避のみ・未適用で、再移行しても
+  旧グループ・オフセット・退避は削除・未適用で、再移行しても
   二重焼き込みしない。旧プリセット（`vcaGainDb`）読込も焼き込み＋
-  退避、新規プリセットは保存しない。状態: 実装済み（契約テスト）、
+  削除、新規プリセットは保存しない。状態: 実装済み（契約テスト）、
   実機未検証。
 - Discord: `notificationsEnabled` 単一トグルが通知配信と
   起動時自動ログインを制御。`autoLoginEnabled` は型・既定値・
@@ -1647,7 +1644,7 @@ Windows実機・実プラグイン・実Discord未検証。
   旧シーン関連値（`scenes`／`activeSceneId`／`screenShareSceneSource`／
   `sceneWidth`等）は型・既定・UIを削除し、`ProfileStore` が読み捨てる。
 - 残す: 標準音量とミキサーゲイン（別段）、画質の文脈別入口（同一状態）、VST3読み込み
-  管理（割当はミキサー）。`audioShareDestination` は直接出力化で削除（退避のみ）。
+  管理（割当はミキサー）。音声共有旧宛先・トラック名は直接出力化で削除。
 - 状態: 実装済み（構文確認）、実機確認未了。
 
 - Discordボイス送受信監査（2026-12-15）: `joinDiscordVoice`は
@@ -1700,5 +1697,37 @@ Windows実機・実プラグイン・実Discord未検証。
   レンダラ `LowSpecCaps` とmain bridgeも同名で受け渡す。
 - 旧プロファイルのトップレベルシーン値は既知キーでないため読み捨て、
   再保存しない。旧 `sceneWidth`／`sceneHeight`／`sceneFps`／
-  `screenShareSceneSource` 設定値は `legacyFixedSettings` 退避のみ。
+  `screenShareSceneSource` 設定値は移行時に削除。
 - 状態: 実装済み（移行・順序・契約テスト、構文確認）、実機確認未了。
+
+### DAW共有専用構造削除（2026-12-15）
+
+- `profile.dawShare`、`settings.dawChannelPairStart`、`DawShare.ts`、
+  設定のDAW・アプリ入力専用節・複数選択・プリセット・ガイド、
+  `apply-daw-share-preset`／`apply-multiple-share-inputs` IPCと
+  preload APIを削除した。代替は (1) ミキサー入力ストリップの
+  I/O（In）で選ぶ汎用ミキサー入力（`kind: 'mixer-input'`、
+  `input-1`／`input-2`…、①入力デバイス②出力ループバック
+  ③アプリ出力）、(2) 音声共有の指定アウトプット
+  （`settings.audioShareOutput`、画面なし直接共有）のみ。
+- 選択の単一の正は各ソース自身の
+  `inputGroup`/`inputKind`/`deviceId`/`targetProcessId`/
+  `targetProcessName`/`deviceName`/`channelPairStart`。
+  設定の「ミキサー入力」節はソース毎モノラル／チャンネルペアと
+  案内のみで、選択はミキサーI/O、音声共有指定はピッカー／
+  ミキサーAudio。
+- キャプチャ経路・警告・除外は維持: IFループバックペア
+  （ASIO排他でも聞こえる）、出力ループバック、プロセス
+  ループバック（子プロセス含む・自ツリー除外・PID再利用拒否）、
+  無音警告＋ASIO盲点案内、レンダーループバック自己
+  キャプチャの実効ゲイン上限、音声共有／画面共有直接音声との
+  二重防止（同一出力のミキサー入力のみ抑制）。
+- 移行: `ProfileStore.migrateLegacyDawShareProfile` が旧
+  `dawShare.inputs[]`／スカラーと `daw-share(-N)` ソースを
+  `input-N` へ変換し、ストリップ・ルート（`route-daw-live`→
+  `route-input-live`）・全体チャンネルペア（各ソースへ畳む）・
+  音声共有指定継承を保持して、`dawShare`／
+  `dawChannelPairStart` を再保存しない。エンジンも未移行
+  プロファイルを直接受けた場合は同じ変換で合成する。
+- 状態: 実装済み（移行・エンジン・UI単体テスト、構文確認）、
+  実機確認未了。
