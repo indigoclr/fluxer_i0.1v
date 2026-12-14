@@ -1238,3 +1238,17 @@ button.slotEmpty:hover { background: #222224; color: var(--strip-muted); border-
 .paramClip{color:#e5392e;font-weight:800}
 .paramValue{width:4rem;background:#1b1b1d;color:inherit;border:1px solid var(--strip-border)}
 .paramUnit{width:1.5rem;color:var(--strip-muted)}
+
+/* Operation feel: grab feedback, hover affordance, no layout shift. */
+.faderTrack:hover .faderCap { background: #5a5a5e; }
+.faderDragging { cursor: grabbing; }
+.faderDragging .faderCap { background: #6a6a6e; outline: 0.0625rem solid #d9d9d9; }
+.slotAdd { margin-inline-start: auto; opacity: 0; font-weight: 700; }
+button.slotEmpty:hover .slotAdd, button.slotEmpty:focus-visible .slotAdd { opacity: 1; }
+.slot:hover { background: #454548; }
+button.slotEmpty:hover { background: #222224; }
+.stateButton:active, .miniToggle:active, .viewToggle:active { transform: translateY(0.0625rem); }
+.panKnob, .preampKnob { cursor: ns-resize; touch-action: none; }
+.panKnob:hover, .preampKnob:hover { background: #4b4b4e; }
+button.panReadout:hover, button.preampReadout:hover { text-decoration: underline; }
+@media (prefers-reduced-motion: reduce) { .stateButton:active, .miniToggle:active, .viewToggle:active { transform: none; } }
