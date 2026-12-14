@@ -88,7 +88,7 @@ impl Settings {
 /// designated audio-share output (`settings.audioShareOutput`,
 /// source_id empty). Each mixer input owns its strip and routes;
 /// there is no shared/mirrored input strip.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct CaptureInputConfig {
     /// Mixer source id (input-1, input-2, ...); empty for the
     /// designated audio-share output, which has no strip.
@@ -191,8 +191,14 @@ pub const FEEDBACK_LOOP_GAIN_CAP_DB: f32 = -12.0;
 #[derive(Clone, Debug)]
 pub struct EngineConfig {
     /// Profile save revision (main-owned, bumped every save).
-    /// 0 = absent/hand-built; graph plan caching keys on it.
+    /// 0 = absent/hand-built.
     pub revision: u64,
+    /// Monotonic configure sequence from Electron, separate from
+    /// the persisted revision: deferred drag edits configure the
+    /// engine before their disk write bumps the revision, so the
+    /// graph plan must key on this (falling back to revision only
+    /// for senders that do not carry a sequence).
+    pub configure_sequence: u64,
     pub routes: Vec<RouteConfig>,
     pub slots: Vec<SlotConfig>,
     /// Master insert chain (profile.masterInserts): exactly 5 slots
@@ -228,6 +234,7 @@ impl Default for EngineConfig {
     fn default() -> Self {
         Self {
             revision: 0,
+            configure_sequence: 0,
             routes: Vec::new(),
             slots: Vec::new(),
             master_slots: Vec::new(),
@@ -722,6 +729,10 @@ impl EngineConfig {
         }
         config.own_process_id = profile.get("ownProcessId").and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok());
         config.revision = profile.get("revision").and_then(Value::as_u64).unwrap_or(0);
+        config.configure_sequence = profile
+            .get("configureSequence")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
         config
     }
 
@@ -812,11 +823,6 @@ impl EngineConfig {
         route.from_id == route.to_id || self.route_path(&route.to_id, &route.from_id).is_some()
     }
 
-    /// First mixer input id (input-1 in a migrated profile), if any.
-    pub fn first_mixer_input_id(&self) -> Option<&str> {
-        self.mixer_inputs.first().map(|input| input.source_id.as_str())
-    }
-
     /// True when this mixer input captures a render endpoint and
     /// reaches a send destination or the local monitor, closing
     /// the self-capture cycle (see render_loopback_self_capture).
@@ -824,8 +830,7 @@ impl EngineConfig {
     /// destination does not cap the other inputs.
     fn render_loopback_source_self_captures(&self, source_id: &str) -> bool {
         // reaches_destination follows bus hops and MasterIN
-        // routing labels, and keeps the legacy empty-route canonical
-        // path (first mixer input -> Live) capped too.
+        // routing labels; empty routes reach nothing.
         self.reaches_destination(
             source_id,
             &["fluxer-live", "fluxer-voice", "local-monitor"],
@@ -994,14 +999,8 @@ impl EngineConfig {
                 || (destinations.contains(&"discord-bot")
                     && matches!(subset, "fluxer-voice" | "fluxer-live"))
         };
-        if self.routes.is_empty() {
-            if from == "voice-mic" {
-                return wanted("fluxer-voice");
-            }
-            let first_input = self.first_mixer_input_id() == Some(from)
-                || (self.mixer_inputs.is_empty() && from == "input-1");
-            return first_input && wanted("fluxer-live");
-        }
+        // Empty route table = silence: no canonical paths are
+        // synthesized, so nothing reaches any destination.
         let mut visited: Vec<&str> = vec![from];
         let mut stack: Vec<&str> = vec![from];
         while let Some(node) = stack.pop() {
@@ -1022,6 +1021,59 @@ impl EngineConfig {
             }
         }
         false
+    }
+
+    /// True when voice-mic audibly reaches the transmitted
+    /// master (Voice or Live label alike; label-independent).
+    /// Latency compensation aligns other inputs to the voice
+    /// chain only then; with voice unrouted/muted/inactive the
+    /// other inputs must not be delayed for a silent chain.
+    pub fn voice_reaches_master(&self) -> bool {
+        if self.voice_strip.inactive || self.voice_strip.muted {
+            return false;
+        }
+        let gains = self.effective_route_gains();
+        // Walk from voice-mic over audible routes; a route whose
+        // destination label is Voice/Live enters the master.
+        let mut visited: Vec<&str> = vec!["voice-mic"];
+        let mut stack: Vec<&str> = vec!["voice-mic"];
+        while let Some(node) = stack.pop() {
+            for (index, route) in self.routes.iter().enumerate() {
+                if route.from_id != node {
+                    continue;
+                }
+                if gains.get(index).copied().flatten().is_none_or(|gain| gain <= -60.0) {
+                    continue;
+                }
+                match route.destination() {
+                    "fluxer-voice" | "fluxer-live" => return true,
+                    "" | "local-monitor" => {}
+                    bus => {
+                        let strip = self.node_strip(bus);
+                        if strip.is_some_and(|strip| strip.inactive || strip.muted) {
+                            continue;
+                        }
+                        if !visited.contains(&bus) {
+                            visited.push(bus);
+                            stack.push(bus);
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Input-side latency compensation in frames: voice-chain
+    /// declared latency + user offset, applied to non-voice
+    /// inputs (never to a routing label), and only while voice
+    /// actually reaches the master.
+    pub fn compensation_frames(&self, voice_latency_samples: u32) -> usize {
+        if !self.voice_reaches_master() {
+            return 0;
+        }
+        voice_latency_samples as usize
+            + (self.settings.latency_compensation_ms.max(0.0) * 48.0) as usize
     }
 
     /// Routing-aware capture need: a source is captured when the
@@ -1054,9 +1106,9 @@ impl EngineConfig {
     /// Capture need for one mixer input: its own strip
     /// inactive (track-off) always releases it, the monitor UI /
     /// mic test wakes every input, otherwise it captures only
-    /// while a send it reaches is live. Screen-share audio
-    /// direct keeps every mixer input out of the master (double
-    /// prevention), so routing alone does not wake capture then.
+    /// while a send it reaches is live. Screen-share direct
+    /// suppresses only the input capturing the same output
+    /// identity; other inputs keep capturing and sounding.
     pub fn mixer_input_capture_needed(&self, activity: &Activity, source_id: &str) -> bool {
         if self.node_strip(source_id).is_some_and(|strip| strip.inactive) {
             return false;
@@ -1064,7 +1116,11 @@ impl EngineConfig {
         if activity.studio_ui_visible || activity.mic_test_monitor {
             return true;
         }
-        if activity.screen_share_audio_direct {
+        if self
+            .screen_share_suppressed_source_ids(activity)
+            .iter()
+            .any(|id| id == source_id)
+        {
             return false;
         }
         (activity.in_call || activity.live_sharing || activity.discord_sending)
@@ -1072,6 +1128,24 @@ impl EngineConfig {
                 source_id,
                 &["fluxer-voice", "fluxer-live", "local-monitor"],
             )
+    }
+
+    /// Mixer source ids capturing the same output as the live
+    /// screen-share direct audio (identity carried by activity).
+    /// Unknown identity suppresses nothing: guessing would mute
+    /// unrelated inputs and stop their capture.
+    pub fn screen_share_suppressed_source_ids(&self, activity: &Activity) -> Vec<String> {
+        if !activity.screen_share_audio_direct {
+            return Vec::new();
+        }
+        let Some(identity) = &activity.screen_share_output else {
+            return Vec::new();
+        };
+        self.mixer_inputs
+            .iter()
+            .filter(|input| Self::same_output(identity, input))
+            .map(|input| input.source_id.clone())
+            .collect()
     }
 
     /// Mixer inputs to capture for this activity, profile order.
@@ -1289,13 +1363,9 @@ impl EngineConfig {
         gains
     }
 
-    /// Route gain if an enabled, unmuted route exists; None = not routed.
-    /// Missing route table (legacy) defaults to routed at unity for the
-    /// canonical paths so old profiles keep sounding.
+    /// Route gain if an enabled, unmuted route exists; None = not
+    /// routed. An empty route table is silence, never a default.
     pub fn route_gain(&self, from: &str, to: &str) -> Option<f32> {
-        if self.routes.is_empty() {
-            return Some(0.0);
-        }
         let index = self.routes.iter().position(|r| r.from_id == from && r.to_id == to)?;
         self.effective_route_gains()[index]
     }
@@ -1428,13 +1498,18 @@ pub fn validate_process_loopback_target(
     Ok(())
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Activity {
     pub in_call: bool,
     pub live_sharing: bool,
     /// Screen-share audio specifically; wins over audio-share
     /// direct output (only one direct share track sounds).
     pub screen_share_audio_direct: bool,
+    /// Identity of the output the screen-share direct audio is
+    /// capturing (same selection shape as a mixer input), when
+    /// the renderer knows it. Only a mixer input capturing this
+    /// exact output is suppressed; absent = suppress nothing.
+    pub screen_share_output: Option<CaptureInputConfig>,
     pub discord_sending: bool,
     pub studio_ui_visible: bool,
     /// Dynamic display (meters/GR/diagnostics) actually on screen.
@@ -1462,6 +1537,9 @@ impl Activity {
             in_call: bool_of(value.get("inCall"), false),
             live_sharing: bool_of(value.get("liveSharing"), false),
             screen_share_audio_direct: bool_of(value.get("screenShareAudioDirect"), false),
+            screen_share_output: value
+                .get("screenShareAudioOutput")
+                .and_then(parse_capture_input),
             discord_sending: bool_of(value.get("discordSending"), false),
             studio_ui_visible: bool_of(value.get("studioUiVisible"), false),
             // Older Electron builds omit metersVisible: fall back to
@@ -1546,7 +1624,7 @@ mod tests {
         assert_eq!(config.route_gain("input-1", "live-bus"), Some(-6.0));
         assert_eq!(config.route_gain("input-2", "live-bus"), None);
         assert_eq!(config.route_gain("voice-mic", "fluxer-voice"), None);
-        assert_eq!(EngineConfig::default().route_gain("input-1", "live-bus"), Some(0.0));
+        assert_eq!(EngineConfig::default().route_gain("input-1", "live-bus"), None);
     }
 
     #[test]
@@ -2082,7 +2160,24 @@ mod tests {
             screen_share_audio_direct: true,
             ..Default::default()
         };
-        assert!(!config.any_mixer_input_capture_needed(&screen_direct));
+        // Unknown screen-share output identity suppresses
+        // nothing (never every input): capture continues.
+        assert!(config.any_mixer_input_capture_needed(&screen_direct));
+        assert!(config.screen_share_suppressed_source_ids(&screen_direct).is_empty());
+        // Same output identity suppresses exactly that input.
+        let same = Activity::from_value(&json!({
+            "inCall": true, "liveSharing": true, "screenShareAudioDirect": true,
+            "screenShareAudioOutput": {"inputKind": "asio-loopback", "deviceId": "{if-1}", "channelPairStart": 0}
+        }));
+        assert_eq!(config.screen_share_suppressed_source_ids(&same), vec!["input-1".to_string()]);
+        assert!(!config.any_mixer_input_capture_needed(&same));
+        // A different output identity suppresses nothing.
+        let other = Activity::from_value(&json!({
+            "inCall": true, "liveSharing": true, "screenShareAudioDirect": true,
+            "screenShareAudioOutput": {"inputKind": "asio-loopback", "deviceId": "{if-2}", "channelPairStart": 0}
+        }));
+        assert!(config.screen_share_suppressed_source_ids(&other).is_empty());
+        assert!(config.any_mixer_input_capture_needed(&other));
         // Separate tracks are fixed ON in code (no setting field
         // exists to fold Voice into Live); stale profile values
         // are simply unread. Destination routing stays changeable:
@@ -2133,17 +2228,50 @@ mod tests {
             .map(|input| input.source_id.as_str())
             .collect();
         assert_eq!(needed, vec!["input-1", "input-3"]);
-        // Legacy empty routes: voice->Voice, first input->Live,
-        // later inputs reach nothing.
+        // Empty routes = silence: nothing reaches a destination.
         let legacy = EngineConfig::from_profile(&json!({
             "sources": [
                 {"id":"input-1","kind":"mixer-input","inputKind":"asio-loopback","deviceId":"{if-1}"},
                 {"id":"input-2","kind":"mixer-input","inputKind":"asio-loopback","deviceId":"{if-2}"}
             ]
         }));
-        assert!(legacy.reaches_destination("voice-mic", &["fluxer-voice"]));
-        assert!(legacy.reaches_destination("input-1", &["fluxer-live"]));
+        assert!(!legacy.reaches_destination("voice-mic", &["fluxer-voice"]));
+        assert!(!legacy.reaches_destination("input-1", &["fluxer-live"]));
         assert!(!legacy.reaches_destination("input-2", &["fluxer-live"]));
+        assert!(!legacy.voice_reaches_master());
+        assert_eq!(legacy.compensation_frames(480), 0);
+    }
+
+    #[test]
+    fn compensation_is_label_independent_and_needs_voice_at_master() {
+        // Voice via Live label still reaches the master.
+        let live_label = EngineConfig::from_profile(&json!({
+            "settings": {"latencyCompensationMs": 10},
+            "routes": [{"id":"v","fromId":"voice-mic","toId":"master-in","masterDestination":"fluxer-live","enabled":true,"gainDb":0}]
+        }));
+        assert!(live_label.voice_reaches_master());
+        assert_eq!(live_label.compensation_frames(480), 480 + 480);
+        // Voice via a bus to Voice label.
+        let via_bus = EngineConfig::from_profile(&json!({
+            "routes": [
+                {"id":"a","fromId":"voice-mic","toId":"voice-bus","enabled":true,"gainDb":0},
+                {"id":"b","fromId":"voice-bus","toId":"master-in","masterDestination":"fluxer-voice","enabled":true,"gainDb":0}
+            ]
+        }));
+        assert!(via_bus.voice_reaches_master());
+        // Monitor-only voice does not delay other inputs.
+        let cue_only = EngineConfig::from_profile(&json!({
+            "settings": {"latencyCompensationMs": 10},
+            "routes": [{"id":"v","fromId":"voice-mic","toId":"master-in","masterDestination":"local-monitor","enabled":true,"gainDb":0}]
+        }));
+        assert!(!cue_only.voice_reaches_master());
+        assert_eq!(cue_only.compensation_frames(480), 0);
+        // Muted voice strip / muted route: no compensation.
+        let muted = EngineConfig::from_profile(&json!({
+            "strips": [{"sourceId":"voice-mic","muted":true}],
+            "routes": [{"id":"v","fromId":"voice-mic","toId":"master-in","masterDestination":"fluxer-voice","enabled":true,"gainDb":0}]
+        }));
+        assert_eq!(muted.compensation_frames(480), 0);
     }
 
     #[test]
