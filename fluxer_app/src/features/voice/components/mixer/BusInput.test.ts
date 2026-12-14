@@ -6,9 +6,9 @@ import {busInputCandidates, setBusInput, type BusRouteLike} from './BusInput';
 const profile = (routes: Array<BusRouteLike>) => ({
 	sources: [
 		{id: 'voice-mic', name: 'Voice Mic'},
-		{id: 'daw-share', name: 'DAW Share'},
+		{id: 'input-1', name: 'Input 1'},
 	],
-	strips: [{sourceId: 'voice-mic'}, {sourceId: 'daw-share'}],
+	strips: [{sourceId: 'voice-mic'}, {sourceId: 'input-1'}],
 	buses: [
 		{id: 'live-bus', name: 'Live'},
 		{id: 'mix-bus', name: 'Mix'},
@@ -20,13 +20,13 @@ describe('bus input selector (routes into the bus)', () => {
 	it('lists strips and buses (including itself) with checked/main state', () => {
 		const candidates = busInputCandidates(
 			profile([
-				{id: 'r1', fromId: 'daw-share', toId: 'live-bus', enabled: true, gainDb: 0, mainOutput: true},
+				{id: 'r1', fromId: 'input-1', toId: 'live-bus', enabled: true, gainDb: 0, mainOutput: true},
 				{id: 'r2', fromId: 'voice-mic', toId: 'live-bus', enabled: true, gainDb: -6, muted: true},
 			]),
 			'live-bus',
 		);
-		expect(candidates.map((c) => c.id)).toEqual(['voice-mic', 'daw-share', 'live-bus', 'mix-bus']);
-		expect(candidates.find((c) => c.id === 'daw-share')).toMatchObject({checked: true, mainOutput: true});
+		expect(candidates.map((c) => c.id)).toEqual(['voice-mic', 'input-1', 'live-bus', 'mix-bus']);
+		expect(candidates.find((c) => c.id === 'input-1')).toMatchObject({checked: true, mainOutput: true});
 		// Muted incoming route is not an audible bus input.
 		expect(candidates.find((c) => c.id === 'voice-mic')?.checked).toBe(false);
 		expect(candidates.find((c) => c.id === 'live-bus')?.name).toContain('自身');
@@ -45,10 +45,10 @@ describe('bus input selector (routes into the bus)', () => {
 
 	it('checking reuses a parked route, preserving gain above the floor', () => {
 		const routes: Array<BusRouteLike> = [
-			{id: 'r1', fromId: 'daw-share', toId: 'live-bus', enabled: false, gainDb: -60, muted: true, pan: 0.5},
+			{id: 'r1', fromId: 'input-1', toId: 'live-bus', enabled: false, gainDb: -60, muted: true, pan: 0.5},
 			{id: 'r2', fromId: 'mix-bus', toId: 'live-bus', enabled: false, gainDb: -9},
 		];
-		setBusInput(routes, 'daw-share', 'live-bus', true, () => 'unused');
+		setBusInput(routes, 'input-1', 'live-bus', true, () => 'unused');
 		setBusInput(routes, 'mix-bus', 'live-bus', true, () => 'unused');
 		// -inf parked route is raised so the assignment is audible; pan kept.
 		expect(routes[0]).toMatchObject({enabled: true, muted: false, gainDb: 0, pan: 0.5});
@@ -58,12 +58,12 @@ describe('bus input selector (routes into the bus)', () => {
 
 	it('unchecking disables and demotes a main-output route, keeping it', () => {
 		const routes: Array<BusRouteLike> = [
-			{id: 'r1', fromId: 'daw-share', toId: 'live-bus', enabled: true, gainDb: -3, mainOutput: true},
+			{id: 'r1', fromId: 'input-1', toId: 'live-bus', enabled: true, gainDb: -3, mainOutput: true},
 		];
-		setBusInput(routes, 'daw-share', 'live-bus', false, () => 'unused');
+		setBusInput(routes, 'input-1', 'live-bus', false, () => 'unused');
 		expect(routes[0]).toMatchObject({enabled: false, mainOutput: false, gainDb: -3});
 		// Re-checking restores audibility from the same route.
-		setBusInput(routes, 'daw-share', 'live-bus', true, () => 'unused');
+		setBusInput(routes, 'input-1', 'live-bus', true, () => 'unused');
 		expect(routes[0]).toMatchObject({enabled: true, gainDb: -3});
 		expect(routes).toHaveLength(1);
 	});
