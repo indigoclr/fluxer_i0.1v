@@ -179,7 +179,6 @@ function seedChannelHeader(hint: Record<string, unknown>, header: unknown): void
 	if (!isRecord(header)) return;
 	hint.cfv = flag(header.favoritesVisible);
 	hint.cst = flag(header.staffToolsVisible);
-	hint.cuv = flag(header.updaterVisible);
 }
 
 function seedFriends(hint: Record<string, unknown>, friends: unknown): void {
@@ -250,7 +249,6 @@ function dmRootShellHint(accountKey: string, now: number): Record<string, unknow
 		cma: UNSET_ACTION_COUNT,
 		cfv: 1,
 		cst: 0,
-		cuv: 0,
 		ml: 0,
 		co: 3,
 		com: 2,
