@@ -7,7 +7,6 @@ import RuntimeConfig from '@app/features/app/state/RuntimeConfig';
 import {
 	INSTANCE_WITHOUT_HTTPS_DESCRIPTOR,
 	MEDIA_NEEDS_HTTPS_DESCRIPTOR,
-	VOLUME_DESCRIPTOR,
 } from '@app/features/i18n/utils/CommonMessageDescriptors';
 import {getCachedNumberFormat} from '@app/features/i18n/utils/IntlCache';
 import {KeybindRecorder} from '@app/features/input/components/KeybindRecorder';
@@ -141,16 +140,45 @@ const resolvePushToTalkReleaseDelayInput = (
 		Math.abs(option.value - valueInMs) < Math.abs(nearest.value - valueInMs) ? option : nearest,
 	).value;
 };
-const INPUT_AND_OUTPUT_DESCRIPTOR = msg({
-	message: 'Input and output',
+const INPUT_DESCRIPTOR = msg({
+	message: 'Input',
+	comment: 'Subsection title in the voice tab. Keep it concise.',
+});
+const OUTPUT_DESCRIPTOR = msg({
+	message: 'Output',
 	comment: 'Subsection title in the voice tab. Keep it concise.',
 });
 
 interface VoiceTabProps {
 	voiceSettings: typeof VoiceSettings;
+	/** Studio audio sections embedded at their signal-flow stage (desktop). */
+	inputExtras?: React.ReactNode;
+	processingExtras?: React.ReactNode;
+	outputExtras?: React.ReactNode;
+	testExtras?: React.ReactNode;
 }
 
-export const VoiceTab: React.FC<VoiceTabProps> = observer(({voiceSettings}) => {
+export const VoiceChannelSettingsSection: React.FC<{voiceSettings: typeof VoiceSettings}> = observer(
+	({voiceSettings}) => (
+		<SettingsTabSection title={<Trans>Voice channels</Trans>} data-flx="user.voice-tab.voice-channels-section">
+			<Switch
+				label={<Trans>Show connection IDs</Trans>}
+				description={
+					<Trans>
+						Show the ID of each voice connection next to people in calls and in voice channels. With it off, each
+						device shows its type.
+					</Trans>
+				}
+				value={voiceSettings.showVoiceConnectionId}
+				onChange={(value) => VoiceSettingsCommands.update({showVoiceConnectionId: value})}
+				data-flx="user.voice-tab.voice-channels-section.switch.show-connection-ids"
+			/>
+		</SettingsTabSection>
+	),
+);
+
+export const VoiceTab: React.FC<VoiceTabProps> = observer(
+	({voiceSettings, inputExtras, processingExtras, outputExtras, testExtras}) => {
 	const {i18n} = useLingui();
 	const formatPercentage = useCallback(
 		(value: number) => formatRoundedPercentage(getFormattingLocale(), value),
@@ -407,7 +435,6 @@ export const VoiceTab: React.FC<VoiceTabProps> = observer(({voiceSettings}) => {
 			{renderStereoMicrophoneSwitch('user.voice-tab.render-custom-profile.switch.set-stereo-microphone')}
 		</div>
 	);
-	const devicesSectionTitle = i18n._(INPUT_AND_OUTPUT_DESCRIPTOR);
 	const mediaBlocked = isInsecureBrowserContext();
 	let deviceNotice: React.ReactNode = null;
 	if (inputDevices.length === 0 && permissionStatus !== 'loading') {
@@ -466,7 +493,8 @@ export const VoiceTab: React.FC<VoiceTabProps> = observer(({voiceSettings}) => {
 	}
 	return (
 		<>
-			<SettingsTabSection title={devicesSectionTitle} data-flx="user.voice-tab.devices-section">
+			{/* Signal flow: input -> processing -> mixer/routing -> output -> test. */}
+			<SettingsTabSection title={i18n._(INPUT_DESCRIPTOR)} data-flx="user.voice-tab.input-section">
 				{deviceNotice}
 				<CompactComboboxRow
 					label={i18n._(VOICE_INPUT_DEVICE_DESCRIPTOR)}
@@ -478,24 +506,6 @@ export const VoiceTab: React.FC<VoiceTabProps> = observer(({voiceSettings}) => {
 					dataFlx="user.voice-tab.select.input-device-change"
 					data-flx="user.user-voice-tab.voice-tab.compact-combobox-row.input-device-change"
 				/>
-				<CompactComboboxRow
-					label={i18n._(VOICE_OUTPUT_DEVICE_DESCRIPTOR)}
-					description={
-						!canSelectOutputDevice ? (
-							<Trans>Voice uses your system output device in this browser. Change it in your system settings.</Trans>
-						) : null
-					}
-					value={effectiveOutputDeviceId}
-					options={outputDeviceOptions}
-					disabled={!canSelectOutputDevice}
-					onChange={(value) => VoiceSettingsCommands.update({outputDeviceId: value})}
-					controlWidth="wide"
-					menuMinWidth={280}
-					dataFlx="user.voice-tab.select.update"
-					data-flx="user.user-voice-tab.voice-tab.compact-combobox-row.update"
-				/>
-			</SettingsTabSection>
-			<SettingsTabSection title={i18n._(VOLUME_DESCRIPTOR)} data-flx="user.voice-tab.volume-section">
 				<div data-flx="user.voice-tab.div--3">
 					<div className={styles.sliderLabelRow} data-flx="user.voice-tab.slider-label-row">
 						<div className={styles.sliderLabel} data-flx="user.voice-tab.slider-label">
@@ -524,6 +534,37 @@ export const VoiceTab: React.FC<VoiceTabProps> = observer(({voiceSettings}) => {
 						data-flx="user.voice-tab.slider"
 					/>
 				</div>
+			</SettingsTabSection>
+			{inputExtras}
+			<SettingsTabSection title={<Trans>Voice processing</Trans>} data-flx="user.voice-tab.voice-processing-section">
+				<div className={styles.audioProcessing} data-flx="user.voice-tab.audio-processing">
+					<div className={styles.audioProcessingCard} data-flx="user.voice-tab.audio-processing-card">
+						<div data-flx="user.voice-tab.custom-processing">
+							<div>{i18n._(CUSTOM_DESCRIPTOR)}</div>
+							<p>{i18n._(CUSTOM_PROFILE_DESCRIPTION_DESCRIPTOR)}</p>
+						</div>
+						{renderCustomProfile()}
+					</div>
+				</div>
+			</SettingsTabSection>
+			{processingExtras}
+			<SettingsTabSection title={i18n._(OUTPUT_DESCRIPTOR)} data-flx="user.voice-tab.output-section">
+				<CompactComboboxRow
+					label={i18n._(VOICE_OUTPUT_DEVICE_DESCRIPTOR)}
+					description={
+						!canSelectOutputDevice ? (
+							<Trans>Voice uses your system output device in this browser. Change it in your system settings.</Trans>
+						) : null
+					}
+					value={effectiveOutputDeviceId}
+					options={outputDeviceOptions}
+					disabled={!canSelectOutputDevice}
+					onChange={(value) => VoiceSettingsCommands.update({outputDeviceId: value})}
+					controlWidth="wide"
+					menuMinWidth={280}
+					dataFlx="user.voice-tab.select.update"
+					data-flx="user.user-voice-tab.voice-tab.compact-combobox-row.update"
+				/>
 				<div data-flx="user.voice-tab.div--4">
 					<div className={styles.sliderLabelRow} data-flx="user.voice-tab.slider-label-row--2">
 						<div className={styles.sliderLabel} data-flx="user.voice-tab.slider-label--2">
@@ -553,17 +594,13 @@ export const VoiceTab: React.FC<VoiceTabProps> = observer(({voiceSettings}) => {
 					/>
 				</div>
 			</SettingsTabSection>
-			<SettingsTabSection title={<Trans>Voice processing</Trans>} data-flx="user.voice-tab.voice-processing-section">
-				<div className={styles.audioProcessing} data-flx="user.voice-tab.audio-processing">
-					<div className={styles.audioProcessingCard} data-flx="user.voice-tab.audio-processing-card">
-						<div data-flx="user.voice-tab.custom-processing">
-							<div>{i18n._(CUSTOM_DESCRIPTOR)}</div>
-							<p>{i18n._(CUSTOM_PROFILE_DESCRIPTION_DESCRIPTOR)}</p>
-						</div>
-						{renderCustomProfile()}
-					</div>
-				</div>
+			<SettingsTabSection
+				title={i18n._(ENTRANCE_SOUND_DESCRIPTOR)}
+				data-flx="user.voice-tab.entrance-sound-section-wrapper"
+			>
+				<EntranceSoundSection data-flx="user.voice-tab.entrance-sound-section" />
 			</SettingsTabSection>
+			{outputExtras}
 			<SettingsTabSection title={i18n._(MIC_TEST_DESCRIPTOR)} data-flx="user.voice-tab.mic-test-section-wrapper">
 				<MicTestSection
 					settings={{
@@ -576,26 +613,8 @@ export const VoiceTab: React.FC<VoiceTabProps> = observer(({voiceSettings}) => {
 					data-flx="user.voice-tab.mic-test-section"
 				/>
 			</SettingsTabSection>
-			<SettingsTabSection
-				title={i18n._(ENTRANCE_SOUND_DESCRIPTOR)}
-				data-flx="user.voice-tab.entrance-sound-section-wrapper"
-			>
-				<EntranceSoundSection data-flx="user.voice-tab.entrance-sound-section" />
-			</SettingsTabSection>
-			<SettingsTabSection title={<Trans>Voice channels</Trans>} data-flx="user.voice-tab.voice-channels-section">
-				<Switch
-					label={<Trans>Show connection IDs</Trans>}
-					description={
-						<Trans>
-							Show the ID of each voice connection next to people in calls and in voice channels. With it off, each
-							device shows its type.
-						</Trans>
-					}
-					value={voiceSettings.showVoiceConnectionId}
-					onChange={(value) => VoiceSettingsCommands.update({showVoiceConnectionId: value})}
-					data-flx="user.voice-tab.voice-channels-section.switch.show-connection-ids"
-				/>
-			</SettingsTabSection>
+			{testExtras}
 		</>
 	);
-});
+	},
+);
