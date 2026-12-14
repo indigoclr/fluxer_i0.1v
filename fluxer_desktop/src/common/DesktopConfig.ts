@@ -11,7 +11,6 @@ import {
 import type {
 	DesktopTroubleshootingSettings,
 	DesktopWindowBehaviorSettings,
-	MonochromeTrayIconTone,
 } from '@electron/common/Types';
 import {readInstanceProductNameReport} from '@fluxer/desktop_ipc/src/InstanceProductNameContract';
 import {InstanceEndpointKind, normalizeInstanceEndpoint} from '@fluxer/instance_bootstrap/src/EndpointNormalization';
@@ -22,8 +21,6 @@ export type {DesktopTroubleshootingSettings, DesktopWindowBehaviorSettings} from
 
 const CONFIG_FILE_NAME = 'settings.json';
 export const THEME_FOLDERS_MAX = 20;
-const MINIMIZE_TO_TRAY_STORAGE_KEY_V2 = 'minimizeToTrayV2';
-const CLOSE_TO_TRAY_STORAGE_KEY_V2 = 'closeToTrayV2';
 const UNREAD_LAUNCHER_BADGE_STORAGE_KEY_V2 = 'unreadLauncherBadgeV2';
 
 interface DesktopConfig extends Record<string, unknown> {
@@ -69,15 +66,9 @@ export interface GlobalShortcutsSettings {
 export type ChromiumSwitchesSetting = ReadonlyArray<string> | Record<string, unknown>;
 
 interface PersistedDesktopWindowBehaviorSettings {
-	showTrayIcon?: boolean;
-	coloredTrayIcon?: boolean;
-	monochromeTrayIconTone?: MonochromeTrayIconTone;
 	darkTaskbarBadge?: boolean;
 	unreadLauncherBadgeV2?: boolean;
 	useNativeTitleBar?: boolean;
-	minimizeToTrayV2?: boolean;
-	closeToTrayV2?: boolean;
-	startMinimized?: boolean;
 	rememberWindowState?: boolean;
 	allowTransparency?: boolean;
 	smoothScrolling?: boolean;
@@ -87,10 +78,6 @@ interface PersistedDesktopWindowBehaviorSettings {
 interface PersistedDesktopTroubleshootingSettings {
 	disableHardwareAcceleration?: boolean;
 	disableModuleUpdates?: boolean;
-}
-
-export function isMonochromeTrayIconTone(value: unknown): value is MonochromeTrayIconTone {
-	return value === 'auto' || value === 'white' || value === 'black';
 }
 
 const INSTANCE_ENDPOINT_ARGS = ['--fluxer-instance'];
@@ -111,15 +98,9 @@ function getDefaultDesktopTroubleshootingSettings(): DesktopTroubleshootingSetti
 
 function getDefaultDesktopWindowBehaviorSettings(): DesktopWindowBehaviorSettings {
 	return {
-		// Portable build: no system tray. Close always quits (2026-12-14).
-		showTrayIcon: false,
-		coloredTrayIcon: false,
-		monochromeTrayIconTone: 'auto',
+		// Portable build: no system tray; close always quits.
 		darkTaskbarBadge: false,
 		unreadLauncherBadge: false,
-		minimizeToTray: false,
-		closeToTray: false,
-		startMinimized: false,
 		useNativeTitleBar: false,
 		activeUseNativeTitleBar: false,
 		rememberWindowState: true,
@@ -139,15 +120,6 @@ function sanitizePersistedDesktopWindowBehaviorSettings(
 		return undefined;
 	}
 	const settings: PersistedDesktopWindowBehaviorSettings = {};
-	if (typeof value.showTrayIcon === 'boolean') {
-		settings.showTrayIcon = value.showTrayIcon;
-	}
-	if (typeof value.coloredTrayIcon === 'boolean') {
-		settings.coloredTrayIcon = value.coloredTrayIcon;
-	}
-	if (isMonochromeTrayIconTone(value.monochromeTrayIconTone)) {
-		settings.monochromeTrayIconTone = value.monochromeTrayIconTone;
-	}
 	if (typeof value.darkTaskbarBadge === 'boolean') {
 		settings.darkTaskbarBadge = value.darkTaskbarBadge;
 	}
@@ -169,17 +141,6 @@ function sanitizePersistedDesktopWindowBehaviorSettings(
 	}
 	if (typeof value.middleClickAutoscroll === 'boolean') {
 		settings.middleClickAutoscroll = value.middleClickAutoscroll;
-	}
-	if (typeof value.startMinimized === 'boolean') {
-		settings.startMinimized = value.startMinimized;
-	}
-	const minimizeToTrayV2 = value[MINIMIZE_TO_TRAY_STORAGE_KEY_V2];
-	if (typeof minimizeToTrayV2 === 'boolean') {
-		settings.minimizeToTrayV2 = minimizeToTrayV2;
-	}
-	const closeToTrayV2 = value[CLOSE_TO_TRAY_STORAGE_KEY_V2];
-	if (typeof closeToTrayV2 === 'boolean') {
-		settings.closeToTrayV2 = closeToTrayV2;
 	}
 	return Object.keys(settings).length > 0 ? settings : undefined;
 }
@@ -401,20 +362,12 @@ function normalizeDesktopWindowBehaviorSettings(
 ): DesktopWindowBehaviorSettings {
 	const defaults = getDefaultDesktopWindowBehaviorSettings();
 	const normalized = {
-		showTrayIcon: firstBoolean(defaults.showTrayIcon, settings?.showTrayIcon),
-		coloredTrayIcon: firstBoolean(defaults.coloredTrayIcon, settings?.coloredTrayIcon),
-		monochromeTrayIconTone: isMonochromeTrayIconTone(settings?.monochromeTrayIconTone)
-			? settings.monochromeTrayIconTone
-			: defaults.monochromeTrayIconTone,
 		darkTaskbarBadge: firstBoolean(defaults.darkTaskbarBadge, settings?.darkTaskbarBadge),
 		unreadLauncherBadge: firstBoolean(
 			defaults.unreadLauncherBadge,
 			settings?.unreadLauncherBadge,
 			settings?.unreadLauncherBadgeV2,
 		),
-		minimizeToTray: firstBoolean(defaults.minimizeToTray, settings?.minimizeToTray, settings?.minimizeToTrayV2),
-		closeToTray: firstBoolean(defaults.closeToTray, settings?.closeToTray, settings?.closeToTrayV2),
-		startMinimized: firstBoolean(defaults.startMinimized, settings?.startMinimized),
 		useNativeTitleBar: firstBoolean(defaults.useNativeTitleBar, settings?.useNativeTitleBar),
 		activeUseNativeTitleBar: firstBoolean(
 			defaults.useNativeTitleBar,
@@ -441,13 +394,8 @@ function normalizeDesktopWindowBehaviorSettings(
 			settings?.middleClickAutoscroll,
 		),
 	};
-	// Portable build: tray residence is removed. Saved true values from
-	// older builds are ignored/migrated to false so closing the window
-	// always quits and no tray icon is ever created (2026-12-14).
-	normalized.showTrayIcon = false;
-	normalized.minimizeToTray = false;
-	normalized.closeToTray = false;
-	normalized.startMinimized = false;
+	// Legacy tray keys in old settings.json are not read above, so
+	// they drop out on the next save; closing always quits.
 	return normalized;
 }
 
@@ -455,18 +403,12 @@ function serializeDesktopWindowBehaviorSettings(
 	settings: DesktopWindowBehaviorSettings,
 ): PersistedDesktopWindowBehaviorSettings {
 	return {
-		showTrayIcon: settings.showTrayIcon,
-		coloredTrayIcon: settings.coloredTrayIcon,
-		monochromeTrayIconTone: settings.monochromeTrayIconTone,
 		darkTaskbarBadge: settings.darkTaskbarBadge,
 		useNativeTitleBar: settings.useNativeTitleBar,
 		rememberWindowState: settings.rememberWindowState,
 		allowTransparency: settings.allowTransparency,
 		smoothScrolling: settings.smoothScrolling,
 		middleClickAutoscroll: settings.middleClickAutoscroll,
-		startMinimized: settings.startMinimized,
-		[MINIMIZE_TO_TRAY_STORAGE_KEY_V2]: settings.minimizeToTray,
-		[CLOSE_TO_TRAY_STORAGE_KEY_V2]: settings.closeToTray,
 		[UNREAD_LAUNCHER_BADGE_STORAGE_KEY_V2]: settings.unreadLauncherBadge,
 	};
 }
