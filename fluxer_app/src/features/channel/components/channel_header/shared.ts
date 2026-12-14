@@ -36,10 +36,6 @@ export const CHANNEL_ACTIONS_DESCRIPTOR = msg({
 	message: 'Channel actions',
 	comment: 'Tooltip on the channel header overflow menu button that opens a list of channel actions.',
 });
-export const VIDEO_CALL_DESCRIPTOR = msg({
-	message: 'Video call',
-	comment: 'Tooltip on the channel header button that starts a video call in a DM or group DM.',
-});
 export const SEARCH_DESCRIPTOR = msg({
 	message: 'Search',
 	comment: 'Tooltip on the channel header search button that opens the message search input.',
