@@ -163,7 +163,7 @@ import {observer} from 'mobx-react-lite';
 import type React from 'react';
 import {useCallback, useEffect, useRef, useState} from 'react';
 
-const {VoiceCallButton, VideoCallButton} = CallButtons;
+const {VoiceCallButton} = CallButtons;
 
 type HeaderOverflowSlot = 'postStart' | 'threads' | 'pins' | 'notifications' | 'members' | 'favorites';
 
@@ -1304,7 +1304,6 @@ export const ChannelHeader = observer(
 							{channel && showCallButtons && (
 								<>
 									<VoiceCallButton channel={channel} data-flx="channel.channel-header.voice-call-button" />
-									<VideoCallButton channel={channel} data-flx="channel.channel-header.video-call-button" />
 								</>
 							)}
 							{showPins && channel && !isMobile && (
