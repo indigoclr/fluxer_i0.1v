@@ -87,9 +87,22 @@ export interface StudioEngineLatencySlot {
 	readonly failed: boolean;
 }
 
+export interface StudioEngineLatencyPath {
+	readonly captureRingMs: number;
+	readonly engineBlockMs: number;
+	readonly pluginMs: number;
+	readonly compensationMs: number;
+	readonly bridgeMs: number;
+	readonly workletMs: number;
+	readonly estimatedVoiceMs: number;
+	readonly estimatedLiveMs: number;
+}
+
 export interface StudioEngineLatency {
 	readonly totalSamples: number;
 	readonly totalMs: number;
+	/** Whole-path budget estimate (design values); null on old engines. */
+	readonly path: StudioEngineLatencyPath | null;
 	readonly slots: ReadonlyArray<StudioEngineLatencySlot>;
 }
 
@@ -262,11 +275,25 @@ export function parseEngineEvent(line: string): StudioEngineEvent | null {
 				silent: raw.silent === true,
 				message: str(raw.message),
 			};
-		case 'latency':
+		case 'latency': {
+			const path = isRecord(raw.path) ? raw.path : null;
 			return {
 				type: 'latency',
 				totalSamples: num(raw.totalSamples),
 				totalMs: num(raw.totalMs),
+				path:
+					path == null
+						? null
+						: {
+								captureRingMs: num(path.captureRingMs),
+								engineBlockMs: num(path.engineBlockMs),
+								pluginMs: num(path.pluginMs),
+								compensationMs: num(path.compensationMs),
+								bridgeMs: num(path.bridgeMs),
+								workletMs: num(path.workletMs),
+								estimatedVoiceMs: num(path.estimatedVoiceMs),
+								estimatedLiveMs: num(path.estimatedLiveMs),
+							},
 				slots: (Array.isArray(raw.slots) ? raw.slots : [])
 					.filter(isRecord)
 					.map((slot) => ({
@@ -275,6 +302,7 @@ export function parseEngineEvent(line: string): StudioEngineEvent | null {
 						failed: slot.failed === true,
 					})),
 			};
+		}
 		case 'plugin-crashed':
 			return {type: 'plugin-crashed', slotId: str(raw.slotId), reason: str(raw.reason)};
 		case 'load-failed':
@@ -463,8 +491,11 @@ export class StudioEngine {
 		// Built-in inserts are edited in the app UI; they have no editor window.
 		const slot = this.profile?.voiceFx.vst3Slots.find((candidate) => candidate.id === slotId);
 		if (slot == null) {
-			return {ok: false, error: 'スロットが見つかりません。プロファイルを再読み込みしてから開いてください。'};
+			const known = this.profile?.voiceFx.vst3Slots.map((candidate) => candidate.id) ?? [];
+			logger.warn('Studio plugin editor requested for unknown slot', {slotId, knownSlotIds: known});
+			return {ok: false, error: `スロット ${slotId} が現在のプロファイルにありません（既知スロット: ${known.length > 0 ? known.join(', ') : 'なし'}）。ミキサーを開き直して再保存してから開いてください。`};
 		}
+		logger.info('Studio plugin editor requested', {slotId, name: slot.name, path: slot.path, classId: slot.classId, enabled: slot.enabled, bypassed: slot.bypassed});
 		if (isBuiltinSlot(slot)) {
 			return {ok: false, error: '内蔵プラグインには外部エディタがありません。アプリ内で編集してください。'};
 		}
