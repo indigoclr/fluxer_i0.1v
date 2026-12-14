@@ -25,6 +25,10 @@
 	display: flex;
 	flex-direction: column;
 	box-sizing: border-box;
+	/* At the 80px floor nothing may spill over the call controls
+	   above; header and bank scroll inside instead. Fixed-position
+	   menus/popovers are unaffected. */
+	overflow: hidden;
 	width: auto;
 	/* No omission at any height: all strip sections stay present and
 	   the strip bank scrolls vertically inside this height limit. */
@@ -32,7 +36,10 @@
 	   (85vh and 96px above the panel incl. the 0.75rem bottom offset), even for a stale
 	   persisted height, so the panel can always be shrunk back. */
 	height: min(85vh, calc(100vh - var(--window-bar-reserved, 0px) - 6rem));
-	min-height: min(20rem, 85vh, calc(100vh - var(--window-bar-reserved, 0px) - 6rem));
+	/* Floor 5rem (80px): a quarter of the former 20rem minimum, so
+	   the split can shrink to a slim strip. The header stays put and
+	   the strip bank scrolls inside the remaining height. */
+	min-height: min(5rem, 85vh, calc(100vh - var(--window-bar-reserved, 0px) - 6rem));
 	max-height: min(85vh, calc(100vh - var(--window-bar-reserved, 0px) - 6rem));
 	padding: 1rem 0.75rem 0.75rem;
 	border: 0.0625rem solid var(--mixer-border);
@@ -50,9 +57,15 @@
 
 .header {
 	display: flex;
+	flex: none;
 	flex-wrap: wrap;
 	align-items: center;
 	gap: 0.5rem;
+	/* Wrapped header rows scroll within the panel at tiny heights
+	   instead of pushing the bank (or the call bar) out of reach. */
+	max-height: 100%;
+	overflow-y: auto;
+	overscroll-behavior: contain;
 	padding-bottom: 0;
 	border-bottom: 0.0625rem solid var(--mixer-border);
 }
@@ -426,7 +439,7 @@ summary.sectionTitle {
 }
 .warningsPopover {
 	position: absolute; top: 3rem; right: 0.75rem; z-index: 1100;
-	width: min(22rem, calc(100% - 1.5rem)); max-height: 50%; overflow-y: auto; overscroll-behavior-y: auto;
+	width: min(22rem, calc(100% - 1.5rem)); max-height: min(50%, calc(100% - 3.5rem)); overflow-y: auto; overscroll-behavior-y: auto;
 	padding: 0.625rem; border-radius: 0.75rem;
 	border: 0.0625rem solid var(--background-modifier-accent, rgba(255,255,255,0.16));
 	background: var(--background-primary, #17181c);
