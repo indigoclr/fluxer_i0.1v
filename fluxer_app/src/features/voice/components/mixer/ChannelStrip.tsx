@@ -107,6 +107,7 @@ import type {
 	ReactNode,
 } from 'react';
 import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
+import {createPortal} from 'react-dom';
 
 // ---------------------------------------------------------------------------
 // Profile shapes (structural subset of fluxer_desktop/src/studio/Types.ts)
@@ -178,7 +179,6 @@ export interface MixerRouteLike {
 export interface MixerSettingsLike {
 	masterGainDb?: number;
 	masterMuted?: boolean;
-	panDepthDb?: number;
 	masterSoloSafe?: boolean;
 	mixerNarrow?: boolean;
 	mixerPeakHold?: '3s' | 'infinite' | 'none';
@@ -198,7 +198,7 @@ export interface MixerProfileInsertSlot {
 	classId?: string | null;
 	path?: string;
 	stateBase64?: string | null;
-	builtinKind?: 'gate' | 'eq' | 'compressor' | 'limiter' | null;
+	builtinKind?: 'gate' | 'eq' | 'compressor' | 'limiter' | 'gain' | null;
 	builtinParams?: Record<string, number | boolean>;
 	/** Empty well placeholder: position kept, engine skips it. */
 	empty?: boolean;
@@ -1153,6 +1153,7 @@ const BUILTIN_INSERT_NAMES: Record<BuiltinInsertKind, string> = {
 	eq: 'EQ',
 	compressor: 'Comp',
 	limiter: 'Limiter',
+	gain: 'Gain',
 };
 
 export interface MixerSendSlot {
@@ -1193,11 +1194,18 @@ function MasterLatencyReadout({info, ioDetect}: {info?: MixerLatencyInfo | null;
 	return (
 		<div className={styles.masterLatency} data-flx="voice.mixer.strip.master-latency">
 			<div className={styles.masterLatencyHead} role="status" aria-label={`レイテンシ ${lines.detail}`} title={lines.detail} data-flx="voice.mixer.strip.master-latency-head">
-				<span className={styles.sectionLabel} data-flx="voice.mixer.strip.master-latency-label">LATENCY</span>
+				<span className={clsx(styles.sectionLabel, styles.masterLatencyFull)} data-flx="voice.mixer.strip.master-latency-label">LATENCY</span>
+				<span className={clsx(styles.sectionLabel, styles.masterLatencyCompact)} aria-hidden="true" data-flx="voice.mixer.strip.master-latency-label-compact">LAT</span>
 				<span className={styles.masterLatencyTotal} data-flx="voice.mixer.strip.master-latency-total">{lines.headline}</span>
 			</div>
-			<div className={styles.masterLatencyLine} title={lines.detail} data-flx="voice.mixer.strip.master-latency-plugin">{lines.pluginLine}</div>
-			<div className={styles.masterLatencyLine} title={lines.detail} data-flx="voice.mixer.strip.master-latency-measured">{lines.measuredLine}</div>
+			<div className={styles.masterLatencyLine} title={lines.detail} data-flx="voice.mixer.strip.master-latency-plugin">
+				<span className={styles.masterLatencyFull}>{lines.pluginLine}</span>
+				<span className={styles.masterLatencyCompact} aria-hidden="true">{lines.pluginLineCompact}</span>
+			</div>
+			<div className={styles.masterLatencyLine} title={lines.detail} data-flx="voice.mixer.strip.master-latency-measured">
+				<span className={styles.masterLatencyFull}>{lines.measuredLine}</span>
+				<span className={styles.masterLatencyCompact} aria-hidden="true">{lines.measuredLineCompact}</span>
+			</div>
 			<div className={styles.masterIoRow} data-flx="voice.mixer.strip.master-io-detect">
 				<button
 					type="button"
@@ -1357,6 +1365,10 @@ type ParamKnobProps = {
 	unit?: string;
 	disabled?: boolean;
 	taper?: 'log' | 'log0' | 'fine';
+	/** Bottom of travel is -∞ (exact silence): displayed -∞,
+	 * numeric entry accepts -∞ / -inf. The stored value is the
+	 * -90 dB sentinel shared with the engine/profile model. */
+	minIsInf?: boolean;
 	defaultValue?: number;
 	accent?: string;
 	onChange: (v: number) => void;
@@ -1385,6 +1397,7 @@ function knobValue(p: ParamKnobProps, pos: number): number {
 	return clamp(Number(snapped.toFixed(4)), p.min, p.max);
 }
 function formatKnobValue(p: ParamKnobProps): string {
+	if (p.minIsInf && p.value <= p.min) return '-∞';
 	const v = p.value;
 	if (p.unit === 'Hz') return v >= 1000 ? `${(v / 1000).toFixed(v >= 10000 ? 1 : 2)}k` : `${Math.round(v)}`;
 	if (p.unit === 'ms') return v < 10 ? v.toFixed(1) : `${Math.round(v)}`;
@@ -1393,6 +1406,8 @@ function formatKnobValue(p: ParamKnobProps): string {
 }
 function ParamKnob(props: ParamKnobProps) {
 	const dragChange = useDragChange(props.onChange, props.value);
+	const [infText, setInfText] = useState<string | null>(null);
+	const atMinInf = props.minIsInf === true && props.value <= props.min;
 	const pos = knobPos(props, props.value);
 	const angle = -135 + pos * 270;
 	const reset = () => {
@@ -1462,6 +1477,31 @@ function ParamKnob(props: ParamKnobProps) {
 			</div>
 			<span className={styles.knobLabel}>{props.label}</span>
 			<span className={styles.knobValueRow}>
+				{props.minIsInf ? (
+					<input
+						className={styles.knobValue}
+						aria-label={`${props.label} value`}
+						type="text"
+						inputMode="decimal"
+						value={infText ?? (atMinInf ? '-∞' : String(Number(props.value.toFixed(2))))}
+						disabled={props.disabled}
+						onFocus={(e) => {
+							setInfText(atMinInf ? '-∞' : String(Number(props.value.toFixed(2))));
+							e.currentTarget.select();
+						}}
+						onBlur={() => setInfText(null)}
+						onChange={(e) => {
+							const raw = e.target.value;
+							setInfText(raw);
+							const text = raw.trim().toLowerCase();
+							if (text === '-∞' || text === '-inf' || text === '-infinity') props.onChange(props.min);
+							else if (text !== '') {
+								const v = Number(raw);
+								if (Number.isFinite(v)) props.onChange(clamp(v, props.min, props.max));
+							}
+						}}
+					/>
+				) : (
 				<input
 					className={styles.knobValue}
 					aria-label={`${props.label} value`}
@@ -1476,6 +1516,7 @@ function ParamKnob(props: ParamKnobProps) {
 						if (Number.isFinite(v)) props.onChange(clamp(v, props.min, props.max));
 					}}
 				/>
+				)}
 				<span className={styles.knobUnit}>{props.unit ?? ''}</span>
 			</span>
 		</div>
@@ -1555,6 +1596,14 @@ function heroPoints(kind: BuiltinInsertKind, params: Record<string, number | boo
 			const lifted = inp < up ? inp + Math.min(boost, (up - inp) * 0.5) : inp;
 			const limited = lifted > thr ? thr + (ceil - thr) * (1 - Math.exp(-(lifted - thr) / Math.max(ceil - thr, 0.1))) : lifted;
 			pts.push([dynX(inp), dynY(Math.min(limited, ceil))]);
+		}
+	} else if (kind === 'gain') {
+		// Plain gain: transfer line shifted by gainDb (-90 = -∞
+		// pins the curve to the floor, +48 pins it to the top).
+		const gainDb = num('gainDb', 0);
+		for (let i = 0; i <= 80; i++) {
+			const inp = dyn.lo + (i / 80) * (dyn.hi - dyn.lo);
+			pts.push([dynX(inp), dynY(inp + gainDb)]);
 		}
 	} else {
 		const thr = num('thresholdDb', -45);
@@ -2025,7 +2074,7 @@ function BuiltinHero(props: {
 							</g>
 						);
 					})}
-				{props.kind !== 'eq' && (
+				{props.kind !== 'eq' && props.kind !== 'gain' && (
 					<circle
 						ref={dynHandleRef}
 						cx={dynX(thrShown)}
@@ -2065,7 +2114,7 @@ function BuiltinHero(props: {
 				<span ref={outTrackRef} className={styles.paramIoTrack} role="meter" aria-label="Output level" aria-valuemin={-60} aria-valuemax={6} aria-valuenow={-60}>
 					<span ref={outFillRef} className={styles.paramIoFill} style={{transform: 'scaleX(0)'}} />
 				</span>
-				{props.kind !== 'eq' && (
+				{props.kind !== 'eq' && props.kind !== 'gain' && (
 					<>
 						<span className={styles.paramGrLabel}>GR</span>
 						<span ref={grTrackRef} className={styles.paramGrTrack} role="meter" aria-label="Gain reduction" aria-valuemin={-grScale} aria-valuemax={0} aria-valuenow={0}>
@@ -2075,7 +2124,7 @@ function BuiltinHero(props: {
 					</>
 				)}
 				{props.kind === 'limiter' && <span ref={upTextRef} className={styles.paramUpText}>Up —</span>}
-				{props.kind === 'limiter' && <span ref={clipRef} className={styles.paramClipText}>CLIP</span>}
+				{(props.kind === 'limiter' || props.kind === 'gain') && <span ref={clipRef} className={styles.paramClipText}>CLIP</span>}
 				{props.kind === 'gate' && <span ref={gateRef} className={styles.paramGateText}>○</span>}
 			</div>
 		</div>
@@ -2153,7 +2202,7 @@ function BuiltinParamEditor(props: {
 			<BuiltinHero kind={props.kind} params={params} slotId={props.slotId} gr={props.gr} onParam={set} />
 			<KnobRow>
 				<ParamKnob label="Thr" defaultValue={-45} value={num('thresholdDb', -45)} min={-90} max={0} step={0.5} unit="dB" onChange={(v) => set('thresholdDb', v)} />
-				<ParamKnob label="Range" defaultValue={-60} value={num('rangeDb', -60)} min={-90} max={0} step={1} unit="dB" onChange={(v) => set('rangeDb', v)} />
+				<ParamKnob label="Range" minIsInf defaultValue={-60} value={num('rangeDb', -60)} min={-90} max={0} step={1} unit="dB" onChange={(v) => set('rangeDb', v)} />
 				<ParamKnob label="Attack" taper="log" defaultValue={2} value={num('attackMs', 2)} min={0.1} max={500} step={0.1} unit="ms" onChange={(v) => set('attackMs', v)} />
 				<ParamKnob label="Hold" taper="log0" defaultValue={100} value={num('holdMs', 100)} min={0} max={2000} step={1} unit="ms" onChange={(v) => set('holdMs', v)} />
 				<ParamKnob label="Release" taper="log" defaultValue={150} value={num('releaseMs', 150)} min={1} max={2000} step={1} unit="ms" onChange={(v) => set('releaseMs', v)} />
@@ -2174,6 +2223,14 @@ function BuiltinParamEditor(props: {
 				<ParamKnob label="Attack" taper="log" defaultValue={10} value={num('attackMs', 10)} min={0.1} max={300} step={0.1} unit="ms" onChange={(v) => set('attackMs', v)} />
 				<ParamKnob label="Release" taper="log" defaultValue={120} value={num('releaseMs', 120)} min={10} max={1000} step={1} unit="ms" onChange={(v) => set('releaseMs', v)} />
 				<ParamKnob label="Makeup" taper="fine" defaultValue={0} value={num('makeupDb', 0)} min={-12} max={24} step={0.1} unit="dB" onChange={(v) => set('makeupDb', v)} />
+			</KnobRow>
+		</div>
+	);
+	if (props.kind === 'gain') return (
+		<div className={styles.paramEditor}>
+			<BuiltinHero kind={props.kind} params={params} slotId={props.slotId} gr={props.gr} onParam={set} />
+			<KnobRow>
+				<ParamKnob label="Gain" taper="fine" minIsInf defaultValue={0} value={num('gainDb', 0)} min={-90} max={48} step={0.1} unit="dB" onChange={(v) => set('gainDb', v)} />
 			</KnobRow>
 		</div>
 	);
@@ -2749,6 +2806,8 @@ export function ChannelStrip(props: ChannelStripProps) {
 			)}
 
 
+			{createPortal(
+				<>
 			{busInputMenu != null && props.busInputs != null && (
 				<>
 					<button type="button" className={styles.popoverBackdrop} aria-label="バス入力一覧を閉じる" onClick={() => setBusInputMenu(null)} data-flx="voice.mixer.strip.bus-input-backdrop" />
@@ -2857,7 +2916,7 @@ export function ChannelStrip(props: ChannelStripProps) {
 						className={clsx(styles.pluginPicker, styles.paramPopover, styles.builtinEditorPopup)}
 						role="dialog"
 						aria-label={`${props.name} ${BANK_LETTERS[index] ?? ''} ${slot.label} エディタ`}
-						style={{left: popup.x, top: popup.y, zIndex: 1100 + popup.z}}
+						style={{left: popup.x, top: popup.y, zIndex: 1150 + popup.z}}
 						onPointerDown={() => setBuiltinPopups((popups) => raiseBuiltinEditorPopup(popups, popup.slotId))}
 						onKeyDown={(e) => {
 							if (e.key === 'Escape') {e.stopPropagation(); closeBuiltinEditor(popup.slotId, true);}
@@ -3062,6 +3121,9 @@ export function ChannelStrip(props: ChannelStripProps) {
 						</div>
 					</div>
 				</>
+			)}
+				</>,
+				document.body,
 			)}
 		</section>
 	);
