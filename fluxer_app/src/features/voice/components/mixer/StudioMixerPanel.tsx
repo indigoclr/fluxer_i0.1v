@@ -153,6 +153,10 @@ interface StudioProfile {
 		mixerPeakHold?: '3s' | 'infinite' | 'none';
 		mixerPanelHeightPx?: number;
 		mixerBottomCollapsed?: boolean;
+		mixerWideMeters?: boolean;
+		mixerWindowConfigs?: Array<unknown>;
+		mixerVcaGainDb?: Record<string, number>;
+		mixerFrozenInsertEnabled?: Array<boolean> | null;
 		audioShareEnabled?: boolean;
 		audioShareDestination?: 'fluxer' | 'discord' | 'both';
 		[key: string]: unknown;
@@ -238,8 +242,6 @@ function errorText(error: unknown): string {
 	return error instanceof Error ? error.message : String(error);
 }
 
-const clamp = (value: number, min: number, max: number) =>
-	Number.isFinite(value) ? Math.min(max, Math.max(min, value)) : min;
 
 // ---------------------------------------------------------------------------
 // Open state: module store + localStorage, shared by every button/host.
@@ -319,51 +321,6 @@ export function StudioMixerButton({
 // ---------------------------------------------------------------------------
 // Small controls
 // ---------------------------------------------------------------------------
-
-function NumericInput({
-	value,
-	min,
-	max,
-	step,
-	unit,
-	label,
-	onChange,
-}: {
-	value: number;
-	min: number;
-	max: number;
-	step: number;
-	unit?: string;
-	label: string;
-	onChange: (value: number) => void;
-}) {
-	const [text, setText] = useState<string | null>(null);
-	return (
-		<span className={styles.numeric} data-flx="voice.mixer.numeric">
-			<input
-				type="number"
-				className={styles.numericInput}
-				aria-label={label}
-				min={min}
-				max={max}
-				step={step}
-				value={text ?? String(Math.round(value * 100) / 100)}
-				onChange={(event) => {
-					setText(event.target.value);
-					const parsed = Number.parseFloat(event.target.value);
-					if (Number.isFinite(parsed)) onChange(clamp(parsed, min, max));
-				}}
-				onBlur={() => setText(null)}
-				data-flx="voice.mixer.numeric-input"
-			/>
-			{unit != null && (
-				<span className={styles.unit} data-flx="voice.mixer.numeric-unit">
-					{unit}
-				</span>
-			)}
-		</span>
-	);
-}
 
 function ToggleButton({
 	active,
@@ -719,6 +676,10 @@ function StudioMixerPanel() {
 		[panelHeightPx, persistPanelHeight, minPanelHeightPx, maxPanelHeightPx],
 	);
 
+	useEffect(() => {
+		const saved = profile?.settings.mixerPanelHeightPx;
+		if (typeof saved === 'number') setPanelHeightPx(saved > 0 ? clampMixerHeight(saved) : null);
+	}, [profile?.settings.mixerPanelHeightPx]);
 	const levels = status?.levels ?? null;
 	const sourceName = (id: string) =>
 		profile?.sources.find((source) => source.id === id)?.name ??
@@ -772,9 +733,6 @@ function StudioMixerPanel() {
 				<span className={styles.resizeGrip} aria-hidden="true" data-flx="voice.mixer.resize-grip" />
 			</div>
 			<header className={styles.header} data-flx="voice.mixer.header">
-				<span className={styles.title} data-flx="voice.mixer.title">
-					ミキサー
-				</span>
 				{profile != null && (
 					<ToggleButton
 						active={profile.settings.audioShareEnabled === true}
@@ -792,17 +750,7 @@ function StudioMixerPanel() {
 					/>
 				)}
 				<span className={styles.engineStatus} data-flx="voice.mixer.engine-status">
-					{status == null
-						? 'エンジン状態不明'
-						: status.running
-							? `エンジン: 稼働中（有効）${status.activity?.inCall ? '・通話接続中' : status.monitorMode ? '・モニター' : ''}${status.ready ? '' : '・準備中'}${status.version != null ? ` v${status.version}` : ''}${
-									status.latency != null ? ` / レイテンシ ${status.latency.totalMs.toFixed(1)} ms` : ''
-								}`
-							: `エンジン: 停止中（${status.stopReason ?? 'ミキサー表示でモニター起動します'}）${
-									status.activeSources != null && status.activeSources.length > 0
-										? ` / 起動要因: ${status.activeSources.join(', ')}`
-										: ''
-								}`}
+					{status?.running ? `●${status.latency != null ? ` ${status.latency.totalMs.toFixed(1)}ms` : ''}` : '○'}
 				</span>
 				<span
 					className={clsx(styles.saveState, saveState === 'error' && styles.saveStateError)}
@@ -825,16 +773,6 @@ function StudioMixerPanel() {
 				<button
 					type="button"
 					className={styles.iconButton}
-					aria-label="再読み込み"
-					title="プロファイルを再読み込み"
-					onClick={() => void load()}
-					data-flx="voice.mixer.reload"
-				>
-					↻
-				</button>
-				<button
-					type="button"
-					className={styles.iconButton}
 					aria-label="ミキサーを閉じる"
 					onClick={() => setStudioMixerOpen(false)}
 					data-flx="voice.mixer.close"
@@ -852,7 +790,6 @@ function StudioMixerPanel() {
 			{warningsOpen && panelWarnings.length > 0 && (
 				<div className={styles.warningsPopover} role="alertdialog" aria-label="警告" data-flx="voice.mixer.warnings">
 					{panelWarnings.map((warning, i) => <p key={i} className={styles.warning} role="alert">{warning}</p>)}
-					<button type="button" className={styles.iconButton} onClick={() => setWarningsOpen(false)}>閉じる</button>
 				</div>
 			)}
 			{loading && profile == null ? (
@@ -874,82 +811,6 @@ function StudioMixerPanel() {
 						fillHeight
 						onEdit={edit}
 					/>
-					<div className={styles.bottomArea} data-flx="voice.mixer.bottom-area">
-					<button type="button" className={styles.bottomToggle} aria-expanded={profile.settings.mixerBottomCollapsed === false} title="説明・詳細設定の表示切替（ストリップ優先、状態は保存されます）" onClick={() => edit((draft) => {draft.settings.mixerBottomCollapsed = draft.settings.mixerBottomCollapsed === false;}, true)} data-flx="voice.mixer.bottom-toggle">
-						{profile.settings.mixerBottomCollapsed === false ? '▾' : '▸'} Routes
-					</button>
-					{profile.settings.mixerBottomCollapsed === false && (
-					<div className={styles.bottomContent} data-flx="voice.mixer.bottom-content">
-					<details className={styles.section} data-flx="voice.mixer.routes">
-						<summary className={styles.sectionTitle} data-flx="voice.mixer.routes-title">
-							Routes
-						</summary>
-						{profile.routes.map((route) => {
-							const loop =
-								route.enabled && !route.muted
-									? feedbackLoopPath(
-											profile.routes.filter((candidate) => candidate.id !== route.id),
-											route.fromId,
-											route.toId,
-										)
-									: null;
-							const effectiveGainDb =
-								loop != null ? Math.min(route.gainDb, FEEDBACK_LOOP_GAIN_CAP_DB) : route.gainDb;
-							return (
-							<div key={route.id} className={styles.row} data-flx="voice.mixer.route">
-								<label className={styles.routeLabel} data-flx="voice.mixer.route-label">
-									<input
-										type="checkbox"
-										checked={route.enabled}
-										onChange={(event) =>
-											edit((draft) => {
-												const target = draft.routes.find((r) => r.id === route.id);
-												if (target) target.enabled = event.target.checked;
-											}, true)
-										}
-										data-flx="voice.mixer.route-checkbox"
-									/>
-									{sourceName(route.fromId)} → {sourceName(route.toId)}
-								</label>
-								<NumericInput
-									value={route.gainDb}
-									min={-60}
-									max={12}
-									step={0.5}
-									unit="dB"
-									label={`${sourceName(route.fromId)} から ${sourceName(route.toId)} へのゲイン`}
-									onChange={(gainDb) =>
-										edit((draft) => {
-											const target = draft.routes.find((r) => r.id === route.id);
-											if (target) target.gainDb = gainDb;
-										})
-									}
-								/>
-								{loop != null && (
-									<span role="alert" data-flx="voice.mixer.route-loop-warning">
-										⚠ フィードバック循環: {loop.map(sourceName).join(' → ')}（割当保持・実効 {effectiveGainDb}dB／上限{FEEDBACK_LOOP_GAIN_CAP_DB}dB、保存値 {route.gainDb}dB）{' '}
-										<button
-											type="button"
-											onClick={() =>
-												edit((draft) => {
-													const target = draft.routes.find((r) => r.id === route.id);
-													if (target) target.muted = true;
-												}, true)
-											}
-											data-flx="voice.mixer.route-loop-mute"
-										>
-											Mute
-										</button>
-									</span>
-								)}
-							</div>
-							);
-						})}
-					</details>
-
-					</div>
-					)}
-					</div>
 				</div>
 			)}
 		</aside>
