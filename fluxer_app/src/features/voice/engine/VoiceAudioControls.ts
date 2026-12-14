@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import Keybind from '@app/features/input/state/InputKeybind';
+import {Logger} from '@app/features/platform/utils/AppLogger';
+import {PushToTalkSoundPlayer} from '@app/features/voice/engine/PushToTalkSound';
+import {resolveAudioContextConstructor} from '@app/features/voice/engine/VoiceSharedAudioContext';
 import LocalVoiceState from '@app/features/voice/state/LocalVoiceState';
 import VoiceSettings from '@app/features/voice/state/VoiceSettings';
 import type {VoiceEngineV2AudioControls, VoiceEngineV2AudioMode} from '@fluxer/voice_engine_v2/src/protocol/types';
@@ -34,6 +37,40 @@ export function reportPushToTalkGateToStudio(): void {
 	} catch {
 		// Desktop bridge absent (web): standard mic only.
 	}
+}
+
+const pushToTalkSoundLogger = new Logger('PushToTalkSound');
+
+/**
+ * Local-only PTT feedback tones on the selected output device.
+ * Dedicated context: never the studio master, a share, or a
+ * Fluxer/Discord send path, and not gated by mute/deafen/master.
+ */
+const pushToTalkSoundPlayer = new PushToTalkSoundPlayer({
+	createContext: () => {
+		const Ctor = resolveAudioContextConstructor();
+		return Ctor ? new Ctor({latencyHint: 'interactive'}) : null;
+	},
+	getSettings: () => ({
+		enabled: VoiceSettings.getPushToTalkSoundEnabled(),
+		volumePercent: VoiceSettings.getPushToTalkSoundVolume(),
+		outputDeviceId: VoiceSettings.getOutputDeviceId(),
+	}),
+	onError: (error) => pushToTalkSoundLogger.debug('Push-to-talk sound failed', {error}),
+});
+
+export function playPushToTalkSound(held: boolean): void {
+	pushToTalkSoundPlayer.play(held ? 'on' : 'off');
+}
+
+/** Settings preview at the current volume. */
+export function previewPushToTalkSound(): void {
+	pushToTalkSoundPlayer.play('on', {force: true});
+}
+
+/** Warm the tone context/output device before the first press. */
+export function preparePushToTalkSound(): void {
+	pushToTalkSoundPlayer.prepare();
 }
 
 export function isPushToMuteActiveFromAppState(): boolean {
