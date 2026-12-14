@@ -377,6 +377,15 @@ function StudioMixerPanel() {
 		typeof window !== 'undefined' ? window.innerHeight : 0,
 	);
 	const maxPanelHeightPx = mixerPanelMaxHeightPx(viewportHeightPx || undefined);
+	// Split view (not overlay): the app layout shrinks by this height.
+	const defaultPanelHeightPx = clampMixerHeight(Math.round((viewportHeightPx || 960) * 0.45), viewportHeightPx || undefined);
+	const effectivePanelHeightPx = panelHeightPx ?? defaultPanelHeightPx;
+	useEffect(() => {
+		const root = document.documentElement;
+		root.style.setProperty('--studio-mixer-split-height', `${effectivePanelHeightPx}px`);
+		root.dataset.studioMixerSplit = '1';
+		return () => { root.style.removeProperty('--studio-mixer-split-height'); delete root.dataset.studioMixerSplit; };
+	}, [effectivePanelHeightPx]);
 	const minPanelHeightPx = mixerPanelMinHeightPx(viewportHeightPx || undefined);
 	const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 	const pendingProfileRef = useRef<StudioProfile | null>(null);
@@ -410,7 +419,7 @@ function StudioMixerPanel() {
 			// pending edit (whole profile) supersedes this one.
 			if (pendingProfileRef.current == null) pendingProfileRef.current = pending;
 			setSaveState('error');
-			setError(`エラー: 保存に失敗しました: ${errorText(saveError)}`);
+			setError(`保存できません。もう一度操作してください。（${errorText(saveError)}）`);
 		} finally {
 			saveInFlightRef.current = false;
 			if (pendingProfileRef.current != null) void flushSave();
@@ -443,7 +452,7 @@ function StudioMixerPanel() {
 			try {
 				mutator(draft);
 			} catch (editError) {
-				setError(`エラー: 編集に失敗しました: ${errorText(editError)}`);
+				setError(`変更できません。もう一度操作してください。（${errorText(editError)}）`);
 				return;
 			}
 			// No-op edits (capacity reached, Alt-reset at default, move
@@ -507,7 +516,7 @@ function StudioMixerPanel() {
 		const editSeqAtStart = editSeqRef.current;
 		const api = getStudioApi();
 		if (api == null) {
-			setError('スタジオ機能はデスクトップ版でのみ利用できます。');
+			setError('デスクトップ版で開いてください。');
 			setLoading(false);
 			return;
 		}
@@ -517,7 +526,7 @@ function StudioMixerPanel() {
 			// A newer load, or edits made while loading, win over this
 			// stale snapshot (whole-profile saves would otherwise revert).
 			if (seq !== loadSeqRef.current || editSeqRef.current !== editSeqAtStart) return;
-			if (loaded == null) throw new Error('プロファイルの形式が不正です');
+			if (loaded == null) throw new Error('形式が不正です');
 			setProfile(loaded);
 			profileRef.current = loaded;
 			historyRef.current.clear();
@@ -529,7 +538,7 @@ function StudioMixerPanel() {
 			setError(null);
 		} catch (loadError) {
 			if (seq === loadSeqRef.current) {
-				setError(`プロファイルの読み込みに失敗しました: ${errorText(loadError)}`);
+				setError(`読み込めません。再度開いてください。（${errorText(loadError)}）`);
 			}
 		} finally {
 			if (seq === loadSeqRef.current) setLoading(false);
@@ -688,14 +697,14 @@ function StudioMixerPanel() {
 		id;
 
 	const panelWarnings: Array<string> = [
-		...(status?.silenceWarning?.silent ? [`無音: ${status.silenceWarning.message}`] : []),
-		...(status?.lastError ? [`エンジン: ${status.lastError}`] : []),
+		...(status?.silenceWarning?.silent ? [`無音です。入力を確認してください。${status.silenceWarning.message}`] : []),
+		...(status?.lastError ? [`エンジン停止。設定＞スタジオで状態を確認してください。${status.lastError}`] : []),
 		...(error != null ? [error] : []),
 		...problems,
 		...(profile?.routes ?? []).flatMap((route) => {
 			if (!route.enabled || route.muted) return [];
 			const loop = feedbackLoopPath((profile?.routes ?? []).filter((c) => c.id !== route.id), route.fromId, route.toId);
-			return loop != null ? [`フィードバック循環: ${loop.map(sourceName).join(' → ')}（割当保持・実効上限 ${FEEDBACK_LOOP_GAIN_CAP_DB}dB）`] : [];
+			return loop != null ? [`循環: ${loop.map(sourceName).join(' → ')}。発振防止に実効${FEEDBACK_LOOP_GAIN_CAP_DB}dB上限。割当は保持。`] : [];
 		}),
 	];
 
@@ -705,26 +714,19 @@ function StudioMixerPanel() {
 			className={styles.panel}
 			aria-label="ミキサー"
 			data-flx="voice.mixer.panel"
-			style={
-				panelHeightPx != null
-					? {
-							height: `min(${panelHeightPx}px, 85vh, calc(100vh - 6.75rem))`,
-							minHeight: 'min(20rem, 85vh, calc(100vh - 6.75rem))',
-							maxHeight: 'min(85vh, calc(100vh - 6.75rem))',
-						}
-					: undefined
-			}
+			style={{height: `${effectivePanelHeightPx}px`}}
 		>
 			<div
 				className={styles.resizeHandle}
 				role="separator"
 				aria-orientation="horizontal"
-				aria-label="ミキサーの高さを変更（上下キー、Shiftで大きく、Home/Endで最小/最大、ダブルクリックで既定に戻す）"
+				aria-label="分割の割合を変更"
 				aria-valuemin={minPanelHeightPx}
 				aria-valuemax={maxPanelHeightPx}
-				aria-valuenow={panelHeightPx ?? Math.min(960, maxPanelHeightPx)}
+				aria-valuenow={effectivePanelHeightPx}
+				aria-valuetext={`${viewportHeightPx > 0 ? Math.round((effectivePanelHeightPx / viewportHeightPx) * 100) : 45}%`}
 				tabIndex={0}
-				title="ドラッグまたは上下キーでミキサーの高さを変更（ダブルクリックで既定に戻す）"
+				title="分割の割合（ダブルクリックで既定）"
 				onPointerDown={onResizePointerDown}
 				onDoubleClick={resetPanelHeight}
 				onKeyDown={onResizeKeyDown}
@@ -741,7 +743,7 @@ function StudioMixerPanel() {
 								? 'Audio ●'
 								: 'Audio'
 						}
-						title="画面共有とは別枠の音声専用共有を開始/停止（共有先は設定＞スタジオ＞オーディオ共有）"
+						title="音声共有を開始／停止"
 						onClick={() =>
 							edit((draft) => {
 								draft.settings.audioShareEnabled = draft.settings.audioShareEnabled !== true;
