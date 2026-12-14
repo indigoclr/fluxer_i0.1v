@@ -23,7 +23,7 @@ import {TooltipWithKeybind} from '@app/features/ui/keybind_hint/KeybindHint';
 import {Popout} from '@app/features/ui/popover/PopoverPopout';
 import MobileLayout from '@app/features/ui/state/MobileLayout';
 import {Tooltip} from '@app/features/ui/tooltip/Tooltip';
-import {openStudioSettingsModal, openUserSettingsModal} from '@app/features/user/commands/UserSettingsModalCommands';
+import {openUserSettingsModal} from '@app/features/user/commands/UserSettingsModalCommands';
 import {
 	USER_SETTINGS_LABEL_DESCRIPTOR,
 	USER_SETTINGS_PRIVACY_REVIEW_NEEDED_DESCRIPTOR,
@@ -233,7 +233,6 @@ const UserAreaInner = observer(
 				Keybind.setTransmitMode('voice_activity');
 			} else {
 				Keybind.setTransmitMode('voice_push_to_talk');
-				if (!hasPushToTalkKeybind) openStudioSettingsModal();
 			}
 			VoiceRuntime.engine?.handlePushToTalkModeChange();
 		};
