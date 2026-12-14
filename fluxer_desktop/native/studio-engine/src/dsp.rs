@@ -1172,10 +1172,25 @@ pub fn db_to_gain(db: f32) -> f32 {
 /// (panning cannot clip, stereo image/level preserved at centre).
 /// This is the one pan law for monitor, send and output paths.
 pub fn pan_gains(pan: f32) -> (f32, f32) {
+    pan_gains_depth(pan, 0.0)
+}
+
+/// Pan with selectable depth (centre attenuation -2.5/-3/-4.5/-6 dB;
+/// 0 = legacy balance law, centre unity). Hard sides unity/0.
+pub fn pan_gains_depth(pan: f32, depth_db: f32) -> (f32, f32) {
     let pan = if pan.is_finite() { pan.clamp(-1.0, 1.0) } else { 0.0 };
+    if !(depth_db < 0.0) {
+        return (
+            if pan <= 0.0 { 1.0 } else { 1.0 - pan },
+            if pan >= 0.0 { 1.0 } else { 1.0 + pan },
+        );
+    }
+    let centre = 10f32.powf(depth_db.clamp(-6.0, 0.0) / 20.0);
+    let k = centre.ln() / std::f32::consts::FRAC_1_SQRT_2.ln();
+    let t = (pan + 1.0) / 2.0;
     (
-        if pan <= 0.0 { 1.0 } else { 1.0 - pan },
-        if pan >= 0.0 { 1.0 } else { 1.0 + pan },
+        (t * std::f32::consts::FRAC_PI_2).cos().powf(k),
+        (t * std::f32::consts::FRAC_PI_2).sin().powf(k),
     )
 }
 
@@ -1209,7 +1224,11 @@ pub fn clamp_output(block: &mut [f32]) {
 pub struct Strip {
     pub gain_db: f32,
     pub pan: f32,
+    /// Pan depth dB (0 legacy, -2.5/-3/-4.5/-6 selectable).
+    pub pan_depth_db: f32,
     pub muted: bool,
+    /// Track off/inactive: silent incl. pre-fader sends, distinct from mute.
+    pub inactive: bool,
     pub solo: bool,
     /// Solo Safe: stays audible while other strips are soloed.
     pub solo_safe: bool,
@@ -1227,7 +1246,9 @@ impl Default for Strip {
         Self {
             gain_db: 0.0,
             pan: 0.0,
+            pan_depth_db: 0.0,
             muted: false,
+            inactive: false,
             solo: false,
             solo_safe: false,
             preamp_percent: 100.0,
@@ -1253,11 +1274,11 @@ pub fn apply_preamp(block: &mut [f32], preamp_percent: f32) {
 
 /// Apply strip gain/pan/mute/solo into `out` (additive mix).
 pub fn mix_strip(strip: &Strip, any_solo: bool, input: &[f32], out: &mut [f32]) {
-    if strip.muted || (any_solo && !strip.solo && !strip.solo_safe) {
+    if strip.inactive || strip.muted || (any_solo && !strip.solo && !strip.solo_safe) {
         return;
     }
     let gain = db_to_gain(strip.gain_db);
-    let (pl, pr) = pan_gains(strip.pan);
+    let (pl, pr) = pan_gains_depth(strip.pan, strip.pan_depth_db);
     for (i, frame) in input.chunks_exact(2).enumerate() {
         if i * 2 + 1 >= out.len() {
             break;
@@ -1544,6 +1565,11 @@ mod tests {
         assert_eq!(out2, vec![0.0; 4]);
         let (l, r) = pan_gains(-1.0);
         assert!(l > 0.99 && r.abs() < 0.01);
+        // Pan depth -3 dB: centre 0.707 both sides, hard sides unity/0.
+        let (l, r) = pan_gains_depth(0.0, -3.0);
+        assert!((l - 0.707).abs() < 0.01 && (r - 0.707).abs() < 0.01);
+        let (l, r) = pan_gains_depth(-1.0, -6.0);
+        assert!((l - 1.0).abs() < 0.01 && r.abs() < 0.01);
     }
 
     #[test]
