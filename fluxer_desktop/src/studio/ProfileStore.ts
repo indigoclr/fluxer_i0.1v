@@ -17,6 +17,7 @@ import {
 	type Vst3PluginSlot,
 } from '@electron/studio/Types';
 import {fromPortableRelative, toPortableRelative} from '@electron/studio/AudioPolicy';
+import {panGains} from '@electron/studio/Mixer';
 
 /**
  * Persists the studio profile inside the portable data directory.
@@ -33,6 +34,43 @@ export interface ProfileLoadResult {
 	readonly profile: StudioProfile;
 	readonly source: ProfileLoadSource;
 	readonly error: string | null;
+	/**
+	 * Runtime-only migration hints read from a legacy profile before
+	 * its dead fields were deleted. Never persisted: the share picker
+	 * folds a legacy app-audio OFF into standard shareAppAudio once,
+	 * and machine detection seeds the runtime tier until the main
+	 * process re-detects the current PC.
+	 */
+	readonly legacyScreenShareAppAudio?: boolean;
+	readonly legacyMachineDetection?: {
+		readonly cores: number;
+		readonly totalRamGB: number;
+		readonly gpuName: string;
+		readonly hwEncoder: boolean;
+	} | null;
+}
+
+/** Extract runtime-only hints from a raw (pre-migration) profile. */
+export function legacyProfileHints(raw: unknown): Pick<ProfileLoadResult, 'legacyScreenShareAppAudio' | 'legacyMachineDetection'> {
+	if (!isRecord(raw) || !isRecord(raw.settings)) return {};
+	const settings = raw.settings;
+	const hints: {legacyScreenShareAppAudio?: boolean; legacyMachineDetection?: ProfileLoadResult['legacyMachineDetection']} = {};
+	if (typeof settings.screenShareAppAudio === 'boolean') {
+		hints.legacyScreenShareAppAudio = settings.screenShareAppAudio;
+	}
+	if (
+		settings.machineDetected === true &&
+		typeof settings.detectedCores === 'number' && settings.detectedCores > 0 &&
+		typeof settings.detectedRamGB === 'number' && settings.detectedRamGB > 0
+	) {
+		hints.legacyMachineDetection = {
+			cores: settings.detectedCores,
+			totalRamGB: settings.detectedRamGB,
+			gpuName: typeof settings.detectedGpu === 'string' ? settings.detectedGpu : '',
+			hwEncoder: settings.detectedHwEncoder === true,
+		};
+	}
+	return hints;
 }
 
 const PROFILE_FILE = 'studio-profile.json';
@@ -105,8 +143,92 @@ function finiteClamped(value: unknown, fallback: number, min: number, max: numbe
 		: fallback;
 }
 
+/** Settings keys deleted on migration after any live value is read. */
+const DEAD_SETTINGS_KEYS = [
+	'legacyFixedSettings', 'legacyMasterPan', 'legacyMasterOutputPreampPercent',
+	'legacyMixerMeterMode', 'legacyMixerVcaGainDb', 'legacyMixerVcaOffsetMigrated',
+	'legacyAudioShareDestination', 'mixerWindowConfigs', 'audioShareDestination',
+	'audioShareTrackName', 'screenShareAppAudio', 'detectedCores', 'detectedRamGB',
+	'detectedGpu', 'detectedHwEncoder', 'machineDetected', 'currentTierReason',
+	'deviceSampleRate', 'mixerShowInserts', 'mixerShowSends', 'mixerShowIo',
+	'mixerShowState', 'gateEnabled', 'gateThresholdDb', 'gateAttackMs',
+	'gateHoldMs', 'gateReleaseMs', 'masterPan', 'masterOutputPreampPercent',
+	'mixerMeterMode', 'mixerVcaGainDb', 'mixerVcaOffsetMigrated', 'discordGainDb',
+	'voiceFxDryWet', 'voiceFxBypassed', 'sceneWidth', 'sceneHeight', 'sceneFps',
+	'screenShareSceneSource', 'dawChannelPairStart',
+] as const;
+
+/**
+ * Fold a legacy balance pan-depth attenuation into the 0 dB balance
+ * law: panGains(pan, depth) == scale * panGains(pan', 0), so the
+ * strip/bus matrix is preserved exactly (gainDb clamp aside) with
+ * no legacyPanDepthDb field left to store.
+ */
+function foldLegacyPanDepth(gainDb: number, pan: number, depthDb: number): {gainDb: number; pan: number} {
+	if (!(depthDb < 0)) return {gainDb, pan};
+	const bal = panGains(pan, depthDb);
+	const scale = Math.max(bal.left, bal.right);
+	if (!(scale > 0)) return {gainDb, pan};
+	const ratio = Math.min(bal.left, bal.right) / scale;
+	return {
+		gainDb: finiteClamped(gainDb + 20 * Math.log10(scale), gainDb, -60, 12),
+		pan: bal.left < bal.right ? 1 - ratio : ratio - 1,
+	};
+}
+
+/** Delete every legacy* backup key in a parsed preset payload. */
+function scrubLegacyBackupKeys(value: unknown): unknown {
+	if (Array.isArray(value)) return value.map(scrubLegacyBackupKeys);
+	if (!isRecord(value)) return value;
+	const out: Record<string, unknown> = {};
+	for (const [key, entry] of Object.entries(value)) {
+		if (/^legacy[A-Z]/.test(key)) continue;
+		out[key] = scrubLegacyBackupKeys(entry);
+	}
+	return out;
+}
+
+/**
+ * Scrub a stored mixer preset: fold legacyPanDepthDb in its
+ * strips/buses (sound preserved), then delete all legacy* backup
+ * keys. Live legacy migration sources the preset loader still
+ * reads (groupId / vcaGainDb / outputPreampPercent / master pan /
+ * dryWet) are not legacy* keys and stay until that load folds them.
+ */
+function scrubMixerPreset(preset: unknown): unknown {
+	if (!isRecord(preset)) return preset;
+	const scrubJson = (json: unknown): unknown => {
+		if (typeof json !== 'string') return json;
+		try {
+			const parsed: unknown = JSON.parse(json);
+			const foldList = (list: unknown): void => {
+				if (!Array.isArray(list)) return;
+				for (const entry of list) {
+					if (!isRecord(entry) || typeof entry.legacyPanDepthDb !== 'number') continue;
+					const folded = foldLegacyPanDepth(
+						finiteClamped(entry.gainDb, 0, -60, 12),
+						finiteClamped(entry.pan, 0, -1, 1),
+						finiteClamped(entry.legacyPanDepthDb, 0, -6, 0),
+					);
+					entry.gainDb = folded.gainDb;
+					entry.pan = folded.pan;
+				}
+			};
+			if (Array.isArray(parsed)) foldList(parsed);
+			else if (isRecord(parsed)) {
+				foldList(parsed.strips);
+				foldList(parsed.buses);
+			}
+			return JSON.stringify(scrubLegacyBackupKeys(parsed));
+		} catch {
+			return json;
+		}
+	};
+	return {...preset, stripsJson: scrubJson(preset.stripsJson), mixerJson: scrubJson(preset.mixerJson)};
+}
+
 const SHARE_INPUT_GROUPS = ['capture', 'render-loopback', 'process-loopback'] as const;
-const DAW_INPUT_KINDS = [
+const CAPTURE_INPUT_KINDS = [
 	'asio-loopback',
 	'wasapi-process-loopback',
 	'wasapi-loopback',
@@ -115,7 +237,6 @@ const DAW_INPUT_KINDS = [
 	'jack',
 	'virtual-device',
 	'hardware-loopback',
-	'daw-send-plugin',
 ] as const;
 
 /** Sanitize a designated-output / share-input selection. */
@@ -123,7 +244,7 @@ function sanitizeShareInputSelection(raw: unknown): Record<string, unknown> | nu
 	if (!isRecord(raw)) return null;
 	if (typeof raw.id !== 'string' || raw.id === '') return null;
 	if (!SHARE_INPUT_GROUPS.includes(raw.group as (typeof SHARE_INPUT_GROUPS)[number])) return null;
-	if (!DAW_INPUT_KINDS.includes(raw.inputKind as (typeof DAW_INPUT_KINDS)[number])) return null;
+	if (!CAPTURE_INPUT_KINDS.includes(raw.inputKind as (typeof CAPTURE_INPUT_KINDS)[number])) return null;
 	return {
 		id: raw.id,
 		group: raw.group,
@@ -166,6 +287,190 @@ function uniqueIds<T extends Record<string, unknown>>(items: ReadonlyArray<T>): 
 	});
 }
 
+
+/**
+ * DAW-share removal migration (2026-12-15): the dedicated
+ * profile.dawShare structure and settings.dawChannelPairStart are
+ * read once here and never re-saved. Each selected output becomes
+ * (or stays) a generic mixer-input source carrying its own
+ * selection fields, strip and routes, so the mixer I/O selector
+ * and the audio-share designated output are the only surfaces.
+ * Capture paths are unchanged: input device / output loopback /
+ * app output (process loopback), including the IF loopback pair
+ * that hears an ASIO-output app.
+ */
+function legacyMixerInputIndex(id: unknown): number | null {
+	if (id === 'daw-share') return 0;
+	const match = typeof id === 'string' ? /^daw-share-(\d+)$/.exec(id) : null;
+	return match == null ? null : Math.max(0, Number(match[1]) - 1);
+}
+
+function migrateLegacyDawShareProfile(raw: Record<string, unknown>): Record<string, unknown> {
+	const daw = isRecord(raw.dawShare) ? raw.dawShare : null;
+	const rawSettings = isRecord(raw.settings) ? raw.settings : {};
+	const sourcesIn = (Array.isArray(raw.sources) ? raw.sources : []).filter(isRecord);
+	const stripsIn = (Array.isArray(raw.strips) ? raw.strips : []).filter(isRecord);
+	const routesIn = (Array.isArray(raw.routes) ? raw.routes : []).filter(isRecord);
+	const selections: Array<Record<string, unknown> | null> = Array.isArray(daw?.inputs)
+		? daw.inputs.map(sanitizeShareInputSelection)
+		: [];
+	if (!selections.some((entry) => entry != null) && daw != null) {
+		const inputKind = typeof daw.inputKind === 'string' ? daw.inputKind : 'hardware-loopback';
+		if (typeof daw.targetProcessId === 'number' && daw.targetProcessId > 0) {
+			selections[0] = sanitizeShareInputSelection({
+				id: `process:${daw.targetProcessId}:${typeof daw.targetProcessName === 'string' ? daw.targetProcessName : ''}`,
+				group: 'process-loopback',
+				inputKind,
+				name: typeof daw.targetProcessName === 'string' && daw.targetProcessName !== '' ? daw.targetProcessName : `PID ${daw.targetProcessId}`,
+				deviceId: null,
+				targetProcessId: daw.targetProcessId,
+				targetProcessName: daw.targetProcessName ?? null,
+			});
+		} else if (typeof daw.deviceId === 'string' && daw.deviceId !== '') {
+			selections[0] = sanitizeShareInputSelection({
+				id: daw.deviceId,
+				group: inputKind === 'wasapi-loopback' ? 'render-loopback' : 'capture',
+				inputKind,
+				name: daw.deviceId,
+				deviceId: daw.deviceId,
+				targetProcessId: null,
+				targetProcessName: null,
+			});
+		}
+	}
+	const legacyByIndex = new Map<number, Record<string, unknown>>();
+	for (const source of sourcesIn) {
+		const index = legacyMixerInputIndex(source.id);
+		if (source.kind === 'daw-share' || index != null) {
+			legacyByIndex.set(index ?? legacyByIndex.size, source);
+		}
+	}
+	const count = Math.max(
+		legacyByIndex.size === 0 ? 0 : Math.max(...legacyByIndex.keys()) + 1,
+		selections.length,
+	);
+	const settings = {...rawSettings};
+	delete settings.dawChannelPairStart;
+	if (count === 0) {
+		const {dawShare: _removedDawShare, ...rest} = raw;
+		return {...rest, settings};
+	}
+	const pairStart = finiteClamped(
+		rawSettings.dawChannelPairStart,
+		Array.isArray(daw?.channelPair) ? finiteClamped(daw.channelPair[0], 0, 0, 62) : 0,
+		0,
+		62,
+	);
+	const usedIds = new Set(
+		sourcesIn
+			.filter((source) => source.kind !== 'daw-share' && legacyMixerInputIndex(source.id) == null)
+			.map((source) => source.id)
+			.filter((id): id is string => typeof id === 'string'),
+	);
+	const newIdByIndex = new Map<number, string>();
+	for (let index = 0; index < count; index += 1) {
+		let n = index + 1;
+		while (usedIds.has(`input-${n}`)) n += 1;
+		usedIds.add(`input-${n}`);
+		newIdByIndex.set(index, `input-${n}`);
+	}
+	const idMap = new Map<string, string>();
+	for (const [index, source] of legacyByIndex) {
+		if (typeof source.id === 'string') idMap.set(source.id, newIdByIndex.get(index)!);
+	}
+	const genericNames = new Set(['DAW Share', 'DAW出力共有', 'DAW共有', '']);
+	const migratedByIndex = new Map<number, Record<string, unknown>>();
+	for (let index = 0; index < count; index += 1) {
+		const old = legacyByIndex.get(index) ?? {};
+		const selection = selections[index] ?? null;
+		const name = typeof old.name === 'string' ? old.name : '';
+		migratedByIndex.set(index, {
+			mono: false,
+			latencyCompensationMs: 0,
+			trackName: '',
+			trackEnabled: true,
+			...old,
+			id: newIdByIndex.get(index)!,
+			kind: 'mixer-input',
+			name: genericNames.has(name) ? (index === 0 ? '入力' : `入力 ${index + 1}`) : name,
+			enabled: old.enabled !== false,
+			channelPairStart: 'dawChannelPairStart' in rawSettings || daw?.channelPair != null
+				? pairStart
+				: finiteClamped(old.channelPairStart, 0, 0, 62),
+			...(selection != null
+				? {
+						deviceId: selection.deviceId,
+						inputKind: selection.inputKind,
+						inputGroup: selection.group,
+						targetProcessId: selection.targetProcessId,
+						targetProcessName: selection.targetProcessName,
+						deviceName: typeof old.deviceName === 'string' && old.deviceName !== '' ? old.deviceName : selection.name,
+					}
+				: {
+						inputGroup:
+							typeof old.inputGroup === 'string'
+								? old.inputGroup
+								: old.targetProcessId != null
+									? 'process-loopback'
+									: old.inputKind === 'wasapi-loopback'
+										? 'render-loopback'
+										: 'capture',
+					}),
+		});
+	}
+	const sources: Array<Record<string, unknown>> = [];
+	let inserted = false;
+	for (const source of sourcesIn) {
+		const index = legacyMixerInputIndex(source.id);
+		if (source.kind === 'daw-share' || index != null) {
+			if (!inserted) {
+				for (let i = 0; i < count; i += 1) sources.push(migratedByIndex.get(i)!);
+				inserted = true;
+			}
+			continue;
+		}
+		sources.push(source);
+	}
+	if (!inserted) {
+		for (let i = 0; i < count; i += 1) sources.push(migratedByIndex.get(i)!);
+	}
+	const primaryStrip = stripsIn.find((strip) => idMap.has(strip.sourceId as string));
+	const strips = stripsIn.map((strip) => ({
+		...strip,
+		sourceId: idMap.get(strip.sourceId as string) ?? strip.sourceId,
+	}));
+	for (let index = 0; index < count; index += 1) {
+		const sourceId = newIdByIndex.get(index)!;
+		if (!strips.some((strip) => strip.sourceId === sourceId)) {
+			strips.push({
+				...(primaryStrip ?? {gainDb: 0, muted: false, solo: false, pan: 0, panLeft: -1, panRight: 1, preampPercent: 100}),
+				sourceId,
+			});
+		}
+	}
+	const routes: Array<Record<string, unknown>> = routesIn.map((route) => ({
+		...route,
+		id: route.id === 'route-daw-live' ? 'route-input-live' : route.id,
+		fromId: idMap.get(route.fromId as string) ?? route.fromId,
+		toId: idMap.get(route.toId as string) ?? route.toId,
+	}));
+	const primaryRoute = routes.find((route) => route.fromId === newIdByIndex.get(0) && route.mainOutput === true)
+		?? routes.find((route) => route.fromId === newIdByIndex.get(0));
+	for (let index = 0; index < count; index += 1) {
+		const sourceId = newIdByIndex.get(index)!;
+		if (!routes.some((route) => route.fromId === sourceId)) {
+			routes.push({
+				...(primaryRoute ?? {toId: 'live-bus', enabled: true, gainDb: 0}),
+				id: `route-${sourceId}-live`,
+				fromId: sourceId,
+				mainOutput: true,
+			});
+		}
+	}
+	const {dawShare: _removedDawShare, ...rest} = raw;
+	return {...rest, sources, strips, routes, settings};
+}
+
 /**
  * Validates and migrates a parsed profile. Unknown/newer versions are
  * rejected rather than guessed at; missing fields fall back to defaults
@@ -178,53 +483,43 @@ export function migrateStudioProfile(raw: unknown): StudioProfile {
 		throw new Error(`Unsupported studio profile version: ${String(version)}`);
 	}
 	const defaults = defaultStudioProfile();
+	const rawProfile = migrateLegacyDawShareProfile(raw);
 	const knownRaw: Record<string, unknown> = {};
 	for (const key of Object.keys(defaults)) {
-		if (key in raw) knownRaw[key] = raw[key];
+		if (key in rawProfile) knownRaw[key] = rawProfile[key];
 	}
-	// Legacy top-level fields no longer generated by defaults are
-	// preserved verbatim when an existing profile carries them
-	// (settings/voiceFx legacy fields ride their raw spreads below).
-	if ('sampleRate' in raw) knownRaw.sampleRate = raw.sampleRate;
-	const rawSettingsEarly = isRecord(raw.settings) ? raw.settings : {};
+	// Unknown/legacy top-level fields (sampleRate, scenes, ...) are
+	// not known keys: read by migration where needed, never re-saved.
+	const rawSettingsEarly = isRecord(rawProfile.settings) ? rawProfile.settings : {};
 	const merged: StudioProfile = {
 		...defaults,
 		...(knownRaw as Partial<StudioProfile>),
 		version: STUDIO_PROFILE_VERSION,
 		revision:
-			typeof raw.revision === 'number' && Number.isInteger(raw.revision) && raw.revision > 0
-				? raw.revision
+			typeof rawProfile.revision === 'number' && Number.isInteger(rawProfile.revision) && rawProfile.revision > 0
+				? rawProfile.revision
 				: 0,
-		voiceFx: {...defaults.voiceFx, ...(isRecord(raw.voiceFx) ? raw.voiceFx : {})},
-		dawShare: {...defaults.dawShare, ...(isRecord(raw.dawShare) ? raw.dawShare : {})},
+		voiceFx: {...defaults.voiceFx, ...(isRecord(rawProfile.voiceFx) ? rawProfile.voiceFx : {})},
 		discord: {
 			...defaults.discord,
-			...(isRecord(raw.discord) ? raw.discord : {}),
+			...(isRecord(rawProfile.discord) ? rawProfile.discord : {}),
 			// One toggle: notifications is primary. Legacy autoLoginEnabled
 			// is only a fallback when notifications was never stored.
-			...(isRecord(raw.discord) && typeof raw.discord.notificationsEnabled !== 'boolean' && typeof raw.discord.autoLoginEnabled === 'boolean'
-				? {notificationsEnabled: raw.discord.autoLoginEnabled}
+			...(isRecord(rawProfile.discord) && typeof rawProfile.discord.notificationsEnabled !== 'boolean' && typeof rawProfile.discord.autoLoginEnabled === 'boolean'
+				? {notificationsEnabled: rawProfile.discord.autoLoginEnabled}
 				: {}),
 		},
 		// Existing profiles without panDepthDb keep the legacy 0 dB
 		// balance law (no silent level change); new profiles get -3.
 		settings: (() => {
-			const rawSettings = isRecord(raw.settings) ? raw.settings : {};
-			const fixedKeys = [...FIXED_STUDIO_SETTING_KEYS, 'sceneWidth', 'sceneHeight', 'sceneFps', 'screenShareSceneSource'] as const;
-			const legacyFixedSettings: Record<string, unknown> = {
-				...(isRecord(rawSettings.legacyFixedSettings) ? rawSettings.legacyFixedSettings : {}),
-			};
+			const rawSettings = isRecord(rawProfile.settings) ? rawProfile.settings : {};
+			// Fixed-value settings are constants in code; old profile
+			// values (and any legacyFixedSettings backup) are deleted.
 			const liveSettings: Record<string, unknown> = {...rawSettings};
-			for (const key of fixedKeys) {
-				if (key in liveSettings && !(key in legacyFixedSettings)) {
-					legacyFixedSettings[key] = liveSettings[key];
-				}
-				delete liveSettings[key];
-			}
+			for (const key of FIXED_STUDIO_SETTING_KEYS) delete liveSettings[key];
 			return {
 				...defaults.settings,
 				...liveSettings,
-				...(Object.keys(legacyFixedSettings).length > 0 ? {legacyFixedSettings} : {}),
 				...(!('panDepthDb' in rawSettings) ? {panDepthDb: 0} : {}),
 			};
 		})(),
@@ -242,17 +537,16 @@ export function migrateStudioProfile(raw: unknown): StudioProfile {
 			const deviceName =
 				typeof source.deviceName === 'string' && source.deviceName !== ''
 					? source.deviceName
-					: source.kind === 'daw-share' && trackName !== '' && trackName === source.targetProcessName
+					: source.kind === 'mixer-input' && trackName !== '' && trackName === source.targetProcessName
 						? trackName
 						: null;
-			const {silenceThresholdDb: legacySilenceThresholdDb, ...liveSource} = source as typeof source & {silenceThresholdDb?: unknown};
+			const {silenceThresholdDb: _deadSilence, legacySilenceThresholdDb: _deadLegacySilence, ...liveSource} = source as typeof source & {silenceThresholdDb?: unknown; legacySilenceThresholdDb?: unknown};
 			return {
 				channelPairStart: 0,
 				mono: false,
 				latencyCompensationMs: 0,
 				trackEnabled: true,
 				...liveSource,
-				...(typeof legacySilenceThresholdDb === 'number' && Number.isFinite(legacySilenceThresholdDb) ? {legacySilenceThresholdDb} : {}),
 				deviceName,
 				trackName: deviceName != null && trackName === deviceName && source.deviceName == null
 					? ''
@@ -265,72 +559,78 @@ export function migrateStudioProfile(raw: unknown): StudioProfile {
 			((Array.isArray(merged.strips) ? merged.strips : defaults.strips) as unknown as Array<Record<string, unknown>>)
 				.filter(isRecord)
 				.map((strip) => ({id: strip.sourceId, ...strip})),
-		) as Array<Record<string, unknown>>).map(
-			({id: _dedupeId, monitor: _legacyMonitor, monitorGainDb: _legacyMonitorGain, busAssignment: _legacyBus, outputPreampPercent: _legacyOutputPreamp, ...strip}) => ({
-			// Legacy strip gateEnabled is preserved if present (it is the
-			// gate-insert migration source below) but never filled in:
-			// after migration it is ignored.
-			...strip,
-			gainDb: finiteClamped(strip.gainDb, 0, -60, 12),
-			pan: finiteClamped(strip.pan, 0, -1, 1),
+		) as Array<Record<string, unknown>>).map((rawStrip) => {
+			const {
+				id: _dedupeId, monitor: _deadMonitor, monitorGainDb: _deadMonitorGain,
+				busAssignment: _deadBus, outputPreampPercent: _deadOutputPreamp,
+				legacyOutputPreampPercent: _deadLegacyOutputPreamp,
+				legacyPanDepthDb: rawLegacyPanDepthDb, legacyGroupId: _deadLegacyGroupId,
+				...strip
+			} = rawStrip;
+			const isVoice = strip.sourceId === 'voice-mic';
 			// Dual-pan migration: stereo strips gain L100/R100 defaults;
-			// legacy pan stays as balance trim, so sound is preserved
-			// exactly and resetting the knobs (Alt-click) returns to it.
-			// Voice (mono) keeps a single pan and no dual fields.
-			...(strip.sourceId === 'voice-mic'
-				? {panLeft: undefined, panRight: undefined}
-				: {
-						panLeft: finiteClamped(strip.panLeft, -1, -1, 1),
-						panRight: finiteClamped(strip.panRight, 1, -1, 1),
-						// First migration under a pan depth: keep that depth
-						// for the legacy balance so centre level is preserved.
-						legacyPanDepthDb: finiteClamped(
-							strip.legacyPanDepthDb,
-							strip.panLeft == null && (merged.settings.panDepthDb ?? 0) < 0 ? (merged.settings.panDepthDb as number) : 0,
-							-6,
-							0,
-						),
-					}),
-			muted: strip.muted === true,
-			solo: strip.solo === true,
-			inactive: strip.inactive === true,
-			preampPercent: finiteClamped(strip.preampPercent, 100, 0, 398),
-			// Output preamp removed: preserve the old value verbatim
-			// (clamped to its former range) as a legacy backup only;
-			// it is never applied. Existing legacy wins.
-			...(strip.legacyOutputPreampPercent != null || _legacyOutputPreamp != null
-				? {legacyOutputPreampPercent: finiteClamped(strip.legacyOutputPreampPercent ?? _legacyOutputPreamp, 100, 0, 200)}
-				: {}),
-			}),
-		) as unknown as StudioProfile['strips'],
-		buses: dedupeById(((Array.isArray(merged.buses) ? merged.buses : defaults.buses) as unknown as Array<Record<string, unknown>>).filter(isRecord)).map(({outputPreampPercent: _legacyBusOutputPreamp, ...bus}) => ({
-			...bus,
-			gainDb: finiteClamped(bus.gainDb, 0, -60, 12),
-			pan: finiteClamped(bus.pan, 0, -1, 1),
-			panLeft: finiteClamped(bus.panLeft, -1, -1, 1),
-			panRight: finiteClamped(bus.panRight, 1, -1, 1),
-			legacyPanDepthDb: finiteClamped(
-				bus.legacyPanDepthDb,
-				bus.panLeft == null && (merged.settings.panDepthDb ?? 0) < 0 ? (merged.settings.panDepthDb as number) : 0,
-				-6,
-				0,
-			),
-			muted: bus.muted === true,
-			solo: bus.solo === true,
-			soloSafe: bus.soloSafe === true,
-			inactive: bus.inactive === true,
-			preampPercent: finiteClamped(bus.preampPercent, 100, 0, 398),
-			...(bus.legacyOutputPreampPercent != null || _legacyBusOutputPreamp != null
-				? {legacyOutputPreampPercent: finiteClamped(bus.legacyOutputPreampPercent ?? _legacyBusOutputPreamp, 100, 0, 200)}
-				: {}),
-		})) as unknown as StudioProfile['buses'],
-		dawShare: {
-			...merged.dawShare,
-			channelPair: [
-				finiteClamped(merged.settings.dawChannelPairStart, 0, 0, 62),
-				finiteClamped(merged.settings.dawChannelPairStart, 0, 0, 62) + 1,
-			] as [number, number],
-		},
+			// the balance trim stays, with any legacy pan-depth
+			// attenuation folded into trim + gainDb (sound preserved,
+			// no backup field). Voice (mono) keeps a single pan.
+			const legacyDepthDb = isVoice
+				? 0
+				: finiteClamped(
+						rawLegacyPanDepthDb,
+						strip.panLeft == null && (merged.settings.panDepthDb ?? 0) < 0 ? (merged.settings.panDepthDb as number) : 0,
+						-6,
+						0,
+					);
+			const folded = foldLegacyPanDepth(
+				finiteClamped(strip.gainDb, 0, -60, 12),
+				finiteClamped(strip.pan, 0, -1, 1),
+				legacyDepthDb,
+			);
+			return {
+				...strip,
+				gainDb: folded.gainDb,
+				pan: folded.pan,
+				...(isVoice
+					? {panLeft: undefined, panRight: undefined}
+					: {
+							panLeft: finiteClamped(strip.panLeft, -1, -1, 1),
+							panRight: finiteClamped(strip.panRight, 1, -1, 1),
+						}),
+				muted: strip.muted === true,
+				solo: strip.solo === true,
+				inactive: strip.inactive === true,
+				preampPercent: finiteClamped(strip.preampPercent, 100, 0, 398),
+			};
+		}) as unknown as StudioProfile['strips'],
+		buses: dedupeById(((Array.isArray(merged.buses) ? merged.buses : defaults.buses) as unknown as Array<Record<string, unknown>>).filter(isRecord)).map((rawBus) => {
+			const {
+				outputPreampPercent: _deadBusOutputPreamp,
+				legacyOutputPreampPercent: _deadBusLegacyOutputPreamp,
+				legacyPanDepthDb: rawLegacyPanDepthDb, gateEnabled: _deadBusGate,
+				...bus
+			} = rawBus;
+			const folded = foldLegacyPanDepth(
+				finiteClamped(bus.gainDb, 0, -60, 12),
+				finiteClamped(bus.pan, 0, -1, 1),
+				finiteClamped(
+					rawLegacyPanDepthDb,
+					bus.panLeft == null && (merged.settings.panDepthDb ?? 0) < 0 ? (merged.settings.panDepthDb as number) : 0,
+					-6,
+					0,
+				),
+			);
+			return {
+				...bus,
+				gainDb: folded.gainDb,
+				pan: folded.pan,
+				panLeft: finiteClamped(bus.panLeft, -1, -1, 1),
+				panRight: finiteClamped(bus.panRight, 1, -1, 1),
+				muted: bus.muted === true,
+				solo: bus.solo === true,
+				soloSafe: bus.soloSafe === true,
+				inactive: bus.inactive === true,
+				preampPercent: finiteClamped(bus.preampPercent, 100, 0, 398),
+			};
+		}) as unknown as StudioProfile['buses'],
 		discord: {
 			...merged.discord,
 			// Single field: discord.gainDb. Legacy settings.discordGainDb
@@ -346,31 +646,20 @@ export function migrateStudioProfile(raw: unknown): StudioProfile {
 		voiceFx: {
 			...merged.voiceFx,
 			// Single field: voiceFx.bypassed (what the engine reads).
-			// The legacy settings.voiceFxBypassed copy was the
-			// effective value when present; it wins once and is
-			// dropped from settings (below). Voice-chain Dry/Wet was
-			// removed (2026-12-15): the old effective value
-			// (settings.voiceFxDryWet, else voiceFx.dryWet) is kept
-			// only as voiceFx.legacyDryWet backup and never applied;
-			// the live dryWet field is deleted below.
+			// Legacy settings.voiceFxBypassed wins once, then is
+			// deleted; removed Dry/Wet and the legacy processors list
+			// are deleted below (gate params are read by the gate
+			// migration from the raw profile first).
 			bypassed:
 				'voiceFxBypassed' in rawSettingsEarly
 					? rawSettingsEarly.voiceFxBypassed === true
 					: merged.voiceFx.bypassed === true,
-			...(() => {
-				const legacyDryWet =
-					merged.voiceFx.legacyDryWet ??
-					('voiceFxDryWet' in rawSettingsEarly
-						? rawSettingsEarly.voiceFxDryWet
-						: (merged.voiceFx as {dryWet?: unknown}).dryWet);
-				return typeof legacyDryWet === 'number' && Number.isFinite(legacyDryWet)
-					? {legacyDryWet: Math.min(1, Math.max(0, legacyDryWet))}
-					: {};
-			})(),
 			vst3Slots: migrateSlotList(merged.voiceFx.vst3Slots, 1024),
 		},
 	};
 	delete (withDefaults.voiceFx as {dryWet?: unknown}).dryWet;
+	delete (withDefaults.voiceFx as {legacyDryWet?: unknown}).legacyDryWet;
+	delete (withDefaults.voiceFx as {processors?: unknown}).processors;
 	// Master inserts: absent in older profiles -> empty chain.
 	// Occupied capacity is exactly 5; empty wells keep positions,
 	// so keep at most 5 wells total in the stored list.
@@ -378,57 +667,45 @@ export function migrateStudioProfile(raw: unknown): StudioProfile {
 		(merged as {masterInserts?: unknown}).masterInserts,
 		MASTER_INSERT_CAPACITY,
 	).slice(0, MASTER_INSERT_CAPACITY);
-	// Master pan removal migration: preserve a legacy
-	// settings.masterPan as settings.legacyMasterPan (backup only,
-	// never applied; sound neutralized) and drop the live field.
-	{
-		const settings = withDefaults.settings as unknown as Record<string, unknown>;
-		if (typeof settings.masterPan === 'number' && Number.isFinite(settings.masterPan)) {
-			if (typeof settings.legacyMasterPan !== 'number') {
-				settings.legacyMasterPan = Math.min(1, Math.max(-1, settings.masterPan));
-			}
-		}
-		delete settings.masterPan;
-		// Output preamp removal migration: preserve the legacy
-		// settings.masterOutputPreampPercent as a backup only
-		// (never applied) and drop the live field.
-		if (typeof settings.masterOutputPreampPercent === 'number' && Number.isFinite(settings.masterOutputPreampPercent)) {
-			if (typeof settings.legacyMasterOutputPreampPercent !== 'number') {
-				settings.legacyMasterOutputPreampPercent = Math.min(200, Math.max(0, settings.masterOutputPreampPercent));
-			}
-		}
-		delete settings.masterOutputPreampPercent;
-	}
-	// Gate-as-insert migration (2026-12-14 final): the gate used to be
-	// an always-on strip processor (settings.gate* params, per-strip
-	// gateEnabled); it is now an optional built-in insert. An existing
-	// profile (gateInsertMigrated absent/false — read from the raw
-	// settings, since the defaults merge would mask its absence) with
-	// no gate insert yet gets one appended at the END of the chain,
-	// carrying the legacy settings.gate* params (rangeDb takes the new
-	// -60 dB default), so the sound is preserved. The slot is enabled
-	// and bypassed exactly when the old voice-strip gate was off
-	// (absent gateEnabled on the voice strip means the old default:
-	// on; no voice strip falls back to settings.gateEnabled). The flag
-	// is then set true, so the gate is never re-added — deleting the
-	// insert later stays deleted, and strip/settings gateEnabled is
-	// legacy data that is ignored from here on. A profile that already
-	// has a gate insert is only marked migrated, never duplicated.
-	const rawSettings = isRecord(raw.settings) ? raw.settings : {};
+	// Master pan / master output preamp were removed: legacy values
+	// are deleted with the rest of DEAD_SETTINGS_KEYS below.
+	// Gate-as-insert migration: the gate used to be an always-on
+	// strip processor (settings.gate* params, per-strip gateEnabled,
+	// or a voiceFx.processors gate entry); it is now an optional
+	// built-in insert. An unmigrated profile with no gate insert yet
+	// gets one appended at the END of the chain carrying the legacy
+	// params (rangeDb takes the new -60 dB default), bypassed exactly
+	// when the old gate was off. The flag is then set true so the
+	// gate is never re-added, and every legacy gate field is deleted
+	// below. A profile that already has a gate insert is only marked
+	// migrated, never duplicated.
+	const rawSettings = isRecord(rawProfile.settings) ? rawProfile.settings : {};
 	const gateAlreadyMigrated = rawSettings.gateInsertMigrated === true;
 	const slots = withDefaults.voiceFx.vst3Slots;
 	const hasGateInsert = slots.some((slot) => slot.builtinKind === 'gate');
 	let migratedSlots = slots;
 	if (!gateAlreadyMigrated && !hasGateInsert) {
-		const voiceStrip = withDefaults.strips.find((strip) => strip.sourceId === 'voice-mic');
-		const legacyGateOn =
-			voiceStrip != null ? voiceStrip.gateEnabled !== false : withDefaults.settings.gateEnabled !== false;
+		const rawVoiceStrip = Array.isArray(rawProfile.strips)
+			? rawProfile.strips.find((strip) => isRecord(strip) && strip.sourceId === 'voice-mic')
+			: undefined;
+		const rawProcessors = isRecord(rawProfile.voiceFx) && Array.isArray(rawProfile.voiceFx.processors)
+			? rawProfile.voiceFx.processors
+			: [];
+		const rawGateProcessor = rawProcessors.find(
+			(entry) => isRecord(entry) && entry.kind === 'gate',
+		) as Record<string, unknown> | undefined;
+		const rawGateParams = isRecord(rawGateProcessor?.params) ? rawGateProcessor.params : {};
+		const legacyGateOn = isRecord(rawVoiceStrip)
+			? rawVoiceStrip.gateEnabled !== false
+			: rawGateProcessor != null
+				? rawGateProcessor.enabled !== false
+				: rawSettings.gateEnabled !== false;
 		const takenIds = new Set(slots.map((slot) => slot.id));
 		let gateId = 'builtin-gate-migrated';
 		for (let suffix = 2; takenIds.has(gateId); suffix += 1) {
 			gateId = `builtin-gate-migrated-${suffix}`;
 		}
-		const settings = withDefaults.settings;
+		const gateParam = (key: string): unknown => rawSettings[key] ?? rawGateParams[key];
 		migratedSlots = [
 			...slots,
 			{
@@ -436,10 +713,10 @@ export function migrateStudioProfile(raw: unknown): StudioProfile {
 				enabled: true,
 				bypassed: !legacyGateOn,
 				builtinParams: normalizeBuiltinParams('gate', {
-					thresholdDb: settings.gateThresholdDb,
-					attackMs: settings.gateAttackMs,
-					holdMs: settings.gateHoldMs,
-					releaseMs: settings.gateReleaseMs,
+					thresholdDb: gateParam('gateThresholdDb') ?? rawGateParams.thresholdDb,
+					attackMs: gateParam('gateAttackMs') ?? rawGateParams.attackMs,
+					holdMs: gateParam('gateHoldMs') ?? rawGateParams.holdMs,
+					releaseMs: gateParam('gateReleaseMs') ?? rawGateParams.releaseMs,
 					rangeDb: -60,
 				}),
 			},
@@ -487,32 +764,18 @@ export function migrateStudioProfile(raw: unknown): StudioProfile {
 		: []
 	).filter((entry) => (strikesByLowerKey.get(entry.toLowerCase()) ?? 0) >= 2);
 	// --- Duplicate-state unwind (single source of truth per field) ---
-	// Settings: drop legacy copies whose canonical field lives
-	// elsewhere (discord.gainDb, voiceFx.bypassed; removed Dry/Wet
-	// survives only as voiceFx.legacyDryWet backup).
+	// Every dead/legacy-backup settings key is deleted here, after
+	// the migrations above read any live value they carried
+	// (fixed values, master pan/output preamp, meter tap, window
+	// configs, VCA, audio-share destination/track, app-audio mirror,
+	// machine detection, tier reason, gate params, scene caps).
+	// Machine facts and the tier reason are runtime state now; the
+	// app-audio OFF and machine facts reach consumers as runtime
+	// load hints (legacyProfileHints), never as stored fields.
 	const cleanSettings = {...gateMigrated.settings} as Record<string, unknown>;
-	delete cleanSettings.discordGainDb;
-	delete cleanSettings.voiceFxDryWet;
-	delete cleanSettings.voiceFxBypassed;
-	// Scene feature removed (2026-12-15): legacy scenes/activeSceneId/
-	// screenShareSceneSource and scene* caps are ignored on load and
-	// never re-saved (top-level scene keys are not known profile keys;
-	// settings scene* values ride legacyFixedSettings backup only).
-	// Pre/Post switching removed (2026-12-15): meters are fixed
-	// post-fader; the old tap is backup-only, in settings and in
-	// saved window configs alike.
-	if (cleanSettings.mixerMeterMode === 'pre' || cleanSettings.mixerMeterMode === 'post') {
-		cleanSettings.legacyMixerMeterMode = cleanSettings.mixerMeterMode;
-	}
-	delete cleanSettings.mixerMeterMode;
-	if (Array.isArray(cleanSettings.mixerWindowConfigs)) {
-		cleanSettings.mixerWindowConfigs = cleanSettings.mixerWindowConfigs.map((config) => {
-			if (!isRecord(config)) return config;
-			const {meterMode, ...rest} = config;
-			return meterMode === 'pre' || meterMode === 'post'
-				? {...rest, legacyMeterMode: meterMode}
-				: rest;
-		});
+	for (const key of DEAD_SETTINGS_KEYS) delete cleanSettings[key];
+	if (Array.isArray(cleanSettings.mixerPresets)) {
+		cleanSettings.mixerPresets = cleanSettings.mixerPresets.map(scrubMixerPreset);
 	}
 	// Mono voice channel: absent/invalid -> ch1 duplicated to L/R.
 	if (!['left', 'right', 'stereo'].includes(cleanSettings.voiceInputChannel as string)) {
@@ -534,56 +797,41 @@ export function migrateStudioProfile(raw: unknown): StudioProfile {
 	}
 	cleanSettings.mixerFrozenInsertEnabled = frozen;
 	// VCA removed (2026-12-15): fold the effective offset into each
-	// member's gainDb once, then keep group/offset only as legacy
-	// backup (never applied again). Two old save shapes exist:
+	// member's gainDb once, then delete group/offset entirely (no
+	// legacy backup). Two old save shapes exist:
 	// - mixerVcaOffsetMigrated=true: gainDb is the member base and the
 	//   engine added the offset, so folding adds it.
 	// - absent/false (double-save): gainDb already includes the offset,
 	//   so folding leaves it unchanged.
-	// A profile already carrying only the legacy backup was folded by
-	// this migration; do not fold again.
-	const liveVcaGainDb: Record<string, number> = isRecord(cleanSettings.mixerVcaGainDb)
+	// A profile carrying only legacy backup fields was already
+	// folded by the earlier migration; do not fold again.
+	const liveVcaGainDb: Record<string, number> = isRecord(rawSettings.mixerVcaGainDb)
 		? Object.fromEntries(
-				Object.entries(cleanSettings.mixerVcaGainDb as Record<string, unknown>)
+				Object.entries(rawSettings.mixerVcaGainDb as Record<string, unknown>)
 					.filter((entry): entry is [string, number] => typeof entry[1] === 'number' && Number.isFinite(entry[1]))
 					.map(([group, gain]) => [group, finiteClamped(gain, 0, -60, 12)]),
 			)
 		: {};
-	const legacyVcaGainDb: Record<string, number> = isRecord(cleanSettings.legacyMixerVcaGainDb)
-		? Object.fromEntries(
-				Object.entries(cleanSettings.legacyMixerVcaGainDb as Record<string, unknown>)
-					.filter((entry): entry is [string, number] => typeof entry[1] === 'number' && Number.isFinite(entry[1]))
-					.map(([group, gain]) => [group, finiteClamped(gain, 0, -60, 12)]),
-			)
-		: {};
-	const hasLiveVca = 'mixerVcaGainDb' in cleanSettings || 'mixerVcaOffsetMigrated' in cleanSettings;
+	const hasLiveVca = 'mixerVcaGainDb' in rawSettings || 'mixerVcaOffsetMigrated' in rawSettings;
 	const vcaOffsetWasSeparate = rawSettings.mixerVcaOffsetMigrated === true;
 	const migratedStrips = gateMigrated.strips.map((strip) => {
-		const rawStrip = strip as typeof strip & {groupId?: string | null};
+		const rawStrip = strip as typeof strip & {groupId?: string | null; gateEnabled?: boolean};
 		const groupId = typeof rawStrip.groupId === 'string' && rawStrip.groupId !== '' ? rawStrip.groupId : null;
-		const {groupId: _removedGroupId, ...rest} = rawStrip;
-		const legacyGroupId = groupId ?? rest.legacyGroupId ?? null;
+		const {groupId: _removedGroupId, gateEnabled: _removedGateEnabled, ...rest} = rawStrip;
 		const offset = hasLiveVca && groupId != null && vcaOffsetWasSeparate ? (liveVcaGainDb[groupId] ?? 0) : 0;
 		return {
 			...rest,
 			gainDb: finiteClamped(rest.gainDb + offset, 0, -60, 12),
-			...(legacyGroupId != null ? {legacyGroupId} : {}),
 		};
 	});
-	delete cleanSettings.mixerVcaGainDb;
-	delete cleanSettings.mixerVcaOffsetMigrated;
-	const backupVcaGainDb = {...legacyVcaGainDb, ...liveVcaGainDb};
-	if (Object.keys(backupVcaGainDb).length > 0) cleanSettings.legacyMixerVcaGainDb = backupVcaGainDb;
-	else delete cleanSettings.legacyMixerVcaGainDb;
-	if (hasLiveVca) cleanSettings.legacyMixerVcaOffsetMigrated = vcaOffsetWasSeparate;
 	// Routes are the only output assignment. Legacy dead busAssignment /
 	// monitor editors never reached the engine, so migration must not
 	// invent audible routes from them: it only flags an EXISTING route
 	// to the mapped target as the main output (I/O selector), plus the
 	// known default routes. At most one mainOutput per fromId.
 	const legacyBusByStrip = new Map<string, string>();
-	if (Array.isArray(raw.strips)) {
-		for (const strip of raw.strips) {
+	if (Array.isArray(rawProfile.strips)) {
+		for (const strip of rawProfile.strips) {
 			if (isRecord(strip) && typeof strip.sourceId === 'string' && typeof strip.busAssignment === 'string') {
 				legacyBusByStrip.set(strip.sourceId, strip.busAssignment);
 			}
@@ -595,7 +843,7 @@ export function migrateStudioProfile(raw: unknown): StudioProfile {
 		discord: ['discord-bot', 'discord-bus'],
 		monitor: ['local-monitor', 'monitor-bus'],
 	};
-	const DEFAULT_MAIN_ROUTE_IDS = new Set(['route-voice-mic-call', 'route-daw-live', 'route-live-fluxer']);
+	const DEFAULT_MAIN_ROUTE_IDS = new Set(['route-voice-mic-call', 'route-input-live', 'route-live-fluxer']);
 	const normalizedRoutes = uniqueIds(
 		((Array.isArray(gateMigrated.routes) ? gateMigrated.routes : defaults.routes) as unknown as Array<Record<string, unknown>>)
 			.filter(isRecord)
@@ -606,16 +854,15 @@ export function migrateStudioProfile(raw: unknown): StudioProfile {
 					typeof route.toId === 'string' &&
 					route.toId.length > 0,
 			)
-			.map((route) => ({
-				...route,
+			.map((route) => {
+				// Pre/Post switching removed: sends are fixed
+				// post-fader; the old tap fields are deleted.
+				const {preFader: _deadPreFader, legacyPreFader: _deadLegacyPreFader, ...liveRoute} =
+					route as typeof route & {preFader?: unknown; legacyPreFader?: unknown};
+				return {
+				...liveRoute,
 				enabled: route.enabled !== false,
 				muted: route.muted === true,
-				// Pre/Post switching removed (2026-12-15): sends are
-				// fixed post-fader; the old tap is backup-only.
-				preFader: undefined,
-				...(route.preFader === true || route.legacyPreFader === true
-					? {legacyPreFader: true}
-					: {legacyPreFader: undefined}),
 				followMainPan: route.followMainPan === true,
 				gainDb: finiteClamped(route.gainDb, 0, -60, 12),
 				pan: finiteClamped(route.pan, 0, -1, 1),
@@ -638,7 +885,8 @@ export function migrateStudioProfile(raw: unknown): StudioProfile {
 							) as string | undefined,
 						}
 					: {masterDestination: undefined}),
-			})),
+				};
+			}),
 	) as unknown as Array<
 		Record<string, unknown> & {
 		id: string;
@@ -702,20 +950,14 @@ export function migrateStudioProfile(raw: unknown): StudioProfile {
 				other.masterDestination === 'fluxer-live',
 		);
 	});
-	// Audio-share destination choice removed: mixer audio exits
-	// via Master OUT to both. Preserve the old choice unapplied.
-	if (
-		cleanSettings.audioShareDestination !== 'both' &&
-		cleanSettings.legacyAudioShareDestination == null
-	) {
-		cleanSettings.legacyAudioShareDestination = cleanSettings.audioShareDestination;
-	}
-	cleanSettings.audioShareDestination = 'both';
+	// Audio-share destination/track-name choices were removed:
+	// the designated output is shared as screen share (no video)
+	// with a fixed track name; old fields are deleted above.
 	// Audio share designated output (2026-12-15): audio share is
 	// the designated output shared as screen share without video,
 	// captured directly outside routing/master/PTT. Profiles from
-	// before the designation inherit the first selected DAW/app
-	// output as the designated output, so an enabled audio share
+	// before the designation inherit the first selected mixer
+	// input as the designated output, so an enabled audio share
 	// keeps sounding the same output; the mixer header selector
 	// can then re-designate it independently of mixer inputs.
 	{
@@ -726,33 +968,25 @@ export function migrateStudioProfile(raw: unknown): StudioProfile {
 			// Explicitly cleared/invalid designation stays cleared.
 			cleanSettings.audioShareOutput = null;
 		} else {
-			const daw = gateMigrated.dawShare;
-			const firstInput = Array.isArray(daw.inputs)
-				? daw.inputs.map(sanitizeShareInputSelection).find((entry) => entry != null)
-				: null;
-			cleanSettings.audioShareOutput =
-				firstInput ??
-				(daw.targetProcessId != null
-					? {
-							id: `process:${daw.targetProcessId}:${daw.targetProcessName ?? ''}`,
-							group: 'process-loopback',
-							inputKind: daw.inputKind,
-							name: daw.targetProcessName ?? `PID ${daw.targetProcessId}`,
-							deviceId: null,
-							targetProcessId: daw.targetProcessId,
-							targetProcessName: daw.targetProcessName ?? null,
-						}
-					: daw.deviceId != null && daw.deviceId !== ''
-						? {
-								id: daw.deviceId,
-								group: daw.inputKind === 'wasapi-loopback' ? 'render-loopback' : 'capture',
-								inputKind: daw.inputKind,
-								name: daw.deviceId,
-								deviceId: daw.deviceId,
-								targetProcessId: null,
-								targetProcessName: null,
-							}
-						: null);
+			// Legacy profiles: inherit the first selected mixer
+			// input (the migrated dawShare selection) so an enabled
+			// audio share keeps sounding the same output.
+			const first = gateMigrated.sources.find(
+				(source) => source.kind === 'mixer-input' && (source.deviceId != null || source.targetProcessId != null),
+			);
+			cleanSettings.audioShareOutput = first == null
+				? null
+				: sanitizeShareInputSelection({
+						id: first.targetProcessId != null
+							? `process:${first.targetProcessId}:${first.targetProcessName ?? ''}`
+							: first.deviceId,
+						group: first.inputGroup ?? (first.targetProcessId != null ? 'process-loopback' : first.inputKind === 'wasapi-loopback' ? 'render-loopback' : 'capture'),
+						inputKind: first.inputKind ?? 'hardware-loopback',
+						name: first.deviceName ?? first.name,
+						deviceId: first.deviceId,
+						targetProcessId: first.targetProcessId ?? null,
+						targetProcessName: first.targetProcessName ?? null,
+					});
 		}
 		cleanSettings.audioShareEnabled = cleanSettings.audioShareEnabled === true;
 	}
@@ -805,8 +1039,9 @@ export function applyProfilePatch(current: StudioProfile, patch: unknown): Studi
 	return migrateStudioProfile(merged);
 }
 
-function readProfileFile(file: string): StudioProfile {
-	return migrateStudioProfile(JSON.parse(fs.readFileSync(file, 'utf8')));
+function readProfileFile(file: string): {profile: StudioProfile; hints: ReturnType<typeof legacyProfileHints>} {
+	const raw: unknown = JSON.parse(fs.readFileSync(file, 'utf8'));
+	return {profile: migrateStudioProfile(raw), hints: legacyProfileHints(raw)};
 }
 
 /**
@@ -919,10 +1154,12 @@ export function loadStudioProfile(dataBase: string): ProfileLoadResult {
 			return cached.result;
 		}
 		const contents = fs.readFileSync(file, 'utf8');
+		const raw: unknown = JSON.parse(contents);
 		const result: ProfileLoadResult = {
-			profile: absolutizePaths(migrateStudioProfile(JSON.parse(contents)), dataBase),
+			profile: absolutizePaths(migrateStudioProfile(raw), dataBase),
 			source: 'profile',
 			error: null,
+			...legacyProfileHints(raw),
 		};
 		profileCache.set(file, {
 			mtimeMs: stat.mtimeMs,
@@ -934,7 +1171,8 @@ export function loadStudioProfile(dataBase: string): ProfileLoadResult {
 	} catch (error) {
 		const message = error instanceof Error ? error.message : String(error);
 		try {
-			return {profile: absolutizePaths(readProfileFile(`${file}.bak`), dataBase), source: 'backup', error: message};
+			const backup = readProfileFile(`${file}.bak`);
+			return {profile: absolutizePaths(backup.profile, dataBase), source: 'backup', error: message, ...backup.hints};
 		} catch {
 			return {profile: defaultStudioProfile(), source: 'default', error: message};
 		}
