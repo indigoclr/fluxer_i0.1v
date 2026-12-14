@@ -297,8 +297,10 @@ describe('fixed settings list completeness', () => {
 		expect(config).toContain('silence_threshold_db: -70.0');
 		expect(config).toContain('silence_warn_after_ms: 3000');
 		expect(config).toContain('power_grace_ms: 10000');
-		expect(config).toContain('publish_separate_tracks: true');
-		expect(config).toContain('max_tracks: 8');
+		// Separate Voice/Live tracks and the 8-track cap are fixed
+		// in the bridge plan, so the engine has no such fields.
+		expect(config).not.toContain('publish_separate_tracks');
+		expect(config).not.toContain('max_tracks');
 		expect(config).toContain('music_preset: true');
 		// Meter fps reaches the engine only as the tier-owned injection.
 		const engine = read('fluxer_desktop/src/main/StudioEngine.ts');
@@ -363,11 +365,11 @@ describe('renderer single-source contract', () => {
 		expect(mixer).not.toContain('effectiveStripGainDb');
 	});
 
-	it('quality tier: renderer never writes scene/meter fields or samples load to degrade', () => {
+	it('quality tier: renderer never writes video/meter fields or samples load to degrade', () => {
 		const tab = read(surfaces[0] as string);
 		expect(tab).not.toContain('applyEffectiveTier');
 		expect(tab).not.toContain('pollMachineLoad');
-		expect(tab).not.toMatch(/settings\.sceneWidth\s*=/);
+		expect(tab).not.toMatch(/settings\.videoWidth\s*=/);
 		expect(tab).not.toMatch(/settings\.meterFps\s*=/);
 		expect(tab).toContain('mainQuality');
 		const ipc = read('fluxer_desktop/src/main/StudioIpc.ts');
