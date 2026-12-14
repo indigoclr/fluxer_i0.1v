@@ -123,6 +123,27 @@ function announceAudioShareProfile(patch: PlainRecord | null, profile: unknown):
 	}
 }
 
+/**
+ * Cross-surface sync for every profile save: surfaces that stay
+ * mounted together (mixer panel + settings tab, picker, Discord
+ * settings) otherwise keep showing the profile they loaded, and a
+ * later array-valued patch from the stale copy (sources/strips/
+ * routes replace wholesale) silently reverts the other surface's
+ * edits. Every confirmed save is announced with its source tag;
+ * an idle surface adopts the confirmed profile, a surface with
+ * unsaved edits ignores it (its patch diff still merges in main).
+ * Detail: `{profile, source}` (main-confirmed).
+ */
+export const PROFILE_SAVED_EVENT = 'fluxer-studio:profile-saved';
+
+export function announceProfileSaved(profile: unknown, source?: string): void {
+	try {
+		window.dispatchEvent(new CustomEvent(PROFILE_SAVED_EVENT, {detail: {profile, source}}));
+	} catch {
+		// Sync announcement must never break the save itself.
+	}
+}
+
 interface StudioSaveApi {
 	saveProfile(profile: unknown): Promise<unknown>;
 	updateProfile?(patch: unknown): Promise<unknown>;
@@ -160,7 +181,7 @@ export async function saveProfilePatch<P extends {revision?: number}>(
 	api: StudioSaveApi,
 	base: P,
 	next: P,
-	options: {deferPersist?: boolean} = {},
+	options: {deferPersist?: boolean; source?: string} = {},
 ): Promise<StudioSaveResult<P> | null> {
 	const patch = profilePatch(base, next);
 	if (patch == null) return null;
@@ -173,7 +194,10 @@ export async function saveProfilePatch<P extends {revision?: number}>(
 				})
 			: await api.saveProfile(next);
 	const result = parseSaveResult(raw, next);
-	if (result.ok) announceAudioShareProfile(patch, result.profile);
+	if (result.ok) {
+		announceAudioShareProfile(patch, result.profile);
+		announceProfileSaved(result.profile, options.source);
+	}
 	return result;
 }
 
@@ -187,8 +211,11 @@ export async function saveProfilePatch<P extends {revision?: number}>(
 export async function flushDeferredProfileSave<P extends {revision?: number}>(
 	api: StudioSaveApi,
 	fallback: P,
+	source?: string,
 ): Promise<StudioSaveResult<P> | null> {
 	if (typeof api.updateProfile !== 'function') return null;
 	const raw = await api.updateProfile({flush: true});
-	return parseSaveResult(raw, fallback);
+	const result = parseSaveResult(raw, fallback);
+	if (result.ok) announceProfileSaved(result.profile, source);
+	return result;
 }
