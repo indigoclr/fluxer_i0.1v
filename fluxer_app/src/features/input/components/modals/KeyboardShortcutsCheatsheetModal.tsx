@@ -3,7 +3,6 @@
 import * as Modal from '@app/features/app/components/dialogs/Modal';
 import styles from '@app/features/input/components/modals/KeyboardShortcutsCheatsheetModal.module.css';
 import Keybind, {type KeybindConfig, type KeybindSection} from '@app/features/input/state/InputKeybind';
-import {getSuppressedBuiltinActions} from '@app/features/input/state/KeybindResolution';
 import {formatKeyComboParts} from '@app/features/input/utils/KeybindUtils';
 import {useTextOverflow} from '@app/features/ui/hooks/useTextOverflow';
 import {Tooltip} from '@app/features/ui/tooltip/Tooltip';
@@ -23,8 +22,8 @@ const KEYBOARD_SHORTCUTS_DESCRIPTOR = msg({
 	message: 'Keybinds',
 	comment: 'Modal title for the keyboard shortcuts cheatsheet.',
 });
-const DEFAULT_SHORTCUTS_DESCRIPTOR = msg({
-	message: 'Default keybinds',
+const ASSIGNED_KEYBINDS_DESCRIPTOR = msg({
+	message: 'Assigned keybinds',
 	comment: 'Short heading in the keyboard shortcuts cheatsheet.',
 });
 const MESSAGES_DESCRIPTOR = msg({
@@ -62,8 +61,8 @@ interface CheatsheetShortcut {
 	chipGroups: Array<Array<string>>;
 }
 
-function getShortcutChipGroups(i18n: I18n, entry: KeybindConfig, hasCustomBinding: boolean): Array<Array<string>> {
-	if (!hasCustomBinding) {
+function getShortcutChipGroups(i18n: I18n, entry: KeybindConfig): Array<Array<string>> {
+	if (entry.informationalOnly) {
 		const chips = chipsForDefaultEntry(i18n, entry);
 		return chips.length > 0 ? [chips] : [];
 	}
@@ -110,9 +109,8 @@ export const KeyboardShortcutsCheatsheetModal = observer(() => {
 	const {i18n} = useLingui();
 	const defaults = Keybind.getDefaults();
 	const customKeybinds = Keybind.getCustomKeybinds();
-	const suppressedActions = useMemo(() => getSuppressedBuiltinActions(customKeybinds), [customKeybinds]);
 	const sectionLabels: Record<KeybindSection, string> = {
-		defaults: i18n._(DEFAULT_SHORTCUTS_DESCRIPTOR),
+		defaults: i18n._(ASSIGNED_KEYBINDS_DESCRIPTOR),
 		messages: i18n._(MESSAGES_DESCRIPTOR),
 		navigation: i18n._(NAVIGATION_DESCRIPTOR),
 		drag_and_drop: i18n._(DRAG_AND_DROP_DESCRIPTOR),
@@ -135,9 +133,9 @@ export const KeyboardShortcutsCheatsheetModal = observer(() => {
 			studio: [],
 		};
 		for (const sectionId of DEFAULT_KEYBIND_SECTIONS) {
-			const entries = defaults.filter((entry) => entry.section === sectionId && !entry.hideFromDefaults);
+			const entries = defaults.filter((entry) => entry.section === sectionId);
 			for (const entry of sortBySectionDisplayOrder(sectionId, entries)) {
-				const chipGroups = getShortcutChipGroups(i18n, entry, suppressedActions.has(entry.action));
+				const chipGroups = getShortcutChipGroups(i18n, entry);
 				if (chipGroups.length === 0) continue;
 				result[sectionId].push({
 					action: entry.action,
@@ -147,7 +145,7 @@ export const KeyboardShortcutsCheatsheetModal = observer(() => {
 			}
 		}
 		return result;
-	}, [suppressedActions, defaults, i18n, i18n.locale]);
+	}, [customKeybinds, defaults, i18n, i18n.locale]);
 	return (
 		<Modal.Root size="xlarge" data-flx="input.keyboard-shortcuts-cheatsheet-modal.modal-root">
 			<Modal.ScreenReaderLabel
