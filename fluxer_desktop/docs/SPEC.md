@@ -888,3 +888,7 @@ SmartScreenの案内を `PORTABLE.md` に明記する。
 - 2026-12-14: ミキサーは分割表示（`--studio-mixer-split-height`でAppLayout縮小、被せない）。割合はドラッグ／キー、保存、ダブルクリック既定45%、上限で通話バー到達。UXライティング適用（設定説明1行、警告=問題→対処、エラー=事象→次操作）。
 
 内蔵4種エディタは共通枠で可視化を最大化し、EQハンドル（ドラッグ周波数/ゲイン、ホイールQ）、Comp伝達曲線とGR、Limiter天井線とUpward/GR分離表示、Gateしきい値・ヒステリシス帯・開閉ランプを持つ。周波数/時間は対数、ゲインは微細テーパー、数値入力・Alt/ダブルクリック既定値・ホイール対応。認証状態は列挙・実体化結果・ベンダーポップアップ・環境ヒント（Waves Central/iLok License Manager検出）のみで示し、Wavesはプラグイン個別、iLokはUSB/マシン/Cloud案内。未認証も一覧・選択可、失敗は永続キャッシュせず再試行、スロットはドライ通過し!バッジ警告。ベンダーパスワード/コードは収集しない。ライセンス等はポータブル範囲外と設定に一度明記。
+
+
+### Discord-Fluxer bridge
+Official bot only, app-running only, explicit mappings default none, bidirectional text relay with sender/source, loop marker + own-bot exclusion, message-id map for edit/delete/reaction, voice mapping integrates mixer Mix, template import + name-match suggestions disabled by default. No external host/history bulk copy/self-bot. Own implementation; no external code adopted.
