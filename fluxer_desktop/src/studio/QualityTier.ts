@@ -33,13 +33,13 @@ export const QUALITY_TIER_LABELS: Readonly<Record<QualityTier, string>> = Object
 
 /**
  * One coherent set of choices per tier; values move together instead of
- * being scattered toggles. Scene values align with LIVE_SHARE_PRESETS in
- * Scenes.ts (high-quality / standard / low-latency) plus a minimum floor.
+ * being scattered toggles. Video caps are the screen-share/camera
+ * ceilings for the tier.
  */
 export interface TierSettings {
-	readonly sceneWidth: number;
-	readonly sceneHeight: number;
-	readonly sceneFps: number;
+	readonly videoWidth: number;
+	readonly videoHeight: number;
+	readonly videoFps: number;
 	readonly videoBitrateKbps: number;
 	readonly meterFps: number;
 	readonly animationsEnabled: boolean;
@@ -61,9 +61,9 @@ export interface TierSettings {
 
 export const TIER_SETTINGS: Readonly<Record<QualityTier, TierSettings>> = Object.freeze({
 	high: Object.freeze({
-		sceneWidth: 1920,
-		sceneHeight: 1080,
-		sceneFps: 60,
+		videoWidth: 1920,
+		videoHeight: 1080,
+		videoFps: 60,
 		videoBitrateKbps: 12000,
 		// Mixer meters run at display rate on the high tier (2026-12-14):
 		// transform-only DOM updates coalesced to rAF in the renderer,
@@ -80,9 +80,9 @@ export const TIER_SETTINGS: Readonly<Record<QualityTier, TierSettings>> = Object
 		hwEncodePreferred: true,
 	}),
 	balanced: Object.freeze({
-		sceneWidth: 1920,
-		sceneHeight: 1080,
-		sceneFps: 30,
+		videoWidth: 1920,
+		videoHeight: 1080,
+		videoFps: 30,
 		videoBitrateKbps: 6000,
 		meterFps: 30,
 		animationsEnabled: true,
@@ -96,9 +96,9 @@ export const TIER_SETTINGS: Readonly<Record<QualityTier, TierSettings>> = Object
 		hwEncodePreferred: true,
 	}),
 	low: Object.freeze({
-		sceneWidth: 1280,
-		sceneHeight: 720,
-		sceneFps: 30,
+		videoWidth: 1280,
+		videoHeight: 720,
+		videoFps: 30,
 		videoBitrateKbps: 2500,
 		meterFps: 20,
 		animationsEnabled: false,
@@ -112,9 +112,9 @@ export const TIER_SETTINGS: Readonly<Record<QualityTier, TierSettings>> = Object
 		hwEncodePreferred: true,
 	}),
 	minimum: Object.freeze({
-		sceneWidth: 854,
-		sceneHeight: 480,
-		sceneFps: 15,
+		videoWidth: 854,
+		videoHeight: 480,
+		videoFps: 15,
 		videoBitrateKbps: 1200,
 		meterFps: 10,
 		animationsEnabled: false,
@@ -345,9 +345,9 @@ export class AutoTierController {
 }
 
 export interface TierCappableSettings {
-	readonly sceneWidth: number;
-	readonly sceneHeight: number;
-	readonly sceneFps: number;
+	readonly videoWidth: number;
+	readonly videoHeight: number;
+	readonly videoFps: number;
 	readonly videoBitrateKbps: number;
 	readonly meterFps: number;
 }
@@ -361,7 +361,7 @@ export interface AppliedTierSettings extends TierCappableSettings {
 }
 
 /**
- * Caps user scene values at the tier's coherent set. User values
+ * Caps user video values at the tier's coherent set. User values
  * below the cap are kept (the tier is a ceiling, not a forced preset).
  * Software-only encoding (hwEncoder=false) preemptively caps one tier
  * lower instead of saturating every core; at 'minimum' there is no lower
@@ -385,15 +385,15 @@ export function applyTierToSettings(
 	// Fit inside the cap box preserving aspect; encoders want even sizes.
 	const scale = Math.min(
 		1,
-		caps.sceneWidth / Math.max(1, settings.sceneWidth),
-		caps.sceneHeight / Math.max(1, settings.sceneHeight),
+		caps.videoWidth / Math.max(1, settings.videoWidth),
+		caps.videoHeight / Math.max(1, settings.videoHeight),
 	);
 	const evenWithin = (value: number, cap: number) =>
 		Math.min(Math.floor(cap / 2) * 2, Math.max(2, Math.round(value / 2) * 2));
 	return {
-		sceneWidth: evenWithin(settings.sceneWidth * scale, caps.sceneWidth),
-		sceneHeight: evenWithin(settings.sceneHeight * scale, caps.sceneHeight),
-		sceneFps: Math.min(settings.sceneFps, caps.sceneFps),
+		videoWidth: evenWithin(settings.videoWidth * scale, caps.videoWidth),
+		videoHeight: evenWithin(settings.videoHeight * scale, caps.videoHeight),
+		videoFps: Math.min(settings.videoFps, caps.videoFps),
 		videoBitrateKbps: Math.min(settings.videoBitrateKbps, caps.videoBitrateKbps),
 		meterFps: TIER_SETTINGS[tier].meterFps,
 		effectiveTier,
@@ -455,7 +455,7 @@ export function resolveQualityTier(settings: LowSpecSettingsLike): QualityTier {
 
 /**
  * Everything a consumer needs to actually apply a tier, in one
- * object: encode caps (scene/fps/bitrate/simulcast), preview and
+ * object: encode caps (video size/fps/bitrate/simulcast), preview and
  * meter throttling, animation/decorative switches, thumbnail and
  * PCM queue caps. Main applies meter/PCM caps itself and exposes
  * the rest through bridge state for the share/preview consumers;
@@ -466,9 +466,9 @@ export interface LowSpecHooks {
 	readonly tier: QualityTier;
 	readonly effectiveTier: QualityTier;
 	readonly softwareCapped: boolean;
-	readonly sceneWidth: number;
-	readonly sceneHeight: number;
-	readonly sceneFps: number;
+	readonly videoWidth: number;
+	readonly videoHeight: number;
+	readonly videoFps: number;
 	readonly videoBitrateKbps: number;
 	readonly meterFps: number;
 	readonly previewFps: number;
@@ -489,16 +489,16 @@ export function lowSpecHooks(
 	tierOverride?: QualityTier,
 ): LowSpecHooks {
 	const tier = tierOverride ?? resolveQualityTier(settings);
-	// Scene/meter values are tier-owned fixed caps, not profile settings.
+	// Video/meter values are tier-owned fixed caps, not profile settings.
 	const applied = applyTierToSettings(TIER_SETTINGS.high, tier, {hwEncoder: settings.detectedHwEncoder});
 	const caps = applied.tierSettings;
 	return {
 		tier,
 		effectiveTier: applied.effectiveTier,
 		softwareCapped: applied.softwareCapped,
-		sceneWidth: applied.sceneWidth,
-		sceneHeight: applied.sceneHeight,
-		sceneFps: applied.sceneFps,
+		videoWidth: applied.videoWidth,
+		videoHeight: applied.videoHeight,
+		videoFps: applied.videoFps,
 		videoBitrateKbps: applied.videoBitrateKbps,
 		meterFps: applied.meterFps,
 		previewFps: caps.previewFps,
