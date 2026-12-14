@@ -41,7 +41,6 @@ import Permission from '@app/features/permissions/state/Permission';
 import {ComponentBus} from '@app/features/platform/utils/ComponentBus';
 import * as ReadStateCommands from '@app/features/read_state/commands/ReadStateCommands';
 import ReadStates from '@app/features/read_state/state/ReadStates';
-import QuickSwitcher from '@app/features/search/state/QuickSwitcher';
 import * as ThemeSettingsCommands from '@app/features/theme_settings/commands/ThemeSettingsCommands';
 import ActiveComposer from '@app/features/threads/state/ActiveComposer';
 import {getUnreadThreadIds} from '@app/features/threads/utils/ThreadViewUtils';
@@ -114,11 +113,6 @@ function showPushToTalkDeafenedModalIfNeeded(host: HandlerHost, i18n: I18n): voi
 }
 
 export function registerDefaultKeybindHandlers(host: HandlerHost, i18n: I18n): void {
-	host.register('nav_quick_switcher', ({type}) => {
-		if (type !== 'press') return;
-		if (QuickSwitcher.getIsOpen()) QuickSwitcher.hide();
-		else QuickSwitcher.show();
-	});
 	host.register('system_toggle_shortcuts_overlay', ({type}) => {
 		if (type !== 'press') return;
 		if (ModalCommands.getTopModalKey() === KEYBOARD_SHORTCUTS_CHEATSHEET_MODAL_KEY) {
