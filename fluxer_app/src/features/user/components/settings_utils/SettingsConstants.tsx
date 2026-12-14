@@ -92,6 +92,10 @@ const CONNECTIONS_DESCRIPTOR = msg({
 	comment: 'User settings tab for linked external accounts.',
 });
 
+const STUDIO_DESCRIPTOR = msg({
+	message: 'スタジオ',
+	comment: 'User settings tab hosting standard audio/video settings plus studio audio, mixer, plugins and scenes.',
+});
 const AUDIO_AND_VIDEO_DESCRIPTOR = msg({
 	message: 'Voice & video',
 	comment: 'User settings tab for microphone, speaker, camera, and call stats.',
@@ -235,8 +239,7 @@ const ALL_TABS_DESCRIPTORS: Array<SettingsTabDescriptor> = [
 	{
 		type: 'studio',
 		category: 'app_settings',
-		// Plain string label: studio UI strings are Japanese literals for now.
-		label: 'スタジオ',
+		label: STUDIO_DESCRIPTOR,
 		icon: SlidersHorizontalIcon,
 		isVisible: isDesktop,
 	},
@@ -347,9 +350,12 @@ export function formatUserSettingsPath(
 	tabType: UserSettingsTabType,
 	sectionId?: UserSettingsSubtabType,
 ): string {
-	const parts = [i18n._(USER_SETTINGS_LABEL_DESCRIPTOR), getUserSettingsTabLabel(i18n, tabType)];
+	// Desktop: standard audio/video lives in the studio tab, so paths
+	// naming the old tab resolve to the tab the user actually sees.
+	const resolvedTabType = tabType === 'voice_video' && isDesktop() ? 'studio' : tabType;
+	const parts = [i18n._(USER_SETTINGS_LABEL_DESCRIPTOR), getUserSettingsTabLabel(i18n, resolvedTabType)];
 	if (sectionId) {
-		const sectionLabel = getUserSettingsSectionLabel(i18n, sectionId, tabType);
+		const sectionLabel = getUserSettingsSectionLabel(i18n, sectionId, resolvedTabType);
 		if (sectionLabel) parts.push(sectionLabel);
 	}
 	return parts.filter(Boolean).join(' > ');
