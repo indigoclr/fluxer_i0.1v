@@ -450,18 +450,18 @@ const DAW_SHARE_SETUP_GUIDE_JA: ReadonlyArray<string> = [
 	'この画面の「DAW出力共有」入力で、そのループバック入力のステレオペアを選びます。',
 	'DAWの出力そのものを入力にできます: 「アプリ出力」でDAWアプリを選ぶ（プロセスループバック）か、「出力デバイスのループバック」でDAWの出力先デバイスを選んでください。',
 	'ただしWASAPIループバックは共有モードのみで、排他ASIO中のDAWは聞こえません。無音警告が出たらIFループバック入力ペアへ切り替えてください。',
-	'DAW Shareは通話マイクとは独立経路です。音声処理（内蔵インサート＋VST3チェーン）は直接入力（声）専用なので、DAW Shareにはゲート・EQ・コンプレッサー・リミッター・VST3・ノイズ処理・エコー除去・AGCは一切かかりません（ミキサーのプリアンプ・フェーダー・パン・ミュート・ソロ・ルーティング・センドのみ）。',
+	'DAW共有は声と別経路。処理は声のみ、DAWはミキサー操作のみ。',
 ];
 
 const DISCORD_SETUP_GUIDE_JA: ReadonlyArray<string> = [
 	'Discord Developer Portal で New Application を作成します。',
 	'Bot タブで Add Bot し、Reset Token でトークンを発行してコピーします。',
 	'この画面にトークンを貼り付けます（暗号化してポータブルフォルダ内に保存され、平文では残りません）。',
-	'Application ID を入力すると招待URLが生成されます。ブラウザで開いて、対象サーバーへBotを招待します（基本権限はチャンネル表示・メッセージ送信／履歴表示・接続・発言のみ。モデレーション／管理操作は招待プリセットで必要権限だけ追加。管理者権限は要求しません）。',
-	'接続テストでトークンを検証するとBot情報と参加サーバーが読み取れ、招待URLは検証済みClient IDから生成できます（Application ID手入力も可）。サーバー／チャンネルIDの手入力は任意です。',
-	'Bot操作は左下の「Discordモード」ボタンから専用画面へ遷移して行います。通知（メンション／Bot DM／ボイス参加）はDiscordモード外でも常時受け取れます。Botは常時オフライン表示（不可視・アクティビティなし、設定不可）で、オンラインはこのアプリ起動中のみです（ホスティングなし）。',
-	'特権インテント（GuildMembers／GuildPresences／MessageContent）は要求しません。未許可で要求するとログイン自体が失敗するため、メンバー全件・プレゼンス・本文が取得できない機能は理由付きで無効化／注記されます。必要な場合はDeveloper PortalのBot設定で有効化してください。',
-	'Botはフレンド一覧や自分のDM・グループDMは扱えません（1:1は同じサーバーのユーザーへのBot DMのみ）。自分のサーバー一覧（OAuth2 guilds）は必須ではなく将来の任意機能です。',
+	'Application IDで招待URLを作成。管理者権限は要求しません。',
+	'テストでトークンを確認。ID手入力は任意です。',
+	'操作はDiscordモード。通知は常時、表示はオフライン固定。起動中のみ接続。',
+	'特権インテントは要求しません。必要ならDeveloper Portalで有効化。',
+	'フレンド・自分のDMは不可。同じサーバーへのBot DMのみ。',
 ];
 
 const STUDIO_SEEN_KEY = 'fluxer-studio-tab-seen';
@@ -1994,7 +1994,7 @@ export default function StudioTab(): React.ReactElement {
 				});
 			} else {
 				lines.push({
-					text: `△ 判定保留: 分離が不十分です（L ${leftSeparation.toFixed(1)} dB / R ${rightSeparation.toFixed(1)} dB）。音量・入力ペアを確認して再実行してください。`,
+					text: `△ 分離不足（L ${leftSeparation.toFixed(1)} / R ${rightSeparation.toFixed(1)} dB）。入力を確認して再実行。`,
 					ok: false,
 				});
 			}
@@ -3585,7 +3585,7 @@ export default function StudioTab(): React.ReactElement {
 
 				<Section id="studio-vst3" title="インサート（声）">
 					<Note>
-						このチェーンは直接入力（声）専用です。DAW共有／アプリ音声／バス／マスターには音声処理（内蔵インサート・VST3とも）も処理設定もなく、ミキサー操作のみです。内蔵プラグイン（ゲート／EQ／コンプレッサー／リミッターの4種）はスキャン不要でレイテンシ0、複数段・並び替え・複製・バイパス・削除がVST3と同じようにできます。ゲートも常設ではなくこの直接入力専用チェーンのインサートで、任意の位置に置けます。並び替えは各段のドラッグハンドル（⠿）のドラッグ、↑↓ボタン、または段にフォーカスしてAlt+↑／Alt+↓でできます。パラメータは並び替えで保持され、合計レイテンシは再計算されます。パラメータはこの画面で直接編集し、プロファイル／プリセットに保存されます。通話していない時はVST3プラグインがバイパス＋アンロードされ、CPU/メモリを占有しません。クラッシュしたVST3プラグインはブラックリスト化され、その段だけバイパスされます。
+						声専用。内蔵は遅延0、VST3と混在・並替可。
 					</Note>
 					<div className={styles.scanCard}>
 						<strong>内蔵プラグイン（直接入力専用）</strong>
@@ -3874,7 +3874,7 @@ export default function StudioTab(): React.ReactElement {
 					<Note>
 						{engine?.latency
 							? `合計レイテンシ: ${engine.latency.totalMs.toFixed(2)}ms（${engine.latency.totalSamples} samples @48kHz。内蔵${profile.voiceFx.vst3Slots.filter((slot) => slot.builtinKind != null).length}段は0ms、VST3${profile.voiceFx.vst3Slots.filter((slot) => slot.builtinKind == null && slot.empty !== true).length}段分）。並び替え・追加・削除・バイパスのたびに再計算され、Mix/画面共有とのズレ補正に使われます。`
-							: '合計レイテンシはネイティブ音声エンジン接続時に申告・表示され、Mix/画面共有とのズレ補正に使われます。内蔵プラグイン（ゲート／EQ／コンプレッサー／リミッター）のレイテンシは0で、合計はVST3分のみです。並び替え後は再計算されます。'}
+							: '内蔵は0ms。合計はVST3分のみ。'}
 					</Note>
 					<Note>
 						{profile.vst3Blacklist?.length
