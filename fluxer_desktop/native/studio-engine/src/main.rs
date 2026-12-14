@@ -47,7 +47,7 @@ use capture::{
 };
 use config::{validate_process_loopback_target, Activity, EngineConfig};
 use dsp::{
-    apply_preamp, clamp_output, clipped, encode_pcm_frame, peak_db_channel, BuiltinKind, BuiltinProcessor, DelayLine,
+    apply_preamp, clamp_output, clipped, db_to_gain, encode_pcm_frame, peak_db_channel, BuiltinKind, BuiltinProcessor, DelayLine,
     SilenceDetector, BLOCK_FRAMES,
 };
 use graph::MixerGraph;
@@ -204,6 +204,48 @@ const MASTER_DEST_PRIORITY: [&str; 4] =
 
 fn empty_master_chains() -> MasterChains {
     graph::DESTINATIONS.iter().map(|dest| (*dest, Vec::new())).collect()
+}
+
+/// The one master stage, applied once per output path:
+/// destination sum -> master mute/fader -> master insert chain
+/// (exactly 5 slots) -> master output preamp -> output.
+/// Call audio therefore always leaves through the master; there
+/// is no dry parallel send (screen-share audio is the only
+/// exempt path and never enters this stage).
+fn apply_master_stage(
+    master_chains: &mut MasterChains,
+    dest: &str,
+    buffer: &mut [f32],
+    config: &EngineConfig,
+    meters_visible: bool,
+    events: &EventSink,
+) {
+    if config.master_muted {
+        buffer.fill(0.0);
+    } else {
+        let gain = db_to_gain(config.master_gain_db);
+        for sample in buffer.iter_mut() {
+            *sample = dsp::sanitize(*sample * gain);
+        }
+    }
+    if let Some((_, live)) = master_chains.iter_mut().find(|(candidate, _)| *candidate == dest) {
+        process_chain(live, buffer, meters_visible, events);
+    }
+    apply_preamp(buffer, config.master_output_preamp_percent);
+}
+
+/// Mono voice: duplicate the selected input channel to L/R before
+/// preamp/inserts/pan, so a mic on one interface channel is never
+/// left-only in call/Discord/mic-test. Channel 2 = stereo as-is.
+fn duplicate_mono_voice_channel(block: &mut [f32], channel: u8) {
+    if channel > 1 {
+        return;
+    }
+    for frame in block.chunks_exact_mut(2) {
+        let value = frame[channel as usize];
+        frame[0] = value;
+        frame[1] = value;
+    }
 }
 
 /// Preload map key for a slot in a chain: voice slots keep their id,
@@ -637,6 +679,7 @@ fn audio_loop(
     let mut held_bus_peaks: HashMap<String, (f32, f32, bool)> = HashMap::new();
     let mut held_voice_db = -120.0f32;
     let mut held_live_db = (-120.0f32, -120.0f32);
+    let mut held_master_db = (-120.0f32, -120.0f32);
     let mut held_clips = (false, false);
     let mut next_tick = std::time::Instant::now();
 
@@ -1116,6 +1159,8 @@ fn audio_loop(
         let mut live_clip = false;
         let mut live_left_db = -120.0f32;
         let mut live_right_db = -120.0f32;
+        let mut master_left_db = -120.0f32;
+        let mut master_right_db = -120.0f32;
         let mut source_levels: Vec<serde_json::Value> = Vec::new();
         let mut inputs: HashMap<String, Vec<f32>> = HashMap::new();
 
@@ -1132,6 +1177,7 @@ fn audio_loop(
         if voice_needed {
             let mut block = vec![0.0f32; BLOCK_FRAMES * 2];
             mic_ring.pull(&mut block);
+            duplicate_mono_voice_channel(&mut block, config.settings.voice_input_channel);
             // Display-only metering: skip peak/clip computation
             // while no meter is on screen. Capture, preamp, chain
             // and routing below run exactly as before.
@@ -1212,22 +1258,11 @@ fn audio_loop(
 
         // Mute/PTT gate applies while any send destination is
         // live; a mic test alone (no call/share/Discord) must
-        // still hear the final output.
+        // still hear the master output.
         let voice_send_muted = activity.voice_send_muted
             && (activity.in_call || activity.live_sharing || activity.discord_sending);
-        let mut graph_out =
+        let graph_out =
             mixer_graph.evaluate(&config, &inputs, &["voice-mic"], voice_send_muted);
-        // Master stage per destination, signal order: destination
-        // sum -> master mute/fader (graph) -> master insert chain
-        // (exactly 5 slots, built-in + VST3 mixed, one instance set
-        // per destination) -> master output preamp -> publish /
-        // monitor. No master pan anywhere in this path.
-        for (dest, live) in master_chains.iter_mut() {
-            if let Some(buffer) = graph_out.destinations.get_mut(*dest) {
-                process_chain(live, buffer, activity.meters_visible, &events);
-                apply_preamp(buffer, config.master_output_preamp_percent);
-            }
-        }
         let bus_levels: Vec<serde_json::Value> = if activity.meters_visible {
             graph_out
                 .node_outputs
@@ -1244,152 +1279,129 @@ fn audio_loop(
             Vec::new()
         };
 
-        // Destination sums are computed every tick so meters tell
-        // the truth even when a source track is off (other sources
-        // may still feed the destination). PCM frames are emitted
-        // by destination activity, not capture need: monitor mode
-        // captures for meters but never publishes, and a track-off
-        // voice strip still yields silent/other-source frames in a
-        // call instead of a sequence gap.
-        let voice_dest = graph_out
-            .destinations
-            .get("fluxer-voice")
-            .cloned()
-            .unwrap_or_else(|| vec![0.0; BLOCK_FRAMES * 2]);
+        // Canonical output form (sharing exempt):
+        //   input -> mixer graph -> destination sum -> MASTER
+        //   (mute/fader -> inserts A-E -> output preamp) -> out.
+        // Destination sums are raw; latency compensation delays
+        // the Mix/Discord sums BEFORE the master so the master
+        // chain and the mic-test tap hear the aligned signal.
+        let dest = |graph_out: &graph::GraphOutput, id: &str| {
+            graph_out
+                .destinations
+                .get(id)
+                .cloned()
+                .unwrap_or_else(|| vec![0.0; BLOCK_FRAMES * 2])
+        };
+        let single_bus = config.single_bus_publish();
+        let mut voice_post = dest(&graph_out, "fluxer-voice");
+        let mut live_post = dest(&graph_out, "fluxer-live");
+        live_delay.process(&mut live_post);
+        if single_bus {
+            // One published track: combine voice+Mix BEFORE the
+            // master, so the combined call signal passes a single
+            // master chain exactly once (never two separately
+            // master-processed copies summed afterwards).
+            for (dst, src) in live_post.iter_mut().zip(voice_post.iter()) {
+                *dst = dsp::sanitize(*dst + *src);
+            }
+            apply_master_stage(&mut master_chains, "fluxer-live", &mut live_post, &config, activity.meters_visible, &events);
+            voice_post = live_post.clone();
+        } else {
+            // Separate voice (mono) + Mix (stereo) tracks: each
+            // output path passes the master stage (own insert
+            // instance set, same settings).
+            apply_master_stage(&mut master_chains, "fluxer-voice", &mut voice_post, &config, activity.meters_visible, &events);
+            apply_master_stage(&mut master_chains, "fluxer-live", &mut live_post, &config, activity.meters_visible, &events);
+        }
+        clamp_output(&mut voice_post);
+        clamp_output(&mut live_post);
+
+        // Post-master call tap: exactly what call peers hear
+        // (voice track + Mix track), and what the mic test picks
+        // up on bus 255. A discord-only audio-share mix is
+        // sharing, not call audio, so it is excluded here.
+        let mut master_tap = if single_bus || config.settings.audio_share_discord_only {
+            voice_post.clone()
+        } else {
+            let mut tap = live_post.clone();
+            for (dst, src) in tap.iter_mut().zip(voice_post.iter()) {
+                *dst = dsp::sanitize(*dst + *src);
+            }
+            clamp_output(&mut tap);
+            tap
+        };
         if activity.meters_visible {
-            let mono_peak = voice_dest
+            let mono_peak = voice_post
                 .chunks_exact(2)
                 .map(|frame| ((frame[0] + frame[1]) * 0.5).abs())
                 .fold(0.0f32, f32::max);
             voice_clip = mono_peak >= 1.0;
-            voice_level_db = if mono_peak > 0.0 {
-                20.0 * mono_peak.log10()
-            } else {
-                -120.0
-            };
+            voice_level_db = if mono_peak > 0.0 { 20.0 * mono_peak.log10() } else { -120.0 };
+            live_clip = clipped(&live_post);
+            live_left_db = peak_db_channel(&live_post, 0);
+            live_right_db = peak_db_channel(&live_post, 1);
+            master_left_db = peak_db_channel(&master_tap, 0);
+            master_right_db = peak_db_channel(&master_tap, 1);
         }
-        let single_bus = config.single_bus_publish();
+
         if (activity.in_call || activity.live_sharing) && !single_bus {
-            let mut mixed = voice_dest.clone();
-            clamp_output(&mut mixed);
-            let mono: Vec<f32> = mixed
+            let mono: Vec<f32> = voice_post
                 .chunks_exact(2)
                 .map(|frame| (frame[0] + frame[1]) * 0.5)
                 .collect();
             encode_pcm_frame(0, 1, voice_seq.fetch_add(1, Ordering::SeqCst) as u32, &mono, &mut frame_bytes);
         }
-
-        {
-            // Fluxer Live destination only. Discord and local
-            // monitor are separate destination sums on their own
-            // reserved PCM buses below; sharing this bus meant
-            // Discord routing/mute/send levels were ignored and
-            // local-monitor was never heard at all.
-            let mut mixed = graph_out
-                .destinations
-                .get("fluxer-live")
-                .cloned()
-                .unwrap_or_else(|| vec![0.0; BLOCK_FRAMES * 2]);
-            live_delay.process(&mut mixed);
-            if single_bus {
-                // Single-bus fallback (separate tracks off or track
-                // cap 1): fold the voice destination into the Mix
-                // bus after latency compensation, so voice is not
-                // dropped when only one track is published. The
-                // graph mute/PTT gate already zeroed voice_dest
-                // while muted, so the fold cannot bypass mute.
-                for (dst, src) in mixed.iter_mut().zip(voice_dest.iter()) {
-                    *dst = dsp::sanitize(*dst + *src);
-                }
-            }
-            if activity.meters_visible {
-                live_clip = clipped(&mixed);
-            }
-            clamp_output(&mut mixed);
-            if activity.meters_visible {
-                live_left_db = peak_db_channel(&mixed, 0);
-                live_right_db = peak_db_channel(&mixed, 1);
-            }
-            if activity.in_call || activity.live_sharing {
-                encode_pcm_frame(1, 2, live_seq.fetch_add(1, Ordering::SeqCst) as u32, &mixed, &mut frame_bytes);
-            }
-            if activity.discord_sending {
-                // Dedicated Discord destination mix (bus 253):
-                // exactly what routes into discord-bot, with its
-                // own latency-compensation delay. Explicit legacy
-                // fallback only when NO enabled route reaches
-                // discord-bot (default profile ships that route
-                // disabled): then the Fluxer Live mix is sent and
-                // the fallback is reported, never silent sharing.
-                // Once the user routes anything to Discord, the
-                // dedicated sum is authoritative.
-                let has_discord_route = config
-                    .routes
-                    .iter()
-                    .any(|r| r.enabled && !r.muted && r.to_id == "discord-bot");
-                let discord_mix = if has_discord_route {
-                    discord_fallback_warned = false;
-                    let mut sum = graph_out
-                        .destinations
-                        .get("discord-bot")
-                        .cloned()
-                        .unwrap_or_else(|| vec![0.0; BLOCK_FRAMES * 2]);
-                    discord_delay.process(&mut sum);
-                    clamp_output(&mut sum);
-                    sum
-                } else {
-                    if !discord_fallback_warned {
-                        discord_fallback_warned = true;
-                        events(serde_json::json!({
-                            "type": "error",
-                            "message": "Discord宛先へのルートが有効でないため、Discord送信はFluxer Liveミックスを送っています。ミキサーでDiscord宛先へルーティングすると専用ミックスになります。",
-                        }));
-                    }
-                    mixed.clone()
-                };
-                encode_pcm_frame(253, 2, discord_seq.fetch_add(1, Ordering::SeqCst) as u32, &discord_mix, &mut frame_bytes);
-            }
-            // Local-monitor destination (bus 254): actual playback
-            // in the renderer (selected output device), no latency
-            // compensation delay. Emitted only while a route into
-            // local-monitor is enabled and some audio activity is
-            // live, so an unrouted monitor costs nothing.
-            let has_monitor_route = config
+        if activity.in_call || activity.live_sharing {
+            encode_pcm_frame(1, 2, live_seq.fetch_add(1, Ordering::SeqCst) as u32, &live_post, &mut frame_bytes);
+        }
+        if activity.discord_sending {
+            // Dedicated Discord destination through the master
+            // (bus 253). Explicit fallback only when NO enabled
+            // route reaches discord-bot: send the post-master
+            // call tap and report it, never a dry signal.
+            let has_discord_route = config
                 .routes
                 .iter()
-                .any(|r| r.enabled && !r.muted && r.to_id == "local-monitor");
-            if has_monitor_route && activity.any_audio() {
-                let mut monitor_mix = graph_out
-                    .destinations
-                    .get("local-monitor")
-                    .cloned()
-                    .unwrap_or_else(|| vec![0.0; BLOCK_FRAMES * 2]);
-                clamp_output(&mut monitor_mix);
-                encode_pcm_frame(254, 2, local_monitor_seq.fetch_add(1, Ordering::SeqCst) as u32, &monitor_mix, &mut frame_bytes);
-            }
-            if activity.mic_test_monitor {
-                // Mic-test final-output monitor on its own reserved
-                // bus 255 (never published): voice-mic routes to
-                // fluxer-voice only by default, so bus 1 alone
-                // carried DAW only and the insert chain was
-                // inaudible in the test. Folding voice into bus 1
-                // only outside a call/share (previous fix) still
-                // left the return silent whenever the audio-share
-                // slot, a call or Discord sending was active, and
-                // folding during those would contaminate the
-                // published Mix. The monitor copy always folds the
-                // voice destination in (unless single-bus already
-                // did) and is emitted regardless of other activity.
-                let mut monitor = mixed.clone();
-                if !single_bus {
-                    for (dst, src) in monitor.iter_mut().zip(voice_dest.iter()) {
-                        *dst = dsp::sanitize(*dst + *src);
-                    }
-                    clamp_output(&mut monitor);
+                .any(|r| r.enabled && !r.muted && r.to_id == "discord-bot");
+            let discord_mix = if has_discord_route {
+                discord_fallback_warned = false;
+                let mut sum = dest(&graph_out, "discord-bot");
+                discord_delay.process(&mut sum);
+                apply_master_stage(&mut master_chains, "discord-bot", &mut sum, &config, activity.meters_visible, &events);
+                clamp_output(&mut sum);
+                sum
+            } else {
+                if !discord_fallback_warned {
+                    discord_fallback_warned = true;
+                    events(serde_json::json!({
+                        "type": "error",
+                        "message": "Discord宛先へのルートが有効でないため、Discord送信はマスター出力（通話ミックス）を送っています。ミキサーでDiscord宛先へルーティングすると専用ミックスになります。",
+                    }));
                 }
-                encode_pcm_frame(255, 2, monitor_seq.fetch_add(1, Ordering::SeqCst) as u32, &monitor, &mut frame_bytes);
-            }
+                master_tap.clone()
+            };
+            encode_pcm_frame(253, 2, discord_seq.fetch_add(1, Ordering::SeqCst) as u32, &discord_mix, &mut frame_bytes);
         }
+        // Local-monitor destination (bus 254) through the master;
+        // emitted only while routed and audio activity is live.
+        let has_monitor_route = config
+            .routes
+            .iter()
+            .any(|r| r.enabled && !r.muted && r.to_id == "local-monitor");
+        if has_monitor_route && activity.any_audio() {
+            let mut monitor_mix = dest(&graph_out, "local-monitor");
+            apply_master_stage(&mut master_chains, "local-monitor", &mut monitor_mix, &config, activity.meters_visible, &events);
+            clamp_output(&mut monitor_mix);
+            encode_pcm_frame(254, 2, local_monitor_seq.fetch_add(1, Ordering::SeqCst) as u32, &monitor_mix, &mut frame_bytes);
+        }
+        if activity.mic_test_monitor {
+            // Mic test picks up the master sound: bus 255 is the
+            // exact post-master call tap (mute/fader/inserts/
+            // output preamp included), never published, never a
+            // dry or separately-processed sum.
+            encode_pcm_frame(255, 2, monitor_seq.fetch_add(1, Ordering::SeqCst) as u32, &master_tap, &mut frame_bytes);
+        }
+        let _ = &mut master_tap;
 
         if !frame_bytes.is_empty() {
             let mut lock = stdout.lock();
@@ -1427,6 +1439,8 @@ fn audio_loop(
             held_voice_db = held_voice_db.max(voice_level_db);
             held_live_db.0 = held_live_db.0.max(live_left_db);
             held_live_db.1 = held_live_db.1.max(live_right_db);
+            held_master_db.0 = held_master_db.0.max(master_left_db);
+            held_master_db.1 = held_master_db.1.max(master_right_db);
             held_clips.0 |= voice_clip;
             held_clips.1 |= live_clip;
         } else if !held_source_peaks.is_empty() || !held_bus_peaks.is_empty() {
@@ -1434,6 +1448,7 @@ fn audio_loop(
             held_bus_peaks.clear();
             held_voice_db = -120.0;
             held_live_db = (-120.0, -120.0);
+            held_master_db = (-120.0, -120.0);
             held_clips = (false, false);
             next_levels_deadline_ms = 0.0;
         }
@@ -1448,18 +1463,21 @@ fn audio_loop(
             let mut bus_levels = bus_levels;
             apply_held_peaks(&mut source_levels, "sourceId", &held_source_peaks);
             apply_held_peaks(&mut bus_levels, "busId", &held_bus_peaks);
-            let (report_voice_db, report_live_db, report_clips) =
-                (held_voice_db, held_live_db, held_clips);
+            let (report_voice_db, report_live_db, report_master_db, report_clips) =
+                (held_voice_db, held_live_db, held_master_db, held_clips);
             held_source_peaks.clear();
             held_bus_peaks.clear();
             held_voice_db = -120.0;
             held_live_db = (-120.0, -120.0);
+            held_master_db = (-120.0, -120.0);
             held_clips = (false, false);
             events(serde_json::json!({
                 "type": "levels",
                 "voiceDb": report_voice_db,
                 "liveLeftDb": report_live_db.0,
                 "liveRightDb": report_live_db.1,
+                "masterLeftDb": report_master_db.0,
+                "masterRightDb": report_master_db.1,
                 "voiceClip": report_clips.0,
                 "liveClip": report_clips.1,
                 "sources": source_levels,
@@ -2067,6 +2085,19 @@ mod editor_slot_tests {
         // A stall resynchronizes: one emission, next a full interval out.
         let next = levels_deadline(10_000, 0.0, 60).unwrap();
         assert!(next > 10_000.0 && next < 10_017.0);
+    }
+
+    #[test]
+    fn mono_voice_channel_is_duplicated_to_both_sides() {
+        let mut left_only = vec![0.5, 0.0, -0.25, 0.0];
+        duplicate_mono_voice_channel(&mut left_only, 0);
+        assert_eq!(left_only, vec![0.5, 0.5, -0.25, -0.25]);
+        let mut right_only = vec![0.0, 0.5, 0.0, -0.25];
+        duplicate_mono_voice_channel(&mut right_only, 1);
+        assert_eq!(right_only, vec![0.5, 0.5, -0.25, -0.25]);
+        let mut stereo = vec![0.5, -0.5];
+        duplicate_mono_voice_channel(&mut stereo, 2);
+        assert_eq!(stereo, vec![0.5, -0.5]);
     }
 
     #[test]
