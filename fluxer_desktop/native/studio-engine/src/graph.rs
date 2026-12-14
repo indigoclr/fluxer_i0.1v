@@ -8,7 +8,7 @@
 //! input -> input preamp -> (inserts, voice only, applied by the
 //! caller before the graph) -> pre-fader sends -> mute/solo ->
 //! fader/pan -> post-fader sends -> output preamp -> main output.
-//! Send pan follows the main pan when followMainPan is set.
+//! Send pan follows the main (dual) pan when followMainPan is set.
 //!
 //! Feedback cycles are kept (output-as-input exception) and made
 //! safe two ways: effective gains are capped across all gain
@@ -17,7 +17,7 @@
 //! delay instead of an algebraic same-block feedback equation.
 
 use crate::config::{EngineConfig, RouteConfig};
-use crate::dsp::{apply_preamp, db_to_gain, mix_strip, pan_gains_depth, sanitize, Strip, BLOCK_FRAMES};
+use crate::dsp::{apply_preamp, balance_matrix, db_to_gain, mix_strip, sanitize, PanMatrix, Strip, BLOCK_FRAMES};
 use std::collections::HashMap;
 
 pub const DESTINATIONS: [&str; 4] =
@@ -27,14 +27,14 @@ fn blank() -> Vec<f32> {
     vec![0.0; BLOCK_FRAMES * 2]
 }
 
-fn add_scaled(dst: &mut [f32], src: &[f32], gain: f32, pan: f32, pan_depth_db: f32) {
-    let (pl, pr) = pan_gains_depth(pan, pan_depth_db);
+fn add_scaled(dst: &mut [f32], src: &[f32], gain: f32, matrix: PanMatrix) {
     for (index, frame) in src.chunks_exact(2).enumerate() {
         if index * 2 + 1 >= dst.len() {
             break;
         }
-        dst[index * 2] = sanitize(dst[index * 2] + frame[0] * gain * pl);
-        dst[index * 2 + 1] = sanitize(dst[index * 2 + 1] + frame[1] * gain * pr);
+        let (l, r) = matrix.apply(frame[0], frame[1]);
+        dst[index * 2] = sanitize(dst[index * 2] + l * gain);
+        dst[index * 2 + 1] = sanitize(dst[index * 2 + 1] + r * gain);
     }
 }
 
@@ -244,7 +244,7 @@ impl MixerGraph {
                             post_taps: &HashMap<String, Vec<f32>>,
                             prev_pre: &HashMap<String, Vec<f32>>,
                             prev_post: &HashMap<String, Vec<f32>>|
-         -> Option<(Vec<f32>, f32, f32)> {
+         -> Option<(Vec<f32>, f32, PanMatrix)> {
             let route = &routes[index];
             let gain_db = gains.get(index).copied().flatten()?;
             // -inf sends (new sends start silent) contribute nothing.
@@ -280,8 +280,21 @@ impl MixerGraph {
             } else {
                 post_taps.get(&route.from_id)
             }?;
-            let pan = if route.follow_main_pan { strip_of(&route.from_id).pan } else { route.pan };
-            Some((tap.clone(), db_to_gain(gain_db), pan))
+            // Follow Main Pan: the send image follows the strip's
+            // main (dual) pan. Pre-fader taps are pre-pan, so apply
+            // the main matrix here; post-fader taps already carry
+            // it, so identity (applying again would double-pan).
+            // Non-FMP sends keep their own single balance pan.
+            let matrix = if route.follow_main_pan {
+                if route.pre_fader {
+                    strip_of(&route.from_id).pan_matrix()
+                } else {
+                    PanMatrix::IDENTITY
+                }
+            } else {
+                balance_matrix(route.pan, config.settings.pan_depth_db)
+            };
+            Some((tap.clone(), db_to_gain(gain_db), matrix))
         };
 
         for id in &order {
@@ -297,7 +310,7 @@ impl MixerGraph {
                 if let Some((signal, gain, pan)) =
                     route_signal(index, &pre_taps, &post_taps, &self.prev_pre, &self.prev_post)
                 {
-                    add_scaled(&mut input, &signal, gain, pan, config.settings.pan_depth_db);
+                    add_scaled(&mut input, &signal, gain, pan);
                 }
             }
             if strip.inactive {
@@ -331,7 +344,7 @@ impl MixerGraph {
                 route_signal(index, &pre_taps, &post_taps, &self.prev_pre, &self.prev_post)
             {
                 if let Some(dst) = destinations.get_mut(&route.to_id) {
-                    add_scaled(dst, &signal, gain, pan, config.settings.pan_depth_db);
+                    add_scaled(dst, &signal, gain, pan);
                 }
             }
         }
@@ -344,11 +357,14 @@ impl MixerGraph {
                 buffer.fill(0.0);
                 continue;
             }
+            // Master has no pan knob (Pro Tools master fader);
+            // master_pan is the preserved legacy balance trim.
             let gain = db_to_gain(config.master_gain_db);
-            let (pl, pr) = pan_gains_depth(config.master_pan, config.settings.pan_depth_db);
+            let matrix = balance_matrix(config.master_pan, config.settings.pan_depth_db);
             for frame in buffer.chunks_exact_mut(2) {
-                frame[0] = sanitize(frame[0] * gain * pl);
-                frame[1] = sanitize(frame[1] * gain * pr);
+                let (l, r) = matrix.apply(frame[0], frame[1]);
+                frame[0] = sanitize(l * gain);
+                frame[1] = sanitize(r * gain);
             }
             apply_preamp(buffer, config.master_output_preamp_percent);
         }
