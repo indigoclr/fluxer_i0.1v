@@ -1281,7 +1281,7 @@ pub struct Strip {
     /// Pan depth dB (0 legacy, -2.5/-3/-4.5/-6 selectable).
     pub pan_depth_db: f32,
     pub muted: bool,
-    /// Track off/inactive: silent incl. pre-fader sends, distinct from mute.
+    /// Track off/inactive: silent incl. sends, distinct from mute.
     pub inactive: bool,
     pub solo: bool,
     /// Solo Safe: stays audible while other strips are soloed.
