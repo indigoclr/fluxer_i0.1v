@@ -92,6 +92,10 @@ export interface DiscordActionResult<T = Record<string, never>> {
 export interface DiscordBotState {
 	readonly loggedIn: boolean;
 	readonly botTag: string | null;
+	/** Human-readable bot identity for user rows (never show raw IDs). */
+	readonly botDisplayName: string | null;
+	readonly botUsername: string | null;
+	readonly botAvatarUrl: string | null;
 	/** Bot user id = client/application id used for the invite URL. */
 	readonly botId: string | null;
 	readonly applicationId: string | null;
@@ -110,6 +114,7 @@ export interface DiscordBotState {
 export interface DiscordGuildInfo {
 	readonly id: string;
 	readonly name: string;
+	readonly iconUrl: string | null;
 	readonly memberCount: number | null;
 }
 
@@ -137,16 +142,20 @@ export interface DiscordGuildOverview {
 	readonly capabilities: Array<DiscordCapabilityState>;
 	readonly roles: Array<DiscordRoleInfo>;
 	readonly emojis: Array<{id: string; name: string; animated: boolean}>;
-	readonly events: Array<{id: string; name: string; startsAt: string | null; channelId: string | null}>;
-	readonly webhooks: Array<{id: string; name: string; channelId: string | null}>;
+	readonly events: Array<{id: string; name: string; startsAt: string | null; channelId: string | null; channelName: string | null}>;
+	readonly webhooks: Array<{id: string; name: string; channelId: string | null; channelName: string | null}>;
 	readonly webhooksError: string | null;
-	readonly invites: Array<{code: string; channelId: string | null; uses: number | null; expiresAt: string | null}>;
+	readonly invites: Array<{code: string; channelId: string | null; channelName: string | null; uses: number | null; expiresAt: string | null}>;
 	readonly invitesError: string | null;
 }
 
 export interface DiscordMemberInfo {
 	readonly id: string;
 	readonly displayName: string;
+	readonly username: string | null;
+	readonly avatarUrl: string | null;
+	/** Presence status when available (privileged intent not requested, so often null). */
+	readonly status: string | null;
 	readonly nickname: string | null;
 	readonly bot: boolean;
 	readonly roleIds: Array<string>;
@@ -164,6 +173,8 @@ export interface DiscordMemberInfo {
 export interface DiscordMessageInfo {
 	readonly id: string;
 	readonly author: string;
+	readonly authorUsername: string | null;
+	readonly authorAvatarUrl: string | null;
 	readonly authorId: string | null;
 	readonly own: boolean;
 	readonly pinned: boolean;
@@ -218,7 +229,8 @@ interface MessageLike {
 	content?: string;
 	pinned?: boolean;
 	createdAt?: Date;
-	author?: {id?: string; username?: string; tag?: string};
+	author?: {id?: string; username?: string; tag?: string; globalName?: string | null; displayAvatarURL?: () => string};
+	member?: {displayName?: string; displayAvatarURL?: () => string} | null;
 	delete?: () => Promise<unknown>;
 	pin?: (reason?: string) => Promise<unknown>;
 	unpin?: (reason?: string) => Promise<unknown>;
@@ -234,6 +246,8 @@ interface RoleLike {
 interface MemberLike {
 	id: string;
 	displayName?: string;
+	displayAvatarURL?: () => string;
+	presence?: {status?: string} | null;
 	nickname?: string | null;
 	communicationDisabledUntil?: Date | null;
 	permissions?: PermissionsLike;
@@ -246,6 +260,8 @@ interface MemberLike {
 	user?: {
 		id?: string;
 		username?: string;
+		globalName?: string | null;
+		displayAvatarURL?: () => string;
 		bot?: boolean;
 		createDM?: () => Promise<{send(content: string): Promise<{id: string}>}>;
 	};
@@ -268,6 +284,7 @@ interface MemberLike {
 interface GuildLike {
 	id: string;
 	name: string;
+	iconURL?: () => string | null;
 	ownerId?: string;
 	memberCount?: number;
 	voiceAdapterCreator: unknown;
@@ -304,6 +321,8 @@ interface ClientLike {
 		id?: string;
 		tag?: string;
 		username?: string;
+		globalName?: string | null;
+		displayAvatarURL?: () => string;
 		setPresence?: (presence: unknown) => unknown;
 	} | null;
 	guilds: {
@@ -414,10 +433,23 @@ export function pushDiscordPcm(samples: Float32Array): void {
 	pcmPush?.(float32ToS16le(samples));
 }
 
+/** Avatar URL if the library object offers one; never throws into state reads. */
+function safeAvatarUrl(source: {displayAvatarURL?: () => string} | null | undefined): string | null {
+	try {
+		const url = source?.displayAvatarURL?.();
+		return typeof url === 'string' && url !== '' ? url : null;
+	} catch {
+		return null;
+	}
+}
+
 export function getDiscordBotState(): DiscordBotState {
 	return {
 		loggedIn: client != null,
 		botTag: client?.user?.tag ?? client?.user?.username ?? null,
+		botDisplayName: client?.user?.globalName ?? client?.user?.username ?? null,
+		botUsername: client?.user?.username ?? null,
+		botAvatarUrl: safeAvatarUrl(client?.user),
 		botId: client?.user?.id ?? null,
 		applicationId: client?.user?.id ?? null,
 		guildCount: client != null ? [...client.guilds.cache.values()].length : 0,
@@ -521,7 +553,7 @@ export async function loginDiscordBot(): Promise<DiscordActionResult<DiscordBotS
 }
 
 interface GatewayMessageLike {
-	author?: {id?: string; username?: string; tag?: string; bot?: boolean};
+	author?: {id?: string; username?: string; tag?: string; globalName?: string | null; bot?: boolean};
 	guildId?: string | null;
 	channelId?: string;
 	channel?: {type?: number; name?: string};
@@ -558,7 +590,7 @@ function registerGatewayHandlers(active: ClientLike): void {
 		emitNotification({
 			kind: 'guild',
 			title: 'Discord: サーバーへ追加されました',
-			body: guild.name ?? guild.id ?? '',
+			body: guild.name ?? 'サーバー',
 			guildId: guild.id ?? null,
 			channelId: null,
 		});
@@ -570,7 +602,7 @@ function registerGatewayHandlers(active: ClientLike): void {
 		const mentioned = botId != null && (message.mentions?.users?.has?.(botId) ?? false);
 		if (!isDm && !mentioned) return;
 if(message.guildId) prefetchDiscordGuild(message.guildId);
-		const author = message.author?.tag ?? message.author?.username ?? '不明なユーザー';
+		const author = message.author?.globalName ?? message.author?.username ?? '不明なユーザー';
 		emitNotification({
 			kind: isDm ? 'dm' : 'mention',
 			title: isDm ? `Discord DM: ${author}` : `Discord メンション: ${author}`,
@@ -591,7 +623,7 @@ if(message.guildId) prefetchDiscordGuild(message.guildId);
 		if (newState.member?.user?.bot) return;
 		if ((oldState.channelId ?? null) === (newState.channelId ?? null)) return;
 		const name =
-			newState.member?.displayName ?? newState.member?.user?.username ?? newState.id ?? 'メンバー';
+			newState.member?.displayName ?? newState.member?.user?.username ?? 'メンバー';
 		const guildName = newState.guild?.name ?? '';
 		const body =
 			newState.channelId == null
@@ -642,6 +674,7 @@ async function listDiscordGuildsUncached(): Promise<DiscordActionResult<Array<Di
 		const guilds = [...active.guilds.cache.values()].map((guild) => ({
 			id: guild.id,
 			name: guild.name,
+			iconUrl: (() => { try { return guild.iconURL?.() ?? null; } catch { return null; } })(),
 			memberCount: guild.memberCount ?? null,
 		}));
 		guilds.sort((a, b) => a.name.localeCompare(b.name, 'ja'));
@@ -669,7 +702,7 @@ async function listDiscordChannelsUncached(
 			if (kind === 'other') continue;
 			channels.push({
 				id: channel.id,
-				name: channel.name ?? channel.id,
+				name: channel.name ?? 'チャンネル',
 				kind,
 				topic: channel.topic ?? null,
 				slowmodeSeconds: channel.rateLimitPerUser ?? null,
@@ -700,7 +733,10 @@ async function listDiscordMembersUncached(
 		await (guild.members.fetch({limit: 100}) as Promise<unknown>).catch(() => null);
 		const members = [...guild.members.cache.values()].map((member) => ({
 			id: member.id,
-			displayName: member.displayName ?? member.user?.username ?? member.id,
+			displayName: member.displayName ?? member.user?.globalName ?? member.user?.username ?? 'メンバー',
+			username: member.user?.username ?? null,
+			avatarUrl: safeAvatarUrl(member) ?? safeAvatarUrl(member.user),
+			status: member.presence?.status ?? null,
 			nickname: member.nickname ?? null,
 			bot: member.user?.bot ?? false,
 			roleIds: member.roles ? [...member.roles.cache.values()].map((role) => role.id) : [],
@@ -874,7 +910,9 @@ async function listDiscordMessagesUncached(
 		const fetched = (await channel.messages.fetch({limit: capped})) as CollectionLike<MessageLike>;
 		const messages = [...fetched.values()].map((message) => ({
 			id: message.id,
-			author: message.author?.tag ?? message.author?.username ?? '(不明)',
+			author: message.member?.displayName ?? message.author?.globalName ?? message.author?.username ?? '(不明)',
+			authorUsername: message.author?.username ?? null,
+			authorAvatarUrl: safeAvatarUrl(message.member) ?? safeAvatarUrl(message.author),
 			authorId: message.author?.id ?? null,
 			own: message.author?.id != null && message.author.id === (active.user as {id?: string} | null)?.id,
 			pinned: message.pinned ?? false,
@@ -953,6 +991,15 @@ function hierarchyGuard<T>(guild: GuildLike, target: MemberLike): DiscordActionR
  * roles, emojis, events, webhooks and invites. Sections the bot may
  * not read return an error string instead of failing the whole call.
  */
+/** Resolve a channel ID to its display name for labels; null when unknown. */
+function channelNameOf(guild: GuildLike, channelId: string | null | undefined): string | null {
+	if (channelId == null) return null;
+	for (const channel of guild.channels.cache.values()) {
+		if (channel.id === channelId) return channel.name ?? null;
+	}
+	return null;
+}
+
 async function getDiscordGuildOverviewUncached(
 	guildId: unknown,
 	full = false,
@@ -978,9 +1025,9 @@ async function getDiscordGuildOverviewUncached(
 				guild.invites != null ? guild.invites.fetch() : Promise.reject(new Error('unavailable')),
 			]);
 			void eventsR;
-			if (hooksR.status === 'fulfilled') webhooks = [...hooksR.value.values()].map((hook) => ({id: hook.id, name: hook.name ?? hook.id, channelId: hook.channelId ?? null}));
+			if (hooksR.status === 'fulfilled') webhooks = [...hooksR.value.values()].map((hook) => ({id: hook.id, name: hook.name ?? 'ウェブフック', channelId: hook.channelId ?? null, channelName: channelNameOf(guild, hook.channelId)}));
 			else webhooksError = 'ウェブフック一覧を読めません（「ウェブフックの管理」権限が必要です）。';
-			if (invitesR.status === 'fulfilled') invites = [...invitesR.value.values()].map((invite) => ({code: invite.code, channelId: invite.channelId ?? null, uses: invite.uses ?? null, expiresAt: invite.expiresAt instanceof Date ? invite.expiresAt.toISOString() : null}));
+			if (invitesR.status === 'fulfilled') invites = [...invitesR.value.values()].map((invite) => ({code: invite.code, channelId: invite.channelId ?? null, channelName: channelNameOf(guild, invite.channelId), uses: invite.uses ?? null, expiresAt: invite.expiresAt instanceof Date ? invite.expiresAt.toISOString() : null}));
 			else invitesError = '招待一覧を読めません（「サーバーの管理」権限が必要です）。';
 		}
 		return {
@@ -1000,7 +1047,7 @@ async function getDiscordGuildOverviewUncached(
 					.sort((a, b) => b.position - a.position),
 				emojis: [...guild.emojis.cache.values()].map((emoji) => ({
 					id: emoji.id,
-					name: emoji.name ?? emoji.id,
+					name: emoji.name ?? '絵文字',
 					animated: emoji.animated ?? false,
 				})),
 				events: [...guild.scheduledEvents.cache.values()].map((event) => ({
@@ -1008,6 +1055,7 @@ async function getDiscordGuildOverviewUncached(
 					name: event.name,
 					startsAt: event.scheduledStartAt instanceof Date ? event.scheduledStartAt.toISOString() : null,
 					channelId: event.channelId ?? null,
+					channelName: channelNameOf(guild, event.channelId),
 				})),
 				webhooks,
 				webhooksError,
