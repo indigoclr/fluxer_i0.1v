@@ -27,7 +27,6 @@ import {
 	QUALITY_TIER_LABELS,
 	TIER_SETTINGS,
 } from '@electron/studio/QualityTier';
-import {createScene, livePlacements, switchScene, upsertPlacement} from '@electron/studio/Scenes';
 import {classifyLeftOnlyResult, stereoTestSignal} from '@electron/studio/StereoCheck';
 import {
 	BUILTIN_PLUGIN_DEFS,
@@ -878,21 +877,32 @@ describe('built-in insert plugins (EQ / compressor / limiter / gate)', () => {
 	});
 });
 
-describe('scenes', () => {
-	it('switches scenes without touching sources and lists live placements', () => {
-		let profile = defaultStudioProfile();
-		profile = createScene(profile, 'scene-2', 'Second');
-		profile = upsertPlacement(profile, 'scene-2', {
-			sourceId: 'daw-share',
-			visible: true,
-			x: 0,
-			y: 0,
-			width: 1920,
-			height: 1080,
+describe('removed scene feature', () => {
+	it('ignores legacy scenes and scene caps on migration', () => {
+		const migrated = migrateStudioProfile({
+			...defaultStudioProfile(),
+			scenes: [{id: 'legacy', name: 'Legacy', placements: []}],
+			activeSceneId: 'legacy',
+			settings: {
+				...defaultStudioProfile().settings,
+				sceneWidth: 640,
+				sceneHeight: 360,
+				sceneFps: 12,
+				screenShareSceneSource: true,
+			},
 		});
-		profile = switchScene(profile, 'scene-2');
-		expect(profile.activeSceneId).toBe('scene-2');
-		expect(livePlacements(profile).map((placement) => placement.sourceId)).toEqual(['daw-share']);
+		expect(migrated).not.toHaveProperty('scenes');
+		expect(migrated).not.toHaveProperty('activeSceneId');
+		for (const key of ['sceneWidth', 'sceneHeight', 'sceneFps', 'screenShareSceneSource']) {
+			expect(key in migrated.settings, key).toBe(false);
+		}
+		expect(migrated.settings.legacyFixedSettings).toMatchObject({
+			sceneWidth: 640,
+			sceneHeight: 360,
+			sceneFps: 12,
+			screenShareSceneSource: true,
+		});
+		expect(defaultStudioProfile()).not.toHaveProperty('scenes');
 	});
 });
 
@@ -1122,8 +1132,8 @@ describe('quality tiers (low-spec operation)', () => {
 		for (let i = 1; i < order.length; i++) {
 			const upper = TIER_SETTINGS[order[i - 1]];
 			const lower = TIER_SETTINGS[order[i]];
-			expect(lower.sceneWidth).toBeLessThanOrEqual(upper.sceneWidth);
-			expect(lower.sceneFps).toBeLessThanOrEqual(upper.sceneFps);
+			expect(lower.videoWidth).toBeLessThanOrEqual(upper.videoWidth);
+			expect(lower.videoFps).toBeLessThanOrEqual(upper.videoFps);
 			expect(lower.videoBitrateKbps).toBeLessThan(upper.videoBitrateKbps);
 			expect(lower.meterFps).toBeLessThanOrEqual(upper.meterFps);
 			expect(lower.thumbnailCacheCapMB).toBeLessThan(upper.thumbnailCacheCapMB);
@@ -1144,37 +1154,37 @@ describe('quality tiers (low-spec operation)', () => {
 		expect(PROTECTED_FROM_DEGRADATION).toEqual(['voice-audio', 'mixer-control', 'call-stability']);
 	});
 
-	it('caps scene/meter values at the tier, keeping lower user values', () => {
-		const user = {sceneWidth: 3840, sceneHeight: 2160, sceneFps: 60, videoBitrateKbps: 20000, meterFps: 60};
+	it('caps video/meter values at the tier, keeping lower user values', () => {
+		const user = {videoWidth: 3840, videoHeight: 2160, videoFps: 60, videoBitrateKbps: 20000, meterFps: 60};
 		const balanced = applyTierToSettings(user, 'balanced', {hwEncoder: true});
 		expect(balanced).toMatchObject({
-			sceneWidth: 1920,
-			sceneHeight: 1080,
-			sceneFps: 30,
+			videoWidth: 1920,
+			videoHeight: 1080,
+			videoFps: 30,
 			videoBitrateKbps: 6000,
 			meterFps: 30,
 			effectiveTier: 'balanced',
 			softwareCapped: false,
 		});
-		const small = {sceneWidth: 1280, sceneHeight: 720, sceneFps: 24, videoBitrateKbps: 2000, meterFps: 12};
-		// Scene values below the cap are kept; meter fps is tier-owned
+		const small = {videoWidth: 1280, videoHeight: 720, videoFps: 24, videoBitrateKbps: 2000, meterFps: 12};
+		// Video values below the cap are kept; meter fps is tier-owned
 		// (stored 12 from an older table must not pin the meters).
 		expect(applyTierToSettings(small, 'high', {hwEncoder: true})).toMatchObject({...small, meterFps: 60});
 	});
 
 	it('software-only encoding preemptively caps one tier lower', () => {
-		const user = {sceneWidth: 1920, sceneHeight: 1080, sceneFps: 30, videoBitrateKbps: 6000, meterFps: 30};
+		const user = {videoWidth: 1920, videoHeight: 1080, videoFps: 30, videoBitrateKbps: 6000, meterFps: 30};
 		const capped = applyTierToSettings(user, 'balanced', {hwEncoder: false});
 		expect(capped.effectiveTier).toBe('low');
 		expect(capped.softwareCapped).toBe(true);
 		// Encode caps step down; meter fps stays at the balanced tier
 		// rate (transform-only drawing is not encode load).
-		expect(capped).toMatchObject({sceneWidth: 1280, sceneHeight: 720, videoBitrateKbps: 2500, meterFps: 30});
+		expect(capped).toMatchObject({videoWidth: 1280, videoHeight: 720, videoBitrateKbps: 2500, meterFps: 30});
 		// No step below minimum: minimum caps apply as-is.
 		const floor = applyTierToSettings(user, 'minimum', {hwEncoder: false});
 		expect(floor.effectiveTier).toBe('minimum');
 		expect(floor.softwareCapped).toBe(false);
-		expect(floor).toMatchObject({sceneWidth: 854, sceneHeight: 480, sceneFps: 15});
+		expect(floor).toMatchObject({videoWidth: 854, videoHeight: 480, videoFps: 15});
 	});
 
 	it('steps down under sustained pressure and recovers after a clear period', () => {
@@ -1279,6 +1289,7 @@ describe('profile robustness (bug hunt 2026-12-14)', () => {
 			buses: null,
 			routes: 'x',
 			scenes: [null],
+		activeSceneId: 42,
 			vst3Blacklist: ['a', 7, null],
 			voiceFx: {vst3Slots: [null, 'x']},
 			discord: {token: 'secret', botToken: 'secret2', bridgeMappings: [{id: 'legacy-bridge'}]},
@@ -1287,7 +1298,8 @@ describe('profile robustness (bug hunt 2026-12-14)', () => {
 		expect(migrated.strips).toEqual([]);
 		expect(migrated.buses.length).toBeGreaterThan(0);
 		expect(migrated.routes.length).toBeGreaterThan(0);
-		expect(migrated.scenes).toEqual([]);
+		expect(migrated).not.toHaveProperty('scenes');
+		expect(migrated).not.toHaveProperty('activeSceneId');
 		// Blacklist entries without >=2 confirmed crash strikes are
 		// discarded on migration (false-positive cleanup), so the
 		// corrupt-array entry 'a' does not survive.
