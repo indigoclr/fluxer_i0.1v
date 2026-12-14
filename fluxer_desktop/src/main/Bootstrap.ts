@@ -12,7 +12,6 @@ import {
 } from '@electron/common/ModuleSystem';
 import type {PortableDataDecision, PortableDataIssue} from '@electron/common/PortableData';
 import {configureUserDataPath} from '@electron/common/UserDataPath';
-import {isStartMinimizedLaunch} from '@electron/main/AutostartLaunch';
 import {decryptBootStatePrewarm, prewarmBootState, whenBootStatePrewarmed} from '@electron/main/BootState';
 import {appendWindowsGpuDriverWorkaroundSwitches} from '@electron/main/ChromiumRuntime';
 import {prewarmSystemCertificateStore} from '@electron/main/DesktopTrustedCertificates';
@@ -226,7 +225,6 @@ async function runBootstrap(): Promise<void> {
 		const startedAt = Date.now();
 		try {
 			createWindow({
-				startHidden: isStartMinimizedLaunch(),
 				rendererReadiness,
 				liveFrameDeadlineMs: whenReadyMs + MAIN_WINDOW_LIVE_FRAME_WAIT_MS,
 			});
@@ -363,7 +361,6 @@ async function runModuleBootstrap(
 		);
 	}
 
-	const startMinimized = isStartMinimizedLaunch();
 	let networkSplashTimer: NodeJS.Timeout | null = null;
 	let launchGranted = false;
 	let splashOpenedAt: number | null = null;
@@ -378,7 +375,7 @@ async function runModuleBootstrap(
 		}
 	};
 	const armNetworkSplash = (): void => {
-		if (hasQuitStarted() || startMinimized || launchGranted || networkSplashTimer != null) return;
+		if (hasQuitStarted() || launchGranted || networkSplashTimer != null) return;
 		networkSplashTimer = setTimeout(() => {
 			networkSplashTimer = null;
 			if (hasQuitStarted() || launchGranted) return;
@@ -574,13 +571,11 @@ async function runModuleBootstrap(
 			}
 		};
 
-		let servedModules: Readonly<Record<string, string>> = {};
 		let servedModulesUpdate: Promise<void> = Promise.resolve();
 		const serveModules = (resolveModules: () => Readonly<Record<string, string>>): Promise<void> => {
 			const update = async (): Promise<void> => {
 				const selection = await updater.selectServedModules(resolveModules());
 				setCommittedModuleFiles(store.storeRoot, await store.buildModuleIndex(selection.modules));
-				servedModules = selection.modules;
 				logger.info(
 					`Serving the renderer: source=${selection.renderer.source} version=${selection.renderer.version ?? 'unknown'} bundled=${selection.renderer.bundledVersion ?? 'none'}`,
 				);
