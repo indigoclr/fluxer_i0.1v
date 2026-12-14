@@ -1005,6 +1005,10 @@ pub struct Activity {
     pub live_sharing: bool,
     pub discord_sending: bool,
     pub studio_ui_visible: bool,
+    /// Dynamic display (meters/GR/diagnostics) actually on screen.
+    /// Display only: false never stops capture, chain processing,
+    /// mixing or PCM; it only stops level computation/emission.
+    pub meters_visible: bool,
     pub mic_test_monitor: bool,
 }
 
@@ -1015,6 +1019,12 @@ impl Activity {
             live_sharing: bool_of(value.get("liveSharing"), false),
             discord_sending: bool_of(value.get("discordSending"), false),
             studio_ui_visible: bool_of(value.get("studioUiVisible"), false),
+            // Older Electron builds omit metersVisible: fall back to
+            // studioUiVisible so their meters keep working.
+            meters_visible: bool_of(
+                value.get("metersVisible"),
+                bool_of(value.get("studioUiVisible"), false),
+            ),
             mic_test_monitor: bool_of(value.get("micTestMonitor"), false),
         }
     }
@@ -1068,6 +1078,12 @@ mod tests {
     fn monitor_activity_and_route_gains() {
         let monitor = Activity { studio_ui_visible: true, ..Default::default() };
         assert!(monitor.any_audio() && monitor.voice_capture() && monitor.daw_capture());
+        // metersVisible is display-only: hidden meters keep audio,
+        // and older payloads without it fall back to studioUiVisible.
+        let hidden = Activity::from_value(&json!({"inCall": true, "studioUiVisible": true, "metersVisible": false}));
+        assert!(!hidden.meters_visible && hidden.any_audio() && hidden.voice_capture() && hidden.daw_capture());
+        let legacy = Activity::from_value(&json!({"studioUiVisible": true}));
+        assert!(legacy.meters_visible);
         assert!(!Activity::default().any_audio());
         let profile = json!({"routes": [
             {"fromId":"daw-share","toId":"live-bus","enabled":true,"gainDb":-6},
