@@ -1,0 +1,42 @@
+name: portable-linux
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        required: false
+        default: ''
+jobs:
+  linux:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: portable-linux
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libpulse-dev libasound2-dev libdbus-1-dev libgtk-3-dev libnss3 libxss1 libxtst6 libxkbcommon-dev libgbm-dev
+      - name: Engine tests and build
+        run: |
+          cargo test --manifest-path fluxer_desktop/native/studio-engine/Cargo.toml
+          node fluxer_desktop/scripts/build-studio-engine.mjs
+          fluxer_desktop/native/studio-engine/dist-bin/studio-engine list-audio || true
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26
+      - name: Install and package Linux portable
+        env:
+          BUILD_CHANNEL: stable
+          NODE_ENV: production
+          FLUXER_DESKTOP_RENDERER: 'true'
+          FLUXER_ALLOW_STOCK_ELECTRON: '1'
+        run: |
+          pnpm install --no-frozen-lockfile --filter fluxer_desktop --filter fluxer_app
+          pnpm --filter fluxer_desktop package:dir --linux --x64
+          node fluxer_desktop/scripts/package-portable.mjs --input fluxer_desktop/dist-electron/linux-unpacked --output dist-portable --name Fluxer-Portable-linux-x64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Fluxer-Portable-linux-x64
+          path: dist-portable/*
