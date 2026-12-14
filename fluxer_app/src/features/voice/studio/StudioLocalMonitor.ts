@@ -202,6 +202,12 @@ export function ensureStudioLocalMonitor(): void {
 			recordStudioPcmReceipt(frame.bus, frame.sentAtMs);
 			const state = busState(frame.bus);
 			if (state.player != null) {
+				// A context suspended by autoplay policy must not
+				// stay silent forever: retry resume on live frames
+				// (Discord receive arrives outside any gesture).
+				if (state.player.context.state === 'suspended') {
+					void state.player.context.resume().catch(() => undefined);
+				}
 				state.player.lastFrameAt = Date.now();
 				state.player.node.port.postMessage(frame.samples);
 				return;
