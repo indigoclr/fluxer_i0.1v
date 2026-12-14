@@ -76,7 +76,7 @@ export const studioIndex: Array<SearchableSettingDescriptor> = [
 		'studio-discord',
 		'Discord通知・自動ログイン',
 		['Discord', '通知', '自動ログイン', 'auto login', 'メンション', '常時受信'],
-		'通知と起動時自動ログインは別設定。Discordモード設定への入口。',
+		'通知と起動時自動ログインは同じ設定。Discordモード設定への入口。',
 	),
 	studioItem(
 		'studio-low-spec-preset',
