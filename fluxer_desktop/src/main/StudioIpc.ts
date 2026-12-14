@@ -60,6 +60,7 @@ import {
 	loginDiscordBot,
 	pushDiscordPcm,
 	setDiscordNotificationSink,
+	setDiscordReceivePcmSink,
 	setDiscordVoiceStateSink,
 	validateDiscordToken,
 	sendDiscordMessage,
@@ -414,7 +415,7 @@ let cachedProfile: StudioProfile | null = null;
  * the previous 20 ms batch timer added 0-20 ms (avg 10 ms) plus a
  * drop-oldest queue that could hold 150-500 ms of standing PCM
  * after a main-thread stall. Realtime audio is never queued here:
- * each 10 ms engine frame goes straight to the renderer worklet,
+ * each 5 ms engine frame goes straight to the renderer worklet,
  * whose bounded ring trims any backlog oldest-first. If no window
  * is available the frame is dropped, never stored for later.
  * Forwarding only happens while the studio activity flags say a
@@ -451,7 +452,7 @@ function pruneRegisteredWindows(): void {
 	}
 }
 
-function queuePcmForRenderer(bus: 0 | 1 | 254 | 255, channels: number, samples: Float32Array): void {
+function queuePcmForRenderer(bus: 0 | 1 | 252 | 254 | 255, channels: number, samples: Float32Array): void {
 	let target =
 		pcmTargetWebContentsId != null ? windowByWebContentsId(pcmTargetWebContentsId) : null;
 	if (target == null && pcmTargetWebContentsId != null) {
@@ -1256,6 +1257,13 @@ export function registerStudioIpcHandlers(): void {
 	// Async disconnect / player error / destroyed also sync engine
 	// activity, not only join/leave/set-sending IPC replies.
 	setDiscordVoiceStateSink(syncDiscordActivity);
+	// Discord receive playback: decoded peer audio on reserved
+	// bus 252, rendered on the selected output device by the
+	// same player as the local-monitor bus (separate instance,
+	// so monitor + Discord receive sum at the OS, never
+	// time-multiplex). No engine involvement: receiving works
+	// with the mixer closed and no Fluxer call.
+	setDiscordReceivePcmSink((samples) => queuePcmForRenderer(252, 2, samples));
 	ipcMain.handle(STUDIO_IPC_CHANNELS.discordLogin, async () => {
 		discordAutoLoginSuppressed = false;
 		return loginDiscordBot();
