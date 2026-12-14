@@ -65,6 +65,16 @@ function reportCallActivity(inCall: boolean): void {
 	}
 }
 
+/** Report real screen-share publish state (source 'screen'). */
+export function notifyStudioScreenShareActive(active: boolean): void {
+	try {
+		const api = (window as unknown as {fluxerStudio?: StudioActivityGlobal}).fluxerStudio;
+		void api?.updateActivity?.({liveSharing: active, source: 'screen'}).catch(() => undefined);
+	} catch {
+		// Desktop bridge absent (web).
+	}
+}
+
 let participant: LocalParticipant | null = null;
 let handle: StudioBridgeHandle | null = null;
 let handleKey: string | null = null;
@@ -166,6 +176,7 @@ export function notifyStudioRoomDisconnected(): void {
 	participant = null;
 	generation++;
 	reportCallActivity(false);
+	notifyStudioScreenShareActive(false);
 	unsubscribeState?.();
 	unsubscribeState = null;
 	void reconcile(null);
