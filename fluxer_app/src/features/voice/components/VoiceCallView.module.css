@@ -878,7 +878,7 @@
 
 .voiceCallFullscreen {
 	position: fixed;
-	inset: 0;
+	inset: var(--window-bar-reserved, 0px) 0 0;
 	width: 100%;
 	height: 100%;
 	box-sizing: border-box;
