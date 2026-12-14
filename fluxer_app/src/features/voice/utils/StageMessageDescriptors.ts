@@ -451,25 +451,6 @@ export const IN_STAGE_STATUS_DESCRIPTOR = msg({
 	comment:
 		'Green status in the voice panel at the bottom of the channel list while you are connected to a stage channel. Same idea as In voice chat.',
 });
-export const STAGE_PANEL_VIDEO_DESCRIPTOR = msg({
-	message: 'Video',
-	context: 'stage-voice-panel',
-	comment: 'Short label on the camera button in the voice panel at the bottom of the channel list, in a stage channel.',
-});
-export const STAGE_PANEL_SCREEN_DESCRIPTOR = msg({
-	message: 'Screen',
-	context: 'stage-voice-panel',
-	comment:
-		'Short label on the screen share button in the voice panel at the bottom of the channel list, in a stage channel.',
-});
-export const STAGE_CAMERA_SPEAKERS_ONLY_DESCRIPTOR = msg({
-	message: 'Only people on stage can turn on the camera',
-	comment: 'Tooltip on the disabled camera button in a stage for someone in the audience.',
-});
-export const STAGE_SCREEN_SPEAKERS_ONLY_DESCRIPTOR = msg({
-	message: 'Only people on stage can share their screen',
-	comment: 'Tooltip on the disabled screen share button in a stage for someone in the audience.',
-});
 export const STAGE_WAITING_TITLE_DESCRIPTOR = msg({
 	message: 'Waiting for the stage to start',
 	comment:
