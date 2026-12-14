@@ -148,3 +148,69 @@ export function clampMixerHeight(px: number, viewportHeightPx?: number): number 
 	const value = Number.isFinite(px) ? px : min;
 	return Math.round(Math.min(max, Math.max(min, value)));
 }
+
+// ---------------------------------------------------------------------------
+// Insert slot positions are positional (Pro Tools): choosing slot J
+// puts the plug-in at J, with empty wells above it — it never compacts
+// to the top. Empty wells are placeholder slots ({empty:true}) in the
+// profile array; the engine skips them. Removal leaves an empty well
+// (trailing wells are trimmed), reorder swaps positions.
+// ---------------------------------------------------------------------------
+
+export interface InsertSlotLike {
+	empty?: boolean;
+}
+
+export const isEmptyInsertSlot = (slot: InsertSlotLike | null | undefined): boolean =>
+	slot == null || slot.empty === true;
+
+export const occupiedInsertCount = (slots: ReadonlyArray<InsertSlotLike>): number =>
+	slots.filter((slot) => !isEmptyInsertSlot(slot)).length;
+
+function trimTrailingEmptyInserts<T extends InsertSlotLike>(slots: Array<T>): void {
+	while (slots.length > 0 && isEmptyInsertSlot(slots[slots.length - 1])) slots.pop();
+}
+
+/** Place `slot` exactly at `index`, padding empty wells before it. */
+export function placeInsertAt<T extends InsertSlotLike>(
+	slots: Array<T>,
+	index: number,
+	slot: T,
+	makeEmpty: () => T,
+): boolean {
+	if (index < 0 || index >= INSERT_CHAIN_CAPACITY) return false;
+	if (occupiedInsertCount(slots) >= INSERT_CHAIN_CAPACITY) return false;
+	while (slots.length < index) slots.push(makeEmpty());
+	if (slots.length === index) slots.push(slot);
+	else if (isEmptyInsertSlot(slots[index])) slots[index] = slot;
+	else slots.splice(index, 0, slot);
+	slots.length = Math.min(slots.length, INSERT_CHAIN_CAPACITY);
+	return true;
+}
+
+/** De-insert: leave an empty well at the same position. */
+export function removeInsertAt<T extends InsertSlotLike>(
+	slots: Array<T>,
+	index: number,
+	makeEmpty: () => T,
+): void {
+	if (index < 0 || index >= slots.length || isEmptyInsertSlot(slots[index])) return;
+	slots[index] = makeEmpty();
+	trimTrailingEmptyInserts(slots);
+}
+
+/** Reorder by swapping positions (empty wells included). */
+export function moveInsert<T extends InsertSlotLike>(
+	slots: Array<T>,
+	from: number,
+	to: number,
+	makeEmpty: () => T,
+): void {
+	if (from < 0 || to < 0 || from >= INSERT_CHAIN_CAPACITY || to >= INSERT_CHAIN_CAPACITY) return;
+	if (from === to || isEmptyInsertSlot(slots[from])) return;
+	while (slots.length <= Math.max(from, to)) slots.push(makeEmpty());
+	const moved = slots[from] as T;
+	slots[from] = slots[to] as T;
+	slots[to] = moved;
+	trimTrailingEmptyInserts(slots);
+}
