@@ -230,10 +230,6 @@ export const VOICE_OUTPUT_SETTINGS_DESCRIPTOR = msg({
 	message: 'Output settings',
 	comment: 'Voice control dropdown label or menu item for speaker/output settings.',
 });
-export const VOICE_CAMERA_SETTINGS_DESCRIPTOR = msg({
-	message: 'Camera settings',
-	comment: 'Voice control dropdown label or menu item for camera settings.',
-});
 export const VOICE_SCREEN_SHARE_SETTINGS_DESCRIPTOR = msg({
 	message: 'Screen share settings',
 	comment: 'Voice control dropdown label or menu item for screen sharing and stream quality settings.',
