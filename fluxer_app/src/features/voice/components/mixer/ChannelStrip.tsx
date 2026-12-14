@@ -190,6 +190,7 @@ export interface MixerProfileLike {
 		inputs?: Array<unknown>;
 	};
 	vst3Blacklist?: Array<string>;
+	vst3CrashStrikes?: Record<string, number>;
 	settings: MixerSettingsLike;
 }
 
@@ -2259,14 +2260,19 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 	// Explicit insert/replace of a blacklisted plugin is a retry:
 	// clear only that plugin's entries in the same edit (undoable).
 	const clearBlacklistForChoice = (draft: MixerProfileLike, slot: {path: string; classId: string | null}) => {
-		if (draft.vst3Blacklist == null || slot.path === '') return;
+		if (slot.path === '') return;
 		const base = slot.path.split(/[\\/]/).pop()?.toLowerCase() ?? '';
-		draft.vst3Blacklist = draft.vst3Blacklist.filter((entry) => {
+		const matches = (entry: string) => {
 			const e = entry.toLowerCase();
-			if (slot.classId != null && (e === slot.classId.toLowerCase() || e === `${slot.classId}|${base}`.toLowerCase())) return false;
-			if (!/waveshell/iu.test(slot.path) && e === slot.path.toLowerCase()) return false;
-			return true;
-		});
+			if (slot.classId != null && (e === slot.classId.toLowerCase() || e === `${slot.classId}|${base}`.toLowerCase())) return true;
+			if (!/waveshell/iu.test(slot.path) && e === slot.path.toLowerCase()) return true;
+			return false;
+		};
+		if (draft.vst3Blacklist != null) draft.vst3Blacklist = draft.vst3Blacklist.filter((entry) => !matches(entry));
+		// Reset strikes too, or the next failure re-blacklists at once.
+		if (draft.vst3CrashStrikes != null) {
+			draft.vst3CrashStrikes = Object.fromEntries(Object.entries(draft.vst3CrashStrikes).filter(([key]) => !matches(key)));
+		}
 	};
 	const shellModules = [
 		...new Map(
@@ -2799,7 +2805,7 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 						pluginCatalogScanned={pluginScanned}
 						onScanPlugins={isVoice ? () => void scanPlugins() : undefined}
 						onInsertPlugin={isVoice ? (index, choiceId) => {const slot = makeSlot(choiceId); if (slot == null) {setEditorNote('WaveShellファイル自体は挿入できません。個別プラグインを選んでください。'); return;} edit((draft) => {clearBlacklistForChoice(draft, slot); const slots = draft.voiceFx.vst3Slots ?? (draft.voiceFx.vst3Slots = []); placeInsertAt(slots, index, slot, makeEmptySlot);}, true);} : undefined}
-						onReplaceInsert={isVoice ? (index, choiceId) => {const slot = makeSlot(choiceId); if (slot == null) return; edit((draft) => {clearBlacklistForChoice(draft, slot); const slots = draft.voiceFx.vst3Slots ?? []; if (slots[index]) slots[index] = {...slot, bypassed: slots[index].bypassed, enabled: slots[index].enabled};}, true);} : undefined}
+						onReplaceInsert={isVoice ? (index, choiceId) => {const slot = makeSlot(choiceId); if (slot == null) return; edit((draft) => {clearBlacklistForChoice(draft, slot); const slots = draft.voiceFx.vst3Slots ?? []; if (slots[index]) slots[index] = {...slot, bypassed: slots[index].bypassed, enabled: true};}, true);} : undefined}
 						onRemoveInsert={isVoice ? (index) => edit((draft) => {const slots = draft.voiceFx.vst3Slots ?? []; removeInsertAt(slots, index, makeEmptySlot);}, true) : undefined}
 						onDuplicateInsert={isVoice ? (index) => edit((draft) => {const slots = draft.voiceFx.vst3Slots ?? []; const src = slots[index]; if (src == null || isEmptyInsertSlot(src)) return; const copy = {...JSON.parse(JSON.stringify(src)), id: `slot-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`}; const nextEmpty = slots.findIndex((x, i) => i > index && isEmptyInsertSlot(x)); placeInsertAt(slots, nextEmpty >= 0 ? nextEmpty : index + 1, copy, makeEmptySlot);}, true) : undefined}
 						onCloseInsertEditor={isVoice ? (index) => {const slot = vst3Slots[index]; if (slot == null) return; const api = (window as unknown as {fluxerStudio?: {closeEditor?: (id: string) => Promise<unknown>}}).fluxerStudio; void api?.closeEditor?.(slot.id);} : undefined}
