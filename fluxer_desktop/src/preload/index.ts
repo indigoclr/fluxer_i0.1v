@@ -58,8 +58,8 @@ import type {
 	TextareaContextMenuParams,
 	ThemeFolderChange,
 	ThemeLinkedFileChange,
-	TrayActionPayload,
-	TrayRuntimeStatePayload,
+	AccountMenuActionPayload,
+	AccountMenuRuntimeStatePayload,
 	VirtmicAvailability,
 	VirtmicNode,
 } from '@electron/common/Types';
@@ -734,13 +734,8 @@ const api: ElectronAPI = {
 		ipcRenderer.on('open-settings', handler);
 		return () => ipcRenderer.removeListener('open-settings', handler);
 	},
-	onOpenStudioSettings: (callback: () => void): (() => void) => {
-		const handler = (): void => callback();
-		ipcRenderer.on('open-studio-settings', handler);
-		return () => ipcRenderer.removeListener('open-studio-settings', handler);
-	},
-	setTrayRuntimeState: (state: Partial<TrayRuntimeStatePayload>): void => {
-		ipcRenderer.send('tray-runtime-state-update', state);
+	setAccountMenuRuntimeState: (state: Partial<AccountMenuRuntimeStatePayload>): void => {
+		ipcRenderer.send('account-menu-runtime-state-update', state);
 	},
 	setDirectMessagesAvailable: (available: boolean): void => {
 		ipcRenderer.send(DESKTOP_DIRECT_MESSAGES_AVAILABLE_CHANNEL, available);
@@ -753,10 +748,10 @@ const api: ElectronAPI = {
 	},
 	getStreamingPriorityDiagnostics: (): Promise<StreamingPriorityDiagnostics> =>
 		ipcRenderer.invoke('streaming-priority-get-diagnostics'),
-	onTrayAction: (callback: (action: TrayActionPayload) => void): (() => void) => {
-		const handler = (_event: Electron.IpcRendererEvent, data: TrayActionPayload): void => callback(data);
-		ipcRenderer.on('tray-action', handler);
-		return () => ipcRenderer.removeListener('tray-action', handler);
+	onAccountMenuAction: (callback: (action: AccountMenuActionPayload) => void): (() => void) => {
+		const handler = (_event: Electron.IpcRendererEvent, data: AccountMenuActionPayload): void => callback(data);
+		ipcRenderer.on('account-menu-action', handler);
+		return () => ipcRenderer.removeListener('account-menu-action', handler);
 	},
 	globalKeyHookStart: (): Promise<boolean> => ipcRenderer.invoke('global-key-hook-start'),
 	globalKeyHookStop: (): Promise<void> => ipcRenderer.invoke('global-key-hook-stop'),
@@ -1038,9 +1033,7 @@ contextBridge.exposeInMainWorld('fluxerStudio', {
 	clearDiscordToken: () => ipcRenderer.invoke('fluxer-studio:discord-clear-token'),
 	discordInviteUrl: (applicationId: string) =>
 		ipcRenderer.invoke('fluxer-studio:discord-invite-url', applicationId),
-	classifyEndpoints: (endpoints: unknown) => ipcRenderer.invoke('fluxer-studio:classify-endpoints', endpoints),
 	selfTest: () => ipcRenderer.invoke('fluxer-studio:self-test'),
-	portableStatus: () => ipcRenderer.invoke('fluxer-studio:portable-status'),
 	discordDisconnect: () => ipcRenderer.invoke('fluxer-studio:discord-disconnect'),
 	discordLogin: () => ipcRenderer.invoke('fluxer-studio:discord-login'),
 	discordState: () => ipcRenderer.invoke('fluxer-studio:discord-state'),
@@ -1084,14 +1077,12 @@ contextBridge.exposeInMainWorld('fluxerStudio', {
 	},
 	openEditor: (slotId: string) => ipcRenderer.invoke('fluxer-studio:open-editor', slotId),
 	closeEditor: (slotId: string) => ipcRenderer.invoke('fluxer-studio:close-editor', slotId),
-	focusEditor: (slotId: string) => ipcRenderer.invoke('fluxer-studio:focus-editor', slotId),
 	onEditorEvent: (callback: (event: unknown) => void) => {
 		const listener = (_event: unknown, payload: unknown) => callback(payload);
 		ipcRenderer.on('fluxer-studio:editor-event', listener as never);
 		return () => ipcRenderer.removeListener('fluxer-studio:editor-event', listener as never);
 	},
 	machineInfo: () => ipcRenderer.invoke('fluxer-studio:machine-info'),
-	machineLoad: () => ipcRenderer.invoke('fluxer-studio:machine-load'),
 	listShareInputs: () => ipcRenderer.invoke('fluxer-studio:list-share-inputs'),
 	selectScreenRegion: () => ipcRenderer.invoke('fluxer-studio:select-screen-region'),
 });
