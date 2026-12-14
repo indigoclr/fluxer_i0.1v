@@ -4,12 +4,13 @@ import {MASTER_IN_ID} from '@electron/studio/Types';
 import type {ChannelStrip, Route, StudioProfile} from '@electron/studio/Types';
 
 /**
- * Canonical master subset of a route: 'fluxer-voice' |
+ * Canonical routing label of a route: 'fluxer-voice' |
  * 'fluxer-live' | 'local-monitor', the bus id for bus routes, or
  * '' for an unset MasterIN route (sends nowhere; no source-kind
- * default). Legacy Discord routes join Live because Discord
- * always receives the whole Master OUT (Voice+Live); there is
- * no direct Discord/Monitor bypass.
+ * default). Voice/Live labels enter the one internal master
+ * instance and split after processing. Legacy Discord routes
+ * join Live because Discord always receives the whole Master
+ * OUT; there is no direct Discord bypass.
  */
 export function routeDestination(route: {readonly toId: string; readonly masterDestination?: string}): string {
 	if (route.toId === MASTER_IN_ID) {
@@ -585,7 +586,7 @@ export function validateRouting(profile: StudioProfile): Array<RoutingProblem> {
 		}
 		seenIds.add(route.id);
 		if (DESTINATION_IDS.has(route.fromId)) {
-			// A destination (master subset / legacy discord) is
+			// A destination (routing label / legacy discord) is
 			// not a source node in the graph; bus outputs and output
 			// device/app loopbacks are the assignable outputs. Flag
 			// it instead of silently dropping the route in-engine.
@@ -625,11 +626,11 @@ export function validateRouting(profile: StudioProfile): Array<RoutingProblem> {
 		if (!route.enabled || route.muted) continue;
 		const list = edges.get(route.fromId) ?? [];
 		list.push(route.toId);
-		const subset = routeDestination(route);
-		if (subset !== '' && subset !== route.toId) list.push(subset);
-		// Master OUT feeds Discord as a whole: Voice/Live subsets
+		const label = routeDestination(route);
+		if (label !== '' && label !== route.toId) list.push(label);
+		// Master OUT feeds Discord as a whole: Voice/Live labels
 		// reach Discord too (Monitor cue does not).
-		if (subset === 'fluxer-voice' || subset === 'fluxer-live') list.push('discord-bot');
+		if (label === 'fluxer-voice' || label === 'fluxer-live') list.push('discord-bot');
 		edges.set(route.fromId, list);
 	}
 	const reaches = (from: string, target: string): boolean => {
