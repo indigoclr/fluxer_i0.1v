@@ -328,6 +328,14 @@ unsafe extern "system" fn stream_write(
 ) -> Tresult {
     let stream = &mut *(this as *mut MemoryStream);
     let bytes = std::slice::from_raw_parts(buffer as *const u8, num_bytes.max(0) as usize);
+    // Size validation: unbounded state writes must not OOM the
+    // engine. Reject (never truncate into a corrupt restore).
+    if stream.position + bytes.len() > crate::vst3::MAX_PLUGIN_STATE_BYTES {
+        if !num_bytes_written.is_null() {
+            *num_bytes_written = 0;
+        }
+        return 1; // kResultFalse
+    }
     if stream.position + bytes.len() > stream.data.len() {
         stream.data.resize(stream.position + bytes.len(), 0);
     }
@@ -404,6 +412,9 @@ struct ComponentHandler {
     ref_count: u32,
     restart_flags: std::sync::Arc<std::sync::atomic::AtomicI32>,
     param_edits: std::sync::Arc<std::sync::Mutex<Vec<(u32, f64)>>>,
+    /// Set on endEdit; the audio loop debounces and asks the UI
+    /// thread to capture component+controller state.
+    state_dirty: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 unsafe extern "system" fn handler_qi(this: *mut c_void, iid: *const Tuid, out: *mut *mut c_void) -> Tresult {
@@ -443,7 +454,11 @@ unsafe extern "system" fn handler_perform_edit(this: *mut c_void, id: u32, value
     }
     K_RESULT_OK
 }
-unsafe extern "system" fn handler_end_edit(_this: *mut c_void, _id: u32) -> Tresult {
+unsafe extern "system" fn handler_end_edit(this: *mut c_void, _id: u32) -> Tresult {
+    let handler = &*(this as *const ComponentHandler);
+    handler
+        .state_dirty
+        .store(true, std::sync::atomic::Ordering::SeqCst);
     K_RESULT_OK
 }
 unsafe extern "system" fn handler_restart_component(this: *mut c_void, flags: i32) -> Tresult {
@@ -469,12 +484,14 @@ static HANDLER_VTABLE: IComponentHandlerVTable = IComponentHandlerVTable {
 fn component_handler(
     restart_flags: std::sync::Arc<std::sync::atomic::AtomicI32>,
     param_edits: std::sync::Arc<std::sync::Mutex<Vec<(u32, f64)>>>,
+    state_dirty: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) -> *mut c_void {
     Box::into_raw(Box::new(ComponentHandler {
         vtable: &HANDLER_VTABLE,
         ref_count: 1,
         restart_flags,
         param_edits,
+        state_dirty,
     })) as *mut c_void
 }
 
@@ -1101,35 +1118,6 @@ fn parameter_changes(edits: &[(u32, f64)]) -> *mut c_void {
     changes
 }
 
-fn base64_decode(input: &str) -> Vec<u8> {
-    let mut table = [255u8; 256];
-    for (i, c) in b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
-        .iter()
-        .enumerate()
-    {
-        table[*c as usize] = i as u8;
-    }
-    let mut out = Vec::new();
-    let mut acc: u32 = 0;
-    let mut bits = 0;
-    for byte in input.bytes() {
-        if byte == b'=' {
-            break;
-        }
-        let value = table[byte as usize];
-        if value == 255 {
-            continue;
-        }
-        acc = (acc << 6) | value as u32;
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((acc >> bits) as u8);
-        }
-    }
-    out
-}
-
 fn wide(text: &str) -> Vec<u16> {
     OsStr::new(text).encode_wide().chain(std::iter::once(0)).collect()
 }
@@ -1439,6 +1427,10 @@ pub struct EditorShared {
     dll_path: String,
     editor_opening: bool,
     torn_down: bool,
+    /// Restored / last-captured controller state. Preserved
+    /// across captures when no controller exists yet (editor
+    /// never opened), so unload cannot erase it.
+    controller_state: Vec<u8>,
 }
 
 // COM pointers are only dereferenced under the shared Mutex or on
@@ -1447,6 +1439,7 @@ unsafe impl Send for EditorShared {}
 
 pub struct WindowsPlugin {
     param_edits: std::sync::Arc<std::sync::Mutex<Vec<(u32, f64)>>>,
+    state_dirty: std::sync::Arc<std::sync::atomic::AtomicBool>,
     component: *mut c_void,
     processor: *mut c_void,
     editor: std::sync::Arc<std::sync::Mutex<EditorShared>>,
@@ -1490,6 +1483,7 @@ const SPEAKER_MONO: u64 = 0x4; // kSpeakerC
 enum UiJob {
     OpenEditor { always_on_top: bool, position: Option<(i32, i32)> },
     CloseEditor,
+    CaptureState,
     SetAlwaysOnTop(bool),
     Shutdown(std::sync::mpsc::Sender<()>),
 }
@@ -1607,12 +1601,28 @@ fn load_plugin_inner(slot: &SlotConfig) -> Result<LoadedPlugin, String> {
             return Err(format!("IComponent::initialize failed result={initialize_result} (stage=initialize classId={class_id} name={name})"));
         }
         // Restore state before bus negotiation: state may change the
-        // bus configuration or latency.
+        // bus configuration or latency. The blob carries
+        // component + controller state (legacy = component only);
+        // corrupt/oversize blobs are rejected, never truncated.
+        let mut restored_controller_state: Vec<u8> = Vec::new();
         if let Some(state) = &slot.state_base64 {
             if !state.is_empty() {
-                let stream = memory_stream(base64_decode(state));
-                let _ = (component_vtable.set_state)(component, stream);
-                release(stream);
+                match crate::vst3::decode_state_blob(state) {
+                    Some((component_state, controller_state)) => {
+                        if !component_state.is_empty() {
+                            let stream = memory_stream(component_state);
+                            let _ = (component_vtable.set_state)(component, stream);
+                            release(stream);
+                        }
+                        restored_controller_state = controller_state;
+                    }
+                    None => {
+                        eprintln!("{}", serde_json::json!({
+                            "type": "error", "slotId": slot.id,
+                            "message": "stored plug-in state rejected (corrupt or oversize); loading with defaults",
+                        }));
+                    }
+                }
             }
         }
         let processor = match query_interface(component, &iid_iaudio_processor()) {
@@ -1783,11 +1793,18 @@ fn load_plugin_inner(slot: &SlotConfig) -> Result<LoadedPlugin, String> {
                 let restart_flags =
                     std::sync::Arc::new(std::sync::atomic::AtomicI32::new(0));
                 let param_edits = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-                let handler = component_handler(restart_flags.clone(), param_edits.clone());
+                let state_dirty =
+                    std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let handler = component_handler(
+                    restart_flags.clone(),
+                    param_edits.clone(),
+                    state_dirty.clone(),
+                );
                 let input_events = empty_event_list();
                 let output_events = empty_event_list();
                 WindowsPlugin {
                     param_edits,
+                    state_dirty,
                     component,
                     processor,
                     editor: std::sync::Arc::new(std::sync::Mutex::new(EditorShared {
@@ -1812,6 +1829,7 @@ fn load_plugin_inner(slot: &SlotConfig) -> Result<LoadedPlugin, String> {
                         dll_path: factory.dll_path.clone(),
                         editor_opening: false,
                         torn_down: false,
+                        controller_state: restored_controller_state,
                     })),
                     ui_tx: None,
                     ui_thread_id: 0,
@@ -2043,6 +2061,13 @@ impl WindowsPlugin {
     pub fn close_editor(&mut self) {
         let _ = self.send_ui_job(UiJob::CloseEditor);
     }
+    pub fn take_state_dirty(&mut self) -> bool {
+        self.state_dirty
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+    }
+    pub fn request_state_capture(&mut self) {
+        let _ = self.send_ui_job(UiJob::CaptureState);
+    }
     pub fn set_always_on_top(&mut self, always_on_top: bool) {
         let _ = self.send_ui_job(UiJob::SetAlwaysOnTop(always_on_top));
     }
@@ -2127,6 +2152,13 @@ fn ensure_controller(shared: &mut EditorShared) -> Result<*mut c_void, String> {
         // Handler first: state sync must not trigger edit callbacks
         // into a handler that is not registered yet.
         let _ = (controller_vtable.set_component_handler)(controller, shared.handler);
+        // Restore saved controller state (UI-only settings), then
+        // sync from the component below.
+        if !shared.controller_state.is_empty() {
+            let stream = memory_stream(shared.controller_state.clone());
+            let _ = (controller_vtable.set_state)(controller, stream);
+            release(stream);
+        }
         // Sync controller UI from the processor's current state.
         let component_vtable = &**(shared.component as *const *const IComponentVTable);
         let state_stream = memory_stream(Vec::new());
@@ -2201,6 +2233,9 @@ fn open_editor_on_ui(
         }));
         return;
     }
+    eprintln!("{}", serde_json::json!({
+        "type": "editor-opening", "slotId": slot_id,
+    }));
     if let Ok(mut guard) = shared.lock() {
         guard.editor_opening = true;
     }
@@ -2237,6 +2272,7 @@ fn open_editor_on_ui(
             dll_path: snapshot.dll_path.clone(),
             editor_opening: true,
             torn_down: snapshot.torn_down,
+            controller_state: snapshot.controller_state.clone(),
         }
     };
     let controller = match ensure_controller(&mut guard) {
@@ -2418,10 +2454,76 @@ fn open_editor_on_ui(
     }
 }
 
+/// Capture component + controller state and emit `plugin-state`
+/// for Electron to persist into the profile. Runs on the plug-in
+/// UI thread (editor close / endEdit debounce / unload). When no
+/// controller exists yet, the restored controller state is
+/// preserved verbatim. Oversize state is reported, not saved.
+fn capture_plugin_state(shared: &std::sync::Arc<std::sync::Mutex<EditorShared>>) {
+    let (slot_id, component, controller, fallback_controller) = {
+        let Ok(guard) = shared.lock() else { return };
+        if guard.torn_down || guard.component.is_null() {
+            return;
+        }
+        (
+            guard.slot_id.clone(),
+            guard.component,
+            guard.controller,
+            guard.controller_state.clone(),
+        )
+    };
+    unsafe {
+        let component_vtable = &**(component as *const *const IComponentVTable);
+        let stream = memory_stream(Vec::new());
+        let result = (component_vtable.get_state)(component, stream);
+        let component_state = if result == K_RESULT_OK {
+            (*(stream as *mut MemoryStream)).data.clone()
+        } else {
+            Vec::new()
+        };
+        release(stream);
+        if result != K_RESULT_OK {
+            eprintln!("{}", serde_json::json!({
+                "type": "error", "slotId": slot_id,
+                "message": format!("plug-in state capture failed: IComponent::getState result={result}"),
+            }));
+            return;
+        }
+        let mut controller_state = fallback_controller;
+        if !controller.is_null() {
+            let controller_vtable = &**(controller as *const *const IEditControllerVTable);
+            let stream = memory_stream(Vec::new());
+            if (controller_vtable.get_state)(controller, stream) == K_RESULT_OK {
+                controller_state = (*(stream as *mut MemoryStream)).data.clone();
+            }
+            release(stream);
+        }
+        match crate::vst3::encode_state_blob(&component_state, &controller_state) {
+            Some(state_base64) => {
+                if let Ok(mut guard) = shared.lock() {
+                    guard.controller_state = controller_state;
+                }
+                eprintln!("{}", serde_json::json!({
+                    "type": "plugin-state", "slotId": slot_id,
+                    "stateBase64": state_base64,
+                }));
+            }
+            None => {
+                eprintln!("{}", serde_json::json!({
+                    "type": "error", "slotId": slot_id,
+                    "message": "plug-in state too large to save (size validation); state not persisted",
+                }));
+            }
+        }
+    }
+}
+
 /// Full plug-in teardown on the UI thread (editor removed first,
 /// audio stopped, halves disconnected, controller/component
 /// terminated once). Idempotent via torn_down.
 fn teardown_plugin(shared: &std::sync::Arc<std::sync::Mutex<EditorShared>>) {
+    // Unload capture: last chance to persist editor edits.
+    capture_plugin_state(shared);
     let Ok(mut guard) = shared.lock() else { return };
     if guard.torn_down {
         return;
@@ -2565,6 +2667,7 @@ fn ui_thread_main(
                         UiJob::OpenEditor { always_on_top, position } => {
                             open_editor_on_ui(&shared, always_on_top, position)
                         }
+                        UiJob::CaptureState => capture_plugin_state(&shared),
                         UiJob::CloseEditor => {
                             if let Ok(guard) = shared.lock() {
                                 if let Some(hwnd) = guard.editor_hwnd {
@@ -2660,6 +2763,10 @@ unsafe extern "system" fn editor_wnd_proc(
         let mut rect = RECT::default();
         if GetWindowRect(hwnd, &mut rect).is_ok() {
             eprintln!("{}", serde_json::json!({"type": "editor-closed", "slotId": slot_id, "x": rect.left, "y": rect.top}));
+        }
+        // Editor-close capture before the view detaches.
+        if !slot_ptr.is_null() {
+            capture_plugin_state(&(*slot_ptr).shared);
         }
         // Detach the view while its parent still exists.
         if !slot_ptr.is_null() {
