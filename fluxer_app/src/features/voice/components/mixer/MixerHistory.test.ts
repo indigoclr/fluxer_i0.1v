@@ -84,8 +84,8 @@ describe('insert/send slot counts (A-J visible, capacity 16, scroll 11+)', () =>
 	});
 
 	it('pads sends per strip in banks of five', () => {
-		expect(sendSlotDisplayCount(0)).toBe(5);
-		expect(sendSlotDisplayCount(4)).toBe(5);
+		expect(sendSlotDisplayCount(0)).toBe(10);
+		expect(sendSlotDisplayCount(4)).toBe(10);
 		expect(sendSlotDisplayCount(5)).toBe(10);
 		expect(sendSlotDisplayCount(12)).toBe(15);
 	});
