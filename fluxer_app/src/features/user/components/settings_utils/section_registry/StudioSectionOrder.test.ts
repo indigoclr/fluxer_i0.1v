@@ -16,7 +16,6 @@ describe('studio settings section order', () => {
 			'studio-test',
 			'video',
 			'studio-screen-share',
-			'studio-scene',
 			'studio-low-spec',
 			'in-call-behavior',
 		]);
