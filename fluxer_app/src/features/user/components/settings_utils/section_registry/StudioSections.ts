@@ -20,7 +20,7 @@ const STUDIO_DESCRIPTION_DESCRIPTOR = msg({
 export const studioSections: ReadonlyArray<SectionDefinition> = [
 	{
 		id: 'studio',
-		tabType: 'voice_video',
+		tabType: 'studio',
 		label: STUDIO_DESCRIPTOR,
 		description: STUDIO_DESCRIPTION_DESCRIPTOR,
 		keywords: ['スタジオ', 'DAW', 'VST3', 'ミキサー', 'mixer', 'Discord Bot', 'シーン', 'scene', 'ゲート', 'gate'],
