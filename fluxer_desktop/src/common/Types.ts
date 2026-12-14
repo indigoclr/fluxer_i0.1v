@@ -333,6 +333,7 @@ export interface ElectronAPI {
 	onZoomOut: (callback: () => void) => () => void;
 	onZoomReset: (callback: () => void) => () => void;
 	onOpenSettings: (callback: () => void) => () => void;
+	onOpenStudioSettings: (callback: () => void) => () => void;
 	setTrayRuntimeState: (state: Partial<TrayRuntimeStatePayload>) => void;
 	setDirectMessagesAvailable: (available: boolean) => void;
 	acquireStreamingPriority: () => void;
