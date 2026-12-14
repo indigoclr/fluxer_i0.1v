@@ -5,6 +5,10 @@ import {
 	clampMixerHeight,
 	historyCoalesceKey,
 	insertSlotDisplayCount,
+	moveInsert,
+	occupiedInsertCount,
+	placeInsertAt,
+	removeInsertAt,
 	mixerPanelMaxHeightPx,
 	ProfileHistory,
 	sendSlotDisplayCount,
@@ -97,5 +101,28 @@ describe('mixer panel height limit min(1600, 85vh, 100vh-96)', () => {
 		// Short viewport: the minimum yields so 96px stays reserved.
 		expect(clampMixerHeight(320, 400)).toBe(304);
 		expect(clampMixerHeight(Number.NaN, 1000)).toBe(320);
+	});
+});
+
+describe('insert positions are positional (never compact to top)', () => {
+	const empty = () => ({empty: true, name: ''});
+	it('placing at J pads empty wells A-I and stays at J', () => {
+		const slots: Array<{empty?: boolean; name: string}> = [];
+		expect(placeInsertAt(slots, 9, {name: 'EQ'}, empty)).toBe(true);
+		expect(slots).toHaveLength(10);
+		expect(slots[9]?.name).toBe('EQ');
+		expect(occupiedInsertCount(slots)).toBe(1);
+		placeInsertAt(slots, 0, {name: 'Gate'}, empty);
+		expect(slots[0]?.name).toBe('Gate');
+		expect(slots[9]?.name).toBe('EQ');
+	});
+	it('de-insert leaves the well; reorder swaps with empty wells', () => {
+		const slots: Array<{empty?: boolean; name: string}> = [];
+		placeInsertAt(slots, 2, {name: 'Comp'}, empty);
+		moveInsert(slots, 2, 5, empty);
+		expect(slots[5]?.name).toBe('Comp');
+		expect(slots[2]?.empty).toBe(true);
+		removeInsertAt(slots, 5, empty);
+		expect(slots).toHaveLength(0);
 	});
 });
