@@ -124,8 +124,8 @@
 	width: 0.1875rem;
 	align-self: stretch;
 	min-height: 1.375rem;
-	border-radius: 999px;
-	background: var(--accent-primary);
+	border-radius: var(--radius-full);
+	background: var(--brand-primary, var(--accent-primary));
 }
 .subsectionDescription {
 	color: var(--text-secondary);
