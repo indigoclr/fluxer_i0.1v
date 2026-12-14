@@ -10,7 +10,7 @@ vi.mock('@electron/common/Logger', () => ({
 	createChildLogger: () => ({info: () => undefined, warn: () => undefined, debug: () => undefined}),
 }));
 
-import {parseEngineEvent, StudioEngine} from '@electron/main/StudioEngine';
+import {mergeLevelsDiagnostics, parseEngineEvent, StudioEngine} from '@electron/main/StudioEngine';
 import {IDLE_ACTIVITY} from '@electron/studio/Activity';
 import {defaultStudioProfile, type StudioProfile} from '@electron/studio/Types';
 
@@ -76,6 +76,62 @@ describe('parseEngineEvent editor diagnostics', () => {
 		expect(event).toMatchObject({type: 'latency', path: {estimatedLiveMs: 35, bridgeMs: 0}});
 	});
 
+	it('parses per-plugin declared latency with chain and bypassed state', () => {
+		const event = parseEngineEvent(
+			JSON.stringify({
+				type: 'latency',
+				totalSamples: 144,
+				totalMs: 3,
+				path: {
+					captureRingMs: 10,
+					engineBlockMs: 5,
+					pluginMs: 3,
+					voicePluginMs: 2,
+					masterPluginMs: 1,
+					compensationMs: 12,
+					bridgeMs: 0,
+					workletMs: 20,
+					estimatedVoiceMs: 38,
+					estimatedLiveMs: 48,
+				},
+				slots: [
+					{slotId: 'voice-1', latencySamples: 96, failed: false, bypassed: false, chain: 'voice'},
+					{slotId: 'master-1', latencySamples: 0, failed: false, bypassed: true, chain: 'master'},
+				],
+			}),
+		);
+		expect(event).toMatchObject({
+			type: 'latency',
+			path: {voicePluginMs: 2, masterPluginMs: 1, compensationMs: 12},
+			slots: [
+				{slotId: 'voice-1', latencySamples: 96, chain: 'voice', bypassed: false},
+				{slotId: 'master-1', latencySamples: 0, chain: 'master', bypassed: true},
+			],
+		});
+	});
+
+	it('parses measured latency-diagnostics events', () => {
+		expect(
+			parseEngineEvent(
+				JSON.stringify({
+					type: 'latency-diagnostics',
+					tickLateMs: 1.5,
+					captureRingMs: 14,
+					captureRingMicMs: 8,
+					captureRingDawMs: 14,
+					engineProcessMsMax: 2.5,
+				}),
+			),
+		).toEqual({
+			type: 'latency-diagnostics',
+			tickLateMs: 1.5,
+			captureRingMs: 14,
+			captureRingMicMs: 8,
+			captureRingDawMs: 14,
+			engineProcessMsMax: 2.5,
+		});
+	});
+
 	it('keeps slotId on plain error events when present', () => {
 		expect(parseEngineEvent(JSON.stringify({type: 'error', slotId: 's', message: 'm'}))).toEqual({
 			type: 'error',
@@ -111,6 +167,43 @@ describe('parseEngineEvent contract preservation', () => {
 			expect(levels.builtinGr?.[1]).not.toHaveProperty('gateOpen');
 			expect(levels.builtinGr?.[1]).not.toHaveProperty('inDb');
 		}
+	});
+
+	it('preserves 1 Hz diagnostics across meter-only levels events', () => {
+		const withDiagnostics = mergeLevelsDiagnostics(null, {
+			voiceDb: -12,
+			liveLeftDb: -9,
+			liveRightDb: -10,
+			chainSlots: [{slotId: 's1', loaded: true, bypassed: false, failed: false, processed: true, inDb: -18, outDb: -20}],
+			tickLateMs: 2.5,
+			captureRingMs: 7.5,
+			captureRingMicMs: 4,
+			captureRingDawMs: 7.5,
+			engineProcessMsMax: 1.25,
+		});
+		const meterOnly = mergeLevelsDiagnostics(withDiagnostics, {
+			voiceDb: -6,
+			liveLeftDb: -5,
+			liveRightDb: -5,
+			builtinGr: [{slotId: 'gate-1', grDb: -3, clip: false}],
+		});
+		expect(meterOnly.voiceDb).toBe(-6);
+		expect(meterOnly.chainSlots?.[0]?.slotId).toBe('s1');
+		expect(meterOnly.tickLateMs).toBe(2.5);
+		expect(meterOnly.captureRingMs).toBe(7.5);
+		expect(meterOnly.captureRingMicMs).toBe(4);
+		expect(meterOnly.captureRingDawMs).toBe(7.5);
+		expect(meterOnly.engineProcessMsMax).toBe(1.25);
+		const refreshed = mergeLevelsDiagnostics(meterOnly, {
+			voiceDb: -6,
+			liveLeftDb: -5,
+			liveRightDb: -5,
+			chainSlots: [],
+			tickLateMs: 0.5,
+			captureRingMs: 5,
+		});
+		expect(refreshed.chainSlots).toEqual([]);
+		expect(refreshed.tickLateMs).toBe(0.5);
 	});
 
 	it('preserves the plugin path on plugin-loaded', () => {
