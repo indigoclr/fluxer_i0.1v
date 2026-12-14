@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import {MASTER_IN_ID} from '@electron/studio/Types';
-import type {ChannelStrip, Route, StereoBus, StudioDestinationId, StudioProfile} from '@electron/studio/Types';
+import type {ChannelStrip, Route, StudioProfile} from '@electron/studio/Types';
 
 /**
  * Canonical master subset of a route: 'fluxer-voice' |
@@ -44,16 +44,20 @@ export function faderGainDb(db: number): number {
 	return db <= -60 ? 0 : dbToGain(db);
 }
 
-export function gainToDb(gain: number): number {
-	return gain <= 0 ? Number.NEGATIVE_INFINITY : 20 * Math.log10(gain);
-}
+/**
+ * Pan depth (centre attenuation) is fixed at -3 dB; it is not a
+ * setting and no profile field carries it. Identical constant in
+ * the native engine (dsp::PAN_DEPTH_DB).
+ */
+export const PAN_DEPTH_DB = -3;
 
 /**
- * Balance law for stereo sources: centre is unity on both sides, turning
- * toward one side attenuates the other to silence at the extreme. The
- * favoured side is never boosted, so panning cannot cause clipping.
+ * Pan law: with the fixed -3 dB depth the centre is attenuated by
+ * 3 dB on both sides and hard sides are unity/silence. depthDb is
+ * only varied internally (0 dB balance trim, legacy-depth folding
+ * during profile migration); it is never user-selectable.
  */
-export function panGains(pan: number, depthDb = 0): {left: number; right: number} {
+export function panGains(pan: number, depthDb: number = PAN_DEPTH_DB): {left: number; right: number} {
 	const clamped = Math.max(-1, Math.min(1, pan));
 	if (!(depthDb < 0)) {
 		return {
@@ -79,16 +83,16 @@ export interface PanMatrix {
 /**
  * Dual pan (Pro Tools stereo track): each channel has its own mono
  * pan knob (L knob default L100, R knob default R100), so the image
- * can narrow as well as move. Each knob uses the same panGains law
- * (panDepth centre attenuation). The balance trim is applied after
+ * can narrow as well as move. Each knob uses the fixed -3 dB pan
+ * depth law. The balance trim is applied after
  * the dual matrix under the 0 dB law (migration folds any legacy
  * pan-depth attenuation into the trim + gainDb), so Alt-resetting
  * both knobs returns to the migrated sound (reversible).
  * Identical formula in Rust dsp::dual_pan_matrix.
  */
-export function dualPanMatrix(panLeft: number, panRight: number, depthDb = 0, balancePan = 0): PanMatrix {
-	const l = panGains(panLeft, depthDb);
-	const r = panGains(panRight, depthDb);
+export function dualPanMatrix(panLeft: number, panRight: number, balancePan = 0): PanMatrix {
+	const l = panGains(panLeft, PAN_DEPTH_DB);
+	const r = panGains(panRight, PAN_DEPTH_DB);
 	const bal = panGains(balancePan, 0);
 	return {ll: l.left * bal.left, lr: l.right * bal.right, rl: r.left * bal.left, rr: r.right * bal.right};
 }
@@ -96,12 +100,11 @@ export function dualPanMatrix(panLeft: number, panRight: number, depthDb = 0, ba
 /** Matrix for a strip/bus: dual when panLeft/panRight present, else balance. */
 export function stripPanMatrix(
 	strip: {readonly pan: number; readonly panLeft?: number; readonly panRight?: number},
-	depthDb = 0,
 ): PanMatrix {
 	if (strip.panLeft != null && strip.panRight != null) {
-		return dualPanMatrix(strip.panLeft, strip.panRight, depthDb, strip.pan);
+		return dualPanMatrix(strip.panLeft, strip.panRight, strip.pan);
 	}
-	const bal = panGains(strip.pan, depthDb);
+	const bal = panGains(strip.pan, PAN_DEPTH_DB);
 	return {ll: bal.left, lr: 0, rl: 0, rr: bal.right};
 }
 
@@ -145,16 +148,6 @@ export function downmixToMono(buffer: Float32Array): Float32Array {
 	return mono;
 }
 
-/** Expands a mono input to stereo with an explicit channel mapping. */
-export function upmixMono(buffer: Float32Array, mapping: 'both' | 'left' | 'right' = 'both'): Float32Array {
-	const stereo = new Float32Array(buffer.length * 2);
-	for (let frame = 0; frame < buffer.length; frame += 1) {
-		stereo[frame * 2] = mapping === 'right' ? 0 : buffer[frame];
-		stereo[frame * 2 + 1] = mapping === 'left' ? 0 : buffer[frame];
-	}
-	return stereo;
-}
-
 export interface MixInput {
 	readonly strip: ChannelStrip & {readonly soloSafe?: boolean};
 	readonly buffer: Float32Array;
@@ -187,20 +180,6 @@ export function mixStrips(inputs: ReadonlyArray<MixInput>, frames: number): Floa
 			out[frame * 2] += gain * (inL * m.ll + inR * m.rl);
 			out[frame * 2 + 1] += gain * (inL * m.lr + inR * m.rr);
 		}
-	}
-	return out;
-}
-
-export function applyBus(buffer: Float32Array, bus: StereoBus): Float32Array {
-	if (bus.muted) return new Float32Array(buffer.length);
-	const gain = faderGainDb(bus.gainDb);
-	const m = stripPanMatrix(bus);
-	const out = new Float32Array(buffer.length);
-	for (let frame = 0; frame < Math.floor(buffer.length / 2); frame += 1) {
-		const inL = buffer[frame * 2];
-		const inR = buffer[frame * 2 + 1];
-		out[frame * 2] = gain * (inL * m.ll + inR * m.rl);
-		out[frame * 2 + 1] = gain * (inL * m.lr + inR * m.rr);
 	}
 	return out;
 }
@@ -715,12 +694,3 @@ export function validateRouting(profile: StudioProfile): Array<RoutingProblem> {
 
 /** Enabled, unmuted routes feeding a destination. Discord is
  * fed by every Voice/Live Out route via Master OUT. */
-export function routesInto(profile: StudioProfile, destination: StudioDestinationId): Array<Route> {
-	return profile.routes.filter((route) => {
-		if (!route.enabled || route.muted) return false;
-		const subset = routeDestination(route);
-		return destination === 'discord-bot'
-			? subset === 'fluxer-voice' || subset === 'fluxer-live'
-			: subset === destination;
-	});
-}
