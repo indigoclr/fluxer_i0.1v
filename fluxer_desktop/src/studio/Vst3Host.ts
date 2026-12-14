@@ -106,7 +106,7 @@ export function standardVst3Folders(platform: NodeJS.Platform = process.platform
 		case 'darwin':
 			return ['/Library/Audio/Plug-Ins/VST3', '/Applications/Waves'];
 		default:
-			return ['/usr/lib/vst3', '/usr/local/lib/vst3'];
+			return ['/usr/lib/vst3', '/usr/local/lib/vst3', `${process.env.HOME ?? ''}/.vst3`].filter((f) => !f.startsWith('/.vst3'));
 	}
 }
 
