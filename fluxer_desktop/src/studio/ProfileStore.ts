@@ -419,6 +419,10 @@ export function migrateStudioProfile(raw: unknown): StudioProfile {
 	delete cleanSettings.discordGainDb;
 	delete cleanSettings.voiceFxDryWet;
 	delete cleanSettings.voiceFxBypassed;
+	// Mono voice channel: absent/invalid -> ch1 duplicated to L/R.
+	if (!['left', 'right', 'stereo'].includes(cleanSettings.voiceInputChannel as string)) {
+		cleanSettings.voiceInputChannel = 'left';
+	}
 	// Freeze: legacy positional boolean[] -> slotId-keyed record, so
 	// reordering inserts while frozen restores the right slots.
 	const rawFreeze = rawSettings.mixerFrozenInsertEnabled;
