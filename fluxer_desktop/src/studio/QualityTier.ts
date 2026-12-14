@@ -65,7 +65,10 @@ export const TIER_SETTINGS: Readonly<Record<QualityTier, TierSettings>> = Object
 		sceneHeight: 1080,
 		sceneFps: 60,
 		videoBitrateKbps: 12000,
-		meterFps: 30,
+		// Mixer meters run at display rate on the high tier (2026-12-14):
+		// transform-only DOM updates coalesced to rAF in the renderer,
+		// so 60 fps is cheap; lower tiers step down as the CPU guard.
+		meterFps: 60,
 		animationsEnabled: true,
 		decorativeEffects: true,
 		previewFps: 30,
@@ -81,7 +84,7 @@ export const TIER_SETTINGS: Readonly<Record<QualityTier, TierSettings>> = Object
 		sceneHeight: 1080,
 		sceneFps: 30,
 		videoBitrateKbps: 6000,
-		meterFps: 20,
+		meterFps: 30,
 		animationsEnabled: true,
 		decorativeEffects: true,
 		previewFps: 15,
@@ -97,7 +100,7 @@ export const TIER_SETTINGS: Readonly<Record<QualityTier, TierSettings>> = Object
 		sceneHeight: 720,
 		sceneFps: 30,
 		videoBitrateKbps: 2500,
-		meterFps: 15,
+		meterFps: 20,
 		animationsEnabled: false,
 		decorativeEffects: false,
 		previewFps: 10,
@@ -358,11 +361,19 @@ export interface AppliedTierSettings extends TierCappableSettings {
 }
 
 /**
- * Caps user scene/meter values at the tier's coherent set. User values
+ * Caps user scene values at the tier's coherent set. User values
  * below the cap are kept (the tier is a ceiling, not a forced preset).
  * Software-only encoding (hwEncoder=false) preemptively caps one tier
  * lower instead of saturating every core; at 'minimum' there is no lower
  * step, so the minimum caps apply as-is.
+ *
+ * Meter fps is the exception (2026-12-14): it is tier-owned, not a
+ * user value (the manual editor was removed), so the tier's rate
+ * applies directly — a stored value from an older, slower tier table
+ * must not pin the meters — and it is NOT stepped down by the
+ * software-encode cap, because meter drawing is transform-only and
+ * unrelated to encode load. The tier itself (incl. auto-degradation
+ * under CPU pressure) remains the CPU guard.
  */
 export function applyTierToSettings(
 	settings: TierCappableSettings,
@@ -384,7 +395,7 @@ export function applyTierToSettings(
 		sceneHeight: evenWithin(settings.sceneHeight * scale, caps.sceneHeight),
 		sceneFps: Math.min(settings.sceneFps, caps.sceneFps),
 		videoBitrateKbps: Math.min(settings.videoBitrateKbps, caps.videoBitrateKbps),
-		meterFps: Math.min(settings.meterFps, caps.meterFps),
+		meterFps: TIER_SETTINGS[tier].meterFps,
 		effectiveTier,
 		softwareCapped: effectiveTier !== tier,
 		tierSettings: caps,
