@@ -28,7 +28,7 @@ export {isStudioBridgeTrack} from '@app/features/voice/studio/StudioBridgeTracks
  * while effectively muted (single-bus fold / Discord included).
  * Frames
  * arriving faster than playback are trimmed oldest-first in the
- * worklet ring to a 30 ms standing target (bounded latency, never
+ * worklet ring to a 20 ms standing target (bounded latency, never
  * blocks, never accumulates after a stall).
  *
  * Unverified on real device: worklet underrun behaviour, track source
@@ -54,13 +54,14 @@ class StudioPcmProcessor extends AudioWorkletProcessor {
 	constructor(options) {
 		super();
 		this.channels = options.processorOptions.channels;
-		// Bounded standing latency (2026-12-14): capacity 120 ms,
-		// backlog trimmed oldest-first to a 30 ms target. The old
-		// 1 s ring had no trim, so any IPC/main-thread stall became
+		// Bounded standing latency (2026-12-15): capacity 80 ms,
+		// backlog trimmed oldest-first to a 20 ms target (four
+		// 5 ms engine frames of jitter headroom). The old 1 s ring
+		// had no trim, so any IPC/main-thread stall became
 		// permanent added latency for the rest of the call.
-		this.capacity = 5760 * this.channels;
-		this.maxStanding = 2880 * this.channels; // 60 ms
-		this.targetStanding = 1440 * this.channels; // 30 ms
+		this.capacity = 3840 * this.channels;
+		this.maxStanding = 1920 * this.channels; // 40 ms
+		this.targetStanding = 960 * this.channels; // 20 ms
 		this.ring = new Float32Array(this.capacity);
 		this.write = 0;
 		this.read = 0;
