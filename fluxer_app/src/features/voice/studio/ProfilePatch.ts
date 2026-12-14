@@ -80,6 +80,11 @@ export function applyProfilePatch<T>(base: T, patch: PlainRecord | null): T {
 	return merge(base, patch) as T;
 }
 
+/** Exponential save-retry delay for attempt 1, 2, 3, ... (cap 30 s). */
+export function saveRetryDelayMs(attempt: number): number {
+	return Math.min(1000 * 2 ** Math.max(0, attempt - 1), 30_000);
+}
+
 export interface StudioSaveResult<P> {
 	ok: boolean;
 	profile: P;
