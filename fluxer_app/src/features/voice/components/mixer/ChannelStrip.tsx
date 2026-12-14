@@ -368,22 +368,7 @@ function VerticalFader({
 	const [dragging, setDragging] = useState(false);
 	const valueRef = useRef(valueDb);
 	valueRef.current = valueDb;
-	const onChangeRef = useRef(onChange);
-	onChangeRef.current = onChange;
 
-	// Wheel needs a non-passive listener so the panel does not scroll.
-	useEffect(() => {
-		const element = trackRef.current;
-		if (element == null) return;
-		const onWheel = (event: WheelEvent) => {
-			event.preventDefault();
-			const step = event.shiftKey ? 0.1 : 0.5;
-			const delta = event.deltaY < 0 ? step : -step;
-			onChangeRef.current(clamp(round1(valueRef.current + delta), -60, 12));
-		};
-		element.addEventListener('wheel', onWheel, {passive: false});
-		return () => element.removeEventListener('wheel', onWheel);
-	}, []);
 
 	const dbFromClientY = (clientY: number): number => {
 		const rect = trackRef.current?.getBoundingClientRect();
@@ -412,7 +397,7 @@ function VerticalFader({
 		const drag = dragRef.current;
 		if (drag == null) return;
 		const db = dbFromClientY(event.clientY - drag.grabOffsetPx);
-		// Gentle unity detent while dragging only (wheel/keys stay exact).
+		// Gentle unity detent while dragging only (keys stay exact).
 		onChange(Math.abs(db) <= 0.25 ? 0 : db);
 	};
 	const endDrag = () => {
@@ -665,22 +650,7 @@ function PanKnob({
 	const [panText, setPanText] = useState<string | null>(null);
 	const panCancelledRef = useRef(false);
 	const dragRef = useRef<{startY: number; startValue: number} | null>(null);
-	const valueRef = useRef(value);
-	valueRef.current = value;
-	const onChangeRef = useRef(onChange);
-	onChangeRef.current = onChange;
 
-	useEffect(() => {
-		const element = knobRef.current;
-		if (element == null) return;
-		const onWheel = (event: WheelEvent) => {
-			event.preventDefault();
-			const step = event.shiftKey ? 0.01 : 0.05;
-			onChangeRef.current(clamp(Math.round((valueRef.current + (event.deltaY < 0 ? step : -step)) * 100) / 100, -1, 1));
-		};
-		element.addEventListener('wheel', onWheel, {passive: false});
-		return () => element.removeEventListener('wheel', onWheel);
-	}, []);
 
 	const angle = clamp(value, -1, 1) * 135;
 	return (
@@ -781,23 +751,8 @@ function PreampControl({
 	const [percentText, setPercentText] = useState<string | null>(null);
 	const percentCancelledRef = useRef(false);
 	const dragRef = useRef<{startY: number; startPercent: number} | null>(null);
-	const valueRef = useRef(percent);
-	valueRef.current = percent;
-	const onChangeRef = useRef(onChange);
-	onChangeRef.current = onChange;
 	const clamped = clamp(Math.round(percent), 0, 200);
 
-	useEffect(() => {
-		const element = knobRef.current;
-		if (element == null) return;
-		const onWheel = (event: WheelEvent) => {
-			event.preventDefault();
-			const step = event.shiftKey ? 1 : 2;
-			onChangeRef.current(clamp(Math.round(valueRef.current) + (event.deltaY < 0 ? step : -step), 0, 200));
-		};
-		element.addEventListener('wheel', onWheel, {passive: false});
-		return () => element.removeEventListener('wheel', onWheel);
-	}, []);
 
 	const angle = -135 + (clamped / 200) * 270;
 	return (
@@ -1124,8 +1079,7 @@ function ParamRange(props: {label: string; value: number; min: number; max: numb
 			<span className={styles.paramLabel}>{props.label}</span>
 			<input type="range" className={styles.paramRange} aria-label={props.label} min={0} max={1000} step={1} value={Math.round(toPos(props.value)*1000)} disabled={props.disabled}
 				onChange={(e) => props.onChange(clamp(fromPos(Number(e.target.value)/1000), props.min, props.max))}
-				onClick={(e)=>{if(e.altKey) reset();}} onDoubleClick={reset}
-				onWheel={(e)=>{if(!props.disabled) props.onChange(clamp(props.value+(e.deltaY<0?props.step:-props.step)*(e.shiftKey?0.1:1),props.min,props.max));}} />
+				onClick={(e)=>{if(e.altKey) reset();}} onDoubleClick={reset} />
 			<input className={styles.paramValue} aria-label={`${props.label} value`} type="number" min={props.min} max={props.max} step={props.step} value={Number(props.value.toFixed(2))} disabled={props.disabled} onChange={(e)=>{const v=Number(e.target.value); if(Number.isFinite(v)) props.onChange(clamp(v,props.min,props.max));}} />
 			<span className={styles.paramUnit}>{props.unit ?? ''}</span>
 		</label>
@@ -1144,7 +1098,6 @@ function BuiltinHero(props:{kind:BuiltinInsertKind; params:Record<string,number|
 		<svg viewBox={`0 0 ${W} ${H}`} className={styles.paramGraph} role="img" aria-label={`${props.kind} graph`}>
 			<line x1="0" y1={H/2} x2={W} y2={H/2} className={styles.paramGrid}/><path d={path} className={styles.paramCurve}/>
 			{props.kind==='eq' && [1,2,3].map(sec=>{const f=num(`section${sec}Freq`,1000),type=num(`section${sec}Type`,1),g=type===1?num(`section${sec}GainDb`,0):0; const x=Math.log(f/20)/Math.log(1000)*W,y=H/2-clamp(g,-18,18)/18*(H/2-4); return <circle key={sec} cx={x} cy={y} r="7" className={styles.paramHandle} tabIndex={0} aria-label={`EQ ${sec} handle`}
-				onWheel={(e)=>props.onParam(`section${sec}Q`,clamp(num(`section${sec}Q`,0.707)*(e.deltaY<0?1.1:0.9),0.3,10))}
 				onPointerDown={(e)=>{const el=e.currentTarget; el.setPointerCapture(e.pointerId); const move=(ev:PointerEvent)=>{const r=(el.ownerSVGElement as SVGSVGElement).getBoundingClientRect(); const px=clamp((ev.clientX-r.left)/r.width,0,1),py=clamp((ev.clientY-r.top)/r.height,0,1); props.onParam(`section${sec}Freq`,20*Math.pow(1000,px)); if(type===1) props.onParam(`section${sec}GainDb`,clamp((0.5-py)*36,-15,15));}; const up=()=>{window.removeEventListener('pointermove',move);window.removeEventListener('pointerup',up);}; window.addEventListener('pointermove',move);window.addEventListener('pointerup',up);}}/>;})}
 			{props.kind==='gate' && <rect x="0" y={H-(num('thresholdDb',-45)+90)/90*H} width={W} height={Math.max(3,3/90*H)} className={styles.paramBand}/>}
 			{props.kind==='limiter' && <line x1="0" y1={H-(num('ceilingDb',-1)+60)/66*H} x2={W} y2={H-(num('ceilingDb',-1)+60)/66*H} className={styles.paramCeiling}/>}
@@ -2300,6 +2253,18 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 	};
 	// Shell groups are per module FILE (path), not per display name:
 	// two WaveShell versions must not merge into one picker group.
+	// Explicit insert/replace of a blacklisted plugin is a retry:
+	// clear only that plugin's entries in the same edit (undoable).
+	const clearBlacklistForChoice = (draft: MixerProfileLike, slot: {path: string; classId: string | null}) => {
+		if (draft.vst3Blacklist == null || slot.path === '') return;
+		const base = slot.path.split(/[\\/]/).pop()?.toLowerCase() ?? '';
+		draft.vst3Blacklist = draft.vst3Blacklist.filter((entry) => {
+			const e = entry.toLowerCase();
+			if (slot.classId != null && (e === slot.classId.toLowerCase() || e === `${slot.classId}|${base}`.toLowerCase())) return false;
+			if (!/waveshell/iu.test(slot.path) && e === slot.path.toLowerCase()) return false;
+			return true;
+		});
+	};
 	const shellModules = [
 		...new Map(
 			pluginCatalog
@@ -2321,10 +2286,10 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 					id: pluginChoiceId(pl),
 					name: pl.name,
 					category: pl.isWaveShell ? `WaveShell: ${mod}` : (pl.category ?? 'VST3'),
-					badge: pl.authorization?.status==='unauthorized' ? '未認証' : pl.isWaveShell ? 'WaveShell' : 'VST3',
+					badge: isBlacklisted(pl) ? '再試行可' : pl.authorization?.status==='unauthorized' ? '未認証' : pl.isWaveShell ? 'WaveShell' : 'VST3',
 					groupKey: pl.isWaveShell ? pl.path : undefined,
-					disabled: isBlacklisted(pl),
-					reason: isBlacklisted(pl) ? 'ブラックリスト（このプラグインのみ無効。シェル全体は有効）' : (pl.authorization?.guidance ?? pl.scanError ?? undefined),
+					disabled: false,
+					reason: isBlacklisted(pl) ? 'ブラックリスト登録済み（選択すると解除して再試行します。シェル全体は有効）' : (pl.authorization?.guidance ?? pl.scanError ?? undefined),
 				};
 			})
 			.sort((a, b) => a.category.localeCompare(b.category) || a.name.localeCompare(b.name)),
@@ -2828,12 +2793,12 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 						pluginCatalogError={pluginError}
 						pluginCatalogScanned={pluginScanned}
 						onScanPlugins={isVoice ? () => void scanPlugins() : undefined}
-						onInsertPlugin={isVoice ? (index, choiceId) => {const slot = makeSlot(choiceId); if (slot == null) {setEditorNote('WaveShellファイル自体は挿入できません。個別プラグインを選んでください。'); return;} edit((draft) => {const slots = draft.voiceFx.vst3Slots ?? (draft.voiceFx.vst3Slots = []); placeInsertAt(slots, index, slot, makeEmptySlot);}, true);} : undefined}
-						onReplaceInsert={isVoice ? (index, choiceId) => {const slot = makeSlot(choiceId); if (slot == null) return; edit((draft) => {const slots = draft.voiceFx.vst3Slots ?? []; if (slots[index]) slots[index] = {...slot, bypassed: slots[index].bypassed, enabled: slots[index].enabled};}, true);} : undefined}
+						onInsertPlugin={isVoice ? (index, choiceId) => {const slot = makeSlot(choiceId); if (slot == null) {setEditorNote('WaveShellファイル自体は挿入できません。個別プラグインを選んでください。'); return;} edit((draft) => {clearBlacklistForChoice(draft, slot); const slots = draft.voiceFx.vst3Slots ?? (draft.voiceFx.vst3Slots = []); placeInsertAt(slots, index, slot, makeEmptySlot);}, true);} : undefined}
+						onReplaceInsert={isVoice ? (index, choiceId) => {const slot = makeSlot(choiceId); if (slot == null) return; edit((draft) => {clearBlacklistForChoice(draft, slot); const slots = draft.voiceFx.vst3Slots ?? []; if (slots[index]) slots[index] = {...slot, bypassed: slots[index].bypassed, enabled: slots[index].enabled};}, true);} : undefined}
 						onRemoveInsert={isVoice ? (index) => edit((draft) => {const slots = draft.voiceFx.vst3Slots ?? []; removeInsertAt(slots, index, makeEmptySlot);}, true) : undefined}
 						onDuplicateInsert={isVoice ? (index) => edit((draft) => {const slots = draft.voiceFx.vst3Slots ?? []; const src = slots[index]; if (src == null || isEmptyInsertSlot(src)) return; const copy = {...JSON.parse(JSON.stringify(src)), id: `slot-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`}; const nextEmpty = slots.findIndex((x, i) => i > index && isEmptyInsertSlot(x)); placeInsertAt(slots, nextEmpty >= 0 ? nextEmpty : index + 1, copy, makeEmptySlot);}, true) : undefined}
 						onCloseInsertEditor={isVoice ? (index) => {const slot = vst3Slots[index]; if (slot == null) return; const api = (window as unknown as {fluxerStudio?: {closeEditor?: (id: string) => Promise<unknown>}}).fluxerStudio; void api?.closeEditor?.(slot.id);} : undefined}
-						onOpenInsertEditor={isVoice ? (index) => {const slot = vst3Slots[index]; if (slot == null) return; if (slot.builtinKind != null || isEmptyInsertSlot(slot)) return; const api = (window as unknown as {fluxerStudio?: {openEditor?: (id: string) => Promise<{ok: boolean; error?: string}>}}).fluxerStudio; if (api?.openEditor == null) {setEditorNote('エディタはデスクトップ版でのみ開けます。'); return;} void api.openEditor(slot.id).then((r) => setEditorNote(r.ok ? null : `エディタを開けませんでした: ${r.error ?? 'エンジン停止中／未ロードの可能性'}`)).catch((e) => setEditorNote(`エディタを開けませんでした: ${e instanceof Error ? e.message : String(e)}`));} : undefined}
+						onOpenInsertEditor={isVoice ? (index) => {const slot = vst3Slots[index]; if (slot == null) return; if (slot.builtinKind != null || isEmptyInsertSlot(slot)) return; const api = (window as unknown as {fluxerStudio?: {openEditor?: (id: string) => Promise<{ok: boolean; error?: string; note?: string}>}}).fluxerStudio; if (api?.openEditor == null) {setEditorNote('エディタはデスクトップ版でのみ開けます。'); return;} void api.openEditor(slot.id).then((r) => setEditorNote(r.ok ? (r.note ?? null) : `エディタを開けませんでした: ${r.error ?? 'エンジン停止中／未ロードの可能性'}`)).catch((e) => setEditorNote(`エディタを開けませんでした: ${e instanceof Error ? e.message : String(e)}`));} : undefined}
 						onInsertParamChange={isVoice ? (index, key, value) => edit((draft) => {const target = (draft.voiceFx.vst3Slots ?? [])[index]; if (target == null || target.builtinKind == null) return; target.builtinParams = {...builtinInsertDefaults(target.builtinKind), ...target.builtinParams, [key]: value};}) : undefined}
 						warnings={[...(silenceLine != null && isVoice ? [silenceLine] : []), ...(ioInputNote != null ? [ioInputNote] : [])]}
 						onCopyInsert={isVoice ? (fromIndex, toIndex) => edit((draft) => {const slots = draft.voiceFx.vst3Slots ?? []; const src = slots[fromIndex]; if (src == null || isEmptyInsertSlot(src)) return; placeInsertAt(slots, toIndex, {...JSON.parse(JSON.stringify(src)), id: `slot-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`}, makeEmptySlot);}, true) : undefined}
