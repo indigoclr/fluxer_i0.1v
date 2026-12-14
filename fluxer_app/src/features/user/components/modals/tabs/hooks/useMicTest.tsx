@@ -8,6 +8,7 @@ import {
 	createMicTestAudioGraph,
 	type MicTestAudioGraph,
 } from '@app/features/user/components/modals/tabs/hooks/MicTestAudioGraph';
+import {startFinalOutputMonitor, type FinalOutputMonitor} from '@app/features/user/components/modals/tabs/hooks/StudioFinalOutputMonitor';
 import {
 	acquireIdleVoiceInputSource,
 	type VoiceInputContextLease,
@@ -45,6 +46,7 @@ export const useMicTest = (settings: MicTestSettings) => {
 	const inputLeaseRef = useRef<VoiceInputContextLease | null>(null);
 	const inputVolumeRef = useRef(settings.inputVolume);
 	const graphRef = useRef<MicTestAudioGraph | null>(null);
+	const finalMonitorRef = useRef<FinalOutputMonitor | null>(null);
 	const playbackDestinationRef = useRef<MediaStreamAudioDestinationNode | null>(null);
 	const audioElementRef = useRef<HTMLAudioElement | null>(null);
 	const micStreamRef = useRef<MediaStream | null>(null);
@@ -72,11 +74,12 @@ export const useMicTest = (settings: MicTestSettings) => {
 		],
 	);
 	const updateLevel = useCallback(() => {
-		if (!graphRef.current || !timeDomainDataRef.current) {
+		const analyser = finalMonitorRef.current?.analyser ?? graphRef.current?.analyser;
+		if (!analyser || !timeDomainDataRef.current) {
 			animationFrameRef.current = requestAnimationFrame(updateLevel);
 			return;
 		}
-		graphRef.current.analyser.getFloatTimeDomainData(timeDomainDataRef.current);
+		analyser.getFloatTimeDomainData(timeDomainDataRef.current);
 		let sumOfSquares = 0;
 		for (let i = 0; i < timeDomainDataRef.current.length; i++) {
 			const sample = timeDomainDataRef.current[i];
@@ -108,6 +111,8 @@ export const useMicTest = (settings: MicTestSettings) => {
 			audioElementRef.current.srcObject = null;
 			audioElementRef.current = null;
 		}
+		finalMonitorRef.current?.stop();
+		finalMonitorRef.current = null;
 		const graph = graphRef.current;
 		graphRef.current = null;
 		graph?.dispose();
@@ -158,6 +163,22 @@ export const useMicTest = (settings: MicTestSettings) => {
 					return exhaustive;
 				}
 			}
+			// Final-output monitor (post chain/mixer/master) when the
+			// studio engine is available; standard graph is the fallback.
+			const finalMonitor = await startFinalOutputMonitor({
+				outputGain: boostedVoiceVolumePercentToTrackVolume(settings.outputVolume),
+				delaySeconds: MIC_TEST_MONITOR_DELAY_SECONDS,
+			});
+			if (finalMonitor != null && (await finalMonitor.ready) && isCurrent()) {
+				finalMonitorRef.current = finalMonitor;
+				timeDomainDataRef.current = new Float32Array(finalMonitor.analyser.fftSize);
+				setIsTesting(true);
+				activeCaptureSignatureRef.current = captureSignature;
+				updateLevel();
+				return;
+			}
+			finalMonitor?.stop();
+			if (!isCurrent()) return;
 			const profile = resolveVoiceProcessing(settings, settings.stereoMicrophone);
 			const baseAudioConstraints: MediaTrackConstraints & {voiceIsolation?: boolean} = {
 				echoCancellation: false,
@@ -278,6 +299,9 @@ export const useMicTest = (settings: MicTestSettings) => {
 			inputVolumeRef.current = settings.inputVolume;
 			void graphRef.current.configure();
 			graphRef.current.outputGain.gain.value = boostedVoiceVolumePercentToTrackVolume(settings.outputVolume);
+		}
+		if (finalMonitorRef.current) {
+			finalMonitorRef.current.outputGain.gain.value = boostedVoiceVolumePercentToTrackVolume(settings.outputVolume);
 		}
 	}, [isTesting, settings.inputVolume, settings.outputVolume]);
 	useEffect(() => {
