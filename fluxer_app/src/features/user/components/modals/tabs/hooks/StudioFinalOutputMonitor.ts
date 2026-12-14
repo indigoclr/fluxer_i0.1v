@@ -30,7 +30,7 @@ interface StudioGlobals {
 
 const WORKLET_SOURCE = `
 class FinalOutputProcessor extends AudioWorkletProcessor {
-	constructor() { super(); this.channels = 2; this.capacity = 5760 * 2; this.maxStanding = 2880 * 2; this.targetStanding = 1440 * 2; this.ring = new Float32Array(this.capacity); this.write = 0; this.read = 0; this.available = 0;
+	constructor() { super(); this.channels = 2; this.capacity = 3840 * 2; this.maxStanding = 1920 * 2; this.targetStanding = 960 * 2; this.ring = new Float32Array(this.capacity); this.write = 0; this.read = 0; this.available = 0;
 		this.port.onmessage = (e) => { const s = e.data; const usable = s.length - (s.length % 2);
 			for (let i = 0; i < usable; i++) { if (this.available >= this.capacity) { this.read = (this.read + 2) % this.capacity; this.available -= 2; }
 				this.ring[this.write] = s[i]; this.write = (this.write + 1) % this.capacity; this.available++; }
