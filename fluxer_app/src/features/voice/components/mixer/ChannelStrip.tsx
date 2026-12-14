@@ -10,21 +10,21 @@
  * tab so both surfaces edit the exact same studio profile.
  *
  * Signal order (DIRECT INPUT / voice mic strip only): input -> input
- * preamp (built-in, always present, 0-200% linear) -> insert chain
- * (built-in / VST3 mixed; the gate is a built-in insert placed
- * anywhere in the chain, not a fixed strip stage) -> pre-fader sends
- * -> mute -> fader -> post-fader sends -> output preamp (final
- * main-output trim; send levels unchanged) -> output.
+ * preamp (built-in, always present, 0-398% linear, +12.0 dB max,
+ * unity 100%) -> insert chain (built-in / VST3 mixed; the gate is a
+ * built-in insert placed anywhere in the chain, not a fixed strip
+ * stage) -> pre-fader sends -> mute -> fader -> post-fader sends ->
+ * output. There is no output preamp (removed; legacy values are
+ * migration backup only, never applied).
  * Audio processing applies to the direct input and the master only.
  * DAW share / app audio / other input strips and buses are
- * mixer-only (preamp / fader / pan / mute / solo / routing / sends):
- * they have NO insert chain or insert UI. The master strip shows
- * exactly 5 insert slots (built-in + VST3 mixed, same picker / No
- * Insert / bypass / deactivate / reorder / params / editor system);
- * signal order per destination: sends sum -> master mute/fader ->
- * master inserts -> master output preamp -> output. Master has no
- * pan (removed; legacy value is migration backup only) and only
- * the output preamp. Input and bus strips have both preamps.
+ * mixer-only (input preamp / fader / pan / mute / solo / routing /
+ * sends): they have NO insert chain or insert UI. The master strip
+ * shows exactly 5 insert slots (built-in + VST3 mixed, same picker /
+ * No Insert / bypass / deactivate / reorder / params / editor
+ * system); signal order per destination: sends sum -> master
+ * mute/fader -> master inserts -> output. Master has no pan and no
+ * preamp. Input and bus strips have the input preamp only.
  *
  * Metering: engine reports per-source levels (sources[]) plus voice/live
  * bus levels; strips use their own source level, buses use bus levels. Pre/post metering, solo-safe dimming, send
@@ -95,10 +95,10 @@ export interface MixerStripLike {
 	panLeft?: number;
 	panRight?: number;
 	legacyPanDepthDb?: number;
-	/** Built-in input preamp percent 0-200 (default/unity 100). */
+	/** Built-in input preamp percent 0-398 (+12.0 dB max; unity 100). */
 	preampPercent?: number;
-	/** Built-in output preamp percent 0-200 (default/unity 100). */
-	outputPreampPercent?: number;
+	/** Removed output preamp, migration backup only. */
+	legacyOutputPreampPercent?: number;
 	groupId?: string | null;
 	soloSafe?: boolean;
 	color?: string | null;
@@ -117,7 +117,7 @@ export interface MixerBusLike {
 	legacyPanDepthDb?: number;
 	soloSafe?: boolean;
 	preampPercent?: number;
-	outputPreampPercent?: number;
+	legacyOutputPreampPercent?: number;
 	color?: string | null;
 	inactive?: boolean;
 }
@@ -142,7 +142,7 @@ export interface MixerSettingsLike {
 	legacyMasterPan?: number;
 	panDepthDb?: number;
 	masterSoloSafe?: boolean;
-	masterOutputPreampPercent?: number;
+	legacyMasterOutputPreampPercent?: number;
 	mixerNarrow?: boolean;
 	mixerMeterMode?: 'pre' | 'post';
 	mixerPeakHold?: '3s' | 'infinite' | 'none';
@@ -236,7 +236,8 @@ export function formatDb(db: number): string {
 	return db <= -60 ? '-∞' : `${round1(db).toFixed(1)}`;
 }
 
-/** Preamp percent (0-200 linear) to dB; 0% is -inf. */
+/** Input preamp percent (0-398 linear, +12.0 dB max) to dB; 0% is -inf. */
+export const INPUT_PREAMP_MAX_PERCENT = 398;
 export function preampPercentToDb(percent: number): number {
 	return percent <= 0 ? Number.NEGATIVE_INFINITY : 20 * Math.log10(percent / 100);
 }
@@ -907,10 +908,13 @@ function PreampControl({
 	const [percentText, setPercentText] = useState<string | null>(null);
 	const percentCancelledRef = useRef(false);
 	const dragRef = useRef<{startY: number; startPercent: number} | null>(null);
-	const clamped = clamp(Math.round(percent), 0, 200);
+	const clamped = clamp(Math.round(percent), 0, INPUT_PREAMP_MAX_PERCENT);
 
 
-	const angle = -135 + (clamped / 200) * 270;
+	// Square-root taper: unity (100%) sits at knob centre even
+	// though the linear-percent range now extends to 398% (+12 dB);
+	// stored percent values (and therefore gain) are unchanged.
+	const angle = -135 + Math.sqrt(clamped / INPUT_PREAMP_MAX_PERCENT) * 270;
 	return (
 		<div className={styles.preamp} data-flx="voice.mixer.strip.preamp">
 			<div className={styles.preampHeader} data-flx="voice.mixer.strip.preamp-header">
@@ -934,7 +938,7 @@ function PreampControl({
 					tabIndex={0}
 					aria-label={label}
 					aria-valuemin={0}
-					aria-valuemax={200}
+					aria-valuemax={INPUT_PREAMP_MAX_PERCENT}
 					aria-valuenow={clamped}
 					aria-valuetext={`${clamped}% (${formatPreampDb(clamped)})`}
 					title={`${label}: ${clamped}% (${formatPreampDb(clamped)}) 内蔵・常設（Alt+クリックで100%）`}
@@ -952,7 +956,7 @@ function PreampControl({
 						const drag = dragRef.current;
 						if (drag == null) return;
 						const range = 200;
-						const nextPercent = clamp(Math.round(drag.startPercent + ((drag.startY - event.clientY) / range) * 200), 0, 200); onChange(Math.abs(nextPercent - 100) <= 1 ? 100 : nextPercent);
+						const nextPercent = clamp(Math.round(drag.startPercent + ((drag.startY - event.clientY) / range) * INPUT_PREAMP_MAX_PERCENT), 0, INPUT_PREAMP_MAX_PERCENT); onChange(Math.abs(nextPercent - 100) <= 1 ? 100 : nextPercent);
 					}}
 					onPointerUp={() => {
 						dragRef.current = null;
@@ -964,10 +968,10 @@ function PreampControl({
 						const step = event.shiftKey ? 10 : 1;
 						if (event.key === 'ArrowUp' || event.key === 'ArrowRight') {
 							event.preventDefault();
-							onChange(clamp(clamped + step, 0, 200));
+							onChange(clamp(clamped + step, 0, INPUT_PREAMP_MAX_PERCENT));
 						} else if (event.key === 'ArrowDown' || event.key === 'ArrowLeft') {
 							event.preventDefault();
-							onChange(clamp(clamped - step, 0, 200));
+							onChange(clamp(clamped - step, 0, INPUT_PREAMP_MAX_PERCENT));
 						} else if (event.key === 'Home') {
 							event.preventDefault();
 							onChange(100);
@@ -982,7 +986,7 @@ function PreampControl({
 					/>
 				</div>
 				{percentText != null ? (
-					<input autoFocus type="text" inputMode="decimal" className={styles.gainReadout} aria-label={`${label} 数値入力（0〜200%）`} value={percentText} onChange={(e) => setPercentText(e.target.value)} onBlur={() => {if (percentCancelledRef.current) {percentCancelledRef.current = false; setPercentText(null); return;} const v = Number.parseFloat(percentText); if (Number.isFinite(v)) onChange(clamp(Math.round(v), 0, 200)); setPercentText(null);}} onKeyDown={(e) => {if (e.key === 'Enter') (e.target as HTMLInputElement).blur(); if (e.key === 'Escape') {percentCancelledRef.current = true; (e.target as HTMLInputElement).blur();}}} data-flx="voice.mixer.strip.preamp-input" />
+					<input autoFocus type="text" inputMode="decimal" className={styles.gainReadout} aria-label={`${label} 数値入力（0〜398%、最大+12.0 dB）`} value={percentText} onChange={(e) => setPercentText(e.target.value)} onBlur={() => {if (percentCancelledRef.current) {percentCancelledRef.current = false; setPercentText(null); return;} const v = Number.parseFloat(percentText); if (Number.isFinite(v)) onChange(clamp(Math.round(v), 0, INPUT_PREAMP_MAX_PERCENT)); setPercentText(null);}} onKeyDown={(e) => {if (e.key === 'Enter') (e.target as HTMLInputElement).blur(); if (e.key === 'Escape') {percentCancelledRef.current = true; (e.target as HTMLInputElement).blur();}}} data-flx="voice.mixer.strip.preamp-input" />
 				) : (
 				<button type="button" className={styles.preampReadout} title="クリックで数値入力" onClick={() => setPercentText(String(clamped))} data-flx="voice.mixer.strip.preamp-readout">
 					<span className={styles.preampPercent} data-flx="voice.mixer.strip.preamp-percent">
@@ -1076,8 +1080,6 @@ export interface ChannelStripProps {
 	dimmed?: boolean;
 	/** Built-in input preamp; omit on master. */
 	inputPreamp?: {percent: number; onChange: (percent: number) => void} | null;
-	/** Built-in output preamp (all strips; master has this one only). */
-	outputPreamp?: {percent: number; onChange: (percent: number) => void} | null;
 	/** Insert section visibility; rendered for voice (direct input, 16) and master (exactly 5) only. */
 	showInserts: boolean;
 	showSends: boolean;
@@ -2391,20 +2393,6 @@ export function ChannelStrip(props: ChannelStripProps) {
 					/>
 					<span className={styles.unit} data-flx="voice.mixer.strip.unit">dB</span>
 				</div>
-				{props.outputPreamp == null && <div className={styles.preampSpacer} aria-hidden="true" />}
-				{props.outputPreamp != null && (
-					<div data-flx="voice.mixer.strip.output-preamp-wrap">
-						<PreampControl
-							percent={props.outputPreamp.percent}
-							label={`${props.name} 出力プリアンプ（メイン出力のみトリム、センドレベル不変）`}
-							title="出力プリアンプ"
-							narrowTitle="OUT PRE"
-							narrow={props.narrow}
-							clipApprox={preampClipApprox(props.outputPreamp.percent)}
-							onChange={props.outputPreamp.onChange}
-						/>
-					</div>
-				)}
 			</div>
 
 			<div className={styles.buttonRow} data-flx="voice.mixer.strip.buttons">
@@ -3805,10 +3793,6 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 							percent: strip.preampPercent ?? 100,
 							onChange: (preampPercent) => patchStrip({preampPercent}),
 						}}
-						outputPreamp={{
-							percent: strip.outputPreampPercent ?? 100,
-							onChange: (outputPreampPercent) => patchStrip({outputPreampPercent}),
-						}}
 						inserts={inserts}
 						insertNote={undefined}
 						{...(isVoice
@@ -3927,10 +3911,6 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 							percent: bus.preampPercent ?? 100,
 							onChange: (preampPercent) => patchBus({preampPercent}),
 						}}
-						outputPreamp={{
-							percent: bus.outputPreampPercent ?? 100,
-							onChange: (outputPreampPercent) => patchBus({outputPreampPercent}),
-						}}
 						inserts={[]}
 						sends={sendsFor(bus.id)}
 						sendSlotCount={sendSlotCountFor(bus.id)}
@@ -3981,13 +3961,6 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 				typeLabel="Master"
 				kind="master"
 				dimmed={anySolo && settings.masterSoloSafe === false}
-				outputPreamp={{
-					percent: settings.masterOutputPreampPercent ?? 100,
-					onChange: (masterOutputPreampPercent) =>
-						edit((draft) => {
-							draft.settings.masterOutputPreampPercent = masterOutputPreampPercent;
-						}),
-				}}
 				showSends={false}
 				inserts={masterInserts}
 				{...insertHandlers(masterSlots, masterDraftSlots, MASTER_INSERT_CAPACITY)}
