@@ -1147,6 +1147,15 @@ impl BuiltinProcessor {
             _ => 0.0,
         }
     }
+
+    /// Gate open state for the editor lamp; None for other kinds
+    /// (never fabricated for EQ / compressor / limiter).
+    pub fn gate_open(&self) -> Option<bool> {
+        match self {
+            Self::Gate(gate) => Some(gate.open && !gate.bypassed),
+            _ => None,
+        }
+    }
 }
 
 pub fn sanitize(sample: f32) -> f32 {
@@ -2343,6 +2352,10 @@ mod tests {
         assert!(gain_db.abs() < 0.5, "open gain={gain_db} dB");
         assert!(gate.gain_reduction_db() > -0.5);
         assert!(!gate.clip());
+        // Editor lamp state: gate reports open, other kinds None.
+        assert_eq!(gate.gate_open(), Some(true));
+        let comp = BuiltinProcessor::new(BuiltinParams::Compressor(CompressorParams::default()));
+        assert_eq!(comp.gate_open(), None);
 
         // Quiet sine below threshold stays at the range floor:
         // -20 dB range attenuates by 20 dB, GR reports -20.
@@ -2354,6 +2367,7 @@ mod tests {
         let gain_db = 20.0 * (rms_left(&buf) / rms_left(&input)).log10();
         assert!((gain_db - (-20.0)).abs() < 1.0, "range gain={gain_db} dB");
         assert!((gate.gain_reduction_db() - (-20.0)).abs() < 1.0);
+        assert_eq!(gate.gate_open(), Some(false));
 
         // Default -60 dB range is effectively silent.
         let mut gate = BuiltinProcessor::new(BuiltinParams::Gate(GateParams::default()));
