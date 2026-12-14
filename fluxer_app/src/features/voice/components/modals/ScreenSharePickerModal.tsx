@@ -536,7 +536,7 @@ async function patchStudioShareProfile(patch: (profile: StudioShareProfile) => v
 	patch(next);
 	// Partial update: the picker must not revert mixer/settings edits
 	// made since it loaded the profile.
-	const result = await saveProfilePatch(api, profile, next);
+	const result = await saveProfilePatch(api, profile, next, {source: 'picker'});
 	return result == null || result.ok;
 }
 
@@ -1479,7 +1479,13 @@ const ScreenSharePickerModalLoadedContent = observer(
 			(selection: AudioShareOutputSelection | null) => {
 				setAudioShareError(null);
 				void patchStudioAndRefresh((profile) => {
-					if (profile.settings) profile.settings.audioShareOutput = selection;
+					if (!profile.settings) return;
+					// Selecting from undesignated never starts sharing
+					// by itself (legacy armed enabled is cleared).
+					if (parseAudioShareOutput(profile.settings.audioShareOutput) == null) {
+						profile.settings.audioShareEnabled = false;
+					}
+					profile.settings.audioShareOutput = selection;
 				}).then((ok) => {
 					if (!ok) setAudioShareError('アウトプット指定を保存できませんでした。');
 				});
