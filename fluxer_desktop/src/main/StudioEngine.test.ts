@@ -61,19 +61,19 @@ describe('parseEngineEvent editor diagnostics', () => {
 				totalSamples: 0,
 				totalMs: 0,
 				path: {
-					captureRingMs: 15,
-					engineBlockMs: 10,
+					captureRingMs: 10,
+					engineBlockMs: 5,
 					pluginMs: 0,
 					compensationMs: 0,
 					bridgeMs: 0,
-					workletMs: 30,
-					estimatedVoiceMs: 55,
-					estimatedLiveMs: 55,
+					workletMs: 20,
+					estimatedVoiceMs: 35,
+					estimatedLiveMs: 35,
 				},
 				slots: [],
 			}),
 		);
-		expect(event).toMatchObject({type: 'latency', path: {estimatedLiveMs: 55, bridgeMs: 0}});
+		expect(event).toMatchObject({type: 'latency', path: {estimatedLiveMs: 35, bridgeMs: 0}});
 	});
 
 	it('keeps slotId on plain error events when present', () => {
