@@ -55,15 +55,16 @@ function studioGlobal(): StudioPcmGlobal | null {
 }
 
 /**
- * The bridge should run while in a call / live sharing, or while the
- * audio-share slot targets Fluxer (its Mix track is published by this
- * bridge even without screen share).
+ * The bridge should run while in a call / live sharing, or while
+ * the audio-share slot is on. Share/screen audio is a direct
+ * output bypassing mixer routing and the master; every other
+ * audio exits through Master OUT.
  */
 function bridgeWanted(state: StudioBridgeState | null): boolean {
 	if (state == null) return false;
 	if (state.activity.inCall || state.activity.liveSharing) return true;
 	const share = state.settings.audioShare;
-	return share?.enabled === true && share.destination !== 'discord';
+	return share?.enabled === true;
 }
 
 /** Report call activity to main; contained so it can never break a call. */
@@ -87,10 +88,16 @@ export function notifyStudioEncodeOverload(overload: boolean): void {
 }
 
 /** Report real screen-share publish state (source 'screen'). */
-export function notifyStudioScreenShareActive(active: boolean): void {
+export function notifyStudioScreenShareActive(active: boolean, audioDirect = false): void {
 	try {
 		const api = (window as unknown as {fluxerStudio?: StudioActivityGlobal}).fluxerStudio;
-		void api?.updateActivity?.({liveSharing: active, source: 'screen'}).catch(() => undefined);
+		void api
+			?.updateActivity?.({
+				liveSharing: active,
+				screenShareAudioDirect: active && audioDirect,
+				source: 'screen',
+			})
+			.catch(() => undefined);
 	} catch {
 		// Desktop bridge absent (web).
 	}
@@ -162,10 +169,6 @@ async function activateStudioVoice(started: StudioBridgeHandle, gen: number): Pr
 }
 
 function watchVoicePcm(started: StudioBridgeHandle, gen: number): void {
-	if (started.voiceSend === 'none') {
-		void setVoiceSendState({mode: 'standard-fallback', reason: 'studio-voice-not-published'});
-		return;
-	}
 	let timedOut = false;
 	const timer = setTimeout(() => {
 		timedOut = true;
