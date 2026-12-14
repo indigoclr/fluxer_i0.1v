@@ -286,6 +286,7 @@ interface FoundPlugin {
 	authorization?: {status: string; source: string; detail: string; guidance: string};
 	scanError?: string | null;
 	blacklistCandidate?: boolean;
+	scanDiagnostics?: string;
 }
 
 interface EngineStatus {
@@ -439,7 +440,7 @@ interface FluxerStudioApi {
 	discordOverview(guildId: string): Promise<DiscordActionResult<DiscordOverviewInfo>>;
 	discordAction(action: string, payload: unknown): Promise<DiscordActionResult<Record<string, unknown>>>;
 	discordSetReceiving(enabled: boolean): Promise<DiscordActionResult<DiscordBotStateInfo>>;
-	scanVst3(folders: Array<string>): Promise<Array<FoundPlugin>>;
+	scanVst3(folders: Array<string>, force?: boolean): Promise<Array<FoundPlugin>>;
 	updateActivity(activity: unknown): Promise<PowerPlan>;
 	powerPlan(): Promise<PowerPlan>;
 	clearBlacklist(): Promise<{profile: StudioProfile}>;
@@ -3629,7 +3630,7 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 									setScanStatus('スキャン中…（プラグイン毎に使い捨てプロセスで確認します）');
 									const folder = vst3Folder.trim();
 									void api
-										.scanVst3(folder ? [folder] : [])
+										.scanVst3(folder ? [folder] : [], true)
 										.then((found) => {
 											setFoundPlugins(found);
 											setFoundIndex(0);
@@ -3697,7 +3698,7 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 							<strong>オーソライズ情報: {sel.name}</strong>
 							<Note>メーカー: {sel.vendor || '不明'} / バージョン: {sel.version || '不明'} / 分類: {sel.subCategories || sel.category || '不明'}{sel.sdkVersion ? ` / SDK: ${sel.sdkVersion}` : ''}</Note>
 							<Note>認証状態: {auth?.status ?? 'unknown'}（{auth?.source ?? '未取得'}）</Note>
-							<Note>{auth?.detail ?? ''} {auth?.guidance ?? ''}</Note>
+							<Note>{auth?.detail ?? ''} {auth?.guidance ?? ''}</Note>{sel.scanDiagnostics ? <Note>診断: {sel.scanDiagnostics}{sel.classId ? `; resolvedClassId=${sel.classId}` : ''}</Note> : null}
 						</div>); })()}
 					<div className={styles.row}>
 						<label className={styles.label}>
