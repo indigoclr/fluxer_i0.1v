@@ -2351,11 +2351,6 @@ class MediaEngineFacade extends Store {
 		this.syncVoiceEngineV2AudioControlsFromAppState();
 	}
 
-	async toggleCameraFromKeybind(): Promise<void> {
-		const current = LocalVoiceState.getSelfVideo();
-		await this.setCameraEnabled(!current, {deviceId: VoiceSettings.getVideoDeviceId()});
-	}
-
 	private startTracking(roomOverride?: Room | null): void {
 		const room = roomOverride ?? voiceEngineV2AppConnectionHostAdapter.room;
 		if (!room) {
