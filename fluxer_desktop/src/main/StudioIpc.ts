@@ -640,9 +640,11 @@ export function registerStudioIpcHandlers(): void {
 		const scanOne = (plugin: DiscoveredPlugin): Promise<Array<ScannedPlugin>> => {
 			const fingerprint = vst3ModuleFingerprint(plugin.path);
 			const cached = lookupVst3ScanCache(scanCache, plugin.path, fingerprint);
-			if (cached != null) return Promise.resolve([...cached.plugins]);
+			// Never serve a cached failure: a WaveShell scan that timed
+			// out once (slow licence check) must retry, not stay hidden.
+			if (cached != null && cached.plugins.length > 0 && cached.plugins.every((entry) => entry.scanError == null && entry.classId != null)) return Promise.resolve([...cached.plugins]);
 			return new Promise<Array<ScannedPlugin>>((resolve) => {
-				execFile(binary, ['scan', plugin.path], {timeout: 15000, windowsHide: true}, (error, stdout) => {
+				execFile(binary, ['scan', plugin.path], {timeout: /waveshell/iu.test(plugin.path) ? 60000 : 15000, maxBuffer: 16 * 1024 * 1024, windowsHide: true}, (error, stdout) => {
 					let result: Array<ScannedPlugin>;
 					try {
 						const parsed = JSON.parse(stdout) as {
@@ -654,7 +656,7 @@ export function registerStudioIpcHandlers(): void {
 							}>;
 							error?: string;
 						};
-						if (error == null && (parsed.classes?.length ?? 0) > 0) {
+						if ((parsed.classes?.length ?? 0) > 0) {
 							result = expandScannedPluginClasses(plugin, parsed.classes);
 						} else {
 							result = [
@@ -670,7 +672,8 @@ export function registerStudioIpcHandlers(): void {
 							{...plugin, scanError: 'scan output unreadable', blacklistCandidate: error != null},
 						];
 					}
-					if (fingerprint != null) {
+					// Cache successes only; errors/timeouts retry next scan.
+					if (fingerprint != null && result.length > 0 && result.every((entry) => entry.scanError == null && entry.classId != null)) {
 						scanCache = storeVst3ScanCache(scanCache, plugin.path, fingerprint, result);
 					}
 					resolve(result);
