@@ -11,7 +11,7 @@ import {clsx} from 'clsx';
 import {AnimatePresence, motion} from 'framer-motion';
 import {observer} from 'mobx-react-lite';
 import type React from 'react';
-import {useCallback, useId, useState} from 'react';
+import {useCallback, useEffect, useId, useState} from 'react';
 
 export interface AccordionProps {
 	id: string;
@@ -65,6 +65,16 @@ export const Accordion: React.FC<AccordionProps> = observer(
 			onExpandedChange?.(newExpanded);
 		}, [anchor, expanded, isControlled, onExpandedChange]);
 		const transition = reducedMotion ? INSTANT_TRANSITION : EXPAND_TRANSITION;
+	useEffect(() => {
+		if (isControlled) return;
+		const handleOpenSection = (event: Event) => {
+			if ((event as CustomEvent<string>).detail === id) {
+				setInternalExpanded(true);
+			}
+		};
+		window.addEventListener('fluxer:settings-open-section', handleOpenSection);
+		return () => window.removeEventListener('fluxer:settings-open-section', handleOpenSection);
+	}, [id, isControlled]);
 		return (
 			<div className={clsx(styles.accordion, className)} id={id} data-flx="ui.accordion.accordion.accordion">
 				<div className={styles.headerRow} data-flx="ui.accordion.accordion.header-row">
