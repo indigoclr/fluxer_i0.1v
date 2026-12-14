@@ -13,8 +13,8 @@
 //! - stdin:  JSON-lines commands (configure / activity / open-editor /
 //!   ping / shutdown)
 //! - stderr: JSON-lines events (ready / levels / silence-warning /
-//!   latency / latency-diagnostics / load-failed /
-//!   plugin-crashed / error / pong)
+//!   latency / latency-diagnostics / load-failed / plugin-loaded /
+//!   editor-opened / editor-closed / editor-failed / error / pong)
 //! - stdout: binary PCM frames 'FXP1' (bus 0 = voice mono,
 //!   bus 1 = Fluxer live stereo, bus 2 = direct share audio
 //!   stereo (bypasses mixer routing/master), bus 253 = Discord
@@ -27,7 +27,7 @@
 //!
 //! Power: idle activity stops all capture, unloads every VST3 plugin
 //! and drops every built-in insert processor (EQ/compressor/limiter/
-//! gate are direct DSP nodes in the same chain, not VST3 modules:
+//! gate/gain are direct DSP nodes in the same chain, not VST3 modules:
 //! no scan, helper, classId or blacklist; load instantly, 0 latency).
 //! There is no fixed strip/bus gate; gating is a gate insert.
 //! Electron additionally stops this process after the grace period, so
@@ -54,7 +54,7 @@ use dsp::{
 };
 use graph::MixerGraph;
 use std::collections::HashMap;
-use std::io::{BufRead, Read, Write};
+use std::io::{BufRead, Write};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use vst3::LoadedPlugin;
@@ -221,9 +221,9 @@ fn editor_slot_position(slots: &[config::SlotConfig], capacity: usize, slot_id: 
 /// Ensure a config-known slot exists in the live chain.
 ///
 /// Editor requests can arrive in the same tick as the configure
-/// that inserted/re-pointed the slot, while chain rebuild is
-/// deferred behind an unrelated preload. The old code then
-/// reported `unknown-slot` for a perfectly valid mixer slot.
+/// that inserted/re-pointed the slot, before the audio loop has
+/// rebuilt the chain. The old code then reported
+/// `unknown-slot` for a perfectly valid mixer slot.
 /// Insert a dry placeholder at the configured position instead;
 /// the normal editor path preloads it and retries, and the next
 /// rebuild preserves/replaces it by slot id + signature.
@@ -302,6 +302,117 @@ fn apply_master_stage(
     }
     if let Some((_, live)) = master_chains.iter_mut().find(|(candidate, _)| *candidate == dest) {
         process_chain(live, buffer, meters_visible, events);
+    }
+}
+
+/// Replicate master editor parameter edits to every destination
+/// copy. The editor opens the fluxer-live instance, and each
+/// destination (Voice / Live / Monitor) runs its own instance of
+/// the same slot so stateful processing stays coherent; without
+/// replication a tweak in the editor was audible only on the
+/// Live subset and the master insert looked ineffective on
+/// Voice / Discord / mic-test (which carry the Voice copy).
+/// Edits are drained from the live copy before it processes and
+/// re-queued to all copies including itself, so every copy
+/// applies the same absolute values on the same block. A
+/// bypassed live slot is skipped: its queue keeps accumulating
+/// and replicates on the first unbypassed block instead of
+/// re-applying the same edits every block.
+fn sync_master_param_edits(master_chains: &mut MasterChains) {
+    let mut edits_by_slot: Vec<(String, Vec<(u32, f64)>)> = Vec::new();
+    if let Some((_, live)) = master_chains
+        .iter_mut()
+        .find(|(candidate, _)| *candidate == "fluxer-live")
+    {
+        for slot in live.iter_mut() {
+            if slot.bypassed {
+                continue;
+            }
+            if let Some(plugin) = &mut slot.plugin {
+                let edits = plugin.take_param_edits();
+                if !edits.is_empty() {
+                    edits_by_slot.push((slot.slot_id.clone(), edits));
+                }
+            }
+        }
+    }
+    if edits_by_slot.is_empty() {
+        return;
+    }
+    for (_, live) in master_chains.iter_mut() {
+        for slot in live.iter_mut() {
+            if let Some((_, edits)) = edits_by_slot
+                .iter()
+                .find(|(slot_id, _)| slot_id == &slot.slot_id)
+            {
+                if let Some(plugin) = &mut slot.plugin {
+                    plugin.queue_param_edits(edits);
+                }
+            }
+        }
+    }
+}
+
+/// Mark slots whose external instance is still loading (preload
+/// pending) as not failed: the immediate rebuild leaves them dry
+/// placeholders, and reporting them failed while a slow/licensing
+/// plug-in loads would mislead the UI into a load error.
+fn mark_preload_loading(
+    chain: &mut [ChainSlot],
+    dest: Option<&str>,
+    needed: &[(String, config::SlotConfig)],
+) {
+    for slot in chain.iter_mut() {
+        if needed
+            .iter()
+            .any(|(key, _)| key == &preload_key(dest, &slot.slot_id))
+        {
+            slot.failed = false;
+        }
+    }
+}
+
+/// Mark requested preload slots failed when the preload itself
+/// died (thread spawn failure / preload thread terminated):
+/// otherwise they would stay dry "loading" forever with no error.
+fn mark_preload_failed(
+    chain: &mut Vec<ChainSlot>,
+    master_chains: &mut MasterChains,
+    requested_keys: &[String],
+    events: &EventSink,
+    reason: &str,
+) {
+    let mut reported: Vec<String> = Vec::new();
+    for key in requested_keys {
+        let (dest, slot_id) = if let Some(rest) = key.strip_prefix("master:") {
+            match rest.split_once(':') {
+                Some((dest, slot_id)) => (Some(dest.to_string()), slot_id.to_string()),
+                None => (None, key.clone()),
+            }
+        } else {
+            (None, key.clone())
+        };
+        let target: Option<&mut Vec<ChainSlot>> = match &dest {
+            Some(dest) => master_chains
+                .iter_mut()
+                .find(|(candidate, _)| candidate == dest)
+                .map(|(_, live)| live),
+            None => Some(chain),
+        };
+        if let Some(slot) = target.and_then(|live| {
+            live.iter_mut()
+                .find(|slot| slot.slot_id == slot_id && slot.plugin.is_none())
+        }) {
+            slot.failed = true;
+        }
+        if !reported.contains(&slot_id) {
+            reported.push(slot_id.clone());
+            events(serde_json::json!({
+                "type": "load-failed",
+                "slotId": slot_id,
+                "reason": reason,
+            }));
+        }
     }
 }
 
@@ -664,7 +775,6 @@ fn emit_latency(
         "type": "latency",
         "totalSamples": total_latency,
         "totalMs": plugin_ms,
-        "masterSamples": master_latency,
         "path": {
             "captureRingMs": 10.0,
             "engineBlockMs": 5.0,
@@ -701,8 +811,9 @@ fn emit_latency(
 
 type PreloadResult = HashMap<String, (String, LoadedPlugin)>;
 
-/// Load VST3 slots on a side thread (dry/previous audio keeps
-/// passing). Entries are (preload key, slot): the key namespaces
+/// Load VST3 slots on a side thread (the chain already rebuilt
+/// immediately; missing slots pass dry until they attach).
+/// Entries are (preload key, slot): the key namespaces
 /// master-chain copies per destination while load-failed events
 /// still report the real slot id. Preloaded plugins carry their
 /// slot signature (path|classId) so a config change during preload
@@ -806,7 +917,7 @@ fn audio_loop(
     // Identity of the config whose live slot params/bypass were
     // last synced into the chains (see sync_chain_live).
     let mut live_synced_config: Option<Arc<EngineConfig>> = None;
-    let mut silence = SilenceDetector::new(-70.0, 3000);
+    let mut silence = SilenceDetector::new();
     let mut silence_warned = false;
     // Source id the aggregate silence warning is reported under
     // (first captured mixer input), so clearing it targets the
@@ -815,11 +926,11 @@ fn audio_loop(
     // Post-master PTT gate ramp state (None = snap on first block).
     let mut push_to_talk_ramp_step: Option<u16> = None;
     let mut push_to_talk_send_live = false;
-    // Last-applied (silence threshold, warn-after, latency
-    // compensation): settings-only changes bump neither the capture
-    // nor the chain version, so without this check they only took
-    // effect on the next unrelated capture/chain rebuild.
-    let mut applied_silence_latency: (f32, u64, f32) = (-70.0, 3000, 0.0);
+    // Last-applied latency compensation: a settings-only change
+    // bumps neither the capture nor the chain version, so without
+    // this check it only took effect on the next unrelated
+    // capture/chain rebuild.
+    let mut applied_latency_compensation_ms: f32 = 0.0;
     let mut live_delay = DelayLine::new(48_000);
     // Direct (master-bypass) Discord portion gets its own delay
     // state so it never shares the master-bound portion's line.
@@ -833,9 +944,10 @@ fn audio_loop(
     let mut share_direct_block = vec![0.0f32; BLOCK_FRAMES * 2];
     let mut input_part = vec![0.0f32; BLOCK_FRAMES * 2];
     let mut self_capture_warned = false;
-    // VST3 preload: new/changed plugins load on a side thread while
-    // the previous chain (or dry audio) keeps passing; the swap
-    // happens at a block boundary when loading finishes.
+    // VST3 preload: new/changed plugins load on a side thread;
+    // chains rebuild immediately with dry placeholders for the
+    // missing slots (built-ins effective at once) and the loaded
+    // instances attach at a block boundary when loading finishes.
     let mut preload_rx: Option<(
         Vec<(String, String)>,
         std::sync::mpsc::Receiver<PreloadResult>,
@@ -897,28 +1009,19 @@ fn audio_loop(
             )
         };
 
-        // Immediate settings: latency compensation and the silence
-        // detector apply on the next tick after a configure, even
-        // when nothing capture/chain-relevant changed. emit_latency
-        // also moves the live delay line and re-reports the path.
-        let silence_latency = (
-            config.settings.silence_threshold_db,
-            config.settings.silence_warn_after_ms,
-            config.settings.latency_compensation_ms,
-        );
-        if silence_latency != applied_silence_latency {
-            let latency_changed = silence_latency.2 != applied_silence_latency.2;
-            applied_silence_latency = silence_latency;
-            silence.configure(silence_latency.0, silence_latency.1);
-            if latency_changed {
-                emit_latency(
-                    &chain,
-                    master_report_chain(&master_chains),
-                    &config,
-                    &events,
-                    &mut live_delay,
-                );
-            }
+        // Immediate setting: latency compensation applies on the
+        // next tick after a configure, even when nothing
+        // capture/chain-relevant changed. emit_latency also moves
+        // the live delay line and re-reports the path.
+        if config.settings.latency_compensation_ms != applied_latency_compensation_ms {
+            applied_latency_compensation_ms = config.settings.latency_compensation_ms;
+            emit_latency(
+                &chain,
+                master_report_chain(&master_chains),
+                &config,
+                &events,
+                &mut live_delay,
+            );
         }
 
         // Routing-aware capture need (track-off releases capture;
@@ -935,7 +1038,6 @@ fn audio_loop(
             captures.generation = capture_version;
             captures.stop_all();
             mic_ring.clear();
-            silence.configure(config.settings.silence_threshold_db, config.settings.silence_warn_after_ms);
             if voice_needed {
                 captures.mic = Some(spawn_capture(
                     CaptureKind::Endpoint {
@@ -1047,10 +1149,6 @@ fn audio_loop(
                         }
                     }
                     emit_latency(&chain, master_report_chain(&master_chains), &config, &events, &mut live_delay);
-                    silence.configure(
-                        config.settings.silence_threshold_db,
-                        config.settings.silence_warn_after_ms,
-                    );
                     // Slots added/re-pointed while this preload ran
                     // were not in its request list: queue them now
                     // instead of leaving them dry until the next
@@ -1067,12 +1165,38 @@ fn audio_loop(
                             })
                             .collect();
                     if !missing.is_empty() {
+                        let missing_keys: Vec<String> =
+                            missing.iter().map(|(key, _)| key.clone()).collect();
                         preload_rx = spawn_preload(missing, &events);
+                        if preload_rx.is_none() {
+                            mark_preload_failed(
+                                &mut chain,
+                                &mut master_chains,
+                                &missing_keys,
+                                &events,
+                                "could not spawn the plug-in preload thread",
+                            );
+                        }
                     }
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    preload_rx = None;
+                    // Preload thread died without reporting (panic
+                    // in vendor load code): the requested slots
+                    // must surface as failed, not stay dry and
+                    // "loading" forever. The chains were already
+                    // rebuilt immediately, so built-ins and loaded
+                    // slots keep processing.
+                    let (requested, _) = preload_rx.take().unwrap();
+                    let keys: Vec<String> =
+                        requested.iter().map(|(key, _)| key.clone()).collect();
+                    mark_preload_failed(
+                        &mut chain,
+                        &mut master_chains,
+                        &keys,
+                        &events,
+                        "preload thread terminated before reporting a result",
+                    );
                 }
             }
         }
@@ -1081,39 +1205,59 @@ fn audio_loop(
             // Which VST3 slots need a (re)load? Reusable live
             // instances and built-ins rebuild instantly.
             let needed = needed_preload(&config, voice_needed, master_needed, &chain, &master_chains);
-            if needed.is_empty() {
-                let mut preloaded = HashMap::new();
-                let editor_keep: Vec<String> = pending_editors
-                    .iter()
-                    .cloned()
-                    .chain(chain.iter().filter(|slot| slot.plugin.as_ref().is_some_and(|plugin| plugin.has_editor())).map(|slot| slot.slot_id.clone()))
-                    .chain(master_chains.iter().flat_map(|(_, live)| live.iter()).filter(|slot| slot.plugin.as_ref().is_some_and(|plugin| plugin.has_editor())).map(|slot| slot.slot_id.clone()))
-                    .collect();
-                (chain, master_chains) = rebuild_all_chains(
-                    &config,
-                    voice_needed,
-                    master_needed,
-                    &editor_keep,
-                    &events,
-                    std::mem::take(&mut chain),
-                    std::mem::take(&mut master_chains),
-                    &mut preloaded,
-                );
-                emit_latency(&chain, master_report_chain(&master_chains), &config, &events, &mut live_delay);
-                silence.configure(
-                    config.settings.silence_threshold_db,
-                    config.settings.silence_warn_after_ms,
-                );
-            } else if preload_rx.is_none() {
-                // Dry pass: keep the current chains processing while
-                // the preload thread loads. A slow/licensing plugin
-                // can never silence or stall the call.
+            // Rebuild immediately, even while external slots are
+            // still loading: built-in inserts (master A-E
+            // included), reorders, removals and reusable instances
+            // take effect on this block. The previous behaviour
+            // deferred the whole rebuild behind the preload, so a
+            // slow/licensing/hung plug-in load made every newly
+            // inserted built-in (and every other structural edit)
+            // ineffective until the load finished. Missing
+            // external slots pass dry as loading placeholders and
+            // attach at preload completion; only the slot being
+            // replaced goes dry during its load, never the call.
+            let editor_keep: Vec<String> = pending_editors
+                .iter()
+                .cloned()
+                .chain(chain.iter().filter(|slot| slot.plugin.as_ref().is_some_and(|plugin| plugin.has_editor())).map(|slot| slot.slot_id.clone()))
+                .chain(master_chains.iter().flat_map(|(_, live)| live.iter()).filter(|slot| slot.plugin.as_ref().is_some_and(|plugin| plugin.has_editor())).map(|slot| slot.slot_id.clone()))
+                .collect();
+            let mut preloaded = HashMap::new();
+            (chain, master_chains) = rebuild_all_chains(
+                &config,
+                voice_needed,
+                master_needed,
+                &editor_keep,
+                &events,
+                std::mem::take(&mut chain),
+                std::mem::take(&mut master_chains),
+                &mut preloaded,
+            );
+            if !needed.is_empty() {
+                mark_preload_loading(&mut chain, None, &needed);
+                for (dest, live) in master_chains.iter_mut() {
+                    mark_preload_loading(live, Some(dest), &needed);
+                }
+            }
+            emit_latency(&chain, master_report_chain(&master_chains), &config, &events, &mut live_delay);
+            if !needed.is_empty() && preload_rx.is_none() {
+                let needed_keys: Vec<String> =
+                    needed.iter().map(|(key, _)| key.clone()).collect();
                 preload_rx = spawn_preload(needed, &events);
+                if preload_rx.is_none() {
+                    mark_preload_failed(
+                        &mut chain,
+                        &mut master_chains,
+                        &needed_keys,
+                        &events,
+                        "could not spawn the plug-in preload thread",
+                    );
+                }
             }
             // If a preload is already running for an older config,
             // its completion rebuild uses the latest config and
-            // re-queues any still-missing slots; dry audio passes
-            // meanwhile.
+            // re-queues any still-missing slots; the immediate
+            // rebuild above already applied everything else.
         }
         // Live slot sync: parameter/bypass-only configures bump
         // neither capture nor chain version, so apply them to the
@@ -1513,30 +1657,22 @@ fn audio_loop(
                     graph_inputs.insert(source_id.clone(), input_part.clone());
                 }
             }
-            if config.settings.silence_warning_enabled {
-                let warning = any_capture && silence.observe(&mixer_raw_block, now_ms);
-                if warning != silence_warned {
-                    silence_warned = warning;
-                    events(serde_json::json!({
-                        "type": "silence-warning",
-                        "source": silence_source.clone().unwrap_or_else(|| "input-1".to_string()),
-                        "silent": warning,
-                        "message": if warning {
-                            "入力が無音です。対象アプリがASIO出力の場合、WASAPIループバックでは取得できません。オーディオインターフェースのループバック入力ペアを選択してください。"
-                        } else if any_capture {
-                            "入力の音声を検出しました。"
-                        } else {
-                            "入力は停止中です。"
-                        },
-                    }));
-                }
-            } else if silence_warned {
-                silence_warned = false;
+            // Silence warning is always on (fixed threshold/delay
+            // in dsp::SilenceDetector; no profile toggle).
+            let warning = any_capture && silence.observe(&mixer_raw_block, now_ms);
+            if warning != silence_warned {
+                silence_warned = warning;
                 events(serde_json::json!({
                     "type": "silence-warning",
                     "source": silence_source.clone().unwrap_or_else(|| "input-1".to_string()),
-                    "silent": false,
-                    "message": "無音警告は無効です。",
+                    "silent": warning,
+                    "message": if warning {
+                        "入力が無音です。対象アプリがASIO出力の場合、WASAPIループバックでは取得できません。オーディオインターフェースのループバック入力ペアを選択してください。"
+                    } else if any_capture {
+                        "入力の音声を検出しました。"
+                    } else {
+                        "入力は停止中です。"
+                    },
                 }));
             }
         } else if silence_warned {
@@ -1662,6 +1798,9 @@ fn audio_loop(
         // Separate Voice + Live tracks (fixed ON): each subset
         // passes the master stage (own insert instance set, same
         // settings), so stateful master plug-ins stay coherent.
+        // Editor tweaks land on the Live copy first; replicate
+        // them to Voice / Monitor copies before any subset runs.
+        sync_master_param_edits(&mut master_chains);
         apply_master_stage(&mut master_chains, "fluxer-voice", &mut voice_post, &config, activity.meters_visible, &events);
         apply_master_stage(&mut master_chains, "fluxer-live", &mut live_post, &config, activity.meters_visible, &events);
         // PTT behind the master: gate both subsets together so
@@ -2061,7 +2200,6 @@ fn capture_kind_for(
                 ) {
                     Ok(()) => Some(CaptureKind::ProcessLoopback {
                         target_process_id: target,
-                        exclude_tree: false,
                     }),
                     Err(message) => {
                         events(serde_json::json!({
@@ -2135,8 +2273,8 @@ fn audio_share_capture_kind(config: &EngineConfig, events: &EventSink) -> Option
 /// VST3 instances are preserved across a rebuild when slot id and
 /// path|classId signature match (reorder / built-in tweak never
 /// reloads a plugin). New or changed VST3 slots are loaded by the
-/// preload thread while dry/previous audio passes, then swapped in
-/// at a block boundary via `preloaded`. Everything else in `old`
+/// preload thread while that slot passes dry, then attached at
+/// a block boundary via `preloaded`. Everything else in `old`
 /// is dropped
 /// here. Total chain latency is recalculated and reported by the
 /// caller after every rebuild (built-ins contribute 0).
@@ -2493,11 +2631,6 @@ fn process_chain(chain: &mut [ChainSlot], block: &mut [f32], meters_visible: boo
     }
 }
 
-// Keep Read in scope for stdin lock lines on all platforms.
-#[allow(dead_code)]
-fn _unused_read<R: Read>(_: R) {}
-
-
 #[cfg(test)]
 mod editor_slot_tests {
     use super::*;
@@ -2520,7 +2653,7 @@ mod editor_slot_tests {
     fn editor_request_before_chain_rebuild_gets_placeholder_not_unknown() {
         let mut config = EngineConfig::default();
         config.slots = vec![slot("old"), slot("new")];
-        // Chain still reflects the previous config (preload deferred).
+        // Chain still reflects the previous config (rebuild pending).
         let mut chain = vec![ChainSlot {
             slot_id: "old".into(),
             signature: slot_signature(&config.slots[0]),
@@ -2545,6 +2678,202 @@ mod editor_slot_tests {
         // Idempotent: a retry never duplicates the slot.
         assert!(ensure_editor_chain_slot(&mut chain, &config.slots, 16, "new"));
         assert_eq!(chain.len(), 2);
+    }
+
+    #[test]
+    fn master_inserts_a_to_e_process_every_destination() {
+        // Regression: master inserts (built-in + external, empty
+        // wells keeping positions) must audibly process Voice,
+        // Live and Monitor subsets alike. A closed gate at B
+        // (threshold 0 dB, range -60) silences a -6 dB block; the
+        // external slot at C must attach from preload per
+        // destination, unbypassed.
+        let profile = serde_json::json!({
+            "settings": {"masterGainDb": 0, "masterMuted": false},
+            "masterInserts": [
+                {"id": "well-a", "empty": true},
+                {"id": "m-gate", "name": "Gate", "path": "", "classId": null,
+                 "enabled": true, "bypassed": false, "builtinKind": "gate",
+                 "builtinParams": {"thresholdDb": 0, "rangeDb": -60}},
+                {"id": "m-ext", "name": "Ext", "path": "C:/VST3/Ext.vst3",
+                 "classId": "0123456789ABCDEF0123456789ABCDEF",
+                 "enabled": true, "bypassed": false},
+                {"id": "well-d", "empty": true},
+                {"id": "well-e", "empty": true}
+            ]
+        });
+        let config = EngineConfig::from_profile(&profile);
+        assert_eq!(config.master_slots.len(), 2);
+        let events: EventSink = Arc::new(|_| {});
+        // LoadedPlugin cannot be fabricated on Windows; there the
+        // external attach path is covered by needed_preload keys
+        // below instead of a preloaded instance.
+        #[cfg(not(windows))]
+        let mut preloaded: PreloadResult = graph::DESTINATIONS
+            .iter()
+            .map(|dest| {
+                (
+                    preload_key(Some(dest), "m-ext"),
+                    (
+                        slot_signature(&config.master_slots[1]),
+                        LoadedPlugin {
+                            latency_samples: 0,
+                            param_edits: Vec::new(),
+                        },
+                    ),
+                )
+            })
+            .collect();
+        #[cfg(windows)]
+        let mut preloaded: PreloadResult = PreloadResult::new();
+        let needed = needed_preload(&config, true, true, &[], &empty_master_chains());
+        assert_eq!(needed.len(), 3, "one external instance per destination");
+        assert!(needed.iter().all(|(key, _)| key.starts_with("master:")));
+        let (_chain, mut master_chains) = rebuild_all_chains(
+            &config,
+            true,
+            true,
+            &[],
+            &events,
+            Vec::new(),
+            empty_master_chains(),
+            &mut preloaded,
+        );
+        for dest in graph::DESTINATIONS {
+            let live = &master_chains.iter().find(|(candidate, _)| *candidate == dest).unwrap().1;
+            assert_eq!(live.len(), 2, "{dest}");
+            assert!(live[0].builtin_processor.is_some() && !live[0].bypassed, "{dest} gate");
+            #[cfg(not(windows))]
+            assert!(live[1].plugin.is_some() && !live[1].bypassed, "{dest} external");
+            let mut buffer = vec![0.5f32; BLOCK_FRAMES * 2];
+            apply_master_stage(&mut master_chains, dest, &mut buffer, &config, true, &events);
+            assert!(
+                buffer.iter().all(|sample| sample.abs() < 0.001),
+                "{dest} master gate must silence the block, got {}",
+                buffer[0]
+            );
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn fabricated_master_chains() -> (EngineConfig, MasterChains) {
+        let profile = serde_json::json!({
+            "settings": {"masterGainDb": 0, "masterMuted": false},
+            "masterInserts": [
+                {"id": "m-gate", "name": "Gate", "path": "", "classId": null,
+                 "enabled": true, "bypassed": false, "builtinKind": "gate",
+                 "builtinParams": {"thresholdDb": 0, "rangeDb": -90}},
+                {"id": "m-ext", "name": "Ext", "path": "C:/VST3/Ext.vst3",
+                 "classId": "0123456789ABCDEF0123456789ABCDEF",
+                 "enabled": true, "bypassed": false}
+            ]
+        });
+        let config = EngineConfig::from_profile(&profile);
+        let events: EventSink = Arc::new(|_| {});
+        let mut preloaded: PreloadResult = graph::DESTINATIONS
+            .iter()
+            .map(|dest| {
+                (
+                    preload_key(Some(dest), "m-ext"),
+                    (
+                        slot_signature(&config.master_slots[1]),
+                        LoadedPlugin {
+                            latency_samples: 0,
+                            param_edits: Vec::new(),
+                        },
+                    ),
+                )
+            })
+            .collect();
+        let (_chain, master_chains) = rebuild_all_chains(
+            &config, true, true, &[], &events,
+            Vec::new(), empty_master_chains(), &mut preloaded,
+        );
+        (config, master_chains)
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn master_editor_param_edits_replicate_to_every_destination() {
+        // The editor drives the fluxer-live copy; a tweak must
+        // reach the Voice and Monitor copies on the same block,
+        // or the master insert sounds ineffective everywhere
+        // except the Live subset.
+        let (_config, mut master_chains) = fabricated_master_chains();
+        let edits = vec![(7u32, 0.25f64), (9u32, 0.75f64)];
+        for (dest, live) in master_chains.iter_mut() {
+            if *dest == "fluxer-live" {
+                live[1].plugin.as_mut().unwrap().queue_param_edits(&edits);
+            }
+        }
+        sync_master_param_edits(&mut master_chains);
+        for (dest, live) in master_chains.iter_mut() {
+            assert_eq!(
+                live[1].plugin.as_mut().unwrap().take_param_edits(),
+                edits,
+                "{dest} copy must receive the editor edits"
+            );
+        }
+        // Bypassed editor copy: edits stay queued (not replicated
+        // repeatedly) until the slot is unbypassed.
+        for (dest, live) in master_chains.iter_mut() {
+            if *dest == "fluxer-live" {
+                live[1].bypassed = true;
+                live[1].plugin.as_mut().unwrap().queue_param_edits(&edits);
+            }
+        }
+        sync_master_param_edits(&mut master_chains);
+        for (dest, live) in master_chains.iter_mut() {
+            let queued = live[1].plugin.as_mut().unwrap().take_param_edits();
+            if *dest == "fluxer-live" {
+                assert_eq!(queued, edits, "bypassed editor copy keeps its edits");
+            } else {
+                assert!(queued.is_empty(), "{dest} must not re-receive edits while bypassed");
+            }
+        }
+    }
+
+    #[test]
+    fn master_builtin_effective_while_external_still_loading() {
+        // Immediate rebuild: with the external master slot not
+        // yet loaded (empty preload map), the built-in gate at
+        // range -inf already silences every destination, and the
+        // external placeholder is loading, not failed, once
+        // marked. Deferring the rebuild behind the preload made
+        // the built-in ineffective until the load finished.
+        let profile = serde_json::json!({
+            "settings": {"masterGainDb": 0, "masterMuted": false},
+            "masterInserts": [
+                {"id": "m-gate", "name": "Gate", "path": "", "classId": null,
+                 "enabled": true, "bypassed": false, "builtinKind": "gate",
+                 "builtinParams": {"thresholdDb": 0, "rangeDb": -90}},
+                {"id": "m-ext", "name": "Ext", "path": "C:/VST3/Ext.vst3",
+                 "classId": "0123456789ABCDEF0123456789ABCDEF",
+                 "enabled": true, "bypassed": false}
+            ]
+        });
+        let config = EngineConfig::from_profile(&profile);
+        let events: EventSink = Arc::new(|_| {});
+        let needed = needed_preload(&config, true, true, &[], &empty_master_chains());
+        assert_eq!(needed.len(), 3);
+        let mut preloaded: PreloadResult = HashMap::new();
+        let (_chain, mut master_chains) = rebuild_all_chains(
+            &config, true, true, &[], &events,
+            Vec::new(), empty_master_chains(), &mut preloaded,
+        );
+        for (dest, live) in master_chains.iter_mut() {
+            mark_preload_loading(live, Some(dest), &needed);
+            assert!(live[0].builtin_processor.is_some() && !live[0].bypassed, "{dest}");
+            assert!(live[1].plugin.is_none() && !live[1].failed, "{dest} loading, not failed");
+        }
+        for dest in graph::DESTINATIONS {
+            let mut buffer = vec![0.5f32; BLOCK_FRAMES * 2];
+            apply_master_stage(&mut master_chains, dest, &mut buffer, &config, true, &events);
+            assert!(
+                buffer.iter().all(|sample| *sample == 0.0),
+                "{dest} gate at range -inf must silence exactly"
+            );
+        }
     }
 
     #[test]
