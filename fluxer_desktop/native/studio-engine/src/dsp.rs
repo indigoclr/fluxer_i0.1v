@@ -1175,6 +1175,19 @@ pub fn db_to_gain(db: f32) -> f32 {
     10f32.powf(db / 20.0)
 }
 
+/// Fader gain: -60 dB is the bottom of fader travel and is
+/// displayed as -inf, so it must be exact silence (a plain
+/// db_to_gain(-60) still leaks at -60 dB). Route/send gains
+/// already treat -60 as silent in the graph; strip, bus and
+/// master faders share the same convention.
+pub fn fader_gain_db(db: f32) -> f32 {
+    if db <= -60.0 {
+        0.0
+    } else {
+        db_to_gain(db)
+    }
+}
+
 /// Balance pan law for stereo sources, identical to Mixer.ts panGains:
 /// centre is unity on both sides, turning toward one side attenuates
 /// the other to silence at the extreme, favoured side never boosted
@@ -1338,7 +1351,7 @@ pub fn mix_strip(strip: &Strip, any_solo: bool, input: &[f32], out: &mut [f32]) 
     if strip.inactive || strip.muted || (any_solo && !strip.solo && !strip.solo_safe) {
         return;
     }
-    let gain = db_to_gain(strip.gain_db);
+    let gain = fader_gain_db(strip.gain_db);
     let matrix = strip.pan_matrix();
     for (i, frame) in input.chunks_exact(2).enumerate() {
         if i * 2 + 1 >= out.len() {
