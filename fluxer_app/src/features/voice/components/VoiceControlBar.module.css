@@ -202,20 +202,6 @@
 	background-color: var(--vc-success-bg-hover);
 }
 
-.buttonCameraOff {
-	background-color: var(--vc-neutral-bg);
-	color: var(--vc-neutral-color);
-}
-
-.buttonCameraOff[data-context-menu-open='true'] {
-	background-color: var(--vc-neutral-bg-hover);
-}
-
-:global(:where(html.window-focused, html.unfocused-fully-interactive):not(.window-focus-activation-guard))
-	.buttonCameraOff:hover {
-	background-color: var(--vc-neutral-bg-hover);
-}
-
 .buttonScreenShareOn {
 	background-color: var(--vc-success-bg);
 	color: var(--vc-success);
