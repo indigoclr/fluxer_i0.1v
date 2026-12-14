@@ -1056,7 +1056,13 @@ const VoiceControlBarInner = observer(function VoiceControlBarInner() {
 			)}
 			{getStudioApi() != null && (
 				<Tooltip
-					text="ミキサー (Ctrl+Shift+M)"
+					text={() => (
+						<TooltipWithKeybind
+							label="ミキサー"
+							action="studio_toggle_mixer"
+							data-flx="voice.voice-control-bar.voice-control-bar-inner.tooltip-with-keybind.mixer"
+						/>
+					)}
 					data-flx="voice.voice-control-bar.voice-control-bar-inner.tooltip.mixer"
 				>
 					<FocusRing offset={-2} data-flx="voice.voice-control-bar.voice-control-bar-inner.focus-ring.mixer">
