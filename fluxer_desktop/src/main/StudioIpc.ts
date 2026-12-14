@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+import fs from 'node:fs';
 import {createChildLogger} from '@electron/common/Logger';
 import {getConfiguredUserDataPaths, isPortableMode} from '@electron/common/UserDataPath';
 import {dawShareOptionsForPlatform, validateDawShareConfig} from '@electron/studio/DawShare';
@@ -707,6 +708,10 @@ export function registerStudioIpcHandlers(): void {
 		);
 		saveVst3ScanCache(dataBase(), scanCache);
 		const seen = new Set<string>();
+		const hints = [
+			...(fs.existsSync('C:\\Program Files\\Waves\\Waves Central\\Waves Central.exe') || fs.existsSync('/Applications/Waves Central.app') ? ['Waves Central 検出'] : []),
+			...(fs.existsSync('C:\\Program Files\\iLok License Manager\\iLok License Manager.exe') || fs.existsSync('/Applications/iLok License Manager.app') ? ['iLok License Manager 検出'] : []),
+		];
 		return scanned
 			.flat()
 			.filter((plugin) => {
@@ -715,6 +720,7 @@ export function registerStudioIpcHandlers(): void {
 				seen.add(key);
 				return true;
 			})
+			.map((plugin) => plugin.authorization ? {...plugin, authorization: {...plugin.authorization, checkedAt: new Date().toISOString(), method: 'enumeration/instantiation', hints}} : plugin)
 			.sort((a, b) => a.name.localeCompare(b.name));
 	});
 	ipcMain.handle(STUDIO_IPC_CHANNELS.dawShareOptions, () => dawShareOptionsForPlatform(process.platform));
