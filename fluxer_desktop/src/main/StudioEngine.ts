@@ -450,6 +450,8 @@ export class StudioEngine {
 			logger.info('Studio engine activity', {activity});
 		}
 		this.activity = activity;
+		// No stale level snapshot may resurface on resume.
+		if (activity.metersVisible !== true) this.levels = null;
 		this.profile = profile;
 		const active = activity.inCall || activity.liveSharing || activity.discordSending || activity.studioUiVisible || activity.micTestMonitor === true; // monitor mode
 		if (active) {
