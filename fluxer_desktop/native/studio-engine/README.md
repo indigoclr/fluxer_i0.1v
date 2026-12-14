@@ -93,8 +93,9 @@ The binary ships via electron-builder `extraResources` into
 
 ## Mixer graph, safety caps, drift (2026-12-14)
 
-- Every profile route is a real audio path (`src/graph.rs`): pre/post-fader
-  sends, send pan / follow-main-pan, bus-to-bus and bus-to-destination
+- Every profile route is a real audio path (`src/graph.rs`): post-fader
+  sends (fixed; Pre/Post switching removed), send pan / follow-main-pan,
+  bus-to-bus and bus-to-destination
   routes, master gain/mute/pan, Solo Safe. `levels` events include per-bus
   `buses: [{busId,leftDb,rightDb,clip}]`. Extra DAW inputs (`daw-share-2`…)
   mirror the `daw-share` send when they have no explicit route. The live
