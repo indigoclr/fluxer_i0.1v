@@ -116,6 +116,7 @@ import {
 	getDisplayKeybindForResolvedAction,
 	isBuiltinDisableMarker,
 } from '@app/features/input/state/KeybindResolution';
+import {pushToTalkDefaultCombo, type ModifierSide} from '@app/features/input/utils/KeybindComboUtils';
 import {AppStorageKey} from '@app/features/platform/state/AppStorageKeys';
 import {awaitHydration, makePersistent} from '@app/features/platform/utils/MobXPersistence';
 import {initializeStore} from '@app/features/platform/utils/StoreInitialization';
@@ -124,6 +125,7 @@ import {
 	TURN_CUSTOM_CSS_ON_OR_OFF_DESCRIPTOR,
 } from '@app/features/theme_settings/utils/ThemeSettingsMessageDescriptors';
 import {isElectron} from '@app/features/ui/utils/ElectronRuntime';
+import {isNativeWindows} from '@app/features/ui/utils/NativeUtils';
 import {makeSyncedField} from '@app/features/user/state/SyncedField';
 import UserSettings from '@app/features/user/state/UserSettings';
 import {VOICE_TOGGLE_DEAFEN_DESCRIPTOR} from '@app/features/voice/utils/VoiceMessageDescriptors';
@@ -151,6 +153,8 @@ export interface KeyCombo {
 	mouseButton?: number;
 	modifierOnly?: boolean;
 	bothSides?: boolean;
+	/** Modifier-only side restriction; absent = either side. */
+	modifierSide?: ModifierSide;
 	gamepadButton?: number;
 }
 
@@ -247,9 +251,13 @@ const getAccountKeybindConfigs = (i18n: KeybindLabelI18n): ReadonlyArray<Keybind
 		...(action === 'system_open_account_switcher' ? {allowGlobal: true} : {}),
 	}));
 
-// Action catalog only: no standard/default assignments ship. Every
-// non-informational action starts unassigned and is built from scratch
-// in Settings > Keybinds; existing custom assignments are preserved.
+// Action catalog: no standard/default assignments ship, with one
+// exception — push-to-talk defaults to right Ctrl on Windows (see
+// pushToTalkDefaultCombo). Every other non-informational action
+// starts unassigned and is built from scratch in Settings >
+// Keybinds. A custom assignment, or a recorded clear (disable
+// marker), always wins over the default, so existing choices and
+// explicit unassignments are preserved.
 const getDefaultKeybinds = (i18n: KeybindLabelI18n): ReadonlyArray<KeybindConfig> =>
 	[
 		{
@@ -837,7 +845,7 @@ const getDefaultKeybinds = (i18n: KeybindLabelI18n): ReadonlyArray<KeybindConfig
 		{
 			action: 'voice_push_to_talk',
 			label: i18n._(PUSH_TO_TALK_DESCRIPTOR),
-			combo: {key: '', enabled: true, global: true},
+			combo: pushToTalkDefaultCombo(isNativeWindows()),
 			allowGlobal: true,
 			assignable: true,
 			section: 'voice_and_video',
@@ -1107,10 +1115,9 @@ class Keybind {
 			applyMessage: (store, message) => {
 				store.customKeybinds = message.customKeybinds
 					.map(fromSyncedCustomKeybind)
-					.filter(
-						(entry) =>
-							(entry.action === null || isKeybindCommand(entry.action)) && !isBuiltinDisableMarker(entry),
-					);
+					// Disable markers are kept: they record an explicit
+					// clear of a default assignment (e.g. PTT right Ctrl).
+					.filter((entry) => entry.action === null || isKeybindCommand(entry.action));
 				store.transmitMode = normalizeTransmitMode(message.transmitMode);
 				store.pushToTalkReleaseDelay = clampReleaseDelay(message.pushToTalkReleaseDelayMs ?? DEFAULT_RELEASE_DELAY_MS);
 			},
@@ -1137,8 +1144,7 @@ class Keybind {
 				}
 				this.migrateRenamedKeybindActions();
 				this.customKeybinds = this.customKeybinds.filter(
-					(entry) =>
-						(entry.action === null || isKeybindCommand(entry.action)) && !isBuiltinDisableMarker(entry),
+					(entry) => entry.action === null || isKeybindCommand(entry.action),
 				);
 				AccountKeybinds.adopt(this.customKeybinds.filter((entry) => isAccountKeybindCommand(entry.action)));
 				this.initialized = true;
@@ -1269,6 +1275,33 @@ class Keybind {
 		});
 	}
 
+	/** True when the catalog ships a default combo for the action. */
+	hasDefaultAssignment(action: KeybindCommand): boolean {
+		const combo = this.getDefaultByAction(action)?.combo;
+		return !!combo && (!!combo.key || !!combo.code || combo.mouseButton != null || combo.gamepadButton != null);
+	}
+
+	/** True when the user explicitly cleared the default assignment. */
+	isDefaultAssignmentCleared(action: KeybindCommand): boolean {
+		return this.getCustomKeybinds().some((entry) => entry.action === action && isBuiltinDisableMarker(entry));
+	}
+
+	/**
+	 * Record an explicit unassignment: custom assignments are removed
+	 * and, when a default exists, a disable marker keeps it from
+	 * coming back. Restoring is removeCustomKeybindsForAction.
+	 */
+	clearKeybindAssignment(action: KeybindCommand): void {
+		this.removeCustomKeybindsForAction(action);
+		if (!this.hasDefaultAssignment(action) || isAccountKeybindCommand(action)) return;
+		this.appendCustomKeybind({
+			id: generateCustomKeybindId(),
+			action,
+			combo: {key: '', enabled: false},
+			enabled: false,
+		});
+	}
+
 	setCustomKeybindAction(id: string, action: KeybindCommand | null): void {
 		this.updateCustomKeybind(id, {action});
 	}
@@ -1282,6 +1315,13 @@ class Keybind {
 		runInAction(() => {
 			this.customKeybinds = [];
 		});
+		// Clearing all also unassigns default assignments (Windows
+		// PTT right Ctrl) instead of letting them return.
+		for (const config of this.getDefaults()) {
+			if (!config.informationalOnly && this.hasDefaultAssignment(config.action)) {
+				this.clearKeybindAssignment(config.action);
+			}
+		}
 	}
 
 	getSyncAcrossDevices(): boolean {
@@ -1309,8 +1349,9 @@ class Keybind {
 	setPrimaryCustomKeybindCombo(action: KeybindCommand, combo: KeyCombo): CustomKeybindEntry {
 		const existing = this.getPrimaryCustomKeybind(action);
 		if (!combo.key && !combo.code && combo.mouseButton == null && combo.gamepadButton == null) {
-			// Resetting to the (empty) standard assignment clears the custom one.
-			if (existing) this.removeCustomKeybind(existing.id);
+			// Clearing records the choice so a default assignment
+			// (PTT right Ctrl) does not silently return.
+			this.clearKeybindAssignment(action);
 			return existing ?? {id: generateCustomKeybindId(), action, combo: {...combo}, enabled: false};
 		}
 		if (existing) {
@@ -1469,8 +1510,3 @@ class Keybind {
 }
 
 export default new Keybind();
-
-export function getDefaultKeybind(action: KeybindCommand, i18n: I18n): KeyCombo | null {
-	const entry = getDefaultKeybinds(i18n).find((k) => k.action === action);
-	return entry ? {...entry.combo} : null;
-}
