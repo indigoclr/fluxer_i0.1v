@@ -298,7 +298,7 @@ export const VideoTab: React.FC<VideoTabProps> = observer(({voiceSettings, sourc
 	return (
 		<div className={contentClassName} data-flx="user.video-tab.content">
 			{deviceNotice}
-			{/* Flow: camera/share sources -> scene/tier -> quality/output -> advanced. */}
+			{/* Flow: camera/share sources -> tier -> quality/output -> advanced. */}
 			<SettingsTabSection title={i18n._(CAMERA_INPUT_DESCRIPTOR)} data-flx="user.video-tab.camera-input-section">
 			<div className={styles.controlGroup} data-flx="user.video-tab.camera-settings-group">
 				<CompactComboboxRow
