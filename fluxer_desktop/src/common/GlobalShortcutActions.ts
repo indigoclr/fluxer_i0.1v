@@ -16,6 +16,8 @@ export const GLOBAL_SHORTCUT_ACTIONS = [
 	'studio_open_settings',
 	'studio_toggle_discord_mode',
 	'studio_open_discord_settings',
+	'studio_mixer_undo',
+	'studio_mixer_redo',
 ] as const;
 
 export type GlobalShortcutAction = (typeof GLOBAL_SHORTCUT_ACTIONS)[number];
@@ -35,7 +37,7 @@ export const GLOBAL_SHORTCUT_DEFAULT_DESCRIPTIONS: Readonly<Record<GlobalShortcu
 	voice_push_to_mute: 'Push to mute',
 	voice_priority_vad: 'Voice activity priority',
 	voice_toggle_vad: 'Toggle voice activity',
-	voice_toggle_camera: 'Toggle camera',
+	voice_toggle_camera: 'Open camera (screen-share picker)',
 	voice_switch_channel: 'Switch voice channel',
 	voice_disconnect: 'Disconnect from voice',
 	system_open_account_switcher: 'Open the account switcher',
@@ -43,6 +45,8 @@ export const GLOBAL_SHORTCUT_DEFAULT_DESCRIPTIONS: Readonly<Record<GlobalShortcu
 	studio_open_settings: 'Open studio settings',
 	studio_toggle_discord_mode: 'Toggle Discord mode',
 	studio_open_discord_settings: 'Open Discord settings',
+	studio_mixer_undo: 'Mixer undo',
+	studio_mixer_redo: 'Mixer redo',
 };
 
 const GLOBAL_SHORTCUT_WINDOW_ACTIONS: ReadonlySet<GlobalShortcutAction> = new Set(['system_open_account_switcher', 'studio_toggle_mixer', 'studio_open_settings', 'studio_toggle_discord_mode', 'studio_open_discord_settings']);
