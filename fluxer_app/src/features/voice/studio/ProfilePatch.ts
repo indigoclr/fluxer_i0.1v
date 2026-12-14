@@ -97,6 +97,32 @@ export interface StudioSaveResult<P> {
 	persistError?: string;
 }
 
+/**
+ * Cross-surface sync for audio share: the screen-share picker
+ * and the mixer header edit the same profile fields, so a save
+ * that touches them is announced with the confirmed profile and
+ * the other surface adopts those fields instead of showing its
+ * stale copy. Detail: `{profile}` (main-confirmed).
+ */
+export const AUDIO_SHARE_PROFILE_EVENT = 'fluxer-studio:audio-share-profile';
+
+export function patchTouchesAudioShare(patch: PlainRecord | null): boolean {
+	if (patch == null) return false;
+	const settings = patch.settings;
+	return (
+		isPlainRecord(settings) && ('audioShareEnabled' in settings || 'audioShareOutput' in settings)
+	);
+}
+
+function announceAudioShareProfile(patch: PlainRecord | null, profile: unknown): void {
+	if (!patchTouchesAudioShare(patch)) return;
+	try {
+		window.dispatchEvent(new CustomEvent(AUDIO_SHARE_PROFILE_EVENT, {detail: {profile}}));
+	} catch {
+		// Sync announcement must never break the save itself.
+	}
+}
+
 interface StudioSaveApi {
 	saveProfile(profile: unknown): Promise<unknown>;
 	updateProfile?(patch: unknown): Promise<unknown>;
@@ -146,7 +172,9 @@ export async function saveProfilePatch<P extends {revision?: number}>(
 					...(options.deferPersist ? {deferPersist: true} : {}),
 				})
 			: await api.saveProfile(next);
-	return parseSaveResult(raw, next);
+	const result = parseSaveResult(raw, next);
+	if (result.ok) announceAudioShareProfile(patch, result.profile);
+	return result;
 }
 
 /**
