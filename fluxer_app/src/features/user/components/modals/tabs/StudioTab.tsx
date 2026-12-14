@@ -77,7 +77,7 @@ interface ChannelStrip {
 	panRight?: number;
 	legacyPanDepthDb?: number;
 	preampPercent?: number;
-	outputPreampPercent?: number;
+	legacyOutputPreampPercent?: number;
 	groupId?: string | null;
 	soloSafe?: boolean;
 	color?: string | null;
@@ -96,7 +96,7 @@ interface StereoBus {
 	legacyPanDepthDb?: number;
 	soloSafe?: boolean;
 	preampPercent?: number;
-	outputPreampPercent?: number;
+	legacyOutputPreampPercent?: number;
 	color?: string | null;
 	inactive?: boolean;
 }
@@ -167,7 +167,7 @@ interface StudioSettings {
 	/** Removed master pan, migration backup only (never applied). */
 	legacyMasterPan?: number;
 	masterSoloSafe: boolean;
-	masterOutputPreampPercent: number;
+	legacyMasterOutputPreampPercent?: number;
 	voiceInputChannel?: 'left' | 'right' | 'stereo';
 	mixerShowInserts?: boolean;
 	mixerShowSends?: boolean;
@@ -1078,7 +1078,7 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 	const engineIsError = engineError || (engine != null && !engine.binaryPath) || (engine?.lastError != null && !engine.ready);
 	const latencyPath = engine?.latency?.path;
 	const latencyText = engine?.latency
-		? `レイテンシ推定: 声 約${(latencyPath?.estimatedVoiceMs ?? engine.latency.totalMs).toFixed(0)}ms / Mix 約${(latencyPath?.estimatedLiveMs ?? engine.latency.totalMs).toFixed(0)}ms（キャプチャ約${(latencyPath?.captureRingMs ?? 0).toFixed(0)}＋ブロック10＋インサート${engine.latency.totalMs.toFixed(2)}＋補正約${(latencyPath?.compensationMs ?? 0).toFixed(1)}＋再生約${(latencyPath?.workletMs ?? 0).toFixed(0)}ms。ネットワーク／Opus／受信側除く）${
+		? `レイテンシ推定: 声 約${(latencyPath?.estimatedVoiceMs ?? engine.latency.totalMs).toFixed(0)}ms / Mix 約${(latencyPath?.estimatedLiveMs ?? engine.latency.totalMs).toFixed(0)}ms（キャプチャ約${(latencyPath?.captureRingMs ?? 0).toFixed(0)}＋ブロック${(latencyPath?.engineBlockMs ?? 5).toFixed(0)}＋インサート${engine.latency.totalMs.toFixed(2)}＋補正約${(latencyPath?.compensationMs ?? 0).toFixed(1)}＋再生約${(latencyPath?.workletMs ?? 0).toFixed(0)}ms。ネットワーク／Opus／受信側除く）${engine.levels?.tickLateMs != null ? ` / 実測 ティック遅れ最大${engine.levels.tickLateMs.toFixed(1)}ms・キャプチャ滞留${(engine.levels.captureRingMs ?? 0).toFixed(1)}ms` : ''}${
 				engine.latency.slots.some((slot) => slot.failed)
 					? ` / 読み込み失敗スロット: ${engine.latency.slots.filter((slot) => slot.failed).length} 件（バイパス中）`
 					: ''
@@ -1330,7 +1330,6 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 			masterGainDb: 0,
 			masterMuted: false,
 			masterSoloSafe: true,
-			masterOutputPreampPercent: 100,
 			voiceInputChannel: 'left',
 			mixerNarrow: false,
 			mixerMeterMode: 'post',
@@ -1776,7 +1775,7 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 					{msg('vst3')}
 				</Section>
 				<Section id="studio-mixer" title="ミキサー" defaultOpen>
-					<Note>声: 入力→プリアンプ→チェーン→Pre→ミュート→フェーダー→Post→出力プリアンプ→出力。処理は声＋マスター（5段）。マスター順序: フェーダー→インサート→出力プリアンプ。プリアンプ0〜200%。自動保存・即時反映。</Note>
+					<Note>声: 入力→入力プリアンプ→チェーン→Pre→ミュート→フェーダー→Post→出力。処理は声＋マスター（5段）。マスター順序: フェーダー→インサート→出力。入力プリアンプ0〜398%（最大+12.0 dB・既定100%）。出力プリアンプなし。自動保存・即時反映。</Note>
 					<Note>警告は「!」。インサート位置保持（A〜J・16）。内蔵編集はミキサー。Ctrl=クラッチ。ステレオ=デュアルパン、声=単一、マスター=パン無し。</Note>
 					<div className={styles.row}>
 						<label>Pan Depth（中央減衰）
@@ -1807,17 +1806,16 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 								update((next) => {
 									for (const strip of next.strips) {
 										strip.gainDb = 0; strip.pan = 0; if (strip.panLeft != null) strip.panLeft = -1; if (strip.panRight != null) strip.panRight = 1; strip.legacyPanDepthDb = 0; strip.muted = false; strip.solo = false;
-																				strip.preampPercent = 100; strip.outputPreampPercent = 100;
+																				strip.preampPercent = 100;
 										strip.groupId = null; strip.inactive = false; strip.soloSafe = false;
 									}
 									for (const bus of next.buses) {
 										bus.gainDb = 0; bus.pan = 0; bus.panLeft = -1; bus.panRight = 1; bus.legacyPanDepthDb = 0; bus.muted = false; bus.solo = false;
 										bus.soloSafe = false; bus.preampPercent = 100;
-										bus.outputPreampPercent = 100; bus.inactive = false;
+										bus.inactive = false;
 									}
 									next.settings.masterGainDb = 0; next.settings.masterMuted = false;
 									next.settings.masterSoloSafe = true;
-									next.settings.masterOutputPreampPercent = 100;
 									// VCA / freeze / bypass are part of initialization:
 									// clear VCA offsets, unfreeze (restoring slot
 									// enabled state), and clear chain+slot bypass.
@@ -1871,7 +1869,6 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 											muted: next.settings.masterMuted,
 										insertSlots: (next.masterInserts ?? []).map((slot) => ({id: slot.id, enabled: slot.enabled, bypassed: slot.bypassed})),
 											soloSafe: next.settings.masterSoloSafe,
-											outputPreampPercent: next.settings.masterOutputPreampPercent,
 										},
 										vcaGainDb: next.settings.mixerVcaGainDb ?? {},
 										frozenInsertEnabled: next.settings.mixerFrozenInsertEnabled ?? null,
@@ -1921,7 +1918,10 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 										const ordered = presetStrips
 											.map((saved) => next.strips.find((strip) => strip.sourceId === saved.sourceId))
 											.filter((strip): strip is ChannelStrip => strip != null)
-											.map((strip) => ({...strip, ...byId.get(strip.sourceId), sourceId: strip.sourceId}));
+											.map((strip) => {
+										const {outputPreampPercent: legacyOut, ...saved} = (byId.get(strip.sourceId) ?? {}) as ChannelStrip & {outputPreampPercent?: number};
+										return {...strip, ...saved, ...(legacyOut != null && saved.legacyOutputPreampPercent == null ? {legacyOutputPreampPercent: legacyOut} : {}), sourceId: strip.sourceId};
+									});
 										const rest = next.strips.filter((strip) => !byId.has(strip.sourceId));
 										next.strips = [...ordered, ...rest];
 										if (full != null && full.version === 2) {
@@ -1931,7 +1931,9 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 												);
 												next.buses = next.buses.map((bus) => {
 													const saved = busById.get(bus.id);
-													return saved == null ? bus : {...bus, ...saved, id: bus.id};
+													if (saved == null) return bus;
+												const {outputPreampPercent: legacyOut, ...rest} = saved as StereoBus & {outputPreampPercent?: number};
+												return {...bus, ...rest, ...(legacyOut != null && rest.legacyOutputPreampPercent == null ? {legacyOutputPreampPercent: legacyOut} : {}), id: bus.id};
 												});
 											}
 											// Master insert enabled/bypass state (composition kept).
@@ -1956,8 +1958,8 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 												// Legacy preset master pan: backup only, never applied.
 												if (typeof full.master.pan === 'number') next.settings.legacyMasterPan = full.master.pan;
 												next.settings.masterSoloSafe = full.master.soloSafe !== false;
-												next.settings.masterOutputPreampPercent =
-													full.master.outputPreampPercent ?? 100;
+												// Legacy preset output preamp: backup only, never applied.
+											if (typeof full.master.outputPreampPercent === 'number') next.settings.legacyMasterOutputPreampPercent = full.master.outputPreampPercent;
 											}
 											next.settings.mixerVcaGainDb =
 												full.vcaGainDb != null && typeof full.vcaGainDb === 'object' ? full.vcaGainDb : {};
