@@ -129,8 +129,10 @@ export interface DiscordCapability {
 	readonly id: string;
 	readonly labelJa: string;
 	readonly klass: DiscordCapabilityClass;
-	/** Permission the bot needs in that guild/channel, when bot-possible. */
+	/** Primary permission the bot needs in that guild/channel, when bot-possible. */
 	readonly permission?: DiscordPermissionName;
+	/** Every permission required (all must be granted); defaults to [permission]. */
+	readonly permissions?: ReadonlyArray<DiscordPermissionName>;
 	/** Privileged gateway intent note, when relevant. */
 	readonly intentJa?: string;
 	readonly noteJa: string;
@@ -147,14 +149,14 @@ export const DISCORD_CAPABILITY_MATRIX: ReadonlyArray<DiscordCapability> = [
 		intentJa: 'メンバー全件・プレゼンスは特権インテント（GuildMembers／GuildPresences）が必要。本アプリは要求しないためベストエフォート表示。',
 		noteJa: 'Botが参加したサーバーのみ。見えないチャンネルは出ない。',
 		remedyJa: 'Botを招待し、対象チャンネルの表示権限を与える。'},
-	{id: 'message-send', labelJa: 'メッセージ送信', klass: 'bot', permission: 'SendMessages',
+	{id: 'message-send', labelJa: 'メッセージ送信', klass: 'bot', permission: 'SendMessages', permissions: ['ViewChannel', 'SendMessages'],
 		noteJa: 'Botとして投稿する。', remedyJa: '招待時に「メッセージを送信」を許可する。'},
 	{id: 'message-delete', labelJa: 'メッセージ削除', klass: 'bot', permission: 'ManageMessages',
 		noteJa: '自分のメッセージは権限なしで削除可。他人のものはメッセージ管理権限が必要。',
 		remedyJa: 'モデレーション招待プリセットで招待し直すか、ロールに権限を足す。'},
-	{id: 'message-pin', labelJa: 'ピン留め／解除', klass: 'bot', permission: 'PinMessages',
-		noteJa: '2026-02-23以降、ピン留めは専用のピン留め権限（PIN_MESSAGES）が必要で、メッセージ管理権限だけでは不可。', remedyJa: 'モデレーション招待プリセットで招待し直すか、ロールにピン留め権限を足す。'},
-	{id: 'thread-create', labelJa: 'スレッド作成', klass: 'bot', permission: 'CreatePublicThreads',
+	{id: 'message-pin', labelJa: 'ピン留め／解除', klass: 'bot', permission: 'PinMessages', permissions: ['ViewChannel', 'PinMessages'],
+		noteJa: '2026-02-23以降、ピン留めは専用のピン留め権限（PIN_MESSAGES）が必要で、メッセージ管理権限だけでは不可。', remedyJa: 'モデレーション招待プリセットで招待し直すか、ロールに不足権限を足す。'},
+	{id: 'thread-create', labelJa: 'スレッド作成', klass: 'bot', permission: 'CreatePublicThreads', permissions: ['ViewChannel', 'SendMessages', 'CreatePublicThreads'],
 		noteJa: 'メッセージから、またはチャンネルに作成。', remedyJa: '同上。'},
 	{id: 'kick', labelJa: 'キック', klass: 'bot', permission: 'KickMembers',
 		noteJa: 'Botの最上位ロールより下のメンバーのみ。サーバー所有者は不可。',
@@ -166,8 +168,8 @@ export const DISCORD_CAPABILITY_MATRIX: ReadonlyArray<DiscordCapability> = [
 	{id: 'role-assign', labelJa: 'ロール付与／剥奪', klass: 'bot', permission: 'ManageRoles',
 		noteJa: 'Botの最上位ロールより下のロール・メンバーのみ。', remedyJa: 'Botのロール位置を上げる。'},
 	{id: 'channel-manage', labelJa: 'チャンネル作成／編集／削除・低速モード', klass: 'bot', permission: 'ManageChannels',
-		noteJa: '権限上書きの編集も含む。', remedyJa: '管理招待プリセットで招待し直すか、ロールに権限を足す。'},
-	{id: 'invite-create', labelJa: '招待リンク作成', klass: 'bot', permission: 'CreateInstantInvite',
+		noteJa: 'サーバー単位の権限表示。チャンネル毎の権限上書きは実行時に再確認し、不足時は理由を返す。', remedyJa: '管理招待プリセットで招待し直すか、ロールに権限を足す。'},
+	{id: 'invite-create', labelJa: 'チャンネル招待リンク作成', klass: 'bot', permission: 'CreateInstantInvite', permissions: ['ViewChannel', 'CreateInstantInvite'],
 		noteJa: '有効期限・使用回数を指定できる。', remedyJa: '同上。'},
 	{id: 'emoji-list', labelJa: '絵文字一覧', klass: 'bot',
 		noteJa: '一覧は権限不要。追加／削除は絵文字管理権限が必要（本アプリは一覧のみ）。',
@@ -178,9 +180,9 @@ export const DISCORD_CAPABILITY_MATRIX: ReadonlyArray<DiscordCapability> = [
 	{id: 'webhook-manage', labelJa: 'ウェブフック一覧／作成／削除', klass: 'bot', permission: 'ManageWebhooks',
 		noteJa: '作成したURLは秘密情報として扱い、画面表示のみで保存しない。',
 		remedyJa: '管理招待プリセットで招待し直すか、ロールに権限を足す。'},
-	{id: 'voice-join-send', labelJa: 'ボイス参加＋音声送信（DAVE）', klass: 'bot', permission: 'Connect',
+	{id: 'voice-join-send', labelJa: 'ボイス参加＋音声送信（DAVE）', klass: 'bot', permission: 'Connect', permissions: ['ViewChannel', 'Connect', 'Speak'],
 		noteJa: '発言権限も必要。明示操作でのみ参加・送信。', remedyJa: '接続・発言を許可する。'},
-	{id: 'voice-receive', labelJa: 'ボイス受信（発言検知・受信量）', klass: 'bot', permission: 'Connect',
+	{id: 'voice-receive', labelJa: 'ボイス受信（発言検知・受信量）', klass: 'bot', permission: 'Connect', permissions: ['ViewChannel', 'Connect'],
 		noteJa: '公式ボイスゲートウェイ経由で受信する。本アプリでは発言者と受信量の表示までで、再生経路へは流さない。',
 		remedyJa: '接続を許可する。'},
 	{id: 'member-move', labelJa: 'メンバー移動／切断', klass: 'bot', permission: 'MoveMembers',
@@ -223,13 +225,15 @@ export function evaluateDiscordCapabilities(
 		if (capability.klass !== 'bot') {
 			return {...capability, available: false, reasonJa: capability.noteJa};
 		}
-		if (capability.permission == null || isAdmin || grantedSet.has(capability.permission)) {
+		const required = capability.permissions ?? (capability.permission != null ? [capability.permission] : []);
+		const missing = isAdmin ? [] : required.filter((name) => !grantedSet.has(name));
+		if (missing.length === 0) {
 			return {...capability, available: true, reasonJa: capability.noteJa};
 		}
 		return {
 			...capability,
 			available: false,
-			reasonJa: `権限「${DISCORD_PERMISSION_LABELS_JA[capability.permission]}」がありません。${capability.remedyJa}`,
+			reasonJa: `権限「${missing.map((name) => DISCORD_PERMISSION_LABELS_JA[name]).join('」「')}」がありません。${capability.remedyJa}`,
 		};
 	});
 }
