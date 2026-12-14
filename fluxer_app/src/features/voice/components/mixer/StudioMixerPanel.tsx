@@ -39,7 +39,7 @@ export {
 } from '@app/features/voice/components/mixer/MixerHistory';
 import Keybind from '@app/features/input/state/InputKeybind';
 import {observeDynamicDisplay} from '@app/features/voice/studio/DynamicDisplayVisibility';
-import {applyProfilePatch, profilePatch, saveProfilePatch} from '@app/features/voice/studio/ProfilePatch';
+import {applyProfilePatch, flushDeferredProfileSave, profilePatch, saveProfilePatch} from '@app/features/voice/studio/ProfilePatch';
 import {loadStudioUiState, patchStudioUiState} from '@app/features/voice/studio/StudioUiState';
 import {formatKeyCombo} from '@app/features/input/utils/KeybindUtils';
 import styles from '@app/features/voice/components/mixer/StudioMixerPanel.module.css';
@@ -182,9 +182,24 @@ interface EngineStatus {
 		masterLeftDb?: number;
 		masterRightDb?: number;
 		builtinGr?: Array<{slotId: string; grDb: number; clip: boolean; upwardGainDb?: number; gateOpen?: boolean | null; inDb?: number; outDb?: number}>;
+		tickLateMs?: number;
+		captureRingMs?: number;
 	} | null;
 	silenceWarning: {source: string; silent: boolean; message: string} | null;
-	latency: {totalMs: number; path?: {estimatedLiveMs: number; estimatedVoiceMs: number} | null} | null;
+	latency: {
+		totalMs: number;
+		path?: {
+			captureRingMs: number;
+			engineBlockMs: number;
+			pluginMs: number;
+			compensationMs: number;
+			bridgeMs: number;
+			workletMs: number;
+			estimatedLiveMs: number;
+			estimatedVoiceMs: number;
+		} | null;
+		slots?: Array<{slotId: string; latencySamples: number; failed: boolean}>;
+	} | null;
 	lastError: string | null;
 	restartCount: number;
 	desiredRunning?: boolean;
@@ -454,6 +469,13 @@ function StudioMixerPanel() {
 	}, [effectivePanelHeightPx]);
 	const minPanelHeightPx = mixerPanelMinHeightPx(viewportHeightPx || undefined);
 	const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+	// Drag-end commit: continuous edits defer the disk write in main
+	// (engine still tracks every ~80 ms tick); this timer commits
+	// once, 700 ms after the last edit of the drag.
+	const commitTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+	const deferPersistRef = useRef(false);
+	const commitAfterFlightRef = useRef(false);
+	const commitSaveRef = useRef<(() => void) | null>(null);
 	const pendingProfileRef = useRef<StudioProfile | null>(null);
 	// Last profile main confirmed (base for partial-update diffs).
 	const baseProfileRef = useRef<StudioProfile | null>(null);
@@ -491,7 +513,9 @@ function StudioMixerPanel() {
 			// base are sent, so the settings tab / Discord settings
 			// saving meanwhile are never reverted by this panel.
 			const base = baseProfileRef.current ?? pending;
-			const result = await saveProfilePatch(api, base, pending);
+			const result = await saveProfilePatch(api, base, pending, {
+				deferPersist: deferPersistRef.current,
+			});
 			if (result != null) {
 				if (!result.ok) throw new Error(result.error ?? '保存に失敗しました。');
 				baseProfileRef.current = result.profile;
@@ -507,9 +531,20 @@ function StudioMixerPanel() {
 					setProfile(result.profile);
 				}
 			}
-			setError(null);
-			setSaveState('saved');
-			setSavedAt(new Date().toLocaleTimeString('ja-JP', {hour12: false}));
+			if (result?.persistError != null) {
+				// An earlier deferred write failed in main; the edit
+				// is retained there and the drag-end commit retries.
+				setSaveState('error');
+				setError(`保存できません。もう一度操作してください。（${result.persistError}）`);
+			} else if (result?.persisted === false) {
+				// Engine applied, disk write deferred to drag end.
+				setError(null);
+				setSaveState('saving');
+			} else {
+				setError(null);
+				setSaveState('saved');
+				setSavedAt(new Date().toLocaleTimeString('ja-JP', {hour12: false}));
+			}
 		} catch (saveError) {
 			// Requeue so closing/retrying does not lose the edit; a newer
 			// pending edit supersedes this one.
@@ -519,24 +554,84 @@ function StudioMixerPanel() {
 		} finally {
 			saveInFlightRef.current = false;
 			if (pendingProfileRef.current != null) void flushSave();
+			else if (commitAfterFlightRef.current) {
+				commitAfterFlightRef.current = false;
+				commitSaveRef.current?.();
+			}
 		}
 	}, []);
+
+	/**
+	 * Commit deferred drag edits to disk exactly once: send any
+	 * unsent pending profile as an immediate save, otherwise ask
+	 * main to flush what it deferred. Called at drag end (quiet
+	 * timer), on unmount and when the window is hidden.
+	 */
+	const commitSave = useCallback(() => {
+		if (commitTimerRef.current != null) clearTimeout(commitTimerRef.current);
+		commitTimerRef.current = null;
+		if (saveTimerRef.current != null) clearTimeout(saveTimerRef.current);
+		saveTimerRef.current = null;
+		deferPersistRef.current = false;
+		if (pendingProfileRef.current != null) {
+			void flushSave();
+			return;
+		}
+		if (saveInFlightRef.current) {
+			commitAfterFlightRef.current = true;
+			return;
+		}
+		const api = getStudioApi();
+		const base = baseProfileRef.current;
+		if (api == null || base == null) return;
+		void flushDeferredProfileSave(api, base)
+			.then((result) => {
+				if (result == null) return;
+				if (!result.ok) throw new Error(result.error ?? '保存に失敗しました。');
+				// Only adopt the persisted base when no newer edit
+				// arrived meanwhile; that edit diffs against it.
+				if (pendingProfileRef.current == null) {
+					baseProfileRef.current = result.profile;
+					setError(null);
+					setSaveState('saved');
+					setSavedAt(new Date().toLocaleTimeString('ja-JP', {hour12: false}));
+				}
+			})
+			.catch((saveError: unknown) => {
+				setSaveState('error');
+				setError(`保存できません。もう一度操作してください。（${errorText(saveError)}）`);
+			});
+	}, [flushSave]);
+	commitSaveRef.current = commitSave;
 
 	const scheduleSave = useCallback(
 		(next: StudioProfile, immediate = false) => {
 			pendingProfileRef.current = next;
 			setSaveState('saving');
+			deferPersistRef.current = !immediate;
 			if (immediate) {
+				if (commitTimerRef.current != null) clearTimeout(commitTimerRef.current);
+				commitTimerRef.current = null;
 				if (saveTimerRef.current != null) clearTimeout(saveTimerRef.current);
 				saveTimerRef.current = null;
 				void flushSave();
-			} else if (saveTimerRef.current == null) {
+				return;
+			}
+			// Drag-end commit debounce (reset per edit): one disk
+			// save after the drag, not one per tick.
+			if (commitTimerRef.current != null) clearTimeout(commitTimerRef.current);
+			commitTimerRef.current = setTimeout(() => {
+				commitTimerRef.current = null;
+				commitSaveRef.current?.();
+			}, 700);
+			if (saveTimerRef.current == null) {
 				// Throttle with a max wait, NOT a resetting debounce:
 				// a debounce starved the engine for the whole drag
 				// (audio only changed 120 ms after the pointer paused).
 				// The first edit arms the timer; later edits ride it, so
-				// the engine tracks a continuous drag every ~80 ms and
-				// the trailing flush still lands the final value.
+				// the engine tracks a continuous drag every ~80 ms.
+				// Only the disk write is deferred (deferPersist); the
+				// engine configure still happens on every tick.
 				saveTimerRef.current = setTimeout(() => {
 					saveTimerRef.current = null;
 					void flushSave();
@@ -698,7 +793,7 @@ function StudioMixerPanel() {
 					next.running, next.ready, next.version, next.restartCount,
 					next.desiredRunning, next.stopReason, next.monitorMode,
 					next.lastError, next.silenceWarning?.silent, next.silenceWarning?.message,
-					next.latency == null ? '' : Math.round(next.latency.path?.estimatedLiveMs ?? next.latency.totalMs),
+					next.latency == null ? '' : [next.latency.path?.estimatedLiveMs ?? next.latency.totalMs, next.latency.totalMs, next.latency.path?.compensationMs ?? 0, next.levels?.captureRingMs ?? -1, next.levels?.tickLateMs ?? -1].map((v) => Math.round(v * 10)).join(','),
 					(next.activeSources ?? []).join(','),
 				].join('|');
 				const now = Date.now();
@@ -722,14 +817,21 @@ function StudioMixerPanel() {
 	}, [displayVisible]);
 
 
-	// Flush any pending slider edit when the panel closes/unmounts.
+	// Commit any deferred drag edit when the panel closes/unmounts
+	// (screen transition) or the window is hidden/minimized.
 	useEffect(
 		() => () => {
-			if (saveTimerRef.current != null) clearTimeout(saveTimerRef.current);
-			void flushSave();
+			commitSave();
 		},
-		[flushSave],
+		[commitSave],
 	);
+	useEffect(() => {
+		const onVisibility = () => {
+			if (document.visibilityState === 'hidden') commitSave();
+		};
+		document.addEventListener('visibilitychange', onVisibility);
+		return () => document.removeEventListener('visibilitychange', onVisibility);
+	}, [commitSave]);
 
 	// Track the viewport for the display-only height clamp; the
 	// saved height itself is never rewritten by a window shrink.
@@ -883,7 +985,7 @@ function StudioMixerPanel() {
 								? 'Audio ●'
 								: 'Audio'
 						}
-						title="音声共有を開始／停止"
+						title="音声共有を開始／停止（直接出力・マスター経由なし）"
 						onClick={() =>
 							edit((draft) => {
 								draft.settings.audioShareEnabled = draft.settings.audioShareEnabled !== true;
@@ -891,8 +993,8 @@ function StudioMixerPanel() {
 						}
 					/>
 				)}
-				<span className={styles.engineStatus} role="status" aria-label={status?.running ? `エンジン稼働中${status.latency != null ? ` レイテンシ ${(status.latency.path?.estimatedLiveMs ?? status.latency.totalMs).toFixed(0)}ms` : ''}` : 'エンジン停止中'} title={status?.running ? 'エンジン稼働中（表示は送信経路レイテンシ推定、ネットワーク除く）' : 'エンジン停止中'} data-flx="voice.mixer.engine-status">
-					{status?.running ? `●${status.latency != null ? ` 約${(status.latency.path?.estimatedLiveMs ?? status.latency.totalMs).toFixed(0)}ms` : ''}` : '○'}
+				<span className={styles.engineStatus} role="status" aria-label={status?.running ? 'エンジン稼働中' : 'エンジン停止中'} title={status?.running ? 'エンジン稼働中（レイテンシはマスタートラック上部）' : 'エンジン停止中'} data-flx="voice.mixer.engine-status">
+					{status?.running ? '●' : '○'}
 				</span>
 				<span
 					className={clsx(styles.saveState, saveState === 'error' && styles.saveStateError)}
@@ -947,7 +1049,17 @@ function StudioMixerPanel() {
 						levels={levels}
 						engineRunning={status == null ? null : status.running}
 						silenceSilent={status?.silenceWarning?.silent === true}
-						latencyMs={status?.latency?.path?.estimatedLiveMs ?? status?.latency?.totalMs ?? null}
+						latency={status?.latency == null ? null : {
+						estimatedMs: status.latency.path?.estimatedLiveMs ?? status.latency.totalMs,
+						pluginMs: status.latency.path?.pluginMs ?? status.latency.totalMs,
+						compensationMs: status.latency.path?.compensationMs ?? null,
+						measuredCaptureMs: status.levels?.captureRingMs ?? null,
+						tickLateMs: status.levels?.tickLateMs ?? null,
+						captureMs: status.latency.path?.captureRingMs ?? null,
+						engineBlockMs: status.latency.path?.engineBlockMs ?? null,
+						workletMs: status.latency.path?.workletMs ?? null,
+						pluginSlots: status.latency.slots ?? [],
+					}}
 						fillHeight
 						onEdit={edit}
 					/>
