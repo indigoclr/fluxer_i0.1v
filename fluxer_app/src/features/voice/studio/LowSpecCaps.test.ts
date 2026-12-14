@@ -13,9 +13,9 @@ const minimum: LowSpecHooks = {
 	tier: 'minimum',
 	effectiveTier: 'minimum',
 	softwareCapped: false,
-	sceneWidth: 854,
-	sceneHeight: 480,
-	sceneFps: 15,
+	videoWidth: 854,
+	videoHeight: 480,
+	videoFps: 15,
 	videoBitrateKbps: 1200,
 	meterFps: 15,
 	previewFps: 5,
@@ -54,7 +54,7 @@ describe('LowSpecCaps', () => {
 
 	it('parses bridge hooks defensively', () => {
 		expect(parseLowSpecHooks(null)).toBeNull();
-		expect(parseLowSpecHooks({effectiveTier: 'low', sceneHeight: 720})?.sceneHeight).toBe(720);
-		expect(parseLowSpecHooks({sceneHeight: 720})).toBeNull();
+		expect(parseLowSpecHooks({effectiveTier: 'low', videoHeight: 720})?.videoHeight).toBe(720);
+		expect(parseLowSpecHooks({videoHeight: 720})).toBeNull();
 	});
 });
