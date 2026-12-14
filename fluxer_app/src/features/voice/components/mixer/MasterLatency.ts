@@ -1,0 +1,66 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+/**
+ * Latency readout shown at the top of the master strip, in the
+ * section where input/bus strips carry their input preamp.
+ * Formatting is fixed-width (tabular digits are applied in CSS) so
+ * changing values never move neighbouring strip sections.
+ */
+export interface MixerLatencyInfo {
+	/** Whole send-path estimate, excluding network/Opus/receiver. */
+	estimatedMs: number | null;
+	/** Declared insert latency, voice + master chains. */
+	pluginMs: number | null;
+	/** Automatic compensation delay applied to the Mix side. */
+	compensationMs: number | null;
+	/** Measured capture-ring standing fill, when reported. */
+	measuredCaptureMs?: number | null;
+	/** Measured worst engine tick delay in the report window. */
+	tickLateMs?: number | null;
+	captureMs?: number | null;
+	engineBlockMs?: number | null;
+	workletMs?: number | null;
+	/** Non-zero per-plugin declared latency, for the tooltip. */
+	pluginBreakdown?: string | null;
+	/** Raw per-slot declared latency; names resolved by the strip bank. */
+	pluginSlots?: ReadonlyArray<{slotId: string; latencySamples: number; failed?: boolean}>;
+}
+
+const finite = (value: number | null | undefined): value is number =>
+	value != null && Number.isFinite(value);
+
+/** One-decimal fixed width: `  7.5`, `123.4`, ` --.-` when absent. */
+export function formatLatencyMs1(value: number | null | undefined): string {
+	if (!finite(value)) return ' --.-';
+	return Math.max(0, value).toFixed(1).padStart(5, ' ');
+}
+
+/** Integer fixed width for the headline estimate: ` 35`, `---`. */
+export function formatLatencyMs0(value: number | null | undefined): string {
+	if (!finite(value)) return '---';
+	return String(Math.round(Math.max(0, value))).padStart(3, ' ');
+}
+
+export interface MasterLatencyLines {
+	headline: string;
+	pluginLine: string;
+	measuredLine: string;
+	detail: string;
+}
+
+export function masterLatencyLines(info: MixerLatencyInfo | null | undefined): MasterLatencyLines {
+	const headline = `約${formatLatencyMs0(info?.estimatedMs)}ms`;
+	const pluginLine = `PLG ${formatLatencyMs1(info?.pluginMs)} 補正 ${formatLatencyMs1(info?.compensationMs)}`;
+	const measuredLine = `実測 CAP ${formatLatencyMs1(info?.measuredCaptureMs)}ms`;
+	const detailParts = [
+		finite(info?.estimatedMs)
+			? `送信経路レイテンシ推定 約${info.estimatedMs.toFixed(0)}ms（ネットワーク／Opus／受信側除く）`
+			: '送信経路レイテンシ推定 未取得',
+		`内訳 キャプチャ約${formatLatencyMs1(info?.captureMs).trim()}＋ブロック${formatLatencyMs1(info?.engineBlockMs).trim()}＋プラグイン${formatLatencyMs1(info?.pluginMs).trim()}＋補正${formatLatencyMs1(info?.compensationMs).trim()}＋再生約${formatLatencyMs1(info?.workletMs).trim()}ms`,
+		finite(info?.measuredCaptureMs) || finite(info?.tickLateMs)
+			? `実測 キャプチャ滞留${formatLatencyMs1(info?.measuredCaptureMs).trim()}ms／ティック遅れ最大${formatLatencyMs1(info?.tickLateMs).trim()}ms`
+			: '実測 未取得',
+	];
+	if (info?.pluginBreakdown) detailParts.push(`プラグイン内訳 ${info.pluginBreakdown}`);
+	return {headline, pluginLine, measuredLine, detail: detailParts.join('。')};
+}
