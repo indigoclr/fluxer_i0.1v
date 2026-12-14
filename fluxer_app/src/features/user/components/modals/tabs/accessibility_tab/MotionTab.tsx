@@ -4,8 +4,6 @@ import * as AccessibilityCommands from '@app/features/accessibility/commands/Acc
 import Accessibility from '@app/features/accessibility/state/Accessibility';
 import {Switch} from '@app/features/ui/components/form/FormSwitch';
 import {
-	KEEP_ANIMATIONS_GIF_PLAYBACK_HOVER_EFFECTS_AND_TOOLTIPS_DESCRIPTOR as KEEP_ANIMATIONS_GIF_PLAYBACK_HOVER_EFFECTS_AND_TOOLTIPS_RUNNING_DESCRIPTOR,
-	STAY_FULLY_INTERACTIVE_WHEN_UNFOCUSED_DESCRIPTOR,
 	SYNC_REDUCED_MOTION_SETTING_WITH_SYSTEM_DESCRIPTOR,
 } from '@app/features/user/utils/UserMessageDescriptors';
 import {msg} from '@lingui/core/macro';
@@ -61,13 +59,6 @@ export const MotionTabContent: React.FC = observer(() => {
 				disabled={syncReducedMotionWithSystem}
 				onChange={(value) => AccessibilityCommands.update({reducedMotionOverride: value})}
 				data-flx="user.accessibility-tab.motion-tab.motion-tab-content.switch.update--2"
-			/>
-			<Switch
-				label={i18n._(STAY_FULLY_INTERACTIVE_WHEN_UNFOCUSED_DESCRIPTOR)}
-				description={i18n._(KEEP_ANIMATIONS_GIF_PLAYBACK_HOVER_EFFECTS_AND_TOOLTIPS_RUNNING_DESCRIPTOR)}
-				value={Accessibility.stayInteractiveWhenUnfocused}
-				onChange={(value) => AccessibilityCommands.update({stayInteractiveWhenUnfocused: value})}
-				data-flx="user.accessibility-tab.motion-tab.motion-tab-content.switch.update--3"
 			/>
 		</>
 	);
