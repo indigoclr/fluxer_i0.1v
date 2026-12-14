@@ -8,6 +8,7 @@ import {
 	FULL_VIDEO_QUALITY_CAPS,
 	type VideoQualityCaps,
 } from '@app/features/voice/utils/VideoQualityCaps';
+import {capBitrateBps, capVideoQualityCaps, getLowSpecHooks} from '@app/features/voice/studio/LowSpecCaps';
 import {MAX_SCREEN_SHARE_BITRATE} from '@fluxer/constants/src/LimitConstants';
 
 export function hasHigherVideoQuality(): boolean {
@@ -26,8 +27,12 @@ export function hasHigherVideoQuality(): boolean {
 }
 
 export function getVideoQualityCaps(): VideoQualityCaps {
-	if (hasHigherVideoQuality()) return FULL_VIDEO_QUALITY_CAPS;
-	return {
+	// Low-spec tier is a ceiling over entitlement/instance caps: the
+	// effective share/camera resolution+fps every consumer (encode
+	// paths and settings UI alike) resolves through here.
+	const hooks = getLowSpecHooks();
+	if (hasHigherVideoQuality()) return capVideoQualityCaps(FULL_VIDEO_QUALITY_CAPS, hooks);
+	return capVideoQualityCaps({
 		screenShareMaxHeight: LimitResolver.resolve({
 			key: 'max_screen_share_resolution',
 			fallback: BASE_VIDEO_QUALITY_CAPS.screenShareMaxHeight,
@@ -40,9 +45,12 @@ export function getVideoQualityCaps(): VideoQualityCaps {
 			key: 'max_camera_resolution',
 			fallback: BASE_VIDEO_QUALITY_CAPS.cameraMaxHeight,
 		}),
-	};
+	}, hooks);
 }
 
 export function getScreenShareBitrateCeilingBps(): number {
-	return LimitResolver.resolve({key: 'max_screen_share_bitrate', fallback: MAX_SCREEN_SHARE_BITRATE});
+	return capBitrateBps(
+		LimitResolver.resolve({key: 'max_screen_share_bitrate', fallback: MAX_SCREEN_SHARE_BITRATE}),
+		getLowSpecHooks(),
+	);
 }
