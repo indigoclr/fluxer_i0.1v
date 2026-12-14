@@ -18,6 +18,21 @@
  *   so a slow plugin can never block or silence the call.
  */
 
+/**
+ * Identity of the output screen-share direct audio captures
+ * (same selection shape as a mixer input). Only a mixer input
+ * capturing this exact output is suppressed in the master;
+ * absent identity suppresses nothing.
+ */
+export interface ScreenShareAudioOutputIdentity {
+	readonly inputKind: string;
+	readonly inputGroup?: string | null;
+	readonly deviceId?: string | null;
+	readonly targetProcessId?: number | null;
+	readonly targetProcessName?: string | null;
+	readonly channelPairStart?: number | null;
+}
+
 export interface ActivityState {
 	readonly inCall: boolean;
 	readonly liveSharing: boolean;
@@ -32,6 +47,8 @@ export interface ActivityState {
 	readonly shareAudioDirect?: boolean;
 	/** Screen-share audio specifically (wins over audio-share). */
 	readonly screenShareAudioDirect?: boolean;
+	/** Output identity of the screen-share direct audio, if known. */
+	readonly screenShareAudioOutput?: ScreenShareAudioOutputIdentity | null;
 	readonly discordSending: boolean;
 	readonly studioUiVisible: boolean;
 	/**
@@ -83,6 +100,7 @@ export const IDLE_ACTIVITY: ActivityState = {
 	pushToTalkGated: false,
 	shareAudioDirect: false,
 	screenShareAudioDirect: false,
+	screenShareAudioOutput: null,
 };
 
 export function powerPlanFor(activity: ActivityState): PowerPlan {
@@ -196,6 +214,7 @@ export class ActivityAggregator {
 	private screenLiveSharing = false;
 	/** Direct screen-share audio publication live (source 'screen'). */
 	private screenShareAudioDirect = false;
+	private screenShareAudioOutput: ScreenShareAudioOutputIdentity | null = null;
 	private discordSending = false;
 	/** Manual test Discord toggle (independent of the real adapter). */
 	private manualDiscordSending = false;
@@ -214,6 +233,9 @@ export class ActivityAggregator {
 			// while its publication exists.
 			shareAudioDirect: this.shareAudioDirect || this.screenShareAudioDirect,
 			screenShareAudioDirect: this.screenShareAudioDirect,
+			screenShareAudioOutput: this.screenShareAudioDirect
+				? this.screenShareAudioOutput
+				: null,
 			discordSending: this.discordSending || this.manualDiscordSending,
 			studioUiVisible: [...this.uiVisibleBySource.values()].some(Boolean),
 			metersVisible: [...this.metersVisibleBySource.values()].some(Boolean),
@@ -286,6 +308,10 @@ export class ActivityAggregator {
 				} else if (report.liveSharing === false) {
 					this.screenShareAudioDirect = false;
 				}
+				if (report.screenShareAudioOutput !== undefined) {
+					this.screenShareAudioOutput = report.screenShareAudioOutput;
+				}
+				if (!this.screenShareAudioDirect) this.screenShareAudioOutput = null;
 				break;
 			case 'mic-test':
 				if (typeof report.micTestMonitor === 'boolean') this.micTestMonitor = report.micTestMonitor;
@@ -351,6 +377,7 @@ export class ActivityAggregator {
 		this.shareAudioDirect = false;
 		this.screenLiveSharing = false;
 		this.screenShareAudioDirect = false;
+		this.screenShareAudioOutput = null;
 		this.discordSending = false;
 		this.manualDiscordSending = false;
 		this.micTestMonitor = false;
