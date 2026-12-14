@@ -10,7 +10,7 @@
  *
  * Priority order (2026-12-14): stability > portability > features >
  * lightweight/low CPU+memory. Under resource pressure load is shed in the
- * DEGRADATION_ORDER sequence; voice audio, mixer control and call
+ * decorative/preview/share load first; voice audio, mixer control and call
  * stability are protected and are never dropped silently to save load.
  */
 
@@ -129,35 +129,6 @@ export const TIER_SETTINGS: Readonly<Record<QualityTier, TierSettings>> = Object
 	}),
 });
 
-/**
- * Load is shed in this order, least user impact first:
- * decorative animation/effects, then preview/meter refresh, then share
- * fps/resolution, then optional processing.
- */
-export type DegradationStep =
-	| 'decorative-animation-effects'
-	| 'preview-meter-refresh'
-	| 'share-fps-resolution'
-	| 'optional-processing';
-
-export const DEGRADATION_ORDER: ReadonlyArray<DegradationStep> = Object.freeze([
-	'decorative-animation-effects',
-	'preview-meter-refresh',
-	'share-fps-resolution',
-	'optional-processing',
-]);
-
-/**
- * Shed last, and never silently: if these cannot be kept the user is told
- * rather than the call degrading without explanation.
- */
-export type ProtectedSubsystem = 'voice-audio' | 'mixer-control' | 'call-stability';
-
-export const PROTECTED_FROM_DEGRADATION: ReadonlyArray<ProtectedSubsystem> = Object.freeze([
-	'voice-audio',
-	'mixer-control',
-	'call-stability',
-]);
 
 export interface MachineSpec {
 	/** Logical CPU cores; 0/unknown when detection failed. */
@@ -402,28 +373,6 @@ export function applyTierToSettings(
 	};
 }
 
-/**
- * One-click low-spec preset values for the settings profile: low tier,
- * heavy effects off. Locking is left to the user (auto-degrade may still
- * step down to minimum under pressure, which protects the call).
- */
-export function lowSpecPreset(): {qualityTier: QualityTier; heavyEffectsOff: boolean} {
-	return {qualityTier: 'low', heavyEffectsOff: true};
-}
-
-/**
- * Warning when the VST3 chain grows past what the tier expects. Warning
- * only: plugins are never blocked, bypassed or unloaded by this check.
- */
-export function pluginLoadWarning(slotCount: number, tier: QualityTier): string | null {
-	const threshold = TIER_SETTINGS[tier].maxPluginsWarn;
-	if (slotCount <= threshold) return null;
-	return (
-		`VST3プラグインが${slotCount}段あります。品質「${QUALITY_TIER_LABELS[tier]}」では` +
-		`${threshold}段までを目安としており、負荷で音声が不安定になる場合があります。` +
-		'プラグインは自動では無効化されません。'
-	);
-}
 
 /** Settings fields the low-spec hooks read (StudioSettings subset). */
 export interface LowSpecSettingsLike {
