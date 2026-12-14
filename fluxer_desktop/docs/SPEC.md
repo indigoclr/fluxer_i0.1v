@@ -33,7 +33,7 @@ OS別サポートマトリクス（2026-12-14、macOS／Linux作成予定。Wind
 |---|---|---|---|---|
 | Windows x64/arm64 | 進行中 | CI成功実績あり | 実機再確認待ち | 未了 |
 | macOS | 作成予定（共通コア＋薄いプラットフォーム層、ScreenCaptureKit/CoreAudio、TCC権限） | 未着手 | 未着手 | 未了（署名・公証も未手配） |
-| Linux | 作成予定（Waylandポータル/PipeWire、X11直接列挙） | 失敗段階で停止中 | 未着手 | 未了 |
+| Linux x64 | 実装済み（PipeWire/PulseAudioキャプチャ、monitorループバック、pw-recordアプリ出力・自ツリー除外、Linux VST3 .soホスト＋X11エディタ、Waylandポータル/X11画面共有は上流モジュール） | エンジン単体ビルド・テスト済み、CIワークフロー追加（未実行） | 未着手 | 未了（実デスクトップ音声・実プラグイン未検証） |
 
 共通方針: キャプチャ・デバイス列挙・権限・パス・パッケージングだけOS別に隔離し、能力クエリでUIが正直に適応する。設定・プラグインパスはポータブルフォルダ相対、ホスト登録なし。受け入れテストはOS毎に実施する。
 
@@ -614,7 +614,7 @@ SmartScreenの案内を `PORTABLE.md` に明記する。
   （スタジオタブ内）。DiscordへのLive PCM投入は配線済み。
 - フルビルド・型チェック（Node 26 + pnpm + Rustが必要。CIで実施する）。
 - Windows実機検証（DAW + IF、Discord実接続、実VST3プラグイン、ステレオE2E）。
-- macOS配布（署名・公証・実機検証が未了）。Linuxは一度停止中（2026-12-14 決定）。
+- macOS配布（署名・公証・実機検証が未了）。Linuxは portable-linux ブランチで実装済み（実機未検証）。
 - Phase 7後始末: 孤立依存 `@sapphi-red/web-noise-suppressor` は除去済み
   （lockfileはCIのno-frozen-lockfileで再生成）。lingui再抽出（探索/削除機能の
   .po残存）とテーマ変数再生成（`--discovery-card-*`）は未了で、生成系の
@@ -628,8 +628,7 @@ SmartScreenの案内を `PORTABLE.md` に明記する。
 
 - CIはWindows x64 / arm64のみ（`.github/workflows/portable-release.yml`、手動実行）。
   Windows x64／arm64 ポータブルZIPのビルド成功を確認済み（未署名、約339MB／約337MB）。
-  Linuxは一度停止中（2026-12-14 決定。ネイティブアドオン用システムライブラリ不足で
-  失敗した段階で停止）、macOSは署名・公証要件のため現時点では対象外。
+  Linuxは portable-linux ブランチ＋portable-linux.yml CI（tar.gzポータブル、AppImageは上流設定）で実装済みだがCI未実行・実機未検証、macOSは署名・公証要件のため現時点では対象外。
 - 成果物はポータブルZIP＋SHA-256。未署名でありSmartScreen警告が出る旨を案内する。
 - **CI追加手順（必須）**: portable-releaseワークフロー（mainブランチ）で
   electron-builder実行前に、対象アーキ毎に
