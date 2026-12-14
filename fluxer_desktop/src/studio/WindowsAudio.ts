@@ -43,29 +43,36 @@ export interface ClassifiedEndpoint extends WindowsCaptureEndpoint {
 	readonly note: string;
 }
 
-const ASIO_LOOPBACK_HINTS = [
-	'loopback',
-	'totalmix',
-	'rme',
-	'motu',
-	'focusrite',
-	' scarlett',
-	'clarett',
-	'universal audio',
-	'apollo',
-	'volt',
-	'steinberg',
-	'ur22',
-	'ur44',
-	'antelope',
-	'presonus',
-	'quantum',
-	'arturia',
-	'audient',
-	'id4',
-	'id14',
-	'id24',
-];
+// Interface-brand hints require a word boundary: bare substrings
+// ('volt', 'id4', 'rme') matched unrelated device names.
+const INTERFACE_BRAND_PATTERN =
+	/\b(rme|motu|focusrite|scarlett|clarett|universal audio|apollo|steinberg|antelope|presonus|arturia|audient)\b|\b(ur22|ur44|id4|id14|id24)\b|\bvolt \d|\bquantum \d/iu;
+
+/**
+ * DAW process detection by normalized exact/word-boundary name.
+ * Substring hints ('live', 'logic', 'reason', 'obs') promoted
+ * unrelated apps ("Alive", "Logical", ...) to the top of the list.
+ */
+const DAW_PROCESS_NAMES = new Set([
+	'cubase', 'cubase12', 'cubase13', 'cubase14', 'nuendo', 'protools', 'pro tools',
+	'studio one', 'studioone', 'reaper', 'ableton live', 'live', 'logic pro x', 'logic pro',
+	'fl studio', 'fl64', 'fl', 'bitwig studio', 'bitwig', 'reason', 'cakewalk', 'sonar',
+	'samplitude', 'waveform', 'audition', 'adobe audition', 'wavelab', 'sound forge',
+	'vegas pro', 'vegas', 'premiere pro', 'adobe premiere pro', 'davinci resolve', 'resolve',
+	'obs64', 'obs', 'mixbus', 'ardour', 'digital performer', 'performer', 'harrison mixbus',
+]);
+export function isLikelyDawProcessName(name: string): boolean {
+	const normalized = name
+		.toLowerCase()
+		.replace(/\.exe$/u, '')
+		.replace(/[_-]+/gu, ' ')
+		.replace(/\s+/gu, ' ')
+		.trim();
+	if (DAW_PROCESS_NAMES.has(normalized)) return true;
+	// Versioned executables: "Cubase 14", "Studio One 6", "REAPER 7".
+	const withoutVersion = normalized.replace(/\s+v?\d+(\.\d+)*$/u, '').trim();
+	return DAW_PROCESS_NAMES.has(withoutVersion);
+}
 const VIRTUAL_HINTS = ['vb-cable', 'vb-audio', 'voicemeeter', 'virtual cable', 'virtual audio', 'cable output'];
 const MIC_HINTS = ['microphone', 'mic in', 'マイク'];
 
@@ -82,14 +89,22 @@ export function classifyWindowsEndpoint(endpoint: WindowsCaptureEndpoint): Class
 			note: '仮想デバイスは非対応です（推奨・既定にしません）。IFループバック入力ペアかプロセスループバックを選んでください。',
 		};
 	}
-	const hasLoopbackHint = name.includes('loopback') || name.includes('totalmix') || name.includes('what u hear');
+	const isTotalMix = name.includes('totalmix');
+	const hasLoopbackHint = name.includes('loopback') || isTotalMix;
 	if (hasLoopbackHint && !MIC_HINTS.some((hint) => name.includes(hint))) {
+		// Only TotalMix / a loopback on a known interface brand is
+		// claimed to hear exclusive ASIO. A plain "Loopback" endpoint
+		// may be a software/shared-mode loopback; saying otherwise
+		// sends the user to a silent input with false confidence.
+		const hearsExclusiveDaw = isTotalMix || INTERFACE_BRAND_PATTERN.test(name);
 		return {
 			...base,
-			kind: 'asio-loopback',
-			inputKind: 'asio-loopback',
-			hearsExclusiveDaw: true,
-			note: 'Audio interface loopback. Enable loopback in the interface mixer and pick the loopback pair.',
+			kind: hearsExclusiveDaw ? 'asio-loopback' : 'wasapi-loopback',
+			inputKind: hearsExclusiveDaw ? 'asio-loopback' : 'wasapi-loopback',
+			hearsExclusiveDaw,
+			note: hearsExclusiveDaw
+				? 'Audio interface loopback. Enable loopback in the interface mixer and pick the loopback pair.'
+				: 'Loopback endpoint (brand不明). 排他ASIOのDAWが聞こえるか無音で確認してください。聞こえない場合はIFのループバック入力ペアを選んでください。',
 		};
 	}
 	if (name.includes('stereo mix') || name.includes('ステレオ ミキサー') || name.includes('what u hear')) {
@@ -115,7 +130,7 @@ export function classifyWindowsEndpoint(endpoint: WindowsCaptureEndpoint): Class
 		kind: 'other',
 		inputKind: 'hardware-loopback',
 		hearsExclusiveDaw: false,
-		note: ASIO_LOOPBACK_HINTS.some((hint) => name.includes(hint))
+		note: INTERFACE_BRAND_PATTERN.test(name)
 			? 'Audio interface input (brand match only). Pick the loopback pair in the interface mixer; a plain line/mic input will not hear exclusive ASIO.'
 			: 'Unclassified input. Verify it carries the DAW output before sharing.',
 	};
@@ -226,7 +241,7 @@ export function applyDawSharePreset(
 	const source: StudioSource = {
 		id: DAW_SHARE_SOURCE_ID,
 		kind: 'daw-share',
-		name: 'DAW出力共有',
+		name: profile.sources.find((s) => s.id === DAW_SHARE_SOURCE_ID)?.name ?? 'DAW出力共有',
 		enabled: true,
 		deviceId: input.group === 'process-loopback' ? null : endpoint.id,
 		inputKind: endpoint.inputKind,
@@ -237,7 +252,9 @@ export function applyDawSharePreset(
 		silenceThresholdDb: -70,
 		latencyCompensationMs: 0,
 		shareDestination: 'both',
-		trackName: endpoint.name,
+		// Device label only; display/publish names survive re-selection.
+		deviceName: endpoint.name,
+		trackName: profile.sources.find((s) => s.id === DAW_SHARE_SOURCE_ID)?.trackName ?? '',
 		trackEnabled: true,
 	};
 	const sources = profile.sources.some((s) => s.id === DAW_SHARE_SOURCE_ID)
@@ -245,11 +262,11 @@ export function applyDawSharePreset(
 		: [...profile.sources, source];
 	const strips = profile.strips.some((s) => s.sourceId === DAW_SHARE_SOURCE_ID)
 		? profile.strips
-		: [...profile.strips, {sourceId: DAW_SHARE_SOURCE_ID, gainDb: 0, muted: false, solo: false, pan: 0, monitor: false, monitorGainDb: 0, busAssignment: 'mix'}];
+		: [...profile.strips, {sourceId: DAW_SHARE_SOURCE_ID, gainDb: 0, muted: false, solo: false, pan: 0, panLeft: -1, panRight: 1}];
 	const liveBusId = profile.buses.find((bus) => bus.id === 'live-bus')?.id ?? profile.buses[0]?.id ?? 'live-bus';
 	const wanted: Array<Route> = [
-		{id: 'route-daw-live', fromId: DAW_SHARE_SOURCE_ID, toId: liveBusId, enabled: true, gainDb: 0},
-		{id: 'route-live-fluxer', fromId: liveBusId, toId: 'fluxer-live', enabled: true, gainDb: 0},
+		{id: 'route-daw-live', fromId: DAW_SHARE_SOURCE_ID, toId: liveBusId, enabled: true, gainDb: 0, mainOutput: true},
+		{id: 'route-live-fluxer', fromId: liveBusId, toId: 'fluxer-live', enabled: true, gainDb: 0, mainOutput: true},
 		{id: 'route-live-discord', fromId: liveBusId, toId: 'discord-bot', enabled: true, gainDb: 0},
 	];
 	const routes = [
@@ -340,7 +357,8 @@ export function applyMultipleShareInputs(
 			silenceThresholdDb: -70,
 			latencyCompensationMs: 0,
 			shareDestination: 'both',
-			trackName: endpoint.name,
+			deviceName: endpoint.name,
+			trackName: next.sources.find((src) => src.id === sourceId)?.trackName ?? '',
 			trackEnabled: true,
 		};
 		const sources = next.sources.some((src) => src.id === sourceId)
@@ -348,12 +366,12 @@ export function applyMultipleShareInputs(
 			: [...next.sources, source];
 		const strips = next.strips.some((strip) => strip.sourceId === sourceId)
 			? next.strips
-			: [...next.strips, {sourceId, gainDb: 0, muted: false, solo: false, pan: 0, monitor: false, monitorGainDb: 0, busAssignment: 'mix'}];
+			: [...next.strips, {sourceId, gainDb: 0, muted: false, solo: false, pan: 0, panLeft: -1, panRight: 1}];
 		const liveBusId = next.buses.find((bus) => bus.id === 'live-bus')?.id ?? next.buses[0]?.id ?? 'live-bus';
 		const routeId = `route-${sourceId}-live`;
 		const routes = [
 			...next.routes.filter((r) => r.id !== routeId && !(r.fromId === sourceId && r.toId === 'fluxer-voice')),
-			{id: routeId, fromId: sourceId, toId: liveBusId, enabled: true, gainDb: 0},
+			{id: routeId, fromId: sourceId, toId: liveBusId, enabled: true, gainDb: 0, mainOutput: true},
 		];
 		next = {...next, sources, strips, routes};
 	}
