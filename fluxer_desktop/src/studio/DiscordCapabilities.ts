@@ -111,7 +111,7 @@ export interface DiscordCapability {
  */
 export const DISCORD_CAPABILITY_MATRIX: ReadonlyArray<DiscordCapability> = [
 	{id: 'enumerate', labelJa: 'チャンネル／メンバー／ロール／ボイス状態の一覧', klass: 'bot',
-		intentJa: 'メンバー全件・プレゼンスは特権インテント（GuildMembers／GuildPresences）が必要。本アプリは要求しないためベストエフォート表示。',
+		intentJa: 'GuildMembers／MessageContentは段階フォールバックで要求し、Portalで承認された組み合わせだけ有効化される（状態のguildMembersEnabled／messageContentEnabledに表示）。未承認時はREST同期・本文空表示。GuildPresencesは要求しない。',
 		noteJa: 'Botが参加したサーバーのみ。見えないチャンネルは出ない。',
 		remedyJa: 'Botを招待し、対象チャンネルの表示権限を与える。'},
 	{id: 'message-send', labelJa: 'メッセージ送信', klass: 'bot', permission: 'SendMessages', permissions: ['ViewChannel', 'SendMessages'],
