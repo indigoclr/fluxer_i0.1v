@@ -57,7 +57,7 @@ interface SettingsSectionProps {
 	searchQuery: string;
 	initialGuildId?: string;
 	isExpanded: boolean;
-	onToggleExpand: () => void;
+	onToggleExpand: (tabType: UserSettingsTabType) => void;
 }
 
 const INLINE_TAB_COMPONENTS: Partial<Record<UserSettingsTabType, React.ComponentType<Record<string, unknown>>>> = {
@@ -100,7 +100,37 @@ function getAccountSearchTargetSection(matchedItems: Array<SearchableSettingItem
 	return targetSections.size === 1 ? (Array.from(targetSections)[0] ?? null) : null;
 }
 
-const SettingsSection: React.FC<SettingsSectionProps> = observer(
+/**
+ * Changed-section-only redraw: search results are rebuilt as fresh
+ * objects by the parent, so identity comparison never bails out.
+ * Compare the rendered content instead; toggling one section (or a
+ * setting changing inside another) then re-renders only sections
+ * whose own props actually changed. MobX-observed state inside a
+ * section still updates it through `observer`.
+ */
+export function settingsSectionPropsEqual(
+	prev: SettingsSectionProps,
+	next: SettingsSectionProps,
+): boolean {
+	return (
+		prev.tab.type === next.tab.type &&
+		prev.tab.label === next.tab.label &&
+		prev.tab.icon === next.tab.icon &&
+		prev.tab.iconWeight === next.tab.iconWeight &&
+		prev.searchQuery === next.searchQuery &&
+		prev.initialGuildId === next.initialGuildId &&
+		prev.isExpanded === next.isExpanded &&
+		prev.onToggleExpand === next.onToggleExpand &&
+		prev.matchedItems.length === next.matchedItems.length &&
+		prev.matchedItems.every((item, index) => {
+			const other = next.matchedItems[index];
+			return other != null && item.id === other.id && item.label === other.label;
+		})
+	);
+}
+
+const SettingsSection: React.FC<SettingsSectionProps> = React.memo(
+	observer(
 	({tab, matchedItems, searchQuery, initialGuildId, isExpanded, onToggleExpand}) => {
 		const contentRef = useRef<HTMLDivElement>(null);
 		const matchCount = matchedItems.length;
@@ -126,7 +156,7 @@ const SettingsSection: React.FC<SettingsSectionProps> = observer(
 				<button
 					type="button"
 					className={styles.sectionHeader}
-					onClick={onToggleExpand}
+					onClick={() => onToggleExpand(tab.type as UserSettingsTabType)}
 					data-flx="app.all-settings-renderer.settings-section.section-header.toggle-expand.button"
 				>
 					<div
@@ -196,7 +226,8 @@ const SettingsSection: React.FC<SettingsSectionProps> = observer(
 				)}
 			</div>
 		);
-	},
+	}),
+	settingsSectionPropsEqual,
 );
 export const AllSettingsRenderer: React.FC<AllSettingsRendererProps> = observer(
 	({searchQuery, searchResults, initialGuildId}) => {
@@ -290,7 +321,7 @@ export const AllSettingsRenderer: React.FC<AllSettingsRendererProps> = observer(
 						searchQuery={searchQuery}
 						initialGuildId={initialGuildId}
 						isExpanded={expandedTabs.has(result.tab.type)}
-						onToggleExpand={() => handleToggleExpand(result.tab.type)}
+						onToggleExpand={handleToggleExpand}
 						data-flx="app.all-settings-renderer.settings-section"
 					/>
 				))}
