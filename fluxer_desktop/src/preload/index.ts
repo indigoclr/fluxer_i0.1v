@@ -1069,7 +1069,11 @@ contextBridge.exposeInMainWorld('fluxerStudio', {
 		ipcRenderer.on('fluxer-studio:discord-notification', listener as never);
 		return () => ipcRenderer.removeListener('fluxer-studio:discord-notification', listener as never);
 	},
-	scanVst3: (folders: unknown, force?: unknown) => ipcRenderer.invoke('fluxer-studio:scan-vst3', folders, force === true),
+	// true = force rescan (discard cache), 'explicit' = rescan
+	// misses/errors/changed only, anything else = cache-authoritative
+	// catalog read (never spawns a scan process).
+	scanVst3: (folders: unknown, force?: unknown) =>
+		ipcRenderer.invoke('fluxer-studio:scan-vst3', folders, force === true ? true : force === 'explicit' ? 'explicit' : false),
 	updateActivity: (activity: unknown) => ipcRenderer.invoke('fluxer-studio:update-activity', activity),
 	powerPlan: () => ipcRenderer.invoke('fluxer-studio:power-plan'),
 	clearBlacklist: () => ipcRenderer.invoke('fluxer-studio:clear-blacklist'),
