@@ -43,6 +43,7 @@ import {
 import {GateProcessor} from '@electron/studio/VoiceFx';
 import {
 	expandScannedPluginClasses,
+	parseVst3ScanOutput,
 	pluginAuthorizationInfo,
 	isWaveShellModule,
 	resolvePluginSlots,
@@ -805,6 +806,24 @@ describe('vst3 host', () => {
 		expect(expanded[0]?.authorization?.status).toBe('unknown');
 		expect(expanded[0]?.authorization?.guidance).toContain('Waves Central');
 		expect(pluginAuthorizationInfo({name: 'X', scanError: 'license expired'}).status).toBe('unauthorized');
+		// Zero-class WaveShell = authorization hint; popup wait is its
+		// own state; neither blacklists.
+		expect(pluginAuthorizationInfo({name: 'WaveShell', isWaveShell: true, scanError: 'WaveShellがプラグインを1件も返しませんでした（zero classes）'}).status).toBe('unauthorized');
+		expect(pluginAuthorizationInfo({name: 'WaveShell', isWaveShell: true, scanError: 'popup-pending: 認証待ち'}).status).toBe('popup-pending');
+		// Standard folders resolve from the environment (Windows not
+		// always on C:) and dedupe against the C: fallbacks.
+		const folders = standardVst3Folders('win32', {
+			CommonProgramFiles: 'D:\\Program Files\\Common Files',
+			'CommonProgramFiles(x86)': 'D:\\Program Files (x86)\\Common Files',
+			ProgramFiles: 'D:\\Program Files',
+			'ProgramFiles(x86)': 'D:\\Program Files (x86)',
+		});
+		expect(folders[0]).toContain('D:');
+		expect(folders.some((folder) => folder.endsWith('Waves'))).toBe(true);
+		expect(new Set(folders.map((folder) => folder.toLowerCase())).size).toBe(folders.length);
+		// Vendor banner noise before the JSON must not hide a shell.
+		expect(parseVst3ScanOutput('Waves banner\n{"classes":[{"classId":"AAA","name":"CLA-2A","category":"Audio Module Class"}]}')?.classes?.length).toBe(1);
+		expect(parseVst3ScanOutput('not json')).toBeNull();
 		// Blacklisting one Waves plugin must not blacklist the whole shell.
 		const slot = (classId: string) => ({
 			id: classId,
