@@ -58,6 +58,13 @@ export const DefaultKeybindsList: React.FC<{searchQuery: string}> = observer(({s
 		const action = resolveKeybindCommand(entry.action);
 		if (action !== null && isActiveCustomKeybind(entry)) assignedActions.add(action);
 	}
+	// Effective default assignments (Windows PTT right Ctrl) count
+	// as assigned too.
+	for (const entry of defaults) {
+		if (!entry.informationalOnly && Keybind.getActiveCombosForAction(entry.action).length > 0) {
+			assignedActions.add(entry.action);
+		}
+	}
 	const normalized = normalizeQuery(searchQuery);
 	const sectionLabels: Record<KeybindSection, string> = {
 		defaults: i18n._(ASSIGNABLE_KEYBINDS_DESCRIPTOR),
