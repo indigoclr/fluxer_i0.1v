@@ -650,19 +650,6 @@ export const SIGN_OUT_DESCRIPTOR = msg({
 	message: 'Sign out',
 	comment: 'Generic action label that signs the current user out of the app.',
 });
-export const WHATS_NEW_DESCRIPTOR = msg({
-	message: "What's new",
-	comment: 'Settings menu entry that opens the latest patch notes for the app on the website.',
-});
-export const SUBMIT_FEEDBACK_DESCRIPTOR = msg({
-	message: 'Submit feedback',
-	comment: 'Settings menu entry that opens the feedback website, where people suggest features and report problems.',
-});
-export const DONATE_DESCRIPTOR = msg({
-	message: 'Donate',
-	comment:
-		'Settings menu entry that opens the donation page on the website, where people can give money to support Fluxer.',
-});
 export const OPENS_IN_BROWSER_DESCRIPTOR = msg({
 	message: 'Opens in your browser',
 	comment:
