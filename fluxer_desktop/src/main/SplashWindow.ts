@@ -22,7 +22,6 @@ const DESKTOP_SPLASH_STATE_CHANNEL = 'desktop-splash:state';
 const DESKTOP_SPLASH_READY_CHANNEL = 'desktop-splash:ready';
 const DESKTOP_SPLASH_RETRY_NOW_CHANNEL = 'desktop-splash:retry-now';
 const DESKTOP_SPLASH_QUIT_CHANNEL = 'desktop-splash:quit';
-const DESKTOP_SPLASH_OPEN_DOWNLOAD_CHANNEL = 'desktop-splash:open-download';
 const DESKTOP_SPLASH_NETWORK_ONLINE_CHANNEL = 'desktop-splash:network-online';
 const DESKTOP_SPLASH_OPEN_LOGS_CHANNEL = 'desktop-splash:open-logs';
 const DESKTOP_SPLASH_COPY_DIAGNOSTICS_CHANNEL = 'desktop-splash:copy-diagnostics';
@@ -49,7 +48,6 @@ export type SplashStatus = (typeof SplashStatus)[keyof typeof SplashStatus];
 
 const SplashActionKind = Object.freeze({
 	RETRY: 'retry',
-	DOWNLOAD: 'download',
 	QUIT: 'quit',
 } as const);
 
@@ -66,13 +64,11 @@ interface SerializedSplashAction {
 
 export const SplashAction = Object.freeze({
 	RETRY: Object.freeze({kind: SplashActionKind.RETRY}),
-	DOWNLOAD: Object.freeze({kind: SplashActionKind.DOWNLOAD}),
 	QUIT: Object.freeze({kind: SplashActionKind.QUIT}),
 } as const satisfies Readonly<Record<string, SplashActionDescriptor>>);
 
 const SPLASH_ACTION_LABEL_KEYS: Readonly<Record<SplashActionKind, string>> = Object.freeze({
 	[SplashActionKind.RETRY]: 'desktop.splash.retryNow',
-	[SplashActionKind.DOWNLOAD]: 'desktop.splash.downloadUpdate',
 	[SplashActionKind.QUIT]: 'desktop.splash.quit',
 });
 
@@ -140,7 +136,6 @@ const SPLASH_ACTION_KINDS = new Set<string>(Object.values(SplashActionKind));
 const retryListeners = new Set<SplashListener>();
 const quitListeners = new Set<SplashListener>();
 const networkOnlineListeners = new Set<SplashListener>();
-const openDownloadListeners = new Set<SplashListener>();
 const openLogsListeners = new Set<SplashListener>();
 const copyDiagnosticsListeners = new Set<SplashListener>();
 
@@ -264,10 +259,6 @@ function registerSplashIpc(): void {
 		if (!isSplashSender(event)) return;
 		emitSplashListeners(networkOnlineListeners);
 	});
-	ipcMain.on(DESKTOP_SPLASH_OPEN_DOWNLOAD_CHANNEL, (event) => {
-		if (!isSplashSender(event)) return;
-		emitSplashListeners(openDownloadListeners);
-	});
 	ipcMain.on(DESKTOP_SPLASH_OPEN_LOGS_CHANNEL, (event) => {
 		if (!isSplashSender(event)) return;
 		emitSplashListeners(openLogsListeners);
@@ -383,7 +374,6 @@ export function closeSplashWindow(): void {
 	retryListeners.clear();
 	quitListeners.clear();
 	networkOnlineListeners.clear();
-	openDownloadListeners.clear();
 	openLogsListeners.clear();
 	copyDiagnosticsListeners.clear();
 	if (readyWatchdog != null) {
@@ -415,13 +405,6 @@ export function setSplashState(state: SplashState): void {
 	splashWindow.webContents.send(DESKTOP_SPLASH_STATE_CHANNEL, serialized);
 }
 
-export function releaseSplashAffordance(): void {
-	if (!affordanceLatched) return;
-	affordanceLatched = false;
-	if (splashWindow == null || splashWindow.isDestroyed()) return;
-	splashWindow.setAlwaysOnTop(false);
-}
-
 export function onSplashRetry(listener: SplashListener): () => void {
 	return addSplashListener(retryListeners, listener);
 }
@@ -432,10 +415,6 @@ export function onSplashQuit(listener: SplashListener): () => void {
 
 export function onSplashNetworkOnline(listener: SplashListener): () => void {
 	return addSplashListener(networkOnlineListeners, listener);
-}
-
-export function onSplashOpenDownload(listener: SplashListener): () => void {
-	return addSplashListener(openDownloadListeners, listener);
 }
 
 export function onSplashOpenLogs(listener: SplashListener): () => void {
