@@ -93,7 +93,7 @@ const CONNECTIONS_DESCRIPTOR = msg({
 
 const STUDIO_DESCRIPTOR = msg({
 	message: 'スタジオ',
-	comment: 'User settings tab hosting standard audio/video settings plus studio audio, mixer, plugins and scenes.',
+	comment: 'User settings tab hosting standard audio/video settings plus studio audio, mixer and plugins.',
 });
 const NOTIFICATIONS_DESCRIPTOR = msg({
 	message: 'Notifications',
