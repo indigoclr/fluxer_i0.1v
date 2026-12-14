@@ -7,11 +7,10 @@ describe('studio settings section order', () => {
 	it('embeds audio input-to-output, then video source-to-output', () => {
 		expect([...STUDIO_SECTION_ORDER]).toEqual([
 			'audio',
-			'studio-audio-share',
-			'studio-shared-inputs',
+			'studio-mixer-inputs',
 			'studio-vst3',
 			'studio-mixer',
-					'studio-tracks',
+			'studio-tracks',
 			'studio-discord',
 			'studio-test',
 			'video',
