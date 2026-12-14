@@ -7,6 +7,7 @@ import {getConfiguredUserDataPaths, isPortableMode} from '@electron/common/UserD
 import {validateDawShareConfig} from '@electron/studio/DawShare';
 import {validateRouting} from '@electron/studio/Mixer';
 import {applyProfilePatch, loadStudioProfile, migrateStudioProfile, saveStudioProfile} from '@electron/studio/ProfileStore';
+import {DeferredProfileSave} from '@electron/studio/DeferredProfileSave';
 import {discordInviteUrl, isPlausibleApplicationId, isPlausibleBotToken} from '@electron/studio/DiscordSetup';
 import {
 	expandScannedPluginClasses,
@@ -14,13 +15,13 @@ import {
 	parseVst3ScanOutput,
 	emptyVst3ScanCache,
 	loadVst3ScanCache,
-	lookupVst3ScanCache,
 	mergeVst3ScanCaches,
 	saveVst3ScanCache,
 	scanVst3FoldersAsync,
 	standardVst3Folders,
 	storeVst3ScanCache,
 	vst3BlacklistKey,
+	vst3CatalogDecision,
 	vst3ModuleFingerprint,
 	withAuthorizationInfo,
 	type DiscoveredPlugin,
@@ -323,7 +324,7 @@ function applyActivityReport(report: ActivityReport, profile?: StudioProfile): A
 		try {
 			const configured = getConfiguredUserDataPaths();
 			effectiveProfile =
-				configured != null ? loadStudioProfile(configured.base).profile : defaultStudioProfile();
+				configured != null ? latestProfile(configured.base) : defaultStudioProfile();
 			cachedProfile = effectiveProfile;
 		} catch (error) {
 			logger.warn('Studio profile unavailable for activity; using defaults', {
@@ -394,9 +395,12 @@ function sampleAutoTier(): void {
 	try {
 		const configured = getConfiguredUserDataPaths();
 		cachedProfile = configured != null ? saveStudioProfile(configured.base, updated) : updated;
+		deferredProfileSave.adoptPersisted();
 	} catch {
 		cachedProfile = updated;
-		// Persisting the reason is best-effort; the tier still applies.
+		deferredProfileSave.schedule(updated);
+		// Persisting the reason is best-effort; the tier still applies
+		// and the deferred flush retries the write.
 	}
 	logger.info('Studio quality tier changed', {tier, reason: result.reason});
 	broadcastBridgeState();
@@ -412,10 +416,55 @@ function ensureAutoTierSampler(): void {
 let cachedProfile: StudioProfile | null = null;
 
 /**
- * Native engine owner. Dedicated Discord-destination PCM (bus 253)
+ * Deferred profile persistence: continuous drag edits configure the
+ * engine immediately from memory (signal unchanged) but coalesce
+ * the disk write into one save after a 700 ms quiet period (drag
+ * end), instead of write+fsync+backup rotation every 80/150 ms
+ * tick. Discrete edits, screen transitions (getProfile/unmount
+ * flush) and app exit flush at once. The pending profile carries
+ * the last persisted revision; revision bumps only on persist.
+ * While a profile is pending it is authoritative over the stale
+ * on-disk copy for every main-process reader/writer below.
+ */
+const deferredProfileSave = new DeferredProfileSave<StudioProfile>({
+	delayMs: 700,
+	maxWaitMs: 30_000,
+	persist: (profile) => {
+		const configured = getConfiguredUserDataPaths();
+		if (configured == null) throw new Error('User data path is not configured yet');
+		return saveStudioProfile(configured.base, profile, {preMigrated: true});
+	},
+	onPersisted: (profile) => {
+		cachedProfile = profile;
+	},
+	onError: (error) => {
+		logger.warn('Deferred studio profile save failed; pending edit retained for next flush/exit', {
+			message: error instanceof Error ? error.message : String(error),
+		});
+	},
+});
+
+/** Pending deferred profile if any, else the on-disk profile. */
+function latestProfile(dataBase: string): StudioProfile {
+	return deferredProfileSave.pending ?? loadStudioProfile(dataBase).profile;
+}
+
+/**
+ * Persist any deferred edit now. Returns the persisted profile or
+ * null when disk was already current. Throws the original save
+ * error (pending retained) so callers can surface the real reason.
+ */
+function flushDeferredProfileSave(): StudioProfile | null {
+	const persisted = deferredProfileSave.flush();
+	if (persisted != null) cachedProfile = persisted;
+	return persisted;
+}
+
+/**
+ * Native engine owner. Master OUT PCM (bus 253, the same
+ * Voice+Live signal Fluxer publishes and the mic test returns)
  * goes to the Discord Bot adapter (with the Discord send gain
- * applied) while Discord sending is active; it is no longer the
- * shared Fluxer Live bus.
+ * applied) while Discord sending is active.
  * Voice/live PCM is forwarded to the renderer immediately
  * for LiveKit separate-track publish; see StudioPcmBridge in fluxer_app.
  */
@@ -487,7 +536,7 @@ function pruneRegisteredWindows(): void {
 	}
 }
 
-function queuePcmForRenderer(bus: 0 | 1 | 252 | 254 | 255, channels: number, samples: Float32Array): void {
+function queuePcmForRenderer(bus: 0 | 1 | 2 | 252 | 254 | 255, channels: number, samples: Float32Array): void {
 	let target =
 		pcmTargetWebContentsId != null ? windowByWebContentsId(pcmTargetWebContentsId) : null;
 	if (target == null && pcmTargetWebContentsId != null) {
@@ -509,42 +558,32 @@ function queuePcmForRenderer(bus: 0 | 1 | 252 | 254 | 255, channels: number, sam
 		channels,
 		sampleRate: 48000,
 		samples,
+		// Epoch stamp so the renderer can measure main->renderer
+		// PCM transfer time for latency diagnostics. Diagnostics
+		// only: forwarding timing/buffering is unchanged.
+		sentAtMs: Date.now(),
 	});
 }
 
 function bridgeState(): unknown {
 	const settings = cachedProfile?.settings;
-	const sources = cachedProfile?.sources ?? [];
-	const assignmentFor = (kind: string, bus: number, channels: 1 | 2) => {
-		const source = sources.find((candidate) => candidate.kind === kind);
-		if (source == null) return null;
-		return {
-			bus,
-			name: source.trackName.trim() !== '' ? source.trackName : source.name,
-			channels,
-			enabled: source.enabled && source.trackEnabled,
-		};
-	};
 	return {
 		activity: {inCall: lastActivity.inCall, liveSharing: lastActivity.liveSharing},
 		settings: {
-			publishSeparateTracks: FIXED_STUDIO_SETTINGS.publishSeparateTracks,
 			musicPreset: FIXED_STUDIO_SETTINGS.musicPreset,
 			audioBitrateKbps: FIXED_STUDIO_SETTINGS.audioBitrateKbps,
-			maxTracks: FIXED_STUDIO_SETTINGS.maxTracks,
-			trackFallback: FIXED_STUDIO_SETTINGS.trackFallback,
+			// Share/screen audio is direct output bypassing mixer
+			// routing/master; other audio exits via Master OUT.
+			// No destination/track-name choice.
 			audioShare: {
 				enabled: settings?.audioShareEnabled ?? false,
-				destination: settings?.audioShareDestination ?? 'fluxer',
-				trackName: settings?.audioShareTrackName ?? 'オーディオ共有',
+				destination: 'both',
+				trackName: 'オーディオ共有',
 			},
-			// Bus 0/1 naming from the profile sources. Extra per-input
-			// buses (2+) are not forwarded by the engine yet, so no
-			// silent extra tracks are promised here.
-			trackAssignments: [
-				assignmentFor('voice-mic', 0, 1),
-				assignmentFor('daw-share', 1, 2),
-			].filter((assignment) => assignment != null),
+			// Bus 0/1 are the fixed Voice/Live Master OUT tracks;
+			// bus 2 is direct share audio. No source-kind assignment
+			// renames or suppresses them.
+			trackAssignments: [],
 			// Low-spec hooks for encode/preview/meter consumers:
 			// tier-capped scene/fps/bitrate, preview + meter
 			// throttling, simulcast layers, thumbnail cap and
@@ -605,9 +644,21 @@ const studioEngine = new StudioEngine({
 	onLivePcm: (samples) => {
 		if (lastActivity.liveSharing || lastActivity.inCall) queuePcmForRenderer(1, 2, samples);
 	},
+	onShareDirectPcm: (samples) => {
+		// Direct share audio (bus 2), bypassing routing/master.
+		// Screen-share direct wins: never forward both directs.
+		if (
+			(lastActivity.liveSharing || lastActivity.inCall) &&
+			cachedProfile?.settings.audioShareEnabled === true &&
+			lastActivity.screenShareAudioDirect !== true
+		) {
+			queuePcmForRenderer(2, 2, samples);
+		}
+	},
 	onDiscordPcm: (samples) => {
-		// Dedicated discord-bot destination mix from the engine
-		// (bus 253); Discord routing/send levels/mute gate apply.
+		// Master OUT from the engine (bus 253): the same signal
+		// as Fluxer Voice+Live and the mic-test return. Only the
+		// Discord send gain applies on top.
 		if (!lastActivity.discordSending) return;
 		const gainDb = cachedProfile?.discord.gainDb ?? 0;
 		if (gainDb === 0) {
@@ -668,7 +719,12 @@ const studioEngine = new StudioEngine({
 			try {
 				const c = getConfiguredUserDataPaths();
 				cachedProfile = c != null ? saveStudioProfile(c.base, updated) : updated;
-			} catch { cachedProfile = updated; /* best-effort */ }
+				deferredProfileSave.adoptPersisted();
+			} catch {
+				cachedProfile = updated;
+				deferredProfileSave.schedule(updated);
+				/* best-effort; deferred flush retries */
+			}
 		}
 		if (event.type === 'silence-warning' && event.silent) {
 			logger.warn('Studio engine silence warning', {source: event.source, message: event.message});
@@ -691,7 +747,7 @@ function persistBlacklistedSlots(
 	try {
 		const configured = getConfiguredUserDataPaths();
 		if (configured == null) return null;
-		const current = loadStudioProfile(configured.base).profile;
+		const current = latestProfile(configured.base);
 		const blacklist = new Set(current.vst3Blacklist);
 		const strikes: Record<string, number> = {...(current.vst3CrashStrikes ?? {})};
 		let changed = false;
@@ -717,6 +773,7 @@ function persistBlacklistedSlots(
 		const profile = saveStudioProfile(configured.base, {
 			...current, vst3Blacklist: [...blacklist], vst3CrashStrikes: strikes,
 		});
+		deferredProfileSave.adoptPersisted();
 		cachedProfile = profile;
 		logger.warn('Recorded studio plugin crash strike / blacklist', {slotIds, reason, strikes});
 		return profile;
@@ -734,6 +791,16 @@ function persistBlacklistedSlots(
  * close-to-quit never leaves the engine/Bot running (2026-12-14).
  */
 export function shutdownStudio(): void {
+	// Exit flush: a drag edit still inside its debounce window must
+	// reach disk before teardown. Failure is logged with its real
+	// reason; teardown proceeds either way.
+	try {
+		flushDeferredProfileSave();
+	} catch (error) {
+		logger.warn('Failed to flush deferred studio profile save on exit', {
+			message: error instanceof Error ? error.message : String(error),
+		});
+	}
 	lastActivity = activityAggregator.reset();
 	studioEngine.shutdownNow();
 	disconnectDiscordBot();
@@ -751,7 +818,7 @@ function clearBlacklistForPlugin(
 	classId: string | null,
 ): {profile: StudioProfile; cleared: boolean} {
 	const configured = getConfiguredUserDataPaths();
-	const current = configured != null ? loadStudioProfile(configured.base).profile : (cachedProfile as StudioProfile);
+	const current = configured != null ? latestProfile(configured.base) : (cachedProfile as StudioProfile);
 	const base = pluginPath.split(/[\\/]/).pop()?.toLowerCase() ?? '';
 	const key = `${classId ?? ''}|${base}`.toLowerCase();
 	const isShell = /waveshell/iu.test(pluginPath);
@@ -769,6 +836,7 @@ function clearBlacklistForPlugin(
 	if (kept.length === current.vst3Blacklist.length && !strikesCleared) return {profile: current, cleared: false};
 	const unsaved: StudioProfile = {...current, vst3Blacklist: kept, vst3CrashStrikes: strikes};
 	const profile = configured != null ? saveStudioProfile(configured.base, unsaved) : unsaved;
+	deferredProfileSave.adoptPersisted();
 	cachedProfile = profile;
 	studioEngine.configure(profile);
 	logger.info('Cleared blacklist entry for explicit retry', {pluginPath, classId});
@@ -777,7 +845,7 @@ function clearBlacklistForPlugin(
 
 function clearBlacklistForSlot(slotId: string): {profile: StudioProfile; cleared: boolean} {
 	const configured = getConfiguredUserDataPaths();
-	const current = configured != null ? loadStudioProfile(configured.base).profile : (cachedProfile as StudioProfile);
+	const current = configured != null ? latestProfile(configured.base) : (cachedProfile as StudioProfile);
 	const slot = allInsertSlots(current).find((candidate) => candidate.id === slotId);
 	if (slot == null || isBuiltinSlot(slot)) {
 		return {profile: current, cleared: false};
@@ -795,7 +863,7 @@ export function registerStudioIpcHandlers(): void {
 	};
 
 	const currentProfile = (): StudioProfile => {
-		const profile = loadStudioProfile(dataBase()).profile;
+		const profile = latestProfile(dataBase());
 		cachedProfile = profile;
 		return profile;
 	};
@@ -855,6 +923,26 @@ export function registerStudioIpcHandlers(): void {
 	autoLoginTimer.unref?.();
 
 	ipcMain.handle(STUDIO_IPC_CHANNELS.getProfile, () => {
+		// Screen transition flush: a surface opening (settings tab,
+		// mixer panel) first lands any deferred drag edit, so it
+		// loads the persisted revision instead of a stale snapshot.
+		// A flush failure must not block the surface: it loads the
+		// pending profile and sees the original failure reason.
+		if (deferredProfileSave.pending != null) {
+			try {
+				flushDeferredProfileSave();
+			} catch (error) {
+				const pending = deferredProfileSave.pending as StudioProfile;
+				cachedProfile = pending;
+				return {
+					profile: pending,
+					source: 'profile',
+					error: null,
+					persisted: false,
+					persistError: error instanceof Error ? error.message : String(error),
+				};
+			}
+		}
 		const loaded = loadStudioProfile(dataBase());
 		cachedProfile = loaded.profile;
 		return loaded;
@@ -866,23 +954,66 @@ export function registerStudioIpcHandlers(): void {
 	// current profile, so settings/mixer/Discord/share surfaces can
 	// no longer revert each other with whole-profile overwrites.
 	const handleSaveProfile = (raw: unknown): unknown => {
-		const onDisk = (() => { try { return loadStudioProfile(dataBase()).profile; } catch { return null; } })();
+		const record = raw != null && typeof raw === 'object' ? (raw as Record<string, unknown>) : null;
 		const isPatch =
-			raw != null &&
-			typeof raw === 'object' &&
-			'patch' in (raw as Record<string, unknown>) &&
-			(raw as Record<string, unknown>).patch != null &&
-			typeof (raw as Record<string, unknown>).patch === 'object';
+			record != null &&
+			'patch' in record &&
+			record.patch != null &&
+			typeof record.patch === 'object';
+		// Explicit commit of deferred drag edits (drag end / unmount /
+		// screen transition): persist whatever is pending, no patch.
+		if (record?.flush === true && !isPatch) {
+			try {
+				const persisted = flushDeferredProfileSave();
+				const profile = persisted ?? latestProfile(dataBase());
+				cachedProfile = profile;
+				return {ok: true, profile, problems: [], revision: profile.revision ?? 0, persisted: true};
+			} catch (error) {
+				const profile = deferredProfileSave.pending ?? latestProfile(dataBase());
+				return {
+					ok: false,
+					error: error instanceof Error ? error.message : String(error),
+					profile,
+					problems: [],
+					revision: profile.revision ?? 0,
+					persisted: false,
+				};
+			}
+		}
+		// Continuous drag edits defer only the disk write; discrete
+		// edits and whole-profile saves persist immediately, in the
+		// original save-then-configure order.
+		const deferPersist = isPatch && record?.deferPersist === true;
+		let onDisk = (() => { try { return loadStudioProfile(dataBase()).profile; } catch { return null; } })();
 		let migrated: StudioProfile;
 		if (isPatch) {
-			if (onDisk == null) throw new Error('Studio profile is not available for a partial update');
-			migrated = applyProfilePatch(onDisk, (raw as {patch: unknown}).patch);
+			// Merge onto the latest profile: while a drag edit is
+			// deferred, the on-disk copy is stale and merging onto it
+			// would revert the pending edit.
+			const base = deferredProfileSave.pending ?? onDisk;
+			if (base == null) throw new Error('Studio profile is not available for a partial update');
+			migrated = applyProfilePatch(base, record.patch);
 		} else {
 			migrated = migrateStudioProfile(raw);
-			const rawRevision =
-				raw != null && typeof raw === 'object' && typeof (raw as {revision?: unknown}).revision === 'number'
-					? ((raw as {revision: number}).revision)
-					: null;
+			// A whole-profile save must never silently overwrite a
+			// deferred edit: land the pending edit first, then the
+			// revision check below judges this save against it.
+			if (deferredProfileSave.pending != null) {
+				try {
+					onDisk = flushDeferredProfileSave() ?? onDisk;
+				} catch (error) {
+					const pending = deferredProfileSave.pending as StudioProfile;
+					return {
+						ok: false,
+						error: error instanceof Error ? error.message : String(error),
+						profile: pending,
+						problems: [],
+						revision: pending.revision ?? 0,
+						persisted: false,
+					};
+				}
+			}
+			const rawRevision = typeof record?.revision === 'number' ? record.revision : null;
 			if (onDisk != null && rawRevision != null && rawRevision < (onDisk.revision ?? 0)) {
 				logger.warn('Rejected stale whole-profile save', {rawRevision, currentRevision: onDisk.revision});
 				return {
@@ -899,20 +1030,48 @@ export function registerStudioIpcHandlers(): void {
 		// (editor retry / picker retry / clear-all). Renderer-supplied
 		// values are ignored on every save, so a stale draft can
 		// neither resurrect a cleared entry nor roll back strikes.
-		const profile = onDisk == null ? migrated : {
+		// While deferred, the pending profile already carries the
+		// main-owned values (crash recording merges into it too).
+		const mainOwnedBase = deferredProfileSave.pending ?? onDisk;
+		const profile = mainOwnedBase == null ? migrated : {
 			...migrated,
-			vst3Blacklist: onDisk.vst3Blacklist,
-			vst3CrashStrikes: onDisk.vst3CrashStrikes ?? {},
+			vst3Blacklist: mainOwnedBase.vst3Blacklist,
+			vst3CrashStrikes: mainOwnedBase.vst3CrashStrikes ?? {},
 		};
 		const problems = [
 			...validateRouting(profile).map((problem) => problem.message),
 			...validateDawShareConfig(profile.dawShare, process.platform).map((problem) => problem.message),
 		];
-		// Already migrated above (patch or whole-profile): don't
-		// migrate a second time inside the save.
-		const saved = saveStudioProfile(dataBase(), profile, {preMigrated: true});
-		cachedProfile = saved;
-		studioEngine.configure(saved);
+		let saved: StudioProfile;
+		if (deferPersist) {
+			// Engine first from memory so the drag is audible exactly
+			// as before; the disk write coalesces into one save at
+			// drag end. Revision stays at the last persisted value
+			// until that save lands.
+			saved = profile;
+			cachedProfile = saved;
+			deferredProfileSave.schedule(saved);
+			studioEngine.configure(saved);
+		} else {
+			// Already migrated above (patch or whole-profile): don't
+			// migrate a second time inside the save. Save-then-
+			// configure order is preserved for immediate saves.
+			try {
+				saved = saveStudioProfile(dataBase(), profile, {preMigrated: true});
+			} catch (error) {
+				// Keep the edit audible and retryable instead of
+				// dropping it: it becomes the pending deferred
+				// profile, and the caller still sees the original
+				// failure reason.
+				cachedProfile = profile;
+				deferredProfileSave.schedule(profile);
+				studioEngine.configure(profile);
+				throw error;
+			}
+			deferredProfileSave.adoptPersisted();
+			cachedProfile = saved;
+			studioEngine.configure(saved);
+		}
 		// Broadcasts bridge state itself; a second broadcast here
 		// only re-stringified the same state.
 		syncAudioShareActivity(saved);
@@ -922,16 +1081,26 @@ export function registerStudioIpcHandlers(): void {
 		// bot was already logged in or still tokenless. App-start and
 		// token-save paths call maybeAutoLoginDiscord directly.
 		const discordLoginInputsChanged =
-			onDisk == null ||
-			onDisk.discord.notificationsEnabled !== saved.discord.notificationsEnabled ||
-			onDisk.discord.tokenSecretName !== saved.discord.tokenSecretName;
+			mainOwnedBase == null ||
+			mainOwnedBase.discord.notificationsEnabled !== saved.discord.notificationsEnabled ||
+			mainOwnedBase.discord.tokenSecretName !== saved.discord.tokenSecretName;
 		if (discordLoginInputsChanged && saved.discord.notificationsEnabled !== false) {
 			maybeAutoLoginDiscord('profile-save', saved);
 		}
 		if (problems.length > 0) {
 			logger.warn('Saved studio profile with routing problems for the UI to surface', {problems});
 		}
-		return {ok: true, profile: saved, problems, revision: saved.revision ?? 0};
+		const persistError = deferredProfileSave.lastError;
+		return {
+			ok: true,
+			profile: saved,
+			problems,
+			revision: saved.revision ?? 0,
+			persisted: !deferPersist,
+			...(persistError != null
+				? {persistError: persistError instanceof Error ? persistError.message : String(persistError)}
+				: {}),
+		};
 	};
 	ipcMain.handle(STUDIO_IPC_CHANNELS.saveProfile, (_event, raw: unknown) => handleSaveProfile(raw));
 	ipcMain.handle(STUDIO_IPC_CHANNELS.updateProfile, (_event, raw: unknown) => handleSaveProfile(raw));
@@ -960,8 +1129,16 @@ export function registerStudioIpcHandlers(): void {
 	let scanGeneration = 0;
 	let forceScanGeneration = 0;
 	ipcMain.handle(STUDIO_IPC_CHANNELS.scanVst3, async (_event, extraFolders: unknown, forceRescan?: unknown) => {
-		const force = forceRescan === true;
-		const generation = ++scanGeneration;
+		// Scan cache is authoritative: a plain catalog request
+		// (picker opening) never spawns a scan process. Only an
+		// explicit rescan does: 'explicit' (mixer ↻ / retry click)
+		// rescans misses/errors/changed modules, true (settings
+		// 強制再スキャン) discards the cache and rescans everything.
+		const scanMode = forceRescan === true ? 'force' : forceRescan === 'explicit' ? 'explicit' : 'catalog';
+		const force = scanMode === 'force';
+		// Catalog requests neither supersede nor are superseded:
+		// they only read the cache.
+		const generation = scanMode === 'catalog' ? scanGeneration : ++scanGeneration;
 		if (force) forceScanGeneration = generation;
 		const isCurrentGeneration = (): boolean => generation >= forceScanGeneration;
 		const folders = [
@@ -1098,10 +1275,23 @@ export function registerStudioIpcHandlers(): void {
 			});
 		const scanOne = async (plugin: DiscoveredPlugin): Promise<Array<ScannedPlugin>> => {
 			const fingerprint = vst3ModuleFingerprint(plugin.path);
-			const cached = force ? null : lookupVst3ScanCache(scanCache, plugin.path, fingerprint);
-			// Old shell-only / incomplete cache is discarded, never served.
-			const shellOnlyCache = cached != null && isWaveShellModule(plugin.path) && cached.plugins.length <= 1;
-			if (!shellOnlyCache && cached != null && cached.plugins.length > 0 && cached.plugins.every((entry) => entry.scanError == null && entry.classId != null)) return cached.plugins.map((entry) => ({...entry, scanDiagnostics: `shell=${plugin.path}; cache=hit; entries=${cached.plugins.length}; scan=not-run(cached)`}));
+			const decision = vst3CatalogDecision(scanCache, plugin.path, fingerprint, scanMode);
+			if (decision.action === 'cache') {
+				return decision.entry.plugins.map((entry) => ({...entry, scanDiagnostics: `shell=${plugin.path}; cache=hit; entries=${decision.entry.plugins.length}; scan=not-run(cached)`}));
+			}
+			if (decision.action === 'placeholder') {
+				// Catalog mode, nothing servable cached: visible
+				// unscanned placeholder (click = explicit rescan),
+				// never a hidden module and never a scan process.
+				return [withAuthorizationInfo({
+					...plugin,
+					isWaveShell: isWaveShellModule(plugin.path),
+					classId: null,
+					scanError: decision.reason,
+					blacklistCandidate: false,
+					scanDiagnostics: `shell=${plugin.path}; cache=authoritative-miss; scan=not-run(explicit rescan required)`,
+				})];
+			}
 			// Popup wait is indefinite for the process, bounded for the
 			// catalog: after 25s the module shows as 認証待ち and the scan
 			// continues in the background (no duplicate spawn). This
@@ -1135,15 +1325,19 @@ export function registerStudioIpcHandlers(): void {
 				for (;;) {
 					// Cancelled by a newer force rescan: stop
 					// spawning scan processes for the remaining
-					// modules; the force scan covers them.
-					if (!isCurrentGeneration()) return;
+					// modules; the force scan covers them. Catalog
+					// reads spawn nothing and are never cancelled.
+					if (scanMode !== 'catalog' && !isCurrentGeneration()) return;
 					const plugin = queue.shift();
 					if (plugin == null) return;
 					scanned.push(await scanOne(plugin));
 				}
 			}),
 		);
-		persistScanCache();
+		// Catalog mode stored nothing; only an explicit/force scan
+		// writes the cache or re-points saved slots (a picker opening
+		// must not persist the profile as a side effect).
+		if (scanMode !== 'catalog') persistScanCache();
 		const seen = new Set<string>();
 		const hints = [
 			...(fs.existsSync('C:\\Program Files\\Waves\\Waves Central\\Waves Central.exe') || fs.existsSync('/Applications/Waves Central.app') ? ['Waves Central 検出'] : []),
@@ -1155,6 +1349,7 @@ export function registerStudioIpcHandlers(): void {
 		// A superseded scan must not rewrite the profile from its
 		// stale catalog; the force scan that replaced it will.
 		try {
+			if (scanMode === 'catalog') throw new Error('catalog read: no re-pointing');
 			if (!isCurrentGeneration()) throw new Error('scan superseded');
 			const current = currentProfile();
 			let changed = false;
@@ -1170,6 +1365,7 @@ export function registerStudioIpcHandlers(): void {
 			if (changed) {
 				const updated = {...current, voiceFx: {...current.voiceFx, vst3Slots: slots}, masterInserts};
 				const saved = saveStudioProfile(dataBase(), updated);
+				deferredProfileSave.adoptPersisted();
 				cachedProfile = saved;
 				studioEngine.configure(saved);
 			}
@@ -1274,9 +1470,10 @@ export function registerStudioIpcHandlers(): void {
 	});
 	ipcMain.handle(STUDIO_IPC_CHANNELS.applyDawSharePreset, (_event, raw: unknown) => {
 		const endpoint = raw as ClassifiedEndpoint;
-		const current = loadStudioProfile(dataBase()).profile;
+		const current = latestProfile(dataBase());
 		const applied = applyDawSharePreset(current, endpoint);
 		const profile = saveStudioProfile(dataBase(), applied);
+		deferredProfileSave.adoptPersisted();
 		cachedProfile = profile;
 		studioEngine.configure(profile);
 		logger.info('Applied DAW出力共有 preset', {inputKind: endpoint.inputKind});
@@ -1408,8 +1605,9 @@ export function registerStudioIpcHandlers(): void {
 		};
 	});
 	ipcMain.handle(STUDIO_IPC_CHANNELS.clearBlacklist, () => {
-		const current = loadStudioProfile(dataBase()).profile;
+		const current = latestProfile(dataBase());
 		const profile = saveStudioProfile(dataBase(), {...current, vst3Blacklist: [], vst3CrashStrikes: {}});
+		deferredProfileSave.adoptPersisted();
 		cachedProfile = profile;
 		studioEngine.configure(profile);
 		return {ok: true, profile, problems: [], revision: profile.revision ?? 0};
@@ -1448,9 +1646,10 @@ export function registerStudioIpcHandlers(): void {
 	});
 	ipcMain.handle(STUDIO_IPC_CHANNELS.applyInputs, (_event, raw: unknown) => {
 		const endpoints = (Array.isArray(raw) ? raw : []) as Array<ClassifiedEndpoint>;
-		const current = loadStudioProfile(dataBase()).profile;
+		const current = latestProfile(dataBase());
 		const applied = applyMultipleShareInputs(current, endpoints);
 		const profile = saveStudioProfile(dataBase(), applied);
+		deferredProfileSave.adoptPersisted();
 		cachedProfile = profile;
 		studioEngine.configure(profile);
 		return {ok: true, profile, problems: validateRouting(profile).map((problem) => problem.message), revision: profile.revision ?? 0};
