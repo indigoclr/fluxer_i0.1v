@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+import {MASTER_IN_ID} from '@electron/studio/Types';
 import type {ChannelStrip, Route, StereoBus, StudioDestinationId, StudioProfile} from '@electron/studio/Types';
+
+/** Effective final destination of a route (MasterIN routes carry it). */
+export function routeDestination(route: {readonly toId: string; readonly masterDestination?: string}): string {
+	return route.toId === MASTER_IN_ID ? (route.masterDestination ?? 'fluxer-live') : route.toId;
+}
 
 /**
  * Virtual stereo mixer + routing core.
@@ -214,7 +220,7 @@ export interface FeedbackLoop {
 	readonly gainCapDb: number;
 }
 
-type RouteLike = Pick<Route, 'id' | 'fromId' | 'toId' | 'enabled' | 'muted' | 'gainDb'>;
+type RouteLike = Pick<Route, 'id' | 'fromId' | 'toId' | 'enabled' | 'muted' | 'gainDb' | 'masterDestination'>;
 
 /** Shortest enabled/unmuted path from `from` to `to`, or null. */
 function findRoutePath(routes: ReadonlyArray<RouteLike>, from: string, to: string): Array<string> | null {
@@ -286,7 +292,6 @@ export interface RouteGainContext {
 		readonly sourceId: string;
 		readonly gainDb: number;
 		readonly preampPercent?: number;
-		readonly groupId?: string | null;
 	}>;
 	readonly buses: ReadonlyArray<{
 		readonly id: string;
@@ -301,30 +306,14 @@ export interface RouteGainContext {
 	readonly settings?: {
 		readonly masterGainDb?: number;
 		readonly masterMuted?: boolean;
-		readonly mixerVcaGainDb?: Readonly<Record<string, number>>;
 	};
 }
 
-type RouteLikeFull = RouteLike & {readonly preFader?: boolean; readonly mainOutput?: boolean};
-
-/**
- * Effective fader gain: member gainDb + VCA true offset. The offset
- * is stored once (settings.mixerVcaGainDb) and member faders are
- * never rewritten, so offsets survive clamping and group changes.
- */
-export function effectiveStripGainDb(
-	strip: {readonly gainDb: number; readonly groupId?: string | null},
-	settings?: {readonly mixerVcaGainDb?: Readonly<Record<string, number>>},
-): number {
-	const offset =
-		strip.groupId != null ? (settings?.mixerVcaGainDb?.[strip.groupId] ?? 0) : 0;
-	const finite = Number.isFinite(offset) ? offset : 0;
-	return Math.min(24, Math.max(-60, strip.gainDb + finite));
-}
+type RouteLikeFull = RouteLike & {readonly mainOutput?: boolean};
 
 /** Gain picked up traversing a node to a route tap: input preamp
- * and, for post-fader routes, the fader. No output preamp exists.
- * Mirrors config.rs node_tap_gain_db. */
+ * plus the fader (every route is fixed post-fader). No output
+ * preamp exists. Mirrors config.rs node_tap_gain_db. */
 function nodeTapGainDb(context: RouteGainContext, route: RouteLikeFull): number {
 	const strip =
 		context.strips.find((candidate) => candidate.sourceId === route.fromId) ??
@@ -336,11 +325,8 @@ function nodeTapGainDb(context: RouteGainContext, route: RouteLikeFull): number 
 	if (strip == null) return 0;
 	const preampPercent = strip.preampPercent ?? 100;
 	const preampDb = preampPercent > 0 ? 20 * Math.log10(preampPercent / 100) : -60;
-	const faderDb =
-		'groupId' in strip
-			? effectiveStripGainDb(strip, context.settings)
-			: strip.gainDb;
-	return preampDb + (route.preFader === true ? 0 : faderDb);
+	const faderDb = strip.gainDb;
+	return preampDb + faderDb;
 }
 
 /**
@@ -360,7 +346,7 @@ export function renderLoopbackSelfCapture(profile: {
 		daw.inputKind === 'wasapi-loopback' ||
 		(daw.inputs ?? []).some((input) => input.inputKind === 'wasapi-loopback');
 	if (!renderLoopback) return false;
-	const destinations = ['fluxer-live', 'fluxer-voice', 'discord-bot', 'local-monitor'];
+	const destinations = ['fluxer-live', 'fluxer-voice', 'discord-bot', 'local-monitor', MASTER_IN_ID];
 	return profile.routes.some(
 		(route) =>
 			route.enabled &&
@@ -375,8 +361,7 @@ export function renderLoopbackSelfCapture(profile: {
 /**
  * Effective gain per route id with the feedback cap applied across
  * ALL mixer gain stages (mirrors the native engine): total loop
- * gain (route gains + each node's preamp and, for post-fader
- * sends, fader) is capped at FEEDBACK_LOOP_GAIN_CAP_DB, so +12 dB
+ * gain (route gains + each node's preamp and fader) is capped at FEEDBACK_LOOP_GAIN_CAP_DB, so +12 dB
  * faders and 398% (+12 dB) preamps cannot defeat the route cap. The
  * correction lands on one deterministic route per cycle.
  */
@@ -447,7 +432,7 @@ export function effectiveRouteGainsDb(
 				(candidate) =>
 					candidate.fromId === route.fromId &&
 					candidate.toId === route.toId &&
-					(candidate.preFader === true) === (route.preFader === true),
+					routeDestination(candidate) === routeDestination(route),
 			);
 		const combinedDb = (route: RouteLikeFull): number => {
 			// Parallel sends sum coherently in the graph.
@@ -487,9 +472,13 @@ export function effectiveRouteGainsDb(
 			settings?.masterMuted === true
 				? -120
 				: (settings?.masterGainDb ?? 0);
-		const destinations = ['fluxer-live', 'fluxer-voice', 'discord-bot', 'local-monitor'];
+		const destinations = ['fluxer-live', 'fluxer-voice', 'discord-bot', 'local-monitor', MASTER_IN_ID];
+		// MasterIN / voice-channel routes pass the master stage;
+		// direct Discord/monitor routes bypass it (0 dB downstream).
+		const terminalDb = (id: string): number =>
+			id === MASTER_IN_ID || id === 'fluxer-voice' || id === 'fluxer-live' ? masterDb : 0;
 		const worstDownstream = (start: string): number => {
-			if (destinations.includes(start)) return masterDb;
+			if (destinations.includes(start)) return terminalDb(start);
 			let best = Number.NEGATIVE_INFINITY;
 			let guard = 0;
 			const stack: Array<{node: string; acc: number; visited: Array<string>}> = [
@@ -511,7 +500,7 @@ export function effectiveRouteGainsDb(
 					if (route.fromId !== node || !gains.has(route.id)) continue;
 					const next = acc + (gains.get(route.id) as number) + nodeTapGainDb(context, route);
 					if (destinations.includes(route.toId)) {
-						best = Math.max(best, next + masterDb);
+						best = Math.max(best, next + terminalDb(route.toId));
 					} else if (!visited.includes(route.toId)) {
 						stack.push({node: route.toId, acc: next, visited: [...visited, route.toId]});
 					}
@@ -558,11 +547,13 @@ export function effectiveRouteGainDb(
 		: route.gainDb;
 }
 
-const DESTINATION_IDS: ReadonlySet<string> = new Set<StudioDestinationId>([
+const DESTINATION_IDS: ReadonlySet<string> = new Set<string>([
 	'fluxer-voice',
 	'fluxer-live',
 	'discord-bot',
 	'local-monitor',
+	// MasterIN ("Out"): a destination-like endpoint, never a source.
+	MASTER_IN_ID,
 ]);
 
 /**
@@ -609,7 +600,7 @@ export function validateRouting(profile: StudioProfile): Array<RoutingProblem> {
 				message: `Route ${route.id} references an unknown source, bus or destination`,
 			});
 		}
-		const key = `${route.fromId}->${route.toId}`;
+		const key = `${route.fromId}->${route.toId}:${routeDestination(route)}`;
 		if (seen.has(key)) {
 			problems.push({kind: 'duplicate-route', routeId: route.id, message: `Duplicate route ${key}`});
 		}
@@ -622,6 +613,7 @@ export function validateRouting(profile: StudioProfile): Array<RoutingProblem> {
 		if (!route.enabled || route.muted) continue;
 		const list = edges.get(route.fromId) ?? [];
 		list.push(route.toId);
+		if (route.toId === MASTER_IN_ID) list.push(routeDestination(route));
 		edges.set(route.fromId, list);
 	}
 	const reaches = (from: string, target: string): boolean => {
@@ -686,5 +678,7 @@ export function validateRouting(profile: StudioProfile): Array<RoutingProblem> {
 
 /** Enabled, unmuted routes that feed one destination directly. */
 export function routesInto(profile: StudioProfile, destination: StudioDestinationId): Array<Route> {
-	return profile.routes.filter((route) => route.enabled && !route.muted && route.toId === destination);
+	return profile.routes.filter(
+		(route) => route.enabled && !route.muted && routeDestination(route) === destination,
+	);
 }
