@@ -24,7 +24,7 @@ const DISABLE_POPOUTS_DESCRIPTOR = msg({
 export const DisableScreenSharePiPConfirmModal = observer(function DisableScreenSharePiPConfirmModal() {
 	const {i18n} = useLingui();
 	const initialFocusRef = useRef<HTMLButtonElement | null>(null);
-	const audioVideoSettingsPath = formatUserSettingsPath(i18n, 'voice_video');
+	const audioVideoSettingsPath = formatUserSettingsPath(i18n, 'studio');
 	const handleConfirm = () => {
 		VoiceSettingsCommands.update({disablePictureInPicturePopoutScreenShare: true});
 		PiP.close();
