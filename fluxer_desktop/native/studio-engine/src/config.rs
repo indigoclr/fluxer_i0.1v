@@ -4,8 +4,8 @@
 //! back to the same defaults as DEFAULT_STUDIO_SETTINGS.
 
 use crate::dsp::{
-    BuiltinKind, BuiltinParams, CompressorParams, EqParams, EqSectionParams, GateParams,
-    LimiterParams, Strip,
+    BuiltinKind, BuiltinParams, CompressorParams, EqParams, EqSectionParams, GainParams,
+    GateParams, LimiterParams, Strip,
 };
 use serde_json::Value;
 
@@ -17,9 +17,10 @@ pub struct SlotConfig {
     pub path: String,
     pub enabled: bool,
     pub bypassed: bool,
+    #[cfg_attr(not(windows), allow(dead_code))] // applied by the Windows VST3 loader
     pub state_base64: Option<String>,
     /// Built-in insert kind ('eq' | 'compressor' | 'limiter' |
-    /// 'gate'); None for VST3 slots. The four built-ins are direct
+    /// 'gate' | 'gain'); None for VST3 slots. The five built-ins are direct
     /// DSP nodes, not VST3 modules: path '' and classId null, no
     /// scan, helper process or blacklist, load instantly, 0 latency.
     pub builtin_kind: Option<BuiltinKind>,
@@ -31,19 +32,11 @@ pub struct SlotConfig {
 #[derive(Clone, Debug)]
 pub struct Settings {
     pub latency_compensation_ms: f32,
-    pub silence_warning_enabled: bool,
-    pub silence_threshold_db: f32,
-    pub silence_warn_after_ms: u64,
-    pub power_grace_ms: u64,
     pub meter_fps: u32,
-    pub discord_gain_db: f32,
-    pub music_preset: bool,
     /// Low-spec quality tier ('auto'|'high'|'balanced'|'low'|'minimum').
     /// Caps meter fps in-engine (see meter_fps_cap) so a hand-edited
     /// profile cannot defeat the tier's meter throttling.
     pub quality_tier: String,
-    pub heavy_effects_off: bool,
-    pub pan_depth_db: f32,
     /// Mono voice input channel: 0 = left (ch1), 1 = right (ch2),
     /// 2 = stereo as-is. Mono selections are duplicated to L/R
     /// before preamp/inserts/pan so voice is never left-only.
@@ -62,16 +55,8 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             latency_compensation_ms: 0.0,
-            silence_warning_enabled: true,
-            silence_threshold_db: -70.0,
-            silence_warn_after_ms: 3000,
-            power_grace_ms: 10000,
             meter_fps: 60,
-            discord_gain_db: 0.0,
-            music_preset: true,
             quality_tier: "auto".into(),
-            heavy_effects_off: false,
-            pan_depth_db: 0.0,
             voice_input_channel: 0,
             audio_share_enabled: false,
             audio_share_output: None,
@@ -383,6 +368,15 @@ fn parse_builtin(slot: &Value) -> (Option<BuiltinKind>, Option<BuiltinParams>) {
                 .sanitized(),
             )
         }
+        BuiltinKind::Gain => {
+            let defaults = GainParams::default();
+            BuiltinParams::Gain(
+                GainParams {
+                    gain_db: num("gainDb", defaults.gain_db),
+                }
+                .sanitized(),
+            )
+        }
     };
     (Some(kind), Some(parsed))
 }
@@ -396,7 +390,6 @@ fn strip_from_value(strip: &Value) -> Strip {
         // so an unmigrated profile sounds exactly as before.
         pan_left: strip.get("panLeft").and_then(Value::as_f64).filter(|v| v.is_finite()).map(|v| (v as f32).clamp(-1.0, 1.0)),
         pan_right: strip.get("panRight").and_then(Value::as_f64).filter(|v| v.is_finite()).map(|v| (v as f32).clamp(-1.0, 1.0)),
-        pan_depth_db: 0.0, // injected from settings in graph strip_of
         muted: bool_of(strip.get("muted"), false),
         inactive: bool_of(strip.get("inactive"), false),
         solo: bool_of(strip.get("solo"), false),
@@ -599,28 +592,21 @@ impl EngineConfig {
         let get = |key: &str| settings.and_then(|s| s.get(key));
         config.settings = Settings {
             latency_compensation_ms: f32_of(get("latencyCompensationMs"), 0.0).clamp(0.0, 1000.0),
-            silence_warning_enabled: true,
-            silence_threshold_db: -70.0,
-            silence_warn_after_ms: 3000,
-            power_grace_ms: 10000,
+            // Deliberately unread (Electron-owned or fixed):
+            // silence warning is fixed in dsp::SilenceDetector;
+            // powerGraceMs is Electron's shutdown grace;
+            // discord.gainDb is applied by Electron on the Discord
+            // PCM bus; musicPreset is fixed true in Electron;
+            // heavyEffectsOff only gates UI decoration.
             meter_fps: get("meterFps").and_then(Value::as_u64).unwrap_or(60).min(60) as u32,
-            // Single field: discord.gainDb (legacy settings copy is
-            // migrated/dropped by Electron; read it only as a
-            // fallback for an unmigrated profile file).
-            discord_gain_db: f32_of(
-                profile.get("discord").and_then(|d| d.get("gainDb")).or_else(|| get("discordGainDb")),
-                0.0,
-            )
-            .clamp(-60.0, 12.0),
-            music_preset: true,
             // Electron may inject the resolved tier as
             // effectiveQualityTier (auto already degraded); it wins
             // over the stored preference for meter throttling.
             quality_tier: str_of(get("effectiveQualityTier"))
                 .or_else(|| str_of(get("qualityTier")))
                 .unwrap_or_else(|| "auto".into()),
-            heavy_effects_off: bool_of(get("heavyEffectsOff"), false),
-            pan_depth_db: f32_of(get("panDepthDb"), 0.0).clamp(-6.0, 0.0),
+            // settings.panDepthDb deliberately unread: pan depth
+            // is fixed at -3 dB in dsp::PAN_DEPTH_DB.
             voice_input_channel: match str_of(get("voiceInputChannel")).as_deref() {
                 Some("right") => 1,
                 Some("stereo") => 2,
@@ -1430,10 +1416,6 @@ pub fn validate_process_loopback_target(
 pub struct Activity {
     pub in_call: bool,
     pub live_sharing: bool,
-    /// Direct share/screen audio live: bypasses mixer routing
-    /// and master; share-origin routes are gated out of the
-    /// master graph so the same audio is not heard twice.
-    pub share_audio_direct: bool,
     /// Screen-share audio specifically; wins over audio-share
     /// direct output (only one direct share track sounds).
     pub screen_share_audio_direct: bool,
@@ -1463,7 +1445,6 @@ impl Activity {
         Self {
             in_call: bool_of(value.get("inCall"), false),
             live_sharing: bool_of(value.get("liveSharing"), false),
-            share_audio_direct: bool_of(value.get("shareAudioDirect"), false),
             screen_share_audio_direct: bool_of(value.get("screenShareAudioDirect"), false),
             discord_sending: bool_of(value.get("discordSending"), false),
             studio_ui_visible: bool_of(value.get("studioUiVisible"), false),
@@ -1478,14 +1459,12 @@ impl Activity {
             push_to_talk_gated: bool_of(value.get("pushToTalkGated"), false),
         }
     }
-    /// Monitor mode: studio UI visible runs capture+levels so input
-    /// selection/routing changes are audible on meters outside a call.
-    /// PCM publish stays gated in Electron by inCall/live/discord.
-    pub fn monitor(&self) -> bool { self.studio_ui_visible }
     pub fn any_audio(&self) -> bool {
         self.in_call || self.live_sharing || self.discord_sending || self.studio_ui_visible || self.mic_test_monitor
     }
+    #[cfg(test)]
     pub fn voice_capture(&self) -> bool { self.in_call || self.studio_ui_visible || self.mic_test_monitor }
+    #[cfg(test)]
     pub fn mixer_input_capture(&self) -> bool {
         self.live_sharing || self.discord_sending || self.studio_ui_visible
     }
@@ -1513,7 +1492,6 @@ mod tests {
             "strips": [{"sourceId": "input-1", "gainDb": -6, "pan": 0.5, "muted": false, "solo": false, "preampPercent": 150, "outputPreampPercent": 25}]
         });
         let config = EngineConfig::from_profile(&profile);
-        assert_eq!(config.settings.silence_warn_after_ms, 3000); // fixed, profile value ignored
         assert_eq!(config.slots.len(), 1);
         assert!(config.slot_blacklisted(&config.slots[0]));
         // The mixer input owns its strip (no shared input strip).
@@ -1765,6 +1743,10 @@ mod tests {
                  "enabled": true, "bypassed": false,
                  "builtinKind": "gate",
                  "builtinParams": {"thresholdDb": -40, "rangeDb": -30}},
+                {"id": "b5", "classId": null, "name": "内蔵ゲイン", "path": "",
+                 "enabled": true, "bypassed": false,
+                 "builtinKind": "gain",
+                 "builtinParams": {"gainDb": 999}},
                 {"id": "v1", "classId": "ABC", "name": "Plug", "path": "C:/x.vst3",
                  "enabled": true, "bypassed": false, "builtinKind": null, "builtinParams": null}
             ]},
@@ -1772,7 +1754,7 @@ mod tests {
             "vst3Blacklist": [""]
         });
         let config = EngineConfig::from_profile(&profile);
-        assert_eq!(config.slots.len(), 5);
+        assert_eq!(config.slots.len(), 6);
 
         let eq = &config.slots[0];
         assert_eq!(eq.builtin_kind, Some(BuiltinKind::Eq));
@@ -1835,7 +1817,7 @@ mod tests {
         assert_eq!(params.upward_attack_ms, 100.0);
         assert_eq!(params.upward_release_ms, 300.0);
 
-        // Gate is the fourth built-in kind; untouched fields
+        // Gate: untouched fields
         // keep the shared defaults.
         let gate = &config.slots[3];
         assert_eq!(gate.builtin_kind, Some(BuiltinKind::Gate));
@@ -1849,8 +1831,18 @@ mod tests {
         assert_eq!(params.release_ms, 150.0);
         assert_eq!(params.range_db, -30.0);
 
+        // Gain is the fifth built-in kind; +48 dB is the cap and
+        // the -90 dB floor is the -inf sentinel (see dsp).
+        let gain = &config.slots[4];
+        assert_eq!(gain.builtin_kind, Some(BuiltinKind::Gain));
+        assert!(!config.slot_blacklisted(gain));
+        let Some(BuiltinParams::Gain(params)) = gain.builtin_params else {
+            panic!("expected gain params, got {:?}", gain.builtin_params);
+        };
+        assert_eq!(params.gain_db, 48.0);
+
         // VST3 slot stays a VST3 slot.
-        let vst3 = &config.slots[4];
+        let vst3 = &config.slots[5];
         assert_eq!(vst3.builtin_kind, None);
         assert_eq!(vst3.builtin_params, None);
     }
@@ -1872,7 +1864,6 @@ mod tests {
         assert_eq!(config.voice_strip.pan, 1.0);
         assert_eq!(config.live_bus_gain_db, -60.0);
         assert_eq!(config.settings.latency_compensation_ms, 1000.0);
-        assert_eq!(config.settings.silence_threshold_db, -70.0); // fixed
         assert_eq!(config.settings.meter_fps, 60);
         assert!(config.mixer_inputs.len() <= 8);
         assert_eq!(config.own_process_id, None);
@@ -2028,7 +2019,6 @@ mod tests {
         let screen_direct_activity = Activity {
             in_call: true,
             live_sharing: true,
-            share_audio_direct: true,
             screen_share_audio_direct: true,
             ..Default::default()
         };
@@ -2073,7 +2063,6 @@ mod tests {
         let screen_direct = Activity {
             in_call: true,
             live_sharing: true,
-            share_audio_direct: true,
             screen_share_audio_direct: true,
             ..Default::default()
         };
