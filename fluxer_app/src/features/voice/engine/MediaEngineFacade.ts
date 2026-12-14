@@ -115,7 +115,8 @@ import {
 	replaceWatchedStreamKeys,
 	stopWatchingStreamKey,
 } from '@app/features/voice/engine/VoiceStreamWatchState';
-import {type VoiceConnectionQuality, VoiceTrackSource} from '@app/features/voice/engine/VoiceTrackSource';
+import {asVoiceTrackSource, type VoiceConnectionQuality, VoiceTrackSource} from '@app/features/voice/engine/VoiceTrackSource';
+import {isStudioBridgeTrack} from '@app/features/voice/studio/StudioBridgeTracks';
 import {bindVoiceEngineV2AppAudioPreferencesSync} from '@app/features/voice/engine/v2/VoiceEngineV2AppAudioPreferencesSyncBinding';
 import {getCameraCaptureDimensions} from '@app/features/voice/engine/v2/VoiceEngineV2AppCameraResolutionPresets';
 import voiceEngineV2AppConnectionHostAdapter, {
@@ -2179,6 +2180,30 @@ class MediaEngineFacade extends Store {
 		await this.setCameraEnabled(true, options);
 	}
 
+	/**
+	 * Report screen-share state to the studio engine. Direct
+	 * share audio exists only while a non-studio ScreenShareAudio
+	 * publication is live (the studio Live track rides the same
+	 * source and must not count); while it is live the engine
+	 * keeps the share-origin input out of Master OUT, preventing
+	 * the same audio arriving direct and through the master.
+	 */
+	private reportStudioScreenShareState(): void {
+		const participant = this.room?.localParticipant;
+		const active = participant?.isScreenShareEnabled === true;
+		const audioDirect =
+			active &&
+			participant != null &&
+			Array.from(participant.trackPublications.values()).some(
+				(publication) =>
+					asVoiceTrackSource(publication.source) === VoiceTrackSource.ScreenShareAudio &&
+					!isStudioBridgeTrack(publication.track?.mediaStreamTrack),
+			);
+		void import('@app/features/voice/studio/StudioBridgeLifecycle')
+			.then((m) => m.notifyStudioScreenShareActive(active, audioDirect))
+			.catch(() => undefined);
+	}
+
 	async setScreenShareEnabled(
 		enabled: boolean,
 		options?: ScreenShareCaptureOptions & {
@@ -2198,10 +2223,7 @@ class MediaEngineFacade extends Store {
 		);
 		// Report real publish state so the studio engine/activity
 		// reflects screen sharing (was manual-test/audio-share only).
-		const active = enabled && this.room?.localParticipant?.isScreenShareEnabled === true;
-		void import('@app/features/voice/studio/StudioBridgeLifecycle')
-			.then((m) => m.notifyStudioScreenShareActive(active))
-			.catch(() => undefined);
+		this.reportStudioScreenShareState();
 	}
 
 	async startDeviceScreenShare(
@@ -2209,9 +2231,7 @@ class MediaEngineFacade extends Store {
 		publishOptions?: TrackPublishOptions,
 	): Promise<void> {
 		await voiceEngineV2AppScreenShareExecutionAdapter.startDeviceScreenShare(this.room, options, publishOptions);
-		void import('@app/features/voice/studio/StudioBridgeLifecycle')
-			.then((m) => m.notifyStudioScreenShareActive(this.room?.localParticipant?.isScreenShareEnabled === true))
-			.catch(() => undefined);
+		this.reportStudioScreenShareState();
 	}
 
 	private createScreenShareControllerGateway(): VoiceEngineV2AppScreenShareControllerGateway {
@@ -2268,33 +2288,47 @@ class MediaEngineFacade extends Store {
 		publishOptions?: TrackPublishOptions,
 		captureContext?: DisplayScreenShareCaptureContext,
 	): Promise<boolean> {
-		return voiceEngineV2AppScreenShareExecutionAdapter.replaceActiveDisplayScreenShare(
+		const result = await voiceEngineV2AppScreenShareExecutionAdapter.replaceActiveDisplayScreenShare(
 			this.room,
 			options,
 			publishOptions,
 			captureContext,
 		);
+		this.reportStudioScreenShareState();
+		return result;
 	}
 
 	async replaceActiveDeviceScreenShare(
 		options?: DeviceScreenShareCaptureOptions,
 		publishOptions?: TrackPublishOptions,
 	): Promise<boolean> {
-		return voiceEngineV2AppScreenShareExecutionAdapter.replaceActiveDeviceScreenShare(
+		const result = await voiceEngineV2AppScreenShareExecutionAdapter.replaceActiveDeviceScreenShare(
 			this.room,
 			options,
 			publishOptions,
 		);
+		this.reportStudioScreenShareState();
+		return result;
 	}
 
 	async ensureLinuxScreenShareAudioPublication(
 		linuxRule?: NonNullable<NativeAudioStartOptions['linuxRule']>,
 	): Promise<boolean> {
-		return voiceEngineV2AppScreenShareExecutionAdapter.ensureLinuxScreenShareAudioPublication(this.room, linuxRule);
+		const result = await voiceEngineV2AppScreenShareExecutionAdapter.ensureLinuxScreenShareAudioPublication(
+			this.room,
+			linuxRule,
+		);
+		this.reportStudioScreenShareState();
+		return result;
 	}
 
 	async ensureWindowScreenShareAudioPublication(sourceId: string): Promise<boolean> {
-		return voiceEngineV2AppScreenShareExecutionAdapter.ensureWindowScreenShareAudioPublication(this.room, sourceId);
+		const result = await voiceEngineV2AppScreenShareExecutionAdapter.ensureWindowScreenShareAudioPublication(
+			this.room,
+			sourceId,
+		);
+		this.reportStudioScreenShareState();
+		return result;
 	}
 
 	getActiveScreenShareVideoDeviceId(): string {
@@ -2306,7 +2340,12 @@ class MediaEngineFacade extends Store {
 	}
 
 	async ensureDeviceScreenShareMicPublication(audioDeviceId: string): Promise<boolean> {
-		return voiceEngineV2AppScreenShareExecutionAdapter.ensureDeviceScreenShareMicPublication(this.room, audioDeviceId);
+		const result = await voiceEngineV2AppScreenShareExecutionAdapter.ensureDeviceScreenShareMicPublication(
+			this.room,
+			audioDeviceId,
+		);
+		this.reportStudioScreenShareState();
+		return result;
 	}
 
 	setScreenShareAudioMuted(muted: boolean): void {
@@ -2317,11 +2356,13 @@ class MediaEngineFacade extends Store {
 		options?: ScreenShareCaptureOptions,
 		publishOptions?: TrackPublishOptions,
 	): Promise<boolean> {
-		return voiceEngineV2AppScreenShareExecutionAdapter.updateActiveScreenShareSettings(
+		const result = await voiceEngineV2AppScreenShareExecutionAdapter.updateActiveScreenShareSettings(
 			this.room,
 			options,
 			publishOptions,
 		);
+		this.reportStudioScreenShareState();
+		return result;
 	}
 
 	applyLocalAudioPreferencesForUser(userId: string): void {
