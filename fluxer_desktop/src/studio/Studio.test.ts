@@ -7,6 +7,7 @@ import {defaultDawShareInputKind, validateDawShareConfig} from '@electron/studio
 import {DiscordBridge, missingDiscordPermissions, type DiscordVoiceAdapter} from '@electron/studio/DiscordBridge';
 import {
 	dbToGain,
+	dualPanMatrix,
 	downmixToMono,
 	effectiveRouteGainDb,
 	FEEDBACK_LOOP_GAIN_CAP_DB,
@@ -67,6 +68,32 @@ describe('mixer', () => {
 		expect(dbToGain(-6)).toBeCloseTo(0.501, 3);
 		expect(panGains(0, -3).left).toBeCloseTo(0.707, 2);
 		expect(panGains(-1, -6)).toEqual({left: 1, right: 0});
+	});
+
+	it('dual pan defaults are identity and legacy balance is preserved', () => {
+		expect(dualPanMatrix(-1, 1, -3, 0)).toEqual({ll: 1, lr: 0, rl: 0, rr: 1});
+		// Migrated old profile: defaults + legacy pan 0.5 = old balance.
+		const m = dualPanMatrix(-1, 1, 0, 0.5);
+		expect(m.ll).toBeCloseTo(0.5);
+		expect(m.rr).toBeCloseTo(1);
+		expect(m.lr).toBe(0);
+		expect(m.rl).toBe(0);
+		// Narrowing: both knobs centre (depth -3) folds toward mono.
+		const narrow = dualPanMatrix(0, 0, -3, 0);
+		expect(narrow.ll).toBeCloseTo(0.707, 2);
+		expect(narrow.rl).toBeCloseTo(0.707, 2);
+		// Migration fills dual defaults on stereo, not voice; pan kept.
+		const migrated = migrateStudioProfile({
+			version: 1,
+			strips: [
+				{sourceId: 'voice-mic', gainDb: 0, pan: 0.25, muted: false, solo: false},
+				{sourceId: 'daw-share', gainDb: 0, pan: -0.5, muted: false, solo: false},
+			],
+			buses: [{id: 'live-bus', name: 'Live', gainDb: 0, pan: 0.5, muted: false, solo: false}],
+		});
+		expect(migrated.strips[0]?.panLeft).toBeUndefined();
+		expect(migrated.strips[1]).toMatchObject({pan: -0.5, panLeft: -1, panRight: 1});
+		expect(migrated.buses[0]).toMatchObject({pan: 0.5, panLeft: -1, panRight: 1});
 	});
 
 	it('solo and mute behave, meters report per channel', () => {
