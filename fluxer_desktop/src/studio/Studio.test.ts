@@ -4,7 +4,6 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {defaultDawShareInputKind, validateDawShareConfig} from '@electron/studio/DawShare';
-import {DiscordBridge, missingDiscordPermissions, type DiscordVoiceAdapter} from '@electron/studio/DiscordBridge';
 import {
 	dbToGain,
 	dualPanMatrix,
@@ -557,11 +556,54 @@ describe('built-in insert plugins (EQ / compressor / limiter / gate)', () => {
 		const profile = defaultStudioProfile();
 		expect(profile.settings.gateInsertMigrated).toBe(true);
 		expect(profile.voiceFx.vst3Slots.some((slot) => slot.builtinKind === 'gate')).toBe(false);
-		expect(profile.voiceFx.processors).toEqual([]);
+		// Legacy fields are not generated in new profiles.
+		expect(profile.voiceFx.processors).toBeUndefined();
+		expect(profile.voiceFx.inputDeviceId).toBeUndefined();
+		expect(profile.sampleRate).toBeUndefined();
+		expect(profile.settings.mixerShowInserts).toBeUndefined();
+		expect(profile.settings.deviceSampleRate).toBeUndefined();
+		expect(profile.settings.gateThresholdDb).toBeUndefined();
+		expect(profile.settings.screenShareAppAudio).toBeUndefined();
 		// Loading it back must not auto-add a gate either.
 		const migrated = migrateStudioProfile(profile);
 		expect(migrated.voiceFx.vst3Slots).toEqual([]);
 		expect(migrated.settings.gateInsertMigrated).toBe(true);
+	});
+
+	it('master pan removal migrates to legacyMasterPan backup and master inserts start empty', () => {
+		const base = defaultStudioProfile();
+		expect(base.masterInserts).toEqual([]);
+		expect(base.settings.legacyMasterPan).toBeUndefined();
+		const legacy = {
+			...base,
+			masterInserts: undefined,
+			settings: {...base.settings, masterPan: -0.75},
+		};
+		const migrated = migrateStudioProfile(legacy);
+		expect(migrated.masterInserts).toEqual([]);
+		expect(migrated.settings.legacyMasterPan).toBe(-0.75);
+		expect((migrated.settings as unknown as Record<string, unknown>).masterPan).toBeUndefined();
+		// Idempotent: backup survives, live field never returns.
+		const again = migrateStudioProfile(migrated);
+		expect(again.settings.legacyMasterPan).toBe(-0.75);
+		// Master inserts normalize with capacity exactly 5.
+		const withMaster = migrateStudioProfile({
+			...base,
+			masterInserts: [
+				createBuiltinSlot('limiter', 'm-limiter'),
+				...Array.from({length: 6}, (_, i) => ({
+					id: `m-${i}`,
+					classId: null,
+					name: `P${i}`,
+					path: `C:/VST3/P${i}.vst3`,
+					enabled: true,
+					bypassed: false,
+					stateBase64: null,
+				})),
+			],
+		});
+		expect(withMaster.masterInserts).toHaveLength(5);
+		expect(withMaster.masterInserts[0]).toMatchObject({builtinKind: 'limiter', path: ''});
 	});
 
 	it('existing profile migrates its strip gate to a gate insert at the chain end', () => {
@@ -720,7 +762,8 @@ describe('profile store', () => {
 		fs.writeFileSync(path.join(root, 'studio-profile.json'), '{broken');
 		const recovered = loadStudioProfile(root);
 		expect(recovered.source).toBe('backup');
-		expect(recovered.profile.sampleRate).toBe(48000);
+		// Backup is the first (default) save: no legacy sampleRate generated.
+		expect(recovered.profile.sampleRate).toBeUndefined();
 	});
 
 	it('fsync EPERM/EINVAL/ENOTSUP does not fail the save', () => {
@@ -871,7 +914,11 @@ describe('vst3 host', () => {
 			{id: 's1', classId: null, name: 'X', path: '/x.vst3', enabled: true, bypassed: false, stateBase64: null},
 		]);
 		expect(controller.getState().status).toBe('loading');
-		listener?.({type: 'load-failed', slotId: 's1', reason: 'bad binary'});
+		(listener as unknown as (event: {type: 'load-failed'; slotId: string; reason: string}) => void)({
+			type: 'load-failed',
+			slotId: 's1',
+			reason: 'bad binary',
+		});
 		expect(controller.getState().status).toBe('dry-bypass');
 		// Load failure is not a confirmed crash: never blacklisted.
 		expect(controller.blacklist.toJSON()).toEqual([]);
@@ -885,53 +932,11 @@ describe('daw share', () => {
 		expect(defaultDawShareInputKind('darwin')).toBe('screen-capture-kit');
 		expect(defaultDawShareInputKind('linux')).toBe('pipewire-monitor');
 		expect(
-			validateDawShareConfig({inputKind: 'asio-loopback', deviceId: null, channelPair: [2, 2]}, 'win32'),
+			validateDawShareConfig(
+				{inputDeviceIds: [], inputKind: 'asio-loopback', deviceId: null, channelPair: [2, 2]},
+				'win32',
+			),
 		).toHaveLength(1);
-	});
-});
-
-describe('discord bridge', () => {
-	function fakeAdapter(supportsDave = true): DiscordVoiceAdapter & {sent: Array<Float32Array>} {
-		const sent: Array<Float32Array> = [];
-		return {
-			supportsDave,
-			sent,
-			connect: vi.fn(async () => undefined),
-			joinVoiceChannel: vi.fn(async () => undefined),
-			sendAudio: (buffer) => sent.push(buffer),
-			leaveVoiceChannel: vi.fn(async () => undefined),
-			disconnect: vi.fn(async () => undefined),
-			onDisconnect: vi.fn(),
-		};
-	}
-
-	it('connects, joins and sends only while sending', async () => {
-		const adapter = fakeAdapter();
-		const bridge = new DiscordBridge(adapter, {readSecret: async () => 'bot-token'});
-		bridge.sendAudio(new Float32Array(2));
-		expect(adapter.sent).toHaveLength(0);
-		await bridge.connectAndJoin({
-			guildId: 'g',
-			voiceChannelId: 'c',
-			tokenSecretName: 'discord-bot-token',
-			gainDb: 0,
-		});
-		expect(bridge.getState().status).toBe('sending');
-		bridge.sendAudio(new Float32Array(2));
-		expect(adapter.sent).toHaveLength(1);
-		await bridge.disconnect();
-		expect(bridge.getState().status).toBe('disconnected');
-	});
-
-	it('refuses adapters without DAVE and missing tokens', async () => {
-		const config = {guildId: 'g', voiceChannelId: 'c', tokenSecretName: 't', gainDb: 0};
-		await expect(
-			new DiscordBridge(fakeAdapter(false), {readSecret: async () => 'x'}).connectAndJoin(config),
-		).rejects.toThrow(/DAVE/);
-		await expect(
-			new DiscordBridge(fakeAdapter(), {readSecret: async () => null}).connectAndJoin(config),
-		).rejects.toThrow(/not available/);
-		expect(missingDiscordPermissions(['Connect'])).toEqual(['Speak']);
 	});
 });
 
@@ -1120,7 +1125,10 @@ describe('profile robustness (bug hunt 2026-12-14)', () => {
 		expect(migrated.buses.length).toBeGreaterThan(0);
 		expect(migrated.routes.length).toBeGreaterThan(0);
 		expect(migrated.scenes).toEqual([]);
-		expect(migrated.vst3Blacklist).toEqual(['a']);
+		// Blacklist entries without >=2 confirmed crash strikes are
+		// discarded on migration (false-positive cleanup), so the
+		// corrupt-array entry 'a' does not survive.
+		expect(migrated.vst3Blacklist).toEqual([]);
 		expect(migrated.voiceFx.vst3Slots.every((slot) => slot.builtinKind === 'gate')).toBe(true);
 		expect(JSON.stringify(migrated)).not.toContain('secret');
 		// Removed Discord-Fluxer bridge: legacy mappings are dropped.
