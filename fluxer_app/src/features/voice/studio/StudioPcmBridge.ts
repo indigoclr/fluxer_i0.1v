@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import {buildStudioMixPublishOptions, type StudioMixPublishSettings} from '@app/features/voice/utils/AudioPublishOptions';
+import {registerStudioBridgeTrack} from '@app/features/voice/studio/StudioBridgeTracks';
 import {Track, type LocalParticipant, type LocalTrackPublication} from 'livekit-client';
+
+export {isStudioBridgeTrack} from '@app/features/voice/studio/StudioBridgeTracks';
 
 /**
  * Engine PCM -> LiveKit bridge (renderer side).
@@ -216,16 +219,6 @@ export function planStudioTrackPublish(settings: StudioBridgeSettings): StudioTr
 	};
 }
 
-/**
- * Tracks owned by a running studio bridge. Region hot-swap must not
- * republish these to the new room: the bridge restarts on the new
- * participant with fresh tracks, and stopping the old bridge would
- * otherwise kill the republished track objects.
- */
-const studioBridgeTracks = new WeakSet<MediaStreamTrack>();
-export function isStudioBridgeTrack(track: MediaStreamTrack | null | undefined): boolean {
-	return track != null && studioBridgeTracks.has(track);
-}
 
 export interface StudioBridgeHandle {
 	stop(): Promise<void>;
@@ -336,7 +329,7 @@ export async function startStudioPcmBridge(
 		voice = plan.publishVoice ? await createBusTrack(context, 1) : null;
 		mix = plan.publishMix ? await createBusTrack(context, 2) : null;
 		for (const created of [voice, mix, ...extraTracks.values()]) {
-			if (created != null) studioBridgeTracks.add(created.track);
+			if (created != null) registerStudioBridgeTrack(created.track);
 		}
 		const mixNode = mix?.node ?? null;
 		const voiceNode = voice?.node ?? null;
