@@ -119,6 +119,55 @@ describe('routing validation', () => {
 		expect(validateRouting(defaultStudioProfile())).toEqual([]);
 	});
 
+	it('MasterIN: defaults route Out to Master OUT (voice-channel audio)', () => {
+		const profile = defaultStudioProfile();
+		expect(profile.settings.masterInMigrated).toBe(true);
+		expect(profile.routes).toContainEqual(
+			expect.objectContaining({fromId: 'voice-mic', toId: 'master-in', masterDestination: 'fluxer-voice', mainOutput: true}),
+		);
+		expect(profile.routes).toContainEqual(
+			expect.objectContaining({fromId: 'live-bus', toId: 'master-in', masterDestination: 'fluxer-live', mainOutput: true}),
+		);
+	});
+
+	it('MasterIN migration preserves audible paths; direct Discord bypass stays after', () => {
+		const base = defaultStudioProfile();
+		const legacy = {
+			...base,
+			settings: {...base.settings, masterInMigrated: false},
+			routes: [
+				{id: 'a', fromId: 'voice-mic', toId: 'fluxer-voice', enabled: true, gainDb: -3, mainOutput: true},
+				{id: 'b', fromId: 'live-bus', toId: 'discord-bot', enabled: true, gainDb: -6},
+				{id: 'c', fromId: 'voice-mic', toId: 'local-monitor', enabled: true, gainDb: 0},
+			],
+		};
+		const migrated = migrateStudioProfile(legacy);
+		expect(migrated.settings.masterInMigrated).toBe(true);
+		expect(migrated.routes).toContainEqual(
+			expect.objectContaining({id: 'a', toId: 'master-in', masterDestination: 'fluxer-voice', gainDb: -3, mainOutput: true}),
+		);
+		expect(migrated.routes).toContainEqual(
+			expect.objectContaining({id: 'b', toId: 'master-in', masterDestination: 'discord-bot', gainDb: -6}),
+		);
+		expect(migrated.routes).toContainEqual(
+			expect.objectContaining({id: 'c', toId: 'master-in', masterDestination: 'local-monitor'}),
+		);
+		// Deliberate direct Discord route after migration bypasses
+		// the master and is not reconverted; voice-channel routes
+		// always enter MasterIN (Master OUT = VC audio).
+		const again = migrateStudioProfile({
+			...migrated,
+			routes: [
+				{id: 'd', fromId: 'live-bus', toId: 'discord-bot', enabled: true, gainDb: 0},
+				{id: 'e', fromId: 'live-bus', toId: 'fluxer-live', enabled: true, gainDb: 0},
+			],
+		});
+		expect(again.routes).toContainEqual(expect.objectContaining({id: 'd', toId: 'discord-bot'}));
+		expect(again.routes).toContainEqual(
+			expect.objectContaining({id: 'e', toId: 'master-in', masterDestination: 'fluxer-live'}),
+		);
+	});
+
 	it('flags cycles, duplicates and DAW into the voice destination', () => {
 		const profile: StudioProfile = {
 			...defaultStudioProfile(),
@@ -190,7 +239,6 @@ describe('gate (legacy strip processor DSP; now a built-in insert)', () => {
 		const gate = new GateProcessor(48000);
 		const chain = {
 			inputDeviceId: null,
-			dryWet: 1,
 			bypassed: false,
 			vst3Slots: [],
 			processors: [
@@ -207,7 +255,7 @@ describe('gate (legacy strip processor DSP; now a built-in insert)', () => {
 
 	it('bypass returns the dry signal untouched', () => {
 		const gate = new GateProcessor(48000);
-		const chain = {inputDeviceId: null, dryWet: 1, bypassed: true, vst3Slots: [], processors: []};
+		const chain = {inputDeviceId: null, bypassed: true, vst3Slots: [], processors: []};
 		expect([...gate.process(chain, new Float32Array([0.25, -0.25]))]).toEqual([0.25, -0.25]);
 	});
 });
@@ -632,6 +680,37 @@ describe('built-in insert plugins (EQ / compressor / limiter / gate)', () => {
 		const again = migrateStudioProfile(migrated);
 		expect(again.settings.legacyMasterOutputPreampPercent).toBe(50);
 		expect(again.strips[0]?.legacyOutputPreampPercent).toBe(25);
+	});
+
+	it('Pre/Post removal migrates send and meter taps to legacy backups', () => {
+		const base = defaultStudioProfile();
+		expect(base.settings.legacyMixerMeterMode).toBeUndefined();
+		const legacy = {
+			...base,
+			routes: base.routes.map((route, i) => (i === 0 ? {...route, preFader: true} : route)),
+			settings: {
+				...base.settings,
+				mixerMeterMode: 'pre' as const,
+				mixerWindowConfigs: [
+					{narrow: true, wideMeters: false, meterMode: 'pre' as const, peakHold: '3s' as const, heightPx: 300, bottomCollapsed: true},
+				],
+			},
+		};
+		const migrated = migrateStudioProfile(legacy);
+		// Backup only; live fields never return (sends/meters post-fader).
+		expect(migrated.routes[0]?.legacyPreFader).toBe(true);
+		expect((migrated.routes[0] as unknown as Record<string, unknown>).preFader).toBeUndefined();
+		expect(migrated.settings.legacyMixerMeterMode).toBe('pre');
+		expect((migrated.settings as unknown as Record<string, unknown>).mixerMeterMode).toBeUndefined();
+		expect(migrated.settings.mixerWindowConfigs[0]?.legacyMeterMode).toBe('pre');
+		expect(
+			(migrated.settings.mixerWindowConfigs[0] as unknown as Record<string, unknown>).meterMode,
+		).toBeUndefined();
+		// Idempotent.
+		const again = migrateStudioProfile(migrated);
+		expect(again.routes[0]?.legacyPreFader).toBe(true);
+		expect(again.settings.legacyMixerMeterMode).toBe('pre');
+		expect(again.settings.mixerWindowConfigs[0]?.legacyMeterMode).toBe('pre');
 	});
 
 	it('existing profile migrates its strip gate to a gate insert at the chain end', () => {
@@ -1101,8 +1180,9 @@ describe('quality tiers (low-spec operation)', () => {
 	});
 
 	it('old profiles gain low-spec defaults through the settings merge', () => {
-		const migrated = migrateStudioProfile({version: 1, settings: {meterFps: 24}});
-		expect(migrated.settings.meterFps).toBe(24);
+		const migrated = migrateStudioProfile({version: 1, settings: {meterFps: 24, musicPreset: false, maxTracks: 2}});
+		expect('meterFps' in migrated.settings).toBe(false);
+		expect(migrated.settings.legacyFixedSettings).toMatchObject({meterFps: 24, musicPreset: false, maxTracks: 2});
 		expect(migrated.settings).toMatchObject({
 			qualityTier: 'auto',
 			qualityTierLocked: false,
