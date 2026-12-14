@@ -28,7 +28,11 @@ const discordCache = new SwrCache<DiscordActionResult<never>>();
 let restCalls = 0;
 export function getDiscordCacheStats() { return {...discordCache.stats, restCalls}; }
 async function cached<T>(key:string,ttl:number,loader:()=>Promise<DiscordActionResult<T>>):Promise<DiscordActionResult<T>>{
-  return discordCache.get(key,ttl,loader as never) as Promise<DiscordActionResult<T>>;
+  // Failures ({ok:false}) cache only briefly; successes keep the TTL.
+  return discordCache.get(key,ttl,loader as never,{
+    isFailure:(data)=> (data as DiscordActionResult<unknown>).ok === false,
+    failureTtlMs:3000,
+  }) as Promise<DiscordActionResult<T>>;
 }
 const prefetchQueued = new Set<string>();
 let prefetchTimer: ReturnType<typeof setTimeout> | null = null;
@@ -97,11 +101,6 @@ export function prefetchDiscordGuild(guildId:string):void{
  * `pushDiscordPcm`; it is converted to s16le for @discordjs/voice and
  * only flows while sending is explicitly enabled.
  */
-
-export interface DiscordAdapterStatus {
-	readonly connected: boolean;
-	readonly error: string | null;
-}
 
 export interface DiscordActionResult<T = Record<string, never>> {
 	readonly ok: boolean;
@@ -411,6 +410,33 @@ let receivedBytes = 0;
 let lastSpeakerId: string | null = null;
 const receiveStreams = new Map<string, {destroy?: () => void}>();
 let notificationSink: ((notification: DiscordNotification) => void) | null = null;
+let voiceStateSink: (() => void) | null = null;
+
+/** Async voice/sending changes (disconnect, player error) notify
+ * StudioIpc so engine activity never keeps a stale sending flag. */
+export function setDiscordVoiceStateSink(sink: (() => void) | null): void {
+	voiceStateSink = sink;
+}
+
+function notifyVoiceStateChanged(): void {
+	try {
+		voiceStateSink?.();
+	} catch {
+		// Activity sync must never break the bot.
+	}
+}
+
+/** Stop sending unconditionally; never throws, always notifies. */
+function resetSending(): void {
+	const was = sending;
+	sending = false;
+	try {
+		player?.pause();
+	} catch {
+		// Player already gone; sending is still off.
+	}
+	if (was) notifyVoiceStateChanged();
+}
 const recentNotifications: Array<DiscordNotification> = [];
 let notificationSeq = 0;
 
@@ -461,7 +487,7 @@ function float32ToS16le(samples: Float32Array): Buffer {
 
 /** Feed live-bus audio (interleaved stereo float32, 48 kHz). No-op unless sending. */
 export function pushDiscordPcm(samples: Float32Array): void {
-	if (!sending) return;
+	if (!sending || voiceStatus !== 'ready') return;
 	pcmPush?.(float32ToS16le(samples));
 }
 
@@ -684,7 +710,19 @@ if(message.guildId) prefetchDiscordGuild(message.guildId);
 	const invalidateFor = (prefix: string) => (arg: {guild?: {id?: string}; guildId?: string; id?: string}) => {
 		const guildId = arg?.guild?.id ?? arg?.guildId ?? null;
 		discordCache.invalidate(guildId != null ? `${prefix}:${guildId}` : prefix);
+		// Overview embeds channels/members/roles: keep it in step.
+		if (guildId != null) discordCache.invalidate(`overview:${guildId}:`);
 	};
+	const invalidateMessages = (arg: {channelId?: string; channel?: {id?: string}}) => {
+		const channelId = arg?.channelId ?? arg?.channel?.id ?? null;
+		if (channelId != null) discordCache.invalidate(`messages:${channelId}:`);
+	};
+	active.on('messageDelete', invalidateMessages as never);
+	active.on('messageUpdate', invalidateMessages as never);
+	active.on('messageDeleteBulk', ((messages: {first?: () => {channelId?: string}}) => {
+		const channelId = messages?.first?.()?.channelId ?? null;
+		if (channelId != null) discordCache.invalidate(`messages:${channelId}:`);
+	}) as never);
 	active.on('guildMemberAdd', invalidateFor('members') as never);
 	active.on('guildMemberRemove', invalidateFor('members') as never);
 	active.on('guildMemberUpdate', invalidateFor('members') as never);
@@ -1001,6 +1039,7 @@ export async function joinDiscordVoice(
 		player = createAudioPlayer();
 		(player as AudioPlayerLike & {on?: (e: string, h: (err: Error) => void) => void}).on?.('error', (error) => {
 			voiceError = plainDiscordError(error);
+			resetSending();
 			logger.warn('Discord voice player error', {message: voiceError});
 		});
 		voiceStatus = 'connecting';
@@ -1024,9 +1063,12 @@ export async function joinDiscordVoice(
 		}) as never);
 		current.on?.('stateChange', ((_old: {status?: string}, next: {status?: string}) => {
 			if (connection !== current) return;
-			if (next.status === 'ready') { voiceStatus = 'ready'; voiceError = null; }
+			if (next.status === 'ready') { voiceStatus = 'ready'; voiceError = null; notifyVoiceStateChanged(); }
 			else if (next.status === 'disconnected') {
 				voiceStatus = 'disconnected';
+				// Sending stops on disconnect and does not resume by
+				// itself after a reconnect: explicit re-enable only.
+				resetSending();
 				// Standard @discordjs/voice recovery: a move/reconnect
 				// re-enters signalling/connecting within seconds; if it
 				// does not, destroy so the next join starts fresh
@@ -1047,7 +1089,17 @@ export async function joinDiscordVoice(
 					}
 				})();
 			} else if (next.status === 'destroyed') {
-				if (connection === current) { voiceStatus = 'idle'; voiceGuildId = null; voiceChannelId = null; }
+				if (connection === current) {
+					resetSending();
+					voiceStatus = 'idle';
+					voiceGuildId = null;
+					voiceChannelId = null;
+					pcmPush = null;
+					try { player?.stop(); } catch { /* already gone */ }
+					player = null;
+					connection = null;
+					notifyVoiceStateChanged();
+				}
 			} else if (voiceStatus !== 'ready') voiceStatus = 'connecting';
 		}) as never);
 		current.subscribe(player);
@@ -1095,29 +1147,46 @@ export async function joinDiscordVoice(
 
 /** Leave voice (stops sending). Login stays, so listing/actions remain available. */
 export function leaveDiscordVoice(): DiscordBotState {
+	const wasSending = sending;
 	sending = false;
 	voiceStatus = 'idle';
 	receiving = false;
-	for (const stream of receiveStreams.values()) stream.destroy?.();
+	for (const stream of receiveStreams.values()) {
+		try { stream.destroy?.(); } catch { /* keep cleaning up */ }
+	}
 	receiveStreams.clear();
 	pcmPush = null;
-	player?.stop();
+	// Each cleanup step is isolated: one throwing must not skip
+	// the rest (a half-left connection kept sending before).
+	try { player?.stop(); } catch { /* keep cleaning up */ }
 	player = null;
-	connection?.destroy();
+	try { connection?.destroy(); } catch { /* keep cleaning up */ }
 	connection = null;
 	voiceGuildId = null;
 	voiceChannelId = null;
+	if (wasSending) notifyVoiceStateChanged();
 	return getDiscordBotState();
 }
 
 /** Explicit user action: start/stop sending Mix (live-bus) audio to the joined channel. */
 export function setDiscordSending(enabled: unknown): DiscordActionResult<DiscordBotState> {
+	if (enabled !== true) {
+		// Stop always succeeds, whatever state voice is in.
+		resetSending();
+		return {ok: true, data: getDiscordBotState()};
+	}
 	if (connection == null || player == null || voiceStatus !== 'ready') {
+		resetSending();
 		return {ok: false, error: voiceError ?? 'ボイスチャンネルに参加していません。先に参加してください。'};
 	}
-	sending = enabled === true;
-	if (sending) player.unpause();
-	else player.pause();
+	sending = true;
+	try {
+		player.unpause();
+	} catch (error) {
+		resetSending();
+		return {ok: false, error: plainDiscordError(error)};
+	}
+	notifyVoiceStateChanged();
 	return {ok: true, data: getDiscordBotState()};
 }
 
@@ -1145,6 +1214,7 @@ export async function sendDiscordMessage(
 		lastMessageAt = now;
 		const sent = await channel.send(content);
 		lastError = null;
+		discordCache.invalidate(`messages:${channelId}:`);
 		return {ok: true, data: {messageId: sent.id}};
 	} catch (error) {
 		return fail(error);
@@ -1220,7 +1290,7 @@ function botPermissions(guild: GuildLike): Array<string> {
 	return guild.members.me?.permissions?.toArray() ?? [];
 }
 
-function missingPermission<T>(
+function missingPermission<T = Record<string, never>>(
 	guild: GuildLike,
 	permission: DiscordPermissionName,
 	channel?: ChannelLike | null,
@@ -1243,7 +1313,7 @@ async function fetchMember(guild: GuildLike, memberId: string): Promise<MemberLi
 	return fetched ?? [...guild.members.cache.values()].find((member) => member.id === memberId) ?? null;
 }
 
-function hierarchyGuard<T>(guild: GuildLike, target: MemberLike): DiscordActionResult<T> | null {
+function hierarchyGuard<T = Record<string, never>>(guild: GuildLike, target: MemberLike): DiscordActionResult<T> | null {
 	const check = discordHierarchyAllows({
 		botTopRolePosition: guild.members.me?.roles?.highest?.position ?? 0,
 		targetTopRolePosition: target.roles?.highest?.position ?? 0,
@@ -1436,6 +1506,7 @@ export async function performDiscordAction(
 				if (action === 'message-delete') await message.delete?.();
 				else if (action === 'message-pin') await message.pin?.(reason);
 				else await message.unpin?.(reason);
+				if (channelId != null) discordCache.invalidate(`messages:${channelId}:`);
 				return {ok: true, data: {messageId: message.id}};
 			}
 			case 'thread-create': {
@@ -1454,6 +1525,8 @@ export async function performDiscordAction(
 					return {ok: false, error: 'スレッドを作れるテキストチャンネルを選択してください。'};
 				}
 				const thread = await target.threads.create({name, autoArchiveDuration: 1440, reason});
+				discordCache.invalidate(`channels:${guildId}`);
+				discordCache.invalidate(`overview:${guildId}:`);
 				return {ok: true, data: {threadId: thread.id, name}};
 			}
 			case 'member-kick':
@@ -1478,6 +1551,8 @@ export async function performDiscordAction(
 					}
 					await member.timeout?.(minutes === 0 ? null : minutes * 60000, reason);
 				}
+				discordCache.invalidate(`members:${guildId}`);
+				discordCache.invalidate(`overview:${guildId}:`);
 				return {ok: true, data: {memberId: member.id}};
 			}
 			case 'role-add':
@@ -1503,6 +1578,8 @@ export async function performDiscordAction(
 				}
 				if (action === 'role-add') await member.roles?.add(role.id, reason);
 				else await member.roles?.remove(role.id, reason);
+				discordCache.invalidate(`members:${guildId}`);
+				discordCache.invalidate(`overview:${guildId}:`);
 				return {ok: true, data: {memberId: member.id, roleId: role.id}};
 			}
 			case 'channel-create': {
@@ -1517,6 +1594,8 @@ export async function performDiscordAction(
 					topic: kind === 0 ? (payloadText(payload, 'topic', 1024) ?? undefined) : undefined,
 					reason,
 				});
+				discordCache.invalidate(`channels:${guildId}`);
+				discordCache.invalidate(`overview:${guildId}:`);
 				return {ok: true, data: {channelId: created.id, name: created.name ?? name}};
 			}
 			case 'channel-edit': {
@@ -1537,6 +1616,8 @@ export async function performDiscordAction(
 				if (slowmode != null) {
 					await target.setRateLimitPerUser?.(Math.floor(slowmode), reason);
 				}
+				discordCache.invalidate(`channels:${guildId}`);
+				discordCache.invalidate(`overview:${guildId}:`);
 				return {ok: true, data: {channelId: target.id}};
 			}
 			case 'channel-delete': {
@@ -1545,6 +1626,9 @@ export async function performDiscordAction(
 				const denied = missingPermission(guild, 'ManageChannels', target);
 				if (denied) return denied;
 				await target.delete?.(reason);
+				discordCache.invalidate(`channels:${guildId}`);
+				discordCache.invalidate(`overview:${guildId}:`);
+				discordCache.invalidate(`messages:${target.id}:`);
 				return {ok: true, data: {channelId: target.id}};
 			}
 			case 'invite-create': {
@@ -1562,6 +1646,7 @@ export async function performDiscordAction(
 					unique: true,
 					reason,
 				});
+				discordCache.invalidate(`overview:${guildId}:`);
 				return {ok: true, data: {code: invite.code, url: invite.url ?? `https://discord.gg/${invite.code}`}};
 			}
 			case 'webhook-create': {
@@ -1574,6 +1659,7 @@ export async function performDiscordAction(
 				const name = payloadText(payload, 'name', 80) ?? 'Fluxer';
 				const hook = await target.createWebhook({name, reason});
 				// URL is a secret: returned once for display, never stored/logged.
+				discordCache.invalidate(`overview:${guildId}:`);
 				return {ok: true, data: {webhookId: hook.id, url: hook.url ?? null}};
 			}
 			case 'webhook-delete': {
@@ -1587,6 +1673,7 @@ export async function performDiscordAction(
 				const hook = [...hooks.values()].find((entry) => entry.id === webhookId);
 				if (hook == null) return {ok: false, error: 'ウェブフックが見つかりません。'};
 				await hook.delete?.(reason);
+				discordCache.invalidate(`overview:${guildId}:`);
 				return {ok: true, data: {webhookId}};
 			}
 			case 'member-move':
@@ -1610,6 +1697,7 @@ export async function performDiscordAction(
 				} else {
 					await member.voice.setMute?.(payload.muted === true, reason);
 				}
+				discordCache.invalidate(`members:${guildId}`);
 				return {ok: true, data: {memberId: member.id}};
 			}
 			case 'dm-send': {
@@ -1646,28 +1734,6 @@ export async function performDiscordAction(
 	} catch (error) {
 		return fail(error);
 	}
-}
-
-/**
- * Legacy one-click path (existing UI): login + join the configured
- * voice channel + start sending. Kept so the saved guild/channel IDs
- * keep working; the action panel offers the step-by-step flow.
- */
-export async function connectDiscordBot(): Promise<DiscordAdapterStatus> {
-	const configured = getConfiguredUserDataPaths();
-	if (configured == null) return {connected: false, error: 'データフォルダが未設定です。'};
-	const profile = loadStudioProfile(configured.base).profile;
-	const {guildId, voiceChannelId} = profile.discord;
-	if (guildId == null || voiceChannelId == null) {
-		return {connected: false, error: 'サーバーIDとボイスチャンネルIDを入力してください。'};
-	}
-	const login = await loginDiscordBot();
-	if (!login.ok) return {connected: false, error: login.error ?? 'ログインに失敗しました。'};
-	const joined = await joinDiscordVoice(guildId, voiceChannelId);
-	if (!joined.ok) return {connected: false, error: joined.error ?? '参加に失敗しました。'};
-	const started = setDiscordSending(true);
-	if (!started.ok) return {connected: false, error: started.error ?? '送信開始に失敗しました。'};
-	return {connected: true, error: null};
 }
 
 /** Full disconnect: leave voice and log out. Fluxer call is untouched. */
