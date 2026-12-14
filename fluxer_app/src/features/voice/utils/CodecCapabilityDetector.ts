@@ -542,7 +542,7 @@ export function buildCameraPublishOptions(codec?: VideoCodec): TrackPublishOptio
 			? {
 					videoEncoding: {
 						maxBitrate: hooks.videoBitrateKbps * 1000,
-						maxFramerate: hooks.sceneFps,
+						maxFramerate: hooks.videoFps,
 						priority: 'high' as const,
 					},
 					simulcast: hooks.simulcastLayers > 1,
