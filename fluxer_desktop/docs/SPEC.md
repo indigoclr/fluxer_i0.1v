@@ -607,7 +607,7 @@ SmartScreenの案内を `PORTABLE.md` に明記する。
   モノ／ステレオ変種は別classとして列挙、レイテンシはスロット毎申告・合算。
   Wavesライセンス／AppDataはポータブル範囲外。実Waves実機確認は未了。 設定の旧インサート欄は「プラグイン読み込み」専用（フォルダ・スキャン・Waves含む結果・ブラックリスト・キャッシュ・エラー）とし、チェーン編集・パラメータの重複UIを設定から削除、ミキサーが所有する。 WaveShell表示不具合修正（2026-12-14）: スキャン失敗／タイムアウト結果をキャッシュせず再試行、WaveShellはポップアップ待ち無期限（背景継続・認証待ち表示）・出力16MBまで許容、失敗時は理由付きで表示し隠さない、シェル全体パスによるブラックリストで個別プラグインを無効化しない、標準フォルダにCommon Files (x86)\\VST3追加。
 - オーソライズ情報・プラグインポップアップ（2026-12-14）: スキャンはfactory（vendor/url）とIPluginFactory2（vendor/version/subCategories/sdkVersion）およびmoduleinfoを読み、設定＞プラグイン読み込みで選択プラグインのメーカー・バージョン・分類・認証状態・案内を表示する。VST3標準にライセンス照会APIは無いため認証済みと偽らず、Wavesはunknown＋Waves Central案内、ライセンス系エラーはunauthorizedとして理由と対処を表示。DRM回避はしない。ポップアップはスロット毎に複数同時表示、開く／前面へ（既開はフォーカス）／閉じる、常に手前トグル（開いている窓へ即時反映）、閉じた位置をスロット毎に保存し次回同じ位置に開く。
-- Waves表示・深層ホスティング（2026-12-14、スキル `vst3_plugin_hosting` 絶対ルール）: WaveShellが表示されない不具合を再監査し、標準フォルダは環境変数（CommonProgramFiles等）から解決してC:固定をやめ、シンボリックリンク／ジャンクションも辿り、ベンダーのstdoutバナー混入でもスキャンJSONを読み、エンジン不在・クラス0件・展開失敗でもシェルを理由付きで表示する（ピッカーは理由をインライン表示しクリックで再スキャン、設定はWaves個別件数とエラー件数を表示）。WaveShellはゲートウェイ（Common Files\\VST3）で、0クラスは未認証の可能性としてWaves Central案内を出す。`IPluginFactory3::setHostContext` をクラス列挙・解決より前に実行し（WaveShellはその後にコントローラクラスが追加されインデックスがずれる）、classIdで解決して名前・IDを検証する。実ホストコンテキスト（`IHostApplication` 名前＋`createInstance` で `IMessage`/`IAttributeList` を供給＋`IPlugInterfaceSupport`）をfactory・component・controllerへ一貫して渡す。分離型は `IConnectionPoint` で双方向接続し終了前に切断、`setState` 後は `setComponentState` で同期。エディタは `IPlugFrame::resizeView`＋同一コールスタック `onSize`、ホストリサイズは `checkSizeConstraint`→`onSize`、キー／フォーカスをviewへ渡す。`performEdit` は `IParameterChanges` でプロセッサへ届ける。バスはメインのみ有効化し未ルーティングaux／サイドチェーン／マルチアウトは無効のまま有効な無音バッファを渡す（ルーティング割当UIは未配線）。ベンダーポップアップは隠さず・自動で閉じず・ユーザー待ちに上限を設けない（シェルスキャンは無期限で背景継続し、カタログには認証待ちとして表示）。ブラックリストは反復した確認済みクラッシュ（2回以上、class単位・可視・可逆）のみで、未認証・ポップアップ待ち・タイムアウトは登録しない。認証状態は unknown／authorized／unauthorized／popup-pending／crashed の状態機械で日時・方法付き。状態: 実装済み（Windowsターゲット型検査・単体テスト）、実Waves／実機確認は未了。コントローラ状態の分離保存とサイドチェーン／マルチアウトのルーティング割当は未配線。
+- Waves表示・深層ホスティング（2026-12-14、スキル `vst3_plugin_hosting` 絶対ルール）: WaveShellが表示されない不具合を再監査し、標準フォルダは環境変数（CommonProgramFiles等）から解決してC:固定をやめ、シンボリックリンク／ジャンクションも辿り、ベンダーのstdoutバナー混入でもスキャンJSONを読み、エンジン不在・クラス0件・展開失敗でもシェルを理由付きで表示する（ピッカーは理由をインライン表示しクリックで再スキャン、設定はWaves個別件数とエラー件数を表示）。WaveShellはゲートウェイ（Common Files\\VST3）で、0クラスを未認証と推定せず、ホスト側列挙問題として診断（countClasses／Audio Module数／setHostContext結果／失敗段階）を出す。`IPluginFactory3::setHostContext` をクラス列挙・解決より前に実行し（WaveShellはその後にコントローラクラスが追加されインデックスがずれる）、classIdで解決して名前・IDを検証する。実ホストコンテキスト（`IHostApplication` 名前＋`createInstance` で `IMessage`/`IAttributeList` を供給＋`IPlugInterfaceSupport`）をfactory・component・controllerへ一貫して渡す。分離型は `IConnectionPoint` で双方向接続し終了前に切断、`setState` 後は `setComponentState` で同期。エディタは `IPlugFrame::resizeView`＋同一コールスタック `onSize`、ホストリサイズは `checkSizeConstraint`→`onSize`、キー／フォーカスをviewへ渡す。`performEdit` は `IParameterChanges` でプロセッサへ届ける。バスはメイン＋defaultActiveなaux／イベントバスを有効化し、未ルーティングaux／サイドチェーン／マルチアウトは有効な無音バッファを渡す（ルーティング割当UIは未配線）。ベンダーポップアップは隠さず・自動で閉じず・ユーザー待ちに上限を設けない（シェルスキャンは無期限で背景継続し、カタログには認証待ちとして表示）。ブラックリストは反復した確認済みクラッシュ（2回以上、class単位・可視・可逆）のみで、未認証・ポップアップ待ち・タイムアウトは登録しない。認証状態は unknown／authorized／unauthorized／popup-pending／crashed の状態機械で日時・方法付き。状態: 実装済み（Windowsターゲット型検査・単体テスト）、実Waves／実機確認は未了。コントローラ状態の分離保存とサイドチェーン／マルチアウトのルーティング割当は未配線。
 - 入力エンドポイント分類はラベル文字列マッチのヒューリスティックで、IFループバックペアの
   確実な同定は未検証。
 - 低スペック動作（§2.8）: `QualityTier.ts`（ティア定義・`detectInitialTier`・
@@ -912,3 +912,26 @@ Official bot only, app-running only, explicit mappings default none, bidirection
 - Discord mode speed: SwrCache (guilds 30s, channels/members 15s, overview 60s, history 10s), stale instant + background refresh, in-flight dedupe, per-guild/channel renderer cache, lazy full overview (events/webhooks/invites parallel on open), rate-limited prefetch on login/notification. Before: 3-6 REST per guild open; after: 0 within TTL. Real Discord timing unverified.
 
 - Waves診断: scan_pluginはsetHostContext後にcountClasses/getClassInfo（元index保持）で列挙のみ行いdiagnostics（shellPath/dllPath/countClasses/audioModuleCount/categories/hostContext/failedStage）を返す。StudioIpcはcache/force-rescan/timeout/blacklistMatchingを付加し設定UIに表示。zero classesを未認証と断定しない。スキャンキャッシュv2で旧形式破棄、シェル単体キャッシュ不使用。
+- 全外部VST3不具合の根本修正（2026-12-14、認可済みプラグイン全滅はホスト側バグ前提）:
+  主因はWindows `COM_COMPATIBLE` IIDバイト順（Data1/2/3 little-endian）の誤りで、
+  factory列挙だけ成功し `setHostContext`／`createInstance(IComponent)`／エディタ生成が
+  全プラグインで失敗していた。classId生バイトは不変で既存プロファイルは有効。
+  併せて全モジュール共通で是正: COM/OLE STA初期化（スキャン／プリロード／エディタ）、
+  `InitDll`/`ExitDll`＋モジュール参照カウント、段階名＋result付きロード／エディタ診断
+  （`plugin-loaded` イベント含む）、状態復元をバス交渉前へ、メイン＋defaultActive
+  aux／イベントバス有効化とactivateBus結果検査、空 `IEventList`・入出力
+  `IParameterChanges`・妥当な `ProcessContext` を常時供給、出力事前ゼロ化と
+  silenceFlags尊重、チャンネル数クランプ撤廃とauxチャンネル別バッファ、エディタ生成中
+  ロックを保持せずオーディオを止めない、WM_CLOSEで `removed()` を破棄より先に、
+  結合型二重terminate回避と終了順序、エディタ用ロード失敗の無限再試行停止、
+  `process()` 非OKはクラッシュ扱いせず段階付きドライバイパス（ブラックリスト化しない）、
+  classId正規化とブラックリスト大文字小文字無視、スキャンは全ベンダーでポップアップ
+  無期限・非表示にしない・25秒カタログ待ち＋背景継続、スキャンキャッシュv3
+  （ホスト修正で旧classIdを破棄、強制再スキャンは旧キャッシュを実際に捨てる）、
+  moduleinfo展開をスキャン失敗時も保持、相対スキャンフォルダ絶対化、保存スロットを
+  classIdで新パスへ再ポイント、旧誤判定ブラックリスト（strike2回未満）を移行時に除去し
+  解除時はstrikeもリセット、保存競合で解除済みブラックリストを復活させない、
+  チェーンバイパス単一正、マイクテストはエンジン活動として最終出力モニターを維持、
+  エディタ保持中はアイドル停止しない、再起動予算枯渇後も明示操作で再起動。
+  合成WaveShell単体テスト（IIDバイト列・Audio Module列挙・classId解決）追加。
+  状態: 実装済み（単体テスト）、実プラグイン／実機確認は未了。
