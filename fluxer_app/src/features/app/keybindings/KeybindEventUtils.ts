@@ -39,11 +39,18 @@ const keyboardEventIsModifierKey = (
 const keyboardEventIsComboModifierKey = (combo: KeyCombo, event: KeyboardShortcutEvent, isMacOS: boolean): boolean => {
 	const expectsCtrl = Boolean(combo.ctrl || (combo.ctrlOrMeta && !isMacOS));
 	const expectsMeta = Boolean(combo.meta || (combo.ctrlOrMeta && isMacOS));
-	if (expectsCtrl && keyboardEventIsModifierKey(event, 'ctrl')) return true;
-	if (expectsMeta && keyboardEventIsModifierKey(event, 'meta')) return true;
-	if (combo.alt && keyboardEventIsModifierKey(event, 'alt')) return true;
-	if (combo.shift && keyboardEventIsModifierKey(event, 'shift')) return true;
-	return false;
+	const matchesKind =
+		(expectsCtrl && keyboardEventIsModifierKey(event, 'ctrl')) ||
+		(expectsMeta && keyboardEventIsModifierKey(event, 'meta')) ||
+		Boolean(combo.alt && keyboardEventIsModifierKey(event, 'alt')) ||
+		Boolean(combo.shift && keyboardEventIsModifierKey(event, 'shift'));
+	if (!matchesKind) return false;
+	// Side-specific modifier-only combos (PTT right Ctrl) only match
+	// that physical side; the event code carries the side.
+	if (combo.modifierOnly && !combo.bothSides && combo.modifierSide) {
+		return event.code?.endsWith(combo.modifierSide === 'right' ? 'Right' : 'Left') === true;
+	}
+	return true;
 };
 export const keyboardEventTriggerMatchesCombo = (
 	combo: KeyCombo,
