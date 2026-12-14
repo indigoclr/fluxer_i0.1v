@@ -3,8 +3,7 @@
 import {ConfirmModal} from '@app/features/app/components/dialogs/ConfirmModal';
 import Keybind, {type KeybindCommand} from '@app/features/input/state/InputKeybind';
 import {resolveKeybindCommand} from '@app/features/input/state/input_keybind/KeybindCommands';
-import {isBuiltinDisableMarker} from '@app/features/input/state/KeybindResolution';
-import {combosLooseEqual} from '@app/features/input/utils/KeybindComboUtils';
+import {findKeybindConflicts, isBuiltinDisableMarker} from '@app/features/input/state/KeybindResolution';
 import {remFromPx} from '@app/features/theme/layout/RemFromPx';
 import {RetryIcon} from '@app/features/ui/action_menu/ContextMenuIcons';
 import {Button} from '@app/features/ui/button/Button';
@@ -17,7 +16,6 @@ import {CustomKeybindRow} from '@app/features/user/components/modals/tabs/keybin
 import {comboMatchesQuery, normalizeQuery} from '@app/features/user/components/modals/tabs/keybinds_tab/shared';
 import {
 	CUSTOM_SHORTCUTS_DESCRIPTOR,
-	RESET_TO_DEFAULTS_DESCRIPTOR,
 	SYNC_SHORTCUTS_DESCRIPTOR as SYNC_SHORTCUTS_ACROSS_DEVICES_DESCRIPTOR,
 } from '@app/features/user/utils/UserMessageDescriptors';
 import {msg} from '@lingui/core/macro';
@@ -31,18 +29,17 @@ const UNASSIGNED_2_DESCRIPTOR = msg({
 	message: '(unassigned)',
 	comment: 'Short label in the keybinds tab. Keep it concise.',
 });
-const RESET_ALL_SHORTCUTS_DESCRIPTOR = msg({
-	message: 'Reset all keybinds?',
+const CLEAR_ALL_ASSIGNMENTS_DESCRIPTOR = msg({
+	message: 'Clear all assignments?',
 	comment: 'Confirmation prompt in the keybinds tab.',
 });
-const THIS_REMOVES_EVERY_CUSTOM_SHORTCUT_AND_RE_ENABLES_DESCRIPTOR = msg({
-	message: 'This removes every custom keybind and re-enables all built-in keybinds. This cannot be undone.',
-	comment: 'Error message in the keybinds tab. Keep the tone plain and specific.',
+const THIS_REMOVES_EVERY_ASSIGNMENT_DESCRIPTOR = msg({
+	message: 'This removes every keybind assignment. All actions become unassigned. This cannot be undone.',
+	comment: 'Confirmation description in the keybinds tab. Keep the tone plain and specific.',
 });
-
-const DISABLE_BUILT_IN_SHORTCUTS_DESCRIPTOR = msg({
-	message: 'Disable built-ins',
-	comment: 'Button or menu action label in the keybinds tab. Keep it concise.',
+const CLEAR_ALL_DESCRIPTOR = msg({
+	message: 'Clear all',
+	comment: 'Button label in the keybinds tab. Clears every keybind assignment.',
 });
 
 const SHORTCUTS_ARE_PAUSED_WHILE_RECORDING_DESCRIPTOR = msg({
@@ -65,7 +62,6 @@ export const CustomKeybindsList: React.FC<{searchQuery: string}> = observer(({se
 		[allCustomKeybinds],
 	);
 	const syncAcrossDevices = Keybind.getSyncAcrossDevices();
-	const disableBuiltinKeybinds = Keybind.getDisableBuiltinKeybinds();
 	const labelByAction = getCustomKeybindActionLabelMap(i18n, Keybind.getDefaults());
 	const normalized = normalizeQuery(searchQuery);
 	const filteredKeybinds = useMemo(() => {
@@ -76,34 +72,13 @@ export const CustomKeybindsList: React.FC<{searchQuery: string}> = observer(({se
 			return comboMatchesQuery(i18n, entry.combo, normalized);
 		});
 	}, [customKeybinds, labelByAction, normalized, i18n, i18n.locale]);
-	const conflictLabels = useMemo(() => {
-		const result = new Map<string, string>();
-		for (let i = 0; i < customKeybinds.length; i++) {
-			const target = customKeybinds[i];
-			if (!target.enabled || !target.combo.key) continue;
-			for (let j = 0; j < customKeybinds.length; j++) {
-				if (i === j) continue;
-				const other = customKeybinds[j];
-				if (!other.enabled || !other.combo.key) continue;
-				if (combosLooseEqual(target.combo, other.combo)) {
-					const otherLabel = resolveActionLabel(labelByAction, other.action) ?? i18n._(UNASSIGNED_2_DESCRIPTOR);
-					result.set(target.id, otherLabel);
-					break;
-				}
-			}
-			if (!result.has(target.id) && !Keybind.getDisableBuiltinKeybinds()) {
-				for (const entry of Keybind.getDefaults()) {
-					if (entry.action === target.action || !entry.combo.key) continue;
-					if (customKeybinds.some((c) => c.action === entry.action && c.enabled && c.combo.key)) continue;
-					if (combosLooseEqual(target.combo, entry.combo)) {
-						result.set(target.id, entry.label);
-						break;
-					}
-				}
-			}
-		}
-		return result;
-	}, [customKeybinds, labelByAction, i18n.locale]);
+	const conflictLabels = useMemo(
+		() =>
+			findKeybindConflicts(customKeybinds, Keybind.getDefaults(), (action) =>
+				resolveActionLabel(labelByAction, action) ?? i18n._(UNASSIGNED_2_DESCRIPTOR),
+			),
+		[customKeybinds, labelByAction, i18n],
+	);
 	const handleAdd = () => {
 		Keybind.addCustomKeybind();
 	};
@@ -111,25 +86,24 @@ export const CustomKeybindsList: React.FC<{searchQuery: string}> = observer(({se
 		ModalCommands.push(
 			modal(() => (
 				<ConfirmModal
-					title={i18n._(RESET_ALL_SHORTCUTS_DESCRIPTOR)}
-					description={i18n._(THIS_REMOVES_EVERY_CUSTOM_SHORTCUT_AND_RE_ENABLES_DESCRIPTOR)}
-					primaryText={i18n._(RESET_TO_DEFAULTS_DESCRIPTOR)}
+					title={i18n._(CLEAR_ALL_ASSIGNMENTS_DESCRIPTOR)}
+					description={i18n._(THIS_REMOVES_EVERY_ASSIGNMENT_DESCRIPTOR)}
+					primaryText={i18n._(CLEAR_ALL_DESCRIPTOR)}
 					primaryVariant="danger"
 					onPrimary={() => {
 						Keybind.resetCustomKeybinds();
-						Keybind.setDisableBuiltinKeybinds(false);
 					}}
 					data-flx="user.keybinds-tab.handle-reset-all.confirm-modal"
 				/>
 			)),
 		);
 	};
-	const hasAnyOverrides = allCustomKeybinds.length > 0 || disableBuiltinKeybinds;
+	const hasAnyAssignments = allCustomKeybinds.length > 0;
 	let customList: React.ReactNode;
 	if (customKeybinds.length === 0) {
 		customList = (
 			<div className={styles.emptyState} data-flx="user.keybinds-tab.custom-keybinds-list.empty-state">
-				<Trans>No custom keybinds yet.</Trans>
+				<Trans>No keybinds assigned yet. Add one to build your own.</Trans>
 			</div>
 		);
 	} else if (filteredKeybinds.length === 0) {
@@ -164,7 +138,7 @@ export const CustomKeybindsList: React.FC<{searchQuery: string}> = observer(({se
 					className={styles.customHeaderActions}
 					data-flx="user.keybinds-tab.custom-keybinds-list.custom-header-actions"
 				>
-					{hasAnyOverrides ? (
+					{hasAnyAssignments ? (
 						<Button
 							variant="secondary"
 							small
@@ -173,7 +147,7 @@ export const CustomKeybindsList: React.FC<{searchQuery: string}> = observer(({se
 							leftIcon={<RetryIcon size={14} data-flx="user.keybinds-tab.custom-keybinds-list.retry-icon" />}
 							data-flx="user.keybinds-tab.custom-keybinds-list.button.reset-all"
 						>
-							<Trans>Reset to defaults</Trans>
+							<Trans>Clear all assignments</Trans>
 						</Button>
 					) : null}
 					<Button
@@ -195,14 +169,6 @@ export const CustomKeybindsList: React.FC<{searchQuery: string}> = observer(({se
 				</div>
 			</div>
 			<div className={styles.shortcutOptions} data-flx="user.keybinds-tab.custom-keybinds-list.shortcut-options">
-				<Switch
-					className={styles.shortcutOption}
-					label={i18n._(DISABLE_BUILT_IN_SHORTCUTS_DESCRIPTOR)}
-					value={disableBuiltinKeybinds}
-					onChange={(value) => Keybind.setDisableBuiltinKeybinds(value)}
-					compact
-					data-flx="user.keybinds-tab.custom-keybinds-list.switch.set-disable-builtin-keybinds"
-				/>
 				<Switch
 					className={styles.shortcutOption}
 					label={i18n._(SYNC_SHORTCUTS_ACROSS_DEVICES_DESCRIPTOR)}
