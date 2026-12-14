@@ -42,6 +42,7 @@ const PROFILE_FILE = 'studio-profile.json';
  * disappears from the chain.
  */
 function migratePluginSlot(slot: Vst3PluginSlot): Vst3PluginSlot {
+	if (slot.empty === true) return {...slot, name: '', path: '', classId: null, stateBase64: null, builtinKind: null, enabled: false, bypassed: true};
 	if (isBuiltinPluginKind(slot.builtinKind)) {
 		const kind = slot.builtinKind;
 		return {
@@ -132,7 +133,9 @@ export function migrateStudioProfile(raw: unknown): StudioProfile {
 		voiceFx: {...defaults.voiceFx, ...(isRecord(raw.voiceFx) ? raw.voiceFx : {})},
 		dawShare: {...defaults.dawShare, ...(isRecord(raw.dawShare) ? raw.dawShare : {})},
 		discord: {...defaults.discord, ...(isRecord(raw.discord) ? raw.discord : {})},
-		settings: {...defaults.settings, ...(isRecord(raw.settings) ? raw.settings : {})},
+		// Existing profiles without panDepthDb keep the legacy 0 dB
+		// balance law (no silent level change); new profiles get -3.
+		settings: {...defaults.settings, ...(isRecord(raw.settings) ? raw.settings : {}), ...(isRecord(raw.settings) && !('panDepthDb' in raw.settings) ? {panDepthDb: 0} : {})},
 	};
 	// Fill fields added after profile v1 so old profiles keep loading.
 	const withDefaults: StudioProfile = {
