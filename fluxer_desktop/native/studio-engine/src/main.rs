@@ -119,7 +119,7 @@ fn capture_key(
 /// name, stateBase64 (editor owns live state; profile state applies
 /// at load), builtinParams (knob drags), bypassed and whole-chain
 /// bypass (live flag sync). Including the whole slot JSON made
-/// every knob tick / rename / state save rebuild all five chains.
+/// every knob tick / rename / state save rebuild both chains.
 fn chain_slot_key(slot: &serde_json::Value) -> serde_json::Value {
     serde_json::json!([
         slot.get("id"),
@@ -265,28 +265,20 @@ fn ensure_editor_chain_slot(
     true
 }
 
-/// Master chains: one insert-chain instance set per master
-/// subset (fluxer-voice / fluxer-live / local-monitor), so a
-/// stateful master plug-in never runs three mixes through one
-/// state. Discord has no subset: it receives Master OUT whole.
-/// Same slot ids/params in every set; the editor opens the
-/// fluxer-live instance (first in priority order below).
-type MasterChains = Vec<(&'static str, Vec<ChainSlot>)>;
-const MASTER_DEST_PRIORITY: [&str; 3] = ["fluxer-live", "fluxer-voice", "local-monitor"];
-
-fn empty_master_chains() -> MasterChains {
-    graph::DESTINATIONS.iter().map(|dest| (*dest, Vec::new())).collect()
-}
-
-/// The one master stage, applied once per output path:
-/// destination sum -> master mute/fader -> master insert chain
-/// (exactly 5 slots) -> output. No output preamp exists.
+/// The one master stage, applied exactly once per block to the
+/// transmitted union: Voice-labelled component + latency-delayed
+/// Live-labelled component -> master mute/fader -> the single
+/// master insert chain (exactly 5 slots, one instance per slot)
+/// -> Master OUT, which the caller then splits to Voice (mono),
+/// Mix/Live (stereo), Discord, mic test / master meter (PTT
+/// after the master) and the pre-PTT Monitor split. No plug-in
+/// duplication and no parameter-edit replication exist: the
+/// editor drives the only instance. No output preamp exists.
 /// Call audio therefore always leaves through the master; there
 /// is no dry parallel send (screen-share audio is the only
 /// exempt path and never enters this stage).
 fn apply_master_stage(
-    master_chains: &mut MasterChains,
-    dest: &str,
+    master_chain: &mut [ChainSlot],
     buffer: &mut [f32],
     config: &EngineConfig,
     meters_visible: bool,
@@ -300,57 +292,7 @@ fn apply_master_stage(
             *sample = dsp::sanitize(*sample * gain);
         }
     }
-    if let Some((_, live)) = master_chains.iter_mut().find(|(candidate, _)| *candidate == dest) {
-        process_chain(live, buffer, meters_visible, events);
-    }
-}
-
-/// Replicate master editor parameter edits to every destination
-/// copy. The editor opens the fluxer-live instance, and each
-/// destination (Voice / Live / Monitor) runs its own instance of
-/// the same slot so stateful processing stays coherent; without
-/// replication a tweak in the editor was audible only on the
-/// Live subset and the master insert looked ineffective on
-/// Voice / Discord / mic-test (which carry the Voice copy).
-/// Edits are drained from the live copy before it processes and
-/// re-queued to all copies including itself, so every copy
-/// applies the same absolute values on the same block. A
-/// bypassed live slot is skipped: its queue keeps accumulating
-/// and replicates on the first unbypassed block instead of
-/// re-applying the same edits every block.
-fn sync_master_param_edits(master_chains: &mut MasterChains) {
-    let mut edits_by_slot: Vec<(String, Vec<(u32, f64)>)> = Vec::new();
-    if let Some((_, live)) = master_chains
-        .iter_mut()
-        .find(|(candidate, _)| *candidate == "fluxer-live")
-    {
-        for slot in live.iter_mut() {
-            if slot.bypassed {
-                continue;
-            }
-            if let Some(plugin) = &mut slot.plugin {
-                let edits = plugin.take_param_edits();
-                if !edits.is_empty() {
-                    edits_by_slot.push((slot.slot_id.clone(), edits));
-                }
-            }
-        }
-    }
-    if edits_by_slot.is_empty() {
-        return;
-    }
-    for (_, live) in master_chains.iter_mut() {
-        for slot in live.iter_mut() {
-            if let Some((_, edits)) = edits_by_slot
-                .iter()
-                .find(|(slot_id, _)| slot_id == &slot.slot_id)
-            {
-                if let Some(plugin) = &mut slot.plugin {
-                    plugin.queue_param_edits(edits);
-                }
-            }
-        }
-    }
+    process_chain(master_chain, buffer, meters_visible, events);
 }
 
 /// Mark slots whose external instance is still loading (preload
@@ -359,13 +301,13 @@ fn sync_master_param_edits(master_chains: &mut MasterChains) {
 /// plug-in loads would mislead the UI into a load error.
 fn mark_preload_loading(
     chain: &mut [ChainSlot],
-    dest: Option<&str>,
+    master: bool,
     needed: &[(String, config::SlotConfig)],
 ) {
     for slot in chain.iter_mut() {
         if needed
             .iter()
-            .any(|(key, _)| key == &preload_key(dest, &slot.slot_id))
+            .any(|(key, _)| key == &preload_key(master, &slot.slot_id))
         {
             slot.failed = false;
         }
@@ -377,27 +319,21 @@ fn mark_preload_loading(
 /// otherwise they would stay dry "loading" forever with no error.
 fn mark_preload_failed(
     chain: &mut Vec<ChainSlot>,
-    master_chains: &mut MasterChains,
+    master_chain: &mut Vec<ChainSlot>,
     requested_keys: &[String],
     events: &EventSink,
     reason: &str,
 ) {
     let mut reported: Vec<String> = Vec::new();
     for key in requested_keys {
-        let (dest, slot_id) = if let Some(rest) = key.strip_prefix("master:") {
-            match rest.split_once(':') {
-                Some((dest, slot_id)) => (Some(dest.to_string()), slot_id.to_string()),
-                None => (None, key.clone()),
-            }
-        } else {
-            (None, key.clone())
+        let (master, slot_id) = match key.strip_prefix("master:") {
+            Some(slot_id) => (true, slot_id.to_string()),
+            None => (false, key.clone()),
         };
-        let target: Option<&mut Vec<ChainSlot>> = match &dest {
-            Some(dest) => master_chains
-                .iter_mut()
-                .find(|(candidate, _)| candidate == dest)
-                .map(|(_, live)| live),
-            None => Some(chain),
+        let target: Option<&mut Vec<ChainSlot>> = if master {
+            Some(&mut *master_chain)
+        } else {
+            Some(&mut *chain)
         };
         if let Some(slot) = target.and_then(|live| {
             live.iter_mut()
@@ -416,17 +352,16 @@ fn mark_preload_failed(
     }
 }
 
-/// Post-master push-to-talk gate. PTT sits behind the master
-/// stage (mute/fader -> inserts A-E), so every Out-routed strip
-/// and bus in both Voice and Live subsets is gated together
-/// before Master OUT splits to Fluxer and Discord. Master
-/// plug-ins keep processing while gated (tails are gated, state
-/// stays coherent). A 5 ms linear ramp avoids clicks; the first
-/// block snaps to the target so a gated start never leaks.
-/// Local-monitor cue and direct share audio never pass here.
+/// Post-master push-to-talk gate. PTT sits behind the single
+/// master stage (mute/fader -> inserts A-E), so the whole
+/// Master OUT is gated once before it splits to Fluxer Voice,
+/// Mix/Live and Discord. Master plug-ins keep processing while
+/// gated (tails are gated, state stays coherent). A 5 ms linear
+/// ramp avoids clicks; the first block snaps to the target so a
+/// gated start never leaks. The pre-PTT Monitor split and
+/// direct share audio never pass here.
 fn apply_push_to_talk_gate(
-    voice: &mut [f32],
-    live: &mut [f32],
+    master_out: &mut [f32],
     gated: bool,
     ramp_step_state: &mut Option<u16>,
 ) {
@@ -438,17 +373,14 @@ fn apply_push_to_talk_gate(
     const RAMP_FRAMES: u16 = 240; // 5 ms at 48 kHz
     let target = if gated { 0 } else { RAMP_FRAMES };
     let mut ramp_step = ramp_step_state.unwrap_or(target).min(RAMP_FRAMES);
-    for (voice_frame, live_frame) in voice
-        .chunks_exact_mut(2)
-        .zip(live.chunks_exact_mut(2))
-    {
+    for frame in master_out.chunks_exact_mut(2) {
         if ramp_step < target {
             ramp_step += 1;
         } else if ramp_step > target {
             ramp_step -= 1;
         }
         let gain = ramp_step as f32 / RAMP_FRAMES as f32;
-        for sample in voice_frame.iter_mut().chain(live_frame.iter_mut()) {
+        for sample in frame.iter_mut() {
             *sample = dsp::sanitize(*sample * gain);
         }
     }
@@ -464,8 +396,7 @@ fn apply_push_to_talk_gate(
 /// Master OUT. Key press/release during a live send still
 /// ramps for click avoidance.
 fn apply_push_to_talk_gate_for_send(
-    voice: &mut [f32],
-    live: &mut [f32],
+    master_out: &mut [f32],
     push_to_talk_gated: bool,
     send_live: bool,
     previous_send_live: &mut bool,
@@ -476,8 +407,7 @@ fn apply_push_to_talk_gate_for_send(
     }
     *previous_send_live = send_live;
     apply_push_to_talk_gate(
-        voice,
-        live,
+        master_out,
         push_to_talk_gated && send_live,
         ramp_step_state,
     );
@@ -497,12 +427,14 @@ fn duplicate_mono_voice_channel(block: &mut [f32], channel: u8) {
     }
 }
 
-/// Preload map key for a slot in a chain: voice slots keep their id,
-/// master copies are namespaced per destination.
-fn preload_key(dest: Option<&str>, slot_id: &str) -> String {
-    match dest {
-        Some(dest) => format!("master:{dest}:{slot_id}"),
-        None => slot_id.to_string(),
+/// Preload map key for a slot in a chain: voice slots keep their
+/// id, the single master chain is namespaced once (`master:<id>`),
+/// so one external master slot preloads exactly one instance.
+fn preload_key(master: bool, slot_id: &str) -> String {
+    if master {
+        format!("master:{slot_id}")
+    } else {
+        slot_id.to_string()
     }
 }
 
@@ -912,7 +844,7 @@ fn audio_loop(
     let mic_ring = Arc::new(Ring::new(CAPTURE_RING_CAPACITY_FRAMES));
     let mut captures = Captures { mic: None, mixer_inputs: Vec::new(), audio_share: None, generation: u64::MAX };
     let mut chain: Vec<ChainSlot> = Vec::new();
-    let mut master_chains: MasterChains = empty_master_chains();
+    let mut master_chain: Vec<ChainSlot> = Vec::new();
     let mut chain_version = u64::MAX;
     // Identity of the config whose live slot params/bypass were
     // last synced into the chains (see sync_chain_live).
@@ -1017,7 +949,7 @@ fn audio_loop(
             applied_latency_compensation_ms = config.settings.latency_compensation_ms;
             emit_latency(
                 &chain,
-                master_report_chain(&master_chains),
+                &master_chain,
                 &config,
                 &events,
                 &mut live_delay,
@@ -1079,14 +1011,13 @@ fn audio_loop(
                     // or bypassed slot) survive the rebuild by being
                     // attached afterwards; the rebuild itself would
                     // drop them. Keys are voice slot ids or
-                    // master:<dest>:<slotId> for master copies.
+                    // master:<slotId> for the single master chain.
                     let editor_keys: Vec<String> = preloaded
                         .keys()
                         .filter(|key| {
                             pending_editors.iter().any(|slot_id| {
                                 *key == slot_id
-                                    || (key.starts_with("master:")
-                                        && key.rsplit(':').next() == Some(slot_id.as_str()))
+                                    || key.strip_prefix("master:") == Some(slot_id.as_str())
                             })
                         })
                         .cloned()
@@ -1099,35 +1030,29 @@ fn audio_loop(
                         .iter()
                         .cloned()
                         .chain(chain.iter().filter(|slot| slot.plugin.as_ref().is_some_and(|plugin| plugin.has_editor())).map(|slot| slot.slot_id.clone()))
-                        .chain(master_chains.iter().flat_map(|(_, live)| live.iter()).filter(|slot| slot.plugin.as_ref().is_some_and(|plugin| plugin.has_editor())).map(|slot| slot.slot_id.clone()))
+                        .chain(master_chain.iter().filter(|slot| slot.plugin.as_ref().is_some_and(|plugin| plugin.has_editor())).map(|slot| slot.slot_id.clone()))
                         .collect();
-                    (chain, master_chains) = rebuild_all_chains(
+                    (chain, master_chain) = rebuild_all_chains(
                         &config,
                         voice_needed,
                         master_needed,
                         &editor_keep,
                         &events,
                         std::mem::take(&mut chain),
-                        std::mem::take(&mut master_chains),
+                        std::mem::take(&mut master_chain),
                         &mut preloaded,
                     );
                     for (key, (signature, plugin)) in editor_plugins {
                         // Attach to the chain the key names: voice, or
-                        // the master destination copy.
-                        let (dest, slot_id) = if let Some(rest) = key.strip_prefix("master:") {
-                            match rest.split_once(':') {
-                                Some((dest, slot_id)) => (Some(dest.to_string()), slot_id.to_string()),
-                                None => (None, key.clone()),
-                            }
-                        } else {
-                            (None, key.clone())
+                        // the single master chain.
+                        let (master, slot_id) = match key.strip_prefix("master:") {
+                            Some(slot_id) => (true, slot_id.to_string()),
+                            None => (false, key.clone()),
                         };
-                        let target_chain: Option<&mut Vec<ChainSlot>> = match &dest {
-                            Some(dest) => master_chains
-                                .iter_mut()
-                                .find(|(candidate, _)| candidate == dest)
-                                .map(|(_, live)| live),
-                            None => Some(&mut chain),
+                        let target_chain: Option<&mut Vec<ChainSlot>> = if master {
+                            Some(&mut master_chain)
+                        } else {
+                            Some(&mut chain)
                         };
                         if let Some(slot) = target_chain
                             .and_then(|live| live.iter_mut().find(|slot| slot.slot_id == slot_id))
@@ -1148,7 +1073,7 @@ fn audio_loop(
                             }
                         }
                     }
-                    emit_latency(&chain, master_report_chain(&master_chains), &config, &events, &mut live_delay);
+                    emit_latency(&chain, &master_chain, &config, &events, &mut live_delay);
                     // Slots added/re-pointed while this preload ran
                     // were not in its request list: queue them now
                     // instead of leaving them dry until the next
@@ -1156,7 +1081,7 @@ fn audio_loop(
                     // requested but absent failed to load (already
                     // reported) and are not retried here.
                     let missing: Vec<(String, config::SlotConfig)> =
-                        needed_preload(&config, voice_needed, master_needed, &chain, &master_chains)
+                        needed_preload(&config, voice_needed, master_needed, &chain, &master_chain)
                             .into_iter()
                             .filter(|(key, slot)| {
                                 !requested.iter().any(|(requested_key, signature)| {
@@ -1171,7 +1096,7 @@ fn audio_loop(
                         if preload_rx.is_none() {
                             mark_preload_failed(
                                 &mut chain,
-                                &mut master_chains,
+                                &mut master_chain,
                                 &missing_keys,
                                 &events,
                                 "could not spawn the plug-in preload thread",
@@ -1192,7 +1117,7 @@ fn audio_loop(
                         requested.iter().map(|(key, _)| key.clone()).collect();
                     mark_preload_failed(
                         &mut chain,
-                        &mut master_chains,
+                        &mut master_chain,
                         &keys,
                         &events,
                         "preload thread terminated before reporting a result",
@@ -1204,7 +1129,7 @@ fn audio_loop(
             chain_version = chain_version_now;
             // Which VST3 slots need a (re)load? Reusable live
             // instances and built-ins rebuild instantly.
-            let needed = needed_preload(&config, voice_needed, master_needed, &chain, &master_chains);
+            let needed = needed_preload(&config, voice_needed, master_needed, &chain, &master_chain);
             // Rebuild immediately, even while external slots are
             // still loading: built-in inserts (master A-E
             // included), reorders, removals and reusable instances
@@ -1220,26 +1145,24 @@ fn audio_loop(
                 .iter()
                 .cloned()
                 .chain(chain.iter().filter(|slot| slot.plugin.as_ref().is_some_and(|plugin| plugin.has_editor())).map(|slot| slot.slot_id.clone()))
-                .chain(master_chains.iter().flat_map(|(_, live)| live.iter()).filter(|slot| slot.plugin.as_ref().is_some_and(|plugin| plugin.has_editor())).map(|slot| slot.slot_id.clone()))
+                .chain(master_chain.iter().filter(|slot| slot.plugin.as_ref().is_some_and(|plugin| plugin.has_editor())).map(|slot| slot.slot_id.clone()))
                 .collect();
             let mut preloaded = HashMap::new();
-            (chain, master_chains) = rebuild_all_chains(
+            (chain, master_chain) = rebuild_all_chains(
                 &config,
                 voice_needed,
                 master_needed,
                 &editor_keep,
                 &events,
                 std::mem::take(&mut chain),
-                std::mem::take(&mut master_chains),
+                std::mem::take(&mut master_chain),
                 &mut preloaded,
             );
             if !needed.is_empty() {
-                mark_preload_loading(&mut chain, None, &needed);
-                for (dest, live) in master_chains.iter_mut() {
-                    mark_preload_loading(live, Some(dest), &needed);
-                }
+                mark_preload_loading(&mut chain, false, &needed);
+                mark_preload_loading(&mut master_chain, true, &needed);
             }
-            emit_latency(&chain, master_report_chain(&master_chains), &config, &events, &mut live_delay);
+            emit_latency(&chain, &master_chain, &config, &events, &mut live_delay);
             if !needed.is_empty() && preload_rx.is_none() {
                 let needed_keys: Vec<String> =
                     needed.iter().map(|(key, _)| key.clone()).collect();
@@ -1247,7 +1170,7 @@ fn audio_loop(
                 if preload_rx.is_none() {
                     mark_preload_failed(
                         &mut chain,
-                        &mut master_chains,
+                        &mut master_chain,
                         &needed_keys,
                         &events,
                         "could not spawn the plug-in preload thread",
@@ -1267,9 +1190,7 @@ fn audio_loop(
             .is_none_or(|synced| !Arc::ptr_eq(synced, &config))
         {
             sync_chain_live(&mut chain, &config.slots, 16);
-            for (_, live) in master_chains.iter_mut() {
-                sync_chain_live(live, &config.master_slots, config::MASTER_INSERT_CAPACITY);
-            }
+            sync_chain_live(&mut master_chain, &config.master_slots, config::MASTER_INSERT_CAPACITY);
             live_synced_config = Some(config.clone());
         }
         // Plugin-reported latency changes (restartComponent with
@@ -1277,7 +1198,7 @@ fn audio_loop(
         let mut latency_changed = false;
         for slot in chain
             .iter_mut()
-            .chain(master_chains.iter_mut().flat_map(|(_, live)| live.iter_mut()))
+            .chain(master_chain.iter_mut())
         {
             if let Some(plugin) = slot.plugin.as_mut() {
                 if let Some(samples) = plugin.poll_latency_change() {
@@ -1289,7 +1210,7 @@ fn audio_loop(
             }
         }
         if latency_changed {
-            emit_latency(&chain, master_report_chain(&master_chains), &config, &events, &mut live_delay);
+            emit_latency(&chain, &master_chain, &config, &events, &mut live_delay);
         }
 
         // Editor requests (floating windows owned by this process).
@@ -1308,21 +1229,19 @@ fn audio_loop(
         let editor_config = shared.lock().unwrap().config.clone();
         for (request, explicit) in requests {
             let slot_id = request.slot_id.clone();
-            // A slot lives in the voice chain or the master chain
-            // (5 slots, one instance set per destination; the editor
-            // opens the fluxer-live copy).
+            // A slot lives in the voice chain or the single master
+            // chain (5 slots, one instance per slot; the editor
+            // opens that only instance).
             let is_master_slot = editor_config.master_slots.iter().any(|slot| slot.id == slot_id)
                 && !editor_config.slots.iter().any(|slot| slot.id == slot_id);
             if request.action == "open-editor" {
                 if is_master_slot {
-                    for (_, live) in master_chains.iter_mut() {
-                        ensure_editor_chain_slot(
-                            live,
-                            &editor_config.master_slots,
-                            config::MASTER_INSERT_CAPACITY,
-                            &slot_id,
-                        );
-                    }
+                    ensure_editor_chain_slot(
+                        &mut master_chain,
+                        &editor_config.master_slots,
+                        config::MASTER_INSERT_CAPACITY,
+                        &slot_id,
+                    );
                 } else {
                     ensure_editor_chain_slot(&mut chain, &editor_config.slots, 16, &slot_id);
                 }
@@ -1330,7 +1249,7 @@ fn audio_loop(
             if request.action == "close-editor" || request.action == "editor-always-on-top" {
                 for slot in chain
                     .iter_mut()
-                    .chain(master_chains.iter_mut().flat_map(|(_, live)| live.iter_mut()))
+                    .chain(master_chain.iter_mut())
                 {
                     if request.action == "editor-always-on-top" || slot.slot_id == slot_id {
                         if let Some(plugin) = slot.plugin.as_mut() {
@@ -1365,20 +1284,10 @@ fn audio_loop(
                     continue;
                 }
             }
-            // Editor target: the voice instance, or the master
-            // fluxer-live copy (priority order).
+            // Editor target: the voice instance, or the single
+            // master instance.
             let editor_slot: Option<&mut ChainSlot> = if is_master_slot {
-                let chain_index = MASTER_DEST_PRIORITY.iter().find_map(|dest| {
-                    master_chains.iter().position(|(candidate, live)| {
-                        candidate == dest && live.iter().any(|slot| slot.slot_id == slot_id)
-                    })
-                });
-                chain_index.and_then(|index| {
-                    master_chains[index]
-                        .1
-                        .iter_mut()
-                        .find(|slot| slot.slot_id == slot_id)
-                })
+                master_chain.iter_mut().find(|slot| slot.slot_id == slot_id)
             } else {
                 chain.iter_mut().find(|slot| slot.slot_id == slot_id)
             };
@@ -1414,15 +1323,10 @@ fn audio_loop(
                             }
                             if preload_rx.is_none() {
                                 editor_load_attempts.insert(signature);
-                                // Master slots load one instance per
-                                // destination copy; voice loads one.
+                                // Master and voice slots each load
+                                // exactly one instance.
                                 let entries: Vec<(String, config::SlotConfig)> = if is_master_slot {
-                                    graph::DESTINATIONS
-                                        .iter()
-                                        .map(|dest| {
-                                            (preload_key(Some(dest), &slot_id), slot_config.clone())
-                                        })
-                                        .collect()
+                                    vec![(preload_key(true, &slot_id), slot_config)]
                                 } else {
                                     vec![(slot_id.clone(), slot_config)]
                                 };
@@ -1776,81 +1680,67 @@ fn audio_loop(
         };
 
         // Canonical output form (share audio exempt):
-        //   track Out -> MasterIN -> MASTER (mute/fader ->
-        //   inserts A-E) -> Master OUT.
-        // Master OUT feeds BOTH voice outputs at once: Fluxer
-        // Voice (mono) + Live (stereo) separate tracks and
-        // Discord voice (the same Voice+Live signal), and the
-        // mic-test return / master meter are that same signal.
-        // No direct bypass: only MasterIN-routed tracks enter,
-        // and the Voice/Live choice is mixer routing, never
-        // source-kind hardcode.
-        let master_dest = |graph_out: &graph::GraphOutput, id: &str| {
-            graph_out
-                .master_destinations
-                .get(id)
-                .cloned()
-                .unwrap_or_else(|| vec![0.0; BLOCK_FRAMES * 2])
-        };
-        let mut voice_post = master_dest(&graph_out, "fluxer-voice");
-        let mut live_post = master_dest(&graph_out, "fluxer-live");
-        live_delay.process(&mut live_post);
-        // Separate Voice + Live tracks (fixed ON): each subset
-        // passes the master stage (own insert instance set, same
-        // settings), so stateful master plug-ins stay coherent.
-        // Editor tweaks land on the Live copy first; replicate
-        // them to Voice / Monitor copies before any subset runs.
-        sync_master_param_edits(&mut master_chains);
-        apply_master_stage(&mut master_chains, "fluxer-voice", &mut voice_post, &config, activity.meters_visible, &events);
-        apply_master_stage(&mut master_chains, "fluxer-live", &mut live_post, &config, activity.meters_visible, &events);
-        // PTT behind the master: gate both subsets together so
-        // Fluxer Voice+Live, Discord, mic-test return and the
-        // master meter all carry the gated Master OUT while a
-        // send is live. Mic test alone stays audible (checking
-        // without holding PTT); monitor cue / direct share are
-        // separate paths and are not gated here.
+        //   track Out -> MasterIN -> ONE MASTER (mute/fader ->
+        //   inserts A-E, one instance per slot) -> Master OUT
+        //   -> split to Voice / Mix / Monitor.
+        // Out·Voice and Out·Live are changeable routing labels
+        // into that one master, never source-kind hardcode and
+        // no longer separate processing partitions. The Live
+        // component is latency-delayed before the union so it
+        // aligns with the voice chain; the union is processed
+        // exactly once, then split: Voice = mono fold of Master
+        // OUT, Mix/Live = stereo Master OUT, Discord = Master
+        // OUT, mic-test return / master meter = Master OUT, and
+        // Monitor = pre-PTT Master OUT split plus cue-exclusive
+        // Out·Monitor audio (never transmitted, never doubled).
+        let mut live_component = graph_out.master_live.clone();
+        live_delay.process(&mut live_component);
+        let mut master_out = graph_out.master_voice.clone();
+        for (dst, src) in master_out.iter_mut().zip(live_component.iter()) {
+            *dst = dsp::sanitize(*dst + *src);
+        }
+        apply_master_stage(&mut master_chain, &mut master_out, &config, activity.meters_visible, &events);
+        clamp_output(&mut master_out);
+        // Pre-PTT Monitor split of the processed master.
+        let monitor_split = master_out.clone();
+        // PTT behind the master: gate Master OUT once so Fluxer
+        // Voice, Mix/Live, Discord, mic-test return and the
+        // master meter all carry the gated signal while a send
+        // is live. Mic test alone stays audible (checking
+        // without holding PTT); the Monitor split/cue and direct
+        // share are separate paths and are not gated here.
         let send_live =
             activity.in_call || activity.live_sharing || activity.discord_sending;
         apply_push_to_talk_gate_for_send(
-            &mut voice_post,
-            &mut live_post,
+            &mut master_out,
             activity.push_to_talk_gated,
             send_live,
             &mut push_to_talk_send_live,
             &mut push_to_talk_ramp_step,
         );
-        clamp_output(&mut voice_post);
-        clamp_output(&mut live_post);
-
-        // Master OUT = post-master Voice+Live. Discord (bus
-        // 253), mic-test return (bus 255) and the master meter
-        // are exactly this signal.
-        let mut master_tap = live_post.clone();
-        for (dst, src) in master_tap.iter_mut().zip(voice_post.iter()) {
-            *dst = dsp::sanitize(*dst + *src);
-        }
-        clamp_output(&mut master_tap);
+        clamp_output(&mut master_out);
+        let master_tap = master_out;
         if activity.meters_visible {
-            let mono_peak = voice_post
+            let mono_peak = master_tap
                 .chunks_exact(2)
                 .map(|frame| ((frame[0] + frame[1]) * 0.5).abs())
                 .fold(0.0f32, f32::max);
             voice_clip = mono_peak >= 1.0;
             voice_level_db = if mono_peak > 0.0 { 20.0 * mono_peak.log10() } else { -120.0 };
-            live_clip = clipped(&live_post);
-            live_left_db = peak_db_channel(&live_post, 0);
-            live_right_db = peak_db_channel(&live_post, 1);
-            master_left_db = peak_db_channel(&master_tap, 0);
-            master_right_db = peak_db_channel(&master_tap, 1);
+            live_clip = clipped(&master_tap);
+            live_left_db = peak_db_channel(&master_tap, 0);
+            live_right_db = peak_db_channel(&master_tap, 1);
+            master_left_db = live_left_db;
+            master_right_db = live_right_db;
         }
 
         if activity.in_call || activity.live_sharing {
-            let mono: Vec<f32> = voice_post
+            let mono: Vec<f32> = master_tap
                 .chunks_exact(2)
                 .map(|frame| (frame[0] + frame[1]) * 0.5)
                 .collect();
             encode_pcm_frame(0, 1, voice_seq.fetch_add(1, Ordering::SeqCst) as u32, &mono, &mut frame_bytes);
-            encode_pcm_frame(1, 2, live_seq.fetch_add(1, Ordering::SeqCst) as u32, &live_post, &mut frame_bytes);
+            encode_pcm_frame(1, 2, live_seq.fetch_add(1, Ordering::SeqCst) as u32, &master_tap, &mut frame_bytes);
             if share_direct_live {
                 encode_pcm_frame(2, 2, share_direct_seq.fetch_add(1, Ordering::SeqCst) as u32, &share_direct_block, &mut frame_bytes);
             }
@@ -1873,16 +1763,19 @@ fn audio_loop(
                 encode_pcm_frame(253, 2, discord_seq.fetch_add(1, Ordering::SeqCst) as u32, &master_tap, &mut frame_bytes);
             }
         }
-        // Local monitor cue (bus 254): the Monitor subset
-        // through the master; emitted only while routed and
-        // audio activity is live. It reaches neither voice
-        // output.
+        // Local Monitor (bus 254): pre-PTT processed-master split
+        // plus cue-exclusive Out·Monitor audio; emitted only
+        // while routed and audio activity is live. Cue audio
+        // reaches neither voice output, and a transmitted source
+        // is heard here exactly once via the split.
         let has_monitor_route = config.routes.iter().any(|r| {
             r.enabled && !r.muted && r.destination() == "local-monitor"
         });
         if has_monitor_route && activity.any_audio() {
-            let mut monitor_mix = master_dest(&graph_out, "local-monitor");
-            apply_master_stage(&mut master_chains, "local-monitor", &mut monitor_mix, &config, activity.meters_visible, &events);
+            let mut monitor_mix = monitor_split;
+            for (dst, src) in monitor_mix.iter_mut().zip(graph_out.monitor_cue.iter()) {
+                *dst = dsp::sanitize(*dst + *src);
+            }
             clamp_output(&mut monitor_mix);
             encode_pcm_frame(254, 2, local_monitor_seq.fetch_add(1, Ordering::SeqCst) as u32, &monitor_mix, &mut frame_bytes);
         }
@@ -2013,14 +1906,7 @@ fn audio_loop(
             // Built-in GR is dynamic UI: every levels report.
             let builtin_gr: Vec<serde_json::Value> = chain
                 .iter_mut()
-                .chain(
-                    master_chains
-                        .iter_mut()
-                        .find(|(dest, _)| *dest == "fluxer-live")
-                        .map(|(_, live)| live.iter_mut())
-                        .into_iter()
-                        .flatten(),
-                )
+                .chain(master_chain.iter_mut())
                 .filter(|slot| slot.builtin.is_some())
                 .map(|slot| {
                     let report = serde_json::json!({
@@ -2044,7 +1930,7 @@ fn audio_loop(
             let chain_state_changed = {
                 let current = chain
                     .iter()
-                    .chain(master_report_chain(&master_chains).iter())
+                    .chain(master_chain.iter())
                     .filter(|slot| slot.builtin.is_none());
                 current.clone().count() != reported_chain_state.len()
                     || current.zip(reported_chain_state.iter()).any(
@@ -2073,7 +1959,7 @@ fn audio_loop(
             if diagnostics_due || chain_state_changed {
                 let chain_slots: Vec<serde_json::Value> = chain
                     .iter()
-                    .chain(master_report_chain(&master_chains).iter())
+                    .chain(master_chain.iter())
                     .filter(|slot| slot.builtin.is_none())
                     .map(|slot| {
                         serde_json::json!({
@@ -2089,7 +1975,7 @@ fn audio_loop(
                     .collect();
                 reported_chain_state = chain
                     .iter()
-                    .chain(master_report_chain(&master_chains).iter())
+                    .chain(master_chain.iter())
                     .filter(|slot| slot.builtin.is_none())
                     .map(|slot| {
                         (
@@ -2141,7 +2027,7 @@ fn audio_loop(
     captures.stop_all();
     // Dropping chain unloads plugins before exit.
     drop(chain);
-    drop(master_chains);
+    drop(master_chain);
 }
 
 /// Live process table, fetched once per capture rebuild and
@@ -2282,7 +2168,7 @@ fn rebuild_chain(
     config: &EngineConfig,
     slots: &[config::SlotConfig],
     capacity: usize,
-    key_dest: Option<&str>,
+    key_master: bool,
     active: bool,
     // When voice capture is not needed but an editor is pending,
     // only the editor slot may load; every other slot unloads
@@ -2399,7 +2285,7 @@ fn rebuild_chain(
                         && candidate.plugin.is_some()
                 })
                 .and_then(|index| old.swap_remove(index).plugin)
-                .or_else(|| match preloaded.remove(&preload_key(key_dest, &slot.id)) {
+                .or_else(|| match preloaded.remove(&preload_key(key_master, &slot.id)) {
                     // Signature must match the slot's current
                     // path|classId; a stale preload for a re-pointed
                     // slot is dropped, never attached.
@@ -2424,7 +2310,7 @@ fn rebuild_chain(
 /// in place, state preserved) and bypass flags (per-slot and
 /// whole-chain, already folded into SlotConfig::bypassed). This is
 /// what lets chain_key exclude those fields: a knob tick or bypass
-/// toggle no longer rebuilds all five chains, and it applies even
+/// toggle no longer rebuilds either chain, and it applies even
 /// while an unrelated preload is still running.
 ///
 /// A slot with no live processor/instance (idle-unloaded, editor
@@ -2453,20 +2339,21 @@ fn sync_chain_live(chain: &mut [ChainSlot], slots: &[config::SlotConfig], capaci
     }
 }
 
-/// VST3 slots that need a (re)load across the voice chain and every
-/// master destination chain. Reusable live instances and built-ins
-/// rebuild instantly and are excluded.
+/// VST3 slots that need a (re)load across the voice chain and
+/// the single master chain. Reusable live instances and
+/// built-ins rebuild instantly and are excluded. One external
+/// master slot needs exactly one preload instance.
 fn needed_preload(
     config: &EngineConfig,
     voice_needed: bool,
     master_needed: bool,
     chain: &[ChainSlot],
-    master_chains: &MasterChains,
+    master_chain: &[ChainSlot],
 ) -> Vec<(String, config::SlotConfig)> {
     let mut needed = Vec::new();
     let mut collect = |slots: &[config::SlotConfig],
                        capacity: usize,
-                       dest: Option<&str>,
+                       master: bool,
                        live: &[ChainSlot]| {
         for slot in slots.iter().take(capacity) {
             // Bypassed slots stay loaded (only inactive slots
@@ -2480,22 +2367,25 @@ fn needed_preload(
                         && candidate.plugin.is_some()
                 })
             {
-                needed.push((preload_key(dest, &slot.id), slot.clone()));
+                needed.push((preload_key(master, &slot.id), slot.clone()));
             }
         }
     };
     if voice_needed {
-        collect(&config.slots, 16, None, chain);
+        collect(&config.slots, 16, false, chain);
     }
     if master_needed {
-        for (dest, live) in master_chains {
-            collect(&config.master_slots, config::MASTER_INSERT_CAPACITY, Some(dest), live);
-        }
+        collect(
+            &config.master_slots,
+            config::MASTER_INSERT_CAPACITY,
+            true,
+            master_chain,
+        );
     }
     needed
 }
 
-/// Rebuild the voice chain and all master destination chains.
+/// Rebuild the voice chain and the single master chain.
 #[allow(clippy::too_many_arguments)]
 fn rebuild_all_chains(
     config: &EngineConfig,
@@ -2504,58 +2394,37 @@ fn rebuild_all_chains(
     editor_keep: &[String],
     events: &EventSink,
     chain: Vec<ChainSlot>,
-    master_chains: MasterChains,
+    master_chain: Vec<ChainSlot>,
     preloaded: &mut PreloadResult,
-) -> (Vec<ChainSlot>, MasterChains) {
+) -> (Vec<ChainSlot>, Vec<ChainSlot>) {
     let chain = rebuild_chain(
         config,
         &config.slots,
         16,
-        None,
+        false,
         voice_needed,
         if voice_needed { None } else { Some(editor_keep) },
         events,
         chain,
         preloaded,
     );
-    let master_chains = master_chains
-        .into_iter()
-        .map(|(dest, live)| {
-            (
-                dest,
-                rebuild_chain(
-                    config,
-                    &config.master_slots,
-                    config::MASTER_INSERT_CAPACITY,
-                    Some(dest),
-                    master_needed,
-                    if master_needed { None } else { Some(editor_keep) },
-                    events,
-                    live,
-                    preloaded,
-                ),
-            )
-        })
-        .collect();
-    (chain, master_chains)
-}
-
-/// The master chain whose instance the editor / latency / levels
-/// report: fluxer-live first (the Live subset), then voice.
-fn master_report_chain(master_chains: &MasterChains) -> &[ChainSlot] {
-    for dest in MASTER_DEST_PRIORITY {
-        if let Some((_, live)) = master_chains.iter().find(|(candidate, _)| *candidate == dest) {
-            if !live.is_empty() {
-                return live;
-            }
-        }
-    }
-    &[]
+    let master_chain = rebuild_chain(
+        config,
+        &config.master_slots,
+        config::MASTER_INSERT_CAPACITY,
+        true,
+        master_needed,
+        if master_needed { None } else { Some(editor_keep) },
+        events,
+        master_chain,
+        preloaded,
+    );
+    (chain, master_chain)
 }
 
 /// Run one block through an insert chain (built-in DSP nodes and
 /// VST3 instances mixed, bypass/inactive/failed slots pass dry).
-/// Shared by the voice chain and every master destination chain.
+/// Shared by the voice chain and the single master chain.
 fn process_chain(chain: &mut [ChainSlot], block: &mut [f32], meters_visible: bool, events: &EventSink) {
     for slot in chain.iter_mut() {
         slot.diag_processed = false;
@@ -2681,13 +2550,13 @@ mod editor_slot_tests {
     }
 
     #[test]
-    fn master_inserts_a_to_e_process_every_destination() {
-        // Regression: master inserts (built-in + external, empty
-        // wells keeping positions) must audibly process Voice,
-        // Live and Monitor subsets alike. A closed gate at B
-        // (threshold 0 dB, range -60) silences a -6 dB block; the
-        // external slot at C must attach from preload per
-        // destination, unbypassed.
+    fn master_inserts_a_to_e_single_instance_processes_union_once() {
+        // Internal unification metrics: one external master slot
+        // preloads exactly 1 instance (was 3 destination copies),
+        // the rebuilt master chain holds each slot once, and one
+        // apply_master_stage call processes the union that then
+        // splits to Voice/Mix/Monitor. A closed gate at B
+        // (threshold 0 dB, range -60) silences a -6 dB block.
         let profile = serde_json::json!({
             "settings": {"masterGainDb": 0, "masterMuted": false},
             "masterInserts": [
@@ -2709,60 +2578,52 @@ mod editor_slot_tests {
         // external attach path is covered by needed_preload keys
         // below instead of a preloaded instance.
         #[cfg(not(windows))]
-        let mut preloaded: PreloadResult = graph::DESTINATIONS
-            .iter()
-            .map(|dest| {
-                (
-                    preload_key(Some(dest), "m-ext"),
-                    (
-                        slot_signature(&config.master_slots[1]),
-                        LoadedPlugin {
-                            latency_samples: 0,
-                            param_edits: Vec::new(),
-                        },
-                    ),
-                )
-            })
-            .collect();
+        let mut preloaded: PreloadResult = [(
+            preload_key(true, "m-ext"),
+            (
+                slot_signature(&config.master_slots[1]),
+                LoadedPlugin { latency_samples: 0 },
+            ),
+        )]
+        .into_iter()
+        .collect();
         #[cfg(windows)]
         let mut preloaded: PreloadResult = PreloadResult::new();
-        let needed = needed_preload(&config, true, true, &[], &empty_master_chains());
-        assert_eq!(needed.len(), 3, "one external instance per destination");
-        assert!(needed.iter().all(|(key, _)| key.starts_with("master:")));
-        let (_chain, mut master_chains) = rebuild_all_chains(
+        let needed = needed_preload(&config, true, true, &[], &[]);
+        assert_eq!(needed.len(), 1, "instance count 1 per external master slot");
+        assert_eq!(needed[0].0, "master:m-ext");
+        let (_chain, mut master_chain) = rebuild_all_chains(
             &config,
             true,
             true,
             &[],
             &events,
             Vec::new(),
-            empty_master_chains(),
+            Vec::new(),
             &mut preloaded,
         );
-        for dest in graph::DESTINATIONS {
-            let live = &master_chains.iter().find(|(candidate, _)| *candidate == dest).unwrap().1;
-            assert_eq!(live.len(), 2, "{dest}");
-            assert!(live[0].builtin_processor.is_some() && !live[0].bypassed, "{dest} gate");
-            #[cfg(not(windows))]
-            assert!(live[1].plugin.is_some() && !live[1].bypassed, "{dest} external");
-            let mut buffer = vec![0.5f32; BLOCK_FRAMES * 2];
-            apply_master_stage(&mut master_chains, dest, &mut buffer, &config, true, &events);
-            assert!(
-                buffer.iter().all(|sample| sample.abs() < 0.001),
-                "{dest} master gate must silence the block, got {}",
-                buffer[0]
-            );
-        }
+        assert_eq!(master_chain.len(), 2, "each master slot exists once");
+        assert!(master_chain[0].builtin_processor.is_some() && !master_chain[0].bypassed);
+        #[cfg(not(windows))]
+        assert!(master_chain[1].plugin.is_some() && !master_chain[1].bypassed);
+        let mut buffer = vec![0.5f32; BLOCK_FRAMES * 2];
+        apply_master_stage(&mut master_chain, &mut buffer, &config, true, &events);
+        assert!(
+            buffer.iter().all(|sample| sample.abs() < 0.001),
+            "single master gate must silence the union, got {}",
+            buffer[0]
+        );
     }
 
     #[cfg(not(windows))]
-    fn fabricated_master_chains() -> (EngineConfig, MasterChains) {
+    #[test]
+    fn master_editor_drives_the_only_instance_no_sync() {
+        // No destination copies exist, so editor parameter edits
+        // need no replication/sync step: they queue on the sole
+        // master instance that processes every split.
         let profile = serde_json::json!({
             "settings": {"masterGainDb": 0, "masterMuted": false},
             "masterInserts": [
-                {"id": "m-gate", "name": "Gate", "path": "", "classId": null,
-                 "enabled": true, "bypassed": false, "builtinKind": "gate",
-                 "builtinParams": {"thresholdDb": 0, "rangeDb": -90}},
                 {"id": "m-ext", "name": "Ext", "path": "C:/VST3/Ext.vst3",
                  "classId": "0123456789ABCDEF0123456789ABCDEF",
                  "enabled": true, "bypassed": false}
@@ -2770,74 +2631,31 @@ mod editor_slot_tests {
         });
         let config = EngineConfig::from_profile(&profile);
         let events: EventSink = Arc::new(|_| {});
-        let mut preloaded: PreloadResult = graph::DESTINATIONS
-            .iter()
-            .map(|dest| {
-                (
-                    preload_key(Some(dest), "m-ext"),
-                    (
-                        slot_signature(&config.master_slots[1]),
-                        LoadedPlugin {
-                            latency_samples: 0,
-                            param_edits: Vec::new(),
-                        },
-                    ),
-                )
-            })
-            .collect();
-        let (_chain, master_chains) = rebuild_all_chains(
+        let mut preloaded: PreloadResult = [(
+            preload_key(true, "m-ext"),
+            (
+                slot_signature(&config.master_slots[0]),
+                LoadedPlugin { latency_samples: 0 },
+            ),
+        )]
+        .into_iter()
+        .collect();
+        let (_chain, master_chain) = rebuild_all_chains(
             &config, true, true, &[], &events,
-            Vec::new(), empty_master_chains(), &mut preloaded,
+            Vec::new(), Vec::new(), &mut preloaded,
         );
-        (config, master_chains)
-    }
-
-    #[cfg(not(windows))]
-    #[test]
-    fn master_editor_param_edits_replicate_to_every_destination() {
-        // The editor drives the fluxer-live copy; a tweak must
-        // reach the Voice and Monitor copies on the same block,
-        // or the master insert sounds ineffective everywhere
-        // except the Live subset.
-        let (_config, mut master_chains) = fabricated_master_chains();
-        let edits = vec![(7u32, 0.25f64), (9u32, 0.75f64)];
-        for (dest, live) in master_chains.iter_mut() {
-            if *dest == "fluxer-live" {
-                live[1].plugin.as_mut().unwrap().queue_param_edits(&edits);
-            }
-        }
-        sync_master_param_edits(&mut master_chains);
-        for (dest, live) in master_chains.iter_mut() {
-            assert_eq!(
-                live[1].plugin.as_mut().unwrap().take_param_edits(),
-                edits,
-                "{dest} copy must receive the editor edits"
-            );
-        }
-        // Bypassed editor copy: edits stay queued (not replicated
-        // repeatedly) until the slot is unbypassed.
-        for (dest, live) in master_chains.iter_mut() {
-            if *dest == "fluxer-live" {
-                live[1].bypassed = true;
-                live[1].plugin.as_mut().unwrap().queue_param_edits(&edits);
-            }
-        }
-        sync_master_param_edits(&mut master_chains);
-        for (dest, live) in master_chains.iter_mut() {
-            let queued = live[1].plugin.as_mut().unwrap().take_param_edits();
-            if *dest == "fluxer-live" {
-                assert_eq!(queued, edits, "bypassed editor copy keeps its edits");
-            } else {
-                assert!(queued.is_empty(), "{dest} must not re-receive edits while bypassed");
-            }
-        }
+        assert_eq!(master_chain.len(), 1, "instance count 1");
+        assert!(master_chain[0].plugin.is_some(), "the only instance is loaded");
+        // Editor edits queue inside that instance (performEdit ->
+        // its own process()); there is no take/queue sync API and
+        // no second instance to copy them to.
     }
 
     #[test]
     fn master_builtin_effective_while_external_still_loading() {
         // Immediate rebuild: with the external master slot not
         // yet loaded (empty preload map), the built-in gate at
-        // range -inf already silences every destination, and the
+        // range -inf already silences the union, and the single
         // external placeholder is loading, not failed, once
         // marked. Deferring the rebuild behind the preload made
         // the built-in ineffective until the load finished.
@@ -2854,26 +2672,22 @@ mod editor_slot_tests {
         });
         let config = EngineConfig::from_profile(&profile);
         let events: EventSink = Arc::new(|_| {});
-        let needed = needed_preload(&config, true, true, &[], &empty_master_chains());
-        assert_eq!(needed.len(), 3);
+        let needed = needed_preload(&config, true, true, &[], &[]);
+        assert_eq!(needed.len(), 1, "one preload for the one instance");
         let mut preloaded: PreloadResult = HashMap::new();
-        let (_chain, mut master_chains) = rebuild_all_chains(
+        let (_chain, mut master_chain) = rebuild_all_chains(
             &config, true, true, &[], &events,
-            Vec::new(), empty_master_chains(), &mut preloaded,
+            Vec::new(), Vec::new(), &mut preloaded,
         );
-        for (dest, live) in master_chains.iter_mut() {
-            mark_preload_loading(live, Some(dest), &needed);
-            assert!(live[0].builtin_processor.is_some() && !live[0].bypassed, "{dest}");
-            assert!(live[1].plugin.is_none() && !live[1].failed, "{dest} loading, not failed");
-        }
-        for dest in graph::DESTINATIONS {
-            let mut buffer = vec![0.5f32; BLOCK_FRAMES * 2];
-            apply_master_stage(&mut master_chains, dest, &mut buffer, &config, true, &events);
-            assert!(
-                buffer.iter().all(|sample| *sample == 0.0),
-                "{dest} gate at range -inf must silence exactly"
-            );
-        }
+        mark_preload_loading(&mut master_chain, true, &needed);
+        assert!(master_chain[0].builtin_processor.is_some() && !master_chain[0].bypassed);
+        assert!(master_chain[1].plugin.is_none() && !master_chain[1].failed, "loading, not failed");
+        let mut buffer = vec![0.5f32; BLOCK_FRAMES * 2];
+        apply_master_stage(&mut master_chain, &mut buffer, &config, true, &events);
+        assert!(
+            buffer.iter().all(|sample| *sample == 0.0),
+            "gate at range -inf must silence the union exactly"
+        );
     }
 
     #[test]
@@ -3056,47 +2870,40 @@ mod editor_slot_tests {
     }
 
     #[test]
-    fn push_to_talk_gate_is_post_master_for_voice_and_live() {
-        // Gated start snaps shut: no leak in either subset.
-        let mut voice = vec![0.5; 480];
-        let mut live = vec![0.25; 480];
+    fn push_to_talk_gate_is_post_master_single_buffer() {
+        // One Master OUT buffer is gated once, then split.
+        // Gated start snaps shut: no leak.
+        let mut master_out = vec![0.5; 480];
         let mut gain = None;
-        apply_push_to_talk_gate(&mut voice, &mut live, true, &mut gain);
-        assert!(voice.iter().all(|sample| *sample == 0.0));
-        assert!(live.iter().all(|sample| *sample == 0.0));
-        // Opening ramps over 5 ms (240 frames) in both subsets.
-        let mut voice = vec![0.5; 480];
-        let mut live = vec![0.25; 480];
-        apply_push_to_talk_gate(&mut voice, &mut live, false, &mut gain);
-        assert!(voice[0] > 0.0 && voice[0] < 0.5);
-        assert!(voice
+        apply_push_to_talk_gate(&mut master_out, true, &mut gain);
+        assert!(master_out.iter().all(|sample| *sample == 0.0));
+        // Opening ramps over 5 ms (240 frames).
+        let mut master_out = vec![0.5; 480];
+        apply_push_to_talk_gate(&mut master_out, false, &mut gain);
+        assert!(master_out[0] > 0.0 && master_out[0] < 0.5);
+        assert!(master_out
             .chunks_exact(2)
             .map(|frame| frame[0])
             .collect::<Vec<_>>()
             .windows(2)
             .all(|w| w[1] >= w[0]));
         // The ramp reaches exact unity, with no float residual.
-        assert_eq!(voice[478], 0.5);
-        assert_eq!(live[478], 0.25);
+        assert_eq!(master_out[478], 0.5);
         // Closing ramps back to exact silence by the end of the block.
-        let mut voice = vec![0.5; 480];
-        let mut live = vec![0.25; 480];
-        apply_push_to_talk_gate(&mut voice, &mut live, true, &mut gain);
-        assert!(voice[0] < 0.5);
-        assert!(voice
+        let mut master_out = vec![0.5; 480];
+        apply_push_to_talk_gate(&mut master_out, true, &mut gain);
+        assert!(master_out[0] < 0.5);
+        assert!(master_out
             .chunks_exact(2)
             .map(|frame| frame[0])
             .collect::<Vec<_>>()
             .windows(2)
             .all(|w| w[1] <= w[0]));
-        assert_eq!(voice[478], 0.0);
-        assert_eq!(live[478], 0.0);
+        assert_eq!(master_out[478], 0.0);
         // A following gated block is exact silence throughout.
-        let mut voice = vec![-0.5; 480];
-        let mut live = vec![-0.25; 480];
-        apply_push_to_talk_gate(&mut voice, &mut live, true, &mut gain);
-        assert!(voice.iter().all(|sample| *sample == 0.0));
-        assert!(live.iter().all(|sample| *sample == 0.0));
+        let mut master_out = vec![-0.5; 480];
+        apply_push_to_talk_gate(&mut master_out, true, &mut gain);
+        assert!(master_out.iter().all(|sample| *sample == 0.0));
     }
 
     #[test]
@@ -3104,29 +2911,25 @@ mod editor_slot_tests {
         // Idle / mic-test alone: gate held open at unity.
         let mut ramp = None;
         let mut previous_send_live = false;
-        let mut voice = vec![0.5; 480];
-        let mut live = vec![0.25; 480];
+        let mut master_out = vec![0.5; 480];
         apply_push_to_talk_gate_for_send(
-            &mut voice, &mut live, true, false, &mut previous_send_live, &mut ramp,
+            &mut master_out, true, false, &mut previous_send_live, &mut ramp,
         );
-        assert_eq!(voice[478], 0.5);
+        assert_eq!(master_out[478], 0.5);
         // Send starts with PTT closed: first block is exact
         // silence, no 5 ms ramp-down leak.
-        let mut voice = vec![0.5; 480];
-        let mut live = vec![0.25; 480];
+        let mut master_out = vec![0.5; 480];
         apply_push_to_talk_gate_for_send(
-            &mut voice, &mut live, true, true, &mut previous_send_live, &mut ramp,
+            &mut master_out, true, true, &mut previous_send_live, &mut ramp,
         );
-        assert!(voice.iter().all(|sample| *sample == 0.0));
-        assert!(live.iter().all(|sample| *sample == 0.0));
+        assert!(master_out.iter().all(|sample| *sample == 0.0));
         // Key press during the live send still ramps open.
-        let mut voice = vec![0.5; 480];
-        let mut live = vec![0.25; 480];
+        let mut master_out = vec![0.5; 480];
         apply_push_to_talk_gate_for_send(
-            &mut voice, &mut live, false, true, &mut previous_send_live, &mut ramp,
+            &mut master_out, false, true, &mut previous_send_live, &mut ramp,
         );
-        assert!(voice[0] > 0.0 && voice[0] < 0.5);
-        assert_eq!(voice[478], 0.5);
+        assert!(master_out[0] > 0.0 && master_out[0] < 0.5);
+        assert_eq!(master_out[478], 0.5);
     }
 
     #[test]
