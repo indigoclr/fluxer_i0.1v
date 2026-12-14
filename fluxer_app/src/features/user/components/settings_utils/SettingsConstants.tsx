@@ -52,7 +52,6 @@ import {
 	type Icon,
 	type IconWeight,
 	KeyboardIcon,
-	MicrophoneIcon,
 	PaintBrushIcon,
 	PaletteIcon,
 	PersonSimpleCircleIcon,
@@ -95,10 +94,6 @@ const CONNECTIONS_DESCRIPTOR = msg({
 const STUDIO_DESCRIPTOR = msg({
 	message: 'スタジオ',
 	comment: 'User settings tab hosting standard audio/video settings plus studio audio, mixer, plugins and scenes.',
-});
-const AUDIO_AND_VIDEO_DESCRIPTOR = msg({
-	message: 'Voice & video',
-	comment: 'User settings tab for microphone, speaker, camera, and call stats.',
 });
 const NOTIFICATIONS_DESCRIPTOR = msg({
 	message: 'Notifications',
@@ -229,19 +224,10 @@ const ALL_TABS_DESCRIPTORS: Array<SettingsTabDescriptor> = [
 		isVisible: () => FavoritesRollout.enabled,
 	},
 	{
-		type: 'voice_video',
-		category: 'app_settings',
-		label: AUDIO_AND_VIDEO_DESCRIPTOR,
-		icon: MicrophoneIcon,
-		// Desktop: standard audio/video lives inside the studio tab.
-		isVisible: () => !isDesktop(),
-	},
-	{
 		type: 'studio',
 		category: 'app_settings',
 		label: STUDIO_DESCRIPTOR,
 		icon: SlidersHorizontalIcon,
-		isVisible: isDesktop,
 	},
 	{
 		type: 'accessibility',
@@ -350,9 +336,7 @@ export function formatUserSettingsPath(
 	tabType: UserSettingsTabType,
 	sectionId?: UserSettingsSubtabType,
 ): string {
-	// Desktop: standard audio/video lives in the studio tab, so paths
-	// naming the old tab resolve to the tab the user actually sees.
-	const resolvedTabType = tabType === 'voice_video' && isDesktop() ? 'studio' : tabType;
+	const resolvedTabType = tabType;
 	const parts = [i18n._(USER_SETTINGS_LABEL_DESCRIPTOR), getUserSettingsTabLabel(i18n, resolvedTabType)];
 	if (sectionId) {
 		const sectionLabel = getUserSettingsSectionLabel(i18n, sectionId, resolvedTabType);
