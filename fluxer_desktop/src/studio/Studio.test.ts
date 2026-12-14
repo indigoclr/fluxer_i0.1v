@@ -1104,6 +1104,19 @@ describe('activity ownership (bug hunt 2026-12-14)', () => {
 		agg.update({source: 'test', liveSharing: false});
 		expect(agg.state.liveSharing).toBe(false);
 	});
+
+	it('real screen share owns liveSharing independently', async () => {
+		const {ActivityAggregator} = await import('@electron/studio/Activity');
+		const agg = new ActivityAggregator();
+		agg.update({source: 'screen', liveSharing: true});
+		expect(agg.state.liveSharing).toBe(true);
+		expect(agg.activeSources()).toContain('screen-share');
+		agg.update({source: 'share', liveSharing: false});
+		agg.update({source: 'test', liveSharing: false});
+		expect(agg.state.liveSharing).toBe(true);
+		agg.update({source: 'screen', liveSharing: false});
+		expect(agg.state.liveSharing).toBe(false);
+	});
 });
 
 describe('bug hunt regressions 2026-12-14 (desktop core)', () => {
