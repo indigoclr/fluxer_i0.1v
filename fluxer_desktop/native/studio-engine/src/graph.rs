@@ -17,7 +17,7 @@
 //! delay instead of an algebraic same-block feedback equation.
 
 use crate::config::{EngineConfig, RouteConfig};
-use crate::dsp::{apply_preamp, db_to_gain, mix_strip, pan_gains, sanitize, Strip, BLOCK_FRAMES};
+use crate::dsp::{apply_preamp, db_to_gain, mix_strip, pan_gains_depth, sanitize, Strip, BLOCK_FRAMES};
 use std::collections::HashMap;
 
 pub const DESTINATIONS: [&str; 4] =
@@ -27,8 +27,8 @@ fn blank() -> Vec<f32> {
     vec![0.0; BLOCK_FRAMES * 2]
 }
 
-fn add_scaled(dst: &mut [f32], src: &[f32], gain: f32, pan: f32) {
-    let (pl, pr) = pan_gains(pan);
+fn add_scaled(dst: &mut [f32], src: &[f32], gain: f32, pan: f32, pan_depth_db: f32) {
+    let (pl, pr) = pan_gains_depth(pan, pan_depth_db);
     for (index, frame) in src.chunks_exact(2).enumerate() {
         if index * 2 + 1 >= dst.len() {
             break;
@@ -127,7 +127,12 @@ impl MixerGraph {
             push_node(&route.to_id, &mut nodes);
         }
         let gains: Vec<Option<f32>> = if config.routes.is_empty() {
-            vec![Some(0.0); routes.len()]
+            // Legacy canonical routes go through the same effective
+            // gain calculation, so the render-loopback self-capture
+            // cap cannot be bypassed by an empty route table.
+            let mut legacy_config = config.clone();
+            legacy_config.routes = routes.to_vec();
+            legacy_config.effective_route_gains()
         } else {
             let effective = config.effective_route_gains();
             routes
@@ -148,16 +153,22 @@ impl MixerGraph {
         };
 
         let strip_of = |id: &str| -> Strip {
-            if let Some(strip) = config.node_strip(id) {
+            if let Some(mut strip) = config.node_strip(id) {
+                strip.pan_depth_db = config.settings.pan_depth_db;
                 return strip;
             }
             // Extra DAW inputs share the daw-share strip settings.
             if id.starts_with("daw-share") {
-                return config.live_strip;
+                let mut strip = config.live_strip;
+                strip.pan_depth_db = config.settings.pan_depth_db;
+                return strip;
             }
             Strip::default()
         };
-        let any_solo = nodes.iter().any(|id| strip_of(id).solo);
+        // Solo-in-place is per destination/bus, not global: soloing
+        // a DAW strip must not mute voice into fluxer-voice. The
+        // gate is applied per post-fader route below; pre-fader
+        // (monitor cue) sends are exempt, as in Pro Tools.
 
         // A route leg is a cycle leg when its target can reach its
         // source again; those read the previous block's tap.
@@ -240,6 +251,28 @@ impl MixerGraph {
             if gain_db <= -60.0 {
                 return None;
             }
+            if !route.pre_fader {
+                let source = strip_of(&route.from_id);
+                if !source.solo && !source.solo_safe {
+                    let solo_elsewhere = routes.iter().enumerate().any(|(other_index, other)| {
+                        other_index != index
+                            && other.to_id == route.to_id
+                            && other.from_id != route.from_id
+                            && gains
+                                .get(other_index)
+                                .copied()
+                                .flatten()
+                                .is_some_and(|gain| gain > -60.0)
+                            && {
+                                let strip = strip_of(&other.from_id);
+                                strip.solo && !strip.muted && !strip.inactive
+                            }
+                    });
+                    if solo_elsewhere {
+                        return None;
+                    }
+                }
+            }
             let tap = if is_cycle_leg[index] {
                 if route.pre_fader { prev_pre.get(&route.from_id) } else { prev_post.get(&route.from_id) }
             } else if route.pre_fader {
@@ -264,18 +297,24 @@ impl MixerGraph {
                 if let Some((signal, gain, pan)) =
                     route_signal(index, &pre_taps, &post_taps, &self.prev_pre, &self.prev_post)
                 {
-                    add_scaled(&mut input, &signal, gain, pan);
+                    add_scaled(&mut input, &signal, gain, pan, config.settings.pan_depth_db);
                 }
+            }
+            if strip.inactive {
+                // Track off: no voice at all (pre-fader sends too),
+                // state preserved in profile. Distinct from mute.
+                input = blank();
             }
             // Input preamp (voice already applied before inserts).
             if !preamp_applied.contains(&id.as_str()) {
                 apply_preamp(&mut input, strip.preamp_percent);
             }
             pre_taps.insert(id.clone(), input.clone());
-            // Mute/solo/fader/pan. Solo is per graph; solo-safe
-            // nodes stay audible.
+            // Mute/fader/pan. Solo gating is per route target
+            // (see route_signal), so the shared post tap itself is
+            // never solo-muted for every destination at once.
             let mut main = blank();
-            mix_strip(&strip, any_solo, &input, &mut main);
+            mix_strip(&strip, false, &input, &mut main);
             post_taps.insert(id.clone(), main.clone());
             // Output preamp trims the main output only, not sends.
             let mut output = main;
@@ -292,7 +331,7 @@ impl MixerGraph {
                 route_signal(index, &pre_taps, &post_taps, &self.prev_pre, &self.prev_post)
             {
                 if let Some(dst) = destinations.get_mut(&route.to_id) {
-                    add_scaled(dst, &signal, gain, pan);
+                    add_scaled(dst, &signal, gain, pan, config.settings.pan_depth_db);
                 }
             }
         }
@@ -306,7 +345,7 @@ impl MixerGraph {
                 continue;
             }
             let gain = db_to_gain(config.master_gain_db);
-            let (pl, pr) = pan_gains(config.master_pan);
+            let (pl, pr) = pan_gains_depth(config.master_pan, config.settings.pan_depth_db);
             for frame in buffer.chunks_exact_mut(2) {
                 frame[0] = sanitize(frame[0] * gain * pl);
                 frame[1] = sanitize(frame[1] * gain * pr);
@@ -432,6 +471,20 @@ mod tests {
     }
 
     #[test]
+    fn inactive_track_is_silent_incl_pre_fader_send() {
+        let profile = json!({
+            "strips": [{"sourceId":"voice-mic","gainDb":0,"muted":false,"inactive":true}],
+            "routes": [
+                {"id":"a","fromId":"voice-mic","toId":"fluxer-voice","enabled":true,"gainDb":0,"preFader":true},
+                {"id":"b","fromId":"voice-mic","toId":"fluxer-live","enabled":true,"gainDb":0}
+            ]});
+        let inputs = HashMap::from([("voice-mic".to_string(), block(0.5))]);
+        let out = MixerGraph::new().evaluate(&config(profile), &inputs, &[]);
+        assert!(out.destinations["fluxer-voice"].iter().all(|v| *v == 0.0));
+        assert!(out.destinations["fluxer-live"].iter().all(|v| *v == 0.0));
+    }
+
+    #[test]
     fn master_gain_mute_pan_reach_destinations() {
         let base = json!({
             "settings": {"masterGainDb": -6, "masterPan": 1.0, "masterOutputPreampPercent": 100},
@@ -451,6 +504,35 @@ mod tests {
         });
         let out = graph.evaluate(&config(muted), &inputs, &["voice-mic"]);
         assert_eq!(out.destinations["fluxer-voice"][1], 0.0);
+    }
+
+    #[test]
+    fn solo_is_per_destination_not_global() {
+        // Soloing DAW (live destination) must not mute voice into
+        // fluxer-voice; soloing within one bus mutes the other
+        // source into that bus only.
+        let cfg = config(json!({
+            "strips": [
+                {"sourceId":"voice-mic","gainDb":0},
+                {"sourceId":"daw-share","gainDb":0,"solo":true}
+            ],
+            "buses": [{"id":"live-bus","gainDb":0}],
+            "routes": [
+                {"id":"v","fromId":"voice-mic","toId":"fluxer-voice","enabled":true,"gainDb":0},
+                {"id":"d","fromId":"daw-share","toId":"live-bus","enabled":true,"gainDb":0},
+                {"id":"v2","fromId":"voice-mic","toId":"live-bus","enabled":true,"gainDb":0},
+                {"id":"l","fromId":"live-bus","toId":"fluxer-live","enabled":true,"gainDb":0}
+            ]
+        }));
+        let mut graph = MixerGraph::new();
+        let inputs = HashMap::from([
+            ("voice-mic".to_string(), block(0.5)),
+            ("daw-share".to_string(), block(0.25)),
+        ]);
+        let out = graph.evaluate(&cfg, &inputs, &["voice-mic"]);
+        assert!((out.destinations["fluxer-voice"][0] - 0.5).abs() < 1e-6);
+        // Voice into the soloed live bus is gated; DAW passes.
+        assert!((out.destinations["fluxer-live"][0] - 0.25).abs() < 1e-6);
     }
 
     #[test]
