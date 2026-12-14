@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 /**
- * Shared data model for the portable "studio" feature set: OBS-style
- * sources, a virtual stereo mixer with routing, Voice FX,
- * generic mixer inputs and the Discord Bot bridge.
+ * Shared data model for the portable "studio" feature set: a
+ * virtual stereo mixer with routing, direct-input insert chain,
+ * generic mixer inputs and the Discord Bot. No scene system and
+ * no dedicated DAW-share structure exist.
  *
  * Everything here is plain serializable data. The profile that holds it is
  * stored in the portable data directory (see ProfileStore.ts), never in a
@@ -17,6 +18,27 @@ export const STUDIO_PROFILE_VERSION = 1;
 
 /** Master insert capacity: exactly 5 slots (display and engine). */
 export const MASTER_INSERT_CAPACITY = 5;
+
+/**
+ * Profile caps, aligned with the native engine's measured limits
+ * (config.rs: voice slots 16, master slots 5, strips/buses 64,
+ * routes 256, blacklist 1024, mixer inputs 8) so nothing the UI
+ * shows is silently ignored by the engine. ProfileStore clamps to
+ * these and validateRouting warns at the cap; the scan cache cap
+ * (4096, Vst3Host) and editor-position cap (512) live with their
+ * owners. Presets/state caps bound profile size: an oversized
+ * plugin state is dropped to null (slot kept), never truncated
+ * mid-base64.
+ */
+export const VOICE_INSERT_CAPACITY = 16;
+export const MAX_MIXER_INPUTS = 8;
+export const MAX_SOURCES = 64;
+export const MAX_STRIPS = 64;
+export const MAX_BUSES = 64;
+export const MAX_ROUTES = 256;
+export const MAX_BLACKLIST_ENTRIES = 1024;
+export const MAX_MIXER_PRESETS = 64;
+export const MAX_PLUGIN_STATE_BASE64_CHARS = 16 * 1024 * 1024;
 
 export type StudioSourceKind =
 	'voice-mic' | 'mixer-input' | 'display' | 'window' | 'application-audio' | 'system-audio' | 'camera' | 'microphone';
@@ -56,7 +78,6 @@ export interface StudioSource {
 	/** Device / window / application identifier, when the kind needs one. */
 	readonly deviceId: string | null;
 	readonly channelPairStart: number;
-	readonly mono: boolean;
 	/** How this mixer input is captured (device / output loopback /
 	 * app output). The source itself is the single record: there is
 	 * no separate DAW-share structure. */
@@ -79,6 +100,8 @@ export interface ChannelStrip {
 	readonly gainDb: number;
 	readonly muted: boolean;
 	readonly solo: boolean;
+	/** Solo Safe: stays audible while other strips are soloed. */
+	readonly soloSafe?: boolean;
 	/** Mono pan / stereo balance trim: -1..0..1. For stereo strips
 	 * with panLeft/panRight this balance trim applies after the dual
 	 * pans under the 0 dB balance law; migration folds any legacy
@@ -291,7 +314,7 @@ export const DEFAULT_BUILTIN_PARAMS: Readonly<Record<BuiltinPluginKind, BuiltinP
 };
 
 /** Inclusive [min, max] ranges; section types snap to 0/1/2, slopes to 12/24. */
-const BUILTIN_PARAM_RANGES: Readonly<Record<BuiltinPluginKind, Readonly<Record<string, readonly [number, number]>>>> = {
+export const BUILTIN_PARAM_RANGES: Readonly<Record<BuiltinPluginKind, Readonly<Record<string, readonly [number, number]>>>> = {
 	eq: {
 		section1Freq: [20, 20000],
 		section1GainDb: [-15, 15],
@@ -320,16 +343,17 @@ const BUILTIN_PARAM_RANGES: Readonly<Record<BuiltinPluginKind, Readonly<Record<s
 		// 0 dB = protective limiter only; above that, below-threshold
 		// signal is raised by at most this much, peaks unchanged.
 		upwardMaxBoostDb: [0, 18],
-		upwardAttackMs: [1, 1000],
+		upwardAttackMs: [10, 1000],
 		upwardReleaseMs: [10, 2000],
 	},
 	gate: {
-		// Same ranges the legacy strip-gate settings UI offered, so
-		// migrated settings.gate* values are preserved as-is.
-		thresholdDb: [-80, 0],
-		attackMs: [0, 100],
-		holdMs: [0, 1000],
-		releaseMs: [10, 2000],
+		// Editor knob + Rust GateParams::sanitized ranges (the
+		// threshold knob already reached -90 while this clamp
+		// stopped at -80, so the bottom never took effect).
+		thresholdDb: [-90, 0],
+		attackMs: [0.1, 500],
+		holdMs: [0, 2000],
+		releaseMs: [1, 2000],
 		// Closed-state attenuation; 0 dB = gate never attenuates,
 		// BUILTIN_MINUS_INF_DB (-90) = -inf, exact silence. The
 		// editor knob already reached -90 while this clamp stopped
@@ -367,7 +391,7 @@ export function normalizeBuiltinParams(
 			if (/^section[123]Type$/.test(key)) {
 				normalized[key] = Math.min(2, Math.max(0, Math.round(value)));
 			} else if (/^section[123]Slope$/.test(key)) {
-				normalized[key] = value >= 18 ? 24 : 12;
+				normalized[key] = value >= 24 ? 24 : 12;
 			} else {
 				const range = ranges[key];
 				normalized[key] = range == null ? value : Math.min(range[1], Math.max(range[0], value));
@@ -617,10 +641,6 @@ export const FIXED_STUDIO_SETTINGS = {
 	audioBitrateKbps: 320,
 	maxTracks: 8,
 	trackFallback: 'mix',
-	stereoTestLeftHz: 440,
-	stereoTestRightHz: 660,
-	stereoTestLevel: 0.2,
-	stereoSeparationDb: 6,
 	/** Pan depth (centre attenuation), fixed; not a profile field. */
 	panDepthDb: -3,
 } as const;
@@ -634,7 +654,7 @@ export const TIER_OWNED_FIXED_SETTING_KEYS = [
 	'videoBitrateKbps',
 ] as const;
 
-/** Every removed-as-setting fixed key (14 fixed + 5 tier-owned). */
+/** Every removed-as-setting fixed key (10 fixed + 5 tier-owned). */
 export const FIXED_STUDIO_SETTING_KEYS = [
 	...Object.keys(FIXED_STUDIO_SETTINGS),
 	...TIER_OWNED_FIXED_SETTING_KEYS,
@@ -801,8 +821,8 @@ export interface StudioProfile {
 	 * system as the voice chain (picker / No Insert / bypass /
 	 * deactivate / reorder / params / editor). Signal order per
 	 * destination: strips/buses sends -> destination sum -> master
-	 * mute/fader -> master inserts -> master output preamp ->
-	 * output. Migrated profiles start empty.
+	 * mute/fader -> master inserts -> Master OUT (no output
+	 * preamp, no master pan). Migrated profiles start empty.
 	 */
 	readonly masterInserts: ReadonlyArray<Vst3PluginSlot>;
 	readonly discord: DiscordBotConfig;
@@ -828,7 +848,6 @@ export function defaultStudioProfile(): StudioProfile {
 		enabled: true,
 		deviceId: null,
 		channelPairStart: 0,
-		mono: false,
 	};
 	const mixerInput: StudioSource = {
 		id: 'input-1',
@@ -837,7 +856,6 @@ export function defaultStudioProfile(): StudioProfile {
 		enabled: true,
 		deviceId: null,
 		channelPairStart: 0,
-		mono: false,
 	};
 	const liveBus: StereoBus = {id: 'live-bus', name: 'Live', gainDb: 0, muted: false, solo: false, pan: 0, panLeft: -1, panRight: 1};
 	const extraBuses: Array<StereoBus> = [
