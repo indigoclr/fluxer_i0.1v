@@ -2,7 +2,6 @@
 
 import Keybind from '@app/features/input/state/InputKeybind';
 import {Logger} from '@app/features/platform/utils/AppLogger';
-import {isAbortError} from '@app/features/platform/utils/PlatformHelpers';
 import {
 	acquireVoiceInputSource,
 	discardVoiceInputContext,
@@ -11,32 +10,24 @@ import {
 import {createVoiceSoftClipNode} from '@app/features/voice/engine/VoiceSharedAudioContext';
 import {getLocalSpeakingThresholdRms} from '@app/features/voice/engine/VoiceSpeakingThreshold';
 import VoiceSettings from '@app/features/voice/state/VoiceSettings';
-import NoiseSuppressionAvailability from '@app/features/voice/utils/noise_suppression/NoiseSuppressionAvailability';
-import type {VoiceNoiseSuppressionBackend} from '@app/features/voice/utils/noise_suppression/NoiseSuppressionBackends';
-import {createNoiseSuppressionWorkletNode} from '@app/features/voice/utils/noise_suppression/NoiseSuppressionChain';
+import VoiceInputRuntime from '@app/features/voice/utils/VoiceInputRuntime';
 import {
 	createVoiceActivityGate,
 	loadVoiceActivityGate,
 	type VoiceActivityGateConfig,
 	type VoiceInputLevel,
 } from '@app/features/voice/utils/VoiceActivityGate';
-import {
-	getActiveInputDeviceLabel,
-	resolveVoiceProcessingFromStateForDeviceLabel,
-} from '@app/features/voice/utils/VoiceProcessingProfile';
+import {resolveVoiceProcessingFromState} from '@app/features/voice/utils/VoiceProcessingProfile';
 import {inputVoiceVolumePercentToGain} from '@app/features/voice/utils/VoiceVolumeUtils';
 import type {ProcessorOptions, Track, TrackProcessor} from 'livekit-client';
 
 const logger = new Logger('VoiceInputProcessor');
 const VOLUME_TIME_CONSTANT = 0.01;
-const SLOT_CROSSFADE_SECONDS = 0.02;
-const SLOT_RELEASE_DELAY_MS = 30;
 const CONTEXT_STALL_TIMEOUT_MS = 3000;
 
 export type VoiceInputChannelCount = 1 | 2;
 
 export interface VoiceInputConfig {
-	backend: VoiceNoiseSuppressionBackend;
 	inputVolumePercent: number;
 	gateEnabled: boolean;
 	gateAuto: boolean;
@@ -44,46 +35,17 @@ export interface VoiceInputConfig {
 }
 
 export function isVoiceActivityGateEnabled(): boolean {
-	const profile = resolveVoiceProcessingFromStateForDeviceLabel(
-		VoiceSettings,
-		getActiveInputDeviceLabel(VoiceSettings),
-	);
-	return Keybind.transmitMode === 'voice_activity' && profile.mode !== 'studio' && !profile.stereoCapture;
+	const profile = resolveVoiceProcessingFromState(VoiceSettings);
+	return Keybind.transmitMode === 'voice_activity' && !profile.stereoCapture;
 }
 
 function resolveVoiceInputConfig(): VoiceInputConfig {
-	const profile = resolveVoiceProcessingFromStateForDeviceLabel(
-		VoiceSettings,
-		getActiveInputDeviceLabel(VoiceSettings),
-	);
 	return {
-		backend: profile.noiseSuppressionBackend,
 		inputVolumePercent: VoiceSettings.getInputVolume(),
 		gateEnabled: isVoiceActivityGateEnabled(),
-		gateAuto: profile.mode !== 'custom' || VoiceSettings.getVadAutoSensitivity(),
+		gateAuto: VoiceSettings.getVadAutoSensitivity(),
 		gateThresholdRms: getLocalSpeakingThresholdRms(VoiceSettings.getVadThreshold()),
 	};
-}
-
-type SuppressionSlotKey = 'passthrough' | 'gate';
-
-interface SuppressionSlot {
-	readonly key: SuppressionSlotKey;
-	readonly output: GainNode;
-	dispose(): void;
-}
-
-function disconnectEdge(from: AudioNode, to: AudioNode): void {
-	try {
-		from.disconnect(to);
-	} catch {}
-}
-
-function rampGain(param: AudioParam, target: number, context: BaseAudioContext): void {
-	const t0 = context.currentTime;
-	param.cancelScheduledValues(t0);
-	param.setValueAtTime(param.value, t0);
-	param.linearRampToValueAtTime(target, t0 + SLOT_CROSSFADE_SECONDS);
 }
 
 export class VoiceInputGraph {
@@ -91,8 +53,6 @@ export class VoiceInputGraph {
 	private sourceTrack: MediaStreamTrack | null = null;
 	private source: MediaStreamAudioSourceNode | null = null;
 	private readonly inputMix: GainNode;
-	private slot: SuppressionSlot;
-	private readonly retiringSlots = new Map<SuppressionSlot, ReturnType<typeof setTimeout>>();
 	private readonly gate: GainNode;
 	private readonly volume: GainNode;
 	private readonly softClip: {input: GainNode; output: WaveShaperNode} | null;
@@ -117,11 +77,10 @@ export class VoiceInputGraph {
 		this.inputMix.channelCount = channelCount;
 		this.inputMix.channelCountMode = 'explicit';
 		this.inputMix.channelInterpretation = 'speakers';
-		this.slot = this.createPassthroughSlot(1);
 		this.gate = context.createGain();
 		this.volume = context.createGain();
 		this.softClip = createVoiceSoftClipNode(context);
-		this.slot.output.connect(this.gate);
+		this.inputMix.connect(this.gate);
 		this.gate.connect(this.volume);
 		if (this.softClip) this.volume.connect(this.softClip.input);
 		this.output = this.softClip?.output ?? this.volume;
@@ -160,8 +119,7 @@ export class VoiceInputGraph {
 
 	reportRuntime(owner: object): void {
 		if (this.disposed || !this.sourceTrack) return;
-		const backend: VoiceNoiseSuppressionBackend = this.slot.key === 'gate' ? 'gate' : 'none';
-		NoiseSuppressionAvailability.setVoiceInputRuntime(owner, backend, this.sourceTrack.getSettings(), this.context);
+		VoiceInputRuntime.setVoiceInputRuntime(owner, this.sourceTrack.getSettings());
 	}
 
 	readGateOpen(): boolean | null {
@@ -186,31 +144,11 @@ export class VoiceInputGraph {
 			void this.loadGate();
 			while (!this.disposed && this.configureDirty) {
 				this.configureDirty = false;
-				const config = this.resolveConfig();
-				this.applyParameters(config);
-				const key = this.resolveSlotKey(config.backend);
-				if (key === this.slot.key) continue;
-				const slot = this.reviveRetiringSlot(key) ?? (await this.buildSlot(key));
-				if (!slot) continue;
-				if (this.disposed) {
-					slot.dispose();
-					return;
-				}
-				if (this.resolveSlotKey(this.resolveConfig().backend) !== key) {
-					this.retireSlot(slot);
-					this.configureDirty = true;
-					continue;
-				}
-				this.swapSlot(slot);
+				this.applyParameters(this.resolveConfig());
 			}
 		} finally {
 			this.configureRun = null;
 		}
-	}
-
-	private resolveSlotKey(backend: VoiceNoiseSuppressionBackend): SuppressionSlotKey {
-		if (this.channelCount === 2) return 'passthrough';
-		return backend === 'gate' ? 'gate' : 'passthrough';
 	}
 
 	private gateConfig(config: VoiceInputConfig): VoiceActivityGateConfig {
@@ -280,103 +218,11 @@ export class VoiceInputGraph {
 		this.gateNode = null;
 	}
 
-	private createPassthroughSlot(initialGain: number): SuppressionSlot {
-		const output = this.context.createGain();
-		output.gain.value = initialGain;
-		this.inputMix.connect(output);
-		return {
-			key: 'passthrough',
-			output,
-			dispose: () => {
-				disconnectEdge(this.inputMix, output);
-				output.disconnect();
-			},
-		};
-	}
-
-	private async buildSlot(key: SuppressionSlotKey): Promise<SuppressionSlot | null> {
-		if (key === 'passthrough') return this.createPassthroughSlot(0);
-		try {
-			return await this.buildGateSlot();
-		} catch (error) {
-			if (!this.disposed && !isAbortError(error)) {
-				logger.warn('Noise gate could not start; keeping the current voice input chain', {error});
-			}
-			return null;
-		}
-	}
-
-	private async buildGateSlot(): Promise<SuppressionSlot> {
-		const worklet = await createNoiseSuppressionWorkletNode(this.context, {
-			signal: this.buildController.signal,
-			onRuntimeFailure: (error) => {
-				logger.warn('Noise gate worklet failed while running; falling back to passthrough', {error});
-				NoiseSuppressionAvailability.markBackendFailed('gate', 'runtime', Date.now());
-				void this.configure();
-			},
-		}).catch((error: unknown) => {
-			if (!this.buildController.signal.aborted) {
-				NoiseSuppressionAvailability.markBackendFailed('gate', 'build', Date.now());
-			}
-			throw error;
-		});
-		const output = this.context.createGain();
-		output.gain.value = 0;
-		this.inputMix.connect(worklet.node);
-		worklet.node.connect(output);
-		return {
-			key: 'gate',
-			output,
-			dispose: () => {
-				disconnectEdge(this.inputMix, worklet.node);
-				output.disconnect();
-				worklet.dispose();
-			},
-		};
-	}
-
-	private swapSlot(next: SuppressionSlot): void {
-		const previous = this.slot;
-		next.output.connect(this.gate);
-		rampGain(next.output.gain, 1, this.context);
-		rampGain(previous.output.gain, 0, this.context);
-		this.slot = next;
-		this.onRuntimeChange();
-		this.gateNode?.port.postMessage({type: 'reset'});
-		this.retireSlot(previous);
-	}
-
-	private retireSlot(slot: SuppressionSlot): void {
-		this.retiringSlots.set(
-			slot,
-			setTimeout(() => {
-				this.retiringSlots.delete(slot);
-				slot.dispose();
-			}, SLOT_RELEASE_DELAY_MS),
-		);
-	}
-
-	private reviveRetiringSlot(key: SuppressionSlotKey): SuppressionSlot | null {
-		for (const [slot, timer] of this.retiringSlots) {
-			if (slot.key !== key) continue;
-			clearTimeout(timer);
-			this.retiringSlots.delete(slot);
-			return slot;
-		}
-		return null;
-	}
-
 	dispose(): void {
 		if (this.disposed) return;
 		this.disposed = true;
 		this.buildController.abort(new DOMException('Voice input graph disposed', 'AbortError'));
 		this.destroyGate();
-		for (const [slot, timer] of this.retiringSlots) {
-			clearTimeout(timer);
-			slot.dispose();
-		}
-		this.retiringSlots.clear();
-		this.slot.dispose();
 		this.clearSource();
 		this.inputMix.disconnect();
 		this.gate.disconnect();
@@ -469,7 +315,7 @@ export class VoiceInputTrackProcessor implements TrackProcessor<Track.Kind.Audio
 	private noteLevel(): void {
 		if (this.state !== 'live' || this.hasRunningLevel || this.lease?.context.state !== 'running') return;
 		this.hasRunningLevel = true;
-		NoiseSuppressionAvailability.setVoiceInputGraphUnavailable(false);
+		VoiceInputRuntime.setVoiceInputGraphUnavailable(false);
 	}
 
 	private watchContextState(): void {
@@ -494,7 +340,7 @@ export class VoiceInputTrackProcessor implements TrackProcessor<Track.Kind.Audio
 	async destroy(): Promise<void> {
 		if (this.state === 'destroyed') return;
 		this.state = 'destroyed';
-		NoiseSuppressionAvailability.clearVoiceInputRuntime(this);
+		VoiceInputRuntime.clearVoiceInputRuntime(this);
 		this.clearStallTimer();
 		this.lease?.context.removeEventListener('statechange', this.onContextStateChange);
 		this.graph?.dispose();
