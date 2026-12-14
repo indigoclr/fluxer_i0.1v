@@ -37,7 +37,9 @@ mod vst3;
 #[cfg(windows)]
 mod vst3_windows;
 
-use capture::{spawn_capture, CaptureHandle, CaptureKind, EventSink, Ring};
+use capture::{
+    spawn_capture, CaptureHandle, CaptureKind, EventSink, Ring, CAPTURE_RING_CAPACITY_FRAMES,
+};
 use config::{Activity, EngineConfig};
 use dsp::{
     apply_preamp, clamp_output, clipped, encode_pcm_frame, peak_db_channel, BuiltinKind, BuiltinProcessor, DelayLine,
@@ -101,6 +103,43 @@ struct ChainSlot {
 
 fn slot_signature(slot: &config::SlotConfig) -> String {
     format!("{}|{}", slot.path, slot.class_id.as_deref().unwrap_or(""))
+}
+
+/// Position of an editor-addressable slot in the engine chain.
+/// Config slots are already empty-placeholder-free; only the first
+/// 16 occupied inserts exist in the chain (capacity contract).
+fn editor_slot_position(config: &EngineConfig, slot_id: &str) -> Option<usize> {
+    config.slots.iter().take(16).position(|slot| slot.id == slot_id)
+}
+
+/// Ensure a config-known slot exists in the live chain.
+///
+/// Editor requests can arrive in the same tick as the configure
+/// that inserted/re-pointed the slot, while chain rebuild is
+/// deferred behind an unrelated preload. The old code then
+/// reported `unknown-slot` for a perfectly valid mixer slot.
+/// Insert a dry placeholder at the configured position instead;
+/// the normal editor path preloads it and retries, and the next
+/// rebuild preserves/replaces it by slot id + signature.
+fn ensure_editor_chain_slot(chain: &mut Vec<ChainSlot>, config: &EngineConfig, slot_id: &str) -> bool {
+    if chain.iter().any(|slot| slot.slot_id == slot_id) {
+        return true;
+    }
+    let Some(position) = editor_slot_position(config, slot_id) else {
+        return false;
+    };
+    let slot = &config.slots[position];
+    let insert_at = position.min(chain.len());
+    chain.insert(insert_at, ChainSlot {
+        slot_id: slot.id.clone(),
+        signature: slot_signature(slot),
+        bypassed: true,
+        plugin: None,
+        builtin: slot.builtin_kind,
+        builtin_processor: None,
+        failed: false,
+    });
+    true
 }
 
 impl ChainSlot {
@@ -177,6 +216,18 @@ struct EditorRequest { slot_id: String, action: String, always_on_top: bool, pos
 fn serve() {
     #[cfg(windows)]
     crate::vst3_windows::init_dpi_awareness();
+    // Latency (2026-12-14): the 10 ms audio tick sleeps with
+    // std::thread::sleep. At the default Windows timer resolution
+    // (~15.6 ms, per-process since Win10 2004, so Electron raising
+    // its own does not help this process) each tick overshoots and
+    // the engine consumes 10 ms of audio per ~15.6 ms of wall time:
+    // capture rings then grow until they sit at capacity and the
+    // send path runs up to ~1 s behind. Request 1 ms resolution
+    // for this process's lifetime; released on clean shutdown.
+    #[cfg(windows)]
+    unsafe {
+        let _ = windows::Win32::Media::timeBeginPeriod(1);
+    }
     let events: EventSink = Arc::new(|value: serde_json::Value| {
         let stderr = std::io::stderr();
         let mut lock = stderr.lock();
@@ -282,6 +333,10 @@ fn serve() {
     // stdin closed (Electron died) or shutdown: exit cleanly, never orphan.
     shutdown.store(true, Ordering::SeqCst);
     let _ = audio.join();
+    #[cfg(windows)]
+    unsafe {
+        let _ = windows::Win32::Media::timeEndPeriod(1);
+    }
 }
 
 struct Captures {
@@ -311,10 +366,29 @@ fn emit_latency(
 ) {
     // Built-in slots contribute exactly 0 samples.
     let total_latency: u32 = chain.iter().map(|slot| slot.latency_samples()).sum();
+    let plugin_ms = total_latency as f64 * 1000.0 / 48_000.0;
+    let compensation_ms = plugin_ms + config.settings.latency_compensation_ms.max(0.0) as f64;
+    // Path budget estimate (design values, not a measurement):
+    // capture ring mean standing fill ~15 ms + engine block 10 ms
+    // + plugin chain (voice) / compensation delay (live) + IPC
+    // bridge 0 ms (immediate forward) + renderer worklet target
+    // ~30 ms. Network/Opus/receiver are outside this estimate.
+    // The old UI showed plugin latency only (often "0 ms") while
+    // the real path was far higher; show the whole budget.
     events(serde_json::json!({
         "type": "latency",
         "totalSamples": total_latency,
-        "totalMs": total_latency as f64 * 1000.0 / 48_000.0,
+        "totalMs": plugin_ms,
+        "path": {
+            "captureRingMs": 15.0,
+            "engineBlockMs": 10.0,
+            "pluginMs": plugin_ms,
+            "compensationMs": compensation_ms,
+            "bridgeMs": 0.0,
+            "workletMs": 30.0,
+            "estimatedVoiceMs": 15.0 + 10.0 + plugin_ms + 30.0,
+            "estimatedLiveMs": 15.0 + 10.0 + compensation_ms + 30.0,
+        },
         "slots": chain.iter().map(|slot| serde_json::json!({
             "slotId": slot.slot_id,
             "latencySamples": slot.latency_samples(),
@@ -375,7 +449,20 @@ fn audio_loop(
     shutdown: Arc<AtomicBool>,
     editor_requests: Arc<Mutex<Vec<EditorRequest>>>,
 ) {
-    let mic_ring = Arc::new(Ring::new(48_000));
+    // MMCSS "Pro Audio" for the mixer/plugin tick, same reason as
+    // the capture threads: scheduling delay is standing latency.
+    #[cfg(windows)]
+    let _mmcss = {
+        let mut index = 0u32;
+        unsafe {
+            windows::Win32::System::Threading::AvSetMmThreadCharacteristicsW(
+                windows::core::w!("Pro Audio"),
+                &mut index,
+            )
+            .ok()
+        }
+    };
+    let mic_ring = Arc::new(Ring::new(CAPTURE_RING_CAPACITY_FRAMES));
     let mut captures = Captures { mic: None, daw: Vec::new(), generation: u64::MAX };
     let mut chain: Vec<ChainSlot> = Vec::new();
     let mut chain_version = u64::MAX;
@@ -438,7 +525,7 @@ fn audio_loop(
             }
             if daw_needed {
                 for kind in daw_capture_kinds(&config, &events) {
-                    let ring = Arc::new(Ring::new(48_000));
+                    let ring = Arc::new(Ring::new(CAPTURE_RING_CAPACITY_FRAMES));
                     let handle = spawn_capture(kind, ring.clone(), events.clone(), "daw-share");
                     captures.daw.push((handle, ring));
                 }
@@ -606,8 +693,17 @@ fn audio_loop(
         for (request, _) in &requests {
             if request.action == "open-editor" { editor_options.insert(request.slot_id.clone(), request.clone()); }
         }
+        // Re-read config at editor time: configure + open-editor are
+        // ordered on stdin, but this loop may have snapshotted the
+        // previous config before either landed. Slot identity must
+        // be judged against the newest profile, never that stale
+        // snapshot (the unknown-slot race).
+        let editor_config = shared.lock().unwrap().config.clone();
         for (request, explicit) in requests {
             let slot_id = request.slot_id.clone();
+            if request.action == "open-editor" {
+                ensure_editor_chain_slot(&mut chain, &editor_config, &slot_id);
+            }
             if request.action == "close-editor" || request.action == "editor-always-on-top" {
                 for slot in chain.iter_mut() {
                     if request.action == "editor-always-on-top" || slot.slot_id == slot_id {
@@ -621,7 +717,7 @@ fn audio_loop(
             }
             // Built-ins have no floating editor; their parameters are
             // edited in the settings UI. Report that, never crash.
-            if let Some(slot_config) = config.slots.iter().find(|slot| slot.id == slot_id) {
+            if let Some(slot_config) = editor_config.slots.iter().find(|slot| slot.id == slot_id) {
                 if slot_config.builtin_kind.is_some() {
                     let name = if slot_config.name.is_empty() {
                         slot_id.as_str()
@@ -650,7 +746,7 @@ fn audio_loop(
                             .iter()
                             .find(|candidate| candidate.id == slot_id)
                             .filter(|slot_config| {
-                                slot_config.enabled && !config.slot_blacklisted(slot_config)
+                                slot_config.enabled && !editor_config.slot_blacklisted(slot_config)
                             })
                             .cloned();
                         if let Some(slot_config) = loadable {
@@ -692,11 +788,11 @@ fn audio_loop(
                         // Honest reason: inactive (deactivated) and
                         // blacklisted slots are never loaded, not even
                         // for an editor; bypassed slots stay loaded.
-                        let reason = match config.slots.iter().find(|c| c.id == slot_id) {
+                        let reason = match editor_config.slots.iter().find(|c| c.id == slot_id) {
                             Some(slot_config) if !slot_config.enabled => {
                                 "slot is inactive (deactivated); reactivate it to open the editor"
                             }
-                            Some(slot_config) if config.slot_blacklisted(slot_config) => {
+                            Some(slot_config) if editor_config.slot_blacklisted(slot_config) => {
                                 "slot is blacklisted; clear the blacklist to open the editor"
                             }
                             _ => "plugin not loaded",
@@ -710,12 +806,21 @@ fn audio_loop(
                     }
                     }
                 }
-                None => events(serde_json::json!({
-                    "type": "editor-failed",
-                    "slotId": slot_id,
-                    "stage": "unknown-slot",
-                    "message": format!("editor failed (stage=unknown-slot): editor for unknown slot {slot_id}"),
-                })),
+                None => {
+                    let known: Vec<&str> = editor_config.slots.iter().take(16).map(|slot| slot.id.as_str()).collect();
+                    let beyond_capacity = editor_config.slots.iter().skip(16).any(|slot| slot.id == slot_id);
+                    let detail = if beyond_capacity {
+                        "チェーン容量16段を超えた位置のためエンジンに存在しません。16段以内へ移動してください".to_string()
+                    } else {
+                        format!("現在のエンジン設定にありません（設定{}件／チェーン{}件、既知スロット: {}）。ミキサーを開き直して再保存してから開いてください", editor_config.slots.len(), chain.len(), if known.is_empty() { "なし".to_string() } else { known.join(", ") })
+                    };
+                    events(serde_json::json!({
+                        "type": "editor-failed",
+                        "slotId": slot_id,
+                        "stage": "unknown-slot",
+                        "message": format!("editor failed (stage=unknown-slot): スロット {slot_id} は{detail}"),
+                    }));
+                }
             }
         }
 
@@ -1184,3 +1289,55 @@ fn rebuild_chain(
 // Keep Read in scope for stdin lock lines on all platforms.
 #[allow(dead_code)]
 fn _unused_read<R: Read>(_: R) {}
+
+
+#[cfg(test)]
+mod editor_slot_tests {
+    use super::*;
+
+    fn slot(id: &str) -> config::SlotConfig {
+        config::SlotConfig {
+            id: id.into(),
+            class_id: Some("0123456789ABCDEF0123456789ABCDEF".into()),
+            name: id.into(),
+            path: format!("C:/VST3/{id}.vst3"),
+            enabled: true,
+            bypassed: false,
+            state_base64: None,
+            builtin_kind: None,
+            builtin_params: None,
+        }
+    }
+
+    #[test]
+    fn editor_request_before_chain_rebuild_gets_placeholder_not_unknown() {
+        let mut config = EngineConfig::default();
+        config.slots = vec![slot("old"), slot("new")];
+        // Chain still reflects the previous config (preload deferred).
+        let mut chain = vec![ChainSlot {
+            slot_id: "old".into(),
+            signature: slot_signature(&config.slots[0]),
+            bypassed: false,
+            plugin: None,
+            builtin: None,
+            builtin_processor: None,
+            failed: false,
+        }];
+        assert!(ensure_editor_chain_slot(&mut chain, &config, "new"));
+        assert_eq!(chain.iter().map(|s| s.slot_id.as_str()).collect::<Vec<_>>(), ["old", "new"]);
+        assert!(chain[1].plugin.is_none());
+        // Idempotent: a retry never duplicates the slot.
+        assert!(ensure_editor_chain_slot(&mut chain, &config, "new"));
+        assert_eq!(chain.len(), 2);
+    }
+
+    #[test]
+    fn editor_slot_beyond_capacity_is_not_addressable() {
+        let mut config = EngineConfig::default();
+        config.slots = (0..17).map(|i| slot(&format!("slot-{i}"))).collect();
+        let mut chain = Vec::new();
+        assert!(!ensure_editor_chain_slot(&mut chain, &config, "slot-16"));
+        assert!(chain.is_empty());
+        assert_eq!(editor_slot_position(&config, "slot-15"), Some(15));
+    }
+}
