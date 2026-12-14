@@ -75,6 +75,9 @@ export interface StudioEngineLevels {
 	readonly voiceDb: number;
 	readonly liveLeftDb: number;
 	readonly liveRightDb: number;
+	/** Post-master call tap levels (master strip meter). */
+	readonly masterLeftDb?: number;
+	readonly masterRightDb?: number;
 	readonly voiceClip?: boolean;
 	readonly liveClip?: boolean;
 	/** Per-slot built-in GR, when the engine reports it. */
@@ -301,6 +304,8 @@ export function parseEngineEvent(line: string): StudioEngineEvent | null {
 				voiceDb: num(raw.voiceDb),
 				liveLeftDb: num(raw.liveLeftDb),
 				liveRightDb: num(raw.liveRightDb),
+				masterLeftDb: num(raw.masterLeftDb),
+				masterRightDb: num(raw.masterRightDb),
 				voiceClip: raw.voiceClip === true,
 				liveClip: raw.liveClip === true,
 				...(Array.isArray(raw.sources) ? {sources: raw.sources.filter(isRecord).map((e) => ({
@@ -1030,6 +1035,8 @@ export class StudioEngine {
 					voiceDb: event.voiceDb,
 					liveLeftDb: event.liveLeftDb,
 					liveRightDb: event.liveRightDb,
+					masterLeftDb: event.masterLeftDb,
+					masterRightDb: event.masterRightDb,
 					voiceClip: event.voiceClip,
 					liveClip: event.liveClip,
 					...(event.sources != null ? {sources: event.sources} : {}),
