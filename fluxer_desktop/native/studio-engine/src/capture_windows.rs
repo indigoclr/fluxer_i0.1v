@@ -544,9 +544,9 @@ fn capture_once(kind: &CaptureKind, ring: &Arc<Ring>, stop: &Arc<AtomicBool>) ->
         let capture: IAudioCaptureClient = client.GetService()?;
         client.Start()?;
         let mut resampler = Resampler::new(format.sample_rate);
-        // Clock-drift correction: target 10 ms trough ring fill
-        // (~15 ms mean standing latency with 10 ms packets; was
-        // 20 ms trough / ~25 ms mean). The capture clock and the
+        // Clock-drift correction: target 5 ms trough ring fill
+        // (~7.5-10 ms mean standing latency; was 10 ms trough /
+        // ~15 ms mean). The capture clock and the
         // engine tick drift apart; without this the ring
         // periodically drops or zero-fills (clicks).
         let mut drift = DriftController::new(CAPTURE_RING_TARGET_FRAMES);
@@ -560,7 +560,7 @@ fn capture_once(kind: &CaptureKind, ring: &Arc<Ring>, stop: &Arc<AtomicBool>) ->
                         Some(handle) => {
                             WaitForSingleObject(handle, 100);
                         }
-                        None => std::thread::sleep(std::time::Duration::from_millis(5)),
+                        None => std::thread::sleep(std::time::Duration::from_millis(2)),
                     }
                     continue;
                 }
