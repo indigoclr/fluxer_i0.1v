@@ -14,7 +14,8 @@
 //!   ping / shutdown)
 //! - stderr: JSON-lines events (ready / levels / silence-warning /
 //!   latency / latency-diagnostics / load-failed / plugin-loaded /
-//!   editor-opened / editor-closed / editor-failed / error / pong)
+//!   editor-opened / editor-closed / editor-failed / plugin-loading /
+//!   editor-opening / plugin-state / error / pong)
 //! - stdout: binary PCM frames 'FXP1' (bus 0 = voice mono,
 //!   bus 1 = Fluxer live stereo, bus 2 = direct share audio
 //!   stereo (bypasses mixer routing/master), bus 253 = Discord
@@ -131,15 +132,16 @@ fn chain_slot_key(slot: &serde_json::Value) -> serde_json::Value {
 }
 
 fn chain_slots_key(slots: Option<&serde_json::Value>, capacity: usize) -> Vec<serde_json::Value> {
-    // Mirror parse_slots: empty wells never load, slots beyond
-    // capacity do not exist for the engine.
+    // Mirror parse_slots exactly: capacity counts wells BEFORE
+    // empty placeholders are removed, so a slot past the last
+    // well (master F) neither loads nor triggers a rebuild.
     slots
         .and_then(|v| v.as_array())
         .map(|array| {
             array
                 .iter()
-                .filter(|slot| slot.get("empty").and_then(|v| v.as_bool()) != Some(true))
                 .take(capacity)
+                .filter(|slot| slot.get("empty").and_then(|v| v.as_bool()) != Some(true))
                 .map(chain_slot_key)
                 .collect()
         })
@@ -205,6 +207,13 @@ struct ChainSlot {
     held_builtin_in_db: f32,
     held_builtin_out_db: f32,
     held_builtin_gate_open: Option<bool>,
+    /// Consecutive process() failures and the dry cooldown
+    /// before the next retry; repeated failure requests a
+    /// chain rebuild (fresh instance) instead of staying dry
+    /// until an unrelated structural edit.
+    process_failures: u32,
+    process_cooldown_blocks: u32,
+    needs_rebuild: bool,
 }
 
 fn slot_signature(slot: &config::SlotConfig) -> String {
@@ -261,6 +270,9 @@ fn ensure_editor_chain_slot(
         held_builtin_in_db: -120.0,
         held_builtin_out_db: -120.0,
         held_builtin_gate_open: None,
+        process_failures: 0,
+        process_cooldown_blocks: 0,
+        needs_rebuild: false,
     });
     true
 }
@@ -271,7 +283,8 @@ fn ensure_editor_chain_slot(
 /// master insert chain (exactly 5 slots, one instance per slot)
 /// -> Master OUT, which the caller then splits to Voice (mono),
 /// Mix/Live (stereo), Discord, mic test / master meter (PTT
-/// after the master) and the pre-PTT Monitor split. No plug-in
+/// after the master). Monitor is separate (graph component +
+/// master mute/fader, pre-PTT). No plug-in
 /// duplication and no parameter-edit replication exist: the
 /// editor drives the only instance. No output preamp exists.
 /// Call audio therefore always leaves through the master; there
@@ -575,7 +588,16 @@ fn serve() {
                 if let Some(profile) = command.get("profile") {
                     *last_profile.lock().unwrap() = profile.clone();
                     let mut guard = shared.lock().unwrap();
-                    guard.config = Arc::new(EngineConfig::from_profile(profile));
+                    let mut config = EngineConfig::from_profile(profile);
+                    // Monotonic configure sequence (separate from
+                    // the persisted revision) so deferred drag
+                    // edits rebuild the graph plan immediately.
+                    if let Some(sequence) =
+                        command.get("configureSequence").and_then(|v| v.as_u64())
+                    {
+                        config.configure_sequence = sequence;
+                    }
+                    guard.config = Arc::new(config);
                     let voice_needed = guard.config.voice_capture_needed(&guard.activity);
                     let mixer_input_ids: Vec<String> = guard
                         .config
@@ -684,8 +706,7 @@ fn emit_latency(
     master_chain: &[ChainSlot],
     config: &EngineConfig,
     events: &EventSink,
-    live_delay: &mut DelayLine,
-) {
+) -> usize {
     // Built-in slots contribute exactly 0 samples. Reported plugin
     // latency is voice chain + master chain (the master chain sits
     // after the master fader on every destination).
@@ -693,8 +714,10 @@ fn emit_latency(
     let master_latency: u32 = master_chain.iter().map(|slot| slot.latency_samples()).sum();
     let total_latency = voice_latency + master_latency;
     let plugin_ms = total_latency as f64 * 1000.0 / 48_000.0;
-    let compensation_ms = voice_latency as f64 * 1000.0 / 48_000.0
-        + config.settings.latency_compensation_ms.max(0.0) as f64;
+    // Input-side, label-independent, only while voice reaches
+    // the master (see EngineConfig::compensation_frames).
+    let compensation_frames = config.compensation_frames(voice_latency);
+    let compensation_ms = compensation_frames as f64 * 1000.0 / 48_000.0;
     // Path budget estimate (design values, not a measurement):
     // capture ring mean standing fill ~10 ms + engine block 5 ms
     // + plugin chain (voice) / compensation delay (live) + IPC
@@ -733,12 +756,10 @@ fn emit_latency(
                 "chain": chain_name,
             })).collect::<Vec<_>>(),
     }));
-    // Compensate live bus against voice plugin-chain latency + user
-    // offset. Master latency needs no compensation: it delays the
-    // voice and live destinations equally.
-    let compensation = voice_latency as usize
-        + (config.settings.latency_compensation_ms.max(0.0) * 48.0) as usize;
-    live_delay.set_delay_frames(compensation);
+    // Master latency needs no compensation: it delays every
+    // destination equally. The caller applies the returned
+    // frames to non-voice input delay lines.
+    compensation_frames
 }
 
 type PreloadResult = HashMap<String, (String, LoadedPlugin)>;
@@ -769,6 +790,11 @@ fn spawn_preload(
             let _com = vst3::init_com_sta();
             let mut loaded = HashMap::new();
             for (key, slot) in &needed {
+                // Breadcrumb before risky vendor load code: if the
+                // engine dies here, Electron can name this slot.
+                preload_events(serde_json::json!({
+                    "type": "plugin-loading", "slotId": slot.id,
+                }));
                 match vst3::load_plugin(slot) {
                     Ok(plugin) => {
                         loaded.insert(key.clone(), (slot_signature(slot), plugin));
@@ -862,10 +888,12 @@ fn audio_loop(
     // bumps neither the capture nor the chain version, so without
     // this check it only took effect on the next unrelated
     // capture/chain rebuild.
-    let mut applied_latency_compensation_ms: f32 = 0.0;
-    let mut live_delay = DelayLine::new(48_000);
-    // Direct (master-bypass) Discord portion gets its own delay
-    // state so it never shares the master-bound portion's line.
+    // Input-side latency compensation: one delay line per
+    // non-voice mixer input, all set to the same frames.
+    let mut applied_compensation_frames: usize = 0;
+    let mut input_delays: HashMap<String, DelayLine> = HashMap::new();
+    // endEdit state-capture debounce deadlines per slot id.
+    let mut state_capture_deadlines: HashMap<String, u64> = HashMap::new();
     let mut mixer_graph = MixerGraph::new();
     // Reused every 5 ms block (zeroed/refilled, never reallocated
     // after warm-up): graph output, graph inputs, capture blocks.
@@ -935,25 +963,22 @@ fn audio_loop(
             let guard = shared.lock().unwrap();
             (
                 guard.config.clone(),
-                guard.activity,
+                guard.activity.clone(),
                 guard.capture_version,
                 guard.chain_version,
             )
         };
 
         // Immediate setting: latency compensation applies on the
-        // next tick after a configure, even when nothing
-        // capture/chain-relevant changed. emit_latency also moves
-        // the live delay line and re-reports the path.
-        if config.settings.latency_compensation_ms != applied_latency_compensation_ms {
-            applied_latency_compensation_ms = config.settings.latency_compensation_ms;
-            emit_latency(
-                &chain,
-                &master_chain,
-                &config,
-                &events,
-                &mut live_delay,
-            );
+        // next tick after a configure (routing or offset change),
+        // even when nothing capture/chain-relevant changed.
+        {
+            let voice_latency: u32 =
+                chain.iter().map(|slot| slot.latency_samples()).sum();
+            if config.compensation_frames(voice_latency) != applied_compensation_frames {
+                applied_compensation_frames =
+                    emit_latency(&chain, &master_chain, &config, &events);
+            }
         }
 
         // Routing-aware capture need (track-off releases capture;
@@ -1073,7 +1098,7 @@ fn audio_loop(
                             }
                         }
                     }
-                    emit_latency(&chain, &master_chain, &config, &events, &mut live_delay);
+                    applied_compensation_frames = emit_latency(&chain, &master_chain, &config, &events);
                     // Slots added/re-pointed while this preload ran
                     // were not in its request list: queue them now
                     // instead of leaving them dry until the next
@@ -1162,7 +1187,7 @@ fn audio_loop(
                 mark_preload_loading(&mut chain, false, &needed);
                 mark_preload_loading(&mut master_chain, true, &needed);
             }
-            emit_latency(&chain, &master_chain, &config, &events, &mut live_delay);
+            applied_compensation_frames = emit_latency(&chain, &master_chain, &config, &events);
             if !needed.is_empty() && preload_rx.is_none() {
                 let needed_keys: Vec<String> =
                     needed.iter().map(|(key, _)| key.clone()).collect();
@@ -1210,7 +1235,59 @@ fn audio_loop(
             }
         }
         if latency_changed {
-            emit_latency(&chain, &master_chain, &config, &events, &mut live_delay);
+            applied_compensation_frames = emit_latency(&chain, &master_chain, &config, &events);
+        }
+
+        // Repeated process() failure: drop the instance (state
+        // captured on unload) and force a rebuild so preload
+        // loads a fresh one; dry audio keeps passing meanwhile.
+        if preload_rx.is_none()
+            && chain
+                .iter()
+                .chain(master_chain.iter())
+                .any(|slot| slot.needs_rebuild)
+        {
+            for slot in chain.iter_mut().chain(master_chain.iter_mut()) {
+                if slot.needs_rebuild {
+                    if let Some(plugin) = slot.plugin.as_mut() {
+                        plugin.request_state_capture();
+                    }
+                    slot.plugin = None;
+                    slot.failed = false;
+                    slot.process_failures = 0;
+                    slot.process_cooldown_blocks = 0;
+                    slot.needs_rebuild = false;
+                }
+            }
+            chain_version = u64::MAX;
+        }
+        // endEdit debounce: capture state ~800 ms after the last
+        // edit gesture, on the plug-in UI thread.
+        {
+            let now_ms = started.elapsed().as_millis() as u64;
+            for slot in chain.iter_mut().chain(master_chain.iter_mut()) {
+                if let Some(plugin) = slot.plugin.as_mut() {
+                    if plugin.take_state_dirty() {
+                        state_capture_deadlines
+                            .insert(slot.slot_id.clone(), now_ms + 800);
+                    }
+                }
+            }
+            let due: Vec<String> = state_capture_deadlines
+                .iter()
+                .filter(|(_, deadline)| now_ms >= **deadline)
+                .map(|(slot_id, _)| slot_id.clone())
+                .collect();
+            for slot_id in due {
+                state_capture_deadlines.remove(&slot_id);
+                for slot in chain.iter_mut().chain(master_chain.iter_mut()) {
+                    if slot.slot_id == slot_id {
+                        if let Some(plugin) = slot.plugin.as_mut() {
+                            plugin.request_state_capture();
+                        }
+                    }
+                }
+            }
         }
 
         // Editor requests (floating windows owned by this process).
@@ -1340,6 +1417,10 @@ fn audio_loop(
                     }
                     match slot.plugin.as_mut() {
                     Some(plugin) => {
+                        // Breadcrumb before vendor GUI creation.
+                        events(serde_json::json!({
+                            "type": "editor-opening", "slotId": slot_id,
+                        }));
                         if let Err(error) = plugin.open_editor(request.always_on_top, request.position) {
                             events(serde_json::json!({
                                 "type": "editor-failed",
@@ -1527,13 +1608,9 @@ fn audio_loop(
                     let left = peak_db_channel(&input_part, 0);
                     let right = peak_db_channel(&input_part, 1);
                     let strip = config.node_strip(source_id).unwrap_or_default();
-                    let routed = if config.routes.is_empty() {
-                        config.first_mixer_input_id() == Some(source_id.as_str())
-                    } else {
-                        config.routes.iter().any(|route| {
-                            route.enabled && !route.muted && route.from_id == *source_id
-                        })
-                    };
+                    let routed = config.routes.iter().any(|route| {
+                        route.enabled && !route.muted && route.from_id == *source_id
+                    });
                     source_levels.push((
                         std::borrow::Cow::Owned(source_id.clone()),
                         left,
@@ -1554,6 +1631,17 @@ fn audio_loop(
                 }
                 for (dst, src) in mixer_raw_block.iter_mut().zip(input_part.iter()) {
                     *dst = dsp::sanitize(*dst + *src);
+                }
+                // Input-side latency compensation (label-
+                // independent): non-voice inputs are delayed to
+                // align with the voice chain, whatever label
+                // they route to. Meters/silence above stay raw.
+                if applied_compensation_frames > 0 {
+                    let delay = input_delays
+                        .entry(source_id.clone())
+                        .or_insert_with(|| DelayLine::new(96_000));
+                    delay.set_delay_frames(applied_compensation_frames);
+                    delay.process(&mut input_part);
                 }
                 if let Some(input) = graph_inputs.get_mut(source_id.as_str()) {
                     input.copy_from_slice(&input_part);
@@ -1629,21 +1717,20 @@ fn audio_loop(
             }
         }
         // Double prevention: while a direct track sounds, sends
-        // from the same output stay out of buses/master. Screen
-        // direct suppresses every mixer input; audio share
-        // suppresses only mixer inputs capturing the designated
-        // output (other inputs keep sounding).
-        let suppress_source_ids: Vec<String> = if activity.screen_share_audio_direct {
-            config
-                .mixer_inputs
-                .iter()
-                .map(|input| input.source_id.clone())
-                .collect()
-        } else if share_direct_live {
-            config.audio_share_suppressed_source_ids()
-        } else {
-            Vec::new()
-        };
+        // from the SAME output stay out of buses/master. Screen
+        // direct suppresses only the input capturing its output
+        // identity (unknown identity suppresses nothing); audio
+        // share suppresses only its designated output. Other
+        // inputs keep capturing and sounding.
+        let mut suppress_source_ids =
+            config.screen_share_suppressed_source_ids(&activity);
+        if share_direct_live {
+            for id in config.audio_share_suppressed_source_ids() {
+                if !suppress_source_ids.contains(&id) {
+                    suppress_source_ids.push(id);
+                }
+            }
+        }
 
         // Voice-mic mute gate (PTT excluded) applies while any
         // send destination is live; a mic test alone (no
@@ -1682,33 +1769,29 @@ fn audio_loop(
         // Canonical output form (share audio exempt):
         //   track Out -> MasterIN -> ONE MASTER (mute/fader ->
         //   inserts A-E, one instance per slot) -> Master OUT
-        //   -> split to Voice / Mix / Monitor.
+        //   -> split to Voice / Mix.
         // Out·Voice and Out·Live are changeable routing labels
         // into that one master, never source-kind hardcode and
-        // no longer separate processing partitions. The Live
-        // component is latency-delayed before the union so it
-        // aligns with the voice chain; the union is processed
-        // exactly once, then split: Voice = mono fold of Master
-        // OUT, Mix/Live = stereo Master OUT, Discord = Master
-        // OUT, mic-test return / master meter = Master OUT, and
-        // Monitor = pre-PTT Master OUT split plus cue-exclusive
-        // Out·Monitor audio (never transmitted, never doubled).
-        let mut live_component = graph_out.master_live.clone();
-        live_delay.process(&mut live_component);
+        // no longer separate processing partitions. Latency
+        // compensation already happened input-side; the union
+        // is processed exactly once, then split: Voice = mono
+        // fold of Master OUT, Mix/Live = stereo Master OUT,
+        // Discord = Master OUT, mic-test / master meter =
+        // Master OUT. Monitor is the graph monitor component
+        // (below), never a second master instance.
         let mut master_out = graph_out.master_voice.clone();
-        for (dst, src) in master_out.iter_mut().zip(live_component.iter()) {
+        for (dst, src) in master_out.iter_mut().zip(graph_out.master_live.iter()) {
             *dst = dsp::sanitize(*dst + *src);
         }
         apply_master_stage(&mut master_chain, &mut master_out, &config, activity.meters_visible, &events);
         clamp_output(&mut master_out);
-        // Pre-PTT Monitor split of the processed master.
-        let monitor_split = master_out.clone();
         // PTT behind the master: gate Master OUT once so Fluxer
         // Voice, Mix/Live, Discord, mic-test return and the
         // master meter all carry the gated signal while a send
         // is live. Mic test alone stays audible (checking
         // without holding PTT); the Monitor split/cue and direct
         // share are separate paths and are not gated here.
+        // Monitor (graph component) is pre-PTT by construction.
         let send_live =
             activity.in_call || activity.live_sharing || activity.discord_sending;
         apply_push_to_talk_gate_for_send(
@@ -1763,18 +1846,24 @@ fn audio_loop(
                 encode_pcm_frame(253, 2, discord_seq.fetch_add(1, Ordering::SeqCst) as u32, &master_tap, &mut frame_bytes);
             }
         }
-        // Local Monitor (bus 254): pre-PTT processed-master split
-        // plus cue-exclusive Out·Monitor audio; emitted only
-        // while routed and audio activity is live. Cue audio
-        // reaches neither voice output, and a transmitted source
-        // is heard here exactly once via the split.
+        // Local Monitor (bus 254): graph monitor component
+        // (every Out·Monitor send, gain/pan/mute effective,
+        // transmitting sources included) scaled by master
+        // mute/fader only, pre-PTT so PTT-closed monitoring
+        // continues. No master inserts here: the single master
+        // instance already processed the transmitted union.
         let has_monitor_route = config.routes.iter().any(|r| {
-            r.enabled && !r.muted && r.destination() == "local-monitor"
+            r.enabled && r.destination() == "local-monitor"
         });
         if has_monitor_route && activity.any_audio() {
-            let mut monitor_mix = monitor_split;
-            for (dst, src) in monitor_mix.iter_mut().zip(graph_out.monitor_cue.iter()) {
-                *dst = dsp::sanitize(*dst + *src);
+            let mut monitor_mix = graph_out.monitor_cue.clone();
+            if config.master_muted {
+                monitor_mix.fill(0.0);
+            } else {
+                let gain = fader_gain_db(config.master_gain_db);
+                for sample in monitor_mix.iter_mut() {
+                    *sample = dsp::sanitize(*sample * gain);
+                }
             }
             clamp_output(&mut monitor_mix);
             encode_pcm_frame(254, 2, local_monitor_seq.fetch_add(1, Ordering::SeqCst) as u32, &monitor_mix, &mut frame_bytes);
@@ -2202,6 +2291,9 @@ fn rebuild_chain(
                 held_builtin_in_db: -120.0,
                 held_builtin_out_db: -120.0,
                 held_builtin_gate_open: None,
+                process_failures: 0,
+                process_cooldown_blocks: 0,
+                needs_rebuild: false,
             })
             .collect();
     }
@@ -2226,6 +2318,9 @@ fn rebuild_chain(
                 held_builtin_in_db: -120.0,
                 held_builtin_out_db: -120.0,
                 held_builtin_gate_open: None,
+                process_failures: 0,
+                process_cooldown_blocks: 0,
+                needs_rebuild: false,
             };
             if !slot.enabled {
                 // Inactive: unloaded, CPU released, state kept in
@@ -2422,6 +2517,17 @@ fn rebuild_all_chains(
     (chain, master_chain)
 }
 
+/// Consecutive process() failures before a fresh instance is
+/// loaded via chain rebuild.
+const PROCESS_FAILURE_REBUILD_AFTER: u32 = 5;
+
+/// Dry cooldown before retrying a failed process(): 1 s, 2 s,
+/// 4 s, 8 s, capped at 30 s (5 ms blocks).
+fn process_retry_cooldown_blocks(failures: u32) -> u32 {
+    let shift = failures.saturating_sub(1).min(5);
+    (200u32 << shift).min(6000)
+}
+
 /// Run one block through an insert chain (built-in DSP nodes and
 /// VST3 instances mixed, bypass/inactive/failed slots pass dry).
 /// Shared by the voice chain and the single master chain.
@@ -2473,6 +2579,18 @@ fn process_chain(chain: &mut [ChainSlot], block: &mut [f32], meters_visible: boo
             }
             continue;
         }
+        // process() failure recovery: dry bypass with an
+        // exponential cooldown, then retry the same instance;
+        // repeated failure requests a rebuild (fresh instance).
+        // A non-OK tresult is NOT a confirmed crash and never
+        // blacklists from here.
+        if slot.failed && slot.plugin.is_some() {
+            if slot.process_cooldown_blocks > 0 {
+                slot.process_cooldown_blocks -= 1;
+                continue;
+            }
+            slot.failed = false; // cooldown elapsed: retry below
+        }
         if !slot.failed {
             if let Some(plugin) = slot.plugin.as_mut() {
                 let processed = plugin.process(block);
@@ -2480,19 +2598,24 @@ fn process_chain(chain: &mut [ChainSlot], block: &mut [f32], meters_visible: boo
                 if meters_visible {
                     slot.diag_out_db = peak_db_channel(block, 0).max(peak_db_channel(block, 1));
                 }
-                if !processed {
-                    // A non-OK tresult from process() is NOT a
-                    // confirmed crash (many plug-ins return
-                    // kResultFalse for host-contract reasons).
-                    // Bypass this slot dry, keep the instance
-                    // for its editor, and never blacklist from
-                    // here; only a process death naming the
-                    // slot can do that.
+                if processed {
+                    slot.process_failures = 0;
+                } else {
                     slot.failed = true;
+                    slot.process_failures += 1;
+                    slot.process_cooldown_blocks =
+                        process_retry_cooldown_blocks(slot.process_failures);
+                    if slot.process_failures >= PROCESS_FAILURE_REBUILD_AFTER {
+                        slot.needs_rebuild = true;
+                    }
                     events(serde_json::json!({
                         "type": "load-failed",
                         "slotId": slot.slot_id,
-                        "reason": "process() returned failure (stage=process); slot bypassed dry, editor still available, not blacklisted",
+                        "reason": format!(
+                            "process() returned failure (stage=process, attempt {}); slot bypassed dry, retrying with backoff{}, not blacklisted",
+                            slot.process_failures,
+                            if slot.needs_rebuild { ", rebuilding instance" } else { "" }
+                        ),
                     }));
                 }
             }
@@ -2540,6 +2663,9 @@ mod editor_slot_tests {
             held_builtin_in_db: -120.0,
             held_builtin_out_db: -120.0,
             held_builtin_gate_open: None,
+            process_failures: 0,
+            process_cooldown_blocks: 0,
+            needs_rebuild: false,
         }];
         assert!(ensure_editor_chain_slot(&mut chain, &config.slots, 16, "new"));
         assert_eq!(chain.iter().map(|s| s.slot_id.as_str()).collect::<Vec<_>>(), ["old", "new"]);
@@ -2547,6 +2673,43 @@ mod editor_slot_tests {
         // Idempotent: a retry never duplicates the slot.
         assert!(ensure_editor_chain_slot(&mut chain, &config.slots, 16, "new"));
         assert_eq!(chain.len(), 2);
+    }
+
+    #[test]
+    fn chain_key_capacity_counts_wells_before_empty_removal() {
+        // 5 master wells (2 empty) + a 6th real slot: the 6th is
+        // past capacity and must not appear in the chain key
+        // (changing it must not rebuild), mirroring parse_slots.
+        let profile = |sixth: &str| {
+            serde_json::json!({
+                "masterInserts": [
+                    {"id":"a","path":"C:/a.vst3","classId":"A","enabled":true},
+                    {"id":"empty-1","empty":true},
+                    {"id":"b","path":"C:/b.vst3","classId":"B","enabled":true},
+                    {"id":"empty-2","empty":true},
+                    {"id":"c","path":"C:/c.vst3","classId":"C","enabled":true},
+                    {"id":"f","path":sixth,"classId":"F","enabled":true}
+                ]
+            })
+        };
+        assert_eq!(
+            chain_key(&profile("C:/f.vst3"), false, true),
+            chain_key(&profile("C:/other.vst3"), false, true)
+        );
+        let config = EngineConfig::from_profile(&profile("C:/f.vst3"));
+        assert_eq!(
+            config.master_slots.iter().map(|slot| slot.id.as_str()).collect::<Vec<_>>(),
+            ["a", "b", "c"]
+        );
+    }
+
+    #[test]
+    fn process_failure_cooldown_backs_off_and_rebuilds() {
+        assert_eq!(process_retry_cooldown_blocks(1), 200);
+        assert_eq!(process_retry_cooldown_blocks(2), 400);
+        assert_eq!(process_retry_cooldown_blocks(3), 800);
+        assert_eq!(process_retry_cooldown_blocks(10), 6000);
+        assert_eq!(PROCESS_FAILURE_REBUILD_AFTER, 5);
     }
 
     #[test]
@@ -2797,6 +2960,9 @@ mod editor_slot_tests {
             held_builtin_in_db: -120.0,
             held_builtin_out_db: -120.0,
             held_builtin_gate_open: None,
+            process_failures: 0,
+            process_cooldown_blocks: 0,
+            needs_rebuild: false,
         }];
         // Bypass on + new threshold: same processor instance, flag set.
         let bypassed_config = EngineConfig::from_profile(&profile(true, -10.0));
