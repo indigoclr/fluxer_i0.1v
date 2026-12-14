@@ -39,7 +39,6 @@ import {useLocalCopyPreview} from '@app/features/favorites/hooks/useLocalCopyPre
 import type {FavoriteItem} from '@app/features/favorites/models/FavoriteItem';
 import FavoritesCopies from '@app/features/favorites/state/FavoritesCopies';
 import {favoritesGifEntries} from '@app/features/favorites/utils/FavoriteTargets';
-import QuickSwitcher from '@app/features/search/state/QuickSwitcher';
 import {Button} from '@app/features/ui/button/Button';
 import {Scroller, type ScrollerHandle} from '@app/features/ui/components/Scroller';
 import FocusRing from '@app/features/ui/focus_ring/FocusRing';
@@ -672,7 +671,7 @@ export const FavoritesGrid = observer(
 			(entry: GridEntry, _index: number, laneWidth: number) => Math.round(laneWidth * tileAspect(entry.item)),
 			[],
 		);
-		const checkSuspension = useCallback(() => QuickSwitcher.isOpen || latest.current.suspended, []);
+		const checkSuspension = useCallback(() => latest.current.suspended, []);
 		const selectItemKey = useCallback((itemKey: string) => {
 			const item = latest.current.itemByKey.get(itemKey);
 			if (item) latest.current.onActivate(item, false);
