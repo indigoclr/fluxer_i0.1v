@@ -2208,7 +2208,7 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 	}, [loadShareInputs]);
 	// Plugin catalog for insert picker: scan expands WaveShell into
 	// individual plugins (name+classId); never insert shell generically.
-	interface FoundPluginLike {name: string; path: string; classId?: string | null; category?: string | null; moduleName?: string; isWaveShell?: boolean; vendor?: string|null; authorization?: {status:string;source:string;detail:string;guidance:string}; scanError?: string | null; blacklistCandidate?: boolean}
+	interface FoundPluginLike {name: string; path: string; classId?: string | null; category?: string | null; moduleName?: string; isWaveShell?: boolean; vendor?: string|null; authorization?: {status:string;source:string;detail:string;guidance:string}; scanError?: string | null; blacklistCandidate?: boolean; scanDiagnostics?: string}
 	const [pluginCatalog, setPluginCatalog] = useState<Array<FoundPluginLike>>([]);
 	const [pluginLoading, setPluginLoading] = useState(false);
 	const [pluginError, setPluginError] = useState<string | null>(null);
@@ -2294,7 +2294,7 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 					disabled: false,
 					scanError: pl.scanError ?? undefined,
 					retryScan: pl.isWaveShell === true && pl.classId == null && pl.scanError != null,
-					reason: pl.scanError ?? (isBlacklisted(pl) ? 'ブラックリスト登録済み（選択すると解除して再試行します。シェル全体は有効）' : (pl.authorization?.guidance ?? undefined)),
+					reason: (pl.scanError ? `${pl.scanError}${pl.scanDiagnostics ? ` [診断: ${pl.scanDiagnostics}]` : ''}` : undefined) ?? (isBlacklisted(pl) ? 'ブラックリスト登録済み（選択すると解除して再試行します。シェル全体は有効）' : (pl.authorization?.guidance ?? undefined)),
 				};
 			})
 			.sort((a, b) => a.category.localeCompare(b.category) || a.name.localeCompare(b.name)),
