@@ -876,7 +876,7 @@ function DiscordModeScreen() {
 							{hasToken ? (tokenDecryptable === false ? 'トークン保存済み（復号不可。再入力してください）' : 'トークン保存済み') : 'トークン未保存'}
 							{loggedIn ? ` ／ ログイン中: ${botName}${bot?.botUsername ? `（@${bot.botUsername}）` : ''}` : ' ／ 未ログイン'}
 						</p>
-						<p className={styles.note}>トークンはsafeStorageで暗号化保存され、再表示・平文保存・ログ出力されません。オンラインはアプリ起動中のみ、表示はオフライン固定です。</p>
+						<p className={styles.note}>トークンは暗号化保存。再表示・平文・ログなし。表示はオフライン固定。</p>
 						<label className={styles.label}>Botトークン
 							<input className={styles.input} type="password" autoComplete="off" placeholder="トークンを貼り付け"
 								value={tokenDraft} onChange={(event) => setTokenDraft(event.target.value)} data-flx="discord.settings.token" />
@@ -910,7 +910,7 @@ function DiscordModeScreen() {
 						</div>
 						<details className={styles.details} data-flx="discord.settings.direct-ids">
 							<summary>詳細（IDを直接指定）</summary>
-							<p className={styles.note}>通常は不要です。サーバーとチャンネルは一覧から名前で選べます。招待URL用のアプリケーションIDは接続テストで自動保存されます。</p>
+							<p className={styles.note}>通常不要。一覧から名前で選択。アプリIDは接続テストで自動保存。</p>
 							{(manualGuildId || manualVoiceId) && (
 								<p className={styles.note} role="status">
 									現在の指定: {guilds.find((guild) => guild.id === manualGuildId)?.name ?? 'サーバー未特定'}
@@ -951,7 +951,7 @@ function DiscordModeScreen() {
 				{settingsCategory === 'invite' && (
 					<section className={styles.card} data-flx="discord.settings.invite">
 						<h3 className={styles.settingsTitle}>招待</h3>
-						<p className={styles.note}>最小権限プリセットで招待URLを生成します。管理者権限は要求しません。</p>
+						<p className={styles.note}>最小権限で招待URL生成。管理者権限なし。</p>
 						<label className={styles.label}>プリセット
 							<select className={styles.select} value={invitePreset} onChange={(event) => setInvitePreset(event.target.value)} data-flx="discord.settings.invite-preset">
 								<option value="basic">基本（表示・送信・履歴・接続・発言）</option>
@@ -963,7 +963,7 @@ function DiscordModeScreen() {
 							<button type="button" className={styles.button}
 								onClick={() => void api.discordInviteUrl(appId || bot?.applicationId || '', invitePreset).then((result) => {
 									if (result.ok) setInviteUrl(result.url ?? '');
-									else say(result.error ?? '招待URLを生成できません。先に接続テストしてください。', false);
+									else say(result.error ?? '生成不可。先に接続テスト。', false);
 								})} data-flx="discord.settings.invite-url">招待URLを表示</button>
 							{inviteUrl !== '' && (
 								<button type="button" className={styles.button}
@@ -985,20 +985,20 @@ function DiscordModeScreen() {
 										.then((ok) => { if (ok) say(event.target.checked ? '通知を受け取ります。' : '通知を止めました。'); });
 								}} data-flx="discord.settings.notifications-toggle" /> 通知を常時受け取る</span>
 						</label>
-						<p className={styles.note}>トークン保存時はアプリ起動中に自動ログインし、メンション／Bot DM／ボイス参加をDiscordモード外でも通知します。ボイス参加・送信・投稿は明示操作のみです。明示切断で自動ログインは止まります。</p>
+						<p className={styles.note}>起動中は自動ログインし通知。参加・送信・投稿は明示操作のみ。切断で自動ログイン停止。</p>
 					</section>
 				)}
 				{settingsCategory === 'guide' && (
 					<section className={styles.card} data-flx="discord.settings.guide">
 						<h3 className={styles.settingsTitle}>案内</h3>
 						<ol className={styles.guide}>
-							<li>Discord Developer Portal で New Application を作成します。</li>
-							<li>Bot タブで Add Bot し、Reset Token でトークンを発行してコピーします。</li>
-							<li>「接続」にトークンを貼り付けて保存し、接続テストを行います。</li>
-							<li>「招待」で招待URLを生成し、ブラウザで開いてBotをサーバーへ追加します。</li>
-							<li>特権インテント（GuildMembers／GuildPresences／MessageContent）は要求しません。未承認で要求するとログイン自体が失敗するためです。必要ならDeveloper Portalで有効化してください。</li>
-							<li>Botはフレンド一覧・自分のDM・グループDMを扱えません。1:1は同じサーバーのユーザーへのBot DMのみです。</li>
-							<li>一時チャット／一時サーバーは作りません。操作はBot参加＋権限のあるサーバー内のみです。</li>
+							<li>Developer Portalでアプリ作成。</li>
+							<li>Bot追加→Reset Tokenをコピー。</li>
+							<li>「接続」に貼付・保存・テスト。</li>
+							<li>「招待」URLでBotをサーバーへ追加。</li>
+							<li>特権インテントは未要求（未承認要求はログイン失敗）。必要ならPortalで有効化。</li>
+							<li>フレンド・自分のDM・グループDM不可。1:1は同サーバーへのBot DMのみ。</li>
+							<li>一時チャット／サーバーなし。操作は参加＋権限のあるサーバー内のみ。</li>
 						</ol>
 					</section>
 				)}
