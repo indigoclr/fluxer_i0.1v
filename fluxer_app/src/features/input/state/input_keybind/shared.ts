@@ -341,7 +341,7 @@ export const TOGGLE_VOICE_ACTIVITY_DESCRIPTOR = msg({
 	comment: 'Keyboard shortcut action label shown in the shortcuts list and keybind editor. Keep short, sentence case.',
 });
 export const TOGGLE_CAMERA_DESCRIPTOR = msg({
-	message: 'Toggle camera',
+	message: 'Open camera (screen-share picker)',
 	comment: 'Keyboard shortcut action label shown in the shortcuts list and keybind editor. Keep short, sentence case.',
 });
 export const SWITCH_VOICE_CHANNEL_DESCRIPTOR = msg({
