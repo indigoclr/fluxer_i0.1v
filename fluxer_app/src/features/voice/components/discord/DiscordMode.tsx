@@ -28,6 +28,14 @@ import {clsx} from 'clsx';
 import {useCallback, useEffect, useRef, useState} from 'react';
 import {createPortal} from 'react-dom';
 
+// Layout is user state: section collapse choices persist across restarts.
+function persistedDetailsOpen(key: string): boolean {
+	try {return window.localStorage.getItem(`fluxer-discord-details-${key}`) === '1';} catch {return false;}
+}
+function persistDetailsOpen(key: string, event: {currentTarget: HTMLDetailsElement}): void {
+	try {window.localStorage.setItem(`fluxer-discord-details-${key}`, event.currentTarget.open ? '1' : '0');} catch { /* layout persistence is best-effort */ }
+}
+
 interface DiscordActionResult<T> {
 	ok: boolean;
 	error?: string;
@@ -664,7 +672,7 @@ function DiscordModeScreen() {
 						</label>
 					)}
 					{members.length > 0 && (
-						<details className={styles.details} data-flx="discord.mode.members-details"><summary>メンバー {members.length}</summary>
+						<details className={styles.details} open={persistedDetailsOpen('members')} onToggle={(e) => persistDetailsOpen('members', e)} data-flx="discord.mode.members-details"><summary>メンバー {members.length}</summary>
 						<p className={styles.note} data-flx="discord.mode.members">
 							メンバー:{' '}
 							{members
@@ -679,7 +687,7 @@ function DiscordModeScreen() {
 						</p></details>
 					)}
 					{overview != null && (
-						<details className={styles.details}><summary>ロール・絵文字・招待</summary>
+						<details className={styles.details} open={persistedDetailsOpen('overview')} onToggle={(e) => persistDetailsOpen('overview', e)}><summary>ロール・絵文字・招待</summary>
 							<p className={styles.note} data-flx="discord.mode.overview">
 								ロール: {overview.roles.map((role) => role.name).join('、') || 'なし'} ／ 絵文字:{' '}
 								{overview.emojis.map((emoji) => emoji.name).join('、') || 'なし'} ／ イベント:{' '}
@@ -932,7 +940,7 @@ function DiscordModeScreen() {
 							</button>
 						</section>
 
-						<details className={styles.details} data-flx="discord.mode.moderation">
+						<details className={styles.details} open={persistedDetailsOpen('moderation')} onToggle={(e) => persistDetailsOpen('moderation', e)} data-flx="discord.mode.moderation">
 							<summary className={styles.cardTitle}>メンバー</summary>
 							<label className={styles.label}>
 								メンバー
@@ -1084,7 +1092,7 @@ function DiscordModeScreen() {
 							</div>
 						</details>
 
-						<details className={styles.details} data-flx="discord.mode.channels">
+						<details className={styles.details} open={persistedDetailsOpen('channels')} onToggle={(e) => persistDetailsOpen('channels', e)} data-flx="discord.mode.channels">
 							<summary className={styles.cardTitle}>チャンネル</summary>
 							<div className={styles.row}>
 								<label className={styles.label}>
@@ -1214,7 +1222,7 @@ function DiscordModeScreen() {
 							)}
 						</details>
 
-						<details className={styles.details} data-flx="discord.mode.dm">
+						<details className={styles.details} open={persistedDetailsOpen('dm')} onToggle={(e) => persistDetailsOpen('dm', e)} data-flx="discord.mode.dm">
 							<summary className={styles.cardTitle}>DM</summary>
 							<label className={styles.label}>
 								ユーザーID
@@ -1257,9 +1265,8 @@ function DiscordModeScreen() {
 						</details>
 					</>
 				)}
-				<details className={styles.card} data-flx="discord.mode.bridge">
+				<details className={styles.card} open={persistedDetailsOpen('bridge')} onToggle={(e) => persistDetailsOpen('bridge', e)} data-flx="discord.mode.bridge">
 					<summary className={styles.cardTitle}>ブリッジ</summary>
-					<p className={styles.hint}>明示した対応付けのみ中継。既定なし。アプリ起動中のみ。</p>
 					<div className={styles.row}>
 						<input className={styles.input} placeholder="DiscordチャンネルID" id="bridge-discord" />
 						<input className={styles.input} placeholder="FluxerチャンネルID" id="bridge-fluxer" />
