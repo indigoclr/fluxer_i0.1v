@@ -5,16 +5,15 @@ import {
 	type DesktopTroubleshootingSettings,
 	type DesktopWindowBehaviorSettings,
 	getDesktopWindowBehaviorSettings,
-	isMonochromeTrayIconTone,
 	rememberInstanceProductName,
 	setDesktopWindowBehaviorSettings,
 	setPrebootTheme,
 } from '@electron/common/DesktopConfig';
 import type {
+	AccountMenuRuntimeStatePayload,
 	ClipboardWriteFileResult,
 	DownloadFileResult,
 	MediaAccessType,
-	TrayPresenceStatus,
 } from '@electron/common/Types';
 import {DesktopBrowserHandoff} from '@electron/main/BrowserHandoff';
 import {hasEnabledBlinkFeature, MIDDLE_CLICK_AUTOSCROLL_BLINK_FEATURE} from '@electron/main/ChromiumRuntime';
@@ -24,12 +23,7 @@ import {createDesktopAppStorageIpcRoutes} from '@electron/main/DesktopAppStorage
 import {getLaunchDesktopTroubleshootingSettings} from '@electron/main/DesktopDebugInfo';
 import {cleanupDesktopInstanceCertificateHandlers} from '@electron/main/DesktopInstanceCertificatesIpc';
 import {cleanupDesktopRuntimeConfigHandlers} from '@electron/main/DesktopRuntimeConfigIpc';
-import {
-	applyDesktopWindowBehaviorSettings,
-	desktopTrayChangePendingRestart,
-	setDesktopTrayUnreadBadge,
-	updateTrayRuntimeState,
-} from '@electron/main/DesktopTray';
+import {updateAccountMenuRuntimeState} from '@electron/main/DesktopAccountMenu';
 import {registerFavoritesCopiesHandlers} from '@electron/main/FavoritesCopiesIpc';
 import {DownloadChecksumError} from '@electron/main/FileDownloads';
 import {getGatewayOriginRegistry} from '@electron/main/GatewayOriginRegistry';
@@ -100,7 +94,6 @@ import {
 	QUICK_CSS_EDITOR_WINDOW_KEY,
 	setQuickCssEditorAlwaysOnTop,
 	setVoicePopoutAlwaysOnTop,
-	showWindow,
 } from '@electron/main/Window';
 import {isWindowShown} from '@electron/main/WindowShown';
 import {refreshWindowsBadgeOverlay, setWindowsBadgeOverlay} from '@electron/main/WindowsBadge';
@@ -111,43 +104,16 @@ import {isObjectLike as isRecord} from '@fluxer/record_utils/src/RecordGuards';
 import {app, BrowserWindow, clipboard, dialog, ipcMain, powerMonitor, shell, systemPreferences} from 'electron';
 import log from 'electron-log';
 
-interface TrayRuntimeStateUpdate {
-	voiceConnected?: boolean;
-	voiceChannelLabel?: string | null;
-	selfMute?: boolean;
-	selfDeaf?: boolean;
-	presenceStatus?: TrayPresenceStatus | null;
-	buildInfo?: string | null;
-}
-
 function normalizeDesktopWindowBehaviorUpdate(value: unknown): Partial<DesktopWindowBehaviorSettings> {
 	if (!isRecord(value)) {
 		return {};
 	}
 	const update: Partial<DesktopWindowBehaviorSettings> = {};
-	if (typeof value.showTrayIcon === 'boolean') {
-		update.showTrayIcon = value.showTrayIcon;
-	}
-	if (typeof value.coloredTrayIcon === 'boolean') {
-		update.coloredTrayIcon = value.coloredTrayIcon;
-	}
-	if (isMonochromeTrayIconTone(value.monochromeTrayIconTone)) {
-		update.monochromeTrayIconTone = value.monochromeTrayIconTone;
-	}
 	if (typeof value.darkTaskbarBadge === 'boolean') {
 		update.darkTaskbarBadge = value.darkTaskbarBadge;
 	}
 	if (typeof value.unreadLauncherBadge === 'boolean') {
 		update.unreadLauncherBadge = value.unreadLauncherBadge;
-	}
-	if (typeof value.minimizeToTray === 'boolean') {
-		update.minimizeToTray = value.minimizeToTray;
-	}
-	if (typeof value.closeToTray === 'boolean') {
-		update.closeToTray = value.closeToTray;
-	}
-	if (typeof value.startMinimized === 'boolean') {
-		update.startMinimized = value.startMinimized;
 	}
 	if (typeof value.useNativeTitleBar === 'boolean') {
 		update.useNativeTitleBar = value.useNativeTitleBar;
@@ -193,7 +159,6 @@ function applyUnreadBadge(badge: number): void {
 	} else {
 		app.setBadgeCount(launcherBadgeCount(badge));
 	}
-	setDesktopTrayUnreadBadge(badge);
 }
 
 export function registerIpcHandlers(): void {
@@ -262,10 +227,13 @@ export function registerIpcHandlers(): void {
 		releaseStreamingPriority();
 	});
 	ipcMain.handle('streaming-priority-get-diagnostics', () => getStreamingPriorityDiagnostics());
-	ipcMain.on('tray-runtime-state-update', (event, state: unknown) => {
+	ipcMain.on('account-menu-runtime-state-update', (event, state: unknown) => {
 		if (!state || typeof state !== 'object') return;
-		const update = state as TrayRuntimeStateUpdate;
-		updateTrayRuntimeState(update, event.sender.id);
+		const update = state as Partial<AccountMenuRuntimeStatePayload>;
+		updateAccountMenuRuntimeState(
+			{hidePersonalInformation: update.hidePersonalInformation === true},
+			event.sender.id,
+		);
 	});
 	ipcMain.on(DESKTOP_DIRECT_MESSAGES_AVAILABLE_CHANNEL, (event, available: unknown) => {
 		if (typeof available !== 'boolean' || !isPrivilegedRendererDocumentSender(event)) return;
@@ -317,11 +285,7 @@ export function registerIpcHandlers(): void {
 		}
 	});
 	ipcMain.handle('desktop-window-behavior-pending-restart', (): boolean => {
-		return (
-			desktopTrayChangePendingRestart() ||
-			desktopUseNativeTitleBarPendingRestart() ||
-			desktopTransparencyPendingRestart()
-		);
+		return desktopUseNativeTitleBarPendingRestart() || desktopTransparencyPendingRestart();
 	});
 	ipcMain.handle('desktop-app-relaunch', (): void => {
 		relaunchAndExit();
@@ -329,15 +293,8 @@ export function registerIpcHandlers(): void {
 	registerThemeLocalFileHandlers(getMainWindow);
 	ipcMain.handle('desktop-window-behavior-set', (_event, settings: unknown): DesktopWindowBehaviorSettings => {
 		const nextSettings = setDesktopWindowBehaviorSettings(normalizeDesktopWindowBehaviorUpdate(settings));
-		applyDesktopWindowBehaviorSettings();
 		refreshWindowsBadgeOverlay(getMainWindow());
 		if (process.platform === 'linux') setLinuxLauncherBadge(launcherBadgeCount(lastUnreadBadge));
-		if (!nextSettings.showTrayIcon) {
-			const mainWindow = getMainWindow();
-			if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.isVisible()) {
-				showWindow();
-			}
-		}
 		if (!nextSettings.rememberWindowState) {
 			clearSavedWindowBounds();
 		}
@@ -352,7 +309,6 @@ export function registerIpcHandlers(): void {
 	ipcMain.on('window-minimize', (event) => {
 		const win = BrowserWindow.fromWebContents(event.sender);
 		if (!win) return;
-		// No minimize-to-tray in the portable build (2026-12-14).
 		win.minimize();
 	});
 	ipcMain.on('window-maximize', (event) => {
