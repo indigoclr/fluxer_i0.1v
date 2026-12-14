@@ -11,15 +11,19 @@ import type {DawShareConfig, DawShareInputKind} from '@electron/studio/Types';
  *
  * - Windows: WASAPI loopback only hears shared-mode rendering. DAW
  *   on an exclusive ASIO driver is inaudible to it; the ASIO driver's own
- *   loopback input channels (when it offers them), a hardware loopback or a
- *   hardware loopback are the working routes.
+ *   loopback input channels (when it offers them) or a hardware
+ *   loopback are the working routes. Fluxer only ever opens shared-mode
+ *   streams: it never takes the device exclusively from a running DAW
+ *   and never changes the DAW's sample rate.
  * - macOS: ScreenCaptureKit can capture an app's audio on supported OS
  *   versions with screen-recording permission. CoreAudio alone does not
  *   loop back another app; otherwise use a hardware loopback.
  * - Linux: PipeWire sink monitors or JACK ports.
  *
- * A VST3 "DAW send" plugin is an optional extra for VST3 hosts; DAW
- * cannot load VST3, so it is never presented as a DAW route.
+ * A VST3 "DAW send" plugin is an optional extra for VST3 hosts.
+ * Hosting the same plug-in in Fluxer while the DAW runs it can consume
+ * an extra licence seat; scanning only runs on explicit user action so
+ * it never competes with DAW work uninvited.
  */
 
 export interface DawShareInputOption {
@@ -79,7 +83,7 @@ export const DAW_SHARE_INPUT_OPTIONS: ReadonlyArray<DawShareInputOption> = Objec
 		label: 'DAW send plugin (VST3 hosts only)',
 		platforms: ['win32', 'darwin', 'linux'],
 		hearsExclusiveDaw: true,
-		note: 'Optional extra for VST3-capable DAWs. DAW cannot load VST3; do not use this as a DAW route.',
+		note: 'Optional extra for VST3-capable DAWs. Note: running the same plug-in in Fluxer and the DAW at once can consume an extra licence seat.',
 	},
 ]);
 
