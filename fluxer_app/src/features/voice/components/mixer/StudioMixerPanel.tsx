@@ -38,16 +38,13 @@ export {
 	mixerPanelMinHeightPx,
 } from '@app/features/voice/components/mixer/MixerHistory';
 import {
-	AUDIO_SHARE_OUTPUT_GROUPS,
-	audioShareOutputCandidates,
-	audioShareOutputValue,
-	parseAudioShareOutput,
-	toAudioShareOutputSelection,
-	type AudioShareOutputCandidate,
-} from '@app/features/voice/components/mixer/AudioShareOutput';
+	AudioShareOutputSelect,
+	useAudioShareOutputCandidates,
+} from '@app/features/voice/components/mixer/AudioShareControl';
+import {audioShareIsActive, parseAudioShareOutput} from '@app/features/voice/components/mixer/AudioShareOutput';
 import Keybind from '@app/features/input/state/InputKeybind';
 import {observeDynamicDisplay} from '@app/features/voice/studio/DynamicDisplayVisibility';
-import {applyProfilePatch, flushDeferredProfileSave, profilePatch, saveProfilePatch} from '@app/features/voice/studio/ProfilePatch';
+import {applyProfilePatch, AUDIO_SHARE_PROFILE_EVENT, flushDeferredProfileSave, profilePatch, saveProfilePatch} from '@app/features/voice/studio/ProfilePatch';
 import {loadStudioUiState, patchStudioUiState} from '@app/features/voice/studio/StudioUiState';
 import {formatKeyCombo} from '@app/features/input/utils/KeybindUtils';
 import styles from '@app/features/voice/components/mixer/StudioMixerPanel.module.css';
@@ -449,29 +446,10 @@ const MixerHistoryButtons = observer(
 
 function StudioMixerPanel() {
 	const [profile, setProfile] = useState<StudioProfile | null>(null);
-	// Designated-output candidates for audio share (output device /
-	// app output / IF loopback pair), enumerated through the same
-	// listShareInputs API as the strip I/O selectors.
-	const [audioShareOutputs, setAudioShareOutputs] = useState<Array<AudioShareOutputCandidate> | null>(null);
-	useEffect(() => {
-		let cancelled = false;
-		const api = (window as unknown as {fluxerStudio?: {listShareInputs?: () => Promise<unknown>}}).fluxerStudio;
-		if (api == null || typeof api.listShareInputs !== 'function') {
-			setAudioShareOutputs([]);
-			return;
-		}
-		void api
-			.listShareInputs()
-			.then((raw) => {
-				if (!cancelled) setAudioShareOutputs(audioShareOutputCandidates(raw));
-			})
-			.catch(() => {
-				if (!cancelled) setAudioShareOutputs([]);
-			});
-		return () => {
-			cancelled = true;
-		};
-	}, []);
+	// Designated-output candidates for audio share, shared with
+	// the screen-share picker Studio tab (same selector, same
+	// profile fields: one state, two entry points).
+	const audioShareOutputs = useAudioShareOutputCandidates(true);
 	const [status, setStatus] = useState<EngineStatus | null>(null);
 	const [error, setError] = useState<string | null>(null);
 	const [problems, setProblems] = useState<Array<string>>([]);
@@ -782,6 +760,43 @@ function StudioMixerPanel() {
 		void load();
 	}, [load]);
 
+	// Audio share started/stopped/re-designated from the
+	// screen-share picker while this panel stays mounted: adopt
+	// the confirmed fields so the header never shows a stale
+	// toggle. Own saves announce too, but the values already
+	// match the optimistic edit and are ignored. With a save in
+	// flight or pending, its confirmed result already includes
+	// the other surface's change, so nothing is adopted here.
+	useEffect(() => {
+		const onAudioShareProfile = (event: Event) => {
+			if (saveInFlightRef.current || pendingProfileRef.current != null) return;
+			const confirmed = (event as CustomEvent<{profile?: StudioProfile}>).detail?.profile;
+			const current = profileRef.current;
+			if (confirmed?.settings == null || current == null) return;
+			const enabled = confirmed.settings.audioShareEnabled === true;
+			const output = confirmed.settings.audioShareOutput ?? null;
+			if (
+				current.settings.audioShareEnabled === enabled &&
+				JSON.stringify(current.settings.audioShareOutput ?? null) === JSON.stringify(output)
+			) {
+				return;
+			}
+			const next = structuredClone(current);
+			next.settings.audioShareEnabled = enabled;
+			next.settings.audioShareOutput = structuredClone(output);
+			profileRef.current = next;
+			setProfile(next);
+			if (baseProfileRef.current != null) {
+				const base = structuredClone(baseProfileRef.current);
+				base.settings.audioShareEnabled = enabled;
+				base.settings.audioShareOutput = structuredClone(output);
+				baseProfileRef.current = base;
+			}
+		};
+		window.addEventListener(AUDIO_SHARE_PROFILE_EVENT, onAudioShareProfile);
+		return () => window.removeEventListener(AUDIO_SHARE_PROFILE_EVENT, onAudioShareProfile);
+	}, []);
+
 	// Dynamic display gate: minimized/background/stored/off-screen
 	// stops meters + status poll only. studioUiVisible stays true
 	// while the panel is open so capture/plugin/mix processing
@@ -1012,20 +1027,12 @@ function StudioMixerPanel() {
 			<header className={styles.header} data-flx="voice.mixer.header">
 				{profile != null && (() => {
 					const designated = parseAudioShareOutput(profile.settings.audioShareOutput);
-					const designatedValue = audioShareOutputValue(designated);
-					const candidates = audioShareOutputs ?? [];
-					const designatedInList = candidates.some(
-						(candidate) => audioShareOutputValue(candidate) === designatedValue,
-					);
+					const active = audioShareIsActive(profile.settings);
 					return (
 						<>
 							<ToggleButton
-								active={profile.settings.audioShareEnabled === true && designated != null}
-								label={
-									profile.settings.audioShareEnabled === true && designated != null
-										? 'Audio ●'
-										: 'Audio'
-								}
+								active={active}
+								label={active ? 'Audio ●' : 'Audio'}
 								title={
 									designated == null
 										? '音声共有: 右で共有するアウトプットを指定してください（画面共有・画面なし）'
@@ -1037,48 +1044,17 @@ function StudioMixerPanel() {
 									}, true)
 								}
 							/>
-							<select
+							<AudioShareOutputSelect
 								className={clsx(styles.select, styles.audioShareOutputSelect)}
-								aria-label="音声共有で共有するアウトプット"
-								title="音声共有で共有するアウトプット（出力デバイス／アプリ出力／IFループバック入力）。画面共有（画面なし）で直接共有します"
-								value={designatedValue}
-								disabled={audioShareOutputs == null}
-								onChange={(event) => {
-									const chosen = candidates.find(
-										(candidate) => audioShareOutputValue(candidate) === event.target.value,
-									);
+								designatedRaw={profile.settings.audioShareOutput}
+								candidates={audioShareOutputs}
+								dataFlxPrefix="voice.mixer"
+								onSelect={(selection) =>
 									edit((draft) => {
-										draft.settings.audioShareOutput =
-											chosen == null ? null : toAudioShareOutputSelection(chosen);
-									}, true);
-								}}
-								data-flx="voice.mixer.audio-share-output"
-							>
-								<option value="" data-flx="voice.mixer.audio-share-output-option">
-									{audioShareOutputs == null ? '…' : 'アウトプット未指定'}
-								</option>
-								{designated != null && !designatedInList && (
-									<option value={designatedValue} data-flx="voice.mixer.audio-share-output-option">
-										{designated.name}（一覧に未検出）
-									</option>
-								)}
-								{AUDIO_SHARE_OUTPUT_GROUPS.map(([group, label]) => (
-									<optgroup key={group} label={label} data-flx="voice.mixer.audio-share-output-group">
-										{candidates
-											.filter((candidate) => candidate.group === group)
-											.map((candidate) => (
-												<option
-													key={audioShareOutputValue(candidate)}
-													value={audioShareOutputValue(candidate)}
-													data-flx="voice.mixer.audio-share-output-option"
-												>
-													{candidate.name}
-													{candidate.hearsExclusiveDaw ? ' ★' : ''}
-												</option>
-											))}
-									</optgroup>
-								))}
-							</select>
+										draft.settings.audioShareOutput = selection;
+									}, true)
+								}
+							/>
 						</>
 					);
 				})()}
