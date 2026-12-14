@@ -23,6 +23,7 @@ import {
 	getVoiceAudioControlsFromAppState,
 	isPushToMuteActiveFromAppState,
 	isPushToTalkActiveFromAppState,
+	isPushToTalkGatedFromAppState,
 } from '@app/features/voice/engine/VoiceAudioControls';
 import VoiceDevicePermissionState from '@app/features/voice/engine/VoiceDevicePermissionState';
 import type {EffectiveAudioState} from '@app/features/voice/engine/VoiceEffectiveAudioState';
@@ -209,6 +210,9 @@ class VoiceEngineV2AppMediaExecutionAdapter extends Store {
 	private microphoneLifecycleBinding: {captureId: string; trackId: string; cleanup: () => void} | null = null;
 	private cameraLifecycleBinding: {captureId: string; trackId: string; cleanup: () => void} | null = null;
 	private studioVoiceHandlerRegistered = false;
+	/** Explicit microphone disable latch: PTT opening must not
+	 * resurrect voice-mic while the microphone is disabled. */
+	private studioVoiceExplicitlyMuted = false;
 	private lowSpecCameraUnsubscribe: (() => void) | null = null;
 
 	setSourceLifecycleBridge(bridge: VoiceEngineV2AppSourceLifecycleBridge | null): void {
@@ -432,6 +436,7 @@ class VoiceEngineV2AppMediaExecutionAdapter extends Store {
 			await this.enforceSpeakPermissionMute(room);
 			return;
 		}
+		this.studioVoiceExplicitlyMuted = false;
 		const audioState = getEffectiveAudioState();
 		this.reportStudioVoiceSendMuted(this.shouldMuteMicrophonePublication());
 		if (isStudioVoiceSendActive()) {
@@ -627,14 +632,27 @@ class VoiceEngineV2AppMediaExecutionAdapter extends Store {
 	}
 
 	/**
-	 * Report the effective call mute to the studio engine, which
-	 * gates voice-mic out of every send destination (Fluxer
-	 * Voice/Live Master OUT incl. Discord) while set. The
-	 * local-monitor cue stays audible. Without this, mute/PTT
-	 * only muted the standard publication and studio voice
-	 * bypassed them.
+	 * Report mute state to the studio engine, split by gate point:
+	 * - voiceSendMuted (self/server/deafen/permission/push-to-mute,
+	 *   or an explicit microphone disable) gates voice-mic before
+	 *   the master; other strips routed to Out still sound.
+	 * - pushToTalkGated is applied after the master stage, so the
+	 *   whole Master OUT (every Out-routed strip/bus, Fluxer
+	 *   Voice+Live and Discord) is silent until PTT is held.
+	 * The local-monitor cue and direct share audio stay audible.
 	 */
 	private reportStudioVoiceSendMuted(muted: boolean): void {
+		const pushToTalkGated = isPushToTalkGatedFromAppState();
+		const controls = getVoiceAudioControlsFromAppState();
+		const nonPttMuted =
+			controls.locallyMuted ||
+			(controls.mode === 'pushToMute' && controls.pushToMuteActive) ||
+			this.getEffectiveAudioState().effectiveMute;
+		// An explicit mute with no other reason and PTT open is a
+		// microphone disable; a mute explained only by PTT is not
+		// also a voice-mic gate (the post-master gate covers it).
+		const voiceSendMuted =
+			this.studioVoiceExplicitlyMuted || nonPttMuted || (muted && !pushToTalkGated);
 		// No dedupe: main clears the gate when the call ends, so a
 		// same-value report after reconnect must still land.
 		try {
@@ -644,7 +662,7 @@ class VoiceEngineV2AppMediaExecutionAdapter extends Store {
 				}
 			).fluxerStudio;
 			void api
-				?.updateActivity({source: 'voice', voiceSendMuted: muted})
+				?.updateActivity({source: 'voice', voiceSendMuted, pushToTalkGated})
 				.catch(() => undefined);
 		} catch {
 			// Desktop bridge absent (web): standard mic only.
@@ -959,6 +977,7 @@ class VoiceEngineV2AppMediaExecutionAdapter extends Store {
 		options: VoiceEngineV2MicrophoneOptions,
 	): Promise<void> {
 		this.ensureStudioVoiceHandler();
+		this.studioVoiceExplicitlyMuted = false;
 		if (isStudioVoiceSendActive()) {
 			logger.debug('Skipping standard microphone enable: studio voice is the send');
 			this.setMicrophonePublicationsMuted(
@@ -1121,6 +1140,7 @@ class VoiceEngineV2AppMediaExecutionAdapter extends Store {
 		// publication, and close the engine mute gate. The studio
 		// track itself stays published (bridge-owned) so re-enable
 		// does not need a bridge restart.
+		this.studioVoiceExplicitlyMuted = true;
 		this.reportStudioVoiceSendMuted(true);
 		this.setMicrophonePublicationsMuted(room, true, 'disable microphone');
 		await this.disableStandardMicrophone(room);
@@ -1594,6 +1614,9 @@ class VoiceEngineV2AppMediaExecutionAdapter extends Store {
 			'applyPushToTalkHold.getCurrentUserVoiceState must be a function',
 		);
 		Keybind.setPushToTalkHeld(held);
+		// Post-master gate first: Discord-only sending and a
+		// muted/deafened Fluxer state must still track PTT.
+		this.reportStudioVoiceSendMuted(this.shouldMuteMicrophonePublication());
 		if (!isPushToTalkActiveFromAppState()) return;
 		const serverVoiceState = getCurrentUserVoiceState();
 		const audioState = this.getEffectiveAudioState({
@@ -1649,6 +1672,7 @@ class VoiceEngineV2AppMediaExecutionAdapter extends Store {
 		);
 		Keybind.resetPushToTalkState();
 		Keybind.resetPushToMuteState();
+		this.reportStudioVoiceSendMuted(this.shouldMuteMicrophonePublication());
 		const serverVoiceState = getCurrentUserVoiceState();
 		const audioState = this.getEffectiveAudioState({
 			serverMute: serverVoiceState?.mute ?? false,
