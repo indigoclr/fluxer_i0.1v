@@ -7,7 +7,7 @@
  * in 設定＞スタジオ; everything else (login/status, servers/channels/
  * members, voice join/leave/send/receive, messages, moderation,
  * channel management, invites/emoji/events/webhooks, Bot DM) lives
- * here. 「Fluxerに戻る」 returns to the normal UI; the mixer and
+ * here. 「← Fluxer」 returns to the normal UI; the mixer and
  * settings are untouched.
  *
  * Notifications are always-on while the app runs: the main process
@@ -439,19 +439,17 @@ function DiscordModeScreen() {
 					data-flx="discord.mode.back"
 				>
 					<ArrowLeftIcon weight="bold" data-flx="discord.mode.back.icon" />
-					Fluxerに戻る
+					← Fluxer
 				</button>
 				<h2 className={styles.title} data-flx="discord.mode.title">
-					Discordモード
+					Discord
 				</h2>
 				<span className={styles.status} role="status" data-flx="discord.mode.status">
 					{loggedIn
-						? `ログイン中: ${bot?.botTag ?? 'Bot'}（参加サーバー${bot?.guildCount ?? guilds.length}件）`
+						? `● ${bot?.botTag ?? 'Bot'}`
 						: hasToken === false
-							? 'トークン未保存（設定＞スタジオで入力してください）'
-							: '未ログイン'}
-					{' ／ Botは常時オフライン表示（不可視・アクティビティなし、設定不可）'}
-					{' ／ オンラインはこのアプリ起動中のみ（ホスティングなし）'}
+							? '○'
+							: '○'}
 				</span>
 			</header>
 			<div className={styles.body} data-flx="discord.mode.body">
@@ -461,12 +459,7 @@ function DiscordModeScreen() {
 					</p>
 				)}
 				<section className={styles.card} data-flx="discord.mode.connection">
-					<h3 className={styles.cardTitle}>接続（トークンのみで操作）</h3>
-					<p className={styles.note}>
-						トークンは設定＞スタジオで入力し、safeStorageで暗号化保存されます（平文・ログ・外部送信なし）。
-						通知ONのときはアプリ起動中に自動でGatewayへ接続し、メンション／Bot DM／ボイス参加を常時受け取ります。
-						ボイス参加・音声送信・投稿は明示クリック時のみです。
-					</p>
+					<h3 className={styles.cardTitle}>接続</h3>
 					<div className={styles.row}>
 						<button
 							type="button"
@@ -575,16 +568,11 @@ function DiscordModeScreen() {
 							</button>
 						</div>
 					)}
-					<p className={styles.note}>
-						特権インテント（GuildMembers／GuildPresences／MessageContent）は要求しません。未許可のまま要求するとログイン自体が失敗するためです。
-						そのためメンバー全件・プレゼンス・メッセージ本文が取得できない場合があり、該当機能は理由付きで無効化／注記表示されます。
-						必要な場合はDeveloper PortalのBot設定で有効化してください（このアプリは非特権構成のまま動作します）。
-					</p>
 				</section>
 
 				{noticeList.length > 0 && (
 					<section className={styles.card} data-flx="discord.mode.notifications">
-						<h3 className={styles.cardTitle}>通知（常時受信）</h3>
+						<h3 className={styles.cardTitle}>通知</h3>
 						<ul className={styles.list}>
 							{noticeList.slice(0, 10).map((notice) => (
 								<li key={notice.id}>
@@ -605,7 +593,7 @@ function DiscordModeScreen() {
 				)}
 
 				<section className={styles.card} data-flx="discord.mode.guild">
-					<h3 className={styles.cardTitle}>サーバー／チャンネル／メンバー</h3>
+					<h3 className={styles.cardTitle}>サーバー</h3>
 					{guilds.length === 0 ? (
 						<p className={styles.note}>
 							{loggedIn
@@ -614,7 +602,7 @@ function DiscordModeScreen() {
 						</p>
 					) : (
 						<label className={styles.label}>
-							サーバー（Bot招待済み）
+							サーバー
 							<select
 								className={styles.select}
 								value={selGuild}
@@ -641,7 +629,7 @@ function DiscordModeScreen() {
 					)}
 					{members.length > 0 && (
 						<p className={styles.note} data-flx="discord.mode.members">
-							メンバー（ボイス参加中を先に表示。特権インテント未使用のため全員分ではない場合があります）:{' '}
+							メンバー:{' '}
 							{members
 								.slice(0, 30)
 								.map(
@@ -663,19 +651,6 @@ function DiscordModeScreen() {
 								{overview.invitesError ??
 									(overview.invites.map((invite) => invite.code).join('、') || 'なし')}
 							</p>
-							<details data-flx="discord.mode.capabilities">
-								<summary>能力マトリクス（可能／OAuth2補助／承認必要／不可能）</summary>
-								<ul className={styles.list}>
-									{overview.capabilities.map((cap) => (
-										<li key={cap.id}>
-											{cap.labelJa} [{cap.klass}] {cap.available ? '利用可' : `不可: ${cap.reasonJa}`}
-										</li>
-									))}
-								</ul>
-								<p className={styles.note}>
-									自分のサーバー一覧（OAuth2 guilds）は必須ではなく将来の任意機能です。フレンド一覧は承認必要、グループDM・自分のDMは公式APIで不可能です。
-								</p>
-							</details>
 						</>
 					)}
 				</section>
@@ -1203,13 +1178,9 @@ function DiscordModeScreen() {
 						</section>
 
 						<section className={styles.card} data-flx="discord.mode.dm">
-							<h3 className={styles.cardTitle}>Bot DM（1:1のみ）</h3>
-							<p className={styles.note}>
-								同じサーバーのユーザーへBotから直接DMします。フレンド一覧・自分のDM・グループDMは公式APIで扱えません。
-								専用／一時サーバーやチャンネルは作りません。
-							</p>
+							<h3 className={styles.cardTitle}>DM</h3>
 							<label className={styles.label}>
-								ユーザーID手入力（任意。共通サーバー所属を確認します）
+								ユーザーID
 								<input
 									className={styles.input}
 									inputMode="numeric"
