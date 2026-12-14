@@ -1592,3 +1592,20 @@ Windows実機・実プラグイン・実Discord未検証。
 - 残す: 標準音量とミキサーゲイン（別段）、画質の文脈別入口（同一状態）、VST3読み込み
   管理（割当はミキサー）。`audioShareDestination` は直接出力化で削除（退避のみ）。
 - 状態: 実装済み（構文確認）、実機確認未了。
+
+- Discordボイス送受信監査（2026-12-15）: `joinDiscordVoice`は
+  参加前にBotメンバー未キャッシュならRESTで1回取得する
+  （discord.jsのVOICE_STATE_UPDATE→voice adapter転送条件。
+  GuildMembers特権インテント無しのsignalling停滞対策）。
+  Gateway `voiceStateUpdate`でBot自身のself/server mute・deafを
+  追跡し`discordVoiceBlockReason`で理由表示。診断は
+  `sentFrames/sendPeakDb/droppedSendBytes/receivedPackets/
+  decodedPackets/decodeErrors/receivePeakDb/connectionStatus/
+  rejoinAttempts`を`DiscordBotState`へ追加しDiscordモード状態行に
+  数値表示。受信ストリーム`error`は`decodeErrors`へ数えて購読のみ
+  終了（main未処理例外防止）。サイドバー接続パネルに受信トグル追加
+  （中央格納既定でも到達可能）。`StudioLocalMonitor`はsuspendedな
+  AudioContextをフレーム到着時にresume試行。送信はMaster OUT
+  （bus253）→`pushDiscordPcm`→s16le Raw→prism Opus→DAVE、
+  受信は`selfDeaf:false`→speaker購読→opusscript復号→bus252再生の
+  既存経路を維持。単体テスト7件・desktop tscクリーン、実機未検証。
