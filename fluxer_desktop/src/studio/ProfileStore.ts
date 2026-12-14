@@ -212,7 +212,7 @@ export function migrateStudioProfile(raw: unknown): StudioProfile {
 				.filter(isRecord)
 				.map((strip) => ({id: strip.sourceId, ...strip})),
 		) as Array<Record<string, unknown>>).map(
-			({id: _dedupeId, monitor: _legacyMonitor, monitorGainDb: _legacyMonitorGain, busAssignment: _legacyBus, ...strip}) => ({
+			({id: _dedupeId, monitor: _legacyMonitor, monitorGainDb: _legacyMonitorGain, busAssignment: _legacyBus, outputPreampPercent: _legacyOutputPreamp, ...strip}) => ({
 			// Legacy strip gateEnabled is preserved if present (it is the
 			// gate-insert migration source below) but never filled in:
 			// after migration it is ignored.
@@ -240,11 +240,16 @@ export function migrateStudioProfile(raw: unknown): StudioProfile {
 			muted: strip.muted === true,
 			solo: strip.solo === true,
 			inactive: strip.inactive === true,
-			preampPercent: finiteClamped(strip.preampPercent, 100, 0, 200),
-			outputPreampPercent: finiteClamped(strip.outputPreampPercent, 100, 0, 200),
+			preampPercent: finiteClamped(strip.preampPercent, 100, 0, 398),
+			// Output preamp removed: preserve the old value verbatim
+			// (clamped to its former range) as a legacy backup only;
+			// it is never applied. Existing legacy wins.
+			...(strip.legacyOutputPreampPercent != null || _legacyOutputPreamp != null
+				? {legacyOutputPreampPercent: finiteClamped(strip.legacyOutputPreampPercent ?? _legacyOutputPreamp, 100, 0, 200)}
+				: {}),
 			}),
 		) as unknown as StudioProfile['strips'],
-		buses: dedupeById(((Array.isArray(merged.buses) ? merged.buses : defaults.buses) as unknown as Array<Record<string, unknown>>).filter(isRecord)).map((bus) => ({
+		buses: dedupeById(((Array.isArray(merged.buses) ? merged.buses : defaults.buses) as unknown as Array<Record<string, unknown>>).filter(isRecord)).map(({outputPreampPercent: _legacyBusOutputPreamp, ...bus}) => ({
 			...bus,
 			gainDb: finiteClamped(bus.gainDb, 0, -60, 12),
 			pan: finiteClamped(bus.pan, 0, -1, 1),
@@ -260,8 +265,10 @@ export function migrateStudioProfile(raw: unknown): StudioProfile {
 			solo: bus.solo === true,
 			soloSafe: bus.soloSafe === true,
 			inactive: bus.inactive === true,
-			preampPercent: finiteClamped(bus.preampPercent, 100, 0, 200),
-			outputPreampPercent: finiteClamped(bus.outputPreampPercent, 100, 0, 200),
+			preampPercent: finiteClamped(bus.preampPercent, 100, 0, 398),
+			...(bus.legacyOutputPreampPercent != null || _legacyBusOutputPreamp != null
+				? {legacyOutputPreampPercent: finiteClamped(bus.legacyOutputPreampPercent ?? _legacyBusOutputPreamp, 100, 0, 200)}
+				: {}),
 		})) as unknown as StudioProfile['buses'],
 		dawShare: {
 			...merged.dawShare,
@@ -319,6 +326,15 @@ export function migrateStudioProfile(raw: unknown): StudioProfile {
 			}
 		}
 		delete settings.masterPan;
+		// Output preamp removal migration: preserve the legacy
+		// settings.masterOutputPreampPercent as a backup only
+		// (never applied) and drop the live field.
+		if (typeof settings.masterOutputPreampPercent === 'number' && Number.isFinite(settings.masterOutputPreampPercent)) {
+			if (typeof settings.legacyMasterOutputPreampPercent !== 'number') {
+				settings.legacyMasterOutputPreampPercent = Math.min(200, Math.max(0, settings.masterOutputPreampPercent));
+			}
+		}
+		delete settings.masterOutputPreampPercent;
 	}
 	// Gate-as-insert migration (2026-12-14 final): the gate used to be
 	// an always-on strip processor (settings.gate* params, per-strip
