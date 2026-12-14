@@ -2,80 +2,37 @@
 
 import VoiceDevicePermissionState from '@app/features/voice/engine/VoiceDevicePermissionState';
 import type VoiceSettings from '@app/features/voice/state/VoiceSettings';
-import NoiseSuppressionAvailability from '@app/features/voice/utils/noise_suppression/NoiseSuppressionAvailability';
-import type {VoiceNoiseSuppressionBackend} from '@app/features/voice/utils/noise_suppression/NoiseSuppressionBackends';
-import {resolveStereoCapture} from '@app/features/voice/utils/noise_suppression/NoiseSuppressionSelection';
 import {resolveEffectiveDeviceId} from '@app/features/voice/utils/VoiceDeviceManager';
 
-export type VoiceProcessingMode = 'voice' | 'studio' | 'custom';
-
-export interface VoiceProcessingSettingsLike {
-	voiceProcessingMode: VoiceProcessingMode;
-}
+// Custom is the only voice-processing profile. The former focused-voice
+// and direct-input presets, including their engine paths, were removed;
+// processing is the user-configured custom/studio chain only.
+export type VoiceProcessingMode = 'custom';
 
 export interface ResolvedVoiceProcessing {
 	mode: VoiceProcessingMode;
-	// Browser-standard noise suppression is never requested; the capture
-	// constraint is always false. Kept on the profile so capture options and
-	// diagnostics read one resolved value.
-	browserNoiseSuppression: boolean;
-	contentHint: '' | 'speech' | 'music';
-	noiseSuppressionBackend: VoiceNoiseSuppressionBackend;
+	// Browser-standard processing is never requested; capture constraints
+	// always disable echo cancellation, noise suppression and automatic
+	// gain control. Kept on the profile so capture options and diagnostics
+	// read one resolved value.
+	browserNoiseSuppression: false;
+	contentHint: '';
 	stereoCapture: boolean;
 }
 
-export const DEFAULT_VOICE_PROCESSING_MODE: VoiceProcessingMode = 'voice';
+export const DEFAULT_VOICE_PROCESSING_MODE: VoiceProcessingMode = 'custom';
 
-function resolveBaseVoiceProcessing(settings: VoiceProcessingSettingsLike): ResolvedVoiceProcessing {
-	switch (settings.voiceProcessingMode) {
-		case 'studio':
-			return {
-				mode: 'studio',
-				browserNoiseSuppression: false,
-				contentHint: 'music',
-				noiseSuppressionBackend: 'none',
-				stereoCapture: false,
-			};
-		case 'custom':
-			return {
-				mode: 'custom',
-				browserNoiseSuppression: false,
-				contentHint: '',
-				noiseSuppressionBackend: 'none',
-				stereoCapture: false,
-			};
-		default:
-			return {
-				mode: 'voice',
-				browserNoiseSuppression: false,
-				contentHint: 'speech',
-				// The focused-voice profile gates background noise with the
-				// in-house noise gate; it falls back to passthrough when the
-				// gate cannot run.
-				noiseSuppressionBackend: NoiseSuppressionAvailability.resolveEffectiveBackend('gate'),
-				stereoCapture: false,
-			};
-	}
+export function resolveVoiceProcessing(stereoPreferred: boolean): ResolvedVoiceProcessing {
+	return {
+		mode: 'custom',
+		browserNoiseSuppression: false,
+		contentHint: '',
+		stereoCapture: stereoPreferred,
+	};
 }
 
-export function resolveVoiceProcessing(
-	settings: VoiceProcessingSettingsLike,
-	stereoPreferred: boolean,
-): ResolvedVoiceProcessing {
-	const profile = resolveBaseVoiceProcessing(settings);
-	return {...profile, stereoCapture: resolveStereoCapture(profile, stereoPreferred)};
-}
-
-export function resolveVoiceProcessingFromStateForDeviceLabel(
-	store: typeof VoiceSettings,
-	label: string | null | undefined,
-): ResolvedVoiceProcessing {
-	return resolveVoiceProcessing(
-		{
-			voiceProcessingMode: store.getVoiceProcessingModeForDeviceLabel(label),
-		},
-		store.getStereoMicrophone() === true,
-	);
+export function resolveVoiceProcessingFromState(store: typeof VoiceSettings): ResolvedVoiceProcessing {
+	return resolveVoiceProcessing(store.getStereoMicrophone() === true);
 }
 
 export function getActiveInputDeviceLabel(store: typeof VoiceSettings): string | null {
@@ -86,14 +43,8 @@ export function getActiveInputDeviceLabel(store: typeof VoiceSettings): string |
 	return device?.label || null;
 }
 
-export function getActiveVoiceProcessingMode(store: typeof VoiceSettings): VoiceProcessingMode {
-	return store.getVoiceProcessingModeForDeviceLabel(getActiveInputDeviceLabel(store));
-}
-
 export function buildRecordingAudioConstraints(store: typeof VoiceSettings): MediaTrackConstraints {
 	return {
-		// Built-in echo cancellation and automatic gain control are removed;
-		// never request them.
 		echoCancellation: false,
 		noiseSuppression: false,
 		autoGainControl: false,
@@ -101,7 +52,7 @@ export function buildRecordingAudioConstraints(store: typeof VoiceSettings): Med
 	};
 }
 
-export function applyContentHintToTrack(track: MediaStreamTrack, hint: '' | 'speech' | 'music'): void {
+export function applyContentHintToTrack(track: MediaStreamTrack, hint: ''): void {
 	try {
 		(
 			track as MediaStreamTrack & {
