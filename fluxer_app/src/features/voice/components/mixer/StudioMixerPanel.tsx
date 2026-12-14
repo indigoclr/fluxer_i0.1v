@@ -76,7 +76,7 @@ interface ChannelStrip {
 	solo: boolean;
 	pan: number;
 	preampPercent?: number;
-	outputPreampPercent?: number;
+	legacyOutputPreampPercent?: number;
 	groupId?: string | null;
 	color?: string | null;
 	inactive?: boolean;
@@ -92,7 +92,7 @@ interface StereoBus {
 	pan: number;
 	soloSafe?: boolean;
 	preampPercent?: number;
-	outputPreampPercent?: number;
+	legacyOutputPreampPercent?: number;
 	color?: string | null;
 	inactive?: boolean;
 	[key: string]: unknown;
@@ -152,7 +152,7 @@ interface StudioProfile {
 		masterMuted: boolean;
 		legacyMasterPan?: number;
 		masterSoloSafe?: boolean;
-		masterOutputPreampPercent?: number;
+		legacyMasterOutputPreampPercent?: number;
 		mixerNarrow?: boolean;
 		mixerMeterMode?: 'pre' | 'post';
 		mixerPeakHold?: '3s' | 'infinite' | 'none';
