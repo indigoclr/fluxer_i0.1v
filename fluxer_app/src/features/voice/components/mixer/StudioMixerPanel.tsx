@@ -179,6 +179,8 @@ interface EngineStatus {
 		voiceDb: number;
 		liveLeftDb: number;
 		liveRightDb: number;
+		masterLeftDb?: number;
+		masterRightDb?: number;
 		builtinGr?: Array<{slotId: string; grDb: number; clip: boolean; upwardGainDb?: number; gateOpen?: boolean | null; inDb?: number; outDb?: number}>;
 	} | null;
 	silenceWarning: {source: string; silent: boolean; message: string} | null;
