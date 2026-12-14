@@ -19,8 +19,8 @@
 
 	/* One-window design: mixer faders anchored at the bottom of the call view. */
 	position: fixed;
-	bottom: 0.75rem;
-	inset-inline: 0.75rem;
+	bottom: 0;
+	inset-inline: 0;
 	z-index: 1000;
 	display: flex;
 	flex-direction: column;
@@ -31,14 +31,14 @@
 	/* Height cap: always leave the drag handle + call bar reachable
 	   (85vh and 96px above the panel incl. the 0.75rem bottom offset), even for a stale
 	   persisted height, so the panel can always be shrunk back. */
-	height: min(85vh, 60rem, calc(100vh - 6.75rem));
-	min-height: min(20rem, 85vh, calc(100vh - 6.75rem));
-	max-height: min(85vh, calc(100vh - 6.75rem));
+	height: min(85vh, calc(100vh - 6rem));
+	min-height: min(20rem, 85vh, calc(100vh - 6rem));
+	max-height: min(85vh, calc(100vh - 6rem));
 	padding: 1rem 0.75rem 0.75rem;
 	border: 0.0625rem solid var(--mixer-border);
-	border-radius: 1rem;
+	border-radius: 0; border-inline: none; border-bottom: none;
 	background: var(--mixer-surface);
-	box-shadow: 0 1rem 2.5rem rgba(0, 0, 0, 0.45);
+	box-shadow: none;
 	color: var(--mixer-text);
 	font-size: 0.8125rem;
 }
@@ -53,7 +53,7 @@
 	flex-wrap: wrap;
 	align-items: center;
 	gap: 0.5rem;
-	padding-bottom: 0.5rem;
+	padding-bottom: 0;
 	border-bottom: 0.0625rem solid var(--mixer-border);
 }
 
@@ -155,7 +155,7 @@ summary.sectionTitle {
 	flex: 1 1 10rem;
 	max-width: 16rem;
 	padding: 0.5rem;
-	margin-bottom: 0.5rem;
+	margin-bottom: 0;
 	border-radius: 0.75rem;
 	background: var(--mixer-surface-raised);
 }
@@ -364,8 +364,8 @@ summary.sectionTitle {
 @media (max-width: 480px) {
 	.panel {
 		top: auto;
-		inset-inline: 0.5rem;
-		bottom: 0.5rem;
+		inset-inline: 0;
+		bottom: 0;
 		width: auto;
 		height: min(85vh, calc(100vh - 6.75rem));
 		max-height: min(85vh, calc(100vh - 6.75rem));
