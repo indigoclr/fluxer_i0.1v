@@ -33,8 +33,13 @@ export interface DiscoveredPlugin {
 }
 
 /** WaveShell modules bundle many Waves plugins in one .vst3 file. */
+export function moduleBaseName(modulePath: string): string {
+	// Both separators, any host OS (see vst3BlacklistKey).
+	return modulePath.split(/[\\/]/).pop() ?? modulePath;
+}
+
 export function isWaveShellModule(modulePath: string): boolean {
-	return /waveshell/iu.test(path.basename(modulePath));
+	return /waveshell/iu.test(moduleBaseName(modulePath));
 }
 
 export interface ScannedPluginClass {
@@ -58,7 +63,7 @@ export function expandScannedPluginClasses(
 	const audio = (classes ?? []).filter(
 		(entry) => entry.category == null || entry.category.includes('Audio Module Class'),
 	);
-	const moduleName = path.basename(plugin.path);
+	const moduleName = moduleBaseName(plugin.path);
 	const isWaveShell = isWaveShellModule(plugin.path);
 	if (audio.length === 0) return [{...plugin, moduleName, isWaveShell}];
 	const seen = new Set<string>();
@@ -87,9 +92,13 @@ export function expandScannedPluginClasses(
  * the ban to that single plugin while surviving folder moves.
  */
 export function vst3BlacklistKey(slot: {readonly classId: string | null; readonly path: string}): string {
-	return slot.classId != null
-		? `${slot.classId}|${path.basename(slot.path).toLowerCase()}`
-		: slot.path;
+	if (slot.classId == null) return slot.path;
+	// Split on both separators regardless of host OS (mirrors the
+	// Rust engine): a Windows path keyed on a POSIX host (tests,
+	// profile moved between machines) must produce the same key,
+	// or one Waves plugin's blacklist entry silently stops matching.
+	const module = moduleBaseName(slot.path);
+	return `${slot.classId}|${module.toLowerCase()}`;
 }
 
 export function standardVst3Folders(platform: NodeJS.Platform = process.platform): Array<string> {
