@@ -286,11 +286,14 @@ export interface RouteGainContext {
 		readonly sourceId: string;
 		readonly gainDb: number;
 		readonly preampPercent?: number;
+		readonly outputPreampPercent?: number;
+		readonly groupId?: string | null;
 	}>;
 	readonly buses: ReadonlyArray<{
 		readonly id: string;
 		readonly gainDb: number;
 		readonly preampPercent?: number;
+		readonly outputPreampPercent?: number;
 	}>;
 	readonly dawShare?: {
 		readonly inputKind: string;
@@ -301,12 +304,31 @@ export interface RouteGainContext {
 		readonly masterGainDb?: number;
 		readonly masterMuted?: boolean;
 		readonly masterOutputPreampPercent?: number;
+		readonly mixerVcaGainDb?: Readonly<Record<string, number>>;
 	};
 }
 
-type RouteLikeFull = RouteLike & {readonly preFader?: boolean};
+type RouteLikeFull = RouteLike & {readonly preFader?: boolean; readonly mainOutput?: boolean};
 
-/** Gain picked up traversing a node to a send tap (preamp, plus fader for post sends). */
+/**
+ * Effective fader gain: member gainDb + VCA true offset. The offset
+ * is stored once (settings.mixerVcaGainDb) and member faders are
+ * never rewritten, so offsets survive clamping and group changes.
+ */
+export function effectiveStripGainDb(
+	strip: {readonly gainDb: number; readonly groupId?: string | null},
+	settings?: {readonly mixerVcaGainDb?: Readonly<Record<string, number>>},
+): number {
+	const offset =
+		strip.groupId != null ? (settings?.mixerVcaGainDb?.[strip.groupId] ?? 0) : 0;
+	const finite = Number.isFinite(offset) ? offset : 0;
+	return Math.min(24, Math.max(-60, strip.gainDb + finite));
+}
+
+/** Gain picked up traversing a node to a route tap: input preamp,
+ * fader for post-fader routes, and the output preamp only for the
+ * main-output assignment (send taps sit before it). Mirrors
+ * config.rs node_tap_gain_db. */
 function nodeTapGainDb(context: RouteGainContext, route: RouteLikeFull): number {
 	const strip =
 		context.strips.find((candidate) => candidate.sourceId === route.fromId) ??
@@ -318,7 +340,18 @@ function nodeTapGainDb(context: RouteGainContext, route: RouteLikeFull): number 
 	if (strip == null) return 0;
 	const preampPercent = strip.preampPercent ?? 100;
 	const preampDb = preampPercent > 0 ? 20 * Math.log10(preampPercent / 100) : -60;
-	return preampDb + (route.preFader === true ? 0 : strip.gainDb);
+	const faderDb =
+		'groupId' in strip
+			? effectiveStripGainDb(strip, context.settings)
+			: strip.gainDb;
+	const outputPreampPercent = strip.outputPreampPercent ?? 100;
+	const outputPreampDb =
+		route.mainOutput === true && route.preFader !== true
+			? outputPreampPercent > 0
+				? 20 * Math.log10(outputPreampPercent / 100)
+				: -60
+			: 0;
+	return preampDb + (route.preFader === true ? 0 : faderDb) + outputPreampDb;
 }
 
 /**
