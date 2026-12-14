@@ -70,6 +70,7 @@ export const DefaultKeybindsList: React.FC<{searchQuery: string}> = observer(({s
 		voice_and_video: i18n._(VOICE_AND_VIDEO_DESCRIPTOR),
 		accounts: i18n._(ACCOUNTS_DESCRIPTOR),
 		misc: i18n._(MISCELLANEOUS_DESCRIPTOR),
+		studio: 'スタジオ',
 	};
 	const sections = useMemo(() => {
 		const map: Record<KeybindSection, Array<KeybindConfig>> = {
@@ -81,6 +82,7 @@ export const DefaultKeybindsList: React.FC<{searchQuery: string}> = observer(({s
 			voice_and_video: [],
 			accounts: [],
 			misc: [],
+			studio: [],
 		};
 		for (const entry of defaults) {
 			if (entry.hideFromDefaults) continue;
