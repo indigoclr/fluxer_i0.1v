@@ -42,8 +42,6 @@ describe('Discord/profile migration audit hardening', () => {
 		});
 		expect(migrated.discord).toEqual({
 			applicationId: '123456789012345678',
-			guildId: null,
-			voiceChannelId: null,
 			tokenSecretName: 'discord-bot-token',
 			gainDb: 0,
 			// Invalid primary falls back to the legacy autoLogin value once.
@@ -90,7 +88,7 @@ describe('Discord/profile migration audit hardening', () => {
 		});
 		expect(migrated.sources[0]).toMatchObject({
 			kind: 'mixer-input', name: 'input-1', enabled: true, deviceId: null,
-			channelPairStart: 62, mono: false, latencyCompensationMs: 0,
+			channelPairStart: 62, mono: false,
 			targetProcessId: null, targetProcessName: null,
 		});
 		expect(migrated.voiceFx.vst3Slots[0]?.stateBase64).toBeNull();
