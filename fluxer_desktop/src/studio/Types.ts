@@ -21,28 +21,26 @@ export const MASTER_INSERT_CAPACITY = 5;
 export type StudioSourceKind =
 	'voice-mic' | 'daw-share' | 'display' | 'window' | 'application-audio' | 'system-audio' | 'camera' | 'microphone';
 
-export type StudioDestinationId = 'fluxer-voice' | 'fluxer-live' | 'discord-bot' | 'local-monitor';
+/** Master subsets an Out route can join. Discord is not a
+ * subset: it always receives the whole Master OUT. */
+export type MasterDestinationId = 'fluxer-voice' | 'fluxer-live' | 'local-monitor';
+/** Derived/legacy destination ids (discord-bot = Master OUT). */
+export type StudioDestinationId = MasterDestinationId | 'discord-bot';
 
 /**
- * Master input node. The master strip's IN is fixed to this node and
- * is not displayed; every track/bus output candidate list offers it
- * labelled "Out". Only tracks routed here enter the master stage
- * (master mute/fader -> master inserts A-E -> Master OUT).
- * Master OUT is the Fluxer voice-channel audio (voice track + Mix
- * track, post-master); the mic-test return is exactly that Master
- * OUT signal. A route straight to Discord / local monitor bypasses
- * the master; voice-channel destinations are never direct (they
- * are Master OUT, reached only via MasterIN).
+ * Master input node: the one gathering point. The master strip's
+ * IN is fixed to this node and is not displayed; every non-share
+ * track/bus output candidate offers it as Out·Voice /
+ * Out·Live / Out·Monitor. Only tracks routed here enter
+ * the master stage (master mute/fader -> master inserts A-E ->
+ * Master OUT). Master OUT exits to BOTH voice outputs at once:
+ * the Fluxer voice channel (Voice + Live separate tracks, fixed
+ * ON) and Discord voice, and the mic-test return / master meter
+ * are exactly that Master OUT signal. There is no direct
+ * Discord/Monitor bypass; screen/app share audio is the sole
+ * exempt path and never enters this routing.
  */
 export const MASTER_IN_ID = 'master-in';
-
-/** Default final destination for a new Out route from `fromId`. */
-export function defaultMasterDestination(fromId: string): StudioDestinationId {
-	if (fromId === 'voice-mic' || fromId === 'voice-bus') return 'fluxer-voice';
-	if (fromId === 'discord-bus') return 'discord-bot';
-	if (fromId === 'monitor-bus') return 'local-monitor';
-	return 'fluxer-live';
-}
 
 export interface StudioSource {
 	readonly id: string;
@@ -63,8 +61,9 @@ export interface StudioSource {
 	/** Last selected capture device display name (device identity only;
 	 * never the strip display name nor the publish track name). */
 	readonly deviceName?: string | null;
-	/** Receiver-visible track name when published as its own track.
-	 * '' = fall back to the display name (`name`) at publish time. */
+	/** Legacy per-source publish name/enable, preserved unapplied:
+	 * publish tracks are the fixed Voice/Live Master OUT tracks,
+	 * so a source name/enable must not rename or suppress them. */
 	readonly trackName: string;
 	readonly trackEnabled: boolean;
 }
@@ -166,13 +165,13 @@ export interface Route {
 	 * Sends are routes without this flag; at most one per fromId. */
 	readonly mainOutput?: boolean;
 	/**
-	 * Only for routes to MASTER_IN_ID ("Out"): which final
-	 * destination the master output feeds for this route. Absent =
-	 * defaultMasterDestination(fromId). Migration sets it from the
-	 * pre-MasterIN destination so existing audible paths (voice ->
-	 * Fluxer voice, Live bus -> Fluxer Mix, ...) sound identical.
+	 * Only for routes to MASTER_IN_ID ("Out"): which master subset
+	 * this route joins (Fluxer Voice track, Fluxer Live track, or
+	 * local Monitor cue). Voice/Live also reach Discord + mic test
+	 * via Master OUT. Absent/invalid = unset: shown as Out·未設定
+	 * and sends nowhere; no source-kind default is ever assumed.
 	 */
-	readonly masterDestination?: StudioDestinationId;
+	readonly masterDestination?: MasterDestinationId;
 }
 
 export interface SceneSourcePlacement {
@@ -757,8 +756,8 @@ export interface StudioSettings {
 	 * True once legacy destination routes have been converted to
 	 * MasterIN ("Out") routes (or the profile was created after
 	 * that change). Absent/false triggers the one-time conversion
-	 * in ProfileStore; afterwards a deliberate direct destination
-	 * route (master bypass) stays direct.
+	 * in ProfileStore; direct destination routes are always
+	 * canonicalized into MasterIN (no master bypass exists).
 	 */
 	readonly masterInMigrated?: boolean;
 	/** Freeze snapshot keyed by slotId (reorder-safe); null = not frozen. */
@@ -776,10 +775,15 @@ export interface StudioSettings {
 	 * the single source. A legacy OFF is folded into it by the share
 	 * picker and the field then dropped; never generated. */
 	readonly screenShareAppAudio?: boolean;
-	/** Audio share: separate slot from screen share (audio-only). */
+	/** Audio share slot (audio-only start/stop). Share/screen
+	 * audio is direct output bypassing mixer routing and the
+	 * master; while it sounds the share-origin input is kept
+	 * out of Master OUT (no double). Other audio exits via
+	 * Master OUT. Legacy destination/track-name unapplied. */
 	readonly audioShareEnabled: boolean;
 	readonly audioShareDestination: 'fluxer' | 'discord' | 'both';
 	readonly audioShareTrackName: string;
+	readonly legacyAudioShareDestination?: 'fluxer' | 'discord' | 'both';
 	/**
 	 * Low-spec operation (QualityTier.ts): 'auto' = detected tier with
 	 * automatic degradation under pressure; a fixed tier is the ceiling.
@@ -841,7 +845,7 @@ export const DEFAULT_STUDIO_SETTINGS: StudioSettings = {
 	screenShareRegionWidth: 1280,
 	screenShareRegionHeight: 720,
 	audioShareEnabled: false,
-	audioShareDestination: 'fluxer',
+	audioShareDestination: 'both',
 	audioShareTrackName: 'オーディオ共有',
 	qualityTier: 'auto',
 	qualityTierLocked: false,
@@ -941,16 +945,14 @@ export function defaultStudioProfile(): StudioProfile {
 			{sourceId: dawShare.id, gainDb: 0, muted: false, solo: false, pan: 0, panLeft: -1, panRight: 1, preampPercent: 100},
 		],
 		buses: [liveBus, ...extraBuses],
-		// Voice Mic goes to the Fluxer call only. DAW Share goes to the live
-		// bus only and is never mixed into the voice mic bus by default.
-		// Main outputs go to MasterIN ("Out"): voice feeds the Fluxer
-		// voice destination through the master, the Live bus feeds
-		// the Fluxer Mix (and, when enabled, Discord) through it.
+		// Initial routing only (changeable in the mixer): voice joins
+		// the Voice subset, DAW gathers via the Live bus into the
+		// Live subset. Master OUT feeds Fluxer Voice+Live and
+		// Discord at once, so no separate Discord route exists.
 		routes: [
 			{id: 'route-voice-mic-call', fromId: voiceMic.id, toId: MASTER_IN_ID, masterDestination: 'fluxer-voice', enabled: true, gainDb: 0, mainOutput: true},
 			{id: 'route-daw-live', fromId: dawShare.id, toId: liveBus.id, enabled: true, gainDb: 0, mainOutput: true},
 			{id: 'route-live-fluxer', fromId: liveBus.id, toId: MASTER_IN_ID, masterDestination: 'fluxer-live', enabled: true, gainDb: 0, mainOutput: true},
-			{id: 'route-live-discord', fromId: liveBus.id, toId: MASTER_IN_ID, masterDestination: 'discord-bot', enabled: false, gainDb: 0},
 		],
 		scenes: [{id: 'scene-main', name: 'Main', placements: []}],
 		activeSceneId: 'scene-main',
