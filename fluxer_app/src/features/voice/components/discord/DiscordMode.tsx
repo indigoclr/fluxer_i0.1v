@@ -454,6 +454,40 @@ function DiscordModeScreen() {
 							: '○'}
 				</span>
 			</header>
+			<div className={styles.layout} data-flx="discord.mode.layout">
+				<nav className={styles.rail} aria-label="サーバー" data-flx="discord.mode.rail">
+					{guilds.map((guild) => (
+						<button key={guild.id} type="button" title={guild.name} aria-label={guild.name} aria-current={selGuild === guild.id || undefined}
+							className={selGuild === guild.id ? `${styles.railIcon} ${styles.railActive}` : styles.railIcon}
+							onClick={() => { setSelGuild(guild.id); void refreshGuild(guild.id); }} data-flx="discord.mode.rail.guild">
+							{guild.name.slice(0, 2)}
+						</button>
+					))}
+				</nav>
+				<aside className={styles.sidebar} aria-label="チャンネル" data-flx="discord.mode.sidebar">
+					<div className={styles.sidebarHead}>{guilds.find((g) => g.id === selGuild)?.name ?? 'Discord'}</div>
+					<div className={styles.category}>テキスト</div>
+					{textChannels.map((channel) => (
+						<button key={channel.id} type="button" title={channel.name} aria-current={selText === channel.id || undefined}
+							className={selText === channel.id ? `${styles.channelRow} ${styles.channelActive}` : styles.channelRow}
+							onClick={() => setSelText(channel.id)} data-flx="discord.mode.sidebar.text"># {channel.name}</button>
+					))}
+					<div className={styles.category}>ボイス</div>
+					{voiceChannels.map((channel) => (
+						<div key={channel.id}>
+							<button type="button" title={channel.name} aria-current={selVoice === channel.id || undefined}
+								className={selVoice === channel.id ? `${styles.channelRow} ${styles.channelActive}` : styles.channelRow}
+								onClick={() => setSelVoice(channel.id)} data-flx="discord.mode.sidebar.voice">🔊 {channel.name}</button>
+							{members.filter((m) => m.voiceChannelId === channel.id).map((m) => (
+								<div key={m.id} className={styles.voiceMember} title={m.displayName}>
+									<span className={styles.avatar}>{m.displayName.slice(0, 1)}</span>{m.displayName}
+									{m.selfMute || m.serverMute ? <span aria-label="ミュート">🔇</span> : null}
+									{m.selfDeaf ? <span aria-label="スピーカーミュート">🎧</span> : null}
+								</div>
+							))}
+						</div>
+					))}
+				</aside>
 			<div className={styles.body} data-flx="discord.mode.body">
 				{message != null && (
 					<p className={message.ok ? styles.ok : styles.error} role="status" data-flx="discord.mode.message">
@@ -1246,6 +1280,7 @@ function DiscordModeScreen() {
 						localStorage.setItem('fluxer-bridge-mappings',JSON.stringify(arr.map((m:any)=>({...m,enabled:false})))); say('取り込みました（無効状態）');}catch{say('JSONが不正です',false);}
 					}}>取り込み</button>
 				</details>
+			</div>
 			</div>
 		</div>
 	);
