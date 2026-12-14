@@ -1301,12 +1301,13 @@ Windows実機・実プラグイン・実Discord未検証。
 - 信号経路（共有除く）: 入力→ミキサーグラフ（宛先合算は
   マスター前）→レイテンシ補正（Mix／Discord合算）→マスター段
   （`apply_master_stage`: ミュート／フェーダー→インサートA-E→
-  出力）。グラフはマスターサブセット生合算を返し、呼び出し側が
-  Voice／Live／Monitor各経路へ同設定のマスター段を適用する。
-  Master OUT（Voice+Live）がFluxer＋Discord＋マイクテストへ
-  出る（詳細はMasterIN節が正）。
-- マイクテスト: バス255＝Master OUT（Voice+Liveのマスター後
-  合算、Discord送信と同信号）。levelsに
+  出力）。グラフはVoice／Liveラベルの前マスター成分と
+  キュー専用Monitor成分を返し、呼び出し側が合算して単一
+  マスター段を1回だけ適用し、Master OUTをVoice／Mixへ
+  分割してFluxer＋Discord＋マイクテストへ出す
+  （詳細はMasterIN節が正）。
+- マイクテスト: バス255＝Master OUT（単一マスター後信号、
+  Discord送信と同信号）。levelsに
   `masterLeftDb`／`masterRightDb` を追加しマスターストリップ
   メーターはタップ実測（旧エンジン時はLiveへフォールバック）。
 - マスターインサート可視化: マスターストリップへ
@@ -1379,7 +1380,7 @@ Windows実機・実プラグイン・実Discord未検証。
   ストリップINはMasterIN固定で非表示（同高空白）、OUT欄は
   「Fluxer+Discord」表示＋説明title。共有音声のみ例外で、
   非共有音声は全てMasterINへ集約し直行バイパスは無い。
-- `masterDestination` はマスターサブセット
+- `masterDestination` はルーティングラベル
   （`fluxer-voice`／`fluxer-live`／`local-monitor`）のみ。
   別トラック常時ON固定だが、どのストリップがVoice／Liveへ
   入るかはルーティングで変更可能（種別既定なし）。欠落／
@@ -1390,22 +1391,40 @@ Windows実機・実プラグイン・実Discord未検証。
   選択と旧宛先・トラック名項目は削除。設定UIの共有先・
   公開トラック名・個別publishも削除し、出力節はMaster OUT
   説明のみ。
-- エンジン: グラフ合算は `master_destinations`（Voice／Live／
-  Monitorサブセット）のみで直行合算は無い。各サブセットへ
-  マスター段（ミュート／フェーダー→インサートA-E、同設定の
-  インスタンス集合）を適用し、**Master OUT＝Voice+Live** を
-  Fluxer（bus0モノ／bus1ステレオ）、Discord（bus253）、
-  マイクテスト（bus255）、マスターメーターへ同一信号で出す。
-  Monitorキューはbus254。Discord専用ルート／遅延線／
+- エンジン: グラフは前マスター成分
+  （`master_voice`／`master_live`）とキュー専用成分
+  （`monitor_cue`）のみを返し直行合算は無い。Live成分を
+  遅延して合算し、単一マスター段（ミュート／フェーダー→
+  インサートA-E、1スロット=1インスタンス）を1回だけ適用、
+  **Master OUT** をFluxer（bus0モノ折り込み／bus1ステレオ）、
+  Discord（bus253）、マイクテスト（bus255）、
+  マスターメーターへ分割する。Monitor bus254はPTT前
+  Master OUT分割＋キュー専用成分。Discord専用ルート／遅延線／
   フォールバック警告、単一バス折り込み、別トラック／
   トラック上限／共有先の設定フィールドは削除。ブリッジは
   Voice／Liveを常時publishし、ソース割当・旧設定・共有先で
   抑止／改名しない（名前はVoice／Live固定）。検証・
   フィードバック上限・キャプチャ要否・ソロ／ミュート到達
-  判定は正規化サブセットを実効宛先とし、Discord到達は
+  判定は正規化ラベルを実効宛先とし、Discord到達は
   Voice／Live到達と同義。MasterINは送り元不可。
 - 検証: MixerDestinations 5件・ブリッジ4件・移行テスト・
   Rustグラフ／キャプチャテスト。Windows実機確認未了。
+- 内部統一・計測値（個数指標、CPU実測ではない）:
+  `GraphOutput` は `master_voice`／`master_live`（前マスター
+  成分）と `monitor_cue`（キュー専用成分）を返し、呼び出し側が
+  Live成分遅延→合算→`apply_master_stage` 1回→PTT→
+  bus0モノ／bus1ステレオ／bus253／bus255へ分割、Monitor
+  bus254はPTT前分割＋`monitor_cue`。マスターチェーンは
+  `master_chain: Vec<ChainSlot>` のみで、宛先別チェーン・
+  `sync_master_param_edits`・宛先別プリロードキーは削除。
+  プリロードキーは `master:<slotId>` で外部スロット1件=
+  インスタンス1。最大インスタンス15→5、プリロード
+  3件／スロット→1件、マスター処理2回／ブロック
+  （Monitor時3回）→1回、同期0。削減66.7%／66.7%／
+  50%（Monitor時66.7%）。ソロはVoice／Liveを同一送信
+  マスターとして判定。検証: cargo test 85件パス
+  （単一インスタンス・同期なし・キュー排他・ソロ・PTT）。
+  Windows実機・受信側Voice／Mix同時可聴時の二重感は未確認。
 
 ### プッシュ・トゥ・トークはマスター後（2026-12-15）
 
@@ -1418,8 +1437,8 @@ Windows実機・実プラグイン・実Discord未検証。
   （ミュート／スピーカーミュート中・Fluxer通話なしでも）、
   Discord送信開始時にも現在値を再報告する。
 - エンジン: `voice_send_muted` はグラフで声入力をマスター前
-  ゲート。`push_to_talk_gated` はVoice／Live両サブセットへ
-  マスター段適用後、`apply_push_to_talk_gate` で一括適用
+  ゲート。`push_to_talk_gated` は単一Master OUTへ
+  マスター段適用後、`apply_push_to_talk_gate` で1回適用
   （5ms線形ランプ、初回ブロックは即時。ランプ位置は
   整数フレーム数で保持し、閉端は完全無音・開端は
   正確にユニティ）。適用条件は送信中
@@ -1430,7 +1449,7 @@ Windows実機・実プラグイン・実Discord未検証。
   直接音声は通らないため止まらない。Discordは
   ゲート後Master OUT＋直接共有音声。
 - 検証: Activity所有権テスト、Rustゲートテスト
-  （閉開始で漏れなし・開閉ランプ・両サブセット）。
+  （閉開始で漏れなし・開閉ランプ・単一バッファ）。
   Windows実機確認未了。
 
 ### 音声共有＝指定アウトプットの画面共有（画面なし）（2026-12-15）
@@ -1468,7 +1487,7 @@ Windows実機・実プラグイン・実Discord未検証。
   指定アウトプット（画面直接時は加算しない）、マイクテスト
   bus255・マスターメーターはMaster OUTのみ。
 - 二重防止: `audio_share_suppressed_source_ids` が指定と一致する
-  ミキサー入力だけをグラフ評価でバス・マスター各サブセットから
+  ミキサー入力だけをグラフ評価でバス・マスターから
   除外（割当保持・停止で復帰、別入力は鳴り続ける）。画面直接中は
   全 `daw-share*` を除外し、バス2送出とmain転送を止めて直接
   トラックを1つに保つ。他の音声はMaster OUT経由。
@@ -1526,7 +1545,7 @@ Windows実機・実プラグイン・実Discord未検証。
   再生側約20、プラグイン申告・補正・Opus・ネットワーク別）。
   5ms化でティック頻度は10ms時の2倍となりCPU wakeupが増える。
   メーター60fps時のlevels JSON生成・IPC、内蔵表示rAF、
-  マスター宛先毎の最大4チェーン複製もCPU要因。
+  マスター宛先毎のチェーン複製もCPU要因だった（内部単一化で解消、MasterIN節）。
 - 操作遅延主因はドラッグ中の全体プロファイル複製・再描画と、
   最大待ち80/150ms毎の全量保存（JSON化＋書込み＋fsync＋
   ディレクトリfsyncをmain同期実行）。プラグインstateが大きいほど悪化。
@@ -1786,7 +1805,7 @@ Windows実機・実プラグイン・実Discord未検証。
   （ミュート／OFFは無音、フェーダー-60=-∞は完全無音）。
   行列はメイン出力／FMPでストリップのデュアルパン、FMPオフの
   センドで独自バランスパン。Solo判定は最終宛先キー
-  （即時宛先＋下流マスターサブセット）で行い、ソロ信号の
+  （即時宛先＋下流の同一送信マスター／Monitorキュー）で行い、ソロ信号の
   運搬バスとソロバスへの入力を除外する。マスターフェーダーも
   `fader_gain_db` で-60完全無音。`parse_slots` の容量は
   空きウェル込み（マスターA-E／声16）で、枠外スロットは鳴らない。
@@ -1844,7 +1863,7 @@ Windows実機・実プラグイン・実Discord未検証。
 
 ## 2026-12-15 Discord/ミキサー/設定修正・形骸削除（実装済み・実機未確認）
 - Discord: チャンネルアイコン1.25rem・Fluxerサイドバー/メンバー幅。`DiscordMarkdown`（SafeMarkdown＋markup＋絵文字画像）、Embed/添付/リアクション（message-react能力）/スレッド（kind=thread、親配下）/ロールグループ（hoist/color）/右ペイン選択チャンネル・接続中一覧。通知バッジはguild/category/channel/DM集計。操作カードはDiscord設定「操作」カテゴリへ移設、中央はチャットのみ。ポップオーバーは`createPortal(document.body)`、内蔵z1150+。ボイス送信プライム60ms・滞留160ms上限→80ms、受信話者FIFO 20msペーシング・bus252ジッタ60ms。
-- マスター: `sync_master_param_edits`でLiveコピー編集を全宛先へ複製、構造変更即時再構築＋読み込み中プレースホルダ。ナロー用コンパクトレイテンシー行。既定プロファイルのバス入出力ルートなし。ゲートRange下限-90dBセンチネル=-∞（正確無音）。内蔵ゲイン`gain`（-∞〜+48dB）5種目。
+- マスター: 内部単一インスタンス（宛先コピー・`sync_master_param_edits`削除、後段分割）、構造変更即時再構築＋読み込み中プレースホルダ。ナロー用コンパクトレイテンシー行。既定プロファイルのバス入出力ルートなし。ゲートRange下限-90dBセンチネル=-∞（正確無音）。内蔵ゲイン`gain`（-∞〜+48dB）5種目。
 - 設定: スタジオ上部バナー削除。`PAN_DEPTH_DB=-3`固定（TS/Rust、設定項目削除、固定19件）。音声チェック直前に`MixerStripBank`埋め込み（同一プロファイル）。範囲共有音声は`audioShareOutput`選択＋直接共有、`includeAudio:false`で二重防止。
 - PTT: `modifierSide`左右区別、Windows既定右Ctrl、記録済み選択が既定を抑制、クリア/復元可。Discord側トグルは同一`transmitMode`共有。SEは`PushToTalkSound`生成トーン、ローカル出力のみ、単一ボイス＋40msデバウンス、設定`pushToTalkSoundEnabled/Volume`（既定ON/35%）。
 - 形骸削除: トレイ（DesktopTray等・設定6項目）削除しアカウント/ドックメニューのみ`DesktopAccountMenu`へ、死にモジュール/IPC/項目/CSS/export、エンジン未読設定・死にプロトコル項目削除（警告0）。クラッシュ特定は`identifyCrashCulprit`（容疑者一意時のみストライク、2回でブラックリスト・ドライバイパス）。
