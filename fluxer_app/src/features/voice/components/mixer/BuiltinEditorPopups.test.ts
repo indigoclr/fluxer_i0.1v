@@ -30,13 +30,18 @@ describe('built-in editor popups (external-editor behavior)', () => {
 		expect(eq).toMatchObject({x: 100, y: 100});
 	});
 
-	it('clamps positions below the window bar and inside the viewport', () => {
+	it('allows parking beyond the right/bottom edge while keeping the header grabbable', () => {
 		const popups = openBuiltinEditorPopup([], 'eq-1', {x: 5000, y: -100}, viewport);
-		expect(popups[0]?.x).toBe(1280 - 392 - 8);
+		expect(popups[0]?.x).toBe(1280 - 96);
 		expect(popups[0]?.y).toBe(40);
 		const moved = moveBuiltinEditorPopup(popups, 'eq-1', {x: -50, y: 5000}, viewport);
 		expect(moved[0]?.x).toBe(8);
-		expect(moved[0]?.y).toBe(800 - 540 - 8);
+		expect(moved[0]?.y).toBe(800 - 48);
+	});
+
+	it('keeps a saved partially off-screen position on reopen', () => {
+		const popups = openBuiltinEditorPopup([], 'eq-1', {x: 1100, y: 700}, viewport);
+		expect(popups[0]).toMatchObject({x: 1100, y: 700});
 	});
 
 	it('raise/close/prune only affect the named window', () => {
