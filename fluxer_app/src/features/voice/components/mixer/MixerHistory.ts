@@ -70,9 +70,16 @@ export function historyCoalesceKey(previous: unknown, next: unknown): string | n
 	}
 	const prevRecord = previous as Record<string, unknown>;
 	const nextRecord = next as Record<string, unknown>;
-	const keys = new Set([...Object.keys(prevRecord), ...Object.keys(nextRecord)]);
-	for (const key of keys) {
+	// Same visit order as the former key Set (previous keys, then
+	// added keys) without allocating a Set per object node: this
+	// runs on every drag frame against a whole-profile clone.
+	for (const key of Object.keys(prevRecord)) {
 		const child = historyCoalesceKey(prevRecord[key], nextRecord[key]);
+		if (child != null) return child === '' ? key : `${key}.${child}`;
+	}
+	for (const key of Object.keys(nextRecord)) {
+		if (key in prevRecord) continue;
+		const child = historyCoalesceKey(undefined, nextRecord[key]);
 		if (child != null) return child === '' ? key : `${key}.${child}`;
 	}
 	return null;
