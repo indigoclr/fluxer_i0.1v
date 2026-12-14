@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import {appendFileSync} from 'node:fs';
-import {join} from 'node:path';
 import {app, BrowserWindow} from 'electron';
 
 /**
@@ -17,14 +15,6 @@ import {app, BrowserWindow} from 'electron';
  * no separate preload to fail).
  */
 
-function studioLog(message: string): void {
-	try {
-		appendFileSync(join(app.getPath('userData'), 'studio-window.log'), `${new Date().toISOString()} ${message}\n`);
-	} catch {
-		// Logging must never break opening settings.
-	}
-}
-
 export function openStudioWindow(): void {
 	if (!app.isReady()) {
 		void app.whenReady().then(() => openStudioWindow());
@@ -33,7 +23,6 @@ export function openStudioWindow(): void {
 	const windows = BrowserWindow.getAllWindows().filter((win) => !win.isDestroyed());
 	const main = windows[0];
 	if (main == null) {
-		studioLog('openStudioWindow: no main window yet');
 		return;
 	}
 	if (main.isMinimized()) main.restore();
@@ -45,7 +34,6 @@ export function openStudioWindow(): void {
 		// initialTab="studio". Sending 'open-settings' as well would
 		// push the settings modal twice.
 		main.webContents.send('open-studio-settings');
-		studioLog('studio settings requested in main window');
 	};
 	if (main.webContents.isLoading()) {
 		main.webContents.once('did-finish-load', request);
