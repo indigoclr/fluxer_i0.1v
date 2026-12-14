@@ -34,6 +34,7 @@ import {isActiveVoiceChannelP2p} from '@app/features/voice/state/ChannelP2pStatu
 import VoiceCallLayout from '@app/features/voice/state/VoiceCallLayout';
 import VoicePrompts from '@app/features/voice/state/VoicePrompts';
 import VoiceSettings from '@app/features/voice/state/VoiceSettings';
+import {syncStandardMicToStudio} from '@app/features/voice/studio/MicDeviceSync';
 import {hasDeviceLabels, resolveEffectiveDeviceId} from '@app/features/voice/utils/VoiceDeviceManager';
 import {
 	formatVoiceAudioDeviceLabel,
@@ -98,7 +99,7 @@ export function openVoiceVideoSettings(onClose: () => void, section?: VoiceVideo
 		modal(
 			() => (
 				<UserSettingsModal
-					initialTab="voice_video"
+					initialTab="studio"
 					initialSubtab={section}
 					data-flx="voice.voice-settings-menus.open-voice-video-settings.user-settings-modal"
 				/>
@@ -126,6 +127,10 @@ const VoiceAudioDeviceSubmenu: React.FC<VoiceAudioDeviceSubmenuProps> = observer
 	const selectDevice = (deviceId: string): void => {
 		if (isInput) {
 			VoiceSettingsCommands.update({inputDeviceId: deviceId});
+			// Keep the studio (WASAPI) mic in sync by name; ambiguous
+			// same-name devices are left unchanged (badge in settings).
+			const label = devices.find((device) => device.deviceId === deviceId)?.label;
+			if (label) void syncStandardMicToStudio(label).catch(() => undefined);
 			return;
 		}
 		VoiceSettingsCommands.update({outputDeviceId: deviceId});
@@ -736,7 +741,7 @@ export const VoiceMoreOptionsMenu: React.FC<VoiceMoreOptionsMenuProps> = observe
 							modal(
 								() => (
 									<UserSettingsModal
-										initialTab="voice_video"
+										initialTab="studio"
 										data-flx="voice.voice-settings-menus.voice-more-options-menu.user-settings-modal"
 									/>
 								),
