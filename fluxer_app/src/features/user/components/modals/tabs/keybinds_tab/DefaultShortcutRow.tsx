@@ -50,6 +50,10 @@ const GLOBAL_DESCRIPTOR = msg({
 	message: 'Global keybind',
 	comment: 'Toggle in the keybinds tab. When on, the shortcut works even when Fluxer is not focused.',
 });
+const RESTORE_DEFAULT_DESCRIPTOR = msg({
+	message: 'Restore default keybind',
+	comment: 'Button or menu action label in the keybinds tab. Brings back the default assignment.',
+});
 
 export const DefaultShortcutRow: React.FC<{
 	row: ShortcutRowModel;
@@ -72,11 +76,14 @@ export const DefaultShortcutRow: React.FC<{
 				const perAction = actions.map((action) => ({
 					action,
 					label: getCustomKeybindActionLabel(i18n, action.action, action.label),
-					hasCustomBinding: Keybind.getCustomKeybinds().some((entry) => entry.action === action.action),
+					hasCustomBinding: Keybind.getPrimaryCustomKeybind(action.action) !== null,
+					hasDefaultAssignment: Keybind.hasDefaultAssignment(action.action),
+					defaultCleared: Keybind.isDefaultAssignmentCleared(action.action),
 				}));
 				const globalAction =
 					actions.length === 1 &&
-					perAction[0].hasCustomBinding &&
+					(perAction[0].hasCustomBinding ||
+						(perAction[0].hasDefaultAssignment && !perAction[0].defaultCleared)) &&
 					!GlobalShortcuts.isPortalBackend &&
 					Keybind.isActionGlobalCapable(actions[0].action)
 						? actions[0].action
@@ -95,7 +102,7 @@ export const DefaultShortcutRow: React.FC<{
 								</CheckboxItem>
 							</MenuGroup>
 						) : null}
-						{perAction.map(({action, label, hasCustomBinding}) => (
+						{perAction.map(({action, label, hasCustomBinding, hasDefaultAssignment, defaultCleared}) => (
 							<MenuGroup key={action.action} data-flx="user.keybinds-tab.open-row-menu.menu-group">
 								<MenuItem
 									icon={<EditSimpleIcon size={16} data-flx="user.keybinds-tab.open-row-menu.edit-icon" />}
@@ -109,19 +116,33 @@ export const DefaultShortcutRow: React.FC<{
 										? i18n._(hasCustomBinding ? ADD_ANOTHER_KEYBIND_DESCRIPTOR : SET_KEYBIND_DESCRIPTOR)
 										: i18n._(SET_KEYBIND_FOR_DESCRIPTOR, {label})}
 								</MenuItem>
-								{hasCustomBinding ? (
+								{hasCustomBinding || (hasDefaultAssignment && !defaultCleared) ? (
 									<MenuItem
 										icon={<RetryIcon size={16} data-flx="user.keybinds-tab.open-row-menu.retry-icon" />}
 										danger
 										onClick={() => {
 											onClose();
-											Keybind.removeCustomKeybindsForAction(action.action);
+											// Records the clear so a default
+											// assignment stays unassigned.
+											Keybind.clearKeybindAssignment(action.action);
 										}}
 										data-flx="user.keybinds-tab.open-row-menu.menu-item.clear"
 									>
 										{perAction.length === 1
 											? i18n._(CLEAR_ASSIGNMENT_DESCRIPTOR)
 											: i18n._(CLEAR_ASSIGNMENT_FOR_DESCRIPTOR, {label})}
+									</MenuItem>
+								) : null}
+								{defaultCleared ? (
+									<MenuItem
+										icon={<RetryIcon size={16} data-flx="user.keybinds-tab.open-row-menu.retry-icon--2" />}
+										onClick={() => {
+											onClose();
+											Keybind.removeCustomKeybindsForAction(action.action);
+										}}
+										data-flx="user.keybinds-tab.open-row-menu.menu-item.restore-default"
+									>
+										{i18n._(RESTORE_DEFAULT_DESCRIPTOR)}
 									</MenuItem>
 								) : null}
 							</MenuGroup>
