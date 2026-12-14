@@ -1074,6 +1074,11 @@ contextBridge.exposeInMainWorld('fluxerStudio', {
 	powerPlan: () => ipcRenderer.invoke('fluxer-studio:power-plan'),
 	clearBlacklist: () => ipcRenderer.invoke('fluxer-studio:clear-blacklist'),
 	engineStatus: () => ipcRenderer.invoke('fluxer-studio:engine-status'),
+	onLevels: (callback: (levels: unknown) => void) => {
+		const listener = (_event: unknown, levels: unknown) => callback(levels);
+		ipcRenderer.on('fluxer-studio:levels', listener as never);
+		return () => ipcRenderer.removeListener('fluxer-studio:levels', listener as never);
+	},
 	openEditor: (slotId: string) => ipcRenderer.invoke('fluxer-studio:open-editor', slotId),
 	closeEditor: (slotId: string) => ipcRenderer.invoke('fluxer-studio:close-editor', slotId),
 	focusEditor: (slotId: string) => ipcRenderer.invoke('fluxer-studio:focus-editor', slotId),
