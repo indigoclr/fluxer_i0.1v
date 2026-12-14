@@ -703,6 +703,10 @@ export interface StudioSettings {
 	readonly machineDetected: boolean;
 	/** Why the current tier is in effect (user-visible, may be ''). */
 	readonly currentTierReason: string;
+	/** Plugin editor popup: keep above other windows. */
+	readonly pluginEditorAlwaysOnTop?: boolean;
+	/** Remembered popup position per slot id. */
+	readonly pluginEditorPositions?: Readonly<Record<string, {x: number; y: number}>>;
 }
 
 export const DEFAULT_STUDIO_SETTINGS: StudioSettings = {
@@ -778,6 +782,8 @@ export const DEFAULT_STUDIO_SETTINGS: StudioSettings = {
 	detectedHwEncoder: false,
 	machineDetected: false,
 	currentTierReason: '',
+	pluginEditorAlwaysOnTop: false,
+	pluginEditorPositions: {},
 };
 
 export interface StudioProfile {
