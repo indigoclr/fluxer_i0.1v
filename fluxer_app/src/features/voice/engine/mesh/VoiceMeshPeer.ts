@@ -27,11 +27,28 @@ function withMimeType(mimeType: string): (codec: RTCRtpCodec) => boolean {
 	return (codec) => codec.mimeType.toLowerCase() === mimeType;
 }
 
+/** Ensure Opus negotiates stereo: stereo=1 (send) + sprop-stereo=1
+ * (receive capability), preserving other fmtp params. Without
+ * sprop-stereo the peer may send mono even for a stereo Mix track. */
+export function ensureOpusStereoFmtp(fmtp: string | undefined): string {
+	const params = new Map<string, string>();
+	for (const part of (fmtp ?? '').split(';')) {
+		const eq = part.indexOf('=');
+		if (eq > 0) params.set(part.slice(0, eq).trim(), part.slice(eq + 1).trim());
+	}
+	params.set('stereo', '1');
+	params.set('sprop-stereo', '1');
+	return [...params.entries()].map(([k, v]) => `${k}=${v}`).join(';');
+}
+
 function codecPreferences(src: VoiceMeshSource): Array<RTCRtpCodec> {
 	const kind = VOICE_MESH_TRACK_KINDS[src];
 	const codecs = RTCRtpReceiver.getCapabilities(kind)?.codecs ?? [];
 	if (kind === Track.Kind.Audio) {
-		return [...codecs.filter(withMimeType('audio/red')), ...codecs.filter(withMimeType('audio/opus'))];
+		const opus = codecs
+			.filter(withMimeType('audio/opus'))
+			.map((codec) => ({...codec, channels: 2, sdpFmtpLine: ensureOpusStereoFmtp(codec.sdpFmtpLine)}));
+		return [...codecs.filter(withMimeType('audio/red')), ...opus];
 	}
 	return [
 		...selectPublisherCodecPreferences('h264', codecs).filter(withMimeType('video/h264')),
