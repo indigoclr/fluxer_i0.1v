@@ -301,6 +301,9 @@ export function migrateStudioProfile(raw: unknown): StudioProfile {
 	const discord = {...gateMigrated.discord} as Record<string, unknown>;
 	delete discord.token;
 	delete discord.botToken;
+	// Discord-Fluxer bridge was removed (2026-12-14): a legacy
+	// profile's mappings are ignored and dropped on load/save.
+	delete discord.bridgeMappings;
 	// Legacy blacklist entries were written by the old false-positive
 	// paths (load/scan failure, unconfirmed engine exit) that banned
 	// every enabled plugin at once. Only entries backed by repeated
