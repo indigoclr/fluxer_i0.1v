@@ -18,8 +18,25 @@ import {
 	feedbackLoopPath,
 	MixerStripBank,
 	MixerViewControls,
-	ProfileHistory,
 } from '@app/features/voice/components/mixer/ChannelStrip';
+import {
+	clampMixerHeight,
+	historyCoalesceKey,
+	mixerPanelMaxHeightPx,
+	mixerPanelMinHeightPx,
+	ProfileHistory,
+	shouldRecordHistory,
+} from '@app/features/voice/components/mixer/MixerHistory';
+
+export {
+	clampMixerHeight,
+	MIXER_PANEL_MAX_HEIGHT_PX,
+	MIXER_PANEL_MAX_VIEWPORT_RATIO,
+	MIXER_PANEL_MIN_HEIGHT_PX,
+	MIXER_PANEL_RESERVED_TOP_PX,
+	mixerPanelMaxHeightPx,
+	mixerPanelMinHeightPx,
+} from '@app/features/voice/components/mixer/MixerHistory';
 import styles from '@app/features/voice/components/mixer/StudioMixerPanel.module.css';
 import {SlidersHorizontalIcon, XIcon} from '@phosphor-icons/react';
 import {clsx} from 'clsx';
@@ -56,6 +73,8 @@ interface ChannelStrip {
 	preampPercent?: number;
 	outputPreampPercent?: number;
 	groupId?: string | null;
+	color?: string | null;
+	inactive?: boolean;
 	[key: string]: unknown;
 }
 
@@ -69,6 +88,8 @@ interface StereoBus {
 	soloSafe?: boolean;
 	preampPercent?: number;
 	outputPreampPercent?: number;
+	color?: string | null;
+	inactive?: boolean;
 	[key: string]: unknown;
 }
 
@@ -219,40 +240,6 @@ function errorText(error: unknown): string {
 
 const clamp = (value: number, min: number, max: number) =>
 	Number.isFinite(value) ? Math.min(max, Math.max(min, value)) : min;
-
-export const MIXER_PANEL_MIN_HEIGHT_PX = 320;
-export const MIXER_PANEL_MAX_HEIGHT_PX = 1600;
-/** Space always left above the panel so the drag handle and the call
- * bar stay reachable; without it a tall panel can cover its own handle
- * and become impossible to shrink back. */
-export const MIXER_PANEL_RESERVED_TOP_PX = 96;
-export const MIXER_PANEL_MAX_VIEWPORT_RATIO = 0.85;
-
-export function mixerPanelMaxHeightPx(viewportHeightPx?: number): number {
-	const viewport =
-		viewportHeightPx ?? (typeof window !== 'undefined' ? window.innerHeight : Number.NaN);
-	if (!Number.isFinite(viewport) || viewport <= 0) return MIXER_PANEL_MAX_HEIGHT_PX;
-	return Math.max(
-		160,
-		Math.min(
-			MIXER_PANEL_MAX_HEIGHT_PX,
-			Math.floor(viewport * MIXER_PANEL_MAX_VIEWPORT_RATIO),
-			Math.floor(viewport - MIXER_PANEL_RESERVED_TOP_PX),
-		),
-	);
-}
-
-export function mixerPanelMinHeightPx(viewportHeightPx?: number): number {
-	// On very short viewports the minimum yields to the maximum, so the
-	// reserved strip above the panel is never sacrificed.
-	return Math.min(MIXER_PANEL_MIN_HEIGHT_PX, mixerPanelMaxHeightPx(viewportHeightPx));
-}
-
-export function clampMixerHeight(px: number, viewportHeightPx?: number): number {
-	return Math.round(
-		clamp(px, mixerPanelMinHeightPx(viewportHeightPx), mixerPanelMaxHeightPx(viewportHeightPx)),
-	);
-}
 
 // ---------------------------------------------------------------------------
 // Open state: module store + localStorage, shared by every button/host.
@@ -433,13 +420,13 @@ function StudioMixerPanel() {
 	);
 	const maxPanelHeightPx = mixerPanelMaxHeightPx(viewportHeightPx || undefined);
 	const minPanelHeightPx = mixerPanelMinHeightPx(viewportHeightPx || undefined);
-	const heightLoadedRef = useRef(false);
 	const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 	const pendingProfileRef = useRef<StudioProfile | null>(null);
 
 	const saveInFlightRef = useRef(false);
 	const historyRef = useRef(new ProfileHistory<StudioProfile>());
 	const lastEditAtRef = useRef(0);
+	const lastEditKeyRef = useRef<string | null>(null);
 	const [, setHistoryTick] = useState(0);
 	const loadSeqRef = useRef(0);
 	const editSeqRef = useRef(0);
@@ -491,7 +478,7 @@ function StudioMixerPanel() {
 	const profileRef = useRef<StudioProfile | null>(null);
 	profileRef.current = profile;
 	const edit = useCallback(
-		(mutator: (draft: StudioProfile) => void, immediate = false) => {
+		(mutator: (draft: StudioProfile) => void, immediate = false, recordHistory = true) => {
 			const current = profileRef.current;
 			if (current == null) return;
 			const draft = JSON.parse(JSON.stringify(current)) as StudioProfile;
@@ -501,9 +488,27 @@ function StudioMixerPanel() {
 				setError(`エラー: 編集に失敗しました: ${errorText(editError)}`);
 				return;
 			}
+			// No-op edits (capacity reached, Alt-reset at default, move
+			// at the edge) record nothing and keep redo intact.
+			const key = historyCoalesceKey(current, draft);
+			if (key == null) return;
 			const now = Date.now();
-			if (immediate || now - lastEditAtRef.current > 800) historyRef.current.push(current);
-			lastEditAtRef.current = now;
+			if (
+				recordHistory &&
+				shouldRecordHistory({
+					immediate,
+					key,
+					lastKey: lastEditKeyRef.current,
+					lastAtMs: lastEditAtRef.current,
+					nowMs: now,
+				})
+			) {
+				historyRef.current.push(current);
+			}
+			if (recordHistory) {
+				lastEditAtRef.current = now;
+				lastEditKeyRef.current = immediate ? null : key;
+			}
 			setHistoryTick((t) => t + 1);
 			editSeqRef.current += 1;
 			profileRef.current = draft;
@@ -515,6 +520,8 @@ function StudioMixerPanel() {
 
 	const applyHistory = useCallback((next: StudioProfile | null) => {
 		if (next == null) return;
+		lastEditAtRef.current = 0;
+		lastEditKeyRef.current = null;
 		editSeqRef.current += 1;
 		profileRef.current = next;
 		setProfile(next);
@@ -528,7 +535,8 @@ function StudioMixerPanel() {
 	useEffect(() => {
 		const onKey = (e: KeyboardEvent) => {
 			const target = e.target as HTMLElement | null;
-			if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT' || target.isContentEditable)) return;
+			if (target == null || panelRef.current == null || !panelRef.current.contains(target)) return;
+			if (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT' || target.isContentEditable) return;
 			if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') { e.preventDefault(); if (e.shiftKey) redo(); else undo(); }
 			else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'y') { e.preventDefault(); redo(); }
 		};
@@ -553,11 +561,13 @@ function StudioMixerPanel() {
 			if (seq !== loadSeqRef.current || editSeqRef.current !== editSeqAtStart) return;
 			if (loaded == null) throw new Error('プロファイルの形式が不正です');
 			setProfile(loaded);
-			if (!heightLoadedRef.current) {
-				heightLoadedRef.current = true;
-				const saved = loaded.settings.mixerPanelHeightPx;
-				if (typeof saved === 'number' && saved > 0) setPanelHeightPx(clampMixerHeight(saved));
-			}
+			profileRef.current = loaded;
+			historyRef.current.clear();
+			lastEditAtRef.current = 0;
+			lastEditKeyRef.current = null;
+			setHistoryTick((t) => t + 1);
+			const saved = loaded.settings.mixerPanelHeightPx;
+			setPanelHeightPx(typeof saved === 'number' && saved > 0 ? clampMixerHeight(saved) : null);
 			setError(null);
 		} catch (loadError) {
 			if (seq === loadSeqRef.current) {
@@ -636,9 +646,13 @@ function StudioMixerPanel() {
 		if (clamped === panelHeightPx) return;
 		setPanelHeightPx(clamped);
 		if (profileRef.current != null) {
-			edit((draft) => {
-				draft.settings.mixerPanelHeightPx = clamped;
-			});
+			edit(
+				(draft) => {
+					draft.settings.mixerPanelHeightPx = clamped;
+				},
+				false,
+				false,
+			);
 		}
 	}, [panelHeightPx, viewportHeightPx, edit]);
 
@@ -656,9 +670,12 @@ function StudioMixerPanel() {
 	/** Double-click the handle: back to the stylesheet default height. */
 	const resetPanelHeight = useCallback(() => {
 		setPanelHeightPx(null);
-		edit((draft) => {
-			draft.settings.mixerPanelHeightPx = 0;
-		});
+		edit(
+			(draft) => {
+				draft.settings.mixerPanelHeightPx = 0;
+			},
+			true,
+		);
 	}, [edit]);
 
 	const onResizePointerDown = useCallback(
@@ -717,9 +734,9 @@ function StudioMixerPanel() {
 			style={
 				panelHeightPx != null
 					? {
-							height: `min(${panelHeightPx}px, 85vh, calc(100vh - 6rem))`,
-							minHeight: 'min(20rem, 85vh, calc(100vh - 6rem))',
-							maxHeight: 'min(85vh, calc(100vh - 6rem))',
+							height: `min(${panelHeightPx}px, 85vh, calc(100vh - 6.75rem))`,
+							minHeight: 'min(20rem, 85vh, calc(100vh - 6.75rem))',
+							maxHeight: 'min(85vh, calc(100vh - 6.75rem))',
 						}
 					: undefined
 			}
@@ -731,7 +748,7 @@ function StudioMixerPanel() {
 				aria-label="ミキサーの高さを変更（上下キー、Shiftで大きく、Home/Endで最小/最大、ダブルクリックで既定に戻す）"
 				aria-valuemin={minPanelHeightPx}
 				aria-valuemax={maxPanelHeightPx}
-				aria-valuenow={panelHeightPx ?? undefined}
+				aria-valuenow={panelHeightPx ?? Math.min(960, maxPanelHeightPx)}
 				tabIndex={0}
 				title="ドラッグまたは上下キーでミキサーの高さを変更（ダブルクリックで既定に戻す）"
 				onPointerDown={onResizePointerDown}
@@ -899,26 +916,22 @@ function StudioMixerPanel() {
 									{sourceName(route.fromId)} → {sourceName(route.toId)}
 								</label>
 								<NumericInput
-									value={effectiveGainDb}
+									value={route.gainDb}
 									min={-60}
-									max={loop != null ? FEEDBACK_LOOP_GAIN_CAP_DB : 12}
+									max={12}
 									step={0.5}
 									unit="dB"
 									label={`${sourceName(route.fromId)} から ${sourceName(route.toId)} へのゲイン`}
 									onChange={(gainDb) =>
 										edit((draft) => {
 											const target = draft.routes.find((r) => r.id === route.id);
-											if (target) {
-												target.gainDb =
-													loop != null ? Math.min(gainDb, FEEDBACK_LOOP_GAIN_CAP_DB) : gainDb;
-											}
+											if (target) target.gainDb = gainDb;
 										})
 									}
 								/>
 								{loop != null && (
 									<span role="alert" data-flx="voice.mixer.route-loop-warning">
-										⚠ フィードバック循環: {loop.map(sourceName).join(' → ')}（割当保持・実効上限
-										{FEEDBACK_LOOP_GAIN_CAP_DB}dB、保存値 {route.gainDb}dB）{' '}
+										⚠ フィードバック循環: {loop.map(sourceName).join(' → ')}（割当保持・実効 {effectiveGainDb}dB／上限{FEEDBACK_LOOP_GAIN_CAP_DB}dB、保存値 {route.gainDb}dB）{' '}
 										<button
 											type="button"
 											onClick={() =>
@@ -952,7 +965,7 @@ function StudioMixerPanel() {
 				</div>
 			)}
 			<footer className={styles.footer} data-flx="voice.mixer.footer">
-				Ctrl+Shift+M: 表示/非表示 ・ Esc: 閉じる ・ 上端ドラッグ/上下キー: 高さ変更 ・ Alt+クリック: フェーダー0dB/パン中央/入出力プリアンプ100% ・ インサート: 空きクリックでプラグイン一覧／使用中クリックでメニュー／ダブルクリックでエディタ／ドラッグ・Alt+↑↓で並び替え（声のみ） ・ センド空きクリックで送り先一覧 ・ Shift+ドラッグ: 微調整 ・ 変更は即時保存・エンジンへ反映されます
+				Ctrl+Shift+M: 表示/非表示 ・ Esc: 閉じる ・ 上端ドラッグ/上下キー: 高さ変更 ・ Alt+クリック: フェーダー0dB/パン中央/入出力プリアンプ100% ・ インサート: 空きクリックでプラグイン一覧／使用中クリックでエディタ・Ctrl+クリックでバイパス・▾/右クリックでメニュー（No Insert最上段）／ドラッグ・Alt+↑↓で並び替え（声のみ） ・ センド空きクリックで送り先一覧・右クリックでNo Send ・ トラック: ヘッダードラッグ/名前Alt+←→で並び替え・色バー・OFF・名前ダブルクリックで改名 ・ Ctrl+Z/Ctrl+Y: 元に戻す/やり直す ・ Shift+ドラッグ: 微調整 ・ 変更は即時保存・エンジンへ反映されます
 			</footer>
 		</aside>
 	);
