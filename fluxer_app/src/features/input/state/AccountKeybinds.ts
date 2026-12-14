@@ -5,7 +5,7 @@ import {isAccountKeybindCommand, type KeybindCommand} from '@app/features/input/
 import {AppStorageKey} from '@app/features/platform/state/AppStorageKeys';
 import {makePersistent} from '@app/features/platform/utils/MobXPersistence';
 import {initializeStore} from '@app/features/platform/utils/StoreInitialization';
-import {makeAutoObservable} from 'mobx';
+import {makeAutoObservable, runInAction} from 'mobx';
 
 function isStoredEntry(value: unknown): value is CustomKeybindEntry {
 	if (typeof value !== 'object' || value === null) return false;
@@ -30,6 +30,9 @@ class AccountKeybinds {
 
 	private async initPersistence(): Promise<void> {
 		await makePersistent(this, AppStorageKey.ACCOUNT_KEYBINDS, ['entries'], {syncAcrossTabs: true});
+		runInAction(() => {
+			this.entries = [...this.validEntries];
+		});
 	}
 
 	get validEntries(): ReadonlyArray<CustomKeybindEntry> {
