@@ -62,6 +62,10 @@ export function setVoiceAudioContextOutput(context: AudioContext, sinkId: string
 				return;
 			}
 			const destination = context.createMediaStreamDestination();
+			// Stereo receive: never let the routed output collapse to mono.
+			destination.channelCount = 2;
+			destination.channelCountMode = 'explicit';
+			destination.channelInterpretation = 'speakers';
 			const element = new Audio();
 			element.autoplay = true;
 			element.srcObject = destination.stream;
@@ -104,7 +108,17 @@ export function createVoiceSoftClipNode(context: BaseAudioContext): {input: Gain
 	if (typeof context.createGain !== 'function' || typeof context.createWaveShaper !== 'function') return null;
 	const input = context.createGain();
 	input.gain.value = 1 / VOICE_TRACK_MAX_TOTAL_GAIN;
+	// Explicit stereo through the master soft clip: a stereo remote
+	// (Mix/DAW) must not downmix to mono here.
+	for (const node of [input]) {
+		node.channelCount = 2;
+		node.channelCountMode = 'explicit';
+		node.channelInterpretation = 'speakers';
+	}
 	const output = context.createWaveShaper();
+	output.channelCount = 2;
+	output.channelCountMode = 'explicit';
+	output.channelInterpretation = 'speakers';
 	output.curve = createVoiceSoftClipCurve();
 	output.oversample = 'none';
 	input.connect(output);
@@ -114,6 +128,15 @@ export function createVoiceSoftClipNode(context: BaseAudioContext): {input: Gain
 function installMasterSoftClip(context: AudioContext): void {
 	const hardwareDestination = context.destination;
 	if (!hardwareDestination) return;
+	// WebAudio destination explicit stereo (clamped to device max):
+	// remote stereo playback stays L/R separated end to end.
+	try {
+		hardwareDestination.channelCount = Math.min(2, hardwareDestination.maxChannelCount || 2);
+		hardwareDestination.channelCountMode = 'explicit';
+		hardwareDestination.channelInterpretation = 'speakers';
+	} catch (error) {
+		logger.debug('Could not set explicit stereo on voice destination', {error});
+	}
 	const softClip = createVoiceSoftClipNode(context);
 	if (!softClip) return;
 	try {
