@@ -101,7 +101,9 @@ export type StudioEngineEvent =
 	| {readonly type: 'plugin-crashed'; readonly slotId: string; readonly reason: string}
 	| {readonly type: 'load-failed'; readonly slotId: string; readonly reason: string}
 	| {readonly type: 'plugin-loaded'; readonly slotId: string; readonly name: string; readonly classId: string; readonly diagnostics: string}
-	| {readonly type: 'error'; readonly message: string}
+	| {readonly type: 'error'; readonly message: string; readonly slotId?: string}
+	| {readonly type: 'editor-opened'; readonly slotId: string; readonly name: string; readonly visible: boolean; readonly diagnostics: string}
+	| {readonly type: 'editor-failed'; readonly slotId: string; readonly stage: string; readonly message: string}
 	| {readonly type: 'editor-closed'; readonly slotId: string; readonly x?: number; readonly y?: number}
 	| {readonly type: 'pong'};
 
@@ -209,7 +211,8 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 	return value != null && typeof value === 'object' && !Array.isArray(value);
 }
 
-function parseEngineEvent(line: string): StudioEngineEvent | null {
+/** Exported for synthetic editor-event tests. */
+export function parseEngineEvent(line: string): StudioEngineEvent | null {
 	let raw: unknown;
 	try {
 		raw = JSON.parse(line);
@@ -280,7 +283,14 @@ function parseEngineEvent(line: string): StudioEngineEvent | null {
 			return {type: 'plugin-loaded', slotId: str(raw.slotId), name: str(raw.name), classId: str(raw.classId),
 				diagnostics: `path=${str(raw.path)} inputBuses=${num(raw.inputBuses)} outputBuses=${num(raw.outputBuses)} inChannels=${num(raw.inChannels)} outChannels=${num(raw.outChannels)} latencySamples=${num(raw.latencySamples)} hostContext=${str(raw.hostContext)}`};
 		case 'error':
-			return {type: 'error', message: str(raw.message)};
+			return {type: 'error', message: str(raw.message),
+				...(str(raw.slotId) ? {slotId: str(raw.slotId)} : {})};
+		case 'editor-opened':
+			return {type: 'editor-opened', slotId: str(raw.slotId), name: str(raw.name),
+				visible: raw.visible === true, diagnostics: str(raw.diagnostics)};
+		case 'editor-failed':
+			return {type: 'editor-failed', slotId: str(raw.slotId),
+				stage: str(raw.stage) || 'unknown', message: str(raw.message)};
 		case 'editor-closed':
 			return {type: 'editor-closed', slotId: str(raw.slotId),
 				...(typeof raw.x === 'number' ? {x: raw.x} : {}),
@@ -488,9 +498,17 @@ export class StudioEngine {
 			const grace = this.profile?.settings.powerGraceMs ?? 0;
 			this.scheduleShutdown(Math.max(grace, EDITOR_HOLD_MIN_MS));
 		}
+		// A running engine may hold stale config (just-inserted slot,
+		// coalesced save): configure/activity first, dedupe makes it
+		// cheap when nothing changed.
+		this.sendConfigure();
+		this.sendActivity();
 		const position = this.profile?.settings.pluginEditorPositions?.[slotId];
-		this.send({type: 'open-editor', slotId, alwaysOnTop: this.profile?.settings.pluginEditorAlwaysOnTop === true,
+		const written = this.send({type: 'open-editor', slotId, alwaysOnTop: this.profile?.settings.pluginEditorAlwaysOnTop === true,
 			...(position != null ? {x: position.x, y: position.y} : {})});
+		if (!written) {
+			return {ok: false, error: 'エンジンへエディタ要求を送れませんでした。少し待ってから開いてください。'};
+		}
 		return {ok: true, error: null};
 	}
 
@@ -539,15 +557,17 @@ export class StudioEngine {
 		this.restartTimer = null;
 	}
 
-	private send(command: Record<string, unknown>): void {
+	private send(command: Record<string, unknown>): boolean {
 		const child = this.child;
-		if (child == null || child.stdin.destroyed || !child.stdin.writable) return;
+		if (child == null || child.stdin.destroyed || !child.stdin.writable) return false;
 		try {
 			child.stdin.write(`${JSON.stringify(command)}\n`);
+			return true;
 		} catch (error) {
 			logger.warn('Failed to write studio engine command', {
 				message: error instanceof Error ? error.message : String(error),
 			});
+			return false;
 		}
 	}
 
@@ -600,7 +620,13 @@ export class StudioEngine {
 		}
 		let child: ChildProcessWithoutNullStreams;
 		try {
-			child = spawn(binaryPath, [], {stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true});
+			// windowsHide MUST stay false: it maps to CREATE_NO_WINDOW +
+			// STARTF_USESHOWWINDOW/SW_HIDE, and Windows applies that
+			// SW_HIDE to the child's first ShowWindow. The engine owns
+			// VST3 editor windows and vendor popups, so hiding the
+			// spawn hid every editor (created but never visible). The
+			// engine is a GUI-subsystem binary, so no console appears.
+			child = spawn(binaryPath, [], {stdio: ['pipe', 'pipe', 'pipe'], windowsHide: false});
 		} catch (error) {
 			this.lastError = `studio-engine の起動に失敗しました: ${error instanceof Error ? error.message : String(error)}`;
 			logger.warn('Failed to spawn studio engine', {binaryPath, message: this.lastError});
@@ -796,6 +822,21 @@ export class StudioEngine {
 			case 'error':
 				this.lastError = event.message;
 				logger.warn('Studio engine error event', {message: event.message});
+				break;
+			case 'editor-opened':
+				logger.info('Studio plugin editor opened', {slotId: event.slotId, name: event.name, visible: event.visible, diagnostics: event.diagnostics});
+				// An open editor holds the engine: idle shutdown must
+				// not kill a window the user is looking at.
+				this.editorHoldUntilMs = Date.now() + EDITOR_HOLD_MIN_MS;
+				if (!this.desiredRunning && this.child != null) {
+					this.scheduleShutdown(Math.max(this.profile?.settings.powerGraceMs ?? 0, EDITOR_HOLD_MIN_MS));
+				}
+				break;
+			case 'editor-failed':
+				// Stage-named editor failure: visible in status and
+				// broadcast to the mixer warning badge, never silent.
+				this.lastError = event.message;
+				logger.warn('Studio plugin editor failed', {slotId: event.slotId, stage: event.stage, message: event.message});
 				break;
 			case 'pong':
 				break;
