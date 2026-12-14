@@ -910,3 +910,5 @@ Official bot only, app-running only, explicit mappings default none, bidirection
 
 - 統合設定（2026-12-14）: 音声・ビデオタブ内に標準音声/ビデオ＋スタジオ節を単一表示。studioタブ型は互換エイリアスとして同タブを指す。マイクテスト最終出力モニター: Activity `micTestMonitor`（source mic-test）でエンジン起動＋MixバスPCM転送、レンダラはAudioWorkletで遅延再生しレベルも最終出力から計測。PCM未到達（2.5秒）/ブリッジ無しは標準マイクグラフへフォールバック。UIはテーマ変数のみ（ミキサー面除く）。
 - Discord mode speed: SwrCache (guilds 30s, channels/members 15s, overview 60s, history 10s), stale instant + background refresh, in-flight dedupe, per-guild/channel renderer cache, lazy full overview (events/webhooks/invites parallel on open), rate-limited prefetch on login/notification. Before: 3-6 REST per guild open; after: 0 within TTL. Real Discord timing unverified.
+
+- Waves診断: scan_pluginはsetHostContext後にcountClasses/getClassInfo（元index保持）で列挙のみ行いdiagnostics（shellPath/dllPath/countClasses/audioModuleCount/categories/hostContext/failedStage）を返す。StudioIpcはcache/force-rescan/timeout/blacklistMatchingを付加し設定UIに表示。zero classesを未認証と断定しない。スキャンキャッシュv2で旧形式破棄、シェル単体キャッシュ不使用。
