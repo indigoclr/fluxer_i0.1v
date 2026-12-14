@@ -67,9 +67,11 @@ interface StudioSource {
 	enabled: boolean;
 	deviceId?: string | null;
 	inputKind?: string;
+	inputGroup?: string;
 	targetProcessId?: number | null;
 	targetProcessName?: string | null;
 	deviceName?: string | null;
+	channelPairStart?: number;
 	trackName?: string;
 	[key: string]: unknown;
 }
@@ -81,8 +83,6 @@ interface ChannelStrip {
 	solo: boolean;
 	pan: number;
 	preampPercent?: number;
-	legacyOutputPreampPercent?: number;
-	legacyGroupId?: string | null;
 	color?: string | null;
 	inactive?: boolean;
 	[key: string]: unknown;
@@ -97,7 +97,6 @@ interface StereoBus {
 	pan: number;
 	soloSafe?: boolean;
 	preampPercent?: number;
-	legacyOutputPreampPercent?: number;
 	color?: string | null;
 	inactive?: boolean;
 	[key: string]: unknown;
@@ -109,19 +108,10 @@ interface StudioRoute {
 	toId: string;
 	enabled: boolean;
 	gainDb: number;
-	legacyPreFader?: boolean;
 	followMainPan?: boolean;
 	pan?: number;
 	muted?: boolean;
 	mainOutput?: boolean;
-	[key: string]: unknown;
-}
-
-interface VoiceFxProcessor {
-	id: string;
-	kind: string;
-	enabled: boolean;
-	params: Record<string, number>;
 	[key: string]: unknown;
 }
 
@@ -135,42 +125,22 @@ interface StudioProfile {
 	voiceFx: {
 		/** Mic capture endpoint id selected in the voice strip I/O section. */
 		inputDeviceId?: string | null;
-		/** Legacy, preserved only; never generated. */
-		processors?: Array<VoiceFxProcessor>;
 		vst3Slots: Array<{id: string; name: string; enabled: boolean; bypassed: boolean; empty?: boolean; [key: string]: unknown}>;
-		[key: string]: unknown;
-	};
-	/** DAW/app share inputs selected in the DAW strip I/O section (same
-	 * fields as the スタジオ settings tab; round-tripped on save). */
-	dawShare?: {
-		inputKind?: string;
-		deviceId?: string | null;
-		inputDeviceIds?: Array<string>;
-		channelPair?: [number, number];
-		targetProcessId?: number | null;
-		targetProcessName?: string | null;
-		inputs?: Array<unknown>;
 		[key: string]: unknown;
 	};
 	settings: {
 		masterGainDb: number;
 		masterMuted: boolean;
-		legacyMasterPan?: number;
 		masterSoloSafe?: boolean;
-		legacyMasterOutputPreampPercent?: number;
 		mixerNarrow?: boolean;
-		legacyMixerMeterMode?: 'pre' | 'post';
 		mixerPeakHold?: '3s' | 'infinite' | 'none';
 		mixerPanelHeightPx?: number;
 		mixerBottomCollapsed?: boolean;
 		mixerWideMeters?: boolean;
-		mixerWindowConfigs?: Array<unknown>;
-		legacyMixerVcaGainDb?: Record<string, number>;
 		mixerFrozenInsertEnabled?: Record<string, boolean> | null;
 		audioShareEnabled?: boolean;
 		/** Designated output shared as screen share without video. */
 		audioShareOutput?: unknown;
-		audioShareDestination?: 'fluxer' | 'discord' | 'both';
 		[key: string]: unknown;
 	};
 	[key: string]: unknown;
@@ -254,8 +224,6 @@ function unwrapProfile(raw: unknown): StudioProfile | null {
 		profile.voiceFx != null && typeof profile.voiceFx === 'object'
 			? profile.voiceFx
 			: {vst3Slots: []};
-	// Legacy voiceFx.processors is preserved as-is when present and
-	// never synthesized when absent.
 	profile.voiceFx.vst3Slots = Array.isArray(profile.voiceFx.vst3Slots) ? profile.voiceFx.vst3Slots : [];
 	profile.masterInserts = Array.isArray(profile.masterInserts) ? profile.masterInserts.slice(0, 5) : [];
 	profile.settings =
