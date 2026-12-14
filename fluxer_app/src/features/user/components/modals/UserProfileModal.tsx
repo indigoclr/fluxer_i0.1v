@@ -9,7 +9,6 @@ import {
 	COPY_USER_ID_DESCRIPTOR,
 	COPY_USERNAME_DESCRIPTOR,
 	OPEN_DM_DESCRIPTOR,
-	START_VIDEO_CALL_DESCRIPTOR,
 	START_VOICE_CALL_DESCRIPTOR,
 } from '@app/features/i18n/utils/CommonMessageDescriptors';
 import GuildMembers from '@app/features/member/state/GuildMembers';
@@ -95,7 +94,6 @@ import {
 	ProhibitIcon,
 	UserMinusIcon,
 	UserPlusIcon,
-	VideoCameraIcon,
 } from '@phosphor-icons/react';
 import {observer} from 'mobx-react-lite';
 import type React from 'react';
@@ -299,10 +297,7 @@ export const UserProfileModal: UserProfileModalComponent = observer(
 			RelationshipActionUtils.cancelFriendRequest(i18n, userId);
 		};
 		const handleStartVoiceCall = async (event?: ContextMenuActionEvent) => {
-			await CallUtils.startCallWithUser(i18n, userId, CallUtils.getCallStartRequestOptions(event, {kind: 'voice'}));
-		};
-		const handleStartVideoCall = async (event?: ContextMenuActionEvent) => {
-			await CallUtils.startCallWithUser(i18n, userId, CallUtils.getCallStartRequestOptions(event, {kind: 'video'}));
+			await CallUtils.startCallWithUser(i18n, userId, CallUtils.getCallStartRequestOptions(event));
 		};
 		const handleReportUserProfile = () => {
 			openReportUserProfileModal({user: displayUser, guildId});
@@ -390,16 +385,6 @@ export const UserProfileModal: UserProfileModalComponent = observer(
 									data-flx="user.user-profile-modal.open-more-options-menu.menu-item.start-voice-call"
 								>
 									{i18n._(START_VOICE_CALL_DESCRIPTOR)}
-								</MenuItem>
-								<MenuItem
-									icon={<VideoCameraIcon data-flx="user.user-profile-modal.open-more-options-menu.video-camera-icon" />}
-									onClick={(pressEvent) => {
-										handleStartVideoCall(pressEvent);
-										props.onClose();
-									}}
-									data-flx="user.user-profile-modal.open-more-options-menu.menu-item.start-video-call"
-								>
-									{i18n._(START_VIDEO_CALL_DESCRIPTOR)}
 								</MenuItem>
 							</MenuGroup>
 						)}
