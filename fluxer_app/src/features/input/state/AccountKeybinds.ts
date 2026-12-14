@@ -2,6 +2,7 @@
 
 import type {CustomKeybindEntry} from '@app/features/input/state/InputKeybind';
 import {isAccountKeybindCommand, type KeybindCommand} from '@app/features/input/state/input_keybind/KeybindCommands';
+import {isBuiltinDisableMarker} from '@app/features/input/state/KeybindResolution';
 import {AppStorageKey} from '@app/features/platform/state/AppStorageKeys';
 import {makePersistent} from '@app/features/platform/utils/MobXPersistence';
 import {initializeStore} from '@app/features/platform/utils/StoreInitialization';
@@ -36,7 +37,11 @@ class AccountKeybinds {
 	}
 
 	get validEntries(): ReadonlyArray<CustomKeybindEntry> {
-		return Array.isArray(this.entries) ? this.entries.filter(isStoredEntry) : [];
+		// Legacy built-in-disable markers are obsolete now that no standard
+		// assignments ship; real custom assignments are preserved.
+		return Array.isArray(this.entries)
+			? this.entries.filter((entry) => isStoredEntry(entry) && !isBuiltinDisableMarker(entry))
+			: [];
 	}
 
 	hasEntry(id: string): boolean {
