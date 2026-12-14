@@ -158,6 +158,9 @@ pub struct EngineConfig {
     pub live_bus_preamp_percent: f32,
     pub live_bus_output_preamp_percent: f32,
     pub master_output_preamp_percent: f32,
+    /// Whole-chain Dry/Wet (voiceFx.dryWet, mirrored from
+    /// settings.voiceFxDryWet): 1 = fully wet (default).
+    pub chain_dry_wet: f32,
     pub daw: DawConfig,
     pub mic_device_id: Option<String>,
     pub settings: Settings,
@@ -184,6 +187,7 @@ impl Default for EngineConfig {
             live_bus_preamp_percent: 100.0,
             live_bus_output_preamp_percent: 100.0,
             master_output_preamp_percent: 100.0,
+            chain_dry_wet: 1.0,
             daw: DawConfig {
                 input_kind: "asio-loopback".into(),
                 device_id: None,
@@ -395,8 +399,11 @@ impl EngineConfig {
             config.mic_device_id = str_of(voice_fx.get("inputDeviceId"));
             // Whole-chain bypass (settings voiceFxBypassed, mirrored to
             // voiceFx.bypassed): every slot bypasses, order/state kept.
-            // Dry/Wet is not modelled by the engine yet (saved only).
             let chain_bypassed = bool_of(voice_fx.get("bypassed"), false);
+            // Dry/Wet is applied around the whole insert chain in the
+            // audio loop (it was previously saved but never modelled,
+            // so the saved value silently did nothing).
+            config.chain_dry_wet = f32_of(voice_fx.get("dryWet"), 1.0).clamp(0.0, 1.0);
             if let Some(slots) = voice_fx.get("vst3Slots").and_then(Value::as_array) {
                 config.slots = slots
                     .iter()
