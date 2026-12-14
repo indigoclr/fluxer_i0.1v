@@ -265,6 +265,8 @@ message KeybindCombo {
   bool both_sides = 11;
   optional uint32 mouse_button = 12;
   optional uint32 gamepad_button = 13;
+  // Modifier-only side restriction: "left" or "right"; absent = either.
+  optional string modifier_side = 14;
 }
 
 enum MfaMethod {
