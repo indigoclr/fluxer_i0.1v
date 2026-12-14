@@ -183,7 +183,6 @@ describe('render-loopback self-capture', () => {
 		enabled: true,
 		deviceId: 'dev-1',
 		channelPairStart: 0,
-		mono: false,
 		inputKind,
 	});
 
