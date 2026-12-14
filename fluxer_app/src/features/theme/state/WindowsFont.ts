@@ -5,11 +5,8 @@ import {makePersistent} from '@app/features/platform/utils/MobXPersistence';
 import {initializeStore} from '@app/features/platform/utils/StoreInitialization';
 import {makeAutoObservable} from 'mobx';
 
-export const WINDOWS_FONT_CHANGED_AT_MS = Date.parse('2026-10-10T00:00:00.000Z');
-
 class WindowsFontState {
 	useFluxerSans = false;
-	nagbarDismissed = false;
 
 	constructor() {
 		makeAutoObservable(this, {}, {autoBind: true});
@@ -17,18 +14,13 @@ class WindowsFontState {
 	}
 
 	private async initPersistence(): Promise<void> {
-		await makePersistent(this, AppStorageKey.WINDOWS_FONT, ['useFluxerSans', 'nagbarDismissed'], {
+		await makePersistent(this, AppStorageKey.WINDOWS_FONT, ['useFluxerSans'], {
 			syncAcrossTabs: true,
 		});
 	}
 
 	setUseFluxerSans(value: boolean): void {
 		this.useFluxerSans = value;
-		if (value) this.nagbarDismissed = true;
-	}
-
-	dismissNagbar(): void {
-		this.nagbarDismissed = true;
 	}
 }
 
