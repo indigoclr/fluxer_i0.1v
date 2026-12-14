@@ -91,6 +91,16 @@ export const CustomKeybindsList: React.FC<{searchQuery: string}> = observer(({se
 					break;
 				}
 			}
+			if (!result.has(target.id) && !Keybind.getDisableBuiltinKeybinds()) {
+				for (const entry of Keybind.getDefaults()) {
+					if (entry.action === target.action || !entry.combo.key) continue;
+					if (customKeybinds.some((c) => c.action === entry.action && c.enabled && c.combo.key)) continue;
+					if (combosLooseEqual(target.combo, entry.combo)) {
+						result.set(target.id, entry.label);
+						break;
+					}
+				}
+			}
 		}
 		return result;
 	}, [customKeybinds, labelByAction, i18n.locale]);
