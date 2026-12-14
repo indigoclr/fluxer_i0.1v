@@ -165,6 +165,24 @@ export function migrateStudioProfile(raw: unknown): StudioProfile {
 			...strip,
 			gainDb: finiteClamped(strip.gainDb, 0, -60, 12),
 			pan: finiteClamped(strip.pan, 0, -1, 1),
+			// Dual-pan migration: stereo strips gain L100/R100 defaults;
+			// legacy pan stays as balance trim, so sound is preserved
+			// exactly and resetting the knobs (Alt-click) returns to it.
+			// Voice (mono) keeps a single pan and no dual fields.
+			...(strip.sourceId === 'voice-mic'
+				? {panLeft: undefined, panRight: undefined}
+				: {
+						panLeft: finiteClamped(strip.panLeft, -1, -1, 1),
+						panRight: finiteClamped(strip.panRight, 1, -1, 1),
+						// First migration under a pan depth: keep that depth
+						// for the legacy balance so centre level is preserved.
+						legacyPanDepthDb: finiteClamped(
+							strip.legacyPanDepthDb,
+							strip.panLeft == null && (merged.settings.panDepthDb ?? 0) < 0 ? (merged.settings.panDepthDb as number) : 0,
+							-6,
+							0,
+						),
+					}),
 			muted: strip.muted === true,
 			solo: strip.solo === true,
 			inactive: strip.inactive === true,
@@ -178,6 +196,14 @@ export function migrateStudioProfile(raw: unknown): StudioProfile {
 			...bus,
 			gainDb: finiteClamped(bus.gainDb, 0, -60, 12),
 			pan: finiteClamped(bus.pan, 0, -1, 1),
+			panLeft: finiteClamped(bus.panLeft, -1, -1, 1),
+			panRight: finiteClamped(bus.panRight, 1, -1, 1),
+			legacyPanDepthDb: finiteClamped(
+				bus.legacyPanDepthDb,
+				bus.panLeft == null && (merged.settings.panDepthDb ?? 0) < 0 ? (merged.settings.panDepthDb as number) : 0,
+				-6,
+				0,
+			),
 			muted: bus.muted === true,
 			solo: bus.solo === true,
 			soloSafe: bus.soloSafe === true,
