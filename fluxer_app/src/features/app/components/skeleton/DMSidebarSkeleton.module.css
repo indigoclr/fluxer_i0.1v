@@ -20,17 +20,6 @@
 	background-clip: padding-box;
 }
 
-.header {
-	display: flex;
-	box-sizing: border-box;
-	align-items: center;
-	height: var(--layout-header-height);
-	min-height: var(--layout-header-height);
-	min-width: 0;
-	padding: 0 var(--spacing-2);
-	border-bottom: 0.0625rem solid var(--user-area-divider-color);
-}
-
 .mobileHeader {
 	display: flex;
 	box-sizing: border-box;
