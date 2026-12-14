@@ -342,6 +342,43 @@ const nativeBuildArtifactExcludes = [
 	'!node_modules/@fluxer/**/*.rs',
 	'!node_modules/@fluxer/**/*.swift',
 ];
+// Discord bot runtime: discord.js/@discordjs/voice are esbuild
+// externals loaded from node_modules at runtime, so the files
+// whitelist must ship them and their dependency closure (DAVE
+// native binding, prism-media, pure-JS opus, transport encryption).
+// Without these patterns the packaged app reported the Discord
+// library as not included and voice could never connect.
+const discordRuntimePackages = [
+	'discord.js',
+	'@discordjs/voice',
+	'@discordjs/builders',
+	'@discordjs/collection',
+	'@discordjs/formatters',
+	'@discordjs/rest',
+	'@discordjs/util',
+	'@discordjs/ws',
+	'@snazzah/davey',
+	'@sapphire/async-queue',
+	'@sapphire/shapeshift',
+	'@sapphire/snowflake',
+	'@noble/ciphers',
+	'discord-api-types',
+	'prism-media',
+	'opusscript',
+	'ws',
+	'tslib',
+	'undici',
+	'fast-deep-equal',
+	'lodash',
+	'lodash.snakecase',
+	'magic-bytes.js',
+	'ts-mixer',
+];
+const discordRuntimeFilePatterns = discordRuntimePackages.flatMap((packageName) => [
+	`node_modules/${packageName}/**/*`,
+	`node_modules/.pnpm/${pnpmStoreDirName(packageName)}@*/node_modules/${packageName}/**/*`,
+	`node_modules/.pnpm/${pnpmStoreDirName(packageName)}@*/node_modules/*/**/*`,
+]);
 const packagedRuntimeArtifactExcludes = [
 	'!dist/**/*.map',
 	'!dist/.build-in-progress',
@@ -1183,6 +1220,40 @@ async function readAsarEntry(asarPath, entryPath) {
 	}
 }
 
+async function verifyPackagedDiscordRuntime(context) {
+	const resourcesDir = packagedResourcesDir(context);
+	const asarPath = path.join(resourcesDir, 'app.asar');
+	const files = await readAsarFileList(asarPath).catch(() => []);
+	const unpackedDir = path.join(resourcesDir, 'app.asar.unpacked', 'node_modules');
+	const required = [
+		'discord.js',
+		'@discordjs/voice',
+		'@snazzah/davey',
+		'prism-media',
+		'opusscript',
+		'@noble/ciphers',
+	];
+	const missing = [];
+	for (const packageName of required) {
+		const inAsar = files.some((entry) =>
+			entry.replace(/\\/g, '/').includes(`node_modules/${packageName}/package.json`),
+		);
+		const unpacked = await fileExists(
+			path.join(unpackedDir, ...packagePathParts(packageName), 'package.json'),
+		);
+		if (!inAsar && !unpacked) missing.push(packageName);
+	}
+	if (missing.length > 0) {
+		throw new Error(
+			[
+				'Discord runtime package(s) missing from packaged app:',
+				...missing.map((entry) => `  - ${entry}`),
+				'Check discordRuntimeFilePatterns in electron-builder.config.cjs and fluxer_desktop dependencies.',
+			].join('\n'),
+		);
+	}
+}
+
 async function afterPack(context) {
 	if (context.electronPlatformName === 'linux' && !allowStockLinuxElectron) {
 		if (!customLinuxElectron) {
@@ -1197,6 +1268,7 @@ async function afterPack(context) {
 	await cleanupNativeBuildIntermediates(context);
 	await addLinuxLegacyBinarySymlink(context);
 	await verifyPackagedNativeArtifacts(context);
+	await verifyPackagedDiscordRuntime(context);
 	await verifyPreflightModulesPackaged(context);
 	await verifyLinuxGlibcCompatibility(context);
 }
@@ -1621,6 +1693,7 @@ module.exports = {
 		'dist/**/*',
 		'package.json',
 		...nativeRuntimeFilePatterns,
+		...discordRuntimeFilePatterns,
 		'node_modules/hunspell-asm/**/*',
 		...nativeBuildArtifactExcludes,
 		...packagedRuntimeArtifactExcludes,
