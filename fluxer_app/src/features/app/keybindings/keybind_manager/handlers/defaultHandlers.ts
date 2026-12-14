@@ -48,10 +48,12 @@ import {getUnreadThreadIds} from '@app/features/threads/utils/ThreadViewUtils';
 import * as ModalCommands from '@app/features/ui/commands/ModalCommands';
 import {modal} from '@app/features/ui/commands/ModalCommands';
 import * as TextCopyCommands from '@app/features/ui/commands/TextCopyCommands';
-import {openUserSettingsModal} from '@app/features/user/commands/UserSettingsModalCommands';
+import {openStudioSettingsModal, openUserSettingsModal} from '@app/features/user/commands/UserSettingsModalCommands';
 import Users from '@app/features/user/state/Users';
 import {openAccountGateFlow} from '@app/features/user/utils/AccountGatePresentation';
 import {openVoiceMessageComposerModal} from '@app/features/voice/components/VoiceMessageComposerModal';
+import {closeDiscordMode, isDiscordModeOpen, openDiscordMode} from '@app/features/voice/components/discord/DiscordMode';
+import {toggleStudioMixer} from '@app/features/voice/components/mixer/StudioMixerPanel';
 import VoiceRuntime from '@app/features/voice/engine/VoiceRuntime';
 import LocalVoiceState from '@app/features/voice/state/LocalVoiceState';
 import * as CallUtils from '@app/features/voice/utils/CallUtils';
@@ -188,6 +190,19 @@ export function registerDefaultKeybindHandlers(host: HandlerHost, i18n: I18n): v
 		const channelId = host.getIncomingCallChannelId();
 		if (!channelId) return;
 		host.declineIncomingCall(channelId);
+	});
+	host.register('studio_toggle_mixer', ({type}) => {
+		if (type !== 'press') return;
+		toggleStudioMixer();
+	});
+	host.register('studio_open_settings', ({type}) => {
+		if (type !== 'press') return;
+		openStudioSettingsModal();
+	});
+	host.register('studio_toggle_discord_mode', ({type}) => {
+		if (type !== 'press') return;
+		if (isDiscordModeOpen()) closeDiscordMode();
+		else openDiscordMode();
 	});
 	host.register('system_toggle_settings', ({type}) => {
 		if (type !== 'press') return;
