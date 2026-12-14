@@ -465,3 +465,24 @@ summary.sectionTitle {
 .resizeGrip { width: 2.5rem; height: 0.1875rem; border-radius: 0; }
 .warningBadge { border-radius: 0.125rem; }
 .warningsPopover { border-radius: 0.25rem; background: #2b2b2d; box-shadow: none; }
+
+/* Layout stability (2026-12-15 jitter fix): the header never rewraps
+   when dynamic labels (latency, save state, Audio on/off) change;
+   it scrolls horizontally at narrow widths instead, so the strip
+   bank below never jumps. Scrollbar space is reserved throughout. */
+.header {
+	flex-wrap: nowrap;
+	overflow-x: auto;
+	overflow-y: hidden;
+	scrollbar-gutter: stable;
+	scrollbar-width: thin;
+}
+.header > * { flex: none; }
+.engineStatus {
+	width: 4.5rem;
+	font-variant-numeric: tabular-nums;
+	white-space: nowrap;
+}
+.saveState { width: 1rem; text-align: center; }
+.toggle { min-width: 4.75rem; }
+.body > details, .bottomContent, .warningsPopover { scrollbar-gutter: stable; }
