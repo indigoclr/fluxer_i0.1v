@@ -84,6 +84,10 @@ export interface StudioEngineLevels {
 	readonly builtinGr?: ReadonlyArray<StudioEngineBuiltinGr>;
 	/** External-slot wet/dry diagnostics from the engine. */
 	readonly chainSlots?: ReadonlyArray<StudioEngineChainSlotDiag>;
+	/** Measured worst 5 ms tick lateness since the previous report. */
+	readonly tickLateMs?: number;
+	/** Measured capture-ring standing fill at report time. */
+	readonly captureRingMs?: number;
 }
 export interface StudioEngineChainSlotDiag {
 	readonly slotId: string;
@@ -222,7 +226,7 @@ const EDITOR_HOLD_MIN_MS = 120000;
 const STARTUP_TIMEOUT_MS = 15000;
 /**
  * No PCM frame for this long while a destination is live (call /
- * share / Discord / mic test, where the engine emits every 10 ms) =
+ * share / Discord / mic test, where the engine emits every 5 ms) =
  * wedged audio loop; kill + restart instead of silent dead air.
  */
 const PCM_WATCHDOG_MS = 5000;
@@ -308,6 +312,8 @@ export function parseEngineEvent(line: string): StudioEngineEvent | null {
 				masterRightDb: num(raw.masterRightDb),
 				voiceClip: raw.voiceClip === true,
 				liveClip: raw.liveClip === true,
+				...(typeof raw.tickLateMs === 'number' && Number.isFinite(raw.tickLateMs) ? {tickLateMs: raw.tickLateMs} : {}),
+				...(typeof raw.captureRingMs === 'number' && Number.isFinite(raw.captureRingMs) ? {captureRingMs: raw.captureRingMs} : {}),
 				...(Array.isArray(raw.sources) ? {sources: raw.sources.filter(isRecord).map((e) => ({
 					sourceId: str(e.sourceId), leftDb: num(e.leftDb), rightDb: num(e.rightDb),
 					state: (['signal','silent','unrouted','no-input','muted','inactive'].includes(str(e.state)) ? str(e.state) : 'silent') as StudioEngineSourceLevel['state'], clip: e.clip === true,
@@ -878,7 +884,7 @@ export class StudioEngine {
 
 	/**
 	 * PCM watchdog: while a destination is live the engine emits a
-	 * frame every 10 ms, so a multi-second gap means a wedged audio
+	 * frame every 5 ms, so a multi-second gap means a wedged audio
 	 * loop (deadlocked plugin, hung capture) that would otherwise
 	 * present as silent dead air with a green "running" status.
 	 * Kill it; handleExit restarts with backoff. Monitor-only
@@ -1043,6 +1049,8 @@ export class StudioEngine {
 					...(event.buses != null ? {buses: event.buses} : {}),
 					...(event.builtinGr != null ? {builtinGr: event.builtinGr} : {}),
 					...(event.chainSlots != null ? {chainSlots: event.chainSlots} : {}),
+					...(event.tickLateMs != null ? {tickLateMs: event.tickLateMs} : {}),
+					...(event.captureRingMs != null ? {captureRingMs: event.captureRingMs} : {}),
 				};
 				break;
 			case 'silence-warning':
