@@ -21,6 +21,20 @@ const logger = createChildLogger('DiscordBotAdapter');
 // serial roles/events/webhooks/invites). After: repeat opens within TTL
 // = 0 REST; stale opens return instantly with 1 background refresh.
 const discordCache = new SwrCache<DiscordActionResult<never>>();
+/**
+ * Member roster (the REST-paginated part) cached separately from the
+ * voice/presence overlay, which is read live from the gateway cache
+ * on every listing. Previously one cache held the merged list and
+ * every voiceStateUpdate/presenceUpdate invalidated it, so the next
+ * member read blocked on up to 5 sequential REST pages again.
+ * Roster changes (member add/remove/update, own moderation actions)
+ * invalidate this; voice/presence changes need no invalidation.
+ */
+const memberRosterCache = new SwrCache<DiscordActionResult<{rawMembers: Array<RawGuildMember> | null}>>();
+function invalidateMembers(guildId: string): void {
+	memberRosterCache.invalidate(`members:${guildId}`);
+	invalidateMembers(guildId);
+}
 // REST actually issued by the listing paths (gateway-cache hits do not
 // count). Channel loading speed is judged by this counter: a guild
 // whose channels are already in the discord.js gateway cache must
@@ -233,6 +247,9 @@ export interface DiscordNotification {
 // the app still builds/runs when the optional packages are absent.
 interface CollectionLike<V> {
 	values(): IterableIterator<V>;
+	/** discord.js Collection is a Map: O(1) lookup/size when present. */
+	get?(id: string): V | undefined;
+	readonly size?: number;
 }
 interface PermissionsLike {
 	has(permission: string): boolean;
@@ -366,7 +383,10 @@ interface ClientLike {
 		cache: CollectionLike<GuildLike>;
 		fetch(id?: string): Promise<GuildLike | CollectionLike<GuildLike>>;
 	};
-	channels: {fetch(id: string): Promise<ChannelLike | null>};
+	channels: {
+		cache?: CollectionLike<ChannelLike>;
+		fetch(id: string): Promise<ChannelLike | null>;
+	};
 	rest?: {get(route: string, options?: {query?: URLSearchParams}): Promise<unknown>};
 }
 interface VoiceReceiverLike {
@@ -588,7 +608,7 @@ export function getDiscordBotState(): DiscordBotState {
 		botAvatarUrl: safeAvatarUrl(client?.user),
 		botId: client?.user?.id ?? null,
 		applicationId: client?.user?.id ?? null,
-		guildCount: client != null ? [...client.guilds.cache.values()].length : 0,
+		guildCount: client != null ? collectionSize(client.guilds.cache) : 0,
 		presence: 'invisible',
 		voiceGuildId,
 		voiceChannelId,
@@ -705,7 +725,7 @@ export async function loginDiscordBot(): Promise<DiscordActionResult<DiscordBotS
 			// Gateway ready already populated the guild/channel caches;
 			// only pay REST when they are empty, then warm every guild's
 			// channel list (staggered, channels only).
-			if ([...next.guilds.cache.values()].length === 0) { restCalls++; await next.guilds.fetch().catch(() => null); }
+			if (collectionSize(next.guilds.cache) === 0) { restCalls++; await next.guilds.fetch().catch(() => null); }
 			for (const g of [...next.guilds.cache.values()]) prefetchDiscordGuild(g.id);
 			lastError = null;
 			logger.info('Discord bot logged in (invisible presence)');
@@ -790,9 +810,13 @@ if(message.guildId) prefetchDiscordGuild(message.guildId);
 	// events arrive under the base Guilds intent.
 	const invalidateFor = (prefix: string) => (arg: {guild?: {id?: string}; guildId?: string; id?: string}) => {
 		const guildId = arg?.guild?.id ?? arg?.guildId ?? null;
-		discordCache.invalidate(guildId != null ? `${prefix}:${guildId}` : prefix);
+		if (prefix === 'members' && guildId != null) invalidateMembers(guildId);
+		else discordCache.invalidate(guildId != null ? `${prefix}:${guildId}` : prefix);
 		// Overview embeds channels/members/roles: keep it in step.
-		if (guildId != null) discordCache.invalidate(`overview:${guildId}:`);
+		// Soft-expire only: the full overview costs 3 REST calls, so
+		// the next read serves stale instantly and refreshes behind
+		// it instead of blocking (own mutations still hard-invalidate).
+		if (guildId != null) discordCache.expire(`overview:${guildId}:`);
 	};
 	const invalidateMessages = (arg: {channelId?: string; channel?: {id?: string}}) => {
 		const channelId = arg?.channelId ?? arg?.channel?.id ?? null;
@@ -807,18 +831,19 @@ if(message.guildId) prefetchDiscordGuild(message.guildId);
 	active.on('guildMemberAdd', invalidateFor('members') as never);
 	active.on('guildMemberRemove', invalidateFor('members') as never);
 	active.on('guildMemberUpdate', invalidateFor('members') as never);
-	active.on('presenceUpdate', invalidateFor('members') as never);
+	// presenceUpdate: status is overlaid live per listing, nothing to invalidate.
 	active.on('channelCreate', invalidateFor('channels') as never);
 	active.on('channelDelete', invalidateFor('channels') as never);
 	active.on('channelUpdate', invalidateFor('channels') as never);
 	active.on('guildUpdate', (() => discordCache.invalidate('guilds')) as never);
-	active.on('guildDelete', (() => discordCache.invalidate()) as never);
+	active.on('guildDelete', (() => { discordCache.invalidate(); memberRosterCache.invalidate(); }) as never);
 	active.on('voiceStateUpdate', ((
 		oldState: GatewayVoiceStateLike,
 		newState: GatewayVoiceStateLike,
 	) => {
 		if (newState.member?.user?.bot) return;
-		if (newState.guild?.id) discordCache.invalidate(`members:${newState.guild.id}`);
+		// Voice state is overlaid live per listing; no invalidation
+		// (it used to force a full REST member re-pagination).
 		if ((oldState.channelId ?? null) === (newState.channelId ?? null)) return;
 		const name =
 			newState.member?.displayName ?? newState.member?.user?.username ?? 'メンバー';
@@ -858,7 +883,7 @@ export async function validateDiscordToken(): Promise<
 
 export async function listDiscordGuilds(){return cached('guilds',30_000,()=>listDiscordGuildsUncached());}
 export async function listDiscordChannels(guildId:unknown){return cached(`channels:${String(guildId)}`,60_000,()=>listDiscordChannelsUncached(guildId));}
-export async function listDiscordMembers(guildId:unknown){return cached(`members:${String(guildId)}`,15_000,()=>listDiscordMembersUncached(guildId));}
+export async function listDiscordMembers(guildId:unknown){return listDiscordMembersWithOverlay(guildId);}
 export async function listDiscordMessages(channelId:unknown,limit:unknown){return cached(`messages:${String(channelId)}:${String(limit)}`,10_000,()=>listDiscordMessagesUncached(channelId,limit));}
 export async function getDiscordGuildOverview(guildId:unknown,full=false){return cached(`overview:${String(guildId)}:${full?'full':'core'}`,60_000,()=>getDiscordGuildOverviewUncached(guildId,full));}
 
@@ -868,7 +893,7 @@ async function listDiscordGuildsUncached(): Promise<DiscordActionResult<Array<Di
 	if (!('guilds' in active)) return active;
 	try {
 		// Gateway guildCreate keeps the cache current; REST only when empty.
-		if ([...active.guilds.cache.values()].length === 0) { restCalls++; await active.guilds.fetch().catch(() => null); }
+		if (collectionSize(active.guilds.cache) === 0) { restCalls++; await active.guilds.fetch().catch(() => null); }
 		const guilds = [...active.guilds.cache.values()].map((guild) => ({
 			id: guild.id,
 			name: guild.name,
@@ -902,19 +927,22 @@ export function botCanViewChannel(guild: GuildLike, channel: ChannelLike): boole
 	}
 }
 
-/** Visible channel reference for overview/member surfaces:
- * hidden channels leak neither name nor id. */
-function visibleChannelRef(
+/**
+ * Visible-channel lookup built once per member listing. The old
+ * per-member channel scan was O(members x channels) plus a
+ * permission evaluation per member in voice — the dominant cost of
+ * listing a large guild. Permission checks now run once per channel.
+ */
+function visibleChannelRefs(
 	guild: GuildLike,
-	channelId: string | null | undefined,
-): {channelId: string | null; channelName: string | null} {
-	if (channelId == null) return {channelId: null, channelName: null};
+): Map<string, {channelId: string; channelName: string | null}> {
+	const refs = new Map<string, {channelId: string; channelName: string | null}>();
 	for (const channel of guild.channels.cache.values()) {
-		if (channel.id !== channelId) continue;
-		if (!botCanViewChannel(guild, channel)) return {channelId: null, channelName: null};
-		return {channelId, channelName: channel.name ?? null};
+		if (botCanViewChannel(guild, channel)) {
+			refs.set(channel.id, {channelId: channel.id, channelName: channel.name ?? null});
+		}
 	}
-	return {channelId: null, channelName: null};
+	return refs;
 }
 
 /** Text/voice channels of one guild. Read-only. */
@@ -929,7 +957,7 @@ async function listDiscordChannelsUncached(
 		// The Guilds intent keeps guild.channels.cache live over the
 		// gateway (create/update/delete), so a populated cache needs
 		// no REST at all; fetch only fills an empty cache.
-		if ([...guild.channels.cache.values()].length === 0) { restCalls++; await guild.channels.fetch().catch(() => null); }
+		if (collectionSize(guild.channels.cache) === 0) { restCalls++; await guild.channels.fetch().catch(() => null); }
 		const channels: Array<DiscordChannelInfo> = [];
 		for (const channel of guild.channels.cache.values()) {
 			// discord.js ChannelType: 0 GuildText, 2 GuildVoice,
@@ -966,7 +994,7 @@ async function listDiscordChannelsUncached(
 		const visibleChannels = channels.filter((c) => {
 			if (c.kind !== 'category') return true;
 			if (visibleParentIds.has(c.id)) return true;
-			const raw = [...guild.channels.cache.values()].find((entry) => entry.id === c.id);
+			const raw = collectionGet(guild.channels.cache, c.id);
 			return raw != null && botCanViewChannel(guild, raw);
 		});
 		channels.length = 0;
@@ -998,15 +1026,12 @@ interface RawGuildMember {
  * GuildPresences intent (unrequested), so status is often null and
  * the UI labels it instead of faking it. Never account friends.
  */
-async function listDiscordMembersUncached(
-	guildId: unknown,
-): Promise<DiscordActionResult<Array<DiscordMemberInfo>>> {
-	const active = requireClient<Array<DiscordMemberInfo>>();
-	if (!('guilds' in active)) return active;
-	if (!isSnowflake(guildId)) return {ok: false, error: 'サーバーを選択してください。'};
+async function loadMemberRoster(
+	active: ClientLike,
+	guildId: string,
+): Promise<DiscordActionResult<{rawMembers: Array<RawGuildMember> | null}>> {
 	try {
 		const guild = await fetchGuild(active, guildId);
-		const cachedById = new Map([...guild.members.cache.values()].map((member) => [member.id, member]));
 		let rawMembers: Array<RawGuildMember> | null = null;
 		if (!memberIntentEnabled && active.rest != null) {
 			rawMembers = [];
@@ -1022,16 +1047,56 @@ async function listDiscordMembersUncached(
 			}
 			if (rawMembers.length === 0) rawMembers = null;
 		}
-		if (rawMembers == null && cachedById.size <= 1) {
+		if (rawMembers == null && collectionSize(guild.members.cache) <= 1) {
 			restCalls++;
 			await (guild.members.fetch({limit: 100}) as Promise<unknown>).catch(() => null);
-			for (const member of guild.members.cache.values()) cachedById.set(member.id, member);
 		}
-		const rolePosition = new Map([...guild.roles.cache.values()].map((role) => [role.id, role.position]));
+		return {ok: true, data: {rawMembers}};
+	} catch (error) {
+		return fail(error);
+	}
+}
+
+async function listDiscordMembersWithOverlay(
+	guildId: unknown,
+): Promise<DiscordActionResult<Array<DiscordMemberInfo>>> {
+	const active = requireClient<Array<DiscordMemberInfo>>();
+	if (!('guilds' in active)) return active;
+	if (!isSnowflake(guildId)) return {ok: false, error: 'サーバーを選択してください。'};
+	try {
+		// Roster: SWR-cached (30 s; stale answers instantly). Overlay:
+		// voice/presence read live from the gateway cache below, so
+		// joining/leaving voice shows on the very next listing with
+		// zero REST — no invalidation needed for voice changes.
+		const roster = await memberRosterCache.get(
+			`members:${guildId}`,
+			30_000,
+			() => loadMemberRoster(active, guildId),
+			{isFailure: (data) => data.ok === false, failureTtlMs: 3000},
+		);
+		if (!roster.ok || roster.data == null) {
+			return {ok: false, error: roster.error ?? 'メンバーを取得できませんでした。'};
+		}
+		const rawMembers = roster.data.rawMembers;
+		const guild = await fetchGuild(active, guildId);
+		const cachedById = new Map<string, MemberLike>();
+		for (const member of guild.members.cache.values()) cachedById.set(member.id, member);
+		const rolePosition = new Map<string, number>();
+		for (const role of guild.roles.cache.values()) rolePosition.set(role.id, role.position);
+		const visibleRefs = visibleChannelRefs(guild);
+		const voiceRef = (channelId: string | null | undefined) => {
+			const ref = channelId != null ? visibleRefs.get(channelId) : undefined;
+			// Hidden voice channels leak neither id nor name.
+			return {voiceChannelId: ref?.channelId ?? null, voiceChannelName: ref?.channelName ?? null};
+		};
 		const members = rawMembers != null
 			? rawMembers.filter((raw) => raw.user != null).map((raw) => {
 				const user = raw.user!;
 				const cached = cachedById.get(user.id);
+				let topRolePosition = 0;
+				for (const roleId of raw.roles ?? []) {
+					topRolePosition = Math.max(topRolePosition, rolePosition.get(roleId) ?? 0);
+				}
 				return {
 					id: user.id,
 					displayName: raw.nick ?? user.global_name ?? user.username ?? 'メンバー',
@@ -1045,12 +1110,10 @@ async function listDiscordMembersUncached(
 					nickname: raw.nick ?? null,
 					bot: user.bot ?? false,
 					roleIds: raw.roles ?? [],
-					topRolePosition: Math.max(0, ...(raw.roles ?? []).map((roleId) => rolePosition.get(roleId) ?? 0)),
+					topRolePosition,
 					isOwner: guild.ownerId === user.id,
 					timeoutUntil: raw.communication_disabled_until ?? null,
-					// Hidden voice channels leak neither id nor name.
-					...(() => { const ref = visibleChannelRef(guild, cached?.voice?.channelId);
-						return {voiceChannelId: ref.channelId, voiceChannelName: ref.channelName}; })(),
+					...voiceRef(cached?.voice?.channelId),
 					selfMute: cached?.voice?.selfMute ?? false,
 					selfDeaf: cached?.voice?.selfDeaf ?? false,
 					serverMute: cached?.voice?.serverMute ?? false,
@@ -1058,27 +1121,26 @@ async function listDiscordMembersUncached(
 				};
 			})
 			: [...cachedById.values()].map((member) => ({
-			id: member.id,
-			displayName: member.displayName ?? member.user?.globalName ?? member.user?.username ?? 'メンバー',
-			username: member.user?.username ?? null,
-			avatarUrl: safeAvatarUrl(member) ?? safeAvatarUrl(member.user),
-			status: member.presence?.status ?? null,
-			nickname: member.nickname ?? null,
-			bot: member.user?.bot ?? false,
-			roleIds: member.roles ? [...member.roles.cache.values()].map((role) => role.id) : [],
-			topRolePosition: member.roles?.highest?.position ?? null,
-			isOwner: guild.ownerId === member.id,
-			timeoutUntil:
-				member.communicationDisabledUntil instanceof Date
-					? member.communicationDisabledUntil.toISOString()
-					: null,
-			...(() => { const ref = visibleChannelRef(guild, member.voice?.channelId);
-				return {voiceChannelId: ref.channelId, voiceChannelName: ref.channelName}; })(),
-			selfMute: member.voice?.selfMute ?? false,
-			selfDeaf: member.voice?.selfDeaf ?? false,
-			serverMute: member.voice?.serverMute ?? false,
-			serverDeaf: member.voice?.serverDeaf ?? false,
-		}));
+				id: member.id,
+				displayName: member.displayName ?? member.user?.globalName ?? member.user?.username ?? 'メンバー',
+				username: member.user?.username ?? null,
+				avatarUrl: safeAvatarUrl(member) ?? safeAvatarUrl(member.user),
+				status: member.presence?.status ?? null,
+				nickname: member.nickname ?? null,
+				bot: member.user?.bot ?? false,
+				roleIds: member.roles ? [...member.roles.cache.values()].map((role) => role.id) : [],
+				topRolePosition: member.roles?.highest?.position ?? null,
+				isOwner: guild.ownerId === member.id,
+				timeoutUntil:
+					member.communicationDisabledUntil instanceof Date
+						? member.communicationDisabledUntil.toISOString()
+						: null,
+				...voiceRef(member.voice?.channelId),
+				selfMute: member.voice?.selfMute ?? false,
+				selfDeaf: member.voice?.selfDeaf ?? false,
+				serverMute: member.voice?.serverMute ?? false,
+				serverDeaf: member.voice?.serverDeaf ?? false,
+			}));
 		members.sort(
 			(a, b) =>
 				Number(b.voiceChannelId != null) - Number(a.voiceChannelId != null) ||
@@ -1121,7 +1183,7 @@ export async function joinDiscordVoice(
 	try {
 		leaveDiscordVoice();
 		const guild = await fetchGuild(active, guildId);
-		if ([...guild.channels.cache.values()].length === 0) { restCalls++; await guild.channels.fetch().catch(() => null); }
+		if (collectionSize(guild.channels.cache) === 0) { restCalls++; await guild.channels.fetch().catch(() => null); }
 		const channel = [...guild.channels.cache.values()].find((entry) => entry.id === channelId);
 		if (channel == null) {
 			voiceStatus = 'error';
@@ -1443,7 +1505,7 @@ export async function sendDiscordMessage(
 		return {ok: false, error: '送信間隔が短すぎます。少し待ってから再送してください（レート制限対策）。'};
 	}
 	try {
-		const channel = await active.channels.fetch(channelId);
+		const channel = await resolveChannel(active, channelId);
 		if (channel == null || typeof channel.send !== 'function') {
 			return {ok: false, error: 'そのチャンネルには投稿できません（テキストチャンネルと権限を確認してください）。'};
 		}
@@ -1471,7 +1533,7 @@ async function listDiscordMessagesUncached(
 	if (!isSnowflake(channelId)) return {ok: false, error: 'テキストチャンネルを選択してください。'};
 	const capped = Math.max(1, Math.min(50, typeof limit === 'number' && Number.isFinite(limit) ? Math.floor(limit) : 20));
 	try {
-		const channel = await active.channels.fetch(channelId);
+		const channel = await resolveChannel(active, channelId);
 		if (channel == null || channel.messages == null) {
 			return {ok: false, error: 'そのチャンネルの履歴は読めません（権限を確認してください）。'};
 		}
@@ -1513,10 +1575,38 @@ function payloadNumber(payload: Payload, key: string): number | null {
 	return typeof value === 'number' && Number.isFinite(value) ? value : null;
 }
 
+/** O(1) Map lookup when available; linear scan only for fakes. */
+function collectionGet<V extends {id: string}>(cache: CollectionLike<V>, id: string): V | undefined {
+	if (typeof cache.get === 'function') return cache.get(id);
+	for (const value of cache.values()) if (value.id === id) return value;
+	return undefined;
+}
+
+function collectionSize<V>(cache: CollectionLike<V>): number {
+	if (typeof cache.size === 'number') return cache.size;
+	let count = 0;
+	for (const _value of cache.values()) count++;
+	return count;
+}
+
+/**
+ * Cache-first channel resolution: channels.fetch(id) is a REST
+ * round-trip even when the gateway cache already holds the channel
+ * (kept live by the Guilds intent), and it used to sit in front of
+ * every message send, history load and action. REST only on a miss
+ * (e.g. an uncached DM channel).
+ */
+async function resolveChannel(active: ClientLike, channelId: string): Promise<ChannelLike | null> {
+	const hit = active.channels.cache != null ? collectionGet(active.channels.cache, channelId) : undefined;
+	if (hit != null) return hit;
+	restCalls++;
+	return active.channels.fetch(channelId);
+}
+
 async function fetchGuild(active: ClientLike, guildId: string): Promise<GuildLike> {
 	// Cache-first: guilds.fetch(id) is a REST round-trip even when the
 	// gateway cache already holds the guild.
-	const hit = [...active.guilds.cache.values()].find((guild) => guild.id === guildId);
+	const hit = collectionGet(active.guilds.cache, guildId);
 	if (hit != null) return hit;
 	restCalls++;
 	return (await active.guilds.fetch(guildId)) as GuildLike;
@@ -1545,8 +1635,14 @@ function missingPermission<T = Record<string, never>>(
 }
 
 async function fetchMember(guild: GuildLike, memberId: string): Promise<MemberLike | null> {
+	// Cache-first (was REST-first): member actions paid a round-trip
+	// even for members already in the gateway cache. Discord still
+	// enforces permission/hierarchy server-side on the action itself.
+	const hit = collectionGet(guild.members.cache, memberId);
+	if (hit != null) return hit;
+	restCalls++;
 	const fetched = await (guild.members.fetch(memberId) as Promise<MemberLike>).catch(() => null);
-	return fetched ?? [...guild.members.cache.values()].find((member) => member.id === memberId) ?? null;
+	return fetched ?? collectionGet(guild.members.cache, memberId) ?? null;
 }
 
 function hierarchyGuard<T = Record<string, never>>(guild: GuildLike, target: MemberLike): DiscordActionResult<T> | null {
@@ -1576,8 +1672,12 @@ async function getDiscordGuildOverviewUncached(
 		// Core overview (roles/capabilities) needs no extra REST beyond
 		// roles; events/webhooks/invites are lazy (full=true, on open)
 		// and fetched in parallel, not serially.
-		if ([...guild.roles.cache.values()].length === 0) { restCalls++; await guild.roles.fetch().catch(() => null); }
+		if (collectionSize(guild.roles.cache) === 0) { restCalls++; await guild.roles.fetch().catch(() => null); }
 		const permissions = botPermissions(guild);
+		// One permission evaluation per channel for all refs below.
+		const visibleRefs = visibleChannelRefs(guild);
+		const refOf = (channelId: string | null | undefined) =>
+			(channelId != null ? visibleRefs.get(channelId) : undefined) ?? {channelId: null, channelName: null};
 		let webhooks: DiscordGuildOverview['webhooks'] = [];
 		let webhooksError: string | null = null;
 		let invites: DiscordGuildOverview['invites'] = [];
@@ -1590,9 +1690,9 @@ async function getDiscordGuildOverviewUncached(
 				guild.invites != null ? guild.invites.fetch() : Promise.reject(new Error('unavailable')),
 			]);
 			void eventsR;
-			if (hooksR.status === 'fulfilled') webhooks = [...hooksR.value.values()].map((hook) => ({id: hook.id, name: hook.name ?? 'ウェブフック', channelId: visibleChannelRef(guild, hook.channelId).channelId, channelName: visibleChannelRef(guild, hook.channelId).channelName}));
+			if (hooksR.status === 'fulfilled') webhooks = [...hooksR.value.values()].map((hook) => ({id: hook.id, name: hook.name ?? 'ウェブフック', ...refOf(hook.channelId)}));
 			else webhooksError = 'ウェブフック一覧を読めません（「ウェブフックの管理」権限が必要です）。';
-			if (invitesR.status === 'fulfilled') invites = [...invitesR.value.values()].map((invite) => ({code: invite.code, channelId: visibleChannelRef(guild, invite.channelId).channelId, channelName: visibleChannelRef(guild, invite.channelId).channelName, uses: invite.uses ?? null, expiresAt: invite.expiresAt instanceof Date ? invite.expiresAt.toISOString() : null}));
+			if (invitesR.status === 'fulfilled') invites = [...invitesR.value.values()].map((invite) => ({code: invite.code, ...refOf(invite.channelId), uses: invite.uses ?? null, expiresAt: invite.expiresAt instanceof Date ? invite.expiresAt.toISOString() : null}));
 			else invitesError = '招待一覧を読めません（「サーバーの管理」権限が必要です）。';
 		}
 		return {
@@ -1606,7 +1706,7 @@ async function getDiscordGuildOverviewUncached(
 						id: role.id,
 						name: role.name,
 						position: role.position,
-						memberCount: role.members ? [...role.members.values()].length : null,
+						memberCount: role.members ? collectionSize(role.members) : null,
 						managed: role.managed ?? false,
 					}))
 					.sort((a, b) => b.position - a.position),
@@ -1619,8 +1719,7 @@ async function getDiscordGuildOverviewUncached(
 					id: event.id,
 					name: event.name,
 					startsAt: event.scheduledStartAt instanceof Date ? event.scheduledStartAt.toISOString() : null,
-					channelId: visibleChannelRef(guild, event.channelId).channelId,
-					channelName: visibleChannelRef(guild, event.channelId).channelName,
+					...refOf(event.channelId),
 				})),
 				webhooks,
 				webhooksError,
@@ -1701,7 +1800,7 @@ export async function performDiscordAction(
 	try {
 		const guild = await fetchGuild(active, guildId);
 		const channelId = payloadId(payload, 'channelId');
-		const channel = channelId != null ? await active.channels.fetch(channelId).catch(() => null) : null;
+		const channel = channelId != null ? await resolveChannel(active, channelId).catch(() => null) : null;
 		const memberId = payloadId(payload, 'memberId') ?? payloadId(payload, 'userId');
 		const reason = payloadText(payload, 'reason', 400) ?? AUDIT_REASON;
 
@@ -1793,7 +1892,7 @@ export async function performDiscordAction(
 					}
 					await member.timeout?.(minutes === 0 ? null : minutes * 60000, reason);
 				}
-				discordCache.invalidate(`members:${guildId}`);
+				invalidateMembers(guildId);
 				discordCache.invalidate(`overview:${guildId}:`);
 				return {ok: true, data: {memberId: member.id}};
 			}
@@ -1820,7 +1919,7 @@ export async function performDiscordAction(
 				}
 				if (action === 'role-add') await member.roles?.add(role.id, reason);
 				else await member.roles?.remove(role.id, reason);
-				discordCache.invalidate(`members:${guildId}`);
+				invalidateMembers(guildId);
 				discordCache.invalidate(`overview:${guildId}:`);
 				return {ok: true, data: {memberId: member.id, roleId: role.id}};
 			}
@@ -1939,7 +2038,7 @@ export async function performDiscordAction(
 				} else {
 					await member.voice.setMute?.(payload.muted === true, reason);
 				}
-				discordCache.invalidate(`members:${guildId}`);
+				invalidateMembers(guildId);
 				return {ok: true, data: {memberId: member.id}};
 			}
 			case 'dm-send': {
@@ -1981,6 +2080,7 @@ export async function performDiscordAction(
 /** Full disconnect: leave voice and log out. Fluxer call is untouched. */
 export function disconnectDiscordBot(): void {
 	discordCache.invalidate();
+	memberRosterCache.invalidate();
 	leaveDiscordVoice();
 	const active = client;
 	client = null;
