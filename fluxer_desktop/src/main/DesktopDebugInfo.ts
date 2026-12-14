@@ -106,10 +106,6 @@ export function getLaunchDesktopTroubleshootingSettings(): DesktopTroubleshootin
 	return launchTroubleshootingSettings;
 }
 
-export function isUpdateOnDemandLaunch(): boolean {
-	return getLaunchDesktopTroubleshootingSettings().disableModuleUpdates && !shouldDisableModuleUpdatesForLaunch();
-}
-
 export function shouldOpenDevToolsOnLaunch(argv: ReadonlyArray<string>): boolean {
 	return hasFlag(argv, OPEN_DEVTOOLS_ARGS);
 }
@@ -238,14 +234,8 @@ export async function getDesktopDebugInfo(
 
 function formatWindowBehavior(settings: DesktopWindowBehaviorSettings): string {
 	return [
-		`showTrayIcon=${settings.showTrayIcon}`,
-		`coloredTrayIcon=${settings.coloredTrayIcon}`,
-		`monochromeTrayIconTone=${settings.monochromeTrayIconTone}`,
 		`unreadLauncherBadge=${settings.unreadLauncherBadge}`,
 		`darkTaskbarBadge=${settings.darkTaskbarBadge}`,
-		`minimizeToTray=${settings.minimizeToTray}`,
-		`closeToTray=${settings.closeToTray}`,
-		`startMinimized=${settings.startMinimized}`,
 		`useNativeTitleBar=${settings.useNativeTitleBar}`,
 		`rememberWindowState=${settings.rememberWindowState}`,
 		`allowTransparency=${settings.allowTransparency}`,
