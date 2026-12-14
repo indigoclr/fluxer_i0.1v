@@ -150,7 +150,7 @@ SmartScreenの案内を `PORTABLE.md` に明記する。
   2ペイン＋検索の設定画面（接続／招待／通知／案内、Escで戻る）。
   トークン貼り付け（書き込み専用・safeStorage・削除・接続テスト）、
   Application/サーバー/ボイスID、招待プリセット・URLコピー、通知ON/OFF、
-  Discord送信ゲイン（`settings.discordGainDb`＋`discord.gainDb` 同期）、
+  Discord送信ゲイン（正は `discord.gainDb` のみ。旧 `settings.discordGainDb` は移行時に一度だけ勝ち、その後削除）、
   手順・特権インテント案内を集約。Fluxerデザインシステム変数のみ。
   設定＞スタジオは入口リンク（設定モーダルを閉じて設定画面を開く）のみで、
   トークン入力・Bot操作パネル・招待・通知・ゲインの重複は削除。
@@ -587,7 +587,7 @@ SmartScreenの案内を `PORTABLE.md` に明記する。
 | DAW Share入力定義・ASIO盲点 | `src/studio/DawShare.ts`, `WindowsAudio.ts` |
 | シーン・品質プリセット（48kHzステレオ） | `src/studio/Scenes.ts` |
 | ステレオ検証（左右テスト信号） | `src/studio/StereoCheck.ts` |
-| Discord（状態機械・DAVE必須・セットアップ・招待URL） | `src/studio/DiscordBridge.ts`, `DiscordSetup.ts`, `src/main/DiscordBotAdapter.ts`, `StudioSecrets.ts` |
+| Discord（Bot操作・DAVE必須・セットアップ・招待URL・能力マトリクス・キャッシュ） | `src/studio/DiscordCapabilities.ts`, `DiscordCache.ts`, `DiscordSetup.ts`, `src/main/DiscordBotAdapter.ts`, `StudioSecrets.ts`（ブリッジモジュールは削除済み） |
 | 電源管理（通話外は全非アクティブ） | `src/studio/Activity.ts` |
 | 低スペック動作（品質ティア・検出・劣化ラダー・自動劣化・上限適用・プラグイン警告） | `src/studio/QualityTier.ts` |
 | 安定化（バックオフ・サーキットブレーカー・ハートビート監視） | `src/studio/Stability.ts` |
@@ -709,7 +709,7 @@ SmartScreenの案内を `PORTABLE.md` に明記する。
 
 - 未配線設定（保存のみ・UIに明記、効いているふりをしない）:
   `deviceSampleRate`（エンジンはデバイスレート追従固定）、
-  `voiceFxDryWet`（全体バイパス`voiceFxBypassed`はエンジン配線済み）、
+  （DryWet/全体バイパスの正は `voiceFx.dryWet`/`voiceFx.bypassed` のみでエンジン配線済み。旧 `settings.voiceFxDryWet`/`voiceFxBypassed` は移行時に一度だけ勝ち、その後削除）、
   `screenShareAppAudio`／`screenShareSceneSource`（範囲クロップは配線済み）、
   旧`mixerShowInserts/Sends/Io/State`（互換保持のみ、全セクション常時表示）。
   レンダラ共有側の低スペックフック消費・実エンコード適用も未検証（§2.8）。
@@ -1020,7 +1020,7 @@ SmartScreenの案内を `PORTABLE.md` に明記する。
   `migrateStudioProfile` で無視・除去し、次回保存で消える。
   旧localStorage対応付けの移行も行わない。
 - 維持: Discordモード、公式Bot操作、ミキサーMix→Discordボイス
-  送信（`DiscordBridge`、DAVE）とPCMブリッジ。状態: 実装済み、
+  送信（Botボイス、DAVE）とPCMブリッジ。状態: 実装済み、
   Windows実機未確認。
 
 ### ショートカットキー登録（全OS共通、2026-12-14標準割当全面削除）
@@ -1034,7 +1034,7 @@ SmartScreenの案内を `PORTABLE.md` に明記する。
 - 修正（2026-12-14）: ブラックリストはスロット名指しの確認済みクラッシュ（plugin-crashed）のみ。読み込み／スキャン／ライセンス失敗と、 culprit を名指しできないエンジン異常終了では永続ブラックリスト化しない（理由表示・ドライ通過・再試行可）。既存の誤判定エントリは、エディタを開く／前面へ、またはピッカーで挿入・置換する明示操作でそのプラグイン分だけ解除して再試行し、解除した旨を表示する。設定の全解除も維持。ミキサーのスクロール（ホイール）による数値調整は全廃（フェーダー／パン／プリアンプ／内蔵パラメータ／EQ Q）し、ホイールはミキサー／インサート領域のスクロール専用。調整はドラッグ／キーボード／数値入力のみ。 修正（2026-12-14）: ミキサー上でホイールスクロールが無効化される問題。原因はストリップバンクの `overscroll-behavior: contain` で、設定内埋め込み（バンク高さ=内容高で自らは縦スクロールしない）ではホイールが設定側スクローラーへ連鎖せず飲み込まれていた。バンクは縦連鎖（auto）・横のみcontainとし、実際に縦スクローラーであるパネル内バンク（bankFill）だけcontainで背後の通話画面へ漏らさない。インサート領域・プラグイン一覧・ポップオーバー・警告ポップオーバーも端で連鎖。ホイール数値調整の全廃は維持（ホイールはスクロール専用）。状態: 実装済み（CSS確認）、実機確認未了。
 - 修正（2026-12-14）: Waves表示再監査＋深層ホスティング絶対ルール適用（環境変数フォルダ、setHostContext先行、実IHostApplication/IMessage/IAttributeList/IPlugInterfaceSupport、IConnectionPoint接続、IPlugFrame/キー/リサイズ、performEdit→IParameterChanges、メインのみバス有効化、ポップアップ無期限待ち、反復クラッシュのみブラックリスト、認証状態機械）。実Waves実機未検証。
 
-- 統合設定（2026-12-14、同日訂正で逆方向）: スタジオタブ内に標準音声/ビデオ節（デバイス・マイクテスト・カメラ・画面共有品質・通話動作）＋スタジオ節を単一表示（`StudioSettingsTab`がホスト、`VoiceVideoSections`を内包）。デスクトップで別「音声・ビデオ」タブは出さず、voice_video型は互換エイリアスとしてスタジオタブへ着地（入口・検索・ディープリンク・セクション登録の正はstudio）。非デスクトップは従来の音声・ビデオタブ。マイクテスト最終出力モニター: Activity `micTestMonitor`（source mic-test）でエンジン起動＋モニター専用バス255 PCM転送（Mix最終出力＋声宛先、選択出力デバイスへ配線）、レンダラはAudioWorkletで遅延再生しレベルも最終出力から計測。PCM未到達（2.5秒）/ブリッジ無しは標準マイクグラフへフォールバック。UIはテーマ変数のみ（ミキサー面除く）。 ミキサー以外の追加UI（`StudioTab.module.css`／`DiscordMode.module.css`／設定レイアウト追加分）はFluxerデザインシステムへ統一: `--spacing-*`・`--radius-*`・`--shadow-*`・`--font-sans`／`--font-mono`・テーマ色変数のみで固定色なし、ボタンはButton部品（高さ2.25rem・0.8125rem・secondary面／brand primary）、入力・選択はFormInput部品（最小高2.75rem・0.875rem・focus境界色）の寸法と状態遷移に一致。Discordモードは骨格のみDiscord寄せで、レールは `--layout-guild-list-width`、ヘッダーは `--layout-header-height`、サイドバーは `--layout-sidebar-width` 上限15rem。reduced-motionで遷移停止、forced-colorsで境界・フォーカスをシステム色へ。ミキサー面はPro Tools準拠のまま対象外。実機の明暗・狭幅表示は未検証。 細かなUI統一（2026-12-14）: `DiscordMode.module.css`／`StudioTab.module.css` を標準部品寸法へ一致（Button secondary hover式・active選択面・disabled 0.5、FormInputラベル／placeholder、FocusRing `--focus-primary`、行hover／選択 `--surface-interactive-*`、MentionBadge小、ContextMenu／MenuItem寸法と危険・無効色、設定サイドバー項目寸法、チャンネル名1rem/500・カテゴリ0.875rem/600・小見出し0.9375rem/600・説明0.875rem/1.35、余白 `--spacing-*`、角丸lg/md、scanCard境界0.0625rem）。追加スクロール面（Discord本文／レール／サイドバー／メンバー／設定／履歴、ルーティングマトリクス）はテーマスクロールバー式（`scrollbar-color`＋webkit thumb/track 1rem・0.25rem透明境界・角丸lg、overscroll contain）。ミキサー面はPro Tools準拠のまま対象外。title属性ツールチップ（Discord 16件・スタジオ15件）の標準Tooltip置換は未了。CSS括弧対応・`git diff --check`確認、実機表示・tsc・CI未検証。
+- 統合設定（2026-12-14、同日訂正で逆方向）: スタジオタブ内に標準音声/ビデオ節（デバイス・マイクテスト・カメラ・画面共有品質・通話動作）＋スタジオ節を単一表示（`StudioSettingsTab`がホスト、`VoiceVideoSections`を内包）。デスクトップで別「音声・ビデオ」タブは出さず、入口・検索・ディープリンク・セクション登録の正は `studio` のみ（旧 `voice_video` は入口エイリアスとしては削除し、保存済みナビ／旧ディープリンクの移行解決でのみ `studio` へ着地させる）。非デスクトップは従来の音声・ビデオタブ。マイクテスト最終出力モニター: Activity `micTestMonitor`（source mic-test）でエンジン起動＋モニター専用バス255 PCM転送（Mix最終出力＋声宛先、選択出力デバイスへ配線）、レンダラはAudioWorkletで遅延再生しレベルも最終出力から計測。PCM未到達（2.5秒）/ブリッジ無しは標準マイクグラフへフォールバック。UIはテーマ変数のみ（ミキサー面除く）。 ミキサー以外の追加UI（`StudioTab.module.css`／`DiscordMode.module.css`／設定レイアウト追加分）はFluxerデザインシステムへ統一: `--spacing-*`・`--radius-*`・`--shadow-*`・`--font-sans`／`--font-mono`・テーマ色変数のみで固定色なし、ボタンはButton部品（高さ2.25rem・0.8125rem・secondary面／brand primary）、入力・選択はFormInput部品（最小高2.75rem・0.875rem・focus境界色）の寸法と状態遷移に一致。Discordモードは骨格のみDiscord寄せで、レールは `--layout-guild-list-width`、ヘッダーは `--layout-header-height`、サイドバーは `--layout-sidebar-width` 上限15rem。reduced-motionで遷移停止、forced-colorsで境界・フォーカスをシステム色へ。ミキサー面はPro Tools準拠のまま対象外。実機の明暗・狭幅表示は未検証。 細かなUI統一（2026-12-14）: `DiscordMode.module.css`／`StudioTab.module.css` を標準部品寸法へ一致（Button secondary hover式・active選択面・disabled 0.5、FormInputラベル／placeholder、FocusRing `--focus-primary`、行hover／選択 `--surface-interactive-*`、MentionBadge小、ContextMenu／MenuItem寸法と危険・無効色、設定サイドバー項目寸法、チャンネル名1rem/500・カテゴリ0.875rem/600・小見出し0.9375rem/600・説明0.875rem/1.35、余白 `--spacing-*`、角丸lg/md、scanCard境界0.0625rem）。追加スクロール面（Discord本文／レール／サイドバー／メンバー／設定／履歴、ルーティングマトリクス）はテーマスクロールバー式（`scrollbar-color`＋webkit thumb/track 1rem・0.25rem透明境界・角丸lg、overscroll contain）。ミキサー面はPro Tools準拠のまま対象外。title属性ツールチップ（Discord 16件・スタジオ15件）の標準Tooltip置換は未了。CSS括弧対応・`git diff --check`確認、実機表示・tsc・CI未検証。
 - 音声処理カスタムのみ（2026-12-14）: `VoiceProcessingMode='custom'`単一。Focused voice／Direct inputの選択UI（設定ラジオ・通話ステータスのモーダル/ボタン・音声メニュー・モバイルボトムシート）、`VoiceSettings.voiceProcessingMode(ByDeviceLabel)`状態とコマンド、focused voice用ノイズゲートbackend一式（`noise_suppression/`、入力グラフのsuppression slot、backend診断・同期）、direct input時PTT無効化、speech/music contentHint、外部プロセッサ切替案内を削除。入力グラフは入力→カスタム音声検出ゲート→音量→ソフトクリップのみ。キャプチャ制約はechoCancellation/noiseSuppression/autoGainControl常時false（呼び出し側要求も無視）。移行: 旧`voiceProcessingMode(ByDeviceLabel)`は`voiceProcessingLegacyBackupV1`へ verbatim 保存してから削除し可逆、カスタム設定（VAD・ステレオ・PTT）は不変。診断は`processingMode:'custom'`固定。実機確認未了。
 - 左下プロフィール欄横PTT切替（2026-12-14）: `UserArea` の旧ミュートボタンを `HandTapIcon` のプッシュ・トゥ・トーク切替へ置換（通話バーは対象外）。クリックで `Keybind.setTransmitMode('voice_push_to_talk'|'voice_activity')`＋`VoiceRuntime.engine?.handlePushToTalkModeChange()` を即時実行（KeybindManagerのモード反応でも同期）。オンは `aria-pressed`＋`--control-button-active-*`＋塗りアイコン、ツールチップはホールドキー／未割当案内／必須理由を表示し、未割当でも設定画面は開かず切替のみ（案内はツールチップのみ、2026-12-14指定で自動表示廃止）。PTT必須（`isPushToTalkRequired`）時はオン固定で無効化。右クリック音声設定メニューは維持し、不要になった `UserAreaState`（ミュート状態選択）は削除。ミュートは通話バー・参加者メニュー・ロビー・`voice_toggle_mute` ショートカットに残す。実機確認未了。
 - Discord mode speed: SwrCache (guilds 30s, channels/members 15s, overview 60s, history 10s), stale instant + background refresh, in-flight dedupe, per-guild/channel renderer cache, lazy full overview (events/webhooks/invites parallel on open), rate-limited prefetch on login/notification. Before: 3-6 REST per guild open; after: 0 within TTL. Real Discord timing unverified.
@@ -1105,7 +1105,7 @@ SmartScreenの案内を `PORTABLE.md` に明記する。
 
 - クイックスイッチャー削除（2026-12-14指定）: §2.5のとおりUI・
   ショートカット・状態・翻訳まで削除し、他のアクションは初期未割当の割当可能アクションとして、メッセージ検索・他アカウント受信トレイとともに維持。実機確認未了。
-- 追加設定UIの元ルール整合・導線整理（2026-12-14）: `StudioSections.ts`にスタジオ内トップセクション10件（studio-discord／audio-share／screen-share／mixer／vst3／scene／low-spec／quality／tracks／test）を本文順で登録（audience primary、デスクトップのみ表示、キーワード・1行説明付き）。旧汎用`studio`節と外側ラッパー、コンテンツ内アンカーナビ、独自details＋色分けは廃止し、`StudioTab`のSectionは元の`SettingsSection isAdvanced`（入れ子はcompact `Accordion`）へ置換。`useScrollSpy.scrollToSection`が`fluxer:settings-open-section`を発しAccordionが開くため、サイドバー小項目・検索・ディープリンク着地で閉じた見出しに止まらない。テスト節は末尾へ移動し登録順＝本文順。統合方向の旧バナー文言（音声・ビデオへ統合）を訂正。タブラベルはmsgディスクリプタ化、`formatUserSettingsPath`はデスクトップでvoice_video→studio解決。非デスクトップでは標準音声／ビデオ節がvoice_videoタブでもレジストリ解決し、検索結果も同タブへ振り替える。Discordモード設定検索は一致カテゴリへ追随＋空表示、見出し寸法・ナビ幅・余白をFluxer変数へ一致。実機確認未了。
+- 追加設定UIの元ルール整合・導線整理（2026-12-14）: `StudioSections.ts`にスタジオ内トップセクション10件（studio-discord／audio-share／screen-share／mixer／vst3／scene／low-spec／quality／tracks／test）を本文順で登録（audience primary、デスクトップのみ表示、キーワード・1行説明付き）。旧汎用`studio`節と外側ラッパー、コンテンツ内アンカーナビ、独自details＋色分けは廃止し、`StudioTab`のSectionは元の`SettingsSection isAdvanced`（入れ子はcompact `Accordion`）へ置換。`useScrollSpy.scrollToSection`が`fluxer:settings-open-section`を発しAccordionが開くため、サイドバー小項目・検索・ディープリンク着地で閉じた見出しに止まらない。テスト節は末尾へ移動し登録順＝本文順。統合方向の旧バナー文言（音声・ビデオへ統合）を訂正。タブラベルはmsgディスクリプタ化、`formatUserSettingsPath`はデスクトップで旧voice_video保存値をstudioへ移行解決する（入口としては存在しない）。非デスクトップでは標準音声／ビデオ節が従来タブでレジストリ解決する。Discordモード設定検索は一致カテゴリへ追随＋空表示、見出し寸法・ナビ幅・余白をFluxer変数へ一致。実機確認未了。
 - ミキサーGRメーター削除（2026-12-14）: `ChannelStrip`のストリップ
   メーター横GRバー・読み取り行GRラベル・専用CSSを削除。`builtinGr`は
   内蔵プラグインエディタ（BuiltinHero）のGR表示用に維持。実機確認未了。
@@ -1187,3 +1187,70 @@ SmartScreenの案内を `PORTABLE.md` に明記する。
   プラグイン処理、ミキシング、PCM送信、Discord送受信・通知、
   モニター音声は不可視でも継続する。旧ペイロード（`metersVisible`
   無し）は `studioUiVisible` へフォールバック。実機未検証。
+
+### 最終統合（2026-12-14深夜）
+
+要件書「最終統合」節の実装対応。状態: 実装済み（下記テスト）、
+Windows実機・実プラグイン・実Discord未検証。
+
+- 削除: `fluxer_app/src/features/app/state/Updater.ts`、
+  `UpdaterIcon.tsx`、`fluxer_desktop/src/preload/StudioPreload.ts`、
+  `QuickSwitcherConstants.ts`、`fluxer_desktop/src/studio/DiscordBridge.ts`
+  （型 `DiscordBridgeConfig`→`DiscordBotConfig`）、OperatorPass
+  showcase画像。死に参照grepでは移行コード（`bridgeMappings` 破棄、
+  `masterPan`→`legacyMasterPan`、`discordGainDb`/`voiceFxDryWet`
+  一度勝ち、`busAssignment` 対象解決、保存済み `voice_video` の
+  `studio` 移行解決）のみ残存。
+- 保存: `ProfileStore`（revision main所有・単調増加・同一内容
+  省略・`applyProfilePatch` 部分更新・破損配列正規化・
+  ストライク2回未満ブラックリスト破棄・重複フィールド削除・
+  フリーズslotId化・VCA巻き戻し・trackName分離）、`StudioIpc`
+  （古い全体保存の競合拒否、ブラックリスト／ストライクmain所有で
+  レンダラ値を無視、スキャン世代 `scanGeneration`/
+  `forceScanGeneration`）。レンダラ側は `ProfilePatch.ts` で
+  基準revisionとの差分だけ送る。
+- ルーティング／信号: `Types.ts`（`mainOutput`、`MASTER_INSERT_CAPACITY=5`、
+  `legacyMasterPan`、`uiState`、`discord.autoLoginEnabled`）、
+  `Mixer.ts`（main判定は非preFaderのmainOutput）、
+  `ChannelStrip.tsx`（I/O OUT=mainOutputルート、モニター=
+  `local-monitor` 非mainルート）、エンジン `config.rs`/`graph.rs`
+  （master_slots最大5、フェーダー→インサート→出力プリアンプ、
+  masterPan/legacyMasterPan不読、出力プリアンプはメインのみ、
+  グラフ計画はrevision＋入力キーでキャッシュしrevision 0は
+  キャッシュしない、自プロセスツリー除外 `own_process_id`）。
+- PCMバス: 0=声（別トラック時モノラル）、1=Live/Mixステレオ、
+  253=Discord宛て、254=ローカルモニター宛て、255=マイクテスト
+  最終出力モニター。`StudioEngine.ts`/`StudioIpc.ts`/
+  `StudioLocalMonitor.ts`/`StudioPcmBridge.ts`（単一声送信
+  `voiceSend: separate|single-bus|none`、ミュート/PTTは可聴送信へ）。
+- マイク／ティア: `MicDeviceSync.ts`（標準ID↔WASAPI ID同期・
+  曖昧バッジ）、`LowSpecCaps.ts`（main単一コントローラのcapsを
+  上限として消費、保存値不変、共有/カメラ/ビットレート/キャプチャ枠）。
+- Discord: `DiscordCapabilities.ts`（能力マトリクス・招待プリセット・
+  PinMessages・階層ガード）、`DiscordCache.ts`（SWR・in-flight集約・
+  無効化）、`DiscordBotAdapter.ts`（権限不足は型付き失敗で返す）、
+  自動ログイン／通知の独立スイッチと旧導出。
+- カメラ: 入口は `ScreenSharePickerModal`（Devices）のみ。
+  `CameraPreviewModal` は開始ボタンを既定非表示。
+- エンジン運用: `StudioEngine.ts` エディタ保持
+  （`EDITOR_HOLD_MIN_MS=120000`＋表示中無期限、終了中要求は
+  再起動後再生、再アクティブ化で再スポーン）、PCMウォッチドッグ
+  （`PCM_WATCHDOG_MS=5000`、宛先ライブ中のみ）。
+- UI状態: `StudioUiState.ts`（`settings.uiState` が正、
+  localStorageは起動キャッシュ／移行元、部分更新で書込み集約）。
+- 梱包: `scripts/package-verify.cjs`（beforePack/afterPack/ZIP検証、
+  失敗で梱包失敗）＋`package-verify.test.ts`。
+- ロケール: `lingui extract --clean` 再実行済み（8443メッセージ）。
+- 検証（2026-12-15）: cargo test 66件パス、fluxer_desktop
+  vitest 184件パス（12ファイル）、fluxer_desktop `tsc --noEmit`
+  クリーン、fluxer_app bun test（LowSpecCaps/StudioPcmBridge/
+  DynamicDisplayVisibility）10件パス。fluxer_app `tsc --noEmit` は
+  86件残存するが、ミキサー／スタジオ設定／Discord等の今回変更
+  ファイルはクリーンで、残りはコード生成未実行（I18n 44件等）と
+  既存の未使用変数・未生成モジュール等（今回の並行作業由来では
+  ないことをdiffで確認）。統合修正としてDAW Share表示名期待値
+  （プリセットは既存名 `DAW Share` を保持しデバイスラベルだけ
+  更新）とブラックリスト移行期待値（ストライク無し項目は破棄）を
+  仕様へ合わせ、ChannelStrip未宣言props・送り先ピッカーの
+  グローバル `event` 参照バグ・ProfileStore型・Discord権限失敗型・
+  `onOpenStudioSettings` 型宣言を修正した。
