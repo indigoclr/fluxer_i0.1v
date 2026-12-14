@@ -1,16 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import {CAMERA_ON_DESCRIPTOR, SETTINGS_DESCRIPTOR} from '@app/features/i18n/utils/CommonMessageDescriptors';
+import {SETTINGS_DESCRIPTOR} from '@app/features/i18n/utils/CommonMessageDescriptors';
 import {
-	CameraOffIcon,
-	CameraOnIcon,
 	DeafenIcon,
 	MicrophoneOffIcon,
 	MicrophoneOnIcon,
 	SettingsIcon,
 	UndeafenIcon,
 } from '@app/features/ui/action_menu/ContextMenuIcons';
-import {Tooltip} from '@app/features/ui/tooltip/Tooltip';
 import {getFormattingLocale} from '@app/features/user/utils/LocaleUtils';
 import styles from '@app/features/voice/components/bottomsheets/VoiceLobbyShared.module.css';
 import {
@@ -28,19 +25,14 @@ interface VoiceLobbyControlsProps {
 	isConnected: boolean;
 	isMuted: boolean;
 	isDeafened: boolean;
-	isCameraOn: boolean;
 	micLocked?: boolean;
 	deafenLocked?: boolean;
 	muteLabel: string;
 	muteAriaLabel?: string;
 	deafenLabel: string;
 	deafenAriaLabel?: string;
-	cameraCapBlocked: boolean;
-	cameraCapBlockedLabel: string;
-	cameraOffLabel: string;
 	onToggleMute: () => void;
 	onToggleDeafen: () => void;
-	onToggleCamera: () => void;
 	onOpenVoiceSettings: () => void;
 }
 
@@ -50,19 +42,14 @@ export function VoiceLobbyControls({
 	isConnected,
 	isMuted,
 	isDeafened,
-	isCameraOn,
 	micLocked,
 	deafenLocked,
 	muteLabel,
 	muteAriaLabel,
 	deafenLabel,
 	deafenAriaLabel,
-	cameraCapBlocked,
-	cameraCapBlockedLabel,
-	cameraOffLabel,
 	onToggleMute,
 	onToggleDeafen,
-	onToggleCamera,
 	onOpenVoiceSettings,
 }: VoiceLobbyControlsProps) {
 	const {i18n} = useLingui();
@@ -122,47 +109,6 @@ export function VoiceLobbyControls({
 					{deafenLabel}
 				</span>
 			</button>
-			{isConnected &&
-				(() => {
-					const cameraToggleButton = (
-						<button
-							type="button"
-							className={styles.actionButton}
-							onClick={cameraCapBlocked ? undefined : onToggleCamera}
-							disabled={cameraCapBlocked}
-							aria-label={cameraCapBlocked ? cameraCapBlockedLabel : undefined}
-							aria-pressed={isCameraOn}
-							data-flx={`${dataFlx}.action-button.toggle-camera`}
-						>
-							<div
-								className={clsx(
-									styles.iconContainer,
-									isCameraOn ? styles.iconContainerSuccess : styles.iconContainerTertiary,
-								)}
-								data-flx={`${dataFlx}.icon-container--3`}
-							>
-								{isCameraOn ? (
-									<CameraOnIcon className={styles.actionIcon} size={24} data-flx={`${dataFlx}.action-icon--3`} />
-								) : (
-									<CameraOffIcon
-										className={styles.actionIconSecondary}
-										size={24}
-										data-flx={`${dataFlx}.action-icon-secondary--3`}
-									/>
-								)}
-							</div>
-							<span className={styles.actionText} data-flx={`${dataFlx}.action-text--3`}>
-								{isCameraOn ? i18n._(CAMERA_ON_DESCRIPTOR) : cameraOffLabel}
-							</span>
-						</button>
-					);
-					if (!cameraCapBlocked) return cameraToggleButton;
-					return (
-						<Tooltip text={cameraCapBlockedLabel} data-flx={`${dataFlx}.tooltip.camera-cap`}>
-							{cameraToggleButton}
-						</Tooltip>
-					);
-				})()}
 			<button
 				type="button"
 				className={styles.actionButton}
