@@ -4136,7 +4136,7 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 					<Check
 						label="直接入力専用インサートチェーン全体をバイパス"
 						checked={settings.voiceFxBypassed}
-						onChange={(v) => setSetting('voiceFxBypassed', v)}
+						onChange={(v) => update((draft) => { draft.settings.voiceFxBypassed = v; draft.voiceFx.bypassed = v; })}
 					/>
 				</Section>
 
