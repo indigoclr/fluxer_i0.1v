@@ -22,6 +22,17 @@
 export interface ActivityState {
 	readonly inCall: boolean;
 	readonly liveSharing: boolean;
+	/**
+	 * Direct share/screen audio is live (screen-share audio
+	 * publication or the audio-share slot). It bypasses mixer
+	 * routing and the master; while set, the engine keeps the
+	 * share-origin (DAW/app/system) input out of Master OUT so
+	 * the same audio is never heard twice. Other audio still
+	 * exits through the master.
+	 */
+	readonly shareAudioDirect?: boolean;
+	/** Screen-share audio specifically (wins over audio-share). */
+	readonly screenShareAudioDirect?: boolean;
 	readonly discordSending: boolean;
 	readonly studioUiVisible: boolean;
 	/**
@@ -170,6 +181,8 @@ export class ActivityAggregator {
 	private shareLiveSharing = false;
 	/** Real screen share live (renderer, source 'screen'). */
 	private screenLiveSharing = false;
+	/** Direct screen-share audio publication live (source 'screen'). */
+	private screenShareAudioDirect = false;
 	private discordSending = false;
 	/** Manual test Discord toggle (independent of the real adapter). */
 	private manualDiscordSending = false;
@@ -182,6 +195,10 @@ export class ActivityAggregator {
 		return {
 			inCall: this.voiceInCall || this.manualInCall,
 			liveSharing: this.liveSharing || this.shareLiveSharing || this.screenLiveSharing,
+			// Audio-share slot is itself a direct output; screen
+			// audio is direct only while its publication exists.
+			shareAudioDirect: this.shareLiveSharing || this.screenShareAudioDirect,
+			screenShareAudioDirect: this.screenShareAudioDirect,
 			discordSending: this.discordSending || this.manualDiscordSending,
 			studioUiVisible: [...this.uiVisibleBySource.values()].some(Boolean),
 			metersVisible: [...this.metersVisibleBySource.values()].some(Boolean),
@@ -198,6 +215,7 @@ export class ActivityAggregator {
 		if (this.liveSharing) sources.push('live-sharing');
 		if (this.shareLiveSharing) sources.push('audio-share');
 		if (this.screenLiveSharing) sources.push('screen-share');
+		if (this.screenShareAudioDirect) sources.push('screen-share-audio-direct');
 		if (this.discordSending) sources.push('discord');
 		if (this.manualDiscordSending) sources.push('manual-test-discord');
 		if (this.micTestMonitor) sources.push('mic-test');
@@ -234,6 +252,11 @@ export class ActivityAggregator {
 				// Real screen-share publish state; independent of the
 				// audio-share slot and manual test toggles.
 				if (typeof report.liveSharing === 'boolean') this.screenLiveSharing = report.liveSharing;
+				if (typeof report.screenShareAudioDirect === 'boolean') {
+					this.screenShareAudioDirect = report.screenShareAudioDirect;
+				} else if (report.liveSharing === false) {
+					this.screenShareAudioDirect = false;
+				}
 				break;
 			case 'mic-test':
 				if (typeof report.micTestMonitor === 'boolean') this.micTestMonitor = report.micTestMonitor;
@@ -298,6 +321,7 @@ export class ActivityAggregator {
 		this.liveSharing = false;
 		this.shareLiveSharing = false;
 		this.screenLiveSharing = false;
+		this.screenShareAudioDirect = false;
 		this.discordSending = false;
 		this.manualDiscordSending = false;
 		this.micTestMonitor = false;
