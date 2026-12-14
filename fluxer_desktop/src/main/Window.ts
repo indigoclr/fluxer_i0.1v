@@ -32,10 +32,8 @@ import {shouldDisableV8CodeCache} from '@electron/main/LaunchOptions';
 import {reemitLinuxLauncherBadge} from '@electron/main/LinuxLauncherBadge';
 import {getDesktopLocalAppAuthorization} from '@electron/main/LocalAppProtocolAuthorization';
 import {isLocalAppRendererDocumentURL, isLocalAppURL} from '@electron/main/LocalAppURL';
-import {cancelPendingFullScreenHide, hideWindowLeavingFullScreen} from '@electron/main/MacFullScreenHide';
 import {t} from '@electron/main/MainI18n';
 import {MainWindowBootFrame} from '@electron/main/MainWindowBootFrame';
-import {getMainWindowCloseAction} from '@electron/main/MainWindowClose';
 import {
 	MAIN_WINDOW_LIVE_FRAME_WAIT_MS,
 	MainWindowRevealGate,
@@ -64,8 +62,6 @@ const MAXIMIZED_REVEAL_REPAINT_TIMEOUT_MS = 250;
 const RELOAD_BOOT_STATE_FLUSH_TIMEOUT_MS = 1500;
 const VISIBILITY_MARGIN = 32;
 const RENDERER_GONE_REPEAT_WINDOW_MS = 30000;
-const CLOSE_FOR_UPDATE_TIMEOUT_MS = 5000;
-const UPDATE_RELOAD_COMMIT_TIMEOUT_MS = 8000;
 const THEME_WINDOW_BACKGROUND_COLORS: Readonly<Record<string, string>> = Object.freeze({
 	dark: '#1a181e',
 	light: '#ebecef',
@@ -148,7 +144,6 @@ interface WindowBounds {
 }
 
 interface CreateWindowOptions {
-	startHidden?: boolean;
 	rendererReadiness?: Promise<unknown>;
 	liveFrameDeadlineMs?: number;
 }
@@ -161,13 +156,8 @@ let initialAllowTransparency: boolean | null = null;
 let quickCssEditorWindow: BrowserWindow | null = null;
 let lastRestorableMainWindowMaximized = false;
 let mainWindowRendererGone = false;
-let closingMainWindowForUpdate = false;
 let quitAfterMainWindowCloses = false;
-let mainWindowUserCloseRequested = false;
-const WM_SYSCOMMAND = 0x0112;
-const SC_CLOSE = 0xf060;
-const SHELL_PAGE_URL_PREFIX = 'file:';
-let pendingMainWindowReveal: {readonly window: BrowserWindow; readonly requestShow: () => void} | null = null;
+let pendingMainWindowReveal: {readonly window: BrowserWindow} | null = null;
 
 let mainWindowBootFrame: MainWindowBootFrame | null = null;
 
@@ -347,29 +337,11 @@ export function clearSavedWindowBounds(): void {
 	}
 }
 
-// Portable build: no tray residence; close always quits, minimize never hides.
-function shouldKeepMainWindowInTrayOnClose(): boolean {
-	return false;
-}
-
-function shouldHideMainWindowOnClose(): boolean {
-	return false;
-}
-
-function shouldHideMainWindowOnMinimize(): boolean {
-	return false;
-}
-
+// Portable build: no tray residence; closing the main window
+// always quits (unless the app is already quitting), and minimize
+// never hides it.
 export function closeWindowFromUser(window: BrowserWindow): void {
-	if (window === mainWindow) {
-		mainWindowUserCloseRequested = true;
-	}
 	window.close();
-}
-
-function readSystemCommand(wParam: Buffer): number {
-	const command = wParam.length >= 8 ? Number(wParam.readBigUInt64LE(0) & 0xffffn) : wParam.readUInt32LE(0);
-	return command & 0xfff0;
 }
 
 export function getMainWindow(): BrowserWindow | null {
@@ -824,7 +796,6 @@ export function createWindow(options: CreateWindowOptions = {}): BrowserWindow {
 	};
 	const createdWindow = mainWindow;
 	createdWindow.once('show', () => applyPendingMaximize(createdWindow));
-	let revealShowsWindow = !options.startHidden;
 	const releasePendingReveal = (): void => {
 		if (pendingMainWindowReveal?.window === createdWindow) {
 			pendingMainWindowReveal = null;
@@ -833,7 +804,7 @@ export function createWindow(options: CreateWindowOptions = {}): BrowserWindow {
 	const revealGate = new MainWindowRevealGate({
 		onReveal: (reason) => {
 			releasePendingReveal();
-			logger.info('Main window revealed', {reason, revealShowsWindow, elapsedMs: Date.now() - startedAt});
+			logger.info('Main window revealed', {reason, elapsedMs: Date.now() - startedAt});
 			if (
 				reason !== MainWindowRevealReason.CONTENT_PAINTED &&
 				reason !== MainWindowRevealReason.NATIVE_FRAME_DEADLINE &&
@@ -841,10 +812,6 @@ export function createWindow(options: CreateWindowOptions = {}): BrowserWindow {
 				reason !== MainWindowRevealReason.FRAME_PAINTED
 			) {
 				logger.warn('The renderer never reported painted content, revealing the main window anyway', {reason});
-			}
-			if (!revealShowsWindow) {
-				signalMainWindowReady();
-				return;
 			}
 			if (!isAliveWindow(createdWindow) || createdWindow.isVisible()) return;
 			if (pendingMaximize && process.platform !== 'linux') {
@@ -861,12 +828,7 @@ export function createWindow(options: CreateWindowOptions = {}): BrowserWindow {
 		(late) => revealGate.markNativeFramePainted(late),
 	);
 	mainWindowBootFrame = bootFrame;
-	pendingMainWindowReveal = {
-		window: createdWindow,
-		requestShow: () => {
-			revealShowsWindow = true;
-		},
-	};
+	pendingMainWindowReveal = {window: createdWindow};
 	const isTopFrameOfCreatedWindow = (event: Electron.IpcMainEvent): boolean =>
 		!createdWindow.isDestroyed() &&
 		event.sender === createdWindow.webContents &&
@@ -979,41 +941,11 @@ export function createWindow(options: CreateWindowOptions = {}): BrowserWindow {
 		}, 0);
 		mainWindow?.webContents.send('window-maximize-change', false);
 	});
-	mainWindow.on('minimize', () => {
-		if (!isQuitting && shouldHideMainWindowOnMinimize()) {
-			mainWindow?.hide();
-		}
-	});
-	if (process.platform === 'win32') {
-		mainWindow.hookWindowMessage(WM_SYSCOMMAND, (wParam) => {
-			if (readSystemCommand(wParam) === SC_CLOSE) {
-				mainWindowUserCloseRequested = true;
-			}
-		});
-	}
-	mainWindow.on('close', (event) => {
+	mainWindow.on('close', () => {
 		if (saveTimeout) clearTimeout(saveTimeout);
 		endLiveResize();
 		saveWindowBounds();
-		const externalCloseRequest = !mainWindowUserCloseRequested;
-		mainWindowUserCloseRequested = false;
-		const closeAction = getMainWindowCloseAction({
-			platform: process.platform,
-			isQuitting,
-			closingForUpdate: closingMainWindowForUpdate,
-			keepInTray: shouldKeepMainWindowInTrayOnClose(),
-			externalCloseRequest,
-		});
-		quitAfterMainWindowCloses = closeAction === 'quit';
-		if (closeAction === 'hide') {
-			event.preventDefault();
-			logger.info(
-				process.platform === 'darwin'
-					? 'Window close hid the app. Use Quit to terminate the process'
-					: 'Window close hid the app to the tray. Use Quit to terminate the process',
-			);
-			if (mainWindow) hideWindowLeavingFullScreen(mainWindow);
-		}
+		quitAfterMainWindowCloses = !isQuitting;
 	});
 	mainWindow.on('closed', () => {
 		mainWindow = null;
@@ -1084,19 +1016,12 @@ export function createWindow(options: CreateWindowOptions = {}): BrowserWindow {
 		lastRendererGoneAt = now;
 		mainWindowRendererGone = true;
 		const action = getMainWindowRendererGoneAction(details, {
-			platform: process.platform,
 			isQuitting,
-			isMainWindowHidden: isAliveWindow(mainWindow) && !mainWindow.isVisible(),
-			closeToTrayEnabled: shouldHideMainWindowOnClose(),
 			reloadedRecently: rendererGoneReloaded && repeated,
 		});
 		if (action === 'quit') {
 			logger.error('Quitting after renderer process termination', {details, repeated});
 			app.quit();
-			return;
-		}
-		if (action === 'defer-reload') {
-			logger.warn('Deferring hidden main window renderer recovery until the window is shown', {details, repeated});
 			return;
 		}
 		if (action === 'reload' && isAliveWindow(mainWindow)) {
@@ -1199,7 +1124,7 @@ export function createWindow(options: CreateWindowOptions = {}): BrowserWindow {
 			void dialog
 				.showMessageBox(window, {
 					type: 'warning',
-					buttons: [t('desktop.appLoad.retry'), t('desktop.tray.quit')],
+					buttons: [t('desktop.appLoad.retry'), t('desktop.appMenu.quit')],
 					defaultId: 0,
 					cancelId: 0,
 					title: t('desktop.appLoad.failedTitle'),
@@ -1280,12 +1205,11 @@ export function createWindow(options: CreateWindowOptions = {}): BrowserWindow {
 }
 
 export function showWindow(): void {
+	// A reveal is already pending and will show the window.
 	if (mainWindow && pendingMainWindowReveal?.window === mainWindow && !mainWindow.isVisible()) {
-		pendingMainWindowReveal.requestShow();
 		return;
 	}
 	if (mainWindow) {
-		cancelPendingFullScreenHide(mainWindow);
 		if (mainWindow.isMinimized()) {
 			mainWindow.restore();
 		}
@@ -1324,95 +1248,7 @@ export function showWindow(): void {
 	}
 }
 
-export function hideWindow(): void {
-	if (mainWindow) {
-		hideWindowLeavingFullScreen(mainWindow);
-	}
-}
-
 export function setQuitting(quitting: boolean): void {
 	isQuitting = quitting;
 	if (quitting) mainWindowBootFrame?.dispose();
-}
-
-export async function reloadMainWindowForUpdate(): Promise<boolean> {
-	mainWindowBootFrame?.dispose();
-	const window = mainWindow;
-	if (!isAliveWindow(window) || window.webContents.isDestroyed()) {
-		return false;
-	}
-	await closeAppWindowsForUpdate(window, {keepShellPages: true});
-	if (window.isDestroyed() || window.webContents.isDestroyed()) {
-		return false;
-	}
-	const committed = waitForReloadCommit(window.webContents);
-	window.webContents.reload();
-	if (await committed) {
-		return true;
-	}
-	logger.warn('The main window did not start reloading for the update, replacing it', {
-		timeoutMs: UPDATE_RELOAD_COMMIT_TIMEOUT_MS,
-	});
-	if (!window.isDestroyed()) {
-		window.destroy();
-	}
-	return false;
-}
-
-function waitForReloadCommit(contents: Electron.WebContents): Promise<boolean> {
-	return new Promise<boolean>((resolve) => {
-		const finish = (committed: boolean): void => {
-			clearTimeout(timer);
-			contents.removeListener('did-navigate', onCommit);
-			contents.removeListener('destroyed', onDestroyed);
-			resolve(committed);
-		};
-		const onCommit = (): void => finish(true);
-		const onDestroyed = (): void => finish(false);
-		const timer = setTimeout(() => finish(false), UPDATE_RELOAD_COMMIT_TIMEOUT_MS);
-		contents.once('did-navigate', onCommit);
-		contents.once('destroyed', onDestroyed);
-	});
-}
-
-function showsShellPage(window: BrowserWindow): boolean {
-	return !window.webContents.isDestroyed() && window.webContents.getURL().startsWith(SHELL_PAGE_URL_PREFIX);
-}
-
-async function closeAppWindowsForUpdate(
-	keep: BrowserWindow,
-	{keepShellPages = false}: {readonly keepShellPages?: boolean} = {},
-): Promise<void> {
-	const closing = BrowserWindow.getAllWindows().filter(
-		(window) => window !== keep && !window.isDestroyed() && !(keepShellPages && showsShellPage(window)),
-	);
-	closingMainWindowForUpdate = true;
-	try {
-		await Promise.all(
-			closing.map(
-				(window) =>
-					new Promise<void>((resolve) => {
-						let deadline: NodeJS.Timeout | null = null;
-						window.once('closed', () => {
-							if (deadline != null) clearTimeout(deadline);
-							resolve();
-						});
-						if (!window.isClosable()) {
-							window.destroy();
-							return;
-						}
-						deadline = setTimeout(() => {
-							logger.warn('A window did not close for the update in time, destroying it');
-							if (!window.isDestroyed()) window.destroy();
-						}, CLOSE_FOR_UPDATE_TIMEOUT_MS);
-						window.webContents.once('will-prevent-unload', (event) => {
-							event.preventDefault();
-						});
-						window.close();
-					}),
-			),
-		);
-	} finally {
-		closingMainWindowForUpdate = false;
-	}
 }
