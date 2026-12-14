@@ -134,7 +134,7 @@ export function expandScannedPluginClasses(
 	classes: ReadonlyArray<ScannedPluginClass> | null | undefined,
 ): Array<DiscoveredPlugin> {
 	let audio = (classes ?? []).filter(
-		(entry) => entry.category == null || entry.category.includes('Audio Module Class'),
+		(entry) => entry.category == null || /audio module class/iu.test(entry.category),
 	);
 	if (audio.length === 0 && (classes?.length ?? 0) > 0) {
 		audio = (classes ?? []).filter((entry) => !/controller|view/iu.test(entry.category ?? '') && (entry.name?.trim() ?? '') !== '');
@@ -645,7 +645,7 @@ export interface Vst3ScanCacheEntry {
 }
 
 export interface Vst3ScanCache {
-	readonly version: 2;
+	readonly version: 3;
 	readonly entries: Readonly<Record<string, Vst3ScanCacheEntry>>;
 }
 
@@ -693,14 +693,14 @@ export function vst3ModuleFingerprint(modulePath: string): Vst3ModuleFingerprint
 }
 
 export function emptyVst3ScanCache(): Vst3ScanCache {
-	return {version: 2, entries: {}};
+	return {version: 3, entries: {}};
 }
 
 /** Tolerant parse: anything unexpected yields an empty cache. */
 export function parseVst3ScanCache(raw: unknown): Vst3ScanCache {
 	if (raw == null || typeof raw !== 'object') return emptyVst3ScanCache();
 	const record = raw as {version?: unknown; entries?: unknown};
-	if (record.version !== 2 || record.entries == null || typeof record.entries !== 'object') {
+	if (record.version !== 3 || record.entries == null || typeof record.entries !== 'object') {
 		return emptyVst3ScanCache();
 	}
 	const entries: Record<string, Vst3ScanCacheEntry> = {};
@@ -726,7 +726,7 @@ export function parseVst3ScanCache(raw: unknown): Vst3ScanCache {
 			),
 		};
 	}
-	return {version: 2, entries};
+	return {version: 3, entries};
 }
 
 export function lookupVst3ScanCache(
@@ -760,7 +760,7 @@ export function storeVst3ScanCache(
 	for (const key of keys.slice(0, Math.max(0, keys.length - MAX_SCAN_CACHE_ENTRIES))) {
 		delete entries[key];
 	}
-	return {version: 2, entries};
+	return {version: 3, entries};
 }
 
 /** Load the scan cache from the portable data folder; never throws. */
