@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import {describe, expect, it} from 'vitest';
 import {
+	audioShareCandidateLabel,
 	audioShareIsActive,
 	audioShareOutputCandidates,
 	audioShareOutputValue,
@@ -64,6 +65,26 @@ describe('audio share designated output', () => {
 		expect(audioShareOutputValue(selection)).toBe('render-loopback:{spk}');
 		expect(parseAudioShareOutput(null)).toBeNull();
 		expect(audioShareOutputValue(null)).toBe('');
+	});
+
+	it('expands IF capture endpoints into selectable channel pairs persisted in the value', () => {
+		const candidates = audioShareOutputCandidates({
+			capture: [{id: '{if-8ch}', name: 'IF Loopback', inputKind: 'asio-loopback', channels: 8}],
+			render: [],
+			processes: [],
+		});
+		expect(candidates.map((c) => c.channelPairStart)).toEqual([0, 2, 4, 6]);
+		expect(candidates.map((c) => audioShareOutputValue(c))).toEqual([
+			'capture:{if-8ch}@0', 'capture:{if-8ch}@2', 'capture:{if-8ch}@4', 'capture:{if-8ch}@6',
+		]);
+		expect(audioShareCandidateLabel(candidates[1]!)).toContain('Ch 3-4');
+		const selection = toAudioShareOutputSelection(candidates[2]!);
+		expect(selection.channelPairStart).toBe(4);
+		expect('channelCount' in selection).toBe(false);
+		// Saved pair round-trips to the same select value.
+		expect(audioShareOutputValue(parseAudioShareOutput(selection))).toBe('capture:{if-8ch}@4');
+		// Odd pair starts normalize to the pair below.
+		expect(parseAudioShareOutput({id: '{if-8ch}', group: 'capture', name: 'IF', channelPairStart: 3})?.channelPairStart).toBe(2);
 	});
 
 	it('is active only when enabled with a designated output (picker and mixer share this state)', () => {
