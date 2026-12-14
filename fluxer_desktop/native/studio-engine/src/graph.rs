@@ -17,7 +17,7 @@
 //! delay instead of an algebraic same-block feedback equation.
 
 use crate::config::{EngineConfig, RouteConfig};
-use crate::dsp::{apply_preamp, db_to_gain, mix_strip, pan_gains, sanitize, Strip, BLOCK_FRAMES};
+use crate::dsp::{apply_preamp, db_to_gain, mix_strip, pan_gains_depth, sanitize, Strip, BLOCK_FRAMES};
 use std::collections::HashMap;
 
 pub const DESTINATIONS: [&str; 4] =
@@ -27,8 +27,8 @@ fn blank() -> Vec<f32> {
     vec![0.0; BLOCK_FRAMES * 2]
 }
 
-fn add_scaled(dst: &mut [f32], src: &[f32], gain: f32, pan: f32) {
-    let (pl, pr) = pan_gains(pan);
+fn add_scaled(dst: &mut [f32], src: &[f32], gain: f32, pan: f32, pan_depth_db: f32) {
+    let (pl, pr) = pan_gains_depth(pan, pan_depth_db);
     for (index, frame) in src.chunks_exact(2).enumerate() {
         if index * 2 + 1 >= dst.len() {
             break;
@@ -153,12 +153,15 @@ impl MixerGraph {
         };
 
         let strip_of = |id: &str| -> Strip {
-            if let Some(strip) = config.node_strip(id) {
+            if let Some(mut strip) = config.node_strip(id) {
+                strip.pan_depth_db = config.settings.pan_depth_db;
                 return strip;
             }
             // Extra DAW inputs share the daw-share strip settings.
             if id.starts_with("daw-share") {
-                return config.live_strip;
+                let mut strip = config.live_strip;
+                strip.pan_depth_db = config.settings.pan_depth_db;
+                return strip;
             }
             Strip::default()
         };
@@ -294,7 +297,7 @@ impl MixerGraph {
                 if let Some((signal, gain, pan)) =
                     route_signal(index, &pre_taps, &post_taps, &self.prev_pre, &self.prev_post)
                 {
-                    add_scaled(&mut input, &signal, gain, pan);
+                    add_scaled(&mut input, &signal, gain, pan, config.settings.pan_depth_db);
                 }
             }
             if strip.inactive {
@@ -328,7 +331,7 @@ impl MixerGraph {
                 route_signal(index, &pre_taps, &post_taps, &self.prev_pre, &self.prev_post)
             {
                 if let Some(dst) = destinations.get_mut(&route.to_id) {
-                    add_scaled(dst, &signal, gain, pan);
+                    add_scaled(dst, &signal, gain, pan, config.settings.pan_depth_db);
                 }
             }
         }
@@ -342,7 +345,7 @@ impl MixerGraph {
                 continue;
             }
             let gain = db_to_gain(config.master_gain_db);
-            let (pl, pr) = pan_gains(config.master_pan);
+            let (pl, pr) = pan_gains_depth(config.master_pan, config.settings.pan_depth_db);
             for frame in buffer.chunks_exact_mut(2) {
                 frame[0] = sanitize(frame[0] * gain * pl);
                 frame[1] = sanitize(frame[1] * gain * pr);
