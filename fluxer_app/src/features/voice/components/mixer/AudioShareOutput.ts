@@ -21,6 +21,8 @@ export interface AudioShareOutputSelection {
 	deviceId: string | null;
 	targetProcessId: number | null;
 	targetProcessName: string | null;
+	/** IF loopback pair start; absent = pair 1-2. */
+	channelPairStart?: number;
 }
 
 export interface AudioShareOutputCandidate extends AudioShareOutputSelection {
@@ -90,6 +92,9 @@ export function parseAudioShareOutput(raw: unknown): AudioShareOutputSelection |
 		deviceId: typeof record.deviceId === 'string' ? record.deviceId : null,
 		targetProcessId: typeof record.targetProcessId === 'number' ? record.targetProcessId : null,
 		targetProcessName: typeof record.targetProcessName === 'string' ? record.targetProcessName : null,
+		...(typeof record.channelPairStart === 'number' && Number.isFinite(record.channelPairStart)
+			? {channelPairStart: Math.min(62, Math.max(0, Math.floor(record.channelPairStart)))}
+			: {}),
 	};
 }
 
