@@ -181,6 +181,7 @@ export const useMicTest = (settings: MicTestSettings) => {
 			const finalMonitor = await startFinalOutputMonitor({
 				outputGain: boostedVoiceVolumePercentToTrackVolume(settings.outputVolume),
 				delaySeconds: MIC_TEST_MONITOR_DELAY_SECONDS,
+				outputDeviceId: settings.outputDeviceId,
 			});
 			if (finalMonitor != null && (await finalMonitor.ready) && isCurrent()) {
 				finalMonitorRef.current = finalMonitor;
