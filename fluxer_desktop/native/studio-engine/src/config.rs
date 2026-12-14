@@ -36,7 +36,6 @@ pub struct Settings {
     pub silence_warn_after_ms: u64,
     pub power_grace_ms: u64,
     pub meter_fps: u32,
-    pub daw_channel_pair_start: usize,
     pub discord_gain_db: f32,
     pub music_preset: bool,
     /// Low-spec quality tier ('auto'|'high'|'balanced'|'low'|'minimum').
@@ -54,9 +53,9 @@ pub struct Settings {
     /// strip controls, the master and PTT.
     pub audio_share_enabled: bool,
     /// Designated output for audio share (output-device
-    /// loopback / app output / IF loopback pair carrying a DAW
-    /// output). None = not designated; nothing is published.
-    pub audio_share_output: Option<DawInputConfig>,
+    /// loopback / app output / IF loopback pair). None = not
+    /// designated; nothing is published.
+    pub audio_share_output: Option<CaptureInputConfig>,
 }
 
 impl Default for Settings {
@@ -68,7 +67,6 @@ impl Default for Settings {
             silence_warn_after_ms: 3000,
             power_grace_ms: 10000,
             meter_fps: 60,
-            daw_channel_pair_start: 0,
             discord_gain_db: 0.0,
             music_preset: true,
             quality_tier: "auto".into(),
@@ -100,9 +98,20 @@ impl Settings {
     }
 }
 
+/// One capture selection: a mixer input source
+/// (`sources[]` kind 'mixer-input', id input-1/input-N) or the
+/// designated audio-share output (`settings.audioShareOutput`,
+/// source_id empty). Each mixer input owns its strip and routes;
+/// there is no shared/mirrored input strip.
 #[derive(Clone, Debug, Default)]
-pub struct DawInputConfig {
+pub struct CaptureInputConfig {
+    /// Mixer source id (input-1, input-2, ...); empty for the
+    /// designated audio-share output, which has no strip.
+    pub source_id: String,
     pub input_kind: String,
+    /// Selection group ('capture' | 'render-loopback' |
+    /// 'process-loopback') when the profile carries it.
+    pub input_group: Option<String>,
     pub device_id: Option<String>,
     pub target_process_id: Option<u32>,
     /// Exe name captured when the user picked the app. A saved PID
@@ -110,19 +119,22 @@ pub struct DawInputConfig {
     /// whole PC session) restarts, so capture revalidates the name
     /// against the live process table before opening loopback.
     pub target_process_name: Option<String>,
+    /// IF/hardware loopback channel pair start for this source.
+    /// None = not carried by the selection (pair 0 at capture;
+    /// audio-share matching then ignores the pair, as before).
+    pub channel_pair_start: Option<usize>,
 }
 
-#[derive(Clone, Debug, Default)]
-pub struct DawConfig {
-    pub input_kind: String,
-    pub device_id: Option<String>,
-    pub channel_pair: [usize; 2],
-    /// Optional target process for WASAPI process loopback (app capture).
-    pub target_process_id: Option<u32>,
-    pub target_process_name: Option<String>,
-    /// All simultaneously selected inputs across capture / render
-    /// loopback / process loopback groups (empty = primary only).
-    pub inputs: Vec<DawInputConfig>,
+impl CaptureInputConfig {
+    pub fn channel_pair_start(&self) -> usize {
+        self.channel_pair_start.unwrap_or(0).min(62)
+    }
+    /// Render-endpoint loopback recaptures Fluxer's own playback
+    /// (unlike process loopback, which excludes the own tree).
+    pub fn is_render_loopback(&self) -> bool {
+        self.input_kind == "wasapi-loopback"
+            || self.input_group.as_deref() == Some("render-loopback")
+    }
 }
 
 /// One send/route: source or bus -> bus or destination. Every
@@ -202,24 +214,23 @@ pub struct EngineConfig {
     /// straight to output (no output preamp).
     pub master_slots: Vec<SlotConfig>,
     pub blacklist: Vec<String>,
-    /// Every channel strip by source id (voice-mic, daw-share, ...).
+    /// Every channel strip by source id (voice-mic, input-1, ...).
     pub strips: Vec<(String, Strip)>,
     /// Every bus by id (live-bus, mix-bus, ...), strip-shaped.
     pub buses: Vec<BusConfig>,
     pub master_gain_db: f32,
     pub master_muted: bool,
-    // No master pan: the function was removed entirely. A legacy
-    // settings.masterPan is preserved by profile migration as
-    // settings.legacyMasterPan (backup only) and never read here,
-    // so the master image is always neutral.
+    // No master pan: the function was removed entirely. Legacy
+    // masterPan/legacyMasterPan fields are deleted by profile
+    // migration and never read here; the image is always neutral.
     pub voice_strip: Strip,
-    pub live_strip: Strip,
     pub live_bus_gain_db: f32,
     pub live_bus_muted: bool,
     pub live_bus_preamp_percent: f32,
-    // No voice-chain Dry/Wet: removed 2026-12-15. A legacy
-    // voiceFx.legacyDryWet backup is never read here.
-    pub daw: DawConfig,
+    // No voice-chain Dry/Wet: removed 2026-12-15. Legacy dryWet
+    // fields are deleted by profile migration, never read here.
+    /// Mixer input sources in profile order (input-1 first).
+    pub mixer_inputs: Vec<CaptureInputConfig>,
     pub mic_device_id: Option<String>,
     pub settings: Settings,
     /// Electron main process id; its tree is always excluded from
@@ -240,18 +251,10 @@ impl Default for EngineConfig {
             master_gain_db: 0.0,
             master_muted: false,
             voice_strip: Strip::default(),
-            live_strip: Strip::default(),
             live_bus_gain_db: 0.0,
             live_bus_muted: false,
             live_bus_preamp_percent: 100.0,
-            daw: DawConfig {
-                input_kind: "asio-loopback".into(),
-                device_id: None,
-                channel_pair: [0, 1],
-                target_process_id: None,
-                target_process_name: None,
-                inputs: Vec::new(),
-            },
+            mixer_inputs: Vec::new(),
             mic_device_id: None,
             settings: Settings::default(),
             own_process_id: None,
@@ -393,7 +396,6 @@ fn strip_from_value(strip: &Value) -> Strip {
         // so an unmigrated profile sounds exactly as before.
         pan_left: strip.get("panLeft").and_then(Value::as_f64).filter(|v| v.is_finite()).map(|v| (v as f32).clamp(-1.0, 1.0)),
         pan_right: strip.get("panRight").and_then(Value::as_f64).filter(|v| v.is_finite()).map(|v| (v as f32).clamp(-1.0, 1.0)),
-        legacy_pan_depth_db: f32_of(strip.get("legacyPanDepthDb"), 0.0).clamp(-6.0, 0.0),
         pan_depth_db: 0.0, // injected from settings in graph strip_of
         muted: bool_of(strip.get("muted"), false),
         inactive: bool_of(strip.get("inactive"), false),
@@ -414,18 +416,150 @@ fn strip_for(profile: &Value, source_id: &str) -> Strip {
     Strip::default()
 }
 
-/// Parse one share-input selection (designated output / DAW input).
-fn parse_daw_input(input: &Value) -> Option<DawInputConfig> {
-    let input_kind = str_of(input.get("inputKind")).filter(|kind| !kind.is_empty())?;
-    Some(DawInputConfig {
+/// Legacy daw-share node id -> mixer input id (daw-share ->
+/// input-1, daw-share-N -> input-N); other ids pass through.
+/// Applied to strips/routes of an unmigrated profile so its
+/// capture keeps sounding on the synthesized input strips.
+fn remap_legacy_input_id(id: &str) -> String {
+    if id == "daw-share" {
+        return "input-1".to_string();
+    }
+    if let Some(number) = id
+        .strip_prefix("daw-share-")
+        .and_then(|suffix| suffix.parse::<usize>().ok())
+        .filter(|number| *number >= 2)
+    {
+        return format!("input-{number}");
+    }
+    id.to_string()
+}
+
+fn channel_pair_start_of(value: &Value) -> Option<usize> {
+    value
+        .get("channelPairStart")
+        .and_then(Value::as_u64)
+        .map(|start| start.min(62) as usize)
+}
+
+/// Parse one capture selection (designated audio-share output or
+/// a legacy dawShare input). Requires an inputKind.
+fn parse_capture_input(input: &Value) -> Option<CaptureInputConfig> {
+    let input_kind = str_of(input.get("inputKind"))?;
+    Some(CaptureInputConfig {
+        source_id: String::new(),
         input_kind,
+        input_group: str_of(input.get("inputGroup")).or_else(|| str_of(input.get("group"))),
         device_id: str_of(input.get("deviceId")),
         target_process_id: input
             .get("targetProcessId")
             .and_then(Value::as_u64)
             .and_then(|v| u32::try_from(v).ok()),
         target_process_name: str_of(input.get("targetProcessName")),
+        channel_pair_start: channel_pair_start_of(input),
     })
+}
+
+/// Mixer inputs from `sources[]` kind 'mixer-input' (profile
+/// order, cap 8, duplicate ids keep the first). Each source
+/// carries its own deviceId / inputKind / inputGroup /
+/// targetProcessId / targetProcessName / channelPairStart; a
+/// missing inputKind defaults to the IF loopback pair capture,
+/// as the old primary input did.
+fn parse_mixer_input_sources(profile: &Value) -> Vec<CaptureInputConfig> {
+    let Some(sources) = profile.get("sources").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut inputs: Vec<CaptureInputConfig> = Vec::new();
+    for source in sources {
+        if source.get("kind").and_then(Value::as_str) != Some("mixer-input") {
+            continue;
+        }
+        let source_id = remap_legacy_input_id(
+            &str_of(source.get("id"))
+                .unwrap_or_else(|| format!("input-{}", inputs.len() + 1)),
+        );
+        if inputs.iter().any(|input| input.source_id == source_id) {
+            continue;
+        }
+        inputs.push(CaptureInputConfig {
+            source_id,
+            input_kind: str_of(source.get("inputKind"))
+                .unwrap_or_else(|| "asio-loopback".into()),
+            input_group: str_of(source.get("inputGroup"))
+                .or_else(|| str_of(source.get("group"))),
+            device_id: str_of(source.get("deviceId")),
+            target_process_id: source
+                .get("targetProcessId")
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok()),
+            target_process_name: str_of(source.get("targetProcessName")),
+            channel_pair_start: channel_pair_start_of(source),
+        });
+        if inputs.len() >= 8 {
+            break;
+        }
+    }
+    inputs
+}
+
+/// Legacy fallback for an unmigrated profile sent straight to the
+/// engine: synthesize input-1/input-N from dawShare.inputs, or
+/// one input-1 from the dawShare scalars. The IF loopback pair
+/// comes from each input's channelPairStart, else the legacy
+/// channelPair / settings.dawChannelPairStart scalars. Electron
+/// migration normally converts these to mixer-input sources
+/// first; this only preserves capture when it has not run.
+fn parse_legacy_mixer_inputs(profile: &Value) -> Vec<CaptureInputConfig> {
+    let Some(legacy) = profile.get("dawShare") else {
+        return Vec::new();
+    };
+    let legacy_pair_start = legacy
+        .get("channelPair")
+        .and_then(Value::as_array)
+        .and_then(|pair| pair.first())
+        .and_then(Value::as_u64)
+        .or_else(|| {
+            profile
+                .get("settings")
+                .and_then(|settings| settings.get("dawChannelPairStart"))
+                .and_then(Value::as_u64)
+        })
+        .map(|start| start.min(62) as usize);
+    let mut inputs: Vec<CaptureInputConfig> = legacy
+        .get("inputs")
+        .and_then(Value::as_array)
+        .map(|entries| {
+            entries
+                .iter()
+                // Null placeholder slots keep UI positions; skip them.
+                .filter_map(parse_capture_input)
+                .take(8)
+                .collect()
+        })
+        .unwrap_or_default();
+    if inputs.is_empty() {
+        inputs.push(CaptureInputConfig {
+            source_id: String::new(),
+            input_kind: str_of(legacy.get("inputKind"))
+                .unwrap_or_else(|| "asio-loopback".into()),
+            input_group: str_of(legacy.get("inputGroup"))
+                .or_else(|| str_of(legacy.get("group"))),
+            device_id: str_of(legacy.get("deviceId")),
+            target_process_id: legacy
+                .get("targetProcessId")
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok()),
+            target_process_name: str_of(legacy.get("targetProcessName")),
+            channel_pair_start: None,
+        });
+    }
+    for (index, input) in inputs.iter_mut().enumerate() {
+        input.source_id = format!("input-{}", index + 1);
+        if input.channel_pair_start.is_none() {
+            input.channel_pair_start = legacy_pair_start;
+        }
+    }
+    inputs
 }
 
 /// Master insert capacity: exactly 5 slots (display and engine).
@@ -467,7 +601,6 @@ impl EngineConfig {
             silence_warn_after_ms: 3000,
             power_grace_ms: 10000,
             meter_fps: get("meterFps").and_then(Value::as_u64).unwrap_or(60).min(60) as u32,
-            daw_channel_pair_start: (get("dawChannelPairStart").and_then(Value::as_u64).unwrap_or(0).min(62)) as usize,
             // Single field: discord.gainDb (legacy settings copy is
             // migrated/dropped by Electron; read it only as a
             // fallback for an unmigrated profile file).
@@ -491,7 +624,7 @@ impl EngineConfig {
                 _ => 0,
             },
             audio_share_enabled: bool_of(get("audioShareEnabled"), false),
-            audio_share_output: get("audioShareOutput").and_then(parse_daw_input),
+            audio_share_output: get("audioShareOutput").and_then(parse_capture_input),
         };
         config.master_gain_db = f32_of(get("masterGainDb"), 0.0).clamp(-60.0, 12.0);
         config.master_muted = bool_of(get("masterMuted"), false);
@@ -502,7 +635,7 @@ impl EngineConfig {
         // 'gate' insert in the chain. Legacy gate* settings in
         // older profiles are ignored here (profile migration to
         // a chain gate slot happens on the Electron side).
-        // settings.masterOutputPreampPercent / legacy backup and
+        // settings.masterOutputPreampPercent (deleted by migration) and
         // strip/bus outputPreampPercent deliberately unread: the
         // output preamp was removed entirely.
 
@@ -529,13 +662,13 @@ impl EngineConfig {
         }
 
         config.voice_strip = strip_for(profile, "voice-mic");
-        config.live_strip = strip_for(profile, "daw-share");
         if let Some(strips) = profile.get("strips").and_then(Value::as_array) {
             config.strips = strips
                 .iter()
                 .take(64)
                 .filter_map(|strip| {
-                    str_of(strip.get("sourceId")).map(|id| (id, strip_from_value(strip)))
+                    str_of(strip.get("sourceId"))
+                        .map(|id| (remap_legacy_input_id(&id), strip_from_value(strip)))
                 })
                 .collect();
         }
@@ -557,55 +690,37 @@ impl EngineConfig {
             }
         }
 
-        if let Some(daw) = profile.get("dawShare") {
-            config.daw.input_kind = str_of(daw.get("inputKind")).unwrap_or_else(|| "asio-loopback".into());
-            config.daw.device_id = str_of(daw.get("deviceId"));
-            if let Some(pair) = daw.get("channelPair").and_then(Value::as_array) {
-                let start = pair.first().and_then(Value::as_u64).unwrap_or(0).min(62) as usize;
-                config.daw.channel_pair = [start, start + 1];
-            } else {
-                let start = config.settings.daw_channel_pair_start;
-                config.daw.channel_pair = [start, start + 1];
-            }
-            config.daw.target_process_id =
-                daw.get("targetProcessId").and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok());
-            config.daw.target_process_name = str_of(daw.get("targetProcessName"));
-            if let Some(inputs) = daw.get("inputs").and_then(Value::as_array) {
-                config.daw.inputs = inputs
-                    .iter()
-                    // Null placeholder slots keep UI positions; skip them.
-                    .filter_map(parse_daw_input)
-                    .collect();
-                config.daw.inputs.truncate(8);
-                let mut seen = std::collections::HashSet::new();
-                config.daw.inputs.retain(|input| {
-                    seen.insert((input.input_kind.clone(), input.device_id.clone(), input.target_process_id))
-                });
-            }
+        // Mixer inputs are sources[] kind 'mixer-input'; only an
+        // unmigrated profile (no such source) falls back to the
+        // legacy dawShare selection, synthesized as input-1...
+        config.mixer_inputs = parse_mixer_input_sources(profile);
+        if config.mixer_inputs.is_empty() {
+            config.mixer_inputs = parse_legacy_mixer_inputs(profile);
         }
         // Profiles from before the designated output existed:
-        // inherit the first selected DAW/app output so an enabled
-        // audio share keeps sounding the same output. An explicit
-        // null designation (field present) stays undesignated.
-        if config.settings.audio_share_output.is_none()
-            && get("audioShareOutput").is_none()
-        {
-            config.settings.audio_share_output = config.daw.inputs.first().cloned().or_else(|| {
-                (config.daw.device_id.is_some() || config.daw.target_process_id.is_some()).then(|| {
-                    DawInputConfig {
-                        input_kind: config.daw.input_kind.clone(),
-                        device_id: config.daw.device_id.clone(),
-                        target_process_id: config.daw.target_process_id,
-                        target_process_name: config.daw.target_process_name.clone(),
-                    }
+        // inherit the first mixer input so an enabled audio share
+        // keeps sounding the same output. An explicit null
+        // designation (field present) stays undesignated.
+        if config.settings.audio_share_output.is_none() && get("audioShareOutput").is_none() {
+            config.settings.audio_share_output = config
+                .mixer_inputs
+                .first()
+                .filter(|input| {
+                    input.device_id.is_some()
+                        || input.target_process_id.is_some()
+                        || input.input_kind == "wasapi-loopback"
                 })
-            });
+                .cloned()
+                .map(|mut input| {
+                    input.source_id.clear();
+                    input
+                });
         }
         if let Some(routes) = profile.get("routes").and_then(Value::as_array) {
             config.routes = routes.iter().take(256).map(|r| RouteConfig {
                 id: str_of(r.get("id")).unwrap_or_default(),
-                from_id: str_of(r.get("fromId")).unwrap_or_default(),
-                to_id: str_of(r.get("toId")).unwrap_or_default(),
+                from_id: remap_legacy_input_id(&str_of(r.get("fromId")).unwrap_or_default()),
+                to_id: remap_legacy_input_id(&str_of(r.get("toId")).unwrap_or_default()),
                 enabled: bool_of(r.get("enabled"), true),
                 gain_db: f32_of(r.get("gainDb"), 0.0).clamp(-60.0, 12.0),
                 muted: bool_of(r.get("muted"), false),
@@ -630,11 +745,10 @@ impl EngineConfig {
         }
         match id {
             "voice-mic" => Some(self.voice_strip),
-            // Extra simultaneously-selected DAW inputs (daw-share-2...)
-            // share the daw-share strip, including for gain staging:
-            // returning None here would let their preamp/fader defeat
-            // the feedback cap while the graph applies those gains.
-            _ if id == "daw-share" || id.starts_with("daw-share-") => Some(self.live_strip),
+            // Mixer inputs carry their own strip in `strips`
+            // (found above); no strip entry means the default
+            // strip, whose tap gain is 0 dB. No input ever
+            // shares another input's strip.
             "live-bus" => Some(Strip {
                 gain_db: self.live_bus_gain_db,
                 muted: self.live_bus_muted,
@@ -708,31 +822,40 @@ impl EngineConfig {
         route.from_id == route.to_id || self.route_path(&route.to_id, &route.from_id).is_some()
     }
 
+    /// First mixer input id (input-1 in a migrated profile), if any.
+    pub fn first_mixer_input_id(&self) -> Option<&str> {
+        self.mixer_inputs.first().map(|input| input.source_id.as_str())
+    }
+
+    /// True when this mixer input captures a render endpoint and
+    /// reaches a send destination or the local monitor, closing
+    /// the self-capture cycle (see render_loopback_self_capture).
+    /// Per source: a render-loopback input routed nowhere near a
+    /// destination does not cap the other inputs.
+    fn render_loopback_source_self_captures(&self, source_id: &str) -> bool {
+        // reaches_destination follows bus hops and MasterIN
+        // subsets, and keeps the legacy empty-route canonical
+        // path (first mixer input -> Live) capped too.
+        self.reaches_destination(
+            source_id,
+            &["fluxer-live", "fluxer-voice", "local-monitor"],
+        )
+    }
+
     /// Render-loopback self-capture cycle: an output device taken
-    /// as input via WASAPI render loopback also captures Fluxer's
-    /// own playback (the other party's voice, monitor), unlike
-    /// process loopback which excludes the own tree. If that input
-    /// reaches a send destination or the local monitor, the remote
-    /// voice is sent back / monitored into itself. The assignment
-    /// is kept (output-as-input exception); outgoing gains are
-    /// capped by effective_route_gains and the UI/engine warn.
+    /// as a mixer input via WASAPI render loopback also captures
+    /// Fluxer's own playback (the other party's voice, monitor),
+    /// unlike process loopback which excludes the own tree. If
+    /// that input reaches a send destination or the local
+    /// monitor, the remote voice is sent back / monitored into
+    /// itself. The assignment is kept (output-as-input
+    /// exception); that source's outgoing gains are capped by
+    /// effective_route_gains and the UI/engine warn.
     pub fn render_loopback_self_capture(&self) -> bool {
-        let render_loopback = self.daw.input_kind == "wasapi-loopback"
-            || self.daw.inputs.iter().any(|input| input.input_kind == "wasapi-loopback");
-        if !render_loopback {
-            return false;
-        }
-        ["fluxer-live", "fluxer-voice", "local-monitor"]
-            .iter()
-            .any(|dest| {
-                self.routes.iter().any(|route| {
-                    route.enabled
-                        && !route.muted
-                        && route.from_id == "daw-share"
-                        && (route.destination() == *dest
-                            || self.route_path(&route.to_id, dest).is_some())
-                }) || self.routes.is_empty()
-            })
+        self.mixer_inputs.iter().any(|input| {
+            input.is_render_loopback()
+                && self.render_loopback_source_self_captures(&input.source_id)
+        })
     }
 
     /// Every simple directed cycle over enabled, unmuted routes, as
@@ -847,25 +970,20 @@ impl EngineConfig {
         best
     }
 
-    /// How many selected DAW inputs capture a render endpoint
+    /// How many mixer inputs capture a render endpoint
     /// (coherent copies of the same playback sum in the graph).
     fn render_loopback_input_count(&self) -> usize {
-        if self.daw.inputs.is_empty() {
-            usize::from(self.daw.input_kind == "wasapi-loopback")
-        } else {
-            self.daw
-                .inputs
-                .iter()
-                .filter(|input| input.input_kind == "wasapi-loopback")
-                .count()
-        }
+        self.mixer_inputs
+            .iter()
+            .filter(|input| input.is_render_loopback())
+            .count()
     }
 
     /// True when `from` reaches any canonical master subset in
     /// `destinations` through enabled, unmuted routes (bus hops
     /// included). "discord-bot" is reached by Voice/Live subsets
     /// because Master OUT feeds Discord as a whole. Legacy empty
-    /// route table keeps voice->Voice / daw->Live canonical.
+    /// route table keeps voice->Voice / first mixer input->Live.
     pub fn reaches_destination(&self, from: &str, destinations: &[&str]) -> bool {
         let wanted = |subset: &str| {
             destinations.contains(&subset)
@@ -873,11 +991,12 @@ impl EngineConfig {
                     && matches!(subset, "fluxer-voice" | "fluxer-live"))
         };
         if self.routes.is_empty() {
-            return match from {
-                "voice-mic" => wanted("fluxer-voice"),
-                "daw-share" => wanted("fluxer-live"),
-                _ => false,
-            };
+            if from == "voice-mic" {
+                return wanted("fluxer-voice");
+            }
+            let first_input = self.first_mixer_input_id() == Some(from)
+                || (self.mixer_inputs.is_empty() && from == "input-1");
+            return first_input && wanted("fluxer-live");
         }
         let mut visited: Vec<&str> = vec![from];
         let mut stack: Vec<&str> = vec![from];
@@ -927,24 +1046,41 @@ impl EngineConfig {
                     )))
     }
 
-    pub fn daw_capture_needed(&self, activity: &Activity) -> bool {
-        if self.live_strip.inactive {
+    /// Capture need for one mixer input: its own strip
+    /// inactive (track-off) always releases it, the monitor UI /
+    /// mic test wakes every input, otherwise it captures only
+    /// while a send it reaches is live. Screen-share audio
+    /// direct keeps every mixer input out of the master (double
+    /// prevention), so routing alone does not wake capture then.
+    pub fn mixer_input_capture_needed(&self, activity: &Activity, source_id: &str) -> bool {
+        if self.node_strip(source_id).is_some_and(|strip| strip.inactive) {
             return false;
         }
         if activity.studio_ui_visible || activity.mic_test_monitor {
             return true;
         }
-        // Screen-share audio direct: the share-origin input is
-        // kept out of the master (double prevention), so routing
-        // alone does not wake its capture.
         if activity.screen_share_audio_direct {
             return false;
         }
         (activity.in_call || activity.live_sharing || activity.discord_sending)
             && self.reaches_destination(
-                "daw-share",
+                source_id,
                 &["fluxer-voice", "fluxer-live", "local-monitor"],
             )
+    }
+
+    /// Mixer inputs to capture for this activity, profile order.
+    pub fn needed_mixer_inputs(&self, activity: &Activity) -> Vec<&CaptureInputConfig> {
+        self.mixer_inputs
+            .iter()
+            .filter(|input| self.mixer_input_capture_needed(activity, &input.source_id))
+            .collect()
+    }
+
+    pub fn any_mixer_input_capture_needed(&self, activity: &Activity) -> bool {
+        self.mixer_inputs
+            .iter()
+            .any(|input| self.mixer_input_capture_needed(activity, &input.source_id))
     }
 
     /// Audio-share capture need: the designated output is
@@ -961,7 +1097,7 @@ impl EngineConfig {
 
     /// True when two selections capture the same output: same
     /// endpoint, or same app (pid, or exe name across restarts).
-    fn same_output(a: &DawInputConfig, b: &DawInputConfig) -> bool {
+    fn same_output(a: &CaptureInputConfig, b: &CaptureInputConfig) -> bool {
         if a.input_kind != b.input_kind {
             return false;
         }
@@ -976,43 +1112,31 @@ impl EngineConfig {
                             .as_deref()
                             .map(str::to_lowercase));
         }
-        a.device_id.is_some() && a.device_id == b.device_id
+        if a.device_id.is_none() || a.device_id != b.device_id {
+            return false;
+        }
+        // Same endpoint, different IF loopback pair = different
+        // output. A selection without a pair (older designated
+        // output) matches on the endpoint alone, as before.
+        match (a.channel_pair_start, b.channel_pair_start) {
+            (Some(left), Some(right)) => left == right,
+            _ => true,
+        }
     }
 
     /// Mixer source ids capturing the designated audio-share
     /// output. While audio share sounds direct, exactly these
     /// sends stay out of buses/master so the same output is
-    /// never heard twice; other DAW/app inputs keep sounding
+    /// never heard twice; other mixer inputs keep sounding
     /// through the master. Assignments are preserved.
     pub fn audio_share_suppressed_source_ids(&self) -> Vec<String> {
         let Some(designated) = &self.settings.audio_share_output else {
             return Vec::new();
         };
-        if self.daw.inputs.is_empty() {
-            let primary = DawInputConfig {
-                input_kind: self.daw.input_kind.clone(),
-                device_id: self.daw.device_id.clone(),
-                target_process_id: self.daw.target_process_id,
-                target_process_name: self.daw.target_process_name.clone(),
-            };
-            return if Self::same_output(designated, &primary) {
-                vec!["daw-share".to_string()]
-            } else {
-                Vec::new()
-            };
-        }
-        self.daw
-            .inputs
+        self.mixer_inputs
             .iter()
-            .enumerate()
-            .filter(|(_, input)| Self::same_output(designated, input))
-            .map(|(index, _)| {
-                if index == 0 {
-                    "daw-share".to_string()
-                } else {
-                    format!("daw-share-{}", index + 1)
-                }
-            })
+            .filter(|input| Self::same_output(designated, input))
+            .map(|input| input.source_id.clone())
             .collect()
     }
 
@@ -1118,29 +1242,30 @@ impl EngineConfig {
                 }
             }
         }
-        if self.render_loopback_self_capture() {
-            // The loop runs destination playback -> render loopback
-            // -> daw strip -> ... -> destination, so downstream bus
-            // taps, route gains and master stages count too, as do
-            // coherent extra render-loopback inputs summing the
-            // same playback. Cap each outgoing leg accordingly.
-            let coherent_db = {
-                // Coherent copies: extra render-loopback inputs and
-                // parallel outgoing sends sum the same playback.
-                let inputs = self.render_loopback_input_count().max(1) as f32;
-                let outgoing = self
-                    .routes
-                    .iter()
-                    .filter(|route| {
-                        route.enabled && !route.muted && route.from_id == "daw-share"
-                    })
-                    .count()
-                    .max(1) as f32;
-                20.0 * (inputs * outgoing).log10()
-            };
+        // Render-loopback self-capture cap, per render-loopback
+        // source: the loop runs destination playback -> render
+        // loopback -> that input's strip -> ... -> destination,
+        // so downstream bus taps, route gains and master stages
+        // count too, as do coherent render-loopback inputs
+        // summing the same playback and parallel outgoing sends
+        // from the same source. Other inputs are not capped.
+        let render_inputs = self.render_loopback_input_count().max(1) as f32;
+        for input in self.mixer_inputs.iter().filter(|input| input.is_render_loopback()) {
+            if !self.render_loopback_source_self_captures(&input.source_id) {
+                continue;
+            }
+            let outgoing = self
+                .routes
+                .iter()
+                .filter(|route| {
+                    route.enabled && !route.muted && route.from_id == input.source_id
+                })
+                .count()
+                .max(1) as f32;
+            let coherent_db = 20.0 * (render_inputs * outgoing).log10();
             for index in 0..self.routes.len() {
                 let route = &self.routes[index];
-                if route.from_id != "daw-share" || gains[index].is_none() {
+                if route.from_id != input.source_id || gains[index].is_none() {
                     continue;
                 }
                 let downstream = self.worst_downstream_gain_db(&route.to_id, &gains);
@@ -1358,7 +1483,7 @@ impl Activity {
         self.in_call || self.live_sharing || self.discord_sending || self.studio_ui_visible || self.mic_test_monitor
     }
     pub fn voice_capture(&self) -> bool { self.in_call || self.studio_ui_visible || self.mic_test_monitor }
-    pub fn daw_capture(&self) -> bool {
+    pub fn mixer_input_capture(&self) -> bool {
         self.live_sharing || self.discord_sending || self.studio_ui_visible
     }
 }
@@ -1377,44 +1502,54 @@ mod tests {
                  "enabled": true, "bypassed": false, "stateBase64": null}
             ]},
             "vst3Blacklist": ["ABC"],
-            "strips": [{"sourceId": "daw-share", "gainDb": -6, "pan": 0.5, "muted": false, "solo": false, "preampPercent": 150, "outputPreampPercent": 25}],
-            "dawShare": {"inputKind": "wasapi-process-loopback", "deviceId": null, "channelPair": [2, 3]}
+            "sources": [{"id": "input-1", "kind": "mixer-input",
+                         "inputKind": "wasapi-process-loopback",
+                         "inputGroup": "process-loopback", "deviceId": null,
+                         "targetProcessId": 200, "targetProcessName": "DAW.exe",
+                         "channelPairStart": 2}],
+            "strips": [{"sourceId": "input-1", "gainDb": -6, "pan": 0.5, "muted": false, "solo": false, "preampPercent": 150, "outputPreampPercent": 25}]
         });
         let config = EngineConfig::from_profile(&profile);
         assert_eq!(config.settings.silence_warn_after_ms, 3000); // fixed, profile value ignored
         assert_eq!(config.slots.len(), 1);
         assert!(config.slot_blacklisted(&config.slots[0]));
-        assert_eq!(config.live_strip.gain_db, -6.0);
-        assert_eq!(config.live_strip.preamp_percent, 150.0);
+        // The mixer input owns its strip (no shared input strip).
+        let input_strip = config.node_strip("input-1").unwrap();
+        assert_eq!(input_strip.gain_db, -6.0);
+        assert_eq!(input_strip.preamp_percent, 150.0);
         // Missing preampPercent (older profiles) defaults to unity.
         assert_eq!(config.voice_strip.preamp_percent, 100.0);
         // Legacy outputPreampPercent/masterOutputPreampPercent in
         // the profile above are ignored (function removed).
         assert_eq!(config.live_bus_preamp_percent, 100.0);
-        assert_eq!(config.daw.channel_pair, [2, 3]);
+        assert_eq!(config.mixer_inputs.len(), 1);
+        assert_eq!(config.mixer_inputs[0].source_id, "input-1");
+        assert_eq!(config.mixer_inputs[0].input_group.as_deref(), Some("process-loopback"));
+        assert_eq!(config.mixer_inputs[0].target_process_id, Some(200));
+        assert_eq!(config.mixer_inputs[0].channel_pair_start, Some(2));
     }
 
     #[test]
     fn monitor_activity_and_route_gains() {
         let monitor = Activity { studio_ui_visible: true, ..Default::default() };
-        assert!(monitor.any_audio() && monitor.voice_capture() && monitor.daw_capture());
+        assert!(monitor.any_audio() && monitor.voice_capture() && monitor.mixer_input_capture());
         // metersVisible is display-only: hidden meters keep audio,
         // and older payloads without it fall back to studioUiVisible.
         let hidden = Activity::from_value(&json!({"inCall": true, "studioUiVisible": true, "metersVisible": false}));
-        assert!(!hidden.meters_visible && hidden.any_audio() && hidden.voice_capture() && hidden.daw_capture());
+        assert!(!hidden.meters_visible && hidden.any_audio() && hidden.voice_capture() && hidden.mixer_input_capture());
         let legacy = Activity::from_value(&json!({"studioUiVisible": true}));
         assert!(legacy.meters_visible);
         assert!(!Activity::default().any_audio());
         let profile = json!({"routes": [
-            {"fromId":"daw-share","toId":"live-bus","enabled":true,"gainDb":-6},
-            {"fromId":"daw-share-2","toId":"live-bus","enabled":false,"gainDb":0},
+            {"fromId":"input-1","toId":"live-bus","enabled":true,"gainDb":-6},
+            {"fromId":"input-2","toId":"live-bus","enabled":false,"gainDb":0},
             {"fromId":"voice-mic","toId":"fluxer-voice","enabled":true,"gainDb":3,"muted":true}
         ]});
         let config = EngineConfig::from_profile(&profile);
-        assert_eq!(config.route_gain("daw-share", "live-bus"), Some(-6.0));
-        assert_eq!(config.route_gain("daw-share-2", "live-bus"), None);
+        assert_eq!(config.route_gain("input-1", "live-bus"), Some(-6.0));
+        assert_eq!(config.route_gain("input-2", "live-bus"), None);
         assert_eq!(config.route_gain("voice-mic", "fluxer-voice"), None);
-        assert_eq!(EngineConfig::default().route_gain("daw-share", "live-bus"), Some(0.0));
+        assert_eq!(EngineConfig::default().route_gain("input-1", "live-bus"), Some(0.0));
     }
 
     #[test]
@@ -1425,12 +1560,12 @@ mod tests {
         let profile = json!({"routes": [
             {"fromId":"live-bus","toId":"mix-bus","enabled":true,"gainDb":6},
             {"fromId":"mix-bus","toId":"live-bus","enabled":true,"gainDb":0},
-            {"fromId":"daw-share","toId":"live-bus","enabled":true,"gainDb":3}
+            {"fromId":"input-1","toId":"live-bus","enabled":true,"gainDb":3}
         ]});
         let config = EngineConfig::from_profile(&profile);
         assert_eq!(config.route_gain("live-bus", "mix-bus"), Some(FEEDBACK_LOOP_GAIN_CAP_DB));
         assert_eq!(config.route_gain("mix-bus", "live-bus"), Some(FEEDBACK_LOOP_GAIN_CAP_DB));
-        assert_eq!(config.route_gain("daw-share", "live-bus"), Some(3.0));
+        assert_eq!(config.route_gain("input-1", "live-bus"), Some(3.0));
         // Muting one leg breaks the loop and restores stored gain.
         let muted = json!({"routes": [
             {"fromId":"live-bus","toId":"mix-bus","enabled":true,"gainDb":6},
@@ -1493,44 +1628,45 @@ mod tests {
     #[test]
     fn render_loopback_self_capture_detected_and_capped() {
         let profile = json!({
-            "dawShare": {"inputKind":"wasapi-loopback","inputs":[
-                {"inputKind":"wasapi-loopback","deviceId":null,"targetProcessId":null}
-            ]},
-            "strips": [{"sourceId":"daw-share","gainDb":12,"preampPercent":200}],
+            "sources": [
+                {"id":"input-1","kind":"mixer-input","inputKind":"wasapi-loopback","inputGroup":"render-loopback","deviceId":null,"targetProcessId":null,"channelPairStart":0},
+                {"id":"input-2","kind":"mixer-input","inputKind":"wasapi-loopback","inputGroup":"render-loopback","deviceId":"{render-2}","targetProcessId":null,"channelPairStart":0}
+            ],
+            "strips": [{"sourceId":"input-1","gainDb":12,"preampPercent":200}],
             "routes": [
-                {"id":"r1","fromId":"daw-share","toId":"live-bus","enabled":true,"gainDb":12},
-                {"id":"r2","fromId":"live-bus","toId":"fluxer-live","enabled":true,"gainDb":0}
+                {"id":"r1","fromId":"input-1","toId":"live-bus","enabled":true,"gainDb":12},
+                {"id":"r2","fromId":"live-bus","toId":"fluxer-live","enabled":true,"gainDb":0},
+                {"id":"r3","fromId":"input-2","toId":"record-bus","enabled":true,"gainDb":3}
             ]
         });
         let config = EngineConfig::from_profile(&profile);
         assert!(config.render_loopback_self_capture());
-        // Outgoing daw gain capped so node tap (+18) + route <= -12.
-        assert!(config.route_gain("daw-share", "live-bus").unwrap() <= -30.0 + 0.01);
+        // Outgoing input gain capped so node tap (+18) + route <= -12.
+        assert!(config.route_gain("input-1", "live-bus").unwrap() <= -30.0 + 0.01);
+        // Per-source cap: input-2 is render loopback too but
+        // routed nowhere near a destination, so it is not capped.
+        assert_eq!(config.route_gain("input-2", "record-bus"), Some(3.0));
         // Process loopback excludes the own tree: no self-capture.
         let process = json!({
-            "dawShare": {"inputKind":"wasapi-process-loopback","inputs":[
-                {"inputKind":"wasapi-process-loopback","deviceId":null,"targetProcessId":1234}
-            ]},
+            "sources": [{"id":"input-1","kind":"mixer-input","inputKind":"wasapi-process-loopback","inputGroup":"process-loopback","deviceId":null,"targetProcessId":1234,"targetProcessName":"DAW.exe","channelPairStart":0}],
             "routes": [
-                {"id":"r1","fromId":"daw-share","toId":"live-bus","enabled":true,"gainDb":3},
+                {"id":"r1","fromId":"input-1","toId":"live-bus","enabled":true,"gainDb":3},
                 {"id":"r2","fromId":"live-bus","toId":"fluxer-live","enabled":true,"gainDb":0}
             ]
         });
         let config = EngineConfig::from_profile(&process);
         assert!(!config.render_loopback_self_capture());
-        assert_eq!(config.route_gain("daw-share", "live-bus"), Some(3.0));
+        assert_eq!(config.route_gain("input-1", "live-bus"), Some(3.0));
         // Render loopback routed nowhere near a destination: kept, no cap.
         let monitor_only = json!({
-            "dawShare": {"inputKind":"wasapi-loopback","inputs":[
-                {"inputKind":"wasapi-loopback","deviceId":null,"targetProcessId":null}
-            ]},
+            "sources": [{"id":"input-1","kind":"mixer-input","inputKind":"wasapi-loopback","inputGroup":"render-loopback","deviceId":null,"targetProcessId":null,"channelPairStart":0}],
             "routes": [
-                {"id":"r1","fromId":"daw-share","toId":"record-bus","enabled":true,"gainDb":3}
+                {"id":"r1","fromId":"input-1","toId":"record-bus","enabled":true,"gainDb":3}
             ]
         });
         let config = EngineConfig::from_profile(&monitor_only);
         assert!(!config.render_loopback_self_capture());
-        assert_eq!(config.route_gain("daw-share", "record-bus"), Some(3.0));
+        assert_eq!(config.route_gain("input-1", "record-bus"), Some(3.0));
     }
 
     #[test]
@@ -1717,13 +1853,13 @@ mod tests {
     #[test]
     fn hostile_profile_values_are_clamped_and_capped() {
         let inputs: Vec<serde_json::Value> = (0..100)
-            .map(|i| serde_json::json!({"inputKind": "wasapi-loopback", "deviceId": format!("d{i}")}))
+            .map(|i| serde_json::json!({"id": format!("input-{}", i + 1), "kind": "mixer-input", "inputKind": "wasapi-loopback", "deviceId": format!("d{i}")}))
             .collect();
         let profile = serde_json::json!({
             "settings": {"latencyCompensationMs": 1e9, "silenceThresholdDb": -9999.0, "meterFps": 100000},
             "strips": [{"sourceId": "voice-mic", "gainDb": 10000.0, "pan": 99.0}],
             "buses": [{"id": "live-bus", "gainDb": -10000.0}],
-            "dawShare": {"inputs": inputs},
+            "sources": inputs,
             "ownProcessId": 9999999999u64,
         });
         let config = EngineConfig::from_profile(&profile);
@@ -1733,7 +1869,7 @@ mod tests {
         assert_eq!(config.settings.latency_compensation_ms, 1000.0);
         assert_eq!(config.settings.silence_threshold_db, -70.0); // fixed
         assert_eq!(config.settings.meter_fps, 60);
-        assert!(config.daw.inputs.len() <= 8);
+        assert!(config.mixer_inputs.len() <= 8);
         assert_eq!(config.own_process_id, None);
     }
 
@@ -1793,18 +1929,16 @@ mod tests {
         // (+12 gain; legacy output preamp ignored) are in the loop.
         let profile = json!({
             "settings": {"masterGainDb": 12, "masterOutputPreampPercent": 200},
-            "dawShare": {"inputKind":"wasapi-loopback","inputs":[
-                {"inputKind":"wasapi-loopback","deviceId":null,"targetProcessId":null}
-            ]},
-            "strips": [{"sourceId":"daw-share","gainDb":0,"preampPercent":100}],
+            "sources": [{"id":"input-1","kind":"mixer-input","inputKind":"wasapi-loopback","inputGroup":"render-loopback","deviceId":null,"targetProcessId":null,"channelPairStart":0}],
+            "strips": [{"sourceId":"input-1","gainDb":0,"preampPercent":100}],
             "buses": [{"id":"live-bus","gainDb":12,"preampPercent":200}],
             "routes": [
-                {"id":"r1","fromId":"daw-share","toId":"live-bus","enabled":true,"gainDb":12},
+                {"id":"r1","fromId":"input-1","toId":"live-bus","enabled":true,"gainDb":12},
                 {"id":"r2","fromId":"live-bus","toId":"fluxer-live","enabled":true,"gainDb":12}
             ]
         });
         let config = EngineConfig::from_profile(&profile);
-        let gain = config.route_gain("daw-share", "live-bus").unwrap();
+        let gain = config.route_gain("input-1", "live-bus").unwrap();
         let downstream = 18.0 + 12.0 + 12.0;
         assert!(
             gain + downstream <= FEEDBACK_LOOP_GAIN_CAP_DB + 0.01,
@@ -1815,20 +1949,21 @@ mod tests {
     #[test]
     fn capture_need_follows_routing_and_track_off() {
         let profile = json!({
+            "sources": [{"id":"input-1","kind":"mixer-input","inputKind":"asio-loopback","inputGroup":"capture","deviceId":"{if-1}","channelPairStart":0}],
             "routes": [
                 {"id":"v","fromId":"voice-mic","toId":"fluxer-voice","enabled":true,"gainDb":0},
-                {"id":"d","fromId":"daw-share","toId":"live-bus","enabled":true,"gainDb":0},
+                {"id":"d","fromId":"input-1","toId":"live-bus","enabled":true,"gainDb":0},
                 {"id":"l","fromId":"live-bus","toId":"fluxer-live","enabled":true,"gainDb":0}
             ]
         });
         let config = EngineConfig::from_profile(&profile);
         let call = Activity { in_call: true, ..Default::default() };
-        // In a call the Mix track is published, so DAW routed to
+        // In a call the Mix track is published, so input routed to
         // fluxer-live must capture even with the mixer closed.
         assert!(config.voice_capture_needed(&call));
-        assert!(config.daw_capture_needed(&call));
+        assert!(config.any_mixer_input_capture_needed(&call));
         let share = Activity { live_sharing: true, ..Default::default() };
-        assert!(config.daw_capture_needed(&share));
+        assert!(config.any_mixer_input_capture_needed(&share));
         // Voice only reaches fluxer-voice: no voice capture while
         // sharing without a call.
         assert!(!config.voice_capture_needed(&share));
@@ -1836,7 +1971,7 @@ mod tests {
         // reaching Out·Voice must capture with the mixer closed.
         let discord = Activity { discord_sending: true, ..Default::default() };
         assert!(config.voice_capture_needed(&discord));
-        assert!(config.daw_capture_needed(&discord));
+        assert!(config.any_mixer_input_capture_needed(&discord));
         // Voice sent to the live destination wakes voice capture.
         let profile = json!({
             "routes": [
@@ -1845,25 +1980,26 @@ mod tests {
         });
         let config = EngineConfig::from_profile(&profile);
         assert!(config.voice_capture_needed(&share));
-        assert!(!config.daw_capture_needed(&call));
+        assert!(!config.any_mixer_input_capture_needed(&call));
         // Track off releases capture in every activity.
         let profile = json!({
+            "sources": [{"id":"input-1","kind":"mixer-input","inputKind":"asio-loopback","inputGroup":"capture","deviceId":"{if-1}","channelPairStart":0}],
             "strips": [
                 {"sourceId":"voice-mic","inactive":true},
-                {"sourceId":"daw-share","inactive":true}
+                {"sourceId":"input-1","inactive":true}
             ],
             "routes": [
                 {"id":"v","fromId":"voice-mic","toId":"fluxer-voice","enabled":true,"gainDb":0},
-                {"id":"d","fromId":"daw-share","toId":"fluxer-live","enabled":true,"gainDb":0}
+                {"id":"d","fromId":"input-1","toId":"fluxer-live","enabled":true,"gainDb":0}
             ]
         });
         let config = EngineConfig::from_profile(&profile);
         let monitor = Activity { studio_ui_visible: true, ..Default::default() };
         assert!(!config.voice_capture_needed(&monitor));
-        assert!(!config.daw_capture_needed(&monitor));
+        assert!(!config.any_mixer_input_capture_needed(&monitor));
         // Audio share is the designated output shared as screen
         // share without video: its own direct capture wakes with
-        // no Out route and no mixer strip, while the DAW strip
+        // no Out route and no mixer strip, while the input strip
         // capture does not. No designated output = no capture.
         let profile = json!({
             "settings": {
@@ -1882,7 +2018,7 @@ mod tests {
         let config = EngineConfig::from_profile(&profile);
         assert!(config.settings.audio_share_enabled);
         assert!(config.audio_share_capture_needed(&call));
-        assert!(!config.daw_capture_needed(&call));
+        assert!(!config.any_mixer_input_capture_needed(&call));
         // Screen-share audio direct wins: one direct track only.
         let screen_direct_activity = Activity {
             in_call: true,
@@ -1899,31 +2035,33 @@ mod tests {
         let config = EngineConfig::from_profile(&profile);
         assert!(!config.audio_share_capture_needed(&call));
         // Legacy profile without a designation inherits the first
-        // selected DAW/app output; only that same output's mixer
+        // selected mixer input; only that same output's mixer
         // sends are suppressed while audio share sounds direct.
         let profile = json!({
             "settings": {"audioShareEnabled": true},
-            "dawShare": {"inputs": [
-                {"id": "process:200:DAW.exe", "group": "process-loopback",
+            "sources": [
+                {"id": "input-1", "kind": "mixer-input", "inputGroup": "process-loopback",
                  "inputKind": "wasapi-process-loopback", "name": "DAW",
                  "deviceId": null, "targetProcessId": 200,
-                 "targetProcessName": "DAW.exe"},
-                {"id": "{render-2}", "group": "render-loopback",
+                 "targetProcessName": "DAW.exe", "channelPairStart": 0},
+                {"id": "input-2", "kind": "mixer-input", "inputGroup": "render-loopback",
                  "inputKind": "wasapi-loopback", "name": "Other",
                  "deviceId": "{render-2}",
-                 "targetProcessId": null, "targetProcessName": null}
-            ]},
+                 "targetProcessId": null, "targetProcessName": null,
+                 "channelPairStart": 0}
+            ],
             "routes": []
         });
         let config = EngineConfig::from_profile(&profile);
         assert!(config.audio_share_capture_needed(&call));
         assert_eq!(
             config.audio_share_suppressed_source_ids(),
-            vec!["daw-share".to_string()]
+            vec!["input-1".to_string()]
         );
         let profile = json!({
+            "sources": [{"id":"input-1","kind":"mixer-input","inputKind":"asio-loopback","inputGroup":"capture","deviceId":"{if-1}","channelPairStart":0}],
             "routes": [
-                {"id":"d","fromId":"daw-share","toId":"fluxer-live","enabled":true,"gainDb":0}
+                {"id":"d","fromId":"input-1","toId":"fluxer-live","enabled":true,"gainDb":0}
             ]
         });
         let config = EngineConfig::from_profile(&profile);
@@ -1934,21 +2072,139 @@ mod tests {
             screen_share_audio_direct: true,
             ..Default::default()
         };
-        assert!(!config.daw_capture_needed(&screen_direct));
+        assert!(!config.any_mixer_input_capture_needed(&screen_direct));
         // Separate tracks are fixed ON in code (no setting field
         // exists to fold Voice into Live); stale profile values
         // are simply unread. Destination routing stays changeable:
-        // a DAW route to Out·Voice reaches Voice and Discord.
+        // an input route to Out·Voice reaches Voice and Discord.
         let profile = json!({
             "settings": {"publishSeparateTracks": false, "maxTracks": 1},
             "routes": [
-                {"id":"d","fromId":"daw-share","toId":"master-in","masterDestination":"fluxer-voice","enabled":true,"gainDb":0}
+                {"id":"d","fromId":"input-1","toId":"master-in","masterDestination":"fluxer-voice","enabled":true,"gainDb":0}
             ]
         });
         let config = EngineConfig::from_profile(&profile);
-        assert!(config.reaches_destination("daw-share", &["fluxer-voice"]));
-        assert!(config.reaches_destination("daw-share", &["discord-bot"]));
-        assert!(!config.reaches_destination("daw-share", &["fluxer-live"]));
+        assert!(config.reaches_destination("input-1", &["fluxer-voice"]));
+        assert!(config.reaches_destination("input-1", &["discord-bot"]));
+        assert!(!config.reaches_destination("input-1", &["fluxer-live"]));
+    }
+
+    #[test]
+    fn mixer_input_capture_need_is_per_source() {
+        // Each input captures on its own strip/routing: input-2
+        // track-off releases only input-2, and an unrouted input
+        // does not wake for a call (but the monitor wakes it).
+        let profile = json!({
+            "sources": [
+                {"id":"input-1","kind":"mixer-input","inputKind":"asio-loopback","deviceId":"{if-1}","channelPairStart":0},
+                {"id":"input-2","kind":"mixer-input","inputKind":"asio-loopback","deviceId":"{if-1}","channelPairStart":2},
+                {"id":"input-3","kind":"mixer-input","inputKind":"wasapi-loopback","deviceId":"{render-1}","channelPairStart":0}
+            ],
+            "strips": [{"sourceId":"input-2","inactive":true}],
+            "routes": [
+                {"id":"a","fromId":"input-1","toId":"fluxer-live","enabled":true,"gainDb":0},
+                {"id":"b","fromId":"input-2","toId":"fluxer-live","enabled":true,"gainDb":0}
+            ]
+        });
+        let config = EngineConfig::from_profile(&profile);
+        // Per-source IF loopback pair is carried through.
+        assert_eq!(config.mixer_inputs[1].channel_pair_start, Some(2));
+        let call = Activity { in_call: true, ..Default::default() };
+        let needed: Vec<&str> = config
+            .needed_mixer_inputs(&call)
+            .iter()
+            .map(|input| input.source_id.as_str())
+            .collect();
+        assert_eq!(needed, vec!["input-1"]);
+        let monitor = Activity { studio_ui_visible: true, ..Default::default() };
+        let needed: Vec<&str> = config
+            .needed_mixer_inputs(&monitor)
+            .iter()
+            .map(|input| input.source_id.as_str())
+            .collect();
+        assert_eq!(needed, vec!["input-1", "input-3"]);
+        // Legacy empty routes: voice->Voice, first input->Live,
+        // later inputs reach nothing.
+        let legacy = EngineConfig::from_profile(&json!({
+            "sources": [
+                {"id":"input-1","kind":"mixer-input","inputKind":"asio-loopback","deviceId":"{if-1}"},
+                {"id":"input-2","kind":"mixer-input","inputKind":"asio-loopback","deviceId":"{if-2}"}
+            ]
+        }));
+        assert!(legacy.reaches_destination("voice-mic", &["fluxer-voice"]));
+        assert!(legacy.reaches_destination("input-1", &["fluxer-live"]));
+        assert!(!legacy.reaches_destination("input-2", &["fluxer-live"]));
+    }
+
+    #[test]
+    fn legacy_daw_share_profile_synthesizes_mixer_inputs() {
+        // Unmigrated profile sent straight to the engine: capture
+        // is preserved as input-1/input-N, legacy strip/route ids
+        // are remapped, and the legacy pair applies per input.
+        let profile = json!({
+            "settings": {"audioShareEnabled": true, "dawChannelPairStart": 6},
+            "dawShare": {"inputKind": "wasapi-process-loopback", "channelPair": [2, 3],
+                "inputs": [
+                    {"group": "process-loopback", "inputKind": "wasapi-process-loopback",
+                     "deviceId": null, "targetProcessId": 200,
+                     "targetProcessName": "DAW.exe"},
+                    {"group": "render-loopback", "inputKind": "wasapi-loopback",
+                     "deviceId": "{render-2}", "targetProcessId": null,
+                     "targetProcessName": null, "channelPairStart": 4}
+                ]},
+            "strips": [
+                {"sourceId": "daw-share", "gainDb": -6},
+                {"sourceId": "daw-share-2", "inactive": true}
+            ],
+            "routes": [
+                {"id":"a","fromId":"daw-share","toId":"live-bus","enabled":true,"gainDb":0},
+                {"id":"b","fromId":"daw-share-2","toId":"live-bus","enabled":true,"gainDb":0},
+                {"id":"l","fromId":"live-bus","toId":"fluxer-live","enabled":true,"gainDb":0}
+            ]
+        });
+        let config = EngineConfig::from_profile(&profile);
+        let ids: Vec<&str> = config
+            .mixer_inputs
+            .iter()
+            .map(|input| input.source_id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["input-1", "input-2"]);
+        assert_eq!(config.mixer_inputs[0].channel_pair_start, Some(2));
+        assert_eq!(config.mixer_inputs[1].channel_pair_start, Some(4));
+        assert_eq!(config.node_strip("input-1").unwrap().gain_db, -6.0);
+        assert!(config.routes.iter().all(|route| !route.from_id.starts_with("daw-share")));
+        let call = Activity { in_call: true, ..Default::default() };
+        // input-2 is track-off; only input-1 captures.
+        let needed: Vec<&str> = config
+            .needed_mixer_inputs(&call)
+            .iter()
+            .map(|input| input.source_id.as_str())
+            .collect();
+        assert_eq!(needed, vec!["input-1"]);
+        // No designation field: first input inherited, suppressed
+        // by its synthesized source id while audio share sounds.
+        assert!(config.audio_share_capture_needed(&call));
+        assert_eq!(
+            config.audio_share_suppressed_source_ids(),
+            vec!["input-1".to_string()]
+        );
+        // Scalar-only legacy selection becomes one input-1.
+        let scalar = EngineConfig::from_profile(&json!({
+            "dawShare": {"inputKind": "asio-loopback", "deviceId": "{if-1}",
+                         "channelPair": [4, 5]}
+        }));
+        assert_eq!(scalar.mixer_inputs.len(), 1);
+        assert_eq!(scalar.mixer_inputs[0].source_id, "input-1");
+        assert_eq!(scalar.mixer_inputs[0].channel_pair_start, Some(4));
+        // Migrated sources win over a stray legacy selection.
+        let migrated = EngineConfig::from_profile(&json!({
+            "sources": [{"id":"input-1","kind":"mixer-input",
+                         "inputKind":"asio-loopback","deviceId":"{if-9}",
+                         "channelPairStart":0}],
+            "dawShare": {"inputKind": "asio-loopback", "deviceId": "{if-1}"}
+        }));
+        assert_eq!(migrated.mixer_inputs.len(), 1);
+        assert_eq!(migrated.mixer_inputs[0].device_id.as_deref(), Some("{if-9}"));
     }
 
     #[test]
