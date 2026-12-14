@@ -24,6 +24,8 @@ export interface AudioSettingsSectionProps {
 	processingExtras?: React.ReactNode;
 	outputExtras?: React.ReactNode;
 	testExtras?: React.ReactNode;
+	/** Real mixer shown directly above the mic test (desktop studio). */
+	mixerExtras?: React.ReactNode;
 }
 
 /** Standard audio settings; studio audio embeds at each signal-flow stage. */
