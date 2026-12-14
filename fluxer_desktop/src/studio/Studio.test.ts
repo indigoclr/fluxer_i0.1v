@@ -219,6 +219,26 @@ describe('routing validation', () => {
 			},
 		});
 		expect(designated.settings.audioShareOutput).toMatchObject({name: 'DAW', targetProcessId: 200});
+		// An IF loopback designation keeps its channel pair, or
+		// audio share would capture pair 1-2 instead of the
+		// designated pair.
+		const ifDesignated = migrateStudioProfile({
+			...legacy,
+			settings: {
+				...legacy.settings,
+				audioShareOutput: {
+					id: '{if-1}',
+					group: 'capture' as const,
+					inputKind: 'asio-loopback' as const,
+					name: 'IF Loopback',
+					deviceId: '{if-1}',
+					targetProcessId: null,
+					targetProcessName: null,
+					channelPairStart: 2,
+				},
+			},
+		});
+		expect(ifDesignated.settings.audioShareOutput).toMatchObject({id: '{if-1}', channelPairStart: 2});
 	});
 
 	it('flags cycles, duplicates and mixer input into the voice destination', () => {
@@ -1447,19 +1467,21 @@ describe('activity ownership (bug hunt 2026-12-14)', () => {
 		expect(agg.state.inCall).toBe(true);
 	});
 
-	it('audio-share slot owns its liveSharing flag independently', async () => {
+	it('audio-share enabled alone is direct state, not a live send', async () => {
 		const {ActivityAggregator} = await import('@electron/studio/Activity');
 		const agg = new ActivityAggregator();
-		agg.update({source: 'share', liveSharing: true});
-		expect(agg.state.liveSharing).toBe(true);
+		agg.update({source: 'share', shareAudioDirect: true});
+		// No call / screen share / Discord send: nothing captures
+		// or publishes just because audio share is armed.
+		expect(agg.state.liveSharing).toBe(false);
+		expect(agg.state.shareAudioDirect).toBe(true);
 		expect(agg.activeSources()).toContain('audio-share');
-		// Manual test toggle off must not kill the audio share, and
-		// disabling the share must not kill a manual live test.
-		agg.update({source: 'test', liveSharing: false});
-		expect(agg.state.liveSharing).toBe(true);
+		// A real send going live is owned independently.
 		agg.update({source: 'test', liveSharing: true});
-		agg.update({source: 'share', liveSharing: false});
 		expect(agg.state.liveSharing).toBe(true);
+		agg.update({source: 'share', shareAudioDirect: false});
+		expect(agg.state.liveSharing).toBe(true);
+		expect(agg.state.shareAudioDirect).toBe(false);
 		agg.update({source: 'test', liveSharing: false});
 		expect(agg.state.liveSharing).toBe(false);
 	});
@@ -1480,13 +1502,13 @@ describe('activity ownership (bug hunt 2026-12-14)', () => {
 	it('direct share/screen audio flags are owned independently', async () => {
 		const {ActivityAggregator} = await import('@electron/studio/Activity');
 		const agg = new ActivityAggregator();
-		agg.update({source: 'share', liveSharing: true});
+		agg.update({source: 'share', shareAudioDirect: true});
 		expect(agg.state.shareAudioDirect).toBe(true);
 		expect(agg.state.screenShareAudioDirect).toBe(false);
 		agg.update({source: 'screen', liveSharing: true, screenShareAudioDirect: true});
 		expect(agg.state.screenShareAudioDirect).toBe(true);
 		// Stopping the audio-share slot must not clear screen direct.
-		agg.update({source: 'share', liveSharing: false});
+		agg.update({source: 'share', shareAudioDirect: false});
 		expect(agg.state.shareAudioDirect).toBe(true);
 		// Screen video without audio is not direct share audio.
 		agg.update({source: 'screen', liveSharing: true, screenShareAudioDirect: false});
