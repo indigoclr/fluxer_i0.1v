@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import {flushDeferredProfileSave, saveProfilePatch} from '@app/features/voice/studio/ProfilePatch';
+import {
+	AUDIO_SHARE_PROFILE_EVENT,
+	flushDeferredProfileSave,
+	patchTouchesAudioShare,
+	saveProfilePatch,
+} from '@app/features/voice/studio/ProfilePatch';
 import {describe, expect, it, vi} from 'vitest';
 
 /**
@@ -66,5 +71,47 @@ describe('saveProfilePatch deferPersist', () => {
 		expect(failed?.ok).toBe(false);
 		expect(failed?.error).toContain('EPERM');
 		expect(failed?.persisted).toBe(false);
+	});
+});
+
+
+describe('audio share cross-surface sync', () => {
+	it('recognizes patches that touch the shared audio-share fields only', () => {
+		expect(patchTouchesAudioShare({settings: {audioShareEnabled: true}})).toBe(true);
+		expect(patchTouchesAudioShare({settings: {audioShareOutput: null}})).toBe(true);
+		expect(patchTouchesAudioShare({settings: {masterGainDb: -3}})).toBe(false);
+		expect(patchTouchesAudioShare(null)).toBe(false);
+	});
+
+	it('announces the confirmed profile so the mixer follows picker start/stop', async () => {
+		const seen: Array<unknown> = [];
+		const listener = (event: Event) => seen.push((event as CustomEvent).detail);
+		// Node test environment has no window; the save path only
+		// needs an EventTarget to announce on.
+		const hadWindow = 'window' in globalThis;
+		if (!hadWindow) {
+			(globalThis as {window?: EventTarget}).window = new EventTarget();
+		}
+		window.addEventListener(AUDIO_SHARE_PROFILE_EVENT, listener);
+		try {
+			const api = {
+				saveProfile: vi.fn(),
+				updateProfile: vi.fn(async () => ({
+					ok: true,
+					profile: {revision: 7, settings: {audioShareEnabled: true}},
+					problems: [],
+					revision: 7,
+				})),
+			};
+			await saveProfilePatch(
+				api,
+				{revision: 6, settings: {audioShareEnabled: false}},
+				{revision: 6, settings: {audioShareEnabled: true}},
+			);
+		} finally {
+			window.removeEventListener(AUDIO_SHARE_PROFILE_EVENT, listener);
+			if (!hadWindow) delete (globalThis as {window?: EventTarget}).window;
+		}
+		expect(seen).toEqual([{profile: {revision: 7, settings: {audioShareEnabled: true}}}]);
 	});
 });
