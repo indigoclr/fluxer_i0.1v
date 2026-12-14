@@ -44,6 +44,7 @@ import * as VoiceSettingsCommands from '@app/features/voice/commands/VoiceSettin
 import MediaEngine from '@app/features/voice/engine/MediaEngineFacade';
 import {supportsVoiceOutputDeviceSelection} from '@app/features/voice/engine/VoiceSharedAudioContext';
 import type VoiceSettings from '@app/features/voice/state/VoiceSettings';
+import {ambiguousMicBadge, syncStandardMicToStudio} from '@app/features/voice/studio/MicDeviceSync';
 import {buildSettingsDeviceOptions} from '@app/features/voice/utils/SettingsDeviceOptions';
 import {resolveEffectiveDeviceId} from '@app/features/voice/utils/VoiceDeviceManager';
 import {
@@ -59,7 +60,7 @@ import {msg, ph} from '@lingui/core/macro';
 import {Trans, useLingui} from '@lingui/react/macro';
 import {observer} from 'mobx-react-lite';
 import type React from 'react';
-import {useCallback, useEffect, useMemo} from 'react';
+import {useCallback, useEffect, useMemo, useState} from 'react';
 
 const RELEASE_DELAY_DESCRIPTION_DESCRIPTOR = msg({
 	message: 'Keep transmitting briefly after release.',
@@ -223,8 +224,17 @@ export const VoiceTab: React.FC<VoiceTabProps> = observer(
 	useEffect(() => {
 		if (pttReleaseDelay !== selectedPttReleaseDelay) Keybind.setPushToTalkReleaseDelay(selectedPttReleaseDelay);
 	}, [pttReleaseDelay, selectedPttReleaseDelay]);
+	const [micSyncBadge, setMicSyncBadge] = useState<string | null>(null);
 	const handleInputDeviceChange = (value: string) => {
 		VoiceSettingsCommands.update({inputDeviceId: value});
+		// Standard (browser) and studio (WASAPI) IDs are unrelated; sync
+		// the studio mic by device name. Ambiguous same-name devices are
+		// never guessed: show a badge and leave the studio mic unchanged.
+		const label = inputDevices.find((d) => d.deviceId === value)?.label;
+		if (!label) { setMicSyncBadge(null); return; }
+		void syncStandardMicToStudio(label).then((match) => {
+			setMicSyncBadge(match?.kind === 'ambiguous' ? ambiguousMicBadge(label, match.count) : null);
+		}).catch(() => setMicSyncBadge(null));
 	};
 	const inputDeviceOptions = useMemo(
 		() => buildSettingsDeviceOptions(deviceState, 'audioinput', i18n),
@@ -506,6 +516,9 @@ export const VoiceTab: React.FC<VoiceTabProps> = observer(
 					dataFlx="user.voice-tab.select.input-device-change"
 					data-flx="user.user-voice-tab.voice-tab.compact-combobox-row.input-device-change"
 				/>
+				{micSyncBadge && (
+					<WarningAlert data-flx="user.voice-tab.mic-sync-ambiguous">{micSyncBadge}</WarningAlert>
+				)}
 				<div data-flx="user.voice-tab.div--3">
 					<div className={styles.sliderLabelRow} data-flx="user.voice-tab.slider-label-row">
 						<div className={styles.sliderLabel} data-flx="user.voice-tab.slider-label">
