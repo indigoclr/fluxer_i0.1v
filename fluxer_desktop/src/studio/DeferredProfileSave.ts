@@ -19,10 +19,16 @@
  * revision that is not on disk yet.
  *
  * Failure discipline: a failed persist keeps the pending profile
- * and the original error. The next schedule/flush retries the same
- * profile; nothing is silently dropped or replaced by a generic
- * message.
+ * and the original error, and retries automatically with
+ * exponential backoff (1 s, 2 s, 4 s, ... capped at 30 s) until
+ * it lands; success clears the failure state. Nothing is
+ * silently dropped or replaced by a generic message.
  */
+
+/** Exponential save-retry delay for attempt 1, 2, 3, ... */
+export function saveRetryDelayMs(attempt: number): number {
+	return Math.min(1000 * 2 ** Math.max(0, attempt - 1), 30_000);
+}
 
 export interface DeferredProfileSaveOptions<P> {
 	/** Quiet period after the last edit before persisting. */
@@ -47,6 +53,8 @@ export class DeferredProfileSave<P> {
 	private timer: ReturnType<typeof setTimeout> | null = null;
 	private firstPendingAtMs: number | null = null;
 	private lastErrorValue: unknown = null;
+	private retryAttempt = 0;
+	private retryTimer: ReturnType<typeof setTimeout> | null = null;
 
 	constructor(options: DeferredProfileSaveOptions<P>) {
 		this.options = options;
@@ -62,6 +70,30 @@ export class DeferredProfileSave<P> {
 		return this.lastErrorValue;
 	}
 
+	/** Consecutive failed persists since the last success. */
+	get failureCount(): number {
+		return this.retryAttempt;
+	}
+
+	private clearRetryTimer(): void {
+		if (this.retryTimer != null) clearTimeout(this.retryTimer);
+		this.retryTimer = null;
+	}
+
+	private armRetryTimer(): void {
+		this.clearRetryTimer();
+		if (this.pendingProfile == null) return;
+		this.retryTimer = setTimeout(() => {
+			this.retryTimer = null;
+			try {
+				this.flush();
+			} catch (error) {
+				this.options.onError?.(error);
+			}
+		}, saveRetryDelayMs(this.retryAttempt));
+		this.retryTimer.unref?.();
+	}
+
 	/**
 	 * Replace the pending profile and restart the quiet-period
 	 * timer (debounce, not throttle: a continuous drag never
@@ -69,6 +101,7 @@ export class DeferredProfileSave<P> {
 	 * one unbroken stream can defer.
 	 */
 	schedule(profile: P): void {
+		this.clearRetryTimer();
 		const now = Date.now();
 		if (this.pendingProfile == null || this.firstPendingAtMs == null) {
 			this.firstPendingAtMs = now;
@@ -82,9 +115,8 @@ export class DeferredProfileSave<P> {
 			try {
 				this.flush();
 			} catch (error) {
-				// Pending + original error retained for the next
-				// schedule/flush/exit retry; no retry loop here, so a
-				// read-only folder is not hammered every delayMs.
+				// Pending + original error retained; flush()
+				// already armed the exponential-backoff retry.
 				this.options.onError?.(error);
 			}
 		}, wait);
@@ -103,6 +135,7 @@ export class DeferredProfileSave<P> {
 			clearTimeout(this.timer);
 			this.timer = null;
 		}
+		this.clearRetryTimer();
 		const pending = this.pendingProfile;
 		if (pending == null) return null;
 		try {
@@ -110,10 +143,13 @@ export class DeferredProfileSave<P> {
 			this.pendingProfile = null;
 			this.firstPendingAtMs = null;
 			this.lastErrorValue = null;
+			this.retryAttempt = 0;
 			this.options.onPersisted?.(persisted);
 			return persisted;
 		} catch (error) {
 			this.lastErrorValue = error;
+			this.retryAttempt += 1;
+			this.armRetryTimer();
 			throw error;
 		}
 	}
@@ -128,8 +164,10 @@ export class DeferredProfileSave<P> {
 			clearTimeout(this.timer);
 			this.timer = null;
 		}
+		this.clearRetryTimer();
 		this.pendingProfile = null;
 		this.firstPendingAtMs = null;
 		this.lastErrorValue = null;
+		this.retryAttempt = 0;
 	}
 }
