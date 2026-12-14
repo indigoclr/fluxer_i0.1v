@@ -18,6 +18,7 @@ import {
 	resolveVoiceProcessing,
 } from '@app/features/voice/utils/VoiceProcessingProfile';
 import {boostedVoiceVolumePercentToTrackVolume} from '@app/features/voice/utils/VoiceVolumeUtils';
+import {observeDocumentDynamicDisplay} from '@app/features/voice/studio/DynamicDisplayVisibility';
 import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 
 const logger = new Logger('useMicTest');
@@ -52,6 +53,8 @@ export const useMicTest = (settings: MicTestSettings) => {
 	const timeDomainDataRef = useRef<Float32Array<ArrayBuffer> | null>(null);
 	const peakLevelRef = useRef(0);
 	const isStartingRef = useRef(false);
+	const testingRef = useRef(false);
+	const displayVisibleRef = useRef(true);
 	const attemptRef = useRef(0);
 	const abortRef = useRef<AbortController | null>(null);
 	const activeCaptureSignatureRef = useRef<string | null>(null);
@@ -70,6 +73,9 @@ export const useMicTest = (settings: MicTestSettings) => {
 		],
 	);
 	const updateLevel = useCallback(() => {
+		// Display only: while minimized/background the level rAF
+		// stops; mic capture and final-output monitor audio continue.
+		if (!displayVisibleRef.current) { animationFrameRef.current = null; return; }
 		const analyser = finalMonitorRef.current?.analyser ?? graphRef.current?.analyser;
 		if (!analyser || !timeDomainDataRef.current) {
 			animationFrameRef.current = requestAnimationFrame(updateLevel);
@@ -92,6 +98,16 @@ export const useMicTest = (settings: MicTestSettings) => {
 		setPeakLevel(nextPeak);
 		animationFrameRef.current = requestAnimationFrame(updateLevel);
 	}, []);
+	useEffect(() => observeDocumentDynamicDisplay((visible) => {
+		displayVisibleRef.current = visible;
+		if (!visible) {
+			if (animationFrameRef.current !== null) cancelAnimationFrame(animationFrameRef.current);
+			animationFrameRef.current = null;
+			return;
+		}
+		// Resume the meter (peak preserved) if the test still runs.
+		if (testingRef.current && animationFrameRef.current === null) updateLevel();
+	}), [updateLevel]);
 	const stop = useCallback(() => {
 		attemptRef.current++;
 		abortRef.current?.abort();
@@ -126,6 +142,7 @@ export const useMicTest = (settings: MicTestSettings) => {
 		inputLeaseRef.current = null;
 		timeDomainDataRef.current = null;
 		peakLevelRef.current = 0;
+		testingRef.current = false;
 		setIsTesting(false);
 		setLevel(0);
 		setPeakLevel(0);
@@ -168,6 +185,7 @@ export const useMicTest = (settings: MicTestSettings) => {
 			if (finalMonitor != null && (await finalMonitor.ready) && isCurrent()) {
 				finalMonitorRef.current = finalMonitor;
 				timeDomainDataRef.current = new Float32Array(finalMonitor.analyser.fftSize);
+				testingRef.current = true;
 				setIsTesting(true);
 				activeCaptureSignatureRef.current = captureSignature;
 				updateLevel();
@@ -270,6 +288,7 @@ export const useMicTest = (settings: MicTestSettings) => {
 				graphRef.current.playbackTarget = playbackTarget;
 			}
 			if (!isCurrent()) return;
+			testingRef.current = true;
 			setIsTesting(true);
 			activeCaptureSignatureRef.current = captureSignature;
 			updateLevel();
