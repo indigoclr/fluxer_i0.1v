@@ -79,7 +79,7 @@ pub fn load_plugin(slot: &SlotConfig) -> Result<LoadedPlugin, String> {
 }
 
 /// Scan one .vst3 bundle/DLL. Run in a throwaway process by Electron;
-/// a crash here exits non-zero and the plugin is blacklisted.
+/// a crash/timeout here is reported with its stage and never blacklists.
 pub fn scan_plugin(path: &str) -> Result<serde_json::Value, String> {
     #[cfg(windows)]
     {
@@ -89,5 +89,152 @@ pub fn scan_plugin(path: &str) -> Result<serde_json::Value, String> {
     {
         let _ = path;
         Err("VST3 scan unsupported on this platform (Windows engine)".into())
+    }
+}
+
+/// VST3 IID byte layout on Windows (COM_COMPATIBLE=1): INLINE_UID
+/// expands to the Windows GUID memory layout — Data1/Data2/Data3
+/// little-endian, Data4 verbatim. Big-endian here made every
+/// queryInterface/createInstance/setHostContext fail for every
+/// plug-in while factory enumeration (no IID) still worked, which
+/// looked exactly like "all authorized plug-ins are broken".
+/// Class IDs (cid) are raw bytes from the factory and are NOT
+/// transformed by this function.
+pub fn guid_bytes(data1: u32, data2: u16, data3: u16, data4: [u8; 8]) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    out[0..4].copy_from_slice(&data1.to_le_bytes());
+    out[4..6].copy_from_slice(&data2.to_le_bytes());
+    out[6..8].copy_from_slice(&data3.to_le_bytes());
+    out[8..16].copy_from_slice(&data4);
+    out
+}
+
+pub fn tuid_to_hex(tuid: &[u8; 16]) -> String {
+    tuid.iter().map(|b| format!("{b:02X}")).collect()
+}
+
+/// One enumerated factory class (synthetic in tests, real on Windows).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClassInfo {
+    pub cid: [u8; 16],
+    pub category: String,
+    pub name: String,
+}
+
+/// Audio classes from a factory inventory. Controllers/views are
+/// never instantiated as processors; a shell that labels classes
+/// differently still surfaces its named component classes instead of
+/// hiding every plug-in it contains.
+pub fn audio_classes(classes: &[ClassInfo]) -> Vec<&ClassInfo> {
+    let audio: Vec<&ClassInfo> = classes
+        .iter()
+        .filter(|info| info.category.contains("Audio Module Class"))
+        .collect();
+    if !audio.is_empty() {
+        return audio;
+    }
+    classes
+        .iter()
+        .filter(|info| {
+            let category = info.category.to_lowercase();
+            !category.contains("controller") && !category.contains("view") && !info.name.is_empty()
+        })
+        .collect()
+}
+
+/// Resolve the class to instantiate: a pinned classId must match
+/// exactly (never substitute another plug-in from the same shell);
+/// an unpinned slot takes the first audio class.
+pub fn choose_class<'a>(
+    classes: &'a [ClassInfo],
+    pinned_class_id: Option<&str>,
+) -> Result<&'a ClassInfo, String> {
+    let audio = audio_classes(classes);
+    match pinned_class_id {
+        Some(class_id) => audio
+            .iter()
+            .find(|info| class_id.eq_ignore_ascii_case(&tuid_to_hex(&info.cid)))
+            .copied()
+            .ok_or_else(|| format!("classId {class_id} not found (stage=class-resolve)")),
+        None => audio
+            .first()
+            .copied()
+            .ok_or_else(|| "no Audio Module Class (stage=class-resolve)".to_string()),
+    }
+}
+
+/// COM/OLE STA guard for threads that load plug-ins or own editor
+/// windows. Dropping it uninitializes on the same thread.
+pub struct ComGuard {
+    #[cfg(windows)]
+    pub(crate) initialized: bool,
+}
+
+pub fn init_com_sta() -> ComGuard {
+    #[cfg(windows)]
+    {
+        crate::vst3_windows::init_com_sta()
+    }
+    #[cfg(not(windows))]
+    {
+        ComGuard {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn synthetic_shell() -> Vec<ClassInfo> {
+        // Synthetic WaveShell-like inventory: two audio plug-ins, one
+        // controller, one view. No real plug-in or license involved.
+        vec![
+            ClassInfo { cid: guid_bytes(0x11111111, 0x2222, 0x3333, [0x44; 8]), category: "Audio Module Class".into(), name: "Synth EQ".into() },
+            ClassInfo { cid: guid_bytes(0x55555555, 0x6666, 0x7777, [0x88; 8]), category: "Audio Module Class".into(), name: "Synth Comp".into() },
+            ClassInfo { cid: guid_bytes(0x99999999, 0xAAAA, 0xBBBB, [0xCC; 8]), category: "Component Controller Class".into(), name: "Synth EQ Controller".into() },
+        ]
+    }
+
+    #[test]
+    fn iid_bytes_are_windows_com_compatible() {
+        // IComponent E831FF31-F2D5-4301-928E-BBEE25697802 in Windows
+        // GUID memory layout (Data1/2/3 little-endian).
+        let iid = guid_bytes(0xE831FF31, 0xF2D5, 0x4301, [0x92, 0x8E, 0xBB, 0xEE, 0x25, 0x69, 0x78, 0x02]);
+        assert_eq!(tuid_to_hex(&iid), "31FF31E8D5F20143928EBBEE25697802");
+        // FUnknown / IUnknown
+        let unknown = guid_bytes(0, 0, 0, [0xC0, 0, 0, 0, 0, 0, 0, 0x46]);
+        assert_eq!(tuid_to_hex(&unknown), "0000000000000000C000000000000046");
+    }
+
+    #[test]
+    fn synthetic_shell_enumerates_audio_only() {
+        let classes = synthetic_shell();
+        let audio = audio_classes(&classes);
+        assert_eq!(audio.len(), 2);
+        assert_eq!(audio[0].name, "Synth EQ");
+    }
+
+    #[test]
+    fn pinned_class_id_resolves_exactly_and_case_insensitively() {
+        let classes = synthetic_shell();
+        let pinned = tuid_to_hex(&classes[1].cid).to_lowercase();
+        let chosen = choose_class(&classes, Some(&pinned)).unwrap();
+        assert_eq!(chosen.name, "Synth Comp");
+        // Unknown pinned id fails honestly instead of substituting.
+        assert!(choose_class(&classes, Some("DEADBEEF")).is_err());
+        // Controller class id is not an audio substitute.
+        let controller = tuid_to_hex(&classes[2].cid);
+        assert!(choose_class(&classes, Some(&controller)).is_err());
+        assert_eq!(choose_class(&classes, None).unwrap().name, "Synth EQ");
+    }
+
+    #[test]
+    fn differently_labelled_shell_still_surfaces_plugins() {
+        let classes = vec![
+            ClassInfo { cid: [1; 16], category: "Fx".into(), name: "Odd Label EQ".into() },
+            ClassInfo { cid: [2; 16], category: "Component Controller Class".into(), name: "Ctrl".into() },
+        ];
+        assert_eq!(audio_classes(&classes).len(), 1);
+        assert_eq!(choose_class(&classes, None).unwrap().name, "Odd Label EQ");
     }
 }
