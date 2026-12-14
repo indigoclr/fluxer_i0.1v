@@ -1253,7 +1253,7 @@ function BuiltinEditor(props: {
 
 type SectionMessage = {text: string; ok: boolean};
 
-export default function StudioTab(): React.ReactElement {
+export default function StudioTab(props: {embedded?: boolean} = {}): React.ReactElement {
 	const apiRef = useRef<FluxerStudioApi | null>(getStudioApi());
 	const api = apiRef.current;
 	const [profile, setProfile] = useState<StudioProfile | null>(null);
@@ -2289,7 +2289,7 @@ export default function StudioTab(): React.ReactElement {
 		<SettingsTabContainer data-flx="user.studio-tab.settings-tab-container">
 			<div className={styles.root} ref={rootRef}>
 				<div>
-					<h2 className={styles.sectionTitle}>スタジオ</h2>
+					{props.embedded ? null : <h2 className={styles.sectionTitle}>スタジオ</h2>}
 					<Note>{portableText}</Note>
 					<p className={engineIsError ? styles.err : styles.note}>{engineText}</p>
 					{engine?.silenceWarning?.silent && (
@@ -2318,10 +2318,10 @@ export default function StudioTab(): React.ReactElement {
 				{showGuide && (
 					<div className={styles.banner}>
 						<div>
-							<strong>スタジオ設定はここ（設定 ＞ スタジオ）に統合されました。</strong>
+							<strong>スタジオ設定は音声・ビデオ設定に統合されました。</strong>
 							<Note>
 								別ウィンドウは廃止されました。DAW出力共有・ミキサー・直接入力（声）専用インサートチェーン（内蔵＋VST3）・シーン・Discord
-								Botなどの設定はこのタブで行えます。まず下の「セルフテスト」と「DAW出力共有」から確認してください。
+								Botなどの設定はこの画面で行えます。まず下の「セルフテスト」と「DAW出力共有」から確認してください。
 							</Note>
 						</div>
 						<Btn onClick={dismissGuide}>閉じる</Btn>
@@ -4100,26 +4100,7 @@ export default function StudioTab(): React.ReactElement {
 				</Section>
 
 				<Section title="音声・配信">
-					<label className={styles.label}>
-						デバイス サンプルレート（内部処理は常時48kHzステレオ。現行エンジンはデバイスレート追従固定で、この選択は未配線です）
-						<select
-							className={styles.select}
-							value={String(settings.deviceSampleRate)}
-							onChange={(e) =>
-								setSetting(
-									'deviceSampleRate',
-									e.target.value === 'auto'
-										? 'auto'
-										: (Number(e.target.value) as StudioSettings['deviceSampleRate']),
-								)
-							}
-						>
-							<option value="auto">自動（デバイス追従）</option>
-							<option value="44100">44.1kHz</option>
-							<option value="48000">48kHz</option>
-							<option value="96000">96kHz</option>
-						</select>
-					</label>
+					<Note>サンプルレートはデバイス追従（内部48kHzステレオ）。入力・出力デバイスと音量は上の音声設定が正です。</Note>
 					<Check
 						label="声（モノ）とMix（ステレオ）を別トラックで送信"
 						checked={settings.publishSeparateTracks}
@@ -4152,15 +4133,6 @@ export default function StudioTab(): React.ReactElement {
 						label="直接入力専用インサートチェーン全体をバイパス"
 						checked={settings.voiceFxBypassed}
 						onChange={(v) => setSetting('voiceFxBypassed', v)}
-					/>
-					<RangeField
-						label="直接入力 Dry/Wet（未配線: 保存のみ、エンジン未反映）"
-						value={settings.voiceFxDryWet}
-						min={0}
-						max={1}
-						step={0.05}
-						valueLabel={settings.voiceFxDryWet.toFixed(2)}
-						onChange={(v) => setSetting('voiceFxDryWet', v)}
 					/>
 				</Section>
 
