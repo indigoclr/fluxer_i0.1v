@@ -818,7 +818,10 @@ export function storeVst3ScanCache(
 		path: modulePath,
 		size: fingerprint.size,
 		mtimeMs: fingerprint.mtimeMs,
-		plugins,
+		// Diagnostics/authorization are per-scan display state:
+		// caching them duplicated a long string per WaveShell
+		// plug-in and bloated every cache load/parse.
+		plugins: plugins.map(({scanDiagnostics: _diag, authorization: _auth, ...plugin}) => plugin),
 	};
 	// Bound the cache: drop arbitrary oldest-inserted entries.
 	const keys = Object.keys(entries);
