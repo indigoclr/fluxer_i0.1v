@@ -2,7 +2,7 @@
 
 .mediaViewerPortal {
 	position: fixed;
-	inset: 0;
+	inset: var(--window-bar-reserved, 0px) 0 0;
 	z-index: var(--z-index-modal-swap);
 	pointer-events: none;
 }
