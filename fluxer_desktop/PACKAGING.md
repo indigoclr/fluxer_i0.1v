@@ -1,5 +1,15 @@
 # Packaging the Fluxer desktop app
 
+> Portable-fork note (2026-12-14): this is the upstream distribution
+> packaging document. The portable build (`portable-phase1`) is
+> stable-only and has removed the official updater/Velopack, module
+> update network path, tray residence, built-in noise suppression
+> (DeepFilterNet) and AEC/AGC; updates are manual ZIP replacement
+> keeping `data/` (see `docs/SPEC.md` §2.5 and `PORTABLE.md`).
+> Passages below describing the updater, module feed, tray icon or
+> noise-suppression assets describe upstream/offline distro builds,
+> not the shipped portable build.
+
 This page is for people who build the Fluxer desktop app from source for a Linux distribution, such as nixpkgs, Flathub, the AUR or a Debian-style archive. It lists every dependency, the system libraries each native module links against, which modules the app can start without, and the one command that builds the app with no network access.
 
 Our own release pipeline is in `tools/ci` and does more than a distribution needs. You don't have to run or read it. [What our CI does that you can skip](#what-our-ci-does-that-you-can-skip) lists the extra steps.
