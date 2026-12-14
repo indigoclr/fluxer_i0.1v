@@ -221,8 +221,36 @@ const clamp = (value: number, min: number, max: number) =>
 
 export const MIXER_PANEL_MIN_HEIGHT_PX = 320;
 export const MIXER_PANEL_MAX_HEIGHT_PX = 1600;
-export function clampMixerHeight(px: number): number {
-	return Math.round(clamp(px, MIXER_PANEL_MIN_HEIGHT_PX, MIXER_PANEL_MAX_HEIGHT_PX));
+/** Space always left above the panel so the drag handle and the call
+ * bar stay reachable; without it a tall panel can cover its own handle
+ * and become impossible to shrink back. */
+export const MIXER_PANEL_RESERVED_TOP_PX = 96;
+export const MIXER_PANEL_MAX_VIEWPORT_RATIO = 0.85;
+
+export function mixerPanelMaxHeightPx(viewportHeightPx?: number): number {
+	const viewport =
+		viewportHeightPx ?? (typeof window !== 'undefined' ? window.innerHeight : Number.NaN);
+	if (!Number.isFinite(viewport) || viewport <= 0) return MIXER_PANEL_MAX_HEIGHT_PX;
+	return Math.max(
+		160,
+		Math.min(
+			MIXER_PANEL_MAX_HEIGHT_PX,
+			Math.floor(viewport * MIXER_PANEL_MAX_VIEWPORT_RATIO),
+			Math.floor(viewport - MIXER_PANEL_RESERVED_TOP_PX),
+		),
+	);
+}
+
+export function mixerPanelMinHeightPx(viewportHeightPx?: number): number {
+	// On very short viewports the minimum yields to the maximum, so the
+	// reserved strip above the panel is never sacrificed.
+	return Math.min(MIXER_PANEL_MIN_HEIGHT_PX, mixerPanelMaxHeightPx(viewportHeightPx));
+}
+
+export function clampMixerHeight(px: number, viewportHeightPx?: number): number {
+	return Math.round(
+		clamp(px, mixerPanelMinHeightPx(viewportHeightPx), mixerPanelMaxHeightPx(viewportHeightPx)),
+	);
 }
 
 // ---------------------------------------------------------------------------
@@ -400,6 +428,11 @@ function StudioMixerPanel() {
 	// persisted as settings.mixerPanelHeightPx in the shared profile.
 	// 0/absent = stylesheet default height.
 	const [panelHeightPx, setPanelHeightPx] = useState<number | null>(null);
+	const [viewportHeightPx, setViewportHeightPx] = useState<number>(() =>
+		typeof window !== 'undefined' ? window.innerHeight : 0,
+	);
+	const maxPanelHeightPx = mixerPanelMaxHeightPx(viewportHeightPx || undefined);
+	const minPanelHeightPx = mixerPanelMinHeightPx(viewportHeightPx || undefined);
 	const heightLoadedRef = useRef(false);
 	const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 	const pendingProfileRef = useRef<StudioProfile | null>(null);
@@ -565,6 +598,32 @@ function StudioMixerPanel() {
 		[flushSave],
 	);
 
+	// Keep the panel restorable when the window shrinks: track the
+	// viewport and clamp any height that no longer leaves the reserved
+	// strip (drag handle + call bar) visible, persisting the clamp.
+	useEffect(() => {
+		const onResize = () => setViewportHeightPx(window.innerHeight);
+		onResize();
+		window.addEventListener('resize', onResize);
+		window.addEventListener('orientationchange', onResize);
+		return () => {
+			window.removeEventListener('resize', onResize);
+			window.removeEventListener('orientationchange', onResize);
+		};
+	}, []);
+
+	useEffect(() => {
+		if (panelHeightPx == null || viewportHeightPx <= 0) return;
+		const clamped = clampMixerHeight(panelHeightPx, viewportHeightPx);
+		if (clamped === panelHeightPx) return;
+		setPanelHeightPx(clamped);
+		if (profileRef.current != null) {
+			edit((draft) => {
+				draft.settings.mixerPanelHeightPx = clamped;
+			});
+		}
+	}, [panelHeightPx, viewportHeightPx, edit]);
+
 	const persistPanelHeight = useCallback(
 		(px: number) => {
 			const next = clampMixerHeight(px);
@@ -575,6 +634,14 @@ function StudioMixerPanel() {
 		},
 		[edit],
 	);
+
+	/** Double-click the handle: back to the stylesheet default height. */
+	const resetPanelHeight = useCallback(() => {
+		setPanelHeightPx(null);
+		edit((draft) => {
+			draft.settings.mixerPanelHeightPx = 0;
+		});
+	}, [edit]);
 
 	const onResizePointerDown = useCallback(
 		(event: React.PointerEvent<HTMLDivElement>) => {
@@ -607,13 +674,13 @@ function StudioMixerPanel() {
 			let next: number | null = null;
 			if (event.key === 'ArrowUp') next = current + step;
 			else if (event.key === 'ArrowDown') next = current - step;
-			else if (event.key === 'Home') next = MIXER_PANEL_MIN_HEIGHT_PX;
-			else if (event.key === 'End') next = MIXER_PANEL_MAX_HEIGHT_PX;
+			else if (event.key === 'Home') next = minPanelHeightPx;
+			else if (event.key === 'End') next = maxPanelHeightPx;
 			if (next == null) return;
 			event.preventDefault();
 			persistPanelHeight(next);
 		},
-		[panelHeightPx, persistPanelHeight],
+		[panelHeightPx, persistPanelHeight, minPanelHeightPx, maxPanelHeightPx],
 	);
 
 	const levels = status?.levels ?? null;
@@ -632,8 +699,9 @@ function StudioMixerPanel() {
 			style={
 				panelHeightPx != null
 					? {
-							height: `min(${panelHeightPx}px, calc(100vh - 1.5rem))`,
-							minHeight: 'min(20rem, calc(100vh - 1.5rem))',
+							height: `min(${panelHeightPx}px, 85vh, calc(100vh - 6rem))`,
+							minHeight: 'min(20rem, 85vh, calc(100vh - 6rem))',
+							maxHeight: 'min(85vh, calc(100vh - 6rem))',
 						}
 					: undefined
 			}
@@ -642,13 +710,14 @@ function StudioMixerPanel() {
 				className={styles.resizeHandle}
 				role="separator"
 				aria-orientation="horizontal"
-				aria-label="ミキサーの高さを変更（上下キー、Shiftで大きく）"
-				aria-valuemin={MIXER_PANEL_MIN_HEIGHT_PX}
-				aria-valuemax={MIXER_PANEL_MAX_HEIGHT_PX}
+				aria-label="ミキサーの高さを変更（上下キー、Shiftで大きく、Home/Endで最小/最大、ダブルクリックで既定に戻す）"
+				aria-valuemin={minPanelHeightPx}
+				aria-valuemax={maxPanelHeightPx}
 				aria-valuenow={panelHeightPx ?? undefined}
 				tabIndex={0}
-				title="ドラッグまたは上下キーでミキサーの高さを変更"
+				title="ドラッグまたは上下キーでミキサーの高さを変更（ダブルクリックで既定に戻す）"
 				onPointerDown={onResizePointerDown}
+				onDoubleClick={resetPanelHeight}
 				onKeyDown={onResizeKeyDown}
 				data-flx="voice.mixer.resize-handle"
 			>
