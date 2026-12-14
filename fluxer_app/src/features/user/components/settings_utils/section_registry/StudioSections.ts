@@ -8,7 +8,8 @@ import {msg} from '@lingui/core/macro';
 // Studio settings live in the main settings modal as the スタジオ tab, which
 // also hosts the standard audio/video sections (audio / video /
 // in-call-behavior, registered in VoiceVideoSections). Every top-level
-// studio section is registered here, in content order, so the original
+// studio section is registered here, in audio input-to-output then
+// video source-to-output content order, so the original
 // settings rules apply uniformly: sidebar sub-items, scroll-spy, settings
 // search and section deep links all resolve through this registry instead
 // of a parallel in-content navigation. Desktop-only: the tab talks to the
@@ -40,28 +41,16 @@ function studioSection(
 
 export const studioSections: ReadonlyArray<SectionDefinition> = [
 	studioSection(
-		'studio-discord',
-		msg({message: 'Discord', comment: 'Studio settings section label.'}),
-		msg({message: 'トークン・招待・通知はDiscord設定へ。', comment: 'Settings section description. One-line summary.'}),
-		['Discord', 'Bot', 'トークン', 'token', '招待', '通知'],
-	),
-	studioSection(
 		'studio-audio-share',
-		msg({message: 'DAW出力・オーディオ共有', comment: 'Studio settings section label.'}),
-		msg({message: 'DAW・アプリ音声を入力して共有。', comment: 'Settings section description. One-line summary.'}),
+		msg({message: 'DAW・アプリ入力', comment: 'Studio settings section label.'}),
+		msg({message: 'DAW・アプリ音声の入力。', comment: 'Settings section description. One-line summary.'}),
 		['DAW', 'オーディオ共有', 'audio share', 'ループバック', 'loopback', 'ASIO', 'アプリ音声'],
 	),
 	studioSection(
-		'studio-screen-share',
-		msg({message: '画面共有', comment: 'Studio settings section label.'}),
-		msg({message: '開始はピッカー。ここは範囲・共有先。', comment: 'Settings section description. One-line summary.'}),
-		['画面共有', 'screen share', 'キャプチャ', 'capture', '範囲', 'region', 'カメラ'],
-	),
-	studioSection(
-		'studio-mixer',
-		msg({message: 'ミキサー', comment: 'Studio settings section label.'}),
-		msg({message: '通話ミキサーと共通設定。', comment: 'Settings section description. One-line summary.'}),
-		['ミキサー', 'mixer', 'フェーダー', 'パン', 'センド', 'send', 'ルーティング', 'プリアンプ'],
+		'studio-shared-inputs',
+		msg({message: '共有インプット', comment: 'Studio settings section label.'}),
+		msg({message: '入力毎の形式・無音・DAWペア。', comment: 'Settings section description. One-line summary.'}),
+		['共有インプット', 'shared input', 'チャンネルペア', 'レイテンシ', '無音'],
 	),
 	studioSection(
 		'studio-vst3',
@@ -70,16 +59,46 @@ export const studioSections: ReadonlyArray<SectionDefinition> = [
 		['VST3', 'プラグイン', 'plugin', 'WaveShell', 'Waves', 'インサート', 'insert', 'EQ', 'ゲート', 'gate'],
 	),
 	studioSection(
+		'studio-mixer',
+		msg({message: 'ミキサー', comment: 'Studio settings section label.'}),
+		msg({message: '通話ミキサーと共通設定。', comment: 'Settings section description. One-line summary.'}),
+		['ミキサー', 'mixer', 'フェーダー', 'パン', 'センド', 'send', 'ルーティング', 'プリアンプ'],
+	),
+	studioSection(
 		'studio-routing',
 		msg({message: 'ルーティング', comment: 'Studio settings section label.'}),
 		msg({message: '入力×出力の俯瞰。バス音量はミキサー。', comment: 'Settings section description. One-line summary.'}),
 		['ルーティング', 'routing', 'マトリクス', 'matrix', 'バス', 'bus'],
 	),
 	studioSection(
-		'studio-shared-inputs',
-		msg({message: '共有インプット', comment: 'Studio settings section label.'}),
-		msg({message: '入力毎のモノ／ステレオ。', comment: 'Settings section description. One-line summary.'}),
-		['共有インプット', 'shared input', 'チャンネルペア', 'レイテンシ', '無音'],
+		'studio-quality',
+		msg({message: '音声出力', comment: 'Studio settings section label.'}),
+		msg({message: '音声ビットレート。', comment: 'Settings section description. One-line summary.'}),
+		['音声出力', 'audio output', 'ビットレート', 'bitrate', 'シーン画質'],
+	),
+	studioSection(
+		'studio-tracks',
+		msg({message: '出力・トラック割当', comment: 'Studio settings section label.'}),
+		msg({message: '共有先・トラック・送信。', comment: 'Settings section description. One-line summary.'}),
+		['出力', 'output', 'トラック', 'track', 'オーディオ共有', 'audio share', '共有先', 'ステレオ確認', 'stereo'],
+	),
+	studioSection(
+		'studio-discord',
+		msg({message: 'Discord', comment: 'Studio settings section label.'}),
+		msg({message: 'Discord出力・設定への入口。', comment: 'Settings section description. One-line summary.'}),
+		['Discord', 'Bot', 'トークン', 'token', '招待', '通知'],
+	),
+	studioSection(
+		'studio-test',
+		msg({message: 'テスト', comment: 'Studio settings section label.'}),
+		msg({message: 'セルフ／ステレオ確認。', comment: 'Settings section description. One-line summary.'}),
+		['テスト', 'test', 'セルフテスト', 'self test', 'ステレオ', 'トーン'],
+	),
+	studioSection(
+		'studio-screen-share',
+		msg({message: '画面共有', comment: 'Studio settings section label.'}),
+		msg({message: '開始はピッカー。範囲・シーン。', comment: 'Settings section description. One-line summary.'}),
+		['画面共有', 'screen share', 'キャプチャ', 'capture', '範囲', 'region', 'カメラ'],
 	),
 	studioSection(
 		'studio-scene',
@@ -92,23 +111,5 @@ export const studioSections: ReadonlyArray<SectionDefinition> = [
 		msg({message: '低スペック', comment: 'Studio settings section label.'}),
 		msg({message: '品質ティア・自動降格。', comment: 'Settings section description. One-line summary.'}),
 		['低スペック', 'low spec', '品質ティア', 'quality tier', '負荷'],
-	),
-	studioSection(
-		'studio-quality',
-		msg({message: 'シーン画質', comment: 'Studio settings section label.'}),
-		msg({message: '上限はティア。通常画質はビデオ設定。', comment: 'Settings section description. One-line summary.'}),
-		['画質', 'quality', 'ビットレート', 'bitrate', 'fps', '解像度'],
-	),
-	studioSection(
-		'studio-tracks',
-		msg({message: 'トラック割当', comment: 'Studio settings section label.'}),
-		msg({message: 'トラック上限・無音警告・電源。', comment: 'Settings section description. One-line summary.'}),
-		['トラック', 'track', 'ステレオ確認', 'stereo'],
-	),
-	studioSection(
-		'studio-test',
-		msg({message: 'テスト', comment: 'Studio settings section label.'}),
-		msg({message: 'セルフ／ステレオ確認。', comment: 'Settings section description. One-line summary.'}),
-		['テスト', 'test', 'セルフテスト', 'self test', 'ステレオ', 'トーン'],
 	),
 ];
