@@ -30,6 +30,49 @@ export interface DiscoveredPlugin {
 	readonly moduleName?: string;
 	/** True when the module is a Waves WaveShell containing many plugins. */
 	readonly isWaveShell?: boolean;
+	readonly vendor?: string | null;
+	readonly version?: string | null;
+	readonly subCategories?: string | null;
+	readonly sdkVersion?: string | null;
+	readonly authorization?: PluginAuthorizationInfo;
+}
+
+/** License/authorization state as far as it can be read without
+ * bypassing any DRM. VST3 itself has no standard license API, so
+ * most plugins report 'unknown' until they load or fail; Waves
+ * licenses live in Waves Central / the plugin's own UI. */
+export interface PluginAuthorizationInfo {
+	readonly status: 'unknown' | 'authorized' | 'unauthorized' | 'error';
+	readonly source: string;
+	readonly detail: string;
+	readonly guidance: string;
+}
+
+export function pluginAuthorizationInfo(plugin: {
+	readonly name: string;
+	readonly isWaveShell?: boolean;
+	readonly vendor?: string | null;
+	scanError?: string | null;
+}): PluginAuthorizationInfo {
+	const error = plugin.scanError ?? '';
+	if (/licen[cs]e|authori[sz]|activation|activate|expired|demo|trial|not authorized|unauthorized/i.test(error)) {
+		return {status: 'unauthorized', source: 'scan/load error', detail: error,
+			guidance: 'メーカーのライセンス管理アプリ（WavesはWaves Central）で認証し、再スキャンしてください。認証の回避は行いません。'};
+	}
+	if (error) return {status: 'error', source: 'scan/load error', detail: error,
+		guidance: 'エラーを確認し、プラグインを再インストール／再スキャンしてください。'};
+	if (plugin.isWaveShell || /waves/i.test(plugin.vendor ?? '')) {
+		return {status: 'unknown', source: 'WaveShell (no license API)',
+			detail: 'VST3標準にライセンス照会APIは無く、WaveShellから認証状態は読めません。',
+			guidance: 'Waves CentralでライセンスがこのPCに割り当てられているか確認してください。未認証の場合はプラグイン画面（ポップアップ）に案内が表示されます。'};
+	}
+	return {status: 'unknown', source: 'VST3 factory/moduleinfo',
+		detail: 'VST3標準にライセンス照会APIは無いため、読み込み成功／失敗とプラグイン画面の表示が正です。',
+		guidance: '未認証の場合はメーカーのライセンス管理アプリで認証し、ポップアップ画面の案内に従ってください。'};
+}
+
+export function withAuthorizationInfo<T extends DiscoveredPlugin & {scanError?: string | null}>(plugin: T): T {
+	return {...plugin, authorization: pluginAuthorizationInfo(plugin)};
 }
 
 /** WaveShell modules bundle many Waves plugins in one .vst3 file. */
@@ -47,6 +90,10 @@ export interface ScannedPluginClass {
 	readonly cid?: string | null;
 	readonly name?: string | null;
 	readonly category?: string | null;
+	readonly vendor?: string | null;
+	readonly version?: string | null;
+	readonly subCategories?: string | null;
+	readonly sdkVersion?: string | null;
 }
 
 /**
@@ -65,7 +112,7 @@ export function expandScannedPluginClasses(
 	);
 	const moduleName = moduleBaseName(plugin.path);
 	const isWaveShell = isWaveShellModule(plugin.path);
-	if (audio.length === 0) return [{...plugin, moduleName, isWaveShell}];
+	if (audio.length === 0) return [withAuthorizationInfo({...plugin, moduleName, isWaveShell})];
 	const seen = new Set<string>();
 	const expanded: Array<DiscoveredPlugin> = [];
 	for (const entry of audio) {
@@ -73,14 +120,18 @@ export function expandScannedPluginClasses(
 		const key = `${plugin.path}|${classId ?? entry.name ?? ''}`;
 		if (seen.has(key)) continue;
 		seen.add(key);
-		expanded.push({
+		expanded.push(withAuthorizationInfo({
 			name: entry.name?.trim() ? entry.name : plugin.name,
 			path: plugin.path,
 			classId,
 			category: entry.category ?? 'Audio Module Class',
 			moduleName,
 			isWaveShell,
-		});
+			vendor: entry.vendor ?? plugin.vendor ?? null,
+			version: entry.version ?? plugin.version ?? null,
+			subCategories: entry.subCategories ?? plugin.subCategories ?? null,
+			sdkVersion: entry.sdkVersion ?? plugin.sdkVersion ?? null,
+		}));
 	}
 	return expanded.sort((a, b) => a.name.localeCompare(b.name));
 }
@@ -166,12 +217,16 @@ function readModuleClasses(bundlePath: string): Array<ScannedPluginClass> {
 	]) {
 		try {
 			const parsed = JSON.parse(fs.readFileSync(candidate, 'utf8')) as {
-				Classes?: Array<{CID?: string; Category?: string; Name?: string}>;
+				Vendor?: string; Version?: string;
+				Classes?: Array<{CID?: string; Category?: string; Name?: string; Vendor?: string; Version?: string; SubCategories?: string | Array<string>}>;
 			};
 			const classes = (parsed.Classes ?? []).map((entry) => ({
 				classId: entry.CID ?? null,
 				category: entry.Category ?? null,
 				name: entry.Name ?? null,
+				vendor: entry.Vendor ?? parsed.Vendor ?? null,
+				version: entry.Version ?? parsed.Version ?? null,
+				subCategories: Array.isArray(entry.SubCategories) ? entry.SubCategories.join('|') : entry.SubCategories ?? null,
 			}));
 			if (classes.length > 0) return classes;
 		} catch {
