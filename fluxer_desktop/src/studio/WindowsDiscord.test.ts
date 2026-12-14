@@ -51,7 +51,7 @@ describe('Windows endpoint classification', () => {
 });
 
 describe('DAW出力共有 preset', () => {
-	it('routes DAW share to live/discord and never to the voice call', () => {
+	it('routes DAW share to Live bus -> Out·Live (Master OUT to Fluxer+Discord), never Voice', () => {
 		const endpoint = classifyWindowsEndpoint({id: 'c', name: 'Loopback 1-2 (RME Fireface UCX)', channels: 2});
 		const profile = applyDawSharePreset(defaultStudioProfile(), endpoint);
 		expect(profile.dawShare.deviceId).toBe('c');
@@ -60,9 +60,11 @@ describe('DAW出力共有 preset', () => {
 		// re-selection only updates the device label.
 		expect(profile.sources.find((s) => s.id === 'daw-share')?.name).toBe('DAW Share');
 		expect(profile.routes.some((r) => r.fromId === 'daw-share' && r.toId === 'fluxer-voice')).toBe(false);
-		// Discord sending is explicit-action only: preset preserves the
-		// default disabled state instead of force-enabling it.
-		expect(profile.routes.find((r) => r.id === 'route-live-discord')?.enabled).toBe(false);
+		// No Discord route exists: Master OUT feeds Discord.
+		expect(profile.routes.some((r) => r.toId === 'discord-bot')).toBe(false);
+		expect(profile.routes).toContainEqual(
+			expect.objectContaining({fromId: 'live-bus', toId: 'master-in', masterDestination: 'fluxer-live'}),
+		);
 		// Idempotent
 		const again = applyDawSharePreset(profile, endpoint);
 		expect(again.routes).toHaveLength(profile.routes.length);
@@ -364,7 +366,7 @@ describe('mandatory audio policy', () => {
 	});
 
 	it('publish plan is 48kHz stereo, forceStereo, DTX off, APM off on mix', () => {
-		const plan = publishPlan(true);
+		const plan = publishPlan();
 		expect(plan.sampleRate).toBe(48000);
 		expect(plan.forceStereo).toBe(true);
 		expect(plan.dtx).toBe(false);
@@ -372,7 +374,6 @@ describe('mandatory audio policy', () => {
 		expect(plan.mixTrackConstraints.noiseSuppression).toBe(false);
 		expect(plan.mixTrackConstraints.autoGainControl).toBe(false);
 		expect(plan.trackLayout).toBe('separate');
-		expect(publishPlan(false).trackLayout).toBe('single-bus');
 	});
 
 	it('keeps plugin paths portable-relative', () => {
