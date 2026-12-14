@@ -37,6 +37,14 @@ export {
 	mixerPanelMaxHeightPx,
 	mixerPanelMinHeightPx,
 } from '@app/features/voice/components/mixer/MixerHistory';
+import {
+	AUDIO_SHARE_OUTPUT_GROUPS,
+	audioShareOutputCandidates,
+	audioShareOutputValue,
+	parseAudioShareOutput,
+	toAudioShareOutputSelection,
+	type AudioShareOutputCandidate,
+} from '@app/features/voice/components/mixer/AudioShareOutput';
 import Keybind from '@app/features/input/state/InputKeybind';
 import {observeDynamicDisplay} from '@app/features/voice/studio/DynamicDisplayVisibility';
 import {applyProfilePatch, flushDeferredProfileSave, profilePatch, saveProfilePatch} from '@app/features/voice/studio/ProfilePatch';
@@ -163,6 +171,8 @@ interface StudioProfile {
 		legacyMixerVcaGainDb?: Record<string, number>;
 		mixerFrozenInsertEnabled?: Record<string, boolean> | null;
 		audioShareEnabled?: boolean;
+		/** Designated output shared as screen share without video. */
+		audioShareOutput?: unknown;
 		audioShareDestination?: 'fluxer' | 'discord' | 'both';
 		[key: string]: unknown;
 	};
@@ -439,6 +449,29 @@ const MixerHistoryButtons = observer(
 
 function StudioMixerPanel() {
 	const [profile, setProfile] = useState<StudioProfile | null>(null);
+	// Designated-output candidates for audio share (output device /
+	// app output / IF loopback pair), enumerated through the same
+	// listShareInputs API as the strip I/O selectors.
+	const [audioShareOutputs, setAudioShareOutputs] = useState<Array<AudioShareOutputCandidate> | null>(null);
+	useEffect(() => {
+		let cancelled = false;
+		const api = (window as unknown as {fluxerStudio?: {listShareInputs?: () => Promise<unknown>}}).fluxerStudio;
+		if (api == null || typeof api.listShareInputs !== 'function') {
+			setAudioShareOutputs([]);
+			return;
+		}
+		void api
+			.listShareInputs()
+			.then((raw) => {
+				if (!cancelled) setAudioShareOutputs(audioShareOutputCandidates(raw));
+			})
+			.catch(() => {
+				if (!cancelled) setAudioShareOutputs([]);
+			});
+		return () => {
+			cancelled = true;
+		};
+	}, []);
 	const [status, setStatus] = useState<EngineStatus | null>(null);
 	const [error, setError] = useState<string | null>(null);
 	const [problems, setProblems] = useState<Array<string>>([]);
@@ -977,22 +1010,78 @@ function StudioMixerPanel() {
 				<span className={styles.resizeGrip} aria-hidden="true" data-flx="voice.mixer.resize-grip" />
 			</div>
 			<header className={styles.header} data-flx="voice.mixer.header">
-				{profile != null && (
-					<ToggleButton
-						active={profile.settings.audioShareEnabled === true}
-						label={
-							profile.settings.audioShareEnabled === true
-								? 'Audio ●'
-								: 'Audio'
-						}
-						title="音声共有を開始／停止（直接出力・マスター経由なし）"
-						onClick={() =>
-							edit((draft) => {
-								draft.settings.audioShareEnabled = draft.settings.audioShareEnabled !== true;
-							}, true)
-						}
-					/>
-				)}
+				{profile != null && (() => {
+					const designated = parseAudioShareOutput(profile.settings.audioShareOutput);
+					const designatedValue = audioShareOutputValue(designated);
+					const candidates = audioShareOutputs ?? [];
+					const designatedInList = candidates.some(
+						(candidate) => audioShareOutputValue(candidate) === designatedValue,
+					);
+					return (
+						<>
+							<ToggleButton
+								active={profile.settings.audioShareEnabled === true && designated != null}
+								label={
+									profile.settings.audioShareEnabled === true && designated != null
+										? 'Audio ●'
+										: 'Audio'
+								}
+								title={
+									designated == null
+										? '音声共有: 右で共有するアウトプットを指定してください（画面共有・画面なし）'
+										: `音声共有を開始／停止: ${designated.name} を画面共有（画面なし）で直接共有（ルーティング・マスター・PTT経由なし）`
+								}
+								onClick={() =>
+									edit((draft) => {
+										draft.settings.audioShareEnabled = draft.settings.audioShareEnabled !== true;
+									}, true)
+								}
+							/>
+							<select
+								className={clsx(styles.select, styles.audioShareOutputSelect)}
+								aria-label="音声共有で共有するアウトプット"
+								title="音声共有で共有するアウトプット（出力デバイス／アプリ出力／IFループバック入力）。画面共有（画面なし）で直接共有します"
+								value={designatedValue}
+								disabled={audioShareOutputs == null}
+								onChange={(event) => {
+									const chosen = candidates.find(
+										(candidate) => audioShareOutputValue(candidate) === event.target.value,
+									);
+									edit((draft) => {
+										draft.settings.audioShareOutput =
+											chosen == null ? null : toAudioShareOutputSelection(chosen);
+									}, true);
+								}}
+								data-flx="voice.mixer.audio-share-output"
+							>
+								<option value="" data-flx="voice.mixer.audio-share-output-option">
+									{audioShareOutputs == null ? '…' : 'アウトプット未指定'}
+								</option>
+								{designated != null && !designatedInList && (
+									<option value={designatedValue} data-flx="voice.mixer.audio-share-output-option">
+										{designated.name}（一覧に未検出）
+									</option>
+								)}
+								{AUDIO_SHARE_OUTPUT_GROUPS.map(([group, label]) => (
+									<optgroup key={group} label={label} data-flx="voice.mixer.audio-share-output-group">
+										{candidates
+											.filter((candidate) => candidate.group === group)
+											.map((candidate) => (
+												<option
+													key={audioShareOutputValue(candidate)}
+													value={audioShareOutputValue(candidate)}
+													data-flx="voice.mixer.audio-share-output-option"
+												>
+													{candidate.name}
+													{candidate.hearsExclusiveDaw ? ' ★' : ''}
+												</option>
+											))}
+									</optgroup>
+								))}
+							</select>
+						</>
+					);
+				})()}
 				<span className={styles.engineStatus} role="status" aria-label={status?.running ? 'エンジン稼働中' : 'エンジン停止中'} title={status?.running ? 'エンジン稼働中（レイテンシはマスタートラック上部）' : 'エンジン停止中'} data-flx="voice.mixer.engine-status">
 					{status?.running ? '●' : '○'}
 				</span>
