@@ -950,36 +950,6 @@
 	background-color: transparent;
 }
 
-.updateIconButton {
-	composes: iconButton;
-	color: var(--channel-header-update-icon-color);
-	background-color: transparent;
-	position: relative;
-}
-
-.updateIcon {
-	height: 1.5rem;
-	width: 1.5rem;
-}
-
-.updateIconSpinning {
-	composes: updateIcon;
-	animation: updateIconSpin 1s linear infinite;
-}
-
-@keyframes updateIconSpin {
-	to {
-		transform: rotate(360deg);
-	}
-}
-
-@media (prefers-reduced-motion: reduce) {
-	.updateIconSpinning {
-		animation: none;
-		opacity: 0.6;
-	}
-}
-
 .iconButtonMobile {
 	display: flex;
 	align-items: center;
