@@ -140,15 +140,30 @@ function formatGamepadButton(i18n: I18n, button: number): string {
 	return descriptor ? i18n._(descriptor) : i18n._(GAMEPAD_BUTTON_DESCRIPTOR, {button});
 }
 
+function singleModifierKeyName(i18n: I18n, combo: KeyCombo): string | null {
+	const flags = [combo.shift, combo.ctrl, combo.ctrlOrMeta, combo.alt, combo.meta].filter(Boolean).length;
+	if (flags !== 1) return null;
+	if (combo.shift) return isMacPlatform() ? '⇧' : i18n._(SHIFT_KEY_DESCRIPTOR);
+	if (combo.ctrl) return isMacPlatform() ? CONTROL_KEY_SYMBOL : i18n._(CTRL_DESCRIPTOR);
+	if (combo.ctrlOrMeta) return isMacPlatform() ? '⌘' : i18n._(CTRL_DESCRIPTOR);
+	if (combo.alt) return isMacPlatform() ? '⌥' : i18n._(ALT_DESCRIPTOR);
+	if (combo.meta) return isMacPlatform() ? '⌘' : i18n._(WIN_DESCRIPTOR);
+	return null;
+}
+
 function formatBothSidesModifier(i18n: I18n, combo: KeyCombo): Array<string> | null {
-	let keyName: string | null = null;
-	if (combo.shift) keyName = i18n._(SHIFT_KEY_DESCRIPTOR);
-	else if (combo.ctrl) keyName = isMacPlatform() ? CONTROL_KEY_SYMBOL : i18n._(CTRL_DESCRIPTOR);
-	else if (combo.ctrlOrMeta) keyName = isMacPlatform() ? '⌘' : i18n._(CTRL_DESCRIPTOR);
-	else if (combo.alt) keyName = isMacPlatform() ? '⌥' : i18n._(ALT_DESCRIPTOR);
-	else if (combo.meta) keyName = isMacPlatform() ? '⌘' : i18n._(WIN_DESCRIPTOR);
+	const keyName = singleModifierKeyName(i18n, combo);
 	if (!keyName) return null;
 	return [i18n._(LEFT_KEY_DESCRIPTOR, {keyName}), i18n._(RIGHT_KEY_DESCRIPTOR, {keyName})];
+}
+
+/** Side-specific modifier-only name, e.g. 右Ctrl / Right Ctrl. */
+function formatSideModifier(i18n: I18n, combo: KeyCombo): Array<string> | null {
+	if (!combo.modifierOnly || combo.bothSides || !combo.modifierSide) return null;
+	const keyName = singleModifierKeyName(i18n, combo);
+	if (!keyName) return null;
+	const descriptor = combo.modifierSide === 'right' ? RIGHT_KEY_DESCRIPTOR : LEFT_KEY_DESCRIPTOR;
+	return [i18n._(descriptor, {keyName})];
 }
 
 export function formatKeyCombo(i18n: I18n, combo: KeyCombo): string {
@@ -161,6 +176,8 @@ export function formatKeyComboParts(i18n: I18n, combo: KeyCombo): Array<string> 
 		const formatted = formatBothSidesModifier(i18n, combo);
 		if (formatted) return formatted;
 	}
+	const sideFormatted = formatSideModifier(i18n, combo);
+	if (sideFormatted) return sideFormatted;
 	if (combo.ctrl) {
 		parts.push(isMacPlatform() ? CONTROL_KEY_SYMBOL : i18n._(CTRL_DESCRIPTOR));
 	} else if (combo.ctrlOrMeta) {
