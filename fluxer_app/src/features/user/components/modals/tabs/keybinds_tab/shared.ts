@@ -25,6 +25,9 @@ export const FEATURED_CUSTOM_KEYBIND_ACTIONS: ReadonlyArray<KeybindCommand> = [
 	'voice_toggle_vad',
 	'voice_toggle_camera',
 	'voice_switch_channel',
+	'studio_toggle_mixer',
+	'studio_open_settings',
+	'studio_toggle_discord_mode',
 	'nav_history_back',
 	'nav_history_forward',
 ];
@@ -37,6 +40,7 @@ export const DEFAULT_KEYBIND_SECTIONS: ReadonlyArray<KeybindSection> = [
 	'voice_and_video',
 	'accounts',
 	'misc',
+	'studio',
 ];
 const SECTION_DISPLAY_ORDER: Partial<Record<KeybindSection, ReadonlyArray<KeybindCommand>>> = {
 	messages: [
@@ -112,6 +116,7 @@ const SECTION_DISPLAY_ORDER: Partial<Record<KeybindSection, ReadonlyArray<Keybin
 		'nav_quick_switcher_accounts',
 	],
 	misc: ['misc_search', 'misc_open_context_menu', 'system_toggle_downloads'],
+	studio: ['studio_toggle_mixer', 'studio_open_settings', 'studio_toggle_discord_mode'],
 };
 const SHORTCUT_MERGE_PAIRS: ReadonlyArray<readonly [KeybindCommand, KeybindCommand]> = [
 	['message_reply_prev', 'message_reply_next'],
