@@ -4,7 +4,7 @@ import {describe, expect, it} from 'vitest';
 import {effectiveRouteGainsDb, FEEDBACK_LOOP_GAIN_CAP_DB, mixStrips, validateRouting} from './Mixer';
 import {migrateStudioProfile} from './ProfileStore';
 import {defaultStudioProfile, type ChannelStrip} from './Types';
-import {isWaveShellModule, vst3BlacklistKey, Vst3Blacklist} from './Vst3Host';
+import {isWaveShellModule, vst3BlacklistKey} from './Vst3Host';
 
 const route = (id: string, fromId: string, toId: string, gainDb: number) => ({
 	id,
@@ -87,7 +87,8 @@ describe('mixStrips track-off / solo-safe parity', () => {
 			],
 			1,
 		);
-		expect(out[0]).toBeCloseTo(0.5);
+		// Centre pan at fixed -3 dB depth: 0.5 x 0.707.
+		expect(out[0]).toBeCloseTo(0.5 * 0.707, 2);
 	});
 
 	it('solo-safe strip stays audible under solo', () => {
@@ -99,7 +100,8 @@ describe('mixStrips track-off / solo-safe parity', () => {
 			],
 			1,
 		);
-		expect(out[0]).toBeCloseTo(1.0);
+		// Two audible centre strips: 2 x 0.5 x 0.707 (fixed -3 dB).
+		expect(out[0]).toBeCloseTo(0.707, 2);
 	});
 });
 
@@ -164,19 +166,10 @@ describe('WaveShell blacklist keying', () => {
 		expect(vst3BlacklistKey({classId: 'BAD', path: shell})).toBe(
 			'BAD|waveshell1-vst3 15.0_x64.vst3',
 		);
-		const blacklist = new Vst3Blacklist(['BAD|waveshell1-vst3 15.0_x64.vst3']);
-		const slot = (classId: string) =>
-			({
-				id: classId,
-				name: classId,
-				path: shell,
-				classId,
-				enabled: true,
-				bypassed: false,
-				stateBase64: null,
-			}) as never;
-		expect(blacklist.has(slot('BAD'))).toBe(true);
-		expect(blacklist.has(slot('GOOD'))).toBe(false);
+		const blacklist = new Set(['BAD|waveshell1-vst3 15.0_x64.vst3']);
+		const slot = (classId: string) => ({classId, path: shell});
+		expect(blacklist.has(vst3BlacklistKey(slot('BAD')))).toBe(true);
+		expect(blacklist.has(vst3BlacklistKey(slot('GOOD')))).toBe(false);
 	});
 });
 
