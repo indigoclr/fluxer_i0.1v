@@ -64,8 +64,7 @@
 }
 
 .engineStatus {
-	flex: 1;
-	min-width: 8rem;
+	min-width: 3rem;
 	color: var(--mixer-text-muted);
 	font-size: 0.75rem;
 }
@@ -117,14 +116,6 @@
 	overflow-y: auto;
 }
 
-.viewRow {
-	display: flex;
-	flex-wrap: wrap;
-	align-items: center;
-	gap: 0.5rem;
-	padding: 0.375rem 0;
-	border-bottom: 0.0625rem solid var(--mixer-border);
-}
 
 .section {
 	padding: 0.5rem 0;
