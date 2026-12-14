@@ -6,6 +6,7 @@ import {dirname, join} from 'node:path';
 import {createChildLogger} from '@electron/common/Logger';
 import {IDLE_ACTIVITY, type ActivityState} from '@electron/studio/Activity';
 import {allInsertSlots, isBuiltinSlot, type StudioProfile} from '@electron/studio/Types';
+import {vst3BlacklistKey} from '@electron/studio/Vst3Host';
 import {lowSpecHooks, type MachineSpec, type QualityTier} from '@electron/studio/QualityTier';
 import {app} from 'electron';
 
@@ -164,6 +165,9 @@ export type StudioEngineEvent =
 	| {readonly type: 'editor-opened'; readonly slotId: string; readonly name: string; readonly visible: boolean; readonly diagnostics: string}
 	| {readonly type: 'editor-failed'; readonly slotId: string; readonly stage: string; readonly message: string}
 	| {readonly type: 'editor-closed'; readonly slotId: string; readonly x?: number; readonly y?: number}
+	| {readonly type: 'plugin-loading'; readonly slotId: string}
+	| {readonly type: 'editor-opening'; readonly slotId: string}
+	| {readonly type: 'plugin-state'; readonly slotId: string; readonly stateBase64: string}
 	| {readonly type: 'pong'};
 
 export interface StudioEngineStatus {
@@ -185,6 +189,9 @@ export interface StudioEngineStatus {
 	readonly monitorMode: boolean;
 	/** True while activity demands the engine (call/live/Discord/UI). */
 	readonly desiredRunning: boolean;
+	/** Slots temporarily bypassed after repeated unknown crashes
+	 * (runtime isolation only; never written to the profile). */
+	readonly isolatedSlotIds: ReadonlyArray<string>;
 	/** Why the engine is not running, or null while running/starting. */
 	readonly stopReason: string | null;
 }
@@ -527,11 +534,108 @@ export function parseEngineEvent(line: string): StudioEngineEvent | null {
 			return {type: 'editor-closed', slotId: str(raw.slotId),
 				...(typeof raw.x === 'number' ? {x: raw.x} : {}),
 				...(typeof raw.y === 'number' ? {y: raw.y} : {})};
+		case 'plugin-loading':
+			return {type: 'plugin-loading', slotId: str(raw.slotId)};
+		case 'editor-opening':
+			return {type: 'editor-opening', slotId: str(raw.slotId)};
+		case 'plugin-state': {
+			const state = str(raw.stateBase64);
+			// Size validation before it can reach the profile:
+			// 16 MiB binary cap => ~22.4M base64 chars.
+			if (state.length === 0 || state.length > 23_000_000 || !/^[A-Za-z0-9+/=\s]+$/.test(state)) {
+				return null;
+			}
+			return {type: 'plugin-state', slotId: str(raw.slotId), stateBase64: state};
+		}
 		case 'pong':
 			return {type: 'pong'};
 		default:
 			return null;
 	}
+}
+
+export interface CrashSuspectState {
+	readonly loadedSlotIds: ReadonlySet<string>;
+	readonly loadingSlotIds: ReadonlySet<string>;
+	readonly editorOpeningSlotIds: ReadonlySet<string>;
+	readonly openEditorSlotIds: ReadonlySet<string>;
+	readonly failedSlotIds: ReadonlySet<string>;
+	/** Latest chain diagnostics by slot id, when reported. */
+	readonly diagBySlotId?: ReadonlyMap<string, {loaded: boolean; bypassed: boolean; failed: boolean}>;
+}
+
+/**
+ * Crash culprit by elimination + breadcrumbs. Suspects are
+ * enabled, non-empty, external, non-bypassed, non-blacklisted,
+ * non-failed slots that are actually loaded / loading / opening
+ * an editor / editor-open in this engine process. A single
+ * editor-opening or loading breadcrumb names the culprit (crash
+ * during that operation); otherwise only a sole suspect is
+ * named. Anything else is unknown — never guess.
+ */
+export function identifyCrashCulprit(
+	profile: StudioProfile | null,
+	state: CrashSuspectState,
+): {culprit: string | null; suspects: Array<string>} {
+	if (profile == null) return {culprit: null, suspects: []};
+	const blacklist = new Set(profile.vst3Blacklist.map((entry) => entry.toLowerCase()));
+	const suspects = allInsertSlots(profile)
+		.filter((slot) => {
+			if (!slot.enabled || slot.empty === true || isBuiltinSlot(slot) || slot.bypassed) return false;
+			const key = vst3BlacklistKey(slot).toLowerCase();
+			if (blacklist.has(key)) return false;
+			if (slot.classId != null && blacklist.has(slot.classId.toLowerCase())) return false;
+			if (slot.classId == null && blacklist.has(slot.path.toLowerCase())) return false;
+			if (state.failedSlotIds.has(slot.id)) return false;
+			const diag = state.diagBySlotId?.get(slot.id);
+			if (diag != null && (diag.bypassed || diag.failed)) return false;
+			return (
+				state.loadedSlotIds.has(slot.id) ||
+				state.loadingSlotIds.has(slot.id) ||
+				state.editorOpeningSlotIds.has(slot.id) ||
+				state.openEditorSlotIds.has(slot.id) ||
+				diag?.loaded === true
+			);
+		})
+		.map((slot) => slot.id);
+	const opening = suspects.filter((id) => state.editorOpeningSlotIds.has(id));
+	if (opening.length === 1) return {culprit: opening[0] ?? null, suspects};
+	const loading = suspects.filter((id) => state.loadingSlotIds.has(id));
+	if (loading.length === 1) return {culprit: loading[0] ?? null, suspects};
+	if (suspects.length === 1) return {culprit: suspects[0] ?? null, suspects};
+	return {culprit: null, suspects};
+}
+
+/**
+ * Merge captured external plug-in state into a profile copy.
+ * Returns null when the slot is unknown/built-in/empty, the
+ * state is oversize/invalid, or it is unchanged (no save, no
+ * configure, no rebuild loop).
+ */
+export function mergePluginStateIntoProfile(
+	profile: StudioProfile,
+	slotId: string,
+	stateBase64: string,
+): StudioProfile | null {
+	if (
+		stateBase64.length === 0 ||
+		stateBase64.length > 23_000_000 ||
+		!/^[A-Za-z0-9+/=\s]+$/.test(stateBase64)
+	) {
+		return null;
+	}
+	const slot = allInsertSlots(profile).find((candidate) => candidate.id === slotId);
+	if (slot == null || slot.empty === true || isBuiltinSlot(slot)) return null;
+	if (slot.stateBase64 === stateBase64) return null;
+	const replace = (slots: StudioProfile['voiceFx']['vst3Slots']) =>
+		slots.map((candidate) =>
+			candidate.id === slotId ? {...candidate, stateBase64} : candidate,
+		);
+	return {
+		...profile,
+		voiceFx: {...profile.voiceFx, vst3Slots: replace(profile.voiceFx.vst3Slots)},
+		masterInserts: replace(profile.masterInserts ?? []),
+	};
 }
 
 export class StudioEngine {
@@ -594,6 +698,25 @@ export class StudioEngine {
 	 */
 	private lastConfigureProfile: StudioProfile | null = null;
 	private lastConfigureTier: QualityTier | null = null;
+	/** Monotonic configure sequence, separate from the persisted
+	 * profile revision: deferred drag edits configure before the
+	 * disk write bumps revision, and the engine graph plan keys
+	 * on this sequence so drags are audible immediately. */
+	private configureSequence = 0;
+	private lastConfigureFingerprint: string | null = null;
+	/** Crash-suspect tracking for this engine process. */
+	private loadedSlotIds = new Set<string>();
+	private loadingSlotIds = new Set<string>();
+	private editorOpeningSlotIds = new Set<string>();
+	private failedSlotIds = new Set<string>();
+	private diagBySlotId = new Map<string, {loaded: boolean; bypassed: boolean; failed: boolean}>();
+	/** Repeated unknown crashes isolate suspects at runtime. */
+	private unknownCrashCount = 0;
+	private isolatedSlotIds = new Set<string>();
+	private isolationVersion = 0;
+	private lastConfigureIsolationVersion = -1;
+	/** Async spawn failure (ENOENT/EACCES) for the current child. */
+	private spawnFailed = false;
 	/** Auto-degraded tier from main-process pressure sampling. */
 	private tierOverride: QualityTier | null = null;
 	/** Runtime machine detection (main process); never persisted. */
@@ -668,6 +791,7 @@ export class StudioEngine {
 			activity: this.activity,
 			monitorMode: this.activity.studioUiVisible && !this.activity.inCall && !this.activity.liveSharing && !this.activity.discordSending,
 			desiredRunning: this.desiredRunning,
+			isolatedSlotIds: [...this.isolatedSlotIds],
 			stopReason:
 				this.child != null
 					? null
@@ -746,6 +870,17 @@ export class StudioEngine {
 		}
 	}
 
+	/**
+	 * Adopt a profile as the restart configure source without
+	 * sending configure (plug-in state capture: the running
+	 * engine already holds the live state, and reconfiguring
+	 * would only rebuild the graph plan; a restart must still
+	 * restore the captured state).
+	 */
+	public adoptProfile(profile: StudioProfile): void {
+		this.profile = profile;
+	}
+
 	/** Profile saved: reconfigure a running engine; never spawn just for a save. */
 	public configure(profile: StudioProfile): void {
 		this.profile = profile;
@@ -791,6 +926,7 @@ export class StudioEngine {
 		// before this call; a stale entry here is ignored for the
 		// editor path and the engine loads the slot on demand).
 		this.teardownRequested = false;
+		if (this.isolatedSlotIds.delete(slotId)) this.isolationVersion += 1;
 		this.editorHoldUntilMs = Date.now() + EDITOR_HOLD_MIN_MS;
 		// Pending until editor-opened/editor-failed: if this process
 		// dies (or is already stopping) the request is replayed on
@@ -909,49 +1045,68 @@ export class StudioEngine {
 	}
 
 	private sendConfigure(): void {
-		if (this.profile != null) {
-			if (
-				this.child != null &&
-				this.profile === this.lastConfigureProfile &&
-				this.tierOverride === this.lastConfigureTier
-			) {
-				return;
-			}
-			// ownProcessId: engine excludes Fluxer's own process tree
-			// from process-loopback capture (echo prevention).
-			// Low-spec real application: the engine receives the
-			// tier-capped meter fps and the resolved effective tier
-			// (auto-degradation included), never the raw user value
-			// alone. The stored profile is not mutated.
-			const hooks = lowSpecHooks(this.profile.settings, this.tierOverride ?? undefined, this.machineSpec);
-			const command = {
-				type: 'configure',
-				profile: {
-					...this.profile,
-					ownProcessId: process.pid,
-					settings: {
-						...this.profile.settings,
-						meterFps: hooks.meterFps,
-						effectiveQualityTier: hooks.effectiveTier,
-					},
-				},
-			};
-			const json = JSON.stringify(command);
-			// Identical configure would restart captures/reload plugins
-			// in the engine for nothing; skip it.
-			if (json === this.lastConfigureJson) {
-				this.lastConfigureProfile = this.profile;
-				this.lastConfigureTier = this.tierOverride;
-				return;
-			}
-			// Only remember it once actually written: a failed write
-			// (engine dying) must not dedupe the retry on the next
-			// process/report.
-			if (this.sendRaw(json)) {
-				this.lastConfigureJson = json;
-				this.lastConfigureProfile = this.profile;
-				this.lastConfigureTier = this.tierOverride;
-			}
+		if (this.profile == null) return;
+		if (
+			this.child != null &&
+			this.profile === this.lastConfigureProfile &&
+			this.tierOverride === this.lastConfigureTier &&
+			this.isolationVersion === this.lastConfigureIsolationVersion
+		) {
+			return;
+		}
+		// ownProcessId: engine excludes Fluxer's own process tree
+		// from process-loopback capture (echo prevention).
+		// Low-spec real application: the engine receives the
+		// tier-capped meter fps and the resolved effective tier
+		// (auto-degradation included), never the raw user value
+		// alone. The stored profile is not mutated. Runtime
+		// isolation (repeated unknown crashes) bypasses suspect
+		// slots in this copy only, never in the profile.
+		const hooks = lowSpecHooks(this.profile.settings, this.tierOverride ?? undefined, this.machineSpec);
+		const isolate = (slots: StudioProfile['voiceFx']['vst3Slots']) =>
+			slots.map((slot) =>
+				this.isolatedSlotIds.has(slot.id) && !slot.bypassed
+					? {...slot, bypassed: true}
+					: slot,
+			);
+		const profileForEngine = {
+			...this.profile,
+			ownProcessId: process.pid,
+			voiceFx: {...this.profile.voiceFx, vst3Slots: isolate(this.profile.voiceFx.vst3Slots)},
+			masterInserts: isolate(this.profile.masterInserts ?? []),
+			settings: {
+				...this.profile.settings,
+				meterFps: hooks.meterFps,
+				effectiveQualityTier: hooks.effectiveTier,
+			},
+		};
+		// Fingerprint = the configure content without the
+		// sequence. A changed fingerprint (drag tick, flush,
+		// isolation change) bumps the monotonic sequence, so the
+		// engine graph plan rebuilds even while the persisted
+		// revision is unchanged during deferPersist.
+		const fingerprint = JSON.stringify(profileForEngine);
+		if (fingerprint === this.lastConfigureFingerprint && this.lastConfigureJson != null) {
+			this.lastConfigureProfile = this.profile;
+			this.lastConfigureTier = this.tierOverride;
+			this.lastConfigureIsolationVersion = this.isolationVersion;
+			return;
+		}
+		this.configureSequence += 1;
+		const json = JSON.stringify({
+			type: 'configure',
+			configureSequence: this.configureSequence,
+			profile: profileForEngine,
+		});
+		// Only remember it once actually written: a failed write
+		// (engine dying) must not dedupe the retry on the next
+		// process/report.
+		if (this.sendRaw(json)) {
+			this.lastConfigureJson = json;
+			this.lastConfigureFingerprint = fingerprint;
+			this.lastConfigureProfile = this.profile;
+			this.lastConfigureTier = this.tierOverride;
+			this.lastConfigureIsolationVersion = this.isolationVersion;
 		}
 	}
 
@@ -968,6 +1123,7 @@ export class StudioEngine {
 		if (binaryPath == null) {
 			this.lastError = ENGINE_NOT_FOUND_ERROR;
 			logger.warn('Studio engine binary not found; studio audio unavailable');
+			this.scheduleSpawnRetry();
 			return false;
 		}
 		let child: ChildProcessWithoutNullStreams;
@@ -982,6 +1138,7 @@ export class StudioEngine {
 		} catch (error) {
 			this.lastError = `studio-engine の起動に失敗しました: ${error instanceof Error ? error.message : String(error)}`;
 			logger.warn('Failed to spawn studio engine', {binaryPath, message: this.lastError});
+			this.scheduleSpawnRetry();
 			return false;
 		}
 		this.child = child;
@@ -998,11 +1155,22 @@ export class StudioEngine {
 		this.lastSeqByBus.clear();
 		this.lastConfigureJson = null;
 		this.lastConfigureProfile = null;
+		this.lastConfigureFingerprint = null;
 		this.lastActivityJson = null;
+		this.spawnFailed = false;
+		this.loadedSlotIds.clear();
+		this.loadingSlotIds.clear();
+		this.editorOpeningSlotIds.clear();
+		this.failedSlotIds.clear();
+		this.diagBySlotId.clear();
 		child.stdout.on('data', (chunk: Buffer) => this.handlePcmChunk(chunk));
 		child.stderr.on('data', (chunk: Buffer) => this.handleStderrChunk(chunk));
 		child.stdin.on('error', () => undefined); // EPIPE on engine death is expected
 		child.on('error', (error) => {
+			// Spawn failure (ENOENT/EACCES/wrong arch) before
+			// ready: no plug-in ran, so no crash strike may be
+			// recorded for an innocent slot.
+			if (this.child === child && !this.ready) this.spawnFailed = true;
 			this.lastError = `studio-engine エラー: ${error.message}`;
 			logger.warn('Studio engine process error', {message: error.message});
 		});
@@ -1099,23 +1267,40 @@ export class StudioEngine {
 		this.killTimer.unref?.();
 	}
 
-	/**
-	 * The one enabled external slot that unambiguously caused an
-	 * engine crash, or null when elimination cannot name one.
-	 * Built-in inserts cannot crash the process and never count.
-	 */
-	private identifyCrashCulprit(): string | null {
-		if (this.profile == null) return null;
-		const suspects = allInsertSlots(this.profile).filter(
-			(slot) => slot.enabled && !isBuiltinSlot(slot),
-		);
-		if (suspects.length === 0) return null;
-		const editorSuspects = suspects.filter(
-			(slot) => this.openEditorSlotIds.has(slot.id) || this.pendingEditorSlotIds.has(slot.id),
-		);
-		if (editorSuspects.length === 1) return editorSuspects[0]?.id ?? null;
-		if (suspects.length === 1) return suspects[0]?.id ?? null;
-		return null;
+	private crashSuspects(): {culprit: string | null; suspects: Array<string>} {
+		return identifyCrashCulprit(this.profile, {
+			loadedSlotIds: this.loadedSlotIds,
+			loadingSlotIds: this.loadingSlotIds,
+			editorOpeningSlotIds: this.editorOpeningSlotIds,
+			openEditorSlotIds: this.openEditorSlotIds,
+			failedSlotIds: this.failedSlotIds,
+			diagBySlotId: this.diagBySlotId,
+		});
+	}
+
+	/** Restart with exponential backoff, bounded by the budget. */
+	private scheduleRestart(reason: string): void {
+		if (this.restartCount >= MAX_RESTARTS) {
+			this.lastError = `${reason} 再起動上限（${MAX_RESTARTS}回）に達したため停止しました。通話・共有を再開すると再試行します。`;
+			logger.warn('Studio engine restart budget exhausted');
+			this.openEditorSlotIds.clear();
+			this.pendingEditorSlotIds.clear();
+			return;
+		}
+		this.restartCount += 1;
+		const delay = Math.min(RESTART_BASE_DELAY_MS * 2 ** (this.restartCount - 1), RESTART_MAX_DELAY_MS);
+		this.clearRestartTimer();
+		this.restartTimer = setTimeout(() => {
+			this.restartTimer = null;
+			if (this.wantsEngine() && this.child == null) this.spawnEngine();
+		}, delay);
+		this.restartTimer.unref?.();
+	}
+
+	/** Spawn failure retry: same backoff/budget, no strike. */
+	private scheduleSpawnRetry(): void {
+		if (!this.wantsEngine() || this.child != null || this.restartTimer != null) return;
+		this.scheduleRestart(this.lastError ?? 'studio-engine の起動に失敗しました。');
 	}
 
 	private handleExit(child: ChildProcessWithoutNullStreams, code: number | null, signal: string | null): void {
@@ -1128,6 +1313,7 @@ export class StudioEngine {
 		this.silenceWarning = null;
 		this.lastConfigureJson = null;
 		this.lastConfigureProfile = null;
+		this.lastConfigureFingerprint = null;
 		this.lastActivityJson = null;
 		if (this.stableTimer != null) clearTimeout(this.stableTimer);
 		this.stableTimer = null;
@@ -1156,48 +1342,49 @@ export class StudioEngine {
 			}
 			return;
 		}
-		// Unexpected exit while wanted. A native plugin crash kills
-		// the engine process, so identification is by elimination
-		// only, never by suspicion: a culprit is named solely when
-		// exactly one enabled external slot could have done it (the
-		// only such slot, or the only one with an editor open /
-		// opening). With several suspects nothing is recorded —
-		// blacklisting unconfirmed slots falsely blacklisted every
-		// enabled plugin, incl. Waves, and blocked their editors.
-		// Watchdog/startup kills (killReason set) are hangs, not
-		// crashes, and never strike. The callback strikes first and
-		// blacklists only on a repeat, so one false strike retries
-		// the slot once; the restart then configures without a
-		// blacklisted slot (dry bypass) and the call survives.
+		// Unexpected exit while wanted. Identification is by
+		// elimination + breadcrumbs only (identifyCrashCulprit):
+		// loaded/non-bypassed/non-blacklisted/active suspects, a
+		// single editor-opening/loading breadcrumb, or a sole
+		// suspect. Watchdog/startup kills, clean exit 0 and spawn
+		// failures never strike. Repeated UNKNOWN crashes isolate
+		// the suspects at runtime (bypassed in configure only,
+		// never blacklisted in the profile) so the call survives;
+		// explicit editor open or 30 s stable clears isolation.
+		const spawnFailed = this.spawnFailed;
+		this.spawnFailed = false;
+		const cleanExit = code === 0 && signal == null;
 		const reason =
 			killReason ??
-			`studio-engine が予期せず終了しました (code=${code ?? 'null'}, signal=${signal ?? 'null'})`;
-		if (killReason == null) {
-			const culprit = this.identifyCrashCulprit();
+			(spawnFailed
+				? (this.lastError ?? 'studio-engine の起動に失敗しました。')
+				: `studio-engine が予期せず終了しました (code=${code ?? 'null'}, signal=${signal ?? 'null'})`);
+		if (killReason == null && !spawnFailed && !cleanExit) {
+			const {culprit, suspects} = this.crashSuspects();
 			if (culprit != null) {
+				this.unknownCrashCount = 0;
 				const strikeReason = `プラグインのクラッシュと特定しました（スロット ${culprit}）: ${reason}`;
 				logger.warn('Studio engine crash culprit identified', {slotId: culprit, code, signal});
 				const updated = this.callbacks.onBlacklistSlots?.([culprit], strikeReason);
 				if (updated != null) this.profile = updated;
+			} else if (suspects.length > 1) {
+				this.unknownCrashCount += 1;
+				logger.warn('Studio engine crash culprit unknown', {
+					suspects,
+					unknownCrashCount: this.unknownCrashCount,
+				});
+				if (this.unknownCrashCount >= 2) {
+					for (const slotId of suspects) this.isolatedSlotIds.add(slotId);
+					this.isolationVersion += 1;
+					logger.warn('Isolating crash suspects at runtime (not blacklisted)', {
+						isolatedSlotIds: [...this.isolatedSlotIds],
+					});
+				}
 			}
 		}
 		this.lastError = reason;
 		logger.warn('Studio engine exited unexpectedly', {code, signal, restartCount: this.restartCount});
-		if (this.restartCount >= MAX_RESTARTS) {
-			this.lastError = `${reason} 再起動上限（${MAX_RESTARTS}回）に達したため停止しました。通話・共有を再開すると再試行します。`;
-			logger.warn('Studio engine restart budget exhausted');
-			this.openEditorSlotIds.clear();
-			this.pendingEditorSlotIds.clear();
-			return;
-		}
-		this.restartCount += 1;
-		const delay = Math.min(RESTART_BASE_DELAY_MS * 2 ** (this.restartCount - 1), RESTART_MAX_DELAY_MS);
-		this.clearRestartTimer();
-		this.restartTimer = setTimeout(() => {
-			this.restartTimer = null;
-			if (this.wantsEngine() && this.child == null) this.spawnEngine();
-		}, delay);
-		this.restartTimer.unref?.();
+		this.scheduleRestart(reason);
 	}
 
 	private handleStderrChunk(chunk: Buffer): void {
@@ -1232,6 +1419,12 @@ export class StudioEngine {
 				this.stableTimer = setTimeout(() => {
 					this.stableTimer = null;
 					this.restartCount = 0;
+					this.unknownCrashCount = 0;
+					if (this.isolatedSlotIds.size > 0) {
+						this.isolatedSlotIds.clear();
+						this.isolationVersion += 1;
+						this.sendConfigure();
+					}
 				}, STABLE_AFTER_MS);
 				this.stableTimer.unref?.();
 				logger.info('Studio engine ready', {version: event.version, platform: event.platform});
@@ -1239,6 +1432,17 @@ export class StudioEngine {
 			}
 			case 'levels':
 				this.levels = mergeLevelsDiagnostics(this.levels, event);
+				if (event.chainSlots != null) {
+					for (const diag of event.chainSlots) {
+						this.diagBySlotId.set(diag.slotId, {
+							loaded: diag.loaded,
+							bypassed: diag.bypassed,
+							failed: diag.failed,
+						});
+						if (diag.loaded) this.loadedSlotIds.add(diag.slotId);
+						if (diag.failed) this.failedSlotIds.add(diag.slotId);
+					}
+				}
 				break;
 			case 'silence-warning':
 				this.silenceWarning = event.silent
@@ -1297,7 +1501,20 @@ export class StudioEngine {
 				}
 				break;
 			}
+			case 'plugin-loading':
+				this.loadingSlotIds.add(event.slotId);
+				break;
+			case 'editor-opening':
+				this.editorOpeningSlotIds.add(event.slotId);
+				break;
+			case 'plugin-state':
+				// Persisted by StudioIpc via onEvent; no engine
+				// state changes here (and no rebuild loop: the
+				// chain key excludes stateBase64).
+				break;
 			case 'load-failed': {
+				this.loadingSlotIds.delete(event.slotId);
+				this.failedSlotIds.add(event.slotId);
 				// Load/scan/licence failure is not a confirmed crash:
 				// show the reason, pass dry for that slot, and keep it
 				// selectable/retryable. Never blacklist from here.
@@ -1307,6 +1524,9 @@ export class StudioEngine {
 				break;
 			}
 			case 'plugin-loaded':
+				this.loadingSlotIds.delete(event.slotId);
+				this.failedSlotIds.delete(event.slotId);
+				this.loadedSlotIds.add(event.slotId);
 				logger.info('Studio engine plugin loaded', {slotId: event.slotId, name: event.name, classId: event.classId, path: event.path, diagnostics: event.diagnostics});
 				break;
 			case 'error':
@@ -1320,12 +1540,14 @@ export class StudioEngine {
 				// window the user is still looking at after two
 				// minutes. editor-closed releases the hold.
 				this.pendingEditorSlotIds.delete(event.slotId);
+				this.editorOpeningSlotIds.delete(event.slotId);
 				this.openEditorSlotIds.add(event.slotId);
 				this.editorHoldUntilMs = Date.now() + EDITOR_HOLD_MIN_MS;
 				this.clearShutdownTimer();
 				break;
 			case 'editor-closed':
 				this.openEditorSlotIds.delete(event.slotId);
+				this.editorOpeningSlotIds.delete(event.slotId);
 				this.pendingEditorSlotIds.delete(event.slotId);
 				if (!this.wantsEngine() && this.child != null) {
 					this.scheduleShutdown(this.powerGraceMs);
@@ -1337,6 +1559,7 @@ export class StudioEngine {
 				// Not retried automatically (no popup loop); the user
 				// reopens explicitly.
 				this.pendingEditorSlotIds.delete(event.slotId);
+				this.editorOpeningSlotIds.delete(event.slotId);
 				this.lastError = event.message;
 				logger.warn('Studio plugin editor failed', {slotId: event.slotId, stage: event.stage, message: event.message});
 				if (!this.wantsEngine() && this.child != null) {
