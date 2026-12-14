@@ -582,7 +582,7 @@
 	bottom: 0;
 	width: var(--settings-sidebar-subtree-line-width);
 	background: var(--settings-border-color);
-	border-radius: 999px;
+	border-radius: var(--radius-full);
 	z-index: 0;
 }
 .sidebarSubItems::before {
@@ -593,7 +593,7 @@
 	height: var(--active-height, 0);
 	width: var(--settings-sidebar-subtree-line-width);
 	background: var(--settings-sidebar-highlight);
-	border-radius: 999px;
+	border-radius: var(--radius-full);
 	z-index: 1;
 	transition:
 		top 0.25s cubic-bezier(0.4, 0, 0.2, 1),
@@ -709,7 +709,7 @@
 	flex: 0 0 auto;
 	width: 0.5rem;
 	height: 0.5rem;
-	border-radius: 999px;
+	border-radius: var(--radius-full);
 	background: var(--settings-category-accent);
 }
 .sidebarCategory .sidebarItemIcon {
@@ -725,6 +725,6 @@
 .sidebarItem:focus-visible,
 .sidebarSubItem:focus-visible,
 .closeButton:focus-visible {
-	outline: 0.125rem solid var(--accent-primary);
+	outline: 0.125rem solid var(--focus-primary, var(--brand-primary, var(--accent-primary)));
 	outline-offset: 0.0625rem;
 }
