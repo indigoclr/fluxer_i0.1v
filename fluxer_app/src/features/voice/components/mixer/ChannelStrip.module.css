@@ -1227,3 +1227,14 @@ button.slotEmpty:hover { background: #222224; color: var(--strip-muted); border-
 /* Per-channel clip lights above the meter bars (L/R separate). */
 .clipRow { position: absolute; top: -0.875rem; left: 50%; transform: translateX(-50%); display: flex; gap: 0.1875rem; }
 .clipRow .clipLight { position: static; transform: none; width: 0.5rem; height: 0.5rem; }
+.paramHero{display:flex;flex-direction:column;gap:.25rem}
+.paramGraph{width:100%;height:7rem;background:#1b1b1d;border:1px solid var(--strip-border)}
+.paramCurve{fill:none;stroke:var(--strip-ok);stroke-width:2}
+.paramGrid{stroke:rgba(255,255,255,.18)}
+.paramHandle{fill:#f5c518;stroke:#111;cursor:grab}
+.paramBand{fill:rgba(245,197,24,.25)}
+.paramCeiling{stroke:#e5392e;stroke-width:2}
+.paramMeters{display:flex;gap:.75rem;font-variant-numeric:tabular-nums;color:var(--strip-muted)}
+.paramClip{color:#e5392e;font-weight:800}
+.paramValue{width:4rem;background:#1b1b1d;color:inherit;border:1px solid var(--strip-border)}
+.paramUnit{width:1.5rem;color:var(--strip-muted)}
