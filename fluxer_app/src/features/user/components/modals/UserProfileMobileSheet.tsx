@@ -96,7 +96,6 @@ import {
 	ProhibitIcon,
 	UserMinusIcon,
 	UserPlusIcon,
-	VideoCameraIcon,
 } from '@phosphor-icons/react';
 import {observer} from 'mobx-react-lite';
 import type React from 'react';
@@ -354,10 +353,7 @@ const UserProfileMobileSheetContent: React.FC<UserProfileMobileSheetContentProps
 			);
 		};
 		const handleStartVoiceCall = async () => {
-			await CallUtils.startCallWithUser(i18n, user.id, {kind: 'voice'});
-		};
-		const handleStartVideoCall = async () => {
-			await CallUtils.startCallWithUser(i18n, user.id, {kind: 'video'});
+			await CallUtils.startCallWithUser(i18n, user.id);
 		};
 		const handleEmojiPress = (emoji: EmojiPressData) => {
 			setSelectedEmoji({
@@ -718,28 +714,6 @@ const UserProfileMobileSheetContent: React.FC<UserProfileMobileSheetContentProps
 																		data-flx="user.user-profile-mobile-sheet.user-profile-mobile-sheet-content.action-label--2"
 																	>
 																		<Trans>Voice call</Trans>
-																	</span>
-																</button>
-																<button
-																	type="button"
-																	onClick={handleStartVideoCall}
-																	className={styles.actionCard}
-																	data-flx="user.user-profile-mobile-sheet.user-profile-mobile-sheet-content.action-card.start-video-call.button"
-																>
-																	<div
-																		className={styles.actionIconContainerSecondary}
-																		data-flx="user.user-profile-mobile-sheet.user-profile-mobile-sheet-content.action-icon-container-secondary--2"
-																	>
-																		<VideoCameraIcon
-																			className={styles.actionIconSecondary}
-																			data-flx="user.user-profile-mobile-sheet.user-profile-mobile-sheet-content.action-icon-secondary--2"
-																		/>
-																	</div>
-																	<span
-																		className={styles.actionLabel}
-																		data-flx="user.user-profile-mobile-sheet.user-profile-mobile-sheet-content.action-label--3"
-																	>
-																		<Trans>Video call</Trans>
 																	</span>
 																</button>
 															</>
