@@ -47,6 +47,10 @@ fn factory_iid() -> Tuid {
     // IPluginFactory: 7A4D811C-5211-4A1F-AED9-D2EE0B43BF9F
     guid_bytes(0x7A4D811C, 0x5211, 0x4A1F, [0xAE, 0xD9, 0xD2, 0xEE, 0x0B, 0x43, 0xBF, 0x9F])
 }
+fn factory2_iid() -> Tuid {
+    // IPluginFactory2: 0007B650-F24B-4C0B-A464-EDB9F00B2ABB
+    guid_bytes(0x0007B650, 0xF24B, 0x4C0B, [0xA4, 0x64, 0xED, 0xB9, 0xF0, 0x0B, 0x2A, 0xBB])
+}
 fn iid_icomponent() -> Tuid {
     // IComponent: DECLARE_CLASS_IID (ivstcomponent.h)
     // 0xE831FF31, 0xF2D54301, 0x928EBBEE, 0x25697802
@@ -125,6 +129,30 @@ struct IPluginFactoryVTable {
         unsafe extern "system" fn(*mut c_void, *const Tuid, *const Tuid, *mut *mut c_void) -> Tresult,
 }
 
+#[repr(C)]
+struct PClassInfo2 {
+    cid: Tuid,
+    cardinality: i32,
+    category: [c_char; 32],
+    name: [c_char; 64],
+    class_flags: u32,
+    sub_categories: [c_char; 128],
+    vendor: [c_char; 64],
+    version: [c_char; 64],
+    sdk_version: [c_char; 64],
+}
+#[repr(C)]
+struct PFactoryInfo {
+    vendor: [c_char; 64],
+    url: [c_char; 256],
+    email: [c_char; 128],
+    flags: i32,
+}
+#[repr(C)]
+struct IPluginFactory2VTable {
+    factory: IPluginFactoryVTable,
+    get_class_info2: unsafe extern "system" fn(*mut c_void, i32, *mut PClassInfo2) -> Tresult,
+}
 #[repr(C)]
 struct IComponentVTable {
     unknown: FUnknownVTable,
@@ -556,9 +584,38 @@ pub fn scan_plugin(path: &str) -> Result<serde_json::Value, String> {
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| path.to_string());
     let is_waveshell = module_name.to_lowercase().contains("waveshell");
+    // Authorization-adjacent info that VST3 actually exposes:
+    // factory vendor/url/email + per-class vendor/version/
+    // subCategories via IPluginFactory2. There is no standard
+    // license-status API; Electron labels that honestly.
+    let (factory_vendor, factory_url) = unsafe {
+        let vtable = &**(factory.factory as *const *const IPluginFactoryVTable);
+        let mut info = PFactoryInfo { vendor: [0; 64], url: [0; 256], email: [0; 128], flags: 0 };
+        if (vtable.get_factory_info)(factory.factory, &mut info as *mut PFactoryInfo as *mut c_void) == K_RESULT_OK {
+            (c_string(&info.vendor), c_string(&info.url))
+        } else { (String::new(), String::new()) }
+    };
+    let factory2 = unsafe { query_interface(factory.factory, &factory2_iid()) };
     let classes: Vec<serde_json::Value> = factory_classes(&factory)
         .iter()
-        .map(|info| {
+        .enumerate()
+        .map(|(index, info)| {
+            let mut vendor = factory_vendor.clone();
+            let mut version = String::new();
+            let mut sub_categories = String::new();
+            let mut sdk_version = String::new();
+            if let Some(factory2) = factory2 {
+                unsafe {
+                    let vtable = &**(factory2 as *const *const IPluginFactory2VTable);
+                    let mut info2 = PClassInfo2 { cid: [0; 16], cardinality: 0, category: [0; 32], name: [0; 64], class_flags: 0, sub_categories: [0; 128], vendor: [0; 64], version: [0; 64], sdk_version: [0; 64] };
+                    if (vtable.get_class_info2)(factory2, index as i32, &mut info2) == K_RESULT_OK {
+                        if !c_string(&info2.vendor).is_empty() { vendor = c_string(&info2.vendor); }
+                        version = c_string(&info2.version);
+                        sub_categories = c_string(&info2.sub_categories);
+                        sdk_version = c_string(&info2.sdk_version);
+                    }
+                }
+            }
             serde_json::json!({
                 "classId": tuid_to_hex(&info.cid),
                 "category": c_string(&info.category),
@@ -566,14 +623,21 @@ pub fn scan_plugin(path: &str) -> Result<serde_json::Value, String> {
                 "path": path,
                 "moduleName": module_name,
                 "isWaveShell": is_waveshell,
+                "vendor": vendor,
+                "version": version,
+                "subCategories": sub_categories,
+                "sdkVersion": sdk_version,
             })
         })
         .collect();
+    if let Some(factory2) = factory2 { unsafe { release(factory2); } }
     unsafe {
         release(factory.factory);
         let _ = FreeLibrary(factory.module);
     }
     Ok(serde_json::json!({
+        "factoryVendor": factory_vendor,
+        "factoryUrl": factory_url,
         "path": path,
         "moduleName": module_name,
         "isWaveShell": is_waveshell,
@@ -594,6 +658,9 @@ pub struct EditorShared {
     editor_hwnd: Option<isize>,
     handler: *mut c_void,
     name: String,
+    slot_id: String,
+    always_on_top: bool,
+    position: Option<(i32, i32)>,
 }
 
 // COM pointers are only dereferenced under the shared Mutex or on
@@ -809,6 +876,9 @@ pub fn load_plugin(slot: &SlotConfig) -> Result<LoadedPlugin, String> {
                         editor_hwnd: None,
                         handler,
                         name: name.clone(),
+                        slot_id: slot.id.clone(),
+                        always_on_top: false,
+                        position: None,
                     })),
                     editor_thread: None,
                     restart_flags,
@@ -945,7 +1015,21 @@ impl WindowsPlugin {
         }
     }
 
-    pub fn open_editor(&mut self) -> Result<(), String> {
+    pub fn open_editor(&mut self, always_on_top: bool, position: Option<(i32, i32)>) -> Result<(), String> {
+        if let Ok(mut guard) = self.editor.lock() {
+            guard.always_on_top = always_on_top;
+            if position.is_some() { guard.position = position; }
+            if let Some(hwnd) = guard.editor_hwnd {
+                // Already open: focus it (multiple popups, one per slot).
+                unsafe {
+                    let hwnd = HWND(hwnd as *mut c_void);
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                    let _ = SetForegroundWindow(hwnd);
+                    apply_topmost(hwnd, always_on_top);
+                }
+                return Ok(());
+            }
+        }
         if self.editor_thread.as_ref().is_some_and(|thread| !thread.is_finished()) {
             return Ok(());
         }
@@ -961,6 +1045,25 @@ impl WindowsPlugin {
         self.editor_thread = Some(thread);
         Ok(())
     }
+    pub fn close_editor(&mut self) {
+        if let Ok(guard) = self.editor.lock() {
+            if let Some(hwnd) = guard.editor_hwnd {
+                unsafe { let _ = PostMessageW(HWND(hwnd as *mut c_void), WM_CLOSE, WPARAM(0), LPARAM(0)); }
+            }
+        }
+    }
+    pub fn set_always_on_top(&mut self, always_on_top: bool) {
+        if let Ok(mut guard) = self.editor.lock() {
+            guard.always_on_top = always_on_top;
+            if let Some(hwnd) = guard.editor_hwnd {
+                unsafe { apply_topmost(HWND(hwnd as *mut c_void), always_on_top); }
+            }
+        }
+    }
+}
+unsafe fn apply_topmost(hwnd: HWND, always_on_top: bool) {
+    let insert_after = if always_on_top { HWND_TOPMOST } else { HWND_NOTOPMOST };
+    let _ = SetWindowPos(hwnd, insert_after, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
 }
 
 /// Ensure the edit controller exists, is initialized, has the
@@ -1065,19 +1168,21 @@ fn editor_thread_main(shared: std::sync::Arc<std::sync::Mutex<EditorShared>>) {
             };
             RegisterClassW(&window_class);
             let title = wide(&format!("{} — VST3", guard.name));
+            let (pos_x, pos_y) = guard.position.unwrap_or((CW_USEDEFAULT, CW_USEDEFAULT));
+            let ex_style = if guard.always_on_top { WS_EX_TOPMOST } else { WINDOW_EX_STYLE::default() };
             let hwnd = match CreateWindowExW(
-                WINDOW_EX_STYLE::default(),
+                ex_style,
                 windows::core::PCWSTR(class_name.as_ptr()),
                 windows::core::PCWSTR(title.as_ptr()),
                 WS_OVERLAPPEDWINDOW | WS_VISIBLE,
-                CW_USEDEFAULT,
-                CW_USEDEFAULT,
+                pos_x,
+                pos_y,
                 width,
                 height,
                 None,
                 None,
                 instance,
-                None,
+                Some(Box::into_raw(Box::new(guard.slot_id.clone())) as *const c_void),
             ) {
                 Ok(hwnd) => hwnd,
                 Err(_) => {
@@ -1127,11 +1232,25 @@ unsafe extern "system" fn editor_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if message == WM_CREATE {
+        let create = &*(lparam.0 as *const CREATESTRUCTW);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, create.lpCreateParams as isize);
+        return LRESULT(0);
+    }
     if message == WM_CLOSE {
+        // Report final position so Electron remembers it per slot.
+        let slot_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut String;
+        let slot_id = if slot_ptr.is_null() { String::new() } else { (*slot_ptr).clone() };
+        let mut rect = RECT::default();
+        if GetWindowRect(hwnd, &mut rect).is_ok() {
+            eprintln!("{}", serde_json::json!({"type": "editor-closed", "slotId": slot_id, "x": rect.left, "y": rect.top}));
+        }
         let _ = DestroyWindow(hwnd);
         return LRESULT(0);
     }
     if message == WM_DESTROY {
+        let slot_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut String;
+        if !slot_ptr.is_null() { drop(Box::from_raw(slot_ptr)); SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0); }
         PostQuitMessage(0);
         return LRESULT(0);
     }
