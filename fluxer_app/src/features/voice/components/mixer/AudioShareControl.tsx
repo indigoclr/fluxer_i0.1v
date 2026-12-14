@@ -14,6 +14,7 @@
 
 import {
 	AUDIO_SHARE_OUTPUT_GROUPS,
+	audioShareCandidateLabel,
 	audioShareOutputCandidates,
 	audioShareOutputValue,
 	parseAudioShareOutput,
@@ -21,6 +22,7 @@ import {
 	type AudioShareOutputCandidate,
 	type AudioShareOutputSelection,
 } from '@app/features/voice/components/mixer/AudioShareOutput';
+import {isIoDetectErrorResponse} from '@app/features/voice/components/mixer/MasterIoDetect';
 import {useEffect, useState} from 'react';
 
 export type {AudioShareOutputCandidate, AudioShareOutputSelection};
@@ -40,20 +42,30 @@ export function useAudioShareOutputCandidates(
 	useEffect(() => {
 		if (!enabled) return;
 		let cancelled = false;
-		setCandidates(null);
 		const api = (window as unknown as {fluxerStudio?: {listShareInputs?: () => Promise<unknown>}})
 			.fluxerStudio;
 		if (api == null || typeof api.listShareInputs !== 'function') {
-			setCandidates([]);
+			// Retain the previous enumeration: a missing bridge on a
+			// re-open must not wipe a working candidate list.
+			setCandidates((previous) => previous ?? []);
 			return;
 		}
 		void api
 			.listShareInputs()
 			.then((raw) => {
-				if (!cancelled) setCandidates(audioShareOutputCandidates(raw));
+				if (cancelled) return;
+				const next = audioShareOutputCandidates(raw);
+				// IO-detect failure (error response, empty payload)
+				// retains the previous candidates instead of
+				// replacing them with an empty list.
+				if (isIoDetectErrorResponse(raw, next.length)) {
+					setCandidates((previous) => previous ?? []);
+					return;
+				}
+				setCandidates(next);
 			})
 			.catch(() => {
-				if (!cancelled) setCandidates([]);
+				if (!cancelled) setCandidates((previous) => previous ?? []);
 			});
 		return () => {
 			cancelled = true;
@@ -106,19 +118,9 @@ export function AudioShareOutputSelect({
 				onSelect(null);
 				return;
 			}
-			const selection = toAudioShareOutputSelection(chosen);
-			// Candidates carry no IF pair; re-selecting the same
-			// designated device keeps its saved pair instead of
-			// silently resetting capture to pair 1-2.
-			if (
-				designated != null &&
-				designated.id === selection.id &&
-				designated.group === selection.group &&
-				designated.channelPairStart != null
-			) {
-				selection.channelPairStart = designated.channelPairStart;
-			}
-			onSelect(selection);
+			// The candidate value carries its IF pair, so the
+			// selection persists exactly the pair the user picked.
+			onSelect(toAudioShareOutputSelection(chosen));
 			}}
 			data-flx={`${dataFlxPrefix}.audio-share-output`}
 		>
@@ -127,7 +129,11 @@ export function AudioShareOutputSelect({
 			</option>
 			{designated != null && !designatedInList && (
 				<option value={designatedValue} data-flx={`${dataFlxPrefix}.audio-share-output-option`}>
-					{designated.name}（一覧に未検出）
+					{designated.name}
+					{designated.group === 'capture' && (designated.channelPairStart ?? 0) > 0
+						? `（Ch ${(designated.channelPairStart ?? 0) + 1}-${(designated.channelPairStart ?? 0) + 2}）`
+						: ''}
+					（一覧に未検出）
 				</option>
 			)}
 			{AUDIO_SHARE_OUTPUT_GROUPS.map(([group, label]) => (
@@ -140,8 +146,7 @@ export function AudioShareOutputSelect({
 								value={audioShareOutputValue(candidate)}
 								data-flx={`${dataFlxPrefix}.audio-share-output-option`}
 							>
-								{candidate.name}
-								{candidate.hearsExclusiveDaw ? ' ★' : ''}
+								{audioShareCandidateLabel(candidate)}
 							</option>
 						))}
 				</optgroup>
