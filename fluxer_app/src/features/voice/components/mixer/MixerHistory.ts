@@ -116,10 +116,14 @@ export function sendSlotDisplayCount(occupied: number): number {
 // Mixer panel height limit: min(1600, 85vh, 100vh - 96px reserved).
 // The reserved strip keeps the drag handle + call bar reachable at any
 // persisted height; the minimum yields to the maximum on short
-// viewports so the reservation is never sacrificed.
+// viewports so the reservation is never sacrificed. The floor is
+// 80px — a quarter of the former 320px minimum (and below a quarter
+// of typical viewport heights) — so the split can shrink to a slim
+// strip; the header stays reachable and the strip bank scrolls
+// vertically inside whatever height remains, omitting no sections.
 // ---------------------------------------------------------------------------
 
-export const MIXER_PANEL_MIN_HEIGHT_PX = 320;
+export const MIXER_PANEL_MIN_HEIGHT_PX = 80;
 export const MIXER_PANEL_MAX_HEIGHT_PX = 1600;
 export const MIXER_PANEL_RESERVED_TOP_PX = 96;
 export const MIXER_PANEL_MAX_VIEWPORT_RATIO = 0.85;
