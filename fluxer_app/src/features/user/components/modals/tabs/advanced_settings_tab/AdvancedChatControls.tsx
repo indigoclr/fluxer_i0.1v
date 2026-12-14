@@ -18,7 +18,6 @@ import * as UserGuildSettingsCommands from '@app/features/user/commands/UserGuil
 import * as UserSettingsCommands from '@app/features/user/commands/UserSettingsCommands';
 import type {SearchEngineMode} from '@app/features/user/components/modals/tabs/chat_settings_tab/AddCustomSearchEngineModal';
 import {
-	ConvertEmoticonsControl,
 	KeepAttachmentsOnEmptyEditControl,
 } from '@app/features/user/components/modals/tabs/chat_settings_tab/ChatSettingsTabInputTab';
 import {
@@ -30,7 +29,6 @@ import {
 	TextSearchEnginesContent,
 	TranslatorsContent,
 } from '@app/features/user/components/modals/tabs/chat_settings_tab/SearchEnginesTab';
-import {SHOW_DOWNLOAD_BUTTON_DESCRIPTOR} from '@app/features/user/components/settings_utils/section_registry/SharedDescriptors';
 import PrivacyPreferences from '@app/features/user/state/PrivacyPreferences';
 import UserSettings from '@app/features/user/state/UserSettings';
 import {
@@ -104,6 +102,10 @@ const SHOW_SAVED_MEDIA_IN_EXPRESSION_AUTOCOMPLETE_DESCRIPTOR = msg({
 const SHOW_GIFS_BUTTON_DESCRIPTOR = msg({
 	message: 'Show GIFs button',
 	comment: 'Short label for an advanced message input preference.',
+});
+const SHOW_MEDIA_DOWNLOAD_BUTTON_DESCRIPTOR = msg({
+	message: 'Show media download button',
+	comment: 'Short label for the media attachment download button preference.',
 });
 const SHOW_MEDIA_BUTTON_DESCRIPTOR = msg({
 	message: 'Show media button',
@@ -235,7 +237,7 @@ const MediaButtonsContent = observer(() => {
 				data-flx="user.advanced-settings-tab.switch-group-item.media-delete"
 			/>
 			<SwitchGroupItem
-				label={i18n._(SHOW_DOWNLOAD_BUTTON_DESCRIPTOR)}
+				label={i18n._(SHOW_MEDIA_DOWNLOAD_BUTTON_DESCRIPTOR)}
 				value={Accessibility.showMediaDownloadButton}
 				onChange={(value) => AccessibilityCommands.update({showMediaDownloadButton: value})}
 				data-flx="user.advanced-settings-tab.switch-group-item.media-download"
@@ -262,10 +264,6 @@ export const StripTrackingControl = observer(() => (
 
 export const TrustAllDomainsControl = observer(() => (
 	<TrustAllExternalLinksControl data-flx="user.advanced-settings-tab.trust-all-domains-control" />
-));
-
-export const ConvertEmoticonsAdvancedControl = observer(() => (
-	<ConvertEmoticonsControl compact data-flx="user.advanced-settings-tab.convert-emoticons-control" />
 ));
 
 export const KeepAttachmentsOnEmptyEditAdvancedControl = observer(() => (
