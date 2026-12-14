@@ -1036,11 +1036,9 @@ contextBridge.exposeInMainWorld('fluxerStudio', {
 	discordStatus: () => ipcRenderer.invoke('fluxer-studio:discord-status'),
 	setDiscordToken: (token: string) => ipcRenderer.invoke('fluxer-studio:discord-set-token', token),
 	clearDiscordToken: () => ipcRenderer.invoke('fluxer-studio:discord-clear-token'),
-	discordInviteUrl: (applicationId: string, preset?: string) =>
-		ipcRenderer.invoke('fluxer-studio:discord-invite-url', applicationId, preset),
+	discordInviteUrl: (applicationId: string) =>
+		ipcRenderer.invoke('fluxer-studio:discord-invite-url', applicationId),
 	classifyEndpoints: (endpoints: unknown) => ipcRenderer.invoke('fluxer-studio:classify-endpoints', endpoints),
-	applyDawSharePreset: (endpoint: unknown) => ipcRenderer.invoke('fluxer-studio:apply-daw-preset', endpoint),
-	applyInputs: (endpoints: unknown) => ipcRenderer.invoke('fluxer-studio:apply-inputs', endpoints),
 	selfTest: () => ipcRenderer.invoke('fluxer-studio:self-test'),
 	portableStatus: () => ipcRenderer.invoke('fluxer-studio:portable-status'),
 	discordDisconnect: () => ipcRenderer.invoke('fluxer-studio:discord-disconnect'),
