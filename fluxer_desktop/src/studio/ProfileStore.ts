@@ -211,8 +211,24 @@ export function migrateStudioProfile(raw: unknown): StudioProfile {
 			preampPercent: finiteClamped(bus.preampPercent, 100, 0, 200),
 			outputPreampPercent: finiteClamped(bus.outputPreampPercent, 100, 0, 200),
 		}) as StudioProfile['buses'][number]),
+		dawShare: {
+			...merged.dawShare,
+			channelPair: [
+				finiteClamped(merged.settings.dawChannelPairStart, 0, 0, 62),
+				finiteClamped(merged.settings.dawChannelPairStart, 0, 0, 62) + 1,
+			] as [number, number],
+		},
+		discord: {
+			...merged.discord,
+			gainDb: finiteClamped(merged.settings.discordGainDb, 0, -60, 12),
+		},
 		voiceFx: {
 			...merged.voiceFx,
+			// settings.voiceFxBypassed is the single source of truth;
+			// the voiceFx mirror must never desync (unchecking bypass
+			// in settings left every insert bypassed in the engine).
+			bypassed: merged.settings.voiceFxBypassed === true,
+			dryWet: finiteClamped(merged.settings.voiceFxDryWet, 1, 0, 1),
 			vst3Slots: uniqueIds(
 				(Array.isArray(merged.voiceFx.vst3Slots) ? merged.voiceFx.vst3Slots : [])
 					.filter(isRecord)
@@ -285,6 +301,28 @@ export function migrateStudioProfile(raw: unknown): StudioProfile {
 	const discord = {...gateMigrated.discord} as Record<string, unknown>;
 	delete discord.token;
 	delete discord.botToken;
+	// Legacy blacklist entries were written by the old false-positive
+	// paths (load/scan failure, unconfirmed engine exit) that banned
+	// every enabled plugin at once. Only entries backed by repeated
+	// confirmed crashes (strike count >= 2, recorded by the current
+	// rule) survive migration; the rest are discarded so authorized
+	// plugins load again without manual clearing. Strikes themselves
+	// are kept, so a genuinely crashing plugin re-blacklists.
+	const crashStrikes: Record<string, number> =
+		gateMigrated.vst3CrashStrikes != null && typeof gateMigrated.vst3CrashStrikes === 'object'
+			? Object.fromEntries(
+					Object.entries(gateMigrated.vst3CrashStrikes as Record<string, unknown>).filter(
+						(entry): entry is [string, number] => typeof entry[1] === 'number' && Number.isFinite(entry[1]),
+					),
+				)
+			: {};
+	const strikesByLowerKey = new Map(
+		Object.entries(crashStrikes).map(([key, count]) => [key.toLowerCase(), count]),
+	);
+	const vst3Blacklist = (Array.isArray(gateMigrated.vst3Blacklist)
+		? gateMigrated.vst3Blacklist.filter((entry): entry is string => typeof entry === 'string')
+		: []
+	).filter((entry) => (strikesByLowerKey.get(entry.toLowerCase()) ?? 0) >= 2);
 	return {
 		...gateMigrated,
 		routes: uniqueIds(
@@ -308,17 +346,8 @@ export function migrateStudioProfile(raw: unknown): StudioProfile {
 				})),
 		) as StudioProfile['routes'],
 		scenes: Array.isArray(gateMigrated.scenes) ? gateMigrated.scenes.filter(isRecord) : defaults.scenes,
-		vst3Blacklist: Array.isArray(gateMigrated.vst3Blacklist)
-			? gateMigrated.vst3Blacklist.filter((entry): entry is string => typeof entry === 'string')
-			: [],
-		vst3CrashStrikes:
-			gateMigrated.vst3CrashStrikes != null && typeof gateMigrated.vst3CrashStrikes === 'object'
-				? Object.fromEntries(
-						Object.entries(gateMigrated.vst3CrashStrikes as Record<string, unknown>).filter(
-							(entry): entry is [string, number] => typeof entry[1] === 'number' && Number.isFinite(entry[1]),
-						),
-					)
-				: {},
+		vst3Blacklist,
+		vst3CrashStrikes: crashStrikes,
 		discord: discord as unknown as StudioProfile['discord'],
 	} as StudioProfile;
 }
