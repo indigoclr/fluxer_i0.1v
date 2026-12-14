@@ -86,6 +86,8 @@ var {
 	--z-index-toast: 50000;
 	--z-index-titlebar: 100000;
 	--native-titlebar-height: 32px;
+	/* Window bar is reserved chrome: layout/overlays start below it. */
+	--window-bar-reserved: 0px;
 	--macos-traffic-light-inset: 78px;
 
 	--radius-sm: 0.25rem;
@@ -346,6 +348,7 @@ var {
 	--focus-primary: #00b0f4;
 }
 
+html.platform-native { --window-bar-reserved: var(--native-titlebar-height); }
 html.platform-native.platform-macos {
 	--layout-guild-list-width: 4.75rem;
 }
