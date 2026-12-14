@@ -53,7 +53,7 @@ export const DEFAULT_GATE_PARAMS: GateParams = {
 };
 
 function param(chain: VoiceFxChain, key: string, fallback: number): number {
-	const gate = chain.processors.find((processor) => processor.kind === 'gate');
+	const gate = chain.processors?.find((processor) => processor.kind === 'gate');
 	const value = gate?.params[key];
 	return typeof value === 'number' && Number.isFinite(value) ? value : fallback;
 }
@@ -76,7 +76,7 @@ export class GateProcessor {
 
 	process(chain: VoiceFxChain, interleavedStereo: Float32Array): Float32Array {
 		const output = new Float32Array(interleavedStereo);
-		const gate = chain.processors.find((processor) => processor.kind === 'gate');
+		const gate = chain.processors?.find((processor) => processor.kind === 'gate');
 		if (chain.bypassed || gate == null || !gate.enabled) {
 			return output;
 		}
