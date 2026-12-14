@@ -8,6 +8,7 @@ import {
 	logger,
 	resolveActiveScreenShareTarget,
 } from '@app/features/voice/engine/voice_screen_share_manager/shared';
+import {getPrimaryLocalScreenShareAudioPublication} from '@app/features/voice/engine/VoiceTrackPublicationUtils';
 import ActiveScreenShareSource from '@app/features/voice/state/ActiveScreenShareSource';
 import {prepareHighFidelityScreenShareAudioTrack} from '@app/features/voice/utils/AudioPublishOptions';
 import type {ScreenShareContentSource} from '@app/features/voice/utils/CodecCapabilityDetector';
@@ -130,7 +131,7 @@ export class VoiceEngineV2AppScreenShareTrackPlumbing {
 	}
 
 	applyAudioContentHint(participant: LocalParticipant): void {
-		const publication = participant.getTrackPublication(Track.Source.ScreenShareAudio);
+		const publication = getPrimaryLocalScreenShareAudioPublication(participant);
 		const track =
 			publication?.audioTrack?.mediaStreamTrack ??
 			(publication?.track as LocalAudioTrack | undefined)?.mediaStreamTrack;
