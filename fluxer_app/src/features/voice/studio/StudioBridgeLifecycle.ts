@@ -5,6 +5,7 @@ import {
 	type StudioBridgeHandle,
 	type StudioBridgeSettings,
 } from '@app/features/voice/studio/StudioPcmBridge';
+import {ensureStudioLocalMonitor} from '@app/features/voice/studio/StudioLocalMonitor';
 import type {LocalParticipant} from 'livekit-client';
 
 /**
@@ -19,6 +20,16 @@ import type {LocalParticipant} from 'livekit-client';
  * The PCM bridge then starts while a room is connected; activity
  * changes while connected start/stop it live.
  * All failures are contained: a bridge error never breaks the call.
+ *
+ * Single voice send: the studio voice track publishes muted. Only
+ * after engine PCM actually arrives does this module declare the
+ * studio send active; the media adapter then unpublishes the
+ * standard mic before the studio track is unmuted, so exactly one
+ * voice send is audible at any moment. Bridge failure, missing
+ * bridge, a plan that publishes no studio voice, or PCM that does
+ * not arrive in time all declare an explicit standard-mic
+ * fallback (with reason) instead of silently doubling or dropping
+ * the voice. Late PCM after a timeout still switches over.
  */
 
 interface StudioBridgeState {
@@ -65,6 +76,16 @@ function reportCallActivity(inCall: boolean): void {
 	}
 }
 
+/** Report encoder overload from share stats (auto-tier input). */
+export function notifyStudioEncodeOverload(overload: boolean): void {
+	try {
+		const api = (window as unknown as {fluxerStudio?: StudioActivityGlobal}).fluxerStudio;
+		void api?.updateActivity?.({encodeOverload: overload, source: 'screen'}).catch(() => undefined);
+	} catch {
+		// Desktop bridge absent (web).
+	}
+}
+
 /** Report real screen-share publish state (source 'screen'). */
 export function notifyStudioScreenShareActive(active: boolean): void {
 	try {
@@ -87,6 +108,81 @@ let unsubscribeState: (() => void) | null = null;
 let reconcileChain: Promise<void> = Promise.resolve();
 let latestState: StudioBridgeState | null = null;
 
+export interface StudioVoiceSendState {
+	readonly mode: 'studio' | 'standard-fallback' | 'inactive';
+	readonly reason: string;
+}
+
+let voiceSendState: StudioVoiceSendState = {mode: 'inactive', reason: 'not-connected'};
+const voiceSendListeners = new Set<(state: StudioVoiceSendState) => Promise<void> | void>();
+let voiceMutedProvider: (() => boolean) | null = null;
+
+export function getStudioVoiceSendState(): StudioVoiceSendState {
+	return voiceSendState;
+}
+
+export function isStudioVoiceSendActive(): boolean {
+	return voiceSendState.mode === 'studio';
+}
+
+/** Media adapter registers here to remove/restore the standard mic. */
+export function onStudioVoiceSendChange(
+	listener: (state: StudioVoiceSendState) => Promise<void> | void,
+): () => void {
+	voiceSendListeners.add(listener);
+	return () => voiceSendListeners.delete(listener);
+}
+
+/** Effective call mute (self/server/deafen/PTT/permission). */
+export function setStudioVoiceMutedProvider(provider: (() => boolean) | null): void {
+	voiceMutedProvider = provider;
+}
+
+async function setVoiceSendState(next: StudioVoiceSendState): Promise<void> {
+	if (voiceSendState.mode === next.mode && voiceSendState.reason === next.reason) return;
+	voiceSendState = next;
+	console.info('[studio] voice send:', next.mode, next.reason);
+	for (const listener of [...voiceSendListeners]) {
+		try {
+			await listener(next);
+		} catch (error) {
+			console.warn('[studio] voice-send listener failed', error);
+		}
+	}
+}
+
+async function activateStudioVoice(started: StudioBridgeHandle, gen: number): Promise<void> {
+	if (handle !== started || gen !== generation) return;
+	// Listeners (media adapter) remove the standard mic first;
+	// only then is the studio track unmuted to the effective
+	// mute state. Single audible send throughout.
+	await setVoiceSendState({mode: 'studio', reason: started.voiceSend});
+	if (handle !== started || gen !== generation) return;
+	started.setVoiceSendMuted(voiceMutedProvider?.() ?? false);
+}
+
+function watchVoicePcm(started: StudioBridgeHandle, gen: number): void {
+	if (started.voiceSend === 'none') {
+		void setVoiceSendState({mode: 'standard-fallback', reason: 'studio-voice-not-published'});
+		return;
+	}
+	let timedOut = false;
+	const timer = setTimeout(() => {
+		timedOut = true;
+		if (handle === started && gen === generation) {
+			void setVoiceSendState({mode: 'standard-fallback', reason: 'studio-pcm-timeout'});
+		}
+	}, 2500);
+	void started.firstVoicePcm.then((arrived) => {
+		clearTimeout(timer);
+		if (!arrived) return;
+		if (timedOut) {
+			console.info('[studio] studio PCM arrived after fallback; switching voice send');
+		}
+		void activateStudioVoice(started, gen);
+	});
+}
+
 function bridgeKey(state: StudioBridgeState): string {
 	try {
 		return JSON.stringify(state.settings);
@@ -107,6 +203,7 @@ async function reconcileNow(): Promise<void> {
 			handleParticipant = null;
 			await current.stop().catch(() => undefined);
 		}
+		await setVoiceSendState({mode: 'inactive', reason: 'bridge-not-wanted'});
 		return;
 	}
 	const key = bridgeKey(state);
@@ -126,6 +223,7 @@ async function reconcileNow(): Promise<void> {
 			gen === generation &&
 			participant === target &&
 			bridgeWanted(latestState) &&
+			latestState != null &&
 			bridgeKey(latestState) === key;
 		if (!stillWanted) {
 			await started.stop().catch(() => undefined);
@@ -136,10 +234,13 @@ async function reconcileNow(): Promise<void> {
 		handle = started;
 		handleKey = key;
 		handleParticipant = target;
+		watchVoicePcm(started, gen);
 	} catch (error) {
 		// Contained: studio bridge failure must not affect the call,
 		// but it must be visible in logs instead of silently dead.
+		// The standard mic is the explicit fallback send.
 		console.warn('[studio] PCM bridge start failed', error);
+		await setVoiceSendState({mode: 'standard-fallback', reason: 'bridge-start-failed'});
 	}
 }
 
@@ -154,8 +255,14 @@ export function notifyStudioRoomConnected(localParticipant: LocalParticipant): v
 	generation++;
 	const gen = generation;
 	reportCallActivity(true);
+	ensureStudioLocalMonitor();
 	const globalPcm = studioGlobal();
-	if (globalPcm?.getState == null) return;
+	if (globalPcm?.getState == null) {
+		// No desktop bridge (web / bridge missing): standard mic
+		// is the explicit, only voice send.
+		void setVoiceSendState({mode: 'standard-fallback', reason: 'bridge-unavailable'});
+		return;
+	}
 	unsubscribeState?.();
 	unsubscribeState =
 		globalPcm.onState?.((state) => {
@@ -175,9 +282,16 @@ export function notifyStudioRoomConnected(localParticipant: LocalParticipant): v
 export function notifyStudioRoomDisconnected(): void {
 	participant = null;
 	generation++;
+	void setVoiceSendState({mode: 'inactive', reason: 'disconnected'});
 	reportCallActivity(false);
 	notifyStudioScreenShareActive(false);
 	unsubscribeState?.();
 	unsubscribeState = null;
 	void reconcile(null);
 }
+
+// Local-monitor playback is independent of room lifecycle: routes
+// into local-monitor must be audible while setting up in the
+// mixer/settings too. Subscribing is free; playback starts lazily
+// on the first bus-254 frame.
+ensureStudioLocalMonitor();
