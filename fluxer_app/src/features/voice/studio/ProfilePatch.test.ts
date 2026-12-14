@@ -2,6 +2,7 @@
 
 import {
 	AUDIO_SHARE_PROFILE_EVENT,
+	PROFILE_SAVED_EVENT,
 	flushDeferredProfileSave,
 	patchTouchesAudioShare,
 	saveProfilePatch,
@@ -113,5 +114,35 @@ describe('audio share cross-surface sync', () => {
 			if (!hadWindow) delete (globalThis as {window?: EventTarget}).window;
 		}
 		expect(seen).toEqual([{profile: {revision: 7, settings: {audioShareEnabled: true}}}]);
+	});
+	it('announces every confirmed save with its source for cross-surface adoption', async () => {
+		const seen: Array<unknown> = [];
+		const listener = (event: Event) => seen.push((event as CustomEvent).detail);
+		const hadWindow = 'window' in globalThis;
+		if (!hadWindow) {
+			(globalThis as {window?: EventTarget}).window = new EventTarget();
+		}
+		window.addEventListener(PROFILE_SAVED_EVENT, listener);
+		try {
+			const api = {
+				saveProfile: vi.fn(),
+				updateProfile: vi.fn(async () => ({
+					ok: true,
+					profile: {revision: 8, settings: {masterGainDb: -3}},
+					problems: [],
+					revision: 8,
+				})),
+			};
+			await saveProfilePatch(
+				api,
+				{revision: 7, settings: {masterGainDb: 0}},
+				{revision: 7, settings: {masterGainDb: -3}},
+				{source: 'mixer'},
+			);
+		} finally {
+			window.removeEventListener(PROFILE_SAVED_EVENT, listener);
+			if (!hadWindow) delete (globalThis as {window?: EventTarget}).window;
+		}
+		expect(seen).toEqual([{profile: {revision: 8, settings: {masterGainDb: -3}}, source: 'mixer'}]);
 	});
 });
