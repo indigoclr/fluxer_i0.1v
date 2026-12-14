@@ -2,7 +2,7 @@
 
 import {appendFileSync} from 'node:fs';
 import {join} from 'node:path';
-import {app, BrowserWindow, globalShortcut} from 'electron';
+import {app, BrowserWindow} from 'electron';
 
 /**
  * Studio settings entry point.
@@ -25,19 +25,7 @@ function studioLog(message: string): void {
 	}
 }
 
-let shortcutRegistered = false;
-function registerStudioShortcut(): void {
-	if (shortcutRegistered) return;
-	shortcutRegistered = true;
-	try {
-		globalShortcut.register('CommandOrControl+Shift+S', () => openStudioWindow());
-	} catch {
-		// Shortcut is a fallback only.
-	}
-}
-
 export function openStudioWindow(): void {
-	registerStudioShortcut();
 	if (!app.isReady()) {
 		void app.whenReady().then(() => openStudioWindow());
 		return;
