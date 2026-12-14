@@ -1223,6 +1223,29 @@ function DiscordModeScreen() {
 						</details>
 					</>
 				)}
+				<details className={styles.card} data-flx="discord.mode.bridge">
+					<summary className={styles.cardTitle}>ブリッジ</summary>
+					<p className={styles.hint}>明示した対応付けのみ中継。既定なし。アプリ起動中のみ。</p>
+					<div className={styles.row}>
+						<input className={styles.input} placeholder="DiscordチャンネルID" id="bridge-discord" />
+						<input className={styles.input} placeholder="FluxerチャンネルID" id="bridge-fluxer" />
+						<select className={styles.input} id="bridge-kind"><option value="text">テキスト</option><option value="voice">ボイス</option></select>
+						<button type="button" className={styles.button} onClick={() => {
+							const d=(document.getElementById('bridge-discord') as HTMLInputElement)?.value.trim();
+							const f=(document.getElementById('bridge-fluxer') as HTMLInputElement)?.value.trim();
+							const k=(document.getElementById('bridge-kind') as HTMLSelectElement)?.value;
+							if(!d||!f){say('両方のIDが必要です',false);return;}
+							const key='fluxer-bridge-mappings'; const cur=JSON.parse(localStorage.getItem(key)??'[]');
+							cur.push({id:`bridge-${Date.now()}`,discordGuildId:selGuild??'',discordChannelId:d,fluxerChannelId:f,kind:k,enabled:true,direction:'both'});
+							localStorage.setItem(key,JSON.stringify(cur)); say('対応付けを追加しました');
+						}}>追加</button>
+					</div>
+					<textarea className={styles.input} placeholder='テンプレートJSON [{"discordChannelId":"...","fluxerChannelId":"..."}]' id="bridge-template" rows={3} />
+					<button type="button" className={styles.button} onClick={() => {
+						try{const v=(document.getElementById('bridge-template') as HTMLTextAreaElement)?.value; const list=JSON.parse(v); const arr=Array.isArray(list)?list:list.mappings;
+						localStorage.setItem('fluxer-bridge-mappings',JSON.stringify(arr.map((m:any)=>({...m,enabled:false})))); say('取り込みました（無効状態）');}catch{say('JSONが不正です',false);}
+					}}>取り込み</button>
+				</details>
 			</div>
 		</div>
 	);
