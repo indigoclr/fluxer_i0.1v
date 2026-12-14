@@ -12,9 +12,14 @@
  *
  * Network-fed paths (Discord Bot receive) may pass
  * processorOptions.jitterBufferMs: capacity/target scale up and
- * draining waits for a prebuffer fill (re-armed after underrun),
- * because 20 ms network chunks arriving at jittered cadence into
- * a zero-standing ring underrun at every chunk boundary.
+ * draining waits for a prebuffer fill at start, because 20 ms
+ * network chunks arriving at jittered cadence into a
+ * zero-standing ring underrun at every chunk boundary. A single
+ * underrun does NOT re-arm the full prebuffer (that turned every
+ * one-frame network hiccup into 60 ms of silence); only a
+ * sustained outage (>100 ms continuous underrun) re-primes.
+ * Standing backlog above target is trimmed gradually (a few
+ * frames per render block), never dropped to target in one hole.
  *
  * Underrun: instead of cutting straight to silence (a click when
  * the last sample was non-zero), the last output value fades to
@@ -31,6 +36,10 @@
 export const STUDIO_WORKLET_FADE_OUT_FRAMES = 128;
 export const STUDIO_WORKLET_FADE_IN_FRAMES = 32;
 export const STUDIO_WORKLET_STATS_INTERVAL_FRAMES = 48000;
+/** Continuous underrun beyond this re-arms the jitter prebuffer. */
+export const STUDIO_WORKLET_REPRIME_UNDERRUN_FRAMES = 4800; // 100 ms
+/** Max standing-backlog trim per render block (gradual). */
+export const STUDIO_WORKLET_TRIM_FRAMES_PER_BLOCK = 12;
 
 export interface StudioRingWorkletOptions {
 	readonly processorName: string;
@@ -81,6 +90,7 @@ class StudioRingProcessor extends AudioWorkletProcessor {
 		this.fadeOutStep = 0;
 		this.fadeInStep = ${STUDIO_WORKLET_FADE_IN_FRAMES};
 		this.underrunning = false;
+		this.continuousUnderrunFrames = 0;
 		// Latency diagnostics (reported at most once per second).
 		this.framesSinceReport = 0;
 		this.maxStandingFrames = 0;
@@ -100,11 +110,10 @@ class StudioRingProcessor extends AudioWorkletProcessor {
 				this.write = (this.write + 1) % this.capacity;
 				this.available++;
 			}
-			if (this.available > this.maxStanding) {
-				const drop = this.available - this.targetStanding;
-				this.read = (this.read + drop) % this.capacity;
-				this.available = this.targetStanding;
-			}
+			// No instant trim here: process() walks an over-target
+			// backlog down gradually so latency correction is not
+			// an audible hole. Capacity overflow above still drops
+			// oldest whole frames (hard bound).
 			const standingFrames = this.available / this.channels;
 			if (standingFrames > this.maxStandingFrames) this.maxStandingFrames = standingFrames;
 		};
@@ -112,6 +121,16 @@ class StudioRingProcessor extends AudioWorkletProcessor {
 	process(_inputs, outputs) {
 		const output = outputs[0];
 		const frames = output[0].length;
+		// Gradual standing trim: at most a few frames per block
+		// while above the max-standing threshold.
+		if (this.primed && this.available > this.maxStanding) {
+			const excessFrames = Math.floor((this.available - this.targetStanding) / this.channels);
+			const dropFrames = Math.min(excessFrames, ${STUDIO_WORKLET_TRIM_FRAMES_PER_BLOCK});
+			if (dropFrames > 0) {
+				this.read = (this.read + dropFrames * this.channels) % this.capacity;
+				this.available -= dropFrames * this.channels;
+			}
+		}
 		if (!this.primed && this.available >= this.prebuffer) this.primed = true;
 		if (!this.primed) {
 			// Prebuffering is not an underrun: plain silence, no
@@ -128,6 +147,7 @@ class StudioRingProcessor extends AudioWorkletProcessor {
 					this.underrunning = false;
 					this.fadeInStep = 0;
 				}
+				this.continuousUnderrunFrames = 0;
 				const crossfading = this.fadeInStep < ${STUDIO_WORKLET_FADE_IN_FRAMES};
 				const alpha = crossfading ? (this.fadeInStep + 1) / ${STUDIO_WORKLET_FADE_IN_FRAMES} : 1;
 				for (let ch = 0; ch < output.length; ch++) {
@@ -141,7 +161,13 @@ class StudioRingProcessor extends AudioWorkletProcessor {
 				this.read = (this.read + this.channels) % this.capacity;
 				this.available -= this.channels;
 			} else {
-				if (this.prebuffer > 0) this.primed = false;
+				// Single/short underrun: stay primed and resume the
+				// moment samples land. Only a sustained outage
+				// re-arms the full jitter prebuffer.
+				this.continuousUnderrunFrames++;
+				if (this.prebuffer > 0 && this.continuousUnderrunFrames > ${STUDIO_WORKLET_REPRIME_UNDERRUN_FRAMES}) {
+					this.primed = false;
+				}
 				if (!this.underrunning) {
 					this.underrunning = true;
 					this.fadeOutStep = 0;
