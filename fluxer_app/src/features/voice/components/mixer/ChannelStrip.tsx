@@ -201,7 +201,7 @@ export interface MixerLevels {
 	liveLeftDb: number;
 	liveRightDb: number;
 	/** Per built-in-slot GR from the engine (gate grDb: 0 = open). */
-	builtinGr?: Array<{slotId: string; grDb: number; clip: boolean; upwardGainDb?: number; gateOpen?: boolean}>;
+	builtinGr?: Array<{slotId: string; grDb: number; clip: boolean; upwardGainDb?: number; gateOpen?: boolean | null; inDb?: number; outDb?: number}>;
 }
 
 export type MixerEdit<P> = (mutate: (draft: P) => void, immediate?: boolean) => void;
@@ -462,18 +462,65 @@ function VerticalFader({
 	);
 }
 
+
+// ---------------------------------------------------------------------------
+// Live meter feed (2026-12-14): engine levels are pushed main->renderer
+// at the tier-capped rate (high 60 fps) and fanned out here WITHOUT
+// React state, so meters update at display rate while the strip bank
+// re-renders only on the slow status poll. Each StripMeter coalesces
+// to requestAnimationFrame (intermediates dropped, never queued) and
+// draws by transform only. Hidden windows receive no push (main-side
+// guard) and rAF stops while hidden; unmount unsubscribes.
+// ---------------------------------------------------------------------------
+
+type MixerLevelsListener = (levels: MixerLevels) => void;
+const mixerLevelsListeners = new Set<MixerLevelsListener>();
+
+/** Validate + fan out one pushed levels payload. */
+export function publishMixerLevels(raw: unknown): void {
+	if (raw == null || typeof raw !== 'object') return;
+	const record = raw as Record<string, unknown>;
+	if (
+		typeof record.voiceDb !== 'number' ||
+		typeof record.liveLeftDb !== 'number' ||
+		typeof record.liveRightDb !== 'number'
+	) {
+		return;
+	}
+	const levels = record as unknown as MixerLevels;
+	for (const listener of mixerLevelsListeners) listener(levels);
+}
+
+function subscribeMixerLevels(listener: MixerLevelsListener): () => void {
+	mixerLevelsListeners.add(listener);
+	return () => {
+		mixerLevelsListeners.delete(listener);
+	};
+}
+
+/** Meter fall ballistics: instant attack, linear-in-dB fall. */
+export const METER_FALL_DB_PER_SEC = 24;
+/** No pushed frame for this long = stale (engine stopped / hidden):
+ * the bar decays to the floor instead of freezing mid-level. */
+const METER_STALE_MS = 350;
+const METER_FLOOR_DB = -60;
+
 // ---------------------------------------------------------------------------
 // Meter (same travel as the fader; transform updates, peak hold, clip latch)
 // ---------------------------------------------------------------------------
 
 function StripMeter({
 	levelsDb,
+	feed,
 	peakHold,
 	label,
 	wide,
 	onToggleWide,
 }: {
+	/** Slow-poll snapshot: aria text, channel count, fallback target. */
 	levelsDb: Array<number | null>;
+	/** Live selector over pushed engine levels (display-rate path). */
+	feed?: (levels: MixerLevels) => Array<number | null>;
 	peakHold: '3s' | 'infinite' | 'none';
 	label: string;
 	wide?: boolean;
@@ -485,6 +532,19 @@ function StripMeter({
 	const peakAtRef = useRef<Array<number>>(levelsDb.map(() => 0));
 	const clipRef = useRef<Array<boolean>>(levelsDb.map(() => false));
 	const [, setTick] = useState(0);
+	// Ballistics state, all outside React: latest target per channel,
+	// the displayed (attack/fall-shaped) value, and the rAF handle.
+	const targetRef = useRef<Array<number | null>>(levelsDb);
+	const shownRef = useRef<Array<number>>(levelsDb.map(() => METER_FLOOR_DB));
+	const lastFeedAtRef = useRef(0);
+	const rafRef = useRef<number | null>(null);
+	const lastFrameAtRef = useRef(0);
+	const lastLevelRef = useRef<Array<number>>([]);
+	const feedRef = useRef(feed);
+	feedRef.current = feed;
+	const peakHoldRef = useRef(peakHold);
+	peakHoldRef.current = peakHold;
+	const channelCount = levelsDb.length;
 
 	const clear = () => {
 		peaksRef.current = levelsDb.map(() => null);
@@ -499,54 +559,123 @@ function StripMeter({
 		return () => window.removeEventListener(CLEAR_METERS_EVENT, listener);
 	}, []);
 
-	// Bar fills move by CSS transform only (nested counter-scale keeps the
-	// zone gradient fixed); no strip re-render per meter update.
-	useEffect(() => {
+	// One animation frame: shape shown toward target (instant attack,
+	// METER_FALL_DB_PER_SEC fall), draw by transform only, expire 3 s
+	// peaks, and keep looping only while something is still moving or
+	// a peak expiry is pending — a silent, settled meter costs zero.
+	const drawFrame = useCallback((now: number) => {
+		rafRef.current = null;
+		const dtSec = Math.min(0.1, Math.max(0, (now - lastFrameAtRef.current) / 1000));
+		lastFrameAtRef.current = now;
+		const stale = lastFeedAtRef.current === 0 || now - lastFeedAtRef.current > METER_STALE_MS;
+		let moving = false;
 		let changed = false;
-		const now = Date.now();
-		levelsDb.forEach((db, index) => {
-			const level = db == null || !Number.isFinite(db) ? 0 : meterPosition(db);
-			const bar = barRefs.current[index];
-			const inner = innerRefs.current[index];
-			if (bar != null) bar.style.transform = `scaleY(${level})`;
-			if (inner != null) inner.style.transform = `scaleY(${level > 0.001 ? 1 / level : 1})`;
-			if (db != null && Number.isFinite(db)) {
+		for (let index = 0; index < channelCount; index++) {
+			const rawTarget = stale ? null : (targetRef.current[index] ?? null);
+			const target =
+				rawTarget == null || !Number.isFinite(rawTarget) ? METER_FLOOR_DB : Math.max(METER_FLOOR_DB, rawTarget);
+			const shown = shownRef.current[index] ?? METER_FLOOR_DB;
+			const next =
+				target >= shown ? target : Math.max(target, shown - METER_FALL_DB_PER_SEC * dtSec);
+			shownRef.current[index] = next;
+			if (next > target + 0.01) moving = true;
+			const level = meterPosition(next);
+			if (lastLevelRef.current[index] !== level) {
+				lastLevelRef.current[index] = level;
+				const bar = barRefs.current[index];
+				const inner = innerRefs.current[index];
+				if (bar != null) bar.style.transform = `scaleY(${level})`;
+				if (inner != null) inner.style.transform = `scaleY(${level > 0.001 ? 1 / level : 1})`;
+			}
+			if (
+				peakHoldRef.current === '3s' &&
+				peaksRef.current[index] != null &&
+				now - (peakAtRef.current[index] ?? 0) > 3000
+			) {
+				peaksRef.current[index] = null;
+				changed = true;
+			}
+			if (peakHoldRef.current === '3s' && peaksRef.current[index] != null) moving = true;
+		}
+		if (changed) setTick((tick) => tick + 1);
+		if (moving && typeof requestAnimationFrame === 'function') {
+			rafRef.current = requestAnimationFrame(drawFrame);
+		}
+	}, [channelCount]);
+
+	const kick = useCallback(() => {
+		if (rafRef.current == null && typeof requestAnimationFrame === 'function') {
+			lastFrameAtRef.current = performance.now();
+			rafRef.current = requestAnimationFrame(drawFrame);
+		}
+	}, [drawFrame]);
+
+	// Accept a new target frame (pushed or poll fallback): peak/clip
+	// latch from the raw value, bar motion via the rAF loop. React
+	// re-renders only when clip toggles or the peak moves >= 0.5 dB.
+	const accept = useCallback(
+		(next: Array<number | null>) => {
+			const now = performance.now();
+			lastFeedAtRef.current = now;
+			targetRef.current = next;
+			let changed = false;
+			next.forEach((db, index) => {
+				if (db == null || !Number.isFinite(db)) return;
 				if (db >= 0 && !clipRef.current[index]) {
 					clipRef.current[index] = true;
 					changed = true;
 				}
-				const peak = peaksRef.current[index] ?? null;
-				const expired = peakHold === '3s' && now - (peakAtRef.current[index] ?? 0) > 3000;
-				if (peakHold !== 'none' && (peak == null || db >= peak || expired)) {
-					if (peak !== db) changed = true;
-					peaksRef.current[index] = db;
-					peakAtRef.current[index] = now;
+				if (peakHoldRef.current !== 'none') {
+					const peak = peaksRef.current[index] ?? null;
+					const expired =
+						peakHoldRef.current === '3s' && now - (peakAtRef.current[index] ?? 0) > 3000;
+					if (peak == null || db >= peak || expired) {
+						if (peak == null || Math.abs(db - peak) >= 0.5 || expired) changed = true;
+						peaksRef.current[index] = db;
+						peakAtRef.current[index] = now;
+					}
 				}
-			}
-		});
-		if (changed) setTick((tick) => tick + 1);
-	}, [levelsDb, peakHold]);
-
-	// Expire a 3 s peak even when the signal (and polling) stops.
-	// Primitive signature dep: levelsDb is a fresh array every poll
-	// render, which would reset this timer forever.
-	const levelsSignature = levelsDb.map((db) => (db == null ? 'x' : db.toFixed(1))).join(',');
-	useEffect(() => {
-		if (peakHold !== '3s') return;
-		const timer = setTimeout(() => {
-			const now = Date.now();
-			let changed = false;
-			peaksRef.current = peaksRef.current.map((peak, index) => {
-				if (peak != null && now - (peakAtRef.current[index] ?? 0) > 3000) {
-					changed = true;
-					return null;
-				}
-				return peak;
 			});
 			if (changed) setTick((tick) => tick + 1);
-		}, 3100);
-		return () => clearTimeout(timer);
-	}, [levelsSignature, peakHold]);
+			kick();
+		},
+		[kick],
+	);
+
+	// Live push subscription (display-rate path).
+	const hasFeed = feed != null;
+	useEffect(() => {
+		if (!hasFeed) return;
+		return subscribeMixerLevels((levels) => {
+			const select = feedRef.current;
+			if (select != null) accept(select(levels));
+		});
+	}, [accept, hasFeed]);
+
+	// Slow-poll fallback: only when no push has arrived recently
+	// (bridge without onLevels, engine stopped), so a stale snapshot
+	// never overwrites a fresher pushed frame.
+	useEffect(() => {
+		if (performance.now() - lastFeedAtRef.current < 500) return;
+		accept(levelsDb);
+	}, [levelsDb, accept]);
+
+	// Channel-count change (mono <-> stereo): reset per-channel state.
+	useEffect(() => {
+		peaksRef.current = Array.from({length: channelCount}, () => null);
+		peakAtRef.current = Array.from({length: channelCount}, () => 0);
+		clipRef.current = Array.from({length: channelCount}, () => false);
+		shownRef.current = Array.from({length: channelCount}, () => METER_FLOOR_DB);
+		kick();
+	}, [channelCount, kick]);
+
+	useEffect(
+		() => () => {
+			if (rafRef.current != null) cancelAnimationFrame(rafRef.current);
+			rafRef.current = null;
+		},
+		[],
+	);
 
 	const peakText = peaksRef.current
 		.map((peak) => (peak == null ? '—' : formatDb(Math.max(peak, -60))))
@@ -859,7 +988,7 @@ export interface MixerInsertSlot {
 	title?: string;
 	/** Small badge text, e.g. 内蔵 for built-in inserts. */
 	badge?: string;
-	gr?: {grDb: number; clip: boolean; upwardGainDb?: number; gateOpen?: boolean};
+	gr?: BuiltinLive;
 	onToggle?: () => void;
 	onToggleActive?: () => void;
 }
@@ -1025,6 +1154,9 @@ export interface ChannelStripProps {
 	gainDb: number;
 	onGainChange: (db: number) => void;
 	levelsDb: Array<number | null>;
+	/** Live raw-level selector over pushed engine levels; the strip
+	 * applies the same pre/post/mute transform as for levelsDb. */
+	meterFeed?: (levels: MixerLevels) => Array<number | null>;
 	meterMode: 'pre' | 'post';
 	peakHold: '3s' | 'infinite' | 'none';
 	muted: boolean;
@@ -1197,28 +1329,42 @@ function KnobRow(props: {children: ReactNode}) {
 
 const EQ_SECTION_COLORS = ['#4ab6c9', '#f5c518', '#d94a7a'] as const;
 
-function BuiltinHero(props: {
-	kind: BuiltinInsertKind;
-	params: Record<string, number | boolean>;
-	gr?: {grDb: number; clip: boolean; upwardGainDb?: number; gateOpen?: boolean};
-	selectedSection?: number;
-	onSelectSection?: (section: number) => void;
-	onParam: (k: string, v: number | boolean) => void;
-}) {
-	const num = (k: string, f: number) => (typeof props.params[k] === 'number' ? (props.params[k] as number) : f);
-	const W = 320;
-	const H = 132;
-	const pts: Array<[number, number]> = [];
-	// Axis mapping per kind (input dB -> x, output dB -> y).
-	const dyn = props.kind === 'gate' ? {lo: -90, hi: 0} : {lo: -60, hi: 6};
+// Dynamic hero display (2026-12-14): curve, operating point and
+// meters are drawn at display rate (60 fps on a 60 Hz screen) by
+// interpolating between engine reports, which arrive at the
+// quality-tier rate (60/30/20/10 fps). All animation state lives
+// in refs and writes go straight to the DOM (path d, cx/cy,
+// transform scaleX), so the hero never re-renders React per frame
+// and the audio path is untouched. The loop stops when the
+// popover is hidden, off-screen, or settled with stale input;
+// prefers-reduced-motion snaps instead of interpolating.
+type BuiltinLive = {
+	grDb: number;
+	clip: boolean;
+	upwardGainDb?: number;
+	gateOpen?: boolean | null;
+	inDb?: number;
+	outDb?: number;
+};
+const HERO_W = 320;
+const HERO_H = 132;
+function heroDynRange(kind: BuiltinInsertKind): {lo: number; hi: number} {
+	return kind === 'gate' ? {lo: -90, hi: 0} : {lo: -60, hi: 6};
+}
+function heroPoints(kind: BuiltinInsertKind, params: Record<string, number | boolean>): Array<[number, number]> {
+	const num = (k: string, f: number) => (typeof params[k] === 'number' ? (params[k] as number) : f);
+	const W = HERO_W;
+	const H = HERO_H;
+	const dyn = heroDynRange(kind);
 	const dynX = (db: number) => ((db - dyn.lo) / (dyn.hi - dyn.lo)) * W;
 	const dynY = (db: number) => H - ((clamp(db, dyn.lo, dyn.hi) - dyn.lo) / (dyn.hi - dyn.lo)) * H;
-	if (props.kind === 'eq') {
+	const pts: Array<[number, number]> = [];
+	if (kind === 'eq') {
 		for (let i = 0; i <= 80; i++) {
 			const f = 20 * Math.pow(1000, i / 80);
 			let g = num('outputTrimDb', 0);
 			for (const sec of [1, 2, 3]) {
-				if (props.params[`section${sec}Enabled`] !== true) continue;
+				if (params[`section${sec}Enabled`] !== true) continue;
 				const type = num(`section${sec}Type`, 1);
 				const fc = num(`section${sec}Freq`, 1000);
 				const q = num(`section${sec}Q`, 0.707);
@@ -1229,7 +1375,7 @@ function BuiltinHero(props: {
 			}
 			pts.push([(i / 80) * W, H / 2 - (clamp(g, -18, 18) / 18) * (H / 2 - 6)]);
 		}
-	} else if (props.kind === 'compressor') {
+	} else if (kind === 'compressor') {
 		const thr = num('thresholdDb', -18);
 		const ratio = num('ratio', 3);
 		const knee = num('kneeDb', 6);
@@ -1241,7 +1387,7 @@ function BuiltinHero(props: {
 				: inp - ((1 - 1 / ratio) * Math.pow(inp - (thr - knee / 2), 2)) / (2 * Math.max(knee, 0.1));
 			pts.push([dynX(inp), dynY(out + mk)]);
 		}
-	} else if (props.kind === 'limiter') {
+	} else if (kind === 'limiter') {
 		const ceil = num('ceilingDb', -1);
 		const thr = num('thresholdDb', -3);
 		const up = num('upwardThresholdDb', -24);
@@ -1249,7 +1395,6 @@ function BuiltinHero(props: {
 		for (let i = 0; i <= 80; i++) {
 			const inp = dyn.lo + (i / 80) * (dyn.hi - dyn.lo);
 			const lifted = inp < up ? inp + Math.min(boost, (up - inp) * 0.5) : inp;
-			// Above threshold the curve bends into the ceiling.
 			const limited = lifted > thr ? thr + (ceil - thr) * (1 - Math.exp(-(lifted - thr) / Math.max(ceil - thr, 0.1))) : lifted;
 			pts.push([dynX(inp), dynY(Math.min(limited, ceil))]);
 		}
@@ -1262,10 +1407,304 @@ function BuiltinHero(props: {
 			pts.push([dynX(inp), dynY(out)]);
 		}
 	}
-	const path = pts.map((p, i) => `${i ? 'L' : 'M'}${p[0].toFixed(1)},${p[1].toFixed(1)}`).join(' ');
-	const fillPath = props.kind === 'eq' ? `${path} L${W},${H / 2} L0,${H / 2} Z` : `${path} L${W},${H} L0,${H} Z`;
-	const grDb = props.gr ? Math.abs(Math.min(0, props.gr.grDb)) : null;
+	return pts;
+}
+function heroPathD(kind: BuiltinInsertKind, pts: Array<[number, number]>): {curve: string; fill: string} {
+	const curve = pts.map((p, i) => `${i ? 'L' : 'M'}${p[0].toFixed(1)},${p[1].toFixed(1)}`).join(' ');
+	const fill = kind === 'eq' ? `${curve} L${HERO_W},${HERO_H / 2} L0,${HERO_H / 2} Z` : `${curve} L${HERO_W},${HERO_H} L0,${HERO_H} Z`;
+	return {curve, fill};
+}
+/** Exponential approach with a time constant; frame-rate independent. */
+function heroSmooth(shown: number, target: number, dtMs: number, tauMs: number): number {
+	if (dtMs <= 0) return shown;
+	return shown + (target - shown) * (1 - Math.exp(-dtMs / tauMs));
+}
+
+function BuiltinHero(props: {
+	kind: BuiltinInsertKind;
+	params: Record<string, number | boolean>;
+	slotId?: string;
+	gr?: BuiltinLive;
+	selectedSection?: number;
+	onSelectSection?: (section: number) => void;
+	onParam: (k: string, v: number | boolean) => void;
+}) {
+	const W = HERO_W;
+	const H = HERO_H;
+	const dyn = heroDynRange(props.kind);
+	const dynX = (db: number) => ((db - dyn.lo) / (dyn.hi - dyn.lo)) * W;
+	const dynY = (db: number) => H - ((clamp(db, dyn.lo, dyn.hi) - dyn.lo) / (dyn.hi - dyn.lo)) * H;
+	const num = (k: string, f: number) => (typeof props.params[k] === 'number' ? (props.params[k] as number) : f);
 	const grScale = props.kind === 'gate' ? 60 : 24;
+
+	// --- animation state (refs only; no per-frame React render) ---
+	const rootRef = useRef<HTMLDivElement | null>(null);
+	const curveRef = useRef<SVGPathElement | null>(null);
+	const fillRef = useRef<SVGPathElement | null>(null);
+	const bandRef = useRef<SVGRectElement | null>(null);
+	const ceilingRef = useRef<SVGLineElement | null>(null);
+	const dynHandleRef = useRef<SVGCircleElement | null>(null);
+	const eqHandleRefs = useRef<Array<SVGCircleElement | null>>([]);
+	const eqTextRefs = useRef<Array<SVGTextElement | null>>([]);
+	const opPointRef = useRef<SVGCircleElement | null>(null);
+	const opTrailRef = useRef<SVGPolylineElement | null>(null);
+	const grFillRef = useRef<HTMLSpanElement | null>(null);
+	const grTrackRef = useRef<HTMLSpanElement | null>(null);
+	const grTextRef = useRef<HTMLSpanElement | null>(null);
+	const inFillRef = useRef<HTMLSpanElement | null>(null);
+	const inTrackRef = useRef<HTMLSpanElement | null>(null);
+	const outTrackRef = useRef<HTMLSpanElement | null>(null);
+	const outFillRef = useRef<HTMLSpanElement | null>(null);
+	const upTextRef = useRef<HTMLSpanElement | null>(null);
+	const clipRef = useRef<HTMLSpanElement | null>(null);
+	const gateRef = useRef<HTMLSpanElement | null>(null);
+	// Displayed (interpolated) parameters vs the true target. Type /
+	// slope / enable are structural: they snap, never morph.
+	const displayParamsRef = useRef<Record<string, number | boolean>>({...props.params});
+	const targetParamsRef = useRef(props.params);
+	targetParamsRef.current = props.params;
+	const structuralRef = useRef('');
+	const structural = [1, 2, 3]
+		.map((sec) => `${props.params[`section${sec}Type`]}:${props.params[`section${sec}Slope`]}:${props.params[`section${sec}Enabled`]}`)
+		.join('|');
+	if (structuralRef.current !== structural) {
+		structuralRef.current = structural;
+		displayParamsRef.current = {...props.params};
+	}
+	const targetLiveRef = useRef<BuiltinLive | undefined>(props.gr);
+	const lastLiveAtRef = useRef(0);
+	const shownLiveRef = useRef({gr: 0, up: 0, inDb: dyn.lo, outDb: dyn.lo});
+	const trailRef = useRef<Array<[number, number]>>([]);
+	const textCacheRef = useRef<Record<string, string>>({});
+	const rafRef = useRef<number | null>(null);
+	const lastFrameAtRef = useRef(0);
+	const visibleRef = useRef(true);
+
+	const setText = useCallback((key: string, el: HTMLElement | null, text: string) => {
+		if (el != null && textCacheRef.current[key] !== text) {
+			textCacheRef.current[key] = text;
+			el.textContent = text;
+		}
+	}, []);
+
+	// Redraw curve / bands / handles from the displayed parameters.
+	const drawCurve = useCallback(() => {
+		const params = displayParamsRef.current;
+		const dnum = (k: string, f: number) => (typeof params[k] === 'number' ? (params[k] as number) : f);
+		const {curve, fill} = heroPathD(props.kind, heroPoints(props.kind, params));
+		curveRef.current?.setAttribute('d', curve);
+		fillRef.current?.setAttribute('d', fill);
+		const band = bandRef.current;
+		if (band != null) {
+			if (props.kind === 'compressor') {
+				const x = dynX(dnum('thresholdDb', -18) - dnum('kneeDb', 6) / 2);
+				band.setAttribute('x', `${x}`);
+				band.setAttribute('width', `${Math.max(0, dynX(dnum('thresholdDb', -18) + dnum('kneeDb', 6) / 2) - x)}`);
+			} else if (props.kind === 'gate') {
+				const x = dynX(dnum('thresholdDb', -45) - 3);
+				band.setAttribute('x', `${x}`);
+				band.setAttribute('width', `${Math.max(2, dynX(dnum('thresholdDb', -45)) - x)}`);
+			} else if (props.kind === 'limiter') {
+				band.setAttribute('width', `${dynX(dnum('upwardThresholdDb', -24))}`);
+			}
+		}
+		if (ceilingRef.current != null) {
+			const y = `${dynY(dnum('ceilingDb', -1))}`;
+			ceilingRef.current.setAttribute('y1', y);
+			ceilingRef.current.setAttribute('y2', y);
+		}
+		if (dynHandleRef.current != null) {
+			const thr = props.kind === 'limiter' ? dnum('ceilingDb', -1) : dnum('thresholdDb', props.kind === 'gate' ? -45 : -18);
+			dynHandleRef.current.setAttribute('cx', `${dynX(thr)}`);
+			dynHandleRef.current.setAttribute('cy', `${dynY(thr)}`);
+		}
+		if (props.kind === 'eq') {
+			for (const sec of [1, 2, 3]) {
+				const f = dnum(`section${sec}Freq`, 1000);
+				const type = dnum(`section${sec}Type`, 1);
+				const g = type === 1 ? dnum(`section${sec}GainDb`, 0) : 0;
+				const x = (Math.log(clamp(f, 20, 20000) / 20) / Math.log(1000)) * W;
+				const y = H / 2 - (clamp(g, -18, 18) / 18) * (H / 2 - 6);
+				eqHandleRefs.current[sec]?.setAttribute('cx', `${x}`);
+				eqHandleRefs.current[sec]?.setAttribute('cy', `${y}`);
+				eqTextRefs.current[sec]?.setAttribute('x', `${x}`);
+				eqTextRefs.current[sec]?.setAttribute('y', `${y + 3}`);
+			}
+		}
+		// dynX/dynY derive from kind only.
+		// eslint-disable-next-line react-hooks/exhaustive-deps
+	}, [props.kind]);
+
+	const drawFrame = useCallback((now: number) => {
+		rafRef.current = null;
+		if (!visibleRef.current) return;
+		const dtMs = Math.min(50, Math.max(0, now - lastFrameAtRef.current));
+		lastFrameAtRef.current = now;
+		const reduced = typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)').matches === true;
+		// --- parameters: interpolate the picture toward the truth ---
+		let paramsMoving = false;
+		const display = displayParamsRef.current;
+		for (const [key, target] of Object.entries(targetParamsRef.current)) {
+			if (typeof target !== 'number') {
+				display[key] = target;
+				continue;
+			}
+			const shown = typeof display[key] === 'number' ? (display[key] as number) : target;
+			if (reduced || shown === target) {
+				display[key] = target;
+				continue;
+			}
+			// Frequency moves in log space so sweeps feel even.
+			const next = key.includes('Freq') && shown > 0 && target > 0
+				? Math.exp(heroSmooth(Math.log(shown), Math.log(target), dtMs, 30))
+				: heroSmooth(shown, target, dtMs, 30);
+			const done = key.includes('Freq') ? Math.abs(next / target - 1) < 0.001 : Math.abs(next - target) < 0.005;
+			display[key] = done ? target : next;
+			if (!done) paramsMoving = true;
+		}
+		drawCurve();
+		// --- live values: fast attack, slower release, stale decay ---
+		const stale = lastLiveAtRef.current === 0 || now - lastLiveAtRef.current > 350;
+		const live = stale ? undefined : targetLiveRef.current;
+		const shown = shownLiveRef.current;
+		const targetGr = live ? Math.abs(Math.min(0, live.grDb)) : 0;
+		const targetUp = live?.upwardGainDb ?? 0;
+		const targetIn = live?.inDb != null && Number.isFinite(live.inDb) ? clamp(live.inDb, dyn.lo, 6) : dyn.lo;
+		const targetOut = live?.outDb != null && Number.isFinite(live.outDb) ? clamp(live.outDb, dyn.lo, 6) : dyn.lo;
+		if (reduced) {
+			shown.gr = targetGr;
+			shown.up = targetUp;
+			shown.inDb = targetIn;
+			shown.outDb = targetOut;
+		} else {
+			shown.gr = heroSmooth(shown.gr, targetGr, dtMs, targetGr > shown.gr ? 18 : 90);
+			shown.up = heroSmooth(shown.up, targetUp, dtMs, targetUp > shown.up ? 30 : 110);
+			shown.inDb = heroSmooth(shown.inDb, targetIn, dtMs, targetIn > shown.inDb ? 18 : 110);
+			shown.outDb = heroSmooth(shown.outDb, targetOut, dtMs, targetOut > shown.outDb ? 18 : 110);
+		}
+		const liveMoving =
+			Math.abs(shown.gr - targetGr) > 0.02 || Math.abs(shown.up - targetUp) > 0.02 ||
+			Math.abs(shown.inDb - targetIn) > 0.05 || Math.abs(shown.outDb - targetOut) > 0.05;
+		if (!liveMoving) {
+			shown.gr = targetGr;
+			shown.up = targetUp;
+			shown.inDb = targetIn;
+			shown.outDb = targetOut;
+		}
+		if (grFillRef.current != null) {
+			grFillRef.current.style.transform = `scaleX(${clamp(shown.gr / grScale, 0, 1)})`;
+		}
+		setText('gr', grTextRef.current, stale && shown.gr < 0.05 ? '—' : `-${shown.gr.toFixed(1)}dB`);
+		grTrackRef.current?.setAttribute('aria-valuenow', `${-Number(shown.gr.toFixed(1))}`);
+		const ioScale = (db: number) => clamp((db + 60) / 66, 0, 1);
+		if (inFillRef.current != null) inFillRef.current.style.transform = `scaleX(${ioScale(shown.inDb)})`;
+		if (outFillRef.current != null) outFillRef.current.style.transform = `scaleX(${ioScale(shown.outDb)})`;
+		const inAria = `${Math.round(shown.inDb)}`;
+		if (textCacheRef.current.inAria !== inAria) {textCacheRef.current.inAria = inAria; inTrackRef.current?.setAttribute('aria-valuenow', inAria);}
+		const outAria = `${Math.round(shown.outDb)}`;
+		if (textCacheRef.current.outAria !== outAria) {textCacheRef.current.outAria = outAria; outTrackRef.current?.setAttribute('aria-valuenow', outAria);}
+		setText('up', upTextRef.current, `Up ${stale && shown.up < 0.05 ? '—' : `+${shown.up.toFixed(1)}dB`}`);
+		if (clipRef.current != null) {
+			clipRef.current.className = !stale && live?.clip ? styles.paramClip : '';
+		}
+		if (gateRef.current != null) {
+			const open = stale ? null : (live?.gateOpen ?? null);
+			setText('gate', gateRef.current, open == null ? '○' : open ? '● OPEN' : '○ CLOSED');
+			gateRef.current.className = open ? styles.paramGateOpen : '';
+		}
+		// Operating point + short trail on the transfer curve.
+		if (opPointRef.current != null) {
+			const x = dynX(shown.inDb);
+			const y = dynY(shown.outDb);
+			opPointRef.current.setAttribute('cx', `${x}`);
+			opPointRef.current.setAttribute('cy', `${y}`);
+			opPointRef.current.setAttribute('opacity', shown.inDb > dyn.lo + 1 ? '1' : '0');
+			const trail = trailRef.current;
+			if (!stale && shown.inDb > dyn.lo + 1) {
+				trail.push([x, y]);
+				if (trail.length > 14) trail.shift();
+			} else if (trail.length > 0) {
+				trail.shift();
+			}
+			opTrailRef.current?.setAttribute('points', trail.map((p) => `${p[0].toFixed(1)},${p[1].toFixed(1)}`).join(' '));
+		}
+		// Keep looping while anything moves or fresh reports may
+		// still arrive; a settled, stale hero costs zero.
+		if ((paramsMoving || liveMoving || !stale) && typeof requestAnimationFrame === 'function') {
+			rafRef.current = requestAnimationFrame(drawFrame);
+		}
+		// dynX/dynY derive from kind only.
+		// eslint-disable-next-line react-hooks/exhaustive-deps
+	}, [drawCurve, grScale, props.kind, setText]);
+
+	const kick = useCallback(() => {
+		if (!visibleRef.current) return;
+		if (rafRef.current == null && typeof requestAnimationFrame === 'function') {
+			lastFrameAtRef.current = performance.now();
+			rafRef.current = requestAnimationFrame(drawFrame);
+		}
+	}, [drawFrame]);
+
+	// Parameter edits (knob / handle / numeric) start the picture.
+	useEffect(() => {
+		kick();
+	}, [props.params, kick]);
+
+	// Live push subscription for this slot.
+	const slotId = props.slotId;
+	useEffect(() => {
+		if (slotId == null) return;
+		return subscribeMixerLevels((levels) => {
+			targetLiveRef.current = levels.builtinGr?.find((entry) => entry.slotId === slotId);
+			lastLiveAtRef.current = performance.now();
+			kick();
+		});
+	}, [slotId, kick]);
+
+	// Slow-poll fallback when no push has arrived recently.
+	useEffect(() => {
+		if (performance.now() - lastLiveAtRef.current < 500) return;
+		if (props.gr != null) {
+			targetLiveRef.current = props.gr;
+			lastLiveAtRef.current = performance.now();
+			kick();
+		}
+	}, [props.gr, kick]);
+
+	// Stop while hidden / off-screen; resume on return.
+	useEffect(() => {
+		const root = rootRef.current;
+		let intersecting = true;
+		const update = () => {
+			const visible = intersecting && document.visibilityState !== 'hidden';
+			visibleRef.current = visible;
+			if (!visible && rafRef.current != null) {
+				cancelAnimationFrame(rafRef.current);
+				rafRef.current = null;
+			}
+			if (visible) kick();
+		};
+		const observer = root != null && typeof IntersectionObserver === 'function'
+			? new IntersectionObserver((entries) => {
+				intersecting = entries[0]?.isIntersecting !== false;
+				update();
+			})
+			: null;
+		if (root != null) observer?.observe(root);
+		document.addEventListener('visibilitychange', update);
+		update();
+		return () => {
+			observer?.disconnect();
+			document.removeEventListener('visibilitychange', update);
+			if (rafRef.current != null) cancelAnimationFrame(rafRef.current);
+			rafRef.current = null;
+		};
+	}, [kick]);
+
+	// Initial picture from the displayed parameters (rAF takes over).
+	const display = displayParamsRef.current;
+	const dnum = (k: string, f: number) => (typeof display[k] === 'number' ? (display[k] as number) : f);
+	const {curve: path, fill: fillPath} = heroPathD(props.kind, heroPoints(props.kind, display));
 	// Draggable graph markers: dynamics threshold / limiter ceiling.
 	const graphDrag = (apply: (db: number) => void) => (e: ReactPointerEvent<SVGCircleElement>) => {
 		const el = e.currentTarget;
@@ -1283,8 +1722,9 @@ function BuiltinHero(props: {
 		window.addEventListener('pointerup', up);
 	};
 	const thrDb = props.kind === 'limiter' ? num('ceilingDb', -1) : num('thresholdDb', props.kind === 'gate' ? -45 : -18);
+	const thrShown = props.kind === 'limiter' ? dnum('ceilingDb', -1) : dnum('thresholdDb', props.kind === 'gate' ? -45 : -18);
 	return (
-		<div className={styles.paramHero}>
+		<div className={styles.paramHero} ref={rootRef}>
 			<svg viewBox={`0 0 ${W} ${H}`} className={styles.paramGraph} role="img" aria-label={`${props.kind} graph`}>
 				{props.kind === 'eq' ? (
 					<>
@@ -1308,29 +1748,38 @@ function BuiltinHero(props: {
 					</>
 				)}
 				{props.kind === 'compressor' && num('kneeDb', 6) > 0 && (
-					<rect x={dynX(num('thresholdDb', -18) - num('kneeDb', 6) / 2)} y="0" width={Math.max(0, dynX(num('thresholdDb', -18) + num('kneeDb', 6) / 2) - dynX(num('thresholdDb', -18) - num('kneeDb', 6) / 2))} height={H} className={styles.paramBand} />
+					<rect ref={bandRef} x={dynX(dnum('thresholdDb', -18) - dnum('kneeDb', 6) / 2)} y="0" width={Math.max(0, dynX(dnum('thresholdDb', -18) + dnum('kneeDb', 6) / 2) - dynX(dnum('thresholdDb', -18) - dnum('kneeDb', 6) / 2))} height={H} className={styles.paramBand} />
 				)}
 				{props.kind === 'gate' && (
-					<rect x={dynX(num('thresholdDb', -45) - 3)} y="0" width={Math.max(2, dynX(num('thresholdDb', -45)) - dynX(num('thresholdDb', -45) - 3))} height={H} className={styles.paramBand} />
+					<rect ref={bandRef} x={dynX(dnum('thresholdDb', -45) - 3)} y="0" width={Math.max(2, dynX(dnum('thresholdDb', -45)) - dynX(dnum('thresholdDb', -45) - 3))} height={H} className={styles.paramBand} />
 				)}
 				{props.kind === 'limiter' && num('upwardMaxBoostDb', 0) > 0 && (
-					<rect x="0" y="0" width={dynX(num('upwardThresholdDb', -24))} height={H} className={styles.paramUpBand} />
+					<rect ref={bandRef} x="0" y="0" width={dynX(dnum('upwardThresholdDb', -24))} height={H} className={styles.paramUpBand} />
 				)}
-				<path d={fillPath} className={styles.paramFill} />
-				<path d={path} className={styles.paramCurve} />
-				{props.kind === 'limiter' && <line x1="0" y1={dynY(num('ceilingDb', -1))} x2={W} y2={dynY(num('ceilingDb', -1))} className={styles.paramCeiling} />}
+				<path ref={fillRef} d={fillPath} className={styles.paramFill} />
+				<path ref={curveRef} d={path} className={styles.paramCurve} />
+				{props.kind === 'limiter' && <line ref={ceilingRef} x1="0" y1={dynY(dnum('ceilingDb', -1))} x2={W} y2={dynY(dnum('ceilingDb', -1))} className={styles.paramCeiling} />}
+				{props.kind !== 'eq' && (
+					<>
+						<polyline ref={opTrailRef} className={styles.paramOpTrail} points="" aria-hidden="true" />
+						<circle ref={opPointRef} cx={dynX(dyn.lo)} cy={dynY(dyn.lo)} r="4.5" opacity="0" className={styles.paramOpPoint} aria-hidden="true" />
+					</>
+				)}
 				{props.kind === 'eq' &&
 					[1, 2, 3].map((sec) => {
 						const f = num(`section${sec}Freq`, 1000);
 						const type = num(`section${sec}Type`, 1);
 						const enabled = props.params[`section${sec}Enabled`] === true;
 						const g = type === 1 ? num(`section${sec}GainDb`, 0) : 0;
-						const x = (Math.log(clamp(f, 20, 20000) / 20) / Math.log(1000)) * W;
-						const y = H / 2 - (clamp(g, -18, 18) / 18) * (H / 2 - 6);
+						const fShown = dnum(`section${sec}Freq`, 1000);
+						const gShown = type === 1 ? dnum(`section${sec}GainDb`, 0) : 0;
+						const x = (Math.log(clamp(fShown, 20, 20000) / 20) / Math.log(1000)) * W;
+						const y = H / 2 - (clamp(gShown, -18, 18) / 18) * (H / 2 - 6);
 						const selected = props.selectedSection === sec;
 						return (
 							<g key={sec} className={clsx(styles.paramHandleGroup, !enabled && styles.paramHandleOff)}>
 								<circle
+									ref={(el) => {eqHandleRefs.current[sec] = el;}}
 									cx={x}
 									cy={y}
 									r={selected ? 10 : 8}
@@ -1368,14 +1817,15 @@ function BuiltinHero(props: {
 										window.addEventListener('pointerup', up);
 									}}
 								/>
-								<text x={x} y={y + 3} className={styles.paramHandleText}>{sec}</text>
+								<text ref={(el) => {eqTextRefs.current[sec] = el;}} x={x} y={y + 3} className={styles.paramHandleText}>{sec}</text>
 							</g>
 						);
 					})}
 				{props.kind !== 'eq' && (
 					<circle
-						cx={dynX(thrDb)}
-						cy={dynY(thrDb)}
+						ref={dynHandleRef}
+						cx={dynX(thrShown)}
+						cy={dynY(thrShown)}
 						r="8"
 						className={styles.paramHandle}
 						tabIndex={0}
@@ -1402,18 +1852,28 @@ function BuiltinHero(props: {
 				{props.kind === 'eq' ? <span>10k</span> : <span>OUT ↑</span>}
 				{props.kind === 'eq' ? <span>20kHz</span> : <span>0dB</span>}
 			</div>
-			{props.kind !== 'eq' && (
-				<div className={styles.paramMeters}>
-					<span className={styles.paramGrLabel}>GR</span>
-					<span className={styles.paramGrTrack} role="meter" aria-label="Gain reduction" aria-valuemin={-grScale} aria-valuemax={0} aria-valuenow={grDb == null ? 0 : -Number(grDb.toFixed(1))}>
-						<span className={styles.paramGrFill} style={{width: `${grDb == null ? 0 : clamp((grDb / grScale) * 100, 0, 100)}%`}} />
-					</span>
-					<span>{grDb == null ? '—' : `-${grDb.toFixed(1)}dB`}</span>
-					{props.kind === 'limiter' && <span>Up {props.gr?.upwardGainDb == null ? '—' : `+${props.gr.upwardGainDb.toFixed(1)}dB`}</span>}
-					{props.kind === 'limiter' && <span className={props.gr?.clip ? styles.paramClip : undefined}>CLIP</span>}
-					{props.kind === 'gate' && <span className={props.gr?.gateOpen ? styles.paramGateOpen : undefined}>{props.gr?.gateOpen == null ? '○' : props.gr.gateOpen ? '● OPEN' : '○ CLOSED'}</span>}
-				</div>
-			)}
+			<div className={styles.paramMeters}>
+				<span className={styles.paramGrLabel}>IN</span>
+				<span ref={inTrackRef} className={styles.paramIoTrack} role="meter" aria-label="Input level" aria-valuemin={-60} aria-valuemax={6} aria-valuenow={-60}>
+					<span ref={inFillRef} className={styles.paramIoFill} style={{transform: 'scaleX(0)'}} />
+				</span>
+				<span className={styles.paramGrLabel}>OUT</span>
+				<span ref={outTrackRef} className={styles.paramIoTrack} role="meter" aria-label="Output level" aria-valuemin={-60} aria-valuemax={6} aria-valuenow={-60}>
+					<span ref={outFillRef} className={styles.paramIoFill} style={{transform: 'scaleX(0)'}} />
+				</span>
+				{props.kind !== 'eq' && (
+					<>
+						<span className={styles.paramGrLabel}>GR</span>
+						<span ref={grTrackRef} className={styles.paramGrTrack} role="meter" aria-label="Gain reduction" aria-valuemin={-grScale} aria-valuemax={0} aria-valuenow={0}>
+							<span ref={grFillRef} className={styles.paramGrFill} style={{transform: 'scaleX(0)'}} />
+						</span>
+						<span ref={grTextRef}>—</span>
+					</>
+				)}
+				{props.kind === 'limiter' && <span ref={upTextRef}>Up —</span>}
+				{props.kind === 'limiter' && <span ref={clipRef}>CLIP</span>}
+				{props.kind === 'gate' && <span ref={gateRef}>○</span>}
+			</div>
 		</div>
 	);
 }
@@ -1422,7 +1882,8 @@ function BuiltinParamEditor(props: {
 	kind: BuiltinInsertKind;
 	params: Record<string, number | boolean>;
 	onParam: (key: string, value: number | boolean) => void;
-	gr?: {grDb: number; clip: boolean; upwardGainDb?: number; gateOpen?: boolean};
+	slotId?: string;
+	gr?: BuiltinLive;
 }) {
 	const params = {...builtinInsertDefaults(props.kind), ...props.params};
 	const num = (key: string, fallback: number) => {
@@ -1441,7 +1902,7 @@ function BuiltinParamEditor(props: {
 		const accent = EQ_SECTION_COLORS[section - 1];
 		return (
 			<div className={styles.paramEditor}>
-				<BuiltinHero kind={props.kind} params={params} gr={props.gr} selectedSection={section} onSelectSection={setSelectedSection} onParam={set} />
+				<BuiltinHero kind={props.kind} params={params} slotId={props.slotId} gr={props.gr} selectedSection={section} onSelectSection={setSelectedSection} onParam={set} />
 				<div className={styles.popoverRow} role="tablist" aria-label="EQ section">
 					{[1, 2, 3].map((sec) => (
 						<button
@@ -1485,7 +1946,7 @@ function BuiltinParamEditor(props: {
 	}
 	if (props.kind === 'gate') return (
 		<div className={styles.paramEditor}>
-			<BuiltinHero kind={props.kind} params={params} gr={props.gr} onParam={set} />
+			<BuiltinHero kind={props.kind} params={params} slotId={props.slotId} gr={props.gr} onParam={set} />
 			<KnobRow>
 				<ParamKnob label="Thr" defaultValue={-45} value={num('thresholdDb', -45)} min={-90} max={0} step={0.5} unit="dB" onChange={(v) => set('thresholdDb', v)} />
 				<ParamKnob label="Range" defaultValue={-60} value={num('rangeDb', -60)} min={-90} max={0} step={1} unit="dB" onChange={(v) => set('rangeDb', v)} />
@@ -1497,7 +1958,7 @@ function BuiltinParamEditor(props: {
 	);
 	if (props.kind === 'compressor') return (
 		<div className={styles.paramEditor}>
-			<BuiltinHero kind={props.kind} params={params} gr={props.gr} onParam={set} />
+			<BuiltinHero kind={props.kind} params={params} slotId={props.slotId} gr={props.gr} onParam={set} />
 			<div className={styles.popoverRow}>
 				<button type="button" className={clsx(styles.miniToggle, !bool('rms', false) && styles.miniToggleActive)} aria-pressed={!bool('rms', false)} onClick={() => set('rms', false)}>Peak</button>
 				<button type="button" className={clsx(styles.miniToggle, bool('rms', false) && styles.miniToggleActive)} aria-pressed={bool('rms', false)} onClick={() => set('rms', true)}>RMS</button>
@@ -1514,7 +1975,7 @@ function BuiltinParamEditor(props: {
 	);
 	return (
 		<div className={styles.paramEditor}>
-			<BuiltinHero kind={props.kind} params={params} gr={props.gr} onParam={set} />
+			<BuiltinHero kind={props.kind} params={params} slotId={props.slotId} gr={props.gr} onParam={set} />
 			<KnobRow>
 				<ParamKnob label="Ceiling" defaultValue={-1} value={num('ceilingDb', -1)} min={-12} max={0} step={0.1} unit="dB" onChange={(v) => set('ceilingDb', v)} />
 				<ParamKnob label="Thr" defaultValue={-3} value={num('thresholdDb', -3)} min={-24} max={0} step={0.1} unit="dB" onChange={(v) => set('thresholdDb', v)} />
@@ -1590,12 +2051,18 @@ export function ChannelStrip(props: ChannelStripProps) {
 
 	// Post-fader metering shows what the output receives (mute cuts it).
 	// Per-channel L/R (stereo) or single (mono/voice); null-safe.
-	const displayedLevels = props.levelsDb.map((db) => {
-		if (db == null || !Number.isFinite(db)) return null;
-		if (props.levelsPostFader) return db;
-		if (props.meterMode === 'pre') return db;
-		return props.muted ? null : db + props.gainDb;
-	});
+	const displayTransform = (raw: Array<number | null>): Array<number | null> =>
+		raw.map((db) => {
+			if (db == null || !Number.isFinite(db)) return null;
+			if (props.levelsPostFader) return db;
+			if (props.meterMode === 'pre') return db;
+			return props.muted ? null : db + props.gainDb;
+		});
+	const displayedLevels = displayTransform(props.levelsDb);
+	const meterFeed =
+		props.meterFeed == null
+			? undefined
+			: (levels: MixerLevels) => displayTransform((props.meterFeed as (l: MixerLevels) => Array<number | null>)(levels));
 
 	const peakLevelDb = Math.max(
 		...props.levelsDb.map((db) => (db == null || !Number.isFinite(db) ? Number.NEGATIVE_INFINITY : db)),
@@ -1721,7 +2188,7 @@ export function ChannelStrip(props: ChannelStripProps) {
 									}}
 									aria-haspopup="menu"
 									aria-expanded={insertMenu?.index === index}
-									title={insert.title ?? `${insert.label}（クリックでエディタ、Shift+クリックで追加エディタ、Ctrl/Cmd+クリックでバイパス、▾/右クリックでメニュー、Alt+ドラッグでコピー）`}
+									title={insert.title ?? `${insert.label}（Enter/クリック: エディタ、B/Ctrl+クリック: バイパス、I/Ctrl+Alt+クリック: 無効化、Delete: 外す、Alt+↑↓: 並び替え、Alt+ドラッグ: 複製）`}
 									draggable={props.onReorderInsert != null}
 									onDragStart={(event) => {
 										setDragInsertIndex(index);
@@ -1913,6 +2380,7 @@ export function ChannelStrip(props: ChannelStripProps) {
 					</div>
 					<StripMeter
 						levelsDb={displayedLevels}
+						feed={meterFeed}
 						peakHold={props.peakHold}
 						label={`${props.name}（${props.meterMode === 'pre' ? 'Pre' : 'Post'}）`}
 						wide={props.wideMeters}
@@ -1964,7 +2432,7 @@ export function ChannelStrip(props: ChannelStripProps) {
 						className={clsx(styles.stateButton, styles.soloButton, props.solo && styles.soloActive, props.soloSafe && styles.safeActive)}
 						aria-pressed={props.solo === true}
 						aria-label={`${props.name} ソロ`}
-						title="ソロ"
+						title="ソロ（Ctrl+クリック: Solo Safe、Alt+クリック: 全トラック、Alt+Shift+クリック: 選択トラック）"
 						onClick={(e) => {if ((e.ctrlKey || e.metaKey) && props.onSoloSafeChange) props.onSoloSafeChange(props.soloSafe !== true); else if (e.altKey && props.onSoloGesture) props.onSoloGesture(e.shiftKey ? 'selected' : 'all', props.solo !== true); else props.onSoloChange?.(props.solo !== true);}}
 						data-flx="voice.mixer.strip.solo"
 					>
@@ -1976,7 +2444,7 @@ export function ChannelStrip(props: ChannelStripProps) {
 					className={clsx(styles.stateButton, styles.muteButton, props.muted && styles.muteActive)}
 					aria-pressed={props.muted}
 					aria-label={`${props.name} ミュート`}
-					title="ミュート"
+					title="ミュート（Alt+クリック: 全トラック、Alt+Shift+クリック: 選択トラック）"
 					onClick={(e) => {if (e.altKey && props.onMuteGesture) props.onMuteGesture(e.shiftKey ? 'selected' : 'all', !props.muted); else props.onMuteChange(!props.muted);}}
 					data-flx="voice.mixer.strip.mute"
 				>
@@ -2094,7 +2562,7 @@ export function ChannelStrip(props: ChannelStripProps) {
 							<button type="button" className={styles.miniButton} aria-pressed={paramPinned} title="Target（開いたまま）" onClick={() => setParamPinned((v) => !v)}>◎</button>
 						</div>
 						<BuiltinParamEditor kind={props.inserts[paramIndex]?.builtinKind as BuiltinInsertKind} params={props.inserts[paramIndex]?.builtinParams ?? {}}
-							gr={props.inserts[paramIndex]?.gr} onParam={(key, value) => props.onInsertParamChange?.(paramIndex, key, value)} />
+							slotId={props.inserts[paramIndex]?.id} gr={props.inserts[paramIndex]?.gr} onParam={(key, value) => props.onInsertParamChange?.(paramIndex, key, value)} />
 						<div className={styles.popoverRow}>
 							<button type="button" className={styles.miniButton} aria-pressed={props.inserts[paramIndex]?.bypassed === true} title="Bypass" onClick={() => props.inserts[paramIndex]?.onToggle?.()}>BYP</button>
 							<button type="button" className={styles.miniButton} aria-pressed={props.inserts[paramIndex]?.inactive === true} onClick={() => props.inserts[paramIndex]?.onToggleActive?.()}>OFF</button>
@@ -2541,6 +3009,14 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 	// Editor open success/failure arrives asynchronously from the
 	// engine with its stage; surface failures in the ! badge instead
 	// of failing silently.
+	// Live meter push: subscribe once per bank mount (mixer panel and
+	// settings tab alike); StripMeters fan out from the store at
+	// display rate. Unmount unsubscribes, hidden windows get no push.
+	useEffect(() => {
+		const api = (window as unknown as {fluxerStudio?: {onLevels?: (cb: (levels: unknown) => void) => () => void}}).fluxerStudio;
+		if (api?.onLevels == null) return;
+		return api.onLevels((raw) => publishMixerLevels(raw));
+	}, []);
 	useEffect(() => {
 		const api = (window as unknown as {fluxerStudio?: {onEditorEvent?: (cb: (event: unknown) => void) => () => void}}).fluxerStudio;
 		if (api?.onEditorEvent == null) return;
@@ -2883,11 +3359,18 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 					}, immediate);
 				const sourceLevel = levels?.sources?.find((entry) => entry.sourceId === strip.sourceId);
 				// Stereo strips meter L/R separately; voice/mono single bar.
-				const stripLevelsDb: Array<number | null> = isVoice || source?.mono === true
-					? [sourceLevel != null ? Math.max(sourceLevel.leftDb, sourceLevel.rightDb) : (levels?.voiceDb ?? null)]
-					: sourceLevel != null
-						? [sourceLevel.leftDb, sourceLevel.rightDb]
-						: [null, null];
+				// One selector for the poll snapshot and the live feed, so
+				// both paths always show the same tap.
+				const stripMeterFeed = (live: MixerLevels): Array<number | null> => {
+					const entry = live.sources?.find((candidate) => candidate.sourceId === strip.sourceId);
+					return isVoice || source?.mono === true
+						? [entry != null ? Math.max(entry.leftDb, entry.rightDb) : live.voiceDb]
+						: entry != null
+							? [entry.leftDb, entry.rightDb]
+							: [null, null];
+				};
+				const stripLevelsDb: Array<number | null> =
+					levels == null ? (isVoice || source?.mono === true ? [null] : [null, null]) : stripMeterFeed(levels);
 				const sourceState = props.engineRunning === false ? '○' : sourceLevel == null ? '—' : sourceLevel.state === 'signal' ? '信号' : sourceLevel.state === 'unrouted' ? '未送信' : sourceLevel.state === 'no-input' ? '未選択' : sourceLevel.state === 'muted' ? 'Mute' : '無音';
 
 				// I/O input selector: voice = mic capture device, DAW =
@@ -3182,6 +3665,7 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 							})
 						}
 						levelsDb={stripLevelsDb}
+						meterFeed={stripMeterFeed}
 						muted={strip.muted}
 						onMuteChange={(muted) => patchStrip({muted}, true)}
 						solo={strip.solo}
@@ -3229,17 +3713,18 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 				const outputs = profile.routes
 					.filter((route) => route.fromId === bus.id && route.enabled && !route.muted)
 					.map((route) => nameOf(route.toId));
-				const busLevel = levels?.buses?.find((entry) => entry.busId === bus.id);
-				const busLevels: Array<number | null> =
-					bus.id === 'voice-bus'
-						? [levels?.voiceDb ?? busLevel?.leftDb ?? null]
-						: busLevel != null
-							? [busLevel.leftDb, busLevel.rightDb]
+				const busMeterFeed = (live: MixerLevels): Array<number | null> => {
+					const entry = live.buses?.find((candidate) => candidate.busId === bus.id);
+					return bus.id === 'voice-bus'
+						? [live.voiceDb ?? entry?.leftDb ?? null]
+						: entry != null
+							? [entry.leftDb, entry.rightDb]
 							: bus.id === 'mix-bus' || bus.id === 'live-bus'
-								? levels == null
-									? [null, null]
-									: [levels.liveLeftDb, levels.liveRightDb]
+								? [live.liveLeftDb, live.liveRightDb]
 								: [null, null];
+				};
+				const busLevels: Array<number | null> =
+					levels == null ? (bus.id === 'voice-bus' ? [null] : [null, null]) : busMeterFeed(levels);
 				return (
 					<ChannelStrip
 						key={bus.id}
@@ -3278,6 +3763,7 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 						gainDb={bus.gainDb}
 						onGainChange={(gainDb) => patchBus({gainDb})}
 						levelsDb={busLevels}
+						meterFeed={busMeterFeed}
 						muted={bus.muted}
 						onMuteChange={(muted) => patchBus({muted}, true)}
 						solo={bus.solo}
@@ -3336,6 +3822,7 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 					})
 				}
 				levelsDb={levels == null ? [null, null] : [levels.liveLeftDb, levels.liveRightDb]}
+				meterFeed={(live) => [live.liveLeftDb, live.liveRightDb]}
 				levelsPostFader
 				muted={settings.masterMuted === true}
 				onMuteChange={(masterMuted) =>
