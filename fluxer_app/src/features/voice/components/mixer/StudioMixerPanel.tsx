@@ -177,7 +177,7 @@ interface EngineStatus {
 		builtinGr?: Array<{slotId: string; grDb: number; clip: boolean; upwardGainDb?: number; gateOpen?: boolean}>;
 	} | null;
 	silenceWarning: {source: string; silent: boolean; message: string} | null;
-	latency: {totalMs: number} | null;
+	latency: {totalMs: number; path?: {estimatedLiveMs: number; estimatedVoiceMs: number} | null} | null;
 	lastError: string | null;
 	restartCount: number;
 	desiredRunning?: boolean;
@@ -756,8 +756,8 @@ function StudioMixerPanel() {
 						}
 					/>
 				)}
-				<span className={styles.engineStatus} role="status" aria-label={status?.running ? `エンジン稼働中${status.latency != null ? ` レイテンシ ${status.latency.totalMs.toFixed(1)}ms` : ''}` : 'エンジン停止中'} title={status?.running ? 'エンジン稼働中' : 'エンジン停止中'} data-flx="voice.mixer.engine-status">
-					{status?.running ? `●${status.latency != null ? ` ${status.latency.totalMs.toFixed(1)}ms` : ''}` : '○'}
+				<span className={styles.engineStatus} role="status" aria-label={status?.running ? `エンジン稼働中${status.latency != null ? ` レイテンシ ${(status.latency.path?.estimatedLiveMs ?? status.latency.totalMs).toFixed(0)}ms` : ''}` : 'エンジン停止中'} title={status?.running ? 'エンジン稼働中（表示は送信経路レイテンシ推定、ネットワーク除く）' : 'エンジン停止中'} data-flx="voice.mixer.engine-status">
+					{status?.running ? `●${status.latency != null ? ` 約${(status.latency.path?.estimatedLiveMs ?? status.latency.totalMs).toFixed(0)}ms` : ''}` : '○'}
 				</span>
 				<span
 					className={clsx(styles.saveState, saveState === 'error' && styles.saveStateError)}
@@ -812,7 +812,7 @@ function StudioMixerPanel() {
 						levels={levels}
 						engineRunning={status == null ? null : status.running}
 						silenceSilent={status?.silenceWarning?.silent === true}
-						latencyMs={status?.latency?.totalMs ?? null}
+						latencyMs={status?.latency?.path?.estimatedLiveMs ?? status?.latency?.totalMs ?? null}
 						fillHeight
 						onEdit={edit}
 					/>
