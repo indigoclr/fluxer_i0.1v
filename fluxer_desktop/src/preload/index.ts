@@ -1033,7 +1033,6 @@ contextBridge.exposeInMainWorld('fluxerStudio', {
 	clearDiscordToken: () => ipcRenderer.invoke('fluxer-studio:discord-clear-token'),
 	discordInviteUrl: (applicationId: string) =>
 		ipcRenderer.invoke('fluxer-studio:discord-invite-url', applicationId),
-	selfTest: () => ipcRenderer.invoke('fluxer-studio:self-test'),
 	discordDisconnect: () => ipcRenderer.invoke('fluxer-studio:discord-disconnect'),
 	discordLogin: () => ipcRenderer.invoke('fluxer-studio:discord-login'),
 	discordState: () => ipcRenderer.invoke('fluxer-studio:discord-state'),
