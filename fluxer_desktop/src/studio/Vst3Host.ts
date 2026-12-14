@@ -46,6 +46,9 @@ export interface PluginAuthorizationInfo {
 	readonly source: string;
 	readonly detail: string;
 	readonly guidance: string;
+	readonly checkedAt?: string;
+	readonly method?: string;
+	readonly hints?: Array<string>;
 }
 
 export function pluginAuthorizationInfo(plugin: {
@@ -61,10 +64,15 @@ export function pluginAuthorizationInfo(plugin: {
 	}
 	if (error) return {status: 'error', source: 'scan/load error', detail: error,
 		guidance: 'エラーを確認し、プラグインを再インストール／再スキャンしてください。'};
+	if (/ilok|pace/i.test(`${plugin.vendor ?? ''} ${plugin.name}`)) {
+		return {status: 'unknown', source: 'iLok/PACE (no license API)', method: 'enumeration',
+			detail: 'iLokの認証先（USB／マシン／Cloud）はホストから読めません。読み込み結果とベンダーポップアップが正です。',
+			guidance: 'iLok License ManagerでUSB／このPC／Cloudへ有効化し、PACE License Servicesが動作中か確認してください。パスワードやコードは本アプリに入力しないでください。'};
+	}
 	if (plugin.isWaveShell || /waves/i.test(plugin.vendor ?? '')) {
 		return {status: 'unknown', source: 'WaveShell (no license API)',
 			detail: 'VST3標準にライセンス照会APIは無く、WaveShellから認証状態は読めません。',
-			guidance: 'Waves CentralでライセンスがこのPCに割り当てられているか確認してください。未認証の場合はプラグイン画面（ポップアップ）に案内が表示されます。'};
+			guidance: 'Waves CentralのManage Licensesで、このプラグインのライセンスをこのPCまたはUSBへ送ってください。未認証でも一覧に残り選択でき、ベンダーポップアップが表示されます。パスワードは本アプリに入力しないでください。'};
 	}
 	return {status: 'unknown', source: 'VST3 factory/moduleinfo',
 		detail: 'VST3標準にライセンス照会APIは無いため、読み込み成功／失敗とプラグイン画面の表示が正です。',
