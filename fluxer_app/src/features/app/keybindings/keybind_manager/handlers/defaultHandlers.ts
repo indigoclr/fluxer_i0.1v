@@ -56,6 +56,7 @@ import {
 	isDiscordModeOpen,
 	openDiscordMode,
 	openDiscordModeSettings,
+	requestDiscordNav,
 } from '@app/features/voice/components/discord/DiscordMode';
 import {requestStudioMixerHistory, toggleStudioMixer} from '@app/features/voice/components/mixer/StudioMixerPanel';
 import VoiceRuntime from '@app/features/voice/engine/VoiceRuntime';
@@ -322,6 +323,7 @@ export function registerDefaultKeybindHandlers(host: HandlerHost, i18n: I18n): v
 	});
 	host.register('message_focus_textarea', ({type}) => {
 		if (type !== 'press') return;
+		if (isDiscordModeOpen() && requestDiscordNav('focus_composer')) return;
 		if (focusEnclosingMessage()) return;
 		const channelId = host.currentChannelId;
 		if (!channelId) return;
@@ -447,10 +449,12 @@ export function registerDefaultKeybindHandlers(host: HandlerHost, i18n: I18n): v
 	}
 	host.register('nav_channel_next', ({type}) => {
 		if (type !== 'press') return;
+		if (isDiscordModeOpen() && requestDiscordNav('nav_channel_next')) return;
 		host.cycleChannelInCurrentContext(1);
 	});
 	host.register('nav_channel_prev', ({type}) => {
 		if (type !== 'press') return;
+		if (isDiscordModeOpen() && requestDiscordNav('nav_channel_prev')) return;
 		host.cycleChannelInCurrentContext(-1);
 	});
 	host.register('nav_section_next', ({type}) => {
@@ -463,30 +467,37 @@ export function registerDefaultKeybindHandlers(host: HandlerHost, i18n: I18n): v
 	});
 	host.register('misc_open_context_menu', ({type}) => {
 		if (type !== 'press') return;
+		if (isDiscordModeOpen() && requestDiscordNav('open_context_menu')) return;
 		openContextMenuForFocusedElement();
 	});
 	host.register('nav_guild_next', ({type}) => {
 		if (type !== 'press') return;
+		if (isDiscordModeOpen() && requestDiscordNav('nav_guild_next')) return;
 		host.cycleGuildLikeSlot(1);
 	});
 	host.register('nav_guild_prev', ({type}) => {
 		if (type !== 'press') return;
+		if (isDiscordModeOpen() && requestDiscordNav('nav_guild_prev')) return;
 		host.cycleGuildLikeSlot(-1);
 	});
 	host.register('nav_unread_next', ({type}) => {
 		if (type !== 'press') return;
+		if (isDiscordModeOpen() && requestDiscordNav('nav_unread_next')) return;
 		host.cycleFilteredChannelInCurrentGuild((c) => ReadStates.hasUnread(c.id), 1);
 	});
 	host.register('nav_unread_prev', ({type}) => {
 		if (type !== 'press') return;
+		if (isDiscordModeOpen() && requestDiscordNav('nav_unread_prev')) return;
 		host.cycleFilteredChannelInCurrentGuild((c) => ReadStates.hasUnread(c.id), -1);
 	});
 	host.register('nav_mention_next', ({type}) => {
 		if (type !== 'press') return;
+		if (isDiscordModeOpen() && requestDiscordNav('nav_mention_next')) return;
 		host.cycleFilteredChannelInCurrentGuild((c) => ReadStates.getMentionCount(c.id) > 0, 1);
 	});
 	host.register('nav_mention_prev', ({type}) => {
 		if (type !== 'press') return;
+		if (isDiscordModeOpen() && requestDiscordNav('nav_mention_prev')) return;
 		host.cycleFilteredChannelInCurrentGuild((c) => ReadStates.getMentionCount(c.id) > 0, -1);
 	});
 	host.register('voice_start_dm_call', ({type, shiftKey}) => {
@@ -576,6 +587,7 @@ export function registerDefaultKeybindHandlers(host: HandlerHost, i18n: I18n): v
 	});
 	host.register('chat_focus_textarea', ({type}) => {
 		if (type !== 'press') return;
+		if (isDiscordModeOpen() && requestDiscordNav('focus_composer')) return;
 		const channelId = host.currentChannelId;
 		if (!channelId) return;
 		focusChannelTextareaFromKeybind(channelId);
