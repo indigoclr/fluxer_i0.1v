@@ -1109,7 +1109,7 @@ describe('profile robustness (bug hunt 2026-12-14)', () => {
 			scenes: [null],
 			vst3Blacklist: ['a', 7, null],
 			voiceFx: {vst3Slots: [null, 'x']},
-			discord: {token: 'secret', botToken: 'secret2'},
+			discord: {token: 'secret', botToken: 'secret2', bridgeMappings: [{id: 'legacy-bridge'}]},
 		});
 		expect(migrated.sources.length).toBeGreaterThan(0);
 		expect(migrated.strips).toEqual([]);
@@ -1119,6 +1119,8 @@ describe('profile robustness (bug hunt 2026-12-14)', () => {
 		expect(migrated.vst3Blacklist).toEqual(['a']);
 		expect(migrated.voiceFx.vst3Slots.every((slot) => slot.builtinKind === 'gate')).toBe(true);
 		expect(JSON.stringify(migrated)).not.toContain('secret');
+		// Removed Discord-Fluxer bridge: legacy mappings are dropped.
+		expect(migrated.discord).not.toHaveProperty('bridgeMappings');
 	});
 
 	it('never writes a token to disk on save', () => {
