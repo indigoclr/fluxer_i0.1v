@@ -448,9 +448,6 @@ export const FriendsSkeleton = observer(function FriendsSkeleton() {
 			return 0;
 		}
 		let count = 1;
-		if (headerLayout.updaterVisible) {
-			count += 1;
-		}
 		if (headerLayout.staffToolsVisible) {
 			count += 1;
 		}
