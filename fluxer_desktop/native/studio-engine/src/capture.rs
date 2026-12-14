@@ -1,8 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Capture sources feeding 48 kHz stereo ring buffers.
 //! Windows: WASAPI shared-mode capture (mic / interface loopback pair),
-//! render-device loopback, and process loopback. Other platforms:
-//! stub reporting unsupported (Linux paused, macOS not shipping).
+//! render-device loopback, and process loopback. Linux: PipeWire /
+//! PulseAudio via libpulse-simple (mic source, sink monitor) plus
+//! per-app PipeWire node capture (see capture_linux.rs). Other
+//! platforms: stub reporting unsupported (macOS not shipping).
+
+#[cfg(target_os = "linux")]
+#[path = "capture_linux.rs"]
+pub mod linux;
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -99,12 +105,14 @@ pub fn spawn_capture(
         .spawn(move || {
             #[cfg(windows)]
             crate::capture_windows::run_capture(kind, ring, events, source_name, stop_thread);
-            #[cfg(not(windows))]
+            #[cfg(target_os = "linux")]
+            linux::run_capture(kind, ring, events, source_name, stop_thread);
+            #[cfg(not(any(windows, target_os = "linux")))]
             {
                 let _ = (kind, ring);
                 events(serde_json::json!({
                     "type": "error",
-                    "message": format!("capture '{source_name}' unsupported on this platform (Windows engine)"),
+                    "message": format!("capture '{source_name}' unsupported on this platform"),
                 }));
                 while !stop_thread.load(Ordering::SeqCst) {
                     std::thread::sleep(std::time::Duration::from_millis(50));
