@@ -504,6 +504,28 @@ async function loadStudioShareProfile(): Promise<StudioShareProfile | null> {
 	return profile != null && typeof profile === 'object' ? (profile as StudioShareProfile) : null;
 }
 
+/**
+ * Legacy migration: the studio app-audio OFF used to be a stored
+ * veto (settings.screenShareAppAudio). Main now surfaces it once
+ * as a runtime hint; fold OFF into the single source (standard
+ * settings) so removing the veto does not re-enable audio, then
+ * consume the hint so it can never veto again after the user
+ * re-enables app audio in standard settings.
+ */
+async function consumeLegacyScreenShareAppAudio(): Promise<void> {
+	const api = getStudioShareApi();
+	if (!api) return;
+	const raw = await api.getProfile();
+	const hint = (raw as {legacyScreenShareAppAudio?: unknown} | null)?.legacyScreenShareAppAudio;
+	if (typeof hint !== 'boolean') return;
+	if (hint === false && VoiceSettings.getShareAppAudio()) {
+		VoiceSettingsCommands.update({shareAppAudio: false, muteStreamAudio: true});
+	}
+	if (typeof api.updateProfile === 'function') {
+		await api.updateProfile({legacyScreenShareAppAudio: null});
+	}
+}
+
 async function patchStudioShareProfile(patch: (profile: StudioShareProfile) => void): Promise<boolean> {
 	const api = getStudioShareApi();
 	if (!api) return false;
@@ -1419,21 +1441,8 @@ const ScreenSharePickerModalLoadedContent = observer(
 			if (activeTab !== 'studio') return;
 			let cancelled = false;
 			void loadStudioShareProfile()
-				.then((profile) => {
-					// Legacy migration: studio app-audio OFF was a veto.
-					// Fold it into the single source (standard settings)
-					// so removing the veto does not re-enable audio, then
-					// consume the mirror so it can never veto again after
-					// the user re-enables app audio in standard settings.
-					if (typeof profile?.settings?.screenShareAppAudio === 'boolean') {
-						if (profile.settings.screenShareAppAudio === false && VoiceSettings.getShareAppAudio()) {
-							VoiceSettingsCommands.update({shareAppAudio: false, muteStreamAudio: true});
-						}
-						delete profile.settings.screenShareAppAudio;
-						void patchStudioShareProfile((draft) => {
-							if (draft.settings) delete draft.settings.screenShareAppAudio;
-						});
-					}
+				.then(async (profile) => {
+					await consumeLegacyScreenShareAppAudio().catch(() => undefined);
 					if (!cancelled) setStudioProfile(profile);
 				})
 				.catch(() => {
