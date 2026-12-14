@@ -10,7 +10,7 @@ import defaultsJson from './builtin-defaults.json';
  * (the limiter upward attack/release had already diverged: 50/200
  * in the mixer vs 100/300 in Types/Rust — unified to 100/300).
  */
-export type BuiltinInsertKind = 'gate' | 'eq' | 'compressor' | 'limiter';
+export type BuiltinInsertKind = 'gate' | 'eq' | 'compressor' | 'limiter' | 'gain';
 
 export const BUILTIN_DEFAULTS: Record<BuiltinInsertKind, Record<string, number | boolean>> =
 	defaultsJson as Record<BuiltinInsertKind, Record<string, number | boolean>>;
