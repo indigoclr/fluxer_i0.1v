@@ -22,12 +22,14 @@
  * On web (bridge absent) the button/host render nothing.
  */
 
+import Accessibility from '@app/features/accessibility/state/Accessibility';
 import {useRovingFocusList} from '@app/features/app/hooks/useRovingFocusList';
 import {SafeMarkdown} from '@app/features/messaging/components/markdown';
 import {TooltipWithKeybind} from '@app/features/ui/keybind_hint/KeybindHint';
 import {Tooltip} from '@app/features/ui/tooltip/Tooltip';
 import styles from '@app/features/voice/components/discord/DiscordMode.module.css';
 import {groupDiscordChannels, groupUnreadCount} from '@app/features/voice/components/discord/DiscordChannelGroups';
+import {resolveDiscordVoiceActivation, type DiscordVoiceGesture} from '@app/features/voice/components/discord/DiscordVoiceJoinBehavior';
 import {isStudioMixerOpen, StudioMixerButton} from '@app/features/voice/components/mixer/StudioMixerPanel';
 import {observeDocumentDynamicDisplay} from '@app/features/voice/studio/DynamicDisplayVisibility';
 import {saveProfilePatch} from '@app/features/voice/studio/ProfilePatch';
@@ -216,7 +218,6 @@ interface StudioProfileLike {
 		tokenSecretName: string;
 		gainDb: number;
 		notificationsEnabled?: boolean;
-		autoLoginEnabled?: boolean;
 	};
 	revision?: number;
 	[key: string]: unknown;
@@ -227,7 +228,7 @@ interface DiscordModeApi {
 	updateProfile?(patch: unknown): Promise<unknown>;
 	setDiscordToken(token: string): Promise<{ok: boolean; error?: string}>;
 	clearDiscordToken(): Promise<unknown>;
-	discordStatus(): Promise<{hasToken: boolean; decryptable: boolean; notificationsEnabled?: boolean; autoLoginEnabled?: boolean}>;
+	discordStatus(): Promise<{hasToken: boolean; decryptable: boolean; notificationsEnabled?: boolean}>;
 	discordInviteUrl(applicationId: string, preset?: string): Promise<{ok: boolean; url?: string; error?: string}>;
 	discordDisconnect(): Promise<unknown>;
 	discordLogin(): Promise<DiscordActionResult<DiscordBotStateInfo>>;
@@ -519,6 +520,9 @@ function DiscordModeScreen() {
 	const memberListRef = useRovingFocusList<HTMLElement>({focusableSelector: '[data-nav="true"]'});
 	const settingsNavRef = useRovingFocusList<HTMLElement>({focusableSelector: '[data-nav="true"]'});
 	const composerRef = useRef<HTMLTextAreaElement | null>(null);
+	// Same-channel join already in flight (bot state polls lag the IPC):
+	// a double click must not issue a second join for one activation.
+	const joiningVoiceRef = useRef<string | null>(null);
 	const messageListRef = useRef<HTMLDivElement | null>(null);
 	const [manualUserId, setManualUserId] = useState('');
 	const [threadName, setThreadName] = useState('');
@@ -564,9 +568,9 @@ function DiscordModeScreen() {
 	const [tokenDecryptable, setTokenDecryptable] = useState<boolean | null>(null);
 	const [appId, setAppId] = useState('');
 	const [notificationsEnabled, setNotificationsEnabled] = useState(true);
-	const [autoLoginEnabled, setAutoLoginEnabled] = useState(true);
 	const [discordGainDb, setDiscordGainDb] = useState(0);
 	const profileRef = useRef<StudioProfileLike | null>(null);
+	const gainSaveTimerRef = useRef<number | null>(null);
 
 	useEffect(() => { if (target.settings) setView('settings'); else if (target.guildId != null || target.channelId != null) setView('main'); }, [target.settings, target.guildId, target.channelId]);
 	useEffect(() => {
@@ -611,7 +615,6 @@ function DiscordModeScreen() {
 		profileRef.current = profile;
 		setAppId(profile.discord.applicationId ?? '');
 		setNotificationsEnabled(profile.discord.notificationsEnabled !== false);
-		setAutoLoginEnabled(profile.discord.autoLoginEnabled !== false);
 		setDiscordGainDb(profile.discord.gainDb ?? 0);
 	}, [api, saveDiscordSettings]);
 	useEffect(() => { if (view === 'settings') void loadDiscordSettings(); }, [loadDiscordSettings, view]);
@@ -752,7 +755,12 @@ function DiscordModeScreen() {
 		const timer = window.setInterval(() => {
 			void api
 				?.discordState()
-				.then(setBot)
+				.then((next) => {
+					// Idle polls return an identical state object shape;
+					// keeping the previous reference avoids re-rendering
+					// the whole screen (lists + history) every 3 s.
+					setBot((prev) => (JSON.stringify(prev) === JSON.stringify(next) ? prev : next));
+				})
 				.catch(() => undefined);
 		}, 3000);
 		return () => window.clearInterval(timer);
@@ -768,8 +776,11 @@ function DiscordModeScreen() {
 			void refreshGuild(target.guildId).then(() => {
 				if (target.channelId != null) {
 					const targetChannel = guildCache.get(target.guildId!)?.channels.find((c) => c.id === target.channelId);
-					if (targetChannel?.kind === 'voice') setSelVoice(target.channelId);
-					else setSelText(target.channelId);
+					// One current channel, like Fluxer: the notification
+					// target replaces any text/voice/DM selection.
+					setActiveDm('');
+					if (targetChannel?.kind === 'voice') { setSelVoice(target.channelId); setSelText(''); }
+					else { setSelText(target.channelId); setSelVoice(''); }
 					clearUnread(target.channelId);
 					if (targetChannel?.kind !== 'voice') requestAnimationFrame(() => composerRef.current?.focus());
 					void api
@@ -871,6 +882,10 @@ function DiscordModeScreen() {
 		setCenterOpen(true);
 		setSelMember(memberId);
 		setActiveDm(memberId);
+		// One current destination, like Fluxer: DM replaces any
+		// text/voice selection (selectText already does the reverse).
+		setSelText('');
+		setSelVoice('');
 		requestAnimationFrame(() => composerRef.current?.focus());
 	}, []);
 	// Stick to the newest message only while already at the bottom
@@ -909,25 +924,74 @@ function DiscordModeScreen() {
 		if (contextMenu == null) return;
 		const close = () => setContextMenu(null);
 		const onKey = (event: KeyboardEvent) => {
-			if (event.key === 'Escape') { event.stopPropagation(); close(); }
+			// Esc restores focus to the row that opened the menu
+			// (Fluxer context-menu convention); outside click does not.
+			if (event.key === 'Escape') { event.stopPropagation(); closeContextMenu(); }
 		};
 		document.addEventListener('mousedown', close);
 		window.addEventListener('keydown', onKey, true);
 		return () => { document.removeEventListener('mousedown', close); window.removeEventListener('keydown', onKey, true); };
-	}, [contextMenu]);
+	}, [closeContextMenu, contextMenu]);
 
 
 	// --- Call controls: one handler set for the sidebar connected panel,
 	// the center call bar and context menus (same state everywhere).
-	const joinVoice = useCallback((channelId: string) => {
+	const joinVoice = useCallback((channelId: string, skipConfirm = false) => {
 		if (api == null || !selGuild || !channelId || bot?.voiceStatus === 'connecting') return;
-		const name = channels.find((channel) => channel.id === channelId)?.name ?? 'ボイスチャンネル';
-		if (!window.confirm(`ボイスチャンネル「${name}」へBotが参加しますか？`)) return;
+		if (bot?.voiceChannelId === channelId || joiningVoiceRef.current === channelId) return;
+		// Fluxer default: joining needs no confirmation. Only the
+		// Accessibility confirm-before-joining setting asks, and a
+		// double click / context-menu join already counts as explicit.
+		if (!skipConfirm && Accessibility.confirmBeforeJoiningVoiceChannels) {
+			const name = channels.find((channel) => channel.id === channelId)?.name ?? 'ボイスチャンネル';
+			if (!window.confirm(`ボイスチャンネル「${name}」へBotが参加しますか？`)) return;
+		}
+		joiningVoiceRef.current = channelId;
 		void api.discordJoinVoice(selGuild, channelId).then((result) => {
 			if (result.ok) { setBot(result.data ?? null); say('参加しました（送信停止中）。'); }
 			else say(result.error ?? '参加に失敗しました。', false);
+		}).finally(() => { if (joiningVoiceRef.current === channelId) joiningVoiceRef.current = null; });
+	}, [api, bot?.voiceChannelId, bot?.voiceStatus, channels, say, selGuild]);
+	// Voice row activation = Fluxer channel list: single click (and
+	// Enter/Space, which fire the button click) selects AND joins,
+	// unless the double-click accessibility setting is on. The
+	// joined channel only opens; another channel moves the Bot.
+	const activateVoice = useCallback((channelId: string, gesture: DiscordVoiceGesture) => {
+		setSelVoice(channelId);
+		setSelText('');
+		setActiveDm('');
+		setCenterOpen(true);
+		const activation = resolveDiscordVoiceActivation(gesture, {
+			joined: bot?.voiceChannelId === channelId,
+			connecting: bot?.voiceStatus === 'connecting' || joiningVoiceRef.current === channelId,
+			requiresDoubleClick: Accessibility.voiceChannelJoinRequiresDoubleClick,
+			confirmBeforeJoining: Accessibility.confirmBeforeJoiningVoiceChannels,
 		});
-	}, [api, bot?.voiceStatus, channels, say, selGuild]);
+		if (activation === 'join') joinVoice(channelId, true);
+		else if (activation === 'confirm-join') joinVoice(channelId);
+	}, [bot?.voiceChannelId, bot?.voiceStatus, joinVoice]);
+	const selectText = useCallback((channelId: string) => {
+		setSelText(channelId);
+		setSelVoice('');
+		setActiveDm('');
+		clearUnread(channelId);
+		setCenterOpen(true);
+		requestAnimationFrame(() => composerRef.current?.focus());
+	}, [clearUnread]);
+	// Guild switch = Fluxer rail: channel/member selection from the
+	// previous guild never leaks into the next one. Returning to the
+	// guild the Bot is connected in reselects the joined channel.
+	const selectGuild = useCallback((guildId: string) => {
+		if (guildId === selGuild) { void refreshGuild(guildId); return; }
+		setSelGuild(guildId);
+		setActiveDm('');
+		setSelText('');
+		setSelMember('');
+		setSelRole('');
+		setSelMessage('');
+		setSelVoice(bot?.voiceGuildId === guildId ? bot?.voiceChannelId ?? '' : '');
+		void refreshGuild(guildId);
+	}, [bot?.voiceChannelId, bot?.voiceGuildId, refreshGuild, selGuild]);
 	const leaveVoice = useCallback(() => {
 		if (api == null) return;
 		void api.discordLeaveVoice().then((result) => {
@@ -938,7 +1002,8 @@ function DiscordModeScreen() {
 	const toggleSending = useCallback(() => {
 		if (api == null) return;
 		const next = !(bot?.sending ?? false);
-		if (next && !window.confirm('Mix音声の送信を開始しますか？')) return;
+		// Call-control toggle: the click itself is the explicit
+		// action (Fluxer mute/share toggles never confirm).
 		void api.discordSetSending(next).then((result) => {
 			if (result.ok) { setBot(result.data ?? null); say(next ? 'Mix音声送信を開始しました。' : 'Mix音声送信を停止しました。'); }
 			else say(result.error ?? '送信切替に失敗しました。', false);
@@ -981,9 +1046,7 @@ function DiscordModeScreen() {
 				if (guilds.length === 0) return true;
 				const index = guilds.findIndex((guild) => guild.id === selGuild);
 				const next = guilds[index < 0 ? (action === 'nav_guild_next' ? 0 : guilds.length - 1) : (index + (action === 'nav_guild_next' ? 1 : -1) + guilds.length) % guilds.length]!;
-				setSelGuild(next.id);
-				setActiveDm('');
-				void refreshGuild(next.id);
+				selectGuild(next.id);
 				requestAnimationFrame(() => document.querySelector<HTMLElement>(`[data-guild-id="${next.id}"]`)?.focus());
 				return true;
 			}
@@ -995,11 +1058,7 @@ function DiscordModeScreen() {
 			const index = pool.findIndex((channel) => channel.id === selText);
 			const delta = action.endsWith('_next') ? 1 : -1;
 			const next = pool[index < 0 ? (delta > 0 ? 0 : pool.length - 1) : (index + delta + pool.length) % pool.length]!;
-			setSelText(next.id);
-			setActiveDm('');
-			clearUnread(next.id);
-			setCenterOpen(true);
-			requestAnimationFrame(() => composerRef.current?.focus());
+			selectText(next.id);
 			return true;
 		};
 	});
@@ -1061,16 +1120,15 @@ function DiscordModeScreen() {
 			const joined = bot?.voiceChannelId === channel.id;
 			return (
 				<div key={channel.id}>
-					<Tooltip text={joined ? `${channel.name}（参加中）` : `${channel.name}（ダブルクリックで参加）`} position="right" data-flx="discord.mode.sidebar.voice-tooltip">
+					<Tooltip text={joined ? `${channel.name}（参加中）` : Accessibility.voiceChannelJoinRequiresDoubleClick ? `${channel.name}（ダブルクリックで参加）` : `${channel.name}（クリックで参加）`} position="right" data-flx="discord.mode.sidebar.voice-tooltip">
 					<button type="button" aria-current={selVoice === channel.id ? 'page' : undefined}
-						aria-label={`ボイスチャンネル ${channel.name}${joined ? '（参加中）' : ''}${occupants.length > 0 ? `（${occupants.length}人）` : ''}`}
+						aria-label={`ボイスチャンネル ${channel.name}${joined ? '（参加中）' : Accessibility.voiceChannelJoinRequiresDoubleClick ? '（ダブルクリックで参加）' : '（クリックで参加）'}${occupants.length > 0 ? `（${occupants.length}人）` : ''}`}
 						className={selVoice === channel.id ? `${styles.channelRow} ${styles.channelActive}` : styles.channelRow}
-						onClick={() => setSelVoice(channel.id)} onDoubleClick={() => { setSelVoice(channel.id); if (!joined) joinVoice(channel.id); }}
+						onClick={() => activateVoice(channel.id, 'primary')} onDoubleClick={() => activateVoice(channel.id, 'double')}
 						onContextMenu={(event) => openMenu(event, `ボイスチャンネル ${channel.name}`, [
-							{label: '選択', onSelect: () => setSelVoice(channel.id)},
 							joined
 								? {label: 'ボイスから退出', danger: true, onSelect: leaveVoice}
-								: {label: 'ボイスに参加', onSelect: () => { setSelVoice(channel.id); joinVoice(channel.id); }},
+								: {label: 'ボイスに参加', onSelect: () => activateVoice(channel.id, 'context')},
 							{label: 'チャンネル招待リンクを作成', disabled: !capAvailable(overview, 'invite-create'), onSelect: () => void runAction('invite-create', {guildId: selGuild, channelId: channel.id}, null, 'チャンネル招待リンクを作成しました（操作画面に表示）。')},
 						])}
 						data-nav="true" data-discord-context="true" data-flx="discord.mode.sidebar.voice">
@@ -1099,10 +1157,10 @@ function DiscordModeScreen() {
 				aria-current={selText === channel.id ? 'page' : undefined}
 				aria-label={`テキストチャンネル ${channel.name}${unread > 0 ? `（未読${unread}件）` : ''}`}
 				className={`${styles.channelRow}${selText === channel.id ? ` ${styles.channelActive}` : ''}${unread > 0 && selText !== channel.id ? ` ${styles.channelUnread}` : ''}`}
-				onClick={() => { setSelText(channel.id); setActiveDm(''); clearUnread(channel.id); requestAnimationFrame(() => composerRef.current?.focus()); }}
+				onClick={() => selectText(channel.id)}
 				onContextMenu={(event) => openMenu(event, `テキストチャンネル ${channel.name}`, [
-					{label: '開く', onSelect: () => { setSelText(channel.id); setActiveDm(''); clearUnread(channel.id); requestAnimationFrame(() => composerRef.current?.focus()); }},
-					{label: '履歴を更新', onSelect: () => { setSelText(channel.id); setActiveDm(''); void loadHistory(channel.id, true); }},
+					{label: '開く', onSelect: () => selectText(channel.id)},
+					{label: '履歴を更新', onSelect: () => { selectText(channel.id); void loadHistory(channel.id, true); }},
 					{label: 'チャンネル招待リンクを作成', disabled: !capAvailable(overview, 'invite-create'), onSelect: () => void runAction('invite-create', {guildId: selGuild, channelId: channel.id}, null, 'チャンネル招待リンクを作成しました（操作画面に表示）。')},
 					{label: 'チャンネルを削除', danger: true, disabled: !capAvailable(overview, 'channel-manage'), onSelect: () => void runAction('channel-delete', {guildId: selGuild, channelId: channel.id}, `「# ${channel.name}」を削除しますか？（取り消せません）`, 'チャンネルを削除しました。')},
 				])}
@@ -1142,6 +1200,31 @@ function DiscordModeScreen() {
 		);
 	};
 
+	// Single-line forms submit on Enter (Fluxer form convention);
+	// the buttons below call the same handlers.
+	const saveToken = () => {
+		if (tokenDraft.trim() === '') return;
+		void api.setDiscordToken(tokenDraft.trim()).then(async (result) => {
+			setTokenDraft('');
+			if (result.ok) { say('トークンを保存しました。'); await loadDiscordSettings(); await refreshAll(); }
+			else say(result.error ?? '保存に失敗しました。', false);
+		});
+	};
+	const createThread = () => {
+		if (!selText || !threadName || !capAvailable(overview, 'thread-create')) return;
+		void runAction('thread-create', {guildId: selGuild, channelId: selText, messageId: selMessage || undefined, name: threadName}, null, 'スレッドを作成しました。');
+	};
+	const createChannel = () => {
+		if (!newChannelName || !capAvailable(overview, 'channel-manage')) return;
+		void runAction('channel-create', {guildId: selGuild, name: newChannelName, kind: newChannelKind}, null, 'チャンネルを作成しました。');
+	};
+	const submitOnEnter = (submit: () => void) => (event: ReactKeyboardEvent<HTMLInputElement>) => {
+		if (event.key === 'Enter' && !event.nativeEvent.isComposing && event.nativeEvent.keyCode !== 229) {
+			event.preventDefault();
+			submit();
+		}
+	};
+
 	const settingsCategories = [
 		{id: 'connection' as const, label: '接続', keywords: 'トークン API 貼り付け 保存 削除 テスト ID ゲイン'},
 		{id: 'invite' as const, label: 'Bot招待', keywords: 'Bot招待 招待 URL 権限 プリセット サーバーへ追加'},
@@ -1168,7 +1251,9 @@ function DiscordModeScreen() {
 				</button>
 				</Tooltip>
 				<input className={styles.input} type="search" placeholder="設定を検索" aria-label="設定を検索" autoFocus
-					value={settingsSearch} onChange={(event) => setSettingsSearch(event.target.value)} data-flx="discord.settings.search" />
+					value={settingsSearch} onChange={(event) => setSettingsSearch(event.target.value)}
+					onKeyDown={(event) => { if (event.key === 'Escape' && settingsSearch !== '') { event.stopPropagation(); setSettingsSearch(''); } }}
+					data-flx="discord.settings.search" />
 				<div className={styles.category}>Discord Bot</div>
 				{settingsCategories.map((category) => (
 					<button key={category.id} type="button" aria-current={settingsCategory === category.id ? 'page' : undefined}
@@ -1191,15 +1276,11 @@ function DiscordModeScreen() {
 						<p className={styles.note}>トークンは暗号化保存。再表示・平文・ログなし。表示はオフライン固定。</p>
 						<label className={styles.label}>Botトークン
 							<input className={styles.input} type="password" autoComplete="off" placeholder="トークンを貼り付け"
-								value={tokenDraft} onChange={(event) => setTokenDraft(event.target.value)} data-flx="discord.settings.token" />
+								value={tokenDraft} onChange={(event) => setTokenDraft(event.target.value)} onKeyDown={submitOnEnter(saveToken)} data-flx="discord.settings.token" />
 						</label>
 						<div className={styles.row}>
 							<button type="button" className={`${styles.button} ${styles.primary}`} disabled={tokenDraft.trim() === ''}
-								onClick={() => void api.setDiscordToken(tokenDraft.trim()).then(async (result) => {
-									setTokenDraft('');
-									if (result.ok) { say('トークンを保存しました。'); await loadDiscordSettings(); await refreshAll(); }
-									else say(result.error ?? '保存に失敗しました。', false);
-								})} data-flx="discord.settings.token-save">保存</button>
+								onClick={saveToken} data-flx="discord.settings.token-save">保存</button>
 							<button type="button" className={styles.button} disabled={!hasToken}
 								onClick={() => { if (!window.confirm('保存済みトークンを削除しますか？')) return;
 									void api.clearDiscordToken().then(async () => { say('トークンを削除しました。'); await loadDiscordSettings(); await refreshAll(); });
@@ -1238,7 +1319,14 @@ function DiscordModeScreen() {
 								onChange={(event) => {
 									const value = Math.max(-60, Math.min(12, Number(event.target.value) || 0));
 									setDiscordGainDb(value);
-									void saveDiscordSettings((draft) => { draft.discord.gainDb = value; });
+									// Debounce the profile save: each save clones +
+									// diffs the whole profile and reconfigures the
+									// engine, so per-keystroke saves stalled typing.
+									if (gainSaveTimerRef.current != null) window.clearTimeout(gainSaveTimerRef.current);
+									gainSaveTimerRef.current = window.setTimeout(() => {
+										gainSaveTimerRef.current = null;
+										void saveDiscordSettings((draft) => { draft.discord.gainDb = value; });
+									}, 400);
 								}} data-flx="discord.settings.gain" />
 						</label>
 					</section>
@@ -1277,18 +1365,10 @@ function DiscordModeScreen() {
 								onChange={(event) => {
 									setNotificationsEnabled(event.target.checked);
 									void saveDiscordSettings((draft) => { draft.discord.notificationsEnabled = event.target.checked; })
-										.then((ok) => { if (ok) say(event.target.checked ? '通知を受け取ります。' : '通知を止めました。'); });
-								}} data-flx="discord.settings.notifications-toggle" /> 通知を受け取る（バッジ・トースト）</span>
+										.then((ok) => { if (ok) say(event.target.checked ? '通知・自動ログインを有効にしました。' : '通知・自動ログインを止めました（手動ログインは可）。'); });
+								}} data-flx="discord.settings.notifications-toggle" /> 通知・自動ログイン（バッジ・トースト／起動時ログイン）</span>
 						</label>
-						<label className={styles.label}>
-							<span><input type="checkbox" checked={autoLoginEnabled}
-								onChange={(event) => {
-									setAutoLoginEnabled(event.target.checked);
-									void saveDiscordSettings((draft) => { draft.discord.autoLoginEnabled = event.target.checked; })
-										.then((ok) => { if (ok) say(event.target.checked ? '起動時に自動ログインします。' : '自動ログインを止めました（手動ログインは可）。'); });
-								}} data-flx="discord.settings.auto-login-toggle" /> 起動時に自動ログイン</span>
-						</label>
-						<p className={styles.note}>通知と自動ログインは別設定。通知OFFでも自動ログインは止まらず、自動ログインOFFでも手動ログイン中は通知。参加・送信・投稿は明示操作のみ。切断で自動ログイン抑制。</p>
+						<p className={styles.note}>通知と自動ログインは同じ設定。OFFで両方停止（手動ログインは可）。参加・送信・投稿は明示操作のみ。切断で自動ログイン抑制。</p>
 					</section>
 				)}
 				{settingsCategory === 'guide' && (
@@ -1348,10 +1428,10 @@ function DiscordModeScreen() {
 						<button type="button" aria-label={guild.name} aria-current={selGuild === guild.id ? 'page' : undefined}
 							className={selGuild === guild.id ? `${styles.railIcon} ${styles.railActive}` : styles.railIcon}
 							onMouseEnter={() => prefetchGuild(guild.id)} onFocus={() => prefetchGuild(guild.id)}
-							onClick={() => { setSelGuild(guild.id); setActiveDm(''); void refreshGuild(guild.id); }}
+							onClick={() => selectGuild(guild.id)}
 							onContextMenu={(event) => openMenu(event, `サーバー ${guild.name}`, [
-								{label: '開く', onSelect: () => { setSelGuild(guild.id); setActiveDm(''); void refreshGuild(guild.id); }},
-								{label: '更新', onSelect: () => { setSelGuild(guild.id); void refreshGuild(guild.id, false, true); }},
+								{label: '開く', onSelect: () => selectGuild(guild.id)},
+								{label: '更新', onSelect: () => { if (guild.id === selGuild) void refreshGuild(guild.id, false, true); else selectGuild(guild.id); }},
 								{label: 'Discord設定', onSelect: () => setView('settings')},
 							])}
 							data-nav="true" data-discord-context="true" data-guild-id={guild.id} data-flx="discord.mode.rail.guild">
@@ -1402,7 +1482,11 @@ function DiscordModeScreen() {
 								{group.name != null && (
 									<button type="button" className={styles.categoryHeader} aria-expanded={!collapsed}
 										aria-label={`カテゴリ ${group.name}${collapsed ? '（折りたたみ中）' : ''}${groupUnread > 0 ? `（未読${groupUnread}件）` : ''}`}
-										onClick={() => toggleCategory(selGuild, group.id)} data-nav="true" data-flx="discord.mode.sidebar.category">
+										onClick={() => toggleCategory(selGuild, group.id)}
+										onContextMenu={(event) => openMenu(event, `カテゴリ ${group.name}`, [
+											{label: collapsed ? 'カテゴリを展開' : 'カテゴリを折りたたむ', onSelect: () => toggleCategory(selGuild, group.id)},
+										])}
+										data-nav="true" data-discord-context="true" data-flx="discord.mode.sidebar.category">
 										<span className={styles.categoryChevron} aria-hidden="true">{collapsed ? '▸' : '▾'}</span>
 										<span className={styles.channelName}>{group.name}</span>
 										{collapsed && groupUnread > 0 ? <span className={styles.mentionBadge}>{groupUnread > 99 ? '99+' : groupUnread}</span> : null}
@@ -1494,7 +1578,7 @@ function DiscordModeScreen() {
 								</>
 							) : (
 								<button type="button" className={`${styles.button} ${styles.primary}`} disabled={!selVoice || bot?.voiceStatus === 'connecting'}
-									onClick={() => joinVoice(selVoice)} data-flx="discord.mode.call.join">
+									onClick={() => activateVoice(selVoice, 'explicit')} data-flx="discord.mode.call.join">
 									{bot?.voiceStatus === 'connecting' ? '接続中…' : `「${voiceName}」に参加`}
 								</button>
 							)}
@@ -1690,7 +1774,7 @@ function DiscordModeScreen() {
 						<section className={styles.card} data-flx="discord.mode.voice">
 							<h3 className={styles.cardTitle}>ボイス</h3>
 							<p className={styles.note} role="status">
-								{bot?.voiceStatus === 'connecting' ? 'ボイス接続中…' : bot?.voiceStatus === 'ready' && bot?.voiceChannelId ? `参加中: ${joinedVoiceName}` : bot?.voiceStatus === 'disconnected' ? 'ボイス切断（再接続中）' : selVoice ? `選択中: ${voiceName}（ダブルクリック／右クリックで参加）` : '左のボイスチャンネルを選んでください'} ／ Mix送信: {bot?.sending ? '中' : '停止'} ／ 受信:{' '}
+								{bot?.voiceStatus === 'connecting' ? 'ボイス接続中…' : bot?.voiceStatus === 'ready' && bot?.voiceChannelId ? `参加中: ${joinedVoiceName}` : bot?.voiceStatus === 'disconnected' ? 'ボイス切断（再接続中）' : selVoice ? `選択中: ${voiceName}（未参加）` : '左のボイスチャンネルを選んでください'} ／ Mix送信: {bot?.sending ? '中' : '停止'} ／ 受信:{' '}
 								{bot?.receiving ? `中（受信${bot.receivedBytes ?? 0} bytes／再生${bot.receivedPcmBytes ?? 0} bytes）` : '停止'} ／ 送信PCM: {bot?.sentPcmBytes ?? 0} bytes{bot?.playerStatus ? ` ／ プレイヤー: ${bot.playerStatus}` : ''}
 							</p>
 							{bot?.voiceError ? <p className={styles.error} role="alert" data-flx="discord.mode.voice-error">{bot.voiceError}</p> : null}
@@ -1753,6 +1837,7 @@ function DiscordModeScreen() {
 										className={styles.input}
 										value={threadName}
 										onChange={(event) => setThreadName(event.target.value)}
+										onKeyDown={submitOnEnter(createThread)}
 										data-flx="discord.mode.thread-name"
 									/>
 								</label>
@@ -1923,6 +2008,7 @@ function DiscordModeScreen() {
 										className={styles.input}
 										value={newChannelName}
 										onChange={(event) => setNewChannelName(event.target.value)}
+										onKeyDown={submitOnEnter(createChannel)}
 										data-flx="discord.mode.new-channel-name"
 									/>
 								</label>
@@ -2100,8 +2186,8 @@ function DiscordModeScreen() {
 			<aside ref={memberListRef} className={styles.memberList} aria-label="メンバー" data-flx="discord.mode.member-list">
 				<div className={styles.category}>メンバー — {members.length}{bot?.memberSync === 'gateway' ? '（同期中）' : '（REST同期・ステータスは取得できた場合のみ）'}</div>
 				{members.map((m) => (
-					<Tooltip key={m.id} text={`${m.displayName}${memberSubline(m) ? `（${memberSubline(m)}）` : ''}`} position="left" data-flx="discord.mode.member-tooltip">
-					<button type="button" aria-label={`${m.displayName}${memberSubline(m) ? `、${memberSubline(m)}` : ''}`} aria-current={selMember === m.id ? 'page' : undefined}
+					<Tooltip key={m.id} text={`${m.displayName}${memberSubline(m) ? `（${memberSubline(m)}）` : ''}（ダブルクリックでDM）`} position="left" data-flx="discord.mode.member-tooltip">
+					<button type="button" aria-label={`${m.displayName}${memberSubline(m) ? `、${memberSubline(m)}` : ''}、ダブルクリックでDM`} aria-pressed={selMember === m.id}
 						className={selMember === m.id ? `${styles.memberRow} ${styles.memberActive}` : styles.memberRow}
 						onClick={() => setSelMember(m.id)} onDoubleClick={() => openDm(m.id)}
 						onContextMenu={(event) => openMenu(event, m.displayName, [
