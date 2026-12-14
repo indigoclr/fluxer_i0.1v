@@ -247,6 +247,7 @@ function pcm() {
 }
 if (mode !== 'no-ready') emit({type: 'ready', version: 'test', platform: 'test'});
 if (mode === 'ready-pcm') setInterval(pcm, 10);
+if (mode === 'crash') setTimeout(() => process.exit(3), 60);
 let buffer = '';
 process.stdin.on('data', (chunk) => {
 	buffer += chunk.toString('utf8');
@@ -309,7 +310,7 @@ describe('StudioEngine lifecycle (fake engine process)', () => {
 	const engines: Array<StudioEngine> = [];
 	const dirs: Array<string> = [];
 
-	function makeEngine(mode: string, options = {}): {engine: StudioEngine; logPath: string} {
+	function makeEngine(mode: string, options = {}, callbacks = {}): {engine: StudioEngine; logPath: string} {
 		const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fake-engine-'));
 		dirs.push(dir);
 		const binary = path.join(dir, 'studio-engine');
@@ -318,7 +319,7 @@ describe('StudioEngine lifecycle (fake engine process)', () => {
 		process.env.FLUXER_STUDIO_ENGINE = binary;
 		process.env.FAKE_ENGINE_MODE = mode;
 		process.env.FAKE_ENGINE_LOG = logPath;
-		const engine = new StudioEngine({}, {powerGraceMs: 50, ...options});
+		const engine = new StudioEngine(callbacks, {powerGraceMs: 50, ...options});
 		engines.push(engine);
 		return {engine, logPath};
 	}
@@ -411,6 +412,45 @@ describe('StudioEngine lifecycle (fake engine process)', () => {
 		await waitFor(() => engine.getStatus().ready);
 		await waitFor(() => (engine.getStatus().lastError ?? '').includes('PCM watchdog'));
 		await waitFor(() => engine.getStatus().restartCount >= 1);
+	});
+
+	it('strikes the sole enabled external slot when the engine crashes, then restarts', async () => {
+		const strikes: Array<Array<string>> = [];
+		const profile = profileWithSlot();
+		const {engine} = makeEngine('crash', {pcmWatchdogMs: 60000}, {
+			onBlacklistSlots: (slotIds: ReadonlyArray<string>) => {
+				strikes.push([...slotIds]);
+				return {...profile, vst3Blacklist: ['abc|fakeeq.vst3']};
+			},
+		});
+		engine.setActivity({...IDLE_ACTIVITY, inCall: true}, profile);
+		await waitFor(() => strikes.length >= 1);
+		expect(strikes[0]).toEqual(['slot-1']);
+		await waitFor(() => engine.getStatus().restartCount >= 1);
+	});
+
+	it('never strikes when several external slots could have crashed', async () => {
+		const strikes: Array<Array<string>> = [];
+		const base = profileWithSlot();
+		const profile: StudioProfile = {
+			...base,
+			voiceFx: {
+				...base.voiceFx,
+				vst3Slots: [
+					...base.voiceFx.vst3Slots,
+					{id: 'slot-2', classId: 'DEF', name: 'Fake Comp', path: 'C:/VST3/FakeComp.vst3', enabled: true, bypassed: false, stateBase64: null},
+				],
+			},
+		};
+		const {engine} = makeEngine('crash', {pcmWatchdogMs: 60000}, {
+			onBlacklistSlots: (slotIds: ReadonlyArray<string>) => {
+				strikes.push([...slotIds]);
+				return profile;
+			},
+		});
+		engine.setActivity({...IDLE_ACTIVITY, inCall: true}, profile);
+		await waitFor(() => engine.getStatus().restartCount >= 1);
+		expect(strikes).toEqual([]);
 	});
 
 	it('PCM watchdog does not fire while PCM is flowing', async () => {
