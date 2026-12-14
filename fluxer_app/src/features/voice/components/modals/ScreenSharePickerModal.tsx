@@ -65,12 +65,13 @@ import {
 	offeredScreenShareResolution,
 	selectStreamSettingsAudioMenuState,
 } from '@app/features/voice/components/StreamSettingsMenuContentStateMachine';
-import {useVoiceEngineV2Model} from '@app/features/voice/engine/MediaEngineFacade';
+import MediaEngine, {useVoiceEngineV2Model} from '@app/features/voice/engine/MediaEngineFacade';
 import VoiceDevicePermissionState from '@app/features/voice/engine/VoiceDevicePermissionState';
 import VoiceRuntime from '@app/features/voice/engine/VoiceRuntime';
 import {selectVoiceEngineV2AppConnection} from '@app/features/voice/engine/v2/VoiceEngineV2AppSelectors';
 import {useMediaDevices} from '@app/features/voice/hooks/useMediaDevices';
 import ActiveScreenShareSource from '@app/features/voice/state/ActiveScreenShareSource';
+import LocalVoiceState from '@app/features/voice/state/LocalVoiceState';
 import VoiceSettings, {type ScreenshareResolution} from '@app/features/voice/state/VoiceSettings';
 import {filterRoutableLinuxAudioSources} from '@app/features/voice/utils/LinuxAudioSourceRules';
 import {getNativeAudioAvailabilityCached} from '@app/features/voice/utils/NativeAudioCaptureBridge';
@@ -108,7 +109,7 @@ import {
 import type {DesktopSource, NativeAudioAvailability} from '@app/types/electron.d';
 import {msg} from '@lingui/core/macro';
 import {useLingui} from '@lingui/react/macro';
-import {AppWindowIcon, GearIcon, InfoIcon, MonitorIcon, VideoCameraIcon} from '@phosphor-icons/react';
+import {AppWindowIcon, GearIcon, InfoIcon, MonitorIcon, SlidersHorizontalIcon, VideoCameraIcon} from '@phosphor-icons/react';
 import {observer} from 'mobx-react-lite';
 import {
 	type MouseEvent as ReactMouseEvent,
@@ -194,9 +195,21 @@ const DISPLAYS_DESCRIPTOR = msg({
 	message: 'Entire screen',
 	comment: 'Tab label in the screen-share picker. Lists shareable monitors / displays.',
 });
-const DEVICES_DESCRIPTOR = msg({
-	message: 'Devices',
-	comment: 'Tab label in the screen-share picker. Lists cameras and virtual capture devices.',
+const CAMERA_TAB_DESCRIPTOR = msg({
+	message: 'Camera',
+	comment: 'Tab label in the screen-share picker. Lists cameras; camera start/stop lives only here.',
+});
+const STUDIO_TAB_DESCRIPTOR = msg({
+	message: 'Studio',
+	comment: 'Tab label in the screen-share picker. Region, scene and audio share.',
+});
+const START_CAMERA_DESCRIPTOR = msg({
+	message: 'Start camera',
+	comment: 'Footer action in the screen-share picker camera tab that starts the selected camera.',
+});
+const STOP_CAMERA_DESCRIPTOR = msg({
+	message: 'Stop camera',
+	comment: 'Footer action in the screen-share picker camera tab that stops the camera.',
 });
 const SHARE_SCREEN_DESCRIPTOR = msg({
 	message: 'Share screen',
@@ -373,7 +386,7 @@ export async function preloadScreenSharePickerSources(): Promise<ScreenSharePick
 	return promise;
 }
 
-export async function openScreenSharePickerModal(): Promise<void> {
+export async function openScreenSharePickerModal(options: {initialTab?: ScreenSharePickerTab} = {}): Promise<void> {
 	if (!getElectronAPI()) {
 		ModalCommands.push(
 			ModalCommands.modal(() => (
@@ -384,7 +397,10 @@ export async function openScreenSharePickerModal(): Promise<void> {
 	}
 	ModalCommands.push(
 		ModalCommands.modal(() => (
-			<ScreenSharePickerModalPreloader data-flx="voice.screen-share-picker-modal.open-screen-share-picker-modal.preloader" />
+			<ScreenSharePickerModalPreloader
+				initialTab={options.initialTab}
+				data-flx="voice.screen-share-picker-modal.open-screen-share-picker-modal.preloader"
+			/>
 		)),
 	);
 }
@@ -429,6 +445,47 @@ function getScreenSharePreviewPrivacyBodyDescriptor(context: ScreenSharePreviewC
 	return SCREEN_SHARE_PREVIEW_PRIVACY_BODY_GUILD_DESCRIPTOR;
 }
 
+interface StudioShareProfile {
+	settings?: Record<string, unknown>;
+	scenes?: Array<{id: string; name: string}>;
+	activeSceneId?: string | null;
+	[key: string]: unknown;
+}
+
+function getStudioShareApi(): {
+	getProfile: () => Promise<unknown>;
+	saveProfile: (profile: unknown) => Promise<unknown>;
+} | null {
+	try {
+		const api = (window as unknown as {fluxerStudio?: Record<string, unknown>}).fluxerStudio;
+		if (api && typeof api.getProfile === 'function' && typeof api.saveProfile === 'function') {
+			return api as {getProfile: () => Promise<unknown>; saveProfile: (profile: unknown) => Promise<unknown>};
+		}
+	} catch {
+		// Bridge access must never break the picker.
+	}
+	return null;
+}
+
+async function loadStudioShareProfile(): Promise<StudioShareProfile | null> {
+	const api = getStudioShareApi();
+	if (!api) return null;
+	const raw = await api.getProfile();
+	const profile = (raw as {profile?: unknown} | null)?.profile ?? raw;
+	return profile != null && typeof profile === 'object' ? (profile as StudioShareProfile) : null;
+}
+
+async function patchStudioShareProfile(patch: (profile: StudioShareProfile) => void): Promise<boolean> {
+	const api = getStudioShareApi();
+	if (!api) return false;
+	const profile = await loadStudioShareProfile();
+	if (!profile) return false;
+	profile.settings = profile.settings != null && typeof profile.settings === 'object' ? profile.settings : {};
+	patch(profile);
+	await api.saveProfile(profile);
+	return true;
+}
+
 function getPickerShareContext(tab: ScreenSharePickerTab): ScreenShareContext {
 	if (tab === 'devices') return 'device';
 	if (tab === 'apps') return 'app';
@@ -437,6 +494,7 @@ function getPickerShareContext(tab: ScreenSharePickerTab): ScreenShareContext {
 
 function clampScreenSharePickerTab(tab: ScreenSharePickerTab | undefined): ScreenSharePickerTab {
 	if (tab === 'devices' && !supportsDeviceScreenShare()) return 'apps';
+	if (tab === 'studio' && getStudioShareApi() == null) return 'apps';
 	return tab ?? 'apps';
 }
 
@@ -567,7 +625,22 @@ function ScreenSharePickerModalFrame({
 							weight="fill"
 							data-flx="voice.screen-share-picker-modal.tabs.tab-icon--3"
 						/>
-						{i18n._(DEVICES_DESCRIPTOR)}
+						{i18n._(CAMERA_TAB_DESCRIPTOR)}
+					</span>
+				),
+			});
+		}
+		if (getStudioShareApi() != null) {
+			items.push({
+				key: 'studio',
+				label: (
+					<span className={styles.tabLabel} data-flx="voice.screen-share-picker-modal.tabs.tab-label--4">
+						<SlidersHorizontalIcon
+							className={styles.tabIcon}
+							weight="bold"
+							data-flx="voice.screen-share-picker-modal.tabs.tab-icon--4"
+						/>
+						{i18n._(STUDIO_TAB_DESCRIPTOR)}
 					</span>
 				),
 			});
@@ -938,6 +1011,8 @@ const ScreenSharePickerModalLoadedContent = observer(
 			captureScopeForActiveTab = 'process';
 		} else if (activeTab === 'displays') {
 			captureScopeForActiveTab = 'system';
+		} else if (activeTab === 'studio') {
+			captureScopeForActiveTab = null;
 		} else {
 			captureScopeForActiveTab = null;
 		}
@@ -1010,7 +1085,7 @@ const ScreenSharePickerModalLoadedContent = observer(
 			void loadDesktopSources({silent: true});
 		}, [displayPermission.blocksDesktopSources, hasLoadedDesktopSources, loadDesktopSources, usesNativeDisplayPicker]);
 		useEffect(() => {
-			if (usesNativeDisplayPicker || displayPermission.blocksDesktopSources || activeTab === 'devices') {
+			if (usesNativeDisplayPicker || displayPermission.blocksDesktopSources || activeTab === 'devices' || activeTab === 'studio') {
 				return;
 			}
 			let cancelled = false;
@@ -1074,14 +1149,14 @@ const ScreenSharePickerModalLoadedContent = observer(
 			[],
 		);
 		const activeDesktopSourceThumbnailStateKey = useMemo(() => {
-			if (activeTab === 'devices') {
+			if (activeTab === 'devices' || activeTab === 'studio') {
 				return null;
 			}
 			const predicate = activeTab === 'apps' ? isWindowSource : isDisplaySource;
 			return `${activeTab}:${getDesktopSourceThumbnailStateKey(desktopSources, predicate)}`;
 		}, [activeTab, desktopSources]);
 		const activeDesktopSourcesMissingThumbnails = useMemo(() => {
-			if (activeTab === 'devices') {
+			if (activeTab === 'devices' || activeTab === 'studio') {
 				return false;
 			}
 			const predicate = activeTab === 'apps' ? isWindowSource : isDisplaySource;
@@ -1092,6 +1167,7 @@ const ScreenSharePickerModalLoadedContent = observer(
 				usesNativeDisplayPicker ||
 				displayPermission.blocksDesktopSources ||
 				activeTab === 'devices' ||
+				activeTab === 'studio' ||
 				!hasLoadedDesktopSources ||
 				pendingSelectionId ||
 				!activeDesktopSourcesMissingThumbnails ||
@@ -1155,6 +1231,7 @@ const ScreenSharePickerModalLoadedContent = observer(
 				apps: appCards,
 				displays: displayCards,
 				devices: deviceCards,
+				studio: [],
 			}),
 			[appCards, deviceCards, displayCards],
 		);
@@ -1199,6 +1276,11 @@ const ScreenSharePickerModalLoadedContent = observer(
 							preferredDisplaySurface = 'monitor';
 						}
 						const isOwnWindow = selectedSource?.isOwnWindow === true;
+					// Full screen/window/app share is not region capture; the
+					// Studio tab is the region entry and sets the flag itself.
+					await patchStudioShareProfile((profile) => {
+						if (profile.settings) profile.settings.screenShareRegionEnabled = false;
+					}).catch(() => false);
 						let includeAudio: boolean | undefined;
 						if (platform === 'win32' || platform === 'darwin' || platform === 'linux') {
 							const captureScope = activeTab === 'apps' ? 'process' : 'system';
@@ -1264,6 +1346,91 @@ const ScreenSharePickerModalLoadedContent = observer(
 			if (!selectedDeviceId || pendingSelectionId) return;
 			void handleStartSelection(selectedDeviceId);
 		}, [activeTab, handleStartSelection, pendingSelectionId, selectedDeviceId]);
+		const isCameraOn = LocalVoiceState.getSelfVideo();
+		const handleCameraToggle = useCallback(async () => {
+			if (pendingSelectionIdRef.current) return;
+			if (!isCameraOn && !selectedDeviceId) return;
+			pendingSelectionIdRef.current = 'camera';
+			setPendingSelectionId('camera');
+			let resumeDevicePreviews = true;
+			try {
+				const previewRelease = pickerGridRef.current
+					? await pickerGridRef.current.releaseDevicePreviews()
+					: 'released';
+				if (previewRelease === 'busy') {
+					setDeviceSelectionError(i18n._(CAMERA_PREVIEW_RELEASE_BUSY_DESCRIPTOR));
+					return;
+				}
+				await MediaEngine.setCameraEnabled(!isCameraOn, {
+					deviceId: selectedDeviceId && selectedDeviceId !== 'default' ? selectedDeviceId : undefined,
+				});
+				resumeDevicePreviews = false;
+				ModalCommands.pop();
+			} catch (error) {
+				logger.warn('Camera toggle from share picker failed', {error});
+			} finally {
+				if (resumeDevicePreviews) pickerGridRef.current?.resumeDevicePreviews();
+				pendingSelectionIdRef.current = null;
+				setPendingSelectionId(null);
+			}
+		}, [i18n, isCameraOn, selectedDeviceId]);
+		const [studioProfile, setStudioProfile] = useState<StudioShareProfile | null>(null);
+		const [studioBusy, setStudioBusy] = useState(false);
+		useEffect(() => {
+			if (activeTab !== 'studio') return;
+			let cancelled = false;
+			void loadStudioShareProfile()
+				.then((profile) => {
+					if (!cancelled) setStudioProfile(profile);
+				})
+				.catch(() => {
+					if (!cancelled) setStudioProfile(null);
+				});
+			return () => {
+				cancelled = true;
+			};
+		}, [activeTab]);
+		const patchStudioAndRefresh = useCallback(async (patch: (profile: StudioShareProfile) => void) => {
+			setStudioBusy(true);
+			try {
+				await patchStudioShareProfile(patch);
+				setStudioProfile(await loadStudioShareProfile());
+			} catch (error) {
+				logger.warn('Studio share profile patch failed', {error});
+			} finally {
+				setStudioBusy(false);
+			}
+		}, []);
+		const handleRegionStart = useCallback(
+			async (cardId: string) => {
+				if (pendingSelectionIdRef.current) return;
+				pendingSelectionIdRef.current = cardId;
+				setPendingSelectionId(cardId);
+				try {
+					await patchStudioShareProfile((profile) => {
+						if (profile.settings) profile.settings.screenShareRegionEnabled = true;
+					});
+					const source = desktopSourcesRef.current.find((item) => item.id === cardId);
+					const didSelect =
+						mode === 'switch'
+							? await switchConfiguredDisplayScreenShare(cardId, {
+									preferredDisplaySurface: 'monitor',
+									isOwnWindow: source?.isOwnWindow === true,
+								})
+							: await startConfiguredDisplayScreenShare(cardId, {
+									preferredDisplaySurface: 'monitor',
+									isOwnWindow: source?.isOwnWindow === true,
+								});
+					if (didSelect) ModalCommands.pop();
+				} catch (error) {
+					logger.warn('Region share start failed', {error, cardId});
+				} finally {
+					pendingSelectionIdRef.current = null;
+					setPendingSelectionId(null);
+				}
+			},
+			[mode],
+		);
 		const handleSettingsClick = useCallback(
 			(event: ReactMouseEvent<HTMLButtonElement>) => {
 				ContextMenuCommands.openAboveElementBottomRight(event, () => (
@@ -1298,10 +1465,10 @@ const ScreenSharePickerModalLoadedContent = observer(
 			[loadDesktopSources],
 		);
 		const activeCards = tabCards[activeTab];
-		const showDesktopSourceState = activeTab !== 'devices';
+		const showDesktopSourceState = activeTab !== 'devices' && activeTab !== 'studio';
 		const showNativeDisplayPickerState = showDesktopSourceState && usesNativeDisplayPicker;
 		const activeShareLabel = i18n._(activeTab === 'devices' ? SELECT_DEVICE_DESCRIPTOR : SHARE_SCREEN_DESCRIPTOR);
-		const showEmptyState = activeTab === 'devices' || hasLoadedDesktopSources || usesNativeDisplayPicker;
+		const showEmptyState = activeTab === 'devices' || activeTab === 'studio' || hasLoadedDesktopSources || usesNativeDisplayPicker;
 		const pickerActionLabel =
 			displayShareEnvironment === 'web'
 				? i18n._(OPEN_BROWSER_PICKER_DESCRIPTOR)
@@ -1418,7 +1585,95 @@ const ScreenSharePickerModalLoadedContent = observer(
 			audioSummary,
 		].filter((detail): detail is string => detail != null);
 		let pickerContent: ReactNode;
-		if (activeTab === 'devices' && devicePreviewPermissionStatus !== 'granted') {
+		if (activeTab === 'studio') {
+			const settings = studioProfile?.settings ?? {};
+			const scenes = Array.isArray(studioProfile?.scenes) ? studioProfile.scenes : [];
+			pickerContent = (
+				<div className={styles.state} data-flx="voice.screen-share-picker-modal.studio">
+					<div className={styles.stateHeading} data-flx="voice.screen-share-picker-modal.studio.region-heading">
+						範囲
+					</div>
+					<div className={styles.stateActions} data-flx="voice.screen-share-picker-modal.studio.region-actions">
+						{displayCards.length === 0 ? (
+							<span data-flx="voice.screen-share-picker-modal.studio.region-empty">画面なし</span>
+						) : (
+							displayCards.map((card) => (
+								<Button
+									key={card.id}
+									variant="secondary"
+									disabled={pendingSelectionId != null}
+									submitting={pendingSelectionId === card.id}
+									onClick={() => void handleRegionStart(card.id)}
+									data-flx="voice.screen-share-picker-modal.studio.region-start"
+								>
+									{card.title}
+								</Button>
+							))
+						)}
+					</div>
+					<div className={styles.stateHeading} data-flx="voice.screen-share-picker-modal.studio.scene-heading">
+						シーン
+					</div>
+					<div className={styles.stateActions} data-flx="voice.screen-share-picker-modal.studio.scene-actions">
+						{scenes.length === 0 ? (
+							<span data-flx="voice.screen-share-picker-modal.studio.scene-empty">シーンなし</span>
+						) : (
+							scenes.map((scene) => (
+								<Button
+									key={scene.id}
+									variant={studioProfile?.activeSceneId === scene.id ? 'primary' : 'secondary'}
+									disabled={studioBusy}
+									onClick={() =>
+										void patchStudioAndRefresh((profile) => {
+											profile.activeSceneId = scene.id;
+											if (profile.settings) profile.settings.screenShareSceneSource = true;
+										})
+									}
+									data-flx="voice.screen-share-picker-modal.studio.scene-select"
+								>
+									{scene.name}
+								</Button>
+							))
+						)}
+					</div>
+					<div className={styles.stateTitle} data-flx="voice.screen-share-picker-modal.studio.scene-note">
+						シーン合成publishは未配線（選択保存のみ）
+					</div>
+					<div className={styles.stateActions} data-flx="voice.screen-share-picker-modal.studio.audio-actions">
+						<Button
+							variant={settings.audioShareEnabled === true ? 'primary' : 'secondary'}
+							disabled={studioBusy}
+							aria-pressed={settings.audioShareEnabled === true}
+							onClick={() =>
+								void patchStudioAndRefresh((profile) => {
+									if (profile.settings) {
+										profile.settings.audioShareEnabled = profile.settings.audioShareEnabled !== true;
+									}
+								})
+							}
+							data-flx="voice.screen-share-picker-modal.studio.audio-share"
+						>
+							{settings.audioShareEnabled === true ? 'オーディオ共有 ●' : 'オーディオ共有'}
+						</Button>
+						<Button
+							variant={settings.screenShareAppAudio !== false ? 'primary' : 'secondary'}
+							disabled={studioBusy}
+							aria-pressed={settings.screenShareAppAudio !== false}
+							onClick={() =>
+								void patchStudioAndRefresh((profile) => {
+									if (profile.settings) {
+										profile.settings.screenShareAppAudio = profile.settings.screenShareAppAudio === false;
+									}
+								})
+							}
+							data-flx="voice.screen-share-picker-modal.studio.app-audio"
+						>
+							アプリ音声
+						</Button>
+					</div>
+				</div>
+			);
+		} else if (activeTab === 'devices' && devicePreviewPermissionStatus !== 'granted') {
 			pickerContent = (
 				<DevicePreviewPermissionState
 					status={devicePreviewPermissionStatus}
@@ -1529,6 +1784,18 @@ const ScreenSharePickerModalLoadedContent = observer(
 							</div>
 						</div>
 					</div>
+					{activeTab === 'devices' && (
+						<Button
+							variant={isCameraOn ? 'primary' : 'secondary'}
+							disabled={(!isCameraOn && !selectedDeviceId) || pendingSelectionId != null}
+							submitting={pendingSelectionId === 'camera'}
+							aria-pressed={isCameraOn}
+							onClick={() => void handleCameraToggle()}
+							data-flx="voice.screen-share-picker-modal.button.toggle-camera"
+						>
+							{i18n._(isCameraOn ? STOP_CAMERA_DESCRIPTOR : START_CAMERA_DESCRIPTOR)}
+						</Button>
+					)}
 					{activeTab === 'devices' && (
 						<Button
 							className={styles.streamButton}
