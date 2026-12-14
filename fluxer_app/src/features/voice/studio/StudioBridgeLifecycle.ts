@@ -124,10 +124,6 @@ let voiceSendState: StudioVoiceSendState = {mode: 'inactive', reason: 'not-conne
 const voiceSendListeners = new Set<(state: StudioVoiceSendState) => Promise<void> | void>();
 let voiceMutedProvider: (() => boolean) | null = null;
 
-export function getStudioVoiceSendState(): StudioVoiceSendState {
-	return voiceSendState;
-}
-
 export function isStudioVoiceSendActive(): boolean {
 	return voiceSendState.mode === 'studio';
 }
