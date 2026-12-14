@@ -137,6 +137,7 @@ import {app, dialog, ipcMain, netLog, session, shell} from 'electron';
 import log from 'electron-log';
 
 log.transports.file.level = 'info';
+log.transports.file.maxSize = 2 * 1024 * 1024;
 
 log.transports.file.sync = false;
 
