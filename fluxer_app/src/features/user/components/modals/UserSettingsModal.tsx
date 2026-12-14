@@ -55,14 +55,10 @@ export const UserSettingsModal: React.FC<UserSettingsModalProps> = observer(
 		}, [isDeveloperModeEnabled, settingsTabs]);
 		const resolveVisibleTab = useCallback(
 			(tabType?: UserSettingsTabType): UserSettingsTabType => {
-				// Standard audio/video entry points land in the studio tab on
-				// desktop (and vice versa where studio is unavailable).
+				// Saved-nav migration: a persisted/legacy voice_video
+				// selection lands in the studio tab (only entry).
 				const aliased =
-					tabType === 'voice_video' && visibleSettingsTabs.some((tab) => tab.type === 'studio')
-						? 'studio'
-						: tabType === 'studio' && !visibleSettingsTabs.some((tab) => tab.type === 'studio')
-							? 'voice_video'
-							: tabType;
+					(tabType as string | undefined) === 'voice_video' ? ('studio' as const) : tabType;
 				if (aliased && visibleSettingsTabs.some((tab) => tab.type === aliased)) {
 					return aliased;
 				}
