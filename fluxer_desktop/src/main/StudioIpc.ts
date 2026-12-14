@@ -65,7 +65,7 @@ import {
 	sendDiscordMessage,
 	setDiscordSending,
 } from '@electron/main/DiscordBotAdapter';
-import {locateStudioEngineBinary, StudioEngine} from '@electron/main/StudioEngine';
+import {locateStudioEngineBinary, mergePluginStateIntoProfile, StudioEngine} from '@electron/main/StudioEngine';
 import {execFile} from 'node:child_process';
 import * as os from 'node:os';
 import {ActivityAggregator, IDLE_ACTIVITY, PowerManager, type ActivityReport, type ActivityState} from '@electron/studio/Activity';
@@ -116,7 +116,6 @@ export const STUDIO_IPC_CHANNELS = Object.freeze({
 	openEditor: 'fluxer-studio:open-editor',
 	closeEditor: 'fluxer-studio:close-editor',
 	bridgeState: 'fluxer-studio:bridge-state',
-	selfTest: 'fluxer-studio:self-test',
 	machineInfo: 'fluxer-studio:machine-info',
 	listShareInputs: 'fluxer-studio:list-share-inputs',
 	selectScreenRegion: 'fluxer-studio:select-screen-region',
@@ -652,6 +651,9 @@ function bridgeState(): unknown {
 				destination: 'both',
 				trackName: 'オーディオ共有',
 				outputName: settings?.audioShareOutput?.name ?? null,
+				outputId: settings?.audioShareOutput?.id ?? null,
+				outputGroup: settings?.audioShareOutput?.group ?? null,
+				channelPairStart: settings?.audioShareOutput?.channelPairStart ?? null,
 			},
 			// Bus 0/1 are the fixed Voice/Mix splits of Master OUT;
 			// bus 2 is direct share audio. No source-kind assignment
@@ -817,6 +819,33 @@ const studioEngine = new StudioEngine({
 				/* position memory is best-effort; never break the engine event path */
 			}
 		}
+		if (event.type === 'plugin-state') {
+			// External VST3 state capture (editor close / endEdit
+			// debounce / unload, incl. controller state in the
+			// blob). Merge onto the LATEST profile (pending drag
+			// edit included) and persist via the deferred save
+			// (backoff retry on failure). No engine configure:
+			// the live instance already holds this state and the
+			// chain key excludes stateBase64, so no rebuild loop;
+			// adoptProfile keeps a restart restoring it.
+			try {
+				const c = getConfiguredUserDataPaths();
+				const base = c != null ? latestProfile(c.base) : (deferredProfileSave.pending ?? cachedProfile);
+				if (base != null) {
+					const merged = mergePluginStateIntoProfile(base, event.slotId, event.stateBase64);
+					if (merged != null) {
+						cachedProfile = merged;
+						deferredProfileSave.schedule(merged);
+						studioEngine.adoptProfile(merged);
+					}
+				}
+			} catch (error) {
+				logger.warn('Failed to merge plug-in state', {
+					slotId: event.slotId,
+					message: error instanceof Error ? error.message : String(error),
+				});
+			}
+		}
 		if (event.type === 'silence-warning' && event.silent) {
 			logger.warn('Studio engine silence warning', {source: event.source, message: event.message});
 		}
@@ -836,10 +865,13 @@ function persistBlacklistedSlots(
 	slotIds: ReadonlyArray<string>,
 	reason: string,
 ): StudioProfile | null {
+	let unsaved: StudioProfile | null = null;
 	try {
 		const configured = getConfiguredUserDataPaths();
-		if (configured == null) return null;
-		const current = latestProfile(configured.base);
+		const current =
+			configured != null
+				? latestProfile(configured.base)
+				: (deferredProfileSave.pending ?? cachedProfile ?? defaultStudioProfile());
 		const blacklist = new Set(current.vst3Blacklist);
 		const strikes: Record<string, number> = {...(current.vst3CrashStrikes ?? {})};
 		let changed = false;
@@ -862,17 +894,26 @@ function persistBlacklistedSlots(
 			cachedProfile = current;
 			return current;
 		}
-		const profile = saveStudioProfile(configured.base, {
-			...current, vst3Blacklist: [...blacklist], vst3CrashStrikes: strikes,
-		});
+		unsaved = {...current, vst3Blacklist: [...blacklist], vst3CrashStrikes: strikes};
+		if (configured == null) throw new Error('User data path is not configured yet');
+		const profile = saveStudioProfile(configured.base, unsaved);
 		deferredProfileSave.adoptPersisted();
 		cachedProfile = profile;
 		logger.warn('Recorded studio plugin crash strike / blacklist', {slotIds, reason, strikes});
 		return profile;
 	} catch (error) {
-		logger.warn('Failed to persist studio plugin blacklist', {
+		// Strike save failure must not lose the strike: keep it
+		// in memory as the pending deferred profile (backoff
+		// retry) and return it so the restart already
+		// configures with the strike/blacklist applied.
+		logger.warn('Failed to persist studio plugin blacklist; strike retained in memory', {
 			message: error instanceof Error ? error.message : String(error),
 		});
+		if (unsaved != null) {
+			cachedProfile = unsaved;
+			deferredProfileSave.schedule(unsaved);
+			return unsaved;
+		}
 		return null;
 	}
 }
@@ -927,8 +968,19 @@ function clearBlacklistForPlugin(
 	const strikesCleared = Object.keys(strikes).length !== Object.keys(current.vst3CrashStrikes ?? {}).length;
 	if (kept.length === current.vst3Blacklist.length && !strikesCleared) return {profile: current, cleared: false};
 	const unsaved: StudioProfile = {...current, vst3Blacklist: kept, vst3CrashStrikes: strikes};
-	const profile = configured != null ? saveStudioProfile(configured.base, unsaved) : unsaved;
-	deferredProfileSave.adoptPersisted();
+	let profile: StudioProfile;
+	try {
+		profile = configured != null ? saveStudioProfile(configured.base, unsaved) : unsaved;
+		deferredProfileSave.adoptPersisted();
+	} catch (error) {
+		// Explicit retry must not fail on a save error: keep the
+		// cleared state in memory and retry persistence deferred.
+		logger.warn('Failed to persist blacklist clear; retained in memory', {
+			message: error instanceof Error ? error.message : String(error),
+		});
+		profile = unsaved;
+		deferredProfileSave.schedule(unsaved);
+	}
 	cachedProfile = profile;
 	studioEngine.configure(profile);
 	logger.info('Cleared blacklist entry for explicit retry', {pluginPath, classId});
@@ -1062,6 +1114,7 @@ export function registerStudioIpcHandlers(): void {
 				? (record.patch as Record<string, unknown>)
 				: null;
 			if (
+				record.legacyScreenShareAppAudio === null ||
 				patchRecord?.legacyScreenShareAppAudio === null ||
 				(patchRecord?.settings != null && typeof patchRecord.settings === 'object' &&
 					(patchRecord.settings as Record<string, unknown>).screenShareAppAudio === null)
@@ -1070,6 +1123,22 @@ export function registerStudioIpcHandlers(): void {
 				pendingLegacyScreenShareAppAudio = undefined;
 			} else {
 				noteLegacyHints(legacyProfileHints(patchRecord ?? record));
+			}
+			// Hint-consumption-only payload (the share picker's
+			// {legacyScreenShareAppAudio: null} updateProfile
+			// call): acknowledge with the current profile. It is
+			// NOT a whole-profile save; migrating it would
+			// overwrite the profile with defaults.
+			if (
+				record.legacyScreenShareAppAudio === null &&
+				record.patch == null &&
+				record.profile == null &&
+				record.settings == null &&
+				record.voiceFx == null
+			) {
+				const profile = deferredProfileSave.pending ?? latestProfile(dataBase());
+				cachedProfile = profile;
+				return {ok: true, profile, problems: [], revision: profile.revision ?? 0, persisted: true};
 			}
 		}
 		const isPatch =
@@ -1818,52 +1887,6 @@ export function registerStudioIpcHandlers(): void {
 			shareInputsInFlight = null;
 		});
 		return shareInputsInFlight;
-	});
-	ipcMain.handle(STUDIO_IPC_CHANNELS.selfTest, async () => {
-		const checks: Array<{name: string; ok: boolean; detail: string}> = [];
-		const configured = getConfiguredUserDataPaths();
-		checks.push({
-			name: 'ポータブルデータ書き込み',
-			ok: configured != null,
-			detail: configured ? configured.base : 'データパス未設定',
-		});
-		const engine = studioEngine.getStatus();
-		checks.push({
-			name: '音声エンジン バイナリ',
-			ok: engine.binaryPath != null,
-			detail: engine.binaryPath ?? (engine.lastError ?? '見つかりません'),
-		});
-		checks.push({
-			name: '音声エンジン 動作',
-			ok: engine.running && engine.ready,
-			detail: engine.running ? (engine.ready ? `動作中 v${engine.version ?? '?'}` : '起動中') : '停止中（全機能有効化で起動）',
-		});
-		let pluginCount = -1;
-		try {
-			// Async walk: self-test must not block the main thread
-			// (and every window) on a large plugin folder.
-			pluginCount = (await scanVst3FoldersAsync(standardVst3Folders())).length;
-		} catch {
-			pluginCount = -1;
-		}
-		checks.push({
-			name: 'VST3スキャン',
-			ok: pluginCount >= 0,
-			detail: pluginCount >= 0 ? `${pluginCount} 件検出（標準フォルダ）` : 'スキャン失敗',
-		});
-		checks.push({
-			name: '無音検知',
-			ok: true,
-			detail: engine.silenceWarning?.silent ? '現在 無音警告中（ASIO盲点の可能性）' : '無音警告なし',
-		});
-		let hasToken = false;
-		try {
-			hasToken = hasStudioSecret(dataBase(), tokenName());
-		} catch {
-			hasToken = false;
-		}
-		checks.push({name: 'Discord Botトークン', ok: hasToken, detail: hasToken ? '保存済み' : '未保存'});
-		return {checks};
 	});
 	ipcMain.handle(STUDIO_IPC_CHANNELS.selectScreenRegion, () => selectScreenRegion());
 	ipcMain.handle(STUDIO_IPC_CHANNELS.machineInfo, () => machineInfo());
