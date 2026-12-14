@@ -184,10 +184,7 @@ describe('render-loopback self-capture', () => {
 		deviceId: 'dev-1',
 		channelPairStart: 0,
 		mono: false,
-		latencyCompensationMs: 0,
 		inputKind,
-		trackName: '',
-		trackEnabled: true,
 	});
 
 	it('detects wasapi-loopback reaching a destination, not process loopback', () => {
