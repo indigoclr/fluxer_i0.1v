@@ -152,6 +152,7 @@ function sanitizeGlobalShortcutCombo(value: unknown): GlobalShortcutCombo | null
 	}
 	if (value.modifierOnly === true) combo.modifierOnly = true;
 	if (value.bothSides === true) combo.bothSides = true;
+	if (value.modifierSide === 'left' || value.modifierSide === 'right') combo.modifierSide = value.modifierSide;
 	return combo;
 }
 
