@@ -18,6 +18,20 @@ describe('voiceSendMuted activity ownership', () => {
 		agg.update({source: 'voice', inCall: false});
 		expect(agg.state.voiceSendMuted).toBe(false);
 	});
+
+	it('pushToTalkGated is voice-owned and survives leaving the call for Discord', () => {
+		const agg = new ActivityAggregator();
+		agg.update({source: 'voice', inCall: true, pushToTalkGated: true});
+		expect(agg.state.pushToTalkGated).toBe(true);
+		agg.update({source: 'mixer', studioUiVisible: true, pushToTalkGated: false});
+		expect(agg.state.pushToTalkGated).toBe(true);
+		// Unlike the voice-mic mute, PTT state is current key/mode
+		// state: Discord-only sending must remain gated.
+		agg.update({source: 'voice', inCall: false});
+		expect(agg.state.pushToTalkGated).toBe(true);
+		agg.update({source: 'voice', pushToTalkGated: false});
+		expect(agg.state.pushToTalkGated).toBe(false);
+	});
 });
 
 describe('input preamp max +12 dB; legacy output preamp ignored', () => {
