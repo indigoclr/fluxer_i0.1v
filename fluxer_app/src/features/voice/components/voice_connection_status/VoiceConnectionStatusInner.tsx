@@ -6,7 +6,6 @@ import Channels from '@app/features/channel/state/Channels';
 import * as ChannelUtils from '@app/features/channel/utils/ChannelUtils';
 import type {Guild} from '@app/features/guild/models/Guild';
 import Guilds from '@app/features/guild/state/Guilds';
-import Permission from '@app/features/permissions/state/Permission';
 import {Link} from '@app/features/platform/components/router/RouterReact';
 import {CheckboxItem} from '@app/features/ui/action_menu/ContextMenu';
 import {MenuGroup} from '@app/features/ui/action_menu/MenuGroup';
@@ -26,15 +25,12 @@ import {
 	useVoiceParticipantAvatarEntries,
 	VoiceParticipantSpeakingAvatarStack,
 } from '@app/features/voice/components/VoiceParticipantAvatarList';
-import {LocalParticipantControls} from '@app/features/voice/components/voice_connection_status/LocalParticipantControls';
 import {VoiceDetailsPopout} from '@app/features/voice/components/voice_connection_status/VoiceDetailsPopout';
 import MediaEngine, {useMediaEngineVersion} from '@app/features/voice/engine/MediaEngineFacade';
 import StageOptimisticRoles from '@app/features/voice/state/StageOptimisticRoles';
 import VoiceSettings from '@app/features/voice/state/VoiceSettings';
 import {IN_STAGE_STATUS_DESCRIPTOR} from '@app/features/voice/utils/StageMessageDescriptors';
 import {VOICE_DISCONNECT_DESCRIPTOR, VOICE_IN_CHAT_DESCRIPTOR} from '@app/features/voice/utils/VoiceMessageDescriptors';
-import {isStageVideoAllowed} from '@app/features/voice/utils/VoicePermissionUtils';
-import {Permissions} from '@fluxer/constants/src/ChannelConstants';
 import {msg} from '@lingui/core/macro';
 import {useLingui} from '@lingui/react/macro';
 import {ArrowClockwiseIcon, DesktopIcon, DeviceMobileIcon, PhoneXIcon, UsersIcon, XIcon} from '@phosphor-icons/react';
@@ -172,12 +168,7 @@ const ResolvedVoiceConnectionStatusInner = observer(function ResolvedVoiceConnec
 		if (isConnected) return styles.statusConnected;
 		return styles.statusDisconnected;
 	};
-	const isStageSpeaker = stageRole === 'speaker';
 	const disconnectLabel = i18n._(VOICE_DISCONNECT_DESCRIPTOR);
-	const stageCanStream =
-		isStageSpeaker &&
-		Permission.can(Permissions.STREAM, {channelId: channel.id}) &&
-		isStageVideoAllowed(guild?.id ?? '', channel.id);
 	const shouldShowVoiceConnectionAvatarStack =
 		isConnected && !isStage && showVoiceConnectionAvatarStack && participantAvatarEntries.length > 0;
 	let channelRoute: string;
@@ -407,15 +398,6 @@ const ResolvedVoiceConnectionStatusInner = observer(function ResolvedVoiceConnec
 						/>
 					</div>
 				)}
-			</div>
-			<div
-				className={styles.mediaSection}
-				data-flx="voice.voice-connection-status.voice-connection-status-inner.media-section"
-			>
-				<LocalParticipantControls
-					stage={isStage ? {speaker: isStageSpeaker, canStream: stageCanStream} : undefined}
-					data-flx="voice.voice-connection-status.voice-connection-status-inner.local-participant-controls"
-				/>
 			</div>
 		</div>
 	);
