@@ -70,6 +70,46 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 /**
+ * Corruption hardening for hand-edited / partially-written profiles:
+ * duplicate ids (engine and UI resolve by id, so duplicates make
+ * edits land on the wrong strip/slot/route), non-finite or
+ * out-of-range numbers, and non-boolean flags are normalized on
+ * load instead of propagating into the mixer/engine.
+ */
+function finiteClamped(value: unknown, fallback: number, min: number, max: number): number {
+	return typeof value === 'number' && Number.isFinite(value)
+		? Math.min(max, Math.max(min, value))
+		: fallback;
+}
+
+function dedupeById<T extends {readonly id: string}>(items: ReadonlyArray<T>): Array<T> {
+	const seen = new Set<string>();
+	const out: Array<T> = [];
+	for (const item of items) {
+		if (typeof item.id !== 'string' || item.id.length === 0) continue;
+		if (seen.has(item.id)) continue;
+		seen.add(item.id);
+		out.push(item);
+	}
+	return out;
+}
+
+/** Rename duplicate slot/route ids instead of dropping user data. */
+function uniqueIds<T extends {readonly id: string}>(items: ReadonlyArray<T>): Array<T> {
+	const seen = new Set<string>();
+	return items.map((item, index) => {
+		let id = typeof item.id === 'string' && item.id.length > 0 ? item.id : `item-${index + 1}`;
+		if (seen.has(id)) {
+			let suffix = 2;
+			while (seen.has(`${id}-${suffix}`)) suffix += 1;
+			id = `${id}-${suffix}`;
+		}
+		seen.add(id);
+		return id === item.id ? item : {...item, id};
+	});
+}
+
+/**
  * Validates and migrates a parsed profile. Unknown/newer versions are
  * rejected rather than guessed at; missing fields fall back to defaults
  * so older profiles keep loading.
@@ -97,7 +137,7 @@ export function migrateStudioProfile(raw: unknown): StudioProfile {
 	// Fill fields added after profile v1 so old profiles keep loading.
 	const withDefaults: StudioProfile = {
 		...merged,
-		sources: (Array.isArray(merged.sources) ? merged.sources : defaults.sources).filter(isRecord).map((source) => ({
+		sources: dedupeById((Array.isArray(merged.sources) ? merged.sources : defaults.sources).filter(isRecord).map((source) => ({
 			channelPairStart: 0,
 			mono: false,
 			silenceThresholdDb: -70,
@@ -106,8 +146,12 @@ export function migrateStudioProfile(raw: unknown): StudioProfile {
 			trackName: '',
 			trackEnabled: true,
 			...source,
-		}) as StudioProfile['sources'][number]),
-		strips: (Array.isArray(merged.strips) ? merged.strips : defaults.strips).filter(isRecord).map((strip) => ({
+		}) as StudioProfile['sources'][number])),
+		strips: dedupeById(
+			(Array.isArray(merged.strips) ? merged.strips : defaults.strips)
+				.filter(isRecord)
+				.map((strip) => ({id: strip.sourceId, ...strip})),
+		).map(({id: _dedupeId, ...strip}) => ({
 			monitorGainDb: 0,
 			busAssignment: 'mix' as const,
 			preampPercent: 100,
@@ -116,16 +160,44 @@ export function migrateStudioProfile(raw: unknown): StudioProfile {
 			// gate-insert migration source below) but never filled in:
 			// after migration it is ignored.
 			...strip,
+			gainDb: finiteClamped(strip.gainDb, 0, -60, 12),
+			pan: finiteClamped(strip.pan, 0, -1, 1),
+			muted: strip.muted === true,
+			solo: strip.solo === true,
+			inactive: strip.inactive === true,
+			preampPercent: finiteClamped(strip.preampPercent, 100, 0, 200),
+			outputPreampPercent: finiteClamped(strip.outputPreampPercent, 100, 0, 200),
 		}) as StudioProfile['strips'][number]),
-		buses: (Array.isArray(merged.buses) ? merged.buses : defaults.buses).filter(isRecord).map((bus) => ({
+		buses: dedupeById((Array.isArray(merged.buses) ? merged.buses : defaults.buses).filter(isRecord)).map((bus) => ({
 			soloSafe: false,
 			preampPercent: 100,
 			outputPreampPercent: 100,
 			...bus,
+			gainDb: finiteClamped(bus.gainDb, 0, -60, 12),
+			pan: finiteClamped(bus.pan, 0, -1, 1),
+			muted: bus.muted === true,
+			solo: bus.solo === true,
+			soloSafe: bus.soloSafe === true,
+			inactive: bus.inactive === true,
+			preampPercent: finiteClamped(bus.preampPercent, 100, 0, 200),
+			outputPreampPercent: finiteClamped(bus.outputPreampPercent, 100, 0, 200),
 		}) as StudioProfile['buses'][number]),
 		voiceFx: {
 			...merged.voiceFx,
-			vst3Slots: (Array.isArray(merged.voiceFx.vst3Slots) ? merged.voiceFx.vst3Slots : []).filter(isRecord).map((slot) => migratePluginSlot(slot as Vst3PluginSlot)),
+			vst3Slots: uniqueIds(
+				(Array.isArray(merged.voiceFx.vst3Slots) ? merged.voiceFx.vst3Slots : [])
+					.filter(isRecord)
+					.map((slot) =>
+						migratePluginSlot({
+							...(slot as Vst3PluginSlot),
+							name: typeof slot.name === 'string' ? slot.name : '',
+							path: typeof slot.path === 'string' ? slot.path : '',
+							classId: typeof slot.classId === 'string' ? slot.classId : null,
+							enabled: slot.enabled !== false,
+							bypassed: slot.bypassed === true,
+						}),
+					),
+			),
 		},
 	};
 	// Gate-as-insert migration (2026-12-14 final): the gate used to be
@@ -186,7 +258,26 @@ export function migrateStudioProfile(raw: unknown): StudioProfile {
 	delete discord.botToken;
 	return {
 		...gateMigrated,
-		routes: Array.isArray(gateMigrated.routes) ? gateMigrated.routes.filter(isRecord) : defaults.routes,
+		routes: uniqueIds(
+			(Array.isArray(gateMigrated.routes) ? gateMigrated.routes : defaults.routes)
+				.filter(isRecord)
+				.filter(
+					(route) =>
+						typeof route.fromId === 'string' &&
+						route.fromId.length > 0 &&
+						typeof route.toId === 'string' &&
+						route.toId.length > 0,
+				)
+				.map((route) => ({
+					...route,
+					enabled: route.enabled !== false,
+					muted: route.muted === true,
+					preFader: route.preFader === true,
+					followMainPan: route.followMainPan === true,
+					gainDb: finiteClamped(route.gainDb, 0, -60, 12),
+					pan: finiteClamped(route.pan, 0, -1, 1),
+				})),
+		) as StudioProfile['routes'],
 		scenes: Array.isArray(gateMigrated.scenes) ? gateMigrated.scenes.filter(isRecord) : defaults.scenes,
 		vst3Blacklist: Array.isArray(gateMigrated.vst3Blacklist)
 			? gateMigrated.vst3Blacklist.filter((entry): entry is string => typeof entry === 'string')
@@ -291,7 +382,18 @@ export function saveStudioProfile(dataBase: string, profile: StudioProfile): voi
 					// main file: quarantine the unreadable original so
 					// it stays recoverable, keep .bak untouched.
 					readProfileFile(file);
-					fs.copyFileSync(file, `${file}.bak`);
+					// Atomic .bak replace (temp + fsync + rename): an
+					// in-place copy truncates the only backup first,
+					// so a crash mid-copy could destroy both copies.
+					const bakTemp = `${file}.bak.tmp-${process.pid}-${saveCounter}`;
+					fs.copyFileSync(file, bakTemp);
+					const bakFd = fs.openSync(bakTemp, 'r+');
+					try {
+						tryFsyncSync(bakFd);
+					} finally {
+						fs.closeSync(bakFd);
+					}
+					fs.renameSync(bakTemp, `${file}.bak`);
 				} catch {
 					try {
 						fs.renameSync(file, `${file}.corrupt-${Date.now()}`);
@@ -302,6 +404,19 @@ export function saveStudioProfile(dataBase: string, profile: StudioProfile): voi
 			}
 			try {
 				fs.renameSync(temp, file);
+				// Best-effort directory fsync so the rename itself
+				// survives power loss (unsupported on some volumes).
+				try {
+					const dirFd = fs.openSync(dataBase, 'r');
+					try {
+						tryFsyncSync(dirFd);
+					} finally {
+						fs.closeSync(dirFd);
+					}
+				} catch {
+					// Directory fsync is durability gravy, never a
+					// save failure.
+				}
 			} catch {
 				// Rename can fail where direct write works (cross-device
 				// quirks, locked destination): fall back to writing the
