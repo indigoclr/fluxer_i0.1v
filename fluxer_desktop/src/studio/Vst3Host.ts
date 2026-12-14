@@ -222,6 +222,82 @@ export function standardVst3Folders(
 	}
 }
 
+/** Async twin of scanVst3Folders: never blocks the Electron main
+ * thread walking plugin folders / reading moduleinfo (self-test and
+ * the scan IPC use this; the sync version remains for tests/tools). */
+export async function scanVst3FoldersAsync(
+	folders: ReadonlyArray<string>,
+	maxDepth = 3,
+): Promise<Array<DiscoveredPlugin>> {
+	const found: Array<DiscoveredPlugin> = [];
+	const seen = new Set<string>();
+	const walk = async (dir: string, depth: number): Promise<void> => {
+		let entries: Array<fs.Dirent>;
+		try {
+			entries = await fs.promises.readdir(dir, {withFileTypes: true});
+		} catch {
+			return;
+		}
+		for (const entry of entries) {
+			const full = path.join(dir, entry.name);
+			if (entry.name.toLowerCase().endsWith('.vst3')) {
+				const base: DiscoveredPlugin = {
+					name: entry.name.replace(/\.vst3$/iu, ''),
+					path: full,
+					classId: null,
+				};
+				for (const plugin of expandScannedPluginClasses(base, await readModuleClassesAsync(full))) {
+					const key = `${plugin.path}|${plugin.classId ?? plugin.name}`;
+					if (seen.has(key)) continue;
+					seen.add(key);
+					found.push(plugin);
+				}
+				continue;
+			}
+			let isDir = entry.isDirectory();
+			if (!isDir && entry.isSymbolicLink()) {
+				try {
+					isDir = (await fs.promises.stat(full)).isDirectory();
+				} catch {
+					isDir = false;
+				}
+			}
+			if (isDir && depth < maxDepth) await walk(full, depth + 1);
+		}
+	};
+	for (const folder of folders) await walk(folder, 0);
+	return found.sort((a, b) => a.name.localeCompare(b.name));
+}
+
+async function readModuleClassesAsync(bundlePath: string): Promise<Array<ScannedPluginClass>> {
+	for (const candidate of [
+		path.join(bundlePath, 'Contents', 'Resources', 'moduleinfo.json'),
+		path.join(bundlePath, 'Contents', 'moduleinfo.json'),
+	]) {
+		try {
+			const classes = parseModuleClasses(JSON.parse(await fs.promises.readFile(candidate, 'utf8')));
+			if (classes.length > 0) return classes;
+		} catch {
+			// Try the next candidate / no moduleinfo.
+		}
+	}
+	return [];
+}
+
+function parseModuleClasses(parsed: {
+	Vendor?: string; Version?: string;
+	Classes?: Array<{CID?: string; Category?: string; Name?: string; Vendor?: string; Version?: string; SubCategories?: string | Array<string>}>;
+}): Array<ScannedPluginClass> {
+	return (parsed.Classes ?? []).map((entry) => ({
+		classId: entry.CID ?? null,
+		category: entry.Category ?? null,
+		name: entry.Name ?? null,
+		vendor: entry.Vendor ?? parsed.Vendor ?? null,
+		version: entry.Version ?? parsed.Version ?? null,
+		subCategories: Array.isArray(entry.SubCategories) ? entry.SubCategories.join('|') : entry.SubCategories ?? null,
+	}));
+}
+
 /** Finds .vst3 bundles (directories on macOS/Windows, files on Linux). */
 export function scanVst3Folders(folders: ReadonlyArray<string>, maxDepth = 3): Array<DiscoveredPlugin> {
 	const found: Array<DiscoveredPlugin> = [];
@@ -270,18 +346,7 @@ function readModuleClasses(bundlePath: string): Array<ScannedPluginClass> {
 		path.join(bundlePath, 'Contents', 'moduleinfo.json'),
 	]) {
 		try {
-			const parsed = JSON.parse(fs.readFileSync(candidate, 'utf8')) as {
-				Vendor?: string; Version?: string;
-				Classes?: Array<{CID?: string; Category?: string; Name?: string; Vendor?: string; Version?: string; SubCategories?: string | Array<string>}>;
-			};
-			const classes = (parsed.Classes ?? []).map((entry) => ({
-				classId: entry.CID ?? null,
-				category: entry.Category ?? null,
-				name: entry.Name ?? null,
-				vendor: entry.Vendor ?? parsed.Vendor ?? null,
-				version: entry.Version ?? parsed.Version ?? null,
-				subCategories: Array.isArray(entry.SubCategories) ? entry.SubCategories.join('|') : entry.SubCategories ?? null,
-			}));
+			const classes = parseModuleClasses(JSON.parse(fs.readFileSync(candidate, 'utf8')));
 			if (classes.length > 0) return classes;
 		} catch {
 			// Not every bundle ships moduleinfo.json (WaveShell usually
@@ -763,6 +828,23 @@ export function storeVst3ScanCache(
 	return {version: 3, entries};
 }
 
+/**
+ * Merge scan-cache entries: `overlay` wins per module key, every
+ * other `base` entry survives. Concurrent scans each hold a snapshot;
+ * persisting a whole snapshot would erase entries a concurrent (or
+ * background popup-pending) scan stored meanwhile, so saves merge
+ * only the entries that scan actually produced over the file's
+ * current contents.
+ */
+export function mergeVst3ScanCaches(base: Vst3ScanCache, overlay: Vst3ScanCache): Vst3ScanCache {
+	const entries = {...base.entries, ...overlay.entries};
+	const keys = Object.keys(entries);
+	for (const key of keys.slice(0, Math.max(0, keys.length - MAX_SCAN_CACHE_ENTRIES))) {
+		delete entries[key];
+	}
+	return {version: 3, entries};
+}
+
 /** Load the scan cache from the portable data folder; never throws. */
 export function loadVst3ScanCache(dataBase: string): Vst3ScanCache {
 	try {
@@ -776,7 +858,7 @@ export function loadVst3ScanCache(dataBase: string): Vst3ScanCache {
 export function saveVst3ScanCache(dataBase: string, cache: Vst3ScanCache): void {
 	try {
 		const target = path.join(dataBase, VST3_SCAN_CACHE_FILE);
-		const tmp = `${target}.tmp`;
+		const tmp = `${target}.${process.pid}.tmp`;
 		fs.writeFileSync(tmp, JSON.stringify(cache));
 		fs.renameSync(tmp, target);
 	} catch {
