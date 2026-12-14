@@ -4,6 +4,7 @@ import {describe, expect, it} from 'vitest';
 import {
 	emptyVst3ScanCache,
 	lookupVst3ScanCache,
+	mergeVst3ScanCaches,
 	parseVst3ScanCache,
 	storeVst3ScanCache,
 } from './Vst3Host';
@@ -57,6 +58,27 @@ describe('vst3 scan cache (path+size+mtime)', () => {
 		expect(lookupVst3ScanCache(cache, 'C:/VST3/WaveShell.vst3', {size: 1000, mtimeMs: 43})).toBeNull();
 		expect(lookupVst3ScanCache(cache, 'C:/VST3/Other.vst3', {size: 1000, mtimeMs: 42})).toBeNull();
 		expect(lookupVst3ScanCache(cache, 'C:/VST3/WaveShell.vst3', null)).toBeNull();
+	});
+
+	it('merge keeps concurrent entries and lets the overlay win per module', () => {
+		const base = storeVst3ScanCache(
+			storeVst3ScanCache(emptyVst3ScanCache(), 'C:/VST3/A.vst3', {size: 1, mtimeMs: 1}, plugins),
+			'C:/VST3/B.vst3',
+			{size: 2, mtimeMs: 2},
+			plugins,
+		);
+		// A concurrent scan that only produced B (newer fingerprint)
+		// must not erase A when it persists.
+		const overlay = storeVst3ScanCache(
+			emptyVst3ScanCache(),
+			'C:/VST3/B.vst3',
+			{size: 3, mtimeMs: 3},
+			plugins,
+		);
+		const merged = mergeVst3ScanCaches(base, overlay);
+		expect(lookupVst3ScanCache(merged, 'C:/VST3/A.vst3', {size: 1, mtimeMs: 1})).not.toBeNull();
+		expect(lookupVst3ScanCache(merged, 'C:/VST3/B.vst3', {size: 3, mtimeMs: 3})).not.toBeNull();
+		expect(lookupVst3ScanCache(merged, 'C:/VST3/B.vst3', {size: 2, mtimeMs: 2})).toBeNull();
 	});
 
 	it('corrupt cache parses to empty', () => {
