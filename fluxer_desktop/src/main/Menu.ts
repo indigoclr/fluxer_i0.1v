@@ -2,7 +2,7 @@
 
 import {DESKTOP_APP_NAME} from '@electron/common/DesktopIdentity';
 import {registeredDesktopInstanceOrigins} from '@electron/main/DesktopOutboundHTTP';
-import {quitFromTray} from '@electron/main/DesktopTray';
+import {quitFromMenu} from '@electron/main/DesktopAccountMenu';
 import {onLocaleChange, t} from '@electron/main/MainI18n';
 import {openExternalDeduped} from '@electron/main/OpenExternal';
 import {buildTroubleshootingMenuItems} from '@electron/main/Troubleshooting';
@@ -73,7 +73,7 @@ function buildTemplate(): Array<MenuItemConstructorOptions> {
 					{type: 'separator'},
 					{
 						label: t('desktop.appMenu.exit'),
-						click: quitFromTray,
+						click: quitFromMenu,
 					},
 				],
 	});
