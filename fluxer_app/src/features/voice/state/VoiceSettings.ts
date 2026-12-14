@@ -714,8 +714,16 @@ class VoiceSettings {
 	}
 
 	getCameraResolution(): CameraResolution {
-		const allowed = getCameraCaptureDimensions(this.cameraResolution).height <= getVideoQualityCaps().cameraMaxHeight;
-		return allowed ? this.cameraResolution : 'medium';
+		// Highest stored-or-lower rung inside the effective cap (the old
+		// fixed 'medium' fallback itself exceeded a minimum-tier cap).
+		const maxHeight = getVideoQualityCaps().cameraMaxHeight;
+		const order: Array<CameraResolution> = ['low', 'medium', 'high'];
+		const stored = order.indexOf(this.cameraResolution);
+		for (let index = stored; index >= 0; index--) {
+			const candidate = order[index]!;
+			if (getCameraCaptureDimensions(candidate).height <= maxHeight) return candidate;
+		}
+		return 'low';
 	}
 
 	getMirrorCamera(): boolean {
