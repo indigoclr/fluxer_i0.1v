@@ -81,16 +81,3 @@ export function goToMessage(channelId: string, messageId: string, options?: Mess
 	Messages.setPendingJumpDispatch(channelId, dispatch);
 	NavigationCommands.navigateToMessage(guildId, channelId, messageId, isSameChannel ? 'replace' : 'push');
 }
-
-export function parseMessagePath(path: string): {
-	channelId: string;
-	messageId: string;
-} | null {
-	const parts = path.split('/').filter(Boolean);
-	if (parts.length < 4) return null;
-	if (parts[0] !== 'channels') return null;
-	const channelId = parts[2];
-	const messageId = parts[3];
-	if (!channelId || !messageId) return null;
-	return {channelId, messageId};
-}
