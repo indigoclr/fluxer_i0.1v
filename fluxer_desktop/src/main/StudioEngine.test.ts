@@ -1,13 +1,18 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import {describe, expect, it, vi} from 'vitest';
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import {afterEach, describe, expect, it, vi} from 'vitest';
 
 vi.mock('electron', () => ({app: {getAppPath: () => '/tmp'}}));
 vi.mock('@electron/common/Logger', () => ({
-	createChildLogger: () => ({info: () => undefined, warn: () => undefined}),
+	createChildLogger: () => ({info: () => undefined, warn: () => undefined, debug: () => undefined}),
 }));
 
-import {parseEngineEvent} from '@electron/main/StudioEngine';
+import {parseEngineEvent, StudioEngine} from '@electron/main/StudioEngine';
+import {IDLE_ACTIVITY} from '@electron/studio/Activity';
+import {defaultStudioProfile, type StudioProfile} from '@electron/studio/Types';
 
 describe('parseEngineEvent editor diagnostics', () => {
 	it('parses editor-opened with visibility and stage diagnostics', () => {
@@ -77,5 +82,252 @@ describe('parseEngineEvent editor diagnostics', () => {
 			message: 'm',
 			slotId: 's',
 		});
+	});
+});
+
+describe('parseEngineEvent contract preservation', () => {
+	it('preserves latency path, gateOpen and in/out dB from the engine', () => {
+		const levels = parseEngineEvent(
+			JSON.stringify({
+				type: 'levels',
+				voiceDb: -12,
+				liveLeftDb: -9,
+				liveRightDb: -10,
+				builtinGr: [
+					{slotId: 'gate-1', grDb: -3, clip: false, gateOpen: true, inDb: -18.5, outDb: -21.25},
+					{slotId: 'comp-1', grDb: -2, clip: true, upwardGainDb: 1.5},
+				],
+			}),
+		);
+		expect(levels).toMatchObject({
+			type: 'levels',
+			builtinGr: [
+				{slotId: 'gate-1', gateOpen: true, inDb: -18.5, outDb: -21.25},
+				{slotId: 'comp-1', upwardGainDb: 1.5},
+			],
+		});
+		// Absent stays absent: no fabricated gate/meter values.
+		if (levels?.type === 'levels') {
+			expect(levels.builtinGr?.[1]).not.toHaveProperty('gateOpen');
+			expect(levels.builtinGr?.[1]).not.toHaveProperty('inDb');
+		}
+	});
+
+	it('preserves the plugin path on plugin-loaded', () => {
+		expect(
+			parseEngineEvent(
+				JSON.stringify({
+					type: 'plugin-loaded',
+					slotId: 'slot-1',
+					name: 'Synth EQ',
+					classId: 'ABC',
+					path: 'C:/VST3/SynthEQ.vst3',
+					inputBuses: 1,
+					outputBuses: 1,
+					inChannels: 2,
+					outChannels: 2,
+					latencySamples: 64,
+					hostContext: 'set',
+				}),
+			),
+		).toMatchObject({type: 'plugin-loaded', path: 'C:/VST3/SynthEQ.vst3', classId: 'ABC'});
+	});
+});
+
+// Fake engine process: behavior selected by FAKE_ENGINE_MODE, every
+// stdin command appended to FAKE_ENGINE_LOG so tests can prove what
+// the owner actually sent across respawns.
+const FAKE_ENGINE = `#!/usr/bin/env node
+const fs = require('node:fs');
+const mode = process.env.FAKE_ENGINE_MODE || 'ready-pcm';
+const log = process.env.FAKE_ENGINE_LOG;
+const emit = (obj) => process.stderr.write(JSON.stringify(obj) + '\\n');
+let seq = 0;
+function pcm() {
+	const frames = 480;
+	const buf = Buffer.alloc(12 + frames * 2 * 4);
+	buf.write('FXP1', 0, 'ascii');
+	buf[4] = 1; buf[5] = 2;
+	buf.writeUInt16LE(frames, 6);
+	buf.writeUInt32LE(seq++, 8);
+	process.stdout.write(buf);
+}
+if (mode !== 'no-ready') emit({type: 'ready', version: 'test', platform: 'test'});
+if (mode === 'ready-pcm') setInterval(pcm, 10);
+let buffer = '';
+process.stdin.on('data', (chunk) => {
+	buffer += chunk.toString('utf8');
+	let at;
+	while ((at = buffer.indexOf('\\n')) >= 0) {
+		const line = buffer.slice(0, at).trim();
+		buffer = buffer.slice(at + 1);
+		if (!line) continue;
+		if (log) fs.appendFileSync(log, line + '\\n');
+		let command;
+		try { command = JSON.parse(line); } catch { continue; }
+		if (command.type === 'open-editor') {
+			emit({type: 'editor-opened', slotId: command.slotId, name: 'Fake', visible: true, diagnostics: ''});
+		}
+		if (command.type === 'close-editor') {
+			emit({type: 'editor-closed', slotId: command.slotId, x: 1, y: 2});
+		}
+		if (command.type === 'shutdown') {
+			// Slow exit: the stopping race window.
+			setTimeout(() => process.exit(0), 250);
+		}
+	}
+});
+setInterval(() => undefined, 1000);
+`;
+
+function profileWithSlot(powerGraceMs = 50): StudioProfile {
+	const profile = defaultStudioProfile();
+	return {
+		...profile,
+		voiceFx: {
+			...profile.voiceFx,
+			vst3Slots: [
+				{
+					id: 'slot-1',
+					classId: 'ABC',
+					name: 'Fake EQ',
+					path: 'C:/VST3/FakeEQ.vst3',
+					enabled: true,
+					bypassed: false,
+					stateBase64: null,
+				},
+			],
+		},
+		settings: {...profile.settings, powerGraceMs},
+	};
+}
+
+const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+
+async function waitFor(predicate: () => boolean, timeoutMs = 4000): Promise<void> {
+	const deadline = Date.now() + timeoutMs;
+	while (Date.now() < deadline) {
+		if (predicate()) return;
+		await sleep(10);
+	}
+	throw new Error('waitFor timed out');
+}
+
+describe('StudioEngine lifecycle (fake engine process)', () => {
+	const engines: Array<StudioEngine> = [];
+	const dirs: Array<string> = [];
+
+	function makeEngine(mode: string, options = {}): {engine: StudioEngine; logPath: string} {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fake-engine-'));
+		dirs.push(dir);
+		const binary = path.join(dir, 'studio-engine');
+		fs.writeFileSync(binary, FAKE_ENGINE, {mode: 0o755});
+		const logPath = path.join(dir, 'commands.log');
+		process.env.FLUXER_STUDIO_ENGINE = binary;
+		process.env.FAKE_ENGINE_MODE = mode;
+		process.env.FAKE_ENGINE_LOG = logPath;
+		const engine = new StudioEngine({}, options);
+		engines.push(engine);
+		return {engine, logPath};
+	}
+
+	function commands(logPath: string): Array<{type: string; slotId?: string}> {
+		try {
+			return fs
+				.readFileSync(logPath, 'utf8')
+				.split('\n')
+				.filter(Boolean)
+				.map((line) => JSON.parse(line) as {type: string; slotId?: string});
+		} catch {
+			return [];
+		}
+	}
+
+	afterEach(() => {
+		for (const engine of engines.splice(0)) engine.shutdownNow();
+		for (const dir of dirs.splice(0)) fs.rmSync(dir, {recursive: true, force: true});
+		delete process.env.FLUXER_STUDIO_ENGINE;
+		delete process.env.FAKE_ENGINE_MODE;
+		delete process.env.FAKE_ENGINE_LOG;
+	});
+
+	it('holds the engine while an editor is open, past the idle grace', async () => {
+		const {engine} = makeEngine('ready-pcm');
+		const profile = profileWithSlot(50);
+		expect(engine.openEditor('slot-1', profile).ok).toBe(true);
+		await waitFor(() => engine.getStatus().ready);
+		// Idle activity with a 50 ms grace must not kill the open editor.
+		engine.setActivity(IDLE_ACTIVITY, profile);
+		await sleep(400);
+		expect(engine.getStatus().running).toBe(true);
+		// Closing the editor releases the hold; idle shutdown follows.
+		engine.closeEditor('slot-1');
+		await waitFor(() => !engine.getStatus().running);
+	});
+
+	it('queues an editor open during shutdown and replays it after respawn', async () => {
+		const {engine, logPath} = makeEngine('ready-pcm');
+		const profile = profileWithSlot(10);
+		engine.setActivity({...IDLE_ACTIVITY, studioUiVisible: true}, profile);
+		await waitFor(() => engine.getStatus().ready);
+		// Go idle: shutdown is sent after the grace, exit takes 250 ms.
+		engine.setActivity(IDLE_ACTIVITY, profile);
+		await waitFor(() => commands(logPath).some((command) => command.type === 'shutdown'));
+		// Open during the stopping window: queued, not lost, not an error.
+		expect(engine.openEditor('slot-1', profile).ok).toBe(true);
+		await waitFor(
+			() =>
+				engine.getStatus().running &&
+				commands(logPath).filter((command) => command.type === 'open-editor').length >= 1,
+		);
+		await sleep(300);
+		expect(engine.getStatus().running).toBe(true);
+	});
+
+	it('re-activation during shutdown respawns instead of staying stopped', async () => {
+		const {engine, logPath} = makeEngine('ready-pcm');
+		const profile = profileWithSlot(10);
+		engine.setActivity({...IDLE_ACTIVITY, inCall: true}, profile);
+		await waitFor(() => engine.getStatus().ready);
+		engine.setActivity(IDLE_ACTIVITY, profile);
+		await waitFor(() => commands(logPath).some((command) => command.type === 'shutdown'));
+		engine.setActivity({...IDLE_ACTIVITY, inCall: true}, profile);
+		// A second configure in the log proves a fresh process spawned
+		// (the dying one was still reporting ready until it exited).
+		await waitFor(
+			() => commands(logPath).filter((command) => command.type === 'configure').length >= 2,
+		);
+		await waitFor(() => engine.getStatus().running && engine.getStatus().ready);
+		await sleep(350);
+		expect(engine.getStatus().running).toBe(true);
+		expect(engine.getStatus().ready).toBe(true);
+	});
+
+	it('kills and restarts an engine that never becomes ready', async () => {
+		const {engine} = makeEngine('no-ready', {startupTimeoutMs: 200, pcmWatchdogMs: 60000});
+		const profile = profileWithSlot();
+		engine.setActivity({...IDLE_ACTIVITY, inCall: true}, profile);
+		await waitFor(() => (engine.getStatus().lastError ?? '').includes('ready'));
+		// Restart budget/backoff: it keeps retrying while in call.
+		await waitFor(() => engine.getStatus().restartCount >= 1);
+	});
+
+	it('PCM watchdog restarts a ready engine that emits no audio in call', async () => {
+		const {engine} = makeEngine('ready-no-pcm', {startupTimeoutMs: 5000, pcmWatchdogMs: 300});
+		const profile = profileWithSlot();
+		engine.setActivity({...IDLE_ACTIVITY, inCall: true}, profile);
+		await waitFor(() => engine.getStatus().ready);
+		await waitFor(() => (engine.getStatus().lastError ?? '').includes('PCM watchdog'));
+		await waitFor(() => engine.getStatus().restartCount >= 1);
+	});
+
+	it('PCM watchdog does not fire while PCM is flowing', async () => {
+		const {engine} = makeEngine('ready-pcm', {startupTimeoutMs: 5000, pcmWatchdogMs: 300});
+		const profile = profileWithSlot();
+		engine.setActivity({...IDLE_ACTIVITY, inCall: true}, profile);
+		await waitFor(() => engine.getStatus().ready);
+		await sleep(900);
+		expect(engine.getStatus().running).toBe(true);
+		expect(engine.getStatus().restartCount).toBe(0);
 	});
 });
