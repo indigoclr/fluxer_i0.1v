@@ -27,6 +27,7 @@ import {isStudioMixerOpen, StudioMixerButton} from '@app/features/voice/componen
 import {ArrowLeftIcon, ChatCircleDotsIcon, GearIcon} from '@phosphor-icons/react';
 import {clsx} from 'clsx';
 import {useCallback, useEffect, useRef, useState} from 'react';
+import type {KeyboardEvent as ReactKeyboardEvent} from 'react';
 import {createPortal} from 'react-dom';
 
 // Layout is user state: section collapse choices persist across restarts.
@@ -387,6 +388,10 @@ function DiscordModeScreen() {
 	const [history, setHistory] = useState<Array<DiscordMessageInfo>>([]);
 	const [draft, setDraft] = useState('');
 	const [dmDraft, setDmDraft] = useState('');
+	const [activeDm, setActiveDm] = useState('');
+	const [contextMenu, setContextMenu] = useState<{x: number; y: number; messageId: string; pinned: boolean} | null>(null);
+	const composerRef = useRef<HTMLTextAreaElement | null>(null);
+	const messageListRef = useRef<HTMLDivElement | null>(null);
 	const [manualUserId, setManualUserId] = useState('');
 	const [threadName, setThreadName] = useState('');
 	const [newChannelName, setNewChannelName] = useState('');
@@ -552,10 +557,70 @@ function DiscordModeScreen() {
 		[api, refreshGuild, say, selGuild],
 	);
 
+	const sendChannel = useCallback(() => {
+		if (api == null || !selText || draft.trim() === '') return;
+		const content = draft;
+		setDraft('');
+		void api.discordSendMessage(selText, content).then((result) => {
+			if (result.ok) { say('メッセージを送信しました。'); void loadHistory(selText); }
+			else { setDraft(content); say(result.error ?? '送信に失敗しました。', false); }
+		});
+	}, [api, draft, loadHistory, say, selText]);
+	const sendDm = useCallback(() => {
+		const targetId = manualUserId || activeDm || selMember;
+		if (!targetId || dmDraft.trim() === '') return;
+		const content = dmDraft;
+		setDmDraft('');
+		void runAction('dm-send', {guildId: selGuild, userId: targetId, content}, null, 'Bot DMを送信しました。')
+			.then(() => undefined)
+			.catch(() => setDmDraft(content));
+	}, [activeDm, dmDraft, manualUserId, runAction, selGuild, selMember]);
+	// Fluxer composer feel: Enter sends, Shift+Enter newline, IME
+	// composition Enter never sends (Japanese input safety).
+	const composerKeyDown = (send: () => void) => (event: ReactKeyboardEvent<HTMLTextAreaElement>) => {
+		if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing && event.nativeEvent.keyCode !== 229) {
+			event.preventDefault();
+			send();
+		}
+	};
+	const openDm = useCallback((memberId: string) => {
+		setSelMember(memberId);
+		setActiveDm(memberId);
+		requestAnimationFrame(() => composerRef.current?.focus());
+	}, []);
+	// Arrow-key navigation like Fluxer lists (rail / sidebar / members).
+	const navKeyDown = (event: ReactKeyboardEvent<HTMLElement>) => {
+		if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return;
+		const items = Array.from(event.currentTarget.querySelectorAll<HTMLElement>('[data-nav="true"]'));
+		const index = items.indexOf(document.activeElement as HTMLElement);
+		if (index < 0) return;
+		event.preventDefault();
+		const next = event.key === 'Home' ? 0 : event.key === 'End' ? items.length - 1
+			: Math.min(items.length - 1, Math.max(0, index + (event.key === 'ArrowDown' ? 1 : -1)));
+		items[next]?.focus();
+	};
+	// Stick to the newest message like the Fluxer message list.
+	useEffect(() => {
+		const list = messageListRef.current;
+		if (list != null) list.scrollTop = list.scrollHeight;
+	}, [history, selText]);
+	// Context menu closes on outside click / Esc (before mode Esc).
+	useEffect(() => {
+		if (contextMenu == null) return;
+		const close = () => setContextMenu(null);
+		const onKey = (event: KeyboardEvent) => {
+			if (event.key === 'Escape') { event.stopPropagation(); close(); }
+		};
+		document.addEventListener('mousedown', close);
+		window.addEventListener('keydown', onKey, true);
+		return () => { document.removeEventListener('mousedown', close); window.removeEventListener('keydown', onKey, true); };
+	}, [contextMenu]);
+
 	if (api == null) return null;
 	const textChannels = channels.filter((channel) => channel.kind === 'text');
 	const voiceChannels = channels.filter((channel) => channel.kind === 'voice');
-	const memberName = members.find((member) => member.id === selMember)?.displayName ?? 'メンバー';
+	const dmMember = members.find((member) => member.id === (activeDm || selMember));
+	const memberName = dmMember?.displayName ?? members.find((member) => member.id === selMember)?.displayName ?? 'メンバー';
 	const roleName = overview?.roles.find((role) => role.id === selRole)?.name ?? 'ロール';
 	const channelName = channels.find((channel) => channel.id === selText)?.name ?? 'チャンネル';
 	const voiceName = voiceChannels.find((channel) => channel.id === selVoice)?.name ?? 'ボイスチャンネル';
@@ -786,29 +851,38 @@ function DiscordModeScreen() {
 			</header>
 			{view === 'settings' ? settingsScreen : (
 			<div className={styles.layout} data-flx="discord.mode.layout">
-				<nav className={styles.rail} aria-label="サーバー" data-flx="discord.mode.rail">
+				<nav className={styles.rail} aria-label="サーバー" onKeyDown={navKeyDown} data-flx="discord.mode.rail">
 					{guilds.map((guild) => (
 						<button key={guild.id} type="button" title={guild.name} aria-label={guild.name} aria-current={selGuild === guild.id || undefined}
 							className={selGuild === guild.id ? `${styles.railIcon} ${styles.railActive}` : styles.railIcon}
-							onClick={() => { setSelGuild(guild.id); void refreshGuild(guild.id); }} data-flx="discord.mode.rail.guild">
+							onClick={() => { setSelGuild(guild.id); setActiveDm(''); void refreshGuild(guild.id); }} data-nav="true" data-flx="discord.mode.rail.guild">
 							{guild.iconUrl ? <img className={styles.railImg} src={guild.iconUrl} alt="" loading="lazy" /> : guild.name.slice(0, 2)}
 						</button>
 					))}
 				</nav>
-				<aside className={styles.sidebar} aria-label="チャンネル" data-flx="discord.mode.sidebar">
+				<aside className={styles.sidebar} aria-label="チャンネル" onKeyDown={navKeyDown} data-flx="discord.mode.sidebar">
 					<div className={styles.sidebarHead}>{guilds.find((g) => g.id === selGuild)?.name ?? 'Discord'}</div>
+					<div className={styles.category}>ダイレクトメッセージ</div>
+					{members.map((m) => (
+						<button key={`dm-${m.id}`} type="button" title={`${m.displayName}へBot DM`} aria-label={`${m.displayName}へBot DM`} aria-current={activeDm === m.id || undefined}
+							className={activeDm === m.id ? `${styles.dmRow} ${styles.channelActive}` : styles.dmRow}
+							onClick={() => openDm(m.id)} data-nav="true" data-flx="discord.mode.sidebar.dm">
+							<Avatar url={m.avatarUrl} name={m.displayName} large />
+							<UserText name={m.displayName} sub={memberSubline(m) || undefined} />
+						</button>
+					))}
 					<div className={styles.category}>テキスト</div>
 					{textChannels.map((channel) => (
 						<button key={channel.id} type="button" title={channel.name} aria-current={selText === channel.id || undefined}
 							className={selText === channel.id ? `${styles.channelRow} ${styles.channelActive}` : styles.channelRow}
-							onClick={() => setSelText(channel.id)} data-flx="discord.mode.sidebar.text"># {channel.name}</button>
+							onClick={() => { setSelText(channel.id); setActiveDm(''); }} data-nav="true" data-flx="discord.mode.sidebar.text"># {channel.name}</button>
 					))}
 					<div className={styles.category}>ボイス</div>
 					{voiceChannels.map((channel) => (
 						<div key={channel.id}>
 							<button type="button" title={channel.name} aria-current={selVoice === channel.id || undefined}
 								className={selVoice === channel.id ? `${styles.channelRow} ${styles.channelActive}` : styles.channelRow}
-								onClick={() => setSelVoice(channel.id)} data-flx="discord.mode.sidebar.voice">🔊 {channel.name}</button>
+								onClick={() => setSelVoice(channel.id)} data-nav="true" data-flx="discord.mode.sidebar.voice">🔊 {channel.name}</button>
 							{members.filter((m) => m.voiceChannelId === channel.id).map((m) => (
 								<div key={m.id} className={styles.voiceMember} title={memberSubline(m) ? `${m.displayName}（${memberSubline(m)}）` : m.displayName}>
 									<Avatar url={m.avatarUrl} name={m.displayName} />
@@ -823,7 +897,7 @@ function DiscordModeScreen() {
 			</aside>
 			<div className={styles.body} data-flx="discord.mode.body">
 				<div className={styles.channelHeader} data-flx="discord.mode.channel-header">
-					<strong>{selText ? `# ${channelName}` : selVoice ? `🔊 ${voiceName}` : selGuild ? guildName : 'Discord'}</strong>
+					<strong>{activeDm ? `@ ${memberName}` : selText ? `# ${channelName}` : selVoice ? `🔊 ${voiceName}` : selGuild ? guildName : 'Discord'}</strong>
 					<span className={styles.note}>{bot?.voiceChannelId ? `🔊 ${joinedVoiceName} に参加中` : ''}</span>
 				</div>
 				{bot?.voiceChannelId && (
@@ -832,9 +906,29 @@ function DiscordModeScreen() {
 					</div>
 				)}
 				{history.length>0 && (
-					<div className={styles.messageList} data-flx="discord.mode.message-list">
+					<div ref={messageListRef} className={styles.messageList} role="listbox" aria-label="メッセージ" data-flx="discord.mode.message-list">
 						{history.map((entry,i)=>(
-							<div key={entry.id} className={styles.messageRow} onClick={()=>setSelMessage(entry.id)}>
+							<div key={entry.id} role="option" aria-selected={selMessage === entry.id} tabIndex={0}
+								className={selMessage === entry.id ? `${styles.messageRow} ${styles.messageSelected}` : styles.messageRow}
+								onClick={()=>setSelMessage(entry.id)}
+								onKeyDown={(event) => {
+									if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); setSelMessage(entry.id); }
+									if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+										event.preventDefault();
+										const rows = Array.from(messageListRef.current?.querySelectorAll<HTMLElement>('[role="option"]') ?? []);
+										const index = rows.indexOf(event.currentTarget);
+										rows[Math.min(rows.length - 1, Math.max(0, index + (event.key === 'ArrowDown' ? 1 : -1)))]?.focus();
+									}
+								}}
+								onContextMenu={(event) => { event.preventDefault(); setSelMessage(entry.id); setContextMenu({x: event.clientX, y: event.clientY, messageId: entry.id, pinned: entry.pinned ?? false}); }}>
+								<span className={styles.messageActions}>
+									<button type="button" className={styles.messageAction} title={entry.pinned ? 'ピン解除' : 'ピン留め'} aria-label={entry.pinned ? 'ピン解除' : 'ピン留め'}
+										disabled={!capAvailable(overview, 'message-pin')}
+										onClick={(event) => { event.stopPropagation(); void runAction(entry.pinned ? 'message-unpin' : 'message-pin', {guildId: selGuild, channelId: selText, messageId: entry.id}, null, entry.pinned ? 'ピンを解除しました。' : 'ピン留めしました。'); }}>📌</button>
+									<button type="button" className={styles.messageAction} title="削除" aria-label="削除"
+										disabled={!capAvailable(overview, 'message-delete')}
+										onClick={(event) => { event.stopPropagation(); void runAction('message-delete', {guildId: selGuild, channelId: selText, messageId: entry.id}, '選択したメッセージを削除しますか？', 'メッセージを削除しました。'); }}>🗑</button>
+								</span>
 								{(i===0||history[i-1]?.author!==entry.author)&&<div className={styles.messageAuthor}><Avatar url={entry.authorAvatarUrl} name={entry.author} /><span>{entry.author}</span>{entry.authorUsername&&entry.authorUsername!==entry.author?<span className={styles.userSub}>@{entry.authorUsername}</span>:null} <span className={styles.note}>{entry.createdAt?.slice(11,16)}</span></div>}
 								<div>{entry.pinned?'📌 ':''}{entry.content||'（本文表示不可）'}</div>
 							</div>))}
@@ -1206,33 +1300,6 @@ function DiscordModeScreen() {
 									!selText || !threadName,
 								)}
 							</div>
-							<label className={styles.label}>
-								本文
-								<textarea
-									className={styles.input}
-									value={draft}
-									maxLength={2000}
-									onChange={(event) => setDraft(event.target.value)}
-									data-flx="discord.mode.draft"
-								/>
-							</label>
-							<button
-								type="button"
-								className={styles.button}
-								disabled={!selText || draft.trim() === ''}
-								onClick={() => {
-									if (!window.confirm(`#${channelName} へBotとして投稿しますか？`)) return;
-									void api.discordSendMessage(selText, draft).then((result) => {
-										if (result.ok) {
-											setDraft('');
-											say('メッセージを送信しました。');
-										} else say(result.error ?? '送信に失敗しました。', false);
-									});
-								}}
-								data-flx="discord.mode.send"
-							>
-								送信
-							</button>
 						</section>
 
 						<details className={styles.details} open={persistedDetailsOpen('moderation')} onToggle={(e) => persistDetailsOpen('moderation', e)} data-flx="discord.mode.moderation">
@@ -1519,57 +1586,45 @@ function DiscordModeScreen() {
 							)}
 						</details>
 
-						<details className={styles.details} open={persistedDetailsOpen('dm')} onToggle={(e) => persistDetailsOpen('dm', e)} data-flx="discord.mode.dm">
+						<details className={styles.details} open={persistedDetailsOpen('dm') || activeDm !== ''} onToggle={(e) => persistDetailsOpen('dm', e)} data-flx="discord.mode.dm">
 							<summary className={styles.cardTitle}>DM</summary>
-							<p className={styles.note}>送信先: {selMember ? memberName : 'メンバー一覧で選択してください'}（下の直接入力が優先されます）</p>
-							<label className={styles.label}>
-								ユーザーID（直接入力・任意）
-								<input
-									className={styles.input}
-									inputMode="numeric"
-									value={manualUserId}
-									onChange={(event) => setManualUserId(event.target.value)}
-									data-flx="discord.mode.dm-user-id"
-								/>
-							</label>
-							<label className={styles.label}>
-								本文
-								<textarea
-									className={styles.input}
-									value={dmDraft}
-									maxLength={2000}
-									onChange={(event) => setDmDraft(event.target.value)}
-									data-flx="discord.mode.dm-draft"
-								/>
-							</label>
-							<button
-								type="button"
-								className={styles.button}
-								disabled={(!selMember && !manualUserId) || dmDraft.trim() === ''}
-								onClick={() => {
-									const targetId = manualUserId || selMember;
-									if (!window.confirm(`「${manualUserId ? '入力したユーザー' : memberName}」へBot DMを送りますか？`)) return;
-									void runAction(
-										'dm-send',
-										{guildId: selGuild, userId: targetId, content: dmDraft},
-										null,
-										'Bot DMを送信しました。',
-									).then(() => setDmDraft(''));
-								}}
-								data-flx="discord.mode.dm-send"
-							>
-								送信
-							</button>
+							{activeDm || selMember ? (
+								<div className={styles.dmRecipient} data-flx="discord.mode.dm-recipient">
+									<Avatar url={dmMember?.avatarUrl} name={memberName} large />
+									<UserText name={memberName} sub={dmMember ? memberSubline(dmMember) || undefined : undefined} />
+								</div>
+							) : <p className={styles.note}>左のDM一覧かメンバー一覧で相手を選んでください</p>}
+							<details className={styles.details}>
+								<summary className={styles.note}>詳細（IDを直接指定）</summary>
+								<label className={styles.label}>
+									ユーザーID（任意・直接入力が優先）
+									<input className={styles.input} inputMode="numeric" value={manualUserId}
+										onChange={(event) => setManualUserId(event.target.value)} data-flx="discord.mode.dm-user-id" />
+								</label>
+							</details>
 						</details>
 					</>
 				)}
+				<div className={styles.composer} data-flx="discord.mode.composer">
+					<textarea ref={composerRef} className={styles.composerInput} rows={Math.min(6, Math.max(1, (activeDm ? dmDraft : draft).split('\n').length))}
+						value={activeDm ? dmDraft : draft} maxLength={2000}
+						placeholder={activeDm ? `@${memberName}へメッセージを送信` : selText ? `#${channelName}へメッセージを送信` : 'チャンネルを選んでください'}
+						aria-label={activeDm ? `${memberName}へのDM` : selText ? `#${channelName}へのメッセージ` : 'メッセージ'}
+						disabled={!activeDm && !selText}
+						onChange={(event) => (activeDm ? setDmDraft(event.target.value) : setDraft(event.target.value))}
+						onKeyDown={composerKeyDown(activeDm ? sendDm : sendChannel)} data-flx="discord.mode.composer-input" />
+					{(activeDm ? dmDraft : draft).length > 1800 && <span className={styles.charCount}>{(activeDm ? dmDraft : draft).length}/2000</span>}
+					<button type="button" className={`${styles.button} ${styles.primary}`} title="送信（Enter）" aria-label="送信"
+						disabled={(activeDm ? dmDraft : draft).trim() === '' || (!activeDm && !selText)}
+						onClick={activeDm ? sendDm : sendChannel} data-flx="discord.mode.composer-send">送信</button>
+				</div>
 			</div>
-			<aside className={styles.memberList} aria-label="メンバー" data-flx="discord.mode.member-list">
+			<aside className={styles.memberList} aria-label="メンバー" onKeyDown={navKeyDown} data-flx="discord.mode.member-list">
 				<div className={styles.category}>メンバー — {members.length}</div>
 				{members.map((m) => (
 					<button key={m.id} type="button" title={`${m.displayName}${memberSubline(m) ? `（${memberSubline(m)}）` : ''}`} aria-label={`${m.displayName}${memberSubline(m) ? `、${memberSubline(m)}` : ''}`} aria-current={selMember === m.id || undefined}
 						className={selMember === m.id ? `${styles.memberRow} ${styles.memberActive}` : styles.memberRow}
-						onClick={() => setSelMember(m.id)} data-flx="discord.mode.member">
+						onClick={() => setSelMember(m.id)} onDoubleClick={() => openDm(m.id)} data-nav="true" data-flx="discord.mode.member">
 						<Avatar url={m.avatarUrl} name={m.displayName} large />
 						<UserText name={m.displayName} sub={memberSubline(m) || undefined} />
 						{m.voiceChannelId ? <span className={styles.presence} aria-label="ボイス参加中" /> : m.status === 'online' ? <span className={styles.presence} aria-label="オンライン" /> : null}
@@ -1577,6 +1632,22 @@ function DiscordModeScreen() {
 				))}
 			</aside>
 			</div>
+			)}
+			{contextMenu != null && (
+				<div className={styles.contextMenu} role="menu" aria-label="メッセージ操作"
+					style={{left: Math.min(contextMenu.x, window.innerWidth - 180), top: Math.min(contextMenu.y, window.innerHeight - 140)}}
+					onMouseDown={(event) => event.stopPropagation()} data-flx="discord.mode.context-menu">
+					<button type="button" role="menuitem" className={styles.contextMenuItem} autoFocus
+						disabled={!capAvailable(overview, 'message-pin')}
+						onClick={() => { const m = contextMenu; setContextMenu(null); void runAction(m.pinned ? 'message-unpin' : 'message-pin', {guildId: selGuild, channelId: selText, messageId: m.messageId}, null, m.pinned ? 'ピンを解除しました。' : 'ピン留めしました。'); }}>
+						{contextMenu.pinned ? '📌 ピン解除' : '📌 ピン留め'}
+					</button>
+					<button type="button" role="menuitem" className={`${styles.contextMenuItem} ${styles.contextMenuDanger}`}
+						disabled={!capAvailable(overview, 'message-delete')}
+						onClick={() => { const m = contextMenu; setContextMenu(null); void runAction('message-delete', {guildId: selGuild, channelId: selText, messageId: m.messageId}, '選択したメッセージを削除しますか？', 'メッセージを削除しました。'); }}>
+						🗑 削除
+					</button>
+				</div>
 			)}
 		</div>
 	);
