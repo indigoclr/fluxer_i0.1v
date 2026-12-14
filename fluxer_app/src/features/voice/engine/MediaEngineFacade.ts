@@ -2199,8 +2199,17 @@ class MediaEngineFacade extends Store {
 					asVoiceTrackSource(publication.source) === VoiceTrackSource.ScreenShareAudio &&
 					!isStudioBridgeTrack(publication.track?.mediaStreamTrack),
 			);
-		void import('@app/features/voice/studio/StudioBridgeLifecycle')
-			.then((m) => m.notifyStudioScreenShareActive(active, audioDirect))
+		void Promise.all([
+			import('@app/features/voice/studio/StudioBridgeLifecycle'),
+			import('@app/features/voice/utils/NativeAudioCaptureBridge').catch(() => null),
+		])
+			.then(([m, nativeAudio]) =>
+				m.notifyStudioScreenShareActive(
+					active,
+					audioDirect,
+					audioDirect ? (nativeAudio?.getActiveScreenShareAudioOutputIdentity() ?? null) : null,
+				),
+			)
 			.catch(() => undefined);
 	}
 
