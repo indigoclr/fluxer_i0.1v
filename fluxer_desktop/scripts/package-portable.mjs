@@ -80,7 +80,10 @@ if (fs.existsSync(portableDoc)) {
 	fs.copyFileSync(portableDoc, path.join(stage, 'PORTABLE.md'));
 }
 
-const zipPath = path.join(output, `${name}.zip`);
+// Linux portable archives must preserve executable bits, which ZIP
+// created here would not guarantee; use tar.gz off Windows.
+const archiveExt = process.platform === 'win32' ? 'zip' : 'tar.gz';
+const zipPath = path.join(output, `${name}.${archiveExt}`);
 fs.rmSync(zipPath, {force: true});
 if (process.platform === 'win32') {
 	execFileSync(
@@ -89,7 +92,7 @@ if (process.platform === 'win32') {
 		{stdio: 'inherit'},
 	);
 } else {
-	execFileSync('zip', ['-r', '-q', path.resolve(zipPath), name], {cwd: output, stdio: 'inherit'});
+	execFileSync('tar', ['-czf', path.resolve(zipPath), name], {cwd: output, stdio: 'inherit'});
 }
 
 const hash = createHash('sha256').update(fs.readFileSync(zipPath)).digest('hex');
