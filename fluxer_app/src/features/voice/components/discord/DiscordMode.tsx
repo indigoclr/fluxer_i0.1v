@@ -27,6 +27,7 @@ import {Tooltip} from '@app/features/ui/tooltip/Tooltip';
 import styles from '@app/features/voice/components/discord/DiscordMode.module.css';
 import {groupDiscordChannels, groupUnreadCount} from '@app/features/voice/components/discord/DiscordChannelGroups';
 import {isStudioMixerOpen, StudioMixerButton} from '@app/features/voice/components/mixer/StudioMixerPanel';
+import {observeDocumentDynamicDisplay} from '@app/features/voice/studio/DynamicDisplayVisibility';
 import {ArrowLeftIcon, ChatCircleDotsIcon, GearIcon} from '@phosphor-icons/react';
 import {clsx} from 'clsx';
 import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
@@ -429,6 +430,11 @@ function DiscordModeScreen() {
 	// opens it when needed. Manual collapse stays until the next selection.
 	const [centerOpen, setCenterOpen] = useState(false);
 	const [channelsLoading, setChannelsLoading] = useState(false);
+	// Dynamic-display gate: while minimized/background, speaking/
+	// status/member polls stop; Bot voice send/receive and Gateway
+	// notifications keep running in main. Resume refreshes at once.
+	const [displayVisible, setDisplayVisible] = useState(true);
+	useEffect(() => observeDocumentDynamicDisplay(setDisplayVisible), []);
 	const [dmExpanded, setDmExpanded] = useState(false);
 	const [unreadByChannel, setUnreadByChannel] = useState<ReadonlyMap<string, number>>(new Map());
 	const [collapsedCats, setCollapsedCats] = useState<ReadonlySet<string>>(() => {
@@ -563,10 +569,11 @@ function DiscordModeScreen() {
 	// this periodic refresh (channels stay fresh-skipped) picks the
 	// changes up while the mode is open, REST mode included.
 	useEffect(() => {
-		if (!selGuild) return;
+		if (!selGuild || !displayVisible) return;
+		void refreshGuild(selGuild);
 		const timer = window.setInterval(() => { void refreshGuild(selGuild); }, 30_000);
 		return () => window.clearInterval(timer);
-	}, [refreshGuild, selGuild]);
+	}, [refreshGuild, selGuild, displayVisible]);
 
 	// Unread per channel from live notifications (Fluxer bold + dot +
 	// mention badge). History loaded at startup is not counted.
@@ -618,6 +625,7 @@ function DiscordModeScreen() {
 	}, [api]);
 
 	useEffect(() => {
+		if (!displayVisible) return;
 		void refreshAll();
 		const timer = window.setInterval(() => {
 			void api
@@ -626,7 +634,7 @@ function DiscordModeScreen() {
 				.catch(() => undefined);
 		}, 3000);
 		return () => window.clearInterval(timer);
-	}, [api, refreshAll]);
+	}, [api, refreshAll, displayVisible]);
 
 	// Notification click target: select guild/channel once data allows.
 	useEffect(() => {
