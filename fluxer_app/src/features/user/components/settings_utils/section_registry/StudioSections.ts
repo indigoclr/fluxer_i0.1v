@@ -54,7 +54,7 @@ export const studioSections: ReadonlyArray<SectionDefinition> = [
 	studioSection(
 		'studio-screen-share',
 		msg({message: '画面共有', comment: 'Studio settings section label.'}),
-		msg({message: '画面・ウィンドウ・アプリ・カメラ・範囲・シーンの取り込み共有とオーディオ共有。', comment: 'Settings section description. One-line summary.'}),
+		msg({message: '開始は画面共有ピッカーへ一本化。ここでは範囲とオーディオ共有先を設定。', comment: 'Settings section description. One-line summary.'}),
 		['画面共有', 'screen share', 'キャプチャ', 'capture', '範囲', 'region', 'カメラ'],
 	),
 	studioSection(
@@ -70,9 +70,21 @@ export const studioSections: ReadonlyArray<SectionDefinition> = [
 		['VST3', 'プラグイン', 'plugin', 'WaveShell', 'Waves', 'インサート', 'insert', 'EQ', 'ゲート', 'gate'],
 	),
 	studioSection(
+		'studio-routing',
+		msg({message: 'ルーティング', comment: 'Studio settings section label.'}),
+		msg({message: '入力×出力のマトリクス俯瞰。バス音量はミキサーが正。', comment: 'Settings section description. One-line summary.'}),
+		['ルーティング', 'routing', 'マトリクス', 'matrix', 'バス', 'bus'],
+	),
+	studioSection(
+		'studio-shared-inputs',
+		msg({message: '共有インプット', comment: 'Studio settings section label.'}),
+		msg({message: '入力毎のモノ/ステレオとデバイス再スキャン。', comment: 'Settings section description. One-line summary.'}),
+		['共有インプット', 'shared input', 'チャンネルペア', 'レイテンシ', '無音'],
+	),
+	studioSection(
 		'studio-scene',
 		msg({message: 'シーン', comment: 'Studio settings section label.'}),
-		msg({message: 'シーン編集、通話テストの機能有効化、音声・配信設定。', comment: 'Settings section description. One-line summary.'}),
+		msg({message: 'シーン編集とソース配置。', comment: 'Settings section description. One-line summary.'}),
 		['シーン', 'scene', 'ソース', 'source', '通話テスト', '配信'],
 	),
 	studioSection(
@@ -83,14 +95,14 @@ export const studioSections: ReadonlyArray<SectionDefinition> = [
 	),
 	studioSection(
 		'studio-quality',
-		msg({message: '画質', comment: 'Studio settings section label.'}),
-		msg({message: 'シーンの幅・高さ・fpsと映像／音声ビットレート。', comment: 'Settings section description. One-line summary.'}),
+		msg({message: 'シーン画質', comment: 'Studio settings section label.'}),
+		msg({message: 'シーン合成の上限は品質ティアが正。通常共有画質はビデオ設定。音声ビットレートのみここ。', comment: 'Settings section description. One-line summary.'}),
 		['画質', 'quality', 'ビットレート', 'bitrate', 'fps', '解像度'],
 	),
 	studioSection(
 		'studio-tracks',
 		msg({message: 'トラック割当', comment: 'Studio settings section label.'}),
-		msg({message: '個別トラック上限とフォールバック、ステレオ確認の判定設定。', comment: 'Settings section description. One-line summary.'}),
+		msg({message: '個別トラック上限、別トラック送信、無音警告と電源管理。', comment: 'Settings section description. One-line summary.'}),
 		['トラック', 'track', 'ステレオ確認', 'stereo'],
 	),
 	studioSection(
