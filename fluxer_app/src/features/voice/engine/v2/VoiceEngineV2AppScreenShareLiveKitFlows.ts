@@ -10,7 +10,10 @@ import {
 	getLocalScreenShareAudioPublications,
 	getLocalScreenSharePublications,
 	getLocalScreenShareVideoPublications,
+	getPrimaryLocalScreenShareAudioPublication,
+	unpublishLocalMediaPublications,
 } from '@app/features/voice/engine/VoiceTrackPublicationUtils';
+import {isStudioBridgeTrack} from '@app/features/voice/studio/StudioBridgeTracks';
 import {VoiceTrackSource} from '@app/features/voice/engine/VoiceTrackSource';
 import {isPermissionDeniedError} from '@app/features/voice/engine/v2/VoiceEngineV2AppAdapterAssertions';
 import type {
@@ -348,8 +351,21 @@ export class VoiceEngineV2AppScreenShareLiveKitFlows {
 				enabled &&
 				hasStudioProfileBridge() &&
 				(await loadStudioRegionCropSettings().catch(() => null))?.enabled === true;
+			const studioMasterPublished =
+				!enabled &&
+				Array.from(participant.trackPublications.values()).some((publication) =>
+					isStudioBridgeTrack(getLocalPublicationMediaStreamTrack(publication)),
+				);
 			if (regionCropEnabled) {
 				await this.startRegionCroppedDisplayShare(participant, restOptions, requestedPublishOptions);
+			} else if (studioMasterPublished) {
+				// LiveKit setScreenShareEnabled(false) unpublishes by
+				// source and would take the studio post-master Mix
+				// (same ScreenShareAudio source) with it. Unpublish
+				// only the real share tracks; call audio survives.
+				await unpublishLocalMediaPublications(participant, getLocalScreenSharePublications(participant), {
+					stopOnUnpublish: true,
+				});
 			} else {
 				await participant.setScreenShareEnabled(
 					enabled,
@@ -1559,7 +1575,7 @@ export class VoiceEngineV2AppScreenShareLiveKitFlows {
 		try {
 			prepareHighFidelityScreenShareAudioTrack(audioTrack);
 			await participant.publishTrack(audioTrack, SCREEN_SHARE_AUDIO_PUBLISH_OPTIONS);
-			const audioPublication = participant.getTrackPublication(Track.Source.ScreenShareAudio);
+			const audioPublication = getPrimaryLocalScreenShareAudioPublication(participant);
 			if (snapshot.audioMuted) {
 				await audioPublication?.mute();
 			} else {
