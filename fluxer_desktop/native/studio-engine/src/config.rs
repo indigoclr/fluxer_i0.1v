@@ -167,8 +167,8 @@ pub struct EngineConfig {
     pub routes: Vec<RouteConfig>,
     pub slots: Vec<SlotConfig>,
     /// Master insert chain (profile.masterInserts): exactly 5 slots
-    /// max, built-in + VST3 mixed, after the master fader and before
-    /// the master output preamp. Empty in migrated profiles.
+    /// max, built-in + VST3 mixed, after the master fader, then
+    /// straight to output (no output preamp).
     pub master_slots: Vec<SlotConfig>,
     pub blacklist: Vec<String>,
     /// Every channel strip by source id (voice-mic, daw-share, ...).
@@ -186,8 +186,6 @@ pub struct EngineConfig {
     pub live_bus_gain_db: f32,
     pub live_bus_muted: bool,
     pub live_bus_preamp_percent: f32,
-    pub live_bus_output_preamp_percent: f32,
-    pub master_output_preamp_percent: f32,
     /// Whole-chain Dry/Wet (voiceFx.dryWet, mirrored from
     /// settings.voiceFxDryWet): 1 = fully wet (default).
     pub chain_dry_wet: f32,
@@ -216,8 +214,6 @@ impl Default for EngineConfig {
             live_bus_gain_db: 0.0,
             live_bus_muted: false,
             live_bus_preamp_percent: 100.0,
-            live_bus_output_preamp_percent: 100.0,
-            master_output_preamp_percent: 100.0,
             chain_dry_wet: 1.0,
             daw: DawConfig {
                 input_kind: "asio-loopback".into(),
@@ -374,8 +370,7 @@ fn strip_from_value(strip: &Value) -> Strip {
         inactive: bool_of(strip.get("inactive"), false),
         solo: bool_of(strip.get("solo"), false),
         solo_safe: bool_of(strip.get("soloSafe"), false),
-        preamp_percent: f32_of(strip.get("preampPercent"), 100.0).clamp(0.0, 200.0),
-        output_preamp_percent: f32_of(strip.get("outputPreampPercent"), 100.0).clamp(0.0, 200.0),
+        preamp_percent: f32_of(strip.get("preampPercent"), 100.0).clamp(0.0, 398.0),
     }
 }
 
@@ -486,8 +481,9 @@ impl EngineConfig {
         // 'gate' insert in the chain. Legacy gate* settings in
         // older profiles are ignored here (profile migration to
         // a chain gate slot happens on the Electron side).
-        config.master_output_preamp_percent =
-            f32_of(get("masterOutputPreampPercent"), 100.0).clamp(0.0, 200.0);
+        // settings.masterOutputPreampPercent / legacy backup and
+        // strip/bus outputPreampPercent deliberately unread: the
+        // output preamp was removed entirely.
 
         if let Some(voice_fx) = profile.get("voiceFx") {
             config.mic_device_id = str_of(voice_fx.get("inputDeviceId"));
@@ -536,9 +532,7 @@ impl EngineConfig {
                     config.live_bus_gain_db = f32_of(bus.get("gainDb"), 0.0).clamp(-60.0, 12.0);
                     config.live_bus_muted = bool_of(bus.get("muted"), false);
                     config.live_bus_preamp_percent =
-                        f32_of(bus.get("preampPercent"), 100.0).clamp(0.0, 200.0);
-                    config.live_bus_output_preamp_percent =
-                        f32_of(bus.get("outputPreampPercent"), 100.0).clamp(0.0, 200.0);
+                        f32_of(bus.get("preampPercent"), 100.0).clamp(0.0, 398.0);
                 }
             }
         }
@@ -616,7 +610,6 @@ impl EngineConfig {
                 gain_db: self.live_bus_gain_db,
                 muted: self.live_bus_muted,
                 preamp_percent: self.live_bus_preamp_percent,
-                output_preamp_percent: self.live_bus_output_preamp_percent,
                 ..Strip::default()
             }),
             _ => None,
@@ -624,13 +617,10 @@ impl EngineConfig {
     }
 
     /// Gain a signal picks up traversing a node to a route's tap
-    /// point: input preamp always, fader only for post-fader routes,
-    /// output preamp only for the main-output assignment (it sits
-    /// after every send tap, so sends never pick it up, but a main
-    /// assignment closing a loop does). Insert-chain gain is
-    /// user/plugin dependent and cannot be bounded here; the cap
-    /// below covers every mixer gain stage (preamps, faders, route
-    /// gains).
+    /// point: input preamp always, fader only for post-fader routes.
+    /// No output preamp exists. Insert-chain gain is user/plugin
+    /// dependent and cannot be bounded here; the cap below covers
+    /// every mixer gain stage (input preamp, faders, route gains).
     fn node_tap_gain_db(&self, route: &RouteConfig) -> f32 {
         let Some(strip) = self.node_strip(&route.from_id) else { return 0.0 };
         let percent_db = |percent: f32| {
@@ -638,11 +628,6 @@ impl EngineConfig {
         };
         percent_db(strip.preamp_percent)
             + if route.pre_fader { 0.0 } else { strip.gain_db }
-            + if route.main_output && !route.pre_fader {
-                percent_db(strip.output_preamp_percent)
-            } else {
-                0.0
-            }
     }
 
     /// Shortest enabled/unmuted route path from `from` to `to` as
@@ -782,12 +767,7 @@ impl EngineConfig {
         if self.master_muted {
             return -120.0;
         }
-        let preamp_db = if self.master_output_preamp_percent > 0.0 {
-            20.0 * (self.master_output_preamp_percent / 100.0).log10()
-        } else {
-            -60.0
-        };
-        self.master_gain_db + preamp_db
+        self.master_gain_db
     }
 
     /// Worst (largest) gain from `start` to any send destination
@@ -886,15 +866,28 @@ impl EngineConfig {
     /// releases capture. Previously call-only activity never
     /// captured DAW (Mix track silent unless the mixer was open)
     /// and share-only activity never captured voice sends.
+    /// Discord sending takes the post-master tap (voice + Mix
+    /// destinations through the master) whenever no enabled
+    /// discord-bot route exists, and the default profile routes
+    /// voice only to fluxer-voice with the discord route
+    /// disabled: Discord-only sending must therefore capture
+    /// voice that reaches fluxer-voice too, or the Bot sends
+    /// silence unless the mixer happens to be open
+    /// (2026-12-15 no-input-audio defect).
     pub fn voice_capture_needed(&self, activity: &Activity) -> bool {
         !self.voice_strip.inactive
             && (activity.studio_ui_visible
                 || activity.mic_test_monitor
                 || activity.in_call
-                || ((activity.live_sharing || activity.discord_sending)
+                || (activity.live_sharing
                     && self.reaches_destination(
                         "voice-mic",
                         &["fluxer-live", "discord-bot", "local-monitor"],
+                    ))
+                || (activity.discord_sending
+                    && self.reaches_destination(
+                        "voice-mic",
+                        &["fluxer-voice", "fluxer-live", "discord-bot", "local-monitor"],
                     )))
     }
 
@@ -915,7 +908,7 @@ impl EngineConfig {
     /// total loop gain (every route gain plus each node's preamp
     /// and, for post-fader sends, fader gain along the cycle) is
     /// capped at FEEDBACK_LOOP_GAIN_CAP_DB, not just each route
-    /// gain in isolation. A +12 dB fader and 200% preamps can no
+    /// gain in isolation. A +12 dB fader and 398% preamps can no
     /// longer defeat the -12 dB route cap. The correction is
     /// applied to one deterministic route per cycle (smallest id)
     /// so the loop stays audible at the cap instead of being
@@ -1267,11 +1260,9 @@ mod tests {
         assert_eq!(config.live_strip.preamp_percent, 150.0);
         // Missing preampPercent (older profiles) defaults to unity.
         assert_eq!(config.voice_strip.preamp_percent, 100.0);
-        assert_eq!(config.live_strip.output_preamp_percent, 25.0);
-        assert_eq!(config.voice_strip.output_preamp_percent, 100.0);
+        // Legacy outputPreampPercent/masterOutputPreampPercent in
+        // the profile above are ignored (function removed).
         assert_eq!(config.live_bus_preamp_percent, 100.0);
-        assert_eq!(config.live_bus_output_preamp_percent, 100.0);
-        assert_eq!(config.master_output_preamp_percent, 50.0);
         assert_eq!(config.daw.channel_pair, [2, 3]);
     }
 
@@ -1331,13 +1322,13 @@ mod tests {
     #[test]
     fn feedback_cap_covers_all_gain_stages() {
         // Route gains alone are capped at -12, but +12 dB faders and
-        // 200% (+6 dB) preamps on both legs would give a loop gain
-        // of -24 + 36 = +12 dB (howling). The total must cap at -12.
+        // 398% (+12 dB) input preamps on both legs (legacy output
+        // preamp values ignored) would howl uncapped. Total caps -12.
         let profile = json!({
             "strips": [],
             "buses": [
-                {"id":"live-bus","gainDb":12,"preampPercent":200,"outputPreampPercent":200},
-                {"id":"mix-bus","gainDb":12,"preampPercent":200,"outputPreampPercent":200}
+                {"id":"live-bus","gainDb":12,"preampPercent":398,"outputPreampPercent":200},
+                {"id":"mix-bus","gainDb":12,"preampPercent":398,"outputPreampPercent":200}
             ],
             "routes": [
                 {"id":"a","fromId":"live-bus","toId":"mix-bus","enabled":true,"gainDb":12},
@@ -1346,8 +1337,8 @@ mod tests {
         });
         let config = EngineConfig::from_profile(&profile);
         let gains = config.effective_route_gains();
-        // Node tap gain per leg: +6 preamp +12 fader = +18.
-        let total = gains[0].unwrap() + gains[1].unwrap() + 36.0;
+        // Node tap gain per leg: +12 preamp +12 fader = +24.
+        let total = gains[0].unwrap() + gains[1].unwrap() + 48.0;
         assert!(total <= FEEDBACK_LOOP_GAIN_CAP_DB + 0.01, "total={total} gains={gains:?}");
         // Still audible (not muted/disabled) and assignment kept.
         assert!(gains.iter().all(|gain| gain.is_some()));
@@ -1670,7 +1661,7 @@ mod tests {
     #[test]
     fn self_capture_cap_covers_downstream_and_master() {
         // Downstream live-bus tap (+18), its route (+12) and master
-        // (+12 gain, 200% output preamp) are part of the loop.
+        // (+12 gain; legacy output preamp ignored) are in the loop.
         let profile = json!({
             "settings": {"masterGainDb": 12, "masterOutputPreampPercent": 200},
             "dawShare": {"inputKind":"wasapi-loopback","inputs":[
@@ -1685,7 +1676,7 @@ mod tests {
         });
         let config = EngineConfig::from_profile(&profile);
         let gain = config.route_gain("daw-share", "live-bus").unwrap();
-        let downstream = 18.0 + 12.0 + 12.0 + 20.0 * 2f32.log10();
+        let downstream = 18.0 + 12.0 + 12.0;
         assert!(
             gain + downstream <= FEEDBACK_LOOP_GAIN_CAP_DB + 0.01,
             "gain={gain} downstream={downstream}"
@@ -1712,6 +1703,12 @@ mod tests {
         // Voice only reaches fluxer-voice: no voice capture while
         // sharing without a call.
         assert!(!config.voice_capture_needed(&share));
+        // Discord-only sending (default routes, discord route
+        // disabled) sends the post-master tap, so voice reaching
+        // fluxer-voice must capture with the mixer closed.
+        let discord = Activity { discord_sending: true, ..Default::default() };
+        assert!(config.voice_capture_needed(&discord));
+        assert!(config.daw_capture_needed(&discord));
         // Voice sent to the live destination wakes voice capture.
         let profile = json!({
             "routes": [
