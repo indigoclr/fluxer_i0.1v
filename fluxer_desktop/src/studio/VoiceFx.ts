@@ -53,9 +53,14 @@ export const DEFAULT_GATE_PARAMS: GateParams = {
 	releaseMs: 150,
 };
 
+function gateSlot(chain: VoiceFxChain) {
+	return chain.vst3Slots.find(
+		(slot) => slot.builtinKind === 'gate' && slot.empty !== true && slot.enabled && !slot.bypassed,
+	);
+}
+
 function param(chain: VoiceFxChain, key: string, fallback: number): number {
-	const gate = chain.processors?.find((processor) => processor.kind === 'gate');
-	const value = gate?.params[key];
+	const value = gateSlot(chain)?.builtinParams?.[key];
 	return typeof value === 'number' && Number.isFinite(value) ? value : fallback;
 }
 
@@ -77,8 +82,7 @@ export class GateProcessor {
 
 	process(chain: VoiceFxChain, interleavedStereo: Float32Array): Float32Array {
 		const output = new Float32Array(interleavedStereo);
-		const gate = chain.processors?.find((processor) => processor.kind === 'gate');
-		if (chain.bypassed || gate == null || !gate.enabled) {
+		if (chain.bypassed || gateSlot(chain) == null) {
 			return output;
 		}
 		const params = gateParamsFromChain(chain);
