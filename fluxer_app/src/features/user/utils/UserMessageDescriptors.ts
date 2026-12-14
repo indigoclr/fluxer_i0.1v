@@ -424,11 +424,6 @@ export const USE_NATIVE_TITLE_BAR_DESCRIPTOR = msg({
 	comment: 'Settings search entry label. Names the settings search entry in the settings UI.',
 });
 
-export const DISABLE_AUTOMATIC_UPDATES_DESCRIPTOR = msg({
-	message: 'Disable automatic updates',
-	comment: 'Settings search entry label. Names the settings search entry in the settings UI.',
-});
-
 export const LOOK_AND_FEEL_DESCRIPTOR = msg({
 	message: 'Appearance',
 	comment: 'User settings tab for app appearance and layout options.',
@@ -647,11 +642,6 @@ export const INVALID_AUDIO_FILE_DESCRIPTOR = msg({
 	comment: 'Error message in the use entrance sound.',
 });
 
-export const RESET_TO_DEFAULTS_DESCRIPTOR = msg({
-	message: 'Reset to defaults',
-	comment: 'Settings search synonym. Used to match this term when the user types it in the settings search bar.',
-});
-
 export const SYNC_SHORTCUTS_DESCRIPTOR = msg({
 	message: 'Sync keybinds',
 	comment: 'Settings search synonym. Used to match this term when the user types it in the settings search bar.',
@@ -659,11 +649,6 @@ export const SYNC_SHORTCUTS_DESCRIPTOR = msg({
 
 export const CUSTOM_SHORTCUTS_DESCRIPTOR = msg({
 	message: 'Custom keybinds',
-	comment: 'Settings search entry label. Also used as a search synonym in the settings search bar.',
-});
-
-export const DEFAULT_SHORTCUTS_DESCRIPTOR = msg({
-	message: 'Default keybinds',
 	comment: 'Settings search entry label. Also used as a search synonym in the settings search bar.',
 });
 
@@ -760,11 +745,6 @@ export const MUTUAL_GUILDS_DESCRIPTOR = msg({
 export const STREAM_PREVIEW_DESCRIPTOR = msg({
 	message: 'Stream preview',
 	comment: 'Settings search synonym. Used to match this term when the user types it in the settings search bar.',
-});
-
-export const GIFTS_DESCRIPTOR = msg({
-	message: 'Gifts',
-	comment: 'Settings search entry label. Also used as a search synonym in the settings search bar.',
 });
 
 export const OPERATORS_MEMBERS_SEE_YOU_DESCRIPTOR = msg({
