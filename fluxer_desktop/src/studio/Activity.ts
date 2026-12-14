@@ -52,9 +52,10 @@ export interface ActivityState {
 	readonly voiceSendMuted?: boolean;
 	/**
 	 * Push-to-talk closed (PTT mode active, key not held). Applied
-	 * after the master stage: the whole Master OUT (Fluxer
-	 * Voice+Live and Discord, mic-test return and master meter
-	 * while a send is live) is silent. Local-monitor cue and
+	 * after the single master stage: the whole Master OUT
+	 * (Fluxer Voice/Mix split and Discord, mic-test return and
+	 * master meter while a send is live) is silent. The
+	 * pre-PTT Monitor split/cue and
 	 * direct share/screen audio bypass it; a mic test with no
 	 * live send stays audible for checking.
 	 */
