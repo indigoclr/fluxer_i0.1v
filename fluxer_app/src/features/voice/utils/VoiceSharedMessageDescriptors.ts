@@ -100,12 +100,6 @@ export const UNKNOWN_USER_DESCRIPTOR = msg({
 	comment: 'Fallback label for a voice participant tile when no user or participant name is available.',
 });
 
-export const CUSTOM_DESCRIPTOR_2 = msg({
-	message: 'Custom',
-	comment: 'Voice input processing profile where the user configures processing manually.',
-	context: 'voice-processing-profile',
-});
-
 export const MICROPHONE_DESCRIPTOR = msg({
 	message: 'Microphone',
 	comment: 'Screen-share audio summary on a video device share whose audio comes from an unnamed microphone.',
@@ -126,11 +120,6 @@ export const DEFAULT_3_DESCRIPTOR = msg({
 export const VOICE_SETTINGS_DESCRIPTOR = msg({
 	message: 'Voice settings',
 	comment: 'Title of the mobile voice settings bottom sheet.',
-});
-
-export const VIDEO_SETTINGS_DESCRIPTOR = msg({
-	message: 'Video settings',
-	comment: 'Title of the mobile video settings bottom sheet.',
 });
 
 export const MIRROR_CAMERA_DESCRIPTOR = msg({
