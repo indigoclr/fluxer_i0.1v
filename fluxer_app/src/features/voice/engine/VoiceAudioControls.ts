@@ -10,6 +10,32 @@ export function isPushToTalkActiveFromAppState(): boolean {
 	return Keybind.isPushToTalkEffective();
 }
 
+export function isPushToTalkGatedFromAppState(): boolean {
+	return isPushToTalkActiveFromAppState() && !Keybind.pushToTalkHeld;
+}
+
+/**
+ * Report the post-master PTT gate to the studio engine. PTT is
+ * separate from the voice-mic mute gate: while gated, the whole
+ * Master OUT (Fluxer Voice+Live and Discord) is silent, not just
+ * the voice strip. Discord-only sending reports this on start so
+ * it never depends on a Fluxer call having reported first.
+ */
+export function reportPushToTalkGateToStudio(): void {
+	try {
+		const api = (
+			window as unknown as {
+				fluxerStudio?: {updateActivity(activity: unknown): Promise<unknown>};
+			}
+		).fluxerStudio;
+		void api
+			?.updateActivity({source: 'voice', pushToTalkGated: isPushToTalkGatedFromAppState()})
+			.catch(() => undefined);
+	} catch {
+		// Desktop bridge absent (web): standard mic only.
+	}
+}
+
 export function isPushToMuteActiveFromAppState(): boolean {
 	return Keybind.isPushToMuteEffective();
 }
