@@ -11,6 +11,15 @@ import {
 	isBuiltinSlot,
 	MASTER_IN_ID,
 	MASTER_INSERT_CAPACITY,
+	MAX_BLACKLIST_ENTRIES,
+	MAX_BUSES,
+	MAX_MIXER_INPUTS,
+	MAX_MIXER_PRESETS,
+	MAX_PLUGIN_STATE_BASE64_CHARS,
+	MAX_ROUTES,
+	MAX_SOURCES,
+	MAX_STRIPS,
+	VOICE_INSERT_CAPACITY,
 	normalizeBuiltinParams,
 	STUDIO_PROFILE_VERSION,
 	type StudioProfile,
@@ -76,6 +85,20 @@ export function legacyProfileHints(raw: unknown): Pick<ProfileLoadResult, 'legac
 const PROFILE_FILE = 'studio-profile.json';
 
 /**
+ * Cap clamp with a visible trace: exceeding a profile cap is
+ * never silent. The main-process log records what was dropped,
+ * and validateRouting (Mixer.ts) warns again at save time when a
+ * list sits at its cap, so the user sees it in the UI problems.
+ */
+function clampToCap<T>(items: Array<T>, cap: number, label: string): Array<T> {
+	if (items.length <= cap) return items;
+	console.warn(
+		`[studio] ${label}: ${items.length} entries exceed the cap of ${cap}; keeping the first ${cap}`,
+	);
+	return items.slice(0, cap);
+}
+
+/**
  * Normalize one insert slot on load. Built-in slots get their parameter
  * defaults filled and clamped, and always keep path '' with null
  * classId/state. An unknown builtinKind (newer/foreign profile) is
@@ -83,15 +106,22 @@ const PROFILE_FILE = 'studio-profile.json';
  * disappears from the chain.
  */
 function migratePluginSlot(slot: Vst3PluginSlot): Vst3PluginSlot {
+	// Closed record: only the known slot fields survive migration,
+	// so hand-edited/legacy keys never round-trip back into storage.
+	const base = {
+		id: slot.id,
+		name: typeof slot.name === 'string' ? slot.name : '',
+		enabled: slot.enabled !== false,
+		bypassed: slot.bypassed === true,
+	};
 	if (slot.empty === true) {
-		const {builtinParams: _emptyParams, ...emptyRest} = slot;
-		return {...emptyRest, name: '', path: '', classId: null, stateBase64: null, builtinKind: null, enabled: false, bypassed: true};
+		return {...base, name: '', path: '', classId: null, stateBase64: null, builtinKind: null, enabled: false, bypassed: true, empty: true};
 	}
 	if (isBuiltinPluginKind(slot.builtinKind)) {
 		const kind = slot.builtinKind;
 		return {
-			...slot,
-			name: typeof slot.name === 'string' && slot.name.length > 0 ? slot.name : BUILTIN_PLUGIN_DEFS[kind].label,
+			...base,
+			name: base.name.length > 0 ? base.name : BUILTIN_PLUGIN_DEFS[kind].label,
 			path: '',
 			classId: null,
 			stateBase64: null,
@@ -99,19 +129,33 @@ function migratePluginSlot(slot: Vst3PluginSlot): Vst3PluginSlot {
 			builtinParams: normalizeBuiltinParams(kind, isRecord(slot.builtinParams) ? slot.builtinParams : null),
 		};
 	}
-	if (slot.builtinKind != null) {
-		const {builtinParams: _droppedParams, ...rest} = slot;
-		return {...rest, builtinKind: null, stateBase64: typeof slot.stateBase64 === 'string' ? slot.stateBase64 : null};
+	// Plain VST3 slot (unknown builtinKind drops to null, slot kept):
+	// stale built-in params never reach the engine, and an oversized
+	// state is dropped whole (never truncated mid-base64).
+	const state = typeof slot.stateBase64 === 'string' ? slot.stateBase64 : null;
+	if (state != null && state.length > MAX_PLUGIN_STATE_BASE64_CHARS) {
+		console.warn(
+			`[studio] plugin state for slot ${slot.id} is ${state.length} chars, over the ${MAX_PLUGIN_STATE_BASE64_CHARS} cap; state dropped, slot kept`,
+		);
 	}
-	// Plain VST3 slot: stale built-in params and non-string state
-	// never reach the engine.
-	const {builtinParams: _staleParams, ...rest} = slot;
-	return {...rest, stateBase64: typeof slot.stateBase64 === 'string' ? slot.stateBase64 : null};
+	return {
+		...base,
+		path: typeof slot.path === 'string' ? slot.path : '',
+		classId: typeof slot.classId === 'string' ? slot.classId : null,
+		stateBase64: state != null && state.length <= MAX_PLUGIN_STATE_BASE64_CHARS ? state : null,
+		builtinKind: null,
+	};
 }
 
 
 /** Normalize an insert slot list (voice or master) on load. */
 function migrateSlotList(raw: unknown, capacity: number): Array<Vst3PluginSlot> {
+	const rawCount = Array.isArray(raw) ? raw.filter(isRecord).length : 0;
+	if (rawCount > capacity) {
+		console.warn(
+			`[studio] insert slots: ${rawCount} entries exceed the capacity of ${capacity}; keeping the first ${capacity}`,
+		);
+	}
 	return uniqueIds(
 		((Array.isArray(raw) ? raw : []) as Array<Record<string, unknown>>)
 			.filter(isRecord)
@@ -125,7 +169,7 @@ function migrateSlotList(raw: unknown, capacity: number): Array<Vst3PluginSlot> 
 					bypassed: slot.bypassed === true,
 				}),
 			) as unknown as Array<Record<string, unknown>>,
-	).slice(0, capacity + 16) as unknown as Array<Vst3PluginSlot>;
+	).slice(0, capacity) as unknown as Array<Vst3PluginSlot>;
 }
 
 export function studioProfilePath(dataBase: string): string {
@@ -441,7 +485,6 @@ function migrateLegacyDawShareProfile(raw: Record<string, unknown>): Record<stri
 		const selection = selections[index] ?? null;
 		const name = typeof old.name === 'string' ? old.name : '';
 		migratedByIndex.set(index, {
-			mono: false,
 			...old,
 			id: newIdByIndex.get(index)!,
 			kind: 'mixer-input',
@@ -578,113 +621,134 @@ export function migrateStudioProfile(raw: unknown): StudioProfile {
 	// Fill fields added after profile v1 so old profiles keep loading.
 	const withDefaults: StudioProfile = {
 		...merged,
-		sources: dedupeById(((Array.isArray(merged.sources) ? merged.sources : defaults.sources) as unknown as Array<Record<string, unknown>>).filter(isRecord).map((source) => {
-			// Legacy trackName is read once and dropped: publish tracks
-			// are the fixed Voice/Live Master OUT tracks, so a per-source
-			// publish name/enable must not rename or suppress them.
-			// Legacy writers stored the device label into trackName;
-			// unwind that case into deviceName before dropping it.
-			const trackName = typeof source.trackName === 'string' ? source.trackName : '';
-			const deviceName =
-				typeof source.deviceName === 'string' && source.deviceName !== ''
-					? source.deviceName
-					: source.kind === 'mixer-input' && trackName !== '' && trackName === source.targetProcessName
-						? trackName
-						: null;
-			const {silenceThresholdDb: _deadSilence, legacySilenceThresholdDb: _deadLegacySilence, trackName: _deadTrackName, trackEnabled: _deadTrackEnabled, latencyCompensationMs: _deadSourceLatency, ...liveSource} = source as typeof source & {silenceThresholdDb?: unknown; legacySilenceThresholdDb?: unknown; trackName?: unknown; trackEnabled?: unknown; latencyCompensationMs?: unknown};
-			const SOURCE_KINDS = ['voice-mic', 'mixer-input', 'display', 'window', 'application-audio', 'system-audio', 'camera', 'microphone'];
-			return {
-				...liveSource,
-				kind: SOURCE_KINDS.includes(source.kind as string) ? source.kind : 'mixer-input',
-				name: typeof source.name === 'string' && source.name !== '' ? source.name : String(source.id),
-				enabled: source.enabled !== false,
-				deviceId: stringOrNull(source.deviceId),
-				channelPairStart: Math.floor(finiteClamped(source.channelPairStart, 0, 0, 62)),
-				mono: source.mono === true,
-				inputKind: CAPTURE_INPUT_KINDS.includes(source.inputKind as (typeof CAPTURE_INPUT_KINDS)[number])
-					? source.inputKind
-					: undefined,
-				inputGroup: SHARE_INPUT_GROUPS.includes(source.inputGroup as (typeof SHARE_INPUT_GROUPS)[number])
-					? source.inputGroup
-					: undefined,
-				targetProcessId:
-					typeof source.targetProcessId === 'number' &&
-					Number.isInteger(source.targetProcessId) && source.targetProcessId > 0
-						? source.targetProcessId
-						: null,
-				targetProcessName: stringOrNull(source.targetProcessName),
-				deviceName,
-			};
-		})) as unknown as StudioProfile['sources'],
-		strips: (dedupeById(
-			((Array.isArray(merged.strips) ? merged.strips : defaults.strips) as unknown as Array<Record<string, unknown>>)
-				.filter(isRecord)
-				.map((strip) => ({id: strip.sourceId, ...strip})),
-		) as Array<Record<string, unknown>>).map((rawStrip) => {
-			const {
-				id: _dedupeId, monitor: _deadMonitor, monitorGainDb: _deadMonitorGain,
-				busAssignment: _deadBus, outputPreampPercent: _deadOutputPreamp,
-				legacyOutputPreampPercent: _deadLegacyOutputPreamp,
-				legacyPanDepthDb: rawLegacyPanDepthDb, legacyGroupId: _deadLegacyGroupId,
-				...strip
-			} = rawStrip;
-			const isVoice = strip.sourceId === 'voice-mic';
-			// Dual-pan migration: stereo strips gain L100/R100 defaults;
-			// the balance trim stays, with any legacy pan-depth
-			// attenuation folded into trim + gainDb (sound preserved,
-			// no backup field). Voice (mono) keeps a single pan.
-			// Only a per-strip legacyPanDepthDb backup folds; the old
-			// settings.panDepthDb is ignored (fixed -3 dB now).
-			const legacyDepthDb = isVoice ? 0 : finiteClamped(rawLegacyPanDepthDb, 0, -6, 0);
-			const folded = foldLegacyPanDepth(
-				finiteClamped(strip.gainDb, 0, -60, 12),
-				finiteClamped(strip.pan, 0, -1, 1),
-				legacyDepthDb,
-			);
-			return {
-				...strip,
-				gainDb: folded.gainDb,
-				pan: folded.pan,
-				...(isVoice
-					? {panLeft: undefined, panRight: undefined}
-					: {
-							panLeft: finiteClamped(strip.panLeft, -1, -1, 1),
-							panRight: finiteClamped(strip.panRight, 1, -1, 1),
-						}),
-				muted: strip.muted === true,
-				solo: strip.solo === true,
-				inactive: strip.inactive === true,
-				color: stringOrNull(strip.color),
-				preampPercent: finiteClamped(strip.preampPercent, 100, 0, 398),
-			};
-		}) as unknown as StudioProfile['strips'],
-		buses: dedupeById(((Array.isArray(merged.buses) ? merged.buses : defaults.buses) as unknown as Array<Record<string, unknown>>).filter(isRecord)).map((rawBus) => {
-			const {
-				outputPreampPercent: _deadBusOutputPreamp,
-				legacyOutputPreampPercent: _deadBusLegacyOutputPreamp,
-				legacyPanDepthDb: rawLegacyPanDepthDb, gateEnabled: _deadBusGate,
-				...bus
-			} = rawBus;
-			const folded = foldLegacyPanDepth(
-				finiteClamped(bus.gainDb, 0, -60, 12),
-				finiteClamped(bus.pan, 0, -1, 1),
-				finiteClamped(rawLegacyPanDepthDb, 0, -6, 0),
-			);
-			return {
-				...bus,
-				name: typeof bus.name === 'string' && bus.name !== '' ? bus.name : String(bus.id),
-				color: stringOrNull(bus.color),
-				gainDb: folded.gainDb,
-				pan: folded.pan,
-				panLeft: finiteClamped(bus.panLeft, -1, -1, 1),
-				panRight: finiteClamped(bus.panRight, 1, -1, 1),
-				muted: bus.muted === true,
-				solo: bus.solo === true,
-				soloSafe: bus.soloSafe === true,
-				inactive: bus.inactive === true,
-				preampPercent: finiteClamped(bus.preampPercent, 100, 0, 398),
-			};
-		}) as unknown as StudioProfile['buses'],
+		sources: clampToCap(
+			(() => {
+				let mixerInputs = 0;
+				return dedupeById(((Array.isArray(merged.sources) ? merged.sources : defaults.sources) as unknown as Array<Record<string, unknown>>).filter(isRecord).map((source) => {
+					// Legacy trackName is read once and dropped: publish tracks
+					// are the fixed Voice/Live Master OUT tracks, so a per-source
+					// publish name/enable must not rename or suppress them.
+					// Legacy writers stored the device label into trackName;
+					// unwind that case into deviceName before dropping it.
+					// Closed record: only known fields survive (legacy mono/
+					// trackEnabled/latency/silence keys are deleted here).
+					const trackName = typeof source.trackName === 'string' ? source.trackName : '';
+					const deviceName =
+						typeof source.deviceName === 'string' && source.deviceName !== ''
+							? source.deviceName
+							: source.kind === 'mixer-input' && trackName !== '' && trackName === source.targetProcessName
+								? trackName
+								: null;
+					const SOURCE_KINDS = ['voice-mic', 'mixer-input', 'display', 'window', 'application-audio', 'system-audio', 'camera', 'microphone'];
+					const kind = SOURCE_KINDS.includes(source.kind as string) ? (source.kind as string) : 'mixer-input';
+					const inputKind = CAPTURE_INPUT_KINDS.includes(source.inputKind as (typeof CAPTURE_INPUT_KINDS)[number])
+						? source.inputKind
+						: undefined;
+					const inputGroup = SHARE_INPUT_GROUPS.includes(source.inputGroup as (typeof SHARE_INPUT_GROUPS)[number])
+						? source.inputGroup
+						: undefined;
+					return {
+						id: source.id,
+						kind,
+						name: typeof source.name === 'string' && source.name !== '' ? source.name : String(source.id),
+						enabled: source.enabled !== false,
+						deviceId: stringOrNull(source.deviceId),
+						channelPairStart: Math.floor(finiteClamped(source.channelPairStart, 0, 0, 62)),
+						...(inputKind !== undefined ? {inputKind} : {}),
+						...(inputGroup !== undefined ? {inputGroup} : {}),
+						targetProcessId:
+							typeof source.targetProcessId === 'number' &&
+							Number.isInteger(source.targetProcessId) && source.targetProcessId > 0
+								? source.targetProcessId
+								: null,
+						targetProcessName: stringOrNull(source.targetProcessName),
+						deviceName,
+					};
+				})).filter((source) => {
+					// Engine captures at most MAX_MIXER_INPUTS mixer inputs;
+					// extra mixer-input sources would show in the UI but
+					// never sound, so they are clamped here with a warning.
+					if (source.kind !== 'mixer-input') return true;
+					mixerInputs += 1;
+					if (mixerInputs <= MAX_MIXER_INPUTS) return true;
+					console.warn(
+						`[studio] mixer inputs exceed the cap of ${MAX_MIXER_INPUTS}; dropping source ${String(source.id)}`,
+					);
+					return false;
+				});
+			})(),
+			MAX_SOURCES,
+			'sources',
+		) as unknown as StudioProfile['sources'],
+		strips: clampToCap(
+			(dedupeById(
+				((Array.isArray(merged.strips) ? merged.strips : defaults.strips) as unknown as Array<Record<string, unknown>>)
+					.filter(isRecord)
+					.map((strip) => ({id: strip.sourceId, ...strip})),
+			) as Array<Record<string, unknown>>).map((strip) => {
+				const isVoice = strip.sourceId === 'voice-mic';
+				// Dual-pan migration: stereo strips gain L100/R100 defaults;
+				// the balance trim stays, with any legacy pan-depth
+				// attenuation folded into trim + gainDb (sound preserved,
+				// no backup field). Voice (mono) keeps a single pan.
+				// Only a per-strip legacyPanDepthDb backup folds; the old
+				// settings.panDepthDb is ignored (fixed -3 dB now).
+				// Closed record: legacy monitor/busAssignment/output-
+				// preamp/group/gate keys are read by migrations from the
+				// raw profile and never re-saved.
+				const legacyDepthDb = isVoice ? 0 : finiteClamped(strip.legacyPanDepthDb, 0, -6, 0);
+				const folded = foldLegacyPanDepth(
+					finiteClamped(strip.gainDb, 0, -60, 12),
+					finiteClamped(strip.pan, 0, -1, 1),
+					legacyDepthDb,
+				);
+				return {
+					sourceId: strip.sourceId,
+					gainDb: folded.gainDb,
+					muted: strip.muted === true,
+					solo: strip.solo === true,
+					soloSafe: strip.soloSafe === true,
+					pan: folded.pan,
+					...(isVoice
+						? {}
+						: {
+								panLeft: finiteClamped(strip.panLeft, -1, -1, 1),
+								panRight: finiteClamped(strip.panRight, 1, -1, 1),
+							}),
+					preampPercent: finiteClamped(strip.preampPercent, 100, 0, 398),
+					color: stringOrNull(strip.color),
+					inactive: strip.inactive === true,
+				};
+			}),
+			MAX_STRIPS,
+			'strips',
+		) as unknown as StudioProfile['strips'],
+		buses: clampToCap(
+			dedupeById(((Array.isArray(merged.buses) ? merged.buses : defaults.buses) as unknown as Array<Record<string, unknown>>).filter(isRecord)).map((bus) => {
+				const folded = foldLegacyPanDepth(
+					finiteClamped(bus.gainDb, 0, -60, 12),
+					finiteClamped(bus.pan, 0, -1, 1),
+					finiteClamped(bus.legacyPanDepthDb, 0, -6, 0),
+				);
+				// Closed record (legacy output-preamp/gate keys dropped).
+				return {
+					id: bus.id,
+					name: typeof bus.name === 'string' && bus.name !== '' ? bus.name : String(bus.id),
+					gainDb: folded.gainDb,
+					muted: bus.muted === true,
+					solo: bus.solo === true,
+					pan: folded.pan,
+					panLeft: finiteClamped(bus.panLeft, -1, -1, 1),
+					panRight: finiteClamped(bus.panRight, 1, -1, 1),
+					soloSafe: bus.soloSafe === true,
+					preampPercent: finiteClamped(bus.preampPercent, 100, 0, 398),
+					color: stringOrNull(bus.color),
+					inactive: bus.inactive === true,
+				};
+			}),
+			MAX_BUSES,
+			'buses',
+		) as unknown as StudioProfile['buses'],
 		discord: {
 			...merged.discord,
 			// Single field: discord.gainDb. Legacy settings.discordGainDb
@@ -697,36 +761,50 @@ export function migrateStudioProfile(raw: unknown): StudioProfile {
 				12,
 			),
 		},
+		// Closed record: removed Dry/Wet and the legacy processors
+		// list are read by the gate migration from the raw profile
+		// and never re-saved. Single field: voiceFx.bypassed (what
+		// the engine reads); legacy settings.voiceFxBypassed wins
+		// once, then is deleted from settings below.
 		voiceFx: {
-			...merged.voiceFx,
-			inputDeviceId: 'inputDeviceId' in merged.voiceFx ? stringOrNull(merged.voiceFx.inputDeviceId) : undefined,
-			// Single field: voiceFx.bypassed (what the engine reads).
-			// Legacy settings.voiceFxBypassed wins once, then is
-			// deleted; removed Dry/Wet and the legacy processors list
-			// are deleted below (gate params are read by the gate
-			// migration from the raw profile first).
+			...('inputDeviceId' in merged.voiceFx
+				? {inputDeviceId: stringOrNull(merged.voiceFx.inputDeviceId)}
+				: {}),
 			bypassed:
 				'voiceFxBypassed' in rawSettingsEarly
 					? rawSettingsEarly.voiceFxBypassed === true
 					: merged.voiceFx.bypassed === true,
-			vst3Slots: migrateSlotList(merged.voiceFx.vst3Slots, 1024),
+			vst3Slots: migrateSlotList(merged.voiceFx.vst3Slots, VOICE_INSERT_CAPACITY),
 		},
 	};
-	// Absent stays absent (an explicit undefined key would become
-	// null on the next migration and break save idempotency).
-	if (withDefaults.voiceFx.inputDeviceId === undefined) {
-		delete (withDefaults.voiceFx as {inputDeviceId?: unknown}).inputDeviceId;
-	}
-	delete (withDefaults.voiceFx as {dryWet?: unknown}).dryWet;
-	delete (withDefaults.voiceFx as {legacyDryWet?: unknown}).legacyDryWet;
-	delete (withDefaults.voiceFx as {processors?: unknown}).processors;
 	// Master inserts: absent in older profiles -> empty chain.
 	// Occupied capacity is exactly 5; empty wells keep positions,
 	// so keep at most 5 wells total in the stored list.
 	(withDefaults as {masterInserts: ReadonlyArray<Vst3PluginSlot>}).masterInserts = migrateSlotList(
 		(merged as {masterInserts?: unknown}).masterInserts,
 		MASTER_INSERT_CAPACITY,
-	).slice(0, MASTER_INSERT_CAPACITY);
+	);
+	// Slot ids are unique across BOTH chains (freeze snapshot and
+	// editor positions key by slotId): a master slot reusing a
+	// voice slot id is renamed, never merged or dropped.
+	{
+		const seen = new Set(withDefaults.voiceFx.vst3Slots.map((slot) => slot.id));
+		(withDefaults as {masterInserts: ReadonlyArray<Vst3PluginSlot>}).masterInserts =
+			withDefaults.masterInserts.map((slot) => {
+				if (!seen.has(slot.id)) {
+					seen.add(slot.id);
+					return slot;
+				}
+				let suffix = 2;
+				while (seen.has(`${slot.id}-${suffix}`)) suffix += 1;
+				const renamed = {...slot, id: `${slot.id}-${suffix}`};
+				seen.add(renamed.id);
+				console.warn(
+					`[studio] master insert id ${slot.id} duplicates a voice slot id; renamed to ${renamed.id}`,
+				);
+				return renamed;
+			});
+	}
 	// Master pan / master output preamp were removed: legacy values
 	// are deleted with the rest of DEAD_SETTINGS_KEYS below.
 	// Gate-as-insert migration: the gate used to be an always-on
@@ -784,7 +862,10 @@ export function migrateStudioProfile(raw: unknown): StudioProfile {
 	}
 	const gateMigrated: StudioProfile = {
 		...withDefaults,
-		voiceFx: {...withDefaults.voiceFx, vst3Slots: migratedSlots},
+		voiceFx: {
+			...withDefaults.voiceFx,
+			vst3Slots: clampToCap([...migratedSlots], VOICE_INSERT_CAPACITY, 'voice insert slots'),
+		},
 		settings: {...withDefaults.settings, gateInsertMigrated: true},
 	};
 	// A token must never ride along in the profile, even if a hand-edited
@@ -820,15 +901,29 @@ export function migrateStudioProfile(raw: unknown): StudioProfile {
 						.map(([key, count]) => [key, Math.min(999, Math.floor(count))]),
 				)
 			: {};
+	// Crash-strike records share the blacklist cap; excess entries
+	// are dropped with a warning, never silently.
+	if (Object.keys(crashStrikes).length > MAX_BLACKLIST_ENTRIES) {
+		console.warn(
+			`[studio] vst3 crash strikes ${Object.keys(crashStrikes).length} exceeds cap ${MAX_BLACKLIST_ENTRIES}; truncating`,
+		);
+		for (const key of Object.keys(crashStrikes).slice(MAX_BLACKLIST_ENTRIES)) {
+			delete crashStrikes[key];
+		}
+	}
 	const strikesByLowerKey = new Map(
 		Object.entries(crashStrikes).map(([key, count]) => [key.toLowerCase(), count]),
 	);
-	const vst3Blacklist = [...new Set(
-		(Array.isArray(gateMigrated.vst3Blacklist)
-			? gateMigrated.vst3Blacklist.filter((entry): entry is string => typeof entry === 'string' && entry !== '')
-			: []
-		).filter((entry) => (strikesByLowerKey.get(entry.toLowerCase()) ?? 0) >= 2),
-	)];
+	const vst3Blacklist = clampToCap(
+		[...new Set(
+			(Array.isArray(gateMigrated.vst3Blacklist)
+				? gateMigrated.vst3Blacklist.filter((entry): entry is string => typeof entry === 'string' && entry !== '')
+				: []
+			).filter((entry) => (strikesByLowerKey.get(entry.toLowerCase()) ?? 0) >= 2),
+		)],
+		MAX_BLACKLIST_ENTRIES,
+		'vst3 blacklist',
+	);
 	// --- Duplicate-state unwind (single source of truth per field) ---
 	// Every dead/legacy-backup settings key is deleted here, after
 	// the migrations above read any live value they carried
@@ -843,15 +938,26 @@ export function migrateStudioProfile(raw: unknown): StudioProfile {
 	// Mixer presets are a maintained feature: valid presets pass
 	// through scrubbed; malformed entries (non-string payloads the
 	// loader would choke on) are dropped, never the whole list.
-	cleanSettings.mixerPresets = (Array.isArray(cleanSettings.mixerPresets)
-		? cleanSettings.mixerPresets.map(scrubMixerPreset)
-		: []
-	).filter(
-		(preset): preset is {name: string; stripsJson: string; mixerJson?: string} =>
-			isRecord(preset) &&
-			typeof preset.name === 'string' &&
-			typeof preset.stripsJson === 'string' &&
-			(preset.mixerJson === undefined || typeof preset.mixerJson === 'string'),
+	cleanSettings.mixerPresets = clampToCap(
+		(Array.isArray(cleanSettings.mixerPresets)
+			? cleanSettings.mixerPresets.map(scrubMixerPreset)
+			: []
+		)
+			.filter(
+				(preset): preset is {name: string; stripsJson: string; mixerJson?: string} =>
+					isRecord(preset) &&
+					typeof preset.name === 'string' &&
+					typeof preset.stripsJson === 'string' &&
+					(preset.mixerJson === undefined || typeof preset.mixerJson === 'string'),
+			)
+			// Closed record: only the preset payload fields survive.
+			.map((preset) => ({
+				name: preset.name,
+				stripsJson: preset.stripsJson,
+				...(typeof preset.mixerJson === 'string' ? {mixerJson: preset.mixerJson} : {}),
+			})),
+		MAX_MIXER_PRESETS,
+		'mixer presets',
 	);
 	// Core settings type/range hardening: a hand-edited or partially
 	// written profile must not hand the engine/UI a string gain, an
@@ -957,14 +1063,28 @@ export function migrateStudioProfile(raw: unknown): StudioProfile {
 		: {};
 	const hasLiveVca = 'mixerVcaGainDb' in rawSettings || 'mixerVcaOffsetMigrated' in rawSettings;
 	const vcaOffsetWasSeparate = rawSettings.mixerVcaOffsetMigrated === true;
+	// Strips are closed records by now; the legacy groupId is read
+	// from the raw profile (first strip per sourceId wins).
+	const legacyGroupByStrip = new Map<string, string>();
+	if (Array.isArray(rawProfile.strips)) {
+		for (const strip of rawProfile.strips) {
+			if (
+				isRecord(strip) &&
+				typeof strip.sourceId === 'string' &&
+				typeof strip.groupId === 'string' &&
+				strip.groupId !== '' &&
+				!legacyGroupByStrip.has(strip.sourceId)
+			) {
+				legacyGroupByStrip.set(strip.sourceId, strip.groupId);
+			}
+		}
+	}
 	const migratedStrips = gateMigrated.strips.map((strip) => {
-		const rawStrip = strip as typeof strip & {groupId?: string | null; gateEnabled?: boolean};
-		const groupId = typeof rawStrip.groupId === 'string' && rawStrip.groupId !== '' ? rawStrip.groupId : null;
-		const {groupId: _removedGroupId, gateEnabled: _removedGateEnabled, ...rest} = rawStrip;
+		const groupId = legacyGroupByStrip.get(strip.sourceId) ?? null;
 		const offset = hasLiveVca && groupId != null && vcaOffsetWasSeparate ? (liveVcaGainDb[groupId] ?? 0) : 0;
 		return {
-			...rest,
-			gainDb: finiteClamped(rest.gainDb + offset, 0, -60, 12),
+			...strip,
+			gainDb: finiteClamped(strip.gainDb + offset, 0, -60, 12),
 		};
 	});
 	// Routes are the only output assignment. Legacy dead busAssignment /
@@ -998,12 +1118,23 @@ export function migrateStudioProfile(raw: unknown): StudioProfile {
 					route.toId.length > 0,
 			)
 			.map((route) => {
-				// Pre/Post switching removed: sends are fixed
-				// post-fader; the old tap fields are deleted.
-				const {preFader: _deadPreFader, legacyPreFader: _deadLegacyPreFader, ...liveRoute} =
-					route as typeof route & {preFader?: unknown; legacyPreFader?: unknown};
+				// Closed record: Pre/Post tap fields (preFader) and
+				// any other legacy/unknown key are deleted; sends
+				// are fixed post-fader.
+				const masterDestination =
+					route.toId === MASTER_IN_ID
+						? ['fluxer-voice', 'fluxer-live', 'local-monitor'].includes(
+								route.masterDestination as string,
+							)
+							? (route.masterDestination as string)
+							: route.masterDestination === 'discord-bot'
+								? 'fluxer-live'
+								: undefined
+						: undefined;
 				return {
-				...liveRoute,
+				id: route.id,
+				fromId: route.fromId,
+				toId: route.toId,
 				enabled: route.enabled !== false,
 				muted: route.muted === true,
 				followMainPan: route.followMainPan === true,
@@ -1015,19 +1146,7 @@ export function migrateStudioProfile(raw: unknown): StudioProfile {
 				// receives the whole Master OUT). Missing/invalid
 				// stays unset (Out·未設定, sends nowhere) — never
 				// a source-kind default.
-				...(route.toId === MASTER_IN_ID
-					? {
-							masterDestination: (
-								['fluxer-voice', 'fluxer-live', 'local-monitor'].includes(
-									route.masterDestination as string,
-								)
-									? route.masterDestination
-									: route.masterDestination === 'discord-bot'
-										? 'fluxer-live'
-										: undefined
-							) as string | undefined,
-						}
-					: {masterDestination: undefined}),
+				...(masterDestination !== undefined ? {masterDestination} : {}),
 				};
 			}),
 	) as unknown as Array<
@@ -1135,11 +1254,29 @@ export function migrateStudioProfile(raw: unknown): StudioProfile {
 		cleanSettings.audioShareEnabled = cleanSettings.audioShareEnabled === true;
 	}
 	cleanSettings.masterInMigrated = true;
+	// Settings are a closed record: only the StudioSettings fields
+	// survive, whatever a hand-edited/legacy profile carried.
+	const SETTINGS_ALLOWLIST = new Set([
+		'latencyCompensationMs', 'gateInsertMigrated', 'masterGainDb', 'masterMuted',
+		'masterSoloSafe', 'voiceInputChannel', 'mixerNarrow', 'mixerPeakHold',
+		'mixerPanelHeightPx', 'mixerBottomCollapsed', 'mixerWideMeters',
+		'masterInMigrated', 'mixerFrozenInsertEnabled', 'mixerPresets',
+		'screenShareRegionEnabled', 'screenShareRegionX', 'screenShareRegionY',
+		'screenShareRegionWidth', 'screenShareRegionHeight', 'screenShareRegionDisplayId',
+		'screenShareRegionScaleFactor', 'screenShareRegionNormalized',
+		'audioShareEnabled', 'audioShareOutput', 'qualityTier', 'qualityTierLocked',
+		'heavyEffectsOff', 'pluginEditorAlwaysOnTop', 'pluginEditorPositions', 'uiState',
+	]);
+	for (const key of Object.keys(cleanSettings)) {
+		if (!SETTINGS_ALLOWLIST.has(key) || cleanSettings[key] === undefined) {
+			delete cleanSettings[key];
+		}
+	}
 	return {
 		...gateMigrated,
 		strips: migratedStrips,
 		settings: cleanSettings as unknown as StudioProfile['settings'],
-		routes: routesFinal as unknown as StudioProfile['routes'],
+		routes: clampToCap(routesFinal, MAX_ROUTES, 'routes') as unknown as StudioProfile['routes'],
 		vst3Blacklist,
 		vst3CrashStrikes: crashStrikes,
 		discord: discord as unknown as StudioProfile['discord'],
