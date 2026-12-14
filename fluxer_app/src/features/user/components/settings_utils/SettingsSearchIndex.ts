@@ -238,6 +238,11 @@ export function searchSettings(query: string, tabs: Array<SettingsTab>): Array<S
 					tabType: 'advanced_settings',
 				} satisfies SearchableSettingItem;
 			}
+			if (item.tabType === 'studio' && !tabsByType.has('studio') && tabsByType.has('voice_video')) {
+				// Non-desktop: standard audio/video search lands in the
+				// legacy tab; studio-only sections are not visible there.
+				return {...item, tabType: 'voice_video'} satisfies SearchableSettingItem;
+			}
 			if (isAccountNestedSettingsTab(item.tabType)) {
 				return {
 					...item,
