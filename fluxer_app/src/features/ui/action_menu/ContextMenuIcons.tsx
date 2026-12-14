@@ -22,8 +22,6 @@ import {
 	BootIcon,
 	BugBeetleIcon,
 	BugIcon,
-	CameraIcon,
-	CameraSlashIcon,
 	CaretDownIcon,
 	CaretUpIcon,
 	ChartBarHorizontalIcon,
@@ -84,7 +82,6 @@ import {
 	UserMinusIcon,
 	UserPlusIcon,
 	UsersIcon,
-	VideoCameraIcon,
 	VideoCameraSlashIcon,
 	VideoIcon,
 	XIcon,
@@ -298,13 +295,6 @@ export const VoiceCallIcon: React.FC<IconProps> = observer(({size = 16}) => (
 		size={remFromPx(size)}
 		weight="fill"
 		data-flx="ui.action-menu.context-menu-icons.voice-call-icon.phone-icon"
-	/>
-));
-export const VideoCallIcon: React.FC<IconProps> = observer(({size = 16}) => (
-	<VideoCameraIcon
-		size={remFromPx(size)}
-		weight="fill"
-		data-flx="ui.action-menu.context-menu-icons.video-call-icon.video-camera-icon"
 	/>
 ));
 export const SendFriendRequestIcon: React.FC<IconProps> = observer(({size = 16, weight = 'fill'}) => (
@@ -620,22 +610,6 @@ export const CloseIcon: React.FC<IconProps> = observer(({size = 16, weight = 'bo
 		data-flx="ui.action-menu.context-menu-icons.close-icon.x-icon"
 	/>
 ));
-export const CameraOnIcon: React.FC<IconProps> = observer(({size = 16, className}) => (
-	<CameraIcon
-		size={remFromPx(size)}
-		weight="fill"
-		className={className}
-		data-flx="ui.action-menu.context-menu-icons.camera-on-icon.camera-icon"
-	/>
-));
-export const CameraOffIcon: React.FC<IconProps> = observer(({size = 16, className}) => (
-	<CameraSlashIcon
-		size={remFromPx(size)}
-		weight="fill"
-		className={className}
-		data-flx="ui.action-menu.context-menu-icons.camera-off-icon.camera-slash-icon"
-	/>
-));
 export const MicrophoneOnIcon: React.FC<IconProps> = observer(({size = 16, className}) => (
 	<MicrophoneIcon
 		size={remFromPx(size)}
@@ -722,14 +696,6 @@ export const GridViewIcon: React.FC<IconProps> = observer(({size = 16, className
 		weight="fill"
 		className={className}
 		data-flx="ui.action-menu.context-menu-icons.grid-view-icon.grid-four-icon"
-	/>
-));
-export const VideoSettingsIcon: React.FC<IconProps> = observer(({size = 16, className}) => (
-	<VideoIcon
-		size={remFromPx(size)}
-		weight="fill"
-		className={className}
-		data-flx="ui.action-menu.context-menu-icons.video-settings-icon.video-icon"
 	/>
 ));
 export const InputDeviceIcon: React.FC<IconProps> = observer(({size = 16, className}) => (
