@@ -332,7 +332,8 @@ export function duplicateVst3Slot(
 }
 
 /**
- * Blacklist of plugins that crashed the scan/helper process, keyed by
+ * Blacklist of plugins with a confirmed crash (plugin-crashed event
+ * naming the slot), keyed by
  * classId + module file name (see vst3BlacklistKey), so one bad Waves
  * plugin does not blacklist the whole WaveShell. Blacklisted slots are bypassed and
  * never loaded again until the user clears the entry; the call is
@@ -501,8 +502,9 @@ export class Vst3ChainController {
 				// chain (10+ plugins) keeps working with the rest.
 				this.pending.delete(event.slotId);
 				this.failed.add(event.slotId);
-				const failedSlot = this.lastSlots.find((slot) => slot.id === event.slotId);
-				if (failedSlot != null) this.blacklist.add(failedSlot);
+				// Load failure (missing file, licence, scan error) is
+				// NOT a confirmed crash: never blacklist it. The slot
+				// stays selectable/retryable and passes dry meanwhile.
 				this.transport.send({type: 'set-bypass', slotId: event.slotId, bypassed: true});
 				if (this.pending.size === 0) {
 					if (this.timer != null) clearTimeout(this.timer);
