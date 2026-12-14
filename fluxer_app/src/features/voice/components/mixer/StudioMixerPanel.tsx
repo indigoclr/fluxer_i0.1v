@@ -39,6 +39,8 @@ export {
 } from '@app/features/voice/components/mixer/MixerHistory';
 import Keybind from '@app/features/input/state/InputKeybind';
 import {observeDynamicDisplay} from '@app/features/voice/studio/DynamicDisplayVisibility';
+import {applyProfilePatch, profilePatch, saveProfilePatch} from '@app/features/voice/studio/ProfilePatch';
+import {loadStudioUiState, patchStudioUiState} from '@app/features/voice/studio/StudioUiState';
 import {formatKeyCombo} from '@app/features/input/utils/KeybindUtils';
 import styles from '@app/features/voice/components/mixer/StudioMixerPanel.module.css';
 import {useLingui} from '@lingui/react/macro';
@@ -62,6 +64,7 @@ interface StudioSource {
 	inputKind?: string;
 	targetProcessId?: number | null;
 	targetProcessName?: string | null;
+	deviceName?: string | null;
 	trackName?: string;
 	[key: string]: unknown;
 }
@@ -72,9 +75,6 @@ interface ChannelStrip {
 	muted: boolean;
 	solo: boolean;
 	pan: number;
-	monitor: boolean;
-	monitorGainDb: number;
-	busAssignment: string;
 	preampPercent?: number;
 	outputPreampPercent?: number;
 	groupId?: string | null;
@@ -108,6 +108,7 @@ interface StudioRoute {
 	followMainPan?: boolean;
 	pan?: number;
 	muted?: boolean;
+	mainOutput?: boolean;
 	[key: string]: unknown;
 }
 
@@ -120,14 +121,17 @@ interface VoiceFxProcessor {
 }
 
 interface StudioProfile {
+	revision?: number;
 	sources: Array<StudioSource>;
 	strips: Array<ChannelStrip>;
 	buses: Array<StereoBus>;
 	routes: Array<StudioRoute>;
+	masterInserts?: Array<{id: string; name: string; enabled: boolean; bypassed: boolean; empty?: boolean; [key: string]: unknown}>;
 	voiceFx: {
 		/** Mic capture endpoint id selected in the voice strip I/O section. */
 		inputDeviceId?: string | null;
-		processors: Array<VoiceFxProcessor>;
+		/** Legacy, preserved only; never generated. */
+		processors?: Array<VoiceFxProcessor>;
 		vst3Slots: Array<{id: string; name: string; enabled: boolean; bypassed: boolean; empty?: boolean; [key: string]: unknown}>;
 		[key: string]: unknown;
 	};
@@ -146,13 +150,9 @@ interface StudioProfile {
 	settings: {
 		masterGainDb: number;
 		masterMuted: boolean;
-		masterPan?: number;
+		legacyMasterPan?: number;
 		masterSoloSafe?: boolean;
 		masterOutputPreampPercent?: number;
-		mixerShowInserts?: boolean;
-		mixerShowSends?: boolean;
-		mixerShowIo?: boolean;
-		mixerShowState?: boolean;
 		mixerNarrow?: boolean;
 		mixerMeterMode?: 'pre' | 'post';
 		mixerPeakHold?: '3s' | 'infinite' | 'none';
@@ -161,7 +161,7 @@ interface StudioProfile {
 		mixerWideMeters?: boolean;
 		mixerWindowConfigs?: Array<unknown>;
 		mixerVcaGainDb?: Record<string, number>;
-		mixerFrozenInsertEnabled?: Array<boolean> | null;
+		mixerFrozenInsertEnabled?: Record<string, boolean> | null;
 		audioShareEnabled?: boolean;
 		audioShareDestination?: 'fluxer' | 'discord' | 'both';
 		[key: string]: unknown;
@@ -195,6 +195,7 @@ interface EngineStatus {
 interface FluxerStudioApi {
 	getProfile: () => Promise<unknown>;
 	saveProfile: (profile: unknown) => Promise<unknown>;
+	updateProfile?: (patch: unknown) => Promise<unknown>;
 	engineStatus: () => Promise<unknown>;
 	updateActivity?: (activity: unknown) => Promise<unknown>;
 }
@@ -228,20 +229,16 @@ function unwrapProfile(raw: unknown): StudioProfile | null {
 	profile.voiceFx =
 		profile.voiceFx != null && typeof profile.voiceFx === 'object'
 			? profile.voiceFx
-			: {processors: [], vst3Slots: []};
-	profile.voiceFx.processors = Array.isArray(profile.voiceFx.processors) ? profile.voiceFx.processors : [];
+			: {vst3Slots: []};
+	// Legacy voiceFx.processors is preserved as-is when present and
+	// never synthesized when absent.
 	profile.voiceFx.vst3Slots = Array.isArray(profile.voiceFx.vst3Slots) ? profile.voiceFx.vst3Slots : [];
+	profile.masterInserts = Array.isArray(profile.masterInserts) ? profile.masterInserts.slice(0, 5) : [];
 	profile.settings =
 		profile.settings != null && typeof profile.settings === 'object'
 			? profile.settings
 			: {masterGainDb: 0, masterMuted: false};
 	return profile;
-}
-
-function unwrapProblems(raw: unknown): Array<string> {
-	if (raw == null || typeof raw !== 'object') return [];
-	const problems = (raw as Record<string, unknown>).problems;
-	return Array.isArray(problems) ? problems.filter((p): p is string => typeof p === 'string') : [];
 }
 
 function errorText(error: unknown): string {
@@ -250,13 +247,17 @@ function errorText(error: unknown): string {
 
 
 // ---------------------------------------------------------------------------
-// Open state: module store + localStorage, shared by every button/host.
+// Open state: module store shared by every button/host. The
+// portable profile (settings.uiState.mixerOpen) is authoritative;
+// localStorage is only the synchronous startup cache/mirror.
 // ---------------------------------------------------------------------------
 
 const OPEN_STORAGE_KEY = 'fluxer-studio-mixer-open';
 const openListeners = new Set<() => void>();
 let mixerOpen: boolean | null = null;
 
+let mixerOpenTouched = false;
+let mixerOpenProfileLoaded = false;
 function readMixerOpen(): boolean {
 	if (mixerOpen == null) {
 		try {
@@ -264,12 +265,28 @@ function readMixerOpen(): boolean {
 		} catch {
 			mixerOpen = false;
 		}
+		if (!mixerOpenProfileLoaded) {
+			mixerOpenProfileLoaded = true;
+			void loadStudioUiState().then((state) => {
+				if (!mixerOpenTouched && typeof state.mixerOpen === 'boolean' && state.mixerOpen !== mixerOpen) {
+					mixerOpen = state.mixerOpen;
+					try {
+						window.localStorage.setItem(OPEN_STORAGE_KEY, mixerOpen ? '1' : '0');
+					} catch {
+						// Mirror is best-effort.
+					}
+					for (const listener of openListeners) listener();
+				}
+			});
+		}
 	}
 	return mixerOpen;
 }
 
 export function setStudioMixerOpen(open: boolean): void {
+	mixerOpenTouched = true;
 	mixerOpen = open;
+	patchStudioUiState({mixerOpen: open});
 	try {
 		window.localStorage.setItem(OPEN_STORAGE_KEY, open ? '1' : '0');
 	} catch {
@@ -409,7 +426,7 @@ function StudioMixerPanel() {
 	const [problems, setProblems] = useState<Array<string>>([]);
 	const [loading, setLoading] = useState(true);
 	const [saveState, setSaveState] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle');
-	const [savedAt, setSavedAt] = useState<string | null>(null);
+	const [_savedAt, setSavedAt] = useState<string | null>(null);
 	const [warningsOpen, setWarningsOpen] = useState(false);
 	const panelRef = useRef<HTMLElement | null>(null);
 	const [displayVisible, setDisplayVisible] = useState(true);
@@ -423,7 +440,9 @@ function StudioMixerPanel() {
 	const maxPanelHeightPx = mixerPanelMaxHeightPx(viewportHeightPx || undefined);
 	// Split view (not overlay): the app layout shrinks by this height.
 	const defaultPanelHeightPx = clampMixerHeight(Math.round((viewportHeightPx || 960) * 0.45), viewportHeightPx || undefined);
-	const effectivePanelHeightPx = panelHeightPx ?? defaultPanelHeightPx;
+	// Viewport clamp is display-only: shrinking the window must not
+	// overwrite the user's saved height (enlarging restores it).
+	const effectivePanelHeightPx = clampMixerHeight(panelHeightPx ?? defaultPanelHeightPx, viewportHeightPx || undefined);
 	useEffect(() => {
 		const root = document.documentElement;
 		root.style.setProperty('--studio-mixer-split-height', `${effectivePanelHeightPx}px`);
@@ -433,6 +452,8 @@ function StudioMixerPanel() {
 	const minPanelHeightPx = mixerPanelMinHeightPx(viewportHeightPx || undefined);
 	const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 	const pendingProfileRef = useRef<StudioProfile | null>(null);
+	// Last profile main confirmed (base for partial-update diffs).
+	const baseProfileRef = useRef<StudioProfile | null>(null);
 
 	const saveInFlightRef = useRef(false);
 	const historyRef = useRef(new ProfileHistory<StudioProfile>());
@@ -453,14 +474,32 @@ function StudioMixerPanel() {
 		saveInFlightRef.current = true;
 		setSaveState('saving');
 		try {
-			const result = await api.saveProfile(pending);
-			setProblems(unwrapProblems(result));
+			// Partial update: only fields changed since the confirmed
+			// base are sent, so the settings tab / Discord settings
+			// saving meanwhile are never reverted by this panel.
+			const base = baseProfileRef.current ?? pending;
+			const result = await saveProfilePatch(api, base, pending);
+			if (result != null) {
+				if (!result.ok) throw new Error(result.error ?? '保存に失敗しました。');
+				baseProfileRef.current = result.profile;
+				setProblems(result.problems);
+				// Edits made while saving are rebased onto the confirmed
+				// profile (which may include other surfaces' changes).
+				const newer = pendingProfileRef.current;
+				if (newer != null) {
+					const rebased = applyProfilePatch(result.profile, profilePatch(pending, newer));
+					pendingProfileRef.current = rebased;
+					setProfile(rebased);
+				} else {
+					setProfile(result.profile);
+				}
+			}
 			setError(null);
 			setSaveState('saved');
 			setSavedAt(new Date().toLocaleTimeString('ja-JP', {hour12: false}));
 		} catch (saveError) {
 			// Requeue so closing/retrying does not lose the edit; a newer
-			// pending edit (whole profile) supersedes this one.
+			// pending edit supersedes this one.
 			if (pendingProfileRef.current == null) pendingProfileRef.current = pending;
 			setSaveState('error');
 			setError(`保存できません。もう一度操作してください。（${errorText(saveError)}）`);
@@ -537,7 +576,7 @@ function StudioMixerPanel() {
 		profileRef.current = next;
 		setProfile(next);
 		const saved = next.settings.mixerPanelHeightPx;
-		setPanelHeightPx(typeof saved === 'number' && saved > 0 ? clampMixerHeight(saved) : null);
+		setPanelHeightPx(typeof saved === 'number' && saved > 0 ? saved : null);
 		setHistoryTick((t) => t + 1);
 		scheduleSave(next, true);
 	}, [scheduleSave]);
@@ -570,12 +609,13 @@ function StudioMixerPanel() {
 			if (loaded == null) throw new Error('形式が不正です');
 			setProfile(loaded);
 			profileRef.current = loaded;
+			baseProfileRef.current = loaded;
 			historyRef.current.clear();
 			lastEditAtRef.current = 0;
 			lastEditKeyRef.current = null;
 			setHistoryTick((t) => t + 1);
 			const saved = loaded.settings.mixerPanelHeightPx;
-			setPanelHeightPx(typeof saved === 'number' && saved > 0 ? clampMixerHeight(saved) : null);
+			setPanelHeightPx(typeof saved === 'number' && saved > 0 ? saved : null);
 			setError(null);
 		} catch (loadError) {
 			if (seq === loadSeqRef.current) {
@@ -645,9 +685,8 @@ function StudioMixerPanel() {
 		[flushSave],
 	);
 
-	// Keep the panel restorable when the window shrinks: track the
-	// viewport and clamp any height that no longer leaves the reserved
-	// strip (drag handle + call bar) visible, persisting the clamp.
+	// Track the viewport for the display-only height clamp; the
+	// saved height itself is never rewritten by a window shrink.
 	useEffect(() => {
 		const onResize = () => setViewportHeightPx(window.innerHeight);
 		onResize();
@@ -658,22 +697,6 @@ function StudioMixerPanel() {
 			window.removeEventListener('orientationchange', onResize);
 		};
 	}, []);
-
-	useEffect(() => {
-		if (panelHeightPx == null || viewportHeightPx <= 0) return;
-		const clamped = clampMixerHeight(panelHeightPx, viewportHeightPx);
-		if (clamped === panelHeightPx) return;
-		setPanelHeightPx(clamped);
-		if (profileRef.current != null) {
-			edit(
-				(draft) => {
-					draft.settings.mixerPanelHeightPx = clamped;
-				},
-				false,
-				false,
-			);
-		}
-	}, [panelHeightPx, viewportHeightPx, edit]);
 
 	const persistPanelHeight = useCallback(
 		(px: number) => {
@@ -739,7 +762,7 @@ function StudioMixerPanel() {
 
 	useEffect(() => {
 		const saved = profile?.settings.mixerPanelHeightPx;
-		if (typeof saved === 'number') setPanelHeightPx(saved > 0 ? clampMixerHeight(saved) : null);
+		if (typeof saved === 'number') setPanelHeightPx(saved > 0 ? saved : null);
 	}, [profile?.settings.mixerPanelHeightPx]);
 	const levels = status?.levels ?? null;
 	const sourceName = (id: string) =>
