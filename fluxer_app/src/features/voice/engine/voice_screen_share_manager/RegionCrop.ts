@@ -3,7 +3,10 @@
 /**
  * Region (crop) capture for screen share.
  *
- * The studio settings carry an x/y/width/height region. When enabled,
+ * The region is framed screenshot-style: the user drags a frame on
+ * the actual display (RegionSelectOverlay) and the settings carry
+ * that rectangle as native px plus normalized display fractions.
+ * When enabled,
  * the captured display track is drawn through a canvas cropped to
  * that region and the canvas stream is what gets published, so
  * receivers only ever see the selected area. This fails closed: if
@@ -11,10 +14,11 @@
  * region outside the captured surface, canvas unavailable), capture
  * throws instead of silently sharing the full screen.
  *
- * Coordinates are in captured-frame pixels. A window capture smaller
- * than the region, or a scaled display, therefore crops in frame
- * space; the region is clamped to the frame and an empty intersection
- * is an error, never a full-frame fallback.
+ * Normalized fractions are preferred: they map the framed visual
+ * area onto whatever frame size the capture delivers (DPI scaling,
+ * quality downscale). Legacy numeric-only regions are captured-frame
+ * pixels. Either way the region is clamped to the frame and an
+ * empty intersection is an error, never a full-frame fallback.
  */
 
 export interface StudioRegionCropSettings {
@@ -23,6 +27,7 @@ export interface StudioRegionCropSettings {
 	readonly y: number;
 	readonly width: number;
 	readonly height: number;
+	readonly normalized?: CroppedRegion | null;
 }
 
 export interface CroppedRegion {
@@ -45,6 +50,25 @@ export function clampRegionToFrame(
 	if (!Number.isFinite(frameWidth) || !Number.isFinite(frameHeight) || frameWidth <= 0 || frameHeight <= 0) {
 		return null;
 	}
+	const normalized = region.normalized;
+	if (
+		normalized != null &&
+		[normalized.x, normalized.y, normalized.width, normalized.height].every(Number.isFinite) &&
+		normalized.width > 0 &&
+		normalized.height > 0
+	) {
+		return clampRegionToFrame(
+			{
+				enabled: true,
+				x: normalized.x * frameWidth,
+				y: normalized.y * frameHeight,
+				width: normalized.width * frameWidth,
+				height: normalized.height * frameHeight,
+			},
+			frameWidth,
+			frameHeight,
+		);
+	}
 	const x = Math.max(0, Math.floor(region.x));
 	const y = Math.max(0, Math.floor(region.y));
 	const width = Math.min(Math.floor(region.width), Math.floor(frameWidth) - x);
@@ -64,12 +88,24 @@ function parseRegionSettings(raw: unknown): StudioRegionCropSettings | null {
 	if (settings == null || typeof settings !== 'object') return null;
 	const num = (value: unknown, fallback: number): number =>
 		typeof value === 'number' && Number.isFinite(value) ? value : fallback;
+	const rawNormalized = settings.screenShareRegionNormalized;
+	const normalized =
+		rawNormalized != null && typeof rawNormalized === 'object'
+			? {
+					x: num((rawNormalized as Record<string, unknown>).x, Number.NaN),
+					y: num((rawNormalized as Record<string, unknown>).y, Number.NaN),
+					width: num((rawNormalized as Record<string, unknown>).width, Number.NaN),
+					height: num((rawNormalized as Record<string, unknown>).height, Number.NaN),
+				}
+			: null;
 	return {
 		enabled: settings.screenShareRegionEnabled === true,
 		x: num(settings.screenShareRegionX, 0),
 		y: num(settings.screenShareRegionY, 0),
 		width: num(settings.screenShareRegionWidth, 1280),
 		height: num(settings.screenShareRegionHeight, 720),
+		normalized:
+			normalized != null && Object.values(normalized).every(Number.isFinite) ? normalized : null,
 	};
 }
 
