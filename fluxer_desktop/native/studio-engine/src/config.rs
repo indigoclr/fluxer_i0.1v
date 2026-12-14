@@ -126,25 +126,58 @@ pub struct DawConfig {
     pub inputs: Vec<DawInputConfig>,
 }
 
-/// One send/route: source or bus -> bus or destination. Pre-fader
-/// sends tap after inserts, before mute/fader; post-fader sends tap
-/// after the fader, before the output preamp (send levels are
-/// unaffected by the output trim). The one main-output assignment
-/// per node is not a send: it taps after the output preamp, so the
-/// trim applies to the main assignment only. New sends start at
-/// -inf in the UI.
+/// One send/route: source or bus -> bus or destination. Every
+/// send is fixed post-fader (after mute/fader/pan; Pre/Post
+/// switching was removed because all audio passes through the
+/// mixer). The one main-output assignment per node is not a send.
+/// New sends start at -inf in the UI.
+pub const MASTER_IN_ID: &str = "master-in";
+
+/// Default final destination for a MasterIN ("Out") route.
+pub fn default_master_destination(from_id: &str) -> &'static str {
+    match from_id {
+        "voice-mic" | "voice-bus" => "fluxer-voice",
+        "discord-bus" => "discord-bot",
+        "monitor-bus" => "local-monitor",
+        _ => "fluxer-live",
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct RouteConfig {
     pub id: String,
     pub from_id: String,
     pub to_id: String,
+    /// MasterIN routes only: final destination after the master.
+    pub master_destination: Option<String>,
     pub enabled: bool,
     pub gain_db: f32,
     pub muted: bool,
-    pub pre_fader: bool,
     pub main_output: bool,
     pub follow_main_pan: bool,
     pub pan: f32,
+}
+
+impl RouteConfig {
+    /// Effective final destination (MasterIN carries it; a direct
+    /// voice-channel route is treated as MasterIN-bound so Master
+    /// OUT is always the voice-channel audio).
+    pub fn destination(&self) -> &str {
+        if self.to_id == MASTER_IN_ID {
+            match self.master_destination.as_deref() {
+                Some(d @ ("fluxer-voice" | "fluxer-live" | "discord-bot" | "local-monitor")) => d,
+                _ => default_master_destination(&self.from_id),
+            }
+        } else {
+            &self.to_id
+        }
+    }
+    /// True when this route enters the master stage: MasterIN
+    /// routes, plus any direct voice-channel route (enforced).
+    pub fn via_master(&self) -> bool {
+        self.to_id == MASTER_IN_ID
+            || matches!(self.to_id.as_str(), "fluxer-voice" | "fluxer-live")
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -186,9 +219,8 @@ pub struct EngineConfig {
     pub live_bus_gain_db: f32,
     pub live_bus_muted: bool,
     pub live_bus_preamp_percent: f32,
-    /// Whole-chain Dry/Wet (voiceFx.dryWet, mirrored from
-    /// settings.voiceFxDryWet): 1 = fully wet (default).
-    pub chain_dry_wet: f32,
+    // No voice-chain Dry/Wet: removed 2026-12-15. A legacy
+    // voiceFx.legacyDryWet backup is never read here.
     pub daw: DawConfig,
     pub mic_device_id: Option<String>,
     pub settings: Settings,
@@ -214,7 +246,6 @@ impl Default for EngineConfig {
             live_bus_gain_db: 0.0,
             live_bus_muted: false,
             live_bus_preamp_percent: 100.0,
-            chain_dry_wet: 1.0,
             daw: DawConfig {
                 input_kind: "asio-loopback".into(),
                 device_id: None,
@@ -374,31 +405,11 @@ fn strip_from_value(strip: &Value) -> Strip {
     }
 }
 
-/// VCA true offset for a strip: settings.mixerVcaGainDb[groupId].
-/// Member gainDb is never rewritten by the UI; the offset is added
-/// here (post-fader tap included via gain_db) exactly once.
-fn vca_offset_db(profile: &Value, strip: &Value) -> f32 {
-    let Some(group) = strip.get("groupId").and_then(Value::as_str).filter(|g| !g.is_empty()) else {
-        return 0.0;
-    };
-    let offset = profile
-        .get("settings")
-        .and_then(|s| s.get("mixerVcaGainDb"))
-        .and_then(|v| v.get(group));
-    f32_of(offset, 0.0).clamp(-60.0, 12.0)
-}
-
-fn strip_with_vca(profile: &Value, strip: &Value) -> Strip {
-    let mut parsed = strip_from_value(strip);
-    parsed.gain_db = (parsed.gain_db + vca_offset_db(profile, strip)).clamp(-60.0, 24.0);
-    parsed
-}
-
 fn strip_for(profile: &Value, source_id: &str) -> Strip {
     if let Some(strips) = profile.get("strips").and_then(Value::as_array) {
         for strip in strips {
             if strip.get("sourceId").and_then(Value::as_str) == Some(source_id) {
-                return strip_with_vca(profile, strip);
+                return strip_from_value(strip);
             }
         }
     }
@@ -439,10 +450,10 @@ impl EngineConfig {
         let get = |key: &str| settings.and_then(|s| s.get(key));
         config.settings = Settings {
             latency_compensation_ms: f32_of(get("latencyCompensationMs"), 0.0).clamp(0.0, 1000.0),
-            silence_warning_enabled: bool_of(get("silenceWarningEnabled"), true),
-            silence_threshold_db: f32_of(get("silenceThresholdDb"), -70.0).clamp(-120.0, 0.0),
-            silence_warn_after_ms: get("silenceWarnAfterMs").and_then(Value::as_u64).unwrap_or(3000).min(60_000),
-            power_grace_ms: get("powerGraceMs").and_then(Value::as_u64).unwrap_or(10000),
+            silence_warning_enabled: true,
+            silence_threshold_db: -70.0,
+            silence_warn_after_ms: 3000,
+            power_grace_ms: 10000,
             meter_fps: get("meterFps").and_then(Value::as_u64).unwrap_or(60).min(60) as u32,
             daw_channel_pair_start: (get("dawChannelPairStart").and_then(Value::as_u64).unwrap_or(0).min(62)) as usize,
             // Single field: discord.gainDb (legacy settings copy is
@@ -453,9 +464,9 @@ impl EngineConfig {
                 0.0,
             )
             .clamp(-60.0, 12.0),
-            publish_separate_tracks: bool_of(get("publishSeparateTracks"), true),
-            max_tracks: (get("maxTracks").and_then(Value::as_u64).unwrap_or(8).clamp(1, 16)) as usize,
-            music_preset: bool_of(get("musicPreset"), true),
+            publish_separate_tracks: true,
+            max_tracks: 8,
+            music_preset: true,
             // Electron may inject the resolved tier as
             // effectiveQualityTier (auto already degraded); it wins
             // over the stored preference for meter throttling.
@@ -490,16 +501,15 @@ impl EngineConfig {
             // Whole-chain bypass (settings voiceFxBypassed, mirrored to
             // voiceFx.bypassed): every slot bypasses, order/state kept.
             let chain_bypassed = bool_of(voice_fx.get("bypassed"), false);
-            // Dry/Wet is applied around the whole insert chain in the
-            // audio loop (it was previously saved but never modelled,
-            // so the saved value silently did nothing).
-            config.chain_dry_wet = f32_of(voice_fx.get("dryWet"), 1.0).clamp(0.0, 1.0);
+            // voiceFx.dryWet / legacyDryWet deliberately unread:
+            // voice-chain Dry/Wet was removed; the chain output is
+            // always fully wet (bypass is the only whole-chain switch).
             if let Some(slots) = voice_fx.get("vst3Slots").and_then(Value::as_array) {
                 config.slots = parse_slots(slots, 16, chain_bypassed);
             }
         }
         // Master inserts: same slot shape/system as the voice chain,
-        // capacity exactly 5. No whole-chain bypass/DryWet for master.
+        // capacity exactly 5. No whole-chain bypass for master.
         if let Some(slots) = profile.get("masterInserts").and_then(Value::as_array) {
             config.master_slots = parse_slots(slots, MASTER_INSERT_CAPACITY, false);
         }
@@ -515,7 +525,7 @@ impl EngineConfig {
                 .iter()
                 .take(64)
                 .filter_map(|strip| {
-                    str_of(strip.get("sourceId")).map(|id| (id, strip_with_vca(profile, strip)))
+                    str_of(strip.get("sourceId")).map(|id| (id, strip_from_value(strip)))
                 })
                 .collect();
         }
@@ -580,10 +590,10 @@ impl EngineConfig {
                 enabled: bool_of(r.get("enabled"), true),
                 gain_db: f32_of(r.get("gainDb"), 0.0).clamp(-60.0, 12.0),
                 muted: bool_of(r.get("muted"), false),
-                pre_fader: bool_of(r.get("preFader"), false),
                 main_output: bool_of(r.get("mainOutput"), false),
                 follow_main_pan: bool_of(r.get("followMainPan"), false),
                 pan: f32_of(r.get("pan"), 0.0).clamp(-1.0, 1.0),
+                master_destination: str_of(r.get("masterDestination")),
             }).collect();
         }
         config.own_process_id = profile.get("ownProcessId").and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok());
@@ -617,7 +627,8 @@ impl EngineConfig {
     }
 
     /// Gain a signal picks up traversing a node to a route's tap
-    /// point: input preamp always, fader only for post-fader routes.
+    /// point: input preamp plus fader (every route is fixed
+    /// post-fader; Pre/Post switching was removed).
     /// No output preamp exists. Insert-chain gain is user/plugin
     /// dependent and cannot be bounded here; the cap below covers
     /// every mixer gain stage (input preamp, faders, route gains).
@@ -626,8 +637,7 @@ impl EngineConfig {
         let percent_db = |percent: f32| {
             if percent > 0.0 { 20.0 * (percent / 100.0).log10() } else { -60.0 }
         };
-        percent_db(strip.preamp_percent)
-            + if route.pre_fader { 0.0 } else { strip.gain_db }
+        percent_db(strip.preamp_percent) + strip.gain_db
     }
 
     /// Shortest enabled/unmuted route path from `from` to `to` as
@@ -700,7 +710,7 @@ impl EngineConfig {
                     route.enabled
                         && !route.muted
                         && route.from_id == "daw-share"
-                        && (route.to_id == *dest
+                        && (route.destination() == *dest
                             || self.route_path(&route.to_id, dest).is_some())
                 }) || self.routes.is_empty()
             })
@@ -776,10 +786,19 @@ impl EngineConfig {
     /// self-capture cap covers downstream buses/master, not just
     /// the first leg. Conservative bound when search is too large.
     fn worst_downstream_gain_db(&self, start: &str, gains: &[Option<f32>]) -> f32 {
-        const DESTINATIONS: [&str; 4] =
-            ["fluxer-live", "fluxer-voice", "discord-bot", "local-monitor"];
+        const DESTINATIONS: [&str; 5] =
+            ["fluxer-live", "fluxer-voice", "discord-bot", "local-monitor", MASTER_IN_ID];
+        // MasterIN / voice-channel pass the master; direct
+        // Discord/monitor bypass it.
+        let terminal_db = |id: &str| {
+            if matches!(id, MASTER_IN_ID | "fluxer-voice" | "fluxer-live") {
+                self.master_total_gain_db()
+            } else {
+                0.0
+            }
+        };
         if DESTINATIONS.contains(&start) {
-            return self.master_total_gain_db();
+            return terminal_db(start);
         }
         let mut best = f32::NEG_INFINITY;
         let mut steps = 0usize;
@@ -805,7 +824,7 @@ impl EngineConfig {
                 let Some(gain) = gains[index] else { continue };
                 let next_acc = acc + gain + self.node_tap_gain_db(route);
                 if DESTINATIONS.contains(&route.to_id.as_str()) {
-                    best = best.max(next_acc + self.master_total_gain_db());
+                    best = best.max(next_acc + terminal_db(&route.to_id));
                 } else if !visited.contains(&route.to_id.as_str()) {
                     let mut next_visited = visited.clone();
                     next_visited.push(route.to_id.as_str());
@@ -853,7 +872,8 @@ impl EngineConfig {
                 route.enabled
                     && !route.muted
                     && route.from_id == from
-                    && (route.to_id == *dest || self.route_path(&route.to_id, dest).is_some())
+                    && (route.destination() == *dest
+                        || self.route_path(&route.to_id, dest).is_some())
             })
         })
     }
@@ -906,7 +926,7 @@ impl EngineConfig {
     /// Effective gain per route (None = disabled/muted), with the
     /// feedback cap applied across ALL mixer gain stages: the
     /// total loop gain (every route gain plus each node's preamp
-    /// and, for post-fader sends, fader gain along the cycle) is
+    /// and fader gain along the cycle) is
     /// capped at FEEDBACK_LOOP_GAIN_CAP_DB, not just each route
     /// gain in isolation. A +12 dB fader and 398% preamps can no
     /// longer defeat the -12 dB route cap. The correction is
@@ -947,8 +967,8 @@ impl EngineConfig {
                                     gains[*other].is_some()
                                         && candidate.from_id == route.from_id
                                         && candidate.to_id == route.to_id
-                                        && candidate.pre_fader == route.pre_fader
-                                })
+                                        && candidate.destination() == route.destination()
+                                        })
                                 .map(|(other, _)| other)
                                 .collect()
                         };
@@ -1253,7 +1273,7 @@ mod tests {
             "dawShare": {"inputKind": "wasapi-process-loopback", "deviceId": null, "channelPair": [2, 3]}
         });
         let config = EngineConfig::from_profile(&profile);
-        assert_eq!(config.settings.silence_warn_after_ms, 1500);
+        assert_eq!(config.settings.silence_warn_after_ms, 3000); // fixed, profile value ignored
         assert_eq!(config.slots.len(), 1);
         assert!(config.slot_blacklisted(&config.slots[0]));
         assert_eq!(config.live_strip.gain_db, -6.0);
@@ -1342,23 +1362,24 @@ mod tests {
         assert!(total <= FEEDBACK_LOOP_GAIN_CAP_DB + 0.01, "total={total} gains={gains:?}");
         // Still audible (not muted/disabled) and assignment kept.
         assert!(gains.iter().all(|gain| gain.is_some()));
-        // Pre-fader sends do not traverse the fader: only the
-        // preamp counts toward the loop total.
-        let pre = json!({
+        // Legacy preFader in an old profile is ignored: sends are
+        // fixed post-fader, so the fader counts toward the loop
+        // total exactly like a route without the field.
+        let legacy = json!({
             "buses": [
                 {"id":"live-bus","gainDb":12,"preampPercent":200},
                 {"id":"mix-bus","gainDb":12,"preampPercent":200}
             ],
             "routes": [
                 {"id":"a","fromId":"live-bus","toId":"mix-bus","enabled":true,"gainDb":0,"preFader":true},
-                {"id":"b","fromId":"mix-bus","toId":"live-bus","enabled":true,"gainDb":0,"preFader":true}
+                {"id":"b","fromId":"mix-bus","toId":"live-bus","enabled":true,"gainDb":0,"legacyPreFader":true}
             ]
         });
-        let config = EngineConfig::from_profile(&pre);
+        let config = EngineConfig::from_profile(&legacy);
         let gains = config.effective_route_gains();
-        let total = gains[0].unwrap() + gains[1].unwrap() + 12.0; // preamps only
-        assert!(total <= FEEDBACK_LOOP_GAIN_CAP_DB + 0.01, "pre total={total}");
-        assert!(gains[0].unwrap() > -30.0, "pre-fader cap must not over-attenuate: {gains:?}");
+        // Node tap gain per leg: +6 preamp +12 fader = +18.
+        let total = gains[0].unwrap() + gains[1].unwrap() + 36.0;
+        assert!(total <= FEEDBACK_LOOP_GAIN_CAP_DB + 0.01, "legacy total={total}");
     }
 
     #[test]
@@ -1602,7 +1623,7 @@ mod tests {
         assert_eq!(config.voice_strip.pan, 1.0);
         assert_eq!(config.live_bus_gain_db, -60.0);
         assert_eq!(config.settings.latency_compensation_ms, 1000.0);
-        assert_eq!(config.settings.silence_threshold_db, -120.0);
+        assert_eq!(config.settings.silence_threshold_db, -70.0); // fixed
         assert_eq!(config.settings.meter_fps, 60);
         assert!(config.daw.inputs.len() <= 8);
         assert_eq!(config.own_process_id, None);
@@ -1733,13 +1754,13 @@ mod tests {
         let monitor = Activity { studio_ui_visible: true, ..Default::default() };
         assert!(!config.voice_capture_needed(&monitor));
         assert!(!config.daw_capture_needed(&monitor));
-        // Single-bus publish settings.
-        let profile = json!({"settings": {"publishSeparateTracks": false}});
-        assert!(EngineConfig::from_profile(&profile).single_bus_publish());
-        let profile = json!({"settings": {"maxTracks": 1}});
-        assert!(EngineConfig::from_profile(&profile).single_bus_publish());
-        let profile = json!({"settings": {"maxTracks": 8}});
-        assert!(!EngineConfig::from_profile(&profile).single_bus_publish());
+        // Separate-track publish and the track cap are fixed values:
+        // stale profile settings must not switch to single-bus publish.
+        let profile = json!({"settings": {"publishSeparateTracks": false, "maxTracks": 1}});
+        let config = EngineConfig::from_profile(&profile);
+        assert!(config.settings.publish_separate_tracks);
+        assert_eq!(config.settings.max_tracks, 8);
+        assert!(!config.single_bus_publish());
     }
 
     #[test]
