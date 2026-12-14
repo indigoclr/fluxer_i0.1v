@@ -217,10 +217,21 @@ describe('activity power management', () => {
 	it('wakes only what the activity needs', () => {
 		const call = powerPlanFor({...IDLE_ACTIVITY, inCall: true});
 		expect(call.vst3Active).toBe(true);
-		expect(call.inputCaptureActive).toBe(false);
+		expect(call.inputCaptureActive).toBe(true);
 		const share = powerPlanFor({...IDLE_ACTIVITY, inCall: true, liveSharing: true, discordSending: true});
 		expect(share.inputCaptureActive).toBe(true);
 		expect(share.discordAdapterActive).toBe(true);
+		// Discord-only / share-only sending runs voice + master
+		// inserts too; never report them bypassed.
+		for (const activity of [
+			{...IDLE_ACTIVITY, discordSending: true},
+			{...IDLE_ACTIVITY, liveSharing: true},
+		]) {
+			const plan = powerPlanFor(activity);
+			expect(plan.vst3Active).toBe(true);
+			expect(plan.voiceFxActive).toBe(true);
+			expect(plan.inputCaptureActive).toBe(true);
+		}
 	});
 
 	it('monitor mode (studio UI visible) captures for meters outside a call', () => {
