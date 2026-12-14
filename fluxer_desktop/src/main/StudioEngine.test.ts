@@ -10,7 +10,7 @@ vi.mock('@electron/common/Logger', () => ({
 	createChildLogger: () => ({info: () => undefined, warn: () => undefined, debug: () => undefined}),
 }));
 
-import {mergeLevelsDiagnostics, parseEngineEvent, StudioEngine} from '@electron/main/StudioEngine';
+import {identifyCrashCulprit, mergeLevelsDiagnostics, mergePluginStateIntoProfile, parseEngineEvent, StudioEngine} from '@electron/main/StudioEngine';
 import {IDLE_ACTIVITY} from '@electron/studio/Activity';
 import {defaultStudioProfile, type StudioProfile} from '@electron/studio/Types';
 
@@ -247,7 +247,8 @@ function pcm() {
 }
 if (mode !== 'no-ready') emit({type: 'ready', version: 'test', platform: 'test'});
 if (mode === 'ready-pcm') setInterval(pcm, 10);
-if (mode === 'crash') setTimeout(() => process.exit(3), 60);
+if (mode === 'crash') setTimeout(() => process.exit(3), 150);
+if (mode === 'exit-zero') setTimeout(() => process.exit(0), 150);
 let buffer = '';
 process.stdin.on('data', (chunk) => {
 	buffer += chunk.toString('utf8');
@@ -259,7 +260,17 @@ process.stdin.on('data', (chunk) => {
 		if (log) fs.appendFileSync(log, line + '\\n');
 		let command;
 		try { command = JSON.parse(line); } catch { continue; }
+		if (command.type === 'configure') {
+			const slots = [...(command.profile.voiceFx?.vst3Slots || []), ...(command.profile.masterInserts || [])];
+			for (const slot of slots) {
+				if (!slot.empty && slot.path && !slot.bypassed) {
+					emit({type: 'plugin-loading', slotId: slot.id});
+					emit({type: 'plugin-loaded', slotId: slot.id, name: slot.name || 'Fake', classId: slot.classId || '', path: slot.path, inputBuses: 1, outputBuses: 1, inChannels: 2, outChannels: 2, latencySamples: 0, hostContext: 'set'});
+				}
+			}
+		}
 		if (command.type === 'open-editor') {
+			emit({type: 'editor-opening', slotId: command.slotId});
 			emit({type: 'editor-opened', slotId: command.slotId, name: 'Fake', visible: true, diagnostics: ''});
 		}
 		if (command.type === 'close-editor') {
@@ -324,13 +335,13 @@ describe('StudioEngine lifecycle (fake engine process)', () => {
 		return {engine, logPath};
 	}
 
-	function commands(logPath: string): Array<{type: string; slotId?: string}> {
+	function commands(logPath: string): Array<{type: string; slotId?: string; configureSequence?: number; profile?: StudioProfile}> {
 		try {
 			return fs
 				.readFileSync(logPath, 'utf8')
 				.split('\n')
 				.filter(Boolean)
-				.map((line) => JSON.parse(line) as {type: string; slotId?: string});
+				.map((line) => JSON.parse(line) as {type: string; slotId?: string; configureSequence?: number; profile?: StudioProfile});
 		} catch {
 			return [];
 		}
@@ -453,6 +464,101 @@ describe('StudioEngine lifecycle (fake engine process)', () => {
 		expect(strikes).toEqual([]);
 	});
 
+	it('configure sequence bumps on same-revision drag edits and flush, dedupes identical', async () => {
+		const {engine, logPath} = makeEngine('ready-pcm');
+		const profile = profileWithSlot();
+		engine.setActivity({...IDLE_ACTIVITY, inCall: true}, profile);
+		await waitFor(() => engine.getStatus().ready);
+		// Drag tick: same revision, changed content.
+		const drag = {...profile, settings: {...profile.settings, voiceGainDb: -3}};
+		engine.configure(drag);
+		// Flush: revision bump.
+		const flushed = {...drag, revision: (drag.revision ?? 0) + 1};
+		engine.configure(flushed);
+		engine.configure(flushed);
+		await sleep(150);
+		const seqs = commands(logPath)
+			.filter((command) => command.type === 'configure')
+			.map((command) => command.configureSequence);
+		expect(seqs).toEqual([1, 2, 3]);
+	});
+
+	it('clean exit 0 never strikes', async () => {
+		const strikes: Array<Array<string>> = [];
+		const profile = profileWithSlot();
+		const {engine} = makeEngine('exit-zero', {pcmWatchdogMs: 60000}, {
+			onBlacklistSlots: (slotIds: ReadonlyArray<string>) => {
+				strikes.push([...slotIds]);
+				return profile;
+			},
+		});
+		engine.setActivity({...IDLE_ACTIVITY, inCall: true}, profile);
+		await waitFor(() => engine.getStatus().restartCount >= 1);
+		expect(strikes).toEqual([]);
+	});
+
+	it('repeated unknown crashes isolate suspects at runtime without blacklist', async () => {
+		const strikes: Array<Array<string>> = [];
+		const base = profileWithSlot();
+		const profile: StudioProfile = {
+			...base,
+			voiceFx: {
+				...base.voiceFx,
+				vst3Slots: [
+					...base.voiceFx.vst3Slots,
+					{id: 'slot-2', classId: 'DEF', name: 'Fake Comp', path: 'C:/VST3/FakeComp.vst3', enabled: true, bypassed: false, stateBase64: null},
+				],
+			},
+		};
+		const {engine, logPath} = makeEngine('crash', {pcmWatchdogMs: 60000}, {
+			onBlacklistSlots: (slotIds: ReadonlyArray<string>) => {
+				strikes.push([...slotIds]);
+				return profile;
+			},
+		});
+		engine.setActivity({...IDLE_ACTIVITY, inCall: true}, profile);
+		await waitFor(() => engine.getStatus().isolatedSlotIds.length === 2, 8000);
+		expect(strikes).toEqual([]);
+		// Next configure bypasses both suspects in the engine copy
+		// only; the profile itself is untouched.
+		await waitFor(() =>
+			commands(logPath).some(
+				(command) =>
+					command.type === 'configure' &&
+					command.profile?.voiceFx.vst3Slots.every((slot) => slot.bypassed),
+			),
+		);
+		expect(profile.voiceFx.vst3Slots.every((slot) => !slot.bypassed)).toBe(true);
+		expect(profile.vst3Blacklist).toEqual([]);
+	});
+
+	it('spawn failure retries with backoff and strikes nobody', async () => {
+		const strikes: Array<Array<string>> = [];
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fake-engine-missing-'));
+		dirs.push(dir);
+		const binary = path.join(dir, 'studio-engine');
+		process.env.FLUXER_STUDIO_ENGINE = binary;
+		process.env.FAKE_ENGINE_MODE = 'ready-pcm';
+		process.env.FAKE_ENGINE_LOG = path.join(dir, 'commands.log');
+		const engine = new StudioEngine(
+			{
+				onBlacklistSlots: (slotIds: ReadonlyArray<string>) => {
+					strikes.push([...slotIds]);
+					return null;
+				},
+			},
+			{powerGraceMs: 50, pcmWatchdogMs: 60000},
+		);
+		engines.push(engine);
+		engine.setActivity({...IDLE_ACTIVITY, inCall: true}, profileWithSlot());
+		await waitFor(() => engine.getStatus().restartCount >= 1);
+		// Binary appears; the scheduled retry (locate cache <= 2 s
+		// + backoff) picks it up without user action.
+		fs.writeFileSync(binary, FAKE_ENGINE, {mode: 0o755});
+		await waitFor(() => engine.getStatus().ready, 8000);
+		expect(strikes).toEqual([]);
+	});
+
 	it('PCM watchdog does not fire while PCM is flowing', async () => {
 		const {engine} = makeEngine('ready-pcm', {startupTimeoutMs: 5000, pcmWatchdogMs: 300});
 		const profile = profileWithSlot();
@@ -461,5 +567,122 @@ describe('StudioEngine lifecycle (fake engine process)', () => {
 		await sleep(900);
 		expect(engine.getStatus().running).toBe(true);
 		expect(engine.getStatus().restartCount).toBe(0);
+	});
+});
+
+describe('identifyCrashCulprit', () => {
+	const twoSlots = (): StudioProfile => {
+		const base = profileWithSlot();
+		return {
+			...base,
+			voiceFx: {
+				...base.voiceFx,
+				vst3Slots: [
+					...base.voiceFx.vst3Slots,
+					{id: 'slot-2', classId: 'DEF', name: 'Fake Comp', path: 'C:/VST3/FakeComp.vst3', enabled: true, bypassed: false, stateBase64: null},
+				],
+			},
+		};
+	};
+	const state = (over: Partial<Parameters<typeof identifyCrashCulprit>[1]> = {}) => ({
+		loadedSlotIds: new Set<string>(),
+		loadingSlotIds: new Set<string>(),
+		editorOpeningSlotIds: new Set<string>(),
+		openEditorSlotIds: new Set<string>(),
+		failedSlotIds: new Set<string>(),
+		...over,
+	});
+
+	it('sole loaded suspect is the culprit; not-loaded is not', () => {
+		expect(identifyCrashCulprit(profileWithSlot(), state({loadedSlotIds: new Set(['slot-1'])}))).toEqual({
+			culprit: 'slot-1',
+			suspects: ['slot-1'],
+		});
+		expect(identifyCrashCulprit(profileWithSlot(), state()).culprit).toBeNull();
+	});
+
+	it('bypassed, blacklisted and failed slots are never suspects', () => {
+		const baseBypassed = profileWithSlot();
+		const bypassed: StudioProfile = {
+			...baseBypassed,
+			voiceFx: {
+				...baseBypassed.voiceFx,
+				vst3Slots: baseBypassed.voiceFx.vst3Slots.map((slot) => ({...slot, bypassed: true})),
+			},
+		};
+		expect(identifyCrashCulprit(bypassed, state({loadedSlotIds: new Set(['slot-1'])}))).toEqual({
+			culprit: null,
+			suspects: [],
+		});
+		const blacklisted = {...profileWithSlot(), vst3Blacklist: ['abc|fakeeq.vst3']};
+		expect(identifyCrashCulprit(blacklisted, state({loadedSlotIds: new Set(['slot-1'])}))).toEqual({
+			culprit: null,
+			suspects: [],
+		});
+		expect(
+			identifyCrashCulprit(
+				profileWithSlot(),
+				state({loadedSlotIds: new Set(['slot-1']), failedSlotIds: new Set(['slot-1'])}),
+			).culprit,
+		).toBeNull();
+	});
+
+	it('single editor-opening / loading breadcrumb identifies among many', () => {
+		const profile = twoSlots();
+		expect(
+			identifyCrashCulprit(
+				profile,
+				state({
+					loadedSlotIds: new Set(['slot-1', 'slot-2']),
+					editorOpeningSlotIds: new Set(['slot-2']),
+				}),
+			).culprit,
+		).toBe('slot-2');
+		expect(
+			identifyCrashCulprit(
+				profile,
+				state({
+					loadedSlotIds: new Set(['slot-1']),
+					loadingSlotIds: new Set(['slot-2']),
+				}),
+			).culprit,
+		).toBe('slot-2');
+		expect(
+			identifyCrashCulprit(profile, state({loadedSlotIds: new Set(['slot-1', 'slot-2'])})),
+		).toEqual({culprit: null, suspects: ['slot-1', 'slot-2']});
+	});
+});
+
+describe('plugin-state capture plumbing', () => {
+	it('parses plugin-state and rejects oversize/invalid state', () => {
+		expect(
+			parseEngineEvent(JSON.stringify({type: 'plugin-state', slotId: 'slot-1', stateBase64: 'RlhTMQ=='})),
+		).toEqual({type: 'plugin-state', slotId: 'slot-1', stateBase64: 'RlhTMQ=='});
+		expect(
+			parseEngineEvent(
+				JSON.stringify({type: 'plugin-state', slotId: 'slot-1', stateBase64: 'A'.repeat(23_000_001)}),
+			),
+		).toBeNull();
+		expect(
+			parseEngineEvent(JSON.stringify({type: 'plugin-state', slotId: 'slot-1', stateBase64: '!!'})),
+		).toBeNull();
+		expect(parseEngineEvent(JSON.stringify({type: 'plugin-loading', slotId: 'slot-1'}))).toEqual({
+			type: 'plugin-loading',
+			slotId: 'slot-1',
+		});
+		expect(parseEngineEvent(JSON.stringify({type: 'editor-opening', slotId: 'slot-1'}))).toEqual({
+			type: 'editor-opening',
+			slotId: 'slot-1',
+		});
+	});
+
+	it('merges state into a pending profile copy, no-op when unchanged/invalid', () => {
+		const pending = profileWithSlot();
+		const merged = mergePluginStateIntoProfile(pending, 'slot-1', 'RlhTMQ==');
+		expect(merged?.voiceFx.vst3Slots[0]?.stateBase64).toBe('RlhTMQ==');
+		expect(pending.voiceFx.vst3Slots[0]?.stateBase64).toBeNull();
+		expect(mergePluginStateIntoProfile(merged!, 'slot-1', 'RlhTMQ==')).toBeNull();
+		expect(mergePluginStateIntoProfile(pending, 'missing', 'RlhTMQ==')).toBeNull();
+		expect(mergePluginStateIntoProfile(pending, 'slot-1', 'A'.repeat(23_000_001))).toBeNull();
 	});
 });
