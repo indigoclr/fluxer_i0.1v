@@ -58,7 +58,7 @@ use std::sync::{Arc, Mutex};
 use vst3::LoadedPlugin;
 
 struct Shared {
-    // Arc: the audio loop takes a snapshot every 10 ms block;
+    // Arc: the audio loop takes a snapshot every 5 ms block;
     // cloning the whole config there was pure overhead.
     config: Arc<EngineConfig>,
     activity: Activity,
@@ -208,7 +208,7 @@ fn empty_master_chains() -> MasterChains {
 
 /// The one master stage, applied once per output path:
 /// destination sum -> master mute/fader -> master insert chain
-/// (exactly 5 slots) -> master output preamp -> output.
+/// (exactly 5 slots) -> output. No output preamp exists.
 /// Call audio therefore always leaves through the master; there
 /// is no dry parallel send (screen-share audio is the only
 /// exempt path and never enters this stage).
@@ -231,7 +231,6 @@ fn apply_master_stage(
     if let Some((_, live)) = master_chains.iter_mut().find(|(candidate, _)| *candidate == dest) {
         process_chain(live, buffer, meters_visible, events);
     }
-    apply_preamp(buffer, config.master_output_preamp_percent);
 }
 
 /// Mono voice: duplicate the selected input channel to L/R before
@@ -491,10 +490,11 @@ fn emit_latency(
     let compensation_ms = voice_latency as f64 * 1000.0 / 48_000.0
         + config.settings.latency_compensation_ms.max(0.0) as f64;
     // Path budget estimate (design values, not a measurement):
-    // capture ring mean standing fill ~15 ms + engine block 10 ms
+    // capture ring mean standing fill ~10 ms + engine block 5 ms
     // + plugin chain (voice) / compensation delay (live) + IPC
     // bridge 0 ms (immediate forward) + renderer worklet target
-    // ~30 ms. Network/Opus/receiver are outside this estimate.
+    // ~20 ms. Network/Opus/receiver are outside this estimate.
+    // (2026-12-15 latency pass: was 15+10+30=55 ms base.)
     // The old UI showed plugin latency only (often "0 ms") while
     // the real path was far higher; show the whole budget.
     events(serde_json::json!({
@@ -503,14 +503,14 @@ fn emit_latency(
         "totalMs": plugin_ms,
         "masterSamples": master_latency,
         "path": {
-            "captureRingMs": 15.0,
-            "engineBlockMs": 10.0,
+            "captureRingMs": 10.0,
+            "engineBlockMs": 5.0,
             "pluginMs": plugin_ms,
             "compensationMs": compensation_ms,
             "bridgeMs": 0.0,
-            "workletMs": 30.0,
-            "estimatedVoiceMs": 15.0 + 10.0 + plugin_ms + 30.0,
-            "estimatedLiveMs": 15.0 + 10.0 + compensation_ms + master_latency as f64 * 1000.0 / 48_000.0 + 30.0,
+            "workletMs": 20.0,
+            "estimatedVoiceMs": 10.0 + 5.0 + plugin_ms + 20.0,
+            "estimatedLiveMs": 10.0 + 5.0 + compensation_ms + master_latency as f64 * 1000.0 / 48_000.0 + 20.0,
         },
         "slots": chain.iter().chain(master_chain.iter()).map(|slot| serde_json::json!({
             "slotId": slot.slot_id,
@@ -571,9 +571,8 @@ fn spawn_preload(
     Some((requested, rx))
 }
 
-/// Meter emission schedule (2026-12-14): the audio tick is 10 ms, so
-/// an integer-millisecond interval cannot express 60 fps (16 ms would
-/// quantize to every second tick = 50 fps). Keep a fractional
+/// Meter emission schedule: the audio tick is 5 ms, so an
+/// integer-millisecond interval still cannot express 60 fps exactly. Keep a fractional
 /// deadline instead: emissions land on alternating 10/20 ms ticks and
 /// average the requested rate. Returns the next deadline when due.
 /// A long stall (hidden UI, scheduling hiccup) resynchronizes instead
@@ -587,9 +586,9 @@ fn levels_deadline(now_ms: u64, deadline_ms: f64, fps: u32) -> Option<f64> {
     Some(if next <= now_ms as f64 { now_ms as f64 + interval } else { next })
 }
 
-/// Peak-hold between meter emissions: at 60 fps a frame spans ~1.7
+/// Peak-hold between meter emissions: at 60 fps a frame spans ~3.3
 /// audio blocks, and at lower tier rates many more, so reporting only
-/// the current 10 ms block would miss transients between frames.
+/// the current 5 ms block would miss transients between frames.
 /// Accumulate the max per channel (and clip OR) since the last
 /// emission; the renderer applies the fall ballistics.
 fn accumulate_peak(
@@ -682,6 +681,11 @@ fn audio_loop(
     let mut held_master_db = (-120.0f32, -120.0f32);
     let mut held_clips = (false, false);
     let mut next_tick = std::time::Instant::now();
+    // Latency diagnostics: worst tick lateness since the last
+    // levels report, and a reused PCM frame buffer (no per-block
+    // allocation on the audio path).
+    let mut tick_late_ms_max = 0.0f64;
+    let mut frame_bytes: Vec<u8> = Vec::with_capacity(8192);
 
     while !shutdown.load(Ordering::SeqCst) {
         let (config, activity, capture_version, chain_version_now) = {
@@ -1136,17 +1140,23 @@ fn audio_loop(
             continue;
         }
 
-        // 10 ms tick.
-        next_tick += std::time::Duration::from_millis(10);
+        // 5 ms tick (2026-12-15 latency pass; was 10 ms). The
+        // deadline is absolute so processing time does not drift
+        // the period; a late tick records its lateness for the
+        // latency diagnostics and resyncs instead of bursting
+        // catch-up blocks (which would replay stale audio).
+        next_tick += std::time::Duration::from_millis(5);
         let now = std::time::Instant::now();
         if next_tick > now {
             std::thread::sleep(next_tick - now);
         } else {
+            tick_late_ms_max = tick_late_ms_max
+                .max(now.duration_since(next_tick).as_secs_f64() * 1000.0);
             next_tick = now;
         }
         let now_ms = started.elapsed().as_millis() as u64;
 
-        let mut frame_bytes: Vec<u8> = Vec::with_capacity(8192);
+        frame_bytes.clear();
 
         // Collect source blocks, then evaluate the whole mixer
         // graph: every send (pre/post fader, pan, follow-main-pan,
@@ -1471,6 +1481,8 @@ fn audio_loop(
             held_live_db = (-120.0, -120.0);
             held_master_db = (-120.0, -120.0);
             held_clips = (false, false);
+            let report_tick_late_ms = tick_late_ms_max;
+            tick_late_ms_max = 0.0;
             events(serde_json::json!({
                 "type": "levels",
                 "voiceDb": report_voice_db,
@@ -1479,6 +1491,14 @@ fn audio_loop(
                 "masterLeftDb": report_master_db.0,
                 "masterRightDb": report_master_db.1,
                 "voiceClip": report_clips.0,
+                // Measured (not estimated): worst 5 ms tick
+                // lateness and capture-ring standing fill at
+                // report time, so real-device latency can be
+                // distinguished from the design budget above.
+                "tickLateMs": report_tick_late_ms,
+                "captureRingMs": (mic_ring.fill_frames()
+                    .max(captures.daw.iter().map(|(_, ring)| ring.fill_frames()).max().unwrap_or(0))
+                    as f64) * 1000.0 / 48_000.0,
                 "liveClip": report_clips.1,
                 "sources": source_levels,
                 "buses": bus_levels,
@@ -2058,25 +2078,25 @@ mod editor_slot_tests {
     }
 
     #[test]
-    fn levels_schedule_averages_60fps_on_10ms_ticks() {
-        // Simulate 1 s of 10 ms ticks at 60 fps: ~60 emissions, never
-        // two on the same tick, gaps only 10 or 20 ms.
+    fn levels_schedule_averages_60fps_on_5ms_ticks() {
+        // Simulate 1 s of 5 ms ticks at 60 fps: ~60 emissions, never
+        // two on the same tick, gaps only 15 or 20 ms.
         let mut deadline = 0.0;
         let mut emitted = Vec::new();
-        for tick in 0..100u64 {
-            if let Some(next) = levels_deadline(tick * 10, deadline, 60) {
-                emitted.push(tick * 10);
+        for tick in 0..200u64 {
+            if let Some(next) = levels_deadline(tick * 5, deadline, 60) {
+                emitted.push(tick * 5);
                 deadline = next;
             }
         }
         assert!((59..=61).contains(&emitted.len()), "emissions={}", emitted.len());
-        assert!(emitted.windows(2).all(|w| w[1] - w[0] == 10 || w[1] - w[0] == 20));
+        assert!(emitted.windows(2).all(|w| w[1] - w[0] == 15 || w[1] - w[0] == 20));
         // Lower tier rates and off.
         assert!(levels_deadline(0, 0.0, 0).is_none());
         let mut deadline = 0.0;
         let mut count = 0;
-        for tick in 0..100u64 {
-            if let Some(next) = levels_deadline(tick * 10, deadline, 10) {
+        for tick in 0..200u64 {
+            if let Some(next) = levels_deadline(tick * 5, deadline, 10) {
                 count += 1;
                 deadline = next;
             }
