@@ -18,14 +18,15 @@ pub type EventSink = Arc<dyn Fn(serde_json::Value) + Send + Sync>;
 /// minutes to drain a stall backlog; the audio then stayed that far
 /// behind for the rest of the call.
 ///
-/// Drift-controller trough target: 480 frames = 10 ms at 48 kHz.
-/// Observed pre-push, so mean standing fill is ~15 ms with a 10 ms
-/// WASAPI packet and the 10 ms engine block (was: 960 trough /
-/// ~25 ms mean).
-pub const CAPTURE_RING_TARGET_FRAMES: usize = 480;
-/// Hard standing-fill cap after each push: 960 frames = 20 ms
-/// (producer widens it to 2x packet for large-period devices).
-pub const CAPTURE_RING_TRIM_FRAMES: usize = 960;
+/// Drift-controller trough target: 240 frames = 5 ms at 48 kHz
+/// (2026-12-15 latency pass). Observed pre-push, so mean standing
+/// fill is ~7.5-10 ms with a 5-10 ms WASAPI packet and the 5 ms
+/// engine block (was: 480 trough / ~15 ms mean).
+pub const CAPTURE_RING_TARGET_FRAMES: usize = 240;
+/// Hard standing-fill cap after each push: 480 frames = 10 ms
+/// (producer widens it to 2x packet for large-period devices, so a
+/// 10 ms fallback packet is never cut in half).
+pub const CAPTURE_RING_TRIM_FRAMES: usize = 480;
 /// Ring allocation backstop: 100 ms. Trimming keeps real fill far
 /// below this; capacity only bounds a pathological producer.
 pub const CAPTURE_RING_CAPACITY_FRAMES: usize = 4_800;
@@ -165,8 +166,8 @@ mod tests {
         assert_eq!(ring.fill_frames(), CAPTURE_RING_TRIM_FRAMES);
         let mut out = vec![0.0f32; 4];
         ring.pull(&mut out);
-        // Oldest kept frame is 4800-960, L/R alignment preserved.
-        assert_eq!(out, vec![3840.0, -3840.0, 3841.0, -3841.0]);
+        // Oldest kept frame is 4800-480, L/R alignment preserved.
+        assert_eq!(out, vec![4320.0, -4320.0, 4321.0, -4321.0]);
     }
 
     #[test]
