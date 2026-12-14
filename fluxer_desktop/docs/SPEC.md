@@ -908,7 +908,8 @@ Official bot only, app-running only, explicit mappings default none, bidirection
 - 修正（2026-12-14）: ブラックリストはスロット名指しの確認済みクラッシュ（plugin-crashed）のみ。読み込み／スキャン／ライセンス失敗と、 culprit を名指しできないエンジン異常終了では永続ブラックリスト化しない（理由表示・ドライ通過・再試行可）。既存の誤判定エントリは、エディタを開く／前面へ、またはピッカーで挿入・置換する明示操作でそのプラグイン分だけ解除して再試行し、解除した旨を表示する。設定の全解除も維持。ミキサーのスクロール（ホイール）による数値調整は全廃（フェーダー／パン／プリアンプ／内蔵パラメータ／EQ Q）し、ホイールはミキサー／インサート領域のスクロール専用。調整はドラッグ／キーボード／数値入力のみ。
 - 修正（2026-12-14）: Waves表示再監査＋深層ホスティング絶対ルール適用（環境変数フォルダ、setHostContext先行、実IHostApplication/IMessage/IAttributeList/IPlugInterfaceSupport、IConnectionPoint接続、IPlugFrame/キー/リサイズ、performEdit→IParameterChanges、メインのみバス有効化、ポップアップ無期限待ち、反復クラッシュのみブラックリスト、認証状態機械）。実Waves実機未検証。
 
-- 統合設定（2026-12-14）: 音声・ビデオタブ内に標準音声/ビデオ＋スタジオ節を単一表示。studioタブ型は互換エイリアスとして同タブを指す。マイクテスト最終出力モニター: Activity `micTestMonitor`（source mic-test）でエンジン起動＋MixバスPCM転送、レンダラはAudioWorkletで遅延再生しレベルも最終出力から計測。PCM未到達（2.5秒）/ブリッジ無しは標準マイクグラフへフォールバック。UIはテーマ変数のみ（ミキサー面除く）。
+- 統合設定（2026-12-14、同日訂正で逆方向）: スタジオタブ内に標準音声/ビデオ節（デバイス・マイクテスト・カメラ・画面共有品質・通話動作）＋スタジオ節を単一表示（`StudioSettingsTab`がホスト、`VoiceVideoSections`を内包）。デスクトップで別「音声・ビデオ」タブは出さず、voice_video型は互換エイリアスとしてスタジオタブへ着地（入口・検索・ディープリンク・セクション登録の正はstudio）。非デスクトップは従来の音声・ビデオタブ。マイクテスト最終出力モニター: Activity `micTestMonitor`（source mic-test）でエンジン起動＋MixバスPCM転送、レンダラはAudioWorkletで遅延再生しレベルも最終出力から計測。PCM未到達（2.5秒）/ブリッジ無しは標準マイクグラフへフォールバック。UIはテーマ変数のみ（ミキサー面除く）。
+- 音声処理カスタムのみ（2026-12-14）: `VoiceProcessingMode='custom'`単一。Focused voice／Direct inputの選択UI（設定ラジオ・通話ステータスのモーダル/ボタン・音声メニュー・モバイルボトムシート）、`VoiceSettings.voiceProcessingMode(ByDeviceLabel)`状態とコマンド、focused voice用ノイズゲートbackend一式（`noise_suppression/`、入力グラフのsuppression slot、backend診断・同期）、direct input時PTT無効化、speech/music contentHint、外部プロセッサ切替案内を削除。入力グラフは入力→カスタム音声検出ゲート→音量→ソフトクリップのみ。キャプチャ制約はechoCancellation/noiseSuppression/autoGainControl常時false（呼び出し側要求も無視）。移行: 旧`voiceProcessingMode(ByDeviceLabel)`は`voiceProcessingLegacyBackupV1`へ verbatim 保存してから削除し可逆、カスタム設定（VAD・ステレオ・PTT）は不変。診断は`processingMode:'custom'`固定。実機確認未了。
 - Discord mode speed: SwrCache (guilds 30s, channels/members 15s, overview 60s, history 10s), stale instant + background refresh, in-flight dedupe, per-guild/channel renderer cache, lazy full overview (events/webhooks/invites parallel on open), rate-limited prefetch on login/notification. Before: 3-6 REST per guild open; after: 0 within TTL. Real Discord timing unverified.
 
 - Waves診断: scan_pluginはsetHostContext後にcountClasses/getClassInfo（元index保持）で列挙のみ行いdiagnostics（shellPath/dllPath/countClasses/audioModuleCount/categories/hostContext/failedStage）を返す。StudioIpcはcache/force-rescan/timeout/blacklistMatchingを付加し設定UIに表示。zero classesを未認証と断定しない。スキャンキャッシュv2で旧形式破棄、シェル単体キャッシュ不使用。
@@ -935,3 +936,27 @@ Official bot only, app-running only, explicit mappings default none, bidirection
   エディタ保持中はアイドル停止しない、再起動予算枯渇後も明示操作で再起動。
   合成WaveShell単体テスト（IIDバイト列・Audio Module列挙・classId解決）追加。
   状態: 実装済み（単体テスト）、実プラグイン／実機確認は未了。
+- エディタが開かない不具合の修正（2026-12-14、読み込み修正後の実機報告）:
+  主因は2つ。(1) エンジンを `windowsHide: true` で起動していたため
+  `STARTF_USESHOWWINDOW`+`SW_HIDE` がエンジンの最初の `ShowWindow` に
+  適用され、エディタ窓は生成されても表示されなかった。エンジンを
+  GUIサブシステム化（コンソール窓なし、stdioパイプは不変）し、
+  起動・scan・list-audioとも `windowsHide: false` に統一。
+  (2) コンポーネント初期化が一時preloadスレッド上で行われ、その
+  スレッド終了＋`OleUninitialize` 後、別スレッドでコントローラ／
+  `createView`／`attached` を行っていた（VST3 GUIは生成スレッドを
+  捕捉する）。プラグイン毎の永続UIスレッド（STA＋メッセージポンプ）
+  がロード・initialize・コントローラ・ビュー・HWND・終了処理を
+  全て所有し、`process()` のみ音声スレッド。併せて: attach後に
+  明示 `ShowWindow`＋前面化＋`IsWindowVisible` 検証、保存位置を
+  仮想画面内へクランプ、attach後の `getSize` 再取得、resize外形換算、
+  Per-Monitor V2 DPI awareness、ゼロcontroller CID分離、失敗時も
+  コントローラを保持して再試行で二重生成しない、アイドル再構築で
+  開いているエディタを破棄しない、終了ackタイムアウトで音声ループを
+  止めない。診断: `editor-opened`（hwnd・visible・段階診断）と
+  `editor-failed`（stage=controller/create-view/platform-type/
+  create-window/attached/show-window/not-loaded等）をエンジン→
+  Electron→ミキサー警告バッジへ表示し、無言失敗を廃止。
+  合成テスト追加（controller CID・サイズ・位置クランプ、editor
+  イベント解析）。状態: 実装済み（単体テスト・Windows型検査）、
+  実プラグイン／実機確認は未了。
