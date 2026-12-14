@@ -112,12 +112,10 @@ describe('low-spec hooks', () => {
 		const settings = {
 			...defaultStudioProfile().settings,
 			qualityTier: 'high' as const,
-			meterFps: 5,
 			heavyEffectsOff: true,
 		};
 		const hooks = lowSpecHooks(settings);
-		// Stored 5 (older slower table / hand edit) does not pin the
-		// meters: the high tier rate applies, tier is the CPU guard.
+		// Meter fps is tier-owned fixed caps, not a profile setting.
 		expect(hooks.meterFps).toBe(60);
 		expect(hooks.animationsEnabled).toBe(false);
 		expect(hooks.decorativeEffects).toBe(false);
@@ -138,14 +136,13 @@ describe('low-spec hooks', () => {
 });
 
 describe('feedback cap across all gain stages (TS mirror)', () => {
-	const route = (id: string, fromId: string, toId: string, gainDb: number, preFader = false) => ({
+	const route = (id: string, fromId: string, toId: string, gainDb: number) => ({
 		id,
 		fromId,
 		toId,
 		gainDb,
 		enabled: true,
 		muted: false,
-		preFader,
 	});
 	const context = {
 		strips: [
@@ -163,10 +160,13 @@ describe('feedback cap across all gain stages (TS mirror)', () => {
 		expect(total).toBeLessThanOrEqual(-12 + 1e-9);
 	});
 
-	it('pre-fader sends exclude fader gain from the loop total', () => {
-		const routes = [route('r1', 'a', 'b', 0, true), route('r2', 'b', 'a', 0, true)];
+	it('legacy preFader is ignored: fader gain counts in the loop total', () => {
+		const routes = [
+			{...route('r1', 'a', 'b', 0), legacyPreFader: true},
+			{...route('r2', 'b', 'a', 0), legacyPreFader: true},
+		];
 		const gains = effectiveRouteGainsDb(routes, context);
-		const tap = 20 * Math.log10(2);
+		const tap = 12 + 20 * Math.log10(2);
 		const total = (gains.get('r1') ?? 0) + (gains.get('r2') ?? 0) + 2 * tap;
 		expect(total).toBeCloseTo(-12, 5);
 	});
@@ -191,7 +191,7 @@ describe('render-loopback self-capture', () => {
 		const profile = defaultStudioProfile();
 		const problems = validateRouting({
 			...profile,
-			routes: routes.map((r) => ({...r, preFader: false, followMainPan: true, pan: 0})),
+			routes: routes.map((r) => ({...r, followMainPan: true, pan: 0})),
 			dawShare: {...profile.dawShare, inputKind: 'wasapi-loopback'},
 		});
 		expect(problems.some((p) => p.kind === 'render-loopback-self-capture')).toBe(true);
