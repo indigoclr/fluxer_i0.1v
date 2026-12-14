@@ -4,10 +4,10 @@
  * Fluxer-style channel grouping for Discord mode, mirroring
  * `organizeChannels` in the main channel list: the uncategorised
  * root group first, then each category in Discord position order.
- * Inside a group the Discord position order is reflected exactly
- * (text and voice interleaved as positioned on Discord, never
- * re-sorted by kind or name). Names only ever reach the UI; ids are
- * grouping keys, never labels.
+ * Inside every group (root included) text channels come before
+ * voice channels, matching Fluxer; within each kind the Discord
+ * position order is reflected exactly. Names only ever reach the
+ * UI; ids are grouping keys, never labels.
  */
 
 export interface DiscordChannelLike {
@@ -23,7 +23,7 @@ export interface DiscordChannelGroup<T extends DiscordChannelLike> {
 	id: string;
 	/** Category display name; null for the root group (no header). */
 	name: string | null;
-	/** Exact Discord position order, text and voice interleaved. */
+	/** Fluxer order: text channels first, then voice; Discord position within each kind. */
 	channels: Array<T>;
 	textChannels: Array<T>;
 	voiceChannels: Array<T>;
@@ -55,9 +55,11 @@ export function groupDiscordChannels<T extends DiscordChannelLike>(
 			channel.parentId != null && categoryIds.has(channel.parentId)
 				? groups.get(channel.parentId)!
 				: root;
-		group.channels.push(channel);
 		if (channel.kind === 'text') group.textChannels.push(channel);
 		else group.voiceChannels.push(channel);
+	}
+	for (const group of groups.values()) {
+		group.channels = [...group.textChannels, ...group.voiceChannels];
 	}
 	return [root, ...categories.map((category) => groups.get(category.id)!)];
 }
