@@ -55,3 +55,33 @@ describe('SwrCache expire (soft invalidation)',()=>{
   expect(cache.peek('overview:1:core')).toBeUndefined();
  });
 });
+describe('SwrCache LRU cap + generation cleanup + limit normalization',()=>{
+ it('evicts least-recently-used entries beyond the cap',async()=>{
+  const cache=new SwrCache<number>(()=>0,3);
+  for(const k of ['a','b','c']) await cache.get(k,10000,async()=>k.length);
+  await cache.get('a',10000,async()=>99); // touch a -> b is LRU
+  await cache.get('d',10000,async()=>4);
+  expect(cache.size).toBe(3);
+  expect(cache.peek('b')).toBeUndefined();
+  expect(cache.peek('a')).toBe(1);
+  expect(cache.peek('d')).toBe(4);
+ });
+ it('invalidate of idle keys leaves no generation bookkeeping',async()=>{
+  const cache=new SwrCache<number>(()=>0);
+  for(let i=0;i<50;i++) cache.invalidate(`messages:${i}:`);
+  expect(cache.generationCount).toBe(0);
+  await cache.get('x',10000,async()=>1);
+  cache.invalidate('x');
+  expect(cache.generationCount).toBe(0);
+  expect(cache.peek('x')).toBeUndefined();
+ });
+ it('normalizes non-finite/negative TTLs instead of poisoning freshness',async()=>{
+  let now=0;const cache=new SwrCache<number>(()=>now);let loads=0;
+  const loader=async()=>++loads;
+  expect(await cache.get('k',Number.NaN,loader)).toBe(1);
+  now=10; // ttl normalized to 0: stale served, background refresh
+  expect(await cache.get('k',-5,loader)).toBe(1);
+  await new Promise((r)=>setTimeout(r,0));
+  expect(loads).toBe(2);
+ });
+});
