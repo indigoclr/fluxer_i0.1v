@@ -23,6 +23,7 @@ import {
 	type ScreenShareCodecProfileEntry,
 	type ScreenShareCodecRanking,
 } from '@app/features/voice/utils/ScreenShareCodecSelection';
+import {getLowSpecHooks} from '@app/features/voice/studio/LowSpecCaps';
 import {isH264SoftwareClamped} from '@app/features/voice/utils/ScreenShareOptions';
 import {getProbedVideoDecoderExclusionsSync} from '@app/features/voice/utils/VideoDecoderCapabilities';
 import type {TrackPublishDefaults, TrackPublishOptions} from 'livekit-client';
@@ -530,10 +531,23 @@ export function getCameraPublishCodecPolicy(): VideoPublishCodecPolicy {
 
 export function buildCameraPublishOptions(codec?: VideoCodec): TrackPublishOptions {
 	const policy = codec ? resolveVideoPublishCodecPolicy(codec) : getCameraPublishCodecPolicy();
+	// Low-spec tier caps the actual camera encode (bitrate/fps) and
+	// simulcast layering, not only the capture size.
+	const hooks = getLowSpecHooks();
 	return {
 		videoCodec: policy.primary,
 		backupCodec: policy.backupCodec,
 		...(policy.backupCodec ? {backupCodecPolicy: BackupCodecPolicy.SIMULCAST} : {}),
+		...(hooks
+			? {
+					videoEncoding: {
+						maxBitrate: hooks.videoBitrateKbps * 1000,
+						maxFramerate: hooks.sceneFps,
+						priority: 'high' as const,
+					},
+					simulcast: hooks.simulcastLayers > 1,
+				}
+			: {}),
 	};
 }
 
