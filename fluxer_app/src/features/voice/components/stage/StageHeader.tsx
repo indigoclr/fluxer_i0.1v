@@ -105,7 +105,7 @@ function openVoiceVideoSettings(): void {
 		modal(
 			() => (
 				<UserSettingsModal
-					initialTab="voice_video"
+					initialTab="studio"
 					data-flx="voice.stage.stage-header.open-voice-video-settings.user-settings-modal"
 				/>
 			),
