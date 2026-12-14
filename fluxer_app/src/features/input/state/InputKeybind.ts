@@ -1039,14 +1039,6 @@ const getDefaultKeybinds = (i18n: KeybindLabelI18n): ReadonlyArray<KeybindConfig
 			section: 'studio',
 		},
 		{
-			action: 'studio_mixer_group_clutch',
-			label: 'ミキサー内: グループ一時解除',
-			combo: {key: ''},
-			shortcutDisplayText: 'Ctrlホールド',
-			informationalOnly: true,
-			section: 'studio',
-		},
-		{
 			action: 'studio_mixer_meter',
 			label: 'ミキサー内: メーター消去／ワイド切替',
 			combo: {key: ''},
