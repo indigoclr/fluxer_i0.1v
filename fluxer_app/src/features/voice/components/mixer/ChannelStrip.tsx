@@ -1036,6 +1036,7 @@ export interface ChannelStripProps {
 	onDuplicateInsert?: (index: number) => void;
 	onCopyInsert?: (fromIndex: number, toIndex: number) => void;
 	onOpenInsertEditor?: (index: number) => void;
+	onCloseInsertEditor?: (index: number) => void;
 	/** Built-in parameter edit from the mixer popover (persisted+undo). */
 	onInsertParamChange?: (index: number, key: string, value: number | boolean) => void;
 	/** Warning texts: shown only inside the ! badge popover. */
@@ -1722,6 +1723,7 @@ export function ChannelStrip(props: ChannelStripProps) {
 						<button type="button" role="menuitem" className={clsx(styles.menuItem, styles.menuItemDanger)} autoFocus onClick={() => {props.onRemoveInsert?.(insertMenu.index); setInsertMenu(null);}}>No Insert</button>
 						{props.inserts[insertMenu.index]?.inactive && <div className={styles.stateLine}>OFF</div>}
 						<button type="button" role="menuitem" className={styles.menuItem} onClick={(e) => {const idx = insertMenu.index; setInsertMenu(null); if (props.inserts[idx]?.builtinKind != null) {setParamAnchor(anchorFor(e.currentTarget, 288, 460)); setParamIndex(idx);} else props.onOpenInsertEditor?.(idx);}}>Params</button>
+						{props.inserts[insertMenu.index]?.builtinKind == null && <button type="button" role="menuitem" className={styles.menuItem} onClick={() => {props.onCloseInsertEditor?.(insertMenu.index); setInsertMenu(null);}}>ポップアップを閉じる</button>}
 						<button type="button" role="menuitem" className={styles.menuItem} onClick={() => {props.inserts[insertMenu.index]?.onToggle?.(); setInsertMenu(null);}}>{props.inserts[insertMenu.index]?.bypassed ? 'バイパス解除' : 'バイパス'}</button>
 						<button type="button" role="menuitem" className={styles.menuItem} onClick={() => {props.inserts[insertMenu.index]?.onToggleActive?.(); setInsertMenu(null);}}>{props.inserts[insertMenu.index]?.inactive ? 'Active' : 'Inactive'}</button>
 						<button type="button" role="menuitem" className={styles.menuItem} onClick={(e) => openInsertPicker(insertMenu.index, 'replace', e.currentTarget)}>Replace</button>
@@ -2772,6 +2774,7 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 						onReplaceInsert={isVoice ? (index, choiceId) => {const slot = makeSlot(choiceId); if (slot == null) return; edit((draft) => {const slots = draft.voiceFx.vst3Slots ?? []; if (slots[index]) slots[index] = {...slot, bypassed: slots[index].bypassed, enabled: slots[index].enabled};}, true);} : undefined}
 						onRemoveInsert={isVoice ? (index) => edit((draft) => {const slots = draft.voiceFx.vst3Slots ?? []; removeInsertAt(slots, index, makeEmptySlot);}, true) : undefined}
 						onDuplicateInsert={isVoice ? (index) => edit((draft) => {const slots = draft.voiceFx.vst3Slots ?? []; const src = slots[index]; if (src == null || isEmptyInsertSlot(src)) return; const copy = {...JSON.parse(JSON.stringify(src)), id: `slot-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`}; const nextEmpty = slots.findIndex((x, i) => i > index && isEmptyInsertSlot(x)); placeInsertAt(slots, nextEmpty >= 0 ? nextEmpty : index + 1, copy, makeEmptySlot);}, true) : undefined}
+						onCloseInsertEditor={isVoice ? (index) => {const slot = vst3Slots[index]; if (slot == null) return; const api = (window as unknown as {fluxerStudio?: {closeEditor?: (id: string) => Promise<unknown>}}).fluxerStudio; void api?.closeEditor?.(slot.id);} : undefined}
 						onOpenInsertEditor={isVoice ? (index) => {const slot = vst3Slots[index]; if (slot == null) return; if (slot.builtinKind != null || isEmptyInsertSlot(slot)) return; const api = (window as unknown as {fluxerStudio?: {openEditor?: (id: string) => Promise<{ok: boolean; error?: string}>}}).fluxerStudio; if (api?.openEditor == null) {setEditorNote('エディタはデスクトップ版でのみ開けます。'); return;} void api.openEditor(slot.id).then((r) => setEditorNote(r.ok ? null : `エディタを開けませんでした: ${r.error ?? 'エンジン停止中／未ロードの可能性'}`)).catch((e) => setEditorNote(`エディタを開けませんでした: ${e instanceof Error ? e.message : String(e)}`));} : undefined}
 						onInsertParamChange={isVoice ? (index, key, value) => edit((draft) => {const target = (draft.voiceFx.vst3Slots ?? [])[index]; if (target == null || target.builtinKind == null) return; target.builtinParams = {...builtinInsertDefaults(target.builtinKind), ...target.builtinParams, [key]: value};}) : undefined}
 						warnings={[...(silenceLine != null && isVoice ? [silenceLine] : []), ...(ioInputNote != null ? [ioInputNote] : [])]}
