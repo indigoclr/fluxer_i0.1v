@@ -175,6 +175,54 @@ describe('routing validation', () => {
 		);
 	});
 
+	it('audio share designated output: legacy inherits first DAW output, explicit clear stays', () => {
+		const base = defaultStudioProfile();
+		const {audioShareOutput: _absent, ...legacySettings} = base.settings;
+		const legacy = {
+			...base,
+			settings: {...legacySettings, audioShareEnabled: true},
+			dawShare: {
+				...base.dawShare,
+				inputs: [
+					{
+						id: '{render-1}',
+						group: 'render-loopback' as const,
+						inputKind: 'wasapi-loopback' as const,
+						name: 'Speakers',
+						deviceId: '{render-1}',
+						targetProcessId: null,
+						targetProcessName: null,
+					},
+				],
+			},
+		};
+		const migrated = migrateStudioProfile(legacy);
+		expect(migrated.settings.audioShareOutput).toMatchObject({id: '{render-1}', name: 'Speakers'});
+		// Explicitly cleared designation is not re-inherited.
+		const cleared = migrateStudioProfile({
+			...legacy,
+			settings: {...legacy.settings, audioShareOutput: null},
+		});
+		expect(cleared.settings.audioShareOutput).toBeNull();
+		// A saved designation survives independently of mixer inputs.
+		const designated = migrateStudioProfile({
+			...legacy,
+			settings: {
+				...legacy.settings,
+				audioShareOutput: {
+					id: 'process:200:DAW.exe',
+					group: 'process-loopback' as const,
+					inputKind: 'wasapi-process-loopback' as const,
+					name: 'DAW',
+					deviceId: null,
+					targetProcessId: 200,
+					targetProcessName: 'DAW.exe',
+				},
+			},
+		});
+		expect(designated.settings.audioShareOutput).toMatchObject({name: 'DAW', targetProcessId: 200});
+	});
+
 	it('flags cycles, duplicates and DAW into the voice destination', () => {
 		const profile: StudioProfile = {
 			...defaultStudioProfile(),
