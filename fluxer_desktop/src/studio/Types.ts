@@ -15,6 +15,9 @@ import type {QualityTier} from '@electron/studio/QualityTier';
 
 export const STUDIO_PROFILE_VERSION = 1;
 
+/** Master insert capacity: exactly 5 slots (display and engine). */
+export const MASTER_INSERT_CAPACITY = 5;
+
 export type StudioSourceKind =
 	'voice-mic' | 'daw-share' | 'display' | 'window' | 'application-audio' | 'system-audio' | 'camera' | 'microphone';
 
@@ -36,7 +39,11 @@ export interface StudioSource {
 	readonly inputKind?: DawShareInputKind;
 	readonly targetProcessId?: number | null;
 	readonly targetProcessName?: string | null;
-	/** Receiver-visible track name when published as its own track. */
+	/** Last selected capture device display name (device identity only;
+	 * never the strip display name nor the publish track name). */
+	readonly deviceName?: string | null;
+	/** Receiver-visible track name when published as its own track.
+	 * '' = fall back to the display name (`name`) at publish time. */
 	readonly trackName: string;
 	readonly trackEnabled: boolean;
 }
@@ -59,9 +66,12 @@ export interface ChannelStrip {
 	 * centre attenuation of old profiles); absent = 0 dB balance law
 	 * so new dual defaults L100/R100 are unity. */
 	readonly legacyPanDepthDb?: number;
-	readonly monitor: boolean;
-	readonly monitorGainDb: number;
-	readonly busAssignment: 'voice' | 'mix' | 'discord' | 'monitor';
+	/** Legacy dead editors, migration source only: monitor/busAssignment
+	 * are converted to routes (local-monitor / main-output route) by
+	 * ProfileStore and dropped. Live state is `routes` only. */
+	readonly monitor?: boolean;
+	readonly monitorGainDb?: number;
+	readonly busAssignment?: 'voice' | 'mix' | 'discord' | 'monitor';
 	/**
 	 * Built-in input preamp (always present, not removable): linear
 	 * gain 0-200%, default/unity 100% (50%=-6.0 dB, 150%=+3.5 dB,
@@ -135,6 +145,9 @@ export interface Route {
 	/** -1 (full left) .. 0 (centre) .. 1 (full right). */
 	readonly pan?: number;
 	readonly muted?: boolean;
+	/** True for the strip/bus main-output assignment (I/O selector).
+	 * Sends are routes without this flag; at most one per fromId. */
+	readonly mainOutput?: boolean;
 }
 
 export interface SceneSourcePlacement {
@@ -156,8 +169,8 @@ export interface Scene {
  * Legacy always-on processor list. The only always-on strip processors
  * are now the input/output preamps; the gate is an optional built-in
  * insert (builtinKind 'gate', below) like the EQ / compressor /
- * limiter. This list is retained so older profiles keep loading; new
- * profiles leave it empty.
+ * limiter. This list is retained so older profiles keep loading and
+ * round-trip unchanged; new profiles do not generate it at all.
  */
 export type VoiceFxProcessorKind = 'gate';
 
@@ -527,8 +540,12 @@ export function eqResponseDb(
 }
 
 export interface VoiceFxChain {
-	readonly inputDeviceId: string | null;
-	readonly processors: ReadonlyArray<VoiceFxProcessor>;
+	/** Legacy mic endpoint mirror: preserved when present (the mixer
+	 * I/O selector still reads/writes it), absent in new profiles
+	 * until a device is explicitly selected. */
+	readonly inputDeviceId?: string | null;
+	/** Legacy always-on processors; preserved, never generated. */
+	readonly processors?: ReadonlyArray<VoiceFxProcessor>;
 	readonly vst3Slots: ReadonlyArray<Vst3PluginSlot>;
 	readonly dryWet: number;
 	readonly bypassed: boolean;
@@ -579,7 +596,7 @@ export interface DawShareConfig {
 	readonly inputs?: ReadonlyArray<ShareInputSelection>;
 }
 
-export interface DiscordBridgeConfig {
+export interface DiscordBotConfig {
 	readonly applicationId: string | null;
 	readonly guildId: string | null;
 	readonly voiceChannelId: string | null;
@@ -594,11 +611,22 @@ export interface DiscordBridgeConfig {
 	 * Presence itself is fixed invisible and is NOT a setting.
 	 */
 	readonly notificationsEnabled?: boolean;
+	/**
+	 * Startup auto-login (default true), separate from notification
+	 * delivery: notifications OFF only stops badge/toast delivery, and
+	 * auto-login OFF only stops the startup Gateway login (manual
+	 * login still receives notifications while logged in). Absent in
+	 * legacy profiles = derived from notificationsEnabled on migration
+	 * so existing behaviour is preserved.
+	 */
+	readonly autoLoginEnabled?: boolean;
 }
 
 export interface StudioSettings {
-	/** Internal processing is always 48 kHz stereo; this is the device rate preference. */
-	readonly deviceSampleRate: 'auto' | 44100 | 48000 | 96000;
+	/** Legacy device-rate preference. Internal processing is always
+	 * 48 kHz stereo and the device rate is followed, so this is
+	 * preserved for compatibility but never generated or read. */
+	readonly deviceSampleRate?: 'auto' | 44100 | 48000 | 96000;
 	readonly publishSeparateTracks: boolean;
 	readonly musicPreset: boolean;
 	readonly latencyCompensationMs: number;
@@ -613,19 +641,19 @@ export interface StudioSettings {
 	readonly videoBitrateKbps: number;
 	readonly audioBitrateKbps: number;
 	readonly dawChannelPairStart: number;
-	readonly discordGainDb: number;
-	readonly voiceFxDryWet: number;
-	readonly voiceFxBypassed: boolean;
+	// Discord send gain lives only in discord.gainDb and chain
+	// Dry/Wet + bypass only in voiceFx.dryWet / voiceFx.bypassed
+	// (legacy settings.* copies are migrated and dropped).
 	/**
 	 * Legacy strip-gate settings, kept only as the migration source for
 	 * the gate insert. Ignored once gateInsertMigrated is true; the
 	 * gate insert's own builtinParams are authoritative from then on.
 	 */
-	readonly gateEnabled: boolean;
-	readonly gateThresholdDb: number;
-	readonly gateAttackMs: number;
-	readonly gateHoldMs: number;
-	readonly gateReleaseMs: number;
+	readonly gateEnabled?: boolean;
+	readonly gateThresholdDb?: number;
+	readonly gateAttackMs?: number;
+	readonly gateHoldMs?: number;
+	readonly gateReleaseMs?: number;
 	/**
 	 * True once the legacy strip gate has been migrated to a gate
 	 * insert (or the profile was created after that change, with no
@@ -638,21 +666,26 @@ export interface StudioSettings {
 	readonly panDepthDb?: number;
 	readonly masterGainDb: number;
 	readonly masterMuted: boolean;
-	/** Legacy master balance trim. Pro Tools master faders have no pan
-	 * knob, so the mixer shows none; this value is preserved (sound
-	 * unchanged) and editable/resettable in Settings only. */
-	readonly masterPan: number;
+	/**
+	 * Migration backup of the removed master pan. Master pan no
+	 * longer exists in UI/settings/engine and this value is never
+	 * applied (master image is always neutral); it is stored only
+	 * so the removal stays reversible / auditable. Absent in new
+	 * profiles.
+	 */
+	readonly legacyMasterPan?: number;
 	/** Master Solo Safe: master stays audible while strips are soloed. */
 	readonly masterSoloSafe: boolean;
 	/** Master output preamp percent 0-200 (master has no input preamp). */
 	readonly masterOutputPreampPercent: number;
-	/** Legacy mixerShow* section-visibility fields: kept for profile
-	 * compatibility only and ignored (all sections always shown, bank
-	 * scrolls). mixerNarrow is live, shared by panel and settings tab. */
-	readonly mixerShowInserts: boolean;
-	readonly mixerShowSends: boolean;
-	readonly mixerShowIo: boolean;
-	readonly mixerShowState: boolean;
+	/** Legacy mixerShow* section-visibility fields: preserved when
+	 * present for profile compatibility and ignored (all sections
+	 * always shown, bank scrolls); never generated. mixerNarrow is
+	 * live, shared by panel and settings tab. */
+	readonly mixerShowInserts?: boolean;
+	readonly mixerShowSends?: boolean;
+	readonly mixerShowIo?: boolean;
+	readonly mixerShowState?: boolean;
 	readonly mixerNarrow: boolean;
 	/** Metering point: 'pre' = post-insert/pre-fader, 'post' = what the output receives. */
 	readonly mixerMeterMode: 'pre' | 'post';
@@ -663,24 +696,33 @@ export interface StudioSettings {
 	readonly mixerBottomCollapsed: boolean;
 	readonly mixerWideMeters: boolean;
 	readonly mixerWindowConfigs: ReadonlyArray<{narrow: boolean; wideMeters: boolean; meterMode: 'pre'|'post'; peakHold: '3s'|'infinite'|'none'; heightPx: number; bottomCollapsed: boolean} | null>;
+	/** VCA true offset (dB) per group; member gainDb is NOT rewritten.
+	 * The engine adds this offset to grouped strips. */
 	readonly mixerVcaGainDb: Readonly<Record<string, number>>;
-	readonly mixerFrozenInsertEnabled: ReadonlyArray<boolean> | null;
-	readonly mixerPresets: ReadonlyArray<{name: string; stripsJson: string}>;
+	/** True once legacy VCA double-save (offset + member rewrite) has
+	 * been unwound; absent in old profiles triggers the unwind. */
+	readonly mixerVcaOffsetMigrated?: boolean;
+	/** Freeze snapshot keyed by slotId (reorder-safe); null = not frozen. */
+	readonly mixerFrozenInsertEnabled: Readonly<Record<string, boolean>> | null;
+	readonly mixerPresets: ReadonlyArray<{name: string; stripsJson: string; mixerJson?: string}>;
 	readonly maxTracks: number;
 	readonly trackFallback: 'mix' | 'none';
 	readonly stereoTestLeftHz: number;
 	readonly stereoTestRightHz: number;
 	readonly stereoTestLevel: number;
 	readonly stereoSeparationDb: number;
-	/** Screen share (one-window): region crop is wired; screenShareAppAudio is consumed by the share start flow (OFF forces
-	 * video-only); screenShareSceneSource selection is saved but scene
-	 * composite publish is NOT yet wired. */
+	/** Screen share (one-window): region crop is wired;
+	 * screenShareSceneSource selection is saved but scene composite
+	 * publish is NOT yet wired. */
 	readonly screenShareRegionEnabled: boolean;
 	readonly screenShareRegionX: number;
 	readonly screenShareRegionY: number;
 	readonly screenShareRegionWidth: number;
 	readonly screenShareRegionHeight: number;
-	readonly screenShareAppAudio: boolean;
+	/** Legacy app-audio mirror: the standard shareAppAudio setting is
+	 * the single source. A legacy OFF is folded into it by the share
+	 * picker and the field then dropped; never generated. */
+	readonly screenShareAppAudio?: boolean;
 	readonly screenShareSceneSource: boolean;
 	/** Audio share: separate slot from screen share (audio-only). */
 	readonly audioShareEnabled: boolean;
@@ -707,10 +749,20 @@ export interface StudioSettings {
 	readonly pluginEditorAlwaysOnTop?: boolean;
 	/** Remembered popup position per slot id. */
 	readonly pluginEditorPositions?: Readonly<Record<string, {x: number; y: number}>>;
+	/**
+	 * UI layout state migrated from renderer localStorage so it
+	 * travels with the portable profile. localStorage remains only
+	 * the synchronous startup cache/mirror.
+	 */
+	readonly uiState?: {
+		readonly mixerOpen?: boolean;
+		readonly studioSeen?: boolean;
+		readonly discordCollapsedCategories?: ReadonlyArray<string>;
+		readonly discordDetailsOpen?: Readonly<Record<string, boolean>>;
+	};
 }
 
 export const DEFAULT_STUDIO_SETTINGS: StudioSettings = {
-	deviceSampleRate: 'auto',
 	publishSeparateTracks: true,
 	musicPreset: true,
 	latencyCompensationMs: 0,
@@ -725,14 +777,6 @@ export const DEFAULT_STUDIO_SETTINGS: StudioSettings = {
 	videoBitrateKbps: 6000,
 	audioBitrateKbps: 320,
 	dawChannelPairStart: 0,
-	discordGainDb: 0,
-	voiceFxDryWet: 1,
-	voiceFxBypassed: false,
-	gateEnabled: true,
-	gateThresholdDb: -45,
-	gateAttackMs: 2,
-	gateHoldMs: 100,
-	gateReleaseMs: 150,
 	// Default false: settings alone do not claim the migration ran.
 	// defaultStudioProfile() overrides this to true (new profile, no
 	// gate), and ProfileStore sets it true after migrating an old one.
@@ -740,13 +784,8 @@ export const DEFAULT_STUDIO_SETTINGS: StudioSettings = {
 	panDepthDb: -3,
 	masterGainDb: 0,
 	masterMuted: false,
-	masterPan: 0,
 	masterSoloSafe: true,
 	masterOutputPreampPercent: 100,
-	mixerShowInserts: true,
-	mixerShowSends: true,
-	mixerShowIo: true,
-	mixerShowState: true,
 	mixerNarrow: false,
 	mixerMeterMode: 'post',
 	mixerPeakHold: '3s',
@@ -755,6 +794,7 @@ export const DEFAULT_STUDIO_SETTINGS: StudioSettings = {
 	mixerWideMeters: false,
 	mixerWindowConfigs: [],
 	mixerVcaGainDb: {},
+	mixerVcaOffsetMigrated: false,
 	mixerFrozenInsertEnabled: null,
 	mixerPresets: [],
 	maxTracks: 8,
@@ -768,7 +808,6 @@ export const DEFAULT_STUDIO_SETTINGS: StudioSettings = {
 	screenShareRegionY: 0,
 	screenShareRegionWidth: 1280,
 	screenShareRegionHeight: 720,
-	screenShareAppAudio: true,
 	screenShareSceneSource: false,
 	audioShareEnabled: false,
 	audioShareDestination: 'fluxer',
@@ -788,6 +827,11 @@ export const DEFAULT_STUDIO_SETTINGS: StudioSettings = {
 
 export interface StudioProfile {
 	readonly version: typeof STUDIO_PROFILE_VERSION;
+	/** Monotonic save revision, bumped by the main process on every
+	 * persisted change. Partial updates carry the base revision they
+	 * diffed against; a stale whole-profile save is rejected instead
+	 * of reverting another surface's edits. */
+	readonly revision: number;
 	readonly sources: ReadonlyArray<StudioSource>;
 	readonly strips: ReadonlyArray<ChannelStrip>;
 	readonly buses: ReadonlyArray<StereoBus>;
@@ -795,15 +839,33 @@ export interface StudioProfile {
 	readonly scenes: ReadonlyArray<Scene>;
 	readonly activeSceneId: string | null;
 	readonly voiceFx: VoiceFxChain;
+	/**
+	 * Master insert chain: exactly 5 slots max (display and engine
+	 * capacity), built-in + external VST3 mixed in the same insert
+	 * system as the voice chain (picker / No Insert / bypass /
+	 * deactivate / reorder / params / editor). Signal order per
+	 * destination: strips/buses sends -> destination sum -> master
+	 * mute/fader -> master inserts -> master output preamp ->
+	 * output. Migrated profiles start empty.
+	 */
+	readonly masterInserts: ReadonlyArray<Vst3PluginSlot>;
 	readonly dawShare: DawShareConfig;
-	readonly discord: DiscordBridgeConfig;
-	readonly sampleRate: number;
+	readonly discord: DiscordBotConfig;
+	/** Legacy profile sample rate: internal processing is always
+	 * 48 kHz; preserved when present, never generated or read. */
+	readonly sampleRate?: number;
 	/** Crashed-plugin blacklist (classId|module keys; legacy classId/path), persisted. */
 	readonly vst3Blacklist: ReadonlyArray<string>;
 	/** Confirmed-crash strike count per blacklist key. Only repeated
 	 * crashes (>=2) blacklist; unauthorized/popup/timeout never do. */
 	readonly vst3CrashStrikes?: Readonly<Record<string, number>>;
 	readonly settings: StudioSettings;
+}
+
+/** Every insert slot (voice chain + master chain), for editor /
+ * blacklist / crash handling that must not miss master slots. */
+export function allInsertSlots(profile: Pick<StudioProfile, 'voiceFx' | 'masterInserts'>): Array<Vst3PluginSlot> {
+	return [...profile.voiceFx.vst3Slots, ...(profile.masterInserts ?? [])];
 }
 
 export function defaultStudioProfile(): StudioProfile {
@@ -845,38 +907,38 @@ export function defaultStudioProfile(): StudioProfile {
 	];
 	return {
 		version: STUDIO_PROFILE_VERSION,
+		revision: 0,
 		sources: [voiceMic, dawShare],
 		strips: [
-			{sourceId: voiceMic.id, gainDb: 0, muted: false, solo: false, pan: 0, monitor: false, monitorGainDb: 0, busAssignment: 'mix', preampPercent: 100, outputPreampPercent: 100},
-			{sourceId: dawShare.id, gainDb: 0, muted: false, solo: false, pan: 0, panLeft: -1, panRight: 1, monitor: false, monitorGainDb: 0, busAssignment: 'mix', preampPercent: 100, outputPreampPercent: 100},
+			{sourceId: voiceMic.id, gainDb: 0, muted: false, solo: false, pan: 0, preampPercent: 100, outputPreampPercent: 100},
+			{sourceId: dawShare.id, gainDb: 0, muted: false, solo: false, pan: 0, panLeft: -1, panRight: 1, preampPercent: 100, outputPreampPercent: 100},
 		],
 		buses: [liveBus, ...extraBuses],
 		// Voice Mic goes to the Fluxer call only. DAW Share goes to the live
 		// bus only and is never mixed into the voice mic bus by default.
 		routes: [
-			{id: 'route-voice-mic-call', fromId: voiceMic.id, toId: 'fluxer-voice', enabled: true, gainDb: 0},
-			{id: 'route-daw-live', fromId: dawShare.id, toId: liveBus.id, enabled: true, gainDb: 0},
-			{id: 'route-live-fluxer', fromId: liveBus.id, toId: 'fluxer-live', enabled: true, gainDb: 0},
+			{id: 'route-voice-mic-call', fromId: voiceMic.id, toId: 'fluxer-voice', enabled: true, gainDb: 0, mainOutput: true},
+			{id: 'route-daw-live', fromId: dawShare.id, toId: liveBus.id, enabled: true, gainDb: 0, mainOutput: true},
+			{id: 'route-live-fluxer', fromId: liveBus.id, toId: 'fluxer-live', enabled: true, gainDb: 0, mainOutput: true},
 			{id: 'route-live-discord', fromId: liveBus.id, toId: 'discord-bot', enabled: false, gainDb: 0},
 		],
 		scenes: [{id: 'scene-main', name: 'Main', placements: []}],
 		activeSceneId: 'scene-main',
 		voiceFx: {
-			inputDeviceId: null,
 			// New profiles have no gate: the gate is an optional insert
-			// the user adds, not an always-on strip processor.
-			processors: [],
+			// the user adds, not an always-on strip processor. Legacy
+			// inputDeviceId/processors are not generated.
 			vst3Slots: [],
 			dryWet: 1,
 			bypassed: false,
 		},
+		masterInserts: [],
 		dawShare: {inputDeviceIds: [], inputKind: 'asio-loopback', deviceId: null, channelPair: [0, 1], targetProcessId: null, targetProcessName: null, inputs: []},
-		discord: {applicationId: null, guildId: null, voiceChannelId: null, tokenSecretName: 'discord-bot-token', gainDb: 0, notificationsEnabled: true},
-		sampleRate: 48000,
+		discord: {applicationId: null, guildId: null, voiceChannelId: null, tokenSecretName: 'discord-bot-token', gainDb: 0, notificationsEnabled: true, autoLoginEnabled: true},
 		vst3Blacklist: [],
 		vst3CrashStrikes: {},
 		// Born migrated: no legacy strip gate to convert, and the gate
 		// insert must not be auto-added on first load.
-		settings: {...DEFAULT_STUDIO_SETTINGS, gateInsertMigrated: true},
+		settings: {...DEFAULT_STUDIO_SETTINGS, gateInsertMigrated: true, mixerVcaOffsetMigrated: true},
 	};
 }
