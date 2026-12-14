@@ -15,6 +15,8 @@ const VOICE_CALL_FULLSCREEN_ALLOWED_ACTIONS = new Set<KeybindCommand>([
 	'voice_toggle_vad',
 	'voice_toggle_camera',
 	'voice_disconnect',
+	'studio_toggle_mixer',
+	'studio_toggle_discord_mode',
 ]);
 export const isKeybindAllowedDuringVoiceCallFullscreen = (action: KeybindCommand): boolean =>
 	VOICE_CALL_FULLSCREEN_ALLOWED_ACTIONS.has(action);
