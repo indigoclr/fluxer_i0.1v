@@ -58,9 +58,9 @@ describe('feedback cap: longer cycles and parallel routes (TS mirror)', () => {
 				inputKind: 'wasapi-loopback',
 				inputs: [{inputKind: 'wasapi-loopback'}],
 			},
-			settings: {masterGainDb: 12, masterOutputPreampPercent: 200},
+			settings: {masterGainDb: 12}, // legacy output preamp ignored
 		});
-		const downstream = 18 + 12 + 12 + 20 * Math.log10(2);
+		const downstream = 18 + 12 + 12; // legacy output preamp ignored
 		expect((gains.get('r1') ?? 0) + downstream).toBeLessThanOrEqual(
 			FEEDBACK_LOOP_GAIN_CAP_DB + 0.01,
 		);
