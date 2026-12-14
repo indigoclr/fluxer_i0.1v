@@ -66,9 +66,9 @@ export const studioSections: ReadonlyArray<SectionDefinition> = [
 	),
 	studioSection(
 		'studio-tracks',
-		msg({message: '出力・トラック割当', comment: 'Studio settings section label.'}),
-		msg({message: '共有先・トラック・送信。', comment: 'Settings section description. One-line summary.'}),
-		['出力', 'output', 'トラック', 'track', 'オーディオ共有', 'audio share', '共有先', 'ステレオ確認', 'stereo'],
+		msg({message: '出力（Master OUT）', comment: 'Studio settings section label.'}),
+		msg({message: 'Master OUTはFluxerとDiscordへ同時出力。', comment: 'Settings section description. One-line summary.'}),
+		['出力', 'output', 'トラック', 'track', 'オーディオ共有', 'audio share', 'Master', 'Discord', 'ステレオ確認', 'stereo'],
 	),
 	studioSection(
 		'studio-discord',
