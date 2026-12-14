@@ -20,8 +20,6 @@ export interface ResolvedVoiceProcessing {
 	stereoCapture: boolean;
 }
 
-export const DEFAULT_VOICE_PROCESSING_MODE: VoiceProcessingMode = 'custom';
-
 export function resolveVoiceProcessing(stereoPreferred: boolean): ResolvedVoiceProcessing {
 	return {
 		mode: 'custom',
