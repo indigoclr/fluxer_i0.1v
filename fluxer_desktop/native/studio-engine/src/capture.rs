@@ -10,6 +10,26 @@ use std::sync::{Arc, Mutex};
 
 pub type EventSink = Arc<dyn Fn(serde_json::Value) + Send + Sync>;
 
+/// Latency budget (2026-12-14 redesign): every queue on the send
+/// path has a bounded standing fill, trimmed oldest-first, so a
+/// stall (plugin load, editor open, scheduler hiccup) can never
+/// turn into permanently growing latency. Previously the capture
+/// rings held up to 1 s and the drift controller (+-2000 ppm) needed
+/// minutes to drain a stall backlog; the audio then stayed that far
+/// behind for the rest of the call.
+///
+/// Drift-controller trough target: 480 frames = 10 ms at 48 kHz.
+/// Observed pre-push, so mean standing fill is ~15 ms with a 10 ms
+/// WASAPI packet and the 10 ms engine block (was: 960 trough /
+/// ~25 ms mean).
+pub const CAPTURE_RING_TARGET_FRAMES: usize = 480;
+/// Hard standing-fill cap after each push: 960 frames = 20 ms
+/// (producer widens it to 2x packet for large-period devices).
+pub const CAPTURE_RING_TRIM_FRAMES: usize = 960;
+/// Ring allocation backstop: 100 ms. Trimming keeps real fill far
+/// below this; capacity only bounds a pathological producer.
+pub const CAPTURE_RING_CAPACITY_FRAMES: usize = 4_800;
+
 /// Bounded stereo ring; overrun drops oldest (never blocks producer).
 pub struct Ring {
     inner: Mutex<VecDeque<f32>>,
@@ -50,6 +70,18 @@ impl Ring {
     /// Current fill in stereo frames (drift-correction feedback).
     pub fn fill_frames(&self) -> usize {
         self.inner.lock().map(|guard| guard.len() / 2).unwrap_or(0)
+    }
+
+    /// Drop oldest whole frames until at most `max_frames` remain.
+    /// Bounds standing latency after a stall: the newest audio is
+    /// kept, the backlog is discarded instead of played out late.
+    pub fn trim_to_frames(&self, max_frames: usize) {
+        if let Ok(mut guard) = self.inner.lock() {
+            while guard.len() > max_frames * 2 {
+                guard.pop_front();
+                guard.pop_front();
+            }
+        }
     }
 
     pub fn clear(&self) {
@@ -113,4 +145,35 @@ pub fn spawn_capture(
         })
         .ok();
     CaptureHandle { stop, thread }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trim_bounds_standing_latency_keeping_newest() {
+        let ring = Ring::new(CAPTURE_RING_CAPACITY_FRAMES);
+        // 100 ms of stereo frames, frame i = [i, -i].
+        let mut samples = Vec::new();
+        for i in 0..4_800 {
+            samples.push(i as f32);
+            samples.push(-(i as f32));
+        }
+        ring.push(&samples);
+        ring.trim_to_frames(CAPTURE_RING_TRIM_FRAMES);
+        assert_eq!(ring.fill_frames(), CAPTURE_RING_TRIM_FRAMES);
+        let mut out = vec![0.0f32; 4];
+        ring.pull(&mut out);
+        // Oldest kept frame is 4800-960, L/R alignment preserved.
+        assert_eq!(out, vec![3840.0, -3840.0, 3841.0, -3841.0]);
+    }
+
+    #[test]
+    fn trim_is_noop_below_cap() {
+        let ring = Ring::new(CAPTURE_RING_CAPACITY_FRAMES);
+        ring.push(&[1.0, -1.0, 2.0, -2.0]);
+        ring.trim_to_frames(CAPTURE_RING_TRIM_FRAMES);
+        assert_eq!(ring.fill_frames(), 2);
+    }
 }
