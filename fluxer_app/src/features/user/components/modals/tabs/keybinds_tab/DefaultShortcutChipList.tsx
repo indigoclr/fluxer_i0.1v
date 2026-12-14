@@ -7,7 +7,6 @@ import type React from 'react';
 
 export const DefaultShortcutChipList: React.FC<{chips: Array<string>; overridden?: boolean; disabled?: boolean}> = ({
 	chips,
-	overridden,
 	disabled,
 }) => (
 	<div className={styles.defaultChips} data-flx="user.keybinds-tab.default-shortcut-chip-list.default-chips">
@@ -23,28 +22,12 @@ export const DefaultShortcutChipList: React.FC<{chips: Array<string>; overridden
 				<span
 					key={`${idx}-${chip}`}
 					className={styles.defaultChip}
-					style={overridden || disabled ? OVERRIDDEN_CHIP_STYLE : undefined}
+					style={disabled ? OVERRIDDEN_CHIP_STYLE : undefined}
 					data-flx="user.keybinds-tab.default-shortcut-chip-list.default-chip"
 				>
 					{chip}
 				</span>
 			))
 		)}
-		{overridden ? (
-			<span
-				className={styles.defaultChipsEmpty}
-				data-flx="user.keybinds-tab.default-shortcut-chip-list.default-chips-empty--2"
-			>
-				<Trans>Overridden</Trans>
-			</span>
-		) : null}
-		{!overridden && disabled ? (
-			<span
-				className={styles.defaultChipsEmpty}
-				data-flx="user.keybinds-tab.default-shortcut-chip-list.default-chips-empty--3"
-			>
-				<Trans comment="Status next to a built-in shortcut the user turned off in the keybinds tab.">Disabled</Trans>
-			</span>
-		) : null}
 	</div>
 );
