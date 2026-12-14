@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import {existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync} from 'node:fs';
+import {closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync} from 'node:fs';
 import {dirname, join} from 'node:path';
 import {safeStorage} from 'electron';
 
@@ -30,30 +30,65 @@ function secretPath(dataBase: string): string {
 	return join(dataBase, SECRET_FILE);
 }
 
+/** Secret names come from the profile: only a plain identifier is
+ * ever a storage key, so a hand-edited profile cannot smuggle
+ * `__proto__` (assignment silently dropped the token) or a path. */
+export function isValidStudioSecretName(name: unknown): name is string {
+	return (
+		typeof name === 'string' &&
+		/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(name) &&
+		name !== '__proto__' && name !== 'constructor' && name !== 'prototype'
+	);
+}
+
 function readSecrets(dataBase: string): Record<string, string> {
 	const path = secretPath(dataBase);
 	if (!existsSync(path)) return {};
 	try {
-		const parsed = JSON.parse(readFileSync(path, 'utf8')) as SecretFileShape;
-		return parsed.version === 1 && parsed.secrets != null ? {...parsed.secrets} : {};
+		const parsed: unknown = JSON.parse(readFileSync(path, 'utf8'));
+		if (parsed == null || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+		const record = parsed as {version?: unknown; secrets?: unknown};
+		if (record.version !== 1 || record.secrets == null || typeof record.secrets !== 'object' || Array.isArray(record.secrets)) {
+			return {};
+		}
+		return Object.fromEntries(
+			Object.entries(record.secrets as Record<string, unknown>).filter(
+				(entry): entry is [string, string] => isValidStudioSecretName(entry[0]) && typeof entry[1] === 'string',
+			),
+		);
 	} catch {
 		return {};
 	}
 }
 
+let secretWriteCounter = 0;
+
 function writeSecrets(dataBase: string, secrets: Record<string, string>): void {
 	const path = secretPath(dataBase);
 	mkdirSync(dirname(path), {recursive: true});
-	const temp = `${path}.tmp`;
-	writeFileSync(temp, JSON.stringify({version: 1, secrets} satisfies SecretFileShape), {mode: 0o600});
-	renameSync(temp, path);
+	secretWriteCounter += 1;
+	const temp = `${path}.tmp-${process.pid}-${secretWriteCounter}`;
+	try {
+		const fd = openSync(temp, 'w', 0o600);
+		try {
+			writeFileSync(fd, JSON.stringify({version: 1, secrets} satisfies SecretFileShape), {encoding: 'utf8'});
+			try { fsyncSync(fd); } catch { /* durability is best-effort on some volumes */ }
+		} finally {
+			closeSync(fd);
+		}
+		renameSync(temp, path);
+	} catch (error) {
+		rmSync(temp, {force: true});
+		throw error;
+	}
 }
 
 export function hasStudioSecret(dataBase: string, name: string): boolean {
-	return typeof readSecrets(dataBase)[name] === 'string';
+	return isValidStudioSecretName(name) && typeof readSecrets(dataBase)[name] === 'string';
 }
 
 export function setStudioSecret(dataBase: string, name: string, value: string): void {
+	if (!isValidStudioSecretName(name)) throw new Error('トークンの保存名が不正です。');
 	if (!safeStorage.isEncryptionAvailable()) {
 		throw new Error('OSの暗号化ストレージが利用できないため、トークンを保存できません（平文保存はしません）。');
 	}
@@ -64,6 +99,7 @@ export function setStudioSecret(dataBase: string, name: string, value: string): 
 
 /** Returns the decrypted secret, or null when absent/undecryptable on this machine. */
 export function getStudioSecret(dataBase: string, name: string): string | null {
+	if (!isValidStudioSecretName(name)) return null;
 	const encoded = readSecrets(dataBase)[name];
 	if (encoded == null) return null;
 	try {
@@ -74,6 +110,7 @@ export function getStudioSecret(dataBase: string, name: string): string | null {
 }
 
 export function clearStudioSecret(dataBase: string, name: string): void {
+	if (!isValidStudioSecretName(name)) return;
 	const secrets = readSecrets(dataBase);
 	if (!(name in secrets)) return;
 	delete secrets[name];
