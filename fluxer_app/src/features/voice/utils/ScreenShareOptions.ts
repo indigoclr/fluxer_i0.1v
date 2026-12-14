@@ -5,6 +5,7 @@ import type {
 	ScreenShareContentHint,
 	ScreenShareScalabilityModePreference,
 } from '@app/features/voice/utils/CodecCapabilityDetector';
+import {getLowSpecHooks} from '@app/features/voice/studio/LowSpecCaps';
 import {getH264HardwareProfilesSync} from '@app/features/voice/utils/GpuEncoderCapabilities';
 import type {VideoQualityCaps} from '@app/features/voice/utils/VideoQualityCaps';
 import {MAX_SCREEN_SHARE_BITRATE} from '@fluxer/constants/src/LimitConstants';
@@ -435,7 +436,12 @@ export function resolveScreenShareLayering(input: ScreenShareLayeringInput): Scr
 	if (input.codec !== 'av1' && input.codec !== 'vp9') {
 		return {simulcast: false, scalabilityMode: undefined};
 	}
-	const singleLayer = input.svcSetting === 'single_layer' || (input.svcSetting === undefined && input.hardwareEncoder);
+	// Low-spec tier layer cap wins over the SVC preference.
+	const tierLayers = getLowSpecHooks()?.simulcastLayers;
+	const singleLayer =
+		(tierLayers != null && tierLayers <= 1) ||
+		input.svcSetting === 'single_layer' ||
+		(input.svcSetting === undefined && input.hardwareEncoder);
 	return {
 		simulcast: false,
 		scalabilityMode: singleLayer ? 'L1T1' : 'L1T3',
