@@ -779,12 +779,8 @@ function StudioMixerPanel() {
 				>
 					<XIcon weight="bold" className={styles.icon} data-flx="voice.mixer.close-icon" />
 				</button>
+				{profile != null && <MixerViewControls profile={profile} onEdit={edit} />}
 			</header>
-			{profile != null && (
-				<div className={styles.viewRow} data-flx="voice.mixer.view-row">
-					<MixerViewControls profile={profile} onEdit={edit} />
-				</div>
-			)}
 
 
 			{warningsOpen && panelWarnings.length > 0 && (
