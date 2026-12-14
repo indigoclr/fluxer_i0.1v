@@ -80,7 +80,7 @@ import {app, BrowserWindow, ipcMain} from 'electron';
 const logger = createChildLogger('StudioIpc');
 
 /**
- * IPC surface for the studio feature set (scenes, mixer/routing, Voice FX,
+ * IPC surface for the studio feature set (mixer/routing, Voice FX,
  * DAW Share, Discord bridge configuration). The profile lives in the
  * configured data directory — the portable folder in portable mode — and
  * every save is validated before it touches disk. Audio itself never
@@ -572,8 +572,11 @@ function bridgeState(): unknown {
 	return {
 		activity: {inCall: lastActivity.inCall, liveSharing: lastActivity.liveSharing},
 		settings: {
+			publishSeparateTracks: FIXED_STUDIO_SETTINGS.publishSeparateTracks,
 			musicPreset: FIXED_STUDIO_SETTINGS.musicPreset,
 			audioBitrateKbps: FIXED_STUDIO_SETTINGS.audioBitrateKbps,
+			maxTracks: FIXED_STUDIO_SETTINGS.maxTracks,
+			trackFallback: FIXED_STUDIO_SETTINGS.trackFallback,
 			// Audio share is the designated output shared as
 			// screen share without video, direct, bypassing
 			// routing/master/PTT; other audio exits via Master
@@ -589,7 +592,7 @@ function bridgeState(): unknown {
 			// renames or suppresses them.
 			trackAssignments: [],
 			// Low-spec hooks for encode/preview/meter consumers:
-			// tier-capped scene/fps/bitrate, preview + meter
+			// tier-capped video size/fps/bitrate, preview + meter
 			// throttling, simulcast layers, thumbnail cap and
 			// animation/decorative switches. Consumers apply
 			// these caps; voice audio is never capped.
@@ -1589,16 +1592,16 @@ export function registerStudioIpcHandlers(): void {
 		// Main is the single quality-tier controller: the renderer only
 		// writes qualityTier/locked/heavyEffectsOff/detected* and reads
 		// the effective tier + caps from here (no destructive rewrite of
-		// scene/meter fields, no second load sampler in the renderer).
+		// video/meter fields, no second load sampler in the renderer).
 		const settings = cachedProfile?.settings;
 		const hooks = settings != null ? lowSpecHooks(settings, studioEngine.getTierOverride() ?? undefined) : null;
 		return {
 			...plan,
 			quality: hooks == null ? null : {
 				effectiveTier: hooks.effectiveTier,
-				sceneWidth: hooks.sceneWidth,
-				sceneHeight: hooks.sceneHeight,
-				sceneFps: hooks.sceneFps,
+				videoWidth: hooks.videoWidth,
+				videoHeight: hooks.videoHeight,
+				videoFps: hooks.videoFps,
 				videoBitrateKbps: hooks.videoBitrateKbps,
 				meterFps: hooks.meterFps,
 				previewFps: hooks.previewFps,
