@@ -70,59 +70,24 @@ export const DISCORD_PERMISSION_LABELS_JA: Record<DiscordPermissionName, string>
 };
 
 /**
- * Least-privilege invite presets. Administrator is never included;
- * extra powers are opt-in per feature set, granted in the invite UI
- * or later in Discord's role settings.
+ * Fixed basic least-privilege invite permissions. There is no invite
+ * preset selection: extra powers are granted later in Discord's role
+ * settings when the user chooses to enable those actions.
+ * Administrator is never included.
  */
-export const DISCORD_INVITE_PRESETS = {
-	/** Voice sending + text actions (the original minimal set). */
-	basic: ['ViewChannel', 'SendMessages', 'ReadMessageHistory', 'Connect', 'Speak'],
-	/** Basic + message/member moderation used by the action panel. */
-	moderation: [
-		'ViewChannel',
-		'SendMessages',
-		'ReadMessageHistory',
-		'Connect',
-		'Speak',
-		'ManageMessages',
-		'PinMessages',
-		'CreatePublicThreads',
-		'KickMembers',
-		'BanMembers',
-		'ModerateMembers',
-		'ManageRoles',
-		'MoveMembers',
-		'MuteMembers',
-		'CreateInstantInvite',
-	],
-	/** Moderation + channel/webhook/emoji/event management. */
-	management: [
-		'ViewChannel',
-		'SendMessages',
-		'ReadMessageHistory',
-		'Connect',
-		'Speak',
-		'ManageMessages',
-		'PinMessages',
-		'CreatePublicThreads',
-		'KickMembers',
-		'BanMembers',
-		'ModerateMembers',
-		'ManageRoles',
-		'MoveMembers',
-		'MuteMembers',
-		'CreateInstantInvite',
-		'ManageChannels',
-		'ManageWebhooks',
-		'ManageEmojisAndStickers',
-		'ManageEvents',
-	],
-} as const satisfies Record<string, ReadonlyArray<DiscordPermissionName>>;
+export const DISCORD_BASIC_INVITE_PERMISSIONS = [
+	'ViewChannel',
+	'SendMessages',
+	'ReadMessageHistory',
+	'Connect',
+	'Speak',
+] as const satisfies ReadonlyArray<DiscordPermissionName>;
 
-export type DiscordInvitePreset = keyof typeof DISCORD_INVITE_PRESETS;
-
-export function discordPresetPermissions(preset: DiscordInvitePreset): bigint {
-	return DISCORD_INVITE_PRESETS[preset].reduce((sum, name) => sum | DISCORD_PERMISSIONS[name], 0n);
+export function discordBasicInvitePermissions(): bigint {
+	return DISCORD_BASIC_INVITE_PERMISSIONS.reduce(
+		(sum, name) => sum | DISCORD_PERMISSIONS[name],
+		0n,
+	);
 }
 
 export interface DiscordCapability {
@@ -153,9 +118,9 @@ export const DISCORD_CAPABILITY_MATRIX: ReadonlyArray<DiscordCapability> = [
 		noteJa: 'Botとして投稿する。', remedyJa: '招待時に「メッセージを送信」を許可する。'},
 	{id: 'message-delete', labelJa: 'メッセージ削除', klass: 'bot', permission: 'ManageMessages',
 		noteJa: '自分のメッセージは権限なしで削除可。他人のものはメッセージ管理権限が必要。',
-		remedyJa: 'モデレーション招待プリセットで招待し直すか、ロールに権限を足す。'},
+		remedyJa: 'Discord側でBotのロールに権限を足す。'},
 	{id: 'message-pin', labelJa: 'ピン留め／解除', klass: 'bot', permission: 'PinMessages', permissions: ['ViewChannel', 'PinMessages'],
-		noteJa: '2026-02-23以降、ピン留めは専用のピン留め権限（PIN_MESSAGES）が必要で、メッセージ管理権限だけでは不可。', remedyJa: 'モデレーション招待プリセットで招待し直すか、ロールに不足権限を足す。'},
+		noteJa: '2026-02-23以降、ピン留めは専用のピン留め権限（PIN_MESSAGES）が必要で、メッセージ管理権限だけでは不可。', remedyJa: 'Discord側でBotのロールに不足権限を足す。'},
 	{id: 'thread-create', labelJa: 'スレッド作成', klass: 'bot', permission: 'CreatePublicThreads', permissions: ['ViewChannel', 'SendMessages', 'CreatePublicThreads'],
 		noteJa: 'メッセージから、またはチャンネルに作成。', remedyJa: '同上。'},
 	{id: 'kick', labelJa: 'キック', klass: 'bot', permission: 'KickMembers',
@@ -168,7 +133,7 @@ export const DISCORD_CAPABILITY_MATRIX: ReadonlyArray<DiscordCapability> = [
 	{id: 'role-assign', labelJa: 'ロール付与／剥奪', klass: 'bot', permission: 'ManageRoles',
 		noteJa: 'Botの最上位ロールより下のロール・メンバーのみ。', remedyJa: 'Botのロール位置を上げる。'},
 	{id: 'channel-manage', labelJa: 'チャンネル作成／編集／削除・低速モード', klass: 'bot', permission: 'ManageChannels',
-		noteJa: 'サーバー単位の権限表示。チャンネル毎の権限上書きは実行時に再確認し、不足時は理由を返す。', remedyJa: '管理招待プリセットで招待し直すか、ロールに権限を足す。'},
+		noteJa: 'サーバー単位の権限表示。チャンネル毎の権限上書きは実行時に再確認し、不足時は理由を返す。', remedyJa: 'Discord側でBotのロールに権限を足す。'},
 	{id: 'invite-create', labelJa: 'チャンネル招待リンク作成', klass: 'bot', permission: 'CreateInstantInvite', permissions: ['ViewChannel', 'CreateInstantInvite'],
 		noteJa: '有効期限・使用回数を指定できる。', remedyJa: '同上。'},
 	{id: 'emoji-list', labelJa: '絵文字一覧', klass: 'bot',
@@ -179,14 +144,14 @@ export const DISCORD_CAPABILITY_MATRIX: ReadonlyArray<DiscordCapability> = [
 		remedyJa: '—'},
 	{id: 'webhook-manage', labelJa: 'ウェブフック一覧／作成／削除', klass: 'bot', permission: 'ManageWebhooks',
 		noteJa: '作成したURLは秘密情報として扱い、画面表示のみで保存しない。',
-		remedyJa: '管理招待プリセットで招待し直すか、ロールに権限を足す。'},
+		remedyJa: 'Discord側でBotのロールに権限を足す。'},
 	{id: 'voice-join-send', labelJa: 'ボイス参加＋音声送信（DAVE）', klass: 'bot', permission: 'Connect', permissions: ['ViewChannel', 'Connect', 'Speak'],
 		noteJa: '発言権限も必要。明示操作でのみ参加・送信。', remedyJa: '接続・発言を許可する。'},
 	{id: 'voice-receive', labelJa: 'ボイス受信（発言検知・受信量）', klass: 'bot', permission: 'Connect', permissions: ['ViewChannel', 'Connect'],
 		noteJa: '公式ボイスゲートウェイ経由で受信する。本アプリでは発言者と受信量の表示までで、再生経路へは流さない。',
 		remedyJa: '接続を許可する。'},
 	{id: 'member-move', labelJa: 'メンバー移動／切断', klass: 'bot', permission: 'MoveMembers',
-		noteJa: 'ボイス参加中のメンバーのみ。', remedyJa: 'モデレーション招待プリセットで招待し直す。'},
+		noteJa: 'ボイス参加中のメンバーのみ。', remedyJa: 'Discord側でBotのロールにメンバー移動権限を足す。'},
 	{id: 'server-mute', labelJa: 'サーバーミュート／解除', klass: 'bot', permission: 'MuteMembers',
 		noteJa: 'ボイス参加中のメンバーのみ。', remedyJa: '同上。'},
 	{id: 'dm-same-server', labelJa: '1:1 DM（Bot→同じサーバーのユーザー）', klass: 'bot',
