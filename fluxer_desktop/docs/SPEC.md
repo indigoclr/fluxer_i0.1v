@@ -136,16 +136,14 @@ SmartScreenの案内を `PORTABLE.md` に明記する。
   モデレーション・チャンネル管理・招待／絵文字／イベント／ウェブフック・
   Bot DM）→「Fluxerに戻る」。ミキサー・設定は保持。
 - Discordモード設定画面（2026-12-14）: 歯車（ヘッダー／左下ユーザーパネル）から
-  2ペイン＋検索の設定画面（接続／招待／通知／ブリッジ／案内、Escで戻る）。
+  2ペイン＋検索の設定画面（接続／招待／通知／案内、Escで戻る）。
   トークン貼り付け（書き込み専用・safeStorage・削除・接続テスト）、
   Application/サーバー/ボイスID、招待プリセット・URLコピー、通知ON/OFF、
-  ブリッジ対応付け（`discord.bridgeMappings` プロファイル保存、旧localStorage
-  一度だけ移行、追加/有効切替/削除/テンプレート取り込みは無効状態）、
   Discord送信ゲイン（`settings.discordGainDb`＋`discord.gainDb` 同期）、
   手順・特権インテント案内を集約。Fluxerデザインシステム変数のみ。
   設定＞スタジオは入口リンク（設定モーダルを閉じて設定画面を開く）のみで、
   トークン入力・Bot操作パネル・招待・通知・ゲインの重複は削除。
-  Discordモード本体の招待・ブリッジ節も設定画面へ移動。
+  Discordモード本体の招待節も設定画面へ移動。
 - 常時通知: トークン保存済み＋`discord.notificationsEnabled`
   （既定true）なら `StudioIpc` が起動時／トークン保存時／プロファイル
   保存時にGatewayログインし、`messageCreate`（メンション／Bot DM、
@@ -215,9 +213,24 @@ SmartScreenの案内を `PORTABLE.md` に明記する。
   （`LocalParticipantControls`＋状態機械、専用CSS `.mediaSection`／
   `.mediaButton` 等）を削除し、左下プロフィール欄上の接続パネルに
   カメラON／画面共有ボタン列を表示しない。接続状態・チャンネル名・
-  アバタースタック・切断は残し、通話画面側（`VoiceControlBar` 等）の
-  カメラ／画面共有コントロールとスタジオの画面／音声共有は維持する。
-  状態: 実装済み、Windows実機未確認。
+  アバタースタック・切断は残す。
+- **カメラ集約・単一画面共有（2026-12-14）**: `VoiceControlBar` の
+  カメラボタン、チャンネルヘッダーのビデオ通話ボタン、モバイル
+  ロビーのカメラボタン、右クリックのカメラプレビュー、到達不能な
+  カメラ設定メニューを削除。通話バー順序はミュート／スピーカー／
+  （ステージ操作）／ミキサー／画面共有／その他／切断で、画面共有は
+  ミキサー右隣の1つだけ（カメラON時もアクティブ表示）。
+  `ScreenSharePickerModal` タブはアプリ／画面／カメラ／スタジオ
+  （デスクトップ橋がある場合）。カメラタブで選択デバイスのカメラ
+  開始／停止とデバイス共有開始、スタジオタブで範囲開始（範囲有効化
+  保存後に画面開始、通常の画面／アプリ開始では範囲無効化）、
+  シーン選択保存（合成publish未配線と明示）、オーディオ共有と
+  アプリ音声の切替を同一プロファイルへ保存する。画面共有メニュー
+  からもカメラ／スタジオタブへ直接開ける。状態: 実装済み、
+  Windows実機未確認。
+- **Discord-Fluxerブリッジの全面削除（2026-12-14）**: 対応付けUI・
+  中継ロジック／テスト・`discord.bridgeMappings` 型を削除し、旧値は
+  移行で除去。Discordモード／Bot／Mix→Discordボイス送信は維持。
 - ギフト機能、ネコ機能、アプリ内ヘルプセンター
   （開発ドキュメント・README・リリースノートは対象外。インライン説明は残す）。
 - 内蔵ノイズ抑制（モデル・ワーカー・依存含む）。ユーザーのVST3による処理は禁止対象ではない。
@@ -704,7 +717,8 @@ SmartScreenの案内を `PORTABLE.md` に明記する。
 - 検証: Rust 49件・TS（MixerHistory 10件、Studio 48件）パス、対象TSX構文確認。Windows実機・実VST3/Waves・Discord実サーバーは未検証。
 - 全画面整理（ui_declutter、2026-12-14）: 各要素を残す/短縮/移動/統合/開閉/削除で判定。アクティブ面はラベル・値・状態・操作のみ、警告は!バッジ、説明は設定の1箇所、1セクション1主操作、段階的開示、最短ラベル、入れ子フレーム禁止、色は意味のみ。Discordモードはカード枠廃止（区切りのみ）、メンバー/チャンネル/DMとメンバー一覧・概要は開閉式、ラベル短縮、主操作（ログイン）は強調色。ミキサー表示コントロールはヘッダー1行へ統合。設定スタジオは初期展開をDiscord Bot/画面共有/ミキサーの3節のみとし他は開閉式（ナビ選択で開いて移動）、節名短縮。機能・状態・警告は削除しない。実機未検証。
 - Discord準拠UI（discord_style_ui、2026-12-14）: チャット面はDiscord慣習（サーバーレール、チャンネルサイドバー、グループ化メッセージ、ホバー操作、リアクション、返信、日付区切り、入力中、ボイス参加者の字下げ＋発話リング、タイルグリッド＋下部操作・赤い切断、設定2ペイン＋検索＋Esc、右クリック、ツールチップ）、ミキサーはPro Tools、説明は設定のみ。Discordモードも同じ骨格（レール＝Discordサーバー、サイドバー＝#/🔊チャンネル＋ボイス参加者字下げ、中央＝操作、ミキサー分割）。隠れた配置・死に操作・名称不統一・レイアウトシフトを修正対象とする。
-- DiscordモードUI（2026-12-14指定）: Fluxerデザインシステム（テーマ変数・書体・角丸・影・部品）を基準とし、骨格・配置・慣習のみDiscordに寄せる（サーバーレール／チャンネルサイドバー／中央操作／右メンバー一覧／左下ユーザーパネル、ボイス参加者字下げ）。色・面・選択・入力はFluxer変数（tertiary/secondary/channel-header/modifier-selected/textarea）を使いハードコードしない。ウィンドウバー予約とミキサー分割（Pro Tools）は維持。狭幅ではメンバー一覧・サイドバーを畳む。
+- DiscordモードUI（2026-12-14指定）: Fluxerデザインシステム（テーマ変数・書体・角丸・影・部品）を基準とし、骨格・配置・慣習のみDiscordに寄せる（サーバーレール／チャンネルサイドバー／中央操作／右メンバー一覧／左下ユーザーパネル、ボイス参加者字下げ）。色・面・選択・入力はFluxer変数（tertiary/secondary/channel-header/modifier-selected/textarea）を使いハードコードしない。ウィンドウバー予約とミキサー分割（Pro Tools）は維持。狭幅ではメンバー一覧・サイドバーを畳む。左上戻るボタンの矢印はアイコン1つのみ（文字の「←」を重ねない）。
+- Discordモード表示名（2026-12-14）: 名前表示が原則で生IDは前面に出さない。アダプタが `botDisplayName/botUsername/botAvatarUrl`、サーバー `iconUrl`、メンバー `username/avatarUrl/status`（presenceは特権インテント未要求のため取得できた場合のみ）、メッセージ著者 `authorUsername/authorAvatarUrl`、概要の `channelName`（イベント/ウェブフック/招待）を供給し、画面はアバター＋表示名＋@ユーザー名/ステータスのユーザー行で表示。名前未解決時のフォールバックは一般名（メンバー/チャンネル/サーバー）でIDにしない。ID入力は設定「詳細（IDを直接指定）」折りたたみとDM直接入力のみ、指定中は名前を併記。実機確認未了。
 - ウィンドウバー予約（2026-12-14）: 上部Fluxerウィンドウバーは予約領域。内容・操作・パネル・オーバーレイ・分割・ミキサーは重ならず圧縮せず、レイアウトはバー下から開始。高さは下側から取る。ドラッグ・タイトル・ウィンドウ操作は常にクリック可能。`--window-bar-reserved`（ネイティブ時32px）でDiscordモード、ミキサー高さ上限、オーバーレイ、PiP、着信、通話全画面、設定モーダルをバー下へ配置。
 - ミキサー模倣（protools_mixer_mimicry＋protools_mixer_ux_mimicry、2026-12-14、全OS共通）: 一続きの暗いコンソール面、髪線区切り、カード・隙間・影・装飾グラデーションなし。ストリップ均一幅（マスターのみ広く右固定、Narrowは約3割減）、セクション固定高で全ストリップ横整列（欠落セクションは同高空白）、空きスロットは凹みウェル、バイパスは減光、無効化は灰色斜体、Preセンド青、フェーダー溝＋中心線キャップ＋スケール、メーター緑／黄（-6dB〜）／赤はクリップのみ＋ラッチ、小型四角ボタン（S黄・M橙・I緑）、名前プレートはトラック色。Avid素材は使わない。操作は直接操作・修飾文法統一（Alt既定/全割当、Alt+Shift選択、Ctrlバイパス/センドミュート/Solo Safe（ドラッグ微調整なし）、Ctrl+Alt無効化、Altドラッグ複製、メータークリック消去）、適用ボタンなし即時反映、Undo/Redo＋Compare A/B、警告!バッジで静かな面、配置・幅・高さ・分割割合を保存復元、通話/Discordとも分割表示。各タスク1ジェスチャ/1メニューで到達。実機ピクセル/ジェスチャ未検証。
 - ミキサー操作感改善（2026-12-14）: フェーダーは掴んだ位置からの相対ドラッグでクリック位置へ音量が飛ばず、ドラッグ中のみ0dB近傍（±0.25dB）へ軽く吸着、Altクリック／ダブルクリックで0dB。パン中央・プリアンプ100%もドラッグ中のみ軽く吸着。修飾キーによるドラッグ微調整はユーザー決定で廃止を維持（Pro Tools一般論より優先）。パン／プリアンプ数値は1クリックで入力。空きスロットはホバー／フォーカスで＋表示。Escは内側（メニュー／ポップオーバー／文字編集）から閉じ、素のEscでのみミキサーを閉じる。ホバー／ドラッグ中／押下の状態表示はレイアウトを動かさない。実機ジェスチャ未検証。
@@ -758,8 +772,9 @@ SmartScreenの案内を `PORTABLE.md` に明記する。
 - [ ] トークンのみで接続テスト・Bot情報・参加サーバー・招待URLが得られ、終了でオフライン
 - [ ] Botログイン後にサーバー／チャンネル／メンバー一覧、確認付き参加・Mix送信・投稿、直近メッセージ表示が実サーバーで動作し、フレンド不可視の限界表示がある
 - [ ] 削除対象（Plutonium誘導・ギフト・ネコ・ヘルプ・内蔵ノイズ抑制・探索・常設プリアンプ＋内蔵インサート4種以外の常設内蔵音声処理）が同梱されていない
+- [ ] Discord-Fluxerブリッジ（対応付け・中継・テンプレート）が無く、旧プロファイルの対応付けは無視・除去され、Discordモード／Bot／Mix送信は動作する
 - [ ] クイックスイッチャーが無く、Ctrl+K／Ctrl+Shift+Kで何も開かず、DM一覧に入口が無く、設定＞ショートカットにも項目が無い（他のショートカットとメッセージ検索は動作する）
-- [ ] VC接続時、左プロフィール欄上の接続パネルにカメラON／画面共有ボタン列が無く、接続状態・切断と通話画面側のコントロールは動作する
+- [ ] VC接続時、左プロフィール欄上の接続パネルにカメラON／画面共有ボタン列が無く、通話バーはミキサー右隣の画面共有1つのみで、カメラ開始／停止はピッカーのカメラタブ内でのみでき、範囲・シーン・オーディオ共有もピッカーから選べる
 - [ ] クリーンなWindows環境でポータブルZIPが展開・起動でき、設定＞スタジオが開ける
 - [ ] 範囲取り込み・アプリ音声・オーディオ共有（単独/同時）・下部フェーダーが実機で動作する
 - [ ] ゲートのしきい値／アタック／ホールド／リリースが実音声に反映される
@@ -945,9 +960,20 @@ SmartScreenの案内を `PORTABLE.md` に明記する。
 内蔵4種エディタは共通枠で可視化を最大化し、EQハンドル（ドラッグ周波数/ゲイン、Qは数値/スライダー）、Comp伝達曲線とGR、Limiter天井線とUpward/GR分離表示、Gateしきい値・ヒステリシス帯・開閉ランプを持つ。周波数/時間は対数、ゲインは微細テーパー、数値入力・Alt/ダブルクリック既定値対応（ホイール調整なし）。認証状態は列挙・実体化結果・ベンダーポップアップ・環境ヒント（Waves Central/iLok License Manager検出）のみで示し、Wavesはプラグイン個別、iLokはUSB/マシン/Cloud案内。未認証も一覧・選択可、失敗は永続キャッシュせず再試行、スロットはドライ通過し!バッジ警告。ベンダーパスワード/コードは収集しない。ライセンス等はポータブル範囲外と設定に一度明記。
 
 
-### Discord-Fluxer bridge
-Official bot only, app-running only, explicit mappings default none, bidirectional text relay with sender/source, loop marker + own-bot exclusion, message-id map for edit/delete/reaction, voice mapping integrates mixer Mix, template import + name-match suggestions disabled by default. No external host/history bulk copy/self-bot. Own implementation; no external code adopted.
+### Discord-Fluxer bridge（削除・置換済み）
 
+- **削除（2026-12-14）**: チャンネル対応付けによる双方向テキスト／
+  ボイス中継は機能ごと削除。Discordモード設定画面のブリッジ節、
+  `DiscordFluxerBridge`（中継判定・ループ防止・メッセージ対応・
+  自動提案・テンプレート解析）とそのテスト、型の
+  `discord.bridgeMappings` を除去した。IPCに中継用経路は無かった
+  （対応付けはプロファイル保存のみ）ため、IPC表面の変更はない。
+- 旧プロファイルの `discord.bridgeMappings` は
+  `migrateStudioProfile` で無視・除去し、次回保存で消える。
+  旧localStorage対応付けの移行も行わない。
+- 維持: Discordモード、公式Bot操作、ミキサーMix→Discordボイス
+  送信（`DiscordBridge`、DAVE）とPCMブリッジ。状態: 実装済み、
+  Windows実機未確認。
 
 ### ショートカットキー登録（全OS共通）
 - 全ショートカットは設定＞ショートカット（キー割当）に一元登録する。ミュート等の既存アクションに加え、スタジオ系（ミキサー表示/非表示=既定Ctrl+Alt+M、スタジオ設定=Ctrl+Shift+S、Discordモード表示/非表示=Ctrl+Alt+D）を「スタジオ」セクションへ登録する。旧Ctrl+Shift+Mはミュート既定と競合するため廃止。
@@ -960,6 +986,7 @@ Official bot only, app-running only, explicit mappings default none, bidirection
 
 - 統合設定（2026-12-14、同日訂正で逆方向）: スタジオタブ内に標準音声/ビデオ節（デバイス・マイクテスト・カメラ・画面共有品質・通話動作）＋スタジオ節を単一表示（`StudioSettingsTab`がホスト、`VoiceVideoSections`を内包）。デスクトップで別「音声・ビデオ」タブは出さず、voice_video型は互換エイリアスとしてスタジオタブへ着地（入口・検索・ディープリンク・セクション登録の正はstudio）。非デスクトップは従来の音声・ビデオタブ。マイクテスト最終出力モニター: Activity `micTestMonitor`（source mic-test）でエンジン起動＋MixバスPCM転送、レンダラはAudioWorkletで遅延再生しレベルも最終出力から計測。PCM未到達（2.5秒）/ブリッジ無しは標準マイクグラフへフォールバック。UIはテーマ変数のみ（ミキサー面除く）。 ミキサー以外の追加UI（`StudioTab.module.css`／`DiscordMode.module.css`／設定レイアウト追加分）はFluxerデザインシステムへ統一: `--spacing-*`・`--radius-*`・`--shadow-*`・`--font-sans`／`--font-mono`・テーマ色変数のみで固定色なし、ボタンはButton部品（高さ2.25rem・0.8125rem・secondary面／brand primary）、入力・選択はFormInput部品（最小高2.75rem・0.875rem・focus境界色）の寸法と状態遷移に一致。Discordモードは骨格のみDiscord寄せで、レールは `--layout-guild-list-width`、ヘッダーは `--layout-header-height`、サイドバーは `--layout-sidebar-width` 上限15rem。reduced-motionで遷移停止、forced-colorsで境界・フォーカスをシステム色へ。ミキサー面はPro Tools準拠のまま対象外。実機の明暗・狭幅表示は未検証。
 - 音声処理カスタムのみ（2026-12-14）: `VoiceProcessingMode='custom'`単一。Focused voice／Direct inputの選択UI（設定ラジオ・通話ステータスのモーダル/ボタン・音声メニュー・モバイルボトムシート）、`VoiceSettings.voiceProcessingMode(ByDeviceLabel)`状態とコマンド、focused voice用ノイズゲートbackend一式（`noise_suppression/`、入力グラフのsuppression slot、backend診断・同期）、direct input時PTT無効化、speech/music contentHint、外部プロセッサ切替案内を削除。入力グラフは入力→カスタム音声検出ゲート→音量→ソフトクリップのみ。キャプチャ制約はechoCancellation/noiseSuppression/autoGainControl常時false（呼び出し側要求も無視）。移行: 旧`voiceProcessingMode(ByDeviceLabel)`は`voiceProcessingLegacyBackupV1`へ verbatim 保存してから削除し可逆、カスタム設定（VAD・ステレオ・PTT）は不変。診断は`processingMode:'custom'`固定。実機確認未了。
+- 左下プロフィール欄横PTT切替（2026-12-14）: `UserArea` の旧ミュートボタンを `HandTapIcon` のプッシュ・トゥ・トーク切替へ置換（通話バーは対象外）。クリックで `Keybind.setTransmitMode('voice_push_to_talk'|'voice_activity')`＋`VoiceRuntime.engine?.handlePushToTalkModeChange()` を即時実行（KeybindManagerのモード反応でも同期）。オンは `aria-pressed`＋`--control-button-active-*`＋塗りアイコン、ツールチップはホールドキー／未割当案内／必須理由を表示し、未割当でオンにした場合はスタジオ設定を開く。PTT必須（`isPushToTalkRequired`）時はオン固定で無効化。右クリック音声設定メニューは維持し、不要になった `UserAreaState`（ミュート状態選択）は削除。ミュートは通話バー・参加者メニュー・ロビー・`voice_toggle_mute` ショートカットに残す。実機確認未了。
 - Discord mode speed: SwrCache (guilds 30s, channels/members 15s, overview 60s, history 10s), stale instant + background refresh, in-flight dedupe, per-guild/channel renderer cache, lazy full overview (events/webhooks/invites parallel on open), rate-limited prefetch on login/notification. Before: 3-6 REST per guild open; after: 0 within TTL. Real Discord timing unverified.
 
 - Waves診断: scan_pluginはsetHostContext後にcountClasses/getClassInfo（元index保持）で列挙のみ行いdiagnostics（shellPath/dllPath/countClasses/audioModuleCount/categories/hostContext/failedStage）を返す。StudioIpcはcache/force-rescan/timeout/blacklistMatchingを付加し設定UIに表示。zero classesを未認証と断定しない。スキャンキャッシュv2で旧形式破棄、シェル単体キャッシュ不使用。
