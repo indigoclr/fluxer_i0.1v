@@ -5,10 +5,7 @@ import {showDmActionErrorModal} from '@app/features/app/components/alerts/DmActi
 import {ConfirmModal} from '@app/features/app/components/dialogs/ConfirmModal';
 import * as PrivateChannelCommands from '@app/features/channel/commands/PrivateChannelCommands';
 import Channels from '@app/features/channel/state/Channels';
-import {
-	START_VIDEO_CALL_DESCRIPTOR,
-	START_VOICE_CALL_DESCRIPTOR,
-} from '@app/features/i18n/utils/CommonMessageDescriptors';
+import {START_VOICE_CALL_DESCRIPTOR} from '@app/features/i18n/utils/CommonMessageDescriptors';
 import {Logger} from '@app/features/platform/utils/AppLogger';
 import * as ModalCommands from '@app/features/ui/commands/ModalCommands';
 import {modal} from '@app/features/ui/commands/ModalCommands';
@@ -21,10 +18,6 @@ import VoiceP2pRollout from '@app/features/voice/state/VoiceP2pRollout';
 import type {I18n} from '@lingui/core';
 import {msg} from '@lingui/core/macro';
 
-const ARE_YOU_SURE_YOU_WANT_TO_START_A_DESCRIPTOR = msg({
-	message: 'Start a video call?',
-	comment: 'Confirm dialog body before starting a 1:1 video call.',
-});
 const ARE_YOU_SURE_YOU_WANT_TO_START_A_2_DESCRIPTOR = msg({
 	message: 'Start a voice call?',
 	comment: 'Confirm dialog body before starting a 1:1 voice call.',
@@ -43,7 +36,6 @@ const logger = new Logger('CallUtils');
 
 export interface CallStartConfirmationOptions {
 	silent?: boolean;
-	kind?: 'voice' | 'video';
 	showSilentCallTip?: boolean;
 }
 
@@ -53,10 +45,8 @@ export interface CallStartConfirmationEvent {
 
 export function getCallStartRequestOptions(
 	event?: CallStartConfirmationEvent | null,
-	options: Pick<CallStartConfirmationOptions, 'kind'> = {},
 ): CallStartConfirmationOptions {
 	return {
-		...options,
 		silent: Boolean(event?.shiftKey),
 		showSilentCallTip: true,
 	};
@@ -93,7 +83,7 @@ export async function requestStartCall(
 	channelId: string,
 	options: CallStartConfirmationOptions = {},
 ): Promise<void> {
-	const {silent = false, kind = 'voice', showSilentCallTip = false} = options;
+	const {silent = false, showSilentCallTip = false} = options;
 	if (!silent && canOfferP2pCall(channelId)) {
 		ModalCommands.push(
 			modal(() => (
@@ -120,11 +110,10 @@ export async function requestStartCall(
 		await checkAndStartCall(i18n, channelId, silent);
 		return;
 	}
-	const isVideoCall = kind === 'video';
-	const getTitle = () => (isVideoCall ? i18n._(START_VIDEO_CALL_DESCRIPTOR) : i18n._(START_VOICE_CALL_DESCRIPTOR));
-	const question = isVideoCall
-		? i18n._(ARE_YOU_SURE_YOU_WANT_TO_START_A_DESCRIPTOR)
-		: i18n._(ARE_YOU_SURE_YOU_WANT_TO_START_A_2_DESCRIPTOR);
+	// Camera starts only from the screen-share picker camera tab;
+	// DM calls always start as voice calls.
+	const getTitle = () => i18n._(START_VOICE_CALL_DESCRIPTOR);
+	const question = i18n._(ARE_YOU_SURE_YOU_WANT_TO_START_A_2_DESCRIPTOR);
 	ModalCommands.push(
 		modal(() => (
 			<ConfirmModal
