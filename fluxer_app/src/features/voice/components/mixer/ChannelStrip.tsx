@@ -470,14 +470,12 @@ function StripMeter({
 	levelsDb,
 	peakHold,
 	label,
-	grDb,
 	wide,
 	onToggleWide,
 }: {
 	levelsDb: Array<number | null>;
 	peakHold: '3s' | 'infinite' | 'none';
 	label: string;
-	grDb?: number | null;
 	wide?: boolean;
 	onToggleWide?: () => void;
 }) {
@@ -613,19 +611,6 @@ function StripMeter({
 						</span>
 					);
 				})}
-				{grDb != null && (
-					<span
-						className={styles.grBar}
-						title={`内蔵ゲート GR（エンジン計測）: ${(-grDb).toFixed(1)} dB`}
-						data-flx="voice.mixer.strip.gr"
-					>
-						<span
-							className={styles.grFill}
-							style={{transform: `scaleY(${clamp(grDb / 60, 0, 1)})`}}
-							data-flx="voice.mixer.strip.gr-fill"
-						/>
-					</span>
-				)}
 			</span>
 		</button>
 	);
@@ -1042,8 +1027,6 @@ export interface ChannelStripProps {
 	levelsDb: Array<number | null>;
 	meterMode: 'pre' | 'post';
 	peakHold: '3s' | 'infinite' | 'none';
-	/** Built-in gate GR magnitude in dB (>= 0), from engine builtinGr. */
-	grDb?: number | null;
 	muted: boolean;
 	onMuteChange: (muted: boolean) => void;
 	solo?: boolean;
@@ -1586,7 +1569,6 @@ export function ChannelStrip(props: ChannelStripProps) {
 						levelsDb={displayedLevels}
 						peakHold={props.peakHold}
 						label={`${props.name}（${props.meterMode === 'pre' ? 'Pre' : 'Post'}）`}
-						grDb={props.grDb}
 						wide={props.wideMeters}
 						onToggleWide={props.onToggleWideMeters}
 					/>
@@ -1609,11 +1591,6 @@ export function ChannelStrip(props: ChannelStripProps) {
 						data-flx="voice.mixer.strip.gain-readout"
 					/>
 					<span className={styles.unit} data-flx="voice.mixer.strip.unit">dB</span>
-					{props.grDb != null && (
-						<span className={styles.grLabel} title="内蔵ゲート GR（エンジン計測）" data-flx="voice.mixer.strip.gr-label">
-							GR
-						</span>
-					)}
 				</div>
 				{props.outputPreamp == null && <div className={styles.preampSpacer} aria-hidden="true" />}
 				{props.outputPreamp != null && (
@@ -2476,31 +2453,6 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 		props.engineRunning == null ? '—' : props.engineRunning ? `●${props.latencyMs != null ? ` ${props.latencyMs.toFixed(1)}ms` : ''}` : '○';
 	const silenceLine = props.silenceSilent ? '無音（ASIO排他／未再生の可能性）' : null;
 
-	// The gate is a built-in insert: its GR/open state comes from the
-	// engine builtinGr report for the first active gate slot (grDb is
-	// the current gate gain, 0 dB = open, rangeDb = closed).
-	const activeGateSlot = vst3Slots.find(
-		(slot) => slot.builtinKind === 'gate' && slot.enabled && !slot.bypassed,
-	);
-	const activeGateGr =
-		activeGateSlot == null
-			? undefined
-			: levels?.builtinGr?.find((entry) => entry.slotId === activeGateSlot.id);
-	const gateGrDb =
-		activeGateGr == null ? null : Math.abs(Math.min(0, activeGateGr.grDb));
-	const gateStateText =
-		activeGateSlot == null
-			? null
-			: activeGateGr == null
-				? '開閉 —（エンジン未報告）'
-				: activeGateGr.gateOpen != null
-					? activeGateGr.gateOpen
-						? '開'
-						: '閉'
-					: activeGateGr.grDb > -0.5
-						? '開'
-						: '閉／開閉中';
-
 	const moveStrip = (index: number, direction: -1 | 1) =>
 		edit((draft) => {
 			const target = index + direction;
@@ -2884,7 +2836,6 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 							})
 						}
 						levelsDb={stripLevelsDb}
-						grDb={isVoice ? gateGrDb : null}
 						muted={strip.muted}
 						onMuteChange={(muted) => patchStrip({muted}, true)}
 						solo={strip.solo}
