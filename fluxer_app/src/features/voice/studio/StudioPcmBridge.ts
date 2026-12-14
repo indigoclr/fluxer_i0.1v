@@ -19,11 +19,13 @@ export {isStudioBridgeTrack} from '@app/features/voice/studio/StudioBridgeTracks
  * Main process forwards native-engine PCM frames (bus 0 = voice mono,
  * bus 1 = live stereo, 48 kHz f32) over IPC. Each bus feeds an
  * AudioWorklet ring buffer -> MediaStreamDestination track, published
- * as a separate LiveKit track: voice mono (gate+VST3 processed) and
- * Live stereo (forceStereo, DTX off, music preset, APM off via
+ * as a separate LiveKit track: Voice is the mono fold and Mix
+ * the stereo split of the one processed Master OUT (forceStereo,
+ * DTX off, music preset, APM off via
  * buildStudioMixPublishOptions). Separate tracks are fixed ON:
- * Master OUT feeds Fluxer Voice+Live and Discord at once, and
- * which strip joins Voice vs Live is mixer routing only.
+ * Master OUT splits to Fluxer Voice/Mix and Discord at once, and
+ * which strip carries the Voice vs Live routing label into the
+ * single master is mixer routing only.
  *
  * Single voice send: the studio voice track is published as the
  * Microphone source and starts MUTED. It only becomes the audible
