@@ -1,6 +1,17 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import {MASTER_IN_ID} from '@electron/studio/Types';
+import {
+	MASTER_IN_ID,
+	MASTER_INSERT_CAPACITY,
+	MAX_BLACKLIST_ENTRIES,
+	MAX_BUSES,
+	MAX_MIXER_INPUTS,
+	MAX_MIXER_PRESETS,
+	MAX_PLUGIN_STATE_BASE64_CHARS,
+	MAX_ROUTES,
+	MAX_STRIPS,
+	VOICE_INSERT_CAPACITY,
+} from '@electron/studio/Types';
 import type {ChannelStrip, Route, StudioProfile} from '@electron/studio/Types';
 
 /**
@@ -150,7 +161,7 @@ export function downmixToMono(buffer: Float32Array): Float32Array {
 }
 
 export interface MixInput {
-	readonly strip: ChannelStrip & {readonly soloSafe?: boolean};
+	readonly strip: ChannelStrip;
 	readonly buffer: Float32Array;
 }
 
@@ -191,7 +202,8 @@ export type RoutingProblemKind =
 	| 'duplicate-route'
 	| 'input-into-voice-mic'
 	| 'system-audio-feedback-risk'
-	| 'render-loopback-self-capture';
+	| 'render-loopback-self-capture'
+	| 'cap-exceeded';
 
 export interface RoutingProblem {
 	readonly kind: RoutingProblemKind;
@@ -306,6 +318,7 @@ export interface RouteGainContext {
 		readonly id: string;
 		readonly kind: string;
 		readonly inputKind?: string;
+		readonly inputGroup?: string;
 	}>;
 	/** Master stages on every destination (self-capture loop). */
 	readonly settings?: {
@@ -344,11 +357,54 @@ function nodeTapGainDb(context: RouteGainContext, route: RouteLikeFull): number 
  * only what the interface routes into them.
  */
 function renderLoopbackInputIds(sources: RouteGainContext['sources']): Set<string> {
+	// Mirrors Rust CaptureInputConfig::is_render_loopback: either
+	// the capture kind or the selection group marks a render
+	// endpoint loopback (a group-only record still recaptures
+	// Fluxer's own playback).
 	return new Set(
 		(sources ?? [])
-			.filter((source) => source.kind === 'mixer-input' && source.inputKind === 'wasapi-loopback')
+			.filter(
+				(source) =>
+					source.kind === 'mixer-input' &&
+					(source.inputKind === 'wasapi-loopback' || source.inputGroup === 'render-loopback'),
+			)
 			.map((source) => source.id),
 	);
+}
+
+/**
+ * Per-source self-capture reachability, mirroring Rust
+ * reaches_destination: follows bus hops and MasterIN routing
+ * labels; an unset Out route (label '') sends nowhere and does
+ * not close the cycle. Legacy empty route table keeps the
+ * canonical first-mixer-input -> Live path.
+ */
+function renderSourceSelfCaptures(
+	routes: ReadonlyArray<RouteLike>,
+	sources: RouteGainContext['sources'],
+	sourceId: string,
+): boolean {
+	if (routes.length === 0) {
+		const firstInput = (sources ?? []).find((source) => source.kind === 'mixer-input');
+		return firstInput?.id === sourceId;
+	}
+	const visited = new Set([sourceId]);
+	const stack = [sourceId];
+	while (stack.length > 0) {
+		const node = stack.pop() as string;
+		for (const route of routes) {
+			if (!route.enabled || route.muted || route.fromId !== node) continue;
+			const label = routeDestination(route);
+			if (label === 'fluxer-voice' || label === 'fluxer-live' || label === 'local-monitor') {
+				return true;
+			}
+			if (label !== '' && !visited.has(label)) {
+				visited.add(label);
+				stack.push(label);
+			}
+		}
+	}
+	return false;
 }
 
 export function renderLoopbackSelfCapture(profile: {
@@ -357,15 +413,8 @@ export function renderLoopbackSelfCapture(profile: {
 }): boolean {
 	const renderInputIds = renderLoopbackInputIds(profile.sources);
 	if (renderInputIds.size === 0) return false;
-	const destinations = ['fluxer-live', 'fluxer-voice', 'local-monitor', MASTER_IN_ID];
-	return profile.routes.some(
-		(route) =>
-			route.enabled &&
-			!route.muted &&
-			renderInputIds.has(route.fromId) &&
-			destinations.some(
-				(dest) => route.toId === dest || findRoutePath(profile.routes, route.toId, dest) != null,
-			),
+	return [...renderInputIds].some((sourceId) =>
+		renderSourceSelfCaptures(profile.routes, profile.sources, sourceId),
 	);
 }
 
@@ -473,22 +522,31 @@ export function effectiveRouteGainsDb(
 			if (!corrected) break;
 		}
 	}
-	if (renderLoopbackSelfCapture({routes, sources: context.sources})) {
-		// The loop runs destination playback -> render loopback ->
-		// input strip -> ... -> destination: downstream bus taps,
-		// route gains, master stages, coherent extra render inputs
-		// and parallel outgoing sends all count.
+	{
+		// Render-loopback self-capture cap, per render-loopback
+		// source (mirrors Rust effective_route_gains): the loop runs
+		// destination playback -> render loopback -> that input's
+		// strip -> ... -> destination, so downstream bus taps, route
+		// gains and the master stage count too, as do coherent
+		// render-loopback inputs summing the same playback and
+		// parallel outgoing sends from the SAME source. A render
+		// input that reaches no destination caps nothing.
 		const settings = context.settings;
 		const masterDb =
 			settings?.masterMuted === true
 				? -120
 				: (settings?.masterGainDb ?? 0);
-		const destinations = ['fluxer-live', 'fluxer-voice', 'local-monitor', MASTER_IN_ID];
-		// Every destination route passes the master stage (no
-		// direct bypass), so the master gain always counts.
-		const terminalDb = (_id: string): number => masterDb;
+		const destinations = ['fluxer-live', 'fluxer-voice', 'discord-bot', 'local-monitor', MASTER_IN_ID];
+		// Transmitted routes pass the single master; a Monitor cue
+		// route is cue-exclusive and bypasses master mute/fader, so
+		// its terminal gain carries no master stage (Rust
+		// worst_downstream_gain_db terminal_db).
+		const terminalDb = (route: RouteLikeFull): number =>
+			routeDestination(route) === 'local-monitor' ? 0 : masterDb;
 		const worstDownstream = (start: string): number => {
-			if (destinations.includes(start)) return terminalDb(start);
+			if (destinations.includes(start)) {
+				return start === 'local-monitor' ? 0 : masterDb;
+			}
 			let best = Number.NEGATIVE_INFINITY;
 			let guard = 0;
 			const stack: Array<{node: string; acc: number; visited: Array<string>}> = [
@@ -510,7 +568,7 @@ export function effectiveRouteGainsDb(
 					if (route.fromId !== node || !gains.has(route.id)) continue;
 					const next = acc + (gains.get(route.id) as number) + nodeTapGainDb(context, route);
 					if (destinations.includes(route.toId)) {
-						best = Math.max(best, next + terminalDb(route.toId));
+						best = Math.max(best, next + terminalDb(route));
 					} else if (!visited.includes(route.toId)) {
 						stack.push({node: route.toId, acc: next, visited: [...visited, route.toId]});
 					}
@@ -520,18 +578,21 @@ export function effectiveRouteGainsDb(
 		};
 		const renderInputIds = renderLoopbackInputIds(context.sources);
 		const renderInputs = Math.max(1, renderInputIds.size);
-		const outgoing = Math.max(
-			1,
-			active.filter((route) => renderInputIds.has(route.fromId)).length,
-		);
-		const coherentDb = 20 * Math.log10(renderInputs * outgoing);
-		for (const route of routes) {
-			if (!renderInputIds.has(route.fromId) || !gains.has(route.id)) continue;
-			const downstream = worstDownstream(route.toId);
-			if (!Number.isFinite(downstream)) continue;
-			const cap =
-				FEEDBACK_LOOP_GAIN_CAP_DB - nodeTapGainDb(context, route) - downstream - coherentDb;
-			gains.set(route.id, Math.min(gains.get(route.id) as number, cap));
+		for (const sourceId of renderInputIds) {
+			if (!renderSourceSelfCaptures(routes, context.sources, sourceId)) continue;
+			const outgoing = Math.max(
+				1,
+				active.filter((route) => route.fromId === sourceId).length,
+			);
+			const coherentDb = 20 * Math.log10(renderInputs * outgoing);
+			for (const route of routes) {
+				if (route.fromId !== sourceId || !gains.has(route.id)) continue;
+				const downstream = worstDownstream(route.toId);
+				if (!Number.isFinite(downstream)) continue;
+				const cap =
+					FEEDBACK_LOOP_GAIN_CAP_DB - nodeTapGainDb(context, route) - downstream - coherentDb;
+				gains.set(route.id, Math.min(gains.get(route.id) as number, cap));
+			}
 		}
 	}
 	return gains;
@@ -570,6 +631,53 @@ const DESTINATION_IDS: ReadonlySet<string> = new Set<string>([
  */
 export function validateRouting(profile: StudioProfile): Array<RoutingProblem> {
 	const problems: Array<RoutingProblem> = [];
+	// Cap warnings: ProfileStore clamps lists to the engine caps
+	// (never silently — it logs), and sitting at a cap is surfaced
+	// here so the save result shows it in the UI.
+	const capChecks: Array<[string, number, number]> = [
+		['声インサート', profile.voiceFx.vst3Slots.length, VOICE_INSERT_CAPACITY],
+		['マスターインサート', (profile.masterInserts ?? []).length, MASTER_INSERT_CAPACITY],
+		['ミキサー入力', profile.sources.filter((source) => source.kind === 'mixer-input').length, MAX_MIXER_INPUTS],
+		['ストリップ', profile.strips.length, MAX_STRIPS],
+		['バス', profile.buses.length, MAX_BUSES],
+		['ルート', profile.routes.length, MAX_ROUTES],
+		['ブラックリスト', profile.vst3Blacklist.length, MAX_BLACKLIST_ENTRIES],
+		['ミキサープリセット', profile.settings.mixerPresets.length, MAX_MIXER_PRESETS],
+	];
+	for (const [label, count, cap] of capChecks) {
+		if (count >= cap) {
+			problems.push({
+				kind: 'cap-exceeded',
+				routeId: null,
+				message: `${label}が上限（${cap}）に達しています。超過分は保持されません`,
+			});
+		}
+	}
+	for (const slot of [...profile.voiceFx.vst3Slots, ...(profile.masterInserts ?? [])]) {
+		if (slot.stateBase64 != null && slot.stateBase64.length > MAX_PLUGIN_STATE_BASE64_CHARS) {
+			problems.push({
+				kind: 'cap-exceeded',
+				routeId: null,
+				message: `プラグイン状態（${slot.name}）が上限を超えています。状態は保持されません`,
+			});
+		}
+	}
+	// Duplicate slot ids across chains would make freeze/editor
+	// positions ambiguous; ProfileStore renames, this warns if a
+	// profile bypassed migration.
+	{
+		const seen = new Set<string>();
+		for (const slot of [...profile.voiceFx.vst3Slots, ...(profile.masterInserts ?? [])]) {
+			if (seen.has(slot.id)) {
+				problems.push({
+					kind: 'duplicate-route',
+					routeId: null,
+					message: `インサートスロットID ${slot.id} が声／マスターで重複しています`,
+				});
+			}
+			seen.add(slot.id);
+		}
+	}
 	const sourceKinds = new Map(profile.sources.map((source) => [source.id, source.kind]));
 	const busIds = new Set(profile.buses.map((bus) => bus.id));
 	const known = (id: string): boolean => sourceKinds.has(id) || busIds.has(id) || DESTINATION_IDS.has(id);
