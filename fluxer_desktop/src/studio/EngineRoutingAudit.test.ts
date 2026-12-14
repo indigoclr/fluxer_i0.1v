@@ -50,14 +50,11 @@ describe('feedback cap: longer cycles and parallel routes (TS mirror)', () => {
 	});
 
 	it('self-capture cap covers downstream bus and master stages', () => {
-		const routes = [route('r1', 'daw-share', 'live-bus', 12), route('r2', 'live-bus', 'fluxer-live', 12)];
+		const routes = [route('r1', 'input-1', 'live-bus', 12), route('r2', 'live-bus', 'fluxer-live', 12)];
 		const gains = effectiveRouteGainsDb(routes, {
-			strips: [{sourceId: 'daw-share', gainDb: 0, preampPercent: 100}],
+			strips: [{sourceId: 'input-1', gainDb: 0, preampPercent: 100}],
 			buses: [{id: 'live-bus', gainDb: 12, preampPercent: 200}],
-			dawShare: {
-				inputKind: 'wasapi-loopback',
-				inputs: [{inputKind: 'wasapi-loopback'}],
-			},
+			sources: [{id: 'input-1', kind: 'mixer-input', inputKind: 'wasapi-loopback'}],
 			settings: {masterGainDb: 12}, // legacy output preamp ignored
 		});
 		const downstream = 18 + 12 + 12; // legacy output preamp ignored
@@ -118,7 +115,7 @@ describe('profile migration corruption hardening', () => {
 			buses: [base.buses[0], base.buses[0]],
 			routes: [
 				{id: 'r', fromId: 'voice-mic', toId: 'fluxer-voice', enabled: true, gainDb: 999},
-				{id: 'r', fromId: 'daw-share', toId: 'live-bus', enabled: 'yes', gainDb: Number.NaN},
+				{id: 'r', fromId: 'input-1', toId: 'live-bus', enabled: 'yes', gainDb: Number.NaN},
 				{id: 'bad', fromId: '', toId: 'live-bus', enabled: true, gainDb: 0},
 			],
 			voiceFx: {
