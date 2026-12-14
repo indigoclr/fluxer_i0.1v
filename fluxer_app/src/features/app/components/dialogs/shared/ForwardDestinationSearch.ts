@@ -290,29 +290,3 @@ export interface GuildSearchResult {
 	readonly id: string;
 	readonly score: number;
 }
-
-export function searchGuilds(
-	query: string,
-	guilds: ReadonlyArray<ForwardGuildCandidate>,
-	weights: ReadonlyMap<string, number>,
-	excludedIds: ReadonlySet<string>,
-	limit: number,
-	matchExactIds = false,
-): Array<GuildSearchResult> {
-	const term = createSearchTerm(query.toLocaleLowerCase());
-	const results: Array<GuildSearchResult> = [];
-	for (const guild of guilds) {
-		if (excludedIds.has(guild.id)) continue;
-		const score =
-			matchExactIds && guild.id === query ? SNOWFLAKE_SCORE : scoreSearchTerm(guild.name.toLocaleLowerCase(), term);
-		if (score === 0) continue;
-		results.push(
-			Object.freeze({
-				matchedText: guild.name,
-				id: guild.id,
-				score: SCORE_SCALE * score * (weights.get(guild.id) ?? 1),
-			}),
-		);
-	}
-	return results.sort((left, right) => right.score - left.score).slice(0, limit);
-}
