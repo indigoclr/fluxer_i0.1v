@@ -59,6 +59,7 @@ import {
 	ProhibitIcon,
 	RobotIcon,
 	ShieldIcon,
+	SlidersHorizontalIcon,
 	StarIcon,
 	SwatchesIcon,
 	TranslateIcon,
@@ -228,6 +229,16 @@ const ALL_TABS_DESCRIPTORS: Array<SettingsTabDescriptor> = [
 		category: 'app_settings',
 		label: AUDIO_AND_VIDEO_DESCRIPTOR,
 		icon: MicrophoneIcon,
+		// Desktop: standard audio/video lives inside the studio tab.
+		isVisible: () => !isDesktop(),
+	},
+	{
+		type: 'studio',
+		category: 'app_settings',
+		// Plain string label: studio UI strings are Japanese literals for now.
+		label: 'スタジオ',
+		icon: SlidersHorizontalIcon,
+		isVisible: isDesktop,
 	},
 	{
 		type: 'accessibility',
