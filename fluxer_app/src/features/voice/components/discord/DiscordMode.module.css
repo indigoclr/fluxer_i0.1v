@@ -333,3 +333,12 @@
 .userPanel { margin-top: auto; padding: 0.5rem; border-top: 0.0625rem solid var(--discord-border); color: var(--discord-muted); font-size: 0.8125rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .sidebar { display: flex; flex-direction: column; }
 @media (max-width: 72rem) { .memberList { display: none; } }
+
+/* Same shape as Fluxer chat/call: channel header, message list, call tiles. */
+.channelHeader{display:flex;align-items:center;gap:.75rem;padding:.5rem 0;border-bottom:.0625rem solid var(--discord-border)}
+.callBar{display:flex;flex-wrap:wrap;gap:.5rem;padding:.5rem 0}
+.tile{display:inline-flex;align-items:center;gap:.375rem;padding:.375rem .625rem;border-radius:var(--radius-lg);background:var(--discord-raised)}
+.messageList{display:flex;flex-direction:column;gap:.125rem;padding:.5rem 0}
+.messageRow{padding:.125rem .5rem;border-radius:var(--radius-md);cursor:pointer}
+.messageRow:hover{background:var(--discord-hover)}
+.messageAuthor{font-weight:700;margin-top:.5rem}
