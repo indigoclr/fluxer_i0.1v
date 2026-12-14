@@ -180,7 +180,7 @@ process.stdin.on('data', (chunk) => {
 setInterval(() => undefined, 1000);
 `;
 
-function profileWithSlot(powerGraceMs = 50): StudioProfile {
+function profileWithSlot(): StudioProfile {
 	const profile = defaultStudioProfile();
 	return {
 		...profile,
@@ -198,7 +198,6 @@ function profileWithSlot(powerGraceMs = 50): StudioProfile {
 				},
 			],
 		},
-		settings: {...profile.settings, powerGraceMs},
 	};
 }
 
@@ -226,7 +225,7 @@ describe('StudioEngine lifecycle (fake engine process)', () => {
 		process.env.FLUXER_STUDIO_ENGINE = binary;
 		process.env.FAKE_ENGINE_MODE = mode;
 		process.env.FAKE_ENGINE_LOG = logPath;
-		const engine = new StudioEngine({}, options);
+		const engine = new StudioEngine({}, {powerGraceMs: 50, ...options});
 		engines.push(engine);
 		return {engine, logPath};
 	}
@@ -253,7 +252,7 @@ describe('StudioEngine lifecycle (fake engine process)', () => {
 
 	it('holds the engine while an editor is open, past the idle grace', async () => {
 		const {engine} = makeEngine('ready-pcm');
-		const profile = profileWithSlot(50);
+		const profile = profileWithSlot();
 		expect(engine.openEditor('slot-1', profile).ok).toBe(true);
 		await waitFor(() => engine.getStatus().ready);
 		// Idle activity with a 50 ms grace must not kill the open editor.
@@ -267,7 +266,7 @@ describe('StudioEngine lifecycle (fake engine process)', () => {
 
 	it('queues an editor open during shutdown and replays it after respawn', async () => {
 		const {engine, logPath} = makeEngine('ready-pcm');
-		const profile = profileWithSlot(10);
+		const profile = profileWithSlot();
 		engine.setActivity({...IDLE_ACTIVITY, studioUiVisible: true}, profile);
 		await waitFor(() => engine.getStatus().ready);
 		// Go idle: shutdown is sent after the grace, exit takes 250 ms.
@@ -286,7 +285,7 @@ describe('StudioEngine lifecycle (fake engine process)', () => {
 
 	it('re-activation during shutdown respawns instead of staying stopped', async () => {
 		const {engine, logPath} = makeEngine('ready-pcm');
-		const profile = profileWithSlot(10);
+		const profile = profileWithSlot();
 		engine.setActivity({...IDLE_ACTIVITY, inCall: true}, profile);
 		await waitFor(() => engine.getStatus().ready);
 		engine.setActivity(IDLE_ACTIVITY, profile);
