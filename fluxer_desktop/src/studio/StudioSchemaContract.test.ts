@@ -149,7 +149,7 @@ describe('single-field migration', () => {
 		expect('legacyMixerVcaOffsetMigrated' in doubleSaved.settings).toBe(false);
 	});
 
-	it('trackName splits into display / publish / device', () => {
+	it('legacy trackName unwinds into deviceName and is dropped', () => {
 		const migrated = migrateStudioProfile(
 			legacyRaw((raw) => {
 				raw.sources = [
@@ -175,10 +175,11 @@ describe('single-field migration', () => {
 		);
 		const voice = migrated.sources.find((source) => source.id === 'voice-mic');
 		const input = migrated.sources.find((source) => source.id === 'input-1');
-		expect(voice?.trackName).toBe('');
+		expect(voice).not.toHaveProperty('trackName');
+		expect(voice).not.toHaveProperty('trackEnabled');
 		expect(voice?.deviceName).toBe('マイク (USB)');
 		expect(input?.kind).toBe('mixer-input');
-		expect(input?.trackName).toBe('');
+		expect(input).not.toHaveProperty('trackName');
 		expect(input?.deviceName).toBe('DAW.exe');
 	});
 
@@ -271,11 +272,11 @@ describe('shared defaults', () => {
 });
 
 describe('fixed settings list completeness', () => {
-	it('all 18 fixed keys are deleted and leave no live or backup field', () => {
-		expect(Object.keys(FIXED_STUDIO_SETTINGS)).toHaveLength(13);
+	it('all 19 fixed keys are deleted and leave no live or backup field', () => {
+		expect(Object.keys(FIXED_STUDIO_SETTINGS)).toHaveLength(14);
 		expect(TIER_OWNED_FIXED_SETTING_KEYS).toHaveLength(5);
-		expect(FIXED_STUDIO_SETTING_KEYS).toHaveLength(18);
-		expect(new Set(FIXED_STUDIO_SETTING_KEYS).size).toBe(18);
+		expect(FIXED_STUDIO_SETTING_KEYS).toHaveLength(19);
+		expect(new Set(FIXED_STUDIO_SETTING_KEYS).size).toBe(19);
 		const legacyValues = Object.fromEntries(FIXED_STUDIO_SETTING_KEYS.map((key) => [key, `legacy-${key}`]));
 		const migrated = migrateStudioProfile(legacyRaw((raw) => {
 			Object.assign(raw.settings, legacyValues);
@@ -305,15 +306,19 @@ describe('fixed settings list completeness', () => {
 			expect(tab, key).not.toMatch(new RegExp(`settings\\.${key}\\s*=`));
 		}
 		const config = read('fluxer_desktop/native/studio-engine/src/config.rs');
-		expect(config).toContain('silence_warning_enabled: true');
-		expect(config).toContain('silence_threshold_db: -70.0');
-		expect(config).toContain('silence_warn_after_ms: 3000');
-		expect(config).toContain('power_grace_ms: 10000');
+		// Silence warning is fixed in the DSP detector, not a config
+		// field; power grace is Electron-owned. Neither is read from
+		// the profile by the engine.
+		const dsp = read('fluxer_desktop/native/studio-engine/src/dsp.rs');
+		expect(dsp).toContain('const THRESHOLD_DB: f32 = -70.0;');
+		expect(dsp).toContain('const WARN_AFTER_MS: u64 = 3000;');
+		expect(config).not.toContain('silence_warning_enabled');
+		expect(config).not.toContain('power_grace_ms');
 		// Separate Voice/Live tracks and the 8-track cap are fixed
 		// in the bridge plan, so the engine has no such fields.
 		expect(config).not.toContain('publish_separate_tracks');
 		expect(config).not.toContain('max_tracks');
-		expect(config).toContain('music_preset: true');
+		expect(config).not.toContain('music_preset');
 		// Meter fps reaches the engine only as the tier-owned injection.
 		const engine = read('fluxer_desktop/src/main/StudioEngine.ts');
 		expect(engine).toContain('meterFps: hooks.meterFps');
