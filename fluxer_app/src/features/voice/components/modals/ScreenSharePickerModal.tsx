@@ -1651,8 +1651,7 @@ const ScreenSharePickerModalLoadedContent = observer(
 									onClick={() =>
 										void patchStudioAndRefresh((profile) => {
 											profile.activeSceneId = scene.id;
-											if (profile.settings) profile.settings.screenShareSceneSource = true;
-										})
+											})
 									}
 									data-flx="voice.screen-share-picker-modal.studio.scene-select"
 								>
@@ -1663,42 +1662,6 @@ const ScreenSharePickerModalLoadedContent = observer(
 					</div>
 					<div className={styles.stateTitle} data-flx="voice.screen-share-picker-modal.studio.scene-note">
 						シーン合成publishは未配線（選択保存のみ）
-					</div>
-					<div className={styles.stateActions} data-flx="voice.screen-share-picker-modal.studio.audio-actions">
-						<Button
-							variant={settings.audioShareEnabled === true ? 'primary' : 'secondary'}
-							disabled={studioBusy}
-							aria-pressed={settings.audioShareEnabled === true}
-							onClick={() =>
-								void patchStudioAndRefresh((profile) => {
-									if (profile.settings) {
-										profile.settings.audioShareEnabled = profile.settings.audioShareEnabled !== true;
-									}
-								})
-							}
-							data-flx="voice.screen-share-picker-modal.studio.audio-share"
-						>
-							{settings.audioShareEnabled === true ? 'オーディオ共有 ●' : 'オーディオ共有'}
-						</Button>
-						<Button
-							variant={VoiceSettings.getShareAppAudio() ? 'primary' : 'secondary'}
-							aria-pressed={VoiceSettings.getShareAppAudio()}
-							onClick={() => {
-								// Single source: standard VoiceSettings.shareAppAudio.
-								// The legacy studio mirror is never written again;
-								// drop it if an old profile still carries one.
-								const next = !VoiceSettings.getShareAppAudio();
-								VoiceSettingsCommands.update({shareAppAudio: next, muteStreamAudio: !next});
-								if (typeof studioProfile?.settings?.screenShareAppAudio === 'boolean') {
-									void patchStudioAndRefresh((profile) => {
-										if (profile.settings) delete profile.settings.screenShareAppAudio;
-									});
-								}
-							}}
-							data-flx="voice.screen-share-picker-modal.studio.app-audio"
-						>
-							アプリ音声
-						</Button>
 					</div>
 				</div>
 			);
