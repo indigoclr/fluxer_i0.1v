@@ -17,7 +17,11 @@
 
 import {execFileSync, spawnSync} from 'node:child_process';
 import * as fs from 'node:fs';
+import {createRequire} from 'node:module';
 import * as path from 'node:path';
+
+const require = createRequire(import.meta.url);
+const {verifyStudioEngineBinary} = require('./package-verify.cjs');
 
 const ROOT_DIR = path.resolve(import.meta.dirname, '..');
 const CRATE_DIR = path.join(ROOT_DIR, 'native', 'studio-engine');
@@ -87,4 +91,32 @@ fs.mkdirSync(DIST_BIN_DIR, {recursive: true});
 const destination = path.join(DIST_BIN_DIR, binaryName);
 fs.copyFileSync(builtBinary, destination);
 if (!isWindowsTarget) fs.chmodSync(destination, 0o755);
-console.log(`[build-studio-engine] copied ${builtBinary} -> ${destination}`);
+// dist-bin/ holds exactly one binary and packaging trusts it for the
+// target being packaged, so prove here that what cargo produced
+// really is the requested platform/arch (a stale or mis-targeted
+// artifact must fail now, not inside a user's portable folder).
+const targetPlatform =
+	target == null
+		? process.platform
+		: target.includes('windows')
+			? 'win32'
+			: target.includes('apple') || target.includes('darwin')
+				? 'darwin'
+				: 'linux';
+const targetArch =
+	target == null
+		? process.arch
+		: target.startsWith('aarch64') || target.startsWith('arm64')
+			? 'arm64'
+			: target.startsWith('x86_64')
+				? 'x64'
+				: null;
+if (targetArch == null) {
+	fail(`cannot map Rust target ${target} to a package architecture (expected x86_64-* or aarch64-*).`);
+}
+try {
+	verifyStudioEngineBinary(destination, {platform: targetPlatform, arch: targetArch});
+} catch (error) {
+	fail(error.message);
+}
+console.log(`[build-studio-engine] copied ${builtBinary} -> ${destination} (${targetPlatform}/${targetArch} verified)`);
