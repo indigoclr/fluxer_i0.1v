@@ -643,6 +643,16 @@ SmartScreenの案内を `PORTABLE.md` に明記する。
 
 ---
 
+### アクティブUI簡素化（2026-12-14、実装済み・実機未検証）
+
+- 説明は設定のみ。Discordモードの説明注記・能力マトリクス表示を削除し状態表示のみ。ミキサーパネル下部説明・フッター説明を削除（Routesのみ）。
+- 警告「!」バッジ: ストリップ（無音・循環・欠落センド・I/O注記）とパネル（エンジンエラー・問題・フィードバック経路）。件数表示、無警告時も不可視バッジで場所確保（レイアウトシフトなし）、本文はポップオーバーのみ。
+- 空きインサートウェル: プロファイルの `empty:true` プレースホルダ。`placeInsertAt/removeInsertAt/moveInsert`（MixerHistory.ts、単体テスト済み）で位置保持、エンジン `config.rs` が空きをスキップ。設定側チェーンも同じ意味論。
+- ミキサー内パラメータ: `BuiltinParamEditor`（EQ3セクション/Gate/Comp/Limiter全項目）、ヘッダー（トラック・位置選択・置き換え▾・Target◎）、BYP/Compare/OFF。`onInsertParamChange` 経由で保存・履歴（連続編集は合体）。VST3はエディタ起動＋BYP/OFF。
+- Pan Depth: `settings.panDepthDb`、TS `panGains(pan,depth)` / Rust `pan_gains_depth` 同一式（中央=depth、端=1/0、0=旧バランス則）。既存プロファイル欠落時は0を補完、新規-3。設定UI選択式。
+- グループ: オフセット保持＋限界で全体停止、Ctrlクラッチ。Preセンド青（`.slotPre`）＋FMPラベル。
+- 検証: Rust 49件・TS（MixerHistory 10件、Studio 48件）パス、対象TSX構文確認。Windows実機・実VST3/Waves・Discord実サーバーは未検証。
+
 ## 5. 配布
 
 - CIはWindows x64 / arm64のみ（`.github/workflows/portable-release.yml`、手動実行）。
