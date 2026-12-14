@@ -4,9 +4,10 @@ import type {VoiceFxChain} from './Types';
 
 /**
  * Built-in processing has two layers (2026-12-14, final):
- * - Always-on strip controls: only the 0-200% input/output preamps
- *   (input/bus strips have both, master output only). These are not
- *   inserts and cannot be removed.
+ * - Always-on strip control: only the 0-398% input preamp
+ *   (+12.0 dB max, unity 100%; input/bus strips, never master).
+ *   It is not an insert and cannot be removed. There is no
+ *   output preamp.
  * - Optional built-in inserts, four kinds living in the same insert
  *   chain as VST3 plugins at any position (see BuiltinPluginKind in
  *   Types.ts): EQ (3 sections, each HP/peaking/LP selectable, default
