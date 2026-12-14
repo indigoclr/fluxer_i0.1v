@@ -123,7 +123,7 @@ interface StudioProfile {
 		/** Mic capture endpoint id selected in the voice strip I/O section. */
 		inputDeviceId?: string | null;
 		processors: Array<VoiceFxProcessor>;
-		vst3Slots: Array<{id: string; name: string; enabled: boolean; bypassed: boolean; [key: string]: unknown}>;
+		vst3Slots: Array<{id: string; name: string; enabled: boolean; bypassed: boolean; empty?: boolean; [key: string]: unknown}>;
 		[key: string]: unknown;
 	};
 	/** DAW/app share inputs selected in the DAW strip I/O section (same
@@ -391,10 +391,10 @@ function ToggleButton({
 }
 
 const DESTINATION_LABELS: Record<string, string> = {
-	'fluxer-voice': 'Fluxer通話',
-	'fluxer-live': 'Fluxer Live',
-	'discord-bot': 'Discord Bot',
-	'local-monitor': 'ローカルモニター',
+	'fluxer-voice': 'Voice',
+	'fluxer-live': 'Live',
+	'discord-bot': 'Discord',
+	'local-monitor': 'Monitor',
 };
 
 
@@ -410,6 +410,7 @@ function StudioMixerPanel() {
 	const [loading, setLoading] = useState(true);
 	const [saveState, setSaveState] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle');
 	const [savedAt, setSavedAt] = useState<string | null>(null);
+	const [warningsOpen, setWarningsOpen] = useState(false);
 	const panelRef = useRef<HTMLElement | null>(null);
 	// Resizable panel height (top-edge drag / arrow keys on the handle),
 	// persisted as settings.mixerPanelHeightPx in the shared profile.
@@ -725,6 +726,18 @@ function StudioMixerPanel() {
 		DESTINATION_LABELS[id] ??
 		id;
 
+	const panelWarnings: Array<string> = [
+		...(status?.silenceWarning?.silent ? [`無音: ${status.silenceWarning.message}`] : []),
+		...(status?.lastError ? [`エンジン: ${status.lastError}`] : []),
+		...(error != null ? [error] : []),
+		...problems,
+		...(profile?.routes ?? []).flatMap((route) => {
+			if (!route.enabled || route.muted) return [];
+			const loop = feedbackLoopPath((profile?.routes ?? []).filter((c) => c.id !== route.id), route.fromId, route.toId);
+			return loop != null ? [`フィードバック循環: ${loop.map(sourceName).join(' → ')}（割当保持・実効上限 ${FEEDBACK_LOOP_GAIN_CAP_DB}dB）`] : [];
+		}),
+	];
+
 	return (
 		<aside
 			ref={panelRef}
@@ -767,8 +780,8 @@ function StudioMixerPanel() {
 						active={profile.settings.audioShareEnabled === true}
 						label={
 							profile.settings.audioShareEnabled === true
-								? `オーディオ共有中（${profile.settings.audioShareDestination === 'discord' ? 'Discord' : profile.settings.audioShareDestination === 'both' ? 'Fluxer+Discord' : 'Fluxer'}）`
-								: 'オーディオ共有'
+								? 'Audio ●'
+								: 'Audio'
 						}
 						title="画面共有とは別枠の音声専用共有を開始/停止（共有先は設定＞スタジオ＞オーディオ共有）"
 						onClick={() =>
@@ -797,13 +810,16 @@ function StudioMixerPanel() {
 					data-flx="voice.mixer.save-state"
 				>
 					{saveState === 'saving'
-						? '保存中…'
+						? '…'
 						: saveState === 'saved'
-							? `保存・反映しました${savedAt != null ? ` ${savedAt}` : ''}`
+							? '✓'
 							: saveState === 'error'
-								? 'エラー: 保存失敗'
+								? '!'
 								: ''}
 				</span>
+				<button type="button" className={styles.warningBadge} style={panelWarnings.length === 0 ? {visibility: 'hidden'} : undefined} aria-hidden={panelWarnings.length === 0} tabIndex={panelWarnings.length === 0 ? -1 : 0} aria-label={panelWarnings.length > 0 ? `警告 ${panelWarnings.length}件` : undefined} aria-expanded={warningsOpen} title="警告" onClick={() => {if (panelWarnings.length > 0) setWarningsOpen((v) => !v);}} data-flx="voice.mixer.warning-badge">
+					!{panelWarnings.length > 1 ? panelWarnings.length : ''}
+				</button>
 				<button type="button" className={styles.iconButton} aria-label="元に戻す" title="元に戻す (Ctrl+Z)" disabled={!historyRef.current.canUndo} onClick={undo} data-flx="voice.mixer.undo">↩</button>
 				<button type="button" className={styles.iconButton} aria-label="やり直す" title="やり直す (Ctrl+Y)" disabled={!historyRef.current.canRedo} onClick={redo} data-flx="voice.mixer.redo">↪</button>
 				<button
@@ -832,34 +848,20 @@ function StudioMixerPanel() {
 				</div>
 			)}
 
-			{status?.silenceWarning?.silent && (
-				<p className={styles.warning} role="alert" data-flx="voice.mixer.silence-warning">
-					警告: 無音 — {status.silenceWarning.message}
-				</p>
-			)}
-			{status?.lastError != null && status.lastError !== '' && (
-				<p className={styles.warning} data-flx="voice.mixer.engine-error">
-					エラー: エンジン {status.lastError}
-				</p>
-			)}
-			{error != null && (
-				<p className={styles.error} role="alert" data-flx="voice.mixer.error">
-					{error}
-				</p>
-			)}
-			{problems.map((problem, index) => (
-				<p key={`${problem}-${index}`} className={styles.warning} data-flx="voice.mixer.problem">
-					{problem}
-				</p>
-			))}
 
+			{warningsOpen && panelWarnings.length > 0 && (
+				<div className={styles.warningsPopover} role="alertdialog" aria-label="警告" data-flx="voice.mixer.warnings">
+					{panelWarnings.map((warning, i) => <p key={i} className={styles.warning} role="alert">{warning}</p>)}
+					<button type="button" className={styles.iconButton} onClick={() => setWarningsOpen(false)}>閉じる</button>
+				</div>
+			)}
 			{loading && profile == null ? (
 				<p className={styles.note} data-flx="voice.mixer.loading">
-					読み込み中…
+					…
 				</p>
 			) : profile == null ? (
 				<p className={styles.note} data-flx="voice.mixer.unavailable">
-					ミキサーを利用できません。
+					—
 				</p>
 			) : (
 				<div className={styles.body} data-flx="voice.mixer.body">
@@ -874,20 +876,14 @@ function StudioMixerPanel() {
 					/>
 					<div className={styles.bottomArea} data-flx="voice.mixer.bottom-area">
 					<button type="button" className={styles.bottomToggle} aria-expanded={profile.settings.mixerBottomCollapsed === false} title="説明・詳細設定の表示切替（ストリップ優先、状態は保存されます）" onClick={() => edit((draft) => {draft.settings.mixerBottomCollapsed = draft.settings.mixerBottomCollapsed === false;}, true)} data-flx="voice.mixer.bottom-toggle">
-						{profile.settings.mixerBottomCollapsed === false ? '▾' : '▸'} 説明・詳細設定（ルーティング詳細／インサート説明）
+						{profile.settings.mixerBottomCollapsed === false ? '▾' : '▸'} Routes
 					</button>
 					{profile.settings.mixerBottomCollapsed === false && (
 					<div className={styles.bottomContent} data-flx="voice.mixer.bottom-content">
-<p className={styles.note} data-flx="voice.mixer.meter-note">
-						信号順序（直接入力＝声ストリップのみ）: 入力→入力プリアンプ→インサートチェーン（内蔵/VST3混在）→Preセンド→ミュート→フェーダー→Postセンド→出力プリアンプ→出力。音声処理（内蔵インサート＋VST3チェーン）は直接入力（声）専用で、DAW共有／アプリ音声／バス／マスターには処理チェーンも処理設定もありません（プリアンプ・フェーダー・パン・ミュート・ソロ・ルーティング・センド、マスターはトリムのみ）。プリアンプは入出力とも内蔵常設（入力/バスは両方、マスターは出力のみ）で、出力プリアンプはメイン出力のみをトリムし、センドレベルは変わりません。ゲートは常設ではなく直接入力専用チェーンの内蔵インサートです。声ストリップのインサート欄で内蔵ゲートを追加し、ドラッグ／Alt+上下キーで任意の位置へ並び替えます。メーターはエンジン計測の入力ソース別レベルです。ミキサー表示中は通話外でもモニターモードでキャプチャし（送信はしません）、入力・ルーティング変更は即時反映されます。マスターは右端に固定されます。
-					</p>
 					<details className={styles.section} data-flx="voice.mixer.routes">
 						<summary className={styles.sectionTitle} data-flx="voice.mixer.routes-title">
-							ルーティング（詳細）
+							Routes
 						</summary>
-						<p className={styles.note} data-flx="voice.mixer.routes-note">
-							出力（出力ループバック／アプリ出力／バス出力）を入力に割り当てることは正規の使い方です。実際にフィードバック循環になる割当だけ警告し、経路表示＋実効ゲイン上限{FEEDBACK_LOOP_GAIN_CAP_DB}dB＋ワンクリックミュートで対処します。割当は保持され自動無効化されません。
-						</p>
 						{profile.routes.map((route) => {
 							const loop =
 								route.enabled && !route.muted
@@ -942,7 +938,7 @@ function StudioMixerPanel() {
 											}
 											data-flx="voice.mixer.route-loop-mute"
 										>
-											ワンクリックでミュート
+											Mute
 										</button>
 									</span>
 								)}
@@ -951,22 +947,11 @@ function StudioMixerPanel() {
 						})}
 					</details>
 
-					<details className={styles.section} open data-flx="voice.mixer.insert-note">
-						<summary className={styles.sectionTitle} data-flx="voice.mixer.insert-note-title">
-							直接入力（声）専用インサート（内蔵ゲート／EQ／コンプレッサー／リミッター＋VST3）
-						</summary>
-						<p className={styles.note} data-flx="voice.mixer.insert-note-body">
-							音声処理は直接入力（声）専用です。DAW共有／アプリ音声／バス／マスターにはインサートも処理設定もありません。ゲートは常設段ではなく、直接入力専用チェーンへ追加する内蔵ゲートです。声ストリップのインサート欄下のピッカーで「内蔵ゲート」を選んで追加し、スロットのドラッグまたはフォーカスしてAlt+↑／Alt+↓で任意の位置へ並び替えます（パラメータは保持されます）。内蔵4種はすべて「内蔵」表示でVST3ではなくレイテンシ0です。しきい値・アタック・ホールド・リリース・レンジの編集と開閉／GR表示は設定＞スタジオ＞直接入力（声）専用インサートチェーンの各段エディタで行います。合計レイテンシは並び替え・追加・削除のたびに再計算され、ヘッダーと各ストリップのエンジン行に表示されます。
-						</p>
-					</details>
 					</div>
 					)}
 					</div>
 				</div>
 			)}
-			<footer className={styles.footer} data-flx="voice.mixer.footer">
-				Ctrl+Shift+M: 表示/非表示 ・ Esc: 閉じる ・ 上端ドラッグ/上下キー: 高さ変更 ・ Alt+クリック: フェーダー0dB/パン中央/入出力プリアンプ100% ・ インサート: 空きクリックでプラグイン一覧／使用中クリックでエディタ・Ctrl+クリックでバイパス・▾/右クリックでメニュー（No Insert最上段）／ドラッグ・Alt+↑↓で並び替え（声のみ） ・ センド空きクリックで送り先一覧・右クリックでNo Send ・ トラック: ヘッダードラッグ/名前Alt+←→で並び替え・色バー・OFF・名前ダブルクリックで改名 ・ Ctrl+Z/Ctrl+Y: 元に戻す/やり直す ・ Shift+ドラッグ: 微調整 ・ 変更は即時保存・エンジンへ反映されます
-			</footer>
 		</aside>
 	);
 }
