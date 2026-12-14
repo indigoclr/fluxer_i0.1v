@@ -34,7 +34,7 @@
 
 .bannerSlot {
 	position: fixed;
-	top: calc(var(--window-bar-reserved, 0px) + env(safe-area-inset-top, 0px) + 0.5rem);
+	top: calc(var(--window-bar-reserved, 0px) + env(safe-area-inset-top, 0px) + var(--spacing-2));
 	left: calc(env(safe-area-inset-left, 0px) + 0.5rem);
 	right: calc(env(safe-area-inset-right, 0px) + 0.5rem);
 }
