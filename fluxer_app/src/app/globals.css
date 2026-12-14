@@ -813,12 +813,23 @@ img::before {
 }
 
 html.reduced-motion *,
+html.low-spec-reduced-motion *,
 html.reduced-motion *::before,
-html.reduced-motion *::after {
+html.low-spec-reduced-motion *::before,
+html.reduced-motion *::after,
+html.low-spec-reduced-motion *::after {
 	animation-duration: 0.01ms !important;
 	animation-delay: 0s !important;
 	animation-iteration-count: 1 !important;
 	transition-duration: 0s !important;
 	transition-delay: 0s !important;
 	scroll-behavior: auto !important;
+}
+
+/* Low-spec tier: decorative effects off (blur/shadow compositing). */
+html[data-low-spec-decorative='off'] *,
+html[data-low-spec-decorative='off'] *::before,
+html[data-low-spec-decorative='off'] *::after {
+	backdrop-filter: none !important;
+	-webkit-backdrop-filter: none !important;
 }
