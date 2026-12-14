@@ -2272,7 +2272,7 @@ export default function StudioTab(): React.ReactElement {
 		<SettingsTabContainer data-flx="user.studio-tab.settings-tab-container">
 			<div className={styles.root} ref={rootRef}>
 				<div>
-					<h2 className={styles.sectionTitle}>Fluxer Studio 設定</h2>
+					<h2 className={styles.sectionTitle}>スタジオ</h2>
 					<Note>{portableText}</Note>
 					<p className={engineIsError ? styles.err : styles.note}>{engineText}</p>
 					{engine?.silenceWarning?.silent && (
@@ -2314,19 +2314,19 @@ export default function StudioTab(): React.ReactElement {
 								<nav aria-label="スタジオ設定ナビゲーション" className={styles.row}>
 					{[
 						['Discord', 'studio-discord'],
-						['画面共有・シーン', 'studio-screen-share'],
+						['画面共有', 'studio-screen-share'],
 						['オーディオ共有', 'studio-audio-share'],
 						['ミキサー', 'studio-mixer'],
-						['インサート（声専用）', 'studio-vst3'],
+						['インサート', 'studio-vst3'],
 						['低スペック', 'studio-low-spec'],
 						['テスト', 'studio-test'],
 					].map(([label, id]) => (
-						<button key={id} type="button" className={styles.button} onClick={() => document.getElementById(id)?.scrollIntoView({behavior: 'smooth'})}>
+						<button key={id} type="button" className={styles.button} onClick={() => {const el = document.getElementById(id) as HTMLDetailsElement | null; if (el != null) {el.open = true; el.scrollIntoView({behavior: 'smooth'});}}}>
 							{label}
 						</button>
 					))}
 				</nav>
-<Section id="studio-discord" title="Discord Bot 連携（APIトークン入力はここ）" defaultOpen>
+<Section id="studio-discord" title="Discord Bot" defaultOpen>
 					<Note>
 						手順: ① Discord Developer Portal で Bot を作成 → ② Botトークンを下に入力して保存 →
 						③ 接続テスト（トークン検証＋Bot情報＋参加サーバー読み取り）→ ④ 検証済みClient IDから招待URLを生成してサーバーへBotを追加。サーバー／チャンネルID手入力は任意（旧・保存済みIDへの直接参加用）です。
@@ -3259,7 +3259,7 @@ export default function StudioTab(): React.ReactElement {
 						</>
 					)}
 				</Section>
-				<Section id="studio-test" title="セルフテスト" defaultOpen>
+				<Section id="studio-test" title="テスト">
 					<Note>テスト環境が無くても、この画面だけで主要機能を確認できます。</Note>
 					<div className={styles.row}>
 						<Btn onClick={() => void runSelfTest()}>セルフテストを実行</Btn>
@@ -3288,7 +3288,7 @@ export default function StudioTab(): React.ReactElement {
 					))}
 				</Section>
 
-				<Section id="studio-audio-share" title="DAW出力共有（仮想ミキサー入力・複数選択可）" defaultOpen>
+				<Section id="studio-audio-share" title="DAW出力・オーディオ共有">
 					<ol className={styles.guide}>
 						{DAW_SHARE_SETUP_GUIDE_JA.map((item, i) => (
 							<li key={i}>{item}</li>
@@ -3409,7 +3409,7 @@ export default function StudioTab(): React.ReactElement {
 					{msg('preset')}
 				</Section>
 
-								<Section id="studio-screen-share" title="画面共有・シーン（OBS型取り込み統合）" defaultOpen>
+								<Section id="studio-screen-share" title="画面共有" defaultOpen>
 					<Note>取り込み式共有: 画面／ウィンドウ／アプリ／カメラ／範囲／シーンから選んで開始します。通話中は通話画面の画面共有ボタンでも同じピッカーが開きます。アプリ音声は下のトグルで連動し、オーディオ共有は画面共有とは別枠で単独開始できます。</Note>
 					<div className={styles.row} role="tablist" aria-label="取り込み種別">
 						{([['screen','画面'],['window','ウィンドウ'],['app','アプリ'],['camera','カメラ'],['region','範囲'],['scene','シーン']] as const).map(([key,label]) => (
@@ -3583,7 +3583,7 @@ export default function StudioTab(): React.ReactElement {
 					{msg('mixer')}
 				</Section>
 
-				<Section id="studio-vst3" title="直接入力（声）専用インサートチェーン（内蔵＋VST3、最大16段）" defaultOpen>
+				<Section id="studio-vst3" title="インサート（声）">
 					<Note>
 						このチェーンは直接入力（声）専用です。DAW共有／アプリ音声／バス／マスターには音声処理（内蔵インサート・VST3とも）も処理設定もなく、ミキサー操作のみです。内蔵プラグイン（ゲート／EQ／コンプレッサー／リミッターの4種）はスキャン不要でレイテンシ0、複数段・並び替え・複製・バイパス・削除がVST3と同じようにできます。ゲートも常設ではなくこの直接入力専用チェーンのインサートで、任意の位置に置けます。並び替えは各段のドラッグハンドル（⠿）のドラッグ、↑↓ボタン、または段にフォーカスしてAlt+↑／Alt+↓でできます。パラメータは並び替えで保持され、合計レイテンシは再計算されます。パラメータはこの画面で直接編集し、プロファイル／プリセットに保存されます。通話していない時はVST3プラグインがバイパス＋アンロードされ、CPU/メモリを占有しません。クラッシュしたVST3プラグインはブラックリスト化され、その段だけバイパスされます。
 					</Note>
@@ -3900,7 +3900,7 @@ export default function StudioTab(): React.ReactElement {
 					{msg('vst3')}
 				</Section>
 
-				<Section title="ルーティングマトリクス（入力→出力割当）">
+				<Section title="ルーティング">
 					<Note>
 						単一ユーザーの複数トラック／複数接続を活用し、入力ごとに個別トラックとして割り当てられます。出力（出力デバイスのループバック／アプリ出力／バス出力）を入力として割り当てることは正規の使い方で、出力であることを理由に拒否されません。実際にフィードバック循環になる割当だけ、経路を表示して警告し、実効ゲインを-12dBに制限します。割当自体は保持され自動無効化されません（止める場合はワンクリックでミュート）。自アプリ再生音のキャプチャ除外は維持されます。
 					</Note>
@@ -4020,7 +4020,7 @@ export default function StudioTab(): React.ReactElement {
 					{msg('matrix')}
 				</Section>
 
-				<Section title="共有インプット設定">
+				<Section title="共有インプット">
 					<Note>入力毎の種別・デバイス・チャンネルペア・ゲイン・パン・モノ/ステレオ・無音しきい値・レイテンシ補正・共有先。</Note>
 					<div className={styles.row}>
 						<Btn onClick={() => void rescanDevices()}>デバイス再スキャン</Btn>
@@ -4225,7 +4225,7 @@ export default function StudioTab(): React.ReactElement {
 					{msg('scenes')}
 				</Section>
 
-				<Section title="通話テスト（機能有効化）" defaultOpen>
+				<Section title="通話テスト">
 					<Note>
 						テスト時は各機能を有効化して動作確認できます。有効化すると電源プランが切り替わり、直接入力（声）専用インサートチェーン（内蔵＋VST3）・DAWキャプチャ・Discord送信がアクティブになります（DAWキャプチャ自体に処理はかかりません）。
 					</Note>
@@ -4262,7 +4262,7 @@ export default function StudioTab(): React.ReactElement {
 					{powerText && <Note>{powerText}</Note>}
 				</Section>
 
-				<Section title="音声・配信設定">
+				<Section title="音声・配信">
 					<label className={styles.label}>
 						デバイス サンプルレート（内部処理は常時48kHzステレオ。現行エンジンはデバイスレート追従固定で、この選択は未配線です）
 						<select
@@ -4307,7 +4307,7 @@ export default function StudioTab(): React.ReactElement {
 					<NumField label="Discord送信ゲイン dB" value={settings.discordGainDb} min={-60} max={12} step={0.5} onChange={(v) => setSetting('discordGainDb', v)} />
 				</Section>
 
-				<Section title="直接入力（声）専用インサートチェーン全体（バイパス／Dry・Wet）">
+				<Section title="インサート全体">
 					<Note>
 						この全体バイパス／Dry・Wetも直接入力（声）専用で、DAW共有／アプリ音声／バス／マスターには影響しません（処理自体がありません）。ゲートは常設段ではなく、直接入力専用チェーンへ追加する内蔵ゲートです。上の直接入力（声）専用インサートチェーンで「＋ 内蔵ゲートを追加」し、ドラッグ／↑↓／Alt+↑↓で任意の位置へ並び替えてください。しきい値・アタック・ホールド・リリース・レンジは各内蔵ゲート段のインラインエディタで個別に設定でき、開閉とGRもそこで表示されます。内蔵ゲート／EQ／コンプレッサー／リミッターはすべて「内蔵」表示でVST3ではなく、レイテンシは0です。
 					</Note>
@@ -4327,7 +4327,7 @@ export default function StudioTab(): React.ReactElement {
 					/>
 				</Section>
 
-				<Section id="studio-low-spec" title="低スペック・品質ティア" defaultOpen>
+				<Section id="studio-low-spec" title="低スペック">
 					<Note>
 						低スペックPCでも安定動作させるための品質ティアです。ティア変更・自動降格で変わるのは映像解像度・fps・ビットレート・メーター更新のみで、音声・ミキサー設定は変更しません（音声の継続を最優先します）。
 					</Note>
@@ -4406,7 +4406,7 @@ export default function StudioTab(): React.ReactElement {
 					{msg('low-spec')}
 				</Section>
 
-				<Section title="シーン・画質設定">
+				<Section title="画質">
 					<NumField label="幅 px" value={settings.sceneWidth} min={320} max={3840} step={2} onChange={(v) => setSetting('sceneWidth', v)} />
 					<NumField label="高さ px" value={settings.sceneHeight} min={240} max={2160} step={2} onChange={(v) => setSetting('sceneHeight', v)} />
 					<NumField label="fps" value={settings.sceneFps} min={1} max={60} onChange={(v) => setSetting('sceneFps', v)} />
@@ -4414,7 +4414,7 @@ export default function StudioTab(): React.ReactElement {
 					<NumField label="音声ビットレート kbps" value={settings.audioBitrateKbps} min={64} max={510} step={16} onChange={(v) => setSetting('audioBitrateKbps', v)} />
 				</Section>
 
-				<Section title="トラック割当・テスト設定">
+				<Section title="トラック割当">
 					<NumField label="個別トラック上限" value={settings.maxTracks ?? 8} min={1} max={16} onChange={(v) => setSetting('maxTracks', v)} />
 					<Note>入力数分の個別トラックpublish上限。超過分はフォールバック先へ集約されます。</Note>
 					<label className={styles.label}>
