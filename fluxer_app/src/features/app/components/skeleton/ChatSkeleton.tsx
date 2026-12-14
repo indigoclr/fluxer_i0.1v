@@ -142,9 +142,6 @@ function resolveHeaderActionProjection(presentation: ChatSkeletonPresentation): 
 	if (presentation.staffToolsVisible) {
 		persistentDesktopActionCount += 1;
 	}
-	if (presentation.updaterVisible) {
-		persistentDesktopActionCount += 1;
-	}
 	return {
 		desktopLeadingCount: presentation.headerDesktopLeadingActionCount ?? defaults.desktopLeadingCount,
 		mobileCount: presentation.headerMobileActionCount ?? defaults.mobileCount,
