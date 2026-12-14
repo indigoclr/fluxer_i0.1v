@@ -675,16 +675,16 @@ function bridgeState(): unknown {
 }
 
 /**
- * Audio share -> engine activity. Enabling it with a designated
- * output (mixer Audio toggle + output selector, both save the
- * profile) wakes the designated-output capture even without
- * screen share; disabling or clearing the designation releases
- * only the share-owned flag.
+ * Audio share -> engine activity. Enabled + designated is
+ * direct-share state, not a live send by itself: outside a
+ * call / screen share / Discord sending it captures and
+ * publishes nothing. The engine starts the designated-output
+ * capture when a real send goes live (and stops it with it).
  */
 function syncAudioShareActivity(profile: StudioProfile): void {
 	const enabled =
 		profile.settings.audioShareEnabled === true && profile.settings.audioShareOutput != null;
-	applyActivityReport({source: 'share', liveSharing: enabled}, profile);
+	applyActivityReport({source: 'share', shareAudioDirect: enabled}, profile);
 }
 
 let lastBridgeStateJson = '';
@@ -792,18 +792,32 @@ const studioEngine = new StudioEngine({
 				if (!win.isDestroyed()) win.webContents.send('fluxer-studio:editor-event', event);
 			}
 		}
-		if (event.type === 'editor-closed' && event.x != null && event.y != null && cachedProfile != null) {
-			// Remember popup position per slot for next open.
-			const updated: StudioProfile = {...cachedProfile, settings: {...cachedProfile.settings,
-				pluginEditorPositions: {...(cachedProfile.settings.pluginEditorPositions ?? {}), [event.slotId]: {x: event.x, y: event.y}}}};
+		if (
+			event.type === 'editor-closed' &&
+			typeof event.x === 'number' && Number.isFinite(event.x) &&
+			typeof event.y === 'number' && Number.isFinite(event.y)
+		) {
+			// Remember popup position per slot for next open. Merge onto
+			// the LATEST profile (deferred drag edit included): basing
+			// this on cachedProfile and adopting it as persisted used
+			// to silently discard a pending mixer edit.
 			try {
 				const c = getConfiguredUserDataPaths();
-				cachedProfile = c != null ? saveStudioProfile(c.base, updated) : updated;
-				deferredProfileSave.adoptPersisted();
+				const base = c != null ? latestProfile(c.base) : (deferredProfileSave.pending ?? cachedProfile);
+				if (base != null) {
+					const updated: StudioProfile = {...base, settings: {...base.settings,
+						pluginEditorPositions: {...(base.settings.pluginEditorPositions ?? {}), [event.slotId]: {x: event.x, y: event.y}}}};
+					try {
+						cachedProfile = c != null ? saveStudioProfile(c.base, updated) : updated;
+						deferredProfileSave.adoptPersisted();
+					} catch {
+						cachedProfile = updated;
+						deferredProfileSave.schedule(updated);
+						/* best-effort; deferred flush retries */
+					}
+				}
 			} catch {
-				cachedProfile = updated;
-				deferredProfileSave.schedule(updated);
-				/* best-effort; deferred flush retries */
+				/* position memory is best-effort; never break the engine event path */
 			}
 		}
 		if (event.type === 'silence-warning' && event.silent) {
@@ -898,7 +912,7 @@ function clearBlacklistForPlugin(
 	classId: string | null,
 ): {profile: StudioProfile; cleared: boolean} {
 	const configured = getConfiguredUserDataPaths();
-	const current = configured != null ? latestProfile(configured.base) : (cachedProfile as StudioProfile);
+	const current = configured != null ? latestProfile(configured.base) : (cachedProfile ?? defaultStudioProfile());
 	const base = pluginPath.split(/[\\/]/).pop()?.toLowerCase() ?? '';
 	const key = `${classId ?? ''}|${base}`.toLowerCase();
 	const isShell = /waveshell/iu.test(pluginPath);
@@ -925,7 +939,7 @@ function clearBlacklistForPlugin(
 
 function clearBlacklistForSlot(slotId: string): {profile: StudioProfile; cleared: boolean} {
 	const configured = getConfiguredUserDataPaths();
-	const current = configured != null ? latestProfile(configured.base) : (cachedProfile as StudioProfile);
+	const current = configured != null ? latestProfile(configured.base) : (cachedProfile ?? defaultStudioProfile());
 	const slot = allInsertSlots(current).find((candidate) => candidate.id === slotId);
 	if (slot == null || isBuiltinSlot(slot)) {
 		return {profile: current, cleared: false};
@@ -1189,7 +1203,17 @@ export function registerStudioIpcHandlers(): void {
 			mainOwnedBase == null ||
 			mainOwnedBase.discord.notificationsEnabled !== saved.discord.notificationsEnabled ||
 			mainOwnedBase.discord.tokenSecretName !== saved.discord.tokenSecretName;
-		if (discordLoginInputsChanged && saved.discord.notificationsEnabled !== false) {
+		if (discordLoginInputsChanged && saved.discord.notificationsEnabled === false) {
+			// OFF stops delivery AND the session: a bot left logged in
+			// (invisible) after the toggle goes off is not "off".
+			// Manual login remains available afterwards.
+			discordAutoLoginSuppressed = true;
+			disconnectDiscordBot();
+			if (lastActivity.discordSending) {
+				applyActivityReport({source: 'discord', discordSending: false}, saved);
+			}
+		} else if (discordLoginInputsChanged && saved.discord.notificationsEnabled !== false) {
+			discordAutoLoginSuppressed = false;
 			maybeAutoLoginDiscord('profile-save', saved);
 		}
 		if (problems.length > 0) {
@@ -1534,9 +1558,10 @@ export function registerStudioIpcHandlers(): void {
 			return {ok: false, error: 'トークンの形式が正しくありません。Developer Portalで発行したBotトークンを貼り付けてください。'};
 		}
 		try {
-			// Replace any session using the old token; the token itself is
-			// only written to encrypted storage, never logged/returned.
-			if (getDiscordBotState().loggedIn) disconnectDiscordBot();
+			// Replace any session using the old token, including a
+			// login still in flight; the token itself is only written
+			// to encrypted storage, never logged/returned.
+			disconnectDiscordBot();
 			setStudioSecret(dataBase(), tokenName(), raw.trim());
 			discordAutoLoginSuppressed = false;
 			maybeAutoLoginDiscord('token-saved');
