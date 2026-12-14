@@ -1,0 +1,151 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+import {describe, expect, it} from 'vitest';
+import {
+	STUDIO_WORKLET_FADE_IN_FRAMES,
+	STUDIO_WORKLET_FADE_OUT_FRAMES,
+	studioRingWorkletSource,
+} from './StudioWorkletSource';
+
+interface FakeProcessor {
+	port: {
+		onmessage: ((event: {data: Float32Array}) => void) | null;
+		postMessage: (message: unknown) => void;
+	};
+	process(inputs: Array<Array<Float32Array>>, outputs: Array<Array<Float32Array>>): boolean;
+	available: number;
+	capacity: number;
+	maxStanding: number;
+	targetStanding: number;
+}
+
+function createProcessor(
+	options: Parameters<typeof studioRingWorkletSource>[0],
+	channels?: number,
+): {processor: FakeProcessor; posted: Array<Record<string, unknown>>} {
+	const posted: Array<Record<string, unknown>> = [];
+	class FakeAudioWorkletProcessor {
+		port = {
+			onmessage: null as ((event: {data: Float32Array}) => void) | null,
+			postMessage: (message: unknown) => posted.push(message as Record<string, unknown>),
+		};
+	}
+	let ProcessorClass: (new (options?: unknown) => FakeProcessor) | null = null;
+	const registerProcessor = (_name: string, ctor: new (options?: unknown) => FakeProcessor) => {
+		ProcessorClass = ctor;
+	};
+	const source = studioRingWorkletSource(options);
+	// Evaluate the exact source shipped to the worklet.
+	new Function('AudioWorkletProcessor', 'registerProcessor', source)(
+		FakeAudioWorkletProcessor,
+		registerProcessor,
+	);
+	if (ProcessorClass == null) throw new Error('processor was not registered');
+	const processor = new ProcessorClass(
+		channels == null ? undefined : {processorOptions: {channels}},
+	);
+	return {processor, posted};
+}
+
+function feed(processor: FakeProcessor, samples: Array<number>): void {
+	processor.port.onmessage?.({data: new Float32Array(samples)});
+}
+
+function render(processor: FakeProcessor, channels: number, frames: number): Array<Float32Array> {
+	const output = Array.from({length: channels}, () => new Float32Array(frames));
+	processor.process([], [output]);
+	return output;
+}
+
+describe('studioRingWorkletSource', () => {
+	it('keeps the existing ring capacity and standing targets (no shrink)', () => {
+		const {processor} = createProcessor(
+			{processorName: 'test-pcm', defaultChannels: 2},
+			2,
+		);
+		expect(processor.capacity).toBe(3840 * 2);
+		expect(processor.maxStanding).toBe(1920 * 2);
+		expect(processor.targetStanding).toBe(960 * 2);
+	});
+
+	it('passes present samples through untouched (stereo, no gain change)', () => {
+		const {processor} = createProcessor({processorName: 'test-pcm', defaultChannels: 2}, 2);
+		feed(processor, [0.5, -0.25, 0.125, 0.75]);
+		const [left, right] = render(processor, 2, 2);
+		expect([...left!]).toEqual([0.5, 0.125]);
+		expect([...right!]).toEqual([-0.25, 0.75]);
+	});
+
+	it('fades to silence over a short ramp on underrun instead of cutting', () => {
+		const {processor} = createProcessor({processorName: 'test-pcm', defaultChannels: 2}, 2);
+		feed(processor, [1, -1]);
+		const frames = 1 + STUDIO_WORKLET_FADE_OUT_FRAMES + 8;
+		const [left, right] = render(processor, 2, frames);
+		expect(left![0]).toBe(1);
+		// First missing frame is only one fade step below the last
+		// sample, not abrupt silence.
+		expect(left![1]).toBeCloseTo(1 - 1 / STUDIO_WORKLET_FADE_OUT_FRAMES, 6);
+		expect(right![1]).toBeCloseTo(-(1 - 1 / STUDIO_WORKLET_FADE_OUT_FRAMES), 6);
+		// Monotonic decay reaching exactly zero, then silence.
+		for (let i = 2; i < frames; i++) {
+			expect(Math.abs(left![i]!)).toBeLessThanOrEqual(Math.abs(left![i - 1]!));
+		}
+		expect(left![frames - 1]).toBe(0);
+	});
+
+	it('crossfades the resume after an underrun and then passes samples exactly', () => {
+		const {processor} = createProcessor({processorName: 'test-pcm', defaultChannels: 1}, 1);
+		feed(processor, [1]);
+		render(processor, 1, 1 + 4); // 1 real + 4 faded frames
+		feed(processor, new Array(STUDIO_WORKLET_FADE_IN_FRAMES + 2).fill(-1));
+		const [out] = render(processor, 1, STUDIO_WORKLET_FADE_IN_FRAMES + 2);
+		// First resumed frame is near the faded value, not a jump to -1.
+		expect(out![0]).toBeGreaterThan(0);
+		expect(out![STUDIO_WORKLET_FADE_IN_FRAMES - 1]).toBeCloseTo(-1, 6);
+		expect(out![STUDIO_WORKLET_FADE_IN_FRAMES]).toBe(-1);
+	});
+
+	it('reports measured standing fill and underrun frames once per second', () => {
+		const {processor, posted} = createProcessor(
+			{processorName: 'test-pcm', defaultChannels: 1},
+			1,
+		);
+		feed(processor, new Array(480).fill(0.25)); // 10 ms standing
+		render(processor, 1, 48000); // 480 real + 47520 underrun frames
+		expect(posted).toHaveLength(1);
+		expect(posted[0]).toMatchObject({
+			type: 'studio-latency-stats',
+			standingMs: 0,
+			maxStandingMs: 10,
+			underrunFrames: 48000 - 480,
+			underrunFramesDelta: 48000 - 480,
+		});
+	});
+
+	it('trims backlog oldest-first to the 20 ms target, whole frames only', () => {
+		const {processor} = createProcessor({processorName: 'test-pcm', defaultChannels: 2}, 2);
+		// 50 ms of stereo with L = frame index marker / 10000.
+		const samples: Array<number> = [];
+		for (let frame = 0; frame < 2400; frame++) samples.push(frame / 10000, -frame / 10000);
+		feed(processor, samples);
+		expect(processor.available).toBe(960 * 2);
+		const [left] = render(processor, 2, 1);
+		// Oldest retained frame is 2400 - 960 = 1440; L/R not swapped.
+		expect(left![0]).toBeCloseTo(1440 / 10000, 6);
+	});
+
+	it('monitor variant duplicates the last channel; bridge variant silences it', () => {
+		const monitor = createProcessor(
+			{processorName: 'test-monitor', defaultChannels: 2, duplicateLastChannel: true},
+		);
+		feed(monitor.processor, [0.5, -0.5]);
+		const monitorOut = render(monitor.processor, 2, 1);
+		expect(monitorOut[1]![0]).toBe(-0.5);
+
+		const bridge = createProcessor({processorName: 'test-bridge', defaultChannels: 1}, 1);
+		feed(bridge.processor, [0.5]);
+		const bridgeOut = render(bridge.processor, 2, 1);
+		expect(bridgeOut[0]![0]).toBe(0.5);
+		expect(bridgeOut[1]![0]).toBe(0);
+	});
+});
