@@ -841,6 +841,8 @@ describe('vst3 host', () => {
 		expect(controller.getState().status).toBe('loading');
 		listener?.({type: 'load-failed', slotId: 's1', reason: 'bad binary'});
 		expect(controller.getState().status).toBe('dry-bypass');
+		// Load failure is not a confirmed crash: never blacklisted.
+		expect(controller.blacklist.toJSON()).toEqual([]);
 		controller.dispose();
 	});
 });
