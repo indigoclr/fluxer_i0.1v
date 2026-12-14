@@ -309,6 +309,7 @@ interface EngineStatus {
 		liveRightDb: number;
 		/** Per built-in-slot gain reduction, when the engine reports it. */
 		builtinGr?: Array<{slotId: string; grDb: number; clip: boolean; upwardGainDb?: number; gateOpen?: boolean}>;
+		chainSlots?: Array<{slotId: string; loaded: boolean; bypassed: boolean; failed: boolean; processed: boolean; inDb: number; outDb: number}>;
 	} | null;
 	silenceWarning?: {silent: boolean; message?: string} | null;
 	desiredRunning?: boolean;
@@ -1498,6 +1499,15 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 							<LevelMeter label="声レベル" db={engine.levels.voiceDb} peakDb={peaks?.voice} />
 							<LevelMeter label="Live L" db={engine.levels.liveLeftDb} peakDb={peaks?.left} />
 							<LevelMeter label="Live R" db={engine.levels.liveRightDb} peakDb={peaks?.right} />
+							{(engine.levels.chainSlots ?? []).map((diag) => {
+								const slot = profile.voiceFx.vst3Slots.find((s) => s.id === diag.slotId);
+								const state = diag.failed ? '処理失敗（ドライ通過）' : diag.bypassed ? 'バイパス中' : !diag.loaded ? '未ロード（ドライ通過）' : diag.processed ? '処理中' : '待機中';
+								return (
+									<p key={diag.slotId} className={styles.note} role="status">
+										{`外部プラグイン ${slot?.name || diag.slotId}: ${state} / 入力 ${diag.inDb.toFixed(1)}dB → 出力 ${diag.outDb.toFixed(1)}dB`}
+									</p>
+								);
+							})}
 							<Btn ariaLabel="ピーク表示をリセット" onClick={() => setPeaks(null)}>
 								ピーク リセット
 							</Btn>
