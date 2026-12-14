@@ -22,7 +22,6 @@ export type UserSettingsTabType =
 	| 'accessibility'
 	| 'chat_settings'
 	| 'favorites'
-	| 'voice_video'
 	| 'studio'
 	| 'notifications'
 	| 'desktop_settings'
