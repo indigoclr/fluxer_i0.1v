@@ -430,27 +430,18 @@ export interface LowSpecSettingsLike {
 	readonly qualityTier: 'auto' | QualityTier;
 	readonly qualityTierLocked: boolean;
 	readonly heavyEffectsOff: boolean;
-	readonly detectedCores: number;
-	readonly detectedRamGB: number;
-	readonly detectedGpu: string;
-	readonly detectedHwEncoder: boolean;
-	readonly machineDetected: boolean;
 }
 
 /**
  * Resolve the tier in effect: a fixed choice wins; 'auto' uses the
- * first-run detection values, and undetected machines start low
- * (never assume a fast machine).
+ * runtime machine detection (main process, never stored in the
+ * profile), and undetected machines start low (never assume a
+ * fast machine).
  */
-export function resolveQualityTier(settings: LowSpecSettingsLike): QualityTier {
+export function resolveQualityTier(settings: LowSpecSettingsLike, machine?: MachineSpec | null): QualityTier {
 	if (settings.qualityTier !== 'auto') return settings.qualityTier;
-	if (!settings.machineDetected) return 'low';
-	return detectInitialTier({
-		cores: settings.detectedCores,
-		totalRamGB: settings.detectedRamGB,
-		gpuName: settings.detectedGpu,
-		hwEncoder: settings.detectedHwEncoder,
-	});
+	if (machine == null) return 'low';
+	return detectInitialTier(machine);
 }
 
 /**
@@ -487,10 +478,12 @@ export interface LowSpecHooks {
 export function lowSpecHooks(
 	settings: LowSpecSettingsLike,
 	tierOverride?: QualityTier,
+	machine?: MachineSpec | null,
 ): LowSpecHooks {
-	const tier = tierOverride ?? resolveQualityTier(settings);
+	const tier = tierOverride ?? resolveQualityTier(settings, machine);
 	// Video/meter values are tier-owned fixed caps, not profile settings.
-	const applied = applyTierToSettings(TIER_SETTINGS.high, tier, {hwEncoder: settings.detectedHwEncoder});
+	// Unknown HW encoder is treated as software (cap one tier).
+	const applied = applyTierToSettings(TIER_SETTINGS.high, tier, {hwEncoder: machine?.hwEncoder === true});
 	const caps = applied.tierSettings;
 	return {
 		tier,
