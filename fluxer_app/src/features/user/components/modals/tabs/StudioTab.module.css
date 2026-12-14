@@ -29,17 +29,6 @@
 	line-height: 1.35;
 }
 
-.banner {
-	border: 0.0625rem solid var(--studio-border);
-	border-radius: var(--radius-lg);
-	background-color: var(--studio-surface);
-	padding: var(--spacing-3) var(--spacing-4);
-	display: flex;
-	gap: var(--spacing-4);
-	align-items: flex-start;
-	justify-content: space-between;
-}
-
 /* Top-level sections are the original SettingsSection/Accordion; nested
    subsections use the compact Accordion with tighter padding. */
 .subsection {
@@ -158,12 +147,6 @@
 	color: var(--text-primary);
 }
 
-.range {
-	flex: 1;
-	min-width: 8rem;
-	max-width: 20rem;
-}
-
 .button {
 	min-height: 2.25rem;
 	padding: 0.4375rem var(--spacing-3);
@@ -195,8 +178,7 @@
 
 .input:disabled,
 .select:disabled,
-.numberInput:disabled,
-.range:disabled {
+.numberInput:disabled {
 	opacity: 0.5;
 	cursor: not-allowed;
 }
@@ -205,26 +187,13 @@
 	color: var(--text-tertiary);
 }
 
-.checkLabel input,
-.range {
+.checkLabel input {
 	accent-color: var(--accent-primary);
 }
 
 .bigButton {
 	font-size: 1rem;
 	padding: var(--spacing-3) var(--spacing-6);
-}
-
-.guide {
-	margin: 0;
-	padding-inline-start: var(--spacing-5);
-	font-size: 0.875rem;
-	line-height: 1.5;
-	color: var(--text-secondary);
-}
-
-.meter {
-	width: 12rem;
 }
 
 .input:focus,
@@ -237,7 +206,6 @@
 .input:focus-visible,
 .select:focus-visible,
 .numberInput:focus-visible,
-.range:focus-visible,
 .checkLabel input:focus-visible,
 .card:focus-visible {
 	outline: 0.125rem solid var(--studio-focus);
@@ -272,13 +240,8 @@
 
 @media (max-width: 640px) {
 	.input,
-	.select,
-	.range {
+	.select {
 		max-width: 100%;
-	}
-
-	.banner {
-		flex-direction: column;
 	}
 
 	.button {
@@ -286,178 +249,26 @@
 	}
 }
 
-.badge {
-	display: inline-block;
-	padding: 0.0625rem 0.4375rem;
-	border: 0.0625rem solid var(--studio-border);
-	border-radius: var(--radius-full);
-	background-color: var(--studio-input-background);
-	font-size: 0.75rem;
-	font-weight: 700;
-	vertical-align: middle;
-}
-
-.builtinEditor {
-	display: flex;
-	flex-direction: column;
-	gap: var(--spacing-2);
-	border-top: 0.0625rem solid var(--studio-border);
-	padding-top: var(--spacing-2);
-}
-
-.builtinSection {
-	display: flex;
-	flex-direction: column;
-	gap: var(--spacing-1);
-	border: 0.0625rem solid var(--studio-border);
-	border-radius: var(--radius-md);
-	padding: var(--spacing-2);
-}
-
-.eqCurve {
-	width: 100%;
-	max-width: 40rem;
-	height: auto;
-	color: var(--text-secondary);
-}
-
-.upwardFill {
-	display: block;
-	height: 100%;
-	background: var(--accent-success);
-	transition: width 80ms linear;
-}
-
-.grFill {
-	display: block;
-	height: 100%;
-	background: var(--accent-warning);
-	transition: width 80ms linear;
-}
-
-.clipOn {
-	color: var(--studio-danger-text);
-	font-weight: 700;
-}
-
-.clipOff {
-	color: var(--text-secondary);
-}
-
-.cardDragging {
-	opacity: 0.55;
-}
-
-.cardDropTarget {
-	outline: 0.125rem dashed var(--studio-focus);
-	outline-offset: 0.125rem;
-}
-
-.dragHandle {
-	display: inline-block;
-	padding: 0.125rem var(--spacing-1-5);
-	border: 0.0625rem solid var(--studio-border);
-	border-radius: var(--radius-md);
-	cursor: grab;
-	user-select: none;
-	touch-action: none;
-}
-
-.dragHandle:active {
-	cursor: grabbing;
-}
-
-/* Insert-type colour coding (built-in vs VST3, and per built-in kind).
-   Each kind gets a distinct theme accent AND a text badge; built-in cards
-   use a solid accent edge, VST3 cards a dashed edge, so the distinction
-   survives colour-vision differences and forced-colours mode. */
-.root [data-insert-kind='gate'] {
-	--studio-insert-accent: var(--accent-success);
-}
-
-.root [data-insert-kind='eq'] {
-	--studio-insert-accent: var(--accent-info);
-}
-
-.root [data-insert-kind='compressor'] {
-	--studio-insert-accent: var(--accent-purple);
-}
-
-.root [data-insert-kind='limiter'] {
-	--studio-insert-accent: var(--accent-warning);
-}
-
+/* VST3 scan cards carry a dashed accent edge (built-in inserts are
+   edited in the mixer, not here), so the distinction survives
+   colour-vision differences and forced-colours mode. */
 .root [data-insert-kind='vst3'] {
 	--studio-insert-accent: var(--accent-primary);
 }
 
-.card[data-insert-kind],
 .scanCard[data-insert-kind] {
-	border-inline-start: 0.25rem solid var(--studio-insert-accent);
+	border-inline-start: 0.25rem dashed var(--studio-insert-accent);
 	background-color: color-mix(in srgb, var(--studio-insert-accent) 6%, var(--studio-surface));
 }
 
-.card[data-insert-kind='vst3'],
-.scanCard[data-insert-kind='vst3'] {
-	border-inline-start-style: dashed;
-}
-
-.badge[data-insert-kind] {
-	border-color: color-mix(in srgb, var(--studio-insert-accent) 60%, var(--studio-border));
-	background-color: color-mix(in srgb, var(--studio-insert-accent) 16%, var(--studio-surface));
-	color: var(--text-primary);
-}
-
-.badgeBypass {
-	border-style: dashed;
-	border-color: color-mix(in srgb, var(--accent-warning) 65%, var(--studio-border));
-	background-color: color-mix(in srgb, var(--accent-warning) 16%, var(--studio-surface));
-	color: var(--studio-warning-text);
-}
-
-.button[data-insert-kind] {
-	border-inline-start: 0.25rem solid var(--studio-insert-accent);
-}
-
-.builtinEditor {
-	border-top-color: color-mix(
-		in srgb,
-		var(--studio-insert-accent, var(--studio-border)) 55%,
-		var(--studio-border)
-	);
-}
-
-.builtinSection {
-	background-color: color-mix(
-		in srgb,
-		var(--studio-insert-accent, var(--studio-surface)) 5%,
-		var(--studio-surface)
-	);
-}
-
-.dragHandle {
-	background-color: var(--studio-input-background);
-	color: var(--text-secondary);
-}
-
-.dragHandle:hover {
-	background-color: var(--studio-hover-background);
-	color: var(--text-primary);
-}
-
 @media (prefers-reduced-motion: reduce) {
-	.meterFill,
-	.upwardFill,
-	.grFill {
+	.meterFill {
 		transition: none;
 	}
 }
 
 @media (forced-colors: active) {
-	.badge,
-	.card[data-insert-kind],
-	.scanCard[data-insert-kind],
-	.button[data-insert-kind] {
+	.scanCard[data-insert-kind] {
 		border-color: CanvasText;
 	}
 
@@ -465,9 +276,31 @@
 	.input:focus-visible,
 	.select:focus-visible,
 	.numberInput:focus-visible,
-	.range:focus-visible,
 	.checkLabel input:focus-visible,
 	.card:focus-visible {
 		outline-color: Highlight;
 	}
+}
+
+/* Real mixer embedded directly above the mic test: same strip bank
+   and shared profile as the split mixer panel, content-sized so the
+   settings scroller owns vertical scrolling (bank scrolls sideways,
+   master stays pinned). */
+.embeddedMixer {
+	border: 0.0625rem solid var(--studio-border);
+	border-radius: var(--radius-lg);
+	background-color: var(--studio-surface);
+	padding: var(--spacing-3);
+	display: flex;
+	flex-direction: column;
+	gap: var(--spacing-2);
+	min-width: 0;
+}
+
+.embeddedMixerHeader {
+	display: flex;
+	flex-wrap: wrap;
+	gap: var(--spacing-2);
+	align-items: center;
+	justify-content: space-between;
 }
