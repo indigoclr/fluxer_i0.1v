@@ -1731,3 +1731,113 @@ Windows実機・実プラグイン・実Discord未検証。
   プロファイルを直接受けた場合は同じ変換で合成する。
 - 状態: 実装済み（移行・エンジン・UI単体テスト、構文確認）、
   実機確認未了。
+
+### ミキサー／設定／UI配線監査是正（2026-12-15）
+
+- マスターSolo Safe: `ChannelStrip` のSボタンは
+  `onSoloChange` 無しでも `onSoloSafeChange` があれば表示し、
+  マスターではSolo Safe切替専用（aria-label/titleも明示）。
+  マスター例外（パン・プリアンプ・センド・OFF・並び替え・
+  改名・色なし、インサート5、上部レイテンシー＋I/O検出、
+  MasterIN非表示）は従来どおり。
+- インサート: 置換は `bypassed` と `enabled`（Inactive）を
+  両方保持。`placeInsertAt` は容量長で占有位置へ挿入する際
+  空きウェルを消費し、末尾占有スロットを切り捨てない
+  （単体テスト追加）。Move ↓は空きウェルでも有効。
+- 音声共有: ミキサーAudioは未指定時に `audioShareEnabled`
+  を武装せず、未指定からの選択（ミキサー／ピッカーとも）は
+  旧プロファイルの武装済み有効化を解除して自動開始しない。
+- 表面間同期: `ProfilePatch` が確定保存を
+  `PROFILE_SAVED_EVENT`（`{profile, source}`）で通知。
+  ミキサーパネルは保存中／保留中以外、設定タブは未保存／
+  保存中以外で、より新しいrevisionを採用しUndo履歴を破棄。
+  自表面の保存はsourceで除外。ドラッグ確定flushも通知する。
+  ブラックリスト解除は `vst3Blacklist` のみ取り込み、
+  未保存編集とdirty状態を保持して他表面へ通知する。
+  設定のソース毎パッチはindexでなくsource idで当てる。
+- プリセット: `mixerJson.master.panDepthDb` を保存・復元
+  （旧プリセットは現行保持）。読込時は `sources` 順を
+  復元後 `strips` 順へ同期。
+- `studio_mixer_group_clutch`（VCA／グループ削除済みの
+  死に表示）をInputKeybind・KeybindCommands・
+  keybinds_tab sharedの全登録簿から削除。
+- 状態: 実装済み（MixerHistory／ProfilePatch単体テスト追加）、
+  実機確認未了。
+
+### 音声／マスター／PTT／共有／ルーティング監査是正（2026-12-15）
+
+- PTTスナップ: `apply_push_to_talk_gate_for_send` が送信ライブ
+  遷移を保持し、無送信（マイクテスト単独含む）で開いたランプが
+  送信開始時に閉PTTなら初回ブロックを即時無音化する。送信中の
+  キー開閉は従来どおり5ms整数ランプ。
+- 音声共有の活動所有: `ActivityAggregator` のshare所有は
+  `shareAudioDirect` のみで `liveSharing` ではない。
+  `syncAudioShareActivity` は有効＋指定をdirect状態として報告し、
+  エンジン `audio_share_capture_needed` は実送信
+  （inCall／liveSharing／discordSending）でのみキャプチャする。
+  指定アウトプットは `channelPairStart` を型・移行・
+  `parseAudioShareOutput`・セレクタ再選択で保持し、エンジンの
+  同一出力判定（ペア一致）まで通す。
+- ブリッジ再起動キー: `StudioBridgeLifecycle.bridgeKey` は
+  ビットレート／音楽プリセット／音声共有有効・指定名／
+  追加割当のみ。`lowSpec`／`currentTierReason` の変化では
+  Voice／Liveを再公開しない。
+- グラフ: ルートタップはポストフェーダー／パン前
+  （ミュート／OFFは無音、フェーダー-60=-∞は完全無音）。
+  行列はメイン出力／FMPでストリップのデュアルパン、FMPオフの
+  センドで独自バランスパン。Solo判定は最終宛先キー
+  （即時宛先＋下流マスターサブセット）で行い、ソロ信号の
+  運搬バスとソロバスへの入力を除外する。マスターフェーダーも
+  `fader_gain_db` で-60完全無音。`parse_slots` の容量は
+  空きウェル込み（マスターA-E／声16）で、枠外スロットは鳴らない。
+- 電源プラン: `powerPlanFor` は通話／共有／Discord送信の
+  いずれでもVST3・Voice FX・入力キャプチャ有効。
+  マスター例外（インサートA-E、パン／プリアンプなし、
+  上部レイテンシー＋I/O検出）は不変。フリーズ／プリセット／
+  エディタ位置の保存形式は変更していない。
+- 検証: cargo test 78件、fluxer_desktop vitest
+  （Studio／WindowsDiscord／EngineRoutingAudit）103件、
+  fluxer_app bun test（AudioShareOutput／StudioPcmBridge）7件
+  パス。Windows実機確認未了。
+
+### Discord／プラグイン／プロファイル／移行監査是正（2026-12-15）
+
+- 維持: フリーズ、ミキサープリセット、セルフテスト／
+  ステレオテスト、エディタ位置保存（有限位置は正確に保持、
+  不可能な座標・prototypeキー・無制限増加のみ除去）。
+- `DiscordBotAdapter.invalidateMembers` の自己再帰を除去
+  （メンバー追加／削除／更新・モデレーション後の無効化で
+  スタックオーバーフローしていた）。`guildCreate` で
+  サーバー一覧キャッシュも無効化する。
+- ログインは in-flight 集約＋世代管理: 切断／トークン差し替えは
+  進行中ログインも無効化し、旧試行は自身を破棄して復活せず、
+  失敗時の後始末が後継セッションを消さない。ボイス参加も
+  世代管理し、退出・新しい参加・切断後の旧参加は状態を
+  書き換えず、参加中は二重参加を受け付けない。
+- 通知＋自動ログイン単一トグルOFFでセッションも切断する
+  （配信停止のみで不可視オンラインを残さない）。トークン保存は
+  進行中ログイン含め旧セッションを必ず切断してから差し替える。
+- チャンネル直接アクセス（履歴／投稿／アクション）は一覧と
+  同じ非表示規則を守り、他サーバーのチャンネル、DMチャンネル
+  生ID、他サーバー／非ボイスへのメンバー移動を拒否する。
+  サーバー／チャンネル取得失敗とメンバーRESTページング途中
+  失敗を空／部分リストとして正常キャッシュしない。
+- `DiscordMode` の履歴読み込みは選択中チャンネル以外へ
+  反映せず、Discord設定保存は直列化して旧ベース同士の
+  上書きを防ぐ。
+- エディタ終了時の位置保存は `latestProfile`（遅延保存中の
+  編集含む）へ統合してから保存し、保留編集を破棄しない。
+- 移行硬化: Discord設定は閉じた集合（applicationId／guildId／
+  voiceChannelId はsnowflake、tokenSecretName は単純識別子、
+  gainDb／notificationsEnabled のみ。トークン／ブリッジ／
+  旧自動ログイン／未知キーは再保存しない）。中核設定
+  （ゲイン・ティア・ピークホールド・範囲・UI状態等）、ソース
+  （kind・デバイス・チャンネルペア・対象プロセス）、スロット
+  （stateBase64型、通常VST3の残留builtinParams除去）、
+  プリセット（有効分のみ保持）、ブラックリスト重複と
+  ストライク範囲を検証し、有効値は保持して移行冪等性を守る。
+  `StudioSecrets` も秘密名を検証し、一意temp＋fsync＋renameで書く。
+- 状態: 実装済み（`DiscordProfileAudit.test.ts`・
+  `DiscordBotAdapter.test.ts`・desktop型検査）、実Discord／
+  Windows実機確認は未了。fluxer_app型検査はコード生成物不足の
+  既存エラーがあり、DiscordMode起因のエラーは無いことを確認。
