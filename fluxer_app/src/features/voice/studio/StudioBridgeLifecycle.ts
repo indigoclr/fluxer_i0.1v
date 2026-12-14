@@ -188,8 +188,20 @@ function watchVoicePcm(started: StudioBridgeHandle, gen: number): void {
 }
 
 function bridgeKey(state: StudioBridgeState): string {
+	// Only settings that change the published track shape may
+	// restart the bridge. The bridge state also carries low-spec
+	// hooks and the tier-change reason, which change under load
+	// during a call; restarting on those unpublishes Voice/Live
+	// mid-call for no audio reason.
+	const settings = state.settings;
 	try {
-		return JSON.stringify(state.settings);
+		return JSON.stringify({
+			audioBitrateKbps: settings.audioBitrateKbps ?? null,
+			musicPreset: settings.musicPreset ?? null,
+			audioShareEnabled: settings.audioShare?.enabled === true,
+			audioShareOutputName: settings.audioShare?.outputName ?? null,
+			trackAssignments: settings.trackAssignments ?? [],
+		});
 	} catch {
 		return '';
 	}
