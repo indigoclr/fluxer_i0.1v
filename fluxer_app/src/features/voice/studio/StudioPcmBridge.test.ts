@@ -2,40 +2,54 @@
 import {describe, expect, it} from 'vitest';
 import {planStudioTrackPublish} from './StudioPcmBridge';
 
-describe('planStudioTrackPublish voiceSend (single voice send)', () => {
-	it('separate tracks: studio voice is its own Microphone send', () => {
+describe('planStudioTrackPublish (separate tracks fixed ON, Master OUT)', () => {
+	it('always publishes Voice and Live as separate tracks', () => {
 		const plan = planStudioTrackPublish({});
 		expect(plan.publishVoice).toBe(true);
-		expect(plan.voiceSend).toBe('separate');
-	});
-
-	it('separate tracks off: voice folds into the Mix (single-bus)', () => {
-		const plan = planStudioTrackPublish({publishSeparateTracks: false});
-		expect(plan.publishVoice).toBe(false);
 		expect(plan.publishMix).toBe(true);
-		expect(plan.voiceSend).toBe('single-bus');
+		expect(plan.voiceSend).toBe('separate');
+		expect(plan.voiceName).toBe('Voice');
+		expect(plan.mixName).toBe('Live');
+		expect(plan.cap).toBe(8);
 	});
 
-	it('track cap 1: single-bus, Mix wins the one slot', () => {
-		const plan = planStudioTrackPublish({maxTracks: 1});
-		expect(plan.publishVoice).toBe(false);
-		expect(plan.voiceSend).toBe('single-bus');
-	});
-
-	it('voice assignment disabled: no studio voice, standard mic fallback', () => {
+	it('legacy separate-off / cap / fallback settings cannot fold or suppress tracks', () => {
 		const plan = planStudioTrackPublish({
-			trackAssignments: [{bus: 0, name: 'Voice', channels: 1, enabled: false}],
+			publishSeparateTracks: false,
+			maxTracks: 1,
+			trackFallback: 'none',
 		});
-		expect(plan.publishVoice).toBe(false);
-		expect(plan.voiceSend).toBe('none');
+		expect(plan.publishVoice).toBe(true);
+		expect(plan.publishMix).toBe(true);
+		expect(plan.voiceSend).toBe('separate');
+		expect(plan.cap).toBe(8);
+		expect(plan.trackFallback).toBe('mix');
 	});
 
-	it('Discord-only audio share still publishes separate voice', () => {
+	it('source track assignments cannot rename or suppress Voice/Live', () => {
+		const plan = planStudioTrackPublish({
+			trackAssignments: [
+				{bus: 0, name: 'Mic', channels: 1, enabled: false},
+				{bus: 1, name: 'DAW', channels: 2, enabled: false},
+			],
+		});
+		expect(plan.publishVoice).toBe(true);
+		expect(plan.publishMix).toBe(true);
+		expect(plan.voiceName).toBe('Voice');
+		expect(plan.mixName).toBe('Live');
+	});
+
+	it('audio share is direct output bypassing routing/master', () => {
 		const plan = planStudioTrackPublish({
 			audioShare: {enabled: true, destination: 'discord', trackName: 'Share'},
+			trackAssignments: [{bus: 2, name: 'Hijack', channels: 2, enabled: true}],
 		});
-		expect(plan.publishMix).toBe(false);
+		// Other audio still publishes via Master OUT (Voice/Live);
+		// share audio gets its own direct track on reserved bus 2.
+		expect(plan.publishMix).toBe(true);
 		expect(plan.publishVoice).toBe(true);
-		expect(plan.voiceSend).toBe('separate');
+		expect(plan.publishShareDirect).toBe(true);
+		expect(plan.shareDirectName).toBe('オーディオ共有');
+		expect(plan.extraAssignments).toEqual([]);
 	});
 });
