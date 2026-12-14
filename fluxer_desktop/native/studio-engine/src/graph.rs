@@ -3,7 +3,7 @@
 //!
 //! Every route in the profile is a send (source or bus -> bus or
 //! destination) and is evaluated here, not just the canonical
-//! voice->fluxer-voice / daw->live-bus / live-bus->fluxer-live
+//! voice->fluxer-voice / input-1->live-bus / live-bus->fluxer-live
 //! paths. Signal order per node (audio_mixer_engineering contract):
 //! input -> input preamp -> (inserts, voice only, applied by the
 //! caller before the graph) -> mute/solo -> fader/pan -> sends
@@ -51,11 +51,11 @@ fn add_scaled(dst: &mut [f32], src: &[f32], gain: f32, matrix: PanMatrix) {
 }
 
 /// Precomputed graph plan: everything evaluate() used to rebuild
-/// every 5 ms block (node set, routes incl. mirrors, effective
+/// every 5 ms block (node set, routes, effective
 /// gains, cycle legs, topological order, strip lookup, solo and
 /// voice-mute reachability, pan matrices, main trims). Cached by
-/// profile revision + sorted input-key signature (extra DAW inputs
-/// are dynamic). Revision 0 (hand-built/test config) never caches:
+/// profile revision + sorted input-key signature (captured mixer
+/// inputs are dynamic). Revision 0 (hand-built/test config) never caches:
 /// correctness over speed when there is no revision to key on.
 struct GraphPlan {
     routes: Vec<RouteConfig>,
@@ -130,7 +130,7 @@ impl MixerGraph {
 
     fn build_plan(config: &EngineConfig, inputs: &HashMap<String, Vec<f32>>) -> GraphPlan {
         // Node set: strips, buses, and any route endpoint that is
-        // not a destination (extra DAW inputs daw-share-2..., etc).
+        // not a destination (mixer inputs input-1/input-N, etc).
         let mut nodes: Vec<String> = Vec::new();
         let push_node = |id: &str, nodes: &mut Vec<String>| {
             if !LEGACY_DESTINATIONS.contains(&id) && id != MASTER_IN_ID && !nodes.iter().any(|n| n == id) {
@@ -147,42 +147,25 @@ impl MixerGraph {
             push_node(id, &mut nodes);
         }
         // Legacy profiles with no route table keep the canonical
-        // paths sounding (same default as route_gain).
-        let mut owned_routes: Vec<RouteConfig> = if config.routes.is_empty() {
-            vec![
-                legacy_route("voice-mic", MASTER_IN_ID, Some("fluxer-voice")),
-                legacy_route("daw-share", "live-bus", None),
-                legacy_route("live-bus", MASTER_IN_ID, Some("fluxer-live")),
-            ]
+        // paths sounding (same default as route_gain):
+        // voice->Voice and the first mixer input->Live. Every
+        // mixer input owns its strip and routes; there is no
+        // mirrored send or shared strip for later inputs, so an
+        // input without a route stays silent.
+        let first_input = config
+            .first_mixer_input_id()
+            .map(str::to_string)
+            .or_else(|| inputs.contains_key("input-1").then(|| "input-1".to_string()));
+        let owned_routes: Vec<RouteConfig> = if config.routes.is_empty() {
+            let mut routes = vec![legacy_route("voice-mic", MASTER_IN_ID, Some("fluxer-voice"))];
+            if let Some(first_input) = &first_input {
+                routes.push(legacy_route(first_input, "live-bus", None));
+            }
+            routes.push(legacy_route("live-bus", MASTER_IN_ID, Some("fluxer-live")));
+            routes
         } else {
             config.routes.clone()
         };
-        // Extra simultaneously-selected DAW inputs (daw-share-2...)
-        // have no strip/route of their own in the profile; mirror
-        // the daw-share send so selecting a second input actually
-        // sounds instead of being silently unrouted. An explicit
-        // route for that input always wins.
-        let extra_inputs: Vec<String> = inputs
-            .keys()
-            .filter(|id| id.starts_with("daw-share-"))
-            .cloned()
-            .collect();
-        for extra in extra_inputs {
-            if owned_routes.iter().any(|route| route.from_id == extra) {
-                continue;
-            }
-            if let Some(template) = owned_routes
-                .iter()
-                .find(|route| route.from_id == "daw-share" && route.enabled && !route.muted)
-                .cloned()
-            {
-                owned_routes.push(RouteConfig {
-                    id: format!("mirror-{extra}"),
-                    from_id: extra,
-                    ..template
-                });
-            }
-        }
         let routes: &[RouteConfig] = &owned_routes;
         for route in routes {
             push_node(&route.from_id, &mut nodes);
@@ -193,42 +176,22 @@ impl MixerGraph {
             // gain calculation, so the render-loopback self-capture
             // cap cannot be bypassed by an empty route table.
             let mut legacy_config = config.clone();
-            legacy_config.routes = routes.to_vec();
+            legacy_config.routes = owned_routes.clone();
             legacy_config.effective_route_gains()
         } else {
-            let effective = config.effective_route_gains();
-            routes
-                .iter()
-                .enumerate()
-                .map(|(index, route)| {
-                    if index < effective.len() {
-                        effective[index]
-                    } else if route.enabled && !route.muted {
-                        // Synthesized mirror send: same effective
-                        // gain as the daw-share template send.
-                        config.route_gain("daw-share", &route.to_id)
-                    } else {
-                        None
-                    }
-                })
-                .collect()
+            config.effective_route_gains()
         };
 
         let strip_of = |id: &str| -> Strip {
-            if let Some(mut strip) = config.node_strip(id) {
-                strip.pan_depth_db = config.settings.pan_depth_db;
-                return strip;
-            }
-            // Extra DAW inputs share the daw-share strip settings.
-            if id.starts_with("daw-share") {
-                let mut strip = config.live_strip;
-                strip.pan_depth_db = config.settings.pan_depth_db;
-                return strip;
-            }
-            Strip::default()
+            // Each node uses its own strip; a mixer input without
+            // a strip entry gets the default strip, never another
+            // input's settings.
+            let mut strip = config.node_strip(id).unwrap_or_default();
+            strip.pan_depth_db = config.settings.pan_depth_db;
+            strip
         };
         // Solo-in-place is per destination/bus, not global: soloing
-        // a DAW strip must not mute voice into fluxer-voice. The
+        // an input strip must not mute voice into fluxer-voice. The
         // gate is applied per route below (all sends post-fader).
 
         // A route leg is a cycle leg when its target can reach its
@@ -361,7 +324,7 @@ impl MixerGraph {
         let linear_gains: Vec<f32> = routes
             .iter()
             .enumerate()
-            .map(|(index, route)| {
+            .map(|(index, _route)| {
                 let gain_db = gains.get(index).copied().flatten().unwrap_or(-60.0);
                 db_to_gain(gain_db)
             })
@@ -583,15 +546,15 @@ mod tests {
     #[test]
     fn send_pan_and_follow_main_pan() {
         let cfg = config(json!({
-            "strips": [{"sourceId":"daw-share","gainDb":0,"pan":1.0}],
+            "strips": [{"sourceId":"input-1","gainDb":0,"pan":1.0}],
             "buses": [{"id":"live-bus","gainDb":0}],
             "routes": [
-                {"id":"r1","fromId":"daw-share","toId":"live-bus","enabled":true,"gainDb":0,"followMainPan":true},
+                {"id":"r1","fromId":"input-1","toId":"live-bus","enabled":true,"gainDb":0,"followMainPan":true},
                 {"id":"r2","fromId":"live-bus","toId":"fluxer-live","enabled":true,"gainDb":0,"pan":-1.0}
             ]
         }));
         let mut graph = MixerGraph::new();
-        let inputs = HashMap::from([("daw-share".to_string(), block(0.5))]);
+        let inputs = HashMap::from([("input-1".to_string(), block(0.5))]);
         let out = graph.evaluate(&cfg, &inputs, &[], false);
         // Follow-main-pan hard right kills left into the bus; the
         // bus send pan hard left then keeps only that (silent) left.
@@ -603,17 +566,17 @@ mod tests {
     #[test]
     fn bus_to_bus_and_new_send_silence() {
         let cfg = config(json!({
-            "strips": [{"sourceId":"daw-share","gainDb":0}],
+            "strips": [{"sourceId":"input-1","gainDb":0}],
             "buses": [{"id":"live-bus","gainDb":0},{"id":"mix-bus","gainDb":-6}],
             "routes": [
-                {"id":"r1","fromId":"daw-share","toId":"mix-bus","enabled":true,"gainDb":0},
+                {"id":"r1","fromId":"input-1","toId":"mix-bus","enabled":true,"gainDb":0},
                 {"id":"r2","fromId":"mix-bus","toId":"live-bus","enabled":true,"gainDb":0},
                 {"id":"r3","fromId":"live-bus","toId":"fluxer-live","enabled":true,"gainDb":0},
-                {"id":"new","fromId":"daw-share","toId":"discord-bot","enabled":true,"gainDb":-60}
+                {"id":"new","fromId":"input-1","toId":"discord-bot","enabled":true,"gainDb":-60}
             ]
         }));
         let mut graph = MixerGraph::new();
-        let inputs = HashMap::from([("daw-share".to_string(), block(0.5))]);
+        let inputs = HashMap::from([("input-1".to_string(), block(0.5))]);
         let out = graph.evaluate(&cfg, &inputs, &[], false);
         // -6 dB mix bus in the chain.
         assert!((out.master_destinations["fluxer-live"][0] - 0.5 * db_to_gain(-6.0)).abs() < 1e-5);
@@ -623,18 +586,18 @@ mod tests {
     #[test]
     fn feedback_cycle_is_delayed_and_capped_not_howling() {
         let cfg = config(json!({
-            "strips": [{"sourceId":"daw-share","gainDb":12,"preampPercent":200}],
+            "strips": [{"sourceId":"input-1","gainDb":12,"preampPercent":200}],
             "buses": [{"id":"live-bus","gainDb":12,"preampPercent":200}],
             "routes": [
-                {"id":"a","fromId":"daw-share","toId":"live-bus","enabled":true,"gainDb":12},
-                {"id":"b","fromId":"live-bus","toId":"daw-share","enabled":true,"gainDb":12},
+                {"id":"a","fromId":"input-1","toId":"live-bus","enabled":true,"gainDb":12},
+                {"id":"b","fromId":"live-bus","toId":"input-1","enabled":true,"gainDb":12},
                 {"id":"out","fromId":"live-bus","toId":"fluxer-live","enabled":true,"gainDb":0}
             ]
         }));
         let mut graph = MixerGraph::new();
         let mut peak = 0.0f32;
         for _ in 0..50 {
-            let inputs = HashMap::from([("daw-share".to_string(), block(0.5))]);
+            let inputs = HashMap::from([("input-1".to_string(), block(0.5))]);
             let out = graph.evaluate(&cfg, &inputs, &[], false);
             peak = peak.max(out.master_destinations["fluxer-live"][0].abs());
             assert!(out.master_destinations["fluxer-live"].iter().all(|s| s.is_finite()));
@@ -676,18 +639,18 @@ mod tests {
 
     #[test]
     fn solo_is_per_destination_not_global() {
-        // Soloing DAW (live destination) must not mute voice into
+        // Soloing input-1 (live destination) must not mute voice into
         // fluxer-voice; soloing within one bus mutes the other
         // source into that bus only.
         let cfg = config(json!({
             "strips": [
                 {"sourceId":"voice-mic","gainDb":0},
-                {"sourceId":"daw-share","gainDb":0,"solo":true}
+                {"sourceId":"input-1","gainDb":0,"solo":true}
             ],
             "buses": [{"id":"live-bus","gainDb":0}],
             "routes": [
                 {"id":"v","fromId":"voice-mic","toId":"fluxer-voice","enabled":true,"gainDb":0},
-                {"id":"d","fromId":"daw-share","toId":"live-bus","enabled":true,"gainDb":0},
+                {"id":"d","fromId":"input-1","toId":"live-bus","enabled":true,"gainDb":0},
                 {"id":"v2","fromId":"voice-mic","toId":"live-bus","enabled":true,"gainDb":0},
                 {"id":"l","fromId":"live-bus","toId":"fluxer-live","enabled":true,"gainDb":0}
             ]
@@ -695,11 +658,11 @@ mod tests {
         let mut graph = MixerGraph::new();
         let inputs = HashMap::from([
             ("voice-mic".to_string(), block(0.5)),
-            ("daw-share".to_string(), block(0.25)),
+            ("input-1".to_string(), block(0.25)),
         ]);
         let out = graph.evaluate(&cfg, &inputs, &["voice-mic"], false);
         assert!((out.master_destinations["fluxer-voice"][0] - 0.5).abs() < 1e-6);
-        // Voice into the soloed live bus is gated; DAW passes.
+        // Voice into the soloed live bus is gated; input-1 passes.
         assert!((out.master_destinations["fluxer-live"][0] - 0.25).abs() < 1e-6);
     }
 
@@ -725,9 +688,9 @@ mod tests {
         let out = graph.evaluate(&config(profile(8, -6.0)), &inputs, &["voice-mic"], false);
         assert!((out.master_destinations["fluxer-voice"][0] - 0.5 * db_to_gain(-6.0)).abs() < 1e-5);
         assert_eq!(graph.plan_builds, 2);
-        // Same revision, extra input key: rebuilt (mirror routes).
+        // Same revision, extra input key: rebuilt (new node).
         let mut more = inputs.clone();
-        more.insert("daw-share-2".to_string(), block(0.25));
+        more.insert("input-2".to_string(), block(0.25));
         let _ = graph.evaluate(&config(profile(8, -6.0)), &more, &["voice-mic"], false);
         assert_eq!(graph.plan_builds, 3);
         // Revision 0 never caches.
@@ -774,11 +737,19 @@ mod tests {
 
     #[test]
     fn legacy_profile_without_routes_still_sounds() {
-        let cfg = config(json!({}));
+        // Empty route table: voice->Voice, first mixer input->Live;
+        // input-2 has no legacy route and stays silent.
+        let cfg = config(json!({
+            "sources": [
+                {"id":"input-1","kind":"mixer-input","inputKind":"asio-loopback","deviceId":"{if-1}","channelPairStart":0},
+                {"id":"input-2","kind":"mixer-input","inputKind":"asio-loopback","deviceId":"{if-2}","channelPairStart":0}
+            ]
+        }));
         let mut graph = MixerGraph::new();
         let inputs = HashMap::from([
             ("voice-mic".to_string(), block(0.25)),
-            ("daw-share".to_string(), block(0.5)),
+            ("input-1".to_string(), block(0.5)),
+            ("input-2".to_string(), block(0.5)),
         ]);
         let out = graph.evaluate(&cfg, &inputs, &["voice-mic"], false);
         assert!((out.master_destinations["fluxer-voice"][0] - 0.25).abs() < 1e-6);
@@ -821,12 +792,12 @@ mod tests {
         // Discord via Master OUT), directly or through a bus;
         // the Monitor cue through the master stays audible.
         let cfg = config(json!({
-            "strips": [{"sourceId":"voice-mic","gainDb":0},{"sourceId":"daw-share","gainDb":0}],
+            "strips": [{"sourceId":"voice-mic","gainDb":0},{"sourceId":"input-1","gainDb":0}],
             "buses": [{"id":"live-bus","gainDb":0}],
             "routes": [
                 {"id":"main","fromId":"voice-mic","toId":"fluxer-voice","enabled":true,"gainDb":0,"mainOutput":true},
                 {"id":"vbus","fromId":"voice-mic","toId":"live-bus","enabled":true,"gainDb":0},
-                {"id":"daw","fromId":"daw-share","toId":"live-bus","enabled":true,"gainDb":0,"mainOutput":true},
+                {"id":"in1","fromId":"input-1","toId":"live-bus","enabled":true,"gainDb":0,"mainOutput":true},
                 {"id":"live","fromId":"live-bus","toId":"fluxer-live","enabled":true,"gainDb":0,"mainOutput":true},
                 {"id":"disc","fromId":"live-bus","toId":"discord-bot","enabled":true,"gainDb":0},
                 {"id":"cue","fromId":"voice-mic","toId":"local-monitor","enabled":true,"gainDb":0}
@@ -834,11 +805,11 @@ mod tests {
         }));
         let inputs = HashMap::from([
             ("voice-mic".to_string(), block(0.5)),
-            ("daw-share".to_string(), block(0.25)),
+            ("input-1".to_string(), block(0.25)),
         ]);
         let out = MixerGraph::new().evaluate(&cfg, &inputs, &["voice-mic"], true);
         assert_eq!(out.master_destinations["fluxer-voice"][0], 0.0);
-        // DAW still sounds in Live (legacy Discord route joins
+        // Input-1 still sounds in Live (legacy Discord route joins
         // Live too, so the two sends sum); voice does not.
         assert!((out.master_destinations["fluxer-live"][0] - 0.5).abs() < 1e-6);
         assert!((out.master_destinations["local-monitor"][0] - 0.5).abs() < 1e-6);
@@ -853,16 +824,16 @@ mod tests {
         let cfg = config(json!({
             "routes": [
                 {"id":"a","fromId":"voice-mic","toId":"master-in","masterDestination":"fluxer-voice","enabled":true,"gainDb":0},
-                {"id":"b","fromId":"daw-share","toId":"discord-bot","enabled":true,"gainDb":0},
-                {"id":"c","fromId":"daw-share","toId":"master-in","masterDestination":"discord-bot","enabled":true,"gainDb":-6},
+                {"id":"b","fromId":"input-1","toId":"discord-bot","enabled":true,"gainDb":0},
+                {"id":"c","fromId":"input-1","toId":"master-in","masterDestination":"discord-bot","enabled":true,"gainDb":-6},
                 {"id":"d","fromId":"voice-mic","toId":"local-monitor","enabled":true,"gainDb":0},
-                {"id":"e","fromId":"daw-share","toId":"master-in","enabled":true,"gainDb":0}
+                {"id":"e","fromId":"input-1","toId":"master-in","enabled":true,"gainDb":0}
             ]
         }));
         let mut graph = MixerGraph::new();
         let inputs = HashMap::from([
             ("voice-mic".to_string(), block(0.5)),
-            ("daw-share".to_string(), block(0.25)),
+            ("input-1".to_string(), block(0.25)),
         ]);
         let out = graph.evaluate(&cfg, &inputs, &[], false);
         assert!((out.master_destinations["fluxer-voice"][0] - 0.5).abs() < 1e-6);
@@ -887,27 +858,27 @@ mod tests {
             "buses": [{"id":"live-bus","gainDb":0}],
             "routes": [
                 {"id":"v","fromId":"voice-mic","toId":"master-in","masterDestination":"fluxer-voice","enabled":true,"gainDb":0},
-                {"id":"d","fromId":"daw-share","toId":"live-bus","enabled":true,"gainDb":0},
-                {"id":"d2","fromId":"daw-share-2","toId":"master-in","masterDestination":"fluxer-live","enabled":true,"gainDb":0},
+                {"id":"d","fromId":"input-1","toId":"live-bus","enabled":true,"gainDb":0},
+                {"id":"d2","fromId":"input-2","toId":"master-in","masterDestination":"fluxer-live","enabled":true,"gainDb":0},
                 {"id":"l","fromId":"live-bus","toId":"master-in","masterDestination":"fluxer-live","enabled":true,"gainDb":0}
             ]
         }));
         let inputs = HashMap::from([
             ("voice-mic".to_string(), block(0.5)),
-            ("daw-share".to_string(), block(0.25)),
-            ("daw-share-2".to_string(), block(0.25)),
+            ("input-1".to_string(), block(0.25)),
+            ("input-2".to_string(), block(0.25)),
         ]);
         let mut graph = MixerGraph::new();
         let mut out = GraphOutput::default();
         // Only the designated output's own sends are suppressed:
-        // daw-share stays out, the other input (daw-share-2)
+        // input-1 stays out, the other input (input-2)
         // still reaches Master OUT through the mixer.
         graph.evaluate_into(
             &cfg,
             &inputs,
             &["voice-mic"],
             false,
-            &["daw-share".to_string()],
+            &["input-1".to_string()],
             &mut out,
         );
         assert!((out.master_destinations["fluxer-voice"][0] - 0.5).abs() < 1e-6);
@@ -916,4 +887,34 @@ mod tests {
         assert!((out.master_destinations["fluxer-live"][0] - 0.5).abs() < 1e-6);
     }
 
+    #[test]
+    fn mixer_inputs_have_own_strip_and_route_no_mirror() {
+        // input-1 muted on its own strip; input-2 has its own
+        // strip and explicit route and sounds. input-3 has no
+        // route: no mirrored send is synthesized for it.
+        let cfg = config(json!({
+            "sources": [
+                {"id":"input-1","kind":"mixer-input","inputKind":"asio-loopback","deviceId":"{if-1}","channelPairStart":0},
+                {"id":"input-2","kind":"mixer-input","inputKind":"asio-loopback","deviceId":"{if-1}","channelPairStart":2},
+                {"id":"input-3","kind":"mixer-input","inputKind":"wasapi-loopback","deviceId":"{render-1}","channelPairStart":0}
+            ],
+            "strips": [
+                {"sourceId":"input-1","gainDb":0,"muted":true},
+                {"sourceId":"input-2","gainDb":-6}
+            ],
+            "routes": [
+                {"id":"a","fromId":"input-1","toId":"master-in","masterDestination":"fluxer-live","enabled":true,"gainDb":0},
+                {"id":"b","fromId":"input-2","toId":"master-in","masterDestination":"fluxer-live","enabled":true,"gainDb":0}
+            ]
+        }));
+        let inputs = HashMap::from([
+            ("input-1".to_string(), block(0.5)),
+            ("input-2".to_string(), block(0.5)),
+            ("input-3".to_string(), block(0.5)),
+        ]);
+        let out = MixerGraph::new().evaluate(&cfg, &inputs, &[], false);
+        assert!(
+            (out.master_destinations["fluxer-live"][0] - 0.5 * db_to_gain(-6.0)).abs() < 1e-5
+        );
+    }
 }
