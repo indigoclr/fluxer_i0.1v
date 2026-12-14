@@ -221,7 +221,7 @@ export function standardVst3Folders(
 }
 
 /** Folder scan that never blocks the Electron main
- * thread walking plugin folders / reading moduleinfo (self-test and
+ * thread walking plugin folders / reading moduleinfo (plugin loading and
  * the scan IPC use this). */
 export async function scanVst3FoldersAsync(
 	folders: ReadonlyArray<string>,
