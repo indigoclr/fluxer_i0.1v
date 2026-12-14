@@ -153,7 +153,7 @@ const UPDATE_DESCRIPTOR = msg({
 const DIRECT_INPUT_LABEL_DESCRIPTOR = msg({
 	message: 'Use direct input device access',
 	comment:
-		'Switch label on Linux. When on, the app reads keyboard devices directly for system-wide shortcuts. Not related to the "Direct input" voice processing profile.',
+		'Switch label on Linux. When on, the app reads keyboard devices directly for system-wide shortcuts.',
 });
 const DIRECT_INPUT_DESCRIPTION_DESCRIPTOR = msg({
 	message: 'Lets {productName} read your keyboard directly. Your system already allows this.',
@@ -189,7 +189,7 @@ const DIRECT_INPUT_PUSH_TO_TALK_WARNING_DESCRIPTOR = msg({
 const DIRECT_INPUT_ERROR_DESCRIPTOR = msg({
 	message: "Keyboard access couldn't start. Keybinds only work while {productName} is focused.",
 	comment:
-		'Linux warning when direct input device access is on but reading the keyboard failed. Not related to the "Direct input" voice processing profile. {productName} is the app name.',
+		'Linux warning when direct input device access is on but reading the keyboard failed. {productName} is the app name.',
 });
 const GNOME_HOLD_WARNING_PUSH_TO_TALK_DESCRIPTOR = msg({
 	message:
