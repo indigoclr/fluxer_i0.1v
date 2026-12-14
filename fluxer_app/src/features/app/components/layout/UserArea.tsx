@@ -1,10 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import styles from '@app/features/app/components/layout/UserArea.module.css';
-import {
-	selectUserAreaMicrophoneState,
-	type UserAreaMuteReason,
-} from '@app/features/app/components/layout/UserAreaState';
 import {CustomStatusDisplay} from '@app/features/app/components/shared/custom_status_display/CustomStatusDisplay';
 import {reportSkeletonVoicePresence} from '@app/features/app/components/skeleton/SkeletonLayoutMemory';
 import {getStatusTypeLabel} from '@app/features/app/constants/AppConstants';
@@ -27,7 +23,7 @@ import {TooltipWithKeybind} from '@app/features/ui/keybind_hint/KeybindHint';
 import {Popout} from '@app/features/ui/popover/PopoverPopout';
 import MobileLayout from '@app/features/ui/state/MobileLayout';
 import {Tooltip} from '@app/features/ui/tooltip/Tooltip';
-import {openUserSettingsModal} from '@app/features/user/commands/UserSettingsModalCommands';
+import {openStudioSettingsModal, openUserSettingsModal} from '@app/features/user/commands/UserSettingsModalCommands';
 import {
 	USER_SETTINGS_LABEL_DESCRIPTOR,
 	USER_SETTINGS_PRIVACY_REVIEW_NEEDED_DESCRIPTOR,
@@ -39,7 +35,6 @@ import {LazyVoiceAudioSettingsMenu} from '@app/features/voice/components/LazyVoi
 import {DiscordModeButton, DiscordModeHost} from '@app/features/voice/components/discord/DiscordMode';
 import {getStudioApi, StudioMixerButton, StudioMixerHost} from '@app/features/voice/components/mixer/StudioMixerPanel';
 import {VoiceConnectionStatus} from '@app/features/voice/components/VoiceConnectionStatus';
-import {getEffectiveAudioState} from '@app/features/voice/engine/VoiceEffectiveAudioState';
 import VoiceRuntime from '@app/features/voice/engine/VoiceRuntime';
 import {useMediaDevices} from '@app/features/voice/hooks/useMediaDevices';
 import LocalVoiceState from '@app/features/voice/state/LocalVoiceState';
@@ -50,14 +45,12 @@ import {isStageChannelId} from '@app/features/voice/utils/StageUtils';
 import {
 	getVoiceDeafenedByModeratorsStatusLabel,
 	VOICE_DEAFEN_SELF_DESCRIPTOR,
-	VOICE_MUTED_BY_MODERATORS_DESCRIPTOR,
-	VOICE_NO_SPEAK_PERMISSION_DESCRIPTOR,
 	VOICE_UNDEAFEN_SELF_DESCRIPTOR,
 } from '@app/features/voice/utils/VoiceMessageDescriptors';
 import {StatusTypes} from '@fluxer/constants/src/StatusConstants';
 import {msg} from '@lingui/core/macro';
 import {useLingui} from '@lingui/react/macro';
-import {GearIcon, MicrophoneIcon, MicrophoneSlashIcon, SpeakerHighIcon, SpeakerSlashIcon} from '@phosphor-icons/react';
+import {GearIcon, HandTapIcon, SpeakerHighIcon, SpeakerSlashIcon} from '@phosphor-icons/react';
 import {clsx} from 'clsx';
 import {observer} from 'mobx-react-lite';
 import {useEffect, useRef, useState} from 'react';
@@ -67,18 +60,27 @@ const UserAreaPopout = createNamedLoadableComponent<Record<string, never>>({
 	load: async () => (await import('@app/features/app/components/floating/UserAreaPopout')).UserAreaPopout,
 });
 
-const PUSH_TO_TALK_IS_ON_HOLD_TO_SPEAK_DESCRIPTOR = msg({
-	message: 'Push to talk is on. Hold {pushToTalkHint} to speak.',
+const PUSH_TO_TALK_ON_DESCRIPTOR = msg({
+	message: 'Push-to-talk on. Hold {pushToTalkHint} to speak. Click to turn off.',
 	comment:
-		'User-area voice status text shown when push-to-talk is active. The hint is the user-configured keybind label.',
+		'User-area push-to-talk toggle tooltip when push-to-talk is on. The hint is the user-configured keybind label.',
 });
-const UNMUTE_MICROPHONE_DESCRIPTOR = msg({
-	message: 'Unmute microphone',
-	comment: 'Short label in the app layout user area.',
+const PUSH_TO_TALK_ON_NO_KEY_DESCRIPTOR = msg({
+	message: 'Push-to-talk on. Set a push-to-talk key in settings. Click to turn off.',
+	comment: 'User-area push-to-talk toggle tooltip when push-to-talk is on but no key is assigned yet.',
 });
-const MUTE_MICROPHONE_DESCRIPTOR = msg({
-	message: 'Mute microphone',
-	comment: 'Short label in the app layout user area.',
+const PUSH_TO_TALK_REQUIRED_DESCRIPTOR = msg({
+	message: 'Push-to-talk is required here. Hold {pushToTalkHint} to speak.',
+	comment:
+		'User-area push-to-talk toggle tooltip when the channel requires push-to-talk. The hint is the user-configured keybind label.',
+});
+const PUSH_TO_TALK_REQUIRED_NO_KEY_DESCRIPTOR = msg({
+	message: 'Push-to-talk is required here. Set a push-to-talk key in settings.',
+	comment: 'User-area push-to-talk toggle tooltip when the channel requires push-to-talk but no key is assigned yet.',
+});
+const TURN_ON_PUSH_TO_TALK_DESCRIPTOR = msg({
+	message: 'Turn on push-to-talk',
+	comment: 'User-area push-to-talk toggle tooltip when push-to-talk is off.',
 });
 const USER_CONTROLS_DESCRIPTOR = msg({
 	message: 'User controls',
@@ -98,24 +100,12 @@ export function getResizeObserverEntryBlockSize(entry: ResizeObserverEntry): num
 
 interface UserAreaInnerProps {
 	user: User;
-	isMuted: boolean;
 	isDeafened: boolean;
-	isGuildMuted?: boolean;
 	isGuildDeafened?: boolean;
-	isPermissionMuted?: boolean;
-	muteReason?: UserAreaMuteReason;
 }
 
 const UserAreaInner = observer(
-	({
-		user,
-		isMuted,
-		isDeafened,
-		isGuildMuted = false,
-		isGuildDeafened = false,
-		isPermissionMuted = false,
-		muteReason = null,
-	}: UserAreaInnerProps) => {
+	({user, isDeafened, isGuildDeafened = false}: UserAreaInnerProps) => {
 		const {i18n} = useLingui();
 		const {isOpen, openProps} = usePopout('user-area');
 		const status = NetworkReachability.online ? Presence.getStatus(user.id) : StatusTypes.OFFLINE;
@@ -125,15 +115,15 @@ const UserAreaInner = observer(
 		const voiceConnectionHeightFrameRef = useRef<number | null>(null);
 		const voiceConnectionHeightRef = useRef<number | null>(null);
 		const lastStageRef = useRef<string | null>(null);
-		const micButtonRef = useRef<HTMLButtonElement | null>(null);
-		const micRingRef = useRef<HTMLDivElement | null>(null);
+		const pushToTalkButtonRef = useRef<HTMLButtonElement | null>(null);
+		const pushToTalkRingRef = useRef<HTMLDivElement | null>(null);
 		const speakerButtonRef = useRef<HTMLButtonElement | null>(null);
 		const speakerRingRef = useRef<HTMLDivElement | null>(null);
 		const settingsButtonRef = useRef<HTMLButtonElement | null>(null);
-		const micContextMenuOpen = useContextMenuHoverState(micButtonRef);
+		const pushToTalkContextMenuOpen = useContextMenuHoverState(pushToTalkButtonRef);
 		const speakerContextMenuOpen = useContextMenuHoverState(speakerButtonRef);
 		const settingsContextMenuOpen = useContextMenuHoverState(settingsButtonRef);
-		const handleMicContextMenu = (event: React.MouseEvent) => {
+		const handlePushToTalkContextMenu = (event: React.MouseEvent) => {
 			event.preventDefault();
 			event.stopPropagation();
 			ContextMenuCommands.openFromEvent(event, (props) => (
@@ -141,7 +131,7 @@ const UserAreaInner = observer(
 					inputDevices={inputDevices}
 					outputDevices={outputDevices}
 					onClose={props.onClose}
-					data-flx="app.user-area.handle-mic-context-menu.voice-audio-settings-menu"
+					data-flx="app.user-area.handle-push-to-talk-context-menu.voice-audio-settings-menu"
 				/>
 			));
 		};
@@ -233,38 +223,32 @@ const UserAreaInner = observer(
 			};
 		}, [panelShown]);
 		const wrapperClassName = styles.userAreaInnerWrapper;
-		const isPushToTalkEffective = Keybind.isPushToTalkEffective();
-		const isSelfMuted = isMuted || muteReason === 'self';
-		const microphoneState = selectUserAreaMicrophoneState({
-			effectiveAudioMuted: isMuted,
-			effectiveAudioDeafened: isDeafened,
-			isGuildMuted,
-			isGuildDeafened,
-			isPermissionMuted,
-			muteReason,
-			isPushToTalkEffective,
-			isPushToMuteEffective: Keybind.isPushToMuteEffective(),
-			isPushToMuteHeld: Keybind.pushToMuteHeld,
-		});
-		const effectiveMuted = microphoneState.effectiveMuted;
-		const isMuteToggleLocked = microphoneState.muteToggleLocked;
-		const micTooltipLabel = (() => {
-			if (isGuildDeafened) return getVoiceDeafenedByModeratorsStatusLabel(i18n, true);
-			if (isGuildMuted) return i18n._(VOICE_MUTED_BY_MODERATORS_DESCRIPTOR);
-			if (isPermissionMuted || muteReason === 'permission') return i18n._(VOICE_NO_SPEAK_PERMISSION_DESCRIPTOR);
-			if (isPushToTalkEffective && !isSelfMuted)
-				return getPushToTalkHoldLabel(i18n, PUSH_TO_TALK_IS_ON_HOLD_TO_SPEAK_DESCRIPTOR);
-			if (effectiveMuted) return i18n._(UNMUTE_MICROPHONE_DESCRIPTOR);
-			return i18n._(MUTE_MICROPHONE_DESCRIPTOR);
-		})();
-		const micAriaLabel = (() => {
-			if (isGuildDeafened) return getVoiceDeafenedByModeratorsStatusLabel(i18n, true);
-			if (isGuildMuted) return i18n._(VOICE_MUTED_BY_MODERATORS_DESCRIPTOR);
-			if (isPermissionMuted || muteReason === 'permission') return i18n._(VOICE_NO_SPEAK_PERMISSION_DESCRIPTOR);
-			if (isPushToTalkEffective && !isSelfMuted)
-				return getPushToTalkHoldLabel(i18n, PUSH_TO_TALK_IS_ON_HOLD_TO_SPEAK_DESCRIPTOR);
-			if (effectiveMuted) return i18n._(UNMUTE_MICROPHONE_DESCRIPTOR);
-			return i18n._(MUTE_MICROPHONE_DESCRIPTOR);
+		const isPushToTalkEnabled = Keybind.isPushToTalkEnabled();
+		const isPushToTalkRequired = Keybind.isPushToTalkRequired();
+		const isPushToTalkOn = isPushToTalkEnabled || isPushToTalkRequired;
+		const hasPushToTalkKeybind = Keybind.hasPushToTalkKeybind();
+		const handleTogglePushToTalk = () => {
+			if (isPushToTalkRequired) return;
+			if (isPushToTalkEnabled) {
+				Keybind.setTransmitMode('voice_activity');
+			} else {
+				Keybind.setTransmitMode('voice_push_to_talk');
+				if (!hasPushToTalkKeybind) openStudioSettingsModal();
+			}
+			VoiceRuntime.engine?.handlePushToTalkModeChange();
+		};
+		const pushToTalkLabel = (() => {
+			if (isPushToTalkRequired) {
+				return hasPushToTalkKeybind
+					? getPushToTalkHoldLabel(i18n, PUSH_TO_TALK_REQUIRED_DESCRIPTOR)
+					: i18n._(PUSH_TO_TALK_REQUIRED_NO_KEY_DESCRIPTOR);
+			}
+			if (isPushToTalkEnabled) {
+				return hasPushToTalkKeybind
+					? getPushToTalkHoldLabel(i18n, PUSH_TO_TALK_ON_DESCRIPTOR)
+					: i18n._(PUSH_TO_TALK_ON_NO_KEY_DESCRIPTOR);
+			}
+			return i18n._(TURN_ON_PUSH_TO_TALK_DESCRIPTOR);
 		})();
 		const speakerLabel = (() => {
 			if (isGuildDeafened) return getVoiceDeafenedByModeratorsStatusLabel(i18n, true);
@@ -371,8 +355,8 @@ const UserAreaInner = observer(
 						<Tooltip
 							text={() => (
 								<TooltipWithKeybind
-									label={micTooltipLabel}
-									action={isMuteToggleLocked ? undefined : 'voice_toggle_mute'}
+									label={pushToTalkLabel}
+									action={isPushToTalkRequired ? undefined : 'voice_toggle_vad'}
 									data-flx="app.user-area.user-area-inner.tooltip-with-keybind"
 								/>
 							)}
@@ -380,40 +364,33 @@ const UserAreaInner = observer(
 						>
 							<FocusRing
 								offset={-2}
-								enabled={!isMuteToggleLocked}
-								focusTarget={micButtonRef}
-								ringTarget={micRingRef}
+								enabled={!isPushToTalkRequired}
+								focusTarget={pushToTalkButtonRef}
+								ringTarget={pushToTalkRingRef}
 								data-flx="app.user-area.user-area-inner.focus-ring"
 							>
-								<div ref={micRingRef} data-flx="app.user-area.user-area-inner.div--2">
+								<div ref={pushToTalkRingRef} data-flx="app.user-area.user-area-inner.div--2">
 									<button
-										ref={micButtonRef}
+										ref={pushToTalkButtonRef}
 										type="button"
-										aria-label={micAriaLabel}
+										aria-label={pushToTalkLabel}
+										aria-pressed={isPushToTalkOn}
 										className={clsx(
 											styles.controlButton,
-											effectiveMuted && styles.active,
-											isMuteToggleLocked && styles.disabled,
-											micContextMenuOpen && styles.contextMenuHover,
+											isPushToTalkOn && styles.pushToTalkActive,
+											isPushToTalkRequired && styles.disabled,
+											pushToTalkContextMenuOpen && styles.contextMenuHover,
 										)}
-										onClick={isMuteToggleLocked ? undefined : () => VoiceStateCommands.toggleSelfMute(null)}
-										onContextMenu={handleMicContextMenu}
-										disabled={isMuteToggleLocked}
-										data-flx="app.user-area.user-area-inner.control-button.mute"
+										onClick={isPushToTalkRequired ? undefined : handleTogglePushToTalk}
+										onContextMenu={handlePushToTalkContextMenu}
+										disabled={isPushToTalkRequired}
+										data-flx="app.user-area.user-area-inner.control-button.push-to-talk"
 									>
-										{effectiveMuted ? (
-											<MicrophoneSlashIcon
-												weight="fill"
-												className={styles.controlIcon}
-												data-flx="app.user-area.user-area-inner.control-icon"
-											/>
-										) : (
-											<MicrophoneIcon
-												weight="fill"
-												className={styles.controlIcon}
-												data-flx="app.user-area.user-area-inner.control-icon--2"
-											/>
-										)}
+										<HandTapIcon
+											weight={isPushToTalkOn ? 'fill' : 'regular'}
+											className={styles.controlIcon}
+											data-flx="app.user-area.user-area-inner.control-icon.push-to-talk"
+										/>
 									</button>
 								</div>
 							</FocusRing>
@@ -541,31 +518,17 @@ export const UserArea = observer(function UserArea({user}: {user: User}) {
 	const connectedGuildId = VoiceRuntime.guildId;
 	const draftHidden = StageStartDraft.hidesConnection(VoiceRuntime.channelId);
 	const voiceState = draftHidden ? null : VoiceRuntime.getVoiceState(connectedGuildId);
-	const localSelfMute = draftHidden ? StageStartDraft.heldSelfMute : LocalVoiceState.getSelfMute();
 	const localSelfDeaf = LocalVoiceState.getSelfDeaf();
 	const isMobile = MobileLayout.isMobileLayout();
 	if (isMobile) {
 		return null;
 	}
-	const isGuildMuted = voiceState?.mute ?? false;
 	const isGuildDeafened = voiceState?.deaf ?? false;
-	const muteReason = draftHidden ? null : VoiceRuntime.getMuteReason(voiceState);
-	const isPermissionMuted = muteReason === 'permission';
-	const effectiveAudioState = getEffectiveAudioState({
-		selfMute: localSelfMute,
-		selfDeaf: localSelfDeaf,
-		serverMute: isGuildMuted || isPermissionMuted,
-		serverDeaf: voiceState?.deaf,
-	});
 	return (
 		<UserAreaInner
 			user={user}
-			isMuted={draftHidden ? localSelfMute || localSelfDeaf : effectiveAudioState.effectiveMute}
-			isDeafened={draftHidden ? localSelfDeaf : effectiveAudioState.effectiveDeaf}
-			isGuildMuted={isGuildMuted}
+			isDeafened={localSelfDeaf || isGuildDeafened}
 			isGuildDeafened={isGuildDeafened}
-			isPermissionMuted={isPermissionMuted}
-			muteReason={muteReason}
 			data-flx="app.user-area.user-area-inner"
 		/>
 	);
