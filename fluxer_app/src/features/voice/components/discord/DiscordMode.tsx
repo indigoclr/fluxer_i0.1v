@@ -136,6 +136,19 @@ interface DiscordBotStateInfo {
 	sentPcmBytes?: number;
 	playerStatus?: string | null;
 	lastSpeakerId?: string | null;
+	sentFrames?: number;
+	sendPeakDb?: number;
+	droppedSendBytes?: number;
+	receivedPackets?: number;
+	decodedPackets?: number;
+	decodeErrors?: number;
+	receivePeakDb?: number;
+	connectionStatus?: string;
+	rejoinAttempts?: number;
+	botSelfMute?: boolean;
+	botSelfDeaf?: boolean;
+	botServerMute?: boolean;
+	botServerDeaf?: boolean;
 	error: string | null;
 }
 interface DiscordGuildInfo {
@@ -1510,6 +1523,11 @@ function DiscordModeScreen() {
 									<BroadcastIcon weight="bold" className={styles.mixerButtonIcon} />
 								</button>
 							</Tooltip>
+							<Tooltip text={bot.receiving ? '受信を停止' : '受信を開始'} data-flx="discord.mode.connected.receive-tooltip">
+								<button type="button" className={`${styles.callControl}${bot.receiving ? ` ${styles.callControlActive}` : ''}`} aria-label={bot.receiving ? '受信を停止' : '受信を開始'} aria-pressed={bot.receiving ?? false} onClick={toggleReceiving} data-flx="discord.mode.connected.receive">
+									<SpeakerHighIcon weight="bold" className={styles.mixerButtonIcon} />
+								</button>
+							</Tooltip>
 							<Tooltip text="ボイスから退出" data-flx="discord.mode.connected.leave-tooltip">
 								<button type="button" className={`${styles.callControl} ${styles.callControlDanger}`} aria-label="ボイスから退出" onClick={leaveVoice} data-flx="discord.mode.connected.leave">
 									<PhoneDisconnectIcon weight="bold" className={styles.mixerButtonIcon} />
@@ -1775,7 +1793,7 @@ function DiscordModeScreen() {
 							<h3 className={styles.cardTitle}>ボイス</h3>
 							<p className={styles.note} role="status">
 								{bot?.voiceStatus === 'connecting' ? 'ボイス接続中…' : bot?.voiceStatus === 'ready' && bot?.voiceChannelId ? `参加中: ${joinedVoiceName}` : bot?.voiceStatus === 'disconnected' ? 'ボイス切断（再接続中）' : selVoice ? `選択中: ${voiceName}（未参加）` : '左のボイスチャンネルを選んでください'} ／ Mix送信: {bot?.sending ? '中' : '停止'} ／ 受信:{' '}
-								{bot?.receiving ? `中（受信${bot.receivedBytes ?? 0} bytes／再生${bot.receivedPcmBytes ?? 0} bytes）` : '停止'} ／ 送信PCM: {bot?.sentPcmBytes ?? 0} bytes{bot?.playerStatus ? ` ／ プレイヤー: ${bot.playerStatus}` : ''}
+								{bot?.receiving ? `中（${bot.receivedPackets ?? 0} pkt／復号${bot.decodedPackets ?? 0}／エラー${bot.decodeErrors ?? 0}／ピーク${bot.receivePeakDb ?? -120}dB／再生${bot.receivedPcmBytes ?? 0} bytes）` : '停止'} ／ 送信PCM: {bot?.sentPcmBytes ?? 0} bytes（{bot?.sentFrames ?? 0} frame／ピーク{bot?.sendPeakDb ?? -120}dB／破棄{bot?.droppedSendBytes ?? 0} bytes）{bot?.playerStatus ? ` ／ プレイヤー: ${bot.playerStatus}` : ''}{bot?.connectionStatus ? ` ／ 接続: ${bot.connectionStatus}（再接続${bot.rejoinAttempts ?? 0}）` : ''}{bot?.botServerMute || bot?.botSelfMute ? ' ／ Botミュート中' : ''}{bot?.botServerDeaf || bot?.botSelfDeaf ? ' ／ Botスピーカーミュート中' : ''}
 							</p>
 							{bot?.voiceError ? <p className={styles.error} role="alert" data-flx="discord.mode.voice-error">{bot.voiceError}</p> : null}
 						</section>
