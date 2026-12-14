@@ -307,7 +307,7 @@ const VoiceControlBarInner = observer(function VoiceControlBarInner() {
 						}}
 						data-flx="voice.voice-control-bar.render-screen-share-menu.menu-item.studio"
 					>
-						範囲・シーン・オーディオ共有
+						範囲・音声共有
 					</MenuItem>
 					<MenuItem
 						icon={
