@@ -1095,4 +1095,5 @@ contextBridge.exposeInMainWorld('fluxerStudio', {
 	machineInfo: () => ipcRenderer.invoke('fluxer-studio:machine-info'),
 	machineLoad: () => ipcRenderer.invoke('fluxer-studio:machine-load'),
 	listShareInputs: () => ipcRenderer.invoke('fluxer-studio:list-share-inputs'),
+	selectScreenRegion: () => ipcRenderer.invoke('fluxer-studio:select-screen-region'),
 });
