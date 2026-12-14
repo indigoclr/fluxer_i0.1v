@@ -10,12 +10,19 @@
 //! (fixed post-fader; Pre/Post switching was removed because all
 //! audio passes through the mixer) -> main output assignment.
 //! Only tracks routed to MasterIN ("Out", the master strip's
-//! fixed hidden IN) enter the master stage. Master OUT exits
-//! to Fluxer (Voice+Live separate tracks) and Discord voice at
-//! once, and is the mic-test return. There is no direct
-//! Discord/Monitor bypass: legacy destination routes
-//! canonicalize into master subsets (Discord joins Live).
-//! Sums here are raw/pre-master per master subset.
+//! fixed hidden IN) enter the master stage. Internally there is
+//! exactly one master processing instance: the caller sums the
+//! Voice-labelled and Live-labelled pre-master components (the
+//! Live component latency-delayed), applies master mute/fader
+//! and inserts A-E once, then splits the processed Master OUT
+//! to Voice (mono fold), Mix/Live (stereo), Discord, mic test
+//! and the pre-PTT Monitor split. Out·Voice / Out·Live remain
+//! changeable routing labels for entering that one master; they
+//! no longer partition processing. Out·Monitor adds a cue only
+//! for a source that does not already reach the transmitted
+//! master, so cue-only audio never leaks to a send and a
+//! transmitted source is never doubled in Monitor. There is no
+//! direct Discord bypass: legacy Discord routes join Live.
 //! Route taps are post-fader / pre-pan: the main assignment and
 //! Follow-Main-Pan sends apply the main (dual) pan once, other
 //! sends apply their independent send pan instead.
@@ -31,9 +38,7 @@ use crate::dsp::{apply_preamp, balance_matrix, db_to_gain, fader_gain_db, mix_st
 use std::collections::HashMap;
 use std::sync::Arc;
 
-/// Master subsets (Discord receives Voice+Live as Master OUT).
-pub const DESTINATIONS: [&str; 3] = ["fluxer-voice", "fluxer-live", "local-monitor"];
-/// Legacy destination ids that canonicalize into subsets.
+/// Legacy destination ids that canonicalize into routing labels.
 const LEGACY_DESTINATIONS: [&str; 4] =
     ["fluxer-voice", "fluxer-live", "discord-bot", "local-monitor"];
 
@@ -66,6 +71,7 @@ struct GraphPlan {
     order: Vec<String>,
     strips: HashMap<String, Strip>,
     solo_gated: Vec<bool>,
+    monitor_cue_exclusive: Vec<bool>,
     voice_reaches_send: Vec<bool>,
     matrices: Vec<PanMatrix>,
     linear_gains: Vec<f32>,
@@ -85,10 +91,18 @@ pub struct MixerGraph {
 
 #[derive(Default)]
 pub struct GraphOutput {
-    /// Master-bound sums per subset (raw/pre-master); caller
-    /// applies master mute/fader -> inserts A-E per subset, then
-    /// Master OUT = Voice+Live feeds Fluxer, Discord, mic test.
-    pub master_destinations: HashMap<String, Vec<f32>>,
+    /// Pre-master component from Out·Voice-labelled routes.
+    pub master_voice: Vec<f32>,
+    /// Pre-master component from Out·Live-labelled routes
+    /// (legacy Discord included); caller latency-delays this
+    /// component, sums it with `master_voice`, and processes
+    /// the union through the single master instance.
+    pub master_live: Vec<f32>,
+    /// Cue-exclusive Monitor component: Out·Monitor routes whose
+    /// source does not already reach the transmitted master.
+    /// Caller adds this to the pre-PTT processed-master Monitor
+    /// split; it never enters Master OUT.
+    pub monitor_cue: Vec<f32>,
     /// Per-node main output, for bus meters.
     pub node_outputs: HashMap<String, Vec<f32>>,
 }
@@ -190,9 +204,6 @@ impl MixerGraph {
             // input's settings.
             config.node_strip(id).unwrap_or_default()
         };
-        // Solo-in-place is per destination/bus, not global: soloing
-        // an input strip must not mute voice into fluxer-voice. The
-        // gate is applied per route below (all sends post-fader).
 
         // A route leg is a cycle leg when its target can reach its
         // source again; those read the previous block's tap.
@@ -262,10 +273,10 @@ impl MixerGraph {
             strips.entry(id.clone()).or_insert_with(|| strip_of(id));
         }
         // Solo-in-place is per final destination, not per first
-        // hop: a soloed strip into a bus gates other strips that
-        // reach the same master subset directly or through other
-        // buses, while a strip reaching only a different subset
-        // (Voice vs Live) keeps sounding. Routes carrying the
+        // hop. Voice/Live labels enter one transmitted master, so
+        // both normalize to the same solo destination: soloing a
+        // Live-routed strip gates a Voice-routed strip too.
+        // Monitor cue is its own destination. Routes carrying the
         // solo signal onward (a bus receiving the soloed strip)
         // and routes feeding a soloed bus are exempt, so the
         // soloed path itself never gates itself silent.
@@ -280,15 +291,19 @@ impl MixerGraph {
             let strip = strip_of(id);
             strip.solo && !strip.muted && !strip.inactive
         };
-        // Destination keys a route reaches: its immediate
-        // destination plus every master subset downstream.
+        // Destination keys a route reaches: its immediate bus
+        // plus the normalized final destination downstream
+        // (Voice/Live -> one transmitted master, Monitor cue).
         let route_keys = |start: usize| -> Vec<String> {
             let mut keys: Vec<String> = Vec::new();
             let mut visited: Vec<&str> = Vec::new();
             let mut stack: Vec<usize> = vec![start];
             while let Some(index) = stack.pop() {
                 let route = &routes[index];
-                let destination = route.destination();
+                let destination = match route.destination() {
+                    "fluxer-voice" | "fluxer-live" => "master-out",
+                    other => other,
+                };
                 if !destination.is_empty() && !keys.iter().any(|key| key == destination) {
                     keys.push(destination.to_string());
                 }
@@ -362,6 +377,39 @@ impl MixerGraph {
                     .any(|key| solo_keys.iter().any(|solo_key| solo_key == key))
             })
             .collect();
+        // Monitor cue exclusivity: an Out·Monitor route adds cue
+        // audio only when its source does not already reach the
+        // transmitted master through an audible, non-solo-gated
+        // route. Transmitted sources are heard in Monitor via
+        // the caller's pre-PTT processed-master split, exactly
+        // once; cue-only sources stay out of every send.
+        let monitor_cue_exclusive: Vec<bool> = routes
+            .iter()
+            .map(|route| {
+                if route.destination() != "local-monitor" {
+                    return false;
+                }
+                let mut visited: Vec<&str> = Vec::new();
+                let mut stack: Vec<&str> = vec![route.from_id.as_str()];
+                while let Some(node) = stack.pop() {
+                    if visited.contains(&node) {
+                        continue;
+                    }
+                    visited.push(node);
+                    for (index, next) in routes.iter().enumerate() {
+                        if next.from_id != node || !audible(index) || solo_gated[index] {
+                            continue;
+                        }
+                        match next.destination() {
+                            "fluxer-voice" | "fluxer-live" => return false,
+                            "" | "local-monitor" => {}
+                            _ => stack.push(next.to_id.as_str()),
+                        }
+                    }
+                }
+                true
+            })
+            .collect();
         let voice_reaches_send: Vec<bool> = routes
             .iter()
             .map(|route| {
@@ -419,6 +467,7 @@ impl MixerGraph {
             order,
             strips,
             solo_gated,
+            monitor_cue_exclusive,
             voice_reaches_send,
             matrices,
             linear_gains,
@@ -459,14 +508,11 @@ impl MixerGraph {
         // Reset scratch, retaining allocations. Stale node buffers
         // from a previous profile are dropped so bus meters can
         // never read a node that no longer exists.
-        output
-            .master_destinations
-            .retain(|id, _| DESTINATIONS.contains(&id.as_str()));
-        for id in DESTINATIONS {
-            let buffer = output
-                .master_destinations
-                .entry(id.to_string())
-                .or_insert_with(blank);
+        for buffer in [
+            &mut output.master_voice,
+            &mut output.master_live,
+            &mut output.monitor_cue,
+        ] {
             buffer.resize(BLOCK_FRAMES * 2, 0.0);
             buffer.fill(0.0);
         }
@@ -486,7 +532,7 @@ impl MixerGraph {
             let route = &plan.routes[index];
             // Direct share/screen audio is sounding outside the
             // mixer: sends from the same designated output stay
-            // out of every bus and master subset (assignments
+            // out of every bus and the master (assignments
             // preserved, reversible; other inputs keep sounding).
             if suppress_source_ids.iter().any(|id| id == &route.from_id) {
                 return None;
@@ -563,9 +609,24 @@ impl MixerGraph {
                 route_signal(&plan, index, voice_send_muted, suppress_source_ids, &self.post_taps, &self.prev_post)
             {
                 // Unset MasterIN routes (destination "") send
-                // nowhere; every other destination route is a
-                // master subset sum. No direct bypass exists.
-                if let Some(dst) = output.master_destinations.get_mut(route.destination()) {
+                // nowhere. Voice/Live labels are pre-master
+                // components of the one transmitted master;
+                // Monitor adds only its cue-exclusive part (a
+                // voice-mic cue also sounds while voice-send mute
+                // gates its transmitted routes, so the cue stays
+                // audible without leaking to a send).
+                let dst = match route.destination() {
+                    "fluxer-voice" => Some(&mut output.master_voice),
+                    "fluxer-live" => Some(&mut output.master_live),
+                    "local-monitor"
+                        if plan.monitor_cue_exclusive[index]
+                            || (voice_send_muted && route.from_id == "voice-mic") =>
+                    {
+                        Some(&mut output.monitor_cue)
+                    }
+                    _ => None,
+                };
+                if let Some(dst) = dst {
                     add_scaled(dst, signal, gain, pan);
                 }
             }
@@ -626,8 +687,8 @@ mod tests {
         let mut graph = MixerGraph::new();
         let inputs = HashMap::from([("voice-mic".to_string(), block(0.5))]);
         let out = graph.evaluate(&cfg, &inputs, &["voice-mic"], false);
-        assert_eq!(out.master_destinations["local-monitor"][0], 0.0);
-        assert_eq!(out.master_destinations["fluxer-voice"][0], 0.0);
+        assert_eq!(out.monitor_cue[0], 0.0);
+        assert_eq!(out.master_voice[0], 0.0);
         // Unmuted at unity the same legacy route sounds post-fader.
         let cfg = config(json!({
             "strips": [{"sourceId":"voice-mic","gainDb":0,"muted":false,"preampPercent":100}],
@@ -638,7 +699,7 @@ mod tests {
             ]
         }));
         let out = MixerGraph::new().evaluate(&cfg, &inputs, &["voice-mic"], false);
-        assert!((out.master_destinations["local-monitor"][0] - 0.5 * CENTRE * CENTRE).abs() < 1e-6);
+        assert!((out.monitor_cue[0] - 0.5 * CENTRE * CENTRE).abs() < 1e-6);
     }
 
     #[test]
@@ -656,8 +717,8 @@ mod tests {
         let out = graph.evaluate(&cfg, &inputs, &[], false);
         // Follow-main-pan hard right kills left into the bus; the
         // bus send pan hard left then keeps only that (silent) left.
-        assert_eq!(out.master_destinations["fluxer-live"][0], 0.0);
-        assert_eq!(out.master_destinations["fluxer-live"][1], 0.0);
+        assert_eq!(out.master_live[0], 0.0);
+        assert_eq!(out.master_live[1], 0.0);
         assert!((out.node_outputs["live-bus"][1] - 0.5 * CENTRE).abs() < 1e-6);
     }
 
@@ -677,8 +738,8 @@ mod tests {
         let inputs = HashMap::from([("input-1".to_string(), block(0.5))]);
         let out = graph.evaluate(&cfg, &inputs, &[], false);
         // -6 dB mix bus in the chain.
-        assert!((out.master_destinations["fluxer-live"][0] - 0.5 * db_to_gain(-6.0) * CENTRE * CENTRE * CENTRE).abs() < 1e-5);
-        // The new -inf send (legacy Discord, now Live subset) adds nothing.
+        assert!((out.master_live[0] - 0.5 * db_to_gain(-6.0) * CENTRE * CENTRE * CENTRE).abs() < 1e-5);
+        // The new -inf send (legacy Discord, now Live-labelled) adds nothing.
     }
 
     #[test]
@@ -697,8 +758,8 @@ mod tests {
         for _ in 0..50 {
             let inputs = HashMap::from([("input-1".to_string(), block(0.5))]);
             let out = graph.evaluate(&cfg, &inputs, &[], false);
-            peak = peak.max(out.master_destinations["fluxer-live"][0].abs());
-            assert!(out.master_destinations["fluxer-live"].iter().all(|s| s.is_finite()));
+            peak = peak.max(out.master_live[0].abs());
+            assert!(out.master_live.iter().all(|s| s.is_finite()));
         }
         // Bounded well below runaway despite +12 dB everywhere.
         assert!(peak < 4.0, "peak={peak}");
@@ -714,16 +775,16 @@ mod tests {
             ]});
         let inputs = HashMap::from([("voice-mic".to_string(), block(0.5))]);
         let out = MixerGraph::new().evaluate(&config(profile), &inputs, &[], false);
-        assert!(out.master_destinations["fluxer-voice"].iter().all(|v| *v == 0.0));
-        assert!(out.master_destinations["fluxer-live"].iter().all(|v| *v == 0.0));
+        assert!(out.master_voice.iter().all(|v| *v == 0.0));
+        assert!(out.master_live.iter().all(|v| *v == 0.0));
     }
 
     #[test]
     fn destinations_are_pre_master_and_legacy_pan_is_neutral() {
-        // Master mute/fader/inserts/output preamp are the caller's
-        // single stage after destination combining; graph sums must
-        // be raw so single-bus voice+Mix is not master-processed
-        // twice. Legacy masterPan is backup-only, image neutral.
+        // Master mute/fader/inserts are the caller's single stage
+        // after component combining; graph sums must be raw so
+        // the union is master-processed exactly once. Legacy
+        // masterPan is backup-only, image neutral.
         let profile = json!({
             "settings": {"masterGainDb": -6, "masterMuted": true, "masterPan": 1.0, "legacyMasterPan": 1.0, "masterOutputPreampPercent": 200},
             "strips": [{"sourceId":"voice-mic","gainDb":0}],
@@ -731,15 +792,16 @@ mod tests {
         });
         let inputs = HashMap::from([("voice-mic".to_string(), block(0.5))]);
         let out = MixerGraph::new().evaluate(&config(profile), &inputs, &["voice-mic"], false);
-        assert!((out.master_destinations["fluxer-voice"][0] - 0.5 * CENTRE).abs() < 1e-6);
-        assert!((out.master_destinations["fluxer-voice"][1] - 0.5 * CENTRE).abs() < 1e-6);
+        assert!((out.master_voice[0] - 0.5 * CENTRE).abs() < 1e-6);
+        assert!((out.master_voice[1] - 0.5 * CENTRE).abs() < 1e-6);
     }
 
     #[test]
-    fn solo_is_per_destination_not_global() {
-        // Soloing input-1 (live destination) must not mute voice into
-        // fluxer-voice; soloing within one bus mutes the other
-        // source into that bus only.
+    fn solo_is_per_master_not_per_routing_label() {
+        // Voice/Live labels enter one transmitted master: soloing
+        // input-1 (Live-labelled) gates voice (Voice-labelled)
+        // too; soloing within one bus mutes the other source
+        // into that bus.
         let cfg = config(json!({
             "strips": [
                 {"sourceId":"voice-mic","gainDb":0},
@@ -759,9 +821,10 @@ mod tests {
             ("input-1".to_string(), block(0.25)),
         ]);
         let out = graph.evaluate(&cfg, &inputs, &["voice-mic"], false);
-        assert!((out.master_destinations["fluxer-voice"][0] - 0.5 * CENTRE).abs() < 1e-6);
+        // One master: the Voice-labelled route is solo-gated too.
+        assert_eq!(out.master_voice[0], 0.0);
         // Voice into the soloed live bus is gated; input-1 passes.
-        assert!((out.master_destinations["fluxer-live"][0] - 0.25 * CENTRE * CENTRE).abs() < 1e-6);
+        assert!((out.master_live[0] - 0.25 * CENTRE * CENTRE).abs() < 1e-6);
     }
 
     #[test]
@@ -781,10 +844,10 @@ mod tests {
         }));
         let inputs = HashMap::from([("input-1".to_string(), block(0.5))]);
         let out = MixerGraph::new().evaluate(&cfg, &inputs, &[], false);
-        assert_eq!(out.master_destinations["fluxer-voice"][0], 0.0);
-        assert!((out.master_destinations["fluxer-voice"][1] - 0.5).abs() < 1e-6);
-        assert!((out.master_destinations["fluxer-live"][0] - 0.5 * CENTRE).abs() < 1e-6);
-        assert_eq!(out.master_destinations["fluxer-live"][1], 0.0);
+        assert_eq!(out.master_voice[0], 0.0);
+        assert!((out.master_voice[1] - 0.5).abs() < 1e-6);
+        assert!((out.master_live[0] - 0.5 * CENTRE).abs() < 1e-6);
+        assert_eq!(out.master_live[1], 0.0);
         // Fader bottom (-60 = -inf) is exact silence, not -60 dB.
         let cfg = config(json!({
             "strips": [{"sourceId":"input-1","gainDb":-60}],
@@ -793,15 +856,15 @@ mod tests {
             ]
         }));
         let out = MixerGraph::new().evaluate(&cfg, &inputs, &[], false);
-        assert!(out.master_destinations["fluxer-live"].iter().all(|v| *v == 0.0));
+        assert!(out.master_live.iter().all(|v| *v == 0.0));
     }
 
     #[test]
     fn solo_gates_same_final_destination_through_buses() {
-        // Soloed input reaches Live through a bus; a direct Live
-        // strip and a strip reaching Live through another bus are
-        // both gated, Voice keeps sounding, and the solo bus
-        // itself is not gated silent.
+        // Soloed input reaches the master through a bus; direct
+        // Voice/Live strips and a strip reaching the master
+        // through another bus are all gated (one master), and
+        // the solo bus itself is not gated silent.
         let cfg = config(json!({
             "strips": [
                 {"sourceId":"voice-mic","gainDb":0},
@@ -826,8 +889,8 @@ mod tests {
             ("input-3".to_string(), block(0.5)),
         ]);
         let out = MixerGraph::new().evaluate(&cfg, &inputs, &["voice-mic"], false);
-        assert!((out.master_destinations["fluxer-voice"][0] - 0.5 * CENTRE).abs() < 1e-6);
-        assert!((out.master_destinations["fluxer-live"][0] - 0.25 * CENTRE * CENTRE).abs() < 1e-6);
+        assert_eq!(out.master_voice[0], 0.0);
+        assert!((out.master_live[0] - 0.25 * CENTRE * CENTRE).abs() < 1e-6);
     }
 
     #[test]
@@ -842,15 +905,15 @@ mod tests {
         let inputs = HashMap::from([("voice-mic".to_string(), block(0.5))]);
         let mut graph = MixerGraph::new();
         let out = graph.evaluate(&config(profile(7, 0.0)), &inputs, &["voice-mic"], false);
-        assert!((out.master_destinations["fluxer-voice"][0] - 0.5 * CENTRE).abs() < 1e-6);
+        assert!((out.master_voice[0] - 0.5 * CENTRE).abs() < 1e-6);
         assert_eq!(graph.plan_builds, 1);
         // Same revision + same input keys: plan reused.
         let out = graph.evaluate(&config(profile(7, 0.0)), &inputs, &["voice-mic"], false);
-        assert!((out.master_destinations["fluxer-voice"][0] - 0.5 * CENTRE).abs() < 1e-6);
+        assert!((out.master_voice[0] - 0.5 * CENTRE).abs() < 1e-6);
         assert_eq!(graph.plan_builds, 1);
         // New revision: rebuilt, new gain applies.
         let out = graph.evaluate(&config(profile(8, -6.0)), &inputs, &["voice-mic"], false);
-        assert!((out.master_destinations["fluxer-voice"][0] - 0.5 * db_to_gain(-6.0) * CENTRE).abs() < 1e-5);
+        assert!((out.master_voice[0] - 0.5 * db_to_gain(-6.0) * CENTRE).abs() < 1e-5);
         assert_eq!(graph.plan_builds, 2);
         // Same revision, extra input key: rebuilt (new node).
         let mut more = inputs.clone();
@@ -878,15 +941,15 @@ mod tests {
         let mut out = GraphOutput::default();
         let loud = HashMap::from([("voice-mic".to_string(), block(0.5))]);
         graph.evaluate_into(&cfg, &loud, &["voice-mic"], false, &[], &mut out);
-        assert!((out.master_destinations["fluxer-live"][0] - 0.5 * CENTRE * CENTRE).abs() < 1e-6);
-        let buffer_ptr = out.master_destinations["fluxer-live"].as_ptr();
+        assert!((out.master_live[0] - 0.5 * CENTRE * CENTRE).abs() < 1e-6);
+        let buffer_ptr = out.master_live.as_ptr();
         // Silent next block into the same scratch: no residue from
         // the loud block, and the buffer allocation is reused.
         let silent = HashMap::from([("voice-mic".to_string(), block(0.0))]);
         graph.evaluate_into(&cfg, &silent, &["voice-mic"], false, &[], &mut out);
-        assert!(out.master_destinations["fluxer-live"].iter().all(|sample| *sample == 0.0));
+        assert!(out.master_live.iter().all(|sample| *sample == 0.0));
         assert!(out.node_outputs["live-bus"].iter().all(|sample| *sample == 0.0));
-        assert_eq!(out.master_destinations["fluxer-live"].as_ptr(), buffer_ptr);
+        assert_eq!(out.master_live.as_ptr(), buffer_ptr);
         // A profile without the bus must not leave its node output
         // behind for meters to read.
         let cfg = config(json!({
@@ -896,7 +959,7 @@ mod tests {
         }));
         graph.evaluate_into(&cfg, &loud, &["voice-mic"], false, &[], &mut out);
         assert!(!out.node_outputs.contains_key("live-bus"));
-        assert!((out.master_destinations["fluxer-voice"][0] - 0.5 * CENTRE).abs() < 1e-6);
+        assert!((out.master_voice[0] - 0.5 * CENTRE).abs() < 1e-6);
     }
 
     #[test]
@@ -916,8 +979,8 @@ mod tests {
             ("input-2".to_string(), block(0.5)),
         ]);
         let out = graph.evaluate(&cfg, &inputs, &["voice-mic"], false);
-        assert!((out.master_destinations["fluxer-voice"][0] - 0.25 * CENTRE).abs() < 1e-6);
-        assert!((out.master_destinations["fluxer-live"][0] - 0.5 * CENTRE * CENTRE).abs() < 1e-6);
+        assert!((out.master_voice[0] - 0.25 * CENTRE).abs() < 1e-6);
+        assert!((out.master_live[0] - 0.5 * CENTRE * CENTRE).abs() < 1e-6);
     }
 
     #[test]
@@ -935,8 +998,8 @@ mod tests {
             }));
             let inputs = HashMap::from([("voice-mic".to_string(), block(0.25))]);
             let out = MixerGraph::new().evaluate(&cfg, &inputs, &["voice-mic"], false);
-            assert!((out.master_destinations["fluxer-voice"][0] - 0.25 * CENTRE).abs() < 1e-6);
-            assert!((out.master_destinations["fluxer-live"][0] - 0.25 * CENTRE).abs() < 1e-6);
+            assert!((out.master_voice[0] - 0.25 * CENTRE).abs() < 1e-6);
+            assert!((out.master_live[0] - 0.25 * CENTRE).abs() < 1e-6);
             assert!((out.node_outputs["voice-mic"][0] - 0.25 * CENTRE).abs() < 1e-6);
         }
         let cfg = config(json!({
@@ -947,7 +1010,7 @@ mod tests {
         let inputs = HashMap::from([("voice-mic".to_string(), block(0.1))]);
         // preamp_applied empty: graph applies the input preamp.
         let out = MixerGraph::new().evaluate(&cfg, &inputs, &[], false);
-        assert!((out.master_destinations["fluxer-voice"][0] - 0.398 * CENTRE).abs() < 1e-6);
+        assert!((out.master_voice[0] - 0.398 * CENTRE).abs() < 1e-6);
     }
 
     #[test]
@@ -972,19 +1035,21 @@ mod tests {
             ("input-1".to_string(), block(0.25)),
         ]);
         let out = MixerGraph::new().evaluate(&cfg, &inputs, &["voice-mic"], true);
-        assert_eq!(out.master_destinations["fluxer-voice"][0], 0.0);
+        assert_eq!(out.master_voice[0], 0.0);
         // Input-1 still sounds in Live (legacy Discord route joins
         // Live too, so the two sends sum); voice does not.
-        assert!((out.master_destinations["fluxer-live"][0] - 0.5 * CENTRE * CENTRE).abs() < 1e-6);
-        assert!((out.master_destinations["local-monitor"][0] - 0.5 * CENTRE).abs() < 1e-6);
+        assert!((out.master_live[0] - 0.5 * CENTRE * CENTRE).abs() < 1e-6);
+        assert!((out.monitor_cue[0] - 0.5 * CENTRE).abs() < 1e-6);
     }
 
     #[test]
     fn master_in_routing_no_direct_bypass() {
         // Every destination route gathers at MasterIN: legacy
-        // direct/master Discord joins Live, direct Monitor joins
-        // the Monitor subset, unset Out sends nowhere. Master
-        // OUT (Voice+Live, caller) feeds Fluxer+Discord+mic test.
+        // direct/master Discord joins the Live component, unset
+        // Out sends nowhere. Voice also routes to Monitor, but
+        // it already reaches the transmitted master, so the cue
+        // component stays silent (Monitor hears it once via the
+        // caller's processed-master split).
         let cfg = config(json!({
             "routes": [
                 {"id":"a","fromId":"voice-mic","toId":"master-in","masterDestination":"fluxer-voice","enabled":true,"gainDb":0},
@@ -1000,22 +1065,21 @@ mod tests {
             ("input-1".to_string(), block(0.25)),
         ]);
         let out = graph.evaluate(&cfg, &inputs, &[], false);
-        assert!((out.master_destinations["fluxer-voice"][0] - 0.5 * CENTRE).abs() < 1e-6);
+        assert!((out.master_voice[0] - 0.5 * CENTRE).abs() < 1e-6);
         // Both legacy Discord routes land in Live (0.25 + 0.25*-6dB);
         // the unset Out route adds nothing anywhere.
         assert!(
-            (out.master_destinations["fluxer-live"][0] - (0.25 + 0.25 * db_to_gain(-6.0)) * CENTRE).abs()
+            (out.master_live[0] - (0.25 + 0.25 * db_to_gain(-6.0)) * CENTRE).abs()
                 < 1e-5
         );
-        assert!((out.master_destinations["local-monitor"][0] - 0.5 * CENTRE).abs() < 1e-6);
-        assert!(!out.master_destinations.contains_key("discord-bot"));
+        assert_eq!(out.monitor_cue[0], 0.0);
     }
 
     #[test]
     fn direct_share_audio_suppresses_share_origin_in_master() {
         // Designated-output audio sounds direct outside the
         // mixer: that output's sends (incl. through a bus) stay
-        // out of every master subset, other audio still reaches
+        // out of the master, other audio still reaches
         // Master OUT, and assignments sound again when direct
         // stops.
         let cfg = config(json!({
@@ -1045,10 +1109,37 @@ mod tests {
             &["input-1".to_string()],
             &mut out,
         );
-        assert!((out.master_destinations["fluxer-voice"][0] - 0.5 * CENTRE).abs() < 1e-6);
-        assert!((out.master_destinations["fluxer-live"][0] - 0.25 * CENTRE).abs() < 1e-6);
+        assert!((out.master_voice[0] - 0.5 * CENTRE).abs() < 1e-6);
+        assert!((out.master_live[0] - 0.25 * CENTRE).abs() < 1e-6);
         graph.evaluate_into(&cfg, &inputs, &["voice-mic"], false, &[], &mut out);
-        assert!((out.master_destinations["fluxer-live"][0] - (0.25 * CENTRE * CENTRE + 0.25 * CENTRE)).abs() < 1e-6);
+        assert!((out.master_live[0] - (0.25 * CENTRE * CENTRE + 0.25 * CENTRE)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn monitor_cue_is_exclusive_and_never_leaks_to_master() {
+        // Cue-only input sounds in the cue component and nowhere
+        // in the transmitted master; once the same input also
+        // routes to Out·Live it leaves the cue component (the
+        // caller Monitor split carries it exactly once).
+        let cue_only = config(json!({
+            "routes": [
+                {"id":"cue","fromId":"input-1","toId":"master-in","masterDestination":"local-monitor","enabled":true,"gainDb":0}
+            ]
+        }));
+        let inputs = HashMap::from([("input-1".to_string(), block(0.5))]);
+        let out = MixerGraph::new().evaluate(&cue_only, &inputs, &[], false);
+        assert!((out.monitor_cue[0] - 0.5 * CENTRE).abs() < 1e-6);
+        assert_eq!(out.master_voice[0], 0.0);
+        assert_eq!(out.master_live[0], 0.0);
+        let also_sent = config(json!({
+            "routes": [
+                {"id":"cue","fromId":"input-1","toId":"master-in","masterDestination":"local-monitor","enabled":true,"gainDb":0},
+                {"id":"out","fromId":"input-1","toId":"master-in","masterDestination":"fluxer-live","enabled":true,"gainDb":0}
+            ]
+        }));
+        let out = MixerGraph::new().evaluate(&also_sent, &inputs, &[], false);
+        assert_eq!(out.monitor_cue[0], 0.0);
+        assert!((out.master_live[0] - 0.5 * CENTRE).abs() < 1e-6);
     }
 
     #[test]
@@ -1078,7 +1169,7 @@ mod tests {
         ]);
         let out = MixerGraph::new().evaluate(&cfg, &inputs, &[], false);
         assert!(
-            (out.master_destinations["fluxer-live"][0] - 0.5 * db_to_gain(-6.0) * CENTRE).abs() < 1e-5
+            (out.master_live[0] - 0.5 * db_to_gain(-6.0) * CENTRE).abs() < 1e-5
         );
     }
 }
