@@ -6,7 +6,6 @@ import {isInsecureBrowserContext} from '@app/features/platform/utils/SecureConte
 import {getElectronAPI, supportsDesktopScreenShareAudioCapture} from '@app/features/ui/utils/NativeUtils';
 import MediaEngine from '@app/features/voice/engine/MediaEngineFacade';
 import ScreenShareCodecNegotiation from '@app/features/voice/engine/ScreenShareCodecNegotiation';
-import {loadStudioScreenShareAppAudio} from '@app/features/voice/engine/voice_screen_share_manager/RegionCrop';
 import {resolveConfiguredScreenShareTarget} from '@app/features/voice/engine/voice_screen_share_manager/shared';
 import ActiveScreenShareSource from '@app/features/voice/state/ActiveScreenShareSource';
 import {clearDesktopSourceIntent, setDesktopSourceIntent} from '@app/features/voice/state/DesktopSourceIntent';
@@ -379,10 +378,10 @@ function resolveConfiguredScreenShareAudio(request: ConfiguredScreenShareRequest
 async function getConfiguredScreenShareOptions(
 	request: ConfiguredScreenShareRequest,
 ): Promise<BuiltScreenShareOptions & {includeAudio: boolean}> {
-	// Studio settings app-audio toggle is authoritative when present:
-	// OFF forces video-only even if picker defaults would add audio.
-	const studioAppAudio = request.shareContext === 'device' ? null : await loadStudioScreenShareAppAudio().catch(() => null);
-	const includeAudio = studioAppAudio === false ? false : resolveConfiguredScreenShareAudio(request);
+	// App audio single source: standard VoiceSettings.shareAppAudio
+	// (via resolveConfiguredScreenShareAudio). Legacy studio
+	// screenShareAppAudio is a mirror and no longer vetoes audio.
+	const includeAudio = resolveConfiguredScreenShareAudio(request);
 	const sourceDimensions = request.sourceDimensions ?? null;
 	const target = resolveConfiguredScreenShareTarget(request.shareContext, sourceDimensions);
 	ActiveScreenShareSource.setTarget(target);
