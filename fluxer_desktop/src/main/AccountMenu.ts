@@ -62,7 +62,7 @@ export function buildAccountMenuEntries(
 	if (hidePersonalInformation) {
 		return [...labels].sort(compareSwitcherOrder).map((entry, index) => ({
 			accountKey: entry.accountKey,
-			label: translate('desktop.tray.accountNumbered', {number: String(index + 1)}),
+			label: translate('desktop.accountMenu.accountNumbered', {number: String(index + 1)}),
 			checked: entry.isForeground,
 		}));
 	}
@@ -71,13 +71,13 @@ export function buildAccountMenuEntries(
 	return [...labels].sort(compareSwitcherOrder).map((entry) => {
 		const name = isolateBidiText(entry.displayName);
 		const named = severalInstances
-			? translate('desktop.tray.accountWithHost', {name, host: isolateBidiText(entry.instanceHost)})
+			? translate('desktop.accountMenu.accountWithHost', {name, host: isolateBidiText(entry.instanceHost)})
 			: name;
 		const mentions = entry.isForeground ? 0 : (mentionsByAccount.get(entry.accountKey) ?? 0);
 		return {
 			accountKey: entry.accountKey,
 			label:
-				mentions > 0 ? translate('desktop.tray.accountWithMentions', {label: named, count: String(mentions)}) : named,
+				mentions > 0 ? translate('desktop.accountMenu.accountWithMentions', {label: named, count: String(mentions)}) : named,
 			checked: entry.isForeground,
 		};
 	});
@@ -101,7 +101,7 @@ export function buildAccountMenuItems(
 			}),
 		),
 		{type: 'separator'},
-		{label: translate('desktop.tray.chooseAccount'), click: actions.openAccountSwitcher},
+		{label: translate('desktop.accountMenu.chooseAccount'), click: actions.openAccountSwitcher},
 	];
 }
 
