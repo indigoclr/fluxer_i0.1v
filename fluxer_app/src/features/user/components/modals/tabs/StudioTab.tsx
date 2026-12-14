@@ -2164,7 +2164,7 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 		.filter(({plugin}) => {
 			const query = pluginFilter.trim().toLowerCase();
 			if (!query) return true;
-			return [plugin.name, plugin.moduleName ?? '', plugin.path, plugin.category ?? '']
+			return [plugin.name, plugin.moduleName ?? '', plugin.path, plugin.category ?? '', plugin.vendor ?? '', plugin.scanError ?? '', plugin.isWaveShell ? 'Waves WaveShell' : '']
 				.join(' ')
 				.toLowerCase()
 				.includes(query);
@@ -3633,8 +3633,11 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 										.then((found) => {
 											setFoundPlugins(found);
 											setFoundIndex(0);
-											setScanStatus(`${found.length} 件見つかりました。`);
-											setMsg('vst3', `${found.length} 件見つかりました。`);
+											const waves = found.filter((plugin) => plugin.isWaveShell && plugin.classId != null).length;
+											const failed = found.filter((plugin) => plugin.scanError != null).length;
+											const summary = `${found.length} 件見つかりました（Waves個別 ${waves} 件、エラー／認証待ち ${failed} 件）。`;
+											setScanStatus(summary);
+											setMsg('vst3', summary);
 										})
 										.catch((error: unknown) => {
 											setScanStatus(`スキャン失敗: ${String(error)}`);
@@ -3678,7 +3681,7 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 										return (!plugin.isWaveShell && key === plugin.path.toLowerCase()) || (plugin.classId != null && (key === plugin.classId.toLowerCase() || key === `${plugin.classId}|${base}`.toLowerCase()));
 									});
 									return (
-										<option key={`${plugin.path}|${plugin.classId ?? plugin.name}`} value={index} disabled={genericShell}>
+										<option key={`${plugin.path}|${plugin.classId ?? plugin.name}`} value={index}>
 											{plugin.name}
 											{plugin.isWaveShell ? `（WaveShell: ${plugin.moduleName ?? ''}）` : ''}
 											{genericShell ? '（WaveShellファイル自体は挿入不可。個別プラグインを選んでください）' : ''}
