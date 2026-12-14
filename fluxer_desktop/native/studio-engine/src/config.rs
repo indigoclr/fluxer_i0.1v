@@ -205,7 +205,19 @@ fn bool_of(value: Option<&Value>, fallback: bool) -> bool {
     value.and_then(Value::as_bool).unwrap_or(fallback)
 }
 fn str_of(value: Option<&Value>) -> Option<String> {
-    value.and_then(Value::as_str).map(str::to_string)
+    value
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_string)
+}
+
+/// classId normalized: trim, drop braces/hyphens, uppercase; empty
+/// becomes None (first audio class) instead of never matching.
+fn class_id_of(value: Option<&Value>) -> Option<String> {
+    let raw = str_of(value)?;
+    let normalized: String = raw.chars().filter(|c| c.is_ascii_hexdigit()).collect::<String>().to_uppercase();
+    if normalized.len() == 32 { Some(normalized) } else { Some(raw.to_uppercase()) }
 }
 
 /// Parse `builtinKind` + flat `builtinParams` (number|boolean record)
@@ -396,7 +408,7 @@ impl EngineConfig {
                         let (builtin_kind, builtin_params) = parse_builtin(slot);
                         SlotConfig {
                             id: str_of(slot.get("id")).unwrap_or_default(),
-                            class_id: str_of(slot.get("classId")),
+                            class_id: class_id_of(slot.get("classId")),
                             name: str_of(slot.get("name")).unwrap_or_default(),
                             path: str_of(slot.get("path")).unwrap_or_default(),
                             enabled: bool_of(slot.get("enabled"), true),
@@ -781,6 +793,7 @@ impl EngineConfig {
     pub fn voice_capture_needed(&self, activity: &Activity) -> bool {
         !self.voice_strip.inactive
             && (activity.studio_ui_visible
+                || activity.mic_test_monitor
                 || activity.in_call
                 || ((activity.live_sharing || activity.discord_sending)
                     && self.reaches_destination("voice-mic", &["fluxer-live", "discord-bot"])))
@@ -966,11 +979,15 @@ impl EngineConfig {
             .next()
             .unwrap_or(&slot.path)
             .to_lowercase();
-        self.blacklist.iter().any(|entry| match &slot.class_id {
-            Some(class_id) => {
-                entry == &format!("{class_id}|{module}") || entry == class_id
+        self.blacklist.iter().any(|entry| {
+            let entry = entry.to_lowercase();
+            match &slot.class_id {
+                Some(class_id) => {
+                    entry == format!("{}|{module}", class_id.to_lowercase())
+                        || entry == class_id.to_lowercase()
+                }
+                None => entry == slot.path.to_lowercase(),
             }
-            None => entry == &slot.path,
         })
     }
 }
@@ -981,6 +998,7 @@ pub struct Activity {
     pub live_sharing: bool,
     pub discord_sending: bool,
     pub studio_ui_visible: bool,
+    pub mic_test_monitor: bool,
 }
 
 impl Activity {
@@ -990,6 +1008,7 @@ impl Activity {
             live_sharing: bool_of(value.get("liveSharing"), false),
             discord_sending: bool_of(value.get("discordSending"), false),
             studio_ui_visible: bool_of(value.get("studioUiVisible"), false),
+            mic_test_monitor: bool_of(value.get("micTestMonitor"), false),
         }
     }
     /// Monitor mode: studio UI visible runs capture+levels so input
@@ -997,9 +1016,9 @@ impl Activity {
     /// PCM publish stays gated in Electron by inCall/live/discord.
     pub fn monitor(&self) -> bool { self.studio_ui_visible }
     pub fn any_audio(&self) -> bool {
-        self.in_call || self.live_sharing || self.discord_sending || self.studio_ui_visible
+        self.in_call || self.live_sharing || self.discord_sending || self.studio_ui_visible || self.mic_test_monitor
     }
-    pub fn voice_capture(&self) -> bool { self.in_call || self.studio_ui_visible }
+    pub fn voice_capture(&self) -> bool { self.in_call || self.studio_ui_visible || self.mic_test_monitor }
     pub fn daw_capture(&self) -> bool {
         self.live_sharing || self.discord_sending || self.studio_ui_visible
     }
