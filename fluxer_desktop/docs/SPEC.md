@@ -399,8 +399,9 @@ SmartScreenの案内を `PORTABLE.md` に明記する。
   Sends A-J（新規-INF、Pre/Post、Follow Main Pan、ミニフェーダー、循環検出）→
   I/O→状態→Pan（C/L100/R100）→フェーダー+メーター一体（+12/0ユニティ/-inf、
   テーパー、dB数値）→S/M/モニター→名前。メーター: トラベル整列・スケール間置・
-  0〜-60dB・-6dB黄・クリップ赤ラッチ・ピークホールド・L/R別・ゲートGR・
-  Pre/Post切替。Solo Safe、グループ相対オフセット、マスター右端固定・幅広・
+  0〜-60dB・-6dB黄・クリップ赤ラッチ・ピークホールド・L/R別・
+  Pre/Post切替。ミキサーストライプのGRメーター（バー＋GRラベル）は
+  2026-12-14指定で削除し、内蔵プラグインエディタ内のGR表示のみ維持する。Solo Safe、グループ相対オフセット、マスター右端固定・幅広・
   Wide/Narrow。省略なし: 高さによらず全セクション（プリアンプ／インサート10枠／センド／I/O／Pan／フェーダー+メーター／S/M/OFF／名前）を常時表示し、ストリップバンク全体がパネル高さ制限内で縦スクロールする（インサート11〜16段目は領域内スクロールからバンクスクロールへ連鎖）。信号順序（直接入力）: 入力→入力プリアンプ→インサートチェーン（内蔵/VST3混在、ドラッグ＋キーボードで並び替え、状態保持・クリックなし・レイテンシ再計算）→Pre Sends（チェーン後・ミュート/フェーダー前）→Mute→フェーダー→Post Sends（フェーダー後・出力プリアンプ前、出力プリアンプはメイン出力のみトリム）→出力プリアンプ→出力。入力/バスは入出力両プリアンプ・マスターは出力のみ、エンジン処理順序も同一。常設はプリアンプのみで、EQ/コンプ/リミッター/ゲートは内蔵インサート。
 - ミキサー操作（Pro Tools式、2026-12-14追加）: 空きインサート枠クリック／右クリックで
   プラグイン一覧（内蔵4種＋スキャン済みVST3、検索・カテゴリ別、WaveShellは個別
@@ -1100,3 +1101,7 @@ SmartScreenの案内を `PORTABLE.md` に明記する。
   ショートカット・状態・翻訳まで削除し、他のショートカットと
   メッセージ検索・他アカウント受信トレイは維持。実機確認未了。
 - 追加設定UIの元ルール整合・導線整理（2026-12-14）: `StudioSections.ts`にスタジオ内トップセクション10件（studio-discord／audio-share／screen-share／mixer／vst3／scene／low-spec／quality／tracks／test）を本文順で登録（audience primary、デスクトップのみ表示、キーワード・1行説明付き）。旧汎用`studio`節と外側ラッパー、コンテンツ内アンカーナビ、独自details＋色分けは廃止し、`StudioTab`のSectionは元の`SettingsSection isAdvanced`（入れ子はcompact `Accordion`）へ置換。`useScrollSpy.scrollToSection`が`fluxer:settings-open-section`を発しAccordionが開くため、サイドバー小項目・検索・ディープリンク着地で閉じた見出しに止まらない。テスト節は末尾へ移動し登録順＝本文順。統合方向の旧バナー文言（音声・ビデオへ統合）を訂正。タブラベルはmsgディスクリプタ化、`formatUserSettingsPath`はデスクトップでvoice_video→studio解決。非デスクトップでは標準音声／ビデオ節がvoice_videoタブでもレジストリ解決し、検索結果も同タブへ振り替える。Discordモード設定検索は一致カテゴリへ追随＋空表示、見出し寸法・ナビ幅・余白をFluxer変数へ一致。実機確認未了。
+- ミキサーGRメーター削除（2026-12-14）: `ChannelStrip`のストリップ
+  メーター横GRバー・読み取り行GRラベル・専用CSSを削除。`builtinGr`は
+  内蔵プラグインエディタ（BuiltinHero）のGR表示用に維持。実機確認未了。
+- 外部プラグイン無効化不具合（2026-12-14）: `chain_key` に `voiceFx.bypassed`／`voiceFx.dryWet` を含め全体バイパス切替で必ず再構築。`EngineConfig.chain_dry_wet` を追加し音声ループでチェーン前後のDry/Wetブレンドを実適用（従来は保存のみ）。`ensure_editor_chain_slot` のplaceholderとエディタ用preload attach時の bypass を設定値へ同期（従来placeholderは bypassed 固定）。マイクテスト（inCall/liveSharing/discordSendingいずれでもない micTestMonitor）では bus1 へ fluxer-voice 宛先を折り込んでPCM出力し、最終出力モニターでインサートチェーンが聞こえるようにする（公開Mix不変）。levelsイベントに `chainSlots`（slotId/loaded/bypassed/failed/processed/inDb/outDb）を追加し、StudioEngineで型付きパース、設定＞スタジオにスロット毎の状態と入出力dBを表示。Rustテスト59件パス、Windowsターゲット型検査・TS構文確認済み、実機確認未了。
