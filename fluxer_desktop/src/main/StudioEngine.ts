@@ -48,6 +48,12 @@ export interface StudioEngineBuiltinGr {
 	 * for compressor slots and older engines.
 	 */
 	readonly upwardGainDb?: number;
+	/** Gate open state; present only for gate slots. */
+	readonly gateOpen?: boolean;
+	/** Held input/output peak dB since the previous report
+	 * (editor operating point and in/out meters). */
+	readonly inDb?: number;
+	readonly outDb?: number;
 }
 
 export interface StudioEngineSourceLevel {
