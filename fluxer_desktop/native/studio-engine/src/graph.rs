@@ -157,7 +157,7 @@ impl MixerGraph {
             }
             Strip::default()
         };
-        let any_solo = nodes.iter().any(|id| strip_of(id).solo);
+        let any_solo = nodes.iter().any(|id| { let s = strip_of(id); s.solo && !s.inactive });
 
         // A route leg is a cycle leg when its target can reach its
         // source again; those read the previous block's tap.
@@ -266,6 +266,11 @@ impl MixerGraph {
                 {
                     add_scaled(&mut input, &signal, gain, pan);
                 }
+            }
+            if strip.inactive {
+                // Track off: no voice at all (pre-fader sends too),
+                // state preserved in profile. Distinct from mute.
+                input = blank();
             }
             // Input preamp (voice already applied before inserts).
             if !preamp_applied.contains(&id.as_str()) {
@@ -429,6 +434,20 @@ mod tests {
         }
         // Bounded well below runaway despite +12 dB everywhere.
         assert!(peak < 4.0, "peak={peak}");
+    }
+
+    #[test]
+    fn inactive_track_is_silent_incl_pre_fader_send() {
+        let profile = json!({
+            "strips": [{"sourceId":"voice-mic","gainDb":0,"muted":false,"inactive":true}],
+            "routes": [
+                {"id":"a","fromId":"voice-mic","toId":"fluxer-voice","enabled":true,"gainDb":0,"preFader":true},
+                {"id":"b","fromId":"voice-mic","toId":"fluxer-live","enabled":true,"gainDb":0}
+            ]});
+        let inputs = HashMap::from([("voice-mic".to_string(), block(0.5))]);
+        let out = MixerGraph::new().evaluate(&config(profile), &inputs, &[]);
+        assert!(out.destinations["fluxer-voice"].iter().all(|v| *v == 0.0));
+        assert!(out.destinations["fluxer-live"].iter().all(|v| *v == 0.0));
     }
 
     #[test]
