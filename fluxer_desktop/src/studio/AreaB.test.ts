@@ -86,7 +86,7 @@ describe('low-spec hooks', () => {
 		expect(hooks.animationsEnabled).toBe(false);
 	});
 
-	it('smaller user values are respected, heavyEffectsOff kills decorative', () => {
+	it('meter fps is tier-owned, heavyEffectsOff kills decorative', () => {
 		const settings = {
 			...defaultStudioProfile().settings,
 			qualityTier: 'high' as const,
@@ -94,7 +94,9 @@ describe('low-spec hooks', () => {
 			heavyEffectsOff: true,
 		};
 		const hooks = lowSpecHooks(settings);
-		expect(hooks.meterFps).toBe(5);
+		// Stored 5 (older slower table / hand edit) does not pin the
+		// meters: the high tier rate applies, tier is the CPU guard.
+		expect(hooks.meterFps).toBe(60);
 		expect(hooks.animationsEnabled).toBe(false);
 		expect(hooks.decorativeEffects).toBe(false);
 	});
