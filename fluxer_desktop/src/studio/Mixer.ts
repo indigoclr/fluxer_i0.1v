@@ -24,12 +24,19 @@ export function gainToDb(gain: number): number {
  * toward one side attenuates the other to silence at the extreme. The
  * favoured side is never boosted, so panning cannot cause clipping.
  */
-export function panGains(pan: number): {left: number; right: number} {
+export function panGains(pan: number, depthDb = 0): {left: number; right: number} {
 	const clamped = Math.max(-1, Math.min(1, pan));
-	return {
-		left: clamped <= 0 ? 1 : 1 - clamped,
-		right: clamped >= 0 ? 1 : 1 + clamped,
-	};
+	if (!(depthDb < 0)) {
+		return {
+			left: clamped <= 0 ? 1 : 1 - clamped,
+			right: clamped >= 0 ? 1 : 1 + clamped,
+		};
+	}
+	// Pan depth: centre attenuated by depthDb, hard sides unity/0.
+	const centre = Math.pow(10, depthDb / 20);
+	const k = Math.log(centre) / Math.log(Math.SQRT1_2);
+	const t = (clamped + 1) / 2;
+	return {left: Math.pow(Math.cos((t * Math.PI) / 2), k), right: Math.pow(Math.sin((t * Math.PI) / 2), k)};
 }
 
 export interface MeterReading {
@@ -83,7 +90,7 @@ export function upmixMono(buffer: Float32Array, mapping: 'both' | 'left' | 'righ
 }
 
 export interface MixInput {
-	readonly strip: ChannelStrip;
+	readonly strip: ChannelStrip & {readonly soloSafe?: boolean};
 	readonly buffer: Float32Array;
 }
 
@@ -96,10 +103,15 @@ export interface MixInput {
  */
 export function mixStrips(inputs: ReadonlyArray<MixInput>, frames: number): Float32Array {
 	const out = new Float32Array(frames * 2);
-	const anySolo = inputs.some((input) => input.strip.solo);
+	// Track-off (inactive) strips are silent and never trigger
+	// solo; muted solo does not solo either. Solo Safe strips
+	// stay audible (mirrors the native graph).
+	const anySolo = inputs.some(
+		(input) => input.strip.solo && !input.strip.muted && input.strip.inactive !== true,
+	);
 	for (const {strip, buffer} of inputs) {
-		if (strip.muted) continue;
-		if (anySolo && !strip.solo) continue;
+		if (strip.muted || strip.inactive === true) continue;
+		if (anySolo && !strip.solo && strip.soloSafe !== true) continue;
 		const gain = dbToGain(strip.gainDb);
 		const pan = panGains(strip.pan);
 		const leftGain = gain * pan.left;
@@ -245,6 +257,12 @@ export interface RouteGainContext {
 		readonly inputKind: string;
 		readonly inputs?: ReadonlyArray<{readonly inputKind: string}>;
 	};
+	/** Master stages on every destination (self-capture loop). */
+	readonly settings?: {
+		readonly masterGainDb?: number;
+		readonly masterMuted?: boolean;
+		readonly masterOutputPreampPercent?: number;
+	};
 }
 
 type RouteLikeFull = RouteLike & {readonly preFader?: boolean};
@@ -253,6 +271,10 @@ type RouteLikeFull = RouteLike & {readonly preFader?: boolean};
 function nodeTapGainDb(context: RouteGainContext, route: RouteLikeFull): number {
 	const strip =
 		context.strips.find((candidate) => candidate.sourceId === route.fromId) ??
+		// Extra DAW inputs (daw-share-2...) share the daw-share strip.
+		(route.fromId.startsWith('daw-share-')
+			? context.strips.find((candidate) => candidate.sourceId === 'daw-share')
+			: undefined) ??
 		context.buses.find((candidate) => candidate.id === route.fromId);
 	if (strip == null) return 0;
 	const preampPercent = strip.preampPercent ?? 100;
@@ -311,49 +333,154 @@ export function effectiveRouteGainsDb(
 				: route.gainDb,
 		);
 	}
+	// Every simple cycle (parallel routes are distinct edges).
+	// Shortest-cycle-only enumeration missed longer cycles sharing
+	// a chord (square A-B-C-D-A with silent chords), leaving that
+	// circulation path uncapped. Mirrors config.rs simple_cycles.
+	const active = routes.filter((route) => route.enabled && !route.muted);
+	const nodes: Array<string> = [];
+	for (const route of active) {
+		for (const id of [route.fromId, route.toId]) {
+			if (!nodes.includes(id)) nodes.push(id);
+		}
+	}
 	const cycles: Array<Array<RouteLikeFull>> = [];
-	for (const loop of findFeedbackLoops(routes)) {
-		const route = routes.find((candidate) => candidate.id === loop.routeId);
-		if (route == null) continue;
-		const cycleRoutes: Array<RouteLikeFull> = [route];
-		if (route.fromId !== route.toId) {
-			const back = findRoutePath(routes, route.toId, route.fromId);
-			if (back != null) {
-				for (let i = 0; i + 1 < back.length; i++) {
-					const leg = routes.find(
-						(candidate) =>
-							candidate.enabled &&
-							!candidate.muted &&
-							candidate.fromId === back[i] &&
-							candidate.toId === back[i + 1],
-					);
-					if (leg != null && !cycleRoutes.some((candidate) => candidate.id === leg.id)) {
-						cycleRoutes.push(leg);
+	let steps = 0;
+	let overflow = false;
+	for (let start = 0; start < nodes.length && !overflow; start++) {
+		const startId = nodes[start] as string;
+		const stack: Array<{node: string; path: Array<RouteLikeFull>; visited: Array<string>}> = [
+			{node: startId, path: [], visited: [startId]},
+		];
+		while (stack.length > 0) {
+			const {node, path, visited} = stack.pop() as (typeof stack)[number];
+			steps += 1;
+			if (steps > 200_000 || cycles.length > 1024) {
+				overflow = true;
+				break;
+			}
+			for (const route of active) {
+				if (route.fromId !== node) continue;
+				if (route.toId === startId) {
+					const cycle = [...path, route];
+					const key = cycle.map((leg) => leg.id).sort().join('|');
+					if (!cycles.some((c) => c.map((leg) => leg.id).sort().join('|') === key)) {
+						cycles.push(cycle);
 					}
+				} else if (nodes.indexOf(route.toId) > start && !visited.includes(route.toId)) {
+					stack.push({node: route.toId, path: [...path, route], visited: [...visited, route.toId]});
 				}
 			}
 		}
-		const key = cycleRoutes.map((candidate) => candidate.id).sort().join('|');
-		if (!cycles.some((cycle) => cycle.map((candidate) => candidate.id).sort().join('|') === key)) {
-			cycles.push(cycleRoutes);
-		}
 	}
-	for (let pass = 0; pass < 2; pass++) {
-		for (const cycle of cycles) {
-			const total = cycle.reduce(
-				(sum, route) => sum + (gains.get(route.id) ?? 0) + nodeTapGainDb(context, route),
+	if (overflow) {
+		// Per-leg cap bounds every cycle total.
+		for (const route of active) {
+			if (routeInFeedbackLoop(routes, route.id) == null) continue;
+			const cap = FEEDBACK_LOOP_GAIN_CAP_DB - nodeTapGainDb(context, route);
+			gains.set(route.id, Math.min(gains.get(route.id) ?? route.gainDb, cap));
+		}
+	} else {
+		const parallelGroup = (route: RouteLikeFull): Array<RouteLikeFull> =>
+			active.filter(
+				(candidate) =>
+					candidate.fromId === route.fromId &&
+					candidate.toId === route.toId &&
+					(candidate.preFader === true) === (route.preFader === true),
+			);
+		const combinedDb = (route: RouteLikeFull): number => {
+			// Parallel sends sum coherently in the graph.
+			const linear = parallelGroup(route).reduce(
+				(sum, leg) => sum + 10 ** ((gains.get(leg.id) ?? -120) / 20),
 				0,
 			);
-			if (total > FEEDBACK_LOOP_GAIN_CAP_DB) {
-				const target = [...cycle].sort((a, b) => a.id.localeCompare(b.id))[0] as RouteLikeFull;
-				gains.set(target.id, (gains.get(target.id) ?? 0) - (total - FEEDBACK_LOOP_GAIN_CAP_DB));
+			return linear > 0 ? 20 * Math.log10(linear) : -120;
+		};
+		// Corrections only reduce gains; a fixed cycle stays fixed.
+		for (let pass = 0; pass <= cycles.length; pass++) {
+			let corrected = false;
+			for (const cycle of cycles) {
+				const total = cycle.reduce(
+					(sum, route) => sum + combinedDb(route) + nodeTapGainDb(context, route),
+					0,
+				);
+				if (total > FEEDBACK_LOOP_GAIN_CAP_DB) {
+					const excess = total - FEEDBACK_LOOP_GAIN_CAP_DB;
+					const target = [...cycle].sort((a, b) => a.id.localeCompare(b.id))[0] as RouteLikeFull;
+					for (const leg of parallelGroup(target)) {
+						gains.set(leg.id, (gains.get(leg.id) ?? leg.gainDb) - excess);
+						corrected = true;
+					}
+				}
 			}
+			if (!corrected) break;
 		}
 	}
 	if (renderLoopbackSelfCapture({routes, dawShare: context.dawShare})) {
+		// The loop runs destination playback -> render loopback ->
+		// daw strip -> ... -> destination: downstream bus taps,
+		// route gains, master stages, coherent extra render inputs
+		// and parallel outgoing sends all count.
+		const settings = context.settings;
+		const masterDb =
+			settings?.masterMuted === true
+				? -120
+				: (settings?.masterGainDb ?? 0) +
+					((settings?.masterOutputPreampPercent ?? 100) > 0
+						? 20 * Math.log10((settings?.masterOutputPreampPercent ?? 100) / 100)
+						: -60);
+		const destinations = ['fluxer-live', 'fluxer-voice', 'discord-bot', 'local-monitor'];
+		const worstDownstream = (start: string): number => {
+			if (destinations.includes(start)) return masterDb;
+			let best = Number.NEGATIVE_INFINITY;
+			let guard = 0;
+			const stack: Array<{node: string; acc: number; visited: Array<string>}> = [
+				{node: start, acc: 0, visited: [start]},
+			];
+			while (stack.length > 0) {
+				const {node, acc, visited} = stack.pop() as (typeof stack)[number];
+				guard += 1;
+				if (guard > 100_000) {
+					return (
+						active.reduce(
+							(sum, route) =>
+								sum + Math.max(0, (gains.get(route.id) ?? 0) + nodeTapGainDb(context, route)),
+							0,
+						) + Math.max(0, masterDb)
+					);
+				}
+				for (const route of active) {
+					if (route.fromId !== node || !gains.has(route.id)) continue;
+					const next = acc + (gains.get(route.id) as number) + nodeTapGainDb(context, route);
+					if (destinations.includes(route.toId)) {
+						best = Math.max(best, next + masterDb);
+					} else if (!visited.includes(route.toId)) {
+						stack.push({node: route.toId, acc: next, visited: [...visited, route.toId]});
+					}
+				}
+			}
+			return best;
+		};
+		const daw = context.dawShare;
+		const renderInputs =
+			daw == null
+				? 1
+				: daw.inputs != null && daw.inputs.length > 0
+					? Math.max(1, daw.inputs.filter((input) => input.inputKind === 'wasapi-loopback').length)
+					: daw.inputKind === 'wasapi-loopback'
+						? 1
+						: 1;
+		const outgoing = Math.max(
+			1,
+			active.filter((route) => route.fromId === 'daw-share').length,
+		);
+		const coherentDb = 20 * Math.log10(renderInputs * outgoing);
 		for (const route of routes) {
 			if (route.fromId !== 'daw-share' || !gains.has(route.id)) continue;
-			const cap = FEEDBACK_LOOP_GAIN_CAP_DB - nodeTapGainDb(context, route);
+			const downstream = worstDownstream(route.toId);
+			if (!Number.isFinite(downstream)) continue;
+			const cap =
+				FEEDBACK_LOOP_GAIN_CAP_DB - nodeTapGainDb(context, route) - downstream - coherentDb;
 			gains.set(route.id, Math.min(gains.get(route.id) as number, cap));
 		}
 	}
@@ -396,7 +523,27 @@ export function validateRouting(profile: StudioProfile): Array<RoutingProblem> {
 	const known = (id: string): boolean => sourceKinds.has(id) || busIds.has(id) || DESTINATION_IDS.has(id);
 
 	const seen = new Set<string>();
+	const seenIds = new Set<string>();
 	for (const route of profile.routes) {
+		if (seenIds.has(route.id)) {
+			problems.push({
+				kind: 'duplicate-route',
+				routeId: route.id,
+				message: `Duplicate route id ${route.id}; route ids must be unique`,
+			});
+		}
+		seenIds.add(route.id);
+		if (DESTINATION_IDS.has(route.fromId)) {
+			// A destination (fluxer-voice/live, discord, monitor) is
+			// not a source node in the graph; bus outputs and output
+			// device/app loopbacks are the assignable outputs. Flag
+			// it instead of silently dropping the route in-engine.
+			problems.push({
+				kind: 'unknown-endpoint',
+				routeId: route.id,
+				message: `Route ${route.id} starts at destination ${route.fromId}, which cannot be a source; use a bus output or output loopback instead`,
+			});
+		}
 		if (!known(route.fromId) || !known(route.toId)) {
 			problems.push({
 				kind: 'unknown-endpoint',
