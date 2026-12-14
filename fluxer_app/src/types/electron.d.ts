@@ -48,8 +48,7 @@ import type {
 	ThemeLinkedFileChange,
 	ThemeLocalFileReadResult,
 	ThemeLocalFileReference,
-	TrayPresenceStatus,
-	TrayRuntimeStatePayload,
+	AccountMenuRuntimeStatePayload,
 	VirtmicBackend,
 	VirtmicNode,
 	VoiceBackgroundMediaCacheRequest,
@@ -101,17 +100,9 @@ export interface DesktopInfo {
 	chromiumRuntime: ChromiumRuntimeInfo;
 }
 
-export type MonochromeTrayIconTone = 'auto' | 'white' | 'black';
-
 export interface DesktopWindowBehaviorSettings {
-	showTrayIcon: boolean;
-	coloredTrayIcon?: boolean;
-	monochromeTrayIconTone?: MonochromeTrayIconTone;
 	darkTaskbarBadge?: boolean;
 	unreadLauncherBadge?: boolean;
-	minimizeToTray: boolean;
-	closeToTray: boolean;
-	startMinimized?: boolean;
 	useNativeTitleBar: boolean;
 	activeUseNativeTitleBar: boolean;
 	rememberWindowState: boolean;
@@ -123,14 +114,9 @@ export interface DesktopWindowBehaviorSettings {
 	activeMiddleClickAutoscroll: boolean;
 }
 
-export type TrayActionPayload =
-	| {action: 'set-status'; status: TrayPresenceStatus}
-	| {action: 'toggle-mute'}
-	| {action: 'toggle-deafen'}
-	| {action: 'disconnect-voice'}
+export type AccountMenuActionPayload =
 	| {action: 'switch-account'; accountKey: string}
-	| {action: 'open-account-switcher'}
-	| {action: 'toggle-custom-css'};
+	| {action: 'open-account-switcher'};
 
 export interface TextareaContextMenuParams {
 	x: number;
@@ -344,13 +330,12 @@ export interface ElectronAPI {
 	onZoomOut?(callback: () => void): () => void;
 	onZoomReset?(callback: () => void): () => void;
 	onOpenSettings?(callback: () => void): () => void;
-	onOpenStudioSettings?(callback: () => void): () => void;
-	setTrayRuntimeState?(state: Partial<TrayRuntimeStatePayload>): void;
+	setAccountMenuRuntimeState?(state: Partial<AccountMenuRuntimeStatePayload>): void;
 	setDirectMessagesAvailable?(available: boolean): void;
 	acquireStreamingPriority?(): void;
 	releaseStreamingPriority?(): void;
 	getStreamingPriorityDiagnostics?(): Promise<StreamingPriorityDiagnostics>;
-	onTrayAction?(callback: (payload: TrayActionPayload) => void): () => void;
+	onAccountMenuAction?(callback: (payload: AccountMenuActionPayload) => void): () => void;
 	clipboardWriteText?(text: string): Promise<void>;
 	clipboardReadText?(): Promise<string>;
 	clipboardWriteFile?(options: ClipboardWriteFileOptions): Promise<ClipboardWriteFileResult>;
