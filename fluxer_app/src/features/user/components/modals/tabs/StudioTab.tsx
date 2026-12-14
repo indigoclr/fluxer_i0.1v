@@ -2325,7 +2325,7 @@ export default function StudioTab(): React.ReactElement {
 						['画面共有', 'studio-screen-share'],
 						['オーディオ共有', 'studio-audio-share'],
 						['ミキサー', 'studio-mixer'],
-						['インサート', 'studio-vst3'],
+						['プラグイン', 'studio-vst3'],
 						['低スペック', 'studio-low-spec'],
 						['テスト', 'studio-test'],
 					].map(([label, id]) => (
@@ -3597,23 +3597,12 @@ export default function StudioTab(): React.ReactElement {
 					{msg('mixer')}
 				</Section>
 
-				<Section id="studio-vst3" title="インサート（声）">
+				<Section id="studio-vst3" title="プラグイン読み込み">
 					<Note>
-						声専用。内蔵は遅延0、VST3と混在・並替可。
+						スキャンと読み込み管理のみ。チェーン編集・パラメータはミキサーで行います。
 					</Note>
-					<div className={styles.scanCard}>
-						<strong>内蔵プラグイン（直接入力専用）</strong>
-						<Note>追加するとチェーン末尾に入ります。編集は各段のインラインエディタで行います。</Note>
-						<div className={styles.row}>
-							{(['gate', 'eq', 'compressor', 'limiter'] as const).map((kind) => (
-								<Btn key={kind} insertKind={kind} onClick={() => addBuiltinInsert(kind)}>
-									＋ {BUILTIN_NAMES[kind]}を追加
-								</Btn>
-							))}
-						</div>
-					</div>
 					<div className={styles.scanCard} data-insert-kind="vst3">
-						<strong>VST3プラグイン スキャン（直接入力専用）</strong>
+						<strong>VST3スキャン</strong>
 						<label className={styles.label}>
 							追加フォルダ（任意、空欄で標準フォルダのみ）
 							<input
@@ -3647,6 +3636,7 @@ export default function StudioTab(): React.ReactElement {
 							</Btn>
 						</div>
 						<Note>{scanStatus}</Note>
+						<Note>成功したスキャンのみキャッシュします。失敗・タイムアウトは次回再試行します。</Note>
 						<Note>
 							Waves WaveShellは1ファイルに多数のプラグインを含むため、スキャン結果には中のプラグインが個別に表示されます。同じWaveShellから異なるプラグインを複数スロットへ追加できます。Wavesのライセンス認証・AppData利用はプラグイン側の仕様で、ポータブル範囲外です。
 						</Note>
@@ -3676,7 +3666,7 @@ export default function StudioTab(): React.ReactElement {
 									const blacklisted = (profile.vst3Blacklist ?? []).some((entry) => {
 										const key = entry.toLowerCase();
 										const base = plugin.path.split(/[\\/]/).pop()?.toLowerCase() ?? '';
-										return key === plugin.path.toLowerCase() || (plugin.classId != null && (key === plugin.classId.toLowerCase() || key === `${plugin.classId}|${base}`.toLowerCase()));
+										return (!plugin.isWaveShell && key === plugin.path.toLowerCase()) || (plugin.classId != null && (key === plugin.classId.toLowerCase() || key === `${plugin.classId}|${base}`.toLowerCase()));
 									});
 									return (
 										<option key={`${plugin.path}|${plugin.classId ?? plugin.name}`} value={index} disabled={genericShell || plugin.scanError != null || blacklisted}>
@@ -3689,207 +3679,7 @@ export default function StudioTab(): React.ReactElement {
 									);
 								})}
 						</select>
-						<div className={styles.row}>
-							<Btn
-								onClick={() => {
-									const found = foundPlugins[foundIndex];
-									if (!found) return;
-									if (found.isWaveShell && found.classId == null) { setMsg('vst3', 'WaveShellファイル自体は挿入できません。シェル内の個別プラグインを選んでください。', false); return; }
-									if (found.scanError) { setMsg('vst3', `スキャンエラーのプラグインは追加できません: ${found.scanError}`, false); return; }
-									if (vst3SlotCount >= 16) {
-										setMsg('vst3', '最大16段までです。', false);
-										return;
-									}
-									update((draft) => {
-										const newSlot = {
-											id: `slot-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-											classId: found.classId ?? null,
-											name: found.name,
-											path: found.path,
-											enabled: true,
-											bypassed: false,
-											stateBase64: null,
-										};
-										const emptyAt = draft.voiceFx.vst3Slots.findIndex((slot) => slot.empty === true);
-										if (emptyAt >= 0) draft.voiceFx.vst3Slots[emptyAt] = newSlot;
-										else draft.voiceFx.vst3Slots.push(newSlot);
-									});
-								}}
-							>
-								選択したプラグインをチェーンに追加
-							</Btn>
-						</div>
 					</div>
-					{profile.voiceFx.vst3Slots.length ? (
-						profile.voiceFx.vst3Slots.map((slot, i) => {
-							if (slot.empty === true) return (
-								<div key={slot.id} className={styles.card} data-flx="studio.insert-empty">
-									{i + 1}. <span className={styles.note}>—（空き）</span>
-								</div>
-							);
-							const builtinKind = slot.builtinKind ?? null;
-							const builtinGr = engine?.levels?.builtinGr?.find((entry) => entry.slotId === slot.id);
-							const slotLabel = builtinKind != null ? BUILTIN_NAMES[builtinKind] : slot.name;
-							return (
-							<div
-								key={slot.id}
-								className={`${styles.card}${dragSlotIndex === i ? ` ${styles.cardDragging}` : ''}${dropSlotIndex === i && dragSlotIndex !== i ? ` ${styles.cardDropTarget}` : ''}`}
-							data-insert-kind={builtinKind ?? 'vst3'}
-								tabIndex={0}
-								aria-label={`${i + 1}段目 ${slotLabel}（Alt+上下キーで並び替え）`}
-								onDragOver={(event) => {
-									if (dragSlotIndex == null) return;
-									event.preventDefault();
-									event.dataTransfer.dropEffect = 'move';
-									setDropSlotIndex(i);
-								}}
-								onDragLeave={() => setDropSlotIndex((prev) => (prev === i ? null : prev))}
-								onDrop={(event) => {
-									event.preventDefault();
-									const from = dragSlotIndex;
-									setDragSlotIndex(null);
-									setDropSlotIndex(null);
-									if (from != null) moveSlot(from, i);
-								}}
-								onKeyDown={(event) => {
-									if (!event.altKey || (event.key !== 'ArrowUp' && event.key !== 'ArrowDown')) return;
-									const target = event.target as HTMLElement;
-									if (target.tagName === 'INPUT' || target.tagName === 'SELECT' || target.tagName === 'TEXTAREA') return;
-									event.preventDefault();
-									moveSlot(i, i + (event.key === 'ArrowUp' ? -1 : 1));
-								}}
-							>
-								<div>
-									<span
-										className={styles.dragHandle}
-										draggable
-										aria-hidden="true"
-										title="ドラッグして並び替え（パラメータは保持されます）"
-										onDragStart={(event) => {
-											setDragSlotIndex(i);
-											event.dataTransfer.effectAllowed = 'move';
-											event.dataTransfer.setData('text/plain', slot.id);
-										}}
-										onDragEnd={() => {
-											setDragSlotIndex(null);
-											setDropSlotIndex(null);
-										}}
-									>
-										⠿
-									</span>{' '}
-									{i + 1}. <strong>{slotLabel}</strong>{' '}
-									{builtinKind != null ? (
-										<>
-											<span className={styles.badge} data-insert-kind={builtinKind}>
-												{BUILTIN_BADGES[builtinKind]}
-											</span>{' '}
-											<span className={styles.note}>レイテンシ 0 samples（0ms）</span>
-										</>
-									) : (
-										<>
-											<span className={styles.badge} data-insert-kind="vst3">
-												VST3
-											</span>{' '}
-											<span className={styles.note}>{slot.path}</span>
-										</>
-									)}
-									{slot.bypassed && <span className={`${styles.badge} ${styles.badgeBypass}`}>バイパス中</span>}
-									{!slot.enabled && <span className={`${styles.badge} ${styles.badgeBypass}`}>無効化中（アンロード済み）</span>}
-								</div>
-								<div className={styles.row}>
-									{builtinKind == null && (
-									<Btn
-										onClick={() => {
-											setMsg('vst3', 'エディタを開いています…（エンジン未起動の場合は起動します）');
-											void api.openEditor(slot.id).then((result) => {
-												setMsg(
-													'vst3',
-													result.ok ? 'エディタを開きました。' : (result.error ?? 'エディタを開けませんでした。'),
-													result.ok,
-												);
-											});
-										}}
-									>
-										エディタを開く
-									</Btn>
-									)}
-									<Btn
-										onClick={() =>
-											update((draft) => {
-												draft.voiceFx.vst3Slots[i]!.bypassed = !draft.voiceFx.vst3Slots[i]!.bypassed;
-											}, true)
-										}
-									>
-										{slot.bypassed ? 'バイパス解除' : 'バイパス'}
-									</Btn>
-							<Btn title={slot.enabled ? '無効化: アンロードしてCPUを解放（設定保持、バイパスとは別）' : '有効化: 設定を保持したまま再ロード'} onClick={() => update((draft) => { draft.voiceFx.vst3Slots[i]!.enabled = !draft.voiceFx.vst3Slots[i]!.enabled; }, true)}>
-								{slot.enabled ? '無効化（アンロード）' : '有効化（再ロード）'}
-							</Btn>
-									<Btn ariaLabel={`${slotLabel} を上へ移動`} onClick={() => moveSlot(i, i - 1)}>
-										↑
-									</Btn>
-									<Btn ariaLabel={`${slotLabel} を下へ移動`} onClick={() => moveSlot(i, i + 1)}>
-										↓
-									</Btn>
-									<Btn
-										onClick={() => {
-											if (vst3SlotCount >= 16) {
-												setMsg('vst3', '最大16段までです。', false);
-												return;
-											}
-											update((draft) => {
-												const copy = structuredClone(draft.voiceFx.vst3Slots[i]!);
-												copy.id = `slot-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-												const emptyAt = draft.voiceFx.vst3Slots.findIndex((slot, at) => at > i && slot.empty === true);
-												if (emptyAt >= 0) draft.voiceFx.vst3Slots[emptyAt] = copy;
-												else draft.voiceFx.vst3Slots.splice(i + 1, 0, copy);
-											});
-										}}
-									>
-										複製
-									</Btn>
-									<Btn
-										onClick={() =>
-											update((draft) => {
-												draft.voiceFx.vst3Slots[i] = {id: `empty-${Date.now()}`, classId: null, name: '', path: '', enabled: false, bypassed: true, stateBase64: null, builtinKind: null, empty: true};
-												while (draft.voiceFx.vst3Slots.length > 0 && draft.voiceFx.vst3Slots[draft.voiceFx.vst3Slots.length - 1]?.empty === true) draft.voiceFx.vst3Slots.pop();
-											})
-										}
-									>
-										削除
-									</Btn>
-								</div>
-								{builtinKind != null && (
-									<BuiltinEditor
-										kind={builtinKind}
-										params={{...builtinDefaults(builtinKind), ...slot.builtinParams}}
-										sampleRate={profile.sampleRate || 48000}
-										gr={builtinGr}
-										bypassed={slot.bypassed || !slot.enabled}
-										onParam={(key, value) =>
-											update((draft) => {
-												const target = draft.voiceFx.vst3Slots[i];
-												if (target == null || target.builtinKind == null) return;
-												const defaults = builtinDefaults(target.builtinKind);
-												const merged = {...defaults, ...target.builtinParams, [key]: value};
-												target.builtinParams = Object.fromEntries(
-													Object.entries(merged).filter(([paramKey]) => paramKey in defaults),
-												);
-											})
-										}
-									/>
-								)}
-							</div>
-							);
-						})
-					) : (
-						<Note>直接入力（声）専用インサート未追加（内蔵プラグインまたはVST3を追加してください）</Note>
-					)}
-					<Note>
-						{engine?.latency
-							? `合計レイテンシ: ${engine.latency.totalMs.toFixed(2)}ms（${engine.latency.totalSamples} samples @48kHz。内蔵${profile.voiceFx.vst3Slots.filter((slot) => slot.builtinKind != null).length}段は0ms、VST3${profile.voiceFx.vst3Slots.filter((slot) => slot.builtinKind == null && slot.empty !== true).length}段分）。並び替え・追加・削除・バイパスのたびに再計算され、Mix/画面共有とのズレ補正に使われます。`
-							: '内蔵は0ms。合計はVST3分のみ。'}
-					</Note>
 					<Note>
 						{profile.vst3Blacklist?.length
 							? `ブラックリスト: ${profile.vst3Blacklist.join(', ')}`
@@ -3909,7 +3699,7 @@ export default function StudioTab(): React.ReactElement {
 						>
 							ブラックリストを解除
 						</Btn>
-						<Btn onClick={() => void saveProfileNow('vst3')}>直接入力専用インサートチェーンを保存</Btn>
+						<Btn onClick={() => void saveProfileNow('vst3')}>保存</Btn>
 					</div>
 					{msg('vst3')}
 				</Section>
