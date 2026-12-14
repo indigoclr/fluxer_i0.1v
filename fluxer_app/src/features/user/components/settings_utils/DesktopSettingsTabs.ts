@@ -34,9 +34,8 @@ const DESKTOP_TAB_COMPONENTS: Partial<Record<UserSettingsTabType, React.Componen
 	accessibility: AccessibilityTab,
 	chat_settings: ChatSettingsTab,
 	favorites: FavoritesSettingsTab,
-	// Single studio home: standard audio/video lives inside スタジオ;
-	// legacy 'voice_video' entry points land there too.
-	voice_video: StudioSettingsTab,
+	// Single studio home: standard audio/video lives inside スタジオ
+	// (the only entry; the old voice_video alias was removed).
 	studio: StudioSettingsTab,
 	keybinds: KeybindsTab,
 	notifications: NotificationsTab,
