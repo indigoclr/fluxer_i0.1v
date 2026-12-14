@@ -4,9 +4,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {createChildLogger} from '@electron/common/Logger';
 import {getConfiguredUserDataPaths, isPortableMode} from '@electron/common/UserDataPath';
-import {dawShareOptionsForPlatform, validateDawShareConfig} from '@electron/studio/DawShare';
+import {validateDawShareConfig} from '@electron/studio/DawShare';
 import {validateRouting} from '@electron/studio/Mixer';
-import {loadStudioProfile, migrateStudioProfile, saveStudioProfile} from '@electron/studio/ProfileStore';
+import {applyProfilePatch, loadStudioProfile, migrateStudioProfile, saveStudioProfile} from '@electron/studio/ProfileStore';
 import {discordInviteUrl, isPlausibleApplicationId, isPlausibleBotToken} from '@electron/studio/DiscordSetup';
 import {
 	expandScannedPluginClasses,
@@ -15,8 +15,9 @@ import {
 	emptyVst3ScanCache,
 	loadVst3ScanCache,
 	lookupVst3ScanCache,
+	mergeVst3ScanCaches,
 	saveVst3ScanCache,
-	scanVst3Folders,
+	scanVst3FoldersAsync,
 	standardVst3Folders,
 	storeVst3ScanCache,
 	vst3BlacklistKey,
@@ -34,6 +35,7 @@ import {
 	applyMultipleShareInputs,
 	applyDawSharePreset,
 	captureShareInput,
+	isLikelyDawProcessName,
 	processLoopbackShareInput,
 	renderLoopbackShareInput,
 	type ClassifiedEndpoint,
@@ -43,7 +45,6 @@ import {
 } from '@electron/studio/WindowsAudio';
 import {clearStudioSecret, getStudioSecret, hasStudioSecret, setStudioSecret} from '@electron/main/StudioSecrets';
 import {
-	connectDiscordBot,
 	disconnectDiscordBot,
 	getDiscordBotState,
 	joinDiscordVoice,
@@ -59,6 +60,7 @@ import {
 	loginDiscordBot,
 	pushDiscordPcm,
 	setDiscordNotificationSink,
+	setDiscordVoiceStateSink,
 	validateDiscordToken,
 	sendDiscordMessage,
 	setDiscordSending,
@@ -66,10 +68,10 @@ import {
 import {locateStudioEngineBinary, StudioEngine} from '@electron/main/StudioEngine';
 import {execFile} from 'node:child_process';
 import * as os from 'node:os';
-import {openStudioWindow} from '@electron/main/StudioWindow';
 import {ActivityAggregator, IDLE_ACTIVITY, PowerManager, type ActivityReport, type ActivityState} from '@electron/studio/Activity';
 import {dbToGain} from '@electron/studio/Mixer';
-import {defaultStudioProfile, isBuiltinSlot, type StudioProfile} from '@electron/studio/Types';
+import {
+	allInsertSlots,defaultStudioProfile, isBuiltinSlot, type StudioProfile} from '@electron/studio/Types';
 import {app, BrowserWindow, ipcMain} from 'electron';
 
 const logger = createChildLogger('StudioIpc');
@@ -84,9 +86,8 @@ const logger = createChildLogger('StudioIpc');
 export const STUDIO_IPC_CHANNELS = Object.freeze({
 	getProfile: 'fluxer-studio:get-profile',
 	saveProfile: 'fluxer-studio:save-profile',
-	validateRouting: 'fluxer-studio:validate-routing',
+	updateProfile: 'fluxer-studio:update-profile',
 	scanVst3: 'fluxer-studio:scan-vst3',
-	dawShareOptions: 'fluxer-studio:daw-share-options',
 	portableStatus: 'fluxer-studio:portable-status',
 	discordStatus: 'fluxer-studio:discord-status',
 	discordSetToken: 'fluxer-studio:discord-set-token',
@@ -94,8 +95,6 @@ export const STUDIO_IPC_CHANNELS = Object.freeze({
 	discordInviteUrl: 'fluxer-studio:discord-invite-url',
 	classifyEndpoints: 'fluxer-studio:classify-endpoints',
 	applyDawSharePreset: 'fluxer-studio:apply-daw-preset',
-	openWindow: 'fluxer-studio:open-window',
-	discordConnect: 'fluxer-studio:discord-connect',
 	discordDisconnect: 'fluxer-studio:discord-disconnect',
 	discordLogin: 'fluxer-studio:discord-login',
 	discordState: 'fluxer-studio:discord-state',
@@ -115,6 +114,7 @@ export const STUDIO_IPC_CHANNELS = Object.freeze({
 	updateActivity: 'fluxer-studio:update-activity',
 	powerPlan: 'fluxer-studio:power-plan',
 	clearBlacklist: 'fluxer-studio:clear-blacklist',
+	clearBlacklistEntry: 'fluxer-studio:clear-blacklist-entry',
 	engineStatus: 'fluxer-studio:engine-status',
 	openEditor: 'fluxer-studio:open-editor',
 	closeEditor: 'fluxer-studio:close-editor',
@@ -146,8 +146,15 @@ export interface StudioMachineInfo {
 }
 
 export interface StudioMachineLoad {
-	/** Main-process CPU percent since the previous sample (getCPUUsage delta). */
+	/**
+	 * Pressure CPU percent for auto-tier: max(whole-system CPU,
+	 * normalized app-tree CPU). Main-process-only sampling missed
+	 * renderer/GPU/engine/plugin load and other apps entirely.
+	 */
 	cpuPercent: number;
+	systemCpuPercent: number;
+	appTreeCpuPercent: number;
+	mainCpuPercent: number;
 	/** 0..1, 1 - free/total system memory. */
 	memoryPressure01: number;
 	rssMB: number;
@@ -225,16 +232,58 @@ async function detectMachineInfo(): Promise<StudioMachineInfo> {
 	}
 }
 
+let lastCpuTimes: {idle: number; total: number} | null = null;
+let machineLoadCache: {at: number; load: StudioMachineLoad} | null = null;
+
 function machineLoad(): StudioMachineLoad {
+	// CPU percentages are deltas since the previous sample; the 1 s
+	// power-plan poll and the 2 s auto-tier sampler would otherwise
+	// skew each other. One shared sample per ~900 ms.
+	const now = Date.now();
+	if (machineLoadCache != null && now - machineLoadCache.at < 900) return machineLoadCache.load;
 	try {
-		// Electron's getCPUUsage reports the delta since the previous call.
-		const cpuPercent = Math.max(0, round1(process.getCPUUsage().percentCPUUsage));
+		const mainCpuPercent = Math.max(0, round1(process.getCPUUsage().percentCPUUsage));
+		// Whole-system CPU from os.cpus() time deltas.
+		let idle = 0;
+		let totalTime = 0;
+		for (const cpu of os.cpus()) {
+			idle += cpu.times.idle;
+			totalTime += cpu.times.user + cpu.times.nice + cpu.times.sys + cpu.times.idle + cpu.times.irq;
+		}
+		let systemCpuPercent = 0;
+		if (lastCpuTimes != null && totalTime > lastCpuTimes.total) {
+			const idleDelta = idle - lastCpuTimes.idle;
+			const totalDelta = totalTime - lastCpuTimes.total;
+			systemCpuPercent = Math.max(0, Math.min(100, round1((1 - idleDelta / totalDelta) * 100)));
+		}
+		lastCpuTimes = {idle, total: totalTime};
+		// App-tree CPU: every Electron process (renderer, GPU,
+		// utility/engine helpers), normalized by core count.
+		const cores = Math.max(1, os.cpus().length);
+		let appTreeCpuPercent = mainCpuPercent;
+		try {
+			const tree = app
+				.getAppMetrics()
+				.reduce((sum, metric) => sum + (metric.cpu?.percentCPUUsage ?? 0), 0);
+			appTreeCpuPercent = Math.max(0, Math.min(100, round1(tree / cores)));
+		} catch {
+			// Metrics unavailable: main-process value is the floor.
+		}
 		const total = os.totalmem();
 		const memoryPressure01 =
 			total > 0 ? Math.min(1, Math.max(0, Math.round((1 - os.freemem() / total) * 1000) / 1000)) : 0;
-		return {cpuPercent, memoryPressure01, rssMB: round1(process.memoryUsage().rss / (1024 * 1024))};
+		const load: StudioMachineLoad = {
+			cpuPercent: Math.max(systemCpuPercent, appTreeCpuPercent),
+			systemCpuPercent,
+			appTreeCpuPercent,
+			mainCpuPercent,
+			memoryPressure01,
+			rssMB: round1(process.memoryUsage().rss / (1024 * 1024)),
+		};
+		machineLoadCache = {at: now, load};
+		return load;
 	} catch {
-		return {cpuPercent: 0, memoryPressure01: 0, rssMB: 0};
+		return {cpuPercent: 0, systemCpuPercent: 0, appTreeCpuPercent: 0, mainCpuPercent: 0, memoryPressure01: 0, rssMB: 0};
 	}
 }
 
@@ -254,6 +303,7 @@ let lastActivity: ActivityState = IDLE_ACTIVITY;
  */
 function applyActivityReport(report: ActivityReport, profile?: StudioProfile): ActivityState {
 	if (typeof report.encodeOverload === 'boolean') lastEncodeOverload = report.encodeOverload;
+	if (report.source === 'screen' && report.liveSharing === false) lastEncodeOverload = false;
 	const previous = lastActivity;
 	lastActivity = activityAggregator.update(report);
 	const changed = JSON.stringify(previous) !== JSON.stringify(lastActivity);
@@ -301,7 +351,8 @@ function sampleAutoTier(): void {
 	const profile = cachedProfile;
 	if (profile == null) return;
 	const settings = profile.settings;
-	const active = lastActivity.inCall || lastActivity.liveSharing || lastActivity.discordSending;
+	const active =
+		lastActivity.inCall || lastActivity.liveSharing || lastActivity.discordSending || lastActivity.studioUiVisible;
 	if (!active || settings.qualityTier !== 'auto') {
 		if (studioEngine.getTierOverride() != null) {
 			studioEngine.setTierOverride(null);
@@ -329,11 +380,11 @@ function sampleAutoTier(): void {
 		...profile,
 		settings: {...settings, currentTierReason: result.reason},
 	};
-	cachedProfile = updated;
 	try {
 		const configured = getConfiguredUserDataPaths();
-		if (configured != null) saveStudioProfile(configured.base, updated);
+		cachedProfile = configured != null ? saveStudioProfile(configured.base, updated) : updated;
 	} catch {
+		cachedProfile = updated;
 		// Persisting the reason is best-effort; the tier still applies.
 	}
 	logger.info('Studio quality tier changed', {tier, reason: result.reason});
@@ -350,8 +401,10 @@ function ensureAutoTierSampler(): void {
 let cachedProfile: StudioProfile | null = null;
 
 /**
- * Native engine owner. Live-bus PCM goes to the Discord Bot adapter
- * (with the Discord send gain applied) while Discord sending is active.
+ * Native engine owner. Dedicated Discord-destination PCM (bus 253)
+ * goes to the Discord Bot adapter (with the Discord send gain
+ * applied) while Discord sending is active; it is no longer the
+ * shared Fluxer Live bus.
  * Voice/live PCM is forwarded to the renderer immediately
  * for LiveKit separate-track publish; see StudioPcmBridge in fluxer_app.
  */
@@ -369,15 +422,53 @@ let cachedProfile: StudioProfile | null = null;
  * when the engine is idle.
  */
 const PCM_FORWARD_CHANNEL = 'fluxer-studio:pcm';
-let pcmTargetWindow: BrowserWindow | null = null;
-function queuePcmForRenderer(bus: 0 | 1 | 255, channels: number, samples: Float32Array): void {
-	if (pcmTargetWindow == null || pcmTargetWindow.isDestroyed()) {
-		pcmTargetWindow =
+/**
+ * Window targeting by registered sender, never by title guess:
+ * the renderer that reports activity / asks for bridge state is
+ * the window that publishes PCM and shows meters. Title matching
+ * could pick devtools/auxiliary/stale windows.
+ */
+let pcmTargetWebContentsId: number | null = null;
+const registeredWindowIds = new Set<number>();
+const metersVisibleByWindow = new Map<number, Map<string, boolean>>();
+
+function registerStudioWindow(webContentsId: number): void {
+	registeredWindowIds.add(webContentsId);
+	pcmTargetWebContentsId = webContentsId;
+}
+
+function windowByWebContentsId(id: number): BrowserWindow | null {
+	return BrowserWindow.getAllWindows().find((win) => !win.isDestroyed() && win.webContents.id === id) ?? null;
+}
+
+function pruneRegisteredWindows(): void {
+	for (const id of [...registeredWindowIds]) {
+		if (windowByWebContentsId(id) == null) {
+			registeredWindowIds.delete(id);
+			metersVisibleByWindow.delete(id);
+			if (pcmTargetWebContentsId === id) pcmTargetWebContentsId = null;
+		}
+	}
+}
+
+function queuePcmForRenderer(bus: 0 | 1 | 254 | 255, channels: number, samples: Float32Array): void {
+	let target =
+		pcmTargetWebContentsId != null ? windowByWebContentsId(pcmTargetWebContentsId) : null;
+	if (target == null && pcmTargetWebContentsId != null) {
+		// Registered window is gone: drop frames rather than
+		// retargeting audio to an arbitrary window.
+		pcmTargetWebContentsId = null;
+		return;
+	}
+	if (target == null) {
+		// No renderer has registered yet (early startup): legacy
+		// fallback to the first non-settings window.
+		target =
 			BrowserWindow.getAllWindows().find(
 				(win) => !win.isDestroyed() && win.getTitle() !== 'Fluxer Studio 設定',
 			) ?? null;
 	}
-	pcmTargetWindow?.webContents.send(PCM_FORWARD_CHANNEL, {
+	target?.webContents.send(PCM_FORWARD_CHANNEL, {
 		bus,
 		channels,
 		sampleRate: 48000,
@@ -452,16 +543,23 @@ function broadcastBridgeState(): void {
 	const json = JSON.stringify(state);
 	if (json === lastBridgeStateJson) return;
 	lastBridgeStateJson = json;
-	for (const win of BrowserWindow.getAllWindows()) {
-		if (!win.isDestroyed() && win.getTitle() !== 'Fluxer Studio 設定') {
-			win.webContents.send('fluxer-studio:bridge-state-changed', state);
-		}
+	pruneRegisteredWindows();
+	const targets =
+		registeredWindowIds.size > 0
+			? [...registeredWindowIds]
+					.map((id) => windowByWebContentsId(id))
+					.filter((win): win is BrowserWindow => win != null)
+			: BrowserWindow.getAllWindows().filter(
+					(win) => !win.isDestroyed() && win.getTitle() !== 'Fluxer Studio 設定',
+				);
+	for (const win of targets) {
+		win.webContents.send('fluxer-studio:bridge-state-changed', state);
 	}
 }
 
 const studioEngine = new StudioEngine({
 	onVoicePcm: (samples) => {
-		if (lastActivity.inCall) queuePcmForRenderer(0, 1, samples);
+		if (lastActivity.inCall || lastActivity.liveSharing) queuePcmForRenderer(0, 1, samples);
 	},
 	onMonitorPcm: (samples) => {
 		// Mic-test final-output monitor (bus 255): forwarded only
@@ -470,8 +568,12 @@ const studioEngine = new StudioEngine({
 	},
 	onLivePcm: (samples) => {
 		if (lastActivity.liveSharing || lastActivity.inCall) queuePcmForRenderer(1, 2, samples);
+	},
+	onDiscordPcm: (samples) => {
+		// Dedicated discord-bot destination mix from the engine
+		// (bus 253); Discord routing/send levels/mute gate apply.
 		if (!lastActivity.discordSending) return;
-		const gainDb = cachedProfile?.settings.discordGainDb ?? cachedProfile?.discord.gainDb ?? 0;
+		const gainDb = cachedProfile?.discord.gainDb ?? 0;
 		if (gainDb === 0) {
 			pushDiscordPcm(samples);
 			return;
@@ -480,6 +582,13 @@ const studioEngine = new StudioEngine({
 		const scaled = new Float32Array(samples.length);
 		for (let i = 0; i < samples.length; i++) scaled[i] = (samples[i] ?? 0) * gain;
 		pushDiscordPcm(scaled);
+	},
+	onLocalMonitorPcm: (samples) => {
+		// Local-monitor destination (bus 254): forwarded for actual
+		// playback on the selected output device. The engine only
+		// emits it while a local-monitor route is enabled and some
+		// audio activity is live; the publish bridge ignores 254.
+		queuePcmForRenderer(254, 2, samples);
 	},
 	onBlacklistSlots: (slotIds, reason) => persistBlacklistedSlots(slotIds, reason),
 	onEvent: (event) => {
@@ -492,7 +601,20 @@ const studioEngine = new StudioEngine({
 			// nothing (engine also stops emitting); audio/PCM paths
 			// above are unaffected. The renderer coalesces to rAF and
 			// drops intermediates, so this never queues up.
-			for (const win of BrowserWindow.getAllWindows()) {
+			pruneRegisteredWindows();
+			const meterWindowIds = [...metersVisibleByWindow.entries()]
+				.filter(([, bySource]) => [...bySource.values()].some(Boolean))
+				.map(([id]) => id);
+			// Only windows that reported a visible meter surface get
+			// levels; fallback to visible windows only when no surface
+			// has registered yet (legacy/internal reports).
+			const targets =
+				meterWindowIds.length > 0
+					? meterWindowIds
+							.map((id) => windowByWebContentsId(id))
+							.filter((win): win is BrowserWindow => win != null)
+					: BrowserWindow.getAllWindows();
+			for (const win of targets) {
 				if (!win.isDestroyed() && win.isVisible() && !win.isMinimized()) {
 					win.webContents.send('fluxer-studio:levels', event);
 				}
@@ -507,8 +629,10 @@ const studioEngine = new StudioEngine({
 			// Remember popup position per slot for next open.
 			const updated: StudioProfile = {...cachedProfile, settings: {...cachedProfile.settings,
 				pluginEditorPositions: {...(cachedProfile.settings.pluginEditorPositions ?? {}), [event.slotId]: {x: event.x, y: event.y}}}};
-			cachedProfile = updated;
-			try { const c = getConfiguredUserDataPaths(); if (c != null) saveStudioProfile(c.base, updated); } catch { /* best-effort */ }
+			try {
+				const c = getConfiguredUserDataPaths();
+				cachedProfile = c != null ? saveStudioProfile(c.base, updated) : updated;
+			} catch { cachedProfile = updated; /* best-effort */ }
 		}
 		if (event.type === 'silence-warning' && event.silent) {
 			logger.warn('Studio engine silence warning', {source: event.source, message: event.message});
@@ -536,7 +660,7 @@ function persistBlacklistedSlots(
 		const strikes: Record<string, number> = {...(current.vst3CrashStrikes ?? {})};
 		let changed = false;
 		for (const slotId of slotIds) {
-			const slot = current.voiceFx.vst3Slots.find((candidate) => candidate.id === slotId);
+			const slot = allInsertSlots(current).find((candidate) => candidate.id === slotId);
 			// Built-in inserts are never blacklisted (no file, cannot crash).
 			if (slot == null || isBuiltinSlot(slot)) continue;
 			const key = vst3BlacklistKey(slot);
@@ -554,8 +678,9 @@ function persistBlacklistedSlots(
 			cachedProfile = current;
 			return current;
 		}
-		const profile: StudioProfile = {...current, vst3Blacklist: [...blacklist], vst3CrashStrikes: strikes};
-		saveStudioProfile(configured.base, profile);
+		const profile = saveStudioProfile(configured.base, {
+			...current, vst3Blacklist: [...blacklist], vst3CrashStrikes: strikes,
+		});
 		cachedProfile = profile;
 		logger.warn('Recorded studio plugin crash strike / blacklist', {slotIds, reason, strikes});
 		return profile;
@@ -585,41 +710,43 @@ export function shutdownStudio(): void {
  * non-shell) and reconfigure, so a false-positive entry can never
  * block the editor. Returns the profile + whether anything cleared.
  */
-function clearBlacklistForSlot(slotId: string): {profile: StudioProfile; cleared: boolean} {
+function clearBlacklistForPlugin(
+	pluginPath: string,
+	classId: string | null,
+): {profile: StudioProfile; cleared: boolean} {
 	const configured = getConfiguredUserDataPaths();
 	const current = configured != null ? loadStudioProfile(configured.base).profile : (cachedProfile as StudioProfile);
-	const slot = current.voiceFx.vst3Slots.find((candidate) => candidate.id === slotId);
-	if (slot == null || isBuiltinSlot(slot)) {
-		return {profile: current, cleared: false};
-	}
-	const key = vst3BlacklistKey(slot).toLowerCase();
-	const base = slot.path.split(/[\\/]/).pop()?.toLowerCase() ?? '';
-	const kept = current.vst3Blacklist.filter((entry) => {
+	const base = pluginPath.split(/[\\/]/).pop()?.toLowerCase() ?? '';
+	const key = `${classId ?? ''}|${base}`.toLowerCase();
+	const isShell = /waveshell/iu.test(pluginPath);
+	const matches = (entry: string): boolean => {
 		const e = entry.toLowerCase();
-		if (e === key) return false;
-		if (slot.classId != null && (e === slot.classId.toLowerCase() || e === `${slot.classId}|${base}`.toLowerCase())) return false;
-		if (!/waveshell/iu.test(slot.path) && e === slot.path.toLowerCase()) return false;
-		return true;
-	});
-	// Also reset the crash strikes for this plugin: an explicit retry
-	// must not re-blacklist on the very next failure.
+		if (classId != null && (e === key || e === classId.toLowerCase())) return true;
+		if (!isShell && e === pluginPath.toLowerCase()) return true;
+		return false;
+	};
+	const kept = current.vst3Blacklist.filter((entry) => !matches(entry));
 	const strikes = Object.fromEntries(
-		Object.entries(current.vst3CrashStrikes ?? {}).filter(([entryKey]) => {
-			const e = entryKey.toLowerCase();
-			if (e === key) return false;
-			if (slot.classId != null && (e === slot.classId.toLowerCase() || e === `${slot.classId}|${base}`.toLowerCase())) return false;
-			if (!/waveshell/iu.test(slot.path) && e === slot.path.toLowerCase()) return false;
-			return true;
-		}),
+		Object.entries(current.vst3CrashStrikes ?? {}).filter(([entryKey]) => !matches(entryKey)),
 	);
 	const strikesCleared = Object.keys(strikes).length !== Object.keys(current.vst3CrashStrikes ?? {}).length;
 	if (kept.length === current.vst3Blacklist.length && !strikesCleared) return {profile: current, cleared: false};
-	const profile: StudioProfile = {...current, vst3Blacklist: kept, vst3CrashStrikes: strikes};
-	if (configured != null) saveStudioProfile(configured.base, profile);
+	const unsaved: StudioProfile = {...current, vst3Blacklist: kept, vst3CrashStrikes: strikes};
+	const profile = configured != null ? saveStudioProfile(configured.base, unsaved) : unsaved;
 	cachedProfile = profile;
 	studioEngine.configure(profile);
-	logger.info('Cleared blacklist entry for editor retry', {slotId});
+	logger.info('Cleared blacklist entry for explicit retry', {pluginPath, classId});
 	return {profile, cleared: true};
+}
+
+function clearBlacklistForSlot(slotId: string): {profile: StudioProfile; cleared: boolean} {
+	const configured = getConfiguredUserDataPaths();
+	const current = configured != null ? loadStudioProfile(configured.base).profile : (cachedProfile as StudioProfile);
+	const slot = allInsertSlots(current).find((candidate) => candidate.id === slotId);
+	if (slot == null || isBuiltinSlot(slot)) {
+		return {profile: current, cleared: false};
+	}
+	return clearBlacklistForPlugin(slot.path, slot.classId);
 }
 
 export function registerStudioIpcHandlers(): void {
@@ -637,12 +764,31 @@ export function registerStudioIpcHandlers(): void {
 		return profile;
 	};
 
+	// Startup order: load the profile before the notification sink
+	// and auto-login exist, so a disabled-notifications setting is
+	// known before the first Gateway event can arrive. If the data
+	// path is not configured yet, the sink retries the load and
+	// fails closed until the setting is known.
+	try {
+		currentProfile();
+	} catch {
+		// Retried lazily by the sink / auto-login.
+	}
+
 	// Discord always-on notifications: Gateway events broadcast to every
 	// window so the renderer can badge/toast outside Discord mode and
 	// open Discord mode at the relevant channel on click.
 	setDiscordNotificationSink((notification) => {
-		// Notifications OFF stops delivery too, not only auto-login
-		// (cachedProfile is refreshed on every profile save/load).
+		// Notifications OFF stops delivery too, not only auto-login.
+		// Unknown (profile not loadable yet) fails closed instead of
+		// leaking a notification the user may have disabled.
+		if (cachedProfile == null) {
+			try {
+				currentProfile();
+			} catch {
+				return;
+			}
+		}
 		if (cachedProfile?.discord.notificationsEnabled === false) return;
 		for (const win of BrowserWindow.getAllWindows()) {
 			if (!win.isDestroyed()) {
@@ -650,16 +796,17 @@ export function registerStudioIpcHandlers(): void {
 			}
 		}
 	});
-	// Token-only, no hosting: with a saved token + notifications enabled
-	// the bot logs in at app start (fixed invisible presence) and is
-	// online only while the app runs. Explicit disconnect suppresses
-	// auto-login until the user logs in / validates again.
+	// Token-only, no hosting: with a saved token + auto-login enabled
+	// (separate from notification delivery) the bot logs in at app
+	// start (fixed invisible presence) and is online only while the
+	// app runs. Explicit disconnect suppresses auto-login until the
+	// user logs in / validates again.
 	let discordAutoLoginSuppressed = false;
 	const maybeAutoLoginDiscord = (reason: string): void => {
 		if (discordAutoLoginSuppressed || getDiscordBotState().loggedIn) return;
 		try {
 			const profile = currentProfile();
-			if (profile.discord.notificationsEnabled === false) return;
+			if (profile.discord.autoLoginEnabled === false) return;
 			if (getStudioSecret(dataBase(), profile.discord.tokenSecretName) == null) return;
 		} catch {
 			return;
@@ -677,37 +824,70 @@ export function registerStudioIpcHandlers(): void {
 		cachedProfile = loaded.profile;
 		return loaded;
 	});
-	ipcMain.handle(STUDIO_IPC_CHANNELS.saveProfile, (_event, raw: unknown) => {
-		const migrated = migrateStudioProfile(raw);
-		// Blacklist clears happen main-side (editor retry) and in the
-		// picker draft; a stale renderer profile must not resurrect a
-		// cleared entry on its next save. Intersection keeps a clear
-		// from either side and drops entries only one side still has.
+	// One save contract for every surface: {ok, profile, problems,
+	// revision} on success, {ok:false, error, profile, problems,
+	// revision} on a stale whole-profile conflict. Partial updates
+	// ({patch, baseRevision}) merge only the changed fields onto the
+	// current profile, so settings/mixer/Discord/share surfaces can
+	// no longer revert each other with whole-profile overwrites.
+	const handleSaveProfile = (raw: unknown): unknown => {
 		const onDisk = (() => { try { return loadStudioProfile(dataBase()).profile; } catch { return null; } })();
+		const isPatch =
+			raw != null &&
+			typeof raw === 'object' &&
+			'patch' in (raw as Record<string, unknown>) &&
+			(raw as Record<string, unknown>).patch != null &&
+			typeof (raw as Record<string, unknown>).patch === 'object';
+		let migrated: StudioProfile;
+		if (isPatch) {
+			if (onDisk == null) throw new Error('Studio profile is not available for a partial update');
+			migrated = applyProfilePatch(onDisk, (raw as {patch: unknown}).patch);
+		} else {
+			migrated = migrateStudioProfile(raw);
+			const rawRevision =
+				raw != null && typeof raw === 'object' && typeof (raw as {revision?: unknown}).revision === 'number'
+					? ((raw as {revision: number}).revision)
+					: null;
+			if (onDisk != null && rawRevision != null && rawRevision < (onDisk.revision ?? 0)) {
+				logger.warn('Rejected stale whole-profile save', {rawRevision, currentRevision: onDisk.revision});
+				return {
+					ok: false,
+					error: 'conflict: profile was changed by another surface; reload before saving',
+					profile: onDisk,
+					problems: [],
+					revision: onDisk.revision ?? 0,
+				};
+			}
+		}
+		// Blacklist + crash strikes are main-owned: recorded by the
+		// engine crash path, cleared only via explicit main IPC
+		// (editor retry / picker retry / clear-all). Renderer-supplied
+		// values are ignored on every save, so a stale draft can
+		// neither resurrect a cleared entry nor roll back strikes.
 		const profile = onDisk == null ? migrated : {
 			...migrated,
-			vst3Blacklist: migrated.vst3Blacklist.filter((entry) =>
-				onDisk.vst3Blacklist.some((kept) => kept.toLowerCase() === entry.toLowerCase())),
+			vst3Blacklist: onDisk.vst3Blacklist,
+			vst3CrashStrikes: onDisk.vst3CrashStrikes ?? {},
 		};
 		const problems = [
 			...validateRouting(profile).map((problem) => problem.message),
 			...validateDawShareConfig(profile.dawShare, process.platform).map((problem) => problem.message),
 		];
-		saveStudioProfile(dataBase(), profile);
-		cachedProfile = profile;
-		studioEngine.configure(profile);
-		syncAudioShareActivity(profile);
+		const saved = saveStudioProfile(dataBase(), profile);
+		cachedProfile = saved;
+		studioEngine.configure(saved);
+		syncAudioShareActivity(saved);
 		broadcastBridgeState();
-		if (profile.discord.notificationsEnabled !== false) maybeAutoLoginDiscord('profile-save');
+		if (saved.discord.autoLoginEnabled !== false) maybeAutoLoginDiscord('profile-save');
 		if (problems.length > 0) {
 			logger.warn('Saved studio profile with routing problems for the UI to surface', {problems});
 		}
-		return {profile, problems};
-	});
-	ipcMain.handle(STUDIO_IPC_CHANNELS.validateRouting, (_event, raw: unknown) =>
-		validateRouting(migrateStudioProfile(raw)),
-	);
-	ipcMain.handle(STUDIO_IPC_CHANNELS.bridgeState, () => {
+		return {ok: true, profile: saved, problems, revision: saved.revision ?? 0};
+	};
+	ipcMain.handle(STUDIO_IPC_CHANNELS.saveProfile, (_event, raw: unknown) => handleSaveProfile(raw));
+	ipcMain.handle(STUDIO_IPC_CHANNELS.updateProfile, (_event, raw: unknown) => handleSaveProfile(raw));
+	ipcMain.handle(STUDIO_IPC_CHANNELS.bridgeState, (event) => {
+		registerStudioWindow(event.sender.id);
 		if (cachedProfile == null) {
 			try {
 				currentProfile();
@@ -720,9 +900,21 @@ export function registerStudioIpcHandlers(): void {
 	// WaveShell scans that outlive the catalog wait (vendor popup):
 	// the process is never killed for waiting on the user; it keeps
 	// running in the background and its result lands in the cache.
+	// Keyed by module path + fingerprint: a module replaced on disk
+	// while an old scan is pending must not inherit its result.
 	const pendingScans = new Map<string, Promise<Array<DiscoveredPlugin & {scanError?: string; blacklistCandidate?: boolean}>>>();
+	// Scan generations: a force rescan supersedes (cancels) every
+	// earlier scan. Superseded scans stop spawning new module scans
+	// and their cache/profile writes are discarded; a scan process
+	// already waiting on a vendor popup is never killed, only its
+	// result is dropped. Non-force scans never cancel each other.
+	let scanGeneration = 0;
+	let forceScanGeneration = 0;
 	ipcMain.handle(STUDIO_IPC_CHANNELS.scanVst3, async (_event, extraFolders: unknown, forceRescan?: unknown) => {
 		const force = forceRescan === true;
+		const generation = ++scanGeneration;
+		if (force) forceScanGeneration = generation;
+		const isCurrentGeneration = (): boolean => generation >= forceScanGeneration;
 		const folders = [
 			...standardVst3Folders(),
 			...(Array.isArray(extraFolders)
@@ -732,7 +924,7 @@ export function registerStudioIpcHandlers(): void {
 		];
 		// One entry per module file here; a WaveShell module expands to
 		// one entry per contained Waves plugin after the engine scan.
-		const modules = scanVst3Folders(folders);
+		const modules = await scanVst3FoldersAsync(folders);
 		const byModule = new Map<string, DiscoveredPlugin>();
 		const moduleEntries = new Map<string, Array<DiscoveredPlugin>>();
 		for (const plugin of modules) {
@@ -764,6 +956,26 @@ export function registerStudioIpcHandlers(): void {
 		// Parallelism is bounded so a large plugin folder cannot
 		// saturate a low-spec machine.
 		let scanCache = force ? emptyVst3ScanCache() : loadVst3ScanCache(dataBase());
+		if (force) {
+			// Discard the old cache up front, in the file as well as
+			// memory: a background scan from before the force must
+			// not resurrect discarded entries when it completes
+			// (its generation is stale, so its writes are dropped),
+			// and merging this scan's entries over the file must not
+			// bring the old entries back either.
+			saveVst3ScanCache(dataBase(), scanCache);
+		}
+		// Entries this scan actually produced. Saves merge only these
+		// over the file's current contents, so a concurrent scan's
+		// entries are never erased by this scan's stale snapshot.
+		let dirtyScanCache = emptyVst3ScanCache();
+		const persistScanCache = (): void => {
+			if (!isCurrentGeneration()) return;
+			saveVst3ScanCache(
+				dataBase(),
+				mergeVst3ScanCaches(loadVst3ScanCache(dataBase()), dirtyScanCache),
+			);
+		};
 		// Coalesce cache persistence: each finished module used to
 		// reload + rewrite the whole cache file (O(n²) on a large
 		// folder). Update memory immediately, write once after a
@@ -773,16 +985,25 @@ export function registerStudioIpcHandlers(): void {
 			if (scanCacheSaveTimer != null) return;
 			scanCacheSaveTimer = setTimeout(() => {
 				scanCacheSaveTimer = null;
-				// Merge entries a concurrent scan persisted meanwhile
-				// (force-rescan intentionally discards the old cache).
-				const merged = force
-					? scanCache
-					: {version: 3 as const, entries: {...loadVst3ScanCache(dataBase()).entries, ...scanCache.entries}};
-				saveVst3ScanCache(dataBase(), merged);
+				persistScanCache();
 			}, 500);
 			scanCacheSaveTimer.unref?.();
 		};
-		const runScan = (plugin: DiscoveredPlugin, fingerprint: ReturnType<typeof vst3ModuleFingerprint>): Promise<Array<ScannedPlugin>> =>
+		const storeScanResult = (
+			plugin: DiscoveredPlugin,
+			fingerprint: ReturnType<typeof vst3ModuleFingerprint>,
+			result: Array<ScannedPlugin>,
+		): void => {
+			// Cache successes only; errors retry next scan. A
+			// superseded generation writes nothing.
+			if (!isCurrentGeneration()) return;
+			if (fingerprint == null || result.length === 0) return;
+			if (!result.every((entry) => entry.scanError == null && entry.classId != null)) return;
+			scanCache = storeVst3ScanCache(scanCache, plugin.path, fingerprint, result);
+			dirtyScanCache = storeVst3ScanCache(dirtyScanCache, plugin.path, fingerprint, result);
+			scheduleScanCacheSave();
+		};
+		const runScan = (plugin: DiscoveredPlugin): Promise<Array<ScannedPlugin>> =>
 			new Promise<Array<ScannedPlugin>>((resolve) => {
 				const isShell = isWaveShellModule(plugin.path);
 				// WaveShell: do not hide the scan process window and do
@@ -819,13 +1040,10 @@ export function registerStudioIpcHandlers(): void {
 						}));
 					}
 					result = result.map((entry) => ({...entry, scanDiagnostics: diagText}));
-					// Cache successes only; errors retry next scan. A
-					// background shell scan that finishes after the
-					// catalog returned still lands in the cache file.
-					if (fingerprint != null && result.length > 0 && result.every((entry) => entry.scanError == null && entry.classId != null)) {
-						scanCache = storeVst3ScanCache(scanCache, plugin.path, fingerprint, result);
-						scheduleScanCacheSave();
-					}
+					// No cache write here: the consuming scan stores
+					// the result under its own generation, so a force
+					// rescan reusing this still-running process can
+					// cache it while a superseded scan cannot.
 					resolve(result);
 				});
 			});
@@ -841,11 +1059,16 @@ export function registerStudioIpcHandlers(): void {
 			// applies to every vendor, not only WaveShell: a hidden or
 			// killed first-run/licence dialog makes authorized plugins
 			// vanish from the catalog.
-			let pending = pendingScans.get(plugin.path);
+			const pendingKey = `${plugin.path}|${fingerprint?.size ?? 'none'}|${fingerprint?.mtimeMs ?? 'none'}`;
+			let pending = pendingScans.get(pendingKey);
 			if (pending == null) {
-				pending = runScan(plugin, fingerprint).finally(() => pendingScans.delete(plugin.path));
-				pendingScans.set(plugin.path, pending);
+				pending = runScan(plugin).finally(() => pendingScans.delete(pendingKey));
+				pendingScans.set(pendingKey, pending);
 			}
+			// Store on completion even when the catalog wait below
+			// times out (popup-pending): the background result lands
+			// in the cache unless a force rescan superseded us.
+			void pending.then((result) => storeScanResult(plugin, fingerprint, result));
 			const waited = await Promise.race([
 				pending,
 				new Promise<null>((resolve) => setTimeout(() => resolve(null), 25000)),
@@ -861,13 +1084,17 @@ export function registerStudioIpcHandlers(): void {
 		await Promise.all(
 			Array.from({length: Math.min(4, queue.length)}, async () => {
 				for (;;) {
+					// Cancelled by a newer force rescan: stop
+					// spawning scan processes for the remaining
+					// modules; the force scan covers them.
+					if (!isCurrentGeneration()) return;
 					const plugin = queue.shift();
 					if (plugin == null) return;
 					scanned.push(await scanOne(plugin));
 				}
 			}),
 		);
-		saveVst3ScanCache(dataBase(), scanCache);
+		persistScanCache();
 		const seen = new Set<string>();
 		const hints = [
 			...(fs.existsSync('C:\\Program Files\\Waves\\Waves Central\\Waves Central.exe') || fs.existsSync('/Applications/Waves Central.app') ? ['Waves Central 検出'] : []),
@@ -876,21 +1103,26 @@ export function registerStudioIpcHandlers(): void {
 		const catalog = scanned.flat();
 		// A renamed WaveShell / moved plug-in folder must not strand
 		// saved slots: re-point them by classId to the scanned path.
+		// A superseded scan must not rewrite the profile from its
+		// stale catalog; the force scan that replaced it will.
 		try {
+			if (!isCurrentGeneration()) throw new Error('scan superseded');
 			const current = currentProfile();
 			let changed = false;
-			const slots = current.voiceFx.vst3Slots.map((slot) => {
+			const repoint = <T extends {classId: string | null; path: string}>(slot: T): T => {
 				if (slot.classId == null || slot.path === '') return slot;
 				const match = catalog.find((plugin) => plugin.classId != null && plugin.classId.toLowerCase() === slot.classId!.toLowerCase());
 				if (match == null || match.path === slot.path) return slot;
 				changed = true;
 				return {...slot, path: match.path};
-			});
+			};
+			const slots = current.voiceFx.vst3Slots.map(repoint);
+			const masterInserts = (current.masterInserts ?? []).map(repoint);
 			if (changed) {
-				const updated = {...current, voiceFx: {...current.voiceFx, vst3Slots: slots}};
-				saveStudioProfile(dataBase(), updated);
-				cachedProfile = updated;
-				studioEngine.configure(updated);
+				const updated = {...current, voiceFx: {...current.voiceFx, vst3Slots: slots}, masterInserts};
+				const saved = saveStudioProfile(dataBase(), updated);
+				cachedProfile = saved;
+				studioEngine.configure(saved);
 			}
 		} catch { /* re-resolution is best-effort */ }
 		// Blacklist read once for the whole catalog (this used to load
@@ -917,7 +1149,6 @@ export function registerStudioIpcHandlers(): void {
 			})
 			.sort((a, b) => a.name.localeCompare(b.name));
 	});
-	ipcMain.handle(STUDIO_IPC_CHANNELS.dawShareOptions, () => dawShareOptionsForPlatform(process.platform));
 	ipcMain.handle(STUDIO_IPC_CHANNELS.portableStatus, () => {
 		const configured = getConfiguredUserDataPaths();
 		return {
@@ -938,6 +1169,7 @@ export function registerStudioIpcHandlers(): void {
 		hasToken: hasStudioSecret(dataBase(), name),
 		decryptable: getStudioSecret(dataBase(), name) != null,
 		notificationsEnabled: profile.discord.notificationsEnabled !== false,
+		autoLoginEnabled: profile.discord.autoLoginEnabled !== false,
 		// Fixed invisible presence, app-running only. Not settings.
 		presence: 'invisible' as const,
 		onlineOnlyWhileAppRuns: true,
@@ -991,21 +1223,12 @@ export function registerStudioIpcHandlers(): void {
 	ipcMain.handle(STUDIO_IPC_CHANNELS.applyDawSharePreset, (_event, raw: unknown) => {
 		const endpoint = raw as ClassifiedEndpoint;
 		const current = loadStudioProfile(dataBase()).profile;
-		const profile = applyDawSharePreset(current, endpoint);
-		saveStudioProfile(dataBase(), profile);
+		const applied = applyDawSharePreset(current, endpoint);
+		const profile = saveStudioProfile(dataBase(), applied);
 		cachedProfile = profile;
 		studioEngine.configure(profile);
 		logger.info('Applied DAW出力共有 preset', {inputKind: endpoint.inputKind});
-		return {profile, problems: validateRouting(profile).map((problem) => problem.message)};
-	});
-	ipcMain.handle(STUDIO_IPC_CHANNELS.discordConnect, async () => {
-		const status = await connectDiscordBot();
-		if (status.connected) {
-			// A connected Bot is a sending destination: wake the engine so
-			// live-bus PCM actually flows to it.
-			applyActivityReport({source: 'discord', discordSending: true}, currentProfile());
-		}
-		return status;
+		return {ok: true, profile, problems: validateRouting(profile).map((problem) => problem.message), revision: profile.revision ?? 0};
 	});
 	ipcMain.handle(STUDIO_IPC_CHANNELS.discordDisconnect, () => {
 		discordAutoLoginSuppressed = true;
@@ -1024,7 +1247,15 @@ export function registerStudioIpcHandlers(): void {
 		if (sendingNow !== lastActivity.discordSending) {
 			applyActivityReport({source: 'discord', discordSending: sendingNow}, currentProfile());
 		}
+		// Explicit Discord sending outside a Fluxer call must not
+		// stay gated by a stale call mute reported during teardown.
+		if (sendingNow && !lastActivity.inCall && lastActivity.voiceSendMuted === true) {
+			applyActivityReport({source: 'voice', voiceSendMuted: false}, currentProfile());
+		}
 	};
+	// Async disconnect / player error / destroyed also sync engine
+	// activity, not only join/leave/set-sending IPC replies.
+	setDiscordVoiceStateSink(syncDiscordActivity);
 	ipcMain.handle(STUDIO_IPC_CHANNELS.discordLogin, async () => {
 		discordAutoLoginSuppressed = false;
 		return loginDiscordBot();
@@ -1075,21 +1306,62 @@ export function registerStudioIpcHandlers(): void {
 	ipcMain.handle(STUDIO_IPC_CHANNELS.discordSetReceiving, (_event, enabled: unknown) =>
 		setDiscordReceiving(enabled),
 	);
-	ipcMain.handle(STUDIO_IPC_CHANNELS.updateActivity, (_event, raw: unknown) => {
+	ipcMain.handle(STUDIO_IPC_CHANNELS.updateActivity, (event, raw: unknown) => {
 		// Per-source ownership (ActivityAggregator): the voice
 		// connection owns inCall, mixer/settings own their UI
 		// visibility, manual test toggles own the manual flags.
-		applyActivityReport((raw ?? {}) as ActivityReport);
+		registerStudioWindow(event.sender.id);
+		const report = (raw ?? {}) as ActivityReport;
+		if (typeof report.metersVisible === 'boolean') {
+			const bySource = metersVisibleByWindow.get(event.sender.id) ?? new Map<string, boolean>();
+			bySource.set(report.source ?? 'legacy', report.metersVisible);
+			metersVisibleByWindow.set(event.sender.id, bySource);
+		}
+		applyActivityReport(report);
 		return powerManager.update(lastActivity, Date.now());
 	});
-	ipcMain.handle(STUDIO_IPC_CHANNELS.powerPlan, () => powerManager.update(lastActivity, Date.now()));
+	ipcMain.handle(STUDIO_IPC_CHANNELS.powerPlan, () => {
+		const plan = powerManager.update(lastActivity, Date.now());
+		// Main is the single quality-tier controller: the renderer only
+		// writes qualityTier/locked/heavyEffectsOff/detected* and reads
+		// the effective tier + caps from here (no destructive rewrite of
+		// scene/meter fields, no second load sampler in the renderer).
+		const settings = cachedProfile?.settings;
+		const hooks = settings != null ? lowSpecHooks(settings, studioEngine.getTierOverride() ?? undefined) : null;
+		return {
+			...plan,
+			quality: hooks == null ? null : {
+				effectiveTier: hooks.effectiveTier,
+				sceneWidth: hooks.sceneWidth,
+				sceneHeight: hooks.sceneHeight,
+				sceneFps: hooks.sceneFps,
+				videoBitrateKbps: hooks.videoBitrateKbps,
+				meterFps: hooks.meterFps,
+				previewFps: hooks.previewFps,
+				simulcastLayers: hooks.simulcastLayers,
+				animationsEnabled: hooks.animationsEnabled,
+				decorativeEffects: hooks.decorativeEffects,
+				thumbnailCacheCapMB: hooks.thumbnailCacheCapMB,
+				pluginWarnAbove: hooks.maxPluginsWarn,
+				reason: settings?.currentTierReason ?? '',
+			},
+			load: machineLoad(),
+		};
+	});
 	ipcMain.handle(STUDIO_IPC_CHANNELS.clearBlacklist, () => {
 		const current = loadStudioProfile(dataBase()).profile;
-		const profile = {...current, vst3Blacklist: [], vst3CrashStrikes: {}};
-		saveStudioProfile(dataBase(), profile);
+		const profile = saveStudioProfile(dataBase(), {...current, vst3Blacklist: [], vst3CrashStrikes: {}});
 		cachedProfile = profile;
 		studioEngine.configure(profile);
-		return {profile};
+		return {ok: true, profile, problems: [], revision: profile.revision ?? 0};
+	});
+	ipcMain.handle(STUDIO_IPC_CHANNELS.clearBlacklistEntry, (_event, raw: unknown) => {
+		const record = raw != null && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+		const pluginPath = typeof record.path === 'string' ? record.path : '';
+		const classId = typeof record.classId === 'string' && record.classId !== '' ? record.classId : null;
+		if (pluginPath === '') return {ok: false, error: 'プラグインが指定されていません。'};
+		const {profile, cleared} = clearBlacklistForPlugin(pluginPath, classId);
+		return {ok: true, cleared, profile, problems: [], revision: profile.revision ?? 0};
 	});
 	ipcMain.handle(STUDIO_IPC_CHANNELS.engineStatus, () => ({
 		...studioEngine.getStatus(),
@@ -1118,11 +1390,11 @@ export function registerStudioIpcHandlers(): void {
 	ipcMain.handle(STUDIO_IPC_CHANNELS.applyInputs, (_event, raw: unknown) => {
 		const endpoints = (Array.isArray(raw) ? raw : []) as Array<ClassifiedEndpoint>;
 		const current = loadStudioProfile(dataBase()).profile;
-		const profile = applyMultipleShareInputs(current, endpoints);
-		saveStudioProfile(dataBase(), profile);
+		const applied = applyMultipleShareInputs(current, endpoints);
+		const profile = saveStudioProfile(dataBase(), applied);
 		cachedProfile = profile;
 		studioEngine.configure(profile);
-		return {profile, problems: validateRouting(profile).map((problem) => problem.message)};
+		return {ok: true, profile, problems: validateRouting(profile).map((problem) => problem.message), revision: profile.revision ?? 0};
 	});
 
 	// Enumerate capture endpoints, render (output) endpoints and running
@@ -1173,11 +1445,24 @@ export function registerStudioIpcHandlers(): void {
 			}
 			return false;
 		};
-		const dawHints = ['cubase', 'nuendo', 'protools', 'pro tools', 'studio one', 'reaper', 'ableton', 'live', 'logic', 'fl studio', 'fl64', 'bitwig', 'reason', 'cakewalk', 'sonar', 'samplitude', 'waveform', 'audition', 'wavelab', 'sound forge', 'vegas', 'premiere', 'resolve', 'obs'];
+		// Ancestors of Fluxer are equally forbidden targets:
+		// process loopback includes the target's whole tree, so an
+		// ancestor's tree contains Fluxer and would echo the other
+		// party. (The engine revalidates at capture time, including
+		// PID reuse via the saved exe name.)
+		const ownAncestors = new Set<number>();
+		{
+			let current: number | undefined = parentOf.get(process.pid);
+			for (let depth = 0; depth < 32 && current != null && current !== 0; depth += 1) {
+				if (ownAncestors.has(current)) break;
+				ownAncestors.add(current);
+				current = parentOf.get(current);
+			}
+		}
 		const apps = processes
-			.filter((proc) => proc.pid !== process.pid && !inOwnTree(proc.pid))
+			.filter((proc) => proc.pid !== process.pid && !inOwnTree(proc.pid) && !ownAncestors.has(proc.pid))
 			.sort((a, b) => {
-				const hint = (name: string): number => (dawHints.some((h) => name.toLowerCase().includes(h)) ? 0 : 1);
+				const hint = (name: string): number => (isLikelyDawProcessName(name) ? 0 : 1);
 				return hint(a.name) - hint(b.name) || a.name.localeCompare(b.name);
 			})
 			.map((proc) => processLoopbackShareInput({pid: proc.pid, name: proc.name}));
@@ -1216,7 +1501,9 @@ export function registerStudioIpcHandlers(): void {
 		});
 		let pluginCount = -1;
 		try {
-			pluginCount = scanVst3Folders(standardVst3Folders()).length;
+			// Async walk: self-test must not block the main thread
+			// (and every window) on a large plugin folder.
+			pluginCount = (await scanVst3FoldersAsync(standardVst3Folders())).length;
 		} catch {
 			pluginCount = -1;
 		}
@@ -1241,15 +1528,11 @@ export function registerStudioIpcHandlers(): void {
 	});
 	ipcMain.handle(STUDIO_IPC_CHANNELS.machineInfo, () => machineInfo());
 	ipcMain.handle(STUDIO_IPC_CHANNELS.machineLoad, () => machineLoad());
-	ipcMain.handle(STUDIO_IPC_CHANNELS.openWindow, () => {
-		openStudioWindow();
-		return {ok: true};
-	});
 	// Startup does NOT auto-open studio settings (2026-12-14 speed
 	// pass): rendering the settings tab + its profile/input/machine
 	// loads on every launch taxed startup for a surface the user did
-	// not ask for. Settings open on explicit action (openWindow IPC,
-	// settings UI, shortcut). Re-launching only focuses the existing
+	// not ask for. Settings open on explicit action (settings UI,
+	// shortcut). Re-launching only focuses the existing
 	// window, per the portable spec.
 	app.on('second-instance', () => {
 		const main = BrowserWindow.getAllWindows().find((win) => !win.isDestroyed());
