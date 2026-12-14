@@ -24,10 +24,12 @@
 		"@fluxer/ip_utils": "workspace:*",
 		"@fluxer/record_utils": "workspace:*",
 		"@fluxer/voice_engine_v2": "workspace:*",
+		"@noble/ciphers": "catalog:",
 		"@simplewebauthn/browser": "catalog:",
 		"discord.js": "^14.22.0",
 		"franc-min": "6.2.0",
 		"hunspell-asm": "4.0.2",
+		"opusscript": "^0.1.1",
 		"undici": "catalog:"
 	},
 	"devDependencies": {
