@@ -7,6 +7,8 @@ const DEFAULT_LOG_FILE_NAME = 'main.log';
 
 // Stable-only build: the canary/development debug log level is gone.
 log.transports.file.level = 'info';
+// Bound portable data growth (electron-log rotates at maxSize).
+log.transports.file.maxSize = 2 * 1024 * 1024;
 
 log.transports.console.level = 'info';
 
