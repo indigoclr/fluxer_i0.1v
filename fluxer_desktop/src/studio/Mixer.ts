@@ -3,9 +3,26 @@
 import {MASTER_IN_ID} from '@electron/studio/Types';
 import type {ChannelStrip, Route, StereoBus, StudioDestinationId, StudioProfile} from '@electron/studio/Types';
 
-/** Effective final destination of a route (MasterIN routes carry it). */
+/**
+ * Canonical master subset of a route: 'fluxer-voice' |
+ * 'fluxer-live' | 'local-monitor', the bus id for bus routes, or
+ * '' for an unset MasterIN route (sends nowhere; no source-kind
+ * default). Legacy Discord routes join Live because Discord
+ * always receives the whole Master OUT (Voice+Live); there is
+ * no direct Discord/Monitor bypass.
+ */
 export function routeDestination(route: {readonly toId: string; readonly masterDestination?: string}): string {
-	return route.toId === MASTER_IN_ID ? (route.masterDestination ?? 'fluxer-live') : route.toId;
+	if (route.toId === MASTER_IN_ID) {
+		if (
+			route.masterDestination === 'fluxer-voice' ||
+			route.masterDestination === 'fluxer-live' ||
+			route.masterDestination === 'local-monitor'
+		) {
+			return route.masterDestination;
+		}
+		return route.masterDestination === 'discord-bot' ? 'fluxer-live' : '';
+	}
+	return route.toId === 'discord-bot' ? 'fluxer-live' : route.toId;
 }
 
 /**
@@ -346,7 +363,7 @@ export function renderLoopbackSelfCapture(profile: {
 		daw.inputKind === 'wasapi-loopback' ||
 		(daw.inputs ?? []).some((input) => input.inputKind === 'wasapi-loopback');
 	if (!renderLoopback) return false;
-	const destinations = ['fluxer-live', 'fluxer-voice', 'discord-bot', 'local-monitor', MASTER_IN_ID];
+	const destinations = ['fluxer-live', 'fluxer-voice', 'local-monitor', MASTER_IN_ID];
 	return profile.routes.some(
 		(route) =>
 			route.enabled &&
@@ -472,11 +489,10 @@ export function effectiveRouteGainsDb(
 			settings?.masterMuted === true
 				? -120
 				: (settings?.masterGainDb ?? 0);
-		const destinations = ['fluxer-live', 'fluxer-voice', 'discord-bot', 'local-monitor', MASTER_IN_ID];
-		// MasterIN / voice-channel routes pass the master stage;
-		// direct Discord/monitor routes bypass it (0 dB downstream).
-		const terminalDb = (id: string): number =>
-			id === MASTER_IN_ID || id === 'fluxer-voice' || id === 'fluxer-live' ? masterDb : 0;
+		const destinations = ['fluxer-live', 'fluxer-voice', 'local-monitor', MASTER_IN_ID];
+		// Every destination route passes the master stage (no
+		// direct bypass), so the master gain always counts.
+		const terminalDb = (_id: string): number => masterDb;
 		const worstDownstream = (start: string): number => {
 			if (destinations.includes(start)) return terminalDb(start);
 			let best = Number.NEGATIVE_INFINITY;
@@ -583,7 +599,7 @@ export function validateRouting(profile: StudioProfile): Array<RoutingProblem> {
 		}
 		seenIds.add(route.id);
 		if (DESTINATION_IDS.has(route.fromId)) {
-			// A destination (fluxer-voice/live, discord, monitor) is
+			// A destination (master subset / legacy discord) is
 			// not a source node in the graph; bus outputs and output
 			// device/app loopbacks are the assignable outputs. Flag
 			// it instead of silently dropping the route in-engine.
@@ -591,6 +607,16 @@ export function validateRouting(profile: StudioProfile): Array<RoutingProblem> {
 				kind: 'unknown-endpoint',
 				routeId: route.id,
 				message: `Route ${route.id} starts at destination ${route.fromId}, which cannot be a source; use a bus output or output loopback instead`,
+			});
+		}
+		if (
+			route.toId === MASTER_IN_ID &&
+			routeDestination(route) === ''
+		) {
+			problems.push({
+				kind: 'unknown-endpoint',
+				routeId: route.id,
+				message: `Route ${route.id} is Out·未設定: pick Out·Voice, Out·Live or Out·Monitor; it sends nowhere until then`,
 			});
 		}
 		if (!known(route.fromId) || !known(route.toId)) {
@@ -613,7 +639,11 @@ export function validateRouting(profile: StudioProfile): Array<RoutingProblem> {
 		if (!route.enabled || route.muted) continue;
 		const list = edges.get(route.fromId) ?? [];
 		list.push(route.toId);
-		if (route.toId === MASTER_IN_ID) list.push(routeDestination(route));
+		const subset = routeDestination(route);
+		if (subset !== '' && subset !== route.toId) list.push(subset);
+		// Master OUT feeds Discord as a whole: Voice/Live subsets
+		// reach Discord too (Monitor cue does not).
+		if (subset === 'fluxer-voice' || subset === 'fluxer-live') list.push('discord-bot');
 		edges.set(route.fromId, list);
 	}
 	const reaches = (from: string, target: string): boolean => {
@@ -654,7 +684,7 @@ export function validateRouting(profile: StudioProfile): Array<RoutingProblem> {
 				message: 'DAW Share reaches the Fluxer voice (mic) destination; this must be an explicit choice',
 			});
 		}
-		if (source.kind === 'system-audio' && (reaches(source.id, 'fluxer-live') || reaches(source.id, 'discord-bot'))) {
+		if (source.kind === 'system-audio' && reaches(source.id, 'discord-bot')) {
 			problems.push({
 				kind: 'system-audio-feedback-risk',
 				routeId: null,
@@ -676,9 +706,14 @@ export function validateRouting(profile: StudioProfile): Array<RoutingProblem> {
 	return problems;
 }
 
-/** Enabled, unmuted routes that feed one destination directly. */
+/** Enabled, unmuted routes feeding a destination. Discord is
+ * fed by every Voice/Live Out route via Master OUT. */
 export function routesInto(profile: StudioProfile, destination: StudioDestinationId): Array<Route> {
-	return profile.routes.filter(
-		(route) => route.enabled && !route.muted && routeDestination(route) === destination,
-	);
+	return profile.routes.filter((route) => {
+		if (!route.enabled || route.muted) return false;
+		const subset = routeDestination(route);
+		return destination === 'discord-bot'
+			? subset === 'fluxer-voice' || subset === 'fluxer-live'
+			: subset === destination;
+	});
 }
