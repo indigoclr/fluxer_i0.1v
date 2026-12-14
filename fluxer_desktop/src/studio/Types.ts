@@ -718,7 +718,7 @@ export const DEFAULT_STUDIO_SETTINGS: StudioSettings = {
 	silenceThresholdDb: -70,
 	silenceWarnAfterMs: 3000,
 	powerGraceMs: 10000,
-	meterFps: 30,
+	meterFps: 60,
 	sceneWidth: 1920,
 	sceneHeight: 1080,
 	sceneFps: 30,
