@@ -32,7 +32,6 @@ function buildTemplate(): Array<MenuItemConstructorOptions> {
 				{type: 'separator'},
 				{
 					label: t('desktop.appMenu.preferences'),
-					accelerator: 'Cmd+,',
 					click: () => {
 						const mainWindow = getMainWindow();
 						if (mainWindow) {
@@ -64,7 +63,6 @@ function buildTemplate(): Array<MenuItemConstructorOptions> {
 			: [
 					{
 						label: t('desktop.appMenu.preferencesPlain'),
-						accelerator: 'Ctrl+,',
 						click: () => {
 							const mainWindow = getMainWindow();
 							if (mainWindow) {
@@ -120,7 +118,6 @@ function buildTemplate(): Array<MenuItemConstructorOptions> {
 		submenu: [
 			{
 				label: t('desktop.appMenu.reload'),
-				accelerator: 'CmdOrCtrl+R',
 				click: (_menuItem, browserWindow) => {
 					const targetWindow = browserWindow instanceof BrowserWindow ? browserWindow : getMainWindow();
 					if (targetWindow) reloadWindowAfterBootStateFlush(targetWindow, false);
@@ -128,7 +125,6 @@ function buildTemplate(): Array<MenuItemConstructorOptions> {
 			},
 			{
 				label: t('desktop.appMenu.forceReload'),
-				accelerator: 'Shift+CmdOrCtrl+R',
 				click: (_menuItem, browserWindow) => {
 					const targetWindow = browserWindow instanceof BrowserWindow ? browserWindow : getMainWindow();
 					if (targetWindow) reloadWindowAfterBootStateFlush(targetWindow, true);
@@ -136,7 +132,6 @@ function buildTemplate(): Array<MenuItemConstructorOptions> {
 			},
 			{
 				label: t('desktop.appMenu.toggleDeveloperTools'),
-				accelerator: isMac ? 'Alt+Command+I' : 'Ctrl+Shift+I',
 				click: (_menuItem, browserWindow) => {
 					const targetWindow = browserWindow instanceof BrowserWindow ? browserWindow : getMainWindow();
 					if (targetWindow) {
@@ -147,7 +142,6 @@ function buildTemplate(): Array<MenuItemConstructorOptions> {
 			{type: 'separator'},
 			{
 				label: t('desktop.appMenu.actualSize'),
-				accelerator: 'CmdOrCtrl+0',
 				click: () => {
 					const mainWindow = getMainWindow();
 					if (mainWindow) {
@@ -157,18 +151,10 @@ function buildTemplate(): Array<MenuItemConstructorOptions> {
 			},
 			{
 				label: t('desktop.appMenu.zoomIn'),
-				accelerator: 'CmdOrCtrl+Plus',
-				click: zoomInHandler,
-			},
-			{
-				label: t('desktop.appMenu.zoomIn'),
-				accelerator: 'CmdOrCtrl+=',
-				visible: false,
 				click: zoomInHandler,
 			},
 			{
 				label: t('desktop.appMenu.zoomOut'),
-				accelerator: 'CmdOrCtrl+-',
 				click: () => {
 					const mainWindow = getMainWindow();
 					if (mainWindow) {
