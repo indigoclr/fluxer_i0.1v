@@ -24,7 +24,7 @@ import LinkedAccountsTab from '@app/features/user/components/modals/tabs/LinkedA
 import MyProfileTab from '@app/features/user/components/modals/tabs/MyProfileTab';
 import {NotificationsInlineContent} from '@app/features/user/components/modals/tabs/NotificationsTab';
 import {PrivacyDashboardContent} from '@app/features/user/components/modals/tabs/privacy_safety_tab/PrivacySafetyTabInline';
-import {VoiceVideoInlineContent} from '@app/features/user/components/modals/tabs/VoiceVideoTab';
+import {StudioInlineContent} from '@app/features/user/components/modals/tabs/StudioSettingsTab';
 import {getSettingsTabComponent} from '@app/features/user/components/settings_utils/DesktopSettingsTabs';
 import type {SettingsTab} from '@app/features/user/components/settings_utils/SettingsConstants';
 import {
@@ -72,7 +72,8 @@ const INLINE_TAB_COMPONENTS: Partial<Record<UserSettingsTabType, React.Component
 	accessibility: AccessibilityInlineContent,
 	chat_settings: ChatSettingsInlineContent,
 	favorites: FavoritesSettingsInlineContent,
-	voice_video: VoiceVideoInlineContent,
+	voice_video: StudioInlineContent,
+	studio: StudioInlineContent,
 	notifications: NotificationsInlineContent,
 	language: LanguageTab,
 	desktop_settings: DesktopSettingsTab,
