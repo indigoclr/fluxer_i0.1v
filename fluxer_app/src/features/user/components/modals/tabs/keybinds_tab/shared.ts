@@ -135,7 +135,6 @@ const SECTION_DISPLAY_ORDER: Partial<Record<KeybindSection, ReadonlyArray<Keybin
 		'studio_mixer_reset_control',
 		'studio_mixer_assign_scope',
 		'studio_mixer_solo_safe',
-		'studio_mixer_group_clutch',
 		'studio_mixer_meter',
 	],
 };
