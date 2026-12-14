@@ -10,9 +10,10 @@
 //! fader/pan -> post-fader sends -> output preamp -> main output
 //! assignment (the output preamp trims that assignment only; send
 //! taps sit before it and are unaffected).
-//! Master stage (per destination sum): master mute/fader here, then
-//! the caller applies the master insert chain (5 slots, built-in +
-//! VST3) and finally the master output preamp. Master has no pan.
+//! Destination sums are raw (pre-master). The caller applies the
+//! master stage per output path: master mute/fader -> master
+//! insert chain (5 slots, built-in + VST3) -> master output
+//! preamp -> output. Master has no pan.
 //! Send pan follows the main (dual) pan when followMainPan is set.
 //!
 //! Feedback cycles are kept (output-as-input exception) and made
@@ -73,8 +74,9 @@ pub struct MixerGraph {
 }
 
 pub struct GraphOutput {
-    /// Summed destination buffers (master mute/fader applied;
-    /// master inserts + output preamp are the caller's stage).
+    /// Summed destination buffers, raw/pre-master; the whole
+    /// master stage (mute/fader/inserts/output preamp) is the
+    /// caller's, applied once per output path.
     pub destinations: HashMap<String, Vec<f32>>,
     /// Per-node main output (post output-preamp), for bus meters.
     pub node_outputs: HashMap<String, Vec<f32>>,
@@ -478,22 +480,12 @@ impl MixerGraph {
             }
         }
 
-        // Master mute/fader on every destination sum. There is no
-        // master pan (removed entirely; a legacy value is preserved
-        // only as settings.legacyMasterPan and never applied, so
-        // the image is neutral). The caller then runs the master
-        // insert chain (5 slots) and the master output preamp, in
-        // that order: fader -> inserts -> output preamp -> output.
-        for buffer in destinations.values_mut() {
-            if config.master_muted {
-                buffer.fill(0.0);
-                continue;
-            }
-            let gain = db_to_gain(config.master_gain_db);
-            for sample in buffer.iter_mut() {
-                *sample = sanitize(*sample * gain);
-            }
-        }
+        // Destination sums stay RAW here. The caller applies the
+        // one master stage per output path (master mute/fader ->
+        // master inserts -> master output preamp) after combining
+        // the call destinations, so single-bus voice+Mix passes a
+        // single master chain and the mic-test tap is the exact
+        // post-master call signal. No master pan anywhere.
 
         self.prev_pre = pre_taps;
         self.prev_post = post_taps;
@@ -630,29 +622,20 @@ mod tests {
     }
 
     #[test]
-    fn master_gain_mute_reach_destinations_and_legacy_pan_is_neutral() {
-        // Legacy masterPan/legacyMasterPan must not move the image:
-        // master pan was removed, the value is backup-only.
-        let base = json!({
-            "settings": {"masterGainDb": -6, "masterPan": 1.0, "legacyMasterPan": 1.0, "masterOutputPreampPercent": 200},
+    fn destinations_are_pre_master_and_legacy_pan_is_neutral() {
+        // Master mute/fader/inserts/output preamp are the caller's
+        // single stage after destination combining; graph sums must
+        // be raw so single-bus voice+Mix is not master-processed
+        // twice. Legacy masterPan is backup-only, image neutral.
+        let profile = json!({
+            "settings": {"masterGainDb": -6, "masterMuted": true, "masterPan": 1.0, "legacyMasterPan": 1.0, "masterOutputPreampPercent": 200},
             "strips": [{"sourceId":"voice-mic","gainDb":0}],
             "routes": [{"id":"r","fromId":"voice-mic","toId":"fluxer-voice","enabled":true,"gainDb":0}]
         });
-        let mut graph = MixerGraph::new();
         let inputs = HashMap::from([("voice-mic".to_string(), block(0.5))]);
-        let out = graph.evaluate(&config(base), &inputs, &["voice-mic"], false);
-        // Both channels carry the fader gain; output preamp is the
-        // caller's post-insert stage, not applied here.
-        assert!((out.destinations["fluxer-voice"][0] - 0.5 * db_to_gain(-6.0)).abs() < 1e-5);
-        assert!((out.destinations["fluxer-voice"][1] - 0.5 * db_to_gain(-6.0)).abs() < 1e-5);
-
-        let muted = json!({
-            "settings": {"masterMuted": true},
-            "strips": [{"sourceId":"voice-mic","gainDb":0}],
-            "routes": [{"id":"r","fromId":"voice-mic","toId":"fluxer-voice","enabled":true,"gainDb":0}]
-        });
-        let out = graph.evaluate(&config(muted), &inputs, &["voice-mic"], false);
-        assert_eq!(out.destinations["fluxer-voice"][1], 0.0);
+        let out = MixerGraph::new().evaluate(&config(profile), &inputs, &["voice-mic"], false);
+        assert!((out.destinations["fluxer-voice"][0] - 0.5).abs() < 1e-6);
+        assert!((out.destinations["fluxer-voice"][1] - 0.5).abs() < 1e-6);
     }
 
     #[test]
