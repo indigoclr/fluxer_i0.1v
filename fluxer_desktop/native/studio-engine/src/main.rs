@@ -49,7 +49,7 @@ use capture::{
 };
 use config::{validate_process_loopback_target, Activity, EngineConfig};
 use dsp::{
-    apply_preamp, clamp_output, clipped, db_to_gain, encode_pcm_frame, peak_db_channel, BuiltinKind, BuiltinProcessor, DelayLine,
+    apply_preamp, clamp_output, clipped, encode_pcm_frame, fader_gain_db, peak_db_channel, BuiltinKind, BuiltinProcessor, DelayLine,
     SilenceDetector, BLOCK_FRAMES,
 };
 use graph::MixerGraph;
@@ -295,7 +295,7 @@ fn apply_master_stage(
     if config.master_muted {
         buffer.fill(0.0);
     } else {
-        let gain = db_to_gain(config.master_gain_db);
+        let gain = fader_gain_db(config.master_gain_db);
         for sample in buffer.iter_mut() {
             *sample = dsp::sanitize(*sample * gain);
         }
@@ -342,6 +342,34 @@ fn apply_push_to_talk_gate(
         }
     }
     *ramp_step_state = Some(ramp_step);
+}
+
+/// PTT gate for one block, aware of send liveness. While no
+/// send is live the gate is held open (mic test alone stays
+/// audible), so the ramp sits at unity; when a send starts
+/// (joining a call, starting live share or Discord sending)
+/// with PTT closed, the first sent block must snap shut
+/// instead of ramping down from unity and leaking 5 ms of
+/// Master OUT. Key press/release during a live send still
+/// ramps for click avoidance.
+fn apply_push_to_talk_gate_for_send(
+    voice: &mut [f32],
+    live: &mut [f32],
+    push_to_talk_gated: bool,
+    send_live: bool,
+    previous_send_live: &mut bool,
+    ramp_step_state: &mut Option<u16>,
+) {
+    if send_live && !*previous_send_live && push_to_talk_gated {
+        *ramp_step_state = None;
+    }
+    *previous_send_live = send_live;
+    apply_push_to_talk_gate(
+        voice,
+        live,
+        push_to_talk_gated && send_live,
+        ramp_step_state,
+    );
 }
 
 /// Mono voice: duplicate the selected input channel to L/R before
@@ -786,6 +814,7 @@ fn audio_loop(
     let mut silence_source: Option<String> = None;
     // Post-master PTT gate ramp state (None = snap on first block).
     let mut push_to_talk_ramp_step: Option<u16> = None;
+    let mut push_to_talk_send_live = false;
     // Last-applied (silence threshold, warn-after, latency
     // compensation): settings-only changes bump neither the capture
     // nor the chain version, so without this check they only took
@@ -1641,12 +1670,14 @@ fn audio_loop(
         // send is live. Mic test alone stays audible (checking
         // without holding PTT); monitor cue / direct share are
         // separate paths and are not gated here.
-        let push_to_talk_gated = activity.push_to_talk_gated
-            && (activity.in_call || activity.live_sharing || activity.discord_sending);
-        apply_push_to_talk_gate(
+        let send_live =
+            activity.in_call || activity.live_sharing || activity.discord_sending;
+        apply_push_to_talk_gate_for_send(
             &mut voice_post,
             &mut live_post,
-            push_to_talk_gated,
+            activity.push_to_talk_gated,
+            send_live,
+            &mut push_to_talk_send_live,
             &mut push_to_talk_ramp_step,
         );
         clamp_output(&mut voice_post);
@@ -2737,6 +2768,36 @@ mod editor_slot_tests {
         apply_push_to_talk_gate(&mut voice, &mut live, true, &mut gain);
         assert!(voice.iter().all(|sample| *sample == 0.0));
         assert!(live.iter().all(|sample| *sample == 0.0));
+    }
+
+    #[test]
+    fn push_to_talk_snaps_shut_when_send_starts_after_idle() {
+        // Idle / mic-test alone: gate held open at unity.
+        let mut ramp = None;
+        let mut previous_send_live = false;
+        let mut voice = vec![0.5; 480];
+        let mut live = vec![0.25; 480];
+        apply_push_to_talk_gate_for_send(
+            &mut voice, &mut live, true, false, &mut previous_send_live, &mut ramp,
+        );
+        assert_eq!(voice[478], 0.5);
+        // Send starts with PTT closed: first block is exact
+        // silence, no 5 ms ramp-down leak.
+        let mut voice = vec![0.5; 480];
+        let mut live = vec![0.25; 480];
+        apply_push_to_talk_gate_for_send(
+            &mut voice, &mut live, true, true, &mut previous_send_live, &mut ramp,
+        );
+        assert!(voice.iter().all(|sample| *sample == 0.0));
+        assert!(live.iter().all(|sample| *sample == 0.0));
+        // Key press during the live send still ramps open.
+        let mut voice = vec![0.5; 480];
+        let mut live = vec![0.25; 480];
+        apply_push_to_talk_gate_for_send(
+            &mut voice, &mut live, false, true, &mut previous_send_live, &mut ramp,
+        );
+        assert!(voice[0] > 0.0 && voice[0] < 0.5);
+        assert_eq!(voice[478], 0.5);
     }
 
     #[test]
