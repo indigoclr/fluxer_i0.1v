@@ -39,17 +39,23 @@ describe('planStudioTrackPublish (separate tracks fixed ON, Master OUT)', () => 
 		expect(plan.mixName).toBe('Live');
 	});
 
-	it('audio share is direct output bypassing routing/master', () => {
+	it('audio share is the designated output as screen share without video', () => {
 		const plan = planStudioTrackPublish({
-			audioShare: {enabled: true, destination: 'discord', trackName: 'Share'},
+			audioShare: {enabled: true, destination: 'discord', trackName: 'Share', outputName: 'Speakers'},
 			trackAssignments: [{bus: 2, name: 'Hijack', channels: 2, enabled: true}],
 		});
 		// Other audio still publishes via Master OUT (Voice/Live);
-		// share audio gets its own direct track on reserved bus 2.
+		// the designated output gets its own screen-share
+		// audio-only track on reserved bus 2.
 		expect(plan.publishMix).toBe(true);
 		expect(plan.publishVoice).toBe(true);
 		expect(plan.publishShareDirect).toBe(true);
-		expect(plan.shareDirectName).toBe('オーディオ共有');
+		expect(plan.shareDirectName).toBe('音声共有: Speakers');
 		expect(plan.extraAssignments).toEqual([]);
+		// Enabled without a designated output publishes nothing.
+		expect(
+			planStudioTrackPublish({audioShare: {enabled: true, destination: 'both', trackName: 'Share'}})
+				.publishShareDirect,
+		).toBe(false);
 	});
 });
