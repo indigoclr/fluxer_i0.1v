@@ -57,7 +57,7 @@ export {
 	sendSlotDisplayCount,
 	shouldRecordHistory,
 } from '@app/features/voice/components/mixer/MixerHistory';
-import {observeDynamicDisplay} from '@app/features/voice/studio/DynamicDisplayVisibility';
+import {numericReadoutDue, observeDynamicDisplay} from '@app/features/voice/studio/DynamicDisplayVisibility';
 import {
 	BUILTIN_EDITOR_HEIGHT_PX,
 	BUILTIN_EDITOR_WIDTH_PX,
@@ -69,7 +69,37 @@ import {
 	type BuiltinEditorPopup,
 } from '@app/features/voice/components/mixer/BuiltinEditorPopups';
 import {builtinInsertDefaults, type BuiltinInsertKind} from '@app/features/voice/studio/BuiltinDefaults';
+import {masterLatencyLines, type MixerLatencyInfo} from '@app/features/voice/components/mixer/MasterLatency';
+import {masterIoDetectLine, type MixerIoDetectStatus} from '@app/features/voice/components/mixer/MasterIoDetect';
+
+export type {MixerLatencyInfo} from '@app/features/voice/components/mixer/MasterLatency';
+export type {MixerIoDetectStatus} from '@app/features/voice/components/mixer/MasterIoDetect';
 import {ambiguousMicBadge, syncStudioMicToStandard} from '@app/features/voice/studio/MicDeviceSync';
+import {
+	busInputCandidates,
+	FEEDBACK_LOOP_GAIN_CAP_DB,
+	feedbackLoopPath,
+	setBusInput,
+	type MixerBusInputCandidate,
+} from '@app/features/voice/components/mixer/BusInput';
+
+export {
+	busInputCandidates,
+	FEEDBACK_LOOP_GAIN_CAP_DB,
+	feedbackLoopPath,
+	routeWouldCycle,
+	setBusInput,
+	type MixerBusInputCandidate,
+} from '@app/features/voice/components/mixer/BusInput';
+import {
+	decodeRouteDestination,
+	encodeRouteDestination,
+	MASTER_IN_ID,
+	MIXER_DESTINATION_CHOICES,
+	routeDestinationKnown,
+	routeDestinationLabel,
+	sameRouteDestination,
+} from '@app/features/voice/components/mixer/MixerDestinations';
 import {clsx} from 'clsx';
 import type {
 	KeyboardEvent as ReactKeyboardEvent,
@@ -235,25 +265,13 @@ export interface MixerLevels {
 
 export type MixerEdit<P> = (mutate: (draft: P) => void, immediate?: boolean) => void;
 
-// Track output candidates: Out = MasterIN (fixed master input,
-// hidden on the master strip). Master OUT is the voice-channel
-// audio, so Fluxer voice/Mix are not direct track destinations;
-// Discord / Monitor direct routes bypass the master.
-const DESTINATION_LABELS: Record<string, string> = {
-	'master-in': 'Out',
-	'discord-bot': 'Discord',
-	'local-monitor': 'Monitor',
-};
-const DESTINATION_IDS = Object.keys(DESTINATION_LABELS);
-const MASTER_IN_ID = 'master-in';
-const defaultMasterDestination = (fromId: string): string =>
-	fromId === 'voice-mic' || fromId === 'voice-bus'
-		? 'fluxer-voice'
-		: fromId === 'discord-bus'
-			? 'discord-bot'
-			: fromId === 'monitor-bus'
-				? 'local-monitor'
-				: 'fluxer-live';
+// Track output candidates come from MixerDestinations: every
+// non-share track gathers at MasterIN ("Out") and Master OUT
+// exits to Fluxer (Voice+Live separate tracks, fixed ON) and
+// Discord voice at once, with the mic-test return on the same
+// signal. Choices are Out·Voice / Out·Live /
+// Out·Monitor (local cue); there is no direct bypass and no
+// source-kind default destination.
 
 const clamp = (value: number, min: number, max: number) =>
 	Number.isFinite(value) ? Math.min(max, Math.max(min, value)) : min;
@@ -392,59 +410,6 @@ export function faderPositionToDb(position: number): number {
 
 /** Meter position 0..1 for a dBFS value on the 0..-60 scale. */
 const meterPosition = (db: number) => clamp((db + 60) / 60, 0, 1);
-
-/**
- * Exception: assigning an output to an input is explicitly allowed
- * (output loopback / app output / bus output are legitimate inputs).
- * Only an assignment that actually closes a feedback loop is warned
- * about, with the loop path shown and the effective gain capped;
- * the assignment is kept, never auto-disabled. Mirrors
- * fluxer_desktop/src/studio/Mixer.ts, which the renderer cannot import.
- */
-export const FEEDBACK_LOOP_GAIN_CAP_DB = -12;
-
-/** Loop path (node ids) if enabling fromId -> toId closes a cycle. */
-export function feedbackLoopPath(
-	routes: ReadonlyArray<MixerRouteLike>,
-	fromId: string,
-	toId: string,
-): Array<string> | null {
-	if (fromId === toId) return [fromId, toId];
-	const edges = new Map<string, Array<string>>();
-	for (const route of routes) {
-		if (!route.enabled || route.muted) continue;
-		const list = edges.get(route.fromId) ?? [];
-		list.push(route.toId);
-		edges.set(route.fromId, list);
-	}
-	const prev = new Map<string, string>();
-	const queue = [toId];
-	const visited = new Set([toId]);
-	while (queue.length > 0) {
-		const node = queue.shift() as string;
-		for (const next of edges.get(node) ?? []) {
-			if (visited.has(next)) continue;
-			visited.add(next);
-			prev.set(next, node);
-			if (next === fromId) {
-				const back = [fromId];
-				let cursor = fromId;
-				while (cursor !== toId) {
-					cursor = prev.get(cursor) as string;
-					back.unshift(cursor);
-				}
-				return [fromId, ...back];
-			}
-			queue.push(next);
-		}
-	}
-	return null;
-}
-
-/** Would adding/enabling a send fromId -> toId close a routing cycle? */
-export function routeWouldCycle(routes: ReadonlyArray<MixerRouteLike>, fromId: string, toId: string): boolean {
-	return feedbackLoopPath(routes, fromId, toId) != null;
-}
 
 // Alt-clicking any meter (or the header button) clears every meter.
 const CLEAR_METERS_EVENT = 'fluxer-mixer-clear-meters';
@@ -645,6 +610,10 @@ function StripMeter({
 	const hiddenSinceRef = useRef<number | null>(null);
 	const barRefs = useRef<Array<HTMLSpanElement | null>>([]);
 	const innerRefs = useRef<Array<HTMLSpanElement | null>>([]);
+	const peakLineRefs = useRef<Array<HTMLSpanElement | null>>([]);
+	const clipLightRefs = useRef<Array<HTMLSpanElement | null>>([]);
+	const lastNumericAtRef = useRef(0);
+	const numericTimerRef = useRef<number | null>(null);
 	const peaksRef = useRef<Array<number | null>>(levelsDb.map(() => null));
 	const peakAtRef = useRef<Array<number>>(levelsDb.map(() => 0));
 	const clipRef = useRef<Array<boolean>>(levelsDb.map(() => false));
@@ -663,9 +632,47 @@ function StripMeter({
 	peakHoldRef.current = peakHold;
 	const channelCount = levelsDb.length;
 
+	// Peak line + clip light paint straight to the DOM (display
+	// rate, like the bar); only the numeric aria/title text goes
+	// through React, throttled to ~10 fps by scheduleNumericTick.
+	const paintPeakClip = useCallback((index: number) => {
+		const peak = peaksRef.current[index] ?? null;
+		const line = peakLineRefs.current[index];
+		if (line != null) {
+			line.style.display = peak == null ? 'none' : '';
+			if (peak != null) {
+				line.style.bottom = `${meterPosition(peak) * 100}%`;
+				line.className = clsx(
+					styles.peakLine,
+					peak >= 0 ? styles.peakClip : peak >= -6 ? styles.peakHot : styles.peakOk,
+				);
+			}
+		}
+		clipLightRefs.current[index]?.classList.toggle(styles.clipLightOn, clipRef.current[index] === true);
+	}, []);
+
+	const scheduleNumericTick = useCallback(() => {
+		const now = performance.now();
+		if (numericReadoutDue(lastNumericAtRef.current, now)) {
+			lastNumericAtRef.current = now;
+			setTick((tick) => tick + 1);
+			return;
+		}
+		if (numericTimerRef.current != null) return;
+		const waitMs = Math.max(0, lastNumericAtRef.current + 100 - now);
+		numericTimerRef.current = window.setTimeout(() => {
+			numericTimerRef.current = null;
+			if (!visibleRef.current) return;
+			lastNumericAtRef.current = performance.now();
+			setTick((tick) => tick + 1);
+		}, waitMs);
+	}, []);
+
 	const clear = () => {
 		peaksRef.current = levelsDb.map(() => null);
 		clipRef.current = levelsDb.map(() => false);
+		levelsDb.forEach((_, index) => paintPeakClip(index));
+		lastNumericAtRef.current = performance.now();
 		setTick((tick) => tick + 1);
 	};
 	const clearRef = useRef(clear);
@@ -688,6 +695,7 @@ function StripMeter({
 		const stale = lastFeedAtRef.current === 0 || now - lastFeedAtRef.current > METER_STALE_MS;
 		let moving = false;
 		let changed = false;
+		const expiredIndexes: Array<number> = [];
 		for (let index = 0; index < channelCount; index++) {
 			const rawTarget = stale ? null : (targetRef.current[index] ?? null);
 			const target =
@@ -712,14 +720,18 @@ function StripMeter({
 			) {
 				peaksRef.current[index] = null;
 				changed = true;
+				expiredIndexes.push(index);
 			}
 			if (peakHoldRef.current === '3s' && peaksRef.current[index] != null) moving = true;
 		}
-		if (changed) setTick((tick) => tick + 1);
+		if (changed) {
+			for (const index of expiredIndexes) paintPeakClip(index);
+			scheduleNumericTick();
+		}
 		if (moving && typeof requestAnimationFrame === 'function') {
 			rafRef.current = requestAnimationFrame(drawFrame);
 		}
-	}, [channelCount]);
+	}, [channelCount, paintPeakClip, scheduleNumericTick]);
 
 	const kick = useCallback(() => {
 		if (!visibleRef.current) return;
@@ -730,8 +742,10 @@ function StripMeter({
 	}, [drawFrame]);
 
 	// Accept a new target frame (pushed or poll fallback): peak/clip
-	// latch from the raw value, bar motion via the rAF loop. React
-	// re-renders only when clip toggles or the peak moves >= 0.5 dB.
+	// latch from the raw value and paint to the DOM at once; bar
+	// motion via the rAF loop. React re-renders (numeric aria/title
+	// only) at ~10 fps, and only when clip toggles or the peak
+	// moves >= 0.5 dB.
 	const accept = useCallback(
 		(next: Array<number | null>) => {
 			if (!visibleRef.current) return;
@@ -741,9 +755,11 @@ function StripMeter({
 			let changed = false;
 			next.forEach((db, index) => {
 				if (db == null || !Number.isFinite(db)) return;
+				let paint = false;
 				if (db >= 0 && !clipRef.current[index]) {
 					clipRef.current[index] = true;
 					changed = true;
+					paint = true;
 				}
 				if (peakHoldRef.current !== 'none') {
 					const peak = peaksRef.current[index] ?? null;
@@ -753,13 +769,15 @@ function StripMeter({
 						if (peak == null || Math.abs(db - peak) >= 0.5 || expired) changed = true;
 						peaksRef.current[index] = db;
 						peakAtRef.current[index] = now;
+						paint = true;
 					}
 				}
+				if (paint) paintPeakClip(index);
 			});
-			if (changed) setTick((tick) => tick + 1);
+			if (changed) scheduleNumericTick();
 			kick();
 		},
-		[kick],
+		[kick, paintPeakClip, scheduleNumericTick],
 	);
 
 	// Live push subscription (display-rate path).
@@ -786,8 +804,9 @@ function StripMeter({
 		peakAtRef.current = Array.from({length: channelCount}, () => 0);
 		clipRef.current = Array.from({length: channelCount}, () => false);
 		shownRef.current = Array.from({length: channelCount}, () => METER_FLOOR_DB);
+		for (let index = 0; index < channelCount; index++) paintPeakClip(index);
 		kick();
-	}, [channelCount, kick]);
+	}, [channelCount, kick, paintPeakClip]);
 
 	useEffect(() => observeDynamicDisplay(rootRef.current, (visible) => {
 		visibleRef.current = visible;
@@ -795,6 +814,8 @@ function StripMeter({
 			hiddenSinceRef.current = performance.now();
 			if (rafRef.current != null) cancelAnimationFrame(rafRef.current);
 			rafRef.current = null;
+			if (numericTimerRef.current != null) window.clearTimeout(numericTimerRef.current);
+			numericTimerRef.current = null;
 			return;
 		}
 		if (hiddenSinceRef.current != null) {
@@ -810,6 +831,8 @@ function StripMeter({
 		() => () => {
 			if (rafRef.current != null) cancelAnimationFrame(rafRef.current);
 			rafRef.current = null;
+			if (numericTimerRef.current != null) window.clearTimeout(numericTimerRef.current);
+			numericTimerRef.current = null;
 		},
 		[],
 	);
@@ -838,6 +861,9 @@ function StripMeter({
 				{levelsDb.map((_, index) => (
 					<span
 						key={index}
+						ref={(element) => {
+							clipLightRefs.current[index] = element;
+						}}
 						className={clsx(styles.clipLight, clipRef.current[index] && styles.clipLightOn)}
 						data-flx="voice.mixer.strip.clip"
 					/>
@@ -863,13 +889,24 @@ function StripMeter({
 									data-flx="voice.mixer.strip.meter-fill"
 								/>
 							</span>
-							{peakHold !== 'none' && peak != null && (
+							{peakHold !== 'none' && (
 								<span
+									ref={(element) => {
+										peakLineRefs.current[index] = element;
+									}}
 									className={clsx(
 										styles.peakLine,
-										peak >= 0 ? styles.peakClip : peak >= -6 ? styles.peakHot : styles.peakOk,
+										peak != null && peak >= 0
+											? styles.peakClip
+											: peak != null && peak >= -6
+												? styles.peakHot
+												: styles.peakOk,
 									)}
-									style={{bottom: `${meterPosition(peak) * 100}%`}}
+									style={
+										peak == null
+											? {display: 'none'}
+											: {bottom: `${meterPosition(peak) * 100}%`}
+									}
 									data-flx="voice.mixer.strip.meter-peak"
 								/>
 							)}
@@ -1172,6 +1209,51 @@ export interface MixerSendDestination {
 	loopPath?: string;
 }
 
+
+/** Master-strip top section: latency + aggregated I/O detection,
+ * where other strips have their input preamp. The single I/O検出
+ * button re-enumerates input devices, output-device loopback and
+ * app (DAW) outputs for every strip selector; per-strip refresh
+ * buttons do not exist. */
+function MasterLatencyReadout({info, ioDetect}: {info?: MixerLatencyInfo | null; ioDetect?: MixerIoDetectStatus | null}) {
+	const lines = masterLatencyLines(info);
+	const ioLine = masterIoDetectLine(ioDetect);
+	const detecting = ioDetect?.loading === true;
+	return (
+		<div className={styles.masterLatency} data-flx="voice.mixer.strip.master-latency">
+			<div className={styles.masterLatencyHead} role="status" aria-label={`レイテンシ ${lines.detail}`} title={lines.detail} data-flx="voice.mixer.strip.master-latency-head">
+				<span className={styles.sectionLabel} data-flx="voice.mixer.strip.master-latency-label">LATENCY</span>
+				<span className={styles.masterLatencyTotal} data-flx="voice.mixer.strip.master-latency-total">{lines.headline}</span>
+			</div>
+			<div className={styles.masterLatencyLine} title={lines.detail} data-flx="voice.mixer.strip.master-latency-plugin">{lines.pluginLine}</div>
+			<div className={styles.masterLatencyLine} title={lines.detail} data-flx="voice.mixer.strip.master-latency-measured">{lines.measuredLine}</div>
+			<div className={styles.masterIoRow} data-flx="voice.mixer.strip.master-io-detect">
+				<button
+					type="button"
+					className={styles.masterIoButton}
+					disabled={detecting || ioDetect == null}
+					aria-label="入力デバイス・出力デバイスのループバック・アプリ出力を検出"
+					title="I/O検出: 入力デバイス／出力デバイスのループバック／アプリ出力（DAW）を再列挙し、全ストリップのI/O選択へ反映"
+					onClick={() => ioDetect?.onDetect()}
+					data-flx="voice.mixer.strip.master-io-detect-button"
+				>
+					{detecting ? '検出中…' : 'I/O検出 ↻'}
+				</button>
+				<span
+					className={clsx(styles.masterIoStatus, ioLine.isError && styles.masterIoStatusError)}
+					role="status"
+					aria-label={ioLine.detail}
+					title={ioLine.detail}
+					data-flx="voice.mixer.strip.master-io-detect-status"
+				>
+					<span className={styles.masterIoCountsFull} data-flx="voice.mixer.strip.master-io-counts-full">{ioLine.full}</span>
+					<span className={styles.masterIoCountsCompact} data-flx="voice.mixer.strip.master-io-counts-compact">{ioLine.compact}</span>
+				</span>
+			</div>
+		</div>
+	);
+}
+
 export interface ChannelStripProps {
 	name: string;
 	typeLabel: string;
@@ -1181,6 +1263,10 @@ export interface ChannelStripProps {
 	dimmed?: boolean;
 	/** Built-in input preamp; omit on master. */
 	inputPreamp?: {percent: number; onChange: (percent: number) => void} | null;
+	/** Master only: latency readout in the preamp section. */
+	masterLatency?: MixerLatencyInfo | null;
+	/** Master only: aggregated I/O detection button + status. */
+	masterIoDetect?: MixerIoDetectStatus | null;
 	/** Insert section visibility; rendered for voice (direct input, 16) and master (exactly 5) only. */
 	showInserts: boolean;
 	showSends: boolean;
@@ -1194,7 +1280,8 @@ export interface ChannelStripProps {
 	pluginCatalogLoading?: boolean;
 	pluginCatalogError?: string | null;
 	pluginCatalogScanned?: boolean;
-	onScanPlugins?: () => void;
+	/** explicit=true only for the ↻ / retry click; picker opening is a cache-only catalog read. */
+	onScanPlugins?: (explicit?: boolean) => void;
 	onInsertPlugin?: (index: number, choiceId: string) => void;
 	onReplaceInsert?: (index: number, choiceId: string) => void;
 	onRemoveInsert?: (index: number) => void;
@@ -1220,6 +1307,9 @@ export interface ChannelStripProps {
 	onDeleteSend?: (routeId: string) => void;
 	onReplaceSend?: (routeId: string, toId: string) => void;
 	ioInput: string;
+	/** Bus strips only: incoming-route candidates for the IN selector. */
+	busInputs?: Array<MixerBusInputCandidate>;
+	onBusInputToggle?: (fromId: string, checked: boolean) => void;
 	/** Input source selector rendered in the I/O IN row (voice/DAW strips). */
 	ioInputSelector?: ReactNode;
 	/** Small note under the IN row (e.g. enumeration error / empty state). */
@@ -1558,6 +1648,7 @@ function BuiltinHero(props: {
 	// Displayed (interpolated) parameters vs the true target. Type /
 	// slope / enable are structural: they snap, never morph.
 	const displayParamsRef = useRef<Record<string, number | boolean>>({...props.params});
+	const curveDrawnRef = useRef(false);
 	const targetParamsRef = useRef(props.params);
 	targetParamsRef.current = props.params;
 	const structuralRef = useRef('');
@@ -1567,6 +1658,7 @@ function BuiltinHero(props: {
 	if (structuralRef.current !== structural) {
 		structuralRef.current = structural;
 		displayParamsRef.current = {...props.params};
+		curveDrawnRef.current = false;
 	}
 	const targetLiveRef = useRef<BuiltinLive | undefined>(props.gr);
 	const lastLiveAtRef = useRef(0);
@@ -1575,7 +1667,8 @@ function BuiltinHero(props: {
 	const textCacheRef = useRef<Record<string, string>>({});
 	const rafRef = useRef<number | null>(null);
 	const lastFrameAtRef = useRef(0);
-	const visibleRef = useRef(true);
+	const lastNumericAtRef = useRef(0);
+	const visibleRef = useRef(typeof document === 'undefined' || document.visibilityState !== 'hidden');
 
 	const setText = useCallback((key: string, el: HTMLElement | null, text: string) => {
 		if (el != null && textCacheRef.current[key] !== text) {
@@ -1640,14 +1733,17 @@ function BuiltinHero(props: {
 		const reduced = typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)').matches === true;
 		// --- parameters: interpolate the picture toward the truth ---
 		let paramsMoving = false;
+		let paramsChanged = false;
 		const display = displayParamsRef.current;
 		for (const [key, target] of Object.entries(targetParamsRef.current)) {
 			if (typeof target !== 'number') {
+				if (display[key] !== target) paramsChanged = true;
 				display[key] = target;
 				continue;
 			}
 			const shown = typeof display[key] === 'number' ? (display[key] as number) : target;
 			if (reduced || shown === target) {
+				if (display[key] !== target) paramsChanged = true;
 				display[key] = target;
 				continue;
 			}
@@ -1657,9 +1753,16 @@ function BuiltinHero(props: {
 				: heroSmooth(shown, target, dtMs, 30);
 			const done = key.includes('Freq') ? Math.abs(next / target - 1) < 0.001 : Math.abs(next - target) < 0.005;
 			display[key] = done ? target : next;
+			paramsChanged = true;
 			if (!done) paramsMoving = true;
 		}
-		drawCurve();
+		// Curve/bands/handles depend only on parameters: recomputing
+		// the 81-point path every live frame is wasted CPU once the
+		// parameters settle. Live meters/op-point below stay 60 fps.
+		if (paramsChanged || !curveDrawnRef.current) {
+			drawCurve();
+			curveDrawnRef.current = true;
+		}
 		// --- live values: fast attack, slower release, stale decay ---
 		const stale = lastLiveAtRef.current === 0 || now - lastLiveAtRef.current > 350;
 		const live = stale ? undefined : targetLiveRef.current;
@@ -1691,23 +1794,38 @@ function BuiltinHero(props: {
 		if (grFillRef.current != null) {
 			grFillRef.current.style.transform = `scaleX(${clamp(shown.gr / grScale, 0, 1)})`;
 		}
-		setText('gr', grTextRef.current, stale && shown.gr < 0.05 ? '—' : `-${shown.gr.toFixed(1)}dB`);
-		grTrackRef.current?.setAttribute('aria-valuenow', `${-Number(shown.gr.toFixed(1))}`);
 		const ioScale = (db: number) => clamp((db + 60) / 66, 0, 1);
 		if (inFillRef.current != null) inFillRef.current.style.transform = `scaleX(${ioScale(shown.inDb)})`;
 		if (outFillRef.current != null) outFillRef.current.style.transform = `scaleX(${ioScale(shown.outDb)})`;
-		const inAria = `${Math.round(shown.inDb)}`;
-		if (textCacheRef.current.inAria !== inAria) {textCacheRef.current.inAria = inAria; inTrackRef.current?.setAttribute('aria-valuenow', inAria);}
-		const outAria = `${Math.round(shown.outDb)}`;
-		if (textCacheRef.current.outAria !== outAria) {textCacheRef.current.outAria = outAria; outTrackRef.current?.setAttribute('aria-valuenow', outAria);}
-		setText('up', upTextRef.current, `Up ${stale && shown.up < 0.05 ? '—' : `+${shown.up.toFixed(1)}dB`}`);
-		if (clipRef.current != null) {
-			clipRef.current.className = !stale && live?.clip ? styles.paramClip : '';
+		// Numeric text + aria values at ~10 fps; bars above and the
+		// operating point below stay at display rate. The final
+		// settled frame always lands so digits never freeze stale.
+		if (numericReadoutDue(lastNumericAtRef.current, now) || (!liveMoving && stale)) {
+			lastNumericAtRef.current = now;
+			setText('gr', grTextRef.current, stale && shown.gr < 0.05 ? '—' : `-${shown.gr.toFixed(1)}dB`);
+			const grAria = `${-Number(shown.gr.toFixed(1))}`;
+			if (textCacheRef.current.grAria !== grAria) {textCacheRef.current.grAria = grAria; grTrackRef.current?.setAttribute('aria-valuenow', grAria);}
+			const inAria = `${Math.round(shown.inDb)}`;
+			if (textCacheRef.current.inAria !== inAria) {textCacheRef.current.inAria = inAria; inTrackRef.current?.setAttribute('aria-valuenow', inAria);}
+			const outAria = `${Math.round(shown.outDb)}`;
+			if (textCacheRef.current.outAria !== outAria) {textCacheRef.current.outAria = outAria; outTrackRef.current?.setAttribute('aria-valuenow', outAria);}
+			setText('up', upTextRef.current, `Up ${stale && shown.up < 0.05 ? '—' : `+${shown.up.toFixed(1)}dB`}`);
+		}
+		// Clip/gate are state indicators, not numerics: immediate,
+		// but only touch the DOM when the state actually flips.
+		const clipClass = clsx(styles.paramClipText, !stale && live?.clip && styles.paramClip);
+		if (clipRef.current != null && textCacheRef.current.clipClass !== clipClass) {
+			textCacheRef.current.clipClass = clipClass;
+			clipRef.current.className = clipClass;
 		}
 		if (gateRef.current != null) {
 			const open = stale ? null : (live?.gateOpen ?? null);
 			setText('gate', gateRef.current, open == null ? '○' : open ? '● OPEN' : '○ CLOSED');
-			gateRef.current.className = open ? styles.paramGateOpen : '';
+			const gateClass = clsx(styles.paramGateText, open && styles.paramGateOpen);
+			if (textCacheRef.current.gateClass !== gateClass) {
+				textCacheRef.current.gateClass = gateClass;
+				gateRef.current.className = gateClass;
+			}
 		}
 		// Operating point + short trail on the transfer curve.
 		if (opPointRef.current != null) {
@@ -1982,12 +2100,12 @@ function BuiltinHero(props: {
 						<span ref={grTrackRef} className={styles.paramGrTrack} role="meter" aria-label="Gain reduction" aria-valuemin={-grScale} aria-valuemax={0} aria-valuenow={0}>
 							<span ref={grFillRef} className={styles.paramGrFill} style={{transform: 'scaleX(0)'}} />
 						</span>
-						<span ref={grTextRef}>—</span>
+						<span ref={grTextRef} className={styles.paramGrText}>—</span>
 					</>
 				)}
-				{props.kind === 'limiter' && <span ref={upTextRef}>Up —</span>}
-				{props.kind === 'limiter' && <span ref={clipRef}>CLIP</span>}
-				{props.kind === 'gate' && <span ref={gateRef}>○</span>}
+				{props.kind === 'limiter' && <span ref={upTextRef} className={styles.paramUpText}>Up —</span>}
+				{props.kind === 'limiter' && <span ref={clipRef} className={styles.paramClipText}>CLIP</span>}
+				{props.kind === 'gate' && <span ref={gateRef} className={styles.paramGateText}>○</span>}
 			</div>
 		</div>
 	);
@@ -2119,6 +2237,7 @@ export function ChannelStrip(props: ChannelStripProps) {
 	const renameCancelledRef = useRef(false);
 	const [shellFilter, setShellFilter] = useState<string | null>(null);
 	const [warningsOpen, setWarningsOpen] = useState(false);
+	const [busInputMenu, setBusInputMenu] = useState<{x: number; y: number} | null>(null);
 	// Built-in editors are independent floating windows, unified with
 	// external VST3 editors: several stay open at once, no backdrop,
 	// the mixer stays operable, clicking an open slot raises its
@@ -2294,7 +2413,8 @@ export function ChannelStrip(props: ChannelStripProps) {
 			</div>
 
 			<div className={clsx((props.dimmed || props.inactive) && styles.dimmed)} data-flx="voice.mixer.strip.sections">
-				{props.inputPreamp == null && <div className={styles.preampSpacer} aria-hidden="true" />}
+				{props.inputPreamp == null && props.kind === 'master' && <MasterLatencyReadout info={props.masterLatency} ioDetect={props.masterIoDetect} />}
+				{props.inputPreamp == null && props.kind !== 'master' && <div className={styles.preampSpacer} aria-hidden="true" />}
 				{props.inputPreamp != null && (
 					<PreampControl
 						percent={props.inputPreamp.percent}
@@ -2487,9 +2607,23 @@ export function ChannelStrip(props: ChannelStripProps) {
 						) : (
 							<div className={styles.ioRow} title={`入力: ${props.ioInput}`} data-flx="voice.mixer.strip.io-input">
 								<span className={styles.ioTag} data-flx="voice.mixer.strip.io-tag">IN</span>
-								{props.ioInputSelector ?? (
+								{props.busInputs != null ? (
+									<button
+										type="button"
+										className={styles.ioInputButton}
+										aria-haspopup="dialog"
+										aria-expanded={busInputMenu != null}
+										aria-label={`${props.name} バス入力を変更（現在: ${props.ioInput}）`}
+										title="バス入力: 送り元を選択（複数可、変更は即時反映）"
+										onClick={(event) => setBusInputMenu(busInputMenu != null ? null : anchorFor(event.currentTarget, 224, 360))}
+										data-flx="voice.mixer.strip.bus-input-select"
+									>
+										<span className={styles.ioInputButtonText}>{props.ioInput}</span>
+										<span aria-hidden="true">▾</span>
+									</button>
+								) : (props.ioInputSelector ?? (
 									<span className={styles.ioName} data-flx="voice.mixer.strip.io-name">{props.ioInput}</span>
-								)}
+								))}
 							</div>
 						)}
 						<div className={styles.ioRow} data-flx="voice.mixer.strip.io-output">
@@ -2497,7 +2631,7 @@ export function ChannelStrip(props: ChannelStripProps) {
 							{props.ioOutputOptions != null && props.onIoOutputChange != null ? (
 								<select
 									className={styles.miniSelect}
-									aria-label={`${props.name} 送り先バス`}
+									aria-label={`${props.name} 送り先`}
 									value={props.ioOutputValue}
 									onChange={(event) => props.onIoOutputChange?.(event.target.value, (event.nativeEvent as MouseEvent).altKey ? ((event.nativeEvent as MouseEvent).shiftKey ? 'selected' : 'all') : undefined)}
 									data-flx="voice.mixer.strip.io-output-select"
@@ -2509,7 +2643,7 @@ export function ChannelStrip(props: ChannelStripProps) {
 									))}
 								</select>
 							) : (
-								<span className={styles.ioName} title={props.kind === 'master' ? 'Master OUT: ボイスチャンネル音声（マイクテスト返し）' : props.ioOutputText} data-flx="voice.mixer.strip.io-name">
+								<span className={styles.ioName} title={props.kind === 'master' ? 'Master OUT: Fluxerボイスチャンネル＋Discordボイス（マイクテスト返しも同信号）' : props.ioOutputText} data-flx="voice.mixer.strip.io-name">
 									{props.ioOutputText ?? '—'}
 								</span>
 							)}
@@ -2644,6 +2778,33 @@ export function ChannelStrip(props: ChannelStripProps) {
 			)}
 
 
+			{busInputMenu != null && props.busInputs != null && (
+				<>
+					<button type="button" className={styles.popoverBackdrop} aria-label="バス入力一覧を閉じる" onClick={() => setBusInputMenu(null)} data-flx="voice.mixer.strip.bus-input-backdrop" />
+					<div className={styles.slotMenu} role="dialog" aria-label={`${props.name} バス入力`} style={{left: busInputMenu.x, top: busInputMenu.y}} onKeyDown={(e) => menuKeyDown(e, () => setBusInputMenu(null))} data-flx="voice.mixer.strip.bus-input-menu">
+						<div className={styles.popoverTitle}>{props.name} IN</div>
+						{props.busInputs.map((candidate) => (
+							<label
+								key={candidate.id}
+								className={styles.busInputItem}
+								title={candidate.loopPath != null ? `フィードバック循環: ${candidate.loopPath}（割当保持・実効ゲイン上限${FEEDBACK_LOOP_GAIN_CAP_DB}dB）` : candidate.name}
+								data-flx="voice.mixer.strip.bus-input-item"
+							>
+								<input
+									type="checkbox"
+									checked={candidate.checked}
+									aria-label={`${candidate.name} を ${props.name} へ入力`}
+									onChange={(event) => props.onBusInputToggle?.(candidate.id, event.target.checked)}
+									data-flx="voice.mixer.strip.bus-input-checkbox"
+								/>
+								<span className={styles.slotName}>{candidate.name}</span>
+								{candidate.mainOutput === true && <span className={styles.slotState}>OUT</span>}
+								{candidate.loopPath != null && <span className={styles.slotState} aria-label="フィードバック循環">!</span>}
+							</label>
+						))}
+					</div>
+				</>
+			)}
 			{insertPicker != null && (
 				<>
 					<button type="button" className={styles.popoverBackdrop} aria-label="プラグイン一覧を閉じる" onClick={() => setInsertPicker(null)} data-flx="voice.mixer.strip.insert-picker-backdrop" />
@@ -2664,7 +2825,7 @@ export function ChannelStrip(props: ChannelStripProps) {
 										<div key={choice.id}>
 											{header != null && <div className={styles.pluginCategory}>{header}</div>}
 											<button type="button" role="option" aria-selected="false" className={styles.pluginItem} disabled={choice.disabled} title={choice.reason ?? choice.name} onClick={() => {
-												if (choice.isShellGroup) {setShellFilter(choice.groupKey ?? null); setPluginQuery(''); return;} else if (choice.retryScan) {props.onScanPlugins?.(); return;} else if (insertPicker.mode === 'replace') props.onReplaceInsert?.(insertPicker.index, choice.id);
+												if (choice.isShellGroup) {setShellFilter(choice.groupKey ?? null); setPluginQuery(''); return;} else if (choice.retryScan) {props.onScanPlugins?.(true); return;} else if (insertPicker.mode === 'replace') props.onReplaceInsert?.(insertPicker.index, choice.id);
 												else props.onInsertPlugin?.(insertPicker.index, choice.id);
 												setInsertPicker(null);
 											}} data-flx="voice.mixer.strip.insert-picker-item">
@@ -2679,7 +2840,7 @@ export function ChannelStrip(props: ChannelStripProps) {
 						</div>
 						{props.pluginCatalogError != null && <p className={styles.cycleWarning} role="alert">{props.pluginCatalogError}</p>}
 						<div className={styles.popoverRow}>
-							<button type="button" className={styles.miniButton} disabled={props.pluginCatalogLoading} onClick={() => props.onScanPlugins?.()}>{props.pluginCatalogLoading ? '…' : '↻'}</button>
+							<button type="button" className={styles.miniButton} disabled={props.pluginCatalogLoading} onClick={() => props.onScanPlugins?.(true)}>{props.pluginCatalogLoading ? '…' : '↻'}</button>
 							<button type="button" className={styles.miniButton} onClick={() => setInsertPicker(null)}>閉じる</button>
 						</div>
 					</div>
@@ -2988,7 +3149,9 @@ export interface MixerStripBankProps<P extends MixerProfileLike> {
 	levels: MixerLevels | null;
 	engineRunning?: boolean | null;
 	silenceSilent?: boolean;
+	/** Legacy headline-only latency; prefer `latency`. */
 	latencyMs?: number | null;
+	latency?: MixerLatencyInfo | null;
 	fillHeight?: boolean;
 	onEdit: MixerEdit<P>;
 }
@@ -3124,7 +3287,8 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 
 	// Input enumeration for the I/O selectors (same preload API as the
 	// スタジオ settings tab). Fetched when the bank mounts (panel/tab
-	// opened) and on ↻; failures keep the saved selection untouched.
+	// opened) and from the master-top I/O検出 button (the single
+	// detection entry point); failures keep the saved selection.
 	const [shareInputs, setShareInputs] = useState<Array<MixerShareInput> | null>(null);
 	const [shareInputsError, setShareInputsError] = useState<string | null>(null);
 	const [shareInputsLoading, setShareInputsLoading] = useState(false);
@@ -3211,12 +3375,14 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 		for (const strip of draft.strips) if (hit(strip.sourceId)) strip[kind] = value;
 		for (const bus of draft.buses) if (hit(bus.id)) bus[kind] = value;
 	}, true);
-	const scanPlugins = useCallback(async () => {
-		const api = (window as unknown as {fluxerStudio?: {scanVst3?: (f: Array<string>) => Promise<unknown>}}).fluxerStudio;
+	const scanPlugins = useCallback(async (explicit = false) => {
+		const api = (window as unknown as {fluxerStudio?: {scanVst3?: (f: Array<string>, mode?: unknown) => Promise<unknown>}}).fluxerStudio;
 		if (api?.scanVst3 == null) {setPluginError('VST3スキャンはデスクトップ版でのみ利用できます。内蔵プラグインは追加できます。'); setPluginScanned(true); return;}
 		setPluginLoading(true);
 		try {
-			const raw = await api.scanVst3([]);
+			// Scan cache is authoritative: opening the picker reads
+			// the cache only; ↻ / retry click is the explicit rescan.
+			const raw = await api.scanVst3([], explicit ? 'explicit' : undefined);
 			const list = Array.isArray(raw) ? raw.filter((x): x is FoundPluginLike => x != null && typeof x === 'object' && typeof (x as FoundPluginLike).name === 'string' && typeof (x as FoundPluginLike).path === 'string') : [];
 			setPluginCatalog(list); setPluginError(null);
 		} catch (e) { setPluginError(`VST3スキャンに失敗しました: ${e instanceof Error ? e.message : String(e)}`); }
@@ -3295,7 +3461,7 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 					groupKey: pl.isWaveShell ? pl.path : undefined,
 					disabled: false,
 					scanError: pl.scanError ?? undefined,
-					retryScan: pl.isWaveShell === true && pl.classId == null && pl.scanError != null,
+					retryScan: pl.classId == null && pl.scanError != null,
 					reason: (pl.scanError ? `${pl.scanError}${pl.scanDiagnostics ? ` [診断: ${pl.scanDiagnostics}]` : ''}` : undefined) ?? (isBlacklistedMemo(pl) ? 'ブラックリスト登録済み（選択すると解除して再試行します。シェル全体は有効）' : (pl.authorization?.guidance ?? undefined)),
 				};
 			})
@@ -3319,7 +3485,7 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 	const shareInputNote =
 		shareInputsError ??
 		(shareInputs != null && shareInputs.length === 0 && !shareInputsLoading
-			? '入力が未検出です。↻で再検出するか、設定＞スタジオで検出してください（現在の入力は保持されます）。'
+			? '入力が未検出です。マスター上部のI/O検出を押してください（現在の入力は保持されます）。'
 			: null);
 
 	const narrow = settings.mixerNarrow === true;
@@ -3342,7 +3508,7 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 		...profile.buses.map((bus) => [bus.id, bus.name] as const),
 		...profile.sources.map((source) => [source.id, source.name] as const),
 	]);
-	const nameOf = (id: string) => nameById.get(id) ?? DESTINATION_LABELS[id] ?? id;
+	const nameOf = (id: string) => nameById.get(id) ?? id;
 
 	const vst3Slots = profile.voiceFx.vst3Slots ?? [];
 	const makeEmptySlot = () => ({id: `empty-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`, name: '', enabled: false, bypassed: true, classId: null, path: '', stateBase64: null, builtinKind: null, builtinParams: undefined, empty: true});
@@ -3410,7 +3576,7 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 		pluginCatalogLoading: pluginLoading,
 		pluginCatalogError: pluginError,
 		pluginCatalogScanned: pluginScanned,
-		onScanPlugins: () => void scanPlugins(),
+		onScanPlugins: (explicit?: boolean) => void scanPlugins(explicit === true),
 		onInsertPlugin: (index: number, choiceId: string) => {
 			const slot = makeSlot(choiceId);
 			if (slot == null) {
@@ -3526,38 +3692,45 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 	const mainOutputOptions = [
 		{value: '', label: '—'},
 		...profile.buses.map((bus) => ({value: bus.id, label: bus.name})),
-		...DESTINATION_IDS.map((id) => ({value: id, label: DESTINATION_LABELS[id] as string})),
+		...MIXER_DESTINATION_CHOICES.map((choice) => ({value: choice.id, label: choice.name})),
 	];
-	/** Retarget/create/remove the main-output route for each fromId. */
-	const setMainOutput = (fromIds: Array<string>, toId: string) =>
+	/**
+	 * Retarget/create/remove the main-output route for each fromId.
+	 * `value` is an encoded destination (bus id, or
+	 * "master-in:<final>" / direct destination); the final
+	 * destination is exactly what the user picked, never derived
+	 * from the strip kind.
+	 */
+	const setMainOutput = (fromIds: Array<string>, value: string) =>
 		edit((draft) => {
+			const target = value === '' ? null : decodeRouteDestination(value);
+			if (value !== '' && target == null) return;
 			for (const fromId of fromIds) {
 				const main = draft.routes.find((r) => r.fromId === fromId && r.mainOutput === true);
-				if (toId === '') {
+				if (target == null) {
 					if (main) main.mainOutput = false;
 					continue;
 				}
 				const existingSend = draft.routes.find(
-					(r) => r.fromId === fromId && r.toId === toId && r !== main,
+					(r) => r.fromId === fromId && r !== main && sameRouteDestination(r, target),
 				);
 				if (main) {
 					// Promoting a send target: drop the duplicate send,
 					// retarget the main route (gain/enabled preserved).
 					if (existingSend) draft.routes = draft.routes.filter((r) => r !== existingSend);
-					main.toId = toId;
-					main.masterDestination =
-						toId === MASTER_IN_ID ? defaultMasterDestination(fromId) : undefined;
+					main.toId = target.toId;
+					main.masterDestination = target.masterDestination;
 					main.enabled = true;
 				} else if (existingSend) {
 					existingSend.mainOutput = true;
 					existingSend.enabled = true;
 				} else {
 					draft.routes.push({
-						id: `route-${fromId}-${toId}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+						id: `route-${fromId}-${value}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
 						fromId,
-						toId,
-						...(toId === MASTER_IN_ID
-							? {masterDestination: defaultMasterDestination(fromId)}
+						toId: target.toId,
+						...(target.masterDestination != null
+							? {masterDestination: target.masterDestination}
 							: {}),
 						enabled: true,
 						gainDb: 0,
@@ -3569,9 +3742,18 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 				}
 			}
 		}, true);
-	const ioOutputHandlers = (fromId: string) => ({
-		ioOutputValue: mainRouteFor(fromId)?.toId ?? '',
-		ioOutputOptions: mainOutputOptions,
+	const ioOutputHandlers = (fromId: string) => {
+		const main = mainRouteFor(fromId);
+		const value = main == null ? '' : encodeRouteDestination(main);
+		return {
+		ioOutputValue: value,
+		// An unset/invalid stored final destination stays visible
+		// as Out·未設定 (sends nowhere) instead of being silently
+		// shown as a Voice/Live route it is not.
+		ioOutputOptions:
+			value !== '' && !mainOutputOptions.some((option) => option.value === value)
+				? [...mainOutputOptions, {value, label: routeDestinationLabel(main as MixerRouteLike, nameOf)}]
+				: mainOutputOptions,
 		onIoOutputChange: (toId: string, scope?: 'all' | 'selected') =>
 			setMainOutput(
 				scope == null
@@ -3581,7 +3763,8 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 						),
 				toId,
 			),
-	});
+		};
+	};
 	/** Input monitor (I): a post-fader route to local-monitor. */
 	const monitorHandlers = (fromId: string) => {
 		const route = monitorRouteFor(fromId);
@@ -3597,6 +3780,10 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 							r.mainOutput !== true,
 					);
 					if (existing) {
+						// Canonicalize a legacy direct monitor route:
+						// the cue always passes the master now.
+						existing.toId = MASTER_IN_ID;
+						existing.masterDestination = 'local-monitor';
 						existing.enabled = on;
 						existing.muted = false;
 					} else if (on) {
@@ -3630,13 +3817,21 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 								route.toId,
 							)
 						: null;
-				const destKnown =
-					profile.sources.some((source) => source.id === route.toId) ||
-					profile.buses.some((bus) => bus.id === route.toId) ||
-					DESTINATION_IDS.includes(route.toId);
+				const destKnown = routeDestinationKnown(
+					route,
+					new Set([
+						...profile.sources.map((source) => source.id),
+						...profile.buses.map((bus) => bus.id),
+					]),
+				);
 				return {
 				routeId: route.id,
-				destName: destKnown ? nameOf(route.toId) : `⚠ 送り先なし (${route.toId})`,
+				// The send slot names where it actually goes
+				// (Out·Voice / Out·Live /
+				// Out·Monitor), never a bare "Out".
+				destName: destKnown
+					? routeDestinationLabel(route, nameOf)
+					: `⚠ 送り先なし (${routeDestinationLabel(route, nameOf)})`,
 				destMissing: !destKnown,
 				gainDb: route.gainDb,
 				loopPath: loop?.map((id) => nameOf(id)).join(' → '),
@@ -3660,13 +3855,19 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 		// gain-capped), it is never disabled for being an output/cycle.
 		const candidates = [
 			...profile.buses.map((bus) => ({id: bus.id, name: `${bus.name}バス`})),
-			...DESTINATION_IDS.map((id) => ({id, name: DESTINATION_LABELS[id] as string})),
+			...MIXER_DESTINATION_CHOICES.map((choice) => ({id: choice.id, name: choice.name})),
 		];
 		return candidates.map((candidate) => {
-			if (profile.routes.some((route) => route.fromId === fromId && route.toId === candidate.id)) {
+			const target = decodeRouteDestination(candidate.id);
+			if (
+				target != null &&
+				profile.routes.some(
+					(route) => route.fromId === fromId && sameRouteDestination(route, target),
+				)
+			) {
 				return {...candidate, disabled: true, reason: 'exists'};
 			}
-			const loop = feedbackLoopPath(profile.routes, fromId, candidate.id);
+			const loop = feedbackLoopPath(profile.routes, fromId, target?.toId ?? candidate.id);
 			if (loop != null) {
 				return {
 					...candidate,
@@ -3680,19 +3881,21 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 	};
 
 	const sendHandlers = (fromId: string) => ({
-		onAddSend: (toId: string, scope?: 'all'|'selected') =>
+		onAddSend: (value: string, scope?: 'all'|'selected') =>
 			edit((draft) => {
+				const target = decodeRouteDestination(value);
+				if (target == null) return;
 				const fromIds = scope == null ? [fromId] : [...draft.strips.map((x) => x.sourceId), ...draft.buses.map((x) => x.id)].filter((id) => scope === 'all' || selectedIds.has(id));
 				for (const fid of fromIds) {
-				if (draft.routes.some((route) => route.fromId === fid && route.toId === toId)) continue;
+				if (draft.routes.some((route) => route.fromId === fid && sameRouteDestination(route, target))) continue;
 				// Loop-closing sends are kept as user intent (warned +
 				// gain-capped), never rejected or auto-disabled.
 				// A newly created send always starts silent (-inf).
 				draft.routes.push({
-					id: `route-${fid}-${toId}-${Date.now()}-${Math.random().toString(36).slice(2,6)}`,
+					id: `route-${fid}-${value}-${Date.now()}-${Math.random().toString(36).slice(2,6)}`,
 					fromId: fid,
-					toId,
-					...(toId === MASTER_IN_ID ? {masterDestination: defaultMasterDestination(fid)} : {}),
+					toId: target.toId,
+					...(target.masterDestination != null ? {masterDestination: target.masterDestination} : {}),
 					enabled: true,
 					gainDb: -60,
 					followMainPan: false,
@@ -3710,18 +3913,32 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 			edit((draft) => {
 				draft.routes = draft.routes.filter((route) => route.id !== routeId);
 			}, true),
-		onReplaceSend: (routeId: string, toId: string) =>
+		onReplaceSend: (routeId: string, value: string) =>
 			edit((draft) => {
+				const target = decodeRouteDestination(value);
 				const route = draft.routes.find((candidate) => candidate.id === routeId);
-				if (route == null || draft.routes.some((r) => r.id !== routeId && r.fromId === fromId && r.toId === toId)) return;
-				route.toId = toId;
-				route.masterDestination =
-					toId === MASTER_IN_ID ? defaultMasterDestination(fromId) : undefined;
+				if (target == null || route == null || draft.routes.some((r) => r.id !== routeId && r.fromId === fromId && sameRouteDestination(r, target))) return;
+				route.toId = target.toId;
+				route.masterDestination = target.masterDestination;
 			}, true),
 	});
 
+
+	const masterLatency: MixerLatencyInfo | null = (() => {
+		const base = props.latency ?? (props.latencyMs != null ? {estimatedMs: props.latencyMs, pluginMs: null, compensationMs: null} : null);
+		if (base == null || base.pluginBreakdown || !base.pluginSlots?.length) return base;
+		const nameBySlot = new Map<string, string>([
+			...(profile.voiceFx.vst3Slots ?? []).map((slot) => [slot.id, slot.name || 'プラグイン'] as const),
+			...(profile.masterInserts ?? []).map((slot) => [slot.id, `Master ${slot.name || 'プラグイン'}`] as const),
+		]);
+		const parts = base.pluginSlots
+			.filter((slot) => slot.latencySamples > 0 || slot.failed)
+			.map((slot) => `${nameBySlot.get(slot.slotId) ?? 'プラグイン'} ${(slot.latencySamples / 48).toFixed(1)}ms${slot.failed ? '（失敗・バイパス）' : ''}`);
+		return parts.length > 0 ? {...base, pluginBreakdown: parts.join('／')} : base;
+	})();
+
 	const engineLine =
-		props.engineRunning == null ? '—' : props.engineRunning ? `●${props.latencyMs != null ? ` ${props.latencyMs.toFixed(1)}ms` : ''}` : '○';
+		props.engineRunning == null ? '—' : props.engineRunning ? '●' : '○';
 	const silenceLine = props.silenceSilent ? '無音（ASIO排他／未再生の可能性）' : null;
 
 	const moveStrip = (index: number, direction: -1 | 1) =>
@@ -3803,19 +4020,6 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 
 				// I/O input selector: voice = mic capture device, DAW =
 				// ①②③ three-group select. Other strips keep plain text.
-				const refreshButton = (
-					<button
-						type="button"
-						className={styles.miniButton}
-						disabled={shareInputsLoading}
-						aria-label={`${name} 入力一覧を再検出`}
-						title="入力デバイス／出力デバイスのループバック／アプリ出力を再検出"
-						onClick={() => void loadShareInputs()}
-						data-flx="voice.mixer.strip.io-input-refresh"
-					>
-						{shareInputsLoading ? '…' : '↻'}
-					</button>
-				);
 				let ioInputSelector: ReactNode = undefined;
 				let ioInputNote: string | undefined = undefined;
 				if (isVoice) {
@@ -3871,7 +4075,6 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 									</option>
 								))}
 							</select>
-							{refreshButton}
 						</>
 					);
 				} else if (isDaw) {
@@ -3991,7 +4194,6 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 									</optgroup>
 								))}
 							</select>
-							{refreshButton}
 						</>
 					);
 				}
@@ -4104,6 +4306,8 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 				};
 				const busLevels: Array<number | null> =
 					levels == null ? (bus.id === 'voice-bus' ? [null] : [null, null]) : busMeterFeed(levels);
+				const busInputs = busInputCandidates(profile, bus.id);
+				const busInputSummary = busInputs.filter((candidate) => candidate.checked);
 				return (
 					<ChannelStrip
 						key={bus.id}
@@ -4125,7 +4329,22 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 						sendSlotCount={sendSlotCountFor(bus.id)}
 						sendDestinations={destinationsFor(bus.id)}
 						{...sendHandlers(bus.id)}
-						ioInput={bus.name}
+						ioInput={busInputSummary.length === 0 ? '—' : busInputSummary.map((candidate) => candidate.name).join(' + ')}
+						busInputs={busInputs}
+						onBusInputToggle={(fromId, checked) =>
+							edit((draft) => {
+								setBusInput(
+									draft.routes,
+									fromId,
+									bus.id,
+									checked,
+									() => `route-${fromId}-${bus.id}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+								);
+							}, true)
+						}
+						warnings={busInputs
+							.filter((candidate) => candidate.checked && candidate.loopPath != null)
+							.map((candidate) => `フィードバック循環中: ${candidate.loopPath}（割当保持・実効上限 ${FEEDBACK_LOOP_GAIN_CAP_DB}dB、センドでミュート可）`)}
 						{...ioOutputHandlers(bus.id)}
 						{...monitorHandlers(bus.id)}
 						stateLines={[
@@ -4165,13 +4384,24 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 				kind="master"
 				dimmed={anySolo && settings.masterSoloSafe === false}
 				showSends={false}
+				masterLatency={masterLatency}
+				masterIoDetect={{
+					loading: shareInputsLoading,
+					counts: shareInputs == null ? null : {
+						inputs: shareInputs.filter((input) => input.group === 'capture').length,
+						outputs: shareInputs.filter((input) => input.group === 'render-loopback').length,
+						apps: shareInputs.filter((input) => input.group === 'process-loopback').length,
+					},
+					error: shareInputsError,
+					onDetect: () => void loadShareInputs(),
+				}}
 				inserts={masterInserts}
 				{...insertHandlers(masterSlots, masterDraftSlots, MASTER_INSERT_CAPACITY)}
 				sends={[]}
 				sendSlotCount={0}
 				sendDestinations={[]}
 				ioInput="MasterIN"
-				ioOutputText="VC"
+				ioOutputText="Fluxer+Discord"
 				stateLines={[engineLine]}
 				gainDb={settings.masterGainDb ?? 0}
 				onGainChange={(masterGainDb) =>
@@ -4202,7 +4432,7 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 					{orphanRoutes.map((route) => (
 						<div key={route.id} data-flx="voice.mixer.orphan-route">
 							<span>
-								{route.fromId} → {nameOf(route.toId)}
+								{route.fromId} → {routeDestinationLabel(route, nameOf)}
 							</span>
 							<button
 								type="button"
