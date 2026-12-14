@@ -486,3 +486,8 @@ summary.sectionTitle {
 .saveState { width: 1rem; text-align: center; }
 .toggle { min-width: 4.75rem; }
 .body > details, .bottomContent, .warningsPopover { scrollbar-gutter: stable; }
+
+/* Fixed-width badge/numeric readouts: no header/meter shift when
+   counts or digits change. */
+.warningBadge { flex: none; width: 1.625rem; box-sizing: border-box; padding-inline: 0; }
+.meterValue { width: 5.5rem; }
