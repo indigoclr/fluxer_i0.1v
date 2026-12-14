@@ -141,6 +141,8 @@ interface DiscordBotStateInfo {
 	voiceStatus?: 'idle' | 'connecting' | 'ready' | 'disconnected' | 'error';
 	voiceError?: string | null;
 	memberSync?: 'gateway' | 'rest';
+	messageContentEnabled?: boolean;
+	guildMembersEnabled?: boolean;
 	sending: boolean;
 	receiving?: boolean;
 	receivedBytes?: number;
@@ -340,8 +342,51 @@ const listeners = new Set<() => void>();
 let modeOpen = false;
 let modeTarget: DiscordModeTarget = {guildId: null, channelId: null, kind: null};
 let notifications: Array<DiscordNotificationInfo> = [];
-let unreadCount = 0;
+/**
+ * Location badges live in the module store, not component state:
+ * closing/reopening Discord mode (screen unmount) must retain
+ * server/category/channel/DM/voice badges until that exact
+ * target is opened. Opening the mode alone clears nothing but
+ * the startup-history count.
+ */
+let unreadByChannel: DiscordUnreadMap = new Map();
+let historyUnreadCount = 0;
+/** Destination currently open on screen (badge suppression). */
+let openDestination: {channelId: string | null; dmAuthorId: string | null} = {
+	channelId: null,
+	dmAuthorId: null,
+};
 let toast: DiscordNotificationInfo | null = null;
+
+function totalUnreadCount(): number {
+	let total = historyUnreadCount;
+	for (const entry of unreadByChannel.values()) total += entry.count;
+	return total;
+}
+
+/** Clear only the opened channel/voice/thread badge. */
+function clearChannelBadge(channelId: string): void {
+	const next = clearDiscordUnread(unreadByChannel, channelId);
+	if (next !== unreadByChannel) {
+		unreadByChannel = next;
+		emit();
+	}
+}
+/** Clear only the opened DM author's badge. */
+function clearDmBadge(authorId: string): void {
+	const next = clearDiscordDmUnread(unreadByChannel, authorId);
+	if (next !== unreadByChannel) {
+		unreadByChannel = next;
+		emit();
+	}
+}
+/** Clear only the guild-level (server added) badge for a guild. */
+function clearGuildBadge(guildId: string): void {
+	clearChannelBadge(`guild:${guildId}`);
+}
+function setOpenDestination(channelId: string | null, dmAuthorId: string | null): void {
+	openDestination = {channelId, dmAuthorId};
+}
 let toastTimer: number | null = null;
 let subscribed = false;
 
@@ -359,7 +404,13 @@ export function openDiscordMode(target?: Partial<DiscordModeTarget>): void {
 			settings: target.settings ?? false,
 		};
 	}
-	unreadCount = 0;
+	// Opening the mode clears only the startup-history count and,
+	// when a jump target is given, that target's badge. Every
+	// other location badge is retained.
+	historyUnreadCount = 0;
+	if (target?.channelId != null) {
+		unreadByChannel = clearDiscordUnread(unreadByChannel, target.channelId);
+	}
 	toast = null;
 	emit();
 }
@@ -393,11 +444,42 @@ export function closeDiscordMode(): void {
 	emit();
 }
 
-function pushNotification(notification: DiscordNotificationInfo): void {
+function pushNotification(notification: DiscordNotificationInfo, history = false): void {
 	if (notifications.some((entry) => entry.id === notification.id)) return;
 	notifications = [notification, ...notifications].slice(0, 50);
+	if (history) {
+		// Startup history: button count + toast only; location
+		// badges are for live events (history may be stale).
+		if (!modeOpen) historyUnreadCount += 1;
+	} else {
+		// Live event: badge its exact location (server rail via
+		// guildId, category/channel/voice via channelId, DM row
+		// via authorId) unless that destination is open now.
+		const isOpenDestination =
+			modeOpen &&
+			((notification.channelId != null && notification.channelId === openDestination.channelId) ||
+				(notification.kind === 'dm' &&
+					notification.authorId != null &&
+					notification.authorId === openDestination.dmAuthorId));
+		if (!isOpenDestination) {
+			if (notification.channelId != null) {
+				unreadByChannel = addDiscordUnread(
+					unreadByChannel,
+					notification.channelId,
+					notification.guildId,
+					notification.kind === 'dm' ? notification.authorId ?? null : null,
+				);
+			} else if (notification.guildId != null) {
+				unreadByChannel = addDiscordUnread(
+					unreadByChannel,
+					`guild:${notification.guildId}`,
+					notification.guildId,
+					null,
+				);
+			}
+		}
+	}
 	if (!modeOpen) {
-		unreadCount += 1;
 		toast = notification;
 		if (toastTimer != null) window.clearTimeout(toastTimer);
 		toastTimer = window.setTimeout(() => {
@@ -425,7 +507,7 @@ function ensureNotificationSubscription(): void {
 				// subscribed (startup auto-login) count as unread and
 				// toast like live ones; pushNotification dedupes ids
 				// already received live.
-				for (const entry of [...recent].reverse()) pushNotification(entry);
+				for (const entry of [...recent].reverse()) pushNotification(entry, true);
 			}
 		})
 		.catch(() => undefined);
@@ -436,6 +518,7 @@ function useDiscordModeStore(): {
 	target: DiscordModeTarget;
 	notifications: Array<DiscordNotificationInfo>;
 	unread: number;
+	unreadByChannel: DiscordUnreadMap;
 	toast: DiscordNotificationInfo | null;
 } {
 	const [, setTick] = useState(0);
@@ -446,7 +529,7 @@ function useDiscordModeStore(): {
 			listeners.delete(listener);
 		};
 	}, []);
-	return {open: modeOpen, target: modeTarget, notifications, unread: unreadCount, toast};
+	return {open: modeOpen, target: modeTarget, notifications, unread: totalUnreadCount(), unreadByChannel, toast};
 }
 
 // ---------------------------------------------------------------------------
@@ -636,7 +719,7 @@ function formatMessageDay(iso: string): string {
 
 function DiscordModeScreen() {
 	const api = getDiscordModeApi();
-	const {target, notifications: noticeList} = useDiscordModeStore();
+	const {target, notifications: noticeList, unreadByChannel} = useDiscordModeStore();
 	const [bot, setBot] = useState<DiscordBotStateInfo | null>(null);
 	const [hasToken, setHasToken] = useState<boolean | null>(null);
 	const [guilds, setGuilds] = useState<Array<DiscordGuildInfo>>([]);
@@ -702,7 +785,6 @@ function DiscordModeScreen() {
 	const [displayVisible, setDisplayVisible] = useState(true);
 	useEffect(() => observeDocumentDynamicDisplay(setDisplayVisible), []);
 	const [dmExpanded, setDmExpanded] = useState(false);
-	const [unreadByChannel, setUnreadByChannel] = useState<DiscordUnreadMap>(new Map());
 	const unreadCounts = useMemo(() => new Map([...unreadByChannel].map(([id, entry]) => [id, entry.count])), [unreadByChannel]);
 	const [emojiPicker, setEmojiPicker] = useState<{mode: 'insert' | 'react'; messageId?: string} | null>(null);
 	const [collapsedCats, setCollapsedCats] = useState<ReadonlySet<string>>(() => {
@@ -720,8 +802,7 @@ function DiscordModeScreen() {
 	// History target: text/thread channel, or the voice channel's own
 	// text chat (Fluxer/Discord voice-channel chat view).
 	useEffect(() => { selTextRef.current = selText || selVoice; }, [selText, selVoice]);
-	const seenNoticeIdsRef = useRef<Set<string> | null>(null);
-	const [settingsCategory, setSettingsCategory] = useState<'connection' | 'operation' | 'invite' | 'notifications' | 'guide'>('connection');
+		const [settingsCategory, setSettingsCategory] = useState<'connection' | 'operation' | 'invite' | 'notifications' | 'guide'>('connection');
 	const [settingsSearch, setSettingsSearch] = useState('');
 	const [tokenDraft, setTokenDraft] = useState('');
 	const [tokenDecryptable, setTokenDecryptable] = useState<boolean | null>(null);
@@ -757,7 +838,12 @@ function DiscordModeScreen() {
 		// main used to return {profile, problems} with no ok, so every
 		// Discord settings save reported failure and kept a stale base.
 		const result = await saveProfilePatch(api, base, next, {source: 'discord'}).catch(() => null);
-		if (result == null) return true;
+		if (result == null) {
+			// No silent success: a thrown/empty save is a failure
+			// and callers roll their UI state back.
+			say('保存に失敗しました（設定は変更されていません）。', false);
+			return false;
+		}
 		if (result.ok) { profileRef.current = result.profile; return true; }
 		say(result.error ?? '保存に失敗しました。', false);
 		return false;
@@ -873,28 +959,17 @@ function DiscordModeScreen() {
 		return () => window.clearInterval(timer);
 	}, [refreshGuild, selGuild, displayVisible]);
 
-	// Unread per channel from live notifications (Fluxer bold + dot +
-	// mention badge). History loaded at startup is not counted.
-	useEffect(() => {
-		if (seenNoticeIdsRef.current == null) {
-			seenNoticeIdsRef.current = new Set(noticeList.map((notice) => notice.id));
-			return;
-		}
-		const fresh = noticeList.filter((notice) => !seenNoticeIdsRef.current!.has(notice.id));
-		for (const notice of fresh) seenNoticeIdsRef.current.add(notice.id);
-		const counted = fresh.filter((notice) => notice.channelId != null && notice.channelId !== selText && notice.channelId !== selVoice && notice.kind !== 'voice' && !(notice.kind === 'dm' && notice.authorId != null && notice.authorId === activeDm));
-		if (counted.length === 0) return;
-		// Badge placement: the entry carries guild + DM author so the
-		// rail / channel row / DM row each show their own total.
-		setUnreadByChannel((previous) => {
-			let next = previous;
-			for (const notice of counted) next = addDiscordUnread(next, notice.channelId!, notice.guildId, notice.authorId ?? null);
-			return next;
-		});
-	}, [noticeList, selText, selVoice, activeDm]);
+	// Location badges are module-store state (retained across
+	// mode open/close); opening a destination clears only it.
 	const clearUnread = useCallback((channelId: string) => {
-		setUnreadByChannel((previous) => clearDiscordUnread(previous, channelId));
+		clearChannelBadge(channelId);
 	}, []);
+	// Tell the store which destination is open so live notices
+	// for it do not badge the row the user is looking at.
+	useEffect(() => {
+		setOpenDestination(selText || selVoice || null, activeDm || null);
+		return () => setOpenDestination(null, null);
+	}, [selText, selVoice, activeDm]);
 	const toggleCategory = useCallback((guildId: string, categoryId: string) => {
 		setCollapsedCats((previous) => {
 			const next = new Set(previous);
@@ -1054,7 +1129,7 @@ function DiscordModeScreen() {
 		}
 	};
 	const openDm = useCallback((memberId: string) => {
-		setUnreadByChannel((previous) => clearDiscordDmUnread(previous, memberId));
+		clearDmBadge(memberId);
 		setCenterOpen(true);
 		setSelMember(memberId);
 		setActiveDm(memberId);
@@ -1133,6 +1208,7 @@ function DiscordModeScreen() {
 	// unless the double-click accessibility setting is on. The
 	// joined channel only opens; another channel moves the Bot.
 	const activateVoice = useCallback((channelId: string, gesture: DiscordVoiceGesture) => {
+		clearChannelBadge(channelId);
 		setSelVoice(channelId);
 		setSelText('');
 		setActiveDm('');
@@ -1158,6 +1234,7 @@ function DiscordModeScreen() {
 	// previous guild never leaks into the next one. Returning to the
 	// guild the Bot is connected in reselects the joined channel.
 	const selectGuild = useCallback((guildId: string) => {
+		clearGuildBadge(guildId);
 		if (guildId === selGuild) { void refreshGuild(guildId); return; }
 		setSelGuild(guildId);
 		setActiveDm('');
@@ -1325,6 +1402,11 @@ function DiscordModeScreen() {
 						data-nav="true" data-discord-context="true" data-flx="discord.mode.sidebar.voice">
 						<SpeakerHighIcon weight="bold" className={styles.channelIcon} aria-hidden="true" />
 						<span className={styles.channelName}>{channel.name}</span>
+						{(unreadCounts.get(channel.id) ?? 0) > 0 && selVoice !== channel.id ? (
+						<span className={styles.mentionBadge} data-flx="discord.mode.sidebar.voice-badge">
+							{(unreadCounts.get(channel.id) ?? 0) > 99 ? '99+' : unreadCounts.get(channel.id)}
+						</span>
+					) : null}
 						{joined ? <span className={styles.joinedBadge}>参加中</span> : occupants.length > 0 ? <span className={styles.occupantCount}>{occupants.length}</span> : null}
 					</button>
 					</Tooltip>
@@ -2009,6 +2091,11 @@ function DiscordModeScreen() {
 							{loggedIn ? ` ／ ログイン中: ${botName}${bot?.botUsername ? `（@${bot.botUsername}）` : ''}` : ' ／ 未ログイン'}
 						</p>
 						<p className={styles.note}>トークンは暗号化保存。再表示・平文・ログなし。表示はオフライン固定。</p>
+						<p className={styles.note} role="status" data-flx="discord.settings.intents">
+							{loggedIn
+								? `インテント: MessageContent ${bot?.messageContentEnabled ? '有効（本文表示可）' : '未許可（本文が空になる場合あり）'} ／ GuildMembers ${bot?.guildMembersEnabled ? '有効（メンバー同期）' : '未許可（REST同期）'}`
+								: 'インテント: ログイン時にMessageContent＋GuildMembersを段階試行し、Portalで承認された組み合わせだけ有効化します。'}
+						</p>
 						<label className={styles.label}>Botトークン
 							<input className={styles.input} type="password" autoComplete="off" placeholder="トークンを貼り付け"
 								value={tokenDraft} onChange={(event) => setTokenDraft(event.target.value)} onKeyDown={submitOnEnter(saveToken)} data-flx="discord.settings.token" />
@@ -2026,7 +2113,8 @@ function DiscordModeScreen() {
 										setBot(result.data);
 										if (result.data.applicationId) {
 											setAppId(result.data.applicationId);
-											await saveDiscordSettings((draft) => { draft.discord.applicationId = result.data?.applicationId ?? null; });
+											const appIdSaved = await saveDiscordSettings((draft) => { draft.discord.applicationId = result.data?.applicationId ?? null; });
+									if (!appIdSaved) setAppId(profileRef.current?.discord.applicationId ?? '');
 										}
 										say(`接続テスト成功: ${result.data.botDisplayName ?? result.data.botUsername ?? 'Bot'}／参加サーバー${result.data.guildCount ?? 0}件`);
 										await refreshAll();
@@ -2047,7 +2135,7 @@ function DiscordModeScreen() {
 							<button type="button" className={styles.button}
 								onClick={() => void saveDiscordSettings((draft) => {
 									draft.discord.applicationId = appId.trim() || null;
-								}).then((ok) => { if (ok) say('保存しました。'); })} data-flx="discord.settings.ids-save">アプリIDを保存</button>
+								}).then((ok) => { if (ok) say('保存しました。'); else setAppId(profileRef.current?.discord.applicationId ?? ''); })} data-flx="discord.settings.ids-save">アプリIDを保存</button>
 						</div>
 						<label className={styles.label}>Discord送信ゲイン（dB）
 							<input className={styles.input} type="number" min={-60} max={12} step={0.5} value={discordGainDb}
@@ -2060,7 +2148,7 @@ function DiscordModeScreen() {
 									if (gainSaveTimerRef.current != null) window.clearTimeout(gainSaveTimerRef.current);
 									gainSaveTimerRef.current = window.setTimeout(() => {
 										gainSaveTimerRef.current = null;
-										void saveDiscordSettings((draft) => { draft.discord.gainDb = value; });
+										void saveDiscordSettings((draft) => { draft.discord.gainDb = value; }).then((ok) => { if (!ok) setDiscordGainDb(profileRef.current?.discord.gainDb ?? 0); });
 									}, 400);
 								}} data-flx="discord.settings.gain" />
 						</label>
@@ -2091,9 +2179,11 @@ function DiscordModeScreen() {
 						<label className={styles.label}>
 							<span><input type="checkbox" checked={notificationsEnabled}
 								onChange={(event) => {
-									setNotificationsEnabled(event.target.checked);
-									void saveDiscordSettings((draft) => { draft.discord.notificationsEnabled = event.target.checked; })
-										.then((ok) => { if (ok) say(event.target.checked ? '通知・自動ログインを有効にしました。' : '通知・自動ログインを止めました（手動ログインは可）。'); });
+									const previousNotifications = notificationsEnabled;
+									const nextNotifications = event.target.checked;
+									setNotificationsEnabled(nextNotifications);
+									void saveDiscordSettings((draft) => { draft.discord.notificationsEnabled = nextNotifications; })
+										.then((ok) => { if (ok) say(nextNotifications ? '通知・自動ログインを有効にしました。' : '通知・自動ログインを止めました（手動ログインは可）。'); else setNotificationsEnabled(previousNotifications); });
 								}} data-flx="discord.settings.notifications-toggle" /> 通知・自動ログイン（バッジ・トースト／起動時ログイン）</span>
 						</label>
 						<p className={styles.note}>通知と自動ログインは同じ設定。OFFで両方停止（手動ログインは可）。参加・送信・投稿は明示操作のみ。切断で自動ログイン抑制。</p>
@@ -2107,7 +2197,7 @@ function DiscordModeScreen() {
 							<li>Bot追加→Reset Tokenをコピー。</li>
 							<li>「接続」に貼付・保存・テスト。</li>
 							<li>「Bot招待」URLでBotをサーバーへ追加。</li>
-							<li>特権インテントは未要求（未承認要求はログイン失敗）。必要ならPortalで有効化。</li>
+							<li>特権インテント（MessageContent／GuildMembers）は段階フォールバックで要求し、Portalで承認された組み合わせだけ有効化（未承認でもログインは失敗しない）。有効状態は接続画面に表示。</li>
 							<li>フレンド・自分のDM・グループDM不可。1:1は同サーバーへのBot DMのみ。</li>
 							<li>一時チャット／サーバーなし。操作は参加＋権限のあるサーバー内のみ。</li>
 						</ol>
