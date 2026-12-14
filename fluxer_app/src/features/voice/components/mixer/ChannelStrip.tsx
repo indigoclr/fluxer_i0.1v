@@ -2695,14 +2695,14 @@ export function ChannelStrip(props: ChannelStripProps) {
 				{props.onInactiveChange != null && (
 					<button type="button" className={clsx(styles.stateButton, props.inactive && styles.offActive)} aria-pressed={props.inactive === true} aria-label={`${props.name} トラックオフ`} title="トラックオフ（無効化）: 音声停止・キャプチャ/処理解放、設定保持。ミュートとは別" onClick={() => props.onInactiveChange?.(props.inactive !== true)} data-flx="voice.mixer.strip.track-off">OFF</button>
 				)}
-				{props.onSoloChange != null && (
+				{(props.onSoloChange != null || props.onSoloSafeChange != null) && (
 					<button
 						type="button"
 						className={clsx(styles.stateButton, styles.soloButton, props.solo && styles.soloActive, props.soloSafe && styles.safeActive)}
-						aria-pressed={props.solo === true}
-						aria-label={`${props.name} ソロ`}
-						title="ソロ（Ctrl+クリック: Solo Safe、Alt+クリック: 全トラック、Alt+Shift+クリック: 選択トラック）"
-						onClick={(e) => {if ((e.ctrlKey || e.metaKey) && props.onSoloSafeChange) props.onSoloSafeChange(props.soloSafe !== true); else if (e.altKey && props.onSoloGesture) props.onSoloGesture(e.shiftKey ? 'selected' : 'all', props.solo !== true); else props.onSoloChange?.(props.solo !== true);}}
+						aria-pressed={props.onSoloChange != null ? props.solo === true : props.soloSafe === true}
+						aria-label={props.onSoloChange != null ? `${props.name} ソロ` : `${props.name} Solo Safe`}
+						title={props.onSoloChange != null ? 'ソロ（Ctrl+クリック: Solo Safe、Alt+クリック: 全トラック、Alt+Shift+クリック: 選択トラック）' : 'Solo Safe（マスターはソロ対象外。ソロ時もマスターを止めない）'}
+						onClick={(e) => {if (props.onSoloChange == null) props.onSoloSafeChange?.(props.soloSafe !== true); else if ((e.ctrlKey || e.metaKey) && props.onSoloSafeChange) props.onSoloSafeChange(props.soloSafe !== true); else if (e.altKey && props.onSoloGesture) props.onSoloGesture(e.shiftKey ? 'selected' : 'all', props.solo !== true); else props.onSoloChange?.(props.solo !== true);}}
 						data-flx="voice.mixer.strip.solo"
 					>
 						S
@@ -2830,7 +2830,7 @@ export function ChannelStrip(props: ChannelStripProps) {
 						<button type="button" role="menuitem" className={styles.menuItem} onClick={(e) => openInsertPicker(insertMenu.index, 'replace', e.currentTarget)}>Replace</button>
 						<button type="button" role="menuitem" className={styles.menuItem} disabled={props.insertAddDisabled} title={props.insertAddDisabled ? '最大16段までです' : undefined} onClick={() => {props.onDuplicateInsert?.(insertMenu.index); setInsertMenu(null);}}>複製</button>
 						<button type="button" role="menuitem" className={styles.menuItem} disabled={insertMenu.index <= 0} onClick={() => {props.onReorderInsert?.(insertMenu.index, insertMenu.index - 1); setInsertMenu(null);}}>Move ↑</button>
-						<button type="button" role="menuitem" className={styles.menuItem} disabled={props.inserts[insertMenu.index + 1] == null || props.inserts[insertMenu.index + 1]?.empty === true} onClick={() => {props.onReorderInsert?.(insertMenu.index, insertMenu.index + 1); setInsertMenu(null);}}>Move ↓</button>
+						<button type="button" role="menuitem" className={styles.menuItem} disabled={props.inserts[insertMenu.index + 1] == null} onClick={() => {props.onReorderInsert?.(insertMenu.index, insertMenu.index + 1); setInsertMenu(null);}}>Move ↓</button>
 					</div>
 				</>
 			)}
@@ -3505,7 +3505,7 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 				edit((draft) => {
 					clearBlacklistForChoice(draft, slot);
 					const target = draftSlots(draft);
-					if (target[index]) target[index] = {...slot, bypassed: target[index].bypassed, enabled: true};
+					if (target[index]) target[index] = {...slot, bypassed: target[index].bypassed, enabled: target[index].enabled};
 				}, true);
 			});
 		},
