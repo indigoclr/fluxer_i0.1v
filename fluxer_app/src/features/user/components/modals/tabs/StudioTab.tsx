@@ -118,6 +118,8 @@ interface Vst3Slot {
 	builtinKind?: 'gate' | 'eq' | 'compressor' | 'limiter' | null;
 	/** Built-in insert parameters (saved in profile/presets). */
 	builtinParams?: Record<string, number | boolean>;
+	/** Empty well placeholder: position kept, engine skips it. */
+	empty?: boolean;
 }
 
 interface StudioSettings {
@@ -2097,15 +2099,15 @@ export default function StudioTab(): React.ReactElement {
 				.toLowerCase()
 				.includes(query);
 		});
-	const vst3SlotCount = profile.voiceFx.vst3Slots.length;
+	const vst3SlotCount = profile.voiceFx.vst3Slots.filter((slot) => slot.empty !== true).length;
 	const addBuiltinInsert = (kind: BuiltinKind): void => {
-		if (profile.voiceFx.vst3Slots.length >= 16) {
+		if (vst3SlotCount >= 16) {
 			setMsg('vst3', '最大16段までです。', false);
 			return;
 		}
 		update((draft) => {
-			if (draft.voiceFx.vst3Slots.length >= 16) return;
-			draft.voiceFx.vst3Slots.push({
+			if (draft.voiceFx.vst3Slots.filter((slot) => slot.empty !== true).length >= 16) return;
+			const newSlot = {
 				id: `slot-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
 				classId: null,
 				name: BUILTIN_NAMES[kind],
@@ -2115,7 +2117,10 @@ export default function StudioTab(): React.ReactElement {
 				stateBase64: null,
 				builtinKind: kind,
 				builtinParams: builtinDefaults(kind),
-			});
+			};
+			const emptyAt = draft.voiceFx.vst3Slots.findIndex((slot) => slot.empty === true);
+			if (emptyAt >= 0) draft.voiceFx.vst3Slots[emptyAt] = newSlot;
+			else draft.voiceFx.vst3Slots.push(newSlot);
 		});
 	};
 	// Reorder moves the whole slot object, so built-in params / VST3 state
@@ -2129,8 +2134,10 @@ export default function StudioTab(): React.ReactElement {
 			const slots = draft.voiceFx.vst3Slots;
 			const clamped = Math.max(0, Math.min(slots.length - 1, target));
 			if (from === clamped || from >= slots.length) return;
-			const [moved] = slots.splice(from, 1);
-			if (moved) slots.splice(clamped, 0, moved);
+			const moved = slots[from]!;
+			slots[from] = slots[clamped]!;
+			slots[clamped] = moved;
+			while (slots.length > 0 && slots[slots.length - 1]?.empty === true) slots.pop();
 		});
 		setMsg('vst3', '直接入力（声）専用インサートを並び替えました。パラメータは保持され、合計レイテンシは再計算されます（内蔵は0ms）。');
 	};
@@ -3386,6 +3393,18 @@ export default function StudioTab(): React.ReactElement {
 					<Note>
 						通話画面下部ミキサーと同一プロファイル・同一ストリップです。信号順序（直接入力＝声ストリップのみ）: 入力→入力プリアンプ→インサートチェーン（内蔵/VST3混在）→Preセンド→ミュート→フェーダー→Postセンド→出力プリアンプ→出力。音声処理（内蔵インサート＋VST3チェーン）は直接入力（声）専用で、DAW共有／アプリ音声／バス／マスターには処理チェーンも処理設定もありません（プリアンプ・フェーダー・パン・ミュート・ソロ・ルーティング・センド、マスターはトリムのみ。インサート欄自体が表示されません）。プリアンプは内蔵・常設（0〜200%、100%がユニティ。入力/バスは入出力両方、マスターは出力のみ）で、出力プリアンプはメイン出力のみをトリムしセンドレベルは変わりません。ゲートは常設ではなく直接入力専用チェーンの内蔵インサートです。下の直接入力（声）専用インサートチェーンで内蔵ゲートを追加し、任意の位置へ並び替えて使います。変更は自動保存で即時エンジンへ反映されます。メーターは声バス／Liveバス（L/R）計測による近似です。
 					</Note>
+					<Note>説明はこの設定内だけに集約しています。通話画面・Discordモード・ミキサー等のアクティブUIはラベル・値・状態のみで、警告は「!」バッジ（件数付き）に格納され、開いたときだけ本文が読めます（レイアウトは圧迫されません）。インサートはクリックしたスロット位置（A〜J、容量16）にそのまま入り、最上部へ勝手に移動しません。外す（No Insert）と空きウェルが残り、位置は保持されます。内蔵プラグイン（EQ／コンプ／リミッター／ゲート）のパラメータはミキサー内でスロットをクリックして編集でき、保存・Undo対象です。VST3はミキサーからエディタ起動・バイパス・無効化ができます。グループフェーダーはオフセット保持で連動し、限界では全体が止まります。Ctrlを押しながら操作するとクラッチ（そのフェーダーのみ）になります。Preセンドは青表示、FMPはFollow Main Panです。</Note>
+					<div className={styles.row}>
+						<label>Pan Depth（中央減衰）
+							<select value={String(profile.settings.panDepthDb ?? 0)} onChange={(e) => update((draft) => {draft.settings.panDepthDb = Number(e.target.value);}, true)}>
+								<option value="-2.5">-2.5 dB</option>
+								<option value="-3">-3 dB（新規既定）</option>
+								<option value="-4.5">-4.5 dB</option>
+								<option value="-6">-6 dB</option>
+								<option value="0">0 dB（旧バランス則）</option>
+							</select>
+						</label>
+					</div>
 					<div className={styles.row}><Btn onClick={undo} disabled={!historyRef.current.canUndo}>↩ 元に戻す (Ctrl+Z)</Btn><Btn onClick={redo} disabled={!historyRef.current.canRedo}>↪ やり直す (Ctrl+Y)</Btn></div>
 					<MixerViewControls profile={profile} onEdit={update} />
 					<MixerStripBank
@@ -3578,12 +3597,12 @@ export default function StudioTab(): React.ReactElement {
 									if (!found) return;
 									if (found.isWaveShell && found.classId == null) { setMsg('vst3', 'WaveShellファイル自体は挿入できません。シェル内の個別プラグインを選んでください。', false); return; }
 									if (found.scanError) { setMsg('vst3', `スキャンエラーのプラグインは追加できません: ${found.scanError}`, false); return; }
-									if (profile.voiceFx.vst3Slots.length >= 16) {
+									if (vst3SlotCount >= 16) {
 										setMsg('vst3', '最大16段までです。', false);
 										return;
 									}
 									update((draft) => {
-										draft.voiceFx.vst3Slots.push({
+										const newSlot = {
 											id: `slot-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
 											classId: found.classId ?? null,
 											name: found.name,
@@ -3591,7 +3610,10 @@ export default function StudioTab(): React.ReactElement {
 											enabled: true,
 											bypassed: false,
 											stateBase64: null,
-										});
+										};
+										const emptyAt = draft.voiceFx.vst3Slots.findIndex((slot) => slot.empty === true);
+										if (emptyAt >= 0) draft.voiceFx.vst3Slots[emptyAt] = newSlot;
+										else draft.voiceFx.vst3Slots.push(newSlot);
 									});
 								}}
 							>
@@ -3601,6 +3623,11 @@ export default function StudioTab(): React.ReactElement {
 					</div>
 					{profile.voiceFx.vst3Slots.length ? (
 						profile.voiceFx.vst3Slots.map((slot, i) => {
+							if (slot.empty === true) return (
+								<div key={slot.id} className={styles.card} data-flx="studio.insert-empty">
+									{i + 1}. <span className={styles.note}>—（空き）</span>
+								</div>
+							);
 							const builtinKind = slot.builtinKind ?? null;
 							const builtinGr = engine?.levels?.builtinGr?.find((entry) => entry.slotId === slot.id);
 							const slotLabel = builtinKind != null ? BUILTIN_NAMES[builtinKind] : slot.name;
@@ -3707,14 +3734,16 @@ export default function StudioTab(): React.ReactElement {
 									</Btn>
 									<Btn
 										onClick={() => {
-											if (profile.voiceFx.vst3Slots.length >= 16) {
+											if (vst3SlotCount >= 16) {
 												setMsg('vst3', '最大16段までです。', false);
 												return;
 											}
 											update((draft) => {
 												const copy = structuredClone(draft.voiceFx.vst3Slots[i]!);
 												copy.id = `slot-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-												draft.voiceFx.vst3Slots.splice(i + 1, 0, copy);
+												const emptyAt = draft.voiceFx.vst3Slots.findIndex((slot, at) => at > i && slot.empty === true);
+												if (emptyAt >= 0) draft.voiceFx.vst3Slots[emptyAt] = copy;
+												else draft.voiceFx.vst3Slots.splice(i + 1, 0, copy);
 											});
 										}}
 									>
@@ -3723,7 +3752,8 @@ export default function StudioTab(): React.ReactElement {
 									<Btn
 										onClick={() =>
 											update((draft) => {
-												draft.voiceFx.vst3Slots.splice(i, 1);
+												draft.voiceFx.vst3Slots[i] = {id: `empty-${Date.now()}`, classId: null, name: '', path: '', enabled: false, bypassed: true, stateBase64: null, builtinKind: null, empty: true};
+												while (draft.voiceFx.vst3Slots.length > 0 && draft.voiceFx.vst3Slots[draft.voiceFx.vst3Slots.length - 1]?.empty === true) draft.voiceFx.vst3Slots.pop();
 											})
 										}
 									>
@@ -3758,7 +3788,7 @@ export default function StudioTab(): React.ReactElement {
 					)}
 					<Note>
 						{engine?.latency
-							? `合計レイテンシ: ${engine.latency.totalMs.toFixed(2)}ms（${engine.latency.totalSamples} samples @48kHz。内蔵${profile.voiceFx.vst3Slots.filter((slot) => slot.builtinKind != null).length}段は0ms、VST3${profile.voiceFx.vst3Slots.filter((slot) => slot.builtinKind == null).length}段分）。並び替え・追加・削除・バイパスのたびに再計算され、Mix/画面共有とのズレ補正に使われます。`
+							? `合計レイテンシ: ${engine.latency.totalMs.toFixed(2)}ms（${engine.latency.totalSamples} samples @48kHz。内蔵${profile.voiceFx.vst3Slots.filter((slot) => slot.builtinKind != null).length}段は0ms、VST3${profile.voiceFx.vst3Slots.filter((slot) => slot.builtinKind == null && slot.empty !== true).length}段分）。並び替え・追加・削除・バイパスのたびに再計算され、Mix/画面共有とのズレ補正に使われます。`
 							: '合計レイテンシはネイティブ音声エンジン接続時に申告・表示され、Mix/画面共有とのズレ補正に使われます。内蔵プラグイン（ゲート／EQ／コンプレッサー／リミッター）のレイテンシは0で、合計はVST3分のみです。並び替え後は再計算されます。'}
 					</Note>
 					<Note>
