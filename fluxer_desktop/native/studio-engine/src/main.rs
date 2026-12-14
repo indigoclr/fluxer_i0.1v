@@ -49,7 +49,7 @@ use capture::{
 };
 use config::{validate_process_loopback_target, Activity, EngineConfig};
 use dsp::{
-    apply_preamp, clamp_output, clipped, db_to_gain, encode_pcm_frame, mix_strip, peak_db_channel, BuiltinKind, BuiltinProcessor, DelayLine,
+    apply_preamp, clamp_output, clipped, db_to_gain, encode_pcm_frame, peak_db_channel, BuiltinKind, BuiltinProcessor, DelayLine,
     SilenceDetector, BLOCK_FRAMES,
 };
 use graph::MixerGraph;
@@ -72,13 +72,23 @@ struct Shared {
     chain_key: String,
 }
 
-fn capture_key(profile: &serde_json::Value, voice_needed: bool, daw_needed: bool) -> String {
+fn capture_key(
+    profile: &serde_json::Value,
+    voice_needed: bool,
+    daw_needed: bool,
+    audio_share_needed: bool,
+) -> String {
     serde_json::json!({
         "mic": profile.get("voiceFx").and_then(|v| v.get("inputDeviceId")),
         "daw": profile.get("dawShare"),
+        // Designated audio-share output: re-designating it (or
+        // toggling audio share) rebuilds only captures.
+        "audioShareEnabled": profile.get("settings").and_then(|v| v.get("audioShareEnabled")),
+        "audioShareOutput": profile.get("settings").and_then(|v| v.get("audioShareOutput")),
         "own": profile.get("ownProcessId"),
         "voice": voice_needed,
         "dawCap": daw_needed,
+        "audioShareCap": audio_share_needed,
         "inactive": profile.get("strips").and_then(|v| v.as_array()).map(|a| a.iter().map(|st| st.get("inactive").cloned().unwrap_or(serde_json::Value::Bool(false))).collect::<Vec<_>>()),
     })
     .to_string()
@@ -278,6 +288,45 @@ fn apply_master_stage(
     }
 }
 
+/// Post-master push-to-talk gate. PTT sits behind the master
+/// stage (mute/fader -> inserts A-E), so every Out-routed strip
+/// and bus in both Voice and Live subsets is gated together
+/// before Master OUT splits to Fluxer and Discord. Master
+/// plug-ins keep processing while gated (tails are gated, state
+/// stays coherent). A 5 ms linear ramp avoids clicks; the first
+/// block snaps to the target so a gated start never leaks.
+/// Local-monitor cue and direct share audio never pass here.
+fn apply_push_to_talk_gate(
+    voice: &mut [f32],
+    live: &mut [f32],
+    gated: bool,
+    ramp_step_state: &mut Option<u16>,
+) {
+    // Keep the ramp position as an integer frame count rather
+    // than accumulating 1/240 in f32. Repeated float addition
+    // left a tiny non-zero residual after closing (and stopped
+    // just short of unity after opening); integer steps reach
+    // exactly 0/240 and 240/240.
+    const RAMP_FRAMES: u16 = 240; // 5 ms at 48 kHz
+    let target = if gated { 0 } else { RAMP_FRAMES };
+    let mut ramp_step = ramp_step_state.unwrap_or(target).min(RAMP_FRAMES);
+    for (voice_frame, live_frame) in voice
+        .chunks_exact_mut(2)
+        .zip(live.chunks_exact_mut(2))
+    {
+        if ramp_step < target {
+            ramp_step += 1;
+        } else if ramp_step > target {
+            ramp_step -= 1;
+        }
+        let gain = ramp_step as f32 / RAMP_FRAMES as f32;
+        for sample in voice_frame.iter_mut().chain(live_frame.iter_mut()) {
+            *sample = dsp::sanitize(*sample * gain);
+        }
+    }
+    *ramp_step_state = Some(ramp_step);
+}
+
 /// Mono voice: duplicate the selected input channel to L/R before
 /// preamp/inserts/pan, so a mic on one interface channel is never
 /// left-only in call/Discord/mic-test. Channel 2 = stereo as-is.
@@ -441,7 +490,9 @@ fn serve() {
                     guard.config = Arc::new(EngineConfig::from_profile(profile));
                     let voice_needed = guard.config.voice_capture_needed(&guard.activity);
                     let daw_needed = guard.config.daw_capture_needed(&guard.activity);
-                    let cap = capture_key(profile, voice_needed, daw_needed);
+                    let audio_share_needed =
+                        guard.config.audio_share_capture_needed(&guard.activity);
+                    let cap = capture_key(profile, voice_needed, daw_needed, audio_share_needed);
                     if cap != guard.capture_key {
                         guard.capture_key = cap;
                         guard.capture_version += 1;
@@ -459,7 +510,9 @@ fn serve() {
                 guard.activity = Activity::from_value(&command);
                 let voice_needed = guard.config.voice_capture_needed(&guard.activity);
                 let daw_needed = guard.config.daw_capture_needed(&guard.activity);
-                let cap = capture_key(&profile, voice_needed, daw_needed);
+                let audio_share_needed =
+                    guard.config.audio_share_capture_needed(&guard.activity);
+                let cap = capture_key(&profile, voice_needed, daw_needed, audio_share_needed);
                 if cap != guard.capture_key {
                     guard.capture_key = cap;
                     guard.capture_version += 1;
@@ -503,6 +556,8 @@ struct Captures {
     /// One capture per selected DAW/app input, each with its own ring;
     /// the audio loop sums them into the live bus.
     daw: Vec<(CaptureHandle, Arc<Ring>)>,
+    /// Designated audio-share output capture (direct, no strip).
+    audio_share: Option<(CaptureHandle, Arc<Ring>)>,
     generation: u64,
 }
 
@@ -512,6 +567,9 @@ impl Captures {
             handle.stop();
         }
         for (handle, _) in self.daw.drain(..) {
+            handle.stop();
+        }
+        if let Some((handle, _)) = self.audio_share.take() {
             handle.stop();
         }
     }
@@ -680,7 +738,7 @@ fn audio_loop(
         }
     };
     let mic_ring = Arc::new(Ring::new(CAPTURE_RING_CAPACITY_FRAMES));
-    let mut captures = Captures { mic: None, daw: Vec::new(), generation: u64::MAX };
+    let mut captures = Captures { mic: None, daw: Vec::new(), audio_share: None, generation: u64::MAX };
     let mut chain: Vec<ChainSlot> = Vec::new();
     let mut master_chains: MasterChains = empty_master_chains();
     let mut chain_version = u64::MAX;
@@ -689,6 +747,8 @@ fn audio_loop(
     let mut live_synced_config: Option<Arc<EngineConfig>> = None;
     let mut silence = SilenceDetector::new(-70.0, 3000);
     let mut silence_warned = false;
+    // Post-master PTT gate ramp state (None = snap on first block).
+    let mut push_to_talk_ramp_step: Option<u16> = None;
     // Last-applied (silence threshold, warn-after, latency
     // compensation): settings-only changes bump neither the capture
     // nor the chain version, so without this check they only took
@@ -705,7 +765,6 @@ fn audio_loop(
     let mut voice_block = vec![0.0f32; BLOCK_FRAMES * 2];
     let mut daw_raw_block = vec![0.0f32; BLOCK_FRAMES * 2];
     let mut share_direct_block = vec![0.0f32; BLOCK_FRAMES * 2];
-    let mut share_direct_input = vec![0.0f32; BLOCK_FRAMES * 2];
     let mut daw_part = vec![0.0f32; BLOCK_FRAMES * 2];
     let mut self_capture_warned = false;
     // VST3 preload: new/changed plugins load on a side thread while
@@ -800,6 +859,7 @@ fn audio_loop(
         // sends into an active destination wake their source).
         let voice_needed = config.voice_capture_needed(&activity);
         let daw_needed = config.daw_capture_needed(&activity);
+        let audio_share_needed = config.audio_share_capture_needed(&activity);
         // Master inserts run whenever any destination is produced
         // or metered (call / share / Discord / monitor / mic test).
         let master_needed = activity.any_audio();
@@ -826,6 +886,14 @@ fn audio_loop(
                     let ring = Arc::new(Ring::new(CAPTURE_RING_CAPACITY_FRAMES));
                     let handle = spawn_capture(kind, ring.clone(), events.clone(), "daw-share");
                     captures.daw.push((handle, ring));
+                }
+            }
+            if audio_share_needed {
+                if let Some(kind) = audio_share_capture_kind(&config, &events) {
+                    let ring = Arc::new(Ring::new(CAPTURE_RING_CAPACITY_FRAMES));
+                    let handle =
+                        spawn_capture(kind, ring.clone(), events.clone(), "audio-share");
+                    captures.audio_share = Some((handle, ring));
                 }
             }
         }
@@ -1386,26 +1454,43 @@ fn audio_loop(
             }
         }
 
-        // Direct share audio: share-origin capture sum with only
-        // its strip preamp/fader/pan/mute applied. No mixer
-        // routing, no bus, no master mute/fader/inserts. Screen
-        // direct wins over audio-share direct (one direct track).
-        let share_direct_live = config.settings.audio_share_enabled
-            && !activity.screen_share_audio_direct
-            && (activity.in_call || activity.live_sharing || activity.discord_sending);
+        // Audio share: the designated output, captured directly
+        // and shared as screen share without video. No mixer
+        // routing, no strip preamp/fader/pan/mute, no bus, no
+        // master, no PTT. Screen-share audio direct wins over
+        // audio share (one direct ScreenShareAudio track).
+        let share_direct_live = audio_share_needed;
         share_direct_block.fill(0.0);
-        if share_direct_live && daw_needed {
-            share_direct_input.copy_from_slice(&daw_raw_block);
-            apply_preamp(&mut share_direct_input, config.live_strip.preamp_percent);
-            let mut strip = config.live_strip;
-            strip.pan_depth_db = config.settings.pan_depth_db;
-            mix_strip(&strip, false, &share_direct_input, &mut share_direct_block);
-            clamp_output(&mut share_direct_block);
+        if share_direct_live {
+            if let Some((_, ring)) = &captures.audio_share {
+                ring.pull(&mut share_direct_block);
+                clamp_output(&mut share_direct_block);
+            }
         }
+        // Double prevention: while a direct track sounds, sends
+        // from the same output stay out of buses/master. Screen
+        // direct suppresses every share-origin input; audio
+        // share suppresses only mixer inputs capturing the
+        // designated output (other inputs keep sounding).
+        let suppress_source_ids: Vec<String> = if activity.screen_share_audio_direct {
+            (1..=8)
+                .map(|index| {
+                    if index == 1 {
+                        "daw-share".to_string()
+                    } else {
+                        format!("daw-share-{index}")
+                    }
+                })
+                .collect()
+        } else if share_direct_live {
+            config.audio_share_suppressed_source_ids()
+        } else {
+            Vec::new()
+        };
 
-        // Mute/PTT gate applies while any send destination is
-        // live; a mic test alone (no call/share/Discord) must
-        // still hear the master output.
+        // Voice-mic mute gate (PTT excluded) applies while any
+        // send destination is live; a mic test alone (no
+        // call/share/Discord) must still hear the master output.
         let voice_send_muted = activity.voice_send_muted
             && (activity.in_call || activity.live_sharing || activity.discord_sending);
         mixer_graph.evaluate_into(
@@ -1413,9 +1498,7 @@ fn audio_loop(
             &graph_inputs,
             &["voice-mic"],
             voice_send_muted,
-            // Direct share/screen audio sounding: keep the
-            // share-origin input out of buses/master (no double).
-            activity.screen_share_audio_direct || share_direct_live,
+            &suppress_source_ids,
             &mut graph_out,
         );
         // (busId, leftDb, rightDb, clip) in profile order; JSON is
@@ -1464,6 +1547,20 @@ fn audio_loop(
         // settings), so stateful master plug-ins stay coherent.
         apply_master_stage(&mut master_chains, "fluxer-voice", &mut voice_post, &config, activity.meters_visible, &events);
         apply_master_stage(&mut master_chains, "fluxer-live", &mut live_post, &config, activity.meters_visible, &events);
+        // PTT behind the master: gate both subsets together so
+        // Fluxer Voice+Live, Discord, mic-test return and the
+        // master meter all carry the gated Master OUT while a
+        // send is live. Mic test alone stays audible (checking
+        // without holding PTT); monitor cue / direct share are
+        // separate paths and are not gated here.
+        let push_to_talk_gated = activity.push_to_talk_gated
+            && (activity.in_call || activity.live_sharing || activity.discord_sending);
+        apply_push_to_talk_gate(
+            &mut voice_post,
+            &mut live_post,
+            push_to_talk_gated,
+            &mut push_to_talk_ramp_step,
+        );
         clamp_output(&mut voice_post);
         clamp_output(&mut live_post);
 
@@ -1502,9 +1599,10 @@ fn audio_loop(
         }
         if activity.discord_sending {
             // Discord voice receives Master OUT (other audio) plus
-            // the direct audio-share signal, which bypasses the
-            // master; the share input is excluded from Master OUT
-            // above, so it is never doubled. Screen-share direct
+            // the designated-output audio-share signal, which
+            // bypasses routing/master/PTT; the same output is
+            // excluded from Master OUT above, so it is never
+            // doubled. Screen-share direct
             // audio is a Fluxer publication and is not added here.
             if share_direct_live {
                 let mut discord_mix = master_tap.clone();
@@ -1788,36 +1886,15 @@ fn audio_loop(
     drop(master_chains);
 }
 
-fn daw_capture_kinds(config: &EngineConfig, events: &EventSink) -> Vec<CaptureKind> {
-    // Selected inputs across all three groups; fall back to the primary
-    // dawShare fields for profiles saved before multi-group selection.
-    let inputs: Vec<(String, Option<String>, Option<u32>, Option<String>)> =
-        if config.daw.inputs.is_empty() {
-            vec![(
-                config.daw.input_kind.clone(),
-                config.daw.device_id.clone(),
-                config.daw.target_process_id,
-                config.daw.target_process_name.clone(),
-            )]
-        } else {
-            config
-                .daw
-                .inputs
-                .iter()
-                .map(|input| {
-                    (
-                        input.input_kind.clone(),
-                        input.device_id.clone(),
-                        input.target_process_id,
-                        input.target_process_name.clone(),
-                    )
-                })
-                .collect()
-        };
+fn capture_kinds_for(
+    inputs: Vec<config::DawInputConfig>,
+    config: &EngineConfig,
+    events: &EventSink,
+) -> Vec<CaptureKind> {
     // Live process table, fetched once per capture rebuild and
     // only when a process-loopback input is actually selected.
     #[cfg(windows)]
-    let processes = if inputs.iter().any(|(kind, _, _, _)| kind == "wasapi-process-loopback") {
+    let processes = if inputs.iter().any(|input| input.input_kind == "wasapi-process-loopback") {
         crate::capture_windows::list_processes()
     } else {
         Vec::new()
@@ -1825,7 +1902,13 @@ fn daw_capture_kinds(config: &EngineConfig, events: &EventSink) -> Vec<CaptureKi
     #[cfg(not(windows))]
     let processes: Vec<config::ProcessInfo> = Vec::new();
     let mut kinds = Vec::new();
-    for (input_kind, device_id, target_process_id, target_process_name) in inputs {
+    for input in inputs {
+        let config::DawInputConfig {
+            input_kind,
+            device_id,
+            target_process_id,
+            target_process_name,
+        } = input;
         let kind = match input_kind.as_str() {
             // IF loopback pair / hardware loopback: plain WASAPI capture.
             "asio-loopback" | "hardware-loopback" => Some(CaptureKind::Endpoint {
@@ -1866,7 +1949,7 @@ fn daw_capture_kinds(config: &EngineConfig, events: &EventSink) -> Vec<CaptureKi
                     // Never pretend: no target app selected means no capture.
                     events(serde_json::json!({
                         "type": "error",
-                        "message": "アプリ出力が選択されていません。「アプリ出力」でDAWアプリを選んでください。",
+                        "message": "アプリ出力が選択されていません。アプリ出力を指定してください。",
                     }));
                     None
                 }
@@ -1881,7 +1964,7 @@ fn daw_capture_kinds(config: &EngineConfig, events: &EventSink) -> Vec<CaptureKi
             other => {
                 events(serde_json::json!({
                     "type": "error",
-                    "message": format!("DAW input kind '{other}' not supported by Windows engine"),
+                    "message": format!("input kind '{other}' not supported by Windows engine"),
                 }));
                 None
             }
@@ -1891,6 +1974,30 @@ fn daw_capture_kinds(config: &EngineConfig, events: &EventSink) -> Vec<CaptureKi
         }
     }
     kinds
+}
+
+fn daw_capture_kinds(config: &EngineConfig, events: &EventSink) -> Vec<CaptureKind> {
+    // Selected inputs across all three groups; fall back to the primary
+    // dawShare fields for profiles saved before multi-group selection.
+    let inputs = if config.daw.inputs.is_empty() {
+        vec![config::DawInputConfig {
+            input_kind: config.daw.input_kind.clone(),
+            device_id: config.daw.device_id.clone(),
+            target_process_id: config.daw.target_process_id,
+            target_process_name: config.daw.target_process_name.clone(),
+        }]
+    } else {
+        config.daw.inputs.clone()
+    };
+    capture_kinds_for(inputs, config, events)
+}
+
+/// Designated audio-share output capture kind (direct; the same
+/// endpoint/app/process-loopback validation as mixer inputs,
+/// including own-tree exclusion and PID-reuse checks).
+fn audio_share_capture_kind(config: &EngineConfig, events: &EventSink) -> Option<CaptureKind> {
+    let designated = config.settings.audio_share_output.clone()?;
+    capture_kinds_for(vec![designated], config, events).into_iter().next()
 }
 /// Rebuild one insert chain (VST3 + built-in, same slots;
 /// voice capacity 16, master capacity exactly 5).
@@ -2489,6 +2596,50 @@ mod editor_slot_tests {
         let mut stereo = vec![0.5, -0.5];
         duplicate_mono_voice_channel(&mut stereo, 2);
         assert_eq!(stereo, vec![0.5, -0.5]);
+    }
+
+    #[test]
+    fn push_to_talk_gate_is_post_master_for_voice_and_live() {
+        // Gated start snaps shut: no leak in either subset.
+        let mut voice = vec![0.5; 480];
+        let mut live = vec![0.25; 480];
+        let mut gain = None;
+        apply_push_to_talk_gate(&mut voice, &mut live, true, &mut gain);
+        assert!(voice.iter().all(|sample| *sample == 0.0));
+        assert!(live.iter().all(|sample| *sample == 0.0));
+        // Opening ramps over 5 ms (240 frames) in both subsets.
+        let mut voice = vec![0.5; 480];
+        let mut live = vec![0.25; 480];
+        apply_push_to_talk_gate(&mut voice, &mut live, false, &mut gain);
+        assert!(voice[0] > 0.0 && voice[0] < 0.5);
+        assert!(voice
+            .chunks_exact(2)
+            .map(|frame| frame[0])
+            .collect::<Vec<_>>()
+            .windows(2)
+            .all(|w| w[1] >= w[0]));
+        // The ramp reaches exact unity, with no float residual.
+        assert_eq!(voice[478], 0.5);
+        assert_eq!(live[478], 0.25);
+        // Closing ramps back to exact silence by the end of the block.
+        let mut voice = vec![0.5; 480];
+        let mut live = vec![0.25; 480];
+        apply_push_to_talk_gate(&mut voice, &mut live, true, &mut gain);
+        assert!(voice[0] < 0.5);
+        assert!(voice
+            .chunks_exact(2)
+            .map(|frame| frame[0])
+            .collect::<Vec<_>>()
+            .windows(2)
+            .all(|w| w[1] <= w[0]));
+        assert_eq!(voice[478], 0.0);
+        assert_eq!(live[478], 0.0);
+        // A following gated block is exact silence throughout.
+        let mut voice = vec![-0.5; 480];
+        let mut live = vec![-0.25; 480];
+        apply_push_to_talk_gate(&mut voice, &mut live, true, &mut gain);
+        assert!(voice.iter().all(|sample| *sample == 0.0));
+        assert!(live.iter().all(|sample| *sample == 0.0));
     }
 
     #[test]
