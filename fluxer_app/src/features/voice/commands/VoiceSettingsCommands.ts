@@ -3,7 +3,6 @@
 import VoiceRuntime from '@app/features/voice/engine/VoiceRuntime';
 import type {VoiceSettingsUpdate} from '@app/features/voice/state/VoiceSettings';
 import VoiceSettings from '@app/features/voice/state/VoiceSettings';
-import {getActiveInputDeviceLabel, type VoiceProcessingMode} from '@app/features/voice/utils/VoiceProcessingProfile';
 
 type VoiceSettingsPatch = VoiceSettingsUpdate;
 
@@ -77,15 +76,6 @@ function applyUpdatedVoiceSettings(settings: VoiceSettingsPatch, options: VoiceS
 	}
 	if (shouldRefreshScreenShareCodecNegotiation(settings)) {
 		refreshScreenShareCodecNegotiation();
-	}
-}
-
-export function setActiveInputVoiceProcessingMode(mode: VoiceProcessingMode): void {
-	const label = getActiveInputDeviceLabel(VoiceSettings);
-	if (label) {
-		VoiceSettings.setVoiceProcessingModeForDeviceLabel(label, mode);
-	} else {
-		applyUpdatedVoiceSettings({voiceProcessingMode: mode});
 	}
 }
 
