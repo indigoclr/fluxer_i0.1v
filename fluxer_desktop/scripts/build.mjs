@@ -93,6 +93,10 @@ const electronExternals = [
 	'@discordjs/voice',
 	'@snazzah/davey',
 	'prism-media',
+	// Receive-playback Opus decoder, loaded at runtime like the
+	// rest of the Discord closure (already shipped by
+	// electron-builder's discordRuntimePackages).
+	'opusscript',
 	'ffmpeg-static',
 ];
 class UnsupportedDesktopBuildArgumentError extends Error {
