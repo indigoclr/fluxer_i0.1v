@@ -529,7 +529,8 @@ function flushDeferredProfileSave(): StudioProfile | null {
 
 /**
  * Native engine owner. Master OUT PCM (bus 253, the same
- * Voice+Live signal Fluxer publishes and the mic test returns)
+ * single-master signal Fluxer splits to Voice/Mix and the mic
+ * test returns)
  * goes to the Discord Bot adapter (with the Discord send gain
  * applied) while Discord sending is active.
  * Voice/live PCM is forwarded to the renderer immediately
@@ -652,7 +653,7 @@ function bridgeState(): unknown {
 				trackName: 'オーディオ共有',
 				outputName: settings?.audioShareOutput?.name ?? null,
 			},
-			// Bus 0/1 are the fixed Voice/Live Master OUT tracks;
+			// Bus 0/1 are the fixed Voice/Mix splits of Master OUT;
 			// bus 2 is direct share audio. No source-kind assignment
 			// renames or suppresses them.
 			trackAssignments: [],
@@ -733,7 +734,7 @@ const studioEngine = new StudioEngine({
 	},
 	onDiscordPcm: (samples) => {
 		// Master OUT from the engine (bus 253): the same signal
-		// as Fluxer Voice+Live and the mic-test return. Only the
+		// as the Fluxer Voice/Mix split and mic-test return. Only the
 		// Discord send gain applies on top.
 		if (!lastActivity.discordSending) return;
 		const gainDb = cachedProfile?.discord.gainDb ?? 0;
