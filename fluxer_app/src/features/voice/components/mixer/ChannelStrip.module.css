@@ -762,25 +762,6 @@ button.slot:hover {
 	background: var(--strip-danger);
 }
 
-/* Gate gain-reduction bar (orange, grows down from the top). */
-.grBar {
-	position: relative;
-	flex: none;
-	width: 0.375rem;
-	overflow: hidden;
-	border-radius: 0.1875rem;
-	background: color-mix(in srgb, #e07b24 18%, transparent);
-	box-shadow: inset 0 0 0 0.0625rem var(--strip-border);
-}
-
-.grFill {
-	position: absolute;
-	inset: 0;
-	background: #e07b24;
-	transform: scaleY(0);
-	transform-origin: top;
-}
-
 .readoutRow {
 	display: flex;
 	align-items: center;
@@ -802,12 +783,6 @@ button.slot:hover {
 	font-variant-numeric: tabular-nums;
 	font-weight: 700;
 	text-align: center;
-}
-
-.grLabel {
-	color: #e07b24;
-	font-size: 0.625rem;
-	font-weight: 700;
 }
 
 .buttonRow {
@@ -1178,7 +1153,7 @@ button.slotEmpty:hover { background: #222224; color: var(--strip-muted); border-
 	background: #4b4b4e; box-shadow: none;
 }
 .faderCapLine { background: #f2f2f2; border-radius: 0; }
-.meterBar, .grBar { border-radius: 0; box-shadow: inset 0 0 0 0.0625rem #141415; }
+.meterBar { border-radius: 0; box-shadow: inset 0 0 0 0.0625rem #141415; }
 .meterBar::after {
 	position: absolute; inset: 0; content: ''; pointer-events: none;
 	background: repeating-linear-gradient(to top, transparent 0 0.3125rem, rgba(0,0,0,0.55) 0.3125rem 0.375rem);
