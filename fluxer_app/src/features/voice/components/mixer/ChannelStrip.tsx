@@ -364,7 +364,8 @@ function VerticalFader({
 	onChange: (db: number) => void;
 }) {
 	const trackRef = useRef<HTMLDivElement | null>(null);
-	const dragRef = useRef<{startY: number; startDb: number; lastY: number; fine: boolean} | null>(null);
+	const dragRef = useRef<{grabOffsetPx: number} | null>(null);
+	const [dragging, setDragging] = useState(false);
 	const valueRef = useRef(valueDb);
 	valueRef.current = valueDb;
 	const onChangeRef = useRef(onChange);
@@ -398,23 +399,25 @@ function VerticalFader({
 			return;
 		}
 		event.preventDefault();
+		trackRef.current?.focus({preventScroll: true});
 		trackRef.current?.setPointerCapture(event.pointerId);
-		dragRef.current = {startY: event.clientY, startDb: valueDb, lastY: event.clientY, fine: event.shiftKey || event.ctrlKey || event.metaKey};
-		if (!(event.shiftKey || event.ctrlKey || event.metaKey)) onChange(dbFromClientY(event.clientY));
+		// Grab-relative drag: clicking the track never jumps the level;
+		// the cap follows the pointer delta from the grab point.
+		const rect = trackRef.current?.getBoundingClientRect();
+		const capY = rect == null ? event.clientY : rect.top + (1 - dbToFaderPosition(valueDb)) * rect.height;
+		dragRef.current = {grabOffsetPx: event.clientY - capY};
+		setDragging(true);
 	};
 	const onPointerMove = (event: ReactPointerEvent<HTMLDivElement>) => {
 		const drag = dragRef.current;
 		if (drag == null) return;
-		if (drag.fine || event.shiftKey || event.ctrlKey || event.metaKey) {
-			// Fine drag: small dB-per-pixel from the grab point.
-			onChange(clamp(round1(drag.startDb + (drag.startY - event.clientY) * 0.02), -60, 12));
-		} else {
-			onChange(dbFromClientY(event.clientY));
-		}
-		drag.lastY = event.clientY;
+		const db = dbFromClientY(event.clientY - drag.grabOffsetPx);
+		// Gentle unity detent while dragging only (wheel/keys stay exact).
+		onChange(Math.abs(db) <= 0.25 ? 0 : db);
 	};
 	const endDrag = () => {
 		dragRef.current = null;
+		setDragging(false);
 	};
 	const onKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
 		const step = event.shiftKey ? 1 : 0.1;
@@ -435,7 +438,7 @@ function VerticalFader({
 	return (
 		<div
 			ref={trackRef}
-			className={clsx(styles.faderTrack, compact && styles.faderTrackCompact)}
+			className={clsx(styles.faderTrack, compact && styles.faderTrackCompact, dragging && styles.faderDragging)}
 			role="slider"
 			tabIndex={0}
 			aria-label={label}
@@ -444,7 +447,8 @@ function VerticalFader({
 			aria-valuemax={12}
 			aria-valuenow={round1(clamp(valueDb, -60, 12))}
 			aria-valuetext={`${formatDb(valueDb)} dB`}
-			title={`${label}: ${formatDb(valueDb)} dB（Alt+クリックで0dB、Ctrl+ドラッグで微調整）`}
+			title={`${label}: ${formatDb(valueDb)} dB（Alt+クリック／ダブルクリックで0dB）`}
+			onDoubleClick={() => onChange(0)}
 			onPointerDown={onPointerDown}
 			onPointerMove={onPointerMove}
 			onPointerUp={endDrag}
@@ -642,7 +646,7 @@ function StripMeter({
 }
 
 // ---------------------------------------------------------------------------
-// Pan knob (C / L100 / R100, Alt-click reset, fine drag)
+// Pan knob (C / L100 / R100, Alt-click reset)
 // ---------------------------------------------------------------------------
 
 function PanKnob({
@@ -691,7 +695,7 @@ function PanKnob({
 				aria-valuemax={100}
 				aria-valuenow={Math.round(clamp(value, -1, 1) * 100)}
 				aria-valuetext={formatPan(value)}
-				title={`${label}: ${formatPan(value)}（Alt+クリックで${formatPan(resetValue)}、Ctrl+ドラッグで微調整）`}
+				title={`${label}: ${formatPan(value)}（Alt+クリックで${formatPan(resetValue)}）`}
 				onPointerDown={(event) => {
 						if (event.altKey) {
 						event.preventDefault();
@@ -705,8 +709,8 @@ function PanKnob({
 				onPointerMove={(event) => {
 					const drag = dragRef.current;
 					if (drag == null) return;
-					const range = event.shiftKey || event.ctrlKey || event.metaKey ? 600 : 140;
-					onChange(clamp(Math.round((drag.startValue + (drag.startY - event.clientY) / range) * 100) / 100, -1, 1));
+					const range = 140;
+					const nextPan = clamp(Math.round((drag.startValue + (drag.startY - event.clientY) / range) * 100) / 100, -1, 1); onChange(Math.abs(nextPan) <= 0.02 ? 0 : nextPan);
 				}}
 				onPointerUp={() => {
 					dragRef.current = null;
@@ -738,7 +742,7 @@ function PanKnob({
 			{panText != null ? (
 				<input autoFocus type="text" inputMode="decimal" className={styles.gainReadout} aria-label={`${label} 数値入力（-100〜100、Cで中央）`} value={panText} onChange={(e) => setPanText(e.target.value)} onBlur={() => {if (panCancelledRef.current) {panCancelledRef.current = false; setPanText(null); return;} const t = panText.trim().toLowerCase(); if (t === 'c') onChange(0); else {const v = Number.parseFloat(t.replace(/^[lr]/, '')); if (Number.isFinite(v)) onChange(clamp((t.startsWith('l') ? -Math.abs(v) : t.startsWith('r') ? Math.abs(v) : v) / 100, -1, 1));} setPanText(null);}} onKeyDown={(e) => {if (e.key === 'Enter') (e.target as HTMLInputElement).blur(); if (e.key === 'Escape') {panCancelledRef.current = true; (e.target as HTMLInputElement).blur();}}} data-flx="voice.mixer.strip.pan-input" />
 			) : (
-				<button type="button" className={styles.panReadout} title="ダブルクリックで数値入力" onDoubleClick={() => setPanText(String(Math.round(value * 100)))} data-flx="voice.mixer.strip.pan-readout">{formatPan(value)}</button>
+				<button type="button" className={styles.panReadout} title="クリックで数値入力" onClick={() => setPanText(String(Math.round(value * 100)))} data-flx="voice.mixer.strip.pan-readout">{formatPan(value)}</button>
 			)}
 		</div>
 	);
@@ -822,7 +826,7 @@ function PreampControl({
 					aria-valuemax={200}
 					aria-valuenow={clamped}
 					aria-valuetext={`${clamped}% (${formatPreampDb(clamped)})`}
-					title={`${label}: ${clamped}% (${formatPreampDb(clamped)}) 内蔵・常設（Alt+クリックで100%、Ctrl+ドラッグで微調整）`}
+					title={`${label}: ${clamped}% (${formatPreampDb(clamped)}) 内蔵・常設（Alt+クリックで100%）`}
 					onPointerDown={(event) => {
 						if (event.altKey) {
 							event.preventDefault();
@@ -836,8 +840,8 @@ function PreampControl({
 					onPointerMove={(event) => {
 						const drag = dragRef.current;
 						if (drag == null) return;
-						const range = event.shiftKey || event.ctrlKey || event.metaKey ? 1000 : 200;
-						onChange(clamp(Math.round(drag.startPercent + ((drag.startY - event.clientY) / range) * 200), 0, 200));
+						const range = 200;
+						const nextPercent = clamp(Math.round(drag.startPercent + ((drag.startY - event.clientY) / range) * 200), 0, 200); onChange(Math.abs(nextPercent - 100) <= 1 ? 100 : nextPercent);
 					}}
 					onPointerUp={() => {
 						dragRef.current = null;
@@ -869,7 +873,7 @@ function PreampControl({
 				{percentText != null ? (
 					<input autoFocus type="text" inputMode="decimal" className={styles.gainReadout} aria-label={`${label} 数値入力（0〜200%）`} value={percentText} onChange={(e) => setPercentText(e.target.value)} onBlur={() => {if (percentCancelledRef.current) {percentCancelledRef.current = false; setPercentText(null); return;} const v = Number.parseFloat(percentText); if (Number.isFinite(v)) onChange(clamp(Math.round(v), 0, 200)); setPercentText(null);}} onKeyDown={(e) => {if (e.key === 'Enter') (e.target as HTMLInputElement).blur(); if (e.key === 'Escape') {percentCancelledRef.current = true; (e.target as HTMLInputElement).blur();}}} data-flx="voice.mixer.strip.preamp-input" />
 				) : (
-				<button type="button" className={styles.preampReadout} title="ダブルクリックで数値入力" onDoubleClick={() => setPercentText(String(clamped))} data-flx="voice.mixer.strip.preamp-readout">
+				<button type="button" className={styles.preampReadout} title="クリックで数値入力" onClick={() => setPercentText(String(clamped))} data-flx="voice.mixer.strip.preamp-readout">
 					<span className={styles.preampPercent} data-flx="voice.mixer.strip.preamp-percent">
 						{clamped}%
 					</span>
@@ -1270,8 +1274,8 @@ export function ChannelStrip(props: ChannelStripProps) {
 		return {x: clamp(rect.left, 8, Math.max(8, window.innerWidth - width - 8)), y: clamp(rect.bottom + 4, minTop, Math.max(minTop, window.innerHeight - height - 8))};
 	};
 	// Keyboard parity for menus/pickers: arrows/Home/End move focus, Esc closes.
-	const menuKeyDown = (e: {key: string; currentTarget: HTMLElement; preventDefault: () => void}, close: () => void) => {
-		if (e.key === 'Escape') {close(); return;}
+	const menuKeyDown = (e: {key: string; currentTarget: HTMLElement; preventDefault: () => void; stopPropagation?: () => void}, close: () => void) => {
+		if (e.key === 'Escape') {e.stopPropagation?.(); close(); return;}
 		if (!['ArrowDown','ArrowUp','Home','End'].includes(e.key)) return;
 		const items = Array.from(e.currentTarget.querySelectorAll<HTMLElement>('button:not(:disabled), input, select, [tabindex]')).filter((el) => el.offsetParent != null);
 		if (items.length === 0) return;
@@ -1415,7 +1419,7 @@ export function ChannelStrip(props: ChannelStripProps) {
 										data-flx="voice.mixer.strip.insert-empty"
 									>
 										<span className={styles.slotLetter} data-flx="voice.mixer.strip.slot-letter">{letter}</span>
-										<span className={styles.slotName} data-flx="voice.mixer.strip.slot-name">—</span>
+										<span className={styles.slotName} data-flx="voice.mixer.strip.slot-name">—</span><span className={styles.slotAdd} aria-hidden="true">+</span>
 									</button>
 								);
 							}
@@ -1513,7 +1517,7 @@ export function ChannelStrip(props: ChannelStripProps) {
 								return (
 									<button key={index} type="button" className={clsx(styles.slot, styles.slotEmpty)} title="空きスロット（クリックで送り先一覧、新規センドは -∞ から）" aria-haspopup="dialog" aria-expanded={sendPicker != null} onClick={(event) => setSendPicker(sendPicker != null ? null : anchorFor(event.currentTarget, 256, 360))} onContextMenu={(event) => {event.preventDefault(); setSendPicker(anchorFor(event.currentTarget, 256, 360));}} data-flx="voice.mixer.strip.send-empty">
 										<span className={styles.slotLetter} data-flx="voice.mixer.strip.slot-letter">{letter}</span>
-										<span className={styles.slotName} data-flx="voice.mixer.strip.slot-name">—</span>
+										<span className={styles.slotName} data-flx="voice.mixer.strip.slot-name">—</span><span className={styles.slotAdd} aria-hidden="true">+</span>
 									</button>
 								);
 							}
