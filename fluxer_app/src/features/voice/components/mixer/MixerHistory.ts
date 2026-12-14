@@ -97,6 +97,8 @@ export function shouldRecordHistory(options: {
  *  insert area instead of only via duplicate/replace. */
 export const INSERT_SLOT_COUNT = 10;
 export const INSERT_CHAIN_CAPACITY = 16;
+/** Master insert capacity: exactly 5 slots (display and engine). */
+export const MASTER_INSERT_CAPACITY = 5;
 
 export function insertSlotDisplayCount(occupied: number): number {
 	return Math.min(
@@ -181,14 +183,15 @@ export function placeInsertAt<T extends InsertSlotLike>(
 	index: number,
 	slot: T,
 	makeEmpty: () => T,
+	capacity: number = INSERT_CHAIN_CAPACITY,
 ): boolean {
-	if (index < 0 || index >= INSERT_CHAIN_CAPACITY) return false;
-	if (occupiedInsertCount(slots) >= INSERT_CHAIN_CAPACITY) return false;
+	if (index < 0 || index >= capacity) return false;
+	if (occupiedInsertCount(slots) >= capacity) return false;
 	while (slots.length < index) slots.push(makeEmpty());
 	if (slots.length === index) slots.push(slot);
 	else if (isEmptyInsertSlot(slots[index])) slots[index] = slot;
 	else slots.splice(index, 0, slot);
-	slots.length = Math.min(slots.length, INSERT_CHAIN_CAPACITY);
+	slots.length = Math.min(slots.length, capacity);
 	return true;
 }
 
@@ -209,8 +212,9 @@ export function moveInsert<T extends InsertSlotLike>(
 	from: number,
 	to: number,
 	makeEmpty: () => T,
+	capacity: number = INSERT_CHAIN_CAPACITY,
 ): void {
-	if (from < 0 || to < 0 || from >= INSERT_CHAIN_CAPACITY || to >= INSERT_CHAIN_CAPACITY) return;
+	if (from < 0 || to < 0 || from >= capacity || to >= capacity) return;
 	if (from === to || isEmptyInsertSlot(slots[from])) return;
 	while (slots.length <= Math.max(from, to)) slots.push(makeEmpty());
 	const moved = slots[from] as T;
