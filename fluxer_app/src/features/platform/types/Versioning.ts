@@ -2,16 +2,6 @@
 
 const CONTROLLER_CHANGE_TIMEOUT_MS = 4000;
 
-/**
- * Official update checks removed (2026-12-14): never reports an update.
- * Kept for caller compatibility; portable updates are manual ZIP replacement.
- */
-export async function ensureLatestAssets(_options: {force?: boolean} = {}): Promise<{
-	updateFound: boolean;
-}> {
-	return {updateFound: false};
-}
-
 export async function activateLatestServiceWorker(): Promise<void> {
 	if (!('serviceWorker' in navigator)) {
 		return;
