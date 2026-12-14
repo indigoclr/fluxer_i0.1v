@@ -45,8 +45,14 @@ function isSectionVisible(section: SectionDefinition): boolean {
 	return !section.isVisible || section.isVisible();
 }
 
+const STANDARD_AV_SECTION_IDS = new Set(['audio', 'video', 'in-call-behavior']);
+
 function sectionMatchesTab(section: SectionDefinition, tabType: UserSettingsTabType): boolean {
-	return section.tabType === tabType;
+	if (section.tabType === tabType) return true;
+	// Standard audio/video sections are registered under the studio tab
+	// (their desktop home) but must also resolve under the legacy
+	// voice_video tab where studio is unavailable (web/mobile).
+	return tabType === 'voice_video' && section.tabType === 'studio' && STANDARD_AV_SECTION_IDS.has(section.id);
 }
 
 function toSettingsSectionConfig(section: SectionDefinition, i18n: I18n): SettingsSectionConfig {
@@ -102,7 +108,7 @@ export function getSectionDefinition(
 	sectionId: string,
 	tabType?: UserSettingsTabType,
 ): SettingsSectionDefinition | undefined {
-	return SECTION_REGISTRY.find((section) => section.id === sectionId && (!tabType || section.tabType === tabType));
+	return SECTION_REGISTRY.find((section) => section.id === sectionId && (!tabType || sectionMatchesTab(section, tabType)));
 }
 
 export function getVisibleSectionsForTab(tabType: UserSettingsTabType): Array<SettingsSectionDefinition> {
@@ -112,7 +118,7 @@ export function getVisibleSectionsForTab(tabType: UserSettingsTabType): Array<Se
 export function isSectionIdValid(sectionId: string, tabType?: UserSettingsTabType): boolean {
 	return SECTION_REGISTRY.some((section) => {
 		if (section.id !== sectionId) return false;
-		if (tabType && section.tabType !== tabType) return false;
+		if (tabType && !sectionMatchesTab(section, tabType)) return false;
 		return true;
 	});
 }
