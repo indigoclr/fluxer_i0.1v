@@ -9,9 +9,9 @@
  * - Not in a call: every VST3 plugin is bypassed and the helper
  *   process is stopped after a short grace period, so plugins use
  *   zero CPU and their memory is returned to the OS. Voice FX DSP,
- *   DAW capture and meters are likewise inactive.
- * - In a call: only the voice chain wakes. DAW Share capture runs
- *   only while sharing; the Discord adapter only while sending.
+ *   Input capture and meters are likewise inactive.
+ * - In a call: only the voice chain wakes. Mixer input capture
+ *   runs only while sharing; the Discord adapter only while sending.
  * - Transitions are debounced with a grace period so joining/leaving
  *   or brief mutes do not thrash plugin load/unload, and waking is
  *   demand-driven: audio passes dry until the chain reports active,
@@ -65,7 +65,7 @@ export interface PowerPlan {
 	/** Run VST3 plugins (false = all bypassed, helper stopped). */
 	readonly vst3Active: boolean;
 	readonly voiceFxActive: boolean;
-	readonly dawCaptureActive: boolean;
+	readonly inputCaptureActive: boolean;
 	readonly discordAdapterActive: boolean;
 	/** Meter update rate; 0 = meters off. */
 	readonly meterFps: number;
@@ -89,7 +89,7 @@ export function powerPlanFor(activity: ActivityState): PowerPlan {
 	return {
 		vst3Active: activity.inCall || activity.studioUiVisible || activity.micTestMonitor === true,
 		voiceFxActive: activity.inCall || activity.studioUiVisible || activity.micTestMonitor === true,
-		dawCaptureActive: sharing || activity.studioUiVisible || activity.micTestMonitor === true,
+		inputCaptureActive: sharing || activity.studioUiVisible || activity.micTestMonitor === true,
 		discordAdapterActive: activity.discordSending,
 		// Visible mixer/settings meters target display rate; the
 		// quality tier caps the actual engine rate (CPU guard) and
@@ -125,7 +125,7 @@ export class PowerManager {
 		const next = powerPlanFor(activity);
 		const activating =
 			(next.vst3Active && !this.current.vst3Active) ||
-			(next.dawCaptureActive && !this.current.dawCaptureActive) ||
+			(next.inputCaptureActive && !this.current.inputCaptureActive) ||
 			(next.discordAdapterActive && !this.current.discordAdapterActive);
 		if (activating) {
 			this.pendingIdleSince = null;
@@ -134,7 +134,7 @@ export class PowerManager {
 		}
 		const deactivating =
 			(!next.vst3Active && this.current.vst3Active) ||
-			(!next.dawCaptureActive && this.current.dawCaptureActive) ||
+			(!next.inputCaptureActive && this.current.inputCaptureActive) ||
 			(!next.discordAdapterActive && this.current.discordAdapterActive);
 		if (deactivating) {
 			if (this.pendingIdleSince == null) {
