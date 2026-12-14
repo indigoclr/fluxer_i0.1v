@@ -59,7 +59,7 @@ impl Default for Settings {
             silence_threshold_db: -70.0,
             silence_warn_after_ms: 3000,
             power_grace_ms: 10000,
-            meter_fps: 30,
+            meter_fps: 60,
             daw_channel_pair_start: 0,
             discord_gain_db: 0.0,
             publish_separate_tracks: true,
@@ -78,11 +78,11 @@ impl Settings {
     /// Electron caps at the low tier: never assume a fast machine.
     pub fn meter_fps_cap(&self) -> u32 {
         match self.quality_tier.as_str() {
-            "high" => 30,
-            "balanced" => 20,
-            "low" => 15,
+            "high" => 60,
+            "balanced" => 30,
+            "low" => 20,
             "minimum" => 10,
-            _ => 15,
+            _ => 20,
         }
     }
     /// Effective meter fps: user value capped by the tier.
@@ -369,7 +369,7 @@ impl EngineConfig {
             silence_threshold_db: f32_of(get("silenceThresholdDb"), -70.0).clamp(-120.0, 0.0),
             silence_warn_after_ms: get("silenceWarnAfterMs").and_then(Value::as_u64).unwrap_or(3000).min(60_000),
             power_grace_ms: get("powerGraceMs").and_then(Value::as_u64).unwrap_or(10000),
-            meter_fps: get("meterFps").and_then(Value::as_u64).unwrap_or(30).min(60) as u32,
+            meter_fps: get("meterFps").and_then(Value::as_u64).unwrap_or(60).min(60) as u32,
             daw_channel_pair_start: (get("dawChannelPairStart").and_then(Value::as_u64).unwrap_or(0).min(62)) as usize,
             discord_gain_db: f32_of(get("discordGainDb"), 0.0).clamp(-60.0, 12.0),
             publish_separate_tracks: bool_of(get("publishSeparateTracks"), true),
@@ -1198,7 +1198,7 @@ mod tests {
 
     #[test]
     fn quality_tier_caps_meter_fps_in_engine() {
-        for (tier, cap) in [("high", 30), ("balanced", 20), ("low", 15), ("minimum", 10), ("auto", 15)] {
+        for (tier, cap) in [("high", 60), ("balanced", 30), ("low", 20), ("minimum", 10), ("auto", 20)] {
             let profile = json!({"settings": {"meterFps": 60, "qualityTier": tier}});
             let config = EngineConfig::from_profile(&profile);
             assert_eq!(config.settings.effective_meter_fps(), cap, "tier={tier}");
