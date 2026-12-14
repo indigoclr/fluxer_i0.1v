@@ -5,6 +5,7 @@ import {
 	FEEDBACK_LOOP_GAIN_CAP_DB,
 	feedbackLoopPath,
 	MixerStripBank,
+	ProfileHistory,
 	MixerViewControls,
 } from '@app/features/voice/components/mixer/ChannelStrip';
 import styles from '@app/features/user/components/modals/tabs/StudioTab.module.css';
@@ -1351,12 +1352,18 @@ export default function StudioTab(): React.ReactElement {
 		}, 900);
 	}, []);
 
+	const historyRef = useRef(new ProfileHistory<StudioProfile>());
+	const lastEditAtRef = useRef(0);
+	const [, setHistoryTick] = useState(0);
 	const update = useCallback(
 		(mutate: (draft: StudioProfile) => void) => {
 			versionRef.current += 1;
 			setDirty(true);
 			setProfile((prev) => {
 				if (!prev) return prev;
+				const now = Date.now();
+				if (now - lastEditAtRef.current > 800) historyRef.current.push(prev);
+				lastEditAtRef.current = now;
 				const next = structuredClone(prev);
 				mutate(next);
 				profileRef.current = next;
@@ -1366,6 +1373,28 @@ export default function StudioTab(): React.ReactElement {
 		},
 		[scheduleAutosave],
 	);
+
+	const applyHistory = useCallback((next: StudioProfile | null) => {
+		if (next == null) return;
+		versionRef.current += 1;
+		setDirty(true);
+		profileRef.current = next;
+		setProfile(next);
+		setHistoryTick((t) => t + 1);
+		scheduleAutosave();
+	}, [scheduleAutosave]);
+	const undo = useCallback(() => { const cur = profileRef.current; if (cur) applyHistory(historyRef.current.undo(cur)); }, [applyHistory]);
+	const redo = useCallback(() => { const cur = profileRef.current; if (cur) applyHistory(historyRef.current.redo(cur)); }, [applyHistory]);
+	useEffect(() => {
+		const onKey = (e: KeyboardEvent) => {
+			const target = e.target as HTMLElement | null;
+			if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT' || target.isContentEditable)) return;
+			if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') { e.preventDefault(); if (e.shiftKey) redo(); else undo(); }
+			else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'y') { e.preventDefault(); redo(); }
+		};
+		window.addEventListener('keydown', onKey);
+		return () => window.removeEventListener('keydown', onKey);
+	}, [undo, redo]);
 
 	useEffect(
 		() => () => {
@@ -1971,6 +2000,8 @@ export default function StudioTab(): React.ReactElement {
 	};
 
 	const resetSettings = async (): Promise<void> => {
+		if (!window.confirm('設定を初期化しますか？（Ctrl+Zで戻せます）')) return;
+		historyRef.current.push(profile);
 		const next = structuredClone(profile);
 		next.settings = {
 			...next.settings,
@@ -3326,6 +3357,7 @@ export default function StudioTab(): React.ReactElement {
 					<Note>
 						通話画面下部ミキサーと同一プロファイル・同一ストリップです。信号順序（直接入力＝声ストリップのみ）: 入力→入力プリアンプ→インサートチェーン（内蔵/VST3混在）→Preセンド→ミュート→フェーダー→Postセンド→出力プリアンプ→出力。音声処理（内蔵インサート＋VST3チェーン）は直接入力（声）専用で、DAW共有／アプリ音声／バス／マスターには処理チェーンも処理設定もありません（プリアンプ・フェーダー・パン・ミュート・ソロ・ルーティング・センド、マスターはトリムのみ。インサート欄自体が表示されません）。プリアンプは内蔵・常設（0〜200%、100%がユニティ。入力/バスは入出力両方、マスターは出力のみ）で、出力プリアンプはメイン出力のみをトリムしセンドレベルは変わりません。ゲートは常設ではなく直接入力専用チェーンの内蔵インサートです。下の直接入力（声）専用インサートチェーンで内蔵ゲートを追加し、任意の位置へ並び替えて使います。変更は自動保存で即時エンジンへ反映されます。メーターは声バス／Liveバス（L/R）計測による近似です。
 					</Note>
+					<div className={styles.row}><Btn onClick={undo}>↩ 元に戻す (Ctrl+Z)</Btn><Btn onClick={redo}>↪ やり直す (Ctrl+Y)</Btn></div>
 					<MixerViewControls profile={profile} onEdit={update} />
 					<MixerStripBank
 						profile={profile}
@@ -3340,6 +3372,8 @@ export default function StudioTab(): React.ReactElement {
 						<Btn onClick={() => void saveProfileNow('mixer')}>ミキサーを保存（即時反映）</Btn>
 						<Btn
 							onClick={() => {
+								if (!window.confirm('ミキサーを初期化しますか？（Ctrl+Zで戻せます）')) return;
+								historyRef.current.push(profile);
 								const next = structuredClone(profile);
 								for (const strip of next.strips) {
 									strip.gainDb = 0;
