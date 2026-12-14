@@ -93,6 +93,7 @@ import {ensureNativeMediaPermission} from '@app/features/voice/engine/voice_scre
 import {
 	isStudioVoiceSendActive,
 	onStudioVoiceSendChange,
+	setStudioVoiceMuted,
 	setStudioVoiceMutedProvider,
 	type StudioVoiceSendState,
 } from '@app/features/voice/studio/StudioBridgeLifecycle';
@@ -644,6 +645,9 @@ class VoiceEngineV2AppMediaExecutionAdapter extends Store {
 	 * The local-monitor cue and direct share audio stay audible.
 	 */
 	private reportStudioVoiceSendMuted(muted: boolean): void {
+		// Lifecycle guarantee: the studio voice track follows this
+		// mute even if the bridge (re)starts after the toggle.
+		setStudioVoiceMuted(muted || this.studioVoiceExplicitlyMuted);
 		const pushToTalkGated = isPushToTalkGatedFromAppState();
 		const controls = getVoiceAudioControlsFromAppState();
 		const nonPttMuted =
@@ -1750,6 +1754,17 @@ class VoiceEngineV2AppMediaExecutionAdapter extends Store {
 		const muteStreamAudio = VoiceSettings.getMuteStreamAudio();
 		for (const publication of room.localParticipant.audioTrackPublications.values()) {
 			if (!publication) continue;
+			// Studio Live / direct-share tracks publish as
+			// ScreenShareAudio but are not screen-share audio:
+			// mic mute / mute-stream-audio sync must never mute
+			// Master OUT Live or the direct share. Only the studio
+			// voice track (Microphone source) follows mic mute.
+			if (
+				publication.source !== Track.Source.Microphone &&
+				isStudioBridgeTrack(publication.track?.mediaStreamTrack)
+			) {
+				continue;
+			}
 			let target: boolean;
 			if (publication.source === Track.Source.Microphone) {
 				target = micMuted;
