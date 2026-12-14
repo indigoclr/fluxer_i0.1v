@@ -68,6 +68,25 @@ impl LoadedPlugin {
         #[cfg(windows)]
         self.inner.close_editor();
     }
+    /// True when an endEdit arrived since the last state capture
+    /// request (debounced by the caller, captured on the UI thread).
+    pub fn take_state_dirty(&mut self) -> bool {
+        #[cfg(windows)]
+        {
+            self.inner.take_state_dirty()
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
+    /// Ask the plug-in UI thread to capture component+controller
+    /// state and emit a `plugin-state` event (editor close /
+    /// endEdit debounce / unload paths also capture directly).
+    pub fn request_state_capture(&mut self) {
+        #[cfg(windows)]
+        self.inner.request_state_capture();
+    }
     pub fn set_always_on_top(&mut self, always_on_top: bool) {
         #[cfg(windows)]
         self.inner.set_always_on_top(always_on_top);
@@ -100,6 +119,113 @@ pub fn scan_plugin(path: &str) -> Result<serde_json::Value, String> {
         let _ = path;
         Err("VST3 scan unsupported on this platform (Windows engine)".into())
     }
+}
+
+/// Hard cap for one plug-in state part / whole blob. A plug-in
+/// writing unbounded state must not OOM the engine or bloat the
+/// profile; oversize state is rejected, never truncated silently
+/// into a corrupt restore.
+pub const MAX_PLUGIN_STATE_BYTES: usize = 16 * 1024 * 1024;
+const STATE_BLOB_MAGIC: &[u8; 4] = b"FXS1";
+
+const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+pub fn base64_encode(data: &[u8]) -> String {
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+        let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
+        out.push(B64[(n >> 18) as usize & 63] as char);
+        out.push(B64[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 { B64[(n >> 6) as usize & 63] as char } else { '=' });
+        out.push(if chunk.len() > 2 { B64[n as usize & 63] as char } else { '=' });
+    }
+    out
+}
+
+/// Strict-ish decode: whitespace tolerated, any other invalid
+/// character or oversize output rejects the whole blob.
+pub fn base64_decode(input: &str) -> Option<Vec<u8>> {
+    if input.len() > (MAX_PLUGIN_STATE_BYTES + 1024) * 4 / 3 + 8 {
+        return None;
+    }
+    let mut table = [255u8; 256];
+    for (i, c) in B64.iter().enumerate() {
+        table[*c as usize] = i as u8;
+    }
+    let mut out = Vec::new();
+    let mut acc: u32 = 0;
+    let mut bits = 0;
+    for byte in input.bytes() {
+        if byte == b'=' {
+            break;
+        }
+        if byte.is_ascii_whitespace() {
+            continue;
+        }
+        let value = table[byte as usize];
+        if value == 255 {
+            return None;
+        }
+        acc = (acc << 6) | value as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+            if out.len() > MAX_PLUGIN_STATE_BYTES + 1024 {
+                return None;
+            }
+        }
+    }
+    Some(out)
+}
+
+/// Encode component + controller state into the single opaque
+/// `stateBase64` profile field: magic + u32-LE lengths + parts,
+/// base64. None when either part (or the whole) is oversize.
+pub fn encode_state_blob(component: &[u8], controller: &[u8]) -> Option<String> {
+    if component.len() > MAX_PLUGIN_STATE_BYTES
+        || controller.len() > MAX_PLUGIN_STATE_BYTES
+        || component.len() + controller.len() > MAX_PLUGIN_STATE_BYTES
+    {
+        return None;
+    }
+    let mut raw = Vec::with_capacity(12 + component.len() + controller.len());
+    raw.extend_from_slice(STATE_BLOB_MAGIC);
+    raw.extend_from_slice(&(component.len() as u32).to_le_bytes());
+    raw.extend_from_slice(component);
+    raw.extend_from_slice(&(controller.len() as u32).to_le_bytes());
+    raw.extend_from_slice(controller);
+    Some(base64_encode(&raw))
+}
+
+/// Decode a stored blob. Legacy blobs (raw component state, no
+/// magic) restore as component-only. Corrupt/oversize lengths
+/// reject instead of feeding a truncated stream to the plug-in.
+pub fn decode_state_blob(state_base64: &str) -> Option<(Vec<u8>, Vec<u8>)> {
+    let raw = base64_decode(state_base64)?;
+    if !raw.starts_with(STATE_BLOB_MAGIC) {
+        if raw.len() > MAX_PLUGIN_STATE_BYTES {
+            return None;
+        }
+        return Some((raw, Vec::new()));
+    }
+    let read_len = |at: usize| -> Option<usize> {
+        let bytes: [u8; 4] = raw.get(at..at + 4)?.try_into().ok()?;
+        let len = u32::from_le_bytes(bytes) as usize;
+        (len <= MAX_PLUGIN_STATE_BYTES).then_some(len)
+    };
+    let component_len = read_len(4)?;
+    let component = raw.get(8..8 + component_len)?.to_vec();
+    let controller_at = 8 + component_len;
+    let controller_len = read_len(controller_at)?;
+    let controller = raw
+        .get(controller_at + 4..controller_at + 4 + controller_len)?
+        .to_vec();
+    if controller_at + 4 + controller_len != raw.len() {
+        return None;
+    }
+    Some((component, controller))
 }
 
 /// VST3 IID byte layout on Windows (COM_COMPATIBLE=1): INLINE_UID
@@ -295,6 +421,30 @@ mod tests {
             clamp_editor_position(100, 100, 800, -1920, 0, 3840, 1080),
             (100, 100)
         );
+    }
+
+    #[test]
+    fn state_blob_round_trips_component_and_controller() {
+        let blob = encode_state_blob(b"comp-state", b"ctrl-state").unwrap();
+        assert_eq!(
+            decode_state_blob(&blob),
+            Some((b"comp-state".to_vec(), b"ctrl-state".to_vec()))
+        );
+        // Empty controller (editor never opened) round-trips.
+        let blob = encode_state_blob(b"only", b"").unwrap();
+        assert_eq!(decode_state_blob(&blob), Some((b"only".to_vec(), Vec::new())));
+        // Legacy raw component state still restores.
+        let legacy = base64_encode(b"legacy-raw");
+        assert_eq!(decode_state_blob(&legacy), Some((b"legacy-raw".to_vec(), Vec::new())));
+        // Corrupt magic blob / invalid base64 reject.
+        let mut raw = b"FXS1".to_vec();
+        raw.extend_from_slice(&9999u32.to_le_bytes());
+        raw.extend_from_slice(b"short");
+        assert_eq!(decode_state_blob(&base64_encode(&raw)), None);
+        assert_eq!(decode_state_blob("not!base64"), None);
+        // Oversize rejects instead of truncating.
+        let big = vec![0u8; MAX_PLUGIN_STATE_BYTES + 1];
+        assert_eq!(encode_state_blob(&big, b""), None);
     }
 
     #[test]
