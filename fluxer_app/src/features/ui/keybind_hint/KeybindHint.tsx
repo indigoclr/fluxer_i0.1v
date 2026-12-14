@@ -4,6 +4,7 @@ import Accessibility from '@app/features/accessibility/state/Accessibility';
 import type {KeybindCommand, KeyCombo} from '@app/features/input/state/InputKeybind';
 import Keybind from '@app/features/input/state/InputKeybind';
 import {
+	formatKeyCombo,
 	formatPrimaryKeySymbol,
 	getPrimaryKeyForComboDisplay,
 	isPrimaryKeyAlreadyRepresentedByModifier,
@@ -64,6 +65,11 @@ interface KeyPart {
 const isShiftKeyName = (key: string): boolean => key === 'Shift' || key === 'ShiftLeft' || key === 'ShiftRight';
 
 const formatKeyParts = (i18n: I18n, combo: KeyCombo): Array<KeyPart> => {
+	// Side-specific modifier-only keys keep their side in the hint
+	// (右Ctrl), matching settings and tooltips.
+	if (combo.modifierOnly && combo.modifierSide && !combo.bothSides) {
+		return [{label: formatKeyCombo(i18n, combo)}];
+	}
 	const parts: Array<KeyPart> = [];
 	const mac = isMacPlatform();
 	if (combo.ctrl) {
