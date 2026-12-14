@@ -21,8 +21,10 @@ export const MASTER_INSERT_CAPACITY = 5;
 export type StudioSourceKind =
 	'voice-mic' | 'mixer-input' | 'display' | 'window' | 'application-audio' | 'system-audio' | 'camera' | 'microphone';
 
-/** Master subsets an Out route can join. Discord is not a
- * subset: it always receives the whole Master OUT. */
+/** Routing labels an Out route can carry into the one internal
+ * master instance (Voice/Live labels sum before processing and
+ * split after; Monitor is the cue label). Discord is not a
+ * label: it always receives the whole Master OUT. */
 export type MasterDestinationId = 'fluxer-voice' | 'fluxer-live' | 'local-monitor';
 /** Derived/legacy destination ids (discord-bot = Master OUT). */
 export type StudioDestinationId = MasterDestinationId | 'discord-bot';
@@ -33,10 +35,14 @@ export type StudioDestinationId = MasterDestinationId | 'discord-bot';
  * track/bus output candidate offers it as Out·Voice /
  * Out·Live / Out·Monitor. Only tracks routed here enter
  * the master stage (master mute/fader -> master inserts A-E ->
- * Master OUT). Master OUT exits to BOTH voice outputs at once:
- * the Fluxer voice channel (Voice + Live separate tracks, fixed
- * ON) and Discord voice, and the mic-test return / master meter
- * are exactly that Master OUT signal. There is no direct
+ * Master OUT). Internally one master instance processes the
+ * union once;
+ * Master OUT then splits to BOTH voice outputs at once:
+ * the Fluxer voice channel (Voice mono fold + Live stereo,
+ * separate tracks fixed ON) and Discord voice, and the
+ * mic-test return / master meter are exactly that Master OUT
+ * signal. Monitor is the pre-PTT split plus cue-exclusive
+ * Out·Monitor audio. There is no direct
  * Discord/Monitor bypass; screen/app share audio is the sole
  * exempt path and never enters this routing.
  */
@@ -141,10 +147,12 @@ export interface Route {
 	 * Sends are routes without this flag; at most one per fromId. */
 	readonly mainOutput?: boolean;
 	/**
-	 * Only for routes to MASTER_IN_ID ("Out"): which master subset
-	 * this route joins (Fluxer Voice track, Fluxer Live track, or
-	 * local Monitor cue). Voice/Live also reach Discord + mic test
-	 * via Master OUT. Absent/invalid = unset: shown as Out·未設定
+	 * Only for routes to MASTER_IN_ID ("Out"): which routing
+	 * label this route carries into the one master (Voice label,
+	 * Live label, or local Monitor cue). Voice/Live labels are
+	 * changeable routing, summed before the single master stage
+	 * and split after it; both reach Discord + mic test via
+	 * Master OUT. Absent/invalid = unset: shown as Out·未設定
 	 * and sends nowhere; no source-kind default is ever assumed.
 	 */
 	readonly masterDestination?: MasterDestinationId;
@@ -848,13 +856,14 @@ export function defaultStudioProfile(): StudioProfile {
 			{sourceId: mixerInput.id, gainDb: 0, muted: false, solo: false, pan: 0, panLeft: -1, panRight: 1, preampPercent: 100},
 		],
 		buses: [liveBus, ...extraBuses],
-		// Initial routing only (changeable in the mixer): voice joins
-		// the Voice subset. Every bus track starts empty: no route
+		// Initial routing only (changeable in the mixer): voice
+		// carries the Voice label into the one master. Every bus
+		// track starts empty: no route
 		// into or out of any bus by default, and the generic input
 		// is unrouted until the user assigns it (directly to Out or
 		// via a bus). Existing profiles keep their routing; this
-		// only shapes new profiles. Master OUT feeds Fluxer
-		// Voice+Live and Discord at once, so no separate Discord
+		// only shapes new profiles. Master OUT splits to Fluxer
+		// Voice/Mix and Discord at once, so no separate Discord
 		// route exists.
 		routes: [
 			{id: 'route-voice-mic-call', fromId: voiceMic.id, toId: MASTER_IN_ID, masterDestination: 'fluxer-voice', enabled: true, gainDb: 0, mainOutput: true},
