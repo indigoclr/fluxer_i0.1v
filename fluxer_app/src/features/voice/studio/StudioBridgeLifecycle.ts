@@ -140,7 +140,8 @@ export function onStudioVoiceSendChange(
 	return () => voiceSendListeners.delete(listener);
 }
 
-/** Effective call mute (self/server/deafen/PTT/permission). */
+/** Effective call mute incl. PTT (publication state only;
+ * the engine receives voice-mic mute and PTT gate separately). */
 export function setStudioVoiceMutedProvider(provider: (() => boolean) | null): void {
 	voiceMutedProvider = provider;
 }
