@@ -88,12 +88,10 @@ export const STUDIO_IPC_CHANNELS = Object.freeze({
 	saveProfile: 'fluxer-studio:save-profile',
 	updateProfile: 'fluxer-studio:update-profile',
 	scanVst3: 'fluxer-studio:scan-vst3',
-	portableStatus: 'fluxer-studio:portable-status',
 	discordStatus: 'fluxer-studio:discord-status',
 	discordSetToken: 'fluxer-studio:discord-set-token',
 	discordClearToken: 'fluxer-studio:discord-clear-token',
 	discordInviteUrl: 'fluxer-studio:discord-invite-url',
-	classifyEndpoints: 'fluxer-studio:classify-endpoints',
 	discordDisconnect: 'fluxer-studio:discord-disconnect',
 	discordLogin: 'fluxer-studio:discord-login',
 	discordState: 'fluxer-studio:discord-state',
@@ -117,11 +115,9 @@ export const STUDIO_IPC_CHANNELS = Object.freeze({
 	engineStatus: 'fluxer-studio:engine-status',
 	openEditor: 'fluxer-studio:open-editor',
 	closeEditor: 'fluxer-studio:close-editor',
-	focusEditor: 'fluxer-studio:focus-editor',
 	bridgeState: 'fluxer-studio:bridge-state',
 	selfTest: 'fluxer-studio:self-test',
 	machineInfo: 'fluxer-studio:machine-info',
-	machineLoad: 'fluxer-studio:machine-load',
 	listShareInputs: 'fluxer-studio:list-share-inputs',
 	selectScreenRegion: 'fluxer-studio:select-screen-region',
 });
@@ -827,7 +823,8 @@ const studioEngine = new StudioEngine({
 });
 
 /**
- * Append confirmed-crashed slots to the persisted blacklist (keyed by
+ * Record a crash strike for an identified culprit slot and, on a
+ * repeat, append it to the persisted blacklist (keyed by
  * classId + module file name — same keying as Vst3Blacklist, so one
  * bad Waves plugin does not blacklist the whole WaveShell) and
  * return the updated profile so the engine reconfigures/restarts
@@ -850,7 +847,7 @@ function persistBlacklistedSlots(
 			// Built-in inserts are never blacklisted (no file, cannot crash).
 			if (slot == null || isBuiltinSlot(slot)) continue;
 			const key = vst3BlacklistKey(slot);
-			// Only REPEATED confirmed crashes blacklist (deep-hosting):
+			// Only REPEATED identified crashes blacklist (deep-hosting):
 			// first crash records a strike and retries once; crash,
 			// popup-waiting and unauthorized are distinct states and
 			// the latter two never reach this path.
@@ -1523,16 +1520,6 @@ export function registerStudioIpcHandlers(): void {
 			})
 			.sort((a, b) => a.name.localeCompare(b.name));
 	});
-	ipcMain.handle(STUDIO_IPC_CHANNELS.portableStatus, () => {
-		const configured = getConfiguredUserDataPaths();
-		return {
-			portable: isPortableMode(),
-			dataBase: configured?.base ?? null,
-			tempPath: configured?.tempPath ?? null,
-			usedStandardFallback: configured?.usedStandardFallback ?? false,
-			portableIssue: configured?.portableIssue ?? null,
-		};
-	});
 	const tokenName = (): string => currentProfile().discord.tokenSecretName;
 	ipcMain.handle(STUDIO_IPC_CHANNELS.discordStatus, () => {
 		// One profile read + one secret decrypt per status call
@@ -1589,13 +1576,6 @@ export function registerStudioIpcHandlers(): void {
 			};
 		}
 		return {ok: true, url: discordInviteUrl(applicationId), applicationId};
-	});
-	ipcMain.handle(STUDIO_IPC_CHANNELS.classifyEndpoints, (_event, raw: unknown) => {
-		const endpoints = (Array.isArray(raw) ? raw : []).filter(
-			(e): e is WindowsCaptureEndpoint =>
-				e != null && typeof e === 'object' && typeof (e as WindowsCaptureEndpoint).id === 'string',
-		);
-		return rankShareInputEndpoints(endpoints);
 	});
 	ipcMain.handle(STUDIO_IPC_CHANNELS.discordDisconnect, () => {
 		discordAutoLoginSuppressed = true;
@@ -1754,14 +1734,6 @@ export function registerStudioIpcHandlers(): void {
 	});
 	ipcMain.handle(STUDIO_IPC_CHANNELS.closeEditor, (_event, raw: unknown) =>
 		typeof raw === 'string' && raw ? studioEngine.closeEditor(raw) : {ok: false, error: 'スロットIDが指定されていません。'});
-	ipcMain.handle(STUDIO_IPC_CHANNELS.focusEditor, (_event, raw: unknown) => {
-		if (typeof raw !== 'string' || !raw) return {ok: false, error: 'スロットIDが指定されていません。'};
-		const {profile, cleared} = clearBlacklistForSlot(raw);
-		const result = studioEngine.focusEditor(raw, profile);
-		return cleared && result.ok
-			? {...result, note: 'ブラックリストを解除してエディタを再試行しました。'}
-			: result;
-	});
 
 	// Enumerate capture endpoints, render (output) endpoints and running
 	// apps via the native engine (`list-audio`), so app outputs can be
@@ -1894,7 +1866,6 @@ export function registerStudioIpcHandlers(): void {
 	});
 	ipcMain.handle(STUDIO_IPC_CHANNELS.selectScreenRegion, () => selectScreenRegion());
 	ipcMain.handle(STUDIO_IPC_CHANNELS.machineInfo, () => machineInfo());
-	ipcMain.handle(STUDIO_IPC_CHANNELS.machineLoad, () => machineLoad());
 	// Startup does NOT auto-open studio settings (2026-12-14 speed
 	// pass): rendering the settings tab + its profile/input/machine
 	// loads on every launch taxed startup for a surface the user did
