@@ -218,8 +218,17 @@ export const THEME_PALETTES: Record<ColorSystemTheme, ThemePalette> = {
 	},
 };
 
+// Used by scripts/GenerateColorSystem.ts during codegen; do not remove as
+// unused just because no runtime module imports them.
+export const BRAND_PRESSED_RATIO = 90;
+
 export function getThemePalette(theme: string): ThemePalette {
 	return THEME_PALETTES[theme as ColorSystemTheme] ?? THEME_PALETTES[ThemeTypes.DARK];
+}
+
+export function brandTintMix(tint: BrandTint, state: 'rest' | 'hover'): string {
+	const ratio = tint[state];
+	return `color-mix(in srgb, var(--brand-primary) ${ratio}%, var(${tint.surface}) ${100 - ratio}%)`;
 }
 
 function clamp01(value: number): number {
