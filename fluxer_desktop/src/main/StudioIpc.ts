@@ -4,9 +4,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {createChildLogger} from '@electron/common/Logger';
 import {getConfiguredUserDataPaths, isPortableMode} from '@electron/common/UserDataPath';
-import {validateDawShareConfig} from '@electron/studio/DawShare';
 import {validateRouting} from '@electron/studio/Mixer';
-import {applyProfilePatch, loadStudioProfile, migrateStudioProfile, saveStudioProfile} from '@electron/studio/ProfileStore';
+import {applyProfilePatch, legacyProfileHints, loadStudioProfile, migrateStudioProfile, saveStudioProfile, type ProfileLoadResult} from '@electron/studio/ProfileStore';
 import {DeferredProfileSave} from '@electron/studio/DeferredProfileSave';
 import {discordInviteUrl, isPlausibleApplicationId, isPlausibleBotToken} from '@electron/studio/DiscordSetup';
 import {
@@ -30,17 +29,15 @@ import {
 	AutoTierController,
 	lowSpecHooks,
 	resolveQualityTier,
+	type MachineSpec,
 	type QualityTier,
 } from '@electron/studio/QualityTier';
 import {
-	applyMultipleShareInputs,
-	applyDawSharePreset,
 	captureShareInput,
 	isLikelyDawProcessName,
 	processLoopbackShareInput,
+	rankShareInputEndpoints,
 	renderLoopbackShareInput,
-	type ClassifiedEndpoint,
-	rankEndpointsForDawShare,
 	type ShareInput,
 	type WindowsCaptureEndpoint,
 } from '@electron/studio/WindowsAudio';
@@ -81,7 +78,7 @@ const logger = createChildLogger('StudioIpc');
 
 /**
  * IPC surface for the studio feature set (mixer/routing, Voice FX,
- * DAW Share, Discord bridge configuration). The profile lives in the
+ * mixer inputs, Discord configuration). The profile lives in the
  * configured data directory — the portable folder in portable mode — and
  * every save is validated before it touches disk. Audio itself never
  * crosses this boundary; it stays in the realtime paths.
@@ -97,7 +94,6 @@ export const STUDIO_IPC_CHANNELS = Object.freeze({
 	discordClearToken: 'fluxer-studio:discord-clear-token',
 	discordInviteUrl: 'fluxer-studio:discord-invite-url',
 	classifyEndpoints: 'fluxer-studio:classify-endpoints',
-	applyDawSharePreset: 'fluxer-studio:apply-daw-preset',
 	discordDisconnect: 'fluxer-studio:discord-disconnect',
 	discordLogin: 'fluxer-studio:discord-login',
 	discordState: 'fluxer-studio:discord-state',
@@ -123,7 +119,6 @@ export const STUDIO_IPC_CHANNELS = Object.freeze({
 	closeEditor: 'fluxer-studio:close-editor',
 	focusEditor: 'fluxer-studio:focus-editor',
 	bridgeState: 'fluxer-studio:bridge-state',
-	applyInputs: 'fluxer-studio:apply-inputs',
 	selfTest: 'fluxer-studio:self-test',
 	machineInfo: 'fluxer-studio:machine-info',
 	machineLoad: 'fluxer-studio:machine-load',
@@ -167,13 +162,89 @@ export interface StudioMachineLoad {
 const GIB = 1024 * 1024 * 1024;
 const round1 = (value: number): number => Math.round(value * 10) / 10;
 
+/**
+ * Generic capture-selection problems surfaced on save: a virtual
+ * device is unsupported wherever it is selected (mixer input strip
+ * or the designated audio-share output), and a process-loopback
+ * selection without a target process can never capture. The
+ * assignment itself is kept; these are warnings for the UI.
+ */
+function captureSelectionProblems(profile: StudioProfile): Array<string> {
+	const problems: Array<string> = [];
+	const check = (label: string, inputKind: string | undefined, targetProcessId: number | null | undefined): void => {
+		if (inputKind === 'virtual-device') {
+			problems.push(
+				`${label}は仮想デバイスのため非対応です。IFループバック入力ペアかアプリ出力（プロセスループバック）を選んでください。`,
+			);
+		}
+		if (inputKind === 'wasapi-process-loopback' && targetProcessId == null) {
+			problems.push(`${label}はプロセスループバックですが対象アプリが未選択です。`);
+		}
+	};
+	for (const source of profile.sources) {
+		if (source.kind !== 'mixer-input' || !source.enabled) continue;
+		check(`入力「${source.name}」`, source.inputKind, source.targetProcessId);
+	}
+	const output = profile.settings.audioShareOutput;
+	if (profile.settings.audioShareEnabled === true && output != null) {
+		check(
+			`音声共有の出力「${output.name}」`,
+			output.group === 'process-loopback' ? 'wasapi-process-loopback' : output.inputKind,
+			output.targetProcessId,
+		);
+	}
+	return problems;
+}
+
 let machineInfoCache: Promise<StudioMachineInfo> | null = null;
+/**
+ * Runtime-only low-spec state: machine detection and the current
+ * tier reason live here, never in the profile (a portable folder
+ * moved to another PC re-detects instead of reusing stale facts).
+ * A legacy profile's stored detection only seeds this until the
+ * first real detection of the current PC lands.
+ */
+let detectedMachine: MachineSpec | null = null;
+let currentTierReason = '';
+/** Legacy screenShareAppAudio awaiting the share picker (runtime). */
+let pendingLegacyScreenShareAppAudio: boolean | undefined;
+let legacyScreenShareAppAudioConsumed = false;
+
+function noteLegacyHints(hints: Pick<ProfileLoadResult, 'legacyScreenShareAppAudio' | 'legacyMachineDetection'>): void {
+	if (detectedMachine == null && hints.legacyMachineDetection != null) {
+		detectedMachine = hints.legacyMachineDetection;
+		studioEngine.setMachineSpec(detectedMachine);
+	}
+	if (!legacyScreenShareAppAudioConsumed && typeof hints.legacyScreenShareAppAudio === 'boolean') {
+		pendingLegacyScreenShareAppAudio = hints.legacyScreenShareAppAudio;
+	}
+}
+
 async function machineInfo(): Promise<StudioMachineInfo> {
 	// Hardware identity is static for the session; only free RAM moves.
 	// Cache the GPU probe instead of re-running it per settings open.
 	if (machineInfoCache == null) machineInfoCache = detectMachineInfo();
 	const info = await machineInfoCache;
+	if (info.cores > 0 && info.totalRamGB > 0) {
+		const spec: MachineSpec = {
+			cores: info.cores,
+			totalRamGB: info.totalRamGB,
+			gpuName: info.gpuName,
+			hwEncoder: info.hwEncoder,
+		};
+		const changed = JSON.stringify(spec) !== JSON.stringify(detectedMachine);
+		detectedMachine = spec;
+		studioEngine.setMachineSpec(spec);
+		if (changed) broadcastBridgeState();
+	}
 	return {...info, freeRamGB: round1(os.freemem() / GIB)};
+}
+
+/** Detect the current PC once in the background (auto tier). */
+function ensureMachineDetection(): void {
+	void machineInfo().catch(() => {
+		// Detection failure leaves the conservative low tier.
+	});
 }
 
 async function detectMachineInfo(): Promise<StudioMachineInfo> {
@@ -352,10 +423,11 @@ function applyActivityReport(report: ActivityReport, profile?: StudioProfile): A
  * Low-spec auto-degradation sampling (main process): while a call /
  * live share is active, sample machine load every 2 s and drive the
  * AutoTierController. A tier change is applied immediately (engine
- * meter throttling + bridge hooks for encode/preview), persisted
- * once as currentTierReason, and never locks out a manual tier.
- * Idle stops sampling (zero idle cost). encodeOverload only comes
- * from the share surface's activity reports; it is never invented.
+ * meter throttling + bridge hooks for encode/preview); the reason
+ * is runtime state shown in settings, never persisted, and a
+ * manual tier is never locked out. Idle stops sampling (zero idle
+ * cost). encodeOverload only comes from the share surface's
+ * activity reports; it is never invented.
  */
 let autoTierController: AutoTierController | null = null;
 let autoTierKey = '';
@@ -368,16 +440,23 @@ function sampleAutoTier(): void {
 	const active =
 		lastActivity.inCall || lastActivity.liveSharing || lastActivity.discordSending || lastActivity.studioUiVisible;
 	if (!active || settings.qualityTier !== 'auto') {
+		let changed = false;
 		if (studioEngine.getTierOverride() != null) {
 			studioEngine.setTierOverride(null);
-			broadcastBridgeState();
+			changed = true;
 		}
+		if (currentTierReason !== '') {
+			currentTierReason = '';
+			changed = true;
+		}
+		if (changed) broadcastBridgeState();
 		return;
 	}
-	const key = `${settings.qualityTierLocked}|${resolveQualityTier(settings)}`;
+	const baseTier = resolveQualityTier(settings, detectedMachine);
+	const key = `${settings.qualityTierLocked}|${baseTier}`;
 	if (autoTierController == null || key !== autoTierKey) {
 		autoTierKey = key;
-		autoTierController = new AutoTierController(resolveQualityTier(settings), {
+		autoTierController = new AutoTierController(baseTier, {
 			locked: settings.qualityTierLocked,
 		});
 	}
@@ -390,20 +469,7 @@ function sampleAutoTier(): void {
 	if (!result.changed) return;
 	const tier: QualityTier = result.tier;
 	studioEngine.setTierOverride(tier);
-	const updated: StudioProfile = {
-		...profile,
-		settings: {...settings, currentTierReason: result.reason},
-	};
-	try {
-		const configured = getConfiguredUserDataPaths();
-		cachedProfile = configured != null ? saveStudioProfile(configured.base, updated) : updated;
-		deferredProfileSave.adoptPersisted();
-	} catch {
-		cachedProfile = updated;
-		deferredProfileSave.schedule(updated);
-		// Persisting the reason is best-effort; the tier still applies
-		// and the deferred flush retries the write.
-	}
+	currentTierReason = result.reason;
 	logger.info('Studio quality tier changed', {tier, reason: result.reason});
 	broadcastBridgeState();
 }
@@ -448,7 +514,10 @@ const deferredProfileSave = new DeferredProfileSave<StudioProfile>({
 
 /** Pending deferred profile if any, else the on-disk profile. */
 function latestProfile(dataBase: string): StudioProfile {
-	return deferredProfileSave.pending ?? loadStudioProfile(dataBase).profile;
+	if (deferredProfileSave.pending != null) return deferredProfileSave.pending;
+	const loaded = loadStudioProfile(dataBase);
+	noteLegacyHints(loaded);
+	return loaded.profile;
 }
 
 /**
@@ -598,9 +667,9 @@ function bridgeState(): unknown {
 			// these caps; voice audio is never capped.
 			lowSpec:
 				settings != null
-					? lowSpecHooks(settings, studioEngine.getTierOverride() ?? undefined)
+					? lowSpecHooks(settings, studioEngine.getTierOverride() ?? undefined, detectedMachine)
 					: null,
-			currentTierReason: settings?.currentTierReason ?? '',
+			currentTierReason,
 		},
 	};
 }
@@ -889,6 +958,10 @@ export function registerStudioIpcHandlers(): void {
 	} catch {
 		// Retried lazily by the sink / auto-login.
 	}
+	// Machine detection is runtime state: detect the current PC once
+	// so the auto tier is right without opening settings, and never
+	// reuse facts stored by a legacy profile on another PC.
+	ensureMachineDetection();
 
 	// Discord always-on notifications: Gateway events broadcast to every
 	// window so the renderer can badge/toast outside Discord mode and
@@ -956,7 +1029,10 @@ export function registerStudioIpcHandlers(): void {
 		}
 		const loaded = loadStudioProfile(dataBase());
 		cachedProfile = loaded.profile;
-		return loaded;
+		noteLegacyHints(loaded);
+		return pendingLegacyScreenShareAppAudio === undefined
+			? loaded
+			: {...loaded, legacyScreenShareAppAudio: pendingLegacyScreenShareAppAudio};
 	});
 	// One save contract for every surface: {ok, profile, problems,
 	// revision} on success, {ok:false, error, profile, problems,
@@ -966,6 +1042,24 @@ export function registerStudioIpcHandlers(): void {
 	// no longer revert each other with whole-profile overwrites.
 	const handleSaveProfile = (raw: unknown): unknown => {
 		const record = raw != null && typeof raw === 'object' ? (raw as Record<string, unknown>) : null;
+		// Legacy fields in a save payload are migration input only:
+		// capture their runtime hints, never persist them. The share
+		// picker consumes the app-audio hint by patching it to null.
+		if (record != null) {
+			const patchRecord = record.patch != null && typeof record.patch === 'object'
+				? (record.patch as Record<string, unknown>)
+				: null;
+			if (
+				patchRecord?.legacyScreenShareAppAudio === null ||
+				(patchRecord?.settings != null && typeof patchRecord.settings === 'object' &&
+					(patchRecord.settings as Record<string, unknown>).screenShareAppAudio === null)
+			) {
+				legacyScreenShareAppAudioConsumed = true;
+				pendingLegacyScreenShareAppAudio = undefined;
+			} else {
+				noteLegacyHints(legacyProfileHints(patchRecord ?? record));
+			}
+		}
 		const isPatch =
 			record != null &&
 			'patch' in record &&
@@ -1051,7 +1145,7 @@ export function registerStudioIpcHandlers(): void {
 		};
 		const problems = [
 			...validateRouting(profile).map((problem) => problem.message),
-			...validateDawShareConfig(profile.dawShare, process.platform).map((problem) => problem.message),
+			...captureSelectionProblems(profile),
 		];
 		let saved: StudioProfile;
 		if (deferPersist) {
@@ -1457,7 +1551,7 @@ export function registerStudioIpcHandlers(): void {
 		clearStudioSecret(dataBase(), tokenName());
 		return {ok: true};
 	});
-	ipcMain.handle(STUDIO_IPC_CHANNELS.discordInviteUrl, (_event, raw: unknown, preset: unknown) => {
+	ipcMain.handle(STUDIO_IPC_CHANNELS.discordInviteUrl, (_event, raw: unknown) => {
 		// After token validation the client/application id is known from
 		// the bot itself, so an empty input falls back to it.
 		const fromBot = getDiscordBotState().applicationId;
@@ -1469,26 +1563,14 @@ export function registerStudioIpcHandlers(): void {
 				error: 'Application ID（17〜20桁の数字）を入力するか、先に接続テストでトークンを検証してください。',
 			};
 		}
-		const chosen = preset === 'moderation' || preset === 'management' ? preset : 'basic';
-		return {ok: true, url: discordInviteUrl(applicationId, chosen), applicationId};
+		return {ok: true, url: discordInviteUrl(applicationId), applicationId};
 	});
 	ipcMain.handle(STUDIO_IPC_CHANNELS.classifyEndpoints, (_event, raw: unknown) => {
 		const endpoints = (Array.isArray(raw) ? raw : []).filter(
 			(e): e is WindowsCaptureEndpoint =>
 				e != null && typeof e === 'object' && typeof (e as WindowsCaptureEndpoint).id === 'string',
 		);
-		return rankEndpointsForDawShare(endpoints);
-	});
-	ipcMain.handle(STUDIO_IPC_CHANNELS.applyDawSharePreset, (_event, raw: unknown) => {
-		const endpoint = raw as ClassifiedEndpoint;
-		const current = latestProfile(dataBase());
-		const applied = applyDawSharePreset(current, endpoint);
-		const profile = saveStudioProfile(dataBase(), applied);
-		deferredProfileSave.adoptPersisted();
-		cachedProfile = profile;
-		studioEngine.configure(profile);
-		logger.info('Applied DAW出力共有 preset', {inputKind: endpoint.inputKind});
-		return {ok: true, profile, problems: validateRouting(profile).map((problem) => problem.message), revision: profile.revision ?? 0};
+		return rankShareInputEndpoints(endpoints);
 	});
 	ipcMain.handle(STUDIO_IPC_CHANNELS.discordDisconnect, () => {
 		discordAutoLoginSuppressed = true;
@@ -1590,11 +1672,11 @@ export function registerStudioIpcHandlers(): void {
 	ipcMain.handle(STUDIO_IPC_CHANNELS.powerPlan, () => {
 		const plan = powerManager.update(lastActivity, Date.now());
 		// Main is the single quality-tier controller: the renderer only
-		// writes qualityTier/locked/heavyEffectsOff/detected* and reads
+		// writes qualityTier/locked/heavyEffectsOff and reads
 		// the effective tier + caps from here (no destructive rewrite of
 		// video/meter fields, no second load sampler in the renderer).
 		const settings = cachedProfile?.settings;
-		const hooks = settings != null ? lowSpecHooks(settings, studioEngine.getTierOverride() ?? undefined) : null;
+		const hooks = settings != null ? lowSpecHooks(settings, studioEngine.getTierOverride() ?? undefined, detectedMachine) : null;
 		return {
 			...plan,
 			quality: hooks == null ? null : {
@@ -1610,7 +1692,7 @@ export function registerStudioIpcHandlers(): void {
 				decorativeEffects: hooks.decorativeEffects,
 				thumbnailCacheCapMB: hooks.thumbnailCacheCapMB,
 				pluginWarnAbove: hooks.maxPluginsWarn,
-				reason: settings?.currentTierReason ?? '',
+				reason: currentTierReason,
 			},
 			load: machineLoad(),
 		};
@@ -1655,19 +1737,9 @@ export function registerStudioIpcHandlers(): void {
 			? {...result, note: 'ブラックリストを解除してエディタを再試行しました。'}
 			: result;
 	});
-	ipcMain.handle(STUDIO_IPC_CHANNELS.applyInputs, (_event, raw: unknown) => {
-		const endpoints = (Array.isArray(raw) ? raw : []) as Array<ClassifiedEndpoint>;
-		const current = latestProfile(dataBase());
-		const applied = applyMultipleShareInputs(current, endpoints);
-		const profile = saveStudioProfile(dataBase(), applied);
-		deferredProfileSave.adoptPersisted();
-		cachedProfile = profile;
-		studioEngine.configure(profile);
-		return {ok: true, profile, problems: validateRouting(profile).map((problem) => problem.message), revision: profile.revision ?? 0};
-	});
 
 	// Enumerate capture endpoints, render (output) endpoints and running
-	// apps via the native engine (`list-audio`), so DAW outputs can be
+	// apps via the native engine (`list-audio`), so app outputs can be
 	// selected as mixer inputs: 入力デバイス / 出力デバイスのループバック /
 	// アプリ出力 (process loopback). Fluxer's own process tree is removed
 	// from the app list (echo prevention). Never throws.
@@ -1736,7 +1808,7 @@ export function registerStudioIpcHandlers(): void {
 			})
 			.map((proc) => processLoopbackShareInput({pid: proc.pid, name: proc.name}));
 		return {
-			capture: rankEndpointsForDawShare(parsed.capture ?? []).map(captureShareInput),
+			capture: rankShareInputEndpoints(parsed.capture ?? []).map(captureShareInput),
 			render: (parsed.render ?? []).map(renderLoopbackShareInput),
 			processes: apps,
 			error: parsed.error ?? null,
