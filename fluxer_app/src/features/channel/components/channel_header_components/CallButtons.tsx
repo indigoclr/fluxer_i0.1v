@@ -60,7 +60,7 @@ const VoiceCallButton = observer(({channel}: {channel: Channel}) => {
 				await CallUtils.requestStartCall(
 					i18n,
 					channel.id,
-					CallUtils.getCallStartRequestOptions(event, {kind: 'voice'}),
+					CallUtils.getCallStartRequestOptions(event),
 				);
 			}
 		},
