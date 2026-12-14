@@ -170,10 +170,6 @@ export function acquireVoiceInputContext(): VoiceInputContextLease | null {
 	return entry ? leaseEntry(entry, false) : null;
 }
 
-export function acquireIdleVoiceInputContext(): VoiceInputContextLease | null {
-	return isVoiceInputSourceLive() ? null : acquireVoiceInputContext();
-}
-
 function createSource(entry: VoiceInputContextEntry, track: MediaStreamTrack): MediaStreamAudioSourceNode | null {
 	try {
 		return entry.context.createMediaStreamSource(new MediaStream([track]));
