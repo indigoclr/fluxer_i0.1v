@@ -16,8 +16,9 @@ import type {LocalParticipant} from 'livekit-client';
  *
  * Stability: nothing here runs until startStudioPcmBridge is called
  * with a connected room; the existing mic path is untouched. Frames
- * arriving faster than playback are dropped oldest in the worklet
- * ring buffer (bounded latency, never blocks).
+ * arriving faster than playback are trimmed oldest-first in the
+ * worklet ring to a 30 ms standing target (bounded latency, never
+ * blocks, never accumulates after a stall).
  *
  * Unverified on real device: worklet underrun behaviour, track source
  * labelling server-side, and interaction with the voice engine's own
@@ -42,7 +43,13 @@ class StudioPcmProcessor extends AudioWorkletProcessor {
 	constructor(options) {
 		super();
 		this.channels = options.processorOptions.channels;
-		this.capacity = 48000 * this.channels; // 1 s ring
+		// Bounded standing latency (2026-12-14): capacity 120 ms,
+		// backlog trimmed oldest-first to a 30 ms target. The old
+		// 1 s ring had no trim, so any IPC/main-thread stall became
+		// permanent added latency for the rest of the call.
+		this.capacity = 5760 * this.channels;
+		this.maxStanding = 2880 * this.channels; // 60 ms
+		this.targetStanding = 1440 * this.channels; // 30 ms
 		this.ring = new Float32Array(this.capacity);
 		this.write = 0;
 		this.read = 0;
@@ -60,6 +67,11 @@ class StudioPcmProcessor extends AudioWorkletProcessor {
 				this.ring[this.write] = samples[i];
 				this.write = (this.write + 1) % this.capacity;
 				this.available++;
+			}
+			if (this.available > this.maxStanding) {
+				const drop = this.available - this.targetStanding;
+				this.read = (this.read + drop) % this.capacity;
+				this.available = this.targetStanding;
 			}
 		};
 	}
@@ -241,7 +253,7 @@ export async function startStudioPcmBridge(
 ): Promise<StudioBridgeHandle> {
 	const globalPcm = (window as unknown as {fluxerStudioPcm?: StudioPcmGlobal}).fluxerStudioPcm;
 	if (globalPcm == null) throw new Error('studio PCM bridge unavailable (not desktop)');
-	const context = new AudioContext({sampleRate: 48000});
+	const context = new AudioContext({sampleRate: 48000, latencyHint: 'interactive'});
 	const plan = planStudioTrackPublish(settings);
 	const assignments = plan.extraAssignments;
 	if (plan.overflowAssignments.length > 0) {
