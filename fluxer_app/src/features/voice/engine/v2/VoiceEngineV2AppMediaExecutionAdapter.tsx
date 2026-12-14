@@ -24,6 +24,8 @@ import {
 	isPushToMuteActiveFromAppState,
 	isPushToTalkActiveFromAppState,
 	isPushToTalkGatedFromAppState,
+	playPushToTalkSound,
+	preparePushToTalkSound,
 } from '@app/features/voice/engine/VoiceAudioControls';
 import VoiceDevicePermissionState from '@app/features/voice/engine/VoiceDevicePermissionState';
 import type {EffectiveAudioState} from '@app/features/voice/engine/VoiceEffectiveAudioState';
@@ -1613,7 +1615,13 @@ class VoiceEngineV2AppMediaExecutionAdapter extends Store {
 			'function',
 			'applyPushToTalkHold.getCurrentUserVoiceState must be a function',
 		);
+		const wasHeld = Keybind.pushToTalkHeld;
 		Keybind.setPushToTalkHeld(held);
+		// Local feedback tone on the actual transition only (held
+		// repeats and forced resets stay silent). Played before
+		// every mute/deafen early return: it is local-only and
+		// never enters the master or any send path.
+		if (wasHeld !== held && isPushToTalkActiveFromAppState()) playPushToTalkSound(held);
 		// Post-master gate first: Discord-only sending and a
 		// muted/deafened Fluxer state must still track PTT.
 		this.reportStudioVoiceSendMuted(this.shouldMuteMicrophonePublication());
@@ -1672,6 +1680,9 @@ class VoiceEngineV2AppMediaExecutionAdapter extends Store {
 		);
 		Keybind.resetPushToTalkState();
 		Keybind.resetPushToMuteState();
+		// Warm the local PTT tone context/output device so the
+		// first press is immediate and correctly routed.
+		if (isPushToTalkActiveFromAppState()) preparePushToTalkSound();
 		this.reportStudioVoiceSendMuted(this.shouldMuteMicrophonePublication());
 		const serverVoiceState = getCurrentUserVoiceState();
 		const audioState = this.getEffectiveAudioState({
