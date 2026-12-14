@@ -225,7 +225,7 @@ export const DAW_SHARE_SOURCE_ID = 'daw-share';
 
 /**
  * Apply the DAW出力共有 preset: the chosen endpoint becomes the DAW
- * Share source, routed into the live bus (Fluxer Live Share + Discord)
+ * Share source, routed into the live bus, then MasterIN Out·Live (Master OUT feeds Fluxer+Discord)
  * and never into the voice-mic destination. Idempotent.
  */
 export function applyDawSharePreset(
@@ -264,21 +264,29 @@ export function applyDawSharePreset(
 	const liveBusId = profile.buses.find((bus) => bus.id === 'live-bus')?.id ?? profile.buses[0]?.id ?? 'live-bus';
 	const wanted: Array<Route> = [
 		{id: 'route-daw-live', fromId: DAW_SHARE_SOURCE_ID, toId: liveBusId, enabled: true, gainDb: 0, mainOutput: true},
-		// Live bus main output is MasterIN ("Out") feeding Fluxer Mix
-		// through the master; the Discord send likewise via master.
+		// Live bus main output is MasterIN (Out·Live): Master OUT
+		// feeds Fluxer and Discord at once, so there is no
+		// separate Discord route to create or preserve.
 		{id: 'route-live-fluxer', fromId: liveBusId, toId: 'master-in', masterDestination: 'fluxer-live', enabled: true, gainDb: 0, mainOutput: true},
-		{id: 'route-live-discord', fromId: liveBusId, toId: 'master-in', masterDestination: 'discord-bot', enabled: true, gainDb: 0},
 	];
 	const routes = [
-		// Drop any route that would put DAW audio into the call mic path,
-		// and dedupe by (from,to): a custom route for the same pair is
-		// replaced by the preset route, never shadowed alongside it.
+		// Drop any route that would put DAW audio into the call mic
+		// path, any legacy Discord route from the Live bus (it
+		// would double into Master OUT), and dedupe by canonical
+		// destination: a custom route for the same pair is replaced
+		// by the preset route, never shadowed alongside it.
 		...profile.routes.filter(
 			(r) =>
 				!(
 					r.fromId === DAW_SHARE_SOURCE_ID &&
 					(r.toId === 'fluxer-voice' ||
 						(r.toId === 'master-in' && r.masterDestination === 'fluxer-voice'))
+				) &&
+				!(
+					r.fromId === liveBusId &&
+					(r.toId === 'discord-bot' ||
+						(r.toId === 'master-in' &&
+							(r.masterDestination as string | undefined) === 'discord-bot'))
 				) &&
 				!wanted.some(
 					(w) =>
@@ -288,20 +296,7 @@ export function applyDawSharePreset(
 							(w.masterDestination ?? null) === (r.masterDestination ?? null)),
 				),
 		),
-		// Preserve a deliberate disable/gain on the Discord route
-		// (including a pre-MasterIN direct discord-bot route).
-		...wanted.map((w) => {
-			const existing = profile.routes.find(
-				(r) =>
-					r.fromId === w.fromId &&
-					(r.toId === w.toId
-						? (r.masterDestination ?? null) === (w.masterDestination ?? null)
-						: w.masterDestination != null && r.toId === w.masterDestination),
-			);
-			return w.masterDestination === 'discord-bot' && existing != null
-				? {...w, enabled: existing.enabled, gainDb: existing.gainDb, muted: existing.muted}
-				: w;
-		}),
+		...wanted,
 	];
 	return {
 		...profile,
