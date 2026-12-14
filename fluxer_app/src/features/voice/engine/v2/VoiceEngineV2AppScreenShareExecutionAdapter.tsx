@@ -28,6 +28,7 @@ import type {
 import {addWatchedStreamKey, stopWatchingStreamKey} from '@app/features/voice/engine/VoiceStreamWatchState';
 import {
 	getLocalScreenSharePublications,
+	getPrimaryLocalScreenShareAudioPublication,
 	getLocalScreenShareVideoPublications,
 	unpublishLocalMediaPublications,
 } from '@app/features/voice/engine/VoiceTrackPublicationUtils';
@@ -348,7 +349,7 @@ class VoiceEngineV2AppScreenShareExecutionAdapter extends Store {
 		if (!videoTrack || videoTrack.readyState === 'ended') {
 			return null;
 		}
-		const screenShareAudioPublication = participant.getTrackPublication(Track.Source.ScreenShareAudio);
+		const screenShareAudioPublication = getPrimaryLocalScreenShareAudioPublication(participant);
 		const audioTrack =
 			screenShareAudioPublication?.audioTrack?.mediaStreamTrack ??
 			(screenShareAudioPublication?.track as LocalAudioTrack | undefined)?.mediaStreamTrack;
@@ -369,7 +370,7 @@ class VoiceEngineV2AppScreenShareExecutionAdapter extends Store {
 	}
 
 	syncPersistedScreenShareAudioPreferenceInternal(participant: LocalParticipant): void {
-		const screenShareAudioPublication = participant.getTrackPublication(Track.Source.ScreenShareAudio);
+		const screenShareAudioPublication = getPrimaryLocalScreenShareAudioPublication(participant);
 		const muteStreamAudio = !(screenShareAudioPublication && !screenShareAudioPublication.isMuted);
 		if (VoiceSettings.getMuteStreamAudio() !== muteStreamAudio) {
 			VoiceSettings.updateSettings({muteStreamAudio});
@@ -377,7 +378,7 @@ class VoiceEngineV2AppScreenShareExecutionAdapter extends Store {
 	}
 
 	async unmuteScreenShareAudioPublicationInternal(participant: LocalParticipant, reason: string): Promise<void> {
-		const publication = participant.getTrackPublication(Track.Source.ScreenShareAudio);
+		const publication = getPrimaryLocalScreenShareAudioPublication(participant);
 		if (!publication?.isMuted) {
 			return;
 		}
@@ -777,7 +778,7 @@ class VoiceEngineV2AppScreenShareExecutionAdapter extends Store {
 		const participant = room.localParticipant;
 		const cleanupSnapshot = captureScreenSharePublicationCleanup(
 			publication,
-			participant.getTrackPublication(Track.Source.ScreenShareAudio),
+			getPrimaryLocalScreenShareAudioPublication(participant),
 		);
 		this.syncLocalStreamWatchStateInternal(false);
 		if (!this.isScreenSharePending) {
@@ -828,7 +829,7 @@ class VoiceEngineV2AppScreenShareExecutionAdapter extends Store {
 		participant: LocalParticipant,
 		audioTrack: MediaStreamTrack | undefined,
 	): Promise<boolean> {
-		const screenShareAudioPublication = participant.getTrackPublication(Track.Source.ScreenShareAudio);
+		const screenShareAudioPublication = getPrimaryLocalScreenShareAudioPublication(participant);
 		const existingAudioTrack =
 			screenShareAudioPublication?.audioTrack ?? (screenShareAudioPublication?.track as LocalAudioTrack | undefined);
 		const previousAudioMediaTrack = existingAudioTrack?.mediaStreamTrack;
@@ -1084,7 +1085,7 @@ class VoiceEngineV2AppScreenShareExecutionAdapter extends Store {
 	private async applyActiveScreenShareAudioSetting(participant: LocalParticipant, audio: boolean): Promise<boolean> {
 		assert.ok(participant);
 		assert.equal(typeof audio, 'boolean');
-		const screenShareAudioPublication = participant.getTrackPublication(Track.Source.ScreenShareAudio);
+		const screenShareAudioPublication = getPrimaryLocalScreenShareAudioPublication(participant);
 		if (!screenShareAudioPublication) {
 			if (audio) {
 				logger.debug('Cannot enable screen share audio without restarting screen share');
@@ -1171,7 +1172,7 @@ class VoiceEngineV2AppScreenShareExecutionAdapter extends Store {
 		assert.equal(typeof muted, 'boolean');
 		const participant = room?.localParticipant;
 		if (!participant) return;
-		const publication = participant.getTrackPublication(Track.Source.ScreenShareAudio);
+		const publication = getPrimaryLocalScreenShareAudioPublication(participant);
 		if (!publication) return;
 		const operation = muted ? publication.mute() : publication.unmute();
 		operation.catch((error) => {
