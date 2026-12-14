@@ -83,7 +83,6 @@ import {
 	TurnOffCameraIcon,
 	TurnOffStreamIcon,
 	UnfocusIcon,
-	ViewDetailsIcon,
 	ViewProfileIcon,
 	VoiceCallIcon,
 } from '@app/features/ui/action_menu/ContextMenuIcons';
@@ -107,7 +106,6 @@ import {
 	MUTE_PLAYBACK_DESCRIPTOR,
 	POP_OUT_CAMERA_DESCRIPTOR,
 	POP_OUT_USER_DESCRIPTOR,
-	PREVIEW_CAMERA_DESCRIPTOR,
 	SHOW_NON_VIDEO_PARTICIPANTS_DESCRIPTOR,
 	TURN_OFF_ALL_DEVICE_CAMERAS_DESCRIPTOR,
 	TURN_OFF_DEVICE_CAMERA_DESCRIPTOR,
@@ -139,7 +137,6 @@ import * as NicknameUtils from '@app/features/user/utils/NicknameUtils';
 import * as StageCommands from '@app/features/voice/commands/StageCommands';
 import * as VoiceCallLayoutCommands from '@app/features/voice/commands/VoiceCallLayoutCommands';
 import * as VoiceSettingsCommands from '@app/features/voice/commands/VoiceSettingsCommands';
-import {LazyCameraPreviewModalInRoom} from '@app/features/voice/components/LazyVoiceComponents';
 import VoiceRuntime from '@app/features/voice/engine/VoiceRuntime';
 import {VoiceTrackSource} from '@app/features/voice/engine/VoiceTrackSource';
 import CallMediaPrefs from '@app/features/voice/state/CallMediaPrefs';
@@ -586,25 +583,6 @@ export function useVoiceParticipantMenuData(options: VoiceParticipantMenuDataOpt
 				),
 				label: i18n._(participantPopoutSource === 'camera' ? POP_OUT_CAMERA_DESCRIPTOR : POP_OUT_USER_DESCRIPTOR),
 				onClick: openParticipantPopout,
-			});
-		}
-		if (isCurrentUser && !isCameraLive && (surface === 'call-tile' || surface === 'call-avatar')) {
-			mediaActions.push({
-				icon: (
-					<ViewDetailsIcon
-						size={16}
-						data-flx="ui.action-menu.items.voice-participant-menu-data.menu-assembly.view-details-icon"
-					/>
-				),
-				label: i18n._(PREVIEW_CAMERA_DESCRIPTOR),
-				onClick: () => {
-					ModalCommands.pushAfterBottomSheetClose(
-						onClose,
-						modal(() => (
-							<LazyCameraPreviewModalInRoom data-flx="ui.action-menu.items.voice-participant-menu-data.on-click.camera-preview-modal-in-room" />
-						)),
-					);
-				},
 			});
 		}
 		if (surface === 'participant-list' && canMention) {
