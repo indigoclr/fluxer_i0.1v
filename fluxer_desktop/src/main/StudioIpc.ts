@@ -450,10 +450,10 @@ function broadcastBridgeState(): void {
 
 const studioEngine = new StudioEngine({
 	onVoicePcm: (samples) => {
-		if (lastActivity.inCall) queuePcmForRenderer(0, 1, samples);
+		if (lastActivity.inCall || lastActivity.micTestMonitor) queuePcmForRenderer(0, 1, samples);
 	},
 	onLivePcm: (samples) => {
-		if (lastActivity.liveSharing || lastActivity.inCall) queuePcmForRenderer(1, 2, samples);
+		if (lastActivity.liveSharing || lastActivity.inCall || lastActivity.micTestMonitor) queuePcmForRenderer(1, 2, samples);
 		if (!lastActivity.discordSending) return;
 		const gainDb = cachedProfile?.settings.discordGainDb ?? cachedProfile?.discord.gainDb ?? 0;
 		if (gainDb === 0) {
