@@ -1,7 +1,22 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import {describe, expect, it} from 'vitest';
-import {botCanViewChannel, discordChannelGuildMismatch, discordVoiceBlockReason, getDiscordBotState, invalidateMembers, pcmPeakDb} from './DiscordBotAdapter';
+import {afterEach, describe, expect, it, vi} from 'vitest';
+import {
+	botCanViewChannel,
+	discordChannelGuildMismatch,
+	discordSendBacklogDropBytes,
+	DISCORD_SEND_BACKLOG_CAP_BYTES,
+	DISCORD_SEND_FRAME_BYTES,
+	discordVoiceBlockReason,
+	getDiscordBotState,
+	invalidateMembers,
+	mapDiscordAttachments,
+	mapDiscordEmbeds,
+	mapDiscordReactions,
+	pcmPeakDb,
+	queueReceivedPcm,
+	setDiscordReceivePcmSink,
+} from './DiscordBotAdapter';
 
 function guildWithMe(): never {
 	return {members: {me: {id: '1'}}} as never;
@@ -75,5 +90,74 @@ describe('Discord cache/action audit fixes', () => {
 		expect(discordChannelGuildMismatch('111111111111111111', '111111111111111111')).toBe(false);
 		expect(discordChannelGuildMismatch(null, '111111111111111111')).toBe(false);
 		expect(discordChannelGuildMismatch(undefined, '111111111111111111')).toBe(false);
+	});
+});
+
+describe('Discord message embeds/attachments', () => {
+	it('maps embed payload instead of dropping it (embed-only messages)', () => {
+		const embeds = mapDiscordEmbeds([{
+			title: 'Title', description: 'line1\nline2', url: 'https://example.com/a',
+			color: 0x123456, author: {name: 'Bot', url: 'https://example.com', iconURL: 'https://cdn.example.com/i.png'},
+			footer: {text: 'foot'}, image: {url: 'https://cdn.example.com/big.png'},
+			fields: [{name: 'n', value: 'v', inline: true}],
+		}]);
+		expect(embeds).toHaveLength(1);
+		expect(embeds[0]).toMatchObject({title: 'Title', description: 'line1\nline2', color: 0x123456, authorName: 'Bot', footerText: 'foot', imageUrl: 'https://cdn.example.com/big.png'});
+		expect(embeds[0]!.fields).toEqual([{name: 'n', value: 'v', inline: true}]);
+	});
+	it('drops non-https URLs and caps counts', () => {
+		const embeds = mapDiscordEmbeds([{title: 'x', url: 'javascript:alert(1)', image: {url: 'http://example.com/a.png'}}]);
+		expect(embeds[0]!.url).toBeNull();
+		expect(embeds[0]!.imageUrl).toBeNull();
+		expect(mapDiscordEmbeds(undefined)).toEqual([]);
+		const attachments = mapDiscordAttachments({values: function* () {
+			yield {name: 'a.png', url: 'https://cdn.example.com/a.png', contentType: 'image/png', size: 10};
+			yield {name: 'b', url: 'file:///etc/passwd'};
+		}} as never);
+		expect(attachments).toEqual([{name: 'a.png', url: 'https://cdn.example.com/a.png', contentType: 'image/png', size: 10}]);
+	});
+});
+
+describe('Discord message reactions', () => {
+	it('maps reaction chips with count and own highlight, drops nameless', () => {
+		const reactions = mapDiscordReactions({values: function* () {
+			yield {emoji: {id: '123456789012345678', name: 'wave', animated: false}, count: 3, me: true};
+			yield {emoji: {id: null, name: '👍'}, count: 1, me: false};
+			yield {emoji: {name: null}, count: 9};
+		}} as never);
+		expect(reactions).toEqual([
+			{emojiId: '123456789012345678', emojiName: 'wave', animated: false, count: 3, me: true},
+			{emojiId: null, emojiName: '👍', animated: false, count: 1, me: false},
+		]);
+		expect(mapDiscordReactions(undefined)).toEqual([]);
+	});
+});
+
+describe('Discord voice buffering', () => {
+	afterEach(() => { vi.useRealTimers(); setDiscordReceivePcmSink(null); });
+	it('send backlog only drops whole frames beyond the 160 ms cap', () => {
+		expect(discordSendBacklogDropBytes(DISCORD_SEND_FRAME_BYTES)).toBe(0);
+		expect(discordSendBacklogDropBytes(DISCORD_SEND_BACKLOG_CAP_BYTES)).toBe(0);
+		// 200 ms queued -> drop back to the 80 ms target, frame-aligned.
+		expect(discordSendBacklogDropBytes(DISCORD_SEND_FRAME_BYTES * 10)).toBe(DISCORD_SEND_FRAME_BYTES * 6);
+	});
+	it('receive frames from one speaker stay sequential, never overlapped', () => {
+		vi.useFakeTimers();
+		const out: Array<Float32Array> = [];
+		setDiscordReceivePcmSink((samples) => out.push(samples));
+		const frame = (value: number) => new Float32Array(960 * 2).fill(value);
+		// Two packets arrive back-to-back (burst): old code summed
+		// them into one window; they must play as two 20 ms frames.
+		queueReceivedPcm('user-a', frame(0.25));
+		queueReceivedPcm('user-a', frame(0.5));
+		queueReceivedPcm('user-b', frame(0.125));
+		vi.advanceTimersByTime(20);
+		expect(out).toHaveLength(1);
+		expect(out[0]![0]).toBeCloseTo(0.375, 6); // a1 + b1 mixed
+		vi.advanceTimersByTime(20);
+		expect(out).toHaveLength(2);
+		expect(out[1]![0]).toBeCloseTo(0.5, 6); // a2 alone, not overlapped
+		vi.advanceTimersByTime(100);
+		expect(out).toHaveLength(2); // timer stops when queues drain
 	});
 });
