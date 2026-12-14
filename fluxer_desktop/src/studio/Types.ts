@@ -763,24 +763,44 @@ export interface StudioSettings {
 	/** Freeze snapshot keyed by slotId (reorder-safe); null = not frozen. */
 	readonly mixerFrozenInsertEnabled: Readonly<Record<string, boolean>> | null;
 	readonly mixerPresets: ReadonlyArray<{name: string; stripsJson: string; mixerJson?: string}>;
-	/** Screen share (one-window): region crop is wired. Scene
-	 * selection lives in activeSceneId; scene composite publish is
-	 * NOT yet wired. */
+	/** Screen share region: screenshot-style drag frame on one
+	 * display (RegionSelectOverlay). X/Y/Width/Height are native
+	 * frame px; DisplayId/ScaleFactor record where it was framed
+	 * and Normalized (fractions of that display) is what the crop
+	 * applies, so DPI and capture downscaling keep the same visual
+	 * area. Normalized absent = legacy numeric region, applied in
+	 * frame px. Scene selection lives in activeSceneId; scene
+	 * composite publish is NOT yet wired. */
 	readonly screenShareRegionEnabled: boolean;
 	readonly screenShareRegionX: number;
 	readonly screenShareRegionY: number;
 	readonly screenShareRegionWidth: number;
 	readonly screenShareRegionHeight: number;
+	readonly screenShareRegionDisplayId?: string | null;
+	readonly screenShareRegionScaleFactor?: number;
+	readonly screenShareRegionNormalized?: {
+		readonly x: number;
+		readonly y: number;
+		readonly width: number;
+		readonly height: number;
+	} | null;
 	/** Legacy app-audio mirror: the standard shareAppAudio setting is
 	 * the single source. A legacy OFF is folded into it by the share
 	 * picker and the field then dropped; never generated. */
 	readonly screenShareAppAudio?: boolean;
-	/** Audio share slot (audio-only start/stop). Share/screen
-	 * audio is direct output bypassing mixer routing and the
-	 * master; while it sounds the share-origin input is kept
-	 * out of Master OUT (no double). Other audio exits via
-	 * Master OUT. Legacy destination/track-name unapplied. */
+	/** Audio share: the designated output below, shared as a
+	 * screen share with no video (ScreenShareAudio track only).
+	 * It is captured directly and bypasses mixer routing, strip
+	 * controls, the master and PTT; while it sounds, the same
+	 * output routed into the mixer is kept out of Master OUT
+	 * (no double). Other audio exits via Master OUT. Legacy
+	 * destination/track-name unapplied. */
 	readonly audioShareEnabled: boolean;
+	/** Designated output for audio share: an output-device
+	 * loopback, an app output (process loopback), or an IF
+	 * loopback input pair carrying a DAW output. Null = not
+	 * designated yet; enabling without one publishes nothing. */
+	readonly audioShareOutput: ShareInputSelection | null;
 	readonly audioShareDestination: 'fluxer' | 'discord' | 'both';
 	readonly audioShareTrackName: string;
 	readonly legacyAudioShareDestination?: 'fluxer' | 'discord' | 'both';
@@ -845,6 +865,7 @@ export const DEFAULT_STUDIO_SETTINGS: StudioSettings = {
 	screenShareRegionWidth: 1280,
 	screenShareRegionHeight: 720,
 	audioShareEnabled: false,
+	audioShareOutput: null,
 	audioShareDestination: 'both',
 	audioShareTrackName: 'オーディオ共有',
 	qualityTier: 'auto',
