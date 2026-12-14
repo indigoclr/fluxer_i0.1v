@@ -1068,6 +1068,8 @@ struct Factory {
     module: HMODULE,
     factory: *mut c_void,
     host: *mut c_void,
+    dll_path: String,
+    host_context: String,
 }
 
 fn load_factory(path: &str) -> Result<Factory, String> {
@@ -1105,12 +1107,13 @@ fn load_factory(path: &str) -> Result<Factory, String> {
         // setHostContext and every index shifts, so resolving by a
         // pre-context index loads the wrong plug-in.
         let host = host_application();
-        if let Some(factory3) = query_interface(factory, &iid_iplugin_factory3()) {
+        let host_context = if let Some(factory3) = query_interface(factory, &iid_iplugin_factory3()) {
             let vtable = &**(factory3 as *const *const IPluginFactory3VTable);
-            let _ = (vtable.set_host_context)(factory3, host);
+            let result = (vtable.set_host_context)(factory3, host);
             release(factory3);
-        }
-        Ok(Factory { module, factory, host })
+            format!("IPluginFactory3::setHostContext result={result}")
+        } else { "IPluginFactory3 unavailable; setHostContext not called".to_string() };
+        Ok(Factory { module, factory, host, dll_path, host_context })
     }
 }
 
@@ -1132,20 +1135,20 @@ fn resolve_bundle_dll(path: &str) -> String {
     path.to_string()
 }
 
-fn factory_classes(factory: &Factory) -> Vec<PClassInfo> {
+struct ClassInventory { count_classes: i32, classes: Vec<(i32, PClassInfo)>, get_class_info_failures: i32 }
+fn factory_class_inventory(factory: &Factory) -> ClassInventory {
     unsafe {
         let vtable = &**(factory.factory as *const *const IPluginFactoryVTable);
         let count = (vtable.count_classes)(factory.factory);
-        let mut classes = Vec::new();
-        for index in 0..count {
+        let mut classes = Vec::new(); let mut failures = 0;
+        for index in 0..count.max(0) {
             let mut info = PClassInfo { cid: [0; 16], cardinality: 0, category: [0; 32], name: [0; 64] };
-            if (vtable.get_class_info)(factory.factory, index, &mut info) == K_RESULT_OK {
-                classes.push(info);
-            }
+            if (vtable.get_class_info)(factory.factory, index, &mut info) == K_RESULT_OK { classes.push((index, info)); } else { failures += 1; }
         }
-        classes
+        ClassInventory { count_classes: count, classes, get_class_info_failures: failures }
     }
 }
+fn factory_classes(factory: &Factory) -> Vec<PClassInfo> { factory_class_inventory(factory).classes.into_iter().map(|(_,c)|c).collect() }
 
 pub fn scan_plugin(path: &str) -> Result<serde_json::Value, String> {
     // Enumerate ALL classes in the module. A Waves WaveShell contains
@@ -1169,9 +1172,20 @@ pub fn scan_plugin(path: &str) -> Result<serde_json::Value, String> {
         } else { (String::new(), String::new()) }
     };
     let factory2 = unsafe { query_interface(factory.factory, &factory2_iid()) };
-    let classes: Vec<serde_json::Value> = factory_classes(&factory)
+    let inventory = factory_class_inventory(&factory);
+    let audio_module_count = inventory.classes.iter().filter(|(_,i)| c_string(&i.category).contains("Audio Module Class")).count();
+    let mut categories = std::collections::BTreeMap::new();
+    for (_,i) in &inventory.classes { *categories.entry(c_string(&i.category)).or_insert(0usize) += 1; }
+    let diagnostics = serde_json::json!({
+        "shellPath": path, "dllPath": factory.dll_path, "countClasses": inventory.count_classes,
+        "enumeratedClasses": inventory.classes.len(), "audioModuleCount": audio_module_count,
+        "getClassInfoFailures": inventory.get_class_info_failures, "categories": categories,
+        "enumerationMethod": "factory enumerate only (no instantiation during scan); instantiate by classId on select",
+        "hostContext": factory.host_context, "factory2": factory2.is_some(),
+        "failedStage": if inventory.count_classes <= 0 { "countClasses" } else if audio_module_count == 0 { "audio-module-filter" } else { "" },
+    });
+    let classes: Vec<serde_json::Value> = inventory.classes
         .iter()
-        .enumerate()
         .map(|(index, info)| {
             let mut vendor = factory_vendor.clone();
             let mut version = String::new();
@@ -1181,7 +1195,7 @@ pub fn scan_plugin(path: &str) -> Result<serde_json::Value, String> {
                 unsafe {
                     let vtable = &**(factory2 as *const *const IPluginFactory2VTable);
                     let mut info2 = PClassInfo2 { cid: [0; 16], cardinality: 0, category: [0; 32], name: [0; 64], class_flags: 0, sub_categories: [0; 128], vendor: [0; 64], version: [0; 64], sdk_version: [0; 64] };
-                    if (vtable.get_class_info2)(factory2, index as i32, &mut info2) == K_RESULT_OK {
+                    if (vtable.get_class_info2)(factory2, *index, &mut info2) == K_RESULT_OK {
                         if !c_string(&info2.vendor).is_empty() { vendor = c_string(&info2.vendor); }
                         version = c_string(&info2.version);
                         sub_categories = c_string(&info2.sub_categories);
@@ -1215,6 +1229,7 @@ pub fn scan_plugin(path: &str) -> Result<serde_json::Value, String> {
         "path": path,
         "moduleName": module_name,
         "isWaveShell": is_waveshell,
+        "diagnostics": diagnostics,
         "classes": classes,
     }))
 }
@@ -1288,10 +1303,15 @@ const SPEAKER_MONO: u64 = 0x4; // kSpeakerC
 pub fn load_plugin(slot: &SlotConfig) -> Result<LoadedPlugin, String> {
     let factory = load_factory(&slot.path)?;
     let classes = factory_classes(&factory);
-    let audio_classes: Vec<&PClassInfo> = classes
+    let mut audio_classes: Vec<&PClassInfo> = classes
         .iter()
         .filter(|info| c_string(&info.category).contains("Audio Module Class"))
         .collect();
+    if audio_classes.is_empty() {
+        // Some shells label classes differently; never instantiate a
+        // controller/view class, but do not hide named component classes.
+        audio_classes = classes.iter().filter(|info| { let c=c_string(&info.category).to_lowercase(); !c.contains("controller") && !c.contains("view") && !c_string(&info.name).is_empty() }).collect();
+    }
     // A slot pinned to a classId (one Waves plugin inside a WaveShell)
     // must instantiate exactly that class. Falling back to the first
     // class would silently load a different plugin, so a missing
