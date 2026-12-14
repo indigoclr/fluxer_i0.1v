@@ -85,12 +85,12 @@ fn capture_key(profile: &serde_json::Value, voice_needed: bool, daw_needed: bool
 fn chain_key(profile: &serde_json::Value, voice_needed: bool, master_needed: bool) -> String {
     serde_json::json!({
         "slots": profile.get("voiceFx").and_then(|v| v.get("vst3Slots")),
-        // Whole-chain bypass/DryWet live outside vst3Slots; without
-        // them in the key, toggling chain bypass never rebuilt the
-        // chain and every slot kept its stale bypassed flag (the
-        // "external plug-in has no effect" report).
+        // Whole-chain bypass lives outside vst3Slots; without it in
+        // the key, toggling chain bypass never rebuilt the chain and
+        // every slot kept its stale bypassed flag (the "external
+        // plug-in has no effect" report). Dry/Wet was removed, so a
+        // legacy dryWet/legacyDryWet value must not rebuild either.
         "chainBypassed": profile.get("voiceFx").and_then(|v| v.get("bypassed")),
-        "chainDryWet": profile.get("voiceFx").and_then(|v| v.get("dryWet")),
         "blacklist": profile.get("vst3Blacklist"),
         // Master insert chain (5 slots) rebuilds with the voice chain.
         "masterSlots": profile.get("masterInserts"),
@@ -479,6 +479,7 @@ fn emit_latency(
     events: &EventSink,
     live_delay: &mut DelayLine,
     discord_delay: &mut DelayLine,
+    discord_direct_delay: &mut DelayLine,
 ) {
     // Built-in slots contribute exactly 0 samples. Reported plugin
     // latency is voice chain + master chain (the master chain sits
@@ -525,6 +526,7 @@ fn emit_latency(
         + (config.settings.latency_compensation_ms.max(0.0) * 48.0) as usize;
     live_delay.set_delay_frames(compensation);
     discord_delay.set_delay_frames(compensation);
+    discord_direct_delay.set_delay_frames(compensation);
 }
 
 type PreloadResult = HashMap<String, (String, LoadedPlugin)>;
@@ -650,6 +652,9 @@ fn audio_loop(
     let mut applied_silence_latency: (f32, u64, f32) = (-70.0, 3000, 0.0);
     let mut live_delay = DelayLine::new(48_000);
     let mut discord_delay = DelayLine::new(48_000);
+    // Direct (master-bypass) Discord portion gets its own delay
+    // state so it never shares the master-bound portion's line.
+    let mut discord_direct_delay = DelayLine::new(48_000);
     let mut discord_fallback_warned = false;
     let mut mixer_graph = MixerGraph::new();
     let mut self_capture_warned = false;
@@ -719,6 +724,7 @@ fn audio_loop(
                     &events,
                     &mut live_delay,
                     &mut discord_delay,
+                    &mut discord_direct_delay,
                 );
             }
         }
@@ -834,7 +840,7 @@ fn audio_loop(
                             }
                         }
                     }
-                    emit_latency(&chain, master_report_chain(&master_chains), &config, &events, &mut live_delay, &mut discord_delay);
+                    emit_latency(&chain, master_report_chain(&master_chains), &config, &events, &mut live_delay, &mut discord_delay, &mut discord_direct_delay);
                     silence.configure(
                         config.settings.silence_threshold_db,
                         config.settings.silence_warn_after_ms,
@@ -887,7 +893,7 @@ fn audio_loop(
                     std::mem::take(&mut master_chains),
                     &mut preloaded,
                 );
-                emit_latency(&chain, master_report_chain(&master_chains), &config, &events, &mut live_delay, &mut discord_delay);
+                emit_latency(&chain, master_report_chain(&master_chains), &config, &events, &mut live_delay, &mut discord_delay, &mut discord_direct_delay);
                 silence.configure(
                     config.settings.silence_threshold_db,
                     config.settings.silence_warn_after_ms,
@@ -920,7 +926,7 @@ fn audio_loop(
             }
         }
         if latency_changed {
-            emit_latency(&chain, master_report_chain(&master_chains), &config, &events, &mut live_delay, &mut discord_delay);
+            emit_latency(&chain, master_report_chain(&master_chains), &config, &events, &mut live_delay, &mut discord_delay, &mut discord_direct_delay);
         }
 
         // Editor requests (floating windows owned by this process).
@@ -1159,7 +1165,7 @@ fn audio_loop(
         frame_bytes.clear();
 
         // Collect source blocks, then evaluate the whole mixer
-        // graph: every send (pre/post fader, pan, follow-main-pan,
+        // graph: every send (post-fader, pan, follow-main-pan,
         // bus->bus, bus->destination) is a real audio path.
         // Voice: mic -> input preamp -> insert chain -> graph
         // (preamp already applied, graph must not re-apply it).
@@ -1198,15 +1204,8 @@ fn audio_loop(
                 (-120.0, -120.0, false)
             };
             apply_preamp(&mut block, config.voice_strip.preamp_percent);
-            // Whole-chain Dry/Wet around the insert chain.
-            let dry_block = if config.chain_dry_wet < 1.0 { Some(block.clone()) } else { None };
+            // Voice chain output is always fully wet (Dry/Wet removed).
             process_chain(&mut chain, &mut block, meters_visible, &events);
-            if let Some(dry) = dry_block {
-                let wet = config.chain_dry_wet;
-                for (dst, src) in block.iter_mut().zip(dry.iter()) {
-                    *dst = dsp::sanitize(*src * (1.0 - wet) + *dst * wet);
-                }
-            }
             let routed = config.route_gain("voice-mic", "fluxer-voice").is_some()
                 || config.routes.iter().any(|r| r.enabled && !r.muted && r.from_id == "voice-mic");
             if meters_visible { source_levels.push(serde_json::json!({"sourceId":"voice-mic","leftDb":src_left,"rightDb":src_right,"clip":src_clip,"state": if !routed {"unrouted"} else if config.voice_strip.muted {"muted"} else if src_left.max(src_right) > -70.0 {"signal"} else {"silent"}})); }
@@ -1290,11 +1289,13 @@ fn audio_loop(
         };
 
         // Canonical output form (sharing exempt):
-        //   input -> mixer graph -> destination sum -> MASTER
-        //   (mute/fader -> inserts A-E -> output preamp) -> out.
-        // Destination sums are raw; latency compensation delays
-        // the Mix/Discord sums BEFORE the master so the master
-        // chain and the mic-test tap hear the aligned signal.
+        //   track Out -> MasterIN -> MASTER (mute/fader ->
+        //   inserts A-E) -> Master OUT = voice-channel audio.
+        // No implicit master send: only MasterIN-routed tracks
+        // enter the master. Direct Discord/monitor routes bypass
+        // it; voice-channel routes are MasterIN-bound by
+        // definition, so voice-channel audio is always Master
+        // OUT, and the mic-test return is exactly Master OUT.
         let dest = |graph_out: &graph::GraphOutput, id: &str| {
             graph_out
                 .destinations
@@ -1302,15 +1303,21 @@ fn audio_loop(
                 .cloned()
                 .unwrap_or_else(|| vec![0.0; BLOCK_FRAMES * 2])
         };
+        let master_dest = |graph_out: &graph::GraphOutput, id: &str| {
+            graph_out
+                .master_destinations
+                .get(id)
+                .cloned()
+                .unwrap_or_else(|| vec![0.0; BLOCK_FRAMES * 2])
+        };
         let single_bus = config.single_bus_publish();
-        let mut voice_post = dest(&graph_out, "fluxer-voice");
-        let mut live_post = dest(&graph_out, "fluxer-live");
+        let mut voice_post = master_dest(&graph_out, "fluxer-voice");
+        let mut live_post = master_dest(&graph_out, "fluxer-live");
         live_delay.process(&mut live_post);
         if single_bus {
             // One published track: combine voice+Mix BEFORE the
-            // master, so the combined call signal passes a single
-            // master chain exactly once (never two separately
-            // master-processed copies summed afterwards).
+            // master, so Master OUT passes a single master chain
+            // exactly once.
             for (dst, src) in live_post.iter_mut().zip(voice_post.iter()) {
                 *dst = dsp::sanitize(*dst + *src);
             }
@@ -1318,18 +1325,19 @@ fn audio_loop(
             voice_post = live_post.clone();
         } else {
             // Separate voice (mono) + Mix (stereo) tracks: each
-            // output path passes the master stage (own insert
-            // instance set, same settings).
+            // Master OUT track passes the master stage (own
+            // insert instance set, same settings).
             apply_master_stage(&mut master_chains, "fluxer-voice", &mut voice_post, &config, activity.meters_visible, &events);
             apply_master_stage(&mut master_chains, "fluxer-live", &mut live_post, &config, activity.meters_visible, &events);
         }
         clamp_output(&mut voice_post);
         clamp_output(&mut live_post);
 
-        // Post-master call tap: exactly what call peers hear
-        // (voice track + Mix track), and what the mic test picks
-        // up on bus 255. A discord-only audio-share mix is
-        // sharing, not call audio, so it is excluded here.
+        // Master OUT = voice-channel audio (voice track + Mix
+        // track, post-master). The mic-test return (bus 255) is
+        // exactly this signal, and the master meter measures it.
+        // A discord-only audio-share mix is sharing, not
+        // voice-channel audio, so it is excluded here.
         let mut master_tap = if single_bus || config.settings.audio_share_discord_only {
             voice_post.clone()
         } else {
@@ -1365,19 +1373,24 @@ fn audio_loop(
             encode_pcm_frame(1, 2, live_seq.fetch_add(1, Ordering::SeqCst) as u32, &live_post, &mut frame_bytes);
         }
         if activity.discord_sending {
-            // Dedicated Discord destination through the master
-            // (bus 253). Explicit fallback only when NO enabled
-            // route reaches discord-bot: send the post-master
-            // call tap and report it, never a dry signal.
-            let has_discord_route = config
-                .routes
-                .iter()
-                .any(|r| r.enabled && !r.muted && r.to_id == "discord-bot");
+            // Discord send: master-bound portion (Out routes with
+            // masterDestination discord-bot) through the master,
+            // plus any direct discord-bot route bypassing it.
+            // Fallback only when NO enabled route reaches Discord:
+            // send Master OUT (voice-channel audio) and report it.
+            let has_discord_route = config.routes.iter().any(|r| {
+                r.enabled && !r.muted && r.destination() == "discord-bot"
+            });
             let discord_mix = if has_discord_route {
                 discord_fallback_warned = false;
-                let mut sum = dest(&graph_out, "discord-bot");
+                let mut sum = master_dest(&graph_out, "discord-bot");
                 discord_delay.process(&mut sum);
                 apply_master_stage(&mut master_chains, "discord-bot", &mut sum, &config, activity.meters_visible, &events);
+                let mut direct = dest(&graph_out, "discord-bot");
+                discord_direct_delay.process(&mut direct);
+                for (dst, src) in sum.iter_mut().zip(direct.iter()) {
+                    *dst = dsp::sanitize(*dst + *src);
+                }
                 clamp_output(&mut sum);
                 sum
             } else {
@@ -1385,30 +1398,33 @@ fn audio_loop(
                     discord_fallback_warned = true;
                     events(serde_json::json!({
                         "type": "error",
-                        "message": "Discord宛先へのルートが有効でないため、Discord送信はマスター出力（通話ミックス）を送っています。ミキサーでDiscord宛先へルーティングすると専用ミックスになります。",
+                        "message": "Discord宛先へのルートが有効でないため、Discord送信はMaster OUT（ボイスチャンネル音声）を送っています。ミキサーでDiscord宛先へルーティングすると専用ミックスになります。",
                     }));
                 }
                 master_tap.clone()
             };
             encode_pcm_frame(253, 2, discord_seq.fetch_add(1, Ordering::SeqCst) as u32, &discord_mix, &mut frame_bytes);
         }
-        // Local-monitor destination (bus 254) through the master;
+        // Local monitor (bus 254): master-bound portion through
+        // the master plus any direct monitor route bypassing it;
         // emitted only while routed and audio activity is live.
-        let has_monitor_route = config
-            .routes
-            .iter()
-            .any(|r| r.enabled && !r.muted && r.to_id == "local-monitor");
+        let has_monitor_route = config.routes.iter().any(|r| {
+            r.enabled && !r.muted && r.destination() == "local-monitor"
+        });
         if has_monitor_route && activity.any_audio() {
-            let mut monitor_mix = dest(&graph_out, "local-monitor");
+            let mut monitor_mix = master_dest(&graph_out, "local-monitor");
             apply_master_stage(&mut master_chains, "local-monitor", &mut monitor_mix, &config, activity.meters_visible, &events);
+            let direct = dest(&graph_out, "local-monitor");
+            for (dst, src) in monitor_mix.iter_mut().zip(direct.iter()) {
+                *dst = dsp::sanitize(*dst + *src);
+            }
             clamp_output(&mut monitor_mix);
             encode_pcm_frame(254, 2, local_monitor_seq.fetch_add(1, Ordering::SeqCst) as u32, &monitor_mix, &mut frame_bytes);
         }
         if activity.mic_test_monitor {
-            // Mic test picks up the master sound: bus 255 is the
-            // exact post-master call tap (mute/fader/inserts/
-            // output preamp included), never published, never a
-            // dry or separately-processed sum.
+            // Mic-test return is the voice-channel audio:
+            // bus 255 is exactly Master OUT (post-master voice
+            // + Mix), never published, never a dry sum.
             encode_pcm_frame(255, 2, monitor_seq.fetch_add(1, Ordering::SeqCst) as u32, &master_tap, &mut frame_bytes);
         }
         let _ = &mut master_tap;
@@ -2050,21 +2066,21 @@ mod editor_slot_tests {
     }
 
     #[test]
-    fn chain_key_changes_with_whole_chain_bypass_and_dry_wet() {
-        // Regression: chain bypass/dryWet live outside vst3Slots;
-        // toggling them must rebuild the chain or slots keep stale
-        // bypassed flags and external plug-ins have no effect.
+    fn chain_key_changes_with_whole_chain_bypass_not_legacy_dry_wet() {
+        // Regression: chain bypass lives outside vst3Slots; toggling
+        // it must rebuild the chain or slots keep stale bypassed
+        // flags and external plug-ins have no effect. Dry/Wet was
+        // removed: a legacy dryWet value changes neither the key nor
+        // the parsed config (chain output is always fully wet).
         let base = serde_json::json!({"voiceFx": {"vst3Slots": [], "bypassed": true, "dryWet": 1.0}});
         let unbypassed = serde_json::json!({"voiceFx": {"vst3Slots": [], "bypassed": false, "dryWet": 1.0}});
-        let dry = serde_json::json!({"voiceFx": {"vst3Slots": [], "bypassed": false, "dryWet": 0.5}});
+        let legacy_dry = serde_json::json!({"voiceFx": {"vst3Slots": [], "bypassed": false, "dryWet": 0.0, "legacyDryWet": 0.0}});
         assert_ne!(chain_key(&base, true, true), chain_key(&unbypassed, true, true));
-        assert_ne!(chain_key(&unbypassed, true, true), chain_key(&dry, true, true));
-        assert_eq!(EngineConfig::from_profile(&dry).chain_dry_wet, 0.5);
+        assert_eq!(chain_key(&unbypassed, true, true), chain_key(&legacy_dry, true, true));
         // Master insert changes / master activity rebuild too.
         let with_master = serde_json::json!({"voiceFx": {"vst3Slots": []}, "masterInserts": [{"id":"m1","builtinKind":"limiter"}]});
         assert_ne!(chain_key(&base, true, true), chain_key(&with_master, true, true));
         assert_ne!(chain_key(&with_master, true, true), chain_key(&with_master, true, false));
-        assert_eq!(EngineConfig::from_profile(&base).chain_dry_wet, 1.0);
     }
 
     #[test]
