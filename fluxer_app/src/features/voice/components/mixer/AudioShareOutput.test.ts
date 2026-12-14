@@ -56,6 +56,10 @@ describe('audio share designated output', () => {
 			targetProcessName: null,
 		});
 		expect(selection?.name).toBe('Speakers');
+		expect(
+			parseAudioShareOutput({id: '{if-1}', group: 'capture', name: 'IF', channelPairStart: 2})
+				?.channelPairStart,
+		).toBe(2);
 		expect(audioShareOutputValue(selection)).toBe('render-loopback:{spk}');
 		expect(parseAudioShareOutput(null)).toBeNull();
 		expect(audioShareOutputValue(null)).toBe('');
