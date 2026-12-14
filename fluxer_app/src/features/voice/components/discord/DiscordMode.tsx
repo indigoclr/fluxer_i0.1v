@@ -28,17 +28,23 @@ import styles from '@app/features/voice/components/discord/DiscordMode.module.cs
 import {groupDiscordChannels, groupUnreadCount} from '@app/features/voice/components/discord/DiscordChannelGroups';
 import {isStudioMixerOpen, StudioMixerButton} from '@app/features/voice/components/mixer/StudioMixerPanel';
 import {observeDocumentDynamicDisplay} from '@app/features/voice/studio/DynamicDisplayVisibility';
+import {saveProfilePatch} from '@app/features/voice/studio/ProfilePatch';
+import {getStudioUiState, loadStudioUiState, patchStudioUiState} from '@app/features/voice/studio/StudioUiState';
 import {ArrowLeftIcon, ChatCircleDotsIcon, GearIcon} from '@phosphor-icons/react';
 import {clsx} from 'clsx';
 import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import type {KeyboardEvent as ReactKeyboardEvent} from 'react';
 import {createPortal} from 'react-dom';
 
-// Layout is user state: section collapse choices persist across restarts.
+// Layout is user state: profile uiState is authoritative,
+// localStorage is the synchronous startup cache/mirror.
 function persistedDetailsOpen(key: string): boolean {
+	const fromProfile = getStudioUiState()?.discordDetailsOpen?.[key];
+	if (typeof fromProfile === 'boolean') return fromProfile;
 	try {return window.localStorage.getItem(`fluxer-discord-details-${key}`) === '1';} catch {return false;}
 }
 function persistDetailsOpen(key: string, event: {currentTarget: HTMLDetailsElement}): void {
+	patchStudioUiState({discordDetailsOpen: {[key]: event.currentTarget.open}});
 	try {window.localStorage.setItem(`fluxer-discord-details-${key}`, event.currentTarget.open ? '1' : '0');} catch { /* layout persistence is best-effort */ }
 }
 
@@ -179,17 +185,18 @@ interface StudioProfileLike {
 		tokenSecretName: string;
 		gainDb: number;
 		notificationsEnabled?: boolean;
+		autoLoginEnabled?: boolean;
 	};
-	settings: {discordGainDb?: number; [key: string]: unknown};
+	revision?: number;
 	[key: string]: unknown;
 }
 interface DiscordModeApi {
 	getProfile(): Promise<{profile: StudioProfileLike} | StudioProfileLike>;
-	saveProfile(profile: StudioProfileLike): Promise<{ok: boolean; error?: string}>;
+	saveProfile(profile: StudioProfileLike): Promise<{ok: boolean; error?: string; profile?: StudioProfileLike}>;
+	updateProfile?(patch: unknown): Promise<unknown>;
 	setDiscordToken(token: string): Promise<{ok: boolean; error?: string}>;
 	clearDiscordToken(): Promise<unknown>;
-	discordConnect(): Promise<{connected: boolean; error?: string}>;
-	discordStatus(): Promise<{hasToken: boolean; decryptable: boolean; notificationsEnabled?: boolean}>;
+	discordStatus(): Promise<{hasToken: boolean; decryptable: boolean; notificationsEnabled?: boolean; autoLoginEnabled?: boolean}>;
 	discordInviteUrl(applicationId: string, preset?: string): Promise<{ok: boolean; url?: string; error?: string}>;
 	discordDisconnect(): Promise<unknown>;
 	discordLogin(): Promise<DiscordActionResult<DiscordBotStateInfo>>;
@@ -302,12 +309,11 @@ function ensureNotificationSubscription(): void {
 		.discordNotifications()
 		.then((recent) => {
 			if (Array.isArray(recent)) {
-				for (const entry of [...recent].reverse()) {
-					if (!notifications.some((existing) => existing.id === entry.id)) {
-						notifications = [entry, ...notifications].slice(0, 50);
-					}
-				}
-				emit();
+				// Notifications that arrived before this renderer
+				// subscribed (startup auto-login) count as unread and
+				// toast like live ones; pushNotification dedupes ids
+				// already received live.
+				for (const entry of [...recent].reverse()) pushNotification(entry);
 			}
 		})
 		.catch(() => undefined);
@@ -379,14 +385,17 @@ interface GuildCacheEntry {channels:Array<DiscordChannelInfo>;members:Array<Disc
 const guildCache=new Map<string,GuildCacheEntry>();
 const CHANNEL_FRESH_MS=30_000;
 const historyCache=new Map<string,Array<DiscordMessageInfo>>();
+const historyGeneration=new Map<string,number>();
 const inflight=new Map<string,Promise<unknown>>();
-function dedupe<T>(key:string,fn:()=>Promise<T>):Promise<T>{const e=inflight.get(key) as Promise<T>|undefined;if(e)return e;const pr=fn().finally(()=>inflight.delete(key));inflight.set(key,pr);return pr;}
+function dedupe<T>(key:string,fn:()=>Promise<T>):Promise<T>{const e=inflight.get(key) as Promise<T>|undefined;if(e)return e;const pr=fn().finally(()=>{if(inflight.get(key)===pr)inflight.delete(key);});inflight.set(key,pr);return pr;}
 function capAvailable(overview: DiscordOverviewInfo | null, id: string): boolean {
-	if (overview == null) return true;
-	return overview.capabilities.find((cap) => cap.id === id)?.available ?? true;
+	// Fail closed: unknown capability (overview not loaded yet, or id
+	// absent from the matrix) must not enable destructive actions.
+	if (overview == null) return false;
+	return overview.capabilities.find((cap) => cap.id === id)?.available ?? false;
 }
 function capReason(overview: DiscordOverviewInfo | null, id: string): string {
-	return overview?.capabilities.find((cap) => cap.id === id)?.reasonJa ?? '';
+	return overview?.capabilities.find((cap) => cap.id === id)?.reasonJa ?? '権限を確認中です。サーバーを選択して更新してください。';
 }
 
 function DiscordModeScreen() {
@@ -440,6 +449,13 @@ function DiscordModeScreen() {
 	const [collapsedCats, setCollapsedCats] = useState<ReadonlySet<string>>(() => {
 		try { return new Set(JSON.parse(window.localStorage.getItem('fluxer-discord-collapsed-categories') ?? '[]') as Array<string>); } catch { return new Set(); }
 	});
+	useEffect(() => {
+		void loadStudioUiState().then((state) => {
+			if (Array.isArray(state.discordCollapsedCategories)) {
+				setCollapsedCats(new Set(state.discordCollapsedCategories));
+			}
+		});
+	}, []);
 	const selGuildRef = useRef('');
 	const seenNoticeIdsRef = useRef<Set<string> | null>(null);
 	const [settingsCategory, setSettingsCategory] = useState<'connection' | 'invite' | 'notifications' | 'guide'>('connection');
@@ -447,9 +463,8 @@ function DiscordModeScreen() {
 	const [tokenDraft, setTokenDraft] = useState('');
 	const [tokenDecryptable, setTokenDecryptable] = useState<boolean | null>(null);
 	const [appId, setAppId] = useState('');
-	const [manualGuildId, setManualGuildId] = useState('');
-	const [manualVoiceId, setManualVoiceId] = useState('');
 	const [notificationsEnabled, setNotificationsEnabled] = useState(true);
+	const [autoLoginEnabled, setAutoLoginEnabled] = useState(true);
 	const [discordGainDb, setDiscordGainDb] = useState(0);
 	const profileRef = useRef<StudioProfileLike | null>(null);
 
@@ -471,10 +486,15 @@ function DiscordModeScreen() {
 			if (profile == null) { say('設定を読み込めませんでした。', false); return false; }
 			profileRef.current = profile as StudioProfileLike;
 		}
-		const next = structuredClone(profileRef.current);
+		const base = profileRef.current;
+		const next = structuredClone(base);
 		mutate(next);
-		const result = await api.saveProfile(next).catch(() => ({ok: false, error: '保存に失敗しました。'}));
-		if (result.ok) { profileRef.current = next; return true; }
+		// Partial update + the one save contract ({ok, profile, ...}):
+		// main used to return {profile, problems} with no ok, so every
+		// Discord settings save reported failure and kept a stale base.
+		const result = await saveProfilePatch(api, base, next).catch(() => null);
+		if (result == null) return true;
+		if (result.ok) { profileRef.current = result.profile; return true; }
 		say(result.error ?? '保存に失敗しました。', false);
 		return false;
 	}, [api, say]);
@@ -490,16 +510,15 @@ function DiscordModeScreen() {
 		if (profile == null) return;
 		profileRef.current = profile;
 		setAppId(profile.discord.applicationId ?? '');
-		setManualGuildId(profile.discord.guildId ?? '');
-		setManualVoiceId(profile.discord.voiceChannelId ?? '');
 		setNotificationsEnabled(profile.discord.notificationsEnabled !== false);
-		setDiscordGainDb(profile.settings.discordGainDb ?? profile.discord.gainDb ?? 0);
+		setAutoLoginEnabled(profile.discord.autoLoginEnabled !== false);
+		setDiscordGainDb(profile.discord.gainDb ?? 0);
 	}, [api, saveDiscordSettings]);
 	useEffect(() => { if (view === 'settings') void loadDiscordSettings(); }, [loadDiscordSettings, view]);
 
 
 	const refreshGuild = useCallback(
-		async (guildId: string, fullOverview = false) => {
+		async (guildId: string, fullOverview = false, force = false) => {
 			if (api == null || !guildId) return;
 			selGuildRef.current = guildId;
 			const cached = guildCache.get(guildId);
@@ -508,7 +527,7 @@ function DiscordModeScreen() {
 			// 1) Channels first and alone: the list must not wait for the
 			// member list (REST pagination) or the overview. Fresh cache
 			// skips IPC entirely; stale cache shows instantly (SWR).
-			if (cached == null || now - cached.channelsAt > CHANNEL_FRESH_MS) {
+			if (force || cached == null || now - cached.channelsAt > CHANNEL_FRESH_MS) {
 				if (cached == null) setChannelsLoading(true);
 				try {
 					const nextChannels = await dedupe(`channels:${guildId}`, () => api.discordChannels(guildId));
@@ -528,7 +547,7 @@ function DiscordModeScreen() {
 			}
 			// 2) Members + overview lazily in the background (deduped).
 			const meta = guildCache.get(guildId);
-			if (fullOverview || meta == null || Date.now() - meta.metaAt > CHANNEL_FRESH_MS) {
+			if (force || fullOverview || meta == null || Date.now() - meta.metaAt > CHANNEL_FRESH_MS) {
 				void dedupe(`guild-meta:${guildId}:${fullOverview}`, async () => {
 					const [nextMembers, nextOverview] = await Promise.all([
 						api.discordMembers(guildId), api.discordOverview(guildId, fullOverview),
@@ -539,7 +558,9 @@ function DiscordModeScreen() {
 						members: nextMembers.ok ? nextMembers.data ?? [] : current?.members ?? [],
 						overview: nextOverview.ok ? nextOverview.data ?? null : current?.overview ?? null,
 						channelsAt: current?.channelsAt ?? 0,
-						metaAt: Date.now(),
+						// Failure is not fresh for 30 s: retry after
+						// ~3 s instead of serving the failure window.
+						metaAt: nextMembers.ok && nextOverview.ok ? Date.now() : Date.now() - (CHANNEL_FRESH_MS - 3000),
 					};
 					guildCache.set(guildId, entry);
 					if (selGuildRef.current === guildId) { setMembers(entry.members); setOverview(entry.overview); }
@@ -605,6 +626,7 @@ function DiscordModeScreen() {
 			const next = new Set(previous);
 			const key = `${guildId}:${categoryId}`;
 			if (next.has(key)) next.delete(key); else next.add(key);
+			patchStudioUiState({discordCollapsedCategories: [...next]});
 			try { window.localStorage.setItem('fluxer-discord-collapsed-categories', JSON.stringify([...next])); } catch { /* layout persistence is best-effort */ }
 			return next;
 		});
@@ -660,12 +682,20 @@ function DiscordModeScreen() {
 		}
 	}, [api, clearUnread, guilds, refreshGuild, target]);
 
-	const loadHistory = useCallback(async (channelId: string) => {
+	const loadHistory = useCallback(async (channelId: string, force = false) => {
 		if (api == null || !channelId) return;
+		if (force) {
+			historyCache.delete(channelId);
+			historyGeneration.set(channelId, (historyGeneration.get(channelId) ?? 0) + 1);
+		}
+		const generation = historyGeneration.get(channelId) ?? 0;
 		const cached = historyCache.get(channelId);
 		if (cached) setHistory(cached);
-		const result = await dedupe(`history:${channelId}`, () => api.discordMessages(channelId, 20));
-		if (result.ok) { historyCache.set(channelId, result.data ?? []); setHistory(result.data ?? []); }
+		const result = await dedupe(`history:${channelId}:${generation}`, () => api.discordMessages(channelId, 20));
+		if (result.ok && (historyGeneration.get(channelId) ?? 0) === generation) {
+			historyCache.set(channelId, result.data ?? []);
+			setHistory(result.data ?? []);
+		}
 	}, [api]);
 	useEffect(() => { if (selText) void loadHistory(selText); }, [loadHistory, selText]);
 	// Open the stored center panel when a destination is chosen (sidebar,
@@ -685,12 +715,21 @@ function DiscordModeScreen() {
 				say(successText);
 				const url = result.data?.url;
 				setOutput(typeof url === 'string' ? url : '');
-				if (selGuild) await refreshGuild(selGuild);
+				if (selGuild) {
+					// Mutation: renderer cache must not serve the
+					// pre-action state (main cache is invalidated
+					// adapter-side; force past the fresh window).
+					guildCache.delete(selGuild);
+					await refreshGuild(selGuild, false, true);
+				}
+				if (action.startsWith('message-') && selText) {
+					await loadHistory(selText, true);
+				}
 			} else {
 				say(result.error ?? 'Botアクションに失敗しました。', false);
 			}
 		},
-		[api, refreshGuild, say, selGuild],
+		[api, loadHistory, refreshGuild, say, selGuild, selText],
 	);
 
 	const sendChannel = useCallback(() => {
@@ -698,7 +737,7 @@ function DiscordModeScreen() {
 		const content = draft;
 		setDraft('');
 		void api.discordSendMessage(selText, content).then((result) => {
-			if (result.ok) { say('メッセージを送信しました。'); void loadHistory(selText); }
+			if (result.ok) { say('メッセージを送信しました。'); void loadHistory(selText, true); }
 			else { setDraft(content); say(result.error ?? '送信に失敗しました。', false); }
 		});
 	}, [api, draft, loadHistory, say, selText]);
@@ -850,8 +889,8 @@ function DiscordModeScreen() {
 
 	const settingsCategories = [
 		{id: 'connection' as const, label: '接続', keywords: 'トークン API 貼り付け 保存 削除 テスト ID ゲイン'},
-		{id: 'invite' as const, label: '招待', keywords: '招待 URL 権限 プリセット'},
-		{id: 'notifications' as const, label: '通知', keywords: '通知 メンション DM ボイス 常時'},
+		{id: 'invite' as const, label: 'Bot招待', keywords: 'Bot招待 招待 URL 権限 プリセット サーバーへ追加'},
+		{id: 'notifications' as const, label: '通知・自動ログイン', keywords: '通知 メンション DM ボイス 常時 自動ログイン 起動時ログイン'},
 		{id: 'guide' as const, label: '案内', keywords: '手順 インテント Developer Portal 制限'},
 	].filter((category) => settingsSearch.trim() === '' || `${category.label} ${category.keywords}`.includes(settingsSearch.trim()));
 	// Search behaves like the main settings search: the visible category
@@ -921,53 +960,36 @@ function DiscordModeScreen() {
 									} else say(result.error ?? '接続テストに失敗しました。', false);
 								})} data-flx="discord.settings.validate">接続テスト</button>
 							<button type="button" className={styles.button}
-								onClick={() => void api.discordDisconnect().then(async () => { setBot(null); setGuilds([]); say('切断しました（通知停止）。'); await refreshAll(); })}
+								onClick={() => void api.discordDisconnect().then(async () => { setBot(null); setGuilds([]); setChannels([]); setMembers([]); setOverview(null); say('切断しました（自動ログイン抑制・通知停止）。'); await refreshAll(); })}
 								data-flx="discord.settings.disconnect">切断</button>
 						</div>
 						<details className={styles.details} data-flx="discord.settings.direct-ids">
-							<summary>詳細（IDを直接指定）</summary>
-							<p className={styles.note}>通常不要。一覧から名前で選択。アプリIDは接続テストで自動保存。</p>
-							{(manualGuildId || manualVoiceId) && (
-								<p className={styles.note} role="status">
-									現在の指定: {guilds.find((guild) => guild.id === manualGuildId)?.name ?? 'サーバー未特定'}
-									{manualVoiceId ? ` ／ 🔊 ${channels.find((channel) => channel.id === manualVoiceId)?.name ?? 'ボイスチャンネル未特定'}` : ''}
-								</p>
-							)}
-							<label className={styles.label}>アプリケーションID（招待URL用・通常は自動）
+							<summary>詳細（Bot招待用ID）</summary>
+							<p className={styles.note}>通常不要。サーバー／ボイスは一覧から名前で選択して参加。アプリIDは接続テストで自動保存。</p>
+							<label className={styles.label}>アプリケーションID（Bot招待URL用・通常は自動）
 								<input className={styles.input} inputMode="numeric" value={appId} onChange={(event) => setAppId(event.target.value)} data-flx="discord.settings.app-id" />
-							</label>
-							<label className={styles.label}>サーバーID（直接参加用・任意）
-								<input className={styles.input} inputMode="numeric" value={manualGuildId} onChange={(event) => setManualGuildId(event.target.value)} data-flx="discord.settings.guild-id" />
-							</label>
-							<label className={styles.label}>ボイスチャンネルID（直接参加用・任意）
-								<input className={styles.input} inputMode="numeric" value={manualVoiceId} onChange={(event) => setManualVoiceId(event.target.value)} data-flx="discord.settings.voice-id" />
 							</label>
 						</details>
 						<div className={styles.row}>
 							<button type="button" className={styles.button}
 								onClick={() => void saveDiscordSettings((draft) => {
 									draft.discord.applicationId = appId.trim() || null;
-									draft.discord.guildId = manualGuildId.trim() || null;
-									draft.discord.voiceChannelId = manualVoiceId.trim() || null;
-								}).then((ok) => { if (ok) say('保存しました。'); })} data-flx="discord.settings.ids-save">詳細指定を保存</button>
-							<button type="button" className={styles.button}
-								onClick={() => void api.discordConnect().then((result) => say(result.connected ? 'ボイスへ接続しました。' : (result.error ?? '接続に失敗しました。'), result.connected))}
-								data-flx="discord.settings.connect">保存済みのサーバーへ接続</button>
+								}).then((ok) => { if (ok) say('保存しました。'); })} data-flx="discord.settings.ids-save">アプリIDを保存</button>
 						</div>
 						<label className={styles.label}>Discord送信ゲイン（dB）
 							<input className={styles.input} type="number" min={-60} max={12} step={0.5} value={discordGainDb}
 								onChange={(event) => {
 									const value = Math.max(-60, Math.min(12, Number(event.target.value) || 0));
 									setDiscordGainDb(value);
-									void saveDiscordSettings((draft) => { draft.settings.discordGainDb = value; draft.discord.gainDb = value; });
+									void saveDiscordSettings((draft) => { draft.discord.gainDb = value; });
 								}} data-flx="discord.settings.gain" />
 						</label>
 					</section>
 				)}
 				{settingsCategory === 'invite' && (
 					<section className={styles.card} data-flx="discord.settings.invite">
-						<h3 className={styles.settingsTitle}>招待</h3>
-						<p className={styles.note}>最小権限で招待URL生成。管理者権限なし。</p>
+						<h3 className={styles.settingsTitle}>Bot招待</h3>
+						<p className={styles.note}>Botをサーバーへ追加するURL。最小権限・管理者権限なし。チャンネル招待リンクは操作画面で作成。</p>
 						<label className={styles.label}>プリセット
 							<select className={styles.select} value={invitePreset} onChange={(event) => setInvitePreset(event.target.value)} data-flx="discord.settings.invite-preset">
 								<option value="basic">基本（表示・送信・履歴・接続・発言）</option>
@@ -980,7 +1002,7 @@ function DiscordModeScreen() {
 								onClick={() => void api.discordInviteUrl(appId || bot?.applicationId || '', invitePreset).then((result) => {
 									if (result.ok) setInviteUrl(result.url ?? '');
 									else say(result.error ?? '生成不可。先に接続テスト。', false);
-								})} data-flx="discord.settings.invite-url">招待URLを表示</button>
+								})} data-flx="discord.settings.invite-url">Bot招待URLを表示</button>
 							{inviteUrl !== '' && (
 								<button type="button" className={styles.button}
 									onClick={() => void navigator.clipboard.writeText(inviteUrl).then(() => say('コピーしました。')).catch(() => say('コピーに失敗しました。', false))}
@@ -992,16 +1014,24 @@ function DiscordModeScreen() {
 				)}
 				{settingsCategory === 'notifications' && (
 					<section className={styles.card} data-flx="discord.settings.notifications">
-						<h3 className={styles.settingsTitle}>通知</h3>
+						<h3 className={styles.settingsTitle}>通知・自動ログイン</h3>
 						<label className={styles.label}>
 							<span><input type="checkbox" checked={notificationsEnabled}
 								onChange={(event) => {
 									setNotificationsEnabled(event.target.checked);
 									void saveDiscordSettings((draft) => { draft.discord.notificationsEnabled = event.target.checked; })
 										.then((ok) => { if (ok) say(event.target.checked ? '通知を受け取ります。' : '通知を止めました。'); });
-								}} data-flx="discord.settings.notifications-toggle" /> 通知を常時受け取る</span>
+								}} data-flx="discord.settings.notifications-toggle" /> 通知を受け取る（バッジ・トースト）</span>
 						</label>
-						<p className={styles.note}>起動中は自動ログインし通知。参加・送信・投稿は明示操作のみ。切断で自動ログイン停止。</p>
+						<label className={styles.label}>
+							<span><input type="checkbox" checked={autoLoginEnabled}
+								onChange={(event) => {
+									setAutoLoginEnabled(event.target.checked);
+									void saveDiscordSettings((draft) => { draft.discord.autoLoginEnabled = event.target.checked; })
+										.then((ok) => { if (ok) say(event.target.checked ? '起動時に自動ログインします。' : '自動ログインを止めました（手動ログインは可）。'); });
+								}} data-flx="discord.settings.auto-login-toggle" /> 起動時に自動ログイン</span>
+						</label>
+						<p className={styles.note}>通知と自動ログインは別設定。通知OFFでも自動ログインは止まらず、自動ログインOFFでも手動ログイン中は通知。参加・送信・投稿は明示操作のみ。切断で自動ログイン抑制。</p>
 					</section>
 				)}
 				{settingsCategory === 'guide' && (
@@ -1011,7 +1041,7 @@ function DiscordModeScreen() {
 							<li>Developer Portalでアプリ作成。</li>
 							<li>Bot追加→Reset Tokenをコピー。</li>
 							<li>「接続」に貼付・保存・テスト。</li>
-							<li>「招待」URLでBotをサーバーへ追加。</li>
+							<li>「Bot招待」URLでBotをサーバーへ追加。</li>
 							<li>特権インテントは未要求（未承認要求はログイン失敗）。必要ならPortalで有効化。</li>
 							<li>フレンド・自分のDM・グループDM不可。1:1は同サーバーへのBot DMのみ。</li>
 							<li>一時チャット／サーバーなし。操作は参加＋権限のあるサーバー内のみ。</li>
@@ -1171,28 +1201,6 @@ function DiscordModeScreen() {
 					<div className={styles.row}>
 						<button
 							type="button"
-							className={styles.button}
-							onClick={() =>
-								void api.discordValidate().then(async (result) => {
-									if (result.ok && result.data != null) {
-										setBot(result.data);
-										say(
-											`接続テスト成功: ${result.data.botDisplayName ?? result.data.botUsername ?? 'Bot'}／参加サーバー${result.data.guildCount ?? 0}件${
-												result.data.guildNames.length > 0 ? `（${result.data.guildNames.join('、')}）` : ''
-											}`,
-										);
-										await refreshAll();
-									} else {
-										say(result.error ?? '接続テストに失敗しました。', false);
-									}
-								})
-							}
-							data-flx="discord.mode.validate"
-						>
-							テスト
-						</button>
-						<button
-							type="button"
 							className={`${styles.button} ${styles.primary}`}
 							onClick={() =>
 								void api.discordLogin().then(async (result) => {
@@ -1207,25 +1215,11 @@ function DiscordModeScreen() {
 						>
 							ログイン
 						</button>
-						<button
-							type="button"
-							className={styles.button}
-							onClick={() =>
-								void api.discordDisconnect().then(() => {
-									setBot(null);
-									setGuilds([]);
-									setChannels([]);
-									setMembers([]);
-									setOverview(null);
-									say('切断しました（通知停止）。');
-								})
-							}
-							data-flx="discord.mode.disconnect"
-						>
-							切断
-						</button>
 						<button type="button" className={styles.button} onClick={() => void refreshAll()} data-flx="discord.mode.refresh">
 							更新
+						</button>
+						<button type="button" className={styles.button} onClick={() => { setSettingsCategory('connection'); setView('settings'); }} data-flx="discord.mode.connection-settings">
+							接続設定（テスト・切断）
 						</button>
 					</div>
 				</section>
@@ -1257,7 +1251,7 @@ function DiscordModeScreen() {
 					{guilds.length === 0 ? (
 						<p className={styles.note}>
 							{loggedIn
-								? 'サーバーなし（招待URLから追加）'
+								? 'サーバーなし（設定＞Bot招待URLから追加）'
 								: '未ログイン'}
 						</p>
 					) : (
@@ -1759,14 +1753,14 @@ function DiscordModeScreen() {
 									!selText && !selVoice,
 								)}
 								{actionButton(
-									'招待',
+									'チャンネル招待リンク',
 									'invite-create',
 									() =>
 										void runAction(
 											'invite-create',
 											{guildId: selGuild, channelId: selText || selVoice},
 											null,
-											'招待リンクを作成しました（下に表示）。',
+											'チャンネル招待リンクを作成しました（下に表示）。',
 										),
 									!selText && !selVoice,
 								)}
