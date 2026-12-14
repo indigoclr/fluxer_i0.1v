@@ -33,6 +33,8 @@ import {
 } from '@app/features/voice/utils/ScreenShareOptions';
 import {ScreenShareRollbackIncompleteError} from '@app/features/voice/utils/ScreenShareRollbackIncompleteError';
 import {classifyVideoEncoderAcceleration} from '@app/features/voice/utils/VideoAccelerationClassification';
+import {getLowSpecHooks} from '@app/features/voice/studio/LowSpecCaps';
+import {notifyStudioEncodeOverload} from '@app/features/voice/studio/StudioBridgeLifecycle';
 import {getVideoQualityCaps} from '@app/features/voice/utils/VideoQualityEntitlement';
 import {
 	BackupCodecPolicy,
@@ -850,6 +852,8 @@ export function startScreenShareEncoderMonitor(options: ScreenShareEncoderMonito
 	let framesEncoded: number | null = null;
 	let sendSnapshot: ScreenShareSendSnapshot | null = null;
 	let cpuLimitedTicks = 0;
+	let lastLowSpecJson = JSON.stringify(getLowSpecHooks());
+	let lastEncodeOverload = false;
 	const tick = async (): Promise<void> => {
 		const sender = options.track.sender;
 		if (!sender) return;
@@ -858,6 +862,14 @@ export function startScreenShareEncoderMonitor(options: ScreenShareEncoderMonito
 		const encoded = countEncodedVideoFrames(stats);
 		ActiveScreenShareSource.setEncoding(encoded !== null && framesEncoded !== null && encoded > framesEncoded);
 		framesEncoded = encoded;
+		// Tier changed mid-share (auto-degrade/recover or manual):
+		// re-resolve the committed target so reEnforce below applies
+		// the new resolution/fps/bitrate ceiling to the live sender.
+		const lowSpecJson = JSON.stringify(getLowSpecHooks());
+		if (lowSpecJson !== lastLowSpecJson) {
+			lastLowSpecJson = lowSpecJson;
+			ActiveScreenShareSource.setTarget(resolveActiveScreenShareTarget());
+		}
 		const snapshot = collectScreenShareSendSnapshot(stats);
 		cpuLimitedTicks = snapshot.cpuLimited ? cpuLimitedTicks + 1 : 0;
 		const limit = classifyScreenShareSendLimit(sendSnapshot, snapshot, cpuLimitedTicks);
@@ -866,6 +878,11 @@ export function startScreenShareEncoderMonitor(options: ScreenShareEncoderMonito
 			logger.debug('Screen share send limit changed', {limit, codec: options.codec});
 		}
 		ActiveScreenShareSource.setLimit(limit);
+		const encodeOverload = limit === 'device';
+		if (encodeOverload !== lastEncodeOverload) {
+			lastEncodeOverload = encodeOverload;
+			notifyStudioEncodeOverload(encodeOverload);
+		}
 		if (!verified) {
 			const verification = verifyScreenShareEncoderStart(stats, options.codec, options.onEncodeFailure);
 			if (verification === 'failed') return;
@@ -890,5 +907,6 @@ export function startScreenShareEncoderMonitor(options: ScreenShareEncoderMonito
 		clearTimeout(timer);
 		ActiveScreenShareSource.setEncoding(false);
 		ActiveScreenShareSource.setLimit(null);
+		if (lastEncodeOverload) notifyStudioEncodeOverload(false);
 	};
 }
