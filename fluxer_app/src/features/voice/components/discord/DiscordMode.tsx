@@ -481,23 +481,23 @@ function DiscordModeScreen() {
 							}
 							data-flx="discord.mode.validate"
 						>
-							接続テスト（トークン検証）
+							テスト
 						</button>
 						<button
 							type="button"
-							className={styles.button}
+							className={`${styles.button} ${styles.primary}`}
 							onClick={() =>
 								void api.discordLogin().then(async (result) => {
 									if (result.ok) {
 										setBot(result.data ?? null);
-										say('ログインしました。サーバーを選んでください。');
+										say('ログインしました。');
 										await refreshAll();
 									} else say(result.error ?? 'ログインに失敗しました。', false);
 								})
 							}
 							data-flx="discord.mode.login"
 						>
-							Botにログイン
+							ログイン
 						</button>
 						<button
 							type="button"
@@ -509,7 +509,7 @@ function DiscordModeScreen() {
 									setChannels([]);
 									setMembers([]);
 									setOverview(null);
-									say('切断しました（通知も止まります。再開はログイン／接続テスト）。');
+									say('切断しました（通知停止）。');
 								})
 							}
 							data-flx="discord.mode.disconnect"
@@ -517,19 +517,19 @@ function DiscordModeScreen() {
 							切断
 						</button>
 						<button type="button" className={styles.button} onClick={() => void refreshAll()} data-flx="discord.mode.refresh">
-							状態を更新
+							更新
 						</button>
 					</div>
 					<div className={styles.row}>
 						<label className={styles.label}>
-							招待プリセット（最小権限。管理者は要求しません）
+							招待
 							<select
 								className={styles.select}
 								value={invitePreset}
 								onChange={(event) => setInvitePreset(event.target.value)}
 								data-flx="discord.mode.invite-preset"
 							>
-								<option value="basic">基本（表示・送信・履歴・接続・発言）</option>
+								<option value="basic">基本</option>
 								<option value="moderation">モデレーション</option>
 								<option value="management">管理</option>
 							</select>
@@ -545,7 +545,7 @@ function DiscordModeScreen() {
 							}
 							data-flx="discord.mode.invite-url"
 						>
-							招待URLを表示（検証済みClient IDから）
+							招待URL
 						</button>
 					</div>
 					{inviteUrl !== '' && (
@@ -559,7 +559,7 @@ function DiscordModeScreen() {
 								onClick={() =>
 									void navigator.clipboard
 										.writeText(inviteUrl)
-										.then(() => say('招待URLをコピーしました。'))
+										.then(() => say('コピーしました。'))
 										.catch(() => say('コピーに失敗しました。手動でコピーしてください。', false))
 								}
 								data-flx="discord.mode.invite-copy"
@@ -597,8 +597,8 @@ function DiscordModeScreen() {
 					{guilds.length === 0 ? (
 						<p className={styles.note}>
 							{loggedIn
-								? '招待済みサーバーがありません。上の招待URLからBotをサーバーへ追加してください。'
-								: 'ログインすると招待済みサーバーが一覧表示されます。'}
+								? 'サーバーなし（招待URLから追加）'
+								: '未ログイン'}
 						</p>
 					) : (
 						<label className={styles.label}>
@@ -617,7 +617,7 @@ function DiscordModeScreen() {
 								}}
 								data-flx="discord.mode.guild-select"
 							>
-								<option value="">選択してください</option>
+								<option value="">—</option>
 								{guilds.map((guild) => (
 									<option key={guild.id} value={guild.id}>
 										{guild.name}
@@ -628,6 +628,7 @@ function DiscordModeScreen() {
 						</label>
 					)}
 					{members.length > 0 && (
+						<details className={styles.details} data-flx="discord.mode.members-details"><summary>メンバー {members.length}</summary>
 						<p className={styles.note} data-flx="discord.mode.members">
 							メンバー:{' '}
 							{members
@@ -639,10 +640,10 @@ function DiscordModeScreen() {
 										}${member.selfMute ? '（ミュート）' : ''}${member.serverMute ? '（サーバーミュート）' : ''}`,
 								)
 								.join('、')}
-						</p>
+						</p></details>
 					)}
 					{overview != null && (
-						<>
+						<details className={styles.details}><summary>ロール・絵文字・招待</summary>
 							<p className={styles.note} data-flx="discord.mode.overview">
 								ロール: {overview.roles.map((role) => role.name).join('、') || 'なし'} ／ 絵文字:{' '}
 								{overview.emojis.map((emoji) => emoji.name).join('、') || 'なし'} ／ イベント:{' '}
@@ -651,7 +652,7 @@ function DiscordModeScreen() {
 								{overview.invitesError ??
 									(overview.invites.map((invite) => invite.code).join('、') || 'なし')}
 							</p>
-						</>
+						</details>
 					)}
 				</section>
 
@@ -660,14 +661,14 @@ function DiscordModeScreen() {
 						<section className={styles.card} data-flx="discord.mode.voice">
 							<h3 className={styles.cardTitle}>ボイス</h3>
 							<label className={styles.label}>
-								ボイスチャンネル
+								ボイス
 								<select
 									className={styles.select}
 									value={selVoice}
 									onChange={(event) => setSelVoice(event.target.value)}
 									data-flx="discord.mode.voice-select"
 								>
-									<option value="">選択してください</option>
+									<option value="">—</option>
 									{voiceChannels.map((channel) => (
 										<option key={channel.id} value={channel.id}>
 											{channel.name}
@@ -690,13 +691,13 @@ function DiscordModeScreen() {
 										void api.discordJoinVoice(selGuild, selVoice).then((result) => {
 											if (result.ok) {
 												setBot(result.data ?? null);
-												say('ボイスチャンネルに参加しました（送信はまだ開始していません）。');
+												say('参加しました（送信停止中）。');
 											} else say(result.error ?? '参加に失敗しました。', false);
 										});
 									}}
 									data-flx="discord.mode.voice-join"
 								>
-									ボイス参加
+									参加
 								</button>
 								<button
 									type="button"
@@ -739,7 +740,7 @@ function DiscordModeScreen() {
 									}
 									data-flx="discord.mode.voice-receive"
 								>
-									{bot?.receiving ? '受信表示を停止' : '受信表示を開始'}
+									{bot?.receiving ? '受信 停止' : '受信'}
 								</button>
 							</div>
 						</section>
@@ -747,14 +748,14 @@ function DiscordModeScreen() {
 						<section className={styles.card} data-flx="discord.mode.messages">
 							<h3 className={styles.cardTitle}>メッセージ</h3>
 							<label className={styles.label}>
-								テキストチャンネル
+								テキスト
 								<select
 									className={styles.select}
 									value={selText}
 									onChange={(event) => setSelText(event.target.value)}
 									data-flx="discord.mode.text-select"
 								>
-									<option value="">選択してください</option>
+									<option value="">—</option>
 									{textChannels.map((channel) => (
 										<option key={channel.id} value={channel.id}>
 											#{channel.name}
@@ -772,25 +773,25 @@ function DiscordModeScreen() {
 										void api.discordMessages(selText, 20).then((result) => {
 											if (result.ok) {
 												setHistory(result.data ?? []);
-												say('直近メッセージを取得しました（本文が空の場合は特権インテント未許可です）。');
+												say('履歴を取得しました。');
 											} else say(result.error ?? '履歴取得に失敗しました。', false);
 										})
 									}
 									data-flx="discord.mode.messages-load"
 								>
-									直近メッセージを表示
+									履歴
 								</button>
 							</div>
 							{history.length > 0 && (
 								<label className={styles.label}>
-									対象メッセージ
+									対象
 									<select
 										className={styles.select}
 										value={selMessage}
 										onChange={(event) => setSelMessage(event.target.value)}
 										data-flx="discord.mode.message-select"
 									>
-										<option value="">選択してください</option>
+										<option value="">—</option>
 										{history.map((entry) => (
 											<option key={entry.id} value={entry.id}>
 												{entry.pinned ? '📌 ' : ''}
@@ -802,7 +803,7 @@ function DiscordModeScreen() {
 							)}
 							<div className={styles.row}>
 								{actionButton(
-									'メッセージ削除',
+									'削除',
 									'message-delete',
 									() =>
 										void runAction(
@@ -849,7 +850,7 @@ function DiscordModeScreen() {
 									/>
 								</label>
 								{actionButton(
-									'スレッド作成',
+									'作成',
 									'thread-create',
 									() =>
 										void runAction(
@@ -867,7 +868,7 @@ function DiscordModeScreen() {
 								)}
 							</div>
 							<label className={styles.label}>
-								送信メッセージ（Botとして投稿）
+								本文
 								<textarea
 									className={styles.input}
 									value={draft}
@@ -891,21 +892,21 @@ function DiscordModeScreen() {
 								}}
 								data-flx="discord.mode.send"
 							>
-								メッセージ送信
+								送信
 							</button>
 						</section>
 
-						<section className={styles.card} data-flx="discord.mode.moderation">
-							<h3 className={styles.cardTitle}>モデレーション／メンバー操作</h3>
+						<details className={styles.details} data-flx="discord.mode.moderation">
+							<summary className={styles.cardTitle}>メンバー</summary>
 							<label className={styles.label}>
-								対象メンバー
+								メンバー
 								<select
 									className={styles.select}
 									value={selMember}
 									onChange={(event) => setSelMember(event.target.value)}
 									data-flx="discord.mode.member-select"
 								>
-									<option value="">選択してください</option>
+									<option value="">—</option>
 									{members.map((member) => (
 										<option key={member.id} value={member.id}>
 											{member.displayName}
@@ -923,7 +924,7 @@ function DiscordModeScreen() {
 									onChange={(event) => setSelRole(event.target.value)}
 									data-flx="discord.mode.role-select"
 								>
-									<option value="">選択してください</option>
+									<option value="">—</option>
 									{(overview?.roles ?? []).map((role) => (
 										<option key={role.id} value={role.id}>
 											{role.name}
@@ -957,7 +958,7 @@ function DiscordModeScreen() {
 									!selMember,
 								)}
 								<label className={styles.label}>
-									タイムアウト（分、0で解除）
+									分（0=解除）
 									<input
 										className={styles.input}
 										type="number"
@@ -969,7 +970,7 @@ function DiscordModeScreen() {
 									/>
 								</label>
 								{actionButton(
-									'タイムアウト適用',
+									'適用',
 									'timeout',
 									() =>
 										void runAction(
@@ -1007,7 +1008,7 @@ function DiscordModeScreen() {
 									!selMember || !selRole,
 								)}
 								{actionButton(
-									'選択ボイスへ移動',
+									'移動',
 									'member-move',
 									() =>
 										void runAction(
@@ -1031,7 +1032,7 @@ function DiscordModeScreen() {
 									!selMember,
 								)}
 								{actionButton(
-									'サーバーミュート切替',
+									'サーバーミュート',
 									'server-mute',
 									() => {
 										const current = members.find((member) => member.id === selMember)?.serverMute ?? false;
@@ -1045,13 +1046,13 @@ function DiscordModeScreen() {
 									!selMember,
 								)}
 							</div>
-						</section>
+						</details>
 
-						<section className={styles.card} data-flx="discord.mode.channels">
-							<h3 className={styles.cardTitle}>チャンネル管理／招待／ウェブフック</h3>
+						<details className={styles.details} data-flx="discord.mode.channels">
+							<summary className={styles.cardTitle}>チャンネル</summary>
 							<div className={styles.row}>
 								<label className={styles.label}>
-									新規チャンネル名
+									名前
 									<input
 										className={styles.input}
 										value={newChannelName}
@@ -1072,7 +1073,7 @@ function DiscordModeScreen() {
 									</select>
 								</label>
 								{actionButton(
-									'チャンネル作成',
+									'作成',
 									'channel-manage',
 									() =>
 										void runAction(
@@ -1086,7 +1087,7 @@ function DiscordModeScreen() {
 							</div>
 							<div className={styles.row}>
 								<label className={styles.label}>
-									低速モード（秒、選択テキストチャンネル）
+									低速（秒）
 									<input
 										className={styles.input}
 										type="number"
@@ -1098,7 +1099,7 @@ function DiscordModeScreen() {
 									/>
 								</label>
 								{actionButton(
-									'低速モード適用',
+									'適用',
 									'channel-manage',
 									() =>
 										void runAction(
@@ -1110,7 +1111,7 @@ function DiscordModeScreen() {
 									!selText,
 								)}
 								{actionButton(
-									'選択チャンネル削除',
+									'削除',
 									'channel-manage',
 									() =>
 										void runAction(
@@ -1122,7 +1123,7 @@ function DiscordModeScreen() {
 									!selText && !selVoice,
 								)}
 								{actionButton(
-									'招待リンク作成',
+									'招待',
 									'invite-create',
 									() =>
 										void runAction(
@@ -1134,7 +1135,7 @@ function DiscordModeScreen() {
 									!selText && !selVoice,
 								)}
 								{actionButton(
-									'ウェブフック作成',
+									'Webhook',
 									'webhook-manage',
 									() =>
 										void runAction(
@@ -1175,10 +1176,10 @@ function DiscordModeScreen() {
 									{output}
 								</p>
 							)}
-						</section>
+						</details>
 
-						<section className={styles.card} data-flx="discord.mode.dm">
-							<h3 className={styles.cardTitle}>DM</h3>
+						<details className={styles.details} data-flx="discord.mode.dm">
+							<summary className={styles.cardTitle}>DM</summary>
 							<label className={styles.label}>
 								ユーザーID
 								<input
@@ -1190,7 +1191,7 @@ function DiscordModeScreen() {
 								/>
 							</label>
 							<label className={styles.label}>
-								DM本文
+								本文
 								<textarea
 									className={styles.input}
 									value={dmDraft}
@@ -1215,9 +1216,9 @@ function DiscordModeScreen() {
 								}}
 								data-flx="discord.mode.dm-send"
 							>
-								Bot DM送信
+								送信
 							</button>
-						</section>
+						</details>
 					</>
 				)}
 			</div>
@@ -1263,8 +1264,7 @@ export function DiscordModeHost() {
 					>
 						<strong>{currentToast.title}</strong>
 						<span>{currentToast.body}</span>
-						<span className={styles.toastHint}>クリックでDiscordモードを開く</span>
-					</button>,
+							</button>,
 					document.body,
 				)}
 		</>
