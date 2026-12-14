@@ -29,7 +29,6 @@ const USER_SETTINGS_TAB_TYPES = new Set<UserSettingsTabType>([
 	'accessibility',
 	'chat_settings',
 	'favorites',
-	'voice_video',
 	'studio',
 	'notifications',
 	'desktop_settings',
@@ -97,10 +96,12 @@ export function parseUserSettingsDeepLinkPath(path: string): UserSettingsDeepLin
 		if (normalizedPath !== USER_SETTINGS_DEEP_LINK_PATH) return null;
 		const tab = parsed.searchParams.get('tab');
 		if (!tab || !SAFE_SETTINGS_PARAM_REGEX.test(tab)) return null;
-		if (!isUserSettingsTabType(tab)) return {};
+		// Saved-nav migration: old voice_video deep links land in
+		// the studio tab (the alias entry itself was removed).
+		if (tab !== 'voice_video' && !isUserSettingsTabType(tab)) return {};
 		const sectionParam = parsed.searchParams.get('section') ?? undefined;
 		const rawSection = sectionParam && sectionParam.trim().length > 0 ? sectionParam : undefined;
-		const accountSection = getAccountSectionForNestedTab(tab) ?? getAccountSectionForLegacySection(rawSection);
+		const accountSection = getAccountSectionForNestedTab(tab === 'voice_video' ? 'studio' : tab) ?? getAccountSectionForLegacySection(rawSection);
 		const resolvedTab = accountSection ? ACCOUNT_SETTINGS_TAB : tab === 'voice_video' ? 'studio' : tab;
 		const section = accountSection ?? rawSection;
 		if (section && !isUserSettingsSectionTarget(resolvedTab, section)) return {tab: resolvedTab};
