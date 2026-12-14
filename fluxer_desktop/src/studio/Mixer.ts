@@ -33,10 +33,47 @@ export function panGains(pan: number, depthDb = 0): {left: number; right: number
 		};
 	}
 	// Pan depth: centre attenuated by depthDb, hard sides unity/0.
+	if (clamped <= -1) return {left: 1, right: 0};
+	if (clamped >= 1) return {left: 0, right: 1};
 	const centre = Math.pow(10, depthDb / 20);
 	const k = Math.log(centre) / Math.log(Math.SQRT1_2);
 	const t = (clamped + 1) / 2;
-	return {left: Math.pow(Math.cos((t * Math.PI) / 2), k), right: Math.pow(Math.sin((t * Math.PI) / 2), k)};
+	// Clamp: cos(pi/2) tiny-negative ^ fractional k would be NaN.
+	return {left: Math.pow(Math.max(0, Math.cos((t * Math.PI) / 2)), k), right: Math.pow(Math.max(0, Math.sin((t * Math.PI) / 2)), k)};
+}
+
+export interface PanMatrix {
+	/** outL = inL*ll + inR*rl; outR = inL*lr + inR*rr. */
+	readonly ll: number; readonly lr: number; readonly rl: number; readonly rr: number;
+}
+
+/**
+ * Dual pan (Pro Tools stereo track): each channel has its own mono
+ * pan knob (L knob default L100, R knob default R100), so the image
+ * can narrow as well as move. Each knob uses the same panGains law
+ * (panDepth centre attenuation). The legacy single-pan balance trim
+ * is applied after the dual matrix: an old profile migrated with
+ * L100/R100 defaults therefore sounds exactly as before, and
+ * Alt-resetting both knobs returns to that sound (reversible).
+ * Identical formula in Rust dsp::dual_pan_matrix.
+ */
+export function dualPanMatrix(panLeft: number, panRight: number, depthDb = 0, legacyPan = 0, legacyDepthDb = 0): PanMatrix {
+	const l = panGains(panLeft, depthDb);
+	const r = panGains(panRight, depthDb);
+	const bal = panGains(legacyPan, legacyDepthDb);
+	return {ll: l.left * bal.left, lr: l.right * bal.right, rl: r.left * bal.left, rr: r.right * bal.right};
+}
+
+/** Matrix for a strip/bus: dual when panLeft/panRight present, else legacy balance. */
+export function stripPanMatrix(
+	strip: {readonly pan: number; readonly panLeft?: number; readonly panRight?: number; readonly legacyPanDepthDb?: number},
+	depthDb = 0,
+): PanMatrix {
+	if (strip.panLeft != null && strip.panRight != null) {
+		return dualPanMatrix(strip.panLeft, strip.panRight, depthDb, strip.pan, strip.legacyPanDepthDb ?? 0);
+	}
+	const bal = panGains(strip.pan, depthDb);
+	return {ll: bal.left, lr: 0, rl: 0, rr: bal.right};
 }
 
 export interface MeterReading {
@@ -113,13 +150,13 @@ export function mixStrips(inputs: ReadonlyArray<MixInput>, frames: number): Floa
 		if (strip.muted || strip.inactive === true) continue;
 		if (anySolo && !strip.solo && strip.soloSafe !== true) continue;
 		const gain = dbToGain(strip.gainDb);
-		const pan = panGains(strip.pan);
-		const leftGain = gain * pan.left;
-		const rightGain = gain * pan.right;
+		const m = stripPanMatrix(strip);
 		const available = Math.min(frames, Math.floor(buffer.length / 2));
 		for (let frame = 0; frame < available; frame += 1) {
-			out[frame * 2] += buffer[frame * 2] * leftGain;
-			out[frame * 2 + 1] += buffer[frame * 2 + 1] * rightGain;
+			const inL = buffer[frame * 2];
+			const inR = buffer[frame * 2 + 1];
+			out[frame * 2] += gain * (inL * m.ll + inR * m.rl);
+			out[frame * 2 + 1] += gain * (inL * m.lr + inR * m.rr);
 		}
 	}
 	return out;
@@ -128,11 +165,13 @@ export function mixStrips(inputs: ReadonlyArray<MixInput>, frames: number): Floa
 export function applyBus(buffer: Float32Array, bus: StereoBus): Float32Array {
 	if (bus.muted) return new Float32Array(buffer.length);
 	const gain = dbToGain(bus.gainDb);
-	const pan = panGains(bus.pan);
+	const m = stripPanMatrix(bus);
 	const out = new Float32Array(buffer.length);
 	for (let frame = 0; frame < Math.floor(buffer.length / 2); frame += 1) {
-		out[frame * 2] = buffer[frame * 2] * gain * pan.left;
-		out[frame * 2 + 1] = buffer[frame * 2 + 1] * gain * pan.right;
+		const inL = buffer[frame * 2];
+		const inR = buffer[frame * 2 + 1];
+		out[frame * 2] = gain * (inL * m.ll + inR * m.rl);
+		out[frame * 2 + 1] = gain * (inL * m.lr + inR * m.rr);
 	}
 	return out;
 }
