@@ -1185,13 +1185,53 @@ pub fn pan_gains_depth(pan: f32, depth_db: f32) -> (f32, f32) {
             if pan >= 0.0 { 1.0 } else { 1.0 + pan },
         );
     }
+    if pan <= -1.0 { return (1.0, 0.0); }
+    if pan >= 1.0 { return (0.0, 1.0); }
     let centre = 10f32.powf(depth_db.clamp(-6.0, 0.0) / 20.0);
     let k = centre.ln() / std::f32::consts::FRAC_1_SQRT_2.ln();
     let t = (pan + 1.0) / 2.0;
+    // Clamp: cos(pi/2) is a tiny negative in float, and powf of a
+    // negative base with fractional exponent is NaN (hard-right pan).
     (
-        (t * std::f32::consts::FRAC_PI_2).cos().powf(k),
-        (t * std::f32::consts::FRAC_PI_2).sin().powf(k),
+        (t * std::f32::consts::FRAC_PI_2).cos().max(0.0).powf(k),
+        (t * std::f32::consts::FRAC_PI_2).sin().max(0.0).powf(k),
     )
+}
+
+/// Dual-pan matrix: outL = inL*ll + inR*rl, outR = inL*lr + inR*rr.
+/// Pro Tools stereo track: L/R channels each have a mono pan knob
+/// (defaults L100/R100), same pan_gains_depth law per knob, legacy
+/// single-pan balance trim applied after. Migrated old profiles
+/// (defaults + legacy pan) sound identical; resetting both knobs
+/// returns to that sound. Identical to Mixer.ts dualPanMatrix.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PanMatrix {
+    pub ll: f32,
+    pub lr: f32,
+    pub rl: f32,
+    pub rr: f32,
+}
+
+impl PanMatrix {
+    pub const IDENTITY: Self = Self { ll: 1.0, lr: 0.0, rl: 0.0, rr: 1.0 };
+    pub fn apply(&self, in_l: f32, in_r: f32) -> (f32, f32) {
+        (in_l * self.ll + in_r * self.rl, in_l * self.lr + in_r * self.rr)
+    }
+}
+
+pub fn dual_pan_matrix(pan_left: f32, pan_right: f32, depth_db: f32, legacy_pan: f32, legacy_depth_db: f32) -> PanMatrix {
+    let l = pan_gains_depth(pan_left, depth_db);
+    let r = pan_gains_depth(pan_right, depth_db);
+    // Legacy balance keeps the depth it was migrated under (0 for
+    // new profiles, so L100/R100 defaults are unity at any depth).
+    let bal = pan_gains_depth(legacy_pan, legacy_depth_db);
+    PanMatrix { ll: l.0 * bal.0, lr: l.1 * bal.1, rl: r.0 * bal.0, rr: r.1 * bal.1 }
+}
+
+/// Legacy balance as a diagonal matrix (mono strips, send pan, master trim).
+pub fn balance_matrix(pan: f32, depth_db: f32) -> PanMatrix {
+    let bal = pan_gains_depth(pan, depth_db);
+    PanMatrix { ll: bal.0, lr: 0.0, rl: 0.0, rr: bal.1 }
 }
 
 /// Peak dB of one channel (0=L, 1=R) of interleaved stereo, no alloc.
@@ -1223,7 +1263,12 @@ pub fn clamp_output(block: &mut [f32]) {
 #[derive(Clone, Copy, Debug)]
 pub struct Strip {
     pub gain_db: f32,
+    /// Mono pan / legacy stereo balance trim (see dual_pan_matrix).
     pub pan: f32,
+    /// Dual pan knobs; Some only for stereo strips/buses.
+    pub pan_left: Option<f32>,
+    pub pan_right: Option<f32>,
+    pub legacy_pan_depth_db: f32,
     /// Pan depth dB (0 legacy, -2.5/-3/-4.5/-6 selectable).
     pub pan_depth_db: f32,
     pub muted: bool,
@@ -1246,6 +1291,9 @@ impl Default for Strip {
         Self {
             gain_db: 0.0,
             pan: 0.0,
+            pan_left: None,
+            pan_right: None,
+            legacy_pan_depth_db: 0.0,
             pan_depth_db: 0.0,
             muted: false,
             inactive: false,
@@ -1253,6 +1301,16 @@ impl Default for Strip {
             solo_safe: false,
             preamp_percent: 100.0,
             output_preamp_percent: 100.0,
+        }
+    }
+}
+
+impl Strip {
+    /// Dual matrix when both knobs present, else legacy balance.
+    pub fn pan_matrix(&self) -> PanMatrix {
+        match (self.pan_left, self.pan_right) {
+            (Some(l), Some(r)) => dual_pan_matrix(l, r, self.pan_depth_db, self.pan, self.legacy_pan_depth_db),
+            _ => balance_matrix(self.pan, self.pan_depth_db),
         }
     }
 }
@@ -1278,13 +1336,14 @@ pub fn mix_strip(strip: &Strip, any_solo: bool, input: &[f32], out: &mut [f32]) 
         return;
     }
     let gain = db_to_gain(strip.gain_db);
-    let (pl, pr) = pan_gains_depth(strip.pan, strip.pan_depth_db);
+    let matrix = strip.pan_matrix();
     for (i, frame) in input.chunks_exact(2).enumerate() {
         if i * 2 + 1 >= out.len() {
             break;
         }
-        out[i * 2] += sanitize(frame[0]) * gain * pl;
-        out[i * 2 + 1] += sanitize(frame[1]) * gain * pr;
+        let (l, r) = matrix.apply(sanitize(frame[0]), sanitize(frame[1]));
+        out[i * 2] += l * gain;
+        out[i * 2 + 1] += r * gain;
     }
 }
 
@@ -1570,6 +1629,18 @@ mod tests {
         assert!((l - 0.707).abs() < 0.01 && (r - 0.707).abs() < 0.01);
         let (l, r) = pan_gains_depth(-1.0, -6.0);
         assert!((l - 1.0).abs() < 0.01 && r.abs() < 0.01);
+        // Dual pan defaults identity; legacy balance preserved exactly.
+        assert_eq!(dual_pan_matrix(-1.0, 1.0, -3.0, 0.0, 0.0), PanMatrix::IDENTITY);
+        let m = dual_pan_matrix(-1.0, 1.0, 0.0, 0.5, 0.0);
+        assert!((m.ll - 0.5).abs() < 1e-6 && (m.rr - 1.0).abs() < 1e-6 && m.lr == 0.0 && m.rl == 0.0);
+        // Narrowing both to centre cross-feeds both channels.
+        let n = dual_pan_matrix(0.0, 0.0, -3.0, 0.0, 0.0);
+        assert!((n.ll - 0.707).abs() < 0.01 && (n.rl - 0.707).abs() < 0.01);
+        // Strip with dual knobs mixes cross-channel; without, balance.
+        let strip = Strip { pan_left: Some(1.0), pan_right: Some(1.0), ..Default::default() };
+        let mut out3 = vec![0.0f32; 2];
+        mix_strip(&strip, false, &[1.0, 0.0], &mut out3);
+        assert_eq!(out3, vec![0.0, 1.0]);
     }
 
     #[test]
