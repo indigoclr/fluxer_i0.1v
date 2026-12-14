@@ -5,9 +5,13 @@ import {
 	FEEDBACK_LOOP_GAIN_CAP_DB,
 	feedbackLoopPath,
 	MixerStripBank,
-	ProfileHistory,
 	MixerViewControls,
 } from '@app/features/voice/components/mixer/ChannelStrip';
+import {
+	historyCoalesceKey,
+	ProfileHistory,
+	shouldRecordHistory,
+} from '@app/features/voice/components/mixer/MixerHistory';
 import styles from '@app/features/user/components/modals/tabs/StudioTab.module.css';
 import type React from 'react';
 import {useCallback, useEffect, useRef, useState} from 'react';
@@ -57,6 +61,8 @@ interface ChannelStrip {
 	preampPercent?: number;
 	outputPreampPercent?: number;
 	groupId?: string | null;
+	color?: string | null;
+	inactive?: boolean;
 }
 
 interface StereoBus {
@@ -69,6 +75,8 @@ interface StereoBus {
 	soloSafe?: boolean;
 	preampPercent?: number;
 	outputPreampPercent?: number;
+	color?: string | null;
+	inactive?: boolean;
 }
 
 interface Route {
@@ -143,6 +151,8 @@ interface StudioSettings {
 	mixerNarrow: boolean;
 	mixerMeterMode: 'pre' | 'post';
 	mixerPeakHold: '3s' | 'infinite' | 'none';
+	mixerPanelHeightPx?: number;
+	mixerBottomCollapsed?: boolean;
 	mixerPresets: Array<{name: string; stripsJson: string}>;
 	maxTracks: number;
 	trackFallback: 'mix' | 'none';
@@ -1354,21 +1364,38 @@ export default function StudioTab(): React.ReactElement {
 
 	const historyRef = useRef(new ProfileHistory<StudioProfile>());
 	const lastEditAtRef = useRef(0);
+	const lastEditKeyRef = useRef<string | null>(null);
+	const rootRef = useRef<HTMLDivElement | null>(null);
+	const dirtyRef = useRef(false);
 	const [, setHistoryTick] = useState(0);
 	const update = useCallback(
-		(mutate: (draft: StudioProfile) => void) => {
+		(mutate: (draft: StudioProfile) => void, immediate = false) => {
+			const prev = profileRef.current;
+			if (prev == null) return;
+			const next = structuredClone(prev);
+			mutate(next);
+			const key = historyCoalesceKey(prev, next);
+			if (key == null) return;
+			const now = Date.now();
+			if (
+				shouldRecordHistory({
+					immediate,
+					key,
+					lastKey: lastEditKeyRef.current,
+					lastAtMs: lastEditAtRef.current,
+					nowMs: now,
+				})
+			) {
+				historyRef.current.push(prev);
+			}
+			lastEditAtRef.current = now;
+			lastEditKeyRef.current = immediate ? null : key;
+			setHistoryTick((t) => t + 1);
 			versionRef.current += 1;
+			dirtyRef.current = true;
 			setDirty(true);
-			setProfile((prev) => {
-				if (!prev) return prev;
-				const now = Date.now();
-				if (now - lastEditAtRef.current > 800) historyRef.current.push(prev);
-				lastEditAtRef.current = now;
-				const next = structuredClone(prev);
-				mutate(next);
-				profileRef.current = next;
-				return next;
-			});
+			profileRef.current = next;
+			setProfile(next);
 			scheduleAutosave();
 		},
 		[scheduleAutosave],
@@ -1376,7 +1403,10 @@ export default function StudioTab(): React.ReactElement {
 
 	const applyHistory = useCallback((next: StudioProfile | null) => {
 		if (next == null) return;
+		lastEditAtRef.current = 0;
+		lastEditKeyRef.current = null;
 		versionRef.current += 1;
+		dirtyRef.current = true;
 		setDirty(true);
 		profileRef.current = next;
 		setProfile(next);
@@ -1388,7 +1418,8 @@ export default function StudioTab(): React.ReactElement {
 	useEffect(() => {
 		const onKey = (e: KeyboardEvent) => {
 			const target = e.target as HTMLElement | null;
-			if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT' || target.isContentEditable)) return;
+			if (target == null || rootRef.current == null || !rootRef.current.contains(target)) return;
+			if (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT' || target.isContentEditable) return;
 			if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') { e.preventDefault(); if (e.shiftKey) redo(); else undo(); }
 			else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'y') { e.preventDefault(); redo(); }
 		};
@@ -1399,6 +1430,7 @@ export default function StudioTab(): React.ReactElement {
 	useEffect(
 		() => () => {
 			if (autosaveTimer.current != null) window.clearTimeout(autosaveTimer.current);
+			if (dirtyRef.current) void saveRef.current?.('autosave');
 		},
 		[],
 	);
@@ -1490,9 +1522,9 @@ export default function StudioTab(): React.ReactElement {
 				if (versionRef.current === versionAtSave) {
 					setProfile(result.profile);
 									profileRef.current = result.profile;
-									setDirty(false);
+									setDirty(false); dirtyRef.current = false;
 					profileRef.current = result.profile;
-					setDirty(false);
+					setDirty(false); dirtyRef.current = false;
 					setSavedText(`保存・反映しました（${new Date().toLocaleTimeString()}）`);
 				} else {
 					// Edited while saving: keep local edits and save again.
@@ -2001,8 +2033,7 @@ export default function StudioTab(): React.ReactElement {
 
 	const resetSettings = async (): Promise<void> => {
 		if (!window.confirm('設定を初期化しますか？（Ctrl+Zで戻せます）')) return;
-		historyRef.current.push(profile);
-		const next = structuredClone(profile);
+		update((next) => {
 		next.settings = {
 			...next.settings,
 			deviceSampleRate: 'auto',
@@ -2033,8 +2064,7 @@ export default function StudioTab(): React.ReactElement {
 			mixerMeterMode: 'post',
 			mixerPeakHold: '3s',
 		};
-		setProfile(next);
-		await saveProfileNow('settings', next);
+		}, true);
 	};
 
 	const setSetting = <K extends keyof StudioSettings>(key: K, value: StudioSettings[K]): void => {
@@ -2180,7 +2210,7 @@ export default function StudioTab(): React.ReactElement {
 
 	return (
 		<SettingsTabContainer data-flx="user.studio-tab.settings-tab-container">
-			<div className={styles.root}>
+			<div className={styles.root} ref={rootRef}>
 				<div>
 					<h2 className={styles.sectionTitle}>Fluxer Studio 設定</h2>
 					<Note>{portableText}</Note>
@@ -2239,15 +2269,14 @@ export default function StudioTab(): React.ReactElement {
 <Section id="studio-discord" title="Discord Bot 連携（APIトークン入力はここ）" defaultOpen>
 					<Note>
 						手順: ① Discord Developer Portal で Bot を作成 → ② Botトークンを下に入力して保存 →
-						③ Application ID から招待URLを生成してサーバーへBotを追加 → ④ サーバーID／ボイスチャンネルIDを入力して保存 →
-						⑤ 接続テスト。
+						③ 接続テスト（トークン検証＋Bot情報＋参加サーバー読み取り）→ ④ 検証済みClient IDから招待URLを生成してサーバーへBotを追加。サーバー／チャンネルID手入力は任意（旧・保存済みIDへの直接参加用）です。
 					</Note>
 					<p className={styles.note} role="status">
 						接続状態: {discordConn}
 						{tokenStatus ? ` ／ ${tokenStatus.text}` : ''}
 					</p>
 					<Note>
-						Bot操作は左下の「Discordモード」ボタンから専用画面へ遷移してください（この設定はトークン入力用です）。
+						Bot操作の主経路は左下の「Discordモード」ボタンからの専用画面です（下にも同じ操作パネルがあり、同一IPC・同一状態を使います。トークン入力はここ）。
 						Botは常時オフライン表示（不可視・アクティビティなし）で、これは設定では変更できません。
 						オンラインはこのアプリ起動中のみです（外部ホスティングなし）。トークンはsafeStorageで暗号化保存され、
 						平文・ログ・外部送信はされません。
@@ -2370,11 +2399,11 @@ export default function StudioTab(): React.ReactElement {
 						</div>
 					)}
 					<label className={styles.label}>
-						サーバーID
+						サーバーID（任意・直接参加用）
 						<input className={styles.input} inputMode="numeric" value={guildId} onChange={(e) => setGuildId(e.target.value)} />
 					</label>
 					<label className={styles.label}>
-						ボイスチャンネルID
+						ボイスチャンネルID（任意・直接参加用）
 						<input className={styles.input} inputMode="numeric" value={channelId} onChange={(e) => setChannelId(e.target.value)} />
 					</label>
 					<div className={styles.row}>
@@ -3257,7 +3286,7 @@ export default function StudioTab(): React.ReactElement {
 								void api.applyDawSharePreset(endpoint).then((result) => {
 									setProfile(result.profile);
 									profileRef.current = result.profile;
-									setDirty(false);
+									setDirty(false); dirtyRef.current = false;
 									setMsg(
 										'preset',
 										'設定しました。DAW出力共有 → Liveバス → Fluxer Live / Discord へ送られます（通話マイクには混ざりません）。',
@@ -3306,7 +3335,7 @@ export default function StudioTab(): React.ReactElement {
 								void api.applyInputs(selected).then((result) => {
 									setProfile(result.profile);
 									profileRef.current = result.profile;
-									setDirty(false);
+									setDirty(false); dirtyRef.current = false;
 									setMsg(
 										'preset',
 										`${selected.length} 件の入力を適用しました。各入力がミキサーのソースになっています。`,
@@ -3332,8 +3361,8 @@ export default function StudioTab(): React.ReactElement {
 					<NumField label="範囲 Y px" value={settings.screenShareRegionY ?? 0} min={0} max={4320} onChange={(v) => setSetting('screenShareRegionY', v)} />
 					<NumField label="範囲 幅 px" value={settings.screenShareRegionWidth ?? 1280} min={16} max={7680} step={2} onChange={(v) => setSetting('screenShareRegionWidth', v)} />
 					<NumField label="範囲 高さ px" value={settings.screenShareRegionHeight ?? 720} min={16} max={4320} step={2} onChange={(v) => setSetting('screenShareRegionHeight', v)} />
-					<Check label="アプリケーション音声を取り込む（プロセスループバック・自プロセス除外）" checked={settings.screenShareAppAudio ?? true} onChange={(v) => setSetting('screenShareAppAudio', v)} />
-					<Check label="シーン合成を画面共有ソースにする" checked={settings.screenShareSceneSource ?? false} onChange={(v) => setSetting('screenShareSceneSource', v)} />
+					<Check label="アプリケーション音声を取り込む（未配線: 保存のみ。アプリ音声はDAW／共有インプット経路で取り込みます）" checked={settings.screenShareAppAudio ?? true} onChange={(v) => setSetting('screenShareAppAudio', v)} />
+					<Check label="シーン合成を画面共有ソースにする（未配線: 保存のみ、共有ソースへ未反映）" checked={settings.screenShareSceneSource ?? false} onChange={(v) => setSetting('screenShareSceneSource', v)} />
 				</Section>
 
 				<Section title="オーディオ共有（画面共有とは別枠）" defaultOpen>
@@ -3357,7 +3386,7 @@ export default function StudioTab(): React.ReactElement {
 					<Note>
 						通話画面下部ミキサーと同一プロファイル・同一ストリップです。信号順序（直接入力＝声ストリップのみ）: 入力→入力プリアンプ→インサートチェーン（内蔵/VST3混在）→Preセンド→ミュート→フェーダー→Postセンド→出力プリアンプ→出力。音声処理（内蔵インサート＋VST3チェーン）は直接入力（声）専用で、DAW共有／アプリ音声／バス／マスターには処理チェーンも処理設定もありません（プリアンプ・フェーダー・パン・ミュート・ソロ・ルーティング・センド、マスターはトリムのみ。インサート欄自体が表示されません）。プリアンプは内蔵・常設（0〜200%、100%がユニティ。入力/バスは入出力両方、マスターは出力のみ）で、出力プリアンプはメイン出力のみをトリムしセンドレベルは変わりません。ゲートは常設ではなく直接入力専用チェーンの内蔵インサートです。下の直接入力（声）専用インサートチェーンで内蔵ゲートを追加し、任意の位置へ並び替えて使います。変更は自動保存で即時エンジンへ反映されます。メーターは声バス／Liveバス（L/R）計測による近似です。
 					</Note>
-					<div className={styles.row}><Btn onClick={undo}>↩ 元に戻す (Ctrl+Z)</Btn><Btn onClick={redo}>↪ やり直す (Ctrl+Y)</Btn></div>
+					<div className={styles.row}><Btn onClick={undo} disabled={!historyRef.current.canUndo}>↩ 元に戻す (Ctrl+Z)</Btn><Btn onClick={redo} disabled={!historyRef.current.canRedo}>↪ やり直す (Ctrl+Y)</Btn></div>
 					<MixerViewControls profile={profile} onEdit={update} />
 					<MixerStripBank
 						profile={profile}
@@ -3372,34 +3401,23 @@ export default function StudioTab(): React.ReactElement {
 						<Btn onClick={() => void saveProfileNow('mixer')}>ミキサーを保存（即時反映）</Btn>
 						<Btn
 							onClick={() => {
-								if (!window.confirm('ミキサーを初期化しますか？（Ctrl+Zで戻せます）')) return;
-								historyRef.current.push(profile);
-								const next = structuredClone(profile);
-								for (const strip of next.strips) {
-									strip.gainDb = 0;
-									strip.pan = 0;
-									strip.muted = false;
-									strip.solo = false;
-									strip.monitor = false;
-									strip.monitorGainDb = 0;
-									strip.preampPercent = 100;
-								strip.outputPreampPercent = 100;
-									strip.groupId = null;
-								}
-								next.settings.masterGainDb = 0;
-								next.settings.masterMuted = false;
-								next.settings.masterPan = 0;
-								next.settings.masterSoloSafe = true;
-								for (const bus of next.buses) {
-								bus.soloSafe = false;
-								bus.preampPercent = 100;
-								bus.outputPreampPercent = 100;
-							}
-							next.settings.masterOutputPreampPercent = 100;
-								setProfile(next);
-							profileRef.current = next;
-								profileRef.current = next;
-								void saveProfileNow('mixer', next);
+								if (!window.confirm('ミキサーを初期化しますか？レベル/パン/ミュート/ソロ/OFF/プリアンプを既定に戻します（名前・色・並び順・ルーティング・インサートは保持、Ctrl+Zで戻せます）')) return;
+								update((next) => {
+									for (const strip of next.strips) {
+										strip.gainDb = 0; strip.pan = 0; strip.muted = false; strip.solo = false;
+										strip.monitor = false; strip.monitorGainDb = 0;
+										strip.preampPercent = 100; strip.outputPreampPercent = 100;
+										strip.groupId = null; strip.inactive = false;
+									}
+									for (const bus of next.buses) {
+										bus.gainDb = 0; bus.pan = 0; bus.muted = false; bus.solo = false;
+										bus.soloSafe = false; bus.preampPercent = 100;
+										bus.outputPreampPercent = 100; bus.inactive = false;
+									}
+									next.settings.masterGainDb = 0; next.settings.masterMuted = false;
+									next.settings.masterPan = 0; next.settings.masterSoloSafe = true;
+									next.settings.masterOutputPreampPercent = 100;
+								}, true);
 							}}
 						>
 							ミキサー初期化
@@ -3417,17 +3435,10 @@ export default function StudioTab(): React.ReactElement {
 					<div className={styles.row}>
 						<Btn
 							onClick={() => {
-								const next = structuredClone(profile);
-								const name =
-									presetName.trim() || `プリセット ${(next.settings.mixerPresets || []).length + 1}`;
-								next.settings.mixerPresets = [
-									...(next.settings.mixerPresets || []),
-									{name, stripsJson: JSON.stringify(next.strips)},
-								];
-								setProfile(next);
-							profileRef.current = next;
-								profileRef.current = next;
-								void saveProfileNow('mixer', next);
+								update((next) => {
+									const name = presetName.trim() || `プリセット ${(next.settings.mixerPresets || []).length + 1}`;
+									next.settings.mixerPresets = [...(next.settings.mixerPresets || []), {name, stripsJson: JSON.stringify(next.strips)}];
+								}, true);
 							}}
 						>
 							プリセット保存
@@ -3448,12 +3459,15 @@ export default function StudioTab(): React.ReactElement {
 								const preset = (settings.mixerPresets || [])[presetIndex];
 								if (!preset) return;
 								try {
-									const next = structuredClone(profile);
-									next.strips = JSON.parse(preset.stripsJson) as Array<ChannelStrip>;
-									setProfile(next);
-							profileRef.current = next;
-								profileRef.current = next;
-									void saveProfileNow('mixer', next);
+									const presetStrips = JSON.parse(preset.stripsJson) as Array<ChannelStrip>;
+									if (!Array.isArray(presetStrips)) throw new Error('invalid preset');
+									update((next) => {
+										const byId = new Map(presetStrips.map((strip) => [strip.sourceId, strip]));
+										next.strips = next.strips.map((strip) => {
+											const saved = byId.get(strip.sourceId);
+											return saved == null ? strip : {...strip, ...saved, sourceId: strip.sourceId};
+										});
+									}, true);
 								} catch {
 									setMsg('mixer', 'プリセットの読み込みに失敗しました。', false);
 								}
@@ -3539,19 +3553,31 @@ export default function StudioTab(): React.ReactElement {
 							value={foundIndex}
 							onChange={(e) => setFoundIndex(Number(e.target.value))}
 						>
-							{filteredPlugins.map(({plugin, index}) => (
-								<option key={`${plugin.path}|${plugin.classId ?? plugin.name}`} value={index}>
-									{plugin.name}
-									{plugin.isWaveShell ? `（WaveShell: ${plugin.moduleName ?? ''}）` : ''}
-									{plugin.scanError ? `（エラー: ${plugin.scanError}）` : ''}
-								</option>
-							))}
+								{filteredPlugins.map(({plugin, index}) => {
+									const genericShell = plugin.isWaveShell === true && plugin.classId == null;
+									const blacklisted = (profile.vst3Blacklist ?? []).some((entry) => {
+										const key = entry.toLowerCase();
+										const base = plugin.path.split(/[\\/]/).pop()?.toLowerCase() ?? '';
+										return key === plugin.path.toLowerCase() || (plugin.classId != null && (key === plugin.classId.toLowerCase() || key === `${plugin.classId}|${base}`.toLowerCase()));
+									});
+									return (
+										<option key={`${plugin.path}|${plugin.classId ?? plugin.name}`} value={index} disabled={genericShell || plugin.scanError != null || blacklisted}>
+											{plugin.name}
+											{plugin.isWaveShell ? `（WaveShell: ${plugin.moduleName ?? ''}）` : ''}
+											{genericShell ? '（WaveShellファイル自体は挿入不可。個別プラグインを選んでください）' : ''}
+											{blacklisted ? '（ブラックリスト）' : ''}
+											{plugin.scanError ? `（エラー: ${plugin.scanError}）` : ''}
+										</option>
+									);
+								})}
 						</select>
 						<div className={styles.row}>
 							<Btn
 								onClick={() => {
 									const found = foundPlugins[foundIndex];
 									if (!found) return;
+									if (found.isWaveShell && found.classId == null) { setMsg('vst3', 'WaveShellファイル自体は挿入できません。シェル内の個別プラグインを選んでください。', false); return; }
+									if (found.scanError) { setMsg('vst3', `スキャンエラーのプラグインは追加できません: ${found.scanError}`, false); return; }
 									if (profile.voiceFx.vst3Slots.length >= 16) {
 										setMsg('vst3', '最大16段までです。', false);
 										return;
@@ -3642,6 +3668,7 @@ export default function StudioTab(): React.ReactElement {
 										</>
 									)}
 									{slot.bypassed && <span className={`${styles.badge} ${styles.badgeBypass}`}>バイパス中</span>}
+									{!slot.enabled && <span className={`${styles.badge} ${styles.badgeBypass}`}>無効化中（アンロード済み）</span>}
 								</div>
 								<div className={styles.row}>
 									{builtinKind == null && (
@@ -3664,11 +3691,14 @@ export default function StudioTab(): React.ReactElement {
 										onClick={() =>
 											update((draft) => {
 												draft.voiceFx.vst3Slots[i]!.bypassed = !draft.voiceFx.vst3Slots[i]!.bypassed;
-											})
+											}, true)
 										}
 									>
 										{slot.bypassed ? 'バイパス解除' : 'バイパス'}
 									</Btn>
+							<Btn title={slot.enabled ? '無効化: アンロードしてCPUを解放（設定保持、バイパスとは別）' : '有効化: 設定を保持したまま再ロード'} onClick={() => update((draft) => { draft.voiceFx.vst3Slots[i]!.enabled = !draft.voiceFx.vst3Slots[i]!.enabled; }, true)}>
+								{slot.enabled ? '無効化（アンロード）' : '有効化（再ロード）'}
+							</Btn>
 									<Btn ariaLabel={`${slotLabel} を上へ移動`} onClick={() => moveSlot(i, i - 1)}>
 										↑
 									</Btn>
@@ -3742,9 +3772,9 @@ export default function StudioTab(): React.ReactElement {
 								void api.clearBlacklist().then((result) => {
 									setProfile(result.profile);
 									profileRef.current = result.profile;
-									setDirty(false);
+									setDirty(false); dirtyRef.current = false;
 									profileRef.current = result.profile;
-									setDirty(false);
+									setDirty(false); dirtyRef.current = false;
 								})
 							}
 						>
@@ -3826,25 +3856,14 @@ export default function StudioTab(): React.ReactElement {
 														className={styles.matrixGain}
 														type="number"
 														min={-60}
-														max={
-															route != null && loopRoutes.some((entry) => entry.route.id === route.id)
-																? FEEDBACK_LOOP_GAIN_CAP_DB
-																: 12
-															}
+											max={12}
 														step={0.5}
-														value={
-															route
-																? loopRoutes.some((entry) => entry.route.id === route.id)
-																	? Math.min(route.gainDb, FEEDBACK_LOOP_GAIN_CAP_DB)
-																	: route.gainDb
-																: 0
-														}
-														onChange={(e) =>
-															upsertRoute(input.id, output.id, {
-																enabled: true,
-																gainDb: Number(e.target.value),
-															})
-														}
+											value={route ? route.gainDb : 0}
+											onChange={(e) => {
+												const gainDb = Number.parseFloat(e.target.value);
+												if (!Number.isFinite(gainDb)) return;
+												upsertRoute(input.id, output.id, {enabled: true, gainDb: Math.min(12, Math.max(-60, gainDb))});
+											}}
 													/>
 												</td>
 											);
@@ -4130,7 +4149,7 @@ export default function StudioTab(): React.ReactElement {
 
 				<Section title="音声・配信設定">
 					<label className={styles.label}>
-						デバイス サンプルレート（内部処理は常時48kHzステレオ）
+						デバイス サンプルレート（内部処理は常時48kHzステレオ。現行エンジンはデバイスレート追従固定で、この選択は未配線です）
 						<select
 							className={styles.select}
 							value={String(settings.deviceSampleRate)}
@@ -4183,7 +4202,7 @@ export default function StudioTab(): React.ReactElement {
 						onChange={(v) => setSetting('voiceFxBypassed', v)}
 					/>
 					<RangeField
-						label="直接入力 Dry/Wet"
+						label="直接入力 Dry/Wet（未配線: 保存のみ、エンジン未反映）"
 						value={settings.voiceFxDryWet}
 						min={0}
 						max={1}
