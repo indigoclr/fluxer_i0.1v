@@ -39,6 +39,9 @@ pub struct Settings {
     pub daw_channel_pair_start: usize,
     pub discord_gain_db: f32,
     pub publish_separate_tracks: bool,
+    /// Individual-track publish cap (1..16); below 2 the bridge can
+    /// only publish the Mix bus, so the engine folds voice into it.
+    pub max_tracks: usize,
     pub music_preset: bool,
     /// Low-spec quality tier ('auto'|'high'|'balanced'|'low'|'minimum').
     /// Caps meter fps in-engine (see meter_fps_cap) so a hand-edited
@@ -59,6 +62,7 @@ impl Default for Settings {
             daw_channel_pair_start: 0,
             discord_gain_db: 0.0,
             publish_separate_tracks: true,
+            max_tracks: 8,
             music_preset: true,
             quality_tier: "auto".into(),
             heavy_effects_off: false,
@@ -344,6 +348,7 @@ impl EngineConfig {
             daw_channel_pair_start: (get("dawChannelPairStart").and_then(Value::as_u64).unwrap_or(0).min(62)) as usize,
             discord_gain_db: f32_of(get("discordGainDb"), 0.0).clamp(-60.0, 12.0),
             publish_separate_tracks: bool_of(get("publishSeparateTracks"), true),
+            max_tracks: (get("maxTracks").and_then(Value::as_u64).unwrap_or(8).clamp(1, 16)) as usize,
             music_preset: bool_of(get("musicPreset"), true),
             // Electron may inject the resolved tier as
             // effectiveQualityTier (auto already degraded); it wins
@@ -366,6 +371,10 @@ impl EngineConfig {
 
         if let Some(voice_fx) = profile.get("voiceFx") {
             config.mic_device_id = str_of(voice_fx.get("inputDeviceId"));
+            // Whole-chain bypass (settings voiceFxBypassed, mirrored to
+            // voiceFx.bypassed): every slot bypasses, order/state kept.
+            // Dry/Wet is not modelled by the engine yet (saved only).
+            let chain_bypassed = bool_of(voice_fx.get("bypassed"), false);
             if let Some(slots) = voice_fx.get("vst3Slots").and_then(Value::as_array) {
                 config.slots = slots
                     .iter()
@@ -378,7 +387,7 @@ impl EngineConfig {
                             name: str_of(slot.get("name")).unwrap_or_default(),
                             path: str_of(slot.get("path")).unwrap_or_default(),
                             enabled: bool_of(slot.get("enabled"), true),
-                            bypassed: bool_of(slot.get("bypassed"), false),
+                            bypassed: chain_bypassed || bool_of(slot.get("bypassed"), false),
                             state_base64: str_of(slot.get("stateBase64")),
                             builtin_kind,
                             builtin_params,
@@ -483,7 +492,11 @@ impl EngineConfig {
         }
         match id {
             "voice-mic" => Some(self.voice_strip),
-            "daw-share" => Some(self.live_strip),
+            // Extra simultaneously-selected DAW inputs (daw-share-2...)
+            // share the daw-share strip, including for gain staging:
+            // returning None here would let their preamp/fader defeat
+            // the feedback cap while the graph applies those gains.
+            _ if id == "daw-share" || id.starts_with("daw-share-") => Some(self.live_strip),
             "live-bus" => Some(Strip {
                 gain_db: self.live_bus_gain_db,
                 muted: self.live_bus_muted,
@@ -587,6 +600,188 @@ impl EngineConfig {
             })
     }
 
+    /// Every simple directed cycle over enabled, unmuted routes, as
+    /// route-index sets (parallel routes are distinct edges, so a
+    /// duplicated send cannot hide its extra loop gain). Returns
+    /// None when enumeration exceeds its budget; the caller then
+    /// falls back to a per-leg cap that bounds every cycle.
+    /// Shortest-cycle-only enumeration missed longer cycles sharing
+    /// a chord (e.g. a square A-B-C-D-A whose legs each have a
+    /// shorter chord cycle), leaving that loop uncapped.
+    fn simple_cycles(&self) -> Option<Vec<Vec<usize>>> {
+        let mut nodes: Vec<&str> = Vec::new();
+        for route in self.routes.iter().filter(|r| r.enabled && !r.muted) {
+            for id in [&route.from_id, &route.to_id] {
+                if !nodes.contains(&id.as_str()) {
+                    nodes.push(id.as_str());
+                }
+            }
+        }
+        let node_index = |id: &str| nodes.iter().position(|n| *n == id).unwrap_or(usize::MAX);
+        let mut cycles: Vec<Vec<usize>> = Vec::new();
+        let mut steps = 0usize;
+        // DFS from each start node, visiting only nodes >= start so
+        // each cycle is found once (from its smallest node).
+        for (start, start_id) in nodes.iter().enumerate() {
+            let mut stack: Vec<(&str, Vec<usize>, Vec<&str>)> =
+                vec![(start_id, Vec::new(), vec![start_id])];
+            while let Some((node, path, visited)) = stack.pop() {
+                steps += 1;
+                if steps > 200_000 || cycles.len() > 1024 {
+                    return None;
+                }
+                for (index, route) in self.routes.iter().enumerate() {
+                    if !route.enabled || route.muted || route.from_id != node {
+                        continue;
+                    }
+                    if route.to_id == *start_id {
+                        let mut cycle = path.clone();
+                        cycle.push(index);
+                        cycle.sort_unstable();
+                        if !cycles.contains(&cycle) {
+                            cycles.push(cycle);
+                        }
+                    } else if node_index(&route.to_id) > start
+                        && !visited.contains(&route.to_id.as_str())
+                    {
+                        let mut next_path = path.clone();
+                        next_path.push(index);
+                        let mut next_visited = visited.clone();
+                        next_visited.push(route.to_id.as_str());
+                        stack.push((route.to_id.as_str(), next_path, next_visited));
+                    }
+                }
+            }
+        }
+        Some(cycles)
+    }
+
+    /// Master gain stages applied to every destination sum.
+    fn master_total_gain_db(&self) -> f32 {
+        if self.master_muted {
+            return -120.0;
+        }
+        let preamp_db = if self.master_output_preamp_percent > 0.0 {
+            20.0 * (self.master_output_preamp_percent / 100.0).log10()
+        } else {
+            -60.0
+        };
+        self.master_gain_db + preamp_db
+    }
+
+    /// Worst (largest) gain from `start` to any send destination
+    /// through subsequent routes, including each traversed node's
+    /// tap gain and the master stages. Used so the render-loopback
+    /// self-capture cap covers downstream buses/master, not just
+    /// the first leg. Conservative bound when search is too large.
+    fn worst_downstream_gain_db(&self, start: &str, gains: &[Option<f32>]) -> f32 {
+        const DESTINATIONS: [&str; 4] =
+            ["fluxer-live", "fluxer-voice", "discord-bot", "local-monitor"];
+        if DESTINATIONS.contains(&start) {
+            return self.master_total_gain_db();
+        }
+        let mut best = f32::NEG_INFINITY;
+        let mut steps = 0usize;
+        let mut stack: Vec<(&str, f32, Vec<&str>)> = vec![(start, 0.0, vec![start])];
+        while let Some((node, acc, visited)) = stack.pop() {
+            steps += 1;
+            if steps > 100_000 {
+                // Conservative: every positive stage at once.
+                let bound: f32 = self
+                    .routes
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, route)| {
+                        gains[i].map(|g| (g + self.node_tap_gain_db(route)).max(0.0))
+                    })
+                    .sum();
+                return bound + self.master_total_gain_db().max(0.0);
+            }
+            for (index, route) in self.routes.iter().enumerate() {
+                if route.from_id != node {
+                    continue;
+                }
+                let Some(gain) = gains[index] else { continue };
+                let next_acc = acc + gain + self.node_tap_gain_db(route);
+                if DESTINATIONS.contains(&route.to_id.as_str()) {
+                    best = best.max(next_acc + self.master_total_gain_db());
+                } else if !visited.contains(&route.to_id.as_str()) {
+                    let mut next_visited = visited.clone();
+                    next_visited.push(route.to_id.as_str());
+                    stack.push((route.to_id.as_str(), next_acc, next_visited));
+                }
+            }
+        }
+        best
+    }
+
+    /// How many selected DAW inputs capture a render endpoint
+    /// (coherent copies of the same playback sum in the graph).
+    fn render_loopback_input_count(&self) -> usize {
+        if self.daw.inputs.is_empty() {
+            usize::from(self.daw.input_kind == "wasapi-loopback")
+        } else {
+            self.daw
+                .inputs
+                .iter()
+                .filter(|input| input.input_kind == "wasapi-loopback")
+                .count()
+        }
+    }
+
+    /// Single stereo bus publish: separate tracks off, or the track
+    /// cap leaves room for the Mix track only. The engine folds the
+    /// voice destination into the live bus so voice is not dropped.
+    pub fn single_bus_publish(&self) -> bool {
+        !self.settings.publish_separate_tracks || self.settings.max_tracks < 2
+    }
+
+    /// True when `from` reaches any of `destinations` through
+    /// enabled, unmuted routes (legacy empty route table keeps the
+    /// canonical voice->voice / daw->live-bus->live paths).
+    pub fn reaches_destination(&self, from: &str, destinations: &[&str]) -> bool {
+        if self.routes.is_empty() {
+            return match from {
+                "voice-mic" => destinations.contains(&"fluxer-voice"),
+                "daw-share" => destinations.contains(&"fluxer-live"),
+                _ => false,
+            };
+        }
+        destinations.iter().any(|dest| {
+            self.routes.iter().any(|route| {
+                route.enabled
+                    && !route.muted
+                    && route.from_id == from
+                    && (route.to_id == *dest || self.route_path(&route.to_id, dest).is_some())
+            })
+        })
+    }
+
+    /// Routing-aware capture need: a source is captured when the
+    /// monitor UI is visible, when its own destination is active,
+    /// or when a send routes it into an active destination (DAW
+    /// into the voice destination during a call, voice into the
+    /// live/Discord destination while sharing). Track-off always
+    /// releases capture. Previously call-only activity never
+    /// captured DAW (Mix track silent unless the mixer was open)
+    /// and share-only activity never captured voice sends.
+    pub fn voice_capture_needed(&self, activity: &Activity) -> bool {
+        !self.voice_strip.inactive
+            && (activity.studio_ui_visible
+                || activity.in_call
+                || ((activity.live_sharing || activity.discord_sending)
+                    && self.reaches_destination("voice-mic", &["fluxer-live", "discord-bot"])))
+    }
+
+    pub fn daw_capture_needed(&self, activity: &Activity) -> bool {
+        !self.live_strip.inactive
+            && (activity.studio_ui_visible
+                || activity.live_sharing
+                || activity.discord_sending
+                || (activity.in_call
+                    && self.reaches_destination("daw-share", &["fluxer-voice", "fluxer-live"])))
+    }
+
     /// Effective gain per route (None = disabled/muted), with the
     /// feedback cap applied across ALL mixer gain stages: the
     /// total loop gain (every route gain plus each node's preamp
@@ -611,55 +806,119 @@ impl EngineConfig {
                 }
             })
             .collect();
-        // Distinct cycles (by sorted route-index set), shortest
-        // cycle through each loop route.
-        let mut cycles: Vec<Vec<usize>> = Vec::new();
-        for (index, route) in self.routes.iter().enumerate() {
-            if gains[index].is_none() || !self.route_in_feedback_loop(route) {
-                continue;
-            }
-            let mut cycle = vec![index];
-            if route.from_id != route.to_id {
-                if let Some(back) = self.route_path(&route.to_id, &route.from_id) {
-                    cycle.extend(back);
+        match self.simple_cycles() {
+            Some(cycles) => {
+                // Corrections only ever reduce gains, so a fixed
+                // cycle stays fixed; at most one correction per
+                // cycle is needed even when cycles overlap.
+                for _ in 0..=cycles.len() {
+                    let mut corrected = false;
+                    for cycle in &cycles {
+                        // Parallel routes between the same nodes sum
+                        // coherently in the graph, so a leg's gain is
+                        // the combined gain of its parallel group.
+                        let parallel_group = |index: usize| -> Vec<usize> {
+                            let route = &self.routes[index];
+                            self.routes
+                                .iter()
+                                .enumerate()
+                                .filter(|(other, candidate)| {
+                                    gains[*other].is_some()
+                                        && candidate.from_id == route.from_id
+                                        && candidate.to_id == route.to_id
+                                        && candidate.pre_fader == route.pre_fader
+                                })
+                                .map(|(other, _)| other)
+                                .collect()
+                        };
+                        let combined_db = |index: usize| -> f32 {
+                            let linear: f32 = parallel_group(index)
+                                .iter()
+                                .map(|&other| 10f32.powf(gains[other].unwrap_or(-120.0) / 20.0))
+                                .sum();
+                            if linear > 0.0 { 20.0 * linear.log10() } else { -120.0 }
+                        };
+                        let total: f32 = cycle
+                            .iter()
+                            .map(|&index| {
+                                combined_db(index)
+                                    + self.node_tap_gain_db(&self.routes[index])
+                            })
+                            .sum();
+                        if total > FEEDBACK_LOOP_GAIN_CAP_DB {
+                            let excess = total - FEEDBACK_LOOP_GAIN_CAP_DB;
+                            let target = cycle
+                                .iter()
+                                .min_by(|&&a, &&b| {
+                                    self.routes[a]
+                                        .id
+                                        .cmp(&self.routes[b].id)
+                                        .then(a.cmp(&b))
+                                })
+                                .copied()
+                                .unwrap_or(cycle[0]);
+                            for index in parallel_group(target) {
+                                if let Some(gain) = gains[index].as_mut() {
+                                    *gain -= excess;
+                                    corrected = true;
+                                }
+                            }
+                        }
+                    }
+                    if !corrected {
+                        break;
+                    }
                 }
             }
-            cycle.sort_unstable();
-            cycle.dedup();
-            if !cycles.contains(&cycle) {
-                cycles.push(cycle);
-            }
-        }
-        // Two passes: overlapping cycles share legs, so re-check
-        // totals after the first corrections.
-        for _ in 0..2 {
-            for cycle in &cycles {
-                let total: f32 = cycle
-                    .iter()
-                    .map(|&index| {
-                        gains[index].unwrap_or(0.0) + self.node_tap_gain_db(&self.routes[index])
-                    })
-                    .sum();
-                if total > FEEDBACK_LOOP_GAIN_CAP_DB {
-                    let excess = total - FEEDBACK_LOOP_GAIN_CAP_DB;
-                    let target = cycle
-                        .iter()
-                        .min_by(|&&a, &&b| self.routes[a].id.cmp(&self.routes[b].id))
-                        .copied()
-                        .unwrap_or(cycle[0]);
-                    if let Some(gain) = gains[target].as_mut() {
-                        *gain -= excess;
+            None => {
+                // Enumeration budget exceeded: cap every loop leg so
+                // leg + tap <= cap, which bounds every cycle total.
+                for (index, route) in self.routes.iter().enumerate() {
+                    if self.route_in_feedback_loop(route) {
+                        if let Some(gain) = gains[index].as_mut() {
+                            *gain = gain.min(
+                                FEEDBACK_LOOP_GAIN_CAP_DB - self.node_tap_gain_db(route),
+                            );
+                        }
                     }
                 }
             }
         }
         if self.render_loopback_self_capture() {
-            for (index, route) in self.routes.iter().enumerate() {
-                if route.from_id == "daw-share" {
-                    if let Some(gain) = gains[index].as_mut() {
-                        let cap = FEEDBACK_LOOP_GAIN_CAP_DB - self.node_tap_gain_db(route);
-                        *gain = gain.min(cap);
-                    }
+            // The loop runs destination playback -> render loopback
+            // -> daw strip -> ... -> destination, so downstream bus
+            // taps, route gains and master stages count too, as do
+            // coherent extra render-loopback inputs summing the
+            // same playback. Cap each outgoing leg accordingly.
+            let coherent_db = {
+                // Coherent copies: extra render-loopback inputs and
+                // parallel outgoing sends sum the same playback.
+                let inputs = self.render_loopback_input_count().max(1) as f32;
+                let outgoing = self
+                    .routes
+                    .iter()
+                    .filter(|route| {
+                        route.enabled && !route.muted && route.from_id == "daw-share"
+                    })
+                    .count()
+                    .max(1) as f32;
+                20.0 * (inputs * outgoing).log10()
+            };
+            for index in 0..self.routes.len() {
+                let route = &self.routes[index];
+                if route.from_id != "daw-share" || gains[index].is_none() {
+                    continue;
+                }
+                let downstream = self.worst_downstream_gain_db(&route.to_id, &gains);
+                if !downstream.is_finite() {
+                    continue;
+                }
+                let cap = FEEDBACK_LOOP_GAIN_CAP_DB
+                    - self.node_tap_gain_db(route)
+                    - downstream
+                    - coherent_db;
+                if let Some(gain) = gains[index].as_mut() {
+                    *gain = gain.min(cap);
                 }
             }
         }
@@ -1072,5 +1331,133 @@ mod tests {
         assert_eq!(config.settings.meter_fps, 60);
         assert!(config.daw.inputs.len() <= 8);
         assert_eq!(config.own_process_id, None);
+    }
+
+    #[test]
+    fn feedback_cap_covers_longer_cycle_hidden_by_chords() {
+        // Square A-B-C-D-A with silent chords B-D / D-B: every leg's
+        // shortest cycle uses a chord, so shortest-only enumeration
+        // left the square (the real circulation path) uncapped.
+        let bus = |id: &str| json!({"id": id, "gainDb": 12, "preampPercent": 200});
+        let profile = json!({
+            "buses": [bus("a"), bus("b"), bus("c"), bus("d")],
+            "routes": [
+                {"id":"ab","fromId":"a","toId":"b","enabled":true,"gainDb":12},
+                {"id":"bc","fromId":"b","toId":"c","enabled":true,"gainDb":12},
+                {"id":"cd","fromId":"c","toId":"d","enabled":true,"gainDb":12},
+                {"id":"da","fromId":"d","toId":"a","enabled":true,"gainDb":12},
+                {"id":"bd","fromId":"b","toId":"d","enabled":true,"gainDb":-60},
+                {"id":"db","fromId":"d","toId":"b","enabled":true,"gainDb":-60}
+            ]
+        });
+        let config = EngineConfig::from_profile(&profile);
+        let gains = config.effective_route_gains();
+        // Each leg tap is +18 dB (200% preamp + 12 dB fader).
+        let square_total: f32 = gains[0..4].iter().map(|g| g.unwrap() + 18.0).sum();
+        assert!(
+            square_total <= FEEDBACK_LOOP_GAIN_CAP_DB + 0.01,
+            "square total={square_total} gains={gains:?}"
+        );
+    }
+
+    #[test]
+    fn feedback_cap_covers_parallel_routes() {
+        // Two parallel sends A->B sum coherently; capping each
+        // single-leg cycle alone leaves the combined loop hotter.
+        let profile = json!({
+            "buses": [
+                {"id":"a","gainDb":12,"preampPercent":200},
+                {"id":"b","gainDb":12,"preampPercent":200}
+            ],
+            "routes": [
+                {"id":"p1","fromId":"a","toId":"b","enabled":true,"gainDb":12},
+                {"id":"p2","fromId":"a","toId":"b","enabled":true,"gainDb":12},
+                {"id":"back","fromId":"b","toId":"a","enabled":true,"gainDb":12}
+            ]
+        });
+        let config = EngineConfig::from_profile(&profile);
+        let gains = config.effective_route_gains();
+        let parallel_linear: f32 =
+            [gains[0].unwrap(), gains[1].unwrap()].iter().map(|g| 10f32.powf(g / 20.0)).sum();
+        let total = 20.0 * parallel_linear.log10() + 18.0 + gains[2].unwrap() + 18.0;
+        assert!(total <= FEEDBACK_LOOP_GAIN_CAP_DB + 0.01, "total={total} gains={gains:?}");
+    }
+
+    #[test]
+    fn self_capture_cap_covers_downstream_and_master() {
+        // Downstream live-bus tap (+18), its route (+12) and master
+        // (+12 gain, 200% output preamp) are part of the loop.
+        let profile = json!({
+            "settings": {"masterGainDb": 12, "masterOutputPreampPercent": 200},
+            "dawShare": {"inputKind":"wasapi-loopback","inputs":[
+                {"inputKind":"wasapi-loopback","deviceId":null,"targetProcessId":null}
+            ]},
+            "strips": [{"sourceId":"daw-share","gainDb":0,"preampPercent":100}],
+            "buses": [{"id":"live-bus","gainDb":12,"preampPercent":200}],
+            "routes": [
+                {"id":"r1","fromId":"daw-share","toId":"live-bus","enabled":true,"gainDb":12},
+                {"id":"r2","fromId":"live-bus","toId":"fluxer-live","enabled":true,"gainDb":12}
+            ]
+        });
+        let config = EngineConfig::from_profile(&profile);
+        let gain = config.route_gain("daw-share", "live-bus").unwrap();
+        let downstream = 18.0 + 12.0 + 12.0 + 20.0 * 2f32.log10();
+        assert!(
+            gain + downstream <= FEEDBACK_LOOP_GAIN_CAP_DB + 0.01,
+            "gain={gain} downstream={downstream}"
+        );
+    }
+
+    #[test]
+    fn capture_need_follows_routing_and_track_off() {
+        let profile = json!({
+            "routes": [
+                {"id":"v","fromId":"voice-mic","toId":"fluxer-voice","enabled":true,"gainDb":0},
+                {"id":"d","fromId":"daw-share","toId":"live-bus","enabled":true,"gainDb":0},
+                {"id":"l","fromId":"live-bus","toId":"fluxer-live","enabled":true,"gainDb":0}
+            ]
+        });
+        let config = EngineConfig::from_profile(&profile);
+        let call = Activity { in_call: true, ..Default::default() };
+        // In a call the Mix track is published, so DAW routed to
+        // fluxer-live must capture even with the mixer closed.
+        assert!(config.voice_capture_needed(&call));
+        assert!(config.daw_capture_needed(&call));
+        let share = Activity { live_sharing: true, ..Default::default() };
+        assert!(config.daw_capture_needed(&share));
+        // Voice only reaches fluxer-voice: no voice capture while
+        // sharing without a call.
+        assert!(!config.voice_capture_needed(&share));
+        // Voice sent to the live destination wakes voice capture.
+        let profile = json!({
+            "routes": [
+                {"id":"v","fromId":"voice-mic","toId":"fluxer-live","enabled":true,"gainDb":0}
+            ]
+        });
+        let config = EngineConfig::from_profile(&profile);
+        assert!(config.voice_capture_needed(&share));
+        assert!(!config.daw_capture_needed(&call));
+        // Track off releases capture in every activity.
+        let profile = json!({
+            "strips": [
+                {"sourceId":"voice-mic","inactive":true},
+                {"sourceId":"daw-share","inactive":true}
+            ],
+            "routes": [
+                {"id":"v","fromId":"voice-mic","toId":"fluxer-voice","enabled":true,"gainDb":0},
+                {"id":"d","fromId":"daw-share","toId":"fluxer-live","enabled":true,"gainDb":0}
+            ]
+        });
+        let config = EngineConfig::from_profile(&profile);
+        let monitor = Activity { studio_ui_visible: true, ..Default::default() };
+        assert!(!config.voice_capture_needed(&monitor));
+        assert!(!config.daw_capture_needed(&monitor));
+        // Single-bus publish settings.
+        let profile = json!({"settings": {"publishSeparateTracks": false}});
+        assert!(EngineConfig::from_profile(&profile).single_bus_publish());
+        let profile = json!({"settings": {"maxTracks": 1}});
+        assert!(EngineConfig::from_profile(&profile).single_bus_publish());
+        let profile = json!({"settings": {"maxTracks": 8}});
+        assert!(!EngineConfig::from_profile(&profile).single_bus_publish());
     }
 }
