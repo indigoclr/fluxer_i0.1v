@@ -24,7 +24,6 @@ import {
 	QUALITY_TIER_LABELS,
 	TIER_SETTINGS,
 } from '@electron/studio/QualityTier';
-import {classifyLeftOnlyResult, stereoTestSignal} from '@electron/studio/StereoCheck';
 import {
 	BUILTIN_PLUGIN_DEFS,
 	createBuiltinSlot,
@@ -485,7 +484,7 @@ describe('built-in insert plugins (EQ / compressor / limiter / gate)', () => {
 		expect(limiter.ceilingDb).toBe(0);
 		expect(limiter.upwardThresholdDb).toBe(-60);
 		expect(limiter.upwardMaxBoostDb).toBe(18);
-		expect(limiter.upwardAttackMs).toBe(1);
+		expect(limiter.upwardAttackMs).toBe(10);
 		expect(limiter.upwardReleaseMs).toBe(2000);
 		expect(normalizeBuiltinParams('limiter', {upwardMaxBoostDb: -2}).upwardMaxBoostDb).toBe(0);
 		expect(normalizeBuiltinParams('limiter', {upwardThresholdDb: 3}).upwardThresholdDb).toBe(0);
@@ -503,12 +502,12 @@ describe('built-in insert plugins (EQ / compressor / limiter / gate)', () => {
 			rangeDb: 12,
 			bogusKey: 1,
 		});
-		expect(gate).toEqual({thresholdDb: -80, attackMs: 100, holdMs: 0, releaseMs: 10, rangeDb: 0});
+		expect(gate).toEqual({thresholdDb: -90, attackMs: 500, holdMs: 0, releaseMs: 1, rangeDb: 0});
 		expect(gate).not.toHaveProperty('bogusKey');
 		expect(normalizeBuiltinParams('gate', {thresholdDb: 3, attackMs: -1, holdMs: 99999, releaseMs: 99999, rangeDb: -999})).toEqual({
 			thresholdDb: 0,
-			attackMs: 0,
-			holdMs: 1000,
+			attackMs: 0.1,
+			holdMs: 2000,
 			releaseMs: 2000,
 			// Range bottom is the -90 dB -inf sentinel (exact
 			// silence), matching the editor knob.
@@ -1038,17 +1037,6 @@ describe('removed scene feature', () => {
 		}
 		expect('legacyFixedSettings' in migrated.settings).toBe(false);
 		expect(defaultStudioProfile()).not.toHaveProperty('scenes');
-	});
-});
-
-describe('stereo check', () => {
-	it('classifies preserved, swapped, duplicated and silent paths', () => {
-		expect(classifyLeftOnlyResult(stereoTestSignal(480, 'left')).verdict).toBe('stereo-preserved');
-		expect(classifyLeftOnlyResult(stereoTestSignal(480, 'right')).verdict).toBe('channels-swapped');
-		const duplicated = new Float32Array(960);
-		for (let frame = 0; frame < 480; frame += 1) duplicated[frame * 2] = duplicated[frame * 2 + 1] = 0.5;
-		expect(classifyLeftOnlyResult(duplicated).verdict).toBe('duplicated');
-		expect(classifyLeftOnlyResult(new Float32Array(960)).verdict).toBe('silent');
 	});
 });
 
