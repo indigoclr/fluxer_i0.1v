@@ -210,7 +210,7 @@ export function migrateStudioProfile(raw: unknown): StudioProfile {
 		// balance law (no silent level change); new profiles get -3.
 		settings: (() => {
 			const rawSettings = isRecord(raw.settings) ? raw.settings : {};
-			const fixedKeys = FIXED_STUDIO_SETTING_KEYS;
+			const fixedKeys = [...FIXED_STUDIO_SETTING_KEYS, 'sceneWidth', 'sceneHeight', 'sceneFps', 'screenShareSceneSource'] as const;
 			const legacyFixedSettings: Record<string, unknown> = {
 				...(isRecord(rawSettings.legacyFixedSettings) ? rawSettings.legacyFixedSettings : {}),
 			};
@@ -494,8 +494,10 @@ export function migrateStudioProfile(raw: unknown): StudioProfile {
 	delete cleanSettings.discordGainDb;
 	delete cleanSettings.voiceFxDryWet;
 	delete cleanSettings.voiceFxBypassed;
-	// Dead scene-source flag: activeSceneId is the only scene selection.
-	delete cleanSettings.screenShareSceneSource;
+	// Scene feature removed (2026-12-15): legacy scenes/activeSceneId/
+	// screenShareSceneSource and scene* caps are ignored on load and
+	// never re-saved (top-level scene keys are not known profile keys;
+	// settings scene* values ride legacyFixedSettings backup only).
 	// Pre/Post switching removed (2026-12-15): meters are fixed
 	// post-fader; the old tap is backup-only, in settings and in
 	// saved window configs alike.
@@ -760,7 +762,6 @@ export function migrateStudioProfile(raw: unknown): StudioProfile {
 		strips: migratedStrips,
 		settings: cleanSettings as unknown as StudioProfile['settings'],
 		routes: routesFinal as unknown as StudioProfile['routes'],
-		scenes: Array.isArray(gateMigrated.scenes) ? gateMigrated.scenes.filter(isRecord) : defaults.scenes,
 		vst3Blacklist,
 		vst3CrashStrikes: crashStrikes,
 		discord: discord as unknown as StudioProfile['discord'],
