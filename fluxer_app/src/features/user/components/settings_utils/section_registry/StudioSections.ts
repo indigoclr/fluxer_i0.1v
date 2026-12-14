@@ -85,14 +85,8 @@ export const studioSections: ReadonlyArray<SectionDefinition> = [
 	studioSection(
 		'studio-screen-share',
 		msg({message: '画面共有', comment: 'Studio settings section label.'}),
-		msg({message: '開始はピッカー。範囲・シーン。', comment: 'Settings section description. One-line summary.'}),
+		msg({message: '開始はピッカー。範囲指定。', comment: 'Settings section description. One-line summary.'}),
 		['画面共有', 'screen share', 'キャプチャ', 'capture', '範囲', 'region', 'カメラ'],
-	),
-	studioSection(
-		'studio-scene',
-		msg({message: 'シーン', comment: 'Studio settings section label.'}),
-		msg({message: 'シーン編集とソース配置。', comment: 'Settings section description. One-line summary.'}),
-		['シーン', 'scene', 'ソース', 'source', '通話テスト', '配信'],
 	),
 	studioSection(
 		'studio-low-spec',
