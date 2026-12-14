@@ -76,6 +76,10 @@ export interface ChannelStrip {
 	readonly gateEnabled?: boolean;
 	/** Linked-fader group ('A' | 'B' | 'C'); absent/null = ungrouped. */
 	readonly groupId?: string | null;
+	/** Track colour (palette hex); absent/null = kind default. */
+	readonly color?: string | null;
+	/** Track off/inactive: no voice, capture/processing released, state preserved. Distinct from mute. */
+	readonly inactive?: boolean;
 }
 
 export interface StereoBus {
@@ -93,6 +97,8 @@ export interface StereoBus {
 	readonly preampPercent?: number;
 	/** Built-in output preamp percent 0-200 (default/unity 100). */
 	readonly outputPreampPercent?: number;
+	readonly color?: string | null;
+	readonly inactive?: boolean;
 }
 
 /**
