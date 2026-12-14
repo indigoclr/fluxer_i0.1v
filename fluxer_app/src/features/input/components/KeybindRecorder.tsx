@@ -14,7 +14,7 @@ import {
 import GlobalShortcuts, {getGlobalShortcutsApi} from '@app/features/input/state/GlobalShortcuts';
 import type {KeybindCommand, KeyCombo} from '@app/features/input/state/InputKeybind';
 import {isGamepadButtonPressed} from '@app/features/input/utils/GamepadButtonUtils';
-import {combosLooseEqual, isKeybindModifierKey} from '@app/features/input/utils/KeybindComboUtils';
+import {combosLooseEqual, isKeybindModifierKey, modifierSideFromCode} from '@app/features/input/utils/KeybindComboUtils';
 import {formatKeyCombo} from '@app/features/input/utils/KeybindUtils';
 import {isKeyboardActivationKey} from '@app/features/input/utils/KeyboardUtils';
 import {remFromPx} from '@app/features/theme/layout/RemFromPx';
@@ -101,6 +101,7 @@ const modifierOnlyCombo = (event: KeyboardEvent): KeyCombo => ({
 	code: event.code,
 	...modifierStateToCombo(event),
 	modifierOnly: true,
+	modifierSide: modifierSideFromCode(event.code),
 });
 
 function canCaptureFromHook(api: GlobalShortcutsApi): boolean {
@@ -192,8 +193,8 @@ const KeybindEditorPopout: React.FC<KeybindEditorPopoutProps> = ({
 				heldModifierCodes.add(event.code);
 				seenModifierCodes.add(event.code);
 				const combo = keyboardEventToCombo(event);
-				lastModifierCombo = {...combo, modifierOnly: true};
-				setPreviewCombo(combo);
+				lastModifierCombo = {...combo, modifierOnly: true, modifierSide: modifierSideFromCode(event.code)};
+				setPreviewCombo(lastModifierCombo);
 				return;
 			}
 			const baseCombo = keyboardEventToCombo(event);
@@ -217,12 +218,16 @@ const KeybindEditorPopout: React.FC<KeybindEditorPopoutProps> = ({
 			if (modifierFlagCount === 1) {
 				for (const [leftCode, rightCode] of MODIFIER_BOTH_SIDES_PAIRS) {
 					if (seenModifierCodes.has(leftCode) && seenModifierCodes.has(rightCode)) {
-						commit({...combo, code: leftCode, bothSides: true});
+						commit({...combo, code: leftCode, bothSides: true, modifierSide: undefined});
 						return;
 					}
 				}
+				// One physical modifier: record its side so left and
+				// right (e.g. PTT right Ctrl) stay distinct.
+				commit({...combo, modifierSide: combo.modifierSide ?? modifierSideFromCode(combo.code)});
+				return;
 			}
-			commit(combo);
+			commit({...combo, modifierSide: undefined});
 		};
 		const handleKeyUp = (event: KeyboardEvent) => {
 			if (!isKeybindModifierKey(event.key)) return;
@@ -243,8 +248,12 @@ const KeybindEditorPopout: React.FC<KeybindEditorPopoutProps> = ({
 				if (isModifier) {
 					heldModifierCodes.add(comboCode);
 					seenModifierCodes.add(comboCode);
-					lastModifierCombo = {...baseCombo, modifierOnly: true};
-					setPreviewCombo(baseCombo);
+					lastModifierCombo = {
+						...baseCombo,
+						modifierOnly: true,
+						modifierSide: modifierSideFromCode(baseCombo.code),
+					};
+					setPreviewCombo(lastModifierCombo);
 					return;
 				}
 				const combo: KeyCombo = {
