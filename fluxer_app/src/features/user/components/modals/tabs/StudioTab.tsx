@@ -22,7 +22,11 @@ import {
 } from '@app/features/user/components/modals/tabs/VoiceVideoTab';
 import * as ModalCommands from '@app/features/ui/commands/ModalCommands';
 import {openDiscordModeSettings} from '@app/features/voice/components/discord/DiscordMode';
+import {getSectionDefinition} from '@app/features/user/components/settings_utils/SettingsSectionRegistry';
+import {useLingui} from '@lingui/react/macro';
 import {observeDynamicDisplay} from '@app/features/voice/studio/DynamicDisplayVisibility';
+import {applyProfilePatch, profilePatch, saveProfilePatch} from '@app/features/voice/studio/ProfilePatch';
+import {loadStudioUiState, patchStudioUiState} from '@app/features/voice/studio/StudioUiState';
 import type React from 'react';
 import {useCallback, useEffect, useId, useRef, useState} from 'react';
 
@@ -55,7 +59,11 @@ interface StudioSource {
 	silenceThresholdDb: number;
 	latencyCompensationMs: number;
 	shareDestination: 'fluxer-mix' | 'discord' | 'both' | 'none';
+	/** Publish track name; '' falls back to display name. */
 	trackName: string;
+	/** Capture device label only. */
+	deviceName?: string | null;
+	targetProcessName?: string | null;
 	trackEnabled: boolean;
 }
 
@@ -65,12 +73,9 @@ interface ChannelStrip {
 	muted: boolean;
 	solo: boolean;
 	pan: number;
-	monitor: boolean;
-	monitorGainDb: number;
 	panLeft?: number;
 	panRight?: number;
 	legacyPanDepthDb?: number;
-	busAssignment: 'voice' | 'mix' | 'discord' | 'monitor';
 	preampPercent?: number;
 	outputPreampPercent?: number;
 	groupId?: string | null;
@@ -106,6 +111,7 @@ interface Route {
 	followMainPan?: boolean;
 	pan?: number;
 	muted?: boolean;
+	mainOutput?: boolean;
 }
 
 interface ScenePlacement {
@@ -140,7 +146,8 @@ interface Vst3Slot {
 }
 
 interface StudioSettings {
-	deviceSampleRate: 'auto' | 44100 | 48000 | 96000;
+	/** Legacy, preserved only; never generated. */
+	deviceSampleRate?: 'auto' | 44100 | 48000 | 96000;
 	publishSeparateTracks: boolean;
 	musicPreset: boolean;
 	latencyCompensationMs: number;
@@ -155,18 +162,16 @@ interface StudioSettings {
 	videoBitrateKbps: number;
 	audioBitrateKbps: number;
 	dawChannelPairStart: number;
-	discordGainDb: number;
-	voiceFxDryWet: number;
-	voiceFxBypassed: boolean;
 	masterGainDb: number;
 	masterMuted: boolean;
-	masterPan: number;
+	/** Removed master pan, migration backup only (never applied). */
+	legacyMasterPan?: number;
 	masterSoloSafe: boolean;
 	masterOutputPreampPercent: number;
-	mixerShowInserts: boolean;
-	mixerShowSends: boolean;
-	mixerShowIo: boolean;
-	mixerShowState: boolean;
+	mixerShowInserts?: boolean;
+	mixerShowSends?: boolean;
+	mixerShowIo?: boolean;
+	mixerShowState?: boolean;
 	mixerNarrow: boolean;
 	mixerMeterMode: 'pre' | 'post';
 	mixerPeakHold: '3s' | 'infinite' | 'none';
@@ -174,9 +179,10 @@ interface StudioSettings {
 	mixerBottomCollapsed?: boolean;
 	mixerWideMeters?: boolean;
 	mixerWindowConfigs?: Array<unknown>;
+	panDepthDb?: number;
 	mixerVcaGainDb?: Record<string, number>;
-	mixerFrozenInsertEnabled?: Array<boolean> | null;
-	mixerPresets: Array<{name: string; stripsJson: string}>;
+	mixerFrozenInsertEnabled?: Record<string, boolean> | null;
+	mixerPresets: Array<{name: string; stripsJson: string; mixerJson?: string}>;
 	maxTracks: number;
 	trackFallback: 'mix' | 'none';
 	stereoTestLeftHz: number;
@@ -188,7 +194,8 @@ interface StudioSettings {
 	screenShareRegionY: number;
 	screenShareRegionWidth: number;
 	screenShareRegionHeight: number;
-	screenShareAppAudio: boolean;
+	/** Legacy mirror, preserved only; never generated. */
+	screenShareAppAudio?: boolean;
 	screenShareSceneSource: boolean;
 	audioShareEnabled: boolean;
 	audioShareDestination: 'fluxer' | 'discord' | 'both';
@@ -220,21 +227,25 @@ interface MachineInfo {
 
 interface MachineLoad {
 	cpuPercent: number;
+	systemCpuPercent?: number;
+	appTreeCpuPercent?: number;
 	memoryPressure01: number;
 	rssMB: number;
 }
 
 interface StudioProfile {
 	version: number;
+	revision?: number;
 	sources: Array<StudioSource>;
 	strips: Array<ChannelStrip>;
 	buses: Array<StereoBus>;
 	routes: Array<Route>;
 	scenes: Array<Scene>;
 	activeSceneId: string | null;
+	masterInserts?: Array<Vst3Slot>;
 	voiceFx: {
-		inputDeviceId: string | null;
-		processors: Array<{id: string; kind: string; enabled: boolean; params: Record<string, number>}>;
+		inputDeviceId?: string | null;
+		processors?: Array<{id: string; kind: string; enabled: boolean; params: Record<string, number>}>;
 		vst3Slots: Array<Vst3Slot>;
 		dryWet: number;
 		bypassed: boolean;
@@ -256,7 +267,8 @@ interface StudioProfile {
 		gainDb: number;
 		notificationsEnabled?: boolean;
 	};
-	sampleRate: number;
+	/** Legacy, preserved only; never generated. */
+	sampleRate?: number;
 	vst3Blacklist: Array<string>;
 	settings: StudioSettings;
 }
@@ -341,17 +353,37 @@ interface PowerPlan {
 	vst3Active: boolean;
 	dawCaptureActive: boolean;
 	meterFps: number;
+	/** Main-process quality controller output (the only controller). */
+	quality?: {
+		effectiveTier: QualityTierName;
+		sceneWidth: number;
+		sceneHeight: number;
+		sceneFps: number;
+		videoBitrateKbps: number;
+		meterFps: number;
+		previewFps?: number;
+		simulcastLayers?: number;
+		animationsEnabled?: boolean;
+		decorativeEffects?: boolean;
+		pluginWarnAbove: number;
+		reason: string;
+	};
+	load?: MachineLoad;
 	[key: string]: unknown;
 }
 
 interface SaveResult {
+	ok: boolean;
 	profile: StudioProfile;
 	problems: Array<string>;
+	revision?: number;
+	error?: string;
 }
 
 interface FluxerStudioApi {
 	getProfile(): Promise<{profile: StudioProfile} | StudioProfile>;
 	saveProfile(profile: StudioProfile): Promise<SaveResult>;
+	updateProfile?(patch: unknown): Promise<unknown>;
 	classifyEndpoints(endpoints: unknown): Promise<Array<ClassifiedEndpoint>>;
 	applyDawSharePreset(endpoint: unknown): Promise<{profile: StudioProfile}>;
 	applyInputs(endpoints: unknown): Promise<{profile: StudioProfile}>;
@@ -389,11 +421,15 @@ const DAW_SHARE_SETUP_GUIDE_JA: ReadonlyArray<string> = [
 
 const STUDIO_SEEN_KEY = 'fluxer-studio-tab-seen';
 
-// ---- Low-spec quality tiers (mirror fluxer_desktop/src/studio/QualityTier.ts) ----
-// Renderer cannot import desktop studio modules, so the tier table and the
-// detection thresholds are mirrored here; keep both in sync. Degradation
-// only ever touches scene/video/meter values — audio and mixer settings
-// are never changed by tier logic (audio continuity outranks visuals).
+// ---- Low-spec quality tiers ----
+// SINGLE CONTROLLER: the main process (QualityTier.ts +
+// AutoTierController in StudioIpc) resolves the effective tier and caps
+// scene/video/meter values. This renderer only writes the user's tier
+// selection / lock / heavy-effects choice and detected machine facts,
+// and displays main's effective tier from powerPlan().quality. It must
+// never sample load to degrade/recover, nor write scene/meter fields:
+// two controllers used to fight over the same settings. The table below
+// is a display fallback until the first powerPlan reply arrives.
 
 type QualityTierName = 'high' | 'balanced' | 'low' | 'minimum';
 type QualityTierSetting = 'auto' | QualityTierName;
@@ -443,37 +479,30 @@ function capTierForSoftware(tier: QualityTierName, hwEncoder: boolean | undefine
 
 // ---- Small form primitives (plain inputs, theme CSS variables) ----
 
-// One-line section descriptions, mirroring the registry descriptions in
-// StudioSections.ts (search/sidebar) so the heading explains itself the
-// same way original settings sections do.
-const SECTION_DESCRIPTIONS: Record<string, string> = {
-	'studio-discord': 'Discord出力・設定への入口。',
-	'studio-audio-share': 'DAW・アプリ音声の入力。',
-	'studio-screen-share': '開始はピッカー。範囲・シーン。',
-	'studio-mixer': '通話ミキサーと共通設定。',
-	'studio-vst3': 'スキャン・認可・ブラックリスト。',
-	'studio-routing': '入力×出力の俯瞰。バス音量はミキサー。',
-	'studio-shared-inputs': '入力毎の形式・無音・DAWペア。',
-	'studio-scene': 'シーン編集とソース配置。',
-	'studio-low-spec': '品質ティア・自動降格。',
-	'studio-quality': '音声ビットレート。',
-	'studio-tracks': '共有先・トラック・送信。',
-	'studio-test': 'セルフ／ステレオ確認。',
-};
+// Section descriptions have a single source: the registry
+// (StudioSections.ts). Headings, sidebar and search all read it.
 
 // Top-level sections use the original SettingsSection (collapsible
 // Accordion form) with registry ids, so sidebar sub-items, scroll-spy,
 // search and heading deep links work exactly like other settings tabs.
 // Nested subsections use the compact Accordion and are not registered.
 function Section(props: {title: string; id?: string; defaultOpen?: boolean; children: React.ReactNode}): React.ReactElement {
+	const {i18n} = useLingui();
 	const nestedId = useId().replace(/[^A-Za-z0-9_-]/g, '');
+	const registryDescription =
+		props.id != null
+			? (() => {
+					const def = getSectionDefinition(props.id, 'studio');
+					return def != null && 'description' in def ? def.description : undefined;
+				})()
+			: undefined;
 	if (props.id != null) {
 		return (
 			<SettingsSection
 				id={props.id}
 				tabType="studio"
 				title={props.title}
-				description={SECTION_DESCRIPTIONS[props.id]}
+				description={registryDescription != null ? i18n._(registryDescription) : undefined}
 				isAdvanced
 				defaultExpanded={props.defaultOpen ?? false}
 				data-flx="user.studio-tab.section"
@@ -667,8 +696,6 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 	const [foundIndex, setFoundIndex] = useState(0);
 	const [pluginFilter, setPluginFilter] = useState('');
 	const [scanStatus, setScanStatus] = useState('未スキャン');
-	const [dragSlotIndex, setDragSlotIndex] = useState<number | null>(null);
-	const [dropSlotIndex, setDropSlotIndex] = useState<number | null>(null);
 	// Scenes
 	const [newSceneName, setNewSceneName] = useState('');
 	// Call test panel
@@ -678,11 +705,10 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 	const [savedText, setSavedText] = useState('');
 	const [peaks, setPeaks] = useState<{voice: number; left: number; right: number} | null>(null);
 	const [machineNotice, setMachineNotice] = useState<string | null>(null);
-	const [effectiveTier, setEffectiveTier] = useState<QualityTierName | null>(null);
+	const [mainQuality, setMainQuality] = useState<PowerPlan['quality'] | null>(null);
 	const [loadSample, setLoadSample] = useState<MachineLoad | null>(null);
 	const detectStartedRef = useRef(false);
-	const loadCountersRef = useRef({hot: 0, clear: 0});
-	const effectiveTierRef = useRef<QualityTierName | null>(null);
+	const baseProfileRef = useRef<StudioProfile | null>(null);
 	const profileRef = useRef<StudioProfile | null>(null);
 	const versionRef = useRef(0);
 	const autosaveTimer = useRef<number | null>(null);
@@ -783,7 +809,11 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 		void api.updateActivity({studioUiVisible: true, metersVisible: displayVisible, source: 'settings'}).catch(() => undefined);
 	}, [api, displayVisible]);
 	useEffect(() => () => {
-		if (api) void api.updateActivity({studioUiVisible: false, metersVisible: false, source: 'settings'}).catch(() => undefined);
+		if (!api) return;
+		void api.updateActivity({studioUiVisible: false, metersVisible: false, source: 'settings'}).catch(() => undefined);
+		// Test toggles must not outlive the settings tab: clear the manual
+		// test flags too, or the engine keeps running after close.
+		void api.updateActivity({inCall: false, liveSharing: false, discordSending: false, source: 'test'}).catch(() => undefined);
 	}, [api]);
 
 	// Peak-hold for engine level meters.
@@ -801,15 +831,21 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 		if (!api) return;
 		try {
 			setEngine(await api.engineStatus());
+			const plan = await api.powerPlan().catch(() => null);
+			if (plan?.quality) setMainQuality(plan.quality);
+			if (plan?.load) setLoadSample(plan.load);
 			setEngineError(false);
 		} catch {
 			setEngineError(true);
 		}
 	}, [api]);
 
+	// Profile load: once per mount. Visibility toggles must never
+	// reload the profile over dirty edits racing the autosave.
 	useEffect(() => {
 		if (!api) return;
 		let cancelled = false;
+		const versionAtLoad = versionRef.current;
 		void (async () => {
 			try {
 				const status = await api.portableStatus();
@@ -823,21 +859,37 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 				const loaded = await api.getProfile();
 				const loadedProfile = ('profile' in loaded ? loaded.profile : loaded) as StudioProfile;
 				if (cancelled) return;
-				setProfile(loadedProfile);
-				profileRef.current = loadedProfile;
+				if (dirtyRef.current || versionRef.current !== versionAtLoad) {
+					// Edited while loading: local edits win; only the
+					// confirmed base moves so the patch diff stays sane.
+					baseProfileRef.current = loadedProfile;
+				} else {
+					setProfile(loadedProfile);
+					profileRef.current = loadedProfile;
+					baseProfileRef.current = loadedProfile;
+				}
 				const plan = await api.powerPlan().catch(() => null);
-				if (plan && !cancelled) setPowerText(powerPlanText(plan));
+				if (plan && !cancelled) {
+					setPowerText(powerPlanText(plan));
+					if (plan.quality) setMainQuality(plan.quality);
+					if (plan.load) setLoadSample(plan.load);
+				}
 			} catch (error) {
 				if (!cancelled) setLoadError(`プロファイル読み込みに失敗しました: ${String(error)}`);
 			}
 		})();
-		void refreshEngine();
-		if (!displayVisible) return () => { cancelled = true; };
-		const timer = window.setInterval(() => void refreshEngine(), 1000);
 		return () => {
 			cancelled = true;
-			window.clearInterval(timer);
 		};
+	}, [api]);
+
+	// Engine/power polling only; never touches the profile.
+	useEffect(() => {
+		if (!api) return;
+		void refreshEngine();
+		if (!displayVisible) return;
+		const timer = window.setInterval(() => void refreshEngine(), 1000);
+		return () => window.clearInterval(timer);
 	}, [api, refreshEngine, displayVisible]);
 
 	const saveProfileNow = useCallback(
@@ -845,18 +897,38 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 			if (!api) return null;
 			const target = override ?? profileRef.current ?? profile;
 			if (!target) return null;
+			const base = baseProfileRef.current ?? target;
 			const versionAtSave = versionRef.current;
 			try {
-				const result = await api.saveProfile(target);
+				// Partial update against the last main-confirmed profile:
+				// whole-profile saves let stale surfaces revert each other.
+				const result = await saveProfilePatch(api, base, target);
+				if (result == null) {
+					if (versionRef.current === versionAtSave) {
+						setDirty(false); dirtyRef.current = false;
+					}
+					return {ok: true, profile: base, problems: []};
+				}
+				if (!result.ok) {
+					setMsg(section, `保存に失敗しました: ${result.error ?? '競合'}`, false);
+					return result;
+				}
+				baseProfileRef.current = result.profile;
 				if (versionRef.current === versionAtSave) {
 					setProfile(result.profile);
-									profileRef.current = result.profile;
-									setDirty(false); dirtyRef.current = false;
 					profileRef.current = result.profile;
 					setDirty(false); dirtyRef.current = false;
 					setSavedText(`保存・反映しました（${new Date().toLocaleTimeString()}）`);
 				} else {
-					// Edited while saving: keep local edits and save again.
+					// Edited while saving: rebase those edits onto the
+					// confirmed profile, then save again.
+					const newer = profileRef.current;
+					if (newer) {
+						const localPatch = profilePatch(target, newer);
+						const rebased = localPatch ? applyProfilePatch(result.profile, localPatch) : result.profile;
+						profileRef.current = rebased;
+						setProfile(rebased);
+					}
 					scheduleAutosave();
 				}
 				if (section === 'autosave' && result.problems.length) {
@@ -879,45 +951,11 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 	);
 	saveRef.current = saveProfileNow;
 
-	// ---- Low-spec quality tier (detection, apply, auto degrade) ----
-	// Applying a tier writes only sceneWidth/Height/Fps, videoBitrateKbps
-	// and meterFps plus currentTierReason. Audio/mixer settings are never
-	// touched here.
-	const applyEffectiveTier = useCallback(
-		(tier: QualityTierName, reason: string, extra?: (settings: StudioSettings) => void) => {
-			effectiveTierRef.current = tier;
-			setEffectiveTier(tier);
-			update((draft) => {
-				const table = TIER_TABLE[tier];
-				draft.settings.sceneWidth = table.sceneWidth;
-				draft.settings.sceneHeight = table.sceneHeight;
-				draft.settings.sceneFps = table.sceneFps;
-				draft.settings.videoBitrateKbps = table.videoBitrateKbps;
-				draft.settings.meterFps = table.meterFps;
-				draft.settings.currentTierReason = reason;
-				extra?.(draft.settings);
-			});
-		},
-		[update],
-	);
-
-	const applyRequestedTier = useCallback(
-		(
-			requested: QualityTierName,
-			reason: string,
-			hwEncoder: boolean | undefined,
-			extra?: (settings: StudioSettings) => void,
-		) => {
-			const capped = capTierForSoftware(requested, hwEncoder);
-			const fullReason =
-				capped !== requested
-					? `${reason}（HWエンコード無効・ソフトウェアのため「${TIER_LABELS[requested]}」から1段下げて適用）`
-					: reason;
-			applyEffectiveTier(capped, fullReason, extra);
-		},
-		[applyEffectiveTier],
-	);
-
+	// ---- Low-spec quality tier: detection facts only ----
+	// Main resolves/applies the effective tier (single controller).
+	// Detection writes detected* facts; tier selection writes only
+	// qualityTier/lock/heavyEffectsOff. Scene/meter fields are never
+	// written here.
 	const detectMachine = useCallback(
 		async (initial: boolean): Promise<void> => {
 			if (!api) return;
@@ -926,7 +964,6 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 				if (!info || !(info.cores > 0) || !(info.totalRamGB > 0)) {
 					throw new Error('検出結果が不正です');
 				}
-				const selection = profileRef.current?.settings.qualityTier ?? 'auto';
 				update((draft) => {
 					draft.settings.detectedCores = info.cores;
 					draft.settings.detectedRamGB = info.totalRamGB;
@@ -934,120 +971,38 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 					draft.settings.detectedHwEncoder = info.hwEncoder;
 					draft.settings.machineDetected = true;
 				});
-				const base = baseTierForMachine(info.cores, info.totalRamGB, info.gpuName, info.hwEncoder);
-				if (initial || selection === 'auto') {
-					applyRequestedTier(
-						selection === 'auto' ? base : selection,
-						initial
-							? `初回検出: ${info.cores}コア / RAM ${info.totalRamGB}GB から初期ティアを設定`
-							: `再検出: ${info.cores}コア / RAM ${info.totalRamGB}GB から自動ティアを設定`,
-						info.hwEncoder,
-					);
-				} else {
-					const eff = capTierForSoftware(selection, info.hwEncoder);
-					effectiveTierRef.current = eff;
-					setEffectiveTier(eff);
-				}
 				setMachineNotice(
 					`このPCを検出しました: ${info.cpuModel}（${info.cores}コア） / RAM ${info.totalRamGB}GB / GPU ${info.gpuName} / HWエンコード ${
 						info.hwEncoder ? '有効' : '無効（ソフトウェア）'
-					}。${initial ? '初期ティア設定済み。' : ''}`,
+					}。${initial ? '有効ティアは自動で決まります。' : ''}`,
 				);
 				setMsg('low-spec', 'マシン検出を保存しました。');
 			} catch (error) {
 				setMsg('low-spec', `マシン検出に失敗しました: ${String(error)}。ティアは手動で選べます。`, false);
 			}
 		},
-		[api, applyRequestedTier, setMsg, update],
+		[api, setMsg, update],
 	);
 	const detectMachineRef = useRef(detectMachine);
 	detectMachineRef.current = detectMachine;
 
-	// First load: detect once and set the initial tier; afterwards just
-	// restore the effective-tier display from persisted settings.
+	// First load: detect once if never detected. Effective-tier display
+	// comes from main via powerPlan().quality (refreshEngine).
 	useEffect(() => {
 		if (!profile || detectStartedRef.current) return;
 		detectStartedRef.current = true;
-		const s = profile.settings;
-		if (s.machineDetected) {
-			const selection = s.qualityTier ?? 'auto';
-			const requested =
-				selection === 'auto'
-					? baseTierForMachine(s.detectedCores ?? 0, s.detectedRamGB ?? 0, s.detectedGpu ?? '', s.detectedHwEncoder ?? false)
-					: selection;
-			const eff = capTierForSoftware(requested, s.detectedHwEncoder);
-			effectiveTierRef.current = eff;
-			setEffectiveTier(eff);
-		} else {
-			void detectMachineRef.current(true);
-		}
+		if (!profile.settings.machineDetected) void detectMachineRef.current(true);
 	}, [profile]);
 
-	// Auto degrade/recover under sustained load (auto + unlocked only).
-	const pollMachineLoad = useCallback(async (): Promise<void> => {
-		if (!api) return;
-		const load = await api.machineLoad().catch(() => null);
-		if (!load) return;
-		setLoadSample(load);
-		const s = profileRef.current?.settings;
-		if (!s || (s.qualityTier ?? 'auto') !== 'auto' || s.qualityTierLocked) return;
-		const current = effectiveTierRef.current;
-		if (!current) return;
-		const counters = loadCountersRef.current;
-		const hot = load.cpuPercent >= 85 || load.memoryPressure01 >= 0.85;
-		if (hot) {
-			counters.clear = 0;
-			counters.hot += 1;
-			if (counters.hot >= 3) {
-				counters.hot = 0;
-				const lower = stepTier(current, -1);
-				if (lower !== current) {
-					applyEffectiveTier(
-						lower,
-						`自動降格: CPU ${load.cpuPercent}% / メモリ圧迫 ${Math.round(load.memoryPressure01 * 100)}% が続いたため「${TIER_LABELS[current]}」→「${TIER_LABELS[lower]}」（映像・メーターのみ、音声は不変）`,
-					);
-				}
-			}
-		} else if (load.cpuPercent < 60 && load.memoryPressure01 < 0.7) {
-			counters.hot = 0;
-			counters.clear += 1;
-			if (counters.clear >= 10) {
-				counters.clear = 0;
-				const ceiling = capTierForSoftware(
-					baseTierForMachine(s.detectedCores ?? 0, s.detectedRamGB ?? 0, s.detectedGpu ?? '', s.detectedHwEncoder ?? false),
-					s.detectedHwEncoder,
-				);
-				const higher = stepTier(current, 1);
-				if (TIER_ORDER.indexOf(current) < TIER_ORDER.indexOf(ceiling) && higher !== current) {
-					applyEffectiveTier(
-						higher,
-						`自動回復: 負荷が下がったため「${TIER_LABELS[current]}」→「${TIER_LABELS[higher]}」`,
-					);
-				}
-			}
-		} else {
-			// Moderate load: hold tier, reset streaks (AutoTierController).
-			counters.hot = 0;
-			counters.clear = 0;
-		}
-	}, [api, applyEffectiveTier]);
-	const pollMachineLoadRef = useRef(pollMachineLoad);
-	pollMachineLoadRef.current = pollMachineLoad;
-
-	const autoDegradeActive =
-		profile != null &&
-		(profile.settings.qualityTier ?? 'auto') === 'auto' &&
-		!profile.settings.qualityTierLocked &&
-		profile.settings.machineDetected === true;
 	useEffect(() => {
-		if (!autoDegradeActive || !displayVisible) return;
-		loadCountersRef.current = {hot: 0, clear: 0};
-		const timer = window.setInterval(() => void pollMachineLoadRef.current(), 5000);
-		return () => window.clearInterval(timer);
-	}, [autoDegradeActive, displayVisible]);
+		void loadStudioUiState().then((state) => {
+			if (state.studioSeen === true) setShowGuide(false);
+		});
+	}, []);
 
 	const dismissGuide = useCallback(() => {
 		setShowGuide(false);
+		patchStudioUiState({studioSeen: true});
 		try {
 			window.localStorage.setItem(STUDIO_SEEN_KEY, '1');
 		} catch {
@@ -1353,11 +1308,10 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 	};
 
 	const resetSettings = async (): Promise<void> => {
-		if (!window.confirm('設定を初期化しますか？（Ctrl+Zで戻せます）')) return;
+		if (!window.confirm('送信・無音警告・テストトーン・マスター・ミキサー表示設定を初期化しますか？ プリセット・シーン・画質・Discord・品質ティア・ルーティングは保持。Ctrl+Z可。')) return;
 		update((next) => {
 		next.settings = {
 			...next.settings,
-			deviceSampleRate: 'auto',
 			publishSeparateTracks: true,
 			musicPreset: true,
 			latencyCompensationMs: 0,
@@ -1374,13 +1328,8 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 			stereoSeparationDb: 6,
 			masterGainDb: 0,
 			masterMuted: false,
-			masterPan: 0,
 			masterSoloSafe: true,
 			masterOutputPreampPercent: 100,
-			mixerShowInserts: true,
-			mixerShowSends: true,
-			mixerShowIo: true,
-			mixerShowState: true,
 			mixerNarrow: false,
 			mixerMeterMode: 'post',
 			mixerPeakHold: '3s',
@@ -1395,8 +1344,9 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 	};
 
 	const tierSelection: QualityTierSetting = settings.qualityTier ?? 'auto';
+	// Main is the controller; local estimate only until its first reply.
 	const displayedTier: QualityTierName =
-		effectiveTier ??
+		mainQuality?.effectiveTier ??
 		capTierForSoftware(
 			tierSelection === 'auto'
 				? baseTierForMachine(
@@ -1419,34 +1369,19 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 				.includes(query);
 		});
 	const vst3SlotCount = profile.voiceFx.vst3Slots.filter((slot) => slot.empty !== true).length;
-	const pluginWarnAbove = TIER_TABLE[displayedTier].pluginWarnAbove;
+	const pluginWarnAbove = mainQuality?.pluginWarnAbove ?? TIER_TABLE[displayedTier].pluginWarnAbove;
 	const onTierSelectionChange = (value: QualityTierSetting): void => {
-		loadCountersRef.current = {hot: 0, clear: 0};
+		// Selection only: main resolves caps/degrade from this + detected
+		// facts. Writing scene/meter fields here was the second controller.
 		update((draft) => {
 			draft.settings.qualityTier = value;
 		});
-		if (value === 'auto') {
-			if (settings.machineDetected) {
-				applyRequestedTier(
-					baseTierForMachine(settings.detectedCores ?? 0, settings.detectedRamGB ?? 0, settings.detectedGpu ?? '', settings.detectedHwEncoder ?? false),
-					'自動（検出スペック基準）',
-					settings.detectedHwEncoder,
-				);
-			} else {
-				void detectMachine(false);
-			}
-		} else {
-			applyRequestedTier(value, '手動選択', settings.detectedHwEncoder);
-		}
+		if (value === 'auto' && !settings.machineDetected) void detectMachine(false);
 	};
 	const applyLowSpecPreset = (): void => {
-		loadCountersRef.current = {hot: 0, clear: 0};
 		update((draft) => {
 			draft.settings.qualityTier = 'low';
-		});
-		applyRequestedTier('low', '低スペックプリセット', settings.detectedHwEncoder, (s) => {
-			s.heavyEffectsOff = true;
-			s.meterFps = TIER_TABLE.low.meterFps;
+			draft.settings.heavyEffectsOff = true;
 		});
 		setMsg('low-spec', '低スペックプリセットを適用しました。');
 	};
@@ -1462,17 +1397,23 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 		{id: 'discord-bot', name: 'Discord'},
 		{id: 'local-monitor', name: 'モニター出力'},
 	];
-	const routeFor = (fromId: string, toId: string): Route | undefined =>
-		profile.routes.find((r) => r.fromId === fromId && r.toId === toId);
-	const upsertRoute = (fromId: string, toId: string, patch: Partial<Route>): void => {
+	// Overview semantics: the matrix shows every route (parallel routes
+	// included, with count/mute/main-output badges); bus volume/mute
+	// live on the mixer strips. Edits address routes by id, and a gain
+	// edit never enables a disabled route or unmutes a muted one.
+	const routesFor = (fromId: string, toId: string): Array<Route> =>
+		profile.routes.filter((r) => r.fromId === fromId && r.toId === toId);
+	const patchRoute = (routeId: string, patch: Partial<Route>): void => {
 		update((draft) => {
-			let route = draft.routes.find((r) => r.fromId === fromId && r.toId === toId);
-			if (!route) {
-				route = {id: `route-${fromId}-${toId}`, fromId, toId, enabled: true, gainDb: 0};
-				draft.routes.push(route);
-			}
-			Object.assign(route, patch);
+			const route = draft.routes.find((r) => r.id === routeId);
+			if (route) Object.assign(route, patch);
 		});
+	};
+	const addRoute = (fromId: string, toId: string): void => {
+		update((draft) => {
+			if (draft.routes.some((r) => r.fromId === fromId && r.toId === toId)) return;
+			draft.routes.push({id: `route-${fromId}-${toId}`, fromId, toId, enabled: true, gainDb: 0});
+		}, true);
 	};
 	// Exception: outputs are legitimate inputs. Only routes that actually
 	// close a feedback loop are warned about (path shown, effective gain
@@ -1600,6 +1541,7 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 								void api.applyDawSharePreset(endpoint).then((result) => {
 									setProfile(result.profile);
 									profileRef.current = result.profile;
+									baseProfileRef.current = result.profile;
 									setDirty(false); dirtyRef.current = false;
 									setMsg(
 										'preset',
@@ -1649,6 +1591,7 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 								void api.applyInputs(selected).then((result) => {
 									setProfile(result.profile);
 									profileRef.current = result.profile;
+									baseProfileRef.current = result.profile;
 									setDirty(false); dirtyRef.current = false;
 									setMsg(
 										'preset',
@@ -1820,8 +1763,7 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 								void api.clearBlacklist().then((result) => {
 									setProfile(result.profile);
 									profileRef.current = result.profile;
-									setDirty(false); dirtyRef.current = false;
-									profileRef.current = result.profile;
+									baseProfileRef.current = result.profile;
 									setDirty(false); dirtyRef.current = false;
 								})
 							}
@@ -1832,7 +1774,7 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 					{msg('vst3')}
 				</Section>
 				<Section id="studio-mixer" title="ミキサー" defaultOpen>
-					<Note>声: 入力→プリアンプ→チェーン→Pre→ミュート→フェーダー→Post→出力プリアンプ→出力。処理は声専用。プリアンプ0〜200%。自動保存・即時反映。</Note>
+					<Note>声: 入力→プリアンプ→チェーン→Pre→ミュート→フェーダー→Post→出力プリアンプ→出力。処理は声＋マスター（5段）。マスター順序: フェーダー→インサート→出力プリアンプ。プリアンプ0〜200%。自動保存・即時反映。</Note>
 					<Note>警告は「!」。インサート位置保持（A〜J・16）。内蔵編集はミキサー。Ctrl=クラッチ。ステレオ=デュアルパン、声=単一、マスター=パン無し。</Note>
 					<div className={styles.row}>
 						<label>Pan Depth（中央減衰）
@@ -1845,12 +1787,6 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 							</select>
 						</label>
 					</div>
-					<div className={styles.row}>
-						<label>マスター旧バランス（-100〜100、0で無効）
-							<input type="range" min={-100} max={100} step={1} value={Math.round((profile.settings.masterPan ?? 0) * 100)} onChange={(e) => update((draft) => {draft.settings.masterPan = Number(e.target.value) / 100;})} />
-							<span>{Math.round((profile.settings.masterPan ?? 0) * 100)}</span>
-						</label>
-					</div>
 					<div className={styles.row}><Btn onClick={undo} disabled={!historyRef.current.canUndo}>↩ 元に戻す (Ctrl+Z)</Btn><Btn onClick={redo} disabled={!historyRef.current.canRedo}>↪ やり直す (Ctrl+Y)</Btn></div>
 					<MixerViewControls profile={profile} onEdit={update} />
 					<MixerStripBank
@@ -1861,17 +1797,16 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 						latencyMs={engine?.latency?.totalMs ?? null}
 						onEdit={update}
 					/>
-					<Note>内蔵4種は声専用・レイテンシ0。下のチェーンで追加・編集。プリセットはプリアンプ含む。</Note>
+					<Note>内蔵4種は声・マスター共用・レイテンシ0。プリセット範囲: ストリップ・バス・ルーティング・マスター・VCA・フリーズ・バイパス（インサート構成・パラメータ保持）。</Note>
 					<div className={styles.row}>
 						<Btn
 							onClick={() => {
-								if (!window.confirm('ミキサー初期化？ レベル等を既定へ。名前・色・順序・ルーティング・インサート保持。Ctrl+Z可。')) return;
+								if (!window.confirm('ミキサー初期化？ レベル・パン・ミュート・ソロ・プリアンプ・VCA・フリーズ・バイパスを既定へ。名前・色・順序・ルーティング割当・インサート構成保持。Ctrl+Z可。')) return;
 								update((next) => {
 									for (const strip of next.strips) {
 										strip.gainDb = 0; strip.pan = 0; if (strip.panLeft != null) strip.panLeft = -1; if (strip.panRight != null) strip.panRight = 1; strip.legacyPanDepthDb = 0; strip.muted = false; strip.solo = false;
-										strip.monitor = false; strip.monitorGainDb = 0;
-										strip.preampPercent = 100; strip.outputPreampPercent = 100;
-										strip.groupId = null; strip.inactive = false;
+																				strip.preampPercent = 100; strip.outputPreampPercent = 100;
+										strip.groupId = null; strip.inactive = false; strip.soloSafe = false;
 									}
 									for (const bus of next.buses) {
 										bus.gainDb = 0; bus.pan = 0; bus.panLeft = -1; bus.panRight = 1; bus.legacyPanDepthDb = 0; bus.muted = false; bus.solo = false;
@@ -1879,8 +1814,28 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 										bus.outputPreampPercent = 100; bus.inactive = false;
 									}
 									next.settings.masterGainDb = 0; next.settings.masterMuted = false;
-									next.settings.masterPan = 0; next.settings.masterSoloSafe = true;
+									next.settings.masterSoloSafe = true;
 									next.settings.masterOutputPreampPercent = 100;
+									// VCA / freeze / bypass are part of initialization:
+									// clear VCA offsets, unfreeze (restoring slot
+									// enabled state), and clear chain+slot bypass.
+									next.settings.mixerVcaGainDb = {};
+									const frozen = next.settings.mixerFrozenInsertEnabled;
+									if (frozen != null) {
+										next.voiceFx.vst3Slots.forEach((slot) => {
+											const saved = frozen[slot.id];
+											if (typeof saved === 'boolean') slot.enabled = saved;
+										});
+										next.settings.mixerFrozenInsertEnabled = null;
+									}
+									next.voiceFx.bypassed = false;
+									next.voiceFx.dryWet = 1;
+									for (const slot of next.voiceFx.vst3Slots) {
+										if (slot.empty !== true) slot.bypassed = false;
+									}
+									for (const slot of next.masterInserts ?? []) {
+										if (slot.empty !== true) slot.bypassed = false;
+									}
 								}, true);
 							}}
 						>
@@ -1901,8 +1856,39 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 							onClick={() => {
 								update((next) => {
 									const name = presetName.trim() || `プリセット ${(next.settings.mixerPresets || []).length + 1}`;
-									next.settings.mixerPresets = [...(next.settings.mixerPresets || []), {name, stripsJson: JSON.stringify(next.strips)}];
+									// Complete mixer scope (v2): strips, buses, routes,
+									// master, VCA, freeze snapshot and bypass state.
+									// stripsJson stays for downgrade compatibility.
+									const mixerJson = JSON.stringify({
+										version: 2,
+										strips: next.strips,
+										buses: next.buses,
+										routes: next.routes,
+										master: {
+											gainDb: next.settings.masterGainDb,
+											muted: next.settings.masterMuted,
+										insertSlots: (next.masterInserts ?? []).map((slot) => ({id: slot.id, enabled: slot.enabled, bypassed: slot.bypassed})),
+											soloSafe: next.settings.masterSoloSafe,
+											outputPreampPercent: next.settings.masterOutputPreampPercent,
+										},
+										vcaGainDb: next.settings.mixerVcaGainDb ?? {},
+										frozenInsertEnabled: next.settings.mixerFrozenInsertEnabled ?? null,
+										voiceFx: {
+											bypassed: next.voiceFx.bypassed,
+											dryWet: next.voiceFx.dryWet,
+											slots: next.voiceFx.vst3Slots.map((slot) => ({
+												id: slot.id,
+												enabled: slot.enabled,
+												bypassed: slot.bypassed,
+											})),
+										},
+									});
+									next.settings.mixerPresets = [
+										...(next.settings.mixerPresets || []),
+										{name, stripsJson: JSON.stringify(next.strips), mixerJson},
+									];
 								}, true);
+								setMsg('mixer', 'プリセットを保存しました（バス・ルーティング・マスター・VCA・フリーズ・バイパス含む）。');
 							}}
 						>
 							プリセット保存
@@ -1923,15 +1909,91 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 								const preset = (settings.mixerPresets || [])[presetIndex];
 								if (!preset) return;
 								try {
-									const presetStrips = JSON.parse(preset.stripsJson) as Array<ChannelStrip>;
+									// Legacy presets only stored strips; say so instead
+									// of pretending the whole mixer was restored.
+									const full = preset.mixerJson != null ? JSON.parse(preset.mixerJson) : null;
+									const presetStrips = (full?.strips ?? JSON.parse(preset.stripsJson)) as Array<ChannelStrip>;
 									if (!Array.isArray(presetStrips)) throw new Error('invalid preset');
 									update((next) => {
 										const byId = new Map(presetStrips.map((strip) => [strip.sourceId, strip]));
-										next.strips = next.strips.map((strip) => {
-											const saved = byId.get(strip.sourceId);
-											return saved == null ? strip : {...strip, ...saved, sourceId: strip.sourceId};
-										});
+										const ordered = presetStrips
+											.map((saved) => next.strips.find((strip) => strip.sourceId === saved.sourceId))
+											.filter((strip): strip is ChannelStrip => strip != null)
+											.map((strip) => ({...strip, ...byId.get(strip.sourceId), sourceId: strip.sourceId}));
+										const rest = next.strips.filter((strip) => !byId.has(strip.sourceId));
+										next.strips = [...ordered, ...rest];
+										if (full != null && full.version === 2) {
+											if (Array.isArray(full.buses)) {
+												const busById = new Map(
+													(full.buses as Array<StereoBus>).map((bus) => [bus.id, bus]),
+												);
+												next.buses = next.buses.map((bus) => {
+													const saved = busById.get(bus.id);
+													return saved == null ? bus : {...bus, ...saved, id: bus.id};
+												});
+											}
+											// Master insert enabled/bypass state (composition kept).
+											if (Array.isArray(full.master?.insertSlots)) {
+												const masterById = new Map<string, {enabled: boolean; bypassed: boolean}>(
+													full.master.insertSlots.map(
+														(slot: {id: string; enabled: boolean; bypassed: boolean}) => [slot.id, slot] as const,
+													),
+												);
+												for (const slot of next.masterInserts ?? []) {
+													const saved = masterById.get(slot.id);
+													if (saved != null) {
+														slot.enabled = saved.enabled === true;
+														slot.bypassed = saved.bypassed === true;
+													}
+												}
+											}
+											if (Array.isArray(full.routes)) next.routes = full.routes as Array<Route>;
+											if (full.master != null) {
+												next.settings.masterGainDb = full.master.gainDb ?? 0;
+												next.settings.masterMuted = full.master.muted === true;
+												// Legacy preset master pan: backup only, never applied.
+												if (typeof full.master.pan === 'number') next.settings.legacyMasterPan = full.master.pan;
+												next.settings.masterSoloSafe = full.master.soloSafe !== false;
+												next.settings.masterOutputPreampPercent =
+													full.master.outputPreampPercent ?? 100;
+											}
+											next.settings.mixerVcaGainDb =
+												full.vcaGainDb != null && typeof full.vcaGainDb === 'object' ? full.vcaGainDb : {};
+											// Freeze snapshot keyed by slotId; convert legacy positional
+										// arrays against current slot order.
+										next.settings.mixerFrozenInsertEnabled = Array.isArray(full.frozenInsertEnabled)
+											? Object.fromEntries(
+													next.voiceFx.vst3Slots.map((slot, index) => [slot.id, full.frozenInsertEnabled[index] === true]),
+											  )
+											: (full.frozenInsertEnabled ?? null);
+											if (full.voiceFx != null) {
+												next.voiceFx.bypassed = full.voiceFx.bypassed === true;
+												if (typeof full.voiceFx.dryWet === 'number') {
+													next.voiceFx.dryWet = Math.min(1, Math.max(0, full.voiceFx.dryWet));
+												}
+												// Insert chain/params are kept; only the
+												// enabled/bypass state per slot is restored.
+												const slotById = new Map<string, {id: string; enabled: boolean; bypassed: boolean}>(
+													(Array.isArray(full.voiceFx.slots) ? full.voiceFx.slots : []).map(
+														(slot: {id: string; enabled: boolean; bypassed: boolean}) => [slot.id, slot] as const,
+													),
+												);
+												for (const slot of next.voiceFx.vst3Slots) {
+													const saved = slotById.get(slot.id);
+													if (saved != null) {
+														slot.enabled = saved.enabled === true;
+														slot.bypassed = saved.bypassed === true;
+													}
+												}
+											}
+										}
 									}, true);
+									setMsg(
+										'mixer',
+										full != null
+											? 'プリセットを読み込みました（バス・ルーティング・マスター・VCA・フリーズ・バイパス含む。インサート構成・パラメータ保持）。'
+											: '旧プリセットを読み込みました（ストリップのみ。バス・ルーティング・マスター・VCA・フリーズ・バイパスは現状保持）。',
+									);
 								} catch {
 									setMsg('mixer', 'プリセットの読み込みに失敗しました。', false);
 								}
@@ -1941,20 +2003,37 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 						</Btn>
 					</div>
 					{msg('mixer')}
-					<Note>全体バイパス／Dry・Wetは声専用。ゲートはチェーンへ追加し並替可。内蔵4種はレイテンシ0。</Note>
+					<Note>全体バイパス／Dry・Wetは声専用（マスターはスロット単位）。ゲートはチェーンへ追加し並替可。内蔵4種はレイテンシ0。</Note>
 					<Check
 						label="直接入力専用インサートチェーン全体をバイパス"
-						checked={settings.voiceFxBypassed}
-						onChange={(v) => update((draft) => { draft.settings.voiceFxBypassed = v; draft.voiceFx.bypassed = v; })}
+						checked={profile.voiceFx.bypassed}
+						onChange={(v) => update((draft) => { draft.voiceFx.bypassed = v; })}
+					/>
+					<RangeField
+						label="Dry/Wet（声チェーン）"
+						value={Math.round(profile.voiceFx.dryWet * 100)}
+						min={0}
+						max={100}
+						step={1}
+						valueLabel={`${Math.round(profile.voiceFx.dryWet * 100)}% Wet`}
+						onChange={(v) => update((draft) => { draft.voiceFx.dryWet = Math.min(1, Math.max(0, v / 100)); })}
+					/>
+					<NumField
+						label="Dry/Wet %（数値）"
+						value={Math.round(profile.voiceFx.dryWet * 100)}
+						min={0}
+						max={100}
+						step={1}
+						onChange={(v) => update((draft) => { draft.voiceFx.dryWet = Math.min(1, Math.max(0, v / 100)); })}
 					/>
 				</Section>
 				<Section id="studio-routing" title="ルーティング">
-					<Note>出力→入力割当は正規。循環時のみ警告し実効ゲイン-12dB上限。割当保持、ミュートで停止。自アプリ音は除外。</Note>
+					<Note>俯瞰表示。並行ルートは全て表示し、ゲイン編集で有効化・ミュート解除しない。出力→入力割当は正規。循環時のみ警告し実効ゲイン-12dB上限。割当保持。自アプリ音は除外。</Note>
 					{loopRoutes.map(({route, path}) => (
 						<p key={route.id} className={styles.alert} role="alert">
 							⚠ フィードバック循環: {path}（割当保持・実効ゲイン上限{FEEDBACK_LOOP_GAIN_CAP_DB}dB、保存値{' '}
 							{route.gainDb}dB）{' '}
-							<Btn onClick={() => upsertRoute(route.fromId, route.toId, {muted: true})}>
+							<Btn onClick={() => patchRoute(route.id, {muted: true})}>
 								ワンクリックでミュート
 							</Btn>
 						</p>
@@ -1974,32 +2053,63 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 									<tr key={input.id}>
 										<td>{input.name}</td>
 										{matrixOutputs.map((output) => {
-												const route = routeFor(input.id, output.id);
+											const cellRoutes = routesFor(input.id, output.id);
 											return (
 												<td key={output.id}>
-													<label className={styles.checkLabel}>
-														<input
-															type="checkbox"
-															checked={route?.enabled ?? false}
-															onChange={(e) =>
-																upsertRoute(input.id, output.id, {enabled: e.target.checked})
-															}
-														/>
-														送る
-													</label>
-													<input
-														className={styles.matrixGain}
-														type="number"
-														min={-60}
-											max={12}
-														step={0.5}
-											value={route ? route.gainDb : 0}
-											onChange={(e) => {
-												const gainDb = Number.parseFloat(e.target.value);
-												if (!Number.isFinite(gainDb)) return;
-												upsertRoute(input.id, output.id, {enabled: true, gainDb: Math.min(12, Math.max(-60, gainDb))});
-											}}
-													/>
+													{cellRoutes.length === 0 ? (
+														<label className={styles.checkLabel}>
+															<input
+																type="checkbox"
+																checked={false}
+																onChange={(e) => { if (e.target.checked) addRoute(input.id, output.id); }}
+															/>
+															送る
+														</label>
+													) : (
+														<>
+															{cellRoutes.length > 1 && (
+																<span className={styles.matrixBadge} title="並行ルート">×{cellRoutes.length}</span>
+															)}
+															{cellRoutes.map((route) => (
+																<div key={route.id} className={styles.matrixRoute}>
+																	<label className={styles.checkLabel}>
+																		<input
+																			type="checkbox"
+																			checked={route.enabled}
+																			onChange={(e) => patchRoute(route.id, {enabled: e.target.checked})}
+																		/>
+																		送る
+																	</label>
+																	{route.mainOutput && <span className={styles.matrixBadge}>主出力</span>}
+																	{route.preFader && <span className={styles.matrixBadge}>Pre</span>}
+																	<button
+																		type="button"
+																		className={styles.matrixMuteBtn}
+																		aria-pressed={route.muted === true}
+																		title={route.muted ? 'ミュート解除' : 'ミュート'}
+																		onClick={() => patchRoute(route.id, {muted: route.muted !== true})}
+																	>
+																		{route.muted ? 'M ミュート中' : 'M'}
+																	</button>
+																	<input
+																		className={styles.matrixGain}
+																		type="number"
+																		min={-60}
+																		max={12}
+																		step={0.5}
+																		value={route.gainDb}
+																		aria-label={`${input.name} → ${output.name} ゲイン dB`}
+																		onChange={(e) => {
+																			const gainDb = Number.parseFloat(e.target.value);
+																			if (!Number.isFinite(gainDb)) return;
+																			// Gain only: never enable/unmute as a side effect.
+																			patchRoute(route.id, {gainDb: Math.min(12, Math.max(-60, gainDb))});
+																		}}
+																	/>
+																</div>
+															))}
+														</>
+													)}
 												</td>
 											);
 										})}
@@ -2011,11 +2121,12 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 					{profile.sources.map((src, i) => (
 						<div key={src.id} className={styles.row}>
 							<label className={styles.label}>
-								{src.name} トラック名
+								{src.name} 公開トラック名（空欄=表示名{src.deviceName ? `／デバイス: ${src.deviceName}` : ''}）
 								<input
 									className={styles.input}
 									type="text"
-									value={src.trackName || src.name}
+									placeholder={src.name}
+									value={src.trackName}
 									onChange={(e) =>
 										update((draft) => {
 											draft.sources[i]!.trackName = e.target.value;
@@ -2087,7 +2198,7 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 					<NumField label="電源管理の停止猶予 ms" value={settings.powerGraceMs} min={0} max={60000} step={1000} onChange={(v) => setSetting('powerGraceMs', v)} />
 					<NumField label="レイテンシ補正 ms（全体・エンジン実効）" value={settings.latencyCompensationMs} min={0} max={1000} onChange={(v) => setSetting('latencyCompensationMs', v)} />
 					<div className={styles.row}>
-						<Btn onClick={() => void resetSettings()}>設定を初期化</Btn>
+						<Btn onClick={() => void resetSettings()}>送信・マスター・表示設定を初期化</Btn>
 					</div>
 					{msg('settings')}
 				</Section>
@@ -2372,14 +2483,26 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 						onChange={(v) => setSetting('heavyEffectsOff', v)}
 					/>
 					<p className={styles.note} role="status">
-						現在の有効ティア: {TIER_LABELS[displayedTier]}（{settings.sceneWidth}x{settings.sceneHeight} /{' '}
-						{settings.sceneFps}fps / {settings.videoBitrateKbps}kbps / メーター{settings.meterFps}fps）
-						{settings.currentTierReason ? ` — 理由: ${settings.currentTierReason}` : ''}
+						現在の有効ティア: {TIER_LABELS[displayedTier]}（
+						{mainQuality?.sceneWidth ?? settings.sceneWidth}x{mainQuality?.sceneHeight ?? settings.sceneHeight} /{' '}
+						{mainQuality?.sceneFps ?? settings.sceneFps}fps / {mainQuality?.videoBitrateKbps ?? settings.videoBitrateKbps}kbps /
+						メーター{mainQuality?.meterFps ?? settings.meterFps}fps）
+						{mainQuality?.reason || settings.currentTierReason
+							? ` — 理由: ${mainQuality?.reason || settings.currentTierReason}`
+							: ''}
 					</p>
+					<Note>
+						上限として適用: 画面共有・カメラ {mainQuality?.sceneWidth ?? settings.sceneWidth}x
+						{mainQuality?.sceneHeight ?? settings.sceneHeight} / {mainQuality?.sceneFps ?? settings.sceneFps}fps /{' '}
+						{mainQuality?.videoBitrateKbps ?? settings.videoBitrateKbps}kbps、プレビュー{mainQuality?.previewFps ?? '-'}fps、
+						simulcast {mainQuality?.simulcastLayers ?? '-'}層、アニメーション
+						{mainQuality?.animationsEnabled === false ? 'オフ' : 'オン'}（設定値は書き換えず、使用時に上限で抑えます）
+					</Note>
 					{loadSample && tierSelection === 'auto' && !settings.qualityTierLocked && (
 						<Note>
-							負荷サンプル: CPU {loadSample.cpuPercent}% / メモリ圧迫{' '}
-							{Math.round(loadSample.memoryPressure01 * 100)}% / RSS {loadSample.rssMB}MB（5秒毎。85%超×3で降格、低負荷×10で回復）
+							負荷サンプル: CPU {loadSample.cpuPercent}%（システム全体 {loadSample.systemCpuPercent ?? '-'}% / アプリ全体{' '}
+							{loadSample.appTreeCpuPercent ?? '-'}%）/ メモリ圧迫{' '}
+							{Math.round(loadSample.memoryPressure01 * 100)}% / RSS {loadSample.rssMB}MB（自動降格・回復は本体側で判定）
 						</Note>
 					)}
 					<div className={styles.row}>
