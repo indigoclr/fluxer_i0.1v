@@ -27,6 +27,9 @@ describe('master latency readout', () => {
 		expect(lines.headline).toBe('約 35ms');
 		expect(lines.pluginLine).toBe('PLG   2.7 補正   2.7');
 		expect(lines.measuredLine).toBe('実測 CAP   7.5ms');
+		// Narrow variants keep the same fixed-width digits.
+		expect(lines.pluginLineCompact).toBe('P  2.7 C  2.7');
+		expect(lines.measuredLineCompact).toBe('CAP  7.5ms');
 		expect(lines.detail).toContain('プラグイン内訳 EQ 2.7ms');
 		expect(lines.detail).toContain('ティック遅れ最大0.4ms');
 	});
@@ -35,6 +38,8 @@ describe('master latency readout', () => {
 		const lines = masterLatencyLines(null);
 		expect(lines.headline).toBe('約---ms');
 		expect(lines.measuredLine).toContain('--.-');
+		expect(lines.pluginLineCompact).toBe('P --.- C --.-');
+		expect(lines.measuredLineCompact).toBe('CAP --.-ms');
 		expect(lines.detail).toContain('未取得');
 	});
 });
