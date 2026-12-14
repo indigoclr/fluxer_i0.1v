@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import {Routes} from '@app/app/Routes';
 import {ClientInfo} from '@app/features/app/components/dialogs/components/ClientInfo';
 import {LogoutModal} from '@app/features/app/components/dialogs/components/LogoutModal';
 import styles from '@app/features/app/components/dialogs/components/MobileSettingsView.module.css';
@@ -15,12 +14,9 @@ import {SETTINGS_FADE_VARIANTS} from '@app/features/app/components/dialogs/share
 import {LongPressable} from '@app/features/app/components/LongPressable';
 import {usePressable} from '@app/features/app/hooks/usePressable';
 import {
-	DONATE_DESCRIPTOR,
 	OPENS_IN_BROWSER_DESCRIPTOR,
 	SETTINGS_DESCRIPTOR,
 	SIGN_OUT_DESCRIPTOR,
-	SUBMIT_FEEDBACK_DESCRIPTOR,
-	WHATS_NEW_DESCRIPTOR,
 } from '@app/features/i18n/utils/CommonMessageDescriptors';
 import {isKeyboardActivationKey} from '@app/features/input/utils/KeyboardUtils';
 import {activateLatestServiceWorker} from '@app/features/platform/types/Versioning';
@@ -34,7 +30,6 @@ import {Spinner} from '@app/features/ui/components/Spinner';
 import {StatusAwareAvatar} from '@app/features/ui/components/StatusAwareAvatar';
 import {ArrowLeftIcon} from '@app/features/ui/icons/DirectionalIcons';
 import {useToastAnchor} from '@app/features/ui/toast/ToastAnchor';
-import {openExternalUrl} from '@app/features/ui/utils/NativeUtils';
 import ApplicationsTabState from '@app/features/user/components/modals/tabs/applications_tab/ApplicationsTabState';
 import userSettingsStyles from '@app/features/user/components/modals/UserSettingsModal.module.css';
 import {getSettingsTabComponent} from '@app/features/user/components/settings_utils/DesktopSettingsTabs';
@@ -63,11 +58,8 @@ import {useLingui} from '@lingui/react/macro';
 import {
 	ArrowClockwiseIcon,
 	ArrowSquareOutIcon,
-	ChatCircleDotsIcon,
-	HandHeartIcon,
 	type IconWeight,
 	SignOutIcon,
-	SparkleIcon,
 } from '@phosphor-icons/react';
 import {clsx} from 'clsx';
 import {AnimatePresence, motion} from 'framer-motion';
@@ -420,9 +412,6 @@ const MobileSettingsList = observer(
 		const handleLogout = useCallback(() => {
 			ModalCommands.push(modal(() => <LogoutModal data-flx="app.mobile-settings-view.handle-logout.logout-modal" />));
 		}, []);
-		const patchNotesUrl = Routes.patchNotes();
-		const feedbackUrl = Routes.feedback();
-		const donateUrl = Routes.donate();
 		const categories = Object.entries(mobileVisibleTabs);
 		const lastCategoryIndex = categories.length - 1;
 		return (
@@ -489,45 +478,6 @@ const MobileSettingsList = observer(
 									</div>
 								);
 							})}
-							{categoryIndex === lastCategoryIndex && patchNotesUrl && (
-								<>
-									<MobileSettingsActionItem
-										icon={SparkleIcon}
-										iconWeight="fill"
-										label={i18n._(WHATS_NEW_DESCRIPTOR)}
-										onClick={() => void openExternalUrl(patchNotesUrl)}
-										external={true}
-										data-flx="app.mobile-settings-view.mobile-settings-list.mobile-settings-action-item.whats-new"
-									/>
-									<div className={styles.divider} data-flx="app.mobile-settings-view.mobile-settings-list.divider--2" />
-								</>
-							)}
-							{categoryIndex === lastCategoryIndex && feedbackUrl && (
-								<>
-									<MobileSettingsActionItem
-										icon={ChatCircleDotsIcon}
-										iconWeight="fill"
-										label={i18n._(SUBMIT_FEEDBACK_DESCRIPTOR)}
-										onClick={() => void openExternalUrl(feedbackUrl)}
-										external={true}
-										data-flx="app.mobile-settings-view.mobile-settings-list.mobile-settings-action-item.submit-feedback"
-									/>
-									<div className={styles.divider} data-flx="app.mobile-settings-view.mobile-settings-list.divider--3" />
-								</>
-							)}
-							{categoryIndex === lastCategoryIndex && donateUrl && (
-								<>
-									<MobileSettingsActionItem
-										icon={HandHeartIcon}
-										iconWeight="fill"
-										label={i18n._(DONATE_DESCRIPTOR)}
-										onClick={() => void openExternalUrl(donateUrl)}
-										external={true}
-										data-flx="app.mobile-settings-view.mobile-settings-list.mobile-settings-action-item.donate"
-									/>
-									<div className={styles.divider} data-flx="app.mobile-settings-view.mobile-settings-list.divider--4" />
-								</>
-							)}
 							{categoryIndex === lastCategoryIndex && (
 								<MobileSettingsDangerItem
 									icon={SignOutIcon}
