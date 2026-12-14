@@ -2,13 +2,10 @@
 
 import {GenericErrorModal} from '@app/features/app/components/alerts/GenericErrorModal';
 import RuntimeConfig from '@app/features/app/state/RuntimeConfig';
-import {
-	START_VIDEO_CALL_DESCRIPTOR,
-	START_VOICE_CALL_DESCRIPTOR,
-} from '@app/features/i18n/utils/CommonMessageDescriptors';
+import {START_VOICE_CALL_DESCRIPTOR} from '@app/features/i18n/utils/CommonMessageDescriptors';
 import {Logger} from '@app/features/platform/utils/AppLogger';
 import type {ContextMenuActionEvent} from '@app/features/ui/action_menu/ContextMenu';
-import {RingIcon, StopRingingIcon, VideoCallIcon, VoiceCallIcon} from '@app/features/ui/action_menu/ContextMenuIcons';
+import {RingIcon, StopRingingIcon, VoiceCallIcon} from '@app/features/ui/action_menu/ContextMenuIcons';
 import styles from '@app/features/ui/action_menu/items/MenuItems.module.css';
 import {MenuItem} from '@app/features/ui/action_menu/MenuItem';
 import * as ModalCommands from '@app/features/ui/commands/ModalCommands';
@@ -56,7 +53,7 @@ export const StartVoiceCallMenuItem: React.FC<StartVoiceCallMenuItemProps> = obs
 	const handleStartVoiceCall = useCallback(
 		async (event: ContextMenuActionEvent) => {
 			onClose();
-			await CallUtils.startCallWithUser(i18n, user.id, CallUtils.getCallStartRequestOptions(event, {kind: 'voice'}));
+			await CallUtils.startCallWithUser(i18n, user.id, CallUtils.getCallStartRequestOptions(event));
 		},
 		[i18n, onClose, user.id],
 	);
@@ -75,39 +72,6 @@ export const StartVoiceCallMenuItem: React.FC<StartVoiceCallMenuItemProps> = obs
 			data-flx="ui.action-menu.items.call-menu-items.start-voice-call-menu-item.menu-item.start-voice-call"
 		>
 			{i18n._(START_VOICE_CALL_DESCRIPTOR)}
-		</MenuItem>
-	);
-});
-
-interface StartVideoCallMenuItemProps {
-	user: User;
-	onClose: () => void;
-}
-
-export const StartVideoCallMenuItem: React.FC<StartVideoCallMenuItemProps> = observer(({user, onClose}) => {
-	const {i18n} = useLingui();
-	const handleStartVideoCall = useCallback(
-		async (event: ContextMenuActionEvent) => {
-			onClose();
-			await CallUtils.startCallWithUser(i18n, user.id, CallUtils.getCallStartRequestOptions(event, {kind: 'video'}));
-		},
-		[i18n, onClose, user.id],
-	);
-	if (RuntimeConfig.directMessagesDisabled) {
-		return null;
-	}
-	if (user.bot || hasActiveDirectCallWithUser(user.id)) {
-		return null;
-	}
-	return (
-		<MenuItem
-			icon={
-				<VideoCallIcon data-flx="ui.action-menu.items.call-menu-items.start-video-call-menu-item.video-call-icon" />
-			}
-			onClick={handleStartVideoCall}
-			data-flx="ui.action-menu.items.call-menu-items.start-video-call-menu-item.menu-item.start-video-call"
-		>
-			{i18n._(START_VIDEO_CALL_DESCRIPTOR)}
 		</MenuItem>
 	);
 });
