@@ -100,6 +100,11 @@ const PTT_DESCRIPTOR = msg({
 	comment: 'Settings search synonym. Used to match this term when the user types it in the settings search bar.',
 });
 
+const PUSH_TO_TALK_SOUND_DESCRIPTOR = msg({
+	message: 'Push-to-talk sound',
+	comment: 'Settings search synonym. Used to match this term when the user types it in the settings search bar.',
+});
+
 const VOICE_ACTIVATION_DESCRIPTOR = msg({
 	message: 'Voice activation',
 	comment: 'Settings search synonym. Used to match this term when the user types it in the settings search bar.',
@@ -252,6 +257,7 @@ export const voiceVideoSections = [
 			BOOST_DESCRIPTOR,
 			PUSH_TO_TALK_DESCRIPTOR,
 			PTT_DESCRIPTOR,
+			PUSH_TO_TALK_SOUND_DESCRIPTOR,
 			RELEASE_DELAY_DESCRIPTOR,
 			VOICE_ACTIVATION_DESCRIPTOR,
 			ACTIVITY_THRESHOLD_DESCRIPTOR,
