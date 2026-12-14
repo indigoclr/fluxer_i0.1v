@@ -20,7 +20,6 @@ import FavoritesRollout from '@app/features/favorites/state/FavoritesRollout';
 import {favoritesGifEntries} from '@app/features/favorites/utils/FavoriteTargets';
 import {FAVORITES_DESCRIPTOR} from '@app/features/i18n/utils/CommonMessageDescriptors';
 import AttachmentUrlRefresher from '@app/features/messaging/state/AttachmentUrlRefresher';
-import QuickSwitcher from '@app/features/search/state/QuickSwitcher';
 import {remFromPx} from '@app/features/theme/layout/RemFromPx';
 import {getAppRemScale} from '@app/features/ui/utils/AppZoomUtils';
 import {msg} from '@lingui/core/macro';
@@ -154,7 +153,7 @@ export const GifPickerGrid = observer(
 				viewportHeight={viewportHeight}
 				scrollTop={scrollTop}
 				onContentSizeChange={onContentSizeChange}
-				checkSuspension={() => QuickSwitcher.isOpen}
+				checkSuspension={() => false}
 				onSelectItemKey={(key) => {
 					handleSelectByKey(key);
 				}}
