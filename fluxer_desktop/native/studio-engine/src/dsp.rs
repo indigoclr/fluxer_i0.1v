@@ -1210,6 +1210,8 @@ pub struct Strip {
     pub gain_db: f32,
     pub pan: f32,
     pub muted: bool,
+    /// Track off/inactive: silent incl. pre-fader sends, distinct from mute.
+    pub inactive: bool,
     pub solo: bool,
     /// Solo Safe: stays audible while other strips are soloed.
     pub solo_safe: bool,
@@ -1228,6 +1230,7 @@ impl Default for Strip {
             gain_db: 0.0,
             pan: 0.0,
             muted: false,
+            inactive: false,
             solo: false,
             solo_safe: false,
             preamp_percent: 100.0,
@@ -1253,7 +1256,7 @@ pub fn apply_preamp(block: &mut [f32], preamp_percent: f32) {
 
 /// Apply strip gain/pan/mute/solo into `out` (additive mix).
 pub fn mix_strip(strip: &Strip, any_solo: bool, input: &[f32], out: &mut [f32]) {
-    if strip.muted || (any_solo && !strip.solo && !strip.solo_safe) {
+    if strip.inactive || strip.muted || (any_solo && !strip.solo && !strip.solo_safe) {
         return;
     }
     let gain = db_to_gain(strip.gain_db);
