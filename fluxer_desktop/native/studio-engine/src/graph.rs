@@ -387,7 +387,7 @@ impl MixerGraph {
         voice_send_muted: bool,
     ) -> GraphOutput {
         let mut output = GraphOutput::default();
-        self.evaluate_into(config, inputs, preamp_applied, voice_send_muted, false, &mut output);
+        self.evaluate_into(config, inputs, preamp_applied, voice_send_muted, &[], &mut output);
         output
     }
 
@@ -402,7 +402,7 @@ impl MixerGraph {
         inputs: &HashMap<String, Vec<f32>>,
         preamp_applied: &[&str],
         voice_send_muted: bool,
-        suppress_share_origin: bool,
+        suppress_source_ids: &[String],
         output: &mut GraphOutput,
     ) {
         let plan = self.plan_for(config, inputs);
@@ -432,17 +432,16 @@ impl MixerGraph {
             plan: &GraphPlan,
             index: usize,
             voice_send_muted: bool,
-            suppress_share_origin: bool,
+            suppress_source_ids: &[String],
             post_taps: &'a HashMap<String, Vec<f32>>,
             prev_post: &'a HashMap<String, Vec<f32>>,
         ) -> Option<(&'a [f32], f32, PanMatrix)> {
             let route = &plan.routes[index];
             // Direct share/screen audio is sounding outside the
-            // mixer: share-origin sends stay out of every bus and
-            // master subset (assignments preserved, reversible).
-            if suppress_share_origin
-                && (route.from_id == "daw-share" || route.from_id.starts_with("daw-share-"))
-            {
+            // mixer: sends from the same designated output stay
+            // out of every bus and master subset (assignments
+            // preserved, reversible; other inputs keep sounding).
+            if suppress_source_ids.iter().any(|id| id == &route.from_id) {
                 return None;
             }
             let gain_db = plan.gains.get(index).copied().flatten()?;
@@ -477,7 +476,7 @@ impl MixerGraph {
                     continue;
                 }
                 if let Some((signal, gain, pan)) =
-                    route_signal(&plan, index, voice_send_muted, suppress_share_origin, &self.post_taps, &self.prev_post)
+                    route_signal(&plan, index, voice_send_muted, suppress_source_ids, &self.post_taps, &self.prev_post)
                 {
                     add_scaled(&mut input, signal, gain, pan);
                 }
@@ -503,7 +502,7 @@ impl MixerGraph {
                 continue;
             }
             if let Some((signal, gain, pan)) =
-                route_signal(&plan, index, voice_send_muted, suppress_share_origin, &self.post_taps, &self.prev_post)
+                route_signal(&plan, index, voice_send_muted, suppress_source_ids, &self.post_taps, &self.prev_post)
             {
                 // Unset MasterIN routes (destination "") send
                 // nowhere; every other destination route is a
@@ -751,13 +750,13 @@ mod tests {
         let mut graph = MixerGraph::new();
         let mut out = GraphOutput::default();
         let loud = HashMap::from([("voice-mic".to_string(), block(0.5))]);
-        graph.evaluate_into(&cfg, &loud, &["voice-mic"], false, false, &mut out);
+        graph.evaluate_into(&cfg, &loud, &["voice-mic"], false, &[], &mut out);
         assert!((out.master_destinations["fluxer-live"][0] - 0.5).abs() < 1e-6);
         let buffer_ptr = out.master_destinations["fluxer-live"].as_ptr();
         // Silent next block into the same scratch: no residue from
         // the loud block, and the buffer allocation is reused.
         let silent = HashMap::from([("voice-mic".to_string(), block(0.0))]);
-        graph.evaluate_into(&cfg, &silent, &["voice-mic"], false, false, &mut out);
+        graph.evaluate_into(&cfg, &silent, &["voice-mic"], false, &[], &mut out);
         assert!(out.master_destinations["fluxer-live"].iter().all(|sample| *sample == 0.0));
         assert!(out.node_outputs["live-bus"].iter().all(|sample| *sample == 0.0));
         assert_eq!(out.master_destinations["fluxer-live"].as_ptr(), buffer_ptr);
@@ -768,7 +767,7 @@ mod tests {
             "strips": [{"sourceId":"voice-mic","gainDb":0}],
             "routes": [{"id":"a","fromId":"voice-mic","toId":"fluxer-voice","enabled":true,"gainDb":0}]
         }));
-        graph.evaluate_into(&cfg, &loud, &["voice-mic"], false, false, &mut out);
+        graph.evaluate_into(&cfg, &loud, &["voice-mic"], false, &[], &mut out);
         assert!(!out.node_outputs.contains_key("live-bus"));
         assert!((out.master_destinations["fluxer-voice"][0] - 0.5).abs() < 1e-6);
     }
@@ -818,7 +817,7 @@ mod tests {
 
     #[test]
     fn voice_send_mute_gates_send_destinations_not_monitor_cue() {
-        // Mute/PTT: voice must not reach Voice/Live (hence not
+        // Voice mute (not PTT): voice must not reach Voice/Live (hence not
         // Discord via Master OUT), directly or through a bus;
         // the Monitor cue through the master stays audible.
         let cfg = config(json!({
@@ -879,10 +878,11 @@ mod tests {
 
     #[test]
     fn direct_share_audio_suppresses_share_origin_in_master() {
-        // Share/screen audio sounds direct outside the mixer:
-        // daw-share* sends (incl. through a bus) stay out of every
-        // master subset, other audio still reaches Master OUT,
-        // and assignments sound again when direct stops.
+        // Designated-output audio sounds direct outside the
+        // mixer: that output's sends (incl. through a bus) stay
+        // out of every master subset, other audio still reaches
+        // Master OUT, and assignments sound again when direct
+        // stops.
         let cfg = config(json!({
             "buses": [{"id":"live-bus","gainDb":0}],
             "routes": [
@@ -899,10 +899,20 @@ mod tests {
         ]);
         let mut graph = MixerGraph::new();
         let mut out = GraphOutput::default();
-        graph.evaluate_into(&cfg, &inputs, &["voice-mic"], false, true, &mut out);
+        // Only the designated output's own sends are suppressed:
+        // daw-share stays out, the other input (daw-share-2)
+        // still reaches Master OUT through the mixer.
+        graph.evaluate_into(
+            &cfg,
+            &inputs,
+            &["voice-mic"],
+            false,
+            &["daw-share".to_string()],
+            &mut out,
+        );
         assert!((out.master_destinations["fluxer-voice"][0] - 0.5).abs() < 1e-6);
-        assert_eq!(out.master_destinations["fluxer-live"][0], 0.0);
-        graph.evaluate_into(&cfg, &inputs, &["voice-mic"], false, false, &mut out);
+        assert!((out.master_destinations["fluxer-live"][0] - 0.25).abs() < 1e-6);
+        graph.evaluate_into(&cfg, &inputs, &["voice-mic"], false, &[], &mut out);
         assert!((out.master_destinations["fluxer-live"][0] - 0.5).abs() < 1e-6);
     }
 
