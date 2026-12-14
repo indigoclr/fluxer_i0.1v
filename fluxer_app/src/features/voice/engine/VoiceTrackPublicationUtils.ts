@@ -5,6 +5,7 @@ import {
 	type VoiceTrackSource,
 	VoiceTrackSource as VoiceTrackSourceValue,
 } from '@app/features/voice/engine/VoiceTrackSource';
+import {isStudioBridgeTrack} from '@app/features/voice/studio/StudioBridgeTracks';
 import type {LocalParticipant, LocalTrack, LocalTrackPublication} from 'livekit-client';
 import {ParticipantEvent} from 'livekit-client';
 
@@ -79,7 +80,19 @@ export function getLocalScreenShareVideoPublications(
 export function getLocalScreenShareAudioPublications(
 	participant: LocalParticipantWithTrackPublications,
 ): Array<LocalTrackPublication> {
-	return getLocalTrackPublicationsBySource(participant, VoiceTrackSourceValue.ScreenShareAudio);
+	// The studio post-master Mix track shares the ScreenShareAudio
+	// source but is call audio, not share audio: share stop/cap/
+	// mute/snapshot handling must never touch it.
+	return getLocalTrackPublicationsBySource(participant, VoiceTrackSourceValue.ScreenShareAudio).filter(
+		(publication) => !isStudioBridgeTrack(getLocalPublicationMediaStreamTrack(publication)),
+	);
+}
+
+/** First real share-audio publication (never the studio master). */
+export function getPrimaryLocalScreenShareAudioPublication(
+	participant: LocalParticipantWithTrackPublications,
+): LocalTrackPublication | undefined {
+	return getLocalScreenShareAudioPublications(participant)[0];
 }
 
 export function getLocalScreenSharePublications(
@@ -136,7 +149,11 @@ async function enforceSinglePublicationForSource(
 		stopOnUnpublish?: boolean;
 	} = {},
 ): Promise<LocalMediaPublicationCapResult> {
-	const publications = getLocalTrackPublicationsBySource(participant, source);
+	// Studio bridge tracks (post-master call audio) are never
+	// capped away by share/camera handling.
+	const publications = getLocalTrackPublicationsBySource(participant, source).filter(
+		(publication) => !isStudioBridgeTrack(getLocalPublicationMediaStreamTrack(publication)),
+	);
 	const primary = choosePrimaryLocalPublication(publications, options.preferredPublication);
 	const duplicates = primary ? publications.filter((publication) => publication !== primary) : publications;
 	const result: LocalMediaPublicationCapResult = {
@@ -234,6 +251,11 @@ export function selectLocalMediaPublicationsForConnectionRepublish(
 		VoiceTrackSourceValue.ScreenShareAudio,
 	]);
 	for (const publication of publications) {
+		// Studio bridge restarts with fresh tracks on the new room;
+		// never republish (or let it consume the share-audio slot).
+		if (isStudioBridgeTrack(getLocalPublicationMediaStreamTrack(publication))) {
+			continue;
+		}
 		const source = asVoiceTrackSource(publication.source);
 		if (!cappedSources.has(source)) {
 			selected.push(publication);
