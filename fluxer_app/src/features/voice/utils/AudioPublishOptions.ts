@@ -76,14 +76,6 @@ export const SCREEN_SHARE_AUDIO_PUBLISH_OPTIONS: TrackPublishOptions = {
  * track source exists server-side. Do not wire this into the mic path:
  * forceStereo/DTX-off on the voice track would change call behaviour.
  */
-export const STUDIO_MIX_CAPTURE_CONSTRAINTS = {
-	channelCount: 2,
-	sampleRate: 48000,
-	echoCancellation: false,
-	noiseSuppression: false,
-	autoGainControl: false,
-} as const satisfies MediaTrackConstraints;
-
 /** Shape mirrors the relevant StudioSettings fields (fluxer_desktop). */
 export interface StudioMixPublishSettings {
 	readonly musicPreset?: boolean;
