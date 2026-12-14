@@ -1763,3 +1763,15 @@ Windows実機・実プラグイン・実Discord確認は未了。ビルド成功
 - PTT: Windows既定は右Ctrl（左と区別、既存割当・明示クリア保持、復元可）。ON/OFFはFluxer/Discord共有・両面同期。SEは生成トーン・ローカル選択出力のみ・送信/マスター非経由、設定トグル（既定ON）＋音量（既定35%）、重なり防止。
 - 形骸削除: トレイ一式（強制falseで操作不能）、死にモジュール/IPC/プロファイル項目/CSS/export、未配線エンジン設定、plugin-crashed死にイベント（クラッシュ犯人特定は再起動＋ストライクへ配線）。維持: フリーズ/プリセット/セルフ・ステレオテスト/エディタ位置/品質手動ロック/演出オフ。
 - 状態: 実装済み（単体テスト・desktop型検査・Rustテスト）、ビルド/Windows実機/実Discord確認は未了。ビルド成功をもって解消扱いしない。
+
+### Windowsビルド失敗修正（2026-12-15、run 49401573284）
+
+- 原因: 形骸削除で `ColorSystemPalette` の `BRAND_PRESSED_RATIO` と
+  `brandTintMix` を未使用exportとして削除したが、ビルド時コード生成
+  `fluxer_app/scripts/GenerateColorSystem.ts` が両方をimportするため、
+  x64/arm64とも「Build unpacked app」でmissing-exportエラーになった。
+- 修正: 両exportを元の値・式（90、rest/hoverのcolor-mix）で復元し、
+  コード生成専用である旨をコメント明記。回帰テスト
+  `ColorSystemPalette.test.ts` を追加。形骸削除では実行時importだけでなく
+  `scripts/` 等のコード生成・ビルド時参照も確認すること。
+- 状態: 実装済み（単体テスト）、再ビルド・Windows実機確認は未了。
