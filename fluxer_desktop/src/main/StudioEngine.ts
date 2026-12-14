@@ -6,7 +6,6 @@ import {dirname, join} from 'node:path';
 import {createChildLogger} from '@electron/common/Logger';
 import {IDLE_ACTIVITY, type ActivityState} from '@electron/studio/Activity';
 import {isBuiltinSlot, type StudioProfile} from '@electron/studio/Types';
-import {vst3BlacklistKey} from '@electron/studio/Vst3Host';
 import {lowSpecHooks, type QualityTier} from '@electron/studio/QualityTier';
 import {app} from 'electron';
 
@@ -134,8 +133,8 @@ export interface StudioEngineCallbacks {
 	/** Every parsed engine event, for UI/logging. */
 	readonly onEvent?: (event: StudioEngineEvent) => void;
 	/**
-	 * Slots that must be blacklisted (plugin crashed, failed to load, or
-	 * the engine died before confirming them loaded). Return the updated
+	 * Slots that must be blacklisted (confirmed plugin crash only:
+	 * a plugin-crashed event naming the slot). Return the updated
 	 * profile so a restart configures without the blacklisted slots.
 	 */
 	readonly onBlacklistSlots?: (
@@ -456,17 +455,10 @@ export class StudioEngine {
 				error: 'このスロットは無効化（アンロード）されています。再有効化してからエディタを開いてください。',
 			};
 		}
-		if (
-			slot != null &&
-			this.profile != null &&
-			(this.profile.vst3Blacklist.includes(vst3BlacklistKey(slot)) ||
-				(slot.classId != null && this.profile.vst3Blacklist.includes(slot.classId)))
-		) {
-			return {
-				ok: false,
-				error: 'このプラグインはブラックリストに入っています。解除してからエディタを開いてください。',
-			};
-		}
+		// Explicit editor open is a user retry: a blacklist entry must
+		// never block it (StudioIpc clears the entry + reconfigures
+		// before this call; a stale entry here is ignored for the
+		// editor path and the engine loads the slot on demand).
 		if (this.child == null) {
 			if (this.restartTimer != null) {
 				return {ok: false, error: 'エンジン再起動待ちのため、少し待ってから開いてください。'};
@@ -674,42 +666,15 @@ export class StudioEngine {
 			}
 			return;
 		}
-		// Unexpected exit while wanted. Slots that were enabled but never
-		// confirmed loaded are the prime suspects (a crash during plugin
-		// load cannot name the slot), so blacklist them and restart
-		// without them. Confirmed-loaded slots are left alone.
+		// Unexpected exit while wanted. An engine exit cannot name a
+		// culprit slot, so it is NOT a confirmed plugin crash: never
+		// persist a blacklist from unconfirmed slots (that falsely
+		// blacklisted every enabled plugin, incl. Waves, and blocked
+		// their editors). Only a plugin-crashed event naming a slot
+		// blacklists. Restart with backoff; budget stops crash loops.
 		const reason = `studio-engine が予期せず終了しました (code=${code ?? 'null'}, signal=${signal ?? 'null'})`;
 		this.lastError = reason;
 		logger.warn('Studio engine exited unexpectedly', {code, signal, restartCount: this.restartCount});
-		const profile = this.profile;
-		// The chain is only loaded while voice capture is needed
-		// (call or monitor UI, voice track not off). Crashes during
-		// share/Discord-only activity must not blacklist plugins
-		// that were never loaded. Bypassed slots ARE loaded, so a
-		// bypassed plugin crashing on load is a suspect too.
-		const voiceStripInactive =
-			profile?.strips.find((strip) => strip.sourceId === 'voice-mic')?.inactive === true;
-		const chainLoaded =
-			(this.activity.inCall || this.activity.studioUiVisible) && !voiceStripInactive;
-		if (profile != null && chainLoaded) {
-			const blacklist = new Set(profile.vst3Blacklist);
-			const unconfirmed = profile.voiceFx.vst3Slots
-				.filter(
-					(slot) =>
-						// Built-ins cannot crash on load and are never blacklisted.
-						!isBuiltinSlot(slot) &&
-						slot.enabled &&
-						!blacklist.has(vst3BlacklistKey(slot)) &&
-						!(slot.classId != null && blacklist.has(slot.classId)) &&
-						!(slot.classId == null && blacklist.has(slot.path)) &&
-						!this.confirmedLoadedSlotIds.has(slot.id),
-				)
-				.map((slot) => slot.id);
-			if (unconfirmed.length > 0) {
-				const updated = this.callbacks.onBlacklistSlots?.(unconfirmed, reason);
-				if (updated != null) this.profile = updated;
-			}
-		}
 		if (this.restartCount >= MAX_RESTARTS) {
 			this.lastError = `${reason} 再起動上限（${MAX_RESTARTS}回）に達したため停止しました。通話・共有を再開すると再試行します。`;
 			logger.warn('Studio engine restart budget exhausted');
@@ -790,22 +755,25 @@ export class StudioEngine {
 					this.confirmedLoadedSlotIds.add(slot.slotId);
 				}
 				break;
-			case 'plugin-crashed':
 			case 'load-failed': {
-				const reason =
-					event.type === 'plugin-crashed'
-						? `プラグインがクラッシュしました: ${event.reason}`
-						: `プラグインの読み込みに失敗しました: ${event.reason}`;
+				// Load/scan/licence failure is not a confirmed crash:
+				// show the reason, pass dry for that slot, and keep it
+				// selectable/retryable. Never blacklist from here.
+				const reason = `プラグインの読み込みに失敗しました: ${event.reason}（再試行できます）`;
+				this.lastError = reason;
+				logger.warn('Studio engine plugin load failed (not blacklisted)', {slotId: event.slotId, reason: event.reason});
+				break;
+			}
+			case 'plugin-crashed': {
+				// Confirmed crash naming the slot: the only blacklist path.
+				const reason = `プラグインがクラッシュしました: ${event.reason}`;
 				this.lastError = reason;
 				logger.warn('Studio engine plugin failure', {slotId: event.slotId, reason: event.reason});
-				// Built-in inserts fail impossible-by-construction and are
-				// never blacklisted, even if an engine build reports one.
 				const failedSlot = this.profile?.voiceFx.vst3Slots.find((slot) => slot.id === event.slotId);
 				if (event.slotId.length > 0 && !isBuiltinSlot(failedSlot)) {
 					const updated = this.callbacks.onBlacklistSlots?.([event.slotId], reason);
 					if (updated != null) {
 						this.profile = updated;
-						// Reconfigure so the slot is bypassed from now on.
 						this.sendConfigure();
 					}
 				}
