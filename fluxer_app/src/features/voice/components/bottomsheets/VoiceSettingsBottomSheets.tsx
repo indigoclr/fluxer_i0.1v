@@ -10,7 +10,6 @@ import {
 	MembersIcon,
 	OutputDeviceIcon,
 	SettingsIcon,
-	VideoSettingsIcon,
 } from '@app/features/ui/action_menu/ContextMenuIcons';
 import * as ModalCommands from '@app/features/ui/commands/ModalCommands';
 import {modal} from '@app/features/ui/commands/ModalCommands';
@@ -20,7 +19,6 @@ import {formatRoundedPercentage} from '@app/features/ui/utils/PercentageFormatti
 import {getFormattingLocale} from '@app/features/user/utils/LocaleUtils';
 import * as VoiceCallLayoutCommands from '@app/features/voice/commands/VoiceCallLayoutCommands';
 import * as VoiceSettingsCommands from '@app/features/voice/commands/VoiceSettingsCommands';
-import {CameraPreviewModalInRoom} from '@app/features/voice/components/modals/CameraPreviewModal';
 import MediaEngine, {useMediaEngineVersion} from '@app/features/voice/engine/MediaEngineFacade';
 import VoiceCallLayout from '@app/features/voice/state/VoiceCallLayout';
 import VoiceSettings from '@app/features/voice/state/VoiceSettings';
@@ -34,24 +32,13 @@ import {
 	VOICE_OUTPUT_VOLUME_DESCRIPTOR,
 	VOICE_UNDEAFEN_DESCRIPTOR,
 } from '@app/features/voice/utils/VoiceMessageDescriptors';
-import {
-	VIDEO_SETTINGS_DESCRIPTOR,
-	VOICE_SETTINGS_DESCRIPTOR,
-} from '@app/features/voice/utils/VoiceSharedMessageDescriptors';
+import {VOICE_SETTINGS_DESCRIPTOR} from '@app/features/voice/utils/VoiceSharedMessageDescriptors';
 import {VOICE_VOLUME_MAX_PERCENT} from '@app/features/voice/utils/VoiceVolumeUtils';
 import {msg} from '@lingui/core/macro';
 import {useLingui} from '@lingui/react/macro';
 import {observer} from 'mobx-react-lite';
 import type React from 'react';
 
-const CAMERA_DEVICE_DESCRIPTOR = msg({
-	message: 'Camera device',
-	comment: 'Section header in the mobile video settings bottom sheet. Picks the camera device.',
-});
-const PREVIEW_CAMERA_DESCRIPTOR = msg({
-	message: 'Preview camera',
-	comment: 'Button label in the mobile video settings bottom sheet. Opens the camera preview.',
-});
 
 const GRID_VIEW_DESCRIPTOR = msg({
 	message: 'Grid view',
@@ -103,7 +90,7 @@ export const VoiceAudioSettingsBottomSheet: React.FC<VoiceAudioSettingsBottomShe
 				modal(
 					() => (
 						<UserSettingsModal
-							initialTab="voice_video"
+							initialTab="studio"
 							data-flx="voice.voice-settings-bottom-sheets.handle-open-voice-settings.user-settings-modal"
 						/>
 					),
@@ -127,7 +114,7 @@ export const VoiceAudioSettingsBottomSheet: React.FC<VoiceAudioSettingsBottomShe
 						modal(
 							() => (
 								<UserSettingsModal
-									initialTab="voice_video"
+									initialTab="studio"
 									data-flx="voice.voice-settings-bottom-sheets.on-click.user-settings-modal"
 								/>
 							),
@@ -150,7 +137,7 @@ export const VoiceAudioSettingsBottomSheet: React.FC<VoiceAudioSettingsBottomShe
 						modal(
 							() => (
 								<UserSettingsModal
-									initialTab="voice_video"
+									initialTab="studio"
 									data-flx="voice.voice-settings-bottom-sheets.on-click.user-settings-modal--2"
 								/>
 							),
@@ -225,105 +212,6 @@ export const VoiceAudioSettingsBottomSheet: React.FC<VoiceAudioSettingsBottomShe
 				onClose={onClose}
 				groups={menuGroups}
 				data-flx="voice.voice-settings-bottom-sheets.voice-audio-settings-bottom-sheet.menu-bottom-sheet"
-			/>
-		);
-	},
-);
-
-interface VoiceCameraSettingsBottomSheetProps {
-	isOpen: boolean;
-	onClose: () => void;
-}
-
-export const VoiceCameraSettingsBottomSheet: React.FC<VoiceCameraSettingsBottomSheetProps> = observer(
-	({isOpen, onClose}) => {
-		const {i18n} = useLingui();
-		const handlePreviewCamera = () => {
-			ModalCommands.pushAfterBottomSheetClose(
-				onClose,
-				modal(() => (
-					<CameraPreviewModalInRoom data-flx="voice.voice-settings-bottom-sheets.handle-preview-camera.camera-preview-modal-in-room" />
-				)),
-			);
-		};
-		const handleOpenVideoSettings = () => {
-			ModalCommands.pushAfterBottomSheetClose(
-				onClose,
-				modal(
-					() => (
-						<UserSettingsModal
-							initialTab="voice_video"
-							data-flx="voice.voice-settings-bottom-sheets.handle-open-video-settings.user-settings-modal"
-						/>
-					),
-					'user-settings',
-				),
-			);
-		};
-		const menuGroups: Array<MenuGroupType> = [];
-		const cameraItems = [
-			{
-				icon: (
-					<VideoSettingsIcon
-						className={sharedStyles.icon}
-						data-flx="voice.voice-settings-bottom-sheets.voice-camera-settings-bottom-sheet.video-settings-icon"
-					/>
-				),
-				label: i18n._(CAMERA_DEVICE_DESCRIPTOR),
-				onClick: () => {
-					ModalCommands.pushAfterBottomSheetClose(
-						onClose,
-						modal(
-							() => (
-								<UserSettingsModal
-									initialTab="voice_video"
-									data-flx="voice.voice-settings-bottom-sheets.on-click.user-settings-modal--3"
-								/>
-							),
-							'user-settings',
-						),
-					);
-				},
-			},
-		];
-		menuGroups.push({
-			items: cameraItems,
-		});
-		const cameraActions = [
-			{
-				icon: (
-					<VideoSettingsIcon
-						className={sharedStyles.icon}
-						data-flx="voice.voice-settings-bottom-sheets.voice-camera-settings-bottom-sheet.video-settings-icon--2"
-					/>
-				),
-				label: i18n._(PREVIEW_CAMERA_DESCRIPTOR),
-				onClick: handlePreviewCamera,
-			},
-		];
-		menuGroups.push({
-			items: cameraActions,
-		});
-		menuGroups.push({
-			items: [
-				{
-					icon: (
-						<SettingsIcon
-							className={sharedStyles.icon}
-							data-flx="voice.voice-settings-bottom-sheets.voice-camera-settings-bottom-sheet.settings-icon"
-						/>
-					),
-					label: i18n._(VIDEO_SETTINGS_DESCRIPTOR),
-					onClick: handleOpenVideoSettings,
-				},
-			],
-		});
-		return (
-			<MenuBottomSheet
-				isOpen={isOpen}
-				onClose={onClose}
-				groups={menuGroups}
-				data-flx="voice.voice-settings-bottom-sheets.voice-camera-settings-bottom-sheet.menu-bottom-sheet"
 			/>
 		);
 	},
@@ -426,7 +314,7 @@ export const VoiceMoreOptionsBottomSheet: React.FC<VoiceMoreOptionsBottomSheetPr
 						modal(
 							() => (
 								<UserSettingsModal
-									initialTab="voice_video"
+									initialTab="studio"
 									data-flx="voice.voice-settings-bottom-sheets.on-click.user-settings-modal--4"
 								/>
 							),
