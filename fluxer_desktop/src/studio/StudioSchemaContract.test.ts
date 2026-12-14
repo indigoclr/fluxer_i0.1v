@@ -7,8 +7,10 @@
  * exist in three places (renderer copies, desktop Types.ts, Rust
  * engine). These tests pin the single-source decisions so the copies
  * cannot silently drift apart again:
- * - one field per fact (discord.gainDb, voiceFx.dryWet/bypassed,
- *   routes[] for output/monitor, VCA offset, freeze by slotId,
+ * - one field per fact (discord.gainDb, voiceFx.bypassed; Dry/Wet
+ *   removed, legacyDryWet backup only,
+ *   routes[] for output/monitor, VCA removed (legacy backup only),
+ *   freeze by slotId,
  *   display/publish/device names)
  * - partial profile updates + revision instead of whole-profile saves
  * - one save contract {ok, profile, problems, revision}
@@ -20,9 +22,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {ActivityAggregator} from '@electron/studio/Activity';
-import {effectiveStripGainDb} from '@electron/studio/Mixer';
 import {applyProfilePatch, migrateStudioProfile, saveStudioProfile} from '@electron/studio/ProfileStore';
-import {createBuiltinSlot, DEFAULT_BUILTIN_PARAMS, defaultStudioProfile} from '@electron/studio/Types';
+import {createBuiltinSlot, DEFAULT_BUILTIN_PARAMS, defaultStudioProfile, FIXED_STUDIO_SETTINGS, FIXED_STUDIO_SETTING_KEYS, TIER_OWNED_FIXED_SETTING_KEYS} from '@electron/studio/Types';
 import {describe, expect, it} from 'vitest';
 
 const repoRoot = path.resolve(__dirname, '../../..');
@@ -46,7 +47,7 @@ describe('single-field migration', () => {
 		expect('discordGainDb' in migrated.settings).toBe(false);
 	});
 
-	it('dryWet/bypass: legacy settings copies win once, then are dropped', () => {
+	it('dryWet removed: old effective value becomes legacy backup only; bypass copy wins once', () => {
 		const migrated = migrateStudioProfile(
 			legacyRaw((raw) => {
 				raw.voiceFx.dryWet = 1;
@@ -55,7 +56,8 @@ describe('single-field migration', () => {
 				raw.settings.voiceFxBypassed = true;
 			}),
 		);
-		expect(migrated.voiceFx.dryWet).toBe(0.25);
+		expect('dryWet' in migrated.voiceFx).toBe(false);
+		expect(migrated.voiceFx.legacyDryWet).toBe(0.25);
 		expect(migrated.voiceFx.bypassed).toBe(true);
 		expect('voiceFxDryWet' in migrated.settings).toBe(false);
 		expect('voiceFxBypassed' in migrated.settings).toBe(false);
@@ -99,22 +101,41 @@ describe('single-field migration', () => {
 		expect(migrated.settings.mixerFrozenInsertEnabled).toEqual({'slot-a': true, 'slot-b': false});
 	});
 
-	it('VCA double-save unwinds once, preserving effective gain', () => {
+	it('VCA removal folds the effective offset into gainDb once, backup unapplied', () => {
+		// Separate-offset shape: base -9 + offset +6 = effective -3.
 		const migrated = migrateStudioProfile(
 			legacyRaw((raw) => {
-				raw.strips[0].groupId = 'vca-1';
-				raw.strips[0].gainDb = -3; // already includes +6 VCA delta
-				raw.settings.mixerVcaGainDb = {'vca-1': 6};
+				raw.strips[0].groupId = 'A';
+				raw.strips[0].gainDb = -9;
+				raw.settings.mixerVcaGainDb = {A: 6};
+				raw.settings.mixerVcaOffsetMigrated = true;
+			}),
+		);
+		expect(migrated.strips[0].gainDb).toBe(-3);
+		expect(migrated.strips[0].legacyGroupId).toBe('A');
+		expect('groupId' in migrated.strips[0]).toBe(false);
+		expect('mixerVcaGainDb' in migrated.settings).toBe(false);
+		expect('mixerVcaOffsetMigrated' in migrated.settings).toBe(false);
+		expect(migrated.settings.legacyMixerVcaGainDb).toEqual({A: 6});
+		expect(migrated.settings.legacyMixerVcaOffsetMigrated).toBe(true);
+		// Second migration must not fold the backup again.
+		const again = migrateStudioProfile(structuredClone(migrated));
+		expect(again.strips[0].gainDb).toBe(-3);
+		expect(again.settings.legacyMixerVcaGainDb).toEqual({A: 6});
+
+		// Double-save shape: gainDb already includes the offset.
+		const doubleSaved = migrateStudioProfile(
+			legacyRaw((raw) => {
+				raw.strips[0].groupId = 'B';
+				raw.strips[0].gainDb = -3;
+				raw.settings.mixerVcaGainDb = {B: 6};
 				delete raw.settings.mixerVcaOffsetMigrated;
 			}),
 		);
-		const strip = migrated.strips[0];
-		expect(strip.gainDb).toBe(-9);
-		expect(effectiveStripGainDb(strip, migrated.settings)).toBe(-3);
-		expect(migrated.settings.mixerVcaOffsetMigrated).toBe(true);
-		// Second migration must not unwind again.
-		const again = migrateStudioProfile(structuredClone(migrated));
-		expect(again.strips[0].gainDb).toBe(-9);
+		expect(doubleSaved.strips[0].gainDb).toBe(-3);
+		expect(doubleSaved.strips[0].legacyGroupId).toBe('B');
+		expect(doubleSaved.settings.legacyMixerVcaGainDb).toEqual({B: 6});
+		expect(doubleSaved.settings.legacyMixerVcaOffsetMigrated).toBe(false);
 	});
 
 	it('trackName splits into display / publish / device', () => {
@@ -170,6 +191,20 @@ describe('partial update + revision', () => {
 		expect('bogus' in patched).toBe(false);
 	});
 
+	it('preMigrated save matches the migrating save', () => {
+		const base = fs.mkdtempSync(path.join(os.tmpdir(), 'fluxer-contract-'));
+		try {
+			const migrated = applyProfilePatch(defaultStudioProfile(), {settings: {masterGainDb: -3}});
+			const saved = saveStudioProfile(base, migrated, {preMigrated: true});
+			expect(saved.settings.masterGainDb).toBe(-3);
+			expect(saved.revision).toBe(1);
+			const again = saveStudioProfile(base, saved, {preMigrated: true});
+			expect(again.revision).toBe(1);
+		} finally {
+			fs.rmSync(base, {recursive: true, force: true});
+		}
+	});
+
 	it('save bumps revision monotonically and skips identical saves', () => {
 		const base = fs.mkdtempSync(path.join(os.tmpdir(), 'fluxer-contract-'));
 		try {
@@ -223,6 +258,54 @@ describe('shared defaults', () => {
 	});
 });
 
+describe('fixed settings list completeness', () => {
+	it('all 18 fixed keys migrate to legacy backup and leave no live field', () => {
+		expect(Object.keys(FIXED_STUDIO_SETTINGS)).toHaveLength(13);
+		expect(TIER_OWNED_FIXED_SETTING_KEYS).toHaveLength(5);
+		expect(FIXED_STUDIO_SETTING_KEYS).toHaveLength(18);
+		expect(new Set(FIXED_STUDIO_SETTING_KEYS).size).toBe(18);
+		const legacyValues = Object.fromEntries(FIXED_STUDIO_SETTING_KEYS.map((key) => [key, `legacy-${key}`]));
+		const migrated = migrateStudioProfile(legacyRaw((raw) => {
+			Object.assign(raw.settings, legacyValues);
+			raw.sources[0].silenceThresholdDb = -55;
+		}));
+		for (const key of FIXED_STUDIO_SETTING_KEYS) {
+			expect(key in migrated.settings, key).toBe(false);
+			expect(migrated.settings.legacyFixedSettings?.[key], key).toBe(`legacy-${key}`);
+		}
+		expect('silenceThresholdDb' in migrated.sources[0]).toBe(false);
+		expect(migrated.sources[0].legacySilenceThresholdDb).toBe(-55);
+		// New profiles generate none of the fixed keys.
+		const fresh = defaultStudioProfile();
+		for (const key of FIXED_STUDIO_SETTING_KEYS) expect(key in fresh.settings, key).toBe(false);
+		expect('silenceThresholdDb' in fresh.sources[0]).toBe(false);
+	});
+
+	it('fixed consumers use the constants / tier caps, never profile values', () => {
+		const ipc = read('fluxer_desktop/src/main/StudioIpc.ts');
+		for (const key of ['publishSeparateTracks', 'musicPreset', 'audioBitrateKbps', 'maxTracks', 'trackFallback']) {
+			expect(ipc).toContain(`FIXED_STUDIO_SETTINGS.${key}`);
+		}
+		const profileStore = read('fluxer_desktop/src/studio/ProfileStore.ts');
+		expect(profileStore).toContain('FIXED_STUDIO_SETTING_KEYS');
+		const tab = read('fluxer_app/src/features/user/components/modals/tabs/StudioTab.tsx');
+		for (const key of FIXED_STUDIO_SETTING_KEYS) {
+			expect(tab, key).not.toMatch(new RegExp(`settings\\.${key}\\s*=`));
+		}
+		const config = read('fluxer_desktop/native/studio-engine/src/config.rs');
+		expect(config).toContain('silence_warning_enabled: true');
+		expect(config).toContain('silence_threshold_db: -70.0');
+		expect(config).toContain('silence_warn_after_ms: 3000');
+		expect(config).toContain('power_grace_ms: 10000');
+		expect(config).toContain('publish_separate_tracks: true');
+		expect(config).toContain('max_tracks: 8');
+		expect(config).toContain('music_preset: true');
+		// Meter fps reaches the engine only as the tier-owned injection.
+		const engine = read('fluxer_desktop/src/main/StudioEngine.ts');
+		expect(engine).toContain('meterFps: hooks.meterFps');
+	});
+});
+
 describe('renderer single-source contract', () => {
 	const surfaces = [
 		'fluxer_app/src/features/user/components/modals/tabs/StudioTab.tsx',
@@ -255,11 +338,27 @@ describe('renderer single-source contract', () => {
 		expect(ipc).toContain('conflict: profile was changed by another surface');
 	});
 
-	it('dry/wet and chain bypass are visible/editable single fields', () => {
+	it('chain bypass is the only whole-chain switch; Dry/Wet UI is gone', () => {
 		const tab = read(surfaces[0] as string);
 		expect(tab).toContain('profile.voiceFx.bypassed');
-		expect(tab).toContain('draft.voiceFx.dryWet');
-		expect(tab).toContain('Dry/Wet');
+		expect(tab).not.toContain('draft.voiceFx.dryWet');
+		expect(tab).not.toContain('Dry/Wet（声チェーン）');
+		const config = read('fluxer_desktop/native/studio-engine/src/config.rs');
+		expect(config).not.toContain('chain_dry_wet');
+	});
+
+	it('VCA UI and engine offset are gone; only legacy backup remains', () => {
+		for (const surface of surfaces) {
+			const source = read(surface);
+			expect(source, surface).not.toMatch(/settings\.mixerVcaGainDb/);
+			expect(source, surface).not.toMatch(/kind="vca"|kind: 'vca'|onGroupChange/);
+		}
+		const config = read('fluxer_desktop/native/studio-engine/src/config.rs');
+		expect(config).not.toContain('mixerVcaGainDb');
+		expect(config).not.toContain('vca_offset');
+		const mixer = read('fluxer_desktop/src/studio/Mixer.ts');
+		expect(mixer).not.toContain('mixerVcaGainDb');
+		expect(mixer).not.toContain('effectiveStripGainDb');
 	});
 
 	it('quality tier: renderer never writes scene/meter fields or samples load to degrade', () => {
