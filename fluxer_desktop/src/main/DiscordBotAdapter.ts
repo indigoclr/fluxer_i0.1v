@@ -131,6 +131,14 @@ export interface DiscordBotState {
 	readonly sending: boolean;
 	readonly receiving: boolean;
 	readonly receivedBytes: number;
+	/** Diagnostics (2026-12-15): PCM bytes handed to the voice player
+	 * since join; 0 while sending means the engine/master tap is
+	 * silent, not Discord. */
+	readonly sentPcmBytes: number;
+	/** @discordjs/voice AudioPlayer status (idle/buffering/playing/paused/autopaused). */
+	readonly playerStatus: string;
+	/** Decoded receive PCM bytes actually played to the output device. */
+	readonly receivedPcmBytes: number;
 	readonly lastSpeakerId: string | null;
 	readonly error: string | null;
 }
@@ -150,6 +158,10 @@ export interface DiscordChannelInfo {
 	readonly slowmodeSeconds: number | null;
 	readonly parentId: string | null;
 	readonly position: number | null;
+	/** Always true in adapter output: channels the Bot cannot view
+	 * are excluded entirely (Discord/Fluxer convention). The flag
+	 * lets the renderer filter defensively. */
+	readonly viewable: boolean;
 }
 
 export interface DiscordRoleInfo {
@@ -376,6 +388,8 @@ interface AudioPlayerLike {
 	stop(): void;
 	pause(): boolean;
 	unpause(): boolean;
+	state?: {status?: string};
+	on?(event: string, handler: (...args: Array<never>) => void): void;
 }
 
 // Guilds (1) + GuildVoiceStates (128) + GuildMessages (512) +
@@ -407,8 +421,70 @@ let lastError: string | null = null;
 let lastMessageAt = 0;
 let receiving = false;
 let receivedBytes = 0;
+let sentPcmBytes = 0;
+let receivedPcmBytes = 0;
 let lastSpeakerId: string | null = null;
 const receiveStreams = new Map<string, {destroy?: () => void}>();
+/** Rebuilds the send stream+resource (player idle recovery). */
+let restartSendResource: (() => void) | null = null;
+/** Per-speaker receive subscription for the current connection. */
+let subscribeReceiveUser: ((userId: string) => void) | null = null;
+/** Decoded receive PCM (interleaved stereo float32 48 kHz) sink:
+ * StudioIpc forwards it to the renderer output-device player.
+ * Before 2026-12-15 received audio was only byte-counted and
+ * never played, so Discord peers were inaudible. */
+let receivePcmSink: ((samples: Float32Array) => void) | null = null;
+
+export function setDiscordReceivePcmSink(sink: ((samples: Float32Array) => void) | null): void {
+	receivePcmSink = sink;
+}
+
+interface OpusDecoderLike {
+	decode(packet: Buffer): Buffer;
+	delete(): void;
+}
+let opusDecoderCtor: (new (rate: number, channels: number) => OpusDecoderLike) | null = null;
+const receiveDecoders = new Map<string, OpusDecoderLike>();
+/** 20 ms stereo mix window: simultaneous speakers are summed, not
+ * time-multiplexed into the playback ring. */
+let receiveMix: Float32Array | null = null;
+let receiveMixTimer: ReturnType<typeof setTimeout> | null = null;
+
+function flushReceiveMix(): void {
+	receiveMixTimer = null;
+	const mix = receiveMix;
+	receiveMix = null;
+	if (mix == null) return;
+	for (let i = 0; i < mix.length; i++) {
+		mix[i] = Math.max(-1, Math.min(1, mix[i] ?? 0));
+	}
+	try {
+		receivePcmSink?.(mix);
+	} catch {
+		// Playback sink failure must not break the voice connection.
+	}
+}
+
+function mixReceivedPcm(samples: Float32Array): void {
+	if (receiveMix == null) receiveMix = new Float32Array(960 * 2);
+	const frames = Math.min(960, Math.floor(samples.length / 2));
+	for (let i = 0; i < frames * 2; i++) {
+		receiveMix[i] = (receiveMix[i] ?? 0) + (samples[i] ?? 0);
+	}
+	if (receiveMixTimer == null) {
+		receiveMixTimer = setTimeout(flushReceiveMix, 15);
+	}
+}
+
+function clearReceiveDecoders(): void {
+	for (const decoder of receiveDecoders.values()) {
+		try { decoder.delete(); } catch { /* already gone */ }
+	}
+	receiveDecoders.clear();
+	if (receiveMixTimer != null) clearTimeout(receiveMixTimer);
+	receiveMixTimer = null;
+	receiveMix = null;
+}
 let notificationSink: ((notification: DiscordNotification) => void) | null = null;
 let voiceStateSink: (() => void) | null = null;
 
@@ -488,7 +564,9 @@ function float32ToS16le(samples: Float32Array): Buffer {
 /** Feed live-bus audio (interleaved stereo float32, 48 kHz). No-op unless sending. */
 export function pushDiscordPcm(samples: Float32Array): void {
 	if (!sending || voiceStatus !== 'ready') return;
-	pcmPush?.(float32ToS16le(samples));
+	const chunk = float32ToS16le(samples);
+	sentPcmBytes += chunk.length;
+	pcmPush?.(chunk);
 }
 
 /** Avatar URL if the library object offers one; never throws into state reads. */
@@ -520,6 +598,9 @@ export function getDiscordBotState(): DiscordBotState {
 		sending,
 		receiving,
 		receivedBytes,
+		sentPcmBytes,
+		playerStatus: player?.state?.status ?? 'idle',
+		receivedPcmBytes,
 		lastSpeakerId,
 		error: lastError,
 	};
@@ -801,6 +882,41 @@ async function listDiscordGuildsUncached(): Promise<DiscordActionResult<Array<Di
 	}
 }
 
+/**
+ * Can the Bot view this channel (ViewChannel incl. overwrites;
+ * Administrator implies it in discord.js permission checks)?
+ * Hidden channels must not appear anywhere in Discord mode.
+ * If the Bot member/permissions are genuinely unknown (cache
+ * miss), fail open rather than emptying the whole list; the
+ * join/message paths still permission-check before acting.
+ */
+export function botCanViewChannel(guild: GuildLike, channel: ChannelLike): boolean {
+	const me = guild.members.me;
+	if (me == null || channel.permissionsFor == null) return true;
+	try {
+		const perms = channel.permissionsFor(me);
+		if (perms == null) return true;
+		return perms.has('Administrator') || perms.has('ViewChannel');
+	} catch {
+		return true;
+	}
+}
+
+/** Visible channel reference for overview/member surfaces:
+ * hidden channels leak neither name nor id. */
+function visibleChannelRef(
+	guild: GuildLike,
+	channelId: string | null | undefined,
+): {channelId: string | null; channelName: string | null} {
+	if (channelId == null) return {channelId: null, channelName: null};
+	for (const channel of guild.channels.cache.values()) {
+		if (channel.id !== channelId) continue;
+		if (!botCanViewChannel(guild, channel)) return {channelId: null, channelName: null};
+		return {channelId, channelName: channel.name ?? null};
+	}
+	return {channelId: null, channelName: null};
+}
+
 /** Text/voice channels of one guild. Read-only. */
 async function listDiscordChannelsUncached(
 	guildId: unknown,
@@ -825,6 +941,10 @@ async function listDiscordChannelsUncached(
 				: channel.type === 0 || channel.type === 5 || channel.type === 15 || channel.type === 16 ? 'text'
 				: channel.type === 2 || channel.type === 13 ? 'voice' : 'other';
 			if (kind === 'other') continue;
+			// Hidden channels do not appear at all (2026-12-15):
+			// no name, no placeholder. Categories are decided
+			// after children below.
+			if (kind !== 'category' && !botCanViewChannel(guild, channel)) continue;
 			channels.push({
 				id: channel.id,
 				name: channel.name ?? 'チャンネル',
@@ -833,8 +953,24 @@ async function listDiscordChannelsUncached(
 				slowmodeSeconds: channel.rateLimitPerUser ?? null,
 				parentId: channel.parentId ?? null,
 				position: channel.position ?? null,
+				viewable: true,
 			});
 		}
+		// Category rule (Discord behavior): a category header shows
+		// when the Bot can view the category itself OR at least one
+		// visible child sits under it; otherwise it is hidden too,
+		// so an all-hidden category leaks nothing.
+		const visibleParentIds = new Set(
+			channels.filter((c) => c.kind !== 'category' && c.parentId != null).map((c) => c.parentId),
+		);
+		const visibleChannels = channels.filter((c) => {
+			if (c.kind !== 'category') return true;
+			if (visibleParentIds.has(c.id)) return true;
+			const raw = [...guild.channels.cache.values()].find((entry) => entry.id === c.id);
+			return raw != null && botCanViewChannel(guild, raw);
+		});
+		channels.length = 0;
+		channels.push(...visibleChannels);
 		// Discord order is position, not kind/name: the renderer groups
 		// root -> categories, exact position order inside each group.
 		channels.sort((a, b) => (a.position ?? Number.MAX_SAFE_INTEGER) - (b.position ?? Number.MAX_SAFE_INTEGER) || a.name.localeCompare(b.name, 'ja'));
@@ -912,8 +1048,9 @@ async function listDiscordMembersUncached(
 					topRolePosition: Math.max(0, ...(raw.roles ?? []).map((roleId) => rolePosition.get(roleId) ?? 0)),
 					isOwner: guild.ownerId === user.id,
 					timeoutUntil: raw.communication_disabled_until ?? null,
-					voiceChannelId: cached?.voice?.channelId ?? null,
-					voiceChannelName: cached?.voice?.channel?.name ?? null,
+					// Hidden voice channels leak neither id nor name.
+					...(() => { const ref = visibleChannelRef(guild, cached?.voice?.channelId);
+						return {voiceChannelId: ref.channelId, voiceChannelName: ref.channelName}; })(),
 					selfMute: cached?.voice?.selfMute ?? false,
 					selfDeaf: cached?.voice?.selfDeaf ?? false,
 					serverMute: cached?.voice?.serverMute ?? false,
@@ -935,8 +1072,8 @@ async function listDiscordMembersUncached(
 				member.communicationDisabledUntil instanceof Date
 					? member.communicationDisabledUntil.toISOString()
 					: null,
-			voiceChannelId: member.voice?.channelId ?? null,
-			voiceChannelName: member.voice?.channel?.name ?? null,
+			...(() => { const ref = visibleChannelRef(guild, member.voice?.channelId);
+				return {voiceChannelId: ref.channelId, voiceChannelName: ref.channelName}; })(),
 			selfMute: member.voice?.selfMute ?? false,
 			selfDeaf: member.voice?.selfDeaf ?? false,
 			serverMute: member.voice?.serverMute ?? false,
@@ -1016,7 +1153,7 @@ export async function joinDiscordVoice(
 			}
 		}
 		const joinVoiceChannel = voiceLib.joinVoiceChannel as (options: unknown) => VoiceConnectionLike;
-		const createAudioPlayer = voiceLib.createAudioPlayer as () => AudioPlayerLike;
+		const createAudioPlayer = voiceLib.createAudioPlayer as (options?: unknown) => AudioPlayerLike;
 		const createAudioResource = voiceLib.createAudioResource as (stream: unknown, options: unknown) => unknown;
 		const StreamType = voiceLib.StreamType as {Raw: unknown};
 		const entersState = voiceLib.entersState as
@@ -1024,24 +1161,68 @@ export async function joinDiscordVoice(
 			| undefined;
 		const readyStatus = (voiceLib.VoiceConnectionStatus as {Ready?: unknown} | undefined)?.Ready ?? 'ready';
 		const {Readable} = await import('node:stream');
-		// Bounded standing latency (2026-12-14): s16le stereo
+		// Bounded standing latency (2026-12-15): s16le stereo
 		// 48 kHz = 192 bytes/ms. Default highWaterMark (16 KiB)
 		// could hold ~85 ms, and a stall backlog would then play
-		// out late indefinitely. Cap the backlog at ~40 ms by
+		// out late indefinitely. Cap the backlog at ~25 ms (one
+		// 20 ms Opus frame plus one 5 ms engine frame) by
 		// discarding oldest audio; realtime send never queues.
-		const stream = new Readable({read() {}, highWaterMark: 3840});
-		pcmPush = (chunk) => {
-			while (stream.readableLength > 7680) {
-				if (stream.read(3840) == null) break;
-			}
-			stream.push(chunk);
+		// (Re)build the send stream+resource. A stopped player
+		// (idle) can never unpause, so re-enabling sending after
+		// any stop must play a fresh resource; before 2026-12-15
+		// unpause() silently did nothing and sending stayed
+		// "on" with no audio ever reaching Discord.
+		restartSendResource = () => {
+			const stream = new Readable({read() {}, highWaterMark: 3840});
+			pcmPush = (chunk) => {
+				while (stream.readableLength > 3840) {
+					if (stream.read(1920) == null) break;
+				}
+				stream.push(chunk);
+			};
+			player?.play(createAudioResource(stream, {inputType: StreamType.Raw}));
 		};
-		player = createAudioPlayer();
-		(player as AudioPlayerLike & {on?: (e: string, h: (err: Error) => void) => void}).on?.('error', (error) => {
+		// maxMissedFrames: the library default (5 = 100 ms) stops
+		// the player permanently on any PCM stall (engine spawn,
+		// plugin load, capture restart). Tolerate 5 s of silence
+		// frames instead; a longer stall stops and is surfaced
+		// via stateChange below. noSubscriber Play: never
+		// auto-pause just because the connection is reconnecting.
+		const noSubscriberPlay =
+			(voiceLib.NoSubscriberBehavior as {Play?: unknown} | undefined)?.Play ?? 'play';
+		player = createAudioPlayer({behaviors: {noSubscriber: noSubscriberPlay, maxMissedFrames: 250}});
+		player.on?.('error', ((error: Error) => {
 			voiceError = plainDiscordError(error);
 			resetSending();
 			logger.warn('Discord voice player error', {message: voiceError});
-		});
+		}) as never);
+		player.on?.('stateChange', ((_old: {status?: string}, next: {status?: string}) => {
+			if (next.status === 'idle' && sending) {
+				// Player stopped under an active send (long stall /
+				// resource end): say so instead of a silent "sending".
+				voiceError = 'Mix送信が停止しました（音声が途切れました）。再度「Mix送信を開始」してください。';
+				resetSending();
+				notifyVoiceStateChanged();
+			}
+		}) as never);
+		sentPcmBytes = 0;
+		receivedPcmBytes = 0;
+		// Opus decoder for receive playback (direct dependency,
+		// shipped in the portable build). Missing decoder degrades
+		// to byte-count only with a named error, never a crash.
+		if (opusDecoderCtor == null) {
+			try {
+				const opusModule = (await import(/* @vite-ignore */ 'opusscript')) as {
+					default?: unknown;
+				};
+				const ctor = (opusModule.default ?? opusModule) as
+					| (new (rate: number, channels: number) => OpusDecoderLike)
+					| undefined;
+				if (typeof ctor === 'function') opusDecoderCtor = ctor;
+			} catch {
+				logger.warn('Discord receive: opusscript unavailable, receive playback disabled');
+			}
+		}
 		voiceStatus = 'connecting';
 		voiceError = null;
 		connection = joinVoiceChannel({
@@ -1095,6 +1276,9 @@ export async function joinDiscordVoice(
 					voiceGuildId = null;
 					voiceChannelId = null;
 					pcmPush = null;
+					restartSendResource = null;
+					subscribeReceiveUser = null;
+					clearReceiveDecoders();
 					try { player?.stop(); } catch { /* already gone */ }
 					player = null;
 					connection = null;
@@ -1106,22 +1290,62 @@ export async function joinDiscordVoice(
 		receiving = false;
 		receivedBytes = 0;
 		lastSpeakerId = null;
-		current.receiver?.speaking.on('start', (userId) => {
-			lastSpeakerId = userId;
+		clearReceiveDecoders();
+		// Receive: subscribe per speaker, decode Opus to stereo
+		// PCM and play it on the selected output device via the
+		// sink. selfDeaf is false above, so Discord actually
+		// sends us audio. (Byte-count-only receive was the
+		// "no output audio" defect.)
+		subscribeReceiveUser = (userId: string) => {
 			if (!receiving || connection?.receiver == null || receiveStreams.has(userId)) return;
 			try {
 				const userStream = connection.receiver.subscribe(userId, {end: {behavior: 1, duration: 1000}});
 				receiveStreams.set(userId, userStream);
+				let decoder: OpusDecoderLike | null = null;
+				if (opusDecoderCtor != null) {
+					try {
+						decoder = new opusDecoderCtor(48000, 2);
+						receiveDecoders.set(userId, decoder);
+					} catch {
+						decoder = null;
+					}
+				}
 				userStream.on('data', (chunk: Buffer) => {
 					receivedBytes += chunk.length;
+					if (decoder == null || receivePcmSink == null) return;
+					try {
+						const pcm = decoder.decode(chunk);
+						receivedPcmBytes += pcm.length;
+						const samples = new Float32Array(Math.floor(pcm.length / 2));
+						for (let i = 0; i < samples.length; i++) {
+							samples[i] = pcm.readInt16LE(i * 2) / 32768;
+						}
+						mixReceivedPcm(samples);
+					} catch {
+						// One bad packet must not drop receive.
+					}
 				});
-				userStream.on('end', () => receiveStreams.delete(userId));
+				userStream.on('end', () => {
+					receiveStreams.delete(userId);
+					const held = receiveDecoders.get(userId);
+					if (held != null) {
+						receiveDecoders.delete(userId);
+						try { held.delete(); } catch { /* already gone */ }
+					}
+				});
 			} catch {
 				// A failed per-user stream must not drop the voice connection.
 			}
+		};
+		current.receiver?.speaking.on('start', (userId) => {
+			lastSpeakerId = userId;
+			subscribeReceiveUser?.(userId);
 		});
-		player.play(createAudioResource(stream, {inputType: StreamType.Raw}));
-		player.pause();
+		restartSendResource();
+		// No pause() here: right after play() the player is
+		// Buffering and pause() is a no-op in @discordjs/voice.
+		// Sending is gated by pushDiscordPcm until explicitly
+		// enabled; the first PCM makes the resource readable.
 		sending = false;
 		// Joined means Ready (voice gateway + DAVE handshake done),
 		// not merely "joinVoiceChannel returned". Before this wait the
@@ -1155,7 +1379,10 @@ export function leaveDiscordVoice(): DiscordBotState {
 		try { stream.destroy?.(); } catch { /* keep cleaning up */ }
 	}
 	receiveStreams.clear();
+	clearReceiveDecoders();
 	pcmPush = null;
+	restartSendResource = null;
+	subscribeReceiveUser = null;
 	// Each cleanup step is isolated: one throwing must not skip
 	// the rest (a half-left connection kept sending before).
 	try { player?.stop(); } catch { /* keep cleaning up */ }
@@ -1181,7 +1408,16 @@ export function setDiscordSending(enabled: unknown): DiscordActionResult<Discord
 	}
 	sending = true;
 	try {
-		player.unpause();
+		// Idle player (stopped after a long stall / error) cannot
+		// unpause: play a fresh resource. Paused resumes in place;
+		// buffering/playing needs nothing (PCM gate just opened).
+		const status = player.state?.status;
+		if (status === 'idle' || pcmPush == null) {
+			if (restartSendResource == null) throw new Error('送信ストリームがありません。再度参加してください。');
+			restartSendResource();
+		} else if (status === 'paused' || status === 'autopaused') {
+			player.unpause();
+		}
 	} catch (error) {
 		resetSending();
 		return {ok: false, error: plainDiscordError(error)};
@@ -1328,15 +1564,6 @@ function hierarchyGuard<T = Record<string, never>>(guild: GuildLike, target: Mem
  * roles, emojis, events, webhooks and invites. Sections the bot may
  * not read return an error string instead of failing the whole call.
  */
-/** Resolve a channel ID to its display name for labels; null when unknown. */
-function channelNameOf(guild: GuildLike, channelId: string | null | undefined): string | null {
-	if (channelId == null) return null;
-	for (const channel of guild.channels.cache.values()) {
-		if (channel.id === channelId) return channel.name ?? null;
-	}
-	return null;
-}
-
 async function getDiscordGuildOverviewUncached(
 	guildId: unknown,
 	full = false,
@@ -1363,9 +1590,9 @@ async function getDiscordGuildOverviewUncached(
 				guild.invites != null ? guild.invites.fetch() : Promise.reject(new Error('unavailable')),
 			]);
 			void eventsR;
-			if (hooksR.status === 'fulfilled') webhooks = [...hooksR.value.values()].map((hook) => ({id: hook.id, name: hook.name ?? 'ウェブフック', channelId: hook.channelId ?? null, channelName: channelNameOf(guild, hook.channelId)}));
+			if (hooksR.status === 'fulfilled') webhooks = [...hooksR.value.values()].map((hook) => ({id: hook.id, name: hook.name ?? 'ウェブフック', channelId: visibleChannelRef(guild, hook.channelId).channelId, channelName: visibleChannelRef(guild, hook.channelId).channelName}));
 			else webhooksError = 'ウェブフック一覧を読めません（「ウェブフックの管理」権限が必要です）。';
-			if (invitesR.status === 'fulfilled') invites = [...invitesR.value.values()].map((invite) => ({code: invite.code, channelId: invite.channelId ?? null, channelName: channelNameOf(guild, invite.channelId), uses: invite.uses ?? null, expiresAt: invite.expiresAt instanceof Date ? invite.expiresAt.toISOString() : null}));
+			if (invitesR.status === 'fulfilled') invites = [...invitesR.value.values()].map((invite) => ({code: invite.code, channelId: visibleChannelRef(guild, invite.channelId).channelId, channelName: visibleChannelRef(guild, invite.channelId).channelName, uses: invite.uses ?? null, expiresAt: invite.expiresAt instanceof Date ? invite.expiresAt.toISOString() : null}));
 			else invitesError = '招待一覧を読めません（「サーバーの管理」権限が必要です）。';
 		}
 		return {
@@ -1392,8 +1619,8 @@ async function getDiscordGuildOverviewUncached(
 					id: event.id,
 					name: event.name,
 					startsAt: event.scheduledStartAt instanceof Date ? event.scheduledStartAt.toISOString() : null,
-					channelId: event.channelId ?? null,
-					channelName: channelNameOf(guild, event.channelId),
+					channelId: visibleChannelRef(guild, event.channelId).channelId,
+					channelName: visibleChannelRef(guild, event.channelId).channelName,
 				})),
 				webhooks,
 				webhooksError,
@@ -1415,6 +1642,21 @@ export function setDiscordReceiving(enabled: unknown): DiscordActionResult<Disco
 	if (!receiving) {
 		for (const stream of receiveStreams.values()) stream.destroy?.();
 		receiveStreams.clear();
+		clearReceiveDecoders();
+	} else {
+		// Subscribe to anyone already speaking: speaking 'start'
+		// only fires on the next utterance otherwise.
+		const speaking = connection.receiver?.speaking as
+			| {keys?: () => Iterable<string>}
+			| undefined;
+		try {
+			for (const userId of speaking?.keys?.() ?? []) subscribeReceiveUser?.(userId);
+		} catch {
+			// Best-effort; the next speaking start subscribes.
+		}
+		if (opusDecoderCtor == null) {
+			voiceError = '受信音声のデコーダ（opusscript）がビルドに含まれていないため、受信音声を再生できません。';
+		}
 	}
 	return {ok: true, data: getDiscordBotState()};
 }
