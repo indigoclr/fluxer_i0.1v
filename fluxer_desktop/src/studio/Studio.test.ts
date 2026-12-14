@@ -3,7 +3,6 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import {defaultDawShareInputKind, validateDawShareConfig} from '@electron/studio/DawShare';
 import {
 	dbToGain,
 	dualPanMatrix,
@@ -16,7 +15,7 @@ import {
 	panGains,
 	validateRouting,
 } from '@electron/studio/Mixer';
-import {loadStudioProfile, migrateStudioProfile, saveStudioProfile, tryFsyncSync} from '@electron/studio/ProfileStore';
+import {legacyProfileHints, loadStudioProfile, migrateStudioProfile, saveStudioProfile, tryFsyncSync} from '@electron/studio/ProfileStore';
 import {
 	applyTierToSettings,
 	AutoTierController,
@@ -52,9 +51,9 @@ import {
 	type Vst3HelperTransport,
 } from '@electron/studio/Vst3Host';
 import {
-	applyMultipleShareInputs,
 	processLoopbackShareInput,
 	renderLoopbackShareInput,
+	toSelection,
 } from '@electron/studio/WindowsAudio';
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
 
@@ -87,7 +86,7 @@ describe('mixer', () => {
 			version: 1,
 			strips: [
 				{sourceId: 'voice-mic', gainDb: 0, pan: 0.25, muted: false, solo: false},
-				{sourceId: 'daw-share', gainDb: 0, pan: -0.5, muted: false, solo: false},
+				{sourceId: 'input-1', gainDb: 0, pan: -0.5, muted: false, solo: false},
 			],
 			buses: [{id: 'live-bus', name: 'Live', gainDb: 0, pan: 0.5, muted: false, solo: false}],
 		});
@@ -114,7 +113,7 @@ describe('mixer', () => {
 });
 
 describe('routing validation', () => {
-	it('accepts the default profile (DAW Share not in the mic path)', () => {
+	it('accepts the default profile (mixer input not in the mic path)', () => {
 		expect(validateRouting(defaultStudioProfile())).toEqual([]);
 	});
 
@@ -138,7 +137,7 @@ describe('routing validation', () => {
 				{id: 'a', fromId: 'voice-mic', toId: 'fluxer-voice', enabled: true, gainDb: -3, mainOutput: true},
 				{id: 'b', fromId: 'live-bus', toId: 'discord-bot', enabled: true, gainDb: -6},
 				{id: 'c', fromId: 'voice-mic', toId: 'local-monitor', enabled: true, gainDb: 0},
-				{id: 'u', fromId: 'daw-share', toId: 'master-in', enabled: true, gainDb: 0},
+				{id: 'u', fromId: 'input-1', toId: 'master-in', enabled: true, gainDb: 0},
 			],
 		};
 		const migrated = migrateStudioProfile(legacy);
@@ -155,9 +154,10 @@ describe('routing validation', () => {
 		);
 		// Unset Out never assumes Voice/Live from the source kind.
 		expect(migrated.routes.find((r) => r.id === 'u')?.masterDestination).toBeUndefined();
-		// Audio-share destination choice removed, old value preserved.
-		expect(migrated.settings.audioShareDestination).toBe('both');
-		expect(migrated.settings.legacyAudioShareDestination).toBe('discord');
+		// Audio-share destination/track choices removed and deleted.
+		expect('audioShareDestination' in migrated.settings).toBe(false);
+		expect('legacyAudioShareDestination' in migrated.settings).toBe(false);
+		expect('audioShareTrackName' in migrated.settings).toBe(false);
 		// Always canonicalized, even after migration; a converted
 		// Discord route next to an existing Live route is dropped
 		// instead of doubling into Master OUT.
@@ -174,14 +174,13 @@ describe('routing validation', () => {
 		);
 	});
 
-	it('audio share designated output: legacy inherits first DAW output, explicit clear stays', () => {
+	it('audio share designated output: legacy inherits first mixer output, explicit clear stays', () => {
 		const base = defaultStudioProfile();
 		const {audioShareOutput: _absent, ...legacySettings} = base.settings;
 		const legacy = {
 			...base,
 			settings: {...legacySettings, audioShareEnabled: true},
 			dawShare: {
-				...base.dawShare,
 				inputs: [
 					{
 						id: '{render-1}',
@@ -222,18 +221,18 @@ describe('routing validation', () => {
 		expect(designated.settings.audioShareOutput).toMatchObject({name: 'DAW', targetProcessId: 200});
 	});
 
-	it('flags cycles, duplicates and DAW into the voice destination', () => {
+	it('flags cycles, duplicates and mixer input into the voice destination', () => {
 		const profile: StudioProfile = {
 			...defaultStudioProfile(),
 			routes: [
-				{id: 'r1', fromId: 'daw-share', toId: 'live-bus', enabled: true, gainDb: 0},
+				{id: 'r1', fromId: 'input-1', toId: 'live-bus', enabled: true, gainDb: 0},
 				{id: 'r2', fromId: 'live-bus', toId: 'fluxer-voice', enabled: true, gainDb: 0},
 				{id: 'r3', fromId: 'live-bus', toId: 'fluxer-voice', enabled: true, gainDb: 0},
 				{id: 'r4', fromId: 'live-bus', toId: 'live-bus', enabled: true, gainDb: 0},
 			],
 		};
 		const kinds = validateRouting(profile).map((problem) => problem.kind);
-		expect(kinds).toContain('daw-into-voice-mic');
+		expect(kinds).toContain('input-into-voice-mic');
 		expect(kinds).toContain('duplicate-route');
 		expect(kinds).toContain('cycle');
 	});
@@ -263,7 +262,7 @@ describe('routing validation', () => {
 		const routes = [
 			{id: 'r1', fromId: 'live-bus', toId: 'mix-bus', enabled: true, gainDb: 6},
 			{id: 'r2', fromId: 'mix-bus', toId: 'live-bus', enabled: true, gainDb: 0},
-			{id: 'r3', fromId: 'daw-share', toId: 'live-bus', enabled: true, gainDb: 3},
+			{id: 'r3', fromId: 'input-1', toId: 'live-bus', enabled: true, gainDb: 3},
 		];
 		const loops = findFeedbackLoops(routes);
 		expect(loops.map((loop) => loop.routeId).sort()).toEqual(['r1', 'r2']);
@@ -288,16 +287,16 @@ describe('routing validation', () => {
 	});
 });
 
-describe('gate (legacy strip processor DSP; now a built-in insert)', () => {
+describe('gate (built-in insert DSP)', () => {
 	it('opens above threshold and closes below it, keeping stereo', () => {
 		const gate = new GateProcessor(48000);
 		const chain = {
 			inputDeviceId: null,
 			bypassed: false,
-			vst3Slots: [],
-			processors: [
-				{id: 'gate', kind: 'gate' as const, enabled: true, params: {thresholdDb: -20, attackMs: 1, holdMs: 10, releaseMs: 10}},
-			],
+			vst3Slots: [{
+				...createBuiltinSlot('gate', 'gate-1'),
+				builtinParams: {...DEFAULT_BUILTIN_PARAMS.gate, thresholdDb: -20, attackMs: 1, holdMs: 10, releaseMs: 10},
+			}],
 		};
 		const loud = new Float32Array(4800).fill(0.5);
 		const out = gate.process(chain, loud);
@@ -309,7 +308,7 @@ describe('gate (legacy strip processor DSP; now a built-in insert)', () => {
 
 	it('bypass returns the dry signal untouched', () => {
 		const gate = new GateProcessor(48000);
-		const chain = {inputDeviceId: null, bypassed: true, vst3Slots: [], processors: []};
+		const chain = {inputDeviceId: null, bypassed: true, vst3Slots: []};
 		expect([...gate.process(chain, new Float32Array([0.25, -0.25]))]).toEqual([0.25, -0.25]);
 	});
 });
@@ -659,23 +658,22 @@ describe('built-in insert plugins (EQ / compressor / limiter / gate)', () => {
 		expect(profile.settings.gateInsertMigrated).toBe(true);
 		expect(profile.voiceFx.vst3Slots.some((slot) => slot.builtinKind === 'gate')).toBe(false);
 		// Legacy fields are not generated in new profiles.
-		expect(profile.voiceFx.processors).toBeUndefined();
+		expect('processors' in profile.voiceFx).toBe(false);
 		expect(profile.voiceFx.inputDeviceId).toBeUndefined();
-		expect(profile.sampleRate).toBeUndefined();
-		expect(profile.settings.mixerShowInserts).toBeUndefined();
-		expect(profile.settings.deviceSampleRate).toBeUndefined();
-		expect(profile.settings.gateThresholdDb).toBeUndefined();
-		expect(profile.settings.screenShareAppAudio).toBeUndefined();
+		expect('sampleRate' in profile).toBe(false);
+		for (const key of ['mixerShowInserts', 'deviceSampleRate', 'gateThresholdDb', 'screenShareAppAudio', 'mixerWindowConfigs', 'audioShareDestination', 'audioShareTrackName', 'detectedCores', 'machineDetected', 'currentTierReason']) {
+			expect(key in profile.settings, key).toBe(false);
+		}
 		// Loading it back must not auto-add a gate either.
 		const migrated = migrateStudioProfile(profile);
 		expect(migrated.voiceFx.vst3Slots).toEqual([]);
 		expect(migrated.settings.gateInsertMigrated).toBe(true);
 	});
 
-	it('master pan removal migrates to legacyMasterPan backup and master inserts start empty', () => {
+	it('master pan removal deletes the field and master inserts start empty', () => {
 		const base = defaultStudioProfile();
 		expect(base.masterInserts).toEqual([]);
-		expect(base.settings.legacyMasterPan).toBeUndefined();
+		expect('legacyMasterPan' in base.settings).toBe(false);
 		const legacy = {
 			...base,
 			masterInserts: undefined,
@@ -683,11 +681,11 @@ describe('built-in insert plugins (EQ / compressor / limiter / gate)', () => {
 		};
 		const migrated = migrateStudioProfile(legacy);
 		expect(migrated.masterInserts).toEqual([]);
-		expect(migrated.settings.legacyMasterPan).toBe(-0.75);
+		expect('legacyMasterPan' in migrated.settings).toBe(false);
 		expect((migrated.settings as unknown as Record<string, unknown>).masterPan).toBeUndefined();
-		// Idempotent: backup survives, live field never returns.
+		// Idempotent: neither field returns.
 		const again = migrateStudioProfile(migrated);
-		expect(again.settings.legacyMasterPan).toBe(-0.75);
+		expect('legacyMasterPan' in again.settings).toBe(false);
 		// Master inserts normalize with capacity exactly 5.
 		const withMaster = migrateStudioProfile({
 			...base,
@@ -708,9 +706,10 @@ describe('built-in insert plugins (EQ / compressor / limiter / gate)', () => {
 		expect(withMaster.masterInserts[0]).toMatchObject({builtinKind: 'limiter', path: ''});
 	});
 
-	it('output preamp removal migrates to legacy backups; input preamp extends to 398%', () => {
+
+	it('output preamp removal deletes the fields; input preamp extends to 398%', () => {
 		const base = defaultStudioProfile();
-		expect(base.settings.legacyMasterOutputPreampPercent).toBeUndefined();
+		expect('legacyMasterOutputPreampPercent' in base.settings).toBe(false);
 		expect(base.strips.every((strip) => strip.preampPercent === 100)).toBe(true);
 		const legacy = {
 			...base,
@@ -723,22 +722,22 @@ describe('built-in insert plugins (EQ / compressor / limiter / gate)', () => {
 		expect(migrated.strips[0]?.preampPercent).toBe(398);
 		expect(migrated.strips[1]?.preampPercent).toBe(398);
 		expect(migrated.buses[0]?.preampPercent).toBe(200);
-		// Legacy output values preserved as backup only, live fields gone.
-		expect(migrated.strips[0]?.legacyOutputPreampPercent).toBe(25);
-		expect(migrated.buses[0]?.legacyOutputPreampPercent).toBe(0);
-		expect(migrated.settings.legacyMasterOutputPreampPercent).toBe(50);
+		// Legacy output values deleted with the live fields.
+		expect('legacyOutputPreampPercent' in migrated.strips[0]!).toBe(false);
+		expect('legacyOutputPreampPercent' in migrated.buses[0]!).toBe(false);
+		expect('legacyMasterOutputPreampPercent' in migrated.settings).toBe(false);
 		expect((migrated.strips[0] as unknown as Record<string, unknown>).outputPreampPercent).toBeUndefined();
 		expect((migrated.buses[0] as unknown as Record<string, unknown>).outputPreampPercent).toBeUndefined();
 		expect((migrated.settings as unknown as Record<string, unknown>).masterOutputPreampPercent).toBeUndefined();
 		// Idempotent.
 		const again = migrateStudioProfile(migrated);
-		expect(again.settings.legacyMasterOutputPreampPercent).toBe(50);
-		expect(again.strips[0]?.legacyOutputPreampPercent).toBe(25);
+		expect('legacyMasterOutputPreampPercent' in again.settings).toBe(false);
+		expect('legacyOutputPreampPercent' in again.strips[0]!).toBe(false);
 	});
 
-	it('Pre/Post removal migrates send and meter taps to legacy backups', () => {
+	it('Pre/Post and Window-config removal deletes taps and configs', () => {
 		const base = defaultStudioProfile();
-		expect(base.settings.legacyMixerMeterMode).toBeUndefined();
+		expect('legacyMixerMeterMode' in base.settings).toBe(false);
 		const legacy = {
 			...base,
 			routes: base.routes.map((route, i) => (i === 0 ? {...route, preFader: true} : route)),
@@ -751,26 +750,103 @@ describe('built-in insert plugins (EQ / compressor / limiter / gate)', () => {
 			},
 		};
 		const migrated = migrateStudioProfile(legacy);
-		// Backup only; live fields never return (sends/meters post-fader).
-		expect(migrated.routes[0]?.legacyPreFader).toBe(true);
+		// Deleted; live fields never return (sends/meters post-fader).
+		expect('legacyPreFader' in migrated.routes[0]!).toBe(false);
 		expect((migrated.routes[0] as unknown as Record<string, unknown>).preFader).toBeUndefined();
-		expect(migrated.settings.legacyMixerMeterMode).toBe('pre');
+		expect('legacyMixerMeterMode' in migrated.settings).toBe(false);
 		expect((migrated.settings as unknown as Record<string, unknown>).mixerMeterMode).toBeUndefined();
-		expect(migrated.settings.mixerWindowConfigs[0]?.legacyMeterMode).toBe('pre');
-		expect(
-			(migrated.settings.mixerWindowConfigs[0] as unknown as Record<string, unknown>).meterMode,
-		).toBeUndefined();
+		expect('mixerWindowConfigs' in migrated.settings).toBe(false);
 		// Idempotent.
 		const again = migrateStudioProfile(migrated);
-		expect(again.routes[0]?.legacyPreFader).toBe(true);
-		expect(again.settings.legacyMixerMeterMode).toBe('pre');
-		expect(again.settings.mixerWindowConfigs[0]?.legacyMeterMode).toBe('pre');
+		expect('legacyPreFader' in again.routes[0]!).toBe(false);
+		expect('mixerWindowConfigs' in again.settings).toBe(false);
+	});
+
+	it('legacy pan depth folds into balance trim + gain and is deleted', () => {
+		const base = defaultStudioProfile();
+		const legacy = {
+			...base,
+			strips: base.strips.map((strip) =>
+				strip.sourceId === 'input-1'
+					? {...strip, gainDb: -3, pan: 0.5, panLeft: -1, panRight: 1, legacyPanDepthDb: -3}
+					: strip,
+			),
+		};
+		const migrated = migrateStudioProfile(legacy);
+		const strip = migrated.strips.find((entry) => entry.sourceId === 'input-1')!;
+		expect('legacyPanDepthDb' in strip).toBe(false);
+		// Effective matrix (fader gain x dual matrix) is preserved.
+		const before = dualPanMatrix(-1, 1, 0, 0);
+		const bal = panGains(0.5, -3);
+		const expected = {ll: before.ll * bal.left, lr: before.lr * bal.right, rl: before.rl * bal.left, rr: before.rr * bal.right};
+		const after = dualPanMatrix(strip.panLeft!, strip.panRight!, 0, strip.pan);
+		const gainRatio = dbToGain(strip.gainDb - -3);
+		for (const key of ['ll', 'lr', 'rl', 'rr'] as const) {
+			expect(after[key] * gainRatio).toBeCloseTo(expected[key], 6);
+		}
+		// Second migration is stable (no refold).
+		const again = migrateStudioProfile(migrated);
+		const againStrip = again.strips.find((entry) => entry.sourceId === 'input-1')!;
+		expect(againStrip.gainDb).toBeCloseTo(strip.gainDb, 9);
+		expect(againStrip.pan).toBeCloseTo(strip.pan, 9);
+	});
+
+	it('preset JSON legacy backups are scrubbed and pan depth folded', () => {
+		const base = defaultStudioProfile();
+		const preset = {
+			name: 'old',
+			stripsJson: JSON.stringify([
+				{sourceId: 'input-1', gainDb: 0, pan: 0, panLeft: -1, panRight: 1, legacyPanDepthDb: -6, legacyGroupId: 'A', legacyOutputPreampPercent: 50},
+			]),
+			mixerJson: JSON.stringify({
+				version: 2,
+				strips: [{sourceId: 'input-1', gainDb: 0, pan: 0, panLeft: -1, panRight: 1, legacyPanDepthDb: -6}],
+				routes: [{id: 'r', fromId: 'input-1', toId: 'live-bus', legacyPreFader: true}],
+				master: {gainDb: 0, legacyMasterPan: 0.5},
+			}),
+		};
+		const migrated = migrateStudioProfile({
+			...base,
+			settings: {...base.settings, mixerPresets: [preset]},
+		});
+		const saved = migrated.settings.mixerPresets[0]!;
+		expect(saved.stripsJson).not.toContain('legacy');
+		expect(saved.mixerJson).not.toContain('legacy');
+		const strips = JSON.parse(saved.stripsJson) as Array<{gainDb: number; pan: number}>;
+		// Centre pan under -6 dB depth = -6 dB both sides -> gain -6.
+		expect(strips[0]!.gainDb).toBeCloseTo(-6, 6);
+		expect(strips[0]!.pan).toBeCloseTo(0, 9);
+	});
+
+	it('legacy app-audio / machine facts become runtime hints, not stored fields', () => {
+		const raw = {
+			...defaultStudioProfile(),
+			settings: {
+				...defaultStudioProfile().settings,
+				screenShareAppAudio: false,
+				detectedCores: 8,
+				detectedRamGB: 16,
+				detectedGpu: 'GeForce RTX',
+				detectedHwEncoder: true,
+				machineDetected: true,
+				currentTierReason: 'old reason',
+			},
+		};
+		expect(legacyProfileHints(raw)).toEqual({
+			legacyScreenShareAppAudio: false,
+			legacyMachineDetection: {cores: 8, totalRamGB: 16, gpuName: 'GeForce RTX', hwEncoder: true},
+		});
+		const migrated = migrateStudioProfile(raw);
+		for (const key of ['screenShareAppAudio', 'detectedCores', 'machineDetected', 'currentTierReason']) {
+			expect(key in migrated.settings, key).toBe(false);
+		}
+		expect(legacyProfileHints(migrated)).toEqual({});
 	});
 
 	it('existing profile migrates its strip gate to a gate insert at the chain end', () => {
 		const base = defaultStudioProfile();
 		const {gateInsertMigrated: _absent, ...legacySettings} = base.settings;
-		const legacy: StudioProfile = {
+		const legacy = {
 			...base,
 			settings: {
 				...legacySettings,
@@ -828,7 +904,7 @@ describe('built-in insert plugins (EQ / compressor / limiter / gate)', () => {
 
 	it('migrated gate is bypassed when the old voice-strip gate was off', () => {
 		const base = defaultStudioProfile();
-		const legacy: StudioProfile = {
+		const legacy = {
 			...base,
 			settings: {...base.settings, gateInsertMigrated: false, gateThresholdDb: -50},
 			strips: base.strips.map((strip) =>
@@ -896,12 +972,7 @@ describe('removed scene feature', () => {
 		for (const key of ['sceneWidth', 'sceneHeight', 'sceneFps', 'screenShareSceneSource']) {
 			expect(key in migrated.settings, key).toBe(false);
 		}
-		expect(migrated.settings.legacyFixedSettings).toMatchObject({
-			sceneWidth: 640,
-			sceneHeight: 360,
-			sceneFps: 12,
-			screenShareSceneSource: true,
-		});
+		expect('legacyFixedSettings' in migrated.settings).toBe(false);
 		expect(defaultStudioProfile()).not.toHaveProperty('scenes');
 	});
 });
@@ -928,14 +999,14 @@ describe('profile store', () => {
 
 	it('saves atomically, keeps a backup and recovers from corruption', () => {
 		saveStudioProfile(root, defaultStudioProfile());
-		const renamed = {...defaultStudioProfile(), sampleRate: 44100};
+		const renamed = {...defaultStudioProfile(), settings: {...defaultStudioProfile().settings, masterGainDb: -7}};
 		saveStudioProfile(root, renamed);
-		expect(loadStudioProfile(root).profile.sampleRate).toBe(44100);
+		expect(loadStudioProfile(root).profile.settings.masterGainDb).toBe(-7);
 		fs.writeFileSync(path.join(root, 'studio-profile.json'), '{broken');
 		const recovered = loadStudioProfile(root);
 		expect(recovered.source).toBe('backup');
-		// Backup is the first (default) save: no legacy sampleRate generated.
-		expect(recovered.profile.sampleRate).toBeUndefined();
+		// Backup is the first (default) save.
+		expect(recovered.profile.settings.masterGainDb).toBe(0);
 	});
 
 	it('fsync EPERM/EINVAL/ENOTSUP does not fail the save', () => {
@@ -953,9 +1024,10 @@ describe('profile store', () => {
 		).toThrow();
 		// Rapid successive saves (mixer drags) all land, latest wins.
 		for (let i = 0; i < 5; i += 1) {
-			saveStudioProfile(root, {...defaultStudioProfile(), sampleRate: 48000 + i});
+			const profile = {...defaultStudioProfile(), settings: {...defaultStudioProfile().settings, masterGainDb: -i}};
+			saveStudioProfile(root, profile);
 		}
-		expect(loadStudioProfile(root).profile.sampleRate).toBe(48004);
+		expect(loadStudioProfile(root).profile.settings.masterGainDb).toBe(-4);
 	});
 
 	it('strips any plain-text token and rejects newer versions', () => {
@@ -1098,20 +1170,6 @@ describe('vst3 host', () => {
 	});
 });
 
-describe('daw share', () => {
-	it('defaults differ per OS and mono channel pairs are rejected', () => {
-		expect(defaultDawShareInputKind('win32')).toBe('asio-loopback');
-		expect(defaultDawShareInputKind('darwin')).toBe('screen-capture-kit');
-		expect(defaultDawShareInputKind('linux')).toBe('pipewire-monitor');
-		expect(
-			validateDawShareConfig(
-				{inputDeviceIds: [], inputKind: 'asio-loopback', deviceId: null, channelPair: [2, 2]},
-				'win32',
-			),
-		).toHaveLength(1);
-	});
-});
-
 describe('quality tiers (low-spec operation)', () => {
 	it('detects the initial tier from numeric thresholds', () => {
 		expect(detectInitialTier({cores: 16, totalRamGB: 32, gpuName: 'NVIDIA GeForce RTX 4070', hwEncoder: true})).toBe('high');
@@ -1247,23 +1305,21 @@ describe('quality tiers (low-spec operation)', () => {
 	it('old profiles gain low-spec defaults through the settings merge', () => {
 		const migrated = migrateStudioProfile({version: 1, settings: {meterFps: 24, musicPreset: false, maxTracks: 2}});
 		expect('meterFps' in migrated.settings).toBe(false);
-		expect(migrated.settings.legacyFixedSettings).toMatchObject({meterFps: 24, musicPreset: false, maxTracks: 2});
+		expect('legacyFixedSettings' in migrated.settings).toBe(false);
 		expect(migrated.settings).toMatchObject({
 			qualityTier: 'auto',
 			qualityTierLocked: false,
 			heavyEffectsOff: false,
-			detectedCores: 0,
-			detectedRamGB: 0,
-			detectedGpu: '',
-			detectedHwEncoder: false,
-			machineDetected: false,
-			currentTierReason: '',
 		});
+		// Machine detection / tier reason are runtime state, not stored.
+		for (const key of ['detectedCores', 'detectedRamGB', 'detectedGpu', 'detectedHwEncoder', 'machineDetected', 'currentTierReason']) {
+			expect(key in migrated.settings, key).toBe(false);
+		}
 	});
 });
 
-describe('DAW output as input (three groups)', () => {
-	it('selects render loopback and app process loopback across groups', () => {
+describe('mixer input / audio-share output selections (three groups)', () => {
+	it('builds render-loopback and app process-loopback selections', () => {
 		const render = renderLoopbackShareInput({id: '{render-1}', name: 'Speakers (IF Out 1-2)', channels: 2});
 		const app = processLoopbackShareInput({pid: 4242, name: 'Cubase13.exe'});
 		expect(render.group).toBe('render-loopback');
@@ -1272,11 +1328,58 @@ describe('DAW output as input (three groups)', () => {
 		expect(app.group).toBe('process-loopback');
 		expect(app.inputKind).toBe('wasapi-process-loopback');
 		expect(app.targetProcessId).toBe(4242);
-		const profile = applyMultipleShareInputs(defaultStudioProfile(), [app, render]);
-		expect(profile.dawShare.inputs?.map((input) => input.group)).toEqual(['process-loopback', 'render-loopback']);
-		expect(profile.dawShare.targetProcessId).toBe(4242);
-		expect(profile.sources.find((s) => s.id === 'daw-share')?.targetProcessId).toBe(4242);
-		expect(profile.sources.find((s) => s.id === 'daw-share-2')?.deviceId).toBe('{render-1}');
+		expect(toSelection(app)).toMatchObject({group: 'process-loopback', targetProcessId: 4242, deviceId: null});
+		expect(toSelection(render)).toMatchObject({group: 'render-loopback', deviceId: '{render-1}'});
+	});
+
+	it('legacy dawShare migrates to generic mixer inputs and is not re-saved', () => {
+		const base = defaultStudioProfile();
+		const legacy = {
+			...base,
+			sources: [
+				base.sources[0]!,
+				{id: 'daw-share', kind: 'daw-share', name: 'DAW Share', enabled: true, deviceId: null, channelPairStart: 0, mono: false, latencyCompensationMs: 0, trackName: '', trackEnabled: true},
+				{id: 'daw-share-2', kind: 'daw-share', name: 'Speakers', enabled: true, deviceId: '{render-1}', inputKind: 'wasapi-loopback', channelPairStart: 0, mono: false, latencyCompensationMs: 0, trackName: '', trackEnabled: true},
+			],
+			strips: [
+				base.strips[0]!,
+				{sourceId: 'daw-share', gainDb: -3, muted: false, solo: false, pan: 0, panLeft: -1, panRight: 1, preampPercent: 100},
+				{sourceId: 'daw-share-2', gainDb: -6, muted: false, solo: false, pan: 0, panLeft: -1, panRight: 1, preampPercent: 100},
+			],
+			routes: [
+				base.routes[0]!,
+				{id: 'route-daw-live', fromId: 'daw-share', toId: 'live-bus', enabled: true, gainDb: 0, mainOutput: true},
+				{id: 'route-daw-share-2-live', fromId: 'daw-share-2', toId: 'live-bus', enabled: true, gainDb: -2, mainOutput: true},
+				base.routes[2]!,
+			],
+			settings: {...base.settings, dawChannelPairStart: 4, audioShareOutput: null},
+			dawShare: {
+				inputKind: 'wasapi-process-loopback',
+				deviceId: null,
+				inputDeviceIds: ['process:4242:Cubase13.exe', '{render-1}'],
+				channelPair: [4, 5],
+				targetProcessId: 4242,
+				targetProcessName: 'Cubase13.exe',
+				inputs: [
+					{id: 'process:4242:Cubase13.exe', group: 'process-loopback', inputKind: 'wasapi-process-loopback', name: 'Cubase', deviceId: null, targetProcessId: 4242, targetProcessName: 'Cubase13.exe'},
+					{id: '{render-1}', group: 'render-loopback', inputKind: 'wasapi-loopback', name: 'Speakers', deviceId: '{render-1}', targetProcessId: null, targetProcessName: null},
+				],
+			},
+		};
+		const migrated = migrateStudioProfile(legacy);
+		expect(migrated).not.toHaveProperty('dawShare');
+		expect(migrated.settings).not.toHaveProperty('dawChannelPairStart');
+		expect(migrated.sources.find((source) => source.id === 'input-1')).toMatchObject({
+			kind: 'mixer-input', name: '入力', inputGroup: 'process-loopback', targetProcessId: 4242, channelPairStart: 4,
+		});
+		expect(migrated.sources.find((source) => source.id === 'input-2')).toMatchObject({
+			kind: 'mixer-input', inputGroup: 'render-loopback', deviceId: '{render-1}', channelPairStart: 4,
+		});
+		expect(migrated.strips.find((strip) => strip.sourceId === 'input-1')?.gainDb).toBe(-3);
+		expect(migrated.routes).toContainEqual(expect.objectContaining({id: 'route-input-live', fromId: 'input-1', toId: 'live-bus'}));
+		expect(migrated.routes.some((route) => route.fromId.startsWith('daw-share'))).toBe(false);
+		// Idempotent: migrating the migrated profile changes nothing.
+		expect(migrateStudioProfile(migrated)).toEqual(migrated);
 	});
 });
 
@@ -1414,8 +1517,8 @@ describe('bug hunt regressions 2026-12-14 (desktop core)', () => {
 	});
 
 	it('virtual devices rank last and brand-only is not loopback', async () => {
-		const {rankEndpointsForDawShare, classifyWindowsEndpoint} = await import('@electron/studio/WindowsAudio');
-		const ranked = rankEndpointsForDawShare([
+		const {rankShareInputEndpoints, classifyWindowsEndpoint} = await import('@electron/studio/WindowsAudio');
+		const ranked = rankShareInputEndpoints([
 			{id: 'vb', name: 'CABLE Output (VB-Audio Virtual Cable)', channels: 2},
 			{id: 'mic', name: 'Microphone (USB)', channels: 1},
 		]);
@@ -1424,33 +1527,17 @@ describe('bug hunt regressions 2026-12-14 (desktop core)', () => {
 		expect(classifyWindowsEndpoint({id: 'lb', name: 'Loopback (RME Babyface)', channels: 2}).kind).toBe('asio-loopback');
 	});
 
-	it('shrinking DAW inputs prunes stale sources; empty clears', () => {
-		const three = applyMultipleShareInputs(defaultStudioProfile(), [
-			renderLoopbackShareInput({id: 'a', name: 'A', channels: 2}),
-			renderLoopbackShareInput({id: 'b', name: 'B', channels: 2}),
-			renderLoopbackShareInput({id: 'c', name: 'C', channels: 2}),
-		]);
-		expect(three.sources.some((src) => src.id === 'daw-share-3')).toBe(true);
-		const one = applyMultipleShareInputs(three, [renderLoopbackShareInput({id: 'a', name: 'A', channels: 2})]);
-		expect(one.sources.some((src) => src.id === 'daw-share-2')).toBe(false);
-		expect(one.routes.some((r) => r.fromId === 'daw-share-2')).toBe(false);
-		const none = applyMultipleShareInputs(three, []);
-		expect(none.dawShare.inputs).toEqual([]);
-		expect(none.dawShare.deviceId).toBeNull();
-		expect(none.sources.some((src) => src.id.startsWith('daw-share'))).toBe(false);
-	});
-
 	it('muted routes do not trigger hazard warnings', () => {
 		const profile = defaultStudioProfile();
 		const withRoute = {
 			...profile,
-			routes: [...profile.routes, {id: 'r-x', fromId: 'daw-share', toId: 'fluxer-voice', enabled: true, gainDb: 0, muted: true}],
+			routes: [...profile.routes, {id: 'r-x', fromId: 'input-1', toId: 'fluxer-voice', enabled: true, gainDb: 0, muted: true}],
 		};
-		expect(validateRouting(withRoute).some((p) => p.kind === 'daw-into-voice-mic')).toBe(false);
+		expect(validateRouting(withRoute).some((p) => p.kind === 'input-into-voice-mic')).toBe(false);
 		const unmuted = {
 			...withRoute,
 			routes: withRoute.routes.map((r) => (r.id === 'r-x' ? {...r, muted: false} : r)),
 		};
-		expect(validateRouting(unmuted).some((p) => p.kind === 'daw-into-voice-mic')).toBe(true);
+		expect(validateRouting(unmuted).some((p) => p.kind === 'input-into-voice-mic')).toBe(true);
 	});
 });
