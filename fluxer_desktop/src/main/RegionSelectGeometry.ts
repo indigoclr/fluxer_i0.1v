@@ -24,25 +24,6 @@ export const MIN_REGION_NATIVE_PX = 16;
 
 const clamp = (value: number, min: number, max: number): number => Math.min(max, Math.max(min, value));
 
-/** Normalize a drag between two points and clamp it to the display. */
-export function normalizeDragRect(
-	startX: number,
-	startY: number,
-	endX: number,
-	endY: number,
-	displayWidth: number,
-	displayHeight: number,
-): RegionRect | null {
-	if (![startX, startY, endX, endY, displayWidth, displayHeight].every(Number.isFinite)) return null;
-	if (displayWidth <= 0 || displayHeight <= 0) return null;
-	const x1 = clamp(Math.min(startX, endX), 0, displayWidth);
-	const y1 = clamp(Math.min(startY, endY), 0, displayHeight);
-	const x2 = clamp(Math.max(startX, endX), 0, displayWidth);
-	const y2 = clamp(Math.max(startY, endY), 0, displayHeight);
-	if (x2 - x1 < 1 || y2 - y1 < 1) return null;
-	return {x: x1, y: y1, width: x2 - x1, height: y2 - y1};
-}
-
 /**
  * Convert a DIP rectangle on one display to native frame pixels and
  * normalized fractions. DPI is applied exactly once, here; the crop
