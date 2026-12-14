@@ -42,7 +42,11 @@ export interface DiscoveredPlugin {
  * most plugins report 'unknown' until they load or fail; Waves
  * licenses live in Waves Central / the plugin's own UI. */
 export interface PluginAuthorizationInfo {
-	readonly status: 'unknown' | 'authorized' | 'unauthorized' | 'error';
+	// Authorization state machine per class: unknown / authorized /
+	// unauthorized / popup-pending / crashed (+ error for scan/load
+	// failures that are none of those). No state is terminal except a
+	// user-visible, reversible blacklist after repeated crashes.
+	readonly status: 'unknown' | 'authorized' | 'unauthorized' | 'popup-pending' | 'crashed' | 'error';
 	readonly source: string;
 	readonly detail: string;
 	readonly guidance: string;
@@ -58,6 +62,17 @@ export function pluginAuthorizationInfo(plugin: {
 	scanError?: string | null;
 }): PluginAuthorizationInfo {
 	const error = plugin.scanError ?? '';
+	if (/popup-pending|認証待ち|ベンダーポップアップ.*待ち/i.test(error)) {
+		return {status: 'popup-pending', source: 'vendor popup', detail: error,
+			guidance: 'ベンダーの認証ポップアップが表示されている場合は、その画面で認証を完了してください。待ち時間に上限は設けず、ブラックリスト化もしません。完了後に再スキャンしてください。'};
+	}
+	// WaveShell gateway reporting zero classes is an authorization
+	// hint (licenses not activated in Waves Central), not proof of a
+	// broken module.
+	if (plugin.isWaveShell && /zero classes|0 classes|クラス.*0|1件も返|列挙できません/i.test(error)) {
+		return {status: 'unauthorized', source: 'WaveShell zero classes', detail: error,
+			guidance: 'WaveShellがプラグインを返していません。Waves CentralのManage LicensesでライセンスをこのPCまたはUSBへ送り、再スキャンしてください。シェルはCommon Files\\VST3に置かれている必要があります（Waves Central更新後は再コピーが必要な場合があります）。'};
+	}
 	if (/licen[cs]e|authori[sz]|activation|activate|expired|demo|trial|not authorized|unauthorized/i.test(error)) {
 		return {status: 'unauthorized', source: 'scan/load error', detail: error,
 			guidance: 'メーカーのライセンス管理アプリ（WavesはWaves Central）で認証し、再スキャンしてください。認証の回避は行いません。'};
@@ -160,18 +175,40 @@ export function vst3BlacklistKey(slot: {readonly classId: string | null; readonl
 	return `${slot.classId}|${module.toLowerCase()}`;
 }
 
-export function standardVst3Folders(platform: NodeJS.Platform = process.platform): Array<string> {
+export function standardVst3Folders(
+	platform: NodeJS.Platform = process.platform,
+	env: Record<string, string | undefined> = process.env,
+): Array<string> {
 	switch (platform) {
-		case 'win32':
+		case 'win32': {
 			// WaveShell normally lands in Common Files\\VST3; the Waves
 			// install folders are added so a shell placed there is found
-			// too. Missing folders are skipped by the scanner.
-			return [
+			// too. Resolve from the environment first: Windows is not
+			// always on C:, and a hard-coded C: scan silently finds no
+			// Waves at all on such machines. Missing folders are
+			// skipped by the scanner; duplicates are removed.
+			const common = env.CommonProgramFiles;
+			const commonX86 = env['CommonProgramFiles(x86)'];
+			const programFiles = env.ProgramFiles;
+			const programFilesX86 = env['ProgramFiles(x86)'];
+			const candidates = [
+				common ? `${common}\\VST3` : null,
+				commonX86 ? `${commonX86}\\VST3` : null,
+				programFilesX86 ? `${programFilesX86}\\Waves` : null,
+				programFiles ? `${programFiles}\\Waves` : null,
 				'C:\\Program Files\\Common Files\\VST3',
 				'C:\\Program Files (x86)\\Common Files\\VST3',
 				'C:\\Program Files (x86)\\Waves',
 				'C:\\Program Files\\Waves',
-			];
+			].filter((folder): folder is string => folder != null && folder.length > 0);
+			const seen = new Set<string>();
+			return candidates.filter((folder) => {
+				const key = folder.toLowerCase();
+				if (seen.has(key)) return false;
+				seen.add(key);
+				return true;
+			});
+		}
 		case 'darwin':
 			return ['/Library/Audio/Plug-Ins/VST3', '/Applications/Waves'];
 		default:
@@ -206,7 +243,10 @@ export function scanVst3Folders(folders: ReadonlyArray<string>, maxDepth = 3): A
 				}
 				continue;
 			}
-			if (entry.isDirectory() && depth < maxDepth) walk(full, depth + 1);
+			// Follow symlinked/junction folders too: a redirected VST3
+			// or Waves folder must not make its plugins invisible.
+			const isDir = entry.isDirectory() || (entry.isSymbolicLink() && (() => { try { return fs.statSync(full).isDirectory(); } catch { return false; } })());
+			if (isDir && depth < maxDepth) walk(full, depth + 1);
 		}
 	};
 	for (const folder of folders) walk(folder, 0);
@@ -540,6 +580,41 @@ export class Vst3ChainController {
 		this.state = state;
 		for (const listener of this.listeners) listener(state);
 	}
+}
+
+/**
+ * Parse one throwaway scan process's stdout. Vendor modules may print
+ * banners/warnings to stdout before the JSON result; a strict
+ * JSON.parse then fails and every plugin in that module (a whole
+ * WaveShell) vanishes behind "scan output unreadable". Accept the
+ * last JSON object in the output instead.
+ */
+export function parseVst3ScanOutput(stdout: string): {classes?: Array<ScannedPluginClass>; error?: string} | null {
+	const trimmed = stdout.trim();
+	if (!trimmed) return null;
+	const candidates = [trimmed];
+	const firstBrace = trimmed.indexOf('{');
+	const lastBrace = trimmed.lastIndexOf('}');
+	if (firstBrace > 0 && lastBrace > firstBrace) candidates.push(trimmed.slice(firstBrace, lastBrace + 1));
+	// Also try each line, last first (result is printed last).
+	for (const line of trimmed.split(/\r?\n/).reverse()) {
+		const text = line.trim();
+		if (text.startsWith('{')) candidates.push(text);
+	}
+	for (const candidate of candidates) {
+		try {
+			const parsed = JSON.parse(candidate) as {classes?: unknown; error?: unknown};
+			if (parsed != null && typeof parsed === 'object' && (Array.isArray(parsed.classes) || typeof parsed.error === 'string')) {
+				return {
+					classes: Array.isArray(parsed.classes) ? (parsed.classes as Array<ScannedPluginClass>) : undefined,
+					error: typeof parsed.error === 'string' ? parsed.error : undefined,
+				};
+			}
+		} catch {
+			// Try the next candidate shape.
+		}
+	}
+	return null;
 }
 
 /**
