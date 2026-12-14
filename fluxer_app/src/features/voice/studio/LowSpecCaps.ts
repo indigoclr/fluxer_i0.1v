@@ -17,9 +17,9 @@ export interface LowSpecHooks {
 	readonly tier: string;
 	readonly effectiveTier: string;
 	readonly softwareCapped: boolean;
-	readonly sceneWidth: number;
-	readonly sceneHeight: number;
-	readonly sceneFps: number;
+	readonly videoWidth: number;
+	readonly videoHeight: number;
+	readonly videoFps: number;
 	readonly videoBitrateKbps: number;
 	readonly meterFps: number;
 	readonly previewFps: number;
@@ -52,9 +52,9 @@ export function parseLowSpecHooks(raw: unknown): LowSpecHooks | null {
 		tier: typeof record.tier === 'string' ? record.tier : record.effectiveTier,
 		effectiveTier: record.effectiveTier,
 		softwareCapped: record.softwareCapped === true,
-		sceneWidth: num(record.sceneWidth, 1920),
-		sceneHeight: num(record.sceneHeight, 1080),
-		sceneFps: num(record.sceneFps, 30),
+		videoWidth: num(record.videoWidth, 1920),
+		videoHeight: num(record.videoHeight, 1080),
+		videoFps: num(record.videoFps, 30),
 		videoBitrateKbps: num(record.videoBitrateKbps, 6000),
 		meterFps: num(record.meterFps, 30),
 		previewFps: num(record.previewFps, 15),
@@ -139,9 +139,9 @@ export function capVideoQualityCaps<T extends VideoCapsLike>(caps: T, hooks: Low
 	if (hooks == null) return caps;
 	return {
 		...caps,
-		screenShareMaxHeight: Math.min(caps.screenShareMaxHeight, hooks.sceneHeight),
-		screenShareMaxFrameRate: Math.min(caps.screenShareMaxFrameRate, hooks.sceneFps),
-		cameraMaxHeight: Math.min(caps.cameraMaxHeight, hooks.sceneHeight),
+		screenShareMaxHeight: Math.min(caps.screenShareMaxHeight, hooks.videoHeight),
+		screenShareMaxFrameRate: Math.min(caps.screenShareMaxFrameRate, hooks.videoFps),
+		cameraMaxHeight: Math.min(caps.cameraMaxHeight, hooks.videoHeight),
 	};
 }
 
@@ -156,11 +156,11 @@ export function capCaptureDimensions(
 	hooks: LowSpecHooks | null,
 ): {width: number; height: number; frameRate: number} {
 	if (hooks == null) return dimensions;
-	const scale = Math.min(1, hooks.sceneWidth / dimensions.width, hooks.sceneHeight / dimensions.height);
+	const scale = Math.min(1, hooks.videoWidth / dimensions.width, hooks.videoHeight / dimensions.height);
 	const even = (value: number) => Math.max(2, Math.round(value / 2) * 2);
 	return {
 		width: even(dimensions.width * scale),
 		height: even(dimensions.height * scale),
-		frameRate: Math.min(dimensions.frameRate, hooks.sceneFps),
+		frameRate: Math.min(dimensions.frameRate, hooks.videoFps),
 	};
 }
