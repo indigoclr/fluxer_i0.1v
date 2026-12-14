@@ -1275,6 +1275,54 @@ export default function StudioTab(): React.ReactElement {
 	const [dropSlotIndex, setDropSlotIndex] = useState<number | null>(null);
 	// Scenes
 	const [newSceneName, setNewSceneName] = useState('');
+	// Capture sharing (画面/ウィンドウ/アプリ/カメラ/範囲/シーン) + audio share
+	const [captureTab, setCaptureTab] = useState<'screen' | 'window' | 'app' | 'camera' | 'region' | 'scene'>('screen');
+	const [captureSources, setCaptureSources] = useState<Array<{id: string; name: string; thumbnailDataUrl?: string; nativeWidth?: number; nativeHeight?: number; isOwnWindow?: boolean}>>([]);
+	const [captureCameras, setCaptureCameras] = useState<Array<{deviceId: string; label: string}>>([]);
+	const [captureSelected, setCaptureSelected] = useState<string>('');
+	const [captureStatus, setCaptureStatus] = useState('未取得');
+	const [captureBusy, setCaptureBusy] = useState(false);
+	const refreshCaptureSources = useCallback(async () => {
+		setCaptureBusy(true);
+		try {
+			const {loadScreenShareDesktopSources} = await import('@app/features/voice/components/modals/screen_share_picker_modal/DesktopSourceLoader');
+			const sources = await loadScreenShareDesktopSources({force: true});
+			setCaptureSources(sources);
+			const devices = await navigator.mediaDevices.enumerateDevices().catch(() => []);
+			setCaptureCameras(devices.filter((d) => d.kind === 'videoinput').map((d, i) => ({deviceId: d.deviceId, label: d.label || `カメラ ${i + 1}`})));
+			setCaptureStatus(`画面 ${sources.filter((s) => s.id.startsWith('screen:')).length} / ウィンドウ ${sources.filter((s) => s.id.startsWith('window:')).length}`);
+		} catch (error) {
+			setCaptureStatus(`取得失敗: ${error instanceof Error ? error.message : String(error)}`);
+		} finally { setCaptureBusy(false); }
+	}, []);
+	useEffect(() => { void refreshCaptureSources(); }, [refreshCaptureSources]);
+	const startCaptureShare = useCallback(async () => {
+		setCaptureBusy(true);
+		try {
+			const flow = await import('@app/features/voice/utils/ScreenShareStartFlow');
+			let ok = false;
+			if (captureTab === 'camera') {
+				if (!captureSelected) { setCaptureStatus('カメラを選択してください'); return; }
+				ok = await flow.startConfiguredDeviceScreenShare(captureSelected);
+			} else {
+				const source = captureSources.find((s) => s.id === captureSelected);
+				if (!source) { setCaptureStatus('取り込み元を選択してください'); return; }
+				ok = await flow.startConfiguredDisplayScreenShare(source.id, {
+					sourceDimensions: source.nativeWidth && source.nativeHeight ? {width: source.nativeWidth, height: source.nativeHeight} : undefined,
+					preferredDisplaySurface: source.id.startsWith('window:') ? 'window' : 'monitor',
+					isOwnWindow: source.isOwnWindow === true,
+				});
+			}
+			setCaptureStatus(ok ? '● 共有中' : '開始できませんでした（通話接続中か確認）');
+		} catch (error) {
+			setCaptureStatus(`開始失敗: ${error instanceof Error ? error.message : String(error)}`);
+		} finally { setCaptureBusy(false); }
+	}, [captureTab, captureSelected, captureSources]);
+	const stopCaptureShare = useCallback(async () => {
+		const {stopActiveScreenShare} = await import('@app/features/voice/components/ActiveScreenShareMenu');
+		await stopActiveScreenShare().catch(() => undefined);
+		setCaptureStatus('停止');
+	}, []);
 	// Call test panel
 	const [activity, setActivity] = useState({inCall: false, liveSharing: false, discordSending: false});
 	const [powerText, setPowerText] = useState('');
@@ -3362,7 +3410,43 @@ export default function StudioTab(): React.ReactElement {
 				</Section>
 
 								<Section id="studio-screen-share" title="画面共有・シーン（OBS型取り込み統合）" defaultOpen>
-					<Note>既存の画面共有をベースに、範囲取り込みとアプリケーション音声取り込みを組み合わせます。シーンのソース配置は下の「シーン」で編集します。</Note>
+					<Note>取り込み式共有: 画面／ウィンドウ／アプリ／カメラ／範囲／シーンから選んで開始します。通話中は通話画面の画面共有ボタンでも同じピッカーが開きます。アプリ音声は下のトグルで連動し、オーディオ共有は画面共有とは別枠で単独開始できます。</Note>
+					<div className={styles.row} role="tablist" aria-label="取り込み種別">
+						{([['screen','画面'],['window','ウィンドウ'],['app','アプリ'],['camera','カメラ'],['region','範囲'],['scene','シーン']] as const).map(([key,label]) => (
+							<Btn key={key} ariaLabel={label} onClick={() => { setCaptureTab(key); setCaptureSelected(''); if (key === 'region') setSetting('screenShareRegionEnabled', true); }}>{captureTab === key ? `● ${label}` : label}</Btn>
+						))}
+						<Btn disabled={captureBusy} onClick={() => void refreshCaptureSources()}>更新</Btn>
+						<span role="status">{captureStatus}</span>
+					</div>
+					{captureTab === 'camera' ? (
+						<div className={styles.row}>
+							{captureCameras.length === 0 ? <Note>カメラなし</Note> : captureCameras.map((cam) => (
+								<Btn key={cam.deviceId} onClick={() => setCaptureSelected(cam.deviceId)}>{captureSelected === cam.deviceId ? `● ${cam.label}` : cam.label}</Btn>
+							))}
+						</div>
+					) : captureTab === 'scene' ? (
+						<div className={styles.row}>
+							{profile.scenes.length === 0 ? <Note>シーンなし（下のシーンで作成）</Note> : profile.scenes.map((scene) => (
+								<Btn key={scene.id} onClick={() => update((draft) => { draft.activeSceneId = scene.id; draft.settings.screenShareSceneSource = true; })}>{profile.activeSceneId === scene.id ? `● ${scene.name}` : scene.name}</Btn>
+							))}
+						</div>
+					) : (
+						<div className={styles.row}>
+							{captureSources.filter((s) => captureTab === 'screen' || captureTab === 'region' ? s.id.startsWith('screen:') : s.id.startsWith('window:')).slice(0, 24).map((source) => (
+								<button key={source.id} type="button" className={styles.card} aria-pressed={captureSelected === source.id} title={source.name} onClick={() => setCaptureSelected(source.id)}>
+									{source.thumbnailDataUrl ? <img src={source.thumbnailDataUrl} alt="" style={{width: 160, height: 90, objectFit: 'cover', display: 'block'}} /> : null}
+									<span>{captureSelected === source.id ? '● ' : ''}{source.name}</span>
+								</button>
+							))}
+						</div>
+					)}
+					{captureSelected && captureTab !== 'camera' && captureTab !== 'scene' && (() => { const sel = captureSources.find((s) => s.id === captureSelected); return sel?.thumbnailDataUrl ? <img src={sel.thumbnailDataUrl} alt={sel.name} style={{maxWidth: 480, width: '100%', display: 'block'}} /> : null; })()}
+					<div className={styles.row}>
+						<Btn big disabled={captureBusy || captureTab === 'scene'} title={captureTab === 'scene' ? 'シーン合成publishは未配線: シーン選択のみ保存' : undefined} onClick={() => void startCaptureShare()}>共有開始</Btn>
+						<Btn disabled={captureBusy} onClick={() => void stopCaptureShare()}>停止</Btn>
+						<Btn onClick={() => { void import('@app/features/voice/components/modals/ScreenSharePickerModal').then((m) => m.openScreenSharePickerModal()); }}>ピッカー</Btn>
+					</div>
+					<Check label="アプリケーション音声を取り込む" checked={settings.screenShareAppAudio ?? true} onChange={(v) => setSetting('screenShareAppAudio', v)} />
 					<Check label="範囲取り込み（リージョンクロップ）を有効化" checked={settings.screenShareRegionEnabled ?? false} onChange={(v) => setSetting('screenShareRegionEnabled', v)} />
 					<div className={styles.row}>
 						<Btn onClick={() => { setSetting('screenShareRegionWidth', 1920); setSetting('screenShareRegionHeight', 1080); }}>プリセット 1920×1080</Btn>
@@ -3373,13 +3457,9 @@ export default function StudioTab(): React.ReactElement {
 					<NumField label="範囲 Y px" value={settings.screenShareRegionY ?? 0} min={0} max={4320} onChange={(v) => setSetting('screenShareRegionY', v)} />
 					<NumField label="範囲 幅 px" value={settings.screenShareRegionWidth ?? 1280} min={16} max={7680} step={2} onChange={(v) => setSetting('screenShareRegionWidth', v)} />
 					<NumField label="範囲 高さ px" value={settings.screenShareRegionHeight ?? 720} min={16} max={4320} step={2} onChange={(v) => setSetting('screenShareRegionHeight', v)} />
-					<Check label="アプリケーション音声を取り込む（未配線: 保存のみ。アプリ音声はDAW／共有インプット経路で取り込みます）" checked={settings.screenShareAppAudio ?? true} onChange={(v) => setSetting('screenShareAppAudio', v)} />
-					<Check label="シーン合成を画面共有ソースにする（未配線: 保存のみ、共有ソースへ未反映）" checked={settings.screenShareSceneSource ?? false} onChange={(v) => setSetting('screenShareSceneSource', v)} />
-				</Section>
-
-				<Section title="オーディオ共有（画面共有とは別枠）" defaultOpen>
-					<Note>画面共有とは別枠の音声専用共有です。単独でも画面共有と同時でも使えます。入力は下のDAW出力共有・共有インプットで複数選択します。</Note>
-					<Check label="オーディオ共有を有効化" checked={settings.audioShareEnabled ?? false} onChange={(v) => setSetting('audioShareEnabled', v)} />
+					<Check label="シーン合成を画面共有ソースにする（未配線: 選択保存のみ、合成publish未反映）" checked={settings.screenShareSceneSource ?? false} onChange={(v) => setSetting('screenShareSceneSource', v)} />
+					<Note>オーディオ共有（別枠・独立開始）: 画面共有なしでも開始でき、通話画面ミキサーの Audio ボタンでも開始/停止できます。</Note>
+					<Check label={settings.audioShareEnabled ? 'オーディオ共有 ● 開始中' : 'オーディオ共有を開始'} checked={settings.audioShareEnabled ?? false} onChange={(v) => setSetting('audioShareEnabled', v)} />
 					<label className={styles.label}>
 						共有先
 						<select className={styles.select} value={settings.audioShareDestination ?? 'fluxer'} onChange={(e) => setSetting('audioShareDestination', e.target.value as StudioSettings['audioShareDestination'])}>
@@ -3394,7 +3474,7 @@ export default function StudioTab(): React.ReactElement {
 					</label>
 				</Section>
 
-<Section id="studio-mixer" title="ミキサー" defaultOpen>
+				<Section id="studio-mixer" title="ミキサー" defaultOpen>
 					<Note>
 						通話画面下部ミキサーと同一プロファイル・同一ストリップです。信号順序（直接入力＝声ストリップのみ）: 入力→入力プリアンプ→インサートチェーン（内蔵/VST3混在）→Preセンド→ミュート→フェーダー→Postセンド→出力プリアンプ→出力。音声処理（内蔵インサート＋VST3チェーン）は直接入力（声）専用で、DAW共有／アプリ音声／バス／マスターには処理チェーンも処理設定もありません（プリアンプ・フェーダー・パン・ミュート・ソロ・ルーティング・センド、マスターはトリムのみ。インサート欄自体が表示されません）。プリアンプは内蔵・常設（0〜200%、100%がユニティ。入力/バスは入出力両方、マスターは出力のみ）で、出力プリアンプはメイン出力のみをトリムしセンドレベルは変わりません。ゲートは常設ではなく直接入力専用チェーンの内蔵インサートです。下の直接入力（声）専用インサートチェーンで内蔵ゲートを追加し、任意の位置へ並び替えて使います。変更は自動保存で即時エンジンへ反映されます。メーターは声バス／Liveバス（L/R）計測による近似です。
 					</Note>
