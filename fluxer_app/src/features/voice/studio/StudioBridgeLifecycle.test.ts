@@ -1,0 +1,50 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+import {describe, expect, it} from 'vitest';
+import {
+	setStudioVoiceMuted,
+	studioBridgeKey,
+	studioBridgeRetryDelayMs,
+} from './StudioBridgeLifecycle';
+
+describe('studioBridgeKey (restart identity)', () => {
+	const base = {
+		audioShare: {
+			enabled: true,
+			destination: 'fluxer' as const,
+			trackName: 'Share',
+			outputName: 'IF Loopback',
+			outputId: '{if-1}',
+			outputGroup: 'capture',
+			channelPairStart: 0,
+		},
+	};
+	it('same shape keeps the same key (no mid-call restart)', () => {
+		expect(studioBridgeKey(base)).toBe(studioBridgeKey(structuredClone(base)));
+	});
+	it('output identity and channel pair are part of the key', () => {
+		const otherPair = structuredClone(base);
+		otherPair.audioShare.channelPairStart = 2;
+		expect(studioBridgeKey(otherPair)).not.toBe(studioBridgeKey(base));
+		const otherDevice = structuredClone(base);
+		otherDevice.audioShare.outputId = '{if-2}'; // same display name
+		expect(studioBridgeKey(otherDevice)).not.toBe(studioBridgeKey(base));
+		const otherGroup = structuredClone(base);
+		otherGroup.audioShare.outputGroup = 'render-loopback';
+		expect(studioBridgeKey(otherGroup)).not.toBe(studioBridgeKey(base));
+	});
+});
+
+describe('bridge retry backoff', () => {
+	it('backs off 1s/2s/4s/8s capped at 15s', () => {
+		expect([0, 1, 2, 3, 4, 10].map(studioBridgeRetryDelayMs)).toEqual([
+			1000, 2000, 4000, 8000, 15000, 15000,
+		]);
+	});
+});
+
+describe('setStudioVoiceMuted guarantee', () => {
+	it('is safe with no bridge running (stored for later activation)', () => {
+		expect(() => setStudioVoiceMuted(true)).not.toThrow();
+		expect(() => setStudioVoiceMuted(false)).not.toThrow();
+	});
+});
