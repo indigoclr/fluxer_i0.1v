@@ -6,9 +6,7 @@ import {AUDIO_DESCRIPTOR} from '@app/features/i18n/utils/CommonMessageDescriptor
 import MediaPermission from '@app/features/permissions/system/state/MediaPermission';
 import {Switch} from '@app/features/ui/components/form/FormSwitch';
 import inlineStyles from '@app/features/user/components/modals/tabs/TabInline.module.css';
-import StudioTab from '@app/features/user/components/modals/tabs/StudioTab';
 import {VideoTab} from '@app/features/user/components/modals/tabs/UserVideoTab';
-import {isDesktop} from '@app/features/ui/utils/NativeUtils';
 import {VoiceTab} from '@app/features/user/components/modals/tabs/UserVoiceTab';
 import {
 	IN_CALL_BEHAVIOR_DESCRIPTOR,
@@ -26,7 +24,7 @@ import {observer} from 'mobx-react-lite';
 import type React from 'react';
 import {useEffect} from 'react';
 
-const VoiceVideoSections = observer(() => {
+export const VoiceVideoSections = observer(() => {
 	const {i18n} = useLingui();
 	const voiceSettings = VoiceSettings;
 	const skipP2pJoinConfirm = VoicePrompts.skipP2pJoinConfirm;
@@ -40,11 +38,6 @@ const VoiceVideoSections = observer(() => {
 				<VideoTab voiceSettings={voiceSettings} data-flx="user.voice-video-tab.video-tab" />
 			</SettingsSection>
 
-			{isDesktop() && (
-				<SettingsSection id="studio" title="スタジオ" data-flx="user.voice-video-tab.studio">
-					<StudioTab embedded data-flx="user.voice-video-tab.studio-tab" />
-				</SettingsSection>
-			)}
 			<SettingsSection
 				id="in-call-behavior"
 				title={i18n._(IN_CALL_BEHAVIOR_DESCRIPTOR)}
