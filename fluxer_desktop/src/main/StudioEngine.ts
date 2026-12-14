@@ -236,6 +236,8 @@ export interface StudioEngineOptions {
 	readonly startupTimeoutMs?: number;
 	/** Test seam; production uses PCM_WATCHDOG_MS. */
 	readonly pcmWatchdogMs?: number;
+	/** Test seam; production grace is fixed at 10 s (not a setting). */
+	readonly powerGraceMs?: number;
 }
 
 export const ENGINE_NOT_FOUND_ERROR =
@@ -260,7 +262,19 @@ function appPath(): string | null {
  * packaged extraResources, next to the portable executable, then dev
  * build outputs. Returns null when absent (never throws).
  */
+let locateCache: {key: string; at: number; path: string | null} | null = null;
+
 export function locateStudioEngineBinary(): string | null {
+	// getStatus() is polled every 250 ms while the mixer is open and
+	// the engine is stopped; probing ~7 candidate paths with
+	// existsSync each poll is pure filesystem traffic (worse on a
+	// portable USB stick). Cache briefly, keyed by the inputs that
+	// can change the answer.
+	const cacheKey = `${process.env.FLUXER_STUDIO_ENGINE ?? ''}|${process.resourcesPath ?? ''}|${process.execPath}`;
+	const now = Date.now();
+	if (locateCache != null && locateCache.key === cacheKey && now - locateCache.at < 2000) {
+		return locateCache.path;
+	}
 	const name = engineBinaryName();
 	const candidates: Array<string> = [];
 	const fromEnv = process.env.FLUXER_STUDIO_ENGINE;
@@ -281,7 +295,9 @@ export function locateStudioEngineBinary(): string | null {
 			join(base, '..', 'native', 'studio-engine', 'target', 'release', name),
 		);
 	}
-	return candidates.find((candidate) => existsSync(candidate)) ?? null;
+	const found = candidates.find((candidate) => existsSync(candidate)) ?? null;
+	locateCache = {key: cacheKey, at: now, path: found};
+	return found;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -456,6 +472,7 @@ export class StudioEngine {
 	private pendingEditorSlotIds = new Set<string>();
 	private readonly startupTimeoutMs: number;
 	private readonly pcmWatchdogMs: number;
+	private readonly powerGraceMs: number;
 
 	private stderrBuffer = '';
 	private pcmBuffer: Buffer = Buffer.alloc(0);
@@ -464,6 +481,15 @@ export class StudioEngine {
 	private confirmedLoadedSlotIds = new Set<string>();
 	private confirmedSlotSignatures = new Map<string, string>();
 	private lastConfigureJson: string | null = null;
+	/**
+	 * Identity of the profile object last sent as configure (+ tier
+	 * override at the time). Profiles are immutable snapshots (every
+	 * save replaces the object), so the same reference can never need
+	 * a re-send — this skips stringifying the whole profile (plugin
+	 * state included) on every activity report / save echo.
+	 */
+	private lastConfigureProfile: StudioProfile | null = null;
+	private lastConfigureTier: QualityTier | null = null;
 	/** Auto-degraded tier from main-process pressure sampling. */
 	private tierOverride: QualityTier | null = null;
 
@@ -483,6 +509,7 @@ export class StudioEngine {
 		this.callbacks = callbacks;
 		this.startupTimeoutMs = options.startupTimeoutMs ?? STARTUP_TIMEOUT_MS;
 		this.pcmWatchdogMs = options.pcmWatchdogMs ?? PCM_WATCHDOG_MS;
+		this.powerGraceMs = options.powerGraceMs ?? 10000;
 	}
 
 	/** Activity, an open editor, or a queued editor all demand the engine. */
@@ -536,8 +563,24 @@ export class StudioEngine {
 	 * and shuts the process down after the profile grace period.
 	 */
 	public setActivity(activity: ActivityState, profile: StudioProfile): void {
-		if (JSON.stringify(activity) !== JSON.stringify(this.activity)) {
+		const activityChanged = JSON.stringify(activity) !== JSON.stringify(this.activity);
+		if (activityChanged) {
 			logger.info('Studio engine activity', {activity});
+		}
+		// Duplicate report (same flags, same immutable profile) while
+		// the engine is running: configure/activity would both dedupe
+		// downstream, but only after stringifying the whole profile.
+		// Surfaces re-report on visibility/poll echoes, so skip here.
+		// A stopped/stopping engine never takes this path — spawn and
+		// restart logic below must still run for it.
+		if (
+			!activityChanged &&
+			profile === this.profile &&
+			this.child != null &&
+			this.stoppingChild !== this.child
+		) {
+			if (activity.metersVisible !== true) this.levels = null;
+			return;
 		}
 		this.activity = activity;
 		// No stale level snapshot may resurface on resume.
@@ -576,7 +619,7 @@ export class StudioEngine {
 			// editor-closed event schedules the idle shutdown.
 			if (this.openEditorSlotIds.size === 0 && this.pendingEditorSlotIds.size === 0) {
 				const holdRemaining = Math.max(0, this.editorHoldUntilMs - Date.now());
-				this.scheduleShutdown(Math.max(0, profile.settings.powerGraceMs, holdRemaining));
+				this.scheduleShutdown(Math.max(0, this.powerGraceMs, holdRemaining));
 			}
 		}
 	}
@@ -749,10 +792,16 @@ export class StudioEngine {
 	}
 
 	private send(command: Record<string, unknown>): boolean {
+		return this.sendRaw(JSON.stringify(command));
+	}
+
+	/** Write an already-serialized command line (configure/activity
+	 * dedupe on the JSON, so serializing twice was pure waste). */
+	private sendRaw(json: string): boolean {
 		const child = this.child;
 		if (child == null || child.stdin.destroyed || !child.stdin.writable) return false;
 		try {
-			child.stdin.write(`${JSON.stringify(command)}\n`);
+			child.stdin.write(`${json}\n`);
 			return true;
 		} catch (error) {
 			logger.warn('Failed to write studio engine command', {
@@ -764,6 +813,13 @@ export class StudioEngine {
 
 	private sendConfigure(): void {
 		if (this.profile != null) {
+			if (
+				this.child != null &&
+				this.profile === this.lastConfigureProfile &&
+				this.tierOverride === this.lastConfigureTier
+			) {
+				return;
+			}
 			// ownProcessId: engine excludes Fluxer's own process tree
 			// from process-loopback capture (echo prevention).
 			// Low-spec real application: the engine receives the
@@ -786,18 +842,26 @@ export class StudioEngine {
 			const json = JSON.stringify(command);
 			// Identical configure would restart captures/reload plugins
 			// in the engine for nothing; skip it.
-			if (json === this.lastConfigureJson) return;
-			this.lastConfigureJson = json;
-			this.send(command);
+			if (json === this.lastConfigureJson) {
+				this.lastConfigureProfile = this.profile;
+				this.lastConfigureTier = this.tierOverride;
+				return;
+			}
+			// Only remember it once actually written: a failed write
+			// (engine dying) must not dedupe the retry on the next
+			// process/report.
+			if (this.sendRaw(json)) {
+				this.lastConfigureJson = json;
+				this.lastConfigureProfile = this.profile;
+				this.lastConfigureTier = this.tierOverride;
+			}
 		}
 	}
 
 	private sendActivity(): void {
-		const command = {type: 'activity', ...this.activity};
-		const json = JSON.stringify(command);
+		const json = JSON.stringify({type: 'activity', ...this.activity});
 		if (json === this.lastActivityJson) return;
-		this.lastActivityJson = json;
-		this.send(command);
+		if (this.sendRaw(json)) this.lastActivityJson = json;
 	}
 
 	private spawnEngine(): boolean {
@@ -834,6 +898,7 @@ export class StudioEngine {
 		this.lastSeqByBus.clear();
 		this.confirmedLoadedSlotIds.clear();
 		this.lastConfigureJson = null;
+		this.lastConfigureProfile = null;
 		this.lastActivityJson = null;
 		child.stdout.on('data', (chunk: Buffer) => this.handlePcmChunk(chunk));
 		child.stderr.on('data', (chunk: Buffer) => this.handleStderrChunk(chunk));
@@ -943,6 +1008,7 @@ export class StudioEngine {
 		this.latency = null;
 		this.silenceWarning = null;
 		this.lastConfigureJson = null;
+		this.lastConfigureProfile = null;
 		this.lastActivityJson = null;
 		if (this.stableTimer != null) clearTimeout(this.stableTimer);
 		this.stableTimer = null;
@@ -1119,7 +1185,7 @@ export class StudioEngine {
 				this.openEditorSlotIds.delete(event.slotId);
 				this.pendingEditorSlotIds.delete(event.slotId);
 				if (!this.wantsEngine() && this.child != null) {
-					this.scheduleShutdown(this.profile?.settings.powerGraceMs ?? 0);
+					this.scheduleShutdown(this.powerGraceMs);
 				}
 				break;
 			case 'editor-failed':
@@ -1131,7 +1197,7 @@ export class StudioEngine {
 				this.lastError = event.message;
 				logger.warn('Studio plugin editor failed', {slotId: event.slotId, stage: event.stage, message: event.message});
 				if (!this.wantsEngine() && this.child != null) {
-					this.scheduleShutdown(this.profile?.settings.powerGraceMs ?? 0);
+					this.scheduleShutdown(this.powerGraceMs);
 				}
 				break;
 			case 'pong':
