@@ -65,6 +65,8 @@ describe('mixer', () => {
 		expect(panGains(-1)).toEqual({left: 1, right: 0});
 		expect(panGains(1)).toEqual({left: 0, right: 1});
 		expect(dbToGain(-6)).toBeCloseTo(0.501, 3);
+		expect(panGains(0, -3).left).toBeCloseTo(0.707, 2);
+		expect(panGains(-1, -6)).toEqual({left: 1, right: 0});
 	});
 
 	it('solo and mute behave, meters report per channel', () => {
