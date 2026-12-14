@@ -521,3 +521,13 @@
 		justify-content: flex-start;
 	}
 }
+
+.regionPreview {
+	width: min(24rem, 80vw);
+	max-height: 14rem;
+	margin: 0 auto;
+	border: 1px solid var(--border-subtle, var(--background-modifier-accent));
+	border-radius: var(--radius-md, 0.5rem);
+	background-color: var(--background-secondary);
+	background-repeat: no-repeat;
+}
