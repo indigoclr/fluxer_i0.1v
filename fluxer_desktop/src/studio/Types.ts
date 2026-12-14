@@ -51,7 +51,6 @@ export interface StudioSource {
 	readonly deviceId: string | null;
 	readonly channelPairStart: number;
 	readonly mono: boolean;
-	readonly latencyCompensationMs: number;
 	/** How this mixer input is captured (device / output loopback /
 	 * app output). The source itself is the single record: there is
 	 * no separate DAW-share structure. */
@@ -62,11 +61,11 @@ export interface StudioSource {
 	/** Last selected capture device display name (device identity only;
 	 * never the strip display name nor the publish track name). */
 	readonly deviceName?: string | null;
-	/** Legacy per-source publish name/enable, preserved unapplied:
-	 * publish tracks are the fixed Voice/Live Master OUT tracks,
-	 * so a source name/enable must not rename or suppress them. */
-	readonly trackName: string;
-	readonly trackEnabled: boolean;
+	// Legacy per-source trackName/trackEnabled/latencyCompensationMs
+	// are read once by ProfileStore migration (trackName only to
+	// unwind a device label into deviceName) and never re-saved:
+	// publish tracks are the fixed Voice/Live Master OUT tracks and
+	// latency compensation is the single settings value.
 }
 
 export interface ChannelStrip {
@@ -152,14 +151,17 @@ export interface Route {
 }
 
 /**
- * Optional built-in insert plugins (2026-12-14, final): four kinds —
+ * Optional built-in insert plugins: five kinds —
  * an EQ of exactly three sections (each selectable HP / peaking / LP,
  * defaulting HP -> peaking -> LP), a soft-knee compressor, a limiter
  * with upward compression (signal below upwardThresholdDb is raised
  * by up to upwardMaxBoostDb (0-18 dB) without raising peaks, so it can
  * be used as a maximizer; upwardMaxBoostDb 0 dB is a protective
- * limiter only) and a gate (threshold / attack / hold / release /
- * range, stereo-linked, usable at any position in the chain). They
+ * limiter only), a gate (threshold / attack / hold / release /
+ * range, stereo-linked, usable at any position in the chain) and a
+ * plain gain (-inf to +48 dB). The -90 dB bottom of the gate range
+ * and of the gain knob is the -inf sentinel: exact silence in the
+ * engine, displayed as -∞ (BUILTIN_MINUS_INF_DB). They
  * share the insert chain with VST3 slots (max 16 slots total), need
  * no plugin file, add zero latency (minimum-phase IIR / feedforward
  * dynamics, no lookahead) and can never crash or be blacklisted.
@@ -167,7 +169,10 @@ export interface Route {
  * process, classId or blacklist path. Distinct from the always-on
  * strip preamps, which are not inserts.
  */
-export type BuiltinPluginKind = 'eq' | 'compressor' | 'limiter' | 'gate';
+/** -inf sentinel for gate range / gain: exact silence, shown as -∞. */
+export const BUILTIN_MINUS_INF_DB = -90;
+
+export type BuiltinPluginKind = 'eq' | 'compressor' | 'limiter' | 'gate' | 'gain';
 
 export type BuiltinPluginParams = Readonly<Record<string, number | boolean>>;
 
@@ -202,7 +207,13 @@ export const BUILTIN_PLUGIN_DEFS: Readonly<Record<BuiltinPluginKind, BuiltinPlug
 	gate: {
 		kind: 'gate',
 		label: '内蔵ゲート',
-		description: 'ステレオリンク・ゲート（しきい値／アタック／ホールド／リリース／レンジ、開閉GR表示、チャタリング防止）。チェーン内任意位置に置ける。追加レイテンシなし。',
+		description: 'ステレオリンク・ゲート（しきい値／アタック／ホールド／リリース／レンジ、レンジ下限は-∞で完全無音、開閉GR表示、チャタリング防止）。チェーン内任意位置に置ける。追加レイテンシなし。',
+		latencySamples: 0,
+	},
+	gain: {
+		kind: 'gain',
+		label: '内蔵ゲイン',
+		description: 'プレーンゲイン（-∞〜+48dB、既定0dBで透明、下限-∞は完全無音）。チェーン内任意位置に置ける。追加レイテンシなし。',
 		latencySamples: 0,
 	},
 };
@@ -266,6 +277,9 @@ export const DEFAULT_BUILTIN_PARAMS: Readonly<Record<BuiltinPluginKind, BuiltinP
 		releaseMs: 150,
 		rangeDb: -60,
 	}),
+	gain: Object.freeze({
+		gainDb: 0,
+	}),
 };
 
 /** Inclusive [min, max] ranges; section types snap to 0/1/2, slopes to 12/24. */
@@ -308,13 +322,20 @@ const BUILTIN_PARAM_RANGES: Readonly<Record<BuiltinPluginKind, Readonly<Record<s
 		attackMs: [0, 100],
 		holdMs: [0, 1000],
 		releaseMs: [10, 2000],
-		// Closed-state attenuation; 0 dB = gate never attenuates.
-		rangeDb: [-80, 0],
+		// Closed-state attenuation; 0 dB = gate never attenuates,
+		// BUILTIN_MINUS_INF_DB (-90) = -inf, exact silence. The
+		// editor knob already reached -90 while this clamp stopped
+		// at -80, so the bottom of the knob never took effect.
+		rangeDb: [BUILTIN_MINUS_INF_DB, 0],
+	},
+	gain: {
+		// BUILTIN_MINUS_INF_DB (-90) = -inf, exact silence.
+		gainDb: [BUILTIN_MINUS_INF_DB, 48],
 	},
 };
 
 export function isBuiltinPluginKind(value: unknown): value is BuiltinPluginKind {
-	return value === 'eq' || value === 'compressor' || value === 'limiter' || value === 'gate';
+	return value === 'eq' || value === 'compressor' || value === 'limiter' || value === 'gate' || value === 'gain';
 }
 
 /**
@@ -556,8 +577,9 @@ export interface ShareInputSelection {
 
 export interface DiscordBotConfig {
 	readonly applicationId: string | null;
-	readonly guildId: string | null;
-	readonly voiceChannelId: string | null;
+	// Legacy guildId/voiceChannelId are read-and-dropped by
+	// ProfileStore: the bot's guild/voice target is runtime state
+	// chosen in Discord mode, never a stored profile field.
 	/** Name of the secret in the OS credential store / encrypted backup. */
 	readonly tokenSecretName: string;
 	readonly gainDb: number;
@@ -591,6 +613,8 @@ export const FIXED_STUDIO_SETTINGS = {
 	stereoTestRightHz: 660,
 	stereoTestLevel: 0.2,
 	stereoSeparationDb: 6,
+	/** Pan depth (centre attenuation), fixed; not a profile field. */
+	panDepthDb: -3,
 } as const;
 
 /** Fixed caps owned by the quality tier, never profile settings. */
@@ -602,7 +626,7 @@ export const TIER_OWNED_FIXED_SETTING_KEYS = [
 	'videoBitrateKbps',
 ] as const;
 
-/** Every removed-as-setting fixed key (13 fixed + 5 tier-owned). */
+/** Every removed-as-setting fixed key (14 fixed + 5 tier-owned). */
 export const FIXED_STUDIO_SETTING_KEYS = [
 	...Object.keys(FIXED_STUDIO_SETTINGS),
 	...TIER_OWNED_FIXED_SETTING_KEYS,
@@ -621,8 +645,8 @@ export interface StudioSettings {
 	 * re-added, so deleting it stays deleted.
 	 */
 	readonly gateInsertMigrated?: boolean;
-	/** Pan depth (centre attenuation): -2.5/-3/-4.5/-6 dB, 0 = legacy balance law. New profiles -3; existing profiles keep 0. */
-	readonly panDepthDb?: number;
+	// Pan depth is fixed at -3 dB (FIXED_STUDIO_SETTINGS.panDepthDb);
+	// a legacy settings.panDepthDb is ignored and deleted on migration.
 	readonly masterGainDb: number;
 	readonly masterMuted: boolean;
 	/** Master Solo Safe: master stays audible while strips are soloed. */
@@ -714,7 +738,6 @@ export interface StudioSettings {
 	 */
 	readonly uiState?: {
 		readonly mixerOpen?: boolean;
-		readonly studioSeen?: boolean;
 		readonly discordCollapsedCategories?: ReadonlyArray<string>;
 		readonly discordDetailsOpen?: Readonly<Record<string, boolean>>;
 	};
@@ -726,7 +749,6 @@ export const DEFAULT_STUDIO_SETTINGS: StudioSettings = {
 	// defaultStudioProfile() overrides this to true (new profile, no
 	// gate), and ProfileStore sets it true after migrating an old one.
 	gateInsertMigrated: false,
-	panDepthDb: -3,
 	masterGainDb: 0,
 	masterMuted: false,
 	masterSoloSafe: true,
@@ -799,9 +821,6 @@ export function defaultStudioProfile(): StudioProfile {
 		deviceId: null,
 		channelPairStart: 0,
 		mono: false,
-		latencyCompensationMs: 0,
-		trackName: '',
-		trackEnabled: true,
 	};
 	const mixerInput: StudioSource = {
 		id: 'input-1',
@@ -811,9 +830,6 @@ export function defaultStudioProfile(): StudioProfile {
 		deviceId: null,
 		channelPairStart: 0,
 		mono: false,
-		latencyCompensationMs: 0,
-		trackName: '',
-		trackEnabled: true,
 	};
 	const liveBus: StereoBus = {id: 'live-bus', name: 'Live', gainDb: 0, muted: false, solo: false, pan: 0, panLeft: -1, panRight: 1};
 	const extraBuses: Array<StereoBus> = [
@@ -833,13 +849,15 @@ export function defaultStudioProfile(): StudioProfile {
 		],
 		buses: [liveBus, ...extraBuses],
 		// Initial routing only (changeable in the mixer): voice joins
-		// the Voice subset, the generic input gathers via Live into the
-		// Live subset. Master OUT feeds Fluxer Voice+Live and
-		// Discord at once, so no separate Discord route exists.
+		// the Voice subset. Every bus track starts empty: no route
+		// into or out of any bus by default, and the generic input
+		// is unrouted until the user assigns it (directly to Out or
+		// via a bus). Existing profiles keep their routing; this
+		// only shapes new profiles. Master OUT feeds Fluxer
+		// Voice+Live and Discord at once, so no separate Discord
+		// route exists.
 		routes: [
 			{id: 'route-voice-mic-call', fromId: voiceMic.id, toId: MASTER_IN_ID, masterDestination: 'fluxer-voice', enabled: true, gainDb: 0, mainOutput: true},
-			{id: 'route-input-live', fromId: mixerInput.id, toId: liveBus.id, enabled: true, gainDb: 0, mainOutput: true},
-			{id: 'route-live-fluxer', fromId: liveBus.id, toId: MASTER_IN_ID, masterDestination: 'fluxer-live', enabled: true, gainDb: 0, mainOutput: true},
 		],
 		voiceFx: {
 			// New profiles have no gate: the gate is an optional insert
@@ -849,7 +867,7 @@ export function defaultStudioProfile(): StudioProfile {
 			bypassed: false,
 		},
 		masterInserts: [],
-		discord: {applicationId: null, guildId: null, voiceChannelId: null, tokenSecretName: 'discord-bot-token', gainDb: 0, notificationsEnabled: true},
+		discord: {applicationId: null, tokenSecretName: 'discord-bot-token', gainDb: 0, notificationsEnabled: true},
 		vst3Blacklist: [],
 		vst3CrashStrikes: {},
 		// Born migrated: no legacy strip gate to convert, and the gate
