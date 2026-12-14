@@ -568,6 +568,7 @@ fn audio_loop(
     let mut editor_options: std::collections::HashMap<String, EditorRequest> = std::collections::HashMap::new();
     let voice_seq = AtomicU64::new(0);
     let live_seq = AtomicU64::new(0);
+    let monitor_seq = AtomicU64::new(0);
     let stdout = std::io::stdout();
     let started = std::time::Instant::now();
     let mut next_levels_deadline_ms = 0.0f64;
@@ -1177,19 +1178,7 @@ fn audio_loop(
                 .cloned()
                 .unwrap_or_else(|| vec![0.0; BLOCK_FRAMES * 2]);
             live_delay.process(&mut mixed);
-            // Mic-test final-output monitor (not in a call/share):
-            // the monitor listens on bus 1, but voice-mic routes to
-            // fluxer-voice only by default, so bus 1 carried DAW
-            // only and the insert chain was inaudible in the test
-            // (and the engine never emitted bus 1 for micTestMonitor
-            // at all, so the UI fell back to the dry standard mic).
-            // Fold the voice destination in for the monitor only;
-            // published Mix in a call/share is unchanged.
-            let mic_test_monitor = activity.mic_test_monitor
-                && !activity.in_call
-                && !activity.live_sharing
-                && !activity.discord_sending;
-            if single_bus || mic_test_monitor {
+            if single_bus {
                 // Single-bus fallback (separate tracks off or track
                 // cap 1): fold the voice destination into the Mix
                 // bus after latency compensation, so voice is not
@@ -1206,8 +1195,30 @@ fn audio_loop(
                 live_left_db = peak_db_channel(&mixed, 0);
                 live_right_db = peak_db_channel(&mixed, 1);
             }
-            if activity.in_call || activity.live_sharing || activity.discord_sending || mic_test_monitor {
+            if activity.in_call || activity.live_sharing || activity.discord_sending {
                 encode_pcm_frame(1, 2, live_seq.fetch_add(1, Ordering::SeqCst) as u32, &mixed, &mut frame_bytes);
+            }
+            if activity.mic_test_monitor {
+                // Mic-test final-output monitor on its own reserved
+                // bus 255 (never published): voice-mic routes to
+                // fluxer-voice only by default, so bus 1 alone
+                // carried DAW only and the insert chain was
+                // inaudible in the test. Folding voice into bus 1
+                // only outside a call/share (previous fix) still
+                // left the return silent whenever the audio-share
+                // slot, a call or Discord sending was active, and
+                // folding during those would contaminate the
+                // published Mix. The monitor copy always folds the
+                // voice destination in (unless single-bus already
+                // did) and is emitted regardless of other activity.
+                let mut monitor = mixed.clone();
+                if !single_bus {
+                    for (dst, src) in monitor.iter_mut().zip(voice_dest.iter()) {
+                        *dst = dsp::sanitize(*dst + *src);
+                    }
+                    clamp_output(&mut monitor);
+                }
+                encode_pcm_frame(255, 2, monitor_seq.fetch_add(1, Ordering::SeqCst) as u32, &monitor, &mut frame_bytes);
             }
         }
 
