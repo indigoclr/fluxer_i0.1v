@@ -18,6 +18,18 @@ export function dynamicDisplayVisible(input: DynamicDisplayVisibilityInput): boo
 	return !input.documentHidden && input.intersecting && input.cssVisible;
 }
 
+/**
+ * Numeric readouts (peak/GR/level text, aria values) refresh at
+ * ~10 fps while bars/curves keep display rate: text layout and
+ * React re-renders are the expensive part, and digits faster than
+ * this are unreadable anyway. `lastMs <= 0` means never shown.
+ */
+export const NUMERIC_READOUT_INTERVAL_MS = 100;
+
+export function numericReadoutDue(lastMs: number, nowMs: number): boolean {
+	return lastMs <= 0 || nowMs - lastMs >= NUMERIC_READOUT_INTERVAL_MS;
+}
+
 function cssVisible(element: HTMLElement): boolean {
 	const check = (element as HTMLElement & {
 		checkVisibility?: (options?: {checkVisibilityCSS?: boolean; checkOpacity?: boolean}) => boolean;
