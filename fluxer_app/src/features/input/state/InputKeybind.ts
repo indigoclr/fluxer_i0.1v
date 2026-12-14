@@ -6,7 +6,6 @@ import {COPY_TEXT_DESCRIPTOR, DELETE_MESSAGE_DESCRIPTOR} from '@app/features/i18
 import AccountKeybinds from '@app/features/input/state/AccountKeybinds';
 import GlobalShortcuts from '@app/features/input/state/GlobalShortcuts';
 import {HoldSources} from '@app/features/input/state/HoldSources';
-import {getAccountKeybindDefaults} from '@app/features/input/state/input_keybind/AccountKeybindDefaults';
 import {
 	ACCOUNT_SWITCHER_SLOT_ACTIONS,
 	isAccountKeybindCommand,
@@ -115,21 +114,10 @@ import {
 import {
 	getActiveCombosForResolvedAction,
 	getDisplayKeybindForResolvedAction,
-	isActiveCustomKeybind,
 	isBuiltinDisableMarker,
-	keyComboHasTriggerInput,
 } from '@app/features/input/state/KeybindResolution';
-import {
-	DEFAULT_KEYBOARD_SHORTCUTS_OVERLAY_COMBO,
-	DEFAULT_START_DM_CALL_COMBO,
-	getKeyboardLayoutDefaultCombosForCurrentLayout,
-	keyCombosEqual,
-	SHIFTED_SLASH_FALLBACK_KEYBOARD_SHORTCUTS_OVERLAY_COMBO,
-} from '@app/features/input/utils/KeyboardShortcutLayoutUtils';
 import {AppStorageKey} from '@app/features/platform/state/AppStorageKeys';
-import AppStorage from '@app/features/platform/state/PersistentStorage';
 import {awaitHydration, makePersistent} from '@app/features/platform/utils/MobXPersistence';
-import {isApplePlatform} from '@app/features/platform/utils/PlatformHelpers';
 import {initializeStore} from '@app/features/platform/utils/StoreInitialization';
 import {
 	OPEN_QUICK_CSS_EDITOR_DESCRIPTOR,
@@ -190,6 +178,8 @@ export interface KeybindConfig {
 	requiresKeyboardMode?: boolean;
 	requiresMessageFocus?: boolean;
 	informationalOnly?: boolean;
+	/** Fixed contextual key/gesture text for display-only rows (mixer). */
+	shortcutDisplayText?: string;
 	hideFromDefaults?: boolean;
 	defaultsShortcutDisplayKind?: DefaultsShortcutDisplayKind;
 	editableFocusBehavior?: EditableFocusShortcutBehavior;
@@ -223,20 +213,6 @@ export interface CustomKeybindEntry {
 
 const STORE_VERSION = 5 as const;
 
-const GLOBAL_KEYBIND_DEFAULT_MIGRATION_KEY = 'Keybind:globalDefaultMigration:v1';
-const BUILTIN_DISABLE_MARKER_MIGRATION_KEY = 'Keybind:builtinDisableMarkerMigration:v1';
-const CTRL_ALT_DEFAULTS_KEY = 'Keybind:ctrlAltDefaults:v1';
-const createBuiltinDisableMarker = (
-	action: string,
-	global: boolean | undefined,
-	id: string = generateCustomKeybindId(),
-): CustomKeybindEntry => ({
-	id,
-	action,
-	combo: {key: '', enabled: false, global},
-	enabled: true,
-});
-
 const ACCOUNT_KEYBIND_LABEL_DESCRIPTORS: Partial<Record<KeybindCommand, KeybindLabelDescriptor>> = {
 	system_open_account_switcher: OPEN_ACCOUNT_SWITCHER_DESCRIPTOR,
 	system_switch_account_next: SWITCH_TO_NEXT_ACCOUNT_DESCRIPTOR,
@@ -252,62 +228,40 @@ function accountKeybindLabel(i18n: KeybindLabelI18n, action: KeybindCommand): st
 	return descriptor === undefined ? action : i18n._(descriptor);
 }
 
+const ACCOUNT_KEYBIND_ACTIONS: ReadonlyArray<KeybindCommand> = [
+	'system_open_account_switcher',
+	'system_switch_account_next',
+	'system_switch_account_prev',
+	'system_switch_account_recent',
+	'system_jump_account_mention',
+	...ACCOUNT_SWITCHER_SLOT_ACTIONS,
+];
+
 const getAccountKeybindConfigs = (i18n: KeybindLabelI18n): ReadonlyArray<KeybindConfig> =>
-	getAccountKeybindDefaults(isApplePlatform()).map(({action, combo}) => ({
+	ACCOUNT_KEYBIND_ACTIONS.map((action) => ({
 		action,
 		label: accountKeybindLabel(i18n, action),
-		combo,
+		combo: {key: ''},
 		section: 'accounts',
 		assignable: true,
 		...(action === 'system_open_account_switcher' ? {allowGlobal: true} : {}),
 	}));
 
-const WEB_BROWSER_RESERVED_DEFAULT_ACTIONS: ReadonlySet<KeybindCommand> = new Set<KeybindCommand>([
-	'nav_guild_tab_prev',
-	'nav_guild_tab_next',
-	'nav_add_guild',
-	'chat_new_dm',
-	'system_zoom_in',
-	'system_zoom_out',
-	'system_zoom_reset',
-]);
-
-const WEB_APPLE_BROWSER_DEFAULT_COMBOS: ReadonlyMap<KeybindCommand, KeyCombo> = new Map<KeybindCommand, KeyCombo>([
-	['system_switch_account_next', {key: ''}],
-	['system_switch_account_prev', {key: ''}],
-	['nav_toggle_last_guild_dms', {key: 'ArrowRight', alt: true, shift: true, ctrlOrMeta: true}],
-]);
-
-function withBrowserReservedDefaultsCleared(configs: ReadonlyArray<KeybindConfig>): ReadonlyArray<KeybindConfig> {
-	if (isElectron()) return configs;
-	const applePlatform = isApplePlatform();
-	return configs.map((config) => {
-		if (WEB_BROWSER_RESERVED_DEFAULT_ACTIONS.has(config.action)) return {...config, combo: {key: ''}};
-		const appleCombo =
-			applePlatform && (config.combo.key || config.combo.code)
-				? WEB_APPLE_BROWSER_DEFAULT_COMBOS.get(config.action)
-				: undefined;
-		return appleCombo ? {...config, combo: {...appleCombo}} : config;
-	});
-}
-
-const getDefaultKeybinds = (
-	i18n: KeybindLabelI18n,
-	keyboardShortcutsOverlayCombo: KeyCombo = DEFAULT_KEYBOARD_SHORTCUTS_OVERLAY_COMBO,
-	startDmCallCombo: KeyCombo = DEFAULT_START_DM_CALL_COMBO,
-	ctrlAltDefaults: boolean = isApplePlatform(),
-): ReadonlyArray<KeybindConfig> =>
-	withBrowserReservedDefaultsCleared([
+// Action catalog only: no standard/default assignments ship. Every
+// non-informational action starts unassigned and is built from scratch
+// in Settings > Keybinds; existing custom assignments are preserved.
+const getDefaultKeybinds = (i18n: KeybindLabelI18n): ReadonlyArray<KeybindConfig> =>
+	[
 		{
 			action: 'system_toggle_shortcuts_overlay',
 			label: i18n._(SHOW_KEYBOARD_SHORTCUTS_LIST_DESCRIPTOR),
-			combo: {...keyboardShortcutsOverlayCombo},
+			combo: {key: ''},
 			section: 'defaults',
 		},
 		{
 			action: 'message_edit',
 			label: i18n._(EDIT_MESSAGE_DESCRIPTOR),
-			combo: {key: 'e'},
+			combo: {key: ''},
 			requiresKeyboardMode: true,
 			requiresMessageFocus: true,
 			section: 'messages',
@@ -315,7 +269,7 @@ const getDefaultKeybinds = (
 		{
 			action: 'message_delete',
 			label: i18n._(DELETE_MESSAGE_DESCRIPTOR),
-			combo: {key: 'Backspace'},
+			combo: {key: ''},
 			requiresKeyboardMode: true,
 			requiresMessageFocus: true,
 			section: 'messages',
@@ -323,7 +277,7 @@ const getDefaultKeybinds = (
 		{
 			action: 'message_pin',
 			label: i18n._(PIN_MESSAGE_DESCRIPTOR),
-			combo: {key: 'p'},
+			combo: {key: ''},
 			requiresKeyboardMode: true,
 			requiresMessageFocus: true,
 			section: 'messages',
@@ -331,7 +285,7 @@ const getDefaultKeybinds = (
 		{
 			action: 'message_react',
 			label: i18n._(ADD_REACTION_DESCRIPTOR),
-			combo: {key: '+'},
+			combo: {key: ''},
 			requiresKeyboardMode: true,
 			requiresMessageFocus: true,
 			section: 'messages',
@@ -339,7 +293,7 @@ const getDefaultKeybinds = (
 		{
 			action: 'message_reply',
 			label: i18n._(REPLY_TO_MESSAGE_DESCRIPTOR),
-			combo: {key: 'r'},
+			combo: {key: ''},
 			requiresKeyboardMode: true,
 			requiresMessageFocus: true,
 			section: 'messages',
@@ -347,31 +301,31 @@ const getDefaultKeybinds = (
 		{
 			action: 'message_reply_prev',
 			label: i18n._(REPLY_TO_MESSAGES_ABOVE_OR_BELOW_DESCRIPTOR),
-			combo: {key: 'ArrowUp', ctrlOrMeta: true},
+			combo: {key: ''},
 			section: 'messages',
 		},
 		{
 			action: 'message_reply_next',
 			label: i18n._(REPLY_TO_MESSAGES_ABOVE_OR_BELOW_DESCRIPTOR),
-			combo: {key: 'ArrowDown', ctrlOrMeta: true},
+			combo: {key: ''},
 			section: 'messages',
 		},
 		{
 			action: 'message_edit_prev',
 			label: i18n._(EDIT_YOUR_MESSAGES_ABOVE_OR_BELOW_DESCRIPTOR),
-			combo: {key: 'ArrowUp', ctrlOrMeta: true, shift: true},
+			combo: {key: ''},
 			section: 'messages',
 		},
 		{
 			action: 'message_edit_next',
 			label: i18n._(EDIT_YOUR_MESSAGES_ABOVE_OR_BELOW_DESCRIPTOR),
-			combo: {key: 'ArrowDown', ctrlOrMeta: true, shift: true},
+			combo: {key: ''},
 			section: 'messages',
 		},
 		{
 			action: 'message_forward',
 			label: i18n._(FORWARD_MESSAGE_DESCRIPTOR),
-			combo: {key: 'f'},
+			combo: {key: ''},
 			requiresKeyboardMode: true,
 			requiresMessageFocus: true,
 			section: 'messages',
@@ -379,7 +333,7 @@ const getDefaultKeybinds = (
 		{
 			action: 'message_speak',
 			label: i18n._(READ_MESSAGE_ALOUD_DESCRIPTOR),
-			combo: {key: 's'},
+			combo: {key: ''},
 			requiresKeyboardMode: true,
 			requiresMessageFocus: true,
 			section: 'messages',
@@ -387,7 +341,7 @@ const getDefaultKeybinds = (
 		{
 			action: 'message_copy_text',
 			label: i18n._(COPY_TEXT_DESCRIPTOR),
-			combo: {key: 'c', ctrlOrMeta: true},
+			combo: {key: ''},
 			requiresKeyboardMode: true,
 			requiresMessageFocus: true,
 			section: 'messages',
@@ -395,7 +349,7 @@ const getDefaultKeybinds = (
 		{
 			action: 'message_mark_unread',
 			label: i18n._(MARK_AS_UNREAD_DESCRIPTOR),
-			combo: {key: 'Enter', alt: true},
+			combo: {key: ''},
 			requiresKeyboardMode: true,
 			requiresMessageFocus: true,
 			section: 'messages',
@@ -403,52 +357,52 @@ const getDefaultKeybinds = (
 		{
 			action: 'message_focus_textarea',
 			label: i18n._(FOCUS_TEXT_AREA_DESCRIPTOR),
-			combo: {key: 'Escape'},
+			combo: {key: ''},
 			requiresKeyboardMode: true,
 			section: 'messages',
 		},
 		{
 			action: 'nav_section_prev',
 			label: i18n._(MOVE_BETWEEN_SECTIONS_DESCRIPTOR),
-			combo: {key: 'F6', shift: true},
+			combo: {key: ''},
 			editableFocusBehavior: 'allow',
 			section: 'navigation',
 		},
 		{
 			action: 'nav_section_next',
 			label: i18n._(MOVE_BETWEEN_SECTIONS_DESCRIPTOR),
-			combo: {key: 'F6'},
+			combo: {key: ''},
 			editableFocusBehavior: 'allow',
 			section: 'navigation',
 		},
 		{
 			action: 'nav_guild_prev',
 			label: i18n._(SWITCH_BETWEEN_COMMUNITIES_DESCRIPTOR),
-			combo: ctrlAltDefaults ? {key: 'ArrowUp', ctrlOrMeta: true, alt: true} : {key: ''},
+			combo: {key: ''},
 			section: 'navigation',
 		},
 		{
 			action: 'nav_guild_next',
 			label: i18n._(SWITCH_BETWEEN_COMMUNITIES_DESCRIPTOR),
-			combo: ctrlAltDefaults ? {key: 'ArrowDown', ctrlOrMeta: true, alt: true} : {key: ''},
+			combo: {key: ''},
 			section: 'navigation',
 		},
 		{
 			action: 'nav_channel_prev',
 			label: i18n._(SWITCH_BETWEEN_CHANNELS_DESCRIPTOR),
-			combo: {key: 'ArrowUp', alt: true},
+			combo: {key: ''},
 			section: 'navigation',
 		},
 		{
 			action: 'nav_channel_next',
 			label: i18n._(SWITCH_BETWEEN_CHANNELS_DESCRIPTOR),
-			combo: {key: 'ArrowDown', alt: true},
+			combo: {key: ''},
 			section: 'navigation',
 		},
 		{
 			action: 'nav_history_back',
 			label: i18n._(MOVE_BACK_THROUGH_VIEWED_CHANNEL_HISTORY_DESCRIPTOR),
-			combo: isApplePlatform() ? {key: '[', ctrlOrMeta: true} : {key: 'ArrowLeft', alt: true},
+			combo: {key: ''},
 			ignoreWhileTyping: true,
 			editableFocusBehavior: 'allow',
 			section: 'navigation',
@@ -456,7 +410,7 @@ const getDefaultKeybinds = (
 		{
 			action: 'nav_history_forward',
 			label: i18n._(MOVE_FORWARD_THROUGH_VIEWED_CHANNEL_HISTORY_DESCRIPTOR),
-			combo: isApplePlatform() ? {key: ']', ctrlOrMeta: true} : {key: 'ArrowRight', alt: true},
+			combo: {key: ''},
 			ignoreWhileTyping: true,
 			editableFocusBehavior: 'allow',
 			section: 'navigation',
@@ -464,109 +418,109 @@ const getDefaultKeybinds = (
 		{
 			action: 'nav_unread_prev',
 			label: i18n._(JUMP_BETWEEN_UNREAD_CHANNELS_DESCRIPTOR),
-			combo: {key: 'ArrowUp', alt: true, shift: true},
+			combo: {key: ''},
 			section: 'navigation',
 		},
 		{
 			action: 'nav_unread_next',
 			label: i18n._(JUMP_BETWEEN_UNREAD_CHANNELS_DESCRIPTOR),
-			combo: {key: 'ArrowDown', alt: true, shift: true},
+			combo: {key: ''},
 			section: 'navigation',
 		},
 		{
 			action: 'nav_mention_prev',
 			label: i18n._(JUMP_BETWEEN_UNREAD_CHANNELS_WITH_MENTIONS_DESCRIPTOR),
-			combo: ctrlAltDefaults ? {key: 'ArrowUp', alt: true, shift: true, ctrlOrMeta: true} : {key: ''},
+			combo: {key: ''},
 			section: 'navigation',
 		},
 		{
 			action: 'nav_mention_next',
 			label: i18n._(JUMP_BETWEEN_UNREAD_CHANNELS_WITH_MENTIONS_DESCRIPTOR),
-			combo: ctrlAltDefaults ? {key: 'ArrowDown', alt: true, shift: true, ctrlOrMeta: true} : {key: ''},
+			combo: {key: ''},
 			section: 'navigation',
 		},
 		{
 			action: 'nav_current_call',
 			label: i18n._(JUMP_TO_THE_CURRENT_CALL_DESCRIPTOR),
-			combo: {key: 'v', alt: true, shift: true, ctrlOrMeta: true},
+			combo: {key: ''},
 			section: 'navigation',
 		},
 		{
 			action: 'nav_toggle_last_guild_dms',
 			label: i18n._(TOGGLE_BETWEEN_LAST_COMMUNITY_AND_DMS_DESCRIPTOR),
-			combo: ctrlAltDefaults ? {key: 'ArrowRight', alt: true, ctrlOrMeta: true} : {key: ''},
+			combo: {key: ''},
 			section: 'navigation',
 		},
 		{
 			action: 'nav_guild_tab_prev',
 			label: i18n._(SWITCH_TO_PREVIOUS_COMMUNITY_OR_DMS_DESCRIPTOR),
-			combo: {key: 'Tab', ctrl: true, shift: true},
+			combo: {key: ''},
 			section: 'navigation',
 		},
 		{
 			action: 'nav_guild_tab_next',
 			label: i18n._(SWITCH_TO_NEXT_COMMUNITY_OR_DMS_DESCRIPTOR),
-			combo: {key: 'Tab', ctrl: true},
+			combo: {key: ''},
 			section: 'navigation',
 		},
 		{
 			action: 'nav_guild_slot_1',
 			label: i18n._(GO_TO_DIRECT_MESSAGES_DESCRIPTOR),
-			combo: {key: '1', ctrlOrMeta: true},
+			combo: {key: ''},
 			section: 'navigation',
 		},
 		{
 			action: 'nav_guild_slot_2',
 			label: i18n._(GO_TO_FIRST_COMMUNITY_DESCRIPTOR),
-			combo: {key: '2', ctrlOrMeta: true},
+			combo: {key: ''},
 			section: 'navigation',
 		},
 		{
 			action: 'nav_guild_slot_3',
 			label: i18n._(GO_TO_SECOND_COMMUNITY_DESCRIPTOR),
-			combo: {key: '3', ctrlOrMeta: true},
+			combo: {key: ''},
 			section: 'navigation',
 		},
 		{
 			action: 'nav_guild_slot_4',
 			label: i18n._(GO_TO_THIRD_COMMUNITY_DESCRIPTOR),
-			combo: {key: '4', ctrlOrMeta: true},
+			combo: {key: ''},
 			section: 'navigation',
 		},
 		{
 			action: 'nav_guild_slot_5',
 			label: i18n._(GO_TO_FOURTH_COMMUNITY_DESCRIPTOR),
-			combo: {key: '5', ctrlOrMeta: true},
+			combo: {key: ''},
 			section: 'navigation',
 		},
 		{
 			action: 'nav_guild_slot_6',
 			label: i18n._(GO_TO_FIFTH_COMMUNITY_DESCRIPTOR),
-			combo: {key: '6', ctrlOrMeta: true},
+			combo: {key: ''},
 			section: 'navigation',
 		},
 		{
 			action: 'nav_guild_slot_7',
 			label: i18n._(GO_TO_SIXTH_COMMUNITY_DESCRIPTOR),
-			combo: {key: '7', ctrlOrMeta: true},
+			combo: {key: ''},
 			section: 'navigation',
 		},
 		{
 			action: 'nav_guild_slot_8',
 			label: i18n._(GO_TO_SEVENTH_COMMUNITY_DESCRIPTOR),
-			combo: {key: '8', ctrlOrMeta: true},
+			combo: {key: ''},
 			section: 'navigation',
 		},
 		{
 			action: 'nav_guild_slot_9',
 			label: i18n._(GO_TO_EIGHTH_COMMUNITY_DESCRIPTOR),
-			combo: {key: '9', ctrlOrMeta: true},
+			combo: {key: ''},
 			section: 'navigation',
 		},
 		{
 			action: 'nav_add_guild',
 			label: i18n._(CREATE_OR_JOIN_A_COMMUNITY_DESCRIPTOR),
-			combo: {key: 'n', ctrlOrMeta: true, shift: true},
+			combo: {key: ''},
 			section: 'navigation',
 		},
 		{
@@ -608,32 +562,32 @@ const getDefaultKeybinds = (
 		{
 			action: 'chat_mark_guild_read',
 			label: i18n._(MARK_COMMUNITY_AS_READ_DESCRIPTOR),
-			combo: {key: 'Escape', shift: true},
+			combo: {key: ''},
 			editableFocusBehavior: 'allow',
 			section: 'chat',
 		},
 		{
 			action: 'chat_mark_channel_read',
 			label: i18n._(MARK_CHANNEL_AS_READ_DESCRIPTOR),
-			combo: {key: 'Escape'},
+			combo: {key: ''},
 			section: 'chat',
 		},
 		{
 			action: 'chat_new_dm',
 			label: i18n._(START_A_GROUP_DM_DESCRIPTOR),
-			combo: {key: 't', ctrlOrMeta: true, shift: true},
+			combo: {key: ''},
 			section: 'chat',
 		},
 		{
 			action: 'chat_toggle_pins',
 			label: i18n._(TOGGLE_PINNED_MESSAGES_DESCRIPTOR),
-			combo: {key: 'p', ctrlOrMeta: true},
+			combo: {key: ''},
 			section: 'chat',
 		},
 		{
 			action: 'chat_toggle_inbox',
 			label: i18n._(TOGGLE_THE_INBOX_DESCRIPTOR),
-			combo: {key: 'i', ctrlOrMeta: true},
+			combo: {key: ''},
 			ignoreWhileTyping: true,
 			editableFocusBehavior: 'allow_when_empty',
 			section: 'chat',
@@ -641,7 +595,7 @@ const getDefaultKeybinds = (
 		{
 			action: 'chat_mark_inbox_read',
 			label: i18n._(MARK_TOP_INBOX_CHANNEL_AS_READ_DESCRIPTOR),
-			combo: {key: 'e', ctrlOrMeta: true, shift: true},
+			combo: {key: ''},
 			section: 'chat',
 		},
 		{
@@ -654,73 +608,73 @@ const getDefaultKeybinds = (
 		{
 			action: 'chat_toggle_member_list',
 			label: i18n._(TOGGLE_THE_MEMBER_LIST_OR_VOICE_CHAT_DESCRIPTOR),
-			combo: {key: 'u', ctrlOrMeta: true},
+			combo: {key: ''},
 			editableFocusBehavior: 'allow',
 			section: 'chat',
 		},
 		{
 			action: 'chat_toggle_emoji',
 			label: i18n._(TOGGLE_THE_EMOJI_PICKER_DESCRIPTOR),
-			combo: {key: 'e', ctrlOrMeta: true},
+			combo: {key: ''},
 			section: 'chat',
 		},
 		{
 			action: 'chat_toggle_gif',
 			label: i18n._(TOGGLE_THE_GIF_PICKER_DESCRIPTOR),
-			combo: {key: 'g', ctrlOrMeta: true},
+			combo: {key: ''},
 			section: 'chat',
 		},
 		{
 			action: 'chat_toggle_sticker',
 			label: i18n._(TOGGLE_THE_STICKER_PICKER_DESCRIPTOR),
-			combo: {key: 's', ctrlOrMeta: true},
+			combo: {key: ''},
 			section: 'chat',
 		},
 		{
 			action: 'chat_scroll_up',
 			label: i18n._(SCROLL_CHAT_UP_DESCRIPTOR),
-			combo: {key: 'PageUp'},
+			combo: {key: ''},
 			editableFocusBehavior: 'allow_when_empty',
 			section: 'chat',
 		},
 		{
 			action: 'chat_scroll_down',
 			label: i18n._(SCROLL_CHAT_DOWN_DESCRIPTOR),
-			combo: {key: 'PageDown'},
+			combo: {key: ''},
 			editableFocusBehavior: 'allow_when_empty',
 			section: 'chat',
 		},
 		{
 			action: 'chat_jump_oldest_unread',
 			label: i18n._(JUMP_TO_THE_OLDEST_UNREAD_MESSAGE_DESCRIPTOR),
-			combo: {key: 'PageUp', shift: true},
+			combo: {key: ''},
 			editableFocusBehavior: 'allow',
 			section: 'chat',
 		},
 		{
 			action: 'chat_focus_textarea',
 			label: i18n._(FOCUS_THE_TEXT_AREA_DESCRIPTOR),
-			combo: {key: 'Tab'},
+			combo: {key: ''},
 			section: 'chat',
 			defaultsShortcutDisplayKind: 'any_key',
 		},
 		{
 			action: 'chat_upload',
 			label: i18n._(UPLOAD_A_FILE_DESCRIPTOR),
-			combo: {key: 'u', ctrlOrMeta: true, shift: true},
+			combo: {key: ''},
 			editableFocusBehavior: 'allow',
 			section: 'chat',
 		},
 		{
 			action: 'chat_copy_channel_link',
 			label: i18n._(COPY_CHANNEL_LINK_DESCRIPTOR),
-			combo: {key: 'l', ctrlOrMeta: true, shift: true},
+			combo: {key: ''},
 			section: 'chat',
 		},
 		{
 			action: 'voice_toggle_mute',
 			label: i18n._(TOGGLE_MUTE_DESCRIPTOR),
-			combo: {key: 'm', ctrlOrMeta: true, shift: true, global: true, enabled: true},
+			combo: {key: '', enabled: true, global: true},
 			allowGlobal: true,
 			assignable: true,
 			section: 'voice_and_video',
@@ -728,7 +682,7 @@ const getDefaultKeybinds = (
 		{
 			action: 'voice_toggle_deafen',
 			label: i18n._(VOICE_TOGGLE_DEAFEN_DESCRIPTOR),
-			combo: {key: 'd', ctrlOrMeta: true, shift: true, global: true, enabled: true},
+			combo: {key: '', enabled: true, global: true},
 			allowGlobal: true,
 			assignable: true,
 			section: 'voice_and_video',
@@ -736,39 +690,39 @@ const getDefaultKeybinds = (
 		{
 			action: 'voice_answer_call',
 			label: i18n._(ANSWER_THE_INCOMING_CALL_DESCRIPTOR),
-			combo: {key: 'Enter', ctrlOrMeta: true},
+			combo: {key: ''},
 			section: 'voice_and_video',
 		},
 		{
 			action: 'voice_decline_call',
 			label: i18n._(DECLINE_THE_INCOMING_CALL_DESCRIPTOR),
-			combo: {key: 'Escape'},
+			combo: {key: ''},
 			section: 'voice_and_video',
 		},
 		{
 			action: 'voice_start_dm_call',
 			label: i18n._(START_A_CALL_IN_A_DM_OR_GROUP_DESCRIPTOR),
-			combo: {...startDmCallCombo},
+			combo: {key: ''},
 			section: 'voice_and_video',
 		},
 		{
 			action: 'voice_toggle_soundboard',
 			label: i18n._(TOGGLE_THE_SOUNDBOARD_DESCRIPTOR),
-			combo: {key: 'b', ctrlOrMeta: true, shift: true},
+			combo: {key: ''},
 			assignable: true,
 			section: 'voice_and_video',
 		},
 		{
 			action: 'voice_toggle_compact_call_view',
 			label: i18n._(EXPAND_OR_COLLAPSE_COMPACT_CALL_VIEW_DESCRIPTOR),
-			combo: {key: 'v', code: 'KeyV', ctrlOrMeta: true, shift: true},
+			combo: {key: ''},
 			assignable: true,
 			section: 'voice_and_video',
 		},
 		{
 			action: 'misc_search',
 			label: i18n._(SEARCH_MESSAGES_DESCRIPTOR),
-			combo: {key: 'f', ctrlOrMeta: true},
+			combo: {key: ''},
 			section: 'misc',
 		},
 		...(isElectron() && !isSystemTitleBarActive()
@@ -785,20 +739,19 @@ const getDefaultKeybinds = (
 		{
 			action: 'misc_open_context_menu',
 			label: i18n._(OPEN_THE_CONTEXT_MENU_DESCRIPTOR),
-			combo: {key: 'F10', shift: true},
+			combo: {key: ''},
 			section: 'misc',
 		},
 		{
 			action: 'system_toggle_settings',
 			label: i18n._(OPEN_YOUR_SETTINGS_DESCRIPTOR),
-			combo: {key: ',', ctrlOrMeta: true},
+			combo: {key: ''},
 			section: 'misc',
-			hideFromDefaults: true,
 		},
 		{
 			action: 'system_open_theme_studio_popout',
 			label: i18n._(OPEN_QUICK_CSS_EDITOR_DESCRIPTOR),
-			combo: {key: 't', ctrlOrMeta: true, alt: true, shift: true},
+			combo: {key: ''},
 			ignoreWhileTyping: true,
 			editableFocusBehavior: 'allow',
 			section: 'misc',
@@ -807,7 +760,7 @@ const getDefaultKeybinds = (
 		{
 			action: 'system_toggle_custom_css',
 			label: i18n._(TURN_CUSTOM_CSS_ON_OR_OFF_DESCRIPTOR),
-			combo: {key: 'k', ctrlOrMeta: true, alt: true, shift: true},
+			combo: {key: ''},
 			ignoreWhileTyping: true,
 			editableFocusBehavior: 'allow',
 			section: 'misc',
@@ -816,23 +769,20 @@ const getDefaultKeybinds = (
 		{
 			action: 'system_zoom_in',
 			label: i18n._(ZOOM_IN_DESCRIPTOR),
-			combo: {key: '=', ctrlOrMeta: true},
+			combo: {key: ''},
 			section: 'misc',
-			hideFromDefaults: true,
 		},
 		{
 			action: 'system_zoom_out',
 			label: i18n._(ZOOM_OUT_DESCRIPTOR),
-			combo: {key: '-', ctrlOrMeta: true},
+			combo: {key: ''},
 			section: 'misc',
-			hideFromDefaults: true,
 		},
 		{
 			action: 'system_zoom_reset',
 			label: i18n._(RESET_ZOOM_DESCRIPTOR),
-			combo: {key: '0', ctrlOrMeta: true},
+			combo: {key: ''},
 			section: 'misc',
-			hideFromDefaults: true,
 		},
 		{
 			action: 'message_bookmark',
@@ -842,7 +792,6 @@ const getDefaultKeybinds = (
 			requiresMessageFocus: true,
 			assignable: true,
 			section: 'messages',
-			hideFromDefaults: true,
 		},
 		{
 			action: 'message_toggle_embeds',
@@ -852,7 +801,6 @@ const getDefaultKeybinds = (
 			requiresMessageFocus: true,
 			assignable: true,
 			section: 'messages',
-			hideFromDefaults: true,
 		},
 		{
 			action: 'message_copy_link',
@@ -862,7 +810,6 @@ const getDefaultKeybinds = (
 			requiresMessageFocus: true,
 			assignable: true,
 			section: 'messages',
-			hideFromDefaults: true,
 		},
 		{
 			action: 'message_copy_id',
@@ -872,18 +819,17 @@ const getDefaultKeybinds = (
 			requiresMessageFocus: true,
 			assignable: true,
 			section: 'messages',
-			hideFromDefaults: true,
 		},
 		{
 			action: 'chat_toggle_saved_media',
 			label: i18n._(FavoritesRollout.enabled ? TOGGLE_FAVORITES_DESCRIPTOR : TOGGLE_SAVED_MEDIA_DESCRIPTOR),
-			combo: {key: FavoritesRollout.enabled ? 'f' : 'g', ctrlOrMeta: true, shift: true},
+			combo: {key: ''},
 			section: 'chat',
 		},
 		{
 			action: 'chat_send_voice_message',
 			label: i18n._(SEND_VOICE_MESSAGE_DESCRIPTOR),
-			combo: ctrlAltDefaults ? {key: 'v', code: 'KeyV', ctrlOrMeta: true, alt: true} : {key: ''},
+			combo: {key: ''},
 			editableFocusBehavior: 'allow',
 			assignable: true,
 			section: 'chat',
@@ -895,7 +841,6 @@ const getDefaultKeybinds = (
 			allowGlobal: true,
 			assignable: true,
 			section: 'voice_and_video',
-			hideFromDefaults: true,
 		},
 		{
 			action: 'voice_push_to_talk_priority',
@@ -904,7 +849,6 @@ const getDefaultKeybinds = (
 			allowGlobal: true,
 			assignable: true,
 			section: 'voice_and_video',
-			hideFromDefaults: true,
 		},
 		{
 			action: 'voice_push_to_mute',
@@ -913,7 +857,6 @@ const getDefaultKeybinds = (
 			allowGlobal: true,
 			assignable: true,
 			section: 'voice_and_video',
-			hideFromDefaults: true,
 		},
 		{
 			action: 'voice_priority_vad',
@@ -922,7 +865,6 @@ const getDefaultKeybinds = (
 			allowGlobal: true,
 			assignable: true,
 			section: 'voice_and_video',
-			hideFromDefaults: true,
 		},
 		{
 			action: 'voice_toggle_vad',
@@ -931,7 +873,6 @@ const getDefaultKeybinds = (
 			allowGlobal: true,
 			assignable: true,
 			section: 'voice_and_video',
-			hideFromDefaults: true,
 		},
 		{
 			action: 'voice_toggle_camera',
@@ -940,7 +881,6 @@ const getDefaultKeybinds = (
 			allowGlobal: true,
 			assignable: true,
 			section: 'voice_and_video',
-			hideFromDefaults: true,
 		},
 		{
 			action: 'voice_switch_channel',
@@ -949,7 +889,6 @@ const getDefaultKeybinds = (
 			allowGlobal: true,
 			assignable: true,
 			section: 'voice_and_video',
-			hideFromDefaults: true,
 		},
 		{
 			action: 'voice_disconnect',
@@ -958,31 +897,163 @@ const getDefaultKeybinds = (
 			allowGlobal: true,
 			assignable: true,
 			section: 'voice_and_video',
-			hideFromDefaults: true,
 		},
 		{
 			action: 'studio_toggle_mixer',
 			label: 'ミキサー表示/非表示',
-			combo: {key: 'm', code: 'KeyM', ctrlOrMeta: true, alt: true},
+			combo: {key: ''},
 			assignable: true,
 			section: 'studio',
+			allowGlobal: true,
 		},
 		{
 			action: 'studio_open_settings',
 			label: 'スタジオ設定を開く',
-			combo: {key: 's', code: 'KeyS', ctrlOrMeta: true, shift: true},
+			combo: {key: ''},
 			assignable: true,
 			section: 'studio',
+			allowGlobal: true,
 		},
 		{
 			action: 'studio_toggle_discord_mode',
 			label: 'Discordモード表示/非表示',
-			combo: {key: 'd', code: 'KeyD', ctrlOrMeta: true, alt: true},
+			combo: {key: ''},
+			assignable: true,
+			section: 'studio',
+			allowGlobal: true,
+		},
+		{
+			action: 'studio_open_discord_settings',
+			label: 'Discord設定を開く',
+			combo: {key: ''},
+			assignable: true,
+			section: 'studio',
+			allowGlobal: true,
+		},
+		{
+			action: 'studio_mixer_undo',
+			label: 'ミキサー: 元に戻す',
+			combo: {key: ''},
 			assignable: true,
 			section: 'studio',
 		},
+		{
+			action: 'studio_mixer_redo',
+			label: 'ミキサー: やり直す',
+			combo: {key: ''},
+			assignable: true,
+			section: 'studio',
+		},
+		// Fixed contextual mixer keys/gestures. These only act while the
+		// relevant mixer control is focused/pointed at, so they are shown
+		// for discoverability and conflict checks but are not assignable
+		// global shortcuts.
+		{
+			action: 'studio_mixer_insert_bypass',
+			label: 'ミキサー内: インサートをバイパス',
+			combo: {key: 'b'},
+			shortcutDisplayText: 'B / Ctrl+クリック',
+			informationalOnly: true,
+			section: 'studio',
+		},
+		{
+			action: 'studio_mixer_insert_deactivate',
+			label: 'ミキサー内: インサートを無効化',
+			combo: {key: 'i'},
+			shortcutDisplayText: 'I / Ctrl+Alt+クリック',
+			informationalOnly: true,
+			section: 'studio',
+		},
+		{
+			action: 'studio_mixer_insert_remove',
+			label: 'ミキサー内: インサートを外す',
+			combo: {key: 'Delete'},
+			shortcutDisplayText: 'Delete / Backspace',
+			informationalOnly: true,
+			section: 'studio',
+		},
+		{
+			action: 'studio_mixer_insert_open',
+			label: 'ミキサー内: エディタ／パラメータを開く',
+			combo: {key: 'Enter'},
+			shortcutDisplayText: 'Enter / クリック',
+			informationalOnly: true,
+			section: 'studio',
+		},
+		{
+			action: 'studio_mixer_insert_reorder',
+			label: 'ミキサー内: インサート並び替え／複製',
+			combo: {key: 'ArrowUp', alt: true},
+			shortcutDisplayText: 'Alt+↑↓ / Alt+ドラッグで複製',
+			informationalOnly: true,
+			section: 'studio',
+		},
+		{
+			action: 'studio_mixer_track_rename',
+			label: 'ミキサー内: トラック名を変更',
+			combo: {key: 'F2'},
+			shortcutDisplayText: 'F2 / ダブルクリック',
+			informationalOnly: true,
+			section: 'studio',
+		},
+		{
+			action: 'studio_mixer_track_move',
+			label: 'ミキサー内: トラックを並び替え',
+			combo: {key: 'ArrowLeft', alt: true},
+			shortcutDisplayText: 'Alt+←→ / ドラッグ',
+			informationalOnly: true,
+			section: 'studio',
+		},
+		{
+			action: 'studio_mixer_close',
+			label: 'ミキサー内: 閉じる',
+			combo: {key: 'Escape'},
+			shortcutDisplayText: 'Esc',
+			informationalOnly: true,
+			section: 'studio',
+		},
+		{
+			action: 'studio_mixer_reset_control',
+			label: 'ミキサー内: 値を既定へ戻す',
+			combo: {key: ''},
+			shortcutDisplayText: 'Alt+クリック / ダブルクリック',
+			informationalOnly: true,
+			section: 'studio',
+		},
+		{
+			action: 'studio_mixer_assign_scope',
+			label: 'ミキサー内: 全トラック／選択トラックへ割当',
+			combo: {key: ''},
+			shortcutDisplayText: 'Alt+割当 / Alt+Shift+割当',
+			informationalOnly: true,
+			section: 'studio',
+		},
+		{
+			action: 'studio_mixer_solo_safe',
+			label: 'ミキサー内: Solo Safe',
+			combo: {key: ''},
+			shortcutDisplayText: 'Ctrl+Soloクリック',
+			informationalOnly: true,
+			section: 'studio',
+		},
+		{
+			action: 'studio_mixer_group_clutch',
+			label: 'ミキサー内: グループ一時解除',
+			combo: {key: ''},
+			shortcutDisplayText: 'Ctrlホールド',
+			informationalOnly: true,
+			section: 'studio',
+		},
+		{
+			action: 'studio_mixer_meter',
+			label: 'ミキサー内: メーター消去／ワイド切替',
+			combo: {key: ''},
+			shortcutDisplayText: 'クリック / Alt+クリック / Ctrl+クリック',
+			informationalOnly: true,
+			section: 'studio',
+		},
 		...getAccountKeybindConfigs(i18n),
-	]);
+	].map((config) => (config.informationalOnly ? config : {...config, assignable: true}));
 
 class Keybind {
 	customKeybinds: Array<CustomKeybindEntry> = [];
@@ -992,13 +1063,9 @@ class Keybind {
 	prioritySpeakerHeld = false;
 	pushToTalkReleaseDelay = DEFAULT_RELEASE_DELAY_MS;
 	syncAcrossDevices = false;
-	disableBuiltinKeybinds = false;
-	private keepsCtrlAltDefaults = isApplePlatform();
 	mutedActions: Set<KeybindCommand> = new Set();
 	private i18n: I18n | null = null;
 	private initialized = false;
-	private keyboardShortcutsOverlayCombo: KeyCombo = {...DEFAULT_KEYBOARD_SHORTCUTS_OVERLAY_COMBO};
-	private startDmCallCombo: KeyCombo = {...DEFAULT_START_DM_CALL_COMBO};
 	private holdSources = new HoldSources(() => this.pushToTalkReleaseDelay);
 	private voiceActivityDeniedResolver: (() => boolean) | null = null;
 
@@ -1028,7 +1095,7 @@ class Keybind {
 		await makePersistent(
 			this,
 			KEYBIND_STORE_NAME,
-			['customKeybinds', 'transmitMode', 'pushToTalkReleaseDelay', 'syncAcrossDevices', 'disableBuiltinKeybinds'],
+			['customKeybinds', 'transmitMode', 'pushToTalkReleaseDelay', 'syncAcrossDevices'],
 			{version: STORE_VERSION, syncAcrossTabs: true},
 		);
 		await makeSyncedField(this, {
@@ -1039,65 +1106,21 @@ class Keybind {
 				'transmitMode',
 				'pushToTalkReleaseDelay',
 				'syncAcrossDevices',
-				'disableBuiltinKeybinds',
 			],
 			version: STORE_VERSION,
 			enabled: () => this.syncAcrossDevices,
 			toMessage: (store) => toSyncedKeybindSettings(store),
 			applyMessage: (store, message) => {
-				const markerIds = new Set(store.customKeybinds.filter(isBuiltinDisableMarker).map((entry) => entry.id));
 				store.customKeybinds = message.customKeybinds
 					.map(fromSyncedCustomKeybind)
-					.filter((entry) => entry.action === null || isKeybindCommand(entry.action))
-					.map((entry) =>
-						entry.action != null && markerIds.has(entry.id) && !keyComboHasTriggerInput(entry.combo)
-							? createBuiltinDisableMarker(entry.action, entry.combo.global, entry.id)
-							: entry,
+					.filter(
+						(entry) =>
+							(entry.action === null || isKeybindCommand(entry.action)) && !isBuiltinDisableMarker(entry),
 					);
 				store.transmitMode = normalizeTransmitMode(message.transmitMode);
 				store.pushToTalkReleaseDelay = clampReleaseDelay(message.pushToTalkReleaseDelayMs ?? DEFAULT_RELEASE_DELAY_MS);
 			},
 		});
-	}
-
-	private migrateGlobalCapableKeybindsToGlobal(): void {
-		if (AppStorage.getItem(GLOBAL_KEYBIND_DEFAULT_MIGRATION_KEY) === '1') return;
-		for (const entry of this.customKeybinds) {
-			const action = resolveKeybindCommand(entry.action);
-			if (action === null) continue;
-			const config = this.getDefaultByAction(action);
-			if (config?.allowGlobal && entry.combo.global !== true) {
-				entry.combo = {...entry.combo, global: true};
-			}
-		}
-		AppStorage.setItem(GLOBAL_KEYBIND_DEFAULT_MIGRATION_KEY, '1');
-	}
-
-	private migrateEmptyCustomKeybindsToBuiltinDisableMarkers(): void {
-		if (AppStorage.getItem(BUILTIN_DISABLE_MARKER_MIGRATION_KEY) === '1') return;
-		const activeActions = new Set(this.customKeybinds.filter(isActiveCustomKeybind).map((entry) => entry.action));
-		const markedActions = new Set<KeybindCommand>();
-		const migrated: Array<CustomKeybindEntry> = [];
-		for (const entry of this.customKeybinds) {
-			const action = resolveKeybindCommand(entry.action);
-			const base = action === null ? null : this.getDefaultByAction(action);
-			if (
-				action === null ||
-				keyComboHasTriggerInput(entry.combo) ||
-				activeActions.has(action) ||
-				!base ||
-				base.hideFromDefaults ||
-				!keyComboHasTriggerInput(base.combo)
-			) {
-				migrated.push(entry);
-				continue;
-			}
-			if (markedActions.has(action)) continue;
-			markedActions.add(action);
-			migrated.push(createBuiltinDisableMarker(action, entry.combo.global, entry.id));
-		}
-		if (markedActions.size > 0) this.customKeybinds = migrated;
-		AppStorage.setItem(BUILTIN_DISABLE_MARKER_MIGRATION_KEY, '1');
 	}
 
 	private migrateRenamedKeybindActions(): void {
@@ -1109,15 +1132,6 @@ class Keybind {
 		});
 	}
 
-	private adoptCtrlAltDefaultsDecision(): void {
-		let decision = AppStorage.getItem(CTRL_ALT_DEFAULTS_KEY);
-		if (decision === null) {
-			decision = AppStorage.getItem(GLOBAL_KEYBIND_DEFAULT_MIGRATION_KEY) === '1' ? '1' : '0';
-			AppStorage.setItem(CTRL_ALT_DEFAULTS_KEY, decision);
-		}
-		this.keepsCtrlAltDefaults = isApplePlatform() || decision === '1';
-	}
-
 	setI18n(i18n: I18n): void {
 		this.i18n = i18n;
 		if (this.initialized) return;
@@ -1127,12 +1141,10 @@ class Keybind {
 				if (!Array.isArray(this.customKeybinds)) {
 					this.customKeybinds = [];
 				}
-				this.adoptCtrlAltDefaultsDecision();
-				this.migrateGlobalCapableKeybindsToGlobal();
-				this.migrateEmptyCustomKeybindsToBuiltinDisableMarkers();
 				this.migrateRenamedKeybindActions();
 				this.customKeybinds = this.customKeybinds.filter(
-					(entry) => entry.action === null || isKeybindCommand(entry.action),
+					(entry) =>
+						(entry.action === null || isKeybindCommand(entry.action)) && !isBuiltinDisableMarker(entry),
 				);
 				AccountKeybinds.adopt(this.customKeybinds.filter((entry) => isAccountKeybindCommand(entry.action)));
 				this.initialized = true;
@@ -1144,40 +1156,8 @@ class Keybind {
 		return this.i18n ?? fallbackKeybindLabelI18n;
 	}
 
-	async refreshKeyboardShortcutLayout(): Promise<void> {
-		try {
-			const combos = await getKeyboardLayoutDefaultCombosForCurrentLayout();
-			if (!combos) return;
-			this.setKeyboardShortcutsOverlayCombo(combos.keyboardShortcutsOverlay);
-			this.setStartDmCallCombo(combos.startDmCall);
-		} catch {}
-	}
-
-	useKeyboardShortcutsOverlayFallback(): void {
-		this.setKeyboardShortcutsOverlayCombo({...SHIFTED_SLASH_FALLBACK_KEYBOARD_SHORTCUTS_OVERLAY_COMBO});
-	}
-
-	private setKeyboardShortcutsOverlayCombo(combo: KeyCombo): void {
-		if (keyCombosEqual(this.keyboardShortcutsOverlayCombo, combo)) return;
-		runInAction(() => {
-			this.keyboardShortcutsOverlayCombo = {...combo};
-		});
-	}
-
-	private setStartDmCallCombo(combo: KeyCombo): void {
-		if (keyCombosEqual(this.startDmCallCombo, combo)) return;
-		runInAction(() => {
-			this.startDmCallCombo = {...combo};
-		});
-	}
-
 	private get defaultKeybinds(): ReadonlyArray<KeybindConfig> {
-		return getDefaultKeybinds(
-			this.getLabelI18n(),
-			this.keyboardShortcutsOverlayCombo,
-			this.startDmCallCombo,
-			this.keepsCtrlAltDefaults,
-		);
+		return getDefaultKeybinds(this.getLabelI18n());
 	}
 
 	private get runtimeDispatchDefaults(): ReadonlyArray<KeybindConfig> {
@@ -1295,30 +1275,6 @@ class Keybind {
 		});
 	}
 
-	isBuiltinDisabled(action: KeybindCommand): boolean {
-		return this.getCustomKeybinds().some((entry) => entry.action === action && isBuiltinDisableMarker(entry));
-	}
-
-	disableBuiltinForAction(action: KeybindCommand): void {
-		if (this.isBuiltinDisabled(action)) return;
-		const global = this.getDefaultByAction(action)?.combo.global;
-		this.appendCustomKeybind(createBuiltinDisableMarker(action, global));
-	}
-
-	enableBuiltinForAction(action: KeybindCommand): void {
-		if (isAccountKeybindCommand(action)) {
-			for (const entry of AccountKeybinds.validEntries) {
-				if (entry.action === action && isBuiltinDisableMarker(entry)) AccountKeybinds.remove(entry.id);
-			}
-			return;
-		}
-		runInAction(() => {
-			this.customKeybinds = this.customKeybinds.filter(
-				(entry) => entry.action !== action || !isBuiltinDisableMarker(entry),
-			);
-		});
-	}
-
 	setCustomKeybindAction(id: string, action: KeybindCommand | null): void {
 		this.updateCustomKeybind(id, {action});
 	}
@@ -1336,16 +1292,6 @@ class Keybind {
 
 	getSyncAcrossDevices(): boolean {
 		return this.syncAcrossDevices;
-	}
-
-	getDisableBuiltinKeybinds(): boolean {
-		return this.disableBuiltinKeybinds;
-	}
-
-	setDisableBuiltinKeybinds(value: boolean): void {
-		runInAction(() => {
-			this.disableBuiltinKeybinds = value;
-		});
 	}
 
 	setSyncAcrossDevices(value: boolean): void {
@@ -1368,6 +1314,11 @@ class Keybind {
 
 	setPrimaryCustomKeybindCombo(action: KeybindCommand, combo: KeyCombo): CustomKeybindEntry {
 		const existing = this.getPrimaryCustomKeybind(action);
+		if (!combo.key && !combo.code && combo.mouseButton == null && combo.gamepadButton == null) {
+			// Resetting to the (empty) standard assignment clears the custom one.
+			if (existing) this.removeCustomKeybind(existing.id);
+			return existing ?? {id: generateCustomKeybindId(), action, combo: {...combo}, enabled: false};
+		}
 		if (existing) {
 			this.updateCustomKeybindCombo(existing.id, combo);
 			return {...existing, combo};
