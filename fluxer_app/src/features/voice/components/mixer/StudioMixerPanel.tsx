@@ -44,7 +44,7 @@ import {
 import {audioShareIsActive, parseAudioShareOutput} from '@app/features/voice/components/mixer/AudioShareOutput';
 import Keybind from '@app/features/input/state/InputKeybind';
 import {observeDynamicDisplay} from '@app/features/voice/studio/DynamicDisplayVisibility';
-import {applyProfilePatch, AUDIO_SHARE_PROFILE_EVENT, flushDeferredProfileSave, profilePatch, saveProfilePatch} from '@app/features/voice/studio/ProfilePatch';
+import {applyProfilePatch, flushDeferredProfileSave, PROFILE_SAVED_EVENT, profilePatch, saveProfilePatch} from '@app/features/voice/studio/ProfilePatch';
 import {loadStudioUiState, patchStudioUiState} from '@app/features/voice/studio/StudioUiState';
 import {formatKeyCombo} from '@app/features/input/utils/KeybindUtils';
 import styles from '@app/features/voice/components/mixer/StudioMixerPanel.module.css';
@@ -494,6 +494,7 @@ function StudioMixerPanel() {
 			const base = baseProfileRef.current ?? pending;
 			const result = await saveProfilePatch(api, base, pending, {
 				deferPersist: deferPersistRef.current,
+				source: 'mixer',
 			});
 			if (result != null) {
 				if (!result.ok) throw new Error(result.error ?? '保存に失敗しました。');
@@ -563,7 +564,7 @@ function StudioMixerPanel() {
 		const api = getStudioApi();
 		const base = baseProfileRef.current;
 		if (api == null || base == null) return;
-		void flushDeferredProfileSave(api, base)
+		void flushDeferredProfileSave(api, base, 'mixer')
 			.then((result) => {
 				if (result == null) return;
 				if (!result.ok) throw new Error(result.error ?? '保存に失敗しました。');
@@ -728,42 +729,34 @@ function StudioMixerPanel() {
 		void load();
 	}, [load]);
 
-	// Audio share started/stopped/re-designated from the
-	// screen-share picker while this panel stays mounted: adopt
-	// the confirmed fields so the header never shows a stale
-	// toggle. Own saves announce too, but the values already
-	// match the optimistic edit and are ignored. With a save in
-	// flight or pending, its confirmed result already includes
-	// the other surface's change, so nothing is adopted here.
+	// Cross-surface sync: a confirmed save from another surface
+	// (settings tab, share picker, Discord settings) is adopted
+	// while this panel is idle, so the strips never show a stale
+	// profile whose next array patch would revert that edit.
+	// With a save in flight or pending, its confirmed result
+	// already includes the other surface's change. Adopting an
+	// external change clears undo history: whole-profile
+	// snapshots would otherwise resurrect the pre-edit profile.
 	useEffect(() => {
-		const onAudioShareProfile = (event: Event) => {
+		const onProfileSaved = (event: Event) => {
 			if (saveInFlightRef.current || pendingProfileRef.current != null) return;
-			const confirmed = (event as CustomEvent<{profile?: StudioProfile}>).detail?.profile;
+			const detail = (event as CustomEvent<{profile?: unknown; source?: string}>).detail;
+			if (detail?.source === 'mixer') return;
+			const confirmed = unwrapProfile(detail?.profile);
 			const current = profileRef.current;
-			if (confirmed?.settings == null || current == null) return;
-			const enabled = confirmed.settings.audioShareEnabled === true;
-			const output = confirmed.settings.audioShareOutput ?? null;
-			if (
-				current.settings.audioShareEnabled === enabled &&
-				JSON.stringify(current.settings.audioShareOutput ?? null) === JSON.stringify(output)
-			) {
-				return;
-			}
-			const next = structuredClone(current);
-			next.settings.audioShareEnabled = enabled;
-			next.settings.audioShareOutput = structuredClone(output);
-			profileRef.current = next;
-			setProfile(next);
-			if (baseProfileRef.current != null) {
-				const base = structuredClone(baseProfileRef.current);
-				base.settings.audioShareEnabled = enabled;
-				base.settings.audioShareOutput = structuredClone(output);
-				baseProfileRef.current = base;
-			}
+			if (confirmed == null || current == null) return;
+			if ((confirmed.revision ?? 0) <= (baseProfileRef.current?.revision ?? current.revision ?? 0)) return;
+			profileRef.current = confirmed;
+			baseProfileRef.current = confirmed;
+			setProfile(confirmed);
+			historyRef.current.clear();
+			lastEditAtRef.current = 0;
+			lastEditKeyRef.current = null;
+			syncHistoryTick();
 		};
-		window.addEventListener(AUDIO_SHARE_PROFILE_EVENT, onAudioShareProfile);
-		return () => window.removeEventListener(AUDIO_SHARE_PROFILE_EVENT, onAudioShareProfile);
-	}, []);
+		window.addEventListener(PROFILE_SAVED_EVENT, onProfileSaved);
+		return () => window.removeEventListener(PROFILE_SAVED_EVENT, onProfileSaved);
+	}, [syncHistoryTick]);
 
 	// Dynamic display gate: minimized/background/stored/off-screen
 	// stops meters + status poll only. studioUiVisible stays true
@@ -1006,11 +999,15 @@ function StudioMixerPanel() {
 										? '音声共有: 右で共有するアウトプットを指定してください（画面共有・画面なし）'
 										: `音声共有を開始／停止: ${designated.name} を画面共有（画面なし）で直接共有（ルーティング・マスター・PTT経由なし）`
 								}
-								onClick={() =>
+								onClick={() => {
+									// No designation: never arm enabled, or a
+									// later selection would start sharing
+									// without an explicit start (picker parity).
+									if (!active && designated == null) return;
 									edit((draft) => {
-										draft.settings.audioShareEnabled = draft.settings.audioShareEnabled !== true;
-									}, true)
-								}
+										draft.settings.audioShareEnabled = !active;
+									}, true);
+								}}
 							/>
 							<AudioShareOutputSelect
 								className={clsx(styles.select, styles.audioShareOutputSelect)}
@@ -1019,6 +1016,12 @@ function StudioMixerPanel() {
 								dataFlxPrefix="voice.mixer"
 								onSelect={(selection) =>
 									edit((draft) => {
+										// Selecting from undesignated never
+										// starts sharing by itself, even if a
+										// legacy profile left enabled armed.
+										if (parseAudioShareOutput(draft.settings.audioShareOutput) == null) {
+											draft.settings.audioShareEnabled = false;
+										}
 										draft.settings.audioShareOutput = selection;
 									}, true)
 								}
