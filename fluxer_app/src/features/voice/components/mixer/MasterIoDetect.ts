@@ -78,3 +78,21 @@ export function masterIoDetectLine(
 		isError: false,
 	};
 }
+
+/**
+ * IO-detect result merge: a failed/empty enumeration (thrown
+ * error, error payload, null response) retains the previous
+ * counts/list instead of wiping them; only a successful
+ * enumeration replaces. `next == null` means failure/empty-error.
+ */
+export function retainPreviousOnIoDetectError<T>(previous: T | null, next: T | null): T | null {
+	return next ?? previous;
+}
+
+/** True when a listShareInputs payload is an error/empty response
+ * whose (empty) lists must not replace the previous enumeration. */
+export function isIoDetectErrorResponse(raw: unknown, parsedCount: number): boolean {
+	if (raw == null || typeof raw !== 'object') return true;
+	const error = (raw as {error?: unknown}).error;
+	return parsedCount === 0 && error != null && error !== '';
+}
