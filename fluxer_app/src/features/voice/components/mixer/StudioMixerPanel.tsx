@@ -793,7 +793,7 @@ function StudioMixerPanel() {
 
 
 			{warningsOpen && panelWarnings.length > 0 && (
-				<div className={styles.warningsPopover} role="alertdialog" aria-label="警告" data-flx="voice.mixer.warnings">
+				<div className={styles.warningsPopover} role="alertdialog" aria-label="警告" tabIndex={-1} autoFocus onKeyDown={(e) => {if (e.key === 'Escape') {e.stopPropagation(); setWarningsOpen(false);}}} data-flx="voice.mixer.warnings">
 					{panelWarnings.map((warning, i) => <p key={i} className={styles.warning} role="alert">{warning}</p>)}
 				</div>
 			)}
@@ -837,6 +837,11 @@ export function StudioMixerHost() {
 		const onKeyDown = (event: KeyboardEvent) => {
 			try {
 				if (event.key === 'Escape' && readMixerOpen()) {
+					// Esc closes the innermost layer first: popovers/menus
+					// and text editing keep Esc; only a bare Esc closes
+					// the mixer itself.
+					const target = event.target as HTMLElement | null;
+					if (target?.closest('input, textarea, select, [contenteditable="true"], [role="dialog"], [role="menu"], [role="alertdialog"]') != null) return;
 					setStudioMixerOpen(false);
 				}
 			} catch {
