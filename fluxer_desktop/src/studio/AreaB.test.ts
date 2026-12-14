@@ -102,7 +102,7 @@ describe('low-spec hooks', () => {
 		expect(hooks.effectiveTier).toBe('minimum');
 		expect(hooks.meterFps).toBeLessThanOrEqual(10);
 		expect(hooks.previewFps).toBe(5);
-		expect(hooks.sceneWidth).toBeLessThanOrEqual(854);
+		expect(hooks.videoWidth).toBeLessThanOrEqual(854);
 		expect(hooks.simulcastLayers).toBe(1);
 		expect(hooks.pcmQueueCapBatches).toBe(30);
 		expect(hooks.animationsEnabled).toBe(false);
