@@ -188,9 +188,7 @@ impl MixerGraph {
             // Each node uses its own strip; a mixer input without
             // a strip entry gets the default strip, never another
             // input's settings.
-            let mut strip = config.node_strip(id).unwrap_or_default();
-            strip.pan_depth_db = config.settings.pan_depth_db;
-            strip
+            config.node_strip(id).unwrap_or_default()
         };
         // Solo-in-place is per destination/bus, not global: soloing
         // an input strip must not mute voice into fluxer-voice. The
@@ -396,14 +394,13 @@ impl MixerGraph {
                     // main (dual) pan is applied here exactly once:
                     // for the main assignment always, and for a
                     // send only while Follow Main Pan is on.
-                    let mut strip = strip_of(&route.from_id);
-                    strip.pan_depth_db = config.settings.pan_depth_db;
-                    strip.pan_matrix()
+                    let strip = strip_of(&route.from_id);
+                            strip.pan_matrix()
                 } else {
                     // Independent send pan replaces the main pan
                     // instead of stacking on top of it (a hard
                     // main pan must not make the send pan dead).
-                    balance_matrix(route.pan, config.settings.pan_depth_db)
+                    balance_matrix(route.pan)
                 }
             })
             .collect();
@@ -428,6 +425,7 @@ impl MixerGraph {
         }
     }
 
+    #[cfg(test)]
     pub fn evaluate(
         &mut self,
         config: &EngineConfig,
@@ -600,6 +598,9 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// Centre pan gain at the fixed -3 dB pan depth.
+    const CENTRE: f32 = 0.7079458;
+
     fn block(value: f32) -> Vec<f32> {
         vec![value; BLOCK_FRAMES * 2]
     }
@@ -637,7 +638,7 @@ mod tests {
             ]
         }));
         let out = MixerGraph::new().evaluate(&cfg, &inputs, &["voice-mic"], false);
-        assert!((out.master_destinations["local-monitor"][0] - 0.5).abs() < 1e-6);
+        assert!((out.master_destinations["local-monitor"][0] - 0.5 * CENTRE * CENTRE).abs() < 1e-6);
     }
 
     #[test]
@@ -657,7 +658,7 @@ mod tests {
         // bus send pan hard left then keeps only that (silent) left.
         assert_eq!(out.master_destinations["fluxer-live"][0], 0.0);
         assert_eq!(out.master_destinations["fluxer-live"][1], 0.0);
-        assert!((out.node_outputs["live-bus"][1] - 0.5).abs() < 1e-6);
+        assert!((out.node_outputs["live-bus"][1] - 0.5 * CENTRE).abs() < 1e-6);
     }
 
     #[test]
@@ -676,7 +677,7 @@ mod tests {
         let inputs = HashMap::from([("input-1".to_string(), block(0.5))]);
         let out = graph.evaluate(&cfg, &inputs, &[], false);
         // -6 dB mix bus in the chain.
-        assert!((out.master_destinations["fluxer-live"][0] - 0.5 * db_to_gain(-6.0)).abs() < 1e-5);
+        assert!((out.master_destinations["fluxer-live"][0] - 0.5 * db_to_gain(-6.0) * CENTRE * CENTRE * CENTRE).abs() < 1e-5);
         // The new -inf send (legacy Discord, now Live subset) adds nothing.
     }
 
@@ -730,8 +731,8 @@ mod tests {
         });
         let inputs = HashMap::from([("voice-mic".to_string(), block(0.5))]);
         let out = MixerGraph::new().evaluate(&config(profile), &inputs, &["voice-mic"], false);
-        assert!((out.master_destinations["fluxer-voice"][0] - 0.5).abs() < 1e-6);
-        assert!((out.master_destinations["fluxer-voice"][1] - 0.5).abs() < 1e-6);
+        assert!((out.master_destinations["fluxer-voice"][0] - 0.5 * CENTRE).abs() < 1e-6);
+        assert!((out.master_destinations["fluxer-voice"][1] - 0.5 * CENTRE).abs() < 1e-6);
     }
 
     #[test]
@@ -758,9 +759,9 @@ mod tests {
             ("input-1".to_string(), block(0.25)),
         ]);
         let out = graph.evaluate(&cfg, &inputs, &["voice-mic"], false);
-        assert!((out.master_destinations["fluxer-voice"][0] - 0.5).abs() < 1e-6);
+        assert!((out.master_destinations["fluxer-voice"][0] - 0.5 * CENTRE).abs() < 1e-6);
         // Voice into the soloed live bus is gated; input-1 passes.
-        assert!((out.master_destinations["fluxer-live"][0] - 0.25).abs() < 1e-6);
+        assert!((out.master_destinations["fluxer-live"][0] - 0.25 * CENTRE * CENTRE).abs() < 1e-6);
     }
 
     #[test]
@@ -782,7 +783,7 @@ mod tests {
         let out = MixerGraph::new().evaluate(&cfg, &inputs, &[], false);
         assert_eq!(out.master_destinations["fluxer-voice"][0], 0.0);
         assert!((out.master_destinations["fluxer-voice"][1] - 0.5).abs() < 1e-6);
-        assert!((out.master_destinations["fluxer-live"][0] - 0.5).abs() < 1e-6);
+        assert!((out.master_destinations["fluxer-live"][0] - 0.5 * CENTRE).abs() < 1e-6);
         assert_eq!(out.master_destinations["fluxer-live"][1], 0.0);
         // Fader bottom (-60 = -inf) is exact silence, not -60 dB.
         let cfg = config(json!({
@@ -825,8 +826,8 @@ mod tests {
             ("input-3".to_string(), block(0.5)),
         ]);
         let out = MixerGraph::new().evaluate(&cfg, &inputs, &["voice-mic"], false);
-        assert!((out.master_destinations["fluxer-voice"][0] - 0.5).abs() < 1e-6);
-        assert!((out.master_destinations["fluxer-live"][0] - 0.25).abs() < 1e-6);
+        assert!((out.master_destinations["fluxer-voice"][0] - 0.5 * CENTRE).abs() < 1e-6);
+        assert!((out.master_destinations["fluxer-live"][0] - 0.25 * CENTRE * CENTRE).abs() < 1e-6);
     }
 
     #[test]
@@ -841,15 +842,15 @@ mod tests {
         let inputs = HashMap::from([("voice-mic".to_string(), block(0.5))]);
         let mut graph = MixerGraph::new();
         let out = graph.evaluate(&config(profile(7, 0.0)), &inputs, &["voice-mic"], false);
-        assert!((out.master_destinations["fluxer-voice"][0] - 0.5).abs() < 1e-6);
+        assert!((out.master_destinations["fluxer-voice"][0] - 0.5 * CENTRE).abs() < 1e-6);
         assert_eq!(graph.plan_builds, 1);
         // Same revision + same input keys: plan reused.
         let out = graph.evaluate(&config(profile(7, 0.0)), &inputs, &["voice-mic"], false);
-        assert!((out.master_destinations["fluxer-voice"][0] - 0.5).abs() < 1e-6);
+        assert!((out.master_destinations["fluxer-voice"][0] - 0.5 * CENTRE).abs() < 1e-6);
         assert_eq!(graph.plan_builds, 1);
         // New revision: rebuilt, new gain applies.
         let out = graph.evaluate(&config(profile(8, -6.0)), &inputs, &["voice-mic"], false);
-        assert!((out.master_destinations["fluxer-voice"][0] - 0.5 * db_to_gain(-6.0)).abs() < 1e-5);
+        assert!((out.master_destinations["fluxer-voice"][0] - 0.5 * db_to_gain(-6.0) * CENTRE).abs() < 1e-5);
         assert_eq!(graph.plan_builds, 2);
         // Same revision, extra input key: rebuilt (new node).
         let mut more = inputs.clone();
@@ -877,7 +878,7 @@ mod tests {
         let mut out = GraphOutput::default();
         let loud = HashMap::from([("voice-mic".to_string(), block(0.5))]);
         graph.evaluate_into(&cfg, &loud, &["voice-mic"], false, &[], &mut out);
-        assert!((out.master_destinations["fluxer-live"][0] - 0.5).abs() < 1e-6);
+        assert!((out.master_destinations["fluxer-live"][0] - 0.5 * CENTRE * CENTRE).abs() < 1e-6);
         let buffer_ptr = out.master_destinations["fluxer-live"].as_ptr();
         // Silent next block into the same scratch: no residue from
         // the loud block, and the buffer allocation is reused.
@@ -895,7 +896,7 @@ mod tests {
         }));
         graph.evaluate_into(&cfg, &loud, &["voice-mic"], false, &[], &mut out);
         assert!(!out.node_outputs.contains_key("live-bus"));
-        assert!((out.master_destinations["fluxer-voice"][0] - 0.5).abs() < 1e-6);
+        assert!((out.master_destinations["fluxer-voice"][0] - 0.5 * CENTRE).abs() < 1e-6);
     }
 
     #[test]
@@ -915,8 +916,8 @@ mod tests {
             ("input-2".to_string(), block(0.5)),
         ]);
         let out = graph.evaluate(&cfg, &inputs, &["voice-mic"], false);
-        assert!((out.master_destinations["fluxer-voice"][0] - 0.25).abs() < 1e-6);
-        assert!((out.master_destinations["fluxer-live"][0] - 0.5).abs() < 1e-6);
+        assert!((out.master_destinations["fluxer-voice"][0] - 0.25 * CENTRE).abs() < 1e-6);
+        assert!((out.master_destinations["fluxer-live"][0] - 0.5 * CENTRE * CENTRE).abs() < 1e-6);
     }
 
     #[test]
@@ -934,9 +935,9 @@ mod tests {
             }));
             let inputs = HashMap::from([("voice-mic".to_string(), block(0.25))]);
             let out = MixerGraph::new().evaluate(&cfg, &inputs, &["voice-mic"], false);
-            assert!((out.master_destinations["fluxer-voice"][0] - 0.25).abs() < 1e-6);
-            assert!((out.master_destinations["fluxer-live"][0] - 0.25).abs() < 1e-6);
-            assert!((out.node_outputs["voice-mic"][0] - 0.25).abs() < 1e-6);
+            assert!((out.master_destinations["fluxer-voice"][0] - 0.25 * CENTRE).abs() < 1e-6);
+            assert!((out.master_destinations["fluxer-live"][0] - 0.25 * CENTRE).abs() < 1e-6);
+            assert!((out.node_outputs["voice-mic"][0] - 0.25 * CENTRE).abs() < 1e-6);
         }
         let cfg = config(json!({
             "strips": [{"sourceId":"voice-mic","gainDb":0,"preampPercent":398}],
@@ -946,7 +947,7 @@ mod tests {
         let inputs = HashMap::from([("voice-mic".to_string(), block(0.1))]);
         // preamp_applied empty: graph applies the input preamp.
         let out = MixerGraph::new().evaluate(&cfg, &inputs, &[], false);
-        assert!((out.master_destinations["fluxer-voice"][0] - 0.398).abs() < 1e-6);
+        assert!((out.master_destinations["fluxer-voice"][0] - 0.398 * CENTRE).abs() < 1e-6);
     }
 
     #[test]
@@ -974,8 +975,8 @@ mod tests {
         assert_eq!(out.master_destinations["fluxer-voice"][0], 0.0);
         // Input-1 still sounds in Live (legacy Discord route joins
         // Live too, so the two sends sum); voice does not.
-        assert!((out.master_destinations["fluxer-live"][0] - 0.5).abs() < 1e-6);
-        assert!((out.master_destinations["local-monitor"][0] - 0.5).abs() < 1e-6);
+        assert!((out.master_destinations["fluxer-live"][0] - 0.5 * CENTRE * CENTRE).abs() < 1e-6);
+        assert!((out.master_destinations["local-monitor"][0] - 0.5 * CENTRE).abs() < 1e-6);
     }
 
     #[test]
@@ -999,14 +1000,14 @@ mod tests {
             ("input-1".to_string(), block(0.25)),
         ]);
         let out = graph.evaluate(&cfg, &inputs, &[], false);
-        assert!((out.master_destinations["fluxer-voice"][0] - 0.5).abs() < 1e-6);
+        assert!((out.master_destinations["fluxer-voice"][0] - 0.5 * CENTRE).abs() < 1e-6);
         // Both legacy Discord routes land in Live (0.25 + 0.25*-6dB);
         // the unset Out route adds nothing anywhere.
         assert!(
-            (out.master_destinations["fluxer-live"][0] - (0.25 + 0.25 * db_to_gain(-6.0))).abs()
+            (out.master_destinations["fluxer-live"][0] - (0.25 + 0.25 * db_to_gain(-6.0)) * CENTRE).abs()
                 < 1e-5
         );
-        assert!((out.master_destinations["local-monitor"][0] - 0.5).abs() < 1e-6);
+        assert!((out.master_destinations["local-monitor"][0] - 0.5 * CENTRE).abs() < 1e-6);
         assert!(!out.master_destinations.contains_key("discord-bot"));
     }
 
@@ -1044,10 +1045,10 @@ mod tests {
             &["input-1".to_string()],
             &mut out,
         );
-        assert!((out.master_destinations["fluxer-voice"][0] - 0.5).abs() < 1e-6);
-        assert!((out.master_destinations["fluxer-live"][0] - 0.25).abs() < 1e-6);
+        assert!((out.master_destinations["fluxer-voice"][0] - 0.5 * CENTRE).abs() < 1e-6);
+        assert!((out.master_destinations["fluxer-live"][0] - 0.25 * CENTRE).abs() < 1e-6);
         graph.evaluate_into(&cfg, &inputs, &["voice-mic"], false, &[], &mut out);
-        assert!((out.master_destinations["fluxer-live"][0] - 0.5).abs() < 1e-6);
+        assert!((out.master_destinations["fluxer-live"][0] - (0.25 * CENTRE * CENTRE + 0.25 * CENTRE)).abs() < 1e-6);
     }
 
     #[test]
@@ -1077,7 +1078,7 @@ mod tests {
         ]);
         let out = MixerGraph::new().evaluate(&cfg, &inputs, &[], false);
         assert!(
-            (out.master_destinations["fluxer-live"][0] - 0.5 * db_to_gain(-6.0)).abs() < 1e-5
+            (out.master_destinations["fluxer-live"][0] - 0.5 * db_to_gain(-6.0) * CENTRE).abs() < 1e-5
         );
     }
 }
