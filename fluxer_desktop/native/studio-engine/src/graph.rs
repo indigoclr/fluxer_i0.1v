@@ -16,7 +16,9 @@
 //! Discord/Monitor bypass: legacy destination routes
 //! canonicalize into master subsets (Discord joins Live).
 //! Sums here are raw/pre-master per master subset.
-//! Send pan follows the main (dual) pan when followMainPan is set.
+//! Route taps are post-fader / pre-pan: the main assignment and
+//! Follow-Main-Pan sends apply the main (dual) pan once, other
+//! sends apply their independent send pan instead.
 //!
 //! Feedback cycles are kept (output-as-input exception) and made
 //! safe two ways: effective gains are capped across all gain
@@ -25,7 +27,7 @@
 //! delay instead of an algebraic same-block feedback equation.
 
 use crate::config::{EngineConfig, RouteConfig, MASTER_IN_ID};
-use crate::dsp::{apply_preamp, balance_matrix, db_to_gain, mix_strip, sanitize, PanMatrix, Strip, BLOCK_FRAMES};
+use crate::dsp::{apply_preamp, balance_matrix, db_to_gain, fader_gain_db, mix_strip, sanitize, PanMatrix, Strip, BLOCK_FRAMES};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -261,28 +263,105 @@ impl MixerGraph {
         for id in order.iter().chain(routes.iter().map(|route| &route.from_id)) {
             strips.entry(id.clone()).or_insert_with(|| strip_of(id));
         }
+        // Solo-in-place is per final destination, not per first
+        // hop: a soloed strip into a bus gates other strips that
+        // reach the same master subset directly or through other
+        // buses, while a strip reaching only a different subset
+        // (Voice vs Live) keeps sounding. Routes carrying the
+        // solo signal onward (a bus receiving the soloed strip)
+        // and routes feeding a soloed bus are exempt, so the
+        // soloed path itself never gates itself silent.
+        let audible = |index: usize| {
+            gains
+                .get(index)
+                .copied()
+                .flatten()
+                .is_some_and(|gain| gain > -60.0)
+        };
+        let is_solo_node = |id: &str| {
+            let strip = strip_of(id);
+            strip.solo && !strip.muted && !strip.inactive
+        };
+        // Destination keys a route reaches: its immediate
+        // destination plus every master subset downstream.
+        let route_keys = |start: usize| -> Vec<String> {
+            let mut keys: Vec<String> = Vec::new();
+            let mut visited: Vec<&str> = Vec::new();
+            let mut stack: Vec<usize> = vec![start];
+            while let Some(index) = stack.pop() {
+                let route = &routes[index];
+                let destination = route.destination();
+                if !destination.is_empty() && !keys.iter().any(|key| key == destination) {
+                    keys.push(destination.to_string());
+                }
+                if visited.contains(&route.to_id.as_str()) {
+                    continue;
+                }
+                visited.push(route.to_id.as_str());
+                for (next_index, next) in routes.iter().enumerate() {
+                    if next.from_id == route.to_id && audible(next_index) {
+                        stack.push(next_index);
+                    }
+                }
+            }
+            keys
+        };
+        let solo_keys: Vec<String> = routes
+            .iter()
+            .enumerate()
+            .filter(|(index, route)| audible(*index) && is_solo_node(&route.from_id))
+            .flat_map(|(index, _)| route_keys(index))
+            .collect();
+        // Nodes reachable from a soloed strip (the solo signal's
+        // carriers) and nodes that can reach a soloed strip
+        // (its feeders, e.g. inputs of a soloed bus).
+        let reaches_node = |from: &str, to: &str| -> bool {
+            let mut visited: Vec<&str> = Vec::new();
+            let mut stack: Vec<&str> = vec![from];
+            while let Some(node) = stack.pop() {
+                if node == to {
+                    return true;
+                }
+                if visited.contains(&node) {
+                    continue;
+                }
+                visited.push(node);
+                for (index, route) in routes.iter().enumerate() {
+                    if route.from_id == node && audible(index) {
+                        stack.push(route.to_id.as_str());
+                    }
+                }
+            }
+            false
+        };
+        let solo_nodes: Vec<&str> = order
+            .iter()
+            .map(String::as_str)
+            .filter(|id| is_solo_node(id))
+            .collect();
         let solo_gated: Vec<bool> = routes
             .iter()
             .enumerate()
             .map(|(index, route)| {
                 let source = strip_of(&route.from_id);
-                if source.solo || source.solo_safe {
+                if source.solo || source.solo_safe || solo_keys.is_empty() {
                     return false;
                 }
-                routes.iter().enumerate().any(|(other_index, other)| {
-                    other_index != index
-                        && other.destination() == route.destination()
-                        && other.from_id != route.from_id
-                        && gains
-                            .get(other_index)
-                            .copied()
-                            .flatten()
-                            .is_some_and(|gain| gain > -60.0)
-                        && {
-                            let strip = strip_of(&other.from_id);
-                            strip.solo && !strip.muted && !strip.inactive
-                        }
-                })
+                if solo_nodes
+                    .iter()
+                    .any(|solo| reaches_node(solo, &route.from_id))
+                {
+                    return false;
+                }
+                if solo_nodes
+                    .iter()
+                    .any(|solo| reaches_node(&route.to_id, solo))
+                {
+                    return false;
+                }
+                route_keys(index)
+                    .iter()
+                    .any(|key| solo_keys.iter().any(|solo_key| solo_key == key))
             })
             .collect();
         let voice_reaches_send: Vec<bool> = routes
@@ -312,11 +391,18 @@ impl MixerGraph {
         let matrices: Vec<PanMatrix> = routes
             .iter()
             .map(|route| {
-                if route.follow_main_pan {
-                    // Post-fader tap already carries the main pan;
-                    // identity avoids applying it twice.
-                    PanMatrix::IDENTITY
+                if route.main_output || route.follow_main_pan {
+                    // The route tap is post-fader / pre-pan, so the
+                    // main (dual) pan is applied here exactly once:
+                    // for the main assignment always, and for a
+                    // send only while Follow Main Pan is on.
+                    let mut strip = strip_of(&route.from_id);
+                    strip.pan_depth_db = config.settings.pan_depth_db;
+                    strip.pan_matrix()
                 } else {
+                    // Independent send pan replaces the main pan
+                    // instead of stacking on top of it (a hard
+                    // main pan must not make the send pan dead).
                     balance_matrix(route.pan, config.settings.pan_depth_db)
                 }
             })
@@ -454,9 +540,20 @@ impl MixerGraph {
             main.resize(BLOCK_FRAMES * 2, 0.0);
             main.fill(0.0);
             mix_strip(&strip, false, &input, main);
+            // Route tap: post-fader, pre-pan. The route matrix
+            // applies the main pan (main assignment / Follow Main
+            // Pan) or the independent send pan, exactly once.
+            // Node output above stays post-pan for bus meters.
             let tap = self.post_taps.entry(id.clone()).or_insert_with(blank);
             tap.resize(BLOCK_FRAMES * 2, 0.0);
-            tap.copy_from_slice(main);
+            if strip.muted || strip.inactive {
+                tap.fill(0.0);
+            } else {
+                let gain = fader_gain_db(strip.gain_db);
+                for (dst, src) in tap.iter_mut().zip(input.iter()) {
+                    *dst = sanitize(*src * gain);
+                }
+            }
         }
         self.input_scratch = input;
 
@@ -663,6 +760,72 @@ mod tests {
         let out = graph.evaluate(&cfg, &inputs, &["voice-mic"], false);
         assert!((out.master_destinations["fluxer-voice"][0] - 0.5).abs() < 1e-6);
         // Voice into the soloed live bus is gated; input-1 passes.
+        assert!((out.master_destinations["fluxer-live"][0] - 0.25).abs() < 1e-6);
+    }
+
+    #[test]
+    fn send_pan_is_independent_of_main_pan_and_fader_bottom_is_silent() {
+        // Main pan hard right, send pan hard left with Follow
+        // Main Pan off: the send must sound on the left (the old
+        // post-pan tap made the send pan dead). The main route
+        // keeps the strip pan.
+        let cfg = config(json!({
+            "strips": [{"sourceId":"input-1","gainDb":0,"pan":1.0}],
+            "buses": [{"id":"live-bus","gainDb":0}],
+            "routes": [
+                {"id":"main","fromId":"input-1","toId":"master-in","masterDestination":"fluxer-voice","enabled":true,"gainDb":0,"mainOutput":true},
+                {"id":"send","fromId":"input-1","toId":"live-bus","enabled":true,"gainDb":0,"followMainPan":false,"pan":-1.0},
+                {"id":"out","fromId":"live-bus","toId":"master-in","masterDestination":"fluxer-live","enabled":true,"gainDb":0,"mainOutput":true}
+            ]
+        }));
+        let inputs = HashMap::from([("input-1".to_string(), block(0.5))]);
+        let out = MixerGraph::new().evaluate(&cfg, &inputs, &[], false);
+        assert_eq!(out.master_destinations["fluxer-voice"][0], 0.0);
+        assert!((out.master_destinations["fluxer-voice"][1] - 0.5).abs() < 1e-6);
+        assert!((out.master_destinations["fluxer-live"][0] - 0.5).abs() < 1e-6);
+        assert_eq!(out.master_destinations["fluxer-live"][1], 0.0);
+        // Fader bottom (-60 = -inf) is exact silence, not -60 dB.
+        let cfg = config(json!({
+            "strips": [{"sourceId":"input-1","gainDb":-60}],
+            "routes": [
+                {"id":"main","fromId":"input-1","toId":"master-in","masterDestination":"fluxer-live","enabled":true,"gainDb":0,"mainOutput":true}
+            ]
+        }));
+        let out = MixerGraph::new().evaluate(&cfg, &inputs, &[], false);
+        assert!(out.master_destinations["fluxer-live"].iter().all(|v| *v == 0.0));
+    }
+
+    #[test]
+    fn solo_gates_same_final_destination_through_buses() {
+        // Soloed input reaches Live through a bus; a direct Live
+        // strip and a strip reaching Live through another bus are
+        // both gated, Voice keeps sounding, and the solo bus
+        // itself is not gated silent.
+        let cfg = config(json!({
+            "strips": [
+                {"sourceId":"voice-mic","gainDb":0},
+                {"sourceId":"input-1","gainDb":0,"solo":true},
+                {"sourceId":"input-2","gainDb":0},
+                {"sourceId":"input-3","gainDb":0}
+            ],
+            "buses": [{"id":"live-bus","gainDb":0},{"id":"mix-bus","gainDb":0}],
+            "routes": [
+                {"id":"v","fromId":"voice-mic","toId":"master-in","masterDestination":"fluxer-voice","enabled":true,"gainDb":0,"mainOutput":true},
+                {"id":"a","fromId":"input-1","toId":"live-bus","enabled":true,"gainDb":0,"mainOutput":true},
+                {"id":"l","fromId":"live-bus","toId":"master-in","masterDestination":"fluxer-live","enabled":true,"gainDb":0,"mainOutput":true},
+                {"id":"d","fromId":"input-2","toId":"master-in","masterDestination":"fluxer-live","enabled":true,"gainDb":0,"mainOutput":true},
+                {"id":"m1","fromId":"input-3","toId":"mix-bus","enabled":true,"gainDb":0,"mainOutput":true},
+                {"id":"m2","fromId":"mix-bus","toId":"master-in","masterDestination":"fluxer-live","enabled":true,"gainDb":0}
+            ]
+        }));
+        let inputs = HashMap::from([
+            ("voice-mic".to_string(), block(0.5)),
+            ("input-1".to_string(), block(0.25)),
+            ("input-2".to_string(), block(0.5)),
+            ("input-3".to_string(), block(0.5)),
+        ]);
+        let out = MixerGraph::new().evaluate(&cfg, &inputs, &["voice-mic"], false);
+        assert!((out.master_destinations["fluxer-voice"][0] - 0.5).abs() < 1e-6);
         assert!((out.master_destinations["fluxer-live"][0] - 0.25).abs() < 1e-6);
     }
 
