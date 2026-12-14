@@ -68,9 +68,9 @@ import {
 	raiseBuiltinEditorPopup,
 	type BuiltinEditorPopup,
 } from '@app/features/voice/components/mixer/BuiltinEditorPopups';
-import {builtinInsertDefaults, type BuiltinInsertKind} from '@app/features/voice/studio/BuiltinDefaults';
+import {builtinInsertDefaults, builtinParamRange, type BuiltinInsertKind} from '@app/features/voice/studio/BuiltinDefaults';
 import {masterLatencyLines, type MixerLatencyInfo} from '@app/features/voice/components/mixer/MasterLatency';
-import {masterIoDetectLine, type MixerIoDetectStatus} from '@app/features/voice/components/mixer/MasterIoDetect';
+import {isIoDetectErrorResponse, masterIoDetectLine, retainPreviousOnIoDetectError, type MixerIoDetectStatus} from '@app/features/voice/components/mixer/MasterIoDetect';
 
 export type {MixerLatencyInfo} from '@app/features/voice/components/mixer/MasterLatency';
 export type {MixerIoDetectStatus} from '@app/features/voice/components/mixer/MasterIoDetect';
@@ -127,8 +127,6 @@ export interface MixerSourceLike {
 	targetProcessName?: string | null;
 	deviceName?: string | null;
 	channelPairStart?: number;
-	trackName?: string;
-	mono?: boolean;
 }
 
 export interface MixerStripLike {
@@ -990,24 +988,12 @@ function PreampControl({
 	percent,
 	label,
 	title,
-	narrowTitle,
-	narrow: _narrow,
 	clipApprox,
 	onChange,
 }: {
 	percent: number;
 	label: string;
 	title: string;
-	narrowTitle: string;
-	narrow: boolean;
-	wideMeters?: boolean;
-	onToggleWideMeters?: () => void;
-	selected?: boolean;
-	onSelectTrack?: (additive: boolean) => void;
-	frozen?: boolean;
-	onToggleFreeze?: () => void;
-	onMuteGesture?: (scope: 'all'|'selected', muted: boolean) => void;
-	onSoloGesture?: (scope: 'all'|'selected', solo: boolean) => void;
 	clipApprox: boolean;
 	onChange: (percent: number) => void;
 }) {
@@ -1027,7 +1013,7 @@ function PreampControl({
 		<div className={styles.preamp} data-flx="voice.mixer.strip.preamp">
 			<div className={styles.preampHeader} data-flx="voice.mixer.strip.preamp-header">
 				<span className={styles.sectionLabel} data-flx="voice.mixer.strip.preamp-label">
-					{narrowTitle}
+					IN PRE
 				</span>
 				<span
 					className={clsx(styles.preampClip, clipApprox && styles.preampClipOn)}
@@ -1250,7 +1236,6 @@ export interface ChannelStripProps {
 	showInserts: boolean;
 	showSends: boolean;
 	showIo: boolean;
-	showState: boolean;
 	inserts: Array<MixerInsertSlot>;
 	insertNote?: string;
 	/** Add a built-in insert (voice/master); omit to hide the picker. */
@@ -2088,12 +2073,14 @@ function BuiltinHero(props: {
 						onKeyDown={(e) => {
 							if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
 							e.preventDefault(); e.stopPropagation();
-							const next = clamp(thrDb + (e.key === 'ArrowRight' ? 0.5 : -0.5), props.kind === 'gate' ? -90 : props.kind === 'limiter' ? -12 : -60, 0);
+							const range = builtinParamRange(props.kind, props.kind === 'limiter' ? 'ceilingDb' : 'thresholdDb');
+							const next = clamp(thrDb + (e.key === 'ArrowRight' ? 0.5 : -0.5), range.min, range.max);
 							props.onParam(props.kind === 'limiter' ? 'ceilingDb' : 'thresholdDb', Number(next.toFixed(1)));
 						}}
 						onPointerDown={graphDrag((db) => {
-							if (props.kind === 'limiter') props.onParam('ceilingDb', clamp(Number(db.toFixed(1)), -12, 0));
-							else props.onParam('thresholdDb', clamp(Number(db.toFixed(1)), props.kind === 'gate' ? -90 : -60, 0));
+							const key = props.kind === 'limiter' ? 'ceilingDb' : 'thresholdDb';
+							const range = builtinParamRange(props.kind, key);
+							props.onParam(key, clamp(Number(db.toFixed(1)), range.min, range.max));
 						})}
 					/>
 				)}
@@ -2189,10 +2176,10 @@ function BuiltinParamEditor(props: {
 					)}
 				</div>
 				<KnobRow>
-					<ParamKnob label="Freq" taper="log" accent={accent} value={num(`section${section}Freq`, d.freq)} min={20} max={20000} step={1} unit="Hz" disabled={!enabled} defaultValue={d.freq} onChange={(v) => set(`section${section}Freq`, v)} />
-					{type === 1 && <ParamKnob label="Gain" taper="fine" accent={accent} defaultValue={0} value={num(`section${section}GainDb`, 0)} min={-15} max={15} step={0.1} unit="dB" disabled={!enabled} onChange={(v) => set(`section${section}GainDb`, v)} />}
-					<ParamKnob label="Q" taper="log" accent={accent} defaultValue={0.707} value={num(`section${section}Q`, 0.707)} min={0.3} max={10} step={0.01} disabled={!enabled} onChange={(v) => set(`section${section}Q`, v)} />
-					<ParamKnob label="Trim" taper="fine" defaultValue={0} value={num('outputTrimDb', 0)} min={-12} max={12} step={0.1} unit="dB" onChange={(v) => set('outputTrimDb', v)} />
+					<ParamKnob {...builtinParamRange(props.kind, `section${section}Freq`)} label="Freq" taper="log" accent={accent} value={num(`section${section}Freq`, d.freq)} step={1} unit="Hz" disabled={!enabled} onChange={(v) => set(`section${section}Freq`, v)} />
+					{type === 1 && <ParamKnob {...builtinParamRange(props.kind, `section${section}GainDb`)} label="Gain" taper="fine" accent={accent} value={num(`section${section}GainDb`, 0)} step={0.1} unit="dB" disabled={!enabled} onChange={(v) => set(`section${section}GainDb`, v)} />}
+					<ParamKnob {...builtinParamRange(props.kind, `section${section}Q`)} label="Q" taper="log" accent={accent} value={num(`section${section}Q`, 0.707)} step={0.01} disabled={!enabled} onChange={(v) => set(`section${section}Q`, v)} />
+					<ParamKnob {...builtinParamRange(props.kind, 'outputTrimDb')} label="Trim" taper="fine" value={num('outputTrimDb', 0)} step={0.1} unit="dB" onChange={(v) => set('outputTrimDb', v)} />
 				</KnobRow>
 			</div>
 		);
@@ -2201,11 +2188,11 @@ function BuiltinParamEditor(props: {
 		<div className={styles.paramEditor}>
 			<BuiltinHero kind={props.kind} params={params} slotId={props.slotId} gr={props.gr} onParam={set} />
 			<KnobRow>
-				<ParamKnob label="Thr" defaultValue={-45} value={num('thresholdDb', -45)} min={-90} max={0} step={0.5} unit="dB" onChange={(v) => set('thresholdDb', v)} />
-				<ParamKnob label="Range" minIsInf defaultValue={-60} value={num('rangeDb', -60)} min={-90} max={0} step={1} unit="dB" onChange={(v) => set('rangeDb', v)} />
-				<ParamKnob label="Attack" taper="log" defaultValue={2} value={num('attackMs', 2)} min={0.1} max={500} step={0.1} unit="ms" onChange={(v) => set('attackMs', v)} />
-				<ParamKnob label="Hold" taper="log0" defaultValue={100} value={num('holdMs', 100)} min={0} max={2000} step={1} unit="ms" onChange={(v) => set('holdMs', v)} />
-				<ParamKnob label="Release" taper="log" defaultValue={150} value={num('releaseMs', 150)} min={1} max={2000} step={1} unit="ms" onChange={(v) => set('releaseMs', v)} />
+				<ParamKnob {...builtinParamRange(props.kind, 'thresholdDb')} label="Thr" value={num('thresholdDb', -45)} step={0.5} unit="dB" onChange={(v) => set('thresholdDb', v)} />
+				<ParamKnob {...builtinParamRange(props.kind, 'rangeDb')} label="Range" minIsInf value={num('rangeDb', -60)} step={1} unit="dB" onChange={(v) => set('rangeDb', v)} />
+				<ParamKnob {...builtinParamRange(props.kind, 'attackMs')} label="Attack" taper="log" value={num('attackMs', 2)} step={0.1} unit="ms" onChange={(v) => set('attackMs', v)} />
+				<ParamKnob {...builtinParamRange(props.kind, 'holdMs')} label="Hold" taper="log0" value={num('holdMs', 100)} step={1} unit="ms" onChange={(v) => set('holdMs', v)} />
+				<ParamKnob {...builtinParamRange(props.kind, 'releaseMs')} label="Release" taper="log" value={num('releaseMs', 150)} step={1} unit="ms" onChange={(v) => set('releaseMs', v)} />
 			</KnobRow>
 		</div>
 	);
@@ -2217,12 +2204,12 @@ function BuiltinParamEditor(props: {
 				<button type="button" className={clsx(styles.miniToggle, bool('rms', false) && styles.miniToggleActive)} aria-pressed={bool('rms', false)} onClick={() => set('rms', true)}>RMS</button>
 			</div>
 			<KnobRow>
-				<ParamKnob label="Thr" defaultValue={-18} value={num('thresholdDb', -18)} min={-60} max={0} step={0.5} unit="dB" onChange={(v) => set('thresholdDb', v)} />
-				<ParamKnob label="Ratio" taper="log" defaultValue={3} value={num('ratio', 3)} min={1} max={20} step={0.1} unit=":1" onChange={(v) => set('ratio', v)} />
-				<ParamKnob label="Knee" defaultValue={6} value={num('kneeDb', 6)} min={0} max={24} step={0.5} unit="dB" onChange={(v) => set('kneeDb', v)} />
-				<ParamKnob label="Attack" taper="log" defaultValue={10} value={num('attackMs', 10)} min={0.1} max={300} step={0.1} unit="ms" onChange={(v) => set('attackMs', v)} />
-				<ParamKnob label="Release" taper="log" defaultValue={120} value={num('releaseMs', 120)} min={10} max={1000} step={1} unit="ms" onChange={(v) => set('releaseMs', v)} />
-				<ParamKnob label="Makeup" taper="fine" defaultValue={0} value={num('makeupDb', 0)} min={-12} max={24} step={0.1} unit="dB" onChange={(v) => set('makeupDb', v)} />
+				<ParamKnob {...builtinParamRange(props.kind, 'thresholdDb')} label="Thr" value={num('thresholdDb', -18)} step={0.5} unit="dB" onChange={(v) => set('thresholdDb', v)} />
+				<ParamKnob {...builtinParamRange(props.kind, 'ratio')} label="Ratio" taper="log" value={num('ratio', 3)} step={0.1} unit=":1" onChange={(v) => set('ratio', v)} />
+				<ParamKnob {...builtinParamRange(props.kind, 'kneeDb')} label="Knee" value={num('kneeDb', 6)} step={0.5} unit="dB" onChange={(v) => set('kneeDb', v)} />
+				<ParamKnob {...builtinParamRange(props.kind, 'attackMs')} label="Attack" taper="log" value={num('attackMs', 10)} step={0.1} unit="ms" onChange={(v) => set('attackMs', v)} />
+				<ParamKnob {...builtinParamRange(props.kind, 'releaseMs')} label="Release" taper="log" value={num('releaseMs', 120)} step={1} unit="ms" onChange={(v) => set('releaseMs', v)} />
+				<ParamKnob {...builtinParamRange(props.kind, 'makeupDb')} label="Makeup" taper="fine" value={num('makeupDb', 0)} step={0.1} unit="dB" onChange={(v) => set('makeupDb', v)} />
 			</KnobRow>
 		</div>
 	);
@@ -2230,7 +2217,7 @@ function BuiltinParamEditor(props: {
 		<div className={styles.paramEditor}>
 			<BuiltinHero kind={props.kind} params={params} slotId={props.slotId} gr={props.gr} onParam={set} />
 			<KnobRow>
-				<ParamKnob label="Gain" taper="fine" minIsInf defaultValue={0} value={num('gainDb', 0)} min={-90} max={48} step={0.1} unit="dB" onChange={(v) => set('gainDb', v)} />
+				<ParamKnob {...builtinParamRange(props.kind, 'gainDb')} label="Gain" taper="fine" minIsInf value={num('gainDb', 0)} step={0.1} unit="dB" onChange={(v) => set('gainDb', v)} />
 			</KnobRow>
 		</div>
 	);
@@ -2238,13 +2225,13 @@ function BuiltinParamEditor(props: {
 		<div className={styles.paramEditor}>
 			<BuiltinHero kind={props.kind} params={params} slotId={props.slotId} gr={props.gr} onParam={set} />
 			<KnobRow>
-				<ParamKnob label="Ceiling" defaultValue={-1} value={num('ceilingDb', -1)} min={-12} max={0} step={0.1} unit="dB" onChange={(v) => set('ceilingDb', v)} />
-				<ParamKnob label="Thr" defaultValue={-3} value={num('thresholdDb', -3)} min={-24} max={0} step={0.1} unit="dB" onChange={(v) => set('thresholdDb', v)} />
-				<ParamKnob label="Release" taper="log" defaultValue={100} value={num('releaseMs', 100)} min={10} max={1000} step={1} unit="ms" onChange={(v) => set('releaseMs', v)} />
-				<ParamKnob label="Up Thr" defaultValue={-24} value={num('upwardThresholdDb', -24)} min={-60} max={0} step={0.5} unit="dB" onChange={(v) => set('upwardThresholdDb', v)} />
-				<ParamKnob label="Up Max" defaultValue={0} value={num('upwardMaxBoostDb', 0)} min={0} max={18} step={0.5} unit="dB" onChange={(v) => set('upwardMaxBoostDb', v)} />
-				<ParamKnob label="Up Atk" taper="log" defaultValue={50} value={num('upwardAttackMs', 50)} min={1} max={1000} step={1} unit="ms" onChange={(v) => set('upwardAttackMs', v)} />
-				<ParamKnob label="Up Rel" taper="log" defaultValue={200} value={num('upwardReleaseMs', 200)} min={10} max={2000} step={1} unit="ms" onChange={(v) => set('upwardReleaseMs', v)} />
+				<ParamKnob {...builtinParamRange(props.kind, 'ceilingDb')} label="Ceiling" value={num('ceilingDb', -1)} step={0.1} unit="dB" onChange={(v) => set('ceilingDb', v)} />
+				<ParamKnob {...builtinParamRange(props.kind, 'thresholdDb')} label="Thr" value={num('thresholdDb', -3)} step={0.1} unit="dB" onChange={(v) => set('thresholdDb', v)} />
+				<ParamKnob {...builtinParamRange(props.kind, 'releaseMs')} label="Release" taper="log" value={num('releaseMs', 100)} step={1} unit="ms" onChange={(v) => set('releaseMs', v)} />
+				<ParamKnob {...builtinParamRange(props.kind, 'upwardThresholdDb')} label="Up Thr" value={num('upwardThresholdDb', -24)} step={0.5} unit="dB" onChange={(v) => set('upwardThresholdDb', v)} />
+				<ParamKnob {...builtinParamRange(props.kind, 'upwardMaxBoostDb')} label="Up Max" value={num('upwardMaxBoostDb', 0)} step={0.5} unit="dB" onChange={(v) => set('upwardMaxBoostDb', v)} />
+				<ParamKnob {...builtinParamRange(props.kind, 'upwardAttackMs')} label="Up Atk" taper="log" value={num('upwardAttackMs', 100)} step={1} unit="ms" onChange={(v) => set('upwardAttackMs', v)} />
+				<ParamKnob {...builtinParamRange(props.kind, 'upwardReleaseMs')} label="Up Rel" taper="log" value={num('upwardReleaseMs', 300)} step={1} unit="ms" onChange={(v) => set('upwardReleaseMs', v)} />
 			</KnobRow>
 		</div>
 	);
@@ -2448,8 +2435,6 @@ export function ChannelStrip(props: ChannelStripProps) {
 						percent={props.inputPreamp.percent}
 						label={`${props.name} 入力プリアンプ`}
 						title="入力プリアンプ"
-						narrowTitle="IN PRE"
-						narrow={props.narrow}
 						clipApprox={preampClipApprox(props.inputPreamp.percent)}
 						onChange={props.inputPreamp.onChange}
 					/>
@@ -3151,7 +3136,7 @@ export function MixerViewControls<P extends MixerProfileLike>({
 	);
 	return (
 		<div className={styles.viewControls} aria-label="View" data-flx="voice.mixer.view-controls">
-			{toggle(settings.mixerNarrow ? 'Narrow' : 'Wide', settings.mixerNarrow === true, {mixerNarrow: settings.mixerNarrow !== true}, 'Narrow')}
+			{toggle(settings.mixerNarrow ? 'Narrow' : 'Wide', settings.mixerNarrow === true, {mixerNarrow: settings.mixerNarrow !== true}, 'Narrow（手動。パネル幅が狭い時は自動でもNarrow、保存値は不変）')}
 			{toggle('Meters', settings.mixerWideMeters === true, {mixerWideMeters: settings.mixerWideMeters !== true}, 'Wide Meters')}
 			<select className={styles.miniSelect} aria-label="Peak" title="Peak" value={settings.mixerPeakHold ?? '3s'} onChange={(event) => edit({mixerPeakHold: event.target.value as '3s' | 'infinite' | 'none'})} data-flx="voice.mixer.view-peak-hold-select">
 				<option value="3s">3s</option><option value="infinite">∞</option><option value="none">Off</option>
@@ -3169,8 +3154,6 @@ export interface MixerStripBankProps<P extends MixerProfileLike> {
 	levels: MixerLevels | null;
 	engineRunning?: boolean | null;
 	silenceSilent?: boolean;
-	/** Legacy headline-only latency; prefer `latency`. */
-	latencyMs?: number | null;
 	latency?: MixerLatencyInfo | null;
 	fillHeight?: boolean;
 	onEdit: MixerEdit<P>;
@@ -3248,8 +3231,28 @@ function parseShareInputs(raw: unknown, group: ShareInputGroup): Array<MixerShar
 	return inputs;
 }
 
+/** Panel width (px) below which strips auto-narrow. Wide strips
+ * are 7.5rem (master 8.5rem); the default 9-track bank needs
+ * ~1096px wide and ~768px narrow, so 960px switches before the
+ * wide bank would scroll in a typical split panel. */
+export const MIXER_NARROW_AUTO_MAX_WIDTH_PX = 960;
+
 export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBankProps<P>) {
 	const profile = props.profile as MixerProfileLike;
+	// Auto-narrow by panel width: effective narrow = saved manual
+	// setting OR bank width at/below the threshold. The saved
+	// mixerNarrow value is never rewritten by resizing.
+	const bankRef = useRef<HTMLDivElement | null>(null);
+	const [autoNarrow, setAutoNarrow] = useState(false);
+	useEffect(() => {
+		const bank = bankRef.current;
+		if (bank == null || typeof ResizeObserver === 'undefined') return;
+		const update = () => setAutoNarrow(bank.clientWidth <= MIXER_NARROW_AUTO_MAX_WIDTH_PX);
+		update();
+		const observer = new ResizeObserver(update);
+		observer.observe(bank);
+		return () => observer.disconnect();
+	}, []);
 	const settings = profile.settings;
 	const edit = (mutate: (draft: MixerProfileLike) => void, immediate = false) =>
 		props.onEdit((draft) => mutate(draft as unknown as MixerProfileLike), immediate);
@@ -3287,9 +3290,16 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 							...parseShareInputs(raw.processes, 'process-loopback'),
 						]
 					: [];
-			setShareInputs(lists);
+			const failed = isIoDetectErrorResponse(raw, lists.length);
+			setShareInputs((previous) =>
+				failed ? retainPreviousOnIoDetectError(previous, null) ?? [] : lists,
+			);
 			setShareInputsError(
-				raw != null && typeof raw.error === 'string' && raw.error !== '' ? raw.error : null,
+				raw != null && typeof raw.error === 'string' && raw.error !== ''
+					? raw.error
+					: failed
+						? '入力一覧を取得できませんでした（現在の入力は保持されます）'
+						: null,
 			);
 		} catch (loadError) {
 			if (seq !== shareInputsSeqRef.current) return;
@@ -3458,13 +3468,12 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 			? '入力が未検出です。マスター上部のI/O検出を押してください（現在の入力は保持されます）。'
 			: null);
 
-	const narrow = settings.mixerNarrow === true;
+	const narrow = settings.mixerNarrow === true || autoNarrow;
 	const peakHold = settings.mixerPeakHold ?? '3s';
 	const view = {
 		showInserts: true,
 		showSends: true,
 		showIo: true,
-		showState: true,
 		narrow,
 		wideMeters: settings.mixerWideMeters === true,
 		onToggleWideMeters: () => edit((draft) => {draft.settings.mixerWideMeters = draft.settings.mixerWideMeters !== true;}, true),
@@ -3895,7 +3904,7 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 
 
 	const masterLatency: MixerLatencyInfo | null = (() => {
-		const base = props.latency ?? (props.latencyMs != null ? {estimatedMs: props.latencyMs, pluginMs: null, compensationMs: null} : null);
+		const base = props.latency ?? null;
 		if (base == null || base.pluginBreakdown || !base.pluginSlots?.length) return base;
 		const nameBySlot = new Map<string, string>([
 			...(profile.voiceFx.vst3Slots ?? []).map((slot) => [slot.id, slot.name || 'プラグイン'] as const),
@@ -3947,7 +3956,7 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 	};
 
 	return (
-		<div className={clsx(styles.bank, props.fillHeight && styles.bankFill)} data-flx="voice.mixer.bank">
+		<div ref={bankRef} className={clsx(styles.bank, props.fillHeight && styles.bankFill)} data-flx="voice.mixer.bank">
 			{editorNote != null && <button type="button" className={styles.warningBadge} aria-label={`警告: ${editorNote}`} title={editorNote} onClick={() => setEditorNote(null)} data-flx="voice.mixer.editor-note">!</button>}
 			{profile.strips.map((strip, stripIndex) => {
 				const source = profile.sources.find((candidate) => candidate.id === strip.sourceId);
@@ -3973,19 +3982,19 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 						if (target) Object.assign(target, patch);
 					}, immediate);
 				const sourceLevel = levels?.sources?.find((entry) => entry.sourceId === strip.sourceId);
-				// Stereo strips meter L/R separately; voice/mono single bar.
+				// Stereo strips meter L/R separately; voice single bar.
 				// One selector for the poll snapshot and the live feed, so
 				// both paths always show the same tap.
 				const stripMeterFeed = (live: MixerLevels): Array<number | null> => {
 					const entry = live.sources?.find((candidate) => candidate.sourceId === strip.sourceId);
-					return isVoice || source?.mono === true
+					return isVoice
 						? [entry != null ? Math.max(entry.leftDb, entry.rightDb) : live.voiceDb]
 						: entry != null
 							? [entry.leftDb, entry.rightDb]
 							: [null, null];
 				};
 				const stripLevelsDb: Array<number | null> =
-					levels == null ? (isVoice || source?.mono === true ? [null] : [null, null]) : stripMeterFeed(levels);
+					levels == null ? (isVoice ? [null] : [null, null]) : stripMeterFeed(levels);
 				const sourceState = props.engineRunning === false ? '○' : sourceLevel == null ? '—' : sourceLevel.state === 'signal' ? '信号' : sourceLevel.state === 'unrouted' ? '未送信' : sourceLevel.state === 'no-input' ? '未選択' : sourceLevel.state === 'muted' ? 'Mute' : '無音';
 
 				// I/O input selector: voice = mic capture device, mixer-input =
@@ -4195,7 +4204,7 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 						}
 						pan={strip.pan}
 						onPanChange={(pan) => patchStrip({pan})}
-						dualPan={isVoice || source?.mono === true ? null : {left: strip.panLeft ?? -1, right: strip.panRight ?? 1, onChange: (side, pan) => patchStrip(side === 'left' ? {panLeft: pan} : {panRight: pan})}}
+						dualPan={isVoice ? null : {left: strip.panLeft ?? -1, right: strip.panRight ?? 1, onChange: (side, pan) => patchStrip(side === 'left' ? {panLeft: pan} : {panRight: pan})}}
 						gainDb={strip.gainDb}
 						onGainChange={(gainDb) =>
 							edit((draft) => {
