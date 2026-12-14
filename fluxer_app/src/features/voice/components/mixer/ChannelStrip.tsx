@@ -2236,7 +2236,7 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 			(pl.classId != null &&
 				(blacklist.has(`${pl.classId}|${base}`.toLowerCase()) ||
 					blacklist.has(pl.classId.toLowerCase()))) ||
-			blacklist.has(pl.path.toLowerCase())
+			(!pl.isWaveShell && blacklist.has(pl.path.toLowerCase()))
 		);
 	};
 	// Shell groups are per module FILE (path), not per display name:
@@ -2255,7 +2255,7 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 		...pluginCatalog
 			// The shell file itself is never an insertable entry; its
 			// individual plug-ins (name+classId) are listed instead.
-			.filter((pl) => !(pl.isWaveShell && pl.classId == null))
+			.filter((pl) => !(pl.isWaveShell && pl.classId == null && pl.scanError == null))
 			.map((pl) => {
 				const mod = pl.moduleName ?? pl.path.split(/[\\/]/).pop() ?? '';
 				return {
