@@ -27,7 +27,14 @@ export function hookShortcutIdForAction(action: KeybindCommand, combo: KeyCombo)
 	}
 	const trigger = comboKeyboardTriggerSignature(combo);
 	if (!trigger) return null;
-	return `key:${action}:${modifiers}:${trigger}`;
+	const side = combo.modifierOnly
+		? combo.bothSides
+			? ':both-sides'
+			: combo.modifierSide
+				? `:${combo.modifierSide}`
+				: ':either-side'
+		: '';
+	return `key:${action}:${modifiers}:${trigger}${side}`;
 }
 
 export function hookShortcutIdForKeybind(keybind: {action: KeybindCommand; combo: KeyCombo}): string | null {
