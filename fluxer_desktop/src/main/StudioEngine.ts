@@ -5,7 +5,7 @@ import {existsSync} from 'node:fs';
 import {dirname, join} from 'node:path';
 import {createChildLogger} from '@electron/common/Logger';
 import {IDLE_ACTIVITY, type ActivityState} from '@electron/studio/Activity';
-import {isBuiltinSlot, type StudioProfile} from '@electron/studio/Types';
+import {allInsertSlots, isBuiltinSlot, type StudioProfile} from '@electron/studio/Types';
 import {lowSpecHooks, type QualityTier} from '@electron/studio/QualityTier';
 import {app} from 'electron';
 
@@ -130,7 +130,7 @@ export type StudioEngineEvent =
 	| ({readonly type: 'latency'} & StudioEngineLatency)
 	| {readonly type: 'plugin-crashed'; readonly slotId: string; readonly reason: string}
 	| {readonly type: 'load-failed'; readonly slotId: string; readonly reason: string}
-	| {readonly type: 'plugin-loaded'; readonly slotId: string; readonly name: string; readonly classId: string; readonly diagnostics: string}
+	| {readonly type: 'plugin-loaded'; readonly slotId: string; readonly name: string; readonly classId: string; readonly path: string; readonly diagnostics: string}
 	| {readonly type: 'error'; readonly message: string; readonly slotId?: string}
 	| {readonly type: 'editor-opened'; readonly slotId: string; readonly name: string; readonly visible: boolean; readonly diagnostics: string}
 	| {readonly type: 'editor-failed'; readonly slotId: string; readonly stage: string; readonly message: string}
@@ -170,6 +170,18 @@ export interface StudioEngineCallbacks {
 	 * in for the test cannot contaminate the published Mix.
 	 */
 	readonly onMonitorPcm?: (samples: Float32Array) => void;
+	/**
+	 * Dedicated Discord destination PCM (reserved bus 253):
+	 * interleaved stereo float32, 48 kHz. Exactly the discord-bot
+	 * destination sum, not the Fluxer Live bus.
+	 */
+	readonly onDiscordPcm?: (samples: Float32Array) => void;
+	/**
+	 * Local-monitor destination PCM (reserved bus 254):
+	 * interleaved stereo float32, 48 kHz, for actual playback on
+	 * the selected output device in the renderer.
+	 */
+	readonly onLocalMonitorPcm?: (samples: Float32Array) => void;
 	/** Every parsed engine event, for UI/logging. */
 	readonly onEvent?: (event: StudioEngineEvent) => void;
 	/**
@@ -189,6 +201,10 @@ const PCM_BUS_VOICE = 0;
 const PCM_BUS_LIVE = 1;
 /** Reserved mic-test monitor bus; extra publish buses stay <= 16. */
 const PCM_BUS_MONITOR = 255;
+/** Reserved dedicated Discord destination bus. */
+const PCM_BUS_DISCORD = 253;
+/** Reserved local-monitor destination bus. */
+const PCM_BUS_LOCAL_MONITOR = 254;
 const MAX_PCM_CHANNELS = 8;
 const MAX_PCM_FRAMES_PER_PACKET = 48000; // 1 s at 48 kHz; anything larger is corruption
 const MAX_RESTARTS = 5;
@@ -199,6 +215,21 @@ const STABLE_AFTER_MS = 30000;
 const SHUTDOWN_KILL_AFTER_MS = 2000;
 /** Editor sessions hold the engine at least this long while otherwise idle. */
 const EDITOR_HOLD_MIN_MS = 120000;
+/** No `ready` event within this long = hung startup; kill + restart. */
+const STARTUP_TIMEOUT_MS = 15000;
+/**
+ * No PCM frame for this long while a destination is live (call /
+ * share / Discord / mic test, where the engine emits every 10 ms) =
+ * wedged audio loop; kill + restart instead of silent dead air.
+ */
+const PCM_WATCHDOG_MS = 5000;
+
+export interface StudioEngineOptions {
+	/** Test seam; production uses STARTUP_TIMEOUT_MS. */
+	readonly startupTimeoutMs?: number;
+	/** Test seam; production uses PCM_WATCHDOG_MS. */
+	readonly pcmWatchdogMs?: number;
+}
 
 export const ENGINE_NOT_FOUND_ERROR =
 	'engine binary not found: studio-engine が見つかりません。' +
@@ -303,6 +334,11 @@ export function parseEngineEvent(line: string): StudioEngineEvent | null {
 								...(typeof entry.upwardGainDb === 'number' && Number.isFinite(entry.upwardGainDb)
 									? {upwardGainDb: entry.upwardGainDb}
 									: {}),
+								// Gate lamp + editor in/out meters: preserve exactly
+								// what the engine reported (absent stays absent).
+								...(typeof entry.gateOpen === 'boolean' ? {gateOpen: entry.gateOpen} : {}),
+								...(typeof entry.inDb === 'number' && Number.isFinite(entry.inDb) ? {inDb: entry.inDb} : {}),
+								...(typeof entry.outDb === 'number' && Number.isFinite(entry.outDb) ? {outDb: entry.outDb} : {}),
 							})),
 						}
 					: {}),
@@ -347,7 +383,7 @@ export function parseEngineEvent(line: string): StudioEngineEvent | null {
 		case 'load-failed':
 			return {type: 'load-failed', slotId: str(raw.slotId), reason: str(raw.reason)};
 		case 'plugin-loaded':
-			return {type: 'plugin-loaded', slotId: str(raw.slotId), name: str(raw.name), classId: str(raw.classId),
+			return {type: 'plugin-loaded', slotId: str(raw.slotId), name: str(raw.name), classId: str(raw.classId), path: str(raw.path),
 				diagnostics: `path=${str(raw.path)} inputBuses=${num(raw.inputBuses)} outputBuses=${num(raw.outputBuses)} inChannels=${num(raw.inChannels)} outChannels=${num(raw.outChannels)} latencySamples=${num(raw.latencySamples)} hostContext=${str(raw.hostContext)}`};
 		case 'error':
 			return {type: 'error', message: str(raw.message),
@@ -388,12 +424,27 @@ export class StudioEngine {
 	/** True while activity demands the engine (call/live/Discord). */
 	private desiredRunning = false;
 	private intentionalStop = false;
+	/** Child already sent `shutdown` but not yet exited (stopping race). */
+	private stoppingChild: ChildProcessWithoutNullStreams | null = null;
+	/** Explicit teardown (app quit): never respawn, even for editors. */
+	private teardownRequested = false;
 	private shutdownTimer: NodeJS.Timeout | null = null;
 	private restartTimer: NodeJS.Timeout | null = null;
 	private stableTimer: NodeJS.Timeout | null = null;
 	private killTimer: NodeJS.Timeout | null = null;
+	private startupTimer: NodeJS.Timeout | null = null;
+	private pcmWatchdogTimer: NodeJS.Timeout | null = null;
+	private lastPcmAtMs = 0;
+	/** Why the watchdog/startup timer killed the child, for status. */
+	private killReason: string | null = null;
 	/** Editor hold deadline; idle shutdown must not kill open editors. */
 	private editorHoldUntilMs = 0;
+	/** Editors confirmed open: they hold the engine indefinitely. */
+	private openEditorSlotIds = new Set<string>();
+	/** Editor opens queued for the next engine process (stopping/restart). */
+	private pendingEditorSlotIds = new Set<string>();
+	private readonly startupTimeoutMs: number;
+	private readonly pcmWatchdogMs: number;
 
 	private stderrBuffer = '';
 	private pcmBuffer: Buffer = Buffer.alloc(0);
@@ -417,8 +468,27 @@ export class StudioEngine {
 	}
 	private lastActivityJson: string | null = null;
 
-	public constructor(callbacks: StudioEngineCallbacks = {}) {
+	public constructor(callbacks: StudioEngineCallbacks = {}, options: StudioEngineOptions = {}) {
 		this.callbacks = callbacks;
+		this.startupTimeoutMs = options.startupTimeoutMs ?? STARTUP_TIMEOUT_MS;
+		this.pcmWatchdogMs = options.pcmWatchdogMs ?? PCM_WATCHDOG_MS;
+	}
+
+	/** Activity, an open editor, or a queued editor all demand the engine. */
+	private wantsEngine(): boolean {
+		return (
+			!this.teardownRequested &&
+			(this.desiredRunning || this.openEditorSlotIds.size > 0 || this.pendingEditorSlotIds.size > 0)
+		);
+	}
+
+	private audioDestinationLive(): boolean {
+		return (
+			this.activity.inCall ||
+			this.activity.liveSharing ||
+			this.activity.discordSending ||
+			this.activity.micTestMonitor === true
+		);
 	}
 
 	public getStatus(): StudioEngineStatus {
@@ -443,7 +513,7 @@ export class StudioEngine {
 					? null
 					: binaryPath == null
 						? (this.lastError ?? ENGINE_NOT_FOUND_ERROR)
-						: this.desiredRunning
+						: this.wantsEngine()
 							? (this.lastError ?? '起動待ち（再起動バックオフ中、または起動失敗）')
 							: '通話・共有・Discord送信・スタジオUI表示のいずれも無いため停止中',
 		};
@@ -466,12 +536,22 @@ export class StudioEngine {
 		if (active) {
 			const wasDesired = this.desiredRunning;
 			this.desiredRunning = true;
+			this.teardownRequested = false;
 			this.clearShutdownTimer();
+			// PCM watchdog grace starts at activation, not at the
+			// last frame of a previous call.
+			if (!wasDesired) this.lastPcmAtMs = Date.now();
 			if (this.child == null) {
 				// Budget resets only on idle->active; repeated reports
 				// during a crash loop must not defeat backoff/limit.
 				if (!wasDesired) this.restartCount = 0;
 				if (this.restartTimer == null && this.restartCount < MAX_RESTARTS) this.spawnEngine();
+			} else if (this.stoppingChild === this.child) {
+				// Re-activated while the old process is shutting
+				// down: configure/activity sent to it would be lost
+				// with the process. handleExit respawns immediately
+				// (wantsEngine) and the new process gets the latest
+				// profile/activity on spawn.
 			} else {
 				this.sendConfigure();
 				this.sendActivity();
@@ -479,10 +559,14 @@ export class StudioEngine {
 			return;
 		}
 		this.desiredRunning = false;
-		if (this.child != null) {
+		if (this.child != null && this.stoppingChild !== this.child) {
 			this.sendActivity();
-			const holdRemaining = Math.max(0, this.editorHoldUntilMs - Date.now());
-			this.scheduleShutdown(Math.max(0, profile.settings.powerGraceMs, holdRemaining));
+			// An open editor holds the engine indefinitely; the
+			// editor-closed event schedules the idle shutdown.
+			if (this.openEditorSlotIds.size === 0 && this.pendingEditorSlotIds.size === 0) {
+				const holdRemaining = Math.max(0, this.editorHoldUntilMs - Date.now());
+				this.scheduleShutdown(Math.max(0, profile.settings.powerGraceMs, holdRemaining));
+			}
 		}
 	}
 
@@ -494,7 +578,7 @@ export class StudioEngine {
 		// Bypassed slots stay loaded (only inactive slots unload),
 		// so they need load confirmation / crash suspicion too.
 		const enabledIds = new Set(
-			profile.voiceFx.vst3Slots.filter((slot) => slot.enabled).map((slot) => slot.id),
+			allInsertSlots(profile).filter((slot) => slot.enabled).map((slot) => slot.id),
 		);
 		this.confirmedLoadedSlotIds = new Set(
 			[...this.confirmedLoadedSlotIds].filter((slotId) => enabledIds.has(slotId)),
@@ -502,16 +586,16 @@ export class StudioEngine {
 		// A slot whose identity changed (path/classId/enabled) must be
 		// re-confirmed; a stale confirmation would skip blacklisting
 		// when the newly enabled plugin crashes on load.
-		for (const slot of profile.voiceFx.vst3Slots) {
+		for (const slot of allInsertSlots(profile)) {
 			const signature = `${slot.path}|${slot.classId ?? ''}|${slot.enabled}|${slot.bypassed}`;
 			if (this.confirmedSlotSignatures.get(slot.id) !== signature) {
 				this.confirmedLoadedSlotIds.delete(slot.id);
 				this.confirmedSlotSignatures.set(slot.id, signature);
 			}
 		}
-		if (this.child != null) {
+		if (this.child != null && this.stoppingChild !== this.child) {
 			this.sendConfigure();
-		} else if (this.desiredRunning && this.restartTimer == null) {
+		} else if (this.child == null && this.wantsEngine() && this.restartTimer == null) {
 			// A save is user intervention: an exhausted restart budget
 			// must not lock the engine dead while activity stays on.
 			if (this.restartCount >= MAX_RESTARTS) this.restartCount = 0;
@@ -530,9 +614,9 @@ export class StudioEngine {
 	public openEditor(slotId: string, profile?: StudioProfile): {ok: boolean; error: string | null} {
 		if (profile != null) this.profile = profile;
 		// Built-in inserts are edited in the app UI; they have no editor window.
-		const slot = this.profile?.voiceFx.vst3Slots.find((candidate) => candidate.id === slotId);
+		const slot = this.profile != null ? allInsertSlots(this.profile).find((candidate) => candidate.id === slotId) : undefined;
 		if (slot == null) {
-			const known = this.profile?.voiceFx.vst3Slots.map((candidate) => candidate.id) ?? [];
+			const known = this.profile != null ? allInsertSlots(this.profile).map((candidate) => candidate.id) : [];
 			logger.warn('Studio plugin editor requested for unknown slot', {slotId, knownSlotIds: known});
 			return {ok: false, error: `スロット ${slotId} が現在のプロファイルにありません（既知スロット: ${known.length > 0 ? known.join(', ') : 'なし'}）。ミキサーを開き直して再保存してから開いてください。`};
 		}
@@ -550,37 +634,38 @@ export class StudioEngine {
 		// never block it (StudioIpc clears the entry + reconfigures
 		// before this call; a stale entry here is ignored for the
 		// editor path and the engine loads the slot on demand).
+		this.teardownRequested = false;
 		this.editorHoldUntilMs = Date.now() + EDITOR_HOLD_MIN_MS;
+		// Pending until editor-opened/editor-failed: if this process
+		// dies (or is already stopping) the request is replayed on
+		// the next one instead of being silently lost.
+		this.pendingEditorSlotIds.add(slotId);
+		this.clearShutdownTimer();
+		if (this.child != null && this.stoppingChild === this.child) {
+			// Stopping race: the shutdown command is already sent and
+			// cannot be unsent. Queue the open; handleExit respawns
+			// immediately because an editor is pending.
+			return {ok: true, error: null};
+		}
 		if (this.child == null) {
 			if (this.restartTimer != null) {
-				return {ok: false, error: 'エンジン再起動待ちのため、少し待ってから開いてください。'};
+				// Restart backoff: queue, the restart replays it.
+				return {ok: true, error: null};
 			}
 			this.restartCount = 0;
 			if (!this.spawnEngine()) {
+				this.pendingEditorSlotIds.delete(slotId);
 				return {ok: false, error: this.lastError ?? ENGINE_NOT_FOUND_ERROR};
 			}
-			if (!this.desiredRunning) {
-				const grace = this.profile?.settings.powerGraceMs ?? 0;
-				this.scheduleShutdown(Math.max(grace, EDITOR_HOLD_MIN_MS));
-			}
-		} else if (!this.desiredRunning) {
-			// Engine already running inside its idle grace period:
-			// opening an editor must extend the hold, or the engine
-			// (and the editor window) dies seconds later.
-			const grace = this.profile?.settings.powerGraceMs ?? 0;
-			this.scheduleShutdown(Math.max(grace, EDITOR_HOLD_MIN_MS));
+			// spawnEngine replayed the pending open-editor.
+			return {ok: true, error: null};
 		}
 		// A running engine may hold stale config (just-inserted slot,
 		// coalesced save): configure/activity first, dedupe makes it
 		// cheap when nothing changed.
 		this.sendConfigure();
 		this.sendActivity();
-		const position = this.profile?.settings.pluginEditorPositions?.[slotId];
-		const written = this.send({type: 'open-editor', slotId, alwaysOnTop: this.profile?.settings.pluginEditorAlwaysOnTop === true,
-			...(position != null ? {x: position.x, y: position.y} : {})});
-		if (!written) {
-			return {ok: false, error: 'エンジンへエディタ要求を送れませんでした。少し待ってから開いてください。'};
-		}
+		this.sendOpenEditor(slotId);
 		return {ok: true, error: null};
 	}
 
@@ -590,9 +675,26 @@ export class StudioEngine {
 	}
 	/** Close one editor popup; other popups stay open. */
 	public closeEditor(slotId: string): {ok: boolean; error: string | null} {
-		if (this.child == null) return {ok: true, error: null};
+		this.pendingEditorSlotIds.delete(slotId);
+		if (this.child == null) {
+			this.openEditorSlotIds.delete(slotId);
+			return {ok: true, error: null};
+		}
+		// The open set is cleared by the editor-closed event, so a
+		// plugin that ignores the close keeps holding the engine
+		// exactly as long as its window is actually open.
 		this.send({type: 'close-editor', slotId});
 		return {ok: true, error: null};
+	}
+
+	private sendOpenEditor(slotId: string): void {
+		const position = this.profile?.settings.pluginEditorPositions?.[slotId];
+		this.send({
+			type: 'open-editor',
+			slotId,
+			alwaysOnTop: this.profile?.settings.pluginEditorAlwaysOnTop === true,
+			...(position != null ? {x: position.x, y: position.y} : {}),
+		});
 	}
 	/** Apply always-on-top to all open popups immediately. */
 	public setEditorAlwaysOnTop(alwaysOnTop: boolean): void {
@@ -605,6 +707,9 @@ export class StudioEngine {
 	/** Immediate stop (app quit / explicit teardown). No restart, no blacklist. */
 	public shutdownNow(): void {
 		this.desiredRunning = false;
+		this.teardownRequested = true;
+		this.openEditorSlotIds.clear();
+		this.pendingEditorSlotIds.clear();
 		this.clearShutdownTimer();
 		this.clearRestartTimer();
 		this.stopChild();
@@ -614,7 +719,10 @@ export class StudioEngine {
 		this.clearShutdownTimer();
 		this.shutdownTimer = setTimeout(() => {
 			this.shutdownTimer = null;
-			if (!this.desiredRunning) this.stopChild();
+			// Re-check at fire time: an editor opened (or queued)
+			// after this timer was armed holds the engine, however
+			// long it stays open. editor-closed reschedules.
+			if (!this.wantsEngine()) this.stopChild();
 		}, delayMs);
 		this.shutdownTimer.unref?.();
 	}
@@ -706,7 +814,10 @@ export class StudioEngine {
 		}
 		this.child = child;
 		this.intentionalStop = false;
+		this.stoppingChild = null;
+		this.killReason = null;
 		this.ready = false;
+		this.lastPcmAtMs = Date.now();
 		this.stderrBuffer = '';
 		this.pcmBuffer = Buffer.alloc(0);
 		this.lastSeqByBus.clear();
@@ -729,13 +840,75 @@ export class StudioEngine {
 		// later command even if the engine is still starting up.
 		this.sendConfigure();
 		this.sendActivity();
+		// Replay editor opens that were queued while the previous
+		// process was stopping/restarting, and reopen editors that
+		// were open when it died: their windows died with it.
+		for (const slotId of new Set([...this.openEditorSlotIds, ...this.pendingEditorSlotIds])) {
+			this.pendingEditorSlotIds.add(slotId);
+			this.sendOpenEditor(slotId);
+		}
+		this.armStartupTimer(child);
+		this.armPcmWatchdog(child);
 		return true;
+	}
+
+	/** Hung startup (no ready event) must not wedge the engine forever. */
+	private armStartupTimer(child: ChildProcessWithoutNullStreams): void {
+		if (this.startupTimer != null) clearTimeout(this.startupTimer);
+		this.startupTimer = setTimeout(() => {
+			this.startupTimer = null;
+			if (this.child !== child || this.ready || this.stoppingChild === child) return;
+			this.killReason =
+				`studio-engine が起動しませんでした（${Math.round(this.startupTimeoutMs / 1000)}秒以内に ready がありません）。再起動します。`;
+			this.lastError = this.killReason;
+			logger.warn('Studio engine startup timeout', {timeoutMs: this.startupTimeoutMs});
+			try {
+				child.kill();
+			} catch {
+				// Already gone; handleExit still runs.
+			}
+		}, this.startupTimeoutMs);
+		this.startupTimer.unref?.();
+	}
+
+	/**
+	 * PCM watchdog: while a destination is live the engine emits a
+	 * frame every 10 ms, so a multi-second gap means a wedged audio
+	 * loop (deadlocked plugin, hung capture) that would otherwise
+	 * present as silent dead air with a green "running" status.
+	 * Kill it; handleExit restarts with backoff. Monitor-only
+	 * (studio UI visible, no destination) emits no PCM and is exempt.
+	 */
+	private armPcmWatchdog(child: ChildProcessWithoutNullStreams): void {
+		if (this.pcmWatchdogTimer != null) clearInterval(this.pcmWatchdogTimer);
+		const intervalMs = Math.max(50, Math.min(1000, Math.floor(this.pcmWatchdogMs / 2)));
+		this.pcmWatchdogTimer = setInterval(() => {
+			if (this.child !== child || !this.ready || this.stoppingChild === child) return;
+			if (!this.audioDestinationLive()) return;
+			if (Date.now() - this.lastPcmAtMs <= this.pcmWatchdogMs) return;
+			this.killReason =
+				'studio-engine から音声フレームが途絶えました（PCM watchdog）。再起動します。';
+			this.lastError = this.killReason;
+			logger.warn('Studio engine PCM watchdog fired', {
+				silentMs: Date.now() - this.lastPcmAtMs,
+				watchdogMs: this.pcmWatchdogMs,
+			});
+			if (this.pcmWatchdogTimer != null) clearInterval(this.pcmWatchdogTimer);
+			this.pcmWatchdogTimer = null;
+			try {
+				child.kill();
+			} catch {
+				// Already gone; handleExit still runs.
+			}
+		}, intervalMs);
+		this.pcmWatchdogTimer.unref?.();
 	}
 
 	private stopChild(): void {
 		const child = this.child;
-		if (child == null) return;
+		if (child == null || this.stoppingChild === child) return;
 		this.intentionalStop = true;
+		this.stoppingChild = child;
 		this.send({type: 'shutdown'});
 		if (this.killTimer != null) clearTimeout(this.killTimer);
 		this.killTimer = setTimeout(() => {
@@ -764,14 +937,26 @@ export class StudioEngine {
 		this.stableTimer = null;
 		if (this.killTimer != null) clearTimeout(this.killTimer);
 		this.killTimer = null;
-		if (this.intentionalStop || !this.desiredRunning) {
+		if (this.startupTimer != null) clearTimeout(this.startupTimer);
+		this.startupTimer = null;
+		if (this.pcmWatchdogTimer != null) clearInterval(this.pcmWatchdogTimer);
+		this.pcmWatchdogTimer = null;
+		if (this.stoppingChild === child) this.stoppingChild = null;
+		const killReason = this.killReason;
+		this.killReason = null;
+		if (this.intentionalStop || !this.wantsEngine()) {
 			logger.info('Studio engine stopped', {code, signal});
-			if (this.desiredRunning) {
-				// Re-activated while the old process was shutting down:
-				// setActivity saw a live child and only reconfigured it,
-				// so without this the engine would stay stopped in-call.
+			if (this.wantsEngine()) {
+				// Re-activated (or an editor opened) while the old
+				// process was shutting down: respawn immediately and
+				// replay the latest profile/activity/editor opens,
+				// or the engine would stay stopped in-call and the
+				// editor request would be lost with the old process.
 				this.intentionalStop = false;
 				this.spawnEngine();
+			} else {
+				this.openEditorSlotIds.clear();
+				this.pendingEditorSlotIds.clear();
 			}
 			return;
 		}
@@ -781,12 +966,16 @@ export class StudioEngine {
 		// blacklisted every enabled plugin, incl. Waves, and blocked
 		// their editors). Only a plugin-crashed event naming a slot
 		// blacklists. Restart with backoff; budget stops crash loops.
-		const reason = `studio-engine が予期せず終了しました (code=${code ?? 'null'}, signal=${signal ?? 'null'})`;
+		const reason =
+			killReason ??
+			`studio-engine が予期せず終了しました (code=${code ?? 'null'}, signal=${signal ?? 'null'})`;
 		this.lastError = reason;
 		logger.warn('Studio engine exited unexpectedly', {code, signal, restartCount: this.restartCount});
 		if (this.restartCount >= MAX_RESTARTS) {
 			this.lastError = `${reason} 再起動上限（${MAX_RESTARTS}回）に達したため停止しました。通話・共有を再開すると再試行します。`;
 			logger.warn('Studio engine restart budget exhausted');
+			this.openEditorSlotIds.clear();
+			this.pendingEditorSlotIds.clear();
 			return;
 		}
 		this.restartCount += 1;
@@ -794,7 +983,7 @@ export class StudioEngine {
 		this.clearRestartTimer();
 		this.restartTimer = setTimeout(() => {
 			this.restartTimer = null;
-			if (this.desiredRunning && this.child == null) this.spawnEngine();
+			if (this.wantsEngine() && this.child == null) this.spawnEngine();
 		}, delay);
 		this.restartTimer.unref?.();
 	}
@@ -824,6 +1013,9 @@ export class StudioEngine {
 				this.version = event.version;
 				this.platform = event.platform;
 				this.lastError = null;
+				this.lastPcmAtMs = Date.now();
+				if (this.startupTimer != null) clearTimeout(this.startupTimer);
+				this.startupTimer = null;
 				if (this.stableTimer != null) clearTimeout(this.stableTimer);
 				this.stableTimer = setTimeout(() => {
 					this.stableTimer = null;
@@ -855,11 +1047,12 @@ export class StudioEngine {
 				this.latency = {
 					totalSamples: event.totalSamples,
 					totalMs: event.totalMs,
+					path: event.path,
 					slots: event.slots,
 				};
 				for (const slot of event.slots) {
 					if (slot.failed) continue;
-					const profileSlot = this.profile?.voiceFx.vst3Slots.find((c) => c.id === slot.slotId);
+					const profileSlot = this.profile != null ? allInsertSlots(this.profile).find((c) => c.id === slot.slotId) : undefined;
 					// Bypassed slots are loaded and confirmed too.
 					if (profileSlot == null || !profileSlot.enabled) continue;
 					this.confirmedLoadedSlotIds.add(slot.slotId);
@@ -875,14 +1068,14 @@ export class StudioEngine {
 				break;
 			}
 			case 'plugin-loaded':
-				logger.info('Studio engine plugin loaded', {slotId: event.slotId, name: event.name, classId: event.classId, diagnostics: event.diagnostics});
+				logger.info('Studio engine plugin loaded', {slotId: event.slotId, name: event.name, classId: event.classId, path: event.path, diagnostics: event.diagnostics});
 				break;
 			case 'plugin-crashed': {
 				// Confirmed crash naming the slot: the only blacklist path.
 				const reason = `プラグインがクラッシュしました: ${event.reason}`;
 				this.lastError = reason;
 				logger.warn('Studio engine plugin failure', {slotId: event.slotId, reason: event.reason});
-				const failedSlot = this.profile?.voiceFx.vst3Slots.find((slot) => slot.id === event.slotId);
+				const failedSlot = this.profile != null ? allInsertSlots(this.profile).find((slot) => slot.id === event.slotId) : undefined;
 				if (event.slotId.length > 0 && !isBuiltinSlot(failedSlot)) {
 					const updated = this.callbacks.onBlacklistSlots?.([event.slotId], reason);
 					if (updated != null) {
@@ -898,18 +1091,33 @@ export class StudioEngine {
 				break;
 			case 'editor-opened':
 				logger.info('Studio plugin editor opened', {slotId: event.slotId, name: event.name, visible: event.visible, diagnostics: event.diagnostics});
-				// An open editor holds the engine: idle shutdown must
-				// not kill a window the user is looking at.
+				// An open editor holds the engine indefinitely, not
+				// for a fixed window: idle shutdown must not kill a
+				// window the user is still looking at after two
+				// minutes. editor-closed releases the hold.
+				this.pendingEditorSlotIds.delete(event.slotId);
+				this.openEditorSlotIds.add(event.slotId);
 				this.editorHoldUntilMs = Date.now() + EDITOR_HOLD_MIN_MS;
-				if (!this.desiredRunning && this.child != null) {
-					this.scheduleShutdown(Math.max(this.profile?.settings.powerGraceMs ?? 0, EDITOR_HOLD_MIN_MS));
+				this.clearShutdownTimer();
+				break;
+			case 'editor-closed':
+				this.openEditorSlotIds.delete(event.slotId);
+				this.pendingEditorSlotIds.delete(event.slotId);
+				if (!this.wantsEngine() && this.child != null) {
+					this.scheduleShutdown(this.profile?.settings.powerGraceMs ?? 0);
 				}
 				break;
 			case 'editor-failed':
 				// Stage-named editor failure: visible in status and
 				// broadcast to the mixer warning badge, never silent.
+				// Not retried automatically (no popup loop); the user
+				// reopens explicitly.
+				this.pendingEditorSlotIds.delete(event.slotId);
 				this.lastError = event.message;
 				logger.warn('Studio plugin editor failed', {slotId: event.slotId, stage: event.stage, message: event.message});
+				if (!this.wantsEngine() && this.child != null) {
+					this.scheduleShutdown(this.profile?.settings.powerGraceMs ?? 0);
+				}
 				break;
 			case 'pong':
 				break;
@@ -953,7 +1161,11 @@ export class StudioEngine {
 			this.pcmBuffer = this.pcmBuffer.subarray(PCM_HEADER_BYTES + sampleBytes);
 			if (
 				(bus === PCM_BUS_VOICE && channels !== 1) ||
-				((bus === PCM_BUS_LIVE || bus === PCM_BUS_MONITOR) && channels !== 2)
+				((bus === PCM_BUS_LIVE ||
+					bus === PCM_BUS_MONITOR ||
+					bus === PCM_BUS_DISCORD ||
+					bus === PCM_BUS_LOCAL_MONITOR) &&
+					channels !== 2)
 			)
 				continue;
 			if (frames === 0) continue;
@@ -967,10 +1179,13 @@ export class StudioEngine {
 				if (diff > 1) this.droppedPcmFrames += diff - 1;
 			}
 			this.lastSeqByBus.set(bus, seq);
+			this.lastPcmAtMs = Date.now();
 			try {
 				if (bus === PCM_BUS_LIVE) this.callbacks.onLivePcm?.(samples);
 				else if (bus === PCM_BUS_VOICE) this.callbacks.onVoicePcm?.(samples);
 				else if (bus === PCM_BUS_MONITOR) this.callbacks.onMonitorPcm?.(samples);
+				else if (bus === PCM_BUS_DISCORD) this.callbacks.onDiscordPcm?.(samples);
+				else if (bus === PCM_BUS_LOCAL_MONITOR) this.callbacks.onLocalMonitorPcm?.(samples);
 			} catch (error) {
 				logger.warn('Studio engine PCM callback failed', {
 					message: error instanceof Error ? error.message : String(error),
