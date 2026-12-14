@@ -80,9 +80,7 @@ msgid "{a}, {b} and {c} are typing..."
 msgstr "{a}, {b} e {c} escrevem…"
 
 #. Names the receiving account in a desktop notification when the signed-in accounts are on more than one instance. host is the instance address, such as fluxer.example.com.
-#. Quick switcher section header and row label for another signed-in account when accounts span several instances. accountName is the account display name and host is the instance host name.
 #: src/features/notification/utils/AccountEngineNotifications.ts
-#: src/features/search/state/QuickSwitcherAccountResults.ts
 msgid "{accountName} on {host}"
 msgstr "{accountName} em {host}"
 
@@ -1202,16 +1200,12 @@ msgid "{channelName} channel"
 msgstr "Canal {channelName}"
 
 #. Accessible label for an inbox row that opens a channel on another account. channelName, communityName and accountName are names.
-#. Accessible name for a quick switcher row that opens a channel on another account. channelName, communityName and accountName are names.
 #: src/features/messaging/components/popouts/inbox/OtherAccountsInboxSection.tsx
-#: src/features/search/state/QuickSwitcherAccountResults.ts
 msgid "{channelName} in {communityName} on {accountName}"
 msgstr "{channelName} em {communityName} na conta {accountName}"
 
 #. Accessible label for an inbox row that opens a direct message on another account. channelName is the conversation name and accountName is the account display name.
-#. Accessible name for a quick switcher row that opens a direct message on another account. channelName is the conversation name and accountName is the account display name.
 #: src/features/messaging/components/popouts/inbox/OtherAccountsInboxSection.tsx
-#: src/features/search/state/QuickSwitcherAccountResults.ts
 msgid "{channelName} on {accountName}"
 msgstr "{channelName} na conta {accountName}"
 
@@ -1223,11 +1217,6 @@ msgstr "{clientLabel} quer ligar-se"
 #: src/features/auth/components/pages/oauth_authorize_page/OAuthAccountStep.tsx
 msgid "{clientName} will use this account for this authorization."
 msgstr "{clientName} vai usar esta conta para esta autorização."
-
-#. Quick switcher row subtitle for a channel on another account. communityName is the community name and accountName is the account display name. Keep the middle dot between the two names.
-#: src/features/search/state/QuickSwitcherAccountResults.ts
-msgid "{communityName} · {accountName}"
-msgstr "{communityName} · {accountName}"
 
 #. Guild nagbar body shown for staff-only communities. {communityName} is the community name and {productName} is Fluxer.
 #: src/features/app/components/layout/GuildLayout.tsx
@@ -1471,11 +1460,6 @@ msgstr "{count, plural, one {# mensagem} many {# mensagens} other {# mensagens}}
 #: src/features/messaging/utils/PollUtils.ts
 msgid "{count, plural, one {# minute left} other {# minutes left}}"
 msgstr "{count, plural, one {Falta # minuto} other {Faltam # minutos}}"
-
-#. Last quick switcher row in another account section. count is how many more unread or mentioned channels that account has. accountName is the account display name.
-#: src/features/search/state/QuickSwitcherAccountResults.ts
-msgid "{count, plural, one {# more in {accountName}} other {# more in {accountName}}}"
-msgstr "{count, plural, one {Mais # na conta {accountName}} many {Mais # na conta {accountName}} other {Mais # na conta {accountName}}}"
 
 #. Activity log item that stands in for the permission names left out of a long list. It is the last item of a list joined with "and", for example "Send messages, Manage roles, and 3 more permissions". The app joins the list and adds the commas and the word for "and" in your language, so do not add them here. It counts the other permissions in the same list. It never means that permissions were added. {count} is an ICU plural with the number of permissions left out, and # shows that number.
 #: src/features/guild/utils/guild_tabs/audit_log/AuditLogSharedMessages.ts
@@ -2834,13 +2818,6 @@ msgstr "{resolution} a {fps} FPS"
 msgid "{resolvedName}'s group"
 msgstr "Grupo de {resolvedName}"
 
-#. Screen-reader live region announcement listing the quick switcher result count.
-#. Screen-reader live region announcement listing the quick switcher result count.
-#: src/features/search/components/bottomsheets/QuickSwitcherBottomSheet.tsx
-#: src/features/search/components/quick_switcher/QuickSwitcherModal.tsx
-msgid "{resultCount, plural, one {# result available} other {# results available}}"
-msgstr "{resultCount, plural, one {# resultado disponível} many {# resultados disponíveis} other {# resultados disponíveis}}"
-
 #. Subtitle in the mobile channel search bottom sheet showing the total number of search results.
 #: src/features/channel/components/bottomsheets/ChannelSearchBottomSheet.tsx
 msgid "{resultCount, plural, one {# result} other {# results}}"
@@ -2965,11 +2942,6 @@ msgstr "{unreadCount, plural, one {# mensagem nova} many {# mensagens novas} oth
 #: src/features/channel/components/NewMessagesBar.tsx
 msgid "{unreadCount, plural, one {# new} other {# new}} since {shortTime}"
 msgstr "{unreadCount, plural, one {# nova} many {# novas} other {# novas}} desde {shortTime}"
-
-#. Badge text on a quick switcher row when the channel has unread messages. unreadCount is the integer count.
-#: src/features/search/utils/QuickSwitcherModalUtils.tsx
-msgid "{unreadCount, plural, one {# unread} other {# unread}}"
-msgstr "{unreadCount, plural, one {# não lida} many {# não lidas} other {# não lidas}}"
 
 #. System message in a group DM when a member adds another user. username is the actor, userName is the added user.
 #: src/features/messaging/utils/SystemMessageUtils.tsx
@@ -3272,11 +3244,6 @@ msgstr "1 dia"
 msgid "1 hour"
 msgstr "1 hora"
 
-#. Badge text on a quick switcher row when the channel has exactly one mention.
-#: src/features/search/utils/QuickSwitcherModalUtils.tsx
-msgid "1 mention"
-msgstr "1 menção"
-
 #. Short label in the guild overview tab utils helper. Keep it concise.
 #: src/features/guild/utils/guild_tabs/GuildOverviewTabUtils.tsx
 msgid "1 minute"
@@ -3288,13 +3255,6 @@ msgstr "1 minuto"
 #: src/features/i18n/utils/CommonMessageDescriptors.ts
 msgid "1 month"
 msgstr "1 mês"
-
-#. Screen-reader live region announcement when exactly one quick switcher result is available.
-#. Screen-reader live region announcement when exactly one quick switcher result is available.
-#: src/features/search/components/bottomsheets/QuickSwitcherBottomSheet.tsx
-#: src/features/search/components/quick_switcher/QuickSwitcherModal.tsx
-msgid "1 result available"
-msgstr "1 resultado disponível"
 
 #. Invite max-uses dropdown option for exactly one use.
 #: src/features/invite/components/modals/InviteModal.tsx
@@ -4131,11 +4091,6 @@ msgstr "Adicionar um cursor"
 #: src/features/forum/utils/ForumMessageDescriptors.ts
 msgid "Add a description (optional)"
 msgstr "Adiciona uma descrição (opcional)"
-
-#. Empty-state hint in the friends list when the user has no friends yet.
-#: src/features/relationship/utils/FriendsListUtils.tsx
-msgid "Add a friend to get started."
-msgstr "Adiciona um amigo para começar."
 
 #. Settings search synonym. Used to match this term when the user types it in the settings search bar.
 #: src/features/user/components/settings_utils/search_index/KeybindsIndex.ts
@@ -6317,13 +6272,6 @@ msgstr "Tens a certeza de que queres suprimir todas as pré-visualizações de l
 msgid "ARIA"
 msgstr "ARIA"
 
-#. Screen-reader instructions describing keyboard navigation in the desktop quick switcher result list.
-#. Screen-reader instructions describing keyboard navigation in the quick switcher result list.
-#: src/features/search/components/bottomsheets/QuickSwitcherBottomSheet.tsx
-#: src/features/search/components/quick_switcher/QuickSwitcherModal.tsx
-msgid "Arrow keys navigate. Enter opens, Escape closes."
-msgstr "As setas navegam. Enter abre, Escape fecha."
-
 #. Screen-reader-only instructions describing the keyboard shortcuts for the message search autocomplete. Announced when the input is focused. Sentence case.
 #: src/features/channel/components/message_search_bar/MessageSearchBar.tsx
 msgid "Arrow keys review suggestions. Enter selects, Escape clears, Tab moves on."
@@ -6772,34 +6720,6 @@ msgstr "Definir limiar de atividade automaticamente"
 #: src/features/user/components/settings_utils/section_registry/ChatSettingsSections.ts
 msgid "Autocomplete"
 msgstr "Preenchimento automático"
-
-#. Screen-reader announcement for the highlighted quick switcher autocomplete suggestion.
-#. Screen-reader announcement for the highlighted quick switcher autocomplete suggestion.
-#: src/features/search/components/bottomsheets/QuickSwitcherBottomSheet.tsx
-#: src/features/search/components/quick_switcher/QuickSwitcherModal.tsx
-msgid "Autocomplete suggestion for {trimmedQuery}: {label}"
-msgstr "Sugestão de preenchimento automático para {trimmedQuery}: {label}"
-
-#. Screen-reader announcement for the highlighted quick switcher autocomplete suggestion including its position.
-#. Screen-reader announcement for the highlighted quick switcher autocomplete suggestion including position.
-#: src/features/search/components/bottomsheets/QuickSwitcherBottomSheet.tsx
-#: src/features/search/components/quick_switcher/QuickSwitcherModal.tsx
-msgid "Autocomplete suggestion for {trimmedQuery}: {label}, {selectedOptionPosition} of {resultCount}"
-msgstr "Sugestão de preenchimento automático para {trimmedQuery}: {label}, {selectedOptionPosition} de {resultCount}"
-
-#. Screen-reader announcement for the highlighted autocomplete suggestion, without query echo.
-#. Screen-reader announcement for the highlighted autocomplete suggestion, without query echo.
-#: src/features/search/components/bottomsheets/QuickSwitcherBottomSheet.tsx
-#: src/features/search/components/quick_switcher/QuickSwitcherModal.tsx
-msgid "Autocomplete suggestion: {label}"
-msgstr "Sugestão de preenchimento automático: {label}"
-
-#. Screen-reader announcement for the highlighted autocomplete suggestion including position, without query echo.
-#. Screen-reader announcement for the highlighted autocomplete suggestion including position, without query echo.
-#: src/features/search/components/bottomsheets/QuickSwitcherBottomSheet.tsx
-#: src/features/search/components/quick_switcher/QuickSwitcherModal.tsx
-msgid "Autocomplete suggestion: {label}, {selectedOptionPosition} of {resultCount}"
-msgstr "Sugestão de preenchimento automático: {label}, {selectedOptionPosition} de {resultCount}"
 
 #. Channel overview settings tab label, control, or validation message (name, topic, slowmode, voice region, mature content gate).
 #. Settings search synonym. Used to match this term when the user types it in the settings search bar. Default option of the screen share bitrate select in the video tab.
@@ -9849,11 +9769,6 @@ msgstr "Limpar estado personalizado"
 msgid "Clear every reaction from this message?"
 msgstr "Limpar todas as reações desta mensagem?"
 
-#. Accessible label for the clear button in the friends-tab search input of the quick switcher.
-#: src/features/search/components/bottomsheets/QuickSwitcherBottomSheet.tsx
-msgid "Clear friends search"
-msgstr "Limpar pesquisa de amigos"
-
 #. Removes finished downloads from the downloads panel. Downloaded files stay on disk and in-progress downloads stay in the list.
 #: src/features/app/components/layout/NativeDownloads.tsx
 msgid "Clear list"
@@ -9887,11 +9802,6 @@ msgstr "Limpar CSS rápido?"
 #: src/features/i18n/utils/CommonMessageDescriptors.ts
 msgid "Clear search"
 msgstr "Limpar pesquisa"
-
-#. Accessible label for the clear button in the quick switcher main search input.
-#: src/features/search/components/bottomsheets/QuickSwitcherBottomSheet.tsx
-msgid "Clear search input"
-msgstr "Limpar campo de pesquisa"
 
 #. Accessible label for the combobox clear button.
 #. Button or menu action label in the authorized apps tab. Keep it concise.
@@ -19004,13 +18914,11 @@ msgstr "Nome de utilizador do amigo"
 msgid "Friendly bot"
 msgstr "Bot amigável"
 
-#. Quick switcher tab label that lists friends.
 #. Settings search synonym. Used to match this term when the user types it in the settings search bar.
 #. Sidebar home button tooltip when the instance turns direct messages off but keeps friends.
 #: src/features/app/components/layout/sidebar_nav/FluxerButton.tsx
 #: src/features/channel/components/direct_message/DirectMessageList.tsx
 #: src/features/connection/components/modals/EditConnectionModal.tsx
-#: src/features/search/utils/QuickSwitcherModalUtils.tsx
 #: src/features/user/components/settings_utils/section_registry/SharedDescriptors.ts
 msgid "Friends"
 msgstr "Amigos"
@@ -19818,11 +19726,6 @@ msgctxt "code-editor"
 msgid "Go to line"
 msgstr "Ir para a linha"
 
-#. Short label in the quick switcher state. Keep it concise.
-#: src/features/search/state/QuickSwitcher.tsx
-msgid "Go to message"
-msgstr "Ir para a mensagem"
-
 #. Accessible label of the inline page-number input shown when the user opens the pagination ellipsis.
 #: src/features/ui/components/Pagination.tsx
 msgid "Go to page"
@@ -20003,11 +19906,6 @@ msgstr "Ícone do grupo"
 #: src/features/channel/components/modals/GroupInvitesModal.tsx
 msgid "Group invites"
 msgstr "Convites de grupo"
-
-#. Fallback display name for an unnamed group DM in quick switcher results.
-#: src/features/search/state/QuickSwitcherCandidateBuilder.ts
-msgid "Group message"
-msgstr "Mensagem de grupo"
 
 #. Short label in the edit group modal. Keep it concise.
 #: src/features/channel/components/modals/EditGroupModal.tsx
@@ -20563,11 +20461,9 @@ msgstr "Mantém premido para gravar. Arrasta para cima para bloquear ou solta pa
 msgid "Holding Shift, Ctrl or Alt blocks this keybind. Add alternates in your system settings."
 msgstr "Manter premido Shift, Ctrl ou Alt bloqueia este atalho. Adiciona alternativas nas definições do sistema."
 
-#. Action label in quick switcher for navigating to the Home tab.
 #. Sidebar home button tooltip when the instance turns off direct messages, friend requests and personal notes.
 #: src/features/app/components/layout/MobileBottomNav.tsx
 #: src/features/app/components/layout/sidebar_nav/FluxerButton.tsx
-#: src/features/search/state/QuickSwitcherCandidateBuilder.ts
 msgid "Home"
 msgstr "Início"
 
@@ -26408,13 +26304,6 @@ msgstr "Sem áudio deste dispositivo"
 msgid "No authorized applications"
 msgstr "Nenhuma aplicação autorizada"
 
-#. Screen-reader announcement in the desktop quick switcher when no autocomplete suggestion is active.
-#. Screen-reader announcement in the quick switcher when no autocomplete suggestion is active.
-#: src/features/search/components/bottomsheets/QuickSwitcherBottomSheet.tsx
-#: src/features/search/components/quick_switcher/QuickSwitcherModal.tsx
-msgid "No autocomplete suggestion"
-msgstr "Nenhuma sugestão de preenchimento automático"
-
 #. Empty-state text in the background image gallery modal.
 #: src/features/theme/components/modals/BackgroundImageGalleryModal.tsx
 msgid "No background"
@@ -26589,7 +26478,6 @@ msgstr "Nenhum amigo encontrado"
 #. Empty state title in the friends list when the search query returns no results.
 #. Empty-state text in the friends list utils helper.
 #: src/features/channel/components/friends/views/FriendsList.tsx
-#: src/features/relationship/utils/FriendsListUtils.tsx
 msgid "No friends match that search"
 msgstr "Nenhum amigo corresponde a essa pesquisa"
 
@@ -26601,11 +26489,6 @@ msgstr "Nenhum amigo corresponde."
 #: src/features/app/components/dialogs/shared/RecipientList.tsx
 msgid "No friends or direct messages yet."
 msgstr "Ainda não tens amigos nem mensagens diretas."
-
-#. Empty-state text in the friends list utils helper.
-#: src/features/relationship/utils/FriendsListUtils.tsx
-msgid "No friends yet"
-msgstr "Ainda não tens amigos"
 
 #. Empty-state text in the channel and chat autocomplete gif.
 #: src/features/channel/components/AutocompleteGif.tsx
@@ -26678,13 +26561,6 @@ msgstr "Já não está disponível"
 msgid "No matches"
 msgstr "Sem correspondências"
 
-#. Empty state title in the desktop quick switcher when no results match the query.
-#. Empty state title in the quick switcher when no results match the query.
-#: src/features/search/components/bottomsheets/QuickSwitcherBottomSheet.tsx
-#: src/features/search/components/quick_switcher/QuickSwitcherModal.tsx
-msgid "No matches found"
-msgstr "Nenhum resultado encontrado"
-
 #. Empty state in the add members or roles step of the create channel modal.
 #: src/features/channel/components/modals/ChannelCreateAccessStep.tsx
 msgid "No matching members or roles"
@@ -26723,11 +26599,6 @@ msgstr "Não há menções novas nas tuas outras contas."
 #: src/features/user/components/modals/tabs/privacy_safety_tab/CommunicationTab.tsx
 msgid "No one can add you to group chats without asking"
 msgstr "Ninguém te pode adicionar a grupos sem pedir"
-
-#. Empty state title in the desktop quick switcher when it only searches other accounts and there are none.
-#: src/features/search/components/quick_switcher/QuickSwitcherModal.tsx
-msgid "No other accounts are signed in"
-msgstr "Não há outras contas com sessão iniciada"
 
 #. Body copy under the nothing-to-search-for heading. Preserve {query}; it is the text the user submitted and is inserted by code.
 #: src/features/channel/components/channel_search_results/ChannelSearchResultsShared.tsx
@@ -28360,11 +28231,6 @@ msgstr "Abrir perfil de {nickname}"
 msgid "Open quick CSS editor"
 msgstr "Abrir editor de CSS rápido"
 
-#. Accessible label and tooltip for the search field at the top of the DM list. Opens the quick switcher.
-#: src/features/channel/components/direct_message/DirectMessageList.tsx
-msgid "Open quick switcher"
-msgstr "Abrir seletor rápido"
-
 #. Button in the Payments settings that opens one receipt as a PDF.
 #: src/features/app/components/dialogs/components/plutonium/InvoiceList.tsx
 msgid "Open receipt"
@@ -29325,10 +29191,8 @@ msgid "Pending friend requests show up here."
 msgstr "Os pedidos de amizade pendentes aparecem aqui."
 
 #. Community settings sidebar category grouping members, invites, and bans.
-#. Quick switcher section header listing user candidates.
 #. Unicode emoji category label.
 #: src/features/expressions/utils/UnicodeEmojis.ts
-#: src/features/search/utils/QuickSwitcherModalUtils.tsx
 #: src/features/user/components/settings_utils/GuildSettingsConstants.ts
 msgid "People"
 msgstr "Pessoas"
@@ -30445,11 +30309,6 @@ msgstr "Últimos 7 dias"
 msgid "Previous attachment"
 msgstr "Anexo anterior"
 
-#. Quick switcher section header above the channels the user visited most recently.
-#: src/features/search/state/QuickSwitcherResultGenerators.ts
-msgid "Previous channels"
-msgstr "Canais anteriores"
-
 #. Message-history-deletion option when banning a member. Deletes the member's messages from the last hour.
 #: src/features/moderation/constants/BanDeleteMessageOptions.ts
 msgid "Previous hour"
@@ -31043,33 +30902,6 @@ msgstr "Reações rápidas"
 #: src/features/user/components/settings_utils/search_index/ChatSettingsIndex.ts
 msgid "Quick reply"
 msgstr "Resposta rápida"
-
-#. Accessible label for the desktop quick switcher modal.
-#. Settings search synonym. Used to match this term when the user types it in the settings search bar.
-#: src/features/channel/components/direct_message/DirectMessageList.tsx
-#: src/features/search/components/quick_switcher/QuickSwitcherModal.tsx
-#: src/features/user/components/settings_utils/search_index/KeybindsIndex.ts
-msgid "Quick switcher"
-msgstr "Seletor rápido"
-
-#. Accessible label for the desktop quick switcher result listbox.
-#. Accessible label for the quick switcher result listbox.
-#: src/features/search/components/bottomsheets/QuickSwitcherBottomSheet.tsx
-#: src/features/search/components/quick_switcher/QuickSwitcherModal.tsx
-msgid "Quick switcher results"
-msgstr "Resultados do seletor rápido"
-
-#. Accessible label for the desktop quick switcher search input region.
-#. Accessible label for the quick switcher search input region.
-#: src/features/search/components/bottomsheets/QuickSwitcherBottomSheet.tsx
-#: src/features/search/components/quick_switcher/QuickSwitcherModal.tsx
-msgid "Quick switcher search"
-msgstr "Pesquisa do seletor rápido"
-
-#. Accessible label for the tablist in the mobile quick switcher.
-#: src/features/search/components/bottomsheets/QuickSwitcherBottomSheet.tsx
-msgid "Quick switcher tabs"
-msgstr "Separadores do seletor rápido"
 
 #. Settings search synonym. Used to match this term when the user types it in the settings search bar.
 #: src/features/user/components/settings_utils/section_registry/NotificationsSections.ts
@@ -34067,7 +33899,6 @@ msgstr "Pré-visualização ao percorrer"
 #. Channel details bottom sheet label or action (channel type, settings, toast, confirmation, or notification option).
 #. Confirm button label in the reverse image search provider picker. Initiates the search.
 #. Placeholder and accessible label of the search input in the forward modal. It finds people, channels and group DMs to forward to.
-#. Quick switcher tab label that searches all entity types.
 #. Title of the mobile channel search bottom sheet.
 #. Tooltip on the channel header search button that opens the message search input.
 #: src/features/channel/components/bottomsheets/channel_details_bottom_sheet/ChannelDetailsBottomSheetShared.ts
@@ -34076,7 +33907,6 @@ msgstr "Pré-visualização ao percorrer"
 #: src/features/channel/components/shared/PickerSearchInput.tsx
 #: src/features/messaging/components/modals/ForwardModal.tsx
 #: src/features/search/components/modals/SearchProviderPickerModal.tsx
-#: src/features/search/utils/QuickSwitcherModalUtils.tsx
 #: src/features/user/components/modals/tabs/component_gallery_tab/ComponentGalleryTabInputsTab.tsx
 msgid "Search"
 msgstr "Pesquisar"
@@ -34179,13 +34009,6 @@ msgstr "Pesquisa e envia um GIF."
 msgid "Search for anything..."
 msgstr "Pesquisar qualquer coisa…"
 
-#. Placeholder text in the desktop quick switcher search input.
-#. Placeholder text in the mobile quick switcher search input.
-#: src/features/search/components/bottomsheets/QuickSwitcherBottomSheet.tsx
-#: src/features/search/components/quick_switcher/QuickSwitcherModal.tsx
-msgid "Search for channels, people, or communities"
-msgstr "Pesquisar canais, pessoas ou comunidades"
-
 #. Placeholder in the regional format picker in the language settings. Keep it concise.
 #: src/features/user/components/modals/tabs/LanguageTab.tsx
 msgid "Search formats…"
@@ -34269,13 +34092,6 @@ msgstr "Pesquisar só na mensagem direta atual"
 #: src/features/forum/utils/ForumMessageDescriptors.ts
 msgid "Search or create a post..."
 msgstr "Pesquisar ou criar uma publicação…"
-
-#. Keyboard shortcut action label shown in the shortcuts list and keybind editor. Keep short, sentence case.
-#. Placeholder text in the desktop quick switcher when it only searches the other signed-in accounts.
-#: src/features/input/state/input_keybind/shared.ts
-#: src/features/search/components/quick_switcher/QuickSwitcherModal.tsx
-msgid "Search other accounts"
-msgstr "Pesquisar outras contas"
 
 #. Placeholder text in the search input of the Pending tab in the DM friends view.
 #: src/features/channel/components/direct_message/DMFriendsView.tsx
@@ -34397,38 +34213,6 @@ msgstr "Pesquisar variáveis"
 #: src/features/channel/components/channel_search_results/ChannelSearchResultsShared.tsx
 msgid "Searching"
 msgstr "A pesquisar"
-
-#. Quick switcher header shown while the query starts with @ outside a community, or with @@.
-#: src/features/search/state/QuickSwitcherResultGenerators.ts
-msgid "Searching all users"
-msgstr "A pesquisar todos os utilizadores"
-
-#. Quick switcher header shown while the query starts with * and only communities are searched.
-#: src/features/search/state/QuickSwitcherResultGenerators.ts
-msgid "Searching communities"
-msgstr "A pesquisar comunidades"
-
-#. Loading state in the desktop quick switcher while fetching people results. Trailing ellipsis is intentional.
-#. Loading state shown while the quick switcher fetches matching people. Trailing ellipsis is intentional.
-#: src/features/search/components/bottomsheets/QuickSwitcherBottomSheet.tsx
-#: src/features/search/components/quick_switcher/QuickSwitcherModal.tsx
-msgid "Searching for people..."
-msgstr "A pesquisar pessoas…"
-
-#. Quick switcher header shown while the query starts with @ inside a community. communityName is the community name.
-#: src/features/search/state/QuickSwitcherResultGenerators.ts
-msgid "Searching friends and members of {communityName}"
-msgstr "A pesquisar amigos e membros de {communityName}"
-
-#. Quick switcher header shown while the query starts with # and only text channels are searched.
-#: src/features/search/state/QuickSwitcherResultGenerators.ts
-msgid "Searching text channels"
-msgstr "A pesquisar canais de texto"
-
-#. Quick switcher header shown while the query starts with ! and only voice channels are searched.
-#: src/features/search/state/QuickSwitcherResultGenerators.ts
-msgid "Searching voice channels"
-msgstr "A pesquisar canais de voz"
 
 #. Status under the forum search box while results load.
 #: src/features/forum/utils/ForumMessageDescriptors.ts
@@ -35209,10 +34993,8 @@ msgstr "Serviços"
 msgid "Session"
 msgstr "Sessão"
 
-#. Quick switcher row subtitle for another account whose session expired and needs signing in again.
 #. Short status label for a saved account whose session token has expired.
 #: src/features/auth/components/accounts/account_switcher_modal/AccountPickerShared.ts
-#: src/features/search/state/QuickSwitcherAccountResults.ts
 msgid "Session expired"
 msgstr "Sessão expirada"
 
@@ -37940,10 +37722,6 @@ msgstr "Iniciar chamada P2P"
 msgid "Start recording"
 msgstr "Iniciar gravação"
 
-#: src/features/search/components/quick_switcher/QuickSwitcherModal.tsx
-msgid "Start searches with <0>{peoplePrefix}</0> <1>{textChannelPrefix}</1> <2>{voiceChannelPrefix}</2> <3>{communityPrefix}</3> to narrow down results."
-msgstr "Começa as pesquisas com <0>{peoplePrefix}</0> <1>{textChannelPrefix}</1> <2>{voiceChannelPrefix}</2> <3>{communityPrefix}</3> para afinar os resultados."
-
 #. Primary button in the web stream setup modal. Opens the browser's screen picker and starts sharing.
 #: src/features/voice/components/modals/screen_share_picker_modal/WebStreamSetupModal.tsx
 msgid "Start sharing"
@@ -38877,11 +38655,6 @@ msgstr "Mudar para a conta seguinte"
 msgid "Switch to the previous account"
 msgstr "Mudar para a conta anterior"
 
-#. Quick switcher row subtitle for a row that switches to another signed-in account.
-#: src/features/search/state/QuickSwitcherAccountResults.ts
-msgid "Switch to this account"
-msgstr "Mudar para esta conta"
-
 #: src/features/voice/components/alerts/VoiceConnectionConfirmModal.tsx
 msgid "Switch to this device"
 msgstr "Mudar para este dispositivo"
@@ -39303,11 +39076,6 @@ msgstr "Canal de texto"
 #: src/features/guild/components/modals/guild_tabs/guild_overview_tab/sections/TextChannelNamesSection.tsx
 msgid "Text channel names"
 msgstr "Nomes dos canais de texto"
-
-#. Quick switcher section header listing text channel candidates.
-#: src/features/search/utils/QuickSwitcherModalUtils.tsx
-msgid "Text channels"
-msgstr "Canais de texto"
 
 #. Accessible name of the composer selection toolbar.
 #. Short label in the markdown tab. Keep it concise.
@@ -41897,11 +41665,6 @@ msgstr "Mostrar/ocultar mensagens afixadas"
 
 #. Keyboard shortcut action label shown in the shortcuts list and keybind editor. Keep short, sentence case.
 #: src/features/input/state/input_keybind/shared.ts
-msgid "Toggle quick switcher"
-msgstr "Abrir/fechar a mudança rápida"
-
-#. Keyboard shortcut action label shown in the shortcuts list and keybind editor. Keep short, sentence case.
-#: src/features/input/state/input_keybind/shared.ts
 msgid "Toggle saved media"
 msgstr "Mostrar/ocultar multimédia guardada"
 
@@ -42256,19 +42019,11 @@ msgstr "Experimenta outro nome ou consulta o outro separador."
 msgid "Try a different name or clear the search."
 msgstr "Experimenta outro nome ou limpa a pesquisa."
 
-#. Empty state hint in the desktop quick switcher describing the @, #, !, and * prefix filters. Keep the literal prefix characters.
-#. Empty state hint in the quick switcher describing the @, #, !, and * prefix filters. Keep the literal prefix characters.
-#: src/features/search/components/bottomsheets/QuickSwitcherBottomSheet.tsx
-#: src/features/search/components/quick_switcher/QuickSwitcherModal.tsx
-msgid "Try a different name or use @ / # / ! / * prefixes to filter results."
-msgstr "Experimenta outro nome ou usa os prefixos @ / # / ! / * para filtrar os resultados."
-
 #. Calm error under the display name field on account creation when the name is reserved or not allowed.
 #. Description text in the channel and chat pending friends view.
 #. Empty-state hint in the friends list when a search returns no results.
 #: src/features/auth/flow/InstantAccountForm.tsx
 #: src/features/channel/components/friends/views/PendingFriendsView.tsx
-#: src/features/relationship/utils/FriendsListUtils.tsx
 msgid "Try a different name."
 msgstr "Experimenta outro nome."
 
@@ -43333,7 +43088,6 @@ msgstr "Sem nome"
 #: src/features/guild/components/modals/guild_tabs/guild_overview_tab/sections/IdleSettingsSection.tsx
 #: src/features/guild/components/modals/guild_tabs/guild_overview_tab/sections/SystemWelcomeSection.tsx
 #: src/features/search/components/search/ChannelFilterSheet.tsx
-#: src/features/search/state/QuickSwitcherAccountResults.ts
 msgid "Unnamed channel"
 msgstr "Canal sem nome"
 
@@ -43451,11 +43205,6 @@ msgstr "Personalização do indicador de não lidas"
 msgid "Unread badges"
 msgstr "Indicadores de não lidas"
 
-#. Quick switcher section header above the unread channels of the current community.
-#: src/features/search/state/QuickSwitcherResultGenerators.ts
-msgid "Unread channels"
-msgstr "Canais não lidos"
-
 #. Short label in the visual tab. Keep it concise.
 #: src/features/user/components/modals/tabs/accessibility_tab/VisualTab.tsx
 msgid "Unread DMs only"
@@ -43486,13 +43235,11 @@ msgid "Unread message badge"
 msgstr "Indicador de mensagens não lidas"
 
 #. Accessibility description of the Windows taskbar overlay badge, read by screen readers, when there are unread messages but no exact count to show.
-#. Accessible label suffix on a quick switcher row for another account that has unread messages but no mentions.
 #. Accessible label suffix on an inbox row for another account with unread messages and no mentions.
 #. Screen reader status for a saved account that has unread messages but no mentions, in the account switcher.
 #: src/features/auth/components/accounts/account_switcher/AccountSwitcherMessages.ts
 #: src/features/messaging/components/popouts/inbox/OtherAccountsInboxSection.tsx
 #: src/features/platform/utils/DesktopLocaleBridge.ts
-#: src/features/search/utils/QuickSwitcherModalUtils.tsx
 msgid "Unread messages"
 msgstr "Mensagens não lidas"
 
@@ -45333,8 +45080,6 @@ msgstr "Canal de voz cheio"
 msgid "Voice channel join behavior"
 msgstr "Comportamento ao entrar em canais de voz"
 
-#. Quick switcher section header listing voice channel candidates.
-#: src/features/search/utils/QuickSwitcherModalUtils.tsx
 #: src/features/user/components/modals/tabs/UserVoiceTab.tsx
 msgid "Voice channels"
 msgstr "Canais de voz"
@@ -48501,13 +48246,6 @@ msgstr "As ofertas que compraste"
 #: src/features/theme_settings/components/TrustedSitesSettings.tsx
 msgid "Your quick CSS and themes can load images from these sites."
 msgstr "O teu CSS rápido e os teus temas podem carregar imagens destes sites."
-
-#. Empty state title in the quick switcher before typing, when there are no recent channels to list yet.
-#. Empty state title in the quick switcher before typing, when there are no recent channels to list yet.
-#: src/features/search/components/bottomsheets/QuickSwitcherBottomSheet.tsx
-#: src/features/search/components/quick_switcher/QuickSwitcherModal.tsx
-msgid "Your recent channels show up here"
-msgstr "Os teus canais recentes aparecem aqui"
 
 #. Title of the modal that shows a newly created account recovery kit.
 #: src/features/auth/components/modals/RecoveryKitModal.tsx
