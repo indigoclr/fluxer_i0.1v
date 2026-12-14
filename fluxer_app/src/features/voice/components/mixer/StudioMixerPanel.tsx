@@ -19,6 +19,24 @@ import {
 	MixerStripBank,
 	MixerViewControls,
 } from '@app/features/voice/components/mixer/ChannelStrip';
+import {
+	clampMixerHeight,
+	historyCoalesceKey,
+	mixerPanelMaxHeightPx,
+	mixerPanelMinHeightPx,
+	ProfileHistory,
+	shouldRecordHistory,
+} from '@app/features/voice/components/mixer/MixerHistory';
+
+export {
+	clampMixerHeight,
+	MIXER_PANEL_MAX_HEIGHT_PX,
+	MIXER_PANEL_MAX_VIEWPORT_RATIO,
+	MIXER_PANEL_MIN_HEIGHT_PX,
+	MIXER_PANEL_RESERVED_TOP_PX,
+	mixerPanelMaxHeightPx,
+	mixerPanelMinHeightPx,
+} from '@app/features/voice/components/mixer/MixerHistory';
 import styles from '@app/features/voice/components/mixer/StudioMixerPanel.module.css';
 import {SlidersHorizontalIcon, XIcon} from '@phosphor-icons/react';
 import {clsx} from 'clsx';
@@ -55,6 +73,8 @@ interface ChannelStrip {
 	preampPercent?: number;
 	outputPreampPercent?: number;
 	groupId?: string | null;
+	color?: string | null;
+	inactive?: boolean;
 	[key: string]: unknown;
 }
 
@@ -68,6 +88,8 @@ interface StereoBus {
 	soloSafe?: boolean;
 	preampPercent?: number;
 	outputPreampPercent?: number;
+	color?: string | null;
+	inactive?: boolean;
 	[key: string]: unknown;
 }
 
@@ -101,7 +123,7 @@ interface StudioProfile {
 		/** Mic capture endpoint id selected in the voice strip I/O section. */
 		inputDeviceId?: string | null;
 		processors: Array<VoiceFxProcessor>;
-		vst3Slots: Array<{id: string; name: string; enabled: boolean; bypassed: boolean; [key: string]: unknown}>;
+		vst3Slots: Array<{id: string; name: string; enabled: boolean; bypassed: boolean; empty?: boolean; [key: string]: unknown}>;
 		[key: string]: unknown;
 	};
 	/** DAW/app share inputs selected in the DAW strip I/O section (same
@@ -130,6 +152,11 @@ interface StudioProfile {
 		mixerMeterMode?: 'pre' | 'post';
 		mixerPeakHold?: '3s' | 'infinite' | 'none';
 		mixerPanelHeightPx?: number;
+		mixerBottomCollapsed?: boolean;
+		mixerWideMeters?: boolean;
+		mixerWindowConfigs?: Array<unknown>;
+		mixerVcaGainDb?: Record<string, number>;
+		mixerFrozenInsertEnabled?: Array<boolean> | null;
 		audioShareEnabled?: boolean;
 		audioShareDestination?: 'fluxer' | 'discord' | 'both';
 		[key: string]: unknown;
@@ -215,14 +242,6 @@ function errorText(error: unknown): string {
 	return error instanceof Error ? error.message : String(error);
 }
 
-const clamp = (value: number, min: number, max: number) =>
-	Number.isFinite(value) ? Math.min(max, Math.max(min, value)) : min;
-
-export const MIXER_PANEL_MIN_HEIGHT_PX = 320;
-export const MIXER_PANEL_MAX_HEIGHT_PX = 1600;
-export function clampMixerHeight(px: number): number {
-	return Math.round(clamp(px, MIXER_PANEL_MIN_HEIGHT_PX, MIXER_PANEL_MAX_HEIGHT_PX));
-}
 
 // ---------------------------------------------------------------------------
 // Open state: module store + localStorage, shared by every button/host.
@@ -303,51 +322,6 @@ export function StudioMixerButton({
 // Small controls
 // ---------------------------------------------------------------------------
 
-function NumericInput({
-	value,
-	min,
-	max,
-	step,
-	unit,
-	label,
-	onChange,
-}: {
-	value: number;
-	min: number;
-	max: number;
-	step: number;
-	unit?: string;
-	label: string;
-	onChange: (value: number) => void;
-}) {
-	const [text, setText] = useState<string | null>(null);
-	return (
-		<span className={styles.numeric} data-flx="voice.mixer.numeric">
-			<input
-				type="number"
-				className={styles.numericInput}
-				aria-label={label}
-				min={min}
-				max={max}
-				step={step}
-				value={text ?? String(Math.round(value * 100) / 100)}
-				onChange={(event) => {
-					setText(event.target.value);
-					const parsed = Number.parseFloat(event.target.value);
-					if (Number.isFinite(parsed)) onChange(clamp(parsed, min, max));
-				}}
-				onBlur={() => setText(null)}
-				data-flx="voice.mixer.numeric-input"
-			/>
-			{unit != null && (
-				<span className={styles.unit} data-flx="voice.mixer.numeric-unit">
-					{unit}
-				</span>
-			)}
-		</span>
-	);
-}
-
 function ToggleButton({
 	active,
 	label,
@@ -374,10 +348,10 @@ function ToggleButton({
 }
 
 const DESTINATION_LABELS: Record<string, string> = {
-	'fluxer-voice': 'Fluxer通話',
-	'fluxer-live': 'Fluxer Live',
-	'discord-bot': 'Discord Bot',
-	'local-monitor': 'ローカルモニター',
+	'fluxer-voice': 'Voice',
+	'fluxer-live': 'Live',
+	'discord-bot': 'Discord',
+	'local-monitor': 'Monitor',
 };
 
 
@@ -393,17 +367,34 @@ function StudioMixerPanel() {
 	const [loading, setLoading] = useState(true);
 	const [saveState, setSaveState] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle');
 	const [savedAt, setSavedAt] = useState<string | null>(null);
+	const [warningsOpen, setWarningsOpen] = useState(false);
 	const panelRef = useRef<HTMLElement | null>(null);
-	const [collapseLevel, setCollapseLevel] = useState<0 | 1 | 2 | 3>(0);
 	// Resizable panel height (top-edge drag / arrow keys on the handle),
 	// persisted as settings.mixerPanelHeightPx in the shared profile.
 	// 0/absent = stylesheet default height.
 	const [panelHeightPx, setPanelHeightPx] = useState<number | null>(null);
-	const heightLoadedRef = useRef(false);
+	const [viewportHeightPx, setViewportHeightPx] = useState<number>(() =>
+		typeof window !== 'undefined' ? window.innerHeight : 0,
+	);
+	const maxPanelHeightPx = mixerPanelMaxHeightPx(viewportHeightPx || undefined);
+	// Split view (not overlay): the app layout shrinks by this height.
+	const defaultPanelHeightPx = clampMixerHeight(Math.round((viewportHeightPx || 960) * 0.45), viewportHeightPx || undefined);
+	const effectivePanelHeightPx = panelHeightPx ?? defaultPanelHeightPx;
+	useEffect(() => {
+		const root = document.documentElement;
+		root.style.setProperty('--studio-mixer-split-height', `${effectivePanelHeightPx}px`);
+		root.dataset.studioMixerSplit = '1';
+		return () => { root.style.removeProperty('--studio-mixer-split-height'); delete root.dataset.studioMixerSplit; };
+	}, [effectivePanelHeightPx]);
+	const minPanelHeightPx = mixerPanelMinHeightPx(viewportHeightPx || undefined);
 	const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 	const pendingProfileRef = useRef<StudioProfile | null>(null);
 
 	const saveInFlightRef = useRef(false);
+	const historyRef = useRef(new ProfileHistory<StudioProfile>());
+	const lastEditAtRef = useRef(0);
+	const lastEditKeyRef = useRef<string | null>(null);
+	const [, setHistoryTick] = useState(0);
 	const loadSeqRef = useRef(0);
 	const editSeqRef = useRef(0);
 	const flushSave = useCallback(async () => {
@@ -428,7 +419,7 @@ function StudioMixerPanel() {
 			// pending edit (whole profile) supersedes this one.
 			if (pendingProfileRef.current == null) pendingProfileRef.current = pending;
 			setSaveState('error');
-			setError(`エラー: 保存に失敗しました: ${errorText(saveError)}`);
+			setError(`保存できません。もう一度操作してください。（${errorText(saveError)}）`);
 		} finally {
 			saveInFlightRef.current = false;
 			if (pendingProfileRef.current != null) void flushSave();
@@ -454,16 +445,38 @@ function StudioMixerPanel() {
 	const profileRef = useRef<StudioProfile | null>(null);
 	profileRef.current = profile;
 	const edit = useCallback(
-		(mutator: (draft: StudioProfile) => void, immediate = false) => {
+		(mutator: (draft: StudioProfile) => void, immediate = false, recordHistory = true) => {
 			const current = profileRef.current;
 			if (current == null) return;
 			const draft = JSON.parse(JSON.stringify(current)) as StudioProfile;
 			try {
 				mutator(draft);
 			} catch (editError) {
-				setError(`エラー: 編集に失敗しました: ${errorText(editError)}`);
+				setError(`変更できません。もう一度操作してください。（${errorText(editError)}）`);
 				return;
 			}
+			// No-op edits (capacity reached, Alt-reset at default, move
+			// at the edge) record nothing and keep redo intact.
+			const key = historyCoalesceKey(current, draft);
+			if (key == null) return;
+			const now = Date.now();
+			if (
+				recordHistory &&
+				shouldRecordHistory({
+					immediate,
+					key,
+					lastKey: lastEditKeyRef.current,
+					lastAtMs: lastEditAtRef.current,
+					nowMs: now,
+				})
+			) {
+				historyRef.current.push(current);
+			}
+			if (recordHistory) {
+				lastEditAtRef.current = now;
+				lastEditKeyRef.current = immediate ? null : key;
+			}
+			setHistoryTick((t) => t + 1);
 			editSeqRef.current += 1;
 			profileRef.current = draft;
 			setProfile(draft);
@@ -472,12 +485,38 @@ function StudioMixerPanel() {
 		[scheduleSave],
 	);
 
+	const applyHistory = useCallback((next: StudioProfile | null) => {
+		if (next == null) return;
+		lastEditAtRef.current = 0;
+		lastEditKeyRef.current = null;
+		editSeqRef.current += 1;
+		profileRef.current = next;
+		setProfile(next);
+		const saved = next.settings.mixerPanelHeightPx;
+		setPanelHeightPx(typeof saved === 'number' && saved > 0 ? clampMixerHeight(saved) : null);
+		setHistoryTick((t) => t + 1);
+		scheduleSave(next, true);
+	}, [scheduleSave]);
+	const undo = useCallback(() => { const cur = profileRef.current; if (cur) applyHistory(historyRef.current.undo(cur)); }, [applyHistory]);
+	const redo = useCallback(() => { const cur = profileRef.current; if (cur) applyHistory(historyRef.current.redo(cur)); }, [applyHistory]);
+	useEffect(() => {
+		const onKey = (e: KeyboardEvent) => {
+			const target = e.target as HTMLElement | null;
+			if (target == null || panelRef.current == null || !panelRef.current.contains(target)) return;
+			if (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT' || target.isContentEditable) return;
+			if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') { e.preventDefault(); if (e.shiftKey) redo(); else undo(); }
+			else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'y') { e.preventDefault(); redo(); }
+		};
+		window.addEventListener('keydown', onKey);
+		return () => window.removeEventListener('keydown', onKey);
+	}, [undo, redo]);
+
 	const load = useCallback(async () => {
 		const seq = ++loadSeqRef.current;
 		const editSeqAtStart = editSeqRef.current;
 		const api = getStudioApi();
 		if (api == null) {
-			setError('スタジオ機能はデスクトップ版でのみ利用できます。');
+			setError('デスクトップ版で開いてください。');
 			setLoading(false);
 			return;
 		}
@@ -487,17 +526,19 @@ function StudioMixerPanel() {
 			// A newer load, or edits made while loading, win over this
 			// stale snapshot (whole-profile saves would otherwise revert).
 			if (seq !== loadSeqRef.current || editSeqRef.current !== editSeqAtStart) return;
-			if (loaded == null) throw new Error('プロファイルの形式が不正です');
+			if (loaded == null) throw new Error('形式が不正です');
 			setProfile(loaded);
-			if (!heightLoadedRef.current) {
-				heightLoadedRef.current = true;
-				const saved = loaded.settings.mixerPanelHeightPx;
-				if (typeof saved === 'number' && saved > 0) setPanelHeightPx(clampMixerHeight(saved));
-			}
+			profileRef.current = loaded;
+			historyRef.current.clear();
+			lastEditAtRef.current = 0;
+			lastEditKeyRef.current = null;
+			setHistoryTick((t) => t + 1);
+			const saved = loaded.settings.mixerPanelHeightPx;
+			setPanelHeightPx(typeof saved === 'number' && saved > 0 ? clampMixerHeight(saved) : null);
 			setError(null);
 		} catch (loadError) {
 			if (seq === loadSeqRef.current) {
-				setError(`プロファイルの読み込みに失敗しました: ${errorText(loadError)}`);
+				setError(`読み込めません。再度開いてください。（${errorText(loadError)}）`);
 			}
 		} finally {
 			if (seq === loadSeqRef.current) setLoading(false);
@@ -542,18 +583,6 @@ function StudioMixerPanel() {
 		};
 	}, []);
 
-	// Height collapse (Mix window priority): inserts/sends first, then
-	// I/O, then state. Pan/fader/meter/S/M/name always stay.
-	useEffect(() => {
-		const element = panelRef.current;
-		if (element == null || typeof ResizeObserver === 'undefined') return;
-		const observer = new ResizeObserver((entries) => {
-			const height = entries[0]?.contentRect.height ?? element.clientHeight;
-			setCollapseLevel(height >= 940 ? 0 : height >= 660 ? 1 : height >= 540 ? 2 : 3);
-		});
-		observer.observe(element);
-		return () => observer.disconnect();
-	}, []);
 
 	// Flush any pending slider edit when the panel closes/unmounts.
 	useEffect(
@@ -563,6 +592,36 @@ function StudioMixerPanel() {
 		},
 		[flushSave],
 	);
+
+	// Keep the panel restorable when the window shrinks: track the
+	// viewport and clamp any height that no longer leaves the reserved
+	// strip (drag handle + call bar) visible, persisting the clamp.
+	useEffect(() => {
+		const onResize = () => setViewportHeightPx(window.innerHeight);
+		onResize();
+		window.addEventListener('resize', onResize);
+		window.addEventListener('orientationchange', onResize);
+		return () => {
+			window.removeEventListener('resize', onResize);
+			window.removeEventListener('orientationchange', onResize);
+		};
+	}, []);
+
+	useEffect(() => {
+		if (panelHeightPx == null || viewportHeightPx <= 0) return;
+		const clamped = clampMixerHeight(panelHeightPx, viewportHeightPx);
+		if (clamped === panelHeightPx) return;
+		setPanelHeightPx(clamped);
+		if (profileRef.current != null) {
+			edit(
+				(draft) => {
+					draft.settings.mixerPanelHeightPx = clamped;
+				},
+				false,
+				false,
+			);
+		}
+	}, [panelHeightPx, viewportHeightPx, edit]);
 
 	const persistPanelHeight = useCallback(
 		(px: number) => {
@@ -574,6 +633,17 @@ function StudioMixerPanel() {
 		},
 		[edit],
 	);
+
+	/** Double-click the handle: back to the stylesheet default height. */
+	const resetPanelHeight = useCallback(() => {
+		setPanelHeightPx(null);
+		edit(
+			(draft) => {
+				draft.settings.mixerPanelHeightPx = 0;
+			},
+			true,
+		);
+	}, [edit]);
 
 	const onResizePointerDown = useCallback(
 		(event: React.PointerEvent<HTMLDivElement>) => {
@@ -606,15 +676,19 @@ function StudioMixerPanel() {
 			let next: number | null = null;
 			if (event.key === 'ArrowUp') next = current + step;
 			else if (event.key === 'ArrowDown') next = current - step;
-			else if (event.key === 'Home') next = MIXER_PANEL_MIN_HEIGHT_PX;
-			else if (event.key === 'End') next = MIXER_PANEL_MAX_HEIGHT_PX;
+			else if (event.key === 'Home') next = minPanelHeightPx;
+			else if (event.key === 'End') next = maxPanelHeightPx;
 			if (next == null) return;
 			event.preventDefault();
 			persistPanelHeight(next);
 		},
-		[panelHeightPx, persistPanelHeight],
+		[panelHeightPx, persistPanelHeight, minPanelHeightPx, maxPanelHeightPx],
 	);
 
+	useEffect(() => {
+		const saved = profile?.settings.mixerPanelHeightPx;
+		if (typeof saved === 'number') setPanelHeightPx(saved > 0 ? clampMixerHeight(saved) : null);
+	}, [profile?.settings.mixerPanelHeightPx]);
 	const levels = status?.levels ?? null;
 	const sourceName = (id: string) =>
 		profile?.sources.find((source) => source.id === id)?.name ??
@@ -622,50 +696,54 @@ function StudioMixerPanel() {
 		DESTINATION_LABELS[id] ??
 		id;
 
+	const panelWarnings: Array<string> = [
+		...(status?.silenceWarning?.silent ? [`無音です。入力を確認してください。${status.silenceWarning.message}`] : []),
+		...(status?.lastError ? [`エンジン停止。設定＞スタジオで状態を確認してください。${status.lastError}`] : []),
+		...(error != null ? [error] : []),
+		...problems,
+		...(profile?.routes ?? []).flatMap((route) => {
+			if (!route.enabled || route.muted) return [];
+			const loop = feedbackLoopPath((profile?.routes ?? []).filter((c) => c.id !== route.id), route.fromId, route.toId);
+			return loop != null ? [`循環: ${loop.map(sourceName).join(' → ')}。発振防止に実効${FEEDBACK_LOOP_GAIN_CAP_DB}dB上限。割当は保持。`] : [];
+		}),
+	];
+
 	return (
 		<aside
 			ref={panelRef}
 			className={styles.panel}
 			aria-label="ミキサー"
 			data-flx="voice.mixer.panel"
-			style={
-				panelHeightPx != null
-					? {
-							height: `min(${panelHeightPx}px, calc(100vh - 1.5rem))`,
-							minHeight: 'min(20rem, calc(100vh - 1.5rem))',
-						}
-					: undefined
-			}
+			style={{height: `${effectivePanelHeightPx}px`}}
 		>
 			<div
 				className={styles.resizeHandle}
 				role="separator"
 				aria-orientation="horizontal"
-				aria-label="ミキサーの高さを変更（上下キー、Shiftで大きく）"
-				aria-valuemin={MIXER_PANEL_MIN_HEIGHT_PX}
-				aria-valuemax={MIXER_PANEL_MAX_HEIGHT_PX}
-				aria-valuenow={panelHeightPx ?? undefined}
+				aria-label="分割の割合を変更"
+				aria-valuemin={minPanelHeightPx}
+				aria-valuemax={maxPanelHeightPx}
+				aria-valuenow={effectivePanelHeightPx}
+				aria-valuetext={`${viewportHeightPx > 0 ? Math.round((effectivePanelHeightPx / viewportHeightPx) * 100) : 45}%`}
 				tabIndex={0}
-				title="ドラッグまたは上下キーでミキサーの高さを変更"
+				title="分割の割合（ダブルクリックで既定）"
 				onPointerDown={onResizePointerDown}
+				onDoubleClick={resetPanelHeight}
 				onKeyDown={onResizeKeyDown}
 				data-flx="voice.mixer.resize-handle"
 			>
 				<span className={styles.resizeGrip} aria-hidden="true" data-flx="voice.mixer.resize-grip" />
 			</div>
 			<header className={styles.header} data-flx="voice.mixer.header">
-				<span className={styles.title} data-flx="voice.mixer.title">
-					ミキサー
-				</span>
 				{profile != null && (
 					<ToggleButton
 						active={profile.settings.audioShareEnabled === true}
 						label={
 							profile.settings.audioShareEnabled === true
-								? `オーディオ共有中（${profile.settings.audioShareDestination === 'discord' ? 'Discord' : profile.settings.audioShareDestination === 'both' ? 'Fluxer+Discord' : 'Fluxer'}）`
-								: 'オーディオ共有'
+								? 'Audio ●'
+								: 'Audio'
 						}
-						title="画面共有とは別枠の音声専用共有を開始/停止（共有先は設定＞スタジオ＞オーディオ共有）"
+						title="音声共有を開始／停止"
 						onClick={() =>
 							edit((draft) => {
 								draft.settings.audioShareEnabled = draft.settings.audioShareEnabled !== true;
@@ -674,17 +752,7 @@ function StudioMixerPanel() {
 					/>
 				)}
 				<span className={styles.engineStatus} data-flx="voice.mixer.engine-status">
-					{status == null
-						? 'エンジン状態不明'
-						: status.running
-							? `エンジン: 稼働中（有効）${status.activity?.inCall ? '・通話接続中' : status.monitorMode ? '・モニター' : ''}${status.ready ? '' : '・準備中'}${status.version != null ? ` v${status.version}` : ''}${
-									status.latency != null ? ` / レイテンシ ${status.latency.totalMs.toFixed(1)} ms` : ''
-								}`
-							: `エンジン: 停止中（${status.stopReason ?? 'ミキサー表示でモニター起動します'}）${
-									status.activeSources != null && status.activeSources.length > 0
-										? ` / 起動要因: ${status.activeSources.join(', ')}`
-										: ''
-								}`}
+					{status?.running ? `●${status.latency != null ? ` ${status.latency.totalMs.toFixed(1)}ms` : ''}` : '○'}
 				</span>
 				<span
 					className={clsx(styles.saveState, saveState === 'error' && styles.saveStateError)}
@@ -692,23 +760,18 @@ function StudioMixerPanel() {
 					data-flx="voice.mixer.save-state"
 				>
 					{saveState === 'saving'
-						? '保存中…'
+						? '…'
 						: saveState === 'saved'
-							? `保存・反映しました${savedAt != null ? ` ${savedAt}` : ''}`
+							? '✓'
 							: saveState === 'error'
-								? 'エラー: 保存失敗'
+								? '!'
 								: ''}
 				</span>
-				<button
-					type="button"
-					className={styles.iconButton}
-					aria-label="再読み込み"
-					title="プロファイルを再読み込み"
-					onClick={() => void load()}
-					data-flx="voice.mixer.reload"
-				>
-					↻
+				<button type="button" className={styles.warningBadge} style={panelWarnings.length === 0 ? {visibility: 'hidden'} : undefined} aria-hidden={panelWarnings.length === 0} tabIndex={panelWarnings.length === 0 ? -1 : 0} aria-label={panelWarnings.length > 0 ? `警告 ${panelWarnings.length}件` : undefined} aria-expanded={warningsOpen} title="警告" onClick={() => {if (panelWarnings.length > 0) setWarningsOpen((v) => !v);}} data-flx="voice.mixer.warning-badge">
+					!{panelWarnings.length > 1 ? panelWarnings.length : ''}
 				</button>
+				<button type="button" className={styles.iconButton} aria-label="元に戻す" title="元に戻す (Ctrl+Z)" disabled={!historyRef.current.canUndo} onClick={undo} data-flx="voice.mixer.undo">↩</button>
+				<button type="button" className={styles.iconButton} aria-label="やり直す" title="やり直す (Ctrl+Y)" disabled={!historyRef.current.canRedo} onClick={redo} data-flx="voice.mixer.redo">↪</button>
 				<button
 					type="button"
 					className={styles.iconButton}
@@ -718,46 +781,22 @@ function StudioMixerPanel() {
 				>
 					<XIcon weight="bold" className={styles.icon} data-flx="voice.mixer.close-icon" />
 				</button>
+				{profile != null && <MixerViewControls profile={profile} onEdit={edit} />}
 			</header>
-			{profile != null && (
-				<div className={styles.viewRow} data-flx="voice.mixer.view-row">
-					<MixerViewControls profile={profile} onEdit={edit} />
-					{collapseLevel > 0 && (
-						<span className={styles.collapseNote} data-flx="voice.mixer.collapse-note">
-							高さ不足のため{collapseLevel >= 3 ? 'インサート（声専用）/センド/I/O/状態' : collapseLevel >= 2 ? 'インサート（声専用）/センド/I/O' : 'インサート（声専用）/センド'}を非表示中（パネルを高くすると表示）
-						</span>
-					)}
+
+
+			{warningsOpen && panelWarnings.length > 0 && (
+				<div className={styles.warningsPopover} role="alertdialog" aria-label="警告" data-flx="voice.mixer.warnings">
+					{panelWarnings.map((warning, i) => <p key={i} className={styles.warning} role="alert">{warning}</p>)}
 				</div>
 			)}
-
-			{status?.silenceWarning?.silent && (
-				<p className={styles.warning} role="alert" data-flx="voice.mixer.silence-warning">
-					警告: 無音 — {status.silenceWarning.message}
-				</p>
-			)}
-			{status?.lastError != null && status.lastError !== '' && (
-				<p className={styles.warning} data-flx="voice.mixer.engine-error">
-					エラー: エンジン {status.lastError}
-				</p>
-			)}
-			{error != null && (
-				<p className={styles.error} role="alert" data-flx="voice.mixer.error">
-					{error}
-				</p>
-			)}
-			{problems.map((problem, index) => (
-				<p key={`${problem}-${index}`} className={styles.warning} data-flx="voice.mixer.problem">
-					{problem}
-				</p>
-			))}
-
 			{loading && profile == null ? (
 				<p className={styles.note} data-flx="voice.mixer.loading">
-					読み込み中…
+					…
 				</p>
 			) : profile == null ? (
 				<p className={styles.note} data-flx="voice.mixer.unavailable">
-					ミキサーを利用できません。
+					—
 				</p>
 			) : (
 				<div className={styles.body} data-flx="voice.mixer.body">
@@ -767,100 +806,11 @@ function StudioMixerPanel() {
 						engineRunning={status == null ? null : status.running}
 						silenceSilent={status?.silenceWarning?.silent === true}
 						latencyMs={status?.latency?.totalMs ?? null}
-						collapseLevel={collapseLevel}
 						fillHeight
 						onEdit={edit}
 					/>
-					<p className={styles.note} data-flx="voice.mixer.meter-note">
-						信号順序（直接入力＝声ストリップのみ）: 入力→入力プリアンプ→インサートチェーン（内蔵/VST3混在）→Preセンド→ミュート→フェーダー→Postセンド→出力プリアンプ→出力。音声処理（内蔵インサート＋VST3チェーン）は直接入力（声）専用で、DAW共有／アプリ音声／バス／マスターには処理チェーンも処理設定もありません（プリアンプ・フェーダー・パン・ミュート・ソロ・ルーティング・センド、マスターはトリムのみ）。プリアンプは入出力とも内蔵常設（入力/バスは両方、マスターは出力のみ）で、出力プリアンプはメイン出力のみをトリムし、センドレベルは変わりません。ゲートは常設ではなく直接入力専用チェーンの内蔵インサートです。声ストリップのインサート欄で内蔵ゲートを追加し、ドラッグ／Alt+上下キーで任意の位置へ並び替えます。メーターはエンジン計測の入力ソース別レベルです。ミキサー表示中は通話外でもモニターモードでキャプチャし（送信はしません）、入力・ルーティング変更は即時反映されます。マスターは右端に固定されます。
-					</p>
-					<details className={styles.section} data-flx="voice.mixer.routes">
-						<summary className={styles.sectionTitle} data-flx="voice.mixer.routes-title">
-							ルーティング（詳細）
-						</summary>
-						<p className={styles.note} data-flx="voice.mixer.routes-note">
-							出力（出力ループバック／アプリ出力／バス出力）を入力に割り当てることは正規の使い方です。実際にフィードバック循環になる割当だけ警告し、経路表示＋実効ゲイン上限{FEEDBACK_LOOP_GAIN_CAP_DB}dB＋ワンクリックミュートで対処します。割当は保持され自動無効化されません。
-						</p>
-						{profile.routes.map((route) => {
-							const loop =
-								route.enabled && !route.muted
-									? feedbackLoopPath(
-											profile.routes.filter((candidate) => candidate.id !== route.id),
-											route.fromId,
-											route.toId,
-										)
-									: null;
-							const effectiveGainDb =
-								loop != null ? Math.min(route.gainDb, FEEDBACK_LOOP_GAIN_CAP_DB) : route.gainDb;
-							return (
-							<div key={route.id} className={styles.row} data-flx="voice.mixer.route">
-								<label className={styles.routeLabel} data-flx="voice.mixer.route-label">
-									<input
-										type="checkbox"
-										checked={route.enabled}
-										onChange={(event) =>
-											edit((draft) => {
-												const target = draft.routes.find((r) => r.id === route.id);
-												if (target) target.enabled = event.target.checked;
-											}, true)
-										}
-										data-flx="voice.mixer.route-checkbox"
-									/>
-									{sourceName(route.fromId)} → {sourceName(route.toId)}
-								</label>
-								<NumericInput
-									value={effectiveGainDb}
-									min={-60}
-									max={loop != null ? FEEDBACK_LOOP_GAIN_CAP_DB : 12}
-									step={0.5}
-									unit="dB"
-									label={`${sourceName(route.fromId)} から ${sourceName(route.toId)} へのゲイン`}
-									onChange={(gainDb) =>
-										edit((draft) => {
-											const target = draft.routes.find((r) => r.id === route.id);
-											if (target) {
-												target.gainDb =
-													loop != null ? Math.min(gainDb, FEEDBACK_LOOP_GAIN_CAP_DB) : gainDb;
-											}
-										})
-									}
-								/>
-								{loop != null && (
-									<span role="alert" data-flx="voice.mixer.route-loop-warning">
-										⚠ フィードバック循環: {loop.map(sourceName).join(' → ')}（割当保持・実効上限
-										{FEEDBACK_LOOP_GAIN_CAP_DB}dB、保存値 {route.gainDb}dB）{' '}
-										<button
-											type="button"
-											onClick={() =>
-												edit((draft) => {
-													const target = draft.routes.find((r) => r.id === route.id);
-													if (target) target.muted = true;
-												}, true)
-											}
-											data-flx="voice.mixer.route-loop-mute"
-										>
-											ワンクリックでミュート
-										</button>
-									</span>
-								)}
-							</div>
-							);
-						})}
-					</details>
-
-					<details className={styles.section} open data-flx="voice.mixer.insert-note">
-						<summary className={styles.sectionTitle} data-flx="voice.mixer.insert-note-title">
-							直接入力（声）専用インサート（内蔵ゲート／EQ／コンプレッサー／リミッター＋VST3）
-						</summary>
-						<p className={styles.note} data-flx="voice.mixer.insert-note-body">
-							音声処理は直接入力（声）専用です。DAW共有／アプリ音声／バス／マスターにはインサートも処理設定もありません。ゲートは常設段ではなく、直接入力専用チェーンへ追加する内蔵ゲートです。声ストリップのインサート欄下のピッカーで「内蔵ゲート」を選んで追加し、スロットのドラッグまたはフォーカスしてAlt+↑／Alt+↓で任意の位置へ並び替えます（パラメータは保持されます）。内蔵4種はすべて「内蔵」表示でVST3ではなくレイテンシ0です。しきい値・アタック・ホールド・リリース・レンジの編集と開閉／GR表示は設定＞スタジオ＞直接入力（声）専用インサートチェーンの各段エディタで行います。合計レイテンシは並び替え・追加・削除のたびに再計算され、ヘッダーと各ストリップのエンジン行に表示されます。
-						</p>
-					</details>
 				</div>
 			)}
-			<footer className={styles.footer} data-flx="voice.mixer.footer">
-				Ctrl+Shift+M: 表示/非表示 ・ Esc: 閉じる ・ 上端ドラッグ/上下キー: 高さ変更 ・ Alt+クリック: フェーダー0dB/パン中央/入出力プリアンプ100% ・ インサート並び替え（声ストリップのみ）: ドラッグ／Alt+↑↓ ・ Shift+ドラッグ: 微調整 ・ 変更は即時保存・エンジンへ反映されます
-			</footer>
 		</aside>
 	);
 }
