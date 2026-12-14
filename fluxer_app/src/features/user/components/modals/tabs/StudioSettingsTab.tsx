@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import {SettingsSection} from '@app/features/app/components/dialogs/shared/SettingsSection';
 import {SettingsTabContainer, SettingsTabContent} from '@app/features/app/components/dialogs/shared/SettingsTabLayout';
 import {isDesktop} from '@app/features/ui/utils/NativeUtils';
 import inlineStyles from '@app/features/user/components/modals/tabs/TabInline.module.css';
@@ -18,11 +17,9 @@ import type React from 'react';
 const StudioSettingsSections = observer(() => (
 	<>
 		<VoiceVideoSections data-flx="user.studio-settings-tab.voice-video-sections" />
-		{isDesktop() && (
-			<SettingsSection id="studio" title="スタジオ" data-flx="user.studio-settings-tab.studio">
-				<StudioTab embedded data-flx="user.studio-settings-tab.studio-tab" />
-			</SettingsSection>
-		)}
+		{/* Studio sections register themselves (StudioSections.ts); no
+		    extra wrapper section, matching other settings tabs. */}
+		{isDesktop() && <StudioTab embedded data-flx="user.studio-settings-tab.studio-tab" />}
 	</>
 ));
 
