@@ -5,7 +5,7 @@ import {getConfiguredUserDataPaths} from '@electron/common/UserDataPath';
 import {loadStudioProfile} from '@electron/studio/ProfileStore';
 import {getStudioSecret} from '@electron/main/StudioSecrets';
 import {DISCORD_FIXED_PRESENCE} from '@electron/studio/DiscordSetup';
-import {SwrCache} from '@electron/studio/DiscordCache';
+import {normalizeCacheLimit, SwrCache} from '@electron/studio/DiscordCache';
 import {
 	discordHierarchyAllows,
 	DISCORD_PERMISSION_LABELS_JA,
@@ -93,12 +93,14 @@ export function prefetchDiscordGuild(guildId:string):void{
  * - A bot cannot see the account owner's friend list or DMs: the
  *   Bot API only exposes guilds the bot was invited to and their
  *   members. The UI states this instead of faking a friend list.
- * - Intents are non-privileged only (Guilds, GuildVoiceStates,
- *   GuildMessages). Privileged intents (GuildMembers, MessageContent,
- *   GuildPresences) are NOT requested, so login never fails with
- *   "disallowed intents"; the trade-off is that member lists come
- *   from cache / REST best-effort and message bodies may be empty.
- *   The UI labels this instead of pretending completeness.
+ * - Intents: base Guilds/GuildVoiceStates/GuildMessages/
+ *   DirectMessages, plus staged privileged fallbacks. Login tries
+ *   MessageContent+GuildMembers, then each alone, then base only,
+ *   so whichever the Developer Portal has approved is used and an
+ *   unapproved one never blocks login. GuildPresences is never
+ *   requested. Which privileged intents actually landed is exposed
+ *   as memberSync/messageContentEnabled in state and shown in the
+ *   UI/docs instead of pretending completeness.
  * - Actions are permission- and hierarchy-checked before calling
  *   Discord; missing permission / above-hierarchy returns the reason
  *   and remedy, never a silent failure. Destructive actions are
@@ -139,6 +141,11 @@ export interface DiscordBotState {
 	readonly voiceError: string | null;
 	/** Member list sync source: gateway events or REST pagination. */
 	readonly memberSync: 'gateway' | 'rest';
+	/** MessageContent privileged intent actually granted at login:
+	 * false = message bodies/mention text may be empty. */
+	readonly messageContentEnabled: boolean;
+	/** GuildMembers privileged intent actually granted at login. */
+	readonly guildMembersEnabled: boolean;
 	readonly voiceChannelId: string | null;
 	readonly sending: boolean;
 	readonly receiving: boolean;
@@ -513,13 +520,31 @@ interface AudioPlayerLike {
 
 // Guilds (1) + GuildVoiceStates (128) + GuildMessages (512) +
 // DirectMessages (4096, for Bot DM notifications).
-// Deliberately no privileged intents (GuildMembers 2, GuildPresences
-// 256, MessageContent 32768): requesting them without Developer
-// Portal approval makes login fail outright ("disallowed intents"),
-// which is worse than best-effort listings. Features that need them
-// (full member list, presences, message bodies) are labelled with
-// the reason in the UI instead of silently pretending.
+// Privileged intents are staged, not all-or-nothing: login tries
+// MessageContent (32768) + GuildMembers (2), then MessageContent
+// alone, then GuildMembers alone, then base only. Whichever
+// combination the Developer Portal approved lands; an unapproved
+// intent ("disallowed intents") falls through to the next stage
+// instead of failing login or silently dropping the other intent
+// that WAS approved. GuildPresences (256) is never requested.
 const DISCORD_INTENTS = 1 + 128 + 512 + 4096;
+export const DISCORD_INTENT_GUILD_MEMBERS = 2;
+export const DISCORD_INTENT_MESSAGE_CONTENT = 32768;
+export interface DiscordIntentStage {
+	readonly intents: number;
+	readonly guildMembers: boolean;
+	readonly messageContent: boolean;
+}
+/** Login attempt order: both privileged, each alone, then base. */
+export const DISCORD_INTENT_STAGES: ReadonlyArray<DiscordIntentStage> = [
+	{intents: DISCORD_INTENTS + DISCORD_INTENT_MESSAGE_CONTENT + DISCORD_INTENT_GUILD_MEMBERS, guildMembers: true, messageContent: true},
+	{intents: DISCORD_INTENTS + DISCORD_INTENT_MESSAGE_CONTENT, guildMembers: false, messageContent: true},
+	{intents: DISCORD_INTENTS + DISCORD_INTENT_GUILD_MEMBERS, guildMembers: true, messageContent: false},
+	{intents: DISCORD_INTENTS, guildMembers: false, messageContent: false},
+];
+export function isDisallowedIntentsError(error: unknown): boolean {
+	return /disallowed intents/i.test(error instanceof Error ? error.message : String(error));
+}
 /** Fixed invisible presence: offline display, no activity. Not a setting. */
 export const DISCORD_PRESENCE = DISCORD_FIXED_PRESENCE;
 const SEND_MESSAGE_COOLDOWN_MS = 1500;
@@ -543,6 +568,8 @@ let voiceChannelId: string | null = null;
 let voiceStatus: DiscordBotState['voiceStatus'] = 'idle';
 let voiceError: string | null = null;
 let memberIntentEnabled = false;
+let messageContentIntentEnabled = false;
+let botCanSpeak = true;
 let lastError: string | null = null;
 let lastMessageAt = 0;
 let receiving = false;
@@ -564,6 +591,8 @@ let lastSpeakerId: string | null = null;
 const receiveStreams = new Map<string, {destroy?: () => void}>();
 /** Rebuilds the send stream+resource (player idle recovery). */
 let restartSendResource: (() => void) | null = null;
+/** Current send-stream backlog bytes (prime deficit check). */
+let sendBacklogBytes: (() => number) | null = null;
 /** Per-speaker receive subscription for the current connection. */
 let subscribeReceiveUser: ((userId: string) => void) | null = null;
 /** Decoded receive PCM (interleaved stereo float32 48 kHz) sink:
@@ -593,17 +622,119 @@ const receiveDecoders = new Map<string, OpusDecoderLike>();
  * frames sequential; the renderer ring adds the jitter buffer. */
 export const RECEIVE_FRAME_FRAMES = 960; // 20 ms at 48 kHz
 const RECEIVE_QUEUE_CAP_FRAMES = 10; // 200 ms per speaker, drop oldest
-const receiveQueues = new Map<string, Array<Float32Array>>();
-const receiveLeftovers = new Map<string, Float32Array>();
+/** PLC: a missing frame repeats the last frame decaying; after
+ * this many concealed frames the timeline continues as explicit
+ * silence, then the speaker is dropped. The sink therefore always
+ * receives a continuous 20 ms timeline for short gaps instead of
+ * a compressed hole that underruns/reprebuffers the worklet. */
+export const RECEIVE_PLC_FRAMES = 3;
+export const RECEIVE_SILENCE_FRAMES = 2;
+/** Drift servo target standing depth (frames) per speaker. */
+export const RECEIVE_TARGET_DEPTH_FRAMES = 2;
+
+interface ReceiveSpeaker {
+	/** Interleaved stereo samples not yet played. */
+	buffer: Float32Array;
+	lastFrame: Float32Array | null;
+	/** Consecutive ticks with no real audio (PLC/silence progress). */
+	missingTicks: number;
+}
+const receiveSpeakers = new Map<string, ReceiveSpeaker>();
 let receiveTickTimer: ReturnType<typeof setInterval> | null = null;
+
+/**
+ * Samples (per channel) to consume for one 20 ms output frame at a
+ * given standing depth: gradual drift servo. Deep queues consume
+ * slightly more (time-compress by resampling, max +5%), shallow
+ * queues slightly less (stretch, max -2.5%), so clock drift is
+ * absorbed inaudibly instead of by frame drops/repeats.
+ */
+export function receiveConsumeFrames(depthFrames: number): number {
+	// Deadband around the target: normal 20 ms jitter oscillates
+	// depth 1-3 and must play bit-exact; only sustained drift
+	// beyond the band is servoed, gradually.
+	if (depthFrames > RECEIVE_TARGET_DEPTH_FRAMES + 1) {
+		const adjust = Math.min(48, Math.round((depthFrames - RECEIVE_TARGET_DEPTH_FRAMES - 1) * 12));
+		return RECEIVE_FRAME_FRAMES + adjust;
+	}
+	if (depthFrames < 1) {
+		const adjust = Math.max(-24, Math.round((depthFrames - 1) * 24));
+		return RECEIVE_FRAME_FRAMES + adjust;
+	}
+	return RECEIVE_FRAME_FRAMES;
+}
+
+/** Linear-resample interleaved stereo `inputFrames` -> 960 frames. */
+export function resampleStereoToFrame(input: Float32Array, inputFrames: number): Float32Array {
+	const out = new Float32Array(RECEIVE_FRAME_FRAMES * 2);
+	if (inputFrames <= 0) return out;
+	if (inputFrames === RECEIVE_FRAME_FRAMES) {
+		out.set(input.subarray(0, RECEIVE_FRAME_FRAMES * 2));
+		return out;
+	}
+	for (let frame = 0; frame < RECEIVE_FRAME_FRAMES; frame++) {
+		const pos = (frame * inputFrames) / RECEIVE_FRAME_FRAMES;
+		const base = Math.min(inputFrames - 1, Math.floor(pos));
+		const frac = pos - base;
+		const next = Math.min(inputFrames - 1, base + 1);
+		for (let ch = 0; ch < 2; ch++) {
+			const a = input[base * 2 + ch] ?? 0;
+			const b = input[next * 2 + ch] ?? 0;
+			out[frame * 2 + ch] = a + (b - a) * frac;
+		}
+	}
+	return out;
+}
+
+/** One PLC frame: last real frame decaying (0.7^n) with a fade to
+ * zero across the frame, so concealment never clicks or drones. */
+export function plcFrame(lastFrame: Float32Array | null, step: number): Float32Array {
+	const out = new Float32Array(RECEIVE_FRAME_FRAMES * 2);
+	if (lastFrame == null || step >= RECEIVE_PLC_FRAMES) return out;
+	const decay = Math.pow(0.7, step + 1);
+	for (let frame = 0; frame < RECEIVE_FRAME_FRAMES; frame++) {
+		const gain = decay * (1 - frame / RECEIVE_FRAME_FRAMES);
+		out[frame * 2] = (lastFrame[frame * 2] ?? 0) * gain;
+		out[frame * 2 + 1] = (lastFrame[frame * 2 + 1] ?? 0) * gain;
+	}
+	return out;
+}
 
 function receiveTick(): void {
 	const mix = new Float32Array(RECEIVE_FRAME_FRAMES * 2);
 	let any = false;
-	for (const [userId, queue] of receiveQueues) {
-		const frame = queue.shift();
-		if (queue.length === 0) receiveQueues.delete(userId);
-		if (frame == null) continue;
+	for (const [userId, speaker] of receiveSpeakers) {
+		const availableFrames = Math.floor(speaker.buffer.length / 2);
+		let frame: Float32Array;
+		if (availableFrames >= RECEIVE_FRAME_FRAMES / 2) {
+			// Real audio: consume per drift servo (stretch a short
+			// remainder up to a full frame instead of holing).
+			const depth = availableFrames / RECEIVE_FRAME_FRAMES;
+			const consume = Math.min(availableFrames, receiveConsumeFrames(depth));
+			frame = resampleStereoToFrame(speaker.buffer, consume);
+			speaker.buffer = speaker.buffer.slice(consume * 2);
+			speaker.lastFrame = frame;
+			speaker.missingTicks = 0;
+		} else {
+			// Missing/short: keep the 20 ms timeline with PLC then
+			// explicit silence; drop the speaker only after the
+			// silence tail so a resumed packet lands on-timeline.
+			if (availableFrames > 0) {
+				// A sub-half-frame remainder is stretched into the
+				// PLC frame head rather than discarded.
+				frame = plcFrame(speaker.lastFrame, speaker.missingTicks);
+				const head = resampleStereoToFrame(speaker.buffer, availableFrames);
+				for (let i = 0; i < frame.length; i++) frame[i] = (frame[i] ?? 0) * 0.5 + (head[i] ?? 0) * 0.5;
+				speaker.buffer = new Float32Array(0);
+			} else {
+				frame = plcFrame(speaker.lastFrame, speaker.missingTicks);
+			}
+			speaker.missingTicks += 1;
+			if (speaker.missingTicks > RECEIVE_PLC_FRAMES + RECEIVE_SILENCE_FRAMES) {
+				receiveSpeakers.delete(userId);
+				continue;
+			}
+		}
 		any = true;
 		for (let i = 0; i < mix.length; i++) mix[i] = (mix[i] ?? 0) + (frame[i] ?? 0);
 	}
@@ -622,24 +753,25 @@ function receiveTick(): void {
 
 /** Queue one decoded packet (any frame size) for paced mixing. */
 export function queueReceivedPcm(userId: string, samples: Float32Array): void {
-	const leftover = receiveLeftovers.get(userId);
-	const joined = leftover == null || leftover.length === 0
-		? samples
-		: (() => { const all = new Float32Array(leftover.length + samples.length); all.set(leftover); all.set(samples, leftover.length); return all; })();
-	const frameSamples = RECEIVE_FRAME_FRAMES * 2;
-	let queue = receiveQueues.get(userId);
-	if (queue == null) { queue = []; receiveQueues.set(userId, queue); }
-	let offset = 0;
-	while (joined.length - offset >= frameSamples) {
-		queue.push(joined.slice(offset, offset + frameSamples));
-		offset += frameSamples;
+	let speaker = receiveSpeakers.get(userId);
+	if (speaker == null) {
+		speaker = {buffer: new Float32Array(0), lastFrame: null, missingTicks: 0};
+		receiveSpeakers.set(userId, speaker);
 	}
-	while (queue.length > RECEIVE_QUEUE_CAP_FRAMES) queue.shift();
-	if (offset < joined.length) receiveLeftovers.set(userId, joined.slice(offset));
-	else receiveLeftovers.delete(userId);
-	if (queue.length > 0 && receiveTickTimer == null) {
+	const joined = new Float32Array(speaker.buffer.length + samples.length);
+	joined.set(speaker.buffer);
+	joined.set(samples, speaker.buffer.length);
+	const capSamples = RECEIVE_QUEUE_CAP_FRAMES * RECEIVE_FRAME_FRAMES * 2;
+	speaker.buffer = joined.length > capSamples ? joined.slice(joined.length - capSamples) : joined;
+	speaker.missingTicks = 0;
+	if (receiveTickTimer == null) {
 		receiveTickTimer = setInterval(receiveTick, 20);
 	}
+}
+
+/** Drop one speaker's receive timeline (stream end/error). */
+function dropReceiveSpeaker(userId: string): void {
+	receiveSpeakers.delete(userId);
 }
 
 function clearReceiveDecoders(): void {
@@ -649,8 +781,7 @@ function clearReceiveDecoders(): void {
 	receiveDecoders.clear();
 	if (receiveTickTimer != null) clearInterval(receiveTickTimer);
 	receiveTickTimer = null;
-	receiveQueues.clear();
-	receiveLeftovers.clear();
+	receiveSpeakers.clear();
 }
 let notificationSink: ((notification: DiscordNotification) => void) | null = null;
 let voiceStateSink: (() => void) | null = null;
@@ -819,7 +950,12 @@ export function discordVoiceBlockReason(state: {
 	botSelfDeaf: boolean;
 	botServerMute: boolean;
 	botServerDeaf: boolean;
+	/** False when the Bot lacks Speak in the joined channel. */
+	botCanSpeak?: boolean;
 }): string | null {
+	if (state.botCanSpeak === false && !state.botServerMute && !state.botSelfMute) {
+		return 'Botに「発言」権限が無いためMix音声を送信できません。Discord側でBotのロール／チャンネル権限上書きに「発言」を許可してください。';
+	}
 	if (state.botServerMute && state.botServerDeaf) {
 		return 'Botがサーバーミュート＋サーバースピーカーミュートされています。Discord側で解除してください（送信・受信とも届きません）。';
 	}
@@ -831,9 +967,25 @@ export function discordVoiceBlockReason(state: {
 }
 
 function refreshBotVoiceBlockError(): void {
-	const reason = discordVoiceBlockReason({botSelfMute, botSelfDeaf, botServerMute, botServerDeaf});
+	const reason = discordVoiceBlockReason({botSelfMute, botSelfDeaf, botServerMute, botServerDeaf, botCanSpeak});
 	if (reason != null) voiceError = reason;
-	else if (voiceError != null && /ミュート/.test(voiceError)) voiceError = null;
+	else if (voiceError != null && /ミュート|発言/.test(voiceError)) voiceError = null;
+}
+
+/** Why sending cannot start right now, or null. Checked before
+ * reporting success: a server-muted / Speak-less Bot must never
+ * report "sending" while Discord discards the audio. */
+export function discordSendBlockReason(): string | null {
+	if (botServerMute) return 'Botがサーバーミュートされています。Discord側で解除してください（Mix送信が届きません）。';
+	if (botSelfMute) return 'Botが自己ミュート状態です。再度参加し直してください（Mix送信が届きません）。';
+	if (!botCanSpeak) return 'Botに「発言」権限が無いためMix音声を送信できません。Discord側で「発言」を許可してください。';
+	return null;
+}
+/** Why receiving cannot start right now, or null. */
+export function discordReceiveBlockReason(): string | null {
+	if (botServerDeaf) return 'Botがサーバースピーカーミュートされています。Discord側で解除してください（受信音声が届きません）。';
+	if (botSelfDeaf) return 'Botが自己スピーカーミュート状態です。再度参加し直してください（受信音声が届きません）。';
+	return null;
 }
 
 /** s16le stereo 48 kHz = 192 bytes/ms; one Opus frame = 20 ms. */
@@ -841,11 +993,28 @@ export const DISCORD_SEND_FRAME_BYTES = 3840;
 export const DISCORD_SEND_PRIME_BYTES = DISCORD_SEND_FRAME_BYTES * 3; // 60 ms
 export const DISCORD_SEND_BACKLOG_CAP_BYTES = DISCORD_SEND_FRAME_BYTES * 8; // 160 ms
 export const DISCORD_SEND_BACKLOG_TARGET_BYTES = DISCORD_SEND_FRAME_BYTES * 4; // 80 ms
-/** Whole-frame bytes to discard so backlog returns to target. */
+/**
+ * Bytes to discard from an over-cap backlog: gradual drift
+ * correction, at most one 20 ms frame per push, instead of
+ * jumping straight to target (which chopped up to 80 ms of audio
+ * in one audible hole). Repeated pushes walk the backlog down.
+ */
 export function discordSendBacklogDropBytes(readableLength: number): number {
 	if (readableLength <= DISCORD_SEND_BACKLOG_CAP_BYTES) return 0;
 	const excess = readableLength - DISCORD_SEND_BACKLOG_TARGET_BYTES;
-	return Math.ceil(excess / DISCORD_SEND_FRAME_BYTES) * DISCORD_SEND_FRAME_BYTES;
+	return Math.min(DISCORD_SEND_FRAME_BYTES, Math.ceil(excess / DISCORD_SEND_FRAME_BYTES) * DISCORD_SEND_FRAME_BYTES);
+}
+/**
+ * Silence prime bytes for send start: only the deficit below the
+ * 60 ms prime, rounded up to a 5 ms producer chunk. Re-priming a
+ * stream that already holds audio used to insert a fresh 60 ms
+ * hole mid-send.
+ */
+export function discordSendPrimeBytes(readableLength: number): number {
+	const deficit = DISCORD_SEND_PRIME_BYTES - Math.max(0, readableLength);
+	if (deficit <= 0) return 0;
+	const chunk = DISCORD_SEND_FRAME_BYTES / 4; // 5 ms
+	return Math.ceil(deficit / chunk) * chunk;
 }
 
 /** Feed Master OUT audio (interleaved stereo float32, 48 kHz). No-op unless sending. */
@@ -884,6 +1053,8 @@ export function getDiscordBotState(): DiscordBotState {
 		voiceStatus,
 		voiceError,
 		memberSync: memberIntentEnabled ? 'gateway' : 'rest',
+		messageContentEnabled: messageContentIntentEnabled,
+		guildMembersEnabled: memberIntentEnabled,
 		sending,
 		receiving,
 		receivedBytes,
@@ -945,6 +1116,12 @@ function fail<T>(error: unknown): DiscordActionResult<T> {
 	return {ok: false, error: lastError};
 }
 
+/** Dead-action guard: a missing library method must return
+ * failure, never fall through optional chaining to {ok:true}. */
+function missingMethod<T = Record<string, unknown>>(what: string): DiscordActionResult<T> {
+	return {ok: false, error: `${what}を実行できませんでした（対象が操作可能な状態ではありません。一覧を更新してください）。`};
+}
+
 function requireClient<T>(): ClientLike | DiscordActionResult<T> {
 	if (client == null) return {ok: false, error: 'Botにログインしていません。先に「Botにログイン」を押してください。'};
 	return client;
@@ -995,20 +1172,26 @@ async function loginDiscordBotOnce(generation: number): Promise<DiscordActionRes
 			}
 		};
 		try {
-			// GuildMembers (2) is privileged: when the Developer Portal
-			// toggle is on, member add/remove/update events keep the
-			// member list in sync live. When it is off, login would
-			// fail with disallowed intents, so retry once without it
-			// and sync members over REST pagination instead. Presence
-			// (GuildPresences) stays unrequested either way.
-			let withMemberIntent = true;
-			try {
-				next = await attempt(DISCORD_INTENTS + 2);
-			} catch (error) {
-				if (!/disallowed intents/i.test(error instanceof Error ? error.message : String(error))) throw error;
-				withMemberIntent = false;
-				next = await attempt(DISCORD_INTENTS);
+			// Staged privileged-intent fallback (see
+			// DISCORD_INTENT_STAGES): both, each alone, base. Only a
+			// disallowed-intents failure falls through; any other
+			// login error (bad token, network) aborts immediately
+			// instead of retrying every stage.
+			let landedStage: DiscordIntentStage = DISCORD_INTENT_STAGES[DISCORD_INTENT_STAGES.length - 1]!;
+			for (const stage of DISCORD_INTENT_STAGES) {
+				try {
+					next = await attempt(stage.intents);
+					landedStage = stage;
+					break;
+				} catch (error) {
+					if (!isDisallowedIntentsError(error) || stage === DISCORD_INTENT_STAGES[DISCORD_INTENT_STAGES.length - 1]) throw error;
+					logger.info('Discord privileged intent not approved; trying next stage', {
+						guildMembers: stage.guildMembers,
+						messageContent: stage.messageContent,
+					});
+				}
 			}
+			if (next == null) throw new Error('Discord login produced no client');
 			if (generation !== sessionGeneration) {
 				// Disconnected / token replaced while logging in: this
 				// session must not resurrect.
@@ -1016,7 +1199,8 @@ async function loginDiscordBotOnce(generation: number): Promise<DiscordActionRes
 				next = null;
 				return {ok: false, error: 'ログインが取り消されました。'};
 			}
-			memberIntentEnabled = withMemberIntent;
+			memberIntentEnabled = landedStage.guildMembers;
+			messageContentIntentEnabled = landedStage.messageContent;
 			client = next;
 			applyInvisiblePresence(next);
 			// Gateway ready already populated the guild/channel caches;
@@ -1099,11 +1283,14 @@ if(message.guildId) prefetchDiscordGuild(message.guildId);
 			kind: isDm ? 'dm' : 'mention',
 			title: isDm ? `Discord DM: ${author}` : `Discord メンション: ${author}`,
 			// Body may be empty without the privileged MessageContent
-			// intent; say so instead of showing a blank notification.
+			// intent; say so (only when it is actually off) instead of
+			// showing a blank notification.
 			body:
 				message.content != null && message.content !== ''
 					? message.content.slice(0, 200)
-					: '（本文は特権インテント未許可のため表示できません。Discordモードでチャンネルを開いてください）',
+					: messageContentIntentEnabled
+						? '（本文なし）'
+						: '（本文はMessageContentインテント未許可のため表示できません。Developer Portalで有効化するか、Discordモードでチャンネルを開いてください）',
 			guildId: message.guildId ?? null,
 			channelId: message.channelId ?? null,
 			authorId: message.author?.id ?? null,
@@ -1154,6 +1341,17 @@ if(message.guildId) prefetchDiscordGuild(message.guildId);
 			botServerMute = newState.serverMute ?? false;
 			botServerDeaf = newState.serverDeaf ?? false;
 			if (voiceStatus === 'ready') refreshBotVoiceBlockError();
+			// A server mute/deaf landing mid-send/receive stops the
+			// local gate too: state must not keep claiming success.
+			if (sending && discordSendBlockReason() != null) resetSending();
+			if (receiving && discordReceiveBlockReason() != null) {
+				receiving = false;
+				for (const stream of receiveStreams.values()) {
+					try { stream.destroy?.(); } catch { /* keep cleaning up */ }
+				}
+				receiveStreams.clear();
+				clearReceiveDecoders();
+			}
 			notifyVoiceStateChanged();
 			return;
 		}
@@ -1200,7 +1398,13 @@ export async function validateDiscordToken(): Promise<
 export async function listDiscordGuilds(){return cached('guilds',30_000,()=>listDiscordGuildsUncached());}
 export async function listDiscordChannels(guildId:unknown){return cached(`channels:${String(guildId)}`,60_000,()=>listDiscordChannelsUncached(guildId));}
 export async function listDiscordMembers(guildId:unknown){return listDiscordMembersWithOverlay(guildId);}
-export async function listDiscordMessages(channelId:unknown,limit:unknown){return cached(`messages:${String(channelId)}:${String(limit)}`,10_000,()=>listDiscordMessagesUncached(channelId,limit));}
+/** Message-history limit normalized once (1-50, default 20) so
+ * equivalent limits share one cache key and junk limits cannot
+ * mint unbounded keys. */
+export function normalizeDiscordMessageLimit(limit: unknown): number {
+	return normalizeCacheLimit(typeof limit === 'number' ? limit : Number.NaN, 20, 1, 50);
+}
+export async function listDiscordMessages(channelId:unknown,limit:unknown){const capped=normalizeDiscordMessageLimit(limit);return cached(`messages:${String(channelId)}:${capped}`,10_000,()=>listDiscordMessagesUncached(channelId,capped));}
 export async function getDiscordGuildOverview(guildId:unknown,full=false){return cached(`overview:${String(guildId)}:${full?'full':'core'}`,60_000,()=>getDiscordGuildOverviewUncached(guildId,full));}
 
 /** Guilds (servers) the bot has been invited to. Read-only. */
@@ -1630,6 +1834,7 @@ export async function joinDiscordVoice(
 				}
 				stream.push(chunk);
 			};
+			sendBacklogBytes = () => stream.readableLength;
 			player?.play(createAudioResource(stream, {inputType: StreamType.Raw}));
 		};
 		// maxMissedFrames: the library default (5 = 100 ms) stops
@@ -1735,6 +1940,7 @@ export async function joinDiscordVoice(
 					voiceChannelId = null;
 					pcmPush = null;
 					restartSendResource = null;
+					sendBacklogBytes = null;
 					subscribeReceiveUser = null;
 					clearReceiveDecoders();
 					try { player?.stop(); } catch { /* already gone */ }
@@ -1794,8 +2000,7 @@ export async function joinDiscordVoice(
 				userStream.on('error', () => {
 					decodeErrors += 1;
 					receiveStreams.delete(userId);
-					receiveQueues.delete(userId);
-					receiveLeftovers.delete(userId);
+					dropReceiveSpeaker(userId);
 					const held = receiveDecoders.get(userId);
 					if (held != null) {
 						receiveDecoders.delete(userId);
@@ -1804,8 +2009,7 @@ export async function joinDiscordVoice(
 				});
 				userStream.on('end', () => {
 					receiveStreams.delete(userId);
-					receiveQueues.delete(userId);
-					receiveLeftovers.delete(userId);
+					dropReceiveSpeaker(userId);
 					const held = receiveDecoders.get(userId);
 					if (held != null) {
 						receiveDecoders.delete(userId);
@@ -1840,10 +2044,8 @@ export async function joinDiscordVoice(
 		botSelfDeaf = guild.members.me?.voice?.selfDeaf ?? false;
 		botServerMute = guild.members.me?.voice?.serverMute ?? false;
 		botServerDeaf = guild.members.me?.voice?.serverDeaf ?? false;
+		botCanSpeak = channelPerms == null || channelPerms.has('Speak') || channelPerms.has('Administrator');
 		refreshBotVoiceBlockError();
-		if (voiceError == null && channelPerms != null && !channelPerms.has('Speak') && !channelPerms.has('Administrator')) {
-			voiceError = '参加しましたが、Botに「発言」権限が無いためMix音声を送信できません。';
-		}
 		logger.info('Discord bot joined voice channel');
 		return {ok: true, data: getDiscordBotState()};
 	} catch (error) {
@@ -1867,6 +2069,7 @@ export function leaveDiscordVoice(): DiscordBotState {
 	botSelfDeaf = false;
 	botServerMute = false;
 	botServerDeaf = false;
+	botCanSpeak = true;
 	for (const stream of receiveStreams.values()) {
 		try { stream.destroy?.(); } catch { /* keep cleaning up */ }
 	}
@@ -1898,6 +2101,13 @@ export function setDiscordSending(enabled: unknown): DiscordActionResult<Discord
 		resetSending();
 		return {ok: false, error: voiceError ?? 'ボイスチャンネルに参加していません。先に参加してください。'};
 	}
+	const sendBlock = discordSendBlockReason();
+	if (sendBlock != null) {
+		// No false success: Discord would discard this audio.
+		resetSending();
+		voiceError = sendBlock;
+		return {ok: false, error: sendBlock};
+	}
 	try {
 		// Idle player (stopped after a long stall / error) cannot
 		// unpause: play a fresh resource. Paused resumes in place.
@@ -1908,11 +2118,13 @@ export function setDiscordSending(enabled: unknown): DiscordActionResult<Discord
 		} else if (status === 'paused' || status === 'autopaused') {
 			player.unpause();
 		}
-		// Prime 60 ms of silence so the consumer tick always finds
-		// a full 20 ms frame despite producer/consumer phase and
-		// jitter (see restartSendResource). Gate opens after, so
-		// real audio queues behind the prime, never interleaved.
-		pcmPush?.(Buffer.alloc(DISCORD_SEND_PRIME_BYTES));
+		// Prime only the deficit below 60 ms of silence so the
+		// consumer tick always finds a full 20 ms frame despite
+		// producer/consumer phase and jitter. A stream already
+		// holding audio gets no fresh silence hole. Gate opens
+		// after, so real audio queues behind the prime.
+		const primeBytes = discordSendPrimeBytes(sendBacklogBytes?.() ?? 0);
+		if (primeBytes > 0) pcmPush?.(Buffer.alloc(primeBytes));
 		sending = true;
 	} catch (error) {
 		resetSending();
@@ -1957,8 +2169,8 @@ export async function sendDiscordMessage(
 
 /**
  * Recent messages in a text channel. Needs Read Message History
- * permission; bodies may be empty without the privileged
- * MessageContent intent, which we do not request (see header).
+ * permission; bodies may be empty when the MessageContent intent
+ * was not approved (state.messageContentEnabled reports which).
  */
 async function listDiscordMessagesUncached(
 	channelId: unknown,
@@ -1967,7 +2179,7 @@ async function listDiscordMessagesUncached(
 	const active = requireClient<Array<DiscordMessageInfo>>();
 	if (!('guilds' in active)) return active;
 	if (!isSnowflake(channelId)) return {ok: false, error: 'テキストチャンネルを選択してください。'};
-	const capped = Math.max(1, Math.min(50, typeof limit === 'number' && Number.isFinite(limit) ? Math.floor(limit) : 20));
+	const capped = normalizeDiscordMessageLimit(limit);
 	try {
 		const channel = await resolveChannel(active, channelId);
 		if (channel == null || channel.messages == null) {
@@ -2183,6 +2395,13 @@ export function setDiscordReceiving(enabled: unknown): DiscordActionResult<Disco
 	if (connection == null && enabled === true) {
 		return {ok: false, error: 'ボイスチャンネルに参加していません。先に参加してください。'};
 	}
+	if (enabled === true) {
+		const receiveBlock = discordReceiveBlockReason();
+		if (receiveBlock != null) {
+			voiceError = receiveBlock;
+			return {ok: false, error: receiveBlock};
+		}
+	}
 	receiving = enabled === true;
 	if (!receiving) {
 		for (const stream of receiveStreams.values()) {
@@ -2300,9 +2519,16 @@ export async function performDiscordAction(
 					const denied = missingPermission(guild, 'ManageMessages', channel);
 					if (denied) return denied;
 				}
-				if (action === 'message-delete') await message.delete?.();
-				else if (action === 'message-pin') await message.pin?.(reason);
-				else await message.unpin?.(reason);
+				if (action === 'message-delete') {
+					if (message.delete == null) return missingMethod('メッセージ削除');
+					await message.delete();
+				} else if (action === 'message-pin') {
+					if (message.pin == null) return missingMethod('ピン留め');
+					await message.pin(reason);
+				} else {
+					if (message.unpin == null) return missingMethod('ピン解除');
+					await message.unpin(reason);
+				}
 				if (channelId != null) discordCache.invalidate(`messages:${channelId}:`);
 				return {ok: true, data: {messageId: message.id}};
 			}
@@ -2325,7 +2551,10 @@ export async function performDiscordAction(
 					emoji = emojiName;
 				}
 				if (emoji == null) return {ok: false, error: 'リアクション絵文字を選択してください。'};
-				if (action === 'message-react') await message.react?.(emoji);
+				if (action === 'message-react') {
+					if (message.react == null) return missingMethod('リアクション');
+					await message.react(emoji);
+				}
 				else {
 					const reactions = message.reactions as unknown as {cache?: Map<string, {users?: {remove?: (id: string) => Promise<unknown>}}> } | undefined;
 					const key = emojiId ?? emojiName!;
@@ -2346,16 +2575,23 @@ export async function performDiscordAction(
 				if (payloadId(payload, 'messageId') != null) {
 					const message = await fetchMessage();
 					if (!('id' in message)) return message;
-					const thread = await message.startThread?.({name, autoArchiveDuration: 1440, reason});
+					if (message.startThread == null) return missingMethod('スレッド作成');
+					const thread = await message.startThread({name, autoArchiveDuration: 1440, reason});
+					if (thread == null || typeof thread.id !== 'string' || thread.id === '') {
+						return missingMethod('スレッド作成');
+					}
 					discordCache.invalidate(`channels:${guildId}`);
 					if (channelId != null) discordCache.invalidate(`messages:${channelId}:`);
-					return {ok: true, data: {threadId: thread?.id ?? null, name}};
+					return {ok: true, data: {threadId: thread.id, name}};
 				}
 				const target = needChannel();
 				if (!('id' in target) || target.threads == null) {
 					return {ok: false, error: 'スレッドを作れるテキストチャンネルを選択してください。'};
 				}
 				const thread = await target.threads.create({name, autoArchiveDuration: 1440, reason});
+				if (thread == null || typeof thread.id !== 'string' || thread.id === '') {
+					return missingMethod('スレッド作成');
+				}
 				discordCache.invalidate(`channels:${guildId}`);
 				discordCache.invalidate(`overview:${guildId}:`);
 				return {ok: true, data: {threadId: thread.id, name}};
@@ -2371,16 +2607,20 @@ export async function performDiscordAction(
 				if (!('id' in member)) return member;
 				const blocked = hierarchyGuard(guild, member);
 				if (blocked) return blocked;
-				if (action === 'member-kick') await member.kick?.(reason);
-				else if (action === 'member-ban') {
+				if (action === 'member-kick') {
+					if (member.kick == null) return missingMethod('キック');
+					await member.kick(reason);
+				} else if (action === 'member-ban') {
+					if (member.ban == null) return missingMethod('BAN');
 					const days = payloadNumber(payload, 'deleteMessageDays') ?? 0;
-					await member.ban?.({reason, deleteMessageSeconds: Math.max(0, Math.min(7, days)) * 86400});
+					await member.ban({reason, deleteMessageSeconds: Math.max(0, Math.min(7, days)) * 86400});
 				} else {
 					const minutes = payloadNumber(payload, 'minutes');
 					if (minutes == null || minutes < 0 || minutes > 28 * 24 * 60) {
 						return {ok: false, error: 'タイムアウトは0（解除）〜40320分（28日）で指定してください。'};
 					}
-					await member.timeout?.(minutes === 0 ? null : minutes * 60000, reason);
+					if (member.timeout == null) return missingMethod('タイムアウト');
+					await member.timeout(minutes === 0 ? null : minutes * 60000, reason);
 				}
 				invalidateMembers(guildId);
 				discordCache.invalidate(`overview:${guildId}:`);
@@ -2407,8 +2647,13 @@ export async function performDiscordAction(
 						error: 'そのロールはBotの最上位ロール以上です。Discord側でBotのロールを上げてください。',
 					};
 				}
-				if (action === 'role-add') await member.roles?.add(role.id, reason);
-				else await member.roles?.remove(role.id, reason);
+				if (action === 'role-add') {
+					if (member.roles?.add == null) return missingMethod('ロール付与');
+					await member.roles.add(role.id, reason);
+				} else {
+					if (member.roles?.remove == null) return missingMethod('ロール剥奪');
+					await member.roles.remove(role.id, reason);
+				}
 				invalidateMembers(guildId);
 				discordCache.invalidate(`overview:${guildId}:`);
 				return {ok: true, data: {memberId: member.id, roleId: role.id}};
@@ -2441,11 +2686,20 @@ export async function performDiscordAction(
 					return {ok: false, error: '低速モードは0〜21600秒で指定してください。'};
 				}
 				const name = payloadText(payload, 'name', 100);
-				if (name != null) await target.setName?.(name, reason);
 				const topic = typeof payload.topic === 'string' ? payload.topic.slice(0, 1024) : null;
-				if (topic != null && target.type === 0) await target.setTopic?.(topic, reason);
+				const applyTopic = topic != null && target.type === 0;
+				if (name == null && !applyTopic && slowmode == null) {
+					return {ok: false, error: '変更する項目（名前・トピック・低速モード）を指定してください。'};
+				}
+				// Verify every needed method exists before mutating,
+				// so a dead action cannot half-apply then report ok.
+				if (name != null && target.setName == null) return missingMethod('チャンネル名変更');
+				if (applyTopic && target.setTopic == null) return missingMethod('トピック変更');
+				if (slowmode != null && target.setRateLimitPerUser == null) return missingMethod('低速モード変更');
+				if (name != null) await target.setName!(name, reason);
+				if (applyTopic) await target.setTopic!(topic, reason);
 				if (slowmode != null) {
-					await target.setRateLimitPerUser?.(Math.floor(slowmode), reason);
+					await target.setRateLimitPerUser!(Math.floor(slowmode), reason);
 				}
 				discordCache.invalidate(`channels:${guildId}`);
 				discordCache.invalidate(`overview:${guildId}:`);
@@ -2456,7 +2710,8 @@ export async function performDiscordAction(
 				if (!('id' in target)) return target;
 				const denied = missingPermission(guild, 'ManageChannels', target);
 				if (denied) return denied;
-				await target.delete?.(reason);
+				if (target.delete == null) return missingMethod('チャンネル削除');
+				await target.delete(reason);
 				discordCache.invalidate(`channels:${guildId}`);
 				discordCache.invalidate(`overview:${guildId}:`);
 				discordCache.invalidate(`messages:${target.id}:`);
@@ -2503,7 +2758,8 @@ export async function performDiscordAction(
 				const hooks = await guild.fetchWebhooks();
 				const hook = [...hooks.values()].find((entry) => entry.id === webhookId);
 				if (hook == null) return {ok: false, error: 'ウェブフックが見つかりません。'};
-				await hook.delete?.(reason);
+				if (hook.delete == null) return missingMethod('ウェブフック削除');
+				await hook.delete(reason);
 				discordCache.invalidate(`overview:${guildId}:`);
 				return {ok: true, data: {webhookId}};
 			}
@@ -2530,11 +2786,14 @@ export async function performDiscordAction(
 					) {
 						return {ok: false, error: '移動先はこのサーバーのボイスチャンネルを選択してください。'};
 					}
-					await member.voice.setChannel?.(destination, reason);
+					if (member.voice.setChannel == null) return missingMethod('メンバー移動');
+					await member.voice.setChannel(destination, reason);
 				} else if (action === 'member-disconnect') {
-					await member.voice.disconnect?.(reason);
+					if (member.voice.disconnect == null) return missingMethod('メンバー切断');
+					await member.voice.disconnect(reason);
 				} else {
-					await member.voice.setMute?.(payload.muted === true, reason);
+					if (member.voice.setMute == null) return missingMethod('サーバーミュート');
+					await member.voice.setMute(payload.muted === true, reason);
 				}
 				invalidateMembers(guildId);
 				return {ok: true, data: {memberId: member.id}};
@@ -2578,6 +2837,8 @@ export async function performDiscordAction(
 /** Full disconnect: leave voice and log out. Fluxer call is untouched. */
 export function disconnectDiscordBot(): void {
 	sessionGeneration += 1;
+	memberIntentEnabled = false;
+	messageContentIntentEnabled = false;
 	loginInFlight = null;
 	discordCache.invalidate();
 	memberRosterCache.invalidate();
