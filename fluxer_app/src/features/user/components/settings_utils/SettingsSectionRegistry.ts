@@ -55,14 +55,11 @@ function isSectionVisible(section: SectionDefinition): boolean {
 	return !section.isVisible || section.isVisible();
 }
 
-const STANDARD_AV_SECTION_IDS = new Set(['audio', 'video', 'in-call-behavior']);
-
 function sectionMatchesTab(section: SectionDefinition, tabType: UserSettingsTabType): boolean {
-	if (section.tabType === tabType) return true;
-	// Standard audio/video sections are registered under the studio tab
-	// (their desktop home) but must also resolve under the legacy
-	// voice_video tab where studio is unavailable (web/mobile).
-	return tabType === 'voice_video' && section.tabType === 'studio' && STANDARD_AV_SECTION_IDS.has(section.id);
+	// One entry only: standard audio/video sections are registered
+	// under the studio tab on every platform (non-desktop renders
+	// the standard sections inside it).
+	return section.tabType === tabType;
 }
 
 function toSettingsSectionConfig(section: SectionDefinition, i18n: I18n): SettingsSectionConfig {
