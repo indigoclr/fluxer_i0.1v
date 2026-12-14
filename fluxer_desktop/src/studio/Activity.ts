@@ -24,6 +24,8 @@ export interface ActivityState {
 	readonly liveSharing: boolean;
 	readonly discordSending: boolean;
 	readonly studioUiVisible: boolean;
+	/** Mic test monitoring the final (post-chain/mixer) output. */
+	readonly micTestMonitor?: boolean;
 }
 
 export interface PowerPlan {
@@ -42,14 +44,15 @@ export const IDLE_ACTIVITY: ActivityState = {
 	liveSharing: false,
 	discordSending: false,
 	studioUiVisible: false,
+	micTestMonitor: false,
 };
 
 export function powerPlanFor(activity: ActivityState): PowerPlan {
 	const sharing = activity.liveSharing || activity.discordSending;
 	return {
-		vst3Active: activity.inCall || activity.studioUiVisible,
-		voiceFxActive: activity.inCall || activity.studioUiVisible,
-		dawCaptureActive: sharing || activity.studioUiVisible,
+		vst3Active: activity.inCall || activity.studioUiVisible || activity.micTestMonitor === true,
+		voiceFxActive: activity.inCall || activity.studioUiVisible || activity.micTestMonitor === true,
+		dawCaptureActive: sharing || activity.studioUiVisible || activity.micTestMonitor === true,
 		sceneCompositingActive: activity.liveSharing,
 		discordAdapterActive: activity.discordSending,
 		meterFps: activity.studioUiVisible ? (activity.inCall || sharing ? 30 : 5) : 0,
@@ -130,7 +133,7 @@ export class PowerManager {
  * 2026-12-14: nothing reported inCall on voice connect at all, and
  * all surfaces shared one flat flag set.)
  */
-export type ActivitySource = 'voice' | 'mixer' | 'settings' | 'test' | 'discord' | 'share' | 'screen' | 'legacy';
+export type ActivitySource = 'voice' | 'mixer' | 'settings' | 'test' | 'discord' | 'share' | 'screen' | 'mic-test' | 'legacy';
 
 export interface ActivityReport extends Partial<ActivityState> {
 	readonly source?: string;
@@ -148,6 +151,7 @@ export class ActivityAggregator {
 	/** Real screen share live (renderer, source 'screen'). */
 	private screenLiveSharing = false;
 	private discordSending = false;
+	private micTestMonitor = false;
 	private readonly uiVisibleBySource = new Map<ActivitySource, boolean>();
 
 	public get state(): ActivityState {
@@ -156,6 +160,7 @@ export class ActivityAggregator {
 			liveSharing: this.liveSharing || this.shareLiveSharing || this.screenLiveSharing,
 			discordSending: this.discordSending,
 			studioUiVisible: [...this.uiVisibleBySource.values()].some(Boolean),
+			micTestMonitor: this.micTestMonitor,
 		};
 	}
 
@@ -168,6 +173,7 @@ export class ActivityAggregator {
 		if (this.shareLiveSharing) sources.push('audio-share');
 		if (this.screenLiveSharing) sources.push('screen-share');
 		if (this.discordSending) sources.push('discord');
+		if (this.micTestMonitor) sources.push('mic-test');
 		for (const [source, visible] of this.uiVisibleBySource) {
 			if (visible) sources.push(`ui:${source}`);
 		}
@@ -193,6 +199,9 @@ export class ActivityAggregator {
 				// Real screen-share publish state; independent of the
 				// audio-share slot and manual test toggles.
 				if (typeof report.liveSharing === 'boolean') this.screenLiveSharing = report.liveSharing;
+				break;
+			case 'mic-test':
+				if (typeof report.micTestMonitor === 'boolean') this.micTestMonitor = report.micTestMonitor;
 				break;
 			case 'discord':
 				if (typeof report.discordSending === 'boolean') this.discordSending = report.discordSending;
@@ -231,6 +240,7 @@ export class ActivityAggregator {
 		this.shareLiveSharing = false;
 		this.screenLiveSharing = false;
 		this.discordSending = false;
+		this.micTestMonitor = false;
 		this.uiVisibleBySource.clear();
 		return this.state;
 	}
