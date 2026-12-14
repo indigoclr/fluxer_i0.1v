@@ -29,7 +29,7 @@
 
 #![cfg(windows)]
 
-use crate::capture::{CaptureKind, EventSink, Ring};
+use crate::capture::{CaptureKind, EventSink, Ring, CAPTURE_RING_TARGET_FRAMES, CAPTURE_RING_TRIM_FRAMES};
 use crate::dsp::{DriftController, Resampler};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -41,7 +41,9 @@ const WAVE_FORMAT_PCM: u16 = 0x0001;
 const WAVE_FORMAT_IEEE_FLOAT: u16 = 0x0003;
 const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
 use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED};
-use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+use windows::Win32::System::Threading::{
+    AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW, CreateEventW, WaitForSingleObject,
+};
 use windows::Win32::System::Variant::VT_BLOB;
 
 struct Format {
@@ -265,78 +267,185 @@ fn classify_capture_error(error: &windows::core::Error) -> (&'static str, &'stat
     }
 }
 
-fn open_client(kind: &CaptureKind, event_callback: bool) -> WinResult<(IAudioClient, Format, usize)> {
-    let event_flag = if event_callback { AUDCLNT_STREAMFLAGS_EVENTCALLBACK } else { 0 };
-    unsafe {
-        match kind {
-            CaptureKind::ProcessLoopback { target_process_id, exclude_tree } => {
-                let client = activate_process_loopback(*target_process_id, *exclude_tree)?;
-                // Process loopback has no mix format; request 48 kHz float stereo.
-                let format = WAVEFORMATEX {
-                    wFormatTag: WAVE_FORMAT_IEEE_FLOAT,
-                    nChannels: 2,
-                    nSamplesPerSec: 48_000,
-                    nAvgBytesPerSec: 48_000 * 8,
-                    nBlockAlign: 8,
-                    wBitsPerSample: 32,
-                    cbSize: 0,
-                };
-                client.Initialize(
-                    AUDCLNT_SHAREMODE_SHARED,
-                    AUDCLNT_STREAMFLAGS_LOOPBACK
-                        | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
-                        | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY
-                        | event_flag,
-                    200_000,
-                    0,
-                    &format,
-                    None,
-                )?;
-                Ok((
-                    client,
-                    Format { channels: 2, sample_rate: 48_000, bits: 32, is_float: true, block_align: 8 },
-                    0,
-                ))
-            }
-            CaptureKind::Endpoint { device_id, channel_pair_start } => {
-                let enumerator: IMMDeviceEnumerator =
-                    CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-                let device = match device_id {
-                    Some(id) => enumerator.GetDevice(&HSTRING::from(id.as_str()))?,
-                    None => enumerator.GetDefaultAudioEndpoint(eCapture, eConsole)?,
-                };
-                let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
-                let mix = client.GetMixFormat()?;
-                let format = parse_format(mix).ok_or_else(windows::core::Error::from_win32)?;
-                let init = client.Initialize(AUDCLNT_SHAREMODE_SHARED, event_flag, 200_000, 0, mix, None);
-                CoTaskMemFree(Some(mix as *const _));
-                init?;
-                Ok((client, format, *channel_pair_start))
-            }
-            CaptureKind::RenderLoopback { device_id } => {
-                let enumerator: IMMDeviceEnumerator =
-                    CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-                let device = match device_id {
-                    Some(id) => enumerator.GetDevice(&HSTRING::from(id.as_str()))?,
-                    None => enumerator.GetDefaultAudioEndpoint(eRender, eConsole)?,
-                };
-                let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
-                let mix = client.GetMixFormat()?;
-                let format = parse_format(mix).ok_or_else(windows::core::Error::from_win32)?;
-                let init = client.Initialize(
-                    AUDCLNT_SHAREMODE_SHARED,
-                    AUDCLNT_STREAMFLAGS_LOOPBACK | event_flag,
-                    200_000,
-                    0,
-                    mix,
-                    None,
-                );
-                CoTaskMemFree(Some(mix as *const _));
-                init?;
-                Ok((client, format, 0))
+/// One activated (not yet initialized) WASAPI client plus everything
+/// initialization needs. `free_ptr` is the CoTaskMem mix format to
+/// release after Initialize; `owned_format` keeps the stack format
+/// for process loopback alive until then.
+struct ActivatedClient {
+    client: IAudioClient,
+    format: Format,
+    pair_start: usize,
+    flags: u32,
+    format_ptr: *const WAVEFORMATEX,
+    free_ptr: Option<*mut WAVEFORMATEX>,
+    owned_format: Option<Box<WAVEFORMATEX>>,
+}
+
+impl ActivatedClient {
+    fn finish(self) -> (IAudioClient, Format, usize) {
+        if let Some(ptr) = self.free_ptr {
+            unsafe {
+                CoTaskMemFree(Some(ptr as *const _));
             }
         }
+        (self.client, self.format, self.pair_start)
     }
+}
+
+/// Low-latency shared stream (IAudioClient3, Windows 10+): ask the
+/// engine for a ~5 ms period instead of the 10 ms shared default.
+/// Still SHARED mode: no exclusive steal from a running DAW, no
+/// device rate change. Any failure (old OS, loopback flag rejected,
+/// non-mix format) returns false and the caller re-activates a
+/// fresh client for the classic Initialize path, so this can only
+/// ever reduce latency, never break capture.
+fn try_low_latency_stream(activated: &ActivatedClient) -> bool {
+    unsafe {
+        let Ok(client3) = activated.client.cast::<IAudioClient3>() else {
+            return false;
+        };
+        let (mut default_period, mut fundamental, mut min_period, mut max_period) =
+            (0u32, 0u32, 0u32, 0u32);
+        if client3
+            .GetSharedModeEnginePeriod(
+                activated.format_ptr,
+                &mut default_period,
+                &mut fundamental,
+                &mut min_period,
+                &mut max_period,
+            )
+            .is_err()
+            || default_period == 0
+        {
+            return false;
+        }
+        // ~5 ms floor: below that, wakeup cost and driver glitch
+        // risk rise faster than the latency win, especially with a
+        // DAW sharing the machine.
+        let target = (activated.format.sample_rate / 200).max(1);
+        if default_period <= target {
+            return false; // already at/below the floor
+        }
+        let fundamental = fundamental.max(1);
+        let period = target
+            .div_ceil(fundamental)
+            .saturating_mul(fundamental)
+            .clamp(min_period.max(1), max_period.max(min_period.max(1)));
+        if period >= default_period {
+            return false;
+        }
+        client3
+            .InitializeSharedAudioStream(activated.flags, period, activated.format_ptr, None)
+            .is_ok()
+    }
+}
+
+fn open_client(kind: &CaptureKind, event_callback: bool) -> WinResult<(IAudioClient, Format, usize)> {
+    let event_flag = if event_callback { AUDCLNT_STREAMFLAGS_EVENTCALLBACK } else { 0 };
+    // Activation is repeatable: a failed low-latency attempt leaves
+    // the client unusable, so the classic path activates afresh.
+    let activate = || -> WinResult<ActivatedClient> {
+        unsafe {
+            match kind {
+                CaptureKind::ProcessLoopback { target_process_id, exclude_tree } => {
+                    let client = activate_process_loopback(*target_process_id, *exclude_tree)?;
+                    // Process loopback has no mix format; request 48 kHz float stereo.
+                    let format = Box::new(WAVEFORMATEX {
+                        wFormatTag: WAVE_FORMAT_IEEE_FLOAT,
+                        nChannels: 2,
+                        nSamplesPerSec: 48_000,
+                        nAvgBytesPerSec: 48_000 * 8,
+                        nBlockAlign: 8,
+                        wBitsPerSample: 32,
+                        cbSize: 0,
+                    });
+                    let format_ptr = &*format as *const WAVEFORMATEX;
+                    Ok(ActivatedClient {
+                        client,
+                        format: Format { channels: 2, sample_rate: 48_000, bits: 32, is_float: true, block_align: 8 },
+                        pair_start: 0,
+                        flags: AUDCLNT_STREAMFLAGS_LOOPBACK
+                            | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
+                            | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY
+                            | event_flag,
+                        format_ptr,
+                        free_ptr: None,
+                        owned_format: Some(format),
+                    })
+                }
+                CaptureKind::Endpoint { device_id, channel_pair_start } => {
+                    let enumerator: IMMDeviceEnumerator =
+                        CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+                    let device = match device_id {
+                        Some(id) => enumerator.GetDevice(&HSTRING::from(id.as_str()))?,
+                        None => enumerator.GetDefaultAudioEndpoint(eCapture, eConsole)?,
+                    };
+                    let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
+                    let mix = client.GetMixFormat()?;
+                    let Some(format) = parse_format(mix) else {
+                        CoTaskMemFree(Some(mix as *const _));
+                        return Err(windows::core::Error::from_win32());
+                    };
+                    Ok(ActivatedClient {
+                        client,
+                        format,
+                        pair_start: *channel_pair_start,
+                        flags: event_flag,
+                        format_ptr: mix,
+                        free_ptr: Some(mix),
+                        owned_format: None,
+                    })
+                }
+                CaptureKind::RenderLoopback { device_id } => {
+                    let enumerator: IMMDeviceEnumerator =
+                        CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+                    let device = match device_id {
+                        Some(id) => enumerator.GetDevice(&HSTRING::from(id.as_str()))?,
+                        None => enumerator.GetDefaultAudioEndpoint(eRender, eConsole)?,
+                    };
+                    let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
+                    let mix = client.GetMixFormat()?;
+                    let Some(format) = parse_format(mix) else {
+                        CoTaskMemFree(Some(mix as *const _));
+                        return Err(windows::core::Error::from_win32());
+                    };
+                    Ok(ActivatedClient {
+                        client,
+                        format,
+                        pair_start: 0,
+                        flags: AUDCLNT_STREAMFLAGS_LOOPBACK | event_flag,
+                        format_ptr: mix,
+                        free_ptr: Some(mix),
+                        owned_format: None,
+                    })
+                }
+            }
+        }
+    };
+    if event_callback {
+        let activated = activate()?;
+        if try_low_latency_stream(&activated) {
+            return Ok(activated.finish());
+        }
+        drop(activated.finish());
+    }
+    let activated = activate()?;
+    let init = unsafe {
+        activated.client.Initialize(
+            AUDCLNT_SHAREMODE_SHARED,
+            activated.flags,
+            // 20 ms buffer = 2 shared periods of headroom. Buffer
+            // duration is headroom, not standing latency: packets
+            // are period-sized and drained on the event.
+            200_000,
+            0,
+            activated.format_ptr,
+            None,
+        )
+    };
+    let opened = activated.finish();
+    init?;
+    Ok(opened)
 }
 
 pub fn run_capture(
@@ -349,6 +458,13 @@ pub fn run_capture(
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
+    // MMCSS "Pro Audio": capture wakeups must not queue behind UI /
+    // DAW background work; scheduling delay here is directly
+    // audible as ring underrun or added standing latency.
+    let mut mmcss_index = 0u32;
+    let mmcss = unsafe {
+        AvSetMmThreadCharacteristicsW(windows::core::w!("Pro Audio"), &mut mmcss_index).ok()
+    };
     let mut backoff_ms = 250u64;
     let mut last_error_message = String::new();
     while !stop.load(Ordering::SeqCst) {
@@ -388,6 +504,11 @@ pub fn run_capture(
             }
         }
     }
+    if let Some(handle) = mmcss {
+        unsafe {
+            let _ = AvRevertMmThreadCharacteristics(handle);
+        }
+    }
     unsafe {
         CoUninitialize();
     }
@@ -422,10 +543,12 @@ fn capture_once(kind: &CaptureKind, ring: &Arc<Ring>, stop: &Arc<AtomicBool>) ->
         let capture: IAudioCaptureClient = client.GetService()?;
         client.Start()?;
         let mut resampler = Resampler::new(format.sample_rate);
-        // Clock-drift correction: target ~20 ms of ring fill. The
-        // capture clock and the engine tick drift apart; without
-        // this the ring periodically drops or zero-fills (clicks).
-        let mut drift = DriftController::new(960);
+        // Clock-drift correction: target 10 ms trough ring fill
+        // (~15 ms mean standing latency with 10 ms packets; was
+        // 20 ms trough / ~25 ms mean). The capture clock and the
+        // engine tick drift apart; without this the ring
+        // periodically drops or zero-fills (clicks).
+        let mut drift = DriftController::new(CAPTURE_RING_TARGET_FRAMES);
         let mut raw: Vec<f32> = Vec::with_capacity(8192);
         let mut resampled: Vec<f32> = Vec::with_capacity(8192);
         let result = (|| -> WinResult<()> {
@@ -457,6 +580,13 @@ fn capture_once(kind: &CaptureKind, ring: &Arc<Ring>, stop: &Arc<AtomicBool>) ->
                         resampler.process(&raw, format.channels, pair_start, &mut resampled);
                         if !resampled.is_empty() {
                             ring.push(&resampled);
+                            // Bound standing latency: after any
+                            // stall the backlog is dropped oldest-
+                            // first instead of played out late for
+                            // the rest of the call. Large-period
+                            // devices keep 2 packets of headroom.
+                            let packet_frames = resampled.len() / 2;
+                            ring.trim_to_frames(CAPTURE_RING_TRIM_FRAMES.max(packet_frames * 2));
                         }
                     }
                     capture.ReleaseBuffer(frames)?;
