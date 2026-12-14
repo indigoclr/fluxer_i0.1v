@@ -35,9 +35,9 @@ import {useCallback, useEffect, useId, useRef, useState} from 'react';
  *
  * Migrated 1:1 from the retired separate Electron studio window
  * (fluxer_desktop/src/main/StudioWindow.ts): engine status / silence /
- * latency, self-test + stereo test, DAW output share inputs,
+ * latency, self-test + stereo test, generic mixer-input settings,
  * mixer-wide settings only (strip/routing/insert editing lives in
- * the mixer panel), shared-input settings, direct-input-only insert chain (built-in + VST3; DAW/app/bus/master have no processing),
+ * the mixer panel), direct-input-only insert chain (built-in + VST3; mixer-input/app/bus/master have no processing),
  * call-test (feature enable) panel, audio/publish + video quality
  * + track assignment settings, Discord Bot and portable status.
  *
@@ -62,6 +62,9 @@ interface StudioSource {
 	trackName: string;
 	/** Capture device label only. */
 	deviceName?: string | null;
+	inputKind?: string;
+	inputGroup?: string;
+	targetProcessId?: number | null;
 	targetProcessName?: string | null;
 	trackEnabled: boolean;
 }
@@ -74,10 +77,7 @@ interface ChannelStrip {
 	pan: number;
 	panLeft?: number;
 	panRight?: number;
-	legacyPanDepthDb?: number;
 	preampPercent?: number;
-	legacyOutputPreampPercent?: number;
-	legacyGroupId?: string | null;
 	soloSafe?: boolean;
 	color?: string | null;
 	inactive?: boolean;
@@ -92,10 +92,8 @@ interface StereoBus {
 	pan: number;
 	panLeft?: number;
 	panRight?: number;
-	legacyPanDepthDb?: number;
 	soloSafe?: boolean;
 	preampPercent?: number;
-	legacyOutputPreampPercent?: number;
 	color?: string | null;
 	inactive?: boolean;
 }
@@ -106,7 +104,6 @@ interface Route {
 	toId: string;
 	enabled: boolean;
 	gainDb: number;
-	legacyPreFader?: boolean;
 	followMainPan?: boolean;
 	pan?: number;
 	muted?: boolean;
@@ -131,31 +128,17 @@ interface Vst3Slot {
 }
 
 interface StudioSettings {
-	/** Legacy, preserved only; never generated. */
-	deviceSampleRate?: 'auto' | 44100 | 48000 | 96000;
 	latencyCompensationMs: number;
-	dawChannelPairStart: number;
 	masterGainDb: number;
 	masterMuted: boolean;
-	/** Removed master pan, migration backup only (never applied). */
-	legacyMasterPan?: number;
 	masterSoloSafe: boolean;
-	legacyMasterOutputPreampPercent?: number;
 	voiceInputChannel?: 'left' | 'right' | 'stereo';
-	mixerShowInserts?: boolean;
-	mixerShowSends?: boolean;
-	mixerShowIo?: boolean;
-	mixerShowState?: boolean;
 	mixerNarrow: boolean;
-	legacyMixerMeterMode?: 'pre' | 'post';
 	mixerPeakHold: '3s' | 'infinite' | 'none';
 	mixerPanelHeightPx?: number;
 	mixerBottomCollapsed?: boolean;
 	mixerWideMeters?: boolean;
-	mixerWindowConfigs?: Array<unknown>;
 	panDepthDb?: number;
-	legacyMixerVcaGainDb?: Record<string, number>;
-	legacyMixerVcaOffsetMigrated?: boolean;
 	mixerFrozenInsertEnabled?: Record<string, boolean> | null;
 	mixerPresets: Array<{name: string; stripsJson: string; mixerJson?: string}>;
 	screenShareRegionEnabled: boolean;
@@ -166,23 +149,13 @@ interface StudioSettings {
 	screenShareRegionDisplayId?: string | null;
 	screenShareRegionScaleFactor?: number;
 	screenShareRegionNormalized?: {x: number; y: number; width: number; height: number} | null;
-	/** Legacy mirror, preserved only; never generated. */
-	screenShareAppAudio?: boolean;
 	audioShareEnabled: boolean;
 	/** Designated output shared as screen share without video. */
 	audioShareOutput?: {name: string; [key: string]: unknown} | null;
-	audioShareDestination: 'fluxer' | 'discord' | 'both';
-	audioShareTrackName: string;
 	/** Low-spec quality tier (mirror fluxer_desktop/src/studio/Types.ts; optional for old profiles). */
 	qualityTier?: 'auto' | 'high' | 'balanced' | 'low' | 'minimum';
 	qualityTierLocked?: boolean;
 	heavyEffectsOff?: boolean;
-	detectedCores?: number;
-	detectedRamGB?: number;
-	detectedGpu?: string;
-	detectedHwEncoder?: boolean;
-	machineDetected?: boolean;
-	currentTierReason?: string;
 	pluginEditorAlwaysOnTop?: boolean;
 	pluginEditorPositions?: Record<string, {x: number; y: number}>;
 }
@@ -216,19 +189,8 @@ interface StudioProfile {
 	masterInserts?: Array<Vst3Slot>;
 	voiceFx: {
 		inputDeviceId?: string | null;
-		processors?: Array<{id: string; kind: string; enabled: boolean; params: Record<string, number>}>;
 		vst3Slots: Array<Vst3Slot>;
-		legacyDryWet?: number;
 		bypassed: boolean;
-	};
-	dawShare: {
-		inputKind: string;
-		deviceId: string | null;
-		inputDeviceIds: Array<string>;
-		channelPair: [number, number];
-		targetProcessId?: number | null;
-		targetProcessName?: string | null;
-		inputs?: Array<unknown>;
 	};
 	discord: {
 		applicationId: string | null;
@@ -242,27 +204,6 @@ interface StudioProfile {
 	sampleRate?: number;
 	vst3Blacklist: Array<string>;
 	settings: StudioSettings;
-}
-
-interface ClassifiedEndpoint {
-	id: string;
-	name: string;
-	channels?: number;
-	hearsExclusiveDaw?: boolean;
-	note?: string;
-	/** capture = 入力デバイス, render-loopback = 出力デバイスのループバック,
-	 * process-loopback = アプリ出力 (DAW app via WASAPI process loopback). */
-	group?: 'capture' | 'render-loopback' | 'process-loopback';
-	targetProcessId?: number | null;
-	targetProcessName?: string | null;
-	[key: string]: unknown;
-}
-
-interface ShareInputLists {
-	capture: Array<ClassifiedEndpoint>;
-	render: Array<ClassifiedEndpoint>;
-	processes: Array<ClassifiedEndpoint>;
-	error: string | null;
 }
 
 interface FoundPlugin {
@@ -302,7 +243,7 @@ interface EngineStatus {
 		tickLateMs?: number;
 		captureRingMs?: number;
 		captureRingMicMs?: number;
-		captureRingDawMs?: number;
+		captureRingInputMs?: number;
 		engineProcessMsMax?: number;
 	} | null;
 	/** Measured 1 Hz capture/engine diagnostics (independent of meters). */
@@ -310,7 +251,7 @@ interface EngineStatus {
 		tickLateMs: number;
 		captureRingMs: number;
 		captureRingMicMs: number;
-		captureRingDawMs: number;
+		captureRingInputMs: number;
 		engineProcessMsMax: number;
 	} | null;
 	droppedPcmFrames?: number;
@@ -347,7 +288,7 @@ interface EngineStatus {
 
 interface PowerPlan {
 	vst3Active: boolean;
-	dawCaptureActive: boolean;
+	inputCaptureActive: boolean;
 	meterFps: number;
 	/** Main-process quality controller output (the only controller). */
 	quality?: {
@@ -380,9 +321,6 @@ interface FluxerStudioApi {
 	getProfile(): Promise<{profile: StudioProfile} | StudioProfile>;
 	saveProfile(profile: StudioProfile): Promise<SaveResult>;
 	updateProfile?(patch: unknown): Promise<unknown>;
-	classifyEndpoints(endpoints: unknown): Promise<Array<ClassifiedEndpoint>>;
-	applyDawSharePreset(endpoint: unknown): Promise<{profile: StudioProfile}>;
-	applyInputs(endpoints: unknown): Promise<{profile: StudioProfile}>;
 	portableStatus(): Promise<{portable: boolean}>;
 	scanVst3(folders: Array<string>, force?: boolean): Promise<Array<FoundPlugin>>;
 	updateActivity(activity: unknown): Promise<PowerPlan>;
@@ -392,7 +330,6 @@ interface FluxerStudioApi {
 	selfTest(): Promise<{checks: Array<{name: string; ok: boolean; detail: string}>}>;
 	machineInfo(): Promise<MachineInfo>;
 	machineLoad(): Promise<MachineLoad>;
-	listShareInputs(): Promise<ShareInputLists>;
 }
 
 function getStudioApi(): FluxerStudioApi | null {
@@ -400,25 +337,14 @@ function getStudioApi(): FluxerStudioApi | null {
 	return (window as unknown as {fluxerStudio?: FluxerStudioApi}).fluxerStudio ?? null;
 }
 
-// Setup guides copied from fluxer_desktop/src/studio/WindowsAudio.ts and
-// DiscordSetup.ts (renderer cannot import desktop studio modules).
-const DAW_SHARE_SETUP_GUIDE_JA: ReadonlyArray<string> = [
-	'DAWで使用中のIF（ASIO）を確認。',
-	'ループバック有り: DAW出力（通常Out 1-2）をIFミキサーでループバック入力へ。',
-	'無し: 出力を空き入力へケーブルで戻す。仮想ケーブルは不使用。',
-	'下でループバック入力のステレオペアを選択。',
-	'または「アプリ出力／出力ループバック」でDAW出力を直接選択。',
-	'排他ASIOはWASAPIで取得不可。無音時はIFループバックへ。',
-	'処理は声のみ。DAWはミキサー操作のみ。',
-];
-
 const STUDIO_SEEN_KEY = 'fluxer-studio-tab-seen';
 
 // ---- Low-spec quality tiers ----
 // SINGLE CONTROLLER: the main process (QualityTier.ts +
 // AutoTierController in StudioIpc) resolves the effective tier and caps
 // video/meter values. This renderer only writes the user's tier
-// selection / lock / heavy-effects choice and detected machine facts,
+// selection / lock / heavy-effects choice (machine detection is
+// runtime state in main, never stored in the profile),
 // and displays main's effective tier from powerPlan().quality. It must
 // never sample load to degrade/recover, nor write video/meter fields:
 // two controllers used to fight over the same settings. The table below
@@ -700,10 +626,6 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 	const [selfTestRows, setSelfTestRows] = useState<Array<{name: string; ok: boolean; detail: string}> | null>(null);
 	const [stereoMeters, setStereoMeters] = useState<{leftDb: number; rightDb: number} | null>(null);
 	const [stereoLines, setStereoLines] = useState<Array<{text: string; ok?: boolean}> | null>(null);
-	// DAW inputs (three groups: capture / render loopback / app output)
-	const [endpoints, setEndpoints] = useState<Array<ClassifiedEndpoint>>([]);
-	const [shareListError, setShareListError] = useState<string | null>(null);
-	const [multiChecked, setMultiChecked] = useState<Array<boolean>>([]);
 	// Mixer presets
 	const [presetName, setPresetName] = useState('');
 	const [presetIndex, setPresetIndex] = useState(0);
@@ -719,6 +641,7 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 	const [dirty, setDirty] = useState(false);
 	const [savedText, setSavedText] = useState('');
 	const [machineNotice, setMachineNotice] = useState<string | null>(null);
+	const [machineInfoState, setMachineInfoState] = useState<MachineInfo | null>(null);
 	const [mainQuality, setMainQuality] = useState<PowerPlan['quality'] | null>(null);
 	const [loadSample, setLoadSample] = useState<MachineLoad | null>(null);
 	const detectStartedRef = useRef(false);
@@ -895,7 +818,7 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 				status.activity?.inCall, status.activity?.liveSharing, status.activity?.discordSending,
 				status.latency == null ? '' : [status.latency.totalMs, status.latency.path?.estimatedVoiceMs ?? 0, status.latency.path?.estimatedLiveMs ?? 0, status.latency.path?.captureRingMs ?? 0, status.latency.path?.compensationMs ?? 0, status.latency.path?.workletMs ?? 0].map((v) => Math.round(v)).join(','),
 				(status.latency?.slots ?? []).map((slot) => `${slot.slotId}:${slot.latencySamples ?? ''}:${slot.failed ? 1 : 0}:${slot.bypassed ? 1 : 0}`).join(','),
-				(() => { const d = status.latencyDiagnostics ?? lv; return d == null ? '' : [d.tickLateMs, d.captureRingMs, d.captureRingMicMs, d.captureRingDawMs, d.engineProcessMsMax].map((v) => (v == null ? '' : Math.round(v * 10))).join(','); })(),
+				(() => { const d = status.latencyDiagnostics ?? lv; return d == null ? '' : [d.tickLateMs, d.captureRingMs, d.captureRingMicMs, d.captureRingInputMs, d.engineProcessMsMax].map((v) => (v == null ? '' : Math.round(v * 10))).join(','); })(),
 				status.droppedPcmFrames ?? '',
 				getStudioLatencySnapshot().map((entry) => `${entry.path}:${entry.pcmIpcMs == null ? '' : Math.round(entry.pcmIpcMs)}:${entry.workletStandingMs == null ? '' : Math.round(entry.workletStandingMs)}:${entry.underrunFrames ?? ''}`).join(','),
 			].join('|');
@@ -1051,11 +974,11 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 	);
 	saveRef.current = saveProfileNow;
 
-	// ---- Low-spec quality tier: detection facts only ----
-	// Main resolves/applies the effective tier (single controller).
-	// Detection writes detected* facts; tier selection writes only
-	// qualityTier/lock/heavyEffectsOff. Video/meter fields are never
-	// written here.
+	// ---- Low-spec quality tier: runtime detection only ----
+	// Main resolves/applies the effective tier (single controller) and
+	// owns machine detection; this tab only displays the current PC
+	// and writes qualityTier/lock/heavyEffectsOff. Detection facts are
+	// never stored in the profile.
 	const detectMachine = useCallback(
 		async (initial: boolean): Promise<void> => {
 			if (!api) return;
@@ -1064,34 +987,27 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 				if (!info || !(info.cores > 0) || !(info.totalRamGB > 0)) {
 					throw new Error('検出結果が不正です');
 				}
-				update((draft) => {
-					draft.settings.detectedCores = info.cores;
-					draft.settings.detectedRamGB = info.totalRamGB;
-					draft.settings.detectedGpu = info.gpuName;
-					draft.settings.detectedHwEncoder = info.hwEncoder;
-					draft.settings.machineDetected = true;
-				});
+				setMachineInfoState(info);
 				setMachineNotice(
 					`このPCを検出しました: ${info.cpuModel}（${info.cores}コア） / RAM ${info.totalRamGB}GB / GPU ${info.gpuName} / HWエンコード ${
 						info.hwEncoder ? '有効' : '無効（ソフトウェア）'
 					}。${initial ? '有効ティアは自動で決まります。' : ''}`,
 				);
-				setMsg('low-spec', 'マシン検出を保存しました。');
 			} catch (error) {
 				setMsg('low-spec', `マシン検出に失敗しました: ${String(error)}。ティアは手動で選べます。`, false);
 			}
 		},
-		[api, setMsg, update],
+		[api, setMsg],
 	);
 	const detectMachineRef = useRef(detectMachine);
 	detectMachineRef.current = detectMachine;
 
-	// First load: detect once if never detected. Effective-tier display
-	// comes from main via powerPlan().quality (refreshEngine).
+	// First load: detect the current PC once (runtime only).
+	// Effective-tier display comes from main via powerPlan().quality.
 	useEffect(() => {
 		if (!profile || detectStartedRef.current) return;
 		detectStartedRef.current = true;
-		if (!profile.settings.machineDetected) void detectMachineRef.current(true);
+		void detectMachineRef.current(true);
 	}, [profile]);
 
 	useEffect(() => {
@@ -1342,40 +1258,6 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 		}
 	};
 
-	const scanEndpoints = async (): Promise<void> => {
-		// Engine enumeration gives real WASAPI ids for capture AND render
-		// (output) endpoints plus running apps, so DAW outputs are
-		// selectable as inputs. Chromium enumeration is capture-only and
-		// is only a fallback when the engine is unavailable.
-		let lists: ShareInputLists | null = null;
-		try {
-			lists = await api.listShareInputs();
-		} catch {
-			lists = null;
-		}
-		let capture = lists?.capture ?? [];
-		if (capture.length === 0) {
-			try {
-				const s = await navigator.mediaDevices.getUserMedia({audio: true});
-				s.getTracks().forEach((track) => track.stop());
-			} catch {
-				// Labels may stay blank without permission.
-			}
-			const devices = await navigator.mediaDevices.enumerateDevices();
-			const inputs = devices
-				.filter((d) => d.kind === 'audioinput')
-				.map((d) => ({id: d.deviceId, name: d.label || '（名称不明の入力）', channels: 2}));
-			capture = (await api.classifyEndpoints(inputs)).map((endpoint) => ({
-				...endpoint,
-				group: 'capture' as const,
-			}));
-		}
-		const all = [...capture, ...(lists?.render ?? []), ...(lists?.processes ?? [])];
-		setEndpoints(all);
-		setShareListError(lists?.error ?? null);
-		setMultiChecked(all.map(() => false));
-	};
-
 	const applyActivity = async (next: typeof activity): Promise<void> => {
 		setActivity(next);
 		try {
@@ -1421,13 +1303,13 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 		capTierForSoftware(
 			tierSelection === 'auto'
 				? baseTierForMachine(
-						settings.detectedCores ?? 0,
-						settings.detectedRamGB ?? 0,
-						settings.detectedGpu ?? '',
-						settings.detectedHwEncoder ?? false,
+						machineInfoState?.cores ?? 0,
+						machineInfoState?.totalRamGB ?? 0,
+						machineInfoState?.gpuName ?? '',
+						machineInfoState?.hwEncoder ?? false,
 					)
 				: tierSelection,
-			settings.detectedHwEncoder,
+			machineInfoState?.hwEncoder,
 		);
 	const filteredPlugins = foundPlugins
 		.map((plugin, index) => ({plugin, index}))
@@ -1442,12 +1324,12 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 	const vst3SlotCount = profile.voiceFx.vst3Slots.filter((slot) => slot.empty !== true).length;
 	const pluginWarnAbove = mainQuality?.pluginWarnAbove ?? TIER_TABLE[displayedTier].pluginWarnAbove;
 	const onTierSelectionChange = (value: QualityTierSetting): void => {
-		// Selection only: main resolves caps/degrade from this + detected
-		// facts. Writing video/meter fields here was the second controller.
+		// Selection only: main resolves caps/degrade from this + runtime
+		// detection. Writing video/meter fields here was the second controller.
 		update((draft) => {
 			draft.settings.qualityTier = value;
 		});
-		if (value === 'auto' && !settings.machineDetected) void detectMachine(false);
+		if (value === 'auto' && machineInfoState == null) void detectMachine(false);
 	};
 	const applyLowSpecPreset = (): void => {
 		update((draft) => {
@@ -1487,78 +1369,11 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 				<AudioSettingsSection
 					data-flx="user.studio-tab.audio-settings-section"
 					inputExtras={<>
-				<Section id="studio-audio-share" title="DAW・アプリ入力">
-					<ol className={styles.guide}>
-						{DAW_SHARE_SETUP_GUIDE_JA.map((item, i) => (
-							<li key={i}>{item}</li>
-						))}
-					</ol>
-					<div className={styles.row}>
-						<Btn onClick={() => void scanEndpoints()}>入力・出力・アプリを検出</Btn>
-					</div>
-					{shareListError && <Note>⚠ {shareListError}</Note>}
-					<Note>
-						複数選択可。①入力（ASIO対応）②出力③アプリ（自除外）。②③共有のみ、排他ASIOは①。
-					</Note>
+				<Section id="studio-mixer-inputs" title="ミキサー入力">
+					<Note>入力の選択（①入力デバイス ②出力ループバック ③アプリ出力）はミキサーのI/Oで行います。ここでは入力毎のモノ／ステレオと、ミキサー入力のチャンネルペア開始番号を設定します。オーディオ共有の指定出力は画面共有ピッカー／ミキサーのAudioで選択します。送り先はミキサーのI/O・センド（Out·Voice／Out·Live／Out·Monitor）。</Note>
 					{engine?.silenceWarning?.silent && (
-						<Note>
-							⚠ 無音。ASIO DAWは①IFループバックを選択。
-						</Note>
+						<Note>⚠ 無音。ASIO排他出力はミキサーI/Oで①入力デバイス（IFループバック）を選択してください。</Note>
 					)}
-					<Note>複数入力はチェックして適用。各入力がミキサーソースになります。</Note>
-					{(
-						[
-							['capture', '① 入力デバイス'],
-							['render-loopback', '② 出力デバイスのループバック'],
-							['process-loopback', '③ アプリ出力（DAWアプリを選ぶ）'],
-						] as const
-					).map(([group, label]) => (
-						<div key={group}>
-							<Note>{label}</Note>
-							{endpoints.map((endpoint, i) =>
-								(endpoint.group ?? 'capture') === group ? (
-									<Check
-										key={endpoint.id + i}
-										label={`${endpoint.name}${endpoint.hearsExclusiveDaw ? ' ★ASIO DAW対応' : ''}`}
-										checked={multiChecked[i] ?? false}
-										onChange={(checked) =>
-											setMultiChecked((prev) => prev.map((v, j) => (j === i ? checked : v)))
-									}
-									/>
-								) : null,
-							)}
-							{endpoints.every((endpoint) => (endpoint.group ?? 'capture') !== group) && (
-								<Note>（未検出。「入力・出力・アプリを検出」を押してください）</Note>
-							)}
-						</div>
-					))}
-					<div className={styles.row}>
-						<Btn
-							onClick={() => {
-								const selected = endpoints.filter((_, i) => multiChecked[i]);
-								if (!selected.length) {
-									setMsg('preset', '入力を1つ以上チェックしてください。', false);
-									return;
-								}
-								void api.applyInputs(selected).then((result) => {
-									setProfile(result.profile);
-									profileRef.current = result.profile;
-									baseProfileRef.current = result.profile;
-									setDirty(false); dirtyRef.current = false;
-									setMsg(
-										'preset',
-										`${selected.length}件を適用。ミキサーソースに追加済み。`,
-									);
-								});
-							}}
-						>
-							チェックした入力をすべて適用
-						</Btn>
-					</div>
-					{msg('preset')}
-				</Section>
-				<Section id="studio-shared-inputs" title="共有インプット">
-					<Note>入力毎モノ／ステレオ。無音・DAWペアは全体値。送り先はミキサーのI/O・センド（Out·Voice／Out·Live／Out·Monitor）。</Note>
 					{profile.sources.map((src, i) => {
 						const patchSource = (patch: Partial<StudioSource>): void =>
 							update((draft) => {
@@ -1568,20 +1383,20 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 							<div key={src.id} className={styles.card}>
 								<strong>{src.name}</strong>
 								<Note>
-									{src.kind} / {src.deviceId || 'デバイス未選択'}
+									{src.kind} / {src.deviceName || src.targetProcessName || src.deviceId || '未選択'}
 								</Note>
 								<Check
 									label="モノラル（外すとステレオ）"
 									checked={src.mono}
 									onChange={(v) => patchSource({mono: v})}
 								/>
+								{src.kind === 'mixer-input' && (
+									<NumField label={`${src.name} チャンネルペア開始番号`} value={src.channelPairStart ?? 0} min={0} max={62} step={2} onChange={(v) => patchSource({channelPairStart: v})} />
+								)}
 							</div>
 						);
 					})}
-					<div className={styles.row}>
-					</div>
 					{msg('inputs')}
-					<NumField label="DAW入力チャンネルペア開始番号（全体）" value={settings.dawChannelPairStart} min={0} max={62} step={2} onChange={(v) => setSetting('dawChannelPairStart', v)} />
 				</Section>
 				</>}
 					processingExtras={<>
@@ -1728,12 +1543,12 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 								if (!window.confirm('ミキサー初期化？ レベル・パン・ミュート・ソロ・プリアンプ・フリーズ・バイパスを既定へ。名前・色・順序・ルーティング割当・インサート構成保持。Ctrl+Z可。')) return;
 								update((next) => {
 									for (const strip of next.strips) {
-										strip.gainDb = 0; strip.pan = 0; if (strip.panLeft != null) strip.panLeft = -1; if (strip.panRight != null) strip.panRight = 1; strip.legacyPanDepthDb = 0; strip.muted = false; strip.solo = false;
+										strip.gainDb = 0; strip.pan = 0; if (strip.panLeft != null) strip.panLeft = -1; if (strip.panRight != null) strip.panRight = 1; strip.muted = false; strip.solo = false;
 																				strip.preampPercent = 100;
 										strip.inactive = false; strip.soloSafe = false;
 									}
 									for (const bus of next.buses) {
-										bus.gainDb = 0; bus.pan = 0; bus.panLeft = -1; bus.panRight = 1; bus.legacyPanDepthDb = 0; bus.muted = false; bus.solo = false;
+										bus.gainDb = 0; bus.pan = 0; bus.panLeft = -1; bus.panRight = 1; bus.muted = false; bus.solo = false;
 										bus.soloSafe = false; bus.preampPercent = 100;
 										bus.inactive = false;
 									}
@@ -1838,13 +1653,13 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 											.map((saved) => next.strips.find((strip) => strip.sourceId === saved.sourceId))
 											.filter((strip): strip is ChannelStrip => strip != null)
 											.map((strip) => {
-										const {outputPreampPercent: legacyOut, groupId: legacyGroup, ...saved} = (byId.get(strip.sourceId) ?? {}) as ChannelStrip & {outputPreampPercent?: number; groupId?: string | null};
+										const {outputPreampPercent: _legacyOut, groupId: legacyGroup, legacyGroupId: _legacyGroupId, legacyOutputPreampPercent: _legacyOutputPreamp, ...saved} = (byId.get(strip.sourceId) ?? {}) as ChannelStrip & {outputPreampPercent?: number; groupId?: string | null; legacyGroupId?: string | null; legacyOutputPreampPercent?: number};
 										// Removed VCA: fold a legacy preset offset into the
-										// member fader once; group/offset stay backup-only.
+										// member fader once; group/offset are deleted.
 										const legacyOffset = legacyGroup != null && full?.vcaGainDb != null && typeof full.vcaGainDb[legacyGroup] === 'number' && Number.isFinite(full.vcaGainDb[legacyGroup])
 											? Math.min(12, Math.max(-60, full.vcaGainDb[legacyGroup]))
 											: 0;
-										return {...strip, ...saved, gainDb: Math.min(12, Math.max(-60, (saved.gainDb ?? strip.gainDb) + legacyOffset)), ...(legacyGroup != null ? {legacyGroupId: legacyGroup} : {}), ...(legacyOut != null && saved.legacyOutputPreampPercent == null ? {legacyOutputPreampPercent: legacyOut} : {}), sourceId: strip.sourceId};
+										return {...strip, ...saved, gainDb: Math.min(12, Math.max(-60, (saved.gainDb ?? strip.gainDb) + legacyOffset)), sourceId: strip.sourceId};
 									});
 										const rest = next.strips.filter((strip) => !byId.has(strip.sourceId));
 										next.strips = [...ordered, ...rest];
@@ -1856,8 +1671,8 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 												next.buses = next.buses.map((bus) => {
 													const saved = busById.get(bus.id);
 													if (saved == null) return bus;
-												const {outputPreampPercent: legacyOut, ...rest} = saved as StereoBus & {outputPreampPercent?: number};
-												return {...bus, ...rest, ...(legacyOut != null && rest.legacyOutputPreampPercent == null ? {legacyOutputPreampPercent: legacyOut} : {}), id: bus.id};
+												const {outputPreampPercent: _legacyOut, legacyOutputPreampPercent: _legacyOutputPreamp, ...rest} = saved as StereoBus & {outputPreampPercent?: number; legacyOutputPreampPercent?: number};
+												return {...bus, ...rest, id: bus.id};
 												});
 											}
 											// Master insert enabled/bypass state (composition kept).
@@ -1875,23 +1690,15 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 													}
 												}
 											}
-											if (Array.isArray(full.routes)) next.routes = full.routes as Array<Route>;
+											if (Array.isArray(full.routes)) {
+												next.routes = (full.routes as Array<Route & {preFader?: boolean; legacyPreFader?: boolean}>).map(
+													({preFader: _preFader, legacyPreFader: _legacyPreFader, ...route}) => route,
+												);
+											}
 											if (full.master != null) {
 												next.settings.masterGainDb = full.master.gainDb ?? 0;
 												next.settings.masterMuted = full.master.muted === true;
-												// Legacy preset master pan: backup only, never applied.
-												if (typeof full.master.pan === 'number') next.settings.legacyMasterPan = full.master.pan;
 												next.settings.masterSoloSafe = full.master.soloSafe !== false;
-												// Legacy preset output preamp: backup only, never applied.
-											if (typeof full.master.outputPreampPercent === 'number') next.settings.legacyMasterOutputPreampPercent = full.master.outputPreampPercent;
-											}
-											// Removed VCA offset: backup only, never applied
-											// (already folded into member gainDb above).
-											if (full.vcaGainDb != null && typeof full.vcaGainDb === 'object') {
-												next.settings.legacyMixerVcaGainDb = Object.fromEntries(
-													Object.entries(full.vcaGainDb as Record<string, unknown>).filter((entry): entry is [string, number] => typeof entry[1] === 'number' && Number.isFinite(entry[1])),
-												);
-												next.settings.legacyMixerVcaOffsetMigrated = true;
 											}
 											// Freeze snapshot keyed by slotId; convert legacy positional
 										// arrays against current slot order.
@@ -1902,12 +1709,7 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 											: (full.frozenInsertEnabled ?? null);
 											if (full.voiceFx != null) {
 												next.voiceFx.bypassed = full.voiceFx.bypassed === true;
-												// Legacy preset Dry/Wet: backup only, never applied.
-											if (typeof full.voiceFx.dryWet === 'number') {
-												next.voiceFx.legacyDryWet = Math.min(1, Math.max(0, full.voiceFx.dryWet));
-											} else if (typeof full.voiceFx.legacyDryWet === 'number') {
-												next.voiceFx.legacyDryWet = Math.min(1, Math.max(0, full.voiceFx.legacyDryWet));
-											}
+												// Legacy preset Dry/Wet is deleted, never applied.
 												// Insert chain/params are kept; only the
 												// enabled/bypass state per slot is restored.
 												const slotById = new Map<string, {id: string; enabled: boolean; bypassed: boolean}>(
@@ -1982,14 +1784,14 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 					testExtras={<>
 				<Section id="studio-test" title="テスト">
 					<Note>この画面で主要機能を確認可。</Note>
-					<Note>有効化でチェーン・DAWキャプチャ・Discord送信が動作。DAW自体に処理なし。</Note>
+					<Note>有効化でチェーン・入力キャプチャ・Discord送信が動作。処理は直接入力とマスターのみ。</Note>
 					<Check
 						label="通話中（直接入力専用インサートチェーン・Voice FX 有効）"
 						checked={activity.inCall}
 						onChange={(v) => void applyActivity({...activity, inCall: v})}
 					/>
 					<Check
-						label="Live共有中（DAWキャプチャ 有効）"
+						label="Live共有中（入力キャプチャ 有効）"
 						checked={activity.liveSharing}
 						onChange={(v) => void applyActivity({...activity, liveSharing: v})}
 					/>
@@ -2063,16 +1865,16 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 					)}
 					<p className={styles.note}>
 						検出スペック:{' '}
-						{settings.machineDetected
-							? `${settings.detectedCores ?? '?'}コア / RAM ${settings.detectedRamGB ?? '?'}GB / GPU ${settings.detectedGpu || '不明'} / HWエンコード ${
-									settings.detectedHwEncoder ? '有効' : '無効（ソフトウェア）'
+						{machineInfoState != null
+							? `${machineInfoState.cores}コア / RAM ${machineInfoState.totalRamGB}GB / GPU ${machineInfoState.gpuName || '不明'} / HWエンコード ${
+									machineInfoState.hwEncoder ? '有効' : '無効（ソフトウェア）'
 								}`
 							: '未検出'}
 					</p>
 					<div className={styles.row}>
 						<Btn onClick={() => void detectMachine(false)}>再検出</Btn>
 					</div>
-					{settings.machineDetected && settings.detectedHwEncoder === false && (
+					{machineInfoState != null && machineInfoState.hwEncoder === false && (
 						<p className={styles.alert}>
 							⚠ HWエンコード無効。ティアを1段下げます。
 						</p>
@@ -2106,9 +1908,7 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 						{mainQuality?.videoWidth ?? TIER_TABLE[displayedTier].videoWidth}x{mainQuality?.videoHeight ?? TIER_TABLE[displayedTier].videoHeight} /{' '}
 						{mainQuality?.videoFps ?? TIER_TABLE[displayedTier].videoFps}fps / {mainQuality?.videoBitrateKbps ?? TIER_TABLE[displayedTier].videoBitrateKbps}kbps /
 						メーター{mainQuality?.meterFps ?? TIER_TABLE[displayedTier].meterFps}fps）
-						{mainQuality?.reason || settings.currentTierReason
-							? ` — 理由: ${mainQuality?.reason || settings.currentTierReason}`
-							: ''}
+						{mainQuality?.reason ? ` — 理由: ${mainQuality.reason}` : ''}
 					</p>
 					<Note>
 						上限として適用: 画面共有・カメラ {mainQuality?.videoWidth ?? TIER_TABLE[displayedTier].videoWidth}x
@@ -2146,7 +1946,7 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 }
 
 function powerPlanText(plan: PowerPlan): string {
-	return `現在の電源プラン: VST3 ${plan.vst3Active ? '有効' : '全バイパス（通話外）'} / DAWキャプチャ ${
-		plan.dawCaptureActive ? '有効' : '停止'
+	return `現在の電源プラン: VST3 ${plan.vst3Active ? '有効' : '全バイパス（通話外）'} / 入力キャプチャ ${
+		plan.inputCaptureActive ? '有効' : '停止'
 	} / メーター ${plan.meterFps}fps`;
 }
