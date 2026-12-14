@@ -19,23 +19,26 @@
 
 	/* One-window design: mixer faders anchored at the bottom of the call view. */
 	position: fixed;
-	bottom: 0.75rem;
-	inset-inline: 0.75rem;
+	bottom: 0;
+	inset-inline: 0;
 	z-index: 1000;
 	display: flex;
 	flex-direction: column;
 	box-sizing: border-box;
 	width: auto;
-	/* Tall enough for full channel strips; sections collapse by height
-	   (inserts/sends, then I/O, then state) below the thresholds in
-	   StudioMixerPanel.tsx instead of scrolling the faders away. */
-	height: min(92vh, 60rem, calc(100vh - 1.5rem));
-	min-height: min(24rem, calc(100vh - 1.5rem));
+	/* No omission at any height: all strip sections stay present and
+	   the strip bank scrolls vertically inside this height limit. */
+	/* Height cap: always leave the drag handle + call bar reachable
+	   (85vh and 96px above the panel incl. the 0.75rem bottom offset), even for a stale
+	   persisted height, so the panel can always be shrunk back. */
+	height: min(85vh, calc(100vh - 6rem));
+	min-height: min(20rem, 85vh, calc(100vh - 6rem));
+	max-height: min(85vh, calc(100vh - 6rem));
 	padding: 1rem 0.75rem 0.75rem;
 	border: 0.0625rem solid var(--mixer-border);
-	border-radius: 1rem;
+	border-radius: 0; border-inline: none; border-bottom: none;
 	background: var(--mixer-surface);
-	box-shadow: 0 1rem 2.5rem rgba(0, 0, 0, 0.45);
+	box-shadow: none;
 	color: var(--mixer-text);
 	font-size: 0.8125rem;
 }
@@ -50,7 +53,7 @@
 	flex-wrap: wrap;
 	align-items: center;
 	gap: 0.5rem;
-	padding-bottom: 0.5rem;
+	padding-bottom: 0;
 	border-bottom: 0.0625rem solid var(--mixer-border);
 }
 
@@ -61,8 +64,7 @@
 }
 
 .engineStatus {
-	flex: 1;
-	min-width: 8rem;
+	min-width: 3rem;
 	color: var(--mixer-text-muted);
 	font-size: 0.75rem;
 }
@@ -114,19 +116,6 @@
 	overflow-y: auto;
 }
 
-.viewRow {
-	display: flex;
-	flex-wrap: wrap;
-	align-items: center;
-	gap: 0.5rem;
-	padding: 0.375rem 0;
-	border-bottom: 0.0625rem solid var(--mixer-border);
-}
-
-.collapseNote {
-	color: var(--mixer-warn);
-	font-size: 0.6875rem;
-}
 
 .section {
 	padding: 0.5rem 0;
@@ -166,7 +155,7 @@ summary.sectionTitle {
 	flex: 1 1 10rem;
 	max-width: 16rem;
 	padding: 0.5rem;
-	margin-bottom: 0.5rem;
+	margin-bottom: 0;
 	border-radius: 0.75rem;
 	background: var(--mixer-surface-raised);
 }
@@ -375,10 +364,11 @@ summary.sectionTitle {
 @media (max-width: 480px) {
 	.panel {
 		top: auto;
-		inset-inline: 0.5rem;
-		bottom: 0.5rem;
+		inset-inline: 0;
+		bottom: 0;
 		width: auto;
-		height: calc(100vh - 1rem);
+		height: min(85vh, calc(100vh - 6.75rem));
+		max-height: min(85vh, calc(100vh - 6.75rem));
 	}
 
 	.meterTrack,
@@ -388,7 +378,8 @@ summary.sectionTitle {
 }
 
 /* Top-edge resize handle: drag or focus + arrow keys (height persisted
-   in the shared profile). Sections collapse by height as before. */
+   in the shared profile). Shorter panel = bank vertical scroll, never
+   omitted sections. */
 .resizeHandle {
 	position: absolute;
 	top: 0;
@@ -417,4 +408,27 @@ summary.sectionTitle {
 .resizeHandle:hover .resizeGrip,
 .resizeHandle:focus-visible .resizeGrip {
 	background: var(--mixer-text-muted);
+}
+
+/* Bottom explanation/settings: collapsible, strips get priority space */
+.bottomArea { flex: none; border-top: 0.0625rem solid var(--mixer-border); }
+.bottomToggle { display: flex; align-items: center; gap: 0.375rem; width: 100%; min-height: 1.75rem; padding: 0.25rem 0.375rem; border: none; background: transparent; color: var(--mixer-text-muted); font: inherit; font-size: 0.75rem; font-weight: 700; cursor: pointer; text-align: start; }
+.bottomToggle:hover { color: var(--mixer-text); background: var(--mixer-hover); }
+.bottomContent { max-height: 16rem; overflow-y: auto; scrollbar-width: thin; padding-bottom: 0.25rem; }
+
+/* ! warning badge + popover: text only when opened. */
+.warningBadge {
+	display: inline-flex; align-items: center; justify-content: center;
+	min-width: 1.375rem; height: 1.375rem; padding-inline: 0.3125rem;
+	border: none; border-radius: 62.4375rem;
+	background: var(--status-idle, #ffb340); color: #1a1a1a;
+	font: inherit; font-size: 0.75rem; font-weight: 800; cursor: pointer;
+}
+.warningsPopover {
+	position: absolute; top: 3rem; right: 0.75rem; z-index: 1100;
+	width: min(22rem, calc(100% - 1.5rem)); max-height: 50%; overflow-y: auto;
+	padding: 0.625rem; border-radius: 0.75rem;
+	border: 0.0625rem solid var(--background-modifier-accent, rgba(255,255,255,0.16));
+	background: var(--background-primary, #17181c);
+	box-shadow: 0 1rem 2.5rem rgba(0,0,0,0.5);
 }
