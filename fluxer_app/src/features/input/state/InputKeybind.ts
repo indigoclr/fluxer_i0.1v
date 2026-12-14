@@ -936,6 +936,7 @@ const getDefaultKeybinds = (i18n: KeybindLabelI18n): ReadonlyArray<KeybindConfig
 			combo: {key: ''},
 			assignable: true,
 			section: 'studio',
+			allowGlobal: true,
 		},
 		{
 			action: 'studio_mixer_redo',
@@ -943,6 +944,7 @@ const getDefaultKeybinds = (i18n: KeybindLabelI18n): ReadonlyArray<KeybindConfig
 			combo: {key: ''},
 			assignable: true,
 			section: 'studio',
+			allowGlobal: true,
 		},
 		// Fixed contextual mixer keys/gestures. These only act while the
 		// relevant mixer control is focused/pointed at, so they are shown
