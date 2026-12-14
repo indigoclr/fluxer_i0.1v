@@ -86,6 +86,15 @@ export interface StudioSaveResult<P> {
 	problems: Array<string>;
 	revision: number;
 	error?: string;
+	/**
+	 * False when main accepted the edit and configured the engine
+	 * but deferred the disk write (continuous drag): revision is
+	 * still the last persisted one until the drag-end flush lands.
+	 * Absent on older bridges = persisted.
+	 */
+	persisted?: boolean;
+	/** Original reason of an earlier deferred persist failure. */
+	persistError?: string;
 }
 
 interface StudioSaveApi {
@@ -93,24 +102,9 @@ interface StudioSaveApi {
 	updateProfile?(patch: unknown): Promise<unknown>;
 }
 
-/**
- * Save only what changed between `base` and `next`. Falls back to a
- * whole-profile save only when the bridge predates updateProfile.
- * Returns null when there is nothing to save.
- */
-export async function saveProfilePatch<P extends {revision?: number}>(
-	api: StudioSaveApi,
-	base: P,
-	next: P,
-): Promise<StudioSaveResult<P> | null> {
-	const patch = profilePatch(base, next);
-	if (patch == null) return null;
-	const raw =
-		typeof api.updateProfile === 'function'
-			? await api.updateProfile({patch, baseRevision: base.revision ?? 0})
-			: await api.saveProfile(next);
+function parseSaveResult<P extends {revision?: number}>(raw: unknown, fallback: P): StudioSaveResult<P> {
 	const record = (raw ?? {}) as Record<string, unknown>;
-	const profile = (record.profile ?? next) as P;
+	const profile = (record.profile ?? fallback) as P;
 	return {
 		// Legacy main returned {profile, problems} without ok; a
 		// returned profile with no explicit ok:false is a success.
@@ -121,5 +115,52 @@ export async function saveProfilePatch<P extends {revision?: number}>(
 			: [],
 		revision: typeof record.revision === 'number' ? record.revision : (profile.revision ?? 0),
 		error: typeof record.error === 'string' ? record.error : undefined,
+		persisted: typeof record.persisted === 'boolean' ? record.persisted : undefined,
+		persistError: typeof record.persistError === 'string' ? record.persistError : undefined,
 	};
+}
+
+/**
+ * Save only what changed between `base` and `next`. Falls back to a
+ * whole-profile save only when the bridge predates updateProfile.
+ * Returns null when there is nothing to save.
+ *
+ * `deferPersist` is for continuous drag edits: main configures the
+ * engine immediately but coalesces the disk write into one save at
+ * drag end (flushDeferredProfileSave / quiet-period timer), so a
+ * drag no longer writes+fsyncs the profile every tick.
+ */
+export async function saveProfilePatch<P extends {revision?: number}>(
+	api: StudioSaveApi,
+	base: P,
+	next: P,
+	options: {deferPersist?: boolean} = {},
+): Promise<StudioSaveResult<P> | null> {
+	const patch = profilePatch(base, next);
+	if (patch == null) return null;
+	const raw =
+		typeof api.updateProfile === 'function'
+			? await api.updateProfile({
+					patch,
+					baseRevision: base.revision ?? 0,
+					...(options.deferPersist ? {deferPersist: true} : {}),
+				})
+			: await api.saveProfile(next);
+	return parseSaveResult(raw, next);
+}
+
+/**
+ * Commit any deferred drag edit now (drag end, unmount, screen
+ * transition). Returns null when the bridge cannot flush (older
+ * main persisted every save anyway). A failed flush returns
+ * ok:false with the original save failure reason; main retains
+ * the pending edit for the next flush/exit.
+ */
+export async function flushDeferredProfileSave<P extends {revision?: number}>(
+	api: StudioSaveApi,
+	fallback: P,
+): Promise<StudioSaveResult<P> | null> {
+	if (typeof api.updateProfile !== 'function') return null;
+	const raw = await api.updateProfile({flush: true});
+	return parseSaveResult(raw, fallback);
 }
