@@ -151,6 +151,8 @@ fn scan_main(path: Option<&str>) -> i32 {
     }
 }
 
+#[derive(Clone)]
+struct EditorRequest { slot_id: String, action: String, always_on_top: bool, position: Option<(i32, i32)> }
 fn serve() {
     let events: EventSink = Arc::new(|value: serde_json::Value| {
         let stderr = std::io::stderr();
@@ -168,7 +170,7 @@ fn serve() {
     }));
     let last_profile: Arc<Mutex<serde_json::Value>> = Arc::new(Mutex::new(serde_json::json!({})));
     let shutdown = Arc::new(AtomicBool::new(false));
-    let editor_requests: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let editor_requests: Arc<Mutex<Vec<EditorRequest>>> = Arc::new(Mutex::new(Vec::new()));
 
     events(serde_json::json!({
         "type": "ready",
@@ -235,10 +237,14 @@ fn serve() {
                     guard.chain_version += 1;
                 }
             }
-            Some("open-editor") => {
-                if let Some(slot_id) = command.get("slotId").and_then(|v| v.as_str()) {
-                    { let mut queue = editor_requests.lock().unwrap(); if queue.len() < 16 { queue.push(slot_id.to_string()); } }
-                }
+            Some(kind @ ("open-editor" | "close-editor" | "editor-always-on-top")) => {
+                let slot_id = command.get("slotId").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let position = match (command.get("x").and_then(|v| v.as_i64()), command.get("y").and_then(|v| v.as_i64())) {
+                    (Some(x), Some(y)) => Some((x as i32, y as i32)), _ => None,
+                };
+                let mut queue = editor_requests.lock().unwrap();
+                if queue.len() < 32 { queue.push(EditorRequest { slot_id, action: kind.to_string(),
+                    always_on_top: command.get("alwaysOnTop").and_then(|v| v.as_bool()).unwrap_or(false), position }); }
             }
             Some("ping") => events(serde_json::json!({"type": "pong"})),
             Some("shutdown") => break,
@@ -340,7 +346,7 @@ fn audio_loop(
     shared: Arc<Mutex<Shared>>,
     events: EventSink,
     shutdown: Arc<AtomicBool>,
-    editor_requests: Arc<Mutex<Vec<String>>>,
+    editor_requests: Arc<Mutex<Vec<EditorRequest>>>,
 ) {
     let mic_ring = Arc::new(Ring::new(48_000));
     let mut captures = Captures { mic: None, daw: Vec::new(), generation: u64::MAX };
@@ -359,6 +365,7 @@ fn audio_loop(
         std::sync::mpsc::Receiver<PreloadResult>,
     )> = None;
     let mut pending_editors: Vec<String> = Vec::new();
+    let mut editor_options: std::collections::HashMap<String, EditorRequest> = std::collections::HashMap::new();
     let voice_seq = AtomicU64::new(0);
     let live_seq = AtomicU64::new(0);
     let stdout = std::io::stdout();
@@ -552,9 +559,26 @@ fn audio_loop(
         }
 
         // Editor requests (floating windows owned by this process).
-        let mut requests: Vec<String> = std::mem::take(&mut pending_editors);
+        let mut requests: Vec<EditorRequest> = std::mem::take(&mut pending_editors).into_iter()
+            .map(|slot_id| editor_options.get(&slot_id).cloned()
+                .unwrap_or(EditorRequest { slot_id, action: "open-editor".into(), always_on_top: false, position: None })).collect();
         requests.extend(editor_requests.lock().unwrap().drain(..));
-        for slot_id in requests {
+        for request in &requests {
+            if request.action == "open-editor" { editor_options.insert(request.slot_id.clone(), request.clone()); }
+        }
+        for request in requests {
+            let slot_id = request.slot_id.clone();
+            if request.action == "close-editor" || request.action == "editor-always-on-top" {
+                for slot in chain.iter_mut() {
+                    if request.action == "editor-always-on-top" || slot.slot_id == slot_id {
+                        if let Some(plugin) = slot.plugin.as_mut() {
+                            if request.action == "close-editor" { plugin.close_editor(); }
+                            else { plugin.set_always_on_top(request.always_on_top); }
+                        }
+                    }
+                }
+                continue;
+            }
             // Built-ins have no floating editor; their parameters are
             // edited in the settings UI. Report that, never crash.
             if let Some(slot_config) = config.slots.iter().find(|slot| slot.id == slot_id) {
@@ -601,7 +625,7 @@ fn audio_loop(
                     }
                     match slot.plugin.as_mut() {
                     Some(plugin) => {
-                        if let Err(error) = plugin.open_editor() {
+                        if let Err(error) = plugin.open_editor(request.always_on_top, request.position) {
                             events(serde_json::json!({
                                 "type": "error",
                                 "message": format!("editor for {slot_id}: {error}"),
