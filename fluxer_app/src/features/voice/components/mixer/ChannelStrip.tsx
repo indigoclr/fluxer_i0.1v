@@ -210,6 +210,9 @@ export interface MixerLevels {
 	voiceDb: number;
 	liveLeftDb: number;
 	liveRightDb: number;
+	/** Post-master call tap (master strip meter); absent on old engines. */
+	masterLeftDb?: number;
+	masterRightDb?: number;
 	/** Per built-in-slot GR from the engine (gate grDb: 0 = open). */
 	builtinGr?: Array<{slotId: string; grDb: number; clip: boolean; upwardGainDb?: number; gateOpen?: boolean | null; inDb?: number; outDb?: number}>;
 }
@@ -2119,7 +2122,8 @@ export function ChannelStrip(props: ChannelStripProps) {
 				)}
 				{!((props.kind === 'voice' || props.kind === 'master') && props.showInserts) && <div className={styles.insertSpacer} aria-hidden="true" />}
 				{(props.kind === 'voice' || props.kind === 'master') && props.showInserts && (
-					<div className={clsx(styles.section, styles.insertSection)} data-flx="voice.mixer.strip.inserts">
+					<div className={clsx(styles.section, styles.insertSection, props.kind === 'master' && styles.masterInsertSection)} data-flx="voice.mixer.strip.inserts">
+						{props.kind === 'master' && <div className={styles.masterInsertLabel} data-flx="voice.mixer.strip.master-inserts-label">MASTER INS A-E</div>}
 						<div className={styles.insertSlotList} aria-label={props.kind === 'master' ? 'マスターインサート A-E（5スロット）' : 'インサート A-J（10スロット表示、最大16段、11段目以降は領域内スクロール）'} data-flx="voice.mixer.strip.insert-slot-list">
 						{props.inserts.map((insert, index) => {
 							const letter = BANK_LETTERS[index] ?? String(index + 1);
@@ -3985,7 +3989,8 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 						}),
 				}}
 				showSends={false}
-				inserts={[]}
+				inserts={masterInserts}
+				{...insertHandlers(masterSlots, masterDraftSlots, MASTER_INSERT_CAPACITY)}
 				sends={[]}
 				sendSlotCount={0}
 				sendDestinations={[]}
@@ -3998,8 +4003,8 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 						draft.settings.masterGainDb = masterGainDb;
 					})
 				}
-				levelsDb={levels == null ? [null, null] : [levels.liveLeftDb, levels.liveRightDb]}
-				meterFeed={(live) => [live.liveLeftDb, live.liveRightDb]}
+				levelsDb={levels == null ? [null, null] : [levels.masterLeftDb ?? levels.liveLeftDb, levels.masterRightDb ?? levels.liveRightDb]}
+				meterFeed={(live) => [live.masterLeftDb ?? live.liveLeftDb, live.masterRightDb ?? live.liveRightDb]}
 				levelsPostFader
 				muted={settings.masterMuted === true}
 				onMuteChange={(masterMuted) =>
