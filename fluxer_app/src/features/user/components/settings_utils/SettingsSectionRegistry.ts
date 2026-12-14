@@ -7,6 +7,7 @@ import {appearanceSections} from '@app/features/user/components/settings_utils/s
 import {chatSettingsSections} from '@app/features/user/components/settings_utils/section_registry/ChatSettingsSections';
 import {generalSettingsSections} from '@app/features/user/components/settings_utils/section_registry/GeneralSettingsSections';
 import {notificationsSections} from '@app/features/user/components/settings_utils/section_registry/NotificationsSections';
+import {STUDIO_SECTION_ORDER} from '@app/features/user/components/settings_utils/section_registry/StudioSectionOrder';
 import {studioSections} from '@app/features/user/components/settings_utils/section_registry/StudioSections';
 import {privacySafetySections} from '@app/features/user/components/settings_utils/section_registry/PrivacySafetySections';
 import type {
@@ -25,17 +26,26 @@ export type {
 	UserSettingsTabType,
 } from '@app/features/user/components/settings_utils/section_registry/SectionRegistryTypes';
 
+// Audio/video standard sections and studio sections share one flow order
+// (audio input-to-output, then video source-to-output) so the sidebar,
+// scroll-spy, search and deep links match the content exactly.
+const studioTabSectionsById = new Map<string, SectionDefinition>(
+	[...voiceVideoSections, ...studioSections].map((section) => [section.id, section]),
+);
+const studioTabSections = STUDIO_SECTION_ORDER.map((id) => studioTabSectionsById.get(id)).filter(
+	(section): section is SectionDefinition => section != null,
+);
+
 const SECTION_REGISTRY = [
 	...generalSettingsSections,
 	...appearanceSections,
 	...themesSections,
 	...accessibilitySections,
 	...chatSettingsSections,
-	...voiceVideoSections,
+	...studioTabSections,
 	...privacySafetySections,
 	...accountSecuritySections,
 	...notificationsSections,
-	...studioSections,
 ] as const satisfies ReadonlyArray<SectionDefinition>;
 
 export type SettingsSectionId = (typeof SECTION_REGISTRY)[number]['id'];
