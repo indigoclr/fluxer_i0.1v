@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import RuntimeConfig from '@app/features/app/state/RuntimeConfig';
+import {SettingsTabSection} from '@app/features/app/components/dialogs/shared/SettingsTabLayout';
 import {
 	CAMERA_DESCRIPTOR as CAMERA_2_DESCRIPTOR,
 	INSTANCE_WITHOUT_HTTPS_DESCRIPTOR,
@@ -123,6 +124,14 @@ const ADVANCED_VIDEO_SETTINGS_DESCRIPTOR = msg({
 	message: 'Advanced video settings',
 	comment: 'Subsection title in the video tab. Keep it concise.',
 });
+const CAMERA_INPUT_DESCRIPTOR = msg({
+	message: 'Camera input',
+	comment: 'Subsection title in the video tab. Keep it concise.',
+});
+const QUALITY_AND_OUTPUT_DESCRIPTOR = msg({
+	message: 'Quality and output',
+	comment: 'Subsection title in the video tab. Keep it concise.',
+});
 const OPEN_ADVANCED_MEDIA_SETTINGS_DESCRIPTOR = msg({
 	message: 'Open advanced media settings',
 	comment: 'Button label in the video tab that jumps to the advanced settings media section.',
@@ -134,9 +143,12 @@ function getScreenShareResolutionLabel(i18n: I18n, resolution: OfferedScreenShar
 
 interface VideoTabProps {
 	voiceSettings: typeof VoiceSettings;
+	/** Studio video sections embedded at their flow stage (desktop). */
+	sourceExtras?: React.ReactNode;
+	qualityExtras?: React.ReactNode;
 }
 
-export const VideoTab: React.FC<VideoTabProps> = observer(({voiceSettings}) => {
+export const VideoTab: React.FC<VideoTabProps> = observer(({voiceSettings, sourceExtras, qualityExtras}) => {
 	const {i18n} = useLingui();
 	const {
 		videoDeviceId,
@@ -286,6 +298,8 @@ export const VideoTab: React.FC<VideoTabProps> = observer(({voiceSettings}) => {
 	return (
 		<div className={contentClassName} data-flx="user.video-tab.content">
 			{deviceNotice}
+			{/* Flow: camera/share sources -> scene/tier -> quality/output -> advanced. */}
+			<SettingsTabSection title={i18n._(CAMERA_INPUT_DESCRIPTOR)} data-flx="user.video-tab.camera-input-section">
 			<div className={styles.controlGroup} data-flx="user.video-tab.camera-settings-group">
 				<CompactComboboxRow
 					label={i18n._(CAMERA_2_DESCRIPTOR)}
@@ -314,6 +328,11 @@ export const VideoTab: React.FC<VideoTabProps> = observer(({voiceSettings}) => {
 						<Trans>Start camera test and configure effects</Trans>
 					</Button>
 				</div>
+				</div>
+			</SettingsTabSection>
+			{sourceExtras}
+			{qualityExtras}
+			<SettingsTabSection title={i18n._(QUALITY_AND_OUTPUT_DESCRIPTOR)} data-flx="user.video-tab.quality-output-section">
 				<CompactComboboxRow<CameraResolution>
 					label={i18n._(CAMERA_QUALITY_DESCRIPTOR)}
 					options={cameraResolutionOptions}
@@ -324,7 +343,6 @@ export const VideoTab: React.FC<VideoTabProps> = observer(({voiceSettings}) => {
 					dataFlx="user.video-tab.select.camera-resolution-update"
 					data-flx="user.user-video-tab.video-tab.compact-combobox-row.update--2"
 				/>
-			</div>
 			<div className={styles.controlGroup} data-flx="user.video-tab.screen-sharing-group">
 				<CompactComboboxRow<OfferedScreenShareResolution>
 					label={i18n._(SCREEN_SHARE_QUALITY_DESCRIPTOR)}
@@ -411,6 +429,7 @@ export const VideoTab: React.FC<VideoTabProps> = observer(({voiceSettings}) => {
 					/>
 				)}
 			</div>
+			</SettingsTabSection>
 			<div className={styles.actionRow} data-flx="user.video-tab.advanced-video-settings-section">
 				<span className={styles.actionLabel} data-flx="user.video-tab.advanced-video-settings-label">
 					{i18n._(ADVANCED_VIDEO_SETTINGS_DESCRIPTOR)}
