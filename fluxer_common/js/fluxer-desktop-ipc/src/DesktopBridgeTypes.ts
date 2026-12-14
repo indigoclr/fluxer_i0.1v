@@ -312,17 +312,8 @@ export interface StreamerModeCaptureAppStatus {
 	processes: Array<StreamerModeCaptureProcess>;
 }
 
-export type TrayPresenceStatus = 'online' | 'idle' | 'dnd' | 'invisible';
-
-export interface TrayRuntimeStatePayload {
-	voiceConnected: boolean;
-	voiceChannelLabel: string | null;
-	selfMute: boolean;
-	selfDeaf: boolean;
-	presenceStatus: TrayPresenceStatus | null;
-	buildInfo: string | null;
+export interface AccountMenuRuntimeStatePayload {
 	hidePersonalInformation: boolean;
-	customCssOff: boolean | null;
 }
 
 export type GlobalShortcutsBackend = 'portal' | 'x11' | 'evdev' | 'windows' | 'macos' | 'none';
@@ -352,6 +343,8 @@ export interface GlobalShortcutCombo {
 	mouseButton?: number;
 	modifierOnly?: boolean;
 	bothSides?: boolean;
+	/** Modifier-only side restriction; absent = either side. */
+	modifierSide?: 'left' | 'right';
 }
 
 export interface GlobalShortcutBinding {
