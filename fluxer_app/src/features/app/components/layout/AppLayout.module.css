@@ -5,7 +5,7 @@
 	grid-template-columns: 1fr;
 	grid-template-rows: 1fr;
 	overflow: hidden;
-	height: 100%;
+	height: calc(100% - var(--studio-mixer-split-height, 0px));
 	min-height: 0;
 	background-color: transparent;
 	color: var(--text-primary);
