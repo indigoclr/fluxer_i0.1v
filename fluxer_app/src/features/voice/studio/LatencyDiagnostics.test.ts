@@ -102,7 +102,7 @@ describe('formatStudioLatencyDiagnostics', () => {
 				tickLateMs: 1.5,
 				captureRingMs: 14,
 				captureRingMicMs: 8,
-				captureRingDawMs: 14,
+				captureRingInputMs: 14,
 				engineProcessMsMax: 2.5,
 			},
 			snapshot: getStudioLatencySnapshot(),
@@ -114,7 +114,7 @@ describe('formatStudioLatencyDiagnostics', () => {
 		expect(text).toContain('推定合計（設計値ベース');
 		expect(text).toContain('声 約38ms / Mix 約48ms');
 		expect(text).toContain('キャプチャ滞留実測(マイク) 8.0ms');
-		expect(text).toContain('DAW・アプリ 14.0ms');
+		expect(text).toContain('入力 14.0ms');
 		expect(text).toContain('ブロック推定 5ms');
 		expect(text).toContain('処理時間実測最大 2.5ms');
 		expect(text).toContain('ティック遅れ実測最大 1.5ms');
