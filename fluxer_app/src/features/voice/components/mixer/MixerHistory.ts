@@ -109,7 +109,7 @@ export function insertSlotDisplayCount(occupied: number): number {
  *  after the occupied sends, counted per strip: one busy strip must
  *  not pad every other strip (or the master) with empty wells. */
 export function sendSlotDisplayCount(occupied: number): number {
-	return Math.max(5, Math.ceil((Math.max(0, occupied) + 1) / 5) * 5);
+	return Math.max(10, Math.ceil((Math.max(0, occupied) + 1) / 5) * 5);
 }
 
 // ---------------------------------------------------------------------------
