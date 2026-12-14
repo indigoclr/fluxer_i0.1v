@@ -21,7 +21,11 @@ import {setStudioMixerOpen} from '@app/features/voice/components/mixer/StudioMix
 import {getSectionDefinition} from '@app/features/user/components/settings_utils/SettingsSectionRegistry';
 import {useLingui} from '@lingui/react/macro';
 import {observeDynamicDisplay} from '@app/features/voice/studio/DynamicDisplayVisibility';
-import {applyProfilePatch, profilePatch, saveProfilePatch} from '@app/features/voice/studio/ProfilePatch';
+import {
+	formatStudioLatencyDiagnostics,
+	getStudioLatencySnapshot,
+} from '@app/features/voice/studio/LatencyDiagnostics';
+import {applyProfilePatch, flushDeferredProfileSave, profilePatch, saveProfilePatch} from '@app/features/voice/studio/ProfilePatch';
 import {loadStudioUiState, patchStudioUiState} from '@app/features/voice/studio/StudioUiState';
 import type React from 'react';
 import {useCallback, useEffect, useId, useRef, useState} from 'react';
@@ -307,7 +311,21 @@ interface EngineStatus {
 		/** Per built-in-slot gain reduction, when the engine reports it. */
 		builtinGr?: Array<{slotId: string; grDb: number; clip: boolean; upwardGainDb?: number; gateOpen?: boolean | null; inDb?: number; outDb?: number}>;
 		chainSlots?: Array<{slotId: string; loaded: boolean; bypassed: boolean; failed: boolean; processed: boolean; inDb: number; outDb: number}>;
+		tickLateMs?: number;
+		captureRingMs?: number;
+		captureRingMicMs?: number;
+		captureRingDawMs?: number;
+		engineProcessMsMax?: number;
 	} | null;
+	/** Measured 1 Hz capture/engine diagnostics (independent of meters). */
+	latencyDiagnostics?: {
+		tickLateMs: number;
+		captureRingMs: number;
+		captureRingMicMs: number;
+		captureRingDawMs: number;
+		engineProcessMsMax: number;
+	} | null;
+	droppedPcmFrames?: number;
 	silenceWarning?: {silent: boolean; message?: string} | null;
 	desiredRunning?: boolean;
 	stopReason?: string | null;
@@ -319,12 +337,23 @@ interface EngineStatus {
 		totalSamples: number;
 		path?: {
 			captureRingMs: number;
+			engineBlockMs?: number;
+			pluginMs?: number;
+			voicePluginMs?: number;
+			masterPluginMs?: number;
 			compensationMs: number;
+			bridgeMs?: number;
 			workletMs: number;
 			estimatedVoiceMs: number;
 			estimatedLiveMs: number;
 		} | null;
-		slots: Array<{failed?: boolean}>;
+		slots: Array<{
+			slotId: string;
+			latencySamples?: number;
+			failed?: boolean;
+			bypassed?: boolean;
+			chain?: string;
+		}>;
 	} | null;
 }
 
@@ -711,7 +740,11 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 	const profileRef = useRef<StudioProfile | null>(null);
 	const versionRef = useRef(0);
 	const autosaveTimer = useRef<number | null>(null);
-	const saveRef = useRef<((section: string, override?: StudioProfile) => Promise<SaveResult | null>) | null>(null);
+	// Drag-end commit timer + whether main currently holds a
+	// deferred (engine-applied, not yet persisted) edit of ours.
+	const commitTimer = useRef<number | null>(null);
+	const deferredRef = useRef(false);
+	const saveRef = useRef<((section: string, override?: StudioProfile, deferPersist?: boolean) => Promise<SaveResult | null>) | null>(null);
 
 	const setMsg = useCallback((section: string, text: string, ok = true) => {
 		setMessages((prev) => ({...prev, [section]: {text, ok}}));
@@ -723,16 +756,27 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 			// the full 900 ms debounce before the engine heard them.
 			if (autosaveTimer.current != null) window.clearTimeout(autosaveTimer.current);
 			autosaveTimer.current = null;
+			if (commitTimer.current != null) window.clearTimeout(commitTimer.current);
+			commitTimer.current = null;
 			void saveRef.current?.('autosave');
 			return;
 		}
+		// Drag-end commit debounce (reset per edit): continuous
+		// edits defer the disk write in main; one save lands here,
+		// 700 ms after the last edit, instead of one per tick.
+		if (commitTimer.current != null) window.clearTimeout(commitTimer.current);
+		commitTimer.current = window.setTimeout(() => {
+			commitTimer.current = null;
+			void saveRef.current?.('autosave');
+		}, 700);
 		// Continuous drags: throttle with max wait, not a resetting
 		// debounce (which starved the engine until the pointer paused
 		// for 900 ms). First edit arms the timer; later edits ride it.
+		// Only persistence is deferred; the engine hears every tick.
 		if (autosaveTimer.current != null) return;
 		autosaveTimer.current = window.setTimeout(() => {
 			autosaveTimer.current = null;
-			void saveRef.current?.('autosave');
+			void saveRef.current?.('autosave', undefined, true);
 		}, 150);
 	}, []);
 
@@ -811,13 +855,25 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 		return () => window.removeEventListener('keydown', onKey);
 	}, [undo, redo]);
 
+	// Commit deferred drag edits on unmount (screen transition)
+	// and when the window is hidden/minimized.
 	useEffect(
 		() => () => {
 			if (autosaveTimer.current != null) window.clearTimeout(autosaveTimer.current);
-			if (dirtyRef.current) void saveRef.current?.('autosave');
+			if (commitTimer.current != null) window.clearTimeout(commitTimer.current);
+			if (dirtyRef.current || deferredRef.current) void saveRef.current?.('autosave');
 		},
 		[],
 	);
+	useEffect(() => {
+		const onVisibility = () => {
+			if (document.visibilityState === 'hidden' && (dirtyRef.current || deferredRef.current)) {
+				void saveRef.current?.('autosave');
+			}
+		};
+		document.addEventListener('visibilitychange', onVisibility);
+		return () => document.removeEventListener('visibilitychange', onVisibility);
+	}, []);
 
 	// Monitor mode while studio settings are open: capture runs
 	// outside a call (no publish) and keeps running while the window
@@ -852,7 +908,10 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 				(status.activeSources ?? []).join(','),
 				status.activity?.inCall, status.activity?.liveSharing, status.activity?.discordSending,
 				status.latency == null ? '' : [status.latency.totalMs, status.latency.path?.estimatedVoiceMs ?? 0, status.latency.path?.estimatedLiveMs ?? 0, status.latency.path?.captureRingMs ?? 0, status.latency.path?.compensationMs ?? 0, status.latency.path?.workletMs ?? 0].map((v) => Math.round(v)).join(','),
-				(() => { const t = (lv as {tickLateMs?: number} | null | undefined)?.tickLateMs; return t == null ? '' : Math.round(t * 10); })(),
+				(status.latency?.slots ?? []).map((slot) => `${slot.slotId}:${slot.latencySamples ?? ''}:${slot.failed ? 1 : 0}:${slot.bypassed ? 1 : 0}`).join(','),
+				(() => { const d = status.latencyDiagnostics ?? lv; return d == null ? '' : [d.tickLateMs, d.captureRingMs, d.captureRingMicMs, d.captureRingDawMs, d.engineProcessMsMax].map((v) => (v == null ? '' : Math.round(v * 10))).join(','); })(),
+				status.droppedPcmFrames ?? '',
+				getStudioLatencySnapshot().map((entry) => `${entry.path}:${entry.pcmIpcMs == null ? '' : Math.round(entry.pcmIpcMs)}:${entry.workletStandingMs == null ? '' : Math.round(entry.workletStandingMs)}:${entry.underrunFrames ?? ''}`).join(','),
 			].join('|');
 			if (key !== engineKeyRef.current) {
 				engineKeyRef.current = key;
@@ -924,7 +983,7 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 	}, [api, refreshEngine, displayVisible]);
 
 	const saveProfileNow = useCallback(
-		async (section: string, override?: StudioProfile): Promise<SaveResult | null> => {
+		async (section: string, override?: StudioProfile, deferPersist = false): Promise<SaveResult | null> => {
 			if (!api) return null;
 			const target = override ?? profileRef.current ?? profile;
 			if (!target) return null;
@@ -933,23 +992,45 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 			try {
 				// Partial update against the last main-confirmed profile:
 				// whole-profile saves let stale surfaces revert each other.
-				const result = await saveProfilePatch(api, base, target);
+				const result = await saveProfilePatch(api, base, target, {deferPersist});
 				if (result == null) {
-					if (versionRef.current === versionAtSave) {
+					// Nothing new to send; a commit still has to land
+					// any edit main deferred during the drag.
+					if (!deferPersist && deferredRef.current) {
+						const flushed = await flushDeferredProfileSave(api, base);
+						if (flushed != null && !flushed.ok) {
+							setMsg(section, `保存に失敗しました: ${flushed.error ?? '競合'}`, false);
+							return flushed;
+						}
+						if (flushed != null) baseProfileRef.current = flushed.profile;
+						deferredRef.current = false;
+						if (versionRef.current === versionAtSave) {
+							setSavedText(`保存・反映しました（${new Date().toLocaleTimeString()}）`);
+						}
+					}
+					if (versionRef.current === versionAtSave && !deferredRef.current) {
 						setDirty(false); dirtyRef.current = false;
 					}
-					return {ok: true, profile: base, problems: []};
+					return {ok: true, profile: baseProfileRef.current ?? base, problems: []};
 				}
 				if (!result.ok) {
 					setMsg(section, `保存に失敗しました: ${result.error ?? '競合'}`, false);
 					return result;
 				}
 				baseProfileRef.current = result.profile;
+				deferredRef.current = result.persisted === false;
+				if (result.persistError != null) {
+					setMsg(section, `保存に失敗しました: ${result.persistError}`, false);
+				}
 				if (versionRef.current === versionAtSave) {
 					setProfile(result.profile);
 					profileRef.current = result.profile;
-					setDirty(false); dirtyRef.current = false;
-					setSavedText(`保存・反映しました（${new Date().toLocaleTimeString()}）`);
+					// Deferred ack: engine applied, disk write lands
+					// at drag end — stay dirty until the commit.
+					if (!deferredRef.current) {
+						setDirty(false); dirtyRef.current = false;
+						setSavedText(`保存・反映しました（${new Date().toLocaleTimeString()}）`);
+					}
 				} else {
 					// Edited while saving: rebase those edits onto the
 					// confirmed profile, then save again.
@@ -962,16 +1043,18 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 					}
 					scheduleAutosave();
 				}
-				if (section === 'autosave' && result.problems.length) {
-					setSavedText(`保存・反映しました（警告: ${result.problems.join(' / ')}）`);
+				if (!deferredRef.current && result.persistError == null) {
+					if (section === 'autosave' && result.problems.length) {
+						setSavedText(`保存・反映しました（警告: ${result.problems.join(' / ')}）`);
+					}
+					setMsg(
+						section,
+						result.problems.length
+							? `保存・反映しました（警告: ${result.problems.join(' / ')}）`
+							: '保存・反映しました。',
+						true,
+					);
 				}
-				setMsg(
-					section,
-					result.problems.length
-						? `保存・反映しました（警告: ${result.problems.join(' / ')}）`
-						: '保存・反映しました。',
-					true,
-				);
 				return result;
 			} catch (error) {
 				setMsg(section, `保存に失敗しました: ${String(error)}`, false);
@@ -1106,14 +1189,22 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 								: ''
 						}`;
 	const engineIsError = engineError || (engine != null && !engine.binaryPath) || (engine?.lastError != null && !engine.ready);
-	const latencyPath = engine?.latency?.path;
-	const latencyText = engine?.latency
-		? `レイテンシ推定: 声 約${(latencyPath?.estimatedVoiceMs ?? engine.latency.totalMs).toFixed(0)}ms / Mix 約${(latencyPath?.estimatedLiveMs ?? engine.latency.totalMs).toFixed(0)}ms（キャプチャ約${(latencyPath?.captureRingMs ?? 0).toFixed(0)}＋ブロック${(latencyPath?.engineBlockMs ?? 5).toFixed(0)}＋インサート${engine.latency.totalMs.toFixed(2)}＋補正約${(latencyPath?.compensationMs ?? 0).toFixed(1)}＋再生約${(latencyPath?.workletMs ?? 0).toFixed(0)}ms。ネットワーク／Opus／受信側除く）${engine.levels?.tickLateMs != null ? ` / 実測 ティック遅れ最大${engine.levels.tickLateMs.toFixed(1)}ms・キャプチャ滞留${(engine.levels.captureRingMs ?? 0).toFixed(1)}ms` : ''}${
-				engine.latency.slots.some((slot) => slot.failed)
-					? ` / 読み込み失敗スロット: ${engine.latency.slots.filter((slot) => slot.failed).length} 件（バイパス中）`
-					: ''
-			}`
-		: '';
+	// Per-path latency diagnostics: measured fragments (capture
+	// ring, engine tick/process, PCM transfer, worklet standing)
+	// are labelled 実測, plug-in latency 申告, and the total stays
+	// a design estimate. See LatencyDiagnostics for the rules.
+	const latencyLines: ReadonlyArray<string> = engine?.latency
+		? formatStudioLatencyDiagnostics({
+				latency: engine.latency,
+				measured: engine.latencyDiagnostics ?? engine.levels ?? null,
+				snapshot: getStudioLatencySnapshot(),
+				slotNameFor: (slotId) =>
+					[...(profile?.voiceFx.vst3Slots ?? []), ...(profile?.masterInserts ?? [])].find(
+						(slot) => slot.id === slotId,
+					)?.name,
+				droppedPcmFrames: engine.droppedPcmFrames,
+			})
+		: [];
 
 	// ---- actions ----
 	const playTone = async (pan: number, freq: number, gainValue: number, ms: number): Promise<void> => {
@@ -1387,7 +1478,9 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 					{props.embedded ? null : <h2 className={styles.sectionTitle}>スタジオ</h2>}
 					<Note>{portableText}</Note>
 					<p className={engineIsError ? styles.err : styles.note}>{engineText}</p>
-					{latencyText && <Note>{latencyText}</Note>}
+					{latencyLines.map((line) => (
+						<Note key={line}>{line}</Note>
+					))}
 					<p className={dirty ? styles.note : styles.ok} role="status">
 						{dirty ? '未保存の変更があります（自動で保存・即時反映します）' : savedText || '保存済み'}
 					</p>
@@ -1479,7 +1572,7 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 					{msg('preset')}
 				</Section>
 				<Section id="studio-shared-inputs" title="共有インプット">
-					<Note>入力毎モノ／ステレオ。無音・DAWペアは全体値。共有先はミキサーのI/O・センド。</Note>
+					<Note>入力毎モノ／ステレオ。無音・DAWペアは全体値。送り先はミキサーのI/O・センド（Out·Voice／Out·Live／Out·Monitor）。</Note>
 					{profile.sources.map((src, i) => {
 						const patchSource = (patch: Partial<StudioSource>): void =>
 							update((draft) => {
@@ -1870,47 +1963,8 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 				</Section>
 				</>}
 					outputExtras={<>
-				<Section id="studio-tracks" title="出力・トラック割当">
-					<Note>オーディオ共有の開始・停止はミキサーのAudio。ここは共有先・トラック名のみ。</Note>
-					<label className={styles.label}>
-						共有先
-						<select className={styles.select} value={settings.audioShareDestination ?? 'fluxer'} onChange={(e) => setSetting('audioShareDestination', e.target.value as StudioSettings['audioShareDestination'])}>
-							<option value="fluxer">Fluxer</option>
-							<option value="discord">Discord</option>
-							<option value="both">両方</option>
-						</select>
-					</label>
-					<label className={styles.label}>
-						トラック名（受信側表示）
-						<input className={styles.numberInput} type="text" value={settings.audioShareTrackName ?? 'オーディオ共有'} onChange={(e) => setSetting('audioShareTrackName', e.target.value)} />
-					</label>
-					{profile.sources.map((src, i) => (
-						<div key={src.id} className={styles.row}>
-							<label className={styles.label}>
-								{src.name} 公開トラック名（空欄=表示名{src.deviceName ? `／デバイス: ${src.deviceName}` : ''}）
-								<input
-									className={styles.input}
-									type="text"
-									placeholder={src.name}
-									value={src.trackName}
-									onChange={(e) =>
-										update((draft) => {
-											draft.sources[i]!.trackName = e.target.value;
-										})
-									}
-								/>
-							</label>
-							<Check
-								label="個別トラックとしてpublish"
-								checked={src.trackEnabled !== false}
-								onChange={(v) =>
-									update((draft) => {
-										draft.sources[i]!.trackEnabled = v;
-									})
-								}
-							/>
-						</div>
-					))}
+				<Section id="studio-tracks" title="出力（Master OUT）">
+					<Note>全トラックはMasterIN（Out）へ集約し、Master OUTがFluxer（Voice＋Live別トラック）とDiscordへ同時に出力。マイクテスト返しも同信号。画面／アプリ共有音声のみ例外。オーディオ共有の開始・停止はミキサーのAudio。</Note>
 					<Note>AEC常時無効。自アプリ音の除外は維持。</Note>
 					<Note>レートはデバイス追従（内部48kHz）。デバイス・音量は音声設定。</Note>
 					<label className={styles.label}>
