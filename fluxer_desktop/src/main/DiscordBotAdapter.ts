@@ -720,7 +720,7 @@ export function plainDiscordError(error: unknown): string {
 		return 'そのサーバー／チャンネルへBotがアクセスできません。招待済みか、チャンネルの権限上書きでBotが見えるか確認してください。';
 	}
 	if (/missing permissions|50013/i.test(message)) {
-		return 'Botの権限が不足しています。招待プリセットで招待し直すか、Discord側でBotのロールに権限を足してください。';
+		return 'Botの権限が不足しています。Discord側でBotのロールに権限を足してください。';
 	}
 	if (/unknown guild|10004/i.test(message)) return 'サーバーが見つかりません（Bot未参加か削除済みです）。招待URLからBotを追加してください。';
 	if (/unknown channel|10003/i.test(message)) return 'チャンネルが見つかりません（削除済みかBotに見えません）。一覧を更新してください。';
@@ -1766,7 +1766,7 @@ function missingPermission<T = Record<string, never>>(
 	if (granted || me.permissions.has('Administrator')) return null;
 	return {
 		ok: false,
-		error: `権限「${DISCORD_PERMISSION_LABELS_JA[permission]}」がありません。招待プリセット（モデレーション／管理）で招待し直すか、Discord側でBotのロールに権限を足してください。`,
+		error: `権限「${DISCORD_PERMISSION_LABELS_JA[permission]}」がありません。Discord側でBotのロールに権限を足してください。`,
 	};
 }
 
