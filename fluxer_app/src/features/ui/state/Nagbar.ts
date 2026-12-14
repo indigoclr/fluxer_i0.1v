@@ -11,17 +11,11 @@ interface NagbarSettings {
 	pwaInstallDismissed: boolean;
 	pushNotificationDismissed: boolean;
 	desktopNotificationDismissed: boolean;
-	premiumGracePeriodDismissed: boolean;
-	premiumExpiredDismissed: boolean;
-	premiumOnboardingDismissed: boolean;
-	giftInventoryDismissed: boolean;
 	desktopDownloadDismissed: boolean;
 	mobileAppDismissed: boolean;
 	pendingBulkDeletionDismissed: Record<string, boolean>;
 	invitesDisabledDismissed: Record<string, boolean>;
 	guildMfaRequirementDismissed: Record<string, boolean>;
-	priceAnnouncementDismissed: Record<string, boolean>;
-	legacyPriceOptInDismissed: Record<string, boolean>;
 	visionaryMfaDismissed: boolean;
 	forceConnectionNotice: boolean;
 	forceEmailVerification: boolean;
@@ -29,10 +23,6 @@ interface NagbarSettings {
 	forceUnclaimedAccount: boolean;
 	forceDesktopNotification: boolean;
 	forceInvitesDisabled: boolean;
-	forcePremiumGracePeriod: boolean;
-	forcePremiumExpired: boolean;
-	forcePremiumOnboarding: boolean;
-	forceGiftInventory: boolean;
 	forceDesktopDownload: boolean;
 	forceMobileApp: boolean;
 	forceVisionaryMfa: boolean;
@@ -48,10 +38,6 @@ interface NagbarSettings {
 	forceHideUnclaimedAccount: boolean;
 	forceHideDesktopNotification: boolean;
 	forceHideInvitesDisabled: boolean;
-	forceHidePremiumGracePeriod: boolean;
-	forceHidePremiumExpired: boolean;
-	forceHidePremiumOnboarding: boolean;
-	forceHideGiftInventory: boolean;
 	forceHideDesktopDownload: boolean;
 	forceHideMobileApp: boolean;
 	forceHideVisionaryMfa: boolean;
@@ -68,8 +54,6 @@ export type NagbarToggleKey = Exclude<
 	| 'guildMfaRequirementDismissed'
 	| 'invitesDisabledDismissed'
 	| 'pendingBulkDeletionDismissed'
-	| 'priceAnnouncementDismissed'
-	| 'legacyPriceOptInDismissed'
 >;
 
 export class Nagbar implements NagbarSettings {
@@ -77,17 +61,11 @@ export class Nagbar implements NagbarSettings {
 	pwaInstallDismissed = false;
 	pushNotificationDismissed = false;
 	desktopNotificationDismissed = false;
-	premiumGracePeriodDismissed = false;
-	premiumExpiredDismissed = false;
-	premiumOnboardingDismissed = false;
-	giftInventoryDismissed = false;
 	desktopDownloadDismissed = false;
 	mobileAppDismissed = false;
 	pendingBulkDeletionDismissed: Record<string, boolean> = {};
 	invitesDisabledDismissed: Record<string, boolean> = {};
 	guildMfaRequirementDismissed: Record<string, boolean> = {};
-	priceAnnouncementDismissed: Record<string, boolean> = {};
-	legacyPriceOptInDismissed: Record<string, boolean> = {};
 	visionaryMfaDismissed = false;
 	scheduledMaintenanceDismissalVersion = 0;
 	unclaimedAccountDismissedThisSession = false;
@@ -96,10 +74,6 @@ export class Nagbar implements NagbarSettings {
 	forceUnclaimedAccount = false;
 	forceDesktopNotification = false;
 	forceInvitesDisabled = false;
-	forcePremiumGracePeriod = false;
-	forcePremiumExpired = false;
-	forcePremiumOnboarding = false;
-	forceGiftInventory = false;
 	forceDesktopDownload = false;
 	forceMobileApp = false;
 	forceVisionaryMfa = false;
@@ -115,10 +89,6 @@ export class Nagbar implements NagbarSettings {
 	forceHideUnclaimedAccount = false;
 	forceHideDesktopNotification = false;
 	forceHideInvitesDisabled = false;
-	forceHidePremiumGracePeriod = false;
-	forceHidePremiumExpired = false;
-	forceHidePremiumOnboarding = false;
-	forceHideGiftInventory = false;
 	forceHideDesktopDownload = false;
 	forceHideMobileApp = false;
 	forceHideVisionaryMfa = false;
@@ -144,28 +114,20 @@ export class Nagbar implements NagbarSettings {
 				'pwaInstallDismissed',
 				'pushNotificationDismissed',
 				'desktopNotificationDismissed',
-				'premiumGracePeriodDismissed',
-				'premiumExpiredDismissed',
-				'premiumOnboardingDismissed',
-				'giftInventoryDismissed',
 				'desktopDownloadDismissed',
 				'mobileAppDismissed',
 				'pendingBulkDeletionDismissed',
 				'invitesDisabledDismissed',
 				'guildMfaRequirementDismissed',
-				'priceAnnouncementDismissed',
-				'legacyPriceOptInDismissed',
 				'visionaryMfaDismissed',
 			],
+			// Premium/gift/price nagbars were removed: their dismissal
+			// fields in the synced message are ignored and no longer written.
 			toMessage: (s) => ({
 				iosInstall: s.iosInstallDismissed,
 				pwaInstall: s.pwaInstallDismissed,
 				pushNotification: s.pushNotificationDismissed,
 				desktopNotification: s.desktopNotificationDismissed,
-				premiumGracePeriod: s.premiumGracePeriodDismissed,
-				premiumExpired: s.premiumExpiredDismissed,
-				premiumOnboarding: s.premiumOnboardingDismissed,
-				giftInventory: s.giftInventoryDismissed,
 				desktopDownload: s.desktopDownloadDismissed,
 				mobileApp: s.mobileAppDismissed,
 				iosApp: s.mobileAppDismissed,
@@ -174,26 +136,18 @@ export class Nagbar implements NagbarSettings {
 				pendingBulkDeletion: {...s.pendingBulkDeletionDismissed},
 				invitesDisabled: {...s.invitesDisabledDismissed},
 				guildMfaRequirement: {...s.guildMfaRequirementDismissed},
-				priceAnnouncement: {...s.priceAnnouncementDismissed},
-				legacyPriceOptIn: {...s.legacyPriceOptInDismissed},
 			}),
 			applyMessage: (s, m) => {
 				s.iosInstallDismissed = m.iosInstall;
 				s.pwaInstallDismissed = m.pwaInstall;
 				s.pushNotificationDismissed = m.pushNotification;
 				s.desktopNotificationDismissed = m.desktopNotification;
-				s.premiumGracePeriodDismissed = m.premiumGracePeriod;
-				s.premiumExpiredDismissed = m.premiumExpired;
-				s.premiumOnboardingDismissed = m.premiumOnboarding;
-				s.giftInventoryDismissed = m.giftInventory;
 				s.desktopDownloadDismissed = m.desktopDownload;
 				s.mobileAppDismissed = m.mobileApp || m.iosApp || m.androidApp;
 				s.visionaryMfaDismissed = m.visionaryMfa;
 				s.pendingBulkDeletionDismissed = {...m.pendingBulkDeletion};
 				s.invitesDisabledDismissed = {...m.invitesDisabled};
 				s.guildMfaRequirementDismissed = {...m.guildMfaRequirement};
-				s.priceAnnouncementDismissed = {...m.priceAnnouncement};
-				s.legacyPriceOptInDismissed = {...m.legacyPriceOptIn};
 			},
 		});
 	}
@@ -204,14 +158,6 @@ export class Nagbar implements NagbarSettings {
 
 	getGuildMfaRequirementDismissed(guildId: string): boolean {
 		return this.guildMfaRequirementDismissed[guildId] ?? false;
-	}
-
-	getPriceAnnouncementDismissed(campaignId: string): boolean {
-		return this.priceAnnouncementDismissed[campaignId] ?? false;
-	}
-
-	getLegacyPriceOptInDismissed(campaignId: string): boolean {
-		return this.legacyPriceOptInDismissed[campaignId] ?? false;
 	}
 
 	bumpScheduledMaintenanceDismissed(): void {
@@ -240,20 +186,6 @@ export class Nagbar implements NagbarSettings {
 		};
 	}
 
-	dismissPriceAnnouncement(campaignId: string): void {
-		this.priceAnnouncementDismissed = {
-			...this.priceAnnouncementDismissed,
-			[campaignId]: true,
-		};
-	}
-
-	dismissLegacyPriceOptIn(campaignId: string): void {
-		this.legacyPriceOptInDismissed = {
-			...this.legacyPriceOptInDismissed,
-			[campaignId]: true,
-		};
-	}
-
 	reset(nagbarType: NagbarToggleKey): void {
 		this[nagbarType] = false;
 	}
@@ -271,17 +203,11 @@ export class Nagbar implements NagbarSettings {
 		this.pwaInstallDismissed = false;
 		this.pushNotificationDismissed = false;
 		this.desktopNotificationDismissed = false;
-		this.premiumGracePeriodDismissed = false;
-		this.premiumExpiredDismissed = false;
-		this.premiumOnboardingDismissed = false;
-		this.giftInventoryDismissed = false;
 		this.desktopDownloadDismissed = false;
 		this.mobileAppDismissed = false;
 		this.pendingBulkDeletionDismissed = {};
 		this.invitesDisabledDismissed = {};
 		this.guildMfaRequirementDismissed = {};
-		this.priceAnnouncementDismissed = {};
-		this.legacyPriceOptInDismissed = {};
 		this.visionaryMfaDismissed = false;
 		this.unclaimedAccountDismissedThisSession = false;
 		this.forceEmailVerification = false;
@@ -289,10 +215,6 @@ export class Nagbar implements NagbarSettings {
 		this.forceUnclaimedAccount = false;
 		this.forceDesktopNotification = false;
 		this.forceInvitesDisabled = false;
-		this.forcePremiumGracePeriod = false;
-		this.forcePremiumExpired = false;
-		this.forcePremiumOnboarding = false;
-		this.forceGiftInventory = false;
 		this.forceDesktopDownload = false;
 		this.forceMobileApp = false;
 		this.forceVisionaryMfa = false;
@@ -308,10 +230,6 @@ export class Nagbar implements NagbarSettings {
 		this.forceHideUnclaimedAccount = false;
 		this.forceHideDesktopNotification = false;
 		this.forceHideInvitesDisabled = false;
-		this.forceHidePremiumGracePeriod = false;
-		this.forceHidePremiumExpired = false;
-		this.forceHidePremiumOnboarding = false;
-		this.forceHideGiftInventory = false;
 		this.forceHideDesktopDownload = false;
 		this.forceHideMobileApp = false;
 		this.forceHideVisionaryMfa = false;
