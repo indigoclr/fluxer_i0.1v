@@ -156,7 +156,16 @@ export interface StudioMachineLoad {
 const GIB = 1024 * 1024 * 1024;
 const round1 = (value: number): number => Math.round(value * 10) / 10;
 
+let machineInfoCache: Promise<StudioMachineInfo> | null = null;
 async function machineInfo(): Promise<StudioMachineInfo> {
+	// Hardware identity is static for the session; only free RAM moves.
+	// Cache the GPU probe instead of re-running it per settings open.
+	if (machineInfoCache == null) machineInfoCache = detectMachineInfo();
+	const info = await machineInfoCache;
+	return {...info, freeRamGB: round1(os.freemem() / GIB)};
+}
+
+async function detectMachineInfo(): Promise<StudioMachineInfo> {
 	const fallback: StudioMachineInfo = {
 		cores: 0,
 		cpuModel: 'unknown',
@@ -434,10 +443,18 @@ function syncAudioShareActivity(profile: StudioProfile): void {
 	applyActivityReport({source: 'share', liveSharing: enabled}, profile);
 }
 
+let lastBridgeStateJson = '';
 function broadcastBridgeState(): void {
+	// Activity reports and profile saves broadcast repeatedly with the
+	// same payload (a save broadcasts twice via audio-share sync);
+	// identical state is not re-sent, so renderers do not re-render.
+	const state = bridgeState();
+	const json = JSON.stringify(state);
+	if (json === lastBridgeStateJson) return;
+	lastBridgeStateJson = json;
 	for (const win of BrowserWindow.getAllWindows()) {
 		if (!win.isDestroyed() && win.getTitle() !== 'Fluxer Studio 設定') {
-			win.webContents.send('fluxer-studio:bridge-state-changed', bridgeState());
+			win.webContents.send('fluxer-studio:bridge-state-changed', state);
 		}
 	}
 }
@@ -461,6 +478,19 @@ const studioEngine = new StudioEngine({
 	},
 	onBlacklistSlots: (slotIds, reason) => persistBlacklistedSlots(slotIds, reason),
 	onEvent: (event) => {
+		if (event.type === 'levels') {
+			// Meter push (2026-12-14): levels go straight to visible
+			// windows at the engine's tier-capped rate (high 60 fps)
+			// instead of waiting for the renderer's 250 ms status
+			// poll, which capped meters at ~4 fps. Hidden/minimized
+			// windows get nothing; the renderer coalesces to rAF and
+			// drops intermediates, so this never queues up.
+			for (const win of BrowserWindow.getAllWindows()) {
+				if (!win.isDestroyed() && win.isVisible() && !win.isMinimized()) {
+					win.webContents.send('fluxer-studio:levels', event);
+				}
+			}
+		}
 		if (event.type === 'editor-opened' || event.type === 'editor-failed') {
 			for (const win of BrowserWindow.getAllWindows()) {
 				if (!win.isDestroyed()) win.webContents.send('fluxer-studio:editor-event', event);
@@ -727,6 +757,24 @@ export function registerStudioIpcHandlers(): void {
 		// Parallelism is bounded so a large plugin folder cannot
 		// saturate a low-spec machine.
 		let scanCache = force ? emptyVst3ScanCache() : loadVst3ScanCache(dataBase());
+		// Coalesce cache persistence: each finished module used to
+		// reload + rewrite the whole cache file (O(n²) on a large
+		// folder). Update memory immediately, write once after a
+		// short quiet period; the catalog end also saves.
+		let scanCacheSaveTimer: ReturnType<typeof setTimeout> | null = null;
+		const scheduleScanCacheSave = (): void => {
+			if (scanCacheSaveTimer != null) return;
+			scanCacheSaveTimer = setTimeout(() => {
+				scanCacheSaveTimer = null;
+				// Merge entries a concurrent scan persisted meanwhile
+				// (force-rescan intentionally discards the old cache).
+				const merged = force
+					? scanCache
+					: {version: 3 as const, entries: {...loadVst3ScanCache(dataBase()).entries, ...scanCache.entries}};
+				saveVst3ScanCache(dataBase(), merged);
+			}, 500);
+			scanCacheSaveTimer.unref?.();
+		};
 		const runScan = (plugin: DiscoveredPlugin, fingerprint: ReturnType<typeof vst3ModuleFingerprint>): Promise<Array<ScannedPlugin>> =>
 			new Promise<Array<ScannedPlugin>>((resolve) => {
 				const isShell = isWaveShellModule(plugin.path);
@@ -768,8 +816,8 @@ export function registerStudioIpcHandlers(): void {
 					// background shell scan that finishes after the
 					// catalog returned still lands in the cache file.
 					if (fingerprint != null && result.length > 0 && result.every((entry) => entry.scanError == null && entry.classId != null)) {
-						scanCache = storeVst3ScanCache(force ? scanCache : loadVst3ScanCache(dataBase()), plugin.path, fingerprint, result);
-						saveVst3ScanCache(dataBase(), scanCache);
+						scanCache = storeVst3ScanCache(scanCache, plugin.path, fingerprint, result);
+						scheduleScanCacheSave();
 					}
 					resolve(result);
 				});
@@ -838,6 +886,13 @@ export function registerStudioIpcHandlers(): void {
 				studioEngine.configure(updated);
 			}
 		} catch { /* re-resolution is best-effort */ }
+		// Blacklist read once for the whole catalog (this used to load
+		// + migrate the profile once per plug-in — hundreds of times
+		// with WaveShell expanded).
+		const blacklistKeys = new Set(
+			(() => { try { return currentProfile().vst3Blacklist ?? []; } catch { return []; } })()
+				.map((entry) => entry.toLowerCase()),
+		);
 		return catalog
 			.filter((plugin) => {
 				const key = `${plugin.path}|${plugin.classId ?? plugin.name}`;
@@ -846,9 +901,10 @@ export function registerStudioIpcHandlers(): void {
 				return true;
 			})
 			.map((plugin) => {
-				const bl = (() => { try { return currentProfile().vst3Blacklist ?? []; } catch { return []; } })();
 				const base = plugin.path.split(/[\\/]/).pop()?.toLowerCase() ?? '';
-				const hidden = bl.filter((e) => { const k=e.toLowerCase(); return plugin.classId != null && (k === plugin.classId.toLowerCase() || k === `${plugin.classId}|${base}`.toLowerCase()); }).length;
+				const hidden = plugin.classId == null ? 0
+					: Number(blacklistKeys.has(plugin.classId.toLowerCase()))
+						+ Number(blacklistKeys.has(`${plugin.classId}|${base}`.toLowerCase()));
 				const withDiag = plugin.isWaveShell ? {...plugin, scanDiagnostics: `${plugin.scanDiagnostics ?? `shell=${plugin.path}`}; blacklistMatching=${hidden} (not hidden, retryable)`} : plugin;
 				return withDiag.authorization ? {...withDiag, authorization: {...withDiag.authorization, checkedAt: new Date().toISOString(), method: 'enumeration/instantiation', hints}} : withDiag;
 			})
@@ -865,16 +921,22 @@ export function registerStudioIpcHandlers(): void {
 			portableIssue: configured?.portableIssue ?? null,
 		};
 	});
-	const tokenName = (): string => loadStudioProfile(dataBase()).profile.discord.tokenSecretName;
-	ipcMain.handle(STUDIO_IPC_CHANNELS.discordStatus, () => ({
-		hasToken: hasStudioSecret(dataBase(), tokenName()),
-		decryptable: getStudioSecret(dataBase(), tokenName()) != null,
-		notificationsEnabled: currentProfile().discord.notificationsEnabled !== false,
+	const tokenName = (): string => currentProfile().discord.tokenSecretName;
+	ipcMain.handle(STUDIO_IPC_CHANNELS.discordStatus, () => {
+		// One profile read + one secret decrypt per status call
+		// (previously three profile loads and two secret reads).
+		const profile = currentProfile();
+		const name = profile.discord.tokenSecretName;
+		return {
+		hasToken: hasStudioSecret(dataBase(), name),
+		decryptable: getStudioSecret(dataBase(), name) != null,
+		notificationsEnabled: profile.discord.notificationsEnabled !== false,
 		// Fixed invisible presence, app-running only. Not settings.
 		presence: 'invisible' as const,
 		onlineOnlyWhileAppRuns: true,
 		state: getDiscordBotState(),
-	}));
+		};
+	});
 	ipcMain.handle(STUDIO_IPC_CHANNELS.discordSetToken, (_event, raw: unknown) => {
 		if (typeof raw !== 'string' || !isPlausibleBotToken(raw)) {
 			return {ok: false, error: 'トークンの形式が正しくありません。Developer Portalで発行したBotトークンを貼り付けてください。'};
@@ -1061,7 +1123,16 @@ export function registerStudioIpcHandlers(): void {
 	// selected as mixer inputs: 入力デバイス / 出力デバイスのループバック /
 	// アプリ出力 (process loopback). Fluxer's own process tree is removed
 	// from the app list (echo prevention). Never throws.
+	// Input enumeration spawns the engine; settings + every mixer
+	// strip I/O menu ask for it. Dedupe concurrent calls and reuse a
+	// 2 s result (devices/apps do not change faster than a menu open;
+	// reopening after 2 s re-enumerates, so nothing goes stale).
+	let shareInputsCache: {at: number; value: unknown} | null = null;
+	let shareInputsInFlight: Promise<unknown> | null = null;
 	ipcMain.handle(STUDIO_IPC_CHANNELS.listShareInputs, async () => {
+		if (shareInputsCache != null && Date.now() - shareInputsCache.at < 2000) return shareInputsCache.value;
+		if (shareInputsInFlight != null) return shareInputsInFlight;
+		shareInputsInFlight = (async () => {
 		const empty = {capture: [] as Array<ShareInput>, render: [] as Array<ShareInput>, processes: [] as Array<ShareInput>, error: null as string | null};
 		const binary = locateStudioEngineBinary();
 		if (binary == null) {
@@ -1109,6 +1180,13 @@ export function registerStudioIpcHandlers(): void {
 			processes: apps,
 			error: parsed.error ?? null,
 		};
+		})().then((value) => {
+			shareInputsCache = {at: Date.now(), value};
+			return value;
+		}).finally(() => {
+			shareInputsInFlight = null;
+		});
+		return shareInputsInFlight;
 	});
 	ipcMain.handle(STUDIO_IPC_CHANNELS.selfTest, async () => {
 		const checks: Array<{name: string; ok: boolean; detail: string}> = [];
@@ -1160,14 +1238,18 @@ export function registerStudioIpcHandlers(): void {
 		openStudioWindow();
 		return {ok: true};
 	});
-	// Studio settings open by default; --fluxer-studio is accepted for
-	// compatibility but no longer required. Open now and again after a
-	// short delay so the window is not lost behind the main window
-	// during startup; openStudioWindow is idempotent (focus if open).
-	openStudioWindow();
-	setTimeout(() => openStudioWindow(), 3000);
-	// Re-launching the app (second instance) reopens the studio window:
-	// covers the case where it was closed or hidden behind the main window.
-	app.on('second-instance', () => openStudioWindow());
+	// Startup does NOT auto-open studio settings (2026-12-14 speed
+	// pass): rendering the settings tab + its profile/input/machine
+	// loads on every launch taxed startup for a surface the user did
+	// not ask for. Settings open on explicit action (openWindow IPC,
+	// settings UI, shortcut). Re-launching only focuses the existing
+	// window, per the portable spec.
+	app.on('second-instance', () => {
+		const main = BrowserWindow.getAllWindows().find((win) => !win.isDestroyed());
+		if (main == null) return;
+		if (main.isMinimized()) main.restore();
+		main.show();
+		main.focus();
+	});
 	logger.info('Studio IPC handlers registered', {portable: isPortableMode()});
 }
