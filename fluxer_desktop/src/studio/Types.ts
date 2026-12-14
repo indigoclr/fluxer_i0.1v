@@ -548,6 +548,10 @@ export interface ShareInputSelection {
 	/** Target pid for WASAPI process loopback (children included). */
 	readonly targetProcessId: number | null;
 	readonly targetProcessName: string | null;
+	/** IF loopback channel pair start (0-based, even); absent = pair 1-2.
+	 * The designated audio-share output must keep the pair the
+	 * mixer input was set to, or it captures the wrong pair. */
+	readonly channelPairStart?: number;
 }
 
 export interface DiscordBotConfig {
