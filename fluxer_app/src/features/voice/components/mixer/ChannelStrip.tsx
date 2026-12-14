@@ -18,7 +18,7 @@
  * (removed; legacy values are
  * migration backup only, never applied).
  * Audio processing applies to the direct input and the master only.
- * DAW share / app audio / other input strips and buses are
+ * Generic mixer-input / app audio / other input strips and buses are
  * mixer-only (input preamp / fader / pan / mute / solo / routing /
  * sends): they have NO insert chain or insert UI. The master strip
  * shows exactly 5 insert slots (built-in + VST3 mixed, same picker /
@@ -120,9 +120,12 @@ export interface MixerSourceLike {
 	/** WASAPI endpoint id for capture / render-loopback; null for process. */
 	deviceId?: string | null;
 	inputKind?: string;
+	/** capture / render-loopback / process-loopback (mixer-input). */
+	inputGroup?: string;
 	targetProcessId?: number | null;
 	targetProcessName?: string | null;
 	deviceName?: string | null;
+	channelPairStart?: number;
 	trackName?: string;
 	mono?: boolean;
 }
@@ -135,12 +138,8 @@ export interface MixerStripLike {
 	pan: number;
 	panLeft?: number;
 	panRight?: number;
-	legacyPanDepthDb?: number;
 	/** Built-in input preamp percent 0-398 (+12.0 dB max; unity 100). */
 	preampPercent?: number;
-	/** Removed output preamp, migration backup only. */
-	legacyOutputPreampPercent?: number;
-	legacyGroupId?: string | null;
 	soloSafe?: boolean;
 	color?: string | null;
 	inactive?: boolean;
@@ -155,10 +154,8 @@ export interface MixerBusLike {
 	pan: number;
 	panLeft?: number;
 	panRight?: number;
-	legacyPanDepthDb?: number;
 	soloSafe?: boolean;
 	preampPercent?: number;
-	legacyOutputPreampPercent?: number;
 	color?: string | null;
 	inactive?: boolean;
 }
@@ -169,8 +166,6 @@ export interface MixerRouteLike {
 	toId: string;
 	enabled: boolean;
 	gainDb: number;
-	/** Removed Pre/Post send tap, migration backup only. */
-	legacyPreFader?: boolean;
 	followMainPan?: boolean;
 	pan?: number;
 	muted?: boolean;
@@ -183,23 +178,17 @@ export interface MixerRouteLike {
 export interface MixerSettingsLike {
 	masterGainDb?: number;
 	masterMuted?: boolean;
-	legacyMasterPan?: number;
 	panDepthDb?: number;
 	masterSoloSafe?: boolean;
-	legacyMasterOutputPreampPercent?: number;
 	mixerNarrow?: boolean;
-	legacyMixerMeterMode?: 'pre' | 'post';
 	mixerPeakHold?: '3s' | 'infinite' | 'none';
 	mixerBottomCollapsed?: boolean;
 	mixerWideMeters?: boolean;
 	mixerPanelHeightPx?: number;
-	mixerWindowConfigs?: Array<unknown>;
-	legacyMixerVcaGainDb?: Record<string, number>;
 	mixerFrozenInsertEnabled?: Record<string, boolean> | null;
 	/** Remembered editor popup position per slot id (built-in + VST3). */
 	pluginEditorPositions?: Record<string, {x: number; y: number}>;
 }
-export interface MixerWindowConfig {narrow: boolean; wideMeters: boolean; legacyMeterMode?: 'pre'|'post'; peakHold: '3s'|'infinite'|'none'; heightPx: number; bottomCollapsed: boolean;}
 
 export interface MixerProfileInsertSlot {
 	id: string;
@@ -225,25 +214,7 @@ export interface MixerProfileLike {
 	voiceFx: {
 		/** Mic capture endpoint id (WASAPI); null = system default. */
 		inputDeviceId?: string | null;
-		processors?: Array<{id: string; kind: string; enabled: boolean; params: Record<string, number>}>;
 		vst3Slots?: Array<MixerProfileInsertSlot>;
-	};
-	/**
-	 * DAW/app share input selection — the exact same fields the
-	 * スタジオ settings tab writes (fluxer_desktop DawShareConfig).
-	 * `inputs` stays `unknown[]` here so callers with looser local
-	 * profile types remain assignable; entries are ShareInputSelection
-	 * ({id, group, inputKind, name, deviceId, targetProcessId,
-	 * targetProcessName}) and are parsed defensively before use.
-	 */
-	dawShare?: {
-		inputKind?: string;
-		deviceId?: string | null;
-		inputDeviceIds?: Array<string>;
-		channelPair?: [number, number];
-		targetProcessId?: number | null;
-		targetProcessName?: string | null;
-		inputs?: Array<unknown>;
 	};
 	vst3Blacklist?: Array<string>;
 	vst3CrashStrikes?: Record<string, number>;
@@ -1145,7 +1116,7 @@ function PreampControl({
 // One channel strip
 // ---------------------------------------------------------------------------
 
-export type MixerStripKind = 'voice' | 'daw' | 'input' | 'bus' | 'master';
+export type MixerStripKind = 'voice' | 'input' | 'bus' | 'master';
 
 export interface MixerPluginChoice {
 	id: string;
@@ -1213,7 +1184,7 @@ export interface MixerSendDestination {
 /** Master-strip top section: latency + aggregated I/O detection,
  * where other strips have their input preamp. The single I/O検出
  * button re-enumerates input devices, output-device loopback and
- * app (DAW) outputs for every strip selector; per-strip refresh
+ * app outputs for every strip selector; per-strip refresh
  * buttons do not exist. */
 function MasterLatencyReadout({info, ioDetect}: {info?: MixerLatencyInfo | null; ioDetect?: MixerIoDetectStatus | null}) {
 	const lines = masterLatencyLines(info);
@@ -1233,7 +1204,7 @@ function MasterLatencyReadout({info, ioDetect}: {info?: MixerLatencyInfo | null;
 					className={styles.masterIoButton}
 					disabled={detecting || ioDetect == null}
 					aria-label="入力デバイス・出力デバイスのループバック・アプリ出力を検出"
-					title="I/O検出: 入力デバイス／出力デバイスのループバック／アプリ出力（DAW）を再列挙し、全ストリップのI/O選択へ反映"
+					title="I/O検出: 入力デバイス／出力デバイスのループバック／アプリ出力を再列挙し、全ストリップのI/O選択へ反映"
 					onClick={() => ioDetect?.onDetect()}
 					data-flx="voice.mixer.strip.master-io-detect-button"
 				>
@@ -1310,7 +1281,7 @@ export interface ChannelStripProps {
 	/** Bus strips only: incoming-route candidates for the IN selector. */
 	busInputs?: Array<MixerBusInputCandidate>;
 	onBusInputToggle?: (fromId: string, checked: boolean) => void;
-	/** Input source selector rendered in the I/O IN row (voice/DAW strips). */
+	/** Input source selector rendered in the I/O IN row (voice/mixer-input strips). */
 	ioInputSelector?: ReactNode;
 	/** Small note under the IN row (e.g. enumeration error / empty state). */
 	ioInputNote?: string;
@@ -3116,7 +3087,6 @@ export function MixerViewControls<P extends MixerProfileLike>({
 	const toggle = (label: string, active: boolean, patch: Partial<MixerSettingsLike>, title?: string) => (
 		<button type="button" className={clsx(styles.viewToggle, active && styles.viewToggleActive)} aria-pressed={active} title={title ?? label} onClick={() => edit(patch)} data-flx="voice.mixer.view-toggle">{label}</button>
 	);
-	const configs = settings.mixerWindowConfigs ?? [];
 	return (
 		<div className={styles.viewControls} aria-label="View" data-flx="voice.mixer.view-controls">
 			{toggle(settings.mixerNarrow ? 'Narrow' : 'Wide', settings.mixerNarrow === true, {mixerNarrow: settings.mixerNarrow !== true}, 'Narrow')}
@@ -3124,18 +3094,6 @@ export function MixerViewControls<P extends MixerProfileLike>({
 			<select className={styles.miniSelect} aria-label="Peak" title="Peak" value={settings.mixerPeakHold ?? '3s'} onChange={(event) => edit({mixerPeakHold: event.target.value as '3s' | 'infinite' | 'none'})} data-flx="voice.mixer.view-peak-hold-select">
 				<option value="3s">3s</option><option value="infinite">∞</option><option value="none">Off</option>
 			</select>
-			{[0,1,2,3].map((i) => (
-				<button key={i} type="button" className={clsx(styles.viewToggle, configs[i] != null && styles.viewToggleActive)} title={`Window ${i+1} (Alt: Save)`} aria-label={`Window ${i+1}`} onClick={(e) => {
-					if (e.altKey) {
-						const next = [...configs]; while (next.length < 4) next.push(null);
-						next[i] = {narrow: settings.mixerNarrow === true, wideMeters: settings.mixerWideMeters === true, peakHold: settings.mixerPeakHold ?? '3s', heightPx: settings.mixerPanelHeightPx ?? 0, bottomCollapsed: settings.mixerBottomCollapsed !== false};
-						edit({mixerWindowConfigs: next});
-					} else if (configs[i] != null) {
-						const c = configs[i] as MixerWindowConfig;
-						edit({mixerNarrow: c.narrow, mixerWideMeters: c.wideMeters, mixerPeakHold: c.peakHold, mixerPanelHeightPx: c.heightPx, mixerBottomCollapsed: c.bottomCollapsed});
-					}
-				}} data-flx="voice.mixer.window-config">{i+1}</button>
-			))}
 		</div>
 	);
 }
@@ -3163,17 +3121,19 @@ export interface MixerStripBankProps<P extends MixerProfileLike> {
 // ---------------------------------------------------------------------------
 // Per-strip input selection (I/O section only).
 //
-// Same three groups and same profile fields as the スタジオ settings tab:
-// ①入力デバイス ②出力デバイスのループバック ③アプリ出力, enumerated
-// through the same `window.fluxerStudio.listShareInputs` preload API
-// (capture / render / processes). Selection writes dawShare.inputs /
-// inputKind / deviceId / targetProcessId (+ the matching source) for DAW
-// strips and voiceFx.inputDeviceId (+ source.deviceId) for the voice
-// strip, through the caller's existing profile edit/save path with
-// immediate=true, so the engine reconfigures right away. When the API is
-// unavailable (web) or enumeration fails, the selector degrades to a
-// disabled current-value display plus an honest note; the saved profile
-// value is never cleared by an empty list.
+// Three groups: ①入力デバイス ②出力デバイスのループバック
+// ③アプリ出力, enumerated through the
+// `window.fluxerStudio.listShareInputs` preload API (capture /
+// render / processes). Selection writes only that strip's own
+// source fields (deviceId / inputKind / inputGroup /
+// targetProcessId / targetProcessName / deviceName) for
+// mixer-input strips and voiceFx.inputDeviceId (+ source.deviceId)
+// for the voice strip, through the caller's existing profile
+// edit/save path with immediate=true, so the engine reconfigures
+// right away. When the API is unavailable (web) or enumeration
+// fails, the selector degrades to a disabled current-value display
+// plus an honest note; the saved profile value is never cleared by
+// an empty list.
 // ---------------------------------------------------------------------------
 
 type ShareInputGroup = 'capture' | 'render-loopback' | 'process-loopback';
@@ -3183,7 +3143,7 @@ interface MixerShareInput {
 	name: string;
 	group: ShareInputGroup;
 	inputKind: string;
-	hearsExclusiveDaw: boolean;
+	hearsExclusiveAsio: boolean;
 	note: string | null;
 	targetProcessId: number | null;
 	targetProcessName: string | null;
@@ -3192,7 +3152,7 @@ interface MixerShareInput {
 const SHARE_INPUT_GROUPS: ReadonlyArray<readonly [ShareInputGroup, string]> = [
 	['capture', '① 入力デバイス'],
 	['render-loopback', '② 出力デバイスのループバック'],
-	['process-loopback', '③ アプリ出力（DAWアプリを選ぶ）'],
+	['process-loopback', '③ アプリ出力'],
 ];
 
 const GROUP_INPUT_KIND_FALLBACK: Record<ShareInputGroup, string> = {
@@ -3216,7 +3176,7 @@ function parseShareInputs(raw: unknown, group: ShareInputGroup): Array<MixerShar
 				typeof record.inputKind === 'string' && record.inputKind !== ''
 					? record.inputKind
 					: GROUP_INPUT_KIND_FALLBACK[group],
-			hearsExclusiveDaw: record.hearsExclusiveDaw === true,
+			hearsExclusiveAsio: record.hearsExclusiveAsio === true || record.hearsExclusiveDaw === true,
 			note: typeof record.note === 'string' && record.note !== '' ? record.note : null,
 			targetProcessId: typeof record.targetProcessId === 'number' ? record.targetProcessId : null,
 			targetProcessName:
@@ -3224,58 +3184,6 @@ function parseShareInputs(raw: unknown, group: ShareInputGroup): Array<MixerShar
 		});
 	}
 	return inputs;
-}
-
-interface ShareInputSelectionLike {
-	id: string;
-	group: ShareInputGroup;
-	inputKind: string;
-	name: string;
-	deviceId: string | null;
-	targetProcessId: number | null;
-	targetProcessName: string | null;
-}
-
-function parseSelection(raw: unknown): ShareInputSelectionLike | null {
-	if (raw == null || typeof raw !== 'object') return null;
-	const record = raw as Record<string, unknown>;
-	if (typeof record.id !== 'string' || record.id === '') return null;
-	const group: ShareInputGroup =
-		record.group === 'render-loopback' || record.group === 'process-loopback'
-			? record.group
-			: 'capture';
-	return {
-		id: record.id,
-		group,
-		inputKind:
-			typeof record.inputKind === 'string' && record.inputKind !== ''
-				? record.inputKind
-				: GROUP_INPUT_KIND_FALLBACK[group],
-		name: typeof record.name === 'string' && record.name !== '' ? record.name : record.id,
-		deviceId: typeof record.deviceId === 'string' ? record.deviceId : null,
-		targetProcessId: typeof record.targetProcessId === 'number' ? record.targetProcessId : null,
-		targetProcessName:
-			typeof record.targetProcessName === 'string' ? record.targetProcessName : null,
-	};
-}
-
-function toSelection(input: MixerShareInput): ShareInputSelectionLike {
-	return {
-		id: input.id,
-		group: input.group,
-		inputKind: input.inputKind,
-		name: input.name,
-		deviceId: input.group === 'process-loopback' ? null : input.id,
-		targetProcessId: input.targetProcessId,
-		targetProcessName: input.targetProcessName,
-	};
-}
-
-/** daw-share = inputs[0], daw-share-2 = inputs[1], … (settings multi-select). */
-function dawInputIndex(sourceId: string): number {
-	if (sourceId === 'daw-share') return 0;
-	const match = /^daw-share-(\d+)$/.exec(sourceId);
-	return match == null ? 0 : Math.max(0, Number(match[1]) - 1);
 }
 
 export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBankProps<P>) {
@@ -3983,12 +3891,12 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 				const source = profile.sources.find((candidate) => candidate.id === strip.sourceId);
 				const name = source?.name ?? strip.sourceId;
 				const isVoice = source?.kind === 'voice-mic' || source?.kind === 'microphone';
-				const isDaw = source?.kind === 'daw-share';
-				const kind: MixerStripKind = isVoice ? 'voice' : isDaw ? 'daw' : 'input';
-				const typeLabel = isVoice ? 'Voice' : isDaw ? 'DAW' : 'In';
+				const isMixerInput = source?.kind === 'mixer-input';
+				const kind: MixerStripKind = isVoice ? 'voice' : 'input';
+				const typeLabel = isVoice ? 'Voice' : 'In';
 				// Processing is direct-input-only: only the voice strip gets
 				// the built-in (gate/EQ/comp/limiter, labelled 内蔵) + VST3
-				// chain. DAW/app/other inputs get no inserts at all (not even
+				// chain. Mixer-input/app/other inputs get no inserts at all (not even
 				// empty slots); ChannelStrip also refuses to render the
 				// section for any non-voice kind.
 				const inserts: Array<MixerInsertSlot> = isVoice
@@ -4018,7 +3926,7 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 					levels == null ? (isVoice || source?.mono === true ? [null] : [null, null]) : stripMeterFeed(levels);
 				const sourceState = props.engineRunning === false ? '○' : sourceLevel == null ? '—' : sourceLevel.state === 'signal' ? '信号' : sourceLevel.state === 'unrouted' ? '未送信' : sourceLevel.state === 'no-input' ? '未選択' : sourceLevel.state === 'muted' ? 'Mute' : '無音';
 
-				// I/O input selector: voice = mic capture device, DAW =
+				// I/O input selector: voice = mic capture device, mixer-input =
 				// ①②③ three-group select. Other strips keep plain text.
 				let ioInputSelector: ReactNode = undefined;
 				let ioInputNote: string | undefined = undefined;
@@ -4077,18 +3985,14 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 							</select>
 						</>
 					);
-				} else if (isDaw) {
+				} else if (isMixerInput) {
 					const inputs = shareInputs ?? [];
-					const index = dawInputIndex(strip.sourceId);
-					const saved = parseSelection(profile.dawShare?.inputs?.[index]);
-					// Current value: saved selection, else derive from the
-					// source fields / enumerated list (legacy profiles).
+					// Current value derives from this source's own selection
+					// fields (inputGroup/deviceId/targetProcessId), matched
+					// against the enumerated list when available.
 					let currentValue = '';
 					let currentLabel: string | null = null;
-					if (saved != null) {
-						currentValue = `${saved.group}:${saved.id}`;
-						currentLabel = saved.name;
-					} else if (source?.targetProcessId != null) {
+					if (source?.targetProcessId != null) {
 						const found = inputs.find(
 							(input) =>
 								input.group === 'process-loopback' &&
@@ -4100,8 +4004,15 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 								: `process-loopback:process:${source.targetProcessId}:${source.targetProcessName ?? ''}`;
 						currentLabel = found?.name ?? source.targetProcessName ?? `PID ${source.targetProcessId}`;
 					} else if (source?.deviceId != null && source.deviceId !== '') {
-						const found = inputs.find((input) => input.id === source.deviceId);
-						currentValue = found != null ? `${found.group}:${found.id}` : `capture:${source.deviceId}`;
+						const found =
+							inputs.find(
+								(input) => input.id === source.deviceId && input.group === source.inputGroup,
+							) ?? inputs.find((input) => input.id === source.deviceId);
+						const group =
+							source.inputGroup === 'render-loopback' || source.inputGroup === 'process-loopback'
+								? source.inputGroup
+								: (found?.group ?? 'capture');
+						currentValue = `${group}:${source.deviceId}`;
 						currentLabel = found?.name ?? source.deviceName ?? source.deviceId;
 					}
 					const currentInList = inputs.some(
@@ -4115,7 +4026,7 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 							<select
 								className={styles.miniSelect}
 								aria-label={`${name} 入力選択（入力デバイス／出力デバイスのループバック／アプリ出力）`}
-								title="DAW出力を受け取る入力: ①入力デバイス ②出力デバイスのループバック ③アプリ出力。②③はWASAPI共有モードのみでASIO排他出力のDAWは聞こえません。変更は即時保存・エンジンへ反映されます"
+								title="入力: ①入力デバイス ②出力デバイスのループバック ③アプリ出力。②③はWASAPI共有モードのみでASIO排他出力は聞こえません。ASIO排他出力は①入力デバイス（IFループバック）を選択してください。変更は即時保存・エンジンへ反映されます"
 								value={currentValue}
 								disabled={shareInputs == null || inputs.length === 0}
 								onChange={(event) => {
@@ -4128,36 +4039,17 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 									);
 									if (chosen == null) return;
 									edit((draft) => {
-										const selection = toSelection(chosen);
-										const existing: Array<ShareInputSelectionLike | null> = (draft.dawShare?.inputs ?? []).map(parseSelection);
-									while (existing.length <= index) existing.push(null);
-										existing[index] = selection;
-										const primary = existing[0] ?? selection;
-										const firstProcess = primary.targetProcessId != null ? primary : null;
-										draft.dawShare = {
-											...draft.dawShare,
-											inputKind: primary.inputKind,
-											deviceId: primary.deviceId,
-											inputDeviceIds: existing.map((entry) => entry?.id ?? ''),
-											channelPair: draft.dawShare?.channelPair ?? [0, 1],
-											targetProcessId: firstProcess?.targetProcessId ?? null,
-											targetProcessName: firstProcess?.targetProcessName ?? null,
-											inputs: existing as Array<ShareInputSelectionLike>,
-										};
 										const target = draft.sources.find(
 											(candidate) => candidate.id === strip.sourceId,
 										);
 										if (target) {
 											target.enabled = true;
-											target.deviceId = selection.deviceId;
-											target.inputKind = selection.inputKind;
-											target.targetProcessId = selection.targetProcessId;
-											target.targetProcessName = selection.targetProcessName;
+											target.deviceId = chosen.group === 'process-loopback' ? null : chosen.id;
+											target.inputKind = chosen.inputKind;
+											target.inputGroup = chosen.group;
+											target.targetProcessId = chosen.targetProcessId;
+											target.targetProcessName = chosen.targetProcessName;
 											target.deviceName = chosen.name;
-											// Primary keeps its DAW出力共有 name
-											// (settings preset); extra inputs are
-											// named after the chosen endpoint.
-											if (index > 0) target.name = chosen.name;
 										}
 									}, true);
 								}}
@@ -4188,7 +4080,7 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 													data-flx="voice.mixer.strip.io-input-option"
 												>
 													{input.name}
-													{input.hearsExclusiveDaw ? ' ★' : ''}
+													{input.hearsExclusiveAsio ? ' ★' : ''}
 												</option>
 											))}
 									</optgroup>
