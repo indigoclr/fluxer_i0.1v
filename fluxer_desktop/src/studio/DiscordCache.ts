@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 /**
- * Stale-while-revalidate cache with in-flight dedupe + metrics.
+ * Stale-while-revalidate cache with in-flight dedupe.
  *
  * Two correctness rules beyond plain SWR:
  * - Generation guard: invalidate() during an in-flight load must
@@ -12,15 +12,6 @@
  *   ({ok:false}) is cached only briefly, so a transient Discord
  *   error does not stick for the full success TTL.
  */
-export interface DiscordCacheStats {
-	hits: number;
-	staleHits: number;
-	misses: number;
-	deduped: number;
-	loads: number;
-	loadMs: number;
-}
-
 export interface SwrCacheOptions<T> {
 	/** True when the loaded value represents a failure result. */
 	isFailure?: (data: T) => boolean;
@@ -32,7 +23,6 @@ export class SwrCache<T> {
 	private entries = new Map<string, {at: number; ttlMs: number; data: T}>();
 	private inflight = new Map<string, Promise<T>>();
 	private generations = new Map<string, number>();
-	readonly stats: DiscordCacheStats = {hits: 0, staleHits: 0, misses: 0, deduped: 0, loads: 0, loadMs: 0};
 
 	constructor(private now: () => number = Date.now) {}
 
@@ -44,15 +34,12 @@ export class SwrCache<T> {
 	): Promise<T> {
 		const hit = this.entries.get(key);
 		if (hit && this.now() - hit.at < Math.min(ttlMs, hit.ttlMs)) {
-			this.stats.hits++;
 			return hit.data;
 		}
 		if (hit) {
-			this.stats.staleHits++;
 			void this.load(key, ttlMs, loader, options).catch(() => undefined);
 			return hit.data;
 		}
-		this.stats.misses++;
 		return this.load(key, ttlMs, loader, options);
 	}
 
@@ -64,12 +51,9 @@ export class SwrCache<T> {
 	): Promise<T> {
 		const existing = this.inflight.get(key);
 		if (existing) {
-			this.stats.deduped++;
 			return existing;
 		}
 		const generation = this.generations.get(key) ?? 0;
-		const started = this.now();
-		this.stats.loads++;
 		const promise = loader()
 			.then((data) => {
 				if ((this.generations.get(key) ?? 0) === generation) {
@@ -83,7 +67,6 @@ export class SwrCache<T> {
 				return data;
 			})
 			.finally(() => {
-				this.stats.loadMs += this.now() - started;
 				if (this.inflight.get(key) === promise) this.inflight.delete(key);
 			});
 		this.inflight.set(key, promise);
