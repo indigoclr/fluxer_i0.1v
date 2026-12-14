@@ -120,6 +120,7 @@ export const KeyboardShortcutsCheatsheetModal = observer(() => {
 		voice_and_video: i18n._(VOICE_AND_VIDEO_DESCRIPTOR),
 		accounts: i18n._(ACCOUNTS_DESCRIPTOR),
 		misc: i18n._(MISCELLANEOUS_DESCRIPTOR),
+		studio: 'スタジオ',
 	};
 	const sections = useMemo(() => {
 		const result: Record<KeybindSection, Array<CheatsheetShortcut>> = {
@@ -131,6 +132,7 @@ export const KeyboardShortcutsCheatsheetModal = observer(() => {
 			voice_and_video: [],
 			accounts: [],
 			misc: [],
+			studio: [],
 		};
 		for (const sectionId of DEFAULT_KEYBIND_SECTIONS) {
 			const entries = defaults.filter((entry) => entry.section === sectionId && !entry.hideFromDefaults);
