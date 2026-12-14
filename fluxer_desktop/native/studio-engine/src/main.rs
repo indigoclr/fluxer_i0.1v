@@ -75,21 +75,38 @@ struct Shared {
 fn capture_key(
     profile: &serde_json::Value,
     voice_needed: bool,
-    daw_needed: bool,
+    mixer_input_ids: &[String],
     audio_share_needed: bool,
 ) -> String {
+    // Mixer input selections live on sources[] kind
+    // 'mixer-input'; a legacy dawShare selection is included so
+    // an unmigrated profile still rebuilds captures when it
+    // changes (the engine synthesizes input-1... from it).
+    let mixer_sources: Vec<&serde_json::Value> = profile
+        .get("sources")
+        .and_then(|v| v.as_array())
+        .map(|sources| {
+            sources
+                .iter()
+                .filter(|source| {
+                    source.get("kind").and_then(|v| v.as_str()) == Some("mixer-input")
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     serde_json::json!({
         "mic": profile.get("voiceFx").and_then(|v| v.get("inputDeviceId")),
-        "daw": profile.get("dawShare"),
+        "mixerInputs": mixer_sources,
+        "legacyMixerInputs": profile.get("dawShare"),
         // Designated audio-share output: re-designating it (or
         // toggling audio share) rebuilds only captures.
         "audioShareEnabled": profile.get("settings").and_then(|v| v.get("audioShareEnabled")),
         "audioShareOutput": profile.get("settings").and_then(|v| v.get("audioShareOutput")),
         "own": profile.get("ownProcessId"),
         "voice": voice_needed,
-        "dawCap": daw_needed,
+        "mixerInputCap": mixer_input_ids,
         "audioShareCap": audio_share_needed,
-        "inactive": profile.get("strips").and_then(|v| v.as_array()).map(|a| a.iter().map(|st| st.get("inactive").cloned().unwrap_or(serde_json::Value::Bool(false))).collect::<Vec<_>>()),
+        "inactive": profile.get("strips").and_then(|v| v.as_array()).map(|a| a.iter().map(|st| serde_json::json!([st.get("sourceId"), st.get("inactive").cloned().unwrap_or(serde_json::Value::Bool(false))])).collect::<Vec<_>>()),
     })
     .to_string()
 }
@@ -489,10 +506,16 @@ fn serve() {
                     let mut guard = shared.lock().unwrap();
                     guard.config = Arc::new(EngineConfig::from_profile(profile));
                     let voice_needed = guard.config.voice_capture_needed(&guard.activity);
-                    let daw_needed = guard.config.daw_capture_needed(&guard.activity);
+                    let mixer_input_ids: Vec<String> = guard
+                        .config
+                        .needed_mixer_inputs(&guard.activity)
+                        .iter()
+                        .map(|input| input.source_id.clone())
+                        .collect();
                     let audio_share_needed =
                         guard.config.audio_share_capture_needed(&guard.activity);
-                    let cap = capture_key(profile, voice_needed, daw_needed, audio_share_needed);
+                    let cap =
+                        capture_key(profile, voice_needed, &mixer_input_ids, audio_share_needed);
                     if cap != guard.capture_key {
                         guard.capture_key = cap;
                         guard.capture_version += 1;
@@ -509,10 +532,16 @@ fn serve() {
                 let mut guard = shared.lock().unwrap();
                 guard.activity = Activity::from_value(&command);
                 let voice_needed = guard.config.voice_capture_needed(&guard.activity);
-                let daw_needed = guard.config.daw_capture_needed(&guard.activity);
+                let mixer_input_ids: Vec<String> = guard
+                    .config
+                    .needed_mixer_inputs(&guard.activity)
+                    .iter()
+                    .map(|input| input.source_id.clone())
+                    .collect();
                 let audio_share_needed =
                     guard.config.audio_share_capture_needed(&guard.activity);
-                let cap = capture_key(&profile, voice_needed, daw_needed, audio_share_needed);
+                let cap =
+                    capture_key(&profile, voice_needed, &mixer_input_ids, audio_share_needed);
                 if cap != guard.capture_key {
                     guard.capture_key = cap;
                     guard.capture_version += 1;
@@ -553,9 +582,11 @@ fn serve() {
 
 struct Captures {
     mic: Option<CaptureHandle>,
-    /// One capture per selected DAW/app input, each with its own ring;
-    /// the audio loop sums them into the live bus.
-    daw: Vec<(CaptureHandle, Arc<Ring>)>,
+    /// One capture per needed mixer input, keyed by source id,
+    /// each with its own ring and strip. A None handle means
+    /// that input's capture could not open (reported, level
+    /// state 'no-input'); other inputs keep sounding.
+    mixer_inputs: Vec<(String, Option<CaptureHandle>, Arc<Ring>)>,
     /// Designated audio-share output capture (direct, no strip).
     audio_share: Option<(CaptureHandle, Arc<Ring>)>,
     generation: u64,
@@ -566,8 +597,10 @@ impl Captures {
         if let Some(handle) = self.mic.take() {
             handle.stop();
         }
-        for (handle, _) in self.daw.drain(..) {
-            handle.stop();
+        for (_, handle, _) in self.mixer_inputs.drain(..) {
+            if let Some(handle) = handle {
+                handle.stop();
+            }
         }
         if let Some((handle, _)) = self.audio_share.take() {
             handle.stop();
@@ -738,7 +771,7 @@ fn audio_loop(
         }
     };
     let mic_ring = Arc::new(Ring::new(CAPTURE_RING_CAPACITY_FRAMES));
-    let mut captures = Captures { mic: None, daw: Vec::new(), audio_share: None, generation: u64::MAX };
+    let mut captures = Captures { mic: None, mixer_inputs: Vec::new(), audio_share: None, generation: u64::MAX };
     let mut chain: Vec<ChainSlot> = Vec::new();
     let mut master_chains: MasterChains = empty_master_chains();
     let mut chain_version = u64::MAX;
@@ -747,6 +780,10 @@ fn audio_loop(
     let mut live_synced_config: Option<Arc<EngineConfig>> = None;
     let mut silence = SilenceDetector::new(-70.0, 3000);
     let mut silence_warned = false;
+    // Source id the aggregate silence warning is reported under
+    // (first captured mixer input), so clearing it targets the
+    // same strip even after the needed set changes.
+    let mut silence_source: Option<String> = None;
     // Post-master PTT gate ramp state (None = snap on first block).
     let mut push_to_talk_ramp_step: Option<u16> = None;
     // Last-applied (silence threshold, warn-after, latency
@@ -763,9 +800,9 @@ fn audio_loop(
     let mut graph_out = graph::GraphOutput::default();
     let mut graph_inputs: HashMap<String, Vec<f32>> = HashMap::new();
     let mut voice_block = vec![0.0f32; BLOCK_FRAMES * 2];
-    let mut daw_raw_block = vec![0.0f32; BLOCK_FRAMES * 2];
+    let mut mixer_raw_block = vec![0.0f32; BLOCK_FRAMES * 2];
     let mut share_direct_block = vec![0.0f32; BLOCK_FRAMES * 2];
-    let mut daw_part = vec![0.0f32; BLOCK_FRAMES * 2];
+    let mut input_part = vec![0.0f32; BLOCK_FRAMES * 2];
     let mut self_capture_warned = false;
     // VST3 preload: new/changed plugins load on a side thread while
     // the previous chain (or dry audio) keeps passing; the swap
@@ -809,7 +846,7 @@ fn audio_loop(
     let mut engine_process_ms_max = 0.0f64;
     let mut next_latency_diag_ms = 0u64;
     // (tickLateMs, captureRingMs, captureRingMicMs,
-    //  captureRingDawMs, engineProcessMsMax)
+    //  captureRingInputMs, engineProcessMsMax)
     let mut last_latency_diag: Option<(f64, f64, f64, f64, f64)> = None;
     // Slow diagnostics (tick lateness, capture-ring fill, external
     // slot in/out) ride the levels event at most once per second;
@@ -858,7 +895,7 @@ fn audio_loop(
         // Routing-aware capture need (track-off releases capture;
         // sends into an active destination wake their source).
         let voice_needed = config.voice_capture_needed(&activity);
-        let daw_needed = config.daw_capture_needed(&activity);
+        let mixer_inputs_needed = config.any_mixer_input_capture_needed(&activity);
         let audio_share_needed = config.audio_share_capture_needed(&activity);
         // Master inserts run whenever any destination is produced
         // or metered (call / share / Discord / monitor / mic test).
@@ -881,12 +918,17 @@ fn audio_loop(
                     "voice-mic",
                 ));
             }
-            if daw_needed {
-                for kind in daw_capture_kinds(&config, &events) {
-                    let ring = Arc::new(Ring::new(CAPTURE_RING_CAPACITY_FRAMES));
-                    let handle = spawn_capture(kind, ring.clone(), events.clone(), "daw-share");
-                    captures.daw.push((handle, ring));
-                }
+            // One capture per needed mixer input, under its own
+            // source id/strip. A failed kind (unsupported,
+            // process-loopback validation) keeps an entry with
+            // no handle so its level reports 'no-input' instead
+            // of vanishing or faking signal.
+            for (source_id, kind) in mixer_input_capture_kinds(&config, &activity, &events) {
+                let ring = Arc::new(Ring::new(CAPTURE_RING_CAPACITY_FRAMES));
+                let handle = kind.map(|kind| {
+                    spawn_capture(kind, ring.clone(), events.clone(), "mixer-input")
+                });
+                captures.mixer_inputs.push((source_id, handle, ring));
             }
             if audio_share_needed {
                 if let Some(kind) = audio_share_capture_kind(&config, &events) {
@@ -1318,7 +1360,7 @@ fn audio_loop(
         // bus->bus, bus->destination) is a real audio path.
         // Voice: mic -> input preamp -> insert chain -> graph
         // (preamp already applied, graph must not re-apply it).
-        // DAW/app inputs enter the graph raw at their strip input.
+        // Mixer inputs enter the graph raw at their own strip input.
         let mut voice_level_db = -120.0f32;
         let mut voice_clip = false;
         let mut live_clip = false;
@@ -1327,19 +1369,18 @@ fn audio_loop(
         let mut master_left_db = -120.0f32;
         let mut master_right_db = -120.0f32;
         // (id, leftDb, rightDb, clip, state); id is &'static for
-        // voice-mic / daw-share, owned only for extra DAW inputs.
+        // voice-mic, owned per mixer input source id.
         let mut source_levels: Vec<(std::borrow::Cow<'static, str>, f32, f32, bool, &'static str)> =
             Vec::new();
         // Keep only this block's active inputs (stale keys would
         // become graph nodes); retained buffers are reused below.
-        let daw_input_count = if daw_needed { captures.daw.len() } else { 0 };
         graph_inputs.retain(|id, _| {
             (voice_needed && id == "voice-mic")
-                || id == "daw-share" && daw_input_count > 0
-                || id
-                    .strip_prefix("daw-share-")
-                    .and_then(|suffix| suffix.parse::<usize>().ok())
-                    .is_some_and(|number| number >= 2 && number <= daw_input_count)
+                || (mixer_inputs_needed
+                    && captures
+                        .mixer_inputs
+                        .iter()
+                        .any(|(source_id, _, _)| source_id == id))
         });
 
         if config.render_loopback_self_capture() != self_capture_warned {
@@ -1347,7 +1388,7 @@ fn audio_loop(
             if self_capture_warned {
                 events(serde_json::json!({
                     "type": "error",
-                    "message": "出力デバイスのループバックはFluxer自身の再生音（相手の声）も拾います。送信先へ戻る自己キャプチャ循環のため、DAW入力の実効ゲインを制限しました。割当は保持されます。アプリ出力（プロセスループバック、自ツリー除外）への切替を推奨します。",
+                    "message": "出力デバイスのループバックはFluxer自身の再生音（相手の声）も拾います。送信先へ戻る自己キャプチャ循環のため、入力の実効ゲインを制限しました。割当は保持されます。アプリ出力（プロセスループバック、自ツリー除外）への切替を推奨します。",
                 }));
             }
         }
@@ -1389,68 +1430,119 @@ fn audio_loop(
             source_levels.push((std::borrow::Cow::Borrowed("voice-mic"), -120.0, -120.0, false, "inactive"));
         }
 
-        if daw_needed {
-            daw_raw_block.fill(0.0);
-            for (index, (_, ring)) in captures.daw.iter().enumerate() {
-                daw_part.fill(0.0);
-                ring.pull(&mut daw_part);
-                let source_id: std::borrow::Cow<'static, str> = if index == 0 {
-                    std::borrow::Cow::Borrowed("daw-share")
-                } else {
-                    std::borrow::Cow::Owned(format!("daw-share-{}", index + 1))
-                };
+        if mixer_inputs_needed {
+            // Levels are per source id; silence is aggregate over
+            // every captured mixer input (any signal clears it).
+            mixer_raw_block.fill(0.0);
+            let mut any_capture = false;
+            for (source_id, handle, ring) in captures.mixer_inputs.iter() {
+                input_part.fill(0.0);
+                ring.pull(&mut input_part);
+                if handle.is_some() {
+                    any_capture = true;
+                    if silence_source.as_deref() != Some(source_id.as_str())
+                        && !silence_warned
+                    {
+                        silence_source = Some(source_id.clone());
+                    }
+                }
                 if activity.meters_visible {
-                    let left = peak_db_channel(&daw_part, 0);
-                    let right = peak_db_channel(&daw_part, 1);
-                    let route = config.route_gain(&source_id, "live-bus");
+                    let left = peak_db_channel(&input_part, 0);
+                    let right = peak_db_channel(&input_part, 1);
+                    let strip = config.node_strip(source_id).unwrap_or_default();
+                    let routed = if config.routes.is_empty() {
+                        config.first_mixer_input_id() == Some(source_id.as_str())
+                    } else {
+                        config.routes.iter().any(|route| {
+                            route.enabled && !route.muted && route.from_id == *source_id
+                        })
+                    };
                     source_levels.push((
-                        source_id.clone(),
+                        std::borrow::Cow::Owned(source_id.clone()),
                         left,
                         right,
-                        clipped(&daw_part),
-                        if route.is_none() && index > 0 { "unrouted" } else if config.live_strip.muted || config.live_bus_muted { "muted" } else if left.max(right) > -70.0 { "signal" } else { "silent" },
+                        clipped(&input_part),
+                        if handle.is_none() {
+                            "no-input"
+                        } else if !routed {
+                            "unrouted"
+                        } else if strip.muted {
+                            "muted"
+                        } else if left.max(right) > -70.0 {
+                            "signal"
+                        } else {
+                            "silent"
+                        },
                     ));
                 }
-                for (dst, src) in daw_raw_block.iter_mut().zip(daw_part.iter()) {
+                for (dst, src) in mixer_raw_block.iter_mut().zip(input_part.iter()) {
                     *dst = dsp::sanitize(*dst + *src);
                 }
-                if let Some(input) = graph_inputs.get_mut(source_id.as_ref()) {
-                    input.copy_from_slice(&daw_part);
+                if let Some(input) = graph_inputs.get_mut(source_id.as_str()) {
+                    input.copy_from_slice(&input_part);
                 } else {
-                    graph_inputs.insert(source_id.into_owned(), daw_part.clone());
+                    graph_inputs.insert(source_id.clone(), input_part.clone());
                 }
             }
-            if captures.daw.is_empty() && activity.meters_visible {
-                source_levels.push((std::borrow::Cow::Borrowed("daw-share"), -120.0, -120.0, false, "no-input"));
-            }
             if config.settings.silence_warning_enabled {
-                let warning = !captures.daw.is_empty() && silence.observe(&daw_raw_block, now_ms);
+                let warning = any_capture && silence.observe(&mixer_raw_block, now_ms);
                 if warning != silence_warned {
                     silence_warned = warning;
                     events(serde_json::json!({
                         "type": "silence-warning",
-                        "source": "daw-share",
+                        "source": silence_source.clone().unwrap_or_else(|| "input-1".to_string()),
                         "silent": warning,
                         "message": if warning {
-                            "入力が無音です。DAWがASIO出力の場合、WASAPIループバックでは取得できません。オーディオインターフェースのループバック入力ペアを選択してください。"
+                            "入力が無音です。対象アプリがASIO出力の場合、WASAPIループバックでは取得できません。オーディオインターフェースのループバック入力ペアを選択してください。"
+                        } else if any_capture {
+                            "入力の音声を検出しました。"
                         } else {
-                            "DAW入力の音声を検出しました。"
+                            "入力は停止中です。"
                         },
                     }));
                 }
             } else if silence_warned {
                 silence_warned = false;
-                events(serde_json::json!({"type": "silence-warning", "source": "daw-share", "silent": false, "message": "無音警告は無効です。"}));
+                events(serde_json::json!({
+                    "type": "silence-warning",
+                    "source": silence_source.clone().unwrap_or_else(|| "input-1".to_string()),
+                    "silent": false,
+                    "message": "無音警告は無効です。",
+                }));
             }
-        } else {
-            if config.live_strip.inactive && activity.meters_visible {
-                source_levels.push((std::borrow::Cow::Borrowed("daw-share"), -120.0, -120.0, false, "inactive"));
-            }
-            if silence_warned {
-                // Track off / capture released: a stale silence
-                // warning must not stick in the UI.
-                silence_warned = false;
-                events(serde_json::json!({"type": "silence-warning", "source": "daw-share", "silent": false, "message": "DAW入力は停止中です。"}));
+        } else if silence_warned {
+            // Track off / capture released: a stale silence
+            // warning must not stick in the UI.
+            silence_warned = false;
+            events(serde_json::json!({
+                "type": "silence-warning",
+                "source": silence_source.clone().unwrap_or_else(|| "input-1".to_string()),
+                "silent": false,
+                "message": "入力は停止中です。",
+            }));
+        }
+        // Track-off mixer inputs report 'inactive' under their
+        // own source id (captured inputs already reported above).
+        if activity.meters_visible {
+            for input in &config.mixer_inputs {
+                let captured = mixer_inputs_needed
+                    && captures
+                        .mixer_inputs
+                        .iter()
+                        .any(|(source_id, _, _)| source_id == &input.source_id);
+                if !captured
+                    && config
+                        .node_strip(&input.source_id)
+                        .is_some_and(|strip| strip.inactive)
+                {
+                    source_levels.push((
+                        std::borrow::Cow::Owned(input.source_id.clone()),
+                        -120.0,
+                        -120.0,
+                        false,
+                        "inactive",
+                    ));
+                }
             }
         }
 
@@ -1469,18 +1561,14 @@ fn audio_loop(
         }
         // Double prevention: while a direct track sounds, sends
         // from the same output stay out of buses/master. Screen
-        // direct suppresses every share-origin input; audio
-        // share suppresses only mixer inputs capturing the
-        // designated output (other inputs keep sounding).
+        // direct suppresses every mixer input; audio share
+        // suppresses only mixer inputs capturing the designated
+        // output (other inputs keep sounding).
         let suppress_source_ids: Vec<String> = if activity.screen_share_audio_direct {
-            (1..=8)
-                .map(|index| {
-                    if index == 1 {
-                        "daw-share".to_string()
-                    } else {
-                        format!("daw-share-{index}")
-                    }
-                })
+            config
+                .mixer_inputs
+                .iter()
+                .map(|input| input.source_id.clone())
                 .collect()
         } else if share_direct_live {
             config.audio_share_suppressed_source_ids()
@@ -1645,19 +1733,19 @@ fn audio_loop(
         if now_ms >= next_latency_diag_ms {
             next_latency_diag_ms = now_ms + 1000;
             let mic_ms = mic_ring.fill_frames() as f64 * 1000.0 / 48_000.0;
-            let daw_ms = captures
-                .daw
+            let input_ms = captures
+                .mixer_inputs
                 .iter()
-                .map(|(_, ring)| ring.fill_frames())
+                .map(|(_, _, ring)| ring.fill_frames())
                 .max()
                 .unwrap_or(0) as f64
                 * 1000.0
                 / 48_000.0;
             let snapshot = (
                 tick_late_ms_max,
-                mic_ms.max(daw_ms),
+                mic_ms.max(input_ms),
                 mic_ms,
-                daw_ms,
+                input_ms,
                 engine_process_ms_max,
             );
             tick_late_ms_max = 0.0;
@@ -1668,7 +1756,7 @@ fn audio_loop(
                 "tickLateMs": snapshot.0,
                 "captureRingMs": snapshot.1,
                 "captureRingMicMs": snapshot.2,
-                "captureRingDawMs": snapshot.3,
+                "captureRingInputMs": snapshot.3,
                 "engineProcessMsMax": snapshot.4,
             }));
         }
@@ -1853,19 +1941,19 @@ fn audio_loop(
                 // first snapshot, report the current window.
                 let snapshot = last_latency_diag.unwrap_or_else(|| {
                     let mic_ms = mic_ring.fill_frames() as f64 * 1000.0 / 48_000.0;
-                    let daw_ms = captures
-                        .daw
+                    let input_ms = captures
+                        .mixer_inputs
                         .iter()
-                        .map(|(_, ring)| ring.fill_frames())
+                        .map(|(_, _, ring)| ring.fill_frames())
                         .max()
                         .unwrap_or(0) as f64
                         * 1000.0
                         / 48_000.0;
                     (
                         tick_late_ms_max,
-                        mic_ms.max(daw_ms),
+                        mic_ms.max(input_ms),
                         mic_ms,
-                        daw_ms,
+                        input_ms,
                         engine_process_ms_max,
                     )
                 });
@@ -1873,7 +1961,7 @@ fn audio_loop(
                     object.insert("tickLateMs".into(), serde_json::json!(snapshot.0));
                     object.insert("captureRingMs".into(), serde_json::json!(snapshot.1));
                     object.insert("captureRingMicMs".into(), serde_json::json!(snapshot.2));
-                    object.insert("captureRingDawMs".into(), serde_json::json!(snapshot.3));
+                    object.insert("captureRingInputMs".into(), serde_json::json!(snapshot.3));
                     object.insert("engineProcessMsMax".into(), serde_json::json!(snapshot.4));
                 }
             }
@@ -1886,118 +1974,127 @@ fn audio_loop(
     drop(master_chains);
 }
 
-fn capture_kinds_for(
-    inputs: Vec<config::DawInputConfig>,
-    config: &EngineConfig,
-    events: &EventSink,
-) -> Vec<CaptureKind> {
-    // Live process table, fetched once per capture rebuild and
-    // only when a process-loopback input is actually selected.
+/// Live process table, fetched once per capture rebuild and
+/// only when a process-loopback input is actually selected.
+fn process_table_for<'a>(
+    inputs: impl Iterator<Item = &'a config::CaptureInputConfig>,
+) -> Vec<config::ProcessInfo> {
     #[cfg(windows)]
-    let processes = if inputs.iter().any(|input| input.input_kind == "wasapi-process-loopback") {
-        crate::capture_windows::list_processes()
-    } else {
-        Vec::new()
-    };
-    #[cfg(not(windows))]
-    let processes: Vec<config::ProcessInfo> = Vec::new();
-    let mut kinds = Vec::new();
-    for input in inputs {
-        let config::DawInputConfig {
-            input_kind,
-            device_id,
-            target_process_id,
-            target_process_name,
-        } = input;
-        let kind = match input_kind.as_str() {
-            // IF loopback pair / hardware loopback: plain WASAPI capture.
-            "asio-loopback" | "hardware-loopback" => Some(CaptureKind::Endpoint {
-                device_id,
-                channel_pair_start: config.daw.channel_pair[0],
-            }),
-            // Output device taken as input via render loopback.
-            "wasapi-loopback" => Some(CaptureKind::RenderLoopback { device_id }),
-            "wasapi-process-loopback" => match target_process_id {
-                Some(target) => {
-                    // Own tree / ancestor / PID-reuse validation
-                    // against the live process table. The old
-                    // exact-PID check let a renderer/helper child
-                    // or a Fluxer ancestor (whose tree contains
-                    // Fluxer) be captured, echoing the other
-                    // party, and a reused PID captured the wrong
-                    // app entirely.
-                    match validate_process_loopback_target(
-                        target,
-                        target_process_name.as_deref(),
-                        config.own_process_id,
-                        &processes,
-                    ) {
-                        Ok(()) => Some(CaptureKind::ProcessLoopback {
-                            target_process_id: target,
-                            exclude_tree: false,
-                        }),
-                        Err(message) => {
-                            events(serde_json::json!({
-                                "type": "error",
-                                "message": message,
-                            }));
-                            None
-                        }
-                    }
-                }
-                None => {
-                    // Never pretend: no target app selected means no capture.
-                    events(serde_json::json!({
-                        "type": "error",
-                        "message": "アプリ出力が選択されていません。アプリ出力を指定してください。",
-                    }));
-                    None
-                }
-            },
-            "virtual-device" => {
-                events(serde_json::json!({
-                    "type": "error",
-                    "message": "virtual audio devices are unsupported; use IF loopback pair or process loopback",
-                }));
-                None
-            }
-            other => {
-                events(serde_json::json!({
-                    "type": "error",
-                    "message": format!("input kind '{other}' not supported by Windows engine"),
-                }));
-                None
-            }
-        };
-        if let Some(kind) = kind {
-            kinds.push(kind);
+    {
+        if inputs.into_iter().any(|input| input.input_kind == "wasapi-process-loopback") {
+            return crate::capture_windows::list_processes();
         }
+        Vec::new()
     }
-    kinds
+    #[cfg(not(windows))]
+    {
+        let _ = inputs;
+        Vec::new()
+    }
 }
 
-fn daw_capture_kinds(config: &EngineConfig, events: &EventSink) -> Vec<CaptureKind> {
-    // Selected inputs across all three groups; fall back to the primary
-    // dawShare fields for profiles saved before multi-group selection.
-    let inputs = if config.daw.inputs.is_empty() {
-        vec![config::DawInputConfig {
-            input_kind: config.daw.input_kind.clone(),
-            device_id: config.daw.device_id.clone(),
-            target_process_id: config.daw.target_process_id,
-            target_process_name: config.daw.target_process_name.clone(),
-        }]
-    } else {
-        config.daw.inputs.clone()
-    };
-    capture_kinds_for(inputs, config, events)
+/// Capture kind for one selection (mixer input or designated
+/// audio-share output). None = cannot capture; the failure is
+/// reported and nothing is faked. The IF loopback channel pair
+/// is the selection's own channelPairStart.
+fn capture_kind_for(
+    input: &config::CaptureInputConfig,
+    config: &EngineConfig,
+    events: &EventSink,
+    processes: &[config::ProcessInfo],
+) -> Option<CaptureKind> {
+    match input.input_kind.as_str() {
+        // IF loopback pair / hardware loopback: plain WASAPI capture.
+        "asio-loopback" | "hardware-loopback" => Some(CaptureKind::Endpoint {
+            device_id: input.device_id.clone(),
+            channel_pair_start: input.channel_pair_start(),
+        }),
+        // Output device taken as input via render loopback.
+        "wasapi-loopback" => Some(CaptureKind::RenderLoopback {
+            device_id: input.device_id.clone(),
+        }),
+        "wasapi-process-loopback" => match input.target_process_id {
+            Some(target) => {
+                // Own tree / ancestor / PID-reuse validation
+                // against the live process table. The old
+                // exact-PID check let a renderer/helper child
+                // or a Fluxer ancestor (whose tree contains
+                // Fluxer) be captured, echoing the other
+                // party, and a reused PID captured the wrong
+                // app entirely.
+                match validate_process_loopback_target(
+                    target,
+                    input.target_process_name.as_deref(),
+                    config.own_process_id,
+                    processes,
+                ) {
+                    Ok(()) => Some(CaptureKind::ProcessLoopback {
+                        target_process_id: target,
+                        exclude_tree: false,
+                    }),
+                    Err(message) => {
+                        events(serde_json::json!({
+                            "type": "error",
+                            "message": message,
+                        }));
+                        None
+                    }
+                }
+            }
+            None => {
+                // Never pretend: no target app selected means no capture.
+                events(serde_json::json!({
+                    "type": "error",
+                    "message": "アプリ出力が選択されていません。アプリ出力を指定してください。",
+                }));
+                None
+            }
+        },
+        "virtual-device" => {
+            events(serde_json::json!({
+                "type": "error",
+                "message": "virtual audio devices are unsupported; use IF loopback pair or process loopback",
+            }));
+            None
+        }
+        other => {
+            events(serde_json::json!({
+                "type": "error",
+                "message": format!("input kind '{other}' not supported by Windows engine"),
+            }));
+            None
+        }
+    }
+}
+
+/// One (source id, capture kind) per needed mixer input, in
+/// profile order. Failed kinds stay as None so the caller keeps
+/// a per-source 'no-input' level entry.
+fn mixer_input_capture_kinds(
+    config: &EngineConfig,
+    activity: &Activity,
+    events: &EventSink,
+) -> Vec<(String, Option<CaptureKind>)> {
+    let needed = config.needed_mixer_inputs(activity);
+    let processes = process_table_for(needed.iter().copied());
+    needed
+        .iter()
+        .map(|input| {
+            (
+                input.source_id.clone(),
+                capture_kind_for(input, config, events, &processes),
+            )
+        })
+        .collect()
 }
 
 /// Designated audio-share output capture kind (direct; the same
 /// endpoint/app/process-loopback validation as mixer inputs,
 /// including own-tree exclusion and PID-reuse checks).
 fn audio_share_capture_kind(config: &EngineConfig, events: &EventSink) -> Option<CaptureKind> {
-    let designated = config.settings.audio_share_output.clone()?;
-    capture_kinds_for(vec![designated], config, events).into_iter().next()
+    let designated = config.settings.audio_share_output.as_ref()?;
+    let processes = process_table_for(std::iter::once(designated));
+    capture_kind_for(designated, config, events, &processes)
 }
 /// Rebuild one insert chain (VST3 + built-in, same slots;
 /// voice capacity 16, master capacity exactly 5).
