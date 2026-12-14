@@ -45,6 +45,11 @@ export interface MasterLatencyLines {
 	headline: string;
 	pluginLine: string;
 	measuredLine: string;
+	/** Narrow-strip variants: same fixed-width digits, shorter
+	 * labels, so the group fits the 6rem master strip without
+	 * clipping or jitter. Full text stays in `detail`. */
+	pluginLineCompact: string;
+	measuredLineCompact: string;
 	detail: string;
 }
 
@@ -52,6 +57,8 @@ export function masterLatencyLines(info: MixerLatencyInfo | null | undefined): M
 	const headline = `約${formatLatencyMs0(info?.estimatedMs)}ms`;
 	const pluginLine = `PLG ${formatLatencyMs1(info?.pluginMs)} 補正 ${formatLatencyMs1(info?.compensationMs)}`;
 	const measuredLine = `実測 CAP ${formatLatencyMs1(info?.measuredCaptureMs)}ms`;
+	const pluginLineCompact = `P${formatLatencyMs1(info?.pluginMs)} C${formatLatencyMs1(info?.compensationMs)}`;
+	const measuredLineCompact = `CAP${formatLatencyMs1(info?.measuredCaptureMs)}ms`;
 	const detailParts = [
 		finite(info?.estimatedMs)
 			? `送信経路レイテンシ推定 約${info.estimatedMs.toFixed(0)}ms（ネットワーク／Opus／受信側除く）`
@@ -62,5 +69,5 @@ export function masterLatencyLines(info: MixerLatencyInfo | null | undefined): M
 			: '実測 未取得',
 	];
 	if (info?.pluginBreakdown) detailParts.push(`プラグイン内訳 ${info.pluginBreakdown}`);
-	return {headline, pluginLine, measuredLine, detail: detailParts.join('。')};
+	return {headline, pluginLine, measuredLine, pluginLineCompact, measuredLineCompact, detail: detailParts.join('。')};
 }
