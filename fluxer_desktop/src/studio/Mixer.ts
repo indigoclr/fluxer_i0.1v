@@ -38,6 +38,12 @@ export function dbToGain(db: number): number {
 	return 10 ** (db / 20);
 }
 
+/** Fader gain: -60 dB is fader bottom (-inf), exact silence.
+ * Mirrors dsp::fader_gain_db in the native engine. */
+export function faderGainDb(db: number): number {
+	return db <= -60 ? 0 : dbToGain(db);
+}
+
 export function gainToDb(gain: number): number {
 	return gain <= 0 ? Number.NEGATIVE_INFINITY : 20 * Math.log10(gain);
 }
@@ -172,7 +178,7 @@ export function mixStrips(inputs: ReadonlyArray<MixInput>, frames: number): Floa
 	for (const {strip, buffer} of inputs) {
 		if (strip.muted || strip.inactive === true) continue;
 		if (anySolo && !strip.solo && strip.soloSafe !== true) continue;
-		const gain = dbToGain(strip.gainDb);
+		const gain = faderGainDb(strip.gainDb);
 		const m = stripPanMatrix(strip);
 		const available = Math.min(frames, Math.floor(buffer.length / 2));
 		for (let frame = 0; frame < available; frame += 1) {
@@ -187,7 +193,7 @@ export function mixStrips(inputs: ReadonlyArray<MixInput>, frames: number): Floa
 
 export function applyBus(buffer: Float32Array, bus: StereoBus): Float32Array {
 	if (bus.muted) return new Float32Array(buffer.length);
-	const gain = dbToGain(bus.gainDb);
+	const gain = faderGainDb(bus.gainDb);
 	const m = stripPanMatrix(bus);
 	const out = new Float32Array(buffer.length);
 	for (let frame = 0; frame < Math.floor(buffer.length / 2); frame += 1) {
