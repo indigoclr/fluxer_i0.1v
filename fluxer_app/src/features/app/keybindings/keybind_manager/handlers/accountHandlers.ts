@@ -16,7 +16,6 @@ import Accounts from '@app/features/auth/state/Accounts';
 import {switchToSavedAccount} from '@app/features/auth/utils/AccountSwitcherModalUtils';
 import {ACCOUNT_SWITCHER_SLOT_ACTIONS} from '@app/features/input/state/input_keybind/KeybindCommands';
 import type {Account} from '@app/features/platform/state/AuthSession';
-import QuickSwitcher from '@app/features/search/state/QuickSwitcher';
 import * as ToastCommands from '@app/features/ui/commands/ToastCommands';
 import type {I18n} from '@lingui/core';
 import {msg} from '@lingui/core/macro';
@@ -86,11 +85,6 @@ export function registerAccountKeybindHandlers(host: HandlerHost, i18n: I18n): v
 		void jumpToNewestOtherAccountMention(i18n).catch((error: unknown) => {
 			host.logger.error('Failed to jump to the newest mention on another account', error);
 		});
-	});
-	host.register('nav_quick_switcher_accounts', ({type}) => {
-		if (type !== 'press') return;
-		if (QuickSwitcher.getIsOpen()) QuickSwitcher.hide();
-		else QuickSwitcher.show({scope: 'other_accounts'});
 	});
 	for (const [slotIndex, action] of ACCOUNT_SWITCHER_SLOT_ACTIONS.entries()) {
 		host.register(action, ({type}) => {
