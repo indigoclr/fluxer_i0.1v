@@ -31,6 +31,7 @@ import styles from '@app/features/voice/components/discord/DiscordMode.module.cs
 import {groupDiscordChannels, groupUnreadCount} from '@app/features/voice/components/discord/DiscordChannelGroups';
 import {resolveDiscordVoiceActivation, type DiscordVoiceGesture} from '@app/features/voice/components/discord/DiscordVoiceJoinBehavior';
 import {isStudioMixerOpen, StudioMixerButton} from '@app/features/voice/components/mixer/StudioMixerPanel';
+import {reportPushToTalkGateToStudio} from '@app/features/voice/engine/VoiceAudioControls';
 import {observeDocumentDynamicDisplay} from '@app/features/voice/studio/DynamicDisplayVisibility';
 import {saveProfilePatch} from '@app/features/voice/studio/ProfilePatch';
 import {getStudioUiState, loadStudioUiState, patchStudioUiState} from '@app/features/voice/studio/StudioUiState';
@@ -1015,6 +1016,10 @@ function DiscordModeScreen() {
 	const toggleSending = useCallback(() => {
 		if (api == null) return;
 		const next = !(bot?.sending ?? false);
+		// PTT gates Master OUT after the master, Discord included;
+		// report the current gate before sending starts so Discord-
+		// only use never inherits a stale/open gate.
+		if (next) reportPushToTalkGateToStudio();
 		// Call-control toggle: the click itself is the explicit
 		// action (Fluxer mute/share toggles never confirm).
 		void api.discordSetSending(next).then((result) => {
