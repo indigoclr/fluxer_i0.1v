@@ -1,39 +1,21 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 export interface MainWindowRendererGoneContext {
-	platform: NodeJS.Platform;
 	isQuitting: boolean;
-	isMainWindowHidden: boolean;
-	closeToTrayEnabled: boolean;
 	reloadedRecently: boolean;
 }
 
-export type MainWindowRendererGoneAction = 'reload' | 'defer-reload' | 'ignore' | 'quit';
+export type MainWindowRendererGoneAction = 'reload' | 'ignore' | 'quit';
 
-function isRecoverableHiddenCloseToTrayReason(details: Electron.RenderProcessGoneDetails): boolean {
-	return details.reason === 'clean-exit' || details.reason === 'killed';
-}
-
-function shouldKeepHiddenCloseToTrayWindowAlive(context: MainWindowRendererGoneContext): boolean {
-	return (
-		context.platform === 'darwin' && !context.isQuitting && context.isMainWindowHidden && context.closeToTrayEnabled
-	);
-}
-
+// Portable build: there is no close-to-tray hidden main window to
+// keep alive, so a gone renderer either reloads, is ignored while
+// quitting / after a clean exit, or quits after a kill or a repeat.
 export function getMainWindowRendererGoneAction(
 	details: Electron.RenderProcessGoneDetails,
 	context: MainWindowRendererGoneContext,
 ): MainWindowRendererGoneAction {
 	if (context.isQuitting) {
 		return 'ignore';
-	}
-	if (shouldKeepHiddenCloseToTrayWindowAlive(context)) {
-		if (context.reloadedRecently) {
-			return 'defer-reload';
-		}
-		if (isRecoverableHiddenCloseToTrayReason(details)) {
-			return 'reload';
-		}
 	}
 	if (details.reason === 'killed' || context.reloadedRecently) {
 		return 'quit';
