@@ -655,8 +655,9 @@ export interface StudioSettings {
 	readonly stereoTestRightHz: number;
 	readonly stereoTestLevel: number;
 	readonly stereoSeparationDb: number;
-	/** Screen share (one-window): region crop is wired; screenShareAppAudio /
-	 * screenShareSceneSource are saved but NOT yet consumed (unwired). */
+	/** Screen share (one-window): region crop is wired; screenShareAppAudio is consumed by the share start flow (OFF forces
+	 * video-only); screenShareSceneSource selection is saved but scene
+	 * composite publish is NOT yet wired. */
 	readonly screenShareRegionEnabled: boolean;
 	readonly screenShareRegionX: number;
 	readonly screenShareRegionY: number;
