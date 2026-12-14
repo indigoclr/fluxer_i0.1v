@@ -3647,7 +3647,7 @@ export default function StudioTab(): React.ReactElement {
 						<Note>{scanStatus}</Note>
 						<Note>成功したスキャンのみキャッシュします。失敗・タイムアウトは次回再試行します。</Note>
 						<Note>
-							Waves WaveShellは1ファイルに多数のプラグインを含むため、スキャン結果には中のプラグインが個別に表示されます。同じWaveShellから異なるプラグインを複数スロットへ追加できます。Wavesのライセンス認証・AppData利用はプラグイン側の仕様で、ポータブル範囲外です。
+							Waves WaveShellは1ファイルに多数のプラグインを含むため、スキャン結果には中のプラグインが個別に表示されます。同じWaveShellから異なるプラグインを複数スロットへ追加できます。Waves／iLokのライセンス、ドングル、アカウント、ベンダーAppDataはポータブル範囲外です。未認証プラグインも一覧に残り選択でき、ベンダーポップアップを表示します。認証後は再スキャン／再試行してください（失敗は永続キャッシュしません）。パスワードやアクティベーションコードは本アプリに入力しないでください。
 						</Note>
 						<label className={styles.label}>
 							プラグイン検索（名前・モジュール名）
@@ -3678,12 +3678,12 @@ export default function StudioTab(): React.ReactElement {
 										return (!plugin.isWaveShell && key === plugin.path.toLowerCase()) || (plugin.classId != null && (key === plugin.classId.toLowerCase() || key === `${plugin.classId}|${base}`.toLowerCase()));
 									});
 									return (
-										<option key={`${plugin.path}|${plugin.classId ?? plugin.name}`} value={index} disabled={genericShell || plugin.scanError != null || blacklisted}>
+										<option key={`${plugin.path}|${plugin.classId ?? plugin.name}`} value={index} disabled={genericShell || blacklisted}>
 											{plugin.name}
 											{plugin.isWaveShell ? `（WaveShell: ${plugin.moduleName ?? ''}）` : ''}
 											{genericShell ? '（WaveShellファイル自体は挿入不可。個別プラグインを選んでください）' : ''}
 											{blacklisted ? '（ブラックリスト）' : ''}
-											{plugin.scanError ? `（エラー: ${plugin.scanError}）` : ''}
+											{plugin.authorization?.status === 'unauthorized' ? '（未認証・選択可）' : ''}{plugin.scanError ? `（エラー: ${plugin.scanError}）` : ''}
 										</option>
 									);
 								})}
