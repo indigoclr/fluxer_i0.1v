@@ -104,10 +104,6 @@ export const CANCEL_DESCRIPTOR = msg({
 	message: 'Cancel',
 	comment: 'Generic secondary-button label that dismisses a modal/sheet/form without saving.',
 });
-export const OKAY_DESCRIPTOR = msg({
-	message: 'Okay',
-	comment: 'Generic acknowledgement button on an informational alert. Closes the alert.',
-});
 export const GO_BACK_DESCRIPTOR = msg({
 	message: 'Go back',
 	comment: 'Generic back-navigation label in modals, settings tabs, and nested flows.',
@@ -642,10 +638,6 @@ export const SUPPRESS_EMBEDS_DESCRIPTOR = msg({
 	message: 'Suppress embeds',
 	comment: 'Action label on a message that hides link previews / embeds.',
 });
-export const START_VIDEO_CALL_DESCRIPTOR = msg({
-	message: 'Start video call',
-	comment: 'Action label that initiates a video call (DM or group DM).',
-});
 export const SIGN_OUT_DESCRIPTOR = msg({
 	message: 'Sign out',
 	comment: 'Generic action label that signs the current user out of the app.',
@@ -949,11 +941,6 @@ export const RETRY_SEARCH_DESCRIPTOR = msg({
 	comment: 'Button that retries a failed thread search.',
 });
 
-export const SAVE_PERCENT_DESCRIPTOR = msg({
-	message: 'Save {percent}%',
-	comment:
-		'Short caption next to a yearly price in the gift purchase dialog, saying how much the yearly plan saves over paying monthly. Shown as written, never uppercased, so use normal sentence case. percent is a whole number such as 17.',
-});
 export const INSTANCE_WITHOUT_HTTPS_DESCRIPTOR = msg({
 	message: "This instance doesn't use HTTPS",
 	comment:
