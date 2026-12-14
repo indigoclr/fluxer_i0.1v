@@ -35,11 +35,13 @@ import {useCallback, useEffect, useId, useRef, useState} from 'react';
  *
  * Migrated 1:1 from the retired separate Electron studio window
  * (fluxer_desktop/src/main/StudioWindow.ts): engine status / silence /
- * latency, self-test + stereo test, generic mixer-input settings,
- * mixer-wide settings only (strip/routing/insert editing lives in
- * the mixer panel), direct-input-only insert chain (built-in + VST3; mixer-input/app/bus/master have no processing),
- * call-test (feature enable) panel, audio/publish + video quality
- * settings and the Discord Bot entry.
+ * latency, generic mixer-input settings, mixer-wide settings only
+ * (strip/routing/insert editing lives in the mixer panel),
+ * direct-input + master insert chains (built-in + VST3; other
+ * inputs/buses have no processing), call-test (feature enable)
+ * panel, audio/publish + video quality settings and the Discord
+ * Bot entry. Self-test / stereo test were deleted (2026-12-15);
+ * the mic test monitors the final Master OUT.
  *
  * Talks to the main process through the `fluxerStudio` preload bridge
  * (same IPC channels as the old window). Settings persist via
@@ -56,7 +58,6 @@ interface StudioSource {
 	enabled: boolean;
 	deviceId: string | null;
 	channelPairStart: number;
-	mono: boolean;
 	/** Capture device label only. */
 	deviceName?: string | null;
 	inputKind?: string;
@@ -193,8 +194,6 @@ interface StudioProfile {
 		gainDb: number;
 		notificationsEnabled?: boolean;
 	};
-	/** Legacy, preserved only; never generated. */
-	sampleRate?: number;
 	vst3Blacklist: Array<string>;
 	settings: StudioSettings;
 }
@@ -319,7 +318,6 @@ interface FluxerStudioApi {
 	powerPlan(): Promise<PowerPlan>;
 	clearBlacklist(): Promise<{profile: StudioProfile}>;
 	engineStatus(): Promise<EngineStatus>;
-	selfTest(): Promise<{checks: Array<{name: string; ok: boolean; detail: string}>}>;
 	machineInfo(): Promise<MachineInfo>;
 }
 
@@ -430,23 +428,6 @@ function Section(props: {title: string; id?: string; defaultOpen?: boolean; chil
 		>
 			{props.children}
 		</Accordion>
-	);
-}
-
-/** dB level meter with colour zones + numeric readout (never colour-only). */
-function LevelMeter(props: {label: string; db: number; peakDb?: number}): React.ReactElement {
-	const pct = Math.max(0, Math.min(100, ((props.db + 60) / 60) * 100));
-	const state = props.db <= -50 ? '無音' : props.db >= -3 ? '警告: 大きすぎます' : '入力あり';
-	return (
-		<div className={styles.row}>
-			<span>
-				{props.label}: {props.db.toFixed(1)} dB（{state}）
-				{props.peakDb != null ? ` / ピーク ${props.peakDb.toFixed(1)} dB` : ''}
-			</span>
-			<span className={styles.meterTrack} role="meter" aria-label={`${props.label} ${props.db.toFixed(1)} dB`} aria-valuemin={-60} aria-valuemax={0} aria-valuenow={Math.round(props.db)}>
-				<span className={styles.meterFill} style={{width: `${pct}%`}} />
-			</span>
-		</div>
 	);
 }
 
@@ -566,10 +547,6 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 	const [engine, setEngine] = useState<EngineStatus | null>(null);
 	const [engineError, setEngineError] = useState(false);
 	const [messages, setMessages] = useState<Record<string, SectionMessage>>({});
-	// Self-test / stereo test
-	const [selfTestRows, setSelfTestRows] = useState<Array<{name: string; ok: boolean; detail: string}> | null>(null);
-	const [stereoMeters, setStereoMeters] = useState<{leftDb: number; rightDb: number} | null>(null);
-	const [stereoLines, setStereoLines] = useState<Array<{text: string; ok?: boolean}> | null>(null);
 	// Mixer presets
 	const [presetName, setPresetName] = useState('');
 	const [presetIndex, setPresetIndex] = useState(0);
@@ -1068,140 +1045,6 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 		: [];
 
 	// ---- actions ----
-	const runSelfTest = async (): Promise<void> => {
-		setSelfTestRows(null);
-		try {
-			const devices = await navigator.mediaDevices.enumerateDevices().catch(() => [] as Array<MediaDeviceInfo>);
-			const inputCount = devices.filter((d) => d.kind === 'audioinput').length;
-			const result = await api.selfTest();
-			setSelfTestRows([
-				...result.checks,
-				{
-					name: '入力デバイス列挙',
-					ok: inputCount > 0,
-					detail: `${inputCount} 件（名称表示にはマイク許可が必要な場合があります）`,
-				},
-			]);
-		} catch (error) {
-			setSelfTestRows([{name: 'セルフテスト', ok: false, detail: `失敗: ${String(error)}`}]);
-		}
-		await refreshEngine();
-	};
-
-	const measureStereoPhase = async (
-		ctx: AudioContext,
-		freq: number,
-		pan: number,
-		analyserL: AnalyserNode,
-		analyserR: AnalyserNode,
-	): Promise<{leftDb: number; rightDb: number; engineLiveLeftDb: number | null; engineLiveRightDb: number | null}> => {
-		const osc = ctx.createOscillator();
-		const gain = ctx.createGain();
-		const panner = ctx.createStereoPanner();
-		osc.frequency.value = freq;
-		gain.gain.value = 0.2;
-		panner.pan.value = pan;
-		osc.connect(gain).connect(panner).connect(ctx.destination);
-		osc.start();
-		let peakL = 0;
-		let peakR = 0;
-		const bufL = new Float32Array(analyserL.fftSize);
-		const bufR = new Float32Array(analyserR.fftSize);
-		const started = Date.now();
-		while (Date.now() - started < 900) {
-			analyserL.getFloatTimeDomainData(bufL);
-			analyserR.getFloatTimeDomainData(bufR);
-			for (const v of bufL) peakL = Math.max(peakL, Math.abs(v));
-			for (const v of bufR) peakR = Math.max(peakR, Math.abs(v));
-			setStereoMeters({leftDb: 20 * Math.log10(peakL + 1e-9), rightDb: 20 * Math.log10(peakR + 1e-9)});
-			await new Promise((r) => setTimeout(r, 50));
-		}
-		osc.stop();
-		const engineNow = await api.engineStatus().catch(() => null);
-		return {
-			leftDb: 20 * Math.log10(peakL + 1e-9),
-			rightDb: 20 * Math.log10(peakR + 1e-9),
-			engineLiveLeftDb: engineNow?.levels ? engineNow.levels.liveLeftDb : null,
-			engineLiveRightDb: engineNow?.levels ? engineNow.levels.liveRightDb : null,
-		};
-	};
-
-	const runStereoTest = async (): Promise<void> => {
-		setStereoLines([{text: 'ステレオ確認中…'}]);
-		let stream: MediaStream | null = null;
-		try {
-			stream = await navigator.mediaDevices.getUserMedia({
-				audio: {
-					echoCancellation: false,
-					noiseSuppression: false,
-					autoGainControl: false,
-					channelCount: 2,
-					sampleRate: 48000,
-				},
-			});
-			const ctx = new AudioContext({sampleRate: 48000});
-			const source = ctx.createMediaStreamSource(stream);
-			const splitter = ctx.createChannelSplitter(2);
-			const analyserL = ctx.createAnalyser();
-			const analyserR = ctx.createAnalyser();
-			source.connect(splitter);
-			splitter.connect(analyserL, 0);
-			splitter.connect(analyserR, 1);
-			const leftHz = 440;
-			const rightHz = 660;
-			const left = await measureStereoPhase(ctx, leftHz, -1, analyserL, analyserR);
-			const right = await measureStereoPhase(ctx, rightHz, 1, analyserL, analyserR);
-			const both = await measureStereoPhase(ctx, 550, 0, analyserL, analyserR);
-			await ctx.close();
-			const leftSeparation = left.leftDb - left.rightDb;
-			const rightSeparation = right.rightDb - right.leftDb;
-			const heard = Math.max(left.leftDb, right.rightDb) > -50;
-			const sepThreshold = 6;
-			const stereoOk = heard && leftSeparation > sepThreshold && rightSeparation > sepThreshold;
-			const monoSuspect = heard && leftSeparation <= 3 && rightSeparation <= 3;
-			const lines: Array<{text: string; ok?: boolean}> = [
-				{
-					text: `Lのみ${leftHz}Hz: L ${left.leftDb.toFixed(1)} dB / R ${left.rightDb.toFixed(1)} dB（分離 ${leftSeparation.toFixed(1)} dB）`,
-				},
-				{
-					text: `Rのみ${rightHz}Hz: L ${right.leftDb.toFixed(1)} dB / R ${right.rightDb.toFixed(1)} dB（分離 ${rightSeparation.toFixed(1)} dB）`,
-				},
-				{text: `両方550Hz: L ${both.leftDb.toFixed(1)} dB / R ${both.rightDb.toFixed(1)} dB`},
-			];
-			if (left.engineLiveLeftDb !== null && left.engineLiveRightDb !== null) {
-				lines.push({
-					text: `エンジンLive出力（L再生時）: L ${left.engineLiveLeftDb.toFixed(1)} dB / R ${left.engineLiveRightDb.toFixed(1)} dB`,
-				});
-			}
-			lines.push({
-				text: '送信設定: forceStereo 有効（音楽プリセット） / 2ch / 48kHz / 別トラック 有効',
-			});
-			if (stereoOk) {
-				lines.push({text: '✓ ステレオOK: L/Rが分離して届いています。', ok: true});
-			} else if (monoSuspect) {
-				lines.push({
-					text: '✗ モノラル疑い: ステレオ設定・ペア・送信を確認。',
-					ok: false,
-				});
-			} else if (!heard) {
-				lines.push({
-					text: '✗ トーン未検出。マイク／IFループバック入力を選択。',
-					ok: false,
-				});
-			} else {
-				lines.push({
-					text: `△ 分離不足（L ${leftSeparation.toFixed(1)} / R ${rightSeparation.toFixed(1)} dB）。入力を確認して再実行。`,
-					ok: false,
-				});
-			}
-			setStereoLines(lines);
-		} catch (error) {
-			setStereoLines([{text: `ステレオ確認失敗: ${String(error)}`, ok: false}]);
-		} finally {
-			stream?.getTracks().forEach((t) => t.stop());
-		}
-	};
-
 	const applyActivity = async (next: typeof activity): Promise<void> => {
 		setActivity(next);
 		try {
@@ -1301,7 +1144,7 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 					data-flx="user.studio-tab.audio-settings-section"
 					inputExtras={<>
 				<Section id="studio-mixer-inputs" title="ミキサー入力">
-					<Note>入力の選択（①入力デバイス ②出力ループバック ③アプリ出力）はミキサーのI/Oで行います。ここでは入力毎のモノ／ステレオと、ミキサー入力のチャンネルペア開始番号を設定します。オーディオ共有の指定出力は画面共有ピッカー／ミキサーのAudioで選択します。送り先はミキサーのI/O・センド（Out·Voice／Out·Live／Out·Monitor）。</Note>
+					<Note>入力の選択（①入力デバイス ②出力ループバック ③アプリ出力）はミキサーのI/Oで行います。ここではミキサー入力のチャンネルペア開始番号を設定します。オーディオ共有の指定出力は画面共有ピッカー／ミキサーのAudioで選択します。送り先はミキサーのI/O・センド（Out·Voice／Out·Live／Out·Monitor）。</Note>
 					{engine?.silenceWarning?.silent && (
 						<Note>⚠ 無音。ASIO排他出力はミキサーI/Oで①入力デバイス（IFループバック）を選択してください。</Note>
 					)}
@@ -1316,11 +1159,6 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 								<Note>
 									{src.kind} / {src.deviceName || src.targetProcessName || src.deviceId || '未選択'}
 								</Note>
-								<Check
-									label="モノラル（外すとステレオ）"
-									checked={src.mono}
-									onChange={(v) => patchSource({mono: v})}
-								/>
 								{src.kind === 'mixer-input' && (
 									<NumField label={`${src.name} チャンネルペア開始番号`} value={src.channelPairStart ?? 0} min={0} max={62} step={2} onChange={(v) => patchSource({channelPairStart: v})} />
 								)}
@@ -1728,7 +1566,7 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 						</section>
 					}
 					testExtras={<>
-				<Section id="studio-test" title="テスト">
+				<Section id="studio-test" title="通話テスト">
 					<Note>この画面で主要機能を確認可。</Note>
 					<Note>有効化でチェーン・入力キャプチャ・Discord送信が動作。処理は直接入力とマスターのみ。</Note>
 					<Check
@@ -1761,27 +1599,6 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 						</Btn>
 					</div>
 					{powerText && <Note>{powerText}</Note>}
-					<div className={styles.row}>
-						<Btn onClick={() => void runSelfTest()}>セルフテストを実行</Btn>
-						<Btn onClick={() => void runStereoTest()}>ステレオ確認テスト（L/R実測）</Btn>
-					</div>
-					<Note>L→R→両方を再生しL/R実測。スピーカー音を入力で拾う構成で確認。</Note>
-					{stereoMeters && (
-						<div>
-							<LevelMeter label="L" db={stereoMeters.leftDb} />
-							<LevelMeter label="R" db={stereoMeters.rightDb} />
-						</div>
-					)}
-					{stereoLines?.map((line, i) => (
-						<p key={i} className={line.ok === undefined ? styles.note : line.ok ? styles.ok : styles.err}>
-							{line.text}
-						</p>
-					))}
-					{selfTestRows?.map((row, i) => (
-						<p key={i} className={row.ok ? styles.ok : styles.err}>
-							{row.ok ? '✓' : '✗'} {row.name}: {row.detail}
-						</p>
-					))}
 				</Section>
 				</>}
 				/>
