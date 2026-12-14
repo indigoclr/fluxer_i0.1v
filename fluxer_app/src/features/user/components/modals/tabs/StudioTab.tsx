@@ -61,6 +61,7 @@ interface ChannelStrip {
 	preampPercent?: number;
 	outputPreampPercent?: number;
 	groupId?: string | null;
+	soloSafe?: boolean;
 	color?: string | null;
 	inactive?: boolean;
 }
@@ -155,6 +156,10 @@ interface StudioSettings {
 	mixerPeakHold: '3s' | 'infinite' | 'none';
 	mixerPanelHeightPx?: number;
 	mixerBottomCollapsed?: boolean;
+	mixerWideMeters?: boolean;
+	mixerWindowConfigs?: Array<unknown>;
+	mixerVcaGainDb?: Record<string, number>;
+	mixerFrozenInsertEnabled?: Array<boolean> | null;
 	mixerPresets: Array<{name: string; stripsJson: string}>;
 	maxTracks: number;
 	trackFallback: 'mix' | 'none';
