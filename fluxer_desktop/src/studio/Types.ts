@@ -372,6 +372,8 @@ export interface Vst3PluginSlot {
 	readonly builtinKind?: BuiltinPluginKind | null;
 	/** Built-in parameters (see DEFAULT_BUILTIN_PARAMS); only for built-in slots. */
 	readonly builtinParams?: BuiltinPluginParams;
+	/** Empty well placeholder: insert position kept, engine skips it. */
+	readonly empty?: boolean;
 }
 
 export function isBuiltinSlot(
@@ -617,6 +619,8 @@ export interface StudioSettings {
 	 * re-added, so deleting it stays deleted.
 	 */
 	readonly gateInsertMigrated?: boolean;
+	/** Pan depth (centre attenuation): -2.5/-3/-4.5/-6 dB, 0 = legacy balance law. New profiles -3; existing profiles keep 0. */
+	readonly panDepthDb?: number;
 	readonly masterGainDb: number;
 	readonly masterMuted: boolean;
 	/** -1 (full left) .. 0 (centre) .. 1 (full right). */
@@ -707,6 +711,7 @@ export const DEFAULT_STUDIO_SETTINGS: StudioSettings = {
 	// defaultStudioProfile() overrides this to true (new profile, no
 	// gate), and ProfileStore sets it true after migrating an old one.
 	gateInsertMigrated: false,
+	panDepthDb: -3,
 	masterGainDb: 0,
 	masterMuted: false,
 	masterPan: 0,
