@@ -6,7 +6,7 @@ import {dirname, join} from 'node:path';
 import {createChildLogger} from '@electron/common/Logger';
 import {IDLE_ACTIVITY, type ActivityState} from '@electron/studio/Activity';
 import {allInsertSlots, isBuiltinSlot, type StudioProfile} from '@electron/studio/Types';
-import {lowSpecHooks, type QualityTier} from '@electron/studio/QualityTier';
+import {lowSpecHooks, type MachineSpec, type QualityTier} from '@electron/studio/QualityTier';
 import {app} from 'electron';
 
 const logger = createChildLogger('StudioEngine');
@@ -91,8 +91,8 @@ export interface StudioEngineLevels {
 	readonly captureRingMs?: number;
 	/** Measured mic capture-ring standing fill. */
 	readonly captureRingMicMs?: number;
-	/** Measured worst DAW/app capture-ring standing fill. */
-	readonly captureRingDawMs?: number;
+	/** Measured worst mixer-input capture-ring standing fill. */
+	readonly captureRingInputMs?: number;
 	/** Measured worst engine tick process time in the window. */
 	readonly engineProcessMsMax?: number;
 }
@@ -102,7 +102,7 @@ export interface StudioEngineLatencyDiagnostics {
 	readonly tickLateMs: number;
 	readonly captureRingMs: number;
 	readonly captureRingMicMs: number;
-	readonly captureRingDawMs: number;
+	readonly captureRingInputMs: number;
 	readonly engineProcessMsMax: number;
 }
 export interface StudioEngineChainSlotDiag {
@@ -378,10 +378,10 @@ export function mergeLevelsDiagnostics(
 			: previous?.captureRingMicMs != null
 				? {captureRingMicMs: previous.captureRingMicMs}
 				: {}),
-		...(event.captureRingDawMs != null
-			? {captureRingDawMs: event.captureRingDawMs}
-			: previous?.captureRingDawMs != null
-				? {captureRingDawMs: previous.captureRingDawMs}
+		...(event.captureRingInputMs != null
+			? {captureRingInputMs: event.captureRingInputMs}
+			: previous?.captureRingInputMs != null
+				? {captureRingInputMs: previous.captureRingInputMs}
 				: {}),
 		...(event.engineProcessMsMax != null
 			? {engineProcessMsMax: event.engineProcessMsMax}
@@ -418,7 +418,7 @@ export function parseEngineEvent(line: string): StudioEngineEvent | null {
 				...(typeof raw.tickLateMs === 'number' && Number.isFinite(raw.tickLateMs) ? {tickLateMs: raw.tickLateMs} : {}),
 				...(typeof raw.captureRingMs === 'number' && Number.isFinite(raw.captureRingMs) ? {captureRingMs: raw.captureRingMs} : {}),
 				...(typeof raw.captureRingMicMs === 'number' && Number.isFinite(raw.captureRingMicMs) ? {captureRingMicMs: raw.captureRingMicMs} : {}),
-				...(typeof raw.captureRingDawMs === 'number' && Number.isFinite(raw.captureRingDawMs) ? {captureRingDawMs: raw.captureRingDawMs} : {}),
+				...(typeof raw.captureRingInputMs === 'number' && Number.isFinite(raw.captureRingInputMs) ? {captureRingInputMs: raw.captureRingInputMs} : {}),
 				...(typeof raw.engineProcessMsMax === 'number' && Number.isFinite(raw.engineProcessMsMax) ? {engineProcessMsMax: raw.engineProcessMsMax} : {}),
 				...(Array.isArray(raw.sources) ? {sources: raw.sources.filter(isRecord).map((e) => ({
 					sourceId: str(e.sourceId), leftDb: num(e.leftDb), rightDb: num(e.rightDb),
@@ -505,7 +505,7 @@ export function parseEngineEvent(line: string): StudioEngineEvent | null {
 				tickLateMs: num(raw.tickLateMs),
 				captureRingMs: num(raw.captureRingMs),
 				captureRingMicMs: num(raw.captureRingMicMs),
-				captureRingDawMs: num(raw.captureRingDawMs),
+				captureRingInputMs: num(raw.captureRingInputMs),
 				engineProcessMsMax: num(raw.engineProcessMsMax),
 			};
 		case 'plugin-crashed':
@@ -600,6 +600,23 @@ export class StudioEngine {
 	private lastConfigureTier: QualityTier | null = null;
 	/** Auto-degraded tier from main-process pressure sampling. */
 	private tierOverride: QualityTier | null = null;
+	/** Runtime machine detection (main process); never persisted. */
+	private machineSpec: MachineSpec | null = null;
+
+	/** Apply runtime machine detection and reconfigure if caps move. */
+	public setMachineSpec(spec: MachineSpec | null): void {
+		const same =
+			(this.machineSpec == null && spec == null) ||
+			(this.machineSpec != null && spec != null &&
+				this.machineSpec.cores === spec.cores &&
+				this.machineSpec.totalRamGB === spec.totalRamGB &&
+				this.machineSpec.gpuName === spec.gpuName &&
+				this.machineSpec.hwEncoder === spec.hwEncoder);
+		if (same) return;
+		this.machineSpec = spec;
+		this.lastConfigureProfile = null;
+		if (this.child != null) this.sendConfigure();
+	}
 
 	/** Apply an auto-degraded tier (meter throttling) and reconfigure. */
 	public setTierOverride(tier: QualityTier | null): void {
@@ -935,7 +952,7 @@ export class StudioEngine {
 			// tier-capped meter fps and the resolved effective tier
 			// (auto-degradation included), never the raw user value
 			// alone. The stored profile is not mutated.
-			const hooks = lowSpecHooks(this.profile.settings, this.tierOverride ?? undefined);
+			const hooks = lowSpecHooks(this.profile.settings, this.tierOverride ?? undefined, this.machineSpec);
 			const command = {
 				type: 'configure',
 				profile: {
@@ -1263,7 +1280,7 @@ export class StudioEngine {
 					tickLateMs: event.tickLateMs,
 					captureRingMs: event.captureRingMs,
 					captureRingMicMs: event.captureRingMicMs,
-					captureRingDawMs: event.captureRingDawMs,
+					captureRingInputMs: event.captureRingInputMs,
 					engineProcessMsMax: event.engineProcessMsMax,
 				};
 				const nowMs = Date.now();
@@ -1273,7 +1290,7 @@ export class StudioEngine {
 						tickLateMsMax: event.tickLateMs,
 						captureRingMs: event.captureRingMs,
 						captureRingMicMs: event.captureRingMicMs,
-						captureRingDawMs: event.captureRingDawMs,
+						captureRingInputMs: event.captureRingInputMs,
 						engineProcessMsMax: event.engineProcessMsMax,
 						pcmGapMaxMsByBus: Object.fromEntries(this.pcmGapMaxMsByBus),
 						droppedPcmFrames: this.droppedPcmFrames,
