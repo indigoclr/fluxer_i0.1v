@@ -3,7 +3,7 @@
 import {APP_PROTOCOL} from '@electron/common/Constants';
 import {isPortableProtocolRegistrationOptedIn, shouldRegisterProtocolClient} from '@electron/common/PortableData';
 import {isPortableMode} from '@electron/common/UserDataPath';
-import {requestAccountSwitcher} from '@electron/main/DesktopTray';
+import {requestAccountSwitcher} from '@electron/main/DesktopAccountMenu';
 import {type JumpListTaskId, parseJumpListTaskFromArgv} from '@electron/main/JumpList';
 import {getMainWindow, isTrustedOrigin, showWindow} from '@electron/main/Window';
 import {app, ipcMain} from 'electron';
