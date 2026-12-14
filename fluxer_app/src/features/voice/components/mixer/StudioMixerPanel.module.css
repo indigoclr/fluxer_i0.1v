@@ -29,8 +29,12 @@
 	/* Tall enough for full channel strips; sections collapse by height
 	   (inserts/sends, then I/O, then state) below the thresholds in
 	   StudioMixerPanel.tsx instead of scrolling the faders away. */
-	height: min(92vh, 60rem, calc(100vh - 1.5rem));
-	min-height: min(24rem, calc(100vh - 1.5rem));
+	/* Height cap: always leave the drag handle + call bar reachable
+	   (85vh and at least 6rem above the panel), even for a stale
+	   persisted height, so the panel can always be shrunk back. */
+	height: min(85vh, 60rem, calc(100vh - 6rem));
+	min-height: min(20rem, 85vh, calc(100vh - 6rem));
+	max-height: min(85vh, calc(100vh - 6rem));
 	padding: 1rem 0.75rem 0.75rem;
 	border: 0.0625rem solid var(--mixer-border);
 	border-radius: 1rem;
@@ -378,7 +382,8 @@ summary.sectionTitle {
 		inset-inline: 0.5rem;
 		bottom: 0.5rem;
 		width: auto;
-		height: calc(100vh - 1rem);
+		height: min(85vh, calc(100vh - 6rem));
+		max-height: min(85vh, calc(100vh - 6rem));
 	}
 
 	.meterTrack,
