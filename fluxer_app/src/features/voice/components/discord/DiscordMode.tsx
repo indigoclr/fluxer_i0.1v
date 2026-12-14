@@ -22,6 +22,7 @@
  */
 
 import styles from '@app/features/voice/components/discord/DiscordMode.module.css';
+import {isStudioMixerOpen, StudioMixerButton} from '@app/features/voice/components/mixer/StudioMixerPanel';
 import {ArrowLeftIcon, ChatCircleDotsIcon} from '@phosphor-icons/react';
 import {clsx} from 'clsx';
 import {useCallback, useEffect, useRef, useState} from 'react';
@@ -444,6 +445,7 @@ function DiscordModeScreen() {
 				<h2 className={styles.title} data-flx="discord.mode.title">
 					Discord
 				</h2>
+				<StudioMixerButton className={styles.mixerButton} activeClassName={styles.mixerButtonActive} iconClassName={styles.mixerButtonIcon} />
 				<span className={styles.status} role="status" data-flx="discord.mode.status">
 					{loggedIn
 						? `● ${bot?.botTag ?? 'Bot'}`
@@ -1238,7 +1240,7 @@ export function DiscordModeHost() {
 	useEffect(() => {
 		if (!open) return;
 		const onKeyDown = (event: KeyboardEvent) => {
-			if (event.key === 'Escape') closeDiscordMode();
+			if (event.key === 'Escape' && !isStudioMixerOpen()) closeDiscordMode();
 		};
 		window.addEventListener('keydown', onKeyDown);
 		return () => window.removeEventListener('keydown', onKeyDown);
