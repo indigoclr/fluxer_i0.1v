@@ -52,9 +52,12 @@ describe('groupDiscordChannels (Fluxer channel grouping)', () => {
 		expect(groups[1].textChannels).toEqual([]);
 	});
 
-	it('aggregates unread per group', () => {
-		const groups = groupDiscordChannels([ch('cat', 'category', 0), ch('a', 'text', 0, 'cat'), ch('b', 'text', 1, 'cat')]);
-		expect(groupUnreadCount(groups[1], new Map([['a', 2], ['b', 3]]))).toBe(5);
+	it('aggregates unread per group including voice channels', () => {
+		const groups = groupDiscordChannels([
+			ch('cat', 'category', 0), ch('a', 'text', 0, 'cat'),
+			ch('b', 'text', 1, 'cat'), ch('v', 'voice', 2, 'cat'),
+		]);
+		expect(groupUnreadCount(groups[1], new Map([['a', 2], ['b', 3], ['v', 4]]))).toBe(9);
 		expect(groupUnreadCount(groups[0], new Map([['a', 2]]))).toBe(0);
 	});
 });
