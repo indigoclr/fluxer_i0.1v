@@ -78,6 +78,12 @@ fn capture_key(profile: &serde_json::Value, voice_needed: bool, daw_needed: bool
 fn chain_key(profile: &serde_json::Value, voice_needed: bool) -> String {
     serde_json::json!({
         "slots": profile.get("voiceFx").and_then(|v| v.get("vst3Slots")),
+        // Whole-chain bypass/DryWet live outside vst3Slots; without
+        // them in the key, toggling chain bypass never rebuilt the
+        // chain and every slot kept its stale bypassed flag (the
+        // "external plug-in has no effect" report).
+        "chainBypassed": profile.get("voiceFx").and_then(|v| v.get("bypassed")),
+        "chainDryWet": profile.get("voiceFx").and_then(|v| v.get("dryWet")),
         "blacklist": profile.get("vst3Blacklist"),
         "voice": voice_needed,
         "voiceInactive": profile.get("strips").and_then(|v| v.as_array()).and_then(|a| a.iter().find(|st| st.get("sourceId").and_then(|x| x.as_str()) == Some("voice-mic"))).and_then(|st| st.get("inactive")).cloned(),
@@ -99,6 +105,13 @@ struct ChainSlot {
     /// bypassed (dropped on idle/bypass, like VST3 unload).
     builtin_processor: Option<BuiltinProcessor>,
     failed: bool,
+    /// Wet/dry diagnostics for the last processed block: peak dB
+    /// before/after this slot and whether process() actually ran.
+    /// Lets the UI prove an external plug-in is in the path (or
+    /// show bypassed/failed/not-loaded instead of silent dry).
+    diag_in_db: f32,
+    diag_out_db: f32,
+    diag_processed: bool,
 }
 
 fn slot_signature(slot: &config::SlotConfig) -> String {
@@ -133,11 +146,17 @@ fn ensure_editor_chain_slot(chain: &mut Vec<ChainSlot>, config: &EngineConfig, s
     chain.insert(insert_at, ChainSlot {
         slot_id: slot.id.clone(),
         signature: slot_signature(slot),
-        bypassed: true,
+        // Config bypass, not hard-coded true: a placeholder that
+        // later receives its plug-in via the editor path must not
+        // stay bypassed (dry) forever.
+        bypassed: slot.bypassed,
         plugin: None,
         builtin: slot.builtin_kind,
         builtin_processor: None,
         failed: false,
+        diag_in_db: -120.0,
+        diag_out_db: -120.0,
+        diag_processed: false,
     });
     true
 }
@@ -566,6 +585,9 @@ fn audio_loop(
                             if slot.plugin.is_none() && slot.signature == signature {
                                 slot.plugin = Some(plugin);
                                 slot.failed = false;
+                                if let Some(cfg) = config.slots.iter().find(|c| c.id == slot.slot_id) {
+                                    slot.bypassed = cfg.bypassed;
+                                }
                             }
                         }
                     }
@@ -875,17 +897,27 @@ fn audio_loop(
             let src_right = peak_db_channel(&block, 1);
             let src_clip = clipped(&block);
             apply_preamp(&mut block, config.voice_strip.preamp_percent);
+            // Whole-chain Dry/Wet around the insert chain.
+            let dry_block = if config.chain_dry_wet < 1.0 { Some(block.clone()) } else { None };
             for slot in chain.iter_mut() {
+                slot.diag_processed = false;
+                slot.diag_in_db = peak_db_channel(&block, 0).max(peak_db_channel(&block, 1));
+                slot.diag_out_db = slot.diag_in_db;
                 if slot.bypassed {
                     continue;
                 }
                 if let Some(processor) = slot.builtin_processor.as_mut() {
                     processor.process(&mut block);
+                    slot.diag_processed = true;
+                    slot.diag_out_db = peak_db_channel(&block, 0).max(peak_db_channel(&block, 1));
                     continue;
                 }
                 if !slot.failed {
                     if let Some(plugin) = slot.plugin.as_mut() {
-                        if !plugin.process(&mut block) {
+                        let processed = plugin.process(&mut block);
+                        slot.diag_processed = processed;
+                        slot.diag_out_db = peak_db_channel(&block, 0).max(peak_db_channel(&block, 1));
+                        if !processed {
                             // A non-OK tresult from process() is NOT a
                             // confirmed crash (many plug-ins return
                             // kResultFalse for host-contract reasons).
@@ -901,6 +933,12 @@ fn audio_loop(
                             }));
                         }
                     }
+                }
+            }
+            if let Some(dry) = dry_block {
+                let wet = config.chain_dry_wet;
+                for (dst, src) in block.iter_mut().zip(dry.iter()) {
+                    *dst = dsp::sanitize(*src * (1.0 - wet) + *dst * wet);
                 }
             }
             let routed = config.route_gain("voice-mic", "fluxer-voice").is_some()
@@ -1021,7 +1059,19 @@ fn audio_loop(
                 .cloned()
                 .unwrap_or_else(|| vec![0.0; BLOCK_FRAMES * 2]);
             live_delay.process(&mut mixed);
-            if single_bus {
+            // Mic-test final-output monitor (not in a call/share):
+            // the monitor listens on bus 1, but voice-mic routes to
+            // fluxer-voice only by default, so bus 1 carried DAW
+            // only and the insert chain was inaudible in the test
+            // (and the engine never emitted bus 1 for micTestMonitor
+            // at all, so the UI fell back to the dry standard mic).
+            // Fold the voice destination in for the monitor only;
+            // published Mix in a call/share is unchanged.
+            let mic_test_monitor = activity.mic_test_monitor
+                && !activity.in_call
+                && !activity.live_sharing
+                && !activity.discord_sending;
+            if single_bus || mic_test_monitor {
                 // Single-bus fallback (separate tracks off or track
                 // cap 1): fold the voice destination into the Mix
                 // bus after latency compensation, so voice is not
@@ -1034,7 +1084,7 @@ fn audio_loop(
             clamp_output(&mut mixed);
             live_left_db = peak_db_channel(&mixed, 0);
             live_right_db = peak_db_channel(&mixed, 1);
-            if activity.in_call || activity.live_sharing || activity.discord_sending {
+            if activity.in_call || activity.live_sharing || activity.discord_sending || mic_test_monitor {
                 encode_pcm_frame(1, 2, live_seq.fetch_add(1, Ordering::SeqCst) as u32, &mixed, &mut frame_bytes);
             }
         }
@@ -1065,6 +1115,21 @@ fn audio_loop(
                 // Gain reduction, upward lift and clip for
                 // built-in slots only (0 / false while idle or
                 // bypassed; upwardGainDb is 0 except limiter).
+                // External-slot wet/dry diagnostics: loaded/bypassed/
+                // failed/processed plus in/out peak, so "plug-in has
+                // no effect" is distinguishable in the UI.
+                "chainSlots": chain.iter()
+                    .filter(|slot| slot.builtin.is_none())
+                    .map(|slot| serde_json::json!({
+                        "slotId": slot.slot_id,
+                        "loaded": slot.plugin.is_some(),
+                        "bypassed": slot.bypassed,
+                        "failed": slot.failed,
+                        "processed": slot.diag_processed,
+                        "inDb": slot.diag_in_db,
+                        "outDb": slot.diag_out_db,
+                    }))
+                    .collect::<Vec<_>>(),
                 "builtinGr": chain.iter()
                     .filter(|slot| slot.builtin.is_some())
                     .map(|slot| serde_json::json!({
@@ -1192,6 +1257,9 @@ fn rebuild_chain(
                 builtin: slot.builtin_kind,
                 builtin_processor: None,
                 failed: false,
+                diag_in_db: -120.0,
+                diag_out_db: -120.0,
+                diag_processed: false,
             })
             .collect();
     }
@@ -1208,6 +1276,9 @@ fn rebuild_chain(
                 builtin: slot.builtin_kind,
                 builtin_processor: None,
                 failed: false,
+                diag_in_db: -120.0,
+                diag_out_db: -120.0,
+                diag_processed: false,
             };
             if !slot.enabled {
                 // Inactive: unloaded, CPU released, state kept in
@@ -1322,6 +1393,9 @@ mod editor_slot_tests {
             builtin: None,
             builtin_processor: None,
             failed: false,
+            diag_in_db: -120.0,
+            diag_out_db: -120.0,
+            diag_processed: false,
         }];
         assert!(ensure_editor_chain_slot(&mut chain, &config, "new"));
         assert_eq!(chain.iter().map(|s| s.slot_id.as_str()).collect::<Vec<_>>(), ["old", "new"]);
@@ -1329,6 +1403,20 @@ mod editor_slot_tests {
         // Idempotent: a retry never duplicates the slot.
         assert!(ensure_editor_chain_slot(&mut chain, &config, "new"));
         assert_eq!(chain.len(), 2);
+    }
+
+    #[test]
+    fn chain_key_changes_with_whole_chain_bypass_and_dry_wet() {
+        // Regression: chain bypass/dryWet live outside vst3Slots;
+        // toggling them must rebuild the chain or slots keep stale
+        // bypassed flags and external plug-ins have no effect.
+        let base = serde_json::json!({"voiceFx": {"vst3Slots": [], "bypassed": true, "dryWet": 1.0}});
+        let unbypassed = serde_json::json!({"voiceFx": {"vst3Slots": [], "bypassed": false, "dryWet": 1.0}});
+        let dry = serde_json::json!({"voiceFx": {"vst3Slots": [], "bypassed": false, "dryWet": 0.5}});
+        assert_ne!(chain_key(&base, true), chain_key(&unbypassed, true));
+        assert_ne!(chain_key(&unbypassed, true), chain_key(&dry, true));
+        assert_eq!(EngineConfig::from_profile(&dry).chain_dry_wet, 0.5);
+        assert_eq!(EngineConfig::from_profile(&base).chain_dry_wet, 1.0);
     }
 
     #[test]
