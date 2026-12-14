@@ -2,7 +2,7 @@
 
 /**
  * Shared data model for the portable "studio" feature set: OBS-style
- * scenes/sources, a virtual stereo mixer with routing, Voice FX, DAW
+ * sources, a virtual stereo mixer with routing, Voice FX, DAW
  * Share and the Discord Bot bridge.
  *
  * Everything here is plain serializable data. The profile that holds it is
@@ -172,21 +172,6 @@ export interface Route {
 	 * and sends nowhere; no source-kind default is ever assumed.
 	 */
 	readonly masterDestination?: MasterDestinationId;
-}
-
-export interface SceneSourcePlacement {
-	readonly sourceId: string;
-	readonly visible: boolean;
-	readonly x: number;
-	readonly y: number;
-	readonly width: number;
-	readonly height: number;
-}
-
-export interface Scene {
-	readonly id: string;
-	readonly name: string;
-	readonly placements: ReadonlyArray<SceneSourcePlacement>;
 }
 
 /**
@@ -663,9 +648,9 @@ export const FIXED_STUDIO_SETTINGS = {
 /** Fixed caps owned by the quality tier, never profile settings. */
 export const TIER_OWNED_FIXED_SETTING_KEYS = [
 	'meterFps',
-	'sceneWidth',
-	'sceneHeight',
-	'sceneFps',
+	'videoWidth',
+	'videoHeight',
+	'videoFps',
 	'videoBitrateKbps',
 ] as const;
 
@@ -769,8 +754,7 @@ export interface StudioSettings {
 	 * and Normalized (fractions of that display) is what the crop
 	 * applies, so DPI and capture downscaling keep the same visual
 	 * area. Normalized absent = legacy numeric region, applied in
-	 * frame px. Scene selection lives in activeSceneId; scene
-	 * composite publish is NOT yet wired. */
+	 * frame px. */
 	readonly screenShareRegionEnabled: boolean;
 	readonly screenShareRegionX: number;
 	readonly screenShareRegionY: number;
@@ -892,8 +876,6 @@ export interface StudioProfile {
 	readonly strips: ReadonlyArray<ChannelStrip>;
 	readonly buses: ReadonlyArray<StereoBus>;
 	readonly routes: ReadonlyArray<Route>;
-	readonly scenes: ReadonlyArray<Scene>;
-	readonly activeSceneId: string | null;
 	readonly voiceFx: VoiceFxChain;
 	/**
 	 * Master insert chain: exactly 5 slots max (display and engine
@@ -975,8 +957,6 @@ export function defaultStudioProfile(): StudioProfile {
 			{id: 'route-daw-live', fromId: dawShare.id, toId: liveBus.id, enabled: true, gainDb: 0, mainOutput: true},
 			{id: 'route-live-fluxer', fromId: liveBus.id, toId: MASTER_IN_ID, masterDestination: 'fluxer-live', enabled: true, gainDb: 0, mainOutput: true},
 		],
-		scenes: [{id: 'scene-main', name: 'Main', placements: []}],
-		activeSceneId: 'scene-main',
 		voiceFx: {
 			// New profiles have no gate: the gate is an optional insert
 			// the user adds, not an always-on strip processor. Legacy
