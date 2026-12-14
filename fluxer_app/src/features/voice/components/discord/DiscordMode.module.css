@@ -7,7 +7,7 @@
  */
 
 .modeButton {
-	--discord-accent: var(--accent-primary, #5865f2);
+	--discord-accent: var(--accent-primary);
 	display: flex;
 	align-items: center;
 	gap: 0.375rem;
@@ -15,17 +15,17 @@
 	margin: 0.375rem;
 	box-sizing: border-box;
 	padding: 0.4375rem 0.625rem;
-	border: 0.0625rem solid var(--background-modifier-accent, rgba(255, 255, 255, 0.12));
-	border-radius: 0.5rem;
-	background: var(--background-secondary, rgba(255, 255, 255, 0.04));
-	color: var(--text-primary, rgba(255, 255, 255, 0.92));
+	border: 0.0625rem solid var(--background-modifier-accent);
+	border-radius: var(--radius-lg);
+	background: var(--background-secondary);
+	color: var(--text-primary);
 	font-size: 0.8125rem;
 	font-weight: 600;
 	cursor: pointer;
 }
 
 .modeButton:hover {
-	background: var(--background-modifier-hover, rgba(255, 255, 255, 0.1));
+	background: var(--background-modifier-hover);
 }
 
 .modeButton[aria-pressed='true'] {
@@ -43,9 +43,9 @@
 	margin-inline-start: auto;
 	min-width: 1.125rem;
 	padding: 0 0.3125rem;
-	border-radius: 999px;
-	background: var(--status-danger, #ff453a);
-	color: #fff;
+	border-radius: var(--radius-full);
+	background: var(--status-danger);
+	color: var(--text-on-brand-primary);
 	font-size: 0.6875rem;
 	font-weight: 700;
 	line-height: 1.125rem;
@@ -53,15 +53,15 @@
 }
 
 .screen {
-	--discord-surface: var(--background-primary, #121214);
-	--discord-raised: var(--background-secondary, rgba(255, 255, 255, 0.04));
-	--discord-border: var(--background-modifier-accent, rgba(255, 255, 255, 0.12));
-	--discord-hover: var(--background-modifier-hover, rgba(255, 255, 255, 0.1));
-	--discord-text: var(--text-primary, rgba(255, 255, 255, 0.92));
-	--discord-muted: var(--text-secondary, rgba(255, 255, 255, 0.65));
-	--discord-ok: var(--status-online, #30d158);
-	--discord-danger: var(--status-danger, #ff453a);
-	--discord-accent: var(--accent-primary, #5865f2);
+	--discord-surface: var(--background-primary);
+	--discord-raised: var(--background-secondary);
+	--discord-border: var(--background-modifier-accent);
+	--discord-hover: var(--background-modifier-hover);
+	--discord-text: var(--text-primary);
+	--discord-muted: var(--text-secondary);
+	--discord-ok: var(--status-online);
+	--discord-danger: var(--status-danger);
+	--discord-accent: var(--accent-primary);
 
 	position: fixed;
 	top: var(--window-bar-reserved, 0px);
@@ -80,7 +80,7 @@
 .screen :focus-visible,
 .toast:focus-visible,
 .modeButton:focus-visible {
-	outline: 0.125rem solid var(--discord-accent, var(--accent-primary, #5865f2));
+	outline: 0.125rem solid var(--discord-accent, var(--accent-primary));
 	outline-offset: 0.125rem;
 }
 
@@ -99,7 +99,7 @@
 	gap: 0.375rem;
 	padding: 0.4375rem 0.75rem;
 	border: 0.0625rem solid var(--discord-border);
-	border-radius: 0.5rem;
+	border-radius: var(--radius-lg);
 	background: var(--discord-raised);
 	color: var(--discord-text);
 	font-weight: 600;
@@ -179,7 +179,7 @@
 	min-width: 12rem;
 	padding: 0.4375rem 0.5625rem;
 	border: 0.0625rem solid var(--discord-border);
-	border-radius: 0.5rem;
+	border-radius: var(--radius-lg);
 	background: var(--discord-surface);
 	color: var(--discord-text);
 	font: inherit;
@@ -188,7 +188,7 @@
 .button {
 	padding: 0.4375rem 0.75rem;
 	border: 0.0625rem solid var(--discord-border);
-	border-radius: 0.5rem;
+	border-radius: var(--radius-lg);
 	background: var(--discord-surface);
 	color: var(--discord-text);
 	font: inherit;
@@ -225,7 +225,7 @@
 }
 
 .mono {
-	font-family: ui-monospace, monospace;
+	font-family: var(--font-mono);
 	font-size: 0.75rem;
 	overflow-wrap: anywhere;
 }
@@ -265,12 +265,12 @@
 	gap: 0.25rem;
 	max-width: 22rem;
 	padding: 0.75rem 1rem;
-	border: 0.0625rem solid var(--background-modifier-accent, rgba(255, 255, 255, 0.12));
-	border-inline-start: 0.25rem solid var(--accent-primary, #5865f2);
+	border: 0.0625rem solid var(--background-modifier-accent);
+	border-inline-start: 0.25rem solid var(--accent-primary);
 	border-radius: 0.75rem;
-	background: var(--background-primary, #121214);
-	color: var(--text-primary, rgba(255, 255, 255, 0.92));
-	box-shadow: 0 1rem 2.5rem rgba(0, 0, 0, 0.45);
+	background: var(--background-primary);
+	color: var(--text-primary);
+	box-shadow: var(--shadow-lg);
 	font: inherit;
 	font-size: 0.8125rem;
 	text-align: start;
@@ -278,7 +278,7 @@
 }
 
 .toastHint {
-	color: var(--text-secondary, rgba(255, 255, 255, 0.65));
+	color: var(--text-secondary);
 	font-size: 0.75rem;
 }
 
@@ -286,7 +286,7 @@
 .primary {
 	border-color: var(--discord-accent);
 	background: var(--discord-accent);
-	color: #fff;
+	color: var(--text-on-brand-primary);
 }
 
 .mixerButton {
@@ -294,7 +294,7 @@
 	align-items: center;
 	padding: 0.4375rem 0.625rem;
 	border: 0.0625rem solid var(--discord-border);
-	border-radius: 0.5rem;
+	border-radius: var(--radius-lg);
 	background: var(--discord-raised);
 	color: var(--discord-text);
 	cursor: pointer;
@@ -306,14 +306,14 @@
 .layout { flex: 1; display: flex; min-height: 0; }
 .rail { width: 4.5rem; flex: none; display: flex; flex-direction: column; align-items: center; gap: 0.5rem; padding: 0.75rem 0; overflow-y: auto; background: var(--discord-raised); }
 .railIcon { position: relative; width: 3rem; height: 3rem; border: none; border-radius: 50%; background: var(--discord-surface); color: var(--discord-text); font-weight: 700; cursor: pointer; }
-.railIcon:hover, .railActive { border-radius: 1rem; background: var(--discord-accent); color: #fff; }
-.railActive::before { content: ''; position: absolute; left: -0.75rem; top: 25%; width: 0.25rem; height: 50%; border-radius: 999px; background: var(--discord-text); }
+.railIcon:hover, .railActive { border-radius: 1rem; background: var(--discord-accent); color: var(--text-on-brand-primary); }
+.railActive::before { content: ''; position: absolute; left: -0.75rem; top: 25%; width: 0.25rem; height: 50%; border-radius: var(--radius-full); background: var(--discord-text); }
 .sidebar { width: 15rem; flex: none; overflow-y: auto; padding: 0.5rem; border-inline-end: 0.0625rem solid var(--discord-border); background: var(--discord-raised); }
 .sidebarHead { padding: 0.5rem; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .category { padding: 1rem 0.5rem 0.25rem; color: var(--discord-muted); font-size: 0.6875rem; font-weight: 700; text-transform: uppercase; }
-.channelRow { display: block; width: 100%; padding: 0.375rem 0.5rem; border: none; border-radius: 0.375rem; background: none; color: var(--discord-muted); font: inherit; text-align: start; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; cursor: pointer; }
+.channelRow { display: block; width: 100%; padding: 0.375rem 0.5rem; border: none; border-radius: var(--radius-md); background: none; color: var(--discord-muted); font: inherit; text-align: start; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; cursor: pointer; }
 .channelRow:hover { background: var(--discord-hover); color: var(--discord-text); }
 .channelActive { background: var(--discord-hover); color: var(--discord-text); font-weight: 600; }
 .voiceMember { display: flex; align-items: center; gap: 0.375rem; padding: 0.1875rem 0.5rem 0.1875rem 1.75rem; color: var(--discord-muted); font-size: 0.8125rem; }
-.avatar { width: 1.25rem; height: 1.25rem; border-radius: 50%; background: var(--discord-accent); color: #fff; text-align: center; line-height: 1.25rem; font-size: 0.6875rem; flex: none; }
+.avatar { width: 1.25rem; height: 1.25rem; border-radius: 50%; background: var(--discord-accent); color: var(--text-on-brand-primary); text-align: center; line-height: 1.25rem; font-size: 0.6875rem; flex: none; }
 @media (max-width: 56rem) { .sidebar { display: none; } }
