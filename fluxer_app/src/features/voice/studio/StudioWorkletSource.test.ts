@@ -17,11 +17,13 @@ interface FakeProcessor {
 	capacity: number;
 	maxStanding: number;
 	targetStanding: number;
+	primed: boolean;
 }
 
 function createProcessor(
 	options: Parameters<typeof studioRingWorkletSource>[0],
 	channels?: number,
+	jitterBufferMs?: number,
 ): {processor: FakeProcessor; posted: Array<Record<string, unknown>>} {
 	const posted: Array<Record<string, unknown>> = [];
 	class FakeAudioWorkletProcessor {
@@ -42,7 +44,7 @@ function createProcessor(
 	);
 	if (ProcessorClass == null) throw new Error('processor was not registered');
 	const processor = new ProcessorClass(
-		channels == null ? undefined : {processorOptions: {channels}},
+		channels == null ? undefined : {processorOptions: {channels, jitterBufferMs}},
 	);
 	return {processor, posted};
 }
@@ -147,5 +149,30 @@ describe('studioRingWorkletSource', () => {
 		const bridgeOut = render(bridge.processor, 2, 1);
 		expect(bridgeOut[0]![0]).toBe(0.5);
 		expect(bridgeOut[1]![0]).toBe(0);
+	});
+});
+
+describe('studioRingWorkletSource jitter buffer (Discord receive)', () => {
+	it('waits for the prebuffer fill before draining, then plays sequentially', () => {
+		const {processor} = createProcessor({processorName: 'test-jitter', defaultChannels: 2}, 2, 60);
+		// 20 ms chunk: below the 60 ms prebuffer, output stays silent
+		// instead of draining to zero at the chunk boundary.
+		feed(processor, new Array(960 * 2).fill(0.5));
+		expect(processor.primed).toBe(false);
+		const [silent] = render(processor, 2, 128);
+		expect([...silent!].every((v) => v === 0)).toBe(true);
+		expect(processor.available).toBe(960 * 2);
+		// Two more chunks reach 60 ms: draining starts.
+		feed(processor, new Array(960 * 2).fill(0.5));
+		feed(processor, new Array(960 * 2).fill(0.25));
+		const [left] = render(processor, 2, 960);
+		expect(processor.primed).toBe(true);
+		expect(left![0]).toBe(0.5);
+	});
+	it('default (no jitter buffer) still drains immediately', () => {
+		const {processor} = createProcessor({processorName: 'test-plain', defaultChannels: 2}, 2);
+		feed(processor, [0.5, -0.5]);
+		const [left] = render(processor, 2, 1);
+		expect(left![0]).toBe(0.5);
 	});
 });
