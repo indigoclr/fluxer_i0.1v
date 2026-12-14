@@ -844,6 +844,19 @@ describe('vst3 host', () => {
 		expect(resolved[0].enabled).toBe(false);
 	});
 
+	it('discards legacy false-positive blacklist entries on migration', () => {
+		// Old builds blacklisted every enabled plugin on load failure /
+		// unconfirmed engine exit, so authorized plugins all failed.
+		// Only entries backed by repeated confirmed crashes survive.
+		const migrated = migrateStudioProfile({
+			...defaultStudioProfile(),
+			vst3Blacklist: ['AAA|synth.vst3', 'BBB|synth.vst3', 'C:/plugins/Old.vst3'],
+			vst3CrashStrikes: {'AAA|synth.vst3': 2, 'BBB|synth.vst3': 1},
+		});
+		expect(migrated.vst3Blacklist).toEqual(['AAA|synth.vst3']);
+		expect(migrated.vst3CrashStrikes).toEqual({'AAA|synth.vst3': 2, 'BBB|synth.vst3': 1});
+	});
+
 	it('falls back to dry bypass when a plugin fails to load', () => {
 		let listener: ((event: {type: 'load-failed'; slotId: string; reason: string}) => void) | null = null;
 		const transport: Vst3HelperTransport = {
