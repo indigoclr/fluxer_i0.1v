@@ -32,6 +32,64 @@ export function getActiveCombosForResolvedAction(
 	return [];
 }
 
+function triggerIdentity(combo: KeyCombo): string | null {
+	if (combo.mouseButton != null) return `mouse:${combo.mouseButton}`;
+	if (combo.gamepadButton != null) return `gamepad:${combo.gamepadButton}`;
+	const code = (combo.code ?? '').trim();
+	if (/^Key[A-Z]$/.test(code)) return `key:${code.slice(3).toLowerCase()}`;
+	if (/^Digit[0-9]$/.test(code)) return `key:${code.slice(5)}`;
+	const key = (combo.key ?? '').trim();
+	if (key) return `key:${key.length === 1 ? key.toLowerCase() : key}`;
+	if (code) return `code:${code}`;
+	return null;
+}
+
+function modifiersConflict(a: KeyCombo, b: KeyCombo): boolean {
+	if (!!a.alt !== !!b.alt || !!a.shift !== !!b.shift) return false;
+	if (!!a.modifierOnly !== !!b.modifierOnly || !!a.bothSides !== !!b.bothSides) return false;
+	const aPrimary = a.ctrlOrMeta ? 'ctrlOrMeta' : a.ctrl && a.meta ? 'ctrl+meta' : a.ctrl ? 'ctrl' : a.meta ? 'meta' : '';
+	const bPrimary = b.ctrlOrMeta ? 'ctrlOrMeta' : b.ctrl && b.meta ? 'ctrl+meta' : b.ctrl ? 'ctrl' : b.meta ? 'meta' : '';
+	if (aPrimary === bPrimary) return true;
+	// CtrlOrMeta resolves to Ctrl or Meta per platform, so warn against either.
+	return (
+		(aPrimary === 'ctrlOrMeta' && (bPrimary === 'ctrl' || bPrimary === 'meta')) ||
+		(bPrimary === 'ctrlOrMeta' && (aPrimary === 'ctrl' || aPrimary === 'meta'))
+	);
+}
+
+export function keyCombosConflict(a: KeyCombo, b: KeyCombo): boolean {
+	if (!keyComboHasTriggerInput(a) || !keyComboHasTriggerInput(b)) return false;
+	const aTrigger = triggerIdentity(a);
+	const bTrigger = triggerIdentity(b);
+	return aTrigger !== null && aTrigger === bTrigger && modifiersConflict(a, b);
+}
+
+/**
+ * Conflict labels for custom assignments. There are no standard/default
+ * assignments to conflict with; fixed contextual keys (mixer/drag-and-drop
+ * informational rows) are still reported because they act in context.
+ */
+export function findKeybindConflicts(
+	customs: ReadonlyArray<CustomKeybindEntry>,
+	contextual: ReadonlyArray<KeybindConfig>,
+	labelForAction: (action: string | null) => string,
+): Map<string, string> {
+	const result = new Map<string, string>();
+	const active = customs.filter(isActiveCustomKeybind);
+	for (const target of active) {
+		const other = active.find((entry) => entry.id !== target.id && keyCombosConflict(target.combo, entry.combo));
+		if (other) {
+			result.set(target.id, labelForAction(other.action));
+			continue;
+		}
+		const fixed = contextual.find(
+			(entry) => entry.informationalOnly && entry.action !== target.action && keyCombosConflict(target.combo, entry.combo),
+		);
+		if (fixed) result.set(target.id, fixed.label);
+	}
+	return result;
+}
+
 export function getDisplayKeybindForResolvedAction(
 	base: KeybindConfig,
 	customBindings: ReadonlyArray<CustomKeybindEntry>,
