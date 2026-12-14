@@ -43,6 +43,8 @@ import {
 } from '@app/features/user/utils/UserMessageDescriptors';
 import * as VoiceSettingsCommands from '@app/features/voice/commands/VoiceSettingsCommands';
 import MediaEngine from '@app/features/voice/engine/MediaEngineFacade';
+import {PUSH_TO_TALK_SOUND_DEFAULT_VOLUME_PERCENT} from '@app/features/voice/engine/PushToTalkSound';
+import {previewPushToTalkSound} from '@app/features/voice/engine/VoiceAudioControls';
 import {supportsVoiceOutputDeviceSelection} from '@app/features/voice/engine/VoiceSharedAudioContext';
 import type VoiceSettings from '@app/features/voice/state/VoiceSettings';
 import {ambiguousMicBadge, syncStandardMicToStudio} from '@app/features/voice/studio/MicDeviceSync';
@@ -66,6 +68,14 @@ import {useCallback, useEffect, useMemo, useState} from 'react';
 const RELEASE_DELAY_DESCRIPTION_DESCRIPTOR = msg({
 	message: 'Keep transmitting briefly after release.',
 	comment: 'Description for push-to-talk release delay.',
+});
+const PUSH_TO_TALK_SOUND_DESCRIPTOR = msg({
+	message: 'Push-to-talk sound',
+	comment: 'Switch label in the voice tab toggling the local push-to-talk on/off tone. Keep it concise.',
+});
+const PUSH_TO_TALK_SOUND_VOLUME_DESCRIPTOR = msg({
+	message: 'Push-to-talk sound volume',
+	comment: 'Slider label in the voice tab for the local push-to-talk tone volume. Keep it concise.',
 });
 const CUSTOM_DESCRIPTOR = msg({
 	message: 'Custom',
@@ -158,6 +168,7 @@ interface VoiceTabProps {
 	processingExtras?: React.ReactNode;
 	outputExtras?: React.ReactNode;
 	testExtras?: React.ReactNode;
+	mixerExtras?: React.ReactNode;
 }
 
 export const VoiceChannelSettingsSection: React.FC<{voiceSettings: typeof VoiceSettings}> = observer(
@@ -180,7 +191,7 @@ export const VoiceChannelSettingsSection: React.FC<{voiceSettings: typeof VoiceS
 );
 
 export const VoiceTab: React.FC<VoiceTabProps> = observer(
-	({voiceSettings, inputExtras, processingExtras, outputExtras, testExtras}) => {
+	({voiceSettings, inputExtras, processingExtras, outputExtras, testExtras, mixerExtras}) => {
 	const {i18n} = useLingui();
 	const formatPercentage = useCallback(
 		(value: number) => formatRoundedPercentage(getFormattingLocale(), value),
@@ -202,9 +213,12 @@ export const VoiceTab: React.FC<VoiceTabProps> = observer(
 	const outputDevices = useMemo(() => devices.filter((d) => d.kind === 'audiooutput'), [devices]);
 	const transmitMode = Keybind.transmitMode;
 	const isPushToTalk = transmitMode === 'voice_push_to_talk';
-	const pttPrimary = Keybind.getPrimaryCustomKeybind('voice_push_to_talk');
-	const pttCombo = pttPrimary?.combo ?? {key: '', enabled: true, global: true};
+	// Resolved combo: custom assignment, else the default
+	// (right Ctrl on Windows), else unassigned.
+	const pttCombo = Keybind.getByAction('voice_push_to_talk').combo;
 	const pttReleaseDelay = Keybind.pushToTalkReleaseDelay;
+	const pttSoundEnabled = voiceSettings.pushToTalkSoundEnabled;
+	const pttSoundVolume = voiceSettings.pushToTalkSoundVolume;
 	const selectedPttReleaseDelay = getNearestPushToTalkReleaseDelay(pttReleaseDelay);
 	const pttReleaseDelayOptions: ReadonlyArray<ComboboxOption<number>> = useMemo(() => {
 		const formatter = getCachedNumberFormat(getFormattingLocale(), {
@@ -333,6 +347,57 @@ export const VoiceTab: React.FC<VoiceTabProps> = observer(
 							data-flx="user.user-voice-tab.render-ptt-controls.compact-combobox-row.set-push-to-talk-release-delay"
 						/>
 					</div>
+					<Switch
+						label={<Trans>Push-to-talk sound</Trans>}
+						description={<Trans>A short tone when push-to-talk starts and stops. Only you hear it.</Trans>}
+						value={pttSoundEnabled}
+						onChange={(value) => {
+							VoiceSettingsCommands.update({pushToTalkSoundEnabled: value});
+							if (value) previewPushToTalkSound();
+						}}
+						ariaLabel={i18n._(PUSH_TO_TALK_SOUND_DESCRIPTOR)}
+						data-flx="user.voice-tab.render-ptt-controls.switch.push-to-talk-sound"
+					/>
+					{pttSoundEnabled && (
+						<div className={styles.pttSettingRow} data-flx="user.voice-tab.render-ptt-controls.ptt-sound-volume-row">
+							<div className={styles.sliderLabelRow} data-flx="user.voice-tab.render-ptt-controls.slider-label-row">
+								<div className={styles.sliderLabel} data-flx="user.voice-tab.render-ptt-controls.slider-label">
+									<Trans>Sound volume</Trans>
+								</div>
+								<SliderResetIconButton
+									canReset={canResetSliderValue(pttSoundVolume, PUSH_TO_TALK_SOUND_DEFAULT_VOLUME_PERCENT)}
+									onReset={() => {
+										VoiceSettingsCommands.update({
+											pushToTalkSoundVolume: PUSH_TO_TALK_SOUND_DEFAULT_VOLUME_PERCENT,
+										});
+										previewPushToTalkSound();
+									}}
+									ariaLabel={resetSliderLabel}
+									dataFlx="user.voice-tab.render-ptt-controls.reset-button.push-to-talk-sound-volume"
+									data-flx="user.user-voice-tab.render-ptt-controls.slider-reset-icon-button"
+								/>
+							</div>
+							<Slider
+								value={pttSoundVolume}
+								defaultValue={pttSoundVolume}
+								factoryDefaultValue={PUSH_TO_TALK_SOUND_DEFAULT_VOLUME_PERCENT}
+								minValue={0}
+								maxValue={100}
+								step={1}
+								markers={[0, 50, 100]}
+								stickToMarkers={false}
+								onMarkerRender={formatPercentage}
+								onValueRender={formatPercentage}
+								asValueChanges={(value) => VoiceSettingsCommands.update({pushToTalkSoundVolume: value})}
+								onValueChange={(value) => {
+									VoiceSettingsCommands.update({pushToTalkSoundVolume: value});
+									previewPushToTalkSound();
+								}}
+								ariaLabel={i18n._(PUSH_TO_TALK_SOUND_VOLUME_DESCRIPTOR)}
+								data-flx="user.voice-tab.render-ptt-controls.slider.push-to-talk-sound-volume"
+							/>
+						</div>
+					)}
 				</div>
 			)}
 			{isPushToTalk && isPttLimited && (
@@ -599,6 +664,7 @@ export const VoiceTab: React.FC<VoiceTabProps> = observer(
 				<EntranceSoundSection data-flx="user.voice-tab.entrance-sound-section" />
 			</SettingsTabSection>
 			{outputExtras}
+			{mixerExtras}
 			<SettingsTabSection title={i18n._(MIC_TEST_DESCRIPTOR)} data-flx="user.voice-tab.mic-test-section-wrapper">
 				<MicTestSection
 					settings={{
