@@ -30,6 +30,7 @@
 #![cfg(windows)]
 
 use crate::capture::{CaptureKind, EventSink, Ring, CAPTURE_RING_TARGET_FRAMES, CAPTURE_RING_TRIM_FRAMES};
+use crate::config::ProcessInfo;
 use crate::dsp::{DriftController, Resampler};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -691,6 +692,19 @@ pub fn list_audio_json() -> serde_json::Value {
 }
 
 fn list_processes_json() -> Vec<serde_json::Value> {
+    list_processes()
+        .iter()
+        .map(|proc| serde_json::json!({
+            "pid": proc.pid,
+            "parentPid": proc.parent_pid,
+            "name": proc.name,
+        }))
+        .collect()
+}
+
+/// Live process table for process-loopback target validation
+/// (own-tree / ancestor / PID-reuse checks in config.rs).
+pub fn list_processes() -> Vec<ProcessInfo> {
     use windows::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
         TH32CS_SNAPPROCESS,
@@ -713,11 +727,11 @@ fn list_processes_json() -> Vec<serde_json::Value> {
                     .unwrap_or(entry.szExeFile.len());
                 let name = String::from_utf16_lossy(&entry.szExeFile[..name_len]);
                 if entry.th32ProcessID != 0 && !name.is_empty() {
-                    out.push(serde_json::json!({
-                        "pid": entry.th32ProcessID,
-                        "parentPid": entry.th32ParentProcessID,
-                        "name": name,
-                    }));
+                    out.push(ProcessInfo {
+                        pid: entry.th32ProcessID,
+                        parent_pid: entry.th32ParentProcessID,
+                        name,
+                    });
                 }
                 if Process32NextW(snapshot, &mut entry).is_err() {
                     break;
