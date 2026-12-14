@@ -756,12 +756,14 @@ function StudioMixerPanel() {
 						}
 					/>
 				)}
-				<span className={styles.engineStatus} data-flx="voice.mixer.engine-status">
+				<span className={styles.engineStatus} role="status" aria-label={status?.running ? `エンジン稼働中${status.latency != null ? ` レイテンシ ${status.latency.totalMs.toFixed(1)}ms` : ''}` : 'エンジン停止中'} title={status?.running ? 'エンジン稼働中' : 'エンジン停止中'} data-flx="voice.mixer.engine-status">
 					{status?.running ? `●${status.latency != null ? ` ${status.latency.totalMs.toFixed(1)}ms` : ''}` : '○'}
 				</span>
 				<span
 					className={clsx(styles.saveState, saveState === 'error' && styles.saveStateError)}
 					role="status"
+					aria-label={saveState === 'saving' ? '保存中' : saveState === 'saved' ? '保存済み' : saveState === 'error' ? '保存エラー（警告バッジ参照）' : undefined}
+					title={saveState === 'saving' ? '保存中' : saveState === 'saved' ? '保存済み' : saveState === 'error' ? '保存エラー' : undefined}
 					data-flx="voice.mixer.save-state"
 				>
 					{saveState === 'saving'
