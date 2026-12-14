@@ -156,6 +156,7 @@ function toGlobalShortcutCombo(combo: KeyCombo): GlobalShortcutCombo | null {
 	if (combo.mouseButton != null) result.mouseButton = combo.mouseButton;
 	if (combo.modifierOnly) result.modifierOnly = true;
 	if (combo.modifierOnly && combo.bothSides) result.bothSides = true;
+	if (combo.modifierOnly && !combo.bothSides && combo.modifierSide) result.modifierSide = combo.modifierSide;
 	return result;
 }
 
@@ -577,6 +578,7 @@ class KeybindManager {
 		const eligibleActions = inPttMode ? HOLD_ACTIONS_FOR_PTT_MODE : HOLD_ACTIONS_FOR_VOICE_ACTIVITY_MODE;
 		const customs: ReadonlyArray<CustomKeybindEntry> = Keybind.getCustomKeybinds();
 		for (const action of eligibleActions) {
+			let addedForAction = false;
 			for (const entry of customs) {
 				if (!entry.enabled) continue;
 				if (entry.action !== action) continue;
@@ -584,12 +586,28 @@ class KeybindManager {
 				const hasBinding = !!(combo.key || combo.code || combo.gamepadButton != null || combo.mouseButton != null);
 				if (!hasBinding) continue;
 				const keybind = {id: entry.id, action};
+				addedForAction = true;
 				entries.push({
 					action,
 					sourceId: sourceIdForKeybind(keybind),
 					gamepadSourceId: gamepadSourceIdForKeybind(keybind),
 					combo: {...combo},
 				});
+			}
+			if (!addedForAction) {
+				// Effective default assignment (Windows PTT right
+				// Ctrl) holds locally/globally like a custom one.
+				// getActiveCombosForAction already returns [] when
+				// any user choice is recorded for the action.
+				for (const combo of Keybind.getActiveCombosForAction(action)) {
+					const keybind = {id: null, action};
+					entries.push({
+						action,
+						sourceId: sourceIdForKeybind(keybind),
+						gamepadSourceId: gamepadSourceIdForKeybind(keybind),
+						combo: {...combo},
+					});
+				}
 			}
 		}
 		return entries;
@@ -1192,15 +1210,18 @@ class KeybindManager {
 	private localKeyEventMatchesModifierOnly(binding: HoldBindingRuntime, event: KeyboardEvent): boolean {
 		const {modifiers, ctrlOrMeta} = binding;
 		const eventKey = event.key;
-		if (ctrlOrMeta) {
-			if (isNativeMacOS()) return eventKey === 'Meta';
-			return eventKey === 'Control';
+		const matchesKind = ctrlOrMeta
+			? eventKey === (isNativeMacOS() ? 'Meta' : 'Control')
+			: (modifiers.ctrl && eventKey === 'Control') ||
+				(modifiers.alt && eventKey === 'Alt') ||
+				(modifiers.shift && eventKey === 'Shift') ||
+				(modifiers.meta && eventKey === 'Meta');
+		if (!matchesKind) return false;
+		const side = binding.combo.modifierSide;
+		if (side && !binding.requireBothSides) {
+			return event.code.endsWith(side === 'right' ? 'Right' : 'Left');
 		}
-		if (modifiers.ctrl && eventKey === 'Control') return true;
-		if (modifiers.alt && eventKey === 'Alt') return true;
-		if (modifiers.shift && eventKey === 'Shift') return true;
-		if (modifiers.meta && eventKey === 'Meta') return true;
-		return false;
+		return true;
 	}
 
 	private matchesModifiers(binding: HoldBindingRuntime, event: KeyboardEvent | MouseEvent): boolean {
@@ -1670,16 +1691,27 @@ class KeybindManager {
 		const {modifiers, ctrlOrMeta} = binding;
 		const keyName = event.keyName;
 		if (ctrlOrMeta) {
-			if (isNativeMacOS()) {
-				return keyName === 'MetaLeft' || keyName === 'MetaRight';
+			const matchesKind = isNativeMacOS()
+				? keyName === 'MetaLeft' || keyName === 'MetaRight'
+				: keyName === 'ControlLeft' || keyName === 'ControlRight';
+			if (!matchesKind) return false;
+			const side = binding.combo.modifierSide;
+			if (side && !binding.requireBothSides) {
+				return keyName.endsWith(side === 'right' ? 'Right' : 'Left');
 			}
-			return keyName === 'ControlLeft' || keyName === 'ControlRight';
+			return true;
 		}
-		if (modifiers.ctrl && (keyName === 'ControlLeft' || keyName === 'ControlRight')) return true;
-		if (modifiers.alt && (keyName === 'AltLeft' || keyName === 'AltRight')) return true;
-		if (modifiers.shift && (keyName === 'ShiftLeft' || keyName === 'ShiftRight')) return true;
-		if (modifiers.meta && (keyName === 'MetaLeft' || keyName === 'MetaRight')) return true;
-		return false;
+		const matchesKind =
+			(modifiers.ctrl && (keyName === 'ControlLeft' || keyName === 'ControlRight')) ||
+			(modifiers.alt && (keyName === 'AltLeft' || keyName === 'AltRight')) ||
+			(modifiers.shift && (keyName === 'ShiftLeft' || keyName === 'ShiftRight')) ||
+			(modifiers.meta && (keyName === 'MetaLeft' || keyName === 'MetaRight'));
+		if (!matchesKind) return false;
+		const side = binding.combo.modifierSide;
+		if (side && !binding.requireBothSides) {
+			return keyName.endsWith(side === 'right' ? 'Right' : 'Left');
+		}
+		return true;
 	}
 
 	private handleGlobalMouseEvent(event: {
