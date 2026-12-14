@@ -2198,6 +2198,12 @@ class MediaEngineFacade extends Store {
 			options,
 			publishOptions,
 		);
+		// Report real publish state so the studio engine/activity
+		// reflects screen sharing (was manual-test/audio-share only).
+		const active = enabled && this.room?.localParticipant?.isScreenShareEnabled === true;
+		void import('@app/features/voice/studio/StudioBridgeLifecycle')
+			.then((m) => m.notifyStudioScreenShareActive(active))
+			.catch(() => undefined);
 	}
 
 	async startDeviceScreenShare(
@@ -2205,6 +2211,9 @@ class MediaEngineFacade extends Store {
 		publishOptions?: TrackPublishOptions,
 	): Promise<void> {
 		await voiceEngineV2AppScreenShareExecutionAdapter.startDeviceScreenShare(this.room, options, publishOptions);
+		void import('@app/features/voice/studio/StudioBridgeLifecycle')
+			.then((m) => m.notifyStudioScreenShareActive(this.room?.localParticipant?.isScreenShareEnabled === true))
+			.catch(() => undefined);
 	}
 
 	private createScreenShareControllerGateway(): VoiceEngineV2AppScreenShareControllerGateway {
