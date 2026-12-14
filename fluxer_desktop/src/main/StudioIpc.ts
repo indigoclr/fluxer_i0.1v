@@ -370,7 +370,7 @@ let cachedProfile: StudioProfile | null = null;
  */
 const PCM_FORWARD_CHANNEL = 'fluxer-studio:pcm';
 let pcmTargetWindow: BrowserWindow | null = null;
-function queuePcmForRenderer(bus: 0 | 1, channels: number, samples: Float32Array): void {
+function queuePcmForRenderer(bus: 0 | 1 | 255, channels: number, samples: Float32Array): void {
 	if (pcmTargetWindow == null || pcmTargetWindow.isDestroyed()) {
 		pcmTargetWindow =
 			BrowserWindow.getAllWindows().find(
@@ -461,10 +461,15 @@ function broadcastBridgeState(): void {
 
 const studioEngine = new StudioEngine({
 	onVoicePcm: (samples) => {
-		if (lastActivity.inCall || lastActivity.micTestMonitor) queuePcmForRenderer(0, 1, samples);
+		if (lastActivity.inCall) queuePcmForRenderer(0, 1, samples);
+	},
+	onMonitorPcm: (samples) => {
+		// Mic-test final-output monitor (bus 255): forwarded only
+		// while the test runs; the publish bridge ignores bus 255.
+		if (lastActivity.micTestMonitor) queuePcmForRenderer(255, 2, samples);
 	},
 	onLivePcm: (samples) => {
-		if (lastActivity.liveSharing || lastActivity.inCall || lastActivity.micTestMonitor) queuePcmForRenderer(1, 2, samples);
+		if (lastActivity.liveSharing || lastActivity.inCall) queuePcmForRenderer(1, 2, samples);
 		if (!lastActivity.discordSending) return;
 		const gainDb = cachedProfile?.settings.discordGainDb ?? cachedProfile?.discord.gainDb ?? 0;
 		if (gainDb === 0) {
