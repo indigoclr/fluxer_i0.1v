@@ -120,6 +120,20 @@ describe('insert positions are positional (never compact to top)', () => {
 		expect(slots[0]?.name).toBe('Gate');
 		expect(slots[9]?.name).toBe('EQ');
 	});
+	it('inserting into an occupied slot at capacity length never drops the last plug-in', () => {
+		// Master chain (capacity 5): empty well + 4 occupied spans the
+		// whole array; Alt-drag copy onto B must consume the well,
+		// not truncate D off the end.
+		const slots: Array<{empty?: boolean; name: string}> = [
+			{empty: true, name: ''},
+			{name: 'A'},
+			{name: 'B'},
+			{name: 'C'},
+			{name: 'D'},
+		];
+		expect(placeInsertAt(slots, 2, {name: 'X'}, empty, 5)).toBe(true);
+		expect(slots.map((slot) => slot.name)).toEqual(['A', 'X', 'B', 'C', 'D']);
+	});
 	it('de-insert leaves the well; reorder swaps with empty wells', () => {
 		const slots: Array<{empty?: boolean; name: string}> = [];
 		placeInsertAt(slots, 2, {name: 'Comp'}, empty);
