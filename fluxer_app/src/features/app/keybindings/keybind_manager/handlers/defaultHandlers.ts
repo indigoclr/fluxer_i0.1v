@@ -51,8 +51,13 @@ import {openStudioSettingsModal, openUserSettingsModal} from '@app/features/user
 import Users from '@app/features/user/state/Users';
 import {openAccountGateFlow} from '@app/features/user/utils/AccountGatePresentation';
 import {openVoiceMessageComposerModal} from '@app/features/voice/components/VoiceMessageComposerModal';
-import {closeDiscordMode, isDiscordModeOpen, openDiscordMode} from '@app/features/voice/components/discord/DiscordMode';
-import {toggleStudioMixer} from '@app/features/voice/components/mixer/StudioMixerPanel';
+import {
+	closeDiscordMode,
+	isDiscordModeOpen,
+	openDiscordMode,
+	openDiscordModeSettings,
+} from '@app/features/voice/components/discord/DiscordMode';
+import {requestStudioMixerHistory, toggleStudioMixer} from '@app/features/voice/components/mixer/StudioMixerPanel';
 import VoiceRuntime from '@app/features/voice/engine/VoiceRuntime';
 import LocalVoiceState from '@app/features/voice/state/LocalVoiceState';
 import * as CallUtils from '@app/features/voice/utils/CallUtils';
@@ -197,6 +202,18 @@ export function registerDefaultKeybindHandlers(host: HandlerHost, i18n: I18n): v
 		if (type !== 'press') return;
 		if (isDiscordModeOpen()) closeDiscordMode();
 		else openDiscordMode();
+	});
+	host.register('studio_open_discord_settings', ({type}) => {
+		if (type !== 'press') return;
+		openDiscordModeSettings();
+	});
+	host.register('studio_mixer_undo', ({type}) => {
+		if (type !== 'press') return;
+		requestStudioMixerHistory('undo');
+	});
+	host.register('studio_mixer_redo', ({type}) => {
+		if (type !== 'press') return;
+		requestStudioMixerHistory('redo');
 	});
 	host.register('system_toggle_settings', ({type}) => {
 		if (type !== 'press') return;
