@@ -10,6 +10,7 @@ import {
 	placeInsertAt,
 	removeInsertAt,
 	mixerPanelMaxHeightPx,
+	mixerPanelMinHeightPx,
 	ProfileHistory,
 	sendSlotDisplayCount,
 	shouldRecordHistory,
@@ -97,10 +98,13 @@ describe('mixer panel height limit min(1600, 85vh, 100vh-96)', () => {
 		expect(mixerPanelMaxHeightPx(1000)).toBe(850);
 		expect(mixerPanelMaxHeightPx(500)).toBe(404);
 		expect(clampMixerHeight(1600, 1000)).toBe(850);
-		expect(clampMixerHeight(100, 1000)).toBe(320);
-		// Short viewport: the minimum yields so 96px stays reserved.
+		// Floor is 80px: a quarter of the former 320px minimum.
+		expect(clampMixerHeight(100, 1000)).toBe(100);
+		expect(clampMixerHeight(40, 1000)).toBe(80);
+		expect(mixerPanelMinHeightPx(1000)).toBe(80);
+		// Short viewport: the maximum still reserves 96px above.
 		expect(clampMixerHeight(320, 400)).toBe(304);
-		expect(clampMixerHeight(Number.NaN, 1000)).toBe(320);
+		expect(clampMixerHeight(Number.NaN, 1000)).toBe(80);
 	});
 });
 
