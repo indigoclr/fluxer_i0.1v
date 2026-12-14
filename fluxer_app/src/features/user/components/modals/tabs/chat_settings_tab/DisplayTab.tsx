@@ -46,10 +46,6 @@ const ALWAYS_SHOW_SPOILER_CONTENT_DESCRIPTOR = msg({
 	comment: 'Label in the display tab.',
 });
 
-const WHEN_POSTED_AS_LINKS_TO_CHAT_DESCRIPTOR = msg({
-	message: 'When posted as links in chat',
-	comment: 'Label in the display tab.',
-});
 const WHEN_UPLOADED_DIRECTLY_TO_DESCRIPTOR = msg({
 	message: 'When uploaded directly to {productName}',
 	comment: 'Label in the display tab. Preserve {productName}; it is inserted by code.',
@@ -101,12 +97,6 @@ export const DisplayTabContent: React.FC = observer(() => {
 					data-flx="user.chat-settings-tab.display-tab.display-tab-content.section-content"
 				>
 					<SwitchGroup data-flx="user.chat-settings-tab.display-tab.display-tab-content.switch-group">
-						<SwitchGroupItem
-							label={i18n._(WHEN_POSTED_AS_LINKS_TO_CHAT_DESCRIPTOR)}
-							value={userSettings.inlineEmbedMedia}
-							onChange={(value) => UserSettingsCommands.update({inlineEmbedMedia: value})}
-							data-flx="user.chat-settings-tab.display-tab.display-tab-content.switch-group-item.update"
-						/>
 						<SwitchGroupItem
 							label={i18n._(WHEN_UPLOADED_DIRECTLY_TO_DESCRIPTOR, {productName: RuntimeConfig.productName})}
 							value={userSettings.inlineAttachmentMedia}
