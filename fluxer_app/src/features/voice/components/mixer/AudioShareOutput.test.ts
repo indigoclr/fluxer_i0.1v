@@ -5,6 +5,7 @@ import {
 	audioShareOutputCandidates,
 	audioShareOutputValue,
 	parseAudioShareOutput,
+	planRegionShareAudio,
 	toAudioShareOutputSelection,
 } from './AudioShareOutput';
 
@@ -72,5 +73,35 @@ describe('audio share designated output', () => {
 		expect(audioShareIsActive({audioShareEnabled: false, audioShareOutput: output})).toBe(false);
 		expect(audioShareIsActive(null)).toBe(false);
 		expect(audioShareIsActive(undefined)).toBe(false);
+	});
+
+	it('region share audio: chosen app rides the direct path only, never display audio', () => {
+		const app = {
+			id: 'process:200:DAW.exe',
+			group: 'process-loopback',
+			name: 'DAW',
+			targetProcessId: 200,
+			targetProcessName: 'DAW.exe',
+		};
+		// Selecting/arming the app enables direct share at region start.
+		expect(planRegionShareAudio({audioShareEnabled: false, audioShareOutput: app}, true)).toEqual({
+			audioShareEnabled: true,
+			designated: expect.objectContaining({name: 'DAW', group: 'process-loopback'}),
+			includeDisplayAudio: false,
+		});
+		// Toggle off: region video only, direct share stopped, still
+		// no display/system audio sneaking in as a second path.
+		expect(
+			planRegionShareAudio({audioShareEnabled: true, audioShareOutput: app}, false).audioShareEnabled,
+		).toBe(false);
+		// No explicit toggle: follow the running direct-share state.
+		expect(planRegionShareAudio({audioShareEnabled: true, audioShareOutput: app}, null).audioShareEnabled).toBe(true);
+		expect(planRegionShareAudio({audioShareEnabled: false, audioShareOutput: app}, null).audioShareEnabled).toBe(false);
+		// Armed without a designated source publishes nothing.
+		expect(planRegionShareAudio({audioShareEnabled: false, audioShareOutput: null}, true)).toEqual({
+			audioShareEnabled: false,
+			designated: null,
+			includeDisplayAudio: false,
+		});
 	});
 });
