@@ -27,7 +27,6 @@ export interface ChatSkeletonPresentation {
 	readonly showMemberList: boolean;
 	readonly showTopic: boolean;
 	readonly staffToolsVisible: boolean;
-	readonly updaterVisible: boolean;
 	readonly favoritesVisible: boolean;
 	readonly headerNameWidthPx: number;
 	readonly headerTopicWidthPx: number;
@@ -126,7 +125,6 @@ export function resolveChatSkeletonPresentation(pathname: string, canFitMemberLi
 		),
 		showTopic,
 		staffToolsVisible: rememberedHeader.staffToolsVisible,
-		updaterVisible: rememberedHeader.updaterVisible,
 		favoritesVisible: rememberedHeader.favoritesVisible,
 		headerNameWidthPx: rememberedProjection?.nameWidthPx ?? SKELETON_UNMEASURED_WIDTH_PX,
 		headerTopicWidthPx,
