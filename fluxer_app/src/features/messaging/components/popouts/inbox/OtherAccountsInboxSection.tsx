@@ -9,18 +9,18 @@ import {switcherAccounts} from '@app/features/auth/state/AccountSwitcherAccounts
 import Accounts from '@app/features/auth/state/Accounts';
 import OtherAccountsInbox from '@app/features/inbox/state/OtherAccountsInbox';
 import {MarkdownContext} from '@app/features/messaging/components/markdown/renderers/RendererTypes';
-import styles from '@app/features/messaging/components/popouts/inbox/OtherAccountsInboxSection.module.css';
-import {renderPlaintextWithUserNames} from '@app/features/notification/utils/MessageNotificationPreview';
-import {switchToOtherAccount} from '@app/features/search/commands/QuickSwitcherCommands';
 import {
 	OtherAccountAvatar,
 	OtherAccountChannelIcon,
-} from '@app/features/search/components/quick_switcher/OtherAccountAvatar';
-import {accountChannelTitle} from '@app/features/search/state/QuickSwitcherAccountResults';
+} from '@app/features/messaging/components/popouts/inbox/OtherAccountAvatar';
+import styles from '@app/features/messaging/components/popouts/inbox/OtherAccountsInboxSection.module.css';
 import {
+	accountChannelTitle,
 	accountsSpanSeveralInstances,
 	otherAccountDisplayName,
-} from '@app/features/search/state/QuickSwitcherOtherAccounts';
+	switchToOtherAccount,
+} from '@app/features/messaging/components/popouts/inbox/OtherAccountsInboxUtils';
+import {renderPlaintextWithUserNames} from '@app/features/notification/utils/MessageNotificationPreview';
 import {AvatarStack} from '@app/features/ui/avatars/AvatarStack';
 import {Button} from '@app/features/ui/button/Button';
 import * as PopoutCommands from '@app/features/ui/commands/PopoutCommands';
