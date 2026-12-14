@@ -52,12 +52,6 @@
 	cursor: pointer;
 }
 
-.discriminatorOverlay {
-	position: absolute;
-	inset: 0;
-	cursor: pointer;
-}
-
 .errorBox {
 	margin-bottom: 0.25rem;
 	padding: 0.5rem 0.75rem;
@@ -80,8 +74,4 @@
 
 .premiumDiscriminatorWarning {
 	margin-top: 0.75rem;
-}
-
-.premiumUpsell {
-	margin-top: 0.5rem;
 }
