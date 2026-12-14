@@ -243,7 +243,7 @@ interface DiscordModeApi {
 	setDiscordToken(token: string): Promise<{ok: boolean; error?: string}>;
 	clearDiscordToken(): Promise<unknown>;
 	discordStatus(): Promise<{hasToken: boolean; decryptable: boolean; notificationsEnabled?: boolean}>;
-	discordInviteUrl(applicationId: string, preset?: string): Promise<{ok: boolean; url?: string; error?: string}>;
+	discordInviteUrl(applicationId: string): Promise<{ok: boolean; url?: string; error?: string}>;
 	discordDisconnect(): Promise<unknown>;
 	discordLogin(): Promise<DiscordActionResult<DiscordBotStateInfo>>;
 	discordValidate(): Promise<DiscordActionResult<DiscordBotStateInfo & {guildNames: Array<string>}>>;
@@ -544,7 +544,6 @@ function DiscordModeScreen() {
 	const [newChannelKind, setNewChannelKind] = useState<'text' | 'voice'>('text');
 	const [timeoutMinutes, setTimeoutMinutes] = useState(10);
 	const [slowmode, setSlowmode] = useState(0);
-	const [invitePreset, setInvitePreset] = useState('basic');
 	const [inviteUrl, setInviteUrl] = useState('');
 	const [output, setOutput] = useState('');
 	const [message, setMessage] = useState<{text: string; ok: boolean} | null>(null);
@@ -1352,17 +1351,10 @@ function DiscordModeScreen() {
 				{settingsCategory === 'invite' && (
 					<section className={styles.card} data-flx="discord.settings.invite">
 						<h3 className={styles.settingsTitle}>Bot招待</h3>
-						<p className={styles.note}>Botをサーバーへ追加するURL。最小権限・管理者権限なし。チャンネル招待リンクは操作画面で作成。</p>
-						<label className={styles.label}>プリセット
-							<select className={styles.select} value={invitePreset} onChange={(event) => setInvitePreset(event.target.value)} data-flx="discord.settings.invite-preset">
-								<option value="basic">基本（表示・送信・履歴・接続・発言）</option>
-								<option value="moderation">モデレーション（＋削除／ピン／キック／BAN等）</option>
-								<option value="management">管理（＋チャンネル／ウェブフック等）</option>
-							</select>
-						</label>
+						<p className={styles.note}>Botをサーバーへ追加するURL。基本の最小権限（表示・送信・履歴・接続・発言）固定・管理者権限なし。追加権限はDiscord側のロールで付与。チャンネル招待リンクは操作画面で作成。</p>
 						<div className={styles.row}>
 							<button type="button" className={styles.button}
-								onClick={() => void api.discordInviteUrl(appId || bot?.applicationId || '', invitePreset).then((result) => {
+								onClick={() => void api.discordInviteUrl(appId || bot?.applicationId || '').then((result) => {
 									if (result.ok) setInviteUrl(result.url ?? '');
 									else say(result.error ?? '生成不可。先に接続テスト。', false);
 								})} data-flx="discord.settings.invite-url">Bot招待URLを表示</button>
