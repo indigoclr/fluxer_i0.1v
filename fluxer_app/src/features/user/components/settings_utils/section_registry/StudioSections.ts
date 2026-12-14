@@ -40,17 +40,29 @@ function studioSection(
 }
 
 export const studioSections: ReadonlyArray<SectionDefinition> = [
+	// One rendered section (StudioTab "ミキサー入力"): DAW/app input
+	// choice lives in the mixer I/O; this section holds per-input
+	// mono/stereo and channel-pair settings. Registering separate
+	// audio-share/shared-inputs ids left sidebar/search entries with
+	// no anchor to land on.
 	studioSection(
-		'studio-audio-share',
-		msg({message: 'DAW・アプリ入力', comment: 'Studio settings section label.'}),
-		msg({message: 'DAW・アプリ音声の入力。', comment: 'Settings section description. One-line summary.'}),
-		['DAW', 'オーディオ共有', 'audio share', 'ループバック', 'loopback', 'ASIO', 'アプリ音声'],
-	),
-	studioSection(
-		'studio-shared-inputs',
-		msg({message: '共有インプット', comment: 'Studio settings section label.'}),
+		'studio-mixer-inputs',
+		msg({message: 'ミキサー入力', comment: 'Studio settings section label.'}),
 		msg({message: '入力毎の形式・無音・DAWペア。', comment: 'Settings section description. One-line summary.'}),
-		['共有インプット', 'shared input', 'チャンネルペア', 'レイテンシ', '無音'],
+		[
+			'DAW',
+			'オーディオ共有',
+			'audio share',
+			'ループバック',
+			'loopback',
+			'ASIO',
+			'アプリ音声',
+			'共有インプット',
+			'shared input',
+			'チャンネルペア',
+			'レイテンシ',
+			'無音',
+		],
 	),
 	studioSection(
 		'studio-vst3',
