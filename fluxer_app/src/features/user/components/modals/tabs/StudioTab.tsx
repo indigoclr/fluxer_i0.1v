@@ -57,6 +57,9 @@ interface ChannelStrip {
 	pan: number;
 	monitor: boolean;
 	monitorGainDb: number;
+	panLeft?: number;
+	panRight?: number;
+	legacyPanDepthDb?: number;
 	busAssignment: 'voice' | 'mix' | 'discord' | 'monitor';
 	preampPercent?: number;
 	outputPreampPercent?: number;
@@ -73,6 +76,9 @@ interface StereoBus {
 	muted: boolean;
 	solo: boolean;
 	pan: number;
+	panLeft?: number;
+	panRight?: number;
+	legacyPanDepthDb?: number;
 	soloSafe?: boolean;
 	preampPercent?: number;
 	outputPreampPercent?: number;
@@ -284,6 +290,8 @@ interface EngineStatus {
 	restartCount?: number;
 	lastError?: string | null;
 	levels?: {
+		sources?: Array<{sourceId: string; leftDb: number; rightDb: number; state: string}>;
+		buses?: Array<{busId: string; leftDb: number; rightDb: number}>;
 		voiceDb: number;
 		liveLeftDb: number;
 		liveRightDb: number;
@@ -3478,7 +3486,7 @@ export default function StudioTab(): React.ReactElement {
 					<Note>
 						通話画面下部ミキサーと同一プロファイル・同一ストリップです。信号順序（直接入力＝声ストリップのみ）: 入力→入力プリアンプ→インサートチェーン（内蔵/VST3混在）→Preセンド→ミュート→フェーダー→Postセンド→出力プリアンプ→出力。音声処理（内蔵インサート＋VST3チェーン）は直接入力（声）専用で、DAW共有／アプリ音声／バス／マスターには処理チェーンも処理設定もありません（プリアンプ・フェーダー・パン・ミュート・ソロ・ルーティング・センド、マスターはトリムのみ。インサート欄自体が表示されません）。プリアンプは内蔵・常設（0〜200%、100%がユニティ。入力/バスは入出力両方、マスターは出力のみ）で、出力プリアンプはメイン出力のみをトリムしセンドレベルは変わりません。ゲートは常設ではなく直接入力専用チェーンの内蔵インサートです。下の直接入力（声）専用インサートチェーンで内蔵ゲートを追加し、任意の位置へ並び替えて使います。変更は自動保存で即時エンジンへ反映されます。メーターは声バス／Liveバス（L/R）計測による近似です。
 					</Note>
-					<Note>説明はこの設定内だけに集約しています。通話画面・Discordモード・ミキサー等のアクティブUIはラベル・値・状態のみで、警告は「!」バッジ（件数付き）に格納され、開いたときだけ本文が読めます（レイアウトは圧迫されません）。インサートはクリックしたスロット位置（A〜J、容量16）にそのまま入り、最上部へ勝手に移動しません。外す（No Insert）と空きウェルが残り、位置は保持されます。内蔵プラグイン（EQ／コンプ／リミッター／ゲート）のパラメータはミキサー内でスロットをクリックして編集でき、保存・Undo対象です。VST3はミキサーからエディタ起動・バイパス・無効化ができます。グループフェーダーはオフセット保持で連動し、限界では全体が止まります。Ctrlを押しながら操作するとクラッチ（そのフェーダーのみ）になります。Preセンドは青表示、FMPはFollow Main Panです。</Note>
+					<Note>説明はこの設定内だけに集約しています。通話画面・Discordモード・ミキサー等のアクティブUIはラベル・値・状態のみで、警告は「!」バッジ（件数付き）に格納され、開いたときだけ本文が読めます（レイアウトは圧迫されません）。インサートはクリックしたスロット位置（A〜J、容量16）にそのまま入り、最上部へ勝手に移動しません。外す（No Insert）と空きウェルが残り、位置は保持されます。内蔵プラグイン（EQ／コンプ／リミッター／ゲート）のパラメータはミキサー内でスロットをクリックして編集でき、保存・Undo対象です。VST3はミキサーからエディタ起動・バイパス・無効化ができます。グループフェーダーはオフセット保持で連動し、限界では全体が止まります。Ctrlを押しながら操作するとクラッチ（そのフェーダーのみ）になります。Preセンドは青表示、FMPはFollow Main Panです。ステレオストリップ／バスはデュアルパン（L/R各ノブ、既定L100/R100、Altクリックで各既定へ）で像を狭めることもできます。声（モノラル）は単一パンです。旧プロファイルの単一パンはバランスとして保持されるため移行で音は変わらず、両ノブをAltリセットすれば元の音に戻ります。マスターはPro Tools同様パンノブ無しで、旧マスターバランスは下の設定でのみ変更・初期化できます。メーターはステレオL/R別（ピーク／クリップ各ch）、声は1本です。</Note>
 					<div className={styles.row}>
 						<label>Pan Depth（中央減衰）
 							<select value={String(profile.settings.panDepthDb ?? 0)} onChange={(e) => update((draft) => {draft.settings.panDepthDb = Number(e.target.value);}, true)}>
@@ -3488,6 +3496,12 @@ export default function StudioTab(): React.ReactElement {
 								<option value="-6">-6 dB</option>
 								<option value="0">0 dB（旧バランス則）</option>
 							</select>
+						</label>
+					</div>
+					<div className={styles.row}>
+						<label>マスター旧バランス（-100〜100、0で無効）
+							<input type="range" min={-100} max={100} step={1} value={Math.round((profile.settings.masterPan ?? 0) * 100)} onChange={(e) => update((draft) => {draft.settings.masterPan = Number(e.target.value) / 100;})} />
+							<span>{Math.round((profile.settings.masterPan ?? 0) * 100)}</span>
 						</label>
 					</div>
 					<div className={styles.row}><Btn onClick={undo} disabled={!historyRef.current.canUndo}>↩ 元に戻す (Ctrl+Z)</Btn><Btn onClick={redo} disabled={!historyRef.current.canRedo}>↪ やり直す (Ctrl+Y)</Btn></div>
@@ -3508,13 +3522,13 @@ export default function StudioTab(): React.ReactElement {
 								if (!window.confirm('ミキサーを初期化しますか？レベル/パン/ミュート/ソロ/OFF/プリアンプを既定に戻します（名前・色・並び順・ルーティング・インサートは保持、Ctrl+Zで戻せます）')) return;
 								update((next) => {
 									for (const strip of next.strips) {
-										strip.gainDb = 0; strip.pan = 0; strip.muted = false; strip.solo = false;
+										strip.gainDb = 0; strip.pan = 0; if (strip.panLeft != null) strip.panLeft = -1; if (strip.panRight != null) strip.panRight = 1; strip.legacyPanDepthDb = 0; strip.muted = false; strip.solo = false;
 										strip.monitor = false; strip.monitorGainDb = 0;
 										strip.preampPercent = 100; strip.outputPreampPercent = 100;
 										strip.groupId = null; strip.inactive = false;
 									}
 									for (const bus of next.buses) {
-										bus.gainDb = 0; bus.pan = 0; bus.muted = false; bus.solo = false;
+										bus.gainDb = 0; bus.pan = 0; bus.panLeft = -1; bus.panRight = 1; bus.legacyPanDepthDb = 0; bus.muted = false; bus.solo = false;
 										bus.soloSafe = false; bus.preampPercent = 100;
 										bus.outputPreampPercent = 100; bus.inactive = false;
 									}
