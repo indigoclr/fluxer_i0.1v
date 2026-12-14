@@ -29,7 +29,13 @@
 	overflow-x: auto;
 	overflow-y: auto;
 	scrollbar-width: thin;
-	overscroll-behavior: contain;
+	/* Vertical wheel must chain to the surrounding page/settings
+	   scroller when this bank is not itself the vertical scroller
+	   (settings embedding: height is content-sized). Containing
+	   overscroll here swallowed the wheel and froze page scroll
+	   over the mixer. Horizontal stays contained. */
+	overscroll-behavior-x: contain;
+	overscroll-behavior-y: auto;
 	padding: 0.375rem 0.125rem 0.5rem;
 	color: var(--strip-text);
 	font-size: 0.75rem;
@@ -38,8 +44,11 @@
 .bankFill {
 	flex: 1;
 	min-height: 0;
-	/* Vertical scroll lives here, inside the panel height limit. */
+	/* Vertical scroll lives here, inside the panel height limit.
+	   This bank IS the scroller, so contain overscroll to keep the
+	   call view behind the split panel from scrolling at the ends. */
 	overflow-y: auto;
+	overscroll-behavior: contain;
 }
 
 .bank :focus-visible {
@@ -263,6 +272,7 @@
 	   containment) so the two vertical scrolls coordinate. */
 	max-height: 12.75rem;
 	overflow-y: auto;
+	overscroll-behavior-y: auto;
 	scrollbar-width: thin;
 	padding-inline-end: 0.125rem;
 }
@@ -860,6 +870,7 @@ button.slot:hover {
 .sendPopover {
 	position: fixed;
 	z-index: 1100;
+	overscroll-behavior-y: auto;
 	box-sizing: border-box;
 	width: 13rem;
 	padding: 0.625rem;
@@ -1013,14 +1024,14 @@ button.slot:hover {
 /* Insert plugin picker / slot menus (Pro Tools-style click popovers) */
 .pluginPicker, .slotMenu {
 	position: fixed; z-index: 1100; box-sizing: border-box; width: 18rem;
-	max-height: min(26rem, calc(100vh - var(--window-bar-reserved, 0px) - 1rem)); overflow-y: auto;
+	max-height: min(26rem, calc(100vh - var(--window-bar-reserved, 0px) - 1rem)); overflow-y: auto; overscroll-behavior-y: auto;
 	padding: 0.625rem; border: 0.0625rem solid var(--background-modifier-accent, rgba(255,255,255,0.16));
 	border-radius: 0.75rem; background: var(--background-primary, #17181c);
 	box-shadow: 0 1rem 2.5rem rgba(0,0,0,0.5); color: var(--text-primary, rgba(255,255,255,0.92)); font-size: 0.75rem;
 }
 .slotMenu { width: 14rem; display: flex; flex-direction: column; gap: 0.125rem; }
 .pluginSearch { width: 100%; box-sizing: border-box; min-height: 2rem; margin-bottom: 0.5rem; padding: 0.25rem 0.5rem; border: 0.0625rem solid var(--background-modifier-accent, rgba(255,255,255,0.16)); border-radius: 0.5rem; background: var(--background-tertiary, rgba(0,0,0,0.35)); color: inherit; font: inherit; }
-.pluginList { max-height: 16rem; overflow-y: auto; scrollbar-width: thin; }
+.pluginList { max-height: 16rem; overflow-y: auto; scrollbar-width: thin; overscroll-behavior-y: auto; }
 .pluginCategory { padding: 0.375rem 0.25rem 0.125rem; color: var(--text-secondary, rgba(255,255,255,0.62)); font-size: 0.6875rem; font-weight: 700; letter-spacing: 0.04em; }
 .pluginItem, .menuItem { display: flex; align-items: center; gap: 0.5rem; width: 100%; box-sizing: border-box; min-height: 1.875rem; padding: 0.25rem 0.5rem; border: none; border-radius: 0.375rem; background: transparent; color: inherit; font: inherit; text-align: start; cursor: pointer; }
 .pluginItem:hover, .menuItem:hover, .pluginItem:focus-visible, .menuItem:focus-visible { background: var(--background-modifier-hover, rgba(255,255,255,0.1)); }
@@ -1237,10 +1248,14 @@ button.panReadout:hover, button.preampReadout:hover { text-decoration: underline
 .paramHandleOff { opacity: 0.35; }
 .paramHandleText { fill: #111; font-size: 9px; font-weight: 800; text-anchor: middle; pointer-events: none; }
 .paramAxis { display: flex; justify-content: space-between; color: var(--strip-muted, rgba(255,255,255,0.55)); font-size: 0.625rem; font-variant-numeric: tabular-nums; }
-.paramMeters { align-items: center; }
+.paramMeters { align-items: center; flex-wrap: wrap; gap: 0.375rem 0.5rem; }
+.paramIoTrack { flex: none; width: 3.25rem; height: 0.5rem; background: #141416; border: 1px solid rgba(255,255,255,0.14); overflow: hidden; }
+.paramIoFill { display: block; width: 100%; height: 100%; background: var(--status-online, #30d158); transform-origin: left center; will-change: transform; }
+.paramOpPoint { fill: #fff; stroke: #111; stroke-width: 1.5; pointer-events: none; }
+.paramOpTrail { fill: none; stroke: rgba(255,255,255,0.45); stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; pointer-events: none; }
 .paramGrLabel { font-weight: 800; }
 .paramGrTrack { flex: 1; min-width: 4rem; height: 0.625rem; background: #141416; border: 1px solid rgba(255,255,255,0.14); overflow: hidden; }
-.paramGrFill { display: block; height: 100%; background: #e8a13a; transition: width 60ms linear; }
+.paramGrFill { display: block; width: 100%; height: 100%; background: #e8a13a; transform-origin: left center; will-change: transform; }
 .paramGateOpen { color: var(--status-online, #30d158); font-weight: 800; }
 .knobRow { display: flex; flex-wrap: wrap; gap: 0.375rem 0.25rem; justify-content: flex-start; }
 .knobCell { display: flex; flex-direction: column; align-items: center; gap: 0.125rem; width: 4.25rem; }
