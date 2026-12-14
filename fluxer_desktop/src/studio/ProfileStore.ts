@@ -1010,7 +1010,7 @@ export function migrateStudioProfile(raw: unknown): StudioProfile {
 				gainDb: finiteClamped(route.gainDb, 0, -60, 12),
 				pan: finiteClamped(route.pan, 0, -1, 1),
 				mainOutput: route.mainOutput === true,
-				// MasterIN routes keep a valid master subset;
+				// MasterIN routes keep a valid routing label;
 				// legacy discord-bot joins Live (Discord always
 				// receives the whole Master OUT). Missing/invalid
 				// stays unset (Out·未設定, sends nowhere) — never
@@ -1066,7 +1066,7 @@ export function migrateStudioProfile(raw: unknown): StudioProfile {
 	// MasterIN canonicalization (always): every non-share track
 	// gathers at MasterIN and Master OUT exits to Fluxer+Discord
 	// at once. Legacy direct destination routes therefore become
-	// Out routes (Discord joins the Live subset, since Discord
+	// Out routes (Discord joins the Live label, since Discord
 	// receives the whole Master OUT); no direct bypass remains.
 	// A Discord route converted next to an existing Live route
 	// from the same node would double that node into both voice
