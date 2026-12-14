@@ -9,10 +9,7 @@
  * the format check the caller performs before saving.
  */
 
-import {
-	discordPresetPermissions,
-	type DiscordInvitePreset,
-} from './DiscordCapabilities';
+import {discordBasicInvitePermissions} from './DiscordCapabilities';
 
 /**
  * Fixed invisible presence (offline display, no activity). This is a
@@ -22,10 +19,10 @@ import {
  */
 export const DISCORD_FIXED_PRESENCE = {status: 'invisible', activities: []} as const;
 
-export function discordInviteUrl(applicationId: string, preset: DiscordInvitePreset = 'basic'): string {
+export function discordInviteUrl(applicationId: string): string {
 	const params = new URLSearchParams({
 		client_id: applicationId.trim(),
-		permissions: discordPresetPermissions(preset).toString(),
+		permissions: discordBasicInvitePermissions().toString(),
 		scope: 'bot',
 	});
 	return `https://discord.com/oauth2/authorize?${params.toString()}`;
