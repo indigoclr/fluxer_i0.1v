@@ -23,7 +23,7 @@ use std::ffi::{c_char, c_void, OsStr};
 use std::os::windows::ffi::OsStrExt;
 use windows::core::GUID;
 use windows::Win32::Foundation::{FreeLibrary, HINSTANCE, HMODULE, HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_WITH_ALTERED_SEARCH_PATH};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 type Tresult = i32;
@@ -403,6 +403,7 @@ struct ComponentHandler {
     vtable: *const IComponentHandlerVTable,
     ref_count: u32,
     restart_flags: std::sync::Arc<std::sync::atomic::AtomicI32>,
+    param_edits: std::sync::Arc<std::sync::Mutex<Vec<(u32, f64)>>>,
 }
 
 unsafe extern "system" fn handler_qi(this: *mut c_void, iid: *const Tuid, out: *mut *mut c_void) -> Tresult {
@@ -433,7 +434,13 @@ unsafe extern "system" fn handler_release(this: *mut c_void) -> u32 {
 unsafe extern "system" fn handler_begin_edit(_this: *mut c_void, _id: u32) -> Tresult {
     K_RESULT_OK
 }
-unsafe extern "system" fn handler_perform_edit(_this: *mut c_void, _id: u32, _value: f64) -> Tresult {
+unsafe extern "system" fn handler_perform_edit(this: *mut c_void, id: u32, value: f64) -> Tresult {
+    // Editor edits must reach the processor: queue for the next
+    // process block's inputParameterChanges.
+    let handler = &*(this as *const ComponentHandler);
+    if let Ok(mut edits) = handler.param_edits.lock() {
+        if edits.len() < 4096 { edits.push((id, value)); }
+    }
     K_RESULT_OK
 }
 unsafe extern "system" fn handler_end_edit(_this: *mut c_void, _id: u32) -> Tresult {
@@ -461,12 +468,558 @@ static HANDLER_VTABLE: IComponentHandlerVTable = IComponentHandlerVTable {
 
 fn component_handler(
     restart_flags: std::sync::Arc<std::sync::atomic::AtomicI32>,
+    param_edits: std::sync::Arc<std::sync::Mutex<Vec<(u32, f64)>>>,
 ) -> *mut c_void {
     Box::into_raw(Box::new(ComponentHandler {
         vtable: &HANDLER_VTABLE,
         ref_count: 1,
         restart_flags,
+        param_edits,
     })) as *mut c_void
+}
+
+
+// Deep-hosting IIDs (SDK 3.8 interface inventory, verified 2026-12-14).
+fn iid_iplugin_factory3() -> Tuid { guid_bytes(0x4555A2AB, 0xC123, 0x4E57, [0x9B, 0x12, 0x29, 0x10, 0x36, 0x87, 0x89, 0x31]) }
+fn iid_ihost_application() -> Tuid { guid_bytes(0x58E595CC, 0xDB2D, 0x4969, [0x8B, 0x6A, 0xAF, 0x8C, 0x36, 0xA6, 0x64, 0xE5]) }
+fn iid_imessage() -> Tuid { guid_bytes(0x936F033B, 0xC6C0, 0x47DB, [0xBB, 0x08, 0x82, 0xF8, 0x13, 0xC1, 0xE6, 0x13]) }
+fn iid_iattribute_list() -> Tuid { guid_bytes(0x1E5F0AEB, 0xCC7F, 0x4533, [0xA2, 0x54, 0x40, 0x11, 0x38, 0xAD, 0x5E, 0xE4]) }
+fn iid_iconnection_point() -> Tuid { guid_bytes(0x70A4156F, 0x6E6E, 0x4026, [0x98, 0x91, 0x48, 0xBF, 0xAA, 0x60, 0xD8, 0xD1]) }
+fn iid_iplug_interface_support() -> Tuid { guid_bytes(0x4FB58B9E, 0x9EAA, 0x4E0F, [0xAB, 0x36, 0x1C, 0x1C, 0xCC, 0xB5, 0x6F, 0xEA]) }
+fn iid_iplug_frame() -> Tuid { guid_bytes(0x367FAF01, 0xAFA9, 0x4693, [0x8D, 0x4D, 0xA2, 0xA0, 0xED, 0x08, 0x82, 0xA3]) }
+fn iid_iparameter_changes() -> Tuid { guid_bytes(0xA4779663, 0x0BB6, 0x4A56, [0xB4, 0x43, 0x84, 0xA8, 0x46, 0x6F, 0xEB, 0x9D]) }
+fn iid_iparam_value_queue() -> Tuid { guid_bytes(0x01263A18, 0xED07, 0x4F6F, [0x98, 0xC9, 0xD3, 0x56, 0x46, 0x86, 0xF9, 0xBA]) }
+
+
+// ---------------------------------------------------------------------------
+// Host application objects (deep-hosting rules): a real IHostApplication
+// whose createInstance vends IMessage / IAttributeList, plus
+// IPlugInterfaceSupport. Returning kNotImplemented from createInstance
+// silently breaks separated processor/controller communication, which
+// is how WaveShell editors talk to their processors.
+// ---------------------------------------------------------------------------
+
+#[repr(C)]
+struct IHostApplicationVTable {
+    unknown: FUnknownVTable,
+    get_name: unsafe extern "system" fn(*mut c_void, *mut u16) -> Tresult,
+    create_instance: unsafe extern "system" fn(*mut c_void, *const Tuid, *const Tuid, *mut *mut c_void) -> Tresult,
+}
+#[repr(C)]
+struct IPlugInterfaceSupportVTable {
+    unknown: FUnknownVTable,
+    is_plug_interface_supported: unsafe extern "system" fn(*mut c_void, *const Tuid) -> Tresult,
+}
+#[repr(C)]
+struct HostApplication {
+    vtable: *const IHostApplicationVTable,
+    support_vtable: *const IPlugInterfaceSupportVTable,
+    ref_count: u32,
+}
+
+unsafe extern "system" fn host_qi(this: *mut c_void, iid: *const Tuid, out: *mut *mut c_void) -> Tresult {
+    let iid = &*iid;
+    if *iid == iid_funknown() || *iid == iid_ihost_application() {
+        *out = this;
+        host_add_ref(this);
+        K_RESULT_OK
+    } else if *iid == iid_iplug_interface_support() {
+        // Support sub-object lives at offset 8 (second vtable field).
+        *out = (this as *mut u8).add(8) as *mut c_void;
+        host_add_ref(this);
+        K_RESULT_OK
+    } else {
+        *out = std::ptr::null_mut();
+        -1
+    }
+}
+unsafe extern "system" fn host_add_ref(this: *mut c_void) -> u32 {
+    let host = &mut *(this as *mut HostApplication);
+    host.ref_count += 1;
+    host.ref_count
+}
+unsafe extern "system" fn host_release(this: *mut c_void) -> u32 {
+    let host = &mut *(this as *mut HostApplication);
+    host.ref_count = host.ref_count.saturating_sub(1);
+    let count = host.ref_count;
+    if count == 0 {
+        drop(Box::from_raw(this as *mut HostApplication));
+    }
+    count
+}
+// Support sub-object thunks: adjust back to the HostApplication base.
+unsafe extern "system" fn support_qi(this: *mut c_void, iid: *const Tuid, out: *mut *mut c_void) -> Tresult {
+    host_qi((this as *mut u8).sub(8) as *mut c_void, iid, out)
+}
+unsafe extern "system" fn support_add_ref(this: *mut c_void) -> u32 {
+    host_add_ref((this as *mut u8).sub(8) as *mut c_void)
+}
+unsafe extern "system" fn support_release(this: *mut c_void) -> u32 {
+    host_release((this as *mut u8).sub(8) as *mut c_void)
+}
+unsafe extern "system" fn host_get_name(_this: *mut c_void, name: *mut u16) -> Tresult {
+    if name.is_null() { return 2; }
+    for (index, unit) in "Fluxer Studio".encode_utf16().chain(std::iter::once(0)).enumerate() {
+        *name.add(index) = unit;
+    }
+    K_RESULT_OK
+}
+unsafe extern "system" fn host_create_instance(
+    _this: *mut c_void,
+    cid: *const Tuid,
+    iid: *const Tuid,
+    obj: *mut *mut c_void,
+) -> Tresult {
+    if cid.is_null() || iid.is_null() || obj.is_null() { return 2; }
+    let (cid, iid) = (&*cid, &*iid);
+    *obj = std::ptr::null_mut();
+    if *cid == iid_imessage() && (*iid == iid_imessage() || *iid == iid_funknown()) {
+        *obj = host_message();
+        return K_RESULT_OK;
+    }
+    if *cid == iid_iattribute_list() && (*iid == iid_iattribute_list() || *iid == iid_funknown()) {
+        *obj = host_attribute_list();
+        return K_RESULT_OK;
+    }
+    -1
+}
+unsafe extern "system" fn support_is_supported(_this: *mut c_void, iid: *const Tuid) -> Tresult {
+    if iid.is_null() { return 1; }
+    let iid = &*iid;
+    let supported = [
+        iid_ihost_application(), iid_iplug_interface_support(), iid_imessage(),
+        iid_iattribute_list(), iid_iconnection_point(), iid_icomponent_handler(),
+        iid_iplug_frame(), iid_iparameter_changes(), iid_iparam_value_queue(),
+    ];
+    if supported.contains(iid) { K_RESULT_OK } else { 1 } // kResultFalse
+}
+static HOST_VTABLE: IHostApplicationVTable = IHostApplicationVTable {
+    unknown: FUnknownVTable { query_interface: host_qi, add_ref: host_add_ref, release: host_release },
+    get_name: host_get_name,
+    create_instance: host_create_instance,
+};
+static SUPPORT_VTABLE: IPlugInterfaceSupportVTable = IPlugInterfaceSupportVTable {
+    unknown: FUnknownVTable { query_interface: support_qi, add_ref: support_add_ref, release: support_release },
+    is_plug_interface_supported: support_is_supported,
+};
+fn host_application() -> *mut c_void {
+    Box::into_raw(Box::new(HostApplication {
+        vtable: &HOST_VTABLE,
+        support_vtable: &SUPPORT_VTABLE,
+        ref_count: 1,
+    })) as *mut c_void
+}
+
+// IAttributeList: typed key/value store carried by IMessage.
+enum AttrValue { Int(i64), Float(f64), Text(Vec<u16>), Binary(Vec<u8>) }
+#[repr(C)]
+struct IAttributeListVTable {
+    unknown: FUnknownVTable,
+    set_int: unsafe extern "system" fn(*mut c_void, *const c_char, i64) -> Tresult,
+    get_int: unsafe extern "system" fn(*mut c_void, *const c_char, *mut i64) -> Tresult,
+    set_float: unsafe extern "system" fn(*mut c_void, *const c_char, f64) -> Tresult,
+    get_float: unsafe extern "system" fn(*mut c_void, *const c_char, *mut f64) -> Tresult,
+    set_string: unsafe extern "system" fn(*mut c_void, *const c_char, *const u16) -> Tresult,
+    get_string: unsafe extern "system" fn(*mut c_void, *const c_char, *mut u16, u32) -> Tresult,
+    set_binary: unsafe extern "system" fn(*mut c_void, *const c_char, *const c_void, u32) -> Tresult,
+    get_binary: unsafe extern "system" fn(*mut c_void, *const c_char, *mut *const c_void, *mut u32) -> Tresult,
+}
+#[repr(C)]
+struct HostAttributeList {
+    vtable: *const IAttributeListVTable,
+    ref_count: u32,
+    values: std::collections::HashMap<String, AttrValue>,
+}
+unsafe fn attr_id(id: *const c_char) -> Option<String> {
+    if id.is_null() { return None; }
+    let mut bytes = Vec::new();
+    let mut cursor = id;
+    while *cursor != 0 && bytes.len() < 256 {
+        bytes.push(*cursor as u8);
+        cursor = cursor.add(1);
+    }
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+unsafe extern "system" fn attr_qi(this: *mut c_void, iid: *const Tuid, out: *mut *mut c_void) -> Tresult {
+    let iid = &*iid;
+    if *iid == iid_funknown() || *iid == iid_iattribute_list() {
+        *out = this; attr_add_ref(this); K_RESULT_OK
+    } else { *out = std::ptr::null_mut(); -1 }
+}
+unsafe extern "system" fn attr_add_ref(this: *mut c_void) -> u32 {
+    let list = &mut *(this as *mut HostAttributeList);
+    list.ref_count += 1; list.ref_count
+}
+unsafe extern "system" fn attr_release(this: *mut c_void) -> u32 {
+    let list = &mut *(this as *mut HostAttributeList);
+    list.ref_count = list.ref_count.saturating_sub(1);
+    let count = list.ref_count;
+    if count == 0 { drop(Box::from_raw(this as *mut HostAttributeList)); }
+    count
+}
+unsafe extern "system" fn attr_set_int(this: *mut c_void, id: *const c_char, value: i64) -> Tresult {
+    let Some(id) = attr_id(id) else { return 2 };
+    (*(this as *mut HostAttributeList)).values.insert(id, AttrValue::Int(value));
+    K_RESULT_OK
+}
+unsafe extern "system" fn attr_get_int(this: *mut c_void, id: *const c_char, value: *mut i64) -> Tresult {
+    let Some(id) = attr_id(id) else { return 2 };
+    match (*(this as *const HostAttributeList)).values.get(&id) {
+        Some(AttrValue::Int(found)) => { if !value.is_null() { *value = *found; } K_RESULT_OK }
+        _ => 1,
+    }
+}
+unsafe extern "system" fn attr_set_float(this: *mut c_void, id: *const c_char, value: f64) -> Tresult {
+    let Some(id) = attr_id(id) else { return 2 };
+    (*(this as *mut HostAttributeList)).values.insert(id, AttrValue::Float(value));
+    K_RESULT_OK
+}
+unsafe extern "system" fn attr_get_float(this: *mut c_void, id: *const c_char, value: *mut f64) -> Tresult {
+    let Some(id) = attr_id(id) else { return 2 };
+    match (*(this as *const HostAttributeList)).values.get(&id) {
+        Some(AttrValue::Float(found)) => { if !value.is_null() { *value = *found; } K_RESULT_OK }
+        _ => 1,
+    }
+}
+unsafe extern "system" fn attr_set_string(this: *mut c_void, id: *const c_char, value: *const u16) -> Tresult {
+    let Some(id) = attr_id(id) else { return 2 };
+    if value.is_null() { return 2; }
+    let mut text = Vec::new();
+    let mut cursor = value;
+    while *cursor != 0 && text.len() < 8192 { text.push(*cursor); cursor = cursor.add(1); }
+    (*(this as *mut HostAttributeList)).values.insert(id, AttrValue::Text(text));
+    K_RESULT_OK
+}
+unsafe extern "system" fn attr_get_string(this: *mut c_void, id: *const c_char, value: *mut u16, size: u32) -> Tresult {
+    let Some(id) = attr_id(id) else { return 2 };
+    match (*(this as *const HostAttributeList)).values.get(&id) {
+        Some(AttrValue::Text(found)) => {
+            if value.is_null() || size < 2 { return 2; }
+            // size is in bytes (SDK HostAttributeList semantics).
+            let capacity = (size / 2) as usize;
+            let take = found.len().min(capacity.saturating_sub(1));
+            std::ptr::copy_nonoverlapping(found.as_ptr(), value, take);
+            *value.add(take) = 0;
+            K_RESULT_OK
+        }
+        _ => 1,
+    }
+}
+unsafe extern "system" fn attr_set_binary(this: *mut c_void, id: *const c_char, data: *const c_void, size: u32) -> Tresult {
+    let Some(id) = attr_id(id) else { return 2 };
+    if data.is_null() && size > 0 { return 2; }
+    let bytes = if size == 0 { Vec::new() } else { std::slice::from_raw_parts(data as *const u8, size as usize).to_vec() };
+    (*(this as *mut HostAttributeList)).values.insert(id, AttrValue::Binary(bytes));
+    K_RESULT_OK
+}
+unsafe extern "system" fn attr_get_binary(this: *mut c_void, id: *const c_char, data: *mut *const c_void, size: *mut u32) -> Tresult {
+    let Some(id) = attr_id(id) else { return 2 };
+    match (*(this as *const HostAttributeList)).values.get(&id) {
+        Some(AttrValue::Binary(found)) => {
+            if !data.is_null() { *data = found.as_ptr() as *const c_void; }
+            if !size.is_null() { *size = found.len() as u32; }
+            K_RESULT_OK
+        }
+        _ => 1,
+    }
+}
+static ATTR_VTABLE: IAttributeListVTable = IAttributeListVTable {
+    unknown: FUnknownVTable { query_interface: attr_qi, add_ref: attr_add_ref, release: attr_release },
+    set_int: attr_set_int, get_int: attr_get_int,
+    set_float: attr_set_float, get_float: attr_get_float,
+    set_string: attr_set_string, get_string: attr_get_string,
+    set_binary: attr_set_binary, get_binary: attr_get_binary,
+};
+fn host_attribute_list() -> *mut c_void {
+    Box::into_raw(Box::new(HostAttributeList {
+        vtable: &ATTR_VTABLE, ref_count: 1,
+        values: std::collections::HashMap::new(),
+    })) as *mut c_void
+}
+
+// IMessage: ID string + lazily created attribute list.
+#[repr(C)]
+struct IMessageVTable {
+    unknown: FUnknownVTable,
+    get_message_id: unsafe extern "system" fn(*mut c_void) -> *const c_char,
+    set_message_id: unsafe extern "system" fn(*mut c_void, *const c_char),
+    get_attributes: unsafe extern "system" fn(*mut c_void) -> *mut c_void,
+}
+#[repr(C)]
+struct HostMessage {
+    vtable: *const IMessageVTable,
+    ref_count: u32,
+    message_id: Vec<u8>, // NUL-terminated
+    attributes: *mut c_void,
+}
+unsafe extern "system" fn message_qi(this: *mut c_void, iid: *const Tuid, out: *mut *mut c_void) -> Tresult {
+    let iid = &*iid;
+    if *iid == iid_funknown() || *iid == iid_imessage() {
+        *out = this; message_add_ref(this); K_RESULT_OK
+    } else { *out = std::ptr::null_mut(); -1 }
+}
+unsafe extern "system" fn message_add_ref(this: *mut c_void) -> u32 {
+    let message = &mut *(this as *mut HostMessage);
+    message.ref_count += 1; message.ref_count
+}
+unsafe extern "system" fn message_release(this: *mut c_void) -> u32 {
+    let message = &mut *(this as *mut HostMessage);
+    message.ref_count = message.ref_count.saturating_sub(1);
+    let count = message.ref_count;
+    if count == 0 {
+        if !message.attributes.is_null() { release(message.attributes); }
+        drop(Box::from_raw(this as *mut HostMessage));
+    }
+    count
+}
+unsafe extern "system" fn message_get_id(this: *mut c_void) -> *const c_char {
+    (*(this as *const HostMessage)).message_id.as_ptr() as *const c_char
+}
+unsafe extern "system" fn message_set_id(this: *mut c_void, id: *const c_char) {
+    let message = &mut *(this as *mut HostMessage);
+    message.message_id = match attr_id(id) {
+        Some(text) => { let mut bytes = text.into_bytes(); bytes.push(0); bytes }
+        None => vec![0],
+    };
+}
+unsafe extern "system" fn message_get_attributes(this: *mut c_void) -> *mut c_void {
+    let message = &mut *(this as *mut HostMessage);
+    if message.attributes.is_null() {
+        message.attributes = host_attribute_list();
+    }
+    message.attributes
+}
+static MESSAGE_VTABLE: IMessageVTable = IMessageVTable {
+    unknown: FUnknownVTable { query_interface: message_qi, add_ref: message_add_ref, release: message_release },
+    get_message_id: message_get_id,
+    set_message_id: message_set_id,
+    get_attributes: message_get_attributes,
+};
+fn host_message() -> *mut c_void {
+    Box::into_raw(Box::new(HostMessage {
+        vtable: &MESSAGE_VTABLE, ref_count: 1,
+        message_id: vec![0], attributes: std::ptr::null_mut(),
+    })) as *mut c_void
+}
+
+// IConnectionPoint vtable (plugin side; host connects the halves).
+#[repr(C)]
+struct IConnectionPointVTable {
+    unknown: FUnknownVTable,
+    connect: unsafe extern "system" fn(*mut c_void, *mut c_void) -> Tresult,
+    disconnect: unsafe extern "system" fn(*mut c_void, *mut c_void) -> Tresult,
+    notify: unsafe extern "system" fn(*mut c_void, *mut c_void) -> Tresult,
+}
+
+// IPluginFactory3: setHostContext must run before class enumeration
+// (WaveShell appends controller classes afterwards; indices shift).
+#[repr(C)]
+struct IPluginFactory3VTable {
+    factory2: IPluginFactory2VTable,
+    get_class_info_unicode: unsafe extern "system" fn(*mut c_void, i32, *mut c_void) -> Tresult,
+    set_host_context: unsafe extern "system" fn(*mut c_void, *mut c_void) -> Tresult,
+}
+
+// IPlugFrame: plug-in-initiated resize; host calls view onSize in the
+// same callstack after resizing the container window.
+#[repr(C)]
+struct IPlugFrameVTable {
+    unknown: FUnknownVTable,
+    resize_view: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut ViewRect) -> Tresult,
+}
+#[repr(C)]
+struct PlugFrame {
+    vtable: *const IPlugFrameVTable,
+    ref_count: u32,
+    hwnd: Option<isize>,
+    view: *mut c_void,
+}
+unsafe extern "system" fn frame_qi(this: *mut c_void, iid: *const Tuid, out: *mut *mut c_void) -> Tresult {
+    let iid = &*iid;
+    if *iid == iid_funknown() || *iid == iid_iplug_frame() {
+        *out = this; frame_add_ref(this); K_RESULT_OK
+    } else { *out = std::ptr::null_mut(); -1 }
+}
+unsafe extern "system" fn frame_add_ref(this: *mut c_void) -> u32 {
+    let frame = &mut *(this as *mut PlugFrame);
+    frame.ref_count += 1; frame.ref_count
+}
+unsafe extern "system" fn frame_release(this: *mut c_void) -> u32 {
+    let frame = &mut *(this as *mut PlugFrame);
+    frame.ref_count = frame.ref_count.saturating_sub(1);
+    let count = frame.ref_count;
+    if count == 0 { drop(Box::from_raw(this as *mut PlugFrame)); }
+    count
+}
+unsafe extern "system" fn frame_resize_view(this: *mut c_void, view: *mut c_void, rect: *mut ViewRect) -> Tresult {
+    let frame = &*(this as *const PlugFrame);
+    if rect.is_null() { return 2; }
+    let (width, height) = ((*rect).right - (*rect).left, (*rect).bottom - (*rect).top);
+    if let Some(hwnd) = frame.hwnd {
+        let _ = SetWindowPos(
+            HWND(hwnd as *mut c_void), None, 0, 0,
+            width.clamp(200, 2400), height.clamp(150, 1600),
+            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
+    // onSize in the same callstack, per the resize protocol.
+    let target = if view.is_null() { frame.view } else { view };
+    if !target.is_null() {
+        let view_vtable = &**(target as *const *const IPlugViewVTable);
+        let mut size = ViewRect { left: 0, top: 0, right: width, bottom: height };
+        let _ = (view_vtable.on_size)(target, &mut size);
+    }
+    K_RESULT_OK
+}
+static FRAME_VTABLE: IPlugFrameVTable = IPlugFrameVTable {
+    unknown: FUnknownVTable { query_interface: frame_qi, add_ref: frame_add_ref, release: frame_release },
+    resize_view: frame_resize_view,
+};
+fn plug_frame(view: *mut c_void) -> *mut c_void {
+    Box::into_raw(Box::new(PlugFrame {
+        vtable: &FRAME_VTABLE, ref_count: 1, hwnd: None, view,
+    })) as *mut c_void
+}
+
+// Parameter changes: editor performEdit values reach the processor
+// through ProcessData inputParameterChanges, or the editor is
+// decorative for separated plug-ins.
+#[repr(C)]
+struct IParamValueQueueVTable {
+    unknown: FUnknownVTable,
+    get_parameter_id: unsafe extern "system" fn(*mut c_void) -> u32,
+    get_point_count: unsafe extern "system" fn(*mut c_void) -> i32,
+    get_point: unsafe extern "system" fn(*mut c_void, i32, *mut i32, *mut f64) -> Tresult,
+    add_point: unsafe extern "system" fn(*mut c_void, i32, f64, *mut i32) -> Tresult,
+}
+#[repr(C)]
+struct ParamValueQueue {
+    vtable: *const IParamValueQueueVTable,
+    ref_count: u32,
+    parameter_id: u32,
+    points: Vec<(i32, f64)>,
+}
+unsafe extern "system" fn queue_qi(this: *mut c_void, iid: *const Tuid, out: *mut *mut c_void) -> Tresult {
+    let iid = &*iid;
+    if *iid == iid_funknown() || *iid == iid_iparam_value_queue() {
+        *out = this; queue_add_ref(this); K_RESULT_OK
+    } else { *out = std::ptr::null_mut(); -1 }
+}
+unsafe extern "system" fn queue_add_ref(this: *mut c_void) -> u32 {
+    let queue = &mut *(this as *mut ParamValueQueue);
+    queue.ref_count += 1; queue.ref_count
+}
+unsafe extern "system" fn queue_release(this: *mut c_void) -> u32 {
+    let queue = &mut *(this as *mut ParamValueQueue);
+    queue.ref_count = queue.ref_count.saturating_sub(1);
+    let count = queue.ref_count;
+    if count == 0 { drop(Box::from_raw(this as *mut ParamValueQueue)); }
+    count
+}
+unsafe extern "system" fn queue_get_id(this: *mut c_void) -> u32 {
+    (*(this as *const ParamValueQueue)).parameter_id
+}
+unsafe extern "system" fn queue_get_count(this: *mut c_void) -> i32 {
+    (*(this as *const ParamValueQueue)).points.len() as i32
+}
+unsafe extern "system" fn queue_get_point(this: *mut c_void, index: i32, offset: *mut i32, value: *mut f64) -> Tresult {
+    match (&(*(this as *const ParamValueQueue)).points).get(index.max(0) as usize) {
+        Some((found_offset, found_value)) => {
+            if !offset.is_null() { *offset = *found_offset; }
+            if !value.is_null() { *value = *found_value; }
+            K_RESULT_OK
+        }
+        None => 1,
+    }
+}
+unsafe extern "system" fn queue_add_point(this: *mut c_void, offset: i32, value: f64, index: *mut i32) -> Tresult {
+    let queue = &mut *(this as *mut ParamValueQueue);
+    queue.points.push((offset, value));
+    if !index.is_null() { *index = queue.points.len() as i32 - 1; }
+    K_RESULT_OK
+}
+static QUEUE_VTABLE: IParamValueQueueVTable = IParamValueQueueVTable {
+    unknown: FUnknownVTable { query_interface: queue_qi, add_ref: queue_add_ref, release: queue_release },
+    get_parameter_id: queue_get_id,
+    get_point_count: queue_get_count,
+    get_point: queue_get_point,
+    add_point: queue_add_point,
+};
+
+#[repr(C)]
+struct IParameterChangesVTable {
+    unknown: FUnknownVTable,
+    get_parameter_count: unsafe extern "system" fn(*mut c_void) -> i32,
+    get_parameter_data: unsafe extern "system" fn(*mut c_void, i32) -> *mut c_void,
+    add_parameter_data: unsafe extern "system" fn(*mut c_void, *const u32, *mut i32) -> *mut c_void,
+}
+#[repr(C)]
+struct ParameterChanges {
+    vtable: *const IParameterChangesVTable,
+    ref_count: u32,
+    queues: Vec<*mut c_void>,
+}
+unsafe extern "system" fn changes_qi(this: *mut c_void, iid: *const Tuid, out: *mut *mut c_void) -> Tresult {
+    let iid = &*iid;
+    if *iid == iid_funknown() || *iid == iid_iparameter_changes() {
+        *out = this; changes_add_ref(this); K_RESULT_OK
+    } else { *out = std::ptr::null_mut(); -1 }
+}
+unsafe extern "system" fn changes_add_ref(this: *mut c_void) -> u32 {
+    let changes = &mut *(this as *mut ParameterChanges);
+    changes.ref_count += 1; changes.ref_count
+}
+unsafe extern "system" fn changes_release(this: *mut c_void) -> u32 {
+    let changes = &mut *(this as *mut ParameterChanges);
+    changes.ref_count = changes.ref_count.saturating_sub(1);
+    let count = changes.ref_count;
+    if count == 0 {
+        for queue in &changes.queues { release(*queue); }
+        drop(Box::from_raw(this as *mut ParameterChanges));
+    }
+    count
+}
+unsafe extern "system" fn changes_get_count(this: *mut c_void) -> i32 {
+    (*(this as *const ParameterChanges)).queues.len() as i32
+}
+unsafe extern "system" fn changes_get_data(this: *mut c_void, index: i32) -> *mut c_void {
+    (&(*(this as *const ParameterChanges)).queues).get(index.max(0) as usize).copied().unwrap_or(std::ptr::null_mut())
+}
+unsafe extern "system" fn changes_add_data(this: *mut c_void, id: *const u32, index: *mut i32) -> *mut c_void {
+    if id.is_null() { return std::ptr::null_mut(); }
+    let changes = &mut *(this as *mut ParameterChanges);
+    for (position, queue) in changes.queues.iter().enumerate() {
+        if (*( *queue as *const ParamValueQueue)).parameter_id == *id {
+            if !index.is_null() { *index = position as i32; }
+            return *queue;
+        }
+    }
+    let queue = Box::into_raw(Box::new(ParamValueQueue {
+        vtable: &QUEUE_VTABLE, ref_count: 1, parameter_id: *id, points: Vec::new(),
+    })) as *mut c_void;
+    changes.queues.push(queue);
+    if !index.is_null() { *index = changes.queues.len() as i32 - 1; }
+    queue
+}
+static CHANGES_VTABLE: IParameterChangesVTable = IParameterChangesVTable {
+    unknown: FUnknownVTable { query_interface: changes_qi, add_ref: changes_add_ref, release: changes_release },
+    get_parameter_count: changes_get_count,
+    get_parameter_data: changes_get_data,
+    add_parameter_data: changes_add_data,
+};
+fn parameter_changes(edits: &[(u32, f64)]) -> *mut c_void {
+    let changes = Box::into_raw(Box::new(ParameterChanges {
+        vtable: &CHANGES_VTABLE, ref_count: 1, queues: Vec::new(),
+    })) as *mut c_void;
+    unsafe {
+        for (id, value) in edits {
+            let queue = changes_add_data(changes, id, std::ptr::null_mut());
+            if !queue.is_null() {
+                let _ = queue_add_point(queue, 0, *value, std::ptr::null_mut());
+            }
+        }
+    }
+    changes
 }
 
 fn base64_decode(input: &str) -> Vec<u8> {
@@ -514,14 +1067,23 @@ fn tuid_to_hex(tuid: &Tuid) -> String {
 struct Factory {
     module: HMODULE,
     factory: *mut c_void,
+    host: *mut c_void,
 }
 
 fn load_factory(path: &str) -> Result<Factory, String> {
     // .vst3 bundle on Windows: Contents/x86_64-win/<name>.vst3 (DLL).
     let dll_path = resolve_bundle_dll(path);
     unsafe {
-        let module = LoadLibraryW(windows::core::PCWSTR(wide(&dll_path).as_ptr()))
-            .map_err(|e| format!("LoadLibrary failed for {dll_path}: {e}"))?;
+        // LOAD_WITH_ALTERED_SEARCH_PATH: resolve the module's own
+        // dependency DLLs from its folder. WaveShell and other shell
+        // modules ship sibling DLLs; the default search path misses
+        // them and the whole shell fails to load (no plugins listed).
+        let module = LoadLibraryExW(
+            windows::core::PCWSTR(wide(&dll_path).as_ptr()),
+            None,
+            LOAD_WITH_ALTERED_SEARCH_PATH,
+        )
+        .map_err(|e| format!("LoadLibrary failed for {dll_path}: {e}"))?;
         let proc = GetProcAddress(module, windows::core::PCSTR(b"GetPluginFactory\0".as_ptr()))
             .ok_or_else(|| "GetPluginFactory export not found".to_string())?;
         let get_factory: unsafe extern "system" fn() -> *mut c_void = std::mem::transmute(proc);
@@ -531,13 +1093,24 @@ fn load_factory(path: &str) -> Result<Factory, String> {
             return Err("GetPluginFactory returned null".into());
         }
         // Verify it really is an IPluginFactory.
-        match query_interface(factory, &factory_iid()) {
+        let factory = match query_interface(factory, &factory_iid()) {
             Some(queried) => {
                 release(factory);
-                Ok(Factory { module, factory: queried })
+                queried
             }
-            None => Ok(Factory { module, factory }),
+            None => factory,
+        };
+        // Host context BEFORE any class enumeration/resolution:
+        // WaveShell appends edit-controller classes after
+        // setHostContext and every index shifts, so resolving by a
+        // pre-context index loads the wrong plug-in.
+        let host = host_application();
+        if let Some(factory3) = query_interface(factory, &iid_iplugin_factory3()) {
+            let vtable = &**(factory3 as *const *const IPluginFactory3VTable);
+            let _ = (vtable.set_host_context)(factory3, host);
+            release(factory3);
         }
+        Ok(Factory { module, factory, host })
     }
 }
 
@@ -633,6 +1206,7 @@ pub fn scan_plugin(path: &str) -> Result<serde_json::Value, String> {
     if let Some(factory2) = factory2 { unsafe { release(factory2); } }
     unsafe {
         release(factory.factory);
+        release(factory.host);
         let _ = FreeLibrary(factory.module);
     }
     Ok(serde_json::json!({
@@ -652,9 +1226,13 @@ pub fn scan_plugin(path: &str) -> Result<serde_json::Value, String> {
 /// another thread, so editors could not receive input).
 pub struct EditorShared {
     factory: *mut c_void,
+    host: *mut c_void,
     component: *mut c_void,
     controller: *mut c_void,
+    component_connection: *mut c_void,
+    controller_connection: *mut c_void,
     view: *mut c_void,
+    frame: *mut c_void,
     editor_hwnd: Option<isize>,
     handler: *mut c_void,
     name: String,
@@ -670,6 +1248,8 @@ unsafe impl Send for EditorShared {}
 pub struct WindowsPlugin {
     module: HMODULE,
     factory: *mut c_void,
+    host: *mut c_void,
+    param_edits: std::sync::Arc<std::sync::Mutex<Vec<(u32, f64)>>>,
     component: *mut c_void,
     processor: *mut c_void,
     editor: std::sync::Arc<std::sync::Mutex<EditorShared>>,
@@ -731,7 +1311,14 @@ pub fn load_plugin(slot: &SlotConfig) -> Result<LoadedPlugin, String> {
             .ok_or_else(|| format!("no Audio Module Class in {}", slot.path))?,
     };
     let class_id = tuid_to_hex(&chosen.cid);
-    let name = if slot.name.is_empty() { c_string(&chosen.name) } else { slot.name.clone() };
+    // Verify identity: classId resolved after setHostContext (never a
+    // cached index); the factory-reported name is the truth, not the
+    // saved slot label.
+    let factory_name = c_string(&chosen.name);
+    if let Some(requested) = &slot.class_id {
+        debug_assert!(requested.eq_ignore_ascii_case(&class_id));
+    }
+    let name = if factory_name.is_empty() { slot.name.clone() } else { factory_name };
 
     unsafe {
         let factory_vtable = &**(factory.factory as *const *const IPluginFactoryVTable);
@@ -744,13 +1331,15 @@ pub fn load_plugin(slot: &SlotConfig) -> Result<LoadedPlugin, String> {
         );
         if result != K_RESULT_OK || component.is_null() {
             release(factory.factory);
+            release(factory.host);
             let _ = FreeLibrary(factory.module);
             return Err(format!("createInstance(IComponent) failed ({result})"));
         }
         let component_vtable = &**(component as *const *const IComponentVTable);
-        if (component_vtable.initialize)(component, std::ptr::null_mut()) != K_RESULT_OK {
+        if (component_vtable.initialize)(component, factory.host) != K_RESULT_OK {
             release(component);
             release(factory.factory);
+            release(factory.host);
             let _ = FreeLibrary(factory.module);
             return Err("IComponent::initialize failed".into());
         }
@@ -779,6 +1368,7 @@ pub fn load_plugin(slot: &SlotConfig) -> Result<LoadedPlugin, String> {
             release(processor);
             release(component);
             release(factory.factory);
+            release(factory.host);
             let _ = FreeLibrary(factory.module);
             return Err("plugin has no audio output bus".into());
         }
@@ -792,10 +1382,20 @@ pub fn load_plugin(slot: &SlotConfig) -> Result<LoadedPlugin, String> {
                 2
             }
         };
+        let current_arrangement = |direction: i32, index: i32| -> u64 {
+            let mut arrangement: u64 = 0;
+            if (processor_vtable.get_bus_arrangement)(processor, direction, index, &mut arrangement) == K_RESULT_OK && arrangement != 0 {
+                arrangement
+            } else { SPEAKER_STEREO }
+        };
         let try_arrangement = |arrangement_value: u64| -> bool {
-            // One arrangement entry per bus (main + aux/sidechain).
-            let mut in_arr = vec![arrangement_value; input_buses.max(0) as usize];
-            let mut out_arr = vec![arrangement_value; output_buses.max(0) as usize];
+            // Negotiate the MAIN bus; aux/sidechain buses keep the
+            // arrangement the plug-in declared (forcing stereo on a
+            // mono sidechain rejects the whole proposal).
+            let mut in_arr: Vec<u64> = (0..input_buses.max(0)).map(|i| current_arrangement(K_INPUT, i)).collect();
+            let mut out_arr: Vec<u64> = (0..output_buses.max(0)).map(|i| current_arrangement(K_OUTPUT, i)).collect();
+            if !in_arr.is_empty() { in_arr[0] = arrangement_value; }
+            if !out_arr.is_empty() { out_arr[0] = arrangement_value; }
             (processor_vtable.set_bus_arrangements)(
                 processor,
                 if input_buses > 0 { in_arr.as_mut_ptr() } else { std::ptr::null_mut() },
@@ -813,11 +1413,15 @@ pub fn load_plugin(slot: &SlotConfig) -> Result<LoadedPlugin, String> {
             (0..output_buses.max(0)).map(|index| bus_channels(K_OUTPUT, index)).collect();
         let in_channels = in_bus_channels.first().copied().unwrap_or(0);
         let out_channels = out_bus_channels.first().copied().unwrap_or(2);
-        for index in 0..input_buses {
-            let _ = (component_vtable.activate_bus)(component, K_AUDIO, K_INPUT, index, 1);
+        // All buses start inactive; activate only the routed main
+        // in/out. Unrouted aux/sidechain/multi-out buses stay
+        // inactive (valid silent buffers are still provided in
+        // process) until a routing assignment activates them.
+        if input_buses > 0 {
+            let _ = (component_vtable.activate_bus)(component, K_AUDIO, K_INPUT, 0, 1);
         }
-        for index in 0..output_buses {
-            let _ = (component_vtable.activate_bus)(component, K_AUDIO, K_OUTPUT, index, 1);
+        if output_buses > 0 {
+            let _ = (component_vtable.activate_bus)(component, K_AUDIO, K_OUTPUT, 0, 1);
         }
         // 32-bit float only; a 64-bit-only plugin fails this slot
         // (dry bypass) instead of processing garbage.
@@ -826,6 +1430,7 @@ pub fn load_plugin(slot: &SlotConfig) -> Result<LoadedPlugin, String> {
             release(processor);
             release(component);
             release(factory.factory);
+            release(factory.host);
             let _ = FreeLibrary(factory.module);
             return Err("plugin cannot process 32-bit float".into());
         }
@@ -840,6 +1445,7 @@ pub fn load_plugin(slot: &SlotConfig) -> Result<LoadedPlugin, String> {
             release(processor);
             release(component);
             release(factory.factory);
+            release(factory.host);
             let _ = FreeLibrary(factory.module);
             return Err("setupProcessing failed".into());
         }
@@ -862,17 +1468,24 @@ pub fn load_plugin(slot: &SlotConfig) -> Result<LoadedPlugin, String> {
             inner: {
                 let restart_flags =
                     std::sync::Arc::new(std::sync::atomic::AtomicI32::new(0));
-                let handler = component_handler(restart_flags.clone());
+                let param_edits = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+                let handler = component_handler(restart_flags.clone(), param_edits.clone());
                 WindowsPlugin {
                     module: factory.module,
                     factory: factory.factory,
+                    host: factory.host,
+                    param_edits,
                     component,
                     processor,
                     editor: std::sync::Arc::new(std::sync::Mutex::new(EditorShared {
                         factory: factory.factory,
+                        host: factory.host,
                         component,
                         controller: std::ptr::null_mut(),
+                        component_connection: std::ptr::null_mut(),
+                        controller_connection: std::ptr::null_mut(),
                         view: std::ptr::null_mut(),
+                        frame: std::ptr::null_mut(),
                         editor_hwnd: None,
                         handler,
                         name: name.clone(),
@@ -966,6 +1579,8 @@ impl WindowsPlugin {
                 });
                 out_ptrs.push(ptrs);
             }
+            let edits: Vec<(u32, f64)> = self.param_edits.lock().map(|mut queue| std::mem::take(&mut *queue)).unwrap_or_default();
+            let changes = if edits.is_empty() { std::ptr::null_mut() } else { parameter_changes(&edits) };
             let mut data = ProcessData {
                 process_mode: 0,
                 symbolic_sample_size: 0,
@@ -974,14 +1589,16 @@ impl WindowsPlugin {
                 num_outputs: self.output_buses.max(0),
                 inputs: if in_buses.is_empty() { std::ptr::null_mut() } else { in_buses.as_mut_ptr() },
                 outputs: out_buses.as_mut_ptr(),
-                input_parameter_changes: std::ptr::null_mut(),
+                input_parameter_changes: changes,
                 output_parameter_changes: std::ptr::null_mut(),
                 input_events: std::ptr::null_mut(),
                 output_events: std::ptr::null_mut(),
                 process_context: std::ptr::null_mut(),
             };
             let vtable = &**(self.processor as *const *const IAudioProcessorVTable);
-            if (vtable.process)(self.processor, &mut data) != K_RESULT_OK {
+            let processed = (vtable.process)(self.processor, &mut data) == K_RESULT_OK;
+            if !changes.is_null() { release(changes); }
+            if !processed {
                 return false;
             }
             // Keep pointer vectors alive until process returns.
@@ -1011,6 +1628,24 @@ impl WindowsPlugin {
         }
         unsafe {
             let vtable = &**(self.processor as *const *const IAudioProcessorVTable);
+            // kIoChanged (2): re-read bus shapes instead of assuming.
+            if flags & 2 != 0 {
+                let component_vtable = &**(self.component as *const *const IComponentVTable);
+                self.input_buses = (component_vtable.get_bus_count)(self.component, K_AUDIO, K_INPUT).max(0);
+                self.output_buses = (component_vtable.get_bus_count)(self.component, K_AUDIO, K_OUTPUT).max(1);
+                let channels = |direction: i32, count: i32| -> Vec<usize> {
+                    (0..count).map(|index| {
+                        let mut arrangement: u64 = 0;
+                        if (vtable.get_bus_arrangement)(self.processor, direction, index, &mut arrangement) == K_RESULT_OK {
+                            (arrangement.count_ones() as usize).clamp(1, 8)
+                        } else { 2 }
+                    }).collect()
+                };
+                self.in_bus_channels = channels(K_INPUT, self.input_buses);
+                self.out_bus_channels = channels(K_OUTPUT, self.output_buses);
+                self.in_channels = self.in_bus_channels.first().copied().unwrap_or(0);
+                self.out_channels = self.out_bus_channels.first().copied().unwrap_or(2);
+            }
             Some((vtable.get_latency_samples)(self.processor))
         }
     }
@@ -1075,12 +1710,14 @@ fn ensure_controller(shared: &mut EditorShared) -> Result<*mut c_void, String> {
         return Ok(shared.controller);
     }
     unsafe {
-        // Single-component plugins expose the controller directly.
+        // Combined vs separated is an FUnknown query, never a cast.
+        let mut separated = false;
         let controller = if let Some(controller) =
             query_interface(shared.component, &iid_iedit_controller())
         {
             controller
         } else {
+            separated = true;
             let component_vtable = &**(shared.component as *const *const IComponentVTable);
             let mut controller_cid: Tuid = [0; 16];
             if (component_vtable.get_controller_class_id)(shared.component, &mut controller_cid)
@@ -1100,9 +1737,29 @@ fn ensure_controller(shared: &mut EditorShared) -> Result<*mut c_void, String> {
                 return Err(format!("createInstance(IEditController) failed ({result})"));
             }
             let controller_vtable = &**(controller as *const *const IEditControllerVTable);
-            let _ = (controller_vtable.initialize)(controller, std::ptr::null_mut());
+            // Same host context as factory/component, consistently.
+            let _ = (controller_vtable.initialize)(controller, shared.host);
             controller
         };
+        // Connect separated halves through IConnectionPoint both
+        // ways; without this the editor can never talk to its
+        // processor (preset banks, meters, handshakes). Disconnect
+        // happens in Drop, before either half terminates.
+        if separated {
+            let component_cp = query_interface(shared.component, &iid_iconnection_point());
+            let controller_cp = query_interface(controller, &iid_iconnection_point());
+            if let (Some(component_cp), Some(controller_cp)) = (component_cp, controller_cp) {
+                let component_vtable = &**(component_cp as *const *const IConnectionPointVTable);
+                let controller_vtable_cp = &**(controller_cp as *const *const IConnectionPointVTable);
+                let _ = (component_vtable.connect)(component_cp, controller_cp);
+                let _ = (controller_vtable_cp.connect)(controller_cp, component_cp);
+                shared.component_connection = component_cp;
+                shared.controller_connection = controller_cp;
+            } else {
+                if let Some(cp) = component_cp { release(cp); }
+                if let Some(cp) = controller_cp { release(cp); }
+            }
+        }
         let controller_vtable = &**(controller as *const *const IEditControllerVTable);
         // Handler first: state sync must not trigger edit callbacks
         // into a handler that is not registered yet.
@@ -1126,9 +1783,18 @@ fn ensure_controller(shared: &mut EditorShared) -> Result<*mut c_void, String> {
     }
 }
 
+struct EditorWindowData {
+    slot_id: String,
+    shared: std::sync::Arc<std::sync::Mutex<EditorShared>>,
+}
+
 fn editor_thread_main(shared: std::sync::Arc<std::sync::Mutex<EditorShared>>) {
     // Create controller + view + window under the lock, pump
     // without it, tear down under it again.
+    let window_data = Box::into_raw(Box::new(EditorWindowData {
+        slot_id: shared.lock().map(|guard| guard.slot_id.clone()).unwrap_or_default(),
+        shared: shared.clone(),
+    }));
     let hwnd = {
         let Ok(mut guard) = shared.lock() else { return };
         if guard.editor_hwnd.is_some() {
@@ -1146,9 +1812,14 @@ fn editor_thread_main(shared: std::sync::Arc<std::sync::Mutex<EditorShared>>) {
                 return;
             }
             let view_vtable = &**(view as *const *const IPlugViewVTable);
+            // Frame first: plug-in-initiated resize must reach us.
+            let frame = plug_frame(view);
+            let _ = (view_vtable.set_frame)(view, frame);
             if (view_vtable.is_platform_type_supported)(view, b"HWND\0".as_ptr() as *const c_char)
                 != K_RESULT_OK
             {
+                let _ = (view_vtable.set_frame)(view, std::ptr::null_mut());
+                release(frame);
                 release(view);
                 return;
             }
@@ -1182,22 +1853,31 @@ fn editor_thread_main(shared: std::sync::Arc<std::sync::Mutex<EditorShared>>) {
                 None,
                 None,
                 instance,
-                Some(Box::into_raw(Box::new(guard.slot_id.clone())) as *const c_void),
+                Some(window_data as *const c_void),
             ) {
                 Ok(hwnd) => hwnd,
                 Err(_) => {
+                    let _ = (view_vtable.set_frame)(view, std::ptr::null_mut());
+                    release(frame);
                     release(view);
                     return;
                 }
             };
+            (*(frame as *mut PlugFrame)).hwnd = Some(hwnd.0 as isize);
             if (view_vtable.attached)(view, hwnd.0 as *mut c_void, b"HWND\0".as_ptr() as *const c_char)
                 != K_RESULT_OK
             {
                 let _ = DestroyWindow(hwnd);
+                let _ = (view_vtable.set_frame)(view, std::ptr::null_mut());
+                release(frame);
                 release(view);
                 return;
             }
+            // Host-initiated size: onSize after attached.
+            let mut size = ViewRect { left: 0, top: 0, right: width, bottom: height };
+            let _ = (view_vtable.on_size)(view, &mut size);
             guard.view = view;
+            guard.frame = frame;
             guard.editor_hwnd = Some(hwnd.0 as isize);
             hwnd
         }
@@ -1218,8 +1898,13 @@ fn editor_thread_main(shared: std::sync::Arc<std::sync::Mutex<EditorShared>>) {
             if !guard.view.is_null() {
                 let view_vtable = &**(guard.view as *const *const IPlugViewVTable);
                 let _ = (view_vtable.removed)(guard.view);
+                let _ = (view_vtable.set_frame)(guard.view, std::ptr::null_mut());
                 release(guard.view);
                 guard.view = std::ptr::null_mut();
+            }
+            if !guard.frame.is_null() {
+                release(guard.frame);
+                guard.frame = std::ptr::null_mut();
             }
             guard.editor_hwnd = None;
         }
@@ -1237,10 +1922,51 @@ unsafe extern "system" fn editor_wnd_proc(
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, create.lpCreateParams as isize);
         return LRESULT(0);
     }
+    if message == WM_SIZE || message == WM_KEYDOWN || message == WM_KEYUP
+        || message == WM_SETFOCUS || message == WM_KILLFOCUS
+    {
+        let data_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut EditorWindowData;
+        if !data_ptr.is_null() {
+            if let Ok(guard) = (*data_ptr).shared.try_lock() {
+                if !guard.view.is_null() {
+                    let view_vtable = &**(guard.view as *const *const IPlugViewVTable);
+                    if message == WM_SIZE {
+                        let mut client = RECT::default();
+                        if GetClientRect(hwnd, &mut client).is_ok() {
+                            let mut rect = ViewRect { left: 0, top: 0, right: client.right, bottom: client.bottom };
+                            // Host resize protocol: check constraint, then onSize.
+                            let _ = (view_vtable.check_size_constraint)(guard.view, &mut rect);
+                            let _ = (view_vtable.on_size)(guard.view, &mut rect);
+                        }
+                    } else if message == WM_KEYDOWN || message == WM_KEYUP {
+                        let modifiers: i16 = {
+                            extern "system" { fn GetKeyState(vkey: i32) -> i16; }
+                            let mut mods = 0i16;
+                            if GetKeyState(0x10) < 0 { mods |= 1; }
+                            if GetKeyState(0x12) < 0 { mods |= 2; }
+                            if GetKeyState(0x11) < 0 { mods |= 8; }
+                            mods
+                        };
+                        let key = wparam.0 as u16;
+                        let handled = if message == WM_KEYDOWN {
+                            (view_vtable.on_key_down)(guard.view, key, key as i16, modifiers)
+                        } else {
+                            (view_vtable.on_key_up)(guard.view, key, key as i16, modifiers)
+                        };
+                        if handled == K_RESULT_OK { return LRESULT(0); }
+                    } else {
+                        let _ = (view_vtable.on_focus)(guard.view, if message == WM_SETFOCUS { 1 } else { 0 });
+                    }
+                }
+            }
+        }
+        if message != WM_SIZE { return DefWindowProcW(hwnd, message, wparam, lparam); }
+        return LRESULT(0);
+    }
     if message == WM_CLOSE {
         // Report final position so Electron remembers it per slot.
-        let slot_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut String;
-        let slot_id = if slot_ptr.is_null() { String::new() } else { (*slot_ptr).clone() };
+        let slot_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut EditorWindowData;
+        let slot_id = if slot_ptr.is_null() { String::new() } else { (*slot_ptr).slot_id.clone() };
         let mut rect = RECT::default();
         if GetWindowRect(hwnd, &mut rect).is_ok() {
             eprintln!("{}", serde_json::json!({"type": "editor-closed", "slotId": slot_id, "x": rect.left, "y": rect.top}));
@@ -1249,7 +1975,7 @@ unsafe extern "system" fn editor_wnd_proc(
         return LRESULT(0);
     }
     if message == WM_DESTROY {
-        let slot_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut String;
+        let slot_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut EditorWindowData;
         if !slot_ptr.is_null() { drop(Box::from_raw(slot_ptr)); SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0); }
         PostQuitMessage(0);
         return LRESULT(0);
@@ -1280,8 +2006,28 @@ impl Drop for WindowsPlugin {
                 if !guard.view.is_null() {
                     let view_vtable = &**(guard.view as *const *const IPlugViewVTable);
                     let _ = (view_vtable.removed)(guard.view);
+                    let _ = (view_vtable.set_frame)(guard.view, std::ptr::null_mut());
                     release(guard.view);
                     guard.view = std::ptr::null_mut();
+                }
+                if !guard.frame.is_null() {
+                    release(guard.frame);
+                    guard.frame = std::ptr::null_mut();
+                }
+                // Disconnect the halves before either terminates.
+                if !guard.component_connection.is_null() && !guard.controller_connection.is_null() {
+                    let component_vtable = &**(guard.component_connection as *const *const IConnectionPointVTable);
+                    let controller_vtable = &**(guard.controller_connection as *const *const IConnectionPointVTable);
+                    let _ = (component_vtable.disconnect)(guard.component_connection, guard.controller_connection);
+                    let _ = (controller_vtable.disconnect)(guard.controller_connection, guard.component_connection);
+                }
+                if !guard.component_connection.is_null() {
+                    release(guard.component_connection);
+                    guard.component_connection = std::ptr::null_mut();
+                }
+                if !guard.controller_connection.is_null() {
+                    release(guard.controller_connection);
+                    guard.controller_connection = std::ptr::null_mut();
                 }
                 if !guard.controller.is_null() {
                     let controller_vtable =
@@ -1312,6 +2058,9 @@ impl Drop for WindowsPlugin {
             }
             if !self.factory.is_null() {
                 release(self.factory);
+            }
+            if !self.host.is_null() {
+                release(self.host);
             }
             let _ = FreeLibrary(self.module);
             let _ = RECT::default();
