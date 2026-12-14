@@ -506,3 +506,55 @@
 .screen :where(.body, .rail, .sidebar, .sidebarScroll, .memberList, .settingsNav, .settingsBody, .messageList)::-webkit-scrollbar-thumb:hover { background-color: var(--scrollbar-thumb-bg-hover); }
 .screen :where(.body, .rail, .sidebar, .sidebarScroll, .memberList, .settingsNav, .settingsBody, .messageList)::-webkit-scrollbar-track { background-color: var(--scrollbar-track-bg); border: 0.25rem solid transparent; background-clip: padding-box; border-radius: var(--radius-lg); }
 @media (forced-colors: active) { .contextMenu, .badge, .mentionBadge { border-color: CanvasText; } }
+
+/* Fluxer-ized UX (2026-12-15): presence, speaking, call controls,
+   connected panel, date dividers, jump pill, markdown body. */
+.avatarWrap { position: relative; display: inline-flex; flex: none; border-radius: var(--radius-full); }
+.avatarSpeaking { box-shadow: 0 0 0 0.125rem var(--discord-ok); }
+.presenceDot { position: absolute; right: -0.0625rem; bottom: -0.0625rem; width: 0.625rem; height: 0.625rem; border-radius: var(--radius-full); border: 0.125rem solid var(--discord-raised); box-sizing: border-box; }
+.presenceOnline { background: var(--status-online); }
+.presenceIdle { background: var(--status-idle, var(--status-warning, orange)); }
+.presenceDnd { background: var(--status-danger); }
+.presenceOffline { background: var(--text-tertiary); }
+.stateIcon { width: 1rem; height: 1rem; flex: none; color: var(--discord-muted); }
+.tooltipWrap { display: inline-flex; }
+.channelHeaderTitle { display: inline-flex; align-items: center; gap: 0.375rem; min-width: 0; }
+.channelTopic { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--discord-muted); font-size: 0.8125rem; }
+.channelTopic :where(p, div) { display: inline; margin: 0; }
+.callBar { flex-direction: column; align-items: stretch; }
+.tileGrid { display: flex; flex-wrap: wrap; gap: var(--spacing-2); }
+.tileSpeaking { box-shadow: inset 0 0 0 0.125rem var(--discord-ok); }
+.callControls { display: flex; justify-content: center; gap: var(--spacing-2); padding: var(--spacing-2) 0; }
+.callControl { display: inline-flex; align-items: center; justify-content: center; width: 2.75rem; height: 2.75rem; border: none; border-radius: var(--radius-full); background: var(--discord-raised); color: var(--discord-text); cursor: pointer; transition: background-color 0.12s ease, color 0.12s ease, opacity 0.12s ease; }
+.callControl:hover:not(:disabled) { background: var(--discord-hover); }
+.callControl:disabled { opacity: 0.5; cursor: not-allowed; }
+.callControlActive { background: var(--discord-selected); color: var(--discord-ok); box-shadow: inset 0 0 0 0.0625rem var(--discord-ok); }
+.callControlDanger { background: var(--status-danger); color: var(--text-on-brand-primary); }
+.callControlDanger:hover:not(:disabled) { background: color-mix(in srgb, var(--status-danger) 85%, black 15%); }
+.callControlPrimary { background: var(--brand-primary, var(--discord-accent)); color: var(--brand-primary-fill, var(--text-on-brand-primary)); }
+.callControlPrimary:hover:not(:disabled) { background: var(--brand-secondary, var(--discord-accent)); }
+.connectedPanel { display: flex; align-items: center; gap: var(--spacing-2); padding: var(--spacing-2); border-top: 0.0625rem solid var(--discord-border); background: var(--discord-surface); }
+.connectedStatus { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--discord-ok); font-size: 0.8125rem; font-weight: 600; }
+.connectedPanel .callControl { width: 2.25rem; height: 2.25rem; flex: none; }
+.messageWrap { position: relative; }
+.dateDivider { display: flex; align-items: center; gap: var(--spacing-2); margin: var(--spacing-3) 0 var(--spacing-1); color: var(--discord-muted); font-size: 0.75rem; font-weight: 600; }
+.dateDivider::before, .dateDivider::after { content: ''; flex: 1; border-top: 0.0625rem solid var(--discord-border); }
+.messageBody { overflow-wrap: anywhere; }
+.messageBody :where(p) { margin: 0; }
+.jumpPill { position: absolute; right: var(--spacing-3); bottom: var(--spacing-3); padding: 0.375rem var(--spacing-3); border: 0.0625rem solid var(--discord-border); border-radius: var(--radius-full); background: var(--discord-raised); color: var(--discord-text); font: inherit; font-size: 0.8125rem; font-weight: 600; cursor: pointer; box-shadow: var(--shadow-md, 0 0.25rem 0.75rem rgb(0 0 0 / 0.24)); }
+.jumpPill:hover { background: var(--discord-hover); }
+.composerInput:focus { outline: 0.125rem solid var(--focus-primary, var(--discord-accent)); outline-offset: 0.0625rem; }
+/* Narrow widths shrink instead of hiding navigation (Fluxer keeps the
+   channel list reachable); member list yields first. */
+@media (max-width: 64rem) { .memberList { display: none; } }
+@media (max-width: 56rem) {
+	.sidebar { display: flex; width: 11rem; }
+	.layoutCenterCollapsed .sidebar { min-width: 10rem; }
+	.body { padding-inline: var(--spacing-2); }
+	.settingsNav { width: 10rem; }
+}
+@media (prefers-reduced-motion: reduce) { .callControl, .jumpPill { transition: none; } }
+@media (forced-colors: active) {
+	.presenceDot, .callControl, .jumpPill, .dateDivider::before, .dateDivider::after { border-color: CanvasText; }
+	.avatarSpeaking, .tileSpeaking, .callControlActive { box-shadow: inset 0 0 0 0.125rem Highlight; }
+}
