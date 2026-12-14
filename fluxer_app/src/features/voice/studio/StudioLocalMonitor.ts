@@ -18,6 +18,14 @@
  * next user gesture instead of claiming to play.
  */
 
+import {
+	recordStudioContextLatency,
+	recordStudioPcmReceipt,
+	recordStudioWorkletStats,
+	studioLatencyPathForBus,
+} from '@app/features/voice/studio/LatencyDiagnostics';
+import {studioRingWorkletSource} from '@app/features/voice/studio/StudioWorkletSource';
+
 export const LOCAL_MONITOR_BUS = 254;
 /** Discord Bot receive playback (decoded peer audio from main). */
 export const DISCORD_RECEIVE_BUS = 252;
@@ -27,22 +35,14 @@ interface StudioPcmFrame {
 	channels: number;
 	sampleRate: number;
 	samples: Float32Array;
+	sentAtMs?: number;
 }
 
-const WORKLET_SOURCE = `
-class LocalMonitorProcessor extends AudioWorkletProcessor {
-	constructor() { super(); this.capacity = 3840 * 2; this.maxStanding = 1920 * 2; this.targetStanding = 960 * 2; this.ring = new Float32Array(this.capacity); this.write = 0; this.read = 0; this.available = 0;
-		this.port.onmessage = (e) => { const s = e.data; const usable = s.length - (s.length % 2);
-			for (let i = 0; i < usable; i++) { if (this.available >= this.capacity) { this.read = (this.read + 2) % this.capacity; this.available -= 2; }
-				this.ring[this.write] = s[i]; this.write = (this.write + 1) % this.capacity; this.available++; }
-			if (this.available > this.maxStanding) { const drop = this.available - this.targetStanding; this.read = (this.read + drop) % this.capacity; this.available = this.targetStanding; } }; }
-	process(_i, outputs) { const out = outputs[0]; const frames = out[0].length;
-		for (let f = 0; f < frames; f++) { if (this.available >= 2) { for (let ch = 0; ch < out.length; ch++) out[ch][f] = this.ring[(this.read + Math.min(ch, 1)) % this.capacity];
-			this.read = (this.read + 2) % this.capacity; this.available -= 2; } else { for (let ch = 0; ch < out.length; ch++) out[ch][f] = 0; } }
-		return true; }
-}
-registerProcessor('fluxer-local-monitor', LocalMonitorProcessor);
-`;
+const WORKLET_SOURCE = studioRingWorkletSource({
+	processorName: 'fluxer-local-monitor',
+	defaultChannels: 2,
+	duplicateLastChannel: true,
+});
 
 interface Player {
 	context: AudioContext;
@@ -96,6 +96,9 @@ async function startPlayer(bus: number): Promise<void> {
 			numberOfOutputs: 1,
 			outputChannelCount: [2],
 		});
+		const path = studioLatencyPathForBus(bus);
+		node.port.onmessage = (event) => recordStudioWorkletStats(path, event.data);
+		recordStudioContextLatency(path, context);
 		let routed = false;
 		if (sinkId !== '') {
 			const sinkable = context as AudioContext & {setSinkId?: (id: string) => Promise<void>};
@@ -196,6 +199,7 @@ export function ensureStudioLocalMonitor(): void {
 			) {
 				return;
 			}
+			recordStudioPcmReceipt(frame.bus, frame.sentAtMs);
 			const state = busState(frame.bus);
 			if (state.player != null) {
 				state.player.lastFrameAt = Date.now();
