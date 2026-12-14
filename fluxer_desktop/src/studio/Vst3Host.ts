@@ -109,13 +109,14 @@ export function standardVst3Folders(platform: NodeJS.Platform = process.platform
 			// too. Missing folders are skipped by the scanner.
 			return [
 				'C:\\Program Files\\Common Files\\VST3',
+				'C:\\Program Files (x86)\\Common Files\\VST3',
 				'C:\\Program Files (x86)\\Waves',
 				'C:\\Program Files\\Waves',
 			];
 		case 'darwin':
 			return ['/Library/Audio/Plug-Ins/VST3', '/Applications/Waves'];
 		default:
-			return ['/usr/lib/vst3', '/usr/local/lib/vst3'];
+			return ['/usr/lib/vst3', '/usr/local/lib/vst3', `${process.env.HOME ?? ''}/.vst3`];
 	}
 }
 
