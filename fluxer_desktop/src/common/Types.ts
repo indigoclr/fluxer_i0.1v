@@ -43,8 +43,7 @@ import type {
 	ThemeLinkedFileChange,
 	ThemeLocalFileReadResult,
 	ThemeLocalFileReference,
-	TrayPresenceStatus,
-	TrayRuntimeStatePayload,
+	AccountMenuRuntimeStatePayload,
 	VirtmicBackend,
 	VirtmicNode,
 	VoiceBackgroundMediaCacheRequest,
@@ -93,17 +92,9 @@ export interface DesktopInfo {
 	chromiumRuntime: ChromiumRuntimeInfo;
 }
 
-export type MonochromeTrayIconTone = 'auto' | 'white' | 'black';
-
 export interface DesktopWindowBehaviorSettings {
-	showTrayIcon: boolean;
-	coloredTrayIcon: boolean;
-	monochromeTrayIconTone: MonochromeTrayIconTone;
 	darkTaskbarBadge: boolean;
 	unreadLauncherBadge: boolean;
-	minimizeToTray: boolean;
-	closeToTray: boolean;
-	startMinimized: boolean;
 	useNativeTitleBar: boolean;
 	activeUseNativeTitleBar: boolean;
 	rememberWindowState: boolean;
@@ -209,29 +200,13 @@ export interface NotificationResult {
 	id: string;
 }
 
-export type TrayActionPayload =
-	| {
-			action: 'set-status';
-			status: TrayPresenceStatus;
-	  }
-	| {
-			action: 'toggle-mute';
-	  }
-	| {
-			action: 'toggle-deafen';
-	  }
-	| {
-			action: 'disconnect-voice';
-	  }
+export type AccountMenuActionPayload =
 	| {
 			action: 'switch-account';
 			accountKey: string;
 	  }
 	| {
 			action: 'open-account-switcher';
-	  }
-	| {
-			action: 'toggle-custom-css';
 	  };
 
 export interface ElectronAPI {
@@ -333,13 +308,12 @@ export interface ElectronAPI {
 	onZoomOut: (callback: () => void) => () => void;
 	onZoomReset: (callback: () => void) => () => void;
 	onOpenSettings: (callback: () => void) => () => void;
-	onOpenStudioSettings: (callback: () => void) => () => void;
-	setTrayRuntimeState: (state: Partial<TrayRuntimeStatePayload>) => void;
+	setAccountMenuRuntimeState: (state: Partial<AccountMenuRuntimeStatePayload>) => void;
 	setDirectMessagesAvailable: (available: boolean) => void;
 	acquireStreamingPriority: () => void;
 	releaseStreamingPriority: () => void;
 	getStreamingPriorityDiagnostics: () => Promise<StreamingPriorityDiagnostics>;
-	onTrayAction: (callback: (action: TrayActionPayload) => void) => () => void;
+	onAccountMenuAction: (callback: (action: AccountMenuActionPayload) => void) => () => void;
 	globalKeyHookStart: () => Promise<boolean>;
 	globalKeyHookStop: () => Promise<void>;
 	checkInputMonitoringAccess: () => Promise<boolean>;
