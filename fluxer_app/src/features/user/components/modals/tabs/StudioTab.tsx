@@ -372,13 +372,13 @@ function getStudioApi(): FluxerStudioApi | null {
 // Setup guides copied from fluxer_desktop/src/studio/WindowsAudio.ts and
 // DiscordSetup.ts (renderer cannot import desktop studio modules).
 const DAW_SHARE_SETUP_GUIDE_JA: ReadonlyArray<string> = [
-	'DAWのオーディオ設定で使用中のオーディオIF（ASIO）を確認します。',
-	'IFにループバックがある場合: IFのミキサー（TotalMix / Focusrite Control 等）で、DAW の出力ペア（通常 Out 1-2）をループバック入力へ送ります。',
-	'ループバックが無い場合: 仮想ケーブル等のドライバは使いません。IFの出力ペアを空き入力ペアへケーブルで戻す（ハードウェア・ループバック）か、ループバック搭載IFの入力ペアを選んでください。',
-	'この画面の「DAW出力共有」入力で、そのループバック入力のステレオペアを選びます。',
-	'DAWの出力そのものを入力にできます: 「アプリ出力」でDAWアプリを選ぶ（プロセスループバック）か、「出力デバイスのループバック」でDAWの出力先デバイスを選んでください。',
-	'ただしWASAPIループバックは共有モードのみで、排他ASIO中のDAWは聞こえません。無音警告が出たらIFループバック入力ペアへ切り替えてください。',
-	'DAW共有は声と別経路。処理は声のみ、DAWはミキサー操作のみ。',
+	'DAWで使用中のIF（ASIO）を確認。',
+	'ループバック有り: DAW出力（通常Out 1-2）をIFミキサーでループバック入力へ。',
+	'無し: 出力を空き入力へケーブルで戻す。仮想ケーブルは不使用。',
+	'下でループバック入力のステレオペアを選択。',
+	'または「アプリ出力／出力ループバック」でDAW出力を直接選択。',
+	'排他ASIOはWASAPIで取得不可。無音時はIFループバックへ。',
+	'処理は声のみ。DAWはミキサー操作のみ。',
 ];
 
 const STUDIO_SEEN_KEY = 'fluxer-studio-tab-seen';
@@ -441,18 +441,18 @@ function capTierForSoftware(tier: QualityTierName, hwEncoder: boolean | undefine
 // StudioSections.ts (search/sidebar) so the heading explains itself the
 // same way original settings sections do.
 const SECTION_DESCRIPTIONS: Record<string, string> = {
-	'studio-discord': 'Discordモードの設定画面への入口。トークン・招待・通知はそちらに集約。',
-	'studio-audio-share': 'DAW出力・アプリ音声・出力ループバックを入力として取り込み、共有する。',
-	'studio-screen-share': '開始は画面共有ピッカーへ一本化。ここでは範囲とオーディオ共有先を設定。',
-	'studio-mixer': '通話画面下部ミキサーと同一プロファイルのストリップ・センド・ルーティング設定。',
-	'studio-vst3': 'VST3・WaveShellのスキャン、内蔵インサート、ブラックリストと認可状態。',
-	'studio-routing': '入力×出力のマトリクス俯瞰。バス音量はミキサーが正。',
-	'studio-shared-inputs': '入力毎のモノ/ステレオとデバイス再スキャン。',
+	'studio-discord': 'トークン・招待・通知はDiscord設定へ。',
+	'studio-audio-share': 'DAW・アプリ音声を入力して共有。',
+	'studio-screen-share': '開始はピッカー。ここは範囲・共有先。',
+	'studio-mixer': '通話ミキサーと共通設定。',
+	'studio-vst3': 'スキャン・認可・ブラックリスト。',
+	'studio-routing': '入力×出力の俯瞰。バス音量はミキサー。',
+	'studio-shared-inputs': '入力毎のモノ／ステレオ。',
 	'studio-scene': 'シーン編集とソース配置。',
-	'studio-low-spec': '品質ティアと自動降格、低スペック時の負荷設定。',
-	'studio-quality': 'シーン合成の上限は品質ティアが正。通常共有画質はビデオ設定。音声ビットレートのみここ。',
-	'studio-tracks': '個別トラック上限、別トラック送信、無音警告と電源管理。',
-	'studio-test': 'セルフテストと左右トーン／ステレオ確認テスト。',
+	'studio-low-spec': '品質ティア・自動降格。',
+	'studio-quality': '上限はティア。通常画質はビデオ設定。',
+	'studio-tracks': 'トラック上限・無音警告・電源。',
+	'studio-test': 'セルフ／ステレオ確認。',
 };
 
 // Top-level sections use the original SettingsSection (collapsible
@@ -804,7 +804,7 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 				if (!cancelled) {
 					setPortableText(
 						status.portable
-							? 'ポータブルモード: 設定と暗号化トークンはポータブルフォルダ内に保存されます。'
+							? 'ポータブル: 設定・暗号化トークンはフォルダ内。'
 							: '通常モードで動作中です。',
 					);
 				}
@@ -938,7 +938,7 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 				setMachineNotice(
 					`このPCを検出しました: ${info.cpuModel}（${info.cores}コア） / RAM ${info.totalRamGB}GB / GPU ${info.gpuName} / HWエンコード ${
 						info.hwEncoder ? '有効' : '無効（ソフトウェア）'
-					}。${initial ? '初期品質ティアを自動設定しました。変更はこのセクションでできます。' : ''}`,
+					}。${initial ? '初期ティア設定済み。' : ''}`,
 				);
 				setMsg('low-spec', 'マシン検出を保存しました。');
 			} catch (error) {
@@ -1048,7 +1048,7 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 				<div className={styles.root}>
 					<h2 className={styles.sectionTitle}>スタジオ</h2>
 					<p className={styles.err}>
-						エラー: スタジオ用ブリッジ（preload）が読み込めていません。デスクトップ版で開くか、再起動しても直らない場合はこの表示を報告してください。
+						エラー: ブリッジ未読込。再起動しても直らなければ報告してください。
 					</p>
 				</div>
 			</SettingsTabContainer>
@@ -1097,7 +1097,7 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 								? ` / レベル 声 ${engine.levels.voiceDb.toFixed(1)}dB Live L ${engine.levels.liveLeftDb.toFixed(1)}dB R ${engine.levels.liveRightDb.toFixed(1)}dB`
 								: ''
 						}`
-					: `音声エンジン: 停止中（${engine.stopReason ?? '通話・共有・Discord送信で自動起動、通話外はCPU/メモリを占有しません'}）${
+					: `音声エンジン: 停止中（${engine.stopReason ?? '通話・共有・Discord送信で自動起動'}）${
 							engine.activeSources != null && engine.activeSources.length > 0
 								? ` / 起動要因: ${engine.activeSources.join(', ')}`
 								: ''
@@ -1105,7 +1105,7 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 	const engineIsError = engineError || (engine != null && !engine.binaryPath) || (engine?.lastError != null && !engine.ready);
 	const latencyPath = engine?.latency?.path;
 	const latencyText = engine?.latency
-		? `送信経路レイテンシ推定: 声 約${(latencyPath?.estimatedVoiceMs ?? engine.latency.totalMs).toFixed(0)}ms / Mix 約${(latencyPath?.estimatedLiveMs ?? engine.latency.totalMs).toFixed(0)}ms（内訳: キャプチャ滞留 約${(latencyPath?.captureRingMs ?? 0).toFixed(0)}ms + エンジン10msブロック + インサート合計 ${engine.latency.totalMs.toFixed(2)}ms（${engine.latency.totalSamples} samples、内蔵は0ms）+ 補正遅延 約${(latencyPath?.compensationMs ?? 0).toFixed(1)}ms + 橋渡し0ms + 再生側バッファ目標 約${(latencyPath?.workletMs ?? 0).toFixed(0)}ms。ネットワーク／Opus／受信側は含まない設計値推定）${
+		? `レイテンシ推定: 声 約${(latencyPath?.estimatedVoiceMs ?? engine.latency.totalMs).toFixed(0)}ms / Mix 約${(latencyPath?.estimatedLiveMs ?? engine.latency.totalMs).toFixed(0)}ms（キャプチャ約${(latencyPath?.captureRingMs ?? 0).toFixed(0)}＋ブロック10＋インサート${engine.latency.totalMs.toFixed(2)}＋補正約${(latencyPath?.compensationMs ?? 0).toFixed(1)}＋再生約${(latencyPath?.workletMs ?? 0).toFixed(0)}ms。ネットワーク／Opus／受信側除く）${
 				engine.latency.slots.some((slot) => slot.failed)
 					? ` / 読み込み失敗スロット: ${engine.latency.slots.filter((slot) => slot.failed).length} 件（バイパス中）`
 					: ''
@@ -1246,12 +1246,12 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 				lines.push({text: '✓ ステレオOK: L/Rが分離して届いています。', ok: true});
 			} else if (monoSuspect) {
 				lines.push({
-					text: '✗ モノラル化の疑い: L/Rが同レベルです。入力デバイスのステレオ設定・チャンネルペア・送信設定を確認してください。',
+					text: '✗ モノラル疑い: ステレオ設定・ペア・送信を確認。',
 					ok: false,
 				});
 			} else if (!heard) {
 				lines.push({
-					text: '✗ トーンを検出できませんでした。スピーカー再生を拾える入力（マイク／IFループバック）を選んでください。ASIO出力DAWの無音盲点にも注意。',
+					text: '✗ トーン未検出。マイク／IFループバック入力を選択。',
 					ok: false,
 				});
 			} else {
@@ -1487,7 +1487,7 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 						<p className={styles.alert}>
 							⚠ 無音警告:{' '}
 							{engine.silenceWarning.message ||
-								'DAW Share入力が無音です。ASIO出力のDAWはWASAPIループバックで取得できません。IFのループバック入力ペアを選んでください。'}
+								'無音。ASIO DAWはIFループバックを選択。'}
 						</p>
 					)}
 					{latencyText && <Note>{latencyText}</Note>}
@@ -1518,10 +1518,9 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 				{showGuide && (
 					<div className={styles.banner}>
 						<div>
-							<strong>音声・ビデオ設定はこのスタジオタブに統合されています。</strong>
+							<strong>音声・ビデオはスタジオに統合済み。</strong>
 							<Note>
-								別ウィンドウと別「音声・ビデオ」タブは廃止されました。デバイス・マイクテスト等の標準設定は上部、DAW出力共有・ミキサー・直接入力（声）専用インサートチェーン（内蔵＋VST3）・シーン・Discord
-								Botなどの設定はこの画面で行えます。まず下の「セルフテスト」と「DAW出力共有」から確認してください。
+								標準は上部、スタジオは下部。まずテストとDAW共有。
 							</Note>
 						</div>
 						<Btn onClick={dismissGuide}>閉じる</Btn>
@@ -1529,7 +1528,7 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 				)}
 
 <Section id="studio-discord" title="Discord">
-					<Note>Discord設定（Botトークン貼り付け・招待・通知・送信ゲイン）はDiscordモードの設定画面に集約されています。</Note>
+					<Note>トークン・招待・通知・送信ゲインはDiscord設定へ。</Note>
 					<div className={styles.row}>
 						<Btn onClick={() => { openDiscordModeSettings(); ModalCommands.popByModalType('user-settings'); }}>Discordモードの設定を開く</Btn>
 					</div>
@@ -1546,15 +1545,11 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 					</div>
 					{shareListError && <Note>⚠ {shareListError}</Note>}
 					<Note>
-						DAWの出力は入力として受け取れます。下の3グループから選んでください（複数選択可）:
-						①入力デバイス（IFループバック入力ペア等。ASIO出力DAWでも聞こえる唯一の経路）
-						②出力デバイスのループバック（その出力へ再生される音を取り込む）
-						③アプリ出力（DAWアプリ自体をプロセスループバック、子プロセス含む・自プロセス除外）。
-						②③はWASAPI共有モードのみで、DAWがASIO排他出力だと無音になります。その場合は無音警告が出るので①へ切り替えてください（取得できているふりはしません）。
+						複数選択可。①入力（ASIO対応）②出力③アプリ（自除外）。②③共有のみ、排他ASIOは①。
 					</Note>
 					{engine?.silenceWarning?.silent && (
 						<Note>
-							⚠ 選択中の入力が無音です。DAWがASIO出力の場合、出力／アプリのループバックでは取得できません。IFのループバック入力ペア（①）を選んでください。
+							⚠ 無音。ASIO DAWは①IFループバックを選択。
 						</Note>
 					)}
 					<label className={styles.label}>
@@ -1596,7 +1591,7 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 									setDirty(false); dirtyRef.current = false;
 									setMsg(
 										'preset',
-										'設定しました。DAW出力共有 → Liveバス → Fluxer Live / Discord へ送られます（通話マイクには混ざりません）。',
+										'設定済み。Live／Discordへ送信。マイクには混ざりません。',
 									);
 								});
 							}}
@@ -1604,7 +1599,7 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 							この入力で共有を設定
 						</Btn>
 					</div>
-					<Note>複数入力を同時に使う場合はグループをまたいでチェックして適用してください。各入力がミキサーのソースになり、エンジンが全入力を同時に取り込んで合算します。</Note>
+					<Note>複数入力はチェックして適用。各入力がミキサーソースになります。</Note>
 					{(
 						[
 							['capture', '① 入力デバイス'],
@@ -1645,7 +1640,7 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 									setDirty(false); dirtyRef.current = false;
 									setMsg(
 										'preset',
-										`${selected.length} 件の入力を適用しました。各入力がミキサーのソースになっています。`,
+										`${selected.length}件を適用。ミキサーソースに追加済み。`,
 									);
 								});
 							}}
@@ -1657,7 +1652,7 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 				</Section>
 
 								<Section id="studio-screen-share" title="画面共有" defaultOpen>
-					<Note>開始・切替・停止は画面共有ピッカー（通話バーの画面共有、カメラ・範囲・シーン・オーディオ共有も同じピッカー）に一本化しています。ここでは範囲とオーディオ共有先などの設定だけを管理します。通常の画面共有画質は上のビデオ設定が正です。</Note>
+					<Note>開始・停止はピッカー。ここは範囲・共有先のみ。通常画質はビデオ設定。</Note>
 					<div className={styles.row}>
 						<Btn big onClick={() => { void import('@app/features/voice/components/modals/ScreenSharePickerModal').then((m) => m.openScreenSharePickerModal()); }}>画面共有ピッカーを開く</Btn>
 					</div>
@@ -1671,8 +1666,8 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 					<NumField label="範囲 Y px" value={settings.screenShareRegionY ?? 0} min={0} max={4320} onChange={(v) => setSetting('screenShareRegionY', v)} />
 					<NumField label="範囲 幅 px" value={settings.screenShareRegionWidth ?? 1280} min={16} max={7680} step={2} onChange={(v) => setSetting('screenShareRegionWidth', v)} />
 					<NumField label="範囲 高さ px" value={settings.screenShareRegionHeight ?? 720} min={16} max={4320} step={2} onChange={(v) => setSetting('screenShareRegionHeight', v)} />
-					<Check label="シーン合成を画面共有ソースにする（未配線: 選択保存のみ、合成publish未反映）" checked={settings.screenShareSceneSource ?? false} onChange={(v) => setSetting('screenShareSceneSource', v)} />
-					<Note>オーディオ共有（別枠・独立開始）: 画面共有なしでも開始でき、通話画面ミキサーの Audio ボタンでも開始/停止できます。</Note>
+					<Check label="シーン合成を共有ソースにする（未配線・保存のみ）" checked={settings.screenShareSceneSource ?? false} onChange={(v) => setSetting('screenShareSceneSource', v)} />
+					<Note>オーディオ共有は単独開始可。ミキサーのAudioでも切替可。</Note>
 					<Check label={settings.audioShareEnabled ? 'オーディオ共有 ● 開始中' : 'オーディオ共有を開始'} checked={settings.audioShareEnabled ?? false} onChange={(v) => setSetting('audioShareEnabled', v)} />
 					<label className={styles.label}>
 						共有先
@@ -1689,10 +1684,8 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 				</Section>
 
 				<Section id="studio-mixer" title="ミキサー" defaultOpen>
-					<Note>
-						通話画面下部ミキサーと同一プロファイル・同一ストリップです。信号順序（直接入力＝声ストリップのみ）: 入力→入力プリアンプ→インサートチェーン（内蔵/VST3混在）→Preセンド→ミュート→フェーダー→Postセンド→出力プリアンプ→出力。音声処理（内蔵インサート＋VST3チェーン）は直接入力（声）専用で、DAW共有／アプリ音声／バス／マスターには処理チェーンも処理設定もありません（プリアンプ・フェーダー・パン・ミュート・ソロ・ルーティング・センド、マスターはトリムのみ。インサート欄自体が表示されません）。プリアンプは内蔵・常設（0〜200%、100%がユニティ。入力/バスは入出力両方、マスターは出力のみ）で、出力プリアンプはメイン出力のみをトリムしセンドレベルは変わりません。ゲートは常設ではなく直接入力専用チェーンの内蔵インサートです。下の直接入力（声）専用インサートチェーンで内蔵ゲートを追加し、任意の位置へ並び替えて使います。変更は自動保存で即時エンジンへ反映されます。メーターは声バス／Liveバス（L/R）計測による近似です。
-					</Note>
-					<Note>説明はこの設定内だけに集約しています。通話画面・Discordモード・ミキサー等のアクティブUIはラベル・値・状態のみで、警告は「!」バッジ（件数付き）に格納され、開いたときだけ本文が読めます（レイアウトは圧迫されません）。インサートはクリックしたスロット位置（A〜J、容量16）にそのまま入り、最上部へ勝手に移動しません。外す（No Insert）と空きウェルが残り、位置は保持されます。内蔵プラグイン（EQ／コンプ／リミッター／ゲート）のパラメータはミキサー内でスロットをクリックして編集でき、保存・Undo対象です。VST3はミキサーからエディタ起動・バイパス・無効化ができます。グループフェーダーはオフセット保持で連動し、限界では全体が止まります。Ctrlを押しながら操作するとクラッチ（そのフェーダーのみ）になります。Preセンドは青表示、FMPはFollow Main Panです。ステレオストリップ／バスはデュアルパン（L/R各ノブ、既定L100/R100、Altクリックで各既定へ）で像を狭めることもできます。声（モノラル）は単一パンです。旧プロファイルの単一パンはバランスとして保持されるため移行で音は変わらず、両ノブをAltリセットすれば元の音に戻ります。マスターはPro Tools同様パンノブ無しで、旧マスターバランスは下の設定でのみ変更・初期化できます。メーターはステレオL/R別（ピーク／クリップ各ch）、声は1本です。</Note>
+					<Note>声: 入力→プリアンプ→チェーン→Pre→ミュート→フェーダー→Post→出力プリアンプ→出力。処理は声専用。プリアンプ0〜200%。自動保存・即時反映。</Note>
+					<Note>警告は「!」。インサート位置保持（A〜J・16）。内蔵編集はミキサー。Ctrl=クラッチ。ステレオ=デュアルパン、声=単一、マスター=パン無し。</Note>
 					<div className={styles.row}>
 						<label>Pan Depth（中央減衰）
 							<select value={String(profile.settings.panDepthDb ?? 0)} onChange={(e) => update((draft) => {draft.settings.panDepthDb = Number(e.target.value);}, true)}>
@@ -1720,11 +1713,11 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 						latencyMs={engine?.latency?.totalMs ?? null}
 						onEdit={update}
 					/>
-					<Note>内蔵インサート（ゲート／EQ／コンプレッサー／リミッターの4種）は直接入力（声）専用で、下の直接入力（声）専用インサートチェーンで追加・編集できます（レイテンシ0、スキャン不要）。DAW共有／アプリ音声／バス／マスター用の処理設定はありません。プリセットは入出力プリアンプを含むストリップ設定を保存します。</Note>
+					<Note>内蔵4種は声専用・レイテンシ0。下のチェーンで追加・編集。プリセットはプリアンプ含む。</Note>
 					<div className={styles.row}>
 						<Btn
 							onClick={() => {
-								if (!window.confirm('ミキサーを初期化しますか？レベル/パン/ミュート/ソロ/OFF/プリアンプを既定に戻します（名前・色・並び順・ルーティング・インサートは保持、Ctrl+Zで戻せます）')) return;
+								if (!window.confirm('ミキサー初期化？ レベル等を既定へ。名前・色・順序・ルーティング・インサート保持。Ctrl+Z可。')) return;
 								update((next) => {
 									for (const strip of next.strips) {
 										strip.gainDb = 0; strip.pan = 0; if (strip.panLeft != null) strip.panLeft = -1; if (strip.panRight != null) strip.panRight = 1; strip.legacyPanDepthDb = 0; strip.muted = false; strip.solo = false;
@@ -1800,9 +1793,7 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 						</Btn>
 					</div>
 					{msg('mixer')}
-					<Note>
-						この全体バイパス／Dry・Wetも直接入力（声）専用で、DAW共有／アプリ音声／バス／マスターには影響しません（処理自体がありません）。ゲートは常設段ではなく、直接入力専用チェーンへ追加する内蔵ゲートです。上の直接入力（声）専用インサートチェーンで「＋ 内蔵ゲートを追加」し、ドラッグ／↑↓／Alt+↑↓で任意の位置へ並び替えてください。しきい値・アタック・ホールド・リリース・レンジは各内蔵ゲート段のインラインエディタで個別に設定でき、開閉とGRもそこで表示されます。内蔵ゲート／EQ／コンプレッサー／リミッターはすべて「内蔵」表示でVST3ではなく、レイテンシは0です。
-					</Note>
+					<Note>全体バイパス／Dry・Wetは声専用。ゲートはチェーンへ追加し並替可。内蔵4種はレイテンシ0。</Note>
 					<Check
 						label="直接入力専用インサートチェーン全体をバイパス"
 						checked={settings.voiceFxBypassed}
@@ -1812,7 +1803,7 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 
 				<Section id="studio-vst3" title="プラグイン読み込み">
 					<Note>
-						スキャンと読み込み管理のみ。チェーン編集・パラメータはミキサーで行います。
+						スキャン・読み込み管理のみ。編集はミキサー。
 					</Note>
 					<div className={styles.scanCard} data-insert-kind="vst3">
 						<strong>VST3スキャン</strong>
@@ -1830,7 +1821,7 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 							<Btn
 								big
 								onClick={() => {
-									setScanStatus('スキャン中…（プラグイン毎に使い捨てプロセスで確認します）');
+									setScanStatus('スキャン中…');
 									const folder = vst3Folder.trim();
 									void api
 										.scanVst3(folder ? [folder] : [], true)
@@ -1852,10 +1843,8 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 							</Btn>
 						</div>
 						<Note>{scanStatus}</Note>
-						<Note>成功したスキャンのみキャッシュします。失敗・タイムアウトは次回再試行します。</Note>
-						<Note>
-							Waves WaveShellは1ファイルに多数のプラグインを含むため、スキャン結果には中のプラグインが個別に表示されます。同じWaveShellから異なるプラグインを複数スロットへ追加できます。Waves／iLokのライセンス、ドングル、アカウント、ベンダーAppDataはポータブル範囲外です。未認証プラグインも一覧に残り選択でき、ベンダーポップアップを表示します。認証後は再スキャン／再試行してください（失敗は永続キャッシュしません）。パスワードやアクティベーションコードは本アプリに入力しないでください。
-						</Note>
+						<Note>成功のみキャッシュ。失敗は再試行。</Note>
+						<Note>WaveShell内は個別・複数可。ライセンス等は範囲外。未認証も選択可。認証後は再スキャン。パスワード入力禁止。</Note>
 						<label className={styles.label}>
 							プラグイン検索（名前・モジュール名）
 							<input
@@ -1888,7 +1877,7 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 										<option key={`${plugin.path}|${plugin.classId ?? plugin.name}`} value={index}>
 											{plugin.name}
 											{plugin.isWaveShell ? `（WaveShell: ${plugin.moduleName ?? ''}）` : ''}
-											{genericShell ? '（WaveShellファイル自体は挿入不可。個別プラグインを選んでください）' : ''}
+											{genericShell ? '（個別プラグインを選択）' : ''}
 											{blacklisted ? '（ブラックリスト・再試行可）' : ''}
 											{plugin.authorization?.status === 'unauthorized' ? '（未認証・選択可）' : ''}{plugin.scanError ? `（エラー: ${plugin.scanError}）` : ''}
 										</option>
@@ -1919,7 +1908,7 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 							<Btn onClick={() => void api.closeEditor(slot.id)}>閉じる</Btn>
 						</div>
 					))}
-					<Note>複数同時表示可。位置はスロット毎に記憶します。</Note>
+					<Note>複数表示可。位置はスロット毎に保存。</Note>
 					<Note>
 						{profile.vst3Blacklist?.length
 							? `ブラックリスト: ${profile.vst3Blacklist.join(', ')}`
@@ -1944,9 +1933,7 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 				</Section>
 
 				<Section id="studio-routing" title="ルーティング">
-					<Note>
-						単一ユーザーの複数トラック／複数接続を活用し、入力ごとに個別トラックとして割り当てられます。出力（出力デバイスのループバック／アプリ出力／バス出力）を入力として割り当てることは正規の使い方で、出力であることを理由に拒否されません。実際にフィードバック循環になる割当だけ、経路を表示して警告し、実効ゲインを-12dBに制限します。割当自体は保持され自動無効化されません（止める場合はワンクリックでミュート）。自アプリ再生音のキャプチャ除外は維持されます。
-					</Note>
+					<Note>出力→入力割当は正規。循環時のみ警告し実効ゲイン-12dB上限。割当保持、ミュートで停止。自アプリ音は除外。</Note>
 					{loopRoutes.map(({route, path}) => (
 						<p key={route.id} className={styles.alert} role="alert">
 							⚠ フィードバック循環: {path}（割当保持・実効ゲイン上限{FEEDBACK_LOOP_GAIN_CAP_DB}dB、保存値{' '}
@@ -2037,7 +2024,7 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 				</Section>
 
 				<Section id="studio-shared-inputs" title="共有インプット">
-					<Note>入力毎のモノ/ステレオ。レイテンシ補正・無音しきい値・DAWチャンネルペアはエンジンが読む全体値が正で、トラック割当節にあります（入力毎の旧項目は未配線のため削除）。共有先はルーティングが正です。</Note>
+					<Note>入力毎モノ／ステレオ。補正・無音・DAWペアはトラック割当の全体値。共有先はルーティング。</Note>
 					<div className={styles.row}>
 						<Btn onClick={() => void rescanDevices()}>デバイス再スキャン</Btn>
 					</div>
@@ -2201,9 +2188,7 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 				</Section>
 
 				<Section id="studio-low-spec" title="低スペック">
-					<Note>
-						低スペックPCでも安定動作させるための品質ティアです。ティア変更・自動降格で変わるのは映像解像度・fps・ビットレート・メーター更新のみで、音声・ミキサー設定は変更しません（音声の継続を最優先します）。
-					</Note>
+					<Note>ティア変更は映像・メーターのみ。音声・ミキサー不変。</Note>
 					{machineNotice && (
 						<p className={styles.ok} role="status">
 							{machineNotice}
@@ -2222,7 +2207,7 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 					</div>
 					{settings.machineDetected && settings.detectedHwEncoder === false && (
 						<p className={styles.alert}>
-							⚠ HWエンコードが無効（ソフトウェアエンコード）のため、CPU負荷を抑える目的で適用ティアは選択より1段下げられます。
+							⚠ HWエンコード無効。ティアを1段下げます。
 						</p>
 					)}
 					<label className={styles.label}>
@@ -2257,8 +2242,7 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 					{loadSample && tierSelection === 'auto' && !settings.qualityTierLocked && (
 						<Note>
 							負荷サンプル: CPU {loadSample.cpuPercent}% / メモリ圧迫{' '}
-							{Math.round(loadSample.memoryPressure01 * 100)}% / RSS {loadSample.rssMB}MB（5秒毎に測定。CPU
-							85%以上またはメモリ圧迫85%以上が3回続くと1段降格、負荷が下がった状態が10回続くと1段回復します）
+							{Math.round(loadSample.memoryPressure01 * 100)}% / RSS {loadSample.rssMB}MB（5秒毎。85%超×3で降格、低負荷×10で回復）
 						</Note>
 					)}
 					<div className={styles.row}>
@@ -2266,27 +2250,23 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 							低スペックプリセットを適用
 						</Btn>
 					</div>
-					<Note>
-						プリセット: ティア「低」＋重い演出オフ＋メーターfps上限。未使用のサブシステム（通話外のVST3・DAWキャプチャ・シーン合成・メーター）は既存の電源管理で自動停止し、CPU/メモリを占有しません。
-					</Note>
+					<Note>プリセット: 低ティア＋演出オフ＋メーター上限。未使用部は自動停止。</Note>
 					{vst3SlotCount > pluginWarnAbove && (
 						<p className={styles.alert}>
-							⚠ VST3スロットが{vst3SlotCount}段あります。現在のティア「{TIER_LABELS[displayedTier]}
-							」の目安は{pluginWarnAbove}
-							段までです。プラグイン負荷で音声が不安定になる場合は段数を減らしてください（自動では無効化しません）。
+							⚠ VST3 {vst3SlotCount}段（目安{pluginWarnAbove}段）。不安定なら削減。自動無効化なし。
 						</p>
 					)}
 					{msg('low-spec')}
 				</Section>
 
 				<Section id="studio-quality" title="シーン画質">
-					<Note>シーン合成用の上限です（幅・高さ・fps・映像ビットレートは品質ティアが正で、低スペック節に現在値を表示）。通常の画面共有画質は上のビデオ設定が正です。</Note>
+					<Note>シーン上限はティア。通常画質はビデオ設定。ここは音声ビットレート。</Note>
 					<NumField label="音声ビットレート kbps" value={settings.audioBitrateKbps} min={64} max={510} step={16} onChange={(v) => setSetting('audioBitrateKbps', v)} />
 				</Section>
 
 				<Section id="studio-tracks" title="トラック割当">
 					<NumField label="個別トラック上限" value={settings.maxTracks ?? 8} min={1} max={16} onChange={(v) => setSetting('maxTracks', v)} />
-					<Note>入力数分の個別トラックpublish上限。超過分はフォールバック先へ集約されます。</Note>
+					<Note>超過分はフォールバック先へ集約。</Note>
 					<label className={styles.label}>
 						上限超過時のフォールバック
 						<select
@@ -2298,14 +2278,12 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 							<option value="none">集約しない</option>
 						</select>
 					</label>
-					<Note>
-						エコー除去（AEC）は削除済みで常時無効です。自プロセス再生音の除外によるエコーバック防止は維持されます。
-					</Note>
+					<Note>AEC常時無効。自アプリ音の除外は維持。</Note>
 					<div className={styles.row}>
 						<Btn onClick={() => void resetSettings()}>設定を初期化</Btn>
 					</div>
 					{msg('settings')}
-					<Note>サンプルレートはデバイス追従（内部48kHzステレオ）。入力・出力デバイスと音量は上の音声設定が正です。</Note>
+					<Note>レートはデバイス追従（内部48kHz）。デバイス・音量は音声設定。</Note>
 					<Check
 						label="声（モノ）とMix（ステレオ）を別トラックで送信"
 						checked={settings.publishSeparateTracks}
@@ -2330,10 +2308,8 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 
 
 				<Section id="studio-test" title="テスト">
-					<Note>テスト環境が無くても、この画面だけで主要機能を確認できます。</Note>
-					<Note>
-						テスト時は各機能を有効化して動作確認できます。有効化すると電源プランが切り替わり、直接入力（声）専用インサートチェーン（内蔵＋VST3）・DAWキャプチャ・Discord送信がアクティブになります（DAWキャプチャ自体に処理はかかりません）。
-					</Note>
+					<Note>この画面で主要機能を確認可。</Note>
+					<Note>有効化でチェーン・DAWキャプチャ・Discord送信が動作。DAW自体に処理なし。</Note>
 					<Check
 						label="通話中（直接入力専用インサートチェーン・Voice FX 有効）"
 						checked={activity.inCall}
@@ -2381,10 +2357,7 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 						<Btn onClick={() => void playLeftRightTones()}>左右トーン確認（L→R）</Btn>
 						<Btn onClick={() => void runStereoTest()}>ステレオ確認テスト（L/R実測）</Btn>
 					</div>
-					<Note>
-						Lのみ{settings.stereoTestLeftHz}Hz → Rのみ{settings.stereoTestRightHz}Hz →
-						両方、の順に再生し、キャプチャ経路とエンジン出力のL/Rレベルを実測します。スピーカー再生をマイク／ループバック入力で拾う構成で確認してください。
-					</Note>
+					<Note>L→R→両方を再生しL/R実測。スピーカー音を入力で拾う構成で確認。</Note>
 					{stereoMeters && (
 						<div>
 							<LevelMeter label="L" db={stereoMeters.leftDb} />
