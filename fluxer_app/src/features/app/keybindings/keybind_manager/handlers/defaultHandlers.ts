@@ -273,10 +273,13 @@ export function registerDefaultKeybindHandlers(host: HandlerHost, i18n: I18n): v
 		if (type !== 'press') return;
 		Keybind.toggleTransmitMode();
 	});
+	// Camera has one entry system: the screen-share picker camera
+	// tab. The shortcut (saved binding kept) opens that tab instead
+	// of toggling the camera directly.
 	host.register('voice_toggle_camera', ({type}) => {
 		if (type !== 'press') return;
-		void VoiceRuntime.engine
-			?.toggleCameraFromKeybind()
+		void import('@app/features/voice/components/modals/ScreenSharePickerModal')
+			.then((m) => m.openScreenSharePickerModal({initialTab: 'devices'}))
 			.catch((error) => host.logger.error('voice_toggle_camera keybind failed', error));
 	});
 	host.register('voice_switch_channel', ({type}) => {
@@ -502,7 +505,7 @@ export function registerDefaultKeybindHandlers(host: HandlerHost, i18n: I18n): v
 		void CallUtils.requestStartCall(
 			i18n,
 			channelId,
-			CallUtils.getCallStartRequestOptions({shiftKey: silent}, {kind: 'voice'}),
+			CallUtils.getCallStartRequestOptions({shiftKey: silent}),
 		);
 	});
 	host.register('chat_toggle_pins', ({type}) => {
