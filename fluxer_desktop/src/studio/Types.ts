@@ -644,6 +644,10 @@ export interface StudioSettings {
 	readonly mixerPanelHeightPx: number;
 	/** Mixer bottom explanation/settings collapsed (default true). */
 	readonly mixerBottomCollapsed: boolean;
+	readonly mixerWideMeters: boolean;
+	readonly mixerWindowConfigs: ReadonlyArray<{narrow: boolean; wideMeters: boolean; meterMode: 'pre'|'post'; peakHold: '3s'|'infinite'|'none'; heightPx: number; bottomCollapsed: boolean} | null>;
+	readonly mixerVcaGainDb: Readonly<Record<string, number>>;
+	readonly mixerFrozenInsertEnabled: ReadonlyArray<boolean> | null;
 	readonly mixerPresets: ReadonlyArray<{name: string; stripsJson: string}>;
 	readonly maxTracks: number;
 	readonly trackFallback: 'mix' | 'none';
@@ -726,6 +730,10 @@ export const DEFAULT_STUDIO_SETTINGS: StudioSettings = {
 	mixerPeakHold: '3s',
 	mixerPanelHeightPx: 0,
 	mixerBottomCollapsed: true,
+	mixerWideMeters: false,
+	mixerWindowConfigs: [],
+	mixerVcaGainDb: {},
+	mixerFrozenInsertEnabled: null,
 	mixerPresets: [],
 	maxTracks: 8,
 	trackFallback: 'mix',
