@@ -53,23 +53,23 @@ struct Shared {
     chain_key: String,
 }
 
-fn capture_key(profile: &serde_json::Value, activity: &Activity) -> String {
+fn capture_key(profile: &serde_json::Value, voice_needed: bool, daw_needed: bool) -> String {
     serde_json::json!({
         "mic": profile.get("voiceFx").and_then(|v| v.get("inputDeviceId")),
         "daw": profile.get("dawShare"),
         "own": profile.get("ownProcessId"),
-        "voice": activity.voice_capture(),
-        "dawCap": activity.daw_capture(),
+        "voice": voice_needed,
+        "dawCap": daw_needed,
         "inactive": profile.get("strips").and_then(|v| v.as_array()).map(|a| a.iter().map(|st| st.get("inactive").cloned().unwrap_or(serde_json::Value::Bool(false))).collect::<Vec<_>>()),
     })
     .to_string()
 }
 
-fn chain_key(profile: &serde_json::Value, activity: &Activity) -> String {
+fn chain_key(profile: &serde_json::Value, voice_needed: bool) -> String {
     serde_json::json!({
         "slots": profile.get("voiceFx").and_then(|v| v.get("vst3Slots")),
         "blacklist": profile.get("vst3Blacklist"),
-        "voice": activity.voice_capture(),
+        "voice": voice_needed,
         "voiceInactive": profile.get("strips").and_then(|v| v.as_array()).and_then(|a| a.iter().find(|st| st.get("sourceId").and_then(|x| x.as_str()) == Some("voice-mic"))).and_then(|st| st.get("inactive")).cloned(),
     })
     .to_string()
@@ -204,12 +204,14 @@ fn serve() {
                     *last_profile.lock().unwrap() = profile.clone();
                     let mut guard = shared.lock().unwrap();
                     guard.config = EngineConfig::from_profile(profile);
-                    let cap = capture_key(profile, &guard.activity);
+                    let voice_needed = guard.config.voice_capture_needed(&guard.activity);
+                    let daw_needed = guard.config.daw_capture_needed(&guard.activity);
+                    let cap = capture_key(profile, voice_needed, daw_needed);
                     if cap != guard.capture_key {
                         guard.capture_key = cap;
                         guard.capture_version += 1;
                     }
-                    let chain = chain_key(profile, &guard.activity);
+                    let chain = chain_key(profile, voice_needed);
                     if chain != guard.chain_key {
                         guard.chain_key = chain;
                         guard.chain_version += 1;
@@ -220,12 +222,14 @@ fn serve() {
                 let profile = last_profile.lock().unwrap().clone();
                 let mut guard = shared.lock().unwrap();
                 guard.activity = Activity::from_value(&command);
-                let cap = capture_key(&profile, &guard.activity);
+                let voice_needed = guard.config.voice_capture_needed(&guard.activity);
+                let daw_needed = guard.config.daw_capture_needed(&guard.activity);
+                let cap = capture_key(&profile, voice_needed, daw_needed);
                 if cap != guard.capture_key {
                     guard.capture_key = cap;
                     guard.capture_version += 1;
                 }
-                let chain = chain_key(&profile, &guard.activity);
+                let chain = chain_key(&profile, voice_needed);
                 if chain != guard.chain_key {
                     guard.chain_key = chain;
                     guard.chain_version += 1;
@@ -294,6 +298,44 @@ fn emit_latency(
     live_delay.set_delay_frames(compensation);
 }
 
+type PreloadResult = HashMap<String, (String, LoadedPlugin)>;
+
+/// Load VST3 slots on a side thread (dry/previous audio keeps
+/// passing). Preloaded plugins carry their slot signature
+/// (path|classId) so a config change during preload cannot attach
+/// the old plugin to a re-pointed slot with the same id. Returns
+/// the requested (slotId, signature) list plus the result
+/// receiver, or None when the thread cannot spawn.
+fn spawn_preload(
+    needed: Vec<config::SlotConfig>,
+    events: &EventSink,
+) -> Option<(Vec<(String, String)>, std::sync::mpsc::Receiver<PreloadResult>)> {
+    let requested: Vec<(String, String)> =
+        needed.iter().map(|slot| (slot.id.clone(), slot_signature(slot))).collect();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let preload_events = events.clone();
+    std::thread::Builder::new()
+        .name("vst3-preload".into())
+        .spawn(move || {
+            let mut loaded = HashMap::new();
+            for slot in &needed {
+                match vst3::load_plugin(slot) {
+                    Ok(plugin) => {
+                        loaded.insert(slot.id.clone(), (slot_signature(slot), plugin));
+                    }
+                    Err(error) => preload_events(serde_json::json!({
+                        "type": "load-failed",
+                        "slotId": slot.id,
+                        "reason": error,
+                    })),
+                }
+            }
+            let _ = tx.send(loaded);
+        })
+        .ok()?;
+    Some((requested, rx))
+}
+
 fn audio_loop(
     shared: Arc<Mutex<Shared>>,
     events: EventSink,
@@ -312,7 +354,10 @@ fn audio_loop(
     // VST3 preload: new/changed plugins load on a side thread while
     // the previous chain (or dry audio) keeps passing; the swap
     // happens at a block boundary when loading finishes.
-    let mut preload_rx: Option<std::sync::mpsc::Receiver<HashMap<String, LoadedPlugin>>> = None;
+    let mut preload_rx: Option<(
+        Vec<(String, String)>,
+        std::sync::mpsc::Receiver<PreloadResult>,
+    )> = None;
     let mut pending_editors: Vec<String> = Vec::new();
     let voice_seq = AtomicU64::new(0);
     let live_seq = AtomicU64::new(0);
@@ -332,13 +377,18 @@ fn audio_loop(
             )
         };
 
+        // Routing-aware capture need (track-off releases capture;
+        // sends into an active destination wake their source).
+        let voice_needed = config.voice_capture_needed(&activity);
+        let daw_needed = config.daw_capture_needed(&activity);
+
         // (Re)build captures + chain when config/activity changes.
         if capture_version != captures.generation {
             captures.generation = capture_version;
             captures.stop_all();
             mic_ring.clear();
             silence.configure(config.settings.silence_threshold_db, config.settings.silence_warn_after_ms);
-            if (activity.voice_capture() && !config.voice_strip.inactive) {
+            if voice_needed {
                 captures.mic = Some(spawn_capture(
                     CaptureKind::Endpoint {
                         device_id: config.mic_device_id.clone(),
@@ -349,7 +399,7 @@ fn audio_loop(
                     "voice-mic",
                 ));
             }
-            if (activity.daw_capture() && !config.live_strip.inactive) {
+            if daw_needed {
                 for kind in daw_capture_kinds(&config, &events) {
                     let ring = Arc::new(Ring::new(48_000));
                     let handle = spawn_capture(kind, ring.clone(), events.clone(), "daw-share");
@@ -358,30 +408,33 @@ fn audio_loop(
             }
         }
         // Preload finished? Swap the chain in at this block boundary.
-        if let Some(rx) = &preload_rx {
+        if let Some((_, rx)) = &preload_rx {
             match rx.try_recv() {
                 Ok(mut preloaded) => {
-                    preload_rx = None;
+                    let (requested, _) = preload_rx.take().unwrap();
                     // Plugins loaded only for a pending editor (idle
                     // or bypassed slot) survive the rebuild by being
                     // attached afterwards; the rebuild itself would
                     // drop them.
-                    let editor_plugins: HashMap<String, LoadedPlugin> = pending_editors
+                    let editor_plugins: HashMap<String, (String, LoadedPlugin)> = pending_editors
                         .iter()
                         .filter_map(|slot_id| {
-                            preloaded.remove(slot_id).map(|plugin| (slot_id.clone(), plugin))
+                            preloaded.remove(slot_id).map(|entry| (slot_id.clone(), entry))
                         })
                         .collect();
                     chain = rebuild_chain(
                         &config,
-                        (activity.voice_capture() && !config.voice_strip.inactive) || !pending_editors.is_empty(),
+                        voice_needed,
+                        if voice_needed { None } else { Some(&pending_editors) },
                         &events,
                         std::mem::take(&mut chain),
                         &mut preloaded,
                     );
-                    for (slot_id, plugin) in editor_plugins {
+                    for (slot_id, (signature, plugin)) in editor_plugins {
                         if let Some(slot) = chain.iter_mut().find(|slot| slot.slot_id == slot_id) {
-                            if slot.plugin.is_none() {
+                            // Only attach when the slot still points at
+                            // the plugin that was loaded for the editor.
+                            if slot.plugin.is_none() && slot.signature == signature {
                                 slot.plugin = Some(plugin);
                                 slot.failed = false;
                             }
@@ -392,6 +445,36 @@ fn audio_loop(
                         config.settings.silence_threshold_db,
                         config.settings.silence_warn_after_ms,
                     );
+                    // Slots added/re-pointed while this preload ran
+                    // were not in its request list: queue them now
+                    // instead of leaving them dry until the next
+                    // unrelated config change. Slots that were
+                    // requested but absent failed to load (already
+                    // reported) and are not retried here.
+                    if voice_needed {
+                        let missing: Vec<config::SlotConfig> = config
+                            .slots
+                            .iter()
+                            .take(16)
+                            .filter(|slot| {
+                                slot.enabled
+                                    && slot.builtin_kind.is_none()
+                                    && !config.slot_blacklisted(slot)
+                                    && !requested.iter().any(|(id, signature)| {
+                                        id == &slot.id && signature == &slot_signature(slot)
+                                    })
+                                    && !chain.iter().any(|candidate| {
+                                        candidate.slot_id == slot.id
+                                            && candidate.signature == slot_signature(slot)
+                                            && candidate.plugin.is_some()
+                                    })
+                            })
+                            .cloned()
+                            .collect();
+                        if !missing.is_empty() {
+                            preload_rx = spawn_preload(missing, &events);
+                        }
+                    }
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
@@ -403,7 +486,7 @@ fn audio_loop(
             chain_version = chain_version_now;
             // Which VST3 slots need a (re)load? Reusable live
             // instances and built-ins rebuild instantly.
-            let needed: Vec<config::SlotConfig> = if (activity.voice_capture() && !config.voice_strip.inactive) {
+            let needed: Vec<config::SlotConfig> = if voice_needed {
                 config
                     .slots
                     .iter()
@@ -429,7 +512,8 @@ fn audio_loop(
                 let mut preloaded = HashMap::new();
                 chain = rebuild_chain(
                     &config,
-                    (activity.voice_capture() && !config.voice_strip.inactive),
+                    voice_needed,
+                    if voice_needed { None } else { Some(&pending_editors) },
                     &events,
                     std::mem::take(&mut chain),
                     &mut preloaded,
@@ -443,33 +527,12 @@ fn audio_loop(
                 // Dry pass: keep the current chain processing while
                 // the preload thread loads. A slow/licensing plugin
                 // can never silence or stall the call.
-                let (tx, rx) = std::sync::mpsc::channel();
-                preload_rx = Some(rx);
-                let preload_events = events.clone();
-                std::thread::Builder::new()
-                    .name("vst3-preload".into())
-                    .spawn(move || {
-                        let mut loaded = HashMap::new();
-                        for slot in &needed {
-                            match vst3::load_plugin(slot) {
-                                Ok(plugin) => {
-                                    loaded.insert(slot.id.clone(), plugin);
-                                }
-                                Err(error) => preload_events(serde_json::json!({
-                                    "type": "load-failed",
-                                    "slotId": slot.id,
-                                    "reason": error,
-                                })),
-                            }
-                        }
-                        let _ = tx.send(loaded);
-                    })
-                    .ok();
+                preload_rx = spawn_preload(needed, &events);
             }
             // If a preload is already running for an older config,
-            // its completion rebuild uses the latest config and any
-            // still-missing slots load then (next version bump or
-            // editor request); dry audio passes meanwhile.
+            // its completion rebuild uses the latest config and
+            // re-queues any still-missing slots; dry audio passes
+            // meanwhile.
         }
         // Plugin-reported latency changes (restartComponent with
         // kLatencyChanged, e.g. lookahead toggled in the editor).
@@ -528,27 +591,7 @@ fn audio_loop(
                             .cloned();
                         if let Some(slot_config) = loadable {
                             if preload_rx.is_none() {
-                                let (tx, rx) = std::sync::mpsc::channel();
-                                preload_rx = Some(rx);
-                                let preload_events = events.clone();
-                                let editor_slot_id = slot_id.clone();
-                                std::thread::Builder::new()
-                                    .name("vst3-preload-editor".into())
-                                    .spawn(move || {
-                                        let mut loaded = HashMap::new();
-                                        match vst3::load_plugin(&slot_config) {
-                                            Ok(plugin) => {
-                                                loaded.insert(editor_slot_id, plugin);
-                                            }
-                                            Err(error) => preload_events(serde_json::json!({
-                                                "type": "load-failed",
-                                                "slotId": editor_slot_id,
-                                                "reason": error,
-                                            })),
-                                        }
-                                        let _ = tx.send(loaded);
-                                    })
-                                    .ok();
+                                preload_rx = spawn_preload(vec![slot_config], &events);
                             }
                             if !pending_editors.contains(&slot_id) {
                                 pending_editors.push(slot_id);
@@ -565,10 +608,25 @@ fn audio_loop(
                             }));
                         }
                     }
-                    None => events(serde_json::json!({
-                        "type": "error",
-                        "message": format!("editor for {slot_id}: plugin not loaded (bypassed/blacklisted)"),
-                    })),
+                    None => {
+                        // Honest reason: inactive (deactivated) and
+                        // blacklisted slots are never loaded, not even
+                        // for an editor; bypassed slots stay loaded.
+                        let reason = match config.slots.iter().find(|c| c.id == slot_id) {
+                            Some(slot_config) if !slot_config.enabled => {
+                                "slot is inactive (deactivated); reactivate it to open the editor"
+                            }
+                            Some(slot_config) if config.slot_blacklisted(slot_config) => {
+                                "slot is blacklisted; clear the blacklist to open the editor"
+                            }
+                            _ => "plugin not loaded",
+                        };
+                        events(serde_json::json!({
+                            "type": "error",
+                            "slotId": slot_id,
+                            "message": format!("editor for {slot_id}: {reason}"),
+                        }));
+                    }
                     }
                 }
                 None => events(serde_json::json!({
@@ -622,7 +680,7 @@ fn audio_loop(
             }
         }
 
-        if (activity.voice_capture() && !config.voice_strip.inactive) {
+        if voice_needed {
             let mut block = vec![0.0f32; BLOCK_FRAMES * 2];
             mic_ring.pull(&mut block);
             let src_left = peak_db_channel(&block, 0);
@@ -653,9 +711,11 @@ fn audio_loop(
                 || config.routes.iter().any(|r| r.enabled && !r.muted && r.from_id == "voice-mic");
             source_levels.push(serde_json::json!({"sourceId":"voice-mic","leftDb":src_left,"rightDb":src_right,"clip":src_clip,"state": if !routed {"unrouted"} else if config.voice_strip.muted {"muted"} else if src_left.max(src_right) > -70.0 {"signal"} else {"silent"}}));
             inputs.insert("voice-mic".to_string(), block);
+        } else if config.voice_strip.inactive {
+            source_levels.push(serde_json::json!({"sourceId":"voice-mic","leftDb":-120.0,"rightDb":-120.0,"clip":false,"state":"inactive"}));
         }
 
-        if (activity.daw_capture() && !config.live_strip.inactive) {
+        if daw_needed {
             let mut raw_block = vec![0.0f32; BLOCK_FRAMES * 2];
             let mut part = vec![0.0f32; BLOCK_FRAMES * 2];
             for (index, (_, ring)) in captures.daw.iter().enumerate() {
@@ -692,6 +752,16 @@ fn audio_loop(
                 silence_warned = false;
                 events(serde_json::json!({"type": "silence-warning", "source": "daw-share", "silent": false, "message": "無音警告は無効です。"}));
             }
+        } else {
+            if config.live_strip.inactive {
+                source_levels.push(serde_json::json!({"sourceId":"daw-share","leftDb":-120.0,"rightDb":-120.0,"clip":false,"state":"inactive"}));
+            }
+            if silence_warned {
+                // Track off / capture released: a stale silence
+                // warning must not stick in the UI.
+                silence_warned = false;
+                events(serde_json::json!({"type": "silence-warning", "source": "daw-share", "silent": false, "message": "DAW入力は停止中です。"}));
+            }
         }
 
         let graph_out = mixer_graph.evaluate(&config, &inputs, &["voice-mic"]);
@@ -707,28 +777,42 @@ fn audio_loop(
             }))
             .collect();
 
-        if (activity.voice_capture() && !config.voice_strip.inactive) {
-            let mut mixed = graph_out
-                .destinations
-                .get("fluxer-voice")
-                .cloned()
-                .unwrap_or_else(|| vec![0.0; BLOCK_FRAMES * 2]);
+        // Destination sums are computed every tick so meters tell
+        // the truth even when a source track is off (other sources
+        // may still feed the destination). PCM frames are emitted
+        // by destination activity, not capture need: monitor mode
+        // captures for meters but never publishes, and a track-off
+        // voice strip still yields silent/other-source frames in a
+        // call instead of a sequence gap.
+        let voice_dest = graph_out
+            .destinations
+            .get("fluxer-voice")
+            .cloned()
+            .unwrap_or_else(|| vec![0.0; BLOCK_FRAMES * 2]);
+        {
+            let mono_peak = voice_dest
+                .chunks_exact(2)
+                .map(|frame| ((frame[0] + frame[1]) * 0.5).abs())
+                .fold(0.0f32, f32::max);
+            voice_clip = mono_peak >= 1.0;
+            voice_level_db = if mono_peak > 0.0 {
+                20.0 * mono_peak.log10()
+            } else {
+                -120.0
+            };
+        }
+        let single_bus = config.single_bus_publish();
+        if activity.in_call && !single_bus {
+            let mut mixed = voice_dest.clone();
             clamp_output(&mut mixed);
             let mono: Vec<f32> = mixed
                 .chunks_exact(2)
                 .map(|frame| (frame[0] + frame[1]) * 0.5)
                 .collect();
-            voice_clip = mono.iter().any(|x| x.abs() >= 1.0);
-            voice_level_db = mono
-                .iter()
-                .fold(0.0f32, |peak, x| peak.max(x.abs()))
-                .max(1e-6)
-                .log10()
-                * 20.0;
             encode_pcm_frame(0, 1, voice_seq.fetch_add(1, Ordering::SeqCst) as u32, &mono, &mut frame_bytes);
         }
 
-        if (activity.daw_capture() && !config.live_strip.inactive) {
+        {
             // One shared live PCM bus: Fluxer Live and Discord share
             // it (Discord adds its own trim in Electron). Prefer the
             // fluxer-live destination sum; fall back to discord-bot
@@ -741,11 +825,22 @@ fn audio_loop(
                 .cloned()
                 .unwrap_or_else(|| vec![0.0; BLOCK_FRAMES * 2]);
             live_delay.process(&mut mixed);
+            if single_bus {
+                // Single-bus fallback (separate tracks off or track
+                // cap 1): fold the voice destination into the Mix
+                // bus after latency compensation, so voice is not
+                // dropped when only one track is published.
+                for (dst, src) in mixed.iter_mut().zip(voice_dest.iter()) {
+                    *dst = dsp::sanitize(*dst + *src);
+                }
+            }
             live_clip = clipped(&mixed);
             clamp_output(&mut mixed);
             live_left_db = peak_db_channel(&mixed, 0);
             live_right_db = peak_db_channel(&mixed, 1);
-            encode_pcm_frame(1, 2, live_seq.fetch_add(1, Ordering::SeqCst) as u32, &mixed, &mut frame_bytes);
+            if activity.in_call || activity.live_sharing || activity.discord_sending {
+                encode_pcm_frame(1, 2, live_seq.fetch_add(1, Ordering::SeqCst) as u32, &mixed, &mut frame_bytes);
+            }
         }
 
         if !frame_bytes.is_empty() {
@@ -877,11 +972,15 @@ fn daw_capture_kinds(config: &EngineConfig, events: &EventSink) -> Vec<CaptureKi
 fn rebuild_chain(
     config: &EngineConfig,
     active: bool,
+    // When voice capture is not needed but an editor is pending,
+    // only the editor slot may load; every other slot unloads
+    // (track-off / idle release is not defeated by an editor).
+    editor_only: Option<&[String]>,
     events: &EventSink,
     mut old: Vec<ChainSlot>,
-    preloaded: &mut HashMap<String, LoadedPlugin>,
+    preloaded: &mut HashMap<String, (String, LoadedPlugin)>,
 ) -> Vec<ChainSlot> {
-    if !active {
+    if !active && editor_only.is_none_or(|ids| ids.is_empty()) {
         // Idle: every slot bypassed, VST3 unloaded and built-in
         // processors dropped (memory returned, zero idle cost).
         drop(old);
@@ -917,6 +1016,16 @@ fn rebuild_chain(
             if !slot.enabled {
                 // Inactive: unloaded, CPU released, state kept in
                 // the profile. Distinct from bypass below.
+                return base;
+            }
+            if !active
+                && !editor_only.is_some_and(|ids| ids.iter().any(|id| id == &slot.id))
+            {
+                return base;
+            }
+            if !active && slot.builtin_kind.is_some() {
+                // Editor-only rebuild: built-ins stay dropped (their
+                // editor is the settings UI, never a floating window).
                 return base;
             }
             if let (Some(kind), Some(params)) = (slot.builtin_kind, &slot.builtin_params) {
@@ -962,21 +1071,21 @@ fn rebuild_chain(
                         && candidate.plugin.is_some()
                 })
                 .and_then(|index| old.swap_remove(index).plugin)
-                .or_else(|| preloaded.remove(&slot.id));
+                .or_else(|| match preloaded.remove(&slot.id) {
+                    // Signature must match the slot's current
+                    // path|classId; a stale preload for a re-pointed
+                    // slot is dropped, never attached.
+                    Some((signature, plugin)) if signature == base.signature => Some(plugin),
+                    _ => None,
+                });
             if let Some(plugin) = reused {
                 return ChainSlot { bypassed: slot.bypassed, plugin: Some(plugin), ..base };
             }
-            match vst3::load_plugin(slot) {
-                Ok(plugin) => ChainSlot { bypassed: slot.bypassed, plugin: Some(plugin), ..base },
-                Err(error) => {
-                    events(serde_json::json!({
-                        "type": "load-failed",
-                        "slotId": slot.id,
-                        "reason": error,
-                    }));
-                    ChainSlot { failed: true, ..base }
-                }
-            }
+            // Never load synchronously on the audio loop: a missing
+            // instance means preload is still running or already
+            // reported load-failed. Dry audio passes for this slot.
+            let _ = events;
+            ChainSlot { failed: true, ..base }
         })
         .collect()
 }
