@@ -9,19 +9,18 @@ import {observer} from 'mobx-react-lite';
 import type React from 'react';
 
 // Single studio home (2026-12-14 correction): standard Fluxer audio/video
-// settings and related functions (devices, mic test with final-output
-// monitor, camera, screen-share quality, in-call behavior) live inside the
-// studio tab, not the other way round. Conflicts keep the more stable side:
-// standard settings own device/volume, sample rate follows the device.
-// Fluxer design system throughout; only the mixer console is Pro Tools.
-const StudioSettingsSections = observer(() => (
-	<>
+// settings and related functions live inside the studio tab, not the other
+// way round. StudioTab embeds its audio sections into the standard audio
+// section in input-to-output order and its video sections into the
+// standard video section in source-to-output order, sharing one profile.
+// Non-desktop keeps the conventional audio/video sections only.
+const StudioSettingsSections = observer(() =>
+	isDesktop() ? (
+		<StudioTab embedded data-flx="user.studio-settings-tab.studio-tab" />
+	) : (
 		<VoiceVideoSections data-flx="user.studio-settings-tab.voice-video-sections" />
-		{/* Studio sections register themselves (StudioSections.ts); no
-		    extra wrapper section, matching other settings tabs. */}
-		{isDesktop() && <StudioTab embedded data-flx="user.studio-settings-tab.studio-tab" />}
-	</>
-));
+	),
+);
 
 const StudioSettingsTab: React.FC = observer(() => (
 	<SettingsTabContainer data-flx="user.studio-settings-tab.settings-tab-container">
