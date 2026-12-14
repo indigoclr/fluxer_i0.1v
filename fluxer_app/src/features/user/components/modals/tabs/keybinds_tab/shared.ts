@@ -28,6 +28,9 @@ export const FEATURED_CUSTOM_KEYBIND_ACTIONS: ReadonlyArray<KeybindCommand> = [
 	'studio_toggle_mixer',
 	'studio_open_settings',
 	'studio_toggle_discord_mode',
+	'studio_open_discord_settings',
+	'studio_mixer_undo',
+	'studio_mixer_redo',
 	'nav_history_back',
 	'nav_history_forward',
 ];
@@ -114,7 +117,27 @@ const SECTION_DISPLAY_ORDER: Partial<Record<KeybindSection, ReadonlyArray<Keybin
 		'system_jump_account_mention',
 	],
 	misc: ['misc_search', 'misc_open_context_menu', 'system_toggle_downloads'],
-	studio: ['studio_toggle_mixer', 'studio_open_settings', 'studio_toggle_discord_mode'],
+	studio: [
+		'studio_toggle_mixer',
+		'studio_open_settings',
+		'studio_toggle_discord_mode',
+		'studio_open_discord_settings',
+		'studio_mixer_undo',
+		'studio_mixer_redo',
+		'studio_mixer_insert_bypass',
+		'studio_mixer_insert_deactivate',
+		'studio_mixer_insert_remove',
+		'studio_mixer_insert_open',
+		'studio_mixer_insert_reorder',
+		'studio_mixer_track_rename',
+		'studio_mixer_track_move',
+		'studio_mixer_close',
+		'studio_mixer_reset_control',
+		'studio_mixer_assign_scope',
+		'studio_mixer_solo_safe',
+		'studio_mixer_group_clutch',
+		'studio_mixer_meter',
+	],
 };
 const SHORTCUT_MERGE_PAIRS: ReadonlyArray<readonly [KeybindCommand, KeybindCommand]> = [
 	['message_reply_prev', 'message_reply_next'],
@@ -151,12 +174,25 @@ export function sortBySectionDisplayOrder(
 	return [...entries].sort((a, b) => indexFor(a.action) - indexFor(b.action));
 }
 
-export function chipsForDefaultEntry(i18n: I18n, entry: KeybindConfig): Array<string> {
+export function chipsForDefaultEntry(
+	i18n: I18n,
+	entry: KeybindConfig,
+	effectiveCombos?: ReadonlyArray<KeyCombo>,
+): Array<string> {
+	if (entry.shortcutDisplayText) {
+		return [entry.shortcutDisplayText];
+	}
 	if (entry.defaultsShortcutDisplayKind === 'any_key') {
 		return [i18n._(ANY_KEY_DESCRIPTOR)];
 	}
 	if (entry.defaultsShortcutDisplayKind === 'space_or_enter') {
 		return [...formatKeyComboParts(i18n, {key: ' '}), ...formatKeyComboParts(i18n, {key: 'Enter'})];
+	}
+	if (effectiveCombos) {
+		return effectiveCombos.flatMap((combo, index) => [
+			...(index > 0 ? ['/'] : []),
+			...formatKeyComboParts(i18n, combo),
+		]);
 	}
 	return entry.combo ? formatKeyComboParts(i18n, entry.combo) : [];
 }
@@ -185,10 +221,15 @@ export function normalizeQuery(query: string): string {
 	return query.trim().toLowerCase();
 }
 
-export function entryMatchesQuery(i18n: I18n, entry: KeybindConfig, normalized: string): boolean {
+export function entryMatchesQuery(
+	i18n: I18n,
+	entry: KeybindConfig,
+	normalized: string,
+	effectiveCombos?: ReadonlyArray<KeyCombo>,
+): boolean {
 	if (!normalized) return true;
 	if (entry.label.toLowerCase().includes(normalized)) return true;
-	const chips = chipsForDefaultEntry(i18n, entry);
+	const chips = chipsForDefaultEntry(i18n, entry, effectiveCombos);
 	for (const chip of chips) {
 		if (chip.toLowerCase().includes(normalized)) return true;
 	}
