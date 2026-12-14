@@ -703,7 +703,7 @@ function StudioMixerPanel() {
 
 	const panelWarnings: Array<string> = [
 		...(status?.silenceWarning?.silent ? [`無音です。入力を確認してください。${status.silenceWarning.message}`] : []),
-		...(status?.lastError ? [`エンジン停止。設定＞スタジオで状態を確認してください。${status.lastError}`] : []),
+		...(status?.lastError ? [`エンジン警告。設定＞スタジオで状態を確認してください。${status.lastError}`] : []),
 		...(error != null ? [error] : []),
 		...problems,
 		...(profile?.routes ?? []).flatMap((route) => {
