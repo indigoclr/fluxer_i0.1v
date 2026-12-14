@@ -36,7 +36,7 @@ than risk echoing the other party's voice back.
 ```json
 {"type":"ready","version":"0.1.0","platform":"windows"}
 {"type":"levels","voiceDb":-12.3,"liveLeftDb":-9.0,"liveRightDb":-9.1}
-{"type":"silence-warning","source":"daw-share","silent":true,"message":"..."}
+{"type":"silence-warning","source":"input-1","silent":true,"message":"..."}
 {"type":"latency","totalSamples":512,"totalMs":10.67,"slots":[{"slotId":"...","latencySamples":512,"failed":false}]}
 {"type":"load-failed","slotId":"...","reason":"..."}
 {"type":"plugin-crashed","slotId":"...","reason":"..."}
@@ -49,8 +49,8 @@ than risk echoing the other party's voice back.
 `'FXP1' | bus u8 | channels u8 | frames u16 LE | seq u32 LE | f32 LE samples`
 
 - bus 0: voice (mono, gate → VST3 chain → strip), 48 kHz
-- bus 1: live/mix (stereo, DAW/app capture → strip → bus → latency
-  compensation delay), 48 kHz
+- bus 1: live/mix (stereo, mixer input capture → own strip → bus →
+  latency compensation delay), 48 kHz
 
 Frames are 480 samples (10 ms). Underrun is zero-filled; the engine
 never blocks on capture.
@@ -60,13 +60,19 @@ never blocks on capture.
 - Mic: WASAPI shared capture (default or configured endpoint) →
   resample to 48 kHz stereo → gate (only built-in processor) → VST3
   chain (max 16, per-slot dry bypass) → voice strip → mono bus.
-- DAW Share: interface loopback input pair as WASAPI capture
-  (`asio-loopback`, channel pair selectable), render loopback
-  (`wasapi-loopback`), or WASAPI process loopback
-  (`wasapi-process-loopback`: target app incl. children, or system
-  audio excluding Fluxer's own process tree). ASIO-output DAWs are
-  inaudible to loopback — silence raises `silence-warning`, capture is
-  never faked. No virtual device/driver/admin/registry, ever.
+- Mixer inputs: `sources[]` kind `mixer-input` (`input-1`,
+  `input-2`, ...), each with its own strip, routes and capture:
+  interface loopback input pair as WASAPI capture
+  (`asio-loopback`, per-source `channelPairStart`), render
+  loopback (`wasapi-loopback`), or WASAPI process loopback
+  (`wasapi-process-loopback`: target app incl. children, own
+  process tree always excluded and revalidated). An unmigrated
+  profile's legacy `dawShare` selection is synthesized as
+  `input-1...` so capture is preserved. ASIO-output apps are
+  inaudible to loopback — aggregate silence over the captured
+  inputs raises `silence-warning` (reported under the first
+  captured source id), capture is never faked. Levels are per
+  source id. No virtual device/driver/admin/registry, ever.
 - Resampling: windowed-sinc to 48 kHz at the input; device rate
   changes re-initialize capture with backoff and follow the new rate.
 - Latency: per-slot `getLatencySamples` summed, reported via `latency`
@@ -97,8 +103,10 @@ The binary ships via electron-builder `extraResources` into
   sends (fixed; Pre/Post switching removed), send pan / follow-main-pan,
   bus-to-bus and bus-to-destination
   routes, master gain/mute/pan, Solo Safe. `levels` events include per-bus
-  `buses: [{busId,leftDb,rightDb,clip}]`. Extra DAW inputs (`daw-share-2`…)
-  mirror the `daw-share` send when they have no explicit route. The live
+  `buses: [{busId,leftDb,rightDb,clip}]`. Every mixer input owns
+  its strip and routes (no mirrored send or shared strip); an
+  input without a route stays silent, and the legacy empty route
+  table keeps voice→Voice / first mixer input→Live. The live
   PCM bus is shared: `fluxer-live` destination wins, `discord-bot` is the
   fallback (Discord adds its own trim in Electron; not an independent mix).
 - Feedback cap covers all mixer gain stages: total loop gain (route gains
