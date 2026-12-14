@@ -1,4 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+// GUI subsystem on Windows: this process owns VST3 editor windows and
+// vendor authorization popups. A console-subsystem engine spawned
+// with windowsHide (STARTF_USESHOWWINDOW + SW_HIDE) has that SW_HIDE
+// applied to its first ShowWindow, so editor windows were created
+// but never became visible. GUI subsystem = no console window ever,
+// stdio pipes (stdin commands / stderr events / stdout PCM) still
+// work exactly as before.
+#![cfg_attr(windows, windows_subsystem = "windows")]
 //! Fluxer Studio native audio engine (separate process).
 //!
 //! Protocol (see README.md in this crate):
@@ -167,6 +175,8 @@ fn scan_main(path: Option<&str>) -> i32 {
 #[derive(Clone)]
 struct EditorRequest { slot_id: String, action: String, always_on_top: bool, position: Option<(i32, i32)> }
 fn serve() {
+    #[cfg(windows)]
+    crate::vst3_windows::init_dpi_awareness();
     let events: EventSink = Arc::new(|value: serde_json::Value| {
         let stderr = std::io::stderr();
         let mut lock = stderr.lock();
@@ -449,10 +459,15 @@ fn audio_loop(
                             preloaded.remove(slot_id).map(|entry| (slot_id.clone(), entry))
                         })
                         .collect();
+                    let editor_keep: Vec<String> = pending_editors
+                        .iter()
+                        .cloned()
+                        .chain(chain.iter().filter(|slot| slot.plugin.as_ref().is_some_and(|plugin| plugin.has_editor())).map(|slot| slot.slot_id.clone()))
+                        .collect();
                     chain = rebuild_chain(
                         &config,
                         voice_needed,
-                        if voice_needed { None } else { Some(&pending_editors) },
+                        if voice_needed { None } else { Some(&editor_keep) },
                         &events,
                         std::mem::take(&mut chain),
                         &mut preloaded,
@@ -537,10 +552,15 @@ fn audio_loop(
             };
             if needed.is_empty() {
                 let mut preloaded = HashMap::new();
+                let editor_keep: Vec<String> = pending_editors
+                    .iter()
+                    .cloned()
+                    .chain(chain.iter().filter(|slot| slot.plugin.as_ref().is_some_and(|plugin| plugin.has_editor())).map(|slot| slot.slot_id.clone()))
+                    .collect();
                 chain = rebuild_chain(
                     &config,
                     voice_needed,
-                    if voice_needed { None } else { Some(&pending_editors) },
+                    if voice_needed { None } else { Some(&editor_keep) },
                     &events,
                     std::mem::take(&mut chain),
                     &mut preloaded,
@@ -642,8 +662,8 @@ fn audio_loop(
                                 // Already tried and failed: report
                                 // once instead of looping load/popup.
                                 events(serde_json::json!({
-                                    "type": "error", "slotId": slot_id,
-                                    "message": "editor load already failed for this plug-in; see the load error above (stage=editor-load)",
+                                    "type": "editor-failed", "slotId": slot_id, "stage": "editor-load",
+                                    "message": "editor failed (stage=editor-load): editor load already failed for this plug-in; see the load error above",
                                 }));
                                 continue;
                             }
@@ -661,8 +681,10 @@ fn audio_loop(
                     Some(plugin) => {
                         if let Err(error) = plugin.open_editor(request.always_on_top, request.position) {
                             events(serde_json::json!({
-                                "type": "error",
-                                "message": format!("editor for {slot_id}: {error}"),
+                                "type": "editor-failed",
+                                "slotId": slot_id,
+                                "stage": "ui-thread",
+                                "message": format!("editor failed (stage=ui-thread): {error}"),
                             }));
                         }
                     }
@@ -680,16 +702,19 @@ fn audio_loop(
                             _ => "plugin not loaded",
                         };
                         events(serde_json::json!({
-                            "type": "error",
+                            "type": "editor-failed",
                             "slotId": slot_id,
-                            "message": format!("editor for {slot_id}: {reason}"),
+                            "stage": "not-loaded",
+                            "message": format!("editor failed (stage=not-loaded): {reason}"),
                         }));
                     }
                     }
                 }
                 None => events(serde_json::json!({
-                    "type": "error",
-                    "message": format!("editor for unknown slot {slot_id}"),
+                    "type": "editor-failed",
+                    "slotId": slot_id,
+                    "stage": "unknown-slot",
+                    "message": format!("editor failed (stage=unknown-slot): editor for unknown slot {slot_id}"),
                 })),
             }
         }
