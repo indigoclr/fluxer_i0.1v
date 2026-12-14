@@ -24,8 +24,8 @@ Discord Bot送信を備えた完全機能ポータブル版を作る。
 
 対象プラットフォーム: **Windows優先**（x64 / arm64）で、Windows側を完成まで進める。
 **macOS／Linux版も作成予定**（2026-12-14 決定。Windows優先は継続し、他OSは予定として
-全対応できる設計にする。Linuxビルドはネイティブアドオン用システムライブラリ不足で
-失敗した段階で止まっており、macOSは署名・公証・実機検証が揃うまで配布対象にしない）。
+全対応できる設計にする。Linux CI run 49185003299はlibfido2-dev不足で失敗し、PACKAGING.md必須依存
+（libfido2/PipeWire/libudev/libclang/clang、wasm32ターゲット）をワークフローへ追加済み（再実行待ち。ubuntu-24.04使用のため成果物は24.04世代glibcが必要）、macOSは署名・公証・実機検証が揃うまで配布対象にしない）。
 
 OS別サポートマトリクス（2026-12-14、macOS／Linux作成予定。Windowsの合格を他OS対応済みと書かない）:
 
@@ -33,7 +33,7 @@ OS別サポートマトリクス（2026-12-14、macOS／Linux作成予定。Wind
 |---|---|---|---|---|
 | Windows x64/arm64 | 進行中 | CI成功実績あり | 実機再確認待ち | 未了 |
 | macOS | 作成予定（共通コア＋薄いプラットフォーム層、ScreenCaptureKit/CoreAudio、TCC権限） | 未着手 | 未着手 | 未了（署名・公証も未手配） |
-| Linux x64 | 実装済み（PipeWire/PulseAudioキャプチャ、monitorループバック、pw-recordアプリ出力・自ツリー除外、Linux VST3 .soホスト＋X11エディタ、Waylandポータル/X11画面共有は上流モジュール） | エンジン単体ビルド・テスト済み、CIワークフロー追加（未実行） | 未着手 | 未了（実デスクトップ音声・実プラグイン未検証） |
+| Linux x64 | 実装済み（PipeWire/PulseAudioキャプチャ、monitorループバック、pw-recordアプリ出力・自ツリー除外、Linux VST3 .soホスト＋X11エディタ、Waylandポータル/X11画面共有は上流モジュール） | エンジン単体ビルド・テスト済み、CI実行済み・依存不足で失敗→修正済み・再実行待ち | 未着手 | 未了（実デスクトップ音声・実プラグイン未検証） |
 
 共通方針: キャプチャ・デバイス列挙・権限・パス・パッケージングだけOS別に隔離し、能力クエリでUIが正直に適応する。設定・プラグインパスはポータブルフォルダ相対、ホスト登録なし。受け入れテストはOS毎に実施する。
 
@@ -628,7 +628,7 @@ SmartScreenの案内を `PORTABLE.md` に明記する。
 
 - CIはWindows x64 / arm64のみ（`.github/workflows/portable-release.yml`、手動実行）。
   Windows x64／arm64 ポータブルZIPのビルド成功を確認済み（未署名、約339MB／約337MB）。
-  Linuxは portable-linux ブランチ＋portable-linux.yml CI（tar.gzポータブル、AppImageは上流設定）で実装済みだがCI未実行・実機未検証、macOSは署名・公証要件のため現時点では対象外。
+  Linuxは portable-linux ブランチ＋portable-linux.yml CI（tar.gzポータブル、AppImageは上流設定）で実装済みだがCI再実行待ち・実機未検証、macOSは署名・公証要件のため現時点では対象外。
 - 成果物はポータブルZIP＋SHA-256。未署名でありSmartScreen警告が出る旨を案内する。
 - **CI追加手順（必須）**: portable-releaseワークフロー（mainブランチ）で
   electron-builder実行前に、対象アーキ毎に
