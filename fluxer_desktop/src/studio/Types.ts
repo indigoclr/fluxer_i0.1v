@@ -46,8 +46,19 @@ export interface ChannelStrip {
 	readonly gainDb: number;
 	readonly muted: boolean;
 	readonly solo: boolean;
-	/** -1 (full left) .. 0 (centre) .. 1 (full right). */
+	/** Mono pan / legacy stereo balance: -1..0..1. For stereo strips
+	 * with panLeft/panRight this is the preserved legacy balance trim
+	 * applied after the dual pans, so migrating an old profile (dual
+	 * defaults L100/R100) sounds identical and is reversible. */
 	readonly pan: number;
+	/** Dual pan (stereo only): L channel position -1 (L100)..1 (R100). */
+	readonly panLeft?: number;
+	/** Dual pan (stereo only): R channel position -1 (L100)..1 (R100). */
+	readonly panRight?: number;
+	/** Pan depth the legacy balance was migrated under (preserves
+	 * centre attenuation of old profiles); absent = 0 dB balance law
+	 * so new dual defaults L100/R100 are unity. */
+	readonly legacyPanDepthDb?: number;
 	readonly monitor: boolean;
 	readonly monitorGainDb: number;
 	readonly busAssignment: 'voice' | 'mix' | 'discord' | 'monitor';
@@ -88,7 +99,11 @@ export interface StereoBus {
 	readonly gainDb: number;
 	readonly muted: boolean;
 	readonly solo: boolean;
+	/** Legacy balance trim (see ChannelStrip.pan); dual pans below. */
 	readonly pan: number;
+	readonly panLeft?: number;
+	readonly panRight?: number;
+	readonly legacyPanDepthDb?: number;
 	/** Solo Safe: stays audible while other strips are soloed. */
 	readonly soloSafe?: boolean;
 	/** Legacy per-bus gate enable; ignored after gate-insert migration. */
@@ -623,7 +638,9 @@ export interface StudioSettings {
 	readonly panDepthDb?: number;
 	readonly masterGainDb: number;
 	readonly masterMuted: boolean;
-	/** -1 (full left) .. 0 (centre) .. 1 (full right). */
+	/** Legacy master balance trim. Pro Tools master faders have no pan
+	 * knob, so the mixer shows none; this value is preserved (sound
+	 * unchanged) and editable/resettable in Settings only. */
 	readonly masterPan: number;
 	/** Master Solo Safe: master stays audible while strips are soloed. */
 	readonly masterSoloSafe: boolean;
@@ -809,20 +826,20 @@ export function defaultStudioProfile(): StudioProfile {
 		trackName: '',
 		trackEnabled: true,
 	};
-	const liveBus: StereoBus = {id: 'live-bus', name: 'Live', gainDb: 0, muted: false, solo: false, pan: 0};
+	const liveBus: StereoBus = {id: 'live-bus', name: 'Live', gainDb: 0, muted: false, solo: false, pan: 0, panLeft: -1, panRight: 1};
 	const extraBuses: Array<StereoBus> = [
-		{id: 'voice-bus', name: '声', gainDb: 0, muted: false, solo: false, pan: 0},
-		{id: 'mix-bus', name: 'Mix', gainDb: 0, muted: false, solo: false, pan: 0},
-		{id: 'discord-bus', name: 'Discord', gainDb: 0, muted: false, solo: false, pan: 0},
-		{id: 'monitor-bus', name: 'モニター', gainDb: 0, muted: false, solo: false, pan: 0},
-		{id: 'record-bus', name: '録音', gainDb: 0, muted: false, solo: false, pan: 0},
+		{id: 'voice-bus', name: '声', gainDb: 0, muted: false, solo: false, pan: 0, panLeft: -1, panRight: 1},
+		{id: 'mix-bus', name: 'Mix', gainDb: 0, muted: false, solo: false, pan: 0, panLeft: -1, panRight: 1},
+		{id: 'discord-bus', name: 'Discord', gainDb: 0, muted: false, solo: false, pan: 0, panLeft: -1, panRight: 1},
+		{id: 'monitor-bus', name: 'モニター', gainDb: 0, muted: false, solo: false, pan: 0, panLeft: -1, panRight: 1},
+		{id: 'record-bus', name: '録音', gainDb: 0, muted: false, solo: false, pan: 0, panLeft: -1, panRight: 1},
 	];
 	return {
 		version: STUDIO_PROFILE_VERSION,
 		sources: [voiceMic, dawShare],
 		strips: [
 			{sourceId: voiceMic.id, gainDb: 0, muted: false, solo: false, pan: 0, monitor: false, monitorGainDb: 0, busAssignment: 'mix', preampPercent: 100, outputPreampPercent: 100},
-			{sourceId: dawShare.id, gainDb: 0, muted: false, solo: false, pan: 0, monitor: false, monitorGainDb: 0, busAssignment: 'mix', preampPercent: 100, outputPreampPercent: 100},
+			{sourceId: dawShare.id, gainDb: 0, muted: false, solo: false, pan: 0, panLeft: -1, panRight: 1, monitor: false, monitorGainDb: 0, busAssignment: 'mix', preampPercent: 100, outputPreampPercent: 100},
 		],
 		buses: [liveBus, ...extraBuses],
 		// Voice Mic goes to the Fluxer call only. DAW Share goes to the live
