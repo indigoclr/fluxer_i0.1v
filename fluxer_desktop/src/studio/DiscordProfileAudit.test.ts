@@ -88,9 +88,10 @@ describe('Discord/profile migration audit hardening', () => {
 		});
 		expect(migrated.sources[0]).toMatchObject({
 			kind: 'mixer-input', name: 'input-1', enabled: true, deviceId: null,
-			channelPairStart: 62, mono: false,
+			channelPairStart: 62,
 			targetProcessId: null, targetProcessName: null,
 		});
+		expect(migrated.sources[0]).not.toHaveProperty('mono');
 		expect(migrated.voiceFx.vst3Slots[0]?.stateBase64).toBeNull();
 		expect(migrated.voiceFx.vst3Slots[0]).not.toHaveProperty('builtinParams');
 		expect(migrated.settings.masterGainDb).toBe(0);
