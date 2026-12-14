@@ -130,6 +130,7 @@ interface StudioProfile {
 		mixerMeterMode?: 'pre' | 'post';
 		mixerPeakHold?: '3s' | 'infinite' | 'none';
 		mixerPanelHeightPx?: number;
+		mixerBottomCollapsed?: boolean;
 		audioShareEnabled?: boolean;
 		audioShareDestination?: 'fluxer' | 'discord' | 'both';
 		[key: string]: unknown;
@@ -771,7 +772,13 @@ function StudioMixerPanel() {
 						fillHeight
 						onEdit={edit}
 					/>
-					<p className={styles.note} data-flx="voice.mixer.meter-note">
+					<div className={styles.bottomArea} data-flx="voice.mixer.bottom-area">
+					<button type="button" className={styles.bottomToggle} aria-expanded={profile.settings.mixerBottomCollapsed === false} title="説明・詳細設定の表示切替（ストリップ優先、状態は保存されます）" onClick={() => edit((draft) => {draft.settings.mixerBottomCollapsed = draft.settings.mixerBottomCollapsed === false;}, true)} data-flx="voice.mixer.bottom-toggle">
+						{profile.settings.mixerBottomCollapsed === false ? '▾' : '▸'} 説明・詳細設定（ルーティング詳細／インサート説明）
+					</button>
+					{profile.settings.mixerBottomCollapsed === false && (
+					<div className={styles.bottomContent} data-flx="voice.mixer.bottom-content">
+<p className={styles.note} data-flx="voice.mixer.meter-note">
 						信号順序（直接入力＝声ストリップのみ）: 入力→入力プリアンプ→インサートチェーン（内蔵/VST3混在）→Preセンド→ミュート→フェーダー→Postセンド→出力プリアンプ→出力。音声処理（内蔵インサート＋VST3チェーン）は直接入力（声）専用で、DAW共有／アプリ音声／バス／マスターには処理チェーンも処理設定もありません（プリアンプ・フェーダー・パン・ミュート・ソロ・ルーティング・センド、マスターはトリムのみ）。プリアンプは入出力とも内蔵常設（入力/バスは両方、マスターは出力のみ）で、出力プリアンプはメイン出力のみをトリムし、センドレベルは変わりません。ゲートは常設ではなく直接入力専用チェーンの内蔵インサートです。声ストリップのインサート欄で内蔵ゲートを追加し、ドラッグ／Alt+上下キーで任意の位置へ並び替えます。メーターはエンジン計測の入力ソース別レベルです。ミキサー表示中は通話外でもモニターモードでキャプチャし（送信はしません）、入力・ルーティング変更は即時反映されます。マスターは右端に固定されます。
 					</p>
 					<details className={styles.section} data-flx="voice.mixer.routes">
@@ -856,10 +863,13 @@ function StudioMixerPanel() {
 							音声処理は直接入力（声）専用です。DAW共有／アプリ音声／バス／マスターにはインサートも処理設定もありません。ゲートは常設段ではなく、直接入力専用チェーンへ追加する内蔵ゲートです。声ストリップのインサート欄下のピッカーで「内蔵ゲート」を選んで追加し、スロットのドラッグまたはフォーカスしてAlt+↑／Alt+↓で任意の位置へ並び替えます（パラメータは保持されます）。内蔵4種はすべて「内蔵」表示でVST3ではなくレイテンシ0です。しきい値・アタック・ホールド・リリース・レンジの編集と開閉／GR表示は設定＞スタジオ＞直接入力（声）専用インサートチェーンの各段エディタで行います。合計レイテンシは並び替え・追加・削除のたびに再計算され、ヘッダーと各ストリップのエンジン行に表示されます。
 						</p>
 					</details>
+					</div>
+					)}
+					</div>
 				</div>
 			)}
 			<footer className={styles.footer} data-flx="voice.mixer.footer">
-				Ctrl+Shift+M: 表示/非表示 ・ Esc: 閉じる ・ 上端ドラッグ/上下キー: 高さ変更 ・ Alt+クリック: フェーダー0dB/パン中央/入出力プリアンプ100% ・ インサート並び替え（声ストリップのみ）: ドラッグ／Alt+↑↓ ・ Shift+ドラッグ: 微調整 ・ 変更は即時保存・エンジンへ反映されます
+				Ctrl+Shift+M: 表示/非表示 ・ Esc: 閉じる ・ 上端ドラッグ/上下キー: 高さ変更 ・ Alt+クリック: フェーダー0dB/パン中央/入出力プリアンプ100% ・ インサート: 空きクリックでプラグイン一覧／使用中クリックでメニュー／ダブルクリックでエディタ／ドラッグ・Alt+↑↓で並び替え（声のみ） ・ センド空きクリックで送り先一覧 ・ Shift+ドラッグ: 微調整 ・ 変更は即時保存・エンジンへ反映されます
 			</footer>
 		</aside>
 	);
