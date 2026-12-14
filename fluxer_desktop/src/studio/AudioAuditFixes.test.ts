@@ -20,31 +20,19 @@ describe('voiceSendMuted activity ownership', () => {
 	});
 });
 
-describe('output preamp in feedback cap (main assignment only)', () => {
-	it('counts the output preamp on a main-output loop leg, not on sends', () => {
+describe('input preamp max +12 dB; legacy output preamp ignored', () => {
+	it('caps loop gain with 398% input preamps; legacy output values add nothing', () => {
 		const buses = [
-			{id: 'a', gainDb: 12, preampPercent: 100, outputPreampPercent: 200},
-			{id: 'b', gainDb: 12, preampPercent: 100, outputPreampPercent: 200},
+			{id: 'a', gainDb: 12, preampPercent: 398, legacyOutputPreampPercent: 200},
+			{id: 'b', gainDb: 12, preampPercent: 398, legacyOutputPreampPercent: 0},
 		];
-		const mainLoop = [
+		const loop = [
 			{id: 'ab', fromId: 'a', toId: 'b', enabled: true, gainDb: 0, mainOutput: true},
 			{id: 'ba', fromId: 'b', toId: 'a', enabled: true, gainDb: 0},
 		];
-		const mainGains = effectiveRouteGainsDb(mainLoop, {strips: [], buses});
-		// Tap gains: a main leg +12 fader +6 output preamp, b send leg +12.
-		const mainTotal = (mainGains.get('ab') ?? 0) + 18 + (mainGains.get('ba') ?? 0) + 12;
-		expect(mainTotal).toBeLessThanOrEqual(FEEDBACK_LOOP_GAIN_CAP_DB + 0.01);
-
-		const sendLoop = [
-			{id: 'ab', fromId: 'a', toId: 'b', enabled: true, gainDb: 0},
-			{id: 'ba', fromId: 'b', toId: 'a', enabled: true, gainDb: 0},
-		];
-		const sendGains = effectiveRouteGainsDb(sendLoop, {strips: [], buses});
-		// No output preamp on sends: route gains alone meet the cap,
-		// i.e. they are capped less than the main-assignment loop.
-		const sendSum = (sendGains.get('ab') ?? 0) + (sendGains.get('ba') ?? 0);
-		const mainSum = (mainGains.get('ab') ?? 0) + (mainGains.get('ba') ?? 0);
-		expect(sendSum).toBeLessThanOrEqual(FEEDBACK_LOOP_GAIN_CAP_DB + 0.01);
-		expect(mainSum).toBeLessThan(sendSum - 5);
+		const gains = effectiveRouteGainsDb(loop, {strips: [], buses});
+		// Tap per leg: +12 dB input preamp (398%) +12 dB fader.
+		const total = (gains.get('ab') ?? 0) + 24 + (gains.get('ba') ?? 0) + 24;
+		expect(total).toBeLessThanOrEqual(FEEDBACK_LOOP_GAIN_CAP_DB + 0.01);
 	});
 });
