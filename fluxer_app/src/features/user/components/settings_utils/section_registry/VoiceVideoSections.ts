@@ -128,7 +128,7 @@ const VOICE_ENTRANCE_SOUND_DESCRIPTOR = msg({
 	comment: 'Settings search synonym. Used to match this term when the user types it in the settings search bar.',
 });
 const CONFIGURE_YOUR_CAMERA_SCREEN_SHARING_QUALITY_PREVIEWS_AND_DESCRIPTOR = msg({
-	message: 'Camera and share sources, scene, then quality.',
+	message: 'Camera and share sources, then quality.',
 	comment: 'Settings section description. One-line summary of what the settings section controls.',
 });
 const CHOOSE_WHETHER_JOINING_A_PEER_TO_PEER_CALL_DESCRIPTOR = msg({
