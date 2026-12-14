@@ -118,7 +118,7 @@ describe('parseEngineEvent editor diagnostics', () => {
 					tickLateMs: 1.5,
 					captureRingMs: 14,
 					captureRingMicMs: 8,
-					captureRingDawMs: 14,
+					captureRingInputMs: 14,
 					engineProcessMsMax: 2.5,
 				}),
 			),
@@ -127,7 +127,7 @@ describe('parseEngineEvent editor diagnostics', () => {
 			tickLateMs: 1.5,
 			captureRingMs: 14,
 			captureRingMicMs: 8,
-			captureRingDawMs: 14,
+			captureRingInputMs: 14,
 			engineProcessMsMax: 2.5,
 		});
 	});
@@ -178,7 +178,7 @@ describe('parseEngineEvent contract preservation', () => {
 			tickLateMs: 2.5,
 			captureRingMs: 7.5,
 			captureRingMicMs: 4,
-			captureRingDawMs: 7.5,
+			captureRingInputMs: 7.5,
 			engineProcessMsMax: 1.25,
 		});
 		const meterOnly = mergeLevelsDiagnostics(withDiagnostics, {
@@ -192,7 +192,7 @@ describe('parseEngineEvent contract preservation', () => {
 		expect(meterOnly.tickLateMs).toBe(2.5);
 		expect(meterOnly.captureRingMs).toBe(7.5);
 		expect(meterOnly.captureRingMicMs).toBe(4);
-		expect(meterOnly.captureRingDawMs).toBe(7.5);
+		expect(meterOnly.captureRingInputMs).toBe(7.5);
 		expect(meterOnly.engineProcessMsMax).toBe(1.25);
 		const refreshed = mergeLevelsDiagnostics(meterOnly, {
 			voiceDb: -6,
