@@ -30,6 +30,22 @@
  */
 
 import styles from '@app/features/voice/components/mixer/ChannelStrip.module.css';
+import {
+	INSERT_CHAIN_CAPACITY,
+	insertSlotDisplayCount,
+	sendSlotDisplayCount,
+} from '@app/features/voice/components/mixer/MixerHistory';
+
+export {
+	HISTORY_COALESCE_MS,
+	historyCoalesceKey,
+	INSERT_CHAIN_CAPACITY,
+	INSERT_SLOT_COUNT,
+	insertSlotDisplayCount,
+	ProfileHistory,
+	sendSlotDisplayCount,
+	shouldRecordHistory,
+} from '@app/features/voice/components/mixer/MixerHistory';
 import {clsx} from 'clsx';
 import type {
 	KeyboardEvent as ReactKeyboardEvent,
@@ -167,22 +183,6 @@ export interface MixerLevels {
 }
 
 export type MixerEdit<P> = (mutate: (draft: P) => void, immediate?: boolean) => void;
-
-/** Reversibility: bounded undo/redo history of whole-profile snapshots.
- *  Every mixer/profile operation (track reorder/off/colour/rename,
- *  insert remove/replace/bypass/deactivate, send remove, routing,
- *  height/bottom fold, settings) goes through edit/update, so one
- *  snapshot history makes all of them undoable/redoable. */
-export class ProfileHistory<T> {
-	private past: Array<T> = [];
-	private future: Array<T> = [];
-	constructor(private readonly cap = 50) {}
-	push(previous: T): void { this.past.push(previous); if (this.past.length > this.cap) this.past.shift(); this.future = []; }
-	undo(current: T): T | null { const prev = this.past.pop(); if (prev == null) return null; this.future.push(current); return prev; }
-	redo(current: T): T | null { const next = this.future.pop(); if (next == null) return null; this.past.push(current); return next; }
-	get canUndo(): boolean { return this.past.length > 0; }
-	get canRedo(): boolean { return this.future.length > 0; }
-}
 
 const DESTINATION_LABELS: Record<string, string> = {
 	'fluxer-voice': 'Fluxer通話',
@@ -626,6 +626,7 @@ function PanKnob({
 }) {
 	const knobRef = useRef<HTMLDivElement | null>(null);
 	const [panText, setPanText] = useState<string | null>(null);
+	const panCancelledRef = useRef(false);
 	const dragRef = useRef<{startY: number; startValue: number} | null>(null);
 	const valueRef = useRef(value);
 	valueRef.current = value;
@@ -702,7 +703,7 @@ function PanKnob({
 				/>
 			</div>
 			{panText != null ? (
-				<input autoFocus type="text" inputMode="decimal" className={styles.gainReadout} aria-label={`${label} 数値入力（-100〜100、Cで中央）`} value={panText} onChange={(e) => setPanText(e.target.value)} onBlur={() => {const t = panText.trim().toLowerCase(); if (t === 'c') onChange(0); else {const v = Number.parseFloat(t.replace(/^[lr]/, '')); if (Number.isFinite(v)) onChange(clamp((t.startsWith('l') ? -Math.abs(v) : t.startsWith('r') ? Math.abs(v) : v) / 100, -1, 1));} setPanText(null);}} onKeyDown={(e) => {if (e.key === 'Enter') (e.target as HTMLInputElement).blur(); if (e.key === 'Escape') setPanText(null);}} data-flx="voice.mixer.strip.pan-input" />
+				<input autoFocus type="text" inputMode="decimal" className={styles.gainReadout} aria-label={`${label} 数値入力（-100〜100、Cで中央）`} value={panText} onChange={(e) => setPanText(e.target.value)} onBlur={() => {if (panCancelledRef.current) {panCancelledRef.current = false; setPanText(null); return;} const t = panText.trim().toLowerCase(); if (t === 'c') onChange(0); else {const v = Number.parseFloat(t.replace(/^[lr]/, '')); if (Number.isFinite(v)) onChange(clamp((t.startsWith('l') ? -Math.abs(v) : t.startsWith('r') ? Math.abs(v) : v) / 100, -1, 1));} setPanText(null);}} onKeyDown={(e) => {if (e.key === 'Enter') (e.target as HTMLInputElement).blur(); if (e.key === 'Escape') {panCancelledRef.current = true; (e.target as HTMLInputElement).blur();}}} data-flx="voice.mixer.strip.pan-input" />
 			) : (
 				<button type="button" className={styles.panReadout} title="ダブルクリックで数値入力" onDoubleClick={() => setPanText(String(Math.round(value * 100)))} data-flx="voice.mixer.strip.pan-readout">{formatPan(value)}</button>
 			)}
@@ -733,6 +734,7 @@ function PreampControl({
 }) {
 	const knobRef = useRef<HTMLDivElement | null>(null);
 	const [percentText, setPercentText] = useState<string | null>(null);
+	const percentCancelledRef = useRef(false);
 	const dragRef = useRef<{startY: number; startPercent: number} | null>(null);
 	const valueRef = useRef(percent);
 	valueRef.current = percent;
@@ -824,7 +826,7 @@ function PreampControl({
 					/>
 				</div>
 				{percentText != null ? (
-					<input autoFocus type="text" inputMode="decimal" className={styles.gainReadout} aria-label={`${label} 数値入力（0〜200%）`} value={percentText} onChange={(e) => setPercentText(e.target.value)} onBlur={() => {const v = Number.parseFloat(percentText); if (Number.isFinite(v)) onChange(clamp(Math.round(v), 0, 200)); setPercentText(null);}} onKeyDown={(e) => {if (e.key === 'Enter') (e.target as HTMLInputElement).blur(); if (e.key === 'Escape') setPercentText(null);}} data-flx="voice.mixer.strip.preamp-input" />
+					<input autoFocus type="text" inputMode="decimal" className={styles.gainReadout} aria-label={`${label} 数値入力（0〜200%）`} value={percentText} onChange={(e) => setPercentText(e.target.value)} onBlur={() => {if (percentCancelledRef.current) {percentCancelledRef.current = false; setPercentText(null); return;} const v = Number.parseFloat(percentText); if (Number.isFinite(v)) onChange(clamp(Math.round(v), 0, 200)); setPercentText(null);}} onKeyDown={(e) => {if (e.key === 'Enter') (e.target as HTMLInputElement).blur(); if (e.key === 'Escape') {percentCancelledRef.current = true; (e.target as HTMLInputElement).blur();}}} data-flx="voice.mixer.strip.preamp-input" />
 				) : (
 				<button type="button" className={styles.preampReadout} title="ダブルクリックで数値入力" onDoubleClick={() => setPercentText(String(clamped))} data-flx="voice.mixer.strip.preamp-readout">
 					<span className={styles.preampPercent} data-flx="voice.mixer.strip.preamp-percent">
@@ -1052,14 +1054,12 @@ export interface ChannelStripProps {
 const BANK_LETTERS = 'ABCDEFGHIJKLMNOPQRST';
 export const TRACK_COLORS = ['#2fbfa5','#4a90d9','#9b6dd6','#d94a7a','#d94a4a','#d97a2b','#d9a441','#7ab648','#4ab6c9','#8a8f98'] as const;
 
-/** Ten insert slots A-J shown from the start (Pro Tools); chain capacity is 16, slots 11+ reachable by scrolling the insert area. */
-export const INSERT_SLOT_COUNT = 10;
-export const INSERT_CHAIN_CAPACITY = 16;
 
 export function ChannelStrip(props: ChannelStripProps) {
 	const [openSendId, setOpenSendId] = useState<string | null>(null);
 	const [anchor, setAnchor] = useState<{x: number; y: number}>({x: 0, y: 0});
 	const [gainText, setGainText] = useState<string | null>(null);
+	const gainCancelledRef = useRef(false);
 	const [insertPicker, setInsertPicker] = useState<{index: number; mode: 'insert' | 'replace'; x: number; y: number} | null>(null);
 	const [insertMenu, setInsertMenu] = useState<{index: number; x: number; y: number} | null>(null);
 	const [sendPicker, setSendPicker] = useState<{x: number; y: number; replaceRouteId?: string} | null>(null);
@@ -1067,6 +1067,7 @@ export function ChannelStrip(props: ChannelStripProps) {
 	const [pluginQuery, setPluginQuery] = useState('');
 	const [colorOpen, setColorOpen] = useState(false);
 	const [renameText, setRenameText] = useState<string | null>(null);
+	const renameCancelledRef = useRef(false);
 	const [shellFilter, setShellFilter] = useState<string | null>(null);
 	const anchorFor = (el: HTMLElement, width: number, height: number) => {
 		const rect = el.getBoundingClientRect();
@@ -1102,6 +1103,7 @@ export function ChannelStrip(props: ChannelStripProps) {
 	};
 
 	const commitGainText = () => {
+		if (gainCancelledRef.current) {gainCancelledRef.current = false; setGainText(null); return;}
 		if (gainText == null) return;
 		const text = gainText.trim().toLowerCase();
 		if (text === '-inf' || text === '-∞' || text === 'inf') props.onGainChange(-60);
@@ -1124,7 +1126,11 @@ export function ChannelStrip(props: ChannelStripProps) {
 			aria-label={`${props.name}（${props.typeLabel}）`}
 			data-flx="voice.mixer.strip"
 		>
-			<button type="button" className={styles.colorBar} style={props.trackColor ? {background: props.trackColor} : undefined} title={props.onTrackColorChange ? 'トラック色を変更' : undefined} aria-label={`${props.name} トラック色`} disabled={props.onTrackColorChange == null} onClick={() => setColorOpen((v) => !v)} data-flx="voice.mixer.strip.color-bar" />
+			{props.onTrackColorChange != null ? (
+				<button type="button" className={styles.colorBar} style={props.trackColor ? {background: props.trackColor} : undefined} title="トラック色を変更" aria-label={`${props.name} トラック色を変更`} aria-expanded={colorOpen} onClick={() => setColorOpen((v) => !v)} onKeyDown={(e) => {if (e.key === 'Escape') setColorOpen(false);}} data-flx="voice.mixer.strip.color-bar" />
+			) : (
+				<span className={styles.colorBar} style={props.trackColor ? {background: props.trackColor} : undefined} aria-hidden="true" data-flx="voice.mixer.strip.color-bar" />
+			)}
 			{colorOpen && props.onTrackColorChange != null && (
 				<div className={styles.colorPalette} role="dialog" aria-label="トラック色" data-flx="voice.mixer.strip.color-palette">
 					{TRACK_COLORS.map((c) => <button key={c} type="button" className={styles.colorSwatch} style={{background: c}} aria-label={`色 ${c}`} aria-pressed={props.trackColor === c} onClick={() => {props.onTrackColorChange?.(c); setColorOpen(false);}} data-flx="voice.mixer.strip.color-swatch" />)}
@@ -1245,9 +1251,9 @@ export function ChannelStrip(props: ChannelStripProps) {
 											props.onReorderInsert(index, index + (event.key === 'ArrowUp' ? -1 : 1));
 										} else if (event.key === 'Delete' || event.key === 'Backspace') {
 											event.preventDefault(); props.onRemoveInsert?.(index);
-										} else if (event.key.toLowerCase() === 'b') {
+										} else if (!event.ctrlKey && !event.metaKey && !event.altKey && event.key.toLowerCase() === 'b') {
 											event.preventDefault(); insert.onToggle?.();
-										} else if (event.key.toLowerCase() === 'i') {
+										} else if (!event.ctrlKey && !event.metaKey && !event.altKey && event.key.toLowerCase() === 'i') {
 											event.preventDefault(); insert.onToggleActive?.();
 										} else if (event.key === 'Enter') {
 											event.preventDefault(); props.onOpenInsertEditor?.(index);
@@ -1259,8 +1265,7 @@ export function ChannelStrip(props: ChannelStripProps) {
 										if (event.ctrlKey || event.metaKey) {insert.onToggle?.(); return;}
 										setInsertMenu(null); props.onOpenInsertEditor?.(index);
 									}}
-									onDoubleClick={(event) => {event.preventDefault();}}
-									onContextMenu={(event) => {event.preventDefault(); setInsertPicker(null); setInsertMenu({index, x: clamp(event.clientX, 8, Math.max(8, window.innerWidth - 232)), y: clamp(event.clientY, 8, Math.max(8, window.innerHeight - 308))});}}
+										onContextMenu={(event) => {event.preventDefault(); setInsertPicker(null); setInsertMenu({index, x: clamp(event.clientX, 8, Math.max(8, window.innerWidth - 232)), y: clamp(event.clientY, 8, Math.max(8, window.innerHeight - 308))});}}
 									data-flx="voice.mixer.strip.insert"
 								>
 									<span className={styles.slotLetter} data-flx="voice.mixer.strip.slot-letter">{letter}</span>
@@ -1274,7 +1279,7 @@ export function ChannelStrip(props: ChannelStripProps) {
 										<span className={styles.slotState} data-flx="voice.mixer.strip.slot-state">BYP</span>
 									)}
 									<span data-insert-selector="" className={styles.slotState} title="セレクタ（No Insert／置き換え／バイパス／無効化）" data-flx="voice.mixer.strip.insert-selector">▾</span>
-										<span role="button" tabIndex={-1} className={styles.slotRemove} title={`${insert.label} を削除（デインサート）`} aria-label={`${insert.label} を削除`} onClick={(event) => {event.stopPropagation(); props.onRemoveInsert?.(index);}} onDoubleClick={(event) => event.stopPropagation()} data-flx="voice.mixer.strip.insert-remove">×</span>
+										<span aria-hidden="true" className={styles.slotRemove} title={`${insert.label} を削除（デインサート、キーボードはDelete）`} onClick={(event) => {event.stopPropagation(); props.onRemoveInsert?.(index);}} data-flx="voice.mixer.strip.insert-remove">×</span>
 								</button>
 							);
 						})}
@@ -1513,6 +1518,7 @@ export function ChannelStrip(props: ChannelStripProps) {
 						onBlur={commitGainText}
 						onKeyDown={(event) => {
 							if (event.key === 'Enter') (event.target as HTMLInputElement).blur();
+							if (event.key === 'Escape') {gainCancelledRef.current = true; (event.target as HTMLInputElement).blur();}
 						}}
 						data-flx="voice.mixer.strip.gain-readout"
 					/>
@@ -1598,11 +1604,17 @@ export function ChannelStrip(props: ChannelStripProps) {
 			</div>
 
 			{renameText != null ? (
-				<input autoFocus className={styles.renameInput} aria-label="トラック名" value={renameText} onChange={(e) => setRenameText(e.target.value)} onBlur={() => {const n = renameText.trim(); if (n) props.onRename?.(n); setRenameText(null);}} onKeyDown={(e) => {if (e.key === 'Enter') (e.target as HTMLInputElement).blur(); if (e.key === 'Escape') setRenameText(null);}} data-flx="voice.mixer.strip.rename" />
+				<input autoFocus className={styles.renameInput} aria-label="トラック名" value={renameText} onChange={(e) => setRenameText(e.target.value)} onBlur={() => {const n = renameText.trim(); if (n && !renameCancelledRef.current) props.onRename?.(n); renameCancelledRef.current = false; setRenameText(null);}} onKeyDown={(e) => {if (e.key === 'Enter') (e.target as HTMLInputElement).blur(); if (e.key === 'Escape') {renameCancelledRef.current = true; (e.target as HTMLInputElement).blur();}}} data-flx="voice.mixer.strip.rename" />
 			) : (
-				<button type="button" className={styles.trackName} style={props.trackColor ? {borderTop: `0.1875rem solid ${props.trackColor}`} : undefined} title={`${props.name}${props.onRename ? '（ダブルクリックで改名）' : ''}${props.onMoveTrack ? ' Alt+左右で並び替え' : ''}`} onDoubleClick={() => {if (props.onRename) setRenameText(props.name);}} onKeyDown={(e) => {if (e.altKey && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {e.preventDefault(); props.onMoveTrack?.(e.key === 'ArrowLeft' ? -1 : 1);} if (e.key === 'F2' && props.onRename) setRenameText(props.name);}} data-flx="voice.mixer.strip.track-name">
-					{props.name}
-				</button>
+				props.onRename == null && props.onMoveTrack == null ? (
+					<span className={styles.trackName} style={props.trackColor ? {borderTop: `0.1875rem solid ${props.trackColor}`} : undefined} title={props.name} data-flx="voice.mixer.strip.track-name">
+						{props.name}
+					</span>
+				) : (
+					<button type="button" className={styles.trackName} style={props.trackColor ? {borderTop: `0.1875rem solid ${props.trackColor}`} : undefined} title={`${props.name}${props.onRename ? '（ダブルクリック/F2で改名）' : ''}${props.onMoveTrack ? ' Alt+左右で並び替え' : ''}`} onDoubleClick={() => {if (props.onRename) setRenameText(props.name);}} onKeyDown={(e) => {if (e.altKey && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {e.preventDefault(); props.onMoveTrack?.(e.key === 'ArrowLeft' ? -1 : 1);} if (e.key === 'F2' && props.onRename) setRenameText(props.name);}} data-flx="voice.mixer.strip.track-name">
+						{props.name}
+					</button>
+				)
 			)}
 
 
@@ -1611,12 +1623,13 @@ export function ChannelStrip(props: ChannelStripProps) {
 					<button type="button" className={styles.popoverBackdrop} aria-label="プラグイン一覧を閉じる" onClick={() => setInsertPicker(null)} data-flx="voice.mixer.strip.insert-picker-backdrop" />
 					<div className={styles.pluginPicker} role="dialog" aria-label={`インサート ${BANK_LETTERS[insertPicker.index] ?? ''} プラグイン一覧`} style={{left: insertPicker.x, top: insertPicker.y}} onKeyDown={(e) => {if (e.key === 'Escape') setInsertPicker(null);}} data-flx="voice.mixer.strip.insert-picker">
 						<div className={styles.popoverTitle}>{insertPicker.mode === 'replace' ? 'プラグインを置き換え' : `インサート ${BANK_LETTERS[insertPicker.index] ?? ''} に追加`}</div>
-						<input autoFocus type="search" className={styles.pluginSearch} placeholder="プラグインを検索…" aria-label="プラグインを検索" value={pluginQuery} onChange={(e) => setPluginQuery(e.target.value)} data-flx="voice.mixer.strip.insert-picker-search" />
 						{insertPicker.mode === 'replace' && <button type="button" className={clsx(styles.menuItem, styles.menuItemDanger)} onClick={() => {props.onRemoveInsert?.(insertPicker.index); setInsertPicker(null);}} data-flx="voice.mixer.strip.no-insert">No Insert（デインサート）</button>}
+						{shellFilter != null && <button type="button" className={styles.menuItem} onClick={() => setShellFilter(null)} data-flx="voice.mixer.strip.shell-back">← 全プラグインに戻る（WaveShell内を表示中）</button>}
+						<input autoFocus type="search" className={styles.pluginSearch} placeholder="プラグインを検索…" aria-label="プラグインを検索" value={pluginQuery} onChange={(e) => setPluginQuery(e.target.value)} data-flx="voice.mixer.strip.insert-picker-search" />
 						<div className={styles.pluginList} role="listbox" aria-label="プラグイン">
 							{(() => {
 								const q = pluginQuery.trim().toLowerCase();
-								const choices = (props.pluginChoices ?? []).filter((c) => (shellFilter == null || c.groupKey === shellFilter || c.isShellGroup) && (q === '' || `${c.name} ${c.category} ${c.badge ?? ''}`.toLowerCase().includes(q)));
+								const choices = (props.pluginChoices ?? []).filter((c) => (shellFilter == null || (c.groupKey === shellFilter && !c.isShellGroup)) && (q === '' || `${c.name} ${c.category} ${c.badge ?? ''}`.toLowerCase().includes(q)));
 								if (choices.length === 0) return <p className={styles.stateLine}>{props.pluginCatalogLoading ? 'VST3をスキャン中…' : '該当するプラグインがありません。↻スキャンするか、設定＞スタジオでフォルダを指定してください。'}</p>;
 								let lastCategory = '';
 								return choices.map((choice) => {
@@ -1650,15 +1663,15 @@ export function ChannelStrip(props: ChannelStripProps) {
 				<>
 					<button type="button" className={styles.popoverBackdrop} aria-label="インサートメニューを閉じる" onClick={() => setInsertMenu(null)} data-flx="voice.mixer.strip.insert-menu-backdrop" />
 					<div className={styles.slotMenu} role="menu" aria-label={`${props.inserts[insertMenu.index]?.label} メニュー`} style={{left: insertMenu.x, top: insertMenu.y}} onKeyDown={(e) => {if (e.key === 'Escape') setInsertMenu(null);}} data-flx="voice.mixer.strip.insert-menu">
-						{props.inserts[insertMenu.index]?.inactive && <div className={styles.stateLine}>無効化中（アンロード済み・CPU解放、設定保持）</div>}
 						<button type="button" role="menuitem" className={clsx(styles.menuItem, styles.menuItemDanger)} autoFocus onClick={() => {props.onRemoveInsert?.(insertMenu.index); setInsertMenu(null);}}>No Insert（デインサート）</button>
+						{props.inserts[insertMenu.index]?.inactive && <div className={styles.stateLine}>無効化中（アンロード済み・CPU解放、設定保持）</div>}
 						<button type="button" role="menuitem" className={styles.menuItem} onClick={() => {props.onOpenInsertEditor?.(insertMenu.index); setInsertMenu(null);}}>エディタを開く</button>
 						<button type="button" role="menuitem" className={styles.menuItem} onClick={() => {props.inserts[insertMenu.index]?.onToggle?.(); setInsertMenu(null);}}>{props.inserts[insertMenu.index]?.bypassed ? 'バイパス解除' : 'バイパス'}</button>
 						<button type="button" role="menuitem" className={styles.menuItem} onClick={() => {props.inserts[insertMenu.index]?.onToggleActive?.(); setInsertMenu(null);}}>{props.inserts[insertMenu.index]?.inactive ? '有効化（再ロード）' : '無効化（アンロード・CPU解放）'}</button>
 						<button type="button" role="menuitem" className={styles.menuItem} onClick={(e) => openInsertPicker(insertMenu.index, 'replace', e.currentTarget)}>置き換え…</button>
 						<button type="button" role="menuitem" className={styles.menuItem} disabled={props.insertAddDisabled} title={props.insertAddDisabled ? '最大16段までです' : undefined} onClick={() => {props.onDuplicateInsert?.(insertMenu.index); setInsertMenu(null);}}>複製</button>
 						<button type="button" role="menuitem" className={styles.menuItem} disabled={insertMenu.index <= 0} onClick={() => {props.onReorderInsert?.(insertMenu.index, insertMenu.index - 1); setInsertMenu(null);}}>上へ移動</button>
-						<button type="button" role="menuitem" className={styles.menuItem} onClick={() => {props.onReorderInsert?.(insertMenu.index, insertMenu.index + 1); setInsertMenu(null);}}>下へ移動</button>
+						<button type="button" role="menuitem" className={styles.menuItem} disabled={props.inserts[insertMenu.index + 1] == null || props.inserts[insertMenu.index + 1]?.empty === true} onClick={() => {props.onReorderInsert?.(insertMenu.index, insertMenu.index + 1); setInsertMenu(null);}}>下へ移動</button>
 						<button type="button" role="menuitem" className={clsx(styles.menuItem, styles.menuItemDanger)} onClick={() => {props.onRemoveInsert?.(insertMenu.index); setInsertMenu(null);}}>削除（デインサート）</button>
 					</div>
 				</>
@@ -1667,7 +1680,8 @@ export function ChannelStrip(props: ChannelStripProps) {
 				<>
 					<button type="button" className={styles.popoverBackdrop} aria-label="送り先一覧を閉じる" onClick={() => setSendPicker(null)} data-flx="voice.mixer.strip.send-picker-backdrop" />
 					<div className={styles.slotMenu} role="dialog" aria-label="センド送り先一覧" style={{left: sendPicker.x, top: sendPicker.y, width: '16rem'}} onKeyDown={(e) => {if (e.key === 'Escape') setSendPicker(null);}} data-flx="voice.mixer.strip.send-picker">
-						<div className={styles.popoverTitle}>センド送り先（新規は -∞）</div>
+						<div className={styles.popoverTitle}>{sendPicker.replaceRouteId != null ? 'センド送り先を変更' : 'センド送り先（新規は -∞）'}</div>
+						{sendPicker.replaceRouteId != null && <button type="button" className={clsx(styles.menuItem, styles.menuItemDanger)} onClick={() => {props.onDeleteSend?.(sendPicker.replaceRouteId as string); setSendPicker(null);}} data-flx="voice.mixer.strip.no-send">No Send（センド削除）</button>}
 						{props.sendDestinations.length === 0 && <p className={styles.stateLine}>送り先がありません。</p>}
 						{props.sendDestinations.map((dest) => (
 							<button key={dest.id} type="button" className={styles.menuItem} disabled={dest.disabled} title={dest.loopPath != null ? `フィードバック循環: ${dest.loopPath}（割当保持・実効ゲイン上限${FEEDBACK_LOOP_GAIN_CAP_DB}dB）` : dest.reason === 'exists' ? '設定済み' : dest.name} onClick={() => {if (sendPicker.replaceRouteId != null) props.onReplaceSend?.(sendPicker.replaceRouteId, dest.id); else props.onAddSend?.(dest.id); setSendPicker(null);}} data-flx="voice.mixer.strip.send-picker-item">
@@ -1717,19 +1731,12 @@ export function ChannelStrip(props: ChannelStripProps) {
 							<div className={styles.popoverFader} data-flx="voice.mixer.strip.send-popover-fader">
 								<VerticalFader
 									compact
-									valueDb={openSend.effectiveGainDb ?? openSend.gainDb}
+									valueDb={openSend.gainDb}
 									label={`${openSend.destName} センドレベル`}
-									onChange={(gainDb) =>
-										props.onSendChange?.(openSend.routeId, {
-											gainDb:
-												openSend.loopPath != null
-													? Math.min(gainDb, FEEDBACK_LOOP_GAIN_CAP_DB)
-													: gainDb,
-										})
-									}
+									onChange={(gainDb) => props.onSendChange?.(openSend.routeId, {gainDb})}
 								/>
 								<span className={styles.popoverReadout} data-flx="voice.mixer.strip.send-popover-readout">
-									{formatDb(openSend.effectiveGainDb ?? openSend.gainDb)} dB
+									{formatDb(openSend.gainDb)} dB{openSend.loopPath != null ? `（実効 ${formatDb(openSend.effectiveGainDb ?? openSend.gainDb)} dB）` : ''}
 								</span>
 							</div>
 							<div className={styles.popoverControls} data-flx="voice.mixer.strip.send-popover-controls">
@@ -1865,7 +1872,8 @@ export function ChannelStrip(props: ChannelStripProps) {
 }
 
 // ---------------------------------------------------------------------------
-// Header view controls (Mix Window Views style, persisted in settings)
+// Header view controls (persisted in settings). No section-visibility
+// toggles: every strip section is always shown (bank scrolls instead).
 // ---------------------------------------------------------------------------
 
 export function MixerViewControls<P extends MixerProfileLike>({
@@ -1895,7 +1903,6 @@ export function MixerViewControls<P extends MixerProfileLike>({
 	const meterMode = settings.mixerMeterMode ?? 'post';
 	return (
 		<div className={styles.viewControls} aria-label="ミキサー表示設定" data-flx="voice.mixer.view-controls">
-			{toggle('インサート（声専用）', settings.mixerShowInserts !== false, {mixerShowInserts: settings.mixerShowInserts === false}, '直接入力（声）ストリップのインサート欄のみ表示切替。DAW共有／アプリ音声／バス／マスターにインサートはありません')}
 			{toggle(settings.mixerNarrow ? 'Narrow' : 'Wide', settings.mixerNarrow === true, {mixerNarrow: settings.mixerNarrow !== true}, 'ストリップ幅 Wide/Narrow 切替')}
 			<span className={styles.viewGroup} data-flx="voice.mixer.view-meter-mode">
 				<span className={styles.viewLabel} data-flx="voice.mixer.view-label">メーター</span>
@@ -2146,33 +2153,57 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 	const blacklist = new Set((profile.vst3Blacklist ?? []).map((x) => x.toLowerCase()));
 	const isBlacklisted = (pl: FoundPluginLike) => {
 		const base = pl.path.split(/[\\/]/).pop()?.toLowerCase() ?? '';
-		return pl.classId != null && (blacklist.has(`${pl.classId}|${base}`.toLowerCase()) || blacklist.has(pl.classId.toLowerCase()));
+		// Per-plugin keys (classId|module, legacy classId) plus legacy
+		// whole-path entries for non-shell plugins. One crashed Waves
+		// plugin never blacklists the whole shell.
+		return (
+			(pl.classId != null &&
+				(blacklist.has(`${pl.classId}|${base}`.toLowerCase()) ||
+					blacklist.has(pl.classId.toLowerCase()))) ||
+			blacklist.has(pl.path.toLowerCase())
+		);
 	};
-	const shellModules = [...new Set(pluginCatalog.filter((pl) => pl.isWaveShell).map((pl) => pl.moduleName ?? pl.path.split(/[\\/]/).pop() ?? 'WaveShell'))];
+	// Shell groups are per module FILE (path), not per display name:
+	// two WaveShell versions must not merge into one picker group.
+	const shellModules = [
+		...new Map(
+			pluginCatalog
+				.filter((pl) => pl.isWaveShell && pl.classId != null)
+				.map((pl) => [pl.path, pl.moduleName ?? pl.path.split(/[\\/]/).pop() ?? 'WaveShell']),
+		).entries(),
+	];
+	const pluginChoiceId = (pl: FoundPluginLike) => `vst3:${pl.path}|${pl.classId ?? ''}`;
 	const pluginChoices: Array<MixerPluginChoice> = [
 		...(Object.keys(BUILTIN_INSERT_NAMES) as Array<BuiltinInsertKind>).map((kind) => ({id: `builtin:${kind}`, name: BUILTIN_INSERT_NAMES[kind], category: '内蔵（レイテンシ0）', badge: '内蔵'})),
-		...shellModules.map((mod) => ({id: `shellgroup:${mod}`, name: `${mod}（WaveShellファイル）から選ぶ…`, category: 'WaveShell', badge: 'シェル', isShellGroup: true, groupKey: mod})),
-		...pluginCatalog.map((pl, i) => {
-			const mod = pl.moduleName ?? pl.path.split(/[\\/]/).pop() ?? '';
-			const genericShell = pl.isWaveShell === true && pl.classId == null;
-			return {
-				id: `vst3:${i}`,
-				name: pl.name,
-				category: pl.isWaveShell ? `WaveShell: ${mod}` : (pl.category ?? 'VST3'),
-				badge: pl.isWaveShell ? 'WaveShell' : 'VST3',
-				groupKey: pl.isWaveShell ? mod : undefined,
-				disabled: genericShell || isBlacklisted(pl) || pl.scanError != null,
-				reason: genericShell ? 'WaveShellファイル自体は挿入できません。上の「WaveShellファイルから選ぶ」で個別プラグインを選んでください' : isBlacklisted(pl) ? 'ブラックリスト（このプラグインのみ無効。シェル全体は有効）' : (pl.scanError ?? undefined),
-			};
-		}),
+		...shellModules.map(([path, mod]) => ({id: `shellgroup:${path}`, name: `${mod}（WaveShellファイル）から選ぶ…`, category: 'WaveShell', badge: 'シェル', isShellGroup: true, groupKey: path})),
+		...pluginCatalog
+			// The shell file itself is never an insertable entry; its
+			// individual plug-ins (name+classId) are listed instead.
+			.filter((pl) => !(pl.isWaveShell && pl.classId == null))
+			.map((pl) => {
+				const mod = pl.moduleName ?? pl.path.split(/[\\/]/).pop() ?? '';
+				return {
+					id: pluginChoiceId(pl),
+					name: pl.name,
+					category: pl.isWaveShell ? `WaveShell: ${mod}` : (pl.category ?? 'VST3'),
+					badge: pl.isWaveShell ? 'WaveShell' : 'VST3',
+					groupKey: pl.isWaveShell ? pl.path : undefined,
+					disabled: isBlacklisted(pl) || pl.scanError != null,
+					reason: isBlacklisted(pl) ? 'ブラックリスト（このプラグインのみ無効。シェル全体は有効）' : (pl.scanError ?? undefined),
+				};
+			})
+			.sort((a, b) => a.category.localeCompare(b.category) || a.name.localeCompare(b.name)),
 	];
 	const makeSlot = (choiceId: string) => {
 		const id = `slot-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 		if (choiceId.startsWith('builtin:')) {
 			const kind = choiceId.slice(8) as BuiltinInsertKind;
+			if (!(kind in BUILTIN_INSERT_NAMES)) return null;
 			return {id, name: BUILTIN_INSERT_NAMES[kind], enabled: true, bypassed: false, classId: null, path: '', stateBase64: null, builtinKind: kind, builtinParams: builtinInsertDefaults(kind)};
 		}
-		const pl = pluginCatalog[Number(choiceId.slice(5))];
+		// Stable path|classId lookup: a rescan while the picker is open
+		// can never insert a different plug-in than the one clicked.
+		const pl = pluginCatalog.find((candidate) => pluginChoiceId(candidate) === choiceId);
 		if (pl == null || (pl.isWaveShell && pl.classId == null)) return null;
 		// classId pinned: same shell, different plugins in multiple slots.
 		return {id, name: pl.name, enabled: true, bypassed: false, classId: pl.classId ?? null, path: pl.path, stateBase64: null, builtinKind: null, builtinParams: undefined};
@@ -2206,14 +2237,8 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 		id;
 
 	const vst3Slots = profile.voiceFx.vst3Slots ?? [];
-	const insertSlotCount = INSERT_SLOT_COUNT;
-	const maxSends = Math.max(
-		0,
-		...[...profile.strips.map((strip) => strip.sourceId), ...profile.buses.map((bus) => bus.id)].map(
-			(id) => profile.routes.filter((route) => route.fromId === id).length,
-		),
-	);
-	const sendSlotCount = Math.max(5, Math.ceil(maxSends / 5) * 5);
+	const sendSlotCountFor = (fromId: string) =>
+		sendSlotDisplayCount(profile.routes.filter((route) => route.fromId === fromId).length);
 
 	const sendsFor = (fromId: string): Array<MixerSendSlot> =>
 		profile.routes
@@ -2346,6 +2371,41 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 						? '開'
 						: '閉／開閉中';
 
+	const moveStrip = (index: number, direction: -1 | 1) =>
+		edit((draft) => {
+			const target = index + direction;
+			if (target < 0 || target >= draft.strips.length) return;
+			const fromId = draft.strips[index]?.sourceId;
+			const toId = draft.strips[target]?.sourceId;
+			moveInArray(draft.strips, index, target);
+			// Keep the source list in the same order as the strips.
+			const fromSource = draft.sources.findIndex((source) => source.id === fromId);
+			const toSource = draft.sources.findIndex((source) => source.id === toId);
+			if (fromSource >= 0 && toSource >= 0) moveInArray(draft.sources, fromSource, toSource);
+		}, true);
+	const moveBus = (index: number, direction: -1 | 1) =>
+		edit((draft) => moveInArray(draft.buses, index, index + direction), true);
+	const dropTrack = (group: 'strip' | 'bus', index: number) => {
+		const drag = dragTrack;
+		setDragTrack(null);
+		if (drag == null || drag.group !== group) return;
+		edit((draft) => {
+			if (group === 'strip') {
+				const from = draft.strips.findIndex((strip) => strip.sourceId === drag.id);
+				if (from < 0 || from === index) return;
+				const fromId = draft.strips[from]?.sourceId;
+				const toId = draft.strips[index]?.sourceId;
+				moveInArray(draft.strips, from, index);
+				const fromSource = draft.sources.findIndex((source) => source.id === fromId);
+				const toSource = draft.sources.findIndex((source) => source.id === toId);
+				if (fromSource >= 0 && toSource >= 0) moveInArray(draft.sources, fromSource, toSource);
+			} else {
+				const from = draft.buses.findIndex((bus) => bus.id === drag.id);
+				if (from >= 0) moveInArray(draft.buses, from, index);
+			}
+		}, true);
+	};
+
 	return (
 		<div className={clsx(styles.bank, props.fillHeight && styles.bankFill)} data-flx="voice.mixer.bank">
 			{editorNote != null && <p className={styles.cycleWarning} role="status" data-flx="voice.mixer.editor-note">{editorNote} <button type="button" className={styles.miniButton} onClick={() => setEditorNote(null)}>閉じる</button></p>}
@@ -2372,8 +2432,8 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 							badge: slot.builtinKind != null ? '内蔵' : undefined,
 							title:
 								slot.builtinKind != null
-									? `内蔵: ${BUILTIN_INSERT_NAMES[slot.builtinKind]}（VST3ではありません。レイテンシ0、クリックでメニュー、ダブルクリックでエディタ、ドラッグ／Alt+上下キーで並び替え、直接入力（声）専用）${slot.builtinKind === 'gate' && gateStateText != null ? ` ゲート状態: ${gateStateText}${activeGateGr != null ? ` / GR ${activeGateGr.grDb.toFixed(1)} dB` : ''}` : ''}`
-									: `VST3: ${slot.name}（クリックでメニュー、ダブルクリックでエディタ、ドラッグ／Alt+上下キーで並び替え）`,
+									? `内蔵: ${BUILTIN_INSERT_NAMES[slot.builtinKind]}（VST3ではありません。レイテンシ0、クリックでエディタ、▾/右クリックでメニュー、ドラッグ／Alt+上下キーで並び替え、直接入力（声）専用）${slot.builtinKind === 'gate' && gateStateText != null ? ` ゲート状態: ${gateStateText}${activeGateGr != null ? ` / GR ${activeGateGr.grDb.toFixed(1)} dB` : ''}` : ''}`
+									: `VST3: ${slot.name}（クリックでエディタ、▾/右クリックでメニュー、ドラッグ／Alt+上下キーで並び替え）`,
 							onToggle: () =>
 								edit((draft) => {
 									const target = (draft.voiceFx.vst3Slots ?? []).find((s) => s.id === slot.id);
@@ -2387,7 +2447,7 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 						}))
 					: [];
 				if (isVoice) {
-					while (inserts.length < insertSlotCount) inserts.push({label: '—', empty: true});
+					while (inserts.length < insertSlotDisplayCount(vst3Slots.length)) inserts.push({label: '—', empty: true});
 				}
 				const patchStrip = (patch: Partial<MixerStripLike>, immediate = false) =>
 					edit((draft) => {
@@ -2623,7 +2683,7 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 						pluginCatalogScanned={pluginScanned}
 						onScanPlugins={isVoice ? () => void scanPlugins() : undefined}
 						onInsertPlugin={isVoice ? (index, choiceId) => {const slot = makeSlot(choiceId); if (slot == null) {setEditorNote('WaveShellファイル自体は挿入できません。個別プラグインを選んでください。'); return;} edit((draft) => {const slots = draft.voiceFx.vst3Slots ?? (draft.voiceFx.vst3Slots = []); if (slots.length >= 16) return; slots.splice(Math.min(index, slots.length), 0, slot);}, true);} : undefined}
-						onReplaceInsert={isVoice ? (index, choiceId) => {const slot = makeSlot(choiceId); if (slot == null) return; edit((draft) => {const slots = draft.voiceFx.vst3Slots ?? []; if (slots[index]) slots[index] = {...slot, bypassed: slots[index].bypassed};}, true);} : undefined}
+						onReplaceInsert={isVoice ? (index, choiceId) => {const slot = makeSlot(choiceId); if (slot == null) return; edit((draft) => {const slots = draft.voiceFx.vst3Slots ?? []; if (slots[index]) slots[index] = {...slot, bypassed: slots[index].bypassed, enabled: slots[index].enabled};}, true);} : undefined}
 						onRemoveInsert={isVoice ? (index) => edit((draft) => {draft.voiceFx.vst3Slots?.splice(index, 1);}, true) : undefined}
 						onDuplicateInsert={isVoice ? (index) => edit((draft) => {const slots = draft.voiceFx.vst3Slots ?? []; const src = slots[index]; if (src == null || slots.length >= 16) return; slots.splice(index + 1, 0, {...JSON.parse(JSON.stringify(src)), id: `slot-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`});}, true) : undefined}
 						onOpenInsertEditor={isVoice ? (index) => {const slot = vst3Slots[index]; if (slot == null) return; if (slot.builtinKind != null) {setEditorNote(`${BUILTIN_INSERT_NAMES[slot.builtinKind]}のパラメータ編集は設定＞スタジオ＞直接入力（声）専用インサートチェーンで行います。`); return;} const api = (window as unknown as {fluxerStudio?: {openEditor?: (id: string) => Promise<{ok: boolean; error?: string}>}}).fluxerStudio; if (api?.openEditor == null) {setEditorNote('エディタはデスクトップ版でのみ開けます。'); return;} void api.openEditor(slot.id).then((r) => setEditorNote(r.ok ? null : `エディタを開けませんでした: ${r.error ?? 'エンジン停止中／未ロードの可能性'}`)).catch((e) => setEditorNote(`エディタを開けませんでした: ${e instanceof Error ? e.message : String(e)}`));} : undefined}
@@ -2644,7 +2704,7 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 								: undefined
 						}
 						sends={sendsFor(strip.sourceId)}
-						sendSlotCount={sendSlotCount}
+						sendSlotCount={sendSlotCountFor(strip.sourceId)}
 						sendDestinations={destinationsFor(strip.sourceId)}
 						{...sendHandlers(strip.sourceId)}
 						ioInput={source == null ? strip.sourceId : `${source.name}（${source.kind}）`}
@@ -2696,6 +2756,26 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 						onSoloChange={(solo) => patchStrip({solo}, true)}
 						monitor={strip.monitor}
 						onMonitorChange={(monitor) => patchStrip({monitor}, true)}
+						trackColor={strip.color ?? null}
+						onTrackColorChange={(color) => patchStrip({color}, true)}
+						inactive={strip.inactive === true}
+						onInactiveChange={(inactive) => patchStrip({inactive}, true)}
+						onRename={
+							source == null
+								? undefined
+								: (name) =>
+										edit((draft) => {
+											const target = draft.sources.find((candidate) => candidate.id === source.id);
+											if (target) {
+												target.name = name;
+												target.trackName = name;
+											}
+										}, true)
+						}
+						onMoveTrack={(direction) => moveStrip(stripIndex, direction)}
+						onDragTrackStart={() => setDragTrack({group: 'strip', id: strip.sourceId})}
+						onDropTrack={() => dropTrack('strip', stripIndex)}
+						dropTrackActive={dragTrack?.group === 'strip' && dragTrack.id !== strip.sourceId}
 					/>
 				);
 			})}
@@ -2735,7 +2815,7 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 						}}
 						inserts={[]}
 						sends={sendsFor(bus.id)}
-						sendSlotCount={sendSlotCount}
+						sendSlotCount={sendSlotCountFor(bus.id)}
 						sendDestinations={destinationsFor(bus.id)}
 						{...sendHandlers(bus.id)}
 						ioInput={`${bus.name}バス入力`}
@@ -2756,6 +2836,15 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 						onSoloChange={(solo) => patchBus({solo}, true)}
 						soloSafe={bus.soloSafe === true}
 						onSoloSafeChange={(soloSafe) => patchBus({soloSafe}, true)}
+						trackColor={bus.color ?? null}
+						onTrackColorChange={(color) => patchBus({color}, true)}
+						inactive={bus.inactive === true}
+						onInactiveChange={(inactive) => patchBus({inactive}, true)}
+						onRename={(name) => patchBus({name}, true)}
+						onMoveTrack={(direction) => moveBus(busIndex, direction)}
+						onDragTrackStart={() => setDragTrack({group: 'bus', id: bus.id})}
+						onDropTrack={() => dropTrack('bus', busIndex)}
+						dropTrackActive={dragTrack?.group === 'bus' && dragTrack.id !== bus.id}
 					/>
 				);
 			})}
@@ -2773,9 +2862,10 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 							draft.settings.masterOutputPreampPercent = masterOutputPreampPercent;
 						}),
 				}}
+				showSends={false}
 				inserts={[]}
 				sends={[]}
-				sendSlotCount={sendSlotCount}
+				sendSlotCount={0}
 				sendDestinations={[]}
 				ioInput="全バス"
 				ioOutputText="送信出力"
