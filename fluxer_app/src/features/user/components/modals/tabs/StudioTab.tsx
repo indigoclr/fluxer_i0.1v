@@ -433,7 +433,7 @@ function capTierForSoftware(tier: QualityTierName, hwEncoder: boolean | undefine
 // StudioSections.ts (search/sidebar) so the heading explains itself the
 // same way original settings sections do.
 const SECTION_DESCRIPTIONS: Record<string, string> = {
-	'studio-discord': 'Discordモードの設定画面への入口。トークン・招待・通知・ブリッジはそちらに集約。',
+	'studio-discord': 'Discordモードの設定画面への入口。トークン・招待・通知はそちらに集約。',
 	'studio-audio-share': 'DAW出力・アプリ音声・出力ループバックを入力として取り込み、共有する。',
 	'studio-screen-share': '画面・ウィンドウ・アプリ・カメラ・範囲・シーンの取り込み共有とオーディオ共有。',
 	'studio-mixer': '通話画面下部ミキサーと同一プロファイルのストリップ・センド・ルーティング設定。',
@@ -2151,7 +2151,7 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 				)}
 
 <Section id="studio-discord" title="Discord">
-					<Note>Discord設定（Botトークン貼り付け・招待・通知・ブリッジ・送信ゲイン）はDiscordモードの設定画面に集約されています。</Note>
+					<Note>Discord設定（Botトークン貼り付け・招待・通知・送信ゲイン）はDiscordモードの設定画面に集約されています。</Note>
 					<div className={styles.row}>
 						<Btn onClick={() => { openDiscordModeSettings(); ModalCommands.popByModalType('user-settings'); }}>Discordモードの設定を開く</Btn>
 					</div>
