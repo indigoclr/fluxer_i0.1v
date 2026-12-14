@@ -388,10 +388,48 @@ function absolutizePaths(profile: StudioProfile, dataBase: string): StudioProfil
 	};
 }
 
+/**
+ * Load cache keyed by file fingerprint (mtime+size): settings, mixer,
+ * Discord and scan surfaces all read the profile, and re-reading +
+ * JSON-parsing + migrating it on every IPC call was pure waste (the
+ * scan catalog alone loaded it once per plug-in). A stat is the only
+ * cost on a hit; any external edit changes mtime/size and reloads.
+ * Cached profiles are shared — callers must treat them as immutable
+ * (all current callers spread-copy before changing anything).
+ */
+interface ProfileCacheEntry {
+	mtimeMs: number;
+	size: number;
+	contents: string | null;
+	result: ProfileLoadResult;
+}
+const profileCache = new Map<string, ProfileCacheEntry>();
+
+function cacheProfileResult(file: string, contents: string | null, result: ProfileLoadResult): void {
+	try {
+		const stat = fs.statSync(file);
+		profileCache.set(file, {mtimeMs: stat.mtimeMs, size: stat.size, contents, result});
+	} catch {
+		profileCache.delete(file);
+	}
+}
+
 export function loadStudioProfile(dataBase: string): ProfileLoadResult {
 	const file = studioProfilePath(dataBase);
 	try {
-		return {profile: absolutizePaths(readProfileFile(file), dataBase), source: 'profile', error: null};
+		const stat = fs.statSync(file);
+		const cached = profileCache.get(file);
+		if (cached != null && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+			return cached.result;
+		}
+		const contents = fs.readFileSync(file, 'utf8');
+		const result: ProfileLoadResult = {
+			profile: absolutizePaths(migrateStudioProfile(JSON.parse(contents)), dataBase),
+			source: 'profile',
+			error: null,
+		};
+		profileCache.set(file, {mtimeMs: stat.mtimeMs, size: stat.size, contents, result});
+		return result;
 	} catch (error) {
 		const message = error instanceof Error ? error.message : String(error);
 		try {
@@ -423,11 +461,28 @@ export function tryFsyncSync(fd: number, fsync: (fd: number) => void = fs.fsyncS
 
 let saveCounter = 0;
 
+const ensuredDirs = new Set<string>();
+
 export function saveStudioProfile(dataBase: string, profile: StudioProfile): void {
-	fs.mkdirSync(dataBase, {recursive: true});
+	if (!ensuredDirs.has(dataBase)) {
+		fs.mkdirSync(dataBase, {recursive: true});
+		ensuredDirs.add(dataBase);
+	}
 	const file = studioProfilePath(dataBase);
 	const safeProfile = migrateStudioProfile(relativizePaths(profile, dataBase));
 	const contents = `${JSON.stringify(safeProfile, null, '\t')}\n`;
+	// Identical save (debounced mixer/settings surfaces can resend the
+	// same profile): the file already holds exactly this, so skip the
+	// write + fsync + backup rotation entirely.
+	const cached = profileCache.get(file);
+	if (cached?.contents === contents) {
+		try {
+			const stat = fs.statSync(file);
+			if (stat.mtimeMs === cached.mtimeMs && stat.size === cached.size) return;
+		} catch {
+			// File vanished externally; fall through and rewrite it.
+		}
+	}
 	let lastError: unknown = null;
 	// One retry: a transient lock/antivirus scan on Windows can fail the
 	// first rename while the file itself is perfectly writable.
@@ -446,7 +501,28 @@ export function saveStudioProfile(dataBase: string, profile: StudioProfile): voi
 				fs.closeSync(fd);
 			}
 			if (fs.existsSync(file)) {
-				try {
+				// Fast rotation: the current file is byte-identical to
+				// what this process last loaded/saved (fingerprint
+				// match), so it is known-good — rotate it to .bak by
+				// rename instead of re-reading/parsing it and copying
+				// + fsyncing the backup on every save. A crash between
+				// the two renames leaves .bak as the previous profile,
+				// which loadStudioProfile already falls back to.
+				const known = profileCache.get(file);
+				let rotated = false;
+				if (known?.contents != null) {
+					try {
+						const stat = fs.statSync(file);
+						if (stat.mtimeMs === known.mtimeMs && stat.size === known.size) {
+							fs.rmSync(`${file}.bak`, {force: true});
+							fs.renameSync(file, `${file}.bak`);
+							rotated = true;
+						}
+					} catch {
+						rotated = false;
+					}
+				}
+				if (!rotated) try {
 					// Never overwrite a good .bak with a corrupt/newer
 					// main file: quarantine the unreadable original so
 					// it stays recoverable, keep .bak untouched.
@@ -493,9 +569,21 @@ export function saveStudioProfile(dataBase: string, profile: StudioProfile): voi
 				fs.writeFileSync(file, contents, {encoding: 'utf8', mode: 0o600});
 				fs.rmSync(temp, {force: true});
 			}
+			cacheProfileResult(file, contents, {
+				profile: absolutizePaths(safeProfile, dataBase),
+				source: 'profile',
+				error: null,
+			});
 			return;
 		} catch (error) {
 			lastError = error;
+			ensuredDirs.delete(dataBase);
+			try {
+				fs.mkdirSync(dataBase, {recursive: true});
+				ensuredDirs.add(dataBase);
+			} catch {
+				// The retry surfaces the real error.
+			}
 			try {
 				fs.rmSync(temp, {force: true});
 			} catch {
