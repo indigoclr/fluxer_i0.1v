@@ -3,15 +3,12 @@
 import {
 	CANCEL_DESCRIPTOR,
 	COPIED_DESCRIPTOR,
-	IDLE_DESCRIPTOR,
-	ONLINE_DESCRIPTOR,
 	OPEN_SETTINGS_DESCRIPTOR,
 	TRY_AGAIN_DESCRIPTOR,
 } from '@app/features/i18n/utils/CommonMessageDescriptors';
 import {onLocaleChange} from '@app/features/i18n/utils/LocaleChangeListener';
 import {Logger} from '@app/features/platform/utils/AppLogger';
 import {getElectronAPI} from '@app/features/ui/utils/NativeUtils';
-import {VOICE_DEAFEN_DESCRIPTOR, VOICE_UNDEAFEN_DESCRIPTOR} from '@app/features/voice/utils/VoiceMessageDescriptors';
 import {i18n, type MessageDescriptor} from '@lingui/core';
 import {msg} from '@lingui/core/macro';
 
@@ -31,11 +28,11 @@ const PREFERENCES_2_DESCRIPTOR = msg({
 });
 const HIDE_DESCRIPTOR = msg({
 	message: 'Hide {appName}',
-	comment: 'macOS app menu / tray item. Hides the desktop app window.',
+	comment: 'macOS app menu item. Hides the desktop app window.',
 });
 const QUIT_DESCRIPTOR = msg({
 	message: 'Quit {appName}',
-	comment: 'macOS / tray menu item that fully quits the desktop app.',
+	comment: 'macOS app menu item that fully quits the desktop app.',
 });
 const EXIT_DESCRIPTOR = msg({
 	message: 'Exit',
@@ -191,55 +188,6 @@ const RESET_AND_RESTART_DESCRIPTOR = msg({
 	message: 'Reset and restart',
 	comment: 'Destructive confirm button on the reset-app-data dialog.',
 });
-const SHOW_DESCRIPTOR = msg({
-	message: 'Show {appName}',
-	comment: 'Tray menu item that brings the desktop app window to the foreground.',
-});
-const STATUS_DESCRIPTOR = msg({
-	message: 'Status',
-	comment: 'Tray menu submenu title for the user presence status picker.',
-});
-const DO_NOT_DISTURB_DESCRIPTOR = msg({
-	message: 'Do not disturb',
-	comment: 'Tray status menu item. User presence that suppresses notifications.',
-});
-const INVISIBLE_DESCRIPTOR = msg({
-	message: 'Invisible',
-	comment: 'Tray status menu item. User presence that appears offline to others.',
-});
-const MUTE_MICROPHONE_DESCRIPTOR = msg({
-	message: 'Mute microphone',
-	comment: 'Tray menu item shown while in a voice call. Mutes the local microphone.',
-});
-const UNMUTE_MICROPHONE_DESCRIPTOR = msg({
-	message: 'Unmute microphone',
-	comment: 'Tray menu item shown while in a voice call. Unmutes the local microphone.',
-});
-const DISCONNECT_FROM_DESCRIPTOR = msg({
-	message: 'Disconnect from {channel}',
-	comment: 'Tray menu item shown while in a voice call. {channel} is the voice channel name.',
-});
-const DISCONNECT_FROM_VOICE_DESCRIPTOR = msg({
-	message: 'Disconnect from voice',
-	comment: 'Tray menu item. Leaves the current voice call when the channel name is unavailable.',
-});
-const TURN_OFF_CUSTOM_CSS_DESCRIPTOR = msg({
-	message: 'Turn off custom CSS',
-	comment:
-		'Tray menu item in the desktop app. Stops applying quick CSS and saved themes in the app, for example when CSS breaks it.',
-});
-const TURN_ON_CUSTOM_CSS_DESCRIPTOR = msg({
-	message: 'Turn on custom CSS',
-	comment: 'Tray menu item in the desktop app. Applies quick CSS and saved themes in the app again.',
-});
-const COPY_BUILD_INFO_DESCRIPTOR = msg({
-	message: 'Copy build info',
-	comment: 'Tray menu item. Copies build / version diagnostics to the clipboard for bug reports.',
-});
-const RESTART_DESCRIPTOR = msg({
-	message: 'Restart {appName}',
-	comment: 'Tray menu item that restarts the desktop app process.',
-});
 const AUTOSTART_PORTAL_REASON_DESCRIPTOR = msg({
 	message: 'Start {appName} automatically when you sign in.',
 	comment:
@@ -257,28 +205,24 @@ const COMPOSE_A_NEW_DIRECT_MESSAGE_DESCRIPTOR = msg({
 	message: 'Compose a new direct message',
 	comment: 'Windows jump-list task description (tooltip text) for the New direct message action.',
 });
-const TRAY_ACCOUNTS_DESCRIPTOR = msg({
-	message: 'Accounts',
-	comment: 'Tray and dock menu submenu title listing every signed-in account.',
-});
-const TRAY_CHOOSE_ACCOUNT_DESCRIPTOR = msg({
+const ACCOUNT_MENU_CHOOSE_ACCOUNT_DESCRIPTOR = msg({
 	message: 'Choose an account…',
-	comment: 'Tray and dock menu item that opens the full-screen account picker.',
+	comment: 'Dock menu item that opens the full-screen account picker.',
 });
-const TRAY_ACCOUNT_WITH_HOST_DESCRIPTOR = msg({
+const ACCOUNT_MENU_ACCOUNT_WITH_HOST_DESCRIPTOR = msg({
 	message: '{name} ({host})',
 	comment:
-		'Tray menu account item when the signed-in accounts are on more than one instance. {name} is the account name, {host} is the instance address.',
+		'Dock menu account item when the signed-in accounts are on more than one instance. {name} is the account name, {host} is the instance address.',
 });
-const TRAY_ACCOUNT_NUMBERED_DESCRIPTOR = msg({
+const ACCOUNT_MENU_ACCOUNT_NUMBERED_DESCRIPTOR = msg({
 	message: 'Account {number}',
 	comment:
-		'Tray and dock menu account item while streamer mode hides personal information. {number} is the account position in the list, such as 2.',
+		'Dock menu account item while streamer mode hides personal information. {number} is the account position in the list, such as 2.',
 });
-const TRAY_ACCOUNT_WITH_MENTIONS_DESCRIPTOR = msg({
+const ACCOUNT_MENU_ACCOUNT_WITH_MENTIONS_DESCRIPTOR = msg({
 	message: '{label} · {count}',
 	comment:
-		'Tray menu account item with unread mentions. {label} is the account name, {count} is the number of mentions.',
+		'Dock menu account item with unread mentions. {label} is the account name, {count} is the number of mentions.',
 });
 const JUMP_LIST_CHOOSE_ACCOUNT_DESCRIPTOR = msg({
 	message: 'Choose an account',
@@ -416,11 +360,6 @@ const BRING_ALL_TO_FRONT_DESCRIPTOR = msg({
 	comment:
 		'macOS Window menu item that brings every window of the desktop app to the front. Use the standard macOS term.',
 });
-const TRAY_TOOLTIP_WITH_UNREAD_DESCRIPTOR = msg({
-	message: '{appName} - {description}',
-	comment:
-		'Tooltip on the desktop tray or menu bar icon while there are unread messages. {appName} is the desktop app name (typically Fluxer). {description} is the unread summary, such as "Unread messages: 3". Change the separator only if your language needs it.',
-});
 const QUICK_CSS_WINDOW_TITLE_DESCRIPTOR = msg({
 	message: '{appName} | Quick CSS',
 	comment:
@@ -544,21 +483,10 @@ const SPLASH_RETRY_NOW_DESCRIPTOR = msg({
 	message: 'Retry now',
 	comment: 'Button in the desktop update window that tries the update again right away.',
 });
-const SPLASH_DOWNLOAD_UPDATE_DESCRIPTOR = msg({
-	message: 'Download update',
-	comment:
-		'Button in the desktop update window that opens the download page for the new version of the desktop app in the browser.',
-});
 const SPLASH_QUIT_DESCRIPTOR = msg({
 	message: 'Quit',
 	context: 'desktop-update-window',
 	comment: 'Button in the desktop update window that closes the desktop app. Imperative verb.',
-});
-const SPLASH_UPDATE_SERVER_UNREACHABLE_DESCRIPTOR = msg({
-	message:
-		"{appName} couldn't reach its update server to download app files. Check your internet connection, proxy or firewall. {appName} keeps retrying.",
-	comment:
-		'Explanation in the desktop update window when the update server cannot be reached and the app cannot open without an update. {appName} is the desktop app name (typically Fluxer).',
 });
 const SPLASH_NOT_ENOUGH_DISK_SPACE_DESCRIPTOR = msg({
 	message: 'Not enough disk space to install the update',
@@ -618,25 +546,6 @@ const NATIVE_MESSAGES: Record<string, NativeMessage> = {
 	'desktop.troubleshooting.resetDetail': THIS_WILL_SIGN_YOU_OUT_CLEAR_CACHED_FILES_DESCRIPTOR,
 	'desktop.troubleshooting.resetConfirm': RESET_AND_RESTART_DESCRIPTOR,
 	'desktop.troubleshooting.resetCancel': CANCEL_DESCRIPTOR,
-	'desktop.tray.show': SHOW_DESCRIPTOR,
-	'desktop.tray.hide': HIDE_DESCRIPTOR,
-	'desktop.tray.openSettings': OPEN_SETTINGS_DESCRIPTOR,
-	'desktop.tray.status': STATUS_DESCRIPTOR,
-	'desktop.tray.statusOnline': ONLINE_DESCRIPTOR,
-	'desktop.tray.statusIdle': IDLE_DESCRIPTOR,
-	'desktop.tray.statusDnd': DO_NOT_DISTURB_DESCRIPTOR,
-	'desktop.tray.statusInvisible': INVISIBLE_DESCRIPTOR,
-	'desktop.tray.muteMic': MUTE_MICROPHONE_DESCRIPTOR,
-	'desktop.tray.unmuteMic': UNMUTE_MICROPHONE_DESCRIPTOR,
-	'desktop.tray.deafen': VOICE_DEAFEN_DESCRIPTOR,
-	'desktop.tray.undeafen': VOICE_UNDEAFEN_DESCRIPTOR,
-	'desktop.tray.disconnectFrom': DISCONNECT_FROM_DESCRIPTOR,
-	'desktop.tray.disconnectVoice': DISCONNECT_FROM_VOICE_DESCRIPTOR,
-	'desktop.tray.copyBuildInfo': COPY_BUILD_INFO_DESCRIPTOR,
-	'desktop.tray.turnOffCustomCss': TURN_OFF_CUSTOM_CSS_DESCRIPTOR,
-	'desktop.tray.turnOnCustomCss': TURN_ON_CUSTOM_CSS_DESCRIPTOR,
-	'desktop.tray.restart': RESTART_DESCRIPTOR,
-	'desktop.tray.quit': QUIT_DESCRIPTOR,
 	'desktop.autostart.portalReason': AUTOSTART_PORTAL_REASON_DESCRIPTOR,
 	'desktop.jumpList.openSettings': OPEN_SETTINGS_DESCRIPTOR,
 	'desktop.jumpList.openSettingsDescription': OPEN_SETTINGS_2_DESCRIPTOR,
@@ -644,12 +553,10 @@ const NATIVE_MESSAGES: Record<string, NativeMessage> = {
 	'desktop.jumpList.newDirectMessageDescription': COMPOSE_A_NEW_DIRECT_MESSAGE_DESCRIPTOR,
 	'desktop.jumpList.chooseAccount': JUMP_LIST_CHOOSE_ACCOUNT_DESCRIPTOR,
 	'desktop.jumpList.chooseAccountDescription': JUMP_LIST_CHOOSE_ACCOUNT_DESCRIPTION_DESCRIPTOR,
-	'desktop.tray.toolTipWithUnread': TRAY_TOOLTIP_WITH_UNREAD_DESCRIPTOR,
-	'desktop.tray.accounts': TRAY_ACCOUNTS_DESCRIPTOR,
-	'desktop.tray.chooseAccount': TRAY_CHOOSE_ACCOUNT_DESCRIPTOR,
-	'desktop.tray.accountWithHost': TRAY_ACCOUNT_WITH_HOST_DESCRIPTOR,
-	'desktop.tray.accountWithMentions': TRAY_ACCOUNT_WITH_MENTIONS_DESCRIPTOR,
-	'desktop.tray.accountNumbered': TRAY_ACCOUNT_NUMBERED_DESCRIPTOR,
+	'desktop.accountMenu.chooseAccount': ACCOUNT_MENU_CHOOSE_ACCOUNT_DESCRIPTOR,
+	'desktop.accountMenu.accountWithHost': ACCOUNT_MENU_ACCOUNT_WITH_HOST_DESCRIPTOR,
+	'desktop.accountMenu.accountWithMentions': ACCOUNT_MENU_ACCOUNT_WITH_MENTIONS_DESCRIPTOR,
+	'desktop.accountMenu.accountNumbered': ACCOUNT_MENU_ACCOUNT_NUMBERED_DESCRIPTOR,
 	'desktop.notifications.open': OPEN_NOTIFICATION_DESCRIPTOR,
 	'desktop.themes.addLocalFiles': ADD_LOCAL_FILES_DESCRIPTOR,
 	'desktop.themes.importFolder': IMPORT_FOLDER_DESCRIPTOR,
@@ -701,9 +608,7 @@ const NATIVE_MESSAGES: Record<string, NativeMessage> = {
 	'desktop.splash.copyDiagnostics': SPLASH_COPY_DIAGNOSTICS_DESCRIPTOR,
 	'desktop.splash.copied': COPIED_DESCRIPTOR,
 	'desktop.splash.retryNow': SPLASH_RETRY_NOW_DESCRIPTOR,
-	'desktop.splash.downloadUpdate': SPLASH_DOWNLOAD_UPDATE_DESCRIPTOR,
 	'desktop.splash.quit': SPLASH_QUIT_DESCRIPTOR,
-	'desktop.splash.updateServerUnreachable': SPLASH_UPDATE_SERVER_UNREACHABLE_DESCRIPTOR,
 	'desktop.splash.notEnoughDiskSpace': SPLASH_NOT_ENOUGH_DISK_SPACE_DESCRIPTOR,
 };
 const PLACEHOLDER_PATTERN = /\{(\w+)\}/g;
