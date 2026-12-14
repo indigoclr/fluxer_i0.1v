@@ -84,7 +84,6 @@ const PROFILE_DESCRIPTOR = msg({
 	comment: 'User settings tab for editing the current user profile.',
 });
 
-
 const CONNECTIONS_DESCRIPTOR = msg({
 	message: 'Connections',
 	context: 'user-settings-tab',
@@ -113,7 +112,7 @@ const DESIGN_SYSTEM_DESCRIPTOR = msg({
 	comment: 'Developer settings tab showing UI component examples.',
 });
 export type UserSettingsSubtabType = SettingsSectionId;
-type UserSettingsTabCategories = 'user_settings' | 'billing' | 'app_settings' | 'developer';
+type UserSettingsTabCategories = 'user_settings' | 'app_settings' | 'developer';
 
 export interface SettingsTab {
 	type: UserSettingsTabType;
@@ -138,8 +137,6 @@ export function getCategoryLabel(category: UserSettingsTabCategories): React.Rea
 	switch (category) {
 		case 'user_settings':
 			return <Trans>Your account</Trans>;
-		case 'billing':
-			return <Trans>Billing</Trans>;
 		case 'app_settings':
 			return <Trans>App settings</Trans>;
 		case 'developer':
@@ -374,16 +371,6 @@ function getDesktopSettingsTabLabel(i18n: I18n): string {
 			return i18n._(DESKTOP_SETTINGS_FALLBACK_DESCRIPTOR);
 	}
 }
-
-export const getSettingsSubtabs = (i18n: I18n): Array<SettingsSubtab> => {
-	return registryGetAllSectionDefinitions()
-		.filter((section) => !('isVisible' in section && section.isVisible && !section.isVisible()))
-		.map((section) => ({
-			type: section.id,
-			parentTab: section.tabType,
-			label: i18n._(section.label),
-		}));
-};
 
 export function getSubtabsForTab(tabType: UserSettingsTabType, i18n: I18n): Array<SettingsSubtab> {
 	return registryGetVisibleSectionsForTab(tabType).map((section) => ({
