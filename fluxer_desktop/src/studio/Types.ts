@@ -625,7 +625,9 @@ export interface StudioSettings {
 	readonly masterSoloSafe: boolean;
 	/** Master output preamp percent 0-200 (master has no input preamp). */
 	readonly masterOutputPreampPercent: number;
-	/** Mixer view (Mix Window Views style), shared by panel and settings tab. */
+	/** Legacy mixerShow* section-visibility fields: kept for profile
+	 * compatibility only and ignored (all sections always shown, bank
+	 * scrolls). mixerNarrow is live, shared by panel and settings tab. */
 	readonly mixerShowInserts: boolean;
 	readonly mixerShowSends: boolean;
 	readonly mixerShowIo: boolean;
@@ -645,7 +647,8 @@ export interface StudioSettings {
 	readonly stereoTestRightHz: number;
 	readonly stereoTestLevel: number;
 	readonly stereoSeparationDb: number;
-	/** Screen share (one-window): OBS-style region crop + app audio. */
+	/** Screen share (one-window): region crop is wired; screenShareAppAudio /
+	 * screenShareSceneSource are saved but NOT yet consumed (unwired). */
 	readonly screenShareRegionEnabled: boolean;
 	readonly screenShareRegionX: number;
 	readonly screenShareRegionY: number;
