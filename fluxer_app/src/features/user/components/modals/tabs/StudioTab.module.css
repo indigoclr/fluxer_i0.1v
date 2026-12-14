@@ -256,6 +256,45 @@
 	color: var(--text-primary);
 }
 
+.matrixRoute {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: var(--spacing-1);
+}
+
+.matrixRoute + .matrixRoute {
+	margin-top: var(--spacing-1);
+}
+
+.matrixBadge {
+	display: inline-block;
+	padding: 0 var(--spacing-1);
+	border: 0.0625rem solid var(--studio-border);
+	border-radius: var(--radius-sm);
+	background-color: var(--studio-surface);
+	color: var(--text-primary);
+	font-size: 0.75rem;
+	font-weight: 600;
+	white-space: nowrap;
+}
+
+.matrixMuteBtn {
+	padding: 0 var(--spacing-1);
+	border: 0.0625rem solid var(--studio-border);
+	border-radius: var(--radius-sm);
+	background-color: var(--studio-surface);
+	color: var(--text-primary);
+	font-size: 0.75rem;
+	font-weight: 600;
+	cursor: pointer;
+	white-space: nowrap;
+}
+
+.matrixMuteBtn[aria-pressed='true'] {
+	background-color: var(--studio-selected-background);
+}
+
 .meter {
 	width: 12rem;
 }
@@ -273,6 +312,7 @@
 .numberInput:focus-visible,
 .range:focus-visible,
 .matrixGain:focus-visible,
+.matrixMuteBtn:focus-visible,
 .checkLabel input:focus-visible,
 .card:focus-visible {
 	outline: 0.125rem solid var(--studio-focus);
