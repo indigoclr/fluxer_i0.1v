@@ -115,12 +115,25 @@ const ADDITIONAL_SEARCHABLE_ITEMS: Array<SearchableSettingDescriptor> = [
 	...embedDebuggerIndex,
 ];
 
+function searchableItemDestinationKey(item: SearchableSettingItem): string {
+	const tabType = isAccountNestedSettingsTab(item.tabType) ? ACCOUNT_SETTINGS_TAB : item.tabType;
+	const sectionId = (item.sectionId ?? '').replaceAll('_', '-');
+	return `${tabType}\u0000${sectionId}\u0000${item.label.trim().toLocaleLowerCase()}`;
+}
+
 function createSearchableItems(): Array<SearchableSettingItem> {
 	const registryItems = getSearchableItemsFromRegistry(i18n);
 	const additionalItems = ADDITIONAL_SEARCHABLE_ITEMS.filter(isSearchableDescriptorVisible).map((item) =>
 		translateSearchableDescriptor(item, i18n),
 	);
-	return [...registryItems, ...additionalItems];
+	// A section and its detailed search-index entry describe the same
+	// control. Keep the index entry (description + synonyms) and drop
+	// the bare registry duplicate so search never lists it twice.
+	const detailedKeys = new Set(additionalItems.map(searchableItemDestinationKey));
+	return [
+		...registryItems.filter((item) => !detailedKeys.has(searchableItemDestinationKey(item))),
+		...additionalItems,
+	];
 }
 
 let cachedSearchableItems: Array<SearchableSettingItem> | null = null;
