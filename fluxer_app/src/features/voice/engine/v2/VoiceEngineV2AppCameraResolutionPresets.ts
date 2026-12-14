@@ -2,6 +2,7 @@
 
 import assert from 'node:assert/strict';
 import type {CameraResolution} from '@app/features/voice/state/VoiceSettings';
+import {capCaptureDimensions, getLowSpecHooks} from '@app/features/voice/studio/LowSpecCaps';
 
 export interface CameraCaptureDimensions {
 	width: number;
@@ -19,5 +20,6 @@ export function getCameraCaptureDimensions(resolution: CameraResolution): Camera
 	const dimensions = CAMERA_CAPTURE_DIMENSIONS[resolution] ?? CAMERA_CAPTURE_DIMENSIONS.low;
 	assert.ok(dimensions.width > 0, 'camera capture width must be positive');
 	assert.ok(dimensions.height > 0, 'camera capture height must be positive');
-	return dimensions;
+	// Low-spec tier caps actual camera capture (size + fps) at use time.
+	return capCaptureDimensions(dimensions, getLowSpecHooks());
 }
