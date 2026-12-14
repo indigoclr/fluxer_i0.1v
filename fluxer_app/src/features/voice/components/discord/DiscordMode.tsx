@@ -499,7 +499,8 @@ function DiscordModeScreen() {
 							))}
 						</div>
 					))}
-				</aside>
+					<div className={styles.userPanel} data-flx="discord.mode.user-panel">{loggedIn ? `● ${bot?.botTag ?? 'Bot'}` : '○ Bot'}</div>
+			</aside>
 			<div className={styles.body} data-flx="discord.mode.body">
 				{message != null && (
 					<p className={message.ok ? styles.ok : styles.error} role="status" data-flx="discord.mode.message">
@@ -1292,6 +1293,18 @@ function DiscordModeScreen() {
 					}}>取り込み</button>
 				</details>
 			</div>
+			<aside className={styles.memberList} aria-label="メンバー" data-flx="discord.mode.member-list">
+				<div className={styles.category}>メンバー — {members.length}</div>
+				{members.map((m) => (
+					<button key={m.id} type="button" title={m.displayName} aria-current={selMember === m.id || undefined}
+						className={selMember === m.id ? `${styles.memberRow} ${styles.memberActive}` : styles.memberRow}
+						onClick={() => setSelMember(m.id)} data-flx="discord.mode.member">
+						<span className={styles.avatar}>{m.displayName.slice(0, 1)}</span>
+						<span>{m.displayName}</span>
+						{m.voiceChannelId ? <span className={styles.presence} aria-label="ボイス参加中" /> : null}
+					</button>
+				))}
+			</aside>
 			</div>
 		</div>
 	);
