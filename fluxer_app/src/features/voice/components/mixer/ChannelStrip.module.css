@@ -143,7 +143,6 @@
 	white-space: nowrap;
 }
 
-
 .dimmed {
 	opacity: 0.45;
 }
@@ -245,12 +244,6 @@
 	white-space: nowrap;
 }
 
-.sectionNote {
-	color: var(--strip-warn);
-	font-size: 0.625rem;
-	font-weight: 600;
-}
-
 /* Ten insert slots A-J visible (Pro Tools); chain capacity 16, slots
    11+ reachable by scrolling inside this area, fader stays visible. */
 .insertSlotList {
@@ -323,12 +316,6 @@ button.slot:hover {
 	font-weight: 700;
 }
 
-.addSend {
-	display: flex;
-	gap: 0.25rem;
-	margin-top: 0.25rem;
-}
-
 .miniSelect {
 	flex: 1;
 	min-width: 0;
@@ -374,14 +361,6 @@ button.slot:hover {
 	color: var(--strip-warn);
 	font-size: 0.625rem;
 	line-height: 1.35;
-}
-
-.hiddenSendsNote {
-	margin: 0;
-	padding: 0.25rem 0;
-	border-bottom: 0.0625rem solid var(--strip-border);
-	color: var(--strip-muted);
-	font-size: 0.625rem;
 }
 
 .ioRow {
@@ -448,19 +427,6 @@ button.slot:hover {
 	font-size: 0.6875rem;
 	text-overflow: ellipsis;
 	white-space: nowrap;
-}
-
-.miniNumber {
-	width: 3.25rem;
-	min-height: 1.75rem;
-	box-sizing: border-box;
-	padding: 0.125rem 0.25rem;
-	border: 0.0625rem solid var(--strip-border);
-	border-radius: 0.3125rem;
-	background: var(--strip-surface-deep);
-	color: inherit;
-	font: inherit;
-	font-size: 0.6875rem;
 }
 
 .unit {
@@ -1010,43 +976,8 @@ button.slot:hover {
 	color: var(--strip-ok);
 }
 
-.viewGroup {
-	display: inline-flex;
-	align-items: center;
-	gap: 0.3125rem;
-}
-
-.viewLabel {
-	color: var(--strip-muted);
-	font-size: 0.6875rem;
-	white-space: nowrap;
-}
-
 .viewControls .miniSelect {
 	flex: none;
-}
-
-/* Gate: last stage on input/bus strips, output side (below the fader). */
-.gateSection {
-	padding: 0.375rem 0 0.25rem;
-	border-top: 0.0625rem solid var(--strip-border);
-}
-
-.gateRow {
-	display: flex;
-	align-items: center;
-	gap: 0.375rem;
-}
-
-.gateRow .miniToggle {
-	margin-top: 0;
-}
-
-.gateThreshold {
-	color: var(--strip-muted);
-	font-size: 0.6875rem;
-	font-variant-numeric: tabular-nums;
-	white-space: nowrap;
 }
 
 /* Insert plugin picker / slot menus (Pro Tools-style click popovers) */
@@ -1067,8 +998,6 @@ button.slot:hover {
 .menuItemDanger { color: var(--status-danger, #ff453a); }
 button.slotEmpty:hover { border-color: var(--status-online, #30d158); color: var(--text-primary, inherit); }
 button.panReadout, button.preampReadout { border: none; background: transparent; color: inherit; font: inherit; cursor: text; padding: 0; }
-.slotRemove { flex: none; width: 1rem; text-align: center; border-radius: 0.25rem; color: var(--strip-muted); font-weight: 700; }
-.slotRemove:hover { background: color-mix(in srgb, var(--status-danger, #ff453a) 25%, transparent); color: var(--status-danger, #ff453a); }
 
 .colorBar { border: none; padding: 0; cursor: pointer; width: 100%; }
 .colorBar:disabled { cursor: default; }
@@ -1088,7 +1017,6 @@ button.panReadout, button.preampReadout { border: none; background: transparent;
 	font: inherit; font-size: 0.6875rem; font-weight: 800; cursor: pointer;
 }
 .paramEditor { display: flex; flex-direction: column; gap: 0.375rem; }
-.paramValue { flex: none; min-width: 3.5rem; font-variant-numeric: tabular-nums; text-align: end; }
 
 /* Pre-fader sends: blue, readable across the console (Post uncolored). */
 
@@ -1219,6 +1147,15 @@ button.panReadout, button.preampReadout { border: none; background: transparent;
 .masterIoCountsCompact { display: none; }
 .stripNarrow .masterIoCountsFull { display: none; }
 .stripNarrow .masterIoCountsCompact { display: inline; }
+/* Narrow-window premise: the latency group shrinks to compact
+   fixed-width lines (LAT / P..C.. / CAP..) inside the same fixed
+   4rem section; full text remains in title/aria. Heights and
+   digit widths never change with values, so no jitter. */
+.masterLatencyCompact { display: none; }
+.stripNarrow .masterLatencyFull { display: none; }
+.stripNarrow .masterLatencyCompact { display: inline; }
+.stripNarrow .masterLatencyTotal { width: 3.5rem; font-size: 0.75rem; }
+.stripNarrow .masterIoButton { width: 3.25rem; }
 .preampKnob, .panKnob {
 	width: 1.625rem; height: 1.625rem;
 	border-color: #141415;
@@ -1247,10 +1184,16 @@ button.slotEmpty:hover { background: #222224; color: var(--strip-muted); border-
 .slotBypassed { opacity: 1; color: #8a8a8a; background: #323234; }
 .slotInactive { opacity: 1; color: #767676; background: #2a2a2c; font-style: italic; }
 .slotLetter { width: 0.625rem; color: #8f8f8f; }
-.miniSelect, .miniButton, .miniNumber, .gainReadout, .renameInput, .pluginSearch {
+.miniSelect,
+.miniButton,
+.gainReadout,
+.renameInput,
+.pluginSearch {
 	border-radius: 0.125rem; background: var(--strip-surface-deep); color: var(--strip-text);
 }
-.miniSelect, .miniButton, .miniNumber, .gainReadout { min-height: 1.375rem; }
+.miniSelect,
+.miniButton,
+.gainReadout { min-height: 1.375rem; }
 .miniToggle, .viewToggle { min-height: 1.375rem; border-radius: 0.125rem; background: #3a3a3d; }
 .miniToggleActive, .viewToggleActive { background: #274b73; border-color: #4da3ff; color: #d6e8ff; }
 .ioRow { min-height: 1.25rem; height: 1.25rem; margin-top: 0.0625rem; }
@@ -1320,7 +1263,6 @@ button.slotEmpty:hover { background: #222224; color: var(--strip-muted); border-
 .paramCeiling{stroke:#e5392e;stroke-width:2}
 .paramMeters{display:flex;gap:.75rem;font-variant-numeric:tabular-nums;color:var(--strip-muted)}
 .paramClip{color:#e5392e;font-weight:800}
-.paramValue{width:4rem;background:#1b1b1d;color:inherit;border:1px solid var(--strip-border)}
 
 /* Operation feel: grab feedback, hover affordance, no layout shift. */
 .faderTrack:hover .faderCap { background: #5a5a5e; }
@@ -1334,7 +1276,7 @@ button.slotEmpty:hover { background: #222224; }
 .panKnob, .preampKnob { cursor: ns-resize; touch-action: none; }
 .panKnob:hover, .preampKnob:hover { background: #4b4b4e; }
 button.panReadout:hover, button.preampReadout:hover { text-decoration: underline; }
-@media (prefers-reduced-motion: reduce) { .stateButton:active, .miniToggle:active, .viewToggle:active { transform: none; } }
+@media (prefers-reduced-motion: reduce) { .stateButton:active, .miniToggle:active, .viewToggle:active { transform: none; }}
 
 /* Built-in plugin editor: EQ III / Dyn III style dynamic graph +
    rotary knobs (original drawing, no Avid assets). */
@@ -1435,3 +1377,21 @@ button.panReadout:hover, button.preampReadout:hover { text-decoration: underline
 .paramUpText { flex: none; width: 4.5rem; font-variant-numeric: tabular-nums; }
 .paramClipText { flex: none; width: 2rem; }
 .paramGateText { flex: none; width: 4.5rem; }
+
+/* Strip popovers portal to <body> (above the Discord-mode screen,
+   whose sibling stacking context covered them inside the mixer
+   panel); re-declare the .bank strip variables they relied on. */
+.pluginPicker, .slotMenu, .sendPopover {
+	--strip-surface: var(--background-secondary, rgba(255, 255, 255, 0.04));
+	--strip-surface-deep: var(--background-tertiary, rgba(0, 0, 0, 0.35));
+	--strip-border: var(--background-modifier-accent, rgba(255, 255, 255, 0.12));
+	--strip-hover: var(--background-modifier-hover, rgba(255, 255, 255, 0.1));
+	--strip-text: var(--text-primary, rgba(255, 255, 255, 0.92));
+	--strip-muted: var(--text-secondary, rgba(255, 255, 255, 0.62));
+	--strip-ok: var(--status-online, #30d158);
+	--strip-warn: var(--status-idle, #ffb340);
+	--strip-danger: var(--status-danger, #ff453a);
+	--strip-accent: var(--brand-primary, #5865f2);
+	font-family: var(--font-sans, inherit);
+}
+.pluginPicker :focus-visible, .slotMenu :focus-visible, .sendPopover :focus-visible { outline: 0.125rem solid var(--strip-ok); outline-offset: 0.0625rem; }
