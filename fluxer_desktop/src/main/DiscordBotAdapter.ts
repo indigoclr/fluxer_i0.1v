@@ -39,8 +39,6 @@ export function invalidateMembers(guildId: string): void {
 // count). Channel loading speed is judged by this counter: a guild
 // whose channels are already in the discord.js gateway cache must
 // cost 0 REST, however often it is opened.
-let restCalls = 0;
-export function getDiscordCacheStats() { return {...discordCache.stats, restCalls}; }
 async function cached<T>(key:string,ttl:number,loader:()=>Promise<DiscordActionResult<T>>):Promise<DiscordActionResult<T>>{
   // Failures ({ok:false}) cache only briefly; successes keep the TTL.
   return discordCache.get(key,ttl,loader as never,{
@@ -186,7 +184,10 @@ export interface DiscordGuildInfo {
 export interface DiscordChannelInfo {
 	readonly id: string;
 	readonly name: string;
-	readonly kind: 'text' | 'voice' | 'category' | 'other';
+	readonly kind: 'text' | 'voice' | 'category' | 'thread' | 'other';
+	/** Thread parent text channel id (kind='thread' only). */
+	readonly threadParentId?: string | null;
+	readonly messageCount?: number | null;
 	readonly topic: string | null;
 	readonly slowmodeSeconds: number | null;
 	readonly parentId: string | null;
@@ -201,6 +202,9 @@ export interface DiscordRoleInfo {
 	readonly id: string;
 	readonly name: string;
 	readonly position: number;
+	/** Hoisted roles form member-list groups (Fluxer/Discord). */
+	readonly hoist: boolean;
+	readonly color: number | null;
 	readonly memberCount: number | null;
 	readonly managed: boolean;
 }
@@ -210,7 +214,7 @@ export interface DiscordGuildOverview {
 	readonly botPermissions: Array<string>;
 	readonly capabilities: Array<DiscordCapabilityState>;
 	readonly roles: Array<DiscordRoleInfo>;
-	readonly emojis: Array<{id: string; name: string; animated: boolean}>;
+	readonly emojis: Array<{id: string; name: string; animated: boolean; url: string}>;
 	readonly events: Array<{id: string; name: string; startsAt: string | null; channelId: string | null; channelName: string | null}>;
 	readonly webhooks: Array<{id: string; name: string; channelId: string | null; channelName: string | null}>;
 	readonly webhooksError: string | null;
@@ -239,6 +243,35 @@ export interface DiscordMemberInfo {
 	readonly serverDeaf: boolean;
 }
 
+export interface DiscordReactionInfo {
+	readonly emojiId: string | null;
+	readonly emojiName: string;
+	readonly animated: boolean;
+	readonly count: number;
+	/** Bot itself reacted (Fluxer highlighted chip). */
+	readonly me: boolean;
+}
+export interface DiscordEmbedInfo {
+	readonly title: string | null;
+	readonly description: string | null;
+	readonly url: string | null;
+	readonly color: number | null;
+	readonly authorName: string | null;
+	readonly authorUrl: string | null;
+	readonly authorIconUrl: string | null;
+	readonly footerText: string | null;
+	readonly footerIconUrl: string | null;
+	readonly imageUrl: string | null;
+	readonly thumbnailUrl: string | null;
+	readonly fields: Array<{name: string; value: string; inline: boolean}>;
+	readonly timestamp: string | null;
+}
+export interface DiscordAttachmentInfo {
+	readonly name: string;
+	readonly url: string;
+	readonly contentType: string | null;
+	readonly size: number | null;
+}
 export interface DiscordMessageInfo {
 	readonly id: string;
 	readonly author: string;
@@ -249,6 +282,17 @@ export interface DiscordMessageInfo {
 	readonly pinned: boolean;
 	readonly content: string;
 	readonly createdAt: string;
+	/** Embeds/attachments/stickers: embed-only messages (link
+	 * previews, bot posts) have empty content and were previously
+	 * shown as （本文表示不可） with the payload dropped here. */
+	readonly edited: boolean;
+	readonly replyTo: {author: string; content: string} | null;
+	readonly reactions: Array<DiscordReactionInfo>;
+	/** Started thread on this message, when present. */
+	readonly thread: {id: string; name: string; messageCount: number | null} | null;
+	readonly embeds: Array<DiscordEmbedInfo>;
+	readonly attachments: Array<DiscordAttachmentInfo>;
+	readonly stickers: Array<string>;
 }
 
 /** Gateway event surfaced to the renderer as an in-app notification. */
@@ -259,6 +303,8 @@ export interface DiscordNotification {
 	readonly body: string;
 	readonly guildId: string | null;
 	readonly channelId: string | null;
+	/** Author user id for DM/mention badge placement (never a label). */
+	readonly authorId?: string | null;
 	readonly createdAt: string;
 }
 
@@ -297,11 +343,34 @@ interface ChannelLike {
 	createWebhook?: (options: unknown) => Promise<{id: string; url?: string}>;
 	permissionsFor?: (member: MemberLike) => PermissionsLike | null;
 	userLimit?: number;
+	messageCount?: number | null;
+	archived?: boolean;
+}
+interface EmbedLike {
+	title?: string | null;
+	description?: string | null;
+	url?: string | null;
+	color?: number | null;
+	author?: {name?: string | null; url?: string | null; iconURL?: string | null} | null;
+	footer?: {text?: string | null; iconURL?: string | null} | null;
+	image?: {url?: string | null} | null;
+	thumbnail?: {url?: string | null} | null;
+	fields?: Array<{name?: string; value?: string; inline?: boolean}>;
+	timestamp?: string | null;
+}
+interface AttachmentLike {
+	name?: string | null;
+	url?: string | null;
+	contentType?: string | null;
+	size?: number | null;
 }
 interface MessageLike {
 	id: string;
 	content?: string;
 	pinned?: boolean;
+	embeds?: Array<EmbedLike>;
+	attachments?: CollectionLike<AttachmentLike>;
+	stickers?: CollectionLike<{name?: string | null}>;
 	createdAt?: Date;
 	author?: {id?: string; username?: string; tag?: string; globalName?: string | null; displayAvatarURL?: () => string};
 	member?: {displayName?: string; displayAvatarURL?: () => string} | null;
@@ -309,11 +378,21 @@ interface MessageLike {
 	pin?: (reason?: string) => Promise<unknown>;
 	unpin?: (reason?: string) => Promise<unknown>;
 	startThread?: (options: unknown) => Promise<{id: string; name?: string}>;
+	hasThread?: boolean;
+	thread?: {id: string; name?: string; messageCount?: number | null} | null;
+	reactions?: CollectionLike<{emoji?: {id?: string | null; name?: string | null; animated?: boolean}; count?: number; me?: boolean}>;
+	react?: (emoji: string) => Promise<unknown>;
+	editedAt?: Date | null;
+	mentions?: {repliedUser?: {globalName?: string | null; username?: string} | null};
+	reference?: {messageId?: string} | null;
+	fetchReference?: () => Promise<MessageLike>;
 }
 interface RoleLike {
 	id: string;
 	name: string;
 	position: number;
+	hoist?: boolean;
+	color?: number;
 	managed?: boolean;
 	members?: CollectionLike<MemberLike>;
 }
@@ -503,19 +582,37 @@ interface OpusDecoderLike {
 }
 let opusDecoderCtor: (new (rate: number, channels: number) => OpusDecoderLike) | null = null;
 const receiveDecoders = new Map<string, OpusDecoderLike>();
-/** 20 ms stereo mix window: simultaneous speakers are summed, not
- * time-multiplexed into the playback ring. */
-let receiveMix: Float32Array | null = null;
-let receiveMixTimer: ReturnType<typeof setTimeout> | null = null;
+/** Receive pacing (2026-12-15 choppy-audio fix): decoded 20 ms
+ * frames queue per speaker and a 20 ms tick mixes exactly one
+ * frame per speaker. The previous design summed every packet
+ * arriving inside a 15 ms window at offset 0, so an early packet
+ * overlapped the previous frame (time-compressed garble) and the
+ * following window then had a gap; flush cadence also followed
+ * packet jitter straight into the playback ring, whose standing
+ * fill hit zero at every chunk boundary. Per-speaker FIFOs keep
+ * frames sequential; the renderer ring adds the jitter buffer. */
+export const RECEIVE_FRAME_FRAMES = 960; // 20 ms at 48 kHz
+const RECEIVE_QUEUE_CAP_FRAMES = 10; // 200 ms per speaker, drop oldest
+const receiveQueues = new Map<string, Array<Float32Array>>();
+const receiveLeftovers = new Map<string, Float32Array>();
+let receiveTickTimer: ReturnType<typeof setInterval> | null = null;
 
-function flushReceiveMix(): void {
-	receiveMixTimer = null;
-	const mix = receiveMix;
-	receiveMix = null;
-	if (mix == null) return;
-	for (let i = 0; i < mix.length; i++) {
-		mix[i] = Math.max(-1, Math.min(1, mix[i] ?? 0));
+function receiveTick(): void {
+	const mix = new Float32Array(RECEIVE_FRAME_FRAMES * 2);
+	let any = false;
+	for (const [userId, queue] of receiveQueues) {
+		const frame = queue.shift();
+		if (queue.length === 0) receiveQueues.delete(userId);
+		if (frame == null) continue;
+		any = true;
+		for (let i = 0; i < mix.length; i++) mix[i] = (mix[i] ?? 0) + (frame[i] ?? 0);
 	}
+	if (!any) {
+		if (receiveTickTimer != null) clearInterval(receiveTickTimer);
+		receiveTickTimer = null;
+		return;
+	}
+	for (let i = 0; i < mix.length; i++) mix[i] = Math.max(-1, Math.min(1, mix[i] ?? 0));
 	try {
 		receivePcmSink?.(mix);
 	} catch {
@@ -523,14 +620,25 @@ function flushReceiveMix(): void {
 	}
 }
 
-function mixReceivedPcm(samples: Float32Array): void {
-	if (receiveMix == null) receiveMix = new Float32Array(960 * 2);
-	const frames = Math.min(960, Math.floor(samples.length / 2));
-	for (let i = 0; i < frames * 2; i++) {
-		receiveMix[i] = (receiveMix[i] ?? 0) + (samples[i] ?? 0);
+/** Queue one decoded packet (any frame size) for paced mixing. */
+export function queueReceivedPcm(userId: string, samples: Float32Array): void {
+	const leftover = receiveLeftovers.get(userId);
+	const joined = leftover == null || leftover.length === 0
+		? samples
+		: (() => { const all = new Float32Array(leftover.length + samples.length); all.set(leftover); all.set(samples, leftover.length); return all; })();
+	const frameSamples = RECEIVE_FRAME_FRAMES * 2;
+	let queue = receiveQueues.get(userId);
+	if (queue == null) { queue = []; receiveQueues.set(userId, queue); }
+	let offset = 0;
+	while (joined.length - offset >= frameSamples) {
+		queue.push(joined.slice(offset, offset + frameSamples));
+		offset += frameSamples;
 	}
-	if (receiveMixTimer == null) {
-		receiveMixTimer = setTimeout(flushReceiveMix, 15);
+	while (queue.length > RECEIVE_QUEUE_CAP_FRAMES) queue.shift();
+	if (offset < joined.length) receiveLeftovers.set(userId, joined.slice(offset));
+	else receiveLeftovers.delete(userId);
+	if (queue.length > 0 && receiveTickTimer == null) {
+		receiveTickTimer = setInterval(receiveTick, 20);
 	}
 }
 
@@ -539,9 +647,10 @@ function clearReceiveDecoders(): void {
 		try { decoder.delete(); } catch { /* already gone */ }
 	}
 	receiveDecoders.clear();
-	if (receiveMixTimer != null) clearTimeout(receiveMixTimer);
-	receiveMixTimer = null;
-	receiveMix = null;
+	if (receiveTickTimer != null) clearInterval(receiveTickTimer);
+	receiveTickTimer = null;
+	receiveQueues.clear();
+	receiveLeftovers.clear();
 }
 let notificationSink: ((notification: DiscordNotification) => void) | null = null;
 let voiceStateSink: (() => void) | null = null;
@@ -629,6 +738,81 @@ export function pcmPeakDb(samples: Float32Array): number {
 	return peak > 0 ? Math.max(-120, 20 * Math.log10(peak)) : -120;
 }
 
+/** https-only URL for embed/attachment payloads crossing to the renderer. */
+export function safeDiscordHttpsUrl(value: unknown): string | null {
+	if (typeof value !== 'string' || value === '' || value.length > 2048) return null;
+	try {
+		const url = new URL(value);
+		return url.protocol === 'https:' ? url.toString() : null;
+	} catch {
+		return null;
+	}
+}
+function cappedText(value: unknown, max: number): string | null {
+	return typeof value === 'string' && value !== '' ? value.slice(0, max) : null;
+}
+export function mapDiscordEmbeds(embeds: Array<EmbedLike> | undefined): Array<DiscordEmbedInfo> {
+	if (!Array.isArray(embeds)) return [];
+	return embeds.slice(0, 10).map((embed) => ({
+		title: cappedText(embed.title, 256),
+		description: cappedText(embed.description, 4096),
+		url: safeDiscordHttpsUrl(embed.url),
+		color: typeof embed.color === 'number' && Number.isFinite(embed.color) ? embed.color & 0xffffff : null,
+		authorName: cappedText(embed.author?.name, 256),
+		authorUrl: safeDiscordHttpsUrl(embed.author?.url),
+		authorIconUrl: safeDiscordHttpsUrl(embed.author?.iconURL),
+		footerText: cappedText(embed.footer?.text, 2048),
+		footerIconUrl: safeDiscordHttpsUrl(embed.footer?.iconURL),
+		imageUrl: safeDiscordHttpsUrl(embed.image?.url),
+		thumbnailUrl: safeDiscordHttpsUrl(embed.thumbnail?.url),
+		fields: (Array.isArray(embed.fields) ? embed.fields : []).slice(0, 25).map((field) => ({
+			name: cappedText(field.name, 256) ?? '',
+			value: cappedText(field.value, 1024) ?? '',
+			inline: field.inline === true,
+		})),
+		timestamp: cappedText(embed.timestamp, 64),
+	}));
+}
+export function mapDiscordAttachments(
+	attachments: CollectionLike<AttachmentLike> | undefined,
+): Array<DiscordAttachmentInfo> {
+	if (attachments == null) return [];
+	const mapped: Array<DiscordAttachmentInfo> = [];
+	for (const attachment of attachments.values()) {
+		const url = safeDiscordHttpsUrl(attachment.url);
+		if (url == null) continue;
+		mapped.push({
+			name: cappedText(attachment.name, 256) ?? '添付ファイル',
+			url,
+			contentType: cappedText(attachment.contentType, 128),
+			size: typeof attachment.size === 'number' && Number.isFinite(attachment.size) ? attachment.size : null,
+		});
+		if (mapped.length >= 10) break;
+	}
+	return mapped;
+}
+
+/** Reaction chips (Fluxer shape: emoji + count + own highlight). */
+export function mapDiscordReactions(
+	reactions: MessageLike['reactions'],
+): Array<DiscordReactionInfo> {
+	if (reactions == null) return [];
+	const mapped: Array<DiscordReactionInfo> = [];
+	for (const reaction of reactions.values()) {
+		const name = cappedText(reaction.emoji?.name, 64);
+		if (name == null) continue;
+		mapped.push({
+			emojiId: typeof reaction.emoji?.id === 'string' && /^\d+$/.test(reaction.emoji.id) ? reaction.emoji.id : null,
+			emojiName: name,
+			animated: reaction.emoji?.animated === true,
+			count: typeof reaction.count === 'number' && Number.isFinite(reaction.count) ? Math.max(0, Math.floor(reaction.count)) : 0,
+			me: reaction.me === true,
+		});
+		if (mapped.length >= 20) break;
+	}
+	return mapped;
+}
+
 /** Why Discord voice cannot speak/listen despite a Ready connection. */
 export function discordVoiceBlockReason(state: {
 	botSelfMute: boolean;
@@ -650,6 +834,18 @@ function refreshBotVoiceBlockError(): void {
 	const reason = discordVoiceBlockReason({botSelfMute, botSelfDeaf, botServerMute, botServerDeaf});
 	if (reason != null) voiceError = reason;
 	else if (voiceError != null && /ミュート/.test(voiceError)) voiceError = null;
+}
+
+/** s16le stereo 48 kHz = 192 bytes/ms; one Opus frame = 20 ms. */
+export const DISCORD_SEND_FRAME_BYTES = 3840;
+export const DISCORD_SEND_PRIME_BYTES = DISCORD_SEND_FRAME_BYTES * 3; // 60 ms
+export const DISCORD_SEND_BACKLOG_CAP_BYTES = DISCORD_SEND_FRAME_BYTES * 8; // 160 ms
+export const DISCORD_SEND_BACKLOG_TARGET_BYTES = DISCORD_SEND_FRAME_BYTES * 4; // 80 ms
+/** Whole-frame bytes to discard so backlog returns to target. */
+export function discordSendBacklogDropBytes(readableLength: number): number {
+	if (readableLength <= DISCORD_SEND_BACKLOG_CAP_BYTES) return 0;
+	const excess = readableLength - DISCORD_SEND_BACKLOG_TARGET_BYTES;
+	return Math.ceil(excess / DISCORD_SEND_FRAME_BYTES) * DISCORD_SEND_FRAME_BYTES;
 }
 
 /** Feed Master OUT audio (interleaved stereo float32, 48 kHz). No-op unless sending. */
@@ -826,7 +1022,7 @@ async function loginDiscordBotOnce(generation: number): Promise<DiscordActionRes
 			// Gateway ready already populated the guild/channel caches;
 			// only pay REST when they are empty, then warm every guild's
 			// channel list (staggered, channels only).
-			if (collectionSize(next.guilds.cache) === 0) { restCalls++; await next.guilds.fetch().catch(() => null); }
+			if (collectionSize(next.guilds.cache) === 0) { await next.guilds.fetch().catch(() => null); }
 			for (const g of [...next.guilds.cache.values()]) prefetchDiscordGuild(g.id);
 			lastError = null;
 			logger.info('Discord bot logged in (invisible presence)');
@@ -910,6 +1106,7 @@ if(message.guildId) prefetchDiscordGuild(message.guildId);
 					: '（本文は特権インテント未許可のため表示できません。Discordモードでチャンネルを開いてください）',
 			guildId: message.guildId ?? null,
 			channelId: message.channelId ?? null,
+			authorId: message.author?.id ?? null,
 		});
 	}) as never);
 	// Cache invalidation so lists never serve pre-change data: member
@@ -1013,7 +1210,6 @@ async function listDiscordGuildsUncached(): Promise<DiscordActionResult<Array<Di
 	try {
 		// Gateway guildCreate keeps the cache current; REST only when empty.
 		if (collectionSize(active.guilds.cache) === 0) {
-			restCalls++;
 			// A failed fetch must not cache as "joined no servers".
 			await active.guilds.fetch();
 		}
@@ -1104,7 +1300,6 @@ async function listDiscordChannelsUncached(
 		// gateway (create/update/delete), so a populated cache needs
 		// no REST at all; fetch only fills an empty cache.
 		if (collectionSize(guild.channels.cache) === 0) {
-			restCalls++;
 			await guild.channels.fetch();
 		}
 		const channels: Array<DiscordChannelInfo> = [];
@@ -1114,7 +1309,11 @@ async function listDiscordChannelsUncached(
 			// 16 Media. Categories ship too: the renderer groups by
 			// parentId exactly like the Fluxer channel list. Threads
 			// are not action targets and stay out.
+			// 10 announcement thread, 11 public thread, 12 private
+			// thread: listed under their parent text channel and
+			// readable/postable like one (Fluxer thread list).
 			const kind = channel.type === 4 ? 'category'
+				: channel.type === 10 || channel.type === 11 || channel.type === 12 ? 'thread'
 				: channel.type === 0 || channel.type === 5 || channel.type === 15 || channel.type === 16 ? 'text'
 				: channel.type === 2 || channel.type === 13 ? 'voice' : 'other';
 			if (kind === 'other') continue;
@@ -1128,7 +1327,9 @@ async function listDiscordChannelsUncached(
 				kind,
 				topic: channel.topic ?? null,
 				slowmodeSeconds: channel.rateLimitPerUser ?? null,
-				parentId: channel.parentId ?? null,
+				parentId: kind === 'thread' ? null : channel.parentId ?? null,
+				threadParentId: kind === 'thread' ? channel.parentId ?? null : null,
+				messageCount: kind === 'thread' ? channel.messageCount ?? null : null,
 				position: channel.position ?? null,
 				viewable: true,
 			});
@@ -1146,8 +1347,14 @@ async function listDiscordChannelsUncached(
 			const raw = collectionGet(guild.channels.cache, c.id);
 			return raw != null && botCanViewChannel(guild, raw);
 		});
+		// Threads inherit parent visibility: a thread whose parent
+		// text channel is hidden must not surface anywhere either.
+		const visibleIds = new Set(visibleChannels.map((c) => c.id));
+		const finalChannels = visibleChannels.filter(
+			(c) => c.kind !== 'thread' || (c.threadParentId != null && visibleIds.has(c.threadParentId)),
+		);
 		channels.length = 0;
-		channels.push(...visibleChannels);
+		channels.push(...finalChannels);
 		// Discord order is position, not kind/name: the renderer groups
 		// root -> categories, exact position order inside each group.
 		channels.sort((a, b) => (a.position ?? Number.MAX_SAFE_INTEGER) - (b.position ?? Number.MAX_SAFE_INTEGER) || a.name.localeCompare(b.name, 'ja'));
@@ -1186,7 +1393,6 @@ async function loadMemberRoster(
 			rawMembers = [];
 			let after = '0';
 			for (let page = 0; page < 5; page++) {
-				restCalls++;
 				const query = new URLSearchParams({limit: '1000', after});
 				let batch: Array<RawGuildMember> | null;
 				try {
@@ -1206,7 +1412,6 @@ async function loadMemberRoster(
 			if (rawMembers.length === 0) rawMembers = null;
 		}
 		if (rawMembers == null && collectionSize(guild.members.cache) <= 1) {
-			restCalls++;
 			await (guild.members.fetch({limit: 100}) as Promise<unknown>).catch(() => null);
 		}
 		return {ok: true, data: {rawMembers}};
@@ -1355,10 +1560,9 @@ export async function joinDiscordVoice(
 		// (REST, cached afterwards) makes the forwarding — and the
 		// permission checks below — real instead of skipped.
 		if (guild.members.me == null && active.user?.id != null) {
-			restCalls++;
 			await guild.members.fetch(active.user.id).catch(() => null);
 		}
-		if (collectionSize(guild.channels.cache) === 0) { restCalls++; await guild.channels.fetch().catch(() => null); }
+		if (collectionSize(guild.channels.cache) === 0) { await guild.channels.fetch().catch(() => null); }
 		if (joinStale()) return {ok: false, error: 'ボイス参加が取り消されました。'};
 		const channel = [...guild.channels.cache.values()].find((entry) => entry.id === channelId);
 		if (channel == null) {
@@ -1399,24 +1603,30 @@ export async function joinDiscordVoice(
 			| undefined;
 		const readyStatus = (voiceLib.VoiceConnectionStatus as {Ready?: unknown} | undefined)?.Ready ?? 'ready';
 		const {Readable} = await import('node:stream');
-		// Bounded standing latency (2026-12-15): s16le stereo
-		// 48 kHz = 192 bytes/ms. Default highWaterMark (16 KiB)
-		// could hold ~85 ms, and a stall backlog would then play
-		// out late indefinitely. Cap the backlog at ~25 ms (one
-		// 20 ms Opus frame plus one 5 ms engine frame) by
-		// discarding oldest audio; realtime send never queues.
+		// Send jitter buffer (2026-12-15 choppy-audio fix): the
+		// engine produces 5 ms chunks, @discordjs/voice consumes
+		// one 20 ms Opus frame per tick at an unrelated phase.
+		// Capping the backlog at one frame (the previous 3840 B)
+		// meant a tick landing before the 4th chunk found <20 ms
+		// (missed frame = silence chop) and any consumer delay
+		// made the next pushes discard 10 ms. Standing headroom
+		// is now primed with silence on send start (below) and
+		// the backlog may hold 160 ms before oldest frames drop
+		// to an 80 ms target; normal standing stays ~60-80 ms.
 		// (Re)build the send stream+resource. A stopped player
 		// (idle) can never unpause, so re-enabling sending after
 		// any stop must play a fresh resource; before 2026-12-15
 		// unpause() silently did nothing and sending stayed
 		// "on" with no audio ever reaching Discord.
 		restartSendResource = () => {
-			const stream = new Readable({read() {}, highWaterMark: 3840});
+			const stream = new Readable({read() {}, highWaterMark: DISCORD_SEND_BACKLOG_CAP_BYTES});
 			pcmPush = (chunk) => {
-				while (stream.readableLength > 3840) {
-					const dropped = stream.read(1920) as Buffer | null;
-					if (dropped == null) break;
+				let drop = discordSendBacklogDropBytes(stream.readableLength);
+				while (drop > 0) {
+					const dropped = stream.read(Math.min(drop, DISCORD_SEND_FRAME_BYTES)) as Buffer | null;
+					if (dropped == null || dropped.length === 0) break;
 					droppedSendBytes += dropped.length;
+					drop -= dropped.length;
 				}
 				stream.push(chunk);
 			};
@@ -1571,7 +1781,7 @@ export async function joinDiscordVoice(
 							samples[i] = pcm.readInt16LE(i * 2) / 32768;
 						}
 						receivePeakDb = pcmPeakDb(samples);
-						mixReceivedPcm(samples);
+						queueReceivedPcm(userId, samples);
 					} catch {
 						// One bad packet must not drop receive; count it
 						// so DAVE/decode loss is visible numerically.
@@ -1584,6 +1794,8 @@ export async function joinDiscordVoice(
 				userStream.on('error', () => {
 					decodeErrors += 1;
 					receiveStreams.delete(userId);
+					receiveQueues.delete(userId);
+					receiveLeftovers.delete(userId);
 					const held = receiveDecoders.get(userId);
 					if (held != null) {
 						receiveDecoders.delete(userId);
@@ -1592,6 +1804,8 @@ export async function joinDiscordVoice(
 				});
 				userStream.on('end', () => {
 					receiveStreams.delete(userId);
+					receiveQueues.delete(userId);
+					receiveLeftovers.delete(userId);
 					const held = receiveDecoders.get(userId);
 					if (held != null) {
 						receiveDecoders.delete(userId);
@@ -1684,11 +1898,9 @@ export function setDiscordSending(enabled: unknown): DiscordActionResult<Discord
 		resetSending();
 		return {ok: false, error: voiceError ?? 'ボイスチャンネルに参加していません。先に参加してください。'};
 	}
-	sending = true;
 	try {
 		// Idle player (stopped after a long stall / error) cannot
-		// unpause: play a fresh resource. Paused resumes in place;
-		// buffering/playing needs nothing (PCM gate just opened).
+		// unpause: play a fresh resource. Paused resumes in place.
 		const status = player.state?.status;
 		if (status === 'idle' || pcmPush == null) {
 			if (restartSendResource == null) throw new Error('送信ストリームがありません。再度参加してください。');
@@ -1696,6 +1908,12 @@ export function setDiscordSending(enabled: unknown): DiscordActionResult<Discord
 		} else if (status === 'paused' || status === 'autopaused') {
 			player.unpause();
 		}
+		// Prime 60 ms of silence so the consumer tick always finds
+		// a full 20 ms frame despite producer/consumer phase and
+		// jitter (see restartSendResource). Gate opens after, so
+		// real audio queues behind the prime, never interleaved.
+		pcmPush?.(Buffer.alloc(DISCORD_SEND_PRIME_BYTES));
+		sending = true;
 	} catch (error) {
 		resetSending();
 		return {ok: false, error: plainDiscordError(error)};
@@ -1759,6 +1977,15 @@ async function listDiscordMessagesUncached(
 		if (accessError != null) return {ok: false, error: accessError};
 		const fetched = (await channel.messages.fetch({limit: capped})) as CollectionLike<MessageLike>;
 		const messages = [...fetched.values()].map((message) => ({
+			edited: message.editedAt != null,
+			replyTo: message.reference?.messageId != null
+				? {author: message.mentions?.repliedUser?.globalName ?? message.mentions?.repliedUser?.username ?? 'メンバー', content: ''}
+				: null,
+			reactions: mapDiscordReactions(message.reactions),
+			thread: message.thread != null ? {id: message.thread.id, name: cappedText(message.thread.name, 100) ?? 'スレッド', messageCount: message.thread.messageCount ?? null} : null,
+			embeds: mapDiscordEmbeds(message.embeds),
+			attachments: mapDiscordAttachments(message.attachments),
+			stickers: message.stickers == null ? [] : [...message.stickers.values()].map((sticker) => sticker.name ?? 'スタンプ').slice(0, 10),
 			id: message.id,
 			author: message.member?.displayName ?? message.author?.globalName ?? message.author?.username ?? '(不明)',
 			authorUsername: message.author?.username ?? null,
@@ -1819,7 +2046,6 @@ function collectionSize<V>(cache: CollectionLike<V>): number {
 async function resolveChannel(active: ClientLike, channelId: string): Promise<ChannelLike | null> {
 	const hit = active.channels.cache != null ? collectionGet(active.channels.cache, channelId) : undefined;
 	if (hit != null) return hit;
-	restCalls++;
 	return active.channels.fetch(channelId);
 }
 
@@ -1828,7 +2054,6 @@ async function fetchGuild(active: ClientLike, guildId: string): Promise<GuildLik
 	// gateway cache already holds the guild.
 	const hit = collectionGet(active.guilds.cache, guildId);
 	if (hit != null) return hit;
-	restCalls++;
 	return (await active.guilds.fetch(guildId)) as GuildLike;
 }
 
@@ -1860,7 +2085,6 @@ async function fetchMember(guild: GuildLike, memberId: string): Promise<MemberLi
 	// enforces permission/hierarchy server-side on the action itself.
 	const hit = collectionGet(guild.members.cache, memberId);
 	if (hit != null) return hit;
-	restCalls++;
 	const fetched = await (guild.members.fetch(memberId) as Promise<MemberLike>).catch(() => null);
 	return fetched ?? collectionGet(guild.members.cache, memberId) ?? null;
 }
@@ -1892,7 +2116,7 @@ async function getDiscordGuildOverviewUncached(
 		// Core overview (roles/capabilities) needs no extra REST beyond
 		// roles; events/webhooks/invites are lazy (full=true, on open)
 		// and fetched in parallel, not serially.
-		if (collectionSize(guild.roles.cache) === 0) { restCalls++; await guild.roles.fetch().catch(() => null); }
+		if (collectionSize(guild.roles.cache) === 0) { await guild.roles.fetch().catch(() => null); }
 		const permissions = botPermissions(guild);
 		// One permission evaluation per channel for all refs below.
 		const visibleRefs = visibleChannelRefs(guild);
@@ -1903,7 +2127,6 @@ async function getDiscordGuildOverviewUncached(
 		let invites: DiscordGuildOverview['invites'] = [];
 		let invitesError: string | null = null;
 		if (full) {
-			restCalls += 3;
 			const [eventsR, hooksR, invitesR] = await Promise.allSettled([
 				guild.scheduledEvents.fetch(),
 				guild.fetchWebhooks != null ? guild.fetchWebhooks() : Promise.reject(new Error('unavailable')),
@@ -1926,6 +2149,8 @@ async function getDiscordGuildOverviewUncached(
 						id: role.id,
 						name: role.name,
 						position: role.position,
+						hoist: role.hoist === true,
+						color: typeof role.color === 'number' && role.color !== 0 ? role.color & 0xffffff : null,
 						memberCount: role.members ? collectionSize(role.members) : null,
 						managed: role.managed ?? false,
 					}))
@@ -1934,6 +2159,7 @@ async function getDiscordGuildOverviewUncached(
 					id: emoji.id,
 					name: emoji.name ?? '絵文字',
 					animated: emoji.animated ?? false,
+					url: `https://cdn.discordapp.com/emojis/${emoji.id}.${emoji.animated ? 'gif' : 'png'}?size=64`,
 				})),
 				events: [...guild.scheduledEvents.cache.values()].map((event) => ({
 					id: event.id,
@@ -1986,6 +2212,8 @@ export type DiscordBotAction =
 	| 'message-delete'
 	| 'message-pin'
 	| 'message-unpin'
+	| 'message-react'
+	| 'message-unreact'
 	| 'thread-create'
 	| 'member-kick'
 	| 'member-ban'
@@ -2078,6 +2306,38 @@ export async function performDiscordAction(
 				if (channelId != null) discordCache.invalidate(`messages:${channelId}:`);
 				return {ok: true, data: {messageId: message.id}};
 			}
+			case 'message-react':
+			case 'message-unreact': {
+				const denied = missingPermission(guild, 'AddReactions', channel);
+				if (denied) return denied;
+				const message = await fetchMessage();
+				if (!('id' in message)) return message;
+				// Custom emoji: name:id from this guild only; unicode
+				// emoji: short capped string. Never arbitrary markup.
+				const emojiId = payloadId(payload, 'emojiId');
+				const emojiName = payloadText(payload, 'emojiName', 64);
+				let emoji: string | null = null;
+				if (emojiId != null && emojiName != null && /^[A-Za-z0-9_]+$/.test(emojiName)) {
+					const known = [...guild.emojis.cache.values()].some((entry) => entry.id === emojiId);
+					if (!known) return {ok: false, error: 'その絵文字はこのサーバーのものではありません。'};
+					emoji = `${emojiName}:${emojiId}`;
+				} else if (emojiName != null && !/[<>@#:]/.test(emojiName)) {
+					emoji = emojiName;
+				}
+				if (emoji == null) return {ok: false, error: 'リアクション絵文字を選択してください。'};
+				if (action === 'message-react') await message.react?.(emoji);
+				else {
+					const reactions = message.reactions as unknown as {cache?: Map<string, {users?: {remove?: (id: string) => Promise<unknown>}}> } | undefined;
+					const key = emojiId ?? emojiName!;
+					const reaction = reactions?.cache?.get(key);
+					if (reaction?.users?.remove == null || active.user?.id == null) {
+						return {ok: false, error: 'リアクションを解除できませんでした。履歴を更新してください。'};
+					}
+					await reaction.users.remove(active.user.id);
+				}
+				if (channelId != null) discordCache.invalidate(`messages:${channelId}:`);
+				return {ok: true, data: {messageId: message.id}};
+			}
 			case 'thread-create': {
 				const denied = missingPermission(guild, 'CreatePublicThreads', channel);
 				if (denied) return denied;
@@ -2087,6 +2347,8 @@ export async function performDiscordAction(
 					const message = await fetchMessage();
 					if (!('id' in message)) return message;
 					const thread = await message.startThread?.({name, autoArchiveDuration: 1440, reason});
+					discordCache.invalidate(`channels:${guildId}`);
+					if (channelId != null) discordCache.invalidate(`messages:${channelId}:`);
 					return {ok: true, data: {threadId: thread?.id ?? null, name}};
 				}
 				const target = needChannel();
