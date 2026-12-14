@@ -38,10 +38,6 @@ pub struct Settings {
     pub meter_fps: u32,
     pub daw_channel_pair_start: usize,
     pub discord_gain_db: f32,
-    pub publish_separate_tracks: bool,
-    /// Individual-track publish cap (1..16); below 2 the bridge can
-    /// only publish the Mix bus, so the engine folds voice into it.
-    pub max_tracks: usize,
     pub music_preset: bool,
     /// Low-spec quality tier ('auto'|'high'|'balanced'|'low'|'minimum').
     /// Caps meter fps in-engine (see meter_fps_cap) so a hand-edited
@@ -53,10 +49,9 @@ pub struct Settings {
     /// 2 = stereo as-is. Mono selections are duplicated to L/R
     /// before preamp/inserts/pan so voice is never left-only.
     pub voice_input_channel: u8,
-    /// Audio-share slot destination ('fluxer'|'discord'|'both');
-    /// a discord-only share mix is excluded from the mic-test
-    /// master tap (sharing itself is exempt from master routing).
-    pub audio_share_discord_only: bool,
+    /// Audio-share slot: share-origin input exits direct
+    /// (bus 2), bypassing mixer routing and the master.
+    pub audio_share_enabled: bool,
 }
 
 impl Default for Settings {
@@ -70,14 +65,12 @@ impl Default for Settings {
             meter_fps: 60,
             daw_channel_pair_start: 0,
             discord_gain_db: 0.0,
-            publish_separate_tracks: true,
-            max_tracks: 8,
             music_preset: true,
             quality_tier: "auto".into(),
             heavy_effects_off: false,
             pan_depth_db: 0.0,
             voice_input_channel: 0,
-            audio_share_discord_only: false,
+            audio_share_enabled: false,
         }
     }
 }
@@ -133,16 +126,6 @@ pub struct DawConfig {
 /// New sends start at -inf in the UI.
 pub const MASTER_IN_ID: &str = "master-in";
 
-/// Default final destination for a MasterIN ("Out") route.
-pub fn default_master_destination(from_id: &str) -> &'static str {
-    match from_id {
-        "voice-mic" | "voice-bus" => "fluxer-voice",
-        "discord-bus" => "discord-bot",
-        "monitor-bus" => "local-monitor",
-        _ => "fluxer-live",
-    }
-}
-
 #[derive(Clone, Debug)]
 pub struct RouteConfig {
     pub id: String,
@@ -159,24 +142,33 @@ pub struct RouteConfig {
 }
 
 impl RouteConfig {
-    /// Effective final destination (MasterIN carries it; a direct
-    /// voice-channel route is treated as MasterIN-bound so Master
-    /// OUT is always the voice-channel audio).
+    /// Canonical master subset: "fluxer-voice" | "fluxer-live" |
+    /// "local-monitor", the bus id for bus routes, or "" for an
+    /// unset MasterIN route (sends nowhere; no source-kind
+    /// default). Legacy Discord routes join Live because Discord
+    /// always receives the whole Master OUT (Voice+Live); there
+    /// is no direct Discord/Monitor bypass.
     pub fn destination(&self) -> &str {
         if self.to_id == MASTER_IN_ID {
             match self.master_destination.as_deref() {
-                Some(d @ ("fluxer-voice" | "fluxer-live" | "discord-bot" | "local-monitor")) => d,
-                _ => default_master_destination(&self.from_id),
+                Some(d @ ("fluxer-voice" | "fluxer-live" | "local-monitor")) => d,
+                Some("discord-bot") => "fluxer-live",
+                _ => "",
             }
+        } else if self.to_id == "discord-bot" {
+            "fluxer-live"
         } else {
             &self.to_id
         }
     }
     /// True when this route enters the master stage: MasterIN
-    /// routes, plus any direct voice-channel route (enforced).
+    /// routes and every legacy destination route (canonicalized).
     pub fn via_master(&self) -> bool {
         self.to_id == MASTER_IN_ID
-            || matches!(self.to_id.as_str(), "fluxer-voice" | "fluxer-live")
+            || matches!(
+                self.to_id.as_str(),
+                "fluxer-voice" | "fluxer-live" | "discord-bot" | "local-monitor"
+            )
     }
 }
 
@@ -464,8 +456,6 @@ impl EngineConfig {
                 0.0,
             )
             .clamp(-60.0, 12.0),
-            publish_separate_tracks: true,
-            max_tracks: 8,
             music_preset: true,
             // Electron may inject the resolved tier as
             // effectiveQualityTier (auto already degraded); it wins
@@ -480,8 +470,7 @@ impl EngineConfig {
                 Some("stereo") => 2,
                 _ => 0,
             },
-            audio_share_discord_only: bool_of(get("audioShareEnabled"), false)
-                && str_of(get("audioShareDestination")).as_deref() == Some("discord"),
+            audio_share_enabled: bool_of(get("audioShareEnabled"), false),
         };
         config.master_gain_db = f32_of(get("masterGainDb"), 0.0).clamp(-60.0, 12.0);
         config.master_muted = bool_of(get("masterMuted"), false);
@@ -703,7 +692,7 @@ impl EngineConfig {
         if !render_loopback {
             return false;
         }
-        ["fluxer-live", "fluxer-voice", "discord-bot", "local-monitor"]
+        ["fluxer-live", "fluxer-voice", "local-monitor"]
             .iter()
             .any(|dest| {
                 self.routes.iter().any(|route| {
@@ -788,15 +777,8 @@ impl EngineConfig {
     fn worst_downstream_gain_db(&self, start: &str, gains: &[Option<f32>]) -> f32 {
         const DESTINATIONS: [&str; 5] =
             ["fluxer-live", "fluxer-voice", "discord-bot", "local-monitor", MASTER_IN_ID];
-        // MasterIN / voice-channel pass the master; direct
-        // Discord/monitor bypass it.
-        let terminal_db = |id: &str| {
-            if matches!(id, MASTER_IN_ID | "fluxer-voice" | "fluxer-live") {
-                self.master_total_gain_db()
-            } else {
-                0.0
-            }
-        };
+        // Every destination route passes the master (no bypass).
+        let terminal_db = |_id: &str| self.master_total_gain_db();
         if DESTINATIONS.contains(&start) {
             return terminal_db(start);
         }
@@ -849,78 +831,97 @@ impl EngineConfig {
         }
     }
 
-    /// Single stereo bus publish: separate tracks off, or the track
-    /// cap leaves room for the Mix track only. The engine folds the
-    /// voice destination into the live bus so voice is not dropped.
-    pub fn single_bus_publish(&self) -> bool {
-        !self.settings.publish_separate_tracks || self.settings.max_tracks < 2
-    }
-
-    /// True when `from` reaches any of `destinations` through
-    /// enabled, unmuted routes (legacy empty route table keeps the
-    /// canonical voice->voice / daw->live-bus->live paths).
+    /// True when `from` reaches any canonical master subset in
+    /// `destinations` through enabled, unmuted routes (bus hops
+    /// included). "discord-bot" is reached by Voice/Live subsets
+    /// because Master OUT feeds Discord as a whole. Legacy empty
+    /// route table keeps voice->Voice / daw->Live canonical.
     pub fn reaches_destination(&self, from: &str, destinations: &[&str]) -> bool {
+        let wanted = |subset: &str| {
+            destinations.contains(&subset)
+                || (destinations.contains(&"discord-bot")
+                    && matches!(subset, "fluxer-voice" | "fluxer-live"))
+        };
         if self.routes.is_empty() {
             return match from {
-                "voice-mic" => destinations.contains(&"fluxer-voice"),
-                "daw-share" => destinations.contains(&"fluxer-live"),
+                "voice-mic" => wanted("fluxer-voice"),
+                "daw-share" => wanted("fluxer-live"),
                 _ => false,
             };
         }
-        destinations.iter().any(|dest| {
-            self.routes.iter().any(|route| {
-                route.enabled
-                    && !route.muted
-                    && route.from_id == from
-                    && (route.destination() == *dest
-                        || self.route_path(&route.to_id, dest).is_some())
-            })
-        })
+        let mut visited: Vec<&str> = vec![from];
+        let mut stack: Vec<&str> = vec![from];
+        while let Some(node) = stack.pop() {
+            for route in self
+                .routes
+                .iter()
+                .filter(|r| r.enabled && !r.muted && r.from_id == node)
+            {
+                let subset = route.destination();
+                if matches!(subset, "fluxer-voice" | "fluxer-live" | "local-monitor") {
+                    if wanted(subset) {
+                        return true;
+                    }
+                } else if !subset.is_empty() && !visited.contains(&subset) {
+                    visited.push(subset);
+                    stack.push(subset);
+                }
+            }
+        }
+        false
     }
 
     /// Routing-aware capture need: a source is captured when the
-    /// monitor UI is visible, when its own destination is active,
-    /// or when a send routes it into an active destination (DAW
-    /// into the voice destination during a call, voice into the
-    /// live/Discord destination while sharing). Track-off always
-    /// releases capture. Previously call-only activity never
-    /// captured DAW (Mix track silent unless the mixer was open)
-    /// and share-only activity never captured voice sends.
-    /// Discord sending takes the post-master tap (voice + Mix
-    /// destinations through the master) whenever no enabled
-    /// discord-bot route exists, and the default profile routes
-    /// voice only to fluxer-voice with the discord route
-    /// disabled: Discord-only sending must therefore capture
-    /// voice that reaches fluxer-voice too, or the Bot sends
-    /// silence unless the mixer happens to be open
-    /// (2026-12-15 no-input-audio defect).
+    /// monitor UI is visible or when it reaches a master subset
+    /// that is live. Master OUT feeds Fluxer+Discord at once, so
+    /// Voice/Live routes capture for call, share and Discord
+    /// sending alike; Monitor cue captures while audio is live.
+    /// Track-off always releases capture.
     pub fn voice_capture_needed(&self, activity: &Activity) -> bool {
         !self.voice_strip.inactive
             && (activity.studio_ui_visible
                 || activity.mic_test_monitor
                 || activity.in_call
+                // Sharing without a call publishes Live only, so
+                // a Voice-only route does not wake the mic;
+                // Discord sending takes Master OUT whole.
                 || (activity.live_sharing
                     && self.reaches_destination(
                         "voice-mic",
-                        &["fluxer-live", "discord-bot", "local-monitor"],
+                        &["fluxer-live", "local-monitor"],
                     ))
                 || (activity.discord_sending
                     && self.reaches_destination(
                         "voice-mic",
-                        &["fluxer-voice", "fluxer-live", "discord-bot", "local-monitor"],
+                        &["fluxer-voice", "fluxer-live", "local-monitor"],
                     )))
     }
 
     pub fn daw_capture_needed(&self, activity: &Activity) -> bool {
-        !self.live_strip.inactive
-            && (activity.studio_ui_visible
-                || activity.live_sharing
-                || activity.discord_sending
-                || (activity.in_call
-                    && self.reaches_destination(
-                        "daw-share",
-                        &["fluxer-voice", "fluxer-live", "discord-bot", "local-monitor"],
-                    )))
+        if self.live_strip.inactive {
+            return false;
+        }
+        if activity.studio_ui_visible || activity.mic_test_monitor {
+            return true;
+        }
+        // Direct share/screen audio bypasses routing/master.
+        // The audio-share slot captures even with no Out route;
+        // while screen-share audio is direct, the share-origin
+        // input is kept out of the master (double prevention),
+        // so it only captures for the direct audio-share output.
+        if self.settings.audio_share_enabled
+            && (activity.in_call || activity.live_sharing || activity.discord_sending)
+        {
+            return true;
+        }
+        if activity.share_audio_direct {
+            return false;
+        }
+        (activity.in_call || activity.live_sharing || activity.discord_sending)
+            && self.reaches_destination(
+                "daw-share",
+                &["fluxer-voice", "fluxer-live", "local-monitor"],
+            )
     }
 
     /// Effective gain per route (None = disabled/muted), with the
@@ -1209,6 +1210,13 @@ pub fn validate_process_loopback_target(
 pub struct Activity {
     pub in_call: bool,
     pub live_sharing: bool,
+    /// Direct share/screen audio live: bypasses mixer routing
+    /// and master; share-origin routes are gated out of the
+    /// master graph so the same audio is not heard twice.
+    pub share_audio_direct: bool,
+    /// Screen-share audio specifically; wins over audio-share
+    /// direct output (only one direct share track sounds).
+    pub screen_share_audio_direct: bool,
     pub discord_sending: bool,
     pub studio_ui_visible: bool,
     /// Dynamic display (meters/GR/diagnostics) actually on screen.
@@ -1230,6 +1238,8 @@ impl Activity {
         Self {
             in_call: bool_of(value.get("inCall"), false),
             live_sharing: bool_of(value.get("liveSharing"), false),
+            share_audio_direct: bool_of(value.get("shareAudioDirect"), false),
+            screen_share_audio_direct: bool_of(value.get("screenShareAudioDirect"), false),
             discord_sending: bool_of(value.get("discordSending"), false),
             studio_ui_visible: bool_of(value.get("studioUiVisible"), false),
             // Older Electron builds omit metersVisible: fall back to
@@ -1724,9 +1734,8 @@ mod tests {
         // Voice only reaches fluxer-voice: no voice capture while
         // sharing without a call.
         assert!(!config.voice_capture_needed(&share));
-        // Discord-only sending (default routes, discord route
-        // disabled) sends the post-master tap, so voice reaching
-        // fluxer-voice must capture with the mixer closed.
+        // Discord sending takes Master OUT whole, so voice
+        // reaching Out·Voice must capture with the mixer closed.
         let discord = Activity { discord_sending: true, ..Default::default() };
         assert!(config.voice_capture_needed(&discord));
         assert!(config.daw_capture_needed(&discord));
@@ -1754,13 +1763,41 @@ mod tests {
         let monitor = Activity { studio_ui_visible: true, ..Default::default() };
         assert!(!config.voice_capture_needed(&monitor));
         assert!(!config.daw_capture_needed(&monitor));
-        // Separate-track publish and the track cap are fixed values:
-        // stale profile settings must not switch to single-bus publish.
-        let profile = json!({"settings": {"publishSeparateTracks": false, "maxTracks": 1}});
+        // Direct share/screen audio: audio-share captures with
+        // no Out route at all; screen direct alone does not wake
+        // the share-origin capture (it is kept out of the master).
+        let profile = json!({"settings": {"audioShareEnabled": true}, "routes": []});
         let config = EngineConfig::from_profile(&profile);
-        assert!(config.settings.publish_separate_tracks);
-        assert_eq!(config.settings.max_tracks, 8);
-        assert!(!config.single_bus_publish());
+        assert!(config.settings.audio_share_enabled);
+        assert!(config.daw_capture_needed(&call));
+        let profile = json!({
+            "routes": [
+                {"id":"d","fromId":"daw-share","toId":"fluxer-live","enabled":true,"gainDb":0}
+            ]
+        });
+        let config = EngineConfig::from_profile(&profile);
+        let screen_direct = Activity {
+            in_call: true,
+            live_sharing: true,
+            share_audio_direct: true,
+            screen_share_audio_direct: true,
+            ..Default::default()
+        };
+        assert!(!config.daw_capture_needed(&screen_direct));
+        // Separate tracks are fixed ON in code (no setting field
+        // exists to fold Voice into Live); stale profile values
+        // are simply unread. Destination routing stays changeable:
+        // a DAW route to Out·Voice reaches Voice and Discord.
+        let profile = json!({
+            "settings": {"publishSeparateTracks": false, "maxTracks": 1},
+            "routes": [
+                {"id":"d","fromId":"daw-share","toId":"master-in","masterDestination":"fluxer-voice","enabled":true,"gainDb":0}
+            ]
+        });
+        let config = EngineConfig::from_profile(&profile);
+        assert!(config.reaches_destination("daw-share", &["fluxer-voice"]));
+        assert!(config.reaches_destination("daw-share", &["discord-bot"]));
+        assert!(!config.reaches_destination("daw-share", &["fluxer-live"]));
     }
 
     #[test]
