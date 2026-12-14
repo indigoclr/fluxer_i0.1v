@@ -17,6 +17,7 @@ import {
 import * as ModalCommands from '@app/features/ui/commands/ModalCommands';
 import * as VoiceSettingsCommands from '@app/features/voice/commands/VoiceSettingsCommands';
 import {openDiscordModeSettings} from '@app/features/voice/components/discord/DiscordMode';
+import {MixerStripBank, MixerViewControls} from '@app/features/voice/components/mixer/ChannelStrip';
 import {setStudioMixerOpen} from '@app/features/voice/components/mixer/StudioMixerPanel';
 import {getSectionDefinition} from '@app/features/user/components/settings_utils/SettingsSectionRegistry';
 import {useLingui} from '@lingui/react/macro';
@@ -25,8 +26,7 @@ import {
 	formatStudioLatencyDiagnostics,
 	getStudioLatencySnapshot,
 } from '@app/features/voice/studio/LatencyDiagnostics';
-import {announceProfileSaved, applyProfilePatch, flushDeferredProfileSave, PROFILE_SAVED_EVENT, profilePatch, saveProfilePatch} from '@app/features/voice/studio/ProfilePatch';
-import {loadStudioUiState, patchStudioUiState} from '@app/features/voice/studio/StudioUiState';
+import {applyProfilePatch, flushDeferredProfileSave, PROFILE_SAVED_EVENT, profilePatch, saveProfilePatch} from '@app/features/voice/studio/ProfilePatch';
 import type React from 'react';
 import {useCallback, useEffect, useId, useRef, useState} from 'react';
 
@@ -39,7 +39,7 @@ import {useCallback, useEffect, useId, useRef, useState} from 'react';
  * mixer-wide settings only (strip/routing/insert editing lives in
  * the mixer panel), direct-input-only insert chain (built-in + VST3; mixer-input/app/bus/master have no processing),
  * call-test (feature enable) panel, audio/publish + video quality
- * + track assignment settings, Discord Bot and portable status.
+ * settings and the Discord Bot entry.
  *
  * Talks to the main process through the `fluxerStudio` preload bridge
  * (same IPC channels as the old window). Settings persist via
@@ -57,16 +57,12 @@ interface StudioSource {
 	deviceId: string | null;
 	channelPairStart: number;
 	mono: boolean;
-	latencyCompensationMs: number;
-	/** Publish track name; '' falls back to display name. */
-	trackName: string;
 	/** Capture device label only. */
 	deviceName?: string | null;
 	inputKind?: string;
 	inputGroup?: string;
 	targetProcessId?: number | null;
 	targetProcessName?: string | null;
-	trackEnabled: boolean;
 }
 
 interface ChannelStrip {
@@ -120,7 +116,7 @@ interface Vst3Slot {
 	bypassed: boolean;
 	stateBase64: string | null;
 	/** Built-in insert kind; absent/null for VST3 slots. */
-	builtinKind?: 'gate' | 'eq' | 'compressor' | 'limiter' | null;
+	builtinKind?: 'gate' | 'eq' | 'compressor' | 'limiter' | 'gain' | null;
 	/** Built-in insert parameters (saved in profile/presets). */
 	builtinParams?: Record<string, number | boolean>;
 	/** Empty well placeholder: position kept, engine skips it. */
@@ -138,7 +134,6 @@ interface StudioSettings {
 	mixerPanelHeightPx?: number;
 	mixerBottomCollapsed?: boolean;
 	mixerWideMeters?: boolean;
-	panDepthDb?: number;
 	mixerFrozenInsertEnabled?: Record<string, boolean> | null;
 	mixerPresets: Array<{name: string; stripsJson: string; mixerJson?: string}>;
 	screenShareRegionEnabled: boolean;
@@ -194,8 +189,6 @@ interface StudioProfile {
 	};
 	discord: {
 		applicationId: string | null;
-		guildId: string | null;
-		voiceChannelId: string | null;
 		tokenSecretName: string;
 		gainDb: number;
 		notificationsEnabled?: boolean;
@@ -321,7 +314,6 @@ interface FluxerStudioApi {
 	getProfile(): Promise<{profile: StudioProfile} | StudioProfile>;
 	saveProfile(profile: StudioProfile): Promise<SaveResult>;
 	updateProfile?(patch: unknown): Promise<unknown>;
-	portableStatus(): Promise<{portable: boolean}>;
 	scanVst3(folders: Array<string>, force?: boolean): Promise<Array<FoundPlugin>>;
 	updateActivity(activity: unknown): Promise<PowerPlan>;
 	powerPlan(): Promise<PowerPlan>;
@@ -329,15 +321,12 @@ interface FluxerStudioApi {
 	engineStatus(): Promise<EngineStatus>;
 	selfTest(): Promise<{checks: Array<{name: string; ok: boolean; detail: string}>}>;
 	machineInfo(): Promise<MachineInfo>;
-	machineLoad(): Promise<MachineLoad>;
 }
 
 function getStudioApi(): FluxerStudioApi | null {
 	if (typeof window === 'undefined') return null;
 	return (window as unknown as {fluxerStudio?: FluxerStudioApi}).fluxerStudio ?? null;
 }
-
-const STUDIO_SEEN_KEY = 'fluxer-studio-tab-seen';
 
 // ---- Low-spec quality tiers ----
 // SINGLE CONTROLLER: the main process (QualityTier.ts +
@@ -545,39 +534,6 @@ function NumField(props: {
 	);
 }
 
-function RangeField(props: {
-	label: string;
-	value: number;
-	min: number;
-	max: number;
-	step: number;
-	valueLabel?: string;
-	disabled?: boolean;
-	onChange: (value: number) => void;
-}): React.ReactElement {
-	return (
-		<label className={styles.label}>
-			{props.label}
-			<span className={styles.row}>
-				<input
-					className={styles.range}
-					type="range"
-					aria-label={props.label}
-					disabled={props.disabled}
-					value={props.value}
-					min={props.min}
-					max={props.max}
-					step={props.step}
-					onChange={(e) => props.onChange(Number(e.target.value))}
-				/>
-				<NumberInput ariaLabel={`${props.label} 数値`} value={props.value} min={props.min} max={props.max} step={props.step} disabled={props.disabled} onChange={props.onChange} />
-				{props.valueLabel != null && <span>{props.valueLabel}</span>}
-			</span>
-		</label>
-	);
-}
-
-
 function Btn(props: {
 	children: React.ReactNode;
 	onClick: () => void;
@@ -585,8 +541,6 @@ function Btn(props: {
 	ariaLabel?: string;
 	disabled?: boolean;
 	title?: string;
-	/** Insert kind for colour coding; the button label always names the kind. */
-	insertKind?: string;
 }): React.ReactElement {
 	return (
 		<button
@@ -594,7 +548,6 @@ function Btn(props: {
 			aria-label={props.ariaLabel}
 			disabled={props.disabled}
 			title={props.title}
-			data-insert-kind={props.insertKind}
 			className={props.big ? `${styles.button} ${styles.bigButton}` : styles.button}
 			onClick={props.onClick}
 		>
@@ -603,7 +556,6 @@ function Btn(props: {
 	);
 }
 
-
 type SectionMessage = {text: string; ok: boolean};
 
 export default function StudioTab(props: {embedded?: boolean} = {}): React.ReactElement {
@@ -611,17 +563,9 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 	const api = apiRef.current;
 	const [profile, setProfile] = useState<StudioProfile | null>(null);
 	const [loadError, setLoadError] = useState<string | null>(null);
-	const [portableText, setPortableText] = useState('');
 	const [engine, setEngine] = useState<EngineStatus | null>(null);
 	const [engineError, setEngineError] = useState(false);
 	const [messages, setMessages] = useState<Record<string, SectionMessage>>({});
-	const [showGuide, setShowGuide] = useState<boolean>(() => {
-		try {
-			return window.localStorage.getItem(STUDIO_SEEN_KEY) !== '1';
-		} catch {
-			return true;
-		}
-	});
 	// Self-test / stereo test
 	const [selfTestRows, setSelfTestRows] = useState<Array<{name: string; ok: boolean; detail: string}> | null>(null);
 	const [stereoMeters, setStereoMeters] = useState<{leftDb: number; rightDb: number} | null>(null);
@@ -872,14 +816,6 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 		const versionAtLoad = versionRef.current;
 		void (async () => {
 			try {
-				const status = await api.portableStatus();
-				if (!cancelled) {
-					setPortableText(
-						status.portable
-							? 'ポータブル: 設定・暗号化トークンはフォルダ内。'
-							: '通常モードで動作中です。',
-					);
-				}
 				const loaded = await api.getProfile();
 				const loadedProfile = ('profile' in loaded ? loaded.profile : loaded) as StudioProfile;
 				if (cancelled) return;
@@ -1049,22 +985,6 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 		void detectMachineRef.current(true);
 	}, [profile]);
 
-	useEffect(() => {
-		void loadStudioUiState().then((state) => {
-			if (state.studioSeen === true) setShowGuide(false);
-		});
-	}, []);
-
-	const dismissGuide = useCallback(() => {
-		setShowGuide(false);
-		patchStudioUiState({studioSeen: true});
-		try {
-			window.localStorage.setItem(STUDIO_SEEN_KEY, '1');
-		} catch {
-			// Guidance dismissal is best-effort only.
-		}
-	}, []);
-
 	if (!api) {
 		return (
 			<SettingsTabContainer data-flx="user.studio-tab.settings-tab-container">
@@ -1148,21 +1068,6 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 		: [];
 
 	// ---- actions ----
-	const playTone = async (pan: number, freq: number, gainValue: number, ms: number): Promise<void> => {
-		const ctx = new AudioContext({sampleRate: 48000});
-		const osc = ctx.createOscillator();
-		const gain = ctx.createGain();
-		const panner = ctx.createStereoPanner();
-		osc.frequency.value = freq;
-		gain.gain.value = gainValue;
-		panner.pan.value = pan;
-		osc.connect(gain).connect(panner).connect(ctx.destination);
-		osc.start();
-		await new Promise((r) => setTimeout(r, ms));
-		osc.stop();
-		await ctx.close();
-	};
-
 	const runSelfTest = async (): Promise<void> => {
 		setSelfTestRows(null);
 		try {
@@ -1383,7 +1288,6 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 			<div className={styles.root} ref={rootRef}>
 				<div>
 					{props.embedded ? null : <h2 className={styles.sectionTitle}>スタジオ</h2>}
-					<Note>{portableText}</Note>
 					<p className={engineIsError ? styles.err : styles.note}>{engineText}</p>
 					{latencyLines.map((line) => (
 						<Note key={line}>{line}</Note>
@@ -1392,18 +1296,6 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 						{dirty ? '未保存の変更があります（自動で保存・即時反映します）' : savedText || '保存済み'}
 					</p>
 				</div>
-
-				{showGuide && (
-					<div className={styles.banner}>
-						<div>
-							<strong>オーディオは入力→出力、ビデオは入力→画質の順。</strong>
-							<Note>
-								追加機能も各段階に組み込み済み。
-							</Note>
-						</div>
-						<Btn onClick={dismissGuide}>閉じる</Btn>
-					</div>
-				)}
 
 				<AudioSettingsSection
 					data-flx="user.studio-tab.audio-settings-section"
@@ -1564,18 +1456,7 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 					<div className={styles.row}>
 						<Btn onClick={() => { setStudioMixerOpen(true); ModalCommands.popByModalType('user-settings'); }}>ミキサーを開く</Btn>
 					</div>
-					<div className={styles.row}>
-						<label>Pan Depth（中央減衰）
-							<select value={String(profile.settings.panDepthDb ?? 0)} onChange={(e) => update((draft) => {draft.settings.panDepthDb = Number(e.target.value);}, true)}>
-								<option value="-2.5">-2.5 dB</option>
-								<option value="-3">-3 dB（新規既定）</option>
-								<option value="-4.5">-4.5 dB</option>
-								<option value="-6">-6 dB</option>
-								<option value="0">0 dB（旧バランス則）</option>
-							</select>
-						</label>
-					</div>
-					<Note>内蔵4種は声・マスター共用・レイテンシ0。プリセット範囲: ストリップ・バス・ルーティング・マスター・フリーズ・バイパス（インサート構成・パラメータ保持）。</Note>
+					<Note>内蔵5種は声・マスター共用・レイテンシ0。プリセット範囲: ストリップ・バス・ルーティング・マスター・フリーズ・バイパス（インサート構成・パラメータ保持）。</Note>
 					<div className={styles.row}>
 						<Btn
 							onClick={() => {
@@ -1642,7 +1523,6 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 										master: {
 											gainDb: next.settings.masterGainDb,
 											muted: next.settings.masterMuted,
-											panDepthDb: next.settings.panDepthDb ?? null,
 										insertSlots: (next.masterInserts ?? []).map((slot) => ({id: slot.id, enabled: slot.enabled, bypassed: slot.bypassed})),
 											soloSafe: next.settings.masterSoloSafe,
 										},
@@ -1739,7 +1619,6 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 												next.settings.masterGainDb = full.master.gainDb ?? 0;
 												next.settings.masterMuted = full.master.muted === true;
 												next.settings.masterSoloSafe = full.master.soloSafe !== false;
-												if (typeof full.master.panDepthDb === 'number') next.settings.panDepthDb = full.master.panDepthDb;
 											}
 											// Freeze snapshot keyed by slotId; convert legacy positional
 										// arrays against current slot order.
@@ -1783,7 +1662,7 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 						</Btn>
 					</div>
 					{msg('mixer')}
-					<Note>全体バイパスは声専用（マスターはスロット単位）。ゲートはチェーンへ追加し並替可。内蔵4種はレイテンシ0。</Note>
+					<Note>全体バイパスは声専用（マスターはスロット単位）。ゲートはチェーンへ追加し並替可。内蔵5種はレイテンシ0。</Note>
 					<Check
 						label="直接入力専用インサートチェーン全体をバイパス"
 						checked={profile.voiceFx.bypassed}
@@ -1822,6 +1701,32 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 					</div>
 				</Section>
 				</>}
+					mixerExtras={
+						<section className={styles.embeddedMixer} aria-label="ミキサー" data-flx="user.studio-tab.embedded-mixer">
+							<div className={styles.embeddedMixerHeader} data-flx="user.studio-tab.embedded-mixer-header">
+								<strong data-flx="user.studio-tab.embedded-mixer-title">ミキサー</strong>
+								<MixerViewControls profile={profile} onEdit={update} />
+							</div>
+							<MixerStripBank
+								profile={profile}
+								levels={engine?.levels ?? null}
+								engineRunning={engine == null ? null : engine.running === true}
+								silenceSilent={engine?.silenceWarning?.silent === true}
+								latency={engine?.latency == null ? null : {
+									estimatedMs: engine.latency.path?.estimatedLiveMs ?? engine.latency.totalMs,
+									pluginMs: engine.latency.path?.pluginMs ?? engine.latency.totalMs,
+									compensationMs: engine.latency.path?.compensationMs ?? null,
+									measuredCaptureMs: engine.levels?.captureRingMs ?? null,
+									tickLateMs: engine.levels?.tickLateMs ?? null,
+									captureMs: engine.latency.path?.captureRingMs ?? null,
+									engineBlockMs: engine.latency.path?.engineBlockMs ?? null,
+									workletMs: engine.latency.path?.workletMs ?? null,
+									pluginSlots: engine.latency.slots.map((slot) => ({slotId: slot.slotId, latencySamples: slot.latencySamples ?? 0, failed: slot.failed})),
+								}}
+								onEdit={update}
+							/>
+						</section>
+					}
 					testExtras={<>
 				<Section id="studio-test" title="テスト">
 					<Note>この画面で主要機能を確認可。</Note>
