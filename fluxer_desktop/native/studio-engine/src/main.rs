@@ -151,6 +151,7 @@ fn scan_main(path: Option<&str>) -> i32 {
         eprintln!("usage: studio-engine scan <path-to-vst3>");
         return 2;
     };
+    let _com = vst3::init_com_sta();
     match vst3::scan_plugin(path) {
         Ok(value) => {
             println!("{value}");
@@ -335,6 +336,10 @@ fn spawn_preload(
     std::thread::Builder::new()
         .name("vst3-preload".into())
         .spawn(move || {
+            // Plug-in DLLs expect COM/OLE initialized on the thread
+            // that loads/initializes them (GUI, drag-drop, licensing
+            // helpers); without it authorized plug-ins fail en masse.
+            let _com = vst3::init_com_sta();
             let mut loaded = HashMap::new();
             for slot in &needed {
                 match vst3::load_plugin(slot) {
@@ -377,6 +382,9 @@ fn audio_loop(
         std::sync::mpsc::Receiver<PreloadResult>,
     )> = None;
     let mut pending_editors: Vec<String> = Vec::new();
+    // Signatures already load-attempted for an editor: a failed load
+    // must not retry (and re-popup) every loop iteration.
+    let mut editor_load_attempts: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut editor_options: std::collections::HashMap<String, EditorRequest> = std::collections::HashMap::new();
     let voice_seq = AtomicU64::new(0);
     let live_seq = AtomicU64::new(0);
@@ -571,14 +579,14 @@ fn audio_loop(
         }
 
         // Editor requests (floating windows owned by this process).
-        let mut requests: Vec<EditorRequest> = std::mem::take(&mut pending_editors).into_iter()
-            .map(|slot_id| editor_options.get(&slot_id).cloned()
-                .unwrap_or(EditorRequest { slot_id, action: "open-editor".into(), always_on_top: false, position: None })).collect();
-        requests.extend(editor_requests.lock().unwrap().drain(..));
-        for request in &requests {
+        let mut requests: Vec<(EditorRequest, bool)> = std::mem::take(&mut pending_editors).into_iter()
+            .map(|slot_id| (editor_options.get(&slot_id).cloned()
+                .unwrap_or(EditorRequest { slot_id, action: "open-editor".into(), always_on_top: false, position: None }), false)).collect();
+        requests.extend(editor_requests.lock().unwrap().drain(..).map(|request| (request, true)));
+        for (request, _) in &requests {
             if request.action == "open-editor" { editor_options.insert(request.slot_id.clone(), request.clone()); }
         }
-        for request in requests {
+        for (request, explicit) in requests {
             let slot_id = request.slot_id.clone();
             if request.action == "close-editor" || request.action == "editor-always-on-top" {
                 for slot in chain.iter_mut() {
@@ -626,7 +634,21 @@ fn audio_loop(
                             })
                             .cloned();
                         if let Some(slot_config) = loadable {
+                            let signature = slot_signature(&slot_config);
+                            if explicit {
+                                editor_load_attempts.remove(&signature);
+                            }
+                            if preload_rx.is_none() && editor_load_attempts.contains(&signature) {
+                                // Already tried and failed: report
+                                // once instead of looping load/popup.
+                                events(serde_json::json!({
+                                    "type": "error", "slotId": slot_id,
+                                    "message": "editor load already failed for this plug-in; see the load error above (stage=editor-load)",
+                                }));
+                                continue;
+                            }
                             if preload_rx.is_none() {
+                                editor_load_attempts.insert(signature);
                                 preload_rx = spawn_preload(vec![slot_config], &events);
                             }
                             if !pending_editors.contains(&slot_id) {
@@ -731,15 +753,23 @@ fn audio_loop(
                     processor.process(&mut block);
                     continue;
                 }
-                if let Some(plugin) = slot.plugin.as_mut() {
-                    if !plugin.process(&mut block) && !slot.failed {
-                        slot.failed = true;
-                        events(serde_json::json!({
-                            "type": "plugin-crashed",
-                            "slotId": slot.slot_id,
-                            "reason": "process() failed; slot bypassed, call continues dry",
-                        }));
-                        slot.plugin = None;
+                if !slot.failed {
+                    if let Some(plugin) = slot.plugin.as_mut() {
+                        if !plugin.process(&mut block) {
+                            // A non-OK tresult from process() is NOT a
+                            // confirmed crash (many plug-ins return
+                            // kResultFalse for host-contract reasons).
+                            // Bypass this slot dry, keep the instance
+                            // for its editor, and never blacklist from
+                            // here; only a process death naming the
+                            // slot can do that.
+                            slot.failed = true;
+                            events(serde_json::json!({
+                                "type": "load-failed",
+                                "slotId": slot.slot_id,
+                                "reason": "process() returned failure (stage=process); slot bypassed dry, editor still available, not blacklisted",
+                            }));
+                        }
                     }
                 }
             }
