@@ -319,6 +319,13 @@ interface EngineStatus {
 	latency?: {
 		totalMs: number;
 		totalSamples: number;
+		path?: {
+			captureRingMs: number;
+			compensationMs: number;
+			workletMs: number;
+			estimatedVoiceMs: number;
+			estimatedLiveMs: number;
+		} | null;
 		slots: Array<{failed?: boolean}>;
 	} | null;
 }
@@ -1095,8 +1102,9 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 								: ''
 						}`;
 	const engineIsError = engineError || (engine != null && !engine.binaryPath) || (engine?.lastError != null && !engine.ready);
+	const latencyPath = engine?.latency?.path;
 	const latencyText = engine?.latency
-		? `直接入力（声）専用インサート合計レイテンシ: ${engine.latency.totalMs.toFixed(2)}ms（${engine.latency.totalSamples} samples、内蔵ゲート／EQ／コンプレッサー／リミッターは0ms）${
+		? `送信経路レイテンシ推定: 声 約${(latencyPath?.estimatedVoiceMs ?? engine.latency.totalMs).toFixed(0)}ms / Mix 約${(latencyPath?.estimatedLiveMs ?? engine.latency.totalMs).toFixed(0)}ms（内訳: キャプチャ滞留 約${(latencyPath?.captureRingMs ?? 0).toFixed(0)}ms + エンジン10msブロック + インサート合計 ${engine.latency.totalMs.toFixed(2)}ms（${engine.latency.totalSamples} samples、内蔵は0ms）+ 補正遅延 約${(latencyPath?.compensationMs ?? 0).toFixed(1)}ms + 橋渡し0ms + 再生側バッファ目標 約${(latencyPath?.workletMs ?? 0).toFixed(0)}ms。ネットワーク／Opus／受信側は含まない設計値推定）${
 				engine.latency.slots.some((slot) => slot.failed)
 					? ` / 読み込み失敗スロット: ${engine.latency.slots.filter((slot) => slot.failed).length} 件（バイパス中）`
 					: ''
