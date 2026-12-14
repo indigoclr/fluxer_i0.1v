@@ -13,7 +13,8 @@
 export interface DiscordChannelLike {
 	id: string;
 	name: string;
-	kind: 'text' | 'voice' | 'category' | 'other';
+	kind: 'text' | 'voice' | 'category' | 'thread' | 'other';
+	threadParentId?: string | null;
 	parentId?: string | null;
 	position?: number | null;
 }
