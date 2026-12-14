@@ -5,8 +5,15 @@ import {
 	botCanViewChannel,
 	discordChannelGuildMismatch,
 	discordSendBacklogDropBytes,
+	discordSendPrimeBytes,
+	DISCORD_INTENT_STAGES,
 	DISCORD_SEND_BACKLOG_CAP_BYTES,
 	DISCORD_SEND_FRAME_BYTES,
+	DISCORD_SEND_PRIME_BYTES,
+	isDisallowedIntentsError,
+	normalizeDiscordMessageLimit,
+	plcFrame,
+	receiveConsumeFrames,
 	discordVoiceBlockReason,
 	getDiscordBotState,
 	invalidateMembers,
@@ -135,11 +142,34 @@ describe('Discord message reactions', () => {
 
 describe('Discord voice buffering', () => {
 	afterEach(() => { vi.useRealTimers(); setDiscordReceivePcmSink(null); });
-	it('send backlog only drops whole frames beyond the 160 ms cap', () => {
+	it('send backlog drift correction is gradual: at most one frame per push', () => {
 		expect(discordSendBacklogDropBytes(DISCORD_SEND_FRAME_BYTES)).toBe(0);
 		expect(discordSendBacklogDropBytes(DISCORD_SEND_BACKLOG_CAP_BYTES)).toBe(0);
-		// 200 ms queued -> drop back to the 80 ms target, frame-aligned.
-		expect(discordSendBacklogDropBytes(DISCORD_SEND_FRAME_BYTES * 10)).toBe(DISCORD_SEND_FRAME_BYTES * 6);
+		// 200 ms queued: walk down one 20 ms frame per push instead
+		// of chopping straight to the 80 ms target in one hole.
+		expect(discordSendBacklogDropBytes(DISCORD_SEND_FRAME_BYTES * 10)).toBe(DISCORD_SEND_FRAME_BYTES);
+	});
+	it('send prime fills only the deficit below 60 ms', () => {
+		expect(discordSendPrimeBytes(0)).toBe(DISCORD_SEND_PRIME_BYTES);
+		expect(discordSendPrimeBytes(DISCORD_SEND_FRAME_BYTES)).toBe(DISCORD_SEND_PRIME_BYTES - DISCORD_SEND_FRAME_BYTES);
+		expect(discordSendPrimeBytes(DISCORD_SEND_PRIME_BYTES)).toBe(0);
+		expect(discordSendPrimeBytes(DISCORD_SEND_PRIME_BYTES * 2)).toBe(0);
+	});
+	it('receive drift servo consumes gradually by depth', () => {
+		expect(receiveConsumeFrames(1)).toBe(960); // jitter deadband: bit-exact
+		expect(receiveConsumeFrames(2)).toBe(960);
+		expect(receiveConsumeFrames(3)).toBe(960);
+		expect(receiveConsumeFrames(5)).toBe(984); // deep: gradual compress
+		expect(receiveConsumeFrames(0)).toBe(936); // shallow: stretch
+		expect(receiveConsumeFrames(100)).toBe(1008); // capped +5%
+	});
+	it('PLC frame decays and fades to zero, then silence', () => {
+		const last = new Float32Array(960 * 2).fill(1);
+		const plc = plcFrame(last, 0);
+		expect(plc[0]).toBeCloseTo(0.7, 6);
+		expect(plc[plc.length - 2]).toBeLessThan(0.001);
+		expect(plcFrame(last, 3).every((v) => v === 0)).toBe(true);
+		expect(plcFrame(null, 0).every((v) => v === 0)).toBe(true);
 	});
 	it('receive frames from one speaker stay sequential, never overlapped', () => {
 		vi.useFakeTimers();
@@ -156,8 +186,39 @@ describe('Discord voice buffering', () => {
 		expect(out[0]![0]).toBeCloseTo(0.375, 6); // a1 + b1 mixed
 		vi.advanceTimersByTime(20);
 		expect(out).toHaveLength(2);
-		expect(out[1]![0]).toBeCloseTo(0.5, 6); // a2 alone, not overlapped
+		expect(out[1]![0]).toBeCloseTo(0.5 + 0.125 * 0.7, 6); // a2 + b PLC tail, not overlapped
+		// Short gap: PLC + explicit silence keep the 20 ms timeline
+		// (3 PLC + 2 silence frames) instead of a compressed hole.
 		vi.advanceTimersByTime(100);
-		expect(out).toHaveLength(2); // timer stops when queues drain
+		expect(out).toHaveLength(2 + 5);
+		expect(out[2]![0]).toBeGreaterThan(0); // PLC decay of last frames
+		expect(out[2]![0]).toBeLessThan(0.5);
+		expect(out[out.length - 1]!.every((v) => v === 0)).toBe(true); // silence tail
+		vi.advanceTimersByTime(100);
+		expect(out).toHaveLength(7); // then the timer stops
+	});
+	it('intent stages try both privileged, each alone, then base', () => {
+		expect(DISCORD_INTENT_STAGES.map((stage) => [stage.messageContent, stage.guildMembers])).toEqual([
+			[true, true], [true, false], [false, true], [false, false],
+		]);
+		expect(isDisallowedIntentsError(new Error('Used disallowed intents'))).toBe(true);
+		expect(isDisallowedIntentsError(new Error('invalid token'))).toBe(false);
+		const state = getDiscordBotState();
+		expect(state.messageContentEnabled).toBe(false);
+		expect(state.guildMembersEnabled).toBe(false);
+	});
+	it('message limit normalization is shared and bounded', () => {
+		expect(normalizeDiscordMessageLimit(20)).toBe(20);
+		expect(normalizeDiscordMessageLimit(20.9)).toBe(20);
+		expect(normalizeDiscordMessageLimit(1000)).toBe(50);
+		expect(normalizeDiscordMessageLimit(0)).toBe(1);
+		expect(normalizeDiscordMessageLimit('20')).toBe(20);
+		expect(normalizeDiscordMessageLimit(undefined)).toBe(20);
+		expect(normalizeDiscordMessageLimit(Number.NaN)).toBe(20);
+	});
+	it('speak permission loss is a named send blocker', () => {
+		const base = {botSelfMute: false, botSelfDeaf: false, botServerMute: false, botServerDeaf: false};
+		expect(discordVoiceBlockReason({...base, botCanSpeak: false})).toContain('発言');
+		expect(discordVoiceBlockReason({...base, botCanSpeak: true})).toBeNull();
 	});
 });
