@@ -124,11 +124,13 @@ export interface PublishPlan {
 		readonly noiseSuppression: false;
 		readonly autoGainControl: false;
 	};
-	/** 'separate' = voice mono + mix stereo tracks; 'single-bus' fallback. */
-	readonly trackLayout: 'separate' | 'single-bus';
+	/** Separate Voice mono + Live stereo tracks are fixed ON;
+	 * which strip feeds which track is mixer routing, never a
+	 * publish-layout switch. No single-bus fold exists. */
+	readonly trackLayout: 'separate';
 }
 
-export function publishPlan(separateTracksSupported: boolean): PublishPlan {
+export function publishPlan(): PublishPlan {
 	return {
 		sampleRate: 48000,
 		channels: 2,
@@ -136,7 +138,7 @@ export function publishPlan(separateTracksSupported: boolean): PublishPlan {
 		dtx: false,
 		musicPreset: true,
 		mixTrackConstraints: {echoCancellation: false, noiseSuppression: false, autoGainControl: false},
-		trackLayout: separateTracksSupported ? 'separate' : 'single-bus',
+		trackLayout: 'separate',
 	};
 }
 
