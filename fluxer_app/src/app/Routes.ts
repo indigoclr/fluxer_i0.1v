@@ -2,7 +2,6 @@
 
 import RuntimeConfig from '@app/features/app/state/RuntimeConfig';
 import {marketingUrl} from '@app/features/messaging/utils/MessagingUrlUtils';
-import {OFFICIAL_FEEDBACK_URL} from '@fluxer/instance_bootstrap/src/OfficialInstance';
 
 function hostedMarketingUrl(path: string): string | null {
 	return RuntimeConfig.isSelfHosted() ? null : marketingUrl(path);
@@ -44,9 +43,6 @@ export const Routes = {
 	terms: (): string | null => RuntimeConfig.termsUrl ?? hostedMarketingUrl('terms'),
 	privacy: (): string | null => RuntimeConfig.privacyUrl ?? hostedMarketingUrl('privacy'),
 	guidelines: (): string | null => RuntimeConfig.guidelinesUrl ?? hostedMarketingUrl('guidelines'),
-	patchNotes: (): string | null => hostedMarketingUrl('patch-notes'),
-	feedback: (): string | null => (RuntimeConfig.isSelfHosted() ? null : OFFICIAL_FEEDBACK_URL),
-	donate: (): string | null => hostedMarketingUrl('donate'),
 	dmChannel: (channelId: string) => `/channels/@me/${channelId}`,
 	favoritesChannel: (channelId: string) => `/channels/@favorites/${channelId}`,
 	guildMembers: (guildId: string) => `/channels/${guildId}/members`,
