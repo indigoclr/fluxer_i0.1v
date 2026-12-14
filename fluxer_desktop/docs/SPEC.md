@@ -728,7 +728,7 @@ SmartScreenの案内を `PORTABLE.md` に明記する。
 - 検証: Rust 49件・TS（MixerHistory 10件、Studio 48件）パス、対象TSX構文確認。Windows実機・実VST3/Waves・Discord実サーバーは未検証。
 - 全画面整理（ui_declutter、2026-12-14）: 各要素を残す/短縮/移動/統合/開閉/削除で判定。アクティブ面はラベル・値・状態・操作のみ、警告は!バッジ、説明は設定の1箇所、1セクション1主操作、段階的開示、最短ラベル、入れ子フレーム禁止、色は意味のみ。Discordモードはカード枠廃止（区切りのみ）、メンバー/チャンネル/DMとメンバー一覧・概要は開閉式、ラベル短縮、主操作（ログイン）は強調色。ミキサー表示コントロールはヘッダー1行へ統合。設定スタジオは初期展開をDiscord Bot/画面共有/ミキサーの3節のみとし他は開閉式（ナビ選択で開いて移動）、節名短縮。機能・状態・警告は削除しない。実機未検証。
 - Discord準拠UI（discord_style_ui、2026-12-14）: チャット面はDiscord慣習（サーバーレール、チャンネルサイドバー、グループ化メッセージ、ホバー操作、リアクション、返信、日付区切り、入力中、ボイス参加者の字下げ＋発話リング、タイルグリッド＋下部操作・赤い切断、設定2ペイン＋検索＋Esc、右クリック、ツールチップ）、ミキサーはPro Tools、説明は設定のみ。Discordモードも同じ骨格（レール＝Discordサーバー、サイドバー＝#/🔊チャンネル＋ボイス参加者字下げ、中央＝操作、ミキサー分割）。隠れた配置・死に操作・名称不統一・レイアウトシフトを修正対象とする。
-- DiscordモードUI（2026-12-14指定）: Fluxerデザインシステム（テーマ変数・書体・角丸・影・部品）を基準とし、骨格・配置・慣習のみDiscordに寄せる（サーバーレール／チャンネルサイドバー／中央操作／右メンバー一覧／左下ユーザーパネル、ボイス参加者字下げ）。色・面・選択・入力はFluxer変数（tertiary/secondary/channel-header/modifier-selected/textarea）を使いハードコードしない。ウィンドウバー予約とミキサー分割（Pro Tools）は維持。狭幅ではメンバー一覧・サイドバーを畳む。左上戻るボタンの矢印はアイコン1つのみ（文字の「←」を重ねない）。
+- DiscordモードUI（2026-12-14指定）: Fluxerデザインシステム（テーマ変数・書体・角丸・影・部品）を基準とし、骨格・配置・慣習のみDiscordに寄せる（サーバーレール／チャンネルサイドバー／中央操作／右メンバー一覧／左下ユーザーパネル、ボイス参加者字下げ）。色・面・選択・入力はFluxer変数（tertiary/secondary/channel-header/modifier-selected/textarea）を使いハードコードしない。ウィンドウバー予約とミキサー分割（Pro Tools）は維持。狭幅ではメンバー一覧・サイドバーを畳む。左上戻るボタンの矢印はアイコン1つのみ（文字の「←」を重ねない）。中央操作・メッセージ・コンポーザーは`centerOpen`で基本格納（画面マウント毎に既定false、`hidden`で非表示）。格納時は`layoutCenterCollapsed`でカテゴリ別チャンネルサイドバーが伸び、中央は選択先・参加中ボイス・状態メッセージ・開閉ボタン（`aria-expanded`/`aria-controls`）の20rem帯のみ。`selText`/`selVoice`/`activeDm`の選択（通知先含む）と`openDm`で自動展開し、手動格納は次の選択まで維持。設定画面は対象外。実機確認未了。
 - Discordモード表示名（2026-12-14）: 名前表示が原則で生IDは前面に出さない。アダプタが `botDisplayName/botUsername/botAvatarUrl`、サーバー `iconUrl`、メンバー `username/avatarUrl/status`（presenceは特権インテント未要求のため取得できた場合のみ）、メッセージ著者 `authorUsername/authorAvatarUrl`、概要の `channelName`（イベント/ウェブフック/招待）を供給し、画面はアバター＋表示名＋@ユーザー名/ステータスのユーザー行で表示。名前未解決時のフォールバックは一般名（メンバー/チャンネル/サーバー）でIDにしない。ID入力は設定「詳細（IDを直接指定）」折りたたみとDM直接入力のみ、指定中は名前を併記。実機確認未了。
 - Discordモード使用感（2026-12-14）: Fluxerの使用感を保つ。サイドバーDM一覧（ユーザー行、クリックで`activeDm`選択＋コンポーザーフォーカス、メンバー行ダブルクリックでも開始、チャンネル/サーバー選択でDM解除）、本文下部sticky単一コンポーザー（DM/チャンネルで下書き分離・プレースホルダ切替、Enter送信/Shift+Enter改行/IMEガード、確認なし、失敗時下書き復元、チャンネル送信後`loadHistory`、文字数1800超表示）。メッセージ行`role=option`選択ハイライト・ホバー/フォーカス内クイック操作（ピン/削除、権限で無効）・右クリックメニュー（Esc capture優先・外側クリック閉鎖・画面内クランプ）・上下矢印移動、レール/サイドバー/メンバーは`data-nav`矢印/Home/End移動、履歴リストは最新へスクロール（max-height 40vh内スクロール）。DM ID入力は詳細折りたたみ。CSSはテーマ変数のみ、reduced-motion/forced-colors対応。実機未検証。
 - 重複統合（2026-12-14）: 開始操作はピッカー一本化（設定の第二ピッカー削除、設定は範囲/共有先/トラック名のみ）、アプリ音声は標準`shareAppAudio`が正（スタジオ旧ミラーの拒否権廃止）、通常画質は標準ビデオ設定・スタジオはシーン画質（ティアが幅/高さ/fps/映像kbps/メーターfpsの正、手動は音声kbpsのみ）、レイテンシ/無音/DAWペアはエンジン実効の全体値（未配線の入力毎エディタ・共有先削除）、バス音量はミキサー（ルーティング節バス行削除）、内蔵編集はミキサー（到達不能な設定側編集器削除）、テスト統合（左右トーン1つ）、冗長保存ボタン削除（自動保存）、ルーティング/共有インプット登録＋未登録節統合でレジストリ＝本文順。同一状態の文脈別入口（ミュート/PTT/デバイス/画質/ミキサー開閉/オーディオ共有/PTTキー記録）は意図的として残す。未解決: マイクID同期、プロファイル全体保存競合、Discordゲイン二重フィールド、型複写。実機未検証。
@@ -781,6 +781,7 @@ SmartScreenの案内を `PORTABLE.md` に明記する。
 - [ ] Discord Botへ接続・送信でき、失敗してもFluxer通話が継続する
 - Discordモードでもミキサー表示可（全OS共通）: ヘッダーのミキサーボタン／ミキサーショートカット（既定Ctrl+Alt+M）で同一プロファイルのミキサーを下部に分割表示し、Discord画面が上部へ縮小する（被らない）。割合は通話画面と共通で保存。Escはミキサー優先で閉じる。
 - [ ] Discordモード遷移／復帰、モード外通知（バッジ・トースト・クリック遷移）が動作する
+- [ ] Discordモード中央表示が既定で格納され、選択／手動で開閉できる
 - [ ] 不可視プレゼンスのままイベント／REST／ボイスが動作し、再接続後も不可視
 - [ ] トークンのみで接続テスト・Bot情報・参加サーバー・招待URLが得られ、終了でオフライン
 - [ ] Botログイン後にサーバー／チャンネル／メンバー一覧、確認付き参加・Mix送信・投稿、直近メッセージ表示が実サーバーで動作し、フレンド不可視の限界表示がある
@@ -961,6 +962,35 @@ SmartScreenの案内を `PORTABLE.md` に明記する。
   （Fluxer Live優先、DiscordはElectron側トリム）で独立ミックスではない。
 - レイテンシーはチェーン合計を申告し、Liveバスを同量＋ユーザーオフセットで
   遅延補正する。内部48kHz固定、入力でリサンプルする。
+
+- **レイテンシー予算と滞留上限（2026-12-14再設計、ユーザー報告「レイテンシーが
+  かなり高い」）**: 送信経路の全キューは滞留上限を持ち、超過分は古い側から
+  捨てる。停滞（プラグイン読み込み・エディタ・スケジューラ遅延）が恒常的な
+  遅延に化ける設計を禁止する。監査で見つけた主因と対策:
+  - エンジンの10msティックがWindows既定タイマ解像度（約15.6ms、Win10 2004以降
+    プロセス単位）で寝過ぎ、消費が実時間に追いつかずキャプチャリング（上限1秒）
+    が満杯まで育ち得た → エンジンプロセスで `timeBeginPeriod(1)`、音声・
+    キャプチャスレッドはMMCSS「Pro Audio」。
+  - キャプチャリング目標20ms谷（平均滞留約25ms）・上限1秒 → 目標10ms谷
+    （平均約15ms）、push後20ms（大周期デバイスは2パケット）へトリム、
+    容量は100msの安全弁のみ。ドリフト補正±2000ppmは微調整専用で、
+    停滞バックログの排出には使わない。
+  - WASAPI共有周期10ms → `IAudioClient3` 低レイテンシ共有ストリームで
+    約5ms周期を試行（共有モードのまま、DAWから奪わない・レート変更なし）。
+    失敗時は従来Initializeへ自動フォールバックし、キャプチャを落とさない。
+  - Electron PCM橋渡し20msバッチ＋最大約500msキュー → 即時転送、キュー無し
+    （窓が無ければ捨てる）。Discord送信ストリームは滞留約40ms上限で古い側を破棄。
+  - レンダラAudioWorkletリング1秒・トリム無し → 容量120ms、60ms超過で
+    30ms目標へトリム（最終出力モニターも同じ）。`latencyHint: interactive`。
+  - リサンプラ（sinc半径16）約0.3ms、内蔵プラグイン0ms、エンジンブロック10msは
+    安定性・CPUとの均衡で維持。外部プラグイン申告レイテンシとLive補正遅延は
+    従来どおり合算・表示する。
+  - 診断表示はプラグイン合計のみ（しばしば「0ms」）をやめ、経路予算推定
+    （キャプチャ滞留約15ms＋ブロック10ms＋インサート／補正＋橋渡し0ms＋
+    再生側目標約30ms、声／Mix別、ネットワーク・Opus・受信側除く設計値）を
+    設定とミキサーに表示する。推定であり実測ではない旨を明記する。
+  - 状態: 実装済み（Rustテスト・Windowsターゲット型検査・TS構文確認）。
+    実機での周期短縮可否・実レイテンシ実測・音切れ有無は未検証。
 - モニターモード: スタジオUI/ミキサー表示中は通話外でもキャプチャと
   メーターを動かし送信はしない。無音は理由（無音/ASIO盲点、未ルーティング、
   未選択、ミュート、エンジン停止理由）を表示する。
@@ -999,8 +1029,12 @@ SmartScreenの案内を `PORTABLE.md` に明記する。
 
 - 統合設定（2026-12-14、同日訂正で逆方向）: スタジオタブ内に標準音声/ビデオ節（デバイス・マイクテスト・カメラ・画面共有品質・通話動作）＋スタジオ節を単一表示（`StudioSettingsTab`がホスト、`VoiceVideoSections`を内包）。デスクトップで別「音声・ビデオ」タブは出さず、voice_video型は互換エイリアスとしてスタジオタブへ着地（入口・検索・ディープリンク・セクション登録の正はstudio）。非デスクトップは従来の音声・ビデオタブ。マイクテスト最終出力モニター: Activity `micTestMonitor`（source mic-test）でエンジン起動＋MixバスPCM転送、レンダラはAudioWorkletで遅延再生しレベルも最終出力から計測。PCM未到達（2.5秒）/ブリッジ無しは標準マイクグラフへフォールバック。UIはテーマ変数のみ（ミキサー面除く）。 ミキサー以外の追加UI（`StudioTab.module.css`／`DiscordMode.module.css`／設定レイアウト追加分）はFluxerデザインシステムへ統一: `--spacing-*`・`--radius-*`・`--shadow-*`・`--font-sans`／`--font-mono`・テーマ色変数のみで固定色なし、ボタンはButton部品（高さ2.25rem・0.8125rem・secondary面／brand primary）、入力・選択はFormInput部品（最小高2.75rem・0.875rem・focus境界色）の寸法と状態遷移に一致。Discordモードは骨格のみDiscord寄せで、レールは `--layout-guild-list-width`、ヘッダーは `--layout-header-height`、サイドバーは `--layout-sidebar-width` 上限15rem。reduced-motionで遷移停止、forced-colorsで境界・フォーカスをシステム色へ。ミキサー面はPro Tools準拠のまま対象外。実機の明暗・狭幅表示は未検証。
 - 音声処理カスタムのみ（2026-12-14）: `VoiceProcessingMode='custom'`単一。Focused voice／Direct inputの選択UI（設定ラジオ・通話ステータスのモーダル/ボタン・音声メニュー・モバイルボトムシート）、`VoiceSettings.voiceProcessingMode(ByDeviceLabel)`状態とコマンド、focused voice用ノイズゲートbackend一式（`noise_suppression/`、入力グラフのsuppression slot、backend診断・同期）、direct input時PTT無効化、speech/music contentHint、外部プロセッサ切替案内を削除。入力グラフは入力→カスタム音声検出ゲート→音量→ソフトクリップのみ。キャプチャ制約はechoCancellation/noiseSuppression/autoGainControl常時false（呼び出し側要求も無視）。移行: 旧`voiceProcessingMode(ByDeviceLabel)`は`voiceProcessingLegacyBackupV1`へ verbatim 保存してから削除し可逆、カスタム設定（VAD・ステレオ・PTT）は不変。診断は`processingMode:'custom'`固定。実機確認未了。
-- 左下プロフィール欄横PTT切替（2026-12-14）: `UserArea` の旧ミュートボタンを `HandTapIcon` のプッシュ・トゥ・トーク切替へ置換（通話バーは対象外）。クリックで `Keybind.setTransmitMode('voice_push_to_talk'|'voice_activity')`＋`VoiceRuntime.engine?.handlePushToTalkModeChange()` を即時実行（KeybindManagerのモード反応でも同期）。オンは `aria-pressed`＋`--control-button-active-*`＋塗りアイコン、ツールチップはホールドキー／未割当案内／必須理由を表示し、未割当でオンにした場合はスタジオ設定を開く。PTT必須（`isPushToTalkRequired`）時はオン固定で無効化。右クリック音声設定メニューは維持し、不要になった `UserAreaState`（ミュート状態選択）は削除。ミュートは通話バー・参加者メニュー・ロビー・`voice_toggle_mute` ショートカットに残す。実機確認未了。
+- 左下プロフィール欄横PTT切替（2026-12-14）: `UserArea` の旧ミュートボタンを `HandTapIcon` のプッシュ・トゥ・トーク切替へ置換（通話バーは対象外）。クリックで `Keybind.setTransmitMode('voice_push_to_talk'|'voice_activity')`＋`VoiceRuntime.engine?.handlePushToTalkModeChange()` を即時実行（KeybindManagerのモード反応でも同期）。オンは `aria-pressed`＋`--control-button-active-*`＋塗りアイコン、ツールチップはホールドキー／未割当案内／必須理由を表示し、未割当でも設定画面は開かず切替のみ（案内はツールチップのみ、2026-12-14指定で自動表示廃止）。PTT必須（`isPushToTalkRequired`）時はオン固定で無効化。右クリック音声設定メニューは維持し、不要になった `UserAreaState`（ミュート状態選択）は削除。ミュートは通話バー・参加者メニュー・ロビー・`voice_toggle_mute` ショートカットに残す。実機確認未了。
 - Discord mode speed: SwrCache (guilds 30s, channels/members 15s, overview 60s, history 10s), stale instant + background refresh, in-flight dedupe, per-guild/channel renderer cache, lazy full overview (events/webhooks/invites parallel on open), rate-limited prefetch on login/notification. Before: 3-6 REST per guild open; after: 0 within TTL. Real Discord timing unverified.
+- Discordチャンネル表示・順序・高速化（2026-12-14実機報告）: アダプタはカテゴリ（type4）含む全チャンネルを`parentId/position`付きで返し、並びはDiscord position順（種類・名前で並べ替えない）。画面はFluxerの`organizeChannels`準拠でルート→カテゴリ（position順、折りたたみ保存、折りたたみ中も選択・参加中・未読は表示）、カテゴリ内はDiscord position通りテキスト/ボイス混在。未読は通知からチャンネル別に太字・ドット・件数バッジ（カテゴリ集計あり）、選択で消去。表示名のみ。読み込みはチャンネル単独先行（メンバー/概要は遅延背景）、Gatewayキャッシュ優先でRESTは空の時のみ、channels TTL60s、レンダラ30s鮮度でIPC省略、レールhover/focusプリフェッチ、全サーバーのチャンネルのみ250ms間隔プリフェッチ、DM一覧20件上限＋展開、行`content-visibility`。REST計測は`restCalls`（キャッシュ済みサーバー切替はチャンネルREST 0）。実機未検証。
+- Discordボイス接続（2026-12-14実機報告「接続できない」）: 参加はReady（ボイスGateway＋DAVE完了）到達で初めて成功。事前にチャンネル種別・見る/接続権限（上書き込み）・満員・依存ライブラリ（`generateDependencyReport`）を検査し理由を平易に表示（発言権限なしは参加可・送信不可を明示）。`error/stateChange`購読、切断時は5秒の再接続待ち後に破棄して再参加可能に、半開接続を再利用しない。状態`voiceStatus/voiceError`を画面表示、接続中は参加ボタン無効、送信はReady時のみ。実機未検証。
+- Discord連携ライブラリ同梱（2026-12-14実機報告「含まれていない」）: 原因は`files`ホワイトリストにdiscord系`node_modules`が無く、ロックにも未登録だったこと。`discord.js/@discordjs/voice/@snazzah/davey/prism-media/opusscript/@noble/ciphers`と依存閉包を`discordRuntimeFilePatterns`で同梱（asar、`.node`はunpacked）、`opusscript`（純JS Opus）と`@noble/ciphers`（転送暗号）を依存追加、ロック更新。afterPackで必須6パッケージの同梱を検証し欠けたらビルド失敗。ポータブル相対のみ。実ビルド・実機未検証。
+- Discordメンバー同期（2026-12-14）: GuildMembers特権インテントはPortal有効時のみ使えるため、まず付きでログインし`disallowed intents`なら無しで再試行（ログイン失敗にしない）。有効時はメンバー追加/削除/更新イベントでキャッシュ無効化、無効時はREST `GET /guilds/{id}/members` 1000件ページング（最大5ページ）＋キャッシュのボイス状態重ね合わせ（従来の`members.fetch(limit:100)`はインテント無しでは部分キャッシュだった）。チャンネル/サーバー/ボイス状態イベントでも無効化し、画面は30秒毎に背景更新。プレゼンスはGuildPresences未要求のため取得できた場合のみ表示し、同期方式（同期中/REST同期）をメンバー見出しに明示。実機未検証。
 
 - Waves診断: scan_pluginはsetHostContext後にcountClasses/getClassInfo（元index保持）で列挙のみ行いdiagnostics（shellPath/dllPath/countClasses/audioModuleCount/categories/hostContext/failedStage）を返す。StudioIpcはcache/force-rescan/timeout/blacklistMatchingを付加し設定UIに表示。zero classesを未認証と断定しない。スキャンキャッシュv2で旧形式破棄、シェル単体キャッシュ不使用。
 - 全外部VST3不具合の根本修正（2026-12-14、認可済みプラグイン全滅はホスト側バグ前提）:
@@ -1050,6 +1084,17 @@ SmartScreenの案内を `PORTABLE.md` に明記する。
   合成テスト追加（controller CID・サイズ・位置クランプ、editor
   イベント解析）。状態: 実装済み（単体テスト・Windows型検査）、
   実プラグイン／実機確認は未了。
+- ミキサーエディタ `unknown-slot` 修正（2026-12-14実機報告）: configureと
+  open-editorはstdin順序保証だが、音声ループが旧configをスナップショット済み、
+  または無関係なpreload待ちでチェーン再構築が遅延すると、ミキサー／設定／
+  Electronプロファイルに実在するスロットでもエンジンlive chainに無く
+  `unknown-slot` になっていた。エディタ処理時に最新configを再読し、
+  config既知スロットは設定位置へドライplaceholderを確保して通常の
+  preload→pending再試行へ回す（重複確保なし、容量16段超は容量理由を明示）。
+  真に未知の場合のみ、設定件数／チェーン件数／既知スロットID付きで
+  日本語診断を出し、Electron側も要求スロット名・path・classIdと未知時の
+  既知IDをログする。合成テスト追加（再構築前placeholder・容量境界）。
+  状態: 実装済み（単体テスト2件・Windows型検査）、実機確認未了。
 
 - クイックスイッチャー削除（2026-12-14指定）: §2.5のとおりUI・
   ショートカット・状態・翻訳まで削除し、他のショートカットと
