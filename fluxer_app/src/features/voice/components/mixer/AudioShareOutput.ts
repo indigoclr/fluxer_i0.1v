@@ -104,6 +104,20 @@ export function toAudioShareOutputSelection(
 	return selection;
 }
 
+export interface AudioShareSettingsState {
+	audioShareEnabled?: unknown;
+	audioShareOutput?: unknown;
+}
+
+/**
+ * The single shared audio-share state: enabled in the profile
+ * AND an output designated. Enabled without a designation never
+ * publishes a silent track, on either surface.
+ */
+export function audioShareIsActive(settings: AudioShareSettingsState | null | undefined): boolean {
+	return settings?.audioShareEnabled === true && parseAudioShareOutput(settings.audioShareOutput) != null;
+}
+
 export const AUDIO_SHARE_OUTPUT_GROUPS: ReadonlyArray<readonly [AudioShareOutputGroup, string]> = [
 	['render-loopback', '出力デバイス'],
 	['process-loopback', 'アプリ出力'],
