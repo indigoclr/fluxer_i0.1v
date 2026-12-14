@@ -643,7 +643,7 @@ export function useVoiceParticipantMenuData(options: VoiceParticipantMenuDataOpt
 				onClick: async () => {
 					ModalCommands.runAfterBottomSheetClose(onClose, () => {
 						void (async () => {
-							await CallUtils.startCallWithUser(i18n, user.id, {kind: 'voice'});
+							await CallUtils.startCallWithUser(i18n, user.id);
 						})();
 					});
 				},
@@ -833,7 +833,7 @@ export function useVoiceParticipantMenuData(options: VoiceParticipantMenuDataOpt
 								modal(
 									() => (
 										<UserSettingsModal
-											initialTab="voice_video"
+											initialTab="studio"
 											data-flx="ui.action-menu.items.voice-participant-menu-data.on-click.user-settings-modal"
 										/>
 									),
