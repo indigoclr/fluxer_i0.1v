@@ -7,6 +7,7 @@ import {
 	type PickerCard,
 	type ScreenSharePickerTab,
 } from '@app/features/voice/components/modals/screen_share_picker_modal/shared';
+import {getLowSpecHooks} from '@app/features/voice/studio/LowSpecCaps';
 import {forwardRef, useCallback, useEffect, useImperativeHandle, useRef, useState} from 'react';
 
 const MAX_DEVICE_PREVIEW_STREAMS = 4;
@@ -69,7 +70,7 @@ function acquireDevicePreviewStream(deviceId: string): DevicePreviewAcquisition 
 			deviceId: {exact: deviceId},
 			width: {ideal: DEVICE_PREVIEW_IDEAL_WIDTH},
 			height: {ideal: DEVICE_PREVIEW_IDEAL_HEIGHT},
-			frameRate: {ideal: DEVICE_PREVIEW_IDEAL_FRAME_RATE},
+			frameRate: {ideal: Math.min(DEVICE_PREVIEW_IDEAL_FRAME_RATE, getLowSpecHooks()?.previewFps ?? DEVICE_PREVIEW_IDEAL_FRAME_RATE)},
 		},
 	});
 	let resolveResult!: (result: DevicePreviewAcquisitionResult) => void;
