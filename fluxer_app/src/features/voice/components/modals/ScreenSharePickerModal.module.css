@@ -522,6 +522,26 @@
 	}
 }
 
+/* Audio share (screen share, no video) in the Studio tab: the
+   designated-output selector keeps a fixed width so choosing a
+   longer output name never shifts the start/stop button. */
+.audioShareOutputSelect {
+	width: min(18rem, 80vw);
+	max-width: 18rem;
+	min-height: 2.5rem;
+	padding: 0 0.75rem;
+	border: 0.0625rem solid var(--background-modifier-accent);
+	border-radius: 0.5rem;
+	background: var(--background-tertiary);
+	color: var(--text-primary);
+	font-size: 0.875rem;
+	text-overflow: ellipsis;
+}
+
+.audioShareOutputSelect:disabled {
+	opacity: 0.6;
+}
+
 .regionPreview {
 	width: min(24rem, 80vw);
 	max-height: 14rem;
