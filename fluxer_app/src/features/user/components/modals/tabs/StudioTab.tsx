@@ -22,6 +22,7 @@ import {
 } from '@app/features/user/components/modals/tabs/VoiceVideoTab';
 import * as ModalCommands from '@app/features/ui/commands/ModalCommands';
 import {openDiscordModeSettings} from '@app/features/voice/components/discord/DiscordMode';
+import {observeDynamicDisplay} from '@app/features/voice/studio/DynamicDisplayVisibility';
 import type React from 'react';
 import {useCallback, useEffect, useId, useRef, useState} from 'react';
 
@@ -702,6 +703,8 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 	const lastEditAtRef = useRef(0);
 	const lastEditKeyRef = useRef<string | null>(null);
 	const rootRef = useRef<HTMLDivElement | null>(null);
+	const [displayVisible, setDisplayVisible] = useState(true);
+	useEffect(() => observeDynamicDisplay(rootRef.current, setDisplayVisible), []);
 	const dirtyRef = useRef(false);
 	const [, setHistoryTick] = useState(0);
 	const update = useCallback(
@@ -771,12 +774,16 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 		[],
 	);
 
-	// Monitor mode while studio settings are open: capture+meters run
-	// outside a call so input/routing changes show on meters (no publish).
+	// Monitor mode while studio settings are open: capture runs
+	// outside a call (no publish) and keeps running while the window
+	// is minimized/background or settings are stored behind another
+	// modal; only meters/dynamic display stop (metersVisible).
 	useEffect(() => {
 		if (!api) return;
-		void api.updateActivity({studioUiVisible: true, source: 'settings'}).catch(() => undefined);
-		return () => { void api.updateActivity({studioUiVisible: false, source: 'settings'}).catch(() => undefined); };
+		void api.updateActivity({studioUiVisible: true, metersVisible: displayVisible, source: 'settings'}).catch(() => undefined);
+	}, [api, displayVisible]);
+	useEffect(() => () => {
+		if (api) void api.updateActivity({studioUiVisible: false, metersVisible: false, source: 'settings'}).catch(() => undefined);
 	}, [api]);
 
 	// Peak-hold for engine level meters.
@@ -825,12 +832,13 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 			}
 		})();
 		void refreshEngine();
+		if (!displayVisible) return () => { cancelled = true; };
 		const timer = window.setInterval(() => void refreshEngine(), 1000);
 		return () => {
 			cancelled = true;
 			window.clearInterval(timer);
 		};
-	}, [api, refreshEngine]);
+	}, [api, refreshEngine, displayVisible]);
 
 	const saveProfileNow = useCallback(
 		async (section: string, override?: StudioProfile): Promise<SaveResult | null> => {
@@ -1032,11 +1040,11 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 		!profile.settings.qualityTierLocked &&
 		profile.settings.machineDetected === true;
 	useEffect(() => {
-		if (!autoDegradeActive) return;
+		if (!autoDegradeActive || !displayVisible) return;
 		loadCountersRef.current = {hot: 0, clear: 0};
 		const timer = window.setInterval(() => void pollMachineLoadRef.current(), 5000);
 		return () => window.clearInterval(timer);
-	}, [autoDegradeActive]);
+	}, [autoDegradeActive, displayVisible]);
 
 	const dismissGuide = useCallback(() => {
 		setShowGuide(false);
@@ -1337,7 +1345,7 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 	const applyActivity = async (next: typeof activity): Promise<void> => {
 		setActivity(next);
 		try {
-			const plan = await api.updateActivity({...next, studioUiVisible: true, source: 'test'});
+			const plan = await api.updateActivity({...next, studioUiVisible: true, metersVisible: displayVisible, source: 'test'});
 			setPowerText(powerPlanText(plan));
 		} catch (error) {
 			setPowerText(`電源プラン取得失敗: ${String(error)}`);
