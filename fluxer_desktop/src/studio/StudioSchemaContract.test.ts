@@ -334,7 +334,9 @@ describe('renderer single-source contract', () => {
 		}
 		const ipc = read('fluxer_desktop/src/main/StudioIpc.ts');
 		expect(ipc).toContain('fluxer-studio:update-profile');
-		expect(ipc).toMatch(/ok: true, profile: saved, problems, revision/);
+		// One contract, plus `persisted`: false only while a drag
+		// edit is deferred in main (revision = last persisted).
+		expect(ipc).toMatch(/ok: true,\s+profile: saved,\s+problems,\s+revision: saved\.revision \?\? 0,\s+persisted: !deferPersist/);
 		expect(ipc).toContain('conflict: profile was changed by another surface');
 	});
 
