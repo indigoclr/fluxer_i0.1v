@@ -8,8 +8,7 @@
 export const STUDIO_SECTION_ORDER = [
 	// Audio: input -> processing -> mixer -> output -> test.
 	'audio',
-	'studio-audio-share',
-	'studio-shared-inputs',
+	'studio-mixer-inputs',
 	'studio-vst3',
 	'studio-mixer',
 	'studio-tracks',
