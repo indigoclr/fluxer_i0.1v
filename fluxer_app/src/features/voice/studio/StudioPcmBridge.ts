@@ -1,7 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import {buildStudioMixPublishOptions, type StudioMixPublishSettings} from '@app/features/voice/utils/AudioPublishOptions';
+import {
+	recordStudioContextLatency,
+	recordStudioPcmReceipt,
+	recordStudioWorkletStats,
+	studioLatencyPathForBus,
+} from '@app/features/voice/studio/LatencyDiagnostics';
 import {registerStudioBridgeTrack} from '@app/features/voice/studio/StudioBridgeTracks';
+import {studioRingWorkletSource} from '@app/features/voice/studio/StudioWorkletSource';
 import {Track, type LocalParticipant, type LocalTrackPublication} from 'livekit-client';
 
 export {isStudioBridgeTrack} from '@app/features/voice/studio/StudioBridgeTracks';
@@ -13,9 +20,10 @@ export {isStudioBridgeTrack} from '@app/features/voice/studio/StudioBridgeTracks
  * bus 1 = live stereo, 48 kHz f32) over IPC. Each bus feeds an
  * AudioWorklet ring buffer -> MediaStreamDestination track, published
  * as a separate LiveKit track: voice mono (gate+VST3 processed) and
- * Mix stereo (forceStereo, DTX off, music preset, APM off via
- * buildStudioMixPublishOptions). If separate tracks are disabled in
- * settings, only the Mix stereo bus is published (single-bus fallback).
+ * Live stereo (forceStereo, DTX off, music preset, APM off via
+ * buildStudioMixPublishOptions). Separate tracks are fixed ON:
+ * Master OUT feeds Fluxer Voice+Live and Discord at once, and
+ * which strip joins Voice vs Live is mixer routing only.
  *
  * Single voice send: the studio voice track is published as the
  * Microphone source and starts MUTED. It only becomes the audible
@@ -25,13 +33,16 @@ export {isStudioBridgeTrack} from '@app/features/voice/studio/StudioBridgeTracks
  * never arrives the standard mic stays as the explicit fallback.
  * Mute/PTT therefore apply to whichever send is audible, and the
  * engine additionally gates voice-mic out of send destinations
- * while effectively muted (single-bus fold / Discord included).
+ * while effectively muted (Voice/Live/Discord included).
  * Frames
  * arriving faster than playback are trimmed oldest-first in the
  * worklet ring to a 20 ms standing target (bounded latency, never
  * blocks, never accumulates after a stall).
  *
- * Unverified on real device: worklet underrun behaviour, track source
+ * Worklet underrun fades the last sample to silence over ~2.7 ms
+ * and crossfades the resume (see StudioWorkletSource); measured
+ * standing fill / underrun counts feed LatencyDiagnostics.
+ * Unverified on real device: track source
  * labelling server-side, and interaction with the voice engine's own
  * publish/unpublish lifecycle. Hooking start/stop into the voice
  * engine room lifecycle is the remaining integration step; callers
@@ -43,69 +54,18 @@ export interface StudioPcmFrame {
 	readonly channels: number;
 	readonly sampleRate: number;
 	readonly samples: Float32Array;
+	/** Main-process epoch stamp (Date.now) for PCM transfer measurement. */
+	readonly sentAtMs?: number;
 }
 
 interface StudioPcmGlobal {
 	subscribe(callback: (frame: StudioPcmFrame) => void): () => void;
 }
 
-const WORKLET_SOURCE = `
-class StudioPcmProcessor extends AudioWorkletProcessor {
-	constructor(options) {
-		super();
-		this.channels = options.processorOptions.channels;
-		// Bounded standing latency (2026-12-15): capacity 80 ms,
-		// backlog trimmed oldest-first to a 20 ms target (four
-		// 5 ms engine frames of jitter headroom). The old 1 s ring
-		// had no trim, so any IPC/main-thread stall became
-		// permanent added latency for the rest of the call.
-		this.capacity = 3840 * this.channels;
-		this.maxStanding = 1920 * this.channels; // 40 ms
-		this.targetStanding = 960 * this.channels; // 20 ms
-		this.ring = new Float32Array(this.capacity);
-		this.write = 0;
-		this.read = 0;
-		this.available = 0;
-		this.port.onmessage = (event) => {
-			const samples = event.data;
-			// Whole frames only: a partial frame would swap L/R forever.
-			const usable = samples.length - (samples.length % this.channels);
-			for (let i = 0; i < usable; i++) {
-				if (this.available >= this.capacity) {
-					// Drop the oldest whole frame, never a single sample.
-					this.read = (this.read + this.channels) % this.capacity;
-					this.available -= this.channels;
-				}
-				this.ring[this.write] = samples[i];
-				this.write = (this.write + 1) % this.capacity;
-				this.available++;
-			}
-			if (this.available > this.maxStanding) {
-				const drop = this.available - this.targetStanding;
-				this.read = (this.read + drop) % this.capacity;
-				this.available = this.targetStanding;
-			}
-		};
-	}
-	process(_inputs, outputs) {
-		const output = outputs[0];
-		const frames = output[0].length;
-		for (let frame = 0; frame < frames; frame++) {
-			if (this.available >= this.channels) {
-				for (let ch = 0; ch < output.length; ch++) {
-					output[ch][frame] = ch < this.channels ? this.ring[(this.read + ch) % this.capacity] : 0;
-				}
-				this.read = (this.read + this.channels) % this.capacity;
-				this.available -= this.channels;
-			} else {
-				for (let ch = 0; ch < output.length; ch++) output[ch][frame] = 0;
-			}
-		}
-		return true;
-	}
-}
-registerProcessor('fluxer-studio-pcm', StudioPcmProcessor);
-`;
+const WORKLET_SOURCE = studioRingWorkletSource({
+	processorName: 'fluxer-studio-pcm',
+	defaultChannels: 2,
+});
 
 export interface StudioTrackAssignment {
 	/** Engine bus id (0 = voice mono, 1 = live stereo, 2+ = extra inputs). */
@@ -122,20 +82,16 @@ export interface StudioAudioShareSettings {
 }
 
 export interface StudioBridgeSettings extends StudioMixPublishSettings {
+	/** Legacy fixed-setting mirrors, ignored: separate tracks,
+	 * cap 8 and Mix fallback are fixed in code. */
 	readonly publishSeparateTracks?: boolean;
-	/** Individual-track publish cap (settings.maxTracks, 1..16, default 8). */
 	readonly maxTracks?: number;
-	/** Overflow handling: aggregate into Mix, or publish no individual track. */
 	readonly trackFallback?: 'mix' | 'none';
-	/** Audio-only share slot (separate from screen share). */
+	/** Audio-only share slot: direct output, bypassing routing/master. */
 	readonly audioShare?: StudioAudioShareSettings;
-	/**
-	 * Per-input track assignments using Fluxer's multi-track/multi-connection
-	 * publishing: each assigned input is published as its own track,
-	 * subject to maxTracks. Bus 0/1 assignments only rename the voice /
-	 * Mix tracks; bus 2+ assignments publish extra tracks when the
-	 * engine forwards those buses.
-	 */
+	/** Extra bus 3+ assignments only. Bus 0/1 are the fixed
+	 * Voice/Live Master OUT tracks and bus 2 is direct share
+	 * audio: assignments cannot rename or suppress them. */
 	readonly trackAssignments?: ReadonlyArray<StudioTrackAssignment>;
 }
 
@@ -144,89 +100,57 @@ export const DEFAULT_STUDIO_MAX_TRACKS = 8;
 
 export interface StudioTrackPublishPlan {
 	readonly cap: number;
-	readonly publishVoice: boolean;
-	readonly publishMix: boolean;
-	readonly voiceName: string;
-	readonly mixName: string;
+	readonly publishVoice: true;
+	readonly publishMix: true;
+	readonly voiceName: 'Voice';
+	readonly mixName: 'Live';
 	readonly extraAssignments: ReadonlyArray<StudioTrackAssignment>;
-	/** Enabled assignments beyond the cap (fallback applies to these). */
 	readonly overflowAssignments: ReadonlyArray<StudioTrackAssignment>;
-	readonly trackFallback: 'mix' | 'none';
-	/** Audio share wants a Fluxer-side track (destination fluxer/both). */
+	readonly trackFallback: 'mix';
+	/** Audio share enabled: direct ScreenShareAudio track (bus 2),
+	 * bypassing mixer routing/master (no destination choice). */
+	readonly publishShareDirect: boolean;
+	readonly shareDirectName: 'オーディオ共有';
+	/** Back-compat alias for publishShareDirect. */
 	readonly audioShareToFluxer: boolean;
-	/**
-	 * How the studio voice reaches Fluxer: its own track
-	 * ('separate'), folded into the Mix track by the engine
-	 * ('single-bus'), or not at all ('none' — the standard mic
-	 * remains the voice send).
-	 */
-	readonly voiceSend: 'separate' | 'single-bus' | 'none';
+	readonly voiceSend: 'separate';
 }
 
 /**
- * Pure publish plan for the bridge: maxTracks caps the TOTAL number
- * of individually published studio tracks (voice + Mix/audio-share +
- * extras). Priority is Mix/audio-share first, then voice, then extra
- * assignments in order, so a cap of 1 degrades to the single stereo
- * Mix bus instead of dropping the share. Audio share with a
- * Discord-only destination publishes no Mix track to Fluxer (the
- * engine live bus still feeds Discord in the main process).
+ * Pure publish plan: Voice and Live (Master OUT, other audio)
+ * always publish as separate tracks; audio share publishes its
+ * own direct track bypassing routing/master. Source
+ * trackEnabled, legacy separate/cap/fallback settings and the
+ * removed audio-share destination never suppress a track.
  */
 export function planStudioTrackPublish(settings: StudioBridgeSettings): StudioTrackPublishPlan {
-	const rawCap = settings.maxTracks;
-	const cap =
-		rawCap != null && Number.isFinite(rawCap)
-			? Math.min(MAX_STUDIO_TRACKS, Math.max(1, Math.floor(rawCap)))
-			: DEFAULT_STUDIO_MAX_TRACKS;
-	const audioShare = settings.audioShare;
-	const audioShareToFluxer = audioShare?.enabled === true && audioShare.destination !== 'discord';
-	// A bus assignment present but disabled (source off / track
-	// disabled) suppresses that track; an absent assignment keeps
-	// the legacy publish behaviour.
-	const assignmentEnabled = (bus: number): boolean => {
-		const assignment = (settings.trackAssignments ?? []).find((a) => a.bus === bus);
-		return assignment == null || assignment.enabled;
-	};
-	const publishMix =
-		(audioShare?.enabled === true ? audioShareToFluxer : true) && assignmentEnabled(1);
-	const separate = settings.publishSeparateTracks !== false;
-	const publishVoice = separate && assignmentEnabled(0) && (!publishMix || cap >= 2);
+	const cap = DEFAULT_STUDIO_MAX_TRACKS;
+	const publishShareDirect = settings.audioShare?.enabled === true;
 	const assignments = (settings.trackAssignments ?? []).filter((a) => a.enabled);
-	const nameFor = (bus: number, fallback: string): string => {
-		const name = assignments.find((a) => a.bus === bus)?.name.trim();
-		return name != null && name !== '' ? name : fallback;
-	};
-	const voiceSend: StudioTrackPublishPlan['voiceSend'] = publishVoice
-		? 'separate'
-		: publishMix && assignmentEnabled(0) && (!separate || cap < 2)
-			? 'single-bus'
-			: 'none';
-	const extras = assignments.filter((a) => a.bus >= 2);
-	const used = (publishMix ? 1 : 0) + (publishVoice ? 1 : 0);
-	const extraSlots = Math.max(0, cap - used);
+	const extras = assignments.filter((a) => a.bus >= 3);
+	const extraSlots = Math.max(0, cap - 2 - (publishShareDirect ? 1 : 0));
 	return {
 		cap,
-		publishVoice,
-		publishMix,
-		voiceName: nameFor(0, 'Voice'),
-		mixName: audioShareToFluxer
-			? audioShare?.trackName.trim() || nameFor(1, 'Mix')
-			: nameFor(1, 'Mix'),
+		publishVoice: true,
+		publishMix: true,
+		voiceName: 'Voice',
+		mixName: 'Live',
 		extraAssignments: extras.slice(0, extraSlots),
 		overflowAssignments: extras.slice(extraSlots),
-		trackFallback: settings.trackFallback === 'none' ? 'none' : 'mix',
-		audioShareToFluxer,
-		voiceSend,
+		trackFallback: 'mix',
+		publishShareDirect,
+		shareDirectName: 'オーディオ共有',
+		audioShareToFluxer: publishShareDirect,
+		voiceSend: 'separate',
 	};
 }
-
 
 export interface StudioBridgeHandle {
 	stop(): Promise<void>;
 	readonly voiceSend: StudioTrackPublishPlan['voiceSend'];
 	/**
-	 * Resolves true when the first PCM frame for the voice send
-	 * (bus 0 separate, bus 1 single-bus) actually arrives; false
+	 * Resolves true when the first Voice-track PCM frame (bus 0)
+	 * actually arrives; false
 	 * when the bridge stops first. The lifecycle uses this to
 	 * switch the audible send from standard mic to studio voice,
 	 * or to keep the standard mic as explicit fallback.
@@ -235,8 +159,8 @@ export interface StudioBridgeHandle {
 	/**
 	 * Apply the effective call mute to the studio voice track.
 	 * The track starts muted; the lifecycle unmutes it only after
-	 * PCM confirmation and standard-mic removal. No-op for
-	 * single-bus (engine mute gate) and 'none'.
+	 * PCM confirmation and standard-mic removal. The engine
+	 * mute gate additionally keeps voice-mic out of Master OUT.
 	 */
 	setVoiceSendMuted(muted: boolean): void;
 }
@@ -262,6 +186,7 @@ function ensureWorklet(context: AudioContext): Promise<void> {
 
 async function createBusTrack(
 	context: AudioContext,
+	bus: number,
 	channels: number,
 ): Promise<{track: MediaStreamTrack; node: AudioWorkletNode}> {
 	await ensureWorklet(context);
@@ -271,6 +196,9 @@ async function createBusTrack(
 		outputChannelCount: [channels],
 		processorOptions: {channels},
 	});
+	const path = studioLatencyPathForBus(bus);
+	node.port.onmessage = (event) => recordStudioWorkletStats(path, event.data);
+	recordStudioContextLatency(path, context);
 	const destination = context.createMediaStreamDestination();
 	node.connect(destination);
 	const track = destination.stream.getAudioTracks()[0];
@@ -294,10 +222,7 @@ export async function startStudioPcmBridge(
 				cap: plan.cap,
 				fallback: plan.trackFallback,
 				overflow: plan.overflowAssignments.map((a) => a.name),
-				note:
-					plan.trackFallback === 'mix'
-						? 'overflow inputs remain audible in the Mix bus'
-						: 'fallback=none: no individual track; Mix-bus exclusion is an engine-side concern',
+				note: 'overflow inputs remain audible in the Live bus',
 			},
 		);
 	}
@@ -309,6 +234,7 @@ export async function startStudioPcmBridge(
 	const extraTracks = new Map<number, {track: MediaStreamTrack; node: AudioWorkletNode}>();
 	let voice: {track: MediaStreamTrack; node: AudioWorkletNode} | null = null;
 	let mix: {track: MediaStreamTrack; node: AudioWorkletNode} | null = null;
+	let shareDirect: {track: MediaStreamTrack; node: AudioWorkletNode} | null = null;
 	let unsubscribe: (() => void) | null = null;
 	const publications: Array<LocalTrackPublication> = [];
 	const cleanup = async (): Promise<void> => {
@@ -318,30 +244,33 @@ export async function startStudioPcmBridge(
 		}
 		voice?.track.stop();
 		mix?.track.stop();
+		shareDirect?.track.stop();
 		for (const extra of extraTracks.values()) extra.track.stop();
 		await context.close().catch(() => undefined);
 	};
 	try {
 		if (context.state === 'suspended') await context.resume().catch(() => undefined);
 		for (const assignment of assignments) {
-			if (assignment.bus <= 1 || extraTracks.has(assignment.bus)) continue;
-			extraTracks.set(assignment.bus, await createBusTrack(context, assignment.channels));
+			if (assignment.bus <= 2 || extraTracks.has(assignment.bus)) continue;
+			extraTracks.set(assignment.bus, await createBusTrack(context, assignment.bus, assignment.channels));
 		}
-		voice = plan.publishVoice ? await createBusTrack(context, 1) : null;
-		mix = plan.publishMix ? await createBusTrack(context, 2) : null;
-		for (const created of [voice, mix, ...extraTracks.values()]) {
+		voice = plan.publishVoice ? await createBusTrack(context, 0, 1) : null;
+		mix = plan.publishMix ? await createBusTrack(context, 1, 2) : null;
+		shareDirect = plan.publishShareDirect ? await createBusTrack(context, 2, 2) : null;
+		for (const created of [voice, mix, shareDirect, ...extraTracks.values()]) {
 			if (created != null) registerStudioBridgeTrack(created.track);
 		}
 		const mixNode = mix?.node ?? null;
+		const shareDirectNode = shareDirect?.node ?? null;
 		const voiceNode = voice?.node ?? null;
 		unsubscribe = globalPcm.subscribe((frame) => {
 			// Only known buses at the engine rate; anything else is dropped,
 			// never folded into Mix (that would contaminate the stereo bus).
 			if (frame.sampleRate !== 48000 || frame.samples.length === 0) return;
+			recordStudioPcmReceipt(frame.bus, frame.sentAtMs);
 			if (
 				!firstVoicePcmSeen &&
-				((plan.voiceSend === 'separate' && frame.bus === 0 && frame.channels === 1) ||
-					(plan.voiceSend === 'single-bus' && frame.bus === 1 && frame.channels === 2))
+				frame.bus === 0 && frame.channels === 1
 			) {
 				firstVoicePcmSeen = true;
 				resolveFirstVoicePcm(true);
@@ -355,6 +284,8 @@ export async function startStudioPcmBridge(
 				if (frame.channels === 1) voiceNode?.port.postMessage(frame.samples);
 			} else if (frame.bus === 1) {
 				if (frame.channels === 2) mixNode?.port.postMessage(frame.samples);
+			} else if (frame.bus === 2) {
+				if (frame.channels === 2) shareDirectNode?.port.postMessage(frame.samples);
 			}
 		});
 		if (voice != null) {
@@ -379,6 +310,14 @@ export async function startStudioPcmBridge(
 				await participant.publishTrack(mix.track, {
 					...buildStudioMixPublishOptions(settings),
 					name: plan.mixName,
+				}),
+			);
+		}
+		if (shareDirect != null) {
+			publications.push(
+				await participant.publishTrack(shareDirect.track, {
+					...buildStudioMixPublishOptions(settings),
+					name: plan.shareDirectName,
 				}),
 			);
 		}
