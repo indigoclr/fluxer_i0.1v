@@ -149,9 +149,17 @@ export function planStudioTrackPublish(settings: StudioBridgeSettings): StudioTr
 			: DEFAULT_STUDIO_MAX_TRACKS;
 	const audioShare = settings.audioShare;
 	const audioShareToFluxer = audioShare?.enabled === true && audioShare.destination !== 'discord';
-	const publishMix = audioShare?.enabled === true ? audioShareToFluxer : true;
+	// A bus assignment present but disabled (source off / track
+	// disabled) suppresses that track; an absent assignment keeps
+	// the legacy publish behaviour.
+	const assignmentEnabled = (bus: number): boolean => {
+		const assignment = (settings.trackAssignments ?? []).find((a) => a.bus === bus);
+		return assignment == null || assignment.enabled;
+	};
+	const publishMix =
+		(audioShare?.enabled === true ? audioShareToFluxer : true) && assignmentEnabled(1);
 	const separate = settings.publishSeparateTracks !== false;
-	const publishVoice = separate && (!publishMix || cap >= 2);
+	const publishVoice = separate && assignmentEnabled(0) && (!publishMix || cap >= 2);
 	const assignments = (settings.trackAssignments ?? []).filter((a) => a.enabled);
 	const nameFor = (bus: number, fallback: string): string => {
 		const name = assignments.find((a) => a.bus === bus)?.name.trim();
