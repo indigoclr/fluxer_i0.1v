@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import type {DawShareInputKind} from './Types';
+import type {CaptureInputKind} from './Types';
 
 /**
  * Mandatory audio requirements for the portable build (2026-12-13).
@@ -71,7 +71,7 @@ export class SilenceDetector {
 	}
 }
 
-export function asioBlindSpotWarning(inputKind: DawShareInputKind): string | null {
+export function asioBlindSpotWarning(inputKind: CaptureInputKind): string | null {
 	if (inputKind === 'wasapi-loopback') {
 		return '入力が無音です。DAWがASIO出力の場合、WASAPIループバックでは取得できません。オーディオインターフェースのループバック入力ペアを選択してください。';
 	}
