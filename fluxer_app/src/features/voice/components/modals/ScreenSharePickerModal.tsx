@@ -19,6 +19,15 @@ import {Spinner} from '@app/features/ui/components/Spinner';
 import {type TabItem, Tabs} from '@app/features/ui/tabs/Tabs';
 import {getElectronAPI, supportsDesktopScreenShareAudioCapture} from '@app/features/ui/utils/NativeUtils';
 import PrivacyPreferences from '@app/features/user/state/PrivacyPreferences';
+import {
+	AudioShareOutputSelect,
+	useAudioShareOutputCandidates,
+} from '@app/features/voice/components/mixer/AudioShareControl';
+import {
+	audioShareIsActive,
+	parseAudioShareOutput,
+	type AudioShareOutputSelection,
+} from '@app/features/voice/components/mixer/AudioShareOutput';
 import styles from '@app/features/voice/components/modals/ScreenSharePickerModal.module.css';
 import {saveProfilePatch} from '@app/features/voice/studio/ProfilePatch';
 import {
@@ -203,7 +212,7 @@ const CAMERA_TAB_DESCRIPTOR = msg({
 });
 const STUDIO_TAB_DESCRIPTOR = msg({
 	message: 'Studio',
-	comment: 'Tab label in the screen-share picker. Region, scene and audio share.',
+	comment: 'Tab label in the screen-share picker. Region and audio share.',
 });
 const START_CAMERA_DESCRIPTOR = msg({
 	message: 'Start camera',
@@ -450,8 +459,6 @@ function getScreenSharePreviewPrivacyBodyDescriptor(context: ScreenSharePreviewC
 interface StudioShareProfile {
 	revision?: number;
 	settings?: Record<string, unknown>;
-	scenes?: Array<{id: string; name: string}>;
-	activeSceneId?: string | null;
 	[key: string]: unknown;
 }
 
@@ -1401,6 +1408,13 @@ const ScreenSharePickerModalLoadedContent = observer(
 		}, [i18n, isCameraOn, selectedDeviceId]);
 		const [studioProfile, setStudioProfile] = useState<StudioShareProfile | null>(null);
 		const [studioBusy, setStudioBusy] = useState(false);
+		// Audio share is executed from screen share (designated
+		// output, no video). Candidates enumerate only while the
+		// Studio tab is open; the designation and on/off state are
+		// the shared profile fields the mixer header edits.
+		const audioShareOutputs = useAudioShareOutputCandidates(activeTab === 'studio');
+		const [audioShareError, setAudioShareError] = useState<string | null>(null);
+		const [regionError, setRegionError] = useState<string | null>(null);
 		useEffect(() => {
 			if (activeTab !== 'studio') return;
 			let cancelled = false;
@@ -1429,17 +1443,58 @@ const ScreenSharePickerModalLoadedContent = observer(
 				cancelled = true;
 			};
 		}, [activeTab]);
-		const patchStudioAndRefresh = useCallback(async (patch: (profile: StudioShareProfile) => void) => {
-			setStudioBusy(true);
-			try {
-				await patchStudioShareProfile(patch);
-				setStudioProfile(await loadStudioShareProfile());
-			} catch (error) {
-				logger.warn('Studio share profile patch failed', {error});
-			} finally {
-				setStudioBusy(false);
+		const patchStudioAndRefresh = useCallback(
+			async (patch: (profile: StudioShareProfile) => void): Promise<boolean> => {
+				setStudioBusy(true);
+				try {
+					const ok = await patchStudioShareProfile(patch);
+					setStudioProfile(await loadStudioShareProfile());
+					return ok;
+				} catch (error) {
+					logger.warn('Studio share profile patch failed', {error});
+					return false;
+				} finally {
+					setStudioBusy(false);
+				}
+			},
+			[],
+		);
+		// Audio share from screen share: designate one output and
+		// start/stop sharing it with no video. This edits the same
+		// profile fields as the mixer Audio toggle/selector, so the
+		// mixer header follows immediately (profile-save event) and
+		// vice versa. Selecting an output while running switches
+		// the captured output in place; start/stop closes the
+		// picker like the other share starts.
+		const handleAudioShareSelect = useCallback(
+			(selection: AudioShareOutputSelection | null) => {
+				setAudioShareError(null);
+				void patchStudioAndRefresh((profile) => {
+					if (profile.settings) profile.settings.audioShareOutput = selection;
+				}).then((ok) => {
+					if (!ok) setAudioShareError('アウトプット指定を保存できませんでした。');
+				});
+			},
+			[patchStudioAndRefresh],
+		);
+		const handleAudioShareToggle = useCallback(async () => {
+			const settings = studioProfile?.settings ?? {};
+			const designated = parseAudioShareOutput(settings.audioShareOutput);
+			const active = audioShareIsActive(settings);
+			if (!active && designated == null) {
+				setAudioShareError('共有するアウトプットを指定してください。');
+				return;
 			}
-		}, []);
+			setAudioShareError(null);
+			const ok = await patchStudioAndRefresh((profile) => {
+				if (profile.settings) profile.settings.audioShareEnabled = !active;
+			});
+			if (ok) {
+				ModalCommands.pop();
+			} else {
+				setAudioShareError(active ? '音声共有を停止できませんでした。' : '音声共有を開始できませんでした。');
+			}
+		}, [patchStudioAndRefresh, studioProfile]);
 		// Screenshot-style region share: drag a frame on the actual
 	// display (overlay dims everything outside it), confirm there,
 	// then start the cropped share of that display. Cancel returns
@@ -1662,7 +1717,6 @@ const ScreenSharePickerModalLoadedContent = observer(
 		let pickerContent: ReactNode;
 		if (activeTab === 'studio') {
 			const settings = studioProfile?.settings ?? {};
-			const scenes = Array.isArray(studioProfile?.scenes) ? studioProfile.scenes : [];
 			// Last framed region preview: the display thumbnail cropped
 			// by the same normalized fractions the share will apply.
 			const regionNormalized = settings.screenShareRegionNormalized as
@@ -1699,6 +1753,8 @@ const ScreenSharePickerModalLoadedContent = observer(
 						</div>
 					</div>
 				) : null;
+			const audioShareDesignated = parseAudioShareOutput(settings.audioShareOutput);
+			const audioShareActive = audioShareIsActive(settings);
 			pickerContent = (
 				<div className={styles.state} data-flx="voice.screen-share-picker-modal.studio">
 					<div className={styles.stateHeading} data-flx="voice.screen-share-picker-modal.studio.region-heading">
@@ -1724,33 +1780,40 @@ const ScreenSharePickerModalLoadedContent = observer(
 					</div>
 				)}
 				{regionPreview}
-				<div className={styles.stateHeading} data-flx="voice.screen-share-picker-modal.studio.scene-heading">
-						シーン
+				<div className={styles.stateHeading} data-flx="voice.screen-share-picker-modal.studio.audio-share-heading">
+					音声共有（画面なし）
+				</div>
+				<div className={styles.stateTitle} data-flx="voice.screen-share-picker-modal.studio.audio-share-note">
+					指定したアウトプットを、画面なしの画面共有として直接共有します。
+					{audioShareActive && audioShareDesignated != null
+						? `共有中: ${audioShareDesignated.name}`
+						: ''}
+				</div>
+				<div className={styles.stateActions} data-flx="voice.screen-share-picker-modal.studio.audio-share-actions">
+					<AudioShareOutputSelect
+						className={styles.audioShareOutputSelect}
+						designatedRaw={settings.audioShareOutput}
+						candidates={audioShareOutputs}
+						disabled={studioBusy || studioProfile == null}
+						dataFlxPrefix="voice.screen-share-picker-modal.studio"
+						onSelect={handleAudioShareSelect}
+					/>
+					<Button
+						variant={audioShareActive ? 'secondary' : 'primary'}
+						disabled={studioBusy || studioProfile == null || (!audioShareActive && audioShareDesignated == null)}
+						submitting={studioBusy}
+						aria-pressed={audioShareActive}
+						onClick={() => void handleAudioShareToggle()}
+						data-flx="voice.screen-share-picker-modal.studio.audio-share-toggle"
+					>
+						{audioShareActive ? '音声共有を停止' : '音声共有を開始'}
+					</Button>
+				</div>
+				{audioShareError != null && (
+					<div className={styles.stateTitle} role="alert" data-flx="voice.screen-share-picker-modal.studio.audio-share-error">
+						{audioShareError}
 					</div>
-					<div className={styles.stateActions} data-flx="voice.screen-share-picker-modal.studio.scene-actions">
-						{scenes.length === 0 ? (
-							<span data-flx="voice.screen-share-picker-modal.studio.scene-empty">シーンなし</span>
-						) : (
-							scenes.map((scene) => (
-								<Button
-									key={scene.id}
-									variant={studioProfile?.activeSceneId === scene.id ? 'primary' : 'secondary'}
-									disabled={studioBusy}
-									onClick={() =>
-										void patchStudioAndRefresh((profile) => {
-											profile.activeSceneId = scene.id;
-											})
-									}
-									data-flx="voice.screen-share-picker-modal.studio.scene-select"
-								>
-									{scene.name}
-								</Button>
-							))
-						)}
-					</div>
-					<div className={styles.stateTitle} data-flx="voice.screen-share-picker-modal.studio.scene-note">
-						シーン合成publishは未配線（選択保存のみ）
-					</div>
+				)}
 				</div>
 			);
 		} else if (activeTab === 'devices' && devicePreviewPermissionStatus !== 'granted') {
