@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 const {execFile} = require('node:child_process');
-const {existsSync, readFileSync} = require('node:fs');
+const {readFileSync} = require('node:fs');
 const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
 const {promisify} = require('node:util');
 const execFileAsync = promisify(execFile);
+const {verifyPackagedAppDir, verifyStudioEngineBinary} = require('./scripts/package-verify.cjs');
 // Stable-only portable build (2026-12-14): canary/development channels,
 // their icons, entitlements and provisioning profile were removed.
 const buildChannel = process.env.BUILD_CHANNEL || 'stable';
@@ -123,19 +124,16 @@ const winGameCaptureTargetArchs =
 	targetPlatform === 'win32' && targetNativeArch ? [targetNativeArch] : supportedTargetArchs;
 // Native studio engine (Rust, native/studio-engine). Built separately via
 // `pnpm build:studio-engine`, which copies the binary into dist-bin/.
-// Packaging must not fail when it has not been built yet — the app then
-// reports "engine binary not found" at runtime instead — so the
-// extraResources entry below is conditional on the file existing. The
-// binary in dist-bin/ must match the target platform/arch being packaged.
+// Packaging FAILS when it is missing or built for the wrong
+// platform/architecture (beforePack verifies dist-bin/, afterPack
+// verifies the packaged copy): a release without the engine, or with
+// an arm64 engine in an x64 package, must never look like a green
+// build and then report "engine binary not found" for the user.
+// FLUXER_ALLOW_MISSING_STUDIO_ENGINE=1 is the explicit debug-only
+// opt-out; release packaging must never set it.
 const studioEngineBinaryName = targetPlatform === 'win32' ? 'studio-engine.exe' : 'studio-engine';
 const studioEngineDistBinDir = path.join(__dirname, 'native', 'studio-engine', 'dist-bin');
-const hasStudioEngineBinary = existsSync(path.join(studioEngineDistBinDir, studioEngineBinaryName));
-if (!hasStudioEngineBinary) {
-	console.warn(
-		`[fluxer] studio-engine binary not found at ${path.join(studioEngineDistBinDir, studioEngineBinaryName)}; ` +
-			'packaging without it (run `pnpm build:studio-engine` first for studio audio).',
-	);
-}
+const allowMissingStudioEngine = process.env.FLUXER_ALLOW_MISSING_STUDIO_ENGINE === '1';
 const winTargets = [
 	{
 		target: 'dir',
@@ -842,6 +840,18 @@ async function verifyStockLinuxElectronMajor(context) {
 }
 
 async function beforePack(context) {
+	if (!allowMissingStudioEngine) {
+		verifyStudioEngineBinary(
+			path.join(
+				studioEngineDistBinDir,
+				context.electronPlatformName === 'win32' ? 'studio-engine.exe' : 'studio-engine',
+			),
+			{
+				platform: context.electronPlatformName,
+				arch: normalizeArch(context.arch),
+			},
+		);
+	}
 	if (linuxElectronDist && context.electronPlatformName !== 'linux') {
 		throw new Error(
 			'The patched Linux Electron distribution cannot package other platforms. Use separate electron-builder invocations for Linux and macOS or Windows.',
@@ -1220,38 +1230,15 @@ async function readAsarEntry(asarPath, entryPath) {
 	}
 }
 
-async function verifyPackagedDiscordRuntime(context) {
-	const resourcesDir = packagedResourcesDir(context);
-	const asarPath = path.join(resourcesDir, 'app.asar');
-	const files = await readAsarFileList(asarPath).catch(() => []);
-	const unpackedDir = path.join(resourcesDir, 'app.asar.unpacked', 'node_modules');
-	const required = [
-		'discord.js',
-		'@discordjs/voice',
-		'@snazzah/davey',
-		'prism-media',
-		'opusscript',
-		'@noble/ciphers',
-	];
-	const missing = [];
-	for (const packageName of required) {
-		const inAsar = files.some((entry) =>
-			entry.replace(/\\/g, '/').includes(`node_modules/${packageName}/package.json`),
-		);
-		const unpacked = await fileExists(
-			path.join(unpackedDir, ...packagePathParts(packageName), 'package.json'),
-		);
-		if (!inAsar && !unpacked) missing.push(packageName);
-	}
-	if (missing.length > 0) {
-		throw new Error(
-			[
-				'Discord runtime package(s) missing from packaged app:',
-				...missing.map((entry) => `  - ${entry}`),
-				'Check discordRuntimeFilePatterns in electron-builder.config.cjs and fluxer_desktop dependencies.',
-			].join('\n'),
-		);
-	}
+async function verifyPackagedApp(context) {
+	// Executable + studio engine (presence and platform/arch) +
+	// Discord runtime inside the asar, in one release gate.
+	verifyPackagedAppDir(context.appOutDir, {
+		platform: context.electronPlatformName,
+		arch: normalizeArch(context.arch),
+		productFilename: context.packager.appInfo.productFilename,
+		requireEngine: !allowMissingStudioEngine,
+	});
 }
 
 async function afterPack(context) {
@@ -1268,7 +1255,7 @@ async function afterPack(context) {
 	await cleanupNativeBuildIntermediates(context);
 	await addLinuxLegacyBinarySymlink(context);
 	await verifyPackagedNativeArtifacts(context);
-	await verifyPackagedDiscordRuntime(context);
+	await verifyPackagedApp(context);
 	await verifyPreflightModulesPackaged(context);
 	await verifyLinuxGlibcCompatibility(context);
 }
@@ -1733,15 +1720,11 @@ module.exports = {
 		...(targetPlatform === 'darwin'
 			? [{from: `build_resources/${iconDir}/_compiled/Assets.car`, to: 'Assets.car'}]
 			: []),
-		...(hasStudioEngineBinary
-			? [
-					{
-						from: 'native/studio-engine/dist-bin/',
-						to: 'studio-engine',
-						filter: [studioEngineBinaryName],
-					},
-				]
-			: []),
+		{
+			from: 'native/studio-engine/dist-bin/',
+			to: 'studio-engine',
+			filter: [studioEngineBinaryName],
+		},
 	],
 	asar: {
 		smartUnpack: false,
