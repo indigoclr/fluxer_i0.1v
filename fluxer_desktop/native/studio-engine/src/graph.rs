@@ -19,7 +19,7 @@
 //! Feedback cycles are kept (output-as-input exception) and made
 //! safe two ways: effective gains are capped across all gain
 //! stages (config::effective_route_gains), and a cycle leg reads
-//! the previous block's tap, so a loop has one block (10 ms) of
+//! the previous block's tap, so a loop has one block (5 ms) of
 //! delay instead of an algebraic same-block feedback equation.
 
 use crate::config::{EngineConfig, RouteConfig};
@@ -46,7 +46,7 @@ fn add_scaled(dst: &mut [f32], src: &[f32], gain: f32, matrix: PanMatrix) {
 }
 
 /// Precomputed graph plan: everything evaluate() used to rebuild
-/// every 10 ms block (node set, routes incl. mirrors, effective
+/// every 5 ms block (node set, routes incl. mirrors, effective
 /// gains, cycle legs, topological order, strip lookup, solo and
 /// voice-mute reachability, pan matrices, main trims). Cached by
 /// profile revision + sorted input-key signature (extra DAW inputs
@@ -353,12 +353,7 @@ impl MixerGraph {
             .enumerate()
             .map(|(index, route)| {
                 let gain_db = gains.get(index).copied().flatten().unwrap_or(-60.0);
-                let main_trim = if route.main_output && !route.pre_fader {
-                    (strip_of(&route.from_id).output_preamp_percent / 100.0).clamp(0.0, 2.0)
-                } else {
-                    1.0
-                };
-                db_to_gain(gain_db) * main_trim
+                db_to_gain(gain_db)
             })
             .collect();
         GraphPlan {
@@ -460,10 +455,8 @@ impl MixerGraph {
             let mut main = blank();
             mix_strip(&strip, false, &input, &mut main);
             post_taps.insert(id.clone(), main.clone());
-            // Output preamp trims the main output only, not sends.
-            let mut output = main;
-            apply_preamp(&mut output, strip.output_preamp_percent);
-            node_outputs.insert(id.clone(), output);
+            // No output preamp: node output is the post-fader tap.
+            node_outputs.insert(id.clone(), main);
         }
 
         // Destination sums from send taps (pre/post as configured).
@@ -482,7 +475,7 @@ impl MixerGraph {
 
         // Destination sums stay RAW here. The caller applies the
         // one master stage per output path (master mute/fader ->
-        // master inserts -> master output preamp) after combining
+        // master inserts -> output) after combining
         // the call destinations, so single-bus voice+Mix passes a
         // single master chain and the mic-test tap is the exact
         // post-master call signal. No master pan anywhere.
@@ -714,34 +707,33 @@ mod tests {
     }
 
     #[test]
-    fn output_preamp_trims_main_assignment_not_sends() {
-        // Main assignment (voice -> fluxer-voice, mainOutput) picks
-        // up the 200% output preamp; post-fader send to Discord and
-        // pre-fader cue to local-monitor do not.
+    fn legacy_output_preamp_ignored_input_preamp_max_12db() {
+        // Output preamp removed: legacy values (200% or 0%) must not
+        // trim main, sends or node output. Input preamp extends to
+        // 398% (+12.0 dB); existing percents keep their gain.
+        for legacy in [200, 0] {
+            let cfg = config(json!({
+                "strips": [{"sourceId":"voice-mic","gainDb":0,"preampPercent":100,"outputPreampPercent":legacy}],
+                "routes": [
+                    {"id":"main","fromId":"voice-mic","toId":"fluxer-voice","enabled":true,"gainDb":0,"mainOutput":true},
+                    {"id":"send","fromId":"voice-mic","toId":"discord-bot","enabled":true,"gainDb":0}
+                ]
+            }));
+            let inputs = HashMap::from([("voice-mic".to_string(), block(0.25))]);
+            let out = MixerGraph::new().evaluate(&cfg, &inputs, &["voice-mic"], false);
+            assert!((out.destinations["fluxer-voice"][0] - 0.25).abs() < 1e-6);
+            assert!((out.destinations["discord-bot"][0] - 0.25).abs() < 1e-6);
+            assert!((out.node_outputs["voice-mic"][0] - 0.25).abs() < 1e-6);
+        }
         let cfg = config(json!({
-            "strips": [{"sourceId":"voice-mic","gainDb":0,"preampPercent":100,"outputPreampPercent":200}],
-            "routes": [
-                {"id":"main","fromId":"voice-mic","toId":"fluxer-voice","enabled":true,"gainDb":0,"mainOutput":true},
-                {"id":"send","fromId":"voice-mic","toId":"discord-bot","enabled":true,"gainDb":0},
-                {"id":"cue","fromId":"voice-mic","toId":"local-monitor","enabled":true,"gainDb":0,"preFader":true}
-            ]
+            "strips": [{"sourceId":"voice-mic","gainDb":0,"preampPercent":398}],
+            "routes": [{"id":"main","fromId":"voice-mic","toId":"fluxer-voice","enabled":true,"gainDb":0,"mainOutput":true}]
         }));
-        let inputs = HashMap::from([("voice-mic".to_string(), block(0.25))]);
-        let out = MixerGraph::new().evaluate(&cfg, &inputs, &["voice-mic"], false);
-        assert!((out.destinations["fluxer-voice"][0] - 0.5).abs() < 1e-6);
-        assert!((out.destinations["discord-bot"][0] - 0.25).abs() < 1e-6);
-        assert!((out.destinations["local-monitor"][0] - 0.25).abs() < 1e-6);
-        // 0% output preamp silences the main assignment only.
-        let cfg = config(json!({
-            "strips": [{"sourceId":"voice-mic","gainDb":0,"outputPreampPercent":0}],
-            "routes": [
-                {"id":"main","fromId":"voice-mic","toId":"fluxer-voice","enabled":true,"gainDb":0,"mainOutput":true},
-                {"id":"send","fromId":"voice-mic","toId":"discord-bot","enabled":true,"gainDb":0}
-            ]
-        }));
-        let out = MixerGraph::new().evaluate(&cfg, &inputs, &["voice-mic"], false);
-        assert_eq!(out.destinations["fluxer-voice"][0], 0.0);
-        assert!((out.destinations["discord-bot"][0] - 0.25).abs() < 1e-6);
+        assert_eq!(cfg.voice_strip.preamp_percent, 398.0);
+        let inputs = HashMap::from([("voice-mic".to_string(), block(0.1))]);
+        // preamp_applied empty: graph applies the input preamp.
+        let out = MixerGraph::new().evaluate(&cfg, &inputs, &[], false);
+        assert!((out.destinations["fluxer-voice"][0] - 0.398).abs() < 1e-6);
     }
 
     #[test]
