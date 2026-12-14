@@ -22,6 +22,8 @@
  * On web (bridge absent) the button/host render nothing.
  */
 
+import {useRovingFocusList} from '@app/features/app/hooks/useRovingFocusList';
+import {SafeMarkdown} from '@app/features/messaging/components/markdown';
 import {TooltipWithKeybind} from '@app/features/ui/keybind_hint/KeybindHint';
 import {Tooltip} from '@app/features/ui/tooltip/Tooltip';
 import styles from '@app/features/voice/components/discord/DiscordMode.module.css';
@@ -30,7 +32,20 @@ import {isStudioMixerOpen, StudioMixerButton} from '@app/features/voice/componen
 import {observeDocumentDynamicDisplay} from '@app/features/voice/studio/DynamicDisplayVisibility';
 import {saveProfilePatch} from '@app/features/voice/studio/ProfilePatch';
 import {getStudioUiState, loadStudioUiState, patchStudioUiState} from '@app/features/voice/studio/StudioUiState';
-import {ArrowLeftIcon, ChatCircleDotsIcon, GearIcon} from '@phosphor-icons/react';
+import {
+	ArrowLeftIcon,
+	BroadcastIcon,
+	ChatCircleDotsIcon,
+	GearIcon,
+	HashIcon,
+	MicrophoneSlashIcon,
+	PaperPlaneRightIcon,
+	PhoneDisconnectIcon,
+	PushPinIcon,
+	SpeakerHighIcon,
+	SpeakerSlashIcon,
+	TrashIcon,
+} from '@phosphor-icons/react';
 import {clsx} from 'clsx';
 import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import type {KeyboardEvent as ReactKeyboardEvent} from 'react';
@@ -51,9 +66,18 @@ function persistDetailsOpen(key: string, event: {currentTarget: HTMLDetailsEleme
 // Display rule: names everywhere; raw IDs only inside the collapsed
 // direct-ID detail inputs and in tooltips. User rows follow the
 // Discord/Fluxer shape: avatar + display name + @username/status.
-function Avatar({url, name, large = false}: {url?: string | null; name: string; large?: boolean}) {
-	if (url) return <img className={large ? styles.avatarLarge : styles.avatarImg} src={url} alt="" loading="lazy" data-flx="discord.mode.avatar" />;
-	return <span className={large ? styles.avatarLarge : styles.avatar} aria-hidden="true" data-flx="discord.mode.avatar-fallback">{name.slice(0, 1) || '?'}</span>;
+function Avatar({url, name, large = false, status, speaking = false}: {url?: string | null; name: string; large?: boolean; status?: string | null; speaking?: boolean}) {
+	const img = url
+		? <img className={large ? styles.avatarLarge : styles.avatarImg} src={url} alt="" loading="lazy" data-flx="discord.mode.avatar" />
+		: <span className={large ? styles.avatarLarge : styles.avatar} aria-hidden="true" data-flx="discord.mode.avatar-fallback">{name.slice(0, 1) || '?'}</span>;
+	if (status == null && !speaking) return img;
+	const dotClass = status === 'online' ? styles.presenceOnline : status === 'idle' ? styles.presenceIdle : status === 'dnd' ? styles.presenceDnd : styles.presenceOffline;
+	return (
+		<span className={`${styles.avatarWrap}${speaking ? ` ${styles.avatarSpeaking}` : ''}`} data-flx="discord.mode.avatar-wrap">
+			{img}
+			{status != null ? <span className={`${styles.presenceDot} ${dotClass}`} aria-hidden="true" /> : null}
+		</span>
+	);
 }
 function statusLabel(status: string | null | undefined): string | null {
 	switch (status) {
@@ -69,7 +93,7 @@ function memberSubline(member: DiscordMemberInfo): string {
 	if (member.username) parts.push(`@${member.username}`);
 	const status = statusLabel(member.status);
 	if (status) parts.push(status);
-	else if (member.voiceChannelName) parts.push(`🔊 ${member.voiceChannelName}`);
+	else if (member.voiceChannelName) parts.push(member.voiceChannelName);
 	if (member.bot) parts.push('Bot');
 	if (member.isOwner) parts.push('所有者');
 	return parts.join(' ・ ');
@@ -106,6 +130,9 @@ interface DiscordBotStateInfo {
 	sending: boolean;
 	receiving?: boolean;
 	receivedBytes?: number;
+	receivedPcmBytes?: number;
+	sentPcmBytes?: number;
+	playerStatus?: string | null;
 	lastSpeakerId?: string | null;
 	error: string | null;
 }
@@ -123,6 +150,10 @@ interface DiscordChannelInfo {
 	slowmodeSeconds?: number | null;
 	parentId?: string | null;
 	position?: number | null;
+	/** False when the Bot lacks ViewChannel (incl. overwrites): the
+	 * channel must not appear at all (Fluxer/Discord convention). The
+	 * adapter excludes these; the renderer also filters defensively. */
+	viewable?: boolean;
 }
 interface DiscordMemberInfo {
 	id: string;
@@ -276,6 +307,22 @@ export function isDiscordModeOpen(): boolean {
 	return modeOpen;
 }
 
+// Assigned navigation/focus keybinds (standard shortcuts ship unassigned;
+// the user builds their own) act on Discord mode while it is open instead
+// of navigating the Fluxer UI hidden behind it. The screen registers the
+// handler; defaultHandlers consults it first.
+export type DiscordNavAction =
+	| 'nav_channel_next' | 'nav_channel_prev'
+	| 'nav_guild_next' | 'nav_guild_prev'
+	| 'nav_unread_next' | 'nav_unread_prev'
+	| 'nav_mention_next' | 'nav_mention_prev'
+	| 'focus_composer' | 'open_context_menu';
+let discordNavHandler: ((action: DiscordNavAction) => boolean) | null = null;
+export function requestDiscordNav(action: DiscordNavAction): boolean {
+	if (!modeOpen || discordNavHandler == null) return false;
+	try { return discordNavHandler(action); } catch { return false; }
+}
+
 export function closeDiscordMode(): void {
 	modeOpen = false;
 	emit();
@@ -398,6 +445,40 @@ function capReason(overview: DiscordOverviewInfo | null, id: string): string {
 	return overview?.capabilities.find((cap) => cap.id === id)?.reasonJa ?? '権限を確認中です。サーバーを選択して更新してください。';
 }
 
+// Discord markdown rendered through Fluxer's own SafeMarkdown, with
+// Discord mention syntax resolved to display names first (IDs never
+// show): <@id> user, <#id> channel, <@&id> role, <:name:id> emoji,
+// <t:unix:style> timestamp. Unresolvable mentions become generic names.
+function escapeMarkdownName(name: string): string {
+	return name.replace(/([\\`*_{}[\]()#+-.!|~>])/g, '\\$1');
+}
+function discordMarkdown(
+	content: string,
+	members: Array<DiscordMemberInfo>,
+	channels: Array<DiscordChannelInfo>,
+	roles: Array<{id: string; name: string}>,
+): string {
+	return content
+		.replace(/<@&(\d+)>/g, (_m, id: string) => `@${escapeMarkdownName(roles.find((role) => role.id === id)?.name ?? 'ロール')}`)
+		.replace(/<@!?(\d+)>/g, (_m, id: string) => `@${escapeMarkdownName(members.find((member) => member.id === id)?.displayName ?? 'メンバー')}`)
+		.replace(/<#(\d+)>/g, (_m, id: string) => `#${escapeMarkdownName(channels.find((channel) => channel.id === id)?.name ?? 'チャンネル')}`)
+		.replace(/<a?:([A-Za-z0-9_]+):\d+>/g, ':$1:')
+		.replace(/<t:(\d+)(?::[a-zA-Z])?>/g, (_m, unix: string) => new Date(Number(unix) * 1000).toLocaleString('ja-JP'));
+}
+function formatMessageTime(iso: string): string {
+	const date = new Date(iso);
+	return Number.isNaN(date.getTime()) ? '' : date.toLocaleTimeString('ja-JP', {hour: '2-digit', minute: '2-digit'});
+}
+function formatMessageDay(iso: string): string {
+	const date = new Date(iso);
+	if (Number.isNaN(date.getTime())) return '';
+	const today = new Date();
+	const yesterday = new Date(today.getFullYear(), today.getMonth(), today.getDate() - 1);
+	if (date.toDateString() === today.toDateString()) return '今日';
+	if (date.toDateString() === yesterday.toDateString()) return '昨日';
+	return date.toLocaleDateString('ja-JP', {year: 'numeric', month: 'long', day: 'numeric'});
+}
+
 function DiscordModeScreen() {
 	const api = getDiscordModeApi();
 	const {target, notifications: noticeList} = useDiscordModeStore();
@@ -414,10 +495,29 @@ function DiscordModeScreen() {
 	const [selRole, setSelRole] = useState('');
 	const [selMessage, setSelMessage] = useState('');
 	const [history, setHistory] = useState<Array<DiscordMessageInfo>>([]);
-	const [draft, setDraft] = useState('');
-	const [dmDraft, setDmDraft] = useState('');
+	// Fluxer keeps a draft per destination; switching channel/DM never
+	// carries or loses another destination's text.
+	const [drafts, setDrafts] = useState<Readonly<Record<string, string>>>({});
+	const draftFor = useCallback((key: string) => drafts[key] ?? '', [drafts]);
+	const setDraftFor = useCallback((key: string, value: string) => {
+		setDrafts((previous) => (previous[key] === value ? previous : {...previous, [key]: value}));
+	}, []);
 	const [activeDm, setActiveDm] = useState('');
-	const [contextMenu, setContextMenu] = useState<{x: number; y: number; messageId: string; pinned: boolean} | null>(null);
+	const [contextMenu, setContextMenu] = useState<{
+		x: number; y: number; label: string;
+		items: Array<{label: string; danger?: boolean; disabled?: boolean; onSelect: () => void}>;
+		returnFocus: HTMLElement | null;
+	} | null>(null);
+	const [historyLoading, setHistoryLoading] = useState(false);
+	const [historyAtBottom, setHistoryAtBottom] = useState(true);
+	const historyAtBottomRef = useRef(true);
+	const [historyNewBelow, setHistoryNewBelow] = useState(false);
+	// Roving focus (Fluxer list pattern): one tab stop per list,
+	// arrows/Home/End move, selection is the entry point.
+	const railRef = useRovingFocusList<HTMLElement>({focusableSelector: '[data-nav="true"]'});
+	const sidebarRef = useRovingFocusList<HTMLElement>({focusableSelector: '[data-nav="true"]'});
+	const memberListRef = useRovingFocusList<HTMLElement>({focusableSelector: '[data-nav="true"]'});
+	const settingsNavRef = useRovingFocusList<HTMLElement>({focusableSelector: '[data-nav="true"]'});
 	const composerRef = useRef<HTMLTextAreaElement | null>(null);
 	const messageListRef = useRef<HTMLDivElement | null>(null);
 	const [manualUserId, setManualUserId] = useState('');
@@ -671,6 +771,7 @@ function DiscordModeScreen() {
 					if (targetChannel?.kind === 'voice') setSelVoice(target.channelId);
 					else setSelText(target.channelId);
 					clearUnread(target.channelId);
+					if (targetChannel?.kind !== 'voice') requestAnimationFrame(() => composerRef.current?.focus());
 					void api
 						?.discordMessages(target.channelId, 20)
 						.then((result) => {
@@ -684,6 +785,7 @@ function DiscordModeScreen() {
 
 	const loadHistory = useCallback(async (channelId: string, force = false) => {
 		if (api == null || !channelId) return;
+		setHistoryLoading(true);
 		if (force) {
 			historyCache.delete(channelId);
 			historyGeneration.set(channelId, (historyGeneration.get(channelId) ?? 0) + 1);
@@ -691,10 +793,14 @@ function DiscordModeScreen() {
 		const generation = historyGeneration.get(channelId) ?? 0;
 		const cached = historyCache.get(channelId);
 		if (cached) setHistory(cached);
-		const result = await dedupe(`history:${channelId}:${generation}`, () => api.discordMessages(channelId, 20));
-		if (result.ok && (historyGeneration.get(channelId) ?? 0) === generation) {
-			historyCache.set(channelId, result.data ?? []);
-			setHistory(result.data ?? []);
+		try {
+			const result = await dedupe(`history:${channelId}:${generation}`, () => api.discordMessages(channelId, 20));
+			if (result.ok && (historyGeneration.get(channelId) ?? 0) === generation) {
+				historyCache.set(channelId, result.data ?? []);
+				setHistory(result.data ?? []);
+			}
+		} finally {
+			setHistoryLoading(false);
 		}
 	}, [api]);
 	useEffect(() => { if (selText) void loadHistory(selText); }, [loadHistory, selText]);
@@ -707,9 +813,9 @@ function DiscordModeScreen() {
 			payload: Record<string, unknown>,
 			confirmText: string | null,
 			successText: string,
-		): Promise<void> => {
-			if (api == null) return;
-			if (confirmText != null && !window.confirm(confirmText)) return;
+		): Promise<boolean> => {
+			if (api == null) return false;
+			if (confirmText != null && !window.confirm(confirmText)) return false;
 			const result = await api.discordAction(action, payload);
 			if (result.ok) {
 				say(successText);
@@ -725,31 +831,34 @@ function DiscordModeScreen() {
 				if (action.startsWith('message-') && selText) {
 					await loadHistory(selText, true);
 				}
-			} else {
-				say(result.error ?? 'Botアクションに失敗しました。', false);
+				return true;
 			}
+			say(result.error ?? 'Botアクションに失敗しました。', false);
+			return false;
 		},
 		[api, loadHistory, refreshGuild, say, selGuild, selText],
 	);
 
 	const sendChannel = useCallback(() => {
-		if (api == null || !selText || draft.trim() === '') return;
-		const content = draft;
-		setDraft('');
+		const key = `text:${selText}`;
+		const content = draftFor(key);
+		if (api == null || !selText || content.trim() === '') return;
+		setDraftFor(key, '');
 		void api.discordSendMessage(selText, content).then((result) => {
 			if (result.ok) { say('メッセージを送信しました。'); void loadHistory(selText, true); }
-			else { setDraft(content); say(result.error ?? '送信に失敗しました。', false); }
+			else { setDraftFor(key, content); say(result.error ?? '送信に失敗しました。', false); }
 		});
-	}, [api, draft, loadHistory, say, selText]);
+	}, [api, draftFor, loadHistory, say, selText, setDraftFor]);
 	const sendDm = useCallback(() => {
 		const targetId = manualUserId || activeDm || selMember;
-		if (!targetId || dmDraft.trim() === '') return;
-		const content = dmDraft;
-		setDmDraft('');
+		const key = `dm:${targetId}`;
+		const content = draftFor(key);
+		if (!targetId || content.trim() === '') return;
+		setDraftFor(key, '');
 		void runAction('dm-send', {guildId: selGuild, userId: targetId, content}, null, 'Bot DMを送信しました。')
-			.then(() => undefined)
-			.catch(() => setDmDraft(content));
-	}, [activeDm, dmDraft, manualUserId, runAction, selGuild, selMember]);
+			.then((ok) => { if (!ok) setDraftFor(key, content); })
+			.catch(() => setDraftFor(key, content));
+	}, [activeDm, draftFor, manualUserId, runAction, selGuild, selMember, setDraftFor]);
 	// Fluxer composer feel: Enter sends, Shift+Enter newline, IME
 	// composition Enter never sends (Japanese input safety).
 	const composerKeyDown = (send: () => void) => (event: ReactKeyboardEvent<HTMLTextAreaElement>) => {
@@ -764,23 +873,38 @@ function DiscordModeScreen() {
 		setActiveDm(memberId);
 		requestAnimationFrame(() => composerRef.current?.focus());
 	}, []);
-	// Arrow-key navigation like Fluxer lists (rail / sidebar / members).
-	const navKeyDown = (event: ReactKeyboardEvent<HTMLElement>) => {
-		if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return;
-		const items = Array.from(event.currentTarget.querySelectorAll<HTMLElement>('[data-nav="true"]'));
-		const index = items.indexOf(document.activeElement as HTMLElement);
-		if (index < 0) return;
-		event.preventDefault();
-		const next = event.key === 'Home' ? 0 : event.key === 'End' ? items.length - 1
-			: Math.min(items.length - 1, Math.max(0, index + (event.key === 'ArrowDown' ? 1 : -1)));
-		items[next]?.focus();
-	};
-	// Stick to the newest message like the Fluxer message list.
+	// Stick to the newest message only while already at the bottom
+	// (Fluxer message list); reading history is never yanked away,
+	// a jump-to-present pill offers the way back instead.
+	useEffect(() => {
+		historyAtBottomRef.current = true;
+		setHistoryAtBottom(true);
+		setHistoryNewBelow(false);
+	}, [selText]);
 	useEffect(() => {
 		const list = messageListRef.current;
+		if (list == null) return;
+		if (historyAtBottomRef.current) {
+			list.scrollTop = list.scrollHeight;
+			setHistoryNewBelow(false);
+		} else if (history.length > 0) {
+			setHistoryNewBelow(true);
+		}
+	}, [history, selText, centerOpen]);
+	const jumpToPresent = useCallback(() => {
+		const list = messageListRef.current;
 		if (list != null) list.scrollTop = list.scrollHeight;
-	}, [history, selText]);
+		historyAtBottomRef.current = true;
+		setHistoryAtBottom(true);
+		setHistoryNewBelow(false);
+	}, []);
 	// Context menu closes on outside click / Esc (before mode Esc).
+	const closeContextMenu = useCallback(() => {
+		setContextMenu((menu) => {
+			menu?.returnFocus?.focus();
+			return null;
+		});
+	}, []);
 	useEffect(() => {
 		if (contextMenu == null) return;
 		const close = () => setContextMenu(null);
@@ -792,22 +916,127 @@ function DiscordModeScreen() {
 		return () => { document.removeEventListener('mousedown', close); window.removeEventListener('keydown', onKey, true); };
 	}, [contextMenu]);
 
+
+	// --- Call controls: one handler set for the sidebar connected panel,
+	// the center call bar and context menus (same state everywhere).
+	const joinVoice = useCallback((channelId: string) => {
+		if (api == null || !selGuild || !channelId || bot?.voiceStatus === 'connecting') return;
+		const name = channels.find((channel) => channel.id === channelId)?.name ?? 'ボイスチャンネル';
+		if (!window.confirm(`ボイスチャンネル「${name}」へBotが参加しますか？`)) return;
+		void api.discordJoinVoice(selGuild, channelId).then((result) => {
+			if (result.ok) { setBot(result.data ?? null); say('参加しました（送信停止中）。'); }
+			else say(result.error ?? '参加に失敗しました。', false);
+		});
+	}, [api, bot?.voiceStatus, channels, say, selGuild]);
+	const leaveVoice = useCallback(() => {
+		if (api == null) return;
+		void api.discordLeaveVoice().then((result) => {
+			setBot(result.data ?? null);
+			say('ボイスから退出しました。');
+		});
+	}, [api, say]);
+	const toggleSending = useCallback(() => {
+		if (api == null) return;
+		const next = !(bot?.sending ?? false);
+		if (next && !window.confirm('Mix音声の送信を開始しますか？')) return;
+		void api.discordSetSending(next).then((result) => {
+			if (result.ok) { setBot(result.data ?? null); say(next ? 'Mix音声送信を開始しました。' : 'Mix音声送信を停止しました。'); }
+			else say(result.error ?? '送信切替に失敗しました。', false);
+		});
+	}, [api, bot?.sending, say]);
+	const toggleReceiving = useCallback(() => {
+		if (api == null) return;
+		void api.discordSetReceiving(!(bot?.receiving ?? false)).then((result) => {
+			if (result.ok) setBot(result.data ?? null);
+			else say(result.error ?? '受信切替に失敗しました。', false);
+		});
+	}, [api, bot?.receiving, say]);
+
+	// --- Context menus everywhere (Fluxer convention), one menu surface.
+	type MenuItem = {label: string; danger?: boolean; disabled?: boolean; onSelect: () => void};
+	const openMenu = useCallback((event: {preventDefault: () => void; clientX: number; clientY: number; currentTarget: HTMLElement}, label: string, items: Array<MenuItem>) => {
+		event.preventDefault();
+		setContextMenu({x: event.clientX, y: event.clientY, label, items, returnFocus: event.currentTarget});
+	}, []);
+
+	// --- Assigned keybinds act here while the mode is open.
+	const navHandlerRef = useRef<(action: DiscordNavAction) => boolean>(() => false);
+	useEffect(() => {
+		navHandlerRef.current = (action) => {
+			if (action === 'focus_composer') {
+				setView('main');
+				setCenterOpen(true);
+				requestAnimationFrame(() => composerRef.current?.focus());
+				return true;
+			}
+			if (action === 'open_context_menu') {
+				const focused = document.activeElement as HTMLElement | null;
+				const target = focused?.closest<HTMLElement>('[data-discord-context="true"]');
+				if (target == null) return false;
+				const rect = target.getBoundingClientRect();
+				target.dispatchEvent(new MouseEvent('contextmenu', {bubbles: true, clientX: rect.left + 8, clientY: rect.bottom}));
+				return true;
+			}
+			if (action === 'nav_guild_next' || action === 'nav_guild_prev') {
+				if (guilds.length === 0) return true;
+				const index = guilds.findIndex((guild) => guild.id === selGuild);
+				const next = guilds[index < 0 ? (action === 'nav_guild_next' ? 0 : guilds.length - 1) : (index + (action === 'nav_guild_next' ? 1 : -1) + guilds.length) % guilds.length]!;
+				setSelGuild(next.id);
+				setActiveDm('');
+				void refreshGuild(next.id);
+				requestAnimationFrame(() => document.querySelector<HTMLElement>(`[data-guild-id="${next.id}"]`)?.focus());
+				return true;
+			}
+			const orderedText = groupDiscordChannels(channels).flatMap((group) => group.channels).filter((channel) => channel.kind === 'text');
+			const pool = action.startsWith('nav_unread') || action.startsWith('nav_mention')
+				? orderedText.filter((channel) => (unreadByChannel.get(channel.id) ?? 0) > 0)
+				: orderedText;
+			if (pool.length === 0) return true;
+			const index = pool.findIndex((channel) => channel.id === selText);
+			const delta = action.endsWith('_next') ? 1 : -1;
+			const next = pool[index < 0 ? (delta > 0 ? 0 : pool.length - 1) : (index + delta + pool.length) % pool.length]!;
+			setSelText(next.id);
+			setActiveDm('');
+			clearUnread(next.id);
+			setCenterOpen(true);
+			requestAnimationFrame(() => composerRef.current?.focus());
+			return true;
+		};
+	});
+	useEffect(() => {
+		discordNavHandler = (action) => navHandlerRef.current(action);
+		return () => { discordNavHandler = null; };
+	}, []);
+	// Initial focus lands on the selected server (or back), never nowhere.
+	useEffect(() => {
+		const frame = requestAnimationFrame(() => {
+			if (document.activeElement != null && document.activeElement !== document.body) return;
+			const selected = document.querySelector<HTMLElement>('[data-flx="discord.mode.rail.guild"][aria-current="page"]');
+			(selected ?? document.querySelector<HTMLElement>('[data-flx="discord.mode.back"]'))?.focus();
+		});
+		return () => cancelAnimationFrame(frame);
+		// eslint-disable-next-line react-hooks/exhaustive-deps
+	}, []);
+
 	if (api == null) return null;
-	const textChannels = channels.filter((channel) => channel.kind === 'text');
-	const voiceChannels = channels.filter((channel) => channel.kind === 'voice');
+	// Hidden channels (no ViewChannel) are invisible, categories with
+	// no visible children included.
+	const visibleChannels = useMemo(() => channels.filter((channel) => channel.viewable !== false), [channels]);
+	const voiceChannels = visibleChannels.filter((channel) => channel.kind === 'voice');
 	const dmMember = members.find((member) => member.id === (activeDm || selMember));
 	const memberName = dmMember?.displayName ?? members.find((member) => member.id === selMember)?.displayName ?? 'メンバー';
 	const roleName = overview?.roles.find((role) => role.id === selRole)?.name ?? 'ロール';
-	const channelName = channels.find((channel) => channel.id === selText)?.name ?? 'チャンネル';
+	const channelName = visibleChannels.find((channel) => channel.id === selText)?.name ?? 'チャンネル';
+	const selTextChannel = visibleChannels.find((channel) => channel.id === selText);
 	const voiceName = voiceChannels.find((channel) => channel.id === selVoice)?.name ?? 'ボイスチャンネル';
 	const guildName = guilds.find((guild) => guild.id === selGuild)?.name ?? 'サーバー';
-	const joinedVoiceName = channels.find((channel) => channel.id === bot?.voiceChannelId)?.name ?? 'ボイスチャンネル';
+	const joinedVoiceName = visibleChannels.find((channel) => channel.id === bot?.voiceChannelId)?.name ?? 'ボイスチャンネル';
 	const botName = bot?.botDisplayName ?? bot?.botUsername ?? 'Bot';
 	const botSubline = [bot?.botUsername ? `@${bot.botUsername}` : null, 'オフライン表示'].filter(Boolean).join(' ・ ');
 	const loggedIn = bot?.loggedIn ?? false;
 	// Fluxer channel grouping: root, then categories in Discord
 	// position order, exact position order inside each group.
-	const channelGroups = useMemo(() => groupDiscordChannels(channels), [channels]);
+	const channelGroups = useMemo(() => groupDiscordChannels(visibleChannels).filter((group) => group.id === '' || group.channels.length > 0), [visibleChannels]);
 	const membersByVoice = useMemo(() => {
 		const map = new Map<string, Array<DiscordMemberInfo>>();
 		for (const member of members) {
@@ -832,37 +1061,58 @@ function DiscordModeScreen() {
 			const joined = bot?.voiceChannelId === channel.id;
 			return (
 				<div key={channel.id}>
-					<button type="button" title={channel.name} aria-current={selVoice === channel.id || undefined}
+					<Tooltip text={joined ? `${channel.name}（参加中）` : `${channel.name}（ダブルクリックで参加）`} position="right" data-flx="discord.mode.sidebar.voice-tooltip">
+					<button type="button" aria-current={selVoice === channel.id ? 'page' : undefined}
 						aria-label={`ボイスチャンネル ${channel.name}${joined ? '（参加中）' : ''}${occupants.length > 0 ? `（${occupants.length}人）` : ''}`}
 						className={selVoice === channel.id ? `${styles.channelRow} ${styles.channelActive}` : styles.channelRow}
-						onClick={() => setSelVoice(channel.id)} data-nav="true" data-flx="discord.mode.sidebar.voice">
-						<span className={styles.channelIcon} aria-hidden="true">🔊</span>
+						onClick={() => setSelVoice(channel.id)} onDoubleClick={() => { setSelVoice(channel.id); if (!joined) joinVoice(channel.id); }}
+						onContextMenu={(event) => openMenu(event, `ボイスチャンネル ${channel.name}`, [
+							{label: '選択', onSelect: () => setSelVoice(channel.id)},
+							joined
+								? {label: 'ボイスから退出', danger: true, onSelect: leaveVoice}
+								: {label: 'ボイスに参加', onSelect: () => { setSelVoice(channel.id); joinVoice(channel.id); }},
+							{label: 'チャンネル招待リンクを作成', disabled: !capAvailable(overview, 'invite-create'), onSelect: () => void runAction('invite-create', {guildId: selGuild, channelId: channel.id}, null, 'チャンネル招待リンクを作成しました（操作画面に表示）。')},
+						])}
+						data-nav="true" data-discord-context="true" data-flx="discord.mode.sidebar.voice">
+						<SpeakerHighIcon weight="bold" className={styles.channelIcon} aria-hidden="true" />
 						<span className={styles.channelName}>{channel.name}</span>
 						{joined ? <span className={styles.joinedBadge}>参加中</span> : occupants.length > 0 ? <span className={styles.occupantCount}>{occupants.length}</span> : null}
 					</button>
+					</Tooltip>
 					{occupants.map((m) => (
-						<div key={m.id} className={styles.voiceMember} title={memberSubline(m) ? `${m.displayName}（${memberSubline(m)}）` : m.displayName}>
-							<Avatar url={m.avatarUrl} name={m.displayName} />
+						<Tooltip key={m.id} text={memberSubline(m) ? `${m.displayName}（${memberSubline(m)}）` : m.displayName} position="right" data-flx="discord.mode.sidebar.voice-member-tooltip">
+						<div className={styles.voiceMember}>
+							<Avatar url={m.avatarUrl} name={m.displayName} speaking={bot?.lastSpeakerId === m.id} />
 							<UserText name={m.displayName} sub={m.username ? `@${m.username}` : undefined} />
-							{m.selfMute || m.serverMute ? <span aria-label="ミュート">🔇</span> : null}
-							{m.selfDeaf ? <span aria-label="スピーカーミュート">🎧</span> : null}
+							{m.selfMute || m.serverMute ? <MicrophoneSlashIcon aria-label="ミュート" className={styles.stateIcon} /> : null}
+							{m.selfDeaf ? <SpeakerSlashIcon aria-label="スピーカーミュート" className={styles.stateIcon} /> : null}
 						</div>
+						</Tooltip>
 					))}
 				</div>
 			);
 		}
 		const unread = unreadByChannel.get(channel.id) ?? 0;
 		return (
-			<button key={channel.id} type="button" title={channel.topic ? `${channel.name} — ${channel.topic}` : channel.name}
-				aria-current={selText === channel.id || undefined}
+			<Tooltip key={channel.id} text={channel.topic ? `${channel.name} — ${channel.topic}` : channel.name} position="right" data-flx="discord.mode.sidebar.text-tooltip">
+			<button type="button"
+				aria-current={selText === channel.id ? 'page' : undefined}
 				aria-label={`テキストチャンネル ${channel.name}${unread > 0 ? `（未読${unread}件）` : ''}`}
 				className={`${styles.channelRow}${selText === channel.id ? ` ${styles.channelActive}` : ''}${unread > 0 && selText !== channel.id ? ` ${styles.channelUnread}` : ''}`}
-				onClick={() => { setSelText(channel.id); setActiveDm(''); clearUnread(channel.id); }} data-nav="true" data-flx="discord.mode.sidebar.text">
+				onClick={() => { setSelText(channel.id); setActiveDm(''); clearUnread(channel.id); requestAnimationFrame(() => composerRef.current?.focus()); }}
+				onContextMenu={(event) => openMenu(event, `テキストチャンネル ${channel.name}`, [
+					{label: '開く', onSelect: () => { setSelText(channel.id); setActiveDm(''); clearUnread(channel.id); requestAnimationFrame(() => composerRef.current?.focus()); }},
+					{label: '履歴を更新', onSelect: () => { setSelText(channel.id); setActiveDm(''); void loadHistory(channel.id, true); }},
+					{label: 'チャンネル招待リンクを作成', disabled: !capAvailable(overview, 'invite-create'), onSelect: () => void runAction('invite-create', {guildId: selGuild, channelId: channel.id}, null, 'チャンネル招待リンクを作成しました（操作画面に表示）。')},
+					{label: 'チャンネルを削除', danger: true, disabled: !capAvailable(overview, 'channel-manage'), onSelect: () => void runAction('channel-delete', {guildId: selGuild, channelId: channel.id}, `「# ${channel.name}」を削除しますか？（取り消せません）`, 'チャンネルを削除しました。')},
+				])}
+				data-nav="true" data-discord-context="true" data-flx="discord.mode.sidebar.text">
 				{unread > 0 && selText !== channel.id ? <span className={styles.unreadDot} aria-hidden="true" /> : null}
-				<span className={styles.channelIcon} aria-hidden="true">#</span>
+				<HashIcon weight="bold" className={styles.channelIcon} aria-hidden="true" />
 				<span className={styles.channelName}>{channel.name}</span>
 				{unread > 0 ? <span className={styles.mentionBadge}>{unread > 99 ? '99+' : unread}</span> : null}
 			</button>
+			</Tooltip>
 		);
 	};
 
@@ -873,17 +1123,22 @@ function DiscordModeScreen() {
 		disabledExtra = false,
 	) => {
 		const available = capAvailable(overview, capId);
+		const reason = available ? null : capReason(overview, capId);
 		return (
-			<button
-				type="button"
-				className={styles.button}
-				disabled={!available || disabledExtra}
-				title={available ? label : capReason(overview, capId)}
-				onClick={onClick}
-				data-flx={`discord.mode.action.${capId}`}
-			>
-				{label}
-			</button>
+			<Tooltip text={reason ?? label} data-flx={`discord.mode.action.${capId}.tooltip`}>
+				<span className={styles.tooltipWrap}>
+					<button
+						type="button"
+						className={styles.button}
+						disabled={!available || disabledExtra}
+						aria-label={reason != null ? `${label}（${reason}）` : label}
+						onClick={onClick}
+						data-flx={`discord.mode.action.${capId}`}
+					>
+						{label}
+					</button>
+				</span>
+			</Tooltip>
 		);
 	};
 
@@ -906,17 +1161,19 @@ function DiscordModeScreen() {
 
 	const settingsScreen = (
 		<div className={styles.settingsLayout} data-flx="discord.settings.layout">
-			<nav className={styles.settingsNav} aria-label="Discord設定" data-flx="discord.settings.nav">
-				<button type="button" className={styles.settingsBack} onClick={() => setView('main')} data-flx="discord.settings.back">
+			<nav ref={settingsNavRef} className={styles.settingsNav} aria-label="Discord設定" data-flx="discord.settings.nav">
+				<Tooltip text="戻る (Esc)" position="right" data-flx="discord.settings.back-tooltip">
+				<button type="button" className={styles.settingsBack} onClick={() => setView('main')} data-nav="true" data-flx="discord.settings.back">
 					<ArrowLeftIcon weight="bold" /> 戻る
 				</button>
-				<input className={styles.input} type="search" placeholder="設定を検索" aria-label="設定を検索"
+				</Tooltip>
+				<input className={styles.input} type="search" placeholder="設定を検索" aria-label="設定を検索" autoFocus
 					value={settingsSearch} onChange={(event) => setSettingsSearch(event.target.value)} data-flx="discord.settings.search" />
 				<div className={styles.category}>Discord Bot</div>
 				{settingsCategories.map((category) => (
-					<button key={category.id} type="button" aria-current={settingsCategory === category.id || undefined}
+					<button key={category.id} type="button" aria-current={settingsCategory === category.id ? 'page' : undefined}
 						className={settingsCategory === category.id ? `${styles.channelRow} ${styles.channelActive}` : styles.channelRow}
-						onClick={() => setSettingsCategory(category.id)} data-flx={`discord.settings.nav.${category.id}`}>
+						onClick={() => setSettingsCategory(category.id)} data-nav="true" data-flx={`discord.settings.nav.${category.id}`}>
 						{category.label}
 					</button>
 				))}
@@ -1055,16 +1312,18 @@ function DiscordModeScreen() {
 	return (
 		<div className={styles.screen} role="dialog" aria-label="Discordモード" data-flx="discord.mode.screen">
 			<header className={styles.header} data-flx="discord.mode.header">
+				<Tooltip text="Fluxerへ戻る (Esc)" data-flx="discord.mode.back-tooltip">
 				<button
 					type="button"
 					className={styles.backButton}
-					title="Fluxerへ戻る (Esc)"
+					aria-label="Fluxerへ戻る"
 					onClick={closeDiscordMode}
 					data-flx="discord.mode.back"
 				>
 					<ArrowLeftIcon weight="bold" data-flx="discord.mode.back.icon" />
 					Fluxer
 				</button>
+				</Tooltip>
 				<h2 className={styles.title} data-flx="discord.mode.title">
 					Discord
 				</h2>
@@ -1083,27 +1342,42 @@ function DiscordModeScreen() {
 			</header>
 			{view === 'settings' ? settingsScreen : (
 			<div className={centerOpen ? styles.layout : `${styles.layout} ${styles.layoutCenterCollapsed}`} data-flx="discord.mode.layout">
-				<nav className={styles.rail} aria-label="サーバー" onKeyDown={navKeyDown} data-flx="discord.mode.rail">
+				<nav ref={railRef} className={styles.rail} aria-label="サーバー" data-flx="discord.mode.rail">
 					{guilds.map((guild) => (
-						<button key={guild.id} type="button" title={guild.name} aria-label={guild.name} aria-current={selGuild === guild.id || undefined}
+						<Tooltip key={guild.id} text={guild.memberCount != null ? `${guild.name}（メンバー約${guild.memberCount}人）` : guild.name} position="right" data-flx="discord.mode.rail.tooltip">
+						<button type="button" aria-label={guild.name} aria-current={selGuild === guild.id ? 'page' : undefined}
 							className={selGuild === guild.id ? `${styles.railIcon} ${styles.railActive}` : styles.railIcon}
 							onMouseEnter={() => prefetchGuild(guild.id)} onFocus={() => prefetchGuild(guild.id)}
-							onClick={() => { setSelGuild(guild.id); setActiveDm(''); void refreshGuild(guild.id); }} data-nav="true" data-flx="discord.mode.rail.guild">
+							onClick={() => { setSelGuild(guild.id); setActiveDm(''); void refreshGuild(guild.id); }}
+							onContextMenu={(event) => openMenu(event, `サーバー ${guild.name}`, [
+								{label: '開く', onSelect: () => { setSelGuild(guild.id); setActiveDm(''); void refreshGuild(guild.id); }},
+								{label: '更新', onSelect: () => { setSelGuild(guild.id); void refreshGuild(guild.id, false, true); }},
+								{label: 'Discord設定', onSelect: () => setView('settings')},
+							])}
+							data-nav="true" data-discord-context="true" data-guild-id={guild.id} data-flx="discord.mode.rail.guild">
 							{guild.iconUrl ? <img className={styles.railImg} src={guild.iconUrl} alt="" loading="lazy" /> : guild.name.slice(0, 2)}
 						</button>
+						</Tooltip>
 					))}
 				</nav>
-				<aside className={styles.sidebar} aria-label="チャンネル" onKeyDown={navKeyDown} data-flx="discord.mode.sidebar">
+				<aside ref={sidebarRef} className={styles.sidebar} aria-label="チャンネル" data-flx="discord.mode.sidebar">
 					<div className={styles.sidebarHead}>{guilds.find((g) => g.id === selGuild)?.name ?? 'Discord'}</div>
 					<div className={styles.sidebarScroll} data-flx="discord.mode.sidebar.scroll">
 					<div className={styles.category}>ダイレクトメッセージ</div>
 					{dmMembers.map((m) => (
-						<button key={`dm-${m.id}`} type="button" title={`${m.displayName}へBot DM`} aria-label={`${m.displayName}へBot DM`} aria-current={activeDm === m.id || undefined}
+						<Tooltip key={`dm-${m.id}`} text={`${m.displayName}へBot DM`} position="right" data-flx="discord.mode.sidebar.dm-tooltip">
+						<button type="button" aria-label={`${m.displayName}へBot DM`} aria-current={activeDm === m.id ? 'page' : undefined}
 							className={activeDm === m.id ? `${styles.dmRow} ${styles.channelActive}` : styles.dmRow}
-							onClick={() => openDm(m.id)} data-nav="true" data-flx="discord.mode.sidebar.dm">
-							<Avatar url={m.avatarUrl} name={m.displayName} large />
+							onClick={() => openDm(m.id)}
+							onContextMenu={(event) => openMenu(event, m.displayName, [
+								{label: 'DMを開く', onSelect: () => openDm(m.id)},
+								{label: 'モデレーション対象に選択', onSelect: () => { setSelMember(m.id); setCenterOpen(true); }},
+							])}
+							data-nav="true" data-discord-context="true" data-flx="discord.mode.sidebar.dm">
+							<Avatar url={m.avatarUrl} name={m.displayName} large status={m.status ?? null} />
 							<UserText name={m.displayName} sub={memberSubline(m) || undefined} />
 						</button>
+						</Tooltip>
 					))}
 					{members.length > 20 && (
 						<button type="button" className={styles.channelRow} aria-expanded={dmExpanded}
@@ -1142,19 +1416,44 @@ function DiscordModeScreen() {
 						<p className={styles.note} data-flx="discord.mode.sidebar.empty">チャンネルがありません（Botの権限で見えない場合があります）。</p>
 					)}
 					</div>
-					<div className={styles.userPanel} data-flx="discord.mode.user-panel"><Avatar url={bot?.botAvatarUrl} name={botName} /><UserText name={loggedIn ? botName : 'Bot'} sub={loggedIn ? botSubline : '未ログイン'} /><button type="button" className={styles.userPanelGear} aria-label="Discord設定" title="Discord設定" onClick={() => setView('settings')} data-flx="discord.mode.user-panel.settings"><GearIcon weight="bold" className={styles.mixerButtonIcon} /></button></div>
+					{bot?.voiceChannelId ? (
+						<div className={styles.connectedPanel} data-flx="discord.mode.connected-panel">
+							<span className={styles.connectedStatus} role="status">
+								{bot.voiceStatus === 'connecting' ? 'ボイス接続中…' : bot.voiceStatus === 'disconnected' ? 'ボイス切断（再接続中）' : `${joinedVoiceName} に参加中`}
+							</span>
+							<Tooltip text={bot.sending ? 'Mix送信を停止' : 'Mix送信を開始'} data-flx="discord.mode.connected.send-tooltip">
+								<button type="button" className={`${styles.callControl}${bot.sending ? ` ${styles.callControlActive}` : ''}`} aria-label={bot.sending ? 'Mix送信を停止' : 'Mix送信を開始'} aria-pressed={bot.sending} onClick={toggleSending} data-flx="discord.mode.connected.send">
+									<BroadcastIcon weight="bold" className={styles.mixerButtonIcon} />
+								</button>
+							</Tooltip>
+							<Tooltip text="ボイスから退出" data-flx="discord.mode.connected.leave-tooltip">
+								<button type="button" className={`${styles.callControl} ${styles.callControlDanger}`} aria-label="ボイスから退出" onClick={leaveVoice} data-flx="discord.mode.connected.leave">
+									<PhoneDisconnectIcon weight="bold" className={styles.mixerButtonIcon} />
+								</button>
+							</Tooltip>
+						</div>
+					) : null}
+					<div className={styles.userPanel} data-flx="discord.mode.user-panel"><Avatar url={bot?.botAvatarUrl} name={botName} /><UserText name={loggedIn ? botName : 'Bot'} sub={loggedIn ? botSubline : '未ログイン'} /><Tooltip text="Discord設定" data-flx="discord.mode.user-panel.settings-tooltip"><button type="button" className={styles.userPanelGear} aria-label="Discord設定" onClick={() => setView('settings')} data-flx="discord.mode.user-panel.settings"><GearIcon weight="bold" className={styles.mixerButtonIcon} /></button></Tooltip></div>
 			</aside>
 			<div className={centerOpen ? styles.body : `${styles.body} ${styles.bodyCollapsed}`} data-flx="discord.mode.body">
 				<div className={styles.channelHeader} data-flx="discord.mode.channel-header">
-					<strong>{activeDm ? `@ ${memberName}` : selText ? `# ${channelName}` : selVoice ? `🔊 ${voiceName}` : selGuild ? guildName : 'Discord'}</strong>
-					<span className={styles.note}>{bot?.voiceChannelId ? `🔊 ${joinedVoiceName} に参加中` : ''}</span>
+					<strong className={styles.channelHeaderTitle}>
+						{activeDm ? `@ ${memberName}` : selText ? <><HashIcon weight="bold" className={styles.channelIcon} aria-hidden="true" />{channelName}</> : selVoice ? <><SpeakerHighIcon weight="bold" className={styles.channelIcon} aria-hidden="true" />{voiceName}</> : selGuild ? guildName : 'Discord'}
+					</strong>
+					{!activeDm && selTextChannel?.topic ? (
+						<span className={styles.channelTopic} data-flx="discord.mode.channel-topic">
+							<SafeMarkdown content={discordMarkdown(selTextChannel.topic, members, visibleChannels, overview?.roles ?? [])} />
+						</span>
+					) : null}
+					<span className={styles.note}>{bot?.voiceChannelId ? `${joinedVoiceName} に参加中` : ''}</span>
+					<Tooltip text={centerOpen ? '中央の操作表示を格納' : '中央の操作表示を開く'} data-flx="discord.mode.center-toggle-tooltip">
 					<button type="button" className={`${styles.button} ${styles.centerToggle}`}
 						aria-expanded={centerOpen} aria-controls="discord-mode-center"
 						aria-label={centerOpen ? '中央の操作表示を格納' : '中央の操作表示を開く'}
-						title={centerOpen ? '中央の操作表示を格納' : '中央の操作表示を開く'}
 						onClick={() => setCenterOpen((open) => !open)} data-flx="discord.mode.center-toggle">
 						{centerOpen ? '格納' : '操作を開く'}
 					</button>
+					</Tooltip>
 				</div>
 				{message != null && (
 					<p className={message.ok ? styles.ok : styles.error} role="status" data-flx="discord.mode.message">
@@ -1162,43 +1461,146 @@ function DiscordModeScreen() {
 					</p>
 				)}
 				<div id="discord-mode-center" className={styles.centerContent} hidden={!centerOpen} data-flx="discord.mode.center">
-				{bot?.voiceChannelId && (
+				{(bot?.voiceChannelId || selVoice) && (
 					<div className={styles.callBar} data-flx="discord.mode.call-bar">
-						{members.filter((m)=>m.voiceChannelId===bot.voiceChannelId).map((m)=>(<span key={m.id} className={styles.tile} title={memberSubline(m)}><Avatar url={m.avatarUrl} name={m.displayName} large /><UserText name={m.displayName} sub={memberSubline(m) || undefined} /></span>))}
+						<div className={styles.tileGrid} data-flx="discord.mode.call-tiles">
+							{members.filter((m) => m.voiceChannelId != null && m.voiceChannelId === (bot?.voiceChannelId ?? selVoice)).map((m) => (
+								<span key={m.id} className={`${styles.tile}${bot?.lastSpeakerId === m.id ? ` ${styles.tileSpeaking}` : ''}`}>
+									<Avatar url={m.avatarUrl} name={m.displayName} large status={m.status ?? null} speaking={bot?.lastSpeakerId === m.id} />
+									<UserText name={m.displayName} sub={memberSubline(m) || undefined} />
+									{m.selfMute || m.serverMute ? <MicrophoneSlashIcon aria-label="ミュート" className={styles.stateIcon} /> : null}
+									{m.selfDeaf ? <SpeakerSlashIcon aria-label="スピーカーミュート" className={styles.stateIcon} /> : null}
+								</span>
+							))}
+						</div>
+						<div className={styles.callControls} data-flx="discord.mode.call-controls">
+							{bot?.voiceChannelId ? (
+								<>
+									<Tooltip text={bot.sending ? 'Mix送信を停止' : 'Mix送信を開始'} data-flx="discord.mode.call.send-tooltip">
+										<button type="button" className={`${styles.callControl}${bot.sending ? ` ${styles.callControlActive}` : ''}`} aria-label={bot.sending ? 'Mix送信を停止' : 'Mix送信を開始'} aria-pressed={bot.sending} onClick={toggleSending} data-flx="discord.mode.call.send">
+											<BroadcastIcon weight="bold" className={styles.mixerButtonIcon} />
+										</button>
+									</Tooltip>
+									<Tooltip text={bot.receiving ? '受信を停止' : '受信を開始'} data-flx="discord.mode.call.receive-tooltip">
+										<button type="button" className={`${styles.callControl}${bot.receiving ? ` ${styles.callControlActive}` : ''}`} aria-label={bot.receiving ? '受信を停止' : '受信を開始'} aria-pressed={bot.receiving ?? false} onClick={toggleReceiving} data-flx="discord.mode.call.receive">
+											<SpeakerHighIcon weight="bold" className={styles.mixerButtonIcon} />
+										</button>
+									</Tooltip>
+									<Tooltip text="ボイスから退出" data-flx="discord.mode.call.leave-tooltip">
+										<button type="button" className={`${styles.callControl} ${styles.callControlDanger}`} aria-label="ボイスから退出" onClick={leaveVoice} data-flx="discord.mode.call.leave">
+											<PhoneDisconnectIcon weight="bold" className={styles.mixerButtonIcon} />
+										</button>
+									</Tooltip>
+								</>
+							) : (
+								<button type="button" className={`${styles.button} ${styles.primary}`} disabled={!selVoice || bot?.voiceStatus === 'connecting'}
+									onClick={() => joinVoice(selVoice)} data-flx="discord.mode.call.join">
+									{bot?.voiceStatus === 'connecting' ? '接続中…' : `「${voiceName}」に参加`}
+								</button>
+							)}
+						</div>
 					</div>
 				)}
-				{history.length>0 && (
-					<div ref={messageListRef} className={styles.messageList} role="listbox" aria-label="メッセージ" data-flx="discord.mode.message-list">
-						{history.map((entry,i)=>(
-							<div key={entry.id} role="option" aria-selected={selMessage === entry.id} tabIndex={0}
-								className={selMessage === entry.id ? `${styles.messageRow} ${styles.messageSelected}` : styles.messageRow}
-								onClick={()=>setSelMessage(entry.id)}
-								onKeyDown={(event) => {
-									if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); setSelMessage(entry.id); }
-									if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
-										event.preventDefault();
-										const rows = Array.from(messageListRef.current?.querySelectorAll<HTMLElement>('[role="option"]') ?? []);
-										const index = rows.indexOf(event.currentTarget);
-										rows[Math.min(rows.length - 1, Math.max(0, index + (event.key === 'ArrowDown' ? 1 : -1)))]?.focus();
-									}
-								}}
-								onContextMenu={(event) => { event.preventDefault(); setSelMessage(entry.id); setContextMenu({x: event.clientX, y: event.clientY, messageId: entry.id, pinned: entry.pinned ?? false}); }}>
-								<span className={styles.messageActions}>
-									<button type="button" className={styles.messageAction} title={entry.pinned ? 'ピン解除' : 'ピン留め'} aria-label={entry.pinned ? 'ピン解除' : 'ピン留め'}
-										disabled={!capAvailable(overview, 'message-pin')}
-										onClick={(event) => { event.stopPropagation(); void runAction(entry.pinned ? 'message-unpin' : 'message-pin', {guildId: selGuild, channelId: selText, messageId: entry.id}, null, entry.pinned ? 'ピンを解除しました。' : 'ピン留めしました。'); }}>📌</button>
-									<button type="button" className={styles.messageAction} title="削除" aria-label="削除"
-										disabled={!capAvailable(overview, 'message-delete')}
-										onClick={(event) => { event.stopPropagation(); void runAction('message-delete', {guildId: selGuild, channelId: selText, messageId: entry.id}, '選択したメッセージを削除しますか？', 'メッセージを削除しました。'); }}>🗑</button>
-								</span>
-								{(i===0||history[i-1]?.author!==entry.author)&&<div className={styles.messageAuthor}><Avatar url={entry.authorAvatarUrl} name={entry.author} /><span>{entry.author}</span>{entry.authorUsername&&entry.authorUsername!==entry.author?<span className={styles.userSub}>@{entry.authorUsername}</span>:null} <span className={styles.note}>{entry.createdAt?.slice(11,16)}</span></div>}
-								<div>{entry.pinned?'📌 ':''}{entry.content||'（本文表示不可）'}</div>
-							</div>))}
+				{selText && !activeDm && (
+					<div className={styles.messageWrap} data-flx="discord.mode.message-wrap">
+						<div ref={messageListRef} className={styles.messageList} role="listbox" aria-label="メッセージ"
+							onScroll={(event) => {
+								const list = event.currentTarget;
+								const atBottom = list.scrollHeight - list.scrollTop - list.clientHeight < 48;
+								historyAtBottomRef.current = atBottom;
+								setHistoryAtBottom(atBottom);
+								if (atBottom) setHistoryNewBelow(false);
+							}}
+							data-flx="discord.mode.message-list">
+							{historyLoading && history.length === 0 ? (
+								<p className={styles.note} role="status">履歴を読み込み中…</p>
+							) : history.length === 0 ? (
+								<p className={styles.note}>まだメッセージがありません</p>
+							) : history.map((entry, i) => {
+								const previous = history[i - 1];
+								const day = formatMessageDay(entry.createdAt);
+								const showDay = i === 0 || formatMessageDay(previous!.createdAt) !== day;
+								const grouped = !showDay && previous != null && previous.author === entry.author
+									&& Math.abs(new Date(entry.createdAt).getTime() - new Date(previous.createdAt).getTime()) < 5 * 60_000;
+								return (
+									<div key={entry.id}>
+										{showDay && day !== '' ? (
+											<div className={styles.dateDivider} role="separator" aria-label={day}><span>{day}</span></div>
+										) : null}
+										<div role="option" aria-selected={selMessage === entry.id} tabIndex={0}
+											className={selMessage === entry.id ? `${styles.messageRow} ${styles.messageSelected}` : styles.messageRow}
+											onClick={() => setSelMessage(entry.id)}
+											onKeyDown={(event) => {
+												if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); setSelMessage(entry.id); }
+												if (event.key === 'ArrowDown' || event.key === 'ArrowUp' || event.key === 'Home' || event.key === 'End') {
+													event.preventDefault();
+													const rows = Array.from(messageListRef.current?.querySelectorAll<HTMLElement>('[role="option"]') ?? []);
+													const index = rows.indexOf(event.currentTarget);
+													const next = event.key === 'Home' ? 0 : event.key === 'End' ? rows.length - 1
+														: Math.min(rows.length - 1, Math.max(0, index + (event.key === 'ArrowDown' ? 1 : -1)));
+													rows[next]?.focus();
+												}
+											}}
+											onContextMenu={(event) => {
+												setSelMessage(entry.id);
+												openMenu(event, 'メッセージ操作', [
+													{label: entry.pinned ? 'ピン解除' : 'ピン留め', disabled: !capAvailable(overview, 'message-pin'), onSelect: () => void runAction(entry.pinned ? 'message-unpin' : 'message-pin', {guildId: selGuild, channelId: selText, messageId: entry.id}, null, entry.pinned ? 'ピンを解除しました。' : 'ピン留めしました。')},
+													{label: '本文をコピー', disabled: entry.content === '', onSelect: () => void navigator.clipboard.writeText(entry.content).then(() => say('コピーしました。')).catch(() => say('コピーに失敗しました。', false))},
+													{label: '削除', danger: true, disabled: !capAvailable(overview, 'message-delete'), onSelect: () => void runAction('message-delete', {guildId: selGuild, channelId: selText, messageId: entry.id}, '選択したメッセージを削除しますか？', 'メッセージを削除しました。')},
+												]);
+											}}
+											data-discord-context="true">
+											<span className={styles.messageActions}>
+												<Tooltip text={entry.pinned ? 'ピン解除' : 'ピン留め'} data-flx="discord.mode.message.pin-tooltip">
+													<span className={styles.tooltipWrap}>
+														<button type="button" className={styles.messageAction} aria-label={entry.pinned ? 'ピン解除' : 'ピン留め'}
+															disabled={!capAvailable(overview, 'message-pin')}
+															onClick={(event) => { event.stopPropagation(); void runAction(entry.pinned ? 'message-unpin' : 'message-pin', {guildId: selGuild, channelId: selText, messageId: entry.id}, null, entry.pinned ? 'ピンを解除しました。' : 'ピン留めしました。'); }}>
+															<PushPinIcon weight={entry.pinned ? 'fill' : 'bold'} className={styles.stateIcon} />
+														</button>
+													</span>
+												</Tooltip>
+												<Tooltip text="削除" data-flx="discord.mode.message.delete-tooltip">
+													<span className={styles.tooltipWrap}>
+														<button type="button" className={styles.messageAction} aria-label="削除"
+															disabled={!capAvailable(overview, 'message-delete')}
+															onClick={(event) => { event.stopPropagation(); void runAction('message-delete', {guildId: selGuild, channelId: selText, messageId: entry.id}, '選択したメッセージを削除しますか？', 'メッセージを削除しました。'); }}>
+															<TrashIcon weight="bold" className={styles.stateIcon} />
+														</button>
+													</span>
+												</Tooltip>
+											</span>
+											{!grouped && (
+												<div className={styles.messageAuthor}>
+													<Avatar url={entry.authorAvatarUrl} name={entry.author} />
+													<span>{entry.author}</span>
+													{entry.authorUsername && entry.authorUsername !== entry.author ? <span className={styles.userSub}>@{entry.authorUsername}</span> : null}
+													<time className={styles.note} dateTime={entry.createdAt}>{formatMessageTime(entry.createdAt)}</time>
+												</div>
+											)}
+											<div className={styles.messageBody}>
+												{entry.pinned ? <PushPinIcon weight="fill" aria-label="ピン留め" className={styles.stateIcon} /> : null}
+												{entry.content
+													? <SafeMarkdown content={discordMarkdown(entry.content, members, visibleChannels, overview?.roles ?? [])} />
+													: <span className={styles.note}>（本文表示不可）</span>}
+											</div>
+										</div>
+									</div>
+								);
+							})}
+						</div>
+						{!historyAtBottom && historyNewBelow ? (
+							<button type="button" className={styles.jumpPill} onClick={jumpToPresent} data-flx="discord.mode.jump-present">
+								新しいメッセージ ↓
+							</button>
+						) : null}
 					</div>
 				)}
 				<section className={styles.card} data-flx="discord.mode.connection">
 					<h3 className={styles.cardTitle}>接続</h3>
+					<p className={styles.note} role="status">{loggedIn ? `ログイン中: ${botName}${bot?.botUsername ? `（@${bot.botUsername}）` : ''}・オフライン表示` : hasToken ? 'トークン保存済み・未ログイン' : 'トークン未保存（設定＞接続で貼り付け）'}</p>
 					<div className={styles.row}>
+						{!loggedIn && (
 						<button
 							type="button"
 							className={`${styles.button} ${styles.primary}`}
@@ -1215,6 +1617,7 @@ function DiscordModeScreen() {
 						>
 							ログイン
 						</button>
+						)}
 						<button type="button" className={styles.button} onClick={() => void refreshAll()} data-flx="discord.mode.refresh">
 							更新
 						</button>
@@ -1248,39 +1651,11 @@ function DiscordModeScreen() {
 
 				<section className={styles.card} data-flx="discord.mode.guild">
 					<h3 className={styles.cardTitle}>サーバー</h3>
-					{guilds.length === 0 ? (
-						<p className={styles.note}>
-							{loggedIn
-								? 'サーバーなし（設定＞Bot招待URLから追加）'
-								: '未ログイン'}
-						</p>
-					) : (
-						<label className={styles.label}>
-							サーバー
-							<select
-								className={styles.select}
-								value={selGuild}
-								onChange={(event) => {
-									const next = event.target.value;
-									setSelGuild(next);
-									setSelVoice('');
-									setSelText('');
-									setSelMember('');
-									setHistory([]);
-									if (next) void refreshGuild(next);
-								}}
-								data-flx="discord.mode.guild-select"
-							>
-								<option value="">—</option>
-								{guilds.map((guild) => (
-									<option key={guild.id} value={guild.id}>
-										{guild.name}
-										{guild.memberCount != null ? `（メンバー約${guild.memberCount}人）` : ''}
-									</option>
-								))}
-							</select>
-						</label>
-					)}
+					<p className={styles.note} role="status">
+						{guilds.length === 0
+							? loggedIn ? 'サーバーなし（設定＞Bot招待URLから追加）' : '未ログイン'
+							: selGuild ? `選択中: ${guildName}` : '左のサーバー一覧から選んでください'}
+					</p>
 					{members.length > 0 && (
 						<details className={styles.details} open={persistedDetailsOpen('members')} onToggle={(e) => persistDetailsOpen('members', e)} data-flx="discord.mode.members-details"><summary>メンバー {members.length}</summary>
 						<p className={styles.note} data-flx="discord.mode.members">
@@ -1290,7 +1665,7 @@ function DiscordModeScreen() {
 								.map(
 									(member) =>
 										`${member.displayName}${member.username ? `（@${member.username}）` : ''}${member.bot ? ' [Bot]' : ''}${
-											member.voiceChannelName ? ` 🔊${member.voiceChannelName}` : ''
+											member.voiceChannelName ? ` ${member.voiceChannelName}` : ''
 										}${member.selfMute ? '（ミュート）' : ''}${member.serverMute ? '（サーバーミュート）' : ''}`,
 								)
 								.join('、')}
@@ -1301,7 +1676,7 @@ function DiscordModeScreen() {
 							<p className={styles.note} data-flx="discord.mode.overview">
 								ロール: {overview.roles.map((role) => role.name).join('、') || 'なし'} ／ 絵文字:{' '}
 								{overview.emojis.map((emoji) => emoji.name).join('、') || 'なし'} ／ イベント:{' '}
-								{overview.events.map((event) => event.channelName ? `${event.name}（🔊 ${event.channelName}）` : event.name).join('、') || 'なし'} ／ ウェブフック:{' '}
+								{overview.events.map((event) => event.channelName ? `${event.name}（${event.channelName}）` : event.name).join('、') || 'なし'} ／ ウェブフック:{' '}
 								{overview.webhooksError ?? (overview.webhooks.map((hook) => hook.channelName ? `${hook.name}（#${hook.channelName}）` : hook.name).join('、') || 'なし')} ／ 招待:{' '}
 								{overview.invitesError ??
 									(overview.invites.map((invite) => `${invite.channelName ? `#${invite.channelName}` : 'チャンネル'}の招待${invite.uses != null ? `（${invite.uses}回使用）` : ''}`).join('、') || 'なし')}
@@ -1314,148 +1689,25 @@ function DiscordModeScreen() {
 					<>
 						<section className={styles.card} data-flx="discord.mode.voice">
 							<h3 className={styles.cardTitle}>ボイス</h3>
-							<label className={styles.label}>
-								ボイス
-								<select
-									className={styles.select}
-									value={selVoice}
-									onChange={(event) => setSelVoice(event.target.value)}
-									data-flx="discord.mode.voice-select"
-								>
-									<option value="">—</option>
-									{voiceChannels.map((channel) => (
-										<option key={channel.id} value={channel.id}>
-											{channel.name}
-										</option>
-									))}
-								</select>
-							</label>
 							<p className={styles.note} role="status">
-								{bot?.voiceStatus === 'connecting' ? 'ボイス接続中…' : bot?.voiceStatus === 'ready' && bot?.voiceChannelId ? `参加中: 🔊 ${joinedVoiceName}` : bot?.voiceStatus === 'disconnected' ? 'ボイス切断（再接続中）' : '参加中: なし'} ／ Mix送信: {bot?.sending ? '中' : '停止'} ／ 受信:{' '}
-								{bot?.receiving ? `中（${bot.receivedBytes ?? 0} bytes）` : '停止'}
+								{bot?.voiceStatus === 'connecting' ? 'ボイス接続中…' : bot?.voiceStatus === 'ready' && bot?.voiceChannelId ? `参加中: ${joinedVoiceName}` : bot?.voiceStatus === 'disconnected' ? 'ボイス切断（再接続中）' : selVoice ? `選択中: ${voiceName}（ダブルクリック／右クリックで参加）` : '左のボイスチャンネルを選んでください'} ／ Mix送信: {bot?.sending ? '中' : '停止'} ／ 受信:{' '}
+								{bot?.receiving ? `中（受信${bot.receivedBytes ?? 0} bytes／再生${bot.receivedPcmBytes ?? 0} bytes）` : '停止'} ／ 送信PCM: {bot?.sentPcmBytes ?? 0} bytes{bot?.playerStatus ? ` ／ プレイヤー: ${bot.playerStatus}` : ''}
 							</p>
 							{bot?.voiceError ? <p className={styles.error} role="alert" data-flx="discord.mode.voice-error">{bot.voiceError}</p> : null}
-							<div className={styles.row}>
-								<button
-									type="button"
-									className={styles.button}
-									disabled={!selVoice || bot?.voiceStatus === 'connecting'}
-									onClick={() => {
-										const name = voiceName;
-										if (!window.confirm(`ボイスチャンネル「${name}」へBotが参加しますか？`)) return;
-										void api.discordJoinVoice(selGuild, selVoice).then((result) => {
-											if (result.ok) {
-												setBot(result.data ?? null);
-												say('参加しました（送信停止中）。');
-											} else say(result.error ?? '参加に失敗しました。', false);
-										});
-									}}
-									data-flx="discord.mode.voice-join"
-								>
-									参加
-								</button>
-								<button
-									type="button"
-									className={styles.button}
-									onClick={() =>
-										void api.discordLeaveVoice().then((result) => {
-											setBot(result.data ?? null);
-											say('ボイスから退出しました。');
-										})
-									}
-									data-flx="discord.mode.voice-leave"
-								>
-									退出
-								</button>
-								<button
-									type="button"
-									className={styles.button}
-									onClick={() => {
-										const next = !(bot?.sending ?? false);
-										if (next && !window.confirm('Mix音声の送信を開始しますか？')) return;
-										void api.discordSetSending(next).then((result) => {
-											if (result.ok) {
-												setBot(result.data ?? null);
-												say(next ? 'Mix音声送信を開始しました。' : 'Mix音声送信を停止しました。');
-											} else say(result.error ?? '送信切替に失敗しました。', false);
-										});
-									}}
-									data-flx="discord.mode.voice-send"
-								>
-									{bot?.sending ? 'Mix送信を停止' : 'Mix送信を開始'}
-								</button>
-								<button
-									type="button"
-									className={styles.button}
-									onClick={() =>
-										void api.discordSetReceiving(!(bot?.receiving ?? false)).then((result) => {
-											if (result.ok) setBot(result.data ?? null);
-											else say(result.error ?? '受信切替に失敗しました。', false);
-										})
-									}
-									data-flx="discord.mode.voice-receive"
-								>
-									{bot?.receiving ? '受信 停止' : '受信'}
-								</button>
-							</div>
 						</section>
 
 						<section className={styles.card} data-flx="discord.mode.messages">
 							<h3 className={styles.cardTitle}>メッセージ</h3>
-							<label className={styles.label}>
-								テキスト
-								<select
-									className={styles.select}
-									value={selText}
-									onChange={(event) => setSelText(event.target.value)}
-									data-flx="discord.mode.text-select"
-								>
-									<option value="">—</option>
-									{textChannels.map((channel) => (
-										<option key={channel.id} value={channel.id}>
-											#{channel.name}
-											{channel.topic ? ` — ${channel.topic}` : ''}
-										</option>
-									))}
-								</select>
-							</label>
+							<p className={styles.note} role="status">
+								{selText ? `選択中: #${channelName}` : '左のテキストチャンネルを選んでください'}
+								{selMessage ? ` ／ 対象: ${history.find((entry) => entry.id === selMessage)?.author ?? 'メッセージ'}` : history.length > 0 ? ' ／ 対象はメッセージをクリック' : ''}
+							</p>
 							<div className={styles.row}>
-								<button
-									type="button"
-									className={styles.button}
-									disabled={!selText}
-									onClick={() =>
-										void api.discordMessages(selText, 20).then((result) => {
-											if (result.ok) {
-												setHistory(result.data ?? []);
-												say('履歴を取得しました。');
-											} else say(result.error ?? '履歴取得に失敗しました。', false);
-										})
-									}
-									data-flx="discord.mode.messages-load"
-								>
-									履歴
+								<button type="button" className={styles.button} disabled={!selText || historyLoading}
+									onClick={() => void loadHistory(selText, true)} data-flx="discord.mode.messages-load">
+									{historyLoading ? '取得中…' : '履歴を更新'}
 								</button>
 							</div>
-							{history.length > 0 && (
-								<label className={styles.label}>
-									対象
-									<select
-										className={styles.select}
-										value={selMessage}
-										onChange={(event) => setSelMessage(event.target.value)}
-										data-flx="discord.mode.message-select"
-									>
-										<option value="">—</option>
-										{history.map((entry) => (
-											<option key={entry.id} value={entry.id}>
-												{entry.pinned ? '📌 ' : ''}
-												{entry.author}: {entry.content || '（本文表示不可）'}
-											</option>
-										))}
-									</select>
-								</label>
-							)}
 							<div className={styles.row}>
 								{actionButton(
 									'削除',
@@ -1526,25 +1778,9 @@ function DiscordModeScreen() {
 
 						<details className={styles.details} open={persistedDetailsOpen('moderation')} onToggle={(e) => persistDetailsOpen('moderation', e)} data-flx="discord.mode.moderation">
 							<summary className={styles.cardTitle}>メンバー</summary>
-							<label className={styles.label}>
-								メンバー
-								<select
-									className={styles.select}
-									value={selMember}
-									onChange={(event) => setSelMember(event.target.value)}
-									data-flx="discord.mode.member-select"
-								>
-									<option value="">—</option>
-									{members.map((member) => (
-										<option key={member.id} value={member.id}>
-											{member.displayName}
-											{member.username ? `（@${member.username}）` : ''}
-											{member.isOwner ? '（所有者）' : ''}
-											{member.voiceChannelName ? ` 🔊${member.voiceChannelName}` : ''}
-										</option>
-									))}
-								</select>
-							</label>
+							<p className={styles.note} role="status">
+								{selMember ? `対象: ${memberName}` : '右のメンバー一覧かDM一覧で対象を選んでください'}
+							</p>
 							<label className={styles.label}>
 								ロール
 								<select
@@ -1747,7 +1983,7 @@ function DiscordModeScreen() {
 										void runAction(
 											'channel-delete',
 											{guildId: selGuild, channelId: selText || selVoice},
-											`「${selText ? `# ${channelName}` : `🔊 ${voiceName}`}」を削除しますか？（取り消せません）`,
+											`「${selText ? `#${channelName}` : voiceName}」を削除しますか？（取り消せません）`,
 											'チャンネルを削除しました。',
 										),
 									!selText && !selVoice,
@@ -1780,12 +2016,13 @@ function DiscordModeScreen() {
 							{(overview?.webhooks ?? []).length > 0 && (
 								<div className={styles.row}>
 									{(overview?.webhooks ?? []).map((hook) => (
+										<Tooltip key={hook.id} text={capAvailable(overview, 'webhook-manage') ? `ウェブフック「${hook.name}」を削除` : capReason(overview, 'webhook-manage')} data-flx="discord.mode.webhook-delete-tooltip">
+										<span className={styles.tooltipWrap}>
 										<button
-											key={hook.id}
 											type="button"
 											className={styles.button}
 											disabled={!capAvailable(overview, 'webhook-manage')}
-											title={capReason(overview, 'webhook-manage') || `ウェブフック「${hook.name}」を削除`}
+											aria-label={`ウェブフック「${hook.name}」を削除`}
 											onClick={() =>
 												void runAction(
 													'webhook-delete',
@@ -1798,6 +2035,8 @@ function DiscordModeScreen() {
 										>
 											ウェブフック削除: {hook.name}{hook.channelName ? `（#${hook.channelName}）` : ''}
 										</button>
+										</span>
+										</Tooltip>
 									))}
 								</div>
 							)}
@@ -1828,48 +2067,81 @@ function DiscordModeScreen() {
 					</>
 				)}
 				<div className={styles.composer} data-flx="discord.mode.composer">
-					<textarea ref={composerRef} className={styles.composerInput} rows={Math.min(6, Math.max(1, (activeDm ? dmDraft : draft).split('\n').length))}
-						value={activeDm ? dmDraft : draft} maxLength={2000}
-						placeholder={activeDm ? `@${memberName}へメッセージを送信` : selText ? `#${channelName}へメッセージを送信` : 'チャンネルを選んでください'}
-						aria-label={activeDm ? `${memberName}へのDM` : selText ? `#${channelName}へのメッセージ` : 'メッセージ'}
-						disabled={!activeDm && !selText}
-						onChange={(event) => (activeDm ? setDmDraft(event.target.value) : setDraft(event.target.value))}
-						onKeyDown={composerKeyDown(activeDm ? sendDm : sendChannel)} data-flx="discord.mode.composer-input" />
-					{(activeDm ? dmDraft : draft).length > 1800 && <span className={styles.charCount}>{(activeDm ? dmDraft : draft).length}/2000</span>}
-					<button type="button" className={`${styles.button} ${styles.primary}`} title="送信（Enter）" aria-label="送信"
-						disabled={(activeDm ? dmDraft : draft).trim() === '' || (!activeDm && !selText)}
-						onClick={activeDm ? sendDm : sendChannel} data-flx="discord.mode.composer-send">送信</button>
+					{(() => {
+						const draftKey = activeDm ? `dm:${activeDm}` : `text:${selText}`;
+						const draftValue = draftFor(draftKey);
+						const slowmodeSeconds = !activeDm ? selTextChannel?.slowmodeSeconds ?? 0 : 0;
+						return (
+							<>
+								<textarea ref={composerRef} className={styles.composerInput} rows={Math.min(6, Math.max(1, draftValue.split('\n').length))}
+									value={draftValue} maxLength={2000}
+									placeholder={activeDm ? `@${memberName}へメッセージを送信` : selText ? `#${channelName}へメッセージを送信` : 'チャンネルを選んでください'}
+									aria-label={activeDm ? `${memberName}へのDM` : selText ? `#${channelName}へのメッセージ` : 'メッセージ'}
+									disabled={!activeDm && !selText}
+									onChange={(event) => setDraftFor(draftKey, event.target.value)}
+									onKeyDown={composerKeyDown(activeDm ? sendDm : sendChannel)} data-flx="discord.mode.composer-input" />
+								{slowmodeSeconds > 0 ? <span className={styles.charCount} role="status">低速モード {slowmodeSeconds}秒</span> : null}
+								{draftValue.length > 1800 && <span className={styles.charCount}>{draftValue.length}/2000</span>}
+								<Tooltip text="送信 (Enter)" data-flx="discord.mode.composer-send-tooltip">
+									<span className={styles.tooltipWrap}>
+										<button type="button" className={`${styles.callControl} ${styles.callControlPrimary}`} aria-label="送信"
+											disabled={draftValue.trim() === '' || (!activeDm && !selText)}
+											onClick={activeDm ? sendDm : sendChannel} data-flx="discord.mode.composer-send">
+											<PaperPlaneRightIcon weight="bold" className={styles.mixerButtonIcon} />
+										</button>
+									</span>
+								</Tooltip>
+							</>
+						);
+					})()}
 				</div>
 				</div>
 			</div>
-			<aside className={styles.memberList} aria-label="メンバー" onKeyDown={navKeyDown} data-flx="discord.mode.member-list">
+			<aside ref={memberListRef} className={styles.memberList} aria-label="メンバー" data-flx="discord.mode.member-list">
 				<div className={styles.category}>メンバー — {members.length}{bot?.memberSync === 'gateway' ? '（同期中）' : '（REST同期・ステータスは取得できた場合のみ）'}</div>
 				{members.map((m) => (
-					<button key={m.id} type="button" title={`${m.displayName}${memberSubline(m) ? `（${memberSubline(m)}）` : ''}`} aria-label={`${m.displayName}${memberSubline(m) ? `、${memberSubline(m)}` : ''}`} aria-current={selMember === m.id || undefined}
+					<Tooltip key={m.id} text={`${m.displayName}${memberSubline(m) ? `（${memberSubline(m)}）` : ''}`} position="left" data-flx="discord.mode.member-tooltip">
+					<button type="button" aria-label={`${m.displayName}${memberSubline(m) ? `、${memberSubline(m)}` : ''}`} aria-current={selMember === m.id ? 'page' : undefined}
 						className={selMember === m.id ? `${styles.memberRow} ${styles.memberActive}` : styles.memberRow}
-						onClick={() => setSelMember(m.id)} onDoubleClick={() => openDm(m.id)} data-nav="true" data-flx="discord.mode.member">
-						<Avatar url={m.avatarUrl} name={m.displayName} large />
+						onClick={() => setSelMember(m.id)} onDoubleClick={() => openDm(m.id)}
+						onContextMenu={(event) => openMenu(event, m.displayName, [
+							{label: 'DMを送る', onSelect: () => openDm(m.id)},
+							{label: 'モデレーション対象に選択', onSelect: () => { setSelMember(m.id); setCenterOpen(true); }},
+						])}
+						data-nav="true" data-discord-context="true" data-flx="discord.mode.member">
+						<Avatar url={m.avatarUrl} name={m.displayName} large status={m.status ?? null} speaking={bot?.lastSpeakerId === m.id} />
 						<UserText name={m.displayName} sub={memberSubline(m) || undefined} />
-						{m.voiceChannelId ? <span className={styles.presence} aria-label="ボイス参加中" /> : m.status === 'online' ? <span className={styles.presence} aria-label="オンライン" /> : null}
+						{m.selfMute || m.serverMute ? <MicrophoneSlashIcon aria-label="ミュート" className={styles.stateIcon} /> : null}
+						{m.selfDeaf ? <SpeakerSlashIcon aria-label="スピーカーミュート" className={styles.stateIcon} /> : null}
 					</button>
+					</Tooltip>
 				))}
 			</aside>
 			</div>
 			)}
 			{contextMenu != null && (
-				<div className={styles.contextMenu} role="menu" aria-label="メッセージ操作"
-					style={{left: Math.min(contextMenu.x, window.innerWidth - 180), top: Math.min(contextMenu.y, window.innerHeight - 140)}}
-					onMouseDown={(event) => event.stopPropagation()} data-flx="discord.mode.context-menu">
-					<button type="button" role="menuitem" className={styles.contextMenuItem} autoFocus
-						disabled={!capAvailable(overview, 'message-pin')}
-						onClick={() => { const m = contextMenu; setContextMenu(null); void runAction(m.pinned ? 'message-unpin' : 'message-pin', {guildId: selGuild, channelId: selText, messageId: m.messageId}, null, m.pinned ? 'ピンを解除しました。' : 'ピン留めしました。'); }}>
-						{contextMenu.pinned ? '📌 ピン解除' : '📌 ピン留め'}
-					</button>
-					<button type="button" role="menuitem" className={`${styles.contextMenuItem} ${styles.contextMenuDanger}`}
-						disabled={!capAvailable(overview, 'message-delete')}
-						onClick={() => { const m = contextMenu; setContextMenu(null); void runAction('message-delete', {guildId: selGuild, channelId: selText, messageId: m.messageId}, '選択したメッセージを削除しますか？', 'メッセージを削除しました。'); }}>
-						🗑 削除
-					</button>
+				<div className={styles.contextMenu} role="menu" aria-label={contextMenu.label}
+					style={{left: Math.max(8, Math.min(contextMenu.x, window.innerWidth - 220)), top: Math.max(8, Math.min(contextMenu.y, window.innerHeight - (contextMenu.items.length * 36 + 24)))}}
+					onMouseDown={(event) => event.stopPropagation()}
+					onKeyDown={(event) => {
+						if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return;
+						event.preventDefault();
+						const items = Array.from(event.currentTarget.querySelectorAll<HTMLElement>('[role="menuitem"]:not(:disabled)'));
+						const index = items.indexOf(document.activeElement as HTMLElement);
+						const next = event.key === 'Home' ? 0 : event.key === 'End' ? items.length - 1
+							: (index + (event.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length;
+						items[next]?.focus();
+					}}
+					data-flx="discord.mode.context-menu">
+					{contextMenu.items.map((item, index) => (
+						<button key={`${item.label}-${index}`} type="button" role="menuitem"
+							className={`${styles.contextMenuItem}${item.danger ? ` ${styles.contextMenuDanger}` : ''}`}
+							autoFocus={index === contextMenu.items.findIndex((entry) => !entry.disabled)}
+							disabled={item.disabled}
+							onClick={() => { const select = item.onSelect; closeContextMenu(); select(); }}>
+							{item.label}
+						</button>
+					))}
 				</div>
 			)}
 		</div>
@@ -1882,6 +2154,13 @@ function DiscordModeScreen() {
 
 export function DiscordModeHost() {
 	const {open, toast: currentToast} = useDiscordModeStore();
+	const wasOpenRef = useRef(false);
+	useEffect(() => {
+		if (wasOpenRef.current && !open) {
+			document.querySelector<HTMLElement>('[data-flx="discord.mode-button"]')?.focus();
+		}
+		wasOpenRef.current = open;
+	}, [open]);
 	useEffect(() => {
 		ensureNotificationSubscription();
 	}, []);
