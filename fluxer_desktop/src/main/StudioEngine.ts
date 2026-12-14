@@ -25,7 +25,8 @@ const logger = createChildLogger('StudioEngine');
  * - stdin: JSON-lines commands (`configure`, `activity`, `open-editor`,
  *   `ping`, `shutdown`).
  * - stderr: JSON-lines events (`ready`, `levels`, `silence-warning`,
- *   `latency`, `plugin-crashed`, `load-failed`, `error`, `pong`).
+ *   `latency`, `latency-diagnostics`, `plugin-crashed`,
+ *   `load-failed`, `error`, `pong`).
  *   Anything non-JSON on stderr is treated as a plain log line.
  * - stdout: binary PCM frames at 48 kHz — magic `FXP1`, bus u8
  *   (0 = voice mono, 1 = live stereo), channels u8, frames u16 LE,
@@ -84,10 +85,25 @@ export interface StudioEngineLevels {
 	readonly builtinGr?: ReadonlyArray<StudioEngineBuiltinGr>;
 	/** External-slot wet/dry diagnostics from the engine. */
 	readonly chainSlots?: ReadonlyArray<StudioEngineChainSlotDiag>;
-	/** Measured worst 5 ms tick lateness since the previous report. */
+	/** Measured worst 5 ms tick lateness since the previous diagnostic report (1 Hz). */
 	readonly tickLateMs?: number;
 	/** Measured capture-ring standing fill at report time. */
 	readonly captureRingMs?: number;
+	/** Measured mic capture-ring standing fill. */
+	readonly captureRingMicMs?: number;
+	/** Measured worst DAW/app capture-ring standing fill. */
+	readonly captureRingDawMs?: number;
+	/** Measured worst engine tick process time in the window. */
+	readonly engineProcessMsMax?: number;
+}
+
+/** Measured 1 Hz latency diagnostics from the native engine. */
+export interface StudioEngineLatencyDiagnostics {
+	readonly tickLateMs: number;
+	readonly captureRingMs: number;
+	readonly captureRingMicMs: number;
+	readonly captureRingDawMs: number;
+	readonly engineProcessMsMax: number;
 }
 export interface StudioEngineChainSlotDiag {
 	readonly slotId: string;
@@ -107,14 +123,19 @@ export interface StudioEngineSilenceWarning {
 
 export interface StudioEngineLatencySlot {
 	readonly slotId: string;
+	/** Plug-in-declared latency (not an acoustic measurement). */
 	readonly latencySamples: number;
 	readonly failed: boolean;
+	readonly bypassed?: boolean;
+	readonly chain?: string;
 }
 
 export interface StudioEngineLatencyPath {
 	readonly captureRingMs: number;
 	readonly engineBlockMs: number;
 	readonly pluginMs: number;
+	readonly voicePluginMs?: number;
+	readonly masterPluginMs?: number;
 	readonly compensationMs: number;
 	readonly bridgeMs: number;
 	readonly workletMs: number;
@@ -135,6 +156,7 @@ export type StudioEngineEvent =
 	| ({readonly type: 'levels'} & StudioEngineLevels)
 	| ({readonly type: 'silence-warning'} & StudioEngineSilenceWarning)
 	| ({readonly type: 'latency'} & StudioEngineLatency)
+	| ({readonly type: 'latency-diagnostics'} & StudioEngineLatencyDiagnostics)
 	| {readonly type: 'plugin-crashed'; readonly slotId: string; readonly reason: string}
 	| {readonly type: 'load-failed'; readonly slotId: string; readonly reason: string}
 	| {readonly type: 'plugin-loaded'; readonly slotId: string; readonly name: string; readonly classId: string; readonly path: string; readonly diagnostics: string}
@@ -153,6 +175,8 @@ export interface StudioEngineStatus {
 	readonly levels: StudioEngineLevels | null;
 	readonly silenceWarning: StudioEngineSilenceWarning | null;
 	readonly latency: StudioEngineLatency | null;
+	/** Latest measured capture/engine diagnostics (1 Hz), or null. */
+	readonly latencyDiagnostics: StudioEngineLatencyDiagnostics | null;
 	readonly lastError: string | null;
 	readonly restartCount: number;
 	/** PCM frames dropped because a sequence gap was observed. */
@@ -168,6 +192,12 @@ export interface StudioEngineStatus {
 export interface StudioEngineCallbacks {
 	/** Live-bus PCM: interleaved stereo float32, 48 kHz. */
 	readonly onLivePcm?: (samples: Float32Array) => void;
+	/**
+	 * Direct share-audio PCM (bus 2): share-origin capture with
+	 * strip preamp/fader/pan only, bypassing mixer routing and
+	 * the master. Published as its own ScreenShareAudio track.
+	 */
+	readonly onShareDirectPcm?: (samples: Float32Array) => void;
 	/** Voice-bus PCM: mono float32, 48 kHz. No renderer bridge yet. */
 	readonly onVoicePcm?: (samples: Float32Array) => void;
 	/**
@@ -206,6 +236,7 @@ const PCM_MAGIC = Buffer.from('FXP1', 'ascii');
 const PCM_HEADER_BYTES = 12; // magic(4) + bus(1) + channels(1) + frames u16 + seq u32
 const PCM_BUS_VOICE = 0;
 const PCM_BUS_LIVE = 1;
+const PCM_BUS_SHARE_DIRECT = 2;
 /** Reserved mic-test monitor bus; extra publish buses stay <= 16. */
 const PCM_BUS_MONITOR = 255;
 /** Reserved dedicated Discord destination bus. */
@@ -304,6 +335,62 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 	return value != null && typeof value === 'object' && !Array.isArray(value);
 }
 
+/**
+ * Levels events carry slow diagnostics (chainSlots / tickLateMs /
+ * captureRingMs) at most once per second, while meters and
+ * built-in GR arrive at the full tier rate. Preserve the last
+ * reported diagnostics across meter-only events so consumers never
+ * see them flicker away; a fresh report always replaces them.
+ * Exported for tests.
+ */
+export function mergeLevelsDiagnostics(
+	previous: StudioEngineLevels | null,
+	event: StudioEngineLevels,
+): StudioEngineLevels {
+	return {
+		voiceDb: event.voiceDb,
+		liveLeftDb: event.liveLeftDb,
+		liveRightDb: event.liveRightDb,
+		masterLeftDb: event.masterLeftDb,
+		masterRightDb: event.masterRightDb,
+		voiceClip: event.voiceClip,
+		liveClip: event.liveClip,
+		...(event.sources != null ? {sources: event.sources} : {}),
+		...(event.buses != null ? {buses: event.buses} : {}),
+		...(event.builtinGr != null ? {builtinGr: event.builtinGr} : {}),
+		...(event.chainSlots != null
+			? {chainSlots: event.chainSlots}
+			: previous?.chainSlots != null
+				? {chainSlots: previous.chainSlots}
+				: {}),
+		...(event.tickLateMs != null
+			? {tickLateMs: event.tickLateMs}
+			: previous?.tickLateMs != null
+				? {tickLateMs: previous.tickLateMs}
+				: {}),
+		...(event.captureRingMs != null
+			? {captureRingMs: event.captureRingMs}
+			: previous?.captureRingMs != null
+				? {captureRingMs: previous.captureRingMs}
+				: {}),
+		...(event.captureRingMicMs != null
+			? {captureRingMicMs: event.captureRingMicMs}
+			: previous?.captureRingMicMs != null
+				? {captureRingMicMs: previous.captureRingMicMs}
+				: {}),
+		...(event.captureRingDawMs != null
+			? {captureRingDawMs: event.captureRingDawMs}
+			: previous?.captureRingDawMs != null
+				? {captureRingDawMs: previous.captureRingDawMs}
+				: {}),
+		...(event.engineProcessMsMax != null
+			? {engineProcessMsMax: event.engineProcessMsMax}
+			: previous?.engineProcessMsMax != null
+				? {engineProcessMsMax: previous.engineProcessMsMax}
+				: {}),
+	};
+}
+
 /** Exported for synthetic editor-event tests. */
 export function parseEngineEvent(line: string): StudioEngineEvent | null {
 	let raw: unknown;
@@ -330,6 +417,9 @@ export function parseEngineEvent(line: string): StudioEngineEvent | null {
 				liveClip: raw.liveClip === true,
 				...(typeof raw.tickLateMs === 'number' && Number.isFinite(raw.tickLateMs) ? {tickLateMs: raw.tickLateMs} : {}),
 				...(typeof raw.captureRingMs === 'number' && Number.isFinite(raw.captureRingMs) ? {captureRingMs: raw.captureRingMs} : {}),
+				...(typeof raw.captureRingMicMs === 'number' && Number.isFinite(raw.captureRingMicMs) ? {captureRingMicMs: raw.captureRingMicMs} : {}),
+				...(typeof raw.captureRingDawMs === 'number' && Number.isFinite(raw.captureRingDawMs) ? {captureRingDawMs: raw.captureRingDawMs} : {}),
+				...(typeof raw.engineProcessMsMax === 'number' && Number.isFinite(raw.engineProcessMsMax) ? {engineProcessMsMax: raw.engineProcessMsMax} : {}),
 				...(Array.isArray(raw.sources) ? {sources: raw.sources.filter(isRecord).map((e) => ({
 					sourceId: str(e.sourceId), leftDb: num(e.leftDb), rightDb: num(e.rightDb),
 					state: (['signal','silent','unrouted','no-input','muted','inactive'].includes(str(e.state)) ? str(e.state) : 'silent') as StudioEngineSourceLevel['state'], clip: e.clip === true,
@@ -390,6 +480,8 @@ export function parseEngineEvent(line: string): StudioEngineEvent | null {
 								captureRingMs: num(path.captureRingMs),
 								engineBlockMs: num(path.engineBlockMs),
 								pluginMs: num(path.pluginMs),
+								...(typeof path.voicePluginMs === 'number' && Number.isFinite(path.voicePluginMs) ? {voicePluginMs: path.voicePluginMs} : {}),
+								...(typeof path.masterPluginMs === 'number' && Number.isFinite(path.masterPluginMs) ? {masterPluginMs: path.masterPluginMs} : {}),
 								compensationMs: num(path.compensationMs),
 								bridgeMs: num(path.bridgeMs),
 								workletMs: num(path.workletMs),
@@ -402,9 +494,20 @@ export function parseEngineEvent(line: string): StudioEngineEvent | null {
 						slotId: str(slot.slotId),
 						latencySamples: num(slot.latencySamples),
 						failed: slot.failed === true,
+						bypassed: slot.bypassed === true,
+						...(str(slot.chain) ? {chain: str(slot.chain)} : {}),
 					})),
 			};
 		}
+		case 'latency-diagnostics':
+			return {
+				type: 'latency-diagnostics',
+				tickLateMs: num(raw.tickLateMs),
+				captureRingMs: num(raw.captureRingMs),
+				captureRingMicMs: num(raw.captureRingMicMs),
+				captureRingDawMs: num(raw.captureRingDawMs),
+				engineProcessMsMax: num(raw.engineProcessMsMax),
+			};
 		case 'plugin-crashed':
 			return {type: 'plugin-crashed', slotId: str(raw.slotId), reason: str(raw.reason)};
 		case 'load-failed':
@@ -442,6 +545,11 @@ export class StudioEngine {
 	private levels: StudioEngineLevels | null = null;
 	private silenceWarning: StudioEngineSilenceWarning | null = null;
 	private latency: StudioEngineLatency | null = null;
+	private latencyDiagnostics: StudioEngineLatencyDiagnostics | null = null;
+	private lastLatencyLogAtMs = 0;
+	/** Measured engine->main PCM inter-arrival gaps per bus. */
+	private lastPcmAtByBus = new Map<number, number>();
+	private pcmGapMaxMsByBus = new Map<number, number>();
 	private lastError: string | null = null;
 	private restartCount = 0;
 	private droppedPcmFrames = 0;
@@ -540,6 +648,7 @@ export class StudioEngine {
 			levels: this.levels,
 			silenceWarning: this.silenceWarning,
 			latency: this.latency,
+			latencyDiagnostics: this.latencyDiagnostics,
 			lastError: binaryPath == null ? (this.lastError ?? ENGINE_NOT_FOUND_ERROR) : this.lastError,
 			restartCount: this.restartCount,
 			droppedPcmFrames: this.droppedPcmFrames,
@@ -893,6 +1002,9 @@ export class StudioEngine {
 		this.killReason = null;
 		this.ready = false;
 		this.lastPcmAtMs = Date.now();
+		this.latencyDiagnostics = null;
+		this.lastPcmAtByBus.clear();
+		this.pcmGapMaxMsByBus.clear();
 		this.stderrBuffer = '';
 		this.pcmBuffer = Buffer.alloc(0);
 		this.lastSeqByBus.clear();
@@ -1006,6 +1118,7 @@ export class StudioEngine {
 		this.ready = false;
 		this.levels = null;
 		this.latency = null;
+		this.latencyDiagnostics = null;
 		this.silenceWarning = null;
 		this.lastConfigureJson = null;
 		this.lastConfigureProfile = null;
@@ -1103,21 +1216,7 @@ export class StudioEngine {
 				break;
 			}
 			case 'levels':
-				this.levels = {
-					voiceDb: event.voiceDb,
-					liveLeftDb: event.liveLeftDb,
-					liveRightDb: event.liveRightDb,
-					masterLeftDb: event.masterLeftDb,
-					masterRightDb: event.masterRightDb,
-					voiceClip: event.voiceClip,
-					liveClip: event.liveClip,
-					...(event.sources != null ? {sources: event.sources} : {}),
-					...(event.buses != null ? {buses: event.buses} : {}),
-					...(event.builtinGr != null ? {builtinGr: event.builtinGr} : {}),
-					...(event.chainSlots != null ? {chainSlots: event.chainSlots} : {}),
-					...(event.tickLateMs != null ? {tickLateMs: event.tickLateMs} : {}),
-					...(event.captureRingMs != null ? {captureRingMs: event.captureRingMs} : {}),
-				};
+				this.levels = mergeLevelsDiagnostics(this.levels, event);
 				break;
 			case 'silence-warning':
 				this.silenceWarning = event.silent
@@ -1138,7 +1237,51 @@ export class StudioEngine {
 					if (profileSlot == null || !profileSlot.enabled) continue;
 					this.confirmedLoadedSlotIds.add(slot.slotId);
 				}
+				// Log the declared/estimated breakdown whenever it
+				// changes (chain rebuild, plug-in latency change,
+				// compensation setting). Compensation method itself
+				// is unchanged; this is diagnostics only.
+				logger.info('Studio latency path (plug-in-declared + design estimate, not measured total)', {
+					pluginTotalMs: event.totalMs,
+					voicePluginMs: event.path?.voicePluginMs ?? null,
+					masterPluginMs: event.path?.masterPluginMs ?? null,
+					compensationMs: event.path?.compensationMs ?? null,
+					estimatedVoiceMs: event.path?.estimatedVoiceMs ?? null,
+					estimatedLiveMs: event.path?.estimatedLiveMs ?? null,
+					slots: event.slots.map((slot) => ({
+						slotId: slot.slotId,
+						chain: slot.chain ?? null,
+						latencyMs: slot.latencySamples / 48,
+						latencySamples: slot.latencySamples,
+						failed: slot.failed,
+						bypassed: slot.bypassed ?? false,
+					})),
+				});
 				break;
+			case 'latency-diagnostics': {
+				this.latencyDiagnostics = {
+					tickLateMs: event.tickLateMs,
+					captureRingMs: event.captureRingMs,
+					captureRingMicMs: event.captureRingMicMs,
+					captureRingDawMs: event.captureRingDawMs,
+					engineProcessMsMax: event.engineProcessMsMax,
+				};
+				const nowMs = Date.now();
+				if (nowMs - this.lastLatencyLogAtMs >= 10000) {
+					this.lastLatencyLogAtMs = nowMs;
+					logger.info('Studio latency measured (capture/engine/PCM)', {
+						tickLateMsMax: event.tickLateMs,
+						captureRingMs: event.captureRingMs,
+						captureRingMicMs: event.captureRingMicMs,
+						captureRingDawMs: event.captureRingDawMs,
+						engineProcessMsMax: event.engineProcessMsMax,
+						pcmGapMaxMsByBus: Object.fromEntries(this.pcmGapMaxMsByBus),
+						droppedPcmFrames: this.droppedPcmFrames,
+					});
+					this.pcmGapMaxMsByBus.clear();
+				}
+				break;
+			}
 			case 'load-failed': {
 				// Load/scan/licence failure is not a confirmed crash:
 				// show the reason, pass dry for that slot, and keep it
@@ -1260,9 +1403,25 @@ export class StudioEngine {
 				if (diff > 1) this.droppedPcmFrames += diff - 1;
 			}
 			this.lastSeqByBus.set(bus, seq);
-			this.lastPcmAtMs = Date.now();
+			const pcmNowMs = Date.now();
+			this.lastPcmAtMs = pcmNowMs;
+			const lastPcmAtMs = this.lastPcmAtByBus.get(bus);
+			if (lastPcmAtMs != null) {
+				const gapMs = pcmNowMs - lastPcmAtMs;
+				// Gaps over 1 s mean the path was inactive, not a
+				// stall in a flowing stream; do not report them as
+				// measured transfer latency.
+				if (gapMs <= 1000) {
+					this.pcmGapMaxMsByBus.set(
+						bus,
+						Math.max(this.pcmGapMaxMsByBus.get(bus) ?? 0, gapMs),
+					);
+				}
+			}
+			this.lastPcmAtByBus.set(bus, pcmNowMs);
 			try {
 				if (bus === PCM_BUS_LIVE) this.callbacks.onLivePcm?.(samples);
+				else if (bus === PCM_BUS_SHARE_DIRECT) this.callbacks.onShareDirectPcm?.(samples);
 				else if (bus === PCM_BUS_VOICE) this.callbacks.onVoicePcm?.(samples);
 				else if (bus === PCM_BUS_MONITOR) this.callbacks.onMonitorPcm?.(samples);
 				else if (bus === PCM_BUS_DISCORD) this.callbacks.onDiscordPcm?.(samples);
