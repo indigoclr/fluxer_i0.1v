@@ -28,7 +28,7 @@ contextBridge.exposeInMainWorld('fluxerStudio', {
 		ipcRenderer.invoke('fluxer-studio:discord-send-message', channelId, content),
 	discordMessages: (channelId: string, limit: number) =>
 		ipcRenderer.invoke('fluxer-studio:discord-messages', channelId, limit),
-	discordOverview: (guildId: string) => ipcRenderer.invoke('fluxer-studio:discord-overview', guildId),
+	discordOverview: (guildId: string, full?: boolean) => ipcRenderer.invoke('fluxer-studio:discord-overview', guildId, full === true),
 	discordAction: (action: string, payload: unknown) =>
 		ipcRenderer.invoke('fluxer-studio:discord-action', action, payload),
 	discordSetReceiving: (enabled: boolean) =>
