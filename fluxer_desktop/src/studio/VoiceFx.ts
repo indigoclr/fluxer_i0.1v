@@ -86,7 +86,6 @@ export class GateProcessor {
 		const attackCoeff = 1 - Math.exp(-1 / Math.max(1, (params.attackMs / 1000) * this.sampleRate));
 		const releaseCoeff = 1 - Math.exp(-1 / Math.max(1, (params.releaseMs / 1000) * this.sampleRate));
 		const holdFrames = Math.round((params.holdMs / 1000) * this.sampleRate);
-		const dryWet = Math.min(1, Math.max(0, chain.dryWet));
 
 		for (let i = 0; i + 1 < output.length; i += 2) {
 			const left = output[i]!;
@@ -102,9 +101,8 @@ export class GateProcessor {
 			}
 			const coeff = target > this.gain ? attackCoeff : releaseCoeff;
 			this.gain += (target - this.gain) * coeff;
-			const wet = this.gain;
-			output[i] = left * (1 - dryWet + dryWet * wet);
-			output[i + 1] = right * (1 - dryWet + dryWet * wet);
+			output[i] = left * this.gain;
+			output[i + 1] = right * this.gain;
 		}
 		return output;
 	}
