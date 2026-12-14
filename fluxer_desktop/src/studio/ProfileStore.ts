@@ -311,6 +311,14 @@ export function migrateStudioProfile(raw: unknown): StudioProfile {
 		vst3Blacklist: Array.isArray(gateMigrated.vst3Blacklist)
 			? gateMigrated.vst3Blacklist.filter((entry): entry is string => typeof entry === 'string')
 			: [],
+		vst3CrashStrikes:
+			gateMigrated.vst3CrashStrikes != null && typeof gateMigrated.vst3CrashStrikes === 'object'
+				? Object.fromEntries(
+						Object.entries(gateMigrated.vst3CrashStrikes as Record<string, unknown>).filter(
+							(entry): entry is [string, number] => typeof entry[1] === 'number' && Number.isFinite(entry[1]),
+						),
+					)
+				: {},
 		discord: discord as unknown as StudioProfile['discord'],
 	} as StudioProfile;
 }
