@@ -767,7 +767,7 @@ SmartScreenの案内を `PORTABLE.md` に明記する。
 
 - 2026-12-14: 全体精査。陳腐化記述（ゲート単体・別ウィンドウ・ゲート設定セクション・
   tempパス・電源管理とモニターモード／Discord通知常駐の矛盾）を現行仕様へ修正。
-  数値（16段・プリアンプ200%・循環上限-12dB・ミキサー高さ320〜1600px）の
+  数値（16段・プリアンプ200%・循環上限-12dB・ミキサー高さ320〜1600px・画面高85%かつ上部96px確保が上限）の
   TS/Rust/UI一致を確認。未配線（範囲クロップ実適用・オーディオ共有実publish・
   maxTracks/trackFallback・センド実経路一部・低スペック実適用／予算）は未配線と明記維持。
 
@@ -813,7 +813,7 @@ SmartScreenの案内を `PORTABLE.md` に明記する。
   （信号あり／無音／未ルーティング／未選択）を報告し、ルート有効・ゲインを
   音声経路へ反映。実機確認は未了。
 - 2026-12-14: ミキサーパネル高さ可変（上端ドラッグ／上下キー・Shift・Home/End、
-  320〜1600px、`settings.mixerPanelHeightPx` 保存、高さ不足時の折り畳み維持）。
+  320〜1600px、画面高85%かつ上部96px確保が上限でハンドル常時到達可能、縮小・復元時クランプ、ダブルクリックで既定へ、`settings.mixerPanelHeightPx` 保存、高さ不足時の折り畳み維持）。
   ボイスチャンネル接続でエンジン停止のままだった不具合修正: 接続フック
   （markConnected/markReconnected/disconnectFromVoiceChannel等）から
   `source:'voice'` でinCallを報告し、`ActivityAggregator` が報告元毎に
