@@ -41,14 +41,14 @@ function studioSection(
 
 export const studioSections: ReadonlyArray<SectionDefinition> = [
 	// One rendered section (StudioTab "ミキサー入力"): DAW/app input
-	// choice lives in the mixer I/O; this section holds per-input
-	// mono/stereo and channel-pair settings. Registering separate
+	// choice lives in the mixer I/O; this section holds the
+	// per-input channel-pair setting. Registering separate
 	// audio-share/shared-inputs ids left sidebar/search entries with
 	// no anchor to land on.
 	studioSection(
 		'studio-mixer-inputs',
 		msg({message: 'ミキサー入力', comment: 'Studio settings section label.'}),
-		msg({message: '入力毎の形式・無音・DAWペア。', comment: 'Settings section description. One-line summary.'}),
+		msg({message: '入力毎のチャンネルペア・無音警告。', comment: 'Settings section description. One-line summary.'}),
 		[
 			'DAW',
 			'オーディオ共有',
@@ -60,7 +60,8 @@ export const studioSections: ReadonlyArray<SectionDefinition> = [
 			'共有インプット',
 			'shared input',
 			'チャンネルペア',
-			'レイテンシ',
+			'channel pair',
+			'IFループバック',
 			'無音',
 		],
 	),
@@ -68,19 +69,19 @@ export const studioSections: ReadonlyArray<SectionDefinition> = [
 		'studio-vst3',
 		msg({message: 'プラグイン読み込み', comment: 'Studio settings section label.'}),
 		msg({message: 'スキャン・認可・ブラックリスト。', comment: 'Settings section description. One-line summary.'}),
-		['VST3', 'プラグイン', 'plugin', 'WaveShell', 'Waves', 'インサート', 'insert', 'EQ', 'ゲート', 'gate'],
+		['VST3', 'プラグイン', 'plugin', 'WaveShell', 'Waves', 'インサート', 'insert', 'EQ', 'コンプ', 'リミッター', 'ゲート', 'ゲイン', '内蔵', 'ブラックリスト', 'オーソライズ', '常に手前'],
 	),
 	studioSection(
 		'studio-mixer',
 		msg({message: 'ミキサー', comment: 'Studio settings section label.'}),
 		msg({message: 'ミキサー全体設定と入口。編集はミキサー。', comment: 'Settings section description. One-line summary.'}),
-		['ミキサー', 'mixer', 'フェーダー', 'パン', 'センド', 'send', 'ルーティング', 'プリアンプ'],
+		['ミキサー', 'mixer', 'フェーダー', 'パン', 'センド', 'send', 'ルーティング', 'プリアンプ', 'プリセット', 'preset', 'フリーズ', 'freeze', 'バイパス', 'bypass', '初期化', 'Narrow', 'Wide', 'メーター', 'ピークホールド'],
 	),
 	studioSection(
 		'studio-tracks',
 		msg({message: '出力（Master OUT）', comment: 'Studio settings section label.'}),
 		msg({message: 'Master OUTはFluxerとDiscordへ同時出力。', comment: 'Settings section description. One-line summary.'}),
-		['出力', 'output', 'トラック', 'track', 'オーディオ共有', 'audio share', 'Master', 'Discord', 'ステレオ確認', 'stereo'],
+		['出力', 'output', 'トラック', 'track', 'オーディオ共有', 'audio share', 'Master', 'Master OUT', 'Discord', 'レイテンシ補正', 'latency', '音声入力チャンネル', 'モノラル', 'Ch1', 'Ch2'],
 	),
 	studioSection(
 		'studio-discord',
@@ -90,20 +91,20 @@ export const studioSections: ReadonlyArray<SectionDefinition> = [
 	),
 	studioSection(
 		'studio-test',
-		msg({message: 'テスト', comment: 'Studio settings section label.'}),
-		msg({message: 'セルフ／ステレオ確認。', comment: 'Settings section description. One-line summary.'}),
-		['テスト', 'test', 'セルフテスト', 'self test', 'ステレオ', 'トーン'],
+		msg({message: '通話テスト', comment: 'Studio settings section label.'}),
+		msg({message: '通話／Live共有／Discord送信の有効化。', comment: 'Settings section description. One-line summary.'}),
+		['通話テスト', 'call test', '有効化', 'Live共有', 'Discord送信', '全機能を有効化'],
 	),
 	studioSection(
 		'studio-screen-share',
 		msg({message: '画面共有', comment: 'Studio settings section label.'}),
 		msg({message: '開始はピッカー。範囲指定。', comment: 'Settings section description. One-line summary.'}),
-		['画面共有', 'screen share', 'キャプチャ', 'capture', '範囲', 'region', 'カメラ'],
+		['画面共有', 'screen share', 'キャプチャ', 'capture', '範囲', 'region', 'ドラッグ枠', 'ピッカー', 'カメラ'],
 	),
 	studioSection(
 		'studio-low-spec',
 		msg({message: '低スペック', comment: 'Studio settings section label.'}),
 		msg({message: '品質ティア・自動降格。', comment: 'Settings section description. One-line summary.'}),
-		['低スペック', 'low spec', '品質ティア', 'quality tier', '負荷'],
+		['低スペック', 'low spec', '品質ティア', 'quality tier', '負荷', 'ティア固定', '演出オフ', '重い演出', '再検出', 'プリセット'],
 	),
 ];
