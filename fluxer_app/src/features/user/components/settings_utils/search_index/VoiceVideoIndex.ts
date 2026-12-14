@@ -51,25 +51,9 @@ const SHOW_PER_DEVICE_PARTICIPANT_VOLUME_SLIDERS_DESCRIPTOR = msg({
 	message: 'Show per-device participant volume sliders in voice menus',
 	comment: 'Settings search entry description. One-line summary of what the settings search entry controls.',
 });
-const AUTOMATIC_GAIN_CONTROL_DESCRIPTOR = msg({
-	message: 'Automatic gain control',
-	comment: 'Settings search entry label. Names the settings search entry in the settings UI.',
-});
-const GAIN_CONTROL_DESCRIPTOR = msg({
-	message: 'Gain control',
-	comment: 'Settings search synonym. Used to match this term when the user types it in the settings search bar.',
-});
-const MICROPHONE_GAIN_DESCRIPTOR = msg({
-	message: 'Microphone gain',
-	comment: 'Settings search synonym. Used to match this term when the user types it in the settings search bar.',
-});
 const CUSTOM_VOICE_PROCESSING_DESCRIPTOR = msg({
 	message: 'Custom voice processing',
 	comment: 'Settings search synonym. Used to match this term when the user types it in the settings search bar.',
-});
-const CONTROL_BROWSER_MICROPHONE_GAIN_FOR_CUSTOM_VOICE_PROCESSING_DESCRIPTOR = msg({
-	message: 'Browser mic gain for custom processing',
-	comment: 'Settings search entry description. One-line summary of what the settings search entry controls.',
 });
 const SCREEN_SHARE_CODEC_DESCRIPTOR = msg({
 	message: 'Screen share codec',
@@ -154,7 +138,7 @@ const PEER_TO_PEER_DESCRIPTOR = msg({
 export const voiceVideoIndex: Array<SearchableSettingDescriptor> = [
 	{
 		id: 'voice-video-new-device-alerts',
-		tabType: 'voice_video',
+		tabType: 'studio',
 		sectionId: 'audio',
 		label: SHOW_NEW_DEVICE_ALERTS_DESCRIPTOR,
 		keywords: [DEVICE_ALERTS_DESCRIPTOR, AUDIO_DEVICE_ALERTS_DESCRIPTOR, NEW_MICROPHONE_DESCRIPTOR],
@@ -164,7 +148,7 @@ export const voiceVideoIndex: Array<SearchableSettingDescriptor> = [
 	},
 	{
 		id: 'voice-video-connection-volume-controls',
-		tabType: 'voice_video',
+		tabType: 'studio',
 		sectionId: 'audio',
 		label: CONNECTION_VOLUME_CONTROLS_DESCRIPTOR,
 		keywords: [PER_DEVICE_VOLUME_DESCRIPTOR, DEVICE_VOLUME_DESCRIPTOR, VOLUME_SLIDERS_DESCRIPTOR],
@@ -173,18 +157,18 @@ export const voiceVideoIndex: Array<SearchableSettingDescriptor> = [
 		tags: ['voice'],
 	},
 	{
-		id: 'voice-video-automatic-gain-control',
-		tabType: 'voice_video',
+		id: 'voice-video-custom-processing',
+		tabType: 'studio',
 		sectionId: 'audio',
-		label: AUTOMATIC_GAIN_CONTROL_DESCRIPTOR,
-		keywords: [GAIN_CONTROL_DESCRIPTOR, MICROPHONE_GAIN_DESCRIPTOR, CUSTOM_VOICE_PROCESSING_DESCRIPTOR],
-		description: CONTROL_BROWSER_MICROPHONE_GAIN_FOR_CUSTOM_VOICE_PROCESSING_DESCRIPTOR,
+		label: CUSTOM_VOICE_PROCESSING_DESCRIPTOR,
+		keywords: [CUSTOM_VOICE_PROCESSING_DESCRIPTOR],
+		description: CUSTOM_VOICE_PROCESSING_DESCRIPTOR,
 		audience: 'primary',
 		tags: ['voice'],
 	},
 	{
 		id: 'voice-video-screen-share-codec',
-		tabType: 'voice_video',
+		tabType: 'studio',
 		sectionId: 'video',
 		label: SCREEN_SHARE_CODEC_DESCRIPTOR,
 		keywords: [SCREEN_SHARING_CODEC_DESCRIPTOR, CODEC_DESCRIPTOR, VIDEO_CODEC_DESCRIPTOR],
@@ -194,7 +178,7 @@ export const voiceVideoIndex: Array<SearchableSettingDescriptor> = [
 	},
 	{
 		id: 'voice-video-screen-share-av1-opt-in',
-		tabType: 'voice_video',
+		tabType: 'studio',
 		sectionId: 'video',
 		label: ALLOW_AV1_SCREEN_SHARE_DESCRIPTOR,
 		keywords: [AV1_KEYWORD_DESCRIPTOR, CODEC_DESCRIPTOR, VIDEO_CODEC_DESCRIPTOR],
@@ -204,7 +188,7 @@ export const voiceVideoIndex: Array<SearchableSettingDescriptor> = [
 	},
 	{
 		id: 'voice-video-screen-share-hevc-opt-in',
-		tabType: 'voice_video',
+		tabType: 'studio',
 		sectionId: 'video',
 		label: ALLOW_HEVC_SCREEN_SHARE_DESCRIPTOR,
 		keywords: [HEVC_KEYWORD_DESCRIPTOR, CODEC_DESCRIPTOR, VIDEO_CODEC_DESCRIPTOR],
@@ -214,7 +198,7 @@ export const voiceVideoIndex: Array<SearchableSettingDescriptor> = [
 	},
 	{
 		id: 'voice-video-screen-share-preview-behavior',
-		tabType: 'voice_video',
+		tabType: 'studio',
 		sectionId: 'video',
 		label: SCREEN_SHARE_PREVIEW_BEHAVIOR_DESCRIPTOR,
 		keywords: [
@@ -229,7 +213,7 @@ export const voiceVideoIndex: Array<SearchableSettingDescriptor> = [
 	},
 	{
 		id: 'voice-video-screen-share-encoder-controls',
-		tabType: 'voice_video',
+		tabType: 'studio',
 		sectionId: 'video',
 		label: SCREEN_SHARE_ENCODER_CONTROLS_DESCRIPTOR,
 		keywords: [
@@ -245,7 +229,7 @@ export const voiceVideoIndex: Array<SearchableSettingDescriptor> = [
 	},
 	{
 		id: 'voice-video-skip-p2p-join-confirm',
-		tabType: 'voice_video',
+		tabType: 'studio',
 		sectionId: 'in-call-behavior',
 		label: VOICE_P2P_ALWAYS_AGREE_SETTING_DESCRIPTOR,
 		keywords: [PEER_TO_PEER_DESCRIPTOR],
