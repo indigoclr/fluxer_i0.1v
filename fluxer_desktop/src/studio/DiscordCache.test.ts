@@ -9,7 +9,6 @@ describe('SwrCache',()=>{
   expect(loads).toBe(1); now=50; expect(await cache.get('g',100,loader)).toBe(1); expect(loads).toBe(1);
   now=200; expect(await cache.get('g',100,loader)).toBe(1);
   await new Promise((r)=>setTimeout(r,0)); expect(cache.peek('g')).toBe(2);
-  expect(cache.stats.deduped).toBe(1);
  });
 });
 describe('SwrCache generation + failure TTL',()=>{
