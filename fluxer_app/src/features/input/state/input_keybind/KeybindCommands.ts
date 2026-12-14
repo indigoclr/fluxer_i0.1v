@@ -103,7 +103,6 @@ const KEYBIND_COMMAND_VALUES = [
 	'studio_mixer_reset_control',
 	'studio_mixer_assign_scope',
 	'studio_mixer_solo_safe',
-	'studio_mixer_group_clutch',
 	'studio_mixer_meter',
 	'system_toggle_settings',
 	'system_toggle_shortcuts_overlay',
