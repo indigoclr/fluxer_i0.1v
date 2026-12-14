@@ -178,9 +178,14 @@ interface StudioSettings {
 	screenShareRegionY: number;
 	screenShareRegionWidth: number;
 	screenShareRegionHeight: number;
+	screenShareRegionDisplayId?: string | null;
+	screenShareRegionScaleFactor?: number;
+	screenShareRegionNormalized?: {x: number; y: number; width: number; height: number} | null;
 	/** Legacy mirror, preserved only; never generated. */
 	screenShareAppAudio?: boolean;
 	audioShareEnabled: boolean;
+	/** Designated output shared as screen share without video. */
+	audioShareOutput?: {name: string; [key: string]: unknown} | null;
 	audioShareDestination: 'fluxer' | 'discord' | 'both';
 	audioShareTrackName: string;
 	/** Low-spec quality tier (mirror fluxer_desktop/src/studio/Types.ts; optional for old profiles). */
@@ -1964,7 +1969,7 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 				</>}
 					outputExtras={<>
 				<Section id="studio-tracks" title="出力（Master OUT）">
-					<Note>全トラックはMasterIN（Out）へ集約し、Master OUTがFluxer（Voice＋Live別トラック）とDiscordへ同時に出力。マイクテスト返しも同信号。画面／アプリ共有音声のみ例外。オーディオ共有の開始・停止はミキサーのAudio。</Note>
+					<Note>全トラックはMasterIN（Out）へ集約し、Master OUTがFluxer（Voice＋Live別トラック）とDiscordへ同時に出力。マイクテスト返しも同信号。音声共有は指定アウトプットを画面共有（画面なし）で直接共有し、開始・停止と指定はミキサーのAudio。</Note>
 					<Note>AEC常時無効。自アプリ音の除外は維持。</Note>
 					<Note>レートはデバイス追従（内部48kHz）。デバイス・音量は音声設定。</Note>
 					<label className={styles.label}>
@@ -2055,19 +2060,16 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 					data-flx="user.studio-tab.video-settings-section"
 					sourceExtras={<>
 								<Section id="studio-screen-share" title="画面共有" defaultOpen>
-					<Note>開始・停止はピッカー。範囲・シーンのみ。</Note>
+					<Note>開始・停止はピッカー。範囲はドラッグ枠指定、シーンのみ。</Note>
 					<div className={styles.row}>
 						<Btn big onClick={() => { void import('@app/features/voice/components/modals/ScreenSharePickerModal').then((m) => m.openScreenSharePickerModal()); }}>画面共有ピッカーを開く</Btn>
 					</div>
-					<div className={styles.row}>
-						<Btn onClick={() => { setSetting('screenShareRegionWidth', 1920); setSetting('screenShareRegionHeight', 1080); }}>プリセット 1920×1080</Btn>
-						<Btn onClick={() => { setSetting('screenShareRegionWidth', 1280); setSetting('screenShareRegionHeight', 720); }}>プリセット 1280×720</Btn>
-						<Btn onClick={() => { setSetting('screenShareRegionWidth', 854); setSetting('screenShareRegionHeight', 480); }}>プリセット 854×480</Btn>
-					</div>
-					<NumField label="範囲 X px" value={settings.screenShareRegionX ?? 0} min={0} max={7680} onChange={(v) => setSetting('screenShareRegionX', v)} />
-					<NumField label="範囲 Y px" value={settings.screenShareRegionY ?? 0} min={0} max={4320} onChange={(v) => setSetting('screenShareRegionY', v)} />
-					<NumField label="範囲 幅 px" value={settings.screenShareRegionWidth ?? 1280} min={16} max={7680} step={2} onChange={(v) => setSetting('screenShareRegionWidth', v)} />
-					<NumField label="範囲 高さ px" value={settings.screenShareRegionHeight ?? 720} min={16} max={4320} step={2} onChange={(v) => setSetting('screenShareRegionHeight', v)} />
+					<Note>範囲はピッカーのスタジオタブで、画面上をドラッグして枠指定します（スクリーンショット方式）。</Note>
+					<Note>
+						{settings.screenShareRegionNormalized
+							? `前回の範囲: ${settings.screenShareRegionWidth} × ${settings.screenShareRegionHeight} px`
+							: '範囲はまだ指定されていません。'}
+					</Note>
 				</Section>
 				<Section id="studio-scene" title="シーン">
 					{profile.scenes.length ? (
