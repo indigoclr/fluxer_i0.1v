@@ -3678,11 +3678,11 @@ export default function StudioTab(): React.ReactElement {
 										return (!plugin.isWaveShell && key === plugin.path.toLowerCase()) || (plugin.classId != null && (key === plugin.classId.toLowerCase() || key === `${plugin.classId}|${base}`.toLowerCase()));
 									});
 									return (
-										<option key={`${plugin.path}|${plugin.classId ?? plugin.name}`} value={index} disabled={genericShell || blacklisted}>
+										<option key={`${plugin.path}|${plugin.classId ?? plugin.name}`} value={index} disabled={genericShell}>
 											{plugin.name}
 											{plugin.isWaveShell ? `（WaveShell: ${plugin.moduleName ?? ''}）` : ''}
 											{genericShell ? '（WaveShellファイル自体は挿入不可。個別プラグインを選んでください）' : ''}
-											{blacklisted ? '（ブラックリスト）' : ''}
+											{blacklisted ? '（ブラックリスト・再試行可）' : ''}
 											{plugin.authorization?.status === 'unauthorized' ? '（未認証・選択可）' : ''}{plugin.scanError ? `（エラー: ${plugin.scanError}）` : ''}
 										</option>
 									);
