@@ -35,7 +35,6 @@ import {
 	SEARCH_DESCRIPTOR,
 	SHOW_CHANNEL_LIST_DESCRIPTOR,
 	SHOW_MEMBERS_DESCRIPTOR,
-	VIDEO_CALL_DESCRIPTOR,
 } from '@app/features/channel/components/channel_header/shared';
 import {useChannelHeaderData} from '@app/features/channel/components/channel_header/useChannelHeaderData';
 import {CallButtons} from '@app/features/channel/components/channel_header_components/CallButtons';
@@ -50,10 +49,6 @@ import {
 	clickOverflowSlot,
 	isOverflowSlotHidden,
 } from '@app/features/channel/components/channel_header_components/HeaderOverflow';
-import {
-	isUpdaterIconVisible,
-	UpdaterIcon,
-} from '@app/features/channel/components/channel_header_components/UpdaterIcon';
 import {
 	InboxButton,
 	isStaffToolsButtonVisible,
@@ -156,7 +151,6 @@ import {
 	StarIcon,
 	UserPlusIcon,
 	UsersIcon,
-	VideoCameraIcon,
 } from '@phosphor-icons/react';
 import {clsx} from 'clsx';
 import {observer} from 'mobx-react-lite';
@@ -296,11 +290,10 @@ export const ChannelHeader = observer(
 		const channelType = channel?.type;
 		const channelHasTopic = Boolean(channel?.topic);
 		const staffToolsVisible = isStaffToolsButtonVisible();
-		const updaterVisible = isUpdaterIconVisible();
 		const favoritesVisible = Accessibility.showFavorites;
 		useSkeletonLayoutReport(
-			() => reportSkeletonChannelHeaderLayout({staffToolsVisible, updaterVisible, favoritesVisible}),
-			`${staffToolsVisible}|${updaterVisible}|${favoritesVisible}`,
+			() => reportSkeletonChannelHeaderLayout({staffToolsVisible, favoritesVisible}),
+			`${staffToolsVisible}|${favoritesVisible}`,
 		);
 		useEffect(() => {
 			latestSearchQueryRef.current = searchQuery;
@@ -557,27 +550,7 @@ export const ChannelHeader = observer(
 					await CallUtils.requestStartCall(
 						i18n,
 						channel.id,
-						CallUtils.getCallStartRequestOptions(event, {kind: 'voice'}),
-					);
-				}
-			},
-			[channel, i18n],
-		);
-		const handleMobileVideoCall = useCallback(
-			async (event: React.MouseEvent) => {
-				if (!channel) return;
-				const isConnected = VoiceRuntime.connected;
-				const connectedChannelId = VoiceRuntime.channelId;
-				const isInCall = isConnected && connectedChannelId === channel.id;
-				if (isInCall) {
-					void CallCommands.leaveCall(channel.id);
-				} else if (CallState.hasActiveCall(channel.id)) {
-					CallCommands.joinCall(channel.id);
-				} else {
-					await CallUtils.requestStartCall(
-						i18n,
-						channel.id,
-						CallUtils.getCallStartRequestOptions(event, {kind: 'video'}),
+						CallUtils.getCallStartRequestOptions(event),
 					);
 				}
 			},
@@ -1046,7 +1019,6 @@ export const ChannelHeader = observer(
 			(showCallButtons ? 2 : 0) +
 			(shouldShowCreateGroupButton ? 1 : 0) +
 			(shouldShowAddFriendsButton ? 1 : 0) +
-			(!isMobile && updaterVisible ? 1 : 0) +
 			(!isMobile && staffToolsVisible ? 1 : 0);
 		const overflowRank = fixedActionCount + overflowSlots.length;
 		const overflowSlotClass = (slot: HeaderOverflowSlot) =>
@@ -1208,21 +1180,7 @@ export const ChannelHeader = observer(
 											/>
 										</button>
 									</FocusRing>
-									<FocusRing offset={-2} data-flx="channel.channel-header.focus-ring--9">
-										<button
-											type="button"
-											className={styles.iconButtonMobile}
-											aria-label={i18n._(VIDEO_CALL_DESCRIPTOR)}
-											onClick={handleMobileVideoCall}
-											data-flx="channel.channel-header.icon-button-mobile.mobile-video-call"
-										>
-											<VideoCameraIcon
-												className={styles.buttonIconMobile}
-												data-flx="channel.channel-header.button-icon-mobile--3"
-											/>
-										</button>
-									</FocusRing>
-								</>
+									</>
 							)}
 							{isMobile && channel && isPost && (
 								<FocusRing offset={-2} data-flx="channel.channel-header.focus-ring.jump-to-original-post">
@@ -1437,8 +1395,7 @@ export const ChannelHeader = observer(
 									</div>
 								</FocusRing>
 							)}
-							{!isMobile && <UpdaterIcon data-flx="channel.channel-header.updater-icon" />}
-							{!isMobile && <StaffToolsButton data-flx="channel.channel-header.staff-tools-button" />}
+								{!isMobile && <StaffToolsButton data-flx="channel.channel-header.staff-tools-button" />}
 							{!isMobile && <InboxButton data-flx="channel.channel-header.inbox-button" />}
 							{overflowSlots.length > 0 && (
 								<span
