@@ -13,6 +13,19 @@
 //! Device invalidation / format change: the loop tears down and
 //! re-initializes with backoff, following the new device rate through
 //! the resampler. No virtual device, driver, admin rights or registry.
+//!
+//! DAW coexistence (2026-12-14): every stream is SHARED mode, never
+//! exclusive, so Fluxer never steals the interface from a running DAW
+//! nor forces a sample-rate change on it. Endpoint streams take the
+//! device mix format as-is (44.1/48/96 kHz all resampled to 48 kHz
+//! internally); process loopback requests 48 kHz with AUTOCONVERTPCM
+//! so a DAW running the device at another rate still converts instead
+//! of failing. Capture is event-driven (no 2 ms polling) to leave CPU
+//! to the DAW. When the DAW holds the device exclusively (ASIO or
+//! WASAPI exclusive), shared capture fails or hears silence: that is
+//! classified and reported with the IF-loopback remedy, never faked,
+//! and retry backoff is capped and error events are de-duplicated so
+//! a busy device does not spam or spin.
 
 #![cfg(windows)]
 
@@ -28,6 +41,7 @@ const WAVE_FORMAT_PCM: u16 = 0x0001;
 const WAVE_FORMAT_IEEE_FLOAT: u16 = 0x0003;
 const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
 use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED};
+use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::Win32::System::Variant::VT_BLOB;
 
 struct Format {
@@ -231,7 +245,28 @@ fn activate_process_loopback(target_process_id: u32, exclude_tree: bool) -> WinR
     }
 }
 
-fn open_client(kind: &CaptureKind) -> WinResult<(IAudioClient, Format, usize)> {
+/// Classify a capture failure for DAW-coexistence diagnostics.
+/// Returns (stage, Japanese guidance). Exclusive-mode contention is
+/// the common DAW case and must not read as a generic failure.
+fn classify_capture_error(error: &windows::core::Error) -> (&'static str, &'static str) {
+    let code = error.code();
+    if code == AUDCLNT_E_DEVICE_IN_USE || code == AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED {
+        ("device-exclusive", "デバイスがDAW等に排他使用されています。共有モードでは取得できません。IFのループバック入力ペアを選択するか、DAW側を共有モードにしてください。Fluxerは排他取得でDAWから奪いません。")
+    } else if code == AUDCLNT_E_DEVICE_INVALIDATED {
+        ("device-invalidated", "デバイスが無効化されました（切断・サンプルレート変更・DAWのデバイス再初期化等）。新しい形式で再接続を試みます。")
+    } else if code == AUDCLNT_E_UNSUPPORTED_FORMAT {
+        ("unsupported-format", "デバイス形式に対応できません。IFのループバック入力ペアなど別の入力を選択してください。")
+    } else if code == AUDCLNT_E_SERVICE_NOT_RUNNING {
+        ("service-not-running", "Windowsオーディオサービスが停止しています。")
+    } else if code == AUDCLNT_E_ENDPOINT_CREATE_FAILED {
+        ("endpoint-create-failed", "オーディオエンドポイントを作成できませんでした。デバイスの再接続後に再試行します。")
+    } else {
+        ("capture-failed", "キャプチャに失敗しました。デバイスと、DAWがASIO排他出力でないか（盲点）を確認してください。IFループバック入力ペアが確実な経路です。")
+    }
+}
+
+fn open_client(kind: &CaptureKind, event_callback: bool) -> WinResult<(IAudioClient, Format, usize)> {
+    let event_flag = if event_callback { AUDCLNT_STREAMFLAGS_EVENTCALLBACK } else { 0 };
     unsafe {
         match kind {
             CaptureKind::ProcessLoopback { target_process_id, exclude_tree } => {
@@ -248,7 +283,10 @@ fn open_client(kind: &CaptureKind) -> WinResult<(IAudioClient, Format, usize)> {
                 };
                 client.Initialize(
                     AUDCLNT_SHAREMODE_SHARED,
-                    AUDCLNT_STREAMFLAGS_LOOPBACK,
+                    AUDCLNT_STREAMFLAGS_LOOPBACK
+                        | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
+                        | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY
+                        | event_flag,
                     200_000,
                     0,
                     &format,
@@ -270,7 +308,7 @@ fn open_client(kind: &CaptureKind) -> WinResult<(IAudioClient, Format, usize)> {
                 let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
                 let mix = client.GetMixFormat()?;
                 let format = parse_format(mix).ok_or_else(windows::core::Error::from_win32)?;
-                let init = client.Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 0, 0, mix, None);
+                let init = client.Initialize(AUDCLNT_SHAREMODE_SHARED, event_flag, 200_000, 0, mix, None);
                 CoTaskMemFree(Some(mix as *const _));
                 init?;
                 Ok((client, format, *channel_pair_start))
@@ -287,8 +325,8 @@ fn open_client(kind: &CaptureKind) -> WinResult<(IAudioClient, Format, usize)> {
                 let format = parse_format(mix).ok_or_else(windows::core::Error::from_win32)?;
                 let init = client.Initialize(
                     AUDCLNT_SHAREMODE_SHARED,
-                    AUDCLNT_STREAMFLAGS_LOOPBACK,
-                    0,
+                    AUDCLNT_STREAMFLAGS_LOOPBACK | event_flag,
+                    200_000,
                     0,
                     mix,
                     None,
@@ -312,18 +350,35 @@ pub fn run_capture(
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
     let mut backoff_ms = 250u64;
+    let mut last_error_message = String::new();
     while !stop.load(Ordering::SeqCst) {
+        let started = std::time::Instant::now();
         match capture_once(&kind, &ring, &stop) {
             Ok(()) => break, // stopped cleanly
             Err(error) => {
                 if stop.load(Ordering::SeqCst) {
                     break;
                 }
-                events(serde_json::json!({
-                    "type": "error",
-                    "message": format!("capture '{source_name}' failed ({error}); retrying — check device / ASIO blind spot"),
-                }));
-                // Reinit with backoff: follows device/rate changes.
+                // A capture that ran healthily (e.g. DAW changed the
+                // device rate) restarts backoff from the floor.
+                if started.elapsed() > std::time::Duration::from_secs(10) {
+                    backoff_ms = 250;
+                }
+                let (stage, guidance) = classify_capture_error(&error);
+                let message = format!(
+                    "capture '{source_name}' failed (stage={stage}, {error}): {guidance}"
+                );
+                // De-duplicate: a DAW holding the device exclusively
+                // must not flood the UI/log every retry.
+                if message != last_error_message {
+                    last_error_message = message.clone();
+                    events(serde_json::json!({
+                        "type": "error",
+                        "source": source_name,
+                        "stage": stage,
+                        "message": message,
+                    }));
+                }
                 let mut waited = 0;
                 while waited < backoff_ms && !stop.load(Ordering::SeqCst) {
                     std::thread::sleep(std::time::Duration::from_millis(25));
@@ -339,7 +394,30 @@ pub fn run_capture(
 }
 
 fn capture_once(kind: &CaptureKind, ring: &Arc<Ring>, stop: &Arc<AtomicBool>) -> WinResult<()> {
-    let (client, format, pair_start) = open_client(kind)?;
+    // Event-driven capture leaves CPU to a running DAW; if the event
+    // handle cannot be wired, fall back to polling on a fresh client
+    // rather than failing the path.
+    let event_handle = unsafe { CreateEventW(None, false, false, None) }.ok();
+    let (client, format, pair_start, event_handle) = match event_handle {
+        Some(handle) => {
+            let (client, format, pair_start) = open_client(kind, true)?;
+            match unsafe { client.SetEventHandle(handle) } {
+                Ok(()) => (client, format, pair_start, Some(handle)),
+                Err(_) => {
+                    unsafe {
+                        let _ = windows::Win32::Foundation::CloseHandle(handle);
+                    }
+                    drop(client);
+                    let (client, format, pair_start) = open_client(kind, false)?;
+                    (client, format, pair_start, None)
+                }
+            }
+        }
+        None => {
+            let (client, format, pair_start) = open_client(kind, false)?;
+            (client, format, pair_start, None)
+        }
+    };
     unsafe {
         let capture: IAudioCaptureClient = client.GetService()?;
         client.Start()?;
@@ -354,7 +432,12 @@ fn capture_once(kind: &CaptureKind, ring: &Arc<Ring>, stop: &Arc<AtomicBool>) ->
             while !stop.load(Ordering::SeqCst) {
                 let mut packet_frames = capture.GetNextPacketSize()?;
                 if packet_frames == 0 {
-                    std::thread::sleep(std::time::Duration::from_millis(2));
+                    match event_handle {
+                        Some(handle) => {
+                            WaitForSingleObject(handle, 100);
+                        }
+                        None => std::thread::sleep(std::time::Duration::from_millis(5)),
+                    }
                     continue;
                 }
                 while packet_frames > 0 {
@@ -383,6 +466,9 @@ fn capture_once(kind: &CaptureKind, ring: &Arc<Ring>, stop: &Arc<AtomicBool>) ->
             Ok(())
         })();
         let _ = client.Stop();
+        if let Some(handle) = event_handle {
+            let _ = windows::Win32::Foundation::CloseHandle(handle);
+        }
         result
     }
 }
@@ -439,19 +525,20 @@ pub fn list_audio_json() -> serde_json::Value {
                         })
                         .map(|value| format!("{value}"))
                         .unwrap_or_else(|_| id.clone());
-                    let channels = device
+                    let (channels, sample_rate) = device
                         .Activate::<IAudioClient>(CLSCTX_ALL, None)
                         .and_then(|client| client.GetMixFormat())
                         .map(|mix| {
-                            let channels = parse_format(mix).map(|f| f.channels).unwrap_or(2);
+                            let parsed = parse_format(mix);
                             CoTaskMemFree(Some(mix as *const _));
-                            channels
+                            parsed.map(|f| (f.channels, f.sample_rate)).unwrap_or((2, 0))
                         })
-                        .unwrap_or(2);
+                        .unwrap_or((2, 0));
                     out.push(serde_json::json!({
                         "id": id,
                         "name": name,
                         "channels": channels,
+                        "sampleRate": sample_rate,
                         "isDefault": id == default_id,
                     }));
                 }
