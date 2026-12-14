@@ -85,11 +85,15 @@ export const IDLE_ACTIVITY: ActivityState = {
 };
 
 export function powerPlanFor(activity: ActivityState): PowerPlan {
-	const sharing = activity.liveSharing || activity.discordSending;
+	// Any live send (call, live/screen share, Discord sending)
+	// runs the voice + master insert chains and may capture
+	// routed mixer inputs; Discord-only / share-only sending
+	// must not report VST3 as bypassed while the engine runs it.
+	const sending = activity.inCall || activity.liveSharing || activity.discordSending;
 	return {
-		vst3Active: activity.inCall || activity.studioUiVisible || activity.micTestMonitor === true,
-		voiceFxActive: activity.inCall || activity.studioUiVisible || activity.micTestMonitor === true,
-		inputCaptureActive: sharing || activity.studioUiVisible || activity.micTestMonitor === true,
+		vst3Active: sending || activity.studioUiVisible || activity.micTestMonitor === true,
+		voiceFxActive: sending || activity.studioUiVisible || activity.micTestMonitor === true,
+		inputCaptureActive: sending || activity.studioUiVisible || activity.micTestMonitor === true,
 		discordAdapterActive: activity.discordSending,
 		// Visible mixer/settings meters target display rate; the
 		// quality tier caps the actual engine rate (CPU guard) and
@@ -183,8 +187,10 @@ export class ActivityAggregator {
 	private voiceInCall = false;
 	private manualInCall = false;
 	private liveSharing = false;
-	/** Audio share enabled with a designated output (source 'share'). */
-	private shareLiveSharing = false;
+	/** Audio share enabled with a designated output (source 'share').
+	 * Direct-share state only: enabling audio share alone is not
+	 * a live send and must not wake capture/engine by itself. */
+	private shareAudioDirect = false;
 	/** Real screen share live (renderer, source 'screen'). */
 	private screenLiveSharing = false;
 	/** Direct screen-share audio publication live (source 'screen'). */
@@ -201,11 +207,11 @@ export class ActivityAggregator {
 	public get state(): ActivityState {
 		return {
 			inCall: this.voiceInCall || this.manualInCall,
-			liveSharing: this.liveSharing || this.shareLiveSharing || this.screenLiveSharing,
+			liveSharing: this.liveSharing || this.screenLiveSharing,
 			// Audio share (designated output, screen share without
 			// video) is itself direct; screen audio is direct only
 			// while its publication exists.
-			shareAudioDirect: this.shareLiveSharing || this.screenShareAudioDirect,
+			shareAudioDirect: this.shareAudioDirect || this.screenShareAudioDirect,
 			screenShareAudioDirect: this.screenShareAudioDirect,
 			discordSending: this.discordSending || this.manualDiscordSending,
 			studioUiVisible: [...this.uiVisibleBySource.values()].some(Boolean),
@@ -222,7 +228,7 @@ export class ActivityAggregator {
 		if (this.voiceInCall) sources.push('voice-channel');
 		if (this.manualInCall) sources.push('manual-test');
 		if (this.liveSharing) sources.push('live-sharing');
-		if (this.shareLiveSharing) sources.push('audio-share');
+		if (this.shareAudioDirect) sources.push('audio-share');
 		if (this.screenLiveSharing) sources.push('screen-share');
 		if (this.screenShareAudioDirect) sources.push('screen-share-audio-direct');
 		if (this.discordSending) sources.push('discord');
@@ -258,9 +264,17 @@ export class ActivityAggregator {
 				if (report.inCall === false) this.voiceSendMuted = false;
 				break;
 			case 'share':
-				// The audio-share slot owns only its liveSharing flag;
-				// manual test liveSharing stays independent.
-				if (typeof report.liveSharing === 'boolean') this.shareLiveSharing = report.liveSharing;
+				// The audio-share slot owns only its direct flag.
+				// Enabled + designated outside a call / screen share /
+				// Discord send captures nothing and publishes nothing;
+				// the engine starts the designated capture when a
+				// real send goes live. Legacy liveSharing reports
+				// from this source map onto the direct flag.
+				if (typeof report.shareAudioDirect === 'boolean') {
+					this.shareAudioDirect = report.shareAudioDirect;
+				} else if (typeof report.liveSharing === 'boolean') {
+					this.shareAudioDirect = report.liveSharing;
+				}
 				break;
 			case 'screen':
 				// Real screen-share publish state; independent of the
@@ -333,7 +347,7 @@ export class ActivityAggregator {
 		this.voiceInCall = false;
 		this.manualInCall = false;
 		this.liveSharing = false;
-		this.shareLiveSharing = false;
+		this.shareAudioDirect = false;
 		this.screenLiveSharing = false;
 		this.screenShareAudioDirect = false;
 		this.discordSending = false;
