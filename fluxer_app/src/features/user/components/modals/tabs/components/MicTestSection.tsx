@@ -14,6 +14,10 @@ import type React from 'react';
 
 const START_MIC_TEST_DESCRIPTOR = msg({message: 'Start mic test'});
 const STOP_MIC_TEST_DESCRIPTOR = msg({message: 'Stop mic test'});
+const MIC_TEST_RETURN_DELAY_DESCRIPTOR = msg({
+	message:
+		'Mic test return delay: currently {delayMs} ms (intentional monitor delay; capture/engine/output path latency is added on top)',
+});
 
 interface MicTestSectionProps {
 	settings: MicTestSettings;
@@ -21,12 +25,16 @@ interface MicTestSectionProps {
 
 export const MicTestSection: React.FC<MicTestSectionProps> = observer(({settings}) => {
 	const {i18n} = useLingui();
-	const {isTesting, isStarting, level, start, stop} = useMicTest(settings);
+	const {isTesting, isStarting, level, monitorDelayMs, start, stop} = useMicTest(settings);
 	return (
 		<div className={styles.bar} data-active={isTesting ? 'true' : 'false'} data-flx="user.mic-test-section.bar">
 			<div className={styles.meter} data-flx="user.mic-test-section.meter">
 				<AudioLevelMeter level={isTesting ? level : 0} data-flx="user.mic-test-section.audio-level-meter" />
 			</div>
+
+			<p className={styles.delayNote} data-flx="user.mic-test-section.delay-note">
+				{i18n._(MIC_TEST_RETURN_DELAY_DESCRIPTOR, {delayMs: monitorDelayMs})}
+			</p>
 
 			<Button
 				variant={isTesting ? 'secondary' : 'primary'}
