@@ -6,7 +6,6 @@ const SPLASH_STATE_CHANNEL = 'desktop-splash:state';
 const SPLASH_READY_CHANNEL = 'desktop-splash:ready';
 const SPLASH_RETRY_CHANNEL = 'desktop-splash:retry-now';
 const SPLASH_QUIT_CHANNEL = 'desktop-splash:quit';
-const SPLASH_OPEN_DOWNLOAD_CHANNEL = 'desktop-splash:open-download';
 const SPLASH_NETWORK_ONLINE_CHANNEL = 'desktop-splash:network-online';
 const SPLASH_OPEN_LOGS_CHANNEL = 'desktop-splash:open-logs';
 const SPLASH_COPY_DIAGNOSTICS_CHANNEL = 'desktop-splash:copy-diagnostics';
@@ -59,7 +58,6 @@ const DIAGNOSTICS_STATUSES = new Set([
 const DIAGNOSTICS_HIDDEN_STATUSES = new Set([SplashStatus.LAUNCHING, SplashStatus.SHELL_UPDATE_RESTARTING]);
 const ACTION_CHANNELS = new Map([
 	['retry', SPLASH_RETRY_CHANNEL],
-	['download', SPLASH_OPEN_DOWNLOAD_CHANNEL],
 	['quit', SPLASH_QUIT_CHANNEL],
 ]);
 const DEFAULT_STRINGS = Object.freeze({
