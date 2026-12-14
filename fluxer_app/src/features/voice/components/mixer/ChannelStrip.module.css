@@ -21,10 +21,15 @@
 	--strip-accent: var(--brand-primary, #5865f2);
 
 	display: flex;
-	align-items: stretch;
+	/* No omission: every strip section stays in the layout at any panel
+	   height; the whole bank scrolls vertically (all strips together,
+	   master pinned right) instead of hiding inserts/sends/I/O/state. */
+	align-items: flex-start;
 	gap: 0.375rem;
 	overflow-x: auto;
-	overflow-y: hidden;
+	overflow-y: auto;
+	scrollbar-width: thin;
+	overscroll-behavior: contain;
 	padding: 0.375rem 0.125rem 0.5rem;
 	color: var(--strip-text);
 	font-size: 0.75rem;
@@ -33,6 +38,8 @@
 .bankFill {
 	flex: 1;
 	min-height: 0;
+	/* Vertical scroll lives here, inside the panel height limit. */
+	overflow-y: auto;
 }
 
 .bank :focus-visible {
@@ -53,8 +60,10 @@
 }
 
 .stripFill {
-	height: 100%;
-	overflow-y: auto;
+	/* Natural height: the bank scrolls vertically, strips never clip
+	   or omit sections. Fader/meter/solo/mute/name are reached by
+	   scrolling the bank. */
+	height: auto;
 }
 
 .stripNarrow {
@@ -249,6 +258,9 @@
 /* Ten insert slots A-J visible (Pro Tools); chain capacity 16, slots
    11+ reachable by scrolling inside this area, fader stays visible. */
 .insertSlotList {
+	/* 10 slots A-J visible; 11-16 by scrolling this list, and wheel
+	   scroll chains to the bank at the list ends (no overscroll
+	   containment) so the two vertical scrolls coordinate. */
 	max-height: 12.75rem;
 	overflow-y: auto;
 	scrollbar-width: thin;
@@ -1043,3 +1055,12 @@ button.slotEmpty:hover { border-color: var(--status-online, #30d158); color: var
 button.panReadout, button.preampReadout { border: none; background: transparent; color: inherit; font: inherit; cursor: text; padding: 0; }
 .slotRemove { flex: none; width: 1rem; text-align: center; border-radius: 0.25rem; color: var(--strip-muted); font-weight: 700; }
 .slotRemove:hover { background: color-mix(in srgb, var(--status-danger, #ff453a) 25%, transparent); color: var(--status-danger, #ff453a); }
+
+.colorBar { border: none; padding: 0; cursor: pointer; width: 100%; }
+.colorBar:disabled { cursor: default; }
+.colorPalette { display: flex; flex-wrap: wrap; gap: 0.25rem; padding: 0.375rem 0; }
+.colorSwatch { width: 1.25rem; height: 1.25rem; border-radius: 0.3125rem; border: 0.0625rem solid var(--strip-border); cursor: pointer; padding: 0; }
+.offActive { background: #555; color: #fff; border-color: #999; }
+.trackName { width: 100%; background: transparent; border-inline: none; border-bottom: none; color: inherit; font: inherit; cursor: pointer; }
+.renameInput { width: 100%; box-sizing: border-box; margin-top: 0.375rem; padding: 0.25rem; border-radius: 0.3125rem; border: 0.0625rem solid var(--strip-border); background: var(--strip-surface-deep); color: inherit; font: inherit; text-align: center; }
+.typeRow[draggable='true'] { cursor: grab; }
