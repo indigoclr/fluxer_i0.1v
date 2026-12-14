@@ -196,7 +196,6 @@
 .input:disabled,
 .select:disabled,
 .numberInput:disabled,
-.matrixGain:disabled,
 .range:disabled {
 	opacity: 0.5;
 	cursor: not-allowed;
@@ -224,85 +223,13 @@
 	color: var(--text-secondary);
 }
 
-.matrixWrap {
-	overflow-x: auto;
-}
-
-.matrix {
-	border-collapse: collapse;
-	font-size: 0.8125rem;
-}
-
-.matrix th {
-	background-color: var(--background-tertiary);
-	color: var(--text-primary);
-}
-
-.matrix th,
-.matrix td {
-	border: 0.0625rem solid var(--studio-border);
-	padding: var(--spacing-1) var(--spacing-1-5);
-	text-align: left;
-	vertical-align: middle;
-}
-
-.matrixGain {
-	width: 4rem;
-	padding: var(--spacing-1);
-	box-sizing: border-box;
-	border-radius: var(--radius-sm);
-	border: 0.0625rem solid var(--studio-border);
-	background-color: var(--studio-input-background);
-	color: var(--text-primary);
-}
-
-.matrixRoute {
-	display: flex;
-	flex-wrap: wrap;
-	align-items: center;
-	gap: var(--spacing-1);
-}
-
-.matrixRoute + .matrixRoute {
-	margin-top: var(--spacing-1);
-}
-
-.matrixBadge {
-	display: inline-block;
-	padding: 0 var(--spacing-1);
-	border: 0.0625rem solid var(--studio-border);
-	border-radius: var(--radius-sm);
-	background-color: var(--studio-surface);
-	color: var(--text-primary);
-	font-size: 0.75rem;
-	font-weight: 600;
-	white-space: nowrap;
-}
-
-.matrixMuteBtn {
-	padding: 0 var(--spacing-1);
-	border: 0.0625rem solid var(--studio-border);
-	border-radius: var(--radius-sm);
-	background-color: var(--studio-surface);
-	color: var(--text-primary);
-	font-size: 0.75rem;
-	font-weight: 600;
-	cursor: pointer;
-	white-space: nowrap;
-}
-
-.matrixMuteBtn[aria-pressed='true'] {
-	background-color: var(--studio-selected-background);
-}
-
 .meter {
 	width: 12rem;
 }
 
 .input:focus,
 .select:focus,
-.numberInput:focus,
-.matrixGain:focus {
+.numberInput:focus {
 	border-color: var(--background-modifier-accent-focus, var(--studio-focus));
 }
 
@@ -311,8 +238,6 @@
 .select:focus-visible,
 .numberInput:focus-visible,
 .range:focus-visible,
-.matrixGain:focus-visible,
-.matrixMuteBtn:focus-visible,
 .checkLabel input:focus-visible,
 .card:focus-visible {
 	outline: 0.125rem solid var(--studio-focus);
@@ -541,19 +466,8 @@
 	.select:focus-visible,
 	.numberInput:focus-visible,
 	.range:focus-visible,
-	.matrixGain:focus-visible,
 	.checkLabel input:focus-visible,
 	.card:focus-visible {
 		outline-color: Highlight;
 	}
 }
-
-/* Fine UI unification: theme scrollbar for the routing matrix scroller. */
-.matrixWrap {
-	scrollbar-color: var(--scrollbar-thumb-bg) var(--scrollbar-track-bg);
-	overscroll-behavior: contain;
-}
-.matrixWrap::-webkit-scrollbar { width: 1rem; height: 1rem; }
-.matrixWrap::-webkit-scrollbar-thumb { background-color: var(--scrollbar-thumb-bg); min-height: 2.5rem; border: 0.25rem solid transparent; background-clip: padding-box; border-radius: var(--radius-lg); }
-.matrixWrap::-webkit-scrollbar-thumb:hover { background-color: var(--scrollbar-thumb-bg-hover); }
-.matrixWrap::-webkit-scrollbar-track { background-color: var(--scrollbar-track-bg); border: 0.25rem solid transparent; background-clip: padding-box; border-radius: var(--radius-lg); }
