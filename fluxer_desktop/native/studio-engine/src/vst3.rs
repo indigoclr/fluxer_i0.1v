@@ -43,15 +43,26 @@ impl LoadedPlugin {
         }
     }
 
-    pub fn open_editor(&mut self) -> Result<(), String> {
+    pub fn open_editor(&mut self, always_on_top: bool, position: Option<(i32, i32)>) -> Result<(), String> {
         #[cfg(windows)]
         {
-            self.inner.open_editor()
+            self.inner.open_editor(always_on_top, position)
         }
         #[cfg(not(windows))]
         {
+            let _ = (always_on_top, position);
             Err("VST3 editor unsupported on this platform".into())
         }
+    }
+    pub fn close_editor(&mut self) {
+        #[cfg(windows)]
+        self.inner.close_editor();
+    }
+    pub fn set_always_on_top(&mut self, always_on_top: bool) {
+        #[cfg(windows)]
+        self.inner.set_always_on_top(always_on_top);
+        #[cfg(not(windows))]
+        let _ = always_on_top;
     }
 }
 
