@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 /**
- * Studio UI state (mixer open, guide seen, Discord layout) lives in
+ * Studio UI state (mixer open, Discord layout) lives in
  * the portable profile (`settings.uiState`), not only in
  * localStorage: moving the portable folder keeps the layout, and
  * localStorage is just the synchronous startup cache/mirror.
@@ -12,7 +12,6 @@
 
 export interface StudioUiState {
 	mixerOpen?: boolean;
-	studioSeen?: boolean;
 	discordCollapsedCategories?: Array<string>;
 	discordDetailsOpen?: Record<string, boolean>;
 }
@@ -46,9 +45,6 @@ function readLocalMigration(): StudioUiState {
 		const storage = window.localStorage;
 		if (storage.getItem('fluxer-studio-mixer-open') != null) {
 			migrated.mixerOpen = storage.getItem('fluxer-studio-mixer-open') === '1';
-		}
-		if (storage.getItem('fluxer-studio-tab-seen') != null) {
-			migrated.studioSeen = storage.getItem('fluxer-studio-tab-seen') === '1';
 		}
 		const collapsed = storage.getItem('fluxer-discord-collapsed-categories');
 		if (collapsed != null) {
@@ -117,12 +113,6 @@ export function loadStudioUiState(): Promise<StudioUiState> {
 export function getStudioUiState(): StudioUiState | null {
 	void loadStudioUiState();
 	return cached;
-}
-
-export function subscribeStudioUiState(listener: (state: StudioUiState) => void): () => void {
-	listeners.add(listener);
-	void loadStudioUiState();
-	return () => listeners.delete(listener);
 }
 
 function scheduleWrite(): void {
