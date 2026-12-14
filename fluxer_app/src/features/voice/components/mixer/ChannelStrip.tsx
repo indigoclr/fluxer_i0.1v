@@ -1053,48 +1053,369 @@ export const TRACK_COLORS = ['#2fbfa5','#4a90d9','#9b6dd6','#d94a7a','#d94a4a','
 
 
 
-// Compact built-in parameter editor shown in the mixer (Pro Tools
-// plug-in window equivalent). Full explanations live in Settings only.
-function ParamRange(props: {label: string; value: number; min: number; max: number; step: number; unit?: string; disabled?: boolean; taper?: 'log'|'fine'; defaultValue?: number; onChange: (v: number) => void}) {
-	const log = props.taper === 'log' && props.min > 0;
-	const toPos = (v:number)=> log ? Math.log(clamp(v,props.min,props.max)/props.min)/Math.log(props.max/props.min) : props.taper==='fine' ? 0.5+Math.sign(v)*Math.sqrt(Math.abs(v)/Math.max(Math.abs(props.min),props.max))/2 : (v-props.min)/(props.max-props.min);
-	const fromPos=(pos:number)=>{ if(log) return props.min*Math.pow(props.max/props.min,pos); if(props.taper==='fine'){const d=(pos-0.5)*2; return Math.sign(d)*d*d*Math.max(Math.abs(props.min),props.max);} return props.min+pos*(props.max-props.min); };
-	const reset=()=>{ if(props.defaultValue!=null) props.onChange(props.defaultValue); };
+// Compact built-in parameter editor shown in the mixer popover.
+// Functional layout reference: EQ III / Dyn III style dynamic graph +
+// rotary knobs. All drawing is original; no Avid assets, icons or
+// trade dress. DSP parameters, ranges and defaults are unchanged.
+// Wheel adjustment and modifier fine-drag stay abolished (user
+// decision): knobs turn by plain vertical drag, keyboard, or numeric
+// entry; Alt-click / double-click resets to the default.
+type ParamKnobProps = {
+	label: string;
+	value: number;
+	min: number;
+	max: number;
+	step: number;
+	unit?: string;
+	disabled?: boolean;
+	taper?: 'log' | 'log0' | 'fine';
+	defaultValue?: number;
+	accent?: string;
+	onChange: (v: number) => void;
+};
+function knobPos(p: ParamKnobProps, v: number): number {
+	const c = clamp(v, p.min, p.max);
+	if (p.taper === 'log' && p.min > 0) return Math.log(c / p.min) / Math.log(p.max / p.min);
+	if (p.taper === 'log0') return Math.log1p(c - p.min) / Math.log1p(p.max - p.min);
+	if (p.taper === 'fine') {
+		// Asymmetric-safe: 0 sits at centre, both ends reachable.
+		return c >= 0 ? 0.5 + 0.5 * Math.sqrt(c / (p.max || 1)) : 0.5 - 0.5 * Math.sqrt(c / (p.min || -1));
+	}
+	return (c - p.min) / (p.max - p.min);
+}
+function knobValue(p: ParamKnobProps, pos: number): number {
+	const t = clamp(pos, 0, 1);
+	let v: number;
+	if (p.taper === 'log' && p.min > 0) v = p.min * Math.pow(p.max / p.min, t);
+	else if (p.taper === 'log0') v = p.min + Math.expm1(t * Math.log1p(p.max - p.min));
+	else if (p.taper === 'fine') {
+		const d = (t - 0.5) * 2;
+		v = d >= 0 ? d * d * p.max : d * d * p.min;
+	} else v = p.min + t * (p.max - p.min);
+	// Snap to the parameter step so drags land on musical values.
+	const snapped = Math.round(v / p.step) * p.step;
+	return clamp(Number(snapped.toFixed(4)), p.min, p.max);
+}
+function formatKnobValue(p: ParamKnobProps): string {
+	const v = p.value;
+	if (p.unit === 'Hz') return v >= 1000 ? `${(v / 1000).toFixed(v >= 10000 ? 1 : 2)}k` : `${Math.round(v)}`;
+	if (p.unit === 'ms') return v < 10 ? v.toFixed(1) : `${Math.round(v)}`;
+	if (p.unit === ':1') return v.toFixed(1);
+	return Number.isInteger(p.step) ? `${Math.round(v)}` : v.toFixed(1);
+}
+function ParamKnob(props: ParamKnobProps) {
+	const pos = knobPos(props, props.value);
+	const angle = -135 + pos * 270;
+	const reset = () => {
+		if (props.defaultValue != null && !props.disabled) props.onChange(props.defaultValue);
+	};
+	const onPointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
+		if (props.disabled) return;
+		if (e.altKey) {reset(); return;}
+		e.preventDefault();
+		const el = e.currentTarget;
+		el.setPointerCapture(e.pointerId);
+		el.focus();
+		const startY = e.clientY;
+		const startPos = pos;
+		const move = (ev: PointerEvent) => {
+			// Plain vertical drag: 160px of travel = full range.
+			props.onChange(knobValue(props, startPos + (startY - ev.clientY) / 160));
+		};
+		const up = () => {
+			window.removeEventListener('pointermove', move);
+			window.removeEventListener('pointerup', up);
+		};
+		window.addEventListener('pointermove', move);
+		window.addEventListener('pointerup', up);
+	};
+	const onKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
+		if (props.disabled) return;
+		const delta = e.key === 'ArrowUp' || e.key === 'ArrowRight' ? 0.01
+			: e.key === 'ArrowDown' || e.key === 'ArrowLeft' ? -0.01
+			: e.key === 'PageUp' ? 0.1 : e.key === 'PageDown' ? -0.1 : null;
+		if (delta != null) {e.preventDefault(); e.stopPropagation(); props.onChange(knobValue(props, pos + delta));}
+		else if (e.key === 'Home') {e.preventDefault(); e.stopPropagation(); props.onChange(props.min);}
+		else if (e.key === 'End') {e.preventDefault(); e.stopPropagation(); props.onChange(props.max);}
+	};
+	// Arc showing the value sweep (Dyn III style indicator ring).
+	const r = 19;
+	const arc = (from: number, to: number) => {
+		const a0 = ((from - 90) * Math.PI) / 180;
+		const a1 = ((to - 90) * Math.PI) / 180;
+		return `M${24 + r * Math.cos(a0)},${24 + r * Math.sin(a0)} A${r},${r} 0 ${to - from > 180 ? 1 : 0} 1 ${24 + r * Math.cos(a1)},${24 + r * Math.sin(a1)}`;
+	};
 	return (
-		<label className={styles.paramRow}>
-			<span className={styles.paramLabel}>{props.label}</span>
-			<input type="range" className={styles.paramRange} aria-label={props.label} min={0} max={1000} step={1} value={Math.round(toPos(props.value)*1000)} disabled={props.disabled}
-				onChange={(e) => props.onChange(clamp(fromPos(Number(e.target.value)/1000), props.min, props.max))}
-				onClick={(e)=>{if(e.altKey) reset();}} onDoubleClick={reset} />
-			<input className={styles.paramValue} aria-label={`${props.label} value`} type="number" min={props.min} max={props.max} step={props.step} value={Number(props.value.toFixed(2))} disabled={props.disabled} onChange={(e)=>{const v=Number(e.target.value); if(Number.isFinite(v)) props.onChange(clamp(v,props.min,props.max));}} />
-			<span className={styles.paramUnit}>{props.unit ?? ''}</span>
-		</label>
+		<div className={clsx(styles.knobCell, props.disabled && styles.knobDisabled)}>
+			<div
+				className={styles.knob}
+				role="slider"
+				tabIndex={props.disabled ? -1 : 0}
+				aria-label={props.label}
+				aria-valuemin={props.min}
+				aria-valuemax={props.max}
+				aria-valuenow={Number(props.value.toFixed(2))}
+				aria-valuetext={`${formatKnobValue(props)}${props.unit ?? ''}`}
+				aria-disabled={props.disabled || undefined}
+				title={`${props.label}（上下ドラッグ／矢印キー、Altクリックで既定値）`}
+				onPointerDown={onPointerDown}
+				onKeyDown={onKeyDown}
+				onDoubleClick={reset}
+				data-flx="voice.mixer.strip.param-knob"
+			>
+				<svg viewBox="0 0 48 48" className={styles.knobSvg} aria-hidden="true">
+					<path d={arc(-135, 135)} className={styles.knobArcTrack} />
+					{pos > 0.004 && <path d={arc(-135, angle)} className={styles.knobArc} style={props.accent ? {stroke: props.accent} : undefined} />}
+					<circle cx="24" cy="24" r="15" className={styles.knobBody} />
+					<line x1="24" y1="24" x2={24 + 11 * Math.sin((angle * Math.PI) / 180)} y2={24 - 11 * Math.cos((angle * Math.PI) / 180)} className={styles.knobPointer} />
+				</svg>
+			</div>
+			<span className={styles.knobLabel}>{props.label}</span>
+			<span className={styles.knobValueRow}>
+				<input
+					className={styles.knobValue}
+					aria-label={`${props.label} value`}
+					type="number"
+					min={props.min}
+					max={props.max}
+					step={props.step}
+					value={Number(props.value.toFixed(2))}
+					disabled={props.disabled}
+					onChange={(e) => {
+						const v = Number(e.target.value);
+						if (Number.isFinite(v)) props.onChange(clamp(v, props.min, props.max));
+					}}
+				/>
+				<span className={styles.knobUnit}>{props.unit ?? ''}</span>
+			</span>
+		</div>
 	);
 }
-function BuiltinHero(props:{kind:BuiltinInsertKind; params:Record<string,number|boolean>; gr?:{grDb:number;clip:boolean;upwardGainDb?:number;gateOpen?:boolean}; onParam:(k:string,v:number|boolean)=>void}) {
-	const num=(k:string,f:number)=>typeof props.params[k]==='number'?props.params[k] as number:f;
-	const W=260,H=110; let path=''; const pts:Array<[number,number]>=[];
-	if(props.kind==='eq'){ for(let i=0;i<=52;i++){const f=20*Math.pow(1000,i/52); let g=num('outputTrimDb',0); for(const sec of [1,2,3]){ if(props.params[`section${sec}Enabled`]!==true) continue; const type=num(`section${sec}Type`,1), fc=num(`section${sec}Freq`,1000), q=num(`section${sec}Q`,0.707), slope=num(`section${sec}Slope`,12); if(type===1) g+=num(`section${sec}GainDb`,0)*Math.exp(-Math.pow(Math.log2(f/fc)*Math.sqrt(q),2)); else if(type===0 && f<fc) g-=slope*Math.log2(fc/f); else if(type===2 && f>fc) g-=slope*Math.log2(f/fc);} pts.push([i/52*W,H/2-clamp(g,-18,18)/18*(H/2-4)]);} }
-	else if(props.kind==='compressor'){ const thr=num('thresholdDb',-18),ratio=num('ratio',3),knee=num('kneeDb',6),mk=num('makeupDb',0); for(let i=0;i<=52;i++){const inp=-60+i/52*60; let out=inp< thr-knee/2?inp:inp>thr+knee/2?thr+(inp-thr)/ratio:inp-(1-1/ratio)*Math.pow(inp-(thr-knee/2),2)/(2*Math.max(knee,0.1)); pts.push([i/52*W,H-(clamp(out+mk,-60,6)+60)/66*H]);} }
-	else if(props.kind==='limiter'){ const ceil=num('ceilingDb',-1),up=num('upwardThresholdDb',-24),boost=num('upwardMaxBoostDb',0); for(let i=0;i<=52;i++){const inp=-60+i/52*60; const lifted=inp<up?inp+Math.min(boost,(up-inp)*0.5):inp; pts.push([i/52*W,H-(clamp(Math.min(lifted,ceil),-60,6)+60)/66*H]);} }
-	else { const thr=num('thresholdDb',-45),range=num('rangeDb',-60); for(let i=0;i<=52;i++){const inp=-90+i/52*90; const out=inp>=thr?inp:Math.max(inp+range,thr+range); pts.push([i/52*W,H-(clamp(out,-90,0)+90)/90*H]);} }
-	path=pts.map((p,i)=>`${i?'L':'M'}${p[0].toFixed(1)},${p[1].toFixed(1)}`).join(' ');
-	const grDb=props.gr?Math.abs(Math.min(0,props.gr.grDb)):null;
-	return <div className={styles.paramHero}>
-		<svg viewBox={`0 0 ${W} ${H}`} className={styles.paramGraph} role="img" aria-label={`${props.kind} graph`}>
-			<line x1="0" y1={H/2} x2={W} y2={H/2} className={styles.paramGrid}/><path d={path} className={styles.paramCurve}/>
-			{props.kind==='eq' && [1,2,3].map(sec=>{const f=num(`section${sec}Freq`,1000),type=num(`section${sec}Type`,1),g=type===1?num(`section${sec}GainDb`,0):0; const x=Math.log(f/20)/Math.log(1000)*W,y=H/2-clamp(g,-18,18)/18*(H/2-4); return <circle key={sec} cx={x} cy={y} r="7" className={styles.paramHandle} tabIndex={0} aria-label={`EQ ${sec} handle`}
-				onPointerDown={(e)=>{const el=e.currentTarget; el.setPointerCapture(e.pointerId); const move=(ev:PointerEvent)=>{const r=(el.ownerSVGElement as SVGSVGElement).getBoundingClientRect(); const px=clamp((ev.clientX-r.left)/r.width,0,1),py=clamp((ev.clientY-r.top)/r.height,0,1); props.onParam(`section${sec}Freq`,20*Math.pow(1000,px)); if(type===1) props.onParam(`section${sec}GainDb`,clamp((0.5-py)*36,-15,15));}; const up=()=>{window.removeEventListener('pointermove',move);window.removeEventListener('pointerup',up);}; window.addEventListener('pointermove',move);window.addEventListener('pointerup',up);}}/>;})}
-			{props.kind==='gate' && <rect x="0" y={H-(num('thresholdDb',-45)+90)/90*H} width={W} height={Math.max(3,3/90*H)} className={styles.paramBand}/>}
-			{props.kind==='limiter' && <line x1="0" y1={H-(num('ceilingDb',-1)+60)/66*H} x2={W} y2={H-(num('ceilingDb',-1)+60)/66*H} className={styles.paramCeiling}/>}
-		</svg>
-		<div className={styles.paramMeters}>
-			<span>GR {grDb==null?'—':`-${grDb.toFixed(1)}dB`}</span>
-			{props.kind==='limiter' && <span>Up {props.gr?.upwardGainDb==null?'—':`+${props.gr.upwardGainDb.toFixed(1)}dB`}</span>}
-			{props.kind==='limiter' && <span className={props.gr?.clip?styles.paramClip:undefined}>CLIP</span>}
-			{props.kind==='gate' && <span>{props.gr?.gateOpen==null?'○':props.gr.gateOpen?'● OPEN':'○ CLOSED'}</span>}
+function KnobRow(props: {children: ReactNode}) {
+	return <div className={styles.knobRow}>{props.children}</div>;
+}
+
+const EQ_SECTION_COLORS = ['#4ab6c9', '#f5c518', '#d94a7a'] as const;
+
+function BuiltinHero(props: {
+	kind: BuiltinInsertKind;
+	params: Record<string, number | boolean>;
+	gr?: {grDb: number; clip: boolean; upwardGainDb?: number; gateOpen?: boolean};
+	selectedSection?: number;
+	onSelectSection?: (section: number) => void;
+	onParam: (k: string, v: number | boolean) => void;
+}) {
+	const num = (k: string, f: number) => (typeof props.params[k] === 'number' ? (props.params[k] as number) : f);
+	const W = 320;
+	const H = 132;
+	const pts: Array<[number, number]> = [];
+	// Axis mapping per kind (input dB -> x, output dB -> y).
+	const dyn = props.kind === 'gate' ? {lo: -90, hi: 0} : {lo: -60, hi: 6};
+	const dynX = (db: number) => ((db - dyn.lo) / (dyn.hi - dyn.lo)) * W;
+	const dynY = (db: number) => H - ((clamp(db, dyn.lo, dyn.hi) - dyn.lo) / (dyn.hi - dyn.lo)) * H;
+	if (props.kind === 'eq') {
+		for (let i = 0; i <= 80; i++) {
+			const f = 20 * Math.pow(1000, i / 80);
+			let g = num('outputTrimDb', 0);
+			for (const sec of [1, 2, 3]) {
+				if (props.params[`section${sec}Enabled`] !== true) continue;
+				const type = num(`section${sec}Type`, 1);
+				const fc = num(`section${sec}Freq`, 1000);
+				const q = num(`section${sec}Q`, 0.707);
+				const slope = num(`section${sec}Slope`, 12);
+				if (type === 1) g += num(`section${sec}GainDb`, 0) * Math.exp(-Math.pow(Math.log2(f / fc) * Math.sqrt(q), 2));
+				else if (type === 0 && f < fc) g -= slope * Math.log2(fc / f);
+				else if (type === 2 && f > fc) g -= slope * Math.log2(f / fc);
+			}
+			pts.push([(i / 80) * W, H / 2 - (clamp(g, -18, 18) / 18) * (H / 2 - 6)]);
+		}
+	} else if (props.kind === 'compressor') {
+		const thr = num('thresholdDb', -18);
+		const ratio = num('ratio', 3);
+		const knee = num('kneeDb', 6);
+		const mk = num('makeupDb', 0);
+		for (let i = 0; i <= 80; i++) {
+			const inp = dyn.lo + (i / 80) * (dyn.hi - dyn.lo);
+			const out = inp < thr - knee / 2 ? inp
+				: inp > thr + knee / 2 ? thr + (inp - thr) / ratio
+				: inp - ((1 - 1 / ratio) * Math.pow(inp - (thr - knee / 2), 2)) / (2 * Math.max(knee, 0.1));
+			pts.push([dynX(inp), dynY(out + mk)]);
+		}
+	} else if (props.kind === 'limiter') {
+		const ceil = num('ceilingDb', -1);
+		const thr = num('thresholdDb', -3);
+		const up = num('upwardThresholdDb', -24);
+		const boost = num('upwardMaxBoostDb', 0);
+		for (let i = 0; i <= 80; i++) {
+			const inp = dyn.lo + (i / 80) * (dyn.hi - dyn.lo);
+			const lifted = inp < up ? inp + Math.min(boost, (up - inp) * 0.5) : inp;
+			// Above threshold the curve bends into the ceiling.
+			const limited = lifted > thr ? thr + (ceil - thr) * (1 - Math.exp(-(lifted - thr) / Math.max(ceil - thr, 0.1))) : lifted;
+			pts.push([dynX(inp), dynY(Math.min(limited, ceil))]);
+		}
+	} else {
+		const thr = num('thresholdDb', -45);
+		const range = num('rangeDb', -60);
+		for (let i = 0; i <= 80; i++) {
+			const inp = dyn.lo + (i / 80) * (dyn.hi - dyn.lo);
+			const out = inp >= thr ? inp : Math.max(inp + range, thr + range);
+			pts.push([dynX(inp), dynY(out)]);
+		}
+	}
+	const path = pts.map((p, i) => `${i ? 'L' : 'M'}${p[0].toFixed(1)},${p[1].toFixed(1)}`).join(' ');
+	const fillPath = props.kind === 'eq' ? `${path} L${W},${H / 2} L0,${H / 2} Z` : `${path} L${W},${H} L0,${H} Z`;
+	const grDb = props.gr ? Math.abs(Math.min(0, props.gr.grDb)) : null;
+	const grScale = props.kind === 'gate' ? 60 : 24;
+	// Draggable graph markers: dynamics threshold / limiter ceiling.
+	const graphDrag = (apply: (db: number) => void) => (e: ReactPointerEvent<SVGCircleElement>) => {
+		const el = e.currentTarget;
+		el.setPointerCapture(e.pointerId);
+		const move = (ev: PointerEvent) => {
+			const r = (el.ownerSVGElement as SVGSVGElement).getBoundingClientRect();
+			const px = clamp((ev.clientX - r.left) / r.width, 0, 1);
+			apply(dyn.lo + px * (dyn.hi - dyn.lo));
+		};
+		const up = () => {
+			window.removeEventListener('pointermove', move);
+			window.removeEventListener('pointerup', up);
+		};
+		window.addEventListener('pointermove', move);
+		window.addEventListener('pointerup', up);
+	};
+	const thrDb = props.kind === 'limiter' ? num('ceilingDb', -1) : num('thresholdDb', props.kind === 'gate' ? -45 : -18);
+	return (
+		<div className={styles.paramHero}>
+			<svg viewBox={`0 0 ${W} ${H}`} className={styles.paramGraph} role="img" aria-label={`${props.kind} graph`}>
+				{props.kind === 'eq' ? (
+					<>
+						{[50, 100, 200, 500, 1000, 2000, 5000, 10000].map((f) => (
+							<line key={f} x1={(Math.log(f / 20) / Math.log(1000)) * W} y1="0" x2={(Math.log(f / 20) / Math.log(1000)) * W} y2={H} className={styles.paramGrid} />
+						))}
+						{[-12, -6, 6, 12].map((g) => (
+							<line key={g} x1="0" y1={H / 2 - (g / 18) * (H / 2 - 6)} x2={W} y2={H / 2 - (g / 18) * (H / 2 - 6)} className={styles.paramGrid} />
+						))}
+						<line x1="0" y1={H / 2} x2={W} y2={H / 2} className={styles.paramZero} />
+					</>
+				) : (
+					<>
+						{[0.25, 0.5, 0.75].map((t) => (
+							<line key={t} x1={t * W} y1="0" x2={t * W} y2={H} className={styles.paramGrid} />
+						))}
+						{[0.25, 0.5, 0.75].map((t) => (
+							<line key={t} x1="0" y1={t * H} x2={W} y2={t * H} className={styles.paramGrid} />
+						))}
+						<line x1={dynX(dyn.lo)} y1={dynY(dyn.lo)} x2={dynX(dyn.hi)} y2={dynY(dyn.hi)} className={styles.paramUnity} />
+					</>
+				)}
+				{props.kind === 'compressor' && num('kneeDb', 6) > 0 && (
+					<rect x={dynX(num('thresholdDb', -18) - num('kneeDb', 6) / 2)} y="0" width={Math.max(0, dynX(num('thresholdDb', -18) + num('kneeDb', 6) / 2) - dynX(num('thresholdDb', -18) - num('kneeDb', 6) / 2))} height={H} className={styles.paramBand} />
+				)}
+				{props.kind === 'gate' && (
+					<rect x={dynX(num('thresholdDb', -45) - 3)} y="0" width={Math.max(2, dynX(num('thresholdDb', -45)) - dynX(num('thresholdDb', -45) - 3))} height={H} className={styles.paramBand} />
+				)}
+				{props.kind === 'limiter' && num('upwardMaxBoostDb', 0) > 0 && (
+					<rect x="0" y="0" width={dynX(num('upwardThresholdDb', -24))} height={H} className={styles.paramUpBand} />
+				)}
+				<path d={fillPath} className={styles.paramFill} />
+				<path d={path} className={styles.paramCurve} />
+				{props.kind === 'limiter' && <line x1="0" y1={dynY(num('ceilingDb', -1))} x2={W} y2={dynY(num('ceilingDb', -1))} className={styles.paramCeiling} />}
+				{props.kind === 'eq' &&
+					[1, 2, 3].map((sec) => {
+						const f = num(`section${sec}Freq`, 1000);
+						const type = num(`section${sec}Type`, 1);
+						const enabled = props.params[`section${sec}Enabled`] === true;
+						const g = type === 1 ? num(`section${sec}GainDb`, 0) : 0;
+						const x = (Math.log(clamp(f, 20, 20000) / 20) / Math.log(1000)) * W;
+						const y = H / 2 - (clamp(g, -18, 18) / 18) * (H / 2 - 6);
+						const selected = props.selectedSection === sec;
+						return (
+							<g key={sec} className={clsx(styles.paramHandleGroup, !enabled && styles.paramHandleOff)}>
+								<circle
+									cx={x}
+									cy={y}
+									r={selected ? 10 : 8}
+									className={styles.paramHandle}
+									style={{fill: EQ_SECTION_COLORS[sec - 1]}}
+									tabIndex={0}
+									role="slider"
+									aria-label={`EQ ${sec} handle（左右で周波数、上下でゲイン）`}
+									aria-valuetext={`${Math.round(f)}Hz${type === 1 ? ` ${g.toFixed(1)}dB` : ''}`}
+									onFocus={() => props.onSelectSection?.(sec)}
+									onKeyDown={(e) => {
+										const stepF = e.key === 'ArrowRight' ? 1.06 : e.key === 'ArrowLeft' ? 1 / 1.06 : null;
+										if (stepF != null) {e.preventDefault(); e.stopPropagation(); props.onParam(`section${sec}Freq`, clamp(f * stepF, 20, 20000));}
+										else if (type === 1 && (e.key === 'ArrowUp' || e.key === 'ArrowDown')) {
+											e.preventDefault(); e.stopPropagation();
+											props.onParam(`section${sec}GainDb`, clamp(g + (e.key === 'ArrowUp' ? 0.5 : -0.5), -15, 15));
+										}
+									}}
+									onPointerDown={(e) => {
+										props.onSelectSection?.(sec);
+										const el = e.currentTarget;
+										el.setPointerCapture(e.pointerId);
+										const move = (ev: PointerEvent) => {
+											const r = (el.ownerSVGElement as SVGSVGElement).getBoundingClientRect();
+											const px = clamp((ev.clientX - r.left) / r.width, 0, 1);
+											const py = clamp((ev.clientY - r.top) / r.height, 0, 1);
+											props.onParam(`section${sec}Freq`, Math.round(20 * Math.pow(1000, px)));
+											if (type === 1) props.onParam(`section${sec}GainDb`, clamp(Number(((0.5 - py) * 36).toFixed(1)), -15, 15));
+										};
+										const up = () => {
+											window.removeEventListener('pointermove', move);
+											window.removeEventListener('pointerup', up);
+										};
+										window.addEventListener('pointermove', move);
+										window.addEventListener('pointerup', up);
+									}}
+								/>
+								<text x={x} y={y + 3} className={styles.paramHandleText}>{sec}</text>
+							</g>
+						);
+					})}
+				{props.kind !== 'eq' && (
+					<circle
+						cx={dynX(thrDb)}
+						cy={dynY(thrDb)}
+						r="8"
+						className={styles.paramHandle}
+						tabIndex={0}
+						role="slider"
+						aria-label={props.kind === 'limiter' ? 'Ceiling handle（左右でシーリング）' : 'Threshold handle（左右でしきい値）'}
+						aria-valuetext={`${thrDb.toFixed(1)}dB`}
+						onKeyDown={(e) => {
+							if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+							e.preventDefault(); e.stopPropagation();
+							const next = clamp(thrDb + (e.key === 'ArrowRight' ? 0.5 : -0.5), props.kind === 'gate' ? -90 : props.kind === 'limiter' ? -12 : -60, 0);
+							props.onParam(props.kind === 'limiter' ? 'ceilingDb' : 'thresholdDb', Number(next.toFixed(1)));
+						}}
+						onPointerDown={graphDrag((db) => {
+							if (props.kind === 'limiter') props.onParam('ceilingDb', clamp(Number(db.toFixed(1)), -12, 0));
+							else props.onParam('thresholdDb', clamp(Number(db.toFixed(1)), props.kind === 'gate' ? -90 : -60, 0));
+						})}
+					/>
+				)}
+			</svg>
+			<div className={styles.paramAxis} aria-hidden="true">
+				{props.kind === 'eq' ? <span>20</span> : <span>{dyn.lo}dB</span>}
+				{props.kind === 'eq' ? <span>100</span> : <span>IN →</span>}
+				{props.kind === 'eq' ? <span>1k</span> : <span>{props.kind === 'gate' ? '-45' : '-30'}</span>}
+				{props.kind === 'eq' ? <span>10k</span> : <span>OUT ↑</span>}
+				{props.kind === 'eq' ? <span>20kHz</span> : <span>0dB</span>}
+			</div>
+			{props.kind !== 'eq' && (
+				<div className={styles.paramMeters}>
+					<span className={styles.paramGrLabel}>GR</span>
+					<span className={styles.paramGrTrack} role="meter" aria-label="Gain reduction" aria-valuemin={-grScale} aria-valuemax={0} aria-valuenow={grDb == null ? 0 : -Number(grDb.toFixed(1))}>
+						<span className={styles.paramGrFill} style={{width: `${grDb == null ? 0 : clamp((grDb / grScale) * 100, 0, 100)}%`}} />
+					</span>
+					<span>{grDb == null ? '—' : `-${grDb.toFixed(1)}dB`}</span>
+					{props.kind === 'limiter' && <span>Up {props.gr?.upwardGainDb == null ? '—' : `+${props.gr.upwardGainDb.toFixed(1)}dB`}</span>}
+					{props.kind === 'limiter' && <span className={props.gr?.clip ? styles.paramClip : undefined}>CLIP</span>}
+					{props.kind === 'gate' && <span className={props.gr?.gateOpen ? styles.paramGateOpen : undefined}>{props.gr?.gateOpen == null ? '○' : props.gr.gateOpen ? '● OPEN' : '○ CLOSED'}</span>}
+				</div>
+			)}
 		</div>
-	</div>;
+	);
 }
 
 function BuiltinParamEditor(props: {
@@ -1110,74 +1431,99 @@ function BuiltinParamEditor(props: {
 	};
 	const bool = (key: string, fallback: boolean) => (typeof params[key] === 'boolean' ? (params[key] as boolean) : fallback);
 	const set = props.onParam;
+	const [selectedSection, setSelectedSection] = useState(2);
 	if (props.kind === 'eq') {
 		const defaults = [{type: 0, enabled: false, freq: 80}, {type: 1, enabled: true, freq: 1000}, {type: 2, enabled: false, freq: 18000}] as const;
+		const section = selectedSection;
+		const d = defaults[section - 1] as (typeof defaults)[number];
+		const type = Math.round(num(`section${section}Type`, d.type));
+		const enabled = bool(`section${section}Enabled`, d.enabled);
+		const accent = EQ_SECTION_COLORS[section - 1];
 		return (
-			<div className={styles.paramEditor}><BuiltinHero kind={props.kind} params={params} gr={props.gr} onParam={set} />
-				{[1, 2, 3].map((section) => {
-					const d = defaults[section - 1] as (typeof defaults)[number];
-					const type = Math.round(num(`section${section}Type`, d.type));
-					const enabled = bool(`section${section}Enabled`, d.enabled);
-					return (
-						<div key={section} className={styles.paramSection}>
-							<div className={styles.popoverRow}>
-								<label className={styles.popoverCheck}>
-									<input type="checkbox" checked={enabled} onChange={(e) => set(`section${section}Enabled`, e.target.checked)} />
-									{section}
-								</label>
-								<select className={styles.miniSelect} aria-label={`EQ ${section} type`} value={type} disabled={!enabled}
-									onChange={(e) => set(`section${section}Type`, Number(e.target.value))}>
-									<option value={0}>HP</option><option value={1}>Peak</option><option value={2}>LP</option>
-								</select>
-								{type !== 1 && (
-									<select className={styles.miniSelect} aria-label={`EQ ${section} slope`} value={num(`section${section}Slope`, 12) >= 24 ? 24 : 12} disabled={!enabled}
-										onChange={(e) => set(`section${section}Slope`, Number(e.target.value))}>
-										<option value={12}>12</option><option value={24}>24</option>
-									</select>
-								)}
-							</div>
-							<ParamRange label="Freq" taper="log" value={num(`section${section}Freq`, d.freq)} min={20} max={20000} step={10} unit="Hz" disabled={!enabled} onChange={(v) => set(`section${section}Freq`, v)} />
-							{type === 1 && <ParamRange label="Gain" taper="fine" defaultValue={0} value={num(`section${section}GainDb`, 0)} min={-15} max={15} step={0.1} unit="dB" disabled={!enabled} onChange={(v) => set(`section${section}GainDb`, v)} />}
-							<ParamRange label="Q" value={num(`section${section}Q`, 0.707)} min={0.3} max={10} step={0.01} disabled={!enabled} onChange={(v) => set(`section${section}Q`, v)} />
-						</div>
-					);
-				})}
-				<ParamRange label="Trim" taper="fine" defaultValue={0} value={num('outputTrimDb', 0)} min={-12} max={12} step={0.1} unit="dB" onChange={(v) => set('outputTrimDb', v)} />
+			<div className={styles.paramEditor}>
+				<BuiltinHero kind={props.kind} params={params} gr={props.gr} selectedSection={section} onSelectSection={setSelectedSection} onParam={set} />
+				<div className={styles.popoverRow} role="tablist" aria-label="EQ section">
+					{[1, 2, 3].map((sec) => (
+						<button
+							key={sec}
+							type="button"
+							role="tab"
+							aria-selected={section === sec}
+							className={clsx(styles.miniToggle, section === sec && styles.miniToggleActive)}
+							style={section === sec ? {borderColor: EQ_SECTION_COLORS[sec - 1]} : undefined}
+							onClick={() => setSelectedSection(sec)}
+						>
+							{sec} {['HP', 'Peak', 'LP'][Math.round(num(`section${sec}Type`, defaults[sec - 1]?.type ?? 1))]}{bool(`section${sec}Enabled`, defaults[sec - 1]?.enabled ?? false) ? '' : ' OFF'}
+						</button>
+					))}
+				</div>
+				<div className={styles.popoverRow}>
+					<label className={styles.popoverCheck}>
+						<input type="checkbox" checked={enabled} onChange={(e) => set(`section${section}Enabled`, e.target.checked)} />
+						{section} ON
+					</label>
+					<select className={styles.miniSelect} aria-label={`EQ ${section} type`} value={type} disabled={!enabled} onChange={(e) => set(`section${section}Type`, Number(e.target.value))}>
+						<option value={0}>HP</option>
+						<option value={1}>Peak</option>
+						<option value={2}>LP</option>
+					</select>
+					{type !== 1 && (
+						<select className={styles.miniSelect} aria-label={`EQ ${section} slope`} value={num(`section${section}Slope`, 12) >= 24 ? 24 : 12} disabled={!enabled} onChange={(e) => set(`section${section}Slope`, Number(e.target.value))}>
+							<option value={12}>12dB/oct</option>
+							<option value={24}>24dB/oct</option>
+						</select>
+					)}
+				</div>
+				<KnobRow>
+					<ParamKnob label="Freq" taper="log" accent={accent} value={num(`section${section}Freq`, d.freq)} min={20} max={20000} step={1} unit="Hz" disabled={!enabled} defaultValue={d.freq} onChange={(v) => set(`section${section}Freq`, v)} />
+					{type === 1 && <ParamKnob label="Gain" taper="fine" accent={accent} defaultValue={0} value={num(`section${section}GainDb`, 0)} min={-15} max={15} step={0.1} unit="dB" disabled={!enabled} onChange={(v) => set(`section${section}GainDb`, v)} />}
+					<ParamKnob label="Q" taper="log" accent={accent} defaultValue={0.707} value={num(`section${section}Q`, 0.707)} min={0.3} max={10} step={0.01} disabled={!enabled} onChange={(v) => set(`section${section}Q`, v)} />
+					<ParamKnob label="Trim" taper="fine" defaultValue={0} value={num('outputTrimDb', 0)} min={-12} max={12} step={0.1} unit="dB" onChange={(v) => set('outputTrimDb', v)} />
+				</KnobRow>
 			</div>
 		);
 	}
 	if (props.kind === 'gate') return (
-		<div className={styles.paramEditor}><BuiltinHero kind={props.kind} params={params} gr={props.gr} onParam={set} />
-			<ParamRange label="Thr" value={num('thresholdDb', -45)} min={-90} max={0} step={0.5} unit="dB" onChange={(v) => set('thresholdDb', v)} />
-			<ParamRange label="Atk" taper="log" value={num('attackMs', 2)} min={0.1} max={500} step={0.1} unit="ms" onChange={(v) => set('attackMs', v)} />
-			<ParamRange label="Hold" taper="log" value={num('holdMs', 100)} min={0} max={2000} step={10} unit="ms" onChange={(v) => set('holdMs', v)} />
-			<ParamRange label="Rel" taper="log" value={num('releaseMs', 150)} min={1} max={2000} step={10} unit="ms" onChange={(v) => set('releaseMs', v)} />
-			<ParamRange label="Range" value={num('rangeDb', -60)} min={-90} max={0} step={1} unit="dB" onChange={(v) => set('rangeDb', v)} />
+		<div className={styles.paramEditor}>
+			<BuiltinHero kind={props.kind} params={params} gr={props.gr} onParam={set} />
+			<KnobRow>
+				<ParamKnob label="Thr" defaultValue={-45} value={num('thresholdDb', -45)} min={-90} max={0} step={0.5} unit="dB" onChange={(v) => set('thresholdDb', v)} />
+				<ParamKnob label="Range" defaultValue={-60} value={num('rangeDb', -60)} min={-90} max={0} step={1} unit="dB" onChange={(v) => set('rangeDb', v)} />
+				<ParamKnob label="Attack" taper="log" defaultValue={2} value={num('attackMs', 2)} min={0.1} max={500} step={0.1} unit="ms" onChange={(v) => set('attackMs', v)} />
+				<ParamKnob label="Hold" taper="log0" defaultValue={100} value={num('holdMs', 100)} min={0} max={2000} step={1} unit="ms" onChange={(v) => set('holdMs', v)} />
+				<ParamKnob label="Release" taper="log" defaultValue={150} value={num('releaseMs', 150)} min={1} max={2000} step={1} unit="ms" onChange={(v) => set('releaseMs', v)} />
+			</KnobRow>
 		</div>
 	);
 	if (props.kind === 'compressor') return (
-		<div className={styles.paramEditor}><BuiltinHero kind={props.kind} params={params} gr={props.gr} onParam={set} />
+		<div className={styles.paramEditor}>
+			<BuiltinHero kind={props.kind} params={params} gr={props.gr} onParam={set} />
 			<div className={styles.popoverRow}>
 				<button type="button" className={clsx(styles.miniToggle, !bool('rms', false) && styles.miniToggleActive)} aria-pressed={!bool('rms', false)} onClick={() => set('rms', false)}>Peak</button>
 				<button type="button" className={clsx(styles.miniToggle, bool('rms', false) && styles.miniToggleActive)} aria-pressed={bool('rms', false)} onClick={() => set('rms', true)}>RMS</button>
 			</div>
-			<ParamRange label="Thr" value={num('thresholdDb', -18)} min={-60} max={0} step={0.5} unit="dB" onChange={(v) => set('thresholdDb', v)} />
-			<ParamRange label="Ratio" value={num('ratio', 3)} min={1} max={20} step={0.1} unit=":1" onChange={(v) => set('ratio', v)} />
-			<ParamRange label="Knee" value={num('kneeDb', 6)} min={0} max={24} step={0.5} unit="dB" onChange={(v) => set('kneeDb', v)} />
-			<ParamRange label="Atk" taper="log" value={num('attackMs', 10)} min={0.1} max={300} step={0.1} unit="ms" onChange={(v) => set('attackMs', v)} />
-			<ParamRange label="Rel" taper="log" value={num('releaseMs', 120)} min={10} max={1000} step={5} unit="ms" onChange={(v) => set('releaseMs', v)} />
-			<ParamRange label="Makeup" taper="fine" defaultValue={0} value={num('makeupDb', 0)} min={-12} max={24} step={0.5} unit="dB" onChange={(v) => set('makeupDb', v)} />
+			<KnobRow>
+				<ParamKnob label="Thr" defaultValue={-18} value={num('thresholdDb', -18)} min={-60} max={0} step={0.5} unit="dB" onChange={(v) => set('thresholdDb', v)} />
+				<ParamKnob label="Ratio" taper="log" defaultValue={3} value={num('ratio', 3)} min={1} max={20} step={0.1} unit=":1" onChange={(v) => set('ratio', v)} />
+				<ParamKnob label="Knee" defaultValue={6} value={num('kneeDb', 6)} min={0} max={24} step={0.5} unit="dB" onChange={(v) => set('kneeDb', v)} />
+				<ParamKnob label="Attack" taper="log" defaultValue={10} value={num('attackMs', 10)} min={0.1} max={300} step={0.1} unit="ms" onChange={(v) => set('attackMs', v)} />
+				<ParamKnob label="Release" taper="log" defaultValue={120} value={num('releaseMs', 120)} min={10} max={1000} step={1} unit="ms" onChange={(v) => set('releaseMs', v)} />
+				<ParamKnob label="Makeup" taper="fine" defaultValue={0} value={num('makeupDb', 0)} min={-12} max={24} step={0.1} unit="dB" onChange={(v) => set('makeupDb', v)} />
+			</KnobRow>
 		</div>
 	);
 	return (
-		<div className={styles.paramEditor}><BuiltinHero kind={props.kind} params={params} gr={props.gr} onParam={set} />
-			<ParamRange label="Ceil" value={num('ceilingDb', -1)} min={-12} max={0} step={0.1} unit="dB" onChange={(v) => set('ceilingDb', v)} />
-			<ParamRange label="Thr" value={num('thresholdDb', -3)} min={-24} max={0} step={0.1} unit="dB" onChange={(v) => set('thresholdDb', v)} />
-			<ParamRange label="Rel" taper="log" value={num('releaseMs', 100)} min={10} max={1000} step={5} unit="ms" onChange={(v) => set('releaseMs', v)} />
-			<ParamRange label="Up Thr" value={num('upwardThresholdDb', -24)} min={-60} max={0} step={0.5} unit="dB" onChange={(v) => set('upwardThresholdDb', v)} />
-			<ParamRange label="Up Max" value={num('upwardMaxBoostDb', 0)} min={0} max={18} step={0.5} unit="dB" onChange={(v) => set('upwardMaxBoostDb', v)} />
-			<ParamRange label="Up Atk" taper="log" value={num('upwardAttackMs', 50)} min={1} max={1000} step={1} unit="ms" onChange={(v) => set('upwardAttackMs', v)} />
-			<ParamRange label="Up Rel" taper="log" value={num('upwardReleaseMs', 200)} min={10} max={2000} step={5} unit="ms" onChange={(v) => set('upwardReleaseMs', v)} />
+		<div className={styles.paramEditor}>
+			<BuiltinHero kind={props.kind} params={params} gr={props.gr} onParam={set} />
+			<KnobRow>
+				<ParamKnob label="Ceiling" defaultValue={-1} value={num('ceilingDb', -1)} min={-12} max={0} step={0.1} unit="dB" onChange={(v) => set('ceilingDb', v)} />
+				<ParamKnob label="Thr" defaultValue={-3} value={num('thresholdDb', -3)} min={-24} max={0} step={0.1} unit="dB" onChange={(v) => set('thresholdDb', v)} />
+				<ParamKnob label="Release" taper="log" defaultValue={100} value={num('releaseMs', 100)} min={10} max={1000} step={1} unit="ms" onChange={(v) => set('releaseMs', v)} />
+				<ParamKnob label="Up Thr" defaultValue={-24} value={num('upwardThresholdDb', -24)} min={-60} max={0} step={0.5} unit="dB" onChange={(v) => set('upwardThresholdDb', v)} />
+				<ParamKnob label="Up Max" defaultValue={0} value={num('upwardMaxBoostDb', 0)} min={0} max={18} step={0.5} unit="dB" onChange={(v) => set('upwardMaxBoostDb', v)} />
+				<ParamKnob label="Up Atk" taper="log" defaultValue={50} value={num('upwardAttackMs', 50)} min={1} max={1000} step={1} unit="ms" onChange={(v) => set('upwardAttackMs', v)} />
+				<ParamKnob label="Up Rel" taper="log" defaultValue={200} value={num('upwardReleaseMs', 200)} min={10} max={2000} step={1} unit="ms" onChange={(v) => set('upwardReleaseMs', v)} />
+			</KnobRow>
 		</div>
 	);
 }
@@ -1413,7 +1759,7 @@ export function ChannelStrip(props: ChannelStripProps) {
 											event.preventDefault(); insert.onToggleActive?.();
 										} else if (event.key === 'Enter') {
 											event.preventDefault();
-											if (insert.builtinKind != null) {setParamAnchor(anchorFor(event.currentTarget, 288, 460)); setParamIndex(index);}
+											if (insert.builtinKind != null) {setParamAnchor(anchorFor(event.currentTarget, 392, 540)); setParamIndex(index);}
 											else props.onOpenInsertEditor?.(index);
 										}
 									}}
@@ -1422,7 +1768,7 @@ export function ChannelStrip(props: ChannelStripProps) {
 										if ((event.target as HTMLElement).closest('[data-insert-selector]') != null) {setInsertMenu(insertMenu?.index === index ? null : {index, ...anchorFor(event.currentTarget, 224, 340)}); return;}
 										if ((event.ctrlKey || event.metaKey) && event.altKey) {insert.onToggleActive?.(); return;} if (event.ctrlKey || event.metaKey) {insert.onToggle?.(); return;}
 										setInsertMenu(null);
-										if (insert.builtinKind != null) {setParamAnchor(anchorFor(event.currentTarget, 288, 460)); setParamIndex(paramIndex === index ? null : index); return;}
+										if (insert.builtinKind != null) {setParamAnchor(anchorFor(event.currentTarget, 392, 540)); setParamIndex(paramIndex === index ? null : index); return;}
 										props.onOpenInsertEditor?.(index);
 									}}
 										onContextMenu={(event) => {event.preventDefault(); setInsertPicker(null); setInsertMenu({index, x: clamp(event.clientX, 8, Math.max(8, window.innerWidth - 232)), y: clamp(event.clientY, popoverMinTop(), Math.max(popoverMinTop(), window.innerHeight - 308))});}}
@@ -1735,7 +2081,7 @@ export function ChannelStrip(props: ChannelStripProps) {
 			{paramIndex != null && props.inserts[paramIndex]?.builtinKind != null && (
 				<>
 					{!paramPinned && <button type="button" className={styles.popoverBackdrop} aria-label="パラメータを閉じる" onClick={() => setParamIndex(null)} />}
-					<div className={styles.pluginPicker} role="dialog" aria-label={`${props.inserts[paramIndex]?.label} パラメータ`} style={{left: paramAnchor.x, top: paramAnchor.y}} onKeyDown={(e) => menuKeyDown(e, () => setParamIndex(null))} data-flx="voice.mixer.strip.params">
+					<div className={clsx(styles.pluginPicker, styles.paramPopover)} role="dialog" aria-label={`${props.inserts[paramIndex]?.label} パラメータ`} style={{left: paramAnchor.x, top: paramAnchor.y}} onKeyDown={(e) => menuKeyDown(e, () => setParamIndex(null))} data-flx="voice.mixer.strip.params">
 						<div className={styles.popoverRow} data-flx="voice.mixer.strip.params-header">
 							<span className={styles.popoverTitle} title={props.name}>{props.name}</span>
 							<select className={styles.miniSelect} aria-label="インサート位置" value={paramIndex}
