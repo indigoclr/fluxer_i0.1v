@@ -857,6 +857,8 @@ export interface MixerPluginChoice {
 	reason?: string;
 	isShellGroup?: boolean;
 	groupKey?: string;
+	scanError?: string;
+	retryScan?: boolean;
 }
 
 export interface MixerInsertSlot {
@@ -1696,7 +1698,7 @@ export function ChannelStrip(props: ChannelStripProps) {
 						<div className={styles.pluginList} role="listbox" aria-label="プラグイン">
 							{(() => {
 								const q = pluginQuery.trim().toLowerCase();
-								const choices = (props.pluginChoices ?? []).filter((c) => (shellFilter == null || (c.groupKey === shellFilter && !c.isShellGroup)) && (q === '' || `${c.name} ${c.category} ${c.badge ?? ''}`.toLowerCase().includes(q)));
+								const choices = (props.pluginChoices ?? []).filter((c) => (shellFilter == null || (c.groupKey === shellFilter && !c.isShellGroup)) && (q === '' || `${c.name} ${c.category} ${c.badge ?? ''} ${c.reason ?? ''} ${c.scanError ?? ''}`.toLowerCase().includes(q)));
 								if (choices.length === 0) return <p className={styles.stateLine}>{props.pluginCatalogLoading ? '…' : '—'}</p>;
 								let lastCategory = '';
 								return choices.map((choice) => {
@@ -1706,13 +1708,14 @@ export function ChannelStrip(props: ChannelStripProps) {
 										<div key={choice.id}>
 											{header != null && <div className={styles.pluginCategory}>{header}</div>}
 											<button type="button" role="option" aria-selected="false" className={styles.pluginItem} disabled={choice.disabled} title={choice.reason ?? choice.name} onClick={() => {
-												if (choice.isShellGroup) {setShellFilter(choice.groupKey ?? null); setPluginQuery(''); return;} else if (insertPicker.mode === 'replace') props.onReplaceInsert?.(insertPicker.index, choice.id);
+												if (choice.isShellGroup) {setShellFilter(choice.groupKey ?? null); setPluginQuery(''); return;} else if (choice.retryScan) {props.onScanPlugins?.(); return;} else if (insertPicker.mode === 'replace') props.onReplaceInsert?.(insertPicker.index, choice.id);
 												else props.onInsertPlugin?.(insertPicker.index, choice.id);
 												setInsertPicker(null);
 											}} data-flx="voice.mixer.strip.insert-picker-item">
 												<span className={styles.slotName}>{choice.name}</span>
 												{choice.badge != null && <span className={styles.slotState}>{choice.badge}</span>}
 											</button>
+											{choice.scanError != null && <p className={styles.stateLine} role="alert">{choice.scanError}（クリックで再スキャン）</p>}
 										</div>
 									);
 								});
@@ -2286,10 +2289,12 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 					id: pluginChoiceId(pl),
 					name: pl.name,
 					category: pl.isWaveShell ? `WaveShell: ${mod}` : (pl.category ?? 'VST3'),
-					badge: isBlacklisted(pl) ? '再試行可' : pl.authorization?.status==='unauthorized' ? '未認証' : pl.isWaveShell ? 'WaveShell' : 'VST3',
+					badge: pl.scanError != null ? (pl.authorization?.status === 'popup-pending' ? '認証待ち' : pl.authorization?.status === 'unauthorized' ? '未認証' : 'エラー・再試行') : isBlacklisted(pl) ? '再試行可' : pl.authorization?.status==='unauthorized' ? '未認証' : pl.isWaveShell ? 'WaveShell' : 'VST3',
 					groupKey: pl.isWaveShell ? pl.path : undefined,
 					disabled: false,
-					reason: isBlacklisted(pl) ? 'ブラックリスト登録済み（選択すると解除して再試行します。シェル全体は有効）' : (pl.authorization?.guidance ?? pl.scanError ?? undefined),
+					scanError: pl.scanError ?? undefined,
+					retryScan: pl.isWaveShell === true && pl.classId == null && pl.scanError != null,
+					reason: pl.scanError ?? (isBlacklisted(pl) ? 'ブラックリスト登録済み（選択すると解除して再試行します。シェル全体は有効）' : (pl.authorization?.guidance ?? undefined)),
 				};
 			})
 			.sort((a, b) => a.category.localeCompare(b.category) || a.name.localeCompare(b.name)),
