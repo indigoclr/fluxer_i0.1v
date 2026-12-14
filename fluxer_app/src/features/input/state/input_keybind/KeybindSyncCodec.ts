@@ -40,6 +40,7 @@ const toSyncedKeyCombo = (combo: KeyCombo): SyncedKeybindComboInit => ({
 	enabled: combo.enabled,
 	modifierOnly: !!combo.modifierOnly,
 	bothSides: !!combo.bothSides,
+	modifierSide: combo.modifierSide,
 	mouseButton: combo.mouseButton,
 	gamepadButton: combo.gamepadButton,
 });
@@ -58,6 +59,8 @@ const fromSyncedKeyCombo = (combo: SyncedKeybindCombo | undefined): KeyCombo => 
 		enabled: combo.enabled,
 		modifierOnly: combo.modifierOnly || undefined,
 		bothSides: combo.bothSides || undefined,
+		modifierSide:
+			combo.modifierSide === 'left' || combo.modifierSide === 'right' ? combo.modifierSide : undefined,
 		mouseButton: combo.mouseButton,
 		gamepadButton: combo.gamepadButton,
 	};
