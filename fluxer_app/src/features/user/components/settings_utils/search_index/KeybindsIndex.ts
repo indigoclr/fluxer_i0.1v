@@ -15,8 +15,6 @@ import {
 import {
 	BOOKMARK_DESCRIPTOR,
 	CUSTOM_SHORTCUTS_DESCRIPTOR,
-	DEFAULT_SHORTCUTS_DESCRIPTOR,
-	RESET_TO_DEFAULTS_DESCRIPTOR,
 	SYNC_SHORTCUTS_DESCRIPTOR,
 } from '@app/features/user/utils/UserMessageDescriptors';
 import {
@@ -99,22 +97,30 @@ const ADD_A_SHORTCUT_DESCRIPTOR = msg({
 	comment: 'Settings search synonym. Used to match this term when the user types it in the settings search bar.',
 });
 
-const DISABLE_BUILT_IN_SHORTCUTS_DESCRIPTOR = msg({
-	message: 'Disable built-in keybinds',
+const CLEAR_ASSIGNMENTS_DESCRIPTOR = msg({
+	message: 'Clear keybind assignments',
 	comment: 'Settings search synonym. Used to match this term when the user types it in the settings search bar.',
+});
+const MIXER_SHORTCUTS_DESCRIPTOR = msg({
+	message: 'Mixer keybinds',
+	comment: 'Settings search synonym for studio and mixer shortcuts.',
+});
+const STUDIO_SHORTCUTS_DESCRIPTOR = msg({
+	message: 'Studio keybinds',
+	comment: 'Settings search synonym for studio and mixer shortcuts.',
 });
 
 const SHORTCUT_CONFLICTS_DESCRIPTOR = msg({
 	message: 'Keybind conflicts',
 	comment: 'Settings search synonym. Used to match this term when the user types it in the settings search bar.',
 });
-const ADD_CUSTOM_SHORTCUTS_DISABLE_BUILT_IN_SHORTCUTS_AND_DESCRIPTOR = msg({
-	message: 'Add custom keybinds, disable built-in keybinds, and sync keybind preferences',
+const BUILD_YOUR_OWN_KEYBINDS_DESCRIPTOR = msg({
+	message: 'Build keybinds from scratch and sync keybind preferences',
 	comment: 'Settings search entry description. One-line summary of what the settings search entry controls.',
 });
 
-const BUILT_IN_SHORTCUTS_DESCRIPTOR = msg({
-	message: 'Built-in keybinds',
+const ASSIGNABLE_ACTIONS_DESCRIPTOR = msg({
+	message: 'Assignable actions',
 	comment: 'Settings search synonym. Used to match this term when the user types it in the settings search bar.',
 });
 const MESSAGES_SHORTCUTS_DESCRIPTOR = msg({
@@ -133,8 +139,8 @@ const VOICE_AND_VIDEO_SHORTCUTS_DESCRIPTOR = msg({
 	message: 'Voice and video keybinds',
 	comment: 'Settings search synonym. Used to match this term when the user types it in the settings search bar.',
 });
-const REVIEW_THE_BUILT_IN_KEYBOARD_SHORTCUTS_BY_SECTION_DESCRIPTOR = msg({
-	message: 'Review the built-in keybinds by section',
+const REVIEW_ASSIGNABLE_ACTIONS_BY_SECTION_DESCRIPTOR = msg({
+	message: 'Review assignable actions and mixer keys by section',
 	comment: 'Settings search entry description. One-line summary of what the settings search entry controls.',
 });
 const PUSH_TO_TALK_KEY_DESCRIPTOR = msg({
@@ -207,26 +213,28 @@ export const keybindsIndex: Array<SearchableSettingDescriptor> = [
 		keywords: [
 			CUSTOM_SHORTCUTS_DESCRIPTOR,
 			ADD_A_SHORTCUT_DESCRIPTOR,
-			RESET_TO_DEFAULTS_DESCRIPTOR,
-			DISABLE_BUILT_IN_SHORTCUTS_DESCRIPTOR,
+			CLEAR_ASSIGNMENTS_DESCRIPTOR,
+			MIXER_SHORTCUTS_DESCRIPTOR,
+			STUDIO_SHORTCUTS_DESCRIPTOR,
 			SYNC_SHORTCUTS_DESCRIPTOR,
 			SHORTCUT_CONFLICTS_DESCRIPTOR,
 		],
-		description: ADD_CUSTOM_SHORTCUTS_DISABLE_BUILT_IN_SHORTCUTS_AND_DESCRIPTOR,
+		description: BUILD_YOUR_OWN_KEYBINDS_DESCRIPTOR,
 	},
 	{
-		id: 'keybinds-defaults',
+		id: 'keybinds-assignable',
 		tabType: 'keybinds',
-		label: DEFAULT_SHORTCUTS_DESCRIPTOR,
+		label: ASSIGNABLE_ACTIONS_DESCRIPTOR,
 		keywords: [
-			DEFAULT_SHORTCUTS_DESCRIPTOR,
-			BUILT_IN_SHORTCUTS_DESCRIPTOR,
+			ASSIGNABLE_ACTIONS_DESCRIPTOR,
+			MIXER_SHORTCUTS_DESCRIPTOR,
+			STUDIO_SHORTCUTS_DESCRIPTOR,
 			MESSAGES_SHORTCUTS_DESCRIPTOR,
 			NAVIGATION_SHORTCUTS_DESCRIPTOR,
 			CHAT_SHORTCUTS_DESCRIPTOR,
 			VOICE_AND_VIDEO_SHORTCUTS_DESCRIPTOR,
 		],
-		description: REVIEW_THE_BUILT_IN_KEYBOARD_SHORTCUTS_BY_SECTION_DESCRIPTOR,
+		description: REVIEW_ASSIGNABLE_ACTIONS_BY_SECTION_DESCRIPTOR,
 	},
 	{
 		id: 'keybinds-ptt',
