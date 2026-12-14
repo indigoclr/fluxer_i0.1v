@@ -30,6 +30,7 @@ const USER_SETTINGS_TAB_TYPES = new Set<UserSettingsTabType>([
 	'chat_settings',
 	'favorites',
 	'voice_video',
+	'studio',
 	'notifications',
 	'desktop_settings',
 	'advanced_settings',
@@ -100,7 +101,7 @@ export function parseUserSettingsDeepLinkPath(path: string): UserSettingsDeepLin
 		const sectionParam = parsed.searchParams.get('section') ?? undefined;
 		const rawSection = sectionParam && sectionParam.trim().length > 0 ? sectionParam : undefined;
 		const accountSection = getAccountSectionForNestedTab(tab) ?? getAccountSectionForLegacySection(rawSection);
-		const resolvedTab = accountSection ? ACCOUNT_SETTINGS_TAB : tab;
+		const resolvedTab = accountSection ? ACCOUNT_SETTINGS_TAB : tab === 'voice_video' ? 'studio' : tab;
 		const section = accountSection ?? rawSection;
 		if (section && !isUserSettingsSectionTarget(resolvedTab, section)) return {tab: resolvedTab};
 		return {tab: resolvedTab, section};
