@@ -135,6 +135,18 @@ fn main() {
 }
 
 fn scan_main(path: Option<&str>) -> i32 {
+    // Detach the console before loading any module: the scan child is
+    // spawned hidden, and a vendor first-run / licence dialog (e.g.
+    // WaveShell asking for the plug-ins folder) must appear as a real
+    // window instead of blocking invisibly until the scan timeout.
+    // The inherited stdout pipe stays valid after FreeConsole.
+    #[cfg(windows)]
+    unsafe {
+        extern "system" {
+            fn FreeConsole() -> i32;
+        }
+        let _ = FreeConsole();
+    }
     let Some(path) = path else {
         eprintln!("usage: studio-engine scan <path-to-vst3>");
         return 2;
