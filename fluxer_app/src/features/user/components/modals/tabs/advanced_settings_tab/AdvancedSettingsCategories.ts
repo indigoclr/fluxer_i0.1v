@@ -59,7 +59,6 @@ const SOURCE_TAB_CATEGORY: Partial<Record<UserSettingsTabType, SettingsCategoryT
 	themes: 'appearance',
 	accessibility: 'accessibility',
 	chat_settings: 'chat',
-	voice_video: 'voice',
 	studio: 'voice',
 	notifications: 'notifications',
 	desktop_settings: 'desktop',
