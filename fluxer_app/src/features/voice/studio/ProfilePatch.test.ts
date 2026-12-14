@@ -6,6 +6,7 @@ import {
 	flushDeferredProfileSave,
 	patchTouchesAudioShare,
 	saveProfilePatch,
+	saveRetryDelayMs,
 } from '@app/features/voice/studio/ProfilePatch';
 import {describe, expect, it, vi} from 'vitest';
 
@@ -144,5 +145,14 @@ describe('audio share cross-surface sync', () => {
 			if (!hadWindow) delete (globalThis as {window?: EventTarget}).window;
 		}
 		expect(seen).toEqual([{profile: {revision: 8, settings: {masterGainDb: -3}}, source: 'mixer'}]);
+	});
+});
+
+describe('saveRetryDelayMs', () => {
+	it('doubles per attempt and caps at 30 s', () => {
+		expect(saveRetryDelayMs(1)).toBe(1000);
+		expect(saveRetryDelayMs(2)).toBe(2000);
+		expect(saveRetryDelayMs(3)).toBe(4000);
+		expect(saveRetryDelayMs(6)).toBe(30_000);
 	});
 });
