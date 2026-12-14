@@ -568,10 +568,13 @@ pub const MASTER_INSERT_CAPACITY: usize = 5;
 /// Parse insert slots (voice chain capacity 16, master capacity 5).
 /// Empty-well placeholders keep UI positions; they never load.
 fn parse_slots(slots: &[Value], capacity: usize, chain_bypassed: bool) -> Vec<SlotConfig> {
+    // Capacity counts wells, empty placeholders included: a
+    // slot past the last well (master F, voice 17th) must never
+    // sound while invisible in the mixer.
     slots
         .iter()
-        .filter(|slot| slot.get("empty").and_then(Value::as_bool) != Some(true))
         .take(capacity)
+        .filter(|slot| slot.get("empty").and_then(Value::as_bool) != Some(true))
         .map(|slot| {
             let (builtin_kind, builtin_params) = parse_builtin(slot);
             SlotConfig {
@@ -1725,8 +1728,10 @@ mod tests {
             "masterInserts": slots,
             "settings": {"masterPan": -1.0, "legacyMasterPan": -1.0}
         }));
-        // Empty well skipped, capacity exactly 5 occupied.
-        assert_eq!(config.master_slots.len(), 5);
+        // Capacity counts wells A-E including the empty well:
+        // slots past E (m-5/m-6) never sound while invisible.
+        assert_eq!(config.master_slots.len(), 4);
+        assert_eq!(config.master_slots[3].id, "m-4");
         assert_eq!(config.master_slots[0].id, "m-eq");
         assert!(config.master_slots[0].builtin_kind.is_some());
         assert!(config.master_slots[1].bypassed);
