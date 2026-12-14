@@ -22,6 +22,8 @@
  * On web (bridge absent) the button/host render nothing.
  */
 
+import {TooltipWithKeybind} from '@app/features/ui/keybind_hint/KeybindHint';
+import {Tooltip} from '@app/features/ui/tooltip/Tooltip';
 import styles from '@app/features/voice/components/discord/DiscordMode.module.css';
 import {groupDiscordChannels, groupUnreadCount} from '@app/features/voice/components/discord/DiscordChannelGroups';
 import {isStudioMixerOpen, StudioMixerButton} from '@app/features/voice/components/mixer/StudioMixerPanel';
@@ -339,13 +341,18 @@ export function DiscordModeButton({className}: {className?: string}) {
 	}, []);
 	if (getDiscordModeApi() == null) return null;
 	return (
+		<Tooltip
+			text={() => (
+				<TooltipWithKeybind label="Discordモード" action="studio_toggle_discord_mode" data-flx="discord.mode-button.tooltip" />
+			)}
+			data-flx="discord.mode-button.tooltip-wrap"
+		>
 		<button
 			type="button"
 			className={clsx(styles.modeButton, className)}
 			onClick={() => (open ? closeDiscordMode() : openDiscordMode())}
 			aria-label={`Discordモード${unread > 0 ? `（未読通知${unread}件）` : ''}`}
 			aria-pressed={open}
-			title="Discord Botを操作する画面へ移動します（通知は常時受け取ります）"
 			data-flx="discord.mode-button"
 		>
 			<ChatCircleDotsIcon weight="bold" className={styles.modeButtonIcon} data-flx="discord.mode-button.icon" />
@@ -356,6 +363,7 @@ export function DiscordModeButton({className}: {className?: string}) {
 				</span>
 			)}
 		</button>
+		</Tooltip>
 	);
 }
 
@@ -1012,6 +1020,7 @@ function DiscordModeScreen() {
 				<button
 					type="button"
 					className={styles.backButton}
+					title="Fluxerへ戻る (Esc)"
 					onClick={closeDiscordMode}
 					data-flx="discord.mode.back"
 				>
@@ -1021,11 +1030,15 @@ function DiscordModeScreen() {
 				<h2 className={styles.title} data-flx="discord.mode.title">
 					Discord
 				</h2>
-				<button type="button" className={styles.mixerButton} aria-label="Discord設定" title="Discord設定"
-					aria-pressed={view === 'settings'} onClick={() => setView(view === 'settings' ? 'main' : 'settings')} data-flx="discord.mode.settings-button">
-					<GearIcon weight="bold" className={styles.mixerButtonIcon} />
-				</button>
-				<StudioMixerButton className={styles.mixerButton} activeClassName={styles.mixerButtonActive} iconClassName={styles.mixerButtonIcon} />
+				<Tooltip text={() => <TooltipWithKeybind label="Discord設定" action="studio_open_discord_settings" data-flx="discord.mode.settings-tooltip" />} data-flx="discord.mode.settings-tooltip-wrap">
+					<button type="button" className={styles.mixerButton} aria-label="Discord設定"
+						aria-pressed={view === 'settings'} onClick={() => setView(view === 'settings' ? 'main' : 'settings')} data-flx="discord.mode.settings-button">
+						<GearIcon weight="bold" className={styles.mixerButtonIcon} />
+					</button>
+				</Tooltip>
+				<Tooltip text={() => <TooltipWithKeybind label="ミキサー" action="studio_toggle_mixer" data-flx="discord.mode.mixer-tooltip" />} data-flx="discord.mode.mixer-tooltip-wrap">
+					<StudioMixerButton className={styles.mixerButton} activeClassName={styles.mixerButtonActive} iconClassName={styles.mixerButtonIcon} />
+				</Tooltip>
 				<span className={styles.status} role="status" data-flx="discord.mode.status">
 					{loggedIn ? `● ${botName}` : '○ 未ログイン'}
 				</span>
