@@ -630,6 +630,8 @@ export interface StudioSettings {
 	readonly mixerPeakHold: '3s' | 'infinite' | 'none';
 	/** Mixer panel height in px (drag top edge / arrow keys); 0 = default. */
 	readonly mixerPanelHeightPx: number;
+	/** Mixer bottom explanation/settings collapsed (default true). */
+	readonly mixerBottomCollapsed: boolean;
 	readonly mixerPresets: ReadonlyArray<{name: string; stripsJson: string}>;
 	readonly maxTracks: number;
 	readonly trackFallback: 'mix' | 'none';
@@ -709,6 +711,7 @@ export const DEFAULT_STUDIO_SETTINGS: StudioSettings = {
 	mixerMeterMode: 'post',
 	mixerPeakHold: '3s',
 	mixerPanelHeightPx: 0,
+	mixerBottomCollapsed: true,
 	mixerPresets: [],
 	maxTracks: 8,
 	trackFallback: 'mix',
