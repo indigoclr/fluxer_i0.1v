@@ -45,6 +45,7 @@ import {
 	type WindowsCaptureEndpoint,
 } from '@electron/studio/WindowsAudio';
 import {clearStudioSecret, getStudioSecret, hasStudioSecret, setStudioSecret} from '@electron/main/StudioSecrets';
+import {selectScreenRegion} from '@electron/main/RegionSelectOverlay';
 import {
 	disconnectDiscordBot,
 	getDiscordBotState,
@@ -127,6 +128,7 @@ export const STUDIO_IPC_CHANNELS = Object.freeze({
 	machineInfo: 'fluxer-studio:machine-info',
 	machineLoad: 'fluxer-studio:machine-load',
 	listShareInputs: 'fluxer-studio:list-share-inputs',
+	selectScreenRegion: 'fluxer-studio:select-screen-region',
 });
 
 /**
@@ -572,13 +574,15 @@ function bridgeState(): unknown {
 		settings: {
 			musicPreset: FIXED_STUDIO_SETTINGS.musicPreset,
 			audioBitrateKbps: FIXED_STUDIO_SETTINGS.audioBitrateKbps,
-			// Share/screen audio is direct output bypassing mixer
-			// routing/master; other audio exits via Master OUT.
-			// No destination/track-name choice.
+			// Audio share is the designated output shared as
+			// screen share without video, direct, bypassing
+			// routing/master/PTT; other audio exits via Master
+			// OUT. No destination/track-name choice.
 			audioShare: {
 				enabled: settings?.audioShareEnabled ?? false,
 				destination: 'both',
 				trackName: 'オーディオ共有',
+				outputName: settings?.audioShareOutput?.name ?? null,
 			},
 			// Bus 0/1 are the fixed Voice/Live Master OUT tracks;
 			// bus 2 is direct share audio. No source-kind assignment
@@ -599,13 +603,15 @@ function bridgeState(): unknown {
 }
 
 /**
- * Audio-share slot -> engine activity. Enabling the slot (from the
- * settings tab or the mixer panel toggle, both save the profile)
- * wakes the engine's live capture even without screen share;
- * disabling releases only the share-owned flag.
+ * Audio share -> engine activity. Enabling it with a designated
+ * output (mixer Audio toggle + output selector, both save the
+ * profile) wakes the designated-output capture even without
+ * screen share; disabling or clearing the designation releases
+ * only the share-owned flag.
  */
 function syncAudioShareActivity(profile: StudioProfile): void {
-	const enabled = profile.settings.audioShareEnabled === true;
+	const enabled =
+		profile.settings.audioShareEnabled === true && profile.settings.audioShareOutput != null;
 	applyActivityReport({source: 'share', liveSharing: enabled}, profile);
 }
 
@@ -645,11 +651,13 @@ const studioEngine = new StudioEngine({
 		if (lastActivity.liveSharing || lastActivity.inCall) queuePcmForRenderer(1, 2, samples);
 	},
 	onShareDirectPcm: (samples) => {
-		// Direct share audio (bus 2), bypassing routing/master.
-		// Screen-share direct wins: never forward both directs.
+		// Designated-output audio share (bus 2), bypassing
+		// routing/master/PTT. Screen-share direct wins: never
+		// forward both directs.
 		if (
 			(lastActivity.liveSharing || lastActivity.inCall) &&
 			cachedProfile?.settings.audioShareEnabled === true &&
+			cachedProfile?.settings.audioShareOutput != null &&
 			lastActivity.screenShareAudioDirect !== true
 		) {
 			queuePcmForRenderer(2, 2, samples);
@@ -1784,6 +1792,7 @@ export function registerStudioIpcHandlers(): void {
 		checks.push({name: 'Discord Botトークン', ok: hasToken, detail: hasToken ? '保存済み' : '未保存'});
 		return {checks};
 	});
+	ipcMain.handle(STUDIO_IPC_CHANNELS.selectScreenRegion, () => selectScreenRegion());
 	ipcMain.handle(STUDIO_IPC_CHANNELS.machineInfo, () => machineInfo());
 	ipcMain.handle(STUDIO_IPC_CHANNELS.machineLoad, () => machineLoad());
 	// Startup does NOT auto-open studio settings (2026-12-14 speed
