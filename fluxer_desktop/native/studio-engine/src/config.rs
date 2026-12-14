@@ -145,12 +145,13 @@ pub struct RouteConfig {
 }
 
 impl RouteConfig {
-    /// Canonical master subset: "fluxer-voice" | "fluxer-live" |
+    /// Canonical routing label: "fluxer-voice" | "fluxer-live" |
     /// "local-monitor", the bus id for bus routes, or "" for an
     /// unset MasterIN route (sends nowhere; no source-kind
-    /// default). Legacy Discord routes join Live because Discord
-    /// always receives the whole Master OUT (Voice+Live); there
-    /// is no direct Discord/Monitor bypass.
+    /// default). Voice/Live labels both enter the one internal
+    /// master instance and split after processing; legacy
+    /// Discord routes join Live because Discord always receives
+    /// the whole Master OUT. There is no direct Discord bypass.
     pub fn destination(&self) -> &str {
         if self.to_id == MASTER_IN_ID {
             match self.master_destination.as_deref() {
@@ -823,7 +824,7 @@ impl EngineConfig {
     /// destination does not cap the other inputs.
     fn render_loopback_source_self_captures(&self, source_id: &str) -> bool {
         // reaches_destination follows bus hops and MasterIN
-        // subsets, and keeps the legacy empty-route canonical
+        // routing labels, and keeps the legacy empty-route canonical
         // path (first mixer input -> Live) capped too.
         self.reaches_destination(
             source_id,
@@ -903,7 +904,7 @@ impl EngineConfig {
         Some(cycles)
     }
 
-    /// Master gain stages applied to every destination sum.
+    /// Master gain stages applied once to the transmitted union.
     fn master_total_gain_db(&self) -> f32 {
         if self.master_muted {
             return -120.0;
@@ -919,10 +920,24 @@ impl EngineConfig {
     fn worst_downstream_gain_db(&self, start: &str, gains: &[Option<f32>]) -> f32 {
         const DESTINATIONS: [&str; 5] =
             ["fluxer-live", "fluxer-voice", "discord-bot", "local-monitor", MASTER_IN_ID];
-        // Every destination route passes the master (no bypass).
-        let terminal_db = |_id: &str| self.master_total_gain_db();
+        // Transmitted routes pass the single master; a Monitor
+        // cue route is cue-exclusive and bypasses master
+        // mute/fader, so its terminal gain carries no master
+        // stage (the processed-master Monitor split is reached
+        // through the source's transmitted route, counted there).
+        let terminal_db = |route: &RouteConfig| {
+            if route.destination() == "local-monitor" {
+                0.0
+            } else {
+                self.master_total_gain_db()
+            }
+        };
         if DESTINATIONS.contains(&start) {
-            return terminal_db(start);
+            return if start == "local-monitor" {
+                0.0
+            } else {
+                self.master_total_gain_db()
+            };
         }
         let mut best = f32::NEG_INFINITY;
         let mut steps = 0usize;
@@ -948,7 +963,7 @@ impl EngineConfig {
                 let Some(gain) = gains[index] else { continue };
                 let next_acc = acc + gain + self.node_tap_gain_db(route);
                 if DESTINATIONS.contains(&route.to_id.as_str()) {
-                    best = best.max(next_acc + terminal_db(&route.to_id));
+                    best = best.max(next_acc + terminal_db(route));
                 } else if !visited.contains(&route.to_id.as_str()) {
                     let mut next_visited = visited.clone();
                     next_visited.push(route.to_id.as_str());
@@ -968,9 +983,9 @@ impl EngineConfig {
             .count()
     }
 
-    /// True when `from` reaches any canonical master subset in
+    /// True when `from` reaches any canonical routing label in
     /// `destinations` through enabled, unmuted routes (bus hops
-    /// included). "discord-bot" is reached by Voice/Live subsets
+    /// included). "discord-bot" is reached by Voice/Live labels
     /// because Master OUT feeds Discord as a whole. Legacy empty
     /// route table keeps voice->Voice / first mixer input->Live.
     pub fn reaches_destination(&self, from: &str, destinations: &[&str]) -> bool {
@@ -1010,23 +1025,24 @@ impl EngineConfig {
     }
 
     /// Routing-aware capture need: a source is captured when the
-    /// monitor UI is visible or when it reaches a master subset
-    /// that is live. Master OUT feeds Fluxer+Discord at once, so
-    /// Voice/Live routes capture for call, share and Discord
-    /// sending alike; Monitor cue captures while audio is live.
+    /// monitor UI is visible or when it reaches the master while
+    /// a send is live. One master splits to Voice/Mix/Discord,
+    /// so Voice- and Live-labelled routes capture for call,
+    /// share and Discord sending alike; Monitor cue captures
+    /// while audio is live.
     /// Track-off always releases capture.
     pub fn voice_capture_needed(&self, activity: &Activity) -> bool {
         !self.voice_strip.inactive
             && (activity.studio_ui_visible
                 || activity.mic_test_monitor
                 || activity.in_call
-                // Sharing without a call publishes Live only, so
-                // a Voice-only route does not wake the mic;
-                // Discord sending takes Master OUT whole.
+                // Sharing without a call publishes the Mix split
+                // of the same single Master OUT, so a
+                // Voice-labelled route wakes the mic too.
                 || (activity.live_sharing
                     && self.reaches_destination(
                         "voice-mic",
-                        &["fluxer-live", "local-monitor"],
+                        &["fluxer-voice", "fluxer-live", "local-monitor"],
                     ))
                 || (activity.discord_sending
                     && self.reaches_destination(
@@ -1960,9 +1976,9 @@ mod tests {
         assert!(config.any_mixer_input_capture_needed(&call));
         let share = Activity { live_sharing: true, ..Default::default() };
         assert!(config.any_mixer_input_capture_needed(&share));
-        // Voice only reaches fluxer-voice: no voice capture while
-        // sharing without a call.
-        assert!(!config.voice_capture_needed(&share));
+        // Voice reaches the one master (Voice-labelled): sharing
+        // publishes its Mix split, so capture wakes.
+        assert!(config.voice_capture_needed(&share));
         // Discord sending takes Master OUT whole, so voice
         // reaching Out·Voice must capture with the mixer closed.
         let discord = Activity { discord_sending: true, ..Default::default() };
