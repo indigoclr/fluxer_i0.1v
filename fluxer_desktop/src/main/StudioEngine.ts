@@ -100,6 +100,7 @@ export type StudioEngineEvent =
 	| ({readonly type: 'latency'} & StudioEngineLatency)
 	| {readonly type: 'plugin-crashed'; readonly slotId: string; readonly reason: string}
 	| {readonly type: 'load-failed'; readonly slotId: string; readonly reason: string}
+	| {readonly type: 'plugin-loaded'; readonly slotId: string; readonly name: string; readonly classId: string; readonly diagnostics: string}
 	| {readonly type: 'error'; readonly message: string}
 	| {readonly type: 'editor-closed'; readonly slotId: string; readonly x?: number; readonly y?: number}
 	| {readonly type: 'pong'};
@@ -275,6 +276,9 @@ function parseEngineEvent(line: string): StudioEngineEvent | null {
 			return {type: 'plugin-crashed', slotId: str(raw.slotId), reason: str(raw.reason)};
 		case 'load-failed':
 			return {type: 'load-failed', slotId: str(raw.slotId), reason: str(raw.reason)};
+		case 'plugin-loaded':
+			return {type: 'plugin-loaded', slotId: str(raw.slotId), name: str(raw.name), classId: str(raw.classId),
+				diagnostics: `path=${str(raw.path)} inputBuses=${num(raw.inputBuses)} outputBuses=${num(raw.outputBuses)} inChannels=${num(raw.inChannels)} outChannels=${num(raw.outChannels)} latencySamples=${num(raw.latencySamples)} hostContext=${str(raw.hostContext)}`};
 		case 'error':
 			return {type: 'error', message: str(raw.message)};
 		case 'editor-closed':
@@ -311,6 +315,8 @@ export class StudioEngine {
 	private restartTimer: NodeJS.Timeout | null = null;
 	private stableTimer: NodeJS.Timeout | null = null;
 	private killTimer: NodeJS.Timeout | null = null;
+	/** Editor hold deadline; idle shutdown must not kill open editors. */
+	private editorHoldUntilMs = 0;
 
 	private stderrBuffer = '';
 	private pcmBuffer: Buffer = Buffer.alloc(0);
@@ -396,7 +402,8 @@ export class StudioEngine {
 		this.desiredRunning = false;
 		if (this.child != null) {
 			this.sendActivity();
-			this.scheduleShutdown(Math.max(0, profile.settings.powerGraceMs));
+			const holdRemaining = Math.max(0, this.editorHoldUntilMs - Date.now());
+			this.scheduleShutdown(Math.max(0, profile.settings.powerGraceMs, holdRemaining));
 		}
 	}
 
@@ -425,11 +432,10 @@ export class StudioEngine {
 		}
 		if (this.child != null) {
 			this.sendConfigure();
-		} else if (
-			this.desiredRunning &&
-			this.restartTimer == null &&
-			this.restartCount < MAX_RESTARTS
-		) {
+		} else if (this.desiredRunning && this.restartTimer == null) {
+			// A save is user intervention: an exhausted restart budget
+			// must not lock the engine dead while activity stays on.
+			if (this.restartCount >= MAX_RESTARTS) this.restartCount = 0;
 			// During restart backoff a save must not respawn immediately
 			// (crash-loop); the pending restart picks up this profile.
 			// An exhausted restart budget is not reset by saving either.
@@ -446,6 +452,9 @@ export class StudioEngine {
 		if (profile != null) this.profile = profile;
 		// Built-in inserts are edited in the app UI; they have no editor window.
 		const slot = this.profile?.voiceFx.vst3Slots.find((candidate) => candidate.id === slotId);
+		if (slot == null) {
+			return {ok: false, error: 'スロットが見つかりません。プロファイルを再読み込みしてから開いてください。'};
+		}
 		if (isBuiltinSlot(slot)) {
 			return {ok: false, error: '内蔵プラグインには外部エディタがありません。アプリ内で編集してください。'};
 		}
@@ -459,10 +468,12 @@ export class StudioEngine {
 		// never block it (StudioIpc clears the entry + reconfigures
 		// before this call; a stale entry here is ignored for the
 		// editor path and the engine loads the slot on demand).
+		this.editorHoldUntilMs = Date.now() + EDITOR_HOLD_MIN_MS;
 		if (this.child == null) {
 			if (this.restartTimer != null) {
 				return {ok: false, error: 'エンジン再起動待ちのため、少し待ってから開いてください。'};
 			}
+			this.restartCount = 0;
 			if (!this.spawnEngine()) {
 				return {ok: false, error: this.lastError ?? ENGINE_NOT_FOUND_ERROR};
 			}
@@ -764,6 +775,9 @@ export class StudioEngine {
 				logger.warn('Studio engine plugin load failed (not blacklisted)', {slotId: event.slotId, reason: event.reason});
 				break;
 			}
+			case 'plugin-loaded':
+				logger.info('Studio engine plugin loaded', {slotId: event.slotId, name: event.name, classId: event.classId, diagnostics: event.diagnostics});
+				break;
 			case 'plugin-crashed': {
 				// Confirmed crash naming the slot: the only blacklist path.
 				const reason = `プラグインがクラッシュしました: ${event.reason}`;
