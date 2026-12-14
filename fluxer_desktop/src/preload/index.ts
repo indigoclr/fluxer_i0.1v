@@ -1032,6 +1032,7 @@ contextBridge.exposeInMainWorld('fluxerStudioPcm', {
 contextBridge.exposeInMainWorld('fluxerStudio', {
 	getProfile: () => ipcRenderer.invoke('fluxer-studio:get-profile'),
 	saveProfile: (profile: unknown) => ipcRenderer.invoke('fluxer-studio:save-profile', profile),
+	updateProfile: (patch: unknown) => ipcRenderer.invoke('fluxer-studio:update-profile', patch),
 	discordStatus: () => ipcRenderer.invoke('fluxer-studio:discord-status'),
 	setDiscordToken: (token: string) => ipcRenderer.invoke('fluxer-studio:discord-set-token', token),
 	clearDiscordToken: () => ipcRenderer.invoke('fluxer-studio:discord-clear-token'),
@@ -1042,7 +1043,6 @@ contextBridge.exposeInMainWorld('fluxerStudio', {
 	applyInputs: (endpoints: unknown) => ipcRenderer.invoke('fluxer-studio:apply-inputs', endpoints),
 	selfTest: () => ipcRenderer.invoke('fluxer-studio:self-test'),
 	portableStatus: () => ipcRenderer.invoke('fluxer-studio:portable-status'),
-	discordConnect: () => ipcRenderer.invoke('fluxer-studio:discord-connect'),
 	discordDisconnect: () => ipcRenderer.invoke('fluxer-studio:discord-disconnect'),
 	discordLogin: () => ipcRenderer.invoke('fluxer-studio:discord-login'),
 	discordState: () => ipcRenderer.invoke('fluxer-studio:discord-state'),
@@ -1073,6 +1073,7 @@ contextBridge.exposeInMainWorld('fluxerStudio', {
 	updateActivity: (activity: unknown) => ipcRenderer.invoke('fluxer-studio:update-activity', activity),
 	powerPlan: () => ipcRenderer.invoke('fluxer-studio:power-plan'),
 	clearBlacklist: () => ipcRenderer.invoke('fluxer-studio:clear-blacklist'),
+	clearBlacklistEntry: (entry: unknown) => ipcRenderer.invoke('fluxer-studio:clear-blacklist-entry', entry),
 	engineStatus: () => ipcRenderer.invoke('fluxer-studio:engine-status'),
 	onLevels: (callback: (levels: unknown) => void) => {
 		const listener = (_event: unknown, levels: unknown) => callback(levels);
