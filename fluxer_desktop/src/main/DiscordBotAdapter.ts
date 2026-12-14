@@ -21,16 +21,36 @@ const logger = createChildLogger('DiscordBotAdapter');
 // serial roles/events/webhooks/invites). After: repeat opens within TTL
 // = 0 REST; stale opens return instantly with 1 background refresh.
 const discordCache = new SwrCache<DiscordActionResult<never>>();
-export function getDiscordCacheStats() { return {...discordCache.stats}; }
+// REST actually issued by the listing paths (gateway-cache hits do not
+// count). Channel loading speed is judged by this counter: a guild
+// whose channels are already in the discord.js gateway cache must
+// cost 0 REST, however often it is opened.
+let restCalls = 0;
+export function getDiscordCacheStats() { return {...discordCache.stats, restCalls}; }
 async function cached<T>(key:string,ttl:number,loader:()=>Promise<DiscordActionResult<T>>):Promise<DiscordActionResult<T>>{
   return discordCache.get(key,ttl,loader as never) as Promise<DiscordActionResult<T>>;
 }
-let prefetchAt=0;
-/** Rate-limited prefetch (notifications/login): channels+members per guild. */
+const prefetchQueued = new Set<string>();
+let prefetchTimer: ReturnType<typeof setTimeout> | null = null;
+/**
+ * Prefetch channels only (notifications/login/hover): members and
+ * overview are lazy and never prefetched, so warming a guild stays
+ * cheap. Requests are queued per guild and staggered instead of the
+ * old global 2s throttle that silently dropped every guild but the
+ * first; the SWR cache dedupes repeats.
+ */
 export function prefetchDiscordGuild(guildId:string):void{
-  const now=Date.now(); if(now-prefetchAt<2000) return; prefetchAt=now;
-  void listDiscordChannels(guildId).catch(()=>undefined);
-  void listDiscordMembers(guildId).catch(()=>undefined);
+  if (!guildId || prefetchQueued.has(guildId)) return;
+  prefetchQueued.add(guildId);
+  const run = (): void => {
+    prefetchTimer = null;
+    const next = prefetchQueued.values().next().value as string | undefined;
+    if (next == null) return;
+    prefetchQueued.delete(next);
+    void listDiscordChannels(next).catch(()=>undefined);
+    if (prefetchQueued.size > 0) prefetchTimer = setTimeout(run, 250);
+  };
+  if (prefetchTimer == null) prefetchTimer = setTimeout(run, 0);
 }
 
 /**
@@ -103,6 +123,11 @@ export interface DiscordBotState {
 	/** Fixed: the bot always displays offline/invisible. Not a setting. */
 	readonly presence: 'invisible';
 	readonly voiceGuildId: string | null;
+	/** Voice connection lifecycle; joined only counts at 'ready'. */
+	readonly voiceStatus: 'idle' | 'connecting' | 'ready' | 'disconnected' | 'error';
+	readonly voiceError: string | null;
+	/** Member list sync source: gateway events or REST pagination. */
+	readonly memberSync: 'gateway' | 'rest';
 	readonly voiceChannelId: string | null;
 	readonly sending: boolean;
 	readonly receiving: boolean;
@@ -121,7 +146,7 @@ export interface DiscordGuildInfo {
 export interface DiscordChannelInfo {
 	readonly id: string;
 	readonly name: string;
-	readonly kind: 'text' | 'voice' | 'other';
+	readonly kind: 'text' | 'voice' | 'category' | 'other';
 	readonly topic: string | null;
 	readonly slowmodeSeconds: number | null;
 	readonly parentId: string | null;
@@ -223,6 +248,7 @@ interface ChannelLike {
 	createInvite?: (options: unknown) => Promise<{code: string; url?: string}>;
 	createWebhook?: (options: unknown) => Promise<{id: string; url?: string}>;
 	permissionsFor?: (member: MemberLike) => PermissionsLike | null;
+	userLimit?: number;
 }
 interface MessageLike {
 	id: string;
@@ -330,6 +356,7 @@ interface ClientLike {
 		fetch(id?: string): Promise<GuildLike | CollectionLike<GuildLike>>;
 	};
 	channels: {fetch(id: string): Promise<ChannelLike | null>};
+	rest?: {get(route: string, options?: {query?: URLSearchParams}): Promise<unknown>};
 }
 interface VoiceReceiverLike {
 	speaking: {on(event: string, handler: (userId: string) => void): void};
@@ -342,6 +369,8 @@ interface VoiceConnectionLike {
 	destroy(): void;
 	subscribe(player: unknown): unknown;
 	receiver?: VoiceReceiverLike;
+	state?: {status?: string};
+	on?(event: string, handler: (...args: Array<never>) => void): void;
 }
 interface AudioPlayerLike {
 	play(resource: unknown): void;
@@ -372,6 +401,9 @@ let pcmPush: ((chunk: Buffer) => void) | null = null;
 let sending = false;
 let voiceGuildId: string | null = null;
 let voiceChannelId: string | null = null;
+let voiceStatus: DiscordBotState['voiceStatus'] = 'idle';
+let voiceError: string | null = null;
+let memberIntentEnabled = false;
 let lastError: string | null = null;
 let lastMessageAt = 0;
 let receiving = false;
@@ -456,6 +488,9 @@ export function getDiscordBotState(): DiscordBotState {
 		presence: 'invisible',
 		voiceGuildId,
 		voiceChannelId,
+		voiceStatus,
+		voiceError,
+		memberSync: memberIntentEnabled ? 'gateway' : 'rest',
 		sending,
 		receiving,
 		receivedBytes,
@@ -487,6 +522,8 @@ export function plainDiscordError(error: unknown): string {
 	if (/unknown message|10008/i.test(message)) return 'メッセージが見つかりません（削除済みの可能性があります）。一覧を更新してください。';
 	if (/invalid form|50035/i.test(message)) return '入力値がDiscordの制限に合っていません（名前・長さ・範囲を確認してください）。';
 	if (/rate limit|\b429\b/i.test(message)) return 'Discordのレート制限に達しました。少し待ってから再試行してください。';
+	if (/channel.*full|50040|user limit/i.test(message)) return 'ボイスチャンネルが満員です。空きが出てから参加してください。';
+	if (/abort|timed out|timeout/i.test(message)) return 'ボイス接続が時間内に完了しませんでした。Botの「接続」権限、チャンネルの権限上書き、ネットワーク（UDP）を確認して再試行してください。';
 	if (/cannot send messages to this user|50007/i.test(message)) {
 		return 'DMを送れません。相手がサーバーメンバーからのDMを閉じている可能性があります。';
 	}
@@ -525,19 +562,44 @@ export async function loginDiscordBot(): Promise<DiscordActionResult<DiscordBotS
 		// Partials.Channel lets DM channels (uncached) emit messageCreate.
 		const partials = discordJs.Partials as {Channel?: unknown} | undefined;
 		let next: ClientLike | null = null;
-		try {
-			next = new Client({
-				intents: [DISCORD_INTENTS],
+		const attempt = async (intents: number): Promise<ClientLike> => {
+			const candidate = new Client({
+				intents: [intents],
 				partials: partials?.Channel != null ? [partials.Channel] : [],
 				// Fixed invisible from the very first Gateway identify.
 				presence: {...DISCORD_PRESENCE, activities: []},
 			});
-			registerGatewayHandlers(next);
-			await next.login(token);
+			registerGatewayHandlers(candidate);
+			try {
+				await candidate.login(token);
+				return candidate;
+			} catch (error) {
+				void candidate.destroy().catch(() => null);
+				throw error;
+			}
+		};
+		try {
+			// GuildMembers (2) is privileged: when the Developer Portal
+			// toggle is on, member add/remove/update events keep the
+			// member list in sync live. When it is off, login would
+			// fail with disallowed intents, so retry once without it
+			// and sync members over REST pagination instead. Presence
+			// (GuildPresences) stays unrequested either way.
+			try {
+				next = await attempt(DISCORD_INTENTS + 2);
+				memberIntentEnabled = true;
+			} catch (error) {
+				if (!/disallowed intents/i.test(error instanceof Error ? error.message : String(error))) throw error;
+				memberIntentEnabled = false;
+				next = await attempt(DISCORD_INTENTS);
+			}
 			client = next;
 			applyInvisiblePresence(next);
-			await next.guilds.fetch().catch(() => null);
-			for (const g of [...next.guilds.cache.values()].slice(0,3)) prefetchDiscordGuild(g.id);
+			// Gateway ready already populated the guild/channel caches;
+			// only pay REST when they are empty, then warm every guild's
+			// channel list (staggered, channels only).
+			if ([...next.guilds.cache.values()].length === 0) { restCalls++; await next.guilds.fetch().catch(() => null); }
+			for (const g of [...next.guilds.cache.values()]) prefetchDiscordGuild(g.id);
 			lastError = null;
 			logger.info('Discord bot logged in (invisible presence)');
 			return {ok: true, data: getDiscordBotState()};
@@ -616,11 +678,28 @@ if(message.guildId) prefetchDiscordGuild(message.guildId);
 			channelId: message.channelId ?? null,
 		});
 	}) as never);
+	// Cache invalidation so lists never serve pre-change data: member
+	// events only arrive with the GuildMembers intent, channel/guild
+	// events arrive under the base Guilds intent.
+	const invalidateFor = (prefix: string) => (arg: {guild?: {id?: string}; guildId?: string; id?: string}) => {
+		const guildId = arg?.guild?.id ?? arg?.guildId ?? null;
+		discordCache.invalidate(guildId != null ? `${prefix}:${guildId}` : prefix);
+	};
+	active.on('guildMemberAdd', invalidateFor('members') as never);
+	active.on('guildMemberRemove', invalidateFor('members') as never);
+	active.on('guildMemberUpdate', invalidateFor('members') as never);
+	active.on('presenceUpdate', invalidateFor('members') as never);
+	active.on('channelCreate', invalidateFor('channels') as never);
+	active.on('channelDelete', invalidateFor('channels') as never);
+	active.on('channelUpdate', invalidateFor('channels') as never);
+	active.on('guildUpdate', (() => discordCache.invalidate('guilds')) as never);
+	active.on('guildDelete', (() => discordCache.invalidate()) as never);
 	active.on('voiceStateUpdate', ((
 		oldState: GatewayVoiceStateLike,
 		newState: GatewayVoiceStateLike,
 	) => {
 		if (newState.member?.user?.bot) return;
+		if (newState.guild?.id) discordCache.invalidate(`members:${newState.guild.id}`);
 		if ((oldState.channelId ?? null) === (newState.channelId ?? null)) return;
 		const name =
 			newState.member?.displayName ?? newState.member?.user?.username ?? 'メンバー';
@@ -659,7 +738,7 @@ export async function validateDiscordToken(): Promise<
 
 
 export async function listDiscordGuilds(){return cached('guilds',30_000,()=>listDiscordGuildsUncached());}
-export async function listDiscordChannels(guildId:unknown){return cached(`channels:${String(guildId)}`,15_000,()=>listDiscordChannelsUncached(guildId));}
+export async function listDiscordChannels(guildId:unknown){return cached(`channels:${String(guildId)}`,60_000,()=>listDiscordChannelsUncached(guildId));}
 export async function listDiscordMembers(guildId:unknown){return cached(`members:${String(guildId)}`,15_000,()=>listDiscordMembersUncached(guildId));}
 export async function listDiscordMessages(channelId:unknown,limit:unknown){return cached(`messages:${String(channelId)}:${String(limit)}`,10_000,()=>listDiscordMessagesUncached(channelId,limit));}
 export async function getDiscordGuildOverview(guildId:unknown,full=false){return cached(`overview:${String(guildId)}:${full?'full':'core'}`,60_000,()=>getDiscordGuildOverviewUncached(guildId,full));}
@@ -669,8 +748,8 @@ async function listDiscordGuildsUncached(): Promise<DiscordActionResult<Array<Di
 	const active = requireClient<Array<DiscordGuildInfo>>();
 	if (!('guilds' in active)) return active;
 	try {
-		// Refresh from REST so newly invited servers appear without relogin.
-		await active.guilds.fetch().catch(() => null);
+		// Gateway guildCreate keeps the cache current; REST only when empty.
+		if ([...active.guilds.cache.values()].length === 0) { restCalls++; await active.guilds.fetch().catch(() => null); }
 		const guilds = [...active.guilds.cache.values()].map((guild) => ({
 			id: guild.id,
 			name: guild.name,
@@ -692,13 +771,21 @@ async function listDiscordChannelsUncached(
 	if (!('guilds' in active)) return active;
 	if (!isSnowflake(guildId)) return {ok: false, error: 'サーバーを選択してください。'};
 	try {
-		const guild = (await active.guilds.fetch(guildId)) as GuildLike;
-		await guild.channels.fetch().catch(() => null);
+		const guild = await fetchGuild(active, guildId);
+		// The Guilds intent keeps guild.channels.cache live over the
+		// gateway (create/update/delete), so a populated cache needs
+		// no REST at all; fetch only fills an empty cache.
+		if ([...guild.channels.cache.values()].length === 0) { restCalls++; await guild.channels.fetch().catch(() => null); }
 		const channels: Array<DiscordChannelInfo> = [];
 		for (const channel of guild.channels.cache.values()) {
-			// discord.js ChannelType: 0 GuildText, 2 GuildVoice, 5 Announcement,
-			// 13 StageVoice, 15 Forum. Threads/categories are not action targets.
-			const kind = channel.type === 0 || channel.type === 5 ? 'text' : channel.type === 2 || channel.type === 13 ? 'voice' : 'other';
+			// discord.js ChannelType: 0 GuildText, 2 GuildVoice,
+			// 4 Category, 5 Announcement, 13 StageVoice, 15 Forum,
+			// 16 Media. Categories ship too: the renderer groups by
+			// parentId exactly like the Fluxer channel list. Threads
+			// are not action targets and stay out.
+			const kind = channel.type === 4 ? 'category'
+				: channel.type === 0 || channel.type === 5 || channel.type === 15 || channel.type === 16 ? 'text'
+				: channel.type === 2 || channel.type === 13 ? 'voice' : 'other';
 			if (kind === 'other') continue;
 			channels.push({
 				id: channel.id,
@@ -710,17 +797,32 @@ async function listDiscordChannelsUncached(
 				position: channel.position ?? null,
 			});
 		}
-		channels.sort((a, b) => a.kind.localeCompare(b.kind) || a.name.localeCompare(b.name, 'ja'));
+		// Discord order is position, not kind/name: the renderer groups
+		// root -> categories, exact position order inside each group.
+		channels.sort((a, b) => (a.position ?? Number.MAX_SAFE_INTEGER) - (b.position ?? Number.MAX_SAFE_INTEGER) || a.name.localeCompare(b.name, 'ja'));
 		return {ok: true, data: channels};
 	} catch (error) {
 		return fail(error);
 	}
 }
 
+interface RawGuildMember {
+	nick?: string | null;
+	avatar?: string | null;
+	roles?: Array<string>;
+	communication_disabled_until?: string | null;
+	user?: {id: string; username?: string; global_name?: string | null; avatar?: string | null; bot?: boolean};
+}
+
 /**
- * Guild members with voice state. Best-effort: without the privileged
- * GuildMembers intent the full member list may be incomplete, so the
- * UI labels it as such. This is guild members, never account friends.
+ * Guild members with voice state. Sync source: with the GuildMembers
+ * intent the gateway cache is live; without it, members.fetch() is a
+ * gateway member request that needs that intent and silently returns
+ * a partial cache, so the list is read over REST pagination
+ * (GET /guilds/{id}/members, 1000/page, after-cursor) and overlaid
+ * with cached voice/presence state. Presence needs the privileged
+ * GuildPresences intent (unrequested), so status is often null and
+ * the UI labels it instead of faking it. Never account friends.
  */
 async function listDiscordMembersUncached(
 	guildId: unknown,
@@ -729,9 +831,58 @@ async function listDiscordMembersUncached(
 	if (!('guilds' in active)) return active;
 	if (!isSnowflake(guildId)) return {ok: false, error: 'サーバーを選択してください。'};
 	try {
-		const guild = (await active.guilds.fetch(guildId)) as GuildLike;
-		await (guild.members.fetch({limit: 100}) as Promise<unknown>).catch(() => null);
-		const members = [...guild.members.cache.values()].map((member) => ({
+		const guild = await fetchGuild(active, guildId);
+		const cachedById = new Map([...guild.members.cache.values()].map((member) => [member.id, member]));
+		let rawMembers: Array<RawGuildMember> | null = null;
+		if (!memberIntentEnabled && active.rest != null) {
+			rawMembers = [];
+			let after = '0';
+			for (let page = 0; page < 5; page++) {
+				restCalls++;
+				const query = new URLSearchParams({limit: '1000', after});
+				const batch = (await active.rest.get(`/guilds/${guildId}/members`, {query}).catch(() => null)) as Array<RawGuildMember> | null;
+				if (!Array.isArray(batch) || batch.length === 0) break;
+				rawMembers.push(...batch);
+				after = batch[batch.length - 1]?.user?.id ?? after;
+				if (batch.length < 1000) break;
+			}
+			if (rawMembers.length === 0) rawMembers = null;
+		}
+		if (rawMembers == null && cachedById.size <= 1) {
+			restCalls++;
+			await (guild.members.fetch({limit: 100}) as Promise<unknown>).catch(() => null);
+			for (const member of guild.members.cache.values()) cachedById.set(member.id, member);
+		}
+		const rolePosition = new Map([...guild.roles.cache.values()].map((role) => [role.id, role.position]));
+		const members = rawMembers != null
+			? rawMembers.filter((raw) => raw.user != null).map((raw) => {
+				const user = raw.user!;
+				const cached = cachedById.get(user.id);
+				return {
+					id: user.id,
+					displayName: raw.nick ?? user.global_name ?? user.username ?? 'メンバー',
+					username: user.username ?? null,
+					avatarUrl: raw.avatar
+						? `https://cdn.discordapp.com/guilds/${guildId}/users/${user.id}/avatars/${raw.avatar}.png?size=64`
+						: user.avatar
+							? `https://cdn.discordapp.com/avatars/${user.id}/${user.avatar}.png?size=64`
+							: safeAvatarUrl(cached) ?? safeAvatarUrl(cached?.user),
+					status: cached?.presence?.status ?? null,
+					nickname: raw.nick ?? null,
+					bot: user.bot ?? false,
+					roleIds: raw.roles ?? [],
+					topRolePosition: Math.max(0, ...(raw.roles ?? []).map((roleId) => rolePosition.get(roleId) ?? 0)),
+					isOwner: guild.ownerId === user.id,
+					timeoutUntil: raw.communication_disabled_until ?? null,
+					voiceChannelId: cached?.voice?.channelId ?? null,
+					voiceChannelName: cached?.voice?.channel?.name ?? null,
+					selfMute: cached?.voice?.selfMute ?? false,
+					selfDeaf: cached?.voice?.selfDeaf ?? false,
+					serverMute: cached?.voice?.serverMute ?? false,
+					serverDeaf: cached?.voice?.serverDeaf ?? false,
+				};
+			})
+			: [...cachedById.values()].map((member) => ({
 			id: member.id,
 			displayName: member.displayName ?? member.user?.globalName ?? member.user?.username ?? 'メンバー',
 			username: member.user?.username ?? null,
@@ -775,19 +926,85 @@ export async function joinDiscordVoice(
 		return {ok: false, error: 'サーバーとボイスチャンネルを選択してください。'};
 	}
 	if (voiceLib == null) return {ok: false, error: 'Discord音声ライブラリが読み込まれていません。再ログインしてください。'};
+	// Dependency diagnostics first: a missing DAVE/encryption/opus
+	// library stalls the handshake in signalling with no error, which
+	// reads as "cannot connect". Name it instead.
+	const report = (() => {
+		try {
+			const fn = voiceLib.generateDependencyReport as (() => string) | undefined;
+			return typeof fn === 'function' ? fn() : '';
+		} catch { return ''; }
+	})();
+	if (report) logger.info('Discord voice dependency report', {report});
+	const missingDeps = ['@snazzah/davey', 'prism-media']
+		.filter((name) => new RegExp(`${name.replace('/', '\\/')}: not found`).test(report));
+	if (missingDeps.length > 0) {
+		voiceStatus = 'error';
+		voiceError = `Discord音声ライブラリ（${missingDeps.join('、')}）がビルドに含まれていません。`;
+		return {ok: false, error: voiceError};
+	}
 	try {
 		leaveDiscordVoice();
-		const guild = (await active.guilds.fetch(guildId)) as GuildLike;
+		const guild = await fetchGuild(active, guildId);
+		if ([...guild.channels.cache.values()].length === 0) { restCalls++; await guild.channels.fetch().catch(() => null); }
+		const channel = [...guild.channels.cache.values()].find((entry) => entry.id === channelId);
+		if (channel == null) {
+			voiceStatus = 'error';
+			voiceError = 'チャンネルが見つかりません（削除済みかBotに見えません）。一覧を更新してください。';
+			return {ok: false, error: voiceError};
+		}
+		if (channel.type !== 2 && channel.type !== 13) {
+			voiceStatus = 'error';
+			voiceError = `「${channel.name ?? 'チャンネル'}」はボイスチャンネルではありません。ボイスチャンネルを選択してください。`;
+			return {ok: false, error: voiceError};
+		}
+		const me = guild.members.me;
+		const channelPerms = me != null ? channel.permissionsFor?.(me) ?? me.permissions : null;
+		if (channelPerms != null && !channelPerms.has('Administrator')) {
+			for (const [permission, label] of [['ViewChannel', 'チャンネルを見る'], ['Connect', '接続']] as const) {
+				if (!channelPerms.has(permission)) {
+					voiceStatus = 'error';
+					voiceError = `「${channel.name ?? 'ボイスチャンネル'}」へ参加できません。Botに「${label}」権限がありません（チャンネルの権限上書きを確認してください）。`;
+					return {ok: false, error: voiceError};
+				}
+			}
+		}
+		if (channel.userLimit != null && channel.userLimit > 0) {
+			const occupants = [...guild.members.cache.values()].filter((m) => m.voice?.channelId === channelId).length;
+			if (occupants >= channel.userLimit && !(channelPerms?.has('MoveMembers') ?? false)) {
+				voiceStatus = 'error';
+				voiceError = `「${channel.name ?? 'ボイスチャンネル'}」は満員です（上限${channel.userLimit}人）。`;
+				return {ok: false, error: voiceError};
+			}
+		}
 		const joinVoiceChannel = voiceLib.joinVoiceChannel as (options: unknown) => VoiceConnectionLike;
 		const createAudioPlayer = voiceLib.createAudioPlayer as () => AudioPlayerLike;
 		const createAudioResource = voiceLib.createAudioResource as (stream: unknown, options: unknown) => unknown;
 		const StreamType = voiceLib.StreamType as {Raw: unknown};
+		const entersState = voiceLib.entersState as
+			| ((connection: VoiceConnectionLike, status: unknown, timeout: number) => Promise<unknown>)
+			| undefined;
+		const readyStatus = (voiceLib.VoiceConnectionStatus as {Ready?: unknown} | undefined)?.Ready ?? 'ready';
 		const {Readable} = await import('node:stream');
-		const stream = new Readable({read() {}});
+		// Bounded standing latency (2026-12-14): s16le stereo
+		// 48 kHz = 192 bytes/ms. Default highWaterMark (16 KiB)
+		// could hold ~85 ms, and a stall backlog would then play
+		// out late indefinitely. Cap the backlog at ~40 ms by
+		// discarding oldest audio; realtime send never queues.
+		const stream = new Readable({read() {}, highWaterMark: 3840});
 		pcmPush = (chunk) => {
+			while (stream.readableLength > 7680) {
+				if (stream.read(3840) == null) break;
+			}
 			stream.push(chunk);
 		};
 		player = createAudioPlayer();
+		(player as AudioPlayerLike & {on?: (e: string, h: (err: Error) => void) => void}).on?.('error', (error) => {
+			voiceError = plainDiscordError(error);
+			logger.warn('Discord voice player error', {message: voiceError});
+		});
+		voiceStatus = 'connecting';
+		voiceError = null;
 		connection = joinVoiceChannel({
 			channelId,
 			guildId,
@@ -796,24 +1013,57 @@ export async function joinDiscordVoice(
 			// which would silently break the receive/speaker display.
 			selfDeaf: false,
 			selfMute: false,
+			// DAVE is enforced by Discord; never opt out.
+			daveEncryption: true,
 		});
-		connection.subscribe(player);
+		const current = connection;
+		current.on?.('error', ((error: Error) => {
+			voiceError = plainDiscordError(error);
+			if (voiceStatus !== 'ready') voiceStatus = 'error';
+			logger.warn('Discord voice connection error', {message: voiceError});
+		}) as never);
+		current.on?.('stateChange', ((_old: {status?: string}, next: {status?: string}) => {
+			if (connection !== current) return;
+			if (next.status === 'ready') { voiceStatus = 'ready'; voiceError = null; }
+			else if (next.status === 'disconnected') {
+				voiceStatus = 'disconnected';
+				// Standard @discordjs/voice recovery: a move/reconnect
+				// re-enters signalling/connecting within seconds; if it
+				// does not, destroy so the next join starts fresh
+				// instead of reusing a half-open connection.
+				void (async () => {
+					try {
+						if (entersState == null) throw new Error('no entersState');
+						await Promise.race([
+							entersState(current, (voiceLib!.VoiceConnectionStatus as {Signalling?: unknown}).Signalling ?? 'signalling', 5_000),
+							entersState(current, (voiceLib!.VoiceConnectionStatus as {Connecting?: unknown}).Connecting ?? 'connecting', 5_000),
+						]);
+					} catch {
+						if (connection === current) {
+							voiceError = 'ボイス接続が切断されました。再度参加してください。';
+							leaveDiscordVoice();
+							voiceStatus = 'error';
+						}
+					}
+				})();
+			} else if (next.status === 'destroyed') {
+				if (connection === current) { voiceStatus = 'idle'; voiceGuildId = null; voiceChannelId = null; }
+			} else if (voiceStatus !== 'ready') voiceStatus = 'connecting';
+		}) as never);
+		current.subscribe(player);
 		receiving = false;
 		receivedBytes = 0;
 		lastSpeakerId = null;
-		// Receive path: speaking events + per-user opus streams from the
-		// official voice gateway (DAVE). We count bytes and report the
-		// speaker; audio is not routed to playback/mixer.
-		connection.receiver?.speaking.on('start', (userId) => {
+		current.receiver?.speaking.on('start', (userId) => {
 			lastSpeakerId = userId;
 			if (!receiving || connection?.receiver == null || receiveStreams.has(userId)) return;
 			try {
-				const stream = connection.receiver.subscribe(userId, {end: {behavior: 1, duration: 1000}});
-				receiveStreams.set(userId, stream);
-				stream.on('data', (chunk: Buffer) => {
+				const userStream = connection.receiver.subscribe(userId, {end: {behavior: 1, duration: 1000}});
+				receiveStreams.set(userId, userStream);
+				userStream.on('data', (chunk: Buffer) => {
 					receivedBytes += chunk.length;
 				});
-				stream.on('end', () => receiveStreams.delete(userId));
+				userStream.on('end', () => receiveStreams.delete(userId));
 			} catch {
 				// A failed per-user stream must not drop the voice connection.
 			}
@@ -821,20 +1071,32 @@ export async function joinDiscordVoice(
 		player.play(createAudioResource(stream, {inputType: StreamType.Raw}));
 		player.pause();
 		sending = false;
+		// Joined means Ready (voice gateway + DAVE handshake done),
+		// not merely "joinVoiceChannel returned". Before this wait the
+		// UI reported success for connections that never completed.
+		if (entersState != null) await entersState(current, readyStatus, 20_000);
+		else if (current.state?.status !== 'ready') throw new Error('voice connection did not reach ready');
+		voiceStatus = 'ready';
 		voiceGuildId = guildId;
 		voiceChannelId = channelId;
 		lastError = null;
+		if (channelPerms != null && !channelPerms.has('Speak') && !channelPerms.has('Administrator')) {
+			voiceError = '参加しましたが、Botに「発言」権限が無いためMix音声を送信できません。';
+		}
 		logger.info('Discord bot joined voice channel');
 		return {ok: true, data: getDiscordBotState()};
 	} catch (error) {
 		leaveDiscordVoice();
-		return fail(error);
+		voiceStatus = 'error';
+		voiceError = plainDiscordError(error);
+		return {ok: false, error: voiceError};
 	}
 }
 
 /** Leave voice (stops sending). Login stays, so listing/actions remain available. */
 export function leaveDiscordVoice(): DiscordBotState {
 	sending = false;
+	voiceStatus = 'idle';
 	receiving = false;
 	for (const stream of receiveStreams.values()) stream.destroy?.();
 	receiveStreams.clear();
@@ -850,8 +1112,8 @@ export function leaveDiscordVoice(): DiscordBotState {
 
 /** Explicit user action: start/stop sending Mix (live-bus) audio to the joined channel. */
 export function setDiscordSending(enabled: unknown): DiscordActionResult<DiscordBotState> {
-	if (connection == null || player == null) {
-		return {ok: false, error: 'ボイスチャンネルに参加していません。先に参加してください。'};
+	if (connection == null || player == null || voiceStatus !== 'ready') {
+		return {ok: false, error: voiceError ?? 'ボイスチャンネルに参加していません。先に参加してください。'};
 	}
 	sending = enabled === true;
 	if (sending) player.unpause();
@@ -946,6 +1208,11 @@ function payloadNumber(payload: Payload, key: string): number | null {
 }
 
 async function fetchGuild(active: ClientLike, guildId: string): Promise<GuildLike> {
+	// Cache-first: guilds.fetch(id) is a REST round-trip even when the
+	// gateway cache already holds the guild.
+	const hit = [...active.guilds.cache.values()].find((guild) => guild.id === guildId);
+	if (hit != null) return hit;
+	restCalls++;
 	return (await active.guilds.fetch(guildId)) as GuildLike;
 }
 
@@ -1012,13 +1279,14 @@ async function getDiscordGuildOverviewUncached(
 		// Core overview (roles/capabilities) needs no extra REST beyond
 		// roles; events/webhooks/invites are lazy (full=true, on open)
 		// and fetched in parallel, not serially.
-		await guild.roles.fetch().catch(() => null);
+		if ([...guild.roles.cache.values()].length === 0) { restCalls++; await guild.roles.fetch().catch(() => null); }
 		const permissions = botPermissions(guild);
 		let webhooks: DiscordGuildOverview['webhooks'] = [];
 		let webhooksError: string | null = null;
 		let invites: DiscordGuildOverview['invites'] = [];
 		let invitesError: string | null = null;
 		if (full) {
+			restCalls += 3;
 			const [eventsR, hooksR, invitesR] = await Promise.allSettled([
 				guild.scheduledEvents.fetch(),
 				guild.fetchWebhooks != null ? guild.fetchWebhooks() : Promise.reject(new Error('unavailable')),
