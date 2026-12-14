@@ -54,10 +54,6 @@ export const POP_OUT_USER_DESCRIPTOR = msg({
 	message: 'Pop out user',
 	comment: 'Voice menu action on desktop that opens the participant placeholder tile in a separate window.',
 });
-export const PREVIEW_CAMERA_DESCRIPTOR = msg({
-	message: 'Preview camera',
-	comment: 'Voice menu action that opens a preview of the current user camera.',
-});
 export const POP_OUT_STREAM_DESCRIPTOR = msg({
 	message: 'Pop out stream',
 	comment: 'Voice menu action on desktop that opens the participant screen share in a separate window.',
