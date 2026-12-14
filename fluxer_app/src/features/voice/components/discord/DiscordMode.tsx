@@ -3,8 +3,9 @@
 /**
  * Discord mode: a dedicated full-screen view for operating the
  * official Discord Bot, reached from the prominent 「Discordモード」
- * button in the user area (not buried in settings). Token entry stays
- * in 設定＞スタジオ; everything else (login/status, servers/channels/
+ * button in the user area. All Discord settings (token paste,
+ * invite/intents, notifications, bridge, gain) live in this mode's
+ * settings screen (gear); operation (login/status, servers/channels/
  * members, voice join/leave/send/receive, messages, moderation,
  * channel management, invites/emoji/events/webhooks, Bot DM) lives
  * here. 「← Fluxer」 returns to the normal UI; the mixer and
@@ -23,7 +24,7 @@
 
 import styles from '@app/features/voice/components/discord/DiscordMode.module.css';
 import {isStudioMixerOpen, StudioMixerButton} from '@app/features/voice/components/mixer/StudioMixerPanel';
-import {ArrowLeftIcon, ChatCircleDotsIcon} from '@phosphor-icons/react';
+import {ArrowLeftIcon, ChatCircleDotsIcon, GearIcon} from '@phosphor-icons/react';
 import {clsx} from 'clsx';
 import {useCallback, useEffect, useRef, useState} from 'react';
 import {createPortal} from 'react-dom';
@@ -116,7 +117,34 @@ export interface DiscordNotificationInfo {
 	channelId: string | null;
 	createdAt: string;
 }
+interface BridgeMappingInfo {
+	id: string;
+	discordGuildId: string;
+	discordChannelId: string;
+	fluxerChannelId: string;
+	kind: 'text' | 'voice';
+	enabled: boolean;
+	direction: 'both' | 'discord-to-fluxer' | 'fluxer-to-discord';
+}
+interface StudioProfileLike {
+	discord: {
+		applicationId: string | null;
+		guildId: string | null;
+		voiceChannelId: string | null;
+		tokenSecretName: string;
+		gainDb: number;
+		notificationsEnabled?: boolean;
+		bridgeMappings?: Array<BridgeMappingInfo>;
+	};
+	settings: {discordGainDb?: number; [key: string]: unknown};
+	[key: string]: unknown;
+}
 interface DiscordModeApi {
+	getProfile(): Promise<{profile: StudioProfileLike} | StudioProfileLike>;
+	saveProfile(profile: StudioProfileLike): Promise<{ok: boolean; error?: string}>;
+	setDiscordToken(token: string): Promise<{ok: boolean; error?: string}>;
+	clearDiscordToken(): Promise<unknown>;
+	discordConnect(): Promise<{connected: boolean; error?: string}>;
 	discordStatus(): Promise<{hasToken: boolean; decryptable: boolean; notificationsEnabled?: boolean}>;
 	discordInviteUrl(applicationId: string, preset?: string): Promise<{ok: boolean; url?: string; error?: string}>;
 	discordDisconnect(): Promise<unknown>;
@@ -158,6 +186,7 @@ interface DiscordModeTarget {
 	guildId: string | null;
 	channelId: string | null;
 	kind: string | null;
+	settings?: boolean;
 }
 
 const listeners = new Set<() => void>();
@@ -180,11 +209,16 @@ export function openDiscordMode(target?: Partial<DiscordModeTarget>): void {
 			guildId: target.guildId ?? modeTarget.guildId,
 			channelId: target.channelId ?? modeTarget.channelId,
 			kind: target.kind ?? modeTarget.kind,
+			settings: target.settings ?? false,
 		};
 	}
 	unreadCount = 0;
 	toast = null;
 	emit();
+}
+
+export function openDiscordModeSettings(): void {
+	openDiscordMode({settings: true});
 }
 
 export function isDiscordModeOpen(): boolean {
@@ -330,8 +364,82 @@ function DiscordModeScreen() {
 	const [output, setOutput] = useState('');
 	const [message, setMessage] = useState<{text: string; ok: boolean} | null>(null);
 	const appliedTargetRef = useRef<string>('');
-
 	const say = useCallback((text: string, ok = true) => setMessage({text, ok}), []);
+	// Settings screen (all Discord settings aggregate here).
+	const [view, setView] = useState<'main' | 'settings'>('main');
+	const [settingsCategory, setSettingsCategory] = useState<'connection' | 'invite' | 'notifications' | 'bridge' | 'guide'>('connection');
+	const [settingsSearch, setSettingsSearch] = useState('');
+	const [tokenDraft, setTokenDraft] = useState('');
+	const [tokenDecryptable, setTokenDecryptable] = useState<boolean | null>(null);
+	const [appId, setAppId] = useState('');
+	const [manualGuildId, setManualGuildId] = useState('');
+	const [manualVoiceId, setManualVoiceId] = useState('');
+	const [notificationsEnabled, setNotificationsEnabled] = useState(true);
+	const [discordGainDb, setDiscordGainDb] = useState(0);
+	const [bridgeMappings, setBridgeMappings] = useState<Array<BridgeMappingInfo>>([]);
+	const [bridgeDiscordId, setBridgeDiscordId] = useState('');
+	const [bridgeFluxerId, setBridgeFluxerId] = useState('');
+	const [bridgeKind, setBridgeKind] = useState<'text' | 'voice'>('text');
+	const [bridgeTemplate, setBridgeTemplate] = useState('');
+	const profileRef = useRef<StudioProfileLike | null>(null);
+
+	useEffect(() => { if (target.settings) setView('settings'); else if (target.guildId != null || target.channelId != null) setView('main'); }, [target.settings, target.guildId, target.channelId]);
+	useEffect(() => {
+		if (view !== 'settings') return;
+		const onKey = (event: KeyboardEvent) => {
+			if (event.key === 'Escape') { event.stopPropagation(); setView('main'); }
+		};
+		window.addEventListener('keydown', onKey, true);
+		return () => window.removeEventListener('keydown', onKey, true);
+	}, [view]);
+
+	const saveDiscordSettings = useCallback(async (mutate: (profile: StudioProfileLike) => void): Promise<boolean> => {
+		if (api == null) return false;
+		if (profileRef.current == null) {
+			const loaded = await api.getProfile().catch(() => null);
+			const profile = loaded != null && 'profile' in loaded ? loaded.profile : loaded;
+			if (profile == null) { say('設定を読み込めませんでした。', false); return false; }
+			profileRef.current = profile as StudioProfileLike;
+		}
+		const next = structuredClone(profileRef.current);
+		mutate(next);
+		const result = await api.saveProfile(next).catch(() => ({ok: false, error: '保存に失敗しました。'}));
+		if (result.ok) { profileRef.current = next; return true; }
+		say(result.error ?? '保存に失敗しました。', false);
+		return false;
+	}, [api, say]);
+
+	const loadDiscordSettings = useCallback(async () => {
+		if (api == null) return;
+		const [status, loaded] = await Promise.all([
+			api.discordStatus().catch(() => null),
+			api.getProfile().catch(() => null),
+		]);
+		if (status != null) { setHasToken(status.hasToken); setTokenDecryptable(status.decryptable); }
+		const profile = (loaded != null && 'profile' in loaded ? loaded.profile : loaded) as StudioProfileLike | null;
+		if (profile == null) return;
+		profileRef.current = profile;
+		setAppId(profile.discord.applicationId ?? '');
+		setManualGuildId(profile.discord.guildId ?? '');
+		setManualVoiceId(profile.discord.voiceChannelId ?? '');
+		setNotificationsEnabled(profile.discord.notificationsEnabled !== false);
+		setDiscordGainDb(profile.settings.discordGainDb ?? profile.discord.gainDb ?? 0);
+		let mappings = profile.discord.bridgeMappings ?? [];
+		if (mappings.length === 0) {
+			// One-time migration of the legacy localStorage bridge list.
+			try {
+				const legacy = JSON.parse(window.localStorage.getItem('fluxer-bridge-mappings') ?? '[]') as Array<BridgeMappingInfo>;
+				if (Array.isArray(legacy) && legacy.length > 0) {
+					mappings = legacy;
+					void saveDiscordSettings((draft) => { draft.discord.bridgeMappings = legacy; });
+					window.localStorage.removeItem('fluxer-bridge-mappings');
+				}
+			} catch { /* legacy list is best-effort */ }
+		}
+		setBridgeMappings(mappings);
+	}, [api, saveDiscordSettings]);
+	useEffect(() => { if (view === 'settings') void loadDiscordSettings(); }, [loadDiscordSettings, view]);
+
 
 	const refreshGuild = useCallback(
 		async (guildId: string, fullOverview = false) => {
@@ -357,7 +465,7 @@ function DiscordModeScreen() {
 			api.discordStatus().catch(() => null),
 			api.discordState().catch(() => null),
 		]);
-		if (status != null) setHasToken(status.hasToken && status.decryptable);
+		if (status != null) { setHasToken(status.hasToken); setTokenDecryptable(status.decryptable); }
 		if (state != null) setBot(state);
 		if (state?.loggedIn) {
 			const nextGuilds = await api.discordGuilds();
@@ -457,6 +565,222 @@ function DiscordModeScreen() {
 		);
 	};
 
+	const settingsCategories = [
+		{id: 'connection' as const, label: '接続', keywords: 'トークン API 貼り付け 保存 削除 テスト ID ゲイン'},
+		{id: 'invite' as const, label: '招待', keywords: '招待 URL 権限 プリセット'},
+		{id: 'notifications' as const, label: '通知', keywords: '通知 メンション DM ボイス 常時'},
+		{id: 'bridge' as const, label: 'ブリッジ', keywords: 'ブリッジ 中継 対応付け テンプレート'},
+		{id: 'guide' as const, label: '案内', keywords: '手順 インテント Developer Portal 制限'},
+	].filter((category) => settingsSearch.trim() === '' || `${category.label} ${category.keywords}`.includes(settingsSearch.trim()));
+	// Search behaves like the main settings search: the visible category
+	// follows the first match, and no match shows an empty state instead
+	// of a category the search filtered out.
+	useEffect(() => {
+		if (settingsSearch.trim() === '') return;
+		const first = settingsCategories[0];
+		if (first != null && !settingsCategories.some((category) => category.id === settingsCategory)) {
+			setSettingsCategory(first.id);
+		}
+	}, [settingsCategories, settingsCategory, settingsSearch]);
+
+	const settingsScreen = (
+		<div className={styles.settingsLayout} data-flx="discord.settings.layout">
+			<nav className={styles.settingsNav} aria-label="Discord設定" data-flx="discord.settings.nav">
+				<button type="button" className={styles.settingsBack} onClick={() => setView('main')} data-flx="discord.settings.back">
+					<ArrowLeftIcon weight="bold" /> 戻る
+				</button>
+				<input className={styles.input} type="search" placeholder="設定を検索" aria-label="設定を検索"
+					value={settingsSearch} onChange={(event) => setSettingsSearch(event.target.value)} data-flx="discord.settings.search" />
+				<div className={styles.category}>Discord Bot</div>
+				{settingsCategories.map((category) => (
+					<button key={category.id} type="button" aria-current={settingsCategory === category.id || undefined}
+						className={settingsCategory === category.id ? `${styles.channelRow} ${styles.channelActive}` : styles.channelRow}
+						onClick={() => setSettingsCategory(category.id)} data-flx={`discord.settings.nav.${category.id}`}>
+						{category.label}
+					</button>
+				))}
+				<div className={styles.userPanel}>{loggedIn ? `● ${bot?.botTag ?? 'Bot'}` : '○ Bot'}（オフライン表示固定）</div>
+			</nav>
+			<div className={styles.settingsBody} data-flx="discord.settings.body">
+				{message != null && <p className={message.ok ? styles.ok : styles.error} role="status">{message.text}</p>}
+				{settingsCategory === 'connection' && (
+					<section className={styles.card} data-flx="discord.settings.connection">
+						<h3 className={styles.settingsTitle}>接続</h3>
+						<p className={styles.note} role="status">
+							{hasToken ? (tokenDecryptable === false ? 'トークン保存済み（復号不可。再入力してください）' : 'トークン保存済み') : 'トークン未保存'}
+							{loggedIn ? ` ／ ログイン中: ${bot?.botTag ?? 'Bot'}` : ' ／ 未ログイン'}
+						</p>
+						<p className={styles.note}>トークンはsafeStorageで暗号化保存され、再表示・平文保存・ログ出力されません。オンラインはアプリ起動中のみ、表示はオフライン固定です。</p>
+						<label className={styles.label}>Botトークン
+							<input className={styles.input} type="password" autoComplete="off" placeholder="トークンを貼り付け"
+								value={tokenDraft} onChange={(event) => setTokenDraft(event.target.value)} data-flx="discord.settings.token" />
+						</label>
+						<div className={styles.row}>
+							<button type="button" className={`${styles.button} ${styles.primary}`} disabled={tokenDraft.trim() === ''}
+								onClick={() => void api.setDiscordToken(tokenDraft.trim()).then(async (result) => {
+									setTokenDraft('');
+									if (result.ok) { say('トークンを保存しました。'); await loadDiscordSettings(); await refreshAll(); }
+									else say(result.error ?? '保存に失敗しました。', false);
+								})} data-flx="discord.settings.token-save">保存</button>
+							<button type="button" className={styles.button} disabled={!hasToken}
+								onClick={() => { if (!window.confirm('保存済みトークンを削除しますか？')) return;
+									void api.clearDiscordToken().then(async () => { say('トークンを削除しました。'); await loadDiscordSettings(); await refreshAll(); });
+								}} data-flx="discord.settings.token-delete">削除</button>
+							<button type="button" className={styles.button}
+								onClick={() => void api.discordValidate().then(async (result) => {
+									if (result.ok && result.data != null) {
+										setBot(result.data);
+										if (result.data.applicationId) {
+											setAppId(result.data.applicationId);
+											await saveDiscordSettings((draft) => { draft.discord.applicationId = result.data?.applicationId ?? null; });
+										}
+										say(`接続テスト成功: ${result.data.botTag ?? 'Bot'}／参加サーバー${result.data.guildCount ?? 0}件`);
+										await refreshAll();
+									} else say(result.error ?? '接続テストに失敗しました。', false);
+								})} data-flx="discord.settings.validate">接続テスト</button>
+							<button type="button" className={styles.button}
+								onClick={() => void api.discordDisconnect().then(async () => { setBot(null); setGuilds([]); say('切断しました（通知停止）。'); await refreshAll(); })}
+								data-flx="discord.settings.disconnect">切断</button>
+						</div>
+						<label className={styles.label}>Application ID
+							<input className={styles.input} inputMode="numeric" value={appId} onChange={(event) => setAppId(event.target.value)} data-flx="discord.settings.app-id" />
+						</label>
+						<label className={styles.label}>サーバーID（任意・直接参加用）
+							<input className={styles.input} inputMode="numeric" value={manualGuildId} onChange={(event) => setManualGuildId(event.target.value)} data-flx="discord.settings.guild-id" />
+						</label>
+						<label className={styles.label}>ボイスチャンネルID（任意・直接参加用）
+							<input className={styles.input} inputMode="numeric" value={manualVoiceId} onChange={(event) => setManualVoiceId(event.target.value)} data-flx="discord.settings.voice-id" />
+						</label>
+						<div className={styles.row}>
+							<button type="button" className={styles.button}
+								onClick={() => void saveDiscordSettings((draft) => {
+									draft.discord.applicationId = appId.trim() || null;
+									draft.discord.guildId = manualGuildId.trim() || null;
+									draft.discord.voiceChannelId = manualVoiceId.trim() || null;
+								}).then((ok) => { if (ok) say('保存しました。'); })} data-flx="discord.settings.ids-save">IDを保存</button>
+							<button type="button" className={styles.button}
+								onClick={() => void api.discordConnect().then((result) => say(result.connected ? 'ボイスへ接続しました。' : (result.error ?? '接続に失敗しました。'), result.connected))}
+								data-flx="discord.settings.connect">保存済みIDへ接続</button>
+						</div>
+						<label className={styles.label}>Discord送信ゲイン（dB）
+							<input className={styles.input} type="number" min={-60} max={12} step={0.5} value={discordGainDb}
+								onChange={(event) => {
+									const value = Math.max(-60, Math.min(12, Number(event.target.value) || 0));
+									setDiscordGainDb(value);
+									void saveDiscordSettings((draft) => { draft.settings.discordGainDb = value; draft.discord.gainDb = value; });
+								}} data-flx="discord.settings.gain" />
+						</label>
+					</section>
+				)}
+				{settingsCategory === 'invite' && (
+					<section className={styles.card} data-flx="discord.settings.invite">
+						<h3 className={styles.settingsTitle}>招待</h3>
+						<p className={styles.note}>最小権限プリセットで招待URLを生成します。管理者権限は要求しません。</p>
+						<label className={styles.label}>プリセット
+							<select className={styles.select} value={invitePreset} onChange={(event) => setInvitePreset(event.target.value)} data-flx="discord.settings.invite-preset">
+								<option value="basic">基本（表示・送信・履歴・接続・発言）</option>
+								<option value="moderation">モデレーション（＋削除／ピン／キック／BAN等）</option>
+								<option value="management">管理（＋チャンネル／ウェブフック等）</option>
+							</select>
+						</label>
+						<div className={styles.row}>
+							<button type="button" className={styles.button}
+								onClick={() => void api.discordInviteUrl(appId || bot?.applicationId || '', invitePreset).then((result) => {
+									if (result.ok) setInviteUrl(result.url ?? '');
+									else say(result.error ?? '招待URLを生成できません。先に接続テストしてください。', false);
+								})} data-flx="discord.settings.invite-url">招待URLを表示</button>
+							{inviteUrl !== '' && (
+								<button type="button" className={styles.button}
+									onClick={() => void navigator.clipboard.writeText(inviteUrl).then(() => say('コピーしました。')).catch(() => say('コピーに失敗しました。', false))}
+									data-flx="discord.settings.invite-copy">コピー</button>
+							)}
+						</div>
+						{inviteUrl !== '' && <p className={styles.mono}>{inviteUrl}</p>}
+					</section>
+				)}
+				{settingsCategory === 'notifications' && (
+					<section className={styles.card} data-flx="discord.settings.notifications">
+						<h3 className={styles.settingsTitle}>通知</h3>
+						<label className={styles.label}>
+							<span><input type="checkbox" checked={notificationsEnabled}
+								onChange={(event) => {
+									setNotificationsEnabled(event.target.checked);
+									void saveDiscordSettings((draft) => { draft.discord.notificationsEnabled = event.target.checked; })
+										.then((ok) => { if (ok) say(event.target.checked ? '通知を受け取ります。' : '通知を止めました。'); });
+								}} data-flx="discord.settings.notifications-toggle" /> 通知を常時受け取る</span>
+						</label>
+						<p className={styles.note}>トークン保存時はアプリ起動中に自動ログインし、メンション／Bot DM／ボイス参加をDiscordモード外でも通知します。ボイス参加・送信・投稿は明示操作のみです。明示切断で自動ログインは止まります。</p>
+					</section>
+				)}
+				{settingsCategory === 'bridge' && (
+					<section className={styles.card} data-flx="discord.settings.bridge">
+						<h3 className={styles.settingsTitle}>ブリッジ</h3>
+						<p className={styles.note}>明示した対応付けのみ双方向中継します。既定なし・履歴一括コピーなし・アプリ起動中のみです。</p>
+						{bridgeMappings.map((mapping) => (
+							<div key={mapping.id} className={styles.row}>
+								<label className={styles.label}><span>
+									<input type="checkbox" checked={mapping.enabled}
+										onChange={(event) => {
+											const next = bridgeMappings.map((entry) => entry.id === mapping.id ? {...entry, enabled: event.target.checked} : entry);
+											setBridgeMappings(next);
+											void saveDiscordSettings((draft) => { draft.discord.bridgeMappings = next; });
+										}} /> {mapping.kind === 'voice' ? 'ボイス' : 'テキスト'} {mapping.discordChannelId} ↔ {mapping.fluxerChannelId}
+								</span></label>
+								<button type="button" className={styles.button}
+									onClick={() => {
+										const next = bridgeMappings.filter((entry) => entry.id !== mapping.id);
+										setBridgeMappings(next);
+										void saveDiscordSettings((draft) => { draft.discord.bridgeMappings = next; }).then((ok) => { if (ok) say('対応付けを削除しました。'); });
+									}}>削除</button>
+							</div>
+						))}
+						<div className={styles.row}>
+							<input className={styles.input} placeholder="DiscordチャンネルID" aria-label="DiscordチャンネルID" value={bridgeDiscordId} onChange={(event) => setBridgeDiscordId(event.target.value)} />
+							<input className={styles.input} placeholder="FluxerチャンネルID" aria-label="FluxerチャンネルID" value={bridgeFluxerId} onChange={(event) => setBridgeFluxerId(event.target.value)} />
+							<select className={styles.select} aria-label="種別" value={bridgeKind} onChange={(event) => setBridgeKind(event.target.value as 'text' | 'voice')}>
+								<option value="text">テキスト</option><option value="voice">ボイス</option>
+							</select>
+							<button type="button" className={styles.button} disabled={!bridgeDiscordId.trim() || !bridgeFluxerId.trim()}
+								onClick={() => {
+									const next = [...bridgeMappings, {id: `bridge-${Date.now()}`, discordGuildId: selGuild, discordChannelId: bridgeDiscordId.trim(), fluxerChannelId: bridgeFluxerId.trim(), kind: bridgeKind, enabled: true, direction: 'both' as const}];
+									setBridgeMappings(next); setBridgeDiscordId(''); setBridgeFluxerId('');
+									void saveDiscordSettings((draft) => { draft.discord.bridgeMappings = next; }).then((ok) => { if (ok) say('対応付けを追加しました。'); });
+								}}>追加</button>
+						</div>
+						<label className={styles.label}>テンプレートJSON
+							<textarea className={styles.input} rows={3} placeholder='[{"discordChannelId":"...","fluxerChannelId":"..."}]'
+								value={bridgeTemplate} onChange={(event) => setBridgeTemplate(event.target.value)} />
+						</label>
+						<button type="button" className={styles.button} disabled={bridgeTemplate.trim() === ''}
+							onClick={() => {
+								try {
+									const parsed = JSON.parse(bridgeTemplate) as Array<BridgeMappingInfo> | {mappings: Array<BridgeMappingInfo>};
+									const list = Array.isArray(parsed) ? parsed : parsed.mappings;
+									const next = list.map((entry, index) => ({...entry, id: entry.id ?? `bridge-import-${index}`, discordGuildId: entry.discordGuildId ?? selGuild, kind: entry.kind ?? 'text' as const, direction: entry.direction ?? 'both' as const, enabled: false}));
+									setBridgeMappings(next);
+									void saveDiscordSettings((draft) => { draft.discord.bridgeMappings = next; }).then((ok) => { if (ok) say('取り込みました（無効状態）。'); });
+								} catch { say('JSONが不正です。', false); }
+							}}>取り込み（無効状態）</button>
+					</section>
+				)}
+				{settingsCategory === 'guide' && (
+					<section className={styles.card} data-flx="discord.settings.guide">
+						<h3 className={styles.settingsTitle}>案内</h3>
+						<ol className={styles.guide}>
+							<li>Discord Developer Portal で New Application を作成します。</li>
+							<li>Bot タブで Add Bot し、Reset Token でトークンを発行してコピーします。</li>
+							<li>「接続」にトークンを貼り付けて保存し、接続テストを行います。</li>
+							<li>「招待」で招待URLを生成し、ブラウザで開いてBotをサーバーへ追加します。</li>
+							<li>特権インテント（GuildMembers／GuildPresences／MessageContent）は要求しません。未承認で要求するとログイン自体が失敗するためです。必要ならDeveloper Portalで有効化してください。</li>
+							<li>Botはフレンド一覧・自分のDM・グループDMを扱えません。1:1は同じサーバーのユーザーへのBot DMのみです。</li>
+							<li>一時チャット／一時サーバーは作りません。操作はBot参加＋権限のあるサーバー内のみです。</li>
+						</ol>
+					</section>
+				)}
+			</div>
+		</div>
+	);
+
 	return (
 		<div className={styles.screen} role="dialog" aria-label="Discordモード" data-flx="discord.mode.screen">
 			<header className={styles.header} data-flx="discord.mode.header">
@@ -472,6 +796,10 @@ function DiscordModeScreen() {
 				<h2 className={styles.title} data-flx="discord.mode.title">
 					Discord
 				</h2>
+				<button type="button" className={styles.mixerButton} aria-label="Discord設定" title="Discord設定"
+					aria-pressed={view === 'settings'} onClick={() => setView(view === 'settings' ? 'main' : 'settings')} data-flx="discord.mode.settings-button">
+					<GearIcon weight="bold" className={styles.mixerButtonIcon} />
+				</button>
 				<StudioMixerButton className={styles.mixerButton} activeClassName={styles.mixerButtonActive} iconClassName={styles.mixerButtonIcon} />
 				<span className={styles.status} role="status" data-flx="discord.mode.status">
 					{loggedIn
@@ -481,6 +809,7 @@ function DiscordModeScreen() {
 							: '○'}
 				</span>
 			</header>
+			{view === 'settings' ? settingsScreen : (
 			<div className={styles.layout} data-flx="discord.mode.layout">
 				<nav className={styles.rail} aria-label="サーバー" data-flx="discord.mode.rail">
 					{guilds.map((guild) => (
@@ -514,7 +843,7 @@ function DiscordModeScreen() {
 							))}
 						</div>
 					))}
-					<div className={styles.userPanel} data-flx="discord.mode.user-panel">{loggedIn ? `● ${bot?.botTag ?? 'Bot'}` : '○ Bot'}</div>
+					<div className={styles.userPanel} data-flx="discord.mode.user-panel"><span>{loggedIn ? `● ${bot?.botTag ?? 'Bot'}` : '○ Bot'}</span><button type="button" className={styles.userPanelGear} aria-label="Discord設定" title="Discord設定" onClick={() => setView('settings')} data-flx="discord.mode.user-panel.settings"><GearIcon weight="bold" className={styles.mixerButtonIcon} /></button></div>
 			</aside>
 			<div className={styles.body} data-flx="discord.mode.body">
 				<div className={styles.channelHeader} data-flx="discord.mode.channel-header">
@@ -602,54 +931,6 @@ function DiscordModeScreen() {
 							更新
 						</button>
 					</div>
-					<div className={styles.row}>
-						<label className={styles.label}>
-							招待
-							<select
-								className={styles.select}
-								value={invitePreset}
-								onChange={(event) => setInvitePreset(event.target.value)}
-								data-flx="discord.mode.invite-preset"
-							>
-								<option value="basic">基本</option>
-								<option value="moderation">モデレーション</option>
-								<option value="management">管理</option>
-							</select>
-						</label>
-						<button
-							type="button"
-							className={styles.button}
-							onClick={() =>
-								void api.discordInviteUrl(bot?.applicationId ?? '', invitePreset).then((result) => {
-									if (result.ok) setInviteUrl(result.url ?? '');
-									else say(result.error ?? '招待URLを生成できません。先に接続テストしてください。', false);
-								})
-							}
-							data-flx="discord.mode.invite-url"
-						>
-							招待URL
-						</button>
-					</div>
-					{inviteUrl !== '' && (
-						<div className={styles.row}>
-							<span className={styles.mono} data-flx="discord.mode.invite-url-text">
-								{inviteUrl}
-							</span>
-							<button
-								type="button"
-								className={styles.button}
-								onClick={() =>
-									void navigator.clipboard
-										.writeText(inviteUrl)
-										.then(() => say('コピーしました。'))
-										.catch(() => say('コピーに失敗しました。手動でコピーしてください。', false))
-								}
-								data-flx="discord.mode.invite-copy"
-							>
-								コピー
-							</button>
-						</div>
-					)}
 				</section>
 
 				{noticeList.length > 0 && (
@@ -1303,28 +1584,6 @@ function DiscordModeScreen() {
 						</details>
 					</>
 				)}
-				<details className={styles.card} open={persistedDetailsOpen('bridge')} onToggle={(e) => persistDetailsOpen('bridge', e)} data-flx="discord.mode.bridge">
-					<summary className={styles.cardTitle}>ブリッジ</summary>
-					<div className={styles.row}>
-						<input className={styles.input} placeholder="DiscordチャンネルID" id="bridge-discord" />
-						<input className={styles.input} placeholder="FluxerチャンネルID" id="bridge-fluxer" />
-						<select className={styles.input} id="bridge-kind"><option value="text">テキスト</option><option value="voice">ボイス</option></select>
-						<button type="button" className={styles.button} onClick={() => {
-							const d=(document.getElementById('bridge-discord') as HTMLInputElement)?.value.trim();
-							const f=(document.getElementById('bridge-fluxer') as HTMLInputElement)?.value.trim();
-							const k=(document.getElementById('bridge-kind') as HTMLSelectElement)?.value;
-							if(!d||!f){say('両方のIDが必要です',false);return;}
-							const key='fluxer-bridge-mappings'; const cur=JSON.parse(localStorage.getItem(key)??'[]');
-							cur.push({id:`bridge-${Date.now()}`,discordGuildId:selGuild??'',discordChannelId:d,fluxerChannelId:f,kind:k,enabled:true,direction:'both'});
-							localStorage.setItem(key,JSON.stringify(cur)); say('対応付けを追加しました');
-						}}>追加</button>
-					</div>
-					<textarea className={styles.input} placeholder='テンプレートJSON [{"discordChannelId":"...","fluxerChannelId":"..."}]' id="bridge-template" rows={3} />
-					<button type="button" className={styles.button} onClick={() => {
-						try{const v=(document.getElementById('bridge-template') as HTMLTextAreaElement)?.value; const list=JSON.parse(v); const arr=Array.isArray(list)?list:list.mappings;
-						localStorage.setItem('fluxer-bridge-mappings',JSON.stringify(arr.map((m:any)=>({...m,enabled:false})))); say('取り込みました（無効状態）');}catch{say('JSONが不正です',false);}
-					}}>取り込み</button>
-				</details>
 			</div>
 			<aside className={styles.memberList} aria-label="メンバー" data-flx="discord.mode.member-list">
 				<div className={styles.category}>メンバー — {members.length}</div>
@@ -1339,6 +1598,7 @@ function DiscordModeScreen() {
 				))}
 			</aside>
 			</div>
+			)}
 		</div>
 	);
 }
