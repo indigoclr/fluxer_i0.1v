@@ -16,7 +16,6 @@ import {
 import {
 	applyContentHintToTrack,
 	resolveVoiceProcessing,
-	type VoiceProcessingMode,
 } from '@app/features/voice/utils/VoiceProcessingProfile';
 import {boostedVoiceVolumePercentToTrackVolume} from '@app/features/voice/utils/VoiceVolumeUtils';
 import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
@@ -30,7 +29,6 @@ export interface MicTestSettings {
 	outputDeviceId: string;
 	inputVolume: number;
 	outputVolume: number;
-	voiceProcessingMode: VoiceProcessingMode;
 	stereoMicrophone: boolean;
 }
 
@@ -63,14 +61,12 @@ export const useMicTest = (settings: MicTestSettings) => {
 			JSON.stringify({
 				inputDeviceId: settings.inputDeviceId,
 				outputDeviceId: settings.outputDeviceId,
-				voiceProcessingMode: settings.voiceProcessingMode,
 				stereoMicrophone: settings.stereoMicrophone,
 			}),
 		[
 			settings.inputDeviceId,
 			settings.outputDeviceId,
 			settings.stereoMicrophone,
-			settings.voiceProcessingMode,
 		],
 	);
 	const updateLevel = useCallback(() => {
@@ -179,7 +175,7 @@ export const useMicTest = (settings: MicTestSettings) => {
 			}
 			finalMonitor?.stop();
 			if (!isCurrent()) return;
-			const profile = resolveVoiceProcessing(settings, settings.stereoMicrophone);
+			const profile = resolveVoiceProcessing(settings.stereoMicrophone);
 			const baseAudioConstraints: MediaTrackConstraints & {voiceIsolation?: boolean} = {
 				echoCancellation: false,
 				noiseSuppression: false,
@@ -233,7 +229,6 @@ export const useMicTest = (settings: MicTestSettings) => {
 				sourceTrack,
 				channelCount: profile.stereoCapture ? 2 : 1,
 				resolveConfig: () => ({
-					backend: resolveVoiceProcessing(settings, false).noiseSuppressionBackend,
 					inputVolumePercent: inputVolumeRef.current,
 					gateEnabled: false,
 					gateAuto: true,
