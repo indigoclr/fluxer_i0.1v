@@ -92,8 +92,9 @@ describe('vst3 scan cache (path+size+mtime)', () => {
 describe('low-spec hooks', () => {
 	it('undetected auto starts low, fixed tier wins', () => {
 		const settings = defaultStudioProfile().settings;
-		expect(resolveQualityTier({...settings, qualityTier: 'auto', machineDetected: false})).toBe('low');
-		expect(resolveQualityTier({...settings, qualityTier: 'minimum', machineDetected: false})).toBe('minimum');
+		expect(resolveQualityTier({...settings, qualityTier: 'auto'})).toBe('low');
+		expect(resolveQualityTier({...settings, qualityTier: 'auto'}, {cores: 16, totalRamGB: 32, gpuName: 'GeForce RTX', hwEncoder: true})).toBe('high');
+		expect(resolveQualityTier({...settings, qualityTier: 'minimum'})).toBe('minimum');
 	});
 
 	it('minimum tier caps meter/preview/encode and queue', () => {
@@ -114,7 +115,7 @@ describe('low-spec hooks', () => {
 			qualityTier: 'high' as const,
 			heavyEffectsOff: true,
 		};
-		const hooks = lowSpecHooks(settings);
+		const hooks = lowSpecHooks(settings, undefined, {cores: 16, totalRamGB: 32, gpuName: 'GeForce RTX', hwEncoder: true});
 		// Meter fps is tier-owned fixed caps, not a profile setting.
 		expect(hooks.meterFps).toBe(60);
 		expect(hooks.animationsEnabled).toBe(false);
@@ -125,13 +126,11 @@ describe('low-spec hooks', () => {
 		const settings = {
 			...defaultStudioProfile().settings,
 			qualityTier: 'high' as const,
-			detectedHwEncoder: true,
 		};
-		expect(lowSpecHooks(settings, 'low').effectiveTier).toBe('low');
+		const hw = {cores: 16, totalRamGB: 32, gpuName: 'GeForce RTX', hwEncoder: true};
+		expect(lowSpecHooks(settings, 'low', hw).effectiveTier).toBe('low');
 		// Software encoder caps balanced/low to minimum (existing rule).
-		expect(
-			lowSpecHooks({...settings, detectedHwEncoder: false}, 'low').effectiveTier,
-		).toBe('minimum');
+		expect(lowSpecHooks(settings, 'low', {...hw, hwEncoder: false}).effectiveTier).toBe('minimum');
 	});
 });
 
@@ -160,10 +159,10 @@ describe('feedback cap across all gain stages (TS mirror)', () => {
 		expect(total).toBeLessThanOrEqual(-12 + 1e-9);
 	});
 
-	it('legacy preFader is ignored: fader gain counts in the loop total', () => {
+	it('preFader tap no longer exists: fader gain counts in the loop total', () => {
 		const routes = [
-			{...route('r1', 'a', 'b', 0), legacyPreFader: true},
-			{...route('r2', 'b', 'a', 0), legacyPreFader: true},
+			{...route('r1', 'a', 'b', 0), preFader: true},
+			{...route('r2', 'b', 'a', 0), preFader: true},
 		];
 		const gains = effectiveRouteGainsDb(routes, context);
 		const tap = 12 + 20 * Math.log10(2);
@@ -174,16 +173,37 @@ describe('feedback cap across all gain stages (TS mirror)', () => {
 
 describe('render-loopback self-capture', () => {
 	const routes = [
-		{id: 'r1', fromId: 'daw-share', toId: 'live-bus', gainDb: 0, enabled: true, muted: false},
+		{id: 'r1', fromId: 'input-1', toId: 'live-bus', gainDb: 0, enabled: true, muted: false},
 		{id: 'r2', fromId: 'live-bus', toId: 'fluxer-live', gainDb: 0, enabled: true, muted: false},
 	];
+	const source = (inputKind: 'wasapi-loopback' | 'wasapi-process-loopback') => ({
+		id: 'input-1',
+		kind: 'mixer-input' as const,
+		name: 'Input 1',
+		enabled: true,
+		deviceId: 'dev-1',
+		channelPairStart: 0,
+		mono: false,
+		latencyCompensationMs: 0,
+		inputKind,
+		trackName: '',
+		trackEnabled: true,
+	});
 
 	it('detects wasapi-loopback reaching a destination, not process loopback', () => {
 		expect(
-			renderLoopbackSelfCapture({routes, dawShare: {inputKind: 'wasapi-loopback'}}),
+			renderLoopbackSelfCapture({routes, sources: [source('wasapi-loopback')]}),
 		).toBe(true);
 		expect(
-			renderLoopbackSelfCapture({routes, dawShare: {inputKind: 'process-loopback'}}),
+			renderLoopbackSelfCapture({routes, sources: [source('wasapi-process-loopback')]}),
+		).toBe(false);
+		// A render-loopback source whose routes never reach a
+		// destination is not self-capture.
+		expect(
+			renderLoopbackSelfCapture({
+				routes: [routes[0] as (typeof routes)[number]],
+				sources: [source('wasapi-loopback')],
+			}),
 		).toBe(false);
 	});
 
@@ -191,8 +211,8 @@ describe('render-loopback self-capture', () => {
 		const profile = defaultStudioProfile();
 		const problems = validateRouting({
 			...profile,
+			sources: [...profile.sources, source('wasapi-loopback')],
 			routes: routes.map((r) => ({...r, followMainPan: true, pan: 0})),
-			dawShare: {...profile.dawShare, inputKind: 'wasapi-loopback'},
 		});
 		expect(problems.some((p) => p.kind === 'render-loopback-self-capture')).toBe(true);
 	});
