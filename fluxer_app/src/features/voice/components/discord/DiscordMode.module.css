@@ -446,3 +446,35 @@
 .channelRow, .memberRow, .railIcon { transition: background-color 0.12s ease, color 0.12s ease, border-radius 0.12s ease; }
 @media (prefers-reduced-motion: reduce) { .dmRow, .messageActions, .channelRow, .memberRow, .railIcon { transition: none; } }
 @media (forced-colors: active) { .composerInput, .contextMenu, .messageAction { border-color: CanvasText; } }
+
+/* Center panel stored by default: categorized channels take the width,
+   center keeps only its header/status strip until opened when needed. */
+.centerContent { display: flex; flex-direction: column; gap: var(--spacing-3); min-width: 0; }
+.centerContent[hidden] { display: none; }
+.centerToggle { margin-inline-start: auto; flex: none; white-space: nowrap; }
+.layoutCenterCollapsed .sidebar { flex: 1 1 auto; width: auto; min-width: 15rem; }
+.bodyCollapsed { flex: 0 0 20rem; max-width: 20rem; margin-inline: 0; overflow: hidden; }
+.bodyCollapsed .channelHeader { flex-wrap: wrap; }
+@media (max-width: 56rem) {
+	.layoutCenterCollapsed .sidebar { min-width: 12rem; }
+	.bodyCollapsed { flex-basis: 14rem; max-width: 14rem; }
+}
+
+/* Fluxer channel grouping: category headers, unread, joined state.
+   Rows use content-visibility so very large servers render cheaply
+   without a virtual-list dependency. */
+.sidebarScroll { flex: 1; min-height: 0; overflow-y: auto; }
+.categoryHeader { display: flex; align-items: center; gap: 0.25rem; width: 100%; padding: 1rem 0.5rem 0.25rem; border: none; background: none; color: var(--discord-muted); font: inherit; font-size: 0.6875rem; font-weight: 700; text-transform: uppercase; text-align: start; cursor: pointer; }
+.categoryHeader:hover { color: var(--discord-text); }
+.categoryChevron { flex: none; font-size: 0.625rem; }
+.channelRow { display: flex; align-items: center; gap: 0.375rem; content-visibility: auto; contain-intrinsic-size: auto 2rem; }
+.channelIcon { flex: none; opacity: 0.75; }
+.channelName { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.channelUnread { color: var(--discord-text); font-weight: 700; }
+.unreadDot { flex: none; width: 0.5rem; height: 0.5rem; margin-inline-start: -0.75rem; border-radius: var(--radius-full); background: var(--discord-text); }
+.mentionBadge { flex: none; min-width: 1.125rem; padding: 0 0.3125rem; border-radius: var(--radius-full); background: var(--status-danger); color: var(--text-on-brand-primary); font-size: 0.6875rem; font-weight: 700; line-height: 1.125rem; text-align: center; }
+.joinedBadge { flex: none; padding: 0 0.375rem; border-radius: var(--radius-full); background: var(--discord-selected); color: var(--discord-ok); font-size: 0.6875rem; font-weight: 700; line-height: 1.125rem; }
+.occupantCount { flex: none; color: var(--discord-muted); font-size: 0.75rem; }
+.channelSkeleton { height: 1.75rem; margin: 0.25rem 0.5rem; border-radius: var(--radius-md); background: var(--discord-hover); opacity: 0.55; }
+.dmRow { content-visibility: auto; contain-intrinsic-size: auto 2.5rem; }
+@media (forced-colors: active) { .unreadDot, .mentionBadge, .joinedBadge { border: 0.0625rem solid CanvasText; } }
