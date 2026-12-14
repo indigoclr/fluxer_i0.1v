@@ -15,6 +15,11 @@ import {
 	shouldRecordHistory,
 } from '@app/features/voice/components/mixer/MixerHistory';
 import styles from '@app/features/user/components/modals/tabs/StudioTab.module.css';
+import {
+	AudioSettingsSection,
+	InCallSettingsSection,
+	VideoSettingsSection,
+} from '@app/features/user/components/modals/tabs/VoiceVideoTab';
 import * as ModalCommands from '@app/features/ui/commands/ModalCommands';
 import {openDiscordModeSettings} from '@app/features/voice/components/discord/DiscordMode';
 import type React from 'react';
@@ -308,7 +313,7 @@ interface EngineStatus {
 		liveLeftDb: number;
 		liveRightDb: number;
 		/** Per built-in-slot gain reduction, when the engine reports it. */
-		builtinGr?: Array<{slotId: string; grDb: number; clip: boolean; upwardGainDb?: number; gateOpen?: boolean}>;
+		builtinGr?: Array<{slotId: string; grDb: number; clip: boolean; upwardGainDb?: number; gateOpen?: boolean | null; inDb?: number; outDb?: number}>;
 		chainSlots?: Array<{slotId: string; loaded: boolean; bypassed: boolean; failed: boolean; processed: boolean; inDb: number; outDb: number}>;
 	} | null;
 	silenceWarning?: {silent: boolean; message?: string} | null;
@@ -404,9 +409,9 @@ const TIER_TABLE: Record<
 	QualityTierName,
 	{sceneWidth: number; sceneHeight: number; sceneFps: number; videoBitrateKbps: number; meterFps: number; pluginWarnAbove: number}
 > = {
-	high: {sceneWidth: 1920, sceneHeight: 1080, sceneFps: 60, videoBitrateKbps: 12000, meterFps: 30, pluginWarnAbove: 16},
-	balanced: {sceneWidth: 1920, sceneHeight: 1080, sceneFps: 30, videoBitrateKbps: 6000, meterFps: 20, pluginWarnAbove: 12},
-	low: {sceneWidth: 1280, sceneHeight: 720, sceneFps: 30, videoBitrateKbps: 2500, meterFps: 15, pluginWarnAbove: 8},
+	high: {sceneWidth: 1920, sceneHeight: 1080, sceneFps: 60, videoBitrateKbps: 12000, meterFps: 60, pluginWarnAbove: 16},
+	balanced: {sceneWidth: 1920, sceneHeight: 1080, sceneFps: 30, videoBitrateKbps: 6000, meterFps: 30, pluginWarnAbove: 12},
+	low: {sceneWidth: 1280, sceneHeight: 720, sceneFps: 30, videoBitrateKbps: 2500, meterFps: 20, pluginWarnAbove: 8},
 	minimum: {sceneWidth: 854, sceneHeight: 480, sceneFps: 15, videoBitrateKbps: 1200, meterFps: 10, pluginWarnAbove: 4},
 };
 
@@ -441,17 +446,17 @@ function capTierForSoftware(tier: QualityTierName, hwEncoder: boolean | undefine
 // StudioSections.ts (search/sidebar) so the heading explains itself the
 // same way original settings sections do.
 const SECTION_DESCRIPTIONS: Record<string, string> = {
-	'studio-discord': 'トークン・招待・通知はDiscord設定へ。',
-	'studio-audio-share': 'DAW・アプリ音声を入力して共有。',
-	'studio-screen-share': '開始はピッカー。ここは範囲・共有先。',
+	'studio-discord': 'Discord出力・設定への入口。',
+	'studio-audio-share': 'DAW・アプリ音声の入力。',
+	'studio-screen-share': '開始はピッカー。範囲・シーン。',
 	'studio-mixer': '通話ミキサーと共通設定。',
 	'studio-vst3': 'スキャン・認可・ブラックリスト。',
 	'studio-routing': '入力×出力の俯瞰。バス音量はミキサー。',
-	'studio-shared-inputs': '入力毎のモノ／ステレオ。',
+	'studio-shared-inputs': '入力毎の形式・無音・DAWペア。',
 	'studio-scene': 'シーン編集とソース配置。',
 	'studio-low-spec': '品質ティア・自動降格。',
-	'studio-quality': '上限はティア。通常画質はビデオ設定。',
-	'studio-tracks': 'トラック上限・無音警告・電源。',
+	'studio-quality': '音声ビットレート。',
+	'studio-tracks': '共有先・トラック・送信。',
 	'studio-test': 'セルフ／ステレオ確認。',
 };
 
@@ -1046,10 +1051,10 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 		return (
 			<SettingsTabContainer data-flx="user.studio-tab.settings-tab-container">
 				<div className={styles.root}>
-					<h2 className={styles.sectionTitle}>スタジオ</h2>
-					<p className={styles.err}>
-						エラー: ブリッジ未読込。再起動しても直らなければ報告してください。
-					</p>
+					<p className={styles.err}>スタジオ未読込。標準の音声・ビデオ設定は使用できます。</p>
+					<AudioSettingsSection data-flx="user.studio-tab.audio-settings-section" />
+					<VideoSettingsSection data-flx="user.studio-tab.video-settings-section" />
+					<InCallSettingsSection data-flx="user.studio-tab.in-call-settings-section" />
 				</div>
 			</SettingsTabContainer>
 		);
@@ -1058,8 +1063,10 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 		return (
 			<SettingsTabContainer data-flx="user.studio-tab.settings-tab-container">
 				<div className={styles.root}>
-					<h2 className={styles.sectionTitle}>スタジオ</h2>
 					<p className={styles.err}>{loadError}</p>
+					<AudioSettingsSection data-flx="user.studio-tab.audio-settings-section" />
+					<VideoSettingsSection data-flx="user.studio-tab.video-settings-section" />
+					<InCallSettingsSection data-flx="user.studio-tab.in-call-settings-section" />
 				</div>
 			</SettingsTabContainer>
 		);
@@ -1068,8 +1075,10 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 		return (
 			<SettingsTabContainer data-flx="user.studio-tab.settings-tab-container">
 				<div className={styles.root}>
-					<h2 className={styles.sectionTitle}>スタジオ</h2>
-					<Note>読み込み中…</Note>
+					<Note>スタジオ読み込み中…</Note>
+					<AudioSettingsSection data-flx="user.studio-tab.audio-settings-section" />
+					<VideoSettingsSection data-flx="user.studio-tab.video-settings-section" />
+					<InCallSettingsSection data-flx="user.studio-tab.in-call-settings-section" />
 				</div>
 			</SettingsTabContainer>
 		);
@@ -1348,7 +1357,7 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 			silenceThresholdDb: -70,
 			silenceWarnAfterMs: 3000,
 			powerGraceMs: 10000,
-			meterFps: 30,
+			meterFps: 60,
 			maxTracks: 8,
 			trackFallback: 'mix',
 			stereoTestLeftHz: 440,
@@ -1424,13 +1433,12 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 	};
 	const applyLowSpecPreset = (): void => {
 		loadCountersRef.current = {hot: 0, clear: 0};
-		const previousMeterFps = settings.meterFps;
 		update((draft) => {
 			draft.settings.qualityTier = 'low';
 		});
 		applyRequestedTier('low', '低スペックプリセット', settings.detectedHwEncoder, (s) => {
 			s.heavyEffectsOff = true;
-			s.meterFps = Math.min(previousMeterFps, TIER_TABLE.low.meterFps);
+			s.meterFps = TIER_TABLE.low.meterFps;
 		});
 		setMsg('low-spec', '低スペックプリセットを適用しました。');
 	};
@@ -1518,23 +1526,19 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 				{showGuide && (
 					<div className={styles.banner}>
 						<div>
-							<strong>音声・ビデオはスタジオに統合済み。</strong>
+							<strong>オーディオは入力→出力、ビデオは入力→画質の順。</strong>
 							<Note>
-								標準は上部、スタジオは下部。まずテストとDAW共有。
+								追加機能も各段階に組み込み済み。
 							</Note>
 						</div>
 						<Btn onClick={dismissGuide}>閉じる</Btn>
 					</div>
 				)}
 
-<Section id="studio-discord" title="Discord">
-					<Note>トークン・招待・通知・送信ゲインはDiscord設定へ。</Note>
-					<div className={styles.row}>
-						<Btn onClick={() => { openDiscordModeSettings(); ModalCommands.popByModalType('user-settings'); }}>Discordモードの設定を開く</Btn>
-					</div>
-				</Section>
-
-				<Section id="studio-audio-share" title="DAW出力・オーディオ共有">
+				<AudioSettingsSection
+					data-flx="user.studio-tab.audio-settings-section"
+					inputExtras={<>
+				<Section id="studio-audio-share" title="DAW・アプリ入力">
 					<ol className={styles.guide}>
 						{DAW_SHARE_SETUP_GUIDE_JA.map((item, i) => (
 							<li key={i}>{item}</li>
@@ -1650,157 +1654,45 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 					</div>
 					{msg('preset')}
 				</Section>
-
-								<Section id="studio-screen-share" title="画面共有" defaultOpen>
-					<Note>開始・停止はピッカー。ここは範囲・共有先のみ。通常画質はビデオ設定。</Note>
+				<Section id="studio-shared-inputs" title="共有インプット">
+					<Note>入力毎モノ／ステレオ。無音・DAWペアは全体値。共有先はルーティング。</Note>
 					<div className={styles.row}>
-						<Btn big onClick={() => { void import('@app/features/voice/components/modals/ScreenSharePickerModal').then((m) => m.openScreenSharePickerModal()); }}>画面共有ピッカーを開く</Btn>
+						<Btn onClick={() => void rescanDevices()}>デバイス再スキャン</Btn>
 					</div>
-					<Check label="範囲取り込み（リージョンクロップ）を有効化" checked={settings.screenShareRegionEnabled ?? false} onChange={(v) => setSetting('screenShareRegionEnabled', v)} />
+					<Note>{deviceInfo}</Note>
+					{profile.sources.map((src, i) => {
+						const patchSource = (patch: Partial<StudioSource>): void =>
+							update((draft) => {
+								Object.assign(draft.sources[i]!, patch);
+							});
+						return (
+							<div key={src.id} className={styles.card}>
+								<strong>{src.name}</strong>
+								<Note>
+									{src.kind} / {src.deviceId || 'デバイス未選択'}
+								</Note>
+								<Check
+									label="モノラル（外すとステレオ）"
+									checked={src.mono}
+									onChange={(v) => patchSource({mono: v})}
+								/>
+							</div>
+						);
+					})}
 					<div className={styles.row}>
-						<Btn onClick={() => { setSetting('screenShareRegionWidth', 1920); setSetting('screenShareRegionHeight', 1080); }}>プリセット 1920×1080</Btn>
-						<Btn onClick={() => { setSetting('screenShareRegionWidth', 1280); setSetting('screenShareRegionHeight', 720); }}>プリセット 1280×720</Btn>
-						<Btn onClick={() => { setSetting('screenShareRegionWidth', 854); setSetting('screenShareRegionHeight', 480); }}>プリセット 854×480</Btn>
 					</div>
-					<NumField label="範囲 X px" value={settings.screenShareRegionX ?? 0} min={0} max={7680} onChange={(v) => setSetting('screenShareRegionX', v)} />
-					<NumField label="範囲 Y px" value={settings.screenShareRegionY ?? 0} min={0} max={4320} onChange={(v) => setSetting('screenShareRegionY', v)} />
-					<NumField label="範囲 幅 px" value={settings.screenShareRegionWidth ?? 1280} min={16} max={7680} step={2} onChange={(v) => setSetting('screenShareRegionWidth', v)} />
-					<NumField label="範囲 高さ px" value={settings.screenShareRegionHeight ?? 720} min={16} max={4320} step={2} onChange={(v) => setSetting('screenShareRegionHeight', v)} />
-					<Check label="シーン合成を共有ソースにする（未配線・保存のみ）" checked={settings.screenShareSceneSource ?? false} onChange={(v) => setSetting('screenShareSceneSource', v)} />
-					<Note>オーディオ共有は単独開始可。ミキサーのAudioでも切替可。</Note>
-					<Check label={settings.audioShareEnabled ? 'オーディオ共有 ● 開始中' : 'オーディオ共有を開始'} checked={settings.audioShareEnabled ?? false} onChange={(v) => setSetting('audioShareEnabled', v)} />
-					<label className={styles.label}>
-						共有先
-						<select className={styles.select} value={settings.audioShareDestination ?? 'fluxer'} onChange={(e) => setSetting('audioShareDestination', e.target.value as StudioSettings['audioShareDestination'])}>
-							<option value="fluxer">Fluxer</option>
-							<option value="discord">Discord</option>
-							<option value="both">両方</option>
-						</select>
-					</label>
-					<label className={styles.label}>
-						トラック名（受信側表示）
-						<input className={styles.numberInput} type="text" value={settings.audioShareTrackName ?? 'オーディオ共有'} onChange={(e) => setSetting('audioShareTrackName', e.target.value)} />
-					</label>
-				</Section>
-
-				<Section id="studio-mixer" title="ミキサー" defaultOpen>
-					<Note>声: 入力→プリアンプ→チェーン→Pre→ミュート→フェーダー→Post→出力プリアンプ→出力。処理は声専用。プリアンプ0〜200%。自動保存・即時反映。</Note>
-					<Note>警告は「!」。インサート位置保持（A〜J・16）。内蔵編集はミキサー。Ctrl=クラッチ。ステレオ=デュアルパン、声=単一、マスター=パン無し。</Note>
-					<div className={styles.row}>
-						<label>Pan Depth（中央減衰）
-							<select value={String(profile.settings.panDepthDb ?? 0)} onChange={(e) => update((draft) => {draft.settings.panDepthDb = Number(e.target.value);}, true)}>
-								<option value="-2.5">-2.5 dB</option>
-								<option value="-3">-3 dB（新規既定）</option>
-								<option value="-4.5">-4.5 dB</option>
-								<option value="-6">-6 dB</option>
-								<option value="0">0 dB（旧バランス則）</option>
-							</select>
-						</label>
-					</div>
-					<div className={styles.row}>
-						<label>マスター旧バランス（-100〜100、0で無効）
-							<input type="range" min={-100} max={100} step={1} value={Math.round((profile.settings.masterPan ?? 0) * 100)} onChange={(e) => update((draft) => {draft.settings.masterPan = Number(e.target.value) / 100;})} />
-							<span>{Math.round((profile.settings.masterPan ?? 0) * 100)}</span>
-						</label>
-					</div>
-					<div className={styles.row}><Btn onClick={undo} disabled={!historyRef.current.canUndo}>↩ 元に戻す (Ctrl+Z)</Btn><Btn onClick={redo} disabled={!historyRef.current.canRedo}>↪ やり直す (Ctrl+Y)</Btn></div>
-					<MixerViewControls profile={profile} onEdit={update} />
-					<MixerStripBank
-						profile={profile}
-						levels={engine?.levels ?? null}
-						engineRunning={engine == null ? null : engine.running}
-						silenceSilent={engine?.silenceWarning?.silent === true}
-						latencyMs={engine?.latency?.totalMs ?? null}
-						onEdit={update}
-					/>
-					<Note>内蔵4種は声専用・レイテンシ0。下のチェーンで追加・編集。プリセットはプリアンプ含む。</Note>
-					<div className={styles.row}>
-						<Btn
-							onClick={() => {
-								if (!window.confirm('ミキサー初期化？ レベル等を既定へ。名前・色・順序・ルーティング・インサート保持。Ctrl+Z可。')) return;
-								update((next) => {
-									for (const strip of next.strips) {
-										strip.gainDb = 0; strip.pan = 0; if (strip.panLeft != null) strip.panLeft = -1; if (strip.panRight != null) strip.panRight = 1; strip.legacyPanDepthDb = 0; strip.muted = false; strip.solo = false;
-										strip.monitor = false; strip.monitorGainDb = 0;
-										strip.preampPercent = 100; strip.outputPreampPercent = 100;
-										strip.groupId = null; strip.inactive = false;
-									}
-									for (const bus of next.buses) {
-										bus.gainDb = 0; bus.pan = 0; bus.panLeft = -1; bus.panRight = 1; bus.legacyPanDepthDb = 0; bus.muted = false; bus.solo = false;
-										bus.soloSafe = false; bus.preampPercent = 100;
-										bus.outputPreampPercent = 100; bus.inactive = false;
-									}
-									next.settings.masterGainDb = 0; next.settings.masterMuted = false;
-									next.settings.masterPan = 0; next.settings.masterSoloSafe = true;
-									next.settings.masterOutputPreampPercent = 100;
-								}, true);
-							}}
-						>
-							ミキサー初期化
-						</Btn>
-					</div>
-					<label className={styles.label}>
-						プリセット名
-						<input
-							className={styles.input}
-							type="text"
-							value={presetName}
-							onChange={(e) => setPresetName(e.target.value)}
-						/>
-					</label>
-					<div className={styles.row}>
-						<Btn
-							onClick={() => {
-								update((next) => {
-									const name = presetName.trim() || `プリセット ${(next.settings.mixerPresets || []).length + 1}`;
-									next.settings.mixerPresets = [...(next.settings.mixerPresets || []), {name, stripsJson: JSON.stringify(next.strips)}];
-								}, true);
-							}}
-						>
-							プリセット保存
-						</Btn>
-						<select
-							className={styles.select}
-							value={presetIndex}
-							onChange={(e) => setPresetIndex(Number(e.target.value))}
-						>
-							{(settings.mixerPresets || []).map((preset, i) => (
-								<option key={i} value={i}>
-									{preset.name}
-								</option>
-							))}
-						</select>
-						<Btn
-							onClick={() => {
-								const preset = (settings.mixerPresets || [])[presetIndex];
-								if (!preset) return;
-								try {
-									const presetStrips = JSON.parse(preset.stripsJson) as Array<ChannelStrip>;
-									if (!Array.isArray(presetStrips)) throw new Error('invalid preset');
-									update((next) => {
-										const byId = new Map(presetStrips.map((strip) => [strip.sourceId, strip]));
-										next.strips = next.strips.map((strip) => {
-											const saved = byId.get(strip.sourceId);
-											return saved == null ? strip : {...strip, ...saved, sourceId: strip.sourceId};
-										});
-									}, true);
-								} catch {
-									setMsg('mixer', 'プリセットの読み込みに失敗しました。', false);
-								}
-							}}
-						>
-							プリセット読込
-						</Btn>
-					</div>
-					{msg('mixer')}
-					<Note>全体バイパス／Dry・Wetは声専用。ゲートはチェーンへ追加し並替可。内蔵4種はレイテンシ0。</Note>
+					{msg('inputs')}
 					<Check
-						label="直接入力専用インサートチェーン全体をバイパス"
-						checked={settings.voiceFxBypassed}
-						onChange={(v) => update((draft) => { draft.settings.voiceFxBypassed = v; draft.voiceFx.bypassed = v; })}
+						label="無音警告（ASIO盲点）を表示"
+						checked={settings.silenceWarningEnabled}
+						onChange={(v) => setSetting('silenceWarningEnabled', v)}
 					/>
+					<NumField label="無音警告までの時間 ms" value={settings.silenceWarnAfterMs} min={500} max={30000} step={500} onChange={(v) => setSetting('silenceWarnAfterMs', v)} />
+					<NumField label="無音しきい値 dB（全体・エンジン実効）" value={settings.silenceThresholdDb} min={-90} max={-30} onChange={(v) => setSetting('silenceThresholdDb', v)} />
+					<NumField label="DAW入力チャンネルペア開始番号（全体）" value={settings.dawChannelPairStart} min={0} max={62} step={2} onChange={(v) => setSetting('dawChannelPairStart', v)} />
 				</Section>
-
+				</>}
+					processingExtras={<>
 				<Section id="studio-vst3" title="プラグイン読み込み">
 					<Note>
 						スキャン・読み込み管理のみ。編集はミキサー。
@@ -1931,7 +1823,123 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 					</div>
 					{msg('vst3')}
 				</Section>
-
+				<Section id="studio-mixer" title="ミキサー" defaultOpen>
+					<Note>声: 入力→プリアンプ→チェーン→Pre→ミュート→フェーダー→Post→出力プリアンプ→出力。処理は声専用。プリアンプ0〜200%。自動保存・即時反映。</Note>
+					<Note>警告は「!」。インサート位置保持（A〜J・16）。内蔵編集はミキサー。Ctrl=クラッチ。ステレオ=デュアルパン、声=単一、マスター=パン無し。</Note>
+					<div className={styles.row}>
+						<label>Pan Depth（中央減衰）
+							<select value={String(profile.settings.panDepthDb ?? 0)} onChange={(e) => update((draft) => {draft.settings.panDepthDb = Number(e.target.value);}, true)}>
+								<option value="-2.5">-2.5 dB</option>
+								<option value="-3">-3 dB（新規既定）</option>
+								<option value="-4.5">-4.5 dB</option>
+								<option value="-6">-6 dB</option>
+								<option value="0">0 dB（旧バランス則）</option>
+							</select>
+						</label>
+					</div>
+					<div className={styles.row}>
+						<label>マスター旧バランス（-100〜100、0で無効）
+							<input type="range" min={-100} max={100} step={1} value={Math.round((profile.settings.masterPan ?? 0) * 100)} onChange={(e) => update((draft) => {draft.settings.masterPan = Number(e.target.value) / 100;})} />
+							<span>{Math.round((profile.settings.masterPan ?? 0) * 100)}</span>
+						</label>
+					</div>
+					<div className={styles.row}><Btn onClick={undo} disabled={!historyRef.current.canUndo}>↩ 元に戻す (Ctrl+Z)</Btn><Btn onClick={redo} disabled={!historyRef.current.canRedo}>↪ やり直す (Ctrl+Y)</Btn></div>
+					<MixerViewControls profile={profile} onEdit={update} />
+					<MixerStripBank
+						profile={profile}
+						levels={engine?.levels ?? null}
+						engineRunning={engine == null ? null : engine.running}
+						silenceSilent={engine?.silenceWarning?.silent === true}
+						latencyMs={engine?.latency?.totalMs ?? null}
+						onEdit={update}
+					/>
+					<Note>内蔵4種は声専用・レイテンシ0。下のチェーンで追加・編集。プリセットはプリアンプ含む。</Note>
+					<div className={styles.row}>
+						<Btn
+							onClick={() => {
+								if (!window.confirm('ミキサー初期化？ レベル等を既定へ。名前・色・順序・ルーティング・インサート保持。Ctrl+Z可。')) return;
+								update((next) => {
+									for (const strip of next.strips) {
+										strip.gainDb = 0; strip.pan = 0; if (strip.panLeft != null) strip.panLeft = -1; if (strip.panRight != null) strip.panRight = 1; strip.legacyPanDepthDb = 0; strip.muted = false; strip.solo = false;
+										strip.monitor = false; strip.monitorGainDb = 0;
+										strip.preampPercent = 100; strip.outputPreampPercent = 100;
+										strip.groupId = null; strip.inactive = false;
+									}
+									for (const bus of next.buses) {
+										bus.gainDb = 0; bus.pan = 0; bus.panLeft = -1; bus.panRight = 1; bus.legacyPanDepthDb = 0; bus.muted = false; bus.solo = false;
+										bus.soloSafe = false; bus.preampPercent = 100;
+										bus.outputPreampPercent = 100; bus.inactive = false;
+									}
+									next.settings.masterGainDb = 0; next.settings.masterMuted = false;
+									next.settings.masterPan = 0; next.settings.masterSoloSafe = true;
+									next.settings.masterOutputPreampPercent = 100;
+								}, true);
+							}}
+						>
+							ミキサー初期化
+						</Btn>
+					</div>
+					<label className={styles.label}>
+						プリセット名
+						<input
+							className={styles.input}
+							type="text"
+							value={presetName}
+							onChange={(e) => setPresetName(e.target.value)}
+						/>
+					</label>
+					<div className={styles.row}>
+						<Btn
+							onClick={() => {
+								update((next) => {
+									const name = presetName.trim() || `プリセット ${(next.settings.mixerPresets || []).length + 1}`;
+									next.settings.mixerPresets = [...(next.settings.mixerPresets || []), {name, stripsJson: JSON.stringify(next.strips)}];
+								}, true);
+							}}
+						>
+							プリセット保存
+						</Btn>
+						<select
+							className={styles.select}
+							value={presetIndex}
+							onChange={(e) => setPresetIndex(Number(e.target.value))}
+						>
+							{(settings.mixerPresets || []).map((preset, i) => (
+								<option key={i} value={i}>
+									{preset.name}
+								</option>
+							))}
+						</select>
+						<Btn
+							onClick={() => {
+								const preset = (settings.mixerPresets || [])[presetIndex];
+								if (!preset) return;
+								try {
+									const presetStrips = JSON.parse(preset.stripsJson) as Array<ChannelStrip>;
+									if (!Array.isArray(presetStrips)) throw new Error('invalid preset');
+									update((next) => {
+										const byId = new Map(presetStrips.map((strip) => [strip.sourceId, strip]));
+										next.strips = next.strips.map((strip) => {
+											const saved = byId.get(strip.sourceId);
+											return saved == null ? strip : {...strip, ...saved, sourceId: strip.sourceId};
+										});
+									}, true);
+								} catch {
+									setMsg('mixer', 'プリセットの読み込みに失敗しました。', false);
+								}
+							}}
+						>
+							プリセット読込
+						</Btn>
+					</div>
+					{msg('mixer')}
+					<Note>全体バイパス／Dry・Wetは声専用。ゲートはチェーンへ追加し並替可。内蔵4種はレイテンシ0。</Note>
+					<Check
+						label="直接入力専用インサートチェーン全体をバイパス"
+						checked={settings.voiceFxBypassed}
+						onChange={(v) => update((draft) => { draft.settings.voiceFxBypassed = v; draft.voiceFx.bypassed = v; })}
+					/>
+				</Section>
 				<Section id="studio-routing" title="ルーティング">
 					<Note>出力→入力割当は正規。循環時のみ警告し実効ゲイン-12dB上限。割当保持、ミュートで停止。自アプリ音は除外。</Note>
 					{loopRoutes.map(({route, path}) => (
@@ -2022,37 +2030,157 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 					</div>
 					{msg('matrix')}
 				</Section>
-
-				<Section id="studio-shared-inputs" title="共有インプット">
-					<Note>入力毎モノ／ステレオ。補正・無音・DAWペアはトラック割当の全体値。共有先はルーティング。</Note>
-					<div className={styles.row}>
-						<Btn onClick={() => void rescanDevices()}>デバイス再スキャン</Btn>
-					</div>
-					<Note>{deviceInfo}</Note>
-					{profile.sources.map((src, i) => {
-						const patchSource = (patch: Partial<StudioSource>): void =>
-							update((draft) => {
-								Object.assign(draft.sources[i]!, patch);
-							});
-						return (
-							<div key={src.id} className={styles.card}>
-								<strong>{src.name}</strong>
-								<Note>
-									{src.kind} / {src.deviceId || 'デバイス未選択'}
-								</Note>
-								<Check
-									label="モノラル（外すとステレオ）"
-									checked={src.mono}
-									onChange={(v) => patchSource({mono: v})}
-								/>
-							</div>
-						);
-					})}
-					<div className={styles.row}>
-					</div>
-					{msg('inputs')}
+				</>}
+					outputExtras={<>
+				<Section id="studio-quality" title="音声出力">
+					<Note>送信音声のビットレート。</Note>
+					<NumField label="音声ビットレート kbps" value={settings.audioBitrateKbps} min={64} max={510} step={16} onChange={(v) => setSetting('audioBitrateKbps', v)} />
 				</Section>
-
+				<Section id="studio-tracks" title="出力・トラック割当">
+					<Note>オーディオ共有は単独開始可。ミキサーのAudioでも切替可。</Note>
+					<Check label={settings.audioShareEnabled ? 'オーディオ共有 ● 開始中' : 'オーディオ共有を開始'} checked={settings.audioShareEnabled ?? false} onChange={(v) => setSetting('audioShareEnabled', v)} />
+					<label className={styles.label}>
+						共有先
+						<select className={styles.select} value={settings.audioShareDestination ?? 'fluxer'} onChange={(e) => setSetting('audioShareDestination', e.target.value as StudioSettings['audioShareDestination'])}>
+							<option value="fluxer">Fluxer</option>
+							<option value="discord">Discord</option>
+							<option value="both">両方</option>
+						</select>
+					</label>
+					<label className={styles.label}>
+						トラック名（受信側表示）
+						<input className={styles.numberInput} type="text" value={settings.audioShareTrackName ?? 'オーディオ共有'} onChange={(e) => setSetting('audioShareTrackName', e.target.value)} />
+					</label>
+					<NumField label="個別トラック上限" value={settings.maxTracks ?? 8} min={1} max={16} onChange={(v) => setSetting('maxTracks', v)} />
+					<Note>超過分はフォールバック先へ集約。</Note>
+					<label className={styles.label}>
+						上限超過時のフォールバック
+						<select
+							className={styles.select}
+							value={settings.trackFallback ?? 'mix'}
+							onChange={(e) => setSetting('trackFallback', e.target.value as StudioSettings['trackFallback'])}
+						>
+							<option value="mix">Mixへ集約</option>
+							<option value="none">集約しない</option>
+						</select>
+					</label>
+					<Note>AEC常時無効。自アプリ音の除外は維持。</Note>
+					<Note>レートはデバイス追従（内部48kHz）。デバイス・音量は音声設定。</Note>
+					<Check
+						label="声（モノ）とMix（ステレオ）を別トラックで送信"
+						checked={settings.publishSeparateTracks}
+						onChange={(v) => setSetting('publishSeparateTracks', v)}
+					/>
+					<Check
+						label="音楽用高音質プリセット（forceStereo・DTX無効）"
+						checked={settings.musicPreset}
+						onChange={(v) => setSetting('musicPreset', v)}
+					/>
+					<NumField label="電源管理の停止猶予 ms" value={settings.powerGraceMs} min={0} max={60000} step={1000} onChange={(v) => setSetting('powerGraceMs', v)} />
+					<NumField label="レイテンシ補正 ms（全体・エンジン実効）" value={settings.latencyCompensationMs} min={0} max={1000} onChange={(v) => setSetting('latencyCompensationMs', v)} />
+					<div className={styles.row}>
+						<Btn onClick={() => void resetSettings()}>設定を初期化</Btn>
+					</div>
+					{msg('settings')}
+				</Section>
+<Section id="studio-discord" title="Discord">
+					<Note>トークン・招待・通知・送信ゲインはDiscord設定へ。</Note>
+					<div className={styles.row}>
+						<Btn onClick={() => { openDiscordModeSettings(); ModalCommands.popByModalType('user-settings'); }}>Discordモードの設定を開く</Btn>
+					</div>
+				</Section>
+				</>}
+					testExtras={<>
+				<Section id="studio-test" title="テスト">
+					<Note>この画面で主要機能を確認可。</Note>
+					<Note>有効化でチェーン・DAWキャプチャ・Discord送信が動作。DAW自体に処理なし。</Note>
+					<Check
+						label="通話中（直接入力専用インサートチェーン・Voice FX 有効）"
+						checked={activity.inCall}
+						onChange={(v) => void applyActivity({...activity, inCall: v})}
+					/>
+					<Check
+						label="Live共有中（DAWキャプチャ・シーン合成 有効）"
+						checked={activity.liveSharing}
+						onChange={(v) => void applyActivity({...activity, liveSharing: v})}
+					/>
+					<Check
+						label="Discord送信中（Botアダプタ 有効）"
+						checked={activity.discordSending}
+						onChange={(v) => void applyActivity({...activity, discordSending: v})}
+					/>
+					<div className={styles.row}>
+						<Btn
+							onClick={() => void applyActivity({inCall: true, liveSharing: true, discordSending: true})}
+						>
+							全機能を有効化
+						</Btn>
+						<Btn
+							onClick={() =>
+								void applyActivity({inCall: false, liveSharing: false, discordSending: false})
+							}
+						>
+							全て無効化（通話外・低CPU）
+						</Btn>
+					</div>
+					{powerText && <Note>{powerText}</Note>}
+					<NumField label="ステレオ確認 Lトーン Hz" value={settings.stereoTestLeftHz ?? 440} min={50} max={8000} step={10} onChange={(v) => setSetting('stereoTestLeftHz', v)} />
+					<NumField label="ステレオ確認 Rトーン Hz" value={settings.stereoTestRightHz ?? 660} min={50} max={8000} step={10} onChange={(v) => setSetting('stereoTestRightHz', v)} />
+					<RangeField
+						label="ステレオ確認 レベル"
+						value={settings.stereoTestLevel ?? 0.2}
+						min={0.01}
+						max={0.5}
+						step={0.01}
+						valueLabel={(settings.stereoTestLevel ?? 0.2).toFixed(2)}
+						onChange={(v) => setSetting('stereoTestLevel', v)}
+					/>
+					<NumField label="ステレオ判定 分離しきい値 dB" value={settings.stereoSeparationDb ?? 6} min={1} max={30} onChange={(v) => setSetting('stereoSeparationDb', v)} />
+					<div className={styles.row}>
+						<Btn onClick={() => void runSelfTest()}>セルフテストを実行</Btn>
+						<Btn onClick={() => void playLeftRightTones()}>左右トーン確認（L→R）</Btn>
+						<Btn onClick={() => void runStereoTest()}>ステレオ確認テスト（L/R実測）</Btn>
+					</div>
+					<Note>L→R→両方を再生しL/R実測。スピーカー音を入力で拾う構成で確認。</Note>
+					{stereoMeters && (
+						<div>
+							<LevelMeter label="L" db={stereoMeters.leftDb} />
+							<LevelMeter label="R" db={stereoMeters.rightDb} />
+						</div>
+					)}
+					{stereoLines?.map((line, i) => (
+						<p key={i} className={line.ok === undefined ? styles.note : line.ok ? styles.ok : styles.err}>
+							{line.text}
+						</p>
+					))}
+					{selfTestRows?.map((row, i) => (
+						<p key={i} className={row.ok ? styles.ok : styles.err}>
+							{row.ok ? '✓' : '✗'} {row.name}: {row.detail}
+						</p>
+					))}
+				</Section>
+				</>}
+				/>
+				<VideoSettingsSection
+					data-flx="user.studio-tab.video-settings-section"
+					sourceExtras={<>
+								<Section id="studio-screen-share" title="画面共有" defaultOpen>
+					<Note>開始・停止はピッカー。範囲・シーンのみ。</Note>
+					<div className={styles.row}>
+						<Btn big onClick={() => { void import('@app/features/voice/components/modals/ScreenSharePickerModal').then((m) => m.openScreenSharePickerModal()); }}>画面共有ピッカーを開く</Btn>
+					</div>
+					<Check label="範囲取り込み（リージョンクロップ）を有効化" checked={settings.screenShareRegionEnabled ?? false} onChange={(v) => setSetting('screenShareRegionEnabled', v)} />
+					<div className={styles.row}>
+						<Btn onClick={() => { setSetting('screenShareRegionWidth', 1920); setSetting('screenShareRegionHeight', 1080); }}>プリセット 1920×1080</Btn>
+						<Btn onClick={() => { setSetting('screenShareRegionWidth', 1280); setSetting('screenShareRegionHeight', 720); }}>プリセット 1280×720</Btn>
+						<Btn onClick={() => { setSetting('screenShareRegionWidth', 854); setSetting('screenShareRegionHeight', 480); }}>プリセット 854×480</Btn>
+					</div>
+					<NumField label="範囲 X px" value={settings.screenShareRegionX ?? 0} min={0} max={7680} onChange={(v) => setSetting('screenShareRegionX', v)} />
+					<NumField label="範囲 Y px" value={settings.screenShareRegionY ?? 0} min={0} max={4320} onChange={(v) => setSetting('screenShareRegionY', v)} />
+					<NumField label="範囲 幅 px" value={settings.screenShareRegionWidth ?? 1280} min={16} max={7680} step={2} onChange={(v) => setSetting('screenShareRegionWidth', v)} />
+					<NumField label="範囲 高さ px" value={settings.screenShareRegionHeight ?? 720} min={16} max={4320} step={2} onChange={(v) => setSetting('screenShareRegionHeight', v)} />
+					<Check label="シーン合成を共有ソースにする（未配線・保存のみ）" checked={settings.screenShareSceneSource ?? false} onChange={(v) => setSetting('screenShareSceneSource', v)} />
+				</Section>
 				<Section id="studio-scene" title="シーン">
 					{profile.scenes.length ? (
 						profile.scenes.map((scene, si) => (
@@ -2186,7 +2314,8 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 					</div>
 					{msg('scenes')}
 				</Section>
-
+				</>}
+					qualityExtras={<>
 				<Section id="studio-low-spec" title="低スペック">
 					<Note>ティア変更は映像・メーターのみ。音声・ミキサー不変。</Note>
 					{machineNotice && (
@@ -2258,123 +2387,9 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 					)}
 					{msg('low-spec')}
 				</Section>
-
-				<Section id="studio-quality" title="シーン画質">
-					<Note>シーン上限はティア。通常画質はビデオ設定。ここは音声ビットレート。</Note>
-					<NumField label="音声ビットレート kbps" value={settings.audioBitrateKbps} min={64} max={510} step={16} onChange={(v) => setSetting('audioBitrateKbps', v)} />
-				</Section>
-
-				<Section id="studio-tracks" title="トラック割当">
-					<NumField label="個別トラック上限" value={settings.maxTracks ?? 8} min={1} max={16} onChange={(v) => setSetting('maxTracks', v)} />
-					<Note>超過分はフォールバック先へ集約。</Note>
-					<label className={styles.label}>
-						上限超過時のフォールバック
-						<select
-							className={styles.select}
-							value={settings.trackFallback ?? 'mix'}
-							onChange={(e) => setSetting('trackFallback', e.target.value as StudioSettings['trackFallback'])}
-						>
-							<option value="mix">Mixへ集約</option>
-							<option value="none">集約しない</option>
-						</select>
-					</label>
-					<Note>AEC常時無効。自アプリ音の除外は維持。</Note>
-					<div className={styles.row}>
-						<Btn onClick={() => void resetSettings()}>設定を初期化</Btn>
-					</div>
-					{msg('settings')}
-					<Note>レートはデバイス追従（内部48kHz）。デバイス・音量は音声設定。</Note>
-					<Check
-						label="声（モノ）とMix（ステレオ）を別トラックで送信"
-						checked={settings.publishSeparateTracks}
-						onChange={(v) => setSetting('publishSeparateTracks', v)}
-					/>
-					<Check
-						label="音楽用高音質プリセット（forceStereo・DTX無効）"
-						checked={settings.musicPreset}
-						onChange={(v) => setSetting('musicPreset', v)}
-					/>
-					<Check
-						label="無音警告（ASIO盲点）を表示"
-						checked={settings.silenceWarningEnabled}
-						onChange={(v) => setSetting('silenceWarningEnabled', v)}
-					/>
-					<NumField label="無音警告までの時間 ms" value={settings.silenceWarnAfterMs} min={500} max={30000} step={500} onChange={(v) => setSetting('silenceWarnAfterMs', v)} />
-					<NumField label="電源管理の停止猶予 ms" value={settings.powerGraceMs} min={0} max={60000} step={1000} onChange={(v) => setSetting('powerGraceMs', v)} />
-					<NumField label="レイテンシ補正 ms（全体・エンジン実効）" value={settings.latencyCompensationMs} min={0} max={1000} onChange={(v) => setSetting('latencyCompensationMs', v)} />
-					<NumField label="無音しきい値 dB（全体・エンジン実効）" value={settings.silenceThresholdDb} min={-90} max={-30} onChange={(v) => setSetting('silenceThresholdDb', v)} />
-					<NumField label="DAW入力チャンネルペア開始番号（全体）" value={settings.dawChannelPairStart} min={0} max={62} step={2} onChange={(v) => setSetting('dawChannelPairStart', v)} />
-				</Section>
-
-
-				<Section id="studio-test" title="テスト">
-					<Note>この画面で主要機能を確認可。</Note>
-					<Note>有効化でチェーン・DAWキャプチャ・Discord送信が動作。DAW自体に処理なし。</Note>
-					<Check
-						label="通話中（直接入力専用インサートチェーン・Voice FX 有効）"
-						checked={activity.inCall}
-						onChange={(v) => void applyActivity({...activity, inCall: v})}
-					/>
-					<Check
-						label="Live共有中（DAWキャプチャ・シーン合成 有効）"
-						checked={activity.liveSharing}
-						onChange={(v) => void applyActivity({...activity, liveSharing: v})}
-					/>
-					<Check
-						label="Discord送信中（Botアダプタ 有効）"
-						checked={activity.discordSending}
-						onChange={(v) => void applyActivity({...activity, discordSending: v})}
-					/>
-					<div className={styles.row}>
-						<Btn
-							onClick={() => void applyActivity({inCall: true, liveSharing: true, discordSending: true})}
-						>
-							全機能を有効化
-						</Btn>
-						<Btn
-							onClick={() =>
-								void applyActivity({inCall: false, liveSharing: false, discordSending: false})
-							}
-						>
-							全て無効化（通話外・低CPU）
-						</Btn>
-					</div>
-					{powerText && <Note>{powerText}</Note>}
-					<NumField label="ステレオ確認 Lトーン Hz" value={settings.stereoTestLeftHz ?? 440} min={50} max={8000} step={10} onChange={(v) => setSetting('stereoTestLeftHz', v)} />
-					<NumField label="ステレオ確認 Rトーン Hz" value={settings.stereoTestRightHz ?? 660} min={50} max={8000} step={10} onChange={(v) => setSetting('stereoTestRightHz', v)} />
-					<RangeField
-						label="ステレオ確認 レベル"
-						value={settings.stereoTestLevel ?? 0.2}
-						min={0.01}
-						max={0.5}
-						step={0.01}
-						valueLabel={(settings.stereoTestLevel ?? 0.2).toFixed(2)}
-						onChange={(v) => setSetting('stereoTestLevel', v)}
-					/>
-					<NumField label="ステレオ判定 分離しきい値 dB" value={settings.stereoSeparationDb ?? 6} min={1} max={30} onChange={(v) => setSetting('stereoSeparationDb', v)} />
-					<div className={styles.row}>
-						<Btn onClick={() => void runSelfTest()}>セルフテストを実行</Btn>
-						<Btn onClick={() => void playLeftRightTones()}>左右トーン確認（L→R）</Btn>
-						<Btn onClick={() => void runStereoTest()}>ステレオ確認テスト（L/R実測）</Btn>
-					</div>
-					<Note>L→R→両方を再生しL/R実測。スピーカー音を入力で拾う構成で確認。</Note>
-					{stereoMeters && (
-						<div>
-							<LevelMeter label="L" db={stereoMeters.leftDb} />
-							<LevelMeter label="R" db={stereoMeters.rightDb} />
-						</div>
-					)}
-					{stereoLines?.map((line, i) => (
-						<p key={i} className={line.ok === undefined ? styles.note : line.ok ? styles.ok : styles.err}>
-							{line.text}
-						</p>
-					))}
-					{selfTestRows?.map((row, i) => (
-						<p key={i} className={row.ok ? styles.ok : styles.err}>
-							{row.ok ? '✓' : '✗'} {row.name}: {row.detail}
-						</p>
-					))}
-				</Section>
+				</>}
+				/>
+				<InCallSettingsSection data-flx="user.studio-tab.in-call-settings-section" />
 			</div>
 		</SettingsTabContainer>
 	);
