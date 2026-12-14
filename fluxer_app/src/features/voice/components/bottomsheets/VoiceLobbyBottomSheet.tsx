@@ -19,10 +19,7 @@ import {
 	VoiceLobbyConnectionStats,
 	VoiceLobbyControls,
 } from '@app/features/voice/components/bottomsheets/VoiceLobbyShared';
-import {CameraPreviewModalInRoom} from '@app/features/voice/components/modals/CameraPreviewModal';
 import MediaEngine, {useMediaEngineVersion} from '@app/features/voice/engine/MediaEngineFacade';
-import {VOICE_CAMERA_USER_LIMIT_REACHED_DESCRIPTOR} from '@app/features/voice/engine/media_engine_facade/shared';
-import {useCameraUserCapBlocked} from '@app/features/voice/hooks/useCameraUserCapBlocked';
 import {usePendingVoiceConnection} from '@app/features/voice/hooks/usePendingVoiceConnection';
 import LocalVoiceState from '@app/features/voice/state/LocalVoiceState';
 import VoiceSettings from '@app/features/voice/state/VoiceSettings';
@@ -36,7 +33,6 @@ import {
 } from '@app/features/voice/utils/VoiceMessageDescriptors';
 import {isVoicePermissionMuteActive} from '@app/features/voice/utils/VoicePermissionUtils';
 import {
-	CAMERA_OFF_DESCRIPTOR,
 	CONNECTION_ID_DESCRIPTOR,
 	ENDPOINT_DESCRIPTOR,
 	JITTER_DESCRIPTOR,
@@ -46,7 +42,6 @@ import {
 	PING_DESCRIPTOR,
 	UNMUTE_DESCRIPTOR,
 } from '@app/features/voice/utils/VoiceSharedMessageDescriptors';
-import {VOICE_CHANNEL_CAMERA_USER_LIMIT} from '@fluxer/constants/src/LimitConstants';
 import {msg} from '@lingui/core/macro';
 import {useLingui} from '@lingui/react/macro';
 import {observer} from 'mobx-react-lite';
@@ -88,7 +83,6 @@ export const VoiceLobbyBottomSheet = observer(function VoiceLobbyBottomSheet({
 	const voiceState = MediaEngine.getCurrentUserVoiceState(connectedGuildId);
 	const localSelfMute = VoiceStateCommands.getCurrentSelfMute();
 	const localSelfDeaf = LocalVoiceState.getSelfDeaf();
-	const localSelfVideo = LocalVoiceState.getSelfVideo();
 	const currentLatency = MediaEngine.currentLatency;
 	const voiceStats = MediaEngine.voiceStats;
 	const voiceServerEndpoint = MediaEngine.voiceServerEndpoint;
@@ -99,11 +93,6 @@ export const VoiceLobbyBottomSheet = observer(function VoiceLobbyBottomSheet({
 	const isGuildDeafened = voiceState?.deaf ?? false;
 	const isMuted = localSelfMute || isGuildMuted || isGuildDeafened || isPermissionMuted;
 	const isDeafened = (voiceState ? voiceState.self_deaf : localSelfDeaf) || isGuildDeafened;
-	const isCameraOn = voiceState ? Boolean(voiceState.self_video) : localSelfVideo;
-	const cameraCapBlocked = useCameraUserCapBlocked(isCameraOn);
-	const cameraCapBlockedLabel = i18n._(VOICE_CAMERA_USER_LIMIT_REACHED_DESCRIPTOR, {
-		voiceChannelCameraUserLimit: VOICE_CHANNEL_CAMERA_USER_LIMIT,
-	});
 	const disconnectLabel = i18n._(VOICE_DISCONNECT_DESCRIPTOR);
 	const isMicLocked = isGuildMuted || isGuildDeafened || isPermissionMuted;
 	const muteLabel = (() => {
@@ -163,21 +152,7 @@ export const VoiceLobbyBottomSheet = observer(function VoiceLobbyBottomSheet({
 	const handleConnectClick = useCallback(() => {
 		handleConnect({skipConfirm: true});
 	}, [handleConnect]);
-	const handleToggleCamera = async () => {
-		try {
-			if (isCameraOn) {
-				await MediaEngine.setCameraEnabled(false);
-			} else {
-				ModalCommands.push(
-					modal(() => (
-						<CameraPreviewModalInRoom data-flx="voice.voice-lobby-bottom-sheet.handle-toggle-camera.camera-preview-modal-in-room" />
-					)),
-				);
-			}
-		} catch (err) {
-			logger.error('Failed to toggle camera:', err);
-		}
-	};
+
 	return (
 		<BottomSheet
 			isOpen={isOpen}
@@ -227,19 +202,14 @@ export const VoiceLobbyBottomSheet = observer(function VoiceLobbyBottomSheet({
 					isConnected={isConnected}
 					isMuted={isMuted}
 					isDeafened={isDeafened}
-					isCameraOn={isCameraOn}
 					micLocked={isMicLocked}
 					deafenLocked={isGuildDeafened}
 					muteLabel={muteLabel}
 					muteAriaLabel={muteLabel}
 					deafenLabel={deafenLabel}
 					deafenAriaLabel={deafenLabel}
-					cameraCapBlocked={cameraCapBlocked}
-					cameraCapBlockedLabel={cameraCapBlockedLabel}
-					cameraOffLabel={i18n._(CAMERA_OFF_DESCRIPTOR)}
 					onToggleMute={handleToggleMute}
 					onToggleDeafen={handleToggleDeafen}
-					onToggleCamera={handleToggleCamera}
 					onOpenVoiceSettings={handleOpenVoiceSettings}
 				/>
 				{isConnected && (
