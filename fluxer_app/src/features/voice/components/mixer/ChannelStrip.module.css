@@ -246,10 +246,10 @@
 	font-weight: 600;
 }
 
-/* Fixed 16-slot insert bank (A-P): scrolls inside its own area so the
-   fader below stays visible whatever the mixer panel height is. */
+/* Ten insert slots A-J visible (Pro Tools); chain capacity 16, slots
+   11+ reachable by scrolling inside this area, fader stays visible. */
 .insertSlotList {
-	max-height: 7.75rem;
+	max-height: 12.75rem;
 	overflow-y: auto;
 	scrollbar-width: thin;
 	padding-inline-end: 0.125rem;
