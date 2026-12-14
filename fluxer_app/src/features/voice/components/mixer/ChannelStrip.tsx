@@ -1258,9 +1258,27 @@ export function ChannelStrip(props: ChannelStripProps) {
 	const [paramAnchor, setParamAnchor] = useState<{x: number; y: number}>({x: 0, y: 0});
 	const [paramPinned, setParamPinned] = useState(false);
 	const [compareSnapshot, setCompareSnapshot] = useState<Record<string, number | boolean> | null>(null);
+	// Window bar is reserved chrome: popovers/menus never invade it.
+	const popoverMinTop = () => {
+		const raw = getComputedStyle(document.documentElement).getPropertyValue('--window-bar-reserved');
+		const reserved = Number.parseFloat(raw);
+		return (Number.isFinite(reserved) ? reserved : 0) + 8;
+	};
 	const anchorFor = (el: HTMLElement, width: number, height: number) => {
 		const rect = el.getBoundingClientRect();
-		return {x: clamp(rect.left, 8, Math.max(8, window.innerWidth - width - 8)), y: clamp(rect.bottom + 4, 8, Math.max(8, window.innerHeight - height - 8))};
+		const minTop = popoverMinTop();
+		return {x: clamp(rect.left, 8, Math.max(8, window.innerWidth - width - 8)), y: clamp(rect.bottom + 4, minTop, Math.max(minTop, window.innerHeight - height - 8))};
+	};
+	// Keyboard parity for menus/pickers: arrows/Home/End move focus, Esc closes.
+	const menuKeyDown = (e: {key: string; currentTarget: HTMLElement; preventDefault: () => void}, close: () => void) => {
+		if (e.key === 'Escape') {close(); return;}
+		if (!['ArrowDown','ArrowUp','Home','End'].includes(e.key)) return;
+		const items = Array.from(e.currentTarget.querySelectorAll<HTMLElement>('button:not(:disabled), input, select, [tabindex]')).filter((el) => el.offsetParent != null);
+		if (items.length === 0) return;
+		e.preventDefault();
+		const i = items.indexOf(document.activeElement as HTMLElement);
+		const next = e.key === 'Home' ? 0 : e.key === 'End' ? items.length - 1 : e.key === 'ArrowDown' ? Math.min(items.length - 1, i + 1) : Math.max(0, i - 1);
+		items[next]?.focus();
 	};
 	const openInsertPicker = (index: number, mode: 'insert' | 'replace', el: HTMLElement) => {
 		setInsertMenu(null); setPluginQuery(''); setShellFilter(null);
@@ -1464,7 +1482,7 @@ export function ChannelStrip(props: ChannelStripProps) {
 										if (insert.builtinKind != null) {setParamAnchor(anchorFor(event.currentTarget, 288, 460)); setParamIndex(paramIndex === index ? null : index); return;}
 										props.onOpenInsertEditor?.(index);
 									}}
-										onContextMenu={(event) => {event.preventDefault(); setInsertPicker(null); setInsertMenu({index, x: clamp(event.clientX, 8, Math.max(8, window.innerWidth - 232)), y: clamp(event.clientY, 8, Math.max(8, window.innerHeight - 308))});}}
+										onContextMenu={(event) => {event.preventDefault(); setInsertPicker(null); setInsertMenu({index, x: clamp(event.clientX, 8, Math.max(8, window.innerWidth - 232)), y: clamp(event.clientY, popoverMinTop(), Math.max(popoverMinTop(), window.innerHeight - 308))});}}
 									data-flx="voice.mixer.strip.insert"
 								>
 									<span className={styles.slotLetter} data-flx="voice.mixer.strip.slot-letter">{letter}</span>
@@ -1508,13 +1526,13 @@ export function ChannelStrip(props: ChannelStripProps) {
 									aria-haspopup="dialog"
 									aria-expanded={openSendId === send.routeId}
 									title={`${send.destName} へ ${formatDb(send.gainDb)} dB / ${send.preFader ? 'Pre（ミュート／フェーダー前、モニター用）' : 'Post（フェーダー後、フェーダーに追従）'}${send.followMainPan ? ' / パン追従' : ''}${send.muted ? ' / ミュート' : ''}${!send.enabled ? ' / 無効' : ''}（クリックで調整）`}
-									onContextMenu={(event) => {event.preventDefault(); setSendMenu({routeId: send.routeId, x: clamp(event.clientX, 8, Math.max(8, window.innerWidth - 232)), y: clamp(event.clientY, 8, Math.max(8, window.innerHeight - 260))});}}
+									onContextMenu={(event) => {event.preventDefault(); setSendMenu({routeId: send.routeId, x: clamp(event.clientX, 8, Math.max(8, window.innerWidth - 232)), y: clamp(event.clientY, popoverMinTop(), Math.max(popoverMinTop(), window.innerHeight - 260))});}}
 									onClick={(event) => {
 										if (event.ctrlKey || event.metaKey) {props.onSendChange?.(send.routeId, {muted: !send.muted}); return;}
 										const rect = event.currentTarget.getBoundingClientRect();
 										setAnchor({
 											x: clamp(rect.left, 8, Math.max(8, window.innerWidth - 216)),
-											y: clamp(rect.bottom + 4, 8, Math.max(8, window.innerHeight - 340)),
+											y: clamp(rect.bottom + 4, popoverMinTop(), Math.max(popoverMinTop(), window.innerHeight - 340)),
 										});
 										setOpenSendId(openSendId === send.routeId ? null : send.routeId);
 									}}
@@ -1714,7 +1732,7 @@ export function ChannelStrip(props: ChannelStripProps) {
 			{insertPicker != null && (
 				<>
 					<button type="button" className={styles.popoverBackdrop} aria-label="プラグイン一覧を閉じる" onClick={() => setInsertPicker(null)} data-flx="voice.mixer.strip.insert-picker-backdrop" />
-					<div className={styles.pluginPicker} role="dialog" aria-label={`インサート ${BANK_LETTERS[insertPicker.index] ?? ''} プラグイン一覧`} style={{left: insertPicker.x, top: insertPicker.y}} onKeyDown={(e) => {if (e.key === 'Escape') setInsertPicker(null);}} data-flx="voice.mixer.strip.insert-picker">
+					<div className={styles.pluginPicker} role="dialog" aria-label={`インサート ${BANK_LETTERS[insertPicker.index] ?? ''} プラグイン一覧`} style={{left: insertPicker.x, top: insertPicker.y}} onKeyDown={(e) => menuKeyDown(e, () => setInsertPicker(null))} data-flx="voice.mixer.strip.insert-picker">
 						{insertPicker.mode === 'replace' && <button type="button" className={clsx(styles.menuItem, styles.menuItemDanger)} onClick={() => {props.onRemoveInsert?.(insertPicker.index); setInsertPicker(null);}} data-flx="voice.mixer.strip.no-insert">No Insert</button>}
 						{shellFilter != null && <button type="button" className={styles.menuItem} onClick={() => setShellFilter(null)} data-flx="voice.mixer.strip.shell-back">←</button>}
 						<input autoFocus type="search" className={styles.pluginSearch} placeholder="プラグインを検索…" aria-label="プラグインを検索" value={pluginQuery} onChange={(e) => setPluginQuery(e.target.value)} data-flx="voice.mixer.strip.insert-picker-search" />
@@ -1754,7 +1772,7 @@ export function ChannelStrip(props: ChannelStripProps) {
 			{insertMenu != null && props.inserts[insertMenu.index] != null && !props.inserts[insertMenu.index]?.empty && (
 				<>
 					<button type="button" className={styles.popoverBackdrop} aria-label="インサートメニューを閉じる" onClick={() => setInsertMenu(null)} data-flx="voice.mixer.strip.insert-menu-backdrop" />
-					<div className={styles.slotMenu} role="menu" aria-label={`${props.inserts[insertMenu.index]?.label} メニュー`} style={{left: insertMenu.x, top: insertMenu.y}} onKeyDown={(e) => {if (e.key === 'Escape') setInsertMenu(null);}} data-flx="voice.mixer.strip.insert-menu">
+					<div className={styles.slotMenu} role="menu" aria-label={`${props.inserts[insertMenu.index]?.label} メニュー`} style={{left: insertMenu.x, top: insertMenu.y}} onKeyDown={(e) => menuKeyDown(e, () => setInsertMenu(null))} data-flx="voice.mixer.strip.insert-menu">
 						<button type="button" role="menuitem" className={clsx(styles.menuItem, styles.menuItemDanger)} autoFocus onClick={() => {props.onRemoveInsert?.(insertMenu.index); setInsertMenu(null);}}>No Insert</button>
 						{props.inserts[insertMenu.index]?.inactive && <div className={styles.stateLine}>OFF</div>}
 						<button type="button" role="menuitem" className={styles.menuItem} onClick={(e) => {const idx = insertMenu.index; setInsertMenu(null); if (props.inserts[idx]?.builtinKind != null) {setParamAnchor(anchorFor(e.currentTarget, 288, 460)); setParamIndex(idx);} else props.onOpenInsertEditor?.(idx);}}>Params</button>
@@ -1771,7 +1789,7 @@ export function ChannelStrip(props: ChannelStripProps) {
 			{warningsOpen && stripWarnings.length > 0 && (
 				<>
 					<button type="button" className={styles.popoverBackdrop} aria-label="警告を閉じる" onClick={() => setWarningsOpen(false)} />
-					<div className={styles.slotMenu} role="alertdialog" aria-label="警告" style={{left: anchor.x, top: anchor.y, width: '16rem'}} onKeyDown={(e) => {if (e.key === 'Escape') setWarningsOpen(false);}} data-flx="voice.mixer.strip.warnings">
+					<div className={styles.slotMenu} role="alertdialog" aria-label="警告" style={{left: anchor.x, top: anchor.y, width: '16rem'}} onKeyDown={(e) => menuKeyDown(e, () => setWarningsOpen(false))} data-flx="voice.mixer.strip.warnings">
 						{stripWarnings.map((warning, i) => <p key={i} className={styles.cycleWarning} role="alert">{warning}</p>)}
 					</div>
 				</>
@@ -1779,7 +1797,7 @@ export function ChannelStrip(props: ChannelStripProps) {
 			{paramIndex != null && props.inserts[paramIndex]?.builtinKind != null && (
 				<>
 					{!paramPinned && <button type="button" className={styles.popoverBackdrop} aria-label="パラメータを閉じる" onClick={() => setParamIndex(null)} />}
-					<div className={styles.pluginPicker} role="dialog" aria-label={`${props.inserts[paramIndex]?.label} パラメータ`} style={{left: paramAnchor.x, top: paramAnchor.y}} onKeyDown={(e) => {if (e.key === 'Escape') setParamIndex(null);}} data-flx="voice.mixer.strip.params">
+					<div className={styles.pluginPicker} role="dialog" aria-label={`${props.inserts[paramIndex]?.label} パラメータ`} style={{left: paramAnchor.x, top: paramAnchor.y}} onKeyDown={(e) => menuKeyDown(e, () => setParamIndex(null))} data-flx="voice.mixer.strip.params">
 						<div className={styles.popoverRow} data-flx="voice.mixer.strip.params-header">
 							<span className={styles.popoverTitle} title={props.name}>{props.name}</span>
 							<select className={styles.miniSelect} aria-label="インサート位置" value={paramIndex}
@@ -1804,7 +1822,7 @@ export function ChannelStrip(props: ChannelStripProps) {
 			{sendPicker != null && (
 				<>
 					<button type="button" className={styles.popoverBackdrop} aria-label="送り先一覧を閉じる" onClick={() => setSendPicker(null)} data-flx="voice.mixer.strip.send-picker-backdrop" />
-					<div className={styles.slotMenu} role="dialog" aria-label="センド送り先一覧" style={{left: sendPicker.x, top: sendPicker.y, width: '16rem'}} onKeyDown={(e) => {if (e.key === 'Escape') setSendPicker(null);}} data-flx="voice.mixer.strip.send-picker">
+					<div className={styles.slotMenu} role="dialog" aria-label="センド送り先一覧" style={{left: sendPicker.x, top: sendPicker.y, width: '16rem'}} onKeyDown={(e) => menuKeyDown(e, () => setSendPicker(null))} data-flx="voice.mixer.strip.send-picker">
 						<div className={styles.popoverTitle}>{sendPicker.replaceRouteId != null ? 'センド送り先を変更' : 'センド送り先（新規は -∞）'}</div>
 						{sendPicker.replaceRouteId != null && <button type="button" className={clsx(styles.menuItem, styles.menuItemDanger)} onClick={() => {props.onDeleteSend?.(sendPicker.replaceRouteId as string); setSendPicker(null);}} data-flx="voice.mixer.strip.no-send">No Send</button>}
 						{props.sendDestinations.length === 0 && <p className={styles.stateLine}>—</p>}
@@ -1821,7 +1839,7 @@ export function ChannelStrip(props: ChannelStripProps) {
 			{sendMenu != null && (() => { const send = props.sends.find((x) => x.routeId === sendMenu.routeId); if (send == null) return null; return (
 				<>
 					<button type="button" className={styles.popoverBackdrop} aria-label="センドメニューを閉じる" onClick={() => setSendMenu(null)} />
-					<div className={styles.slotMenu} role="menu" aria-label={`${send.destName} センドメニュー`} style={{left: sendMenu.x, top: sendMenu.y}} onKeyDown={(e) => {if (e.key === 'Escape') setSendMenu(null);}} data-flx="voice.mixer.strip.send-menu">
+					<div className={styles.slotMenu} role="menu" aria-label={`${send.destName} センドメニュー`} style={{left: sendMenu.x, top: sendMenu.y}} onKeyDown={(e) => menuKeyDown(e, () => setSendMenu(null))} data-flx="voice.mixer.strip.send-menu">
 						<button type="button" role="menuitem" className={clsx(styles.menuItem, styles.menuItemDanger)} autoFocus onClick={() => {props.onDeleteSend?.(send.routeId); setSendMenu(null);}}>No Send</button>
 						<button type="button" role="menuitem" className={styles.menuItem} onClick={(e) => {setSendMenu(null); setAnchor(anchorFor(e.currentTarget, 208, 340)); setOpenSendId(send.routeId);}}>Send</button>
 						<button type="button" role="menuitem" className={styles.menuItem} onClick={(e) => {setSendMenu(null); setSendPicker({...anchorFor(e.currentTarget, 256, 360), replaceRouteId: send.routeId});}}>Replace</button>
