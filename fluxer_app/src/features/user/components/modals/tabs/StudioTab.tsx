@@ -168,6 +168,7 @@ interface StudioSettings {
 	legacyMasterPan?: number;
 	masterSoloSafe: boolean;
 	masterOutputPreampPercent: number;
+	voiceInputChannel?: 'left' | 'right' | 'stereo';
 	mixerShowInserts?: boolean;
 	mixerShowSends?: boolean;
 	mixerShowIo?: boolean;
@@ -1330,6 +1331,7 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 			masterMuted: false,
 			masterSoloSafe: true,
 			masterOutputPreampPercent: 100,
+			voiceInputChannel: 'left',
 			mixerNarrow: false,
 			mixerMeterMode: 'post',
 			mixerPeakHold: '3s',
@@ -2185,6 +2187,19 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 					</label>
 					<Note>AEC常時無効。自アプリ音の除外は維持。</Note>
 					<Note>レートはデバイス追従（内部48kHz）。デバイス・音量は音声設定。</Note>
+					<label className={styles.label}>
+						音声入力チャンネル（モノラル）
+						<select
+							className={styles.select}
+							value={settings.voiceInputChannel ?? 'left'}
+							onChange={(e) => setSetting('voiceInputChannel', e.target.value as StudioSettings['voiceInputChannel'])}
+						>
+							<option value="left">Ch1（L）を左右へ複製</option>
+							<option value="right">Ch2（R）を左右へ複製</option>
+							<option value="stereo">ステレオのまま</option>
+						</select>
+					</label>
+					<Note>モノラル音声はパン前に左右へ複製（左だけにならない）。</Note>
 					<Check
 						label="声（モノ）とMix（ステレオ）を別トラックで送信"
 						checked={settings.publishSeparateTracks}
