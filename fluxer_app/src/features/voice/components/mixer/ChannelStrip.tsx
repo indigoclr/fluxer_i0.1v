@@ -1203,6 +1203,7 @@ export function ChannelStrip(props: ChannelStripProps) {
 	const [paramIndex, setParamIndex] = useState<number | null>(null);
 	const [paramAnchor, setParamAnchor] = useState<{x: number; y: number}>({x: 0, y: 0});
 	const [paramPinned, setParamPinned] = useState(false);
+	const [compareSnapshot, setCompareSnapshot] = useState<Record<string, number | boolean> | null>(null);
 	const anchorFor = (el: HTMLElement, width: number, height: number) => {
 		const rect = el.getBoundingClientRect();
 		return {x: clamp(rect.left, 8, Math.max(8, window.innerWidth - width - 8)), y: clamp(rect.bottom + 4, 8, Math.max(8, window.innerHeight - height - 8))};
@@ -1293,6 +1294,7 @@ export function ChannelStrip(props: ChannelStripProps) {
 			</div>
 
 			<div className={clsx((props.dimmed || props.inactive) && styles.dimmed)} data-flx="voice.mixer.strip.sections">
+				{props.inputPreamp == null && <div className={styles.preampSpacer} aria-hidden="true" />}
 				{props.inputPreamp != null && (
 					<PreampControl
 						percent={props.inputPreamp.percent}
@@ -1304,8 +1306,9 @@ export function ChannelStrip(props: ChannelStripProps) {
 						onChange={props.inputPreamp.onChange}
 					/>
 				)}
+				{!(props.kind === 'voice' && props.showInserts) && <div className={styles.insertSpacer} aria-hidden="true" />}
 				{props.kind === 'voice' && props.showInserts && (
-					<div className={styles.section} data-flx="voice.mixer.strip.inserts">
+					<div className={clsx(styles.section, styles.insertSection)} data-flx="voice.mixer.strip.inserts">
 						<div className={styles.insertSlotList} aria-label="インサート A-J（10スロット表示、最大16段、11段目以降は領域内スクロール）" data-flx="voice.mixer.strip.insert-slot-list">
 						{props.inserts.map((insert, index) => {
 							const letter = BANK_LETTERS[index] ?? String(index + 1);
@@ -1346,7 +1349,7 @@ export function ChannelStrip(props: ChannelStripProps) {
 								<button
 									key={index}
 									type="button"
-									className={clsx(styles.slot, (insert.bypassed || insert.inactive) && styles.slotBypassed)}
+									className={clsx(styles.slot, insert.inactive ? styles.slotInactive : insert.bypassed && styles.slotBypassed)}
 									style={{
 										...(dragInsertIndex === index ? {opacity: 0.55} : null),
 										...(dropInsertIndex === index && dragInsertIndex !== index
@@ -1426,8 +1429,9 @@ export function ChannelStrip(props: ChannelStripProps) {
 					</div>
 				)}
 
+				{!props.showSends && <div className={styles.sendSpacer} aria-hidden="true" />}
 				{props.showSends ? (
-					<div className={styles.section} data-flx="voice.mixer.strip.sends">
+					<div className={clsx(styles.section, styles.sendSection)} data-flx="voice.mixer.strip.sends">
 						{Array.from({length: props.sendSlotCount}, (_, index) => {
 							const letter = BANK_LETTERS[index] ?? String(index + 1);
 							const send = props.sends[index];
@@ -1471,8 +1475,9 @@ export function ChannelStrip(props: ChannelStripProps) {
 					</div>
 				) : null}
 
+				{!(props.showIo && props.kind !== 'vca') && <div className={styles.ioSpacer} aria-hidden="true" />}
 				{props.showIo && props.kind !== 'vca' && (
-					<div className={styles.section} data-flx="voice.mixer.strip.io">
+					<div className={clsx(styles.section, styles.ioSection)} data-flx="voice.mixer.strip.io">
 						<div className={styles.ioRow} title={`入力: ${props.ioInput}`} data-flx="voice.mixer.strip.io-input">
 							<span className={styles.ioTag} data-flx="voice.mixer.strip.io-tag">IN</span>
 							{props.ioInputSelector ?? (
@@ -1505,6 +1510,7 @@ export function ChannelStrip(props: ChannelStripProps) {
 				)}
 
 
+				{props.kind === 'vca' && <div className={styles.panSpacer} aria-hidden="true" />}
 				{props.kind !== 'vca' && <PanKnob value={props.pan} label={`${props.name} パン`} onChange={props.onPanChange} />}
 
 				<div className={styles.faderUnit} data-flx="voice.mixer.strip.fader-unit">
@@ -1569,6 +1575,7 @@ export function ChannelStrip(props: ChannelStripProps) {
 						</span>
 					)}
 				</div>
+				{props.outputPreamp == null && <div className={styles.preampSpacer} aria-hidden="true" />}
 				{props.outputPreamp != null && (
 					<div data-flx="voice.mixer.strip.output-preamp-wrap">
 						<PreampControl
@@ -1631,11 +1638,11 @@ export function ChannelStrip(props: ChannelStripProps) {
 				<input autoFocus className={styles.renameInput} aria-label="トラック名" value={renameText} onChange={(e) => setRenameText(e.target.value)} onBlur={() => {const n = renameText.trim(); if (n && !renameCancelledRef.current) props.onRename?.(n); renameCancelledRef.current = false; setRenameText(null);}} onKeyDown={(e) => {if (e.key === 'Enter') (e.target as HTMLInputElement).blur(); if (e.key === 'Escape') {renameCancelledRef.current = true; (e.target as HTMLInputElement).blur();}}} data-flx="voice.mixer.strip.rename" />
 			) : (
 				props.onRename == null && props.onMoveTrack == null ? (
-					<span className={styles.trackName} style={props.trackColor ? {borderTop: `0.1875rem solid ${props.trackColor}`} : undefined} title={props.name} data-flx="voice.mixer.strip.track-name">
+					<span className={styles.trackName} style={props.trackColor ? {background: props.trackColor} : undefined} title={props.name} data-flx="voice.mixer.strip.track-name">
 						{props.name}
 					</span>
 				) : (
-					<button type="button" className={styles.trackName} style={props.trackColor ? {borderTop: `0.1875rem solid ${props.trackColor}`} : undefined} title={`${props.name}${props.onRename ? '（ダブルクリック/F2で改名）' : ''}${props.onMoveTrack ? ' Alt+左右で並び替え' : ''}`} onClick={(e) => props.onSelectTrack?.(e.shiftKey)} onContextMenu={(e) => {if (props.onToggleFreeze) {e.preventDefault(); props.onToggleFreeze();}}} onDoubleClick={() => {if (props.onRename) setRenameText(props.name);}} onKeyDown={(e) => {if (e.altKey && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {e.preventDefault(); props.onMoveTrack?.(e.key === 'ArrowLeft' ? -1 : 1);} if (e.key === 'F2' && props.onRename) setRenameText(props.name);}} data-flx="voice.mixer.strip.track-name">
+					<button type="button" className={styles.trackName} style={props.trackColor ? {background: props.trackColor} : undefined} title={`${props.name}${props.onRename ? '（ダブルクリック/F2で改名）' : ''}${props.onMoveTrack ? ' Alt+左右で並び替え' : ''}`} onClick={(e) => props.onSelectTrack?.(e.shiftKey)} onContextMenu={(e) => {if (props.onToggleFreeze) {e.preventDefault(); props.onToggleFreeze();}}} onDoubleClick={() => {if (props.onRename) setRenameText(props.name);}} onKeyDown={(e) => {if (e.altKey && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {e.preventDefault(); props.onMoveTrack?.(e.key === 'ArrowLeft' ? -1 : 1);} if (e.key === 'F2' && props.onRename) setRenameText(props.name);}} data-flx="voice.mixer.strip.track-name">
 						{props.name}
 					</button>
 				)
@@ -1726,6 +1733,7 @@ export function ChannelStrip(props: ChannelStripProps) {
 						<div className={styles.popoverRow}>
 							<button type="button" className={styles.miniButton} aria-pressed={props.inserts[paramIndex]?.bypassed === true} title="Bypass" onClick={() => props.inserts[paramIndex]?.onToggle?.()}>BYP</button>
 							<button type="button" className={styles.miniButton} aria-pressed={props.inserts[paramIndex]?.inactive === true} onClick={() => props.inserts[paramIndex]?.onToggleActive?.()}>OFF</button>
+							<button type="button" className={styles.miniButton} aria-pressed={compareSnapshot != null} title="Compare（開いた時点と現在をA/B切替）" onClick={() => {const current = {...(props.inserts[paramIndex]?.builtinParams ?? {})}; if (compareSnapshot == null) {setCompareSnapshot(current); return;} for (const [key, value] of Object.entries(compareSnapshot)) props.onInsertParamChange?.(paramIndex, key, value); setCompareSnapshot(current);}}>Compare</button>
 						</div>
 					</div>
 				</>
