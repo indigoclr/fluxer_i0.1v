@@ -96,6 +96,9 @@ fn slot_signature(slot: &config::SlotConfig) -> String {
 impl ChainSlot {
     /// Chain latency contribution: built-ins are exactly 0 samples.
     fn latency_samples(&self) -> u32 {
+        if self.bypassed {
+            return 0;
+        }
         match &self.builtin_processor {
             Some(processor) => processor.latency_samples(),
             None => self.plugin.as_ref().map(|p| p.latency_samples).unwrap_or(0),
@@ -404,8 +407,9 @@ fn audio_loop(
                     .iter()
                     .take(16)
                     .filter(|slot| {
+                        // Bypassed slots stay loaded (only inactive
+                        // slots unload), so preload them too.
                         slot.enabled
-                            && !slot.bypassed
                             && slot.builtin_kind.is_none()
                             && !config.slot_blacklisted(slot)
                             && !chain.iter().any(|candidate| {
@@ -908,7 +912,9 @@ fn rebuild_chain(
                 builtin_processor: None,
                 failed: false,
             };
-            if !slot.enabled || slot.bypassed {
+            if !slot.enabled {
+                // Inactive: unloaded, CPU released, state kept in
+                // the profile. Distinct from bypass below.
                 return base;
             }
             if let (Some(kind), Some(params)) = (slot.builtin_kind, &slot.builtin_params) {
@@ -934,9 +940,9 @@ fn rebuild_chain(
                     }
                     None => BuiltinProcessor::new(*params),
                 };
-                processor.set_bypassed(false);
+                processor.set_bypassed(slot.bypassed);
                 return ChainSlot {
-                    bypassed: false,
+                    bypassed: slot.bypassed,
                     builtin_processor: Some(processor),
                     ..base
                 };
@@ -956,10 +962,10 @@ fn rebuild_chain(
                 .and_then(|index| old.swap_remove(index).plugin)
                 .or_else(|| preloaded.remove(&slot.id));
             if let Some(plugin) = reused {
-                return ChainSlot { bypassed: false, plugin: Some(plugin), ..base };
+                return ChainSlot { bypassed: slot.bypassed, plugin: Some(plugin), ..base };
             }
             match vst3::load_plugin(slot) {
-                Ok(plugin) => ChainSlot { bypassed: false, plugin: Some(plugin), ..base },
+                Ok(plugin) => ChainSlot { bypassed: slot.bypassed, plugin: Some(plugin), ..base },
                 Err(error) => {
                     events(serde_json::json!({
                         "type": "load-failed",
