@@ -124,16 +124,23 @@ describe('studioRingWorkletSource', () => {
 		});
 	});
 
-	it('trims backlog oldest-first to the 20 ms target, whole frames only', () => {
+	it('trims standing backlog gradually, whole frames only, never in one hole', () => {
 		const {processor} = createProcessor({processorName: 'test-pcm', defaultChannels: 2}, 2);
 		// 50 ms of stereo with L = frame index marker / 10000.
 		const samples: Array<number> = [];
 		for (let frame = 0; frame < 2400; frame++) samples.push(frame / 10000, -frame / 10000);
 		feed(processor, samples);
-		expect(processor.available).toBe(960 * 2);
-		const [left] = render(processor, 2, 1);
-		// Oldest retained frame is 2400 - 960 = 1440; L/R not swapped.
-		expect(left![0]).toBeCloseTo(1440 / 10000, 6);
+		// Feeding alone no longer drops to the 20 ms target.
+		expect(processor.available).toBe(2400 * 2);
+		const [left] = render(processor, 2, 128);
+		// One block trims at most 12 frames, then plays sequentially:
+		// first played frame is marker 12, L/R not swapped.
+		expect(left![0]).toBeCloseTo(12 / 10000, 6);
+		expect(left![1]).toBeCloseTo(13 / 10000, 6);
+		expect(processor.available).toBe((2400 - 12 - 128) * 2);
+		// Repeated blocks walk the backlog down toward target.
+		for (let i = 0; i < 40; i++) render(processor, 2, 128);
+		expect(processor.available).toBeLessThanOrEqual(processor.maxStanding);
 	});
 
 	it('monitor variant duplicates the last channel; bridge variant silences it', () => {
@@ -168,6 +175,22 @@ describe('studioRingWorkletSource jitter buffer (Discord receive)', () => {
 		const [left] = render(processor, 2, 960);
 		expect(processor.primed).toBe(true);
 		expect(left![0]).toBe(0.5);
+	});
+	it('single underrun does not re-arm the 60 ms prebuffer; sustained outage does', () => {
+		const {processor} = createProcessor({processorName: 'test-jitter', defaultChannels: 2}, 2, 60);
+		feed(processor, new Array(2880 * 2).fill(0.5)); // 60 ms prebuffer
+		render(processor, 2, 2880); // drain exactly
+		expect(processor.primed).toBe(true);
+		render(processor, 2, 128); // one underrun block (~2.7 ms)
+		expect(processor.primed).toBe(true);
+		// A single 20 ms chunk resumes immediately, no 60 ms wait.
+		feed(processor, new Array(960 * 2).fill(0.25));
+		const [left] = render(processor, 2, 128);
+		expect(Math.max(...[...left!].map(Math.abs))).toBeGreaterThan(0);
+		// Sustained outage (>100 ms continuous underrun) re-primes.
+		render(processor, 2, 960 - 128);
+		render(processor, 2, 4800 + 128);
+		expect(processor.primed).toBe(false);
 	});
 	it('default (no jitter buffer) still drains immediately', () => {
 		const {processor} = createProcessor({processorName: 'test-plain', defaultChannels: 2}, 2);
