@@ -72,7 +72,7 @@ import * as os from 'node:os';
 import {ActivityAggregator, IDLE_ACTIVITY, PowerManager, type ActivityReport, type ActivityState} from '@electron/studio/Activity';
 import {dbToGain} from '@electron/studio/Mixer';
 import {
-	allInsertSlots,defaultStudioProfile, isBuiltinSlot, type StudioProfile} from '@electron/studio/Types';
+	allInsertSlots, defaultStudioProfile, FIXED_STUDIO_SETTINGS, isBuiltinSlot, type StudioProfile} from '@electron/studio/Types';
 import {app, BrowserWindow, ipcMain} from 'electron';
 
 const logger = createChildLogger('StudioIpc');
@@ -302,6 +302,8 @@ let lastActivity: ActivityState = IDLE_ACTIVITY;
  * a profile that cannot be loaded yet falls back to the cached or
  * default profile so joining a call still starts the engine.
  */
+let lastAppliedActivityProfile: StudioProfile | null = null;
+
 function applyActivityReport(report: ActivityReport, profile?: StudioProfile): ActivityState {
 	if (typeof report.encodeOverload === 'boolean') lastEncodeOverload = report.encodeOverload;
 	if (report.source === 'screen' && report.liveSharing === false) lastEncodeOverload = false;
@@ -330,6 +332,14 @@ function applyActivityReport(report: ActivityReport, profile?: StudioProfile): A
 			effectiveProfile = defaultStudioProfile();
 		}
 	}
+	// Duplicate report (same aggregated flags, same immutable
+	// profile): engine configure/activity and the bridge broadcast
+	// would all dedupe, but only after stringifying the profile and
+	// bridge state. Surfaces re-report on polls/visibility echoes.
+	if (!changed && effectiveProfile === lastAppliedActivityProfile) {
+		return lastActivity;
+	}
+	lastAppliedActivityProfile = effectiveProfile;
 	studioEngine.setActivity(lastActivity, effectiveProfile);
 	ensureAutoTierSampler();
 	broadcastBridgeState();
@@ -438,8 +448,33 @@ function registerStudioWindow(webContentsId: number): void {
 	pcmTargetWebContentsId = webContentsId;
 }
 
+/**
+ * Window lookup cache: PCM forwarding (200 frames/s/bus) and meter
+ * pushes (up to 60/s) resolved the target via getAllWindows().find()
+ * on every frame. Cache the BrowserWindow per webContents id and
+ * validate it cheaply; a destroyed/replaced window misses and
+ * re-resolves once.
+ */
+const windowByIdCache = new Map<number, BrowserWindow>();
+
 function windowByWebContentsId(id: number): BrowserWindow | null {
-	return BrowserWindow.getAllWindows().find((win) => !win.isDestroyed() && win.webContents.id === id) ?? null;
+	const cached = windowByIdCache.get(id);
+	if (cached != null && !cached.isDestroyed() && cached.webContents.id === id) return cached;
+	windowByIdCache.delete(id);
+	const found =
+		BrowserWindow.getAllWindows().find((win) => !win.isDestroyed() && win.webContents.id === id) ?? null;
+	if (found != null) windowByIdCache.set(id, found);
+	return found;
+}
+
+let lastPruneAtMs = 0;
+
+/** Prune at most once a second on hot paths (meter pushes). */
+function pruneRegisteredWindowsThrottled(): void {
+	const now = Date.now();
+	if (now - lastPruneAtMs < 1000) return;
+	lastPruneAtMs = now;
+	pruneRegisteredWindows();
 }
 
 function pruneRegisteredWindows(): void {
@@ -493,11 +528,11 @@ function bridgeState(): unknown {
 	return {
 		activity: {inCall: lastActivity.inCall, liveSharing: lastActivity.liveSharing},
 		settings: {
-			publishSeparateTracks: settings?.publishSeparateTracks ?? true,
-			musicPreset: settings?.musicPreset ?? true,
-			audioBitrateKbps: settings?.audioBitrateKbps ?? null,
-			maxTracks: settings?.maxTracks ?? 8,
-			trackFallback: settings?.trackFallback ?? 'mix',
+			publishSeparateTracks: FIXED_STUDIO_SETTINGS.publishSeparateTracks,
+			musicPreset: FIXED_STUDIO_SETTINGS.musicPreset,
+			audioBitrateKbps: FIXED_STUDIO_SETTINGS.audioBitrateKbps,
+			maxTracks: FIXED_STUDIO_SETTINGS.maxTracks,
+			trackFallback: FIXED_STUDIO_SETTINGS.trackFallback,
 			audioShare: {
 				enabled: settings?.audioShareEnabled ?? false,
 				destination: settings?.audioShareDestination ?? 'fluxer',
@@ -602,7 +637,7 @@ const studioEngine = new StudioEngine({
 			// nothing (engine also stops emitting); audio/PCM paths
 			// above are unaffected. The renderer coalesces to rAF and
 			// drops intermediates, so this never queues up.
-			pruneRegisteredWindows();
+			pruneRegisteredWindowsThrottled();
 			const meterWindowIds = [...metersVisibleByWindow.entries()]
 				.filter(([, bySource]) => [...bySource.values()].some(Boolean))
 				.map(([id]) => id);
@@ -797,17 +832,16 @@ export function registerStudioIpcHandlers(): void {
 			}
 		}
 	});
-	// Token-only, no hosting: with a saved token + auto-login enabled
-	// (separate from notification delivery) the bot logs in at app
+	// Token-only, no hosting: with a saved token + notifications/auto-login enabled the bot logs in at app
 	// start (fixed invisible presence) and is online only while the
 	// app runs. Explicit disconnect suppresses auto-login until the
 	// user logs in / validates again.
 	let discordAutoLoginSuppressed = false;
-	const maybeAutoLoginDiscord = (reason: string): void => {
+	const maybeAutoLoginDiscord = (reason: string, knownProfile?: StudioProfile): void => {
 		if (discordAutoLoginSuppressed || getDiscordBotState().loggedIn) return;
 		try {
-			const profile = currentProfile();
-			if (profile.discord.autoLoginEnabled === false) return;
+			const profile = knownProfile ?? currentProfile();
+			if (profile.discord.notificationsEnabled === false) return;
 			if (getStudioSecret(dataBase(), profile.discord.tokenSecretName) == null) return;
 		} catch {
 			return;
@@ -874,12 +908,26 @@ export function registerStudioIpcHandlers(): void {
 			...validateRouting(profile).map((problem) => problem.message),
 			...validateDawShareConfig(profile.dawShare, process.platform).map((problem) => problem.message),
 		];
-		const saved = saveStudioProfile(dataBase(), profile);
+		// Already migrated above (patch or whole-profile): don't
+		// migrate a second time inside the save.
+		const saved = saveStudioProfile(dataBase(), profile, {preMigrated: true});
 		cachedProfile = saved;
 		studioEngine.configure(saved);
+		// Broadcasts bridge state itself; a second broadcast here
+		// only re-stringified the same state.
 		syncAudioShareActivity(saved);
-		broadcastBridgeState();
-		if (saved.discord.autoLoginEnabled !== false) maybeAutoLoginDiscord('profile-save');
+		// Auto-login only when this save could change its outcome
+		// (enabled flag / token slot). Every mixer/settings save used
+		// to re-read + DPAPI-decrypt the secret just to discover the
+		// bot was already logged in or still tokenless. App-start and
+		// token-save paths call maybeAutoLoginDiscord directly.
+		const discordLoginInputsChanged =
+			onDisk == null ||
+			onDisk.discord.notificationsEnabled !== saved.discord.notificationsEnabled ||
+			onDisk.discord.tokenSecretName !== saved.discord.tokenSecretName;
+		if (discordLoginInputsChanged && saved.discord.notificationsEnabled !== false) {
+			maybeAutoLoginDiscord('profile-save', saved);
+		}
 		if (problems.length > 0) {
 			logger.warn('Saved studio profile with routing problems for the UI to surface', {problems});
 		}
@@ -1166,11 +1214,14 @@ export function registerStudioIpcHandlers(): void {
 		// (previously three profile loads and two secret reads).
 		const profile = currentProfile();
 		const name = profile.discord.tokenSecretName;
+		// Decrypt first: a decryptable secret is also present, so the
+		// existence read only runs to distinguish absent vs
+		// undecryptable-on-this-machine.
+		const decryptable = getStudioSecret(dataBase(), name) != null;
 		return {
-		hasToken: hasStudioSecret(dataBase(), name),
-		decryptable: getStudioSecret(dataBase(), name) != null,
+		hasToken: decryptable || hasStudioSecret(dataBase(), name),
+		decryptable,
 		notificationsEnabled: profile.discord.notificationsEnabled !== false,
-		autoLoginEnabled: profile.discord.autoLoginEnabled !== false,
 		// Fixed invisible presence, app-running only. Not settings.
 		presence: 'invisible' as const,
 		onlineOnlyWhileAppRuns: true,
