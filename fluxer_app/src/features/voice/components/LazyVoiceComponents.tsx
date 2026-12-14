@@ -4,7 +4,6 @@ import {createNamedLoadableComponent} from '@app/features/platform/components/lo
 import type {DirectCallLobbyBottomSheet} from '@app/features/voice/components/bottomsheets/DirectCallLobbyBottomSheet';
 import type {CompactVoiceCallStreamHeaderInfo} from '@app/features/voice/components/CompactVoiceCallStreamHeaderInfo';
 import type {CompactVoiceCallViewProps} from '@app/features/voice/components/compact_voice_call_view/shared';
-import type {CameraPreviewModalInRoom} from '@app/features/voice/components/modals/CameraPreviewModal';
 import type {StreamSettingsMenuContent} from '@app/features/voice/components/StreamSettingsMenuContent';
 import type {VoiceCallView} from '@app/features/voice/components/VoiceCallView';
 import type {VoiceAudioSettingsMenu} from '@app/features/voice/components/VoiceSettingsMenus';
@@ -75,13 +74,6 @@ export const LazyStreamSettingsMenuContent = createNamedLoadableComponent<
 	displayName: 'LazyStreamSettingsMenuContent',
 	load: async () =>
 		(await import('@app/features/voice/components/StreamSettingsMenuContent')).StreamSettingsMenuContent,
-});
-
-export const LazyCameraPreviewModalInRoom = createNamedLoadableComponent<
-	React.ComponentProps<typeof CameraPreviewModalInRoom>
->({
-	displayName: 'LazyCameraPreviewModalInRoom',
-	load: async () => (await import('@app/features/voice/components/modals/CameraPreviewModal')).CameraPreviewModalInRoom,
 });
 
 export async function openScreenSharePreviewPrivacyModal(): Promise<void> {
