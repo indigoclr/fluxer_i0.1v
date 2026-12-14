@@ -241,7 +241,7 @@ export function useDMMenuData(
 			void (async () => {
 				try {
 					const channelId = await PrivateChannelCommands.ensureDMChannel(recipient.id);
-					await CallUtils.requestStartCall(i18n, channelId, {kind: 'voice'});
+					await CallUtils.requestStartCall(i18n, channelId);
 				} catch (error) {
 					logger.error('Failed to start voice call:', error);
 				}
