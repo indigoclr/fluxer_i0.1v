@@ -11,23 +11,35 @@ const ch = (
 ): DiscordChannelLike => ({id, name: id, kind, position, parentId});
 
 describe('groupDiscordChannels (Fluxer channel grouping)', () => {
-	it('orders root first, categories by position, exact position inside', () => {
+	it('orders root first, categories by position, text before voice inside', () => {
 		const groups = groupDiscordChannels([
-			ch('voice-b', 'voice', 1, 'cat2'),
+			ch('voice-b2', 'voice', 4, 'cat2'),
 			ch('cat2', 'category', 5),
-			ch('text-b', 'text', 2, 'cat2'),
-			ch('root-voice', 'voice', 0),
+			ch('text-b2', 'text', 3, 'cat2'),
+			ch('root-voice2', 'voice', 2),
 			ch('cat1', 'category', 3),
-			ch('text-a', 'text', 1, 'cat1'),
-			ch('root-text', 'text', 1),
-			ch('voice-a', 'voice', 0, 'cat1'),
+			ch('text-a2', 'text', 2, 'cat1'),
+			ch('root-text2', 'text', 3),
+			ch('voice-a2', 'voice', 3, 'cat1'),
+			ch('voice-b1', 'voice', 1, 'cat2'),
+			ch('text-b1', 'text', 2, 'cat2'),
+			ch('root-voice1', 'voice', 0),
+			ch('text-a1', 'text', 1, 'cat1'),
+			ch('root-text1', 'text', 1),
+			ch('voice-a1', 'voice', 0, 'cat1'),
 		]);
 		expect(groups.map((group) => group.id)).toEqual(['', 'cat1', 'cat2']);
 		expect(groups[0].name).toBeNull();
-		expect(groups[0].textChannels.map((c) => c.id)).toEqual(['root-text']);
-		expect(groups[0].voiceChannels.map((c) => c.id)).toEqual(['root-voice']);
-		expect(groups[1].channels.map((c) => c.id)).toEqual(['voice-a', 'text-a']);
-		expect(groups[2].channels.map((c) => c.id)).toEqual(['voice-b', 'text-b']);
+		expect(groups[0].textChannels.map((c) => c.id)).toEqual(['root-text1', 'root-text2']);
+		expect(groups[0].voiceChannels.map((c) => c.id)).toEqual(['root-voice1', 'root-voice2']);
+		expect(groups[0].channels.map((c) => c.id)).toEqual([
+			'root-text1',
+			'root-text2',
+			'root-voice1',
+			'root-voice2',
+		]);
+		expect(groups[1].channels.map((c) => c.id)).toEqual(['text-a1', 'text-a2', 'voice-a1', 'voice-a2']);
+		expect(groups[2].channels.map((c) => c.id)).toEqual(['text-b1', 'text-b2', 'voice-b1', 'voice-b2']);
 	});
 
 	it('keeps empty categories and orphan parents land in root', () => {
