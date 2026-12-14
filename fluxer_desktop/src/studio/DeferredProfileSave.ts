@@ -1,0 +1,135 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+/**
+ * Debounced profile persistence (operation-delay fix).
+ *
+ * A continuous drag (fader / pan / preamp / built-in knob) edits the
+ * profile every ~80-150 ms so the native engine tracks the pointer.
+ * Persisting every one of those edits meant a full profile write +
+ * fsync + backup rotation per tick, on the Electron main thread.
+ * Now the engine is configured immediately from the in-memory
+ * profile (signal path unchanged) and only the disk write is
+ * deferred: edits coalesce, one save lands after a quiet period
+ * (drag end), and explicit flushes (discrete edit, screen
+ * transition, app exit) persist at once.
+ *
+ * Revision discipline is unchanged: the pending profile still
+ * carries the last persisted revision; the revision only bumps
+ * inside the actual persist, so a deferred ack never claims a
+ * revision that is not on disk yet.
+ *
+ * Failure discipline: a failed persist keeps the pending profile
+ * and the original error. The next schedule/flush retries the same
+ * profile; nothing is silently dropped or replaced by a generic
+ * message.
+ */
+
+export interface DeferredProfileSaveOptions<P> {
+	/** Quiet period after the last edit before persisting. */
+	readonly delayMs: number;
+	/**
+	 * Upper bound on deferral during one unbroken edit stream, so a
+	 * marathon drag still reaches disk periodically instead of only
+	 * at the very end. Far above any normal drag.
+	 */
+	readonly maxWaitMs: number;
+	/** Persist now; returns the persisted profile (revision bumped). */
+	readonly persist: (profile: P) => P;
+	/** Called after a timer/flush persist succeeds. */
+	readonly onPersisted?: (profile: P) => void;
+	/** Called when a timer persist fails; pending is retained. */
+	readonly onError?: (error: unknown) => void;
+}
+
+export class DeferredProfileSave<P> {
+	private readonly options: DeferredProfileSaveOptions<P>;
+	private pendingProfile: P | null = null;
+	private timer: ReturnType<typeof setTimeout> | null = null;
+	private firstPendingAtMs: number | null = null;
+	private lastErrorValue: unknown = null;
+
+	constructor(options: DeferredProfileSaveOptions<P>) {
+		this.options = options;
+	}
+
+	/** Latest not-yet-persisted profile, or null when disk is current. */
+	get pending(): P | null {
+		return this.pendingProfile;
+	}
+
+	/** Original error of the last failed persist, if any. */
+	get lastError(): unknown {
+		return this.lastErrorValue;
+	}
+
+	/**
+	 * Replace the pending profile and restart the quiet-period
+	 * timer (debounce, not throttle: a continuous drag never
+	 * persists mid-drag). The max-wait cap still bounds how long
+	 * one unbroken stream can defer.
+	 */
+	schedule(profile: P): void {
+		const now = Date.now();
+		if (this.pendingProfile == null || this.firstPendingAtMs == null) {
+			this.firstPendingAtMs = now;
+		}
+		this.pendingProfile = profile;
+		if (this.timer != null) clearTimeout(this.timer);
+		const elapsed = now - this.firstPendingAtMs;
+		const wait = Math.max(0, Math.min(this.options.delayMs, this.options.maxWaitMs - elapsed));
+		this.timer = setTimeout(() => {
+			this.timer = null;
+			try {
+				this.flush();
+			} catch (error) {
+				// Pending + original error retained for the next
+				// schedule/flush/exit retry; no retry loop here, so a
+				// read-only folder is not hammered every delayMs.
+				this.options.onError?.(error);
+			}
+		}, wait);
+		this.timer.unref?.();
+	}
+
+	/**
+	 * Persist the pending profile now (drag end commit, discrete
+	 * edit, screen transition, app exit). Returns the persisted
+	 * profile, or null when nothing was pending. On failure the
+	 * pending profile and original error are retained and the
+	 * error is rethrown to the caller.
+	 */
+	flush(): P | null {
+		if (this.timer != null) {
+			clearTimeout(this.timer);
+			this.timer = null;
+		}
+		const pending = this.pendingProfile;
+		if (pending == null) return null;
+		try {
+			const persisted = this.options.persist(pending);
+			this.pendingProfile = null;
+			this.firstPendingAtMs = null;
+			this.lastErrorValue = null;
+			this.options.onPersisted?.(persisted);
+			return persisted;
+		} catch (error) {
+			this.lastErrorValue = error;
+			throw error;
+		}
+	}
+
+	/**
+	 * An external save just persisted a profile that already
+	 * includes the pending edits (its merge base was the pending
+	 * profile), so the deferred write is no longer needed.
+	 */
+	adoptPersisted(): void {
+		if (this.timer != null) {
+			clearTimeout(this.timer);
+			this.timer = null;
+		}
+		this.pendingProfile = null;
+		this.firstPendingAtMs = null;
+		this.lastErrorValue = null;
+	}
+}
