@@ -26,9 +26,8 @@
 	flex-direction: column;
 	box-sizing: border-box;
 	width: auto;
-	/* Tall enough for full channel strips; sections collapse by height
-	   (inserts/sends, then I/O, then state) below the thresholds in
-	   StudioMixerPanel.tsx instead of scrolling the faders away. */
+	/* No omission at any height: all strip sections stay present and
+	   the strip bank scrolls vertically inside this height limit. */
 	/* Height cap: always leave the drag handle + call bar reachable
 	   (85vh and at least 6rem above the panel), even for a stale
 	   persisted height, so the panel can always be shrunk back. */
@@ -125,11 +124,6 @@
 	gap: 0.5rem;
 	padding: 0.375rem 0;
 	border-bottom: 0.0625rem solid var(--mixer-border);
-}
-
-.collapseNote {
-	color: var(--mixer-warn);
-	font-size: 0.6875rem;
 }
 
 .section {
@@ -393,7 +387,8 @@ summary.sectionTitle {
 }
 
 /* Top-edge resize handle: drag or focus + arrow keys (height persisted
-   in the shared profile). Sections collapse by height as before. */
+   in the shared profile). Shorter panel = bank vertical scroll, never
+   omitted sections. */
 .resizeHandle {
 	position: absolute;
 	top: 0;
