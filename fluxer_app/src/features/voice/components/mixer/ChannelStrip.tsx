@@ -51,6 +51,7 @@ export {
 	sendSlotDisplayCount,
 	shouldRecordHistory,
 } from '@app/features/voice/components/mixer/MixerHistory';
+import {observeDynamicDisplay} from '@app/features/voice/studio/DynamicDisplayVisibility';
 import {clsx} from 'clsx';
 import type {
 	KeyboardEvent as ReactKeyboardEvent,
@@ -526,6 +527,13 @@ function StripMeter({
 	wide?: boolean;
 	onToggleWide?: () => void;
 }) {
+	const rootRef = useRef<HTMLButtonElement | null>(null);
+	// Dynamic-display gate: invisible (minimized/background/stored/
+	// scrolled away) meters do not accept frames, latch new peaks or
+	// run rAF. Existing peak/clip state is preserved untouched and
+	// the 3 s peak clock pauses; audio processing is unaffected.
+	const visibleRef = useRef(typeof document === 'undefined' || document.visibilityState !== 'hidden');
+	const hiddenSinceRef = useRef<number | null>(null);
 	const barRefs = useRef<Array<HTMLSpanElement | null>>([]);
 	const innerRefs = useRef<Array<HTMLSpanElement | null>>([]);
 	const peaksRef = useRef<Array<number | null>>(levelsDb.map(() => null));
@@ -565,6 +573,7 @@ function StripMeter({
 	// a peak expiry is pending — a silent, settled meter costs zero.
 	const drawFrame = useCallback((now: number) => {
 		rafRef.current = null;
+		if (!visibleRef.current) return;
 		const dtSec = Math.min(0.1, Math.max(0, (now - lastFrameAtRef.current) / 1000));
 		lastFrameAtRef.current = now;
 		const stale = lastFeedAtRef.current === 0 || now - lastFeedAtRef.current > METER_STALE_MS;
@@ -604,6 +613,7 @@ function StripMeter({
 	}, [channelCount]);
 
 	const kick = useCallback(() => {
+		if (!visibleRef.current) return;
 		if (rafRef.current == null && typeof requestAnimationFrame === 'function') {
 			lastFrameAtRef.current = performance.now();
 			rafRef.current = requestAnimationFrame(drawFrame);
@@ -615,6 +625,7 @@ function StripMeter({
 	// re-renders only when clip toggles or the peak moves >= 0.5 dB.
 	const accept = useCallback(
 		(next: Array<number | null>) => {
+			if (!visibleRef.current) return;
 			const now = performance.now();
 			lastFeedAtRef.current = now;
 			targetRef.current = next;
@@ -669,6 +680,23 @@ function StripMeter({
 		kick();
 	}, [channelCount, kick]);
 
+	useEffect(() => observeDynamicDisplay(rootRef.current, (visible) => {
+		visibleRef.current = visible;
+		if (!visible) {
+			hiddenSinceRef.current = performance.now();
+			if (rafRef.current != null) cancelAnimationFrame(rafRef.current);
+			rafRef.current = null;
+			return;
+		}
+		if (hiddenSinceRef.current != null) {
+			const hiddenMs = performance.now() - hiddenSinceRef.current;
+			peakAtRef.current = peakAtRef.current.map((at) => (at > 0 ? at + hiddenMs : at));
+			hiddenSinceRef.current = null;
+		}
+		lastFeedAtRef.current = 0;
+		kick();
+	}), [kick]);
+
 	useEffect(
 		() => () => {
 			if (rafRef.current != null) cancelAnimationFrame(rafRef.current);
@@ -685,6 +713,7 @@ function StripMeter({
 		.join(' / ');
 	return (
 		<button
+			ref={rootRef}
 			type="button"
 			className={clsx(styles.meter, wide && styles.meterWide)}
 			aria-label={`${label} メーター ${levelsDb.length > 1 ? 'L/R ' : ''}${levelText} ピーク ${peakText}${clipRef.current.some(Boolean) ? ' クリップ' : ''}（クリックでクリア、Alt+クリックで全クリア）`}
@@ -1655,6 +1684,7 @@ function BuiltinHero(props: {
 	useEffect(() => {
 		if (slotId == null) return;
 		return subscribeMixerLevels((levels) => {
+			if (!visibleRef.current) return;
 			targetLiveRef.current = levels.builtinGr?.find((entry) => entry.slotId === slotId);
 			lastLiveAtRef.current = performance.now();
 			kick();
@@ -1663,6 +1693,7 @@ function BuiltinHero(props: {
 
 	// Slow-poll fallback when no push has arrived recently.
 	useEffect(() => {
+		if (!visibleRef.current) return;
 		if (performance.now() - lastLiveAtRef.current < 500) return;
 		if (props.gr != null) {
 			targetLiveRef.current = props.gr;
@@ -1671,31 +1702,21 @@ function BuiltinHero(props: {
 		}
 	}, [props.gr, kick]);
 
-	// Stop while hidden / off-screen; resume on return.
+	// Stop while hidden / stored / off-screen; resume on return.
+	// Display only: the DSP node keeps processing while invisible.
 	useEffect(() => {
-		const root = rootRef.current;
-		let intersecting = true;
-		const update = () => {
-			const visible = intersecting && document.visibilityState !== 'hidden';
+		const stop = observeDynamicDisplay(rootRef.current, (visible) => {
 			visibleRef.current = visible;
-			if (!visible && rafRef.current != null) {
-				cancelAnimationFrame(rafRef.current);
+			if (!visible) {
+				lastLiveAtRef.current = 0;
+				if (rafRef.current != null) cancelAnimationFrame(rafRef.current);
 				rafRef.current = null;
+				return;
 			}
-			if (visible) kick();
-		};
-		const observer = root != null && typeof IntersectionObserver === 'function'
-			? new IntersectionObserver((entries) => {
-				intersecting = entries[0]?.isIntersecting !== false;
-				update();
-			})
-			: null;
-		if (root != null) observer?.observe(root);
-		document.addEventListener('visibilitychange', update);
-		update();
+			kick();
+		});
 		return () => {
-			observer?.disconnect();
-			document.removeEventListener('visibilitychange', update);
+			stop();
 			if (rafRef.current != null) cancelAnimationFrame(rafRef.current);
 			rafRef.current = null;
 		};
