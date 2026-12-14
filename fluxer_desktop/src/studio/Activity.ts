@@ -55,7 +55,10 @@ export function powerPlanFor(activity: ActivityState): PowerPlan {
 		dawCaptureActive: sharing || activity.studioUiVisible || activity.micTestMonitor === true,
 		sceneCompositingActive: activity.liveSharing,
 		discordAdapterActive: activity.discordSending,
-		meterFps: activity.studioUiVisible ? (activity.inCall || sharing ? 30 : 5) : 0,
+		// Visible mixer/settings meters target display rate; the
+		// quality tier caps the actual engine rate (CPU guard) and
+		// hidden UI stops meter emission entirely.
+		meterFps: activity.studioUiVisible ? 60 : 0,
 	};
 }
 
