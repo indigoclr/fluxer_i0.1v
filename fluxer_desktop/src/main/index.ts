@@ -61,9 +61,7 @@ import {recordDesktopLastRoute} from '@electron/main/DesktopLastRoute';
 import {cleanupDesktopOutboundHTTP} from '@electron/main/DesktopOutboundHTTP';
 import {registerDesktopRuntimeConfigHandlers} from '@electron/main/DesktopRuntimeConfigIpc';
 import {installDesktopCertificateVerifier} from '@electron/main/DesktopSystemTrustVerifier';
-// DesktopTray module is retained only as the account-switcher/dock-menu
-// controller host; with showTrayIcon forced false it never creates a tray icon.
-import {destroyDesktopTray, initializeDesktopTray} from '@electron/main/DesktopTray';
+import {destroyDesktopAccountMenu, initializeDesktopAccountMenu} from '@electron/main/DesktopAccountMenu';
 import {cleanupDesktopTrustedCertificates} from '@electron/main/DesktopTrustedCertificates';
 import {registerDisplayMediaHandlers} from '@electron/main/DisplayMedia';
 import {initializeDockMenu} from '@electron/main/DockMenu';
@@ -109,7 +107,6 @@ import {
 	clearSavedWindowBounds,
 	createWindow,
 	getMainWindow,
-	hideWindow,
 	isAppDocumentWindowContents,
 	prepareMainWindowBootFrame,
 	setQuitting,
@@ -525,7 +522,7 @@ export function initializeMainWindowStartup(): void {
 		cleanupNativeAudio();
 		cleanupNativeHardwareEncoderHandlers();
 		cleanupVirtmic();
-		destroyDesktopTray();
+		destroyDesktopAccountMenu();
 		try {
 			shutdownStudio();
 			log.info('[Shutdown] Studio engine and Discord Bot stopped');
@@ -858,11 +855,10 @@ export async function finishMainAppStartup(): Promise<void> {
 	} catch (error: unknown) {
 		log.error('[Init] Failed to create application menu:', error);
 	}
-	runStartupPhase('desktop-tray', () => {
-		initializeDesktopTray({
+	runStartupPhase('desktop-account-menu', () => {
+		initializeDesktopAccountMenu({
 			createWindow,
 			getMainWindow,
-			hideWindow,
 			setQuitting,
 			showWindow,
 		});
