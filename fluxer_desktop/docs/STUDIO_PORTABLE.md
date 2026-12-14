@@ -65,7 +65,9 @@ Not yet done / not verifiable in the current environment:
 
 - Real-device verification: Windows DAW + audio interface, real VST3
   plug-ins (incl. Waves), real Discord server, Fluxer stereo end to end.
-- macOS/Linux builds (planned; Windows first). Code signing: no
+- macOS/Linux builds (planned; Windows first. Linux implementation
+  exists on the `portable-linux` branch, not yet merged into
+  `portable-phase1`; see SPEC §1 matrix). Code signing: no
   certificate by decision; Windows builds are unsigned with SmartScreen
   guidance in `PORTABLE.md`.
 - Full workspace typecheck/build runs in CI (Node 26 + pnpm + Rust).
