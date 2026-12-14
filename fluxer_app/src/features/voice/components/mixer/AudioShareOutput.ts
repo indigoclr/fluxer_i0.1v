@@ -1,0 +1,111 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+/**
+ * Audio share designated output.
+ *
+ * Audio share means: share the designated output as a screen
+ * share with no video (ScreenShareAudio track only). The
+ * designated output is one output-device loopback, one app
+ * output (process loopback), or one IF loopback input pair
+ * carrying a DAW output. It is captured directly and bypasses
+ * mixer routing, strip controls, the master and PTT.
+ */
+
+export type AudioShareOutputGroup = 'capture' | 'render-loopback' | 'process-loopback';
+
+export interface AudioShareOutputSelection {
+	id: string;
+	group: AudioShareOutputGroup;
+	inputKind: string;
+	name: string;
+	deviceId: string | null;
+	targetProcessId: number | null;
+	targetProcessName: string | null;
+}
+
+export interface AudioShareOutputCandidate extends AudioShareOutputSelection {
+	hearsExclusiveDaw: boolean;
+}
+
+const GROUP_INPUT_KIND_FALLBACK: Record<AudioShareOutputGroup, string> = {
+	capture: 'hardware-loopback',
+	'render-loopback': 'wasapi-loopback',
+	'process-loopback': 'wasapi-process-loopback',
+};
+
+function parseCandidates(raw: unknown, group: AudioShareOutputGroup): Array<AudioShareOutputCandidate> {
+	if (!Array.isArray(raw)) return [];
+	const out: Array<AudioShareOutputCandidate> = [];
+	for (const entry of raw) {
+		if (entry == null || typeof entry !== 'object') continue;
+		const record = entry as Record<string, unknown>;
+		if (typeof record.id !== 'string' || record.id === '') continue;
+		const inputKind =
+			typeof record.inputKind === 'string' && record.inputKind !== ''
+				? record.inputKind
+				: GROUP_INPUT_KIND_FALLBACK[group];
+		// Capture endpoints are only designated outputs when they
+		// carry an output back in (IF loopback pair / stereo-mix
+		// style loopback); plain mic/line inputs are not outputs.
+		if (group === 'capture' && inputKind !== 'asio-loopback' && inputKind !== 'wasapi-loopback') continue;
+		out.push({
+			id: record.id,
+			group,
+			inputKind,
+			name: typeof record.name === 'string' && record.name !== '' ? record.name : record.id,
+			deviceId: group === 'process-loopback' ? null : record.id,
+			targetProcessId: typeof record.targetProcessId === 'number' ? record.targetProcessId : null,
+			targetProcessName: typeof record.targetProcessName === 'string' ? record.targetProcessName : null,
+			hearsExclusiveDaw: record.hearsExclusiveDaw === true,
+		});
+	}
+	return out;
+}
+
+/** Designated-output candidates from a listShareInputs payload. */
+export function audioShareOutputCandidates(raw: unknown): Array<AudioShareOutputCandidate> {
+	if (raw == null || typeof raw !== 'object') return [];
+	const lists = raw as Record<string, unknown>;
+	return [
+		...parseCandidates(lists.render, 'render-loopback'),
+		...parseCandidates(lists.processes, 'process-loopback'),
+		...parseCandidates(lists.capture, 'capture'),
+	];
+}
+
+export function parseAudioShareOutput(raw: unknown): AudioShareOutputSelection | null {
+	if (raw == null || typeof raw !== 'object') return null;
+	const record = raw as Record<string, unknown>;
+	if (typeof record.id !== 'string' || record.id === '') return null;
+	const group: AudioShareOutputGroup =
+		record.group === 'render-loopback' || record.group === 'process-loopback' ? record.group : 'capture';
+	return {
+		id: record.id,
+		group,
+		inputKind:
+			typeof record.inputKind === 'string' && record.inputKind !== ''
+				? record.inputKind
+				: GROUP_INPUT_KIND_FALLBACK[group],
+		name: typeof record.name === 'string' && record.name !== '' ? record.name : record.id,
+		deviceId: typeof record.deviceId === 'string' ? record.deviceId : null,
+		targetProcessId: typeof record.targetProcessId === 'number' ? record.targetProcessId : null,
+		targetProcessName: typeof record.targetProcessName === 'string' ? record.targetProcessName : null,
+	};
+}
+
+export function audioShareOutputValue(selection: AudioShareOutputSelection | null): string {
+	return selection == null ? '' : `${selection.group}:${selection.id}`;
+}
+
+export function toAudioShareOutputSelection(
+	candidate: AudioShareOutputCandidate,
+): AudioShareOutputSelection {
+	const {hearsExclusiveDaw: _hearsExclusiveDaw, ...selection} = candidate;
+	return selection;
+}
+
+export const AUDIO_SHARE_OUTPUT_GROUPS: ReadonlyArray<readonly [AudioShareOutputGroup, string]> = [
+	['render-loopback', '出力デバイス'],
+	['process-loopback', 'アプリ出力'],
+	['capture', 'IFループバック入力'],
+];
