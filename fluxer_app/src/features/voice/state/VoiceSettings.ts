@@ -19,9 +19,9 @@ import {
 } from '@app/features/voice/utils/VideoQualityEntitlement';
 import {areVoiceBackgroundsAvailable} from '@app/features/voice/utils/VoiceBackgroundAvailability';
 import {
-	DEFAULT_VOICE_PROCESSING_MODE,
-	type VoiceProcessingMode,
-} from '@app/features/voice/utils/VoiceProcessingProfile';
+	applyCustomOnlyVoiceProcessingMigration,
+	type VoiceProcessingLegacyBackupV1,
+} from '@app/features/voice/utils/VoiceProcessingMigration';
 import {clampVoiceVolumePercent} from '@app/features/voice/utils/VoiceVolumeUtils';
 import {isRecord} from '@fluxer/record_utils/src/RecordGuards';
 import {makeAutoObservable} from 'mobx';
@@ -40,9 +40,9 @@ export const BLUR_BACKGROUND_ID = 'blur';
 export type CameraResolution = 'low' | 'medium' | 'high';
 export type ScreenshareResolution = 'low_240p' | 'low_480p' | 'medium' | 'high' | 'ultra' | 'source';
 export type StreamingMode = 'gaming' | 'screenshare' | 'custom';
+
 const logger = new Logger('VoiceSettings');
 
-const MAX_VOICE_PROCESSING_DEVICE_OVERRIDES = 16;
 const VIDEO_FRAME_RATE_MIN = 15;
 const VIDEO_FRAME_RATE_MAX = 120;
 const VIDEO_FRAME_RATE_DEFAULT = 30;
@@ -65,7 +65,6 @@ export type VoiceSettingsUpdate = Partial<{
 	inputVolume: number;
 	outputVolume: number;
 	stereoMicrophone: boolean | null;
-	voiceProcessingMode: VoiceProcessingMode;
 	cameraResolution: CameraResolution;
 	mirrorCamera: boolean;
 	screenshareResolution: ScreenshareResolution;
@@ -406,8 +405,7 @@ class VoiceSettings {
 	inputVolume = 100;
 	outputVolume = 100;
 	stereoMicrophonePrefV1: boolean | null = null;
-	voiceProcessingMode: VoiceProcessingMode = DEFAULT_VOICE_PROCESSING_MODE;
-	voiceProcessingModeByDeviceLabel: Record<string, VoiceProcessingMode> = {};
+	voiceProcessingLegacyBackupV1: VoiceProcessingLegacyBackupV1 | null = null;
 	cameraResolution: CameraResolution = 'medium';
 	mirrorCamera = true;
 	screenshareResolution: ScreenshareResolution = 'medium';
@@ -481,7 +479,6 @@ class VoiceSettings {
 				getVideoDeviceId: false,
 				getInputVolume: false,
 				getOutputVolume: false,
-				getVoiceProcessingMode: false,
 				getCameraResolution: false,
 				getMirrorCamera: false,
 				getScreenshareResolution: false,
@@ -557,6 +554,7 @@ class VoiceSettings {
 			changed = applyScreenShareSoftwareQualityRetiredMigrationV1(parsed) || changed;
 			changed = applyScreenShareBackupCodecModeRetiredMigrationV1(parsed) || changed;
 			changed = applyNoiseSuppressionRemovalMigration(parsed) || changed;
+			changed = applyCustomOnlyVoiceProcessingMigration(parsed) || changed;
 			if (changed) {
 				AppStorage.setItem('VoiceSettings', JSON.stringify(parsed));
 			}
@@ -579,8 +577,7 @@ class VoiceSettings {
 				'inputVolume',
 				'outputVolume',
 				'stereoMicrophonePrefV1',
-				'voiceProcessingMode',
-				'voiceProcessingModeByDeviceLabel',
+				'voiceProcessingLegacyBackupV1',
 				'cameraResolution',
 				'mirrorCamera',
 				'screenshareResolution',
@@ -714,33 +711,6 @@ class VoiceSettings {
 
 	getOutputVolume(): number {
 		return this.outputVolume;
-	}
-
-	getVoiceProcessingMode(): VoiceProcessingMode {
-		return this.voiceProcessingMode;
-	}
-
-	getVoiceProcessingModeForDeviceLabel(label: string | null | undefined): VoiceProcessingMode {
-		if (label && Object.hasOwn(this.voiceProcessingModeByDeviceLabel, label)) {
-			return this.voiceProcessingModeByDeviceLabel[label];
-		}
-		return this.voiceProcessingMode;
-	}
-
-	setVoiceProcessingModeForDeviceLabel(label: string, mode: VoiceProcessingMode): void {
-		const next: Record<string, VoiceProcessingMode> = {};
-		for (const [key, value] of Object.entries(this.voiceProcessingModeByDeviceLabel)) {
-			if (key === label) continue;
-			next[key] = value;
-		}
-		next[label] = mode;
-		const keys = Object.keys(next);
-		if (keys.length > MAX_VOICE_PROCESSING_DEVICE_OVERRIDES) {
-			const evict = keys.slice(0, keys.length - MAX_VOICE_PROCESSING_DEVICE_OVERRIDES);
-			for (const key of evict) delete next[key];
-		}
-		this.voiceProcessingModeByDeviceLabel = next;
-		this.notifyListeners();
 	}
 
 	getCameraResolution(): CameraResolution {
@@ -945,7 +915,6 @@ class VoiceSettings {
 		if (validated.inputVolume !== undefined) this.inputVolume = validated.inputVolume;
 		if (validated.outputVolume !== undefined) this.outputVolume = validated.outputVolume;
 		if (validated.stereoMicrophone !== undefined) this.stereoMicrophone = validated.stereoMicrophone;
-		if (validated.voiceProcessingMode !== undefined) this.voiceProcessingMode = validated.voiceProcessingMode;
 		if (validated.cameraResolution !== undefined) this.cameraResolution = validated.cameraResolution;
 		if (validated.mirrorCamera !== undefined) this.mirrorCamera = validated.mirrorCamera;
 		if (validated.screenshareResolution !== undefined) this.screenshareResolution = validated.screenshareResolution;
@@ -1034,11 +1003,6 @@ class VoiceSettings {
 	}
 
 	private validateSettings(data: VoiceSettingsUpdate): VoiceSettingsUpdate {
-		let voiceProcessingMode = data.voiceProcessingMode ?? this.voiceProcessingMode;
-		const validVoiceProcessingModes: Array<VoiceProcessingMode> = ['voice', 'studio', 'custom'];
-		if (!validVoiceProcessingModes.includes(voiceProcessingMode)) {
-			voiceProcessingMode = DEFAULT_VOICE_PROCESSING_MODE;
-		}
 		const cameraResolution =
 			data.cameraResolution === undefined ? undefined : validateCameraResolution(data.cameraResolution);
 		const screenshareResolution =
@@ -1069,7 +1033,6 @@ class VoiceSettings {
 			outputVolume: clampVoiceVolumePercent(data.outputVolume ?? this.outputVolume),
 			stereoMicrophone:
 				data.stereoMicrophone === undefined ? this.stereoMicrophone : validateStereoMicrophone(data.stereoMicrophone),
-			voiceProcessingMode,
 			cameraResolution,
 			mirrorCamera: data.mirrorCamera ?? this.mirrorCamera,
 			screenshareResolution,
