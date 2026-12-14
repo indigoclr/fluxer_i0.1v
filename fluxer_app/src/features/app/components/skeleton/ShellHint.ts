@@ -307,7 +307,6 @@ export function writeShellHint(): void {
 					: clampRounded(chat.headerMobileActionCount, 0, MAX_HEADER_ACTION_COUNT),
 			cfv: flag(chat.favoritesVisible),
 			cst: flag(chat.staffToolsVisible),
-			cuv: flag(chat.updaterVisible),
 			ml: flag(showMemberList),
 			co: clampRounded(composer.desktopActionCount, 0, MAX_COMPOSER_ACTION_COUNT),
 			com: clampRounded(composer.mobileActionCount, 0, MAX_COMPOSER_ACTION_COUNT),
