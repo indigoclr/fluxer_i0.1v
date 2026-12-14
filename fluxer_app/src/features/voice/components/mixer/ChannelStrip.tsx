@@ -82,6 +82,9 @@ export interface MixerStripLike {
 	muted: boolean;
 	solo: boolean;
 	pan: number;
+	panLeft?: number;
+	panRight?: number;
+	legacyPanDepthDb?: number;
 	monitor: boolean;
 	monitorGainDb: number;
 	busAssignment: string;
@@ -102,6 +105,9 @@ export interface MixerBusLike {
 	muted: boolean;
 	solo: boolean;
 	pan: number;
+	panLeft?: number;
+	panRight?: number;
+	legacyPanDepthDb?: number;
 	soloSafe?: boolean;
 	preampPercent?: number;
 	outputPreampPercent?: number;
@@ -189,6 +195,7 @@ export interface MixerProfileLike {
 
 export interface MixerLevels {
 	sources?: Array<{sourceId: string; leftDb: number; rightDb: number; state: string}>;
+	buses?: Array<{busId: string; leftDb: number; rightDb: number}>;
 	voiceDb: number;
 	liveLeftDb: number;
 	liveRightDb: number;
@@ -488,12 +495,12 @@ function StripMeter({
 	const innerRefs = useRef<Array<HTMLSpanElement | null>>([]);
 	const peaksRef = useRef<Array<number | null>>(levelsDb.map(() => null));
 	const peakAtRef = useRef<Array<number>>(levelsDb.map(() => 0));
-	const clipRef = useRef(false);
+	const clipRef = useRef<Array<boolean>>(levelsDb.map(() => false));
 	const [, setTick] = useState(0);
 
 	const clear = () => {
 		peaksRef.current = levelsDb.map(() => null);
-		clipRef.current = false;
+		clipRef.current = levelsDb.map(() => false);
 		setTick((tick) => tick + 1);
 	};
 	const clearRef = useRef(clear);
@@ -516,8 +523,8 @@ function StripMeter({
 			if (bar != null) bar.style.transform = `scaleY(${level})`;
 			if (inner != null) inner.style.transform = `scaleY(${level > 0.001 ? 1 / level : 1})`;
 			if (db != null && Number.isFinite(db)) {
-				if (db >= 0 && !clipRef.current) {
-					clipRef.current = true;
+				if (db >= 0 && !clipRef.current[index]) {
+					clipRef.current[index] = true;
 					changed = true;
 				}
 				const peak = peaksRef.current[index] ?? null;
@@ -563,7 +570,7 @@ function StripMeter({
 		<button
 			type="button"
 			className={clsx(styles.meter, wide && styles.meterWide)}
-			aria-label={`${label} メーター ${levelText} ピーク ${peakText}${clipRef.current ? ' クリップ' : ''}（クリックでクリア、Alt+クリックで全クリア）`}
+			aria-label={`${label} メーター ${levelsDb.length > 1 ? 'L/R ' : ''}${levelText} ピーク ${peakText}${clipRef.current.some(Boolean) ? ' クリップ' : ''}（クリックでクリア、Alt+クリックで全クリア）`}
 			title={`${label}: ${levelText}（バス計測・近似）クリックでクリア / Alt+クリックで全クリア`}
 			onClick={(event) => {
 				if (event.altKey) clearAllMeters();
@@ -572,11 +579,15 @@ function StripMeter({
 			}}
 			data-flx="voice.mixer.strip.meter"
 		>
-			<span
-				className={clsx(styles.clipLight, clipRef.current && styles.clipLightOn)}
-				aria-hidden="true"
-				data-flx="voice.mixer.strip.clip"
-			/>
+			<span className={styles.clipRow} aria-hidden="true" data-flx="voice.mixer.strip.clip-row">
+				{levelsDb.map((_, index) => (
+					<span
+						key={index}
+						className={clsx(styles.clipLight, clipRef.current[index] && styles.clipLightOn)}
+						data-flx="voice.mixer.strip.clip"
+					/>
+				))}
+			</span>
 			<span className={styles.meterBars} data-flx="voice.mixer.strip.meter-bars">
 				{levelsDb.map((db, index) => {
 					const peak = peaksRef.current[index] ?? null;
@@ -638,10 +649,13 @@ function PanKnob({
 	value,
 	label,
 	onChange,
+	resetValue = 0,
 }: {
 	value: number;
 	label: string;
 	onChange: (pan: number) => void;
+	/** Alt-click / Home reset: C for mono, L100/R100 per dual knob. */
+	resetValue?: number;
 }) {
 	const knobRef = useRef<HTMLDivElement | null>(null);
 	const [panText, setPanText] = useState<string | null>(null);
@@ -677,11 +691,11 @@ function PanKnob({
 				aria-valuemax={100}
 				aria-valuenow={Math.round(clamp(value, -1, 1) * 100)}
 				aria-valuetext={formatPan(value)}
-				title={`${label}: ${formatPan(value)}（Alt+クリックで中央、Ctrl+ドラッグで微調整）`}
+				title={`${label}: ${formatPan(value)}（Alt+クリックで${formatPan(resetValue)}、Ctrl+ドラッグで微調整）`}
 				onPointerDown={(event) => {
-					if (event.altKey) {
+						if (event.altKey) {
 						event.preventDefault();
-						onChange(0);
+						onChange(resetValue);
 						return;
 					}
 					event.preventDefault();
@@ -708,9 +722,9 @@ function PanKnob({
 					} else if (event.key === 'ArrowLeft' || event.key === 'ArrowDown') {
 						event.preventDefault();
 						onChange(clamp(Math.round((value - step) * 100) / 100, -1, 1));
-					} else if (event.key === 'Home') {
+						} else if (event.key === 'Home') {
 						event.preventDefault();
-						onChange(0);
+						onChange(resetValue);
 					}
 				}}
 				data-flx="voice.mixer.strip.pan-knob"
@@ -1055,6 +1069,10 @@ export interface ChannelStripProps {
 	onInputEnabledChange?: (enabled: boolean) => void;
 	pan: number;
 	onPanChange: (pan: number) => void;
+	/** Stereo dual pan; omit for mono (single knob) and master/VCA (none). */
+	dualPan?: {left: number; right: number; onChange: (side: 'left' | 'right', pan: number) => void} | null;
+	/** levelsDb already post-fader (bus/master node output): no gain re-add. */
+	levelsPostFader?: boolean;
 	gainDb: number;
 	onGainChange: (db: number) => void;
 	levelsDb: Array<number | null>;
@@ -1228,8 +1246,10 @@ export function ChannelStrip(props: ChannelStripProps) {
 	];
 
 	// Post-fader metering shows what the output receives (mute cuts it).
+	// Per-channel L/R (stereo) or single (mono/voice); null-safe.
 	const displayedLevels = props.levelsDb.map((db) => {
 		if (db == null || !Number.isFinite(db)) return null;
+		if (props.levelsPostFader) return db;
 		if (props.meterMode === 'pre') return db;
 		return props.muted ? null : db + props.gainDb;
 	});
@@ -1510,8 +1530,14 @@ export function ChannelStrip(props: ChannelStripProps) {
 				)}
 
 
-				{props.kind === 'vca' && <div className={styles.panSpacer} aria-hidden="true" />}
-				{props.kind !== 'vca' && <PanKnob value={props.pan} label={`${props.name} パン`} onChange={props.onPanChange} />}
+				{(props.kind === 'vca' || props.kind === 'master') && <div className={styles.panSpacer} aria-hidden="true" />}
+				{props.kind !== 'vca' && props.kind !== 'master' && props.dualPan != null && (
+					<div className={styles.dualPan} data-flx="voice.mixer.strip.dual-pan">
+						<PanKnob value={props.dualPan.left} resetValue={-1} label={`${props.name} Lパン`} onChange={(pan) => props.dualPan?.onChange('left', pan)} />
+						<PanKnob value={props.dualPan.right} resetValue={1} label={`${props.name} Rパン`} onChange={(pan) => props.dualPan?.onChange('right', pan)} />
+					</div>
+				)}
+				{props.kind !== 'vca' && props.kind !== 'master' && props.dualPan == null && <PanKnob value={props.pan} label={`${props.name} パン`} onChange={props.onPanChange} />}
 
 				<div className={styles.faderUnit} data-flx="voice.mixer.strip.fader-unit">
 					<VerticalFader valueDb={props.gainDb} label={`${props.name} フェーダー`} onChange={props.onGainChange} />
@@ -1881,7 +1907,7 @@ export function ChannelStrip(props: ChannelStripProps) {
 										max={1}
 										step={0.01}
 										disabled={openSend.followMainPan}
-										value={openSend.followMainPan ? props.pan : openSend.pan}
+										value={openSend.followMainPan ? (props.dualPan != null ? 0 : props.pan) : openSend.pan}
 										onChange={(event) =>
 											props.onSendChange?.(openSend.routeId, {
 												pan: clamp(Number.parseFloat(event.target.value), -1, 1),
@@ -1890,7 +1916,7 @@ export function ChannelStrip(props: ChannelStripProps) {
 										data-flx="voice.mixer.strip.send-pan"
 									/>
 									<span data-flx="voice.mixer.strip.send-popover-pan-value">
-										{formatPan(openSend.followMainPan ? props.pan : openSend.pan)}
+										{openSend.followMainPan && props.dualPan != null ? `${formatPan(props.dualPan.left)}/${formatPan(props.dualPan.right)}` : formatPan(openSend.followMainPan ? props.pan : openSend.pan)}
 									</span>
 								</div>
 								<div className={styles.popoverRow} data-flx="voice.mixer.strip.send-popover-actions">
@@ -2506,7 +2532,12 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 						if (target) Object.assign(target, patch);
 					}, immediate);
 				const sourceLevel = levels?.sources?.find((entry) => entry.sourceId === strip.sourceId);
-				const stripLevelDb = sourceLevel != null ? Math.max(sourceLevel.leftDb, sourceLevel.rightDb) : isVoice ? (levels?.voiceDb ?? null) : null;
+				// Stereo strips meter L/R separately; voice/mono single bar.
+				const stripLevelsDb: Array<number | null> = isVoice || source?.mono === true
+					? [sourceLevel != null ? Math.max(sourceLevel.leftDb, sourceLevel.rightDb) : (levels?.voiceDb ?? null)]
+					: sourceLevel != null
+						? [sourceLevel.leftDb, sourceLevel.rightDb]
+						: [null, null];
 				const sourceState = props.engineRunning === false ? '○' : sourceLevel == null ? '—' : sourceLevel.state === 'signal' ? '信号' : sourceLevel.state === 'unrouted' ? '未送信' : sourceLevel.state === 'no-input' ? '未選択' : sourceLevel.state === 'muted' ? 'Mute' : '無音';
 
 				// I/O input selector: voice = mic capture device, DAW =
@@ -2783,6 +2814,7 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 						}
 						pan={strip.pan}
 						onPanChange={(pan) => patchStrip({pan})}
+						dualPan={isVoice || source?.mono === true ? null : {left: strip.panLeft ?? -1, right: strip.panRight ?? 1, onChange: (side, pan) => patchStrip(side === 'left' ? {panLeft: pan} : {panRight: pan})}}
 						gainDb={strip.gainDb}
 						onGainChange={(gainDb) =>
 							edit((draft) => {
@@ -2798,7 +2830,7 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 								for (const member of grouped) member.gainDb = round1(member.gainDb + delta);
 							})
 						}
-						levelsDb={[stripLevelDb]}
+						levelsDb={stripLevelsDb}
 						grDb={isVoice ? gateGrDb : null}
 						muted={strip.muted}
 						onMuteChange={(muted) => patchStrip({muted}, true)}
@@ -2847,14 +2879,17 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 				const outputs = profile.routes
 					.filter((route) => route.fromId === bus.id && route.enabled && !route.muted)
 					.map((route) => nameOf(route.toId));
+				const busLevel = levels?.buses?.find((entry) => entry.busId === bus.id);
 				const busLevels: Array<number | null> =
 					bus.id === 'voice-bus'
-						? [levels?.voiceDb ?? null]
-						: bus.id === 'mix-bus' || bus.id === 'live-bus'
-							? levels == null
-								? [null, null]
-								: [levels.liveLeftDb, levels.liveRightDb]
-							: [null, null];
+						? [levels?.voiceDb ?? busLevel?.leftDb ?? null]
+						: busLevel != null
+							? [busLevel.leftDb, busLevel.rightDb]
+							: bus.id === 'mix-bus' || bus.id === 'live-bus'
+								? levels == null
+									? [null, null]
+									: [levels.liveLeftDb, levels.liveRightDb]
+								: [null, null];
 				return (
 					<ChannelStrip
 						key={bus.id}
@@ -2888,6 +2923,8 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 						]}
 						pan={bus.pan}
 						onPanChange={(pan) => patchBus({pan})}
+					dualPan={bus.id === 'voice-bus' ? null : {left: bus.panLeft ?? -1, right: bus.panRight ?? 1, onChange: (side, pan) => patchBus(side === 'left' ? {panLeft: pan} : {panRight: pan})}}
+					levelsPostFader
 						gainDb={bus.gainDb}
 						onGainChange={(gainDb) => patchBus({gainDb})}
 						levelsDb={busLevels}
@@ -2949,6 +2986,7 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 					})
 				}
 				levelsDb={levels == null ? [null, null] : [levels.liveLeftDb, levels.liveRightDb]}
+				levelsPostFader
 				muted={settings.masterMuted === true}
 				onMuteChange={(masterMuted) =>
 					edit((draft) => {
