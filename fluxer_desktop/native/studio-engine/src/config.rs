@@ -96,6 +96,11 @@ pub struct DawInputConfig {
     pub input_kind: String,
     pub device_id: Option<String>,
     pub target_process_id: Option<u32>,
+    /// Exe name captured when the user picked the app. A saved PID
+    /// alone is not identity: PIDs are reused after the app (or the
+    /// whole PC session) restarts, so capture revalidates the name
+    /// against the live process table before opening loopback.
+    pub target_process_name: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -105,6 +110,7 @@ pub struct DawConfig {
     pub channel_pair: [usize; 2],
     /// Optional target process for WASAPI process loopback (app capture).
     pub target_process_id: Option<u32>,
+    pub target_process_name: Option<String>,
     /// All simultaneously selected inputs across capture / render
     /// loopback / process loopback groups (empty = primary only).
     pub inputs: Vec<DawInputConfig>,
@@ -113,7 +119,10 @@ pub struct DawConfig {
 /// One send/route: source or bus -> bus or destination. Pre-fader
 /// sends tap after inserts, before mute/fader; post-fader sends tap
 /// after the fader, before the output preamp (send levels are
-/// unaffected by the output trim). New sends start at -inf in the UI.
+/// unaffected by the output trim). The one main-output assignment
+/// per node is not a send: it taps after the output preamp, so the
+/// trim applies to the main assignment only. New sends start at
+/// -inf in the UI.
 #[derive(Clone, Debug)]
 pub struct RouteConfig {
     pub id: String,
@@ -123,6 +132,7 @@ pub struct RouteConfig {
     pub gain_db: f32,
     pub muted: bool,
     pub pre_fader: bool,
+    pub main_output: bool,
     pub follow_main_pan: bool,
     pub pan: f32,
 }
@@ -141,8 +151,15 @@ pub struct BusConfig {
 pub const FEEDBACK_LOOP_GAIN_CAP_DB: f32 = -12.0;
 #[derive(Clone, Debug)]
 pub struct EngineConfig {
+    /// Profile save revision (main-owned, bumped every save).
+    /// 0 = absent/hand-built; graph plan caching keys on it.
+    pub revision: u64,
     pub routes: Vec<RouteConfig>,
     pub slots: Vec<SlotConfig>,
+    /// Master insert chain (profile.masterInserts): exactly 5 slots
+    /// max, built-in + VST3 mixed, after the master fader and before
+    /// the master output preamp. Empty in migrated profiles.
+    pub master_slots: Vec<SlotConfig>,
     pub blacklist: Vec<String>,
     /// Every channel strip by source id (voice-mic, daw-share, ...).
     pub strips: Vec<(String, Strip)>,
@@ -150,7 +167,10 @@ pub struct EngineConfig {
     pub buses: Vec<BusConfig>,
     pub master_gain_db: f32,
     pub master_muted: bool,
-    pub master_pan: f32,
+    // No master pan: the function was removed entirely. A legacy
+    // settings.masterPan is preserved by profile migration as
+    // settings.legacyMasterPan (backup only) and never read here,
+    // so the master image is always neutral.
     pub voice_strip: Strip,
     pub live_strip: Strip,
     pub live_bus_gain_db: f32,
@@ -172,14 +192,15 @@ pub struct EngineConfig {
 impl Default for EngineConfig {
     fn default() -> Self {
         Self {
+            revision: 0,
             routes: Vec::new(),
             slots: Vec::new(),
+            master_slots: Vec::new(),
             blacklist: Vec::new(),
             strips: Vec::new(),
             buses: Vec::new(),
             master_gain_db: 0.0,
             master_muted: false,
-            master_pan: 0.0,
             voice_strip: Strip::default(),
             live_strip: Strip::default(),
             live_bus_gain_db: 0.0,
@@ -193,6 +214,7 @@ impl Default for EngineConfig {
                 device_id: None,
                 channel_pair: [0, 1],
                 target_process_id: None,
+                target_process_name: None,
                 inputs: Vec::new(),
             },
             mic_device_id: None,
@@ -347,15 +369,62 @@ fn strip_from_value(strip: &Value) -> Strip {
     }
 }
 
+/// VCA true offset for a strip: settings.mixerVcaGainDb[groupId].
+/// Member gainDb is never rewritten by the UI; the offset is added
+/// here (post-fader tap included via gain_db) exactly once.
+fn vca_offset_db(profile: &Value, strip: &Value) -> f32 {
+    let Some(group) = strip.get("groupId").and_then(Value::as_str).filter(|g| !g.is_empty()) else {
+        return 0.0;
+    };
+    let offset = profile
+        .get("settings")
+        .and_then(|s| s.get("mixerVcaGainDb"))
+        .and_then(|v| v.get(group));
+    f32_of(offset, 0.0).clamp(-60.0, 12.0)
+}
+
+fn strip_with_vca(profile: &Value, strip: &Value) -> Strip {
+    let mut parsed = strip_from_value(strip);
+    parsed.gain_db = (parsed.gain_db + vca_offset_db(profile, strip)).clamp(-60.0, 24.0);
+    parsed
+}
+
 fn strip_for(profile: &Value, source_id: &str) -> Strip {
     if let Some(strips) = profile.get("strips").and_then(Value::as_array) {
         for strip in strips {
             if strip.get("sourceId").and_then(Value::as_str) == Some(source_id) {
-                return strip_from_value(strip);
+                return strip_with_vca(profile, strip);
             }
         }
     }
     Strip::default()
+}
+
+/// Master insert capacity: exactly 5 slots (display and engine).
+pub const MASTER_INSERT_CAPACITY: usize = 5;
+
+/// Parse insert slots (voice chain capacity 16, master capacity 5).
+/// Empty-well placeholders keep UI positions; they never load.
+fn parse_slots(slots: &[Value], capacity: usize, chain_bypassed: bool) -> Vec<SlotConfig> {
+    slots
+        .iter()
+        .filter(|slot| slot.get("empty").and_then(Value::as_bool) != Some(true))
+        .take(capacity)
+        .map(|slot| {
+            let (builtin_kind, builtin_params) = parse_builtin(slot);
+            SlotConfig {
+                id: str_of(slot.get("id")).unwrap_or_default(),
+                class_id: class_id_of(slot.get("classId")),
+                name: str_of(slot.get("name")).unwrap_or_default(),
+                path: str_of(slot.get("path")).unwrap_or_default(),
+                enabled: bool_of(slot.get("enabled"), true),
+                bypassed: chain_bypassed || bool_of(slot.get("bypassed"), false),
+                state_base64: str_of(slot.get("stateBase64")),
+                builtin_kind,
+                builtin_params,
+            }
+        })
+        .collect()
 }
 
 impl EngineConfig {
@@ -371,7 +440,14 @@ impl EngineConfig {
             power_grace_ms: get("powerGraceMs").and_then(Value::as_u64).unwrap_or(10000),
             meter_fps: get("meterFps").and_then(Value::as_u64).unwrap_or(60).min(60) as u32,
             daw_channel_pair_start: (get("dawChannelPairStart").and_then(Value::as_u64).unwrap_or(0).min(62)) as usize,
-            discord_gain_db: f32_of(get("discordGainDb"), 0.0).clamp(-60.0, 12.0),
+            // Single field: discord.gainDb (legacy settings copy is
+            // migrated/dropped by Electron; read it only as a
+            // fallback for an unmigrated profile file).
+            discord_gain_db: f32_of(
+                profile.get("discord").and_then(|d| d.get("gainDb")).or_else(|| get("discordGainDb")),
+                0.0,
+            )
+            .clamp(-60.0, 12.0),
             publish_separate_tracks: bool_of(get("publishSeparateTracks"), true),
             max_tracks: (get("maxTracks").and_then(Value::as_u64).unwrap_or(8).clamp(1, 16)) as usize,
             music_preset: bool_of(get("musicPreset"), true),
@@ -386,7 +462,8 @@ impl EngineConfig {
         };
         config.master_gain_db = f32_of(get("masterGainDb"), 0.0).clamp(-60.0, 12.0);
         config.master_muted = bool_of(get("masterMuted"), false);
-        config.master_pan = f32_of(get("masterPan"), 0.0).clamp(-1.0, 1.0);
+        // settings.masterPan / legacyMasterPan deliberately unread:
+        // master pan no longer exists (see EngineConfig).
 
         // No fixed strip/bus gate settings are read: gating is a
         // 'gate' insert in the chain. Legacy gate* settings in
@@ -405,28 +482,13 @@ impl EngineConfig {
             // so the saved value silently did nothing).
             config.chain_dry_wet = f32_of(voice_fx.get("dryWet"), 1.0).clamp(0.0, 1.0);
             if let Some(slots) = voice_fx.get("vst3Slots").and_then(Value::as_array) {
-                config.slots = slots
-                    .iter()
-                    // Empty-well placeholders keep insert positions in
-                    // the UI; they are not plug-ins and never load.
-                    .filter(|slot| slot.get("empty").and_then(Value::as_bool) != Some(true))
-                    .take(16)
-                    .map(|slot| {
-                        let (builtin_kind, builtin_params) = parse_builtin(slot);
-                        SlotConfig {
-                            id: str_of(slot.get("id")).unwrap_or_default(),
-                            class_id: class_id_of(slot.get("classId")),
-                            name: str_of(slot.get("name")).unwrap_or_default(),
-                            path: str_of(slot.get("path")).unwrap_or_default(),
-                            enabled: bool_of(slot.get("enabled"), true),
-                            bypassed: chain_bypassed || bool_of(slot.get("bypassed"), false),
-                            state_base64: str_of(slot.get("stateBase64")),
-                            builtin_kind,
-                            builtin_params,
-                        }
-                    })
-                    .collect();
+                config.slots = parse_slots(slots, 16, chain_bypassed);
             }
+        }
+        // Master inserts: same slot shape/system as the voice chain,
+        // capacity exactly 5. No whole-chain bypass/DryWet for master.
+        if let Some(slots) = profile.get("masterInserts").and_then(Value::as_array) {
+            config.master_slots = parse_slots(slots, MASTER_INSERT_CAPACITY, false);
         }
 
         if let Some(blacklist) = profile.get("vst3Blacklist").and_then(Value::as_array) {
@@ -440,7 +502,7 @@ impl EngineConfig {
                 .iter()
                 .take(64)
                 .filter_map(|strip| {
-                    str_of(strip.get("sourceId")).map(|id| (id, strip_from_value(strip)))
+                    str_of(strip.get("sourceId")).map(|id| (id, strip_with_vca(profile, strip)))
                 })
                 .collect();
         }
@@ -476,6 +538,7 @@ impl EngineConfig {
             }
             config.daw.target_process_id =
                 daw.get("targetProcessId").and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok());
+            config.daw.target_process_name = str_of(daw.get("targetProcessName"));
             if let Some(inputs) = daw.get("inputs").and_then(Value::as_array) {
                 config.daw.inputs = inputs
                     .iter()
@@ -488,6 +551,7 @@ impl EngineConfig {
                             .get("targetProcessId")
                             .and_then(Value::as_u64)
                             .and_then(|v| u32::try_from(v).ok()),
+                        target_process_name: str_of(input.get("targetProcessName")),
                     })
                     .collect();
                 config.daw.inputs.truncate(8);
@@ -506,11 +570,13 @@ impl EngineConfig {
                 gain_db: f32_of(r.get("gainDb"), 0.0).clamp(-60.0, 12.0),
                 muted: bool_of(r.get("muted"), false),
                 pre_fader: bool_of(r.get("preFader"), false),
+                main_output: bool_of(r.get("mainOutput"), false),
                 follow_main_pan: bool_of(r.get("followMainPan"), false),
                 pan: f32_of(r.get("pan"), 0.0).clamp(-1.0, 1.0),
             }).collect();
         }
         config.own_process_id = profile.get("ownProcessId").and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok());
+        config.revision = profile.get("revision").and_then(Value::as_u64).unwrap_or(0);
         config
     }
 
@@ -541,19 +607,25 @@ impl EngineConfig {
     }
 
     /// Gain a signal picks up traversing a node to a route's tap
-    /// point: input preamp always, fader only for post-fader sends.
-    /// The output preamp is after the send taps, so it is not part
-    /// of a send loop. Insert-chain gain is user/plugin dependent
-    /// and cannot be bounded here; the cap below covers every
-    /// mixer gain stage (preamps, faders, route gains).
+    /// point: input preamp always, fader only for post-fader routes,
+    /// output preamp only for the main-output assignment (it sits
+    /// after every send tap, so sends never pick it up, but a main
+    /// assignment closing a loop does). Insert-chain gain is
+    /// user/plugin dependent and cannot be bounded here; the cap
+    /// below covers every mixer gain stage (preamps, faders, route
+    /// gains).
     fn node_tap_gain_db(&self, route: &RouteConfig) -> f32 {
         let Some(strip) = self.node_strip(&route.from_id) else { return 0.0 };
-        let preamp_db = if strip.preamp_percent > 0.0 {
-            20.0 * (strip.preamp_percent / 100.0).log10()
-        } else {
-            -60.0
+        let percent_db = |percent: f32| {
+            if percent > 0.0 { 20.0 * (percent / 100.0).log10() } else { -60.0 }
         };
-        preamp_db + if route.pre_fader { 0.0 } else { strip.gain_db }
+        percent_db(strip.preamp_percent)
+            + if route.pre_fader { 0.0 } else { strip.gain_db }
+            + if route.main_output && !route.pre_fader {
+                percent_db(strip.output_preamp_percent)
+            } else {
+                0.0
+            }
     }
 
     /// Shortest enabled/unmuted route path from `from` to `to` as
@@ -803,7 +875,10 @@ impl EngineConfig {
                 || activity.mic_test_monitor
                 || activity.in_call
                 || ((activity.live_sharing || activity.discord_sending)
-                    && self.reaches_destination("voice-mic", &["fluxer-live", "discord-bot"])))
+                    && self.reaches_destination(
+                        "voice-mic",
+                        &["fluxer-live", "discord-bot", "local-monitor"],
+                    )))
     }
 
     pub fn daw_capture_needed(&self, activity: &Activity) -> bool {
@@ -812,7 +887,10 @@ impl EngineConfig {
                 || activity.live_sharing
                 || activity.discord_sending
                 || (activity.in_call
-                    && self.reaches_destination("daw-share", &["fluxer-voice", "fluxer-live"])))
+                    && self.reaches_destination(
+                        "daw-share",
+                        &["fluxer-voice", "fluxer-live", "discord-bot", "local-monitor"],
+                    )))
     }
 
     /// Effective gain per route (None = disabled/muted), with the
@@ -999,6 +1077,104 @@ impl EngineConfig {
     }
 }
 
+/// One row of the live process table (pid / parent / exe name).
+#[derive(Clone, Debug)]
+pub struct ProcessInfo {
+    pub pid: u32,
+    pub parent_pid: u32,
+    pub name: String,
+}
+
+/// Validate a process-loopback target against the live process
+/// table before capture opens. Process loopback includes the
+/// target's whole tree, so the target must not be Fluxer itself, a
+/// descendant of Fluxer (renderer/helper: capturing it echoes the
+/// other party), or an ANCESTOR of Fluxer (its tree contains
+/// Fluxer, same echo). The saved exe name must still match the
+/// PID: a mismatch (or a vanished PID, or no saved name at all)
+/// means the PID was reused or the app exited, and capturing
+/// whatever now owns it would send the wrong app's audio. Every
+/// failure is explicit; the caller reports it and captures nothing
+/// for that input instead of pretending.
+pub fn validate_process_loopback_target(
+    target_pid: u32,
+    expected_name: Option<&str>,
+    own_pid: Option<u32>,
+    processes: &[ProcessInfo],
+) -> Result<(), String> {
+    let Some(own_pid) = own_pid.filter(|pid| *pid != 0) else {
+        return Err(
+            "アプリ出力の自プロセス除外を確認できないため取得しません。Fluxerを再起動してアプリを選び直してください。"
+                .to_string(),
+        );
+    };
+    if target_pid == 0 || target_pid == own_pid {
+        return Err(
+            "アプリ出力の対象がFluxer自身のため取得しません（エコー防止）。別のアプリを選んでください。"
+                .to_string(),
+        );
+    }
+    let parent_of = |pid: u32| {
+        processes
+            .iter()
+            .find(|proc| proc.pid == pid)
+            .map(|proc| proc.parent_pid)
+            .filter(|parent| *parent != 0 && *parent != pid)
+    };
+    // Walk up from a pid; true when `ancestor` is on that chain.
+    // Bounded + cycle-safe: parent links can be stale/reused too.
+    let has_ancestor = |start: u32, ancestor: u32| {
+        let mut current = start;
+        let mut visited: Vec<u32> = Vec::new();
+        for _ in 0..64 {
+            if current == ancestor {
+                return true;
+            }
+            if visited.contains(&current) {
+                return false;
+            }
+            visited.push(current);
+            match parent_of(current) {
+                Some(parent) => current = parent,
+                None => return false,
+            }
+        }
+        false
+    };
+    if has_ancestor(target_pid, own_pid) {
+        return Err(
+            "アプリ出力の対象がFluxerの子プロセスのため取得しません（相手の声のエコー防止）。別のアプリを選んでください。"
+                .to_string(),
+        );
+    }
+    if has_ancestor(own_pid, target_pid) {
+        return Err(
+            "アプリ出力の対象がFluxerの親プロセスのため取得しません（対象のツリーにFluxerが含まれ、相手の声を拾います）。別のアプリを選んでください。"
+                .to_string(),
+        );
+    }
+    let Some(target) = processes.iter().find(|proc| proc.pid == target_pid) else {
+        return Err(
+            "選択したアプリが見つかりません（終了したかPIDが変わりました）。アプリ出力を選び直してください。"
+                .to_string(),
+        );
+    };
+    let expected = expected_name.map(str::trim).filter(|name| !name.is_empty());
+    let Some(expected) = expected else {
+        return Err(
+            "選択したアプリの名前が保存されていないため、PID再利用を確認できません。アプリ出力を選び直してください。"
+                .to_string(),
+        );
+    };
+    if !target.name.eq_ignore_ascii_case(expected) {
+        return Err(format!(
+            "選択したアプリのPIDが別のプロセス（{}）に再利用されているため取得しません。アプリ出力を選び直してください。",
+            target.name
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Activity {
     pub in_call: bool,
@@ -1010,6 +1186,13 @@ pub struct Activity {
     /// mixing or PCM; it only stops level computation/emission.
     pub meters_visible: bool,
     pub mic_test_monitor: bool,
+    /// Effective Fluxer-call voice mute (self/server/deafen/PTT/
+    /// push-to-mute/permission) reported by the renderer. The graph
+    /// gates voice-mic out of every send destination while set;
+    /// the local-monitor cue route stays audible. Without this the
+    /// studio voice path bypassed mute/PTT entirely (only the
+    /// standard mic publication was muted).
+    pub voice_send_muted: bool,
 }
 
 impl Activity {
@@ -1026,6 +1209,7 @@ impl Activity {
                 bool_of(value.get("studioUiVisible"), false),
             ),
             mic_test_monitor: bool_of(value.get("micTestMonitor"), false),
+            voice_send_muted: bool_of(value.get("voiceSendMuted"), false),
         }
     }
     /// Monitor mode: studio UI visible runs capture+levels so input
@@ -1249,6 +1433,34 @@ mod tests {
         // A legacy whole-path entry must not kill every class either.
         config.blacklist = vec![shell.into()];
         assert!(!config.slot_blacklisted(&slot("GOOD")));
+    }
+
+    #[test]
+    fn master_inserts_parse_with_capacity_five_and_mixed_kinds() {
+        let slots: Vec<_> = (0..7)
+            .map(|i| {
+                if i == 0 {
+                    json!({"id":"m-eq","name":"EQ","enabled":true,"bypassed":false,"builtinKind":"eq","builtinParams":{}})
+                } else if i == 1 {
+                    json!({"id":"m-empty","empty":true})
+                } else {
+                    json!({"id":format!("m-{i}"),"name":format!("P{i}"),"path":format!("C:/VST3/P{i}.vst3"),"enabled":true,"bypassed":i==2})
+                }
+            })
+            .collect();
+        let config = EngineConfig::from_profile(&json!({
+            "masterInserts": slots,
+            "settings": {"masterPan": -1.0, "legacyMasterPan": -1.0}
+        }));
+        // Empty well skipped, capacity exactly 5 occupied.
+        assert_eq!(config.master_slots.len(), 5);
+        assert_eq!(config.master_slots[0].id, "m-eq");
+        assert!(config.master_slots[0].builtin_kind.is_some());
+        assert!(config.master_slots[1].bypassed);
+        // No master pan field exists to apply the legacy value.
+        assert_eq!(config.master_gain_db, 0.0);
+        // Absent masterInserts (migrated profile) = empty chain.
+        assert!(EngineConfig::from_profile(&json!({})).master_slots.is_empty());
     }
 
     #[test]
@@ -1514,5 +1726,33 @@ mod tests {
         assert!(EngineConfig::from_profile(&profile).single_bus_publish());
         let profile = json!({"settings": {"maxTracks": 8}});
         assert!(!EngineConfig::from_profile(&profile).single_bus_publish());
+    }
+
+    #[test]
+    fn process_loopback_rejects_own_tree_ancestor_and_pid_reuse() {
+        // Fluxer main 100 <- renderer 101; launcher 50 <- Fluxer;
+        // DAW 200 <- plugin host 201.
+        let processes = vec![
+            ProcessInfo { pid: 50, parent_pid: 4, name: "launcher.exe".into() },
+            ProcessInfo { pid: 100, parent_pid: 50, name: "Fluxer.exe".into() },
+            ProcessInfo { pid: 101, parent_pid: 100, name: "Fluxer.exe".into() },
+            ProcessInfo { pid: 200, parent_pid: 4, name: "DAW.exe".into() },
+            ProcessInfo { pid: 201, parent_pid: 200, name: "plugin-host.exe".into() },
+        ];
+        let own = Some(100);
+        // Legit DAW (and its child) passes, name case-insensitive.
+        assert!(validate_process_loopback_target(200, Some("daw.exe"), own, &processes).is_ok());
+        assert!(validate_process_loopback_target(201, Some("plugin-host.exe"), own, &processes).is_ok());
+        // Self, descendant (renderer), ancestor (launcher tree
+        // contains Fluxer) all refuse.
+        assert!(validate_process_loopback_target(100, Some("Fluxer.exe"), own, &processes).is_err());
+        assert!(validate_process_loopback_target(101, Some("Fluxer.exe"), own, &processes).is_err());
+        assert!(validate_process_loopback_target(50, Some("launcher.exe"), own, &processes).is_err());
+        // PID reuse: 200 now belongs to another exe.
+        assert!(validate_process_loopback_target(200, Some("Other.exe"), own, &processes).is_err());
+        // Vanished PID, missing saved name, unknown own pid: refuse.
+        assert!(validate_process_loopback_target(999, Some("DAW.exe"), own, &processes).is_err());
+        assert!(validate_process_loopback_target(200, None, own, &processes).is_err());
+        assert!(validate_process_loopback_target(200, Some("DAW.exe"), None, &processes).is_err());
     }
 }
