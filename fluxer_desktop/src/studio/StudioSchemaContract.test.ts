@@ -23,7 +23,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {ActivityAggregator} from '@electron/studio/Activity';
 import {applyProfilePatch, migrateStudioProfile, saveStudioProfile} from '@electron/studio/ProfileStore';
-import {createBuiltinSlot, DEFAULT_BUILTIN_PARAMS, defaultStudioProfile, FIXED_STUDIO_SETTINGS, FIXED_STUDIO_SETTING_KEYS, TIER_OWNED_FIXED_SETTING_KEYS} from '@electron/studio/Types';
+import {BUILTIN_PARAM_RANGES, createBuiltinSlot, DEFAULT_BUILTIN_PARAMS, defaultStudioProfile, FIXED_STUDIO_SETTINGS, FIXED_STUDIO_SETTING_KEYS, TIER_OWNED_FIXED_SETTING_KEYS} from '@electron/studio/Types';
 import {describe, expect, it} from 'vitest';
 
 const repoRoot = path.resolve(__dirname, '../../..');
@@ -272,11 +272,11 @@ describe('shared defaults', () => {
 });
 
 describe('fixed settings list completeness', () => {
-	it('all 19 fixed keys are deleted and leave no live or backup field', () => {
-		expect(Object.keys(FIXED_STUDIO_SETTINGS)).toHaveLength(14);
+	it('all 15 fixed keys are deleted and leave no live or backup field', () => {
+		expect(Object.keys(FIXED_STUDIO_SETTINGS)).toHaveLength(10);
 		expect(TIER_OWNED_FIXED_SETTING_KEYS).toHaveLength(5);
-		expect(FIXED_STUDIO_SETTING_KEYS).toHaveLength(19);
-		expect(new Set(FIXED_STUDIO_SETTING_KEYS).size).toBe(19);
+		expect(FIXED_STUDIO_SETTING_KEYS).toHaveLength(15);
+		expect(new Set(FIXED_STUDIO_SETTING_KEYS).size).toBe(15);
 		const legacyValues = Object.fromEntries(FIXED_STUDIO_SETTING_KEYS.map((key) => [key, `legacy-${key}`]));
 		const migrated = migrateStudioProfile(legacyRaw((raw) => {
 			Object.assign(raw.settings, legacyValues);
@@ -401,5 +401,78 @@ describe('renderer single-source contract', () => {
 		expect(read('fluxer_app/src/features/user/components/modals/tabs/UserVoiceTab.tsx')).toContain(
 			'syncStandardMicToStudio',
 		);
+	});
+});
+
+describe('builtin ranges single source (2026-12-15)', () => {
+	it('renderer builtin-ranges.json equals desktop BUILTIN_PARAM_RANGES', () => {
+		const renderer = JSON.parse(read('fluxer_app/src/features/voice/studio/builtin-ranges.json'));
+		expect(renderer).toEqual(JSON.parse(JSON.stringify(BUILTIN_PARAM_RANGES)));
+		// Gate threshold/range bottom is the -90 dB -inf sentinel in
+		// TS, editor and Rust alike.
+		expect(BUILTIN_PARAM_RANGES.gate.thresholdDb).toEqual([-90, 0]);
+		expect(BUILTIN_PARAM_RANGES.gate.rangeDb).toEqual([-90, 0]);
+		const dsp = read('fluxer_desktop/native/studio-engine/src/dsp.rs');
+		expect(dsp).toContain('clamp_finite(self.threshold_db, -90.0, 0.0');
+	});
+
+	it('editor knobs take min/max/default from builtinParamRange only', () => {
+		const strip = read('fluxer_app/src/features/voice/components/mixer/ChannelStrip.tsx');
+		const knobLines = strip.split('\n').filter((line) => line.includes('<ParamKnob'));
+		expect(knobLines.length).toBeGreaterThan(15);
+		for (const line of knobLines) {
+			expect(line).toContain('{...builtinParamRange(');
+			expect(line).not.toMatch(/\smin=\{/);
+			expect(line).not.toMatch(/\smax=\{/);
+			expect(line).not.toContain('defaultValue=');
+		}
+		// Limiter upward fallbacks match the 100/300 defaults.
+		expect(strip).toContain("num('upwardAttackMs', 100)");
+		expect(strip).toContain("num('upwardReleaseMs', 300)");
+	});
+
+	it('eq slope snaps 18 -> 12 and 24 -> 24 like Rust/editor', () => {
+		const dsp = read('fluxer_desktop/native/studio-engine/src/dsp.rs');
+		expect(dsp).toContain('if section.slope >= 24 { 24 } else { 12 }');
+	});
+});
+
+describe('self/stereo test deletion (2026-12-15)', () => {
+	it('no UI, preload bridge, search or StereoCheck remains; mic test stays', () => {
+		expect(fs.existsSync(path.join(repoRoot, 'fluxer_desktop/src/studio/StereoCheck.ts'))).toBe(false);
+		const tab = read('fluxer_app/src/features/user/components/modals/tabs/StudioTab.tsx');
+		expect(tab).not.toContain('selfTest');
+		expect(tab).not.toContain('runStereoTest');
+		expect(tab).not.toContain('セルフテストを実行');
+		expect(tab).not.toContain('ステレオ確認テスト');
+		const preload = read('fluxer_desktop/src/preload/index.ts');
+		expect(preload).not.toContain('fluxer-studio:self-test');
+		const sections = read('fluxer_app/src/features/user/components/settings_utils/section_registry/StudioSections.ts');
+		expect(sections).not.toContain('セルフ');
+		expect(sections).not.toContain('ステレオ確認');
+		const index = read('fluxer_app/src/features/user/components/settings_utils/search_index/StudioIndex.ts');
+		expect(index).not.toContain('セルフテスト');
+		expect(index).not.toContain('ステレオ確認');
+		// Fixed stereo-test settings are gone from the constants and
+		// deleted from stored profiles by the closed allowlist.
+		for (const key of ['stereoTestLeftHz', 'stereoTestRightHz', 'stereoTestLevel', 'stereoSeparationDb']) {
+			expect(key in FIXED_STUDIO_SETTINGS, key).toBe(false);
+			expect(FIXED_STUDIO_SETTING_KEYS).not.toContain(key);
+		}
+		const migrated = migrateStudioProfile(legacyRaw((raw) => {
+			raw.settings.stereoTestLeftHz = 440;
+			raw.settings.stereoSeparationDb = 20;
+		}));
+		expect('stereoTestLeftHz' in migrated.settings).toBe(false);
+		expect('stereoSeparationDb' in migrated.settings).toBe(false);
+	});
+
+	it('narrow effective state is manual OR panel width, saved value untouched', () => {
+		const strip = read('fluxer_app/src/features/voice/components/mixer/ChannelStrip.tsx');
+		expect(strip).toContain('MIXER_NARROW_AUTO_MAX_WIDTH_PX');
+		expect(strip).toContain('settings.mixerNarrow === true || autoNarrow');
+		expect(strip).toContain('new ResizeObserver');
+		// Resizing never writes the manual setting back.
+		expect(strip).not.toMatch(/autoNarrow[^\n]*mixerNarrow\s*:/);
 	});
 });
