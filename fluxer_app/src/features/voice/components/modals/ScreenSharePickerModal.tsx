@@ -73,6 +73,7 @@ import {useMediaDevices} from '@app/features/voice/hooks/useMediaDevices';
 import ActiveScreenShareSource from '@app/features/voice/state/ActiveScreenShareSource';
 import LocalVoiceState from '@app/features/voice/state/LocalVoiceState';
 import VoiceSettings, {type ScreenshareResolution} from '@app/features/voice/state/VoiceSettings';
+import * as VoiceSettingsCommands from '@app/features/voice/commands/VoiceSettingsCommands';
 import {filterRoutableLinuxAudioSources} from '@app/features/voice/utils/LinuxAudioSourceRules';
 import {getNativeAudioAvailabilityCached} from '@app/features/voice/utils/NativeAudioCaptureBridge';
 import {isScreenShareAudioCaptureError} from '@app/features/voice/utils/ScreenShareAudioCaptureError';
@@ -1381,6 +1382,12 @@ const ScreenSharePickerModalLoadedContent = observer(
 			let cancelled = false;
 			void loadStudioShareProfile()
 				.then((profile) => {
+					// Legacy migration: studio app-audio OFF was a veto.
+					// Fold it into the single source (standard settings)
+					// so removing the veto does not re-enable audio.
+					if (profile?.settings?.screenShareAppAudio === false && VoiceSettings.getShareAppAudio()) {
+						VoiceSettingsCommands.update({shareAppAudio: false, muteStreamAudio: true});
+					}
 					if (!cancelled) setStudioProfile(profile);
 				})
 				.catch(() => {
@@ -1656,16 +1663,17 @@ const ScreenSharePickerModalLoadedContent = observer(
 							{settings.audioShareEnabled === true ? 'オーディオ共有 ●' : 'オーディオ共有'}
 						</Button>
 						<Button
-							variant={settings.screenShareAppAudio !== false ? 'primary' : 'secondary'}
-							disabled={studioBusy}
-							aria-pressed={settings.screenShareAppAudio !== false}
-							onClick={() =>
+							variant={VoiceSettings.getShareAppAudio() ? 'primary' : 'secondary'}
+							aria-pressed={VoiceSettings.getShareAppAudio()}
+							onClick={() => {
+								// Single source: standard VoiceSettings.shareAppAudio.
+								// Studio screenShareAppAudio is a legacy mirror only.
+								const next = !VoiceSettings.getShareAppAudio();
+								VoiceSettingsCommands.update({shareAppAudio: next, muteStreamAudio: !next});
 								void patchStudioAndRefresh((profile) => {
-									if (profile.settings) {
-										profile.settings.screenShareAppAudio = profile.settings.screenShareAppAudio === false;
-									}
-								})
-							}
+									if (profile.settings) profile.settings.screenShareAppAudio = next;
+								});
+							}}
 							data-flx="voice.screen-share-picker-modal.studio.app-audio"
 						>
 							アプリ音声
