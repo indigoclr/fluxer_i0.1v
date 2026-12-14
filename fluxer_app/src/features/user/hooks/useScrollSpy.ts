@@ -219,6 +219,10 @@ export function useScrollSpy({sectionIds, container}: UseScrollSpyOptions): UseS
 			if (!element) {
 				return false;
 			}
+			// Collapsible sections (Accordion) open when navigated to from
+			// the sidebar, search or a deep link, instead of landing on a
+			// closed heading.
+			window.dispatchEvent(new CustomEvent('fluxer:settings-open-section', {detail: sectionId}));
 			const containerRect = container.getBoundingClientRect();
 			const elementRect = element.getBoundingClientRect();
 			const top = container.scrollTop + (elementRect.top - containerRect.top);
