@@ -268,6 +268,9 @@ function scrubMixerPreset(preset: unknown): unknown {
 			else if (isRecord(parsed)) {
 				foldList(parsed.strips);
 				foldList(parsed.buses);
+				// Pan depth is fixed at -3 dB; a preset's stored value
+				// is ignored and never re-saved.
+				if (isRecord(parsed.master)) delete parsed.master.panDepthDb;
 			}
 			return JSON.stringify(scrubLegacyBackupKeys(parsed));
 		} catch {
@@ -439,9 +442,6 @@ function migrateLegacyDawShareProfile(raw: Record<string, unknown>): Record<stri
 		const name = typeof old.name === 'string' ? old.name : '';
 		migratedByIndex.set(index, {
 			mono: false,
-			latencyCompensationMs: 0,
-			trackName: '',
-			trackEnabled: true,
 			...old,
 			id: newIdByIndex.get(index)!,
 			kind: 'mixer-input',
@@ -562,18 +562,16 @@ export function migrateStudioProfile(raw: unknown): StudioProfile {
 				? {notificationsEnabled: rawProfile.discord.autoLoginEnabled}
 				: {}),
 		},
-		// Existing profiles without panDepthDb keep the legacy 0 dB
-		// balance law (no silent level change); new profiles get -3.
 		settings: (() => {
 			const rawSettings = isRecord(rawProfile.settings) ? rawProfile.settings : {};
-			// Fixed-value settings are constants in code; old profile
-			// values (and any legacyFixedSettings backup) are deleted.
+			// Fixed-value settings are constants in code (pan depth
+			// included, fixed -3 dB); old profile values (and any
+			// legacyFixedSettings backup) are ignored and deleted.
 			const liveSettings: Record<string, unknown> = {...rawSettings};
 			for (const key of FIXED_STUDIO_SETTING_KEYS) delete liveSettings[key];
 			return {
 				...defaults.settings,
 				...liveSettings,
-				...(!('panDepthDb' in rawSettings) ? {panDepthDb: 0} : {}),
 			};
 		})(),
 	};
@@ -581,11 +579,11 @@ export function migrateStudioProfile(raw: unknown): StudioProfile {
 	const withDefaults: StudioProfile = {
 		...merged,
 		sources: dedupeById(((Array.isArray(merged.sources) ? merged.sources : defaults.sources) as unknown as Array<Record<string, unknown>>).filter(isRecord).map((source) => {
-			// trackName split: display name (`name`), publish name
-			// (`trackName`, '' = display name) and device label
-			// (`deviceName`) are three different things. Legacy writers
-			// stored the device/rename label into trackName; unwind the
-			// two recognizable cases without changing what receivers see.
+			// Legacy trackName is read once and dropped: publish tracks
+			// are the fixed Voice/Live Master OUT tracks, so a per-source
+			// publish name/enable must not rename or suppress them.
+			// Legacy writers stored the device label into trackName;
+			// unwind that case into deviceName before dropping it.
 			const trackName = typeof source.trackName === 'string' ? source.trackName : '';
 			const deviceName =
 				typeof source.deviceName === 'string' && source.deviceName !== ''
@@ -593,7 +591,7 @@ export function migrateStudioProfile(raw: unknown): StudioProfile {
 					: source.kind === 'mixer-input' && trackName !== '' && trackName === source.targetProcessName
 						? trackName
 						: null;
-			const {silenceThresholdDb: _deadSilence, legacySilenceThresholdDb: _deadLegacySilence, ...liveSource} = source as typeof source & {silenceThresholdDb?: unknown; legacySilenceThresholdDb?: unknown};
+			const {silenceThresholdDb: _deadSilence, legacySilenceThresholdDb: _deadLegacySilence, trackName: _deadTrackName, trackEnabled: _deadTrackEnabled, latencyCompensationMs: _deadSourceLatency, ...liveSource} = source as typeof source & {silenceThresholdDb?: unknown; legacySilenceThresholdDb?: unknown; trackName?: unknown; trackEnabled?: unknown; latencyCompensationMs?: unknown};
 			const SOURCE_KINDS = ['voice-mic', 'mixer-input', 'display', 'window', 'application-audio', 'system-audio', 'camera', 'microphone'];
 			return {
 				...liveSource,
@@ -603,7 +601,6 @@ export function migrateStudioProfile(raw: unknown): StudioProfile {
 				deviceId: stringOrNull(source.deviceId),
 				channelPairStart: Math.floor(finiteClamped(source.channelPairStart, 0, 0, 62)),
 				mono: source.mono === true,
-				latencyCompensationMs: finiteClamped(source.latencyCompensationMs, 0, -1000, 1000),
 				inputKind: CAPTURE_INPUT_KINDS.includes(source.inputKind as (typeof CAPTURE_INPUT_KINDS)[number])
 					? source.inputKind
 					: undefined,
@@ -616,13 +613,7 @@ export function migrateStudioProfile(raw: unknown): StudioProfile {
 						? source.targetProcessId
 						: null,
 				targetProcessName: stringOrNull(source.targetProcessName),
-				trackEnabled: source.trackEnabled !== false,
 				deviceName,
-				trackName: deviceName != null && trackName === deviceName && source.deviceName == null
-					? ''
-					: trackName !== '' && trackName === source.name
-						? ''
-						: trackName,
 			};
 		})) as unknown as StudioProfile['sources'],
 		strips: (dedupeById(
@@ -642,14 +633,9 @@ export function migrateStudioProfile(raw: unknown): StudioProfile {
 			// the balance trim stays, with any legacy pan-depth
 			// attenuation folded into trim + gainDb (sound preserved,
 			// no backup field). Voice (mono) keeps a single pan.
-			const legacyDepthDb = isVoice
-				? 0
-				: finiteClamped(
-						rawLegacyPanDepthDb,
-						strip.panLeft == null && (merged.settings.panDepthDb ?? 0) < 0 ? (merged.settings.panDepthDb as number) : 0,
-						-6,
-						0,
-					);
+			// Only a per-strip legacyPanDepthDb backup folds; the old
+			// settings.panDepthDb is ignored (fixed -3 dB now).
+			const legacyDepthDb = isVoice ? 0 : finiteClamped(rawLegacyPanDepthDb, 0, -6, 0);
 			const folded = foldLegacyPanDepth(
 				finiteClamped(strip.gainDb, 0, -60, 12),
 				finiteClamped(strip.pan, 0, -1, 1),
@@ -682,12 +668,7 @@ export function migrateStudioProfile(raw: unknown): StudioProfile {
 			const folded = foldLegacyPanDepth(
 				finiteClamped(bus.gainDb, 0, -60, 12),
 				finiteClamped(bus.pan, 0, -1, 1),
-				finiteClamped(
-					rawLegacyPanDepthDb,
-					bus.panLeft == null && (merged.settings.panDepthDb ?? 0) < 0 ? (merged.settings.panDepthDb as number) : 0,
-					-6,
-					0,
-				),
+				finiteClamped(rawLegacyPanDepthDb, 0, -6, 0),
 			);
 			return {
 				...bus,
@@ -816,8 +797,6 @@ export function migrateStudioProfile(raw: unknown): StudioProfile {
 	const rawDiscord = gateMigrated.discord as unknown as Record<string, unknown>;
 	const discord: Record<string, unknown> = {
 		applicationId: snowflakeOrNull(rawDiscord.applicationId),
-		guildId: snowflakeOrNull(rawDiscord.guildId),
-		voiceChannelId: snowflakeOrNull(rawDiscord.voiceChannelId),
 		tokenSecretName: validSecretName(rawDiscord.tokenSecretName),
 		gainDb: gateMigrated.discord.gainDb,
 		notificationsEnabled: boolOr(rawDiscord.notificationsEnabled, true),
@@ -881,7 +860,7 @@ export function migrateStudioProfile(raw: unknown): StudioProfile {
 	{
 		const d = defaults.settings;
 		cleanSettings.latencyCompensationMs = finiteClamped(cleanSettings.latencyCompensationMs, d.latencyCompensationMs, -1000, 1000);
-		cleanSettings.panDepthDb = finiteClamped(cleanSettings.panDepthDb, 0, -6, 0);
+		delete cleanSettings.panDepthDb; // fixed -3 dB, never stored
 		cleanSettings.masterGainDb = finiteClamped(cleanSettings.masterGainDb, d.masterGainDb, -60, 12);
 		cleanSettings.masterMuted = boolOr(cleanSettings.masterMuted, d.masterMuted);
 		cleanSettings.masterSoloSafe = boolOr(cleanSettings.masterSoloSafe, d.masterSoloSafe);
@@ -924,7 +903,6 @@ export function migrateStudioProfile(raw: unknown): StudioProfile {
 		cleanSettings.uiState = isRecord(ui)
 			? {
 					mixerOpen: boolOr(ui.mixerOpen, false),
-					studioSeen: boolOr(ui.studioSeen, false),
 					discordCollapsedCategories: (Array.isArray(ui.discordCollapsedCategories)
 						? ui.discordCollapsedCategories.filter((entry): entry is string => typeof entry === 'string')
 						: []
