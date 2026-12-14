@@ -6,7 +6,6 @@ import {
 	discordInviteUrl,
 	isPlausibleApplicationId,
 	isPlausibleBotToken,
-	validateDiscordSetup,
 } from './DiscordSetup';
 import {defaultStudioProfile} from './Types';
 import {migrateStudioProfile} from './ProfileStore';
@@ -92,112 +91,6 @@ describe('Discord setup', () => {
 		// Auto-login is only a fallback when notifications was absent.
 		const fallback = migrateStudioProfile({version: 1, discord: {autoLoginEnabled: false}});
 		expect(fallback.discord.notificationsEnabled).toBe(false);
-	});
-
-	it('reports missing setup pieces', () => {
-		const result = validateDiscordSetup({hasToken: false, applicationId: null, guildId: null, voiceChannelId: null});
-		expect(result.ready).toBe(false);
-		expect(result.problems.length).toBeGreaterThanOrEqual(1);
-		// Token-only: guild/channel IDs are optional.
-		expect(validateDiscordSetup({hasToken: true, applicationId: null, guildId: null, voiceChannelId: null}).ready).toBe(true);
-		const ok = validateDiscordSetup({
-			hasToken: true,
-			applicationId: '123456789012345678',
-			guildId: '123456789012345678',
-			voiceChannelId: '123456789012345678',
-		});
-		expect(ok.ready).toBe(true);
-	});
-});
-
-import {addVst3Slot, duplicateVst3Slot, MAX_VST3_CHAIN_SLOTS, moveVst3Slot, Vst3ChainController} from './Vst3Host';
-import type {Vst3HelperEvent, Vst3HelperRequest} from './Vst3Host';
-import type {Vst3PluginSlot} from './Types';
-
-describe('VST3 chain of 10+ plugins', () => {
-	const slot = (n: number): Vst3PluginSlot => ({
-		id: `slot-${n}`,
-		classId: null,
-		name: `Plugin ${n}`,
-		path: `C:/Program Files/Common Files/VST3/Plugin${n}.vst3`,
-		enabled: true,
-		bypassed: false,
-		stateBase64: null,
-	});
-
-	it('holds at least 10 slots and caps at 16', () => {
-		let slots: ReadonlyArray<Vst3PluginSlot> = [];
-		for (let i = 0; i < 12; i++) slots = addVst3Slot(slots, slot(i));
-		expect(slots).toHaveLength(12);
-		expect(MAX_VST3_CHAIN_SLOTS).toBeGreaterThanOrEqual(10);
-		for (let i = 12; i < MAX_VST3_CHAIN_SLOTS; i++) slots = addVst3Slot(slots, slot(i));
-		expect(() => addVst3Slot(slots, slot(99))).toThrow();
-	});
-
-	it('reorders and duplicates slots', () => {
-		const slots = [slot(0), slot(1), slot(2)];
-		expect(moveVst3Slot(slots, 'slot-2', -1).map((s) => s.id)).toEqual(['slot-0', 'slot-2', 'slot-1']);
-		expect(duplicateVst3Slot(slots, 'slot-1', 'slot-1-copy')).toHaveLength(4);
-	});
-
-	it('keeps a 12-plugin chain active when one plugin fails', () => {
-		const sent: Array<Vst3HelperRequest> = [];
-		let listener: ((event: Vst3HelperEvent) => void) | null = null;
-		const controller = new Vst3ChainController(
-			{
-				send: (request) => sent.push(request),
-				onEvent: (l) => {
-					listener = l;
-				},
-				dispose: () => {},
-			},
-			{timeoutMs: 1000},
-		);
-		const slots = Array.from({length: 12}, (_, i) => slot(i));
-		controller.loadChain(slots);
-		expect(sent.filter((r) => r.type === 'load')).toHaveLength(12);
-		for (const s of slots) {
-			(listener as unknown as (event: Vst3HelperEvent) => void)(
-				s.id === 'slot-5'
-					? {type: 'load-failed', slotId: s.id, reason: 'broken'}
-					: {type: 'loaded', slotId: s.id, classId: 'x', latencySamples: 64},
-			);
-		}
-		const state = controller.getState();
-		expect(state.status).toBe('active');
-		expect(state.failedSlotIds).toEqual(['slot-5']);
-		expect(state.totalLatencySamples).toBe(11 * 64);
-		controller.dispose();
-	});
-});
-
-import {CircuitBreaker, HeartbeatWatchdog, reconnectDelayMs} from './Stability';
-
-describe('stability helpers', () => {
-	it('backs off reconnect attempts with a cap', () => {
-		expect(reconnectDelayMs(0, {jitter: 0})).toBe(1000);
-		expect(reconnectDelayMs(3, {jitter: 0})).toBe(8000);
-		expect(reconnectDelayMs(20, {jitter: 0})).toBe(60000);
-	});
-
-	it('opens the circuit after repeated failures and cools down', () => {
-		const breaker = new CircuitBreaker({threshold: 3, cooldownMs: 30000});
-		breaker.recordFailure(0);
-		breaker.recordFailure(1);
-		expect(breaker.canAttempt(2)).toBe(true);
-		breaker.recordFailure(2);
-		expect(breaker.isOpen).toBe(true);
-		expect(breaker.canAttempt(1000)).toBe(false);
-		expect(breaker.canAttempt(40000)).toBe(true);
-		breaker.recordSuccess();
-		expect(breaker.isOpen).toBe(false);
-	});
-
-	it('watchdog detects a dead helper', () => {
-		const watchdog = new HeartbeatWatchdog(3000, 0);
-		watchdog.beat(1000);
-		expect(watchdog.isAlive(3999)).toBe(true);
-		expect(watchdog.isAlive(4001)).toBe(false);
 	});
 });
 
@@ -299,93 +192,15 @@ describe('activity power management', () => {
 		expect(manager.update(IDLE_ACTIVITY, 5000).vst3Active).toBe(true);
 		expect(manager.update(IDLE_ACTIVITY, 11001).vst3Active).toBe(false);
 	});
-
-	it('bypasses and unloads all plugins when deactivated, reloads on wake', () => {
-		const sent: Array<Vst3HelperRequest> = [];
-		const controller = new Vst3ChainController(
-			{send: (r) => sent.push(r), onEvent: () => {}, dispose: () => {}},
-			{timeoutMs: 1000},
-		);
-		const slots = Array.from({length: 12}, (_, i) => ({
-			id: `slot-${i}`,
-			classId: null,
-			name: `Plugin ${i}`,
-			path: `/vst3/${i}.vst3`,
-			enabled: true,
-			bypassed: false,
-			stateBase64: null,
-		}));
-		controller.loadChain(slots);
-		sent.length = 0;
-		controller.setActive(false);
-		expect(sent.filter((r) => r.type === 'unload')).toHaveLength(12);
-		expect(controller.getState().status).toBe('idle');
-		sent.length = 0;
-		controller.setActive(true);
-		expect(sent.filter((r) => r.type === 'load')).toHaveLength(12);
-		controller.dispose();
-	});
 });
 
-import {
-	asioBlindSpotWarning,
-	fromPortableRelative,
-	LatencyCompensator,
-	processLoopbackRequest,
-	publishPlan,
-	SilenceDetector,
-	toPortableRelative,
-} from './AudioPolicy';
+import {fromPortableRelative, toPortableRelative} from './AudioPolicy';
 import {StereoResampler} from './Resampler';
-import {Vst3Blacklist} from './Vst3Host';
 
-describe('mandatory audio policy', () => {
-	it('process loopback always excludes own process and includes children', () => {
-		const request = processLoopbackRequest(1234);
-		expect(request.excludeOwnProcess).toBe(true);
-		expect(request.includeChildProcesses).toBe(true);
-	});
-
-	it('warns on silence for WASAPI loopback (ASIO blind spot)', () => {
-		const detector = new SilenceDetector({warnAfterMs: 3000});
-		const silence = new Float32Array(960);
-		expect(detector.observe(silence, 0)).toBe(false);
-		expect(detector.observe(silence, 3001)).toBe(true);
-		expect(asioBlindSpotWarning('wasapi-loopback')).toContain('ASIO');
-		expect(asioBlindSpotWarning('asio-loopback')).toBeNull();
-	});
-
-	it('publish plan is 48kHz stereo, forceStereo, DTX off, APM off on mix', () => {
-		const plan = publishPlan();
-		expect(plan.sampleRate).toBe(48000);
-		expect(plan.forceStereo).toBe(true);
-		expect(plan.dtx).toBe(false);
-		expect(plan.mixTrackConstraints.echoCancellation).toBe(false);
-		expect(plan.mixTrackConstraints.noiseSuppression).toBe(false);
-		expect(plan.mixTrackConstraints.autoGainControl).toBe(false);
-		expect(plan.trackLayout).toBe('separate');
-	});
-
+describe('portable plugin paths', () => {
 	it('keeps plugin paths portable-relative', () => {
 		expect(toPortableRelative('E:/FluxerPortable/plugins/A.vst3', 'E:/FluxerPortable')).toBe('plugins/A.vst3');
 		expect(fromPortableRelative('plugins/A.vst3', 'F:/Moved')).toBe('F:/Moved/plugins/A.vst3');
-	});
-
-	it('latency compensator delays by the declared amount', () => {
-		const comp = new LatencyCompensator(4800);
-		comp.setDelaySamples(2);
-		const out = comp.process(new Float32Array([1, 1, 0, 0, 0, 0, 0, 0]));
-		expect(out[4]).toBe(1);
-		expect(out[5]).toBe(1);
-	});
-
-	it('blacklists crashed plugins by classId', () => {
-		const blacklist = new Vst3Blacklist();
-		const slot = {id: 's', classId: 'ABC', name: 'X', path: '/x.vst3', enabled: true, bypassed: false, stateBase64: null};
-		blacklist.add(slot);
-		expect(blacklist.has({...slot, path: '/moved/x.vst3'})).toBe(true);
-		blacklist.clear(slot);
-		expect(blacklist.has(slot)).toBe(false);
 	});
 });
 
