@@ -249,9 +249,7 @@ export function applyDawSharePreset(
 		targetProcessName: input.targetProcessName,
 		channelPairStart: 0,
 		mono: false,
-		silenceThresholdDb: -70,
 		latencyCompensationMs: 0,
-		shareDestination: 'both',
 		// Device label only; display/publish names survive re-selection.
 		deviceName: endpoint.name,
 		trackName: profile.sources.find((s) => s.id === DAW_SHARE_SOURCE_ID)?.trackName ?? '',
@@ -266,8 +264,10 @@ export function applyDawSharePreset(
 	const liveBusId = profile.buses.find((bus) => bus.id === 'live-bus')?.id ?? profile.buses[0]?.id ?? 'live-bus';
 	const wanted: Array<Route> = [
 		{id: 'route-daw-live', fromId: DAW_SHARE_SOURCE_ID, toId: liveBusId, enabled: true, gainDb: 0, mainOutput: true},
-		{id: 'route-live-fluxer', fromId: liveBusId, toId: 'fluxer-live', enabled: true, gainDb: 0, mainOutput: true},
-		{id: 'route-live-discord', fromId: liveBusId, toId: 'discord-bot', enabled: true, gainDb: 0},
+		// Live bus main output is MasterIN ("Out") feeding Fluxer Mix
+		// through the master; the Discord send likewise via master.
+		{id: 'route-live-fluxer', fromId: liveBusId, toId: 'master-in', masterDestination: 'fluxer-live', enabled: true, gainDb: 0, mainOutput: true},
+		{id: 'route-live-discord', fromId: liveBusId, toId: 'master-in', masterDestination: 'discord-bot', enabled: true, gainDb: 0},
 	];
 	const routes = [
 		// Drop any route that would put DAW audio into the call mic path,
@@ -275,13 +275,30 @@ export function applyDawSharePreset(
 		// replaced by the preset route, never shadowed alongside it.
 		...profile.routes.filter(
 			(r) =>
-				!(r.fromId === DAW_SHARE_SOURCE_ID && r.toId === 'fluxer-voice') &&
-				!wanted.some((w) => w.id === r.id || (w.fromId === r.fromId && w.toId === r.toId)),
+				!(
+					r.fromId === DAW_SHARE_SOURCE_ID &&
+					(r.toId === 'fluxer-voice' ||
+						(r.toId === 'master-in' && r.masterDestination === 'fluxer-voice'))
+				) &&
+				!wanted.some(
+					(w) =>
+						w.id === r.id ||
+						(w.fromId === r.fromId &&
+							w.toId === r.toId &&
+							(w.masterDestination ?? null) === (r.masterDestination ?? null)),
+				),
 		),
-		// Preserve a deliberate disable/gain on the Discord route.
+		// Preserve a deliberate disable/gain on the Discord route
+		// (including a pre-MasterIN direct discord-bot route).
 		...wanted.map((w) => {
-			const existing = profile.routes.find((r) => r.fromId === w.fromId && r.toId === w.toId);
-			return w.toId === 'discord-bot' && existing != null
+			const existing = profile.routes.find(
+				(r) =>
+					r.fromId === w.fromId &&
+					(r.toId === w.toId
+						? (r.masterDestination ?? null) === (w.masterDestination ?? null)
+						: w.masterDestination != null && r.toId === w.masterDestination),
+			);
+			return w.masterDestination === 'discord-bot' && existing != null
 				? {...w, enabled: existing.enabled, gainDb: existing.gainDb, muted: existing.muted}
 				: w;
 		}),
@@ -354,9 +371,7 @@ export function applyMultipleShareInputs(
 			targetProcessName: endpoint.targetProcessName ?? null,
 			channelPairStart: 0,
 			mono: false,
-			silenceThresholdDb: -70,
-			latencyCompensationMs: 0,
-			shareDestination: 'both',
+				latencyCompensationMs: 0,
 			deviceName: endpoint.name,
 			trackName: next.sources.find((src) => src.id === sourceId)?.trackName ?? '',
 			trackEnabled: true,
@@ -370,7 +385,15 @@ export function applyMultipleShareInputs(
 		const liveBusId = next.buses.find((bus) => bus.id === 'live-bus')?.id ?? next.buses[0]?.id ?? 'live-bus';
 		const routeId = `route-${sourceId}-live`;
 		const routes = [
-			...next.routes.filter((r) => r.id !== routeId && !(r.fromId === sourceId && r.toId === 'fluxer-voice')),
+			...next.routes.filter(
+				(r) =>
+					r.id !== routeId &&
+					!(
+						r.fromId === sourceId &&
+						(r.toId === 'fluxer-voice' ||
+							(r.toId === 'master-in' && r.masterDestination === 'fluxer-voice'))
+					),
+			),
 			{id: routeId, fromId: sourceId, toId: liveBusId, enabled: true, gainDb: 0, mainOutput: true},
 		];
 		next = {...next, sources, strips, routes};
