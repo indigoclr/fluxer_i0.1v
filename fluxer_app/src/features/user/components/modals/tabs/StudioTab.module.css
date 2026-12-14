@@ -94,7 +94,7 @@
 }
 
 .scanCard {
-	border: 0.125rem solid var(--studio-border);
+	border: 0.0625rem solid var(--studio-border);
 	border-radius: var(--radius-lg);
 	background-color: var(--studio-surface);
 	padding: var(--spacing-4);
@@ -184,13 +184,22 @@
 	opacity: 0.5;
 }
 
-.button:hover {
-	background-color: var(--studio-hover-background);
-	border-color: color-mix(in srgb, var(--studio-border) 65%, var(--text-tertiary));
+.button:hover:not(:disabled) {
+	background-color: color-mix(in srgb, var(--form-surface-background, var(--studio-surface)) 94%, var(--text-primary) 6%);
+	border-color: color-mix(in srgb, var(--studio-border) 88%, var(--text-tertiary) 12%);
 }
 
-.button:active {
+.button:active:not(:disabled) {
 	background-color: var(--studio-selected-background);
+}
+
+.input:disabled,
+.select:disabled,
+.numberInput:disabled,
+.matrixGain:disabled,
+.range:disabled {
+	opacity: 0.5;
+	cursor: not-allowed;
 }
 
 .input::placeholder {
@@ -498,3 +507,13 @@
 		outline-color: Highlight;
 	}
 }
+
+/* Fine UI unification: theme scrollbar for the routing matrix scroller. */
+.matrixWrap {
+	scrollbar-color: var(--scrollbar-thumb-bg) var(--scrollbar-track-bg);
+	overscroll-behavior: contain;
+}
+.matrixWrap::-webkit-scrollbar { width: 1rem; height: 1rem; }
+.matrixWrap::-webkit-scrollbar-thumb { background-color: var(--scrollbar-thumb-bg); min-height: 2.5rem; border: 0.25rem solid transparent; background-clip: padding-box; border-radius: var(--radius-lg); }
+.matrixWrap::-webkit-scrollbar-thumb:hover { background-color: var(--scrollbar-thumb-bg-hover); }
+.matrixWrap::-webkit-scrollbar-track { background-color: var(--scrollbar-track-bg); border: 0.25rem solid transparent; background-clip: padding-box; border-radius: var(--radius-lg); }
