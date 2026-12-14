@@ -58,7 +58,6 @@ import {
 	enforceLocalMediaPublicationCap,
 	getLocalCameraPublications,
 	getLocalMicrophonePublications,
-	getPrimaryLocalMicrophonePublication,
 } from '@app/features/voice/engine/VoiceTrackPublicationUtils';
 import {asVoiceTrackSource, VoiceTrackSource} from '@app/features/voice/engine/VoiceTrackSource';
 import {
@@ -72,6 +71,7 @@ import {
 	isPermissionDeniedError,
 } from '@app/features/voice/engine/v2/VoiceEngineV2AppAdapterAssertions';
 import {getCameraCaptureDimensions} from '@app/features/voice/engine/v2/VoiceEngineV2AppCameraResolutionPresets';
+import {subscribeLowSpecHooks} from '@app/features/voice/studio/LowSpecCaps';
 import {
 	runCameraTransition,
 	type VoiceEngineV2AppCameraTransitionOutcome,
@@ -87,6 +87,13 @@ import {
 } from '@app/features/voice/engine/v2/VoiceEngineV2AppSelectors';
 import type {VoiceEngineV2AppSourceLifecycleBridge} from '@app/features/voice/engine/v2/VoiceEngineV2AppSourceLifecycleBridge';
 import {ensureNativeMediaPermission} from '@app/features/voice/engine/voice_screen_share_manager/NativePermissionGate';
+import {
+	isStudioVoiceSendActive,
+	onStudioVoiceSendChange,
+	setStudioVoiceMutedProvider,
+	type StudioVoiceSendState,
+} from '@app/features/voice/studio/StudioBridgeLifecycle';
+import {isStudioBridgeTrack} from '@app/features/voice/studio/StudioPcmBridge';
 import CallMediaPrefs from '@app/features/voice/state/CallMediaPrefs';
 import EntranceSoundLibrary from '@app/features/voice/state/EntranceSoundLibrary';
 import LocalVoiceState from '@app/features/voice/state/LocalVoiceState';
@@ -201,6 +208,8 @@ class VoiceEngineV2AppMediaExecutionAdapter extends Store {
 	private sourceLifecycleBridge: VoiceEngineV2AppSourceLifecycleBridge | null = null;
 	private microphoneLifecycleBinding: {captureId: string; trackId: string; cleanup: () => void} | null = null;
 	private cameraLifecycleBinding: {captureId: string; trackId: string; cleanup: () => void} | null = null;
+	private studioVoiceHandlerRegistered = false;
+	private lowSpecCameraUnsubscribe: (() => void) | null = null;
 
 	setSourceLifecycleBridge(bridge: VoiceEngineV2AppSourceLifecycleBridge | null): void {
 		this.unbindMicrophoneLifecycle();
@@ -416,6 +425,7 @@ class VoiceEngineV2AppMediaExecutionAdapter extends Store {
 	async ensureMicrophone(room: Room, channelId: string): Promise<void> {
 		assertObjectLike<Room>(room, 'ensureMicrophone.room');
 		assertNonEmptyString(channelId, 'ensureMicrophone.channelId');
+		this.ensureStudioVoiceHandler();
 		this.observeMicrophoneFailureLatchScope(channelId);
 		if (this.isSpeakPermissionDenied(channelId)) {
 			logger.debug('Skipping microphone: speak permission denied');
@@ -423,6 +433,19 @@ class VoiceEngineV2AppMediaExecutionAdapter extends Store {
 			return;
 		}
 		const audioState = getEffectiveAudioState();
+		this.reportStudioVoiceSendMuted(this.shouldMuteMicrophonePublication());
+		if (isStudioVoiceSendActive()) {
+			// Studio voice is the send; never publish the standard
+			// mic in parallel. Keep its mute state current instead.
+			this.setMicrophonePublicationsMuted(
+				room,
+				this.shouldMuteMicrophonePublication(),
+				'ensure microphone (studio send)',
+			);
+			this.syncVoiceState({self_mute: audioState.selfMute});
+			this.syncLocalSpeaking(room);
+			return;
+		}
 		const denied = MediaPermission.isMicrophoneExplicitlyDenied();
 		const isPttMutedOnly =
 			isPushToTalkActiveFromAppState() &&
@@ -450,9 +473,7 @@ class VoiceEngineV2AppMediaExecutionAdapter extends Store {
 			await this.enableMicrophone(room, channelId);
 			MediaPermission.updateMicrophonePermissionGranted();
 			if (isPttMutedOnly) {
-				getLocalMicrophonePublications(room.localParticipant).forEach((publication) => {
-					publication.mute().catch((error) => logger.error('Failed to mute publication for PTT', {error}));
-				});
+				this.setMicrophonePublicationsMuted(room, true, 'push to talk');
 				this.syncVoiceState({self_mute: true});
 			} else {
 				this.syncVoiceState({self_mute: audioState.selfMute});
@@ -554,7 +575,80 @@ class VoiceEngineV2AppMediaExecutionAdapter extends Store {
 
 	private getMicrophonePublication(room: Room): LocalTrackPublication | null {
 		if (!room.localParticipant) return null;
-		return getPrimaryLocalMicrophonePublication(room.localParticipant);
+		// Standard mic only: the studio voice publication shares the
+		// Microphone source (so mute/PTT cover it) but must never be
+		// mistaken for the standard capture by enable/disable/refresh.
+		return (
+			getLocalMicrophonePublications(room.localParticipant).find(
+				(publication) => !isStudioBridgeTrack(publication.track?.mediaStreamTrack),
+			) ?? null
+		);
+	}
+
+	/**
+	 * Single voice send coordination. The studio bridge publishes
+	 * its voice track muted; when the lifecycle confirms engine
+	 * PCM it declares the studio send active and this handler
+	 * unpublishes the standard mic before the studio track is
+	 * unmuted. On explicit fallback (bridge missing/failed, no
+	 * studio voice published, PCM timeout) the standard mic is
+	 * (re)enabled through the normal ensure path, which still
+	 * honours mute/PTT/permission. Exactly one audible send.
+	 */
+	private ensureStudioVoiceHandler(): void {
+		if (this.studioVoiceHandlerRegistered) return;
+		this.studioVoiceHandlerRegistered = true;
+		setStudioVoiceMutedProvider(() => this.shouldMuteMicrophonePublication());
+		onStudioVoiceSendChange(async (state: StudioVoiceSendState) => {
+			const room = this.getActiveRoom();
+			if (!room?.localParticipant) return;
+			if (state.mode === 'studio') {
+				await this.disableStandardMicrophone(room);
+				this.reportStudioVoiceSendMuted(this.shouldMuteMicrophonePublication());
+				this.setMicrophonePublicationsMuted(
+					room,
+					this.shouldMuteMicrophonePublication(),
+					'studio voice send active',
+				);
+				this.startLocalSpeakingDetector(room);
+				this.syncLocalSpeaking(room);
+			} else if (state.mode === 'standard-fallback') {
+				logger.warn('Studio voice unavailable; standard microphone is the voice send', {
+					reason: state.reason,
+				});
+				const channelId = this.getActiveChannelId();
+				if (channelId != null) {
+					await this.ensureMicrophone(room, channelId).catch((error: unknown) =>
+						logger.warn('Standard microphone fallback enable failed', {error}),
+					);
+				}
+			}
+		});
+	}
+
+	/**
+	 * Report the effective call mute to the studio engine, which
+	 * gates voice-mic out of every send destination (Fluxer
+	 * voice/live incl. single-bus fold, Discord) while set. The
+	 * local-monitor cue stays audible. Without this, mute/PTT
+	 * only muted the standard publication and studio voice
+	 * bypassed them.
+	 */
+	private reportStudioVoiceSendMuted(muted: boolean): void {
+		// No dedupe: main clears the gate when the call ends, so a
+		// same-value report after reconnect must still land.
+		try {
+			const api = (
+				window as unknown as {
+					fluxerStudio?: {updateActivity(activity: unknown): Promise<unknown>};
+				}
+			).fluxerStudio;
+			void api
+				?.updateActivity({source: 'voice', voiceSendMuted: muted})
+				.catch(() => undefined);
+		} catch {
+			// Desktop bridge absent (web): standard mic only.
+		}
 	}
 
 	private resolveInputDeviceId(): string {
@@ -864,6 +958,16 @@ class VoiceEngineV2AppMediaExecutionAdapter extends Store {
 		channelId: string | null,
 		options: VoiceEngineV2MicrophoneOptions,
 	): Promise<void> {
+		this.ensureStudioVoiceHandler();
+		if (isStudioVoiceSendActive()) {
+			logger.debug('Skipping standard microphone enable: studio voice is the send');
+			this.setMicrophonePublicationsMuted(
+				room,
+				this.shouldMuteMicrophonePublication(),
+				'enable microphone (studio send)',
+			);
+			return;
+		}
 		if (this.isMicrophoneHeldByVoiceState(channelId)) {
 			logger.debug('Skipping microphone enable: muted or deafened by the server');
 			return;
@@ -1012,6 +1116,18 @@ class VoiceEngineV2AppMediaExecutionAdapter extends Store {
 
 	async disableMicrophone(room: Room): Promise<void> {
 		assertObjectLike<Room>(room, 'disableMicrophone.room');
+		// Disabling the microphone must silence every voice send:
+		// unpublish the standard mic, mute the studio voice
+		// publication, and close the engine mute gate. The studio
+		// track itself stays published (bridge-owned) so re-enable
+		// does not need a bridge restart.
+		this.reportStudioVoiceSendMuted(true);
+		this.setMicrophonePublicationsMuted(room, true, 'disable microphone');
+		await this.disableStandardMicrophone(room);
+	}
+
+	/** Unpublish only the standard mic; studio voice is bridge-owned. */
+	private async disableStandardMicrophone(room: Room): Promise<void> {
 		if (!room.localParticipant) {
 			logger.warn('No local participant');
 			return;
@@ -1022,14 +1138,18 @@ class VoiceEngineV2AppMediaExecutionAdapter extends Store {
 		});
 		try {
 			const participant = room.localParticipant;
-			const microphonePublications = getLocalMicrophonePublications(participant);
+			const microphonePublications = getLocalMicrophonePublications(participant).filter(
+				(publication) => !isStudioBridgeTrack(publication.track?.mediaStreamTrack),
+			);
 			if (microphonePublications.length > 0) {
 				const tracks = microphonePublications
 					.map((pub) => pub.track)
 					.filter((track): track is LocalAudioTrack => Boolean(track));
-				this.stopLocalSpeakingDetector(room);
+				if (!isStudioVoiceSendActive()) this.stopLocalSpeakingDetector(room);
 				await Promise.allSettled(tracks.map((track) => participant.unpublishTrack(track)));
-				logger.debug('Successfully disabled microphone', {tracksUnpublished: tracks.length});
+				logger.debug('Successfully disabled standard microphone', {
+					tracksUnpublished: tracks.length,
+				});
 			}
 			this.unbindMicrophoneLifecycle();
 			this.endVoiceInputRecovery();
@@ -1190,6 +1310,8 @@ class VoiceEngineV2AppMediaExecutionAdapter extends Store {
 		assertBoolean(enabled, 'publishCameraTransition.enabled');
 		await this.enforceCameraPublicationCap(participant, enabled ? 'before camera enable' : 'before camera disable');
 		if (!enabled) {
+			this.lowSpecCameraUnsubscribe?.();
+			this.lowSpecCameraUnsubscribe = null;
 			this.unbindCameraLifecycle();
 			const cameraTrack = getLocalCameraPublications(participant)[0]?.track as LocalVideoTrack | undefined;
 			if (cameraTrack != null) {
@@ -1209,6 +1331,18 @@ class VoiceEngineV2AppMediaExecutionAdapter extends Store {
 		}
 		await this.enforceCameraPublicationCap(participant, enabled ? 'after camera enable' : 'after camera disable');
 		if (enabled) {
+			// Tier change mid-call re-caps the live camera encode.
+			this.lowSpecCameraUnsubscribe?.();
+			this.lowSpecCameraUnsubscribe = subscribeLowSpecHooks((hooks) => {
+				if (hooks == null) return;
+				const dims = getCameraCaptureDimensions(VoiceSettings.getCameraResolution());
+				void this.updateCameraEncoding({
+					width: dims.width,
+					height: dims.height,
+					frameRate: dims.frameRate,
+					maxBitrateBps: hooks.videoBitrateKbps * 1000,
+				}).catch(() => undefined);
+			});
 			await this.applyBackgroundToCamera(participant);
 			const cameraPublication = Array.from(participant.videoTrackPublications.values()).find(
 				(pub) => pub.source === Track.Source.Camera,
@@ -1576,6 +1710,8 @@ class VoiceEngineV2AppMediaExecutionAdapter extends Store {
 	}
 
 	private setAudioPublicationsMuted(room: Room, micMuted: boolean, reason: string): void {
+		this.ensureStudioVoiceHandler();
+		this.reportStudioVoiceSendMuted(micMuted);
 		const muteStreamAudio = VoiceSettings.getMuteStreamAudio();
 		for (const publication of room.localParticipant.audioTrackPublications.values()) {
 			if (!publication) continue;
@@ -1586,6 +1722,13 @@ class VoiceEngineV2AppMediaExecutionAdapter extends Store {
 				target = muteStreamAudio;
 			} else {
 				continue;
+			}
+			// Studio voice track starts disabled and only the active
+			// studio send may be enabled; a pending/fallback studio
+			// track must never become a second audible send.
+			const mediaTrack = publication.track?.mediaStreamTrack;
+			if (isStudioBridgeTrack(mediaTrack) && mediaTrack != null) {
+				mediaTrack.enabled = !target && isStudioVoiceSendActive();
 			}
 			const operation = target ? publication.mute() : publication.unmute();
 			operation.catch((error) =>
@@ -1599,6 +1742,8 @@ class VoiceEngineV2AppMediaExecutionAdapter extends Store {
 	}
 
 	private setMicrophonePublicationsMuted(room: Room | null, muted: boolean, reason: string): boolean {
+		this.ensureStudioVoiceHandler();
+		this.reportStudioVoiceSendMuted(muted);
 		if (!room?.localParticipant) return true;
 		const microphonePublications = getLocalMicrophonePublications(room.localParticipant);
 		if (!muted && microphonePublications.length === 0) {
@@ -1606,6 +1751,10 @@ class VoiceEngineV2AppMediaExecutionAdapter extends Store {
 			return true;
 		}
 		microphonePublications.forEach((publication) => {
+			const mediaTrack = publication.track?.mediaStreamTrack;
+			if (isStudioBridgeTrack(mediaTrack) && mediaTrack != null) {
+				mediaTrack.enabled = !muted && isStudioVoiceSendActive();
+			}
 			const operation = muted ? publication.mute() : publication.unmute();
 			operation.catch((error) =>
 				logger.error(muted ? 'Failed to mute publication' : 'Failed to unmute publication', {
@@ -1619,7 +1768,9 @@ class VoiceEngineV2AppMediaExecutionAdapter extends Store {
 	}
 
 	private shouldSuppressLocalSpeaking(room: Room): boolean {
-		const publication = this.getMicrophonePublication(room);
+		const publication = room.localParticipant
+			? (getLocalMicrophonePublications(room.localParticipant)[0] ?? null)
+			: null;
 		return isLocalSpeakingSuppressed({
 			selfDeaf: LocalVoiceState.getSelfDeaf(),
 			effectiveSelfMute: getEffectiveSelfMuteForVoiceStatePayloadFromV2AudioControls(),
@@ -1654,8 +1805,34 @@ class VoiceEngineV2AppMediaExecutionAdapter extends Store {
 
 	private startLocalSpeakingDetector(room: Room): void {
 		this.stopLocalSpeakingDetector(room);
+		if (!room.localParticipant) return;
 		const track = this.getLocalAudioTrack(room);
-		if (!track || !room.localParticipant) return;
+		if (track == null) {
+			// Studio voice is the send: meter its track directly so
+			// the speaking indicator follows the audible send.
+			const studioTrack = getLocalMicrophonePublications(room.localParticipant)
+				.map((publication) => publication.track?.mediaStreamTrack)
+				.find((mediaTrack) => isStudioBridgeTrack(mediaTrack));
+			if (studioTrack == null) return;
+			const meter = new VoiceSpeakingMeter(
+				() => studioTrack,
+				() => {
+					this.syncLocalSpeaking(room);
+					if (meter.speaking) {
+						noteLocalVoiceActivity(room.localParticipant, {force: true, speaking: true});
+					}
+				},
+				() => ({
+					suppressed: this.shouldSuppressLocalSpeaking(room),
+					open: true,
+				}),
+			);
+			this.localSpeakingMeter = meter;
+			this.speakingDetectorCleanup = () => meter.dispose();
+			meter.tick(performance.now());
+			this.transitionMediaState({type: 'speakingDetector.attach'});
+			return;
+		}
 		const meter = new VoiceSpeakingMeter(
 			() => track.mediaStreamTrack,
 			() => {
