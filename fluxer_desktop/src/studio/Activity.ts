@@ -130,7 +130,7 @@ export class PowerManager {
  * 2026-12-14: nothing reported inCall on voice connect at all, and
  * all surfaces shared one flat flag set.)
  */
-export type ActivitySource = 'voice' | 'mixer' | 'settings' | 'test' | 'discord' | 'share' | 'legacy';
+export type ActivitySource = 'voice' | 'mixer' | 'settings' | 'test' | 'discord' | 'share' | 'screen' | 'legacy';
 
 export interface ActivityReport extends Partial<ActivityState> {
 	readonly source?: string;
@@ -145,13 +145,15 @@ export class ActivityAggregator {
 	private liveSharing = false;
 	/** Audio-share slot enabled (profile-driven, source 'share'). */
 	private shareLiveSharing = false;
+	/** Real screen share live (renderer, source 'screen'). */
+	private screenLiveSharing = false;
 	private discordSending = false;
 	private readonly uiVisibleBySource = new Map<ActivitySource, boolean>();
 
 	public get state(): ActivityState {
 		return {
 			inCall: this.voiceInCall || this.manualInCall,
-			liveSharing: this.liveSharing || this.shareLiveSharing,
+			liveSharing: this.liveSharing || this.shareLiveSharing || this.screenLiveSharing,
 			discordSending: this.discordSending,
 			studioUiVisible: [...this.uiVisibleBySource.values()].some(Boolean),
 		};
@@ -164,6 +166,7 @@ export class ActivityAggregator {
 		if (this.manualInCall) sources.push('manual-test');
 		if (this.liveSharing) sources.push('live-sharing');
 		if (this.shareLiveSharing) sources.push('audio-share');
+		if (this.screenLiveSharing) sources.push('screen-share');
 		if (this.discordSending) sources.push('discord');
 		for (const [source, visible] of this.uiVisibleBySource) {
 			if (visible) sources.push(`ui:${source}`);
@@ -185,6 +188,11 @@ export class ActivityAggregator {
 				// The audio-share slot owns only its liveSharing flag;
 				// manual test liveSharing stays independent.
 				if (typeof report.liveSharing === 'boolean') this.shareLiveSharing = report.liveSharing;
+				break;
+			case 'screen':
+				// Real screen-share publish state; independent of the
+				// audio-share slot and manual test toggles.
+				if (typeof report.liveSharing === 'boolean') this.screenLiveSharing = report.liveSharing;
 				break;
 			case 'discord':
 				if (typeof report.discordSending === 'boolean') this.discordSending = report.discordSending;
@@ -221,6 +229,7 @@ export class ActivityAggregator {
 		this.manualInCall = false;
 		this.liveSharing = false;
 		this.shareLiveSharing = false;
+		this.screenLiveSharing = false;
 		this.discordSending = false;
 		this.uiVisibleBySource.clear();
 		return this.state;
