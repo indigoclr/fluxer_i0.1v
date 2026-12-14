@@ -57,7 +57,6 @@ import {LOCAL_SHORTCUT_ACTION_PRIORITY} from '@app/features/app/keybindings/util
 import RuntimeConfig from '@app/features/app/state/RuntimeConfig';
 import {isAccountHandoffArrival} from '@app/features/auth/state/AccountHandoffCapture';
 import Authentication from '@app/features/auth/state/Authentication';
-import {afterBootReveal} from '@app/features/boot_state/BootReveal';
 import type {Channel} from '@app/features/channel/models/Channel';
 import Channels from '@app/features/channel/state/Channels';
 import type {Guild} from '@app/features/guild/models/Guild';
@@ -71,10 +70,8 @@ import Keybind, {
 	type KeybindConfig,
 	type KeyCombo,
 } from '@app/features/input/state/InputKeybind';
-import {isAccountKeybindCommand} from '@app/features/input/state/input_keybind/KeybindCommands';
 import {getSuppressedBuiltinActions} from '@app/features/input/state/KeybindResolution';
 import {isGamepadButtonPressed} from '@app/features/input/utils/GamepadButtonUtils';
-import {shouldUseKeyboardShortcutsOverlayFallbackFromEvent} from '@app/features/input/utils/KeyboardShortcutLayoutUtils';
 import {jsKeyToUiohookKeycode} from '@app/features/input/utils/UiohookKeycodes';
 import type {Message} from '@app/features/messaging/models/MessagingMessage';
 import MessageFocus from '@app/features/messaging/state/MessageFocus';
@@ -265,10 +262,8 @@ class KeybindManager {
 
 	private readonly resolvedKeybindsValue = computed(
 		(): ReadonlyArray<RuntimeKeybind> => {
-			const skipDefaults = Keybind.getDisableBuiltinKeybinds();
-			const defaults = skipDefaults
-				? Keybind.getDefaultsForRuntimeDispatch().filter((entry) => isAccountKeybindCommand(entry.action))
-				: Keybind.getDefaultsForRuntimeDispatch();
+			// Catalog entries ship unassigned; only custom assignments dispatch.
+			const defaults = Keybind.getDefaultsForRuntimeDispatch();
 			const customs = Keybind.getCustomKeybinds();
 			return [
 				...buildDefaultRuntimeKeybinds(defaults, getSuppressedBuiltinActions(customs)),
@@ -524,9 +519,6 @@ class KeybindManager {
 		this.initialized = true;
 		this.ensureCombokeys();
 		this.registerDefaultHandlers(i18n);
-		afterBootReveal(() => {
-			void Keybind.refreshKeyboardShortcutLayout();
-		});
 		this.routeSuspended = !this.isAppRoute(Navigation.pathname);
 		this.refreshLocalShortcuts();
 		this.disposers.push(
@@ -2077,28 +2069,10 @@ class KeybindManager {
 			context: focusedMessage ? {focusedMessage, focusedChannel} : undefined,
 			shiftKey: event.shiftKey,
 		});
-		if (
-			type === 'press' &&
-			action === 'system_toggle_shortcuts_overlay' &&
-			shouldUseKeyboardShortcutsOverlayFallbackFromEvent(event)
-		) {
-			this.scheduleKeyboardShortcutsOverlayFallback();
-		}
 		if (type === 'press' && !this.shouldPreserveEditableDefaultForShortcut(entry, event)) {
 			event.preventDefault();
 		}
 		return true;
-	}
-
-	private scheduleKeyboardShortcutsOverlayFallback(): void {
-		const applyFallback = () => {
-			Keybind.useKeyboardShortcutsOverlayFallback();
-		};
-		if (typeof queueMicrotask === 'function') {
-			queueMicrotask(applyFallback);
-			return;
-		}
-		setTimeout(applyFallback, 0);
 	}
 
 	private bindLocalShortcutGroup(shortcut: string, entries: ReadonlyArray<RuntimeKeybind>): void {
