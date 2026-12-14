@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Pure DSP: built-in insert plugins (EQ / compressor / limiter /
-//! gate, zero latency), mixer strip, resampler to 48 kHz, silence
+//! gate / gain, zero latency), mixer strip, resampler to 48 kHz, silence
 //! detection, latency delay, PCM
 //! framing. No allocation-heavy work beyond caller-provided buffers
 //! where practical; built-in `process` paths never allocate, lock,
@@ -12,7 +12,8 @@ pub const BLOCK_FRAMES: usize = 240; // 5 ms at 48 kHz (2026-12-15 latency pass;
 // ---------------------------------------------------------------------------
 // Built-in insert plugins: EQ (3 sections, each selectable
 // high-pass / peaking / low-pass), soft-knee compressor, limiter
-// with upward compression, and gate. The four built-ins are
+// with upward compression, gate, and plain gain (-inf to +48 dB).
+// The five built-ins are
 // direct DSP nodes in the same insert chain as VST3 slots (max
 // 16, interleaved in chain order), not VST3 modules: no scan, no
 // helper process, no classId, no blacklist. They load instantly,
@@ -35,6 +36,24 @@ pub enum BuiltinKind {
     Compressor,
     Limiter,
     Gate,
+    Gain,
+}
+
+/// -inf sentinel shared by gate range and gain: at (or below) this
+/// dB value the applied gain is exactly 0, not db_to_gain(-90).
+/// The editor knobs bottom out here and display -∞; the profile
+/// model mirrors it as BUILTIN_MINUS_INF_DB in Types.ts.
+pub const BUILTIN_MINUS_INF_DB: f32 = -90.0;
+/// Top of the built-in gain knob.
+pub const BUILTIN_GAIN_MAX_DB: f32 = 48.0;
+
+/// Linear gain for a built-in dB value with the -inf sentinel.
+fn builtin_gain(db: f32) -> f32 {
+    if db <= BUILTIN_MINUS_INF_DB {
+        0.0
+    } else {
+        db_to_gain(db)
+    }
 }
 
 impl BuiltinKind {
@@ -44,17 +63,19 @@ impl BuiltinKind {
             "compressor" => Some(Self::Compressor),
             "limiter" => Some(Self::Limiter),
             "gate" => Some(Self::Gate),
+            "gain" => Some(Self::Gain),
             _ => None,
         }
     }
 
-    #[allow(dead_code)] // protocol name; used by tests / future events
+    #[cfg(test)]
     pub fn as_name(self) -> &'static str {
         match self {
             Self::Eq => "eq",
             Self::Compressor => "compressor",
             Self::Limiter => "limiter",
             Self::Gate => "gate",
+            Self::Gain => "gain",
         }
     }
 }
@@ -271,8 +292,9 @@ impl LimiterParams {
 }
 
 /// Built-in gate insert parameters. `range_db` is the floor
-/// attenuation while closed (-60 dB default, effectively silent;
-/// 0 would make the gate transparent).
+/// attenuation while closed (-60 dB default; 0 would make the
+/// gate transparent; BUILTIN_MINUS_INF_DB is -inf, exact
+/// silence while closed).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GateParams {
     pub threshold_db: f32,
@@ -306,7 +328,33 @@ impl GateParams {
         self.attack_ms = clamp_finite(self.attack_ms, 0.1, 500.0, defaults.attack_ms);
         self.hold_ms = clamp_finite(self.hold_ms, 0.0, 2000.0, defaults.hold_ms);
         self.release_ms = clamp_finite(self.release_ms, 1.0, 2000.0, defaults.release_ms);
-        self.range_db = clamp_finite(self.range_db, -90.0, 0.0, defaults.range_db);
+        self.range_db = clamp_finite(self.range_db, BUILTIN_MINUS_INF_DB, 0.0, defaults.range_db);
+        self
+    }
+}
+
+/// Built-in gain insert parameters: one plain gain,
+/// BUILTIN_MINUS_INF_DB (-inf, exact silence) to
+/// BUILTIN_GAIN_MAX_DB (+48 dB), 0 dB transparent by default.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GainParams {
+    pub gain_db: f32,
+}
+
+impl Default for GainParams {
+    fn default() -> Self {
+        Self { gain_db: 0.0 }
+    }
+}
+
+impl GainParams {
+    pub fn sanitized(mut self) -> Self {
+        self.gain_db = clamp_finite(
+            self.gain_db,
+            BUILTIN_MINUS_INF_DB,
+            BUILTIN_GAIN_MAX_DB,
+            Self::default().gain_db,
+        );
         self
     }
 }
@@ -317,26 +365,29 @@ pub enum BuiltinParams {
     Compressor(CompressorParams),
     Limiter(LimiterParams),
     Gate(GateParams),
+    Gain(GainParams),
 }
 
 impl BuiltinParams {
-    #[allow(dead_code)] // used by tests
+    #[cfg(test)]
     pub fn default_for(kind: BuiltinKind) -> Self {
         match kind {
             BuiltinKind::Eq => Self::Eq(EqParams::default()),
             BuiltinKind::Compressor => Self::Compressor(CompressorParams::default()),
             BuiltinKind::Limiter => Self::Limiter(LimiterParams::default()),
             BuiltinKind::Gate => Self::Gate(GateParams::default()),
+            BuiltinKind::Gain => Self::Gain(GainParams::default()),
         }
     }
 
-    #[allow(dead_code)] // used by tests
+    #[cfg(test)]
     pub fn kind(&self) -> BuiltinKind {
         match self {
             Self::Eq(_) => BuiltinKind::Eq,
             Self::Compressor(_) => BuiltinKind::Compressor,
             Self::Limiter(_) => BuiltinKind::Limiter,
             Self::Gate(_) => BuiltinKind::Gate,
+            Self::Gain(_) => BuiltinKind::Gain,
         }
     }
 
@@ -346,6 +397,7 @@ impl BuiltinParams {
             Self::Compressor(params) => Self::Compressor(params.sanitized()),
             Self::Limiter(params) => Self::Limiter(params.sanitized()),
             Self::Gate(params) => Self::Gate(params.sanitized()),
+            Self::Gain(params) => Self::Gain(params.sanitized()),
         }
     }
 }
@@ -919,7 +971,8 @@ const GATE_ENV_MS: f32 = 30.0;
 /// channel controls both, so the image never shifts), hysteresis
 /// plus hold against chatter, attack/release smoothing of the
 /// gain in the dB domain, and a closed floor of `range_db`
-/// instead of hard silence. Gain reduction reporting is the
+/// (BUILTIN_MINUS_INF_DB = -inf: exact silence once the release
+/// settles at the floor). Gain reduction reporting is the
 /// current gate gain in dB (0 open, `range_db` closed), shown
 /// through the same builtinGr grDb field as the dynamics
 /// built-ins. Zero latency: no lookahead.
@@ -990,10 +1043,16 @@ impl BuiltinGate {
             let target_db = if self.open { 0.0 } else { p.range_db };
             let coeff = if target_db > self.gain_db { attack } else { release };
             self.gain_db += (target_db - self.gain_db) * coeff;
-            if (target_db - self.gain_db).abs() < 1e-4 {
+            // Snap to the floor: the -inf sentinel must settle at
+            // exactly 0 gain, not asymptote just above -90 dB.
+            // Snapping within 0.1 dB of the -90 dB floor (gain
+            // already below -89.9 dB) is inaudible; other ranges
+            // keep the tight 1e-4 snap.
+            let snap_db = if target_db <= BUILTIN_MINUS_INF_DB { 0.1 } else { 1e-4 };
+            if (target_db - self.gain_db).abs() < snap_db {
                 self.gain_db = target_db;
             }
-            let gain = db_to_gain(self.gain_db);
+            let gain = builtin_gain(self.gain_db);
             let out = [dry[0] * gain, dry[1] * gain];
             if out[0].abs() > 1.0 || out[1].abs() > 1.0 {
                 self.clip_hold_frames = CLIP_HOLD_FRAMES;
@@ -1019,6 +1078,73 @@ impl BuiltinGate {
     }
 }
 
+/// Built-in gain insert: one smoothed plain gain,
+/// BUILTIN_MINUS_INF_DB (-inf, exact silence) to +48 dB. The
+/// linear gain is one-pole smoothed per frame (zipper-free knob
+/// moves) and snaps to the target, so -inf settles at exactly 0
+/// instead of an asymptotic leak. Zero latency.
+pub struct BuiltinGain {
+    params: GainParams,
+    gain: f32,
+    gain_target: f32,
+    bypassed: bool,
+    clip_hold_frames: usize,
+}
+
+impl BuiltinGain {
+    pub fn new(params: GainParams) -> Self {
+        let params = params.sanitized();
+        // Start at the target: a slot inserted at -inf is silent
+        // from the first frame, not after a fade.
+        let gain = builtin_gain(params.gain_db);
+        Self {
+            params,
+            gain,
+            gain_target: gain,
+            bypassed: false,
+            clip_hold_frames: 0,
+        }
+    }
+
+    pub fn set_params(&mut self, params: GainParams) {
+        self.params = params.sanitized();
+        self.gain_target = builtin_gain(self.params.gain_db);
+    }
+
+    pub fn process(&mut self, interleaved_stereo: &mut [f32]) {
+        if self.bypassed {
+            return;
+        }
+        for frame in interleaved_stereo.chunks_exact_mut(2) {
+            self.gain += (self.gain_target - self.gain) * PARAM_SMOOTH;
+            if (self.gain_target - self.gain).abs() < 1e-7 {
+                self.gain = self.gain_target;
+            }
+            let out = [
+                sanitize(frame[0]) * self.gain,
+                sanitize(frame[1]) * self.gain,
+            ];
+            if out[0].abs() > 1.0 || out[1].abs() > 1.0 {
+                self.clip_hold_frames = CLIP_HOLD_FRAMES;
+            } else if self.clip_hold_frames > 0 {
+                self.clip_hold_frames -= 1;
+            }
+            frame[0] = sanitize(out[0]);
+            frame[1] = sanitize(out[1]);
+        }
+    }
+
+    /// Not a dynamics processor: no gain reduction to report
+    /// (the editor IN/OUT meters show the level change).
+    pub fn gain_reduction_db(&self) -> f32 {
+        0.0
+    }
+
+    pub fn clip(&self) -> bool {
+        self.clip_hold_frames > 0
+    }
+}
+
 /// One loaded built-in insert instance. Created instantly on chain
 /// rebuild when the slot is active; dropped when idle/bypassed.
 pub enum BuiltinProcessor {
@@ -1026,6 +1152,7 @@ pub enum BuiltinProcessor {
     Compressor(BuiltinCompressor),
     Limiter(BuiltinLimiter),
     Gate(BuiltinGate),
+    Gain(BuiltinGain),
 }
 
 impl BuiltinProcessor {
@@ -1035,6 +1162,7 @@ impl BuiltinProcessor {
             BuiltinParams::Compressor(params) => Self::Compressor(BuiltinCompressor::new(params)),
             BuiltinParams::Limiter(params) => Self::Limiter(BuiltinLimiter::new(params)),
             BuiltinParams::Gate(params) => Self::Gate(BuiltinGate::new(params)),
+            BuiltinParams::Gain(params) => Self::Gain(BuiltinGain::new(params)),
         }
     }
 
@@ -1044,6 +1172,7 @@ impl BuiltinProcessor {
             Self::Compressor(_) => BuiltinKind::Compressor,
             Self::Limiter(_) => BuiltinKind::Limiter,
             Self::Gate(_) => BuiltinKind::Gate,
+            Self::Gain(_) => BuiltinKind::Gain,
         }
     }
 
@@ -1059,6 +1188,7 @@ impl BuiltinProcessor {
                 limiter.set_params(*params)
             }
             (Self::Gate(gate), BuiltinParams::Gate(params)) => gate.set_params(*params),
+            (Self::Gain(gain), BuiltinParams::Gain(params)) => gain.set_params(*params),
             _ => return false,
         }
         true
@@ -1098,16 +1228,23 @@ impl BuiltinProcessor {
                     gate.clip_hold_frames = 0;
                 }
             }
+            Self::Gain(gain) => {
+                gain.bypassed = bypassed;
+                if bypassed {
+                    gain.clip_hold_frames = 0;
+                }
+            }
         }
     }
 
-    #[allow(dead_code)] // used by tests
+    #[cfg(test)]
     pub fn is_bypassed(&self) -> bool {
         match self {
             Self::Eq(eq) => eq.bypassed,
             Self::Compressor(comp) => comp.bypassed,
             Self::Limiter(limiter) => limiter.bypassed,
             Self::Gate(gate) => gate.bypassed,
+            Self::Gain(gain) => gain.bypassed,
         }
     }
 
@@ -1117,16 +1254,18 @@ impl BuiltinProcessor {
             Self::Compressor(comp) => comp.process(interleaved_stereo),
             Self::Limiter(limiter) => limiter.process(interleaved_stereo),
             Self::Gate(gate) => gate.process(interleaved_stereo),
+            Self::Gain(gain) => gain.process(interleaved_stereo),
         }
     }
 
-    /// Current gain reduction in dB (<= 0; EQ always 0).
+    /// Current gain reduction in dB (<= 0; EQ / gain always 0).
     pub fn gain_reduction_db(&self) -> f32 {
         match self {
             Self::Eq(eq) => eq.gain_reduction_db(),
             Self::Compressor(comp) => comp.gain_reduction_db(),
             Self::Limiter(limiter) => limiter.gain_reduction_db(),
             Self::Gate(gate) => gate.gain_reduction_db(),
+            Self::Gain(gain) => gain.gain_reduction_db(),
         }
     }
 
@@ -1136,11 +1275,12 @@ impl BuiltinProcessor {
             Self::Compressor(comp) => comp.clip(),
             Self::Limiter(limiter) => limiter.clip(),
             Self::Gate(gate) => gate.clip(),
+            Self::Gain(gain) => gain.clip(),
         }
     }
 
     /// Currently applied upward lift in dB (>= 0; only the
-    /// limiter lifts, EQ and compressor always report 0).
+    /// limiter lifts, the others always report 0).
     pub fn upward_gain_db(&self) -> f32 {
         match self {
             Self::Limiter(limiter) => limiter.upward_gain_db(),
@@ -1149,7 +1289,7 @@ impl BuiltinProcessor {
     }
 
     /// Gate open state for the editor lamp; None for other kinds
-    /// (never fabricated for EQ / compressor / limiter).
+    /// (never fabricated for the other kinds).
     pub fn gate_open(&self) -> Option<bool> {
         match self {
             Self::Gate(gate) => Some(gate.open && !gate.bypassed),
@@ -1188,18 +1328,22 @@ pub fn fader_gain_db(db: f32) -> f32 {
     }
 }
 
-/// Balance pan law for stereo sources, identical to Mixer.ts panGains:
-/// centre is unity on both sides, turning toward one side attenuates
-/// the other to silence at the extreme, favoured side never boosted
-/// (panning cannot clip, stereo image/level preserved at centre).
-/// This is the one pan law for monitor, send and output paths.
+/// Pan depth (centre attenuation) is fixed at -3 dB; it is not a
+/// setting and no profile field carries it. Identical constant in
+/// Mixer.ts (PAN_DEPTH_DB).
+pub const PAN_DEPTH_DB: f32 = -3.0;
+
+/// Pan law at the fixed -3 dB depth, identical to Mixer.ts
+/// panGains: centre attenuated 3 dB on both sides, hard sides
+/// unity/silence, favoured side never boosted.
 pub fn pan_gains(pan: f32) -> (f32, f32) {
-    pan_gains_depth(pan, 0.0)
+    pan_gains_depth(pan, PAN_DEPTH_DB)
 }
 
-/// Pan with selectable depth (centre attenuation -2.5/-3/-4.5/-6 dB;
-/// 0 = legacy balance law, centre unity). Hard sides unity/0.
-pub fn pan_gains_depth(pan: f32, depth_db: f32) -> (f32, f32) {
+/// Pan law with an explicit depth. Only the fixed PAN_DEPTH_DB and
+/// the internal 0 dB balance trim use this; depth is never
+/// user-selectable.
+fn pan_gains_depth(pan: f32, depth_db: f32) -> (f32, f32) {
     let pan = if pan.is_finite() { pan.clamp(-1.0, 1.0) } else { 0.0 };
     if !(depth_db < 0.0) {
         return (
@@ -1222,7 +1366,7 @@ pub fn pan_gains_depth(pan: f32, depth_db: f32) -> (f32, f32) {
 
 /// Dual-pan matrix: outL = inL*ll + inR*rl, outR = inL*lr + inR*rr.
 /// Pro Tools stereo track: L/R channels each have a mono pan knob
-/// (defaults L100/R100), same pan_gains_depth law per knob, legacy
+/// (defaults L100/R100), fixed -3 dB pan law per knob, legacy
 /// single-pan balance trim applied after. Migrated old profiles
 /// (defaults + legacy pan) sound identical; resetting both knobs
 /// returns to that sound. Identical to Mixer.ts dualPanMatrix.
@@ -1235,24 +1379,26 @@ pub struct PanMatrix {
 }
 
 impl PanMatrix {
+    #[cfg(test)]
     pub const IDENTITY: Self = Self { ll: 1.0, lr: 0.0, rl: 0.0, rr: 1.0 };
     pub fn apply(&self, in_l: f32, in_r: f32) -> (f32, f32) {
         (in_l * self.ll + in_r * self.rl, in_l * self.lr + in_r * self.rr)
     }
 }
 
-pub fn dual_pan_matrix(pan_left: f32, pan_right: f32, depth_db: f32, balance_pan: f32) -> PanMatrix {
-    let l = pan_gains_depth(pan_left, depth_db);
-    let r = pan_gains_depth(pan_right, depth_db);
+pub fn dual_pan_matrix(pan_left: f32, pan_right: f32, balance_pan: f32) -> PanMatrix {
+    let l = pan_gains(pan_left);
+    let r = pan_gains(pan_right);
     // Balance trim uses the 0 dB law; profile migration folds any
     // legacy pan-depth attenuation into the trim + gain.
     let bal = pan_gains_depth(balance_pan, 0.0);
     PanMatrix { ll: l.0 * bal.0, lr: l.1 * bal.1, rl: r.0 * bal.0, rr: r.1 * bal.1 }
 }
 
-/// Balance as a diagonal matrix (mono strips, send pan).
-pub fn balance_matrix(pan: f32, depth_db: f32) -> PanMatrix {
-    let bal = pan_gains_depth(pan, depth_db);
+/// Balance as a diagonal matrix (mono strips, send pan), fixed
+/// -3 dB pan depth.
+pub fn balance_matrix(pan: f32) -> PanMatrix {
+    let bal = pan_gains(pan);
     PanMatrix { ll: bal.0, lr: 0.0, rl: 0.0, rr: bal.1 }
 }
 
@@ -1290,8 +1436,6 @@ pub struct Strip {
     /// Dual pan knobs; Some only for stereo strips/buses.
     pub pan_left: Option<f32>,
     pub pan_right: Option<f32>,
-    /// Pan depth dB (0 legacy, -2.5/-3/-4.5/-6 selectable).
-    pub pan_depth_db: f32,
     pub muted: bool,
     /// Track off/inactive: silent incl. sends, distinct from mute.
     pub inactive: bool,
@@ -1312,7 +1456,6 @@ impl Default for Strip {
             pan: 0.0,
             pan_left: None,
             pan_right: None,
-            pan_depth_db: 0.0,
             muted: false,
             inactive: false,
             solo: false,
@@ -1326,8 +1469,8 @@ impl Strip {
     /// Dual matrix when both knobs present, else balance.
     pub fn pan_matrix(&self) -> PanMatrix {
         match (self.pan_left, self.pan_right) {
-            (Some(l), Some(r)) => dual_pan_matrix(l, r, self.pan_depth_db, self.pan),
-            _ => balance_matrix(self.pan, self.pan_depth_db),
+            (Some(l), Some(r)) => dual_pan_matrix(l, r, self.pan),
+            _ => balance_matrix(self.pan),
         }
     }
 }
@@ -1372,9 +1515,9 @@ pub fn peak_db(interleaved: &[f32]) -> f32 {
     }
 }
 
-/// Windowed-sinc resampler to 48 kHz stereo with rate-change following.
-/// Stateful across blocks; call `set_input_rate` when the device format
-/// changes — history is kept, phase is preserved, no click/reset crash.
+/// Windowed-sinc resampler to 48 kHz stereo. Stateful across
+/// blocks; a device format change recreates the capture (and this
+/// resampler) at the new rate instead of mutating it mid-stream.
 pub struct Resampler {
     input_rate: u32,
     history: Vec<[f32; 2]>, // recent input frames
@@ -1406,10 +1549,6 @@ pub struct DriftController {
 impl DriftController {
     pub fn new(target_frames: usize) -> Self {
         Self { target_frames: target_frames.max(1), primed: false, correction_ppm: 0.0 }
-    }
-
-    pub fn correction_ppm(&self) -> f64 {
-        self.correction_ppm
     }
 
     /// Feed the current ring fill; returns the correction to apply
@@ -1455,17 +1594,15 @@ impl Resampler {
         self.drift_ppm = if ppm.is_finite() { ppm.clamp(-2000.0, 2000.0) } else { 0.0 };
     }
 
+    #[cfg(test)]
     pub fn drift_ppm(&self) -> f64 {
         self.drift_ppm
     }
 
+    #[cfg(test)]
     pub fn set_input_rate(&mut self, input_rate: u32) {
         // Follow device rate changes without dropping state.
         self.input_rate = input_rate.max(1);
-    }
-
-    pub fn input_rate(&self) -> u32 {
-        self.input_rate
     }
 
     /// Append input frames (interleaved, `channels` per frame, channel
@@ -1548,31 +1685,28 @@ impl Resampler {
     }
 }
 
-/// Silence detector for the ASIO blind-spot warning (AudioPolicy.ts parity).
+/// Silence detector for the ASIO blind-spot warning. Threshold and
+/// warn delay are fixed (not profile settings): -70 dB for 3 s.
 pub struct SilenceDetector {
-    threshold_db: f32,
-    warn_after_ms: u64,
     silent_since_ms: Option<u64>,
 }
 
 impl SilenceDetector {
-    pub fn new(threshold_db: f32, warn_after_ms: u64) -> Self {
-        Self { threshold_db, warn_after_ms, silent_since_ms: None }
-    }
+    const THRESHOLD_DB: f32 = -70.0;
+    const WARN_AFTER_MS: u64 = 3000;
 
-    pub fn configure(&mut self, threshold_db: f32, warn_after_ms: u64) {
-        self.threshold_db = threshold_db;
-        self.warn_after_ms = warn_after_ms;
+    pub fn new() -> Self {
+        Self { silent_since_ms: None }
     }
 
     /// Returns true when the warning should be shown.
     pub fn observe(&mut self, interleaved: &[f32], now_ms: u64) -> bool {
-        if peak_db(interleaved) >= self.threshold_db {
+        if peak_db(interleaved) >= Self::THRESHOLD_DB {
             self.silent_since_ms = None;
             return false;
         }
         let since = *self.silent_since_ms.get_or_insert(now_ms);
-        now_ms.saturating_sub(since) >= self.warn_after_ms
+        now_ms.saturating_sub(since) >= Self::WARN_AFTER_MS
     }
 }
 
@@ -1631,26 +1765,25 @@ mod tests {
         let input = vec![1.0f32, 0.0, 0.0, 1.0];
         let mut out = vec![0.0f32; 4];
         mix_strip(&Strip::default(), false, &input, &mut out);
-        // Balance law: centre is unity on both sides (no -3 dB dip).
-        assert_eq!(out, vec![1.0, 0.0, 0.0, 1.0]);
-        assert_eq!(pan_gains(0.0), (1.0, 1.0));
+        // Fixed -3 dB pan depth: centre is 0.707 on both sides.
+        assert!((out[0] - 0.707).abs() < 0.01 && out[1] == 0.0 && out[2] == 0.0 && (out[3] - 0.707).abs() < 0.01);
+        let (cl, cr) = pan_gains(0.0);
+        assert!((cl - 0.707).abs() < 0.01 && (cr - 0.707).abs() < 0.01);
         assert_eq!(pan_gains(1.0), (0.0, 1.0));
         let mut out2 = vec![0.0f32; 4];
         mix_strip(&Strip { muted: true, ..Default::default() }, false, &input, &mut out2);
         assert_eq!(out2, vec![0.0; 4]);
         let (l, r) = pan_gains(-1.0);
         assert!(l > 0.99 && r.abs() < 0.01);
-        // Pan depth -3 dB: centre 0.707 both sides, hard sides unity/0.
-        let (l, r) = pan_gains_depth(0.0, -3.0);
-        assert!((l - 0.707).abs() < 0.01 && (r - 0.707).abs() < 0.01);
-        let (l, r) = pan_gains_depth(-1.0, -6.0);
+        // Hard sides unity/0 at the fixed depth.
+        let (l, r) = pan_gains(-1.0);
         assert!((l - 1.0).abs() < 0.01 && r.abs() < 0.01);
         // Dual pan defaults identity; legacy balance preserved exactly.
-        assert_eq!(dual_pan_matrix(-1.0, 1.0, -3.0, 0.0), PanMatrix::IDENTITY);
-        let m = dual_pan_matrix(-1.0, 1.0, 0.0, 0.5);
+        assert_eq!(dual_pan_matrix(-1.0, 1.0, 0.0), PanMatrix::IDENTITY);
+        let m = dual_pan_matrix(-1.0, 1.0, 0.5);
         assert!((m.ll - 0.5).abs() < 1e-6 && (m.rr - 1.0).abs() < 1e-6 && m.lr == 0.0 && m.rl == 0.0);
         // Narrowing both to centre cross-feeds both channels.
-        let n = dual_pan_matrix(0.0, 0.0, -3.0, 0.0);
+        let n = dual_pan_matrix(0.0, 0.0, 0.0);
         assert!((n.ll - 0.707).abs() < 0.01 && (n.rl - 0.707).abs() < 0.01);
         // Strip with dual knobs mixes cross-channel; without, balance.
         let strip = Strip { pan_left: Some(1.0), pan_right: Some(1.0), ..Default::default() };
@@ -1768,7 +1901,7 @@ mod tests {
 
     #[test]
     fn silence_detector_warns_after_threshold_time() {
-        let mut detector = SilenceDetector::new(-70.0, 3000);
+        let mut detector = SilenceDetector::new();
         assert!(!detector.observe(&[0.0, 0.0], 0));
         assert!(!detector.observe(&[0.0, 0.0], 2999));
         assert!(detector.observe(&[0.0, 0.0], 3000));
@@ -2348,6 +2481,107 @@ mod tests {
         assert_eq!(params.range_db, -60.0);
         assert_eq!(BuiltinKind::from_name("gate"), Some(BuiltinKind::Gate));
         assert_eq!(BuiltinKind::Gate.as_name(), "gate");
+    }
+
+    #[test]
+    fn builtin_gate_range_minus_inf_is_exact_silence() {
+        // Range at the -inf sentinel: closed gate leaks nothing
+        // at all (not even db_to_gain(-90)), GR reports -90.
+        let params = GateParams {
+            range_db: BUILTIN_MINUS_INF_DB,
+            ..Default::default()
+        };
+        let mut gate = BuiltinProcessor::new(BuiltinParams::Gate(params));
+        let mut buf = sine_stereo(440.0, 0.001, SAMPLE_RATE as usize);
+        gate.process(&mut buf);
+        assert!(buf.iter().all(|sample| *sample == 0.0));
+        assert_eq!(gate.gain_reduction_db(), BUILTIN_MINUS_INF_DB);
+        assert_eq!(gate.gate_open(), Some(false));
+
+        // It still opens fully on loud signal, and closing again
+        // (hold + release) returns to exact silence.
+        let mut loud = sine_stereo(440.0, 0.5, SAMPLE_RATE as usize / 2);
+        gate.process(&mut loud);
+        assert!(gate.gain_reduction_db() > -0.5);
+        let mut quiet = sine_stereo(440.0, 0.0001, SAMPLE_RATE as usize * 2);
+        gate.process(&mut quiet);
+        let tail = &quiet[quiet.len() - 9600..];
+        assert!(tail.iter().all(|sample| *sample == 0.0), "gr={} max={}", gate.gain_reduction_db(), tail.iter().fold(0.0f32, |a, s| a.max(s.abs())));
+        assert_eq!(gate.gain_reduction_db(), BUILTIN_MINUS_INF_DB);
+
+        // Below-sentinel values clamp to the sentinel, not past it.
+        assert_eq!(
+            GateParams { range_db: -999.0, ..Default::default() }
+                .sanitized()
+                .range_db,
+            BUILTIN_MINUS_INF_DB
+        );
+    }
+
+    #[test]
+    fn builtin_gain_defaults_transparent_and_plus_48() {
+        assert_eq!(GainParams::default().gain_db, 0.0);
+        assert_eq!(BuiltinKind::from_name("gain"), Some(BuiltinKind::Gain));
+        assert_eq!(BuiltinKind::Gain.as_name(), "gain");
+        assert_eq!(BuiltinParams::default_for(BuiltinKind::Gain).kind(), BuiltinKind::Gain);
+
+        // 0 dB default is transparent.
+        let mut gain = BuiltinProcessor::new(BuiltinParams::Gain(GainParams::default()));
+        let input = sine_stereo(440.0, 0.5, 4800);
+        let mut buf = input.clone();
+        gain.process(&mut buf);
+        assert_eq!(buf, input);
+        assert_eq!(gain.gain_reduction_db(), 0.0);
+        assert_eq!(gain.gate_open(), None);
+        assert!(!gain.clip());
+
+        // +48 dB multiplies by 10^(48/20); quiet input stays
+        // under the chain-boundary clamp and does not clip.
+        let params = GainParams { gain_db: BUILTIN_GAIN_MAX_DB };
+        let mut gain = BuiltinProcessor::new(BuiltinParams::Gain(params));
+        let mut buf = vec![0.001f32; 480 * 2];
+        gain.process(&mut buf);
+        let expected = 0.001 * db_to_gain(48.0);
+        assert!(buf.iter().all(|sample| (sample - expected).abs() < 1e-6));
+        assert!(!gain.clip());
+
+        // Hot input at +48 dB raises the clip flag.
+        let mut buf = vec![0.5f32; 480 * 2];
+        gain.process(&mut buf);
+        assert!(gain.clip());
+    }
+
+    #[test]
+    fn builtin_gain_minus_inf_is_exact_silence() {
+        // Inserted at -inf: silent from the first frame.
+        let params = GainParams { gain_db: BUILTIN_MINUS_INF_DB };
+        let mut gain = BuiltinProcessor::new(BuiltinParams::Gain(params));
+        let mut buf = sine_stereo(440.0, 0.5, 4800);
+        gain.process(&mut buf);
+        assert!(buf.iter().all(|sample| *sample == 0.0));
+
+        // Turning down to -inf glides (no zipper step) and
+        // settles at exactly 0.
+        let mut gain = BuiltinProcessor::new(BuiltinParams::Gain(GainParams::default()));
+        let mut buf = vec![0.5f32; 480 * 2];
+        gain.process(&mut buf);
+        assert!(gain.set_params(&BuiltinParams::Gain(params)));
+        let mut buf = vec![0.5f32; 480 * 2];
+        gain.process(&mut buf);
+        assert!(buf[0] < 0.5 && buf[0] > 0.49, "first={}", buf[0]);
+        let mut buf = vec![0.5f32; SAMPLE_RATE as usize * 2];
+        gain.process(&mut buf);
+        let tail = &buf[buf.len() - 960..];
+        assert!(tail.iter().all(|sample| *sample == 0.0));
+
+        // Out-of-range values clamp to [-inf, +48]; non-finite
+        // falls back to transparent 0 dB.
+        assert_eq!(GainParams { gain_db: 999.0 }.sanitized().gain_db, 48.0);
+        assert_eq!(
+            GainParams { gain_db: -999.0 }.sanitized().gain_db,
+            BUILTIN_MINUS_INF_DB
+        );
+        assert_eq!(GainParams { gain_db: f32::NAN }.sanitized().gain_db, 0.0);
     }
 
     #[test]
