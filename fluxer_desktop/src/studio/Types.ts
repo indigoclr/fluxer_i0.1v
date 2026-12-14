@@ -678,6 +678,12 @@ export interface StudioSettings {
 	readonly masterSoloSafe: boolean;
 	/** Master output preamp percent 0-200 (master has no input preamp). */
 	readonly masterOutputPreampPercent: number;
+	/**
+	 * Mono voice input channel: 'left' (ch1) / 'right' (ch2) is
+	 * duplicated to L/R before preamp/inserts/pan so voice is
+	 * never left-only; 'stereo' keeps the device image as-is.
+	 */
+	readonly voiceInputChannel: 'left' | 'right' | 'stereo';
 	/** Legacy mixerShow* section-visibility fields: preserved when
 	 * present for profile compatibility and ignored (all sections
 	 * always shown, bank scrolls); never generated. mixerNarrow is
@@ -786,6 +792,7 @@ export const DEFAULT_STUDIO_SETTINGS: StudioSettings = {
 	masterMuted: false,
 	masterSoloSafe: true,
 	masterOutputPreampPercent: 100,
+	voiceInputChannel: 'left',
 	mixerNarrow: false,
 	mixerMeterMode: 'post',
 	mixerPeakHold: '3s',
