@@ -435,13 +435,15 @@ function capTierForSoftware(tier: QualityTierName, hwEncoder: boolean | undefine
 const SECTION_DESCRIPTIONS: Record<string, string> = {
 	'studio-discord': 'Discordモードの設定画面への入口。トークン・招待・通知はそちらに集約。',
 	'studio-audio-share': 'DAW出力・アプリ音声・出力ループバックを入力として取り込み、共有する。',
-	'studio-screen-share': '画面・ウィンドウ・アプリ・カメラ・範囲・シーンの取り込み共有とオーディオ共有。',
+	'studio-screen-share': '開始は画面共有ピッカーへ一本化。ここでは範囲とオーディオ共有先を設定。',
 	'studio-mixer': '通話画面下部ミキサーと同一プロファイルのストリップ・センド・ルーティング設定。',
 	'studio-vst3': 'VST3・WaveShellのスキャン、内蔵インサート、ブラックリストと認可状態。',
-	'studio-scene': 'シーン編集、通話テストの機能有効化、音声・配信設定。',
+	'studio-routing': '入力×出力のマトリクス俯瞰。バス音量はミキサーが正。',
+	'studio-shared-inputs': '入力毎のモノ/ステレオとデバイス再スキャン。',
+	'studio-scene': 'シーン編集とソース配置。',
 	'studio-low-spec': '品質ティアと自動降格、低スペック時の負荷設定。',
-	'studio-quality': 'シーンの幅・高さ・fpsと映像／音声ビットレート。',
-	'studio-tracks': '個別トラック上限とフォールバック、ステレオ確認の判定設定。',
+	'studio-quality': 'シーン合成の上限は品質ティアが正。通常共有画質はビデオ設定。音声ビットレートのみここ。',
+	'studio-tracks': '個別トラック上限、別トラック送信、無音警告と電源管理。',
 	'studio-test': 'セルフテストと左右トーン／ステレオ確認テスト。',
 };
 
@@ -614,546 +616,6 @@ function Btn(props: {
 }
 
 
-// ---- Built-in insert plugins (gate / EQ / compressor / limiter) ----
-// Default inserts that need no VST3 scan, add zero latency and save their
-// parameters in the shared profile (settings tab and mixer edit one profile).
-
-type BuiltinKind = 'gate' | 'eq' | 'compressor' | 'limiter';
-
-const BUILTIN_BADGES: Record<BuiltinKind, string> = {
-	gate: '内蔵・ゲート',
-	eq: '内蔵・EQ',
-	compressor: '内蔵・コンプ',
-	limiter: '内蔵・リミッター',
-};
-
-const BUILTIN_NAMES: Record<BuiltinKind, string> = {
-	gate: '内蔵ゲート',
-	eq: '内蔵EQ',
-	compressor: '内蔵コンプレッサー',
-	limiter: '内蔵リミッター',
-};
-
-function builtinDefaults(kind: BuiltinKind): Record<string, number | boolean> {
-	if (kind === 'gate') {
-		return {
-			thresholdDb: -45,
-			attackMs: 2,
-			holdMs: 100,
-			releaseMs: 150,
-			rangeDb: -60,
-		};
-	}
-	if (kind === 'eq') {
-		// 3 sections; type 0 = HP, 1 = peaking, 2 = LP (any combination).
-		// Defaults: HP (off, 80 Hz) -> peaking (on, 1000 Hz) -> LP (off, 18000 Hz).
-		return {
-			section1Type: 0,
-			section1Enabled: false,
-			section1Freq: 80,
-			section1GainDb: 0,
-			section1Q: 0.707,
-			section1Slope: 12,
-			section2Type: 1,
-			section2Enabled: true,
-			section2Freq: 1000,
-			section2GainDb: 0,
-			section2Q: 0.707,
-			section2Slope: 12,
-			section3Type: 2,
-			section3Enabled: false,
-			section3Freq: 18000,
-			section3GainDb: 0,
-			section3Q: 0.707,
-			section3Slope: 12,
-			outputTrimDb: 0,
-		};
-	}
-	if (kind === 'compressor') {
-		return {
-			rms: false,
-			thresholdDb: -18,
-			ratio: 3,
-			kneeDb: 6,
-			attackMs: 10,
-			releaseMs: 120,
-			makeupDb: 0,
-		};
-	}
-	// limiter
-	return {
-		ceilingDb: -1,
-		thresholdDb: -3,
-		releaseMs: 100,
-		upwardThresholdDb: -24,
-		upwardMaxBoostDb: 0,
-		upwardAttackMs: 100,
-		upwardReleaseMs: 300,
-	};
-}
-
-function builtinNum(params: Record<string, number | boolean>, key: string, fallback: number): number {
-	const value = params[key];
-	return typeof value === 'number' && Number.isFinite(value) ? value : fallback;
-}
-
-function builtinBool(params: Record<string, number | boolean>, key: string, fallback: boolean): boolean {
-	const value = params[key];
-	return typeof value === 'boolean' ? value : fallback;
-}
-
-interface BuiltinGr {
-	slotId: string;
-	grDb: number;
-	clip: boolean;
-	/** Gate open state, when the engine reports it (gate slots). */
-	gateOpen?: boolean;
-	/** Upward-compression boost currently applied (limiter only, when reported). */
-	upwardGainDb?: number;
-}
-
-/**
- * Gain-reduction meter; '—' until the engine reports builtinGr.
- * Upward gain, limiting GR and clip are always shown separately.
- */
-function BuiltinGrMeter(props: {
-	gr?: BuiltinGr;
-	grLabel?: string;
-	showUpwardGain?: boolean;
-	showClip?: boolean;
-	/** Full-scale GR magnitude in dB (gate range can exceed the 24 dB default). */
-	grScaleDb?: number;
-}): React.ReactElement {
-	const grScaleDb = Math.max(1, props.grScaleDb ?? 24);
-	const grLabel = props.grLabel ?? 'GR';
-	if (props.gr == null) {
-		return (
-			<>
-				{props.showUpwardGain && (
-					<p className={styles.note} role="status">
-						アップワードゲイン: —（エンジン未報告）
-					</p>
-				)}
-				<p className={styles.note} role="status">
-					{grLabel}: —（エンジン未報告）
-				</p>
-				{props.showClip && (
-					<p className={styles.note} role="status">
-						クリップ: —（エンジン未報告）
-					</p>
-				)}
-			</>
-		);
-	}
-	const pct = Math.max(0, Math.min(100, (Math.abs(props.gr.grDb) / grScaleDb) * 100));
-	const upwardGainDb =
-		typeof props.gr.upwardGainDb === 'number' && Number.isFinite(props.gr.upwardGainDb)
-			? props.gr.upwardGainDb
-			: null;
-	const upwardPct = upwardGainDb == null ? 0 : Math.max(0, Math.min(100, (upwardGainDb / 18) * 100));
-	return (
-		<>
-			{props.showUpwardGain &&
-				(upwardGainDb == null ? (
-					<p className={styles.note} role="status">
-						アップワードゲイン: —（エンジン未報告）
-					</p>
-				) : (
-					<div className={styles.row} role="status">
-						<span>
-							アップワードゲイン: {upwardGainDb >= 0 ? '+' : ''}
-							{upwardGainDb.toFixed(1)} dB
-						</span>
-						<span
-							className={styles.meterTrack}
-							role="meter"
-							aria-label={`アップワードゲイン ${upwardGainDb.toFixed(1)} dB`}
-							aria-valuemin={0}
-							aria-valuemax={18}
-							aria-valuenow={Math.round(upwardGainDb)}
-						>
-							<span className={styles.upwardFill} style={{width: `${upwardPct}%`}} />
-						</span>
-					</div>
-				))}
-			<div className={styles.row} role="status">
-				<span>
-					{grLabel}: {props.gr.grDb.toFixed(1)} dB
-				</span>
-				<span
-					className={styles.meterTrack}
-					role="meter"
-					aria-label={`${grLabel} ${props.gr.grDb.toFixed(1)} dB`}
-						aria-valuemin={-grScaleDb}
-					aria-valuemax={0}
-					aria-valuenow={Math.round(props.gr.grDb)}
-				>
-					<span className={styles.grFill} style={{width: `${pct}%`}} />
-				</span>
-			</div>
-			{props.showClip && (
-				<p className={props.gr.clip ? styles.clipOn : styles.clipOff} role="status">
-					クリップ: {props.gr.clip ? 'あり' : 'なし'}（アップワードゲイン・{grLabel}とは別の表示）
-				</p>
-			)}
-		</>
-	);
-}
-
-// RBJ Audio EQ Cookbook biquads (normalized a0 = 1). The response curve is
-// computed from these same coefficients, never a separate approximation.
-interface BiquadCoeffs {
-	b0: number;
-	b1: number;
-	b2: number;
-	a1: number;
-	a2: number;
-}
-
-function rbjBiquad(
-	type: 'highpass' | 'lowpass' | 'peaking',
-	freqHz: number,
-	q: number,
-	gainDb: number,
-	sampleRate: number,
-): BiquadCoeffs {
-	const freq = Math.min(Math.max(freqHz, 10), sampleRate * 0.49);
-	const safeQ = Math.min(Math.max(q, 0.1), 18);
-	const w = (2 * Math.PI * freq) / sampleRate;
-	const cosW = Math.cos(w);
-	const alpha = Math.sin(w) / (2 * safeQ);
-	const a = Math.pow(10, gainDb / 40);
-	let b0 = 1;
-	let b1 = 0;
-	let b2 = 0;
-	let a0 = 1;
-	let a1 = 0;
-	let a2 = 0;
-	if (type === 'highpass') {
-		b0 = (1 + cosW) / 2;
-		b1 = -(1 + cosW);
-		b2 = (1 + cosW) / 2;
-		a0 = 1 + alpha;
-		a1 = -2 * cosW;
-		a2 = 1 - alpha;
-	} else if (type === 'lowpass') {
-		b0 = (1 - cosW) / 2;
-		b1 = 1 - cosW;
-		b2 = (1 - cosW) / 2;
-		a0 = 1 + alpha;
-		a1 = -2 * cosW;
-		a2 = 1 - alpha;
-	} else if (type === 'peaking') {
-		b0 = 1 + alpha * a;
-		b1 = -2 * cosW;
-		b2 = 1 - alpha * a;
-		a0 = 1 + alpha / a;
-		a1 = -2 * cosW;
-		a2 = 1 - alpha / a;
-	}
-	return {b0: b0 / a0, b1: b1 / a0, b2: b2 / a0, a1: a1 / a0, a2: a2 / a0};
-}
-
-function biquadResponseDb(coeffs: BiquadCoeffs, freqHz: number, sampleRate: number): number {
-	const w = (2 * Math.PI * freqHz) / sampleRate;
-	const cos1 = Math.cos(w);
-	const sin1 = Math.sin(w);
-	const cos2 = Math.cos(2 * w);
-	const sin2 = Math.sin(2 * w);
-	const numRe = coeffs.b0 + coeffs.b1 * cos1 + coeffs.b2 * cos2;
-	const numIm = -(coeffs.b1 * sin1 + coeffs.b2 * sin2);
-	const denRe = 1 + coeffs.a1 * cos1 + coeffs.a2 * cos2;
-	const denIm = -(coeffs.a1 * sin1 + coeffs.a2 * sin2);
-	const magnitude = Math.sqrt((numRe * numRe + numIm * numIm) / Math.max(denRe * denRe + denIm * denIm, 1e-18));
-	return 20 * Math.log10(Math.max(magnitude, 1e-9));
-}
-
-/** Combined EQ response curve (log frequency 20 Hz-20 kHz, dB grid). */
-function BuiltinEqCurve(props: {
-	params: Record<string, number | boolean>;
-	sampleRate: number;
-}): React.ReactElement {
-	const params = props.params;
-	const sampleRate = props.sampleRate > 0 ? props.sampleRate : 48000;
-	const sections: Array<BiquadCoeffs> = [];
-	const sectionDefaults = [
-		{type: 0, enabled: false, freq: 80},
-		{type: 1, enabled: true, freq: 1000},
-		{type: 2, enabled: false, freq: 18000},
-	] as const;
-	for (let section = 1; section <= 3; section += 1) {
-		const defaults = sectionDefaults[section - 1] as (typeof sectionDefaults)[number];
-		if (!builtinBool(params, `section${section}Enabled`, defaults.enabled)) continue;
-		const typeRaw = Math.round(builtinNum(params, `section${section}Type`, defaults.type));
-		const type = typeRaw === 0 || typeRaw === 1 || typeRaw === 2 ? typeRaw : defaults.type;
-		const freq = builtinNum(params, `section${section}Freq`, defaults.freq);
-		const q = builtinNum(params, `section${section}Q`, 0.707);
-		const gainDb = type === 1 ? builtinNum(params, `section${section}GainDb`, 0) : 0;
-		const stages = type !== 1 && builtinNum(params, `section${section}Slope`, 12) >= 24 ? 2 : 1;
-		const rbjType = type === 0 ? 'highpass' : type === 2 ? 'lowpass' : 'peaking';
-		for (let stage = 0; stage < stages; stage += 1) {
-			sections.push(rbjBiquad(rbjType, freq, q, gainDb, sampleRate));
-		}
-	}
-	const trimDb = builtinNum(params, 'outputTrimDb', 0);
-	const width = 640;
-	const height = 220;
-	const left = 44;
-	const right = 12;
-	const top = 10;
-	const bottom = 26;
-	const dbMax = 30;
-	const xFor = (freq: number) =>
-		left + ((Math.log10(freq) - Math.log10(20)) / (Math.log10(20000) - Math.log10(20))) * (width - left - right);
-	const yFor = (db: number) =>
-		top + ((dbMax - Math.max(-dbMax, Math.min(dbMax, db))) / (2 * dbMax)) * (height - top - bottom);
-	const points: Array<string> = [];
-	for (let i = 0; i <= 160; i += 1) {
-		const freq = 20 * Math.pow(1000, i / 160);
-		let db = trimDb;
-		for (const section of sections) db += biquadResponseDb(section, freq, sampleRate);
-		points.push(`${xFor(freq).toFixed(1)},${yFor(db).toFixed(1)}`);
-	}
-	const freqGrid = [20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000];
-	const dbGrid = [-24, -12, 0, 12, 24];
-	return (
-		<svg
-			className={styles.eqCurve}
-			viewBox={`0 0 ${width} ${height}`}
-			role="img"
-			aria-label={`内蔵EQ 周波数応答カーブ（出力トリム ${trimDb.toFixed(1)} dB）`}
-		>
-			{dbGrid.map((db) => (
-				<g key={`db-${db}`}>
-					<line
-						x1={left}
-						x2={width - right}
-						y1={yFor(db)}
-						y2={yFor(db)}
-						stroke="currentColor"
-						strokeOpacity={db === 0 ? 0.55 : 0.18}
-					/>
-					<text x={left - 6} y={yFor(db) + 4} textAnchor="end" fontSize="11" fill="currentColor">
-						{db > 0 ? `+${db}` : db}
-					</text>
-				</g>
-			))}
-			{freqGrid.map((freq) => (
-				<g key={`hz-${freq}`}>
-					<line
-						x1={xFor(freq)}
-						x2={xFor(freq)}
-						y1={top}
-						y2={height - bottom}
-						stroke="currentColor"
-						strokeOpacity={0.12}
-					/>
-					<text x={xFor(freq)} y={height - 8} textAnchor="middle" fontSize="11" fill="currentColor">
-						{freq >= 1000 ? `${freq / 1000}k` : freq}
-					</text>
-				</g>
-			))}
-			<polyline
-				points={points.join(' ')}
-				fill="none"
-				strokeWidth="2"
-				style={{stroke: 'var(--accent-info)'}}
-			/>
-		</svg>
-	);
-}
-
-/** Inline editor for one built-in slot; writes via the shared update() path. */
-function BuiltinEditor(props: {
-	kind: BuiltinKind;
-	params: Record<string, number | boolean>;
-	sampleRate: number;
-	gr?: BuiltinGr;
-	bypassed?: boolean;
-	onParam: (key: string, value: number | boolean) => void;
-}): React.ReactElement {
-	const params = props.params;
-	const num = (key: string, fallback: number) => builtinNum(params, key, fallback);
-	const bool = (key: string, fallback: boolean) => builtinBool(params, key, fallback);
-	const set = props.onParam;
-	if (props.kind === 'eq') {
-		const sectionDefaults = [
-			{type: 0, enabled: false, freq: 80},
-			{type: 1, enabled: true, freq: 1000},
-			{type: 2, enabled: false, freq: 18000},
-		] as const;
-		return (
-			<div className={styles.builtinEditor}>
-				<BuiltinEqCurve params={params} sampleRate={props.sampleRate} />
-				{[1, 2, 3].map((section) => {
-					const defaults = sectionDefaults[section - 1] as (typeof sectionDefaults)[number];
-					const typeRaw = Math.round(num(`section${section}Type`, defaults.type));
-					const type = typeRaw === 0 || typeRaw === 1 || typeRaw === 2 ? typeRaw : defaults.type;
-					const enabled = bool(`section${section}Enabled`, defaults.enabled);
-					return (
-						<div key={section} className={styles.builtinSection}>
-							<div className={styles.row}>
-								<Check
-									label={`セクション${section} 有効`}
-									checked={enabled}
-									onChange={(v) => set(`section${section}Enabled`, v)}
-								/>
-								<label className={styles.label}>
-									{`セクション${section} タイプ`}
-									<select
-										className={styles.select}
-										value={type}
-										disabled={!enabled}
-										onChange={(e) => set(`section${section}Type`, Number(e.target.value))}
-									>
-										<option value={0}>HP（ハイパス）</option>
-										<option value={1}>ピーキング</option>
-										<option value={2}>LP（ローパス）</option>
-									</select>
-								</label>
-							</div>
-							<NumField
-								label={`セクション${section} 周波数 Hz`}
-								value={num(`section${section}Freq`, defaults.freq)}
-								min={20}
-								max={20000}
-								step={10}
-								disabled={!enabled}
-								onChange={(v) => set(`section${section}Freq`, v)}
-							/>
-							{type === 1 && (
-								<RangeField
-									label={`セクション${section} ゲイン dB`}
-									value={num(`section${section}GainDb`, 0)}
-									min={-15}
-									max={15}
-									step={0.1}
-									valueLabel={`${num(`section${section}GainDb`, 0).toFixed(1)} dB`}
-									disabled={!enabled}
-									onChange={(v) => set(`section${section}GainDb`, v)}
-								/>
-							)}
-							<RangeField
-								label={`セクション${section} Q`}
-								value={num(`section${section}Q`, 0.707)}
-								min={0.3}
-								max={10}
-								step={0.01}
-								valueLabel={num(`section${section}Q`, 0.707).toFixed(2)}
-								disabled={!enabled}
-								onChange={(v) => set(`section${section}Q`, v)}
-							/>
-							{type !== 1 && (
-								<label className={styles.label}>
-									{`セクション${section} 傾斜 dB/oct`}
-									<select
-										className={styles.select}
-										value={num(`section${section}Slope`, 12) >= 24 ? 24 : 12}
-										disabled={!enabled}
-										onChange={(e) => set(`section${section}Slope`, Number(e.target.value))}
-									>
-										<option value={12}>12</option>
-										<option value={24}>24</option>
-									</select>
-								</label>
-							)}
-						</div>
-					);
-				})}
-				<RangeField
-					label="出力トリム dB"
-					value={num('outputTrimDb', 0)}
-					min={-12}
-					max={12}
-					step={0.1}
-					valueLabel={`${num('outputTrimDb', 0).toFixed(1)} dB`}
-					onChange={(v) => set('outputTrimDb', v)}
-				/>
-			</div>
-		);
-	}
-	if (props.kind === 'gate') {
-		const rangeDb = num('rangeDb', -60);
-		// Open/GR come from the engine builtinGr report: grDb is the current
-		// gate gain (0 dB = open, rangeDb = closed). Prefer an explicit
-		// gateOpen flag when reported; otherwise derive from grDb.
-		const gateState =
-			props.bypassed === true
-				? 'バイパス中'
-				: props.gr == null
-					? '開閉: —（エンジン未報告）'
-					: props.gr.gateOpen != null
-						? props.gr.gateOpen
-							? '開'
-							: '閉'
-						: props.gr.grDb > -0.5
-							? '開'
-							: props.gr.grDb <= rangeDb + 0.5
-								? '閉'
-								: '開閉中';
-		return (
-			<div className={styles.builtinEditor}>
-				<Note>
-					内蔵ゲートは直接入力（声）専用チェーンのインサートです（DAW共有／アプリ音声／バス／マスターにはかかりません）。チェーン内の任意の位置に置け、複数段も使えます。しきい値はこの段の入力レベル基準です（フェーダーや出力プリアンプの影響を受けません）。
-				</Note>
-				<p className={styles.note} role="status">
-					ゲート状態: {gateState}
-					{props.gr != null && props.bypassed !== true ? `（GR ${props.gr.grDb.toFixed(1)} dB）` : ''}
-				</p>
-				<RangeField label="しきい値 dB" value={num('thresholdDb', -45)} min={-90} max={0} step={0.5} valueLabel={`${num('thresholdDb', -45).toFixed(1)} dB`} onChange={(v) => set('thresholdDb', v)} />
-				<NumField label="アタック ms" value={num('attackMs', 2)} min={0.1} max={500} step={0.1} onChange={(v) => set('attackMs', v)} />
-				<NumField label="ホールド ms" value={num('holdMs', 100)} min={0} max={2000} step={10} onChange={(v) => set('holdMs', v)} />
-				<NumField label="リリース ms" value={num('releaseMs', 150)} min={1} max={2000} step={10} onChange={(v) => set('releaseMs', v)} />
-				<RangeField label="レンジ dB（閉じた時の減衰量）" value={rangeDb} min={-90} max={0} step={1} valueLabel={`${rangeDb.toFixed(0)} dB`} onChange={(v) => set('rangeDb', v)} />
-				<BuiltinGrMeter gr={props.gr} grLabel="ゲートGR" grScaleDb={Math.max(24, Math.abs(rangeDb))} />
-			</div>
-		);
-	}
-	if (props.kind === 'compressor') {
-		return (
-			<div className={styles.builtinEditor}>
-				<label className={styles.label}>
-					検出方式
-					<select
-						className={styles.select}
-						value={bool('rms', false) ? 'rms' : 'peak'}
-						onChange={(e) => set('rms', e.target.value === 'rms')}
-					>
-						<option value="peak">ピーク</option>
-						<option value="rms">RMS</option>
-					</select>
-				</label>
-				<RangeField label="アタック ms" value={num('attackMs', 10)} min={0.1} max={300} step={0.1} valueLabel={`${num('attackMs', 10).toFixed(1)} ms`} onChange={(v) => set('attackMs', v)} />
-				<RangeField label="リリース ms" value={num('releaseMs', 120)} min={10} max={1000} step={5} valueLabel={`${Math.round(num('releaseMs', 120))} ms`} onChange={(v) => set('releaseMs', v)} />
-				<RangeField label="しきい値 dB" value={num('thresholdDb', -18)} min={-60} max={0} step={0.5} valueLabel={`${num('thresholdDb', -18).toFixed(1)} dB`} onChange={(v) => set('thresholdDb', v)} />
-				<RangeField label="レシオ" value={num('ratio', 3)} min={1} max={20} step={0.1} valueLabel={`${num('ratio', 3).toFixed(1)}:1`} onChange={(v) => set('ratio', v)} />
-				<RangeField label="ニー dB" value={num('kneeDb', 6)} min={0} max={24} step={0.5} valueLabel={`${num('kneeDb', 6).toFixed(1)} dB`} onChange={(v) => set('kneeDb', v)} />
-				<RangeField label="メイクアップ dB" value={num('makeupDb', 0)} min={-12} max={24} step={0.5} valueLabel={`${num('makeupDb', 0).toFixed(1)} dB`} onChange={(v) => set('makeupDb', v)} />
-				<BuiltinGrMeter gr={props.gr} />
-			</div>
-		);
-	}
-	return (
-		<div className={styles.builtinEditor}>
-			<Note>
-				アップワード圧縮: アップワードしきい値より小さい音だけを持ち上げ、ピーク（最大音量）は上げません。シーリングを超える部分はリミッターが抑えます。
-			</Note>
-			<RangeField label="シーリング dBFS" value={num('ceilingDb', -1)} min={-12} max={0} step={0.1} valueLabel={`${num('ceilingDb', -1).toFixed(1)} dBFS`} onChange={(v) => set('ceilingDb', v)} />
-			<RangeField label="リミッターしきい値 dB" value={num('thresholdDb', -3)} min={-24} max={0} step={0.1} valueLabel={`${num('thresholdDb', -3).toFixed(1)} dB`} onChange={(v) => set('thresholdDb', v)} />
-			<RangeField label="リミッターリリース ms" value={num('releaseMs', 100)} min={10} max={1000} step={5} valueLabel={`${Math.round(num('releaseMs', 100))} ms`} onChange={(v) => set('releaseMs', v)} />
-			<RangeField label="アップワードしきい値 dB" value={num('upwardThresholdDb', -24)} min={-60} max={0} step={0.5} valueLabel={`${num('upwardThresholdDb', -24).toFixed(1)} dB`} onChange={(v) => set('upwardThresholdDb', v)} />
-			<RangeField label="最大ブースト dB" value={num('upwardMaxBoostDb', 0)} min={0} max={18} step={0.5} valueLabel={`${num('upwardMaxBoostDb', 0).toFixed(1)} dB（0〜18 dB）`} onChange={(v) => set('upwardMaxBoostDb', v)} />
-			<Note>最大ブースト 0 dB = 通常の保護用リミッター（持ち上げなし）。</Note>
-			<RangeField label="アップワードアタック ms" value={num('upwardAttackMs', 100)} min={1} max={1000} step={1} valueLabel={`${Math.round(num('upwardAttackMs', 100))} ms`} onChange={(v) => set('upwardAttackMs', v)} />
-			<RangeField label="アップワードリリース ms" value={num('upwardReleaseMs', 300)} min={10} max={2000} step={5} valueLabel={`${Math.round(num('upwardReleaseMs', 300))} ms`} onChange={(v) => set('upwardReleaseMs', v)} />
-			<Note>
-				持ち上げ量には最大ブーストの上限があるため、無音やノイズフロアが際限なく大きくなることはありません（上限までは持ち上がる場合があります）。
-			</Note>
-			<BuiltinGrMeter gr={props.gr} grLabel="リミットGR" showUpwardGain showClip />
-		</div>
-	);
-}
-
 type SectionMessage = {text: string; ok: boolean};
 
 export default function StudioTab(props: {embedded?: boolean} = {}): React.ReactElement {
@@ -1195,54 +657,6 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 	const [dropSlotIndex, setDropSlotIndex] = useState<number | null>(null);
 	// Scenes
 	const [newSceneName, setNewSceneName] = useState('');
-	// Capture sharing (画面/ウィンドウ/アプリ/カメラ/範囲/シーン) + audio share
-	const [captureTab, setCaptureTab] = useState<'screen' | 'window' | 'app' | 'camera' | 'region' | 'scene'>('screen');
-	const [captureSources, setCaptureSources] = useState<Array<{id: string; name: string; thumbnailDataUrl?: string; nativeWidth?: number; nativeHeight?: number; isOwnWindow?: boolean}>>([]);
-	const [captureCameras, setCaptureCameras] = useState<Array<{deviceId: string; label: string}>>([]);
-	const [captureSelected, setCaptureSelected] = useState<string>('');
-	const [captureStatus, setCaptureStatus] = useState('未取得');
-	const [captureBusy, setCaptureBusy] = useState(false);
-	const refreshCaptureSources = useCallback(async () => {
-		setCaptureBusy(true);
-		try {
-			const {loadScreenShareDesktopSources} = await import('@app/features/voice/components/modals/screen_share_picker_modal/DesktopSourceLoader');
-			const sources = await loadScreenShareDesktopSources({force: true});
-			setCaptureSources(sources);
-			const devices = await navigator.mediaDevices.enumerateDevices().catch(() => []);
-			setCaptureCameras(devices.filter((d) => d.kind === 'videoinput').map((d, i) => ({deviceId: d.deviceId, label: d.label || `カメラ ${i + 1}`})));
-			setCaptureStatus(`画面 ${sources.filter((s) => s.id.startsWith('screen:')).length} / ウィンドウ ${sources.filter((s) => s.id.startsWith('window:')).length}`);
-		} catch (error) {
-			setCaptureStatus(`取得失敗: ${error instanceof Error ? error.message : String(error)}`);
-		} finally { setCaptureBusy(false); }
-	}, []);
-	useEffect(() => { void refreshCaptureSources(); }, [refreshCaptureSources]);
-	const startCaptureShare = useCallback(async () => {
-		setCaptureBusy(true);
-		try {
-			const flow = await import('@app/features/voice/utils/ScreenShareStartFlow');
-			let ok = false;
-			if (captureTab === 'camera') {
-				if (!captureSelected) { setCaptureStatus('カメラを選択してください'); return; }
-				ok = await flow.startConfiguredDeviceScreenShare(captureSelected);
-			} else {
-				const source = captureSources.find((s) => s.id === captureSelected);
-				if (!source) { setCaptureStatus('取り込み元を選択してください'); return; }
-				ok = await flow.startConfiguredDisplayScreenShare(source.id, {
-					sourceDimensions: source.nativeWidth && source.nativeHeight ? {width: source.nativeWidth, height: source.nativeHeight} : undefined,
-					preferredDisplaySurface: source.id.startsWith('window:') ? 'window' : 'monitor',
-					isOwnWindow: source.isOwnWindow === true,
-				});
-			}
-			setCaptureStatus(ok ? '● 共有中' : '開始できませんでした（通話接続中か確認）');
-		} catch (error) {
-			setCaptureStatus(`開始失敗: ${error instanceof Error ? error.message : String(error)}`);
-		} finally { setCaptureBusy(false); }
-	}, [captureTab, captureSelected, captureSources]);
-	const stopCaptureShare = useCallback(async () => {
-		const {stopActiveScreenShare} = await import('@app/features/voice/components/ActiveScreenShareMenu');
-		await stopActiveScreenShare().catch(() => undefined);
-		setCaptureStatus('停止');
-	}, []);
 	// Call test panel
 	const [activity, setActivity] = useState({inCall: false, liveSharing: false, discordSending: false});
 	const [powerText, setPowerText] = useState('');
@@ -1912,19 +1326,6 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 		}
 	};
 
-	const saveSettings = async (): Promise<void> => {
-		const next = structuredClone(profile);
-		next.voiceFx.bypassed = next.settings.voiceFxBypassed;
-		next.voiceFx.dryWet = next.settings.voiceFxDryWet;
-		// The gate is a built-in insert (builtinKind 'gate') in the chain,
-		// not a fixed strip processor; never resurrect the legacy entry.
-		next.voiceFx.processors = [];
-		next.dawShare.channelPair = [next.settings.dawChannelPairStart, next.settings.dawChannelPairStart + 1];
-		next.discord.gainDb = next.settings.discordGainDb;
-		setProfile(next);
-		await saveProfileNow('settings', next);
-	};
-
 	const resetSettings = async (): Promise<void> => {
 		if (!window.confirm('設定を初期化しますか？（Ctrl+Zで戻せます）')) return;
 		update((next) => {
@@ -1992,47 +1393,6 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 				.includes(query);
 		});
 	const vst3SlotCount = profile.voiceFx.vst3Slots.filter((slot) => slot.empty !== true).length;
-	const addBuiltinInsert = (kind: BuiltinKind): void => {
-		if (vst3SlotCount >= 16) {
-			setMsg('vst3', '最大16段までです。', false);
-			return;
-		}
-		update((draft) => {
-			if (draft.voiceFx.vst3Slots.filter((slot) => slot.empty !== true).length >= 16) return;
-			const newSlot = {
-				id: `slot-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-				classId: null,
-				name: BUILTIN_NAMES[kind],
-				path: '',
-				enabled: true,
-				bypassed: false,
-				stateBase64: null,
-				builtinKind: kind,
-				builtinParams: builtinDefaults(kind),
-			};
-			const emptyAt = draft.voiceFx.vst3Slots.findIndex((slot) => slot.empty === true);
-			if (emptyAt >= 0) draft.voiceFx.vst3Slots[emptyAt] = newSlot;
-			else draft.voiceFx.vst3Slots.push(newSlot);
-		});
-	};
-	// Reorder moves the whole slot object, so built-in params / VST3 state
-	// are preserved exactly; the autosave reconfigures the engine, which
-	// recalculates and re-reports the total latency (built-ins are 0 ms).
-	const moveSlot = (from: number, to: number): void => {
-		const count = profile.voiceFx.vst3Slots.length;
-		const target = Math.max(0, Math.min(count - 1, to));
-		if (from === target || from < 0 || from >= count) return;
-		update((draft) => {
-			const slots = draft.voiceFx.vst3Slots;
-			const clamped = Math.max(0, Math.min(slots.length - 1, target));
-			if (from === clamped || from >= slots.length) return;
-			const moved = slots[from]!;
-			slots[from] = slots[clamped]!;
-			slots[clamped] = moved;
-			while (slots.length > 0 && slots[slots.length - 1]?.empty === true) slots.pop();
-		});
-		setMsg('vst3', '直接入力（声）専用インサートを並び替えました。パラメータは保持され、合計レイテンシは再計算されます（内蔵は0ms）。');
-	};
 	const pluginWarnAbove = TIER_TABLE[displayedTier].pluginWarnAbove;
 	const onTierSelectionChange = (value: QualityTierSetting): void => {
 		loadCountersRef.current = {hot: 0, clear: 0};
@@ -2279,43 +1639,10 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 				</Section>
 
 								<Section id="studio-screen-share" title="画面共有" defaultOpen>
-					<Note>取り込み式共有: 画面／ウィンドウ／アプリ／カメラ／範囲／シーンから選んで開始します。通話中は通話画面の画面共有ボタンでも同じピッカーが開きます。アプリ音声は下のトグルで連動し、オーディオ共有は画面共有とは別枠で単独開始できます。</Note>
-					<div className={styles.row} role="tablist" aria-label="取り込み種別">
-						{([['screen','画面'],['window','ウィンドウ'],['app','アプリ'],['camera','カメラ'],['region','範囲'],['scene','シーン']] as const).map(([key,label]) => (
-							<Btn key={key} ariaLabel={label} onClick={() => { setCaptureTab(key); setCaptureSelected(''); if (key === 'region') setSetting('screenShareRegionEnabled', true); }}>{captureTab === key ? `● ${label}` : label}</Btn>
-						))}
-						<Btn disabled={captureBusy} onClick={() => void refreshCaptureSources()}>更新</Btn>
-						<span role="status">{captureStatus}</span>
-					</div>
-					{captureTab === 'camera' ? (
-						<div className={styles.row}>
-							{captureCameras.length === 0 ? <Note>カメラなし</Note> : captureCameras.map((cam) => (
-								<Btn key={cam.deviceId} onClick={() => setCaptureSelected(cam.deviceId)}>{captureSelected === cam.deviceId ? `● ${cam.label}` : cam.label}</Btn>
-							))}
-						</div>
-					) : captureTab === 'scene' ? (
-						<div className={styles.row}>
-							{profile.scenes.length === 0 ? <Note>シーンなし（下のシーンで作成）</Note> : profile.scenes.map((scene) => (
-								<Btn key={scene.id} onClick={() => update((draft) => { draft.activeSceneId = scene.id; draft.settings.screenShareSceneSource = true; })}>{profile.activeSceneId === scene.id ? `● ${scene.name}` : scene.name}</Btn>
-							))}
-						</div>
-					) : (
-						<div className={styles.row}>
-							{captureSources.filter((s) => captureTab === 'screen' || captureTab === 'region' ? s.id.startsWith('screen:') : s.id.startsWith('window:')).slice(0, 24).map((source) => (
-								<button key={source.id} type="button" className={styles.card} aria-pressed={captureSelected === source.id} title={source.name} onClick={() => setCaptureSelected(source.id)}>
-									{source.thumbnailDataUrl ? <img src={source.thumbnailDataUrl} alt="" style={{width: 160, height: 90, objectFit: 'cover', display: 'block'}} /> : null}
-									<span>{captureSelected === source.id ? '● ' : ''}{source.name}</span>
-								</button>
-							))}
-						</div>
-					)}
-					{captureSelected && captureTab !== 'camera' && captureTab !== 'scene' && (() => { const sel = captureSources.find((s) => s.id === captureSelected); return sel?.thumbnailDataUrl ? <img src={sel.thumbnailDataUrl} alt={sel.name} style={{maxWidth: 480, width: '100%', display: 'block'}} /> : null; })()}
+					<Note>開始・切替・停止は画面共有ピッカー（通話バーの画面共有、カメラ・範囲・シーン・オーディオ共有も同じピッカー）に一本化しています。ここでは範囲とオーディオ共有先などの設定だけを管理します。通常の画面共有画質は上のビデオ設定が正です。</Note>
 					<div className={styles.row}>
-						<Btn big disabled={captureBusy || captureTab === 'scene'} title={captureTab === 'scene' ? 'シーン合成publishは未配線: シーン選択のみ保存' : undefined} onClick={() => void startCaptureShare()}>共有開始</Btn>
-						<Btn disabled={captureBusy} onClick={() => void stopCaptureShare()}>停止</Btn>
-						<Btn onClick={() => { void import('@app/features/voice/components/modals/ScreenSharePickerModal').then((m) => m.openScreenSharePickerModal()); }}>ピッカー</Btn>
+						<Btn big onClick={() => { void import('@app/features/voice/components/modals/ScreenSharePickerModal').then((m) => m.openScreenSharePickerModal()); }}>画面共有ピッカーを開く</Btn>
 					</div>
-					<Check label="アプリケーション音声を取り込む" checked={settings.screenShareAppAudio ?? true} onChange={(v) => setSetting('screenShareAppAudio', v)} />
 					<Check label="範囲取り込み（リージョンクロップ）を有効化" checked={settings.screenShareRegionEnabled ?? false} onChange={(v) => setSetting('screenShareRegionEnabled', v)} />
 					<div className={styles.row}>
 						<Btn onClick={() => { setSetting('screenShareRegionWidth', 1920); setSetting('screenShareRegionHeight', 1080); }}>プリセット 1920×1080</Btn>
@@ -2377,7 +1704,6 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 					/>
 					<Note>内蔵インサート（ゲート／EQ／コンプレッサー／リミッターの4種）は直接入力（声）専用で、下の直接入力（声）専用インサートチェーンで追加・編集できます（レイテンシ0、スキャン不要）。DAW共有／アプリ音声／バス／マスター用の処理設定はありません。プリセットは入出力プリアンプを含むストリップ設定を保存します。</Note>
 					<div className={styles.row}>
-						<Btn onClick={() => void saveProfileNow('mixer')}>ミキサーを保存（即時反映）</Btn>
 						<Btn
 							onClick={() => {
 								if (!window.confirm('ミキサーを初期化しますか？レベル/パン/ミュート/ソロ/OFF/プリアンプを既定に戻します（名前・色・並び順・ルーティング・インサートは保持、Ctrl+Zで戻せます）')) return;
@@ -2456,6 +1782,14 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 						</Btn>
 					</div>
 					{msg('mixer')}
+					<Note>
+						この全体バイパス／Dry・Wetも直接入力（声）専用で、DAW共有／アプリ音声／バス／マスターには影響しません（処理自体がありません）。ゲートは常設段ではなく、直接入力専用チェーンへ追加する内蔵ゲートです。上の直接入力（声）専用インサートチェーンで「＋ 内蔵ゲートを追加」し、ドラッグ／↑↓／Alt+↑↓で任意の位置へ並び替えてください。しきい値・アタック・ホールド・リリース・レンジは各内蔵ゲート段のインラインエディタで個別に設定でき、開閉とGRもそこで表示されます。内蔵ゲート／EQ／コンプレッサー／リミッターはすべて「内蔵」表示でVST3ではなく、レイテンシは0です。
+					</Note>
+					<Check
+						label="直接入力専用インサートチェーン全体をバイパス"
+						checked={settings.voiceFxBypassed}
+						onChange={(v) => update((draft) => { draft.settings.voiceFxBypassed = v; draft.voiceFx.bypassed = v; })}
+					/>
 				</Section>
 
 				<Section id="studio-vst3" title="プラグイン読み込み">
@@ -2587,12 +1921,11 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 						>
 							ブラックリストを解除
 						</Btn>
-						<Btn onClick={() => void saveProfileNow('vst3')}>保存</Btn>
 					</div>
 					{msg('vst3')}
 				</Section>
 
-				<Section title="ルーティング">
+				<Section id="studio-routing" title="ルーティング">
 					<Note>
 						単一ユーザーの複数トラック／複数接続を活用し、入力ごとに個別トラックとして割り当てられます。出力（出力デバイスのループバック／アプリ出力／バス出力）を入力として割り当てることは正規の使い方で、出力であることを理由に拒否されません。実際にフィードバック循環になる割当だけ、経路を表示して警告し、実効ゲインを-12dBに制限します。割当自体は保持され自動無効化されません（止める場合はワンクリックでミュート）。自アプリ再生音のキャプチャ除外は維持されます。
 					</Note>
@@ -2604,32 +1937,6 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 								ワンクリックでミュート
 							</Btn>
 						</p>
-					))}
-					{profile.buses.map((bus, i) => (
-						<div key={bus.id} className={styles.row}>
-							<RangeField
-								label={`バス「${bus.name}」マスター dB`}
-								value={bus.gainDb}
-								min={-60}
-								max={12}
-								step={0.5}
-								valueLabel={`${bus.gainDb}`}
-								onChange={(v) =>
-									update((draft) => {
-										draft.buses[i]!.gainDb = v;
-									})
-								}
-							/>
-							<Check
-								label="ミュート"
-								checked={bus.muted}
-								onChange={(v) =>
-									update((draft) => {
-										draft.buses[i]!.muted = v;
-									})
-								}
-							/>
-						</div>
 					))}
 					<div className={styles.matrixWrap}>
 						<table className={styles.matrix}>
@@ -2707,13 +2014,12 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 						</div>
 					))}
 					<div className={styles.row}>
-						<Btn onClick={() => void saveProfileNow('matrix')}>マトリクスを保存（即時反映）</Btn>
 					</div>
 					{msg('matrix')}
 				</Section>
 
-				<Section title="共有インプット">
-					<Note>入力毎の種別・デバイス・チャンネルペア・ゲイン・パン・モノ/ステレオ・無音しきい値・レイテンシ補正・共有先。</Note>
+				<Section id="studio-shared-inputs" title="共有インプット">
+					<Note>入力毎のモノ/ステレオ。レイテンシ補正・無音しきい値・DAWチャンネルペアはエンジンが読む全体値が正で、トラック割当節にあります（入力毎の旧項目は未配線のため削除）。共有先はルーティングが正です。</Note>
 					<div className={styles.row}>
 						<Btn onClick={() => void rescanDevices()}>デバイス再スキャン</Btn>
 					</div>
@@ -2729,55 +2035,15 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 								<Note>
 									{src.kind} / {src.deviceId || 'デバイス未選択'}
 								</Note>
-								<NumField
-									label="チャンネルペア開始"
-									value={src.channelPairStart ?? 0}
-									min={0}
-									max={62}
-									step={2}
-									onChange={(v) => patchSource({channelPairStart: v})}
-								/>
 								<Check
 									label="モノラル（外すとステレオ）"
 									checked={src.mono}
 									onChange={(v) => patchSource({mono: v})}
 								/>
-								<NumField
-									label="無音警告しきい値 dB"
-									value={src.silenceThresholdDb ?? -70}
-									min={-90}
-									max={-30}
-									onChange={(v) => patchSource({silenceThresholdDb: v})}
-								/>
-								<NumField
-									label="レイテンシ補正 ms"
-									value={src.latencyCompensationMs ?? 0}
-									min={0}
-									max={1000}
-									onChange={(v) => patchSource({latencyCompensationMs: v})}
-								/>
-								<label className={styles.label}>
-									共有先
-									<select
-										className={styles.select}
-										value={src.shareDestination}
-										onChange={(e) =>
-											patchSource({
-												shareDestination: e.target.value as StudioSource['shareDestination'],
-											})
-										}
-									>
-										<option value="fluxer-mix">Fluxer Mix</option>
-										<option value="discord">Discord</option>
-										<option value="both">両方</option>
-										<option value="none">なし</option>
-									</select>
-								</label>
 							</div>
 						);
 					})}
 					<div className={styles.row}>
-						<Btn onClick={() => void saveProfileNow('inputs')}>共有インプット設定を保存（即時反映）</Btn>
 					</div>
 					{msg('inputs')}
 				</Section>
@@ -2912,82 +2178,8 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 						>
 							シーンを追加
 						</Btn>
-						<Btn onClick={() => void saveProfileNow('scenes')}>シーンを保存</Btn>
 					</div>
 					{msg('scenes')}
-				</Section>
-
-				<Section title="通話テスト">
-					<Note>
-						テスト時は各機能を有効化して動作確認できます。有効化すると電源プランが切り替わり、直接入力（声）専用インサートチェーン（内蔵＋VST3）・DAWキャプチャ・Discord送信がアクティブになります（DAWキャプチャ自体に処理はかかりません）。
-					</Note>
-					<Check
-						label="通話中（直接入力専用インサートチェーン・Voice FX 有効）"
-						checked={activity.inCall}
-						onChange={(v) => void applyActivity({...activity, inCall: v})}
-					/>
-					<Check
-						label="Live共有中（DAWキャプチャ・シーン合成 有効）"
-						checked={activity.liveSharing}
-						onChange={(v) => void applyActivity({...activity, liveSharing: v})}
-					/>
-					<Check
-						label="Discord送信中（Botアダプタ 有効）"
-						checked={activity.discordSending}
-						onChange={(v) => void applyActivity({...activity, discordSending: v})}
-					/>
-					<div className={styles.row}>
-						<Btn
-							onClick={() => void applyActivity({inCall: true, liveSharing: true, discordSending: true})}
-						>
-							全機能を有効化
-						</Btn>
-						<Btn
-							onClick={() =>
-								void applyActivity({inCall: false, liveSharing: false, discordSending: false})
-							}
-						>
-							全て無効化（通話外・低CPU）
-						</Btn>
-						<Btn onClick={() => void playLeftRightTones()}>左右テストトーン再生（L→R）</Btn>
-					</div>
-					{powerText && <Note>{powerText}</Note>}
-				</Section>
-
-				<Section title="音声・配信">
-					<Note>サンプルレートはデバイス追従（内部48kHzステレオ）。入力・出力デバイスと音量は上の音声設定が正です。</Note>
-					<Check
-						label="声（モノ）とMix（ステレオ）を別トラックで送信"
-						checked={settings.publishSeparateTracks}
-						onChange={(v) => setSetting('publishSeparateTracks', v)}
-					/>
-					<Check
-						label="音楽用高音質プリセット（forceStereo・DTX無効）"
-						checked={settings.musicPreset}
-						onChange={(v) => setSetting('musicPreset', v)}
-					/>
-					<NumField label="レイテンシ補正 ms" value={settings.latencyCompensationMs} min={0} max={1000} onChange={(v) => setSetting('latencyCompensationMs', v)} />
-					<Check
-						label="無音警告（ASIO盲点）を表示"
-						checked={settings.silenceWarningEnabled}
-						onChange={(v) => setSetting('silenceWarningEnabled', v)}
-					/>
-					<NumField label="無音しきい値 dB" value={settings.silenceThresholdDb} min={-90} max={-30} onChange={(v) => setSetting('silenceThresholdDb', v)} />
-					<NumField label="無音警告までの時間 ms" value={settings.silenceWarnAfterMs} min={500} max={30000} step={500} onChange={(v) => setSetting('silenceWarnAfterMs', v)} />
-					<NumField label="電源管理の停止猶予 ms" value={settings.powerGraceMs} min={0} max={60000} step={1000} onChange={(v) => setSetting('powerGraceMs', v)} />
-					<NumField label="メーター fps" value={settings.meterFps} min={0} max={60} onChange={(v) => setSetting('meterFps', v)} />
-					<NumField label="DAW入力チャンネルペア開始番号" value={settings.dawChannelPairStart} min={0} max={62} step={2} onChange={(v) => setSetting('dawChannelPairStart', v)} />
-				</Section>
-
-				<Section title="インサート全体">
-					<Note>
-						この全体バイパス／Dry・Wetも直接入力（声）専用で、DAW共有／アプリ音声／バス／マスターには影響しません（処理自体がありません）。ゲートは常設段ではなく、直接入力専用チェーンへ追加する内蔵ゲートです。上の直接入力（声）専用インサートチェーンで「＋ 内蔵ゲートを追加」し、ドラッグ／↑↓／Alt+↑↓で任意の位置へ並び替えてください。しきい値・アタック・ホールド・リリース・レンジは各内蔵ゲート段のインラインエディタで個別に設定でき、開閉とGRもそこで表示されます。内蔵ゲート／EQ／コンプレッサー／リミッターはすべて「内蔵」表示でVST3ではなく、レイテンシは0です。
-					</Note>
-					<Check
-						label="直接入力専用インサートチェーン全体をバイパス"
-						checked={settings.voiceFxBypassed}
-						onChange={(v) => update((draft) => { draft.settings.voiceFxBypassed = v; draft.voiceFx.bypassed = v; })}
-					/>
 				</Section>
 
 				<Section id="studio-low-spec" title="低スペック">
@@ -3069,11 +2261,8 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 					{msg('low-spec')}
 				</Section>
 
-				<Section id="studio-quality" title="画質">
-					<NumField label="幅 px" value={settings.sceneWidth} min={320} max={3840} step={2} onChange={(v) => setSetting('sceneWidth', v)} />
-					<NumField label="高さ px" value={settings.sceneHeight} min={240} max={2160} step={2} onChange={(v) => setSetting('sceneHeight', v)} />
-					<NumField label="fps" value={settings.sceneFps} min={1} max={60} onChange={(v) => setSetting('sceneFps', v)} />
-					<NumField label="映像ビットレート kbps" value={settings.videoBitrateKbps} min={500} max={20000} step={100} onChange={(v) => setSetting('videoBitrateKbps', v)} />
+				<Section id="studio-quality" title="シーン画質">
+					<Note>シーン合成用の上限です（幅・高さ・fps・映像ビットレートは品質ティアが正で、低スペック節に現在値を表示）。通常の画面共有画質は上のビデオ設定が正です。</Note>
 					<NumField label="音声ビットレート kbps" value={settings.audioBitrateKbps} min={64} max={510} step={16} onChange={(v) => setSetting('audioBitrateKbps', v)} />
 				</Section>
 
@@ -3091,6 +2280,72 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 							<option value="none">集約しない</option>
 						</select>
 					</label>
+					<Note>
+						エコー除去（AEC）は削除済みで常時無効です。自プロセス再生音の除外によるエコーバック防止は維持されます。
+					</Note>
+					<div className={styles.row}>
+						<Btn onClick={() => void resetSettings()}>設定を初期化</Btn>
+					</div>
+					{msg('settings')}
+					<Note>サンプルレートはデバイス追従（内部48kHzステレオ）。入力・出力デバイスと音量は上の音声設定が正です。</Note>
+					<Check
+						label="声（モノ）とMix（ステレオ）を別トラックで送信"
+						checked={settings.publishSeparateTracks}
+						onChange={(v) => setSetting('publishSeparateTracks', v)}
+					/>
+					<Check
+						label="音楽用高音質プリセット（forceStereo・DTX無効）"
+						checked={settings.musicPreset}
+						onChange={(v) => setSetting('musicPreset', v)}
+					/>
+					<Check
+						label="無音警告（ASIO盲点）を表示"
+						checked={settings.silenceWarningEnabled}
+						onChange={(v) => setSetting('silenceWarningEnabled', v)}
+					/>
+					<NumField label="無音警告までの時間 ms" value={settings.silenceWarnAfterMs} min={500} max={30000} step={500} onChange={(v) => setSetting('silenceWarnAfterMs', v)} />
+					<NumField label="電源管理の停止猶予 ms" value={settings.powerGraceMs} min={0} max={60000} step={1000} onChange={(v) => setSetting('powerGraceMs', v)} />
+					<NumField label="レイテンシ補正 ms（全体・エンジン実効）" value={settings.latencyCompensationMs} min={0} max={1000} onChange={(v) => setSetting('latencyCompensationMs', v)} />
+					<NumField label="無音しきい値 dB（全体・エンジン実効）" value={settings.silenceThresholdDb} min={-90} max={-30} onChange={(v) => setSetting('silenceThresholdDb', v)} />
+					<NumField label="DAW入力チャンネルペア開始番号（全体）" value={settings.dawChannelPairStart} min={0} max={62} step={2} onChange={(v) => setSetting('dawChannelPairStart', v)} />
+				</Section>
+
+
+				<Section id="studio-test" title="テスト">
+					<Note>テスト環境が無くても、この画面だけで主要機能を確認できます。</Note>
+					<Note>
+						テスト時は各機能を有効化して動作確認できます。有効化すると電源プランが切り替わり、直接入力（声）専用インサートチェーン（内蔵＋VST3）・DAWキャプチャ・Discord送信がアクティブになります（DAWキャプチャ自体に処理はかかりません）。
+					</Note>
+					<Check
+						label="通話中（直接入力専用インサートチェーン・Voice FX 有効）"
+						checked={activity.inCall}
+						onChange={(v) => void applyActivity({...activity, inCall: v})}
+					/>
+					<Check
+						label="Live共有中（DAWキャプチャ・シーン合成 有効）"
+						checked={activity.liveSharing}
+						onChange={(v) => void applyActivity({...activity, liveSharing: v})}
+					/>
+					<Check
+						label="Discord送信中（Botアダプタ 有効）"
+						checked={activity.discordSending}
+						onChange={(v) => void applyActivity({...activity, discordSending: v})}
+					/>
+					<div className={styles.row}>
+						<Btn
+							onClick={() => void applyActivity({inCall: true, liveSharing: true, discordSending: true})}
+						>
+							全機能を有効化
+						</Btn>
+						<Btn
+							onClick={() =>
+								void applyActivity({inCall: false, liveSharing: false, discordSending: false})
+							}
+						>
+							全て無効化（通話外・低CPU）
+						</Btn>
+					</div>
+					{powerText && <Note>{powerText}</Note>}
 					<NumField label="ステレオ確認 Lトーン Hz" value={settings.stereoTestLeftHz ?? 440} min={50} max={8000} step={10} onChange={(v) => setSetting('stereoTestLeftHz', v)} />
 					<NumField label="ステレオ確認 Rトーン Hz" value={settings.stereoTestRightHz ?? 660} min={50} max={8000} step={10} onChange={(v) => setSetting('stereoTestRightHz', v)} />
 					<RangeField
@@ -3103,19 +2358,6 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 						onChange={(v) => setSetting('stereoTestLevel', v)}
 					/>
 					<NumField label="ステレオ判定 分離しきい値 dB" value={settings.stereoSeparationDb ?? 6} min={1} max={30} onChange={(v) => setSetting('stereoSeparationDb', v)} />
-					<Note>
-						エコー除去（AEC）は削除済みで常時無効です。自プロセス再生音の除外によるエコーバック防止は維持されます。
-					</Note>
-					<div className={styles.row}>
-						<Btn onClick={() => void saveSettings()}>設定を保存（即時反映）</Btn>
-						<Btn onClick={() => void resetSettings()}>設定を初期化</Btn>
-					</div>
-					{msg('settings')}
-				</Section>
-
-
-				<Section id="studio-test" title="テスト">
-					<Note>テスト環境が無くても、この画面だけで主要機能を確認できます。</Note>
 					<div className={styles.row}>
 						<Btn onClick={() => void runSelfTest()}>セルフテストを実行</Btn>
 						<Btn onClick={() => void playLeftRightTones()}>左右トーン確認（L→R）</Btn>
