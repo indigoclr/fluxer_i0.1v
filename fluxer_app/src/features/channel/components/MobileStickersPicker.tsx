@@ -184,11 +184,6 @@ export const MobileStickersPicker = observer(
 				setSearchTerm={setSearchTerm}
 				hoveredSticker={hoveredSticker}
 				inputRef={searchInputRef}
-				selectedRow={-1}
-				selectedColumn={-1}
-				sections={[]}
-				onSelect={() => {}}
-				onSelectionChange={() => {}}
 				data-flx="channel.mobile-stickers-picker.sticker-picker-search-bar"
 			/>
 		);
