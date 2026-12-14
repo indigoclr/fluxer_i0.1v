@@ -193,6 +193,8 @@ interface StudioSettings {
 	detectedHwEncoder?: boolean;
 	machineDetected?: boolean;
 	currentTierReason?: string;
+	pluginEditorAlwaysOnTop?: boolean;
+	pluginEditorPositions?: Record<string, {x: number; y: number}>;
 }
 
 interface MachineInfo {
@@ -277,6 +279,11 @@ interface FoundPlugin {
 	category?: string | null;
 	moduleName?: string;
 	isWaveShell?: boolean;
+	vendor?: string | null;
+	version?: string | null;
+	subCategories?: string | null;
+	sdkVersion?: string | null;
+	authorization?: {status: string; source: string; detail: string; guidance: string};
 	scanError?: string | null;
 	blacklistCandidate?: boolean;
 }
@@ -438,6 +445,8 @@ interface FluxerStudioApi {
 	clearBlacklist(): Promise<{profile: StudioProfile}>;
 	engineStatus(): Promise<EngineStatus>;
 	openEditor(slotId: string): Promise<{ok: boolean; error?: string}>;
+	closeEditor(slotId: string): Promise<{ok: boolean; error?: string}>;
+	focusEditor(slotId: string): Promise<{ok: boolean; error?: string}>;
 	selfTest(): Promise<{checks: Array<{name: string; ok: boolean; detail: string}>}>;
 	machineInfo(): Promise<MachineInfo>;
 	machineLoad(): Promise<MachineLoad>;
@@ -3680,6 +3689,30 @@ export default function StudioTab(): React.ReactElement {
 								})}
 						</select>
 					</div>
+					{(() => { const sel = foundPlugins[foundIndex]; if (sel == null) return null; const auth = sel.authorization; return (
+						<div>
+							<strong>オーソライズ情報: {sel.name}</strong>
+							<Note>メーカー: {sel.vendor || '不明'} / バージョン: {sel.version || '不明'} / 分類: {sel.subCategories || sel.category || '不明'}{sel.sdkVersion ? ` / SDK: ${sel.sdkVersion}` : ''}</Note>
+							<Note>認証状態: {auth?.status ?? 'unknown'}（{auth?.source ?? '未取得'}）</Note>
+							<Note>{auth?.detail ?? ''} {auth?.guidance ?? ''}</Note>
+						</div>); })()}
+					<div className={styles.row}>
+						<label className={styles.label}>
+							<input type="checkbox" checked={profile.settings.pluginEditorAlwaysOnTop === true}
+								onChange={(e) => update((next) => { next.settings.pluginEditorAlwaysOnTop = e.target.checked; }, true)} />
+							プラグインポップアップを常に手前に表示
+						</label>
+					</div>
+					<strong>プラグインポップアップ</strong>
+					{profile.voiceFx.vst3Slots.filter((slot) => slot.builtinKind == null && !slot.empty).map((slot) => (
+						<div key={slot.id} className={styles.row}>
+							<span>{slot.name}</span>
+							<Btn onClick={() => void api.openEditor(slot.id)}>開く</Btn>
+							<Btn onClick={() => void api.focusEditor(slot.id)}>前面へ</Btn>
+							<Btn onClick={() => void api.closeEditor(slot.id)}>閉じる</Btn>
+						</div>
+					))}
+					<Note>複数同時表示可。位置はスロット毎に記憶します。</Note>
 					<Note>
 						{profile.vst3Blacklist?.length
 							? `ブラックリスト: ${profile.vst3Blacklist.join(', ')}`
