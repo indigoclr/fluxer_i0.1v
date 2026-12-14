@@ -14,7 +14,7 @@ import {
 import ParticipantVolume from '@app/features/voice/state/ParticipantVolume';
 import StreamAudioPrefs from '@app/features/voice/state/StreamAudioPrefs';
 import VoiceSettings from '@app/features/voice/state/VoiceSettings';
-import NoiseSuppressionAvailability from '@app/features/voice/utils/noise_suppression/NoiseSuppressionAvailability';
+import VoiceInputRuntime from '@app/features/voice/utils/VoiceInputRuntime';
 import type {Room} from 'livekit-client';
 import {reaction} from 'mobx';
 
@@ -69,7 +69,7 @@ function createVoiceEngineV2AppAudioPreferencesSyncSources(): VoiceEngineV2AppAu
 			VoiceDevicePermissionState,
 			ParticipantVolume,
 			StreamAudioPrefs,
-			NoiseSuppressionAvailability,
+			VoiceInputRuntime,
 			{
 				subscribe: (listener) => reaction(() => [Keybind.transmitMode, Keybind.isPushToMuteEffective()], listener),
 			},
