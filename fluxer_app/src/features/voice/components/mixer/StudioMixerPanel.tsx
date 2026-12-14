@@ -272,6 +272,10 @@ export function setStudioMixerOpen(open: boolean): void {
 	for (const listener of openListeners) listener();
 }
 
+export function isStudioMixerOpen(): boolean {
+	return readMixerOpen();
+}
+
 export function toggleStudioMixer(): void {
 	setStudioMixerOpen(!readMixerOpen());
 }
