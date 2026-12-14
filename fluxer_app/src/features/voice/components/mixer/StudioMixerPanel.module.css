@@ -414,7 +414,7 @@ summary.sectionTitle {
 .bottomArea { flex: none; border-top: 0.0625rem solid var(--mixer-border); }
 .bottomToggle { display: flex; align-items: center; gap: 0.375rem; width: 100%; min-height: 1.75rem; padding: 0.25rem 0.375rem; border: none; background: transparent; color: var(--mixer-text-muted); font: inherit; font-size: 0.75rem; font-weight: 700; cursor: pointer; text-align: start; }
 .bottomToggle:hover { color: var(--mixer-text); background: var(--mixer-hover); }
-.bottomContent { max-height: 16rem; overflow-y: auto; scrollbar-width: thin; padding-bottom: 0.25rem; }
+.bottomContent { max-height: 16rem; overflow-y: auto; scrollbar-width: thin; overscroll-behavior-y: auto; padding-bottom: 0.25rem; }
 
 /* ! warning badge + popover: text only when opened. */
 .warningBadge {
@@ -426,7 +426,7 @@ summary.sectionTitle {
 }
 .warningsPopover {
 	position: absolute; top: 3rem; right: 0.75rem; z-index: 1100;
-	width: min(22rem, calc(100% - 1.5rem)); max-height: 50%; overflow-y: auto;
+	width: min(22rem, calc(100% - 1.5rem)); max-height: 50%; overflow-y: auto; overscroll-behavior-y: auto;
 	padding: 0.625rem; border-radius: 0.75rem;
 	border: 0.0625rem solid var(--background-modifier-accent, rgba(255,255,255,0.16));
 	background: var(--background-primary, #17181c);
