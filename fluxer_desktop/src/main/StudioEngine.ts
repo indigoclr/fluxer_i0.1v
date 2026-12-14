@@ -377,7 +377,7 @@ export class StudioEngine {
 		}
 		this.activity = activity;
 		this.profile = profile;
-		const active = activity.inCall || activity.liveSharing || activity.discordSending || activity.studioUiVisible; // monitor mode
+		const active = activity.inCall || activity.liveSharing || activity.discordSending || activity.studioUiVisible || activity.micTestMonitor === true; // monitor mode
 		if (active) {
 			const wasDesired = this.desiredRunning;
 			this.desiredRunning = true;
