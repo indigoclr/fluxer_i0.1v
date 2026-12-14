@@ -230,7 +230,7 @@ describe('activity power management', () => {
 		expect(plan.vst3Active).toBe(false);
 		expect(plan.voiceFxActive).toBe(false);
 		expect(plan.dawCaptureActive).toBe(false);
-		expect(plan.sceneCompositingActive).toBe(false);
+		expect(plan).not.toHaveProperty('sceneCompositingActive');
 		expect(plan.discordAdapterActive).toBe(false);
 		expect(plan.meterFps).toBe(0);
 	});
