@@ -61,20 +61,8 @@ export const studioSections: ReadonlyArray<SectionDefinition> = [
 	studioSection(
 		'studio-mixer',
 		msg({message: 'ミキサー', comment: 'Studio settings section label.'}),
-		msg({message: '通話ミキサーと共通設定。', comment: 'Settings section description. One-line summary.'}),
+		msg({message: 'ミキサー全体設定と入口。編集はミキサー。', comment: 'Settings section description. One-line summary.'}),
 		['ミキサー', 'mixer', 'フェーダー', 'パン', 'センド', 'send', 'ルーティング', 'プリアンプ'],
-	),
-	studioSection(
-		'studio-routing',
-		msg({message: 'ルーティング', comment: 'Studio settings section label.'}),
-		msg({message: '入力×出力の俯瞰。バス音量はミキサー。', comment: 'Settings section description. One-line summary.'}),
-		['ルーティング', 'routing', 'マトリクス', 'matrix', 'バス', 'bus'],
-	),
-	studioSection(
-		'studio-quality',
-		msg({message: '音声出力', comment: 'Studio settings section label.'}),
-		msg({message: '音声ビットレート。', comment: 'Settings section description. One-line summary.'}),
-		['音声出力', 'audio output', 'ビットレート', 'bitrate', 'シーン画質'],
 	),
 	studioSection(
 		'studio-tracks',
