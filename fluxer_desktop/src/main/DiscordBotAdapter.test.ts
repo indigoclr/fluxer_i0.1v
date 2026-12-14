@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import {describe, expect, it} from 'vitest';
-import {botCanViewChannel, getDiscordBotState} from './DiscordBotAdapter';
+import {botCanViewChannel, discordVoiceBlockReason, getDiscordBotState, pcmPeakDb} from './DiscordBotAdapter';
 
 function guildWithMe(): never {
 	return {members: {me: {id: '1'}}} as never;
@@ -38,5 +38,30 @@ describe('Discord voice diagnostics state', () => {
 		expect(state.playerStatus).toBe('idle');
 		expect(state.sending).toBe(false);
 		expect(state.receiving).toBe(false);
+	});
+});
+
+describe('Discord voice numeric diagnostics', () => {
+	it('peak distinguishes silent master from audible send', () => {
+		expect(pcmPeakDb(new Float32Array(480))).toBe(-120);
+		expect(pcmPeakDb(new Float32Array([0, 0.5, -0.25]))).toBeCloseTo(-6.02, 1);
+		expect(pcmPeakDb(new Float32Array([1]))).toBe(0);
+	});
+	it('server mute/deaf are named as speak/listen blockers', () => {
+		const base = {botSelfMute: false, botSelfDeaf: false, botServerMute: false, botServerDeaf: false};
+		expect(discordVoiceBlockReason(base)).toBeNull();
+		expect(discordVoiceBlockReason({...base, botServerMute: true})).toContain('サーバーミュート');
+		expect(discordVoiceBlockReason({...base, botServerDeaf: true})).toContain('サーバースピーカーミュート');
+		expect(discordVoiceBlockReason({...base, botSelfDeaf: true})).toContain('自己スピーカーミュート');
+	});
+	it('state exposes counters and bot voice flags', () => {
+		const state = getDiscordBotState();
+		expect(state.sentFrames).toBe(0);
+		expect(state.sendPeakDb).toBe(-120);
+		expect(state.receivedPackets).toBe(0);
+		expect(state.decodeErrors).toBe(0);
+		expect(state.connectionStatus).toBe('none');
+		expect(state.botServerMute).toBe(false);
+		expect(state.botSelfDeaf).toBe(false);
 	});
 });
