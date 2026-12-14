@@ -73,6 +73,17 @@ export interface StudioEngineLevels {
 	readonly liveClip?: boolean;
 	/** Per-slot built-in GR, when the engine reports it. */
 	readonly builtinGr?: ReadonlyArray<StudioEngineBuiltinGr>;
+	/** External-slot wet/dry diagnostics from the engine. */
+	readonly chainSlots?: ReadonlyArray<StudioEngineChainSlotDiag>;
+}
+export interface StudioEngineChainSlotDiag {
+	readonly slotId: string;
+	readonly loaded: boolean;
+	readonly bypassed: boolean;
+	readonly failed: boolean;
+	readonly processed: boolean;
+	readonly inDb: number;
+	readonly outDb: number;
 }
 
 export interface StudioEngineSilenceWarning {
@@ -253,6 +264,19 @@ export function parseEngineEvent(line: string): StudioEngineEvent | null {
 				...(Array.isArray(raw.buses) ? {buses: raw.buses.filter(isRecord).map((e) => ({
 					busId: str(e.busId), leftDb: num(e.leftDb), rightDb: num(e.rightDb), clip: e.clip === true,
 				}))} : {}),
+				...(Array.isArray(raw.chainSlots)
+					? {
+							chainSlots: raw.chainSlots.filter(isRecord).map((entry) => ({
+								slotId: str(entry.slotId),
+								loaded: entry.loaded === true,
+								bypassed: entry.bypassed === true,
+								failed: entry.failed === true,
+								processed: entry.processed === true,
+								inDb: num(entry.inDb),
+								outDb: num(entry.outDb),
+							})),
+						}
+					: {}),
 				...(Array.isArray(raw.builtinGr)
 					? {
 							builtinGr: raw.builtinGr.filter(isRecord).map((entry) => ({
@@ -802,6 +826,7 @@ export class StudioEngine {
 					...(event.sources != null ? {sources: event.sources} : {}),
 					...(event.buses != null ? {buses: event.buses} : {}),
 					...(event.builtinGr != null ? {builtinGr: event.builtinGr} : {}),
+					...(event.chainSlots != null ? {chainSlots: event.chainSlots} : {}),
 				};
 				break;
 			case 'silence-warning':
