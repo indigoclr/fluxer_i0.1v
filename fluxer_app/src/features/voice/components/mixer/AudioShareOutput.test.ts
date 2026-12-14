@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import {describe, expect, it} from 'vitest';
 import {
+	audioShareIsActive,
 	audioShareOutputCandidates,
 	audioShareOutputValue,
 	parseAudioShareOutput,
@@ -58,5 +59,14 @@ describe('audio share designated output', () => {
 		expect(audioShareOutputValue(selection)).toBe('render-loopback:{spk}');
 		expect(parseAudioShareOutput(null)).toBeNull();
 		expect(audioShareOutputValue(null)).toBe('');
+	});
+
+	it('is active only when enabled with a designated output (picker and mixer share this state)', () => {
+		const output = {id: '{spk}', group: 'render-loopback', name: 'Speakers'};
+		expect(audioShareIsActive({audioShareEnabled: true, audioShareOutput: output})).toBe(true);
+		expect(audioShareIsActive({audioShareEnabled: true, audioShareOutput: null})).toBe(false);
+		expect(audioShareIsActive({audioShareEnabled: false, audioShareOutput: output})).toBe(false);
+		expect(audioShareIsActive(null)).toBe(false);
+		expect(audioShareIsActive(undefined)).toBe(false);
 	});
 });
