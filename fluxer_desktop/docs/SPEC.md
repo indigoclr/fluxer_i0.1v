@@ -702,7 +702,7 @@ SmartScreenの案内を `PORTABLE.md` に明記する。
   ワンクリックミュートが出て割当が保持される（単体テスト済み、実機未了）
 - [ ] シーン切替で配信が再起動しない
 - [ ] Discord Botへ接続・送信でき、失敗してもFluxer通話が継続する
-- Discordモードでもミキサー表示可（全OS共通）: ヘッダーのミキサーボタン／Ctrl+Shift+Mで同一プロファイルのミキサーを下部に分割表示し、Discord画面が上部へ縮小する（被らない）。割合は通話画面と共通で保存。Escはミキサー優先で閉じる。
+- Discordモードでもミキサー表示可（全OS共通）: ヘッダーのミキサーボタン／ミキサーショートカット（既定Ctrl+Alt+M）で同一プロファイルのミキサーを下部に分割表示し、Discord画面が上部へ縮小する（被らない）。割合は通話画面と共通で保存。Escはミキサー優先で閉じる。
 - [ ] Discordモード遷移／復帰、モード外通知（バッジ・トースト・クリック遷移）が動作する
 - [ ] 不可視プレゼンスのままイベント／REST／ボイスが動作し、再接続後も不可視
 - [ ] トークンのみで接続テスト・Bot情報・参加サーバー・招待URLが得られ、終了でオフライン
@@ -895,3 +895,9 @@ SmartScreenの案内を `PORTABLE.md` に明記する。
 
 ### Discord-Fluxer bridge
 Official bot only, app-running only, explicit mappings default none, bidirectional text relay with sender/source, loop marker + own-bot exclusion, message-id map for edit/delete/reaction, voice mapping integrates mixer Mix, template import + name-match suggestions disabled by default. No external host/history bulk copy/self-bot. Own implementation; no external code adopted.
+
+
+### ショートカットキー登録（全OS共通）
+- 全ショートカットは設定＞ショートカット（キー割当）に一元登録する。ミュート等の既存アクションに加え、スタジオ系（ミキサー表示/非表示=既定Ctrl+Alt+M、スタジオ設定=Ctrl+Shift+S、Discordモード表示/非表示=Ctrl+Alt+D）を「スタジオ」セクションへ登録する。旧Ctrl+Shift+Mはミュート既定と競合するため廃止。
+- 編集・追加・無効化・既定へリセット（個別／全件、確認付きで可逆）が可能。競合はカスタム同士だけでなく既定割当とも検出して相手を表示する。
+- 変更は即時反映（再起動不要）、ポータブルデータ内に永続化され、ツールチップ表示も現在の割当に追従する。
