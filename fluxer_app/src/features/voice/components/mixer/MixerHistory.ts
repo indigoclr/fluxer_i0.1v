@@ -197,7 +197,20 @@ export function placeInsertAt<T extends InsertSlotLike>(
 	while (slots.length < index) slots.push(makeEmpty());
 	if (slots.length === index) slots.push(slot);
 	else if (isEmptyInsertSlot(slots[index])) slots[index] = slot;
-	else slots.splice(index, 0, slot);
+	else {
+		// Inserting into an occupied position shifts right; when the
+		// array already spans the capacity (empty wells included),
+		// consume an empty well for the shift instead of truncating
+		// the last slot, which could be an occupied plug-in.
+		if (slots.length >= capacity) {
+			let emptyIndex = slots.findIndex((candidate, i) => i > index && isEmptyInsertSlot(candidate));
+			if (emptyIndex < 0) emptyIndex = slots.findIndex((candidate) => isEmptyInsertSlot(candidate));
+			if (emptyIndex < 0) return false;
+			slots.splice(emptyIndex, 1);
+			if (emptyIndex < index) index -= 1;
+		}
+		slots.splice(index, 0, slot);
+	}
 	slots.length = Math.min(slots.length, capacity);
 	return true;
 }
