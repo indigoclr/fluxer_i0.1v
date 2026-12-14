@@ -269,7 +269,7 @@ export interface StudioEngineMeasuredDisplay {
 	readonly tickLateMs?: number;
 	readonly captureRingMs?: number;
 	readonly captureRingMicMs?: number;
-	readonly captureRingDawMs?: number;
+	readonly captureRingInputMs?: number;
 	readonly engineProcessMsMax?: number;
 }
 
@@ -343,10 +343,10 @@ function captureSegment(
 	if (kind === 'voice' && measured?.captureRingMicMs != null) {
 		return `キャプチャ滞留実測(マイク) ${ms1(measured.captureRingMicMs)}`;
 	}
-	if (kind === 'mix' && (measured?.captureRingMicMs != null || measured?.captureRingDawMs != null)) {
+	if (kind === 'mix' && (measured?.captureRingMicMs != null || measured?.captureRingInputMs != null)) {
 		const mic = measured.captureRingMicMs == null ? '未計測' : ms1(measured.captureRingMicMs);
-		const daw = measured.captureRingDawMs == null ? '未計測' : ms1(measured.captureRingDawMs);
-		return `キャプチャ滞留実測 マイク ${mic} / DAW・アプリ ${daw}`;
+		const input = measured.captureRingInputMs == null ? '未計測' : ms1(measured.captureRingInputMs);
+		return `キャプチャ滞留実測 マイク ${mic} / 入力 ${input}`;
 	}
 	if (measured?.captureRingMs != null) {
 		return `キャプチャ滞留実測(最大) ${ms1(measured.captureRingMs)}`;
