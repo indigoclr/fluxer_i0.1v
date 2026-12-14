@@ -19,12 +19,61 @@ export interface SwrCacheOptions<T> {
 	failureTtlMs?: number;
 }
 
+/** Default entry cap: guild/channel/message keys are unbounded in
+ * principle (every channel ever opened), so the cache is LRU-capped
+ * instead of growing for the whole session. */
+export const SWR_CACHE_DEFAULT_MAX_ENTRIES = 256;
+
+/** Normalize a caller-supplied limit/TTL: non-finite or negative
+ * values fall back instead of poisoning keys or freshness checks. */
+export function normalizeCacheLimit(value: unknown, fallback: number, min: number, max: number): number {
+	const n = typeof value === 'number' && Number.isFinite(value) ? Math.floor(value) : fallback;
+	return Math.max(min, Math.min(max, n));
+}
+
 export class SwrCache<T> {
 	private entries = new Map<string, {at: number; ttlMs: number; data: T}>();
 	private inflight = new Map<string, Promise<T>>();
 	private generations = new Map<string, number>();
 
-	constructor(private now: () => number = Date.now) {}
+	constructor(
+		private now: () => number = Date.now,
+		private maxEntries: number = SWR_CACHE_DEFAULT_MAX_ENTRIES,
+	) {
+		this.maxEntries = normalizeCacheLimit(maxEntries, SWR_CACHE_DEFAULT_MAX_ENTRIES, 1, 100_000);
+	}
+
+	/** Entry count (diagnostics/tests). */
+	get size(): number {
+		return this.entries.size;
+	}
+
+	/** Generation bookkeeping size (diagnostics/tests): must not
+	 * grow with every invalidated key. */
+	get generationCount(): number {
+		return this.generations.size;
+	}
+
+	private touch(key: string): void {
+		const entry = this.entries.get(key);
+		if (entry == null) return;
+		this.entries.delete(key);
+		this.entries.set(key, entry);
+	}
+
+	private evictOverflow(keepKey: string): void {
+		while (this.entries.size > this.maxEntries) {
+			let evicted = false;
+			for (const key of this.entries.keys()) {
+				if (key === keepKey || this.inflight.has(key)) continue;
+				this.entries.delete(key);
+				if (!this.inflight.has(key)) this.generations.delete(key);
+				evicted = true;
+				break;
+			}
+			if (!evicted) break;
+		}
+	}
 
 	async get(
 		key: string,
@@ -32,7 +81,9 @@ export class SwrCache<T> {
 		loader: () => Promise<T>,
 		options: SwrCacheOptions<T> = {},
 	): Promise<T> {
+		ttlMs = normalizeCacheLimit(ttlMs, 0, 0, 86_400_000);
 		const hit = this.entries.get(key);
+		if (hit) this.touch(key);
 		if (hit && this.now() - hit.at < Math.min(ttlMs, hit.ttlMs)) {
 			return hit.data;
 		}
@@ -58,16 +109,23 @@ export class SwrCache<T> {
 			.then((data) => {
 				if ((this.generations.get(key) ?? 0) === generation) {
 					const failed = options.isFailure?.(data) === true;
+					const failureTtl = normalizeCacheLimit(options.failureTtlMs, 3000, 0, 86_400_000);
+					this.entries.delete(key);
 					this.entries.set(key, {
 						at: this.now(),
-						ttlMs: failed ? Math.min(ttlMs, options.failureTtlMs ?? 3000) : ttlMs,
+						ttlMs: failed ? Math.min(ttlMs, failureTtl) : ttlMs,
 						data,
 					});
+					this.evictOverflow(key);
 				}
 				return data;
 			})
 			.finally(() => {
 				if (this.inflight.get(key) === promise) this.inflight.delete(key);
+				// Generation rows only guard in-flight loads; once the
+				// load settles and nothing is stored, drop the row so
+				// invalidate() of ever-new keys cannot leak bookkeeping.
+				if (!this.inflight.has(key)) this.generations.delete(key);
 			});
 		this.inflight.set(key, promise);
 		return promise;
@@ -78,8 +136,14 @@ export class SwrCache<T> {
 		for (const key of keys) {
 			if (!key.startsWith(prefix)) continue;
 			this.entries.delete(key);
-			this.inflight.delete(key);
-			this.generations.set(key, (this.generations.get(key) ?? 0) + 1);
+			// Only an in-flight load needs a generation bump to stop
+			// it storing pre-mutation data; bumping for idle keys
+			// leaked one row per key ever invalidated.
+			if (this.inflight.delete(key)) {
+				this.generations.set(key, (this.generations.get(key) ?? 0) + 1);
+			} else {
+				this.generations.delete(key);
+			}
 		}
 	}
 
@@ -98,8 +162,11 @@ export class SwrCache<T> {
 			if (!key.startsWith(prefix)) continue;
 			const entry = this.entries.get(key);
 			if (entry != null) entry.at = Number.NEGATIVE_INFINITY;
-			this.inflight.delete(key);
-			this.generations.set(key, (this.generations.get(key) ?? 0) + 1);
+			if (this.inflight.delete(key)) {
+				this.generations.set(key, (this.generations.get(key) ?? 0) + 1);
+			} else if (entry == null) {
+				this.generations.delete(key);
+			}
 		}
 	}
 
