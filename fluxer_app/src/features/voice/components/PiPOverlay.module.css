@@ -2,7 +2,7 @@
 
 .container {
 	position: fixed;
-	top: 0;
+	top: var(--window-bar-reserved, 0px);
 	left: 0;
 	z-index: calc(var(--z-index-modal) - 2);
 	width: 20rem;
