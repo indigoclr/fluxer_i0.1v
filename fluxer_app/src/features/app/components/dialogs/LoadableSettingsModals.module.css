@@ -2,7 +2,7 @@
 
 .overlay {
 	position: fixed;
-	inset: 0;
+	inset: var(--window-bar-reserved, 0px) 0 0;
 	display: flex;
 	align-items: center;
 	justify-content: center;
@@ -11,7 +11,7 @@
 
 .backdrop {
 	position: fixed;
-	inset: 0;
+	inset: var(--window-bar-reserved, 0px) 0 0;
 	background: hsl(0deg 0% 0%);
 	opacity: 0.85;
 	pointer-events: none;
