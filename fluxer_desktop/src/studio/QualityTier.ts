@@ -426,7 +426,7 @@ export function pluginLoadWarning(slotCount: number, tier: QualityTier): string 
 }
 
 /** Settings fields the low-spec hooks read (StudioSettings subset). */
-export interface LowSpecSettingsLike extends TierCappableSettings {
+export interface LowSpecSettingsLike {
 	readonly qualityTier: 'auto' | QualityTier;
 	readonly qualityTierLocked: boolean;
 	readonly heavyEffectsOff: boolean;
@@ -489,7 +489,8 @@ export function lowSpecHooks(
 	tierOverride?: QualityTier,
 ): LowSpecHooks {
 	const tier = tierOverride ?? resolveQualityTier(settings);
-	const applied = applyTierToSettings(settings, tier, {hwEncoder: settings.detectedHwEncoder});
+	// Scene/meter values are tier-owned fixed caps, not profile settings.
+	const applied = applyTierToSettings(TIER_SETTINGS.high, tier, {hwEncoder: settings.detectedHwEncoder});
 	const caps = applied.tierSettings;
 	return {
 		tier,
