@@ -43,7 +43,7 @@ export function openStudioSettingsModal(): void {
 		modal(
 			() => (
 				<UserSettingsModal
-					initialTab="studio"
+					initialTab="voice_video"
 					data-flx="user.user-settings-modal-commands.open-studio-settings-modal.user-settings-modal"
 				/>
 			),
