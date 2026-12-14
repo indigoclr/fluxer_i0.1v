@@ -4,6 +4,11 @@ import AppStorage from '@app/features/platform/state/PersistentStorage';
 import {Logger} from '@app/features/platform/utils/AppLogger';
 import {makePersistent} from '@app/features/platform/utils/MobXPersistence';
 import {initializeStore} from '@app/features/platform/utils/StoreInitialization';
+import {
+	clampPushToTalkSoundVolumePercent,
+	PUSH_TO_TALK_SOUND_DEFAULT_ENABLED,
+	PUSH_TO_TALK_SOUND_DEFAULT_VOLUME_PERCENT,
+} from '@app/features/voice/engine/PushToTalkSound';
 import {getCameraCaptureDimensions} from '@app/features/voice/engine/v2/VoiceEngineV2AppCameraResolutionPresets';
 import type {
 	CodecPreference,
@@ -102,6 +107,8 @@ export type VoiceSettingsUpdate = Partial<{
 	screenShareBitrate: number | null;
 	vadThreshold: number;
 	vadAutoSensitivity: boolean;
+	pushToTalkSoundEnabled: boolean;
+	pushToTalkSoundVolume: number;
 
 	linuxAudioCaptureOnlySpeakers: boolean;
 	linuxAudioCaptureOnlyDefaultSpeakers: boolean;
@@ -452,6 +459,8 @@ class VoiceSettings {
 	screenShareBitrate: number | null = null;
 	vadThreshold = 50;
 	vadAutoSensitivity = true;
+	pushToTalkSoundEnabled = PUSH_TO_TALK_SOUND_DEFAULT_ENABLED;
+	pushToTalkSoundVolume = PUSH_TO_TALK_SOUND_DEFAULT_VOLUME_PERCENT;
 
 	linuxAudioCaptureOnlySpeakers = true;
 	linuxAudioCaptureOnlyDefaultSpeakers = true;
@@ -509,6 +518,8 @@ class VoiceSettings {
 				getScreenShareBitrateBudget: false,
 				getVadThreshold: false,
 				getVadAutoSensitivity: false,
+				getPushToTalkSoundEnabled: false,
+				getPushToTalkSoundVolume: false,
 				getLinuxAudioCaptureOnlySpeakers: false,
 				getLinuxAudioCaptureOnlyDefaultSpeakers: false,
 				getLinuxAudioCaptureIgnoreInputMedia: false,
@@ -622,6 +633,8 @@ class VoiceSettings {
 				'screenShareBitrate',
 				'vadThreshold',
 				'vadAutoSensitivity',
+				'pushToTalkSoundEnabled',
+				'pushToTalkSoundVolume',
 
 				'linuxAudioCaptureOnlySpeakers',
 				'linuxAudioCaptureOnlyDefaultSpeakers',
@@ -854,6 +867,14 @@ class VoiceSettings {
 		return this.vadAutoSensitivity;
 	}
 
+	getPushToTalkSoundEnabled(): boolean {
+		return this.pushToTalkSoundEnabled === true;
+	}
+
+	getPushToTalkSoundVolume(): number {
+		return clampPushToTalkSoundVolumePercent(this.pushToTalkSoundVolume);
+	}
+
 	getLinuxAudioCaptureOnlySpeakers(): boolean {
 		return this.linuxAudioCaptureOnlySpeakers;
 	}
@@ -970,6 +991,9 @@ class VoiceSettings {
 		if (validated.screenShareBitrate !== undefined) this.screenShareBitrate = validated.screenShareBitrate;
 		if (validated.vadThreshold !== undefined) this.vadThreshold = validated.vadThreshold;
 		if (validated.vadAutoSensitivity !== undefined) this.vadAutoSensitivity = validated.vadAutoSensitivity;
+		if (validated.pushToTalkSoundEnabled !== undefined)
+			this.pushToTalkSoundEnabled = validated.pushToTalkSoundEnabled;
+		if (validated.pushToTalkSoundVolume !== undefined) this.pushToTalkSoundVolume = validated.pushToTalkSoundVolume;
 
 		if (validated.linuxAudioCaptureOnlySpeakers !== undefined)
 			this.linuxAudioCaptureOnlySpeakers = validated.linuxAudioCaptureOnlySpeakers;
@@ -1095,6 +1119,13 @@ class VoiceSettings {
 					: validateScreenShareBitrate(data.screenShareBitrate),
 			vadThreshold: Math.max(0, Math.min(100, data.vadThreshold ?? this.vadThreshold)),
 			vadAutoSensitivity: data.vadAutoSensitivity ?? this.vadAutoSensitivity,
+			pushToTalkSoundEnabled:
+				typeof data.pushToTalkSoundEnabled === 'boolean'
+					? data.pushToTalkSoundEnabled
+					: this.pushToTalkSoundEnabled === true,
+			pushToTalkSoundVolume: clampPushToTalkSoundVolumePercent(
+				data.pushToTalkSoundVolume ?? this.pushToTalkSoundVolume,
+			),
 
 			linuxAudioCaptureOnlySpeakers: data.linuxAudioCaptureOnlySpeakers ?? this.linuxAudioCaptureOnlySpeakers,
 			linuxAudioCaptureOnlyDefaultSpeakers:
