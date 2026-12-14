@@ -18,6 +18,7 @@ import {
 	feedbackLoopPath,
 	MixerStripBank,
 	MixerViewControls,
+	ProfileHistory,
 } from '@app/features/voice/components/mixer/ChannelStrip';
 import styles from '@app/features/voice/components/mixer/StudioMixerPanel.module.css';
 import {SlidersHorizontalIcon, XIcon} from '@phosphor-icons/react';
@@ -423,7 +424,6 @@ function StudioMixerPanel() {
 	const [saveState, setSaveState] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle');
 	const [savedAt, setSavedAt] = useState<string | null>(null);
 	const panelRef = useRef<HTMLElement | null>(null);
-	const [collapseLevel, setCollapseLevel] = useState<0 | 1 | 2 | 3>(0);
 	// Resizable panel height (top-edge drag / arrow keys on the handle),
 	// persisted as settings.mixerPanelHeightPx in the shared profile.
 	// 0/absent = stylesheet default height.
@@ -438,6 +438,9 @@ function StudioMixerPanel() {
 	const pendingProfileRef = useRef<StudioProfile | null>(null);
 
 	const saveInFlightRef = useRef(false);
+	const historyRef = useRef(new ProfileHistory<StudioProfile>());
+	const lastEditAtRef = useRef(0);
+	const [, setHistoryTick] = useState(0);
 	const loadSeqRef = useRef(0);
 	const editSeqRef = useRef(0);
 	const flushSave = useCallback(async () => {
@@ -498,6 +501,10 @@ function StudioMixerPanel() {
 				setError(`エラー: 編集に失敗しました: ${errorText(editError)}`);
 				return;
 			}
+			const now = Date.now();
+			if (immediate || now - lastEditAtRef.current > 800) historyRef.current.push(current);
+			lastEditAtRef.current = now;
+			setHistoryTick((t) => t + 1);
 			editSeqRef.current += 1;
 			profileRef.current = draft;
 			setProfile(draft);
@@ -505,6 +512,29 @@ function StudioMixerPanel() {
 		},
 		[scheduleSave],
 	);
+
+	const applyHistory = useCallback((next: StudioProfile | null) => {
+		if (next == null) return;
+		editSeqRef.current += 1;
+		profileRef.current = next;
+		setProfile(next);
+		const saved = next.settings.mixerPanelHeightPx;
+		setPanelHeightPx(typeof saved === 'number' && saved > 0 ? clampMixerHeight(saved) : null);
+		setHistoryTick((t) => t + 1);
+		scheduleSave(next, true);
+	}, [scheduleSave]);
+	const undo = useCallback(() => { const cur = profileRef.current; if (cur) applyHistory(historyRef.current.undo(cur)); }, [applyHistory]);
+	const redo = useCallback(() => { const cur = profileRef.current; if (cur) applyHistory(historyRef.current.redo(cur)); }, [applyHistory]);
+	useEffect(() => {
+		const onKey = (e: KeyboardEvent) => {
+			const target = e.target as HTMLElement | null;
+			if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT' || target.isContentEditable)) return;
+			if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') { e.preventDefault(); if (e.shiftKey) redo(); else undo(); }
+			else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'y') { e.preventDefault(); redo(); }
+		};
+		window.addEventListener('keydown', onKey);
+		return () => window.removeEventListener('keydown', onKey);
+	}, [undo, redo]);
 
 	const load = useCallback(async () => {
 		const seq = ++loadSeqRef.current;
@@ -576,18 +606,6 @@ function StudioMixerPanel() {
 		};
 	}, []);
 
-	// Height collapse (Mix window priority): inserts/sends first, then
-	// I/O, then state. Pan/fader/meter/S/M/name always stay.
-	useEffect(() => {
-		const element = panelRef.current;
-		if (element == null || typeof ResizeObserver === 'undefined') return;
-		const observer = new ResizeObserver((entries) => {
-			const height = entries[0]?.contentRect.height ?? element.clientHeight;
-			setCollapseLevel(height >= 940 ? 0 : height >= 660 ? 1 : height >= 540 ? 2 : 3);
-		});
-		observer.observe(element);
-		return () => observer.disconnect();
-	}, []);
 
 	// Flush any pending slider edit when the panel closes/unmounts.
 	useEffect(
@@ -769,6 +787,8 @@ function StudioMixerPanel() {
 								? 'エラー: 保存失敗'
 								: ''}
 				</span>
+				<button type="button" className={styles.iconButton} aria-label="元に戻す" title="元に戻す (Ctrl+Z)" disabled={!historyRef.current.canUndo} onClick={undo} data-flx="voice.mixer.undo">↩</button>
+				<button type="button" className={styles.iconButton} aria-label="やり直す" title="やり直す (Ctrl+Y)" disabled={!historyRef.current.canRedo} onClick={redo} data-flx="voice.mixer.redo">↪</button>
 				<button
 					type="button"
 					className={styles.iconButton}
@@ -792,11 +812,6 @@ function StudioMixerPanel() {
 			{profile != null && (
 				<div className={styles.viewRow} data-flx="voice.mixer.view-row">
 					<MixerViewControls profile={profile} onEdit={edit} />
-					{collapseLevel > 0 && (
-						<span className={styles.collapseNote} data-flx="voice.mixer.collapse-note">
-							高さ不足のため{collapseLevel >= 3 ? 'インサート（声専用）/センド/I/O/状態' : collapseLevel >= 2 ? 'インサート（声専用）/センド/I/O' : 'インサート（声専用）/センド'}を非表示中（パネルを高くすると表示）
-						</span>
-					)}
 				</div>
 			)}
 
@@ -837,7 +852,6 @@ function StudioMixerPanel() {
 						engineRunning={status == null ? null : status.running}
 						silenceSilent={status?.silenceWarning?.silent === true}
 						latencyMs={status?.latency?.totalMs ?? null}
-						collapseLevel={collapseLevel}
 						fillHeight
 						onEdit={edit}
 					/>
