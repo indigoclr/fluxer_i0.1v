@@ -497,17 +497,10 @@ export const TITLE_BAR_DESCRIPTOR = msg({
 	comment: 'Settings search synonym. Used to match this term when the user types it in the settings search bar.',
 });
 
-export const MINIMIZE_DESCRIPTOR = msg({
-	message: 'Minimize',
-	comment: 'Settings search synonym. Used to match this term when the user types it in the settings search bar.',
-});
-
 export const LINKED_DEVICES_DESCRIPTOR = msg({
 	message: 'Linked devices',
 	comment: 'Settings search synonym. Used to match this term when the user types it in the settings search bar.',
 });
-
-
 
 export const KEYBOARD_SHORTCUTS_DESCRIPTOR = msg({
 	message: 'Keyboard shortcuts',
