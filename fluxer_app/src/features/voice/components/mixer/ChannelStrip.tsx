@@ -982,6 +982,9 @@ export interface ChannelStripProps {
 
 const BANK_LETTERS = 'ABCDEFGHIJKLMNOPQRST';
 
+/** Insert slots are always shown as a fixed bank of 16 (A-P), empty slots included. */
+export const INSERT_SLOT_COUNT = 16;
+
 export function ChannelStrip(props: ChannelStripProps) {
 	const [openSendId, setOpenSendId] = useState<string | null>(null);
 	const [anchor, setAnchor] = useState<{x: number; y: number}>({x: 0, y: 0});
@@ -1069,6 +1072,7 @@ export function ChannelStrip(props: ChannelStripProps) {
 								</span>
 							)}
 						</div>
+						<div className={styles.insertSlotList} aria-label="インサート A-P（16スロット）" data-flx="voice.mixer.strip.insert-slot-list">
 						{props.inserts.map((insert, index) => {
 							const letter = BANK_LETTERS[index] ?? String(index + 1);
 							if (insert.empty || insert.onToggle == null) {
@@ -1156,6 +1160,7 @@ export function ChannelStrip(props: ChannelStripProps) {
 								</button>
 							);
 						})}
+					</div>
 					{props.onAddBuiltinInsert != null && (
 						<div className={styles.addSend} data-flx="voice.mixer.strip.insert-add-builtin">
 							<select
@@ -2001,7 +2006,7 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 		id;
 
 	const vst3Slots = profile.voiceFx.vst3Slots ?? [];
-	const insertSlotCount = Math.max(5, Math.ceil(vst3Slots.length / 5) * 5);
+	const insertSlotCount = INSERT_SLOT_COUNT;
 	const maxSends = Math.max(
 		0,
 		...[...profile.strips.map((strip) => strip.sourceId), ...profile.buses.map((bus) => bus.id)].map(
@@ -2150,7 +2155,7 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 				// empty slots); ChannelStrip also refuses to render the
 				// section for any non-voice kind.
 				const inserts: Array<MixerInsertSlot> = isVoice
-					? vst3Slots.map((slot) => ({
+					? vst3Slots.slice(0, INSERT_SLOT_COUNT).map((slot) => ({
 							label:
 								slot.builtinKind != null ? BUILTIN_INSERT_NAMES[slot.builtinKind] : slot.name,
 							bypassed: slot.bypassed || !slot.enabled,
