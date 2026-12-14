@@ -42,8 +42,8 @@ export const studioSections: ReadonlyArray<SectionDefinition> = [
 	studioSection(
 		'studio-discord',
 		msg({message: 'Discord', comment: 'Studio settings section label.'}),
-		msg({message: 'Discordモードの設定画面への入口。トークン・招待・通知・ブリッジはそちらに集約。', comment: 'Settings section description. One-line summary.'}),
-		['Discord', 'Bot', 'トークン', 'token', '招待', '通知', 'ブリッジ', 'bridge'],
+		msg({message: 'Discordモードの設定画面への入口。トークン・招待・通知はそちらに集約。', comment: 'Settings section description. One-line summary.'}),
+		['Discord', 'Bot', 'トークン', 'token', '招待', '通知'],
 	),
 	studioSection(
 		'studio-audio-share',
