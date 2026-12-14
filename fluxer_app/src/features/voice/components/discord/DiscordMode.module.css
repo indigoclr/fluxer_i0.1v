@@ -493,6 +493,9 @@
 .occupantCount { flex: none; color: var(--discord-muted); font-size: 0.75rem; }
 .channelSkeleton { height: 1.75rem; margin: 0.25rem 0.5rem; border-radius: var(--radius-md); background: var(--discord-hover); opacity: 0.55; }
 .dmRow { content-visibility: auto; contain-intrinsic-size: auto 2.5rem; }
+/* Member list is uncapped (unlike the DM list): same cheap-row rule. */
+.memberRow { content-visibility: auto; contain-intrinsic-size: auto 2.5rem; }
+.messageRow { content-visibility: auto; contain-intrinsic-size: auto 3rem; }
 @media (forced-colors: active) { .unreadDot, .mentionBadge, .joinedBadge { border: 0.0625rem solid CanvasText; } }
 
 /* Fine UI unification: theme scrollbars on every added scroll surface
