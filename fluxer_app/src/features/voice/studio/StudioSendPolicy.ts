@@ -15,14 +15,16 @@
  * stereo Master OUT as the single Fluxer voice send. Gate 2
  * adds the one stereo additional-input track and one stereo
  * Bus (fixed send + Master/Bus/OFF output) inside that same
- * Master OUT. Until a later gate is actually wired, its
+ * Master OUT. Gate 3 wires the fixed / additional / Bus
+ * plugin chains inside that same Master OUT. Until a later
+ * gate is actually wired, its
  * controls are not displayed at all (not greyed out): every
  * visible control in a build must work in that build. The
  * current UI appearance is preserved for everything that is
  * displayed, and later gates restore the same appearance when
  * their wiring lands.
  */
-export const VOICE_SEND_GATE = 2;
+export const VOICE_SEND_GATE = 3;
 
 export type StudioSendMode = 'standard' | 'master' | 'unavailable' | 'inactive';
 
