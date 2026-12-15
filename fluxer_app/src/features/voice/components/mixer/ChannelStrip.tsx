@@ -204,7 +204,7 @@ export interface MixerProfileInsertSlot {
 	classId?: string | null;
 	path?: string;
 	stateBase64?: string | null;
-	builtinKind?: 'gate' | 'eq' | 'compressor' | 'limiter' | 'gain' | null;
+	builtinKind?: 'gate' | 'eq' | 'compressor' | 'gain' | null;
 	builtinParams?: Record<string, number | boolean>;
 	/** Empty well placeholder: position kept, engine skips it. */
 	empty?: boolean;
@@ -237,7 +237,7 @@ export interface MixerLevels {
 	masterLeftDb?: number;
 	masterRightDb?: number;
 	/** Per built-in-slot GR from the engine (gate grDb: 0 = open). */
-	builtinGr?: Array<{slotId: string; grDb: number; clip: boolean; upwardGainDb?: number; gateOpen?: boolean | null; inDb?: number; outDb?: number}>;
+	builtinGr?: Array<{slotId: string; grDb: number; clip: boolean; gateOpen?: boolean | null; inDb?: number; outDb?: number}>;
 }
 
 export type MixerEdit<P> = (mutate: (draft: P) => void, immediate?: boolean) => void;
@@ -1144,7 +1144,6 @@ const BUILTIN_INSERT_NAMES: Record<BuiltinInsertKind, string> = {
 	gate: 'Gate',
 	eq: 'EQ',
 	compressor: 'Comp',
-	limiter: 'Limiter',
 	gain: 'Gain',
 };
 
@@ -1531,7 +1530,6 @@ const EQ_SECTION_COLORS = ['#4ab6c9', '#f5c518', '#d94a7a'] as const;
 type BuiltinLive = {
 	grDb: number;
 	clip: boolean;
-	upwardGainDb?: number;
 	gateOpen?: boolean | null;
 	inDb?: number;
 	outDb?: number;
@@ -1577,24 +1575,17 @@ function heroPoints(kind: BuiltinInsertKind, params: Record<string, number | boo
 				: inp - ((1 - 1 / ratio) * Math.pow(inp - (thr - knee / 2), 2)) / (2 * Math.max(knee, 0.1));
 			pts.push([dynX(inp), dynY(out + mk)]);
 		}
-	} else if (kind === 'limiter') {
-		const ceil = num('ceilingDb', -1);
-		const thr = num('thresholdDb', -3);
-		const up = num('upwardThresholdDb', -24);
-		const boost = num('upwardMaxBoostDb', 0);
-		for (let i = 0; i <= 80; i++) {
-			const inp = dyn.lo + (i / 80) * (dyn.hi - dyn.lo);
-			const lifted = inp < up ? inp + Math.min(boost, (up - inp) * 0.5) : inp;
-			const limited = lifted > thr ? thr + (ceil - thr) * (1 - Math.exp(-(lifted - thr) / Math.max(ceil - thr, 0.1))) : lifted;
-			pts.push([dynX(inp), dynY(Math.min(limited, ceil))]);
-		}
 	} else if (kind === 'gain') {
-		// Plain gain: transfer line shifted by gainDb (-90 = -∞
-		// pins the curve to the floor, +48 pins it to the top).
+		// Gain shifted by gainDb (-90 = -∞ pins to floor, +48 to
+		// top); integrated limiter caps at min(ceiling, threshold)
+		// when enabled (TP mode affects detection, not the curve).
 		const gainDb = num('gainDb', 0);
+		const limiterOn = params.limiterEnabled === true;
+		const cap = Math.min(num('limiterCeilingDb', -1), num('limiterThresholdDb', -3));
 		for (let i = 0; i <= 80; i++) {
 			const inp = dyn.lo + (i / 80) * (dyn.hi - dyn.lo);
-			pts.push([dynX(inp), dynY(inp + gainDb)]);
+			const out = inp + gainDb;
+			pts.push([dynX(inp), dynY(limiterOn ? Math.min(out, cap) : out)]);
 		}
 	} else {
 		const thr = num('thresholdDb', -45);
@@ -1653,7 +1644,6 @@ function BuiltinHero(props: {
 	const inTrackRef = useRef<HTMLSpanElement | null>(null);
 	const outTrackRef = useRef<HTMLSpanElement | null>(null);
 	const outFillRef = useRef<HTMLSpanElement | null>(null);
-	const upTextRef = useRef<HTMLSpanElement | null>(null);
 	const clipRef = useRef<HTMLSpanElement | null>(null);
 	const gateRef = useRef<HTMLSpanElement | null>(null);
 	// Displayed (interpolated) parameters vs the true target. Type /
@@ -1672,8 +1662,8 @@ function BuiltinHero(props: {
 		curveDrawnRef.current = false;
 	}
 	const targetLiveRef = useRef<BuiltinLive | undefined>(props.gr);
+	const shownLiveRef = useRef({gr: 0, inDb: -60, outDb: -60});
 	const lastLiveAtRef = useRef(0);
-	const shownLiveRef = useRef({gr: 0, up: 0, inDb: dyn.lo, outDb: dyn.lo});
 	const trailRef = useRef<Array<[number, number]>>([]);
 	const textCacheRef = useRef<Record<string, string>>({});
 	const rafRef = useRef<number | null>(null);
@@ -1705,17 +1695,15 @@ function BuiltinHero(props: {
 				const x = dynX(dnum('thresholdDb', -45) - 3);
 				band.setAttribute('x', `${x}`);
 				band.setAttribute('width', `${Math.max(2, dynX(dnum('thresholdDb', -45)) - x)}`);
-			} else if (props.kind === 'limiter') {
-				band.setAttribute('width', `${dynX(dnum('upwardThresholdDb', -24))}`);
 			}
 		}
 		if (ceilingRef.current != null) {
-			const y = `${dynY(dnum('ceilingDb', -1))}`;
+			const y = `${dynY(dnum('limiterCeilingDb', -1))}`;
 			ceilingRef.current.setAttribute('y1', y);
 			ceilingRef.current.setAttribute('y2', y);
 		}
 		if (dynHandleRef.current != null) {
-			const thr = props.kind === 'limiter' ? dnum('ceilingDb', -1) : dnum('thresholdDb', props.kind === 'gate' ? -45 : -18);
+			const thr = props.kind === 'gain' ? dnum('limiterCeilingDb', -1) : dnum('thresholdDb', props.kind === 'gate' ? -45 : -18);
 			dynHandleRef.current.setAttribute('cx', `${dynX(thr)}`);
 			dynHandleRef.current.setAttribute('cy', `${dynY(thr)}`);
 		}
@@ -1779,26 +1767,22 @@ function BuiltinHero(props: {
 		const live = stale ? undefined : targetLiveRef.current;
 		const shown = shownLiveRef.current;
 		const targetGr = live ? Math.abs(Math.min(0, live.grDb)) : 0;
-		const targetUp = live?.upwardGainDb ?? 0;
 		const targetIn = live?.inDb != null && Number.isFinite(live.inDb) ? clamp(live.inDb, dyn.lo, 6) : dyn.lo;
 		const targetOut = live?.outDb != null && Number.isFinite(live.outDb) ? clamp(live.outDb, dyn.lo, 6) : dyn.lo;
 		if (reduced) {
 			shown.gr = targetGr;
-			shown.up = targetUp;
 			shown.inDb = targetIn;
 			shown.outDb = targetOut;
 		} else {
 			shown.gr = heroSmooth(shown.gr, targetGr, dtMs, targetGr > shown.gr ? 18 : 90);
-			shown.up = heroSmooth(shown.up, targetUp, dtMs, targetUp > shown.up ? 30 : 110);
 			shown.inDb = heroSmooth(shown.inDb, targetIn, dtMs, targetIn > shown.inDb ? 18 : 110);
 			shown.outDb = heroSmooth(shown.outDb, targetOut, dtMs, targetOut > shown.outDb ? 18 : 110);
 		}
 		const liveMoving =
-			Math.abs(shown.gr - targetGr) > 0.02 || Math.abs(shown.up - targetUp) > 0.02 ||
+			Math.abs(shown.gr - targetGr) > 0.02 ||
 			Math.abs(shown.inDb - targetIn) > 0.05 || Math.abs(shown.outDb - targetOut) > 0.05;
 		if (!liveMoving) {
 			shown.gr = targetGr;
-			shown.up = targetUp;
 			shown.inDb = targetIn;
 			shown.outDb = targetOut;
 		}
@@ -1820,7 +1804,6 @@ function BuiltinHero(props: {
 			if (textCacheRef.current.inAria !== inAria) {textCacheRef.current.inAria = inAria; inTrackRef.current?.setAttribute('aria-valuenow', inAria);}
 			const outAria = `${Math.round(shown.outDb)}`;
 			if (textCacheRef.current.outAria !== outAria) {textCacheRef.current.outAria = outAria; outTrackRef.current?.setAttribute('aria-valuenow', outAria);}
-			setText('up', upTextRef.current, `Up ${stale && shown.up < 0.05 ? '—' : `+${shown.up.toFixed(1)}dB`}`);
 		}
 		// Clip/gate are state indicators, not numerics: immediate,
 		// but only touch the DOM when the state actually flips.
@@ -1952,8 +1935,8 @@ function BuiltinHero(props: {
 		window.addEventListener('pointermove', move);
 		window.addEventListener('pointerup', up);
 	};
-	const thrDb = props.kind === 'limiter' ? num('ceilingDb', -1) : num('thresholdDb', props.kind === 'gate' ? -45 : -18);
-	const thrShown = props.kind === 'limiter' ? dnum('ceilingDb', -1) : dnum('thresholdDb', props.kind === 'gate' ? -45 : -18);
+	const thrDb = props.kind === 'gain' ? num('limiterCeilingDb', -1) : num('thresholdDb', props.kind === 'gate' ? -45 : -18);
+	const thrShown = props.kind === 'gain' ? dnum('limiterCeilingDb', -1) : dnum('thresholdDb', props.kind === 'gate' ? -45 : -18);
 	return (
 		<div className={styles.paramHero} ref={rootRef}>
 			<svg viewBox={`0 0 ${W} ${H}`} className={styles.paramGraph} role="img" aria-label={`${props.kind} graph`}>
@@ -1984,12 +1967,9 @@ function BuiltinHero(props: {
 				{props.kind === 'gate' && (
 					<rect ref={bandRef} x={dynX(dnum('thresholdDb', -45) - 3)} y="0" width={Math.max(2, dynX(dnum('thresholdDb', -45)) - dynX(dnum('thresholdDb', -45) - 3))} height={H} className={styles.paramBand} />
 				)}
-				{props.kind === 'limiter' && num('upwardMaxBoostDb', 0) > 0 && (
-					<rect ref={bandRef} x="0" y="0" width={dynX(dnum('upwardThresholdDb', -24))} height={H} className={styles.paramUpBand} />
-				)}
 				<path ref={fillRef} d={fillPath} className={styles.paramFill} />
 				<path ref={curveRef} d={path} className={styles.paramCurve} />
-				{props.kind === 'limiter' && <line ref={ceilingRef} x1="0" y1={dynY(dnum('ceilingDb', -1))} x2={W} y2={dynY(dnum('ceilingDb', -1))} className={styles.paramCeiling} />}
+				{props.kind === 'gain' && props.params.limiterEnabled === true && <line ref={ceilingRef} x1="0" y1={dynY(dnum('limiterCeilingDb', -1))} x2={W} y2={dynY(dnum('limiterCeilingDb', -1))} className={styles.paramCeiling} />}
 				{props.kind !== 'eq' && (
 					<>
 						<polyline ref={opTrailRef} className={styles.paramOpTrail} points="" aria-hidden="true" />
@@ -2065,7 +2045,7 @@ function BuiltinHero(props: {
 							</g>
 						);
 					})}
-				{props.kind !== 'eq' && props.kind !== 'gain' && (
+				{props.kind !== 'eq' && (props.kind !== 'gain' || props.params.limiterEnabled === true) && (
 					<circle
 						ref={dynHandleRef}
 						cx={dynX(thrShown)}
@@ -2074,17 +2054,17 @@ function BuiltinHero(props: {
 						className={styles.paramHandle}
 						tabIndex={0}
 						role="slider"
-						aria-label={props.kind === 'limiter' ? 'Ceiling handle（左右でシーリング）' : 'Threshold handle（左右でしきい値）'}
+						aria-label={props.kind === 'gain' ? 'Ceiling handle（左右でシーリング）' : 'Threshold handle（左右でしきい値）'}
 						aria-valuetext={`${thrDb.toFixed(1)}dB`}
 						onKeyDown={(e) => {
 							if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
 							e.preventDefault(); e.stopPropagation();
-							const range = builtinParamRange(props.kind, props.kind === 'limiter' ? 'ceilingDb' : 'thresholdDb');
+							const range = builtinParamRange(props.kind, props.kind === 'gain' ? 'limiterCeilingDb' : 'thresholdDb');
 							const next = clamp(thrDb + (e.key === 'ArrowRight' ? 0.5 : -0.5), range.min, range.max);
-							props.onParam(props.kind === 'limiter' ? 'ceilingDb' : 'thresholdDb', Number(next.toFixed(1)));
+							props.onParam(props.kind === 'gain' ? 'limiterCeilingDb' : 'thresholdDb', Number(next.toFixed(1)));
 						}}
 						onPointerDown={graphDrag((db) => {
-							const key = props.kind === 'limiter' ? 'ceilingDb' : 'thresholdDb';
+							const key = props.kind === 'gain' ? 'limiterCeilingDb' : 'thresholdDb';
 							const range = builtinParamRange(props.kind, key);
 							props.onParam(key, clamp(Number(db.toFixed(1)), range.min, range.max));
 						})}
@@ -2107,7 +2087,7 @@ function BuiltinHero(props: {
 				<span ref={outTrackRef} className={styles.paramIoTrack} role="meter" aria-label="Output level" aria-valuemin={-60} aria-valuemax={6} aria-valuenow={-60}>
 					<span ref={outFillRef} className={styles.paramIoFill} style={{transform: 'scaleX(0)'}} />
 				</span>
-				{props.kind !== 'eq' && props.kind !== 'gain' && (
+				{props.kind !== 'eq' && (props.kind !== 'gain' || props.params.limiterEnabled === true) && (
 					<>
 						<span className={styles.paramGrLabel}>GR</span>
 						<span ref={grTrackRef} className={styles.paramGrTrack} role="meter" aria-label="Gain reduction" aria-valuemin={-grScale} aria-valuemax={0} aria-valuenow={0}>
@@ -2116,8 +2096,7 @@ function BuiltinHero(props: {
 						<span ref={grTextRef} className={styles.paramGrText}>—</span>
 					</>
 				)}
-				{props.kind === 'limiter' && <span ref={upTextRef} className={styles.paramUpText}>Up —</span>}
-				{(props.kind === 'limiter' || props.kind === 'gain') && <span ref={clipRef} className={styles.paramClipText}>CLIP</span>}
+				{props.kind === 'gain' && <span ref={clipRef} className={styles.paramClipText}>CLIP</span>}
 				{props.kind === 'gate' && <span ref={gateRef} className={styles.paramGateText}>○</span>}
 			</div>
 		</div>
@@ -2222,25 +2201,21 @@ function BuiltinParamEditor(props: {
 	if (props.kind === 'gain') return (
 		<div className={styles.paramEditor}>
 			<BuiltinHero kind={props.kind} params={params} slotId={props.slotId} gr={props.gr} onParam={set} />
+			<div className={styles.popoverRow}>
+				<button type="button" className={clsx(styles.miniToggle, bool('limiterEnabled', false) && styles.miniToggleActive)} aria-pressed={bool('limiterEnabled', false)} onClick={() => set('limiterEnabled', !bool('limiterEnabled', false))}>Limiter</button>
+				<button type="button" className={clsx(styles.miniToggle, bool('limiterTruePeak', false) && styles.miniToggleActive)} aria-pressed={bool('limiterTruePeak', false)} disabled={!bool('limiterEnabled', false)} title="トゥルーピーク（サンプル間ピーク）検出" onClick={() => set('limiterTruePeak', !bool('limiterTruePeak', false))}>TP</button>
+			</div>
 			<KnobRow>
 				<ParamKnob {...builtinParamRange(props.kind, 'gainDb')} label="Gain" taper="fine" minIsInf value={num('gainDb', 0)} step={0.1} unit="dB" onChange={(v) => set('gainDb', v)} />
+				{bool('limiterEnabled', false) && (<>
+					<ParamKnob {...builtinParamRange(props.kind, 'limiterCeilingDb')} label="Ceiling" value={num('limiterCeilingDb', -1)} step={0.1} unit="dB" onChange={(v) => set('limiterCeilingDb', v)} />
+					<ParamKnob {...builtinParamRange(props.kind, 'limiterThresholdDb')} label="Thr" value={num('limiterThresholdDb', -3)} step={0.1} unit="dB" onChange={(v) => set('limiterThresholdDb', v)} />
+					<ParamKnob {...builtinParamRange(props.kind, 'limiterReleaseMs')} label="Release" taper="log" value={num('limiterReleaseMs', 100)} step={1} unit="ms" onChange={(v) => set('limiterReleaseMs', v)} />
+				</>)}
 			</KnobRow>
 		</div>
 	);
-	return (
-		<div className={styles.paramEditor}>
-			<BuiltinHero kind={props.kind} params={params} slotId={props.slotId} gr={props.gr} onParam={set} />
-			<KnobRow>
-				<ParamKnob {...builtinParamRange(props.kind, 'ceilingDb')} label="Ceiling" value={num('ceilingDb', -1)} step={0.1} unit="dB" onChange={(v) => set('ceilingDb', v)} />
-				<ParamKnob {...builtinParamRange(props.kind, 'thresholdDb')} label="Thr" value={num('thresholdDb', -3)} step={0.1} unit="dB" onChange={(v) => set('thresholdDb', v)} />
-				<ParamKnob {...builtinParamRange(props.kind, 'releaseMs')} label="Release" taper="log" value={num('releaseMs', 100)} step={1} unit="ms" onChange={(v) => set('releaseMs', v)} />
-				<ParamKnob {...builtinParamRange(props.kind, 'upwardThresholdDb')} label="Up Thr" value={num('upwardThresholdDb', -24)} step={0.5} unit="dB" onChange={(v) => set('upwardThresholdDb', v)} />
-				<ParamKnob {...builtinParamRange(props.kind, 'upwardMaxBoostDb')} label="Up Max" value={num('upwardMaxBoostDb', 0)} step={0.5} unit="dB" onChange={(v) => set('upwardMaxBoostDb', v)} />
-				<ParamKnob {...builtinParamRange(props.kind, 'upwardAttackMs')} label="Up Atk" taper="log" value={num('upwardAttackMs', 100)} step={1} unit="ms" onChange={(v) => set('upwardAttackMs', v)} />
-				<ParamKnob {...builtinParamRange(props.kind, 'upwardReleaseMs')} label="Up Rel" taper="log" value={num('upwardReleaseMs', 300)} step={1} unit="ms" onChange={(v) => set('upwardReleaseMs', v)} />
-			</KnobRow>
-		</div>
-	);
+	return null;
 }
 
 export function ChannelStrip(props: ChannelStripProps) {
@@ -3990,7 +3965,7 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 				const kind: MixerStripKind = isVoice ? 'voice' : 'input';
 				const typeLabel = isVoice ? 'Voice' : 'In';
 				// Processing is direct-input-only: only the voice strip gets
-				// the built-in (gate/EQ/comp/limiter, labelled 内蔵) + VST3
+				// the built-in (gate/EQ/comp/gain, labelled 内蔵) + VST3
 				// chain. Mixer-input/app/other inputs get no inserts at all (not even
 				// empty slots); ChannelStrip also refuses to render the
 				// section for any non-voice kind.
