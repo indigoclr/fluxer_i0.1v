@@ -34,24 +34,23 @@ export {isStudioBridgeTrack} from '@app/features/voice/studio/StudioBridgeTracks
  * handoff. One Microphone-source stereo track is subscribed
  * like any mic and heard exactly once.
  *
- * Single voice send: the Master track publishes muted. It only
- * becomes the audible send after engine PCM actually arrives
- * and the lifecycle has unpublished the standard mic (see
- * StudioBridgeLifecycle); until then the standard mic is the
- * one audible send, and if PCM never arrives the standard mic
- * stays as the explicit fallback. When no route reaches Master
- * (`masterRouted: false`) the Master track is not published at
- * all, so dead-end routing can never take over the send with
- * silence; an audio-share-only bridge still publishes its
- * share track. Mute applies to whichever send is audible; the
- * engine gates voice-mic before the master while muted (PTT
- * excluded) and gates the whole Master OUT after the master
- * while PTT is closed.
+ * Single voice send: the Master track publishes muted and
+ * becomes the audible send only after engine PCM actually
+ * arrives (see StudioBridgeLifecycle). The standard mic is
+ * abolished as a send path: until PCM arrives, and if it never
+ * does, nothing sends (bypass-required, shown in the call bar)
+ * unless the user deliberately enables the bypass fallback.
+ * When no route reaches Master (`masterRouted: false`) the
+ * Master track is not published at all; an audio-share-only
+ * bridge still publishes its share track. Once active, the
+ * Master track is never publication-muted: call mute and PTT
+ * both gate the whole Master OUT after the master stage in
+ * the engine. The direct share track is exempt from both.
  *
  * The AudioContext must actually be running before anything
  * publishes: PCM receipt alone does not prove the worklet
- * renders, and a suspended context would publish silence while
- * the lifecycle removes the standard mic.
+ * renders, and a suspended context would publish silence as
+ * the only send.
  */
 
 export interface StudioPcmFrame {
@@ -71,14 +70,6 @@ const WORKLET_SOURCE = studioRingWorkletSource({
 	processorName: 'fluxer-studio-pcm',
 	defaultChannels: 2,
 });
-
-export interface StudioTrackAssignment {
-	/** Engine bus id (1 = Master OUT, 2 = direct share, 3+ = extras). */
-	readonly bus: number;
-	readonly name: string;
-	readonly channels: 1 | 2;
-	readonly enabled: boolean;
-}
 
 export interface StudioAudioShareSettings {
 	readonly enabled: boolean;
@@ -103,29 +94,20 @@ export interface StudioBridgeSettings extends StudioMixPublishSettings {
 	readonly trackFallback?: 'mix' | 'none';
 	/**
 	 * False when no source route reaches Master: do not publish
-	 * the Master track or take over the voice send (the
-	 * standard mic stays audible). Absent = routed (legacy).
+	 * the Master track; the send is bypass-required (no silent
+	 * standard fallback). Absent = routed (legacy).
 	 */
 	readonly masterRouted?: boolean;
 	/** Audio share: designated output as screen share without
 	 * video, direct, bypassing routing/master/PTT. */
 	readonly audioShare?: StudioAudioShareSettings;
-	/** Extra bus 3+ assignments only. Bus 1 is Master OUT and
-	 * bus 2 is direct share audio: assignments cannot rename
-	 * or suppress them. */
-	readonly trackAssignments?: ReadonlyArray<StudioTrackAssignment>;
 }
 
-export const DEFAULT_STUDIO_MAX_TRACKS = 8;
-
 export interface StudioTrackPublishPlan {
-	readonly cap: number;
 	/** Publish the one Master OUT stereo track. False only when
 	 * nothing is routed to Master. */
 	readonly publishMaster: boolean;
 	readonly masterName: 'Master';
-	readonly extraAssignments: ReadonlyArray<StudioTrackAssignment>;
-	readonly overflowAssignments: ReadonlyArray<StudioTrackAssignment>;
 	/** Audio share with a designated output: screen-share
 	 * audio-only track (bus 2, ScreenShareAudio source, no
 	 * video track), bypassing routing/master/PTT. Peers present
@@ -144,19 +126,12 @@ export interface StudioTrackPublishPlan {
  * bypassing routing/master/PTT.
  */
 export function planStudioTrackPublish(settings: StudioBridgeSettings): StudioTrackPublishPlan {
-	const cap = DEFAULT_STUDIO_MAX_TRACKS;
 	const publishMaster = settings.masterRouted !== false;
 	const outputName = settings.audioShare?.outputName?.trim() ?? '';
 	const publishShareDirect = settings.audioShare?.enabled === true && outputName !== '';
-	const assignments = (settings.trackAssignments ?? []).filter((a) => a.enabled);
-	const extras = assignments.filter((a) => a.bus >= 3);
-	const extraSlots = Math.max(0, cap - (publishMaster ? 1 : 0) - (publishShareDirect ? 1 : 0));
 	return {
-		cap,
 		publishMaster,
 		masterName: 'Master',
-		extraAssignments: extras.slice(0, extraSlots),
-		overflowAssignments: extras.slice(extraSlots),
 		publishShareDirect,
 		shareDirectName: audioShareTrackName(outputName),
 		audioShareToFluxer: publishShareDirect,
@@ -167,18 +142,22 @@ export function planStudioTrackPublish(settings: StudioBridgeSettings): StudioTr
 export interface StudioBridgeHandle {
 	stop(): Promise<void>;
 	readonly voiceSend: StudioTrackPublishPlan['voiceSend'];
-	/** False when nothing reaches Master: lifecycle keeps the
-	 * standard mic as the send immediately. */
+	/** False when nothing reaches Master: bypass-required. */
 	readonly publishMaster: boolean;
 	/**
 	 * Resolves true when the first Master PCM frame (bus 1)
 	 * actually arrives; false when the bridge stops first. The
-	 * lifecycle uses this to switch the audible send from
-	 * standard mic to Master, or keep the standard mic fallback.
+	 * lifecycle uses this to activate Master as the send, or
+	 * stay in bypass-required / deliberate bypass.
 	 */
 	readonly firstMasterPcm: Promise<boolean>;
-	/** Apply the effective call mute to the Master track. */
-	setVoiceSendMuted(muted: boolean): void;
+	/**
+	 * Activate/deactivate the Master track as the audible send.
+	 * Activation (lifecycle confirmed PCM, bypass off) enables
+	 * + unmutes it regardless of call mute; mute/PTT are
+	 * post-master engine gates, never a publication mute.
+	 */
+	setSendActive(active: boolean): void;
 }
 
 const workletReadyByContext = new WeakMap<AudioContext, Promise<void>>();
@@ -229,19 +208,11 @@ export async function startStudioPcmBridge(
 	if (globalPcm == null) throw new Error('studio PCM bridge unavailable (not desktop)');
 	const context = new AudioContext({sampleRate: 48000, latencyHint: 'interactive'});
 	const plan = planStudioTrackPublish(settings);
-	const assignments = plan.extraAssignments;
-	if (plan.overflowAssignments.length > 0) {
-		console.warn('[studio] track cap reached; overflow assignments not published individually', {
-			cap: plan.cap,
-			overflow: plan.overflowAssignments.map((a) => a.name),
-		});
-	}
 	let resolveFirstMasterPcm: (value: boolean) => void = () => undefined;
 	const firstMasterPcm = new Promise<boolean>((resolve) => {
 		resolveFirstMasterPcm = resolve;
 	});
 	let firstMasterPcmSeen = false;
-	const extraTracks = new Map<number, {track: MediaStreamTrack; node: AudioWorkletNode}>();
 	let master: {track: MediaStreamTrack; node: AudioWorkletNode} | null = null;
 	let shareDirect: {track: MediaStreamTrack; node: AudioWorkletNode} | null = null;
 	let unsubscribe: (() => void) | null = null;
@@ -267,7 +238,6 @@ export async function startStudioPcmBridge(
 		}
 		master?.track.stop();
 		shareDirect?.track.stop();
-		for (const extra of extraTracks.values()) extra.track.stop();
 		await context.close().catch(() => undefined);
 		if (failures.length > 0) {
 			throw new Error(`studio bridge unpublish failed for ${failures.length} track(s)`);
@@ -277,17 +247,13 @@ export async function startStudioPcmBridge(
 		if (context.state === 'suspended') await context.resume().catch(() => undefined);
 		if (context.state !== 'running') {
 			// A suspended context renders silence: publishing now
-			// would take over the send with a dead track. Fail so
-			// the lifecycle keeps the standard mic and retries.
+			// would claim the send with a dead track. Fail so the
+			// lifecycle shows bypass-required and retries.
 			throw new Error(`studio AudioContext not running (${context.state})`);
-		}
-		for (const assignment of assignments) {
-			if (assignment.bus <= 2 || extraTracks.has(assignment.bus)) continue;
-			extraTracks.set(assignment.bus, await createBusTrack(context, assignment.bus, assignment.channels));
 		}
 		master = plan.publishMaster ? await createBusTrack(context, 1, 2) : null;
 		shareDirect = plan.publishShareDirect ? await createBusTrack(context, 2, 2) : null;
-		for (const created of [master, shareDirect, ...extraTracks.values()]) {
+		for (const created of [master, shareDirect]) {
 			if (created != null) registerStudioBridgeTrack(created.track);
 		}
 		const masterNode = master?.node ?? null;
@@ -299,12 +265,7 @@ export async function startStudioPcmBridge(
 				firstMasterPcmSeen = true;
 				resolveFirstMasterPcm(true);
 			}
-			const extra = extraTracks.get(frame.bus);
-			if (extra != null) {
-				if (frame.channels === (assignments.find((a) => a.bus === frame.bus)?.channels ?? frame.channels)) {
-					extra.node.port.postMessage(frame.samples);
-				}
-			} else if (frame.bus === 1) {
+			if (frame.bus === 1) {
 				if (frame.channels === 2) masterNode?.port.postMessage(frame.samples);
 			} else if (frame.bus === 2) {
 				if (frame.channels === 2) shareDirectNode?.port.postMessage(frame.samples);
@@ -313,8 +274,7 @@ export async function startStudioPcmBridge(
 		});
 		if (master != null) {
 			// Starts muted (track disabled + publication muted):
-			// the standard mic stays the one audible send until
-			// the lifecycle confirms PCM and removes it.
+			// nothing sends until the lifecycle confirms PCM.
 			master.track.enabled = false;
 			const publication = await participant.publishTrack(master.track, {
 				...buildStudioMasterPublishOptions(settings),
@@ -331,17 +291,6 @@ export async function startStudioPcmBridge(
 				}),
 			);
 		}
-		for (const assignment of assignments) {
-			const extra = extraTracks.get(assignment.bus);
-			if (extra == null) continue;
-			publications.push(
-				await participant.publishTrack(extra.track, {
-					...buildStudioMixPublishOptions(settings),
-					name: assignment.name,
-					forceStereo: assignment.channels === 2,
-				}),
-			);
-		}
 	} catch (error) {
 		await cleanup().catch(() => undefined);
 		throw error;
@@ -351,14 +300,14 @@ export async function startStudioPcmBridge(
 		voiceSend: plan.voiceSend,
 		publishMaster: plan.publishMaster,
 		firstMasterPcm,
-		setVoiceSendMuted(muted: boolean): void {
+		setSendActive(active: boolean): void {
 			if (master == null || stopped) return;
-			master.track.enabled = !muted;
+			master.track.enabled = active;
 			const publication = publications.find(
 				(pub) => pub.track?.mediaStreamTrack === master?.track,
 			);
 			if (publication != null) {
-				void (muted ? publication.mute() : publication.unmute()).catch(() => undefined);
+				void (active ? publication.unmute() : publication.mute()).catch(() => undefined);
 			}
 		},
 		async stop(): Promise<void> {
