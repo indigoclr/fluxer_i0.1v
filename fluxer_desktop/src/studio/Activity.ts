@@ -13,17 +13,27 @@
  * - In a call: only the voice chain wakes. Mixer input capture
  *   runs only while sharing; the Discord adapter only while sending.
  * - Transitions are debounced with a grace period so joining/leaving
- *   or brief mutes do not thrash plugin load/unload, and waking is
- *   demand-driven: audio passes dry until the chain reports active,
- *   so a slow plugin can never block or silence the call.
+ *   or brief mutes do not thrash plugin load/unload. Engine/plugin
+ *   failure is no-send with explicit display, never a raw-mic or
+ *   dry-pass fallback.
  */
 
 /**
  * Identity of the output screen-share direct audio captures
  * (same selection shape as a mixer input). Only a mixer input
- * capturing this exact output is suppressed in the master;
- * absent identity suppresses nothing.
+ * capturing this exact output is suppressed in the master.
+ * A live direct share with unknown identity is reported as
+ * 'unknown-system-audio' (render/process inputs suppressed),
+ * never as absent: doubling is worse than suppressing.
  */
+export const UNKNOWN_SYSTEM_AUDIO_IDENTITY: ScreenShareAudioOutputIdentity = {
+	inputKind: 'unknown-system-audio',
+	inputGroup: null,
+	deviceId: null,
+	targetProcessId: null,
+	targetProcessName: null,
+	channelPairStart: null,
+};
 export interface ScreenShareAudioOutputIdentity {
 	readonly inputKind: string;
 	readonly inputGroup?: string | null;
@@ -233,7 +243,7 @@ export class ActivityAggregator {
 			shareAudioDirect: this.shareAudioDirect || this.screenShareAudioDirect,
 			screenShareAudioDirect: this.screenShareAudioDirect,
 			screenShareAudioOutput: this.screenShareAudioDirect
-				? this.screenShareAudioOutput
+				? (this.screenShareAudioOutput ?? UNKNOWN_SYSTEM_AUDIO_IDENTITY)
 				: null,
 			discordSending: this.discordSending || this.manualDiscordSending,
 			studioUiVisible: [...this.uiVisibleBySource.values()].some(Boolean),
@@ -277,13 +287,12 @@ export class ActivityAggregator {
 				if (typeof report.inCall === 'boolean') this.voiceInCall = report.inCall;
 				if (typeof report.voiceSendMuted === 'boolean') this.voiceSendMuted = report.voiceSendMuted;
 				if (typeof report.pushToTalkGated === 'boolean') this.pushToTalkGated = report.pushToTalkGated;
-				// Leaving the call clears the voice-mic mute gate:
-				// Discord-only sending afterwards is a separate
-				// explicit send and must not stay silently gated by a
-				// stale call mute. The PTT gate is not cleared: it is
-				// current key/mode state and Discord sending re-reports
-				// it on start.
-				if (report.inCall === false) this.voiceSendMuted = false;
+				// Leaving the call does NOT clear the mute gate:
+				// overall mute is current user state shared by
+				// Fluxer and Discord sending, and Discord-only
+				// sending after leaving must stay muted until the
+				// user unmutes (the renderer re-reports the current
+				// value on every mute change and Discord start).
 				break;
 			case 'share':
 				// The audio-share slot owns only its direct flag.
