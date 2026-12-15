@@ -215,6 +215,9 @@ describe('parseEngineEvent editor diagnostics', () => {
 				fixedCaptureFrames: 999,
 				fixedCaptureAgeMs: 12,
 				fixedCaptureStalled: false,
+				additionalCaptureFrames: 777,
+				additionalCaptureAgeMs: 1600,
+				additionalCaptureStalled: true,
 				shareCaptureFrames: 555,
 				shareCaptureAgeMs: null,
 				suppressedPeakDb: -20,
@@ -229,6 +232,9 @@ describe('parseEngineEvent editor diagnostics', () => {
 			fixedCaptureFrames: 999,
 			fixedCaptureAgeMs: 12,
 			fixedCaptureStalled: false,
+			additionalCaptureFrames: 777,
+			additionalCaptureAgeMs: 1600,
+			additionalCaptureStalled: true,
 			shareCaptureFrames: 555,
 			shareCaptureAgeMs: null,
 			suppressedPeakDb: -20,
@@ -385,7 +391,17 @@ process.stdin.on('data', (chunk) => {
 		}
 		if (command.type === 'open-editor') {
 			emit({type: 'editor-opening', slotId: command.slotId});
-			emit({type: 'editor-opened', slotId: command.slotId, name: 'Fake', visible: true, diagnostics: ''});
+			if (mode === 'editor-hang') {
+				// First attempt hangs in vendor creation (no
+				// completion event); the explicit retry opens.
+				globalThis.__editorAttempts = (globalThis.__editorAttempts || 0) + 1;
+				if (globalThis.__editorAttempts >= 2) emit({type: 'editor-opened', slotId: command.slotId, name: 'Fake', visible: true, diagnostics: ''});
+			} else if (mode === 'editor-slow') {
+				// Completes only after the deadline (auth popup).
+				setTimeout(() => emit({type: 'editor-opened', slotId: command.slotId, name: 'Fake', visible: true, diagnostics: ''}), 700);
+			} else {
+				emit({type: 'editor-opened', slotId: command.slotId, name: 'Fake', visible: true, diagnostics: ''});
+			}
 		}
 		if (command.type === 'close-editor') {
 			emit({type: 'editor-closed', slotId: command.slotId, x: 1, y: 2});
@@ -483,6 +499,48 @@ describe('StudioEngine lifecycle (fake engine process)', () => {
 		// Closing the editor releases the hold; idle shutdown follows.
 		engine.closeEditor('slot-1');
 		await waitFor(() => !engine.getStatus().running);
+	});
+
+	it('editor-open hang surfaces a named timeout, keeps the engine held, and retry opens', async () => {
+		const events: Array<{type: string; stage?: string}> = [];
+		const {engine} = makeEngine(
+			'editor-hang',
+			{editorOpenTimeoutMs: 200},
+			{onEvent: (event: {type: string; stage?: string}) => events.push(event)},
+		);
+		const profile = profileWithSlot();
+		expect(engine.openEditor('slot-1', profile).ok).toBe(true);
+		// Deadline expiry: named failure, not an eternal "opening".
+		await waitFor(() =>
+			events.some((event) => event.type === 'editor-failed' && event.stage === 'editor-open-timeout'),
+		);
+		expect(engine.getStatus().lastError).toContain('editor-open-timeout');
+		// Idle activity must not shut the engine down while the
+		// (possibly popup-waiting) creation is still in flight.
+		engine.setActivity(IDLE_ACTIVITY, profile);
+		await sleep(400);
+		expect(engine.getStatus().running).toBe(true);
+		// Explicit retry is possible and opens; the failure clears.
+		expect(engine.openEditor('slot-1', profile).ok).toBe(true);
+		await waitFor(() => events.some((event) => event.type === 'editor-opened'));
+		await waitFor(() => engine.getStatus().lastError == null);
+	});
+
+	it('late editor-opened after the deadline recovers instead of staying failed', async () => {
+		const events: Array<{type: string; stage?: string}> = [];
+		const {engine} = makeEngine(
+			'editor-slow',
+			{editorOpenTimeoutMs: 200},
+			{onEvent: (event: {type: string; stage?: string}) => events.push(event)},
+		);
+		const profile = profileWithSlot();
+		expect(engine.openEditor('slot-1', profile).ok).toBe(true);
+		await waitFor(() =>
+			events.some((event) => event.type === 'editor-failed' && event.stage === 'editor-open-timeout'),
+		);
+		await waitFor(() => events.some((event) => event.type === 'editor-opened'));
+		await waitFor(() => engine.getStatus().lastError == null);
+		expect(engine.getStatus().running).toBe(true);
 	});
 
 	it('sends the saved per-slot editor position on open-editor', async () => {
