@@ -34,10 +34,15 @@ import {isActiveVoiceChannelP2p} from '@app/features/voice/state/ChannelP2pStatu
 import VoiceCallLayout from '@app/features/voice/state/VoiceCallLayout';
 import VoicePrompts from '@app/features/voice/state/VoicePrompts';
 import VoiceSettings from '@app/features/voice/state/VoiceSettings';
-import {getStandardMicSyncState, noteStandardMicExplicitChange, onStandardMicSyncChange, verifyStandardMicSync} from '@app/features/voice/studio/MicDeviceSync';
+import {failStandardMicExplicitChange, getStandardMicSyncState, noteStandardMicExplicitChange, onStandardMicSyncChange, verifyStandardMicSync} from '@app/features/voice/studio/MicDeviceSync';
 import {useFixedTrackInputVolume} from '@app/features/voice/studio/FixedInputVolume';
 import {isStandardInputVolumeUiVisible} from '@app/features/voice/studio/StudioSendPolicy';
-import {hasDeviceLabels, resolveEffectiveDeviceId} from '@app/features/voice/utils/VoiceDeviceManager';
+import {
+	hasDeviceLabels,
+	isStoredDeviceIdStale,
+	resolveEffectiveDeviceId,
+	STALE_OUTPUT_DEVICE_NOTICE,
+} from '@app/features/voice/utils/VoiceDeviceManager';
 import {
 	formatVoiceAudioDeviceLabel,
 	getVoiceDeafenedByModeratorsStatusLabel,
@@ -123,15 +128,31 @@ const VoiceAudioDeviceSubmenu: React.FC<VoiceAudioDeviceSubmenuProps> = observer
 	const effectiveDeviceId = resolveEffectiveDeviceId(storedDeviceId, devices);
 	const effectiveDevice = devices.find((device) => device.deviceId === effectiveDeviceId) ?? null;
 	const fallbackLabel = i18n._(isInput ? MICROPHONE_2_DESCRIPTOR : SPEAKER_2_DESCRIPTOR);
-	const currentDeviceLabel = effectiveDevice
+	const currentDeviceLabelBase = effectiveDevice
 		? formatVoiceAudioDeviceLabel(i18n, effectiveDevice, fallbackLabel)
 		: i18n._(DEFAULT_3_DESCRIPTOR);
+	// Stale stored output: preserved, effective default only,
+	// explicit notice (same wording as mixer / settings).
+	const currentDeviceLabel =
+		!isInput && isStoredDeviceIdStale(storedDeviceId, devices)
+			? `${currentDeviceLabelBase}（${STALE_OUTPUT_DEVICE_NOTICE}）`
+			: currentDeviceLabelBase;
 	const selectDevice = (deviceId: string): void => {
 		if (isInput) {
 			// Provisional guard before the settings write (see
 			// noteStandardMicExplicitChange).
-			noteStandardMicExplicitChange(deviceId);
-			VoiceSettingsCommands.update({inputDeviceId: deviceId});
+			const syncGeneration = noteStandardMicExplicitChange(deviceId);
+			try {
+				VoiceSettingsCommands.update({inputDeviceId: deviceId});
+			} catch (error) {
+				// Demote the provisional guard to explicit
+				// no-send instead of leaving "syncing" forever.
+				failStandardMicExplicitChange(
+					syncGeneration,
+					`入力デバイスの変更に失敗しました: ${error instanceof Error ? error.message : String(error)}。送信は停止しています。入力デバイスを選び直してください`,
+				);
+				return;
+			}
 			// Keep the studio (WASAPI) mic in sync by name; ambiguous
 			// same-name devices are left unchanged (badge in settings).
 			void verifyStandardMicSync().catch(() => undefined);
