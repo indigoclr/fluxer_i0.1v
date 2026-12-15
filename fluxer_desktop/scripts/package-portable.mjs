@@ -131,7 +131,11 @@ try {
 const stage = path.join(output, name);
 fs.rmSync(stage, {recursive: true, force: true});
 fs.mkdirSync(stage, {recursive: true});
-fs.cpSync(input, stage, {recursive: true});
+// verbatimSymlinks: keep relative symlink targets relative (the
+// Linux legacy fluxer_desktop -> fluxer). The default rewrites them
+// to absolute paths on the build machine, which would ship a link
+// pointing at the CI runner instead of the extracted folder.
+fs.cpSync(input, stage, {recursive: true, verbatimSymlinks: true});
 
 // Lightweighting: drop source maps and Electron locales other than
 // English/Japanese from the staged copy (never from the input). The
@@ -249,7 +253,11 @@ if (process.platform === 'win32') {
 		},
 	);
 } else {
-	execFileSync('zip', ['-r', '-q', path.resolve(zipPath), name], {cwd: output, stdio: 'inherit'});
+	// -y stores symlinks as symlinks. Without it zip follows them and
+	// archives the target bytes again: the Linux legacy symlink
+	// fluxer_desktop -> fluxer alone duplicated the whole executable
+	// inside the ZIP.
+	execFileSync('zip', ['-r', '-y', '-q', path.resolve(zipPath), name], {cwd: output, stdio: 'inherit'});
 }
 try {
 	// The ZIP itself is the artifact users download: prove it holds
