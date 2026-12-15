@@ -8,6 +8,9 @@
  * engine built for the wrong platform/architecture, or without the
  * Discord bot runtime: each of those used to degrade to a runtime
  * "not found / not included" message in a build that looked green.
+ * The portable ZIP is reconciled entry-by-entry against the verified
+ * staged folder, its data/ must ship empty, and every native binary
+ * in the package must match the target platform/arch.
  * Everything here throws on the first problem so packaging fails.
  */
 
@@ -155,6 +158,146 @@ function readFileOrThrow(filePath, label) {
 	return buffer;
 }
 
+/**
+ * File names that must contain a native binary for the target:
+ * executables, shared libraries and Node addons. Extensionless
+ * helpers (fluxer, chrome-sandbox, chrome_crashpad_handler, macOS
+ * framework/helper binaries) are sniffed by magic instead, see
+ * isExtensionlessName.
+ */
+function isNativeEntryName(entryName) {
+	const base = entryName.split('/').at(-1);
+	return /\.(exe|dll|ocx|sys|node|dylib)$/i.test(base) || /\.so(\.\d+)*$/i.test(base);
+}
+
+function isExtensionlessName(entryName) {
+	const base = entryName.split('/').at(-1);
+	return base.length > 0 && !base.includes('.');
+}
+
+/**
+ * Strict arch gate for every native binary in the package, not only
+ * the main executable and studio engine: a wrong-arch .dll/.node/.so
+ * (e.g. an arm64 DAVE binding in an x64 package) must fail packaging
+ * explicitly instead of failing to load on the user's machine.
+ * Single-arch packages must contain exactly that arch. A universal
+ * (macOS) package legitimately holds single-arch slices and
+ * per-arch bindings side by side, so there every slice must be one
+ * of x64/arm64; the main executable/engine keep the stricter
+ * both-arches rule in verifyBinaryBytes.
+ */
+function verifyNativeBinaryBytes(buffer, {platform, arch, label}) {
+	const targetPlatform = normalizePlatform(platform);
+	const detected = detectBinary(buffer);
+	if (detected == null) {
+		throw new Error(`${label} is not a recognized executable (expected a ${targetPlatform}/${arch} binary).`);
+	}
+	const formats = PLATFORM_FORMATS[targetPlatform];
+	if (formats != null && !formats.includes(detected.format)) {
+		throw new Error(
+			`${label} is a ${detected.format} binary (${detected.archs.join(', ')}), ` +
+				`but this package targets ${targetPlatform}/${arch}. Rebuild it for the target platform.`,
+		);
+	}
+	const matches =
+		arch === 'universal'
+			? detected.archs.length > 0 && detected.archs.every((entry) => entry === 'x64' || entry === 'arm64')
+			: detected.archs.length === 1 && detected.archs[0] === arch;
+	if (!matches) {
+		throw new Error(
+			`${label} is built for ${detected.archs.join(', ') || 'an unknown architecture'}, ` +
+				`but this package targets ${targetPlatform}/${arch}. ` +
+				'Rebuild it for the target architecture before packaging.',
+		);
+	}
+	return detected;
+}
+
+/**
+ * Check one candidate file's header bytes: native-named files must
+ * be recognized target binaries; extensionless files are checked
+ * only when their magic says they are binaries (LICENSE and other
+ * text helpers pass). Returns true when a binary was verified.
+ */
+function verifyNativeCandidateBytes(buffer, {platform, arch, label, entryName}) {
+	if (isNativeEntryName(entryName)) {
+		verifyNativeBinaryBytes(buffer, {platform, arch, label});
+		return true;
+	}
+	if (isExtensionlessName(entryName) && detectBinary(buffer) != null) {
+		verifyNativeBinaryBytes(buffer, {platform, arch, label});
+		return true;
+	}
+	return false;
+}
+
+/** First bytes of a file, enough for PE/ELF/Mach-O identification. */
+function readFileHeaderSync(filePath, maxBytes = 1024 * 1024) {
+	const handle = fs.openSync(filePath, 'r');
+	try {
+		const size = Math.min(fs.fstatSync(handle).size, maxBytes);
+		const buffer = Buffer.alloc(size);
+		fs.readSync(handle, buffer, 0, size, 0);
+		return buffer;
+	} finally {
+		fs.closeSync(handle);
+	}
+}
+
+/**
+ * Walk a packaged/staged directory once, collecting every file,
+ * symlink and directory by package-relative POSIX path. Symlinks
+ * are recorded, never followed, so a link and its target stay
+ * distinct entries exactly as they must appear in the ZIP.
+ */
+function walkPackageDir(rootDir) {
+	const files = new Map();
+	const symlinks = new Map();
+	const dirs = new Set();
+	const walk = (dir, prefix) => {
+		for (const entry of fs.readdirSync(dir, {withFileTypes: true})) {
+			const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+			const full = path.join(dir, entry.name);
+			if (entry.isSymbolicLink()) {
+				symlinks.set(rel, {target: fs.readlinkSync(full), fullPath: full});
+			} else if (entry.isDirectory()) {
+				dirs.add(rel);
+				walk(full, rel);
+			} else if (entry.isFile()) {
+				files.set(rel, {fullPath: full, size: fs.statSync(full).size});
+			} else {
+				throw new Error(`packaged app contains an unsupported filesystem entry: ${full}`);
+			}
+		}
+	};
+	walk(rootDir, '');
+	return {files, symlinks, dirs};
+}
+
+/**
+ * The portable data/ directory ships empty (only the empty .keep
+ * placeholder): anything else is a previous user's profile/settings
+ * leaking into the distribution ZIP. `relNames` are package-relative
+ * POSIX paths of files/symlinks; returns the contaminating names.
+ */
+function dataContamination(relNames) {
+	return relNames.filter((rel) => rel.startsWith('data/') && rel !== 'data/.keep');
+}
+
+function assertNoDataContamination(relNames, where) {
+	const contaminated = dataContamination(relNames);
+	if (contaminated.length > 0) {
+		throw new Error(
+			[
+				`${where} contains file(s) under data/ other than the empty data/.keep placeholder; ` +
+					'a portable package must ship with an empty data/ (user profile data must never be distributed):',
+				...contaminated.slice(0, 20).map((entry) => `  - ${entry}`),
+				...(contaminated.length > 20 ? [`  - ... and ${contaminated.length - 20} more`] : []),
+			].join('\n'),
+		);
+	}
+}
+
 /** The release gate for the engine in dist-bin/ (beforePack) and in the package (afterPack). */
 function verifyStudioEngineBinary(filePath, {platform, arch}) {
 	const buffer = readFileOrThrow(
@@ -165,8 +308,13 @@ function verifyStudioEngineBinary(filePath, {platform, arch}) {
 	return verifyBinaryBytes(buffer, {platform, arch, label: `studio engine at ${filePath}`});
 }
 
-/** Synchronous asar header listing (same format electron-builder writes). */
-function readAsarFileListSync(asarPath) {
+/**
+ * Synchronous asar listing (same format electron-builder writes):
+ * Map of path -> {size, offset, unpacked}. File data starts at
+ * 16 + headerLength + offset; unpacked entries live in the sibling
+ * app.asar.unpacked/ directory instead.
+ */
+function readAsarEntriesSync(asarPath) {
 	const buffer = readFileOrThrow(asarPath, 'packaged app.asar');
 	if (buffer.length < 16) throw new Error(`packaged app.asar is truncated: ${asarPath}`);
 	const headerLength = buffer.readUInt32LE(12);
@@ -177,16 +325,65 @@ function readAsarFileListSync(asarPath) {
 	} catch {
 		throw new Error(`packaged app.asar header is not valid JSON: ${asarPath}`);
 	}
-	const files = new Set();
+	const entries = new Map();
 	const walk = (node, prefix) => {
 		for (const [name, child] of Object.entries(node?.files ?? {})) {
 			const childPath = prefix ? `${prefix}/${name}` : name;
 			if (child?.files) walk(child, childPath);
-			else files.add(childPath);
+			else {
+				entries.set(childPath, {
+					size: Number(child?.size ?? 0),
+					offset: Number(child?.offset ?? 0),
+					unpacked: child?.unpacked === true,
+				});
+			}
 		}
 	};
 	walk(header, '');
-	return files;
+	return {entries, buffer, dataStart: 16 + headerLength};
+}
+
+function readAsarFileListSync(asarPath) {
+	return new Set(readAsarEntriesSync(asarPath).entries.keys());
+}
+
+/**
+ * Arch-check every native binary carried inside app.asar. Unpacked
+ * natives are checked as real files by the directory/ZIP walk, but
+ * their unpacked file must exist: an asar entry pointing at a
+ * missing app.asar.unpacked file fails to load at runtime.
+ */
+function verifyAsarNativeBinaries(resourcesDir, {platform, arch}) {
+	const asarPath = path.join(resourcesDir, 'app.asar');
+	const {entries, buffer, dataStart} = readAsarEntriesSync(asarPath);
+	let checked = 0;
+	for (const [entryName, entry] of entries) {
+		if (!isNativeEntryName(entryName) && !isExtensionlessName(entryName)) continue;
+		if (entry.unpacked) {
+			if (isNativeEntryName(entryName)) {
+				const unpackedPath = path.join(resourcesDir, 'app.asar.unpacked', ...entryName.split('/'));
+				if (!fs.existsSync(unpackedPath)) {
+					throw new Error(
+						`native binary ${entryName} is marked unpacked in app.asar but is missing: ${unpackedPath}`,
+					);
+				}
+			}
+			continue;
+		}
+		const start = dataStart + entry.offset;
+		const header = buffer.subarray(start, Math.min(buffer.length, start + Math.min(entry.size, 1024 * 1024)));
+		if (
+			verifyNativeCandidateBytes(header, {
+				platform,
+				arch,
+				entryName,
+				label: `native binary inside app.asar (${entryName})`,
+			})
+		) {
+			checked += 1;
+		}
+	}
+	return checked;
 }
 
 function daveyBindingPackage(platform, arch) {
@@ -300,6 +497,8 @@ function verifyPackagedAppDir(
 		requireEngine = true,
 		expectedSourceSha,
 		expectedElectronKind,
+		expectedName,
+		expectedVersion,
 	} = {},
 ) {
 	const targetPlatform = normalizePlatform(platform);
@@ -315,6 +514,23 @@ function verifyPackagedAppDir(
 	const enginePath = path.join(layout.resourcesDir, 'studio-engine', studioEngineBinaryName(targetPlatform));
 	if (requireEngine) verifyStudioEngineBinary(enginePath, {platform: targetPlatform, arch});
 	verifyDiscordRuntime(layout.resourcesDir, {platform: targetPlatform, arch});
+	// Every native binary in the package (Electron helpers, .dll/.so/
+	// .dylib, unpacked .node addons, extensionless helpers) must match
+	// the target platform/arch, not only the executable and engine.
+	// data/ is excluded here: its contents are gated by the portable
+	// data-contamination check below (and must ship empty).
+	const walked = walkPackageDir(appOutDir);
+	for (const [rel, file] of walked.files) {
+		if (rel.startsWith('data/')) continue;
+		if (!isNativeEntryName(rel) && !isExtensionlessName(rel)) continue;
+		verifyNativeCandidateBytes(readFileHeaderSync(file.fullPath), {
+			platform: targetPlatform,
+			arch,
+			entryName: rel,
+			label: `native binary in packaged app (${rel})`,
+		});
+	}
+	verifyAsarNativeBinaries(layout.resourcesDir, {platform: targetPlatform, arch});
 	if (portable) {
 		const marker = path.join(appOutDir, '.portable');
 		if (!fs.existsSync(marker) || !fs.statSync(marker).isFile()) {
@@ -323,6 +539,14 @@ function verifyPackagedAppDir(
 		const dataDir = path.join(appOutDir, 'data');
 		if (!fs.existsSync(dataDir) || !fs.statSync(dataDir).isDirectory()) {
 			throw new Error(`portable data directory is missing: ${dataDir}`);
+		}
+		// data/ ships empty apart from the .keep placeholder. A staged
+		// folder copied from a previously-run portable install would
+		// otherwise distribute that user's profile and settings.
+		assertNoDataContamination([...walked.files.keys(), ...walked.symlinks.keys()], 'portable package');
+		const keepPath = path.join(dataDir, '.keep');
+		if (fs.existsSync(keepPath) && fs.statSync(keepPath).size !== 0) {
+			throw new Error(`portable data/.keep placeholder must be empty: ${keepPath}`);
 		}
 		readFileOrThrow(path.join(appOutDir, 'PORTABLE.md'), 'portable documentation (PORTABLE.md)');
 		// BUILD-METADATA.json (source commit + Electron kind) ships on
@@ -333,6 +557,8 @@ function verifyPackagedAppDir(
 			arch,
 			expectedSourceSha,
 			expectedElectronKind,
+			expectedName,
+			expectedVersion,
 		});
 		if (targetPlatform === 'linux') {
 			for (const file of LINUX_PORTABLE_FILES) {
@@ -398,6 +624,9 @@ const CRC_TABLE = (() => {
 })();
 
 function crc32(buffer) {
+	// Full-entry reconciliation CRCs every staged file (hundreds of
+	// MB); use the native implementation when Node provides it.
+	if (typeof zlib.crc32 === 'function') return zlib.crc32(buffer) >>> 0;
 	let crc = -1;
 	for (let index = 0; index < buffer.length; index += 1) {
 		crc = (crc >>> 8) ^ CRC_TABLE[(crc ^ buffer[index]) & 0xff];
@@ -409,9 +638,15 @@ function crc32(buffer) {
 function listZipEntries(zipPath) {
 	const buffer = readFileOrThrow(zipPath, 'portable ZIP');
 	// End of central directory: scan the tail for the EOCD signature.
+	// A candidate only counts when its comment length reaches exactly
+	// to EOF, so EOCD signature bytes inside the archive comment are
+	// not mistaken for the real record.
 	let eocd = -1;
 	for (let offset = buffer.length - 22; offset >= Math.max(0, buffer.length - 22 - 65536); offset -= 1) {
-		if (buffer.readUInt32LE(offset) === 0x06054b50) {
+		if (
+			buffer.readUInt32LE(offset) === 0x06054b50 &&
+			offset + 22 + buffer.readUInt16LE(offset + 20) === buffer.length
+		) {
 			eocd = offset;
 			break;
 		}
@@ -474,31 +709,68 @@ function readZipEntry(zipPath, entry, zipBuffer) {
  * Verify the portable ZIP itself: executable, studio engine (arch
  * checked from the zipped bytes), app.asar (Discord runtime carrier),
  * .portable, data/ and PORTABLE.md under one consistent root (either
- * `<name>/...` or the archive root). When `stagedDir` is given, the
- * zipped executable/engine/asar/docs must be byte-identical (size +
- * CRC) to the staged files that already passed directory checks, so
- * the Discord runtime verified in the staged asar is the one shipped.
+ * `<name>/...` or the archive root). data/ must ship empty apart
+ * from the .keep placeholder, and every native binary in the ZIP
+ * (helpers, .dll/.so/.dylib, unpacked .node) must match the target
+ * platform/arch. When `stagedDir` is given, ALL entries are
+ * reconciled against the staged folder that already passed
+ * directory checks: every ZIP entry must correspond to a staged
+ * file/symlink/directory with identical size + CRC, and every
+ * staged file/symlink must be present in the ZIP. Extra, missing or
+ * altered entries fail packaging explicitly, so what was verified
+ * is exactly what ships. (Directory entries are optional in ZIPs,
+ * so staged directories need not have one; a directory entry that
+ * is present must still correspond to a staged directory.)
  */
-function verifyPortableZip(zipPath, {name, platform, arch, stagedDir, expectedSourceSha, expectedElectronKind} = {}) {
+function verifyPortableZip(zipPath, {name, platform, arch, stagedDir, expectedSourceSha, expectedElectronKind, expectedVersion} = {}) {
 	const targetPlatform = normalizePlatform(platform);
 	const entries = listZipEntries(zipPath);
 	const byName = new Map(entries.map((entry) => [entry.name, entry]));
-	if (byName.size !== entries.length) {
-		// Duplicate names make "the shipped file" ambiguous: extractors
-		// disagree on which copy wins, so this is a packaging failure.
-		const seen = new Set();
-		const duplicates = entries.filter((entry) => (seen.has(entry.name) ? true : (seen.add(entry.name), false)));
+	// Duplicate names make "the shipped file" ambiguous: extractors
+	// disagree on which copy wins, so this is a packaging failure.
+	// Windows extraction is also case-insensitive, so on win32 two
+	// entries differing only by case collide the same way.
+	const duplicateKey = (entry) => (targetPlatform === 'win32' ? entry.name.toLowerCase() : entry.name);
+	const seenKeys = new Set();
+	const duplicates = entries.filter((entry) => {
+		const key = duplicateKey(entry);
+		if (seenKeys.has(key)) return true;
+		seenKeys.add(key);
+		return false;
+	});
+	if (duplicates.length > 0) {
 		throw new Error(
 			`portable ZIP contains duplicate entries: ${[...new Set(duplicates.map((entry) => entry.name))].join(', ')}`,
 		);
 	}
 	for (const entry of entries) {
+		// Entry names must stay inside the extraction folder: absolute,
+		// drive/UNC or `..` names would write outside the package.
+		const segments = entry.name.split('/');
+		if (
+			entry.name === '' ||
+			entry.name.startsWith('/') ||
+			/^[a-zA-Z]:/.test(entry.name) ||
+			segments.some((segment) => segment === '..' || segment === '.') ||
+			segments.slice(0, -1).some((segment) => segment === '')
+		) {
+			throw new Error(`portable ZIP entry name escapes the package: ${entry.name}`);
+		}
 		// A symlink entry must stay inside the package: an absolute or
 		// escaping target would point the extracted app at host files.
+		// Targets are checked with Windows separators and drive/UNC
+		// absolutes too, not only POSIX forms.
 		if (((entry.externalAttrs >>> 16) & 0o170000) === 0o120000) {
 			const target = readZipEntry(zipPath, entry).toString('utf8');
-			const resolved = path.posix.normalize(path.posix.join(path.posix.dirname(entry.name), target));
-			if (path.posix.isAbsolute(target) || resolved.startsWith('../') || resolved === '..') {
+			const posixTarget = target.replace(/\\/g, '/');
+			const resolved = path.posix.normalize(path.posix.join(path.posix.dirname(entry.name), posixTarget));
+			if (
+				path.posix.isAbsolute(posixTarget) ||
+				/^[a-zA-Z]:\//.test(posixTarget) ||
+				posixTarget.startsWith('//') ||
+				resolved.startsWith('../') ||
+				resolved === '..'
+			) {
 				throw new Error(`portable ZIP symlink ${entry.name} escapes the package: ${target}`);
 			}
 		}
@@ -514,8 +786,21 @@ function verifyPortableZip(zipPath, {name, platform, arch, stagedDir, expectedSo
 	const asarRel = `${resourcesRel}/app.asar`;
 	const required = [executableRel, engineRel, asarRel, '.portable', 'PORTABLE.md', 'BUILD-METADATA.json'];
 	if (targetPlatform === 'linux') required.push(...LINUX_PORTABLE_FILES, 'chrome-sandbox');
-	// Root prefix: '<name>/' when the archive wraps the folder, else ''.
-	const prefix = name != null && byName.has(`${name}/${executableRel}`) ? `${name}/` : '';
+	// Root prefix is always the wrapped '<name>/' folder. Accepting
+	// an archive-root layout here once let the Windows packager ship
+	// a ZIP whose Fluxer.exe was not where the CI launch proof (and
+	// the documented extraction layout) looks for it, making the
+	// proof unreachable. Fail at packaging time instead.
+	if (name == null || name === '') {
+		throw new Error('portable ZIP verification requires the package name to check the wrapped root folder.');
+	}
+	const prefix = `${name}/`;
+	if (!byName.has(`${prefix}${executableRel}`)) {
+		throw new Error(
+			`portable ZIP must wrap the app in the ${prefix} folder (missing ${prefix}${executableRel}); ` +
+				`an archive-root layout does not match the extraction layout consumers use. ZIP: ${zipPath}`,
+		);
+	}
 	const missing = required.filter((entryName) => !byName.has(`${prefix}${entryName}`));
 	const hasData =
 		byName.has(`${prefix}data/`) || [...byName.keys()].some((entryName) => entryName.startsWith(`${prefix}data/`));
@@ -528,6 +813,16 @@ function verifyPortableZip(zipPath, {name, platform, arch, stagedDir, expectedSo
 				`ZIP: ${zipPath}`,
 			].join('\n'),
 		);
+	}
+	// data/ ships empty apart from the .keep placeholder, whether or
+	// not a staged folder is available to reconcile against.
+	const zipRelNames = entries
+		.filter((entry) => !entry.name.endsWith('/'))
+		.map((entry) => (prefix && entry.name.startsWith(prefix) ? entry.name.slice(prefix.length) : entry.name));
+	assertNoDataContamination(zipRelNames, 'portable ZIP');
+	const keepEntry = byName.get(`${prefix}data/.keep`);
+	if (keepEntry != null && keepEntry.size !== 0) {
+		throw new Error(`portable ZIP data/.keep placeholder must be empty (size ${keepEntry.size}).`);
 	}
 	// The shipped engine/executable bytes must match the target arch,
 	// not just exist under the right name.
@@ -546,6 +841,8 @@ function verifyPortableZip(zipPath, {name, platform, arch, stagedDir, expectedSo
 		arch,
 		expectedSourceSha,
 		expectedElectronKind,
+		expectedName: name,
+		expectedVersion,
 	});
 	if (targetPlatform === 'linux') {
 		// Everything the user/engine/sandbox must execute needs its
@@ -561,20 +858,115 @@ function verifyPortableZip(zipPath, {name, platform, arch, stagedDir, expectedSo
 		}
 	}
 	if (stagedDir) {
-		const stagedEntries = [executableRel, engineRel, asarRel, '.portable', 'PORTABLE.md', 'BUILD-METADATA.json'];
-		if (targetPlatform === 'linux') stagedEntries.push(...LINUX_PORTABLE_FILES, 'chrome-sandbox');
-		for (const entryName of stagedEntries) {
-			const staged = fs.readFileSync(path.join(stagedDir, ...entryName.split('/')));
-			const zipped = byName.get(`${prefix}${entryName}`);
-			if (zipped.size !== staged.length || zipped.crc !== crc32(staged)) {
-				throw new Error(
-					`portable ZIP entry ${prefix}${entryName} does not match the verified staged file ` +
-						`(zip size ${zipped.size}/crc ${zipped.crc.toString(16)}, staged size ${staged.length}/crc ${crc32(staged).toString(16)}).`,
-				);
-			}
+		reconcileZipWithStagedDir(zipPath, entries, {prefix, stagedDir, platform: targetPlatform, arch});
+	} else {
+		// Without a staged folder, arch-check the zipped native bytes
+		// directly (with one, reconciliation proves ZIP == staged and
+		// the staged headers are checked there).
+		const zipBuffer = fs.readFileSync(zipPath);
+		for (const entry of entries) {
+			if (entry.name.endsWith('/')) continue;
+			if (((entry.externalAttrs >>> 16) & 0o170000) === 0o120000) continue;
+			const rel = prefix && entry.name.startsWith(prefix) ? entry.name.slice(prefix.length) : entry.name;
+			if (rel.startsWith('data/')) continue;
+			if (!isNativeEntryName(rel) && !isExtensionlessName(rel)) continue;
+			verifyNativeCandidateBytes(readZipEntry(zipPath, entry, zipBuffer), {
+				platform: targetPlatform,
+				arch,
+				entryName: rel,
+				label: `native binary inside portable ZIP (${entry.name})`,
+			});
 		}
 	}
 	return {entries, prefix};
+}
+
+/**
+ * Full reconciliation of ZIP entries against the staged folder:
+ * bijection between ZIP file/symlink entries and staged
+ * files/symlinks with identical size + CRC, directory entries only
+ * for staged directories, nothing outside the root prefix, and an
+ * arch check of every staged native binary (whose bytes the CRC
+ * match proves are the shipped bytes). All discrepancies are
+ * collected and reported together, capped per category.
+ */
+function reconcileZipWithStagedDir(zipPath, entries, {prefix, stagedDir, platform, arch}) {
+	const walked = walkPackageDir(stagedDir);
+	const problems = {extra: [], missing: [], mismatched: []};
+	const seen = new Set();
+	for (const entry of entries) {
+		if (prefix && entry.name === prefix) continue; // wrapping-folder entry
+		if (prefix && !entry.name.startsWith(prefix)) {
+			problems.extra.push(`${entry.name} (outside the ${prefix} package root)`);
+			continue;
+		}
+		const rel = prefix ? entry.name.slice(prefix.length) : entry.name;
+		if (entry.name.endsWith('/')) {
+			const dirRel = rel.slice(0, -1);
+			if (!walked.dirs.has(dirRel)) problems.extra.push(`${entry.name} (no such staged directory)`);
+			else if (entry.size !== 0) problems.mismatched.push(`${entry.name} (directory entry with size ${entry.size})`);
+			continue;
+		}
+		seen.add(rel);
+		const stagedFile = walked.files.get(rel);
+		const stagedLink = walked.symlinks.get(rel);
+		if (stagedFile == null && stagedLink == null) {
+			problems.extra.push(`${entry.name} (not in the staged folder)`);
+			continue;
+		}
+		const isSymlinkEntry = ((entry.externalAttrs >>> 16) & 0o170000) === 0o120000;
+		const modeType = (entry.externalAttrs >>> 16) & 0o170000;
+		if (stagedLink != null && modeType !== 0 && !isSymlinkEntry) {
+			problems.mismatched.push(`${entry.name} (staged symlink stored as a regular file)`);
+			continue;
+		}
+		if (stagedFile != null && isSymlinkEntry) {
+			problems.mismatched.push(`${entry.name} (staged regular file stored as a symlink)`);
+			continue;
+		}
+		// A symlink entry's bytes are its target path; a regular
+		// entry's bytes are the file contents.
+		const stagedBytes =
+			stagedLink != null ? Buffer.from(stagedLink.target, 'utf8') : fs.readFileSync(stagedFile.fullPath);
+		if (entry.size !== stagedBytes.length || entry.crc !== crc32(stagedBytes)) {
+			problems.mismatched.push(
+				`${entry.name} (zip size ${entry.size}/crc ${entry.crc.toString(16)}, ` +
+					`staged size ${stagedBytes.length}/crc ${crc32(stagedBytes).toString(16)})`,
+			);
+		}
+	}
+	for (const rel of [...walked.files.keys(), ...walked.symlinks.keys()]) {
+		if (!seen.has(rel)) problems.missing.push(`${prefix}${rel} (staged but not in the ZIP)`);
+	}
+	const categories = [
+		['extra', 'entries not in the verified staged folder'],
+		['missing', 'staged files missing from the ZIP'],
+		['mismatched', 'entries differing from the staged folder'],
+	].filter(([key]) => problems[key].length > 0);
+	if (categories.length > 0) {
+		throw new Error(
+			[
+				`portable ZIP does not match the verified staged folder (${zipPath}):`,
+				...categories.flatMap(([key, title]) => [
+					`  ${title}:`,
+					...problems[key].slice(0, 20).map((line) => `    - ${line}`),
+					...(problems[key].length > 20 ? [`    - ... and ${problems[key].length - 20} more`] : []),
+				]),
+			].join('\n'),
+		);
+	}
+	// Arch-check every native binary that ships. The CRC bijection
+	// above proves these staged bytes are the ZIP bytes.
+	for (const [rel, file] of walked.files) {
+		if (rel.startsWith('data/')) continue;
+		if (!isNativeEntryName(rel) && !isExtensionlessName(rel)) continue;
+		verifyNativeCandidateBytes(readFileHeaderSync(file.fullPath), {
+			platform,
+			arch,
+			entryName: rel,
+			label: `native binary inside portable ZIP (${prefix}${rel})`,
+		});
+	}
 }
 
 /**
@@ -586,7 +978,7 @@ function verifyPortableZip(zipPath, {name, platform, arch, stagedDir, expectedSo
  * `expectedSourceSha` / `expectedElectronKind` are given, a mismatch
  * is a packaging failure.
  */
-function verifyBuildMetadataBytes(buffer, {platform, arch, expectedSourceSha, expectedElectronKind} = {}) {
+function verifyBuildMetadataBytes(buffer, {platform, arch, expectedSourceSha, expectedElectronKind, expectedName, expectedVersion} = {}) {
 	let metadata;
 	try {
 		metadata = JSON.parse(buffer.toString('utf8'));
@@ -594,6 +986,20 @@ function verifyBuildMetadataBytes(buffer, {platform, arch, expectedSourceSha, ex
 		throw new Error('BUILD-METADATA.json is not valid JSON.');
 	}
 	if (metadata?.schemaVersion !== 1) throw new Error('BUILD-METADATA.json schemaVersion must be 1.');
+	if (typeof metadata.name !== 'string' || metadata.name.trim() === '') {
+		throw new Error('BUILD-METADATA.json name must record the portable package name.');
+	}
+	if (expectedName != null && metadata.name !== expectedName) {
+		throw new Error(`BUILD-METADATA.json name is ${metadata.name}, expected ${expectedName}.`);
+	}
+	if (metadata.version != null && typeof metadata.version !== 'string') {
+		throw new Error('BUILD-METADATA.json version must be a string or null.');
+	}
+	if (expectedVersion != null && metadata.version !== expectedVersion) {
+		throw new Error(
+			`BUILD-METADATA.json version is ${metadata.version ?? '(none)'}, expected ${expectedVersion}.`,
+		);
+	}
 	if (platform != null && metadata.platform !== normalizePlatform(platform)) {
 		throw new Error(`BUILD-METADATA.json platform is ${metadata.platform}, expected ${normalizePlatform(platform)}.`);
 	}
@@ -788,18 +1194,24 @@ module.exports = {
 	verifyBuildMetadataBytes,
 	verifyPortableZipGlibc,
 	crc32,
+	dataContamination,
 	detectBinary,
 	inferPlatformArchFromName,
+	isNativeEntryName,
 	listZipEntries,
 	missingDiscordRuntimePackages,
 	normalizePlatform,
+	readAsarEntriesSync,
 	readAsarFileListSync,
 	readZipEntry,
 	resolvePackagedLayout,
 	studioEngineBinaryName,
+	verifyAsarNativeBinaries,
 	verifyBinaryBytes,
 	verifyDiscordRuntime,
+	verifyNativeBinaryBytes,
 	verifyPackagedAppDir,
 	verifyPortableZip,
 	verifyStudioEngineBinary,
+	walkPackageDir,
 };
