@@ -496,16 +496,24 @@ const VoiceControlBarInner = observer(function VoiceControlBarInner() {
 	// not render this status.
 	const [studioSendState, setStudioSendState] = useState<StudioVoiceSendState>(getStudioVoiceSendState);
 	useEffect(() => onStudioVoiceSendChange((state) => setStudioSendState(state)), []);
+	const unavailableText =
+		studioSendState.reason === 'fixed-input-capture-failed'
+			? '送信不可（無送信）: 入力デバイスから音声を取得できません'
+			: studioSendState.reason === 'standard-mic-unresolved'
+				? '送信不可（無送信）: 標準入力デバイスを特定できません。設定で選び直してください'
+				: studioSendState.reason === 'master-not-routed'
+					? '送信不可（無送信）: Master OUTへ接続されていません'
+					: '送信不可（無送信）: 音声エンジン／Master OUTが未準備です';
 	const unavailableControl =
 		studioSendState.mode === 'unavailable' ? (
 			<Tooltip
-				text="送信不可（無送信）"
+				text={unavailableText}
 				data-flx="voice.voice-control-bar.voice-control-bar-inner.tooltip.unavailable"
 			>
 				<span
 					className={clsx(styles.button, styles.bypassButton, styles.buttonUnmuted)}
 					role="status"
-					aria-label="送信不可（無送信）"
+					aria-label={unavailableText}
 					data-flx="voice.voice-control-bar.voice-control-bar-inner.status.unavailable"
 				>
 					無送信
