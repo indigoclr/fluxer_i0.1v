@@ -60,6 +60,15 @@ import {
 	raiseBuiltinEditorPopup,
 	type BuiltinEditorPopup,
 } from '@app/features/voice/components/mixer/BuiltinEditorPopups';
+import {
+	CLOSED_MIXER_POPOVERS,
+	MIXER_POPOVER_OPEN_EVENT,
+	type MixerPopoverKind,
+	type MixerPopoverOpenDetail,
+	type MixerPopoverSnapshot,
+	mixerWarningsShouldReset,
+	newlyOpenedMixerPopover,
+} from '@app/features/voice/components/mixer/MixerPopovers';
 import {builtinInsertDefaults, builtinParamRange, type BuiltinInsertKind} from '@app/features/voice/studio/BuiltinDefaults';
 import {formatKnobValue} from '@app/features/voice/components/mixer/BuiltinKnobFormat';
 import {masterLatencyLines, type MixerLatencyInfo} from '@app/features/voice/components/mixer/MasterLatency';
@@ -107,7 +116,7 @@ import type {
 	PointerEvent as ReactPointerEvent,
 	ReactNode,
 } from 'react';
-import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
+import {useCallback, useEffect, useId, useMemo, useRef, useState} from 'react';
 import {createPortal} from 'react-dom';
 
 // ---------------------------------------------------------------------------
@@ -2351,6 +2360,74 @@ export function ChannelStrip(props: ChannelStripProps) {
 		...loopSends.map((send) => `フィードバック循環中: ${send.loopPath}（割当保持・実効上限 ${FEEDBACK_LOOP_GAIN_CAP_DB}dB）`),
 	];
 
+	// Popover coordination (MixerPopovers): at most one backdrop
+	// popover across the whole mixer. Opening a selector closes the
+	// warning detail (and vice versa), in this strip and others, so
+	// a warning backdrop can never sit over an open selector and
+	// close it seconds later. Pure closes (Esc, backdrop click,
+	// selection complete) trigger nothing and keep normal behavior.
+	const popoverOwnerId = useId();
+	const closeMixerPopovers = useCallback((except: MixerPopoverKind | null) => {
+		if (except !== 'warnings') setWarningsOpen(false);
+		if (except !== 'insertPicker') setInsertPicker(null);
+		if (except !== 'insertMenu') setInsertMenu(null);
+		if (except !== 'sendPicker') setSendPicker(null);
+		if (except !== 'sendMenu') setSendMenu(null);
+		if (except !== 'sendPopover') setOpenSendId(null);
+		if (except !== 'busInputMenu') setBusInputMenu(null);
+		if (except !== 'colorPalette') setColorOpen(false);
+	}, []);
+	const announceMixerPopoverOpen = useCallback(
+		(kind: MixerPopoverOpenDetail['kind']) => {
+			window.dispatchEvent(
+				new CustomEvent<MixerPopoverOpenDetail>(MIXER_POPOVER_OPEN_EVENT, {
+					detail: {owner: popoverOwnerId, kind},
+				}),
+			);
+		},
+		[popoverOwnerId],
+	);
+	useEffect(() => {
+		const onOtherPopoverOpen = (event: Event) => {
+			const detail = (event as CustomEvent<MixerPopoverOpenDetail>).detail;
+			if (detail != null && detail.owner !== popoverOwnerId) closeMixerPopovers(null);
+		};
+		window.addEventListener(MIXER_POPOVER_OPEN_EVENT, onOtherPopoverOpen);
+		return () => window.removeEventListener(MIXER_POPOVER_OPEN_EVENT, onOtherPopoverOpen);
+	}, [closeMixerPopovers, popoverOwnerId]);
+	const popoverSnapshot: MixerPopoverSnapshot = {
+		warnings: warningsOpen,
+		insertPicker: insertPicker != null,
+		insertMenu: insertMenu != null,
+		sendPicker: sendPicker != null,
+		sendMenu: sendMenu != null,
+		sendPopover: openSendId != null,
+		busInputMenu: busInputMenu != null,
+		colorPalette: colorOpen,
+	};
+	const previousPopoverSnapshotRef = useRef<MixerPopoverSnapshot>(CLOSED_MIXER_POPOVERS);
+	useEffect(() => {
+		const opened = newlyOpenedMixerPopover(previousPopoverSnapshotRef.current, popoverSnapshot);
+		previousPopoverSnapshotRef.current = popoverSnapshot;
+		if (opened == null) return;
+		closeMixerPopovers(opened);
+		announceMixerPopoverOpen(opened);
+	});
+	// Transient warnings (silence detection toggles on a seconds
+	// scale) must not leave the detail flagged open: when the list
+	// empties, reset closed so a returning warning cannot resurrect
+	// the popover and its backdrop over an open selector.
+	useEffect(() => {
+		if (mixerWarningsShouldReset(warningsOpen, stripWarnings.length)) setWarningsOpen(false);
+	}, [warningsOpen, stripWarnings.length]);
+	// Native I/O <select> dropdowns have no backdrop state to
+	// coordinate; focusing one closes backdrop popovers everywhere
+	// so the warning detail cannot interfere while it is open.
+	const onNativeSelectFocus = () => {
+		closeMixerPopovers(null);
+		announceMixerPopoverOpen('nativeSelect');
+	};
+
 	// Post-fader metering shows what the output receives (mute cuts it).
 	// Per-channel L/R (stereo) or single (mono/voice); null-safe.
 	const displayTransform = (raw: Array<number | null>): Array<number | null> =>
@@ -2622,7 +2699,7 @@ export function ChannelStrip(props: ChannelStripProps) {
 							// keep the row height so strips stay aligned.
 							<div className={styles.ioRow} aria-hidden="true" data-flx="voice.mixer.strip.io-input-hidden" />
 						) : (
-							<div className={styles.ioRow} title={props.ioInputTitle ?? `入力: ${props.ioInput}`} data-flx="voice.mixer.strip.io-input">
+							<div className={styles.ioRow} title={props.ioInputTitle ?? `入力: ${props.ioInput}`} onFocusCapture={onNativeSelectFocus} data-flx="voice.mixer.strip.io-input">
 								<span className={styles.ioTag} data-flx="voice.mixer.strip.io-tag">IN</span>
 								{props.busInputs != null ? (
 									<button
@@ -2650,6 +2727,7 @@ export function ChannelStrip(props: ChannelStripProps) {
 									className={styles.miniSelect}
 									aria-label={`${props.name} 送り先`}
 									value={props.ioOutputValue}
+									onFocus={onNativeSelectFocus}
 									onChange={(event) => props.onIoOutputChange?.(event.target.value, (event.nativeEvent as MouseEvent).altKey ? ((event.nativeEvent as MouseEvent).shiftKey ? 'selected' : 'all') : undefined)}
 									data-flx="voice.mixer.strip.io-output-select"
 								>
@@ -2813,7 +2891,7 @@ export function ChannelStrip(props: ChannelStripProps) {
 				<>
 			{busInputMenu != null && props.busInputs != null && (
 				<>
-					<button type="button" className={styles.popoverBackdrop} aria-label="バス入力一覧を閉じる" onClick={() => setBusInputMenu(null)} data-flx="voice.mixer.strip.bus-input-backdrop" />
+					<button type="button" className={styles.popoverBackdrop} tabIndex={-1} aria-label="バス入力一覧を閉じる" onClick={() => setBusInputMenu(null)} data-flx="voice.mixer.strip.bus-input-backdrop" />
 					<div className={styles.slotMenu} role="dialog" aria-label={`${props.name} バス入力`} style={{left: busInputMenu.x, top: busInputMenu.y}} onKeyDown={(e) => menuKeyDown(e, () => setBusInputMenu(null))} data-flx="voice.mixer.strip.bus-input-menu">
 						<div className={styles.popoverTitle}>{props.name} IN</div>
 						{props.busInputs.map((candidate) => (
@@ -2840,7 +2918,7 @@ export function ChannelStrip(props: ChannelStripProps) {
 			)}
 			{insertPicker != null && (
 				<>
-					<button type="button" className={styles.popoverBackdrop} aria-label="プラグイン一覧を閉じる" onClick={() => setInsertPicker(null)} data-flx="voice.mixer.strip.insert-picker-backdrop" />
+					<button type="button" className={styles.popoverBackdrop} tabIndex={-1} aria-label="プラグイン一覧を閉じる" onClick={() => setInsertPicker(null)} data-flx="voice.mixer.strip.insert-picker-backdrop" />
 					<div className={styles.pluginPicker} role="dialog" aria-label={`インサート ${BANK_LETTERS[insertPicker.index] ?? ''} プラグイン一覧`} style={{left: insertPicker.x, top: insertPicker.y}} onKeyDown={(e) => menuKeyDown(e, () => setInsertPicker(null))} data-flx="voice.mixer.strip.insert-picker">
 						{insertPicker.mode === 'replace' && <button type="button" className={clsx(styles.menuItem, styles.menuItemDanger)} onClick={() => {props.onRemoveInsert?.(insertPicker.index); setInsertPicker(null);}} data-flx="voice.mixer.strip.no-insert">No Insert</button>}
 						{shellFilter != null && <button type="button" className={styles.menuItem} onClick={() => setShellFilter(null)} data-flx="voice.mixer.strip.shell-back">←</button>}
@@ -2881,7 +2959,7 @@ export function ChannelStrip(props: ChannelStripProps) {
 			)}
 			{insertMenu != null && props.inserts[insertMenu.index] != null && !props.inserts[insertMenu.index]?.empty && (
 				<>
-					<button type="button" className={styles.popoverBackdrop} aria-label="インサートメニューを閉じる" onClick={() => setInsertMenu(null)} data-flx="voice.mixer.strip.insert-menu-backdrop" />
+					<button type="button" className={styles.popoverBackdrop} tabIndex={-1} aria-label="インサートメニューを閉じる" onClick={() => setInsertMenu(null)} data-flx="voice.mixer.strip.insert-menu-backdrop" />
 					<div className={styles.slotMenu} role="menu" aria-label={`${props.inserts[insertMenu.index]?.label} メニュー`} style={{left: insertMenu.x, top: insertMenu.y}} onKeyDown={(e) => menuKeyDown(e, () => setInsertMenu(null))} data-flx="voice.mixer.strip.insert-menu">
 						<button type="button" role="menuitem" className={clsx(styles.menuItem, styles.menuItemDanger)} ref={focusWithoutScroll} onClick={() => {props.onRemoveInsert?.(insertMenu.index); setInsertMenu(null);}}>No Insert</button>
 						{props.inserts[insertMenu.index]?.inactive && <div className={styles.stateLine}>OFF</div>}
@@ -2898,7 +2976,7 @@ export function ChannelStrip(props: ChannelStripProps) {
 			)}
 			{warningsOpen && stripWarnings.length > 0 && (
 				<>
-					<button type="button" className={styles.popoverBackdrop} aria-label="警告を閉じる" onClick={() => setWarningsOpen(false)} />
+					<button type="button" className={styles.popoverBackdrop} tabIndex={-1} aria-label="警告を閉じる" onClick={() => setWarningsOpen(false)} />
 					<div className={styles.slotMenu} role="alertdialog" aria-label="警告" style={{left: anchor.x, top: anchor.y, width: '16rem'}} onKeyDown={(e) => menuKeyDown(e, () => setWarningsOpen(false))} data-flx="voice.mixer.strip.warnings">
 						{stripWarnings.map((warning, i) => <p key={i} className={styles.cycleWarning} role="alert">{warning}</p>)}
 					</div>
@@ -2965,7 +3043,7 @@ export function ChannelStrip(props: ChannelStripProps) {
 			})}
 			{sendPicker != null && (
 				<>
-					<button type="button" className={styles.popoverBackdrop} aria-label="送り先一覧を閉じる" onClick={() => setSendPicker(null)} data-flx="voice.mixer.strip.send-picker-backdrop" />
+					<button type="button" className={styles.popoverBackdrop} tabIndex={-1} aria-label="送り先一覧を閉じる" onClick={() => setSendPicker(null)} data-flx="voice.mixer.strip.send-picker-backdrop" />
 					<div className={styles.slotMenu} role="dialog" aria-label="センド送り先一覧" style={{left: sendPicker.x, top: sendPicker.y, width: '16rem'}} onKeyDown={(e) => menuKeyDown(e, () => setSendPicker(null))} data-flx="voice.mixer.strip.send-picker">
 						<div className={styles.popoverTitle}>{sendPicker.replaceRouteId != null ? 'センド送り先を変更' : 'センド送り先（新規は -∞）'}</div>
 						{sendPicker.replaceRouteId != null && props.onDeleteSend != null && <button type="button" className={clsx(styles.menuItem, styles.menuItemDanger)} onClick={() => {props.onDeleteSend?.(sendPicker.replaceRouteId as string); setSendPicker(null);}} data-flx="voice.mixer.strip.no-send">No Send</button>}
@@ -2984,7 +3062,7 @@ export function ChannelStrip(props: ChannelStripProps) {
 			)}
 			{sendMenu != null && (() => { const send = props.sends.find((x) => x.routeId === sendMenu.routeId); if (send == null) return null; return (
 				<>
-					<button type="button" className={styles.popoverBackdrop} aria-label="センドメニューを閉じる" onClick={() => setSendMenu(null)} />
+					<button type="button" className={styles.popoverBackdrop} tabIndex={-1} aria-label="センドメニューを閉じる" onClick={() => setSendMenu(null)} />
 					<div className={styles.slotMenu} role="menu" aria-label={`${send.destName} センドメニュー`} style={{left: sendMenu.x, top: sendMenu.y}} onKeyDown={(e) => menuKeyDown(e, () => setSendMenu(null))} data-flx="voice.mixer.strip.send-menu">
 						{props.onDeleteSend != null && <button type="button" role="menuitem" className={clsx(styles.menuItem, styles.menuItemDanger)} ref={focusWithoutScroll} onClick={() => {props.onDeleteSend?.(send.routeId); setSendMenu(null);}}>No Send</button>}
 						<button type="button" role="menuitem" className={styles.menuItem} onClick={(e) => {setSendMenu(null); setAnchor(anchorFor(e.currentTarget, 208, 340)); setOpenSendId(send.routeId);}}>Send</button>
@@ -2999,6 +3077,7 @@ export function ChannelStrip(props: ChannelStripProps) {
 					<button
 						type="button"
 						className={styles.popoverBackdrop}
+						tabIndex={-1}
 						aria-label="センド調整を閉じる"
 						onClick={() => setOpenSendId(null)}
 						data-flx="voice.mixer.strip.send-popover-backdrop"
