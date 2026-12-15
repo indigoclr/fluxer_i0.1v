@@ -148,23 +148,42 @@ export type AdditionalOutput = 'master' | 'bus' | 'off';
 /**
  * Whether the fixed -> Bus1 send actually reaches Master OUT
  * audibly (so Master-direct and Bus1 copies really sum). The
- * doubling warning must not light when the send, fixed strip
- * or Bus1 is muted / at -60 dB / inactive: that is not the
- * real state.
+ * doubling warning must not light when any leg is silent in
+ * the real state: send / fixed strip / Bus1 muted, at -60 dB
+ * or inactive, a 0% input preamp on the fixed strip or Bus1,
+ * the fixed source disabled, or solo-in-place gating the
+ * fixed track (another audible solo while the fixed track is
+ * neither soloed nor Solo Safe; a soloed Bus1 still receives
+ * the send but the Master-direct copy is gated, so the two
+ * copies do not sum). Lighting the ! badge for a state that
+ * cannot sound is the always-on warning this guards against.
  */
 export function fixedSendAudible(selection: MinimalMixerSelection): boolean {
-	const {fixedSend, fixedStrip, bus} = selection;
-	return (
+	const {fixedSend, fixedSource, fixedStrip, additionalSource, additionalStrip, additionalOutput, bus} = selection;
+	const legsAudible =
 		fixedSend.enabled &&
 		fixedSend.muted !== true &&
 		fixedSend.gainDb > SEND_SILENT_GAIN_DB &&
+		fixedSource.enabled &&
 		!fixedStrip.muted &&
 		fixedStrip.gainDb > SEND_SILENT_GAIN_DB &&
 		fixedStrip.inactive !== true &&
+		(fixedStrip.preampPercent ?? 100) > 0 &&
 		!bus.muted &&
 		bus.gainDb > SEND_SILENT_GAIN_DB &&
-		bus.inactive !== true
-	);
+		bus.inactive !== true &&
+		(bus.preampPercent ?? 100) > 0;
+	if (!legsAudible) return false;
+	if (fixedStrip.solo || fixedStrip.soloSafe === true) return true;
+	const busSoloAudible = bus.solo && !bus.muted && bus.inactive !== true;
+	const additionalSoloAudible =
+		additionalStrip.solo &&
+		!additionalStrip.muted &&
+		additionalStrip.inactive !== true &&
+		additionalStrip.gainDb > SEND_SILENT_GAIN_DB &&
+		additionalOutput !== 'off' &&
+		additionalSource.enabled;
+	return !busSoloAudible && !additionalSoloAudible;
 }
 
 
