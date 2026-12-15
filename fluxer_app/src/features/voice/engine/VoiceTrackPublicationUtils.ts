@@ -80,9 +80,9 @@ export function getLocalScreenShareVideoPublications(
 export function getLocalScreenShareAudioPublications(
 	participant: LocalParticipantWithTrackPublications,
 ): Array<LocalTrackPublication> {
-	// The studio post-master Mix track shares the ScreenShareAudio
-	// source but is call audio, not share audio: share stop/cap/
-	// mute/snapshot handling must never touch it.
+	// Studio direct-share/extra tracks share the
+	// ScreenShareAudio source but are not share audio: share
+	// stop/cap/mute/snapshot handling must never touch them.
 	return getLocalTrackPublicationsBySource(participant, VoiceTrackSourceValue.ScreenShareAudio).filter(
 		(publication) => !isStudioBridgeTrack(getLocalPublicationMediaStreamTrack(publication)),
 	);
