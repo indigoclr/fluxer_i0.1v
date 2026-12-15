@@ -27,6 +27,11 @@ import {
 	MixerViewControls,
 } from '@app/features/voice/components/mixer/ChannelStrip';
 import {
+	MIXER_POPOVER_OPEN_EVENT,
+	mixerWarningsShouldReset,
+	type MixerPopoverOpenDetail,
+} from '@app/features/voice/components/mixer/MixerPopovers';
+import {
 	clampMixerHeight,
 	historyCoalesceKey,
 	mixerPanelMaxHeightPx,
@@ -61,7 +66,7 @@ import {useLingui} from '@lingui/react/macro';
 import {observer} from 'mobx-react-lite';
 import {SlidersHorizontalIcon, XIcon} from '@phosphor-icons/react';
 import {clsx} from 'clsx';
-import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
+import {useCallback, useEffect, useId, useMemo, useRef, useState} from 'react';
 import {createPortal} from 'react-dom';
 
 // ---------------------------------------------------------------------------
@@ -1074,6 +1079,32 @@ function StudioMixerPanel() {
 		...problems,
 		...loopWarnings,
 	];
+
+	// Popover coordination (MixerPopovers): the panel warning
+	// detail is one of the mixer's popovers. Opening any strip
+	// selector closes it, opening it closes strip popovers, and
+	// an emptied warning list resets it closed so a transient
+	// warning cannot resurrect it over an open selector.
+	const panelPopoverOwnerId = useId();
+	useEffect(() => {
+		const onOtherPopoverOpen = (event: Event) => {
+			const detail = (event as CustomEvent<MixerPopoverOpenDetail>).detail;
+			if (detail != null && detail.owner !== panelPopoverOwnerId) setWarningsOpen(false);
+		};
+		window.addEventListener(MIXER_POPOVER_OPEN_EVENT, onOtherPopoverOpen);
+		return () => window.removeEventListener(MIXER_POPOVER_OPEN_EVENT, onOtherPopoverOpen);
+	}, [panelPopoverOwnerId]);
+	useEffect(() => {
+		if (!warningsOpen) return;
+		window.dispatchEvent(
+			new CustomEvent<MixerPopoverOpenDetail>(MIXER_POPOVER_OPEN_EVENT, {
+				detail: {owner: panelPopoverOwnerId, kind: 'warnings'},
+			}),
+		);
+	}, [warningsOpen, panelPopoverOwnerId]);
+	useEffect(() => {
+		if (mixerWarningsShouldReset(warningsOpen, panelWarnings.length)) setWarningsOpen(false);
+	}, [warningsOpen, panelWarnings.length]);
 
 	return (
 		<aside
