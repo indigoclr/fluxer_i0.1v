@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+import {readFileSync} from 'node:fs';
 import {describe, expect, it} from 'vitest';
 import {
 	CLOSED_MIXER_POPOVERS,
@@ -30,6 +31,25 @@ describe('mixer popover coordination', () => {
 		const previous = {...CLOSED_MIXER_POPOVERS, insertMenu: true};
 		const next = {...CLOSED_MIXER_POPOVERS, insertPicker: true};
 		expect(newlyOpenedMixerPopover(previous, next)).toBe('insertPicker');
+	});
+
+	// Wiring regression: the helpers only help if every popover
+	// surface actually coordinates. The panel warning detail
+	// used to sit outside the coordination (no close on selector
+	// open, no reset when its list emptied), so it could
+	// resurrect over an open selector exactly like the strip
+	// warning detail did before.
+	it('strip and panel warning details both coordinate and reset', () => {
+		const strip = readFileSync(new URL('./ChannelStrip.tsx', import.meta.url), 'utf8');
+		const panel = readFileSync(new URL('./StudioMixerPanel.tsx', import.meta.url), 'utf8');
+		for (const source of [strip, panel]) {
+			expect(source).toContain('MIXER_POPOVER_OPEN_EVENT');
+			expect(source).toContain('addEventListener(MIXER_POPOVER_OPEN_EVENT');
+			expect(source).toContain('mixerWarningsShouldReset(warningsOpen,');
+		}
+		expect(panel).toContain("kind: 'warnings'");
+		expect(strip).toContain('newlyOpenedMixerPopover(');
+		expect(strip).toContain('closeMixerPopovers(opened)');
 	});
 
 	it('warning detail resets when its list empties so it cannot resurrect', () => {
