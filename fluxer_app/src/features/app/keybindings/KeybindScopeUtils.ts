@@ -11,7 +11,6 @@ const VOICE_CALL_FULLSCREEN_ALLOWED_ACTIONS = new Set<KeybindCommand>([
 	'voice_push_to_talk',
 	'voice_push_to_talk_priority',
 	'voice_push_to_mute',
-	'voice_priority_vad',
 	'voice_toggle_vad',
 	'voice_toggle_camera',
 	'voice_disconnect',
