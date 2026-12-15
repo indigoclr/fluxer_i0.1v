@@ -305,10 +305,18 @@ export async function pushActiveStreamSettings(
 	displayShareEnvironment: DisplayShareEnvironment,
 	options: PushActiveStreamSettingsOptions = {},
 ): Promise<void> {
-	await scheduleConfiguredScreenShareMutation(async () => {
-		if (await runActiveStreamSettingsPush(shareContext, displayShareEnvironment, options)) return true;
-		return restartActiveScreenShareCapture();
-	});
+	try {
+		await scheduleConfiguredScreenShareMutation(async () => {
+			if (await runActiveStreamSettingsPush(shareContext, displayShareEnvironment, options)) return true;
+			return restartActiveScreenShareCapture();
+		});
+	} catch (error) {
+		// A newer share intent superseded this settings push; the
+		// newer intent owns the state, so this is not a failure.
+		// Timeouts and real failures still surface.
+		if (isScreenShareMutationSupersededError(error)) return;
+		throw error;
+	}
 }
 
 interface StreamSettingsMenuContentProps {
