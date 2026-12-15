@@ -1239,6 +1239,30 @@ function clearReceiveDecoders(): void {
 }
 let notificationSink: ((notification: DiscordNotification) => void) | null = null;
 let voiceStateSink: (() => void) | null = null;
+/** Lightweight message-activity bridge: every Gateway
+ * messageCreate/Update/Delete reports its channel id so an open
+ * Discord-mode channel refreshes immediately instead of waiting
+ * for the renderer's 10 s history poll (new messages used to
+ * appear up to ~10 s late). Channel id only: no body, no badge,
+ * no toast, and it is not stored in notification history, so a
+ * busy guild cannot evict real notifications. */
+let messageActivitySink: ((channelId: string) => void) | null = null;
+export function setDiscordMessageActivitySink(
+	sink: ((channelId: string) => void) | null,
+): void {
+	messageActivitySink = sink;
+}
+/** Invalidate cached history for one channel and notify the
+ * renderer activity bridge. Exported for tests / own mutations. */
+export function invalidateDiscordMessageCache(channelId: string | null | undefined): void {
+	if (channelId == null || channelId === '') return;
+	discordCache.invalidate(`messages:${channelId}:`);
+	try {
+		messageActivitySink?.(channelId);
+	} catch {
+		// A broken activity consumer must not affect the bot.
+	}
+}
 
 /** Async voice/sending changes (disconnect, player error) notify
  * StudioIpc so engine activity never keeps a stale sending flag. */
@@ -1812,7 +1836,7 @@ interface GatewayMessageLike {
 	author?: {id?: string; username?: string; tag?: string; globalName?: string | null; bot?: boolean};
 	guildId?: string | null;
 	channelId?: string;
-	channel?: {type?: number; name?: string};
+	channel?: {id?: string; type?: number; name?: string};
 	mentions?: {users?: {has?: (id: string) => boolean}};
 	content?: string;
 }
@@ -1857,6 +1881,11 @@ function registerGatewayHandlers(active: ClientLike): void {
 		});
 	}) as never);
 	active.on('messageCreate', ((message: GatewayMessageLike) => {
+		// Every new message (any author, mention or not) makes
+		// the cached history stale and wakes an open channel:
+		// previously only delete/update invalidated, so a plain
+		// guild message waited for the 10 s poll / cache TTL.
+		invalidateDiscordMessageCache(message.channelId ?? message.channel?.id ?? null);
 		const botId = active.user?.id;
 		if (message.author?.bot || (botId != null && message.author?.id === botId)) return;
 		const isDm = message.guildId == null || message.channel?.type === 1;
@@ -1895,14 +1924,12 @@ if(message.guildId) prefetchDiscordGuild(message.guildId);
 		if (guildId != null) discordCache.expire(`overview:${guildId}:`);
 	};
 	const invalidateMessages = (arg: {channelId?: string; channel?: {id?: string}}) => {
-		const channelId = arg?.channelId ?? arg?.channel?.id ?? null;
-		if (channelId != null) discordCache.invalidate(`messages:${channelId}:`);
+		invalidateDiscordMessageCache(arg?.channelId ?? arg?.channel?.id ?? null);
 	};
 	active.on('messageDelete', invalidateMessages as never);
 	active.on('messageUpdate', invalidateMessages as never);
 	active.on('messageDeleteBulk', ((messages: {first?: () => {channelId?: string}}) => {
-		const channelId = messages?.first?.()?.channelId ?? null;
-		if (channelId != null) discordCache.invalidate(`messages:${channelId}:`);
+		invalidateDiscordMessageCache(messages?.first?.()?.channelId ?? null);
 	}) as never);
 	active.on('guildMemberAdd', invalidateFor('members') as never);
 	active.on('guildMemberRemove', invalidateFor('members') as never);
