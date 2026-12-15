@@ -406,6 +406,11 @@ function sanitizeShareInputSelection(raw: unknown): Record<string, unknown> | nu
 		inputGroup: group,
 		targetProcessId: pid,
 		name: typeof raw.name === 'string' ? raw.name : null,
+		// A generic saved name ('In1') must not hide the capture
+		// endpoint identity carried by deviceName: a group-less
+		// legacy 'wasapi-loopback' on a Loopback/Stereo Mix/
+		// TotalMix endpoint is capture, never render.
+		deviceName: typeof raw.deviceName === 'string' ? raw.deviceName : null,
 	});
 	return {
 		id: raw.id,
@@ -492,11 +497,23 @@ function migrateLegacyDawShareProfile(raw: Record<string, unknown>): Record<stri
 				targetProcessName: daw.targetProcessName ?? null,
 			});
 		} else if (typeof daw.deviceId === 'string' && daw.deviceId !== '') {
+			// No group is invented here: a legacy group-less
+			// 'wasapi-loopback' is canonicalized from the saved
+			// name/deviceName (capture-endpoint loopback names
+			// open as capture, render names as render). Hardcoding
+			// 'render-loopback' made a TotalMix/Stereo Mix pair
+			// open as render loopback and self-capture.
+			const deviceName =
+				typeof daw.deviceName === 'string' && daw.deviceName !== ''
+					? daw.deviceName
+					: typeof daw.name === 'string' && daw.name !== ''
+						? daw.name
+						: null;
 			selections[0] = sanitizeShareInputSelection({
 				id: daw.deviceId,
-				group: inputKind === 'wasapi-loopback' ? 'render-loopback' : 'capture',
 				inputKind,
-				name: daw.deviceId,
+				name: deviceName ?? daw.deviceId,
+				deviceName,
 				deviceId: daw.deviceId,
 				targetProcessId: null,
 				targetProcessName: null,
@@ -567,16 +584,19 @@ function migrateLegacyDawShareProfile(raw: Record<string, unknown>): Record<stri
 						targetProcessName: selection.targetProcessName,
 						deviceName: typeof old.deviceName === 'string' && old.deviceName !== '' ? old.deviceName : selection.name,
 					}
-				: {
-						inputGroup:
-							typeof old.inputGroup === 'string'
-								? old.inputGroup
-								: old.targetProcessId != null
-									? 'process-loopback'
-									: old.inputKind === 'wasapi-loopback'
-										? 'render-loopback'
-										: 'capture',
-					}),
+				: (() => {
+					// Canonical kind+group from the saved fields incl.
+					// name/deviceName, never a hardcoded render group
+					// for legacy 'wasapi-loopback' (see above).
+					const canonical = canonicalCaptureSelection({
+						inputKind: typeof old.inputKind === 'string' ? old.inputKind : null,
+						inputGroup: typeof old.inputGroup === 'string' ? old.inputGroup : null,
+						targetProcessId: typeof old.targetProcessId === 'number' ? old.targetProcessId : null,
+						name: typeof old.name === 'string' ? old.name : null,
+						deviceName: typeof old.deviceName === 'string' ? old.deviceName : null,
+					});
+					return {inputKind: canonical.inputKind, inputGroup: canonical.inputGroup};
+				})()),
 		});
 	}
 	const sources: Array<Record<string, unknown>> = [];
