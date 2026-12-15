@@ -748,8 +748,11 @@ struct Captures {
     /// One capture per needed mixer input, keyed by source id,
     /// each with its own ring and strip. A None handle means
     /// that input's capture could not open (reported, level
-    /// state 'no-input'); other inputs keep sounding.
-    mixer_inputs: Vec<(String, Option<CaptureHandle>, Arc<Ring>)>,
+    /// state 'no-input'); other inputs keep sounding. The bool
+    /// is the kind's frame-absence-is-a-fault verdict (endpoint
+    /// only; see CaptureKind::frame_absence_is_fault), carried
+    /// here because the kind itself is consumed by the spawn.
+    mixer_inputs: Vec<(String, Option<CaptureHandle>, Arc<Ring>, bool)>,
     /// Designated audio-share output capture (direct, no strip).
     audio_share: Option<(CaptureHandle, Arc<Ring>)>,
     generation: u64,
@@ -760,7 +763,7 @@ impl Captures {
         if let Some(handle) = self.mic.take() {
             handle.stop();
         }
-        for (_, handle, _) in self.mixer_inputs.drain(..) {
+        for (_, handle, _, _) in self.mixer_inputs.drain(..) {
             if let Some(handle) = handle {
                 handle.stop();
             }
@@ -1099,6 +1102,20 @@ fn audio_loop(
     // within the tracker deadline, blocks Master OUT in this
     // process immediately, and recovers on the first new frame.
     let mut fixed_stall = CaptureStallTracker::new();
+    // Additional-input frame-arrival proof, same tracker and
+    // deadlines as the fixed track (start grace 2.5 s, frame
+    // absence 1.5 s). It applies only while the additional
+    // capture is an endpoint: a monitor / app-output selection
+    // may legitimately deliver no packets while idle
+    // (empty-but-valid), so frame absence there is silence,
+    // not a stall. A stalled additional input silences only
+    // its own strip (the ring pull zero-fills) with a named
+    // fault on that strip; Master OUT, the fixed track, Bus1
+    // and the call continue, unlike the fixed fault which
+    // blocks Master. Recovery is the first new frame.
+    let mut additional_stall = CaptureStallTracker::new();
+    let mut additional_stall_warned = false;
+    let mut additional_stall_source: Option<String> = None;
     // Direct-share capture proof counters (diagnostics: a
     // silent designated output and a stalled capture both read
     // as silence; frames/age tell them apart).
@@ -1254,11 +1271,21 @@ fn audio_loop(
             // of vanishing or faking signal.
             for (source_id, kind) in mixer_input_capture_kinds(&config, &activity, &events) {
                 let ring = Arc::new(Ring::new(CAPTURE_RING_CAPACITY_FRAMES));
+                let frame_absence_is_fault =
+                    kind.as_ref().is_some_and(|kind| kind.frame_absence_is_fault());
                 let handle = kind.map(|kind| {
                     spawn_capture(kind, ring.clone(), events.clone(), source_id.clone())
                 });
-                captures.mixer_inputs.push((source_id, handle, ring));
+                captures
+                    .mixer_inputs
+                    .push((source_id, handle, ring, frame_absence_is_fault));
             }
+            // Additional capture rebuilt (device/kind change):
+            // fresh stall grace/baseline against the new ring,
+            // a live fault staying latched until frames advance
+            // (same rearm contract as the fixed track). The new
+            // ring starts at zero frames, so its baseline is 0.
+            additional_stall.rearm(started.elapsed().as_millis() as u64, 0);
             if audio_share_needed {
                 if let Some(kind) = audio_share_capture_kind(&config, &events) {
                     let ring = Arc::new(Ring::new(CAPTURE_RING_CAPACITY_FRAMES));
@@ -1719,11 +1746,25 @@ fn audio_loop(
                             "type": "editor-opening", "slotId": slot_id,
                         }));
                         if let Err(error) = plugin.open_editor(request.always_on_top, request.position) {
+                            // A `stage=<name>: ` prefix in the
+                            // error names the failure stage
+                            // (e.g. editor-open-timeout on a retry
+                            // against a hung editor thread);
+                            // anything else is the ui-thread stage.
+                            let (stage, detail) = match error
+                                .strip_prefix("stage=")
+                                .and_then(|rest| rest.split_once(": "))
+                            {
+                                Some((stage, detail)) if !stage.is_empty() => {
+                                    (stage.to_string(), detail.to_string())
+                                }
+                                _ => ("ui-thread".to_string(), error),
+                            };
                             events(serde_json::json!({
                                 "type": "editor-failed",
                                 "slotId": slot_id,
-                                "stage": "ui-thread",
-                                "message": format!("editor failed (stage=ui-thread): {error}"),
+                                "stage": stage,
+                                "message": format!("editor failed (stage={stage}): {detail}"),
                             }));
                         }
                     }
@@ -1822,7 +1863,7 @@ fn audio_loop(
                     && captures
                         .mixer_inputs
                         .iter()
-                        .any(|(source_id, _, _)| source_id == id))
+                        .any(|(source_id, _, _, _)| source_id == id))
         });
 
         if config.render_loopback_self_capture() != self_capture_warned {
@@ -1957,12 +1998,111 @@ fn audio_loop(
             }
         }
 
+        // Additional-input capture stall: same proof and
+        // deadlines as the fixed track, scoped to an endpoint
+        // selection (monitor / app output frame absence is
+        // empty-but-valid idle, covered by the silence warning
+        // below, never faulted here). The fault silences only
+        // this strip (zero-filled ring pull) and is displayed
+        // under the additional source id with kind
+        // capture-stalled, distinct from plain silence; it
+        // never blocks Master OUT or the call. Display follows
+        // the additional warning gate (selected, routed, not
+        // muted/inactive/suppressed): a muted or OFF strip does
+        // not badge, and unmuting a still-stalled input badges
+        // at once because the tracker kept observing. Recovery
+        // is the first new frame.
+        let additional_entry = captures.mixer_inputs.iter().find(|(source_id, _, _, _)| {
+            config.additional_input_id.as_deref() == Some(source_id.as_str())
+        });
+        let additional_capture_frames =
+            additional_entry.map(|(_, _, ring, _)| ring.frames_pushed()).unwrap_or(0);
+        let additional_stall_applies = mixer_inputs_needed
+            && additional_entry.is_some_and(|(_, handle, _, frame_absence_is_fault)| {
+                *frame_absence_is_fault
+                    && handle.as_ref().is_some_and(|handle| handle.started())
+            });
+        if additional_stall_applies {
+            additional_stall.observe(now_ms, additional_capture_frames, true);
+        } else {
+            additional_stall.reset();
+        }
+        let additional_stalled = additional_stall.stalled();
+        let (additional_warn_no_capture, _) =
+            config.additional_silence_warning(&activity);
+        let additional_stall_displayed =
+            additional_stalled && additional_warn_no_capture;
+        if additional_stall_displayed != additional_stall_warned {
+            additional_stall_warned = additional_stall_displayed;
+            if additional_stall_displayed {
+                additional_stall_source =
+                    additional_entry.map(|(source_id, _, _, _)| source_id.clone());
+                // The stall owns this source's warning entry
+                // while displayed; clearing the aggregate latch
+                // makes a still-silent input re-warn as silence
+                // (not stall) once frames recover.
+                silence_warned = None;
+            }
+            let source = additional_stall_source
+                .clone()
+                .or_else(|| additional_entry.map(|(source_id, _, _, _)| source_id.clone()))
+                .or_else(|| config.additional_input_id.clone())
+                .unwrap_or_else(|| "input-1".to_string());
+            // A clear with the latch still set is a display-gate
+            // change (mute / OFF / suppression / release / kind
+            // change), not a frame recovery; say so instead of
+            // claiming the capture healed.
+            let recovered = !additional_stall_displayed
+                && additional_stall_applies
+                && !additional_stalled;
+            let message = if additional_stall_displayed {
+                "追加入力のフレームが停止しています（無音ではなくキャプチャ停滞）。このトラックだけ無音です。入力デバイスを確認してください。"
+            } else if recovered {
+                "追加入力のキャプチャが回復しました。"
+            } else {
+                "追加入力のキャプチャ停滞表示を解除しました（ミュート／OFF／割当変更）。"
+            };
+            events(serde_json::json!({
+                "type": "silence-warning",
+                "source": source,
+                "silent": additional_stall_displayed,
+                "kind": if additional_stall_displayed {
+                    "capture-stalled"
+                } else if recovered {
+                    "recovered"
+                } else {
+                    "capture-stalled-cleared"
+                },
+                "framesCaptured": additional_capture_frames,
+                "lastFrameAgeMs": additional_stall.age_ms(now_ms),
+                "message": message,
+            }));
+            if additional_stall_displayed {
+                events(serde_json::json!({
+                    "type": "error",
+                    "source": source,
+                    "message": message,
+                }));
+            } else {
+                if recovered {
+                    additional_stall_source = None;
+                }
+                // Clear main's lastError for this source (the
+                // stall error above); a later capture error for
+                // the same source re-raises it on its own.
+                events(serde_json::json!({
+                    "type": "capture-recovered",
+                    "source": source,
+                }));
+            }
+        }
+
         if mixer_inputs_needed {
             // Levels are per source id; silence is aggregate over
             // every captured mixer input (any signal clears it).
             mixer_raw_block.fill(0.0);
             let mut any_capture = false;
-            for (source_id, handle, ring) in captures.mixer_inputs.iter() {
+            for (source_id, handle, ring, _) in captures.mixer_inputs.iter() {
                 input_part.fill(0.0);
                 ring.pull(&mut input_part);
                 if handle.as_ref().is_some_and(|handle| handle.started()) {
@@ -2012,6 +2152,11 @@ fn audio_loop(
                         clipped(&input_part),
                         if !handle.as_ref().is_some_and(|handle| handle.started()) {
                             "no-input"
+                        } else if additional_stalled
+                            && config.additional_input_id.as_deref()
+                                == Some(source_id.as_str())
+                        {
+                            "capture-stalled"
                         } else if !routed {
                             "unrouted"
                         } else if strip.muted {
@@ -2064,13 +2209,19 @@ fn audio_loop(
                     silence_source = captures
                         .mixer_inputs
                         .first()
-                        .map(|(source_id, _, _)| source_id.clone());
+                        .map(|(source_id, _, _, _)| source_id.clone());
                 }
                 Some("no-capture")
             } else {
                 None
             };
-            if warning != silence_warned {
+            // A displayed capture stall owns this source's
+            // warning entry (kind capture-stalled, above): the
+            // aggregate silence/no-capture warning must not
+            // overwrite the named fault with plain silence.
+            if additional_stall_displayed {
+                silence_warned = None;
+            } else if warning != silence_warned {
                 silence_warned = warning;
                 events(serde_json::json!({
                     "type": "silence-warning",
@@ -2103,7 +2254,7 @@ fn audio_loop(
                     && captures
                         .mixer_inputs
                         .iter()
-                        .any(|(source_id, _, _)| source_id == &input.source_id);
+                        .any(|(source_id, _, _, _)| source_id == &input.source_id);
                 if !captured
                     && config
                         .node_strip(&input.source_id)
@@ -2215,7 +2366,7 @@ fn audio_loop(
         // to Master; call mute and PTT gate Master OUT below.
         let mut preamp_applied: Vec<&str> = vec!["voice-mic"];
         if mixer_inputs_needed {
-            for (source_id, _, _) in captures.mixer_inputs.iter() {
+            for (source_id, _, _, _) in captures.mixer_inputs.iter() {
                 preamp_applied.push(source_id.as_str());
             }
         }
@@ -2410,7 +2561,7 @@ fn audio_loop(
             let input_ms = captures
                 .mixer_inputs
                 .iter()
-                .map(|(_, _, ring)| ring.fill_frames())
+                .map(|(_, _, ring, _)| ring.fill_frames())
                 .max()
                 .unwrap_or(0) as f64
                 * 1000.0
@@ -2438,6 +2589,9 @@ fn audio_loop(
                 "fixedCaptureFrames": mic_ring.frames_pushed(),
                 "fixedCaptureAgeMs": fixed_stall.age_ms(now_ms),
                 "fixedCaptureStalled": fixed_stall.stalled(),
+                "additionalCaptureFrames": additional_capture_frames,
+                "additionalCaptureAgeMs": additional_stall.age_ms(now_ms),
+                "additionalCaptureStalled": additional_stalled,
                 "shareCaptureFrames": share_frames,
                 "shareCaptureAgeMs": share_frame_age_ms,
                 "suppressedPeakDb": if suppressed_peak_max > 0.0 {
@@ -2627,7 +2781,7 @@ fn audio_loop(
                     let input_ms = captures
                         .mixer_inputs
                         .iter()
-                        .map(|(_, _, ring)| ring.fill_frames())
+                        .map(|(_, _, ring, _)| ring.fill_frames())
                         .max()
                         .unwrap_or(0) as f64
                         * 1000.0
