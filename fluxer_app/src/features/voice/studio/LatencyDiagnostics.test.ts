@@ -134,7 +134,7 @@ describe('formatStudioLatencyDiagnostics', () => {
 		expect(text).toContain('処理時間実測最大 2.5ms');
 		expect(text).toContain('ティック遅れ実測最大 1.5ms');
 		expect(text).toContain('プラグイン申告 最長経路');
-		expect(text).toContain('補正遅延 12.0ms（追加入力を遅らせて固定チェーンと揃える。固定直行と固定→Bus経由の時間差は表示のみで補正対象外）');
+		expect(text).toContain('補正遅延 12.0ms（追加入力を遅らせて固定チェーンと揃える。固定直行と固定→Bus1経由の時間差は表示のみで補正対象外）');
 		expect(text).toContain('PCM転送実測(main→renderer) 4.0ms');
 		expect(text).toContain('ワークレット滞留実測 19.0ms');
 		expect(text).toContain('アンダーラン累計 12フレーム');
