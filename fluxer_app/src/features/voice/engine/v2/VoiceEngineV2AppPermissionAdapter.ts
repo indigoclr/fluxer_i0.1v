@@ -21,6 +21,7 @@ import {
 	unpublishLocalMediaPublications,
 } from '@app/features/voice/engine/VoiceTrackPublicationUtils';
 import {asVoiceTrackSource, VoiceTrackSource} from '@app/features/voice/engine/VoiceTrackSource';
+import {isStudioBridgeTrack} from '@app/features/voice/studio/StudioBridgeTracks';
 import {isStageChannelId} from '@app/features/voice/utils/StageUtils';
 import {clearCameraVideoProcessor} from '@app/features/voice/utils/VideoBackgroundProcessor';
 import {getVoiceChannelPermissions, type VoiceChannelPermissions} from '@app/features/voice/utils/VoicePermissionUtils';
@@ -275,10 +276,25 @@ class VoiceEngineV2AppPermissionAdapter extends Store {
 		try {
 			switch (source) {
 				case 'audio': {
+					// Standard mic only: the studio Master track is
+					// bridge-owned; unpublishing it here would kill
+					// the call send with no bridge restart to restore
+					// it. Mute it instead (permission loss silences
+					// the send; the engine mute gate also closes via
+					// the media adapter's voice-state sync).
 					const microphonePublications = getLocalMicrophonePublications(localParticipant);
+					const studioPublications = microphonePublications.filter((pub) =>
+						isStudioBridgeTrack(pub.track?.mediaStreamTrack),
+					);
 					const tracks = microphonePublications
+						.filter((pub) => !isStudioBridgeTrack(pub.track?.mediaStreamTrack))
 						.map((pub) => pub.track)
 						.filter((track): track is LocalAudioTrack => Boolean(track));
+					for (const pub of studioPublications) {
+						const mediaTrack = pub.track?.mediaStreamTrack;
+						if (mediaTrack) mediaTrack.enabled = false;
+						await pub.mute().catch(() => undefined);
+					}
 					if (tracks.length > 0) {
 						await Promise.allSettled(tracks.map((track) => localParticipant.unpublishTrack(track)));
 					}
