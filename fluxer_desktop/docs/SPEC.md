@@ -245,7 +245,7 @@ Busインサート入り）での表示／無音／二重化確認も必須。�
 
 ### 現在の状態（2026-12-16）
 
-- **現行HEADの正はこの1行だけである: 対象HEAD `de2cda0d` に対する
+- **現行HEADの正はこの1行だけである: 対象HEAD `77158568` に対する
   未コミット修正まで。Windows最新ビルド2026.1216.40（x64、
   337,683,793 bytes、HEAD `7bc707de`）成功、Linuxは対象HEADに
   対する未コミット修正が未ビルド、実機全門未了。本文書の他の
@@ -1110,6 +1110,30 @@ Busインサート入り）での表示／無音／二重化確認も必須。�
   CI実証明と実機サンドボックス起動は未検証であり、スモーク
   合格を実機保証と書かない。HEAD表記は§0.5「現在の状態」
   冒頭の1行を正とする。
+- Linux再ビルド失敗の修正（起動証明のLinux実信号、対象HEAD
+  `77158568` に対する未コミット分、未ビルド・実機未検証）:
+  run 49631560585は証明ステップのみ失敗し、AppArmor
+  プロファイル導入後にメインウィンドウ表示・レンダラIPC起動
+  確認・証明専用レンダラ読込まで届いたが
+  `rendererSandboxed: false` のまま期限満了した。原因は
+  Electronの `ProcessMetric.sandboxed` がdarwin/win32専用
+  （electron.d.tsの `@platform darwin,win32`）で、Linuxでは
+  常に未定義のため、証明条件が原理的に成立しなかったこと。
+  Linuxの証明信号を証明専用レンダラ自身の `/proc` 実証へ
+  置換した: ブラウザプロセスと異なるPID・ネットワーク
+  namespace（Chromium Linuxサンドボックス第1層。namespace
+  経路・SUID経路共通）＋seccomp-bpf有効（
+  `/proc/<pid>/status` の `Seccomp: 2`、第2層）。user
+  namespaceの分離はnamespace経路でのみ生じるため必須とせず
+  証拠として記録し、NoNewPrivsも記録する。`/proc` が読めない
+  場合は不明として証明にしない（フェイルクローズ）。
+  darwin/win32は従来のmetrics信号のまま。証明ファイルには
+  Linux証拠（`linuxSandbox`）を含め、CI必須項目は不変。
+  `--no-sandbox`診断実行が証明にならない原則は不変。
+  CI実証明と実機サンドボックス起動は未検証であり、スモーク
+  合格を実機保証と書かない。HEAD表記は§0.5「現在の状態」
+  冒頭の1行を正とする。
+
 ## 1. 目的と優先順位
 
 公式Fluxer Desktop（Electron、`fluxer_desktop/` + `fluxer_app/`）を基に、
