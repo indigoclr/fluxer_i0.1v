@@ -8,8 +8,11 @@ import {http} from '@app/features/platform/transport/RestTransport';
 import {Logger} from '@app/features/platform/utils/AppLogger';
 import {failureCode} from '@app/features/platform/utils/ResponseInspection';
 import Sound from '@app/features/ui/state/Sound';
+import * as ToastCommands from '@app/features/ui/commands/ToastCommands';
 import Users from '@app/features/user/state/Users';
+import {runLeaveCallSequence} from '@app/features/voice/commands/CallLeaveSequence';
 import VoiceRuntime from '@app/features/voice/engine/VoiceRuntime';
+import {voiceJoinFailureText} from '@app/features/voice/engine/VoiceJoinFailure';
 import CallInitiator from '@app/features/voice/state/CallInitiator';
 import CallState from '@app/features/voice/state/CallState';
 import RtcRegions from '@app/features/voice/state/RtcRegions';
@@ -136,6 +139,7 @@ function setupPendingRing(channelId: string, recipients: Array<string>): void {
 export function startCall(channelId: string, {silent}: {silent: boolean}): void {
 	const currentUser = Users.getCurrentUser();
 	if (!currentUser) {
+		ToastCommands.createToast({type: 'error', children: voiceJoinFailureText('no-current-user')});
 		return;
 	}
 	const recipients = channelRecipientIds(channelId, currentUser.id);
@@ -147,6 +151,7 @@ export function startCall(channelId: string, {silent}: {silent: boolean}): void 
 export function joinCall(channelId: string): void {
 	const currentUser = Users.getCurrentUser();
 	if (!currentUser) {
+		ToastCommands.createToast({type: 'error', children: voiceJoinFailureText('no-current-user')});
 		return;
 	}
 	CallState.clearPendingRinging(channelId, [currentUser.id]);
@@ -164,15 +169,19 @@ export async function leaveCall(channelId: string): Promise<void> {
 	}
 	Sound.stopIncomingRing();
 	const toStop = initiatedRingingRecipients(channelId);
-	if (toStop.length > 0) {
-		try {
-			await stopRingingCallRecipients(channelId, toStop);
-		} catch (error) {
-			logger.error('Failed to stop ringing pending recipients:', error);
-		}
-	}
 	CallInitiator.clearChannel(channelId);
-	void VoiceRuntime.engine?.disconnectFromVoiceChannel('user');
+	// Disconnect is never gated on the stop-ringing HTTP
+	// request: it fires in parallel and is only awaited with a
+	// bound after disconnect has been initiated.
+	await runLeaveCallSequence({
+		stopRinging: toStop.length > 0 ? () => stopRingingCallRecipients(channelId, toStop) : null,
+		disconnect: () => {
+			void VoiceRuntime.engine?.disconnectFromVoiceChannel('user');
+		},
+		onStopRingingError: (error) => {
+			logger.error('Failed to stop ringing pending recipients:', error);
+		},
+	});
 }
 
 export function rejectCall(channelId: string): void {
