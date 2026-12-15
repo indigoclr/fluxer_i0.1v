@@ -8,6 +8,8 @@
  * the mic test returns to listening to Master OUT itself.
  */
 
+import {resolveStoredOutputSinkId, routeOutputToSink} from '@app/features/voice/utils/OutputSinkRouting';
+
 export interface StandardMicTestMonitor {
 	analyser: AnalyserNode;
 	outputGain: GainNode;
@@ -57,37 +59,15 @@ export async function startStandardMicTestMonitor(options: {
 		analyser.connect(delay);
 		delay.connect(gain);
 
-		const sinkId =
-			options.outputDeviceId == null || options.outputDeviceId === 'default' ? '' : options.outputDeviceId;
-		let routed = false;
-		if (sinkId !== '') {
-			const sinkable = context as AudioContext & {setSinkId?: (id: string) => Promise<void>};
-			if (typeof sinkable.setSinkId === 'function') {
-				try {
-					await sinkable.setSinkId(sinkId);
-					routed = true;
-				} catch {
-					routed = false;
-				}
-			}
-			if (!routed) {
-				elementDestination = context.createMediaStreamDestination();
-				elementDestination.channelCount = 2;
-				elementDestination.channelCountMode = 'explicit';
-				elementDestination.channelInterpretation = 'speakers';
-				element = new Audio();
-				element.autoplay = true;
-				element.muted = false;
-				element.volume = 1;
-				element.srcObject = elementDestination.stream;
-				if (typeof element.setSinkId !== 'function') throw new Error('setSinkId unavailable');
-				await element.setSinkId(sinkId);
-				gain.connect(elementDestination);
-				await element.play();
-				routed = true;
-			}
-		}
-		if (!routed) gain.connect(context.destination);
+		// Effective sink: a stale selection (device unplugged)
+		// starts on the default route, matching the selectors'
+		// not-detected notice, with the stored selection preserved
+		// for reconnect. Callers may already pass the effective id;
+		// resolving again also covers a device vanishing since.
+		const sinkId = await resolveStoredOutputSinkId(options.outputDeviceId ?? '');
+		const routedSink = await routeOutputToSink({context, source: gain, sinkId});
+		element = routedSink.element;
+		elementDestination = routedSink.elementDestination;
 		if (context.state === 'suspended') await context.resume().catch(() => undefined);
 		if (context.state !== 'running') throw new Error(`AudioContext not running (${context.state})`);
 		if (stream.getAudioTracks().every((track) => track.readyState !== 'live')) {
