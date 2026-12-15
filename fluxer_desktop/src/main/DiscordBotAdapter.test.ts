@@ -17,6 +17,7 @@ import {
 	receiveCatchupFrames,
 	receiveConsumeFrames,
 	RECEIVE_MAX_CATCHUP_FRAMES,
+	discordBotDeafenedFromState,
 	discordVoiceBlockReason,
 	getDiscordBotState,
 	invalidateMembers,
@@ -90,6 +91,11 @@ describe('Discord voice numeric diagnostics', () => {
 		expect(discordVoiceBlockReason({...base, botServerMute: true})).toContain('サーバーミュート');
 		expect(discordVoiceBlockReason({...base, botServerDeaf: true})).toContain('サーバースピーカーミュート');
 		expect(discordVoiceBlockReason({...base, botSelfDeaf: true})).toContain('自己スピーカーミュート');
+	});
+	it('bot self/server deafen both silence receive playback', () => {
+		expect(discordBotDeafenedFromState({botSelfDeaf: false, botServerDeaf: false})).toBe(false);
+		expect(discordBotDeafenedFromState({botSelfDeaf: true, botServerDeaf: false})).toBe(true);
+		expect(discordBotDeafenedFromState({botSelfDeaf: false, botServerDeaf: true})).toBe(true);
 	});
 	it('state exposes counters and bot voice flags', () => {
 		const state = getDiscordBotState();
