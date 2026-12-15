@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import {describe, expect, it} from 'vitest';
-import {deviceNamesMatch, matchDeviceByName, normalizeDeviceName} from './MicDeviceSync';
+import {deviceNamesMatch, getMixerSelectionGuard, matchDeviceByName, normalizeDeviceName, noteStandardMicExplicitChange, syncStudioMicToStandard} from './MicDeviceSync';
 
 const RME = 'Analog (1+2) (RME Babyface Pro)';
 
@@ -57,5 +57,16 @@ describe('matchDeviceByName', () => {
 		]);
 		expect(match.kind).toBe('unique');
 		if (match.kind === 'unique') expect(match.device.id).toBe('default');
+	});
+});
+
+describe('selection generation / guard', () => {
+	it('standard explicit change clears an old mixer guard', async () => {
+		// No navigator.mediaDevices in this environment: the mixer
+		// selection fails and sets the guard.
+		await syncStudioMicToStandard(RME, 'wasapi-1');
+		expect(getMixerSelectionGuard()?.name).toBe(RME);
+		noteStandardMicExplicitChange();
+		expect(getMixerSelectionGuard()).toBeNull();
 	});
 });
