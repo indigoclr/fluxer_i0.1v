@@ -95,5 +95,10 @@ describe('gate display scope: unusable functions are not displayed', () => {
 		expect(isKeybindActionVisible('studio_mixer_insert_open', 2)).toBe(false);
 		expect(isKeybindActionVisible('studio_mixer_insert_open', 3)).toBe(true);
 		expect(isKeybindActionVisible('studio_open_settings')).toBe(true);
+		// Priority PTT has no priority effect wired: never displayed
+		// (saved assignment preserved), plain PTT stays visible.
+		expect(isKeybindActionVisible('voice_push_to_talk_priority')).toBe(false);
+		expect(isKeybindActionVisible('voice_push_to_talk_priority', 5)).toBe(false);
+		expect(isKeybindActionVisible('voice_push_to_talk')).toBe(true);
 	});
 });
