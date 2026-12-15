@@ -13,6 +13,9 @@
   VA-API synchronization patch used by the patched-Electron builds.
   `BUILD-METADATA.json` next to the executable records the exact
   source commit this package was built from and the Electron kind.
+- Portable data location, Linux audio requirements (PipeWire-Pulse /
+  PulseAudio, `pw-record`, `pactl`) and known limitations are in
+  `PORTABLE.md` in this folder.
 
 ## If the app does not start
 
@@ -26,7 +29,8 @@
    (`kernel.apparmor_restrict_unprivileged_userns=1`). Install the
    bundled AppArmor profile template `fluxer.apparmor.profile`
    (instructions are in that file; the binary path in it must match
-   where you extracted the ZIP), then start the launcher again.
+   where you extracted the ZIP — quote the path if it contains
+   spaces), then start the launcher again.
 4. Only as a one-off diagnostic, you may try
    `./fluxer-launcher.sh --no-sandbox` once to see whether the
    sandbox is the cause. This disables a security boundary, so do
@@ -35,4 +39,8 @@
 
 Startup on real hardware (sandbox enabled, with and without the
 AppArmor profile) is not yet verified for this package; a CI
-headless smoke run is not a substitute for that check.
+headless smoke run is not a substitute for that check. CI must
+prove a sandboxed headless launch — as shipped, or after
+installing the bundled AppArmor profile as described above — or
+fail; a `--no-sandbox` launch there is diagnostic only and never
+counts as proof.
