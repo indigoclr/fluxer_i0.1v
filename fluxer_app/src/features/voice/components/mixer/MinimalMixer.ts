@@ -10,7 +10,7 @@
  * are neither displayed nor routed (their inserts included):
  * this module selects the one
  * additional input (first mixer-input strip) and the one Bus
- * (first bus), synthesizing their defaults for display when the
+ * (first non-reserved bus), synthesizing defaults when the
  * profile has none yet, and normalizes the only routes Gate 2
  * wires:
  *
@@ -162,9 +162,9 @@ export function defaultAdditionalStrip(sourceId: string): MixerStripLike {
 	};
 }
 
-export function defaultStereoBus(): MixerBusLike {
+export function defaultStereoBus(id: string = STEREO_BUS_ID): MixerBusLike {
 	return {
-		id: STEREO_BUS_ID,
+		id,
 		name: 'Bus1',
 		gainDb: 0,
 		muted: false,
@@ -194,6 +194,93 @@ function isMonitorRoute(route: MixerRouteLike): boolean {
 		route.toId === 'local-monitor' ||
 		(route.toId === MASTER_IN_ID && route.masterDestination === 'local-monitor')
 	);
+}
+
+/** Bus ids the engine reserves for other nodes; never the Bus. */
+export const RESERVED_BUS_IDS = new Set([
+	'voice-mic',
+	MASTER_IN_ID,
+	'local-monitor',
+	'fluxer-voice',
+	'fluxer-live',
+	'discord-bot',
+]);
+
+/**
+ * The one stereo Bus, mirroring the engine/RuntimeProfile
+ * selection: first saved bus whose id is not reserved and not
+ * the additional input's id; synthesized bus-1 (bus-2 when the
+ * additional input already owns bus-1) when none qualifies.
+ */
+export function selectStereoBus(
+	buses: ReadonlyArray<MixerBusLike>,
+	additionalId: string,
+): MixerBusLike {
+	return (
+		buses.find((bus) => !RESERVED_BUS_IDS.has(bus.id) && bus.id !== additionalId) ??
+		defaultStereoBus(additionalId === STEREO_BUS_ID ? 'bus-2' : STEREO_BUS_ID)
+	);
+}
+
+/**
+ * Apply the additional track's main output (Master/Bus/OFF) to
+ * draft routes. Exactly one main route remains: extras are
+ * demoted (preserved as disabled sends), the selected route is
+ * enabled AND unmuted (a legacy muted main must not leave the
+ * selector dead), and OFF disables every main so none revives.
+ */
+export function applyAdditionalOutput(
+	routes: Array<MixerRouteLike>,
+	additionalId: string,
+	destId: string | null,
+): void {
+	const mains = routes.filter((route) => route.fromId === additionalId && route.mainOutput === true);
+	if (destId == null) {
+		for (const main of mains) {
+			main.enabled = false;
+			main.muted = true;
+		}
+		return;
+	}
+	const [first, ...extras] = mains;
+	for (const extra of extras) {
+		extra.mainOutput = false;
+		extra.enabled = false;
+	}
+	if (first != null) {
+		first.toId = destId;
+		first.enabled = true;
+		first.muted = false;
+		first.gainDb = 0;
+		first.followMainPan = true;
+		first.pan = 0;
+		delete first.masterDestination;
+		return;
+	}
+	const send = routes.find(
+		(route) => route.fromId === additionalId && route.toId === destId && !isMonitorRoute(route),
+	);
+	if (send != null) {
+		send.mainOutput = true;
+		send.enabled = true;
+		send.muted = false;
+		send.gainDb = 0;
+		send.followMainPan = true;
+		send.pan = 0;
+		delete send.masterDestination;
+		return;
+	}
+	routes.push({
+		id: `route-${additionalId}-main`,
+		fromId: additionalId,
+		toId: destId,
+		enabled: true,
+		gainDb: 0,
+		followMainPan: true,
+		pan: 0,
+		muted: false,
+		mainOutput: true,
+	});
 }
 
 /** The additional track's one main output, as displayed/wired. */
@@ -258,7 +345,7 @@ export function selectMinimalMixer(profile: MixerProfileLike): MinimalMixerSelec
 	const additionalStrip =
 		profile.strips.find((strip) => strip.sourceId === additionalSource.id) ??
 		defaultAdditionalStrip(additionalSource.id);
-	const bus = profile.buses[0] ?? defaultStereoBus();
+	const bus = selectStereoBus(profile.buses, additionalSource.id);
 	const fixedSend =
 		profile.routes.find(
 			(route) =>
