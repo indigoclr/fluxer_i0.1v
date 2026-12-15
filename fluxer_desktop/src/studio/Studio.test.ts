@@ -46,6 +46,7 @@ import {
 	shouldRestartPendingVst3Scan,
 	standardVst3Folders,
 	vst3BlacklistKey,
+	vst3ModuleFingerprint,
 	vst3ScanTreeKillCommand,
 	VST3_SCAN_HARD_TIMEOUT_MS,
 	VST3_SCAN_RESTARTED_ERROR,
@@ -1159,6 +1160,33 @@ describe('vst3 host', () => {
 			const discovered = await scanVst3FoldersAsync([root]);
 			expect(discovered).toHaveLength(1);
 			expect(discovered[0].classId).toBe('ABC123');
+		} finally {
+			fs.rmSync(root, {recursive: true, force: true});
+		}
+	});
+
+	it('discovers plain .so modules and bundle .so fingerprints on Linux', async () => {
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), 'fluxer-vst3-linux-test-'));
+		try {
+			fs.writeFileSync(path.join(root, 'PlainEq.so'), 'elf');
+			const inner = path.join(root, 'BundleEq.vst3', 'Contents', 'x86_64-linux');
+			fs.mkdirSync(inner, {recursive: true});
+			fs.writeFileSync(path.join(inner, 'BundleEq.so'), 'elf-bundle');
+			const discovered = await scanVst3FoldersAsync([root], 3, 'linux');
+			expect(discovered.map((plugin) => plugin.name).sort()).toEqual(['BundleEq', 'PlainEq']);
+			// Windows discovery must not pick up stray .so files.
+			const windows = await scanVst3FoldersAsync([root], 3, 'win32');
+			expect(windows.map((plugin) => plugin.name)).toEqual(['BundleEq']);
+			// The bundle fingerprint follows the inner .so, so an
+			// update invalidates the scan cache.
+			const bundlePath = path.join(root, 'BundleEq.vst3');
+			const before = vst3ModuleFingerprint(bundlePath);
+			fs.writeFileSync(path.join(inner, 'BundleEq.so'), 'elf-bundle-v2-longer');
+			const after = vst3ModuleFingerprint(bundlePath);
+			expect(before).not.toBeNull();
+			expect(after?.size).toBeGreaterThan(before?.size ?? 0);
+			expect(standardVst3Folders('linux', {HOME: '/home/tester'})).toContain('/home/tester/.vst3');
+			expect(standardVst3Folders('linux', {})).not.toContain('/.vst3');
 		} finally {
 			fs.rmSync(root, {recursive: true, force: true});
 		}
