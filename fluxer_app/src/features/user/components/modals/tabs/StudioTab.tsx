@@ -267,6 +267,7 @@ interface EngineStatus {
 	silenceWarning?: {silent: boolean; message?: string} | null;
 	silenceWarnings?: Array<{source: string; silent: boolean; message: string}>;
 	slotFaults?: Array<{slotId: string; reason: string}>;
+	loadingSlotIds?: Array<string>;
 	desiredRunning?: boolean;
 	stopReason?: string | null;
 	activeSources?: Array<string>;
@@ -293,6 +294,7 @@ interface EngineStatus {
 			failed?: boolean;
 			bypassed?: boolean;
 			chain?: string;
+			loading?: boolean;
 		}>;
 	} | null;
 }
@@ -1081,6 +1083,7 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 				status.silenceWarning?.silent, status.silenceWarning?.message,
 				(status.silenceWarnings ?? []).map((w) => `${w.source}:${w.message}`).join(','),
 				(status.slotFaults ?? []).map((f) => `${f.slotId}:${f.reason}`).join(','),
+			(status.loadingSlotIds ?? []).join(','),
 				(status.activeSources ?? []).join(','),
 				status.activity?.inCall, status.activity?.liveSharing, status.activity?.discordSending,
 				status.latency == null ? '' : [status.latency.totalMs, status.latency.path?.estimatedVoiceMs ?? 0, status.latency.path?.estimatedLiveMs ?? 0, status.latency.path?.captureRingMs ?? 0, status.latency.path?.compensationMs ?? 0, status.latency.path?.workletMs ?? 0].map((v) => Math.round(v)).join(','),
@@ -1625,7 +1628,7 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 					<div className={styles.row}>
 						<Btn onClick={() => { setStudioMixerOpen(true); ModalCommands.popByModalType('user-settings'); }}>ミキサーを開く</Btn>
 					</div>
-					<Note>内蔵4種（iEQ／iGATE／iCOMP／iLIMIT）は固定・追加入力・Bus共用、レイテンシ0。Masterにプラグインなし。プリセット対象: 表示中の固定（チェーン含む）・追加入力（割当・インサート含む）・Bus、センド・出力先・モニター・フリーズ・バイパス。標準入力デバイスと非表示の旧構成は含まず、読込でも保持。</Note>
+					<Note>内蔵4種（iEQ／iGATE／iCOMP／iLIMIT）は固定・追加入力・Bus共用、レイテンシ0。Masterにプラグインなし。プリセット対象: 表示中の固定（チェーン含む）・追加入力（割当・インサート含む）・Bus（インサート含む）、センド・出力先・モニター・フリーズ・バイパス。標準入力デバイスと非表示の旧構成は含まず、読込でも保持。</Note>
 					<div className={styles.row}>
 						<Btn
 							onClick={() => {
@@ -1805,7 +1808,7 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 										'mixer',
 										full != null
 											? '旧プリセット読込済み（表示中のみ。割当・固定チェーン・非表示の旧構成は保持）。'
-											: '旧プリセット読込済み（表示中のみ。Bus・ルーティング等と非表示の旧構成は保持）。',
+											: '旧プリセット読込済み（表示中のみ。Bus・ルーティング・フリーズ・バイパスと非表示の旧構成は保持）。',
 									);
 								} catch {
 									setMsg('mixer', 'プリセットの読み込みに失敗しました。', false);
@@ -1861,20 +1864,24 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 								levels={engine?.levels ?? null}
 								engineRunning={engine == null ? null : engine.running === true}
 								silenceSilent={engine?.silenceWarning?.silent === true}
-								latency={engine?.latency == null ? null : {
-									estimatedMs: engine.latency.path?.estimatedLiveMs ?? engine.latency.totalMs,
-									pluginMs: engine.latency.path?.pluginMs ?? engine.latency.totalMs,
-									compensationMs: engine.latency.path?.compensationMs ?? null,
-									measuredCaptureMs: engine.levels?.captureRingMs ?? null,
-									tickLateMs: engine.levels?.tickLateMs ?? null,
-									captureMs: engine.latency.path?.captureRingMs ?? null,
-									engineBlockMs: engine.latency.path?.engineBlockMs ?? null,
-									workletMs: engine.latency.path?.workletMs ?? null,
+								latency={engine?.latency == null && (engine?.slotFaults?.length ?? 0) === 0 && (engine?.loadingSlotIds?.length ?? 0) === 0 ? null : {
+									estimatedMs: engine?.latency?.path?.estimatedLiveMs ?? engine?.latency?.totalMs ?? null,
+									pluginMs: engine?.latency?.path?.pluginMs ?? engine?.latency?.totalMs ?? null,
+									compensationMs: engine?.latency?.path?.compensationMs ?? null,
+									measuredCaptureMs: engine?.levels?.captureRingMs ?? null,
+									tickLateMs: engine?.levels?.tickLateMs ?? null,
+									captureMs: engine?.latency?.path?.captureRingMs ?? null,
+									engineBlockMs: engine?.latency?.path?.engineBlockMs ?? null,
+									workletMs: engine?.latency?.path?.workletMs ?? null,
 									pluginSlots: (() => {
-										const faults = new Map((engine.slotFaults ?? []).map((f) => [f.slotId, f.reason]));
-										const slots = engine.latency.slots.map((slot) => ({slotId: slot.slotId, latencySamples: slot.latencySamples ?? 0, failed: slot.failed || faults.has(slot.slotId), reason: faults.get(slot.slotId)}));
+										const faults = new Map((engine?.slotFaults ?? []).map((f) => [f.slotId, f.reason]));
+										const loadingIds = new Set(engine?.loadingSlotIds ?? []);
+										const slots = (engine?.latency?.slots ?? []).map((slot) => ({slotId: slot.slotId, latencySamples: slot.latencySamples ?? 0, failed: slot.failed || faults.has(slot.slotId), reason: faults.get(slot.slotId), loading: slot.loading === true || loadingIds.has(slot.slotId)}));
 										for (const [slotId, reason] of faults) {
-											if (!slots.some((slot) => slot.slotId === slotId)) slots.push({slotId, latencySamples: 0, failed: true, reason});
+											if (!slots.some((slot) => slot.slotId === slotId)) slots.push({slotId, latencySamples: 0, failed: true, reason, loading: false});
+										}
+										for (const slotId of loadingIds) {
+											if (!slots.some((slot) => slot.slotId === slotId)) slots.push({slotId, latencySamples: 0, failed: false, reason: undefined, loading: true});
 										}
 										return slots;
 									})(),
@@ -1923,7 +1930,7 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 					data-flx="user.studio-tab.video-settings-section"
 					sourceExtras={<>
 								<Section id="studio-screen-share" title="画面共有" defaultOpen>
-					<Note>開始・停止はピッカー。範囲はドラッグ枠指定。</Note>
+					<Note>開始・停止はピッカーのスタジオタブ。範囲指定は画面上をドラッグして枠を描き、確定で開始（キャンセルでは共有しない）。</Note>
 					<div className={styles.row}>
 						<Btn big onClick={() => { void import('@app/features/voice/components/modals/ScreenSharePickerModal').then((m) => m.openScreenSharePickerModal()); }}>画面共有ピッカーを開く</Btn>
 					</div>
