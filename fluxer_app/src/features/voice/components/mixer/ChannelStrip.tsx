@@ -95,6 +95,7 @@ import {
 import {
 	additionalSelfCaptures,
 	ensureMinimalMixerEntities,
+	selectedInputWarning,
 	minimalMixerProfileView,
 	selectMinimalMixer,
 } from '@app/features/voice/components/mixer/MinimalMixer';
@@ -3155,7 +3156,10 @@ export interface MixerStripBankProps<P extends MixerProfileLike> {
 	profile: P;
 	levels: MixerLevels | null;
 	engineRunning?: boolean | null;
-	silenceSilent?: boolean;
+	/** Source ids with a live engine silence warning (fixed
+	 * 'voice-mic' or the additional input id); the warning badge
+	 * shows on that strip only, never on a healthy neighbour. */
+	silenceSources?: ReadonlyArray<string>;
 	latency?: MixerLatencyInfo | null;
 	fillHeight?: boolean;
 	onEdit: MixerEdit<P>;
@@ -3992,7 +3996,7 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 
 	const engineLine =
 		props.engineRunning == null ? '—' : props.engineRunning ? '●' : '○';
-	const silenceLine = props.silenceSilent ? '無音（ASIO排他／未再生の可能性）' : null;
+	const silenceSources = new Set(props.silenceSources ?? []);
 
 
 	return (
@@ -4159,9 +4163,14 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 					const currentInList = inputs.some(
 						(input) => `${input.group}:${input.id}` === currentValue,
 					);
-					const selectedNote =
-						inputs.find((input) => `${input.group}:${input.id}` === currentValue)?.note ?? null;
-					ioInputNote = shareInputNote ?? selectedNote ?? undefined;
+					// The selected input's note is informational
+					// (what it is / ASIO blind spot); only an
+					// unsupported selection warns. Warning on the
+					// note lit the ! badge in the normal state.
+					const selectedInput = inputs.find(
+						(input) => `${input.group}:${input.id}` === currentValue,
+					);
+					ioInputNote = shareInputNote ?? selectedInputWarning(selectedInput) ?? undefined;
 					ioInputSelector = shareInputsError != null && inputs.length === 0 ? undefined : (
 						<>
 							<select
@@ -4253,7 +4262,9 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 							: {})}
 						warnings={[
 							...(pluginVisible ? chainFaultWarnings(chainSlots) : []),
-							...(silenceLine != null && isVoice ? [silenceLine] : []),
+							...(silenceSources.has(strip.sourceId)
+								? ['無音です。入力を確認してください（ASIO排他出力はWASAPIループバックで取得できません）。']
+								: []),
 							...(routingVisible && ioInputNote != null ? [ioInputNote] : []),
 							// Fixed send audible: Master-direct and
 							// Bus-routed copies intentionally sum.
