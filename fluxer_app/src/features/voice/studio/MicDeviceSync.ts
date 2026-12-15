@@ -88,6 +88,56 @@ function studioMicBridge(): StudioMicBridge | null {
  * deviceName as a partial profile update; ambiguous/none changes
  * nothing and reports why (caller shows the badge).
  */
+/**
+ * Gate 1 fixed-track device resolution state. The standard
+ * input-device setting is the source of truth; when it cannot be
+ * matched uniquely to a WASAPI endpoint, the fixed track must
+ * not silently send from the previously synced device. The
+ * bridge lifecycle reads this and stays in explicit no-send
+ * until the user picks a device that resolves.
+ */
+export interface StandardMicSyncState {
+	readonly unresolved: boolean;
+	readonly message: string | null;
+}
+
+let standardMicSyncState: StandardMicSyncState = {unresolved: false, message: null};
+const standardMicSyncListeners = new Set<(state: StandardMicSyncState) => void>();
+
+export function getStandardMicSyncState(): StandardMicSyncState {
+	return standardMicSyncState;
+}
+
+export function onStandardMicSyncChange(
+	listener: (state: StandardMicSyncState) => void,
+): () => void {
+	standardMicSyncListeners.add(listener);
+	return () => standardMicSyncListeners.delete(listener);
+}
+
+function setStandardMicSyncState(next: StandardMicSyncState): void {
+	if (
+		standardMicSyncState.unresolved === next.unresolved &&
+		standardMicSyncState.message === next.message
+	) {
+		return;
+	}
+	standardMicSyncState = next;
+	for (const listener of [...standardMicSyncListeners]) {
+		try {
+			listener(next);
+		} catch {
+			// Listener failure must not break device selection.
+		}
+	}
+}
+
+export function unresolvedMicBadge(label: string, match: MicNameMatch): string {
+	return match.kind === 'ambiguous'
+		? ambiguousMicBadge(label, match.count)
+		: `標準入力デバイス「${label}」に対応するWASAPI入力が見つかりません。送信は停止しています。入力デバイスを選び直してください`;
+}
+
 export async function syncStandardMicToStudio(label: string): Promise<MicNameMatch | null> {
 	const api = studioMicBridge();
 	if (api == null || label.trim() === '') return null;
@@ -97,9 +147,21 @@ export async function syncStandardMicToStudio(label: string): Promise<MicNameMat
 			.filter((entry) => typeof entry.id === 'string' && typeof entry.name === 'string')
 			.map((entry) => ({id: entry.id as string, name: entry.name as string}));
 		const match = matchDeviceByName(label, capture);
-		if (match.kind !== 'unique') return match;
+		if (match.kind !== 'unique') {
+			setStandardMicSyncState({unresolved: true, message: unresolvedMicBadge(label, match)});
+			return match;
+		}
 		const raw = (await api.getProfile()) as {profile?: Record<string, unknown>} | Record<string, unknown>;
 		const profile = ((raw as {profile?: unknown}).profile ?? raw) as Record<string, unknown>;
+		const currentSources = Array.isArray(profile.sources) ? profile.sources : [];
+		const currentFixed = currentSources.find((source) => {
+			const record = source as Record<string, unknown>;
+			return record.id === 'voice-mic' || record.kind === 'voice-mic';
+		}) as Record<string, unknown> | undefined;
+		if (currentFixed?.deviceId === match.device.id) {
+			setStandardMicSyncState({unresolved: false, message: null});
+			return match;
+		}
 		const sources = Array.isArray(profile.sources) ? profile.sources : [];
 		const nextSources = sources.map((source) => {
 			const record = source as Record<string, unknown>;
@@ -120,9 +182,59 @@ export async function syncStandardMicToStudio(label: string): Promise<MicNameMat
 				sources: nextSources,
 			});
 		}
+		setStandardMicSyncState({unresolved: false, message: null});
 		return match;
 	} catch {
 		return null;
+	}
+}
+
+let lastVerifiedAtMs = 0;
+let lastVerifiedDeviceId: string | null = null;
+
+/**
+ * Verify (and if needed sync) the standard input device before
+ * the fixed track sends. Cached for 5 s per selected device so
+ * bridge reconciles do not enumerate devices on every state
+ * echo; a device change always re-verifies immediately.
+ */
+export async function verifyStandardMicSync(): Promise<StandardMicSyncState> {
+	const api = studioMicBridge();
+	if (api == null) return standardMicSyncState;
+	try {
+		const {default: VoiceSettings} = await import('@app/features/voice/state/VoiceSettings');
+		const selectedId = VoiceSettings.inputDeviceId;
+		const now = Date.now();
+		if (selectedId === lastVerifiedDeviceId && now - lastVerifiedAtMs < 5000) {
+			return standardMicSyncState;
+		}
+		lastVerifiedDeviceId = selectedId;
+		lastVerifiedAtMs = now;
+		if (typeof navigator === 'undefined' || navigator.mediaDevices == null) {
+			setStandardMicSyncState({
+				unresolved: true,
+				message: '標準入力デバイスを確認できません。送信は停止しています。',
+			});
+			return standardMicSyncState;
+		}
+		const devices = await navigator.mediaDevices.enumerateDevices();
+		const inputs = devices.filter((device) => device.kind === 'audioinput');
+		const selected =
+			inputs.find((device) => device.deviceId === selectedId) ??
+			(selectedId === 'default' ? inputs.find((device) => device.deviceId === 'default') : undefined);
+		const label = selected?.label?.trim() ?? '';
+		if (label === '') {
+			setStandardMicSyncState({
+				unresolved: true,
+				message:
+					'標準入力デバイス名を取得できません（権限または機器未接続）。送信は停止しています。入力デバイスを選び直してください',
+			});
+			return standardMicSyncState;
+		}
+		await syncStandardMicToStudio(label);
+		return standardMicSyncState;
+	} catch {
+		return standardMicSyncState;
 	}
 }
 
