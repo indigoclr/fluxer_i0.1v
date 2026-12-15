@@ -238,11 +238,31 @@ export class AutoTierController {
 		return this.locked;
 	}
 
-	setLocked(locked: boolean): void {
+	/**
+	 * Manual lock toggle. Locking after an automatic degradation
+	 * restores the ceiling (the detected/manual tier) at once:
+	 * a lock that left the degraded tier in place would not be a
+	 * lock the user can feel. Unlocking keeps the restored tier
+	 * and lets automatic degradation resume from there; streaks
+	 * never carry across the toggle in either direction.
+	 */
+	setLocked(locked: boolean): TierDecision {
 		this.locked = locked;
-		// Do not let streaks built up while locked fire on unlock.
 		this.pressureStreak = 0;
 		this.clearStreak = 0;
+		if (locked && this.tier !== this.ceiling) {
+			this.tier = this.ceiling;
+			return {
+				tier: this.tier,
+				reason: `手動ロックのため品質を「${QUALITY_TIER_LABELS[this.tier]}」に戻し、自動降格を止めました`,
+				changed: true,
+			};
+		}
+		return {
+			tier: this.tier,
+			reason: locked ? '品質は手動ロック中です' : '手動ロックを解除しました（自動調整に戻ります）',
+			changed: false,
+		};
 	}
 
 	/** Manual tier choice; also becomes the recovery ceiling. */
