@@ -197,31 +197,30 @@ export interface StudioEngineStatus {
 }
 
 export interface StudioEngineCallbacks {
-	/** Live-bus PCM: interleaved stereo float32, 48 kHz. */
-	readonly onLivePcm?: (samples: Float32Array) => void;
+	/** Master OUT PCM (bus 1): interleaved stereo float32,
+	 * 48 kHz. The one transmitted signal; published as a single
+	 * stereo track. There is no Voice/Mix split bus. */
+	readonly onMasterPcm?: (samples: Float32Array) => void;
 	/**
 	 * Direct share-audio PCM (bus 2): share-origin capture with
 	 * strip preamp/fader/pan only, bypassing mixer routing and
 	 * the master. Published as its own ScreenShareAudio track.
 	 */
 	readonly onShareDirectPcm?: (samples: Float32Array) => void;
-	/** Voice-bus PCM: mono float32, 48 kHz. No renderer bridge yet. */
-	readonly onVoicePcm?: (samples: Float32Array) => void;
 	/**
 	 * Mic-test final-output monitor PCM (reserved bus 255):
 	 * interleaved stereo float32, 48 kHz. Monitor only, never
-	 * published; kept off bus 1 so folding the voice destination
-	 * in for the test cannot contaminate the published Mix.
+	 * published; kept off bus 1 so the test return never
+	 * contaminates the published Master track.
 	 */
 	readonly onMonitorPcm?: (samples: Float32Array) => void;
 	/**
-	 * Dedicated Discord destination PCM (reserved bus 253):
-	 * interleaved stereo float32, 48 kHz. Exactly the discord-bot
-	 * destination sum, not the Fluxer Live bus.
+	 * Discord PCM (reserved bus 253): interleaved stereo
+	 * float32, 48 kHz. The same Master OUT as bus 1.
 	 */
 	readonly onDiscordPcm?: (samples: Float32Array) => void;
 	/**
-	 * Local-monitor destination PCM (reserved bus 254):
+	 * Monitor cue PCM (reserved bus 254, local only):
 	 * interleaved stereo float32, 48 kHz, for actual playback on
 	 * the selected output device in the renderer.
 	 */
@@ -242,8 +241,7 @@ export interface StudioEngineCallbacks {
 
 const PCM_MAGIC = Buffer.from('FXP1', 'ascii');
 const PCM_HEADER_BYTES = 12; // magic(4) + bus(1) + channels(1) + frames u16 + seq u32
-const PCM_BUS_VOICE = 0;
-const PCM_BUS_LIVE = 1;
+const PCM_BUS_MASTER = 1;
 const PCM_BUS_SHARE_DIRECT = 2;
 /** Reserved mic-test monitor bus; extra publish buses stay <= 16. */
 const PCM_BUS_MONITOR = 255;
@@ -1607,8 +1605,7 @@ export class StudioEngine {
 			}
 			this.pcmBuffer = this.pcmBuffer.subarray(PCM_HEADER_BYTES + sampleBytes);
 			if (
-				(bus === PCM_BUS_VOICE && channels !== 1) ||
-				((bus === PCM_BUS_LIVE ||
+				((bus === PCM_BUS_MASTER ||
 					bus === PCM_BUS_MONITOR ||
 					bus === PCM_BUS_DISCORD ||
 					bus === PCM_BUS_LOCAL_MONITOR) &&
@@ -1643,9 +1640,10 @@ export class StudioEngine {
 			}
 			this.lastPcmAtByBus.set(bus, pcmNowMs);
 			try {
-				if (bus === PCM_BUS_LIVE) this.callbacks.onLivePcm?.(samples);
+				// Bus 0 (legacy Voice mono fold) is never emitted
+				// and never forwarded: Master OUT is bus 1 only.
+				if (bus === PCM_BUS_MASTER) this.callbacks.onMasterPcm?.(samples);
 				else if (bus === PCM_BUS_SHARE_DIRECT) this.callbacks.onShareDirectPcm?.(samples);
-				else if (bus === PCM_BUS_VOICE) this.callbacks.onVoicePcm?.(samples);
 				else if (bus === PCM_BUS_MONITOR) this.callbacks.onMonitorPcm?.(samples);
 				else if (bus === PCM_BUS_DISCORD) this.callbacks.onDiscordPcm?.(samples);
 				else if (bus === PCM_BUS_LOCAL_MONITOR) this.callbacks.onLocalMonitorPcm?.(samples);
