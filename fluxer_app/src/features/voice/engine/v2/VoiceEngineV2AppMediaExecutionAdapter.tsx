@@ -20,7 +20,13 @@ import * as ToastCommands from '@app/features/ui/commands/ToastCommands';
 import {isDesktop} from '@app/features/ui/utils/NativeUtils';
 import {Store} from '@app/features/voice/engine/Store';
 import {
+	computeStudioVoiceGateState,
+	reportStudioVoiceGate,
+	setExplicitStudioVoiceMuted,
+} from '@app/features/voice/engine/StudioVoiceGate';
+import {
 	getVoiceAudioControlsFromAppState,
+	isOverallVoiceMutedFromAppState,
 	isPushToMuteActiveFromAppState,
 	isPushToTalkActiveFromAppState,
 	isPushToTalkGatedFromAppState,
@@ -211,9 +217,8 @@ class VoiceEngineV2AppMediaExecutionAdapter extends Store {
 	private microphoneLifecycleBinding: {captureId: string; trackId: string; cleanup: () => void} | null = null;
 	private cameraLifecycleBinding: {captureId: string; trackId: string; cleanup: () => void} | null = null;
 	private studioVoiceHandlerRegistered = false;
-	/** Explicit microphone disable latch: PTT opening must not
-	 * resurrect voice-mic while the microphone is disabled. */
-	private studioVoiceExplicitlyMuted = false;
+	// Explicit microphone disable latch lives in StudioVoiceGate
+	// (shared by every gate report path, not just this adapter).
 	private lowSpecCameraUnsubscribe: (() => void) | null = null;
 
 	setSourceLifecycleBridge(bridge: VoiceEngineV2AppSourceLifecycleBridge | null): void {
@@ -437,7 +442,7 @@ class VoiceEngineV2AppMediaExecutionAdapter extends Store {
 			await this.enforceSpeakPermissionMute(room);
 			return;
 		}
-		this.studioVoiceExplicitlyMuted = false;
+		setExplicitStudioVoiceMuted(false);
 		const audioState = getEffectiveAudioState();
 		this.reportStudioVoiceSendMuted(this.shouldMuteMicrophonePublication());
 		if (!isStandardVoiceSendActive()) {
@@ -660,30 +665,19 @@ class VoiceEngineV2AppMediaExecutionAdapter extends Store {
 	 * standard publication directly.
 	 */
 	private reportStudioVoiceSendMuted(muted: boolean): void {
-		const pushToTalkGated = isPushToTalkGatedFromAppState();
-		const controls = getVoiceAudioControlsFromAppState();
-		const nonPttMuted =
-			controls.locallyMuted ||
-			(controls.mode === 'pushToMute' && controls.pushToMuteActive) ||
-			this.getEffectiveAudioState().effectiveMute;
-		// A mute explained only by PTT is not also a mute gate
-		// (the PTT gate covers it); both land post-master anyway.
-		const voiceSendMuted =
-			this.studioVoiceExplicitlyMuted || nonPttMuted || (muted && !pushToTalkGated);
+		// Single gate calculation + report (StudioVoiceGate),
+		// shared with Discord-only / PTT / no-call / room-connect
+		// paths so no weaker report can overwrite this one.
 		// No dedupe: the gate is shared Fluxer/Discord state and
 		// survives leaving the call, so every report must land.
-		try {
-			const api = (
-				window as unknown as {
-					fluxerStudio?: {updateActivity(activity: unknown): Promise<unknown>};
-				}
-			).fluxerStudio;
-			void api
-				?.updateActivity({source: 'voice', voiceSendMuted, pushToTalkGated})
-				.catch(() => undefined);
-		} catch {
-			// Desktop bridge absent (web): standard foundation mic only.
-		}
+		reportStudioVoiceGate(
+			computeStudioVoiceGateState({
+				overallMuted: isOverallVoiceMutedFromAppState(),
+				effectiveMute: this.getEffectiveAudioState().effectiveMute,
+				publicationMuted: muted,
+				pushToTalkGated: isPushToTalkGatedFromAppState(),
+			}),
+		);
 	}
 
 	private resolveInputDeviceId(): string {
@@ -913,7 +907,7 @@ class VoiceEngineV2AppMediaExecutionAdapter extends Store {
 		options: VoiceEngineV2MicrophoneOptions,
 	): Promise<void> {
 		this.ensureStudioVoiceHandler();
-		this.studioVoiceExplicitlyMuted = false;
+		setExplicitStudioVoiceMuted(false);
 		if (!isStandardVoiceSendActive()) {
 			// Master is the send from Gate 1 (or unavailable: no
 			// send). Enabling the microphone only refreshes
@@ -1079,7 +1073,7 @@ class VoiceEngineV2AppMediaExecutionAdapter extends Store {
 		// and unpublishes any standard mic. The Master track stays
 		// published (bridge-owned) so re-enable needs no bridge
 		// restart; the gate, not the publication, silences it.
-		this.studioVoiceExplicitlyMuted = true;
+		setExplicitStudioVoiceMuted(true);
 		this.reportStudioVoiceSendMuted(true);
 		this.setMicrophonePublicationsMuted(room, true, 'disable microphone');
 		await this.disableStandardMicrophone(room);
