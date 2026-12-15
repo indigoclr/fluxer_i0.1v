@@ -7,6 +7,7 @@ import {
 	audioShareOutputCandidates,
 	audioShareOutputValue,
 	isAudioShareOutputShareable,
+	maxChannelPairStartForPlatform,
 	parseAudioShareOutput,
 	planRegionShareAudio,
 	toAudioShareOutputSelection,
@@ -87,6 +88,23 @@ describe('audio share designated output', () => {
 		expect(audioShareOutputValue(parseAudioShareOutput(selection))).toBe('capture:{if-8ch}@4');
 		// Odd pair starts normalize to the pair below.
 		expect(parseAudioShareOutput({id: '{if-8ch}', group: 'capture', name: 'IF', channelPairStart: 3})?.channelPairStart).toBe(2);
+	});
+
+	it('limits pair candidates to the platform channel maximum (Linux 32ch)', () => {
+		expect(maxChannelPairStartForPlatform('linux')).toBe(30);
+		expect(maxChannelPairStartForPlatform('windows')).toBe(62);
+		expect(maxChannelPairStartForPlatform(null)).toBe(62);
+		const raw = {
+			capture: [{id: '{if-64ch}', name: 'IF Loopback', inputKind: 'asio-loopback', channels: 64}],
+			render: [],
+			processes: [],
+		};
+		const linux = audioShareOutputCandidates(raw, maxChannelPairStartForPlatform('linux'));
+		expect(linux.map((c) => c.channelPairStart)).toEqual(
+			Array.from({length: 16}, (_, i) => i * 2),
+		);
+		const windows = audioShareOutputCandidates(raw, maxChannelPairStartForPlatform('windows'));
+		expect(windows[windows.length - 1]?.channelPairStart).toBe(62);
 	});
 
 	it('is active only when enabled with a shareable designated output (picker and mixer share this state)', () => {
