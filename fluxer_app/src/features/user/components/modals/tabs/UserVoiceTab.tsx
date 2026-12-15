@@ -47,7 +47,8 @@ import {PUSH_TO_TALK_SOUND_DEFAULT_VOLUME_PERCENT} from '@app/features/voice/eng
 import {previewPushToTalkSound} from '@app/features/voice/engine/VoiceAudioControls';
 import {supportsVoiceOutputDeviceSelection} from '@app/features/voice/engine/VoiceSharedAudioContext';
 import type VoiceSettings from '@app/features/voice/state/VoiceSettings';
-import {ambiguousMicBadge, syncStandardMicToStudio} from '@app/features/voice/studio/MicDeviceSync';
+import {getStandardMicSyncState, onStandardMicSyncChange, verifyStandardMicSync} from '@app/features/voice/studio/MicDeviceSync';
+import {useFixedTrackInputVolume} from '@app/features/voice/studio/FixedInputVolume';
 import {
 	isStandardInputVolumeUiVisible,
 	isVoiceActivityThresholdUiVisible,
@@ -208,7 +209,6 @@ export const VoiceTab: React.FC<VoiceTabProps> = observer(
 	const {
 		inputDeviceId,
 		outputDeviceId,
-		inputVolume,
 		outputVolume,
 		vadThreshold,
 		vadAutoSensitivity,
@@ -246,17 +246,20 @@ export const VoiceTab: React.FC<VoiceTabProps> = observer(
 	useEffect(() => {
 		if (pttReleaseDelay !== selectedPttReleaseDelay) Keybind.setPushToTalkReleaseDelay(selectedPttReleaseDelay);
 	}, [pttReleaseDelay, selectedPttReleaseDelay]);
-	const [micSyncBadge, setMicSyncBadge] = useState<string | null>(null);
+	const [micSyncBadge, setMicSyncBadge] = useState<string | null>(
+		() => getStandardMicSyncState().message,
+	);
+	useEffect(
+		() => onStandardMicSyncChange((state) => setMicSyncBadge(state.message)),
+		[],
+	);
+	const fixedInputVolume = useFixedTrackInputVolume();
 	const handleInputDeviceChange = (value: string) => {
 		VoiceSettingsCommands.update({inputDeviceId: value});
 		// Standard (browser) and studio (WASAPI) IDs are unrelated; sync
-		// the studio mic by device name. Ambiguous same-name devices are
-		// never guessed: show a badge and leave the studio mic unchanged.
-		const label = inputDevices.find((d) => d.deviceId === value)?.label;
-		if (!label) { setMicSyncBadge(null); return; }
-		void syncStandardMicToStudio(label).then((match) => {
-			setMicSyncBadge(match?.kind === 'ambiguous' ? ambiguousMicBadge(label, match.count) : null);
-		}).catch(() => setMicSyncBadge(null));
+		// the studio mic by device name. Ambiguous/no-match devices are
+		// never guessed: explicit badge + no-send until reselected.
+		void verifyStandardMicSync().catch(() => undefined);
 	};
 	const inputDeviceOptions = useMemo(
 		() => buildSettingsDeviceOptions(deviceState, 'audioinput', i18n),
@@ -581,23 +584,23 @@ export const VoiceTab: React.FC<VoiceTabProps> = observer(
 				{micSyncBadge && (
 					<WarningAlert data-flx="user.voice-tab.mic-sync-ambiguous">{micSyncBadge}</WarningAlert>
 				)}
-				{isStandardInputVolumeUiVisible() && (
+				{isStandardInputVolumeUiVisible() && fixedInputVolume.sliderPercent != null && (
 				<div data-flx="user.voice-tab.div--3">
 					<div className={styles.sliderLabelRow} data-flx="user.voice-tab.slider-label-row">
 						<div className={styles.sliderLabel} data-flx="user.voice-tab.slider-label">
 							{i18n._(VOICE_INPUT_VOLUME_DESCRIPTOR)}
 						</div>
 						<SliderResetIconButton
-							canReset={canResetSliderValue(inputVolume, 100)}
-							onReset={() => VoiceSettingsCommands.update({inputVolume: 100})}
+							canReset={canResetSliderValue(fixedInputVolume.sliderPercent, 100)}
+							onReset={() => fixedInputVolume.setSliderPercent(100)}
 							ariaLabel={resetSliderLabel}
 							dataFlx="user.voice-tab.reset-button.input-volume"
 							data-flx="user.user-voice-tab.voice-tab.slider-reset-icon-button"
 						/>
 					</div>
 					<Slider
-						value={inputVolume}
-						defaultValue={inputVolume}
+						value={fixedInputVolume.sliderPercent}
+						defaultValue={fixedInputVolume.sliderPercent}
 						factoryDefaultValue={100}
 						minValue={0}
 						maxValue={VOICE_VOLUME_MAX_PERCENT}
@@ -606,7 +609,7 @@ export const VoiceTab: React.FC<VoiceTabProps> = observer(
 						stickToMarkers={false}
 						onMarkerRender={formatPercentage}
 						onValueRender={formatPercentage}
-						onValueChange={(value) => VoiceSettingsCommands.update({inputVolume: value})}
+						onValueChange={(value) => fixedInputVolume.setSliderPercent(value)}
 						data-flx="user.voice-tab.slider"
 					/>
 				</div>
@@ -684,7 +687,7 @@ export const VoiceTab: React.FC<VoiceTabProps> = observer(
 					settings={{
 						inputDeviceId: effectiveInputDeviceId,
 						outputDeviceId: effectiveOutputDeviceId,
-						inputVolume: isStandardInputVolumeUiVisible() ? inputVolume : 100,
+						inputVolume: 100,
 						outputVolume,
 						stereoMicrophone: voiceSettings.getStereoMicrophone() === true,
 					}}
