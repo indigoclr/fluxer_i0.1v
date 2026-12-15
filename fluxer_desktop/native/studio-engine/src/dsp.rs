@@ -1448,6 +1448,86 @@ pub fn clamp_output(block: &mut [f32]) {
     }
 }
 
+/// Dynamic loop-gain guard for a feedback (self-capture) path
+/// whose insert chain contains an external VST3 plug-in. The
+/// static -12 dB cap (config::effective_route_gains) covers every
+/// engine-known stage, but a plug-in's internal gain is not in
+/// the profile, so a +24 dB makeup inside the plug-in would
+/// defeat the cap and howl. This guard bounds the chain's
+/// measured peak gain instead: the chain output peak may not
+/// exceed the chain input peak envelope times the allowance
+/// (the headroom the static loop total leaves below the cap).
+/// Gain reduction is instant within the block (the block peak is
+/// measured before scaling, so no sample overshoots) and release
+/// is smoothed upward only, which can only attenuate more than
+/// the bound requires. The input envelope decays slowly
+/// (-60 dB / 2 s) so delay/reverb tails are not chopped the
+/// moment the input stops, while a recirculating signal still
+/// decays: every loop trip passes the static -12 dB, and the
+/// envelope only ever refreshes from that attenuated return.
+/// A plug-in generating output from silence (self-oscillation)
+/// has a zero envelope and is silenced. Peak-based: a narrowband
+/// howl has peak ~= RMS, so bounding peak gain bounds the loop;
+/// broadband RMS-only boost (heavy compression) is bounded by
+/// the same peak ceiling plus its crest-factor reduction.
+#[derive(Clone, Copy, Debug)]
+pub struct LoopGainGuard {
+    envelope: f32,
+    gain: f32,
+}
+
+impl Default for LoopGainGuard {
+    fn default() -> Self {
+        Self { envelope: 0.0, gain: 1.0 }
+    }
+}
+
+/// Envelope decay per 5 ms block: -60 dB over 2 s (400 blocks).
+const LOOP_GUARD_ENVELOPE_DECAY: f32 = 0.982_8;
+/// Release smoothing per block toward a higher target gain.
+const LOOP_GUARD_RELEASE: f32 = 0.1;
+
+impl LoopGainGuard {
+    /// Bound `block` (chain output, interleaved stereo) so its
+    /// peak stays within `input_peak * 10^(allowance_db/20)`
+    /// (envelope-held). Returns the gain applied (1.0 = untouched).
+    pub fn process(&mut self, input_peak: f32, allowance_db: f32, block: &mut [f32]) -> f32 {
+        let input_peak = if input_peak.is_finite() { input_peak.abs() } else { 0.0 };
+        self.envelope = input_peak.max(self.envelope * LOOP_GUARD_ENVELOPE_DECAY);
+        let ceiling = self.envelope * db_to_gain(allowance_db.max(0.0));
+        let out_peak = block
+            .iter()
+            .fold(0.0f32, |acc, s| acc.max(if s.is_finite() { s.abs() } else { 0.0 }));
+        let target = if out_peak > ceiling && out_peak > 0.0 {
+            (ceiling / out_peak).min(1.0)
+        } else {
+            1.0
+        };
+        if target < self.gain {
+            self.gain = target;
+        } else {
+            self.gain += (target - self.gain) * LOOP_GUARD_RELEASE;
+        }
+        if self.gain < 1.0 {
+            for sample in block.iter_mut() {
+                *sample = sanitize(*sample * self.gain);
+            }
+        }
+        self.gain
+    }
+
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
+/// Peak absolute sample of an interleaved block (finite only).
+pub fn block_peak(interleaved: &[f32]) -> f32 {
+    interleaved
+        .iter()
+        .fold(0.0f32, |acc, s| acc.max(if s.is_finite() { s.abs() } else { 0.0 }))
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Strip {
     pub gain_db: f32,
@@ -1834,6 +1914,55 @@ mod tests {
         let mut clamped = vec![0.25f32];
         apply_preamp(&mut clamped, 10_000.0);
         assert_eq!(clamped, vec![0.995]);
+    }
+
+    #[test]
+    fn loop_gain_guard_bounds_external_plugin_boost() {
+        // Plug-in boosts +24 dB internally: output peak 0.25*16.
+        // Allowance 0 dB (static loop already at the -12 dB cap):
+        // the guarded peak may not exceed the input peak.
+        let mut guard = LoopGainGuard::default();
+        let mut block = vec![4.0f32, -4.0, 2.0, -2.0];
+        let gain = guard.process(0.25, 0.0, &mut block);
+        assert!(gain < 0.07, "gain={gain}");
+        assert!(block_peak(&block) <= 0.25 + 1e-6, "peak={}", block_peak(&block));
+        // Allowance is real headroom: with 12 dB allowance a
+        // +12 dB plug-in boost passes untouched.
+        let mut guard = LoopGainGuard::default();
+        let mut block = vec![1.0f32, -1.0];
+        assert_eq!(guard.process(0.26, 12.0, &mut block), 1.0);
+        assert_eq!(block, vec![1.0, -1.0]);
+        // Unity plug-in never engages the guard.
+        let mut guard = LoopGainGuard::default();
+        let mut block = vec![0.25f32, -0.1];
+        assert_eq!(guard.process(0.25, 0.0, &mut block), 1.0);
+    }
+
+    #[test]
+    fn loop_gain_guard_silences_self_oscillation_and_decays_tail() {
+        // Output from silence (self-oscillating plug-in): no
+        // envelope, so the guard silences it instead of letting
+        // the loop start from nothing.
+        let mut guard = LoopGainGuard::default();
+        let mut block = vec![0.5f32, -0.5];
+        guard.process(0.0, 0.0, &mut block);
+        assert_eq!(block, vec![0.0, 0.0]);
+        // Delay tail after the input stops: the envelope holds
+        // briefly, then forces the tail down over ~2 s instead
+        // of chopping it in one block or sustaining it forever.
+        let mut guard = LoopGainGuard::default();
+        let mut block = vec![0.5f32, -0.5];
+        guard.process(0.5, 0.0, &mut block);
+        assert_eq!(block_peak(&block), 0.5);
+        let mut previous = 0.5f32;
+        for _ in 0..400 {
+            let mut tail = vec![0.5f32, -0.5];
+            guard.process(0.0, 0.0, &mut tail);
+            let peak = block_peak(&tail);
+            assert!(peak <= previous + 1e-6, "tail grew: {peak} > {previous}");
+            previous = peak;
+        }
+        assert!(previous < 0.001, "tail still {previous} after 2 s");
     }
 
     #[test]
