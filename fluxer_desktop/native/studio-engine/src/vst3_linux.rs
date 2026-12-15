@@ -24,6 +24,14 @@
 //! real-device acceptance; verified so far only against a synthetic
 //! test module and graceful failure on non-VST3 shared objects.
 //!
+//! Editor always-on-top uses EWMH _NET_WM_STATE_ABOVE (initial
+//! property before mapping, _NET_WM_STATE client message for
+//! live toggles) and the remembered per-slot position is the
+//! initial window geometry, clamped into the root window; the
+//! position at close is reported as editor-closed x/y for
+//! Electron to persist, matching Windows. A window manager
+//! without EWMH support ignores the always-on-top request.
+//!
 //! Editor caveat: this host does not implement IPlugFrame/IRunLoop,
 //! so plugins that rely on the host run loop for timers or file
 //! descriptors (some JUCE-based editors on Linux) may show an editor
@@ -749,6 +757,15 @@ pub struct EditorShared {
     controller_state: Vec<u8>,
     /// Editor window attached and visible (editor-opened sent).
     editor_open: bool,
+    /// Desired always-on-top state (EWMH _NET_WM_STATE_ABOVE).
+    /// Set before the editor thread spawns and updated live by
+    /// set_always_on_top; the editor thread's pump applies any
+    /// change to the open window via a _NET_WM_STATE client
+    /// message, so no Xlib call happens off that thread.
+    always_on_top: bool,
+    /// Remembered editor position for the next window creation
+    /// (per slot, persisted by Electron from editor-closed x/y).
+    position: Option<(i32, i32)>,
 }
 
 // COM pointers are only dereferenced under the shared Mutex or on
@@ -1048,6 +1065,8 @@ pub fn load_plugin(slot: &SlotConfig) -> Result<LoadedPlugin, String> {
                     slot_id: slot.id.clone(),
                     controller_state: restored_controller_state,
                     editor_open: false,
+                    always_on_top: false,
+                    position: None,
                 })),
                 editor_thread: None,
                 editor_close: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -1094,6 +1113,8 @@ impl LinuxPlugin {
                 slot_id: "dummy".into(),
                 controller_state: Vec::new(),
                 editor_open: false,
+                always_on_top: false,
+                position: None,
             })),
             editor_thread: None,
             editor_close: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -1263,7 +1284,30 @@ impl LinuxPlugin {
         }
     }
 
-    pub fn open_editor(&mut self) -> Result<(), String> {
+    /// Apply always-on-top to the open editor (or remember it
+    /// for the next open). The editor thread owns the Display,
+    /// so this only records the desired state; its pump sends
+    /// the EWMH _NET_WM_STATE request. Mirrors Windows, where
+    /// the toggle applies to open popups immediately.
+    pub fn set_always_on_top(&mut self, always_on_top: bool) {
+        if let Ok(mut guard) = self.editor.lock() {
+            guard.always_on_top = always_on_top;
+        }
+    }
+
+    pub fn open_editor(
+        &mut self,
+        always_on_top: bool,
+        position: Option<(i32, i32)>,
+    ) -> Result<(), String> {
+        // Record the desired state even when the editor is
+        // already open: the pump applies an always-on-top
+        // change live; the position takes effect on the next
+        // creation (an open window is not moved, as on Windows).
+        if let Ok(mut guard) = self.editor.lock() {
+            guard.always_on_top = always_on_top;
+            guard.position = position;
+        }
         if self.editor_thread.as_ref().is_some_and(|thread| !thread.is_finished()) {
             // Already open (or opening): if the window is up,
             // re-report editor-opened so Electron clears its
@@ -1450,6 +1494,55 @@ struct X11 {
     destroy_window: unsafe extern "C" fn(*mut c_void, u64) -> c_int,
     intern_atom: unsafe extern "C" fn(*mut c_void, *const c_char, c_int) -> u64,
     set_wm_protocols: unsafe extern "C" fn(*mut c_void, u64, *mut u64, c_int) -> c_int,
+    change_property: unsafe extern "C" fn(
+        *mut c_void,
+        u64,
+        u64,
+        u64,
+        c_int,
+        c_int,
+        *const u8,
+        c_int,
+    ) -> c_int,
+    send_event: unsafe extern "C" fn(*mut c_void, u64, c_int, i64, *mut u8) -> c_int,
+    translate_coordinates: unsafe extern "C" fn(
+        *mut c_void,
+        u64,
+        u64,
+        c_int,
+        c_int,
+        *mut c_int,
+        *mut c_int,
+        *mut u64,
+    ) -> c_int,
+    get_geometry: unsafe extern "C" fn(
+        *mut c_void,
+        u64,
+        *mut u64,
+        *mut c_int,
+        *mut c_int,
+        *mut u32,
+        *mut u32,
+        *mut u32,
+        *mut u32,
+    ) -> c_int,
+    // Read-back used by the Xvfb test to prove the initial
+    // _NET_WM_STATE property; production only writes it.
+    get_window_property: unsafe extern "C" fn(
+        *mut c_void,
+        u64,
+        u64,
+        i64,
+        i64,
+        c_int,
+        u64,
+        *mut u64,
+        *mut c_int,
+        *mut u64,
+        *mut u64,
+        *mut *mut u8,
+    ) -> c_int,
+    x_free: unsafe extern "C" fn(*mut c_void) -> c_int,
 }
 
 impl X11 {
@@ -1495,6 +1588,12 @@ impl X11 {
                 destroy_window: symbol!("XDestroyWindow"),
                 intern_atom: symbol!("XInternAtom"),
                 set_wm_protocols: symbol!("XSetWMProtocols"),
+                change_property: symbol!("XChangeProperty"),
+                send_event: symbol!("XSendEvent"),
+                translate_coordinates: symbol!("XTranslateCoordinates"),
+                get_geometry: symbol!("XGetGeometry"),
+                get_window_property: symbol!("XGetWindowProperty"),
+                x_free: symbol!("XFree"),
             };
             let display = open_display(std::ptr::null());
             if display.is_null() {
@@ -1526,7 +1625,133 @@ impl X11 {
             }
         }
     }
+
+    fn atom(&self, name: &[u8]) -> u64 {
+        // Callers pass NUL-terminated literals.
+        unsafe { (self.intern_atom)(self.display, name.as_ptr() as *const c_char, 0) }
+    }
+
+    /// Initial always-on-top, set as the _NET_WM_STATE property
+    /// before mapping (EWMH: the window manager reads the
+    /// initial state from this property). After mapping, state
+    /// changes go through request_always_on_top instead.
+    fn set_initial_always_on_top(&self, window: u64, always_on_top: bool) {
+        if !always_on_top {
+            return;
+        }
+        let above = self.atom(b"_NET_WM_STATE_ABOVE\0");
+        if above == 0 {
+            return;
+        }
+        // Format-32 property data is an array of longs on LP64.
+        let values = [above];
+        unsafe {
+            let _ = (self.change_property)(
+                self.display,
+                window,
+                self.atom(b"_NET_WM_STATE\0"),
+                XA_ATOM,
+                32,
+                PROP_MODE_REPLACE,
+                values.as_ptr() as *const u8,
+                1,
+            );
+        }
+    }
+
+    /// Live always-on-top toggle for a mapped window: EWMH
+    /// _NET_WM_STATE client message to the root window
+    /// (action add/remove, _NET_WM_STATE_ABOVE, source =
+    /// application). A window manager without EWMH support
+    /// simply ignores it; there is no other X11 mechanism.
+    fn request_always_on_top(&self, window: u64, always_on_top: bool) {
+        let above = self.atom(b"_NET_WM_STATE_ABOVE\0");
+        let state = self.atom(b"_NET_WM_STATE\0");
+        if above == 0 || state == 0 {
+            return;
+        }
+        let root = unsafe { (self.default_root_window)(self.display) };
+        let mut event = [0u8; 192]; // sizeof(XEvent) on LP64
+        // XClientMessageEvent layout (LP64): type 0, window 32,
+        // message_type 40, format 48, data.l[5] at 56.
+        event[0..4].copy_from_slice(&X_EVENT_CLIENT_MESSAGE.to_ne_bytes());
+        event[32..40].copy_from_slice(&window.to_ne_bytes());
+        event[40..48].copy_from_slice(&state.to_ne_bytes());
+        event[48..52].copy_from_slice(&32i32.to_ne_bytes());
+        let action: u64 = if always_on_top { 1 } else { 0 }; // _NET_WM_STATE_ADD / _REMOVE
+        event[56..64].copy_from_slice(&action.to_ne_bytes());
+        event[64..72].copy_from_slice(&above.to_ne_bytes());
+        // data.l[3] = source indication: 1 = normal application.
+        event[80..88].copy_from_slice(&1u64.to_ne_bytes());
+        unsafe {
+            let _ = (self.send_event)(
+                self.display,
+                root,
+                0,
+                X_SUBSTRUCTURE_REDIRECT_MASK | X_SUBSTRUCTURE_NOTIFY_MASK,
+                event.as_mut_ptr(),
+            );
+            let _ = (self.flush)(self.display);
+        }
+    }
+
+    /// Root-window size, used to clamp a remembered position
+    /// back on-screen (mirrors the Windows virtual-screen clamp).
+    fn root_size(&self) -> Option<(i32, i32)> {
+        unsafe {
+            let root = (self.default_root_window)(self.display);
+            let (mut found_root, mut x, mut y) = (0u64, 0i32, 0i32);
+            let (mut width, mut height, mut border, mut depth) = (0u32, 0u32, 0u32, 0u32);
+            let status = (self.get_geometry)(
+                self.display,
+                root,
+                &mut found_root,
+                &mut x,
+                &mut y,
+                &mut width,
+                &mut height,
+                &mut border,
+                &mut depth,
+            );
+            if status == 0 || width == 0 || height == 0 {
+                None
+            } else {
+                Some((width as i32, height as i32))
+            }
+        }
+    }
+
+    /// Window origin in root coordinates, for editor-closed
+    /// position memory. None once the window is gone (e.g. the
+    /// DestroyNotify path), in which case Electron keeps the
+    /// previously saved position.
+    fn root_position(&self, window: u64) -> Option<(i32, i32)> {
+        unsafe {
+            let root = (self.default_root_window)(self.display);
+            let (mut dest_x, mut dest_y, mut child) = (0i32, 0i32, 0u64);
+            let status = (self.translate_coordinates)(
+                self.display,
+                window,
+                root,
+                0,
+                0,
+                &mut dest_x,
+                &mut dest_y,
+                &mut child,
+            );
+            if status == 0 {
+                None
+            } else {
+                Some((dest_x, dest_y))
+            }
+        }
+    }
 }
+
+const XA_ATOM: u64 = 4;
+const PROP_MODE_REPLACE: c_int = 0;
+const X_SUBSTRUCTURE_NOTIFY_MASK: i64 = 1 << 19;
+const X_SUBSTRUCTURE_REDIRECT_MASK: i64 = 1 << 20;
 
 const X_STRUCTURE_NOTIFY_MASK: i64 = 1 << 17;
 const X_EVENT_DESTROY_NOTIFY: i32 = 17;
@@ -1633,7 +1858,7 @@ fn editor_thread_main(
             return;
         }
     };
-    let (view, window, wm_delete) = {
+    let (view, window, wm_delete, mut applied_always_on_top) = {
         let Ok(mut guard) = shared.lock() else {
             report_editor_failed(&slot_id, "ui-thread", "editor state lock poisoned");
             x11.close();
@@ -1689,11 +1914,30 @@ fn editor_thread_main(
             let width = (rect.right - rect.left).clamp(200, 2400) as u32;
             let height = (rect.bottom - rect.top).clamp(150, 1600) as u32;
             let root = (x11.default_root_window)(x11.display);
+            // Remembered position, clamped back into the root
+            // window so a stale coordinate (monitor unplugged)
+            // cannot open the editor off-screen. Without a
+            // remembered position the window manager places it.
+            let (pos_x, pos_y) = match guard.position {
+                Some((x, y)) => match x11.root_size() {
+                    Some((root_width, root_height)) => crate::vst3::clamp_editor_position(
+                        x,
+                        y,
+                        width as i32,
+                        0,
+                        0,
+                        root_width,
+                        root_height,
+                    ),
+                    None => (x, y),
+                },
+                None => (0, 0),
+            };
             let window = (x11.create_simple_window)(
                 x11.display,
                 root,
-                0,
-                0,
+                pos_x,
+                pos_y,
                 width,
                 height,
                 0,
@@ -1714,6 +1958,9 @@ fn editor_thread_main(
                 (x11.intern_atom)(x11.display, b"WM_DELETE_WINDOW\0".as_ptr() as *const c_char, 0);
             let mut protocols = [wm_delete];
             let _ = (x11.set_wm_protocols)(x11.display, window, protocols.as_mut_ptr(), 1);
+            // Initial always-on-top must be on the window before
+            // mapping for the window manager to honour it.
+            x11.set_initial_always_on_top(window, guard.always_on_top);
             let _ = (x11.map_window)(x11.display, window);
             let _ = (x11.flush)(x11.display);
             // The parent handed to attached() is the X11 window id
@@ -1745,7 +1992,7 @@ fn editor_thread_main(
             guard.view = view;
             guard.editor_window = Some(window);
             guard.editor_open = true;
-            (view, window, wm_delete)
+            (view, window, wm_delete, guard.always_on_top)
         }
     };
     eprintln!("{}", serde_json::json!({
@@ -1765,6 +2012,15 @@ fn editor_thread_main(
         }
         if capture_requested.swap(false, std::sync::atomic::Ordering::SeqCst) {
             capture_plugin_state(&shared);
+        }
+        // Live always-on-top toggle: set_always_on_top only
+        // records the desired state; this thread owns the
+        // Display and sends the EWMH request.
+        if let Ok(guard) = shared.try_lock() {
+            if guard.always_on_top != applied_always_on_top {
+                applied_always_on_top = guard.always_on_top;
+                x11.request_always_on_top(window, applied_always_on_top);
+            }
         }
         let pending = unsafe { (x11.pending)(x11.display) };
         if pending <= 0 {
@@ -1803,6 +2059,10 @@ fn editor_thread_main(
     // Window closed (or close requested): capture state first
     // (editor edits persist), then detach and release the view
     // here, on the editor thread, never on the audio loop.
+    // Read the position before destroying the window so
+    // Electron can remember it per slot (same editor-closed
+    // x/y contract as Windows).
+    let closed_position = x11.root_position(window);
     capture_plugin_state(&shared);
     if let Ok(mut guard) = shared.lock() {
         unsafe {
@@ -1819,9 +2079,14 @@ fn editor_thread_main(
         }
     }
     x11.close();
-    eprintln!("{}", serde_json::json!({
-        "type": "editor-closed", "slotId": slot_id,
-    }));
+    match closed_position {
+        Some((x, y)) => eprintln!("{}", serde_json::json!({
+            "type": "editor-closed", "slotId": slot_id, "x": x, "y": y,
+        })),
+        None => eprintln!("{}", serde_json::json!({
+            "type": "editor-closed", "slotId": slot_id,
+        })),
+    }
 }
 
 impl Drop for LinuxPlugin {
@@ -1892,6 +2157,105 @@ impl Drop for LinuxPlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Always-on-top + remembered position against a real X
+    /// server (run under Xvfb: `xvfb-run cargo test`). Without
+    /// a display this is a no-op, like the fake-plugin test.
+    /// Xvfb has no window manager, so this proves the EWMH
+    /// request side: the initial _NET_WM_STATE property carries
+    /// _NET_WM_STATE_ABOVE before mapping, the window is created
+    /// at the remembered position, and that position reads back
+    /// for editor-closed persistence. A real WM honouring the
+    /// state remains real-device acceptance.
+    #[test]
+    fn editor_always_on_top_and_position_apply_on_x11() {
+        if std::env::var_os("DISPLAY").is_none() {
+            return;
+        }
+        let x11 = X11::open().expect("X11 opens under Xvfb");
+        unsafe {
+            let root = (x11.default_root_window)(x11.display);
+            let window = (x11.create_simple_window)(x11.display, root, 123, 45, 320, 200, 0, 0, 0);
+            assert_ne!(window, 0);
+            x11.set_initial_always_on_top(window, true);
+            let _ = (x11.map_window)(x11.display, window);
+            let _ = (x11.flush)(x11.display);
+
+            // _NET_WM_STATE property contains _NET_WM_STATE_ABOVE.
+            let (mut actual_type, mut actual_format) = (0u64, 0i32);
+            let (mut item_count, mut bytes_after) = (0u64, 0u64);
+            let mut data: *mut u8 = std::ptr::null_mut();
+            let status = (x11.get_window_property)(
+                x11.display,
+                window,
+                x11.atom(b"_NET_WM_STATE\0"),
+                0,
+                16,
+                0,
+                XA_ATOM,
+                &mut actual_type,
+                &mut actual_format,
+                &mut item_count,
+                &mut bytes_after,
+                &mut data,
+            );
+            assert_eq!(status, 0, "XGetWindowProperty succeeds");
+            assert_eq!(actual_format, 32);
+            assert!(item_count >= 1 && !data.is_null());
+            let atoms = std::slice::from_raw_parts(data as *const u64, item_count as usize);
+            assert!(
+                atoms.contains(&x11.atom(b"_NET_WM_STATE_ABOVE\0")),
+                "_NET_WM_STATE must contain _NET_WM_STATE_ABOVE, got {atoms:?}"
+            );
+            let _ = (x11.x_free)(data as *mut c_void);
+
+            // Created at the remembered position; reads back for
+            // editor-closed x/y persistence.
+            assert_eq!(x11.root_position(window), Some((123, 45)));
+            assert!(x11.root_size().is_some_and(|(w, h)| w >= 320 && h >= 200));
+
+            // Live toggle sends the EWMH client message; with no
+            // WM under Xvfb nothing applies it, but it must not
+            // error or disturb the window.
+            x11.request_always_on_top(window, false);
+            x11.request_always_on_top(window, true);
+            assert_eq!(x11.root_position(window), Some((123, 45)));
+
+            // A window without always-on-top gets no ABOVE state.
+            let plain = (x11.create_simple_window)(x11.display, root, 10, 10, 100, 100, 0, 0, 0);
+            assert_ne!(plain, 0);
+            x11.set_initial_always_on_top(plain, false);
+            let _ = (x11.map_window)(x11.display, plain);
+            let _ = (x11.flush)(x11.display);
+            let (mut plain_type, mut plain_format) = (0u64, 0i32);
+            let (mut plain_count, mut plain_after) = (0u64, 0u64);
+            let mut plain_data: *mut u8 = std::ptr::null_mut();
+            let status = (x11.get_window_property)(
+                x11.display,
+                plain,
+                x11.atom(b"_NET_WM_STATE\0"),
+                0,
+                16,
+                0,
+                XA_ATOM,
+                &mut plain_type,
+                &mut plain_format,
+                &mut plain_count,
+                &mut plain_after,
+                &mut plain_data,
+            );
+            assert_eq!(status, 0);
+            assert_eq!(plain_count, 0, "no _NET_WM_STATE without always-on-top");
+            if !plain_data.is_null() {
+                let _ = (x11.x_free)(plain_data as *mut c_void);
+            }
+
+            let _ = (x11.destroy_window)(x11.display, plain);
+            let _ = (x11.destroy_window)(x11.display, window);
+            let _ = (x11.flush)(x11.display);
+        }
+        x11.close();
+    }
 
     #[test]
     fn bundle_dir_resolves_to_contents_so() {
@@ -1986,10 +2350,10 @@ mod tests {
         // drop at the end of this test then closes the editor
         // thread, detaches the view and unloads the module.
         if std::env::var_os("DISPLAY").is_none() {
-            let error = plugin.inner.open_editor().expect_err("no display, no editor");
+            let error = plugin.inner.open_editor(true, Some((40, 30))).expect_err("no display, no editor");
             assert!(error.contains("X11"), "unexpected error: {error}");
         } else {
-            plugin.inner.open_editor().expect("editor opens with a display");
+            plugin.inner.open_editor(true, Some((40, 30))).expect("editor opens with a display");
             std::thread::sleep(std::time::Duration::from_millis(500));
         }
     }
