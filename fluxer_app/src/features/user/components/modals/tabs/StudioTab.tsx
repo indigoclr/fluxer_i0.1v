@@ -17,6 +17,7 @@ import {
 import * as ModalCommands from '@app/features/ui/commands/ModalCommands';
 import * as VoiceSettingsCommands from '@app/features/voice/commands/VoiceSettingsCommands';
 import {openDiscordModeSettings} from '@app/features/voice/components/discord/DiscordMode';
+import {maxChannelPairStartForPlatform} from '@app/features/voice/components/mixer/AudioShareOutput';
 import {MixerStripBank, MixerViewControls} from '@app/features/voice/components/mixer/ChannelStrip';
 import {unfreezeDisplayedInserts} from '@app/features/voice/components/mixer/MixerFreeze';
 import {
@@ -41,6 +42,7 @@ import {
 	isStudioSettingsSectionVisible,
 } from '@app/features/voice/studio/StudioSendPolicy';
 import {ensureFixedTrackInputVolumeMigrated} from '@app/features/voice/studio/FixedInputVolume';
+import {getNativePlatformSync, isLinuxWaylandDesktopSession} from '@app/features/ui/utils/NativeUtils';
 import type React from 'react';
 import {useCallback, useEffect, useId, useRef, useState} from 'react';
 
@@ -264,8 +266,8 @@ interface EngineStatus {
 		engineProcessMsMax: number;
 	} | null;
 	droppedPcmFrames?: number;
-	silenceWarning?: {silent: boolean; message?: string} | null;
-	silenceWarnings?: Array<{source: string; silent: boolean; message: string}>;
+	silenceWarning?: {source?: string; silent: boolean; message?: string; kind?: string} | null;
+	silenceWarnings?: Array<{source: string; silent: boolean; message: string; kind?: string}>;
 	slotFaults?: Array<{slotId: string; reason: string}>;
 	loadingSlotIds?: Array<string>;
 	desiredRunning?: boolean;
@@ -694,6 +696,27 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 	const rootRef = useRef<HTMLDivElement | null>(null);
 	const [displayVisible, setDisplayVisible] = useState(true);
 	useEffect(() => observeDynamicDisplay(rootRef.current, setDisplayVisible), []);
+	// Wayland: the portal owns source selection and drag-region
+	// capture cannot start, so region guidance/preview is not
+	// shown (same gate as the picker). Saved region values are
+	// kept untouched. Unknown until read: show nothing region-
+	// specific rather than claim a control that may not work.
+	const [waylandSession, setWaylandSession] = useState<boolean | null>(null);
+	useEffect(() => {
+		let mounted = true;
+		void isLinuxWaylandDesktopSession().then((value) => {
+			if (mounted) setWaylandSession(value);
+		});
+		return () => {
+			mounted = false;
+		};
+	}, []);
+	const vst3FolderPlaceholder =
+		getNativePlatformSync() === 'linux'
+			? '/usr/lib/vst3'
+			: getNativePlatformSync() === 'macos'
+				? '/Library/Audio/Plug-Ins/VST3'
+				: 'C:\\Program Files\\Common Files\\VST3';
 	const dirtyRef = useRef(false);
 	const savingRef = useRef(false);
 	const [, setHistoryTick] = useState(0);
@@ -843,7 +866,7 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 				status.restartCount, status.stopReason, status.monitorMode,
 				status.binaryPath, status.lastError,
 				status.silenceWarning?.silent, status.silenceWarning?.message,
-				(status.silenceWarnings ?? []).map((w) => `${w.source}:${w.message}`).join(','),
+				(status.silenceWarnings ?? []).map((w) => `${w.source}:${w.kind ?? ''}:${w.message}`).join(','),
 				(status.slotFaults ?? []).map((f) => `${f.slotId}:${f.reason}`).join(','),
 			(status.loadingSlotIds ?? []).join(','),
 				(status.activeSources ?? []).join(','),
@@ -1229,23 +1252,27 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 					{(engine?.silenceWarnings ?? (engine?.silenceWarning ? [engine.silenceWarning] : []))
 						.filter((warning) => warning.silent)
 						.map((warning, index) => (
-							<Note key={index}>⚠ 無音。{warning.message} ASIO排他出力はミキサーI/OでIFループバックを選択。</Note>
+							<Note key={index}>{warning.kind === 'capture-stalled' ? `⚠ キャプチャ停滞。${warning.message}` : `⚠ 無音。${warning.message} ASIO排他出力はミキサーI/OでIFループバックを選択。`}</Note>
 						))}
 					{(() => {
 						const additional = selectMinimalMixer(profile).additionalSource;
+						const maxPairStart = maxChannelPairStartForPlatform(getNativePlatformSync());
 						return (
 							<div key={additional.id} className={styles.card}>
 								<strong>{additional.name}</strong>
 								<Note>
 									{additional.deviceName || additional.targetProcessName || additional.deviceId || '未選択'}
 								</Note>
-								{additional.inputGroup === 'capture' && (
-								<NumField label={`${additional.name} チャンネルペア開始番号`} value={additional.channelPairStart ?? 0} min={0} max={62} step={2} onChange={(v) => update((draft) => {
+								{additional.inputGroup === 'capture' && (<>
+								<NumField label={`${additional.name} チャンネルペア開始番号`} value={additional.channelPairStart ?? 0} min={0} max={maxPairStart} step={2} onChange={(v) => update((draft) => {
 									ensureMinimalMixerEntities(draft);
 									const target = draft.sources.find((candidate) => candidate.id === additional.id);
 									if (target) target.channelPairStart = v;
 								})} />
+								{(additional.channelPairStart ?? 0) > maxPairStart && (
+									<Note>⚠ 保存値 {additional.channelPairStart} はLinuxの上限（32ch、開始{maxPairStart}まで）を超えるため、この入力は明示エラーで無音です。保存値は保持され、Windowsではそのまま使えます。</Note>
 								)}
+								</>)}
 							</div>
 						);
 					})()}
@@ -1264,7 +1291,7 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 							<input
 								className={styles.input}
 								type="text"
-								placeholder="C:\Program Files\Common Files\VST3"
+								placeholder={vst3FolderPlaceholder}
 								value={vst3Folder}
 								onChange={(e) => setVst3Folder(e.target.value)}
 							/>
@@ -1438,6 +1465,9 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 								silenceSources={(engine?.silenceWarnings ?? [])
 								.filter((warning) => warning.silent)
 								.map((warning) => warning.source)}
+								captureStallSources={(engine?.silenceWarnings ?? [])
+								.filter((warning) => warning.silent && warning.kind === 'capture-stalled')
+								.map((warning) => warning.source)}
 								latency={engine?.latency == null && (engine?.slotFaults?.length ?? 0) === 0 && (engine?.loadingSlotIds?.length ?? 0) === 0 ? null : {
 									estimatedMs: engine?.latency?.path?.estimatedLiveMs ?? engine?.latency?.totalMs ?? null,
 									pluginMs: engine?.latency?.path?.pluginMs ?? engine?.latency?.totalMs ?? null,
@@ -1469,15 +1499,19 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 					data-flx="user.studio-tab.video-settings-section"
 					sourceExtras={<>
 								<Section id="studio-screen-share" title="画面共有" defaultOpen>
-					<Note>開始・停止はピッカーのスタジオタブ。範囲指定は画面上をドラッグして枠を描き、確定で開始（キャンセルでは共有しない）。</Note>
+					<Note>{waylandSession === true
+						? '開始・停止はピッカーのスタジオタブ。Waylandではシステムの選択画面（ポータル）で画面・ウィンドウを選びます。'
+						: '開始・停止はピッカーのスタジオタブ。範囲指定は画面上をドラッグして枠を描き、確定で開始（キャンセルでは共有しない）。'}</Note>
 					<div className={styles.row}>
 						<Btn big onClick={() => { void import('@app/features/voice/components/modals/ScreenSharePickerModal').then((m) => m.openScreenSharePickerModal()); }}>画面共有ピッカーを開く</Btn>
 					</div>
-					<Note>
-						{settings.screenShareRegionNormalized
-							? `前回の範囲: ${settings.screenShareRegionWidth} × ${settings.screenShareRegionHeight} px`
-							: '範囲未指定。'}
-					</Note>
+					{waylandSession === false && (
+						<Note>
+							{settings.screenShareRegionNormalized
+								? `前回の範囲: ${settings.screenShareRegionWidth} × ${settings.screenShareRegionHeight} px`
+								: '範囲未指定。'}
+						</Note>
+					)}
 				</Section>
 				</>}
 					qualityExtras={<>
