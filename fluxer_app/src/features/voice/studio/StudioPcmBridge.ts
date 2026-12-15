@@ -100,6 +100,9 @@ export interface StudioBridgeSettings extends StudioMixPublishSettings {
 	 * (explicit no-send, no raw fallback). Absent = routed.
 	 */
 	readonly masterRouted?: boolean;
+	/** Fixed-track capture failure from main, or null. While set
+	 * the lifecycle keeps Master inactive (explicit no-send). */
+	readonly fixedInputError?: string | null;
 	/** Audio share: designated output as screen share without
 	 * video, direct, bypassing routing/master/PTT. */
 	readonly audioShare?: StudioAudioShareSettings;
@@ -158,6 +161,11 @@ export interface StudioBridgeHandle {
 	 * stay in explicit unavailable no-send.
 	 */
 	readonly firstMasterPcm: Promise<boolean>;
+	/** Date.now() of the latest Master PCM frame, or 0. The
+	 * lifecycle watchdog uses this to show explicit no-send if
+	 * PCM stops mid-call instead of leaving a dead Master track
+	 * looking live. */
+	readonly lastMasterPcmAtMs: () => number;
 	/**
 	 * Activate/deactivate the Master track as the audible send.
 	 * Activation (lifecycle confirmed PCM) enables
@@ -220,6 +228,7 @@ export async function startStudioPcmBridge(
 		resolveFirstMasterPcm = resolve;
 	});
 	let firstMasterPcmSeen = false;
+	let lastMasterPcmAtMs = 0;
 	let master: {track: MediaStreamTrack; node: AudioWorkletNode} | null = null;
 	let shareDirect: {track: MediaStreamTrack; node: AudioWorkletNode} | null = null;
 	let unsubscribe: (() => void) | null = null;
@@ -269,9 +278,12 @@ export async function startStudioPcmBridge(
 		unsubscribe = globalPcm.subscribe((frame) => {
 			if (frame.sampleRate !== 48000 || frame.samples.length === 0) return;
 			recordStudioPcmReceipt(frame.bus, frame.sentAtMs);
-			if (!firstMasterPcmSeen && frame.bus === 1 && frame.channels === 2) {
-				firstMasterPcmSeen = true;
-				resolveFirstMasterPcm(true);
+			if (frame.bus === 1 && frame.channels === 2) {
+				lastMasterPcmAtMs = Date.now();
+				if (!firstMasterPcmSeen) {
+					firstMasterPcmSeen = true;
+					resolveFirstMasterPcm(true);
+				}
 			}
 			if (frame.bus === 1) {
 				if (frame.channels === 2) masterNode?.port.postMessage(frame.samples);
@@ -281,6 +293,11 @@ export async function startStudioPcmBridge(
 			// Bus 0 (legacy Voice mono fold) is dropped, never folded in.
 		});
 		if (master != null) {
+			try {
+				master.track.contentHint = 'music';
+			} catch {
+				// Content hint is advisory only.
+			}
 			// Starts muted (track disabled + publication muted):
 			// nothing sends until the lifecycle confirms PCM.
 			master.track.enabled = false;
@@ -308,6 +325,7 @@ export async function startStudioPcmBridge(
 		voiceSend: plan.voiceSend,
 		publishMaster: plan.publishMaster,
 		firstMasterPcm,
+		lastMasterPcmAtMs: () => lastMasterPcmAtMs,
 		setSendActive(active: boolean): void {
 			if (master == null || stopped) return;
 			master.track.enabled = active;
