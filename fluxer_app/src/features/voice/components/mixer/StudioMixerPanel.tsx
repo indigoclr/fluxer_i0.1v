@@ -1214,7 +1214,9 @@ function StudioMixerPanel() {
 						profile={profile}
 						levels={levels}
 						engineRunning={status == null ? null : status.running}
-						silenceSilent={status?.silenceWarning?.silent === true}
+						silenceSources={(status?.silenceWarnings ?? (status?.silenceWarning ? [status.silenceWarning] : []))
+						.filter((warning) => warning.silent)
+						.map((warning) => warning.source)}
 						latency={status?.latency == null && (status?.slotFaults?.length ?? 0) === 0 && (status?.loadingSlotIds?.length ?? 0) === 0 ? null : {
 							estimatedMs: status?.latency?.path?.estimatedLiveMs ?? status?.latency?.totalMs ?? null,
 							pluginMs: status?.latency?.path?.pluginMs ?? status?.latency?.totalMs ?? null,
