@@ -18,6 +18,10 @@ import * as ModalCommands from '@app/features/ui/commands/ModalCommands';
 import * as VoiceSettingsCommands from '@app/features/voice/commands/VoiceSettingsCommands';
 import {openDiscordModeSettings} from '@app/features/voice/components/discord/DiscordMode';
 import {MixerStripBank, MixerViewControls} from '@app/features/voice/components/mixer/ChannelStrip';
+import {
+	ensureMinimalMixerEntities,
+	selectMinimalMixer,
+} from '@app/features/voice/components/mixer/MinimalMixer';
 import {setStudioMixerOpen} from '@app/features/voice/components/mixer/StudioMixerPanel';
 import {getSectionDefinition} from '@app/features/user/components/settings_utils/SettingsSectionRegistry';
 import {useLingui} from '@lingui/react/macro';
@@ -1170,27 +1174,26 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 					data-flx="user.studio-tab.audio-settings-section"
 					inputExtras={showMixerInputs ? <>
 				<Section id="studio-mixer-inputs" title="ミキサー入力">
-					<Note>入力の選択（①入力デバイス ②出力ループバック ③アプリ出力）はミキサーのI/Oで行います。ここではミキサー入力のチャンネルペア開始番号を設定します。オーディオ共有の指定出力は画面共有ピッカー／ミキサーのAudioで選択します。送り先はミキサーのI/O・センド（バス／Master、センドのみMonitor）。入力はミキサーの「＋入力」で追加できます。</Note>
+					<Note>追加入力トラック1本の入力選択（①入力デバイス ②出力ループバック ③アプリ出力）と出力先（Master／Bus／OFF）はミキサーのI/Oで行います。ここでは追加入力のチャンネルペア開始番号を設定します。オーディオ共有の指定出力は画面共有ピッカー／ミキサーのAudioで選択します。</Note>
 					{engine?.silenceWarning?.silent && (
 						<Note>⚠ 無音。ASIO排他出力はミキサーI/Oで①入力デバイス（IFループバック）を選択してください。</Note>
 					)}
-					{profile.sources.map((src, i) => {
-						const patchSource = (patch: Partial<StudioSource>): void =>
-							update((draft) => {
-								Object.assign(draft.sources[i]!, patch);
-							});
+					{(() => {
+						const additional = selectMinimalMixer(profile).additionalSource;
 						return (
-							<div key={src.id} className={styles.card}>
-								<strong>{src.name}</strong>
+							<div key={additional.id} className={styles.card}>
+								<strong>{additional.name}</strong>
 								<Note>
-									{src.kind} / {src.deviceName || src.targetProcessName || src.deviceId || '未選択'}
+									{additional.deviceName || additional.targetProcessName || additional.deviceId || '未選択'}
 								</Note>
-								{src.kind === 'mixer-input' && (
-									<NumField label={`${src.name} チャンネルペア開始番号`} value={src.channelPairStart ?? 0} min={0} max={62} step={2} onChange={(v) => patchSource({channelPairStart: v})} />
-								)}
+								<NumField label={`${additional.name} チャンネルペア開始番号`} value={additional.channelPairStart ?? 0} min={0} max={62} step={2} onChange={(v) => update((draft) => {
+									ensureMinimalMixerEntities(draft);
+									const target = draft.sources.find((candidate) => candidate.id === additional.id);
+									if (target) target.channelPairStart = v;
+								})} />
 							</div>
 						);
-					})}
+					})()}
 					{msg('inputs')}
 				</Section>
 				</> : undefined}
@@ -1537,7 +1540,7 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 					outputExtras={<>
 				{showTracksSettings && (
 				<Section id="studio-tracks" title="出力（Master OUT）">
-					<Note>標準入力の固定トラックがMaster OUT（ステレオ1トラック）へ出力されます。マイクテスト返しも同信号です。音声共有は指定アウトプットを画面共有（画面なし）で直接共有し、開始・停止と指定は画面共有ピッカーのスタジオタブとミキサーのAudio（同一状態）。</Note>
+					<Note>固定トラック・追加入力トラック・ステレオBusがMaster OUT（ステレオ1トラック）へ出力されます。マイクテスト返しも同信号です。音声共有は指定アウトプットを画面共有（画面なし）で直接共有し、開始・停止と指定は画面共有ピッカーのスタジオタブとミキサーのAudio（同一状態）。</Note>
 					<Note>AEC常時無効。自アプリ音の除外は維持。</Note>
 					<Note>レートはデバイス追従（内部48kHz）。デバイス・音量は音声設定。</Note>
 					<Note>固定トラック入口でセンターモノラル化し、左右同量にします（左だけになりません）。</Note>
