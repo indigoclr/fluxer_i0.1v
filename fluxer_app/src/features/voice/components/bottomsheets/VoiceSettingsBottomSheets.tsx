@@ -22,6 +22,7 @@ import * as VoiceSettingsCommands from '@app/features/voice/commands/VoiceSettin
 import MediaEngine, {useMediaEngineVersion} from '@app/features/voice/engine/MediaEngineFacade';
 import VoiceCallLayout from '@app/features/voice/state/VoiceCallLayout';
 import VoiceSettings from '@app/features/voice/state/VoiceSettings';
+import {isStandardInputVolumeUiVisible} from '@app/features/voice/studio/StudioSendPolicy';
 import {
 	getVoiceDeafenedByModeratorsStatusLabel,
 	getVoiceVideoSettingsLabel,
@@ -151,8 +152,10 @@ export const VoiceAudioSettingsBottomSheet: React.FC<VoiceAudioSettingsBottomShe
 			items: deviceItems,
 		});
 		const volumeItems = [
-			{
-				label: i18n._(VOICE_INPUT_VOLUME_DESCRIPTOR),
+			...(isStandardInputVolumeUiVisible()
+				? [
+						{
+							label: i18n._(VOICE_INPUT_VOLUME_DESCRIPTOR),
 				value: voiceSettings.inputVolume,
 				minValue: 0,
 				maxValue: VOICE_VOLUME_MAX_PERCENT,
@@ -160,8 +163,10 @@ export const VoiceAudioSettingsBottomSheet: React.FC<VoiceAudioSettingsBottomShe
 					VoiceSettingsCommands.update({inputVolume: value});
 				},
 				onFormat: (value: number) => formatRoundedPercentage(getFormattingLocale(), value),
-				factoryDefaultValue: 100,
-			},
+							factoryDefaultValue: 100,
+						},
+					]
+				: []),
 			{
 				label: i18n._(VOICE_OUTPUT_VOLUME_DESCRIPTOR),
 				value: voiceSettings.outputVolume,
