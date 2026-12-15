@@ -235,16 +235,49 @@ export function withFixedTrackPreampPercent(
 	profile: FixedTrackProfile,
 	preampPercent: number,
 ): FixedTrackProfile {
-	const strip = fixedTrackStrip(profile);
-	if (strip == null) return profile;
-	return {
-		...profile,
-		strips: (profile.strips ?? []).map((candidate) =>
-			candidate === strip
-				? {...candidate, preampPercent: clampFixedPreampPercent(preampPercent)}
-				: candidate,
-		),
-	};
+	// Materialize the fixed source/strip first: a profile
+	// without them must still receive the folded/slider value
+	// in the same save (never marker-only, never lost).
+	const sources = Array.isArray(profile.sources) ? profile.sources : [];
+	const strips = Array.isArray(profile.strips) ? profile.strips : [];
+	const fixedSource =
+		sources.find((source) => source.id === 'voice-mic') ??
+		sources.find((source) => source.kind === 'voice-mic' || source.kind === 'microphone');
+	const fixedId = typeof fixedSource?.id === 'string' ? fixedSource.id : 'voice-mic';
+	const voiceFx = isRecord(profile.voiceFx) ? profile.voiceFx : {};
+	const nextSources =
+		fixedSource != null
+			? sources
+			: [
+					{
+						id: fixedId,
+						kind: 'voice-mic',
+						name: 'Mic',
+						enabled: true,
+						deviceId: typeof voiceFx.inputDeviceId === 'string' ? voiceFx.inputDeviceId : null,
+						channelPairStart: 0,
+					},
+					...sources,
+				];
+	const strip = strips.find((candidate) => candidate.sourceId === fixedId);
+	const value = clampFixedPreampPercent(preampPercent);
+	const nextStrips =
+		strip != null
+			? strips.map((candidate) =>
+					candidate === strip ? {...candidate, preampPercent: value} : candidate,
+				)
+			: [
+					{
+						sourceId: fixedId,
+						gainDb: 0,
+						muted: false,
+						solo: false,
+						pan: 0,
+						preampPercent: value,
+					},
+					...strips,
+				];
+	return {...profile, sources: nextSources, strips: nextStrips};
 }
 
 /**
@@ -288,7 +321,9 @@ function studioProfileApi(): StudioProfileApi | null {
 function unwrapProfile(raw: unknown): FixedTrackProfile | null {
 	const record = isRecord(raw) ? raw : null;
 	const profile = record != null && isRecord(record.profile) ? record.profile : record;
-	return profile != null && Array.isArray(profile.strips) ? (profile as FixedTrackProfile) : null;
+	// Missing sources/strips arrays are materialized on write;
+	// they must not make the slider dead.
+	return profile != null ? (profile as FixedTrackProfile) : null;
 }
 
 const PENDING_MIGRATION_STORAGE_KEY = 'fluxer-fixed-input-volume-migration-pending-v1';
@@ -385,6 +420,8 @@ export function ensureFixedTrackInputVolumeMigrated(): Promise<number | null> {
 export interface FixedTrackInputVolume {
 	/** Slider-scale percent, or null while loading/unavailable. */
 	readonly sliderPercent: number | null;
+	/** Explicit failure (bridge/profile/save), never silent. */
+	readonly error: string | null;
 	readonly setSliderPercent: (value: number) => void;
 }
 
@@ -396,6 +433,7 @@ export interface FixedTrackInputVolume {
  */
 export function useFixedTrackInputVolume(): FixedTrackInputVolume {
 	const [preampPercent, setPreampPercent] = useState<number | null>(null);
+	const [error, setError] = useState<string | null>(null);
 	const baseProfileRef = useRef<FixedTrackProfile | null>(null);
 	const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 	const pendingPreampRef = useRef<number | null>(null);
@@ -404,11 +442,23 @@ export function useFixedTrackInputVolume(): FixedTrackInputVolume {
 		let cancelled = false;
 		void (async () => {
 			const migrated = await ensureFixedTrackInputVolumeMigrated();
-			if (cancelled || migrated == null) return;
+			if (cancelled) return;
+			if (migrated == null) {
+				setError('入力音量（固定トラック）を取得できませんでした。デスクトップ版で開き直してください。');
+				return;
+			}
 			const api = studioProfileApi();
-			if (api == null) return;
+			if (api == null) {
+				setError('入力音量（固定トラック）を取得できませんでした。デスクトップ版で開き直してください。');
+				return;
+			}
 			const profile = unwrapProfile(await api.getProfile().catch(() => null));
-			if (cancelled || profile == null) return;
+			if (cancelled) return;
+			if (profile == null) {
+				setError('入力音量（固定トラック）のプロファイルを取得できませんでした。');
+				return;
+			}
+			setError(null);
 			baseProfileRef.current = profile;
 			setPreampPercent(fixedTrackPreampPercent(profile));
 		})();
@@ -450,15 +500,25 @@ export function useFixedTrackInputVolume(): FixedTrackInputVolume {
 				source: 'fixed-input-volume',
 			})
 				.then((result) => {
-					if (result?.ok) baseProfileRef.current = result.profile as FixedTrackProfile;
+					if (result?.ok) {
+						baseProfileRef.current = result.profile as FixedTrackProfile;
+						setError(null);
+					} else if (result != null) {
+						setError(`入力音量の保存に失敗しました: ${result.error ?? '不明なエラー'}`);
+					}
 				})
-				.catch(() => undefined);
+				.catch((saveError: unknown) => {
+					setError(
+						`入力音量の保存に失敗しました: ${saveError instanceof Error ? saveError.message : String(saveError)}`,
+					);
+				});
 		}, 80);
 	};
 
 	return {
 		sliderPercent:
 			preampPercent == null ? null : preampPercentToInputVolumeSlider(preampPercent),
+		error,
 		setSliderPercent,
 	};
 }
