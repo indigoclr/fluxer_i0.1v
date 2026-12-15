@@ -27,21 +27,26 @@ import {
 	getStudioLatencySnapshot,
 } from '@app/features/voice/studio/LatencyDiagnostics';
 import {applyProfilePatch, flushDeferredProfileSave, PROFILE_SAVED_EVENT, profilePatch, saveProfilePatch} from '@app/features/voice/studio/ProfilePatch';
+import {
+	isDiscordVoiceSendUiVisible,
+	isStudioMixerUiVisible,
+	isStudioPluginUiVisible,
+	isStudioSettingsSectionVisible,
+} from '@app/features/voice/studio/StudioSendPolicy';
 import type React from 'react';
 import {useCallback, useEffect, useId, useRef, useState} from 'react';
 
 /**
  * スタジオ settings tab (unified settings, 2026-12-14).
  *
- * Migrated 1:1 from the retired separate Electron studio window
- * (fluxer_desktop/src/main/StudioWindow.ts): engine status / silence /
- * latency, generic mixer-input settings, mixer-wide settings only
- * (strip/routing/insert editing lives in the mixer panel),
- * direct-input + master insert chains (built-in + VST3; other
- * inputs/buses have no processing), call-test (feature enable)
- * panel, audio/publish + video quality settings and the Discord
- * Bot entry. Self-test / stereo test were deleted (2026-12-15);
- * the mic test monitors the final Master OUT.
+ * Gate display scope is absolute: sections/controls that are
+ * not wired in the current gate are not rendered at all (not
+ * greyed out), while displayed UI keeps its current appearance.
+ * Gate 0 therefore shows standard audio/video/in-call settings,
+ * the Discord entry, screen-share entry and low-spec controls;
+ * mixer/routing/plugin/Master/manual-test surfaces return only
+ * at their wired gates. The mic test follows the actual send:
+ * standard input in Gate 0, Master OUT from Gate 1.
  *
  * Talks to the main process through the `fluxerStudio` preload bridge
  * (same IPC channels as the old window). Settings persist via
@@ -736,7 +741,15 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 	// modal; only meters/dynamic display stop (metersVisible).
 	useEffect(() => {
 		if (!api) return;
-		void api.updateActivity({studioUiVisible: true, metersVisible: displayVisible, source: 'settings'}).catch(() => undefined);
+		// Gate 0 settings must not start hidden mixer capture/meters.
+		const mixerVisible = isStudioMixerUiVisible();
+		void api
+			.updateActivity({
+				studioUiVisible: mixerVisible,
+				metersVisible: mixerVisible && displayVisible,
+				source: 'settings',
+			})
+			.catch(() => undefined);
 	}, [api, displayVisible]);
 	useEffect(() => () => {
 		if (!api) return;
@@ -1000,6 +1013,13 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 	}
 
 	const settings = profile.settings;
+	const showMixerInputs = isStudioSettingsSectionVisible('studio-mixer-inputs');
+	const showPluginSettings = isStudioPluginUiVisible();
+	const showMixerSettings = isStudioSettingsSectionVisible('studio-mixer');
+	const showTracksSettings = isStudioSettingsSectionVisible('studio-tracks');
+	const showEmbeddedMixer = isStudioMixerUiVisible();
+	const showManualTest = isStudioSettingsSectionVisible('studio-test');
+	const showEngineStatus = showPluginSettings || showMixerSettings;
 	const msg = (section: string): React.ReactElement | null => {
 		const m = messages[section];
 		if (!m) return null;
@@ -1048,7 +1068,7 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 	const applyActivity = async (next: typeof activity): Promise<void> => {
 		setActivity(next);
 		try {
-			const plan = await api.updateActivity({...next, studioUiVisible: true, metersVisible: displayVisible, source: 'test'});
+			const plan = await api.updateActivity({...next, studioUiVisible: isStudioMixerUiVisible(), metersVisible: isStudioMixerUiVisible() && displayVisible, source: 'test'});
 			setPowerText(powerPlanText(plan));
 		} catch (error) {
 			setPowerText(`電源プラン取得失敗: ${String(error)}`);
@@ -1131,10 +1151,9 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 			<div className={styles.root} ref={rootRef}>
 				<div>
 					{props.embedded ? null : <h2 className={styles.sectionTitle}>スタジオ</h2>}
-					<p className={engineIsError ? styles.err : styles.note}>{engineText}</p>
-					{latencyLines.map((line) => (
-						<Note key={line}>{line}</Note>
-					))}
+					{showEngineStatus && <p className={engineIsError ? styles.err : styles.note}>{engineText}</p>}
+					{showEngineStatus &&
+						latencyLines.map((line) => <Note key={line}>{line}</Note>)}
 					<p className={dirty ? styles.note : styles.ok} role="status">
 						{dirty ? '未保存の変更があります（自動で保存・即時反映します）' : savedText || '保存済み'}
 					</p>
@@ -1142,7 +1161,7 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 
 				<AudioSettingsSection
 					data-flx="user.studio-tab.audio-settings-section"
-					inputExtras={<>
+					inputExtras={showMixerInputs ? <>
 				<Section id="studio-mixer-inputs" title="ミキサー入力">
 					<Note>入力の選択（①入力デバイス ②出力ループバック ③アプリ出力）はミキサーのI/Oで行います。ここではミキサー入力のチャンネルペア開始番号を設定します。オーディオ共有の指定出力は画面共有ピッカー／ミキサーのAudioで選択します。送り先はミキサーのI/O・センド（バス／Master、センドのみMonitor）。入力はミキサーの「＋入力」で追加できます。</Note>
 					{engine?.silenceWarning?.silent && (
@@ -1167,8 +1186,8 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 					})}
 					{msg('inputs')}
 				</Section>
-				</>}
-					processingExtras={<>
+				</> : undefined}
+					processingExtras={showPluginSettings && showMixerSettings ? <>
 				<Section id="studio-vst3" title="プラグイン読み込み">
 					<Note>
 						スキャン・読み込み管理のみ。編集はミキサー。
@@ -1507,8 +1526,9 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 						onChange={(v) => update((draft) => { draft.voiceFx.bypassed = v; })}
 					/>
 				</Section>
-				</>}
+				</> : undefined}
 					outputExtras={<>
+				{showTracksSettings && (
 				<Section id="studio-tracks" title="出力（Master OUT）">
 					<Note>全トラックはMasterIN（Out）へ集約し、Master OUTがFluxer（Voice＋Live別トラック）とDiscordへ同時に出力。マイクテスト返しも同信号。音声共有は指定アウトプットを画面共有（画面なし）で直接共有し、開始・停止と指定は画面共有ピッカーのスタジオタブとミキサーのAudio（同一状態）。</Note>
 					<Note>AEC常時無効。自アプリ音の除外は維持。</Note>
@@ -1532,14 +1552,15 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 					</div>
 					{msg('settings')}
 				</Section>
+				)}
 <Section id="studio-discord" title="Discord">
-					<Note>トークン・招待・通知・送信ゲインはDiscord設定へ。</Note>
+					<Note>{isDiscordVoiceSendUiVisible() ? 'トークン・招待・通知・送信ゲインはDiscord設定へ。' : 'トークン・招待・通知はDiscord設定へ。'}</Note>
 					<div className={styles.row}>
 						<Btn onClick={() => { openDiscordModeSettings(); ModalCommands.popByModalType('user-settings'); }}>Discordモードの設定を開く</Btn>
 					</div>
 				</Section>
 				</>}
-					mixerExtras={
+					mixerExtras={showEmbeddedMixer ? (
 						<section className={styles.embeddedMixer} aria-label="ミキサー" data-flx="user.studio-tab.embedded-mixer">
 							<div className={styles.embeddedMixerHeader} data-flx="user.studio-tab.embedded-mixer-header">
 								<strong data-flx="user.studio-tab.embedded-mixer-title">ミキサー</strong>
@@ -1564,8 +1585,8 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 								onEdit={update}
 							/>
 						</section>
-					}
-					testExtras={<>
+					) : undefined}
+					testExtras={showManualTest ? <>
 				<Section id="studio-test" title="通話テスト">
 					<Note>この画面で主要機能を確認可。</Note>
 					<Note>有効化でチェーン・入力キャプチャ・Discord送信が動作。処理は直接入力とマスターのみ。</Note>
@@ -1600,7 +1621,7 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 					</div>
 					{powerText && <Note>{powerText}</Note>}
 				</Section>
-				</>}
+				</> : undefined}
 				/>
 				<VideoSettingsSection
 					data-flx="user.studio-tab.video-settings-section"
@@ -1620,7 +1641,7 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 				</>}
 					qualityExtras={<>
 				<Section id="studio-low-spec" title="低スペック">
-					<Note>ティア変更は映像・メーターのみ。音声・ミキサー不変。</Note>
+					<Note>ティア変更は映像・メーターのみ。音声は不変。</Note>
 					{machineNotice && (
 						<p className={styles.ok} role="status">
 							{machineNotice}
@@ -1692,8 +1713,8 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 							低スペックプリセットを適用
 						</Btn>
 					</div>
-					<Note>プリセット: 低ティア＋演出オフ＋メーター上限。未使用部は自動停止。</Note>
-					{vst3SlotCount > pluginWarnAbove && (
+					<Note>プリセット: 低ティア＋演出オフ＋メーター上限。</Note>
+					{showPluginSettings && vst3SlotCount > pluginWarnAbove && (
 						<p className={styles.alert}>
 							⚠ VST3 {vst3SlotCount}段（目安{pluginWarnAbove}段）。不安定なら削減。自動無効化なし。
 						</p>
