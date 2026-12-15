@@ -38,4 +38,18 @@ describe('local playback deafen (Discord receive / Monitor / mic test)', () => {
 		setMicTestMonitorActive(false);
 		expect(isMicTestMonitorActive()).toBe(false);
 	});
+
+	it('mic-test suppression is reference-counted across overlapping monitors', () => {
+		setMicTestMonitorActive(true);
+		setMicTestMonitorActive(true);
+		// One monitor stopping must not re-enable Monitor playback
+		// while the other still plays Master OUT (double playback).
+		setMicTestMonitorActive(false);
+		expect(isMicTestMonitorActive()).toBe(true);
+		setMicTestMonitorActive(false);
+		expect(isMicTestMonitorActive()).toBe(false);
+		// Extra release never goes negative / stuck.
+		setMicTestMonitorActive(false);
+		expect(isMicTestMonitorActive()).toBe(false);
+	});
 });
