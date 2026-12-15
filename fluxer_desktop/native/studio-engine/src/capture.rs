@@ -117,6 +117,12 @@ pub struct CaptureHandle {
 }
 
 impl CaptureHandle {
+    /// False when the capture thread could not even spawn:
+    /// capture is not established (the spawn failure was
+    /// already reported as an error event with this source).
+    pub fn started(&self) -> bool {
+        self.thread.is_some()
+    }
     pub fn stop(mut self) {
         self.stop.store(true, Ordering::SeqCst);
         if let Some(thread) = self.thread.take() {
@@ -125,21 +131,29 @@ impl CaptureHandle {
     }
 }
 
+/// `source_name` is the identity every capture event carries
+/// in its `source` field: "voice-mic" for the fixed track
+/// (Electron routes fixed-input errors by it), the mixer
+/// source id for the additional input, "audio-share" for the
+/// designated direct share. A generic label here would make
+/// capture errors unattributable in the UI.
 pub fn spawn_capture(
     kind: CaptureKind,
     ring: Arc<Ring>,
     events: EventSink,
-    source_name: &'static str,
+    source_name: String,
 ) -> CaptureHandle {
     let stop = Arc::new(AtomicBool::new(false));
     let stop_thread = stop.clone();
+    let spawn_events = events.clone();
+    let spawn_source = source_name.clone();
     let thread = std::thread::Builder::new()
         .name(format!("capture-{source_name}"))
         .spawn(move || {
             #[cfg(windows)]
-            crate::capture_windows::run_capture(kind, ring, events, source_name, stop_thread);
+            crate::capture_windows::run_capture(kind, ring, events, &source_name, stop_thread);
             #[cfg(target_os = "linux")]
-            capture_linux::run_capture(kind, ring, events, source_name, stop_thread);
+            capture_linux::run_capture(kind, ring, events, &source_name, stop_thread);
             #[cfg(not(any(windows, target_os = "linux")))]
             {
                 let _ = (kind, ring);
@@ -152,6 +166,15 @@ pub fn spawn_capture(
                     std::thread::sleep(std::time::Duration::from_millis(50));
                 }
             }
+        })
+        .map_err(|error| {
+            spawn_events(serde_json::json!({
+                "type": "error",
+                "source": spawn_source,
+                "message": format!(
+                    "capture '{spawn_source}' could not start (thread spawn failed: {error}); no audio is captured from this source"
+                ),
+            }));
         })
         .ok();
     CaptureHandle { stop, thread }
@@ -192,4 +215,11 @@ mod tests {
 #[cfg(target_os = "linux")]
 pub fn list_audio_json() -> serde_json::Value {
     capture_linux::list_audio_json()
+}
+
+/// Live Linux process table from /proc, for process-loopback
+/// target validation (own-tree / ancestor / PID-reuse).
+#[cfg(target_os = "linux")]
+pub fn list_processes() -> Vec<crate::config::ProcessInfo> {
+    capture_linux::list_processes()
 }
