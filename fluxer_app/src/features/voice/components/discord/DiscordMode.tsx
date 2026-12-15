@@ -1499,7 +1499,11 @@ function DiscordModeScreen() {
 	type MenuItem = {label: string; danger?: boolean; disabled?: boolean; onSelect: () => void};
 	const openMenu = useCallback((event: {preventDefault: () => void; clientX: number; clientY: number; currentTarget: HTMLElement}, label: string, items: Array<MenuItem>) => {
 		event.preventDefault();
-		setContextMenu({x: event.clientX, y: event.clientY, label, items, returnFocus: event.currentTarget});
+		// Unusable operations are not shown: permission-less (or
+		// otherwise disabled) items are omitted, never greyed out.
+		const usable = items.filter((item) => !item.disabled);
+		if (usable.length === 0) { setContextMenu(null); return; }
+		setContextMenu({x: event.clientX, y: event.clientY, label, items: usable, returnFocus: event.currentTarget});
 	}, []);
 
 	// --- Assigned keybinds act here while the mode is open.
@@ -2608,7 +2612,7 @@ function DiscordModeScreen() {
 					<span className={styles.note}>{bot?.voiceChannelId ? `${joinedVoiceName} に参加中` : ''}</span>
 					<span className={styles.historyActions} data-flx="discord.mode.history-actions">
 					{chatChannelId && !activeDm ? (
-						<Tooltip text="このチャンネルの履歴をDiscordから取得し直す" data-flx="discord.mode.history-fetch-tooltip">
+						<Tooltip text="このチャンネルの直近20件の履歴をDiscordから取得し直す" data-flx="discord.mode.history-fetch-tooltip">
 						<button type="button" className={styles.button}
 							disabled={historyLoading}
 							aria-label={historyLoading ? '履歴を取得中' : '履歴を取得'}
@@ -2765,33 +2769,33 @@ function DiscordModeScreen() {
 											}}
 											data-discord-context="true">
 											<span className={styles.messageActions}>
+												{capAvailable(overview, 'message-react') && (
 												<Tooltip text="リアクションを追加" data-flx="discord.mode.message.react-tooltip">
 													<span className={styles.tooltipWrap}>
 														<button type="button" className={styles.messageAction} aria-label="リアクションを追加"
-															disabled={!capAvailable(overview, 'message-react')}
 															onClick={(event) => { event.stopPropagation(); setEmojiPicker({mode: 'react', messageId: entry.id}); }}>
 															<SmileyIcon weight="bold" className={styles.stateIcon} />
 														</button>
 													</span>
-												</Tooltip>
+												</Tooltip>)}
+												{capAvailable(overview, 'message-pin') && (
 												<Tooltip text={entry.pinned ? 'ピン解除' : 'ピン留め'} data-flx="discord.mode.message.pin-tooltip">
 													<span className={styles.tooltipWrap}>
 														<button type="button" className={styles.messageAction} aria-label={entry.pinned ? 'ピン解除' : 'ピン留め'}
-															disabled={!capAvailable(overview, 'message-pin')}
 															onClick={(event) => { event.stopPropagation(); void runAction(entry.pinned ? 'message-unpin' : 'message-pin', {guildId: selGuild, channelId: chatChannelId, messageId: entry.id}, null, entry.pinned ? 'ピンを解除しました。' : 'ピン留めしました。'); }}>
 															<PushPinIcon weight={entry.pinned ? 'fill' : 'bold'} className={styles.stateIcon} />
 														</button>
 													</span>
-												</Tooltip>
+												</Tooltip>)}
+												{capAvailable(overview, 'message-delete') && (
 												<Tooltip text="削除" data-flx="discord.mode.message.delete-tooltip">
 													<span className={styles.tooltipWrap}>
 														<button type="button" className={styles.messageAction} aria-label="削除"
-															disabled={!capAvailable(overview, 'message-delete')}
 															onClick={(event) => { event.stopPropagation(); void runAction('message-delete', {guildId: selGuild, channelId: chatChannelId, messageId: entry.id}, '選択したメッセージを削除しますか？', 'メッセージを削除しました。'); }}>
 															<TrashIcon weight="bold" className={styles.stateIcon} />
 														</button>
 													</span>
-												</Tooltip>
+												</Tooltip>)}
 											</span>
 											{!grouped && (
 												<div className={styles.messageAuthor}>
@@ -2820,13 +2824,12 @@ function DiscordModeScreen() {
 											{(entry.reactions?.length ?? 0) > 0 && (
 												<div className={styles.reactionRow} data-flx="discord.mode.reactions">
 													{entry.reactions!.map((reaction) => (
-														<Tooltip key={`${reaction.emojiId ?? reaction.emojiName}`} text={reaction.me ? `:${reaction.emojiName}:（Botのリアクションを解除）` : `:${reaction.emojiName}:`} data-flx="discord.mode.reaction-tooltip">
+														<Tooltip key={`${reaction.emojiId ?? reaction.emojiName}`} text={!capAvailable(overview, 'message-react') ? `:${reaction.emojiName}:` : reaction.me ? `:${reaction.emojiName}:（Botのリアクションを解除）` : `:${reaction.emojiName}:`} data-flx="discord.mode.reaction-tooltip">
 														<span className={styles.tooltipWrap}>
 														<button type="button" aria-pressed={reaction.me}
 															aria-label={`リアクション ${reaction.emojiName} ${reaction.count}件${reaction.me ? '（Bot済み）' : ''}`}
 															className={`${styles.reactionChip}${reaction.me ? ` ${styles.reactionMe}` : ''}`}
-															disabled={!capAvailable(overview, 'message-react')}
-															onClick={(event) => { event.stopPropagation(); void runAction(reaction.me ? 'message-unreact' : 'message-react', {guildId: selGuild, channelId: chatChannelId, messageId: entry.id, emojiId: reaction.emojiId ?? undefined, emojiName: reaction.emojiName}, null, reaction.me ? 'リアクションを解除しました。' : 'リアクションを追加しました。'); }}
+															onClick={(event) => { event.stopPropagation(); if (!capAvailable(overview, 'message-react')) return; void runAction(reaction.me ? 'message-unreact' : 'message-react', {guildId: selGuild, channelId: chatChannelId, messageId: entry.id, emojiId: reaction.emojiId ?? undefined, emojiName: reaction.emojiName}, null, reaction.me ? 'リアクションを解除しました。' : 'リアクションを追加しました。'); }}
 															data-flx="discord.mode.reaction">
 															{reaction.emojiId
 																? <img className={styles.reactionEmoji} src={discordEmojiUrl(reaction.emojiId, reaction.animated)} alt={`:${reaction.emojiName}:`} loading="lazy" />
