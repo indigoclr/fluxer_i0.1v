@@ -117,9 +117,21 @@ export function notifyStudioScreenShareActive(
 				liveSharing: active,
 				screenShareAudioDirect: active && audioDirect,
 				// Same-output identity: only the mixer input
-				// capturing this output is suppressed. Unknown
-				// identity suppresses nothing.
-				screenShareAudioOutput: active && audioDirect ? (audioOutput ?? null) : null,
+				// capturing this output is suppressed. A live
+				// direct share with unknown identity is
+				// unknown-system (render/process suppressed),
+				// never absent: doubling is worse.
+				screenShareAudioOutput:
+					active && audioDirect
+						? (audioOutput ?? {
+								inputKind: 'unknown-system-audio',
+								inputGroup: null,
+								deviceId: null,
+								targetProcessId: null,
+								targetProcessName: null,
+								channelPairStart: null,
+							})
+						: null,
 				source: 'screen',
 			})
 			.catch(() => undefined);
@@ -170,6 +182,7 @@ export function studioBridgeRetryDelayMs(attempt: number): number {
  * leave a rejoined call silently muted with no indication. */
 export const STUDIO_BRIDGE_START_TIMEOUT_MS = 10_000;
 export const STUDIO_BRIDGE_STOP_TIMEOUT_MS = 5_000;
+export const STUDIO_BRIDGE_GET_STATE_TIMEOUT_MS = 5_000;
 
 export async function withStudioBridgeTimeout<T>(
 	promise: Promise<T>,
@@ -600,8 +613,17 @@ export function notifyStudioRoomConnected(localParticipant: LocalParticipant): v
 			// reconnect): only the latest participant drives the bridge.
 			if (gen === generation && participant === localParticipant) void reconcile(state);
 		}) ?? null;
-	void globalPcm
-		.getState()
+	// Initial getState is bounded: a hang must surface as
+	// explicit unavailable no-send, never silent inactivity.
+	// A late resolve still reconciles so recovery is possible.
+	void withStudioBridgeTimeout(
+		globalPcm.getState(),
+		STUDIO_BRIDGE_GET_STATE_TIMEOUT_MS,
+		'get-state',
+		(state) => {
+			if (gen === generation && participant === localParticipant) void reconcile(state);
+		},
+	)
 		.then((state) => {
 			if (gen === generation && participant === localParticipant) return reconcile(state);
 			return undefined;
@@ -612,7 +634,13 @@ export function notifyStudioRoomConnected(localParticipant: LocalParticipant): v
 			console.warn('[studio] PCM bridge state failed', error);
 			if (gen === generation && participant === localParticipant) {
 				masterReady = false;
-				unavailableReason = VOICE_SEND_GATE <= 0 ? 'gate0-standard-send' : 'bridge-unavailable';
+				const timedOut = error instanceof Error && error.message.includes('timed out');
+				unavailableReason =
+					VOICE_SEND_GATE <= 0
+						? 'gate0-standard-send'
+						: timedOut
+							? 'bridge-state-timeout'
+							: 'bridge-unavailable';
 				void publishSendMode(true, unavailableReason);
 			}
 		});
