@@ -9,23 +9,18 @@
  * Shared by the call-view bottom mixer panel and the スタジオ settings
  * tab so both surfaces edit the exact same studio profile.
  *
- * Signal order (DIRECT INPUT / voice mic strip only): input -> input
- * preamp (built-in, always present, 0-398% linear, +12.0 dB max,
- * unity 100%) -> insert chain (built-in / VST3 mixed; the gate is a
- * built-in insert placed anywhere in the chain, not a fixed strip
- * stage) -> mute -> fader -> sends (fixed post-fader; Pre/Post
- * switching removed) -> output. There is no output preamp
- * (removed; legacy values are
- * migration backup only, never applied).
- * Audio processing applies to the direct input and the master only.
- * Generic mixer-input / app audio / other input strips and buses are
- * mixer-only (input preamp / fader / pan / mute / solo / routing /
- * sends): they have NO insert chain or insert UI. The master strip
- * shows exactly 5 insert slots (built-in + VST3 mixed, same picker /
- * No Insert / bypass / deactivate / reorder / params / editor
- * system); signal order per destination: sends sum -> master
- * mute/fader -> master inserts -> output. Master has no pan and no
- * preamp. Input and bus strips have the input preamp only.
+ * Signal order per displayed track (Gate 3 minimal configuration:
+ * fixed + one stereo additional input + one stereo Bus + Master):
+ * input -> input preamp (built-in, always present, 0-398% linear,
+ * +12.0 dB max, unity 100%) -> insert chain (built-in / VST3
+ * mixed, capacity 16, display A-J + scroll; iGATE is a built-in
+ * insert placed anywhere in the chain, not a fixed strip stage)
+ * -> mute/solo -> fader/pan -> main output (fixed: Master direct
+ * plus one post-fader send to the Bus; additional: Master | Bus |
+ * OFF; Bus: Master). There is no output preamp. Master has NO
+ * plugin mechanism and an inoperable fader: meter only. Saved
+ * Master inserts / extra tracks stay preserved, never displayed
+ * or routed. One visible insert is one running plug-in.
  *
  * Metering: engine reports per-source levels (sources[]) plus voice/live
  * bus levels; strips use their own source level, buses use bus levels. Post-fader metering (fixed), solo-safe dimming, send
@@ -37,7 +32,6 @@ import styles from '@app/features/voice/components/mixer/ChannelStrip.module.css
 import {
 	INSERT_CHAIN_CAPACITY,
 	insertSlotDisplayCount,
-	MASTER_INSERT_CAPACITY,
 	isEmptyInsertSlot,
 	moveInsert,
 	occupiedInsertCount,
@@ -68,6 +62,7 @@ import {
 	type BuiltinEditorPopup,
 } from '@app/features/voice/components/mixer/BuiltinEditorPopups';
 import {builtinInsertDefaults, builtinParamRange, type BuiltinInsertKind} from '@app/features/voice/studio/BuiltinDefaults';
+import {formatKnobValue} from '@app/features/voice/components/mixer/BuiltinKnobFormat';
 import {masterLatencyLines, type MixerLatencyInfo} from '@app/features/voice/components/mixer/MasterLatency';
 import {isIoDetectErrorResponse, masterIoDetectLine, retainPreviousOnIoDetectError, type MixerIoDetectStatus} from '@app/features/voice/components/mixer/MasterIoDetect';
 
@@ -146,6 +141,8 @@ export interface MixerStripLike {
 	soloSafe?: boolean;
 	color?: string | null;
 	inactive?: boolean;
+	/** Gate 3 insert chain (additional track; fixed uses voiceFx). */
+	inserts?: Array<MixerProfileInsertSlot>;
 }
 
 export interface MixerBusLike {
@@ -161,6 +158,8 @@ export interface MixerBusLike {
 	preampPercent?: number;
 	color?: string | null;
 	inactive?: boolean;
+	/** Gate 3 insert chain. */
+	inserts?: Array<MixerProfileInsertSlot>;
 }
 
 export interface MixerRouteLike {
@@ -211,7 +210,7 @@ export interface MixerProfileLike {
 	strips: Array<MixerStripLike>;
 	buses: Array<MixerBusLike>;
 	routes: Array<MixerRouteLike>;
-	/** Master insert chain, exactly 5 slots max (see header). */
+	/** Legacy Master inserts: preserved, never displayed/routed. */
 	masterInserts?: Array<MixerProfileInsertSlot>;
 	voiceFx: {
 		/** Mic capture endpoint id (WASAPI); null = system default. */
@@ -1137,10 +1136,10 @@ export interface MixerInsertSlot {
 }
 
 const BUILTIN_INSERT_NAMES: Record<BuiltinInsertKind, string> = {
-	gate: 'Gate',
-	eq: 'EQ',
-	compressor: 'Comp',
-	gain: 'Gain',
+	gate: 'iGATE',
+	eq: 'iEQ',
+	compressor: 'iCOMP',
+	gain: 'iLIMIT',
 };
 
 export interface MixerSendSlot {
@@ -1354,7 +1353,7 @@ type ParamKnobProps = {
 	step: number;
 	unit?: string;
 	disabled?: boolean;
-	taper?: 'log' | 'log0' | 'fine' | 'us';
+	taper?: 'log' | 'log0' | 'fine';
 	/** Bottom of travel is -∞ (exact silence): displayed -∞,
 	 * numeric entry accepts -∞ / -inf. The stored value is the
 	 * -90 dB sentinel shared with the engine/profile model. */
@@ -1367,9 +1366,6 @@ function knobPos(p: ParamKnobProps, v: number): number {
 	const c = clamp(v, p.min, p.max);
 	if (p.taper === 'log' && p.min > 0) return Math.log(c / p.min) / Math.log(p.max / p.min);
 	if (p.taper === 'log0') return Math.log1p(c - p.min) / Math.log1p(p.max - p.min);
-	// Microsecond time: cube-root travel so 0..1000us keeps
-	// usable resolution inside a 100000..1000000us range.
-	if (p.taper === 'us') return Math.cbrt((c - p.min) / (p.max - p.min));
 	if (p.taper === 'fine') {
 		// Asymmetric-safe: 0 sits at centre, both ends reachable.
 		return c >= 0 ? 0.5 + 0.5 * Math.sqrt(c / (p.max || 1)) : 0.5 - 0.5 * Math.sqrt(c / (p.min || -1));
@@ -1381,7 +1377,6 @@ function knobValue(p: ParamKnobProps, pos: number): number {
 	let v: number;
 	if (p.taper === 'log' && p.min > 0) v = p.min * Math.pow(p.max / p.min, t);
 	else if (p.taper === 'log0') v = p.min + Math.expm1(t * Math.log1p(p.max - p.min));
-	else if (p.taper === 'us') v = p.min + t * t * t * (p.max - p.min);
 	else if (p.taper === 'fine') {
 		const d = (t - 0.5) * 2;
 		v = d >= 0 ? d * d * p.max : d * d * p.min;
@@ -1389,15 +1384,6 @@ function knobValue(p: ParamKnobProps, pos: number): number {
 	// Snap to the parameter step so drags land on musical values.
 	const snapped = Math.round(v / p.step) * p.step;
 	return clamp(Number(snapped.toFixed(4)), p.min, p.max);
-}
-function formatKnobValue(p: ParamKnobProps): string {
-	if (p.minIsInf && p.value <= p.min) return '-∞';
-	const v = p.value;
-	if (p.unit === 'Hz') return v >= 1000 ? `${(v / 1000).toFixed(v >= 10000 ? 1 : 2)}k` : `${Math.round(v)}`;
-	if (p.unit === 'ms') return v < 10 ? v.toFixed(1) : `${Math.round(v)}`;
-	if (p.unit === 'μs') return `${Math.round(v)}`;
-	if (p.unit === ':1') return v.toFixed(1);
-	return Number.isInteger(p.step) ? `${Math.round(v)}` : v.toFixed(1);
 }
 function ParamKnob(props: ParamKnobProps) {
 	const dragChange = useDragChange(props.onChange, props.value);
@@ -1431,16 +1417,6 @@ function ParamKnob(props: ParamKnobProps) {
 	};
 	const onKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
 		if (props.disabled) return;
-		if (props.taper === 'us' && ['ArrowUp', 'ArrowRight', 'ArrowDown', 'ArrowLeft', 'PageUp', 'PageDown'].includes(e.key)) {
-			e.preventDefault(); e.stopPropagation();
-			const dir = e.key === 'ArrowUp' || e.key === 'ArrowRight' || e.key === 'PageUp' ? 1 : -1;
-			const page = e.key === 'PageUp' || e.key === 'PageDown';
-			// 1us steps at the bottom (0 reachable exactly),
-			// proportional steps higher up.
-			const inc = page ? Math.max(10, props.value * 0.2) : Math.max(props.step, props.value * 0.02);
-			props.onChange(clamp(Math.round(props.value + dir * inc), props.min, props.max));
-			return;
-		}
 		const delta = e.key === 'ArrowUp' || e.key === 'ArrowRight' ? 0.01
 			: e.key === 'ArrowDown' || e.key === 'ArrowLeft' ? -0.01
 			: e.key === 'PageUp' ? 0.1 : e.key === 'PageDown' ? -0.1 : null;
@@ -1482,46 +1458,29 @@ function ParamKnob(props: ParamKnobProps) {
 			</div>
 			<span className={styles.knobLabel}>{props.label}</span>
 			<span className={styles.knobValueRow}>
-				{props.minIsInf ? (
-					<input
-						className={styles.knobValue}
-						aria-label={`${props.label} value`}
-						type="text"
-						inputMode="decimal"
-						value={infText ?? (atMinInf ? '-∞' : String(Number(props.value.toFixed(2))))}
-						disabled={props.disabled}
-						onFocus={(e) => {
-							setInfText(atMinInf ? '-∞' : String(Number(props.value.toFixed(2))));
-							e.currentTarget.select();
-						}}
-						onBlur={() => setInfText(null)}
-						onChange={(e) => {
-							const raw = e.target.value;
-							setInfText(raw);
-							const text = raw.trim().toLowerCase();
-							if (text === '-∞' || text === '-inf' || text === '-infinity') props.onChange(props.min);
-							else if (text !== '') {
-								const v = Number(raw);
-								if (Number.isFinite(v)) props.onChange(clamp(v, props.min, props.max));
-							}
-						}}
-					/>
-				) : (
 				<input
 					className={styles.knobValue}
 					aria-label={`${props.label} value`}
-					type="number"
-					min={props.min}
-					max={props.max}
-					step={props.step}
-					value={Number(props.value.toFixed(2))}
+					type="text"
+					inputMode="decimal"
+					value={infText ?? formatKnobValue(props)}
 					disabled={props.disabled}
+					onFocus={(e) => {
+						setInfText(formatKnobValue(props));
+						e.currentTarget.select();
+					}}
+					onBlur={() => setInfText(null)}
 					onChange={(e) => {
-						const v = Number(e.target.value);
-						if (Number.isFinite(v)) props.onChange(clamp(v, props.min, props.max));
+						const raw = e.target.value;
+						setInfText(raw);
+						const text = raw.trim().toLowerCase();
+						if (props.minIsInf && (text === '-∞' || text === '-inf' || text === '-infinity')) props.onChange(props.min);
+						else if (text !== '' && text !== '-' && text !== '+') {
+							const v = Number(raw);
+							if (Number.isFinite(v)) props.onChange(clamp(v, props.min, props.max));
+						}
 					}}
 				/>
-				)}
 				<span className={styles.knobUnit}>{props.unit ?? ''}</span>
 			</span>
 		</div>
@@ -2129,6 +2088,16 @@ function BuiltinParamEditor(props: {
 	gr?: BuiltinLive;
 }) {
 	const params = {...builtinInsertDefaults(props.kind), ...props.params};
+	// Legacy microsecond limiter times (pre-Gate 3 profiles that
+	// have not round-tripped through main-process migration).
+	if (props.kind === 'gain') {
+		if (typeof props.params.limiterAttackMs !== 'number' && typeof props.params.limiterAttackUs === 'number') {
+			params.limiterAttackMs = Math.max(0.01, props.params.limiterAttackUs / 1000);
+		}
+		if (typeof props.params.limiterReleaseMs !== 'number' && typeof props.params.limiterReleaseUs === 'number') {
+			params.limiterReleaseMs = Math.max(1, props.params.limiterReleaseUs / 1000);
+		}
+	}
 	const num = (key: string, fallback: number) => {
 		const v = params[key];
 		return typeof v === 'number' && Number.isFinite(v) ? v : fallback;
@@ -2227,8 +2196,8 @@ function BuiltinParamEditor(props: {
 				{bool('limiterEnabled', false) && (<>
 					<ParamKnob {...builtinParamRange(props.kind, 'limiterCeilingDb')} label="Ceiling" value={num('limiterCeilingDb', -1)} step={0.1} unit="dB" onChange={(v) => set('limiterCeilingDb', v)} />
 					<ParamKnob {...builtinParamRange(props.kind, 'limiterThresholdDb')} label="Thr" value={num('limiterThresholdDb', -3)} step={0.1} unit="dB" onChange={(v) => set('limiterThresholdDb', v)} />
-					<ParamKnob {...builtinParamRange(props.kind, 'limiterAttackUs')} label="Attack" taper="us" value={num('limiterAttackUs', 0)} step={1} unit="μs" onChange={(v) => set('limiterAttackUs', v)} />
-					<ParamKnob {...builtinParamRange(props.kind, 'limiterReleaseUs')} label="Release" taper="us" value={num('limiterReleaseUs', 100000)} step={1} unit="μs" onChange={(v) => set('limiterReleaseUs', v)} />
+					<ParamKnob {...builtinParamRange(props.kind, 'limiterAttackMs')} label="Attack" taper="log" value={num('limiterAttackMs', 0.01)} step={0.01} unit="ms" onChange={(v) => set('limiterAttackMs', v)} />
+					<ParamKnob {...builtinParamRange(props.kind, 'limiterReleaseMs')} label="Release" taper="log" value={num('limiterReleaseMs', 100)} step={1} unit="ms" onChange={(v) => set('limiterReleaseMs', v)} />
 				</>)}
 			</KnobRow>
 		</div>
@@ -2427,8 +2396,8 @@ export function ChannelStrip(props: ChannelStripProps) {
 			</div>
 
 			<div className={clsx((props.dimmed || props.inactive) && styles.dimmed)} data-flx="voice.mixer.strip.sections">
-				{props.inputPreamp == null && props.kind === 'master' && !props.meterOnly && <MasterLatencyReadout info={props.masterLatency} ioDetect={props.masterIoDetect} />}
-				{props.inputPreamp == null && props.kind === 'master' && props.meterOnly && <div className={styles.preampSpacer} aria-hidden="true" />}
+				{props.inputPreamp == null && props.kind === 'master' && props.masterLatency != null && <MasterLatencyReadout info={props.masterLatency} ioDetect={props.masterIoDetect} />}
+				{props.inputPreamp == null && props.kind === 'master' && props.masterLatency == null && <div className={styles.preampSpacer} aria-hidden="true" />}
 				{props.inputPreamp == null && props.kind !== 'master' && <div className={styles.preampSpacer} aria-hidden="true" />}
 				{props.inputPreamp != null && (
 					<PreampControl
@@ -2439,11 +2408,10 @@ export function ChannelStrip(props: ChannelStripProps) {
 						onChange={props.inputPreamp.onChange}
 					/>
 				)}
-				{!((props.kind === 'voice' || props.kind === 'master') && props.showInserts) && <div className={styles.insertSpacer} aria-hidden="true" />}
-				{(props.kind === 'voice' || props.kind === 'master') && props.showInserts && (
-					<div className={clsx(styles.section, styles.insertSection, props.kind === 'master' && styles.masterInsertSection)} data-flx="voice.mixer.strip.inserts">
-						{props.kind === 'master' && <div className={styles.masterInsertLabel} data-flx="voice.mixer.strip.master-inserts-label">MASTER INS A-E</div>}
-						<div className={styles.insertSlotList} aria-label={props.kind === 'master' ? 'マスターインサート A-E（5スロット）' : 'インサート A-J（10スロット表示、最大16段、11段目以降は領域内スクロール）'} data-flx="voice.mixer.strip.insert-slot-list">
+				{!(props.kind !== 'master' && props.showInserts) && <div className={styles.insertSpacer} aria-hidden="true" />}
+				{props.kind !== 'master' && props.showInserts && (
+					<div className={clsx(styles.section, styles.insertSection)} data-flx="voice.mixer.strip.inserts">
+						<div className={styles.insertSlotList} aria-label="インサート A-J（10スロット表示、最大16段、11段目以降は領域内スクロール）" data-flx="voice.mixer.strip.insert-slot-list">
 						{props.inserts.map((insert, index) => {
 							const letter = BANK_LETTERS[index] ?? String(index + 1);
 							if (insert.empty || insert.onToggle == null) {
@@ -3536,9 +3504,10 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 
 	const vst3Slots = profile.voiceFx.vst3Slots ?? [];
 	const makeEmptySlot = () => ({id: `empty-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`, name: '', enabled: false, bypassed: true, classId: null, path: '', stateBase64: null, builtinKind: null, builtinParams: undefined, empty: true});
-	// Shared insert system for the voice chain (capacity 16) and the
-	// master chain (exactly 5): same picker / No Insert / bypass /
-	// deactivate / reorder / duplicate / copy / params / editor.
+	// Shared insert system for the fixed / additional / Bus
+	// chains (capacity 16 each): same picker / No Insert /
+	// bypass / deactivate / reorder / duplicate / copy /
+	// params / editor. Master has no insert chain.
 	const buildInsertSlots = (
 		slots: Array<MixerProfileInsertSlot>,
 		draftSlots: (draft: MixerProfileLike) => Array<MixerProfileInsertSlot>,
@@ -3689,11 +3658,57 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 	});
 	const voiceDraftSlots = (draft: MixerProfileLike): Array<MixerProfileInsertSlot> =>
 		draft.voiceFx.vst3Slots ?? (draft.voiceFx.vst3Slots = []);
-	const masterDraftSlots = (draft: MixerProfileLike): Array<MixerProfileInsertSlot> =>
-		draft.masterInserts ?? (draft.masterInserts = []);
-	const masterSlots = (profile.masterInserts ?? []).slice(0, MASTER_INSERT_CAPACITY);
-	const masterInserts: Array<MixerInsertSlot> = buildInsertSlots(masterSlots, masterDraftSlots);
-	while (masterInserts.length < MASTER_INSERT_CAPACITY) masterInserts.push({label: '—', empty: true});
+	// Gate 3: additional-input and Bus chains live on their
+	// strip/bus records. Draft accessors materialize the list on
+	// first edit; hidden extra tracks are never touched because
+	// the bank only renders the minimal selection.
+	const stripDraftSlots =
+		(sourceId: string) =>
+		(draft: MixerProfileLike): Array<MixerProfileInsertSlot> => {
+			const strip = draft.strips.find((candidate) => candidate.sourceId === sourceId);
+			if (strip == null) return [];
+			return strip.inserts ?? (strip.inserts = []);
+		};
+	const busDraftSlots =
+		(busId: string) =>
+		(draft: MixerProfileLike): Array<MixerProfileInsertSlot> => {
+			const bus = draft.buses.find((candidate) => candidate.id === busId);
+			if (bus == null) return [];
+			return bus.inserts ?? (bus.inserts = []);
+		};
+	const displayedInsertSlots: Array<MixerProfileInsertSlot> = [
+		...(profile.voiceFx.vst3Slots ?? []),
+		...profile.strips.flatMap((strip) => strip.inserts ?? []),
+		...profile.buses.flatMap((bus) => bus.inserts ?? []),
+	];
+	// Insert freeze (maintained): one snapshot over every
+	// displayed chain; unfreeze restores each slot's enabled
+	// state. Preserved Master/hidden inserts are untouched.
+	const toggleFreezeAll = () =>
+		edit((draft) => {
+			const chains: Array<Array<MixerProfileInsertSlot>> = [
+				draft.voiceFx.vst3Slots ?? [],
+				...draft.strips
+					.filter((strip) =>
+						profile.strips.some((shown) => shown.sourceId === strip.sourceId),
+					)
+					.map((strip) => strip.inserts ?? []),
+				...draft.buses
+					.filter((bus) => profile.buses.some((shown) => shown.id === bus.id))
+					.map((bus) => bus.inserts ?? []),
+			];
+			const slots = chains.flat();
+			if (draft.settings.mixerFrozenInsertEnabled == null) {
+				draft.settings.mixerFrozenInsertEnabled = Object.fromEntries(
+					slots.map((x) => [x.id, x.enabled]),
+				);
+				for (const x of slots) x.enabled = false;
+			} else {
+				const saved = draft.settings.mixerFrozenInsertEnabled;
+				for (const x of slots) x.enabled = saved[x.id] ?? x.enabled;
+				draft.settings.mixerFrozenInsertEnabled = null;
+			}
+		}, true);
 
 	// A legacy Monitor route is only the local Master OUT
 	// playback switch (I button): it carries no signal, so it
@@ -3878,10 +3893,9 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 	const masterLatency: MixerLatencyInfo | null = (() => {
 		const base = props.latency ?? null;
 		if (base == null || base.pluginBreakdown || !base.pluginSlots?.length) return base;
-		const nameBySlot = new Map<string, string>([
-			...(profile.voiceFx.vst3Slots ?? []).map((slot) => [slot.id, slot.name || 'プラグイン'] as const),
-			...(profile.masterInserts ?? []).map((slot) => [slot.id, `Master ${slot.name || 'プラグイン'}`] as const),
-		]);
+		const nameBySlot = new Map<string, string>(
+			displayedInsertSlots.map((slot) => [slot.id, slot.name || 'プラグイン'] as const),
+		);
 		const parts = base.pluginSlots
 			.filter((slot) => slot.latencySamples > 0 || slot.failed)
 			.map((slot) => `${nameBySlot.get(slot.slotId) ?? 'プラグイン'} ${(slot.latencySamples / 48).toFixed(1)}ms${slot.failed ? '（失敗・バイパス）' : ''}`);
@@ -3909,17 +3923,19 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 				const isMixerInput = source?.kind === 'mixer-input';
 				const kind: MixerStripKind = isVoice ? 'voice' : 'input';
 				const typeLabel = isVoice ? 'Voice' : 'In';
-				// Processing is direct-input-only: only the voice strip gets
-				// the built-in (gate/EQ/comp/gain, labelled 内蔵) + VST3
-				// chain. Mixer-input/app/other inputs get no inserts at all (not even
-				// empty slots); ChannelStrip also refuses to render the
-				// section for any non-voice kind.
-				const inserts: Array<MixerInsertSlot> = isVoice
-					? buildInsertSlots(vst3Slots.slice(0, INSERT_CHAIN_CAPACITY), voiceDraftSlots)
-					: [];
-				if (isVoice) {
-					while (inserts.length < insertSlotDisplayCount(vst3Slots.length)) inserts.push({label: '—', empty: true});
-				}
+				// Gate 3: fixed and additional strips each get the
+				// built-in (iEQ/iGATE/iCOMP/iLIMIT) + VST3 chain,
+				// capacity 16, display A-J + scroll. Master never
+				// renders an insert section.
+				const chainSlots = isVoice ? vst3Slots : (strip.inserts ?? []);
+				const chainDraftSlots = isVoice
+					? voiceDraftSlots
+					: stripDraftSlots(strip.sourceId);
+				const inserts: Array<MixerInsertSlot> = buildInsertSlots(
+					chainSlots.slice(0, INSERT_CHAIN_CAPACITY),
+					chainDraftSlots,
+				);
+				while (inserts.length < insertSlotDisplayCount(chainSlots.length)) inserts.push({label: '—', empty: true});
 				const patchStrip = (patch: Partial<MixerStripLike>, immediate = false) =>
 					edit((draft) => {
 						const target = draft.strips.find((candidate) => candidate.sourceId === strip.sourceId);
@@ -4122,8 +4138,8 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 						}}
 						inserts={pluginVisible ? inserts : []}
 						insertNote={undefined}
-						{...(pluginVisible && isVoice
-							? insertHandlers(vst3Slots, voiceDraftSlots, INSERT_CHAIN_CAPACITY)
+						{...(pluginVisible
+							? insertHandlers(chainSlots, chainDraftSlots, INSERT_CHAIN_CAPACITY)
 							: {})}
 						warnings={[
 							...(silenceLine != null && isVoice ? [silenceLine] : []),
@@ -4200,12 +4216,8 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 											}
 										}, true)
 						}
-						frozen={pluginVisible && isVoice && settings.mixerFrozenInsertEnabled != null}
-						onToggleFreeze={pluginVisible && isVoice ? () => edit((draft) => {
-							const slots = draft.voiceFx.vst3Slots ?? [];
-							if (draft.settings.mixerFrozenInsertEnabled == null) {draft.settings.mixerFrozenInsertEnabled = Object.fromEntries(slots.map((x) => [x.id, x.enabled])); for (const x of slots) x.enabled = false;}
-							else {const saved = draft.settings.mixerFrozenInsertEnabled; for (const x of slots) x.enabled = saved[x.id] ?? x.enabled; draft.settings.mixerFrozenInsertEnabled = null;}
-						}, true) : undefined}
+						frozen={pluginVisible && settings.mixerFrozenInsertEnabled != null}
+						onToggleFreeze={pluginVisible ? toggleFreezeAll : undefined}
 						onMoveTrack={undefined}
 						onDragTrackStart={undefined}
 						onDropTrack={undefined}
@@ -4301,7 +4313,7 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 				showInserts={false}
 				showIo={false}
 				meterOnly
-				masterLatency={null}
+				masterLatency={pluginVisible ? masterLatency : null}
 				masterIoDetect={null}
 				inserts={[]}
 				sends={[]}
