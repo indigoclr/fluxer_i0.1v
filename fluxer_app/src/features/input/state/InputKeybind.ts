@@ -69,7 +69,6 @@ import {
 	PIN_MESSAGE_DESCRIPTOR,
 	PUSH_TO_MUTE_DESCRIPTOR,
 	PUSH_TO_TALK_DESCRIPTOR,
-	PUSH_TO_TALK_PRIORITY_DESCRIPTOR,
 	READ_MESSAGE_ALOUD_DESCRIPTOR,
 	REPLY_TO_MESSAGE_DESCRIPTOR,
 	REPLY_TO_MESSAGES_ABOVE_OR_BELOW_DESCRIPTOR,
@@ -843,7 +842,9 @@ const getDefaultKeybinds = (i18n: KeybindLabelI18n): ReadonlyArray<KeybindConfig
 		},
 		{
 			action: 'voice_push_to_talk_priority',
-			label: i18n._(PUSH_TO_TALK_PRIORITY_DESCRIPTOR),
+			// No priority effect is wired; this is a second plain
+			// push-to-talk and is labelled as exactly that.
+			label: `${i18n._(PUSH_TO_TALK_DESCRIPTOR)}（追加）`,
 			combo: {key: '', enabled: true, global: true},
 			allowGlobal: true,
 			assignable: true,
@@ -1031,9 +1032,9 @@ const getDefaultKeybinds = (i18n: KeybindLabelI18n): ReadonlyArray<KeybindConfig
 		},
 		{
 			action: 'studio_mixer_meter',
-			label: 'ミキサー内: メーター消去／ワイド切替',
+			label: 'ミキサー内: メーター消去',
 			combo: {key: ''},
-			shortcutDisplayText: 'クリック / Alt+クリック / Ctrl+クリック',
+			shortcutDisplayText: 'クリック / Alt+クリック',
 			informationalOnly: true,
 			section: 'studio',
 		},
