@@ -34,7 +34,7 @@ import {isActiveVoiceChannelP2p} from '@app/features/voice/state/ChannelP2pStatu
 import VoiceCallLayout from '@app/features/voice/state/VoiceCallLayout';
 import VoicePrompts from '@app/features/voice/state/VoicePrompts';
 import VoiceSettings from '@app/features/voice/state/VoiceSettings';
-import {getStandardMicSyncState, onStandardMicSyncChange, verifyStandardMicSync} from '@app/features/voice/studio/MicDeviceSync';
+import {getStandardMicSyncState, noteStandardMicExplicitChange, onStandardMicSyncChange, verifyStandardMicSync} from '@app/features/voice/studio/MicDeviceSync';
 import {useFixedTrackInputVolume} from '@app/features/voice/studio/FixedInputVolume';
 import {isStandardInputVolumeUiVisible} from '@app/features/voice/studio/StudioSendPolicy';
 import {hasDeviceLabels, resolveEffectiveDeviceId} from '@app/features/voice/utils/VoiceDeviceManager';
@@ -129,6 +129,7 @@ const VoiceAudioDeviceSubmenu: React.FC<VoiceAudioDeviceSubmenuProps> = observer
 	const selectDevice = (deviceId: string): void => {
 		if (isInput) {
 			VoiceSettingsCommands.update({inputDeviceId: deviceId});
+			noteStandardMicExplicitChange();
 			// Keep the studio (WASAPI) mic in sync by name; ambiguous
 			// same-name devices are left unchanged (badge in settings).
 			void verifyStandardMicSync().catch(() => undefined);
