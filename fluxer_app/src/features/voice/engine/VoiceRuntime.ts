@@ -7,11 +7,17 @@ import Keybind from '@app/features/input/state/InputKeybind';
 import {setSoundOutputDeviceIdResolver} from '@app/features/notification/utils/SoundUtils';
 import {Logger} from '@app/features/platform/utils/AppLogger';
 import {loadLazyModule} from '@app/features/platform/utils/LazyModuleLoader';
+import * as ToastCommands from '@app/features/ui/commands/ToastCommands';
 import Sound from '@app/features/ui/state/Sound';
 import Users from '@app/features/user/state/Users';
 import {Store, useStoreVersion} from '@app/features/voice/engine/Store';
 import {getVoiceAudioControlsFromAppState} from '@app/features/voice/engine/VoiceAudioControls';
 import {getEffectiveAudioState} from '@app/features/voice/engine/VoiceEffectiveAudioState';
+import {
+	classifyVoiceJoinError,
+	voiceJoinFailureText,
+} from '@app/features/voice/engine/VoiceJoinFailure';
+import {withVoiceTimeout} from '@app/features/voice/engine/VoiceTeardown';
 import type {NormalizedVoiceState} from '@app/features/voice/engine/VoiceGatewayStateMachine';
 import type {LivekitParticipantSnapshot} from '@app/features/voice/engine/VoiceParticipantStateMachine';
 import type * as VoiceRuntimeModule from '@app/features/voice/engine/VoiceRuntimeModule';
@@ -35,6 +41,8 @@ const logger = new Logger('VoiceRuntime');
 
 const IDLE_LOAD_TIMEOUT_MS = 10_000;
 const CHANNEL_RENDER_WAIT_MS = 15_000;
+/** A join action waits at most this long for the runtime to load. */
+const JOIN_RUNTIME_LOAD_TIMEOUT_MS = 15_000;
 
 type LoadedVoiceRuntime = typeof VoiceRuntimeModule;
 type MediaEngine = LoadedVoiceRuntime['MediaEngine'];
@@ -158,6 +166,10 @@ class VoiceRuntime extends Store {
 		return this.engine?.connectFailed === true;
 	}
 
+	get connectFailureReason() {
+		return this.engine?.connectFailureReason ?? null;
+	}
+
 	get participants(): Readonly<Record<string, LivekitParticipantSnapshot>> {
 		const engine = this.engine;
 		return engine === null ? NO_PARTICIPANTS : engine.participants;
@@ -251,8 +263,44 @@ class VoiceRuntime extends Store {
 	}
 
 	async withEngine<T>(reason: VoiceRuntimeLoadReason, run: (engine: MediaEngine) => T | Promise<T>): Promise<T> {
-		const loaded = await this.load(reason);
-		return run(loaded.MediaEngine);
+		if (reason !== 'join') {
+			const loaded = await this.load(reason);
+			return run(loaded.MediaEngine);
+		}
+		// Join contract: bounded runtime load, and every failure
+		// is shown with its reason. A load that finishes after
+		// the deadline must not start the join behind the
+		// failure message, and void callers must not be left
+		// with an unhandled rejection.
+		let loaded: LoadedVoiceRuntime;
+		try {
+			loaded = await withVoiceTimeout(
+				this.load(reason),
+				JOIN_RUNTIME_LOAD_TIMEOUT_MS,
+				'Voice runtime load timed out',
+			);
+		} catch (error) {
+			logger.error('Join failed while loading the voice runtime', {error});
+			ToastCommands.createToast({
+				type: 'error',
+				children: voiceJoinFailureText(
+					error instanceof Error && /timed out/iu.test(error.message)
+						? 'runtime-load-timeout'
+						: 'runtime-load-failed',
+				),
+			});
+			return undefined as T;
+		}
+		try {
+			return await run(loaded.MediaEngine);
+		} catch (error) {
+			logger.error('Join action failed', {error});
+			ToastCommands.createToast({
+				type: 'error',
+				children: voiceJoinFailureText(classifyVoiceJoinError(error)),
+			});
+			return undefined as T;
+		}
 	}
 
 	noteChannelContentRendered(): void {
