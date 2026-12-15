@@ -11,13 +11,15 @@ on:
         required: false
         default: ''
       ref:
-        description: 'Branch or tag to build when sha is empty'
-        required: false
+        description: 'Build branch (fixed; identity proof is done by syncbuild.py)'
+        required: true
+        type: choice
+        options:
+          - portable-linux
         default: 'portable-linux'
       sha:
-        description: 'Exact commit SHA (40 hex) to build; overrides ref and must match the checkout'
-        required: false
-        default: ''
+        description: 'Exact proven branch-tip commit SHA (40 hex); required, no manual bypass'
+        required: true
 jobs:
   linux:
     # ubuntu-24.04: PACKAGING.md requires PipeWire >= 0.3.65 headers;
@@ -31,7 +33,7 @@ jobs:
       # the ZIP and in the artifact name, and verified after packaging.
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.sha != '' && inputs.sha || inputs.ref }}
+          ref: ${{ inputs.sha }}
       - name: Pin and record source commit
         id: source
         env:
@@ -39,6 +41,10 @@ jobs:
         run: |
           set -euo pipefail
           head_sha="$(git rev-parse HEAD)"
+          if [ -z "$REQUESTED_SHA" ]; then
+            echo "::error::inputs.sha is required (proven branch tip); manual dispatch without sha is refused"
+            exit 1
+          fi
           if [ -n "$REQUESTED_SHA" ]; then
             case "$REQUESTED_SHA" in
               *[!0-9a-f]*)
@@ -54,6 +60,11 @@ jobs:
               echo "::error::Checked out $head_sha but inputs.sha requested $REQUESTED_SHA"
               exit 1
             fi
+          fi
+          tip="$(git ls-remote origin "refs/heads/${{ inputs.ref }}" | cut -f1)"
+          if [ "$tip" != "$head_sha" ]; then
+            echo "::error::inputs.sha $head_sha is not the current ${{ inputs.ref }} tip $tip; re-run syncbuild.py identity proof"
+            exit 1
           fi
           echo "Building source commit $head_sha"
           echo "sha=$head_sha" >> "$GITHUB_OUTPUT"
