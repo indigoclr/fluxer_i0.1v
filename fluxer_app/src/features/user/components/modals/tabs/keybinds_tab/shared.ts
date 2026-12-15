@@ -19,7 +19,6 @@ export const FEATURED_CUSTOM_KEYBIND_ACTIONS: ReadonlyArray<KeybindCommand> = [
 	'voice_push_to_talk',
 	'voice_push_to_talk_priority',
 	'voice_push_to_mute',
-	'voice_priority_vad',
 	'voice_toggle_mute',
 	'voice_toggle_deafen',
 	'voice_toggle_vad',
@@ -104,7 +103,6 @@ const SECTION_DISPLAY_ORDER: Partial<Record<KeybindSection, ReadonlyArray<Keybin
 	voice_and_video: [
 		'voice_toggle_mute',
 		'voice_toggle_deafen',
-		'voice_toggle_soundboard',
 		'voice_start_dm_call',
 		'voice_answer_call',
 		'voice_decline_call',
