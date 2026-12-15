@@ -30,6 +30,15 @@ describe('master latency readout', () => {
 		// Narrow variants keep the same fixed-width digits.
 		expect(lines.pluginLineCompact).toBe('P  2.7 C  2.7');
 		expect(lines.measuredLineCompact).toBe('CAP  7.5ms');
+		expect(lines.rows).toEqual([
+			{label: 'PLG', value: '2.7ms'},
+			{label: '補正', value: '2.7ms'},
+			{label: 'CAP実測', value: '7.5ms'},
+			{label: 'ティック遅れ', value: '0.4ms'},
+			{label: 'CAP推定', value: '10.0ms'},
+			{label: 'ブロック', value: '5.0ms'},
+			{label: '再生', value: '20.0ms'},
+		]);
 		expect(lines.detail).toContain('プラグイン内訳 EQ 2.7ms');
 		expect(lines.detail).toContain('ティック遅れ最大0.4ms');
 	});
