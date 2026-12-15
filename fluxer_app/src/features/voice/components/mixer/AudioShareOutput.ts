@@ -163,15 +163,17 @@ export function canonicalAudioShareOutputKind(input: {
 	inputKind?: unknown;
 	targetProcessId?: unknown;
 	name?: unknown;
+	deviceName?: unknown;
 }): {group: AudioShareOutputGroup; inputKind: string} {
 	const group =
 		input.group === 'capture' || input.group === 'render-loopback' || input.group === 'process-loopback'
 			? input.group
 			: null;
 	const kind = typeof input.inputKind === 'string' && input.inputKind !== '' ? input.inputKind : null;
-	const name = typeof input.name === 'string' ? input.name.toLowerCase() : '';
+	const name = `${typeof input.deviceName === 'string' ? input.deviceName : ''} ${typeof input.name === 'string' ? input.name : ''}`.toLowerCase();
 	const captureNameHint =
-		name.includes('loopback') || name.includes('stereo mix') || name.includes('totalmix');
+		name.includes('loopback') || name.includes('stereo mix') || name.includes('totalmix') ||
+		name.includes('ステレオ ミキサー') || name.includes('what u hear');
 	if (group === 'process-loopback' || kind === 'wasapi-process-loopback' ||
 		(group == null && kind == null && typeof input.targetProcessId === 'number')) {
 		return {group: 'process-loopback', inputKind: 'wasapi-process-loopback'};
