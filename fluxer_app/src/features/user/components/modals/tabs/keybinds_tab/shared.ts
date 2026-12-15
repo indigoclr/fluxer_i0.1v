@@ -17,7 +17,6 @@ export type ActionOption = ComboboxOption<ActionValue>;
 export const ACTION_DROPDOWN_MENU_MIN_WIDTH = 300;
 export const FEATURED_CUSTOM_KEYBIND_ACTIONS: ReadonlyArray<KeybindCommand> = [
 	'voice_push_to_talk',
-	'voice_push_to_talk_priority',
 	'voice_push_to_mute',
 	'voice_toggle_mute',
 	'voice_toggle_deafen',
