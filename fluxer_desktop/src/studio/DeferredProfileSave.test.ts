@@ -64,4 +64,78 @@ describe('DeferredProfileSave retry backoff', () => {
 		expect(saver.pending).toBeNull();
 		expect(saver.failureCount).toBe(0);
 	});
+
+	it('scheduling newer edits during backoff does not cancel or shorten the retry', () => {
+		vi.useFakeTimers();
+		let attempts = 0;
+		const persisted: Array<number> = [];
+		const saver = new DeferredProfileSave<{revision: number}>({
+			delayMs: 100, maxWaitMs: 30_000,
+			persist: (profile) => {
+				attempts += 1;
+				if (attempts < 7) throw new Error('disk busy');
+				persisted.push(profile.revision);
+				return profile;
+			},
+		});
+		saver.schedule({revision: 1});
+		vi.advanceTimersByTime(100);
+		expect(attempts).toBe(1);
+		expect(saver.failureCount).toBe(1);
+		// Drag ticks keep scheduling every 80 ms while the disk
+		// write keeps failing: no extra persist attempt may fire
+		// before the 1 s backoff elapses.
+		for (let tick = 0; tick < 10; tick += 1) {
+			saver.schedule({revision: 2 + tick});
+			vi.advanceTimersByTime(80);
+		}
+		expect(attempts).toBe(1);
+		// Retry lands 1 s after the failure.
+		vi.advanceTimersByTime(200);
+		expect(attempts).toBe(2);
+		expect(saver.failureCount).toBe(2);
+		// Ride the backoff ladder (2/4/8/16 s) past maxWait.
+		vi.advanceTimersByTime(2000 + 4000 + 8000 + 16000);
+		expect(attempts).toBe(6);
+		// Now past maxWait with a 30 s capped retry armed:
+		// scheduling must not compute a 0 ms wait and flush
+		// per tick (the old tight loop).
+		for (let tick = 0; tick < 10; tick += 1) {
+			saver.schedule({revision: 100 + tick});
+			vi.advanceTimersByTime(80);
+		}
+		expect(attempts).toBe(6);
+		// The capped retry flushes the latest pending edit, not
+		// the one that first failed, and clears the failure state.
+		vi.advanceTimersByTime(30_000 - 800);
+		expect(attempts).toBe(7);
+		expect(persisted).toEqual([109]);
+		expect(saver.pending).toBeNull();
+		expect(saver.failureCount).toBe(0);
+	});
+
+	it('retry interval stays capped at 30 s across repeated failures and schedules', () => {
+		vi.useFakeTimers();
+		let attempts = 0;
+		const saver = new DeferredProfileSave<{revision: number}>({
+			delayMs: 100, maxWaitMs: 30_000,
+			persist: () => {
+				attempts += 1;
+				throw new Error('read-only folder');
+			},
+		});
+		saver.schedule({revision: 1});
+		vi.advanceTimersByTime(100);
+		// 1, 2, 4, 8, 16, then 30 s cap: one attempt per interval
+		// even though a schedule lands inside every interval.
+		for (const delay of [1000, 2000, 4000, 8000, 16000, 30_000, 30_000]) {
+			const before = attempts;
+			saver.schedule({revision: before});
+			vi.advanceTimersByTime(delay - 1);
+			expect(attempts).toBe(before);
+			vi.advanceTimersByTime(1);
+			expect(attempts).toBe(before + 1);
+		}
+		expect(saver.pending).not.toBeNull();
+	});
 });
