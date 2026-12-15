@@ -2,6 +2,7 @@
 
 import assert from 'node:assert/strict';
 import type {LivekitParticipantSnapshot} from '@app/features/voice/engine/VoiceParticipantStateMachine';
+import {isAudioShareTrackName} from '@app/features/voice/components/mixer/AudioShareOutput';
 import {asVoiceConnectionQuality, VoiceTrackSource} from '@app/features/voice/engine/VoiceTrackSource';
 import {assertNonNullObject, assertString} from '@app/features/voice/engine/v2/VoiceEngineV2AppAdapterAssertions';
 import type {VoiceEngineV2Event} from '@fluxer/voice_engine_v2/src/protocol/events';
@@ -40,8 +41,25 @@ function extractParticipantConnectionId(identity: string): string | null {
 
 function isScreenShareAudioEnabled(participant: Participant): boolean {
 	for (const publication of participant.audioTrackPublications.values()) {
-		if (publication.source === VoiceTrackSource.ScreenShareAudio) {
-			return !publication.isMuted;
+		if (publication.source === VoiceTrackSource.ScreenShareAudio && !publication.isMuted) {
+			return true;
+		}
+	}
+	return false;
+}
+
+/** Audio-only share presenting: share audio track, no video.
+ * Display/streaming UI only; isScreenShareEnabled stays the
+ * real video share so share controls never confuse the two. */
+function isAudioShareEnabled(participant: Participant): boolean {
+	if (participant.isScreenShareEnabled) return false;
+	for (const publication of participant.audioTrackPublications.values()) {
+		if (
+			publication.source === VoiceTrackSource.ScreenShareAudio &&
+			!publication.isMuted &&
+			isAudioShareTrackName(publication.trackName)
+		) {
+			return true;
 		}
 	}
 	return false;
@@ -88,6 +106,7 @@ function snapshotFromParticipant(
 		isCameraEnabled: participant.isCameraEnabled,
 		isScreenShareEnabled: participant.isScreenShareEnabled,
 		isScreenShareAudioEnabled: isScreenShareAudioEnabled(participant),
+		isAudioShareEnabled: isAudioShareEnabled(participant),
 		joinedAt: participant.joinedAt ? participant.joinedAt.getTime() : null,
 		lastSpokeAt: previous?.lastSpokeAt ?? null,
 	};
