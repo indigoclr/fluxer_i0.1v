@@ -5,6 +5,8 @@ import {existsSync} from 'node:fs';
 import {dirname, join} from 'node:path';
 import {createChildLogger} from '@electron/common/Logger';
 import {IDLE_ACTIVITY, type ActivityState} from '@electron/studio/Activity';
+import {isDiscordVoiceSendGateOpen, isPluginGateOpen} from '@electron/studio/Gate';
+import {projectRuntimeProfile} from '@electron/studio/RuntimeProfile';
 import {allInsertSlots, isBuiltinSlot, type StudioProfile} from '@electron/studio/Types';
 import {vst3BlacklistKey} from '@electron/studio/Vst3Host';
 import {lowSpecHooks, type MachineSpec, type QualityTier} from '@electron/studio/QualityTier';
@@ -155,7 +157,8 @@ export type StudioEngineEvent =
 	| ({readonly type: 'latency-diagnostics'} & StudioEngineLatencyDiagnostics)
 	| {readonly type: 'load-failed'; readonly slotId: string; readonly reason: string}
 	| {readonly type: 'plugin-loaded'; readonly slotId: string; readonly name: string; readonly classId: string; readonly path: string; readonly diagnostics: string}
-	| {readonly type: 'error'; readonly message: string; readonly slotId?: string}
+	| {readonly type: 'error'; readonly message: string; readonly slotId?: string; readonly source?: string}
+	| {readonly type: 'capture-recovered'; readonly source: string}
 	| {readonly type: 'editor-opened'; readonly slotId: string; readonly name: string; readonly visible: boolean; readonly diagnostics: string}
 	| {readonly type: 'editor-failed'; readonly slotId: string; readonly stage: string; readonly message: string}
 	| {readonly type: 'editor-closed'; readonly slotId: string; readonly x?: number; readonly y?: number}
@@ -176,6 +179,9 @@ export interface StudioEngineStatus {
 	/** Latest measured capture/engine diagnostics (1 Hz), or null. */
 	readonly latencyDiagnostics: StudioEngineLatencyDiagnostics | null;
 	readonly lastError: string | null;
+	/** Fixed-track (standard input) capture failure, or null.
+	 * While set, Master OUT is explicit no-send in Gate 1. */
+	readonly fixedInputError: string | null;
 	readonly restartCount: number;
 	/** PCM frames dropped because a sequence gap was observed. */
 	readonly droppedPcmFrames: number;
@@ -495,7 +501,10 @@ export function parseEngineEvent(line: string): StudioEngineEvent | null {
 				diagnostics: `path=${str(raw.path)} inputBuses=${num(raw.inputBuses)} outputBuses=${num(raw.outputBuses)} inChannels=${num(raw.inChannels)} outChannels=${num(raw.outChannels)} latencySamples=${num(raw.latencySamples)} hostContext=${str(raw.hostContext)}`};
 		case 'error':
 			return {type: 'error', message: str(raw.message),
-				...(str(raw.slotId) ? {slotId: str(raw.slotId)} : {})};
+				...(str(raw.slotId) ? {slotId: str(raw.slotId)} : {}),
+				...(str(raw.source) ? {source: str(raw.source)} : {})};
+		case 'capture-recovered':
+			return {type: 'capture-recovered', source: str(raw.source)};
 		case 'editor-opened':
 			return {type: 'editor-opened', slotId: str(raw.slotId), name: str(raw.name),
 				visible: raw.visible === true, diagnostics: str(raw.diagnostics)};
@@ -626,6 +635,7 @@ export class StudioEngine {
 	private lastPcmAtByBus = new Map<number, number>();
 	private pcmGapMaxMsByBus = new Map<number, number>();
 	private lastError: string | null = null;
+	private fixedInputError: string | null = null;
 	private restartCount = 0;
 	private droppedPcmFrames = 0;
 
@@ -716,6 +726,10 @@ export class StudioEngine {
 		if (this.child != null) this.sendConfigure();
 	}
 
+	public getFixedInputError(): string | null {
+		return this.fixedInputError;
+	}
+
 	public getTierOverride(): QualityTier | null {
 		return this.tierOverride;
 	}
@@ -758,6 +772,7 @@ export class StudioEngine {
 			latency: this.latency,
 			latencyDiagnostics: this.latencyDiagnostics,
 			lastError: binaryPath == null ? (this.lastError ?? ENGINE_NOT_FOUND_ERROR) : this.lastError,
+			fixedInputError: this.fixedInputError,
 			restartCount: this.restartCount,
 			droppedPcmFrames: this.droppedPcmFrames,
 			activity: this.activity,
@@ -771,7 +786,7 @@ export class StudioEngine {
 						? (this.lastError ?? ENGINE_NOT_FOUND_ERROR)
 						: this.wantsEngine()
 							? (this.lastError ?? '起動待ち（再起動バックオフ中、または起動失敗）')
-							: '通話・共有・Discord送信・スタジオUI表示のいずれも無いため停止中',
+							: isDiscordVoiceSendGateOpen() ? '通話・共有・Discord送信・スタジオUI表示のいずれも無いため停止中' : '通話・共有・スタジオUI表示のいずれも無いため停止中',
 		};
 	}
 
@@ -780,7 +795,13 @@ export class StudioEngine {
 	 * sends the activity update (engine stops capture / unloads plugins)
 	 * and shuts the process down after the profile grace period.
 	 */
-	public setActivity(activity: ActivityState, profile: StudioProfile): void {
+	public setActivity(activityInput: ActivityState, profile: StudioProfile): void {
+		// Gate < 4: Discord voice send is not wired, so a stale
+		// bot state / manual-test flag / direct IPC report must
+		// not start Discord sending or hold the engine for it.
+		const activity: ActivityState = isDiscordVoiceSendGateOpen()
+			? activityInput
+			: {...activityInput, discordSending: false};
 		const activityChanged = JSON.stringify(activity) !== JSON.stringify(this.activity);
 		if (activityChanged) {
 			logger.info('Studio engine activity', {activity});
@@ -875,6 +896,12 @@ export class StudioEngine {
 	 * on stdin in order: configure, activity, open-editor.
 	 */
 	public openEditor(slotId: string, profile?: StudioProfile): {ok: boolean; error: string | null} {
+		if (!isPluginGateOpen()) {
+			// Plugin invocation is Gate 3: hidden UI must not be
+			// reachable through stale state or direct IPC, and
+			// must not spawn/hold the engine in Gate 1.
+			return {ok: false, error: 'プラグイン呼び出しは現在の門では表示されていません。'};
+		}
 		if (profile != null) this.profile = profile;
 		// Built-in inserts are edited in the app UI; they have no editor window.
 		const slot = this.profile != null ? allInsertSlots(this.profile).find((candidate) => candidate.id === slotId) : undefined;
@@ -1041,13 +1068,18 @@ export class StudioEngine {
 					? {...slot, bypassed: true}
 					: slot,
 			);
+		// Only the current gate's wired surface reaches the
+		// engine; saved later-gate assignments stay in the
+		// profile but cannot sound while hidden (Gate 1:
+		// fixed track -> Master OUT + direct audio share).
+		const runtimeProfile = projectRuntimeProfile(this.profile);
 		const profileForEngine = {
-			...this.profile,
+			...runtimeProfile,
 			ownProcessId: process.pid,
-			voiceFx: {...this.profile.voiceFx, vst3Slots: isolate(this.profile.voiceFx.vst3Slots)},
-			masterInserts: isolate(this.profile.masterInserts ?? []),
+			voiceFx: {...runtimeProfile.voiceFx, vst3Slots: isolate(runtimeProfile.voiceFx.vst3Slots)},
+			masterInserts: isolate(runtimeProfile.masterInserts ?? []),
 			settings: {
-				...this.profile.settings,
+				...runtimeProfile.settings,
 				meterFps: hooks.meterFps,
 				effectiveQualityTier: hooks.effectiveTier,
 			},
@@ -1118,6 +1150,7 @@ export class StudioEngine {
 		this.stoppingChild = null;
 		this.killReason = null;
 		this.ready = false;
+		this.fixedInputError = null;
 		this.lastPcmAtMs = Date.now();
 		this.latencyDiagnostics = null;
 		this.lastPcmAtByBus.clear();
@@ -1503,7 +1536,17 @@ export class StudioEngine {
 				break;
 			case 'error':
 				this.lastError = event.message;
-				logger.warn('Studio engine error event', {message: event.message});
+				if (event.source === 'voice-mic') this.fixedInputError = event.message;
+				logger.warn('Studio engine error event', {message: event.message, source: event.source ?? null});
+				break;
+			case 'capture-recovered':
+				if (event.source === 'voice-mic') {
+					this.fixedInputError = null;
+					if (this.lastError != null && this.lastError.includes("capture 'voice-mic'")) {
+						this.lastError = null;
+					}
+				}
+				logger.info('Studio capture recovered', {source: event.source});
 				break;
 			case 'editor-opened':
 				logger.info('Studio plugin editor opened', {slotId: event.slotId, name: event.name, visible: event.visible, diagnostics: event.diagnostics});
