@@ -47,7 +47,7 @@ export interface VoiceEngineV2AppLiveKitScreenShareDelegate {
 		options?: ScreenShareCaptureOptions,
 		publishOptions?: TrackPublishOptions,
 	): Promise<boolean>;
-	setScreenShareAudioMuted(room: Room | null, muted: boolean): void;
+	setScreenShareAudioMuted(room: Room | null, muted: boolean): Promise<void>;
 }
 
 export interface VoiceEngineV2AppLiveKitAudioOutputStore {
