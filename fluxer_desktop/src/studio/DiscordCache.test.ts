@@ -85,3 +85,17 @@ describe('SwrCache LRU cap + generation cleanup + limit normalization',()=>{
   expect(loads).toBe(2);
  });
 });
+
+describe('SwrCache pinned keys (selected/voice/unread)',()=>{
+ it('never evicts pinned entries under LRU pressure',async()=>{
+  const pinned=new Set(['guilds','channels:voice-guild','messages:unread-ch:20']);
+  const cache=new SwrCache<number>(()=>0,3,(key)=>pinned.has(key));
+  for(const k of ['guilds','channels:voice-guild','messages:unread-ch:20']) await cache.get(k,10000,async()=>1);
+  for(const k of ['channels:a','channels:b','overview:c:core']) await cache.get(k,10000,async()=>2);
+  expect(cache.peek('guilds')).toBe(1);
+  expect(cache.peek('channels:voice-guild')).toBe(1);
+  expect(cache.peek('messages:unread-ch:20')).toBe(1);
+  // Cap exceeded only by pins + newest entry.
+  expect(cache.size).toBeLessThanOrEqual(4);
+ });
+});
