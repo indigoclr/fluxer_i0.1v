@@ -13,7 +13,6 @@ import {
 	MAX_BLACKLIST_ENTRIES,
 	MAX_BUSES,
 	MAX_MIXER_INPUTS,
-	MAX_MIXER_PRESETS,
 	MAX_PLUGIN_STATE_BASE64_CHARS,
 	MAX_ROUTES,
 	MAX_SOURCES,
@@ -316,60 +315,6 @@ function foldLegacyPanDepth(gainDb: number, pan: number, depthDb: number): {gain
 		gainDb: finiteClamped(gainDb + 20 * Math.log10(scale), gainDb, -60, 12),
 		pan: bal.left < bal.right ? 1 - ratio : ratio - 1,
 	};
-}
-
-/** Delete every legacy* backup key in a parsed preset payload. */
-function scrubLegacyBackupKeys(value: unknown): unknown {
-	if (Array.isArray(value)) return value.map(scrubLegacyBackupKeys);
-	if (!isRecord(value)) return value;
-	const out: Record<string, unknown> = {};
-	for (const [key, entry] of Object.entries(value)) {
-		if (/^legacy[A-Z]/.test(key)) continue;
-		out[key] = scrubLegacyBackupKeys(entry);
-	}
-	return out;
-}
-
-/**
- * Scrub a stored mixer preset: fold legacyPanDepthDb in its
- * strips/buses (sound preserved), then delete all legacy* backup
- * keys. Live legacy migration sources the preset loader still
- * reads (groupId / vcaGainDb / outputPreampPercent / master pan /
- * dryWet) are not legacy* keys and stay until that load folds them.
- */
-function scrubMixerPreset(preset: unknown): unknown {
-	if (!isRecord(preset)) return preset;
-	const scrubJson = (json: unknown): unknown => {
-		if (typeof json !== 'string') return json;
-		try {
-			const parsed: unknown = JSON.parse(json);
-			const foldList = (list: unknown): void => {
-				if (!Array.isArray(list)) return;
-				for (const entry of list) {
-					if (!isRecord(entry) || typeof entry.legacyPanDepthDb !== 'number') continue;
-					const folded = foldLegacyPanDepth(
-						finiteClamped(entry.gainDb, 0, -60, 12),
-						finiteClamped(entry.pan, 0, -1, 1),
-						finiteClamped(entry.legacyPanDepthDb, 0, -6, 0),
-					);
-					entry.gainDb = folded.gainDb;
-					entry.pan = folded.pan;
-				}
-			};
-			if (Array.isArray(parsed)) foldList(parsed);
-			else if (isRecord(parsed)) {
-				foldList(parsed.strips);
-				foldList(parsed.buses);
-				// Pan depth is fixed at -3 dB; a preset's stored value
-				// is ignored and never re-saved.
-				if (isRecord(parsed.master)) delete parsed.master.panDepthDb;
-			}
-			return JSON.stringify(scrubLegacyBackupKeys(parsed));
-		} catch {
-			return json;
-		}
-	};
-	return {...preset, stripsJson: scrubJson(preset.stripsJson), mixerJson: scrubJson(preset.mixerJson)};
 }
 
 const SHARE_INPUT_GROUPS = ['capture', 'render-loopback', 'process-loopback'] as const;
@@ -1081,30 +1026,13 @@ export function migrateStudioProfile(raw: unknown): StudioProfile {
 	// load hints (legacyProfileHints), never as stored fields.
 	const cleanSettings = {...gateMigrated.settings} as Record<string, unknown>;
 	for (const key of DEAD_SETTINGS_KEYS) delete cleanSettings[key];
-	// Mixer presets are a maintained feature: valid presets pass
-	// through scrubbed; malformed entries (non-string payloads the
-	// loader would choke on) are dropped, never the whole list.
-	cleanSettings.mixerPresets = clampToCap(
-		(Array.isArray(cleanSettings.mixerPresets)
-			? cleanSettings.mixerPresets.map(scrubMixerPreset)
-			: []
-		)
-			.filter(
-				(preset): preset is {name: string; stripsJson: string; mixerJson?: string} =>
-					isRecord(preset) &&
-					typeof preset.name === 'string' &&
-					typeof preset.stripsJson === 'string' &&
-					(preset.mixerJson === undefined || typeof preset.mixerJson === 'string'),
-			)
-			// Closed record: only the preset payload fields survive.
-			.map((preset) => ({
-				name: preset.name,
-				stripsJson: preset.stripsJson,
-				...(typeof preset.mixerJson === 'string' ? {mixerJson: preset.mixerJson} : {}),
-			})),
-		MAX_MIXER_PRESETS,
-		'mixer presets',
-	);
+	// Mixer presets were abolished (2026-12-15): no UI, save, load
+	// or list. Saved mixerPresets data is preserved exactly as
+	// stored — never truncated, scrubbed or rewritten — and is
+	// neither displayed nor wired.
+	cleanSettings.mixerPresets = Array.isArray(cleanSettings.mixerPresets)
+		? [...cleanSettings.mixerPresets]
+		: [];
 	// Core settings type/range hardening: a hand-edited or partially
 	// written profile must not hand the engine/UI a string gain, an
 	// unknown tier, or a non-boolean toggle. Valid values are
