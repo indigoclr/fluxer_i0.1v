@@ -25,7 +25,7 @@ interface MicTestSectionProps {
 
 export const MicTestSection: React.FC<MicTestSectionProps> = observer(({settings}) => {
 	const {i18n} = useLingui();
-	const {isTesting, isStarting, level, monitorDelayMs, start, stop} = useMicTest(settings);
+	const {isTesting, isStarting, masterUnavailable, level, monitorDelayMs, start, stop} = useMicTest(settings);
 	return (
 		<div className={styles.bar} data-active={isTesting ? 'true' : 'false'} data-flx="user.mic-test-section.bar">
 			<div className={styles.meter} data-flx="user.mic-test-section.meter">
@@ -33,7 +33,9 @@ export const MicTestSection: React.FC<MicTestSectionProps> = observer(({settings
 			</div>
 
 			<p className={styles.delayNote} data-flx="user.mic-test-section.delay-note">
-				{i18n._(MIC_TEST_RETURN_DELAY_DESCRIPTOR, {delayMs: monitorDelayMs})}
+				{masterUnavailable
+					? 'Master OUT不可（エンジン停止／Master未配線）: 標準マイクでは代替しません'
+					: i18n._(MIC_TEST_RETURN_DELAY_DESCRIPTOR, {delayMs: monitorDelayMs})}
 			</p>
 
 			<Button
