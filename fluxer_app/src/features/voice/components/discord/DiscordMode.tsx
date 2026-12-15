@@ -35,7 +35,8 @@ import {groupDiscordChannels, groupUnreadCount} from '@app/features/voice/compon
 import {
 	addDiscordUnread, clearDiscordDmUnread, clearDiscordUnread, discordDmUnread, discordEmojiUrl,
 	discordGuildUnread, discordMemberRoleColor, discordThreadsByParent, groupDiscordMembers,
-	splitDiscordEmoji, type DiscordUnreadMap,
+	shouldApplyDiscordHistory, shouldOpenDiscordCenter, splitDiscordEmoji,
+	type DiscordCenterOpenTrigger, type DiscordUnreadMap,
 } from '@app/features/voice/components/discord/DiscordChatModel';
 import {DiscordPushToTalkToggle} from '@app/features/voice/components/discord/DiscordPushToTalkToggle';
 import {resolveDiscordVoiceActivation, type DiscordVoiceGesture} from '@app/features/voice/components/discord/DiscordVoiceJoinBehavior';
@@ -307,7 +308,7 @@ interface DiscordModeApi {
 	discordLeaveVoice(): Promise<DiscordActionResult<DiscordBotStateInfo>>;
 	discordSetSending(enabled: boolean): Promise<DiscordActionResult<DiscordBotStateInfo>>;
 	discordSendMessage(channelId: string, content: string): Promise<DiscordActionResult<{messageId: string}>>;
-	discordMessages(channelId: string, limit: number): Promise<DiscordActionResult<Array<DiscordMessageInfo>>>;
+	discordMessages(channelId: string, limit: number, force?: boolean): Promise<DiscordActionResult<Array<DiscordMessageInfo>>>;
 	discordOverview(guildId: string, full?: boolean): Promise<DiscordActionResult<DiscordOverviewInfo>>;
 	discordAction(action: string, payload: unknown): Promise<DiscordActionResult<Record<string, unknown>>>;
 	discordSetReceiving(enabled: boolean): Promise<DiscordActionResult<DiscordBotStateInfo>>;
@@ -733,6 +734,12 @@ function DiscordModeScreen() {
 	const [selRole, setSelRole] = useState('');
 	const [selMessage, setSelMessage] = useState('');
 	const [history, setHistory] = useState<Array<DiscordMessageInfo>>([]);
+	// Which channel `history` belongs to, and the last load failure.
+	// Without these the previous channel's messages (or a silent
+	// failure rendered as "no messages") passed for this channel's
+	// history — the invisible-history regression.
+	const [historyChannelId, setHistoryChannelId] = useState('');
+	const [historyError, setHistoryError] = useState<string | null>(null);
 	// Fluxer keeps a draft per destination; switching channel/DM never
 	// carries or loses another destination's text.
 	const [drafts, setDrafts] = useState<Readonly<Record<string, string>>>({});
@@ -774,9 +781,11 @@ function DiscordModeScreen() {
 	const say = useCallback((text: string, ok = true) => setMessage({text, ok}), []);
 	// Settings screen (all Discord settings aggregate here).
 	const [view, setView] = useState<'main' | 'settings'>('main');
-	// Center operation/message panel is stored away by default on every
-	// entry; selecting a channel/DM/voice (below) or the header toggle
-	// opens it when needed. Manual collapse stays until the next selection.
+	// Center panel: closed on entry and on guild switch, and opened
+	// ONLY by clicking a channel row (text/thread/voice/DM) —
+	// shouldOpenDiscordCenter is the single rule. Notification jumps,
+	// keyboard nav, context menus and settings selects select without
+	// opening; there is no manual open toggle, only collapse.
 	const [centerOpen, setCenterOpen] = useState(false);
 	const [channelsLoading, setChannelsLoading] = useState(false);
 	// Dynamic-display gate: while minimized/background, speaking/
@@ -1018,6 +1027,9 @@ function DiscordModeScreen() {
 		if (key === '||' || appliedTargetRef.current === key) return;
 		if (target.guildId != null && guilds.some((guild) => guild.id === target.guildId)) {
 			appliedTargetRef.current = key;
+			// Notification jump selects only; center stays closed
+			// until the channel row itself is clicked.
+			setCenterOpen(false);
 			setSelGuild(target.guildId);
 			void refreshGuild(target.guildId).then(() => {
 				if (target.channelId != null) {
@@ -1027,14 +1039,12 @@ function DiscordModeScreen() {
 					setActiveDm('');
 					if (targetChannel?.kind === 'voice') { setSelVoice(target.channelId); setSelText(''); }
 					else { setSelText(target.channelId); setSelVoice(''); }
+					// Synchronous ref + the selection effect loads
+					// history; the old inline fetch raced the ref
+					// effect and its result was discarded. A
+					// notification never opens the center panel.
+					selTextRef.current = target.channelId;
 					clearUnread(target.channelId);
-					if (targetChannel?.kind !== 'voice') requestAnimationFrame(() => composerRef.current?.focus());
-					void api
-						?.discordMessages(target.channelId, 20)
-						.then((result) => {
-							if (result.ok && selTextRef.current === target.channelId) setHistory(result.data ?? []);
-						})
-						.catch(() => undefined);
 				}
 			});
 		}
@@ -1048,24 +1058,41 @@ function DiscordModeScreen() {
 			historyGeneration.set(channelId, (historyGeneration.get(channelId) ?? 0) + 1);
 		}
 		const generation = historyGeneration.get(channelId) ?? 0;
+		const applies = () => shouldApplyDiscordHistory(
+			channelId, selTextRef.current, generation, historyGeneration.get(channelId) ?? 0);
 		const cached = historyCache.get(channelId);
-		if (cached && selTextRef.current === channelId) setHistory(cached);
+		if (cached && applies()) { setHistory(cached); setHistoryChannelId(channelId); setHistoryError(null); }
 		try {
-			const result = await dedupe(`history:${channelId}:${generation}`, () => api.discordMessages(channelId, 20));
-			if (result.ok && (historyGeneration.get(channelId) ?? 0) === generation) {
-				historyCache.set(channelId, result.data ?? []);
-				// A slow load for a channel the user already left must
-				// not overwrite the current channel's history.
-				if (selTextRef.current === channelId) setHistory(result.data ?? []);
+			// force reaches main too: the explicit fetch button must
+			// not be answered with the SWR stale copy (an empty or
+			// failed first load used to stick invisibly).
+			const result = await dedupe(`history:${channelId}:${generation}`, () => api.discordMessages(channelId, 20, force));
+			if (result.ok) {
+				if ((historyGeneration.get(channelId) ?? 0) === generation) {
+					historyCache.set(channelId, result.data ?? []);
+				}
+				if (applies()) {
+					setHistory(result.data ?? []);
+					setHistoryChannelId(channelId);
+					setHistoryError(null);
+				}
+			} else if (applies()) {
+				// Never render a failure as an empty channel.
+				setHistoryError(result.error ?? '履歴を取得できませんでした。');
+				setHistoryChannelId(channelId);
+			}
+		} catch {
+			if (applies()) {
+				setHistoryError('履歴を取得できませんでした。');
+				setHistoryChannelId(channelId);
 			}
 		} finally {
 			if (selTextRef.current === channelId) setHistoryLoading(false);
 		}
 	}, [api]);
 	useEffect(() => { const chatId = selText || selVoice; if (chatId) void loadHistory(chatId); }, [loadHistory, selText, selVoice]);
-	// Open the stored center panel when a destination is chosen (sidebar,
-	// DM list, member double-click via openDm, or notification target).
-	useEffect(() => { if (selText || selVoice || activeDm) setCenterOpen(true); }, [selText, selVoice, activeDm]);
+	// No auto-open effect: selection alone never opens the center
+	// panel; only channel-row click handlers below do.
 	const runAction = useCallback(
 		async (
 			action: string,
@@ -1128,16 +1155,19 @@ function DiscordModeScreen() {
 			send();
 		}
 	};
-	const openDm = useCallback((memberId: string) => {
+	const openDm = useCallback((memberId: string, trigger: DiscordCenterOpenTrigger = 'programmatic') => {
 		clearDmBadge(memberId);
-		setCenterOpen(true);
+		// Only a DM-row click opens the center; member double-click
+		// and context menus merely select the destination.
+		if (shouldOpenDiscordCenter(trigger)) setCenterOpen(true);
 		setSelMember(memberId);
 		setActiveDm(memberId);
 		// One current destination, like Fluxer: DM replaces any
 		// text/voice selection (selectText already does the reverse).
 		setSelText('');
 		setSelVoice('');
-		requestAnimationFrame(() => composerRef.current?.focus());
+		selTextRef.current = '';
+		if (shouldOpenDiscordCenter(trigger)) requestAnimationFrame(() => composerRef.current?.focus());
 	}, []);
 	// Stick to the newest message only while already at the bottom
 	// (Fluxer message list); reading history is never yanked away,
@@ -1207,12 +1237,13 @@ function DiscordModeScreen() {
 	// Enter/Space, which fire the button click) selects AND joins,
 	// unless the double-click accessibility setting is on. The
 	// joined channel only opens; another channel moves the Bot.
-	const activateVoice = useCallback((channelId: string, gesture: DiscordVoiceGesture) => {
+	const activateVoice = useCallback((channelId: string, gesture: DiscordVoiceGesture, trigger: DiscordCenterOpenTrigger = 'programmatic') => {
 		clearChannelBadge(channelId);
 		setSelVoice(channelId);
 		setSelText('');
 		setActiveDm('');
-		setCenterOpen(true);
+		selTextRef.current = channelId;
+		if (shouldOpenDiscordCenter(trigger)) setCenterOpen(true);
 		const activation = resolveDiscordVoiceActivation(gesture, {
 			joined: bot?.voiceChannelId === channelId,
 			connecting: bot?.voiceStatus === 'connecting' || joiningVoiceRef.current === channelId,
@@ -1222,13 +1253,18 @@ function DiscordModeScreen() {
 		if (activation === 'join') joinVoice(channelId, true);
 		else if (activation === 'confirm-join') joinVoice(channelId);
 	}, [bot?.voiceChannelId, bot?.voiceStatus, joinVoice]);
-	const selectText = useCallback((channelId: string) => {
+	const selectText = useCallback((channelId: string, trigger: DiscordCenterOpenTrigger = 'programmatic') => {
 		setSelText(channelId);
 		setSelVoice('');
 		setActiveDm('');
+		// Synchronous: a same-tick loadHistory (context-menu refresh)
+		// must already see this channel as current.
+		selTextRef.current = channelId;
 		clearUnread(channelId);
-		setCenterOpen(true);
-		requestAnimationFrame(() => composerRef.current?.focus());
+		if (shouldOpenDiscordCenter(trigger)) {
+			setCenterOpen(true);
+			requestAnimationFrame(() => composerRef.current?.focus());
+		}
 	}, [clearUnread]);
 	// Guild switch = Fluxer rail: channel/member selection from the
 	// previous guild never leaks into the next one. Returning to the
@@ -1236,13 +1272,20 @@ function DiscordModeScreen() {
 	const selectGuild = useCallback((guildId: string) => {
 		clearGuildBadge(guildId);
 		if (guildId === selGuild) { void refreshGuild(guildId); return; }
+		// Guild switch keeps the center closed until a channel row
+		// in the new guild is clicked, even when the joined voice
+		// channel is reselected below.
+		setCenterOpen(false);
 		setSelGuild(guildId);
 		setActiveDm('');
 		setSelText('');
 		setSelMember('');
 		setSelRole('');
 		setSelMessage('');
-		setSelVoice(bot?.voiceGuildId === guildId ? bot?.voiceChannelId ?? '' : '');
+		setHistoryError(null);
+		const joinedVoice = bot?.voiceGuildId === guildId ? bot?.voiceChannelId ?? '' : '';
+		setSelVoice(joinedVoice);
+		selTextRef.current = joinedVoice;
 		void refreshGuild(guildId);
 	}, [bot?.voiceChannelId, bot?.voiceGuildId, refreshGuild, selGuild]);
 	const leaveVoice = useCallback(() => {
@@ -1286,9 +1329,9 @@ function DiscordModeScreen() {
 	useEffect(() => {
 		navHandlerRef.current = (action) => {
 			if (action === 'focus_composer') {
-				setView('main');
-				setCenterOpen(true);
-				requestAnimationFrame(() => composerRef.current?.focus());
+				// Consumed so Fluxer behind does not react, but a
+				// keybind never opens the center panel.
+				if (centerOpen) requestAnimationFrame(() => composerRef.current?.focus());
 				return true;
 			}
 			if (action === 'open_context_menu') {
@@ -1358,6 +1401,10 @@ function DiscordModeScreen() {
 	const threadsByParent = useMemo(() => discordThreadsByParent(visibleChannels), [visibleChannels]);
 	// Chat destination: text/thread, else voice channel's text chat.
 	const chatChannelId = activeDm ? '' : selText || selVoice;
+	// Only this channel's history may paint; a stale list from the
+	// previous channel is treated as not-yet-loaded, never shown.
+	const visibleHistory = historyChannelId === chatChannelId ? history : [];
+	const visibleHistoryError = historyChannelId === chatChannelId ? historyError : null;
 	const chatChannel = visibleChannels.find((channel) => channel.id === chatChannelId);
 	const threadParent = selTextChannel?.kind === 'thread'
 		? visibleChannels.find((channel) => channel.id === selTextChannel.threadParentId) : undefined;
@@ -1392,7 +1439,7 @@ function DiscordModeScreen() {
 					<button type="button" aria-current={selVoice === channel.id ? 'page' : undefined}
 						aria-label={`ボイスチャンネル ${channel.name}${joined ? '（参加中）' : Accessibility.voiceChannelJoinRequiresDoubleClick ? '（ダブルクリックで参加）' : '（クリックで参加）'}${occupants.length > 0 ? `（${occupants.length}人）` : ''}`}
 						className={selVoice === channel.id ? `${styles.channelRow} ${styles.channelActive}` : styles.channelRow}
-						onClick={() => activateVoice(channel.id, 'primary')} onDoubleClick={() => activateVoice(channel.id, 'double')}
+						onClick={() => activateVoice(channel.id, 'primary', 'voice-channel-row')} onDoubleClick={() => activateVoice(channel.id, 'double', 'voice-channel-row')}
 						onContextMenu={(event) => openMenu(event, `ボイスチャンネル ${channel.name}`, [
 							joined
 								? {label: 'ボイスから退出', danger: true, onSelect: leaveVoice}
@@ -1432,7 +1479,7 @@ function DiscordModeScreen() {
 				aria-current={selText === channel.id ? 'page' : undefined}
 				aria-label={`テキストチャンネル ${channel.name}${unread > 0 ? `（未読${unread}件）` : ''}`}
 				className={`${styles.channelRow}${selText === channel.id ? ` ${styles.channelActive}` : ''}${unread > 0 && selText !== channel.id ? ` ${styles.channelUnread}` : ''}`}
-				onClick={() => selectText(channel.id)}
+				onClick={() => selectText(channel.id, 'text-channel-row')}
 				onContextMenu={(event) => openMenu(event, `テキストチャンネル ${channel.name}`, [
 					{label: '開く', onSelect: () => selectText(channel.id)},
 					{label: '履歴を更新', onSelect: () => { selectText(channel.id); void loadHistory(channel.id, true); }},
@@ -1453,7 +1500,7 @@ function DiscordModeScreen() {
 					<button type="button" aria-current={selText === thread.id ? 'page' : undefined}
 						aria-label={`スレッド ${thread.name}${threadUnread > 0 ? `（未読${threadUnread}件）` : ''}`}
 						className={`${styles.threadRow}${selText === thread.id ? ` ${styles.channelActive}` : ''}${threadUnread > 0 && selText !== thread.id ? ` ${styles.channelUnread}` : ''}`}
-						onClick={() => selectText(thread.id)}
+						onClick={() => selectText(thread.id, 'thread-row')}
 						onContextMenu={(event) => openMenu(event, `スレッド ${thread.name}`, [
 							{label: '開く', onSelect: () => selectText(thread.id)},
 							{label: '履歴を更新', onSelect: () => { selectText(thread.id); void loadHistory(thread.id, true); }},
@@ -1561,7 +1608,7 @@ function DiscordModeScreen() {
 						</select>
 					</label>
 					<label className={styles.label}>ボイス
-						<select className={styles.select} value={selVoice} onChange={(event) => { setSelVoice(event.target.value); if (event.target.value) { setSelText(''); setActiveDm(''); } }} data-flx="discord.operation.voice-select">
+						<select className={styles.select} value={selVoice} onChange={(event) => { setSelVoice(event.target.value); selTextRef.current = event.target.value; if (event.target.value) { setSelText(''); setActiveDm(''); } }} data-flx="discord.operation.voice-select">
 							<option value="">—</option>
 							{voiceChannels.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
 						</select>
@@ -2268,7 +2315,7 @@ function DiscordModeScreen() {
 						<Tooltip key={`dm-${m.id}`} text={`${m.displayName}へBot DM`} position="right" data-flx="discord.mode.sidebar.dm-tooltip">
 						<button type="button" aria-label={`${m.displayName}へBot DM${dmUnread > 0 ? `（未読${dmUnread}件）` : ''}`} aria-current={activeDm === m.id ? 'page' : undefined}
 							className={activeDm === m.id ? `${styles.dmRow} ${styles.channelActive}` : styles.dmRow}
-							onClick={() => openDm(m.id)}
+							onClick={() => openDm(m.id, 'dm-row')}
 							onContextMenu={(event) => openMenu(event, m.displayName, [
 								{label: 'DMを開く', onSelect: () => openDm(m.id)},
 								{label: 'モデレーション（設定＞操作）', onSelect: () => { setSelMember(m.id); setSettingsCategory('operation'); setView('settings'); }},
@@ -2357,14 +2404,28 @@ function DiscordModeScreen() {
 						</span>
 					) : null}
 					<span className={styles.note}>{bot?.voiceChannelId ? `${joinedVoiceName} に参加中` : ''}</span>
-					<Tooltip text={centerOpen ? 'チャットを格納' : 'チャットを開く'} data-flx="discord.mode.center-toggle-tooltip">
-					<button type="button" className={`${styles.button} ${styles.centerToggle}`}
+					<span className={styles.historyActions} data-flx="discord.mode.history-actions">
+					{chatChannelId && !activeDm ? (
+						<Tooltip text="このチャンネルの履歴をDiscordから取得し直す" data-flx="discord.mode.history-fetch-tooltip">
+						<button type="button" className={styles.button}
+							disabled={historyLoading}
+							aria-label={historyLoading ? '履歴を取得中' : '履歴を取得'}
+							onClick={() => void loadHistory(chatChannelId, true)} data-flx="discord.mode.history-fetch">
+							{historyLoading ? '履歴取得中…' : visibleHistory.length > 0 ? '履歴を更新' : '履歴を取得'}
+						</button>
+						</Tooltip>
+					) : null}
+					{centerOpen ? (
+					<Tooltip text="チャットを格納" data-flx="discord.mode.center-toggle-tooltip">
+					<button type="button" className={styles.button}
 						aria-expanded={centerOpen} aria-controls="discord-mode-center"
-						aria-label={centerOpen ? 'チャットを格納' : 'チャットを開く'}
-						onClick={() => setCenterOpen((open) => !open)} data-flx="discord.mode.center-toggle">
-						{centerOpen ? '格納' : 'チャットを開く'}
+						aria-label="チャットを格納"
+						onClick={() => setCenterOpen(false)} data-flx="discord.mode.center-toggle">
+						格納
 					</button>
 					</Tooltip>
+					) : null}
+					</span>
 				</div>
 				{message != null && (
 					<p className={message.ok ? styles.ok : styles.error} role="status" data-flx="discord.mode.message">
@@ -2440,12 +2501,31 @@ function DiscordModeScreen() {
 								if (atBottom) setHistoryNewBelow(false);
 							}}
 							data-flx="discord.mode.message-list">
-							{historyLoading && history.length === 0 ? (
+							{bot != null && bot.messageContentEnabled === false && visibleHistory.length > 0 && visibleHistory.every((entry) => entry.content === '') ? (
+								<p className={styles.note} role="status" data-flx="discord.mode.history-intent-note">MessageContent未許可のため本文が空です（Developer Portalで有効化してください）。</p>
+							) : null}
+							{historyLoading && visibleHistory.length === 0 ? (
 								<p className={styles.note} role="status">履歴を読み込み中…</p>
-							) : history.length === 0 ? (
-								<p className={styles.note}>まだメッセージがありません</p>
-							) : history.map((entry, i) => {
-								const previous = history[i - 1];
+							) : visibleHistoryError != null && visibleHistory.length === 0 ? (
+								<p className={styles.error} role="alert" data-flx="discord.mode.history-error">
+									{visibleHistoryError}
+									{' '}
+									<button type="button" className={styles.button} disabled={historyLoading}
+										onClick={() => void loadHistory(chatChannelId, true)} data-flx="discord.mode.history-retry">
+										履歴を再取得
+									</button>
+								</p>
+							) : visibleHistory.length === 0 ? (
+								<p className={styles.note} data-flx="discord.mode.history-empty">
+									まだメッセージがありません
+									{' '}
+									<button type="button" className={styles.button} disabled={historyLoading}
+										onClick={() => void loadHistory(chatChannelId, true)} data-flx="discord.mode.history-fetch-empty">
+										履歴を取得
+									</button>
+								</p>
+							) : visibleHistory.map((entry, i) => {
+								const previous = visibleHistory[i - 1];
 								const day = formatMessageDay(entry.createdAt);
 								const showDay = i === 0 || formatMessageDay(previous!.createdAt) !== day;
 								const grouped = !showDay && previous != null && (previous.authorId ?? previous.author) === (entry.authorId ?? entry.author) && !entry.replyTo
