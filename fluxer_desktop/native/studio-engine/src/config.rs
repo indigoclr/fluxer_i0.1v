@@ -294,6 +294,13 @@ fn parse_builtin(slot: &Value) -> (Option<BuiltinKind>, Option<BuiltinParams>) {
     };
     let params = slot.get("builtinParams");
     let num = |key: &str, fallback: f32| f32_of(params.and_then(|p| p.get(key)), fallback);
+    let opt_num = |key: &str| {
+        params
+            .and_then(|p| p.get(key))
+            .and_then(Value::as_f64)
+            .map(|v| v as f32)
+            .filter(|v| v.is_finite())
+    };
     let boolean = |key: &str, fallback: bool| bool_of(params.and_then(|p| p.get(key)), fallback);
     let parsed = match kind {
         BuiltinKind::Eq => {
@@ -364,7 +371,6 @@ fn parse_builtin(slot: &Value) -> (Option<BuiltinKind>, Option<BuiltinParams>) {
                 GainParams {
                     gain_db: if legacy_limiter { 0.0 } else { num("gainDb", defaults.gain_db) },
                     limiter_enabled: legacy_limiter || boolean("limiterEnabled", defaults.limiter_enabled),
-                    limiter_true_peak: boolean("limiterTruePeak", defaults.limiter_true_peak),
                     limiter_ceiling_db: if legacy_limiter {
                         num("ceilingDb", defaults.limiter_ceiling_db)
                     } else {
@@ -375,10 +381,23 @@ fn parse_builtin(slot: &Value) -> (Option<BuiltinKind>, Option<BuiltinParams>) {
                     } else {
                         num("limiterThresholdDb", defaults.limiter_threshold_db)
                     },
-                    limiter_release_ms: if legacy_limiter {
-                        num("releaseMs", defaults.limiter_release_ms)
+                    // Attack/release are microseconds to 0.
+                    // Legacy release was milliseconds
+                    // (releaseMs / limiterReleaseMs); convert.
+                    // limiterTruePeak is ignored (TP removed).
+                    limiter_attack_us: if legacy_limiter {
+                        0.0
                     } else {
-                        num("limiterReleaseMs", defaults.limiter_release_ms)
+                        num("limiterAttackUs", defaults.limiter_attack_us)
+                    },
+                    limiter_release_us: if legacy_limiter {
+                        opt_num("releaseMs").map_or(defaults.limiter_release_us, |ms| ms * 1000.0)
+                    } else if let Some(us) = opt_num("limiterReleaseUs") {
+                        us
+                    } else if let Some(ms) = opt_num("limiterReleaseMs") {
+                        ms * 1000.0
+                    } else {
+                        defaults.limiter_release_us
                     },
                 }
                 .sanitized(),
@@ -1829,7 +1848,7 @@ mod tests {
                 {"id": "b5", "classId": null, "name": "内蔵ゲイン", "path": "",
                  "enabled": true, "bypassed": false,
                  "builtinKind": "gain",
-                 "builtinParams": {"gainDb": 999, "limiterEnabled": true, "limiterTruePeak": true, "limiterCeilingDb": -2}},
+                 "builtinParams": {"gainDb": 999, "limiterEnabled": true, "limiterTruePeak": true, "limiterCeilingDb": -2, "limiterReleaseMs": 250}},
                 {"id": "v1", "classId": "ABC", "name": "Plug", "path": "C:/x.vst3",
                  "enabled": true, "bypassed": false, "builtinKind": null, "builtinParams": null}
             ]},
@@ -1894,10 +1913,10 @@ mod tests {
         };
         assert_eq!(params.gain_db, 0.0);
         assert!(params.limiter_enabled);
-        assert!(!params.limiter_true_peak);
         assert_eq!(params.limiter_ceiling_db, -2.0);
         assert_eq!(params.limiter_threshold_db, -6.0);
-        assert_eq!(params.limiter_release_ms, 250.0);
+        assert_eq!(params.limiter_attack_us, 0.0);
+        assert_eq!(params.limiter_release_us, 250_000.0);
 
         // Gate: untouched fields
         // keep the shared defaults.
@@ -1913,7 +1932,8 @@ mod tests {
         assert_eq!(params.release_ms, 150.0);
         assert_eq!(params.range_db, -30.0);
 
-        // Gain (with limiter/TP section); +48 dB is the cap and
+        // Gain (limiter section; legacy TP ignored, legacy
+        // limiterReleaseMs converted to us); +48 dB is the cap and
         // the -90 dB floor is the -inf sentinel (see dsp).
         let gain = &config.slots[4];
         assert_eq!(gain.builtin_kind, Some(BuiltinKind::Gain));
@@ -1923,8 +1943,9 @@ mod tests {
         };
         assert_eq!(params.gain_db, 48.0);
         assert!(params.limiter_enabled);
-        assert!(params.limiter_true_peak);
         assert_eq!(params.limiter_ceiling_db, -2.0);
+        assert_eq!(params.limiter_attack_us, 0.0);
+        assert_eq!(params.limiter_release_us, 250_000.0);
 
         // VST3 slot stays a VST3 slot.
         let vst3 = &config.slots[5];
