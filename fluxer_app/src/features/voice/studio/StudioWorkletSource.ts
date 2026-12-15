@@ -16,8 +16,13 @@
  * network chunks arriving at jittered cadence into a
  * zero-standing ring underrun at every chunk boundary. A single
  * underrun does NOT re-arm the full prebuffer (that turned every
- * one-frame network hiccup into 60 ms of silence); only a
- * sustained outage (>100 ms continuous underrun) re-primes.
+ * one-frame network hiccup into a full prebuffer of silence);
+ * only a sustained outage (>60 ms continuous underrun) re-primes,
+ * because after that the ring's standing fill is gone and
+ * realtime-rate input alone never rebuilds it — without
+ * re-priming, every later jitter underruns again (perpetual
+ * choppiness). One bounded rebuffer gap beats unintelligible
+ * speech; a catch-up burst from main refills instantly instead.
  * Standing backlog above target is trimmed gradually (a few
  * frames per render block), never dropped to target in one hole.
  *
@@ -37,7 +42,7 @@ export const STUDIO_WORKLET_FADE_OUT_FRAMES = 128;
 export const STUDIO_WORKLET_FADE_IN_FRAMES = 32;
 export const STUDIO_WORKLET_STATS_INTERVAL_FRAMES = 48000;
 /** Continuous underrun beyond this re-arms the jitter prebuffer. */
-export const STUDIO_WORKLET_REPRIME_UNDERRUN_FRAMES = 4800; // 100 ms
+export const STUDIO_WORKLET_REPRIME_UNDERRUN_FRAMES = 2880; // 60 ms
 /** Max standing-backlog trim per render block (gradual). */
 export const STUDIO_WORKLET_TRIM_FRAMES_PER_BLOCK = 12;
 
