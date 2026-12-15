@@ -148,7 +148,12 @@ const ROUTING_KEYBIND_ACTIONS = new Set([
 // The minimal configuration has a fixed track order
 // (fixed / additional / Bus / Master); track move is not a
 // usable function in any redesign gate and is never displayed.
-const NEVER_VISIBLE_KEYBIND_ACTIONS = new Set(['studio_mixer_track_move']);
+// Priority push-to-talk likewise has no priority effect wired
+// (prioritySpeakerHeld has no consumer; it only behaves as a
+// second plain PTT), so it is not displayed or assignable.
+// Saved assignments for both are preserved and keep working
+// as before; only the display/assignment surface is hidden.
+const NEVER_VISIBLE_KEYBIND_ACTIONS = new Set(['studio_mixer_track_move', 'voice_push_to_talk_priority']);
 
 const PLUGIN_KEYBIND_ACTIONS = new Set([
 	'studio_mixer_insert_bypass',
