@@ -21,6 +21,24 @@ describe('voiceSendMuted activity ownership', () => {
 		expect(agg.state.voiceSendMuted).toBe(false);
 	});
 
+	it('masterSendBlocked is voice-owned and survives Discord mode closing', () => {
+		const agg = new ActivityAggregator();
+		agg.update({source: 'discord', discordSending: true});
+		agg.update({source: 'voice', masterSendBlocked: true});
+		expect(agg.state.masterSendBlocked).toBe(true);
+		expect(agg.state.discordSending).toBe(true);
+		// Closing surfaces / other owners cannot clear the block:
+		// a live Discord send must not resume from the old device.
+		agg.update({source: 'mixer', studioUiVisible: false, masterSendBlocked: false});
+		agg.update({source: 'discord', discordSending: true, masterSendBlocked: false});
+		agg.update({source: 'settings', studioUiVisible: false, masterSendBlocked: false});
+		expect(agg.state.masterSendBlocked).toBe(true);
+		// Resolution/recovery (voice owner) reopens the same send.
+		agg.update({source: 'voice', masterSendBlocked: false});
+		expect(agg.state.masterSendBlocked).toBe(false);
+		expect(agg.state.discordSending).toBe(true);
+	});
+
 	it('live screen-share direct audio with null identity is unknown-system', () => {
 		const agg = new ActivityAggregator();
 		agg.update({source: 'screen', liveSharing: true, screenShareAudioDirect: true, screenShareAudioOutput: null});
