@@ -28,6 +28,8 @@
  * audio signal, routing, gain or buffer sizes.
  */
 
+import {STEREO_BUS_DISPLAY_NAME} from '@fluxer/desktop_ipc/src/DesktopLabels';
+
 export type StudioLatencyPathId = string;
 
 export const STUDIO_LATENCY_PATH_LABELS: Readonly<Record<string, string>> = {
@@ -418,7 +420,7 @@ export function formatStudioLatencyDiagnostics(args: {
 	const mixPlugin =
 		path == null
 			? `補正遅延 未報告・プラグイン申告 最長経路 ${ms2(latency.totalMs)}`
-			: `補正遅延 ${ms1(path.compensationMs)}（追加入力を遅らせて固定チェーンと揃える。固定直行と固定→Bus経由の時間差は表示のみで補正対象外）`;
+			: `補正遅延 ${ms1(path.compensationMs)}（追加入力を遅らせて固定チェーンと揃える。固定直行と固定→${STEREO_BUS_DISPLAY_NAME}経由の時間差は表示のみで補正対象外）`;
 	const lines = [
 		`レイテンシ推定合計（設計値ベース。実測断片は重なるため単純加算不可）: ` +
 			`固定 約${(path?.estimatedVoiceMs ?? latency.totalMs).toFixed(0)}ms / Master OUT 約${(path?.estimatedLiveMs ?? latency.totalMs).toFixed(0)}ms` +
