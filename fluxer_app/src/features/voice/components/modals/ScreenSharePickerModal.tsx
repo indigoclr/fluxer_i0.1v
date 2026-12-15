@@ -1542,6 +1542,12 @@ const ScreenSharePickerModalLoadedContent = observer(
 		pendingSelectionIdRef.current = 'region';
 		setPendingSelectionId('region');
 		setRegionError(null);
+		// Flags this attempt flips, restored on ANY failure path
+		// (start returning false or throwing): a leftover region
+		// flag would crop the next ordinary share, and a leftover
+		// audio-share flag would share audio the user never armed.
+		// Saved region geometry itself is kept.
+		let restoreShareFlags: (() => Promise<void>) | null = null;
 		try {
 			const result = await api.selectScreenRegion();
 			if (!result.ok || result.selection == null) {
@@ -1561,6 +1567,14 @@ const ScreenSharePickerModalLoadedContent = observer(
 			}
 			const regionAudio = planRegionShareAudio(studioProfile?.settings, regionAudioArmed);
 			const previousAudioShareEnabled = studioProfile?.settings?.audioShareEnabled === true;
+			const previousRegionEnabled = studioProfile?.settings?.screenShareRegionEnabled === true;
+			restoreShareFlags = async () => {
+				await patchStudioShareProfile((profile) => {
+					if (!profile.settings) return;
+					profile.settings.audioShareEnabled = previousAudioShareEnabled;
+					profile.settings.screenShareRegionEnabled = previousRegionEnabled;
+				}).catch(() => false);
+			};
 			const patched = await patchStudioShareProfile((profile) => {
 				if (!profile.settings) return;
 				profile.settings.audioShareEnabled = regionAudio.audioShareEnabled;
@@ -1594,18 +1608,16 @@ const ScreenSharePickerModalLoadedContent = observer(
 			if (didSelect) {
 				ModalCommands.pop();
 			} else {
-				// The region video never started: restore the direct
-				// share state instead of leaving audio-only sharing
-				// running (or stopped) behind the user's back.
-				if (regionAudio.audioShareEnabled !== previousAudioShareEnabled) {
-					await patchStudioShareProfile((profile) => {
-						if (profile.settings) profile.settings.audioShareEnabled = previousAudioShareEnabled;
-					}).catch(() => false);
-				}
+				// The region video never started: restore both flags
+				// instead of leaving audio-only sharing running (or
+				// stopped) / the region flag set behind the user.
+				await restoreShareFlags?.();
+				restoreShareFlags = null;
 				setRegionError('範囲共有を開始できませんでした。');
 				setStudioProfile(await loadStudioShareProfile());
 			}
 		} catch (error) {
+			await restoreShareFlags?.().catch(() => undefined);
 			logger.warn('Region drag share failed', {error});
 			setRegionError('範囲指定に失敗しました。');
 		} finally {
