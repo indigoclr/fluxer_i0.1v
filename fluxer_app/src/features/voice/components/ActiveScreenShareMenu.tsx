@@ -3,6 +3,7 @@
 import {Logger} from '@app/features/platform/utils/AppLogger';
 import {MenuGroup} from '@app/features/ui/action_menu/MenuGroup';
 import {MenuItem} from '@app/features/ui/action_menu/MenuItem';
+import * as ToastCommands from '@app/features/ui/commands/ToastCommands';
 import {LazyStreamSettingsMenuContent} from '@app/features/voice/components/LazyVoiceComponents';
 import type {ScreenSharePickerTab} from '@app/features/voice/components/modals/ScreenSharePickerModal';
 import VoiceRuntime from '@app/features/voice/engine/VoiceRuntime';
@@ -35,7 +36,17 @@ export interface ActiveScreenShareMenuProps {
 }
 
 export async function stopActiveScreenShare(): Promise<void> {
-	await VoiceRuntime.engine?.setScreenShareEnabled(false);
+	// Stop goes through the same mutation owner as start/switch
+	// (generation + deadline), so it supersedes a pending start
+	// and a late start cannot overwrite it. Dynamic import
+	// avoids a static cycle with the start flow.
+	const {stopConfiguredScreenShare} = await import(
+		'@app/features/voice/utils/ScreenShareStartFlow'
+	);
+	const stopped = await stopConfiguredScreenShare();
+	if (!stopped) {
+		throw new Error('画面共有を停止できませんでした。共有は続いています。もう一度お試しください。');
+	}
 }
 
 function getSourceSwitcherTab(shareContext: StreamSettingsShareContext): ScreenSharePickerTab {
@@ -85,6 +96,10 @@ export const ActiveScreenShareMenu: React.FC<ActiveScreenShareMenuProps> = ({
 						void stopActiveScreenShare().catch((error) => {
 							if (isScreenShareRollbackIncompleteError(error)) handleScreenShareError(error);
 							logger.error('Failed to stop active screen share', error);
+							ToastCommands.createToast({
+								type: 'error',
+								children: '画面共有を停止できませんでした。共有は続いています。もう一度お試しください。',
+							});
 						});
 					}}
 					data-flx="voice.active-screen-share-menu.stop"
