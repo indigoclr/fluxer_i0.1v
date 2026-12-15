@@ -10,6 +10,7 @@ import {
 	resolveAdditionalOutput,
 	selectMinimalMixer,
 	defaultAdditionalSource,
+	fixedSendAudible,
 	selectedInputWarning,
 } from './MinimalMixer';
 
@@ -351,5 +352,23 @@ describe('selected input warning badge', () => {
 		})).toBe('仮想デバイスは非対応です。');
 		expect(selectedInputWarning({inputKind: 'virtual-device', note: null}))
 			.toContain('非対応');
+	});
+});
+
+describe('fixed send audible warning state', () => {
+	it('only audible when send, fixed strip and Bus1 all pass', () => {
+		const selection = selectMinimalMixer(profile());
+		selection.fixedSend.enabled = true;
+		selection.fixedSend.muted = false;
+		selection.fixedSend.gainDb = -12;
+		expect(fixedSendAudible(selection)).toBe(true);
+		selection.bus.muted = true;
+		expect(fixedSendAudible(selection)).toBe(false);
+		selection.bus.muted = false;
+		selection.fixedStrip.muted = true;
+		expect(fixedSendAudible(selection)).toBe(false);
+		selection.fixedStrip.muted = false;
+		selection.fixedSend.gainDb = -60;
+		expect(fixedSendAudible(selection)).toBe(false);
 	});
 });
