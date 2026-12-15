@@ -121,7 +121,10 @@ the stock Electron build (not a self-built/patched Electron), and
 `BUILD-METADATA.json` next to the executable records the exact
 source commit and the Electron kind. Startup on real hardware with
 the sandbox enabled is not yet verified; a CI headless smoke run is
-not a substitute for that check.
+not a substitute for that check. CI must prove a sandboxed headless
+launch — as shipped, or after installing the bundled AppArmor
+profile as described below — or fail; a `--no-sandbox` launch there
+is diagnostic only and never counts as proof.
 
 If the app does not start:
 
@@ -133,7 +136,8 @@ If the app does not start:
    24.04 restricts unprivileged user namespaces by default. Install
    the bundled AppArmor profile template `fluxer.apparmor.profile`
    (instructions are in that file; the binary path in it must match
-   where you extracted the ZIP), then start the launcher again.
+   where you extracted the ZIP — quote the path if it contains
+   spaces), then start the launcher again.
 4. Only as a one-off diagnostic, you may try
    `./fluxer-launcher.sh --no-sandbox` once to see whether the
    sandbox is the cause. This disables a security boundary, so do
