@@ -37,6 +37,7 @@ import {
 	receiveSpeakerQueuedSamples,
 	setDiscordReceiving,
 	scaleDiscordSendPcm,
+	withDiscordJoinTimeout,
 } from './DiscordBotAdapter';
 
 function guildWithMe(): never {
@@ -436,5 +437,16 @@ describe('discord.js manager cache caps', () => {
 		const voiceLimit = limits.VoiceStateManager as {keepOverLimit: (s: unknown) => boolean};
 		expect(voiceLimit.keepOverLimit({channelId: 'vc1'})).toBe(true);
 		expect(voiceLimit.keepOverLimit({channelId: null})).toBe(false);
+	});
+});
+
+describe('voice join preparation timeout', () => {
+	it('rejects a hung preparation step instead of waiting forever', async () => {
+		await expect(withDiscordJoinTimeout(new Promise<never>(() => undefined), 5)).rejects.toThrow(
+			/timed out/,
+		);
+	});
+	it('passes through a step that completes in time', async () => {
+		await expect(withDiscordJoinTimeout(Promise.resolve(42), 1000)).resolves.toBe(42);
 	});
 });
