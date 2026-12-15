@@ -20,7 +20,11 @@ const logger = createChildLogger('DiscordBotAdapter');
 // Before: every guild open = channels+members+overview REST (overview
 // serial roles/events/webhooks/invites). After: repeat opens within TTL
 // = 0 REST; stale opens return instantly with 1 background refresh.
-const discordCache = new SwrCache<DiscordActionResult<never>>();
+// LRU-capped (256) with pins: guild list, joined-voice guild/
+// channel and unread-notification locations are never evicted
+// (isDiscordCacheKeyPinned below). The unread map itself lives in
+// the renderer and is never capped.
+const discordCache = new SwrCache<DiscordActionResult<never>>(Date.now, 256, isDiscordCacheKeyPinned);
 /**
  * Member roster (the REST-paginated part) cached separately from the
  * voice/presence overlay, which is read live from the gateway cache
@@ -30,7 +34,7 @@ const discordCache = new SwrCache<DiscordActionResult<never>>();
  * Roster changes (member add/remove/update, own moderation actions)
  * invalidate this; voice/presence changes need no invalidation.
  */
-const memberRosterCache = new SwrCache<DiscordActionResult<{rawMembers: Array<RawGuildMember> | null}>>();
+const memberRosterCache = new SwrCache<DiscordActionResult<{rawMembers: Array<RawGuildMember> | null}>>(Date.now, 64, isDiscordCacheKeyPinned);
 export function invalidateMembers(guildId: string): void {
 	// Roster only: voice/presence overlay is read live per listing.
 	memberRosterCache.invalidate(`members:${guildId}`);
@@ -55,8 +59,12 @@ let prefetchTimer: ReturnType<typeof setTimeout> | null = null;
  * old global 2s throttle that silently dropped every guild but the
  * first; the SWR cache dedupes repeats.
  */
+const PREFETCH_QUEUE_CAP = 64;
 export function prefetchDiscordGuild(guildId:string):void{
   if (!guildId || prefetchQueued.has(guildId)) return;
+  // Bounded: prefetch is best-effort warming, never a backlog
+  // that grows with every guild ever mentioned.
+  if (prefetchQueued.size >= PREFETCH_QUEUE_CAP) return;
   prefetchQueued.add(guildId);
   const run = (): void => {
     prefetchTimer = null;
@@ -828,11 +836,34 @@ function receiveTick(): void {
 	}
 }
 
-/** Queue one decoded packet (any frame size) for paced mixing. */
+function ensureReceiveTick(): void {
+	if (receiveTickTimer == null && receiveSpeakers.size > 0) {
+		receiveNextTickAtMs = Date.now() + RECEIVE_TICK_MS;
+		receiveTickTimer = setInterval(receiveTick, RECEIVE_TICK_MS);
+	}
+}
+
+/** Hard cap on simultaneous receive timelines (voice participants
+ * are far below this; the cap only stops unbounded growth from
+ * SSRC/user churn). Oldest timeline is evicted first. */
+export const RECEIVE_MAX_SPEAKERS = 128;
+
+/** Queue one decoded packet (any frame size) for paced mixing.
+ * The per-speaker queue is bounded (drop-oldest at
+ * RECEIVE_QUEUE_CAP_FRAMES) so a stalled tick cannot accumulate
+ * unbounded audio. */
 export function queueReceivedPcm(userId: string, samples: Float32Array): void {
 	let speaker = receiveSpeakers.get(userId);
 	if (speaker == null) {
+		while (receiveSpeakers.size >= RECEIVE_MAX_SPEAKERS) {
+			const oldest = receiveSpeakers.keys().next().value as string;
+			receiveSpeakers.delete(oldest);
+		}
 		speaker = {buffer: new Float32Array(0), lastFrame: null, missingTicks: 0};
+		receiveSpeakers.set(userId, speaker);
+	} else {
+		// LRU touch: actively speaking users are evicted last.
+		receiveSpeakers.delete(userId);
 		receiveSpeakers.set(userId, speaker);
 	}
 	const joined = new Float32Array(speaker.buffer.length + samples.length);
@@ -841,15 +872,55 @@ export function queueReceivedPcm(userId: string, samples: Float32Array): void {
 	const capSamples = RECEIVE_QUEUE_CAP_FRAMES * RECEIVE_FRAME_FRAMES * 2;
 	speaker.buffer = joined.length > capSamples ? joined.slice(joined.length - capSamples) : joined;
 	speaker.missingTicks = 0;
-	if (receiveTickTimer == null) {
-		receiveNextTickAtMs = Date.now() + RECEIVE_TICK_MS;
-		receiveTickTimer = setInterval(receiveTick, RECEIVE_TICK_MS);
-	}
+	ensureReceiveTick();
 }
 
-/** Drop one speaker's receive timeline (stream end/error). */
-function dropReceiveSpeaker(userId: string): void {
-	receiveSpeakers.delete(userId);
+/** Queued (not yet played) samples for one speaker; diagnostics/tests. */
+export function receiveSpeakerQueuedSamples(userId: string): number {
+	return receiveSpeakers.get(userId)?.buffer.length ?? 0;
+}
+
+/** Consecutive stream failures per user (resubscribe backoff). */
+const receiveStreamFailures = new Map<string, number>();
+
+/** Resubscribe delay after the n-th consecutive stream failure:
+ * 50 ms first (decrypt ratchet usually recovers at once), then
+ * exponential backoff capped at 5 s so a persistent failure
+ * cannot spin, but recovery is never abandoned while receiving. */
+export function receiveResubscribeDelayMs(consecutiveFailures: number): number {
+	if (!Number.isFinite(consecutiveFailures) || consecutiveFailures <= 1) return 50;
+	return Math.min(5000, 50 * 2 ** Math.min(7, Math.floor(consecutiveFailures) - 1));
+}
+
+/**
+ * A receive stream error/end must not discard the speaker's
+ * queued audio or kill playback: the queue and last frame stay,
+ * the pacing tick plays the queue out, then PLC/fade + silence
+ * tail (mixOneReceiveFrame) bridges until the resubscribed
+ * stream delivers again. Returns the resubscribe delay for an
+ * error (null for a clean end / when not receiving).
+ */
+export function noteReceiveStreamFailure(userId: string, isError: boolean): number | null {
+	ensureReceiveTick();
+	if (!isError) return null;
+	const failures = (receiveStreamFailures.get(userId) ?? 0) + 1;
+	if (!receiveStreamFailures.has(userId)) pruneBoundedMap(receiveStreamFailures, RECEIVE_USER_MAP_CAP);
+	receiveStreamFailures.set(userId, failures);
+	return receiving ? receiveResubscribeDelayMs(failures) : null;
+}
+
+/** Real decoded data resets the failure backoff. */
+export function noteReceiveStreamData(userId: string): void {
+	receiveStreamFailures.delete(userId);
+}
+
+/** Drop oldest entries until a per-user bookkeeping map fits. */
+export const RECEIVE_USER_MAP_CAP = 256;
+function pruneBoundedMap<K, V>(map: Map<K, V>, cap: number): void {
+	while (map.size >= cap) {
+		const oldest = map.keys().next().value as K;
+		map.delete(oldest);
+	}
 }
 
 /**
@@ -1020,6 +1091,7 @@ function clearReceiveReorder(): void {
 	pendingPlcByUser.clear();
 	lastReceiveDataAtMs.clear();
 	lastReceiveResubscribeAtMs.clear();
+	receiveStreamFailures.clear();
 }
 
 /**
@@ -1044,6 +1116,7 @@ function installReceiveReorder(receiver: VoiceReceiverLike | undefined): void {
 			try {
 				const userId = receiver.ssrcMap?.get(ssrc)?.userId;
 				if (userId != null) {
+					if (!pendingPlcByUser.has(userId)) pruneBoundedMap(pendingPlcByUser, RECEIVE_USER_MAP_CAP);
 					const pending = pendingPlcByUser.get(userId);
 					pendingPlcByUser.set(userId, {
 						frames: Math.min(
@@ -1071,6 +1144,14 @@ function installReceiveReorder(receiver: VoiceReceiverLike | undefined): void {
 			const ssrc = msg.readUInt32BE(8);
 			let entry = reorderBySsrc.get(ssrc);
 			if (entry == null) {
+				// Bounded by SSRC churn: evict the oldest entry
+				// (its buffered packets are at most 500 ms old).
+				while (reorderBySsrc.size >= RECEIVE_USER_MAP_CAP) {
+					const oldest = reorderBySsrc.keys().next().value as number;
+					const evicted = reorderBySsrc.get(oldest);
+					if (evicted?.timer != null) clearTimeout(evicted.timer);
+					reorderBySsrc.delete(oldest);
+				}
 				entry = {buffer: new RtpReorderBuffer(), timer: null};
 				reorderBySsrc.set(ssrc, entry);
 			}
@@ -1135,6 +1216,30 @@ function resetSending(): void {
 }
 const recentNotifications: Array<DiscordNotification> = [];
 let notificationSeq = 0;
+
+/**
+ * SWR pin rule: the guild list, the joined-voice guild/channel,
+ * and every location with a recent (potentially unread)
+ * notification keep their cache entries under LRU pressure, so
+ * opening a badged target never pays a cold REST round-trip and
+ * voice occupants/history stay warm. Pins are bounded by the
+ * 50-entry notification history plus the one voice location.
+ */
+function isDiscordCacheKeyPinned(key: string): boolean {
+	if (key === 'guilds') return true;
+	const guildScoped = (guildId: string | null): boolean =>
+		guildId != null &&
+		(key === `channels:${guildId}` ||
+			key === `members:${guildId}` ||
+			key.startsWith(`overview:${guildId}:`));
+	if (guildScoped(voiceGuildId)) return true;
+	if (voiceChannelId != null && key.startsWith(`messages:${voiceChannelId}:`)) return true;
+	for (const notice of recentNotifications) {
+		if (guildScoped(notice.guildId)) return true;
+		if (notice.channelId != null && key.startsWith(`messages:${notice.channelId}:`)) return true;
+	}
+	return false;
+}
 
 /** Renderer notification bridge (StudioIpc broadcasts to all windows). */
 export function setDiscordNotificationSink(
@@ -1457,6 +1562,61 @@ function isSnowflake(value: unknown): value is string {
 	return typeof value === 'string' && /^\d{17,20}$/.test(value.trim());
 }
 
+/**
+ * discord.js manager cache caps. By default only MessageManager
+ * is capped (200/channel, unbounded channels); members, users,
+ * reactions, presences and voice states grow for the whole
+ * session. Every manager this adapter reads is capped here;
+ * keepOverLimit pins the Bot itself and anyone in voice so
+ * occupants/permissions never vanish under pressure. Structural
+ * managers discord.js does not allow limiting (guilds, channels,
+ * roles) are bounded by Discord itself (joined guilds, 500
+ * channels / 250 roles per guild). Emoji/sticker caps sit above
+ * Discord's own per-guild maxima so listings stay complete.
+ */
+export function discordManagerCacheLimits(): Record<string, unknown> {
+	const selfOrInVoice = (member: {
+		id?: string;
+		client?: {user?: {id?: string} | null};
+		voice?: {channelId?: string | null};
+	}): boolean =>
+		member.id != null &&
+		(member.id === member.client?.user?.id || member.voice?.channelId != null);
+	return {
+		MessageManager: 50,
+		GuildMessageManager: 50,
+		DMMessageManager: 50,
+		GuildMemberManager: {maxSize: 1000, keepOverLimit: selfOrInVoice},
+		UserManager: {
+			maxSize: 1000,
+			keepOverLimit: (user: {id?: string; client?: {user?: {id?: string} | null}}) =>
+				user.id != null && user.id === user.client?.user?.id,
+		},
+		VoiceStateManager: {
+			maxSize: 1000,
+			keepOverLimit: (state: {channelId?: string | null}) => state.channelId != null,
+		},
+		PresenceManager: 500,
+		ReactionManager: 20,
+		ReactionUserManager: 100,
+		ThreadManager: 500,
+		GuildTextThreadManager: 500,
+		GuildForumThreadManager: 200,
+		ThreadMemberManager: 200,
+		GuildEmojiManager: 600,
+		BaseGuildEmojiManager: 600,
+		ApplicationEmojiManager: 100,
+		GuildStickerManager: 100,
+		GuildInviteManager: 100,
+		GuildScheduledEventManager: 100,
+		StageInstanceManager: 50,
+		GuildBanManager: 0,
+		ApplicationCommandManager: 0,
+		AutoModerationRuleManager: 0,
+		EntitlementManager: 0,
+	};
+}
+
 /** Explicit user action: log the bot in (does not join voice or send anything). */
 export function loginDiscordBot(): Promise<DiscordActionResult<DiscordBotState>> {
 	if (client != null) return Promise.resolve({ok: true, data: getDiscordBotState()});
@@ -1478,6 +1638,10 @@ async function loginDiscordBotOnce(generation: number): Promise<DiscordActionRes
 		const discordJs = (await import(/* @vite-ignore */ 'discord.js')) as Record<string, unknown>;
 		voiceLib = (await import(/* @vite-ignore */ '@discordjs/voice')) as Record<string, unknown>;
 		const Client = discordJs.Client as new (options: unknown) => ClientLike;
+		const Options = discordJs.Options as
+			| {cacheWithLimits?: (settings: Record<string, unknown>) => unknown;
+				DefaultSweeperSettings?: Record<string, unknown>}
+			| undefined;
 		// Partials.Channel lets DM channels (uncached) emit messageCreate.
 		const partials = discordJs.Partials as {Channel?: unknown} | undefined;
 		let next: ClientLike | null = null;
@@ -1487,6 +1651,18 @@ async function loginDiscordBotOnce(generation: number): Promise<DiscordActionRes
 				partials: partials?.Channel != null ? [partials.Channel] : [],
 				// Fixed invisible from the very first Gateway identify.
 				presence: {...DISCORD_PRESENCE, activities: []},
+				// Entry-capped manager caches + lifetime sweeping
+				// (messages/invites expire; archived threads keep
+				// the library default). Shape-guarded: a library
+				// without Options falls back to its defaults.
+				...(typeof Options?.cacheWithLimits === 'function'
+					? {makeCache: Options.cacheWithLimits(discordManagerCacheLimits())}
+					: {}),
+				sweepers: {
+					...(Options?.DefaultSweeperSettings ?? {}),
+					messages: {interval: 900, lifetime: 3600},
+					invites: {interval: 3600, lifetime: 86400},
+				},
 			});
 			registerGatewayHandlers(candidate);
 			try {
@@ -2316,8 +2492,11 @@ export async function joinDiscordVoice(
 					}
 				}
 				userStream.on('data', (chunk: Buffer) => {
+					if (receiveStreams.get(userId) !== userStream) return;
 					receivedBytes += chunk.length;
 					receivedPackets += 1;
+					noteReceiveStreamData(userId);
+					pruneBoundedMap(lastReceiveDataAtMs, RECEIVE_USER_MAP_CAP);
 					lastReceiveDataAtMs.set(userId, Date.now());
 					if (decoder == null || receivePcmSink == null) return;
 					try {
@@ -2366,40 +2545,43 @@ export async function joinDiscordVoice(
 				});
 				// An 'error' event without a listener throws in the
 				// main process; a decrypt/stream failure must only
-				// end this speaker's subscription.
-				userStream.on('error', () => {
-					decodeErrors += 1;
+				// end this speaker's subscription. Identity guards:
+				// a stale stream's late error/end must not delete
+				// the resubscribed stream/decoder that replaced it.
+				const releaseStream = (): boolean => {
+					if (receiveStreams.get(userId) !== userStream) return false;
 					receiveStreams.delete(userId);
-					dropReceiveSpeaker(userId);
-					const held = receiveDecoders.get(userId);
-					if (held != null) {
+					if (decoder != null && receiveDecoders.get(userId) === decoder) {
 						receiveDecoders.delete(userId);
-						try { held.delete(); } catch { /* already gone */ }
+						try { decoder.delete(); } catch { /* already gone */ }
 					}
-					// The library destroys this stream on a decrypt
-					// failure (WAN reorder/DAVE epoch). Previously
-					// receive then stayed dead until the speaker
-					// paused >100 ms and speaking-start refired.
-					// Resubscribe promptly for an active speaker
-					// (rate-limited so a persistent failure cannot
-					// spin); the next packets usually decrypt fine
-					// once the ratchet has advanced.
-					const now = Date.now();
-					const lastData = lastReceiveDataAtMs.get(userId) ?? 0;
-					const lastRetry = lastReceiveResubscribeAtMs.get(userId) ?? 0;
-					if (receiving && now - lastData < 2000 && now - lastRetry >= 500) {
-						lastReceiveResubscribeAtMs.set(userId, now);
-						setTimeout(() => subscribeReceiveUser?.(userId), 50).unref?.();
+					return true;
+				};
+				userStream.on('error', () => {
+					if (!releaseStream()) return;
+					decodeErrors += 1;
+					// Keep the queued audio + last frame: playback
+					// drains the queue, then PLC/fade + silence
+					// bridges the gap instead of a compressed hole
+					// that underruns/reprebuffers the worklet. The
+					// library destroys this stream on a decrypt
+					// failure (WAN reorder/DAVE epoch); resubscribe
+					// with backoff while receiving — speaking-start
+					// does not refire for a continuously speaking
+					// user, and gating on recent data abandoned
+					// recovery exactly when decrypt kept failing.
+					const delay = noteReceiveStreamFailure(userId, true);
+					if (delay != null) {
+						pruneBoundedMap(lastReceiveResubscribeAtMs, RECEIVE_USER_MAP_CAP);
+						lastReceiveResubscribeAtMs.set(userId, Date.now());
+						setTimeout(() => subscribeReceiveUser?.(userId), delay).unref?.();
 					}
 				});
 				userStream.on('end', () => {
-					receiveStreams.delete(userId);
-					dropReceiveSpeaker(userId);
-					const held = receiveDecoders.get(userId);
-					if (held != null) {
-						receiveDecoders.delete(userId);
-						try { held.delete(); } catch { /* already gone */ }
-					}
+					if (!releaseStream()) return;
+					// Clean end (silence timeout): same queue/PLC
+					// retention; next speaking-start resubscribes.
+					noteReceiveStreamFailure(userId, false);
 				});
 			} catch {
 				// A failed per-user stream must not drop the voice connection.
