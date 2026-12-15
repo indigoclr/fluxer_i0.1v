@@ -119,7 +119,6 @@ const SHARED_RULES = {
 		unclaimed: TierDenialErrors.UNCLAIMED_ACCOUNT_CANNOT_CREATE_GUILDS,
 		unverified: TierDenialErrors.GUILD_CREATION_EMAIL_VERIFICATION_REQUIRED,
 	},
-	[TierGatedActions.GIFT_REDEEM]: {unclaimed: TierDenialErrors.ACCOUNT_VERIFICATION_REQUIRED, unverified: null},
 	[TierGatedActions.REPORT]: {
 		unclaimed: TierDenialErrors.UNCLAIMED_ACCOUNT_CANNOT_SUBMIT_REPORTS,
 		unverified: TierDenialErrors.REPORT_EMAIL_VERIFICATION_REQUIRED,
