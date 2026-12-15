@@ -22,7 +22,6 @@ import {
 	MAX_BLACKLIST_ENTRIES,
 	MAX_BUSES,
 	MAX_MIXER_INPUTS,
-	MAX_MIXER_PRESETS,
 	MAX_PLUGIN_STATE_BASE64_CHARS,
 	MAX_ROUTES,
 	MAX_SOURCES,
@@ -69,6 +68,36 @@ describe('closed-record normalization', () => {
 		// Abolished presets: saved data preserved exactly, unwired.
 		expect(migrated.settings.mixerPresets?.[0]).toEqual({name: 'p', stripsJson: '[]', bogusKey: 7});
 		expect(migrated.voiceFx.vst3Slots[0]).not.toHaveProperty('bogusKey');
+	});
+
+	it('standardMicSync proof survives closed-record normalization; malformed proof is dropped to null', () => {
+		const proof = {standardDeviceId: 'browser-1', studioDeviceId: 'wasapi-1', groupId: 'group-1'};
+		const migrated = migrateStudioProfile(rawProfile((raw) => {
+			raw.voiceFx.inputDeviceId = 'wasapi-1';
+			raw.voiceFx.standardMicSync = {...proof, bogusKey: 9};
+		}));
+		expect(migrated.voiceFx.standardMicSync).toEqual(proof);
+		const malformed = migrateStudioProfile(rawProfile((raw) => {
+			raw.voiceFx.standardMicSync = {standardDeviceId: '', studioDeviceId: 'wasapi-1', groupId: 3};
+		}));
+		expect(malformed.voiceFx.standardMicSync).toBeNull();
+		const absent = migrateStudioProfile(rawProfile(() => undefined));
+		expect(absent.voiceFx).not.toHaveProperty('standardMicSync');
+		// A proof naming a different studio device than the
+		// current voiceFx.inputDeviceId is stale evidence
+		// (device changed without rewriting the proof, e.g. a
+		// mixer pick or a stale-draft whole save): dropped to
+		// null so no passive verification can fall back on it.
+		const stale = migrateStudioProfile(rawProfile((raw) => {
+			raw.voiceFx.inputDeviceId = 'wasapi-2';
+			raw.voiceFx.standardMicSync = proof;
+		}));
+		expect(stale.voiceFx.standardMicSync).toBeNull();
+		const unset = migrateStudioProfile(rawProfile((raw) => {
+			raw.voiceFx.inputDeviceId = null;
+			raw.voiceFx.standardMicSync = proof;
+		}));
+		expect(unset.voiceFx.standardMicSync).toBeNull();
 	});
 
 	it('multiple saved mains normalize to one; extras demoted and disabled', () => {
@@ -141,7 +170,7 @@ describe('caps warn and clamp consistently', () => {
 				raw.vst3CrashStrikes = Object.fromEntries(
 					raw.vst3Blacklist.map((key: string) => [key, 2]),
 				);
-				raw.settings.mixerPresets = Array.from({length: MAX_MIXER_PRESETS + 5}, (_, i) => ({
+				raw.settings.mixerPresets = Array.from({length: 69}, (_, i) => ({
 					name: `p${i}`, stripsJson: '[]',
 				}));
 			}));
@@ -154,7 +183,8 @@ describe('caps warn and clamp consistently', () => {
 			expect(migrated.routes.length).toBeLessThanOrEqual(MAX_ROUTES);
 			expect(migrated.vst3Blacklist).toHaveLength(MAX_BLACKLIST_ENTRIES);
 			// Saved presets are never truncated.
-		expect(migrated.settings.mixerPresets).toHaveLength(MAX_MIXER_PRESETS + 5);
+		// 69 exceeds the abolished preset cap: saved data is never truncated.
+		expect(migrated.settings.mixerPresets).toHaveLength(69);
 			expect(warn).toHaveBeenCalled();
 		} finally {
 			warn.mockRestore();
