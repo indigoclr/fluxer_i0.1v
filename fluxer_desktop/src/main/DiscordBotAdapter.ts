@@ -1241,6 +1241,20 @@ function resetSending(): void {
 }
 const recentNotifications: Array<DiscordNotification> = [];
 let notificationSeq = 0;
+/**
+ * Notifications master switch (profile setting, wired by
+ * StudioIpc). While OFF nothing accumulates and nothing is
+ * delivered, so the OFF period can never revive as history
+ * when notifications are turned back ON.
+ */
+let discordNotificationsEnabled = true;
+export function setDiscordNotificationsEnabled(enabled: boolean): void {
+	discordNotificationsEnabled = enabled;
+	if (!enabled) recentNotifications.length = 0;
+}
+export function discordNotificationsAreEnabled(): boolean {
+	return discordNotificationsEnabled;
+}
 
 /**
  * SWR pin rule: the guild list, the joined-voice guild/channel,
@@ -1278,6 +1292,7 @@ export function getDiscordNotifications(): Array<DiscordNotification> {
 }
 
 function emitNotification(notification: Omit<DiscordNotification, 'id' | 'createdAt'>): void {
+	if (!discordNotificationsEnabled) return;
 	notificationSeq += 1;
 	const full: DiscordNotification = {
 		...notification,
@@ -1939,8 +1954,8 @@ export async function validateDiscordToken(): Promise<
 }
 
 
-export async function listDiscordGuilds(){return cached('guilds',30_000,()=>listDiscordGuildsUncached());}
-export async function listDiscordChannels(guildId:unknown){return cached(`channels:${String(guildId)}`,60_000,()=>listDiscordChannelsUncached(guildId));}
+export async function listDiscordGuilds(){return cached('guilds',10_000,()=>listDiscordGuildsUncached());}
+export async function listDiscordChannels(guildId:unknown){return cached(`channels:${String(guildId)}`,10_000,()=>listDiscordChannelsUncached(guildId));}
 export async function listDiscordMembers(guildId:unknown){return listDiscordMembersWithOverlay(guildId);}
 /** Message-history limit normalized once (1-50, default 20) so
  * equivalent limits share one cache key and junk limits cannot
@@ -1956,7 +1971,7 @@ export async function listDiscordMessages(channelId:unknown,limit:unknown,force=
   if(force===true) discordCache.invalidate(`messages:${String(channelId)}:`);
   return cached(`messages:${String(channelId)}:${capped}`,10_000,()=>listDiscordMessagesUncached(channelId,capped));
 }
-export async function getDiscordGuildOverview(guildId:unknown,full=false){return cached(`overview:${String(guildId)}:${full?'full':'core'}`,60_000,()=>getDiscordGuildOverviewUncached(guildId,full));}
+export async function getDiscordGuildOverview(guildId:unknown,full=false){return cached(`overview:${String(guildId)}:${full?'full':'core'}`,10_000,()=>getDiscordGuildOverviewUncached(guildId,full));}
 
 /** Guilds (servers) the bot has been invited to. Read-only. */
 async function listDiscordGuildsUncached(): Promise<DiscordActionResult<Array<DiscordGuildInfo>>> {
