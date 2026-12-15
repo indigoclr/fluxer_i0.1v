@@ -447,7 +447,7 @@ describe('built-in insert plugins (EQ / compressor / gate / gain+limiter)', () =
 		);
 		expect(BUILTIN_PLUGIN_DEFS.gate.label).toBe('内蔵ゲート');
 		expect(isBuiltinSlot(gate)).toBe(true);
-		// Gain: -inf to +48 dB, 0 dB default, limiter+TP off.
+		// Gain: -inf to +48 dB, 0 dB default, limiter off, attack 0us.
 		const gain = createBuiltinSlot('gain', 'gain-1');
 		expect(gain).toMatchObject({
 			id: 'gain-1',
@@ -459,8 +459,9 @@ describe('built-in insert plugins (EQ / compressor / gate / gain+limiter)', () =
 			stateBase64: null,
 			builtinKind: 'gain',
 		});
-		expect(gain.builtinParams).toEqual({gainDb: 0, limiterEnabled: false, limiterTruePeak: false, limiterCeilingDb: -1, limiterThresholdDb: -3, limiterReleaseMs: 100});
-		expect(BUILTIN_PLUGIN_DEFS.gain.description).toContain('TPトゥルーピーク');
+		expect(gain.builtinParams).toEqual({gainDb: 0, limiterEnabled: false, limiterCeilingDb: -1, limiterThresholdDb: -3, limiterAttackUs: 0, limiterReleaseUs: 100000});
+		expect(BUILTIN_PLUGIN_DEFS.gain.description).toContain('アタック・リリース0μs〜');
+		expect(BUILTIN_PLUGIN_DEFS.gain.description).not.toContain('トゥルーピーク');
 		expect(BUILTIN_PLUGIN_DEFS.gain.label).toBe('内蔵ゲイン');
 		expect(isBuiltinSlot(gain)).toBe(true);
 		for (const def of Object.values(BUILTIN_PLUGIN_DEFS)) {
@@ -520,10 +521,17 @@ describe('built-in insert plugins (EQ / compressor / gate / gain+limiter)', () =
 			limiterTruePeak: true,
 			limiterCeilingDb: 3,
 			limiterThresholdDb: -99,
+			limiterAttackUs: 999999,
 			limiterReleaseMs: 99999,
 			upwardMaxBoostDb: 18,
 		});
-		expect(gainLim).toEqual({gainDb: 12, limiterEnabled: true, limiterTruePeak: true, limiterCeilingDb: 0, limiterThresholdDb: -24, limiterReleaseMs: 1000});
+		expect(gainLim).toEqual({gainDb: 12, limiterEnabled: true, limiterCeilingDb: 0, limiterThresholdDb: -24, limiterAttackUs: 100000, limiterReleaseUs: 1000000});
+		expect(gainLim).not.toHaveProperty('limiterTruePeak');
+		expect(gainLim).not.toHaveProperty('limiterReleaseMs');
+		// Legacy ms release converts to us; 0us attack/release kept.
+		expect(normalizeBuiltinParams('gain', {limiterReleaseMs: 250}).limiterReleaseUs).toBe(250000);
+		expect(normalizeBuiltinParams('gain', {limiterAttackUs: 0, limiterReleaseUs: 0})).toMatchObject({limiterAttackUs: 0, limiterReleaseUs: 0});
+		expect(normalizeBuiltinParams('gain', {limiterAttackUs: -1, limiterReleaseUs: -1})).toMatchObject({limiterAttackUs: 0, limiterReleaseUs: 0});
 		expect(gainLim).not.toHaveProperty('upwardMaxBoostDb');
 		expect(normalizeBuiltinParams('eq', undefined)).toEqual(DEFAULT_BUILTIN_PARAMS.eq);
 
@@ -712,10 +720,10 @@ describe('built-in insert plugins (EQ / compressor / gate / gain+limiter)', () =
 		expect(limiter!.builtinParams).toEqual({
 			gainDb: 0,
 			limiterEnabled: true,
-			limiterTruePeak: false,
 			limiterCeilingDb: -2,
 			limiterThresholdDb: -6,
-			limiterReleaseMs: 250,
+			limiterAttackUs: 0,
+			limiterReleaseUs: 250000,
 		});
 		expect(vst).toMatchObject({path: '/plugins/External.vst3', classId: 'XYZ'});
 		// Unknown kind: slot kept, kind dropped to null, params removed.
