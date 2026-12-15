@@ -899,7 +899,7 @@ export class StudioEngine {
 		if (!isPluginGateOpen()) {
 			// Plugin invocation is Gate 3: hidden UI must not be
 			// reachable through stale state or direct IPC, and
-			// must not spawn/hold the engine in Gate 1.
+			// must not spawn/hold the engine before Gate 3.
 			return {ok: false, error: 'プラグイン呼び出しは現在の門では表示されていません。'};
 		}
 		if (profile != null) this.profile = profile;
@@ -1070,8 +1070,9 @@ export class StudioEngine {
 			);
 		// Only the current gate's wired surface reaches the
 		// engine; saved later-gate assignments stay in the
-		// profile but cannot sound while hidden (Gate 1:
-		// fixed track -> Master OUT + direct audio share).
+		// profile but cannot sound while hidden (Gate 2:
+		// minimal fixed/additional/Bus -> Master OUT + direct
+		// audio share).
 		const runtimeProfile = projectRuntimeProfile(this.profile);
 		const profileForEngine = {
 			...runtimeProfile,
