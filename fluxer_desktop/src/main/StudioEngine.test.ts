@@ -153,6 +153,89 @@ describe('parseEngineEvent editor diagnostics', () => {
 		});
 	});
 
+	it('parses fixed-capture stall proof, distinct from silence', () => {
+		expect(
+			parseEngineEvent(
+				JSON.stringify({
+					type: 'silence-warning',
+					source: 'voice-mic',
+					silent: true,
+					kind: 'capture-stalled',
+					framesCaptured: 123456,
+					lastFrameAgeMs: 1505,
+					message: 'stalled',
+				}),
+			),
+		).toEqual({
+			type: 'silence-warning',
+			source: 'voice-mic',
+			silent: true,
+			message: 'stalled',
+			kind: 'capture-stalled',
+			framesCaptured: 123456,
+			lastFrameAgeMs: 1505,
+		});
+	});
+
+	it('parses suppression-state proof and drops bad source ids', () => {
+		expect(
+			parseEngineEvent(
+				JSON.stringify({
+					type: 'suppression-state',
+					screenShareDirect: true,
+					audioShareWanted: true,
+					audioShareDirectLive: false,
+					audioShareSuppressed: true,
+					suppressedSourceIds: ['input-1', '', 42],
+					suppressedPeakDb: -12.5,
+					suppressedRoutes: 1,
+				}),
+			),
+		).toEqual({
+			type: 'suppression-state',
+			screenShareDirect: true,
+			audioShareWanted: true,
+			audioShareDirectLive: false,
+			audioShareSuppressed: true,
+			suppressedSourceIds: ['input-1'],
+			suppressedPeakDb: -12.5,
+			suppressedRoutes: 1,
+		});
+	});
+
+	it('parses capture/suppression proof counters in latency-diagnostics', () => {
+		const event = parseEngineEvent(
+			JSON.stringify({
+				type: 'latency-diagnostics',
+				tickLateMs: 1,
+				captureRingMs: 2,
+				captureRingMicMs: 2,
+				captureRingInputMs: 0,
+				engineProcessMsMax: 1,
+				fixedCaptureFrames: 999,
+				fixedCaptureAgeMs: 12,
+				fixedCaptureStalled: false,
+				shareCaptureFrames: 555,
+				shareCaptureAgeMs: null,
+				suppressedPeakDb: -20,
+				suppressedRoutes: 1,
+				screenShareDirect: true,
+				audioShareDirectLive: false,
+				audioShareSuppressed: true,
+			}),
+		);
+		expect(event).toMatchObject({
+			type: 'latency-diagnostics',
+			fixedCaptureFrames: 999,
+			fixedCaptureAgeMs: 12,
+			fixedCaptureStalled: false,
+			shareCaptureFrames: 555,
+			shareCaptureAgeMs: null,
+			suppressedPeakDb: -20,
+			audioShareSuppressed: true,
+		});
+	});
+
 	it('keeps slotId on plain error events when present', () => {
 		expect(parseEngineEvent(JSON.stringify({type: 'error', slotId: 's', message: 'm'}))).toEqual({
 			type: 'error',
@@ -274,6 +357,12 @@ if (mode === 'error-recover') {
 	setTimeout(() => emit({type: 'error', source: 'input-1', message: 'self-capture warning'}), 50);
 	setTimeout(() => emit({type: 'capture-recovered', source: 'input-1'}), 400);
 }
+if (mode === 'fixed-error-recover') {
+	// Old device fails, then the rebuilt capture (device
+	// change) announces recovery on its first healthy packet.
+	setTimeout(() => emit({type: 'error', source: 'voice-mic', message: "capture 'voice-mic' failed (stage=open)"}), 50);
+	setTimeout(() => emit({type: 'capture-recovered', source: 'voice-mic'}), 500);
+}
 let buffer = '';
 process.stdin.on('data', (chunk) => {
 	buffer += chunk.toString('utf8');
@@ -360,13 +449,13 @@ describe('StudioEngine lifecycle (fake engine process)', () => {
 		return {engine, logPath};
 	}
 
-	function commands(logPath: string): Array<{type: string; slotId?: string; x?: number; y?: number; alwaysOnTop?: boolean; configureSequence?: number; profile?: StudioProfile}> {
+	function commands(logPath: string): Array<{type: string; slotId?: string; x?: number; y?: number; alwaysOnTop?: boolean; configureSequence?: number; masterSendBlocked?: boolean; profile?: StudioProfile}> {
 		try {
 			return fs
 				.readFileSync(logPath, 'utf8')
 				.split('\n')
 				.filter(Boolean)
-				.map((line) => JSON.parse(line) as {type: string; slotId?: string; x?: number; y?: number; alwaysOnTop?: boolean; configureSequence?: number; profile?: StudioProfile});
+				.map((line) => JSON.parse(line) as {type: string; slotId?: string; x?: number; y?: number; alwaysOnTop?: boolean; configureSequence?: number; masterSendBlocked?: boolean; profile?: StudioProfile});
 		} catch {
 			return [];
 		}
@@ -469,6 +558,28 @@ describe('StudioEngine lifecycle (fake engine process)', () => {
 		engine.setActivity({...IDLE_ACTIVITY, inCall: true}, profile);
 		await waitFor(() => (engine.getStatus().lastError ?? '').includes('self-capture'));
 		await waitFor(() => engine.getStatus().lastError == null);
+	});
+
+	it('fixed-input capture recovery clears the error and the Master no-send block', async () => {
+		const {engine, logPath} = makeEngine('fixed-error-recover');
+		const profile = profileWithSlot();
+		engine.setActivity({...IDLE_ACTIVITY, inCall: true, discordSending: true}, profile);
+		// Failure: explicit error + Master blocked in the
+		// activity sent to the engine (no-send, no bypass).
+		await waitFor(() => engine.getFixedInputError() != null);
+		await waitFor(() =>
+			commands(logPath).some(
+				(command) => command.type === 'activity' && command.masterSendBlocked === true,
+			),
+		);
+		// The rebuilt capture's recovery announcement clears
+		// both, so the same send resumes without a rejoin.
+		await waitFor(() => engine.getFixedInputError() == null);
+		await waitFor(() => {
+			const activities = commands(logPath).filter((command) => command.type === 'activity');
+			return activities.length > 0 && activities[activities.length - 1]?.masterSendBlocked === false;
+		});
+		expect(engine.getStatus().fixedInputError).toBeNull();
 	});
 
 	it('kills and restarts an engine that never becomes ready', async () => {
@@ -772,5 +883,27 @@ describe('batch A: crash isolation is a fault, never dry bypass', () => {
 		expect(runtime).toContain('ABC123|suspect.vst3');
 		expect(profile.vst3Blacklist).toEqual(before);
 		expect(strip.inserts[0]!.bypassed).toBe(false);
+	});
+});
+
+describe('parseEngineEvent activity-ack (gate ack)', () => {
+	it('parses the engine gate ack echo', () => {
+		expect(
+			parseEngineEvent(
+				JSON.stringify({
+					type: 'activity-ack',
+					gateSeq: 7,
+					voiceSendMuted: true,
+					pushToTalkGated: false,
+					masterSendBlocked: true,
+				}),
+			),
+		).toEqual({
+			type: 'activity-ack',
+			gateSeq: 7,
+			voiceSendMuted: true,
+			pushToTalkGated: false,
+			masterSendBlocked: true,
+		});
 	});
 });
