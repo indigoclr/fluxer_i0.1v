@@ -42,19 +42,19 @@ export const MicTestSection: React.FC<MicTestSectionProps> = observer(({settings
 			</p>
 
 			<Button
-				variant={isTesting ? 'secondary' : 'primary'}
+				variant={isTesting || isStarting ? 'secondary' : 'primary'}
 				className={styles.actionButton}
-				onClick={isTesting ? stop : start}
+				onClick={isTesting || isStarting ? stop : start}
 				submitting={isStarting}
 				square={true}
 				icon={
-					isTesting ? (
+					isTesting || isStarting ? (
 						<StopIcon size={remFromPx(16)} weight="fill" data-flx="user.mic-test-section.stop-icon" />
 					) : (
 						<PlayIcon size={remFromPx(16)} weight="fill" data-flx="user.mic-test-section.start-icon" />
 					)
 				}
-				aria-label={i18n._(isTesting ? STOP_MIC_TEST_DESCRIPTOR : START_MIC_TEST_DESCRIPTOR)}
+				aria-label={i18n._(isTesting || isStarting ? STOP_MIC_TEST_DESCRIPTOR : START_MIC_TEST_DESCRIPTOR)}
 				data-flx="user.mic-test-section.action-button"
 			/>
 		</div>
