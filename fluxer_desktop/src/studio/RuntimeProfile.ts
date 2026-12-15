@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import {VOICE_SEND_GATE} from './Gate';
+import {canonicalCaptureSelection} from './WindowsAudio';
 import {
 	MASTER_IN_ID,
 	type ChannelStrip,
@@ -114,6 +115,41 @@ export function resolveAdditionalOutput(
 	return 'off';
 }
 
+/** Bus ids the engine reserves for other nodes; never the Bus. */
+export const RESERVED_BUS_IDS = new Set([
+	'voice-mic',
+	MASTER_IN_ID,
+	'local-monitor',
+	'fluxer-voice',
+	'fluxer-live',
+	'discord-bot',
+]);
+
+/**
+ * The one stereo Bus, mirroring the engine selection: first
+ * saved bus whose id is not reserved and not the additional
+ * input's id; synthesized bus-1 (bus-2 when the additional
+ * input already owns bus-1) when none qualifies.
+ */
+export function selectStereoBus(
+	buses: ReadonlyArray<StereoBus>,
+	additionalId: string,
+): StereoBus {
+	const saved = buses.find((bus) => !RESERVED_BUS_IDS.has(bus.id) && bus.id !== additionalId);
+	if (saved != null) return saved;
+	return {
+		id: additionalId === STEREO_BUS_ID ? 'bus-2' : STEREO_BUS_ID,
+		name: 'Bus1',
+		gainDb: 0,
+		muted: false,
+		solo: false,
+		pan: 0,
+		panLeft: -1,
+		panRight: 1,
+		preampPercent: 100,
+	};
+}
+
 function isMonitorRoute(route: Route): boolean {
 	return (
 		route.toId === 'local-monitor' ||
@@ -126,9 +162,10 @@ function monitorSwitchRoute(profile: StudioProfile, fromId: string): Route | nul
 		(candidate) =>
 			candidate.fromId === fromId && isMonitorRoute(candidate) && candidate.mainOutput !== true,
 	);
-	// The switch carries no signal; stored gain/mute shape
-	// nothing and must not silence local Master OUT playback.
-	return route != null && route.enabled
+	// The switch carries no signal, but the displayed Monitor
+	// state is enabled && !muted: a muted saved switch is OFF
+	// on screen and must stay off in the engine copy too.
+	return route != null && route.enabled && route.muted !== true
 		? {...route, toId: MASTER_IN_ID, masterDestination: 'local-monitor' as const, gainDb: 0, muted: false, mainOutput: false}
 		: null;
 }
@@ -137,8 +174,28 @@ function neutralSettings(
 	profile: StudioProfile,
 	gate: number,
 ): StudioProfile['settings'] {
+	const designated = profile.settings.audioShareOutput;
+	const canonicalDesignated =
+		designated == null
+			? null
+			: {
+					...designated,
+					...(() => {
+						const canonical = canonicalCaptureSelection({
+							inputKind: designated.inputKind,
+							inputGroup: designated.group,
+							targetProcessId: designated.targetProcessId,
+							name: designated.name,
+						});
+						return {inputKind: canonical.inputKind, group: canonical.inputGroup};
+					})(),
+					// PID present: suppression matches PID only.
+					targetProcessName:
+						designated.targetProcessId != null ? null : designated.targetProcessName,
+				};
 	return {
 		...profile.settings,
+		audioShareOutput: canonicalDesignated,
 		// Master is meter-only in the redesign: no hidden
 		// Master gain/mute/Solo Safe may shape Master OUT.
 		masterGainDb: 0,
@@ -259,6 +316,13 @@ export function projectRuntimeProfile(
 	// graph matches the displayed strips before any edit
 	// materializes them into the saved profile.
 	const savedAdditional = findAdditionalInputSource(profile);
+	const canonicalAdditional = canonicalCaptureSelection({
+		inputKind: savedAdditional?.inputKind ?? 'wasapi-loopback',
+		inputGroup: savedAdditional?.inputGroup ?? 'render-loopback',
+		targetProcessId: savedAdditional?.targetProcessId ?? null,
+		name: savedAdditional?.name ?? null,
+		deviceName: savedAdditional?.deviceName ?? null,
+	});
 	const additionalSource: StudioSource = {
 		...(savedAdditional ?? {
 			id: ADDITIONAL_INPUT_ID,
@@ -281,6 +345,18 @@ export function projectRuntimeProfile(
 		// (MinimalMixer.ts). The saved value is preserved in
 		// the profile; only this runtime copy is normalized.
 		enabled: true,
+		// Canonical kind+group pair so the engine opens the
+		// displayed capture (group-only process, capture-group
+		// legacy kind) instead of guessing from one half.
+		inputKind: canonicalAdditional.inputKind,
+		inputGroup: canonicalAdditional.inputGroup,
+		// With a PID, same-output suppression is PID-only: the
+		// saved exe name must not suppress another instance of
+		// the same app. Name-only saves keep name matching.
+		targetProcessName:
+			(savedAdditional?.targetProcessId ?? null) != null
+				? null
+				: (savedAdditional?.targetProcessName ?? null),
 	};
 	const savedAdditionalStrip = profile.strips.find(
 		(strip) => strip.sourceId === additionalSource.id,
@@ -306,17 +382,7 @@ export function projectRuntimeProfile(
 		panLeft: savedAdditionalStrip?.panLeft ?? -1,
 		panRight: savedAdditionalStrip?.panRight ?? 1,
 	};
-	const bus: StereoBus = profile.buses[0] ?? {
-		id: STEREO_BUS_ID,
-		name: 'Bus1',
-		gainDb: 0,
-		muted: false,
-		solo: false,
-		pan: 0,
-		panLeft: -1,
-		panRight: 1,
-		preampPercent: 100,
-	};
+	const bus: StereoBus = selectStereoBus(profile.buses, additionalSource.id);
 	const normalizedBus: StereoBus = {
 		...bus,
 		// Same hidden-balance neutralization as the additional
