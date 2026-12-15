@@ -1,6 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import {describe, expect, it} from 'vitest';
-import {isStudioVoiceSendActive, studioBridgeKey, studioBridgeRetryDelayMs} from './StudioBridgeLifecycle';
+import {
+	getStudioVoiceSendState,
+	isStandardVoiceSendActive,
+	isStudioVoiceSendActive,
+	notifyStudioRoomConnected,
+	notifyStudioRoomDisconnected,
+	studioBridgeKey,
+	studioBridgeRetryDelayMs,
+} from './StudioBridgeLifecycle';
 
 describe('studioBridgeKey (restart identity)', () => {
 	const base = {
@@ -42,10 +50,18 @@ describe('bridge retry backoff', () => {
 	});
 });
 
-describe('studio send activation', () => {
-	it('is inactive until PCM activation (no standard-mic interim send)', () => {
-		// Call mute/PTT have no lifecycle entry point: both are
-		// post-master engine gates, never a publication mute.
+describe('Gate 0 standard foundation lifecycle', () => {
+	it('uses the standard send even when the studio bridge is absent', () => {
+		notifyStudioRoomConnected({} as never);
+		expect(getStudioVoiceSendState()).toEqual({mode: 'standard', reason: 'gate0-standard-send'});
+		expect(isStandardVoiceSendActive()).toBe(true);
 		expect(isStudioVoiceSendActive()).toBe(false);
+	});
+
+	it('disconnect is idempotent and clears the send state', () => {
+		notifyStudioRoomDisconnected();
+		notifyStudioRoomDisconnected();
+		expect(getStudioVoiceSendState().mode).toBe('inactive');
+		expect(isStandardVoiceSendActive()).toBe(false);
 	});
 });
