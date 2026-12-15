@@ -248,15 +248,17 @@ function resolvePackagedLayout(appOutDir, {platform, productFilename} = {}) {
 			appBundlePath: bundlePath,
 		};
 	}
+	// Linux executable is the lowercase package name (linuxPackageName),
+	// not productFilename ('Fluxer'); package-portable.mjs agrees.
 	const executableName =
-		productFilename != null
-			? targetPlatform === 'win32'
-				? `${productFilename}.exe`
-				: productFilename
-			: targetPlatform === 'win32'
-				? 'Fluxer.exe'
-				: targetPlatform === 'linux'
-					? 'fluxer'
+		targetPlatform === 'linux'
+			? 'fluxer'
+			: productFilename != null
+				? targetPlatform === 'win32'
+					? `${productFilename}.exe`
+					: productFilename
+				: targetPlatform === 'win32'
+					? 'Fluxer.exe'
 					: 'Fluxer';
 	return {
 		executable: path.join(appOutDir, executableName),
