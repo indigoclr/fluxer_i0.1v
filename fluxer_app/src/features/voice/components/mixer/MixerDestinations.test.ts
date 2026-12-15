@@ -12,13 +12,15 @@ import {
 	sameRouteDestination,
 } from './MixerDestinations';
 
-describe('mixer destinations (one Master OUT, Monitor cue send)', () => {
-	it('main OUT offers Master only; sends offer Master + Monitor', () => {
+describe('mixer destinations (one Master OUT, Monitor is a playback switch)', () => {
+	it('main OUT and sends offer Master only; Monitor is not a send destination', () => {
 		expect(MIXER_MAIN_OUTPUT_CHOICES.map((choice) => choice.name)).toEqual(['Master']);
-		expect(MIXER_SEND_CHOICES.map((choice) => choice.name)).toEqual(['Master', 'Monitor']);
+		expect(MIXER_SEND_CHOICES.map((choice) => choice.name)).toEqual(['Master']);
 		expect(MIXER_DESTINATION_CHOICES).toEqual(MIXER_SEND_CHOICES);
 		expect(MIXER_SEND_CHOICES.every((choice) => choice.toId === 'master-in')).toBe(true);
 		expect(decodeRouteDestination('master-in')).toEqual({toId: 'master-in'});
+		// A stored Monitor switch route still decodes as stored
+		// (I-button toggle), it is just never offered as a send.
 		expect(decodeRouteDestination('master-in:local-monitor')).toEqual({
 			toId: 'master-in',
 			masterDestination: 'local-monitor',
