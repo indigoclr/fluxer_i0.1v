@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import {getDesktopDistributionPath} from '@electron/main/DesktopDistributionPath';
-import {isWaylandSession} from '@electron/main/LinuxSession';
+import {isWaylandCaptureSession, ozoneSelectionFromCommandLine} from '@electron/main/LinuxSession';
 import {
 	buildScreenRegionSelection,
 	type RegionRect,
 	type ScreenRegionSelection,
 } from '@electron/main/RegionSelectGeometry';
-import {BrowserWindow, ipcMain, screen} from 'electron';
+import {app, BrowserWindow, ipcMain, screen} from 'electron';
 import log from 'electron-log';
 
 /**
@@ -203,7 +203,7 @@ function registerRegionSelectIpc(): void {
 /** Open the drag-frame overlay on every display; resolves once. */
 export async function selectScreenRegion(): Promise<ScreenRegionSelectResult> {
 	if (activeSession != null) return {ok: false, cancelled: false, error: '範囲指定は既に開いています。開いている範囲指定を完了またはキャンセルしてください。'};
-	if (process.platform === 'linux' && isWaylandSession()) {
+	if (process.platform === 'linux' && isWaylandCaptureSession(ozoneSelectionFromCommandLine(app.commandLine))) {
 		// Wayland forbids global-position transparent overlays and the
 		// portal owns source choice; fail honestly instead of framing
 		// a rectangle that cannot map to the captured surface.
