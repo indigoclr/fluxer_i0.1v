@@ -1,5 +1,22 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+/**
+ * Display name of the one stereo Bus in the minimal mixer
+ * (fixed + additional input + this Bus + Master). This is the
+ * single source of truth for the notation: frontend display
+ * (Bus strip IN row, send destination, output choice, warnings)
+ * and backend display name / log / diagnostic / error text all
+ * reference this constant so the two sides never drift. The
+ * native engine mirrors it as STEREO_BUS_DISPLAY_NAME in
+ * config.rs (it cannot import TS). Internal ids are unchanged
+ * (saved bus ids such as "bus-1" stay as stored, and a saved
+ * bus name is preserved in the profile); only the displayed
+ * name is unified to this value. The PCM frame bus numbering
+ * (1 = Master OUT, 2 = direct share) is a different namespace
+ * and is not this name.
+ */
+export const STEREO_BUS_DISPLAY_NAME = 'Bus1';
+
 export function formatReleaseChannelLabel(value: string): string {
 	const normalized = value.trim().toLowerCase();
 	return normalized.charAt(0).toUpperCase() + normalized.slice(1);
