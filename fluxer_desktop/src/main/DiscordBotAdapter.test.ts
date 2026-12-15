@@ -20,7 +20,9 @@ import {
 	discordBotDeafenedFromState,
 	discordVoiceBlockReason,
 	getDiscordBotState,
+	invalidateDiscordMessageCache,
 	invalidateMembers,
+	setDiscordMessageActivitySink,
 	mapDiscordAttachments,
 	mapDiscordEmbeds,
 	mapDiscordReactions,
@@ -292,6 +294,19 @@ describe('Discord voice buffering', () => {
 		expect(normalizeDiscordMessageLimit('20')).toBe(20);
 		expect(normalizeDiscordMessageLimit(undefined)).toBe(20);
 		expect(normalizeDiscordMessageLimit(Number.NaN)).toBe(20);
+	});
+	it('message activity invalidates history cache and wakes the open channel', () => {
+		const seen: Array<string> = [];
+		setDiscordMessageActivitySink((channelId) => seen.push(channelId));
+		try {
+			invalidateDiscordMessageCache('123456789012345678');
+			invalidateDiscordMessageCache(null);
+			invalidateDiscordMessageCache(undefined);
+			invalidateDiscordMessageCache('');
+			expect(seen).toEqual(['123456789012345678']);
+		} finally {
+			setDiscordMessageActivitySink(null);
+		}
 	});
 	it('explicit history fetch (force) is accepted and never fakes success', async () => {
 		// No login in this suite: both paths must report the real
