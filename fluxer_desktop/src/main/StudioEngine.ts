@@ -175,6 +175,10 @@ export interface StudioEngineStatus {
 	readonly platform: string | null;
 	readonly levels: StudioEngineLevels | null;
 	readonly silenceWarning: StudioEngineSilenceWarning | null;
+	/** Every active per-source silence warning (never hidden). */
+	readonly silenceWarnings: ReadonlyArray<StudioEngineSilenceWarning>;
+	/** Per-slot fault reasons (load failure / crash isolation). */
+	readonly slotFaults: ReadonlyArray<{readonly slotId: string; readonly reason: string}>;
 	readonly latency: StudioEngineLatency | null;
 	/** Latest measured capture/engine diagnostics (1 Hz), or null. */
 	readonly latencyDiagnostics: StudioEngineLatencyDiagnostics | null;
@@ -189,8 +193,9 @@ export interface StudioEngineStatus {
 	readonly monitorMode: boolean;
 	/** True while activity demands the engine (call/live/Discord/UI). */
 	readonly desiredRunning: boolean;
-	/** Slots temporarily bypassed after repeated unknown crashes
-	 * (runtime isolation only; never written to the profile). */
+	/** Slots fault-isolated after repeated unknown crashes:
+	 * their track is silent (never dry-passed), runtime only,
+	 * never written to the profile. */
 	readonly isolatedSlotIds: ReadonlyArray<string>;
 	/** Why the engine is not running, or null while running/starting. */
 	readonly stopReason: string | null;
@@ -625,6 +630,30 @@ export function mergePluginStateIntoProfile(
 	};
 }
 
+/**
+ * Runtime-only blacklist keys for crash-isolated slots. The
+ * engine treats a blacklisted slot as a fault: that track is
+ * silent (manual bypass excepted), other tracks continue.
+ * Isolation must never rewrite a slot to bypassed (dry pass)
+ * and never touch the saved profile blacklist.
+ */
+export function runtimeIsolationBlacklist(
+	profile: StudioProfile,
+	isolatedSlotIds: ReadonlySet<string>,
+): Array<string> {
+	if (isolatedSlotIds.size === 0) return [...profile.vst3Blacklist];
+	const keys = new Set(profile.vst3Blacklist);
+	for (const slot of allInsertSlots(profile)) {
+		if (!isolatedSlotIds.has(slot.id)) continue;
+		if (!slot.enabled || slot.empty === true || isBuiltinSlot(slot)) continue;
+		keys.add(vst3BlacklistKey(slot));
+	}
+	return [...keys];
+}
+
+export const CRASH_ISOLATION_REASON =
+	'繰り返しクラッシュの疑いで隔離中です（このトラックは無音。エディタを開くと再試行します）';
+
 export class StudioEngine {
 	private readonly callbacks: StudioEngineCallbacks;
 	private child: ChildProcessWithoutNullStreams | null = null;
@@ -700,6 +729,7 @@ export class StudioEngine {
 	private loadingSlotIds = new Set<string>();
 	private editorOpeningSlotIds = new Set<string>();
 	private failedSlotIds = new Set<string>();
+	private slotFaultReasons = new Map<string, string>();
 	private diagBySlotId = new Map<string, {loaded: boolean; bypassed: boolean; failed: boolean}>();
 	/** Repeated unknown crashes isolate suspects at runtime. */
 	private unknownCrashCount = 0;
@@ -778,6 +808,13 @@ export class StudioEngine {
 			platform: this.platform,
 			levels: this.levels,
 			silenceWarning: this.silenceWarnings.values().next().value ?? null,
+			silenceWarnings: [...this.silenceWarnings.values()],
+			slotFaults: [
+				...[...this.slotFaultReasons].map(([slotId, reason]) => ({slotId, reason})),
+				...[...this.isolatedSlotIds]
+					.filter((slotId) => !this.slotFaultReasons.has(slotId))
+					.map((slotId) => ({slotId, reason: CRASH_ISOLATION_REASON})),
+			],
 			latency: this.latency,
 			latencyDiagnostics: this.latencyDiagnostics,
 			lastError: binaryPath == null ? (this.lastError ?? ENGINE_NOT_FOUND_ERROR) : this.lastError,
@@ -1080,15 +1117,11 @@ export class StudioEngine {
 		// tier-capped meter fps and the resolved effective tier
 		// (auto-degradation included), never the raw user value
 		// alone. The stored profile is not mutated. Runtime
-		// isolation (repeated unknown crashes) bypasses suspect
-		// slots in this copy only, never in the profile.
+		// isolation (repeated unknown crashes) faults suspect
+		// slots via runtime-only blacklist keys in this copy:
+		// their track is silent, never dry-passed, and the
+		// saved profile/blacklist stay untouched.
 		const hooks = lowSpecHooks(this.profile.settings, this.tierOverride ?? undefined, this.machineSpec);
-		const isolate = (slots: StudioProfile['voiceFx']['vst3Slots']) =>
-			slots.map((slot) =>
-				this.isolatedSlotIds.has(slot.id) && !slot.bypassed
-					? {...slot, bypassed: true}
-					: slot,
-			);
 		// Only the current gate's wired surface reaches the
 		// engine; saved later-gate assignments stay in the
 		// profile but cannot sound while hidden (Gate 3:
@@ -1098,14 +1131,7 @@ export class StudioEngine {
 		const profileForEngine = {
 			...runtimeProfile,
 			ownProcessId: process.pid,
-			voiceFx: {...runtimeProfile.voiceFx, vst3Slots: isolate(runtimeProfile.voiceFx.vst3Slots)},
-			strips: runtimeProfile.strips.map((strip) =>
-				strip.inserts == null ? strip : {...strip, inserts: isolate(strip.inserts)},
-			),
-			buses: runtimeProfile.buses.map((bus) =>
-				bus.inserts == null ? bus : {...bus, inserts: isolate(bus.inserts)},
-			),
-			masterInserts: isolate(runtimeProfile.masterInserts ?? []),
+			vst3Blacklist: runtimeIsolationBlacklist(runtimeProfile, this.isolatedSlotIds),
 			settings: {
 				...runtimeProfile.settings,
 				meterFps: hooks.meterFps,
@@ -1195,6 +1221,7 @@ export class StudioEngine {
 		this.loadingSlotIds.clear();
 		this.editorOpeningSlotIds.clear();
 		this.failedSlotIds.clear();
+		this.slotFaultReasons.clear();
 		this.diagBySlotId.clear();
 		child.stdout.on('data', (chunk: Buffer) => this.handlePcmChunk(chunk));
 		child.stderr.on('data', (chunk: Buffer) => this.handleStderrChunk(chunk));
@@ -1381,8 +1408,9 @@ export class StudioEngine {
 		// single editor-opening/loading breadcrumb, or a sole
 		// suspect. Watchdog/startup kills, clean exit 0 and spawn
 		// failures never strike. Repeated UNKNOWN crashes isolate
-		// the suspects at runtime (bypassed in configure only,
-		// never blacklisted in the profile) so the call survives;
+		// the suspects at runtime (fault via runtime-only
+		// blacklist keys in configure, never in the profile):
+		// their track is silent with a ! badge, the call survives;
 		// explicit editor open or 30 s stable clears isolation.
 		const spawnFailed = this.spawnFailed;
 		this.spawnFailed = false;
@@ -1473,7 +1501,15 @@ export class StudioEngine {
 							failed: diag.failed,
 						});
 						if (diag.loaded) this.loadedSlotIds.add(diag.slotId);
-						if (diag.failed) this.failedSlotIds.add(diag.slotId);
+						if (diag.failed) {
+							this.failedSlotIds.add(diag.slotId);
+							if (!this.slotFaultReasons.has(diag.slotId) && !this.isolatedSlotIds.has(diag.slotId)) {
+								this.slotFaultReasons.set(
+									diag.slotId,
+									'プラグインが故障状態です（このトラックは無音。再試行できます）',
+								);
+							}
+						}
 					}
 				}
 				break;
@@ -1555,9 +1591,11 @@ export class StudioEngine {
 				this.loadingSlotIds.delete(event.slotId);
 				this.failedSlotIds.add(event.slotId);
 				// Load/scan/licence failure is not a confirmed crash:
-				// show the reason, pass dry for that slot, and keep it
-				// selectable/retryable. Never blacklist from here.
+				// the slot faults (its track is silent, ! badge with
+				// this reason) and stays selectable/retryable.
+				// Never blacklist from here, never dry-pass.
 				const reason = `プラグインの読み込みに失敗しました: ${event.reason}（再試行できます）`;
+				this.slotFaultReasons.set(event.slotId, reason);
 				this.lastError = reason;
 				logger.warn('Studio engine plugin load failed (not blacklisted)', {slotId: event.slotId, reason: event.reason});
 				break;
@@ -1565,6 +1603,7 @@ export class StudioEngine {
 			case 'plugin-loaded':
 				this.loadingSlotIds.delete(event.slotId);
 				this.failedSlotIds.delete(event.slotId);
+				this.slotFaultReasons.delete(event.slotId);
 				this.loadedSlotIds.add(event.slotId);
 				logger.info('Studio engine plugin loaded', {slotId: event.slotId, name: event.name, classId: event.classId, path: event.path, diagnostics: event.diagnostics});
 				break;
