@@ -59,22 +59,14 @@ export const SCREEN_SHARE_AUDIO_PUBLISH_OPTIONS: TrackPublishOptions = {
 };
 
 /**
- * Studio Mix (native engine live bus) publish plan.
+ * Studio Master OUT publish plan.
  *
- * Intended topology: the voice mic stays its own (mono) track via
- * buildMicrophonePublishOptions, and the studio Mix is a separate
- * stereo track with APM fully off, forceStereo, DTX off and the music
- * preset bitrate from the studio profile settings. If separate tracks
- * prove impossible, the fallback is a single stereo bus published with
- * these same options.
- *
- * Limitation (honest state): the renderer cannot read the studio
- * profile yet and engine PCM is not bridged into the renderer, so
- * nothing calls this builder in the live call path today. When the
- * bridge lands, the Mix should ride the screen-share-audio source
- * track (hence `source`/`stream` below) until a dedicated studio-mix
- * track source exists server-side. Do not wire this into the mic path:
- * forceStereo/DTX-off on the voice track would change call behaviour.
+ * Master OUT is one stereo signal published as a single track
+ * (Microphone source, forceStereo, DTX off, music preset, APM
+ * off): no Voice/Mix split, so receivers never hear it twice.
+ * The direct audio-share track reuses the same audio options
+ * with the ScreenShareAudio source (buildStudioMixPublishOptions
+ * below, kept name for the share path).
  */
 /** Shape mirrors the relevant StudioSettings fields (fluxer_desktop). */
 export interface StudioMixPublishSettings {
@@ -105,6 +97,19 @@ export function buildStudioMixPublishOptions(settings: StudioMixPublishSettings 
 		source: VoiceTrackSource.ScreenShareAudio as TrackPublishOptions['source'],
 		stream: 'screen_share',
 	};
+}
+
+/**
+ * Master OUT as the call's one studio send: same high-fidelity
+ * stereo options, but Microphone source and no screen-share
+ * stream tag, so mute/PTT/server-mute handling matches the
+ * standard mic it replaces.
+ */
+export function buildStudioMasterPublishOptions(
+	settings: StudioMixPublishSettings = {},
+): TrackPublishOptions {
+	const {stream: _stream, ...options} = buildStudioMixPublishOptions(settings);
+	return {...options, source: VoiceTrackSource.Microphone as TrackPublishOptions['source']};
 }
 
 export function withScreenShareAudioCaptureConstraints(options: ScreenShareCaptureOptions): ScreenShareCaptureOptions {
