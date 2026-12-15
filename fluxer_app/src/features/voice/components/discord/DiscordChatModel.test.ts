@@ -80,3 +80,31 @@ describe('threads and emoji', () => {
 		]);
 	});
 });
+
+describe('center panel opens only on a channel-row click', () => {
+	it('opens for text/thread/voice/DM row clicks', async () => {
+		const {shouldOpenDiscordCenter} = await import('./DiscordChatModel');
+		for (const trigger of ['text-channel-row', 'thread-row', 'voice-channel-row', 'dm-row'] as const) {
+			expect(shouldOpenDiscordCenter(trigger)).toBe(true);
+		}
+	});
+	it('never opens for entry/guild/notification/keyboard/menu/settings/manual triggers', async () => {
+		const {shouldOpenDiscordCenter} = await import('./DiscordChatModel');
+		for (const trigger of [
+			'entry', 'guild-switch', 'notification', 'keyboard-nav', 'composer-focus',
+			'context-menu', 'member-double-click', 'settings-select', 'manual-toggle', 'programmatic',
+		] as const) {
+			expect(shouldOpenDiscordCenter(trigger)).toBe(false);
+		}
+	});
+});
+
+describe('history load application guard', () => {
+	it('applies only the current channel at the current generation', async () => {
+		const {shouldApplyDiscordHistory} = await import('./DiscordChatModel');
+		expect(shouldApplyDiscordHistory('c1', 'c1', 2, 2)).toBe(true);
+		expect(shouldApplyDiscordHistory('c1', 'c2', 2, 2)).toBe(false);
+		expect(shouldApplyDiscordHistory('c1', 'c1', 1, 2)).toBe(false);
+		expect(shouldApplyDiscordHistory('', '', 0, 0)).toBe(false);
+	});
+});
