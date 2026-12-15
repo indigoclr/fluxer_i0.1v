@@ -29,9 +29,9 @@ export interface MixerIoDetectStatus {
 }
 
 export interface MasterIoDetectLine {
-	/** Full counts for the wide master strip: `IN6 OUT4 APP12`. */
+	/** Full counts: `IN6 OUT4 APP12`. */
 	full: string;
-	/** Compact counts for the narrow master strip: `6/4/12`. */
+	/** Compact counts: `6/4/12`. */
 	compact: string;
 	/** Complete explanation for title / aria-label. */
 	detail: string;
