@@ -29,7 +29,9 @@
 //! live toggles) and the remembered per-slot position is the
 //! initial window geometry, clamped into the root window; the
 //! position at close is reported as editor-closed x/y for
-//! Electron to persist, matching Windows. A window manager
+//! Electron to persist, matching Windows; WM decoration
+//! extents (_NET_FRAME_EXTENTS) are subtracted so reopening
+//! does not drift by the title-bar size. A window manager
 //! without EWMH support ignores the always-on-top request.
 //!
 //! Editor caveat: this host does not implement IPlugFrame/IRunLoop,
@@ -757,15 +759,11 @@ pub struct EditorShared {
     controller_state: Vec<u8>,
     /// Editor window attached and visible (editor-opened sent).
     editor_open: bool,
-    /// Desired always-on-top state (EWMH _NET_WM_STATE_ABOVE).
-    /// Set before the editor thread spawns and updated live by
-    /// set_always_on_top; the editor thread's pump applies any
-    /// change to the open window via a _NET_WM_STATE client
-    /// message, so no Xlib call happens off that thread.
-    always_on_top: bool,
-    /// Remembered editor position for the next window creation
-    /// (per slot, persisted by Electron from editor-closed x/y).
-    position: Option<(i32, i32)>,
+    // Desired always-on-top / remembered position deliberately
+    // do NOT live here: this Mutex is held across vendor GUI
+    // creation (ensure_controller / createView / attached), so
+    // anything the audio loop must record while creation hangs
+    // lives in lock-free fields on LinuxPlugin instead.
 }
 
 // COM pointers are only dereferenced under the shared Mutex or on
@@ -780,6 +778,26 @@ pub struct LinuxPlugin {
     processor: *mut c_void,
     editor: std::sync::Arc<std::sync::Mutex<EditorShared>>,
     editor_thread: Option<std::thread::JoinHandle<()>>,
+    /// Completion signal from the editor thread, so Drop can
+    /// bound its join (a hung vendor GUI must not stall the
+    /// audio loop forever; mirrors the Windows 3 s ack).
+    editor_done_rx: Option<std::sync::mpsc::Receiver<()>>,
+    /// When the current editor-open attempt spawned its thread;
+    /// a retry past EDITOR_OPEN_TIMEOUT_SECS answers with the
+    /// named editor-open-timeout failure (Electron owns the
+    /// deadline that first surfaces it).
+    editor_open_started: Option<std::time::Instant>,
+    /// Desired always-on-top state (EWMH _NET_WM_STATE_ABOVE).
+    /// Recorded lock-free by set_always_on_top / open_editor;
+    /// the editor thread's pump applies any change to the open
+    /// window via a _NET_WM_STATE client message, so no Xlib
+    /// call happens off that thread.
+    desired_always_on_top: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Remembered editor position for the next window creation
+    /// (per slot, persisted by Electron from editor-closed
+    /// x/y). Its own tiny Mutex, never held across vendor
+    /// calls, so recording it cannot block on a hung editor.
+    desired_position: std::sync::Arc<std::sync::Mutex<Option<(i32, i32)>>>,
     editor_close: std::sync::Arc<std::sync::atomic::AtomicBool>,
     restart_flags: std::sync::Arc<std::sync::atomic::AtomicI32>,
     state_dirty: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -1065,10 +1083,14 @@ pub fn load_plugin(slot: &SlotConfig) -> Result<LoadedPlugin, String> {
                     slot_id: slot.id.clone(),
                     controller_state: restored_controller_state,
                     editor_open: false,
-                    always_on_top: false,
-                    position: None,
                 })),
                 editor_thread: None,
+                editor_done_rx: None,
+                editor_open_started: None,
+                desired_always_on_top: std::sync::Arc::new(
+                    std::sync::atomic::AtomicBool::new(false),
+                ),
+                desired_position: std::sync::Arc::new(std::sync::Mutex::new(None)),
                 editor_close: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 restart_flags,
                 state_dirty,
@@ -1113,10 +1135,12 @@ impl LinuxPlugin {
                 slot_id: "dummy".into(),
                 controller_state: Vec::new(),
                 editor_open: false,
-                always_on_top: false,
-                position: None,
             })),
             editor_thread: None,
+            editor_done_rx: None,
+            editor_open_started: None,
+            desired_always_on_top: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            desired_position: std::sync::Arc::new(std::sync::Mutex::new(None)),
             editor_close: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             restart_flags: std::sync::Arc::new(std::sync::atomic::AtomicI32::new(0)),
             state_dirty: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -1290,9 +1314,10 @@ impl LinuxPlugin {
     /// the EWMH _NET_WM_STATE request. Mirrors Windows, where
     /// the toggle applies to open popups immediately.
     pub fn set_always_on_top(&mut self, always_on_top: bool) {
-        if let Ok(mut guard) = self.editor.lock() {
-            guard.always_on_top = always_on_top;
-        }
+        // Lock-free record: the editor Mutex is held across
+        // vendor GUI creation, and this runs on the audio loop.
+        self.desired_always_on_top
+            .store(always_on_top, std::sync::atomic::Ordering::SeqCst);
     }
 
     pub fn open_editor(
@@ -1304,38 +1329,71 @@ impl LinuxPlugin {
         // already open: the pump applies an always-on-top
         // change live; the position takes effect on the next
         // creation (an open window is not moved, as on Windows).
-        if let Ok(mut guard) = self.editor.lock() {
-            guard.always_on_top = always_on_top;
-            guard.position = position;
+        // Neither record may block on the editor Mutex, which a
+        // hung vendor createView/attached holds indefinitely.
+        self.desired_always_on_top
+            .store(always_on_top, std::sync::atomic::Ordering::SeqCst);
+        if let Ok(mut guard) = self.desired_position.lock() {
+            *guard = position;
         }
+        // Latest intent wins over a close requested while the
+        // editor was still opening.
+        self.editor_close
+            .store(false, std::sync::atomic::Ordering::SeqCst);
         if self.editor_thread.as_ref().is_some_and(|thread| !thread.is_finished()) {
-            // Already open (or opening): if the window is up,
-            // re-report editor-opened so Electron clears its
-            // pending/opening state for this slot.
-            if let Ok(guard) = self.editor.lock() {
+            // Already open (or opening). Never block on the
+            // editor Mutex here: creation holds it across vendor
+            // GUI code, so a hung editor would stall the audio
+            // loop and the call with it.
+            if let Ok(guard) = self.editor.try_lock() {
                 if guard.editor_open {
+                    // Window is up: re-report editor-opened so
+                    // Electron clears its pending/opening state.
                     eprintln!("{}", serde_json::json!({
                         "type": "editor-opened", "slotId": guard.slot_id,
                         "name": guard.name, "visible": true,
                     }));
+                    self.editor_open_started = None;
+                    return Ok(());
+                }
+            }
+            // Still opening. Within the deadline the completion
+            // event is still coming (Electron owns the deadline
+            // and surfaces editor-open-timeout on expiry). Past
+            // it, this retry must answer with that same named
+            // failure instead of silently claiming success or
+            // spawning a second editor thread racing the first
+            // one's controller/view. The hung creation is not
+            // killed (a vendor authorization popup may be
+            // waiting on the user); if it eventually completes,
+            // editor-opened recovers the slot. Audio continues.
+            if let Some(started) = self.editor_open_started {
+                if crate::vst3::editor_open_timed_out(started.elapsed()) {
+                    return Err(format!(
+                        "stage=editor-open-timeout: エディタ作成が{}秒以内に完了しませんでした。\
+                         認証ポップアップ待ちの場合は完了後に開きます。\
+                         音声・通話は継続しています。作成が終わればもう一度開けます。",
+                        crate::vst3::EDITOR_OPEN_TIMEOUT_SECS
+                    ));
                 }
             }
             return Ok(());
         }
         self.editor_thread = None;
+        self.editor_done_rx = None;
+        self.editor_open_started = None;
         // VST3 editors on Linux attach to an X11 window
         // (X11EmbedWindowID). Without an X display there is nothing
         // honest to attach to: a Wayland-only session needs XWayland
         // (which sets DISPLAY) for this to work. Fail the editor
         // request only; audio processing is unaffected.
-        match std::env::var_os("DISPLAY") {
-            Some(display) if !display.is_empty() => {}
+        match std::env::var("DISPLAY") {
+            Ok(display) if !display.trim().is_empty() => {}
             _ => {
                 return Err(
-                    "VST3 editor needs an X11 display (DISPLAY is not set); \
-                     on Wayland-only sessions without XWayland the editor \
-                     cannot attach via X11EmbedWindowID. Audio processing \
-                     is unaffected."
+                    "VST3エディタにはX11ディスプレイが必要です（DISPLAY未設定）。\
+                     WaylandのみでXWaylandが無い環境ではエディタを表示できません。\
+                     音声処理には影響しません。"
                         .into(),
                 );
             }
@@ -1344,19 +1402,31 @@ impl LinuxPlugin {
         // broken X setup is reported to the caller instead of dying
         // silently on the editor thread.
         X11::preflight()?;
-        self.editor_close
-            .store(false, std::sync::atomic::Ordering::SeqCst);
         // Dedicated editor thread owns controller creation, the X11
         // window, view attach and the event pump. The audio loop
         // never blocks on editor creation or plugin GUI code.
         let shared = self.editor.clone();
         let close = self.editor_close.clone();
         let capture_requested = self.state_capture_requested.clone();
+        let desired_always_on_top = self.desired_always_on_top.clone();
+        let desired_position = self.desired_position.clone();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
         let thread = std::thread::Builder::new()
             .name(format!("vst3-editor-{}", self.name))
-            .spawn(move || editor_thread_main(shared, close, capture_requested))
+            .spawn(move || {
+                editor_thread_main(
+                    shared,
+                    close,
+                    capture_requested,
+                    desired_always_on_top,
+                    desired_position,
+                );
+                let _ = done_tx.send(());
+            })
             .map_err(|error| format!("editor thread spawn failed: {error}"))?;
         self.editor_thread = Some(thread);
+        self.editor_done_rx = Some(done_rx);
+        self.editor_open_started = Some(std::time::Instant::now());
         Ok(())
     }
 }
@@ -1599,8 +1669,9 @@ impl X11 {
             if display.is_null() {
                 let _ = dlclose(handle);
                 return Err(
-                    "VST3 editor could not open the X11 display named by DISPLAY; \
-                     on Wayland, XWayland must be running for the editor to attach."
+                    "DISPLAYのX11ディスプレイを開けませんでした。\
+                     WaylandではXWaylandが動いている必要があります。\
+                     音声処理には影響しません。"
                         .into(),
                 );
             }
@@ -1725,6 +1796,45 @@ impl X11 {
     /// position memory. None once the window is gone (e.g. the
     /// DestroyNotify path), in which case Electron keeps the
     /// previously saved position.
+    /// WM decoration extents (_NET_FRAME_EXTENTS: left, right,
+    /// top, bottom), when the window manager publishes them.
+    /// The saved editor position is the outer frame origin
+    /// (matching Windows); without subtracting the extents the
+    /// window would drift by the decoration size on every
+    /// reopen. No WM / no property means no correction.
+    fn frame_extents(&self, window: u64) -> Option<(i32, i32)> {
+        unsafe {
+            let (mut actual_type, mut actual_format) = (0u64, 0i32);
+            let (mut item_count, mut bytes_after) = (0u64, 0u64);
+            let mut data: *mut u8 = std::ptr::null_mut();
+            let status = (self.get_window_property)(
+                self.display,
+                window,
+                self.atom(b"_NET_FRAME_EXTENTS\0"),
+                0,
+                4,
+                0,
+                XA_CARDINAL,
+                &mut actual_type,
+                &mut actual_format,
+                &mut item_count,
+                &mut bytes_after,
+                &mut data,
+            );
+            if status != 0 || data.is_null() || actual_format != 32 || item_count < 4 {
+                if !data.is_null() {
+                    let _ = (self.x_free)(data as *mut c_void);
+                }
+                return None;
+            }
+            // Format-32 property data is an array of longs on LP64.
+            let values = std::slice::from_raw_parts(data as *const u64, 4);
+            let extents = (values[0] as i32, values[2] as i32);
+            let _ = (self.x_free)(data as *mut c_void);
+            Some(extents)
+        }
+    }
+
     fn root_position(&self, window: u64) -> Option<(i32, i32)> {
         unsafe {
             let root = (self.default_root_window)(self.display);
@@ -1749,6 +1859,7 @@ impl X11 {
 }
 
 const XA_ATOM: u64 = 4;
+const XA_CARDINAL: u64 = 6;
 const PROP_MODE_REPLACE: c_int = 0;
 const X_SUBSTRUCTURE_NOTIFY_MASK: i64 = 1 << 19;
 const X_SUBSTRUCTURE_REDIRECT_MASK: i64 = 1 << 20;
@@ -1839,6 +1950,8 @@ fn editor_thread_main(
     shared: std::sync::Arc<std::sync::Mutex<EditorShared>>,
     close_requested: std::sync::Arc<std::sync::atomic::AtomicBool>,
     capture_requested: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    desired_always_on_top: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    desired_position: std::sync::Arc<std::sync::Mutex<Option<(i32, i32)>>>,
 ) {
     // Every exit path reports editor-opened / editor-failed /
     // editor-closed: without a completion event Electron keeps
@@ -1903,7 +2016,7 @@ fn editor_thread_main(
                 report_editor_failed(
                     &slot_id,
                     "platform-type",
-                    "editor does not support X11EmbedWindowID",
+                    "このプラグインのエディタはX11埋め込み（X11EmbedWindowID）に対応していません。音声処理には影響しません。",
                 );
                 release(view);
                 x11.close();
@@ -1918,7 +2031,8 @@ fn editor_thread_main(
             // window so a stale coordinate (monitor unplugged)
             // cannot open the editor off-screen. Without a
             // remembered position the window manager places it.
-            let (pos_x, pos_y) = match guard.position {
+            let remembered_position = desired_position.lock().ok().and_then(|guard| *guard);
+            let (pos_x, pos_y) = match remembered_position {
                 Some((x, y)) => match x11.root_size() {
                     Some((root_width, root_height)) => crate::vst3::clamp_editor_position(
                         x,
@@ -1960,7 +2074,9 @@ fn editor_thread_main(
             let _ = (x11.set_wm_protocols)(x11.display, window, protocols.as_mut_ptr(), 1);
             // Initial always-on-top must be on the window before
             // mapping for the window manager to honour it.
-            x11.set_initial_always_on_top(window, guard.always_on_top);
+            let initial_always_on_top =
+                desired_always_on_top.load(std::sync::atomic::Ordering::SeqCst);
+            x11.set_initial_always_on_top(window, initial_always_on_top);
             let _ = (x11.map_window)(x11.display, window);
             let _ = (x11.flush)(x11.display);
             // The parent handed to attached() is the X11 window id
@@ -1992,7 +2108,7 @@ fn editor_thread_main(
             guard.view = view;
             guard.editor_window = Some(window);
             guard.editor_open = true;
-            (view, window, wm_delete, guard.always_on_top)
+            (view, window, wm_delete, initial_always_on_top)
         }
     };
     eprintln!("{}", serde_json::json!({
@@ -2016,11 +2132,11 @@ fn editor_thread_main(
         // Live always-on-top toggle: set_always_on_top only
         // records the desired state; this thread owns the
         // Display and sends the EWMH request.
-        if let Ok(guard) = shared.try_lock() {
-            if guard.always_on_top != applied_always_on_top {
-                applied_always_on_top = guard.always_on_top;
-                x11.request_always_on_top(window, applied_always_on_top);
-            }
+        let wanted_always_on_top =
+            desired_always_on_top.load(std::sync::atomic::Ordering::SeqCst);
+        if wanted_always_on_top != applied_always_on_top {
+            applied_always_on_top = wanted_always_on_top;
+            x11.request_always_on_top(window, applied_always_on_top);
         }
         let pending = unsafe { (x11.pending)(x11.display) };
         if pending <= 0 {
@@ -2062,7 +2178,10 @@ fn editor_thread_main(
     // Read the position before destroying the window so
     // Electron can remember it per slot (same editor-closed
     // x/y contract as Windows).
-    let closed_position = x11.root_position(window);
+    let closed_position = x11.root_position(window).map(|(x, y)| {
+        let (left, top) = x11.frame_extents(window).unwrap_or((0, 0));
+        (x - left, y - top)
+    });
     capture_plugin_state(&shared);
     if let Ok(mut guard) = shared.lock() {
         unsafe {
@@ -2094,11 +2213,42 @@ impl Drop for LinuxPlugin {
         // Ask the editor thread to close its window and join it
         // first, so the view/controller are gone before the
         // component and module are released. The thread polls the
-        // flag; no Xlib call is made from this thread.
+        // flag; no Xlib call is made from this thread. The wait
+        // is bounded (mirrors the Windows 3 s shutdown ack): a
+        // vendor GUI hang inside createView/attached must never
+        // stall the audio loop forever, so on timeout the
+        // thread is detached and every plug-in object leaks
+        // until process exit instead of being terminated under
+        // the hung thread (which would be use-after-free).
+        // Audio/call keep flowing; the slot's track is already
+        // being unloaded, so nothing dry-passes.
         self.editor_close
             .store(true, std::sync::atomic::Ordering::SeqCst);
         if let Some(thread) = self.editor_thread.take() {
-            let _ = thread.join();
+            let finished = match self.editor_done_rx.take() {
+                Some(done_rx) => done_rx
+                    .recv_timeout(std::time::Duration::from_secs(3))
+                    .is_ok(),
+                None => thread.is_finished(),
+            };
+            if finished {
+                let _ = thread.join();
+            } else {
+                let slot_id = self
+                    .editor
+                    .try_lock()
+                    .map(|guard| guard.slot_id.clone())
+                    .unwrap_or_default();
+                eprintln!("{}", serde_json::json!({
+                    "type": "error", "slotId": slot_id,
+                    "message": "plug-in editor thread did not finish in 3s; detaching (stage=editor-thread-shutdown)",
+                }));
+                // Detach: dropping the JoinHandle leaves the
+                // thread running; skip capture/terminate/release
+                // below entirely (leak until process exit).
+                drop(thread);
+                return;
+            }
         }
         // Unload capture: last chance to persist editor edits
         // (the editor thread already captured on close; this
@@ -2158,6 +2308,60 @@ impl Drop for LinuxPlugin {
 mod tests {
     use super::*;
 
+    /// A hung editor creation holds the editor Mutex across
+    /// vendor GUI code. The audio loop must never block on it:
+    /// set_always_on_top records lock-free, a retry within the
+    /// deadline stays pending (Ok), and a retry past
+    /// EDITOR_OPEN_TIMEOUT_SECS answers immediately with the
+    /// named editor-open-timeout failure instead of silently
+    /// claiming success.
+    #[test]
+    fn hung_editor_creation_never_blocks_audio_loop_calls() {
+        let mut plugin = LinuxPlugin::dummy_for_test();
+        // Simulate the editor thread stuck in vendor creation:
+        // alive, holding the editor Mutex.
+        let shared = plugin.editor.clone();
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        plugin.editor_thread = Some(std::thread::spawn(move || {
+            let _guard = shared.lock().expect("editor lock");
+            let _ = locked_tx.send(());
+            let _ = release_rx.recv();
+        }));
+        locked_rx.recv().expect("editor lock held");
+        plugin.editor_open_started = Some(std::time::Instant::now());
+
+        let began = std::time::Instant::now();
+        plugin.set_always_on_top(true);
+        assert!(plugin
+            .desired_always_on_top
+            .load(std::sync::atomic::Ordering::SeqCst));
+        // Within the deadline: still opening, no false failure.
+        plugin
+            .open_editor(true, Some((10, 20)))
+            .expect("within deadline stays pending");
+        // Past the deadline: named failure, immediately.
+        plugin.editor_open_started = Some(
+            std::time::Instant::now()
+                - std::time::Duration::from_secs(crate::vst3::EDITOR_OPEN_TIMEOUT_SECS + 1),
+        );
+        let error = plugin
+            .open_editor(true, Some((10, 20)))
+            .expect_err("past deadline must fail by name");
+        assert!(
+            error.starts_with("stage=editor-open-timeout: "),
+            "unexpected error: {error}"
+        );
+        assert!(
+            began.elapsed() < std::time::Duration::from_secs(2),
+            "audio-loop calls blocked on the hung editor lock"
+        );
+        let _ = release_tx.send(());
+        if let Some(thread) = plugin.editor_thread.take() {
+            let _ = thread.join();
+        }
+    }
+
     /// Always-on-top + remembered position against a real X
     /// server (run under Xvfb: `xvfb-run cargo test`). Without
     /// a display this is a no-op, like the fake-plugin test.
@@ -2213,6 +2417,24 @@ mod tests {
             // editor-closed x/y persistence.
             assert_eq!(x11.root_position(window), Some((123, 45)));
             assert!(x11.root_size().is_some_and(|(w, h)| w >= 320 && h >= 200));
+
+            // Frame extents: absent without a WM (no correction),
+            // read back when published so the saved position can
+            // be the outer frame origin without reopen drift.
+            assert_eq!(x11.frame_extents(window), None);
+            let extents = [8u64, 8, 28, 8];
+            let _ = (x11.change_property)(
+                x11.display,
+                window,
+                x11.atom(b"_NET_FRAME_EXTENTS\0"),
+                XA_CARDINAL,
+                32,
+                PROP_MODE_REPLACE,
+                extents.as_ptr() as *const u8,
+                4,
+            );
+            let _ = (x11.flush)(x11.display);
+            assert_eq!(x11.frame_extents(window), Some((8, 28)));
 
             // Live toggle sends the EWMH client message; with no
             // WM under Xvfb nothing applies it, but it must not
