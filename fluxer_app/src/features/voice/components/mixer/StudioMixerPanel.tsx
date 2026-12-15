@@ -123,7 +123,7 @@ interface StudioInsertSlot {
 	classId?: string | null;
 	path?: string;
 	stateBase64?: string | null;
-	builtinKind?: 'gate' | 'eq' | 'compressor' | 'limiter' | 'gain' | null;
+	builtinKind?: 'gate' | 'eq' | 'compressor' | 'gain' | null;
 	builtinParams?: Record<string, number | boolean>;
 	empty?: boolean;
 }
@@ -170,7 +170,7 @@ interface EngineStatus {
 		liveRightDb: number;
 		masterLeftDb?: number;
 		masterRightDb?: number;
-		builtinGr?: Array<{slotId: string; grDb: number; clip: boolean; upwardGainDb?: number; gateOpen?: boolean | null; inDb?: number; outDb?: number}>;
+		builtinGr?: Array<{slotId: string; grDb: number; clip: boolean; gateOpen?: boolean | null; inDb?: number; outDb?: number}>;
 		tickLateMs?: number;
 		captureRingMs?: number;
 	} | null;
