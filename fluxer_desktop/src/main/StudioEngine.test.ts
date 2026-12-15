@@ -110,6 +110,27 @@ describe('parseEngineEvent editor diagnostics', () => {
 		});
 	});
 
+	it('parses per-slot loading state for the 読込中 badge', () => {
+		const event = parseEngineEvent(
+			JSON.stringify({
+				type: 'latency',
+				totalSamples: 0,
+				totalMs: 0,
+				slots: [
+					{slotId: 'ext-1', latencySamples: 0, failed: false, loading: true, chain: 'voice'},
+					{slotId: 'ext-2', latencySamples: 0, failed: true, loading: false, chain: 'voice'},
+				],
+			}),
+		);
+		expect(event).toMatchObject({
+			type: 'latency',
+			slots: [
+				{slotId: 'ext-1', loading: true, failed: false},
+				{slotId: 'ext-2', loading: false, failed: true},
+			],
+		});
+	});
+
 	it('parses measured latency-diagnostics events', () => {
 		expect(
 			parseEngineEvent(
@@ -249,6 +270,10 @@ if (mode !== 'no-ready') emit({type: 'ready', version: 'test', platform: 'test'}
 if (mode === 'ready-pcm') setInterval(pcm, 10);
 if (mode === 'crash') setTimeout(() => process.exit(3), 150);
 if (mode === 'exit-zero') setTimeout(() => process.exit(0), 150);
+if (mode === 'error-recover') {
+	setTimeout(() => emit({type: 'error', source: 'input-1', message: 'self-capture warning'}), 50);
+	setTimeout(() => emit({type: 'capture-recovered', source: 'input-1'}), 400);
+}
 let buffer = '';
 process.stdin.on('data', (chunk) => {
 	buffer += chunk.toString('utf8');
@@ -420,6 +445,14 @@ describe('StudioEngine lifecycle (fake engine process)', () => {
 		await sleep(350);
 		expect(engine.getStatus().running).toBe(true);
 		expect(engine.getStatus().ready).toBe(true);
+	});
+
+	it('recovery event clears the sticky engine warning', async () => {
+		const {engine} = makeEngine('error-recover');
+		const profile = profileWithSlot();
+		engine.setActivity({...IDLE_ACTIVITY, inCall: true}, profile);
+		await waitFor(() => (engine.getStatus().lastError ?? '').includes('self-capture'));
+		await waitFor(() => engine.getStatus().lastError == null);
 	});
 
 	it('kills and restarts an engine that never becomes ready', async () => {
