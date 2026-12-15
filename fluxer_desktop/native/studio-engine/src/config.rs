@@ -117,8 +117,31 @@ impl CaptureInputConfig {
     /// Render-endpoint loopback recaptures Fluxer's own playback
     /// (unlike process loopback, which excludes the own tree).
     pub fn is_render_loopback(&self) -> bool {
-        self.input_kind == "wasapi-loopback"
-            || self.input_group.as_deref() == Some("render-loopback")
+        // Group wins: a capture-endpoint loopback (Stereo Mix /
+        // IF loopback pair) may carry the legacy wasapi-loopback
+        // kind but is opened as a capture endpoint, not render
+        // loopback, and does not recapture own playback.
+        match self.input_group.as_deref() {
+            Some("render-loopback") => true,
+            Some("capture") | Some("process-loopback") => false,
+            _ => self.input_kind == "wasapi-loopback",
+        }
+    }
+    /// Canonical capture category for same-output identity:
+    /// notation differences (kind vs group) must not defeat
+    /// duplicate suppression.
+    pub fn capture_category(&self) -> &'static str {
+        match self.input_group.as_deref() {
+            Some("process-loopback") => "process",
+            Some("render-loopback") => "render",
+            Some("capture") => "capture",
+            _ => match self.input_kind.as_str() {
+                "wasapi-process-loopback" => "process",
+                "wasapi-loopback" => "render",
+                "unknown-system-audio" => "unknown-system",
+                _ => "capture",
+            },
+        }
     }
 }
 
@@ -1230,10 +1253,18 @@ impl EngineConfig {
     /// True when two selections capture the same output: same
     /// endpoint, or same app (pid, or exe name across restarts).
     fn same_output(a: &CaptureInputConfig, b: &CaptureInputConfig) -> bool {
-        if a.input_kind != b.input_kind {
+        let (cat_a, cat_b) = (a.capture_category(), b.capture_category());
+        // Screen-share system audio with unknown identity may
+        // contain any render/process output: suppress those
+        // mixer inputs (assignment kept) instead of doubling.
+        if cat_a == "unknown-system" || cat_b == "unknown-system" {
+            let other = if cat_a == "unknown-system" { cat_b } else { cat_a };
+            return matches!(other, "render" | "process" | "unknown-system");
+        }
+        if cat_a != cat_b {
             return false;
         }
-        if a.input_kind == "wasapi-process-loopback" {
+        if cat_a == "process" {
             return (a.target_process_id.is_some()
                 && a.target_process_id == b.target_process_id)
                 || (a.target_process_name.is_some()
@@ -1243,6 +1274,12 @@ impl EngineConfig {
                         == b.target_process_name
                             .as_deref()
                             .map(str::to_lowercase));
+        }
+        // Default render endpoint (no device id) may be the
+        // specific endpoint on the other side: treat as same
+        // output for suppression rather than doubling.
+        if cat_a == "render" && (a.device_id.is_none() || b.device_id.is_none()) {
+            return true;
         }
         if a.device_id.is_none() || a.device_id != b.device_id {
             return false;
@@ -1254,6 +1291,17 @@ impl EngineConfig {
             (Some(left), Some(right)) => left == right,
             _ => true,
         }
+    }
+
+    /// Direct audio-share self-capture: a render-loopback
+    /// designated output also captures Fluxer's own playback.
+    /// Process loopback excludes the own tree; capture
+    /// endpoints hear only what the interface routes in.
+    pub fn audio_share_self_captures(&self) -> bool {
+        self.settings
+            .audio_share_output
+            .as_ref()
+            .is_some_and(|output| output.is_render_loopback())
     }
 
     /// Mixer source ids capturing the designated audio-share
@@ -1799,6 +1847,44 @@ mod tests {
         let config = EngineConfig::from_profile(&monitor_only);
         assert!(!config.render_loopback_self_capture());
         assert_eq!(config.route_gain("input-1", "record-bus"), Some(3.0));
+    }
+
+    #[test]
+    fn same_output_normalizes_notation_default_and_unknown() {
+        let input = |kind: &str, group: Option<&str>, device: Option<&str>| CaptureInputConfig {
+            source_id: "input-1".into(),
+            input_kind: kind.into(),
+            input_group: group.map(str::to_string),
+            device_id: device.map(str::to_string),
+            target_process_id: None,
+            target_process_name: None,
+            channel_pair_start: Some(0),
+        };
+        // Capture-endpoint loopback (legacy kind, capture group)
+        // is not render loopback and does not match it.
+        let capture = input("wasapi-loopback", Some("capture"), Some("{cap-1}"));
+        assert!(!capture.is_render_loopback());
+        assert_eq!(capture.capture_category(), "capture");
+        let render = input("wasapi-loopback", Some("render-loopback"), Some("{cap-1}"));
+        assert!(!EngineConfig::same_output(&capture, &render));
+        // Notation difference: kind-only vs group-only render.
+        let kind_only = input("wasapi-loopback", None, Some("{spk}"));
+        let group_only = input("hardware-loopback", Some("render-loopback"), Some("{spk}"));
+        assert!(EngineConfig::same_output(&kind_only, &group_only));
+        // Default render endpoint matches a specific one.
+        let default_render = input("wasapi-loopback", Some("render-loopback"), None);
+        assert!(EngineConfig::same_output(&default_render, &kind_only));
+        // Unknown screen-share system audio suppresses render
+        // and process inputs, not capture endpoints.
+        let unknown = input("unknown-system-audio", None, None);
+        assert!(EngineConfig::same_output(&unknown, &kind_only));
+        assert!(!EngineConfig::same_output(&unknown, &capture));
+        // Direct share self-capture only for render designated.
+        let mut config = EngineConfig::default();
+        config.settings.audio_share_output = Some(kind_only);
+        assert!(config.audio_share_self_captures());
+        config.settings.audio_share_output = Some(capture);
+        assert!(!config.audio_share_self_captures());
     }
 
     #[test]
