@@ -109,14 +109,6 @@ const VOICE_ACTIVATION_DESCRIPTOR = msg({
 	message: 'Voice activation',
 	comment: 'Settings search synonym. Used to match this term when the user types it in the settings search bar.',
 });
-const ACTIVITY_THRESHOLD_DESCRIPTOR = msg({
-	message: 'Activity threshold',
-	comment: 'Settings search synonym. Used to match this term when the user types it in the settings search bar.',
-});
-const AUTO_SENSITIVITY_DESCRIPTOR = msg({
-	message: 'Auto sensitivity',
-	comment: 'Settings search synonym. Used to match this term when the user types it in the settings search bar.',
-});
 
 const CUSTOM_PROFILE_DESCRIPTOR = msg({
 	message: 'Custom profile',
@@ -260,8 +252,6 @@ export const voiceVideoSections = [
 			PUSH_TO_TALK_SOUND_DESCRIPTOR,
 			RELEASE_DELAY_DESCRIPTOR,
 			VOICE_ACTIVATION_DESCRIPTOR,
-			ACTIVITY_THRESHOLD_DESCRIPTOR,
-			AUTO_SENSITIVITY_DESCRIPTOR,
 			KEYBIND_DESCRIPTOR,
 			SHORTCUT_DESCRIPTOR,
 			CUSTOM_PROFILE_DESCRIPTOR,
