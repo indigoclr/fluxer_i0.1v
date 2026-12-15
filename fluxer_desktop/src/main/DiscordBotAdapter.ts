@@ -621,7 +621,19 @@ const receiveDecoders = new Map<string, OpusDecoderLike>();
  * fill hit zero at every chunk boundary. Per-speaker FIFOs keep
  * frames sequential; the renderer ring adds the jitter buffer. */
 export const RECEIVE_FRAME_FRAMES = 960; // 20 ms at 48 kHz
-const RECEIVE_QUEUE_CAP_FRAMES = 10; // 200 ms per speaker, drop oldest
+export const RECEIVE_TICK_MS = 20;
+const RECEIVE_QUEUE_CAP_FRAMES = 15; // 300 ms per speaker, drop oldest
+/** Max frames one late tick may emit to repay schedule debt.
+ * A main-process stall (engine IPC, encode, GC) delays the 20 ms
+ * tick while packets keep queueing here; emitting only one frame
+ * per tick afterwards releases the backlog at exactly realtime
+ * rate, so the renderer ring — drained during the stall — stays
+ * at zero standing fill forever and every later jitter underruns
+ * (severely choppy, unintelligible receive while send, which has
+ * its own player/server buffers, stays smooth). Repaying the
+ * debt as one burst chunk moves the backlog into the playback
+ * ring where it belongs and restores its jitter headroom. */
+export const RECEIVE_MAX_CATCHUP_FRAMES = 12; // 240 ms per tick
 /** PLC: a missing frame repeats the last frame decaying; after
  * this many concealed frames the timeline continues as explicit
  * silence, then the speaker is dropped. The sink therefore always
@@ -641,6 +653,16 @@ interface ReceiveSpeaker {
 }
 const receiveSpeakers = new Map<string, ReceiveSpeaker>();
 let receiveTickTimer: ReturnType<typeof setInterval> | null = null;
+/** Wall-clock time the next receive tick is due (schedule debt). */
+let receiveNextTickAtMs = 0;
+
+/** Frames a tick that fired `lateMs` behind schedule must emit:
+ * the frame due now plus one per whole missed 20 ms slot,
+ * capped so a long stall cannot dump unbounded audio at once. */
+export function receiveCatchupFrames(lateMs: number): number {
+	if (!Number.isFinite(lateMs) || lateMs < RECEIVE_TICK_MS) return 1;
+	return Math.min(RECEIVE_MAX_CATCHUP_FRAMES, 1 + Math.floor(lateMs / RECEIVE_TICK_MS));
+}
 
 /**
  * Samples (per channel) to consume for one 20 ms output frame at a
@@ -700,7 +722,9 @@ export function plcFrame(lastFrame: Float32Array | null, step: number): Float32A
 	return out;
 }
 
-function receiveTick(): void {
+/** Mix one 20 ms frame from every speaker; null when no speaker
+ * timeline remains (all dropped after their silence tails). */
+function mixOneReceiveFrame(): Float32Array | null {
 	const mix = new Float32Array(RECEIVE_FRAME_FRAMES * 2);
 	let any = false;
 	for (const [userId, speaker] of receiveSpeakers) {
@@ -738,14 +762,45 @@ function receiveTick(): void {
 		any = true;
 		for (let i = 0; i < mix.length; i++) mix[i] = (mix[i] ?? 0) + (frame[i] ?? 0);
 	}
-	if (!any) {
+	if (!any) return null;
+	for (let i = 0; i < mix.length; i++) mix[i] = Math.max(-1, Math.min(1, mix[i] ?? 0));
+	return mix;
+}
+
+function receiveTick(): void {
+	const now = Date.now();
+	// Repay schedule debt: a tick delayed by a main-process stall
+	// emits every frame that fell due meanwhile as ONE chunk, so
+	// the renderer ring refills immediately instead of starving at
+	// zero standing fill while the backlog drains at realtime
+	// rate here. Debt beyond the cap is forgiven (the per-speaker
+	// queue cap already dropped the oldest audio).
+	const framesDue = receiveCatchupFrames(now - receiveNextTickAtMs);
+	receiveNextTickAtMs += framesDue * RECEIVE_TICK_MS;
+	if (receiveNextTickAtMs <= now) receiveNextTickAtMs = now + RECEIVE_TICK_MS;
+	const frames: Array<Float32Array> = [];
+	for (let i = 0; i < framesDue; i++) {
+		const frame = mixOneReceiveFrame();
+		if (frame == null) break;
+		frames.push(frame);
+	}
+	if (frames.length === 0) {
 		if (receiveTickTimer != null) clearInterval(receiveTickTimer);
 		receiveTickTimer = null;
+		receiveNextTickAtMs = 0;
 		return;
 	}
-	for (let i = 0; i < mix.length; i++) mix[i] = Math.max(-1, Math.min(1, mix[i] ?? 0));
+	let chunk: Float32Array;
+	if (frames.length === 1) {
+		chunk = frames[0]!;
+	} else {
+		chunk = new Float32Array(frames.length * RECEIVE_FRAME_FRAMES * 2);
+		frames.forEach((frame, index) => {
+			chunk.set(frame, index * RECEIVE_FRAME_FRAMES * 2);
+		});
+	}
 	try {
-		receivePcmSink?.(mix);
+		receivePcmSink?.(chunk);
 	} catch {
 		// Playback sink failure must not break the voice connection.
 	}
@@ -765,7 +820,8 @@ export function queueReceivedPcm(userId: string, samples: Float32Array): void {
 	speaker.buffer = joined.length > capSamples ? joined.slice(joined.length - capSamples) : joined;
 	speaker.missingTicks = 0;
 	if (receiveTickTimer == null) {
-		receiveTickTimer = setInterval(receiveTick, 20);
+		receiveNextTickAtMs = Date.now() + RECEIVE_TICK_MS;
+		receiveTickTimer = setInterval(receiveTick, RECEIVE_TICK_MS);
 	}
 }
 
@@ -781,6 +837,7 @@ function clearReceiveDecoders(): void {
 	receiveDecoders.clear();
 	if (receiveTickTimer != null) clearInterval(receiveTickTimer);
 	receiveTickTimer = null;
+	receiveNextTickAtMs = 0;
 	receiveSpeakers.clear();
 }
 let notificationSink: ((notification: DiscordNotification) => void) | null = null;
@@ -1404,7 +1461,14 @@ export async function listDiscordMembers(guildId:unknown){return listDiscordMemb
 export function normalizeDiscordMessageLimit(limit: unknown): number {
 	return normalizeCacheLimit(typeof limit === 'number' ? limit : Number.NaN, 20, 1, 50);
 }
-export async function listDiscordMessages(channelId:unknown,limit:unknown){const capped=normalizeDiscordMessageLimit(limit);return cached(`messages:${String(channelId)}:${capped}`,10_000,()=>listDiscordMessagesUncached(channelId,capped));}
+export async function listDiscordMessages(channelId:unknown,limit:unknown,force=false){
+  const capped=normalizeDiscordMessageLimit(limit);
+  // Explicit history fetch (the UI button) must reach Discord: the
+  // SWR stale copy (empty/failed first load) used to answer it, so
+  // history stayed invisible no matter how often it was requested.
+  if(force===true) discordCache.invalidate(`messages:${String(channelId)}:`);
+  return cached(`messages:${String(channelId)}:${capped}`,10_000,()=>listDiscordMessagesUncached(channelId,capped));
+}
 export async function getDiscordGuildOverview(guildId:unknown,full=false){return cached(`overview:${String(guildId)}:${full?'full':'core'}`,60_000,()=>getDiscordGuildOverviewUncached(guildId,full));}
 
 /** Guilds (servers) the bot has been invited to. Read-only. */
