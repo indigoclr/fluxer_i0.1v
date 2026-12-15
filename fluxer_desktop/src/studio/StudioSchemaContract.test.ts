@@ -254,15 +254,19 @@ describe('shared defaults', () => {
 	it('renderer builtin-defaults.json equals desktop DEFAULT_BUILTIN_PARAMS', () => {
 		const renderer = JSON.parse(read('fluxer_app/src/features/voice/studio/builtin-defaults.json'));
 		expect(renderer).toEqual(JSON.parse(JSON.stringify(DEFAULT_BUILTIN_PARAMS)));
-		// Limiter upward defaults unified at 100/300 (was 50/200 in mixer).
-		expect(renderer.limiter.upwardAttackMs).toBe(100);
-		expect(renderer.limiter.upwardReleaseMs).toBe(300);
+		// Gain limiter section: off + TP off by default.
+		expect(renderer.gain).toMatchObject({limiterEnabled: false, limiterTruePeak: false, limiterCeilingDb: -1, limiterThresholdDb: -3, limiterReleaseMs: 100});
+		expect(renderer).not.toHaveProperty('limiter');
 	});
 
-	it('rust limiter defaults match (upward 100/300)', () => {
+	it('rust gain limiter defaults match (off, TP off, -1/-3/100)', () => {
 		const dsp = read('fluxer_desktop/native/studio-engine/src/dsp.rs');
-		expect(dsp).toContain('upward_attack_ms: 100.0');
-		expect(dsp).toContain('upward_release_ms: 300.0');
+		expect(dsp).toContain('limiter_enabled: false');
+		expect(dsp).toContain('limiter_true_peak: false');
+		expect(dsp).toContain('limiter_ceiling_db: -1.0');
+		expect(dsp).toContain('limiter_threshold_db: -3.0');
+		expect(dsp).toContain('limiter_release_ms: 100.0');
+		expect(dsp).not.toContain('upward_max_boost_db');
 	});
 
 	it('rust discord gain reads canonical discord.gainDb', () => {
@@ -426,9 +430,10 @@ describe('builtin ranges single source (2026-12-15)', () => {
 			expect(line).not.toMatch(/\smax=\{/);
 			expect(line).not.toContain('defaultValue=');
 		}
-		// Limiter upward fallbacks match the 100/300 defaults.
-		expect(strip).toContain("num('upwardAttackMs', 100)");
-		expect(strip).toContain("num('upwardReleaseMs', 300)");
+		// Gain limiter/TP fallbacks match defaults; no upward UI.
+		expect(strip).toContain("bool('limiterEnabled', false)");
+		expect(strip).toContain("bool('limiterTruePeak', false)");
+		expect(strip).not.toContain('upward');
 	});
 
 	it('eq slope snaps 18 -> 12 and 24 -> 24 like Rust/editor', () => {
