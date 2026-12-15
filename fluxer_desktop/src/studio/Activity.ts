@@ -86,6 +86,20 @@ export interface ActivityState {
 	 * Same post-master Master OUT gate as voiceSendMuted.
 	 */
 	readonly pushToTalkGated?: boolean;
+	/**
+	 * Explicit Master OUT no-send: input sync unresolved
+	 * (incl. explicit-selection guards) or fixed-input
+	 * capture failure. Reported by the sync-state owner
+	 * (renderer, source 'voice') and OR-ed with the fixed
+	 * capture error in main, independent of any mounted
+	 * surface — closing Discord mode never re-opens a live
+	 * Discord send from the previously synced device.
+	 * Gates only the Master OUT portion (Fluxer track and
+	 * the Discord tap); the designated-output direct audio
+	 * share bypasses Master and is not gated. Resolution /
+	 * capture recovery clears it and the same send resumes.
+	 */
+	readonly masterSendBlocked?: boolean;
 }
 
 export interface PowerPlan {
@@ -107,6 +121,7 @@ export const IDLE_ACTIVITY: ActivityState = {
 	micTestMonitor: false,
 	voiceSendMuted: false,
 	pushToTalkGated: false,
+	masterSendBlocked: false,
 	shareAudioDirect: false,
 	screenShareAudioDirect: false,
 	screenShareAudioOutput: null,
@@ -196,16 +211,24 @@ export class PowerManager {
 
 /**
  * Who reported an activity change. Each surface owns only its own
- * flags, so e.g. closing the mixer cannot clear the call flag and
- * leaving a voice channel cannot clear the manual test toggles.
+ * flags, so e.g. closing the mixer cannot clear the call flag.
  * (Root cause of "engine stays stopped in a voice channel",
  * 2026-12-14: nothing reported inCall on voice connect at all, and
  * all surfaces shared one flat flag set.)
+ *
+ * The old manual call-test toggles (source 'test') were deleted
+ * with their settings panel: the only remaining reporter was a
+ * clear-on-close, so the manual in-call/live/Discord flags were
+ * unreachable. 'test' is now an unknown source and ignored,
+ * like any other unowned report.
  */
-export type ActivitySource = 'voice' | 'mixer' | 'settings' | 'test' | 'discord' | 'share' | 'screen' | 'mic-test' | 'legacy';
+export type ActivitySource = 'voice' | 'mixer' | 'settings' | 'discord' | 'share' | 'screen' | 'mic-test' | 'legacy';
 
 export interface ActivityReport extends Partial<ActivityState> {
 	readonly source?: string;
+	/** Renderer gate-report sequence (ack correlation only;
+	 * the aggregator ignores it, main echoes applied values). */
+	readonly gateSeq?: number;
 	/** Encoder overload reported by the share surface (low-spec). */
 	readonly encodeOverload?: boolean;
 }
@@ -213,8 +236,6 @@ export interface ActivityReport extends Partial<ActivityState> {
 
 export class ActivityAggregator {
 	private voiceInCall = false;
-	private manualInCall = false;
-	private liveSharing = false;
 	/** Audio share enabled with a designated output (source 'share').
 	 * Direct-share state only: enabling audio share alone is not
 	 * a live send and must not wake capture/engine by itself. */
@@ -225,18 +246,17 @@ export class ActivityAggregator {
 	private screenShareAudioDirect = false;
 	private screenShareAudioOutput: ScreenShareAudioOutputIdentity | null = null;
 	private discordSending = false;
-	/** Manual test Discord toggle (independent of the real adapter). */
-	private manualDiscordSending = false;
 	private micTestMonitor = false;
 	private voiceSendMuted = false;
 	private pushToTalkGated = false;
+	private masterSendBlocked = false;
 	private readonly uiVisibleBySource = new Map<ActivitySource, boolean>();
 	private readonly metersVisibleBySource = new Map<ActivitySource, boolean>();
 
 	public get state(): ActivityState {
 		return {
-			inCall: this.voiceInCall || this.manualInCall,
-			liveSharing: this.liveSharing || this.screenLiveSharing,
+			inCall: this.voiceInCall,
+			liveSharing: this.screenLiveSharing,
 			// Audio share (designated output, screen share without
 			// video) is itself direct; screen audio is direct only
 			// while its publication exists.
@@ -245,12 +265,13 @@ export class ActivityAggregator {
 			screenShareAudioOutput: this.screenShareAudioDirect
 				? (this.screenShareAudioOutput ?? UNKNOWN_SYSTEM_AUDIO_IDENTITY)
 				: null,
-			discordSending: this.discordSending || this.manualDiscordSending,
+			discordSending: this.discordSending,
 			studioUiVisible: [...this.uiVisibleBySource.values()].some(Boolean),
 			metersVisible: [...this.metersVisibleBySource.values()].some(Boolean),
 			micTestMonitor: this.micTestMonitor,
 			voiceSendMuted: this.voiceSendMuted,
 			pushToTalkGated: this.pushToTalkGated,
+			masterSendBlocked: this.masterSendBlocked,
 		};
 	}
 
@@ -258,15 +279,13 @@ export class ActivityAggregator {
 	public activeSources(): Array<string> {
 		const sources: Array<string> = [];
 		if (this.voiceInCall) sources.push('voice-channel');
-		if (this.manualInCall) sources.push('manual-test');
-		if (this.liveSharing) sources.push('live-sharing');
 		if (this.shareAudioDirect) sources.push('audio-share');
 		if (this.screenLiveSharing) sources.push('screen-share');
 		if (this.screenShareAudioDirect) sources.push('screen-share-audio-direct');
 		if (this.discordSending) sources.push('discord');
-		if (this.manualDiscordSending) sources.push('manual-test-discord');
 		if (this.micTestMonitor) sources.push('mic-test');
 		if (this.pushToTalkGated) sources.push('ptt-gated');
+		if (this.masterSendBlocked) sources.push('master-send-blocked');
 		for (const [source, visible] of this.uiVisibleBySource) {
 			if (visible) sources.push(`ui:${source}`);
 		}
@@ -279,14 +298,15 @@ export class ActivityAggregator {
 	public update(report: ActivityReport): ActivityState {
 		const source = (report.source ?? 'legacy') as ActivitySource;
 		// Per-source field whitelist: a surface may only change the
-		// flags it owns. Test toggles must never clear the real
-		// Discord-sending or settings-UI flags, and unknown sources
-		// are ignored entirely.
+		// flags it owns. No surface may clear another's flags
+		// (e.g. the real Discord-sending or settings-UI flags),
+		// and unknown sources are ignored entirely.
 		switch (source) {
 			case 'voice':
 				if (typeof report.inCall === 'boolean') this.voiceInCall = report.inCall;
 				if (typeof report.voiceSendMuted === 'boolean') this.voiceSendMuted = report.voiceSendMuted;
 				if (typeof report.pushToTalkGated === 'boolean') this.pushToTalkGated = report.pushToTalkGated;
+				if (typeof report.masterSendBlocked === 'boolean') this.masterSendBlocked = report.masterSendBlocked;
 				// Leaving the call does NOT clear the mute gate:
 				// overall mute is current user state shared by
 				// Fluxer and Discord sending, and Discord-only
@@ -309,7 +329,7 @@ export class ActivityAggregator {
 				break;
 			case 'screen':
 				// Real screen-share publish state; independent of the
-				// audio-share slot and manual test toggles.
+				// audio-share slot.
 				if (typeof report.liveSharing === 'boolean') this.screenLiveSharing = report.liveSharing;
 				if (typeof report.screenShareAudioDirect === 'boolean') {
 					this.screenShareAudioDirect = report.screenShareAudioDirect;
@@ -341,27 +361,10 @@ export class ActivityAggregator {
 					this.metersVisibleBySource.set(source, report.metersVisible);
 				}
 				break;
-			case 'test':
-				if (typeof report.inCall === 'boolean') this.manualInCall = report.inCall;
-				if (typeof report.liveSharing === 'boolean') this.liveSharing = report.liveSharing;
-				// The test Discord toggle owns only the manual flag; it
-				// must work (it was silently dropped) without ever
-				// clearing the real adapter's sending state.
-				if (typeof report.discordSending === 'boolean') this.manualDiscordSending = report.discordSending;
-				if (typeof report.studioUiVisible === 'boolean') {
-					this.uiVisibleBySource.set('test', report.studioUiVisible);
-					if (!report.studioUiVisible && typeof report.metersVisible !== 'boolean') {
-						this.metersVisibleBySource.set('test', false);
-					}
-				}
-				if (typeof report.metersVisible === 'boolean') {
-					this.metersVisibleBySource.set('test', report.metersVisible);
-				}
-				break;
 			case 'legacy':
-				if (typeof report.inCall === 'boolean') this.manualInCall = report.inCall;
-				if (typeof report.liveSharing === 'boolean') this.liveSharing = report.liveSharing;
-				if (typeof report.discordSending === 'boolean') this.discordSending = report.discordSending;
+				// Source-less reports own only UI visibility;
+				// call/live/Discord flags have real owners and
+				// an unowned report must not set or clear them.
 				if (typeof report.studioUiVisible === 'boolean') {
 					this.uiVisibleBySource.set('legacy', report.studioUiVisible);
 					if (!report.studioUiVisible && typeof report.metersVisible !== 'boolean') {
@@ -380,17 +383,15 @@ export class ActivityAggregator {
 
 	public reset(): ActivityState {
 		this.voiceInCall = false;
-		this.manualInCall = false;
-		this.liveSharing = false;
 		this.shareAudioDirect = false;
 		this.screenLiveSharing = false;
 		this.screenShareAudioDirect = false;
 		this.screenShareAudioOutput = null;
 		this.discordSending = false;
-		this.manualDiscordSending = false;
 		this.micTestMonitor = false;
 		this.voiceSendMuted = false;
 		this.pushToTalkGated = false;
+		this.masterSendBlocked = false;
 		this.uiVisibleBySource.clear();
 		this.metersVisibleBySource.clear();
 		return this.state;
