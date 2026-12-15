@@ -399,7 +399,9 @@ const VoiceParticipantTileInner = observer(function VoiceParticipantTileInner({
 	});
 	const streamVolume = StreamAudioPrefs.getVolume(streamKey);
 	const isStreamMuted = StreamAudioPrefs.isMuted(streamKey);
-	const streamAudioPlaybackEnabled = isStreamAudioPlaybackEnabled(streamKey);
+	// Deafen silences watched screen-share audio as well as voice.
+	const streamAudioPlaybackEnabled =
+		isStreamAudioPlaybackEnabled(streamKey) && !isSelfDeafened && !isModeratorDeafened;
 	const hasStreamAudioPrefsEntry = StreamAudioPrefs.hasEntry(streamKey);
 	const isSubscribed = Boolean(publication?.isSubscribed);
 	const hasSubscribedScreenShareVideo = isSubscribed && hasVideo;
