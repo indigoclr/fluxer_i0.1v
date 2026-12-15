@@ -44,9 +44,6 @@ import type {
 	NativeAudioPlaybackDevice,
 	NativeAudioStartOptions,
 	NativeAudioStartResult,
-	NativeScreenCaptureLifecycleEventKind,
-	NativeScreenCaptureLifecycleMessage,
-	NativeScreenCaptureLifecycleSource,
 	NotificationOptions,
 	NotificationResult,
 	SetDesktopTroubleshootingDisableHardwareAccelerationOptions,
@@ -122,45 +119,6 @@ class DesktopCapabilityManifestContractError extends TypeError {
 interface AccessibilityStartupSettings {
 	syncReducedMotionWithSystem: boolean;
 	reducedMotionOverride: boolean | null;
-}
-
-const NATIVE_SCREEN_CAPTURE_LIFECYCLE_KINDS: ReadonlySet<NativeScreenCaptureLifecycleEventKind> = new Set([
-	'error',
-	'closed',
-	'closed-clean',
-	'stalled',
-	'diagnostic',
-]);
-
-const NATIVE_SCREEN_CAPTURE_LIFECYCLE_SOURCES: ReadonlySet<NativeScreenCaptureLifecycleSource> = new Set([
-	'delegate',
-	'programmatic',
-]);
-
-const NATIVE_SCREEN_CAPTURE_LIFECYCLE_MAX_MESSAGE_LENGTH = 4096;
-const NATIVE_SCREEN_CAPTURE_LIFECYCLE_MAX_CAPTURE_ID_LENGTH = 256;
-
-function validateNativeScreenCaptureLifecycleMessage(value: unknown): NativeScreenCaptureLifecycleMessage | null {
-	if (!isRecord(value)) return null;
-	const captureId = value['captureId'];
-	if (typeof captureId !== 'string') return null;
-	if (captureId.length === 0) return null;
-	if (captureId.length > NATIVE_SCREEN_CAPTURE_LIFECYCLE_MAX_CAPTURE_ID_LENGTH) return null;
-	const kind = value['kind'];
-	if (typeof kind !== 'string') return null;
-	if (!NATIVE_SCREEN_CAPTURE_LIFECYCLE_KINDS.has(kind as NativeScreenCaptureLifecycleEventKind)) return null;
-	const rawMessage = value['message'];
-	const message =
-		typeof rawMessage === 'string' ? rawMessage.slice(0, NATIVE_SCREEN_CAPTURE_LIFECYCLE_MAX_MESSAGE_LENGTH) : '';
-	const rawSource = value['source'];
-	const source =
-		typeof rawSource === 'string' &&
-		NATIVE_SCREEN_CAPTURE_LIFECYCLE_SOURCES.has(rawSource as NativeScreenCaptureLifecycleSource)
-			? (rawSource as NativeScreenCaptureLifecycleSource)
-			: undefined;
-	return source === undefined
-		? {captureId, kind: kind as NativeScreenCaptureLifecycleEventKind, message}
-		: {captureId, kind: kind as NativeScreenCaptureLifecycleEventKind, message, source};
 }
 
 function readLegacyAccessibilityStartupSettings(): AccessibilityStartupSettings | null {
@@ -654,9 +612,6 @@ const api: ElectronAPI = {
 	shouldPlayNotificationSound: (): Promise<boolean> => ipcRenderer.invoke('notification-sound-allowed'),
 	getStreamerModeCaptureAppStatus: (): Promise<StreamerModeCaptureAppStatus> =>
 		ipcRenderer.invoke('streamer-mode:get-capture-app-status'),
-	closeNotification: (id: string): void => {
-		ipcRenderer.send('close-notification', id);
-	},
 	closeNotifications: (ids: Array<string>): void => {
 		ipcRenderer.send('close-notifications', ids);
 	},
@@ -898,17 +853,6 @@ const api: ElectronAPI = {
 			};
 			ipcRenderer.on('native-audio:end', handler);
 			return () => ipcRenderer.removeListener('native-audio:end', handler);
-		},
-	},
-	nativeScreenCapture: {
-		onLifecycleEvent: (callback: (message: NativeScreenCaptureLifecycleMessage) => void): (() => void) => {
-			const handler = (_event: Electron.IpcRendererEvent, message: unknown): void => {
-				const validated = validateNativeScreenCaptureLifecycleMessage(message);
-				if (!validated) return;
-				callback(validated);
-			};
-			ipcRenderer.on('native-screen-capture:lifecycle', handler);
-			return () => ipcRenderer.removeListener('native-screen-capture:lifecycle', handler);
 		},
 	},
 	voiceEngine: {
