@@ -156,6 +156,7 @@ import {VoiceEngineV2AppSourceLifecycleBridge} from '@app/features/voice/engine/
 import {VoiceEngineV2AppStatsHostAdapter} from '@app/features/voice/engine/v2/VoiceEngineV2AppStatsHostAdapter';
 import VoiceEngineV2AppSubscriptionAdapter from '@app/features/voice/engine/v2/VoiceEngineV2AppSubscriptionAdapter';
 import voiceEngineV2AppVoiceStateAdapter from '@app/features/voice/engine/v2/VoiceEngineV2AppVoiceStateAdapter';
+import {runBoundedTeardown} from '@app/features/voice/engine/VoiceTeardown';
 import type {DisplayScreenShareCaptureContext} from '@app/features/voice/engine/voice_screen_share_manager/shared';
 import ActiveScreenShareSource from '@app/features/voice/state/ActiveScreenShareSource';
 import CallMediaPrefs from '@app/features/voice/state/CallMediaPrefs';
@@ -223,6 +224,10 @@ import React from 'react';
 
 const logger = new Logger('MediaEngineFacade');
 const VOICE_P2P_PEER_FAILED_MODAL_KEY = 'voice-p2p-peer-failed';
+/** Gate 0: screen-share stop may not block voice disconnect. */
+const VOICE_TEARDOWN_TIMEOUT_MS = 2500;
+/** Connection throttle is 1s; an explicit rejoin waits it out once. */
+const VOICE_CONNECT_THROTTLE_RETRY_MS = 1100;
 
 function voiceGateAction(channelType: number | undefined): TierGatedAction {
 	if (channelType === ChannelTypes.DM) return TierGatedActions.CALL;
@@ -1327,7 +1332,26 @@ class MediaEngineFacade extends Store {
 			});
 			await this.disconnectForChannelMove('user');
 		}
-		if (!voiceEngineV2AppConnectionHostAdapter.startConnection(guildId, channelId)) return;
+		if (!voiceEngineV2AppConnectionHostAdapter.startConnection(guildId, channelId)) {
+			// Explicit join/rejoin must not silently disappear in
+			// the 1s connection throttle. Wait it out once, then
+			// re-check that another attempt has not superseded us.
+			logger.debug('Voice connection throttled; retrying explicit join once', {guildId, channelId});
+			await new Promise<void>((resolve) => setTimeout(resolve, VOICE_CONNECT_THROTTLE_RETRY_MS));
+			const retryDecision = selectMediaEngineConnectRequestDecision(this.facadeSnapshot, {
+				guildId,
+				channelId,
+				connected: voiceEngineV2AppConnectionHostAdapter.connected,
+				connecting: voiceEngineV2AppConnectionHostAdapter.connecting,
+				currentGuildId: voiceEngineV2AppConnectionHostAdapter.guildId,
+				currentChannelId: voiceEngineV2AppConnectionHostAdapter.channelId,
+			});
+			if (retryDecision.type === 'noop') return;
+			if (!voiceEngineV2AppConnectionHostAdapter.startConnection(guildId, channelId)) {
+				logger.warn('Voice connection still throttled after retry; join not started', {guildId, channelId});
+				return;
+			}
+		}
 		const initialViewerStreamKeys = replaceWatchedStreamKeys(options.initialViewerStreamKeys ?? [], {
 			sync: false,
 		}).keys;
@@ -1391,16 +1415,31 @@ class MediaEngineFacade extends Store {
 		voiceEngineV2AppMediaExecutionAdapter.resetStreamTracking();
 	}
 
+	private runVoiceCleanupStep(step: string, action: () => void): void {
+		try {
+			action();
+		} catch (error) {
+			// One cleanup failure must not prevent host disconnect
+			// or the final state clear (Gate 0 disconnect invariant).
+			logger.warn('Voice cleanup step failed; continuing teardown', {step, error});
+		}
+	}
+
 	private async stopActiveScreenShareForTeardown(context: 'disconnect' | 'channel_move'): Promise<void> {
 		if (!LocalVoiceState.getSelfStream()) return;
-		try {
-			await voiceEngineV2AppScreenShareExecutionAdapter.setScreenShareEnabled(this.room, false, {
-				sendUpdate: false,
-				playSound: false,
-			});
-		} catch (error) {
-			logger.warn('Failed to stop screen share during teardown', {context, error});
-		}
+		const room = this.room;
+		await runBoundedTeardown({
+			timeoutMs: VOICE_TEARDOWN_TIMEOUT_MS,
+			teardown: () =>
+				voiceEngineV2AppScreenShareExecutionAdapter.setScreenShareEnabled(room, false, {
+					sendUpdate: false,
+					playSound: false,
+				}),
+			clear: () => undefined,
+			onError: (error) => logger.warn('Failed to stop screen share during teardown', {context, error}),
+			onTimeout: () =>
+				logger.warn('Screen-share stop timed out during teardown; disconnecting anyway', {context}),
+		});
 	}
 
 	async disconnectFromVoiceChannel(reason: 'user' | 'error' | 'server' = 'user'): Promise<void> {
@@ -1426,37 +1465,65 @@ class MediaEngineFacade extends Store {
 			return;
 		}
 		logger.debug('Voice teardown starting', {guildId, channelId, reason});
-		this.cancelPendingServerDisconnect();
-		this.transitionFacadeState({type: 'disconnect.cleanupStarted', reason});
-		await this.stopActiveScreenShareForTeardown('disconnect');
-		this.clearViewerStreamKeys();
-		this.stopTracking();
-		this.statsHostAdapter.reset();
-		if (reason === 'user' || reason === 'server') {
-			VoiceSessionRestore.clearSnapshot();
-			VoiceP2pConsent.clear();
+		try {
+			this.runVoiceCleanupStep('cancel-pending-server-disconnect', () =>
+				this.cancelPendingServerDisconnect(),
+			);
+			this.runVoiceCleanupStep('facade-cleanup-started', () =>
+				this.transitionFacadeState({type: 'disconnect.cleanupStarted', reason}),
+			);
+			await this.stopActiveScreenShareForTeardown('disconnect');
+			this.runVoiceCleanupStep('clear-viewer-stream-keys', () => this.clearViewerStreamKeys());
+			this.runVoiceCleanupStep('stop-tracking', () => this.stopTracking());
+			this.runVoiceCleanupStep('reset-stats', () => this.statsHostAdapter.reset());
+			if (reason === 'user' || reason === 'server') {
+				this.runVoiceCleanupStep('clear-session-restore', () => VoiceSessionRestore.clearSnapshot());
+				this.runVoiceCleanupStep('clear-p2p-consent', () => VoiceP2pConsent.clear());
+			}
+			if (reason !== 'server' && connectionId) {
+				this.runVoiceCleanupStep('send-voice-state-disconnect', () =>
+					sendVoiceStateDisconnect(guildId, connectionId),
+				);
+			}
+			this.runVoiceCleanupStep('disconnect-sound', () => {
+				if (!StageStartDraft.silencesVoice) SoundCommands.playSound(SoundType.VoiceDisconnect);
+			});
+			this.runVoiceCleanupStep('reset-call-layout', () => VoiceCallLayout.reset());
+			this.runVoiceCleanupStep('reset-local-media-state', () =>
+				voiceEngineV2AppMediaStateAdapter.resetLocalMediaState('disconnect'),
+			);
+			this.runVoiceCleanupStep('reset-microphone-failure-latch', () =>
+				voiceEngineV2AppMediaExecutionAdapter.resetMicrophoneFailureLatch(),
+			);
+			this.runVoiceCleanupStep('reset-media-tracking', () => this.resetLocalMediaAndScreenShareTracking());
+			this.runVoiceCleanupStep('clear-participants', () => this.voiceEngineV2Participants.clear());
+			this.runVoiceCleanupStep('discard-connection', () => {
+				if (connectionId) {
+					this.discardVoiceConnection(connectionId, {clearLocalState: true});
+				} else {
+					LocalVoiceState.clearConnectionState(connectionId);
+				}
+			});
+		} finally {
+			// Host disconnect and final facade clear are unconditional:
+			// room/engine/studio/share failure cannot leave the UI
+			// stuck connected or connecting.
+			this.runVoiceCleanupStep('host-disconnect', () =>
+				voiceEngineV2AppConnectionHostAdapter.disconnectFromVoiceChannel(reason),
+			);
+			if (reason === 'user' || reason === 'server') {
+				this.runVoiceCleanupStep('clear-session-restore-final', () =>
+					VoiceSessionRestore.clearSnapshot(),
+				);
+			}
+			if (connectionId) {
+				this.runVoiceCleanupStep('clear-call-media-prefs', () => CallMediaPrefs.clearForCall(connectionId));
+			}
+			logger.debug('Voice teardown complete', {channelId, reason});
+			this.runVoiceCleanupStep('facade-cleanup-complete', () =>
+				this.transitionFacadeState({type: 'cleanup.complete'}),
+			);
 		}
-		if (reason !== 'server' && connectionId) {
-			sendVoiceStateDisconnect(guildId, connectionId);
-		}
-		if (!StageStartDraft.silencesVoice) SoundCommands.playSound(SoundType.VoiceDisconnect);
-		VoiceCallLayout.reset();
-		voiceEngineV2AppMediaStateAdapter.resetLocalMediaState('disconnect');
-		voiceEngineV2AppMediaExecutionAdapter.resetMicrophoneFailureLatch();
-		this.resetLocalMediaAndScreenShareTracking();
-		this.voiceEngineV2Participants.clear();
-		if (connectionId) {
-			this.discardVoiceConnection(connectionId, {clearLocalState: true});
-		} else {
-			LocalVoiceState.clearConnectionState(connectionId);
-		}
-		voiceEngineV2AppConnectionHostAdapter.disconnectFromVoiceChannel(reason);
-		if (reason === 'user' || reason === 'server') {
-			VoiceSessionRestore.clearSnapshot();
-		}
-		if (connectionId) CallMediaPrefs.clearForCall(connectionId);
-		logger.debug('Voice teardown complete', {channelId, reason});
-		this.transitionFacadeState({type: 'cleanup.complete'});
 	}
 
 	private async disconnectForChannelMove(reason: 'user' | 'server'): Promise<void> {
@@ -1464,29 +1531,50 @@ class MediaEngineFacade extends Store {
 			voiceEngineV2AppConnectionHostAdapter.connectionState;
 		if (!connected && !connecting && !channelId) return;
 		logger.debug('Voice teardown for channel move', {guildId, channelId});
-		this.cancelPendingServerDisconnect();
-		this.transitionFacadeState({type: 'channelMove.cleanupStarted', reason});
-		await this.stopActiveScreenShareForTeardown('channel_move');
-		this.clearViewerStreamKeys();
-		this.stopTracking();
-		this.statsHostAdapter.reset();
-		if (reason === 'user' && connectionId) {
-			sendVoiceStateDisconnect(guildId, connectionId);
+		try {
+			this.runVoiceCleanupStep('cancel-pending-server-disconnect', () =>
+				this.cancelPendingServerDisconnect(),
+			);
+			this.runVoiceCleanupStep('facade-channel-move-started', () =>
+				this.transitionFacadeState({type: 'channelMove.cleanupStarted', reason}),
+			);
+			await this.stopActiveScreenShareForTeardown('channel_move');
+			this.runVoiceCleanupStep('clear-viewer-stream-keys', () => this.clearViewerStreamKeys());
+			this.runVoiceCleanupStep('stop-tracking', () => this.stopTracking());
+			this.runVoiceCleanupStep('reset-stats', () => this.statsHostAdapter.reset());
+			if (reason === 'user' && connectionId) {
+				this.runVoiceCleanupStep('send-voice-state-disconnect', () =>
+					sendVoiceStateDisconnect(guildId, connectionId),
+				);
+			}
+			this.runVoiceCleanupStep('reset-call-layout', () => VoiceCallLayout.reset());
+			this.runVoiceCleanupStep('reset-local-media-state', () =>
+				voiceEngineV2AppMediaStateAdapter.resetLocalMediaState('disconnect'),
+			);
+			this.runVoiceCleanupStep('reset-microphone-failure-latch', () =>
+				voiceEngineV2AppMediaExecutionAdapter.resetMicrophoneFailureLatch(),
+			);
+			this.runVoiceCleanupStep('reset-media-tracking', () => this.resetLocalMediaAndScreenShareTracking());
+			this.runVoiceCleanupStep('clear-participants', () => this.voiceEngineV2Participants.clear());
+			this.runVoiceCleanupStep('discard-connection', () => {
+				if (reason === 'user' && connectionId) {
+					this.discardVoiceConnection(connectionId, {clearLocalState: true});
+				} else {
+					LocalVoiceState.clearConnectionState(connectionId);
+				}
+			});
+		} finally {
+			this.runVoiceCleanupStep('host-disconnect-channel-move', () =>
+				voiceEngineV2AppConnectionHostAdapter.disconnectForChannelMove(),
+			);
+			if (connectionId) {
+				this.runVoiceCleanupStep('clear-call-media-prefs', () => CallMediaPrefs.clearForCall(connectionId));
+			}
+			this.runVoiceCleanupStep('user-move-sound', () => SoundCommands.playSound(SoundType.UserMove));
+			this.runVoiceCleanupStep('facade-cleanup-complete', () =>
+				this.transitionFacadeState({type: 'cleanup.complete'}),
+			);
 		}
-		VoiceCallLayout.reset();
-		voiceEngineV2AppMediaStateAdapter.resetLocalMediaState('disconnect');
-		voiceEngineV2AppMediaExecutionAdapter.resetMicrophoneFailureLatch();
-		this.resetLocalMediaAndScreenShareTracking();
-		this.voiceEngineV2Participants.clear();
-		if (reason === 'user' && connectionId) {
-			this.discardVoiceConnection(connectionId, {clearLocalState: true});
-		} else {
-			LocalVoiceState.clearConnectionState(connectionId);
-		}
-		voiceEngineV2AppConnectionHostAdapter.disconnectForChannelMove();
-		if (connectionId) CallMediaPrefs.clearForCall(connectionId);
-		SoundCommands.playSound(SoundType.UserMove);
-		this.transitionFacadeState({type: 'cleanup.complete'});
 	}
 
 	private scheduleDeferredServerDisconnect(connectionId: string): void {
@@ -2655,26 +2743,38 @@ class MediaEngineFacade extends Store {
 
 	async handleLogout(): Promise<void> {
 		this.terminalUnloadVoiceDisconnectSent = false;
-		this.cancelPendingServerDisconnect();
-		this.transitionFacadeState({type: 'cleanup.logoutStarted'});
-		this.clearViewerStreamKeys();
-		this.stopTracking();
-		await this.stopActiveScreenShareForTeardown('disconnect');
-		VoiceSessionRestore.clearSnapshot();
-		voiceEngineV2AppConnectionHostAdapter.cleanup();
-		voiceEngineV2AppVoiceStateAdapter.clearAllVoiceStates();
-		this.voiceEngineV2Participants.clear();
-		VoiceEngineV2AppPermissionAdapter.reset();
-		this.resetLocalMediaAndScreenShareTracking();
-		voiceEngineV2AppMediaStateAdapter.resetLocalMediaState('logout');
 		try {
+			this.runVoiceCleanupStep('cancel-pending-server-disconnect', () =>
+				this.cancelPendingServerDisconnect(),
+			);
+			this.runVoiceCleanupStep('facade-logout-started', () =>
+				this.transitionFacadeState({type: 'cleanup.logoutStarted'}),
+			);
+			this.runVoiceCleanupStep('clear-viewer-stream-keys', () => this.clearViewerStreamKeys());
+			this.runVoiceCleanupStep('stop-tracking', () => this.stopTracking());
+			await this.stopActiveScreenShareForTeardown('disconnect');
+			this.runVoiceCleanupStep('clear-session-restore', () => VoiceSessionRestore.clearSnapshot());
+			this.runVoiceCleanupStep('host-cleanup', () => voiceEngineV2AppConnectionHostAdapter.cleanup());
+			this.runVoiceCleanupStep('clear-voice-states', () =>
+				voiceEngineV2AppVoiceStateAdapter.clearAllVoiceStates(),
+			);
+			this.runVoiceCleanupStep('clear-participants', () => this.voiceEngineV2Participants.clear());
+			this.runVoiceCleanupStep('reset-permissions', () => VoiceEngineV2AppPermissionAdapter.reset());
+			this.runVoiceCleanupStep('reset-media-tracking', () =>
+				this.resetLocalMediaAndScreenShareTracking(),
+			);
+			this.runVoiceCleanupStep('reset-local-media-state', () =>
+				voiceEngineV2AppMediaStateAdapter.resetLocalMediaState('logout'),
+			);
 			await voiceStatsDB.clear();
 		} catch (error) {
 			logger.error('Failed to clear voice stats DB during logout', error);
 			throw error;
 		} finally {
 			logger.debug('Cleanup complete');
-			this.transitionFacadeState({type: 'cleanup.complete'});
+			this.runVoiceCleanupStep('facade-cleanup-complete', () =>
+				this.transitionFacadeState({type: 'cleanup.complete'}),
+			);
 		}
 	}
 
@@ -2763,19 +2863,36 @@ class MediaEngineFacade extends Store {
 
 	cleanup(): void {
 		this.terminalUnloadVoiceDisconnectSent = false;
-		this.cancelPendingServerDisconnect();
-		this.transitionFacadeState({type: 'cleanup.cleanupStarted'});
-		this.clearViewerStreamKeys();
-		this.stopTracking();
-		this.statsHostAdapter.cleanup();
-		VoiceEngineV2AppSubscriptionAdapter.cleanup();
-		VoiceEngineV2AppPermissionAdapter.reset();
-		this.resetLocalMediaAndScreenShareTracking();
-		voiceEngineV2AppConnectionHostAdapter.cleanup();
-		voiceEngineV2AppVoiceStateAdapter.clearAllVoiceStates();
-		this.voiceEngineV2Participants.clear();
-		voiceEngineV2AppMediaStateAdapter.resetLocalMediaState('cleanup');
-		this.transitionFacadeState({type: 'cleanup.complete'});
+		try {
+			this.runVoiceCleanupStep('cancel-pending-server-disconnect', () =>
+				this.cancelPendingServerDisconnect(),
+			);
+			this.runVoiceCleanupStep('facade-cleanup-started', () =>
+				this.transitionFacadeState({type: 'cleanup.cleanupStarted'}),
+			);
+			this.runVoiceCleanupStep('clear-viewer-stream-keys', () => this.clearViewerStreamKeys());
+			this.runVoiceCleanupStep('stop-tracking', () => this.stopTracking());
+			this.runVoiceCleanupStep('stats-cleanup', () => this.statsHostAdapter.cleanup());
+			this.runVoiceCleanupStep('subscription-cleanup', () =>
+				VoiceEngineV2AppSubscriptionAdapter.cleanup(),
+			);
+			this.runVoiceCleanupStep('reset-permissions', () => VoiceEngineV2AppPermissionAdapter.reset());
+			this.runVoiceCleanupStep('reset-media-tracking', () =>
+				this.resetLocalMediaAndScreenShareTracking(),
+			);
+			this.runVoiceCleanupStep('host-cleanup', () => voiceEngineV2AppConnectionHostAdapter.cleanup());
+			this.runVoiceCleanupStep('clear-voice-states', () =>
+				voiceEngineV2AppVoiceStateAdapter.clearAllVoiceStates(),
+			);
+			this.runVoiceCleanupStep('clear-participants', () => this.voiceEngineV2Participants.clear());
+			this.runVoiceCleanupStep('reset-local-media-state', () =>
+				voiceEngineV2AppMediaStateAdapter.resetLocalMediaState('cleanup'),
+			);
+		} finally {
+			this.runVoiceCleanupStep('facade-cleanup-complete', () =>
+				this.transitionFacadeState({type: 'cleanup.complete'}),
+			);
+		}
 	}
 
 	private async reapplyVideoQualityLimits(room: Room): Promise<void> {
