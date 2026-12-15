@@ -85,12 +85,17 @@ interface BusPlayer {
 	player: Player | null;
 	starting: Promise<void> | null;
 	pendingFrames: Array<Float32Array>;
+	/** Bumped by stopPlayer: a startPlayer still in flight when
+	 * the player is stopped (mic test suppressing Monitor, sink
+	 * switch, idle release) must not resurrect a ringing player
+	 * or flush its queued frames afterwards. */
+	generation: number;
 }
 const busPlayers = new Map<number, BusPlayer>();
 function busState(bus: number): BusPlayer {
 	let state = busPlayers.get(bus);
 	if (state == null) {
-		state = {player: null, starting: null, pendingFrames: []};
+		state = {player: null, starting: null, pendingFrames: [], generation: 0};
 		busPlayers.set(bus, state);
 	}
 	return state;
@@ -192,19 +197,23 @@ async function currentLocalPlaybackGain(): Promise<number> {
 /** Mic-test return and Monitor both play Master OUT itself:
  * while the mic test runs, Monitor frames are dropped (and any
  * ringing Monitor player stopped) so the same signal is never
- * heard twice at two delays. */
-let micTestMonitorActive = false;
+ * heard twice at two delays. Reference-counted: overlapping
+ * mic-test monitors (settings + call surfaces) must not
+ * re-enable Monitor when only one of them stops. */
+let micTestMonitorCount = 0;
 
 export function setMicTestMonitorActive(active: boolean): void {
-	micTestMonitorActive = active;
-	if (active) stopPlayer(MASTER_OUT_BUS);
+	const wasActive = micTestMonitorCount > 0;
+	micTestMonitorCount = Math.max(0, micTestMonitorCount + (active ? 1 : -1));
+	if (!wasActive && micTestMonitorCount > 0) stopPlayer(MASTER_OUT_BUS);
 }
 
 export function isMicTestMonitorActive(): boolean {
-	return micTestMonitorActive;
+	return micTestMonitorCount > 0;
 }
 
 async function startPlayer(bus: number): Promise<void> {
+	const generation = busState(bus).generation;
 	const sinkId = await selectedOutputDeviceId();
 	const context = new AudioContext({sampleRate: 48000, latencyHint: 'interactive'});
 	let element: HTMLAudioElement | null = null;
@@ -298,6 +307,19 @@ async function startPlayer(bus: number): Promise<void> {
 			}, 250),
 		};
 		const state = busState(bus);
+		if (state.generation !== generation) {
+			// Stopped while starting (mic-test suppression, sink
+			// switch, idle release): do not resurrect the player
+			// or flush queued frames into a second playback.
+			clearInterval(current.stopTimer);
+			current.node.disconnect();
+			current.outputGain.disconnect();
+			element?.pause();
+			if (element != null) element.srcObject = null;
+			elementDestination?.stream.getTracks().forEach((track) => track.stop());
+			await context.close().catch(() => undefined);
+			return;
+		}
 		state.player = current;
 		for (const frame of state.pendingFrames) node.port.postMessage(frame);
 		state.pendingFrames = [];
@@ -322,6 +344,10 @@ async function startPlayer(bus: number): Promise<void> {
 
 function stopPlayer(bus: number): void {
 	const state = busState(bus);
+	// Invalidate any in-flight start and drop queued frames:
+	// neither may sound after the stop.
+	state.generation += 1;
+	state.pendingFrames = [];
 	const current = state.player;
 	state.player = null;
 	if (current == null) return;
@@ -352,7 +378,7 @@ export function ensureStudioLocalMonitor(): void {
 		subscribed = true;
 		globalPcm.subscribe((frame) => {
 			const isMonitorFrame =
-				!micTestMonitorActive &&
+				!isMicTestMonitorActive() &&
 				isStudioMixerUiVisible() &&
 				frame.bus === MASTER_OUT_BUS &&
 				frame.localMonitor === true;
