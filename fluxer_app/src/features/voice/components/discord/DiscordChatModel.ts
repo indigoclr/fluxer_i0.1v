@@ -174,3 +174,56 @@ export function splitDiscordEmoji(content: string): Array<DiscordContentPart> {
 export function discordEmojiUrl(id: string, animated: boolean): string {
 	return `https://cdn.discordapp.com/emojis/${id}.${animated ? 'gif' : 'png'}?size=64`;
 }
+
+// --- Center panel opening rule (2026-12-15 user instruction):
+// 「中央部UIは各チャンネルをクリックしたときにのみ開く」. Only a
+// click on a channel row itself (text / thread / voice / DM row in
+// the sidebar; Enter/Space on the row fire the same click) opens
+// the center panel. Entry, guild switch, notification jump,
+// keyboard navigation, context menus, member double-click,
+// settings selects and any manual toggle must never open it;
+// closing stays possible, and reopening is the next channel click.
+
+export type DiscordCenterOpenTrigger =
+	| 'text-channel-row'
+	| 'thread-row'
+	| 'voice-channel-row'
+	| 'dm-row'
+	| 'entry'
+	| 'guild-switch'
+	| 'notification'
+	| 'keyboard-nav'
+	| 'composer-focus'
+	| 'context-menu'
+	| 'member-double-click'
+	| 'settings-select'
+	| 'manual-toggle'
+	| 'programmatic';
+
+const CENTER_OPEN_TRIGGERS: ReadonlySet<DiscordCenterOpenTrigger> = new Set([
+	'text-channel-row',
+	'thread-row',
+	'voice-channel-row',
+	'dm-row',
+]);
+
+export function shouldOpenDiscordCenter(trigger: DiscordCenterOpenTrigger): boolean {
+	return CENTER_OPEN_TRIGGERS.has(trigger);
+}
+
+/**
+ * A history load may only paint when it still targets the channel
+ * on screen and no newer (forced) load superseded it. The old code
+ * compared against a ref updated in a later effect, so a load
+ * started in the same tick as the selection (context-menu refresh,
+ * notification jump) was silently discarded and the list stayed
+ * empty with no error and no visible retry.
+ */
+export function shouldApplyDiscordHistory(
+	requestedChannelId: string,
+	currentChannelId: string,
+	requestGeneration: number,
+	currentGeneration: number,
+): boolean {
+	return requestedChannelId !== '' && requestedChannelId === currentChannelId && requestGeneration === currentGeneration;
+}
