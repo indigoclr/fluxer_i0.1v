@@ -1391,6 +1391,57 @@ describe('mixer input / audio-share output selections (three groups)', () => {
 		expect(app.targetProcessId).toBe(4242);
 	});
 
+	it('legacy group-less wasapi-loopback migrates by endpoint name, not hardcoded render', () => {
+		const base = defaultStudioProfile();
+		// Capture-endpoint loopback (TotalMix pair) saved with only
+		// the legacy kind: must migrate to capture, never render
+		// loopback (wrong endpoint + self-capture).
+		const captureLegacy = {
+			...base,
+			settings: {...base.settings, audioShareOutput: null},
+			dawShare: {
+				inputKind: 'wasapi-loopback',
+				deviceId: '{cap-1}',
+				deviceName: 'Loopback 1-2 (TotalMix)',
+			},
+		};
+		const migratedCapture = migrateStudioProfile(captureLegacy);
+		expect(migratedCapture.sources.find((source) => source.kind === 'mixer-input')).toMatchObject({
+			inputGroup: 'capture',
+			inputKind: 'hardware-loopback',
+			deviceId: '{cap-1}',
+		});
+		// Render endpoint name stays render loopback.
+		const renderLegacy = {
+			...base,
+			settings: {...base.settings, audioShareOutput: null},
+			dawShare: {
+				inputKind: 'wasapi-loopback',
+				deviceId: '{render-1}',
+				deviceName: 'Speakers',
+			},
+		};
+		const migratedRender = migrateStudioProfile(renderLegacy);
+		expect(migratedRender.sources.find((source) => source.kind === 'mixer-input')).toMatchObject({
+			inputGroup: 'render-loopback',
+			inputKind: 'wasapi-loopback',
+			deviceId: '{render-1}',
+		});
+		// Generic track name + deviceName identity on a saved
+		// mixer-input source (no dawShare): same canonicalization.
+		const genericName = migrateStudioProfile({
+			...base,
+			sources: [
+				base.sources[0]!,
+				{id: 'input-1', kind: 'mixer-input', name: 'In1', enabled: true, deviceId: '{cap-1}', deviceName: 'Stereo Mix (Realtek)', inputKind: 'wasapi-loopback'},
+			],
+		});
+		expect(genericName.sources.find((source) => source.id === 'input-1')).toMatchObject({
+			inputGroup: 'capture',
+			inputKind: 'hardware-loopback',
+		});
+	});
+
 	it('legacy dawShare migrates to generic mixer inputs and is not re-saved', () => {
 		const base = defaultStudioProfile();
 		const legacy = {
