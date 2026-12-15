@@ -1,39 +1,144 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 /**
- * Which signal may be sent to the call, as a pure decision.
+ * Voice-send gate and the single seam between the temporary
+ * Gate 0 foundation and the confirmed redesign.
  *
- * The standard Fluxer microphone path is abolished as a send
- * path: permission/device/UI state flows one-way into the
- * studio Master, and the single Master OUT stereo track is
- * the only send. The standard mic may publish only in the
- * explicit bypass fallback, which the user deliberately turns
- * on (visible in the call bar, off by default, reset on
- * disconnect) — never silently when the engine/Master is
- * unavailable, PCM does not arrive, or nothing is routed to
- * Master. Those states resolve to `bypass-required`: no send
- * at all, shown to the user, until Master recovers or the
- * user chooses bypass.
+ * Gate 0 restores the standard Fluxer microphone as the only
+ * Fluxer voice send so join / disconnect / reconnect / device
+ * switching / peer playback stand on the standard lifecycle.
+ * This is a temporary foundation, not a failure bypass: in the
+ * final design an engine/plugin failure is no-send plus an
+ * explicit display, never a raw-microphone fallback.
+ *
+ * Gate 1 replaces this seam by making the fixed track feed the
+ * stereo Master OUT. Until a later gate is actually wired, its
+ * controls are not displayed at all (not greyed out): every
+ * visible control in a build must work in that build. The
+ * current UI appearance is preserved for everything that is
+ * displayed, and later gates restore the same appearance when
+ * their wiring lands.
  */
-export type StudioSendMode = 'master' | 'bypass' | 'bypass-required' | 'inactive';
+export const VOICE_SEND_GATE = 0;
+
+export type StudioSendMode = 'standard' | 'master' | 'unavailable' | 'inactive';
 
 export interface StudioSendPolicyInput {
 	/** A call/share wants a voice send. */
 	readonly wanted: boolean;
 	/** Engine PCM arrived and the Master track can be the send. */
 	readonly masterReady: boolean;
-	/** The user deliberately enabled the bypass fallback. */
-	readonly bypassEnabled: boolean;
+	/** Test seam; production always uses VOICE_SEND_GATE. */
+	readonly gate?: number;
 }
 
 export function resolveStudioSendMode(input: StudioSendPolicyInput): StudioSendMode {
 	if (!input.wanted) return 'inactive';
-	if (input.bypassEnabled) return 'bypass';
-	if (input.masterReady) return 'master';
-	return 'bypass-required';
+	const gate = input.gate ?? VOICE_SEND_GATE;
+	if (gate <= 0) return 'standard';
+	return input.masterReady ? 'master' : 'unavailable';
 }
 
-/** The standard mic may publish only in explicit bypass. */
+/** The standard mic may publish only as the Gate 0 foundation. */
 export function standardMicMayPublish(mode: StudioSendMode): boolean {
-	return mode === 'bypass';
+	return mode === 'standard';
+}
+
+/**
+ * Display scope by gate. A predicate returning false means the
+ * entry point, menu item, settings section/search entry and
+ * shortcut entry are omitted entirely.
+ *
+ * - Gate 0: standard call lifecycle/send/receive, screen share
+ *   and the existing direct audio-share path. No mixer,
+ *   routing, plugin, Master or Discord-send controls.
+ * - Gate 1: fixed-track mixer surface only.
+ * - Gate 2: additional-input / stereo-Bus routing surface.
+ * - Gate 3: plugin invocation/editing and settings mixer.
+ * - Gate 4: Discord voice send from the same Master OUT.
+ * - Gate 5: screen/region/audio-share combined acceptance;
+ *   the direct audio-share path itself is already wired in
+ *   Gate 0 and therefore remains visible.
+ */
+export function isStudioMixerUiVisible(gate: number = VOICE_SEND_GATE): boolean {
+	return gate >= 1;
+}
+
+export function isStudioRoutingUiVisible(gate: number = VOICE_SEND_GATE): boolean {
+	return gate >= 2;
+}
+
+export function isStudioPluginUiVisible(gate: number = VOICE_SEND_GATE): boolean {
+	return gate >= 3;
+}
+
+export function isDiscordVoiceSendUiVisible(gate: number = VOICE_SEND_GATE): boolean {
+	return gate >= 4;
+}
+
+export function isDirectAudioShareUiVisible(gate: number = VOICE_SEND_GATE): boolean {
+	return gate >= 0;
+}
+
+/**
+ * The standard input-volume slider is not wired to the Gate 0
+ * raw standard send. It returns only when it operates the
+ * fixed track (Gate 1), so Gate 0 does not display it.
+ */
+export function isStandardInputVolumeUiVisible(gate: number = VOICE_SEND_GATE): boolean {
+	return gate >= 1;
+}
+
+/**
+ * Voice-activity threshold controls have no wired gate in the
+ * redesign (the fixed track's iGATE is the later gate). They
+ * stay hidden until a design actually wires them.
+ */
+export function isVoiceActivityThresholdUiVisible(): boolean {
+	return false;
+}
+
+export function isStudioSettingsSectionVisible(sectionId: string, gate: number = VOICE_SEND_GATE): boolean {
+	switch (sectionId) {
+		case 'studio-mixer-inputs':
+			return isStudioRoutingUiVisible(gate);
+		case 'studio-vst3':
+		case 'studio-mixer':
+			return isStudioPluginUiVisible(gate);
+		case 'studio-tracks':
+			return isStudioMixerUiVisible(gate);
+		case 'studio-test':
+			// Manual activity overrides are not a user function in
+			// any accepted gate; do not display them.
+			return false;
+		default:
+			return true;
+	}
+}
+
+const MIXER_KEYBIND_ACTIONS = new Set([
+	'studio_toggle_mixer',
+	'studio_mixer_undo',
+	'studio_mixer_redo',
+	'studio_mixer_track_rename',
+	'studio_mixer_track_move',
+	'studio_mixer_close',
+	'studio_mixer_reset_control',
+	'studio_mixer_assign_scope',
+	'studio_mixer_solo_safe',
+	'studio_mixer_meter',
+]);
+
+const PLUGIN_KEYBIND_ACTIONS = new Set([
+	'studio_mixer_insert_bypass',
+	'studio_mixer_insert_deactivate',
+	'studio_mixer_insert_remove',
+	'studio_mixer_insert_open',
+	'studio_mixer_insert_reorder',
+]);
+
+export function isKeybindActionVisible(action: string, gate: number = VOICE_SEND_GATE): boolean {
+	if (PLUGIN_KEYBIND_ACTIONS.has(action)) return isStudioPluginUiVisible(gate);
+	if (MIXER_KEYBIND_ACTIONS.has(action)) return isStudioMixerUiVisible(gate);
+	return true;
 }
