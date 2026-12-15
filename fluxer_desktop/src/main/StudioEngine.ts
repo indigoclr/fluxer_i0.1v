@@ -633,7 +633,10 @@ export class StudioEngine {
 	private version: string | null = null;
 	private platform: string | null = null;
 	private levels: StudioEngineLevels | null = null;
-	private silenceWarning: StudioEngineSilenceWarning | null = null;
+	// Silence warnings are per source (mixer input aggregate,
+	// audio-share direct): one path recovering must not clear
+	// another path's ASIO blind-spot warning.
+	private silenceWarnings = new Map<string, StudioEngineSilenceWarning>();
 	private latency: StudioEngineLatency | null = null;
 	private latencyDiagnostics: StudioEngineLatencyDiagnostics | null = null;
 	private lastLatencyLogAtMs = 0;
@@ -774,7 +777,7 @@ export class StudioEngine {
 			version: this.version,
 			platform: this.platform,
 			levels: this.levels,
-			silenceWarning: this.silenceWarning,
+			silenceWarning: this.silenceWarnings.values().next().value ?? null,
 			latency: this.latency,
 			latencyDiagnostics: this.latencyDiagnostics,
 			lastError: binaryPath == null ? (this.lastError ?? ENGINE_NOT_FOUND_ERROR) : this.lastError,
@@ -1340,7 +1343,7 @@ export class StudioEngine {
 		this.levels = null;
 		this.latency = null;
 		this.latencyDiagnostics = null;
-		this.silenceWarning = null;
+		this.silenceWarnings.clear();
 		this.lastConfigureJson = null;
 		this.lastConfigureProfile = null;
 		this.lastConfigureFingerprint = null;
@@ -1475,9 +1478,15 @@ export class StudioEngine {
 				}
 				break;
 			case 'silence-warning':
-				this.silenceWarning = event.silent
-					? {source: event.source, silent: true, message: event.message}
-					: null;
+				if (event.silent) {
+					this.silenceWarnings.set(event.source, {
+						source: event.source,
+						silent: true,
+						message: event.message,
+					});
+				} else {
+					this.silenceWarnings.delete(event.source);
+				}
 				break;
 			case 'latency':
 				this.latency = {
