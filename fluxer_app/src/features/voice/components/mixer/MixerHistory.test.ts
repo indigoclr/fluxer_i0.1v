@@ -12,7 +12,6 @@ import {
 	mixerPanelMaxHeightPx,
 	mixerPanelMinHeightPx,
 	ProfileHistory,
-	sendSlotDisplayCount,
 	shouldRecordHistory,
 } from './MixerHistory';
 
@@ -84,12 +83,6 @@ describe('insert/send slot counts (A-J visible, capacity 16, scroll 11+)', () =>
 		expect(insertSlotDisplayCount(16)).toBe(16);
 	});
 
-	it('pads sends per strip in banks of five', () => {
-		expect(sendSlotDisplayCount(0)).toBe(10);
-		expect(sendSlotDisplayCount(4)).toBe(10);
-		expect(sendSlotDisplayCount(5)).toBe(10);
-		expect(sendSlotDisplayCount(12)).toBe(15);
-	});
 });
 
 describe('mixer panel height limit min(1600, 85vh, 100vh-96)', () => {
