@@ -15,6 +15,7 @@ import type {
 	ClipboardWriteFileResult,
 	DesktopInfo,
 	DesktopSource,
+	DesktopHttpCacheClearResult,
 	DesktopTroubleshootingSettings,
 	DesktopVoiceDebugEventSinkEntry,
 	DesktopWindowBehaviorSettings,
@@ -455,6 +456,8 @@ const api: ElectronAPI = {
 	},
 	getDesktopTroubleshootingSettings: (): Promise<DesktopTroubleshootingSettings> =>
 		ipcRenderer.invoke('desktop-troubleshooting-get'),
+	clearDesktopHttpCache: (): Promise<DesktopHttpCacheClearResult> =>
+		ipcRenderer.invoke('desktop-clear-http-cache'),
 	setDesktopDisableHardwareAcceleration: (
 		options: SetDesktopTroubleshootingDisableHardwareAccelerationOptions,
 	): Promise<DesktopTroubleshootingSettings> =>
