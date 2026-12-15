@@ -21,7 +21,10 @@
 	position: fixed;
 	bottom: 0;
 	inset-inline: 0;
-	z-index: 1000;
+	/* Above the settings modal layer (--z-index-modal: 10000):
+	   opened while settings are open, the panel must not hide
+	   behind the modal. Popout layer, below its own menus. */
+	z-index: var(--z-index-popout, 15000);
 	display: flex;
 	flex-direction: column;
 	box-sizing: border-box;
