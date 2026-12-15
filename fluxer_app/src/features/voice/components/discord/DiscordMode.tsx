@@ -33,9 +33,10 @@ import {Tooltip} from '@app/features/ui/tooltip/Tooltip';
 import styles from '@app/features/voice/components/discord/DiscordMode.module.css';
 import {groupDiscordChannels, groupUnreadCount} from '@app/features/voice/components/discord/DiscordChannelGroups';
 import {
-	addDiscordUnread, clearDiscordDmUnread, clearDiscordUnread, discordDmUnread, discordEmojiUrl,
-	discordGuildUnread, discordMemberRoleColor, discordThreadsByParent, groupDiscordMembers,
-	shouldApplyDiscordHistory, shouldOpenDiscordCenter, splitDiscordEmoji,
+	applyDiscordNotificationUnread, clearDiscordDmUnread, clearDiscordUnread, discordDmUnread,
+	discordDmUnreadAuthors, discordEmojiUrl, discordGuildUnread, discordMemberRoleColor,
+	discordThreadsByParent, discordUnreadTotal, groupDiscordMembers, setDiscordLru,
+	shouldApplyDiscordHistory, shouldOpenDiscordCenter, splitDiscordEmoji, touchDiscordLru,
 	type DiscordCenterOpenTrigger, type DiscordUnreadMap,
 } from '@app/features/voice/components/discord/DiscordChatModel';
 import {DiscordPushToTalkToggle} from '@app/features/voice/components/discord/DiscordPushToTalkToggle';
@@ -340,6 +341,8 @@ interface DiscordModeTarget {
 	guildId: string | null;
 	channelId: string | null;
 	kind: string | null;
+	/** DM author for kind='dm' jumps (a DM has no guild to select). */
+	authorId?: string | null;
 	settings?: boolean;
 }
 
@@ -355,18 +358,16 @@ let notifications: Array<DiscordNotificationInfo> = [];
  * the startup-history count.
  */
 let unreadByChannel: DiscordUnreadMap = new Map();
-let historyUnreadCount = 0;
 /** Destination currently open on screen (badge suppression). */
-let openDestination: {channelId: string | null; dmAuthorId: string | null} = {
+let openDestination: {channelId: string | null; dmAuthorId: string | null; voiceChannelId: string | null} = {
 	channelId: null,
 	dmAuthorId: null,
+	voiceChannelId: null,
 };
 let toast: DiscordNotificationInfo | null = null;
 
 function totalUnreadCount(): number {
-	let total = historyUnreadCount;
-	for (const entry of unreadByChannel.values()) total += entry.count;
-	return total;
+	return discordUnreadTotal(unreadByChannel);
 }
 
 /** Clear only the opened channel/voice/thread badge. */
@@ -389,8 +390,12 @@ function clearDmBadge(authorId: string): void {
 function clearGuildBadge(guildId: string): void {
 	clearChannelBadge(`guild:${guildId}`);
 }
-function setOpenDestination(channelId: string | null, dmAuthorId: string | null): void {
-	openDestination = {channelId, dmAuthorId};
+function setOpenDestination(
+	channelId: string | null,
+	dmAuthorId: string | null,
+	voiceChannelId: string | null = null,
+): void {
+	openDestination = {channelId, dmAuthorId, voiceChannelId};
 }
 let toastTimer: number | null = null;
 let subscribed = false;
@@ -406,16 +411,15 @@ export function openDiscordMode(target?: Partial<DiscordModeTarget>): void {
 			guildId: target.guildId ?? modeTarget.guildId,
 			channelId: target.channelId ?? modeTarget.channelId,
 			kind: target.kind ?? modeTarget.kind,
+			authorId: target.authorId ?? modeTarget.authorId ?? null,
 			settings: target.settings ?? false,
 		};
 	}
-	// Opening the mode clears only the startup-history count and,
-	// when a jump target is given, that target's badge. Every
-	// other location badge is retained.
-	historyUnreadCount = 0;
-	if (target?.channelId != null) {
-		unreadByChannel = clearDiscordUnread(unreadByChannel, target.channelId);
-	}
+	// Opening the mode clears no badge. A jump target's badge is
+	// cleared by the screen only once that exact channel/DM/guild
+	// is actually selected (data may still be loading, or the
+	// target may be unreachable); every other location badge is
+	// retained until its own target is opened.
 	toast = null;
 	emit();
 }
@@ -449,41 +453,35 @@ export function closeDiscordMode(): void {
 	emit();
 }
 
-function pushNotification(notification: DiscordNotificationInfo, history = false): void {
-	if (notifications.some((entry) => entry.id === notification.id)) return;
-	notifications = [notification, ...notifications].slice(0, 50);
-	if (history) {
-		// Startup history: button count + toast only; location
-		// badges are for live events (history may be stale).
-		if (!modeOpen) historyUnreadCount += 1;
-	} else {
-		// Live event: badge its exact location (server rail via
-		// guildId, category/channel/voice via channelId, DM row
-		// via authorId) unless that destination is open now.
-		const isOpenDestination =
-			modeOpen &&
-			((notification.channelId != null && notification.channelId === openDestination.channelId) ||
-				(notification.kind === 'dm' &&
-					notification.authorId != null &&
-					notification.authorId === openDestination.dmAuthorId));
-		if (!isOpenDestination) {
-			if (notification.channelId != null) {
-				unreadByChannel = addDiscordUnread(
-					unreadByChannel,
-					notification.channelId,
-					notification.guildId,
-					notification.kind === 'dm' ? notification.authorId ?? null : null,
-				);
-			} else if (notification.guildId != null) {
-				unreadByChannel = addDiscordUnread(
-					unreadByChannel,
-					`guild:${notification.guildId}`,
-					notification.guildId,
-					null,
-				);
-			}
-		}
+/** Ids already badged (live or startup history). Kept apart from
+ * the capped notification list so a replayed history entry whose
+ * list row was evicted cannot badge twice. Bounded FIFO. */
+const seenNotificationIds = new Set<string>();
+const SEEN_NOTIFICATION_CAP = 200;
+
+function pushNotification(notification: DiscordNotificationInfo): void {
+	if (seenNotificationIds.has(notification.id)) return;
+	seenNotificationIds.add(notification.id);
+	while (seenNotificationIds.size > SEEN_NOTIFICATION_CAP) {
+		const oldest = seenNotificationIds.values().next().value as string;
+		seenNotificationIds.delete(oldest);
 	}
+	notifications = [notification, ...notifications].slice(0, 50);
+	// Live events and startup history badge identically: a notice
+	// that arrived while Discord mode was closed (or before this
+	// renderer subscribed, replayed from main-process history)
+	// must show at its server/category/channel/DM/voice location
+	// and stay until that target is opened. Only the destination
+	// already open on screen is suppressed.
+	const authorName =
+		notification.kind === 'dm'
+			? notification.title.replace(/^Discord DM:\s*/, '') || null
+			: null;
+	unreadByChannel = applyDiscordNotificationUnread(
+		unreadByChannel,
+		{...notification, authorName},
+		{modeOpen, ...openDestination},
+	);
 	if (!modeOpen) {
 		toast = notification;
 		if (toastTimer != null) window.clearTimeout(toastTimer);
@@ -495,27 +493,46 @@ function pushNotification(notification: DiscordNotificationInfo, history = false
 	emit();
 }
 
-/** Subscribe to main-process Gateway notifications exactly once. */
+/**
+ * Subscribe to main-process Gateway notifications exactly once.
+ * The resident auto-login in main feeds this store before Discord
+ * mode is first opened: the button/host mount with the user area
+ * at startup, live events arrive over IPC, and history replay
+ * covers anything emitted before this renderer subscribed. If
+ * the bridge or the history fetch is not ready yet, retry a
+ * bounded number of times instead of silently losing startup
+ * badges for the whole session.
+ */
+let subscriptionAttempts = 0;
 function ensureNotificationSubscription(): void {
 	if (subscribed) return;
 	const api = getDiscordModeApi();
-	if (api == null || typeof api.onDiscordNotification !== 'function') return;
+	if (api == null || typeof api.onDiscordNotification !== 'function') {
+		subscriptionAttempts += 1;
+		if (subscriptionAttempts <= 30) {
+			window.setTimeout(ensureNotificationSubscription, 1000);
+		}
+		return;
+	}
 	subscribed = true;
 	api.onDiscordNotification((notification) => {
 		if (notification != null && typeof notification.id === 'string') pushNotification(notification);
 	});
-	void api
-		.discordNotifications()
-		.then((recent) => {
-			if (Array.isArray(recent)) {
-				// Notifications that arrived before this renderer
-				// subscribed (startup auto-login) count as unread and
-				// toast like live ones; pushNotification dedupes ids
-				// already received live.
-				for (const entry of [...recent].reverse()) pushNotification(entry, true);
-			}
-		})
-		.catch(() => undefined);
+	const loadHistory = (attempt: number): void => {
+		void api
+			.discordNotifications()
+			.then((recent) => {
+				if (Array.isArray(recent)) {
+					// Oldest first so counts/toast end at the newest;
+					// pushNotification dedupes ids already received live.
+					for (const entry of [...recent].reverse()) pushNotification(entry);
+				}
+			})
+			.catch(() => {
+				if (attempt < 5) window.setTimeout(() => loadHistory(attempt + 1), 1000 * (attempt + 1));
+			});
+	};
+	loadHistory(0);
 }
 
 function useDiscordModeStore(): {
@@ -582,10 +599,37 @@ export function DiscordModeButton({className}: {className?: string}) {
 // Channels render first; members/overview load lazily behind them and
 // never block the channel list. Fresh entries skip IPC entirely.
 interface GuildCacheEntry {channels:Array<DiscordChannelInfo>;members:Array<DiscordMemberInfo>;overview:DiscordOverviewInfo|null;channelsAt:number;metaAt:number}
+// Entry-capped LRU (every guild/channel ever opened would
+// otherwise accumulate for the session). Selected, joined-voice
+// and unread locations are pinned and never evicted; the unread
+// badge map itself is not a cache and is never capped.
 const guildCache=new Map<string,GuildCacheEntry>();
 const CHANNEL_FRESH_MS=30_000;
 const historyCache=new Map<string,Array<DiscordMessageInfo>>();
 const historyGeneration=new Map<string,number>();
+const GUILD_CACHE_CAP=32;
+const HISTORY_CACHE_CAP=64;
+let pinnedGuildIds:ReadonlySet<string>=new Set();
+let pinnedChannelIds:ReadonlySet<string>=new Set();
+function guildCachePinned(guildId:string):boolean{
+	if(pinnedGuildIds.has(guildId))return true;
+	for(const entry of unreadByChannel.values())if(entry.guildId===guildId)return true;
+	return false;
+}
+function channelCachePinned(channelId:string):boolean{
+	return pinnedChannelIds.has(channelId)||unreadByChannel.has(channelId);
+}
+function getGuildCache(guildId:string):GuildCacheEntry|undefined{return touchDiscordLru(guildCache,guildId);}
+function setGuildCache(guildId:string,entry:GuildCacheEntry):void{setDiscordLru(guildCache,guildId,entry,GUILD_CACHE_CAP,guildCachePinned);}
+function getHistoryCache(channelId:string):Array<DiscordMessageInfo>|undefined{return touchDiscordLru(historyCache,channelId);}
+function setHistoryCache(channelId:string,messages:Array<DiscordMessageInfo>):void{setDiscordLru(historyCache,channelId,messages,HISTORY_CACHE_CAP,channelCachePinned);}
+function bumpHistoryGeneration(channelId:string):number{
+	const next=(historyGeneration.get(channelId)??0)+1;
+	setDiscordLru(historyGeneration,channelId,next,HISTORY_CACHE_CAP*2,channelCachePinned);
+	return next;
+}
+// In-flight dedupe entries delete themselves on settle, so this
+// map is bounded by concurrent loads, not by history.
 const inflight=new Map<string,Promise<unknown>>();
 function dedupe<T>(key:string,fn:()=>Promise<T>):Promise<T>{const e=inflight.get(key) as Promise<T>|undefined;if(e)return e;const pr=fn().finally(()=>{if(inflight.get(key)===pr)inflight.delete(key);});inflight.set(key,pr);return pr;}
 function capAvailable(overview: DiscordOverviewInfo | null, id: string): boolean {
@@ -897,7 +941,7 @@ function DiscordModeScreen() {
 		async (guildId: string, fullOverview = false, force = false) => {
 			if (api == null || !guildId) return;
 			selGuildRef.current = guildId;
-			const cached = guildCache.get(guildId);
+			const cached = getGuildCache(guildId);
 			if (cached) { setChannels(cached.channels); setMembers(cached.members); setOverview(cached.overview); }
 			const now = Date.now();
 			// 1) Channels first and alone: the list must not wait for the
@@ -914,7 +958,7 @@ function DiscordModeScreen() {
 						channelsAt: nextChannels.ok ? Date.now() : cached?.channelsAt ?? 0,
 						metaAt: cached?.metaAt ?? 0,
 					};
-					guildCache.set(guildId, entry);
+					setGuildCache(guildId, entry);
 					if (selGuildRef.current === guildId) setChannels(entry.channels);
 					if (!nextChannels.ok && cached == null) say(nextChannels.error ?? 'チャンネル取得に失敗しました。', false);
 				} finally {
@@ -922,13 +966,13 @@ function DiscordModeScreen() {
 				}
 			}
 			// 2) Members + overview lazily in the background (deduped).
-			const meta = guildCache.get(guildId);
+			const meta = getGuildCache(guildId);
 			if (force || fullOverview || meta == null || Date.now() - meta.metaAt > CHANNEL_FRESH_MS) {
 				void dedupe(`guild-meta:${guildId}:${fullOverview}`, async () => {
 					const [nextMembers, nextOverview] = await Promise.all([
 						api.discordMembers(guildId), api.discordOverview(guildId, fullOverview),
 					]);
-					const current = guildCache.get(guildId);
+					const current = getGuildCache(guildId);
 					const entry: GuildCacheEntry = {
 						channels: current?.channels ?? [],
 						members: nextMembers.ok ? nextMembers.data ?? [] : current?.members ?? [],
@@ -938,7 +982,7 @@ function DiscordModeScreen() {
 						// ~3 s instead of serving the failure window.
 						metaAt: nextMembers.ok && nextOverview.ok ? Date.now() : Date.now() - (CHANNEL_FRESH_MS - 3000),
 					};
-					guildCache.set(guildId, entry);
+					setGuildCache(guildId, entry);
 					if (selGuildRef.current === guildId) { setMembers(entry.members); setOverview(entry.overview); }
 				}).catch(() => undefined);
 			}
@@ -950,12 +994,12 @@ function DiscordModeScreen() {
 	// before the click, without touching the visible selection.
 	const prefetchGuild = useCallback((guildId: string) => {
 		if (api == null || !guildId) return;
-		const cached = guildCache.get(guildId);
+		const cached = getGuildCache(guildId);
 		if (cached != null && Date.now() - cached.channelsAt <= CHANNEL_FRESH_MS) return;
 		void dedupe(`channels:${guildId}`, () => api.discordChannels(guildId)).then((next) => {
 			if (!next.ok) return;
-			const current = guildCache.get(guildId);
-			guildCache.set(guildId, {
+			const current = getGuildCache(guildId);
+			setGuildCache(guildId, {
 				channels: next.data ?? [], members: current?.members ?? [],
 				overview: current?.overview ?? null, channelsAt: Date.now(), metaAt: current?.metaAt ?? 0,
 			});
@@ -980,9 +1024,15 @@ function DiscordModeScreen() {
 	// Tell the store which destination is open so live notices
 	// for it do not badge the row the user is looking at.
 	useEffect(() => {
-		setOpenDestination(selText || selVoice || null, activeDm || null);
+		setOpenDestination(selText || selVoice || null, activeDm || null, bot?.voiceChannelId ?? null);
 		return () => setOpenDestination(null, null);
-	}, [selText, selVoice, activeDm]);
+	}, [selText, selVoice, activeDm, bot?.voiceChannelId]);
+	// Cache pins: selected guild/channel, joined voice, unread
+	// locations (the LRU helpers also pin unread directly).
+	useEffect(() => {
+		pinnedGuildIds = new Set([selGuild, bot?.voiceGuildId ?? ''].filter(Boolean));
+		pinnedChannelIds = new Set([selText, selVoice, bot?.voiceChannelId ?? ''].filter(Boolean));
+	}, [selGuild, selText, selVoice, bot?.voiceGuildId, bot?.voiceChannelId]);
 	const toggleCategory = useCallback((guildId: string, categoryId: string) => {
 		setCollapsedCats((previous) => {
 			const next = new Set(previous);
@@ -1025,19 +1075,32 @@ function DiscordModeScreen() {
 		return () => window.clearInterval(timer);
 	}, [api, refreshAll, displayVisible]);
 
-	// Notification click target: select guild/channel once data allows.
+	// Notification click target: select guild/channel/DM once data
+	// allows; the badge clears only when the target is selected.
 	useEffect(() => {
-		const key = `${target.guildId ?? ''}|${target.channelId ?? ''}|${target.kind ?? ''}`;
-		if (key === '||' || appliedTargetRef.current === key) return;
+		const key = `${target.guildId ?? ''}|${target.channelId ?? ''}|${target.kind ?? ''}|${target.authorId ?? ''}`;
+		if (key === '|||' || appliedTargetRef.current === key) return;
+		if (target.kind === 'dm' && target.authorId != null) {
+			appliedTargetRef.current = key;
+			setCenterOpen(false);
+			clearDmBadge(target.authorId);
+			setSelMember(target.authorId);
+			setActiveDm(target.authorId);
+			setSelText('');
+			setSelVoice('');
+			selTextRef.current = '';
+			return;
+		}
 		if (target.guildId != null && guilds.some((guild) => guild.id === target.guildId)) {
 			appliedTargetRef.current = key;
 			// Notification jump selects only; center stays closed
 			// until the channel row itself is clicked.
 			setCenterOpen(false);
 			setSelGuild(target.guildId);
+			if (target.channelId == null) clearGuildBadge(target.guildId);
 			void refreshGuild(target.guildId).then(() => {
 				if (target.channelId != null) {
-					const targetChannel = guildCache.get(target.guildId!)?.channels.find((c) => c.id === target.channelId);
+					const targetChannel = getGuildCache(target.guildId!)?.channels.find((c) => c.id === target.channelId);
 					// One current channel, like Fluxer: the notification
 					// target replaces any text/voice/DM selection.
 					setActiveDm('');
@@ -1059,12 +1122,12 @@ function DiscordModeScreen() {
 		setHistoryLoading(true);
 		if (force) {
 			historyCache.delete(channelId);
-			historyGeneration.set(channelId, (historyGeneration.get(channelId) ?? 0) + 1);
+			bumpHistoryGeneration(channelId);
 		}
 		const generation = historyGeneration.get(channelId) ?? 0;
 		const applies = () => shouldApplyDiscordHistory(
 			channelId, selTextRef.current, generation, historyGeneration.get(channelId) ?? 0);
-		const cached = historyCache.get(channelId);
+		const cached = getHistoryCache(channelId);
 		if (cached && applies()) { setHistory(cached); setHistoryChannelId(channelId); setHistoryError(null); }
 		try {
 			// force reaches main too: the explicit fetch button must
@@ -1073,7 +1136,7 @@ function DiscordModeScreen() {
 			const result = await dedupe(`history:${channelId}:${generation}`, () => api.discordMessages(channelId, 20, force));
 			if (result.ok) {
 				if ((historyGeneration.get(channelId) ?? 0) === generation) {
-					historyCache.set(channelId, result.data ?? []);
+					setHistoryCache(channelId, result.data ?? []);
 				}
 				if (applies()) {
 					setHistory(result.data ?? []);
@@ -1288,6 +1351,7 @@ function DiscordModeScreen() {
 		setSelMessage('');
 		setHistoryError(null);
 		const joinedVoice = bot?.voiceGuildId === guildId ? bot?.voiceChannelId ?? '' : '';
+		if (joinedVoice) clearChannelBadge(joinedVoice);
 		setSelVoice(joinedVoice);
 		selTextRef.current = joinedVoice;
 		void refreshGuild(guildId);
@@ -1428,11 +1492,25 @@ function DiscordModeScreen() {
 	// DM list is capped for render speed on large servers; the active
 	// DM always stays visible.
 	const dmMembers = useMemo(() => {
-		if (dmExpanded || members.length <= 20) return members;
-		const head = members.slice(0, 20);
+		const head = dmExpanded || members.length <= 20 ? members : members.slice(0, 20);
+		const extra: Array<DiscordMemberInfo> = [];
+		const seen = new Set(head.map((m) => m.id));
 		const active = members.find((m) => m.id === activeDm);
-		return active != null && !head.some((m) => m.id === active.id) ? [...head, active] : head;
-	}, [activeDm, dmExpanded, members]);
+		if (active != null && !seen.has(active.id)) { extra.push(active); seen.add(active.id); }
+		// Unread DM authors outside the selected guild's member list
+		// (e.g. startup DM) still get a row so their badge has a
+		// location and a click target that clears it.
+		for (const author of discordDmUnreadAuthors(unreadByChannel)) {
+			if (seen.has(author.id)) continue;
+			seen.add(author.id);
+			extra.push({
+				id: author.id, displayName: author.displayName ?? 'メンバー', username: null,
+				avatarUrl: null, status: null, bot: false, roleIds: [],
+				voiceChannelId: null, voiceChannelName: null, selfMute: false, selfDeaf: false,
+			});
+		}
+		return extra.length > 0 ? [...extra, ...head] : head;
+	}, [activeDm, dmExpanded, members, unreadByChannel]);
 	const renderChannelRow = (channel: DiscordChannelInfo) => {
 		if (channel.kind === 'voice') {
 			const occupants = membersByVoice.get(channel.id) ?? [];
@@ -1666,7 +1744,7 @@ function DiscordModeScreen() {
 										type="button"
 										className={styles.listButton}
 										onClick={() =>
-											openDiscordMode({guildId: notice.guildId, channelId: notice.channelId, kind: notice.kind})
+											openDiscordMode({guildId: notice.guildId, channelId: notice.channelId, kind: notice.kind, authorId: notice.authorId ?? null})
 										}
 										data-flx="discord.mode.notification"
 									>
@@ -2362,7 +2440,7 @@ function DiscordModeScreen() {
 										data-nav="true" data-discord-context="true" data-flx="discord.mode.sidebar.category">
 										<span className={styles.categoryChevron} aria-hidden="true">{collapsed ? '▸' : '▾'}</span>
 										<span className={styles.channelName}>{group.name}</span>
-										{collapsed && groupUnread > 0 ? <span className={styles.mentionBadge}>{groupUnread > 99 ? '99+' : groupUnread}</span> : null}
+										{groupUnread > 0 ? <span className={styles.mentionBadge} data-flx="discord.mode.sidebar.category-badge">{groupUnread > 99 ? '99+' : groupUnread}</span> : null}
 									</button>
 								)}
 								{visible.map(renderChannelRow)}
@@ -2877,6 +2955,7 @@ export function DiscordModeHost() {
 								guildId: currentToast.guildId,
 								channelId: currentToast.channelId,
 								kind: currentToast.kind,
+								authorId: currentToast.authorId ?? null,
 							})
 						}
 						data-flx="discord.mode.toast"
