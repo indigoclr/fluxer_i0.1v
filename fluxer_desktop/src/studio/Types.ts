@@ -16,7 +16,8 @@ import type {QualityTier} from '@electron/studio/QualityTier';
 
 export const STUDIO_PROFILE_VERSION = 1;
 
-/** Master insert capacity: exactly 5 slots (display and engine). */
+/** Legacy Master insert capacity: saved slots are preserved
+ * but never displayed or routed in the redesign (Gate 3+). */
 export const MASTER_INSERT_CAPACITY = 5;
 
 /**
@@ -130,6 +131,11 @@ export interface ChannelStrip {
 	readonly color?: string | null;
 	/** Track off/inactive: no voice, capture/processing released, state preserved. Distinct from mute. */
 	readonly inactive?: boolean;
+	/** Insert chain (Gate 3): built-in + VST3 mixed, capacity 16.
+	 * The fixed track's chain lives in voiceFx.vst3Slots for
+	 * profile compatibility; the additional track uses this field.
+	 * Hidden extra strips keep theirs saved but unrouted. */
+	readonly inserts?: ReadonlyArray<Vst3PluginSlot>;
 }
 
 export interface StereoBus {
@@ -148,6 +154,8 @@ export interface StereoBus {
 	readonly preampPercent?: number;
 	readonly color?: string | null;
 	readonly inactive?: boolean;
+	/** Insert chain (Gate 3): built-in + VST3 mixed, capacity 16. */
+	readonly inserts?: ReadonlyArray<Vst3PluginSlot>;
 }
 
 /**
@@ -218,26 +226,26 @@ export interface BuiltinPluginDef {
 export const BUILTIN_PLUGIN_DEFS: Readonly<Record<BuiltinPluginKind, BuiltinPluginDef>> = {
 	eq: {
 		kind: 'eq',
-		label: '内蔵EQ',
+		label: 'iEQ',
 		description: '3セクションEQ（各セクションHP／ピーキング／LP切替、既定HP→ピーキング→LP）。追加レイテンシなし。',
 		latencySamples: 0,
 	},
 	compressor: {
 		kind: 'compressor',
-		label: '内蔵コンプレッサー',
+		label: 'iCOMP',
 		description: 'ソフトニー・コンプレッサー（ピーク/RMS検出）。追加レイテンシなし。',
 		latencySamples: 0,
 	},
 	gate: {
 		kind: 'gate',
-		label: '内蔵ゲート',
+		label: 'iGATE',
 		description: 'ステレオリンク・ゲート（しきい値／アタック／ホールド／リリース／レンジ、レンジ下限は-∞で完全無音、開閉GR表示、チャタリング防止）。チェーン内任意位置に置ける。追加レイテンシなし。',
 		latencySamples: 0,
 	},
 	gain: {
 		kind: 'gain',
-		label: '内蔵ゲイン',
-		description: 'ゲイン（-∞〜+48dB、既定0dBで透明、下限-∞は完全無音）＋内蔵リミッター（既定オフ、シーリング／しきい値／アタック・リリース0μs〜、GR・クリップ表示）。チェーン内任意位置に置ける。追加レイテンシなし。',
+		label: 'iLIMIT',
+		description: 'ゲイン（-∞〜+48dB、既定0dBで透明、下限-∞は完全無音）＋リミッター統合（既定オフ、シーリング／しきい値／アタック最短0.01ms・リリース最短1ms、GR・クリップ表示）。チェーン内任意位置に置ける。追加レイテンシなし。',
 		latencySamples: 0,
 	},
 };
@@ -298,8 +306,8 @@ export const DEFAULT_BUILTIN_PARAMS: Readonly<Record<BuiltinPluginKind, BuiltinP
 		limiterEnabled: false,
 		limiterCeilingDb: -1,
 		limiterThresholdDb: -3,
-		limiterAttackUs: 0,
-		limiterReleaseUs: 100000,
+		limiterAttackMs: 0.01,
+		limiterReleaseMs: 100,
 	}),
 };
 
@@ -321,8 +329,8 @@ export const BUILTIN_PARAM_RANGES: Readonly<Record<BuiltinPluginKind, Readonly<R
 		thresholdDb: [-60, 0],
 		ratio: [1, 20],
 		kneeDb: [0, 24],
-		attackMs: [0.1, 300],
-		releaseMs: [10, 1000],
+		attackMs: [1, 300],
+		releaseMs: [1, 1000],
 		makeupDb: [-12, 24],
 	},
 	gate: {
@@ -344,11 +352,11 @@ export const BUILTIN_PARAM_RANGES: Readonly<Record<BuiltinPluginKind, Readonly<R
 		gainDb: [BUILTIN_MINUS_INF_DB, 48],
 		limiterCeilingDb: [-12, 0],
 		limiterThresholdDb: [-24, 0],
-		// Microseconds, 0 = effectively instant (within one
-		// 48 kHz sample period and below); attack to 100 ms,
-		// release to 1000 ms (former releaseMs range preserved).
-		limiterAttackUs: [0, 100000],
-		limiterReleaseUs: [0, 1000000],
+		// Milliseconds only (Gate 3): attack 0.01..100 ms,
+		// release 1..1000 ms. Legacy microsecond values migrate
+		// in normalizeBuiltinParams.
+		limiterAttackMs: [0.01, 100],
+		limiterReleaseMs: [1, 1000],
 	},
 };
 
@@ -368,16 +376,29 @@ export function normalizeBuiltinParams(
 ): BuiltinPluginParams {
 	const defaults = DEFAULT_BUILTIN_PARAMS[kind];
 	const ranges = BUILTIN_PARAM_RANGES[kind];
-	// Legacy gain limiter release was milliseconds
-	// (limiterReleaseMs, 10..1000); convert to microseconds.
-	// limiterTruePeak is dropped (TP mode removed 2026-12-15).
+	// Legacy gain limiter times were microseconds
+	// (limiterAttackUs / limiterReleaseUs, Gate 2 and earlier);
+	// convert to milliseconds once. limiterTruePeak is dropped
+	// (TP mode removed 2026-12-15).
 	const source: Readonly<Record<string, unknown>> | null | undefined =
-		kind === 'gain' &&
-		params != null &&
-		!(typeof params.limiterReleaseUs === 'number' && Number.isFinite(params.limiterReleaseUs)) &&
-		typeof params.limiterReleaseMs === 'number' &&
-		Number.isFinite(params.limiterReleaseMs)
-			? {...params, limiterReleaseUs: params.limiterReleaseMs * 1000}
+		kind === 'gain' && params != null
+			? {
+					...params,
+					...(typeof params.limiterAttackMs === 'number' &&
+					Number.isFinite(params.limiterAttackMs)
+						? {}
+						: typeof params.limiterAttackUs === 'number' &&
+								Number.isFinite(params.limiterAttackUs)
+							? {limiterAttackMs: params.limiterAttackUs / 1000}
+							: {}),
+					...(typeof params.limiterReleaseMs === 'number' &&
+					Number.isFinite(params.limiterReleaseMs)
+						? {}
+						: typeof params.limiterReleaseUs === 'number' &&
+								Number.isFinite(params.limiterReleaseUs)
+							? {limiterReleaseMs: params.limiterReleaseUs / 1000}
+							: {}),
+				}
 			: params;
 	const normalized: Record<string, number | boolean> = {};
 	for (const [key, fallback] of Object.entries(defaults)) {
@@ -813,13 +834,8 @@ export interface StudioProfile {
 	readonly routes: ReadonlyArray<Route>;
 	readonly voiceFx: VoiceFxChain;
 	/**
-	 * Master insert chain: exactly 5 slots max (display and engine
-	 * capacity), built-in + external VST3 mixed in the same insert
-	 * system as the voice chain (picker / No Insert / bypass /
-	 * deactivate / reorder / params / editor). Signal order per
-	 * strips/buses -> Master sum -> master
-	 * mute/fader -> master inserts -> Master OUT (no output
-	 * preamp, no master pan). Migrated profiles start empty.
+	 * Legacy Master inserts: preserved in the profile but never
+	 * displayed or routed in the redesign (Master is meter-only).
 	 */
 	readonly masterInserts: ReadonlyArray<Vst3PluginSlot>;
 	readonly discord: DiscordBotConfig;
@@ -833,9 +849,19 @@ export interface StudioProfile {
 
 /** Every insert slot (voice chain + master chain), for editor /
  * blacklist / crash handling that must not miss master slots. */
-export function allInsertSlots(profile: Pick<StudioProfile, 'voiceFx' | 'masterInserts'>): Array<Vst3PluginSlot> {
-	return [...profile.voiceFx.vst3Slots, ...(profile.masterInserts ?? [])];
+export function allInsertSlots(
+	profile: Pick<StudioProfile, 'voiceFx' | 'masterInserts' | 'strips' | 'buses'>,
+): Array<Vst3PluginSlot> {
+	return [
+		...profile.voiceFx.vst3Slots,
+		...(profile.strips ?? []).flatMap((strip) => strip.inserts ?? []),
+		...(profile.buses ?? []).flatMap((bus) => bus.inserts ?? []),
+		...(profile.masterInserts ?? []),
+	];
 }
+
+/** Insert capacity per displayed track (fixed/additional/Bus). */
+export const TRACK_INSERT_CAPACITY = 16;
 
 export function defaultStudioProfile(): StudioProfile {
 	// Initial mixer, left to right: Mic (mono direct input), then
