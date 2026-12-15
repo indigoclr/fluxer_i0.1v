@@ -14,6 +14,7 @@
 # executable, and must be updated if you move the folder):
 #
 #   1. Edit the profile path below (/opt/fluxer/fluxer) to match.
+#      Quote the path if it contains spaces.
 #   2. sudo install -m 0644 fluxer.apparmor.profile /etc/apparmor.d/fluxer
 #   3. sudo apparmor_parser -r /etc/apparmor.d/fluxer
 #   4. Start ./fluxer-launcher.sh again.
