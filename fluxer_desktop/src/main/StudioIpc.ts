@@ -60,6 +60,7 @@ import {
 	getDiscordNotifications,
 	loginDiscordBot,
 	pushDiscordPcm,
+	scaleDiscordSendPcm,
 	setDiscordNotificationSink,
 	setDiscordReceivePcmSink,
 	setDiscordVoiceStateSink,
@@ -71,7 +72,6 @@ import {locateStudioEngineBinary, mergePluginStateIntoProfile, StudioEngine} fro
 import {execFile} from 'node:child_process';
 import * as os from 'node:os';
 import {ActivityAggregator, IDLE_ACTIVITY, PowerManager, type ActivityReport, type ActivityState} from '@electron/studio/Activity';
-import {dbToGain} from '@electron/studio/Mixer';
 import {
 	allInsertSlots, defaultStudioProfile, FIXED_STUDIO_SETTINGS, isBuiltinSlot, type StudioProfile} from '@electron/studio/Types';
 import {app, BrowserWindow, ipcMain} from 'electron';
@@ -772,19 +772,12 @@ const studioEngine = new StudioEngine({
 		}
 	},
 	onDiscordPcm: (samples) => {
-		// Master OUT from the engine (bus 253): the same signal
-		// as the Fluxer Master track and mic-test return. Only the
-		// Discord send gain applies on top.
+		// Engine Discord tap (bus 253): gated Master OUT plus
+		// the designated-output direct audio share, exactly as
+		// documented; screen-share direct audio is never added.
+		// Only the displayed Discord send gain applies on top.
 		if (!isDiscordVoiceSendGateOpen() || !lastActivity.discordSending) return;
-		const gainDb = cachedProfile?.discord.gainDb ?? 0;
-		if (gainDb === 0) {
-			pushDiscordPcm(samples);
-			return;
-		}
-		const gain = dbToGain(gainDb);
-		const scaled = new Float32Array(samples.length);
-		for (let i = 0; i < samples.length; i++) scaled[i] = (samples[i] ?? 0) * gain;
-		pushDiscordPcm(scaled);
+		pushDiscordPcm(scaleDiscordSendPcm(samples, cachedProfile?.discord.gainDb ?? 0));
 	},
 	onBlacklistSlots: (slotIds, reason) => persistBlacklistedSlots(slotIds, reason),
 	onEvent: (event) => {
