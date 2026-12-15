@@ -63,7 +63,7 @@ export function pluginAuthorizationInfo(plugin: {
 	const error = plugin.scanError ?? '';
 	if (/popup-pending|認証待ち|ベンダーポップアップ.*待ち/i.test(error)) {
 		return {status: 'popup-pending', source: 'vendor popup', detail: error,
-			guidance: 'ベンダーの認証ポップアップが表示されている場合は、その画面で認証を完了してください。待ち時間に上限は設けず、ブラックリスト化もしません。完了後に再スキャンしてください。'};
+			guidance: 'ベンダーの認証ポップアップが表示されている場合は、その画面で認証を完了してください。スキャンは背景で継続します（上限10分。60秒を超えた保留スキャンは明示再スキャンで終了して再実行できます）。ブラックリスト化はしません。完了後に再スキャンしてください。'};
 	}
 	// WaveShell gateway reporting zero classes is an authorization
 	// hint (licenses not activated in Waves Central), not proof of a
@@ -494,6 +494,67 @@ export function vst3CatalogDecision(
 			? 'プラグインが更新されています。再スキャンしてください。'
 			: '未スキャンです。再スキャンしてください。',
 	};
+}
+
+/**
+ * Scan-process hang recovery. A vendor first-run / licence
+ * popup may legitimately wait on the user, so the catalog wait
+ * is short (25s, popup-pending) while the process keeps
+ * running in the background. But a process that hangs with no
+ * popup must not wedge the module forever: previously the
+ * pending entry was reused by every later rescan, so retry
+ * could never spawn a fresh process.
+ *
+ * - Hard timeout: any scan process is killed after this long
+ *   and reported as an explicit, retryable scan error (never
+ *   blacklisted). Generous, so a user completing a licence
+ *   dialog is not cut off in practice. The kill takes the whole
+ *   process tree and settles the pending scan even if the
+ *   completion callback never fires (a vendor helper holding
+ *   stdout open must not wedge the module past the deadline).
+ * - Retry restart: an explicit/force rescan that finds a
+ *   pending scan older than the restart threshold kills and
+ *   respawns it instead of rejoining the possibly-hung
+ *   process. The user's retry click is the recovery action;
+ *   a licence popup, if one was open, simply reappears from
+ *   the fresh process. Catalog reads never spawn or kill.
+ */
+export const VST3_SCAN_HARD_TIMEOUT_MS = 10 * 60 * 1000;
+export const VST3_SCAN_RETRY_RESTART_AFTER_MS = 60 * 1000;
+export const VST3_SCAN_TIMEOUT_ERROR =
+	'プラグインスキャンがタイムアウトしました。再スキャンで再試行できます。';
+/** A pending scan ended by an explicit retry / superseding scan.
+ * Shown only if a waiter was still attached; never blacklisted. */
+export const VST3_SCAN_RESTARTED_ERROR =
+	'前回のプラグインスキャンを終了して再実行します。再スキャンで再試行できます。';
+
+/**
+ * Command that terminates a scan process *tree*, or null when the
+ * platform kills the tree by process group instead. Killing only
+ * the direct child (execFile timeout / child.kill) leaves vendor
+ * helper processes behind: they can hold the scan's stdout pipe
+ * open (so the completion callback never fires and the pending
+ * entry wedges past the hard timeout) and keep a licence popup
+ * alive next to the respawned scan. Windows has no process
+ * groups for this, so taskkill /T walks the tree; POSIX scans
+ * are spawned detached (own process group) and killed by group.
+ */
+export function vst3ScanTreeKillCommand(
+	pid: number,
+	platform: NodeJS.Platform = process.platform,
+): {readonly file: string; readonly args: ReadonlyArray<string>} | null {
+	if (!Number.isInteger(pid) || pid <= 0) return null;
+	if (platform === 'win32') return {file: 'taskkill', args: ['/PID', String(pid), '/T', '/F']};
+	return null;
+}
+
+export function shouldRestartPendingVst3Scan(input: {
+	readonly startedAtMs: number;
+	readonly nowMs: number;
+	readonly mode: Vst3ScanMode;
+}): boolean {
+	if (input.mode === 'catalog') return false;
+	return input.nowMs - input.startedAtMs >= VST3_SCAN_RETRY_RESTART_AFTER_MS;
 }
 
 export function storeVst3ScanCache(
