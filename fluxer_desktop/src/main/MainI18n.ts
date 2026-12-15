@@ -51,6 +51,7 @@ const FALLBACK_STRINGS: Readonly<Record<string, string>> = Object.freeze({
 	'desktop.troubleshooting.disableHardwareAccelerationAndRestart': 'Disable hardware acceleration and restart',
 	'desktop.troubleshooting.enableHardwareAccelerationAndRestart': 'Enable hardware acceleration and restart',
 	'desktop.troubleshooting.reload': 'Reload',
+	'desktop.troubleshooting.clearHttpCache': 'Clear cached images and emoji',
 	'desktop.troubleshooting.resetAppDataAndRestart': 'Reset app data and restart',
 	'desktop.troubleshooting.resetTitle': 'Reset app data',
 	'desktop.troubleshooting.resetMessage': "Are you sure you want to reset {appName}'s app data?",
