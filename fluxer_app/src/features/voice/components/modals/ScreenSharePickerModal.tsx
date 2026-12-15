@@ -1821,13 +1821,19 @@ const ScreenSharePickerModalLoadedContent = observer(
 			const audioShareActive = audioShareIsActive(settings);
 			pickerContent = (
 				<div className={styles.state} data-flx="voice.screen-share-picker-modal.studio">
+					{/* Wayland: portal owns source selection; drag-region cannot start, hide it. Audio share stays. */}
+					{displayShareEnvironment !== 'desktop-wayland' && (
+					<>
 					<div className={styles.stateHeading} data-flx="voice.screen-share-picker-modal.studio.region-heading">
 						範囲
 					</div>
 					<div className={styles.stateTitle} data-flx="voice.screen-share-picker-modal.studio.region-note">
 					スクリーンショットのように、画面上でドラッグして枠を指定します。
 				</div>
+					</>
+					)}
 				<div className={styles.stateActions} data-flx="voice.screen-share-picker-modal.studio.region-audio-actions">
+						{displayShareEnvironment !== 'desktop-wayland' && (
 					<Switch
 						label="範囲共有に音声を付ける"
 						value={planRegionShareAudio(settings, regionAudioArmed).audioShareEnabled}
@@ -1835,6 +1841,7 @@ const ScreenSharePickerModalLoadedContent = observer(
 						onChange={setRegionAudioArmed}
 						data-flx="voice.screen-share-picker-modal.studio.region-audio-toggle"
 					/>
+						)}
 					<AudioShareOutputSelect
 						className={styles.audioShareOutputSelect}
 						designatedRaw={settings.audioShareOutput}
@@ -1849,6 +1856,8 @@ const ScreenSharePickerModalLoadedContent = observer(
 						? '音声を付ける場合は、共有するアプリ出力を選んでください。'
 						: `選択中の音声を直接共有します（画面・システム音声とは二重にしません）: ${audioShareDesignated.name}`}
 				</div>
+					{displayShareEnvironment !== 'desktop-wayland' && (
+					<>
 				<div className={styles.stateActions} data-flx="voice.screen-share-picker-modal.studio.region-actions">
 					<Button
 						variant="primary"
@@ -1866,6 +1875,8 @@ const ScreenSharePickerModalLoadedContent = observer(
 					</div>
 				)}
 				{regionPreview}
+					</>
+					)}
 				<div className={styles.stateHeading} data-flx="voice.screen-share-picker-modal.studio.audio-share-heading">
 					音声共有（画面なし）
 				</div>
