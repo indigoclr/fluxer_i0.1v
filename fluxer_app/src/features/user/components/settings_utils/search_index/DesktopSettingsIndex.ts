@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import {PRODUCT_NAME} from '@app/features/app/config/I18nDisplayConstants';
+import {getCachedPortableStatus} from '@app/features/platform/utils/Autostart';
 import {getElectronAPI, getNativePlatformSync, isDesktop, isNativeMacOS} from '@app/features/ui/utils/NativeUtils';
 import type {SearchableSettingDescriptor} from '@app/features/user/components/settings_utils/search_index/SearchIndexTypes';
 import {
@@ -179,6 +180,7 @@ export const desktopSettingsIndex: Array<SearchableSettingDescriptor> = [
 	{
 		id: 'desktop-clear-http-cache',
 		tabType: 'desktop_settings',
+		sectionId: 'desktop-window',
 		label: CLEAR_CACHED_IMAGES_DESCRIPTOR,
 		keywords: [CACHE_DESCRIPTOR],
 		description: CLEAR_CACHE_DESCRIPTION_DESCRIPTOR,
@@ -210,7 +212,8 @@ export const desktopSettingsIndex: Array<SearchableSettingDescriptor> = [
 		description: {...RUN_AUTOMATICALLY_WHEN_YOUR_COMPUTER_STARTS_DESCRIPTOR, values: {productName: PRODUCT_NAME}},
 		audience: 'primary',
 		tags: ['desktop'],
-		isVisible: isDesktop,
+		// Portable build: autostart does not work, do not offer it.
+		isVisible: () => isDesktop() && getCachedPortableStatus() === false,
 	},
 	{
 		id: 'advanced-remember-window-state',
