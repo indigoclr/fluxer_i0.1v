@@ -126,3 +126,20 @@ describe('audio share designated output', () => {
 		});
 	});
 });
+
+describe('batch A: saved designated-output canonicalization', () => {
+	it('group-only process and capture-group legacy kind open correctly', () => {
+		expect(
+			parseAudioShareOutput({id: 'process:42:DAW.exe', group: 'process-loopback', targetProcessId: 42}),
+		).toMatchObject({group: 'process-loopback', inputKind: 'wasapi-process-loopback'});
+		expect(
+			parseAudioShareOutput({id: '{lb}', group: 'capture', inputKind: 'wasapi-loopback', name: 'Loopback 1-2'}),
+		).toMatchObject({group: 'capture', inputKind: 'hardware-loopback'});
+		expect(
+			parseAudioShareOutput({id: '{mix}', inputKind: 'wasapi-loopback', name: 'Stereo Mix'}),
+		).toMatchObject({group: 'capture', inputKind: 'hardware-loopback'});
+		expect(
+			parseAudioShareOutput({id: '{spk}', inputKind: 'wasapi-loopback', name: 'Speakers'}),
+		).toMatchObject({group: 'render-loopback', inputKind: 'wasapi-loopback'});
+	});
+});
