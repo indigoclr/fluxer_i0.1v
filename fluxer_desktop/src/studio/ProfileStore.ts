@@ -121,7 +121,8 @@ function migratePluginSlot(slot: Vst3PluginSlot): Vst3PluginSlot {
 		// Former standalone limiter (removed 2026-12-15, upward
 		// compression included): migrate to the gain plug-in with
 		// its limiter section on, preserving ceiling/threshold/
-		// release and slot identity/order/bypass. Upward params
+		// release (ms -> us, attack 0 us = former instant attack)
+		// and slot identity/order/bypass. Upward params
 		// are dropped, never re-saved.
 		const raw = isRecord(slot.builtinParams) ? slot.builtinParams : {};
 		return {
@@ -136,7 +137,11 @@ function migratePluginSlot(slot: Vst3PluginSlot): Vst3PluginSlot {
 				limiterEnabled: true,
 				limiterCeilingDb: raw.ceilingDb,
 				limiterThresholdDb: raw.thresholdDb,
-				limiterReleaseMs: raw.releaseMs,
+				limiterAttackUs: 0,
+				limiterReleaseUs:
+					typeof raw.releaseMs === 'number' && Number.isFinite(raw.releaseMs)
+						? raw.releaseMs * 1000
+						: undefined,
 			}),
 		};
 	}
