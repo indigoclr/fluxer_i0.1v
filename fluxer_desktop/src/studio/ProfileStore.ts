@@ -1043,6 +1043,7 @@ export function migrateStudioProfile(raw: unknown): StudioProfile {
 		const d = defaults.settings;
 		cleanSettings.latencyCompensationMs = finiteClamped(cleanSettings.latencyCompensationMs, d.latencyCompensationMs, -1000, 1000);
 		delete cleanSettings.panDepthDb; // fixed -3 dB, never stored
+		cleanSettings.inputVolumeMigratedToFixedTrackV1 = cleanSettings.inputVolumeMigratedToFixedTrackV1 === true ? true : undefined;
 		cleanSettings.masterGainDb = finiteClamped(cleanSettings.masterGainDb, d.masterGainDb, -60, 12);
 		cleanSettings.masterMuted = boolOr(cleanSettings.masterMuted, d.masterMuted);
 		cleanSettings.masterSoloSafe = boolOr(cleanSettings.masterSoloSafe, d.masterSoloSafe);
@@ -1353,7 +1354,8 @@ export function migrateStudioProfile(raw: unknown): StudioProfile {
 	// Settings are a closed record: only the StudioSettings fields
 	// survive, whatever a hand-edited/legacy profile carried.
 	const SETTINGS_ALLOWLIST = new Set([
-		'latencyCompensationMs', 'gateInsertMigrated', 'masterGainDb', 'masterMuted',
+		'latencyCompensationMs', 'gateInsertMigrated', 'inputVolumeMigratedToFixedTrackV1',
+		'masterGainDb', 'masterMuted',
 		'masterSoloSafe', 'voiceInputChannel', 'mixerNarrow', 'mixerPeakHold',
 		'mixerPanelHeightPx', 'mixerBottomCollapsed', 'mixerWideMeters',
 		'masterInMigrated', 'mixerFrozenInsertEnabled', 'mixerPresets',
