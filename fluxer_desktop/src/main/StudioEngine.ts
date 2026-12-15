@@ -38,19 +38,13 @@ const logger = createChildLogger('StudioEngine');
  * and the studio UI shows the build hint.
  */
 
-/** Gain reduction of one built-in dynamics insert (compressor/limiter). */
+/** Gain reduction of one built-in dynamics insert (compressor/gate/gain limiter). */
 export interface StudioEngineBuiltinGr {
 	readonly slotId: string;
 	/** Gain reduction in dB (<= 0; 0 = no reduction). */
 	readonly grDb: number;
-	/** Limiter clip indication, separate from limiting. */
+	/** Gain limiter clip indication, separate from limiting. */
 	readonly clip: boolean;
-	/**
-	 * Limiter upward-compression boost currently applied, in dB (>= 0).
-	 * Present only when the engine reports it (limiter slots); absent
-	 * for compressor slots and older engines.
-	 */
-	readonly upwardGainDb?: number;
 	/** Gate open state; present only for gate slots. */
 	readonly gateOpen?: boolean;
 	/** Held input/output peak dB since the previous report
@@ -437,11 +431,6 @@ export function parseEngineEvent(line: string): StudioEngineEvent | null {
 								slotId: str(entry.slotId),
 								grDb: num(entry.grDb),
 								clip: entry.clip === true,
-								// Passthrough only when reported; never fabricate
-								// a boost value for slots that do not have one.
-								...(typeof entry.upwardGainDb === 'number' && Number.isFinite(entry.upwardGainDb)
-									? {upwardGainDb: entry.upwardGainDb}
-									: {}),
 								// Gate lamp + editor in/out meters: preserve exactly
 								// what the engine reported (absent stays absent).
 								...(typeof entry.gateOpen === 'boolean' ? {gateOpen: entry.gateOpen} : {}),
