@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+import {STEREO_BUS_DISPLAY_NAME} from '@fluxer/desktop_ipc/src/DesktopLabels';
 import {isDesktop} from '@app/features/ui/utils/NativeUtils';
 import type {SearchableSettingDescriptor} from '@app/features/user/components/settings_utils/search_index/SearchIndexTypes';
 import {isStudioSettingsSectionVisible} from '@app/features/voice/studio/StudioSendPolicy';
@@ -33,13 +34,6 @@ function studioItem(
 }
 
 export const studioIndex: Array<SearchableSettingDescriptor> = [
-	studioItem(
-		'studio-mixer-preset',
-		'studio-mixer',
-		'ミキサープリセット保存・読込',
-		['プリセット', 'preset', 'ミキサー保存', 'フリーズ', 'freeze', 'バイパス', 'bypass'],
-		'ストリップ・バス・ルーティング・フリーズ・バイパスを含む（Masterはメーターのみ）。',
-	),
 	studioItem(
 		'studio-mixer-reset',
 		'studio-mixer',
@@ -122,7 +116,7 @@ export const studioIndex: Array<SearchableSettingDescriptor> = [
 		'studio-tracks',
 		'レイテンシ補正 ms',
 		['レイテンシ補正', 'latency', '補正', 'ms', 'ズレ'],
-		'追加入力を遅らせて固定チェーンと揃える補正（Bus経路の時間差は表示のみ）。',
+		`追加入力を遅らせて固定チェーンと揃える補正（${STEREO_BUS_DISPLAY_NAME}経路の時間差は表示のみ）。`,
 	),
 	studioItem(
 		'studio-call-test',
