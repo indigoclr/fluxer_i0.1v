@@ -538,6 +538,13 @@ async function enableAutostart(): Promise<void> {
 }
 
 async function disableAutostart(): Promise<void> {
+	// Portable builds never touch host autostart registration:
+	// disabling here could delete the normal install's entry
+	// (same desktop-file basename / Run-key name).
+	if (isPortableMode()) {
+		log.info('[Autostart] Skipping disable: portable mode is active');
+		return;
+	}
 	if (isMac) {
 		app.setLoginItemSettings({
 			openAtLogin: false,
@@ -612,7 +619,7 @@ async function repairLinuxAutostartEntry(): Promise<void> {
 }
 
 async function repairFlatpakAutostartEntry(): Promise<void> {
-	if (!isLinux || !isFlatpakRuntime()) return;
+	if (!isLinux || !isFlatpakRuntime() || isPortableMode()) return;
 	const state = readFlatpakAutostartStateFile();
 	if (state.enabled !== true) return;
 	const commandline = getFlatpakAutostartCommandline();
