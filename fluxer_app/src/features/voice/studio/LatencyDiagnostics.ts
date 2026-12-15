@@ -38,7 +38,12 @@ export const STUDIO_LATENCY_PATH_LABELS: Readonly<Record<string, string>> = {
 	'discord-receive': 'Discord受信再生',
 };
 
-/** Engine PCM bus -> diagnostic path id. */
+/**
+ * Engine PCM bus -> diagnostic path id. Master OUT is bus 1 for
+ * every listener (publish, local Monitor playback, mic test);
+ * the local players pass their own path id explicitly so their
+ * playback latency stays separable from the publish path.
+ */
 export function studioLatencyPathForBus(bus: number): StudioLatencyPathId {
 	switch (bus) {
 		case 0:
@@ -47,10 +52,6 @@ export function studioLatencyPathForBus(bus: number): StudioLatencyPathId {
 			return 'mix';
 		case 252:
 			return 'discord-receive';
-		case 254:
-			return 'local-monitor';
-		case 255:
-			return 'mic-test';
 		default:
 			return `extra-${bus}`;
 	}
@@ -151,11 +152,12 @@ export function recordStudioPcmReceipt(
 	bus: number,
 	sentAtMs: unknown,
 	nowMs: number = Date.now(),
+	pathOverride?: StudioLatencyPathId,
 ): void {
 	if (!isUsableMs(sentAtMs)) return;
 	const ipcMs = nowMs - sentAtMs;
 	if (ipcMs < 0 || ipcMs > 5000) return;
-	const state = stateFor(studioLatencyPathForBus(bus));
+	const state = stateFor(pathOverride ?? studioLatencyPathForBus(bus));
 	if (nowMs - state.lastPcmReceiptAtMs > STUDIO_LATENCY_STALE_MS) {
 		state.pcmIpcMaxMs = null;
 	}
