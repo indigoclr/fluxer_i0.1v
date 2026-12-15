@@ -117,6 +117,29 @@ function migratePluginSlot(slot: Vst3PluginSlot): Vst3PluginSlot {
 	if (slot.empty === true) {
 		return {...base, name: '', path: '', classId: null, stateBase64: null, builtinKind: null, enabled: false, bypassed: true, empty: true};
 	}
+	if ((slot.builtinKind as unknown) === 'limiter') {
+		// Former standalone limiter (removed 2026-12-15, upward
+		// compression included): migrate to the gain plug-in with
+		// its limiter section on, preserving ceiling/threshold/
+		// release and slot identity/order/bypass. Upward params
+		// are dropped, never re-saved.
+		const raw = isRecord(slot.builtinParams) ? slot.builtinParams : {};
+		return {
+			...base,
+			name: base.name.length > 0 && base.name !== '内蔵リミッター' ? base.name : BUILTIN_PLUGIN_DEFS.gain.label,
+			path: '',
+			classId: null,
+			stateBase64: null,
+			builtinKind: 'gain',
+			builtinParams: normalizeBuiltinParams('gain', {
+				gainDb: 0,
+				limiterEnabled: true,
+				limiterCeilingDb: raw.ceilingDb,
+				limiterThresholdDb: raw.thresholdDb,
+				limiterReleaseMs: raw.releaseMs,
+			}),
+		};
+	}
 	if (isBuiltinPluginKind(slot.builtinKind)) {
 		const kind = slot.builtinKind;
 		return {
