@@ -1,0 +1,1695 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! VST3 hosting on Linux via raw COM-style vtables (no SDK vendored;
+//! interface layouts and IIDs mirror vst3_windows.rs, which follows
+//! the Steinberg VST3 SDK 3.8 headers, MIT). The only platform
+//! differences are the module loader (dlopen/dlsym instead of
+//! LoadLibrary/GetProcAddress), the C calling convention (System V
+//! instead of Win32 "system"), bundle layout
+//! (Contents/x86_64-linux/*.so), the ModuleEntry/ModuleExit pair
+//! Linux modules may export, and the editor parent (an X11 window
+//! via IPlugView "X11EmbedWindowID" instead of an HWND).
+//!
+//! Lifecycle per slot: dlopen -> ModuleEntry (if exported) ->
+//! GetPluginFactory -> enumerate classes -> createInstance
+//! (IComponent) -> initialize -> bus arrangement (stereo) ->
+//! activateBus -> setupProcessing(48 kHz) -> setProcessing(true) ->
+//! process blocks -> getLatencySamples. Editor:
+//! IEditController::createView("editor") attached to a floating X11
+//! window owned by this engine process.
+//!
+//! Any failure makes only that slot's track silent (no dry pass,
+//! per §0.5). A hard crash takes
+//! down this engine process only; Electron restarts it and blacklists
+//! the offending slot. Unverified on real plugins until Linux
+//! real-device acceptance; verified so far only against a synthetic
+//! test module and graceful failure on non-VST3 shared objects.
+//!
+//! Editor caveat: this host does not implement IPlugFrame/IRunLoop,
+//! so plugins that rely on the host run loop for timers or file
+//! descriptors (some JUCE-based editors on Linux) may show an editor
+//! that does not repaint or respond fully. Audio processing does not
+//! depend on the editor. On a Wayland-only session without XWayland
+//! (no DISPLAY), open_editor returns an honest error instead of
+//! pretending to attach.
+
+#![cfg(target_os = "linux")]
+#![allow(non_snake_case, dead_code)]
+
+use crate::config::SlotConfig;
+use crate::vst3::LoadedPlugin;
+use std::ffi::{c_char, c_int, c_void, CStr, CString};
+
+type Tresult = i32;
+const K_RESULT_OK: Tresult = 0;
+type Tuid = [u8; 16];
+
+// ---------------------------------------------------------------------
+// dlopen/dlsym/dlclose/dlerror via manual libc FFI (no new crates).
+// glibc >= 2.34 provides these in libc itself, which Rust always
+// links; older glibc would additionally need -ldl, which cannot be
+// expressed here without a build script, so the supported floor is
+// glibc 2.34 (Ubuntu 22.04+ / Debian 12+ era).
+// ---------------------------------------------------------------------
+
+const RTLD_NOW: c_int = 2;
+const RTLD_LOCAL: c_int = 0;
+
+extern "C" {
+    fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
+    fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+    fn dlclose(handle: *mut c_void) -> c_int;
+    fn dlerror() -> *mut c_char;
+}
+
+fn take_dlerror() -> String {
+    unsafe {
+        let error = dlerror();
+        if error.is_null() {
+            "unknown dlerror".to_string()
+        } else {
+            CStr::from_ptr(error).to_string_lossy().into_owned()
+        }
+    }
+}
+
+/// Look up an exported symbol; None (with dlerror cleared) if absent.
+/// dlsym can legitimately return null for a symbol whose value is
+/// null, so presence is decided by dlerror, per POSIX.
+unsafe fn lookup_symbol(handle: *mut c_void, name: &str) -> Option<*mut c_void> {
+    let c_name = CString::new(name).ok()?;
+    let _ = dlerror(); // clear any stale error
+    let symbol = dlsym(handle, c_name.as_ptr());
+    if symbol.is_null() && !dlerror().is_null() {
+        None
+    } else {
+        Some(symbol)
+    }
+}
+
+fn guid_bytes(data1: u32, data2: u16, data3: u16, data4: [u8; 8]) -> Tuid {
+    // VST3 TUID layout: first three fields big-endian (FUID::toTUID).
+    let mut out = [0u8; 16];
+    out[0..4].copy_from_slice(&data1.to_be_bytes());
+    out[4..6].copy_from_slice(&data2.to_be_bytes());
+    out[6..8].copy_from_slice(&data3.to_be_bytes());
+    out[8..16].copy_from_slice(&data4);
+    out
+}
+
+fn iid_funknown() -> Tuid {
+    guid_bytes(0x00000000, 0x0000, 0x0000, [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46])
+}
+fn factory_iid() -> Tuid {
+    // IPluginFactory: 7A4D811C-5211-4A1F-AED9-D2EE0B43BF9F
+    guid_bytes(0x7A4D811C, 0x5211, 0x4A1F, [0xAE, 0xD9, 0xD2, 0xEE, 0x0B, 0x43, 0xBF, 0x9F])
+}
+fn iid_icomponent() -> Tuid {
+    // IComponent: 0xE831FF31, 0xF2D54301, 0x928EBBEE, 0x25697802
+    guid_bytes(0xE831FF31, 0xF2D5, 0x4301, [0x92, 0x8E, 0xBB, 0xEE, 0x25, 0x69, 0x78, 0x02])
+}
+fn iid_iaudio_processor() -> Tuid {
+    // IAudioProcessor: 0x42043F99, 0xB7DA453C, 0xA569E79D, 0x9AAEC33D
+    guid_bytes(0x42043F99, 0xB7DA, 0x453C, [0xA5, 0x69, 0xE7, 0x9D, 0x9A, 0xAE, 0xC3, 0x3D])
+}
+fn iid_iedit_controller() -> Tuid {
+    // IEditController: 0xDCD7BBE3, 0x7742448D, 0xA874AACC, 0x979C759E
+    guid_bytes(0xDCD7BBE3, 0x7742, 0x448D, [0xA8, 0x74, 0xAA, 0xCC, 0x97, 0x9C, 0x75, 0x9E])
+}
+fn iid_iplug_view() -> Tuid {
+    // IPlugView: 0x5BC32507, 0xD06049EA, 0xA6151B52, 0x2B755B29
+    guid_bytes(0x5BC32507, 0xD060, 0x49EA, [0xA6, 0x15, 0x1B, 0x52, 0x2B, 0x75, 0x5B, 0x29])
+}
+fn iid_icomponent_handler() -> Tuid {
+    // IComponentHandler: 0x93A0BEA3, 0x0BD045DB, 0x8E890B0C, 0xC1E46AC6
+    guid_bytes(0x93A0BEA3, 0x0BD0, 0x45DB, [0x8E, 0x89, 0x0B, 0x0C, 0xC1, 0xE4, 0x6A, 0xC6])
+}
+fn iid_ibstream() -> Tuid {
+    // IBStream: 0xC3BF6EA2, 0x30994752, 0x9B6BF990, 0x1EE33E9B
+    guid_bytes(0xC3BF6EA2, 0x3099, 0x4752, [0x9B, 0x6B, 0xF9, 0x90, 0x1E, 0xE3, 0x3E, 0x9B])
+}
+
+#[repr(C)]
+struct FUnknownVTable {
+    query_interface: unsafe extern "C" fn(*mut c_void, *const Tuid, *mut *mut c_void) -> Tresult,
+    add_ref: unsafe extern "C" fn(*mut c_void) -> u32,
+    release: unsafe extern "C" fn(*mut c_void) -> u32,
+}
+
+unsafe fn query_interface(obj: *mut c_void, iid: &Tuid) -> Option<*mut c_void> {
+    if obj.is_null() {
+        return None;
+    }
+    let vtable = &**(obj as *const *const FUnknownVTable);
+    let mut out: *mut c_void = std::ptr::null_mut();
+    let result = (vtable.query_interface)(obj, iid, &mut out);
+    if result == K_RESULT_OK && !out.is_null() {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+unsafe fn release(obj: *mut c_void) {
+    if !obj.is_null() {
+        let vtable = &**(obj as *const *const FUnknownVTable);
+        (vtable.release)(obj);
+    }
+}
+
+#[repr(C)]
+struct PClassInfo {
+    cid: Tuid,
+    cardinality: i32,
+    category: [c_char; 32],
+    name: [c_char; 64],
+}
+
+#[repr(C)]
+struct IPluginFactoryVTable {
+    unknown: FUnknownVTable,
+    get_factory_info: unsafe extern "C" fn(*mut c_void, *mut c_void) -> Tresult,
+    count_classes: unsafe extern "C" fn(*mut c_void) -> i32,
+    get_class_info: unsafe extern "C" fn(*mut c_void, i32, *mut PClassInfo) -> Tresult,
+    create_instance:
+        unsafe extern "C" fn(*mut c_void, *const Tuid, *const Tuid, *mut *mut c_void) -> Tresult,
+}
+
+#[repr(C)]
+struct IComponentVTable {
+    unknown: FUnknownVTable,
+    initialize: unsafe extern "C" fn(*mut c_void, *mut c_void) -> Tresult,
+    terminate: unsafe extern "C" fn(*mut c_void) -> Tresult,
+    get_controller_class_id: unsafe extern "C" fn(*mut c_void, *mut Tuid) -> Tresult,
+    set_io_mode: unsafe extern "C" fn(*mut c_void, i32) -> Tresult,
+    get_bus_count: unsafe extern "C" fn(*mut c_void, i32, i32) -> i32,
+    get_bus_info: unsafe extern "C" fn(*mut c_void, i32, i32, i32, *mut c_void) -> Tresult,
+    get_routing_info: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> Tresult,
+    activate_bus: unsafe extern "C" fn(*mut c_void, i32, i32, i32, u8) -> Tresult,
+    set_active: unsafe extern "C" fn(*mut c_void, u8) -> Tresult,
+    set_state: unsafe extern "C" fn(*mut c_void, *mut c_void) -> Tresult,
+    get_state: unsafe extern "C" fn(*mut c_void, *mut c_void) -> Tresult,
+}
+
+#[repr(C)]
+struct ProcessSetup {
+    process_mode: i32,         // kRealtime = 0
+    symbolic_sample_size: i32, // kSample32 = 0
+    max_samples_per_block: i32,
+    sample_rate: f64,
+}
+
+#[repr(C)]
+struct AudioBusBuffers {
+    num_channels: i32,
+    silence_flags: u64,
+    channel_buffers: *mut *mut f32,
+}
+
+#[repr(C)]
+struct ProcessData {
+    process_mode: i32,
+    symbolic_sample_size: i32,
+    num_samples: i32,
+    num_inputs: i32,
+    num_outputs: i32,
+    inputs: *mut AudioBusBuffers,
+    outputs: *mut AudioBusBuffers,
+    input_parameter_changes: *mut c_void,
+    output_parameter_changes: *mut c_void,
+    input_events: *mut c_void,
+    output_events: *mut c_void,
+    process_context: *mut c_void,
+}
+
+#[repr(C)]
+struct IAudioProcessorVTable {
+    unknown: FUnknownVTable,
+    set_bus_arrangements:
+        unsafe extern "C" fn(*mut c_void, *mut u64, i32, *mut u64, i32) -> Tresult,
+    get_bus_arrangement: unsafe extern "C" fn(*mut c_void, i32, i32, *mut u64) -> Tresult,
+    can_process_sample_size: unsafe extern "C" fn(*mut c_void, i32) -> Tresult,
+    get_latency_samples: unsafe extern "C" fn(*mut c_void) -> u32,
+    setup_processing: unsafe extern "C" fn(*mut c_void, *mut ProcessSetup) -> Tresult,
+    set_processing: unsafe extern "C" fn(*mut c_void, u8) -> Tresult,
+    process: unsafe extern "C" fn(*mut c_void, *mut ProcessData) -> Tresult,
+    get_tail_samples: unsafe extern "C" fn(*mut c_void) -> u32,
+}
+
+#[repr(C)]
+struct IEditControllerVTable {
+    unknown: FUnknownVTable,
+    initialize: unsafe extern "C" fn(*mut c_void, *mut c_void) -> Tresult,
+    terminate: unsafe extern "C" fn(*mut c_void) -> Tresult,
+    set_component_state: unsafe extern "C" fn(*mut c_void, *mut c_void) -> Tresult,
+    set_state: unsafe extern "C" fn(*mut c_void, *mut c_void) -> Tresult,
+    get_state: unsafe extern "C" fn(*mut c_void, *mut c_void) -> Tresult,
+    get_parameter_count: unsafe extern "C" fn(*mut c_void) -> i32,
+    get_parameter_info: unsafe extern "C" fn(*mut c_void, i32, *mut c_void) -> Tresult,
+    get_param_string_by_value:
+        unsafe extern "C" fn(*mut c_void, u32, f64, *mut u16) -> Tresult,
+    get_param_value_by_string:
+        unsafe extern "C" fn(*mut c_void, u32, *mut u16, *mut f64) -> Tresult,
+    normalized_param_to_plain: unsafe extern "C" fn(*mut c_void, u32, f64) -> f64,
+    plain_param_to_normalized: unsafe extern "C" fn(*mut c_void, u32, f64) -> f64,
+    get_param_normalized: unsafe extern "C" fn(*mut c_void, u32) -> f64,
+    set_param_normalized: unsafe extern "C" fn(*mut c_void, u32, f64) -> Tresult,
+    set_component_handler: unsafe extern "C" fn(*mut c_void, *mut c_void) -> Tresult,
+    create_view: unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_void,
+}
+
+#[repr(C)]
+struct ViewRect {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+}
+
+#[repr(C)]
+struct IPlugViewVTable {
+    unknown: FUnknownVTable,
+    is_platform_type_supported: unsafe extern "C" fn(*mut c_void, *const c_char) -> Tresult,
+    attached: unsafe extern "C" fn(*mut c_void, *mut c_void, *const c_char) -> Tresult,
+    removed: unsafe extern "C" fn(*mut c_void) -> Tresult,
+    on_wheel: unsafe extern "C" fn(*mut c_void, f32) -> Tresult,
+    on_key_down: unsafe extern "C" fn(*mut c_void, u16, i16, i16) -> Tresult,
+    on_key_up: unsafe extern "C" fn(*mut c_void, u16, i16, i16) -> Tresult,
+    get_size: unsafe extern "C" fn(*mut c_void, *mut ViewRect) -> Tresult,
+    on_size: unsafe extern "C" fn(*mut c_void, *mut ViewRect) -> Tresult,
+    on_focus: unsafe extern "C" fn(*mut c_void, u8) -> Tresult,
+    set_frame: unsafe extern "C" fn(*mut c_void, *mut c_void) -> Tresult,
+    can_resize: unsafe extern "C" fn(*mut c_void) -> Tresult,
+    check_size_constraint: unsafe extern "C" fn(*mut c_void, *mut ViewRect) -> Tresult,
+}
+
+// Memory IBStream for state restore (mirrors vst3_windows.rs).
+#[repr(C)]
+struct IBStreamVTable {
+    unknown: FUnknownVTable,
+    read: unsafe extern "C" fn(*mut c_void, *mut c_void, i32, *mut i32) -> Tresult,
+    write: unsafe extern "C" fn(*mut c_void, *mut c_void, i32, *mut i32) -> Tresult,
+    seek: unsafe extern "C" fn(*mut c_void, i64, i32, *mut i64) -> Tresult,
+    tell: unsafe extern "C" fn(*mut c_void, *mut i64) -> Tresult,
+}
+
+#[repr(C)]
+struct MemoryStream {
+    vtable: *const IBStreamVTable,
+    data: Vec<u8>,
+    position: usize,
+    ref_count: u32,
+}
+
+unsafe extern "C" fn stream_qi(this: *mut c_void, iid: *const Tuid, out: *mut *mut c_void) -> Tresult {
+    let iid = &*iid;
+    if *iid == iid_funknown() || *iid == iid_ibstream() {
+        *out = this;
+        stream_add_ref(this);
+        K_RESULT_OK
+    } else {
+        *out = std::ptr::null_mut();
+        -1 // kNoInterface
+    }
+}
+unsafe extern "C" fn stream_add_ref(this: *mut c_void) -> u32 {
+    let stream = &mut *(this as *mut MemoryStream);
+    stream.ref_count += 1;
+    stream.ref_count
+}
+unsafe extern "C" fn stream_release(this: *mut c_void) -> u32 {
+    let stream = &mut *(this as *mut MemoryStream);
+    stream.ref_count = stream.ref_count.saturating_sub(1);
+    let count = stream.ref_count;
+    if count == 0 {
+        drop(Box::from_raw(this as *mut MemoryStream));
+    }
+    count
+}
+unsafe extern "C" fn stream_read(
+    this: *mut c_void,
+    buffer: *mut c_void,
+    num_bytes: i32,
+    num_bytes_read: *mut i32,
+) -> Tresult {
+    let stream = &mut *(this as *mut MemoryStream);
+    let available = stream.data.len().saturating_sub(stream.position);
+    let take = available.min(num_bytes.max(0) as usize);
+    std::ptr::copy_nonoverlapping(stream.data.as_ptr().add(stream.position), buffer as *mut u8, take);
+    stream.position += take;
+    if !num_bytes_read.is_null() {
+        *num_bytes_read = take as i32;
+    }
+    K_RESULT_OK
+}
+unsafe extern "C" fn stream_write(
+    this: *mut c_void,
+    buffer: *mut c_void,
+    num_bytes: i32,
+    num_bytes_written: *mut i32,
+) -> Tresult {
+    let stream = &mut *(this as *mut MemoryStream);
+    let bytes = std::slice::from_raw_parts(buffer as *const u8, num_bytes.max(0) as usize);
+    if stream.position + bytes.len() > stream.data.len() {
+        stream.data.resize(stream.position + bytes.len(), 0);
+    }
+    stream.data[stream.position..stream.position + bytes.len()].copy_from_slice(bytes);
+    stream.position += bytes.len();
+    if !num_bytes_written.is_null() {
+        *num_bytes_written = bytes.len() as i32;
+    }
+    K_RESULT_OK
+}
+unsafe extern "C" fn stream_seek(
+    this: *mut c_void,
+    pos: i64,
+    mode: i32,
+    result: *mut i64,
+) -> Tresult {
+    let stream = &mut *(this as *mut MemoryStream);
+    let base = match mode {
+        0 => 0i64,                     // kIBSeekSet
+        1 => stream.position as i64,   // kIBSeekCur
+        _ => stream.data.len() as i64, // kIBSeekEnd
+    };
+    stream.position = (base + pos).max(0) as usize;
+    if !result.is_null() {
+        *result = stream.position as i64;
+    }
+    K_RESULT_OK
+}
+unsafe extern "C" fn stream_tell(this: *mut c_void, pos: *mut i64) -> Tresult {
+    let stream = &*(this as *const MemoryStream);
+    if !pos.is_null() {
+        *pos = stream.position as i64;
+    }
+    K_RESULT_OK
+}
+
+static STREAM_VTABLE: IBStreamVTable = IBStreamVTable {
+    unknown: FUnknownVTable {
+        query_interface: stream_qi,
+        add_ref: stream_add_ref,
+        release: stream_release,
+    },
+    read: stream_read,
+    write: stream_write,
+    seek: stream_seek,
+    tell: stream_tell,
+};
+
+fn memory_stream(data: Vec<u8>) -> *mut c_void {
+    Box::into_raw(Box::new(MemoryStream {
+        vtable: &STREAM_VTABLE,
+        data,
+        position: 0,
+        ref_count: 1,
+    })) as *mut c_void
+}
+
+// IComponentHandler: the controller reports parameter edits and
+// restartComponent (latency/bus changes) here. Edits need no host
+// automation in this engine; restart flags set an atomic the audio
+// loop polls to re-read latency and re-compensate the live bus.
+#[repr(C)]
+struct IComponentHandlerVTable {
+    unknown: FUnknownVTable,
+    begin_edit: unsafe extern "C" fn(*mut c_void, u32) -> Tresult,
+    perform_edit: unsafe extern "C" fn(*mut c_void, u32, f64) -> Tresult,
+    end_edit: unsafe extern "C" fn(*mut c_void, u32) -> Tresult,
+    restart_component: unsafe extern "C" fn(*mut c_void, i32) -> Tresult,
+}
+
+#[repr(C)]
+struct ComponentHandler {
+    vtable: *const IComponentHandlerVTable,
+    ref_count: u32,
+    restart_flags: std::sync::Arc<std::sync::atomic::AtomicI32>,
+}
+
+unsafe extern "C" fn handler_qi(this: *mut c_void, iid: *const Tuid, out: *mut *mut c_void) -> Tresult {
+    let iid = &*iid;
+    if *iid == iid_funknown() || *iid == iid_icomponent_handler() {
+        *out = this;
+        handler_add_ref(this);
+        K_RESULT_OK
+    } else {
+        *out = std::ptr::null_mut();
+        -1
+    }
+}
+unsafe extern "C" fn handler_add_ref(this: *mut c_void) -> u32 {
+    let handler = &mut *(this as *mut ComponentHandler);
+    handler.ref_count += 1;
+    handler.ref_count
+}
+unsafe extern "C" fn handler_release(this: *mut c_void) -> u32 {
+    let handler = &mut *(this as *mut ComponentHandler);
+    handler.ref_count = handler.ref_count.saturating_sub(1);
+    let count = handler.ref_count;
+    if count == 0 {
+        drop(Box::from_raw(this as *mut ComponentHandler));
+    }
+    count
+}
+unsafe extern "C" fn handler_begin_edit(_this: *mut c_void, _id: u32) -> Tresult {
+    K_RESULT_OK
+}
+unsafe extern "C" fn handler_perform_edit(_this: *mut c_void, _id: u32, _value: f64) -> Tresult {
+    K_RESULT_OK
+}
+unsafe extern "C" fn handler_end_edit(_this: *mut c_void, _id: u32) -> Tresult {
+    K_RESULT_OK
+}
+unsafe extern "C" fn handler_restart_component(this: *mut c_void, flags: i32) -> Tresult {
+    let handler = &*(this as *const ComponentHandler);
+    handler
+        .restart_flags
+        .fetch_or(flags, std::sync::atomic::Ordering::SeqCst);
+    K_RESULT_OK
+}
+
+static HANDLER_VTABLE: IComponentHandlerVTable = IComponentHandlerVTable {
+    unknown: FUnknownVTable {
+        query_interface: handler_qi,
+        add_ref: handler_add_ref,
+        release: handler_release,
+    },
+    begin_edit: handler_begin_edit,
+    perform_edit: handler_perform_edit,
+    end_edit: handler_end_edit,
+    restart_component: handler_restart_component,
+};
+
+fn component_handler(
+    restart_flags: std::sync::Arc<std::sync::atomic::AtomicI32>,
+) -> *mut c_void {
+    Box::into_raw(Box::new(ComponentHandler {
+        vtable: &HANDLER_VTABLE,
+        ref_count: 1,
+        restart_flags,
+    })) as *mut c_void
+}
+
+fn base64_decode(input: &str) -> Vec<u8> {
+    let mut table = [255u8; 256];
+    for (i, c) in b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+        .iter()
+        .enumerate()
+    {
+        table[*c as usize] = i as u8;
+    }
+    let mut out = Vec::new();
+    let mut acc: u32 = 0;
+    let mut bits = 0;
+    for byte in input.bytes() {
+        if byte == b'=' {
+            break;
+        }
+        let value = table[byte as usize];
+        if value == 255 {
+            continue;
+        }
+        acc = (acc << 6) | value as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+        }
+    }
+    out
+}
+
+fn c_string(chars: &[c_char]) -> String {
+    let bytes: Vec<u8> = chars.iter().take_while(|c| **c != 0).map(|c| *c as u8).collect();
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+fn tuid_to_hex(tuid: &Tuid) -> String {
+    tuid.iter().map(|b| format!("{b:02X}")).collect()
+}
+
+/// Resolve a user-supplied plugin path to the shared object to
+/// dlopen. Accepted shapes:
+/// - a bundle directory: Contents/x86_64-linux/*.so inside it
+///   (aarch64-linux on arm64; the other arch dir is also probed so a
+///   wrong-arch bundle fails at dlopen with a clear loader error
+///   rather than "not found");
+/// - a plain file: *.so, or a *.vst3 file that is itself the ELF
+///   shared object (some vendors ship the bare binary with the
+///   .vst3 extension on Linux).
+/// A directory without a Contents layout falls back to a *.so /
+/// *.vst3 file directly inside it. Entries are sorted so the choice
+/// is deterministic when a bundle contains several files.
+fn resolve_bundle_so(path: &str) -> String {
+    let candidate = std::path::Path::new(path);
+    if candidate.is_dir() {
+        #[cfg(target_arch = "aarch64")]
+        let arches = ["aarch64-linux", "x86_64-linux"];
+        #[cfg(not(target_arch = "aarch64"))]
+        let arches = ["x86_64-linux", "aarch64-linux"];
+        for arch in arches {
+            let contents = candidate.join("Contents").join(arch);
+            if let Some(found) = first_shared_object(&contents) {
+                return found;
+            }
+        }
+        if let Some(found) = first_shared_object(candidate) {
+            return found;
+        }
+    }
+    path.to_string()
+}
+
+fn first_shared_object(dir: &std::path::Path) -> Option<String> {
+    let mut matches: Vec<std::path::PathBuf> = std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|entry_path| {
+            entry_path.is_file()
+                && entry_path
+                    .extension()
+                    .map(|e| e == "so" || e == "vst3")
+                    .unwrap_or(false)
+        })
+        .collect();
+    matches.sort();
+    matches
+        .first()
+        .map(|entry_path| entry_path.to_string_lossy().into_owned())
+}
+
+type ModuleEntryFn = unsafe extern "C" fn(*mut c_void) -> bool;
+type ModuleExitFn = unsafe extern "C" fn() -> bool;
+
+struct Factory {
+    handle: *mut c_void,
+    factory: *mut c_void,
+    module_exit: Option<ModuleExitFn>,
+}
+
+impl Factory {
+    /// Release the factory, run ModuleExit (if ModuleEntry ran) and
+    /// dlclose, in that order. Consumes the factory so it cannot be
+    /// unloaded twice.
+    fn unload(self) {
+        unsafe {
+            release(self.factory);
+            if let Some(module_exit) = self.module_exit {
+                let _ = module_exit();
+            }
+            if !self.handle.is_null() {
+                let _ = dlclose(self.handle);
+            }
+        }
+    }
+}
+
+fn load_factory(path: &str) -> Result<Factory, String> {
+    let so_path = resolve_bundle_so(path);
+    let c_path = CString::new(so_path.clone())
+        .map_err(|_| format!("plugin path contains a NUL byte: {so_path}"))?;
+    unsafe {
+        let _ = dlerror(); // clear any stale error
+        let handle = dlopen(c_path.as_ptr(), RTLD_NOW | RTLD_LOCAL);
+        if handle.is_null() {
+            return Err(format!("dlopen failed for {so_path}: {}", take_dlerror()));
+        }
+        // Linux modules may export ModuleEntry/ModuleExit (the SDK's
+        // linuxmain). ModuleEntry receives the dlopen handle; a false
+        // return means the module refused to initialise.
+        let mut module_exit: Option<ModuleExitFn> = None;
+        if let Some(entry) = lookup_symbol(handle, "ModuleEntry") {
+            let module_entry: ModuleEntryFn = std::mem::transmute(entry);
+            if !module_entry(handle) {
+                let _ = dlclose(handle);
+                return Err(format!("ModuleEntry returned false for {so_path}"));
+            }
+            if let Some(exit) = lookup_symbol(handle, "ModuleExit") {
+                module_exit = Some(std::mem::transmute(exit));
+            }
+        }
+        let get_factory = match lookup_symbol(handle, "GetPluginFactory") {
+            Some(symbol) => {
+                let get_factory: unsafe extern "C" fn() -> *mut c_void =
+                    std::mem::transmute(symbol);
+                get_factory
+            }
+            None => {
+                if let Some(exit) = module_exit {
+                    let _ = exit();
+                }
+                let _ = dlclose(handle);
+                return Err(format!(
+                    "GetPluginFactory export not found in {so_path} (not a VST3 module?)"
+                ));
+            }
+        };
+        let factory = get_factory();
+        if factory.is_null() {
+            if let Some(exit) = module_exit {
+                let _ = exit();
+            }
+            let _ = dlclose(handle);
+            return Err("GetPluginFactory returned null".into());
+        }
+        // Verify it really is an IPluginFactory (mirrors Windows:
+        // if queryInterface fails, keep the raw pointer rather than
+        // failing the slot outright).
+        match query_interface(factory, &factory_iid()) {
+            Some(queried) => {
+                release(factory);
+                Ok(Factory { handle, factory: queried, module_exit })
+            }
+            None => Ok(Factory { handle, factory, module_exit }),
+        }
+    }
+}
+
+fn factory_classes(factory: &Factory) -> Vec<PClassInfo> {
+    unsafe {
+        let vtable = &**(factory.factory as *const *const IPluginFactoryVTable);
+        let count = (vtable.count_classes)(factory.factory);
+        let mut classes = Vec::new();
+        for index in 0..count {
+            let mut info = PClassInfo { cid: [0; 16], cardinality: 0, category: [0; 32], name: [0; 64] };
+            if (vtable.get_class_info)(factory.factory, index, &mut info) == K_RESULT_OK {
+                classes.push(info);
+            }
+        }
+        classes
+    }
+}
+
+pub fn scan_plugin(path: &str) -> Result<serde_json::Value, String> {
+    // Enumerate ALL classes in the module, same JSON shape as the
+    // Windows scan. A shell module containing many plugins is
+    // expanded by Electron into one selectable entry per contained
+    // plugin (name + classId).
+    let factory = load_factory(path)?;
+    let module_name = std::path::Path::new(path)
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.to_string());
+    let is_waveshell = module_name.to_lowercase().contains("waveshell");
+    let classes: Vec<serde_json::Value> = factory_classes(&factory)
+        .iter()
+        .map(|info| {
+            serde_json::json!({
+                "classId": tuid_to_hex(&info.cid),
+                "category": c_string(&info.category),
+                "name": c_string(&info.name),
+                "path": path,
+                "moduleName": module_name,
+                "isWaveShell": is_waveshell,
+            })
+        })
+        .collect();
+    factory.unload();
+    Ok(serde_json::json!({
+        "path": path,
+        "moduleName": module_name,
+        "isWaveShell": is_waveshell,
+        "classes": classes,
+    }))
+}
+
+/// Editor/controller state shared with the dedicated editor thread,
+/// which owns the X11 window and its event pump (mirrors the Windows
+/// editor thread owning the HWND; the audio loop never blocks on
+/// editor creation or plugin GUI code).
+pub struct EditorShared {
+    factory: *mut c_void,
+    component: *mut c_void,
+    controller: *mut c_void,
+    view: *mut c_void,
+    editor_window: Option<u64>,
+    handler: *mut c_void,
+    name: String,
+}
+
+// COM pointers are only dereferenced under the shared Mutex or on
+// the editor thread that owns the view.
+unsafe impl Send for EditorShared {}
+
+pub struct LinuxPlugin {
+    handle: *mut c_void,
+    factory: *mut c_void,
+    module_exit: Option<ModuleExitFn>,
+    component: *mut c_void,
+    processor: *mut c_void,
+    editor: std::sync::Arc<std::sync::Mutex<EditorShared>>,
+    editor_thread: Option<std::thread::JoinHandle<()>>,
+    editor_close: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    restart_flags: std::sync::Arc<std::sync::atomic::AtomicI32>,
+    name: String,
+    /// Main-bus channel counts after arrangement negotiation
+    /// (1 = mono plugin, 2 = stereo). Mismatched plugins are
+    /// adapted (mono sum in, duplicate out), never silently
+    /// fed a bus shape they rejected.
+    in_channels: usize,
+    out_channels: usize,
+    input_buses: i32,
+    output_buses: i32,
+    /// Channel count per bus (main first), for aux/sidechain buses.
+    in_bus_channels: Vec<usize>,
+    out_bus_channels: Vec<usize>,
+    in_left: Vec<f32>,
+    in_right: Vec<f32>,
+    out_left: Vec<f32>,
+    out_right: Vec<f32>,
+    silence: Vec<f32>,
+    aux_out: Vec<f32>,
+}
+
+// Plugin objects are only touched under the chain Mutex / audio thread.
+unsafe impl Send for LinuxPlugin {}
+
+const MAX_BLOCK: usize = 4096;
+const K_AUDIO: i32 = 0;
+const K_INPUT: i32 = 0;
+const K_OUTPUT: i32 = 1;
+const SPEAKER_STEREO: u64 = 0x3; // kSpeakerL | kSpeakerR
+const SPEAKER_MONO: u64 = 0x4; // kSpeakerC
+
+pub fn load_plugin(slot: &SlotConfig) -> Result<LoadedPlugin, String> {
+    let factory = load_factory(&slot.path)?;
+    let classes = factory_classes(&factory);
+    let audio_classes: Vec<&PClassInfo> = classes
+        .iter()
+        .filter(|info| c_string(&info.category).contains("Audio Module Class"))
+        .collect();
+    // A slot pinned to a classId must instantiate exactly that
+    // class. Falling back to the first class would silently load a
+    // different plugin, so a missing classId is a load failure
+    // (slot bypassed, call continues). Old profiles without a
+    // classId keep first-class behaviour.
+    let chosen = match &slot.class_id {
+        Some(class_id) => match audio_classes
+            .iter()
+            .find(|info| class_id.eq_ignore_ascii_case(&tuid_to_hex(&info.cid)))
+            .copied()
+        {
+            Some(chosen) => chosen,
+            None => {
+                let error =
+                    format!("classId {class_id} not found in {} (module contents changed?)", slot.path);
+                factory.unload();
+                return Err(error);
+            }
+        },
+        None => match audio_classes.first().copied() {
+            Some(chosen) => chosen,
+            None => {
+                let error = format!("no Audio Module Class in {}", slot.path);
+                factory.unload();
+                return Err(error);
+            }
+        },
+    };
+    let class_id = tuid_to_hex(&chosen.cid);
+    let chosen_cid = chosen.cid;
+    let name = if slot.name.is_empty() { c_string(&chosen.name) } else { slot.name.clone() };
+
+    unsafe {
+        let factory_vtable = &**(factory.factory as *const *const IPluginFactoryVTable);
+        let mut component: *mut c_void = std::ptr::null_mut();
+        let result = (factory_vtable.create_instance)(
+            factory.factory,
+            &chosen_cid,
+            &iid_icomponent(),
+            &mut component,
+        );
+        if result != K_RESULT_OK || component.is_null() {
+            factory.unload();
+            return Err(format!("createInstance(IComponent) failed ({result})"));
+        }
+        // From here on, failures must terminate/release the component
+        // before unloading the module. terminate is only called once
+        // initialize has succeeded (mirrors vst3_windows.rs).
+        let fail = |component: *mut c_void,
+                    processor: *mut c_void,
+                    factory: Factory,
+                    terminate: bool,
+                    message: &str|
+         -> String {
+            if terminate {
+                let component_vtable = &**(component as *const *const IComponentVTable);
+                let _ = (component_vtable.terminate)(component);
+            }
+            release(processor);
+            release(component);
+            factory.unload();
+            message.to_string()
+        };
+        let component_vtable = &**(component as *const *const IComponentVTable);
+        if (component_vtable.initialize)(component, std::ptr::null_mut()) != K_RESULT_OK {
+            return Err(fail(
+                component,
+                std::ptr::null_mut(),
+                factory,
+                false,
+                "IComponent::initialize failed",
+            ));
+        }
+        let processor = match query_interface(component, &iid_iaudio_processor()) {
+            Some(processor) => processor,
+            None => {
+                return Err(fail(
+                    component,
+                    std::ptr::null_mut(),
+                    factory,
+                    true,
+                    "plugin has no IAudioProcessor",
+                ));
+            }
+        };
+        let processor_vtable = &**(processor as *const *const IAudioProcessorVTable);
+
+        // Bus arrangement negotiation. Prefer stereo; mono-only
+        // plugins get a mono arrangement and are adapted in
+        // process() (sum in, duplicate out); plugins rejecting
+        // both keep their default arrangement and we adapt to
+        // whatever channel counts they report. Feeding a stereo
+        // bus to a plugin that rejected it is never done silently.
+        let input_buses = (component_vtable.get_bus_count)(component, K_AUDIO, K_INPUT);
+        let output_buses = (component_vtable.get_bus_count)(component, K_AUDIO, K_OUTPUT);
+        if output_buses < 1 {
+            return Err(fail(component, processor, factory, true, "plugin has no audio output bus"));
+        }
+        let bus_channels = |direction: i32, index: i32| -> usize {
+            let mut arrangement: u64 = 0;
+            if (processor_vtable.get_bus_arrangement)(processor, direction, index, &mut arrangement)
+                == K_RESULT_OK
+            {
+                (arrangement.count_ones() as usize).clamp(1, 8)
+            } else {
+                2
+            }
+        };
+        let try_arrangement = |arrangement_value: u64| -> bool {
+            // One arrangement entry per bus (main + aux/sidechain).
+            let mut in_arr = vec![arrangement_value; input_buses.max(0) as usize];
+            let mut out_arr = vec![arrangement_value; output_buses.max(0) as usize];
+            (processor_vtable.set_bus_arrangements)(
+                processor,
+                if input_buses > 0 { in_arr.as_mut_ptr() } else { std::ptr::null_mut() },
+                input_buses.max(0),
+                out_arr.as_mut_ptr(),
+                output_buses.max(0),
+            ) == K_RESULT_OK
+        };
+        if !try_arrangement(SPEAKER_STEREO) {
+            let _ = try_arrangement(SPEAKER_MONO);
+        }
+        let in_bus_channels: Vec<usize> =
+            (0..input_buses.max(0)).map(|index| bus_channels(K_INPUT, index)).collect();
+        let out_bus_channels: Vec<usize> =
+            (0..output_buses.max(0)).map(|index| bus_channels(K_OUTPUT, index)).collect();
+        let in_channels = in_bus_channels.first().copied().unwrap_or(0);
+        let out_channels = out_bus_channels.first().copied().unwrap_or(2);
+        for index in 0..input_buses {
+            let _ = (component_vtable.activate_bus)(component, K_AUDIO, K_INPUT, index, 1);
+        }
+        for index in 0..output_buses {
+            let _ = (component_vtable.activate_bus)(component, K_AUDIO, K_OUTPUT, index, 1);
+        }
+        // 32-bit float only; a 64-bit-only plugin fails this slot
+        // (dry bypass) instead of processing garbage.
+        if (processor_vtable.can_process_sample_size)(processor, 0) != K_RESULT_OK {
+            return Err(fail(component, processor, factory, true, "plugin cannot process 32-bit float"));
+        }
+        let mut setup = ProcessSetup {
+            process_mode: 0,
+            symbolic_sample_size: 0,
+            max_samples_per_block: MAX_BLOCK as i32,
+            sample_rate: 48_000.0,
+        };
+        if (processor_vtable.setup_processing)(processor, &mut setup) != K_RESULT_OK {
+            return Err(fail(component, processor, factory, true, "setupProcessing failed"));
+        }
+
+        // Restore state if provided (component state blob).
+        if let Some(state) = &slot.state_base64 {
+            let stream = memory_stream(crate::vst3::decode_state_blob(state).map(|(component, _)| component).unwrap_or_default());
+            let _ = (component_vtable.set_state)(component, stream);
+            release(stream);
+        }
+
+        let _ = (component_vtable.set_active)(component, 1);
+        let _ = (processor_vtable.set_processing)(processor, 1);
+        let latency_samples = (processor_vtable.get_latency_samples)(processor);
+
+        let restart_flags = std::sync::Arc::new(std::sync::atomic::AtomicI32::new(0));
+        let handler = component_handler(restart_flags.clone());
+        let _ = class_id;
+        Ok(LoadedPlugin {
+            latency_samples,
+            inner: LinuxPlugin {
+                handle: factory.handle,
+                factory: factory.factory,
+                module_exit: factory.module_exit,
+                component,
+                processor,
+                editor: std::sync::Arc::new(std::sync::Mutex::new(EditorShared {
+                    factory: factory.factory,
+                    component,
+                    controller: std::ptr::null_mut(),
+                    view: std::ptr::null_mut(),
+                    editor_window: None,
+                    handler,
+                    name: name.clone(),
+                })),
+                editor_thread: None,
+                editor_close: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                restart_flags,
+                name,
+                in_channels,
+                out_channels,
+                input_buses,
+                output_buses,
+                in_bus_channels,
+                out_bus_channels,
+                in_left: vec![0.0; MAX_BLOCK],
+                in_right: vec![0.0; MAX_BLOCK],
+                out_left: vec![0.0; MAX_BLOCK],
+                out_right: vec![0.0; MAX_BLOCK],
+                silence: vec![0.0; MAX_BLOCK],
+                aux_out: vec![0.0; MAX_BLOCK],
+            },
+        })
+    }
+}
+
+impl LinuxPlugin {
+    #[cfg(test)]
+    pub fn dummy_for_test() -> Self {
+        LinuxPlugin {
+            handle: std::ptr::null_mut(),
+            factory: std::ptr::null_mut(),
+            module_exit: None,
+            component: std::ptr::null_mut(),
+            processor: std::ptr::null_mut(),
+            editor: std::sync::Arc::new(std::sync::Mutex::new(EditorShared {
+                factory: std::ptr::null_mut(),
+                component: std::ptr::null_mut(),
+                controller: std::ptr::null_mut(),
+                view: std::ptr::null_mut(),
+                editor_window: None,
+                handler: std::ptr::null_mut(),
+                name: "dummy".into(),
+            })),
+            editor_thread: None,
+            editor_close: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            restart_flags: std::sync::Arc::new(std::sync::atomic::AtomicI32::new(0)),
+            name: "dummy".into(),
+            in_channels: 2,
+            out_channels: 2,
+            input_buses: 1,
+            output_buses: 1,
+            in_bus_channels: vec![2],
+            out_bus_channels: vec![2],
+            in_left: Vec::new(),
+            in_right: Vec::new(),
+            out_left: Vec::new(),
+            out_right: Vec::new(),
+            silence: Vec::new(),
+            aux_out: Vec::new(),
+        }
+    }
+
+    pub fn process(&mut self, interleaved_stereo: &mut [f32]) -> bool {
+        if self.processor.is_null() {
+            return true; // test dummy only; real loads never null
+        }
+        let frames = interleaved_stereo.len() / 2;
+        if frames == 0 || frames > MAX_BLOCK {
+            return false;
+        }
+        // Adapt to the negotiated main-bus shape: mono plugins get
+        // the L+R sum, stereo plugins get L/R as-is.
+        for (index, frame) in interleaved_stereo.chunks_exact(2).enumerate() {
+            if self.in_channels == 1 {
+                self.in_left[index] = (frame[0] + frame[1]) * 0.5;
+                self.in_right[index] = self.in_left[index];
+            } else {
+                self.in_left[index] = frame[0];
+                self.in_right[index] = frame[1];
+            }
+        }
+        self.silence[..frames].fill(0.0);
+        self.aux_out[..frames].fill(0.0);
+        unsafe {
+            // One AudioBusBuffers per bus. Main bus carries the
+            // signal; aux/sidechain inputs are silence (flagged),
+            // aux outputs are discarded into a scratch buffer.
+            // Providing fewer buses than the plugin declared is a
+            // common host crash with sidechain plugins.
+            let mut in_ptrs: Vec<Vec<*mut f32>> = Vec::new();
+            let mut in_buses: Vec<AudioBusBuffers> = Vec::new();
+            for (bus_index, &channels) in self.in_bus_channels.iter().enumerate() {
+                let mut ptrs: Vec<*mut f32> = Vec::new();
+                for channel in 0..channels {
+                    ptrs.push(if bus_index == 0 && channel == 0 {
+                        self.in_left.as_mut_ptr()
+                    } else if bus_index == 0 && channel == 1 {
+                        self.in_right.as_mut_ptr()
+                    } else {
+                        self.silence.as_mut_ptr()
+                    });
+                }
+                in_buses.push(AudioBusBuffers {
+                    num_channels: channels as i32,
+                    silence_flags: if bus_index == 0 { 0 } else { (1u64 << channels.min(63)) - 1 },
+                    channel_buffers: ptrs.as_mut_ptr(),
+                });
+                in_ptrs.push(ptrs);
+            }
+            let mut out_ptrs: Vec<Vec<*mut f32>> = Vec::new();
+            let mut out_buses: Vec<AudioBusBuffers> = Vec::new();
+            for (bus_index, &channels) in self.out_bus_channels.iter().enumerate() {
+                let mut ptrs: Vec<*mut f32> = Vec::new();
+                for channel in 0..channels {
+                    ptrs.push(if bus_index == 0 && channel == 0 {
+                        self.out_left.as_mut_ptr()
+                    } else if bus_index == 0 && channel == 1 {
+                        self.out_right.as_mut_ptr()
+                    } else {
+                        self.aux_out.as_mut_ptr()
+                    });
+                }
+                out_buses.push(AudioBusBuffers {
+                    num_channels: channels as i32,
+                    silence_flags: 0,
+                    channel_buffers: ptrs.as_mut_ptr(),
+                });
+                out_ptrs.push(ptrs);
+            }
+            let mut data = ProcessData {
+                process_mode: 0,
+                symbolic_sample_size: 0,
+                num_samples: frames as i32,
+                num_inputs: self.input_buses.max(0),
+                num_outputs: self.output_buses.max(0),
+                inputs: if in_buses.is_empty() { std::ptr::null_mut() } else { in_buses.as_mut_ptr() },
+                outputs: out_buses.as_mut_ptr(),
+                input_parameter_changes: std::ptr::null_mut(),
+                output_parameter_changes: std::ptr::null_mut(),
+                input_events: std::ptr::null_mut(),
+                output_events: std::ptr::null_mut(),
+                process_context: std::ptr::null_mut(),
+            };
+            let vtable = &**(self.processor as *const *const IAudioProcessorVTable);
+            if (vtable.process)(self.processor, &mut data) != K_RESULT_OK {
+                return false;
+            }
+            // Keep pointer vectors alive until process returns.
+            drop(in_ptrs);
+            drop(out_ptrs);
+        }
+        for (index, frame) in interleaved_stereo.chunks_exact_mut(2).enumerate() {
+            frame[0] = crate::dsp::sanitize(self.out_left[index]);
+            // Mono output duplicates to both channels.
+            frame[1] = crate::dsp::sanitize(if self.out_channels == 1 {
+                self.out_left[index]
+            } else {
+                self.out_right[index]
+            });
+        }
+        true
+    }
+
+    /// Some(samples) after restartComponent reported a change;
+    /// latency is re-read from the processor.
+    pub fn has_editor(&self) -> bool {
+        self.editor_thread
+            .as_ref()
+            .is_some_and(|thread| !thread.is_finished())
+    }
+
+    pub fn close_editor(&mut self) {
+        self.editor_close
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub fn poll_latency_change(&mut self) -> Option<u32> {
+        let flags = self
+            .restart_flags
+            .swap(0, std::sync::atomic::Ordering::SeqCst);
+        if flags == 0 {
+            return None;
+        }
+        unsafe {
+            let vtable = &**(self.processor as *const *const IAudioProcessorVTable);
+            Some((vtable.get_latency_samples)(self.processor))
+        }
+    }
+
+    pub fn open_editor(&mut self) -> Result<(), String> {
+        if self.editor_thread.as_ref().is_some_and(|thread| !thread.is_finished()) {
+            return Ok(());
+        }
+        self.editor_thread = None;
+        // VST3 editors on Linux attach to an X11 window
+        // (X11EmbedWindowID). Without an X display there is nothing
+        // honest to attach to: a Wayland-only session needs XWayland
+        // (which sets DISPLAY) for this to work. Fail the editor
+        // request only; audio processing is unaffected.
+        match std::env::var_os("DISPLAY") {
+            Some(display) if !display.is_empty() => {}
+            _ => {
+                return Err(
+                    "VST3 editor needs an X11 display (DISPLAY is not set); \
+                     on Wayland-only sessions without XWayland the editor \
+                     cannot attach via X11EmbedWindowID. Audio processing \
+                     is unaffected."
+                        .into(),
+                );
+            }
+        }
+        // Preflight libX11 + display connection synchronously so a
+        // broken X setup is reported to the caller instead of dying
+        // silently on the editor thread.
+        X11::preflight()?;
+        self.editor_close
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        // Dedicated editor thread owns controller creation, the X11
+        // window, view attach and the event pump. The audio loop
+        // never blocks on editor creation or plugin GUI code.
+        let shared = self.editor.clone();
+        let close = self.editor_close.clone();
+        let thread = std::thread::Builder::new()
+            .name(format!("vst3-editor-{}", self.name))
+            .spawn(move || editor_thread_main(shared, close))
+            .map_err(|error| format!("editor thread spawn failed: {error}"))?;
+        self.editor_thread = Some(thread);
+        Ok(())
+    }
+}
+
+/// Ensure the edit controller exists, is initialized, has the
+/// component handler registered, and has received the component
+/// state (setComponentState) so its UI shows current values
+/// instead of defaults. Runs on the editor thread.
+fn ensure_controller(shared: &mut EditorShared) -> Result<*mut c_void, String> {
+    if !shared.controller.is_null() {
+        return Ok(shared.controller);
+    }
+    unsafe {
+        // Single-component plugins expose the controller directly.
+        let controller = if let Some(controller) =
+            query_interface(shared.component, &iid_iedit_controller())
+        {
+            controller
+        } else {
+            let component_vtable = &**(shared.component as *const *const IComponentVTable);
+            let mut controller_cid: Tuid = [0; 16];
+            if (component_vtable.get_controller_class_id)(shared.component, &mut controller_cid)
+                != K_RESULT_OK
+            {
+                return Err("plugin has no edit controller".into());
+            }
+            let factory_vtable = &**(shared.factory as *const *const IPluginFactoryVTable);
+            let mut controller: *mut c_void = std::ptr::null_mut();
+            let result = (factory_vtable.create_instance)(
+                shared.factory,
+                &controller_cid,
+                &iid_iedit_controller(),
+                &mut controller,
+            );
+            if result != K_RESULT_OK || controller.is_null() {
+                return Err(format!("createInstance(IEditController) failed ({result})"));
+            }
+            let controller_vtable = &**(controller as *const *const IEditControllerVTable);
+            let _ = (controller_vtable.initialize)(controller, std::ptr::null_mut());
+            controller
+        };
+        let controller_vtable = &**(controller as *const *const IEditControllerVTable);
+        // Handler first: state sync must not trigger edit callbacks
+        // into a handler that is not registered yet.
+        let _ = (controller_vtable.set_component_handler)(controller, shared.handler);
+        // Sync controller UI from the processor's current state.
+        let component_vtable = &**(shared.component as *const *const IComponentVTable);
+        let state_stream = memory_stream(Vec::new());
+        if (component_vtable.get_state)(shared.component, state_stream) == K_RESULT_OK {
+            // Rewind and hand the same blob to the controller.
+            let stream = &mut *(state_stream as *mut MemoryStream);
+            let data = stream.data.clone();
+            if !data.is_empty() {
+                let sync_stream = memory_stream(data);
+                let _ = (controller_vtable.set_component_state)(controller, sync_stream);
+                release(sync_stream);
+            }
+        }
+        release(state_stream);
+        shared.controller = controller;
+        Ok(controller)
+    }
+}
+
+// ---------------------------------------------------------------------
+// Minimal libX11 access via dlopen (no link-time dependency, so the
+// engine still starts on a headless/Wayland-only system; only the
+// editor needs X11). Only the editor thread touches the Display.
+// ---------------------------------------------------------------------
+
+struct X11 {
+    handle: *mut c_void,
+    display: *mut c_void,
+    close_display: unsafe extern "C" fn(*mut c_void) -> c_int,
+    default_root_window: unsafe extern "C" fn(*mut c_void) -> u64,
+    create_simple_window: unsafe extern "C" fn(
+        *mut c_void,
+        u64,
+        c_int,
+        c_int,
+        u32,
+        u32,
+        u32,
+        u64,
+        u64,
+    ) -> u64,
+    map_window: unsafe extern "C" fn(*mut c_void, u64) -> c_int,
+    store_name: unsafe extern "C" fn(*mut c_void, u64, *const c_char) -> c_int,
+    select_input: unsafe extern "C" fn(*mut c_void, u64, i64) -> c_int,
+    flush: unsafe extern "C" fn(*mut c_void) -> c_int,
+    pending: unsafe extern "C" fn(*mut c_void) -> c_int,
+    next_event: unsafe extern "C" fn(*mut c_void, *mut u8) -> c_int,
+    destroy_window: unsafe extern "C" fn(*mut c_void, u64) -> c_int,
+    intern_atom: unsafe extern "C" fn(*mut c_void, *const c_char, c_int) -> u64,
+    set_wm_protocols: unsafe extern "C" fn(*mut c_void, u64, *mut u64, c_int) -> c_int,
+}
+
+impl X11 {
+    fn open() -> Result<X11, String> {
+        unsafe {
+            let c_name = CString::new("libX11.so.6").expect("static string");
+            let _ = dlerror();
+            let handle = dlopen(c_name.as_ptr(), RTLD_NOW | RTLD_LOCAL);
+            if handle.is_null() {
+                return Err(format!(
+                    "VST3 editor needs X11 but libX11.so.6 could not be loaded: {}",
+                    take_dlerror()
+                ));
+            }
+            macro_rules! symbol {
+                ($name:literal) => {
+                    match lookup_symbol(handle, $name) {
+                        Some(symbol) => std::mem::transmute(symbol),
+                        None => {
+                            let _ = dlclose(handle);
+                            return Err(format!(
+                                "VST3 editor needs X11 but libX11.so.6 lacks {}",
+                                $name
+                            ));
+                        }
+                    }
+                };
+            }
+            let open_display: unsafe extern "C" fn(*const c_char) -> *mut c_void =
+                symbol!("XOpenDisplay");
+            let x11 = X11 {
+                handle,
+                display: std::ptr::null_mut(),
+                close_display: symbol!("XCloseDisplay"),
+                default_root_window: symbol!("XDefaultRootWindow"),
+                create_simple_window: symbol!("XCreateSimpleWindow"),
+                map_window: symbol!("XMapWindow"),
+                store_name: symbol!("XStoreName"),
+                select_input: symbol!("XSelectInput"),
+                flush: symbol!("XFlush"),
+                pending: symbol!("XPending"),
+                next_event: symbol!("XNextEvent"),
+                destroy_window: symbol!("XDestroyWindow"),
+                intern_atom: symbol!("XInternAtom"),
+                set_wm_protocols: symbol!("XSetWMProtocols"),
+            };
+            let display = open_display(std::ptr::null());
+            if display.is_null() {
+                let _ = dlclose(handle);
+                return Err(
+                    "VST3 editor could not open the X11 display named by DISPLAY; \
+                     on Wayland, XWayland must be running for the editor to attach."
+                        .into(),
+                );
+            }
+            Ok(X11 { display, ..x11 })
+        }
+    }
+
+    /// Verify libX11 loads and DISPLAY is reachable, then close.
+    fn preflight() -> Result<(), String> {
+        let x11 = X11::open()?;
+        x11.close();
+        Ok(())
+    }
+
+    fn close(self) {
+        unsafe {
+            if !self.display.is_null() {
+                let _ = (self.close_display)(self.display);
+            }
+            if !self.handle.is_null() {
+                let _ = dlclose(self.handle);
+            }
+        }
+    }
+}
+
+const X_STRUCTURE_NOTIFY_MASK: i64 = 1 << 17;
+const X_EVENT_DESTROY_NOTIFY: i32 = 17;
+const X_EVENT_CONFIGURE_NOTIFY: i32 = 22;
+const X_EVENT_CLIENT_MESSAGE: i32 = 33;
+
+fn editor_thread_main(
+    shared: std::sync::Arc<std::sync::Mutex<EditorShared>>,
+    close_requested: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) {
+    // Create controller + view + window under the lock, pump
+    // without it, tear down under it again. The Display and libX11
+    // handle live only on this thread.
+    let x11 = match X11::open() {
+        Ok(x11) => x11,
+        Err(_) => return,
+    };
+    let (view, window, wm_delete) = {
+        let Ok(mut guard) = shared.lock() else {
+            x11.close();
+            return;
+        };
+        if guard.editor_window.is_some() {
+            x11.close();
+            return;
+        }
+        let controller = match ensure_controller(&mut guard) {
+            Ok(controller) => controller,
+            Err(_) => {
+                x11.close();
+                return;
+            }
+        };
+        unsafe {
+            let controller_vtable = &**(controller as *const *const IEditControllerVTable);
+            let view =
+                (controller_vtable.create_view)(controller, b"editor\0".as_ptr() as *const c_char);
+            if view.is_null() {
+                x11.close();
+                return;
+            }
+            let view_vtable = &**(view as *const *const IPlugViewVTable);
+            // Linux editors attach to an X11 window id. A plugin
+            // that does not support X11EmbedWindowID (e.g. a
+            // Wayland-only editor) cannot be hosted here.
+            if (view_vtable.is_platform_type_supported)(
+                view,
+                b"X11EmbedWindowID\0".as_ptr() as *const c_char,
+            ) != K_RESULT_OK
+            {
+                release(view);
+                x11.close();
+                return;
+            }
+            let mut rect = ViewRect { left: 0, top: 0, right: 800, bottom: 600 };
+            let _ = (view_vtable.get_size)(view, &mut rect);
+            let width = (rect.right - rect.left).clamp(200, 2400) as u32;
+            let height = (rect.bottom - rect.top).clamp(150, 1600) as u32;
+            let root = (x11.default_root_window)(x11.display);
+            let window = (x11.create_simple_window)(
+                x11.display,
+                root,
+                0,
+                0,
+                width,
+                height,
+                0,
+                0,
+                0,
+            );
+            if window == 0 {
+                release(view);
+                x11.close();
+                return;
+            }
+            let title = CString::new(format!("{} — VST3", guard.name))
+                .unwrap_or_else(|_| CString::new("VST3").expect("static string"));
+            let _ = (x11.store_name)(x11.display, window, title.as_ptr());
+            let _ = (x11.select_input)(x11.display, window, X_STRUCTURE_NOTIFY_MASK);
+            let wm_delete =
+                (x11.intern_atom)(x11.display, b"WM_DELETE_WINDOW\0".as_ptr() as *const c_char, 0);
+            let mut protocols = [wm_delete];
+            let _ = (x11.set_wm_protocols)(x11.display, window, protocols.as_mut_ptr(), 1);
+            let _ = (x11.map_window)(x11.display, window);
+            let _ = (x11.flush)(x11.display);
+            // The parent handed to attached() is the X11 window id
+            // itself, cast to a pointer (kPlatformTypeX11EmbedWindowID).
+            if (view_vtable.attached)(
+                view,
+                window as usize as *mut c_void,
+                b"X11EmbedWindowID\0".as_ptr() as *const c_char,
+            ) != K_RESULT_OK
+            {
+                let _ = (x11.destroy_window)(x11.display, window);
+                let _ = (x11.flush)(x11.display);
+                release(view);
+                x11.close();
+                return;
+            }
+            let mut size = ViewRect {
+                left: 0,
+                top: 0,
+                right: width as i32,
+                bottom: height as i32,
+            };
+            let _ = (view_vtable.on_size)(view, &mut size);
+            guard.view = view;
+            guard.editor_window = Some(window);
+            (view, window, wm_delete)
+        }
+    };
+    // Event pump on the thread that created the window. Poll with a
+    // short sleep so Drop can request close via the atomic flag
+    // without touching Xlib from another thread (Xlib is not
+    // thread-safe here; XInitThreads is not called). No IPlugFrame/
+    // IRunLoop is provided, so plugin timers/file descriptors that
+    // expect the host run loop are not serviced (see module docs).
+    let mut event = [0u8; 192]; // sizeof(XEvent) on LP64
+    'pump: loop {
+        if close_requested.load(std::sync::atomic::Ordering::SeqCst) {
+            break;
+        }
+        let pending = unsafe { (x11.pending)(x11.display) };
+        if pending <= 0 {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            continue;
+        }
+        unsafe {
+            let _ = (x11.next_event)(x11.display, event.as_mut_ptr());
+        }
+        let event_type = i32::from_ne_bytes(event[0..4].try_into().expect("4 bytes"));
+        match event_type {
+            X_EVENT_CLIENT_MESSAGE => {
+                // XClientMessageEvent.data.l[0] at offset 56 (LP64).
+                let data0 = u64::from_ne_bytes(event[56..64].try_into().expect("8 bytes"));
+                if data0 == wm_delete {
+                    break 'pump;
+                }
+            }
+            X_EVENT_DESTROY_NOTIFY => break 'pump,
+            X_EVENT_CONFIGURE_NOTIFY => {
+                // XConfigureEvent width/height at offsets 56/60 (LP64).
+                let width = i32::from_ne_bytes(event[56..60].try_into().expect("4 bytes"));
+                let height = i32::from_ne_bytes(event[60..64].try_into().expect("4 bytes"));
+                if width > 0 && height > 0 {
+                    unsafe {
+                        let view_vtable = &**(view as *const *const IPlugViewVTable);
+                        let mut rect =
+                            ViewRect { left: 0, top: 0, right: width, bottom: height };
+                        let _ = (view_vtable.on_size)(view, &mut rect);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    // Window closed (or close requested): detach and release the
+    // view here, on the editor thread, never on the audio loop.
+    if let Ok(mut guard) = shared.lock() {
+        unsafe {
+            if !guard.view.is_null() {
+                let view_vtable = &**(guard.view as *const *const IPlugViewVTable);
+                let _ = (view_vtable.removed)(guard.view);
+                release(guard.view);
+                guard.view = std::ptr::null_mut();
+            }
+            guard.editor_window = None;
+            let _ = (x11.destroy_window)(x11.display, window);
+            let _ = (x11.flush)(x11.display);
+        }
+    }
+    x11.close();
+}
+
+impl Drop for LinuxPlugin {
+    fn drop(&mut self) {
+        // Ask the editor thread to close its window and join it
+        // first, so the view/controller are gone before the
+        // component and module are released. The thread polls the
+        // flag; no Xlib call is made from this thread.
+        self.editor_close
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(thread) = self.editor_thread.take() {
+            let _ = thread.join();
+        }
+        unsafe {
+            if let Ok(mut guard) = self.editor.lock() {
+                if !guard.view.is_null() {
+                    let view_vtable = &**(guard.view as *const *const IPlugViewVTable);
+                    let _ = (view_vtable.removed)(guard.view);
+                    release(guard.view);
+                    guard.view = std::ptr::null_mut();
+                }
+                if !guard.controller.is_null() {
+                    let controller_vtable =
+                        &**(guard.controller as *const *const IEditControllerVTable);
+                    let _ = (controller_vtable.set_component_handler)(
+                        guard.controller,
+                        std::ptr::null_mut(),
+                    );
+                    let _ = (controller_vtable.terminate)(guard.controller);
+                    release(guard.controller);
+                    guard.controller = std::ptr::null_mut();
+                }
+                if !guard.handler.is_null() {
+                    release(guard.handler);
+                    guard.handler = std::ptr::null_mut();
+                }
+            }
+            if !self.processor.is_null() {
+                let processor_vtable = &**(self.processor as *const *const IAudioProcessorVTable);
+                let _ = (processor_vtable.set_processing)(self.processor, 0);
+                release(self.processor);
+            }
+            if !self.component.is_null() {
+                let component_vtable = &**(self.component as *const *const IComponentVTable);
+                let _ = (component_vtable.set_active)(self.component, 0);
+                let _ = (component_vtable.terminate)(self.component);
+                release(self.component);
+            }
+            if !self.factory.is_null() {
+                release(self.factory);
+            }
+            if let Some(module_exit) = self.module_exit {
+                let _ = module_exit();
+            }
+            if !self.handle.is_null() {
+                let _ = dlclose(self.handle);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bundle_dir_resolves_to_contents_so() {
+        let base = std::env::temp_dir().join(format!(
+            "fluxer-vst3-linux-test-{}",
+            std::process::id()
+        ));
+        let contents = base.join("Fake.vst3").join("Contents").join("x86_64-linux");
+        std::fs::create_dir_all(&contents).expect("create bundle dirs");
+        std::fs::write(contents.join("Fake.so"), b"not a real plugin").expect("write so");
+        let bundle = base.join("Fake.vst3");
+        assert_eq!(
+            resolve_bundle_so(bundle.to_str().expect("utf8 path")),
+            contents.join("Fake.so").to_string_lossy()
+        );
+        // A plain .so/.vst3 file path is passed through unchanged.
+        assert_eq!(resolve_bundle_so("/tmp/x/Plugin.so"), "/tmp/x/Plugin.so");
+        assert_eq!(resolve_bundle_so("/tmp/x/Plugin.vst3"), "/tmp/x/Plugin.vst3");
+        // A nonexistent path is passed through (dlopen reports it).
+        assert_eq!(
+            resolve_bundle_so("/nonexistent/Plugin.vst3"),
+            "/nonexistent/Plugin.vst3"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn scan_nonexistent_path_is_graceful_error() {
+        let error = scan_plugin("/nonexistent/definitely-not-a-plugin.vst3")
+            .expect_err("scan of a nonexistent path must fail");
+        assert!(error.contains("dlopen failed"), "unexpected error: {error}");
+    }
+
+    #[test]
+    fn scan_non_vst3_shared_object_is_graceful_error() {
+        // A real system library without GetPluginFactory must fail
+        // the scan cleanly, never crash. Skipped where absent.
+        let path = "/lib/x86_64-linux-gnu/libpulse.so.0";
+        if !std::path::Path::new(path).exists() {
+            return;
+        }
+        let error = scan_plugin(path).expect_err("libpulse is not a VST3 module");
+        assert!(
+            error.contains("GetPluginFactory"),
+            "unexpected error: {error}"
+        );
+    }
+
+    /// End-to-end load/process against a synthetic VST3 module.
+    /// Set FLUXER_FAKE_VST3 to a .so/.vst3 path whose single audio
+    /// class doubles its input and reports 128 samples of latency;
+    /// without the env var this test is a no-op. Real third-party
+    /// plugins remain unverified.
+    #[test]
+    fn fake_plugin_loads_processes_and_rejects_wrong_class_id() {
+        let Ok(path) = std::env::var("FLUXER_FAKE_VST3") else {
+            return;
+        };
+        let scan = scan_plugin(&path).expect("fake plugin scans");
+        let classes = scan["classes"].as_array().expect("classes array");
+        assert_eq!(classes.len(), 1);
+        let class_id = classes[0]["classId"].as_str().expect("classId").to_string();
+        assert_eq!(classes[0]["category"], "Audio Module Class");
+
+        let slot = |class_id: Option<String>| SlotConfig {
+            id: "test-slot".into(),
+            class_id,
+            name: String::new(),
+            path: path.clone(),
+            enabled: true,
+            bypassed: false,
+            state_base64: None,
+            builtin_kind: None,
+            builtin_params: None,
+        };
+
+        // A pinned classId that does not exist is an error, never a
+        // silent substitution with another class.
+        let wrong = load_plugin(&slot(Some("00000000000000000000000000000000".into())));
+        assert!(wrong.is_err(), "wrong classId must fail to load");
+
+        let mut load_slot = slot(Some(class_id));
+        load_slot.state_base64 = Some("RkFLRQ==".into()); // "FAKE" state blob
+        let mut plugin = load_plugin(&load_slot).expect("fake plugin loads");
+        assert_eq!(plugin.latency_samples, 128);
+        let mut block = vec![0.25f32, -0.5, 0.1, 0.2];
+        assert!(plugin.process(&mut block), "process must succeed");
+        assert_eq!(block, vec![0.5, -1.0, 0.2, 0.4]);
+        assert_eq!(plugin.poll_latency_change(), None);
+        // Editor without a display must fail honestly (Wayland/X11),
+        // not crash. With a display (e.g. Xvfb) it must open; the
+        // drop at the end of this test then closes the editor
+        // thread, detaches the view and unloads the module.
+        if std::env::var_os("DISPLAY").is_none() {
+            let error = plugin.inner.open_editor().expect_err("no display, no editor");
+            assert!(error.contains("X11"), "unexpected error: {error}");
+        } else {
+            plugin.inner.open_editor().expect("editor opens with a display");
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+    }
+}
