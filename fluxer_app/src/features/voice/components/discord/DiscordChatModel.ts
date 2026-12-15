@@ -86,6 +86,10 @@ export interface DiscordUnreadEntry {
 	guildId: string | null;
 	/** DM author user id when kind is a DM. */
 	authorId: string | null;
+	/** DM author display name, so a DM row (and its badge) exists
+	 * even when the author is not in the selected guild's member
+	 * list (startup DM before any guild is opened). */
+	authorName?: string | null;
 }
 export type DiscordUnreadMap = ReadonlyMap<string, DiscordUnreadEntry>;
 
@@ -94,11 +98,135 @@ export function addDiscordUnread(
 	channelId: string,
 	guildId: string | null,
 	authorId: string | null,
+	authorName: string | null = null,
 ): DiscordUnreadMap {
 	const next = new Map(previous);
 	const entry = next.get(channelId);
-	next.set(channelId, {count: (entry?.count ?? 0) + 1, guildId: guildId ?? entry?.guildId ?? null, authorId: authorId ?? entry?.authorId ?? null});
+	next.set(channelId, {
+		count: (entry?.count ?? 0) + 1,
+		guildId: guildId ?? entry?.guildId ?? null,
+		authorId: authorId ?? entry?.authorId ?? null,
+		authorName: authorName ?? entry?.authorName ?? null,
+	});
 	return next;
+}
+
+export interface DiscordNotificationLike {
+	kind: string;
+	guildId: string | null;
+	channelId: string | null;
+	authorId?: string | null;
+	/** Display name parsed by the caller (DM row label). */
+	authorName?: string | null;
+}
+export interface DiscordOpenDestination {
+	modeOpen: boolean;
+	channelId: string | null;
+	dmAuthorId: string | null;
+	/** Voice channel the Bot is joined to (voice notices for it are
+	 * not unread while the mode shows that channel). */
+	voiceChannelId?: string | null;
+}
+
+/**
+ * One notification -> one location badge. Live events and startup
+ * history (notifications that arrived while Discord mode was
+ * closed / before the renderer subscribed, replayed from the main
+ * process) go through this same path: both must badge the exact
+ * server/category/channel/DM/voice location and stay until that
+ * target is opened. The only suppression is the destination
+ * already open on screen. Opening Discord mode itself clears
+ * nothing.
+ */
+export function applyDiscordNotificationUnread(
+	previous: DiscordUnreadMap,
+	notification: DiscordNotificationLike,
+	open: DiscordOpenDestination,
+): DiscordUnreadMap {
+	const isOpenDestination =
+		open.modeOpen &&
+		((notification.channelId != null &&
+			(notification.channelId === open.channelId ||
+				(notification.kind === 'voice' && notification.channelId === open.voiceChannelId))) ||
+			(notification.kind === 'dm' &&
+				notification.authorId != null &&
+				notification.authorId === open.dmAuthorId));
+	if (isOpenDestination) return previous;
+	if (notification.channelId != null) {
+		return addDiscordUnread(
+			previous,
+			notification.channelId,
+			notification.guildId,
+			notification.kind === 'dm' ? notification.authorId ?? null : null,
+			notification.kind === 'dm' ? notification.authorName ?? null : null,
+		);
+	}
+	if (notification.kind === 'dm' && notification.authorId != null) {
+		// DM without a channel id still badges its DM row.
+		return addDiscordUnread(previous, `dm:${notification.authorId}`, null, notification.authorId, notification.authorName ?? null);
+	}
+	if (notification.guildId != null) {
+		return addDiscordUnread(previous, `guild:${notification.guildId}`, notification.guildId, null);
+	}
+	return previous;
+}
+
+/** Total badge count across every location (mode button). */
+export function discordUnreadTotal(unread: DiscordUnreadMap): number {
+	let total = 0;
+	for (const entry of unread.values()) total += entry.count;
+	return total;
+}
+
+/** DM authors with unread, for synthesizing DM rows. */
+export function discordDmUnreadAuthors(
+	unread: DiscordUnreadMap,
+): Array<{id: string; displayName: string | null}> {
+	const authors = new Map<string, string | null>();
+	for (const entry of unread.values()) {
+		if (entry.authorId != null && entry.guildId == null) {
+			authors.set(entry.authorId, entry.authorName ?? authors.get(entry.authorId) ?? null);
+		}
+	}
+	return [...authors].map(([id, displayName]) => ({id, displayName}));
+}
+
+// --- Renderer cache LRU: guild/history caches are keyed by every
+// guild/channel ever opened, so they are entry-capped. Pinned keys
+// (selected / joined-voice / unread locations) are never evicted;
+// the unread map itself is not a cache and is never capped. ---
+
+export function touchDiscordLru<K, V>(map: Map<K, V>, key: K): V | undefined {
+	const value = map.get(key);
+	if (value !== undefined) {
+		map.delete(key);
+		map.set(key, value);
+	}
+	return value;
+}
+
+export function setDiscordLru<K, V>(
+	map: Map<K, V>,
+	key: K,
+	value: V,
+	cap: number,
+	isPinned: (key: K) => boolean = () => false,
+): void {
+	map.delete(key);
+	map.set(key, value);
+	const limit = Number.isFinite(cap) ? Math.max(1, Math.floor(cap)) : 1;
+	while (map.size > limit) {
+		let evicted = false;
+		for (const candidate of map.keys()) {
+			if (candidate === key || isPinned(candidate)) continue;
+			map.delete(candidate);
+			evicted = true;
+			break;
+		}
+		// Everything left is pinned: exceeding the cap by the pin
+		// set is correct (pins are selected/voice/unread only).
+		if (!evicted) break;
+	}
 }
 export function clearDiscordUnread(previous: DiscordUnreadMap, channelId: string): DiscordUnreadMap {
 	if (!previous.has(channelId)) return previous;
