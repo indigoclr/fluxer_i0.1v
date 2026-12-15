@@ -178,9 +178,9 @@ function captureSelectionProblems(profile: StudioProfile): Array<string> {
 			problems.push(`${label}はプロセスループバックですが対象アプリが未選択です。`);
 		}
 	};
-	// Gate < 2: additional inputs are hidden and cannot sound;
-	// their saved assignments must not surface as current faults.
-	for (const source of isRoutingGateOpen() ? profile.sources : []) {
+	// Only the displayed additional input can sound; hidden
+	// saved inputs must not surface as current faults.
+	for (const source of isRoutingGateOpen() ? projectRuntimeProfile(profile).sources : []) {
 		if (source.kind !== 'mixer-input' || !source.enabled) continue;
 		check(`入力「${source.name}」`, source.inputKind, source.targetProcessId);
 	}
