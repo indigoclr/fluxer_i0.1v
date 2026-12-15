@@ -1287,7 +1287,6 @@ button.panReadout:hover, button.preampReadout:hover { text-decoration: underline
 .paramFill { fill: rgba(48, 209, 88, 0.14); stroke: none; }
 .paramZero { stroke: rgba(255,255,255,0.4); }
 .paramUnity { stroke: rgba(255,255,255,0.22); stroke-dasharray: 3 3; }
-.paramUpBand { fill: rgba(74, 144, 217, 0.14); }
 .paramHandle { stroke: #111; stroke-width: 1.5; cursor: grab; fill: #f5c518; }
 .paramHandle:focus-visible { outline: none; stroke: #fff; stroke-width: 2.5; }
 .paramHandle:active { cursor: grabbing; }
@@ -1376,7 +1375,6 @@ button.panReadout:hover, button.preampReadout:hover { text-decoration: underline
 .dualPan .panReadout { width: 1.75rem; }
 .warningBadge { flex: none; width: 1.625rem; box-sizing: border-box; padding-inline: 0; }
 .paramGrText { flex: none; width: 3.5rem; font-variant-numeric: tabular-nums; }
-.paramUpText { flex: none; width: 4.5rem; font-variant-numeric: tabular-nums; }
 .paramClipText { flex: none; width: 2rem; }
 .paramGateText { flex: none; width: 4.5rem; }
 
