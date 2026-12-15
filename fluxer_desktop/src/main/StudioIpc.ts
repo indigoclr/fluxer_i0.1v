@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {createChildLogger} from '@electron/common/Logger';
 import {getConfiguredUserDataPaths, isPortableMode} from '@electron/common/UserDataPath';
-import {anyRouteReachesMaster, validateRouting} from '@electron/studio/Mixer';
+import {anyRouteReachesMaster, localMonitorPlaybackEnabled, validateRouting} from '@electron/studio/Mixer';
 import {applyProfilePatch, legacyProfileHints, loadStudioProfile, migrateStudioProfile, saveStudioProfile, type ProfileLoadResult} from '@electron/studio/ProfileStore';
 import {DeferredProfileSave} from '@electron/studio/DeferredProfileSave';
 import {discordInviteUrl, isPlausibleApplicationId, isPlausibleBotToken} from '@electron/studio/DiscordSetup';
@@ -527,13 +527,11 @@ function flushDeferredProfileSave(): StudioProfile | null {
 }
 
 /**
- * Native engine owner. Master OUT PCM (bus 253, the same
- * single-master signal Fluxer splits to Voice/Mix and the mic
- * test returns)
- * goes to the Discord Bot adapter (with the Discord send gain
- * applied) while Discord sending is active.
- * Voice/live PCM is forwarded to the renderer immediately
- * for LiveKit separate-track publish; see StudioPcmBridge in fluxer_app.
+ * Native engine owner. Master OUT is one stereo signal: bus 1
+ * to the renderer (single Fluxer track, local Monitor playback
+ * and mic-test return all listen to it), bus 253 (same signal)
+ * to the Discord Bot adapter with the Discord send gain while
+ * Discord sending is active. See StudioPcmBridge in fluxer_app.
  */
 /**
  * Engine PCM -> renderer bridge for LiveKit publish.
@@ -544,9 +542,9 @@ function flushDeferredProfileSave(): StudioProfile | null {
  * each 5 ms engine frame goes straight to the renderer worklet,
  * whose bounded ring trims any backlog oldest-first. If no window
  * is available the frame is dropped, never stored for later.
- * Forwarding only happens while the studio activity flags say a
- * call/live share is active, so the existing mic path is untouched
- * when the engine is idle.
+ * Forwarding happens while a Master OUT listener is live
+ * (call/share publish, Monitor switch, mic test), so the
+ * existing mic path is untouched when the engine is idle.
  */
 const PCM_FORWARD_CHANNEL = 'fluxer-studio:pcm';
 /**
@@ -603,7 +601,12 @@ function pruneRegisteredWindows(): void {
 	}
 }
 
-function queuePcmForRenderer(bus: 1 | 2 | 252 | 254 | 255, channels: number, samples: Float32Array): void {
+function queuePcmForRenderer(
+	bus: 1 | 2 | 252,
+	channels: number,
+	samples: Float32Array,
+	options?: {readonly localMonitor?: boolean},
+): void {
 	let target =
 		pcmTargetWebContentsId != null ? windowByWebContentsId(pcmTargetWebContentsId) : null;
 	if (target == null && pcmTargetWebContentsId != null) {
@@ -625,6 +628,11 @@ function queuePcmForRenderer(bus: 1 | 2 | 252 | 254 | 255, channels: number, sam
 		channels,
 		sampleRate: 48000,
 		samples,
+		// Master OUT frames only: true while a Monitor switch
+		// route is on, so the renderer local-monitor player
+		// plays this same bus-1 signal (publish/mic-test
+		// consumers ignore the flag). No separate monitor bus.
+		...(options?.localMonitor === true ? {localMonitor: true} : {}),
 		// Epoch stamp so the renderer can measure main->renderer
 		// PCM transfer time for latency diagnostics. Diagnostics
 		// only: forwarding timing/buffering is unchanged.
@@ -638,10 +646,10 @@ function bridgeState(): unknown {
 		activity: {inCall: lastActivity.inCall, liveSharing: lastActivity.liveSharing},
 		settings: {
 			publishSeparateTracks: FIXED_STUDIO_SETTINGS.publishSeparateTracks,
-			// False when no route reaches Master: the bridge must
-			// not take over the voice send with silence; the
-			// standard mic stays audible (audio-share-only may
-			// still publish its share track).
+			// False when no route reaches Master: Master is not
+			// published and the send is bypass-required, never a
+			// silent standard mic (audio-share-only may still
+			// publish its direct share track).
 			masterRouted:
 				cachedProfile != null &&
 				anyRouteReachesMaster(cachedProfile.routes, cachedProfile.sources.map((source) => source.id)),
@@ -663,8 +671,7 @@ function bridgeState(): unknown {
 				channelPairStart: settings?.audioShareOutput?.channelPairStart ?? null,
 			},
 			// Bus 1 is Master OUT (one stereo track); bus 2 is
-			// direct share audio. No assignment renames them.
-			trackAssignments: [],
+			// direct share audio. No other bus is published.
 			// Low-spec hooks for encode/preview/meter consumers:
 			// tier-capped video size/fps/bitrate, preview + meter
 			// throttling, simulcast layers, thumbnail cap and
@@ -716,13 +723,29 @@ function broadcastBridgeState(): void {
 }
 
 const studioEngine = new StudioEngine({
-	onMonitorPcm: (samples) => {
-		// Mic-test final-output monitor (bus 255): forwarded only
-		// while the test runs; the publish bridge ignores bus 255.
-		if (lastActivity.micTestMonitor) queuePcmForRenderer(255, 2, samples);
-	},
 	onMasterPcm: (samples) => {
-		if (lastActivity.liveSharing || lastActivity.inCall) queuePcmForRenderer(1, 2, samples);
+		// Master OUT (bus 1) is the one signal for the Fluxer
+		// track, local Monitor playback and the mic-test return.
+		// Forward while any of those listeners is live; the
+		// localMonitor flag tells the renderer monitor player
+		// (subscribed always) that this frame is for local
+		// playback too, while publish-only frames stay unflagged
+		// so monitoring never starts by itself in a call.
+		// While the mic test runs its own player renders Master
+		// OUT (with test gain/delay); suppress the Monitor flag
+		// so the same signal is not played twice locally.
+		const localMonitor =
+			lastActivity.micTestMonitor !== true &&
+			cachedProfile != null &&
+			localMonitorPlaybackEnabled(cachedProfile.routes);
+		if (
+			lastActivity.liveSharing ||
+			lastActivity.inCall ||
+			lastActivity.micTestMonitor === true ||
+			localMonitor
+		) {
+			queuePcmForRenderer(1, 2, samples, {localMonitor});
+		}
 	},
 	onShareDirectPcm: (samples) => {
 		// Designated-output audio share (bus 2), bypassing
@@ -751,13 +774,6 @@ const studioEngine = new StudioEngine({
 		const scaled = new Float32Array(samples.length);
 		for (let i = 0; i < samples.length; i++) scaled[i] = (samples[i] ?? 0) * gain;
 		pushDiscordPcm(scaled);
-	},
-	onLocalMonitorPcm: (samples) => {
-		// Monitor cue (bus 254): forwarded for actual playback
-		// on the selected output device. The engine only
-		// emits it while a Monitor cue route is enabled and some
-		// audio activity is live; the publish bridge ignores 254.
-		queuePcmForRenderer(254, 2, samples);
 	},
 	onBlacklistSlots: (slotIds, reason) => persistBlacklistedSlots(slotIds, reason),
 	onEvent: (event) => {
@@ -1678,10 +1694,10 @@ export function registerStudioIpcHandlers(): void {
 	setDiscordVoiceStateSink(syncDiscordActivity);
 	// Discord receive playback: decoded peer audio on reserved
 	// bus 252, rendered on the selected output device by the
-	// same player as the local-monitor bus (separate instance,
-	// so monitor + Discord receive sum at the OS, never
-	// time-multiplex). No engine involvement: receiving works
-	// with the mixer closed and no Fluxer call.
+	// same player module as local Monitor playback (separate
+	// instance, so monitor + Discord receive sum at the OS,
+	// never time-multiplex). No engine involvement: receiving
+	// works with the mixer closed and no Fluxer call.
 	setDiscordReceivePcmSink((samples) => queuePcmForRenderer(252, 2, samples));
 	ipcMain.handle(STUDIO_IPC_CHANNELS.discordLogin, async () => {
 		discordAutoLoginSuppressed = false;
