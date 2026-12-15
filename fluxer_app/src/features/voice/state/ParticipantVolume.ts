@@ -4,7 +4,10 @@ import {Logger} from '@app/features/platform/utils/AppLogger';
 import {makePersistent} from '@app/features/platform/utils/MobXPersistence';
 import {initializeStore} from '@app/features/platform/utils/StoreInitialization';
 import {getStreamKey} from '@app/features/voice/components/StreamKeys';
-import {getEffectiveAudioState} from '@app/features/voice/engine/VoiceEffectiveAudioState';
+import {
+	getEffectiveAudioState,
+	shouldDisableRemoteAudioPlayback,
+} from '@app/features/voice/engine/VoiceEffectiveAudioState';
 import {isScreenShareAudioPublicationLike, VoiceTrackKind} from '@app/features/voice/engine/VoiceTrackSource';
 import {getRemoteVoicePlaybackBoost} from '@app/features/voice/state/RemoteVoicePlaybackBoost';
 import StreamAudioPrefs from '@app/features/voice/state/StreamAudioPrefs';
@@ -201,7 +204,12 @@ class ParticipantVolume {
 				: composeVoiceVolumeGain(userVolume, connectionVolume, outputVolume);
 			const playbackBoost = isScreenShareAudio ? 1 : getRemoteVoicePlaybackBoost(participant.identity);
 			const nextVolume = clampVoiceTrackTotalGain(baseVolume * playbackBoost);
-			const shouldDisable = isScreenShareAudio ? !streamAudioPlaybackEnabled : locallyMuted || effectiveDeaf;
+			const shouldDisable = shouldDisableRemoteAudioPlayback({
+				isScreenShareAudio,
+				streamAudioPlaybackEnabled,
+				locallyMuted,
+				effectiveDeaf,
+			});
 			logger.debug('Applying remote audio publication prefs', {
 				participantIdentity: participant.identity,
 				source: pub.source,
