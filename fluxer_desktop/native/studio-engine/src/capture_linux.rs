@@ -69,7 +69,8 @@
 //! changes and shutdown.
 
 use super::{
-    CaptureKind, EventSink, Ring, CAPTURE_RING_TARGET_FRAMES, CAPTURE_RING_TRIM_FRAMES,
+    emit_capture_recovered, CaptureHealthAnnouncer, CaptureKind, EventSink, Ring,
+    CAPTURE_RING_TARGET_FRAMES, CAPTURE_RING_TRIM_FRAMES,
 };
 use crate::dsp::{DriftController, Resampler};
 use std::collections::{HashMap, HashSet};
@@ -491,28 +492,29 @@ impl SessionGate {
 struct RetryState {
     backoff_ms: u64,
     last_error: Option<String>,
+    health: CaptureHealthAnnouncer,
 }
 
 impl RetryState {
     fn new() -> Self {
-        Self { backoff_ms: 250, last_error: None }
+        Self { backoff_ms: 250, last_error: None, health: CaptureHealthAnnouncer::new() }
     }
     /// A stream opened and is delivering: clear retry state so a
     /// later failure is reported again even if it repeats
-    /// verbatim. Returns true when a failure had been reported,
-    /// so the caller can emit `capture-recovered` (without it
-    /// the UI keeps showing the stale fixed-input error).
+    /// verbatim. Returns true on the first healthy delivery of
+    /// this capture instance / healthy run — including a fresh
+    /// capture after a device change that never errored itself —
+    /// so the caller emits `capture-recovered` and main clears
+    /// any stale fixed-input error (explicit no-send) left by
+    /// the previous device.
     fn mark_healthy(&mut self) -> bool {
         self.backoff_ms = 250;
-        self.last_error.take().is_some()
+        self.last_error = None;
+        self.health.on_healthy()
     }
-}
-
-fn emit_capture_recovered(events: &EventSink, source_name: &str) {
-    events(serde_json::json!({
-        "type": "capture-recovered",
-        "source": source_name,
-    }));
+    fn mark_failed(&mut self) {
+        self.health.on_error();
+    }
 }
 
 pub fn run_capture(
@@ -555,6 +557,7 @@ pub fn run_capture(
         match capture_once(&kind, &ring, &events, source_name, &stop, &mut state) {
             Ok(()) => break, // stopped cleanly
             Err(error) => {
+                state.mark_failed();
                 if stop.load(Ordering::SeqCst) {
                     break;
                 }
