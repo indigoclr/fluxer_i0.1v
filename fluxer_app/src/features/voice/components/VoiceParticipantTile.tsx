@@ -61,6 +61,7 @@ import {
 	shouldShowTileStreamAudioControls,
 	type VoiceParticipantTileScreenShareSignals,
 } from '@app/features/voice/components/VoiceParticipantTileStateMachine';
+import {isAudioShareTrackName} from '@app/features/voice/components/mixer/AudioShareOutput';
 import {useVoiceTileGroup} from '@app/features/voice/components/VoiceTileGroupContext';
 import {FocusedCameraPlaceholder} from '@app/features/voice/components/voice_participant_tile/FocusedCameraPlaceholder';
 import {
@@ -375,6 +376,11 @@ const VoiceParticipantTileInner = observer(function VoiceParticipantTileInner({
 		isScreenShare,
 	);
 	const hasScreenShareAudio = Boolean(screenShareAudioPublication);
+	const isAudioOnlyScreenShare =
+		isScreenShare &&
+		!isTrackReference(trackRef) &&
+		screenShareAudioPublication != null &&
+		isAudioShareTrackName(screenShareAudioPublication.trackName);
 	const hasVideo = useMemo(() => {
 		if (!isTrackReference(trackRef)) return false;
 		const pub = trackRef.publication;
@@ -598,6 +604,7 @@ const VoiceParticipantTileInner = observer(function VoiceParticipantTileInner({
 	const screenShareSignals: VoiceParticipantTileScreenShareSignals = {
 		graphTileState,
 		isScreenShare,
+		hasAudioOnlyScreenShare: isAudioOnlyScreenShare,
 		isOwnScreenShare,
 		isFocusedPlaceholderTile,
 		isFocusPresentationTile,
@@ -1006,6 +1013,7 @@ const VoiceParticipantTileInner = observer(function VoiceParticipantTileInner({
 		guildId,
 		hasVideo,
 		isActuallySpeaking,
+		isAudioOnlyScreenShare,
 		isFocusedPlaceholderTile,
 		isMirroredOwnCamera,
 		isOwnScreenShare,
