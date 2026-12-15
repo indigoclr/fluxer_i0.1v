@@ -90,13 +90,27 @@ export function normalizeChannelPairStart(value: unknown): number {
 	return Math.min(62, Math.max(0, n - (n % 2)));
 }
 
+/**
+ * Highest selectable pair start on this platform. Windows
+ * WASAPI endpoints go to 64 channels (pair start 62); the
+ * Linux Pulse/PipeWire capture caps a stream at 32 channels
+ * (PA_CHANNELS_MAX), so pair starts above 30 are explicit
+ * capture errors there. Display surfaces limit to this
+ * instead of offering a pair that can only fail; a saved
+ * value above the Linux limit is kept untouched (it is valid
+ * on Windows) and the engine error names the limit.
+ */
+export function maxChannelPairStartForPlatform(platform: string | null | undefined): number {
+	return platform === 'linux' ? 30 : 62;
+}
+
 const GROUP_INPUT_KIND_FALLBACK: Record<AudioShareOutputGroup, string> = {
 	capture: 'hardware-loopback',
 	'render-loopback': 'wasapi-loopback',
 	'process-loopback': 'wasapi-process-loopback',
 };
 
-function parseCandidates(raw: unknown, group: AudioShareOutputGroup): Array<AudioShareOutputCandidate> {
+function parseCandidates(raw: unknown, group: AudioShareOutputGroup, maxPairStart = 62): Array<AudioShareOutputCandidate> {
 	if (!Array.isArray(raw)) return [];
 	const out: Array<AudioShareOutputCandidate> = [];
 	for (const entry of raw) {
@@ -132,7 +146,7 @@ function parseCandidates(raw: unknown, group: AudioShareOutputGroup): Array<Audi
 			// One selectable candidate per IF pair (1-2, 3-4, ...):
 			// the pair rides in the candidate value and persists in
 			// the selection, instead of pair 1-2 being assumed.
-			for (let pair = 0; pair + 1 < channelCount && pair <= 62; pair += 2) {
+			for (let pair = 0; pair + 1 < channelCount && pair <= maxPairStart; pair += 2) {
 				out.push({...base, channelPairStart: pair});
 			}
 		} else if (group === 'capture') {
@@ -144,15 +158,17 @@ function parseCandidates(raw: unknown, group: AudioShareOutputGroup): Array<Audi
 	return out;
 }
 
-/** Designated-output candidates from a listShareInputs payload. */
-export function audioShareOutputCandidates(raw: unknown): Array<AudioShareOutputCandidate> {
+/** Designated-output candidates from a listShareInputs payload.
+ * `maxPairStart` is the platform pair limit (Linux 30, else 62;
+ * see maxChannelPairStartForPlatform). */
+export function audioShareOutputCandidates(raw: unknown, maxPairStart = 62): Array<AudioShareOutputCandidate> {
 	if (raw == null || typeof raw !== 'object') return [];
 	const lists = raw as Record<string, unknown>;
 	// Render-loopback endpoints are deliberately not offered:
 	// own playback cannot be separated from them (裁定).
 	return [
-		...parseCandidates(lists.processes, 'process-loopback'),
-		...parseCandidates(lists.capture, 'capture'),
+		...parseCandidates(lists.processes, 'process-loopback', maxPairStart),
+		...parseCandidates(lists.capture, 'capture', maxPairStart),
 	];
 }
 
