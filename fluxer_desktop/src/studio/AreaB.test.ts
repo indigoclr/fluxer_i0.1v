@@ -203,6 +203,21 @@ describe('render-loopback self-capture', () => {
 		).toBe(false);
 	});
 
+	it('legacy group-less wasapi on a capture endpoint is not self-capture', () => {
+		expect(
+			renderLoopbackSelfCapture({
+				routes,
+				sources: [{...source('wasapi-loopback'), name: 'In1', deviceName: 'Stereo Mix'}],
+			}),
+		).toBe(false);
+		expect(
+			renderLoopbackSelfCapture({
+				routes,
+				sources: [{...source('wasapi-loopback'), name: 'In1', deviceName: 'Speakers'}],
+			}),
+		).toBe(true);
+	});
+
 	it('validateRouting reports it and keeps the assignment', () => {
 		const profile = defaultStudioProfile();
 		const problems = validateRouting({
