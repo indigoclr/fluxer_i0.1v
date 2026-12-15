@@ -18,6 +18,7 @@ import {
 	isAudioShareOutputShareable,
 	audioShareCandidateLabel,
 	audioShareOutputCandidates,
+	maxChannelPairStartForPlatform,
 	audioShareOutputValue,
 	parseAudioShareOutput,
 	toAudioShareOutputSelection,
@@ -25,6 +26,7 @@ import {
 	type AudioShareOutputSelection,
 } from '@app/features/voice/components/mixer/AudioShareOutput';
 import {isIoDetectErrorResponse} from '@app/features/voice/components/mixer/MasterIoDetect';
+import {getNativePlatformSync} from '@app/features/ui/utils/NativeUtils';
 import {enumerateShareInputs} from '@app/features/voice/studio/ShareInputsEnumeration';
 import {useEffect, useState} from 'react';
 
@@ -52,7 +54,7 @@ export function useAudioShareOutputCandidates(
 		// one display owner — it only retains previous candidates.
 		void enumerateShareInputs().then(({raw}) => {
 			if (cancelled) return;
-			const next = audioShareOutputCandidates(raw);
+			const next = audioShareOutputCandidates(raw, maxChannelPairStartForPlatform(getNativePlatformSync()));
 			// IO-detect failure (error response, empty payload)
 			// retains the previous candidates instead of
 			// replacing them with an empty list.
