@@ -21,6 +21,10 @@ describe('studioBridgeKey (restart identity)', () => {
 	it('same shape keeps the same key (no mid-call restart)', () => {
 		expect(studioBridgeKey(base)).toBe(studioBridgeKey(structuredClone(base)));
 	});
+	it('masterRouted is part of the key (fixing routing live republishes Master)', () => {
+		expect(studioBridgeKey({...base, masterRouted: false})).not.toBe(studioBridgeKey(base));
+		expect(studioBridgeKey({...base, masterRouted: true})).toBe(studioBridgeKey(base));
+	});
 	it('output identity and channel pair are part of the key', () => {
 		const otherPair = structuredClone(base);
 		otherPair.audioShare.channelPairStart = 2;
