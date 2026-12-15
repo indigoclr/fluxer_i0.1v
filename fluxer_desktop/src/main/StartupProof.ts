@@ -3,7 +3,11 @@
 import {readFileSync, readlinkSync, renameSync, writeFileSync} from 'node:fs';
 import {app, BrowserWindow} from 'electron';
 import {createChildLogger} from '@electron/common/Logger';
-import {observeRendererLaunchConfirmed, onMainWindowReady} from '@electron/main/ModuleBootHandoff';
+import {
+	observeRendererLaunchConfirmed,
+	onMainWindowCreated,
+	onMainWindowReady,
+} from '@electron/main/ModuleBootHandoff';
 
 const logger = createChildLogger('StartupProof');
 
@@ -145,6 +149,16 @@ export function rendererSandboxedFromMetrics(
  * this machine. It loads about:blank, has no preload and no Node, and
  * is destroyed once the proof is written or the deadline expires. This
  * does not change the main window's sandbox posture.
+ *
+ * Without FLUXER_STARTUP_PROOF_FILE this returns immediately and normal
+ * launch (Windows included) is untouched: no window, no polling, no
+ * listeners. With it set, the sandbox-hop deadline runs from main
+ * window ready + renderer confirmed (not process start, so a slow
+ * Windows cold start cannot expire it before the proof renderer
+ * exists), and the proof window is destroyed when the main window
+ * closes or quit begins so it never keeps the app alive invisibly.
+ * On win32/darwin the sandbox hop is ProcessMetric.sandboxed; on
+ * Linux it is the /proc namespace+seccomp probe.
  */
 export function armStartupProof(env: NodeJS.ProcessEnv = process.env): void {
 	const proofFile = env[STARTUP_PROOF_ENV];
@@ -157,6 +171,8 @@ export function armStartupProof(env: NodeJS.ProcessEnv = process.env): void {
 		rendererSandboxed: false,
 	};
 	let written = false;
+	let stopped = false;
+	let writeErrorLogged = false;
 	let polling: NodeJS.Timeout | null = null;
 	let proofWindow: BrowserWindow | null = null;
 	let linuxProbe: LinuxSandboxProbe | null = null;
@@ -165,7 +181,17 @@ export function armStartupProof(env: NodeJS.ProcessEnv = process.env): void {
 		proofWindow = null;
 		if (!written) hops.proofRenderer = false;
 	};
+	const stop = (): void => {
+		// The hidden proof window must never keep the app alive after
+		// the main window closes (window-all-closed would not fire),
+		// nor survive into quit as a focusable about:blank window.
+		stopped = true;
+		if (polling) clearInterval(polling);
+		polling = null;
+		destroyProofWindow();
+	};
 	const ensureProofWindow = (): void => {
+		if (stopped || written) return;
 		if (proofWindow && !proofWindow.isDestroyed()) return;
 		try {
 			proofWindow = new BrowserWindow({
@@ -192,9 +218,13 @@ export function armStartupProof(env: NodeJS.ProcessEnv = process.env): void {
 			logger.error('Startup proof renderer could not be created', error);
 		}
 	};
-	const deadline = Date.now() + METRICS_DEADLINE_MS;
+	// The sandbox-hop deadline starts when polling starts (main window
+	// ready + renderer confirmed), not at process start: a slow cold
+	// start (Windows first launch, AV scan, module splash) must not
+	// make the proof unsatisfiable before the proof renderer exists.
+	let deadline: number | null = null;
 	const tryWrite = (): void => {
-		if (written) return;
+		if (written || stopped) return;
 		if (process.platform === 'linux') {
 			// ProcessMetric.sandboxed is darwin/win32-only in Electron,
 			// so Linux proof is the proof renderer's own /proc evidence:
@@ -208,8 +238,6 @@ export function armStartupProof(env: NodeJS.ProcessEnv = process.env): void {
 			hops.rendererSandboxed = rendererSandboxedFromMetrics(app.getAppMetrics());
 		}
 		if (!startupProofSatisfied(hops)) return;
-		written = true;
-		if (polling) clearInterval(polling);
 		// Build the payload before destroying the proof renderer so its
 		// evidence is still present in the metrics snapshot.
 		const payload = JSON.stringify(
@@ -220,34 +248,52 @@ export function armStartupProof(env: NodeJS.ProcessEnv = process.env): void {
 				linuxProbe,
 			),
 		);
-		destroyProofWindow();
 		try {
 			writeFileSync(`${proofFile}.tmp`, payload);
 			renameSync(`${proofFile}.tmp`, proofFile);
-			logger.info(`Startup proof written: ${payload}`);
 		} catch (error) {
-			logger.error('Failed to write startup proof file', error);
+			// Not written yet: keep polling until the deadline so a
+			// transient failure (missing directory created late, AV
+			// lock on Windows) can still land the proof.
+			if (!writeErrorLogged) {
+				writeErrorLogged = true;
+				logger.error('Failed to write startup proof file; retrying until deadline', error);
+			}
+			return;
 		}
+		written = true;
+		if (polling) clearInterval(polling);
+		polling = null;
+		destroyProofWindow();
+		logger.info(`Startup proof written: ${payload}`);
 	};
 	const maybePoll = (): void => {
+		if (stopped || written) return;
 		if (hops.windowReady && hops.rendererConfirmed && !hops.noSandboxSwitch) ensureProofWindow();
 		tryWrite();
 		if (written || polling || !hops.windowReady || !hops.rendererConfirmed) return;
+		deadline = Date.now() + METRICS_DEADLINE_MS;
 		polling = setInterval(() => {
 			tryWrite();
-			if (!written && Date.now() > deadline && polling) {
-				clearInterval(polling);
-				polling = null;
+			if (!written && deadline !== null && Date.now() > deadline) {
 				logger.error('Startup proof deadline expired without a sandboxed renderer', {
 					...hops,
 					linuxProbe,
 					metrics: app.getAppMetrics().map((metric) => ({type: metric.type, sandboxed: metric.sandboxed})),
 				});
-				destroyProofWindow();
+				stop();
 			}
 		}, METRICS_POLL_MS);
 		polling.unref();
 	};
+	onMainWindowCreated((window) => {
+		window?.once('closed', () => {
+			if (!written) stop();
+		});
+	});
+	app.once('before-quit', () => {
+		if (!written) stop();
+	});
 	onMainWindowReady(() => {
 		hops.windowReady = true;
 		maybePoll();
