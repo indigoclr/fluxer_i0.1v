@@ -2,6 +2,7 @@
 
 import {isDesktop} from '@app/features/ui/utils/NativeUtils';
 import type {SearchableSettingDescriptor} from '@app/features/user/components/settings_utils/search_index/SearchIndexTypes';
+import {isStudioSettingsSectionVisible} from '@app/features/voice/studio/StudioSendPolicy';
 
 // Control-level search entries for the studio tab. Section-level
 // entries come from the registry (StudioSections); these point at the
@@ -24,7 +25,10 @@ function studioItem(
 		description,
 		audience: 'primary',
 		tags: ['voice', 'desktop'],
-		isVisible: isDesktop,
+		// Search must not list a control whose section is not
+		// displayed (e.g. the never-visible manual test): the
+		// entry follows the same gate as the section itself.
+		isVisible: () => isDesktop() && isStudioSettingsSectionVisible(sectionId),
 	};
 }
 
@@ -34,7 +38,7 @@ export const studioIndex: Array<SearchableSettingDescriptor> = [
 		'studio-mixer',
 		'ミキサープリセット保存・読込',
 		['プリセット', 'preset', 'ミキサー保存', 'フリーズ', 'freeze', 'バイパス', 'bypass'],
-		'ストリップ・バス・ルーティング・マスター・フリーズ・バイパスを含む。',
+		'ストリップ・バス・ルーティング・フリーズ・バイパスを含む（Masterはメーターのみ）。',
 	),
 	studioItem(
 		'studio-mixer-reset',
@@ -55,7 +59,7 @@ export const studioIndex: Array<SearchableSettingDescriptor> = [
 		'studio-mixer',
 		'インサートチェーン全体バイパス',
 		['バイパス', 'bypass', '内蔵プラグイン', 'EQ', 'コンプ', 'リミッター', 'ゲート'],
-		'直接入力専用チェーンの全体バイパス。',
+		'固定トラックのインサートチェーン全体バイパス。',
 	),
 	studioItem(
 		'studio-discord-token',
@@ -112,13 +116,6 @@ export const studioIndex: Array<SearchableSettingDescriptor> = [
 		'ミキサーを開く',
 		['ミキサー', 'mixer', 'ストリップ', 'フェーダー', 'センド', 'ルーティング', 'Narrow', 'メーター', 'ピークホールド'],
 		'ストリップ・センド・I/O・インサート編集はミキサー側。',
-	),
-	studioItem(
-		'studio-voice-input-channel',
-		'studio-tracks',
-		'音声入力チャンネル（モノラル）',
-		['モノラル', 'Ch1', 'Ch2', '左右複製', '左だけ', 'voice input channel'],
-		'Ch1/Ch2を左右へ複製、またはステレオのまま。',
 	),
 	studioItem(
 		'studio-latency-compensation',
