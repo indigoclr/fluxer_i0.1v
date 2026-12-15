@@ -15,6 +15,8 @@
 export interface NamedDevice {
 	id: string;
 	name: string;
+	/** Browser groupId: default/communications/physical rows of one endpoint share it. */
+	groupId?: string;
 }
 
 export type MicNameMatch =
@@ -24,34 +26,99 @@ export type MicNameMatch =
 
 /** Normalize a device label for cross-namespace comparison. */
 export function normalizeDeviceName(name: string): string {
-	return name
+	let normalized = name
 		.normalize('NFKC')
 		.toLowerCase()
-		// Browser labels often prefix "Default - " / "Communications - ".
-		.replace(/^(default|communications)\s*[-–—:]\s*/u, '')
-		// WASAPI friendly names append the driver in parentheses,
-		// e.g. "マイク (Realtek(R) Audio)"; browser labels usually
-		// carry the same suffix, but strip it when comparing so a
-		// suffix-only difference still matches uniquely.
+		.replace(/[\u200b-\u200d\ufeff]/gu, '')
+		// Browser labels append a USB VID:PID suffix on some
+		// platforms ("... (2a39:3fd9)"); the settings UI strips it
+		// for display, so comparison must strip it too or the same
+		// device shown in both places never matches.
+		.replace(/\s*\([0-9a-f]{4}:[0-9a-f]{4}\)\s*$/u, '')
 		.replace(/\s+/gu, ' ')
 		.trim();
+	// Browser labels often prefix the role: "Default - " /
+	// "Communications - ", localized on Japanese Windows as
+	// "既定 - " / "通信 - " (and the ADM wrapper "default (...)").
+	// Strip repeatedly so stacked wrappers still resolve.
+	for (let pass = 0; pass < 3; pass += 1) {
+		const stripped = normalized
+			.replace(/^(default|communications|既定のデバイス|既定|通信)\s*[-–—:]\s*/u, '')
+			.replace(/^(default|既定のデバイス|既定)\s*\((.+)\)$/u, '$2')
+			.trim();
+		if (stripped === normalized) break;
+		normalized = stripped;
+	}
+	return normalized;
+}
+
+/**
+ * Same-endpoint name test across namespaces. Exact normalized
+ * equality, or equality after dropping the trailing driver
+ * parenthesis on BOTH sides only when the remaining stem still
+ * identifies a channel pair / endpoint (contains a digit or is
+ * long enough) — "マイク (Realtek)" vs "マイク (USB)" must not
+ * collapse into one device.
+ */
+export function deviceNamesMatch(a: string, b: string): boolean {
+	const left = normalizeDeviceName(a);
+	const right = normalizeDeviceName(b);
+	if (left === '' || right === '') return false;
+	if (left === right) return true;
+	const leftStem = stripDriverSuffix(left);
+	const rightStem = stripDriverSuffix(right);
+	return leftStem === rightStem && (/\d/u.test(leftStem) || leftStem.length >= 8);
 }
 
 function stripDriverSuffix(normalized: string): string {
 	return normalized.replace(/\s*\([^)]*\)\s*$/u, '').trim();
 }
 
+const PSEUDO_DEVICE_IDS = new Set(['default', 'communications']);
+
+/**
+ * Collapse rows that are the same endpoint seen through
+ * different roles: Chromium lists one Windows endpoint three
+ * times (deviceId "default", "communications", and the physical
+ * hash, often sharing one groupId). Counting those as three
+ * same-name devices made every default-endpoint sync
+ * "ambiguous" and left the mixer guard stuck in no-send even
+ * though both sides showed the identical device. Prefer the
+ * physical row; only when no physical row exists keep a single
+ * pseudo row ("default" first). Distinct physical endpoints
+ * with the same name stay ambiguous — never guess.
+ */
+function collapseSameEndpointRows(matches: Array<NamedDevice>): Array<NamedDevice> {
+	const byId = new Map<string, NamedDevice>();
+	for (const match of matches) {
+		if (!byId.has(match.id)) byId.set(match.id, match);
+	}
+	const rows = [...byId.values()];
+	const physical = rows.filter((row) => !PSEUDO_DEVICE_IDS.has(row.id));
+	if (physical.length > 0) {
+		const groups = new Set(physical.map((row) => row.groupId).filter((g) => g != null && g !== ''));
+		if (
+			physical.length > 1 &&
+			groups.size === 1 &&
+			physical.every((row) => row.groupId != null && row.groupId !== '')
+		) {
+			return [physical[0] as NamedDevice];
+		}
+		return physical;
+	}
+	const preferred = rows.find((row) => row.id === 'default') ?? rows[0];
+	return preferred == null ? [] : [preferred];
+}
+
 export function matchDeviceByName(name: string, candidates: Array<NamedDevice>): MicNameMatch {
 	const target = normalizeDeviceName(name);
 	if (target === '') return {kind: 'none'};
 	const exact = candidates.filter((candidate) => normalizeDeviceName(candidate.name) === target);
-	const matches =
+	const rawMatches =
 		exact.length > 0
 			? exact
-			: candidates.filter(
-					(candidate) =>
-						stripDriverSuffix(normalizeDeviceName(candidate.name)) === stripDriverSuffix(target),
-				);
+			: candidates.filter((candidate) => deviceNamesMatch(candidate.name, name));
+	const matches = collapseSameEndpointRows(rawMatches);
 	if (matches.length === 0) return {kind: 'none'};
 	if (matches.length > 1) return {kind: 'ambiguous', count: matches.length};
 	return {kind: 'unique', device: matches[0] as NamedDevice};
@@ -150,6 +217,13 @@ export function unresolvedMicBadge(label: string, match: MicNameMatch): string {
 		: `標準入力デバイス「${label}」に対応するWASAPI入力が見つかりません。送信は停止しています。入力デバイスを選び直してください`;
 }
 
+async function listWasapiCaptureDevices(api: StudioMicBridge): Promise<Array<NamedDevice>> {
+	const lists = (await api.listShareInputs()) as {capture?: Array<Record<string, unknown>>} | null;
+	return (lists?.capture ?? [])
+		.filter((entry) => typeof entry.id === 'string' && typeof entry.name === 'string')
+		.map((entry) => ({id: entry.id as string, name: entry.name as string}));
+}
+
 export async function syncStandardMicToStudio(label: string): Promise<MicNameMatch | null> {
 	const api = studioMicBridge();
 	if (api == null || label.trim() === '') {
@@ -166,10 +240,7 @@ export async function syncStandardMicToStudio(label: string): Promise<MicNameMat
 		return null;
 	}
 	try {
-		const lists = (await api.listShareInputs()) as {capture?: Array<Record<string, unknown>>} | null;
-		const capture = (lists?.capture ?? [])
-			.filter((entry) => typeof entry.id === 'string' && typeof entry.name === 'string')
-			.map((entry) => ({id: entry.id as string, name: entry.name as string}));
+		const capture = await listWasapiCaptureDevices(api);
 		const match = matchDeviceByName(label, capture);
 		if (match.kind !== 'unique') {
 			setStandardMicSyncState({unresolved: true, message: unresolvedMicBadge(label, match)});
@@ -274,9 +345,15 @@ export async function verifyStandardMicSync(): Promise<StandardMicSyncState> {
 		}
 		const devices = await navigator.mediaDevices.enumerateDevices();
 		const inputs = devices.filter((device) => device.kind === 'audioinput');
+		// Mirror the settings UI's effective-device display: a
+		// stale stored id is shown as the default-route device,
+		// so verification must resolve that same device instead
+		// of reporting a name it cannot read while the screen
+		// shows a concrete endpoint.
 		const selected =
 			inputs.find((device) => device.deviceId === selectedId) ??
-			(selectedId === 'default' ? inputs.find((device) => device.deviceId === 'default') : undefined);
+			inputs.find((device) => device.deviceId === 'default') ??
+			inputs[0];
 		const label = selected?.label?.trim() ?? '';
 		if (label === '') {
 			lastVerifiedAtMs = 0;
@@ -290,17 +367,27 @@ export async function verifyStandardMicSync(): Promise<StandardMicSyncState> {
 		}
 		// Mixer selection guard: never silently revert a
 		// mixer-chosen device to the old standard device.
-		if (
-			mixerSelectionGuard != null &&
-			normalizeDeviceName(label) !== normalizeDeviceName(mixerSelectionGuard.name)
-		) {
-			lastVerifiedAtMs = 0;
-			lastVerifiedDeviceId = null;
-			setStandardMicSyncState({
-				unresolved: true,
-				message: `ミキサーで選んだ入力「${mixerSelectionGuard.name}」を標準設定へ同期できませんでした。送信は停止しています。標準設定でも同じ機器を選んでください`,
-			});
-			return standardMicSyncState;
+		// Identity is decided by resolving the standard label
+		// to a WASAPI endpoint id BEFORE any profile write —
+		// not by strict display-name equality, which broke on
+		// role prefixes / USB suffixes the UI strips, leaving
+		// both sides showing the same device in no-send.
+		if (mixerSelectionGuard != null) {
+			const guard = mixerSelectionGuard;
+			let sameDevice = deviceNamesMatch(label, guard.name);
+			if (guard.deviceId != null) {
+				const resolved = matchDeviceByName(label, await listWasapiCaptureDevices(api));
+				sameDevice = resolved.kind === 'unique' && resolved.device.id === guard.deviceId;
+			}
+			if (!sameDevice) {
+				lastVerifiedAtMs = 0;
+				lastVerifiedDeviceId = null;
+				setStandardMicSyncState({
+					unresolved: true,
+					message: `ミキサーで選んだ入力「${guard.name}」を標準設定へ同期できませんでした。送信は停止しています。標準設定でも同じ機器を選んでください`,
+				});
+				return standardMicSyncState;
+			}
 		}
 		const match = await syncStandardMicToStudio(label);
 		if (
@@ -368,7 +455,7 @@ export async function syncStudioMicToStandard(
 		const devices = await navigator.mediaDevices.enumerateDevices();
 		const inputs = devices
 			.filter((device) => device.kind === 'audioinput' && device.label !== '')
-			.map((device) => ({id: device.deviceId, name: device.label}));
+			.map((device) => ({id: device.deviceId, name: device.label, groupId: device.groupId}));
 		const match = matchDeviceByName(name, inputs);
 		if (match.kind !== 'unique') {
 			mixerSelectionGuard = {deviceId, name};
