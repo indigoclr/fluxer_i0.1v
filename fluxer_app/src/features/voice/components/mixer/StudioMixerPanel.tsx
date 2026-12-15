@@ -8,8 +8,8 @@
  * profile as the スタジオ settings tab: every edit is persisted with
  * `saveProfile`, which reconfigures the native engine immediately.
  *
- * In Gate 0 the mixer is not wired to the standard send, so
- * the button and panel render nothing. On web (bridge absent)
+ * Gate 1 wires only the fixed track through Master OUT; the
+ * bank itself enforces the gate display scope. On web (bridge absent)
  * they also render nothing. All bridge calls are isolated with
  * try/catch and surface as text inside the panel instead of throwing.
  */
@@ -47,7 +47,8 @@ import Keybind from '@app/features/input/state/InputKeybind';
 import {observeDynamicDisplay} from '@app/features/voice/studio/DynamicDisplayVisibility';
 import {applyProfilePatch, flushDeferredProfileSave, PROFILE_SAVED_EVENT, profilePatch, saveProfilePatch, saveRetryDelayMs} from '@app/features/voice/studio/ProfilePatch';
 import {loadStudioUiState, patchStudioUiState} from '@app/features/voice/studio/StudioUiState';
-import {isStudioMixerUiVisible} from '@app/features/voice/studio/StudioSendPolicy';
+import {isStudioMixerUiVisible, isStudioRoutingUiVisible} from '@app/features/voice/studio/StudioSendPolicy';
+import {ensureFixedTrackInputVolumeMigrated} from '@app/features/voice/studio/FixedInputVolume';
 import {formatKeyCombo} from '@app/features/input/utils/KeybindUtils';
 import styles from '@app/features/voice/components/mixer/StudioMixerPanel.module.css';
 import {useLingui} from '@lingui/react/macro';
@@ -192,6 +193,7 @@ interface EngineStatus {
 		slots?: Array<{slotId: string; latencySamples: number; failed: boolean}>;
 	} | null;
 	lastError: string | null;
+	fixedInputError?: string | null;
 	restartCount: number;
 	desiredRunning?: boolean;
 	stopReason?: string | null;
@@ -760,6 +762,7 @@ function StudioMixerPanel() {
 		}
 		setLoading(true);
 		try {
+			await ensureFixedTrackInputVolumeMigrated();
 			const loaded = unwrapProfile(await api.getProfile());
 			// A newer load, or edits made while loading, win over this
 			// stale snapshot (whole-profile saves would otherwise revert).
@@ -997,7 +1000,7 @@ function StudioMixerPanel() {
 	const routesKey = profile == null ? '' : JSON.stringify(profile.routes);
 	const namesKey = profile == null ? '' : profile.sources.map((x) => `${x.id}=${x.name}`).join('|') + '#' + profile.buses.map((x) => `${x.id}=${x.name}`).join('|');
 	const loopWarnings = useMemo<Array<string>>(() => {
-		if (profile == null) return [];
+		if (profile == null || !isStudioRoutingUiVisible()) return [];
 		const nameById = new Map<string, string>([
 			...profile.buses.map((bus) => [bus.id, bus.name] as const),
 			...profile.sources.map((source) => [source.id, source.name] as const),
@@ -1012,6 +1015,7 @@ function StudioMixerPanel() {
 	}, [routesKey, namesKey]);
 	const panelWarnings: Array<string> = [
 		...(status?.silenceWarning?.silent ? [`無音です。入力を確認してください。${status.silenceWarning.message}`] : []),
+		...(status?.fixedInputError ? [`入力デバイスから音声を取得できません（無送信）。${status.fixedInputError}`] : []),
 		...(status?.lastError ? [`エンジン警告。設定＞スタジオで状態を確認してください。${status.lastError}`] : []),
 		...(error != null ? [error] : []),
 		...problems,
@@ -1088,7 +1092,7 @@ function StudioMixerPanel() {
 						</>
 					);
 				})()}
-				<span className={styles.engineStatus} role="status" aria-label={status?.running ? 'エンジン稼働中' : 'エンジン停止中'} title={status?.running ? 'エンジン稼働中（レイテンシはマスタートラック上部）' : 'エンジン停止中'} data-flx="voice.mixer.engine-status">
+				<span className={styles.engineStatus} role="status" aria-label={status?.running ? 'エンジン稼働中' : 'エンジン停止中'} title={status?.running ? 'エンジン稼働中' : 'エンジン停止中'} data-flx="voice.mixer.engine-status">
 					{status?.running ? '●' : '○'}
 				</span>
 				<span
