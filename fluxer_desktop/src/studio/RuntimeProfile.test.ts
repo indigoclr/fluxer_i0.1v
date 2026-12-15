@@ -221,6 +221,28 @@ describe('Gate 1 runtime profile projection', () => {
 });
 
 describe('Gate 2 runtime profile projection', () => {
+	it('fresh profile additional input is unassigned and unrouted', () => {
+		const runtime = projectRuntimeProfile(defaultStudioProfile(), 5);
+		const additional = runtime.sources.find((source) => source.kind === 'mixer-input');
+		expect(additional?.deviceId).toBeNull();
+		expect(additional?.targetProcessId ?? null).toBeNull();
+		expect(additional?.inputKind).toBeUndefined();
+		expect(additional?.inputGroup).toBeUndefined();
+		expect(runtime.routes.some((route) => route.fromId === additional?.id && route.mainOutput)).toBe(false);
+	});
+
+	it('runtime Bus carries the unified Bus1 display name, saved profile preserved', () => {
+		const base = pollutedProfile();
+		const saved: StudioProfile = {
+			...base,
+			buses: base.buses.map((bus, index) => (index === 0 ? {...bus, name: 'My Mix'} : bus)),
+		};
+		const runtime = projectRuntimeProfile(saved, 5);
+		expect(runtime.buses.map((bus) => bus.name)).toEqual(['Bus1']);
+		expect(runtime.buses[0]?.id).toBe('bus-1');
+		expect(saved.buses[0]?.name).toBe('My Mix');
+	});
+
 	it('wires fixed + additional + Bus minimal configuration only', () => {
 		const saved = pollutedProfile();
 		const runtime = projectRuntimeProfile(saved, 2);
