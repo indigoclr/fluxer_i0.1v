@@ -3,8 +3,8 @@
 /**
  * Mixer popover coordination.
  *
- * Every strip popover (warning detail, insert picker/menu, I/O and
- * bus-input menus, send picker/menu/popover) renders a full-screen
+ * Every strip popover (warning detail, insert picker/menu, send
+ * menu/popover, color palette) renders a full-screen
  * backdrop button. Two backdrops alive at once fight: the warning
  * detail's backdrop sits over the strip, and because warnings are
  * transient (silence detection toggles on a seconds scale), a
@@ -26,20 +26,16 @@ export type MixerPopoverKind =
 	| 'warnings'
 	| 'insertPicker'
 	| 'insertMenu'
-	| 'sendPicker'
 	| 'sendMenu'
 	| 'sendPopover'
-	| 'busInputMenu'
 	| 'colorPalette';
 
 export interface MixerPopoverSnapshot {
 	warnings: boolean;
 	insertPicker: boolean;
 	insertMenu: boolean;
-	sendPicker: boolean;
 	sendMenu: boolean;
 	sendPopover: boolean;
-	busInputMenu: boolean;
 	colorPalette: boolean;
 }
 
@@ -47,10 +43,8 @@ export const MIXER_POPOVER_KINDS: Array<MixerPopoverKind> = [
 	'warnings',
 	'insertPicker',
 	'insertMenu',
-	'sendPicker',
 	'sendMenu',
 	'sendPopover',
-	'busInputMenu',
 	'colorPalette',
 ];
 
@@ -58,10 +52,8 @@ export const CLOSED_MIXER_POPOVERS: MixerPopoverSnapshot = {
 	warnings: false,
 	insertPicker: false,
 	insertMenu: false,
-	sendPicker: false,
 	sendMenu: false,
 	sendPopover: false,
-	busInputMenu: false,
 	colorPalette: false,
 };
 
@@ -79,6 +71,20 @@ export function newlyOpenedMixerPopover(
 		if (!previous[kind] && next[kind]) return kind;
 	}
 	return null;
+}
+
+/**
+ * Every popover kind that must close so that at most one
+ * stays open: all kinds except the one that just opened, or
+ * all of them when another strip/panel announced an opening
+ * (except = null). Pure closes never call this, so Esc,
+ * backdrop click and selection-complete keep their normal
+ * single-popover behavior.
+ */
+export function mixerPopoverCloseTargets(
+	except: MixerPopoverKind | null,
+): Array<MixerPopoverKind> {
+	return MIXER_POPOVER_KINDS.filter((kind) => kind !== except);
 }
 
 /**
