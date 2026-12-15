@@ -1405,7 +1405,7 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 					{msg('vst3')}
 				</Section>
 				<Section id="studio-mixer" title="ミキサー" defaultOpen>
-					<Note>編集はミキサー側。ここは全体設定のみ。</Note>
+					<Note>下のミキサー（音声チェック上）で直接編集できます。通話ミキサーと同一状態です。</Note>
 					<div className={styles.row}>
 						<Btn onClick={() => { setStudioMixerOpen(true); ModalCommands.popByModalType('user-settings'); }}>ミキサーを開く</Btn>
 					</div>
