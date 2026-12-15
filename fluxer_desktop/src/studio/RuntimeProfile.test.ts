@@ -298,6 +298,22 @@ describe('Gate 2 runtime profile projection', () => {
 		expect(runtime.settings.audioShareEnabled).toBe(true);
 	});
 
+	it('saved additional enabled=false is treated as enabled, saved value preserved', () => {
+		// No In on/off is displayed, so enabled=false must not
+		// be a hidden silence factor; display (MinimalMixer.ts)
+		// and projection agree, and the profile keeps the value.
+		const saved = pollutedProfile();
+		const disabled: StudioProfile = {
+			...saved,
+			sources: saved.sources.map((source) =>
+				source.kind === 'mixer-input' ? {...source, enabled: false} : source,
+			),
+		};
+		const runtime = projectRuntimeProfile(disabled, 5);
+		expect(runtime.sources.map((source) => source.enabled)).toEqual([true, true]);
+		expect(disabled.sources[1]?.enabled).toBe(false);
+	});
+
 	it('synthesizes additional/Bus/send for a fresh profile', () => {
 		const runtime = projectRuntimeProfile(defaultStudioProfile(), 2);
 		expect(runtime.sources.map((source) => source.id)).toEqual(['voice-mic', 'input-1']);
