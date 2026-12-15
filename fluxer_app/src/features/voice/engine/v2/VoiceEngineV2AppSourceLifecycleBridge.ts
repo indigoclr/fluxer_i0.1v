@@ -3,7 +3,6 @@
 import assert from 'node:assert/strict';
 import {Logger} from '@app/features/platform/utils/AppLogger';
 import {createVoiceEngineV2AppDiagnosticsAdapter} from '@app/features/voice/engine/v2/VoiceEngineV2AppDiagnosticsAdapter';
-import type {NativeScreenCaptureLifecycleMessage} from '@app/types/electron.d';
 import {isRecord} from '@fluxer/record_utils/src/RecordGuards';
 import type {DiagnosticsPort} from '@fluxer/voice_engine_v2/src/ports';
 import type {
@@ -18,7 +17,14 @@ import type {
 	SourceLifecycleState,
 } from '@fluxer/voice_engine_v2/src/source_isolation/SourceLifecycleState';
 
-const VALID_LIFECYCLE_KINDS: ReadonlySet<NativeScreenCaptureLifecycleMessage['kind']> = new Set([
+export interface SourceLifecycleReport {
+	captureId: string;
+	kind: 'error' | 'closed' | 'closed-clean' | 'stalled' | 'diagnostic';
+	message: string;
+	source?: 'delegate' | 'programmatic';
+}
+
+const VALID_LIFECYCLE_KINDS: ReadonlySet<SourceLifecycleReport['kind']> = new Set([
 	'error',
 	'closed',
 	'closed-clean',
@@ -32,12 +38,11 @@ const MAX_REGISTRY_CAP = 64;
 export type VoiceEngineV2AppSourceLifecycleDispatch = (event: VoiceEngineV2Event) => void;
 
 type VoiceEngineV2AppSourceLifecycleSubscribe = (
-	callback: (message: NativeScreenCaptureLifecycleMessage) => void,
+	callback: (message: SourceLifecycleReport) => void,
 ) => () => void;
 
 export interface VoiceEngineV2AppSourceLifecycleBridgeOptions {
 	dispatch: VoiceEngineV2AppSourceLifecycleDispatch;
-	subscribe: VoiceEngineV2AppSourceLifecycleSubscribe;
 }
 
 export interface VoiceEngineV2AppSourceLifecycleBindOptions {
@@ -61,7 +66,7 @@ function assertValidString(name: string, value: string, maxLen: number): void {
 	assert.ok(value.length <= maxLen, `${name} length must be <= ${maxLen}`);
 }
 
-function translateLifecycleEvent(kind: NativeScreenCaptureLifecycleMessage['kind']): SourceLifecycleEvent | null {
+function translateLifecycleEvent(kind: SourceLifecycleReport['kind']): SourceLifecycleEvent | null {
 	if (kind === 'error') return {kind: 'fault', fault: 'captureDeviceLost'};
 	if (kind === 'closed') return {kind: 'fault', fault: 'captureDeviceLost'};
 	if (kind === 'closed-clean') return null;
@@ -107,21 +112,17 @@ export class VoiceEngineV2AppSourceLifecycleBridge {
 	private readonly diagnostics: DiagnosticsPort;
 	private readonly registry: SourceLifecycleRegistry;
 	private readonly bindingsByCapture: Map<string, RegisteredBinding>;
-	private readonly unsubscribe: () => void;
 	private disposed = false;
 
 	constructor(options: VoiceEngineV2AppSourceLifecycleBridgeOptions) {
 		assert.ok(options, 'bridge options must not be null');
 		assert.equal(typeof options.dispatch, 'function', 'dispatch must be a function');
-		assert.equal(typeof options.subscribe, 'function', 'subscribe must be a function');
 		this.dispatch = options.dispatch;
 		this.diagnostics = createVoiceEngineV2AppDiagnosticsAdapter({
 			logger: new Logger('VoiceEngineV2AppSourceLifecycleBridge'),
 		});
 		this.registry = new SourceLifecycleRegistry(makeBigIntClock(defaultNow), MAX_REGISTRY_CAP);
 		this.bindingsByCapture = new Map<string, RegisteredBinding>();
-		this.unsubscribe = options.subscribe((message) => this.handleNativeMessage(message));
-		assert.equal(typeof this.unsubscribe, 'function', 'subscribe must return a disposer');
 	}
 
 	bind(options: VoiceEngineV2AppSourceLifecycleBindOptions): boolean {
@@ -161,7 +162,7 @@ export class VoiceEngineV2AppSourceLifecycleBridge {
 		return true;
 	}
 
-	reportLifecycle(message: NativeScreenCaptureLifecycleMessage): boolean {
+	reportLifecycle(message: SourceLifecycleReport): boolean {
 		assert.ok(!this.disposed, 'bridge must not be disposed');
 		assert.ok(isRecord(message), 'reportLifecycle.message must be a record');
 		const beforeBindings = this.bindingsByCapture.size;
@@ -217,7 +218,7 @@ export class VoiceEngineV2AppSourceLifecycleBridge {
 		this.dispatch(event);
 	}
 
-	private handleNativeMessage(message: NativeScreenCaptureLifecycleMessage): void {
+	private handleNativeMessage(message: SourceLifecycleReport): void {
 		if (this.disposed) return;
 		if (!isRecord(message)) return;
 		if (typeof message.captureId !== 'string' || message.captureId.length === 0) return;
@@ -246,7 +247,7 @@ export class VoiceEngineV2AppSourceLifecycleBridge {
 		this.dispatch(event);
 	}
 
-	private reportDiagnostic(binding: RegisteredBinding, message: NativeScreenCaptureLifecycleMessage): void {
+	private reportDiagnostic(binding: RegisteredBinding, message: SourceLifecycleReport): void {
 		assert.equal(message.kind, 'diagnostic', 'reportDiagnostic expects diagnostic kind');
 		assert.ok(binding.captureId.length > 0, 'diagnostic binding must have captureId');
 		assert.ok(binding.sourceId.length > 0, 'diagnostic binding must have sourceId');
