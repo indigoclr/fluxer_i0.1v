@@ -178,8 +178,162 @@ export interface StudioBridgeHandle {
 	 * Activation (lifecycle confirmed PCM) enables
 	 * + unmutes it regardless of call mute; mute/PTT are
 	 * post-master engine gates, never a publication mute.
+	 * Rejects when the publication mute/unmute fails (or the
+	 * Master publication is missing): the lifecycle must
+	 * surface that as explicit no-send, never claim Master is
+	 * live. A superseded call resolves; the latest desired
+	 * state owns the outcome.
 	 */
-	setSendActive(active: boolean): void;
+	setSendActive(active: boolean): Promise<void>;
+	/**
+	 * LiveKit sender proof for the Master publication: the
+	 * RTCRtpSender exists, its track is the Master track and
+	 * live, the publication is unmuted, and outbound-rtp
+	 * bytes/packets actually sent so far. A published-but-
+	 * 0-byte track is NOT sending; the lifecycle only claims
+	 * Master after these counters increase past a baseline.
+	 * Never rejects: absence/failure is reported in the proof.
+	 */
+	probeMasterSender(): Promise<StudioMasterSenderProof>;
+	/** Direct audio-share (bus 2) publication planned/present.
+	 * False while screen-share direct audio wins (suppressed)
+	 * or no output is designated. */
+	readonly publishShareDirect: boolean;
+	/** Date.now() of the latest bus-2 PCM frame, or 0. The
+	 * share watchdog requires fresh PCM: a published share
+	 * track fed by a dead engine path is not sending audio. */
+	readonly lastShareDirectPcmAtMs: () => number;
+	/** Bus-2 PCM frames received by this bridge (proof counter,
+	 * distinct from Master bus-1 frames). */
+	readonly shareDirectPcmFrames: () => number;
+	/**
+	 * LiveKit sender proof for the direct-share publication,
+	 * same contract as probeMasterSender but for bus 2 only:
+	 * Master counters never prove the share, and vice versa.
+	 * Never rejects.
+	 */
+	probeShareDirectSender(): Promise<StudioMasterSenderProof>;
+}
+
+export interface StudioMasterSenderProof {
+	/** Publication found for the Master track. */
+	readonly publicationPresent: boolean;
+	/** RTCRtpSender exists and carries the Master track. */
+	readonly senderPresent: boolean;
+	/** Publication muted flag (null = unknown/no publication). */
+	readonly publicationMuted: boolean | null;
+	/** Sender track readyState ('live' expected), or null. */
+	readonly senderTrackState: string | null;
+	/** outbound-rtp bytesSent for audio, or null when stats
+	 * are unavailable / carry no audio outbound report. */
+	readonly bytesSent: number | null;
+	readonly packetsSent: number | null;
+	readonly atMs: number;
+	/** Why proof is incomplete, or null when fully readable. */
+	readonly error: string | null;
+}
+
+interface SenderStatsEntry {
+	readonly type?: string;
+	readonly kind?: string;
+	readonly mediaType?: string;
+	readonly bytesSent?: number;
+	readonly packetsSent?: number;
+}
+
+/**
+ * Extract audio outbound-rtp counters from an RTCStatsReport
+ * (Map-like with forEach). Pure, exported for tests. Returns
+ * nulls when no audio outbound report exists — the caller
+ * must treat that as unproven, never as sending.
+ */
+export function parseMasterSenderStats(report: {
+	forEach(callback: (entry: SenderStatsEntry) => void): void;
+} | null | undefined): {bytesSent: number | null; packetsSent: number | null} {
+	let bytesSent: number | null = null;
+	let packetsSent: number | null = null;
+	try {
+		report?.forEach((entry) => {
+			if (entry?.type !== 'outbound-rtp') return;
+			const kind = entry.kind ?? entry.mediaType;
+			if (kind != null && kind !== 'audio') return;
+			if (typeof entry.bytesSent === 'number' && Number.isFinite(entry.bytesSent)) {
+				bytesSent = (bytesSent ?? 0) + entry.bytesSent;
+			}
+			if (typeof entry.packetsSent === 'number' && Number.isFinite(entry.packetsSent)) {
+				packetsSent = (packetsSent ?? 0) + entry.packetsSent;
+			}
+		});
+	} catch {
+		return {bytesSent: null, packetsSent: null};
+	}
+	return {bytesSent, packetsSent};
+}
+
+/**
+ * True only when `current` proves bytes/packets actually left
+ * after `baseline`: sender present in both, publication
+ * unmuted, sender track live, and a counter strictly
+ * increased. Equal/0 counters, a missing sender, or unreadable
+ * stats never prove sending. Pure, exported for tests.
+ */
+export function masterSenderProofAdvanced(
+	baseline: StudioMasterSenderProof | null,
+	current: StudioMasterSenderProof,
+): boolean {
+	if (!current.publicationPresent || !current.senderPresent) return false;
+	if (current.publicationMuted !== false) return false;
+	if (current.senderTrackState !== 'live') return false;
+	if (baseline == null) return false;
+	const bytesAdvanced =
+		baseline.bytesSent != null && current.bytesSent != null && current.bytesSent > baseline.bytesSent;
+	const packetsAdvanced =
+		baseline.packetsSent != null &&
+		current.packetsSent != null &&
+		current.packetsSent > baseline.packetsSent;
+	return bytesAdvanced || packetsAdvanced;
+}
+
+/** Generic sender-proof aliases (Master and direct share). */
+export type StudioSenderProof = StudioMasterSenderProof;
+export const parseSenderStats = parseMasterSenderStats;
+export const senderProofAdvanced = masterSenderProofAdvanced;
+
+export interface StudioMasterSendActiveTarget {
+	readonly track: {enabled: boolean};
+	readonly publication: {
+		mute(): Promise<unknown>;
+		unmute(): Promise<unknown>;
+	} | null;
+}
+
+/**
+ * Apply one Master send-active transition. Track enable is
+ * immediate for deactivation (silence even if publication
+ * mute then fails). Activation failure disables the track
+ * again so nothing claims to send. When superseded by a
+ * newer transition (`isCurrent` false) the newer call owns
+ * the track flag; a late unmute success must not leave the
+ * track enabled behind a deactivation.
+ */
+export async function applyStudioMasterSendActive(
+	target: StudioMasterSendActiveTarget,
+	active: boolean,
+	isCurrent: () => boolean = () => true,
+): Promise<void> {
+	if (isCurrent()) target.track.enabled = active;
+	if (target.publication == null) {
+		if (!active) return;
+		if (isCurrent()) target.track.enabled = false;
+		throw new Error('Master publication missing; cannot activate send');
+	}
+	try {
+		await (active ? target.publication.unmute() : target.publication.mute());
+	} catch (error) {
+		if (active && isCurrent()) target.track.enabled = false;
+		throw error;
+	}
+	if (active && !isCurrent()) target.track.enabled = false;
 }
 
 const workletReadyByContext = new WeakMap<AudioContext, Promise<void>>();
@@ -236,6 +390,8 @@ export async function startStudioPcmBridge(
 	});
 	let firstMasterPcmSeen = false;
 	let lastMasterPcmAtMs = 0;
+	let lastShareDirectPcmAtMs = 0;
+	let shareDirectPcmFrames = 0;
 	let master: {track: MediaStreamTrack; node: AudioWorkletNode} | null = null;
 	let shareDirect: {track: MediaStreamTrack; node: AudioWorkletNode} | null = null;
 	let unsubscribe: (() => void) | null = null;
@@ -295,7 +451,11 @@ export async function startStudioPcmBridge(
 			if (frame.bus === 1) {
 				if (frame.channels === 2) masterNode?.port.postMessage(frame.samples);
 			} else if (frame.bus === 2) {
-				if (frame.channels === 2) shareDirectNode?.port.postMessage(frame.samples);
+				if (frame.channels === 2) {
+					lastShareDirectPcmAtMs = Date.now();
+					shareDirectPcmFrames += 1;
+					shareDirectNode?.port.postMessage(frame.samples);
+				}
 			}
 			// Bus 0 (legacy Voice mono fold) is dropped, never folded in.
 		});
@@ -313,7 +473,11 @@ export async function startStudioPcmBridge(
 				name: plan.masterName,
 			});
 			publications.push(publication);
-			await publication.mute().catch(() => undefined);
+			// Mute failure is surfaced as a start failure (the
+			// lifecycle retries / shows explicit no-send), not
+			// swallowed: a Master track that cannot be muted
+			// must not be claimed as safely inactive.
+			await publication.mute();
 		}
 		if (shareDirect != null) {
 			publications.push(
@@ -328,20 +492,118 @@ export async function startStudioPcmBridge(
 		throw error;
 	}
 	let stopped = false;
+	// Send-active transitions are serialized and sequenced:
+	// a rapid activate/deactivate/activate cannot let an older
+	// mute/unmute land last, and only the latest desired
+	// state's failure is surfaced to the lifecycle.
+	let sendActiveSeq = 0;
+	let sendActiveChain: Promise<void> = Promise.resolve();
+	// One sender-proof reader for both publications; the track
+	// identity is the separation: Master counters can never
+	// prove the direct share and share counters never prove
+	// Master.
+	const probeSender = async (
+		created: {track: MediaStreamTrack} | null,
+		label: string,
+	): Promise<StudioMasterSenderProof> => {
+		const atMs = Date.now();
+		const absent = (error: string): StudioMasterSenderProof => ({
+			publicationPresent: false,
+			senderPresent: false,
+			publicationMuted: null,
+			senderTrackState: null,
+			bytesSent: null,
+			packetsSent: null,
+			atMs,
+			error,
+		});
+		if (stopped || created == null) return absent(`${label} track not published`);
+		const track = created.track;
+		const publication =
+			publications.find((pub) => pub.track?.mediaStreamTrack === track) ?? null;
+		if (publication == null) return absent(`${label} publication missing`);
+		const sender = publication.track?.sender ?? null;
+		const base: StudioMasterSenderProof = {
+			publicationPresent: true,
+			senderPresent: sender != null && sender.track === track,
+			publicationMuted: publication.isMuted ?? null,
+			senderTrackState: sender?.track?.readyState ?? null,
+			bytesSent: null,
+			packetsSent: null,
+			atMs,
+			error: null,
+		};
+		if (sender == null) return {...base, error: `${label} sender missing`};
+		if (sender.track !== track) {
+			return {...base, error: `${label} sender carries a different track`};
+		}
+		try {
+			const report = await sender.getStats();
+			const {bytesSent, packetsSent} = parseMasterSenderStats(report);
+			return {
+				...base,
+				bytesSent,
+				packetsSent,
+				error:
+					bytesSent == null && packetsSent == null
+						? `${label} sender stats carry no audio outbound-rtp counters`
+						: null,
+			};
+		} catch (error) {
+			return {
+				...base,
+				error: `${label} sender stats failed: ${error instanceof Error ? error.message : String(error)}`,
+			};
+		}
+	};
 	return {
 		voiceSend: plan.voiceSend,
 		publishMaster: plan.publishMaster,
 		firstMasterPcm,
 		lastMasterPcmAtMs: () => lastMasterPcmAtMs,
-		setSendActive(active: boolean): void {
-			if (master == null || stopped) return;
-			master.track.enabled = active;
-			const publication = publications.find(
-				(pub) => pub.track?.mediaStreamTrack === master?.track,
-			);
-			if (publication != null) {
-				void (active ? publication.unmute() : publication.mute()).catch(() => undefined);
+		setSendActive(active: boolean): Promise<void> {
+			if (stopped) return Promise.resolve();
+			if (master == null) {
+				// No Master published (Gate 0 / not routed):
+				// deactivation is a no-op, activation is an
+				// explicit failure, never a silent claim.
+				return active
+					? Promise.reject(new Error('Master track not published; cannot activate send'))
+					: Promise.resolve();
 			}
+			const seq = ++sendActiveSeq;
+			const masterTrack = master.track;
+			// Immediate flag: deactivation silences now, even
+			// while an earlier unmute is still in flight.
+			masterTrack.enabled = active;
+			const run = async (): Promise<void> => {
+				const publication =
+					publications.find((pub) => pub.track?.mediaStreamTrack === masterTrack) ?? null;
+				try {
+					await applyStudioMasterSendActive(
+						{track: masterTrack, publication},
+						active,
+						() => seq === sendActiveSeq && !stopped,
+					);
+				} catch (error) {
+					// Superseded: the newer transition owns the
+					// outcome and will surface its own failure.
+					if (seq !== sendActiveSeq) return;
+					throw error;
+				}
+			};
+			const result = sendActiveChain.then(run, run);
+			sendActiveChain = result.catch(() => undefined);
+			return result;
+		},
+		probeMasterSender(): Promise<StudioMasterSenderProof> {
+			return probeSender(master, 'Master');
+		},
+		publishShareDirect: plan.publishShareDirect,
+		lastShareDirectPcmAtMs: () => lastShareDirectPcmAtMs,
+		shareDirectPcmFrames: () => shareDirectPcmFrames,
+		probeShareDirectSender(): Promise<StudioMasterSenderProof> {
+			return probeSender(shareDirect, 'Direct share');
 		},
 		async stop(): Promise<void> {
 			if (stopped) return;
