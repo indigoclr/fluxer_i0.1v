@@ -1,0 +1,353 @@
+# Portable release builds for the studio portable fork.
+#
+# This workflow builds the unpacked desktop app per OS/architecture and
+# wraps it with scripts/package-portable.mjs (ZIP + .portable marker +
+# SHA-256). It does NOT sign: Windows needs Azure Trusted Signing and
+# macOS needs Developer ID + notarization credentials, which must be
+# provided as repository secrets and applied to the app BEFORE the
+# portable ZIP is produced. Without them the artifacts are unsigned and
+# will trigger SmartScreen / Gatekeeper warnings.
+#
+# Windows-first (2026-12-13): the default matrix is Windows x64/arm64
+# only, matching the current priority and avoiding private-repo Actions
+# minutes on platforms that cannot succeed yet:
+# - macOS stable builds set notarize: true in electron-builder.config.cjs
+#   and need Developer ID + notarization credentials.
+# - Linux packaging refuses to run without FLUXER_ELECTRON_DIST (patched
+#   Electron) or FLUXER_ALLOW_STOCK_ELECTRON=1.
+# To re-add them, restore matrix entries like:
+#   - {os: macos-latest, platform: mac, arch: universal,
+#      unpacked: dist-electron/mac-universal}
+#   - {os: ubuntu-latest, platform: linux, arch: x64,
+#      unpacked: dist-electron/linux-unpacked}  # + stock-electron env
+#   - {os: ubuntu-24.04-arm, platform: linux, arch: arm64,
+#      unpacked: dist-electron/linux-arm64-unpacked}
+name: portable-release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Numeric build version, x.y.z only (e.g. 2026.1213.1). No leading v.'
+        required: true
+        default: '2026.1213.1'
+      ref:
+        description: 'Build branch (fixed; identity proof is done by syncbuild.py)'
+        required: true
+        type: choice
+        options:
+          - portable-phase1
+        default: 'portable-phase1'
+      sha:
+        description: 'Exact proven branch-tip commit SHA (40 hex); required, no manual bypass'
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: portable-release
+  cancel-in-progress: false
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            platform: win
+            arch: x64
+            unpacked: dist-electron/win-unpacked
+          - os: windows-11-arm
+            platform: win
+            arch: arm64
+            unpacked: dist-electron/win-arm64-unpacked
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    steps:
+      # Build exactly the requested commit: `sha` wins over `ref`.
+      # The resolved HEAD is recorded in BUILD-METADATA.json inside
+      # the ZIP and in the artifact name, and verified after
+      # packaging (mirrors portable-linux.yml).
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.sha }}
+      - name: Pin and record source commit
+        id: source
+        shell: pwsh
+        env:
+          REQUESTED_SHA: ${{ inputs.sha }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $headSha = (git rev-parse HEAD).Trim()
+          if (-not $env:REQUESTED_SHA) {
+            Write-Host "::error::inputs.sha is required (proven branch tip); manual dispatch without sha is refused"
+            exit 1
+          }
+          if ($env:REQUESTED_SHA) {
+            if ($env:REQUESTED_SHA -notmatch '^[0-9a-f]{40}$') {
+              Write-Host "::error::inputs.sha must be a full 40-hex commit SHA, got: $env:REQUESTED_SHA"
+              exit 1
+            }
+            if ($headSha -ne $env:REQUESTED_SHA) {
+              Write-Host "::error::Checked out $headSha but inputs.sha requested $env:REQUESTED_SHA"
+              exit 1
+            }
+          }
+          $tip = ((git ls-remote origin "refs/heads/${{ inputs.ref }}") -split "\s+")[0]
+          if ($tip -ne $headSha) {
+            Write-Host "::error::inputs.sha $headSha is not the current ${{ inputs.ref }} tip $tip; re-run syncbuild.py identity proof"
+            exit 1
+          }
+          Write-Host "Building source commit $headSha"
+          "sha=$headSha" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "short_sha=$($headSha.Substring(0, 12))" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+      # scripts/build.mjs shells out to cargo (fluxer-ci helper and the
+      # native addons) and the renderer build needs the wasm32 target,
+      # so the pinned Rust toolchain must be installed explicitly;
+      # runner images do not guarantee it.
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: '1.100.1'
+          targets: wasm32-unknown-unknown
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26
+          cache: pnpm
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile --filter 'fluxer_desktop...' --filter 'fluxer_app...'
+      - name: Build unpacked app
+        env:
+          BUILD_CHANNEL: stable
+          BUILD_VERSION: ${{ inputs.version }}
+          NODE_ENV: production
+        run: pnpm --filter fluxer_desktop package:dir --${{ matrix.platform }} --${{ matrix.arch }}
+      - name: Package portable ZIP
+        working-directory: fluxer_desktop
+        env:
+          BUILD_VERSION: ${{ inputs.version }}
+        run: >-
+          node scripts/package-portable.mjs
+          --input ${{ matrix.unpacked }}
+          --output dist-portable
+          --name Fluxer-Portable-${{ matrix.platform }}-${{ matrix.arch }}
+          --source-sha ${{ steps.source.outputs.sha }}
+          --electron-kind stock
+      - name: Verify ZIP metadata, checksum and artifact names
+        # Reconcile every identity the artifact carries before the
+        # launch proof and upload: ZIP file name, wrapped root
+        # folder, BUILD-METADATA.json (name/platform/arch/version/
+        # sourceSha/electron kind) and the .sha256 sidecar must all
+        # agree with this matrix job and the pinned source commit.
+        # Any mismatch fails here; nothing is uploaded.
+        shell: pwsh
+        env:
+          EXPECTED_SHA: ${{ steps.source.outputs.sha }}
+          EXPECTED_VERSION: ${{ inputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $name = "Fluxer-Portable-${{ matrix.platform }}-${{ matrix.arch }}"
+          $dir = 'fluxer_desktop/dist-portable'
+          $zipName = "$name.zip"
+          $zip = Join-Path $dir $zipName
+          $sidecar = "$zip.sha256"
+          foreach ($file in @($zip, $sidecar)) {
+            if (-not (Test-Path $file)) {
+              Write-Host "::error::Expected portable artifact file is missing: $file"
+              exit 1
+            }
+          }
+          $zips = @(Get-ChildItem $dir -Filter '*.zip' -File)
+          $sidecars = @(Get-ChildItem $dir -Filter '*.zip.sha256' -File)
+          if ($zips.Count -ne 1 -or $zips[0].Name -ne $zipName) {
+            Write-Host "::error::dist-portable must contain exactly $zipName, found: $($zips.Name -join ', ')"
+            exit 1
+          }
+          if ($sidecars.Count -ne 1 -or $sidecars[0].Name -ne "$zipName.sha256") {
+            Write-Host "::error::dist-portable must contain exactly $zipName.sha256, found: $($sidecars.Name -join ', ')"
+            exit 1
+          }
+          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          $recorded = (Get-Content $sidecar -Raw).Trim()
+          if ($recorded -ne "$hash  $zipName") {
+            Write-Host "::error::$zipName.sha256 records '$recorded', expected '$hash  $zipName'"
+            exit 1
+          }
+          Write-Host "SHA-256 OK: $recorded"
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $archive = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path $zip))
+          try {
+            $entries = @($archive.Entries | ForEach-Object { $_.FullName.Replace('\', '/') })
+            $outside = @($entries | Where-Object { -not $_.StartsWith("$name/") })
+            if ($outside.Count -gt 0) {
+              Write-Host "::error::ZIP entries outside the $name/ root folder: $($outside -join ', ')"
+              exit 1
+            }
+            # Windows ZipFile writes backslash separators; match on the
+            # normalized name, never GetEntry with forward slashes.
+            $metadataEntry = @($archive.Entries | Where-Object {
+              $_.FullName.Replace('\', '/') -eq "$name/BUILD-METADATA.json"
+            })[0]
+            if ($null -eq $metadataEntry) {
+              Write-Host "::error::$name/BUILD-METADATA.json is missing from the shipped ZIP"
+              exit 1
+            }
+            $reader = [System.IO.StreamReader]::new($metadataEntry.Open())
+            try { $metadata = $reader.ReadToEnd() | ConvertFrom-Json } finally { $reader.Dispose() }
+          } finally {
+            $archive.Dispose()
+          }
+          $expected = @{
+            name = $name
+            platform = 'win32'
+            arch = '${{ matrix.arch }}'
+            version = $env:EXPECTED_VERSION
+            sourceSha = $env:EXPECTED_SHA
+          }
+          foreach ($key in $expected.Keys) {
+            if ($metadata.$key -ne $expected[$key]) {
+              Write-Host "::error::BUILD-METADATA.json $key is '$($metadata.$key)', expected '$($expected[$key])'"
+              exit 1
+            }
+          }
+          if ($metadata.electron.kind -ne 'stock' -or $metadata.electron.disclosure -notmatch '(?i)stock') {
+            Write-Host "::error::BUILD-METADATA.json must disclose the stock Electron build: $($metadata.electron | ConvertTo-Json -Compress)"
+            exit 1
+          }
+          Write-Host "BUILD-METADATA.json OK: $($metadata.name) $($metadata.version) $($metadata.sourceSha) $($metadata.electron.kind)"
+      - name: Sandboxed launch proof (not a real-device guarantee)
+        # Extracts the shipped ZIP and launches Fluxer.exe exactly as
+        # shipped (no switches). CI passes only if a SANDBOXED launch
+        # is proven by the app's startup proof file (StartupProof:
+        # main window shown + renderer launch confirmed over IPC + a
+        # sandboxed proof renderer (the main renderer is unsandboxed
+        # by upstream design) reporting OS-level sandboxing via
+        # ProcessMetric.sandboxed on win32 + no --no-sandbox switch).
+        # Staying alive until the wait expires or exiting 0 alone is
+        # NOT proof and does not pass this step. A --no-sandbox (or
+        # any other diagnostic-switch) run is diagnostic log output
+        # only and never satisfies this step: StartupProof writes no
+        # proof when --no-sandbox is present, and this step fails
+        # regardless of the diagnostic outcome. No proof, no upload:
+        # this step runs before upload-artifact and a failure stops
+        # the job. This still does not prove startup on real
+        # hardware. Mirrors the portable-linux.yml proof step.
+        timeout-minutes: 5
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $zip = "fluxer_desktop/dist-portable/Fluxer-Portable-${{ matrix.platform }}-${{ matrix.arch }}.zip"
+          if (-not (Test-Path $zip)) {
+            Write-Host "::error::Portable ZIP not found: $zip"
+            exit 1
+          }
+          function Stop-AppTree($proc) {
+            if ($null -ne $proc) {
+              $proc.Refresh()
+              if (-not $proc.HasExited) {
+                & taskkill.exe /PID $proc.Id /T /F | Out-Null
+                $proc.WaitForExit(10000) | Out-Null
+              }
+            }
+          }
+          function Invoke-LaunchAttempt {
+            param([string]$Label, [string[]]$AppArgs, [int]$WaitSeconds)
+            # Isolate each attempt in its own extraction so profile /
+            # singleton state from a killed run cannot make a later
+            # run exit early and look like a pass.
+            $root = Join-Path $env:RUNNER_TEMP "fluxer-smoke-$Label"
+            if (Test-Path $root) { Remove-Item $root -Recurse -Force }
+            New-Item -ItemType Directory -Path $root | Out-Null
+            Expand-Archive -Path $zip -DestinationPath $root
+            $appDir = Join-Path $root "Fluxer-Portable-${{ matrix.platform }}-${{ matrix.arch }}"
+            $exe = Join-Path $appDir 'Fluxer.exe'
+            if (-not (Test-Path $exe)) {
+              throw "Fluxer.exe is missing from the shipped ZIP (expected $exe)."
+            }
+            $proof = Join-Path $root 'startup-proof.json'
+            $stdout = Join-Path $root 'stdout.log'
+            $stderr = Join-Path $root 'stderr.log'
+            $env:FLUXER_STARTUP_PROOF_FILE = $proof
+            Write-Host "=== launch attempt: $Label (args: $($AppArgs -join ' ')) ==="
+            $startParams = @{
+              FilePath = $exe
+              WorkingDirectory = $appDir
+              PassThru = $true
+              RedirectStandardOutput = $stdout
+              RedirectStandardError = $stderr
+            }
+            if ($AppArgs.Count -gt 0) { $startParams.ArgumentList = $AppArgs }
+            $proc = Start-Process @startParams
+            $deadline = (Get-Date).AddSeconds($WaitSeconds)
+            while ((Get-Date) -lt $deadline -and -not (Test-Path $proof)) {
+              $proc.Refresh()
+              if ($proc.HasExited) { break }
+              Start-Sleep -Milliseconds 500
+            }
+            $proc.Refresh()
+            $exited = $proc.HasExited
+            Stop-AppTree $proc
+            foreach ($log in @($stdout, $stderr)) {
+              if (Test-Path $log) {
+                Write-Host "--- $log ---"
+                Get-Content $log
+              }
+            }
+            Write-Host "launch attempt $Label exited before proof wait ended: $exited"
+            return [pscustomobject]@{ Proof = $proof; Exited = $exited }
+          }
+          function Test-StartupProof([string]$proof) {
+            if (-not (Test-Path $proof)) {
+              Write-Host "::error::No startup proof file was written; sandboxed startup is NOT proven."
+              return $false
+            }
+            Write-Host 'startup proof file:'
+            Get-Content $proof
+            try {
+              $parsed = Get-Content $proof -Raw | ConvertFrom-Json
+            } catch {
+              Write-Host "::error::Startup proof file is not valid JSON: $_"
+              return $false
+            }
+            # Same required fields as portable-linux.yml, plus the
+            # win32 platform this workflow must prove.
+            $required = @{
+              proof = 'fluxer-startup-proof/v1'
+              windowReady = $true
+              rendererConfirmed = $true
+              rendererSandboxed = $true
+              proofRenderer = $true
+              noSandboxSwitch = $false
+              platform = 'win32'
+            }
+            foreach ($key in $required.Keys) {
+              if ($parsed.$key -ne $required[$key]) {
+                Write-Host "::error::Startup proof field '$key' is '$($parsed.$key)', expected '$($required[$key])'; sandboxed startup is NOT proven."
+                return $false
+              }
+            }
+            return $true
+          }
+          # Primary attempt: exactly as shipped, no switches at all.
+          $attempt = Invoke-LaunchAttempt -Label 'sandboxed' -AppArgs @() -WaitSeconds 90
+          if (Test-StartupProof $attempt.Proof) {
+            Write-Host 'Sandboxed launch proven as shipped.'
+            exit 0
+          }
+          Write-Host '::error::Sandboxed launch could not be proven; see logs above. Running --no-sandbox once as a diagnostic only; it does not satisfy this step.'
+          $diagnostic = Invoke-LaunchAttempt -Label 'no-sandbox-diagnostic' -AppArgs @('--no-sandbox') -WaitSeconds 30
+          if (Test-Path $diagnostic.Proof) {
+            Write-Host '::error::Diagnostic run unexpectedly produced a proof file; a diagnostic launch still does not satisfy this step.'
+          }
+          Write-Host "::error::Diagnostic --no-sandbox run finished (exited early: $($diagnostic.Exited)); diagnostic launches never satisfy this step, so this step fails."
+          exit 1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Fluxer-Portable-${{ matrix.platform }}-${{ matrix.arch }}-${{ steps.source.outputs.short_sha }}
+          path: |
+            fluxer_desktop/dist-portable/Fluxer-Portable-${{ matrix.platform }}-${{ matrix.arch }}.zip
+            fluxer_desktop/dist-portable/Fluxer-Portable-${{ matrix.platform }}-${{ matrix.arch }}.zip.sha256
+          if-no-files-found: error
