@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {createChildLogger} from '@electron/common/Logger';
 import {getConfiguredUserDataPaths, isPortableMode} from '@electron/common/UserDataPath';
-import {validateRouting} from '@electron/studio/Mixer';
+import {anyRouteReachesMaster, validateRouting} from '@electron/studio/Mixer';
 import {applyProfilePatch, legacyProfileHints, loadStudioProfile, migrateStudioProfile, saveStudioProfile, type ProfileLoadResult} from '@electron/studio/ProfileStore';
 import {DeferredProfileSave} from '@electron/studio/DeferredProfileSave';
 import {discordInviteUrl, isPlausibleApplicationId, isPlausibleBotToken} from '@electron/studio/DiscordSetup';
@@ -603,7 +603,7 @@ function pruneRegisteredWindows(): void {
 	}
 }
 
-function queuePcmForRenderer(bus: 0 | 1 | 2 | 252 | 254 | 255, channels: number, samples: Float32Array): void {
+function queuePcmForRenderer(bus: 1 | 2 | 252 | 254 | 255, channels: number, samples: Float32Array): void {
 	let target =
 		pcmTargetWebContentsId != null ? windowByWebContentsId(pcmTargetWebContentsId) : null;
 	if (target == null && pcmTargetWebContentsId != null) {
@@ -638,6 +638,13 @@ function bridgeState(): unknown {
 		activity: {inCall: lastActivity.inCall, liveSharing: lastActivity.liveSharing},
 		settings: {
 			publishSeparateTracks: FIXED_STUDIO_SETTINGS.publishSeparateTracks,
+			// False when no route reaches Master: the bridge must
+			// not take over the voice send with silence; the
+			// standard mic stays audible (audio-share-only may
+			// still publish its share track).
+			masterRouted:
+				cachedProfile != null &&
+				anyRouteReachesMaster(cachedProfile.routes, cachedProfile.sources.map((source) => source.id)),
 			musicPreset: FIXED_STUDIO_SETTINGS.musicPreset,
 			audioBitrateKbps: FIXED_STUDIO_SETTINGS.audioBitrateKbps,
 			maxTracks: FIXED_STUDIO_SETTINGS.maxTracks,
@@ -655,9 +662,8 @@ function bridgeState(): unknown {
 				outputGroup: settings?.audioShareOutput?.group ?? null,
 				channelPairStart: settings?.audioShareOutput?.channelPairStart ?? null,
 			},
-			// Bus 0/1 are the fixed Voice/Mix splits of Master OUT;
-			// bus 2 is direct share audio. No source-kind assignment
-			// renames or suppresses them.
+			// Bus 1 is Master OUT (one stereo track); bus 2 is
+			// direct share audio. No assignment renames them.
 			trackAssignments: [],
 			// Low-spec hooks for encode/preview/meter consumers:
 			// tier-capped video size/fps/bitrate, preview + meter
@@ -710,15 +716,12 @@ function broadcastBridgeState(): void {
 }
 
 const studioEngine = new StudioEngine({
-	onVoicePcm: (samples) => {
-		if (lastActivity.inCall || lastActivity.liveSharing) queuePcmForRenderer(0, 1, samples);
-	},
 	onMonitorPcm: (samples) => {
 		// Mic-test final-output monitor (bus 255): forwarded only
 		// while the test runs; the publish bridge ignores bus 255.
 		if (lastActivity.micTestMonitor) queuePcmForRenderer(255, 2, samples);
 	},
-	onLivePcm: (samples) => {
+	onMasterPcm: (samples) => {
 		if (lastActivity.liveSharing || lastActivity.inCall) queuePcmForRenderer(1, 2, samples);
 	},
 	onShareDirectPcm: (samples) => {
@@ -736,7 +739,7 @@ const studioEngine = new StudioEngine({
 	},
 	onDiscordPcm: (samples) => {
 		// Master OUT from the engine (bus 253): the same signal
-		// as the Fluxer Voice/Mix split and mic-test return. Only the
+		// as the Fluxer Master track and mic-test return. Only the
 		// Discord send gain applies on top.
 		if (!lastActivity.discordSending) return;
 		const gainDb = cachedProfile?.discord.gainDb ?? 0;
@@ -750,9 +753,9 @@ const studioEngine = new StudioEngine({
 		pushDiscordPcm(scaled);
 	},
 	onLocalMonitorPcm: (samples) => {
-		// Local-monitor destination (bus 254): forwarded for actual
-		// playback on the selected output device. The engine only
-		// emits it while a local-monitor route is enabled and some
+		// Monitor cue (bus 254): forwarded for actual playback
+		// on the selected output device. The engine only
+		// emits it while a Monitor cue route is enabled and some
 		// audio activity is live; the publish bridge ignores 254.
 		queuePcmForRenderer(254, 2, samples);
 	},
@@ -1716,8 +1719,8 @@ export function registerStudioIpcHandlers(): void {
 	ipcMain.handle(STUDIO_IPC_CHANNELS.discordSendMessage, async (_event, channelId: unknown, content: unknown) =>
 		sendDiscordMessage(channelId, content),
 	);
-	ipcMain.handle(STUDIO_IPC_CHANNELS.discordMessages, async (_event, channelId: unknown, limit: unknown) =>
-		listDiscordMessages(channelId, limit),
+	ipcMain.handle(STUDIO_IPC_CHANNELS.discordMessages, async (_event, channelId: unknown, limit: unknown, force?: unknown) =>
+		listDiscordMessages(channelId, limit, force === true),
 	);
 	ipcMain.handle(STUDIO_IPC_CHANNELS.discordOverview, async (_event, guildId: unknown, full?: unknown) =>
 		getDiscordGuildOverview(guildId, full === true),
