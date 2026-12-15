@@ -225,6 +225,9 @@ Busインサート入り）での表示／無音／二重化確認も必須。�
   ビルド・list-audio・ready/pongはこのLinux環境で確認済み。
   実デスクトップ音声・実VST3/JUCEエディタ・Wayland共有・CI成果物の
   実機確認は未了で、Windowsの結果をLinux対応済みと書かない。
+  Linux CI初回は、検証がproductFilename（Fluxer）を実行ファイル名として
+  探し小文字fluxerと不一致で失敗したため、検証側をfluxerへ合わせた
+  （package-portable.mjsと一致）。CI再実行待ち。
 
 ## 1. 目的と優先順位
 
