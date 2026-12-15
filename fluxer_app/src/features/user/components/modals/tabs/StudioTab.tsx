@@ -22,6 +22,7 @@ import {
 	ensureMinimalMixerEntities,
 	selectMinimalMixer,
 } from '@app/features/voice/components/mixer/MinimalMixer';
+import {MASTER_IN_ID} from '@app/features/voice/components/mixer/MixerDestinations';
 import {setStudioMixerOpen} from '@app/features/voice/components/mixer/StudioMixerPanel';
 import {getSectionDefinition} from '@app/features/user/components/settings_utils/SettingsSectionRegistry';
 import {useLingui} from '@lingui/react/macro';
@@ -334,6 +335,318 @@ interface FluxerStudioApi {
 	clearBlacklist(): Promise<{profile: StudioProfile}>;
 	engineStatus(): Promise<EngineStatus>;
 	machineInfo(): Promise<MachineInfo>;
+}
+
+// ---- Mixer presets / initialization: minimal configuration only ----
+//
+// Presets and mixer initialization touch exactly the displayed
+// minimal configuration (fixed track, additional input, stereo
+// Bus, their routes and chains). Hidden legacy tracks/buses/
+// routes/chains in the saved profile are neither saved into a
+// preset nor rewritten by loading one or by initialization;
+// they stay preserved untouched. A v3 preset carries the
+// additional input assignment and the fixed chain composition
+// and parameters (voiceFx slots in full); the standard input
+// device is a standard setting and is not part of a preset.
+
+interface MinimalMixerPresetV3 {
+	version: 3;
+	fixedStrip: ChannelStrip;
+	additionalStrip: ChannelStrip;
+	bus: StereoBus;
+	additionalSource: {
+		name: string;
+		enabled: boolean;
+		deviceId: string | null;
+		channelPairStart: number;
+		inputKind?: string;
+		inputGroup?: string;
+		targetProcessId?: number | null;
+		targetProcessName?: string | null;
+		deviceName?: string | null;
+	};
+	fixedSend: {enabled: boolean; gainDb: number; pan: number; muted: boolean; followMainPan: boolean};
+	additionalOutput: 'master' | 'bus' | 'off';
+	monitor: {fixed: boolean; additional: boolean; bus: boolean};
+	frozenInsertEnabled: Record<string, boolean> | null;
+	voiceFx: {bypassed: boolean; slots: Array<Vst3Slot>};
+}
+
+function isMonitorRoute(route: Route): boolean {
+	return (
+		route.toId === 'local-monitor' ||
+		(route.toId === MASTER_IN_ID && route.masterDestination === 'local-monitor')
+	);
+}
+
+function displayedSlotIds(profile: StudioProfile): Array<string> {
+	const selection = selectMinimalMixer(profile);
+	return [
+		...profile.voiceFx.vst3Slots.map((slot) => slot.id),
+		...(selection.additionalStrip.inserts ?? []).map((slot) => slot.id),
+		...(selection.bus.inserts ?? []).map((slot) => slot.id),
+	];
+}
+
+function monitorSwitchOn(routes: Array<Route>, fromId: string): boolean {
+	const route = routes.find(
+		(candidate) => candidate.fromId === fromId && isMonitorRoute(candidate) && candidate.mainOutput !== true,
+	);
+	return route != null && route.enabled && route.muted !== true;
+}
+
+/** Snapshot only the displayed minimal configuration. */
+function buildMinimalMixerPreset(profile: StudioProfile): MinimalMixerPresetV3 {
+	const selection = selectMinimalMixer(profile);
+	// Selection normalizes enabled for display; the preset
+	// stores the saved assignment value exactly.
+	const savedAdditional = profile.sources.find((source) => source.id === selection.additionalSource.id);
+	const displayed = new Set(displayedSlotIds(profile));
+	const frozen = profile.settings.mixerFrozenInsertEnabled;
+	const {inserts: _fixedStripInserts, ...fixedStrip} = selection.fixedStrip;
+	return {
+		version: 3,
+		fixedStrip,
+		additionalStrip: selection.additionalStrip,
+		bus: selection.bus,
+		additionalSource: {
+			name: selection.additionalSource.name,
+			enabled: savedAdditional?.enabled ?? true,
+			deviceId: selection.additionalSource.deviceId ?? null,
+			channelPairStart: selection.additionalSource.channelPairStart ?? 0,
+			inputKind: selection.additionalSource.inputKind,
+			inputGroup: selection.additionalSource.inputGroup,
+			targetProcessId: selection.additionalSource.targetProcessId ?? null,
+			targetProcessName: selection.additionalSource.targetProcessName ?? null,
+			deviceName: selection.additionalSource.deviceName ?? null,
+		},
+		fixedSend: {
+			enabled: selection.fixedSend.enabled,
+			gainDb: selection.fixedSend.gainDb,
+			pan: selection.fixedSend.pan ?? 0,
+			muted: selection.fixedSend.muted === true,
+			followMainPan: selection.fixedSend.followMainPan === true,
+		},
+		additionalOutput: selection.additionalOutput,
+		monitor: {
+			fixed: monitorSwitchOn(profile.routes, selection.fixedSource.id),
+			additional: monitorSwitchOn(profile.routes, selection.additionalSource.id),
+			bus: monitorSwitchOn(profile.routes, selection.bus.id),
+		},
+		frozenInsertEnabled:
+			frozen == null
+				? null
+				: Object.fromEntries(Object.entries(frozen).filter(([slotId]) => displayed.has(slotId))),
+		voiceFx: {
+			bypassed: profile.voiceFx.bypassed,
+			slots: profile.voiceFx.vst3Slots,
+		},
+	};
+}
+
+function applyMinimalRoutes(
+	next: StudioProfile,
+	fixedSend: MinimalMixerPresetV3['fixedSend'],
+	additionalOutput: MinimalMixerPresetV3['additionalOutput'],
+	monitor: MinimalMixerPresetV3['monitor'],
+): void {
+	const selection = selectMinimalMixer(next);
+	const fixedId = selection.fixedSource.id;
+	const additionalId = selection.additionalSource.id;
+	const busId = selection.bus.id;
+	// Fixed -> Bus send: update the one displayed send in
+	// place (or create it); duplicate hidden sends are kept.
+	const send = next.routes.find(
+		(route) => route.fromId === fixedId && route.toId === busId && route.mainOutput !== true && !isMonitorRoute(route),
+	);
+	if (send != null) {
+		Object.assign(send, fixedSend);
+	} else {
+		next.routes.push({id: 'route-fixed-bus-send', fromId: fixedId, toId: busId, ...fixedSend});
+	}
+	// Additional main output: exactly Master / Bus / OFF.
+	// OFF disables the existing main route in place so the
+	// assignment itself is preserved.
+	const main = next.routes.find((route) => route.fromId === additionalId && route.mainOutput === true);
+	if (additionalOutput === 'off') {
+		if (main != null) main.enabled = false;
+	} else if (main != null) {
+		main.toId = additionalOutput === 'bus' ? busId : MASTER_IN_ID;
+		main.enabled = true;
+		main.muted = false;
+		main.gainDb = 0;
+		main.followMainPan = true;
+		main.pan = 0;
+		delete main.masterDestination;
+	} else {
+		next.routes.push({
+			id: `route-${additionalId}-main`,
+			fromId: additionalId,
+			toId: additionalOutput === 'bus' ? busId : MASTER_IN_ID,
+			enabled: true,
+			gainDb: 0,
+			followMainPan: true,
+			pan: 0,
+			muted: false,
+			mainOutput: true,
+		});
+	}
+	// Local Monitor switches for the displayed tracks only.
+	for (const [fromId, on] of [
+		[fixedId, monitor.fixed],
+		[additionalId, monitor.additional],
+		[busId, monitor.bus],
+	] as Array<[string, boolean]>) {
+		const route = next.routes.find(
+			(candidate) => candidate.fromId === fromId && isMonitorRoute(candidate) && candidate.mainOutput !== true,
+		);
+		if (on) {
+			if (route != null) {
+				route.toId = MASTER_IN_ID;
+				route.masterDestination = 'local-monitor';
+				route.enabled = true;
+				route.muted = false;
+				route.gainDb = 0;
+			} else {
+				next.routes.push({
+					id: `route-${fromId}-monitor`,
+					fromId,
+					toId: MASTER_IN_ID,
+					enabled: true,
+					gainDb: 0,
+					muted: false,
+					masterDestination: 'local-monitor',
+				});
+			}
+		} else if (route != null) {
+			route.enabled = false;
+		}
+	}
+}
+
+/**
+ * Merge a preset freeze snapshot for the displayed chains
+ * into the current map, preserving hidden entries. Slot ids
+ * displayed before or after the load are governed by the
+ * preset; everything else stays.
+ */
+function applyMinimalFreeze(
+	next: StudioProfile,
+	presetFrozen: Record<string, boolean> | null,
+	previouslyDisplayed: Array<string>,
+): void {
+	const displayed = new Set([...previouslyDisplayed, ...displayedSlotIds(next)]);
+	const merged: Record<string, boolean> = {};
+	for (const [slotId, enabled] of Object.entries(next.settings.mixerFrozenInsertEnabled ?? {})) {
+		if (!displayed.has(slotId)) merged[slotId] = enabled;
+	}
+	if (presetFrozen != null) {
+		const nowDisplayed = new Set(displayedSlotIds(next));
+		for (const [slotId, enabled] of Object.entries(presetFrozen)) {
+			if (nowDisplayed.has(slotId) && typeof enabled === 'boolean') merged[slotId] = enabled;
+		}
+	}
+	next.settings.mixerFrozenInsertEnabled = Object.keys(merged).length === 0 ? null : merged;
+}
+
+function replaceStripInPlace(next: StudioProfile, sourceId: string, presetStrip: ChannelStrip): void {
+	const index = next.strips.findIndex((strip) => strip.sourceId === sourceId);
+	if (index < 0) return;
+	const existing = next.strips[index]!;
+	const isFixed = sourceId === selectMinimalMixer(next).fixedSource.id;
+	const {inserts: presetInserts, ...presetRest} = presetStrip;
+	next.strips[index] = {
+		...presetRest,
+		sourceId,
+		// The fixed strip's strip-level inserts are a preserved
+		// hidden legacy chain, never a preset surface: keep the
+		// existing ones exactly and ignore any in the preset.
+		...(isFixed
+			? existing.inserts != null
+				? {inserts: existing.inserts}
+				: {}
+			: presetInserts != null
+				? {inserts: presetInserts}
+				: {}),
+	};
+}
+
+/** Apply a v3 preset to the displayed minimal configuration only. */
+function applyMinimalMixerPreset(next: StudioProfile, preset: MinimalMixerPresetV3): void {
+	ensureMinimalMixerEntities(next);
+	const previouslyDisplayed = displayedSlotIds(next);
+	const selection = selectMinimalMixer(next);
+	replaceStripInPlace(next, selection.fixedSource.id, preset.fixedStrip);
+	replaceStripInPlace(next, selection.additionalSource.id, preset.additionalStrip);
+	const busIndex = next.buses.findIndex((bus) => bus.id === selection.bus.id);
+	if (busIndex >= 0) next.buses[busIndex] = {...preset.bus, id: selection.bus.id};
+	const additional = next.sources.find((source) => source.id === selection.additionalSource.id);
+	if (additional != null) Object.assign(additional, preset.additionalSource);
+	// Fixed chain composition and parameters in full; the
+	// standard input device assignment is not in the preset.
+	next.voiceFx.bypassed = preset.voiceFx.bypassed === true;
+	next.voiceFx.vst3Slots = preset.voiceFx.slots;
+	applyMinimalRoutes(next, preset.fixedSend, preset.additionalOutput, preset.monitor);
+	applyMinimalFreeze(next, preset.frozenInsertEnabled, previouslyDisplayed);
+}
+
+/** Initialize only the displayed minimal configuration. */
+function resetMinimalMixer(next: StudioProfile): void {
+	ensureMinimalMixerEntities(next);
+	const selection = selectMinimalMixer(next);
+	for (const strip of next.strips) {
+		if (strip.sourceId !== selection.fixedSource.id && strip.sourceId !== selection.additionalSource.id) continue;
+		strip.gainDb = 0;
+		strip.pan = 0;
+		// Dual pan is displayed only on the stereo additional
+		// track; the fixed track's hidden dual-pan values and
+		// every hidden strip stay preserved.
+		if (strip.sourceId === selection.additionalSource.id) {
+			strip.panLeft = -1;
+			strip.panRight = 1;
+		}
+		strip.muted = false;
+		strip.solo = false;
+		strip.preampPercent = 100;
+		strip.inactive = false;
+		strip.soloSafe = false;
+	}
+	for (const bus of next.buses) {
+		if (bus.id !== selection.bus.id) continue;
+		bus.gainDb = 0;
+		bus.pan = 0;
+		bus.panLeft = -1;
+		bus.panRight = 1;
+		bus.muted = false;
+		bus.solo = false;
+		bus.soloSafe = false;
+		bus.preampPercent = 100;
+		bus.inactive = false;
+	}
+	// Unfreeze the displayed chains only, restoring their
+	// saved enabled state; hidden freeze entries are kept.
+	const frozen = next.settings.mixerFrozenInsertEnabled;
+	if (frozen != null) {
+		const displayed = new Set(displayedSlotIds(next));
+		for (const slot of [
+			...next.voiceFx.vst3Slots,
+			...(selection.additionalStrip.inserts ?? []),
+			...(selection.bus.inserts ?? []),
+		]) {
+			const saved = frozen[slot.id];
+			if (typeof saved === 'boolean') slot.enabled = saved;
+		}
+		const rest = Object.fromEntries(Object.entries(frozen).filter(([slotId]) => !displayed.has(slotId)));
+		next.settings.mixerFrozenInsertEnabled = Object.keys(rest).length === 0 ? null : rest;
+	}
+	next.voiceFx.bypassed = false;
+	for (const slot of [
+		...next.voiceFx.vst3Slots,
+		...(selection.additionalStrip.inserts ?? []),
+		...(selection.bus.inserts ?? []),
+	]) {
+		if (slot.empty !== true) slot.bypassed = false;
+	}
 }
 
 function getStudioApi(): FluxerStudioApi | null {
@@ -1088,20 +1401,18 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 	};
 
 	const resetSettings = async (): Promise<void> => {
-		if (!window.confirm('マスター・ミキサー表示設定を初期化しますか？ プリセット・画質・Discord・品質ティア・ルーティングは保持。Ctrl+Z可。')) return;
+		if (!window.confirm('レイテンシ補正・ミキサー表示設定を初期化しますか？ プリセット・画質・Discord・品質ティア・ルーティング・非表示の旧設定は保持。Ctrl+Z可。')) return;
+		// Displayed settings only: hidden legacy Master gain/
+		// mute/Solo Safe and the legacy input-channel value are
+		// preserved saved data, never rewritten by initialization.
 		update((next) => {
-		next.settings = {
-			...next.settings,
-			latencyCompensationMs: 0,
-			masterGainDb: 0,
-			masterMuted: false,
-			masterSoloSafe: true,
-			voiceInputChannel: 'left',
-			mixerNarrow: false,
-			mixerPeakHold: '3s',
-		};
+			next.settings = {
+				...next.settings,
+				latencyCompensationMs: 0,
+				mixerNarrow: false,
+				mixerPeakHold: '3s',
+			};
 		}, true);
-		VoiceSettingsCommands.update({stereoMicrophone: false});
 	};
 
 	const setSetting = <K extends keyof StudioSettings>(key: K, value: StudioSettings[K]): void => {
@@ -1325,41 +1636,12 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 					<div className={styles.row}>
 						<Btn onClick={() => { setStudioMixerOpen(true); ModalCommands.popByModalType('user-settings'); }}>ミキサーを開く</Btn>
 					</div>
-					<Note>内蔵4種（iEQ／iGATE／iCOMP／iLIMIT）は固定・追加入力・Busで共用・レイテンシ0。Masterにプラグインはありません。プリセット範囲: ストリップ・バス・ルーティング・フリーズ・バイパス（追加入力／Busインサート構成・パラメータ含む）。</Note>
+					<Note>内蔵4種（iEQ／iGATE／iCOMP／iLIMIT）は固定・追加入力・Busで共用・レイテンシ0。Masterにプラグインはありません。プリセット範囲: 表示中の固定・追加入力（入力割当含む）・Bus、固定チェーン構成・パラメータ、追加入力／Busインサート、センド・出力先・モニター・フリーズ・バイパス。標準入力デバイスと非表示の旧トラック／Bus／ルーティングは含まず、読込でも保持します。</Note>
 					<div className={styles.row}>
 						<Btn
 							onClick={() => {
-								if (!window.confirm('ミキサー初期化？ レベル・パン・ミュート・ソロ・プリアンプ・フリーズ・バイパスを既定へ。名前・色・順序・ルーティング割当・インサート構成保持。Ctrl+Z可。')) return;
-								update((next) => {
-									for (const strip of next.strips) {
-										strip.gainDb = 0; strip.pan = 0; if (strip.panLeft != null) strip.panLeft = -1; if (strip.panRight != null) strip.panRight = 1; strip.muted = false; strip.solo = false;
-																				strip.preampPercent = 100;
-										strip.inactive = false; strip.soloSafe = false;
-									}
-									for (const bus of next.buses) {
-										bus.gainDb = 0; bus.pan = 0; bus.panLeft = -1; bus.panRight = 1; bus.muted = false; bus.solo = false;
-										bus.soloSafe = false; bus.preampPercent = 100;
-										bus.inactive = false;
-									}
-									// Freeze / bypass are part of initialization:
-									// unfreeze (restoring slot
-									// enabled state), and clear chain+slot bypass.
-									const frozen = next.settings.mixerFrozenInsertEnabled;
-									if (frozen != null) {
-										for (const slot of [...next.voiceFx.vst3Slots, ...next.strips.flatMap((strip) => strip.inserts ?? []), ...next.buses.flatMap((bus) => bus.inserts ?? [])]) {
-											const saved = frozen[slot.id];
-											if (typeof saved === 'boolean') slot.enabled = saved;
-										}
-										next.settings.mixerFrozenInsertEnabled = null;
-									}
-									next.voiceFx.bypassed = false;
-									for (const slot of next.voiceFx.vst3Slots) {
-										if (slot.empty !== true) slot.bypassed = false;
-									}
-									for (const slot of [...next.strips.flatMap((strip) => strip.inserts ?? []), ...next.buses.flatMap((bus) => bus.inserts ?? [])]) {
-										if (slot.empty !== true) slot.bypassed = false;
-									}
-								}, true);
+								if (!window.confirm('ミキサー初期化？ 表示中の固定・追加入力・Busのレベル・パン・ミュート・ソロ・プリアンプ・フリーズ・バイパスを既定へ。名前・色・順序・ルーティング割当・インサート構成と非表示の旧構成は保持。Ctrl+Z可。')) return;
+								update((next) => resetMinimalMixer(next), true);
 							}}
 						>
 							ミキサー初期化
@@ -1379,31 +1661,23 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 							onClick={() => {
 								update((next) => {
 									const name = presetName.trim() || `プリセット ${(next.settings.mixerPresets || []).length + 1}`;
-									// Complete mixer scope (v2): strips, buses, routes,
-									// freeze snapshot and bypass state. Master has no
-									// operation, so legacy Master state is not saved.
-									// stripsJson stays for downgrade compatibility.
-									const mixerJson = JSON.stringify({
-										version: 2,
-										strips: next.strips,
-										buses: next.buses,
-										routes: next.routes,
-										frozenInsertEnabled: next.settings.mixerFrozenInsertEnabled ?? null,
-										voiceFx: {
-											bypassed: next.voiceFx.bypassed,
-											slots: next.voiceFx.vst3Slots.map((slot) => ({
-												id: slot.id,
-												enabled: slot.enabled,
-												bypassed: slot.bypassed,
-											})),
-										},
-									});
+									// v3: displayed minimal configuration only,
+									// including the additional input assignment
+									// and the fixed chain in full. Hidden legacy
+									// tracks/buses/routes are not saved.
+									// stripsJson (displayed strips only) stays
+									// for downgrade compatibility.
+									const preset = buildMinimalMixerPreset(next);
 									next.settings.mixerPresets = [
 										...(next.settings.mixerPresets || []),
-										{name, stripsJson: JSON.stringify(next.strips), mixerJson},
+										{
+											name,
+											stripsJson: JSON.stringify([preset.fixedStrip, preset.additionalStrip]),
+											mixerJson: JSON.stringify(preset),
+										},
 									];
 								}, true);
-								setMsg('mixer', 'プリセットを保存しました（バス・ルーティング・フリーズ・バイパス含む）。');
+								setMsg('mixer', 'プリセットを保存しました（表示中の固定・追加入力割当・Bus・固定チェーン・センド／出力先含む）。');
 							}}
 						>
 							プリセット保存
@@ -1424,56 +1698,105 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 								const preset = (settings.mixerPresets || [])[presetIndex];
 								if (!preset) return;
 								try {
-									// Legacy presets only stored strips; say so instead
-									// of pretending the whole mixer was restored.
 									const full = preset.mixerJson != null ? JSON.parse(preset.mixerJson) : null;
+									if (full != null && full.version === 3) {
+										if (
+											full.fixedStrip == null ||
+											full.additionalStrip == null ||
+											full.bus == null ||
+											full.additionalSource == null ||
+											full.fixedSend == null ||
+											!Array.isArray(full.voiceFx?.slots)
+										) throw new Error('invalid preset');
+										update((next) => applyMinimalMixerPreset(next, full as MinimalMixerPresetV3), true);
+										setMsg('mixer', 'プリセットを読み込みました（表示中の最小構成のみ。非表示の旧構成は保持）。');
+										return;
+									}
+									// Legacy presets (v2 / strips-only) may carry
+									// the whole old graph: apply only the parts
+									// that land on the displayed minimal
+									// configuration, in place and without
+									// reordering, so hidden legacy state in
+									// both the preset and the profile is kept.
 									const presetStrips = (full?.strips ?? JSON.parse(preset.stripsJson)) as Array<ChannelStrip>;
 									if (!Array.isArray(presetStrips)) throw new Error('invalid preset');
 									update((next) => {
-										const byId = new Map(presetStrips.map((strip) => [strip.sourceId, strip]));
-										const ordered = presetStrips
-											.map((saved) => next.strips.find((strip) => strip.sourceId === saved.sourceId))
-											.filter((strip): strip is ChannelStrip => strip != null)
-											.map((strip) => {
-										const {outputPreampPercent: _legacyOut, groupId: legacyGroup, legacyGroupId: _legacyGroupId, legacyOutputPreampPercent: _legacyOutputPreamp, ...saved} = (byId.get(strip.sourceId) ?? {}) as ChannelStrip & {outputPreampPercent?: number; groupId?: string | null; legacyGroupId?: string | null; legacyOutputPreampPercent?: number};
-										// Removed VCA: fold a legacy preset offset into the
-										// member fader once; group/offset are deleted.
-										const legacyOffset = legacyGroup != null && full?.vcaGainDb != null && typeof full.vcaGainDb[legacyGroup] === 'number' && Number.isFinite(full.vcaGainDb[legacyGroup])
-											? Math.min(12, Math.max(-60, full.vcaGainDb[legacyGroup]))
-											: 0;
-										return {...strip, ...saved, gainDb: Math.min(12, Math.max(-60, (saved.gainDb ?? strip.gainDb) + legacyOffset)), sourceId: strip.sourceId};
-									});
-										const rest = next.strips.filter((strip) => !byId.has(strip.sourceId));
-										next.strips = [...ordered, ...rest];
+										ensureMinimalMixerEntities(next);
+										const previouslyDisplayed = displayedSlotIds(next);
+										const selection = selectMinimalMixer(next);
+										for (const sourceId of [selection.fixedSource.id, selection.additionalSource.id]) {
+											const saved = presetStrips.find((strip) => strip.sourceId === sourceId);
+											if (saved == null) continue;
+											const {outputPreampPercent: _legacyOut, groupId: legacyGroup, legacyGroupId: _legacyGroupId, legacyOutputPreampPercent: _legacyOutputPreamp, ...rest} = saved as ChannelStrip & {outputPreampPercent?: number; groupId?: string | null; legacyGroupId?: string | null; legacyOutputPreampPercent?: number};
+											// Removed VCA: fold a legacy preset offset
+											// into the displayed member fader once.
+											const legacyOffset = legacyGroup != null && full?.vcaGainDb != null && typeof full.vcaGainDb[legacyGroup] === 'number' && Number.isFinite(full.vcaGainDb[legacyGroup])
+												? Math.min(12, Math.max(-60, full.vcaGainDb[legacyGroup]))
+												: 0;
+											replaceStripInPlace(next, sourceId, {
+												...rest,
+												gainDb: Math.min(12, Math.max(-60, (rest.gainDb ?? 0) + legacyOffset)),
+											});
+										}
 										if (full != null && full.version === 2) {
 											if (Array.isArray(full.buses)) {
-												const busById = new Map(
-													(full.buses as Array<StereoBus>).map((bus) => [bus.id, bus]),
-												);
-												next.buses = next.buses.map((bus) => {
-													const saved = busById.get(bus.id);
-													if (saved == null) return bus;
-												const {outputPreampPercent: _legacyOut, legacyOutputPreampPercent: _legacyOutputPreamp, ...rest} = saved as StereoBus & {outputPreampPercent?: number; legacyOutputPreampPercent?: number};
-												return {...bus, ...rest, id: bus.id};
-												});
+												const savedBus = (full.buses as Array<StereoBus>).find((bus) => bus.id === selection.bus.id);
+												const busIndex = next.buses.findIndex((bus) => bus.id === selection.bus.id);
+												if (savedBus != null && busIndex >= 0) {
+													const {outputPreampPercent: _legacyOut, legacyOutputPreampPercent: _legacyOutputPreamp, ...rest} = savedBus as StereoBus & {outputPreampPercent?: number; legacyOutputPreampPercent?: number};
+													next.buses[busIndex] = {...rest, id: selection.bus.id};
+												}
 											}
 											if (Array.isArray(full.routes)) {
-												next.routes = (full.routes as Array<Route & {preFader?: boolean; legacyPreFader?: boolean}>).map(
-													({preFader: _preFader, legacyPreFader: _legacyPreFader, ...route}) => route,
+												const presetRoutes = full.routes as Array<Route>;
+												const savedSend = presetRoutes.find(
+													(route) => route.fromId === selection.fixedSource.id && route.toId === selection.bus.id && route.mainOutput !== true && !isMonitorRoute(route),
+												);
+												const savedMain = presetRoutes.find(
+													(route) => route.fromId === selection.additionalSource.id && route.mainOutput === true,
+												);
+												applyMinimalRoutes(
+													next,
+													savedSend != null
+														? {
+																enabled: savedSend.enabled,
+																gainDb: savedSend.gainDb,
+																pan: savedSend.pan ?? 0,
+																muted: savedSend.muted === true,
+																followMainPan: savedSend.followMainPan === true,
+															}
+														: {
+																enabled: selection.fixedSend.enabled,
+																gainDb: selection.fixedSend.gainDb,
+																pan: selection.fixedSend.pan ?? 0,
+																muted: selection.fixedSend.muted === true,
+																followMainPan: selection.fixedSend.followMainPan === true,
+															},
+													savedMain == null || !savedMain.enabled || savedMain.muted === true
+														? 'off'
+														: savedMain.toId === selection.bus.id
+															? 'bus'
+															: savedMain.toId === MASTER_IN_ID && savedMain.masterDestination !== 'local-monitor'
+																? 'master'
+																: 'off',
+													{
+														fixed: monitorSwitchOn(presetRoutes, selection.fixedSource.id),
+															additional: monitorSwitchOn(presetRoutes, selection.additionalSource.id),
+															bus: monitorSwitchOn(presetRoutes, selection.bus.id),
+														},
 												);
 											}
-											// Freeze snapshot keyed by slotId; convert legacy positional
-										// arrays against current slot order.
-										next.settings.mixerFrozenInsertEnabled = Array.isArray(full.frozenInsertEnabled)
-											? Object.fromEntries(
-													next.voiceFx.vst3Slots.map((slot, index) => [slot.id, full.frozenInsertEnabled[index] === true]),
-											  )
-											: (full.frozenInsertEnabled ?? null);
+											const presetFrozen = Array.isArray(full.frozenInsertEnabled)
+												? Object.fromEntries(
+														next.voiceFx.vst3Slots.map((slot, index) => [slot.id, full.frozenInsertEnabled[index] === true]),
+													)
+												: (full.frozenInsertEnabled ?? null);
+											applyMinimalFreeze(next, presetFrozen, previouslyDisplayed);
 											if (full.voiceFx != null) {
 												next.voiceFx.bypassed = full.voiceFx.bypassed === true;
-												// Legacy preset Dry/Wet is deleted, never applied.
-												// Insert chain/params are kept; only the
-												// enabled/bypass state per slot is restored.
+												// Legacy presets carry only slot enabled/
+												// bypass state; chain composition and
+												// parameters stay as they are.
 												const slotById = new Map<string, {id: string; enabled: boolean; bypassed: boolean}>(
 													(Array.isArray(full.voiceFx.slots) ? full.voiceFx.slots : []).map(
 														(slot: {id: string; enabled: boolean; bypassed: boolean}) => [slot.id, slot] as const,
@@ -1492,8 +1815,8 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 									setMsg(
 										'mixer',
 										full != null
-											? 'プリセットを読み込みました（バス・ルーティング・フリーズ・バイパス含む）。'
-											: '旧プリセットを読み込みました（ストリップのみ。バス・ルーティング・フリーズ・バイパスは現状保持）。',
+											? '旧プリセットを読み込みました（表示中の最小構成のみ。追加入力割当・固定チェーン構成は現状保持、非表示の旧構成も保持）。'
+											: '旧プリセットを読み込みました（表示中ストリップのみ。バス・ルーティング・フリーズ・バイパスと非表示の旧構成は現状保持）。',
 									);
 								} catch {
 									setMsg('mixer', 'プリセットの読み込みに失敗しました。', false);
@@ -1523,7 +1846,7 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 						<>
 							<NumField label="レイテンシ補正 ms（追加入力を遅らせて固定チェーンと揃える追加量）" value={settings.latencyCompensationMs} min={0} max={1000} onChange={(v) => setSetting('latencyCompensationMs', v)} />
 							<div className={styles.row}>
-								<Btn onClick={() => void resetSettings()}>送信・マスター・表示設定を初期化</Btn>
+								<Btn onClick={() => void resetSettings()}>レイテンシ補正・表示設定を初期化</Btn>
 							</div>
 						</>
 					)}
