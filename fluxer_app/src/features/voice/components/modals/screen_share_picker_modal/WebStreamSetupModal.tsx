@@ -131,6 +131,7 @@ export const WebStreamSetupModal = observer(() => {
 	const supportsAudio = supportsDesktopScreenShareAudioCapture();
 	const [shareAudio, setShareAudio] = useState(true);
 	const [starting, setStarting] = useState(false);
+	const [startError, setStartError] = useState<string | null>(null);
 	const quality: ScreenShareQualityInput = {
 		mode: VoiceSettings.getStreamingMode(),
 		storedResolution: VoiceSettings.getScreenshareResolution(),
@@ -196,13 +197,23 @@ export const WebStreamSetupModal = observer(() => {
 	const handleStream = useCallback(async () => {
 		if (starting) return;
 		setStarting(true);
+		setStartError(null);
 		try {
 			const started = await startConfiguredDisplayScreenShare(null, {
 				includeAudio: supportsAudio && shareAudio ? undefined : false,
 			});
-			if (started) ModalCommands.pop();
+			if (started) {
+				ModalCommands.pop();
+			} else {
+				setStartError('共有を開始できませんでした。もう一度お試しください。');
+			}
 		} catch (error) {
 			logger.warn('Web screen share start failed', {error});
+			setStartError(
+				error instanceof Error && error.message
+					? `共有を開始できませんでした: ${error.message}`
+					: '共有を開始できませんでした。もう一度お試しください。',
+			);
 		} finally {
 			setStarting(false);
 		}
@@ -303,7 +314,7 @@ export const WebStreamSetupModal = observer(() => {
 						aria-live="polite"
 						data-flx="voice.web-stream-setup-modal.summary-details"
 					>
-						{summary}
+						{startError ?? summary}
 					</div>
 				</div>
 				<Button
