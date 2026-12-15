@@ -101,3 +101,32 @@ an X11 window, so on Wayland they need XWayland (`DISPLAY` set);
 audio processing works without an editor. Drag-region share is not
 offered on Wayland (the portal owns source selection); use the
 system picker for screen/window share there.
+
+## Linux startup, sandbox and minimum environment
+
+Linux builds are produced on ubuntu-24.04, so the minimum environment
+is raised to Ubuntu 24.04 LTS equivalent (glibc floor from the build
+environment). Running on older distributions is not verified; do not
+assume it works there.
+
+Portable startup on Ubuntu 24.04 is not yet guaranteed with respect to
+the Chromium sandbox. Whether `--no-sandbox` is required is **not**
+determined here; do not treat it as a required or recommended flag.
+If the app does not start:
+
+1. Launch it from a terminal and keep the exact error output.
+2. Check that the extracted folder and its `data/` directory are
+   writable, and that you are on Ubuntu 24.04 LTS equivalent or newer.
+3. Check whether your system restricts unprivileged user namespaces
+   (a common cause of Chromium sandbox startup failures) and report
+   the error text rather than silently changing system settings.
+4. Only as a diagnostic, you may try starting once with `--no-sandbox`
+   to see whether the sandbox is the cause. This disables a security
+   boundary, so do not keep using it as the normal launch method, and
+   report the result.
+
+Known Linux limitations: plug-in editor always-on-top and position
+restore are shown in the UI but do not take effect on Linux yet.
+The bundled Electron is the stock Electron build. The Linux ZIP is
+currently about 861 MB and contains duplicated content; this is a
+known unresolved issue, not a requirement.
