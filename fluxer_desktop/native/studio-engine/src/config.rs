@@ -9,6 +9,16 @@ use crate::dsp::{
 };
 use serde_json::Value;
 
+/// Display name of the one stereo Bus, mirroring
+/// STEREO_BUS_DISPLAY_NAME in
+/// fluxer_common/js/fluxer-desktop-ipc/src/DesktopLabels.ts
+/// (the single source of truth shared by frontend and
+/// backend; this engine cannot import TS, so the literal is
+/// mirrored here and the two must move together). Engine log /
+/// diagnostic / error text that names the Bus uses this value,
+/// never a saved bus name. Internal ids are unchanged.
+pub const STEREO_BUS_DISPLAY_NAME: &str = "Bus1";
+
 #[derive(Clone, Debug)]
 pub struct SlotConfig {
     pub id: String,
@@ -202,6 +212,9 @@ impl RouteConfig {
 #[derive(Clone, Debug)]
 pub struct BusConfig {
     pub id: String,
+    /// Unified display name (STEREO_BUS_DISPLAY_NAME), whatever
+    /// name the saved profile carries; for log/diagnostic text.
+    pub display_name: &'static str,
     pub strip: Strip,
 }
 
@@ -828,8 +841,11 @@ impl EngineConfig {
                 (
                     CaptureInputConfig {
                         source_id: "input-1".to_string(),
-                        input_kind: "wasapi-loopback".to_string(),
-                        input_group: Some("render-loopback".to_string()),
+                        // Unassigned: inventing render-loopback
+                        // with no device opened the default
+                        // output loopback from the start.
+                        input_kind: String::new(),
+                        input_group: None,
                         device_id: None,
                         target_process_id: None,
                         target_process_name: None,
@@ -878,7 +894,11 @@ impl EngineConfig {
         if bus_strip.pan_right.is_none() {
             bus_strip.pan_right = Some(1.0);
         }
-        config.buses = vec![BusConfig { id: bus_id.clone(), strip: bus_strip }];
+        config.buses = vec![BusConfig {
+            id: bus_id.clone(),
+            display_name: STEREO_BUS_DISPLAY_NAME,
+            strip: bus_strip,
+        }];
 
         // Fixed strip: track-off and dual pan are not displayed
         // for the fixed track, so they cannot silence or
@@ -938,9 +958,11 @@ impl EngineConfig {
                 .mixer_inputs
                 .first()
                 .filter(|input| {
-                    input.device_id.is_some()
+                    // Explicit selection only: an unassigned
+                    // input (kind notation, no device) must
+                    // not designate the default output.
+                    input.device_id.as_deref().is_some_and(|id| !id.is_empty())
                         || input.target_process_id.is_some()
-                        || input.input_kind == "wasapi-loopback"
                 })
                 .cloned()
                 .map(|mut input| {
@@ -1650,6 +1672,18 @@ impl EngineConfig {
             return false;
         }
         if self.node_strip(source_id).is_some_and(|strip| strip.inactive) {
+            return false;
+        }
+        // Unassigned additional input captures nothing: a
+        // selection with no device and no target app is not
+        // the default endpoint (render loopback with
+        // device_id=None would open the default output).
+        let assigned = self.mixer_inputs.iter().any(|input| {
+            input.source_id == source_id
+                && (input.device_id.as_deref().is_some_and(|id| !id.is_empty())
+                    || input.target_process_id.is_some())
+        });
+        if !assigned {
             return false;
         }
         if activity.studio_ui_visible || activity.mic_test_monitor {
@@ -2870,6 +2904,23 @@ mod tests {
     }
 
     #[test]
+    fn unassigned_additional_input_captures_nothing() {
+        // Fresh profile: synthesized In1 is unassigned (no
+        // device/kind/group) and captures nothing even with
+        // the mixer UI visible or a saved main route -- it
+        // must not open the default output loopback.
+        let ui = Activity { in_call: true, studio_ui_visible: true, mic_test_monitor: true, ..Default::default() };
+        let config = EngineConfig::from_profile(&json!({}));
+        assert!(!config.mixer_input_capture_needed(&ui, "input-1"));
+        assert!(!config.any_mixer_input_capture_needed(&ui));
+        let config = EngineConfig::from_profile(&json!({
+            "sources": [{"id":"input-1","kind":"mixer-input","inputKind":"wasapi-loopback","inputGroup":"render-loopback","deviceId":null}],
+            "routes": [{"fromId":"input-1","toId":"master-in","enabled":true,"mainOutput":true}]
+        }));
+        assert!(!config.mixer_input_capture_needed(&ui, "input-1"));
+    }
+
+    #[test]
     fn capture_need_follows_routing_and_track_off() {
         let call = Activity { in_call: true, ..Default::default() };
         // Saved routes are empty: canonical fixed->Master and
@@ -3141,6 +3192,10 @@ mod tests {
         assert_eq!(config.strips.len(), 2);
         assert_eq!(config.buses.len(), 1);
         assert_eq!(config.bus_id.as_deref(), Some("bus-a"));
+        // Unified display notation, whatever the saved name/id:
+        // mirrors STEREO_BUS_DISPLAY_NAME in DesktopLabels.ts.
+        assert_eq!(config.buses[0].display_name, "Bus1");
+        assert_eq!(STEREO_BUS_DISPLAY_NAME, "Bus1");
         assert_eq!(config.buses[0].strip.pan, 0.0, "legacy single pan normalized");
         // Node chains: additional (input-2) + Bus (bus-a) only.
         let chain_ids: Vec<&str> = config.node_slots.iter().map(|(id, _)| id.as_str()).collect();
