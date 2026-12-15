@@ -23,6 +23,7 @@ import {
 	type AudioShareOutputSelection,
 } from '@app/features/voice/components/mixer/AudioShareOutput';
 import {isIoDetectErrorResponse} from '@app/features/voice/components/mixer/MasterIoDetect';
+import {enumerateShareInputs} from '@app/features/voice/studio/ShareInputsEnumeration';
 import {useEffect, useState} from 'react';
 
 export type {AudioShareOutputCandidate, AudioShareOutputSelection};
@@ -42,31 +43,23 @@ export function useAudioShareOutputCandidates(
 	useEffect(() => {
 		if (!enabled) return;
 		let cancelled = false;
-		const api = (window as unknown as {fluxerStudio?: {listShareInputs?: () => Promise<unknown>}})
-			.fluxerStudio;
-		if (api == null || typeof api.listShareInputs !== 'function') {
-			// Retain the previous enumeration: a missing bridge on a
-			// re-open must not wipe a working candidate list.
-			setCandidates((previous) => previous ?? []);
-			return;
-		}
-		void api
-			.listShareInputs()
-			.then((raw) => {
-				if (cancelled) return;
-				const next = audioShareOutputCandidates(raw);
-				// IO-detect failure (error response, empty payload)
-				// retains the previous candidates instead of
-				// replacing them with an empty list.
-				if (isIoDetectErrorResponse(raw, next.length)) {
-					setCandidates((previous) => previous ?? []);
-					return;
-				}
-				setCandidates(next);
-			})
-			.catch(() => {
-				if (!cancelled) setCandidates((previous) => previous ?? []);
-			});
+		// Enumeration is owned by ShareInputsEnumeration
+		// (single-flight shared with the strip selectors and mic
+		// sync). This surface never displays the enumeration
+		// error itself — the mixer Master I/O detect line is the
+		// one display owner — it only retains previous candidates.
+		void enumerateShareInputs().then(({raw}) => {
+			if (cancelled) return;
+			const next = audioShareOutputCandidates(raw);
+			// IO-detect failure (error response, empty payload)
+			// retains the previous candidates instead of
+			// replacing them with an empty list.
+			if (isIoDetectErrorResponse(raw, next.length)) {
+				setCandidates((previous) => previous ?? []);
+				return;
+			}
+			setCandidates(next);
+		});
 		return () => {
 			cancelled = true;
 		};
