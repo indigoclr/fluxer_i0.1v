@@ -5,6 +5,12 @@ import {
 	type StudioBridgeHandle,
 	type StudioBridgeSettings,
 } from '@app/features/voice/studio/StudioPcmBridge';
+import {ensureFixedTrackInputVolumeMigrated} from '@app/features/voice/studio/FixedInputVolume';
+import {
+	getStandardMicSyncState,
+	onStandardMicSyncChange,
+	verifyStandardMicSync,
+} from '@app/features/voice/studio/MicDeviceSync';
 import {ensureStudioLocalMonitor} from '@app/features/voice/studio/StudioLocalMonitor';
 import {
 	resolveStudioSendMode,
@@ -204,6 +210,20 @@ async function publishSendMode(wanted: boolean, reason: string): Promise<void> {
 
 async function activateStudioVoice(started: StudioBridgeHandle, gen: number): Promise<void> {
 	if (handle !== started || gen !== generation) return;
+	if (latestState?.settings.fixedInputError != null) {
+		masterReady = false;
+		unavailableReason = 'fixed-input-capture-failed';
+		started.setSendActive(false);
+		await publishSendMode(true, unavailableReason);
+		return;
+	}
+	if (getStandardMicSyncState().unresolved) {
+		masterReady = false;
+		unavailableReason = 'standard-mic-unresolved';
+		started.setSendActive(false);
+		await publishSendMode(true, unavailableReason);
+		return;
+	}
 	masterReady = true;
 	unavailableReason = started.voiceSend;
 	// Listeners (media adapter) unpublish the standard mic
@@ -216,6 +236,35 @@ async function activateStudioVoice(started: StudioBridgeHandle, gen: number): Pr
 }
 
 function watchVoicePcm(started: StudioBridgeHandle, gen: number): void {
+	// Mid-call watchdog: PCM cessation or a fixed-input capture
+	// failure deactivates Master and shows explicit no-send;
+	// recovery (fresh PCM, error cleared) reactivates it. The
+	// standard mic is never substituted.
+	const watchdog = setInterval(() => {
+		if (handle !== started || gen !== generation || participant == null) {
+			clearInterval(watchdog);
+			return;
+		}
+		const fixedError = latestState?.settings.fixedInputError ?? null;
+		const pcmFresh = Date.now() - started.lastMasterPcmAtMs() <= 2500;
+		if (fixedError != null || getStandardMicSyncState().unresolved || !pcmFresh) {
+			if (masterReady || voiceSendState.mode === 'master') {
+				masterReady = false;
+				unavailableReason =
+					fixedError != null
+						? 'fixed-input-capture-failed'
+						: getStandardMicSyncState().unresolved
+							? 'standard-mic-unresolved'
+							: 'studio-pcm-stopped';
+				started.setSendActive(false);
+				void publishSendMode(true, unavailableReason);
+			}
+			return;
+		}
+		if (!masterReady && started.publishMaster) {
+			void activateStudioVoice(started, gen);
+		}
+	}, 500);
 	let timedOut = false;
 	const timer = setTimeout(() => {
 		timedOut = true;
@@ -306,6 +355,15 @@ async function stopCurrentHandle(gen: number): Promise<boolean> {
 async function reconcileNow(): Promise<void> {
 	const state = latestState;
 	const gen = generation;
+	if (VOICE_SEND_GATE >= 1 && participant != null && state != null) {
+		// One-time legacy input-volume fold and standard-device
+		// verification land before Master can publish, so the
+		// first audible frame already uses the unified state
+		// and the selected device.
+		await ensureFixedTrackInputVolumeMigrated().catch(() => null);
+		await verifyStandardMicSync().catch(() => getStandardMicSyncState());
+		if (gen !== generation) return;
+	}
 	const voiceWanted = participant != null;
 	const wantBridge = voiceWanted && bridgeWanted(state);
 	if (!wantBridge || state == null || participant == null) {
@@ -322,15 +380,48 @@ async function reconcileNow(): Promise<void> {
 		await publishSendMode(voiceWanted, unavailableReason);
 		return;
 	}
-	const key = bridgeKey(state);
+	const effectiveSettings: StudioBridgeSettings =
+		VOICE_SEND_GATE >= 1 && getStandardMicSyncState().unresolved
+			? {...state.settings, masterRouted: false}
+			: state.settings;
+	const key = bridgeKey({...state, settings: effectiveSettings});
 	if (handle != null && handleKey === key && handleParticipant === participant) {
 		clearStartRetry();
 		startRetryAttempts = 0;
-		// Re-assert send activation on the surviving handle:
-		// active only in Master mode. Gate 0 share-only handles
-		// have no Master track to activate.
-		handle.setSendActive(voiceSendState.mode === 'master');
-		if (VOICE_SEND_GATE <= 0) await publishSendMode(true, unavailableReason);
+		if (VOICE_SEND_GATE <= 0) {
+			handle.setSendActive(false);
+			await publishSendMode(true, unavailableReason);
+			return;
+		}
+		if (state.settings.fixedInputError != null) {
+			masterReady = false;
+			unavailableReason = 'fixed-input-capture-failed';
+			handle.setSendActive(false);
+			await publishSendMode(true, unavailableReason);
+			return;
+		}
+		if (getStandardMicSyncState().unresolved) {
+			masterReady = false;
+			unavailableReason = 'standard-mic-unresolved';
+			handle.setSendActive(false);
+			await publishSendMode(true, unavailableReason);
+			return;
+		}
+		if (!handle.publishMaster) {
+			masterReady = false;
+			unavailableReason = 'master-not-routed';
+			handle.setSendActive(false);
+			await publishSendMode(true, unavailableReason);
+			return;
+		}
+		if (masterReady) {
+			handle.setSendActive(true);
+		} else if (Date.now() - handle.lastMasterPcmAtMs() <= 2500 && handle.lastMasterPcmAtMs() > 0) {
+			await activateStudioVoice(handle, gen);
+		} else {
+			handle.setSendActive(false);
+			await publishSendMode(true, unavailableReason);
+		}
 		return;
 	}
 	if (handle != null) {
@@ -343,13 +434,19 @@ async function reconcileNow(): Promise<void> {
 	}
 	const target = participant;
 	try {
-		const started = await startStudioPcmBridge(target, state.settings);
+		const started = await startStudioPcmBridge(target, effectiveSettings);
 		const stillWanted =
 			gen === generation &&
 			participant === target &&
 			bridgeWanted(latestState) &&
 			latestState != null &&
-			bridgeKey(latestState) === key;
+			bridgeKey({
+				...latestState,
+				settings:
+					VOICE_SEND_GATE >= 1 && getStandardMicSyncState().unresolved
+						? {...latestState.settings, masterRouted: false}
+						: latestState.settings,
+			}) === key;
 		if (!stillWanted) {
 			// A newer desired state arrived while starting. Stop
 			// this one first; if that fails keep it registered so
@@ -393,9 +490,17 @@ async function reconcileNow(): Promise<void> {
 			// until routing is fixed. An audio-share track may
 			// still be publishing.
 			masterReady = false;
-			unavailableReason = 'master-not-routed';
+			unavailableReason = getStandardMicSyncState().unresolved
+				? 'standard-mic-unresolved'
+				: 'master-not-routed';
 			await publishSendMode(true, unavailableReason);
 			return;
+		}
+		if (state.settings.fixedInputError != null) {
+			masterReady = false;
+			unavailableReason = 'fixed-input-capture-failed';
+			started.setSendActive(false);
+			await publishSendMode(true, unavailableReason);
 		}
 		watchVoicePcm(started, gen);
 	} catch (error) {
@@ -478,3 +583,10 @@ export function notifyStudioRoomDisconnected(): void {
 // mixer/Monitor surface is not displayed or wired to the
 // standard send; subscribing itself is free.
 ensureStudioLocalMonitor();
+
+// Standard-device resolution changes (settings/menu selection)
+// re-reconcile the bridge: unresolved stops Master, resolved
+// republishes it. No raw-microphone substitution either way.
+onStandardMicSyncChange(() => {
+	if (participant != null && latestState != null) void reconcile(latestState);
+});
