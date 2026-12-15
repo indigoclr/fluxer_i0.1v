@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! VST3 hosting interface. Real implementation is Windows-only
-//! (vst3_windows.rs, raw COM against the plugin DLL); other platforms
-//! report unsupported and every slot is dry-bypassed. Crash isolation is
+//! VST3 hosting interface. Windows uses vst3_windows.rs (raw COM
+//! against the plugin DLL); Linux uses vst3_linux.rs (dlopen + X11
+//! editor). Other platforms report unsupported; a failed slot makes
+//! only its track silent (no dry pass). Crash isolation is
 //! process-level: this engine is a separate process from Electron, and
 //! scanning runs in a throwaway `studio-engine scan <path>` process.
 
@@ -11,17 +12,28 @@ pub struct LoadedPlugin {
     pub latency_samples: u32,
     #[cfg(windows)]
     pub inner: crate::vst3_windows::WindowsPlugin,
+    #[cfg(target_os = "linux")]
+    pub inner: crate::vst3_linux::LinuxPlugin,
 }
 
 impl LoadedPlugin {
+    #[cfg(all(test, not(windows)))]
+    pub fn dummy_for_test() -> Self {
+        LoadedPlugin {
+            latency_samples: 0,
+            #[cfg(target_os = "linux")]
+            inner: crate::vst3_linux::LinuxPlugin::dummy_for_test(),
+        }
+    }
+
     /// Process interleaved stereo in place. Returns false on failure
     /// (caller bypasses the slot; audio keeps flowing dry).
     pub fn process(&mut self, interleaved_stereo: &mut [f32]) -> bool {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         {
             self.inner.process(interleaved_stereo)
         }
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "linux")))]
         {
             let _ = interleaved_stereo;
             false
@@ -31,11 +43,11 @@ impl LoadedPlugin {
     /// Some(samples) when the plugin reported a latency change
     /// (restartComponent / kLatencyChanged) since the last poll.
     pub fn poll_latency_change(&mut self) -> Option<u32> {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         {
             self.inner.poll_latency_change()
         }
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "linux")))]
         {
             None
         }
@@ -46,7 +58,14 @@ impl LoadedPlugin {
         {
             self.inner.open_editor(always_on_top, position)
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "linux")]
+        {
+            // Linux editor: X11 window; always-on-top/position are
+            // not yet applied by the X11 host (documented gap).
+            let _ = (always_on_top, position);
+            self.inner.open_editor()
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
         {
             let _ = (always_on_top, position);
             Err("VST3 editor unsupported on this platform".into())
@@ -55,17 +74,17 @@ impl LoadedPlugin {
     /// Editor window open or being created: keep this slot loaded
     /// across idle rebuilds instead of dropping its editor.
     pub fn has_editor(&self) -> bool {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         {
             self.inner.has_editor()
         }
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "linux")))]
         {
             false
         }
     }
     pub fn close_editor(&mut self) {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         self.inner.close_editor();
     }
     /// True when an endEdit arrived since the last state capture
@@ -100,10 +119,14 @@ pub fn load_plugin(slot: &SlotConfig) -> Result<LoadedPlugin, String> {
     {
         crate::vst3_windows::load_plugin(slot)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        crate::vst3_linux::load_plugin(slot)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = slot;
-        Err("VST3 hosting unsupported on this platform (Windows engine)".into())
+        Err("VST3 hosting unsupported on this platform".into())
     }
 }
 
@@ -114,10 +137,14 @@ pub fn scan_plugin(path: &str) -> Result<serde_json::Value, String> {
     {
         crate::vst3_windows::scan_plugin(path)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        crate::vst3_linux::scan_plugin(path)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = path;
-        Err("VST3 scan unsupported on this platform (Windows engine)".into())
+        Err("VST3 scan unsupported on this platform".into())
     }
 }
 
