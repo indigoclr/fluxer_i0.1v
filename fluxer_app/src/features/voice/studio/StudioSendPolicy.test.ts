@@ -20,8 +20,8 @@ describe('resolveStudioSendMode', () => {
 		expect(resolveStudioSendMode({wanted: true, masterReady: true, gate: 0})).toBe('standard');
 		expect(standardMicMayPublish('standard')).toBe(true);
 	});
-	it('production Gate 2 sends Master only, never the standard mic in parallel', () => {
-		expect(VOICE_SEND_GATE).toBe(2);
+	it('production Gate 3 sends Master only, never the standard mic in parallel', () => {
+		expect(VOICE_SEND_GATE).toBe(3);
 		expect(resolveStudioSendMode({wanted: true, masterReady: true})).toBe('master');
 		expect(resolveStudioSendMode({wanted: true, masterReady: false})).toBe('unavailable');
 		expect(standardMicMayPublish('master')).toBe(false);
@@ -49,11 +49,11 @@ describe('gate display scope: unusable functions are not displayed', () => {
 		expect(isStandardInputVolumeUiVisible(0)).toBe(false);
 		expect(isDirectAudioShareUiVisible(0)).toBe(true);
 	});
-	it('production Gate 2 shows minimal routing, plugins/Discord send still hidden', () => {
+	it('production Gate 3 shows routing and plugins, Discord send still hidden', () => {
 		expect(isStudioMixerUiVisible()).toBe(true);
 		expect(isStandardInputVolumeUiVisible()).toBe(true);
 		expect(isStudioRoutingUiVisible()).toBe(true);
-		expect(isStudioPluginUiVisible()).toBe(false);
+		expect(isStudioPluginUiVisible()).toBe(true);
 		expect(isDiscordVoiceSendUiVisible()).toBe(false);
 		expect(isDirectAudioShareUiVisible()).toBe(true);
 	});
@@ -70,14 +70,14 @@ describe('gate display scope: unusable functions are not displayed', () => {
 		for (const sectionId of ['studio-mixer-inputs', 'studio-vst3', 'studio-mixer', 'studio-tracks', 'studio-test']) {
 			expect(isStudioSettingsSectionVisible(sectionId, 0)).toBe(false);
 		}
-		// Gate 2: mixer-input section returns; plugin sections
-		// and manual test stay hidden.
-		for (const sectionId of ['studio-vst3', 'studio-mixer', 'studio-test']) {
-			expect(isStudioSettingsSectionVisible(sectionId)).toBe(false);
-		}
-		for (const sectionId of ['studio-mixer-inputs', 'studio-tracks', 'studio-discord', 'studio-screen-share', 'studio-low-spec']) {
+		// Gate 3: plugin loading and mixer sections return;
+		// manual test stays hidden.
+		expect(isStudioSettingsSectionVisible('studio-test')).toBe(false);
+		for (const sectionId of ['studio-mixer-inputs', 'studio-vst3', 'studio-mixer', 'studio-tracks', 'studio-discord', 'studio-screen-share', 'studio-low-spec']) {
 			expect(isStudioSettingsSectionVisible(sectionId)).toBe(true);
 		}
+		expect(isStudioSettingsSectionVisible('studio-vst3', 2)).toBe(false);
+		expect(isStudioSettingsSectionVisible('studio-mixer', 2)).toBe(false);
 		expect(isKeybindActionVisible('studio_toggle_mixer', 0)).toBe(false);
 		expect(isKeybindActionVisible('studio_toggle_mixer')).toBe(true);
 		expect(isKeybindActionVisible('studio_mixer_track_rename')).toBe(true);
@@ -87,7 +87,8 @@ describe('gate display scope: unusable functions are not displayed', () => {
 		expect(isKeybindActionVisible('studio_mixer_assign_scope')).toBe(true);
 		expect(isKeybindActionVisible('studio_mixer_solo_safe')).toBe(true);
 		expect(isKeybindActionVisible('studio_mixer_assign_scope', 1)).toBe(false);
-		expect(isKeybindActionVisible('studio_mixer_insert_open')).toBe(false);
+		expect(isKeybindActionVisible('studio_mixer_insert_open')).toBe(true);
+		expect(isKeybindActionVisible('studio_mixer_insert_open', 2)).toBe(false);
 		expect(isKeybindActionVisible('studio_mixer_insert_open', 3)).toBe(true);
 		expect(isKeybindActionVisible('studio_open_settings')).toBe(true);
 	});
