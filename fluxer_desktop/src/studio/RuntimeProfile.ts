@@ -29,10 +29,14 @@ import {
  *
  * Gate 3 wires the plugin chains of exactly those three tracks
  * (fixed voiceFx slots, additional strip inserts, Bus inserts)
- * plus latency compensation and insert freeze. Master inserts,
- * Master gain/mute/Solo Safe and Discord send gain still cannot
- * affect the audible result: Master is meter-only and Discord
- * send returns at Gate 4. Saved extra tracks/buses/routes and
+ * plus latency compensation and insert freeze. Gate 4 keeps
+ * exactly that minimal graph and returns Discord voice send
+ * from the same Master OUT; only then may the displayed
+ * Discord send gain (applied in main after Master OUT plus
+ * direct audio share) shape the Discord copy. Master inserts
+ * and Master gain/mute/Solo Safe still cannot affect the
+ * audible result: Master is meter-only. Saved extra
+ * tracks/buses/routes and
  * their inserts stay preserved but unrouted. The renderer
  * applies the identical selection for display
  * (MinimalMixer.ts); the two must move together.
@@ -198,7 +202,7 @@ export function projectRuntimeProfile(
 	profile: StudioProfile,
 	gate: number = VOICE_SEND_GATE,
 ): StudioProfile {
-	if (gate !== 1 && gate !== 2 && gate !== 3) return profile;
+	if (gate !== 1 && gate !== 2 && gate !== 3 && gate !== 4) return profile;
 	const fixed = fixedTrack(profile);
 	const fixedMain: Route = {
 		id: 'route-mic-master',
@@ -223,7 +227,10 @@ export function projectRuntimeProfile(
 		// Master inserts are preserved in the profile, never
 		// displayed and never routed.
 		masterInserts: [],
-		discord: {...profile.discord, gainDb: 0},
+		discord: {
+			...profile.discord,
+			gainDb: gate >= 4 ? Math.max(-60, Math.min(12, profile.discord.gainDb || 0)) : 0,
+		},
 		settings: neutralSettings(profile, gate),
 	};
 	if (gate === 1) {
@@ -242,7 +249,7 @@ export function projectRuntimeProfile(
 			routes,
 		};
 	}
-	// Gate 2/3 minimal configuration. Selection mirrors the
+	// Gate 2/3/4 minimal configuration. Selection mirrors the
 	// renderer display (MinimalMixer.ts): first mixer-input
 	// strip is the additional track, first bus is the stereo
 	// Bus; defaults are synthesized when absent so the engine
