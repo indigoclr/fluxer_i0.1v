@@ -189,6 +189,7 @@ interface EngineStatus {
 	silenceWarning: {source: string; silent: boolean; message: string} | null;
 	silenceWarnings?: Array<{source: string; silent: boolean; message: string}>;
 	slotFaults?: Array<{slotId: string; reason: string}>;
+	loadingSlotIds?: Array<string>;
 	latency: {
 		totalMs: number;
 		path?: {
@@ -201,7 +202,7 @@ interface EngineStatus {
 			estimatedLiveMs: number;
 			estimatedVoiceMs: number;
 		} | null;
-		slots?: Array<{slotId: string; latencySamples: number; failed: boolean}>;
+		slots?: Array<{slotId: string; latencySamples: number; failed: boolean; loading?: boolean}>;
 	} | null;
 	lastError: string | null;
 	fixedInputError?: string | null;
@@ -877,6 +878,7 @@ function StudioMixerPanel() {
 					next.lastError, next.silenceWarning?.silent, next.silenceWarning?.message,
 					(next.silenceWarnings ?? []).map((w) => `${w.source}:${w.message}`).join(','),
 					(next.slotFaults ?? []).map((f) => `${f.slotId}:${f.reason}`).join(','),
+					(next.loadingSlotIds ?? []).join(','),
 					next.latency == null ? '' : [next.latency.path?.estimatedLiveMs ?? next.latency.totalMs, next.latency.totalMs, next.latency.path?.compensationMs ?? 0, next.levels?.captureRingMs ?? -1, next.levels?.tickLateMs ?? -1].map((v) => Math.round(v * 10)).join(','),
 					(next.activeSources ?? []).join(','),
 				].join('|');
@@ -1026,7 +1028,7 @@ function StudioMixerPanel() {
 					const gain = additionalSelfCaptureGain(selection);
 					return gain == null
 						? ''
-						: `${selection.additionalSource.name}|${selection.additionalOutput}|${selection.bus.name}|${gain.savedDb.toFixed(2)}`;
+						: `${selection.additionalSource.name}|${selection.additionalOutput}|${selection.bus.name}|${gain.savedDb.toFixed(2)}|${gain.externalGuarded ? 1 : 0}`;
 				})();
 	const loopWarnings = useMemo<Array<string>>(() => {
 		if (minimalProfile == null) return [];
@@ -1054,7 +1056,7 @@ function StudioMixerPanel() {
 			const gain = additionalSelfCaptureGain(selection);
 			if (gain != null) {
 				warnings.push(
-					`自己キャプチャ循環: 出力ループバック → ${selection.additionalSource.name} → ${selection.additionalOutput === 'bus' ? `${selection.bus.name} → ` : ''}Master OUT → 自再生。実効ゲイン上限${gain.capDb}dB（現在 ${formatDb(gain.effectiveDb)}、保存値 ${formatDb(gain.savedDb)}）。割当は保持。追加入力のMボタンでワンクリックミュート。`,
+					`自己キャプチャ循環: 出力ループバック → ${selection.additionalSource.name} → ${selection.additionalOutput === 'bus' ? `${selection.bus.name} → ` : ''}Master OUT → 自再生。実効ゲイン上限${gain.capDb}dB（現在 ${formatDb(gain.effectiveDb)}、保存値 ${formatDb(gain.savedDb)}${gain.externalGuarded ? '、外部VST3内部ゲインはチェーン出力で実測制限' : ''}）。割当は保持。追加入力のMボタンでワンクリックミュート。`,
 				);
 			}
 		}
@@ -1213,7 +1215,7 @@ function StudioMixerPanel() {
 						levels={levels}
 						engineRunning={status == null ? null : status.running}
 						silenceSilent={status?.silenceWarning?.silent === true}
-						latency={status?.latency == null && (status?.slotFaults?.length ?? 0) === 0 ? null : {
+						latency={status?.latency == null && (status?.slotFaults?.length ?? 0) === 0 && (status?.loadingSlotIds?.length ?? 0) === 0 ? null : {
 							estimatedMs: status?.latency?.path?.estimatedLiveMs ?? status?.latency?.totalMs ?? null,
 							pluginMs: status?.latency?.path?.pluginMs ?? status?.latency?.totalMs ?? null,
 							compensationMs: status?.latency?.path?.compensationMs ?? null,
@@ -1226,14 +1228,21 @@ function StudioMixerPanel() {
 							// slot face shows ! + its specific reason.
 							pluginSlots: (() => {
 								const faults = new Map((status?.slotFaults ?? []).map((f) => [f.slotId, f.reason]));
+								const loadingIds = new Set(status?.loadingSlotIds ?? []);
 								const slots = (status?.latency?.slots ?? []).map((slot) => ({
 									...slot,
 									failed: slot.failed || faults.has(slot.slotId),
 									reason: faults.get(slot.slotId),
+									loading: slot.loading === true || loadingIds.has(slot.slotId),
 								}));
 								for (const [slotId, reason] of faults) {
 									if (!slots.some((slot) => slot.slotId === slotId)) {
-										slots.push({slotId, latencySamples: 0, failed: true, reason});
+										slots.push({slotId, latencySamples: 0, failed: true, reason, loading: false});
+									}
+								}
+								for (const slotId of loadingIds) {
+									if (!slots.some((slot) => slot.slotId === slotId)) {
+										slots.push({slotId, latencySamples: 0, failed: false, reason: undefined, loading: true});
 									}
 								}
 								return slots;
