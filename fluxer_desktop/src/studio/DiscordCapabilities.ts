@@ -116,6 +116,9 @@ export const DISCORD_CAPABILITY_MATRIX: ReadonlyArray<DiscordCapability> = [
 		remedyJa: 'Botを招待し、対象チャンネルの表示権限を与える。'},
 	{id: 'message-send', labelJa: 'メッセージ送信', klass: 'bot', permission: 'SendMessages', permissions: ['ViewChannel', 'SendMessages'],
 		noteJa: 'Botとして投稿する。', remedyJa: '招待時に「メッセージを送信」を許可する。'},
+	{id: 'message-edit', labelJa: 'メッセージ編集', klass: 'bot',
+		noteJa: 'Bot自身のメッセージだけ編集できる。他人のメッセージは権限があっても編集できない。',
+		remedyJa: '編集はBot自身のメッセージを選んでください。'},
 	{id: 'message-delete', labelJa: 'メッセージ削除', klass: 'bot', permission: 'ManageMessages',
 		noteJa: '自分のメッセージは権限なしで削除可。他人のものはメッセージ管理権限が必要。',
 		remedyJa: 'Discord側でBotのロールに権限を足す。'},
@@ -177,6 +180,20 @@ export const DISCORD_CAPABILITY_MATRIX: ReadonlyArray<DiscordCapability> = [
 		remedyJa: 'Discord側でBotのロールを上げる。'},
 ];
 
+/**
+ * The one missing-permission sentence used on every surface
+ * (capability matrix, context menus, history, voice, actions):
+ * name the permission, then the same remedy. Prefixes name the
+ * blocked feature; the permission claim itself never varies.
+ */
+export function discordMissingPermissionText(
+	missing: ReadonlyArray<DiscordPermissionName>,
+	prefix = '',
+): string {
+	const names = missing.map((name) => DISCORD_PERMISSION_LABELS_JA[name]).join('」「');
+	return `${prefix}Botに権限「${names}」がありません。Discord側でBotのロール／チャンネルの権限上書きに権限を足してください。`;
+}
+
 export interface DiscordCapabilityState extends DiscordCapability {
 	readonly available: boolean;
 	readonly reasonJa: string;
@@ -200,7 +217,7 @@ export function evaluateDiscordCapabilities(
 		return {
 			...capability,
 			available: false,
-			reasonJa: `権限「${missing.map((name) => DISCORD_PERMISSION_LABELS_JA[name]).join('」「')}」がありません。${capability.remedyJa}`,
+			reasonJa: discordMissingPermissionText(missing),
 		};
 	});
 }
