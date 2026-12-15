@@ -106,6 +106,10 @@ export interface StudioBridgeSettings extends StudioMixPublishSettings {
 	/** Audio share: designated output as screen share without
 	 * video, direct, bypassing routing/master/PTT. */
 	readonly audioShare?: StudioAudioShareSettings;
+	/** Screen-share direct audio is live (unmuted): the audio-share
+	 * direct track does not publish alongside it (main suppresses
+	 * its PCM, so it would be a silent coexisting track). */
+	readonly screenShareAudioDirect?: boolean;
 }
 
 export interface StudioTrackPublishPlan {
@@ -138,7 +142,10 @@ export function planStudioTrackPublish(
 ): StudioTrackPublishPlan {
 	const publishMaster = gate > 0 && settings.masterRouted !== false;
 	const outputName = settings.audioShare?.outputName?.trim() ?? '';
-	const publishShareDirect = settings.audioShare?.enabled === true && outputName !== '';
+	const publishShareDirect =
+		settings.audioShare?.enabled === true &&
+		outputName !== '' &&
+		settings.screenShareAudioDirect !== true;
 	return {
 		publishMaster,
 		masterName: 'Master',
