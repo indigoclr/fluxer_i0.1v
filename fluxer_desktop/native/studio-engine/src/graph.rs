@@ -5,14 +5,14 @@
 //! Master) and is evaluated here. A legacy Monitor route is
 //! only the local-playback switch (see config): it carries no
 //! signal, so there is no cue component to evaluate. Signal order
-//! per node: input -> input preamp -> (inserts, Mic only,
-//! applied by the caller before the graph) -> mute/solo ->
-//! fader/pan -> sends (fixed post-fader) -> main output.
-//! Buses are generic: no bus id has a fixed internal meaning or
-//! destination. The one transmitted OUT is Master: routes to
+//! per node: input -> input preamp -> inserts (fixed/additional
+//! applied by the caller before the graph; Bus applied through
+//! the node-process callback after the Bus preamp) ->
+//! mute/solo -> fader/pan -> sends (fixed post-fader) -> main
+//! output. The one transmitted OUT is Master: routes to
 //! MasterIN with no label sum into the single pre-master
-//! component, the caller applies master mute/fader + inserts
-//! A-E once, and Master OUT is one stereo signal (Fluxer single
+//! component; Master is meter-only (no fader, no inserts), and
+//! Master OUT is one stereo signal (Fluxer single
 //! stereo track, Discord, mic test, local Monitor playback).
 //! There is no Voice/Mix split and no Monitor cue mix, so
 //! nothing is heard twice and local listening is Master OUT
@@ -400,6 +400,31 @@ impl MixerGraph {
         suppress_source_ids: &[String],
         output: &mut GraphOutput,
     ) {
+        self.evaluate_into_with_bus_process(
+            config,
+            inputs,
+            preamp_applied,
+            suppress_source_ids,
+            output,
+            &mut |_, _| {},
+        );
+    }
+
+    /// Like `evaluate_into`, plus a Bus insert-chain callback:
+    /// invoked once per bus node after its input sum + preamp
+    /// and before mute/solo/fader/pan, so the fixed send and
+    /// the additional track (output=Bus) both pass the displayed
+    /// Bus chain exactly once. Fixed/additional chains run in
+    /// the caller before the graph.
+    pub fn evaluate_into_with_bus_process(
+        &mut self,
+        config: &EngineConfig,
+        inputs: &HashMap<String, Vec<f32>>,
+        preamp_applied: &[&str],
+        suppress_source_ids: &[String],
+        output: &mut GraphOutput,
+        bus_process: &mut dyn FnMut(&str, &mut [f32]),
+    ) {
         let plan = self.plan_for(config, inputs);
         let routes: &[RouteConfig] = &plan.routes;
         let order: &[String] = &plan.order;
@@ -468,6 +493,9 @@ impl MixerGraph {
             }
             if !preamp_applied.contains(&id.as_str()) {
                 apply_preamp(&mut input, strip.preamp_percent);
+            }
+            if config.buses.iter().any(|bus| bus.id == *id) {
+                bus_process(id, &mut input);
             }
             let main = output.node_outputs.entry(id.clone()).or_insert_with(blank);
             main.resize(BLOCK_FRAMES * 2, 0.0);
@@ -558,6 +586,44 @@ mod tests {
         }));
         let out = MixerGraph::new().evaluate(&cfg, &inputs, &["voice-mic"]);
         assert!((out.master[0] - 0.5 * CENTRE * CENTRE).abs() < 1e-6);
+    }
+
+    #[test]
+    fn fixed_send_passes_bus_chain_once() {
+        // Gate 3: fixed -> Bus send passes the Bus insert chain
+        // (callback halves the block) before Bus fader -> Master;
+        // the fixed direct path does not. Dual pan L100/R100 on
+        // the Bus keeps stereo intact.
+        let cfg = config(json!({
+            "strips": [{"sourceId":"voice-mic","gainDb":0,"muted":false,"preampPercent":100}],
+            "buses": [{"id":"bus-1","gainDb":0,"panLeft":-1,"panRight":1,"preampPercent":100}],
+            "routes": [
+                {"id":"send","fromId":"voice-mic","toId":"bus-1","enabled":true,"gainDb":0,"pan":0},
+                {"id":"out","fromId":"bus-1","toId":"master-in","enabled":true,"gainDb":0,"mainOutput":true}
+            ]
+        }));
+        let mut graph = MixerGraph::new();
+        let inputs = HashMap::from([("voice-mic".to_string(), block(0.5))]);
+        let mut output = GraphOutput::default();
+        let mut calls = 0;
+        graph.evaluate_into_with_bus_process(
+            &cfg,
+            &inputs,
+            &["voice-mic"],
+            &[],
+            &mut output,
+            &mut |bus_id, block| {
+                assert_eq!(bus_id, "bus-1");
+                calls += 1;
+                for sample in block.iter_mut() {
+                    *sample *= 0.5;
+                }
+            },
+        );
+        assert_eq!(calls, 1, "Bus chain runs exactly once per block");
+        // Send pan centre (CENTRE) -> Bus chain x0.5 -> Master.
+        assert!((output.master[0] - 0.5 * CENTRE * 0.5).abs() < 1e-6, "{}", output.master[0]);
+        assert!((output.master[1] - 0.5 * CENTRE * 0.5).abs() < 1e-6);
     }
 
     #[test]
