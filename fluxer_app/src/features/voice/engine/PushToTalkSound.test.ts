@@ -59,11 +59,12 @@ class FakeAudioContext {
 	}
 }
 
-function makePlayer(settings: PushToTalkSoundSettings) {
+function makePlayer(settings: PushToTalkSoundSettings, configureContext?: (context: FakeAudioContext) => void) {
 	const contexts: Array<FakeAudioContext> = [];
 	const player = new PushToTalkSoundPlayer({
 		createContext: () => {
 			const context = new FakeAudioContext();
+			configureContext?.(context);
 			contexts.push(context);
 			return context as unknown as AudioContext;
 		},
@@ -206,6 +207,28 @@ describe('push-to-talk sound', () => {
 		vi.advanceTimersByTime(200);
 		player.play('on');
 		expect(contexts[0].setSinkId).toHaveBeenLastCalledWith('');
+	});
+
+	it('falls back to the default route for a stale sink and retries it after reconnect', async () => {
+		const settings = enabledSettings();
+		settings.outputDeviceId = 'unplugged-1';
+		const notFound = new Error('gone');
+		notFound.name = 'NotFoundError';
+		const {player, contexts} = makePlayer(settings, (context) => {
+			context.setSinkId.mockImplementation(async (sinkId: string) => {
+				if (sinkId === 'unplugged-1') throw notFound;
+			});
+		});
+		// First tone: stored sink refuses, tone sink drops to the
+		// default route (same effective sink as receive/Monitor).
+		player.play('on');
+		await vi.waitFor(() => expect(contexts[0].setSinkId).toHaveBeenLastCalledWith(''));
+		// Device reconnects: the next tone retries the stored
+		// device by itself, without reselection.
+		contexts[0].setSinkId.mockImplementation(async () => undefined);
+		vi.advanceTimersByTime(200);
+		player.play('off');
+		expect(contexts[0].setSinkId).toHaveBeenLastCalledWith('unplugged-1');
 	});
 
 	it('reuses one context and resumes it when suspended', () => {
