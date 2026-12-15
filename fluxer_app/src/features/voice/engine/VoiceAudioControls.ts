@@ -18,11 +18,11 @@ export function isPushToTalkGatedFromAppState(): boolean {
 }
 
 /**
- * Report the post-master PTT gate to the studio engine. PTT is
- * separate from the voice-mic mute gate: while gated, the whole
- * Master OUT (Fluxer Voice+Live and Discord) is silent, not just
- * the voice strip. Discord-only sending reports this on start so
- * it never depends on a Fluxer call having reported first.
+ * Report the post-master PTT gate to the studio engine. Like
+ * call mute it gates the whole Master OUT (Fluxer Master track
+ * and Discord) behind the master stage. Discord-only sending
+ * reports this on start so it never depends on a Fluxer call
+ * having reported first.
  */
 export function reportPushToTalkGateToStudio(): void {
 	try {
@@ -35,7 +35,7 @@ export function reportPushToTalkGateToStudio(): void {
 			?.updateActivity({source: 'voice', pushToTalkGated: isPushToTalkGatedFromAppState()})
 			.catch(() => undefined);
 	} catch {
-		// Desktop bridge absent (web): standard mic only.
+		// Desktop bridge absent (web): no Master; bypass only.
 	}
 }
 
