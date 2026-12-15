@@ -1344,6 +1344,25 @@ describe('quality tiers (low-spec operation)', () => {
 		expect(controller.sample(cool)).toMatchObject({tier: 'high', changed: false});
 	});
 
+	it('locking after automatic degradation restores the ceiling; unlocking resumes auto', () => {
+		const controller = new AutoTierController('high', {pressureSamplesToDegrade: 2, clearSamplesToRecover: 2});
+		const hot = {cpuPercent: 99, memoryPressure01: 0.5, encodeOverload: false};
+		controller.sample(hot);
+		expect(controller.sample(hot)).toMatchObject({tier: 'balanced', changed: true});
+		// Lock after degradation: back to the ceiling immediately,
+		// and pressure no longer moves it.
+		expect(controller.setLocked(true)).toMatchObject({tier: 'high', changed: true});
+		expect(controller.sample(hot)).toMatchObject({tier: 'high', changed: false});
+		expect(controller.sample(hot)).toMatchObject({tier: 'high', changed: false});
+		// Unlock: tier stays at the ceiling, automatic degradation
+		// resumes only after a fresh pressure streak.
+		expect(controller.setLocked(false)).toMatchObject({tier: 'high', changed: false});
+		expect(controller.sample(hot)).toMatchObject({tier: 'high', changed: false});
+		expect(controller.sample(hot)).toMatchObject({tier: 'balanced', changed: true});
+		// Locking again restores again (not a one-shot).
+		expect(controller.setLocked(true)).toMatchObject({tier: 'high', changed: true});
+	});
+
 	it('old profiles gain low-spec defaults through the settings merge', () => {
 		const migrated = migrateStudioProfile({version: 1, settings: {meterFps: 24, musicPreset: false, maxTracks: 2}});
 		expect('meterFps' in migrated.settings).toBe(false);
