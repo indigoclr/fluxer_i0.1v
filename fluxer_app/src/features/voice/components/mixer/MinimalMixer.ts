@@ -23,6 +23,7 @@
  * together so what is displayed is what sounds.
  */
 
+import {canonicalAudioShareOutputKind} from '@app/features/voice/components/mixer/AudioShareOutput';
 import {MASTER_IN_ID} from '@app/features/voice/components/mixer/MixerDestinations';
 
 // Structural profile shapes (subset of ChannelStrip's
@@ -236,10 +237,14 @@ export function applyAdditionalOutput(
 ): void {
 	const mains = routes.filter((route) => route.fromId === additionalId && route.mainOutput === true);
 	if (destId == null) {
-		for (const main of mains) {
+		// OFF keeps exactly one (disabled) main; extras are
+		// demoted+disabled so a saved profile never retains
+		// several main routes that could revive the track.
+		mains.forEach((main, index) => {
+			if (index > 0) main.mainOutput = false;
 			main.enabled = false;
 			main.muted = true;
-		}
+		});
 		return;
 	}
 	const [first, ...extras] = mains;
@@ -462,9 +467,18 @@ export function ensureMinimalMixerEntities(draft: MixerProfileLike): MinimalMixe
  */
 export function additionalSelfCaptures(selection: MinimalMixerSelection): boolean {
 	const source = selection.additionalSource;
+	// Canonical kind+group, same as capture opening: a legacy
+	// group-less 'wasapi-loopback' on a capture endpoint
+	// (Loopback / Stereo Mix / TotalMix name) is capture, not
+	// render, and must not warn/cap as self-capture.
 	const renderLoopback =
-		source.inputGroup === 'render-loopback' ||
-		(source.inputGroup !== 'capture' && source.inputKind === 'wasapi-loopback');
+		canonicalAudioShareOutputKind({
+			group: source.inputGroup,
+			inputKind: source.inputKind,
+			targetProcessId: source.targetProcessId,
+			name: source.name,
+			deviceName: source.deviceName,
+		}).group === 'render-loopback';
 	return (
 		renderLoopback &&
 		source.enabled &&
@@ -483,19 +497,67 @@ export function additionalSelfCaptures(selection: MinimalMixerSelection): boolea
 export const SELF_CAPTURE_GAIN_CAP_DB = -12;
 
 export interface SelfCaptureGain {
-	/** Path gain before the cap: additional preamp + fader
-	 * (+ Bus preamp + fader when routed through the Bus).
-	 * Master is meter-only (0 dB), the minimal main route is
-	 * unity, so neither adds a stage. */
+	/** Path gain before the cap: additional preamp + built-in
+	 * insert gain + fader (+ Bus preamp + built-in insert gain
+	 * + fader when routed through the Bus). Master is meter-only
+	 * (0 dB), the minimal main route is unity, so neither adds
+	 * a stage. External VST3 internal gain is not in the
+	 * profile and is not in this number; the engine bounds it
+	 * dynamically at the chain output (LoopGainGuard), so the
+	 * effective value below still holds with external slots. */
 	savedDb: number;
 	/** Gain actually applied after the feedback cap. */
 	effectiveDb: number;
 	capDb: number;
+	/** An enabled external VST3 slot sits on the loop path: its
+	 * internal gain is measured/limited by the engine guard. */
+	externalGuarded: boolean;
 }
 
 function preampDb(percent: number | undefined): number {
 	const value = percent ?? 100;
 	return value > 0 ? 20 * Math.log10(value / 100) : -60;
+}
+
+/** Worst-case built-in insert gain of one slot, mirroring
+ * config.rs builtin_insert_gain_db: EQ output trim plus every
+ * enabled peaking section's positive gain, compressor makeup,
+ * iLIMIT gain, gate never above unity. External slots add 0
+ * here (guarded dynamically in the engine). */
+export function builtinInsertGainDb(slot: MixerInsertSlotLike): number {
+	if (!slot.enabled || slot.bypassed || slot.builtinKind == null) return 0;
+	const params = slot.builtinParams ?? {};
+	const num = (key: string): number => {
+		const value = params[key];
+		return typeof value === 'number' && Number.isFinite(value) ? value : 0;
+	};
+	switch (slot.builtinKind) {
+		case 'eq': {
+			let total = num('outputTrimDb');
+			for (const section of [1, 2, 3]) {
+				if (params[`section${section}Enabled`] === true && num(`section${section}Type`) === 1) {
+					total += Math.max(0, num(`section${section}GainDb`));
+				}
+			}
+			return total;
+		}
+		case 'compressor':
+			return num('makeupDb');
+		case 'gain':
+			return num('gainDb');
+		case 'gate':
+			return 0;
+	}
+}
+
+function chainInsertGainDb(slots: Array<MixerInsertSlotLike> | undefined): number {
+	return (slots ?? []).reduce((sum, slot) => sum + builtinInsertGainDb(slot), 0);
+}
+
+function chainHasEnabledExternal(slots: Array<MixerInsertSlotLike> | undefined): boolean {
+	return (slots ?? []).some(
+		(slot) => slot.enabled && !slot.bypassed && slot.builtinKind == null && slot.empty !== true,
+	);
 }
 
 /**
@@ -508,13 +570,20 @@ function preampDb(percent: number | undefined): number {
 export function additionalSelfCaptureGain(selection: MinimalMixerSelection): SelfCaptureGain | null {
 	if (!additionalSelfCaptures(selection)) return null;
 	const strip = selection.additionalStrip;
-	let savedDb = preampDb(strip.preampPercent) + strip.gainDb;
+	let savedDb =
+		preampDb(strip.preampPercent) + chainInsertGainDb(strip.inserts) + strip.gainDb;
+	let externalGuarded = chainHasEnabledExternal(strip.inserts);
 	if (selection.additionalOutput === 'bus') {
-		savedDb += preampDb(selection.bus.preampPercent) + selection.bus.gainDb;
+		savedDb +=
+			preampDb(selection.bus.preampPercent) +
+			chainInsertGainDb(selection.bus.inserts) +
+			selection.bus.gainDb;
+		externalGuarded = externalGuarded || chainHasEnabledExternal(selection.bus.inserts);
 	}
 	return {
 		savedDb,
 		effectiveDb: Math.min(savedDb, SELF_CAPTURE_GAIN_CAP_DB),
 		capDb: SELF_CAPTURE_GAIN_CAP_DB,
+		externalGuarded,
 	};
 }
