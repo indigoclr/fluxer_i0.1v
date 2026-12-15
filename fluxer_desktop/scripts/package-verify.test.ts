@@ -196,6 +196,17 @@ describe('package verification (release gate)', () => {
 		fs.mkdirSync(path.join(app, 'data'));
 		fs.writeFileSync(path.join(app, 'data', '.keep'), '');
 		fs.writeFileSync(path.join(app, 'PORTABLE.md'), '# portable\n');
+		fs.writeFileSync(
+			path.join(app, 'BUILD-METADATA.json'),
+			JSON.stringify({
+				schemaVersion: 1,
+				name: 'Fluxer-Portable-win-x64',
+				platform: 'win32',
+				arch: 'x64',
+				sourceSha: 'a'.repeat(40),
+				electron: {kind: 'patched', disclosure: 'The bundled Electron is the patched Electron build.'},
+			}),
+		);
 		expect(() => verifyPackagedAppDir(app, {platform: 'win32', arch: 'x64', portable: true})).not.toThrow();
 		const zipPath = path.join(path.dirname(app), 'Fluxer-Portable-win-x64.zip');
 		execFileSync('python3', [
@@ -225,6 +236,12 @@ describe('package verification (release gate)', () => {
 			`import zipfile\nwith zipfile.ZipFile(${JSON.stringify(badZip)}, 'w') as z: z.writestr('Fluxer.exe', 'x')`,
 		]);
 		expect(() => verifyPortableZip(badZip, {name: 'bad', platform: 'win32', arch: 'x64'})).toThrow(/missing required/);
+		const dupZip = path.join(path.dirname(app), 'dup.zip');
+		execFileSync('python3', [
+			'-c',
+			`import warnings, zipfile\nwarnings.filterwarnings('ignore')\nwith zipfile.ZipFile(${JSON.stringify(dupZip)}, 'w') as z:\n    z.writestr('Fluxer.exe', 'x')\n    z.writestr('Fluxer.exe', 'y')`,
+		]);
+		expect(() => verifyPortableZip(dupZip, {name: 'dup', platform: 'win32', arch: 'x64'})).toThrow(/duplicate entries/);
 	});
 
 	it('reads GLIBC version needs from ELF and enforces the ZIP ceiling', () => {
@@ -240,9 +257,16 @@ describe('package verification (release gate)', () => {
 		fs.writeFileSync(path.join(app, 'fluxer'), elfWithGlibc(['GLIBC_2.39']));
 		fs.writeFileSync(path.join(app, 'resources', 'studio-engine', 'studio-engine'), elfWithGlibc(['GLIBC_2.34']));
 		fs.writeFileSync(path.join(app, 'libexample.so.1'), elfWithGlibc(['GLIBC_2.17']));
+		fs.writeFileSync(path.join(app, 'chrome_crashpad_handler'), elfWithGlibc(['GLIBC_2.39']));
 		const zipPath = path.join(root, 'ok.zip');
 		zipOf(app, zipPath, 'Fluxer-Portable-linux-x64/');
-		expect(verifyPortableZipGlibc(zipPath)).toHaveLength(3);
+		expect(verifyPortableZipGlibc(zipPath)).toHaveLength(4);
+		// An extensionless helper over the ceiling also fails.
+		fs.writeFileSync(path.join(app, 'chrome_crashpad_handler'), elfWithGlibc(['GLIBC_2.40']));
+		const handlerZip = path.join(root, 'handler.zip');
+		zipOf(app, handlerZip, 'Fluxer-Portable-linux-x64/');
+		expect(() => verifyPortableZipGlibc(handlerZip)).toThrow(/chrome_crashpad_handler requires GLIBC_2\.40/);
+		fs.writeFileSync(path.join(app, 'chrome_crashpad_handler'), elfWithGlibc(['GLIBC_2.39']));
 		// One ELF over the Ubuntu 24.04 ceiling fails the whole ZIP.
 		fs.writeFileSync(path.join(app, 'libexample.so.1'), elfWithGlibc(['GLIBC_2.40']));
 		const badZip = path.join(root, 'bad.zip');
@@ -264,6 +288,7 @@ describe('package verification (release gate)', () => {
 		fs.mkdirSync(path.join(app, 'resources', 'studio-engine'), {recursive: true});
 		fs.mkdirSync(path.join(app, 'data'));
 		fs.writeFileSync(path.join(app, 'fluxer'), elfWithGlibc(['GLIBC_2.39']));
+		fs.writeFileSync(path.join(app, 'chrome-sandbox'), elfWithGlibc(['GLIBC_2.34']));
 		fs.writeFileSync(path.join(app, 'resources', 'studio-engine', 'studio-engine'), elfWithGlibc(['GLIBC_2.34']));
 		const packages = [...DISCORD_RUNTIME_PACKAGES, '@snazzah/davey-linux-x64-gnu'];
 		fs.writeFileSync(
@@ -275,7 +300,7 @@ describe('package verification (release gate)', () => {
 		fs.writeFileSync(path.join(app, 'PORTABLE.md'), '# portable\n');
 		const options = {platform: 'linux', arch: 'x64', portable: true};
 		// Missing launcher/profile/startup doc/metadata fails.
-		expect(() => verifyPackagedAppDir(app, options)).toThrow(/fluxer-launcher\.sh/);
+		expect(() => verifyPackagedAppDir(app, options)).toThrow(/BUILD-METADATA\.json|fluxer-launcher\.sh/);
 		const packagingDir = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'packaging', 'linux');
 		for (const file of ['fluxer-launcher.sh', 'fluxer.apparmor.profile', 'LINUX-STARTUP.md']) {
 			fs.copyFileSync(path.join(packagingDir, file), path.join(app, file));
@@ -296,6 +321,8 @@ describe('package verification (release gate)', () => {
 				kind: 'stock',
 				disclosure: 'The bundled Electron is the stock Electron build.',
 			},
+			glibcCeiling: 'GLIBC_2.39',
+			minimumEnvironment: 'Ubuntu 24.04 LTS equivalent',
 		};
 		fs.writeFileSync(path.join(app, 'BUILD-METADATA.json'), JSON.stringify(metadata));
 		expect(() =>
@@ -310,6 +337,9 @@ describe('package verification (release gate)', () => {
 				{platform: 'linux', arch: 'x64'},
 			),
 		).toThrow(/disclose that the bundled Electron is the stock/);
+		for (const file of ['fluxer', 'chrome-sandbox', 'fluxer-launcher.sh', 'resources/studio-engine/studio-engine']) {
+			fs.chmodSync(path.join(app, file), 0o755);
+		}
 		const zipPath = path.join(root, 'Fluxer-Portable-linux-x64.zip');
 		zipOf(app, zipPath, 'Fluxer-Portable-linux-x64/');
 		expect(() =>
@@ -322,6 +352,6 @@ describe('package verification (release gate)', () => {
 				expectedElectronKind: 'stock',
 			}),
 		).not.toThrow();
-		expect(verifyPortableZipGlibc(zipPath)).toHaveLength(2);
+		expect(verifyPortableZipGlibc(zipPath)).toHaveLength(3);
 	});
 });
