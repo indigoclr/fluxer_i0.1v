@@ -21,10 +21,18 @@
 	position: fixed;
 	bottom: 0;
 	inset-inline: 0;
-	/* Above the settings modal layer (--z-index-modal: 10000):
-	   opened while settings are open, the panel must not hide
-	   behind the modal. Popout layer, below its own menus. */
-	z-index: var(--z-index-popout, 15000);
+	/* Below the settings modal layer (--z-index-modal: 10000):
+	   with the mixer open, opening settings must put settings
+	   in front and operable, never covered by this panel. The
+	   51 steps between this panel and the modal hold the call
+	   surface's built-in editor band (modal-51..modal-3), its
+	   popover backdrop (modal-2) and menus (modal-1), so call
+	   editors stay above the panel yet behind settings. Still
+	   above the call/Discord surfaces. The settings-embedded
+	   mixer's popovers/editors are not affected: they portal
+	   to document.body at the popout layer
+	   (ChannelStrip.module.css), above the modal. */
+	z-index: calc(var(--z-index-modal, 10000) - 52);
 	display: flex;
 	flex-direction: column;
 	box-sizing: border-box;
@@ -222,6 +230,17 @@
 	border: none; border-radius: 62.4375rem;
 	background: var(--status-idle, #ffb340); color: #1a1a1a;
 	font: inherit; font-size: 0.75rem; font-weight: 800; cursor: pointer;
+}
+/* Outside click closes the panel warning detail, like every
+   strip popover backdrop; the popover itself sits above it. */
+.warningsBackdrop {
+	position: fixed;
+	inset: var(--window-bar-reserved, 0px) 0 0;
+	z-index: 1099;
+	padding: 0;
+	border: none;
+	background: transparent;
+	cursor: default;
 }
 .warningsPopover {
 	position: absolute; top: 3rem; right: 0.75rem; z-index: 1100;
