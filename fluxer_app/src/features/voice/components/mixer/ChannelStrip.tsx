@@ -2934,9 +2934,11 @@ export function ChannelStrip(props: ChannelStripProps) {
 					<button type="button" className={styles.popoverBackdrop} aria-label="送り先一覧を閉じる" onClick={() => setSendPicker(null)} data-flx="voice.mixer.strip.send-picker-backdrop" />
 					<div className={styles.slotMenu} role="dialog" aria-label="センド送り先一覧" style={{left: sendPicker.x, top: sendPicker.y, width: '16rem'}} onKeyDown={(e) => menuKeyDown(e, () => setSendPicker(null))} data-flx="voice.mixer.strip.send-picker">
 						<div className={styles.popoverTitle}>{sendPicker.replaceRouteId != null ? 'センド送り先を変更' : 'センド送り先（新規は -∞）'}</div>
-						{sendPicker.replaceRouteId != null && <button type="button" className={clsx(styles.menuItem, styles.menuItemDanger)} onClick={() => {props.onDeleteSend?.(sendPicker.replaceRouteId as string); setSendPicker(null);}} data-flx="voice.mixer.strip.no-send">No Send</button>}
+						{sendPicker.replaceRouteId != null && props.onDeleteSend != null && <button type="button" className={clsx(styles.menuItem, styles.menuItemDanger)} onClick={() => {props.onDeleteSend?.(sendPicker.replaceRouteId as string); setSendPicker(null);}} data-flx="voice.mixer.strip.no-send">No Send</button>}
 						{props.sendDestinations.length === 0 && <p className={styles.stateLine}>—</p>}
-						{props.sendDestinations.map((dest) => (
+						{props.sendDestinations
+							.filter(() => sendPicker.replaceRouteId == null ? props.onAddSend != null : props.onReplaceSend != null)
+							.map((dest) => (
 							<button key={dest.id} type="button" className={styles.menuItem} disabled={dest.disabled} title={dest.loopPath != null ? `フィードバック循環: ${dest.loopPath}（割当保持・実効ゲイン上限${FEEDBACK_LOOP_GAIN_CAP_DB}dB）` : dest.reason === 'exists' ? '設定済み' : dest.name} onClick={(e) => {if (sendPicker.replaceRouteId != null) props.onReplaceSend?.(sendPicker.replaceRouteId, dest.id); else props.onAddSend?.(dest.id, e.altKey ? (e.shiftKey ? 'selected' : 'all') : undefined); setSendPicker(null);}} data-flx="voice.mixer.strip.send-picker-item">
 								<span className={styles.slotName}>{dest.name}</span>
 								{dest.reason === 'cycle' && <span className={styles.slotState}>循環・警告</span>}
@@ -2950,9 +2952,9 @@ export function ChannelStrip(props: ChannelStripProps) {
 				<>
 					<button type="button" className={styles.popoverBackdrop} aria-label="センドメニューを閉じる" onClick={() => setSendMenu(null)} />
 					<div className={styles.slotMenu} role="menu" aria-label={`${send.destName} センドメニュー`} style={{left: sendMenu.x, top: sendMenu.y}} onKeyDown={(e) => menuKeyDown(e, () => setSendMenu(null))} data-flx="voice.mixer.strip.send-menu">
-						<button type="button" role="menuitem" className={clsx(styles.menuItem, styles.menuItemDanger)} ref={focusWithoutScroll} onClick={() => {props.onDeleteSend?.(send.routeId); setSendMenu(null);}}>No Send</button>
+						{props.onDeleteSend != null && <button type="button" role="menuitem" className={clsx(styles.menuItem, styles.menuItemDanger)} ref={focusWithoutScroll} onClick={() => {props.onDeleteSend?.(send.routeId); setSendMenu(null);}}>No Send</button>}
 						<button type="button" role="menuitem" className={styles.menuItem} onClick={(e) => {setSendMenu(null); setAnchor(anchorFor(e.currentTarget, 208, 340)); setOpenSendId(send.routeId);}}>Send</button>
-						<button type="button" role="menuitem" className={styles.menuItem} onClick={(e) => {setSendMenu(null); setSendPicker({...anchorFor(e.currentTarget, 256, 360), replaceRouteId: send.routeId});}}>Replace</button>
+						{props.onReplaceSend != null && <button type="button" role="menuitem" className={styles.menuItem} onClick={(e) => {setSendMenu(null); setSendPicker({...anchorFor(e.currentTarget, 256, 360), replaceRouteId: send.routeId});}}>Replace</button>}
 						<button type="button" role="menuitem" className={styles.menuItem} onClick={() => {props.onSendChange?.(send.routeId, {muted: !send.muted}); setSendMenu(null);}}>{send.muted ? 'Unmute' : 'Mute'}</button>
 					</div>
 				</>
@@ -3744,9 +3746,21 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 			const target = value === '' ? null : decodeRouteDestination(value);
 			if (value !== '' && target == null) return;
 			for (const fromId of fromIds) {
-				const main = draft.routes.find((r) => r.fromId === fromId && r.mainOutput === true);
+				const mains = draft.routes.filter((r) => r.fromId === fromId && r.mainOutput === true);
+				const main = mains[0];
+				// Legacy profiles may carry several main routes:
+				// OFF disables every one (a second main must not
+				// revive the track), a selection keeps exactly one.
+				// Saved routes are preserved, never deleted.
+				for (const extra of mains.slice(1)) {
+					extra.mainOutput = false;
+					extra.enabled = false;
+				}
 				if (target == null) {
-					if (main) main.mainOutput = false;
+					if (main) {
+						main.mainOutput = false;
+						main.enabled = false;
+					}
 					continue;
 				}
 				const existingSend = draft.routes.find(
@@ -3782,7 +3796,19 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 		}, true);
 	const ioOutputHandlers = (fromId: string) => {
 		const main = mainRouteFor(fromId);
-		const value = main == null ? '' : encodeRouteDestination(main);
+		// The additional track shows its one resolved output
+		// (Master / Bus / OFF); a saved main to a hidden bus
+		// displays OFF, matching what sounds.
+		const value =
+			minimal != null && fromId === minimal.additionalSource.id
+				? minimal.additionalOutput === 'off'
+					? ''
+					: minimal.additionalOutput === 'bus'
+						? minimal.bus.id
+						: MASTER_IN_ID
+				: main == null
+					? ''
+					: encodeRouteDestination(main);
 		return {
 		ioOutputValue: value,
 		// Legacy stored destinations canonicalize to Master in
@@ -3890,6 +3916,17 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 	};
 
 
+	const failedSlotIds = new Set(
+		(props.latency?.pluginSlots ?? []).filter((slot) => slot.failed).map((slot) => slot.slotId),
+	);
+	const chainFaultWarnings = (slots: Array<MixerProfileInsertSlot>): Array<string> =>
+		slots
+			.filter((slot) => failedSlotIds.has(slot.id) && slot.enabled && !slot.bypassed)
+			.map(
+				(slot) =>
+					`プラグイン故障: ${slot.name || 'プラグイン'}（読込失敗／クラッシュ隔離）。このトラックは無音です。手動バイパスにするとドライ通過できます。`,
+			);
+
 	const masterLatency: MixerLatencyInfo | null = (() => {
 		const base = props.latency ?? null;
 		if (base == null || base.pluginBreakdown || !base.pluginSlots?.length) return base;
@@ -3898,7 +3935,7 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 		);
 		const parts = base.pluginSlots
 			.filter((slot) => slot.latencySamples > 0 || slot.failed)
-			.map((slot) => `${nameBySlot.get(slot.slotId) ?? 'プラグイン'} ${(slot.latencySamples / 48).toFixed(1)}ms${slot.failed ? '（失敗・バイパス）' : ''}`);
+			.map((slot) => `${nameBySlot.get(slot.slotId) ?? 'プラグイン'} ${(slot.latencySamples / 48).toFixed(1)}ms${slot.failed ? '（故障・このトラック無音）' : ''}`);
 		return parts.length > 0 ? {...base, pluginBreakdown: parts.join('／')} : base;
 	})();
 
@@ -4142,6 +4179,7 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 							? insertHandlers(chainSlots, chainDraftSlots, INSERT_CHAIN_CAPACITY)
 							: {})}
 						warnings={[
+							...(pluginVisible ? chainFaultWarnings(chainSlots) : []),
 							...(silenceLine != null && isVoice ? [silenceLine] : []),
 							...(routingVisible && ioInputNote != null ? [ioInputNote] : []),
 							// Fixed send audible: Master-direct and
@@ -4181,8 +4219,8 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 											if (target) target.enabled = enabled;
 										}, true)
 						}
-						pan={strip.pan}
-						onPanChange={(pan) => patchStrip({pan})}
+						pan={isVoice ? strip.pan : 0}
+						onPanChange={isVoice ? (pan) => patchStrip({pan}) : undefined}
 						dualPan={isVoice ? null : {left: strip.panLeft ?? -1, right: strip.panRight ?? 1, onChange: (side, pan) => patchStrip(side === 'left' ? {panLeft: pan} : {panRight: pan})}}
 						gainDb={strip.gainDb}
 						onGainChange={(gainDb) =>
@@ -4248,6 +4286,12 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 					busInputNames.push(`${minimal.fixedSource.name}センド`);
 				}
 				if (minimal?.additionalOutput === 'bus') busInputNames.push(minimal.additionalSource.name);
+				const busChainSlots = bus.inserts ?? [];
+				const busInserts: Array<MixerInsertSlot> = buildInsertSlots(
+					busChainSlots.slice(0, INSERT_CHAIN_CAPACITY),
+					busDraftSlots(bus.id),
+				);
+				while (busInserts.length < insertSlotDisplayCount(busChainSlots.length)) busInserts.push({label: '—', empty: true});
 				return (
 					<ChannelStrip
 						key={bus.id}
@@ -4264,21 +4308,23 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 							percent: bus.preampPercent ?? 100,
 							onChange: (preampPercent) => patchBus({preampPercent}),
 						}}
-						inserts={[]}
+						inserts={pluginVisible ? busInserts : []}
+						{...(pluginVisible
+							? insertHandlers(busChainSlots, busDraftSlots(bus.id), INSERT_CHAIN_CAPACITY)
+							: {})}
 						showSends={false}
 						sends={[]}
 						sendSlotCount={0}
 						sendDestinations={[]}
 						ioInput={busInputNames.length === 0 ? '—' : busInputNames.join(' + ')}
-						warnings={[]}
+						warnings={pluginVisible ? chainFaultWarnings(busChainSlots) : []}
 						ioOutputText="Master"
 						{...monitorHandlers(bus.id)}
 						stateLines={[
 							engineLine,
 							bus.soloSafe === true ? 'Safe' : '—',
 						]}
-						pan={bus.pan}
-						onPanChange={(pan) => patchBus({pan})}
+						pan={0}
 					dualPan={{left: bus.panLeft ?? -1, right: bus.panRight ?? 1, onChange: (side, pan) => patchBus(side === 'left' ? {panLeft: pan} : {panRight: pan})}}
 					levelsPostFader
 						gainDb={bus.gainDb}
@@ -4296,6 +4342,8 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 						inactive={bus.inactive === true}
 						onInactiveChange={(inactive) => patchBus({inactive}, true)}
 						onRename={(name) => patchBus({name}, true)}
+						frozen={pluginVisible && settings.mixerFrozenInsertEnabled != null}
+						onToggleFreeze={pluginVisible ? toggleFreezeAll : undefined}
 						onMoveTrack={undefined}
 						onDragTrackStart={undefined}
 						onDropTrack={undefined}
