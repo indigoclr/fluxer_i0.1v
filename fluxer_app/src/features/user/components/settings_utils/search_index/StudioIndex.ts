@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import {STEREO_BUS_DISPLAY_NAME} from '@fluxer/desktop_ipc/src/DesktopLabels';
+import NativePermission from '@app/features/permissions/system/state/NativePermission';
 import {isDesktop} from '@app/features/ui/utils/NativeUtils';
 import type {SearchableSettingDescriptor} from '@app/features/user/components/settings_utils/search_index/SearchIndexTypes';
 import {isStudioSettingsSectionVisible} from '@app/features/voice/studio/StudioSendPolicy';
@@ -16,6 +17,7 @@ function studioItem(
 	label: string,
 	keywords: Array<string>,
 	description: string,
+	extraVisible?: () => boolean,
 ): SearchableSettingDescriptor {
 	return {
 		id,
@@ -30,7 +32,7 @@ function studioItem(
 		// displayed: the entry follows the same gate as the
 		// section itself. Deleted functions have no search
 		// entry or keywords here.
-		isVisible: () => isDesktop() && isStudioSettingsSectionVisible(sectionId),
+		isVisible: () => isDesktop() && isStudioSettingsSectionVisible(sectionId) && (extraVisible?.() ?? true),
 	};
 }
 
@@ -125,6 +127,9 @@ export const studioIndex: Array<SearchableSettingDescriptor> = [
 		'画面共有ピッカー・範囲指定',
 		['画面共有', 'screen share', '範囲', 'region', 'ドラッグ枠', 'ピッカー'],
 		'開始はピッカー、範囲はドラッグ枠で指定。',
+		// Wayland: drag-region cannot start (portal owns source
+		// selection); do not offer it in search either.
+		() => !NativePermission.isLinuxWaylandDesktop,
 	),
 	studioItem(
 		'studio-quality-lock-heavy',
