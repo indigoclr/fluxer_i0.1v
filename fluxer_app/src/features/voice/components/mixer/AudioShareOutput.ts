@@ -5,10 +5,13 @@
  *
  * Audio share means: share the designated output as a screen
  * share with no video (ScreenShareAudio track only). The
- * designated output is one output-device loopback, one app
- * output (process loopback), or one IF loopback input pair
- * carrying a DAW output. It is captured directly and bypasses
- * mixer routing, strip controls, the master and PTT.
+ * designated output is one app output (process loopback) or
+ * one IF/TotalMix loopback input pair carrying a DAW output
+ * (裁定). An output-device (render) loopback is never a
+ * candidate: it cannot separate Fluxer's own playback, so it
+ * is not shared at all (no attenuated resend). It is captured
+ * directly and bypasses mixer routing, strip controls, the
+ * master and PTT.
  */
 
 export type AudioShareOutputGroup = 'capture' | 'render-loopback' | 'process-loopback';
@@ -145,8 +148,9 @@ function parseCandidates(raw: unknown, group: AudioShareOutputGroup): Array<Audi
 export function audioShareOutputCandidates(raw: unknown): Array<AudioShareOutputCandidate> {
 	if (raw == null || typeof raw !== 'object') return [];
 	const lists = raw as Record<string, unknown>;
+	// Render-loopback endpoints are deliberately not offered:
+	// own playback cannot be separated from them (裁定).
 	return [
-		...parseCandidates(lists.render, 'render-loopback'),
 		...parseCandidates(lists.processes, 'process-loopback'),
 		...parseCandidates(lists.capture, 'capture'),
 	];
@@ -209,6 +213,22 @@ export function parseAudioShareOutput(raw: unknown): AudioShareOutputSelection |
 	};
 }
 
+/** Why a saved render-loopback designation cannot be shared. */
+export const AUDIO_SHARE_RENDER_LOOPBACK_REASON =
+	'出力デバイスの直接共有はできません（自再生音を分離できないため）。アプリ出力かIFループバック入力ペアを選び直してください';
+
+/**
+ * Whether a designation may actually be shared. A saved
+ * render-loopback selection (from before the 裁定) parses so
+ * the UI can show the reason, but it is treated as
+ * undesignated: it never starts a silent/attenuated share.
+ */
+export function isAudioShareOutputShareable(
+	selection: AudioShareOutputSelection | null | undefined,
+): selection is AudioShareOutputSelection {
+	return selection != null && selection.group !== 'render-loopback';
+}
+
 export function audioShareOutputValue(selection: AudioShareOutputSelection | null): string {
 	if (selection == null) return '';
 	// Capture identity includes the IF pair: pair 3-4 of one
@@ -244,11 +264,13 @@ export interface AudioShareSettingsState {
  * publishes a silent track, on either surface.
  */
 export function audioShareIsActive(settings: AudioShareSettingsState | null | undefined): boolean {
-	return settings?.audioShareEnabled === true && parseAudioShareOutput(settings.audioShareOutput) != null;
+	return (
+		settings?.audioShareEnabled === true &&
+		isAudioShareOutputShareable(parseAudioShareOutput(settings.audioShareOutput))
+	);
 }
 
 export const AUDIO_SHARE_OUTPUT_GROUPS: ReadonlyArray<readonly [AudioShareOutputGroup, string]> = [
-	['render-loopback', '出力デバイス'],
 	['process-loopback', 'アプリ出力'],
 	['capture', 'IFループバック入力'],
 ];
@@ -282,7 +304,10 @@ export function planRegionShareAudio(
 	settings: AudioShareSettingsState | null | undefined,
 	armed: boolean | null | undefined,
 ): RegionShareAudioPlan {
-	const designated = parseAudioShareOutput(settings?.audioShareOutput);
+	const parsed = parseAudioShareOutput(settings?.audioShareOutput);
+	// A saved render-loopback designation is undesignated here:
+	// region audio never rides it, silently or attenuated.
+	const designated = isAudioShareOutputShareable(parsed) ? parsed : null;
 	const want = armed ?? audioShareIsActive(settings);
 	return {
 		audioShareEnabled: want && designated != null,
