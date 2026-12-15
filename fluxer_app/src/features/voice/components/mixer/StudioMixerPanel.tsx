@@ -15,7 +15,11 @@
  * try/catch and surface as text inside the panel instead of throwing.
  */
 
-import {minimalMixerProfileView} from '@app/features/voice/components/mixer/MinimalMixer';
+import {
+	additionalSelfCaptureGain,
+	minimalMixerProfileView,
+	selectMinimalMixer,
+} from '@app/features/voice/components/mixer/MinimalMixer';
 import {
 	FEEDBACK_LOOP_GAIN_CAP_DB,
 	feedbackLoopPath,
@@ -1007,20 +1011,52 @@ function StudioMixerPanel() {
 	const minimalProfile = profile == null || !isStudioRoutingUiVisible() ? null : minimalMixerProfileView(profile);
 	const routesKey = minimalProfile == null ? '' : JSON.stringify(minimalProfile.routes);
 	const namesKey = minimalProfile == null ? '' : minimalProfile.sources.map((x) => `${x.id}=${x.name}`).join('|') + '#' + minimalProfile.buses.map((x) => `${x.id}=${x.name}`).join('|');
+	// Self-capture depends on the additional source/strip/Bus gain
+	// stages, not just routes: key the warning by those values so
+	// the displayed effective gain tracks fader/preamp edits.
+	const selfCaptureKey =
+		profile == null || !isStudioRoutingUiVisible()
+			? ''
+			: (() => {
+					const selection = selectMinimalMixer(profile);
+					const gain = additionalSelfCaptureGain(selection);
+					return gain == null
+						? ''
+						: `${selection.additionalSource.name}|${selection.additionalOutput}|${selection.bus.name}|${gain.savedDb.toFixed(2)}`;
+				})();
 	const loopWarnings = useMemo<Array<string>>(() => {
 		if (minimalProfile == null) return [];
+		const formatDb = (value: number) => (value <= -59.95 ? '-∞dB' : `${value.toFixed(1)}dB`);
 		const nameById = new Map<string, string>([
 			...minimalProfile.buses.map((bus) => [bus.id, bus.name] as const),
 			...minimalProfile.sources.map((source) => [source.id, source.name] as const),
 		]);
 		const sourceName = (id: string) => nameById.get(id) ?? DESTINATION_LABELS[id] ?? id;
-		return minimalProfile.routes.flatMap((route) => {
+		const warnings = minimalProfile.routes.flatMap((route) => {
 			if (!route.enabled || route.muted) return [];
 			const loop = feedbackLoopPath(minimalProfile.routes.filter((c) => c.id !== route.id), route.fromId, route.toId);
-			return loop != null ? [`循環: ${loop.map(sourceName).join(' → ')}。発振防止に実効${FEEDBACK_LOOP_GAIN_CAP_DB}dB上限。割当は保持。`] : [];
+			if (loop == null) return [];
+			const effectiveDb = Math.min(route.gainDb, FEEDBACK_LOOP_GAIN_CAP_DB);
+			return [
+				`循環: ${loop.map(sourceName).join(' → ')}。発振防止に実効ゲイン上限${FEEDBACK_LOOP_GAIN_CAP_DB}dB（現在 ${formatDb(effectiveDb)}、保存値 ${formatDb(route.gainDb)}）。割当は保持。`,
+			];
 		});
+		// Render-loopback self-capture (output -> additional input ->
+		// Master OUT -> own playback) closes no route-graph cycle, so
+		// it is detected from the minimal selection here in the panel
+		// warning, with the cap and the current effective path gain.
+		if (profile != null) {
+			const selection = selectMinimalMixer(profile);
+			const gain = additionalSelfCaptureGain(selection);
+			if (gain != null) {
+				warnings.push(
+					`自己キャプチャ循環: 出力ループバック → ${selection.additionalSource.name} → ${selection.additionalOutput === 'bus' ? `${selection.bus.name} → ` : ''}Master OUT → 自再生。実効ゲイン上限${gain.capDb}dB（現在 ${formatDb(gain.effectiveDb)}、保存値 ${formatDb(gain.savedDb)}）。割当は保持。追加入力のMボタンでワンクリックミュート。`,
+				);
+			}
+		}
+		return warnings;
 		// eslint-disable-next-line react-hooks/exhaustive-deps -- content keys above
-	}, [routesKey, namesKey]);
+	}, [routesKey, namesKey, selfCaptureKey]);
 	const panelWarnings: Array<string> = [
 		...(status?.silenceWarning?.silent ? [`無音です。入力を確認してください。${status.silenceWarning.message}`] : []),
 		...(status?.fixedInputError ? [`入力デバイスから音声を取得できません（無送信）。${status.fixedInputError}`] : []),
@@ -1067,14 +1103,28 @@ function StudioMixerPanel() {
 								label={active ? 'Audio ●' : 'Audio'}
 								title={
 									designated == null
-										? '音声共有: 右で共有するアウトプットを指定してください（画面共有・画面なし）'
+										? '音声共有: クリックで共有するアウトプットを指定してください（画面共有・画面なし）'
 										: `音声共有を開始／停止: ${designated.name} を画面共有（画面なし）で直接共有（ルーティング・マスター・PTT経由なし）`
 								}
 								onClick={() => {
 									// No designation: never arm enabled, or a
 									// later selection would start sharing
 									// without an explicit start (picker parity).
-									if (!active && designated == null) return;
+									// Guide to the designation select instead of
+									// doing nothing: focus it and open its list.
+									if (!active && designated == null) {
+										const select = panelRef.current?.querySelector<HTMLSelectElement>(
+											'[data-flx="voice.mixer.audio-share-output"]',
+										);
+										select?.focus();
+										try {
+											select?.showPicker?.();
+										} catch {
+											// Focus alone still guides; some
+											// platforms reject showPicker.
+										}
+										return;
+									}
 									edit((draft) => {
 										draft.settings.audioShareEnabled = !active;
 									}, true);
