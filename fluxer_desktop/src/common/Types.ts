@@ -30,7 +30,6 @@ import type {
 	NativeAudioPlaybackDevice,
 	NativeAudioStartOptions,
 	NativeAudioStartResult,
-	NativeScreenCaptureLifecycleMessage,
 	SetDesktopTroubleshootingDisableHardwareAccelerationOptions,
 	SpellcheckBundledDictionary,
 	SpellcheckEngine,
@@ -176,10 +175,6 @@ interface NativeAudioApi {
 	onEnd: (callback: (message: NativeAudioEndMessage) => void) => () => void;
 }
 
-interface NativeScreenCaptureApi {
-	onLifecycleEvent: (callback: (message: NativeScreenCaptureLifecycleMessage) => void) => () => void;
-}
-
 export interface DisplayMediaRequestInfo {
 	audioRequested: boolean;
 	videoRequested: boolean;
@@ -287,7 +282,6 @@ export interface ElectronAPI {
 	showNotification: (options: NotificationOptions) => Promise<NotificationResult>;
 	shouldPlayNotificationSound: () => Promise<boolean>;
 	getStreamerModeCaptureAppStatus: () => Promise<StreamerModeCaptureAppStatus>;
-	closeNotification: (id: string) => void;
 	closeNotifications: (ids: Array<string>) => void;
 	onNotificationClick: (callback: (id: string, url: string | null, accountKey: string | null) => void) => () => void;
 	setBadgeCount: (count: number) => void;
@@ -355,7 +349,6 @@ export interface ElectronAPI {
 	) => Promise<RegistrationResponseJSON>;
 	virtmic: VirtmicApi;
 	nativeAudio: NativeAudioApi;
-	nativeScreenCapture: NativeScreenCaptureApi;
 	voiceEngine: VoiceEngineV2BridgeHardwareEncoderApi;
 	getDesktopSources: (
 		types: Array<'screen' | 'window'>,
