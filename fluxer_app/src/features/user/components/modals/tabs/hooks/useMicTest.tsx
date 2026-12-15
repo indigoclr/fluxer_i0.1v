@@ -4,7 +4,12 @@ import {handleMediaPermissionBlocked} from '@app/features/permissions/system/com
 import MediaPermission from '@app/features/permissions/system/state/MediaPermission';
 import {ensureMacPermission} from '@app/features/permissions/system/utils/MacPermissionGate';
 import {Logger} from '@app/features/platform/utils/AppLogger';
+import {
+	startStandardMicTestMonitor,
+	type StandardMicTestMonitor,
+} from '@app/features/user/components/modals/tabs/hooks/StandardMicTestMonitor';
 import {startFinalOutputMonitor, type FinalOutputMonitor} from '@app/features/user/components/modals/tabs/hooks/StudioFinalOutputMonitor';
+import {VOICE_SEND_GATE} from '@app/features/voice/studio/StudioSendPolicy';
 import {boostedVoiceVolumePercentToTrackVolume} from '@app/features/voice/utils/VoiceVolumeUtils';
 import {observeDocumentDynamicDisplay} from '@app/features/voice/studio/DynamicDisplayVisibility';
 import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
@@ -22,22 +27,19 @@ export interface MicTestSettings {
 }
 
 /**
- * Mic test listens to Master OUT itself — the same single
- * stereo signal that is sent. The standard mic graph fallback
- * is abolished: when the engine/Master is unavailable (or
- * nothing is routed to Master, so no PCM arrives) the test
- * reports `masterUnavailable` instead of silently playing the
- * raw microphone. Permission/device state still flows in:
- * the native permission prompt runs here, and device selection
- * reaches the engine through the studio profile sync.
+ * Mic test listens to the actual send. Gate 0: the standard
+ * input device (same constraints as the standard foundation
+ * send) delayed to the selected output. From Gate 1: Master
+ * OUT itself; engine/Master failure then reports unavailable
+ * instead of silently playing the raw microphone.
  */
 export const useMicTest = (settings: MicTestSettings) => {
 	const [isTesting, setIsTesting] = useState(false);
 	const [isStarting, setIsStarting] = useState(false);
-	const [masterUnavailable, setMasterUnavailable] = useState(false);
+	const [sendUnavailable, setSendUnavailable] = useState(false);
 	const [level, setLevel] = useState(0);
 	const [peakLevel, setPeakLevel] = useState(0);
-	const finalMonitorRef = useRef<FinalOutputMonitor | null>(null);
+	const finalMonitorRef = useRef<FinalOutputMonitor | StandardMicTestMonitor | null>(null);
 	const animationFrameRef = useRef<number | null>(null);
 	const timeDomainDataRef = useRef<Float32Array<ArrayBuffer> | null>(null);
 	const peakLevelRef = useRef(0);
@@ -58,7 +60,7 @@ export const useMicTest = (settings: MicTestSettings) => {
 	);
 	const updateLevel = useCallback(() => {
 		// Display only: while minimized/background the level rAF
-		// stops; the Master OUT monitor audio continues.
+		// stops; monitor audio continues.
 		if (!displayVisibleRef.current) {
 			animationFrameRef.current = null;
 			return;
@@ -122,7 +124,7 @@ export const useMicTest = (settings: MicTestSettings) => {
 			return;
 		}
 		stop();
-		setMasterUnavailable(false);
+		setSendUnavailable(false);
 		const attempt = ++attemptRef.current;
 		const isCurrent = () => attempt === attemptRef.current;
 		isStartingRef.current = true;
@@ -143,23 +145,33 @@ export const useMicTest = (settings: MicTestSettings) => {
 					return exhaustive;
 				}
 			}
-			const finalMonitor = await startFinalOutputMonitor({
-				outputGain: boostedVoiceVolumePercentToTrackVolume(settings.outputVolume),
-				delaySeconds: MIC_TEST_MONITOR_DELAY_SECONDS,
-				outputDeviceId: settings.outputDeviceId,
-			});
+			const finalMonitor =
+				VOICE_SEND_GATE <= 0
+					? await startStandardMicTestMonitor({
+							inputDeviceId: settings.inputDeviceId,
+							outputDeviceId: settings.outputDeviceId,
+							stereoMicrophone: settings.stereoMicrophone,
+							outputGain: boostedVoiceVolumePercentToTrackVolume(settings.outputVolume),
+							delaySeconds: MIC_TEST_MONITOR_DELAY_SECONDS,
+						})
+					: await startFinalOutputMonitor({
+							outputGain: boostedVoiceVolumePercentToTrackVolume(settings.outputVolume),
+							delaySeconds: MIC_TEST_MONITOR_DELAY_SECONDS,
+							outputDeviceId: settings.outputDeviceId,
+						});
 			if (!isCurrent()) {
 				finalMonitor?.stop();
 				return;
 			}
 			if (finalMonitor == null || !(await finalMonitor.ready)) {
-				// Engine/Master unavailable or nothing routed to
-				// Master: explicit unavailable state, no raw-mic
-				// standard graph pretending to be the send.
 				finalMonitor?.stop();
 				if (!isCurrent()) return;
-				logger.warn('Mic test: Master OUT unavailable (engine down or nothing routed to Master)');
-				setMasterUnavailable(true);
+				logger.warn(
+					VOICE_SEND_GATE <= 0
+						? 'Mic test: standard input unavailable'
+						: 'Mic test: Master OUT unavailable (engine down or nothing routed to Master)',
+				);
+				setSendUnavailable(true);
 				return;
 			}
 			if (!isCurrent()) {
@@ -180,6 +192,7 @@ export const useMicTest = (settings: MicTestSettings) => {
 				handleMediaPermissionBlocked('microphone');
 			}
 			stop();
+			setSendUnavailable(true);
 		} finally {
 			if (isCurrent()) {
 				isStartingRef.current = false;
@@ -212,7 +225,7 @@ export const useMicTest = (settings: MicTestSettings) => {
 	return {
 		isTesting,
 		isStarting,
-		masterUnavailable,
+		sendUnavailable,
 		level,
 		peakLevel,
 		monitorDelayMs: Math.round(MIC_TEST_MONITOR_DELAY_SECONDS * 1000),
