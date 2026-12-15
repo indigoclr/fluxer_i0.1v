@@ -71,12 +71,12 @@ describe('gate display scope: unusable functions are not displayed', () => {
 		expect(isDiscordVoiceSendUiVisible(4)).toBe(true);
 	});
 	it('hides unwired studio settings sections and shortcut entries per gate', () => {
-		for (const sectionId of ['studio-mixer-inputs', 'studio-vst3', 'studio-mixer', 'studio-tracks', 'studio-test']) {
+		for (const sectionId of ['studio-mixer-inputs', 'studio-vst3', 'studio-mixer', 'studio-tracks']) {
 			expect(isStudioSettingsSectionVisible(sectionId, 0)).toBe(false);
 		}
-		// Gate 4: plugin loading and mixer sections return;
-		// manual test stays hidden.
-		expect(isStudioSettingsSectionVisible('studio-test')).toBe(false);
+		// Gate 4: plugin loading and mixer sections return. The
+		// manual call-test section was deleted outright (no
+		// section, search entry or gate case remains).
 		for (const sectionId of ['studio-mixer-inputs', 'studio-vst3', 'studio-mixer', 'studio-tracks', 'studio-discord', 'studio-screen-share', 'studio-low-spec']) {
 			expect(isStudioSettingsSectionVisible(sectionId)).toBe(true);
 		}
@@ -95,10 +95,11 @@ describe('gate display scope: unusable functions are not displayed', () => {
 		expect(isKeybindActionVisible('studio_mixer_insert_open', 2)).toBe(false);
 		expect(isKeybindActionVisible('studio_mixer_insert_open', 3)).toBe(true);
 		expect(isKeybindActionVisible('studio_open_settings')).toBe(true);
-		// Priority PTT has no priority effect wired: never displayed
-		// (saved assignment preserved), plain PTT stays visible.
-		expect(isKeybindActionVisible('voice_push_to_talk_priority')).toBe(false);
-		expect(isKeybindActionVisible('voice_push_to_talk_priority', 5)).toBe(false);
+		// Priority PTT has no priority effect wired but works as a
+		// second plain PTT: displayed/assignable as such so a saved
+		// assignment is discoverable and removable.
+		expect(isKeybindActionVisible('voice_push_to_talk_priority')).toBe(true);
+		expect(isKeybindActionVisible('voice_push_to_talk_priority', 5)).toBe(true);
 		expect(isKeybindActionVisible('voice_push_to_talk')).toBe(true);
 	});
 });
