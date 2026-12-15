@@ -60,4 +60,16 @@ describe('planStudioTrackPublish', () => {
 		expect(shareOnly.publishMaster).toBe(false);
 		expect(shareOnly.publishShareDirect).toBe(true);
 	});
+
+	it('screen-share direct audio live suppresses the silent audio-share track', () => {
+		const plan = planStudioTrackPublish(
+			{
+				audioShare: {enabled: true, destination: 'both', trackName: 'Share', outputName: 'Speakers'},
+				screenShareAudioDirect: true,
+			},
+			1,
+		);
+		expect(plan.publishShareDirect).toBe(false);
+		expect(plan.publishMaster).toBe(true);
+	});
 });
