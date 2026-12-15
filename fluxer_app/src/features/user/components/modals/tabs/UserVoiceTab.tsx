@@ -47,7 +47,7 @@ import {PUSH_TO_TALK_SOUND_DEFAULT_VOLUME_PERCENT} from '@app/features/voice/eng
 import {previewPushToTalkSound} from '@app/features/voice/engine/VoiceAudioControls';
 import {supportsVoiceOutputDeviceSelection} from '@app/features/voice/engine/VoiceSharedAudioContext';
 import type VoiceSettings from '@app/features/voice/state/VoiceSettings';
-import {getStandardMicSyncState, onStandardMicSyncChange, verifyStandardMicSync} from '@app/features/voice/studio/MicDeviceSync';
+import {getStandardMicSyncState, noteStandardMicExplicitChange, onStandardMicSyncChange, verifyStandardMicSync} from '@app/features/voice/studio/MicDeviceSync';
 import {useFixedTrackInputVolume} from '@app/features/voice/studio/FixedInputVolume';
 import {
 	isStandardInputVolumeUiVisible,
@@ -256,6 +256,7 @@ export const VoiceTab: React.FC<VoiceTabProps> = observer(
 	const fixedInputVolume = useFixedTrackInputVolume();
 	const handleInputDeviceChange = (value: string) => {
 		VoiceSettingsCommands.update({inputDeviceId: value});
+		noteStandardMicExplicitChange();
 		// Standard (browser) and studio (WASAPI) IDs are unrelated; sync
 		// the studio mic by device name. Ambiguous/no-match devices are
 		// never guessed: explicit badge + no-send until reselected.
