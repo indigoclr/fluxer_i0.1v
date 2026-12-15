@@ -21,15 +21,15 @@ import type {LocalParticipant} from 'livekit-client';
  * changes while connected start/stop it live.
  * All failures are contained: a bridge error never breaks the call.
  *
- * Single voice send: the studio voice track publishes muted. Only
+ * Single voice send: the Master track publishes muted. Only
  * after engine PCM actually arrives does this module declare the
  * studio send active; the media adapter then unpublishes the
- * standard mic before the studio track is unmuted, so exactly one
- * voice send is audible at any moment. Bridge failure, missing
- * bridge, a plan that publishes no studio voice, or PCM that does
- * not arrive in time all declare an explicit standard-mic
- * fallback (with reason) instead of silently doubling or dropping
- * the voice. Late PCM after a timeout still switches over.
+ * standard mic before the Master track is unmuted, so exactly
+ * one send is audible at any moment. Bridge failure, missing
+ * bridge, nothing routed to Master, or PCM that does not arrive
+ * in time all declare an explicit standard-mic fallback (with
+ * reason) instead of silently doubling or dropping the voice.
+ * Late PCM after a timeout still switches over.
  */
 
 interface StudioBridgeState {
@@ -217,7 +217,7 @@ function watchVoicePcm(started: StudioBridgeHandle, gen: number): void {
 			void setVoiceSendState({mode: 'standard-fallback', reason: 'studio-pcm-timeout'});
 		}
 	}, 2500);
-	void started.firstVoicePcm.then((arrived) => {
+	void started.firstMasterPcm.then((arrived) => {
 		clearTimeout(timer);
 		if (!arrived) return;
 		if (timedOut) {
@@ -231,6 +231,7 @@ function watchVoicePcm(started: StudioBridgeHandle, gen: number): void {
 export function studioBridgeKey(settings: StudioBridgeSettings): string {
 	try {
 		return JSON.stringify({
+			masterRouted: settings.masterRouted !== false,
 			audioBitrateKbps: settings.audioBitrateKbps ?? null,
 			musicPreset: settings.musicPreset ?? null,
 			audioShareEnabled: settings.audioShare?.enabled === true,
@@ -252,8 +253,9 @@ function bridgeKey(state: StudioBridgeState): string {
 	// Only settings that change the published track shape may
 	// restart the bridge. The bridge state also carries low-spec
 	// hooks and the tier-change reason, which change under load
-	// during a call; restarting on those unpublishes Voice/Live
-	// mid-call for no audio reason.
+	// during a call; restarting on those unpublishes Master
+	// mid-call for no audio reason. masterRouted is in the key:
+	// fixing dead-end routing live must publish Master.
 	return studioBridgeKey(state.settings);
 }
 
@@ -275,7 +277,7 @@ function scheduleRetry(gen: number): void {
  * Stop the current handle. Returns false when stop failed: the
  * handle stays registered (its tracks may still be published) and
  * the caller must not start a replacement — that would double
- * publish Voice/Live/share. A retry is scheduled instead.
+ * publish Master/share. A retry is scheduled instead.
  */
 async function stopCurrentHandle(gen: number): Promise<boolean> {
 	if (handle == null) return true;
@@ -353,6 +355,13 @@ async function reconcileNow(): Promise<void> {
 		clearStartRetry();
 		startRetryAttempts = 0;
 		if (lastVoiceMuted != null) started.setVoiceSendMuted(lastVoiceMuted);
+		if (!started.publishMaster) {
+			// Nothing reaches Master (dead-end routing): the
+			// standard mic is the send, immediately. An
+			// audio-share track may still be publishing.
+			await setVoiceSendState({mode: 'standard-fallback', reason: 'master-not-routed'});
+			return;
+		}
 		watchVoicePcm(started, gen);
 	} catch (error) {
 		// Contained: studio bridge failure must not affect the call,
