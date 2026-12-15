@@ -1354,7 +1354,7 @@ type ParamKnobProps = {
 	step: number;
 	unit?: string;
 	disabled?: boolean;
-	taper?: 'log' | 'log0' | 'fine';
+	taper?: 'log' | 'log0' | 'fine' | 'us';
 	/** Bottom of travel is -∞ (exact silence): displayed -∞,
 	 * numeric entry accepts -∞ / -inf. The stored value is the
 	 * -90 dB sentinel shared with the engine/profile model. */
@@ -1367,6 +1367,9 @@ function knobPos(p: ParamKnobProps, v: number): number {
 	const c = clamp(v, p.min, p.max);
 	if (p.taper === 'log' && p.min > 0) return Math.log(c / p.min) / Math.log(p.max / p.min);
 	if (p.taper === 'log0') return Math.log1p(c - p.min) / Math.log1p(p.max - p.min);
+	// Microsecond time: cube-root travel so 0..1000us keeps
+	// usable resolution inside a 100000..1000000us range.
+	if (p.taper === 'us') return Math.cbrt((c - p.min) / (p.max - p.min));
 	if (p.taper === 'fine') {
 		// Asymmetric-safe: 0 sits at centre, both ends reachable.
 		return c >= 0 ? 0.5 + 0.5 * Math.sqrt(c / (p.max || 1)) : 0.5 - 0.5 * Math.sqrt(c / (p.min || -1));
@@ -1378,6 +1381,7 @@ function knobValue(p: ParamKnobProps, pos: number): number {
 	let v: number;
 	if (p.taper === 'log' && p.min > 0) v = p.min * Math.pow(p.max / p.min, t);
 	else if (p.taper === 'log0') v = p.min + Math.expm1(t * Math.log1p(p.max - p.min));
+	else if (p.taper === 'us') v = p.min + t * t * t * (p.max - p.min);
 	else if (p.taper === 'fine') {
 		const d = (t - 0.5) * 2;
 		v = d >= 0 ? d * d * p.max : d * d * p.min;
@@ -1391,6 +1395,7 @@ function formatKnobValue(p: ParamKnobProps): string {
 	const v = p.value;
 	if (p.unit === 'Hz') return v >= 1000 ? `${(v / 1000).toFixed(v >= 10000 ? 1 : 2)}k` : `${Math.round(v)}`;
 	if (p.unit === 'ms') return v < 10 ? v.toFixed(1) : `${Math.round(v)}`;
+	if (p.unit === 'μs') return `${Math.round(v)}`;
 	if (p.unit === ':1') return v.toFixed(1);
 	return Number.isInteger(p.step) ? `${Math.round(v)}` : v.toFixed(1);
 }
@@ -1426,6 +1431,16 @@ function ParamKnob(props: ParamKnobProps) {
 	};
 	const onKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
 		if (props.disabled) return;
+		if (props.taper === 'us' && ['ArrowUp', 'ArrowRight', 'ArrowDown', 'ArrowLeft', 'PageUp', 'PageDown'].includes(e.key)) {
+			e.preventDefault(); e.stopPropagation();
+			const dir = e.key === 'ArrowUp' || e.key === 'ArrowRight' || e.key === 'PageUp' ? 1 : -1;
+			const page = e.key === 'PageUp' || e.key === 'PageDown';
+			// 1us steps at the bottom (0 reachable exactly),
+			// proportional steps higher up.
+			const inc = page ? Math.max(10, props.value * 0.2) : Math.max(props.step, props.value * 0.02);
+			props.onChange(clamp(Math.round(props.value + dir * inc), props.min, props.max));
+			return;
+		}
 		const delta = e.key === 'ArrowUp' || e.key === 'ArrowRight' ? 0.01
 			: e.key === 'ArrowDown' || e.key === 'ArrowLeft' ? -0.01
 			: e.key === 'PageUp' ? 0.1 : e.key === 'PageDown' ? -0.1 : null;
@@ -1578,7 +1593,7 @@ function heroPoints(kind: BuiltinInsertKind, params: Record<string, number | boo
 	} else if (kind === 'gain') {
 		// Gain shifted by gainDb (-90 = -∞ pins to floor, +48 to
 		// top); integrated limiter caps at min(ceiling, threshold)
-		// when enabled (TP mode affects detection, not the curve).
+		// when enabled (attack/release affect timing, not the curve).
 		const gainDb = num('gainDb', 0);
 		const limiterOn = params.limiterEnabled === true;
 		const cap = Math.min(num('limiterCeilingDb', -1), num('limiterThresholdDb', -3));
@@ -1624,7 +1639,7 @@ function BuiltinHero(props: {
 	const dynX = (db: number) => ((db - dyn.lo) / (dyn.hi - dyn.lo)) * W;
 	const dynY = (db: number) => H - ((clamp(db, dyn.lo, dyn.hi) - dyn.lo) / (dyn.hi - dyn.lo)) * H;
 	const num = (k: string, f: number) => (typeof props.params[k] === 'number' ? (props.params[k] as number) : f);
-	const grScale = props.kind === 'gate' ? 60 : 24;
+	const grScale = props.kind === 'gate' ? 90 : 24;
 
 	// --- animation state (refs only; no per-frame React render) ---
 	const rootRef = useRef<HTMLDivElement | null>(null);
@@ -1797,7 +1812,10 @@ function BuiltinHero(props: {
 		// settled frame always lands so digits never freeze stale.
 		if (numericReadoutDue(lastNumericAtRef.current, now) || (!liveMoving && stale)) {
 			lastNumericAtRef.current = now;
-			setText('gr', grTextRef.current, stale && shown.gr < 0.05 ? '—' : `-${shown.gr.toFixed(1)}dB`);
+			// Gate range -inf: GR settles at the -90 sentinel
+			// with exact silence; display -∞ not -90.0dB.
+			const gateMinusInf = props.kind === 'gate' && num('rangeDb', -60) <= -90 && shown.gr >= 89.95;
+			setText('gr', grTextRef.current, stale && shown.gr < 0.05 ? '—' : gateMinusInf ? '-∞' : `-${shown.gr.toFixed(1)}dB`);
 			const grAria = `${-Number(shown.gr.toFixed(1))}`;
 			if (textCacheRef.current.grAria !== grAria) {textCacheRef.current.grAria = grAria; grTrackRef.current?.setAttribute('aria-valuenow', grAria);}
 			const inAria = `${Math.round(shown.inDb)}`;
@@ -2072,7 +2090,7 @@ function BuiltinHero(props: {
 				)}
 			</svg>
 			<div className={styles.paramAxis} aria-hidden="true">
-				{props.kind === 'eq' ? <span>20</span> : <span>{dyn.lo}dB</span>}
+				{props.kind === 'eq' ? <span>20</span> : <span>{props.kind === 'gate' ? '-∞' : `${dyn.lo}dB`}</span>}
 				{props.kind === 'eq' ? <span>100</span> : <span>IN →</span>}
 				{props.kind === 'eq' ? <span>1k</span> : <span>{props.kind === 'gate' ? '-45' : '-30'}</span>}
 				{props.kind === 'eq' ? <span>10k</span> : <span>OUT ↑</span>}
@@ -2203,14 +2221,14 @@ function BuiltinParamEditor(props: {
 			<BuiltinHero kind={props.kind} params={params} slotId={props.slotId} gr={props.gr} onParam={set} />
 			<div className={styles.popoverRow}>
 				<button type="button" className={clsx(styles.miniToggle, bool('limiterEnabled', false) && styles.miniToggleActive)} aria-pressed={bool('limiterEnabled', false)} onClick={() => set('limiterEnabled', !bool('limiterEnabled', false))}>Limiter</button>
-				<button type="button" className={clsx(styles.miniToggle, bool('limiterTruePeak', false) && styles.miniToggleActive)} aria-pressed={bool('limiterTruePeak', false)} disabled={!bool('limiterEnabled', false)} title="トゥルーピーク（サンプル間ピーク）検出" onClick={() => set('limiterTruePeak', !bool('limiterTruePeak', false))}>TP</button>
 			</div>
 			<KnobRow>
 				<ParamKnob {...builtinParamRange(props.kind, 'gainDb')} label="Gain" taper="fine" minIsInf value={num('gainDb', 0)} step={0.1} unit="dB" onChange={(v) => set('gainDb', v)} />
 				{bool('limiterEnabled', false) && (<>
 					<ParamKnob {...builtinParamRange(props.kind, 'limiterCeilingDb')} label="Ceiling" value={num('limiterCeilingDb', -1)} step={0.1} unit="dB" onChange={(v) => set('limiterCeilingDb', v)} />
 					<ParamKnob {...builtinParamRange(props.kind, 'limiterThresholdDb')} label="Thr" value={num('limiterThresholdDb', -3)} step={0.1} unit="dB" onChange={(v) => set('limiterThresholdDb', v)} />
-					<ParamKnob {...builtinParamRange(props.kind, 'limiterReleaseMs')} label="Release" taper="log" value={num('limiterReleaseMs', 100)} step={1} unit="ms" onChange={(v) => set('limiterReleaseMs', v)} />
+					<ParamKnob {...builtinParamRange(props.kind, 'limiterAttackUs')} label="Attack" taper="us" value={num('limiterAttackUs', 0)} step={1} unit="μs" onChange={(v) => set('limiterAttackUs', v)} />
+					<ParamKnob {...builtinParamRange(props.kind, 'limiterReleaseUs')} label="Release" taper="us" value={num('limiterReleaseUs', 100000)} step={1} unit="μs" onChange={(v) => set('limiterReleaseUs', v)} />
 				</>)}
 			</KnobRow>
 		</div>
