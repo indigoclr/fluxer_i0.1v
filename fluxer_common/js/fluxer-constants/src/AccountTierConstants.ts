@@ -42,7 +42,6 @@ export const TierGatedActions = {
 	CHANNEL_FOLLOW: 'channel_follow',
 	OWNERSHIP_TRANSFER: 'ownership_transfer',
 	APPLICATION_CREATE: 'application_create',
-	GIFT_REDEEM: 'gift_redeem',
 	PROFILE_CUSTOMIZE: 'profile_customize',
 	REPORT: 'report',
 	MFA: 'mfa',
