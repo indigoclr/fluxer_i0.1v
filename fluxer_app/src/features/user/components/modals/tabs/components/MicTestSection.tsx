@@ -9,6 +9,7 @@ import {useMicTest} from '@app/features/user/components/modals/tabs/hooks/useMic
 import {msg} from '@lingui/core/macro';
 import {useLingui} from '@lingui/react/macro';
 import {PlayIcon, StopIcon} from '@phosphor-icons/react';
+import {VOICE_SEND_GATE} from '@app/features/voice/studio/StudioSendPolicy';
 import {observer} from 'mobx-react-lite';
 import type React from 'react';
 
@@ -25,7 +26,7 @@ interface MicTestSectionProps {
 
 export const MicTestSection: React.FC<MicTestSectionProps> = observer(({settings}) => {
 	const {i18n} = useLingui();
-	const {isTesting, isStarting, masterUnavailable, level, monitorDelayMs, start, stop} = useMicTest(settings);
+	const {isTesting, isStarting, sendUnavailable, level, monitorDelayMs, start, stop} = useMicTest(settings);
 	return (
 		<div className={styles.bar} data-active={isTesting ? 'true' : 'false'} data-flx="user.mic-test-section.bar">
 			<div className={styles.meter} data-flx="user.mic-test-section.meter">
@@ -33,8 +34,10 @@ export const MicTestSection: React.FC<MicTestSectionProps> = observer(({settings
 			</div>
 
 			<p className={styles.delayNote} data-flx="user.mic-test-section.delay-note">
-				{masterUnavailable
-					? 'Master OUT不可（エンジン停止／Master未配線）: 標準マイクでは代替しません'
+				{sendUnavailable
+					? VOICE_SEND_GATE <= 0
+						? '入力不可（マイクを開けませんでした）'
+						: 'Master OUT不可（エンジン停止／Master未配線）: 標準マイクでは代替しません'
 					: i18n._(MIC_TEST_RETURN_DELAY_DESCRIPTOR, {delayMs: monitorDelayMs})}
 			</p>
 
