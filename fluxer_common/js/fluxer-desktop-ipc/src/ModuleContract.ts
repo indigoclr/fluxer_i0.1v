@@ -5,15 +5,6 @@ export const DESKTOP_MODULE_CHANNELS = Object.freeze({
 	confirmLaunch: 'desktop-modules:confirm-launch',
 } as const);
 
-export const DESKTOP_UPDATE_CHANNELS = Object.freeze({
-	state: 'desktop-update:state',
-	start: 'desktop-update:start',
-} as const);
-
-export const DESKTOP_UPDATE_EVENTS = Object.freeze({
-	stateChanged: 'desktop-update:state-changed',
-} as const);
-
 const DESKTOP_MODULE_NAME_PATTERN = /^[a-z][a-z0-9_]{0,63}$/u;
 export const DESKTOP_RENDERER_MODULE_NAME = 'fluxer_renderer';
 export const DESKTOP_CAMERA_EFFECTS_MODULE_NAME = 'fluxer_camera_effects';
@@ -42,28 +33,9 @@ export interface DesktopModuleEnsureResult {
 	readonly status: DesktopModuleEnsureStatus;
 }
 
-interface DesktopPendingModuleUpdate {
-	readonly modules: ReadonlyArray<string>;
-}
-
 export interface DesktopModuleAPI {
 	ensure: (moduleName: string) => Promise<DesktopModuleEnsureResult>;
-	pendingUpdate?: () => Promise<DesktopPendingModuleUpdate | null>;
-	applyPendingUpdate?: () => Promise<boolean>;
-	onPendingUpdateChanged?: (listener: (pending: DesktopPendingModuleUpdate | null) => void) => () => void;
 	confirmLaunch?: () => Promise<void>;
-}
-
-export interface DesktopUpdateState {
-	readonly available: boolean;
-	readonly updating?: boolean;
-	readonly replacesShell?: boolean;
-}
-
-export interface DesktopUpdateAPI {
-	state: () => Promise<DesktopUpdateState>;
-	start: () => Promise<void>;
-	onStateChanged: (listener: (state: DesktopUpdateState) => void) => () => void;
 }
 
 export function isDesktopModuleName(value: unknown): value is string {
