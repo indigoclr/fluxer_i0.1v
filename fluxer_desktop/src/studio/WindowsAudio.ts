@@ -128,6 +128,21 @@ export function classifyWindowsEndpoint(endpoint: WindowsCaptureEndpoint): Class
 			note: 'Microphone input. Only suitable with a hardware loopback cable.',
 		};
 	}
+	// Name-independent IF evidence: a capture endpoint reporting
+	// >= 4 channels is a multichannel interface pair surface, not
+	// an ordinary mic/line input. It becomes a selectable IF
+	// loopback-pair candidate (channel pair applies); a mic-named
+	// endpoint never reaches here, so ordinary microphones are
+	// not promoted to designated outputs.
+	if (endpoint.channels >= 4) {
+		return {
+			...base,
+			kind: 'wasapi-loopback',
+			inputKind: 'hardware-loopback',
+			hearsExclusiveDaw: false,
+			note: `マルチチャンネル入力（${endpoint.channels}ch）。IFのループバック入力ペアの候補です。チャンネルペア開始番号でペアを選んでください。`,
+		};
+	}
 	return {
 		...base,
 		kind: 'other',
@@ -188,6 +203,61 @@ export function renderLoopbackShareInput(endpoint: WindowsCaptureEndpoint): Shar
 		targetProcessId: null,
 		targetProcessName: null,
 	};
+}
+
+export interface CaptureSelectionLike {
+	readonly inputKind?: string | null;
+	readonly inputGroup?: string | null;
+	readonly targetProcessId?: number | null;
+	readonly targetProcessName?: string | null;
+	readonly name?: string | null;
+	readonly deviceName?: string | null;
+}
+
+/**
+ * Canonical (inputKind, inputGroup) for a saved capture selection.
+ * Legacy saves may carry only one of the two, or a contradictory
+ * pair (capture endpoint saved as 'wasapi-loopback'). The group
+ * wins when present; a missing kind is inferred from the group
+ * (a group-only process selection must still open as process
+ * loopback, never as a capture endpoint). A group-less legacy
+ * 'wasapi-loopback' whose name marks a capture-endpoint loopback
+ * (Loopback / Stereo Mix / TotalMix) is capture, not render.
+ */
+export function canonicalCaptureSelection(selection: CaptureSelectionLike): {
+	inputKind: CaptureInputKind;
+	inputGroup: ShareInputGroup;
+} {
+	const kind = selection.inputKind ?? null;
+	const group = selection.inputGroup ?? null;
+	const name = `${selection.deviceName ?? ''} ${selection.name ?? ''}`.toLowerCase();
+	const captureNameHint =
+		name.includes('loopback') || name.includes('stereo mix') || name.includes('totalmix') ||
+		name.includes('ステレオ ミキサー') || name.includes('what u hear');
+	if (group === 'process-loopback' || kind === 'wasapi-process-loopback' ||
+		(group == null && kind == null && selection.targetProcessId != null)) {
+		return {inputKind: 'wasapi-process-loopback', inputGroup: 'process-loopback'};
+	}
+	if (group === 'render-loopback') {
+		return {inputKind: 'wasapi-loopback', inputGroup: 'render-loopback'};
+	}
+	if (group === 'capture') {
+		// 'wasapi-loopback' on a capture endpoint is the legacy
+		// mislabel: it opens as plain capture, never render.
+		return {
+			inputKind: kind === 'asio-loopback' || kind === 'virtual-device' ? kind : 'hardware-loopback',
+			inputGroup: 'capture',
+		};
+	}
+	if (kind === 'wasapi-loopback') {
+		return captureNameHint
+			? {inputKind: 'hardware-loopback', inputGroup: 'capture'}
+			: {inputKind: 'wasapi-loopback', inputGroup: 'render-loopback'};
+	}
+	if (kind === 'asio-loopback' || kind === 'hardware-loopback' || kind === 'virtual-device') {
+		return {inputKind: kind, inputGroup: 'capture'};
+	}
+	return {inputKind: 'hardware-loopback', inputGroup: 'capture'};
 }
 
 /** A running app (e.g. the DAW) taken as input via process loopback. */
