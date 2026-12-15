@@ -8,23 +8,17 @@ import type {VoiceEngineV2AudioDeviceRole} from '@fluxer/voice_engine_v2/src/pro
 
 const logger = new Logger('VoiceDeviceManager');
 
-export function resolveEffectiveDeviceId(
-	storedDeviceId: string,
-	devices: ReadonlyArray<MediaDeviceInfo>,
-): string | null {
-	if (devices.length === 0) {
-		return null;
-	}
-	const deviceExists = devices.some((d) => d.deviceId === storedDeviceId);
-	if (deviceExists) {
-		return storedDeviceId;
-	}
-	return devices[0].deviceId;
-}
-
-export function hasDeviceLabels(devices: ReadonlyArray<MediaDeviceInfo>): boolean {
-	return devices.some((d) => d.label && d.label.trim().length > 0);
-}
+// Pure selection helpers live in DeviceOptionModel (no app
+// imports, directly regression-tested); re-exported here so
+// existing callers keep one import site.
+export {
+	hasDeviceLabels,
+	isSinkDeviceMissingError,
+	isStoredDeviceIdStale,
+	resolveEffectiveDeviceId,
+	resolveEffectiveOutputSinkId,
+	STALE_OUTPUT_DEVICE_NOTICE,
+} from '@app/features/voice/utils/DeviceOptionModel';
 
 export type VoiceMediaPermissionType = 'audio' | 'video';
 export type VoiceMediaPermissionStatus = 'idle' | 'loading' | 'granted' | 'denied';
