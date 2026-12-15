@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import {isDesktop} from '@app/features/ui/utils/NativeUtils';
+import {isStudioSettingsSectionVisible} from '@app/features/voice/studio/StudioSendPolicy';
 import type {SectionDefinition} from '@app/features/user/components/settings_utils/section_registry/SectionRegistryTypes';
 import type {MessageDescriptor} from '@lingui/core';
 import {msg} from '@lingui/core/macro';
@@ -33,7 +34,9 @@ function studioSection(
 		// choice made by the section component, not this flag.
 		isAdvanced: false,
 		audience: 'primary',
-		isVisible: isDesktop,
+		// Gate display scope: unusable sections are not shown in
+		// sidebar/search/deep links at all (not greyed out).
+		isVisible: () => isDesktop() && isStudioSettingsSectionVisible(id),
 		tags: ['voice', 'desktop'],
 		addedAt: '2026-12-14',
 	};
@@ -75,12 +78,12 @@ export const studioSections: ReadonlyArray<SectionDefinition> = [
 		'studio-mixer',
 		msg({message: 'ミキサー', comment: 'Studio settings section label.'}),
 		msg({message: 'ミキサー全体設定と入口。編集はミキサー。', comment: 'Settings section description. One-line summary.'}),
-		['ミキサー', 'mixer', 'フェーダー', 'パン', 'センド', 'send', 'ルーティング', 'プリアンプ', 'プリセット', 'preset', 'フリーズ', 'freeze', 'バイパス', 'bypass', '初期化', 'Narrow', 'Wide', 'メーター', 'ピークホールド'],
+		['ミキサー', 'mixer', 'フェーダー', 'パン', 'センド', 'send', 'ルーティング', 'プリアンプ', 'プリセット', 'preset', 'フリーズ', 'freeze', '初期化', 'Narrow', 'Wide', 'メーター', 'ピークホールド'],
 	),
 	studioSection(
 		'studio-tracks',
 		msg({message: '出力（Master OUT）', comment: 'Studio settings section label.'}),
-		msg({message: 'Master OUTはFluxerとDiscordへ同時出力。', comment: 'Settings section description. One-line summary.'}),
+		msg({message: 'Master OUTの出力設定。', comment: 'Settings section description. One-line summary.'}),
 		['出力', 'output', 'トラック', 'track', 'オーディオ共有', 'audio share', 'Master', 'Master OUT', 'Discord', 'レイテンシ補正', 'latency', '音声入力チャンネル', 'モノラル', 'Ch1', 'Ch2'],
 	),
 	studioSection(
