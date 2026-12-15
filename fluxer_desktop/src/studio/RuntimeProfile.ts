@@ -5,6 +5,7 @@ import {
 	MASTER_IN_ID,
 	type ChannelStrip,
 	type Route,
+	type StereoBus,
 	type StudioProfile,
 	type StudioSource,
 } from './Types';
@@ -15,16 +16,24 @@ import {
  * The saved profile is never rewritten by a gate: assignments for
  * later gates stay stored for when their wiring lands. What the
  * engine receives, however, is only what the current gate
- * displays and wires. In Gate 1 that is exactly:
+ * displays and wires. Gate 1 is exactly:
  *
  *   standard input device -> fixed track (centre-monoized at
  *   entry in the engine) -> Master OUT
  *
+ * Gate 2 adds the minimal configuration around that seam:
+ *
+ *   fixed --main--> Master, fixed --send--> Bus (post-fader,
+ *   starts silent), additional input (stereo) --main-->
+ *   Master | Bus | OFF, Bus --main--> Master
+ *
  * plus the designated direct audio-share capture, which bypasses
- * the mixer/Master by design. Saved additional inputs, buses,
- * routes, voice/master inserts, Master gain/mute/Solo Safe,
- * latency compensation and Discord send gain cannot affect the
- * audible result while their controls are hidden.
+ * the mixer/Master by design. Saved extra tracks/buses/routes,
+ * voice/master inserts, Master gain/mute/Solo Safe, latency
+ * compensation and Discord send gain cannot affect the audible
+ * result while their controls are hidden. The renderer applies
+ * the identical selection for display (MinimalMixer.ts); the
+ * two must move together.
  */
 
 export const FIXED_TRACK_SOURCE_ID = 'voice-mic';
@@ -58,13 +67,84 @@ export function fixedTrackRoutedToMaster(gate: number = VOICE_SEND_GATE): boolea
 	return gate >= 1;
 }
 
-export function projectRuntimeProfile(
-	profile: StudioProfile,
-	gate: number = VOICE_SEND_GATE,
-): StudioProfile {
-	if (gate !== 1) return profile;
+
+export const ADDITIONAL_INPUT_ID = 'input-1';
+export const STEREO_BUS_ID = 'bus-1';
+export const FIXED_BUS_SEND_ROUTE_ID = 'route-fixed-bus-send';
+/** New sends start silent (-inf sentinel in route gain). */
+export const SEND_SILENT_GAIN_DB = -60;
+
+export type AdditionalOutput = 'master' | 'bus' | 'off';
+
+/** The one additional-input source: first mixer-input strip. */
+export function findAdditionalInputSource(
+	profile: Pick<StudioProfile, 'sources' | 'strips'>,
+): StudioSource | null {
+	const strip = profile.strips.find((candidate) => {
+		const source = profile.sources.find((entry) => entry.id === candidate.sourceId);
+		return source?.kind === 'mixer-input';
+	});
+	if (strip != null) {
+		return profile.sources.find((source) => source.id === strip.sourceId) ?? null;
+	}
+	return profile.sources.find((source) => source.kind === 'mixer-input') ?? null;
+}
+
+/** The additional track's one main output, as displayed/wired. */
+export function resolveAdditionalOutput(
+	routes: ReadonlyArray<Route>,
+	additionalId: string,
+	busId: string,
+): AdditionalOutput {
+	const main = routes.find((route) => route.fromId === additionalId && route.mainOutput === true);
+	if (main == null || !main.enabled || main.muted === true) return 'off';
+	if (main.toId === busId) return 'bus';
+	if (main.toId === MASTER_IN_ID && main.masterDestination !== 'local-monitor') return 'master';
+	// A saved main route to a hidden bus/destination is preserved
+	// in the profile but sounds nowhere in Gate 2: OFF.
+	return 'off';
+}
+
+function isMonitorRoute(route: Route): boolean {
+	return (
+		route.toId === 'local-monitor' ||
+		(route.toId === MASTER_IN_ID && route.masterDestination === 'local-monitor')
+	);
+}
+
+function monitorSwitchRoute(profile: StudioProfile, fromId: string): Route | null {
+	const route = profile.routes.find(
+		(candidate) =>
+			candidate.fromId === fromId && isMonitorRoute(candidate) && candidate.mainOutput !== true,
+	);
+	// The switch carries no signal; stored gain/mute shape
+	// nothing and must not silence local Master OUT playback.
+	return route != null && route.enabled
+		? {...route, toId: MASTER_IN_ID, masterDestination: 'local-monitor' as const, gainDb: 0, muted: false, mainOutput: false}
+		: null;
+}
+
+function neutralSettings(profile: StudioProfile): StudioProfile['settings'] {
+	return {
+		...profile.settings,
+		// Master is meter-only in the redesign: no hidden
+		// Master gain/mute/Solo Safe may shape Master OUT.
+		masterGainDb: 0,
+		masterMuted: false,
+		masterSoloSafe: false,
+		// Fixed-track entry is centre-monoized in the engine;
+		// the legacy channel selector is not a gate control.
+		voiceInputChannel: 'stereo',
+		// Plugin-latency compensation has no displayed effect
+		// while inserts are hidden.
+		latencyCompensationMs: 0,
+		mixerFrozenInsertEnabled: null,
+	};
+}
+
+function fixedTrack(profile: StudioProfile): {source: StudioSource; strip: ChannelStrip} {
 	const savedSource = findFixedTrackSource(profile);
-	const fixedSource: StudioSource = {
+	const source: StudioSource = {
 		...(savedSource ?? {
 			id: FIXED_TRACK_SOURCE_ID,
 			kind: 'voice-mic' as const,
@@ -74,8 +154,8 @@ export function projectRuntimeProfile(
 			channelPairStart: 0,
 		}),
 		// The fixed track has no displayed on/off or input-kind
-		// selector in Gate 1: a hidden saved disabled state must
-		// not silently block the only send.
+		// selector: a hidden saved disabled state must not
+		// silently block the only send.
 		enabled: true,
 		channelPairStart: 0,
 		inputKind: undefined,
@@ -84,75 +164,176 @@ export function projectRuntimeProfile(
 		targetProcessName: null,
 	};
 	const savedStrip = findFixedTrackStrip(profile);
-	const fixedStrip: ChannelStrip = {
+	const strip: ChannelStrip = {
 		...(savedStrip ?? {
-			sourceId: fixedSource.id,
+			sourceId: source.id,
 			gainDb: 0,
 			muted: false,
 			solo: false,
 			pan: 0,
 			preampPercent: 100,
 		}),
-		sourceId: fixedSource.id,
-		// Track OFF and Solo Safe are not displayed in Gate 1.
+		sourceId: source.id,
+		// Track OFF is not displayed for the fixed track.
 		inactive: false,
-		soloSafe: false,
 		// Fixed track is mono (centre-monoized at entry): single
 		// pan only, no hidden dual-pan state.
 		panLeft: undefined,
 		panRight: undefined,
 	};
-	const routes: Array<Route> = [
-		{
-			id: 'route-mic-master',
-			fromId: fixedSource.id,
-			toId: MASTER_IN_ID,
-			enabled: true,
-			gainDb: 0,
-			mainOutput: true,
-		},
-	];
-	// Local Monitor switch: carries no signal, only switches
-	// local Master OUT playback. Projected only for the fixed
-	// track (its displayed Monitor button); a saved switch on a
-	// hidden strip/bus cannot produce unexplained local audio.
-	const monitorRoute = profile.routes.find(
-		(route) =>
-			route.fromId === fixedSource.id &&
-			route.toId === MASTER_IN_ID &&
-			route.masterDestination === 'local-monitor' &&
-			route.enabled,
-	);
-	if (monitorRoute != null) {
-		routes.push({...monitorRoute, gainDb: 0, muted: false, mainOutput: false});
-	}
-	return {
+	return {source, strip};
+}
+
+export function projectRuntimeProfile(
+	profile: StudioProfile,
+	gate: number = VOICE_SEND_GATE,
+): StudioProfile {
+	if (gate !== 1 && gate !== 2) return profile;
+	const fixed = fixedTrack(profile);
+	const fixedMain: Route = {
+		id: 'route-mic-master',
+		fromId: fixed.source.id,
+		toId: MASTER_IN_ID,
+		enabled: true,
+		gainDb: 0,
+		mainOutput: true,
+	};
+	const base = {
 		...profile,
-		sources: [fixedSource],
-		strips: [fixedStrip],
-		buses: [],
-		routes,
 		voiceFx: {
-			inputDeviceId: fixedSource.deviceId ?? profile.voiceFx.inputDeviceId ?? null,
+			inputDeviceId: fixed.source.deviceId ?? profile.voiceFx.inputDeviceId ?? null,
 			vst3Slots: [],
 			bypassed: true,
 		},
 		masterInserts: [],
 		discord: {...profile.discord, gainDb: 0},
-		settings: {
-			...profile.settings,
-			// Master is meter-only in the redesign: no hidden
-			// Master gain/mute/Solo Safe may shape Master OUT.
-			masterGainDb: 0,
-			masterMuted: false,
-			masterSoloSafe: false,
-			// Fixed-track entry is centre-monoized in the engine;
-			// the legacy channel selector is not a Gate 1 control.
-			voiceInputChannel: 'stereo',
-			// Plugin-latency compensation has no displayed effect
-			// while inserts are hidden.
-			latencyCompensationMs: 0,
-			mixerFrozenInsertEnabled: null,
-		},
+		settings: neutralSettings(profile),
+	};
+	if (gate === 1) {
+		const routes: Array<Route> = [fixedMain];
+		// Local Monitor switch projected only for the fixed
+		// track (its displayed Monitor button); a saved switch
+		// on a hidden strip/bus cannot produce unexplained
+		// local audio.
+		const monitor = monitorSwitchRoute(profile, fixed.source.id);
+		if (monitor != null) routes.push(monitor);
+		return {
+			...base,
+			sources: [fixed.source],
+			strips: [{...fixed.strip, soloSafe: false}],
+			buses: [],
+			routes,
+		};
+	}
+	// Gate 2 minimal configuration. Selection mirrors the
+	// renderer display (MinimalMixer.ts): first mixer-input
+	// strip is the additional track, first bus is the stereo
+	// Bus; defaults are synthesized when absent so the engine
+	// graph matches the displayed strips before any edit
+	// materializes them into the saved profile.
+	const savedAdditional = findAdditionalInputSource(profile);
+	const additionalSource: StudioSource = savedAdditional ?? {
+		id: ADDITIONAL_INPUT_ID,
+		kind: 'mixer-input',
+		name: 'In1',
+		enabled: true,
+		deviceId: null,
+		channelPairStart: 0,
+		inputKind: 'wasapi-loopback',
+		inputGroup: 'render-loopback',
+		targetProcessId: null,
+		targetProcessName: null,
+		deviceName: null,
+	};
+	const savedAdditionalStrip = profile.strips.find(
+		(strip) => strip.sourceId === additionalSource.id,
+	);
+	const additionalStrip: ChannelStrip = {
+		...(savedAdditionalStrip ?? {
+			sourceId: additionalSource.id,
+			gainDb: 0,
+			muted: false,
+			solo: false,
+			pan: 0,
+			preampPercent: 100,
+		}),
+		sourceId: additionalSource.id,
+		// Stereo track: dual pan defaults L100/R100.
+		panLeft: savedAdditionalStrip?.panLeft ?? -1,
+		panRight: savedAdditionalStrip?.panRight ?? 1,
+	};
+	const bus: StereoBus = profile.buses[0] ?? {
+		id: STEREO_BUS_ID,
+		name: 'Bus1',
+		gainDb: 0,
+		muted: false,
+		solo: false,
+		pan: 0,
+		panLeft: -1,
+		panRight: 1,
+		preampPercent: 100,
+	};
+	const normalizedBus: StereoBus = {
+		...bus,
+		panLeft: bus.panLeft ?? -1,
+		panRight: bus.panRight ?? 1,
+	};
+	// Fixed -> Bus send: the one saved send route, or a
+	// synthesized silent send. Extra saved sends from the
+	// fixed track are preserved in the profile, not routed.
+	const savedSend = profile.routes.find(
+		(route) =>
+			route.fromId === fixed.source.id &&
+			route.toId === bus.id &&
+			route.mainOutput !== true &&
+			!isMonitorRoute(route),
+	);
+	const fixedSend: Route = savedSend ?? {
+		id: FIXED_BUS_SEND_ROUTE_ID,
+		fromId: fixed.source.id,
+		toId: bus.id,
+		enabled: true,
+		gainDb: SEND_SILENT_GAIN_DB,
+		followMainPan: false,
+		pan: 0,
+		muted: false,
+	};
+	const routes: Array<Route> = [fixedMain, fixedSend];
+	// Additional main output: exactly Master, Bus or OFF.
+	// Route gain/pan are not displayed controls, so they are
+	// normalized; the strip fader/pan shape the level.
+	const additionalOutput = resolveAdditionalOutput(profile.routes, additionalSource.id, bus.id);
+	if (additionalOutput !== 'off') {
+		routes.push({
+			id: `route-${additionalSource.id}-main`,
+			fromId: additionalSource.id,
+			toId: additionalOutput === 'bus' ? bus.id : MASTER_IN_ID,
+			enabled: true,
+			gainDb: 0,
+			followMainPan: true,
+			pan: 0,
+			muted: false,
+			mainOutput: true,
+		});
+	}
+	// Bus output is fixed to Master.
+	routes.push({
+		id: `route-${bus.id}-master`,
+		fromId: bus.id,
+		toId: MASTER_IN_ID,
+		enabled: true,
+		gainDb: 0,
+		mainOutput: true,
+	});
+	for (const fromId of [fixed.source.id, additionalSource.id, bus.id]) {
+		const monitor = monitorSwitchRoute(profile, fromId);
+		if (monitor != null) routes.push(monitor);
+	}
+	return {
+		...base,
+		sources: [fixed.source, additionalSource],
+		strips: [fixed.strip, additionalStrip],
+		buses: [normalizedBus],
+		routes,
 	};
 }
