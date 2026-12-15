@@ -285,6 +285,10 @@ export function projectRuntimeProfile(
 			preampPercent: 100,
 		}),
 		sourceId: additionalSource.id,
+		// Stereo track: the legacy single pan is not displayed
+		// (dual pan is), so it must not shape audio as a hidden
+		// balance. Saved value is preserved in the profile.
+		pan: 0,
 		inserts: pluginsWired
 			? (savedAdditionalStrip?.inserts ?? []).slice(0, 16)
 			: undefined,
@@ -305,6 +309,9 @@ export function projectRuntimeProfile(
 	};
 	const normalizedBus: StereoBus = {
 		...bus,
+		// Same hidden-balance neutralization as the additional
+		// track: Bus pan is dual pan only.
+		pan: 0,
 		inserts: pluginsWired ? (bus.inserts ?? []).slice(0, 16) : undefined,
 		panLeft: bus.panLeft ?? -1,
 		panRight: bus.panRight ?? 1,
