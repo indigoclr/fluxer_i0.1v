@@ -25,6 +25,10 @@ import {
 	mapDiscordReactions,
 	pcmPeakDb,
 	queueReceivedPcm,
+	receivePlcFramesToInsert,
+	RtpReorderBuffer,
+	rtpSeqDiff,
+	RECEIVE_REORDER_WINDOW_MS,
 	setDiscordReceivePcmSink,
 } from './DiscordBotAdapter';
 
@@ -272,6 +276,67 @@ describe('Discord voice buffering', () => {
 		expect(plain.ok).toBe(false);
 		expect(forced.ok).toBe(false);
 		expect(forced.error).toBeTruthy();
+	});
+	it('RTP reorder: in-order passes immediately, reordered waits for the gap', () => {
+		// Same-host/LAN case must add zero latency: every in-order
+		// packet releases in the same call.
+		const buffer = new RtpReorderBuffer();
+		const pkt = (seq: number) => Buffer.from([seq]);
+		expect(buffer.push(10, pkt(10), 0).packets).toEqual([pkt(10)]);
+		expect(buffer.push(11, pkt(11), 20).packets).toEqual([pkt(11)]);
+		// WAN reorder: 13 arrives before 12; 13 is held, then both
+		// release in sequence order when 12 lands inside the window.
+		const held = buffer.push(13, pkt(13), 40);
+		expect(held.packets).toEqual([]);
+		expect(held.reordered).toBe(1);
+		expect(buffer.hasGap).toBe(true);
+		const filled = buffer.push(12, pkt(12), 55);
+		expect(filled.packets).toEqual([pkt(12), pkt(13)]);
+		expect(filled.lost).toBe(0);
+		expect(buffer.hasGap).toBe(false);
+	});
+	it('RTP reorder: expired gap declares loss, late packet is dropped', () => {
+		const buffer = new RtpReorderBuffer();
+		const pkt = (seq: number) => Buffer.from([seq]);
+		buffer.push(20, pkt(20), 0);
+		buffer.push(22, pkt(22), 20);
+		buffer.push(23, pkt(23), 40);
+		// Window not yet expired: nothing released, nothing lost.
+		expect(buffer.flushExpired(20 + RECEIVE_REORDER_WINDOW_MS - 1).packets).toEqual([]);
+		const flushed = buffer.flushExpired(20 + RECEIVE_REORDER_WINDOW_MS);
+		expect(flushed.lost).toBe(1); // seq 21
+		expect(flushed.packets).toEqual([pkt(22), pkt(23)]);
+		// The lost packet arriving late must not decode out of order.
+		const late = buffer.push(21, pkt(21), 200);
+		expect(late.packets).toEqual([]);
+		expect(late.droppedLate).toBe(1);
+		// Duplicate of a buffered packet is dropped too.
+		buffer.push(25, pkt(25), 220);
+		expect(buffer.push(25, pkt(25), 225).droppedLate).toBe(1);
+	});
+	it('RTP reorder: sequence wrap and far-future resync', () => {
+		const buffer = new RtpReorderBuffer();
+		const pkt = (seq: number) => Buffer.from([seq & 0xff]);
+		expect(rtpSeqDiff(0, 65535)).toBe(1);
+		expect(rtpSeqDiff(65535, 0)).toBe(65535);
+		buffer.push(65534, pkt(65534), 0);
+		expect(buffer.push(0, pkt(0), 20).packets).toEqual([]); // 65535 missing
+		expect(buffer.push(65535, pkt(65535), 30).packets).toEqual([pkt(65535), pkt(0)]);
+		// A jump far beyond the window resyncs instead of declaring
+		// thousands of lost frames (SSRC reuse / new session).
+		const resync = buffer.push(5000, pkt(5000), 1000);
+		expect(resync.packets).toEqual([pkt(5000)]);
+		expect(resync.lost).toBe(0);
+	});
+	it('PLC insertion is capped and stale loss inserts nothing', () => {
+		expect(receivePlcFramesToInsert(1, 0)).toBe(1);
+		expect(receivePlcFramesToInsert(3, 100)).toBe(3);
+		expect(receivePlcFramesToInsert(50, 0)).toBe(5);
+		expect(receivePlcFramesToInsert(3, 10_000)).toBe(0);
+		expect(receivePlcFramesToInsert(0, 0)).toBe(0);
+		const state = getDiscordBotState();
+		expect(state.receivedLostPackets).toBe(0);
+		expect(state.receivedPlcFrames).toBe(0);
 	});
 	it('speak permission loss is a named send blocker', () => {
 		const base = {botSelfMute: false, botSelfDeaf: false, botServerMute: false, botServerDeaf: false};
