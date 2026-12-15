@@ -104,8 +104,6 @@ export function shouldRecordHistory(options: {
  *  insert area instead of only via duplicate/replace. */
 export const INSERT_SLOT_COUNT = 10;
 export const INSERT_CHAIN_CAPACITY = 16;
-/** Master insert capacity: exactly 5 slots (display and engine). */
-export const MASTER_INSERT_CAPACITY = 5;
 
 export function insertSlotDisplayCount(occupied: number): number {
 	return Math.min(
