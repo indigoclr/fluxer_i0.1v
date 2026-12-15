@@ -670,8 +670,8 @@ class VoiceEngineV2AppMediaExecutionAdapter extends Store {
 		// (the PTT gate covers it); both land post-master anyway.
 		const voiceSendMuted =
 			this.studioVoiceExplicitlyMuted || nonPttMuted || (muted && !pushToTalkGated);
-		// No dedupe: main clears the gate when the call ends, so a
-		// same-value report after reconnect must still land.
+		// No dedupe: the gate is shared Fluxer/Discord state and
+		// survives leaving the call, so every report must land.
 		try {
 			const api = (
 				window as unknown as {
@@ -1588,6 +1588,10 @@ class VoiceEngineV2AppMediaExecutionAdapter extends Store {
 			'applyPushToMuteHold.getCurrentUserVoiceState must be a function',
 		);
 		Keybind.setPushToMuteHeld(held);
+		// Post-master gate first (like PTT): Discord-only sending
+		// and already-muted/deafened states must still track
+		// push-to-mute before any early return.
+		this.reportStudioVoiceSendMuted(this.shouldMuteMicrophonePublication());
 		if (!isPushToMuteActiveFromAppState()) return;
 		const serverVoiceState = getCurrentUserVoiceState();
 		const audioState = this.getEffectiveAudioState({
@@ -1657,8 +1661,21 @@ class VoiceEngineV2AppMediaExecutionAdapter extends Store {
 		});
 		room.remoteParticipants.forEach((participant) => {
 			participant.audioTrackPublications.forEach((publication) => {
-				if (asVoiceTrackSource(publication.source) !== VoiceTrackSource.Microphone) return;
+				const source = asVoiceTrackSource(publication.source);
+				if (source !== VoiceTrackSource.Microphone && source !== VoiceTrackSource.ScreenShareAudio) return;
 				try {
+					if (source === VoiceTrackSource.ScreenShareAudio) {
+						// Deafen silences watched share audio too.
+						// Enabled-only: subscription/desired state
+						// stays owned by the watched-stream logic,
+						// so undeafen restores exactly watched audio.
+						if (deafened) {
+							publication.setEnabled(false);
+						} else if (publication.isDesired || publication.isSubscribed) {
+							publication.setEnabled(true);
+						}
+						return;
+					}
 					if (deafened) {
 						if (publication.isDesired) {
 							publication.setEnabled(false);
