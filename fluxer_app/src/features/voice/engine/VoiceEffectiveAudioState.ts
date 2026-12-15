@@ -5,6 +5,8 @@ import {
 	getVoiceStateByConnectionIdFromMediaEngine,
 } from '@app/features/voice/engine/VoiceMediaEngineBridge';
 import LocalVoiceState from '@app/features/voice/state/LocalVoiceState';
+
+export {shouldDisableRemoteAudioPlayback} from '@app/features/voice/engine/RemoteAudioPlaybackPolicy';
 import {isVoicePermissionMuteActive} from '@app/features/voice/utils/VoicePermissionUtils';
 
 export interface EffectiveAudioState {
