@@ -51,7 +51,7 @@ use capture::{
 };
 use config::{validate_process_loopback_target, Activity, EngineConfig};
 use dsp::{
-    apply_preamp, clamp_output, clipped, encode_pcm_frame, peak_db_channel, BuiltinKind, BuiltinProcessor, DelayLine,
+    apply_preamp, clamp_output, clipped, encode_pcm_frame, peak_db, peak_db_channel, BuiltinKind, BuiltinProcessor, DelayLine,
     SilenceDetector, BLOCK_FRAMES,
 };
 use graph::MixerGraph;
@@ -2619,10 +2619,14 @@ fn process_retry_cooldown_blocks(failures: u32) -> u32 {
 /// which would be raw sending past the visible chain. Other
 /// tracks and the call continue. Shared by all three chains.
 fn process_chain(chain: &mut [ChainSlot], block: &mut [f32], meters_visible: bool, events: &EventSink) {
+    // Previous slot's output peak is this slot's input peak:
+    // one scan per processed slot instead of two channel scans
+    // in plus two out (meter cost measured 2026-12-15).
+    let mut prev_out_db: Option<f32> = None;
     for slot in chain.iter_mut() {
         slot.diag_processed = false;
         slot.diag_in_db = if meters_visible {
-            peak_db_channel(block, 0).max(peak_db_channel(block, 1))
+            prev_out_db.unwrap_or_else(|| peak_db(block))
         } else {
             -120.0
         };
@@ -2648,19 +2652,21 @@ fn process_chain(chain: &mut [ChainSlot], block: &mut [f32], meters_visible: boo
                 }
                 slot.held_builtin_gate_open = None;
             }
+            prev_out_db = Some(slot.diag_out_db);
             continue;
         }
         if let Some(processor) = slot.builtin_processor.as_mut() {
             processor.process(block);
             slot.diag_processed = true;
             if meters_visible {
-                slot.diag_out_db = peak_db_channel(block, 0).max(peak_db_channel(block, 1));
+                slot.diag_out_db = peak_db(block);
                 slot.held_builtin_gr_db = slot.held_builtin_gr_db.min(processor.gain_reduction_db());
                 slot.held_builtin_clip |= processor.clip();
                 slot.held_builtin_in_db = slot.held_builtin_in_db.max(slot.diag_in_db);
                 slot.held_builtin_out_db = slot.held_builtin_out_db.max(slot.diag_out_db);
                 slot.held_builtin_gate_open = processor.gate_open();
             }
+            prev_out_db = Some(slot.diag_out_db);
             continue;
         }
         // process() failure recovery: dry bypass with an
@@ -2671,6 +2677,7 @@ fn process_chain(chain: &mut [ChainSlot], block: &mut [f32], meters_visible: boo
         if slot.failed && slot.plugin.is_some() {
             if slot.process_cooldown_blocks > 0 {
                 slot.process_cooldown_blocks -= 1;
+                prev_out_db = Some(slot.diag_out_db);
                 continue;
             }
             slot.failed = false; // cooldown elapsed: retry below
@@ -2681,7 +2688,7 @@ fn process_chain(chain: &mut [ChainSlot], block: &mut [f32], meters_visible: boo
                 let processed = plugin.process(block);
                 slot.diag_processed = processed;
                 if meters_visible {
-                    slot.diag_out_db = peak_db_channel(block, 0).max(peak_db_channel(block, 1));
+                    slot.diag_out_db = peak_db(block);
                 }
                 if processed {
                     slot.process_failures = 0;
@@ -2707,6 +2714,7 @@ fn process_chain(chain: &mut [ChainSlot], block: &mut [f32], meters_visible: boo
                 }
             }
         }
+        prev_out_db = Some(slot.diag_out_db);
     }
     if chain
         .iter()
