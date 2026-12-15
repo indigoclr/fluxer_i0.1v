@@ -212,7 +212,7 @@ export function resolveAdditionalOutput(
 }
 
 export function selectMinimalMixer(profile: MixerProfileLike): MinimalMixerSelection {
-	const fixedSource =
+	const savedFixedSource =
 		profile.sources.find((source) => source.id === FIXED_TRACK_SOURCE_ID) ??
 		profile.sources.find(isFixedSource) ?? {
 			id: FIXED_TRACK_SOURCE_ID,
@@ -222,6 +222,10 @@ export function selectMinimalMixer(profile: MixerProfileLike): MinimalMixerSelec
 			deviceId: profile.voiceFx.inputDeviceId ?? null,
 			channelPairStart: 0,
 		};
+	// Display copy only (see additionalSource below): no In
+	// on/off is displayed, so enabled=false never silences the
+	// displayed fixed track; the saved value is preserved.
+	const fixedSource = {...savedFixedSource, enabled: true};
 	const fixedStrip =
 		profile.strips.find((strip) => strip.sourceId === fixedSource.id) ?? {
 			sourceId: fixedSource.id,
@@ -235,12 +239,22 @@ export function selectMinimalMixer(profile: MixerProfileLike): MinimalMixerSelec
 		const source = profile.sources.find((candidate) => candidate.id === strip.sourceId);
 		return source?.kind === 'mixer-input';
 	});
-	const additionalSource =
+	const savedAdditionalSource =
 		(additionalStripSaved != null
 			? profile.sources.find((source) => source.id === additionalStripSaved.sourceId)
 			: undefined) ??
 		profile.sources.find((source) => source.kind === 'mixer-input') ??
 		defaultAdditionalSource();
+	// No In on/off control is displayed for the minimal tracks
+	// (output OFF / mute / track-off are the visible silences),
+	// so a saved enabled=false must not be a hidden silence
+	// factor: the displayed additional input is treated as
+	// enabled, exactly as the runtime projection treats it
+	// (RuntimeProfile.ts) and as the engine captures it. The
+	// saved value itself is preserved untouched in the profile;
+	// only this display selection copy is normalized. The
+	// fixed track follows the same rule.
+	const additionalSource = {...savedAdditionalSource, enabled: true};
 	const additionalStrip =
 		profile.strips.find((strip) => strip.sourceId === additionalSource.id) ??
 		defaultAdditionalStrip(additionalSource.id);
@@ -373,4 +387,47 @@ export function additionalSelfCaptures(selection: MinimalMixerSelection): boolea
 		!selection.additionalStrip.muted &&
 		selection.additionalStrip.inactive !== true
 	);
+}
+
+/** Effective-gain cap for feedback / self-capture loops (dB).
+ * Mirrors FEEDBACK_LOOP_GAIN_CAP_DB in BusInput.ts / Mixer.ts;
+ * duplicated as a literal here to keep this module import-light
+ * for the panel warning (the values must move together). */
+export const SELF_CAPTURE_GAIN_CAP_DB = -12;
+
+export interface SelfCaptureGain {
+	/** Path gain before the cap: additional preamp + fader
+	 * (+ Bus preamp + fader when routed through the Bus).
+	 * Master is meter-only (0 dB), the minimal main route is
+	 * unity, so neither adds a stage. */
+	savedDb: number;
+	/** Gain actually applied after the feedback cap. */
+	effectiveDb: number;
+	capDb: number;
+}
+
+function preampDb(percent: number | undefined): number {
+	const value = percent ?? 100;
+	return value > 0 ? 20 * Math.log10(value / 100) : -60;
+}
+
+/**
+ * Current self-capture path gain for the panel warning, or null
+ * when the additional input does not self-capture. The engine
+ * caps the whole loop at SELF_CAPTURE_GAIN_CAP_DB across every
+ * gain stage, so the displayed effective value is the capped
+ * total, never just the route gain.
+ */
+export function additionalSelfCaptureGain(selection: MinimalMixerSelection): SelfCaptureGain | null {
+	if (!additionalSelfCaptures(selection)) return null;
+	const strip = selection.additionalStrip;
+	let savedDb = preampDb(strip.preampPercent) + strip.gainDb;
+	if (selection.additionalOutput === 'bus') {
+		savedDb += preampDb(selection.bus.preampPercent) + selection.bus.gainDb;
+	}
+	return {
+		savedDb,
+		effectiveDb: Math.min(savedDb, SELF_CAPTURE_GAIN_CAP_DB),
+		capDb: SELF_CAPTURE_GAIN_CAP_DB,
+	};
 }
