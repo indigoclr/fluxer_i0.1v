@@ -29,6 +29,14 @@ import {studioRingWorkletSource} from '@app/features/voice/studio/StudioWorkletS
 export const LOCAL_MONITOR_BUS = 254;
 /** Discord Bot receive playback (decoded peer audio from main). */
 export const DISCORD_RECEIVE_BUS = 252;
+/** Jitter prebuffer for Discord receive. 60 ms proved too shallow
+ * on the real path (main-process tick + IPC + renderer main
+ * thread all sit between the network and this ring): one stall
+ * drained it and, with input then arriving at exactly realtime
+ * rate, standing fill never recovered, so receive stayed
+ * severely choppy while send was smooth. 120 ms absorbs those
+ * stalls; the added latency is the stability-first trade. */
+export const DISCORD_RECEIVE_JITTER_MS = 120;
 
 interface StudioPcmFrame {
 	bus: number;
@@ -95,11 +103,15 @@ async function startPlayer(bus: number): Promise<void> {
 			numberOfInputs: 0,
 			numberOfOutputs: 1,
 			outputChannelCount: [2],
-			// Discord receive is network-paced 20 ms chunks: a 60 ms
-			// jitter prebuffer keeps the ring from underrunning at
-			// every chunk boundary. Local monitor is engine-paced
-			// 5 ms frames and keeps the low-latency default.
-			processorOptions: {channels: 2, jitterBufferMs: bus === DISCORD_RECEIVE_BUS ? 60 : 0},
+			// Discord receive is network/main/IPC-paced 20 ms chunks:
+			// the jitter prebuffer keeps the ring from underrunning
+			// at every chunk boundary and through main/renderer
+			// stalls. Local monitor is engine-paced 5 ms frames and
+			// keeps the low-latency default.
+			processorOptions: {
+				channels: 2,
+				jitterBufferMs: bus === DISCORD_RECEIVE_BUS ? DISCORD_RECEIVE_JITTER_MS : 0,
+			},
 		});
 		const path = studioLatencyPathForBus(bus);
 		node.port.onmessage = (event) => recordStudioWorkletStats(path, event.data);
@@ -141,7 +153,14 @@ async function startPlayer(bus: number): Promise<void> {
 			elementDestination,
 			lastFrameAt: Date.now(),
 			stopTimer: setInterval(() => {
-				if (Date.now() - current.lastFrameAt > 3000) stopPlayer(bus);
+				// Discord receive pauses between utterances: tearing
+				// the context/worklet down after 3 s of silence made
+				// every later utterance pay context creation (a
+				// renderer stall) plus a cold prebuffer. Keep the
+				// receive player warm for 30 s; local monitor keeps
+				// the short release.
+				const idleLimitMs = bus === DISCORD_RECEIVE_BUS ? 30_000 : 3000;
+				if (Date.now() - current.lastFrameAt > idleLimitMs) stopPlayer(bus);
 			}, 1000),
 		};
 		const state = busState(bus);
@@ -220,7 +239,7 @@ export function ensureStudioLocalMonitor(): void {
 			// Keep only the newest frames while the context starts
 			// (bounded standing latency, same policy as the bridge).
 			state.pendingFrames.push(frame.samples);
-			if (state.pendingFrames.length > 6) state.pendingFrames = state.pendingFrames.slice(-6);
+			if (state.pendingFrames.length > 12) state.pendingFrames = state.pendingFrames.slice(-12);
 			if (state.starting == null) {
 				state.starting = startPlayer(frame.bus).finally(() => {
 					state.starting = null;
