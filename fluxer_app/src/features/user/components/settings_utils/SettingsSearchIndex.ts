@@ -15,6 +15,7 @@ import {
 import {
 	getSearchableItemsFromRegistry,
 	getSectionDefinition,
+	getSectionVisibilityFingerprint,
 	type SearchableSettingItem,
 	type UserSettingsTabType,
 } from '@app/features/user/components/settings_utils/SettingsSectionRegistry';
@@ -137,16 +138,34 @@ function createSearchableItems(): Array<SearchableSettingItem> {
 }
 
 let cachedSearchableItems: Array<SearchableSettingItem> | null = null;
+let cachedVisibilityFingerprint: string | null = null;
+
+/**
+ * Visibility of every searchable entry right now. Several
+ * isVisible predicates resolve asynchronously after startup
+ * (desktop/portable info, account state, rollouts), so a cache
+ * built before they settle must not keep offering entries that
+ * turned out unusable — or hiding ones that became usable.
+ */
+function currentVisibilityFingerprint(): string {
+	return (
+		getSectionVisibilityFingerprint() +
+		ADDITIONAL_SEARCHABLE_ITEMS.map((item) => (isSearchableDescriptorVisible(item) ? '1' : '0')).join('')
+	);
+}
 
 function getSearchableItems(): Array<SearchableSettingItem> {
-	if (!cachedSearchableItems) {
+	const fingerprint = currentVisibilityFingerprint();
+	if (!cachedSearchableItems || fingerprint !== cachedVisibilityFingerprint) {
 		cachedSearchableItems = createSearchableItems();
+		cachedVisibilityFingerprint = fingerprint;
 	}
 	return cachedSearchableItems;
 }
 
 function invalidateSearchCache(): void {
 	cachedSearchableItems = null;
+	cachedVisibilityFingerprint = null;
 }
 
 onLocaleChange(invalidateSearchCache);
