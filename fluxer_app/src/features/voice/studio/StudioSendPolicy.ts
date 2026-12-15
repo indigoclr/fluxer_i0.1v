@@ -11,15 +11,15 @@
  * final design an engine/plugin failure is no-send plus an
  * explicit display, never a raw-microphone fallback.
  *
- * Gate 1 replaces this seam by making the fixed track feed the
- * stereo Master OUT. Until a later gate is actually wired, its
+ * Gate 1 replaces this seam: the fixed track feeds the
+ * stereo Master OUT as the single Fluxer voice send. Until a later gate is actually wired, its
  * controls are not displayed at all (not greyed out): every
  * visible control in a build must work in that build. The
  * current UI appearance is preserved for everything that is
  * displayed, and later gates restore the same appearance when
  * their wiring lands.
  */
-export const VOICE_SEND_GATE = 0;
+export const VOICE_SEND_GATE = 1;
 
 export type StudioSendMode = 'standard' | 'master' | 'unavailable' | 'inactive';
 
@@ -121,12 +121,18 @@ const MIXER_KEYBIND_ACTIONS = new Set([
 	'studio_mixer_undo',
 	'studio_mixer_redo',
 	'studio_mixer_track_rename',
-	'studio_mixer_track_move',
 	'studio_mixer_close',
 	'studio_mixer_reset_control',
+	'studio_mixer_meter',
+]);
+
+// Track move / assign-scope / Solo Safe need the Gate 2 routing
+// surface (more than the fixed track); they are not displayed in
+// Gate 1 even though the fixed-track mixer itself is.
+const ROUTING_KEYBIND_ACTIONS = new Set([
+	'studio_mixer_track_move',
 	'studio_mixer_assign_scope',
 	'studio_mixer_solo_safe',
-	'studio_mixer_meter',
 ]);
 
 const PLUGIN_KEYBIND_ACTIONS = new Set([
@@ -139,6 +145,7 @@ const PLUGIN_KEYBIND_ACTIONS = new Set([
 
 export function isKeybindActionVisible(action: string, gate: number = VOICE_SEND_GATE): boolean {
 	if (PLUGIN_KEYBIND_ACTIONS.has(action)) return isStudioPluginUiVisible(gate);
+	if (ROUTING_KEYBIND_ACTIONS.has(action)) return isStudioRoutingUiVisible(gate);
 	if (MIXER_KEYBIND_ACTIONS.has(action)) return isStudioMixerUiVisible(gate);
 	return true;
 }
