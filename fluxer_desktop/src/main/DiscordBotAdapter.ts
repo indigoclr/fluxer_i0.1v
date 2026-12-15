@@ -169,6 +169,16 @@ export interface DiscordBotState {
 	readonly receivedPackets: number;
 	readonly decodedPackets: number;
 	readonly decodeErrors: number;
+	/** WAN receive diagnostics (2026-12-15): RTP packets declared
+	 * lost by the reorder buffer, packets that arrived out of
+	 * order, late/duplicate packets dropped, and Opus PLC frames
+	 * inserted at the loss position. Same-host/LAN receive shows
+	 * ~0 here; remote receive choppiness must show up in these
+	 * numbers instead of being invisible. */
+	readonly receivedLostPackets: number;
+	readonly receivedReorderedPackets: number;
+	readonly receivedLatePackets: number;
+	readonly receivedPlcFrames: number;
 	readonly receivePeakDb: number;
 	readonly connectionStatus: string;
 	readonly rejoinAttempts: number;
@@ -501,6 +511,14 @@ interface VoiceReceiverLike {
 		userId: string,
 		options?: unknown,
 	): {on(event: string, handler: (chunk: Buffer) => void): void; destroy?: () => void};
+	/** Internal @discordjs/voice UDP entry point. Wrapped (when
+	 * present) by the RTP reorder buffer below; the library
+	 * registers `receiver.onUdpMessage` on its UDP socket when
+	 * networking attaches, so wrapping synchronously right after
+	 * joinVoiceChannel returns puts the buffer in front of
+	 * decrypt/DAVE/decode. Absent/changed shape = pass-through. */
+	onUdpMessage?: (msg: Buffer) => void;
+	ssrcMap?: {get(ssrc: number): {userId?: string} | undefined};
 }
 interface VoiceConnectionLike {
 	destroy(): void;
@@ -582,6 +600,10 @@ let droppedSendBytes = 0;
 let receivedPackets = 0;
 let decodedPackets = 0;
 let decodeErrors = 0;
+let receivedLostPackets = 0;
+let receivedReorderedPackets = 0;
+let receivedLatePackets = 0;
+let receivedPlcFrames = 0;
 let receivePeakDb = -120;
 let botSelfMute = false;
 let botSelfDeaf = false;
@@ -830,6 +852,248 @@ function dropReceiveSpeaker(userId: string): void {
 	receiveSpeakers.delete(userId);
 }
 
+/**
+ * RTP reorder/loss layer (2026-12-15, "only same-host send/receive
+ * is stable"): @discordjs/voice's receiver pushes Opus packets in
+ * raw UDP arrival order — no sequence/timestamp is exposed, no
+ * reordering, no loss detection, and a decrypt failure destroys
+ * the speaker's stream. On the same host/LAN packets arrive
+ * in-order and lossless, so receive sounded fine; from a remote
+ * peer, WAN reordering decoded frames out of order (garble),
+ * loss silently compressed the timeline by 20 ms per packet with
+ * a decoder-state discontinuity, and DAVE decrypt of a reordered
+ * frame could kill the subscription until the next >100 ms
+ * silence gap. This buffer sits in front of the library's UDP
+ * handler: in-order packets pass immediately (zero added latency
+ * in the stable case), out-of-order packets wait up to
+ * RECEIVE_REORDER_WINDOW_MS for the missing sequence, a gap that
+ * outlives the window is declared lost (counted, and concealed
+ * with Opus PLC at the correct position by the decode handler),
+ * and late/duplicate packets are dropped instead of decoded out
+ * of order. Sequence arithmetic is 16-bit wrap-safe; a jump far
+ * beyond the window resyncs (SSRC reuse / new session) instead
+ * of declaring thousands of lost frames.
+ */
+export const RECEIVE_REORDER_WINDOW_MS = 80;
+export const RECEIVE_REORDER_MAX_PACKETS = 25; // 500 ms hard cap
+export const RECEIVE_MAX_PLC_INSERT_FRAMES = 5;
+/** Pending PLC older than this is stale (utterance already over). */
+export const RECEIVE_PLC_PENDING_TTL_MS = 500;
+
+/** Forward distance from `expected` to `seq` in 16-bit RTP space. */
+export function rtpSeqDiff(seq: number, expected: number): number {
+	return (seq - expected + 0x10000) % 0x10000;
+}
+
+export interface RtpRelease {
+	packets: Array<Buffer>;
+	lost: number;
+	droppedLate: number;
+	reordered: number;
+}
+
+export class RtpReorderBuffer {
+	private expected: number | null = null;
+	private readonly buffered = new Map<number, Buffer>();
+	private gapSinceMs: number | null = null;
+
+	get hasGap(): boolean {
+		return this.gapSinceMs != null && this.buffered.size > 0;
+	}
+
+	reset(): void {
+		this.expected = null;
+		this.buffered.clear();
+		this.gapSinceMs = null;
+	}
+
+	private drain(release: RtpRelease): void {
+		while (this.expected != null && this.buffered.has(this.expected)) {
+			release.packets.push(this.buffered.get(this.expected)!);
+			this.buffered.delete(this.expected);
+			this.expected = (this.expected + 1) % 0x10000;
+		}
+		if (this.buffered.size === 0) this.gapSinceMs = null;
+	}
+
+	/** Declare every sequence before the lowest buffered one lost
+	 * and release the consecutive run behind it. */
+	private declareLoss(release: RtpRelease, nowMs: number): void {
+		if (this.expected == null || this.buffered.size === 0) return;
+		let lowest = -1;
+		let lowestDiff = Number.POSITIVE_INFINITY;
+		for (const seq of this.buffered.keys()) {
+			const diff = rtpSeqDiff(seq, this.expected);
+			if (diff < lowestDiff) {
+				lowestDiff = diff;
+				lowest = seq;
+			}
+		}
+		if (lowest < 0) return;
+		release.lost += lowestDiff;
+		this.expected = lowest;
+		this.drain(release);
+		this.gapSinceMs = this.buffered.size > 0 ? nowMs : null;
+	}
+
+	push(seq: number, packet: Buffer, nowMs: number): RtpRelease {
+		const release: RtpRelease = {packets: [], lost: 0, droppedLate: 0, reordered: 0};
+		seq %= 0x10000;
+		if (this.expected == null) {
+			this.expected = (seq + 1) % 0x10000;
+			release.packets.push(packet);
+			return release;
+		}
+		const diff = rtpSeqDiff(seq, this.expected);
+		if (diff === 0) {
+			release.packets.push(packet);
+			this.expected = (this.expected + 1) % 0x10000;
+			this.drain(release);
+			if (this.buffered.size > 0 && this.gapSinceMs == null) this.gapSinceMs = nowMs;
+			return release;
+		}
+		if (diff >= 0x8000) {
+			// Already played or declared lost: decoding it now
+			// would insert out-of-order audio.
+			release.droppedLate += 1;
+			return release;
+		}
+		if (diff > RECEIVE_REORDER_MAX_PACKETS) {
+			// Far-future jump: new session/SSRC reuse, not a
+			// 500 ms+ loss burst. Resync on this packet.
+			release.droppedLate += this.buffered.size;
+			this.buffered.clear();
+			this.gapSinceMs = null;
+			this.expected = (seq + 1) % 0x10000;
+			release.packets.push(packet);
+			return release;
+		}
+		if (this.buffered.has(seq)) {
+			release.droppedLate += 1;
+			return release;
+		}
+		this.buffered.set(seq, packet);
+		release.reordered += 1;
+		if (this.gapSinceMs == null) this.gapSinceMs = nowMs;
+		if (this.buffered.size >= RECEIVE_REORDER_MAX_PACKETS) {
+			this.declareLoss(release, nowMs);
+		}
+		return release;
+	}
+
+	/** Release buffered packets whose missing predecessors have
+	 * been awaited past the reorder window. */
+	flushExpired(nowMs: number): RtpRelease {
+		const release: RtpRelease = {packets: [], lost: 0, droppedLate: 0, reordered: 0};
+		if (this.gapSinceMs == null || nowMs - this.gapSinceMs < RECEIVE_REORDER_WINDOW_MS) {
+			return release;
+		}
+		this.declareLoss(release, nowMs);
+		return release;
+	}
+}
+
+/** PLC frames to insert before the next real packet for a user:
+ * capped, and zero when the loss is stale (utterance ended). */
+export function receivePlcFramesToInsert(pending: number, ageMs: number): number {
+	if (!Number.isFinite(pending) || pending <= 0) return 0;
+	if (!Number.isFinite(ageMs) || ageMs > RECEIVE_PLC_PENDING_TTL_MS) return 0;
+	return Math.min(Math.floor(pending), RECEIVE_MAX_PLC_INSERT_FRAMES);
+}
+
+interface ReorderEntry {
+	buffer: RtpReorderBuffer;
+	timer: ReturnType<typeof setTimeout> | null;
+}
+const reorderBySsrc = new Map<number, ReorderEntry>();
+/** Declared-lost frames awaiting PLC insertion, per user. */
+const pendingPlcByUser = new Map<string, {frames: number; atMs: number}>();
+/** Last decoded-packet time per user (error resubscribe gate). */
+const lastReceiveDataAtMs = new Map<string, number>();
+const lastReceiveResubscribeAtMs = new Map<string, number>();
+
+function clearReceiveReorder(): void {
+	for (const entry of reorderBySsrc.values()) {
+		if (entry.timer != null) clearTimeout(entry.timer);
+	}
+	reorderBySsrc.clear();
+	pendingPlcByUser.clear();
+	lastReceiveDataAtMs.clear();
+	lastReceiveResubscribeAtMs.clear();
+}
+
+/**
+ * Wrap the library receiver's UDP entry point with the reorder
+ * buffer. Must run synchronously after joinVoiceChannel returns,
+ * before networking attaches its UDP socket (it registers
+ * `receiver.onUdpMessage` at attach time). Any shape mismatch or
+ * wrapper failure falls back to the original handler untouched —
+ * receive must never break because of this layer.
+ */
+function installReceiveReorder(receiver: VoiceReceiverLike | undefined): void {
+	if (receiver == null || typeof receiver.onUdpMessage !== 'function') return;
+	const original = receiver.onUdpMessage.bind(receiver);
+	const deliver = (ssrc: number, release: RtpRelease): void => {
+		receivedLostPackets += release.lost;
+		receivedReorderedPackets += release.reordered;
+		receivedLatePackets += release.droppedLate;
+		if (release.lost > 0 && receiving) {
+			// Conceal at the exact timeline position: the decode
+			// handler inserts PLC frames before this user's next
+			// real packet.
+			try {
+				const userId = receiver.ssrcMap?.get(ssrc)?.userId;
+				if (userId != null) {
+					const pending = pendingPlcByUser.get(userId);
+					pendingPlcByUser.set(userId, {
+						frames: Math.min(
+							(pending?.frames ?? 0) + release.lost,
+							RECEIVE_MAX_PLC_INSERT_FRAMES,
+						),
+						atMs: Date.now(),
+					});
+				}
+			} catch {
+				// SSRC map shape changed: loss is still counted.
+			}
+		}
+		for (const packet of release.packets) original(packet);
+	};
+	receiver.onUdpMessage = (msg: Buffer): void => {
+		try {
+			// RTP v2, Opus payload type 120, 12-byte header — the
+			// only packets the library itself would accept.
+			if (msg.length < 12 || (msg[0]! >> 6) !== 2 || (msg[1]! & 0x7f) !== 120) {
+				original(msg);
+				return;
+			}
+			const seq = msg.readUInt16BE(2);
+			const ssrc = msg.readUInt32BE(8);
+			let entry = reorderBySsrc.get(ssrc);
+			if (entry == null) {
+				entry = {buffer: new RtpReorderBuffer(), timer: null};
+				reorderBySsrc.set(ssrc, entry);
+			}
+			const current = entry;
+			deliver(ssrc, current.buffer.push(seq, msg, Date.now()));
+			if (current.buffer.hasGap && current.timer == null) {
+				current.timer = setTimeout(() => {
+					current.timer = null;
+					try {
+						deliver(ssrc, current.buffer.flushExpired(Date.now()));
+					} catch {
+						// Flush failure must not break the connection;
+						// buffered packets release on later arrivals.
+					}
+				}, RECEIVE_REORDER_WINDOW_MS);
+				current.timer.unref?.();
+			}
+		} catch {
+			original(msg);
+		}
+	};
+}
+
 function clearReceiveDecoders(): void {
 	for (const decoder of receiveDecoders.values()) {
 		try { decoder.delete(); } catch { /* already gone */ }
@@ -839,6 +1103,7 @@ function clearReceiveDecoders(): void {
 	receiveTickTimer = null;
 	receiveNextTickAtMs = 0;
 	receiveSpeakers.clear();
+	clearReceiveReorder();
 }
 let notificationSink: ((notification: DiscordNotification) => void) | null = null;
 let voiceStateSink: (() => void) | null = null;
@@ -1125,6 +1390,10 @@ export function getDiscordBotState(): DiscordBotState {
 		receivedPackets,
 		decodedPackets,
 		decodeErrors,
+		receivedLostPackets,
+		receivedReorderedPackets,
+		receivedLatePackets,
+		receivedPlcFrames,
 		receivePeakDb: Math.round(receivePeakDb * 10) / 10,
 		connectionStatus: connection?.state?.status ?? 'none',
 		rejoinAttempts: (connection as {rejoinAttempts?: number} | null)?.rejoinAttempts ?? 0,
@@ -1932,6 +2201,10 @@ export async function joinDiscordVoice(
 		receivedPackets = 0;
 		decodedPackets = 0;
 		decodeErrors = 0;
+		receivedLostPackets = 0;
+		receivedReorderedPackets = 0;
+		receivedLatePackets = 0;
+		receivedPlcFrames = 0;
 		receivePeakDb = -120;
 		// Opus decoder for receive playback (direct dependency,
 		// shipped in the portable build). Missing decoder degrades
@@ -1963,6 +2236,10 @@ export async function joinDiscordVoice(
 			// DAVE is enforced by Discord; never opt out.
 			daveEncryption: true,
 		});
+		// Synchronous, before networking attaches UDP: reorder/
+		// loss layer in front of decrypt/DAVE/decode (remote-peer
+		// choppiness; same-host traffic passes through untouched).
+		installReceiveReorder(connection.receiver);
 		const current = connection;
 		current.on?.('error', ((error: Error) => {
 			voiceError = plainDiscordError(error);
@@ -2041,8 +2318,37 @@ export async function joinDiscordVoice(
 				userStream.on('data', (chunk: Buffer) => {
 					receivedBytes += chunk.length;
 					receivedPackets += 1;
+					lastReceiveDataAtMs.set(userId, Date.now());
 					if (decoder == null || receivePcmSink == null) return;
 					try {
+						// Declared-lost frames before this packet:
+						// Opus PLC (empty payload) keeps the 20 ms
+						// timeline and decoder state continuous
+						// instead of compressing the gap into a
+						// discontinuity. opusscript returns a 60 ms
+						// buffer; only the first 20 ms is the frame.
+						const pending = pendingPlcByUser.get(userId);
+						if (pending != null) {
+							pendingPlcByUser.delete(userId);
+							const insert = receivePlcFramesToInsert(
+								pending.frames,
+								Date.now() - pending.atMs,
+							);
+							for (let i = 0; i < insert; i++) {
+								const plcPcm = decoder.decode(Buffer.alloc(0)).subarray(
+									0,
+									RECEIVE_FRAME_FRAMES * 2 * 2,
+								);
+								const plcSamples = new Float32Array(
+									Math.floor(plcPcm.length / 2),
+								);
+								for (let s = 0; s < plcSamples.length; s++) {
+									plcSamples[s] = plcPcm.readInt16LE(s * 2) / 32768;
+								}
+								receivedPlcFrames += 1;
+								queueReceivedPcm(userId, plcSamples);
+							}
+						}
 						const pcm = decoder.decode(chunk);
 						receivedPcmBytes += pcm.length;
 						decodedPackets += 1;
@@ -2069,6 +2375,21 @@ export async function joinDiscordVoice(
 					if (held != null) {
 						receiveDecoders.delete(userId);
 						try { held.delete(); } catch { /* already gone */ }
+					}
+					// The library destroys this stream on a decrypt
+					// failure (WAN reorder/DAVE epoch). Previously
+					// receive then stayed dead until the speaker
+					// paused >100 ms and speaking-start refired.
+					// Resubscribe promptly for an active speaker
+					// (rate-limited so a persistent failure cannot
+					// spin); the next packets usually decrypt fine
+					// once the ratchet has advanced.
+					const now = Date.now();
+					const lastData = lastReceiveDataAtMs.get(userId) ?? 0;
+					const lastRetry = lastReceiveResubscribeAtMs.get(userId) ?? 0;
+					if (receiving && now - lastData < 2000 && now - lastRetry >= 500) {
+						lastReceiveResubscribeAtMs.set(userId, now);
+						setTimeout(() => subscribeReceiveUser?.(userId), 50).unref?.();
 					}
 				});
 				userStream.on('end', () => {
