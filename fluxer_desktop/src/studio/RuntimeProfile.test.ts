@@ -187,7 +187,7 @@ describe('Gate 1 runtime profile projection', () => {
 		expect(runtime.settings.audioShareOutput?.id).toBe('out-1');
 	});
 
-	it('projects only the fixed-track local Monitor switch', () => {
+	it('projects only the fixed-track local Monitor switch; muted switch is OFF', () => {
 		const saved = pollutedProfile();
 		const withFixedMonitor: StudioProfile = {
 			...saved,
@@ -204,9 +204,19 @@ describe('Gate 1 runtime profile projection', () => {
 				},
 			],
 		};
+		// Displayed Monitor is enabled && !muted: this saved
+		// muted switch shows OFF and must not play locally.
 		const runtime = projectRuntimeProfile(withFixedMonitor, 1);
-		expect(runtime.routes.map((route) => route.id)).toEqual(['route-mic-master', 'route-fixed-monitor']);
-		expect(runtime.routes[1]).toMatchObject({enabled: true, gainDb: 0, muted: false});
+		expect(runtime.routes.map((route) => route.id)).toEqual(['route-mic-master']);
+		const unmuted: StudioProfile = {
+			...withFixedMonitor,
+			routes: withFixedMonitor.routes.map((route) =>
+				route.id === 'route-fixed-monitor' ? {...route, muted: false} : route,
+			),
+		};
+		const runtimeOn = projectRuntimeProfile(unmuted, 1);
+		expect(runtimeOn.routes.map((route) => route.id)).toEqual(['route-mic-master', 'route-fixed-monitor']);
+		expect(runtimeOn.routes[1]).toMatchObject({enabled: true, gainDb: 0, muted: false});
 	});
 });
 
@@ -397,5 +407,57 @@ describe('Gate 5 runtime profile projection', () => {
 		const runtime = projectRuntimeProfile(pollutedProfile());
 		expect(runtime.sources).toHaveLength(2);
 		expect(runtime.buses).toHaveLength(1);
+	});
+});
+
+describe('batch A runtime fixes', () => {
+	it('muted Monitor switch stays off in the projection', () => {
+		const saved = pollutedProfile();
+		const muted: StudioProfile = {
+			...saved,
+			routes: saved.routes.map((route) =>
+				route.id === 'route-monitor' ? {...route, muted: true} : route,
+			),
+		};
+		const runtime = projectRuntimeProfile(muted, 5);
+		expect(runtime.routes.some((route) => route.masterDestination === 'local-monitor')).toBe(false);
+	});
+
+	it('reserved bus ids are skipped like the engine', () => {
+		const saved = pollutedProfile();
+		const reserved: StudioProfile = {
+			...saved,
+			buses: [
+				{...saved.buses[0]!, id: 'local-monitor', name: 'Reserved'},
+				{...saved.buses[0]!, id: 'input-1', name: 'AdditionalId'},
+				{...saved.buses[1]!},
+			],
+		};
+		const runtime = projectRuntimeProfile(reserved, 5);
+		expect(runtime.buses.map((bus) => bus.id)).toEqual(['bus-hidden']);
+	});
+
+	it('group-only process additional input canonicalizes; PID drops exe name', () => {
+		const saved = pollutedProfile();
+		const processProfile: StudioProfile = {
+			...saved,
+			sources: saved.sources.map((source) =>
+				source.kind === 'mixer-input'
+					? {
+							...source,
+							inputKind: undefined,
+							inputGroup: 'process-loopback' as const,
+							targetProcessId: 1234,
+							targetProcessName: 'DAW.exe',
+						}
+					: source,
+			),
+		};
+		const runtime = projectRuntimeProfile(processProfile, 5);
+		expect(runtime.sources[1]?.inputKind).toBe('wasapi-process-loopback');
+		expect(runtime.sources[1]?.inputGroup).toBe('process-loopback');
+		// Saved name preserved; runtime copy matches PID only.
+		expect(runtime.sources[1]?.targetProcessName).toBeNull();
+		expect(processProfile.sources[1]?.targetProcessName).toBe('DAW.exe');
 	});
 });
