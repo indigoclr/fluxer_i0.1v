@@ -76,7 +76,8 @@ import {isIoDetectErrorResponse, masterIoDetectLine, retainPreviousOnIoDetectErr
 
 export type {MixerLatencyInfo} from '@app/features/voice/components/mixer/MasterLatency';
 export type {MixerIoDetectStatus} from '@app/features/voice/components/mixer/MasterIoDetect';
-import {getStandardMicSyncState, syncStudioMicNoneToStandard, syncStudioMicToStandard} from '@app/features/voice/studio/MicDeviceSync';
+import {beginMixerMicExplicitSelection, beginMixerMicNoneExplicitSelection, getStandardMicSyncState, syncStudioMicNoneToStandard, syncStudioMicToStandard} from '@app/features/voice/studio/MicDeviceSync';
+import {enumerateShareInputs} from '@app/features/voice/studio/ShareInputsEnumeration';
 import {isStudioPluginUiVisible, isStudioRoutingUiVisible} from '@app/features/voice/studio/StudioSendPolicy';
 import {
 	FEEDBACK_LOOP_GAIN_CAP_DB,
@@ -3365,22 +3366,16 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 	const shareInputsSeqRef = useRef(0);
 	const loadShareInputs = useCallback(async () => {
 		const seq = ++shareInputsSeqRef.current;
-		const api = (
-			window as unknown as {
-				fluxerStudio?: {listShareInputs?: () => Promise<unknown>};
-			}
-		).fluxerStudio;
-		if (api == null || typeof api.listShareInputs !== 'function') {
-			setShareInputs((previous) => previous ?? []);
-			setShareInputsError('入力一覧APIを利用できません（デスクトップ版のみ）。現在の入力は保持されます。');
-			return;
-		}
 		setShareInputsLoading(true);
 		try {
-			const raw = (await api.listShareInputs()) as Record<string, unknown> | null;
+			// Enumeration is owned by ShareInputsEnumeration
+			// (single-flight, one normalized error); this bank is
+			// the display owner and shows the error once, on the
+			// Master I/O detect line — never repeated per strip.
+			const {raw, error} = await enumerateShareInputs();
 			if (seq !== shareInputsSeqRef.current) return;
 			const lists =
-				raw != null && typeof raw === 'object'
+				raw != null
 					? [
 							...parseShareInputs(raw.capture, 'capture'),
 							...parseShareInputs(raw.render, 'render-loopback'),
@@ -3391,19 +3386,7 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 			setShareInputs((previous) =>
 				failed ? retainPreviousOnIoDetectError(previous, null) ?? [] : lists,
 			);
-			setShareInputsError(
-				raw != null && typeof raw.error === 'string' && raw.error !== ''
-					? raw.error
-					: failed
-						? '入力一覧を取得できませんでした（現在の入力は保持されます）'
-						: null,
-			);
-		} catch (loadError) {
-			if (seq !== shareInputsSeqRef.current) return;
-			setShareInputs((previous) => previous ?? []);
-			setShareInputsError(
-				`入力一覧を取得できませんでした: ${loadError instanceof Error ? loadError.message : String(loadError)}（現在の入力は保持されます）`,
-			);
+			setShareInputsError(error);
 		} finally {
 			if (seq === shareInputsSeqRef.current) setShareInputsLoading(false);
 		}
@@ -3565,11 +3548,11 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 		// classId pinned: same shell, different plugins in multiple slots.
 		return {id, name: pl.name, enabled: true, bypassed: false, classId: pl.classId ?? null, path: pl.path, stateBase64: null, builtinKind: null, builtinParams: undefined};
 	};
-	const shareInputNote =
-		shareInputsError ??
-		(shareInputs != null && shareInputs.length === 0 && !shareInputsLoading
-			? '入力が未検出です。マスター上部のI/O検出を押してください（現在の入力は保持されます）。'
-			: null);
+	// Enumeration error / not-detected is shown once, on the
+	// Master I/O detect line (the single detection entry point).
+	// Repeating it as a warning note on the fixed and additional
+	// strips made one enumeration failure appear on three
+	// surfaces at once.
 
 	// Wide mode and meter size change abolished (2026-12-15):
 	// strips are always narrow and meters are fixed size. Saved
@@ -4134,9 +4117,9 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 					const currentMicId = source?.deviceId ?? profile.voiceFx.inputDeviceId ?? null;
 					const currentInList =
 						currentMicId == null || captureInputs.some((input) => input.id === currentMicId);
-					ioInputNote = shareInputNote ?? undefined;
+					// Enumeration error lives on Master I/O detect only.
 					// Enumeration failure: hide the dead selector
-					// (note + ! badge remain), never disabled residue.
+					// (Master I/O detect error remains), never disabled residue.
 					ioInputSelector = shareInputsError != null && captureInputs.length === 0 ? undefined : (
 						<>
 							<select
@@ -4148,6 +4131,16 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 								onChange={(event) => {
 									const deviceId = event.target.value === '' ? null : event.target.value;
 									const chosen = captureInputs.find((input) => input.id === deviceId);
+									// Provisional guard at the instant of the
+									// explicit selection, BEFORE the profile
+									// edit: the edit can trigger bridge
+									// verification synchronously, and it must
+									// not sync the old standard device back
+									// over this choice while sync is pending.
+									const syncGeneration =
+										chosen != null
+											? beginMixerMicExplicitSelection(chosen.name, chosen.id)
+											: beginMixerMicNoneExplicitSelection();
 									edit((draft) => {
 										draft.voiceFx.inputDeviceId = deviceId;
 										const target = draft.sources.find(
@@ -4162,7 +4155,7 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 									// different namespaces); any failure = unresolved
 									// badge, no guess, no silent revert.
 									if (chosen != null) {
-										void syncStudioMicToStandard(chosen.name, chosen.id).then((match) => {
+										void syncStudioMicToStandard(chosen.name, chosen.id, syncGeneration).then((match) => {
 											if (match?.kind !== 'unique') {
 												setEditorNote(
 													getStandardMicSyncState().message ??
@@ -4173,7 +4166,7 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 									} else {
 										// Default/none: sync standard to 'default'
 										// explicitly and resolve the actual endpoint.
-										void syncStudioMicNoneToStandard().then(() => {
+										void syncStudioMicNoneToStandard(syncGeneration).then(() => {
 											const sync = getStandardMicSyncState();
 											if (sync.unresolved) setEditorNote(sync.message);
 										});
@@ -4245,7 +4238,7 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 					const selectedInput = inputs.find(
 						(input) => `${input.group}:${input.id}` === currentValue,
 					);
-					ioInputNote = shareInputNote ?? selectedInputWarning(selectedInput) ?? undefined;
+					ioInputNote = selectedInputWarning(selectedInput) ?? undefined;
 					ioInputSelector = shareInputsError != null && inputs.length === 0 ? undefined : (
 						<>
 							<select
