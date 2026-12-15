@@ -121,7 +121,7 @@ describe('routing validation', () => {
 		const profile = defaultStudioProfile();
 		expect(profile.settings.masterInMigrated).toBe(true);
 		expect(profile.routes).toEqual([
-			expect.objectContaining({fromId: 'voice-mic', toId: 'master-in', masterDestination: 'fluxer-voice', mainOutput: true}),
+			expect.objectContaining({fromId: 'voice-mic', toId: 'master-in', mainOutput: true}),
 		]);
 		// No initial routing into or out of any bus track, and the
 		// generic input is unrouted until the user assigns it.
@@ -134,7 +134,7 @@ describe('routing validation', () => {
 		expect(profile.routes.some((route) => route.fromId === 'input-1')).toBe(false);
 	});
 
-	it('MasterIN canonicalization: no direct bypass, Discord joins Live, unset stays unset', () => {
+	it('MasterIN canonicalization: legacy Voice/Live/Discord collapse to one Master', () => {
 		const base = defaultStudioProfile();
 		const legacy = {
 			...base,
@@ -149,16 +149,18 @@ describe('routing validation', () => {
 		const migrated = migrateStudioProfile(legacy);
 		expect(migrated.settings.masterInMigrated).toBe(true);
 		expect(migrated.routes).toContainEqual(
-			expect.objectContaining({id: 'a', toId: 'master-in', masterDestination: 'fluxer-voice', gainDb: -3, mainOutput: true}),
+			expect.objectContaining({id: 'a', toId: 'master-in', gainDb: -3, mainOutput: true}),
 		);
-		// Legacy Discord joins Live: Discord receives Master OUT whole.
+		expect(migrated.routes.find((r) => r.id === 'a')?.masterDestination).toBeUndefined();
+		// Legacy Discord route is plain Master (Discord hears Master OUT).
 		expect(migrated.routes).toContainEqual(
-			expect.objectContaining({id: 'b', toId: 'master-in', masterDestination: 'fluxer-live', gainDb: -6}),
+			expect.objectContaining({id: 'b', toId: 'master-in', gainDb: -6}),
 		);
+		expect(migrated.routes.find((r) => r.id === 'b')?.masterDestination).toBeUndefined();
 		expect(migrated.routes).toContainEqual(
 			expect.objectContaining({id: 'c', toId: 'master-in', masterDestination: 'local-monitor'}),
 		);
-		// Unset Out never assumes Voice/Live from the source kind.
+		// Plain MasterIN is Master (no unset Out state).
 		expect(migrated.routes.find((r) => r.id === 'u')?.masterDestination).toBeUndefined();
 		// Audio-share destination/track choices removed and deleted.
 		expect('audioShareDestination' in migrated.settings).toBe(false);
@@ -176,7 +178,7 @@ describe('routing validation', () => {
 		});
 		expect(again.routes.some((r) => r.id === 'd')).toBe(false);
 		expect(again.routes).toContainEqual(
-			expect.objectContaining({id: 'e', toId: 'master-in', masterDestination: 'fluxer-live'}),
+			expect.objectContaining({id: 'e', toId: 'master-in'}),
 		);
 	});
 
@@ -247,18 +249,16 @@ describe('routing validation', () => {
 		expect(ifDesignated.settings.audioShareOutput).toMatchObject({id: '{if-1}', channelPairStart: 2});
 	});
 
-	it('flags cycles, duplicates and mixer input into the voice destination', () => {
+	it('flags cycles and duplicates (mixer input to Master is legitimate)', () => {
 		const profile: StudioProfile = {
 			...defaultStudioProfile(),
 			routes: [
-				{id: 'r1', fromId: 'input-1', toId: 'live-bus', enabled: true, gainDb: 0},
-				{id: 'r2', fromId: 'live-bus', toId: 'fluxer-voice', enabled: true, gainDb: 0},
-				{id: 'r3', fromId: 'live-bus', toId: 'fluxer-voice', enabled: true, gainDb: 0},
-				{id: 'r4', fromId: 'live-bus', toId: 'live-bus', enabled: true, gainDb: 0},
+				{id: 'r2', fromId: 'bus-1', toId: 'master-in', enabled: true, gainDb: 0},
+				{id: 'r3', fromId: 'bus-1', toId: 'master-in', enabled: true, gainDb: 0},
+				{id: 'r4', fromId: 'bus-1', toId: 'bus-1', enabled: true, gainDb: 0},
 			],
 		};
 		const kinds = validateRouting(profile).map((problem) => problem.kind);
-		expect(kinds).toContain('input-into-voice-mic');
 		expect(kinds).toContain('duplicate-route');
 		expect(kinds).toContain('cycle');
 	});
@@ -269,8 +269,8 @@ describe('routing validation', () => {
 			...base,
 			sources: [
 				...base.sources,
-				{...base.sources[1]!, id: 'render-out', name: '出力ループバック', inputKind: 'wasapi-loopback'},
-				{...base.sources[1]!, id: 'app-out', name: 'アプリ出力', inputKind: 'wasapi-process-loopback'},
+				{...base.sources[0]!, id: 'render-out', kind: 'mixer-input' as const, name: '出力ループバック', inputKind: 'wasapi-loopback' as const},
+				{...base.sources[0]!, id: 'app-out', kind: 'mixer-input' as const, name: 'アプリ出力', inputKind: 'wasapi-process-loopback' as const},
 			],
 			routes: [
 				{id: 'r-out', fromId: 'render-out', toId: 'live-bus', enabled: true, gainDb: 3},
@@ -763,7 +763,7 @@ describe('built-in insert plugins (EQ / compressor / limiter / gate)', () => {
 		expect(base.strips.every((strip) => strip.preampPercent === 100)).toBe(true);
 		const legacy = {
 			...base,
-			strips: base.strips.map((strip, i) => ({...strip, preampPercent: i === 0 ? 398 : 999, outputPreampPercent: 25})),
+			strips: [...base.strips, {...base.strips[0]!, sourceId: 'input-1'}].map((strip, i) => ({...strip, preampPercent: i === 0 ? 398 : 999, outputPreampPercent: 25})),
 			buses: base.buses.map((bus, i) => (i === 0 ? {...bus, preampPercent: 200, outputPreampPercent: 0} : bus)),
 			settings: {...base.settings, masterOutputPreampPercent: 50, gateInsertMigrated: true},
 		};
@@ -816,11 +816,10 @@ describe('built-in insert plugins (EQ / compressor / limiter / gate)', () => {
 		const base = defaultStudioProfile();
 		const legacy = {
 			...base,
-			strips: base.strips.map((strip) =>
-				strip.sourceId === 'input-1'
-					? {...strip, gainDb: -3, pan: 0.5, panLeft: -1, panRight: 1, legacyPanDepthDb: -3}
-					: strip,
-			),
+			strips: [
+				...base.strips,
+				{...base.strips[0]!, sourceId: 'input-1', gainDb: -3, pan: 0.5, panLeft: -1, panRight: 1, legacyPanDepthDb: -3},
+			],
 		};
 		const migrated = migrateStudioProfile(legacy);
 		const strip = migrated.strips.find((entry) => entry.sourceId === 'input-1')!;
@@ -1336,7 +1335,6 @@ describe('mixer input / audio-share output selections (three groups)', () => {
 				base.routes[0]!,
 				{id: 'route-daw-live', fromId: 'daw-share', toId: 'live-bus', enabled: true, gainDb: 0, mainOutput: true},
 				{id: 'route-daw-share-2-live', fromId: 'daw-share-2', toId: 'live-bus', enabled: true, gainDb: -2, mainOutput: true},
-				base.routes[2]!,
 			],
 			settings: {...base.settings, dawChannelPairStart: 4, audioShareOutput: null},
 			dawShare: {
@@ -1356,13 +1354,14 @@ describe('mixer input / audio-share output selections (three groups)', () => {
 		expect(migrated).not.toHaveProperty('dawShare');
 		expect(migrated.settings).not.toHaveProperty('dawChannelPairStart');
 		expect(migrated.sources.find((source) => source.id === 'input-1')).toMatchObject({
-			kind: 'mixer-input', name: '入力', inputGroup: 'process-loopback', targetProcessId: 4242, channelPairStart: 4,
+			kind: 'mixer-input', name: 'In1', inputGroup: 'process-loopback', targetProcessId: 4242, channelPairStart: 4,
 		});
 		expect(migrated.sources.find((source) => source.id === 'input-2')).toMatchObject({
 			kind: 'mixer-input', inputGroup: 'render-loopback', deviceId: '{render-1}', channelPairStart: 4,
 		});
 		expect(migrated.strips.find((strip) => strip.sourceId === 'input-1')?.gainDb).toBe(-3);
-		expect(migrated.routes).toContainEqual(expect.objectContaining({id: 'route-input-live', fromId: 'input-1', toId: 'live-bus'}));
+		// User routing into the old Live bus is preserved (bus renamed Bus1).
+		expect(migrated.routes).toContainEqual(expect.objectContaining({fromId: 'input-1', toId: 'live-bus'}));
 		expect(migrated.routes.some((route) => route.fromId.startsWith('daw-share'))).toBe(false);
 		// Idempotent: migrating the migrated profile changes nothing.
 		expect(migrateStudioProfile(migrated)).toEqual(migrated);
@@ -1515,17 +1514,13 @@ describe('bug hunt regressions 2026-12-14 (desktop core)', () => {
 		expect(classifyWindowsEndpoint({id: 'lb', name: 'Loopback (RME Babyface)', channels: 2}).kind).toBe('asio-loopback');
 	});
 
-	it('muted routes do not trigger hazard warnings', () => {
+	it('mixer input routed to Master is legitimate (no hazard kind)', () => {
 		const profile = defaultStudioProfile();
 		const withRoute = {
 			...profile,
-			routes: [...profile.routes, {id: 'r-x', fromId: 'input-1', toId: 'fluxer-voice', enabled: true, gainDb: 0, muted: true}],
+			sources: [...profile.sources, {...profile.sources[0]!, id: 'input-1', kind: 'mixer-input' as const, name: 'In1'}],
+			routes: [...profile.routes, {id: 'r-x', fromId: 'input-1', toId: 'master-in', enabled: true, gainDb: 0, muted: false}],
 		};
-		expect(validateRouting(withRoute).some((p) => p.kind === 'input-into-voice-mic')).toBe(false);
-		const unmuted = {
-			...withRoute,
-			routes: withRoute.routes.map((r) => (r.id === 'r-x' ? {...r, muted: false} : r)),
-		};
-		expect(validateRouting(unmuted).some((p) => p.kind === 'input-into-voice-mic')).toBe(true);
+		expect(validateRouting(withRoute)).toEqual([]);
 	});
 });
