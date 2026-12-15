@@ -11,6 +11,7 @@ import {
 	DEFAULT_KEYBIND_SECTIONS,
 	sortBySectionDisplayOrder,
 } from '@app/features/user/components/modals/tabs/keybinds_tab/shared';
+import {isKeybindActionVisible} from '@app/features/voice/studio/StudioSendPolicy';
 import type {I18n} from '@lingui/core';
 import {msg} from '@lingui/core/macro';
 import {useLingui} from '@lingui/react/macro';
@@ -133,7 +134,11 @@ export const KeyboardShortcutsCheatsheetModal = observer(() => {
 			studio: [],
 		};
 		for (const sectionId of DEFAULT_KEYBIND_SECTIONS) {
-			const entries = defaults.filter((entry) => entry.section === sectionId);
+			// Same display scope as the keybinds tab: never list an
+			// action that is not usable/displayed there.
+			const entries = defaults.filter(
+				(entry) => entry.section === sectionId && isKeybindActionVisible(entry.action),
+			);
 			for (const entry of sortBySectionDisplayOrder(sectionId, entries)) {
 				const chipGroups = getShortcutChipGroups(i18n, entry);
 				if (chipGroups.length === 0) continue;
