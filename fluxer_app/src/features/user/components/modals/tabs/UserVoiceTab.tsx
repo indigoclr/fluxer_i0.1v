@@ -176,7 +176,6 @@ interface VoiceTabProps {
 	inputExtras?: React.ReactNode;
 	processingExtras?: React.ReactNode;
 	outputExtras?: React.ReactNode;
-	testExtras?: React.ReactNode;
 	mixerExtras?: React.ReactNode;
 }
 
@@ -200,7 +199,7 @@ export const VoiceChannelSettingsSection: React.FC<{voiceSettings: typeof VoiceS
 );
 
 export const VoiceTab: React.FC<VoiceTabProps> = observer(
-	({voiceSettings, inputExtras, processingExtras, outputExtras, testExtras, mixerExtras}) => {
+	({voiceSettings, inputExtras, processingExtras, outputExtras, mixerExtras}) => {
 	const {i18n} = useLingui();
 	const formatPercentage = useCallback(
 		(value: number) => formatRoundedPercentage(getFormattingLocale(), value),
@@ -255,8 +254,12 @@ export const VoiceTab: React.FC<VoiceTabProps> = observer(
 	);
 	const fixedInputVolume = useFixedTrackInputVolume();
 	const handleInputDeviceChange = (value: string) => {
+		// Provisional guard first: the settings write can trigger
+		// bridge reconciles synchronously, and verification must
+		// already know this explicit selection supersedes any
+		// older mixer guard / in-flight sync.
+		noteStandardMicExplicitChange(value);
 		VoiceSettingsCommands.update({inputDeviceId: value});
-		noteStandardMicExplicitChange();
 		// Standard (browser) and studio (WASAPI) IDs are unrelated; sync
 		// the studio mic by device name. Ambiguous/no-match devices are
 		// never guessed: explicit badge + no-send until reselected.
@@ -698,7 +701,6 @@ export const VoiceTab: React.FC<VoiceTabProps> = observer(
 					data-flx="user.voice-tab.mic-test-section"
 				/>
 			</SettingsTabSection>
-			{testExtras}
 		</>
 	);
 	},
