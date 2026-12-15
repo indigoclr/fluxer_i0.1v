@@ -3148,6 +3148,10 @@ export interface MixerStripBankProps<P extends MixerProfileLike> {
 	 * 'voice-mic' or the additional input id); the warning badge
 	 * shows on that strip only, never on a healthy neighbour. */
 	silenceSources?: ReadonlyArray<string>;
+	/** Subset of silenceSources whose warning kind is
+	 * capture-stalled (frames stopped, not silent samples):
+	 * the strip badge names the stall instead of plain silence. */
+	captureStallSources?: ReadonlyArray<string>;
 	latency?: MixerLatencyInfo | null;
 	fillHeight?: boolean;
 	onEdit: MixerEdit<P>;
@@ -3950,6 +3954,7 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 	})();
 
 	const silenceSources = new Set(props.silenceSources ?? []);
+	const captureStallSources = new Set(props.captureStallSources ?? []);
 
 
 	return (
@@ -4254,9 +4259,13 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 							: {})}
 						warnings={[
 							...(pluginVisible ? chainFaultWarnings(chainSlots) : []),
-							...(silenceSources.has(strip.sourceId)
-								? ['無音です。入力を確認してください（ASIO排他出力はWASAPIループバックで取得できません）。']
-								: []),
+							...(captureStallSources.has(strip.sourceId)
+								? [isVoice
+										? '固定入力のフレームが停止しています（無音ではなくキャプチャ停滞）。Master OUTは無送信です。入力デバイスを確認してください。'
+										: '追加入力のフレームが停止しています（無音ではなくキャプチャ停滞）。このトラックだけ無音です。入力デバイスを確認してください。']
+								: silenceSources.has(strip.sourceId)
+									? ['無音です。入力を確認してください（ASIO排他出力はWASAPIループバックで取得できません）。']
+									: []),
 							...(routingVisible && inputWarning != null ? [inputWarning] : []),
 							// Fixed send audible: Master-direct and
 							// Bus-routed copies intentionally sum.
