@@ -172,6 +172,13 @@ export const useMicTest = (settings: MicTestSettings) => {
 							outputGain: (await currentLocalPlaybackDeafened()) ? 0 : boostedVoiceVolumePercentToTrackVolume(settings.outputVolume),
 							delaySeconds: MIC_TEST_MONITOR_DELAY_SECONDS,
 							outputDeviceId: settings.outputDeviceId,
+							// Post-ready stall (frames/context/render
+							// stopped) shows Master unavailable;
+							// recovery clears it. Testing continues
+							// so recovery is possible without restart.
+							onPlaybackState: (stalled) => {
+								if (isCurrent()) setSendUnavailable(stalled);
+							},
 						});
 			if (!isCurrent()) {
 				finalMonitor?.stop();
