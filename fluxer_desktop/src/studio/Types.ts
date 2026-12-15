@@ -691,6 +691,8 @@ export interface StudioSettings {
 	 * re-added, so deleting it stays deleted.
 	 */
 	readonly gateInsertMigrated?: boolean;
+	/** True once legacy standard input volume was folded into the fixed-track preamp (same save). */
+	readonly inputVolumeMigratedToFixedTrackV1?: boolean;
 	// Pan depth is fixed at -3 dB (FIXED_STUDIO_SETTINGS.panDepthDb);
 	// a legacy settings.panDepthDb is ignored and deleted on migration.
 	readonly masterGainDb: number;
