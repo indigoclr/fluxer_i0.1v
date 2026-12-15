@@ -23,7 +23,6 @@ export interface AudioSettingsSectionProps {
 	inputExtras?: React.ReactNode;
 	processingExtras?: React.ReactNode;
 	outputExtras?: React.ReactNode;
-	testExtras?: React.ReactNode;
 	/** Real mixer shown directly above the mic test (desktop studio). */
 	mixerExtras?: React.ReactNode;
 }
