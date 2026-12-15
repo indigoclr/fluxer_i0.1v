@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import {renameSync, writeFileSync} from 'node:fs';
+import {readFileSync, readlinkSync, renameSync, writeFileSync} from 'node:fs';
 import {app, BrowserWindow} from 'electron';
 import {createChildLogger} from '@electron/common/Logger';
 import {observeRendererLaunchConfirmed, onMainWindowReady} from '@electron/main/ModuleBootHandoff';
@@ -29,25 +29,85 @@ export function startupProofSatisfied(hops: StartupProofHops): boolean {
 	);
 }
 
+export interface LinuxSandboxProbe {
+	pidNamespaceIsolated: boolean;
+	netNamespaceIsolated: boolean;
+	userNamespaceIsolated: boolean;
+	seccomp: number | null;
+	noNewPrivs: number | null;
+}
+
+export function linuxSandboxProbeSatisfied(probe: LinuxSandboxProbe | null): boolean {
+	// Chromium's Linux sandbox layer 1 (unprivileged namespaces or the
+	// SUID helper) puts the renderer in new PID and network namespaces;
+	// layer 2 engages a seccomp-bpf filter (Seccomp: 2 in
+	// /proc/<pid>/status). An unsandboxed renderer shares the browser
+	// process's namespaces and has no seccomp filter. The user
+	// namespace differs only on the unprivileged-namespace path (the
+	// SUID path keeps the initial user namespace), so it is recorded
+	// as evidence but not required.
+	return (
+		probe !== null &&
+		probe.pidNamespaceIsolated &&
+		probe.netNamespaceIsolated &&
+		probe.seccomp === 2
+	);
+}
+
+export function parseProcStatusSandbox(status: string): {seccomp: number | null; noNewPrivs: number | null} {
+	const field = (name: string): number | null => {
+		const match = status.match(new RegExp(`^${name}:\\s*(\\d+)`, 'm'));
+		return match ? Number(match[1]) : null;
+	};
+	return {seccomp: field('Seccomp'), noNewPrivs: field('NoNewPrivs')};
+}
+
+export function probeLinuxRendererSandbox(
+	pid: number,
+	readlink: (path: string) => string = readlinkSync,
+	readFile: (path: string) => string = (path) => readFileSync(path, 'utf8'),
+): LinuxSandboxProbe | null {
+	if (!Number.isInteger(pid) || pid <= 0) return null;
+	try {
+		const isolated = (ns: string): boolean =>
+			readlink(`/proc/${pid}/ns/${ns}`) !== readlink(`/proc/self/ns/${ns}`);
+		const {seccomp, noNewPrivs} = parseProcStatusSandbox(readFile(`/proc/${pid}/status`));
+		return {
+			pidNamespaceIsolated: isolated('pid'),
+			netNamespaceIsolated: isolated('net'),
+			userNamespaceIsolated: isolated('user'),
+			seccomp,
+			noNewPrivs,
+		};
+	} catch {
+		// Unreadable /proc evidence is unknown, never proof.
+		return null;
+	}
+}
+
 export function buildStartupProofPayload(
 	metrics: readonly {type: string; sandboxed?: boolean}[],
 	platform: string,
 	at: string,
+	linuxProbe: LinuxSandboxProbe | null = null,
 ): Record<string, unknown> {
 	// Every field the CI verifier requires must be written here; a field
 	// required in the workflow but absent from this payload makes the
 	// proof unsatisfiable. proofRenderer is only claimed after the
 	// proof renderer's own load resolved (see armStartupProof), never
 	// from the intent to create it.
+	const sandboxedTypes = new Set(
+		metrics.filter((metric) => metric.sandboxed === true).map((metric) => metric.type),
+	);
+	if (linuxSandboxProbeSatisfied(linuxProbe)) sandboxedTypes.add('Tab');
 	return {
 		proof: 'fluxer-startup-proof/v1',
 		windowReady: true,
 		rendererConfirmed: true,
 		proofRenderer: true,
 		rendererSandboxed: true,
-		sandboxedProcessTypes: [
-			...new Set(metrics.filter((metric) => metric.sandboxed === true).map((metric) => metric.type)),
-		].sort(),
+		sandboxedProcessTypes: [...sandboxedTypes].sort(),
+		...(linuxProbe ? {linuxSandbox: linuxProbe} : {}),
 		noSandboxSwitch: false,
 		platform,
 		at,
@@ -63,6 +123,9 @@ export function rendererSandboxedFromMetrics(
 ): boolean {
 	// Proof, not intent: a renderer process must exist and report OS-level
 	// sandboxing. Missing/unknown (undefined) never counts as sandboxed.
+	// Electron only populates ProcessMetric.sandboxed on darwin/win32
+	// (see electron.d.ts @platform), so on Linux this is always false
+	// and the /proc namespace+seccomp probe above is the proof signal.
 	return metrics.some((metric) => metric.type === 'Tab' && metric.sandboxed === true);
 }
 
@@ -96,6 +159,7 @@ export function armStartupProof(env: NodeJS.ProcessEnv = process.env): void {
 	let written = false;
 	let polling: NodeJS.Timeout | null = null;
 	let proofWindow: BrowserWindow | null = null;
+	let linuxProbe: LinuxSandboxProbe | null = null;
 	const destroyProofWindow = (): void => {
 		if (proofWindow && !proofWindow.isDestroyed()) proofWindow.destroy();
 		proofWindow = null;
@@ -131,14 +195,32 @@ export function armStartupProof(env: NodeJS.ProcessEnv = process.env): void {
 	const deadline = Date.now() + METRICS_DEADLINE_MS;
 	const tryWrite = (): void => {
 		if (written) return;
-		hops.rendererSandboxed = rendererSandboxedFromMetrics(app.getAppMetrics());
+		if (process.platform === 'linux') {
+			// ProcessMetric.sandboxed is darwin/win32-only in Electron,
+			// so Linux proof is the proof renderer's own /proc evidence:
+			// PID+network namespace isolation from the browser process
+			// plus an engaged seccomp-bpf filter.
+			const pid =
+				proofWindow && !proofWindow.isDestroyed() ? proofWindow.webContents.getOSProcessId() : 0;
+			linuxProbe = probeLinuxRendererSandbox(pid);
+			hops.rendererSandboxed = linuxSandboxProbeSatisfied(linuxProbe);
+		} else {
+			hops.rendererSandboxed = rendererSandboxedFromMetrics(app.getAppMetrics());
+		}
 		if (!startupProofSatisfied(hops)) return;
 		written = true;
 		if (polling) clearInterval(polling);
-		destroyProofWindow();
+		// Build the payload before destroying the proof renderer so its
+		// evidence is still present in the metrics snapshot.
 		const payload = JSON.stringify(
-			buildStartupProofPayload(app.getAppMetrics(), process.platform, new Date().toISOString()),
+			buildStartupProofPayload(
+				app.getAppMetrics(),
+				process.platform,
+				new Date().toISOString(),
+				linuxProbe,
+			),
 		);
+		destroyProofWindow();
 		try {
 			writeFileSync(`${proofFile}.tmp`, payload);
 			renameSync(`${proofFile}.tmp`, proofFile);
@@ -158,6 +240,7 @@ export function armStartupProof(env: NodeJS.ProcessEnv = process.env): void {
 				polling = null;
 				logger.error('Startup proof deadline expired without a sandboxed renderer', {
 					...hops,
+					linuxProbe,
 					metrics: app.getAppMetrics().map((metric) => ({type: metric.type, sandboxed: metric.sandboxed})),
 				});
 				destroyProofWindow();
