@@ -109,6 +109,18 @@ pub struct GraphOutput {
     pub master: Vec<f32>,
     /// Per-node main output, for bus meters.
     pub node_outputs: HashMap<String, Vec<f32>>,
+    /// Suppression proof for this block: peak of the signal
+    /// that WOULD have entered a Bus/Master through suppressed
+    /// routes (same-output additional input while a direct
+    /// share sounds), measured on the excluded tap with route
+    /// gain applied. > 0 with the route excluded proves an
+    /// audible signal was actually kept out, not merely that
+    /// a flag was set; 0 means the suppressed source was
+    /// silent this block (structural suppression only).
+    pub suppressed_peak: f32,
+    /// Suppressed routes that otherwise would have sounded
+    /// this block (enabled, unmuted, not solo-gated).
+    pub suppressed_routes: usize,
 }
 
 impl MixerGraph {
@@ -472,6 +484,8 @@ impl MixerGraph {
         // never read a node that no longer exists.
         output.master.resize(BLOCK_FRAMES * 2, 0.0);
         output.master.fill(0.0);
+        output.suppressed_peak = 0.0;
+        output.suppressed_routes = 0;
         output.node_outputs.retain(|id, _| order.iter().any(|node| node == id));
         self.post_taps.retain(|id, _| order.iter().any(|node| node == id));
 
@@ -483,16 +497,42 @@ impl MixerGraph {
             suppress_source_ids: &[String],
             post_taps: &'a HashMap<String, Vec<f32>>,
             prev_post: &'a HashMap<String, Vec<f32>>,
+            suppressed: &mut (f32, usize),
         ) -> Option<(&'a [f32], f32, PanMatrix)> {
             let route = &plan.routes[index];
+            let gain_db = plan.gains.get(index).copied().flatten();
             // Direct share/screen audio is sounding outside the
             // mixer: sends from the same designated output stay
             // out of every bus and the master (assignments
             // preserved, reversible; other inputs keep sounding).
+            // Measure the excluded would-be contribution so the
+            // suppression claim carries signal proof, and only
+            // count routes that otherwise would have sounded.
             if suppress_source_ids.iter().any(|id| id == &route.from_id) {
+                if gain_db.is_some_and(|gain| gain > -60.0) && !plan.solo_gated[index] {
+                    let tap = if plan.is_cycle_leg[index] {
+                        prev_post.get(&route.from_id)
+                    } else {
+                        post_taps.get(&route.from_id)
+                    };
+                    if let Some(tap) = tap {
+                        let peak = tap
+                            .iter()
+                            .map(|sample| {
+                                if sample.is_finite() {
+                                    sample.abs() * plan.linear_gains[index]
+                                } else {
+                                    0.0
+                                }
+                            })
+                            .fold(0.0f32, f32::max);
+                        suppressed.0 = suppressed.0.max(peak);
+                        suppressed.1 += 1;
+                    }
+                }
                 return None;
             }
-            let gain_db = plan.gains.get(index).copied().flatten()?;
+            let gain_db = gain_db?;
             if gain_db <= -60.0 {
                 return None;
             }
@@ -506,6 +546,7 @@ impl MixerGraph {
             }?;
             Some((tap.as_slice(), plan.linear_gains[index], plan.matrices[index]))
         }
+        let mut suppressed = (0.0f32, 0usize);
 
         let mut input = std::mem::take(&mut self.input_scratch);
         for id in order {
@@ -542,7 +583,7 @@ impl MixerGraph {
                     continue;
                 }
                 if let Some((signal, gain, pan)) =
-                    route_signal(&plan, index, suppress_source_ids, &self.post_taps, &self.prev_post)
+                    route_signal(&plan, index, suppress_source_ids, &self.post_taps, &self.prev_post, &mut suppressed)
                 {
                     if is_bus {
                         let is_loop = config.additional_input_id.as_deref()
@@ -620,7 +661,7 @@ impl MixerGraph {
                 continue;
             }
             if let Some((signal, gain, pan)) =
-                route_signal(&plan, index, suppress_source_ids, &self.post_taps, &self.prev_post)
+                route_signal(&plan, index, suppress_source_ids, &self.post_taps, &self.prev_post, &mut suppressed)
             {
                 // Master routes sum into the one pre-master
                 // component. Monitor switch routes sum nowhere:
@@ -631,6 +672,9 @@ impl MixerGraph {
                 }
             }
         }
+
+        output.suppressed_peak = suppressed.0;
+        output.suppressed_routes = suppressed.1;
 
         // This block's taps become next block's cycle-leg source;
         // the old previous map becomes reusable scratch.
@@ -1194,8 +1238,25 @@ mod tests {
         let mut out = GraphOutput::default();
         graph.evaluate_into(&cfg, &inputs, &["voice-mic"], &["input-1".to_string()], &mut out);
         assert!((out.master[0] - 0.5).abs() < 1e-6, "{}", out.master[0]);
+        // Suppression proof: an audible would-be contribution
+        // was measured on the excluded route, not just flagged.
+        assert!(out.suppressed_routes >= 1, "{}", out.suppressed_routes);
+        assert!(out.suppressed_peak > 0.1, "{}", out.suppressed_peak);
+        // Release: the same input sounds again and the proof
+        // counters reset (no stale suppression claim).
         graph.evaluate_into(&cfg, &inputs, &["voice-mic"], &[], &mut out);
         assert!((out.master[0] - 0.75).abs() < 1e-6, "{}", out.master[0]);
+        assert_eq!(out.suppressed_routes, 0);
+        assert_eq!(out.suppressed_peak, 0.0);
+        // Silent suppressed source: structural suppression
+        // only -- routes counted, peak honestly zero.
+        let silent_inputs = HashMap::from([
+            ("voice-mic".to_string(), block(0.5)),
+            ("input-1".to_string(), block(0.0)),
+        ]);
+        graph.evaluate_into(&cfg, &silent_inputs, &["voice-mic"], &["input-1".to_string()], &mut out);
+        assert!(out.suppressed_routes >= 1);
+        assert_eq!(out.suppressed_peak, 0.0);
     }
 
     #[test]
