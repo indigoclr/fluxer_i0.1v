@@ -92,6 +92,7 @@ interface ChannelStrip {
 	preampPercent?: number;
 	color?: string | null;
 	inactive?: boolean;
+	inserts?: Array<StudioInsertSlot>;
 }
 
 interface StereoBus {
@@ -105,6 +106,7 @@ interface StereoBus {
 	preampPercent?: number;
 	color?: string | null;
 	inactive?: boolean;
+	inserts?: Array<StudioInsertSlot>;
 }
 
 interface StudioRoute {
@@ -160,6 +162,7 @@ interface StudioProfile {
 		/** Designated output shared as screen share without video. */
 		audioShareOutput?: unknown;
 		pluginEditorPositions?: Record<string, {x: number; y: number}>;
+		latencyCompensationMs?: number;
 	};
 }
 
