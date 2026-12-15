@@ -2,48 +2,59 @@
 import {describe, expect, it} from 'vitest';
 import {planStudioTrackPublish} from './StudioPcmBridge';
 
-describe('planStudioTrackPublish (one Master OUT track)', () => {
-	it('publishes Master as the single studio send', () => {
+describe('planStudioTrackPublish', () => {
+	it('Gate 0 never publishes Master, so the standard mic cannot double-send', () => {
 		const plan = planStudioTrackPublish({});
+		expect(plan.publishMaster).toBe(false);
+		expect(plan.voiceSend).toBe('standard');
+		expect(plan.publishShareDirect).toBe(false);
+	});
+
+	it('Gate 0 still publishes only the designated direct audio-share track', () => {
+		const plan = planStudioTrackPublish({
+			audioShare: {enabled: true, destination: 'both', trackName: 'Share', outputName: 'Speakers'},
+		});
+		expect(plan.publishMaster).toBe(false);
+		expect(plan.voiceSend).toBe('standard');
+		expect(plan.publishShareDirect).toBe(true);
+		expect(plan.shareDirectName).toBe('音声共有: Speakers');
+		expect(
+			planStudioTrackPublish({audioShare: {enabled: true, destination: 'both', trackName: 'Share'}})
+				.publishShareDirect,
+		).toBe(false);
+	});
+
+	it('from Gate 1 publishes Master as the single studio send', () => {
+		const plan = planStudioTrackPublish({}, 1);
 		expect(plan.publishMaster).toBe(true);
 		expect(plan.masterName).toBe('Master');
 		expect(plan.voiceSend).toBe('master');
 		expect(plan.publishShareDirect).toBe(false);
 	});
 
-	it('legacy separate/cap/fallback settings cannot split or suppress Master', () => {
-		const plan = planStudioTrackPublish({
-			publishSeparateTracks: true,
-			maxTracks: 1,
-			trackFallback: 'none',
-		});
+	it('legacy separate/cap/fallback settings cannot split or suppress Master from Gate 1', () => {
+		const plan = planStudioTrackPublish(
+			{
+				publishSeparateTracks: true,
+				maxTracks: 1,
+				trackFallback: 'none',
+			},
+			1,
+		);
 		expect(plan.publishMaster).toBe(true);
 	});
 
-	it('nothing routed to Master publishes no Master track (bypass-required, no silent standard send)', () => {
-		const plan = planStudioTrackPublish({masterRouted: false});
+	it('nothing routed to Master publishes no Master track from Gate 1', () => {
+		const plan = planStudioTrackPublish({masterRouted: false}, 1);
 		expect(plan.publishMaster).toBe(false);
-		// Audio-share-only still publishes its share track.
-		const shareOnly = planStudioTrackPublish({
-			masterRouted: false,
-			audioShare: {enabled: true, destination: 'both', trackName: 'Share', outputName: 'Speakers'},
-		});
+		const shareOnly = planStudioTrackPublish(
+			{
+				masterRouted: false,
+				audioShare: {enabled: true, destination: 'both', trackName: 'Share', outputName: 'Speakers'},
+			},
+			1,
+		);
 		expect(shareOnly.publishMaster).toBe(false);
 		expect(shareOnly.publishShareDirect).toBe(true);
-		expect(shareOnly.shareDirectName).toBe('音声共有: Speakers');
-	});
-
-	it('audio share is the designated output as screen share without video', () => {
-		const plan = planStudioTrackPublish({
-			audioShare: {enabled: true, destination: 'discord', trackName: 'Share', outputName: 'Speakers'},
-		});
-		expect(plan.publishMaster).toBe(true);
-		expect(plan.publishShareDirect).toBe(true);
-		expect(plan.shareDirectName).toBe('音声共有: Speakers');
-		// Enabled without a designated output publishes nothing.
-		expect(
-			planStudioTrackPublish({audioShare: {enabled: true, destination: 'both', trackName: 'Share'}})
-				.publishShareDirect,
-		).toBe(false);
 	});
 });
