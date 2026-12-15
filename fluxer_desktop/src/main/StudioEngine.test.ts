@@ -151,7 +151,7 @@ describe('parseEngineEvent contract preservation', () => {
 				liveRightDb: -10,
 				builtinGr: [
 					{slotId: 'gate-1', grDb: -3, clip: false, gateOpen: true, inDb: -18.5, outDb: -21.25},
-					{slotId: 'comp-1', grDb: -2, clip: true, upwardGainDb: 1.5},
+					{slotId: 'comp-1', grDb: -2, clip: true},
 				],
 			}),
 		);
@@ -159,7 +159,7 @@ describe('parseEngineEvent contract preservation', () => {
 			type: 'levels',
 			builtinGr: [
 				{slotId: 'gate-1', gateOpen: true, inDb: -18.5, outDb: -21.25},
-				{slotId: 'comp-1', upwardGainDb: 1.5},
+				{slotId: 'comp-1', clip: true},
 			],
 		});
 		// Absent stays absent: no fabricated gate/meter values.
