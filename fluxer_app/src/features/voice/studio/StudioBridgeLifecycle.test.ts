@@ -8,6 +8,7 @@ import {
 	notifyStudioRoomDisconnected,
 	studioBridgeKey,
 	studioBridgeRetryDelayMs,
+	withStudioBridgeTimeout,
 } from './StudioBridgeLifecycle';
 
 describe('studioBridgeKey (restart identity)', () => {
@@ -47,6 +48,27 @@ describe('bridge retry backoff', () => {
 		expect([0, 1, 2, 3, 4, 10].map(studioBridgeRetryDelayMs)).toEqual([
 			1000, 2000, 4000, 8000, 15000, 15000,
 		]);
+	});
+});
+
+describe('bridge start/stop timeout', () => {
+	it('rejects a hung operation and stops a late resolve', async () => {
+		let lateStopped = false;
+		let resolveLate: (value: {stop: () => Promise<void>}) => void = () => undefined;
+		const hung = new Promise<{stop: () => Promise<void>}>((resolve) => {
+			resolveLate = resolve;
+		});
+		await expect(
+			withStudioBridgeTimeout(hung, 10, 'start', (late) => void late.stop()),
+		).rejects.toThrow('timed out');
+		resolveLate({
+			stop: async () => {
+				lateStopped = true;
+			},
+		});
+		await Promise.resolve();
+		await Promise.resolve();
+		expect(lateStopped).toBe(true);
 	});
 });
 
