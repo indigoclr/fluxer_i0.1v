@@ -1739,9 +1739,17 @@ class VoiceEngineV2AppMediaExecutionAdapter extends Store {
 	}
 
 	private shouldSuppressLocalSpeaking(room: Room): boolean {
-		const publication = room.localParticipant
-			? (getLocalMicrophonePublications(room.localParticipant)[0] ?? null)
-			: null;
+		const publications = room.localParticipant
+			? getLocalMicrophonePublications(room.localParticipant)
+			: [];
+		// Master OUT is the send from Gate 1: a stale standard
+		// publication must not suppress the speaking indicator.
+		const publication =
+			publications.find((candidate) =>
+				isStudioBridgeTrack(candidate.track?.mediaStreamTrack),
+			) ??
+			publications[0] ??
+			null;
 		return isLocalSpeakingSuppressed({
 			selfDeaf: LocalVoiceState.getSelfDeaf(),
 			effectiveSelfMute: getEffectiveSelfMuteForVoiceStatePayloadFromV2AudioControls(),
