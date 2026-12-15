@@ -276,25 +276,16 @@ class VoiceEngineV2AppPermissionAdapter extends Store {
 		try {
 			switch (source) {
 				case 'audio': {
-					// Standard mic only: the studio Master track is
-					// bridge-owned; unpublishing it here would kill
-					// the call send with no bridge restart to restore
-					// it. Mute it instead (permission loss silences
-					// the send; the engine mute gate also closes via
-					// the media adapter's voice-state sync).
-					const microphonePublications = getLocalMicrophonePublications(localParticipant);
-					const studioPublications = microphonePublications.filter((pub) =>
-						isStudioBridgeTrack(pub.track?.mediaStreamTrack),
-					);
-					const tracks = microphonePublications
+					// Bypass mic only: the studio Master track is
+					// bridge-owned and never unpublished/muted here.
+					// Permission loss flows one-way into Master: the
+					// media adapter's voice-state sync closes the
+					// post-master mute gate, silencing Master OUT
+					// while a send is live. Direct share is exempt.
+					const tracks = getLocalMicrophonePublications(localParticipant)
 						.filter((pub) => !isStudioBridgeTrack(pub.track?.mediaStreamTrack))
 						.map((pub) => pub.track)
 						.filter((track): track is LocalAudioTrack => Boolean(track));
-					for (const pub of studioPublications) {
-						const mediaTrack = pub.track?.mediaStreamTrack;
-						if (mediaTrack) mediaTrack.enabled = false;
-						await pub.mute().catch(() => undefined);
-					}
 					if (tracks.length > 0) {
 						await Promise.allSettled(tracks.map((track) => localParticipant.unpublishTrack(track)));
 					}
