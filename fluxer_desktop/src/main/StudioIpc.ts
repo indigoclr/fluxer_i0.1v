@@ -454,16 +454,33 @@ function sampleAutoTier(): void {
 			currentTierReason = '';
 			changed = true;
 		}
+		// Fresh controller on re-entry: a degraded tier from a
+		// previous call/manual period must not silently resume.
+		autoTierController = null;
+		autoTierKey = '';
 		if (changed) broadcastBridgeState();
 		return;
 	}
 	const baseTier = resolveQualityTier(settings, detectedMachine);
-	const key = `${settings.qualityTierLocked}|${baseTier}`;
-	if (autoTierController == null || key !== autoTierKey) {
-		autoTierKey = key;
+	if (autoTierController == null) {
+		autoTierKey = baseTier;
 		autoTierController = new AutoTierController(baseTier, {
 			locked: settings.qualityTierLocked,
 		});
+	} else {
+		// Keep ONE controller across lock/base changes. Recreating
+		// it on a lock toggle used to strand the degraded tier
+		// override forever (locked sample() reports no change, so
+		// the override was never cleared): locking after a
+		// degradation now restores the ceiling via setLocked, and
+		// unlocking resumes automatic adjustment from there.
+		if (autoTierKey !== baseTier) {
+			autoTierKey = baseTier;
+			autoTierController.setTierManual(baseTier);
+		}
+		if (autoTierController.isLocked() !== settings.qualityTierLocked) {
+			autoTierController.setLocked(settings.qualityTierLocked);
+		}
 	}
 	const load = machineLoad();
 	const result = autoTierController.sample({
@@ -471,11 +488,17 @@ function sampleAutoTier(): void {
 		memoryPressure01: load.memoryPressure01,
 		encodeOverload: lastEncodeOverload,
 	});
-	if (!result.changed) return;
-	const tier: QualityTier = result.tier;
-	studioEngine.setTierOverride(tier);
+	// Sync the override with the controller tier even when this
+	// sample itself changed nothing (lock restore, base change):
+	// override null means "base tier", anything else is explicit.
+	const desiredOverride: QualityTier | null = result.tier === baseTier ? null : result.tier;
+	if (studioEngine.getTierOverride() === desiredOverride) {
+		if (!result.changed) return;
+	} else {
+		studioEngine.setTierOverride(desiredOverride);
+	}
 	currentTierReason = result.reason;
-	logger.info('Studio quality tier changed', {tier, reason: result.reason});
+	logger.info('Studio quality tier changed', {tier: result.tier, reason: result.reason});
 	broadcastBridgeState();
 }
 
@@ -664,6 +687,11 @@ function bridgeState(): unknown {
 			// its direct share track).
 			masterRouted: cachedProfile != null && fixedTrackRoutedToMaster(),
 			fixedInputError: studioEngine.getFixedInputError(),
+			// Screen-share direct audio is live: the audio-share
+			// direct track must not also publish (it would be
+			// silent, main suppresses its PCM). Part of the
+			// bridge restart key renderer-side.
+			screenShareAudioDirect: lastActivity.screenShareAudioDirect === true,
 			musicPreset: FIXED_STUDIO_SETTINGS.musicPreset,
 			audioBitrateKbps: FIXED_STUDIO_SETTINGS.audioBitrateKbps,
 			maxTracks: FIXED_STUDIO_SETTINGS.maxTracks,
@@ -1737,7 +1765,16 @@ export function registerStudioIpcHandlers(): void {
 		discordAutoLoginSuppressed = false;
 		return validateDiscordToken();
 	});
-	ipcMain.handle(STUDIO_IPC_CHANNELS.discordNotifications, () => getDiscordNotifications());
+	ipcMain.handle(STUDIO_IPC_CHANNELS.discordNotifications, () => {
+		// History replay follows the same toggle as live delivery:
+		// OFF must not resurrect badges/toasts from pre-OFF history
+		// on a fresh renderer. Unknown profile fails closed, like
+		// the notification sink above.
+		if (cachedProfile == null) {
+			try { currentProfile(); } catch { return []; }
+		}
+		return cachedProfile?.discord.notificationsEnabled === false ? [] : getDiscordNotifications();
+	});
 	ipcMain.handle(STUDIO_IPC_CHANNELS.discordState, () => getDiscordBotState());
 	ipcMain.handle(STUDIO_IPC_CHANNELS.discordGuilds, async () => listDiscordGuilds());
 	ipcMain.handle(STUDIO_IPC_CHANNELS.discordChannels, async (_event, guildId: unknown) =>
