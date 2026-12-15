@@ -23,8 +23,11 @@
  * together so what is displayed is what sounds.
  */
 
+import {STEREO_BUS_DISPLAY_NAME} from '@fluxer/desktop_ipc/src/DesktopLabels';
 import {canonicalAudioShareOutputKind} from '@app/features/voice/components/mixer/AudioShareOutput';
 import {MASTER_IN_ID} from '@app/features/voice/components/mixer/MixerDestinations';
+
+export {STEREO_BUS_DISPLAY_NAME};
 
 /**
  * Warning text for the selected additional input, or null in the
@@ -162,9 +165,11 @@ export function defaultAdditionalSource(): MixerSourceLike {
 		kind: 'mixer-input',
 		name: 'In1',
 		enabled: true,
+		// Unassigned: no device and no kind/group. Inventing a
+		// render-loopback selection here made the engine open
+		// the default output loopback (deviceId null) from the
+		// start, so In1 looked routed before any selection.
 		deviceId: null,
-		inputKind: 'wasapi-loopback',
-		inputGroup: 'render-loopback',
 		targetProcessId: null,
 		targetProcessName: null,
 		deviceName: null,
@@ -188,7 +193,7 @@ export function defaultAdditionalStrip(sourceId: string): MixerStripLike {
 export function defaultStereoBus(id: string = STEREO_BUS_ID): MixerBusLike {
 	return {
 		id,
-		name: 'Bus1',
+		name: STEREO_BUS_DISPLAY_NAME,
 		gainDb: 0,
 		muted: false,
 		solo: false,
@@ -234,15 +239,20 @@ export const RESERVED_BUS_IDS = new Set([
  * selection: first saved bus whose id is not reserved and not
  * the additional input's id; synthesized bus-1 (bus-2 when the
  * additional input already owns bus-1) when none qualifies.
+ * The returned copy always carries the unified display name
+ * (STEREO_BUS_DISPLAY_NAME): the Bus strip IN row, send
+ * destination and output choice all read this name, so they
+ * agree with the backend notation. The saved bus name and id
+ * in the profile are preserved untouched; only this display
+ * copy is renamed.
  */
 export function selectStereoBus(
 	buses: ReadonlyArray<MixerBusLike>,
 	additionalId: string,
 ): MixerBusLike {
-	return (
-		buses.find((bus) => !RESERVED_BUS_IDS.has(bus.id) && bus.id !== additionalId) ??
-		defaultStereoBus(additionalId === STEREO_BUS_ID ? 'bus-2' : STEREO_BUS_ID)
-	);
+	const saved = buses.find((bus) => !RESERVED_BUS_IDS.has(bus.id) && bus.id !== additionalId);
+	if (saved != null) return {...saved, name: STEREO_BUS_DISPLAY_NAME};
+	return defaultStereoBus(additionalId === STEREO_BUS_ID ? 'bus-2' : STEREO_BUS_ID);
 }
 
 /**
