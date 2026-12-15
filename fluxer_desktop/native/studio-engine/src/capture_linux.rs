@@ -19,16 +19,12 @@
 //!   node are missing this reports an honest error and retries; it
 //!   never falls back to a sink monitor (that would capture Fluxer's
 //!   own playback and echo the other participants back). Targeting
-//!   Fluxer's own process tree is refused outright. `exclude_tree`
-//!   (capture everything except a tree) has no PipeWire/Pulse
-//!   equivalent here and is refused rather than approximated with a
-//!   monitor.
+//!   Fluxer's own process tree is refused outright.
 //!
 //! libpulse-simple is bound by hand-written FFI (no headers, no extra
-//! crates). The link uses the verbatim soname form
-//! (`#[link(name = ":libpulse-simple.so.0")]`) because end-user
-//! systems ship the runtime soname but usually not the unversioned
-//! `-dev` symlink that a plain `-lpulse-simple` needs. The server
+//! crates) and loaded with dlopen at runtime, never linked, so a
+//! system without it still starts the engine and gets an explicit
+//! capture error instead of a silent loader death. The server
 //! resamples to 48 kHz stereo float32 for us (sample spec), so no
 //! local resampler is needed; a mono source is upmixed by the server.
 //!
@@ -81,34 +77,123 @@ struct PaBufferAttr {
 
 enum PaSimple {}
 
-#[link(name = ":libpulse-simple.so.0")]
-extern "C" {
-    fn pa_simple_new(
-        server: *const c_char,
-        name: *const c_char,
-        dir: i32,
-        dev: *const c_char,
-        stream_name: *const c_char,
-        ss: *const PaSampleSpec,
-        channel_map: *const c_void,
-        attr: *const PaBufferAttr,
-        error: *mut i32,
-    ) -> *mut PaSimple;
-    fn pa_simple_read(s: *mut PaSimple, data: *mut c_void, bytes: usize, error: *mut i32) -> i32;
-    fn pa_simple_free(s: *mut PaSimple);
+// libpulse is loaded with dlopen at runtime, never linked: a system
+// without libpulse-simple.so.0 must not stop the engine process from
+// starting (that would be a silent death with no UI explanation).
+// Instead capture reports an explicit error naming the missing
+// library and the PipeWire-Pulse/PulseAudio requirement, and the
+// rest of the app (chat, Discord receive, disconnect) keeps working.
+// Bundling libpulse is not done: its dependency chain (libpulsecommon,
+// dbus, sndfile, ...) is distribution-specific; PipeWire-Pulse or
+// PulseAudio is part of every supported desktop baseline instead.
+type PaSimpleNewFn = unsafe extern "C" fn(
+    *const c_char,
+    *const c_char,
+    i32,
+    *const c_char,
+    *const c_char,
+    *const PaSampleSpec,
+    *const c_void,
+    *const PaBufferAttr,
+    *mut i32,
+) -> *mut PaSimple;
+type PaSimpleReadFn =
+    unsafe extern "C" fn(*mut PaSimple, *mut c_void, usize, *mut i32) -> i32;
+type PaSimpleFreeFn = unsafe extern "C" fn(*mut PaSimple);
+type PaStrerrorFn = unsafe extern "C" fn(i32) -> *const c_char;
+
+struct PulseApi {
+    simple_new: PaSimpleNewFn,
+    simple_read: PaSimpleReadFn,
+    simple_free: PaSimpleFreeFn,
+    strerror: Option<PaStrerrorFn>,
 }
 
-#[link(name = ":libpulse.so.0")]
+// Function pointers into a dlopen'ed library that is never closed.
+unsafe impl Send for PulseApi {}
+unsafe impl Sync for PulseApi {}
+
 extern "C" {
-    fn pa_strerror(error: i32) -> *const c_char;
+    fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
+    fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+    fn dlerror() -> *mut c_char;
+}
+use std::ffi::c_int;
+const RTLD_NOW: c_int = 2;
+const RTLD_LOCAL: c_int = 0;
+
+fn pulse_api() -> Result<&'static PulseApi, String> {
+    static API: std::sync::OnceLock<Result<PulseApi, String>> = std::sync::OnceLock::new();
+    API.get_or_init(|| unsafe {
+        let lib_name = CString::new("libpulse-simple.so.0").expect("static string");
+        let handle = dlopen(lib_name.as_ptr(), RTLD_NOW | RTLD_LOCAL);
+        if handle.is_null() {
+            let detail = {
+                let ptr = dlerror();
+                if ptr.is_null() {
+                    "unknown loader error".to_string()
+                } else {
+                    std::ffi::CStr::from_ptr(ptr).to_string_lossy().into_owned()
+                }
+            };
+            return Err(format!(
+                "libpulse-simple.so.0 could not be loaded ({detail}); \
+                 Linux capture needs PipeWire-Pulse or PulseAudio \
+                 (install pipewire-pulse / libpulse0). No audio is \
+                 captured until then; nothing falls back silently."
+            ));
+        }
+        macro_rules! sym {
+            ($name:literal, $ty:ty) => {{
+                let c_name = CString::new($name).expect("static string");
+                let ptr = dlsym(handle, c_name.as_ptr());
+                if ptr.is_null() {
+                    return Err(format!(
+                        "libpulse-simple.so.0 lacks {}; PipeWire-Pulse/PulseAudio version too old",
+                        $name
+                    ));
+                }
+                std::mem::transmute::<*mut c_void, $ty>(ptr)
+            }};
+        }
+        // pa_strerror lives in libpulse.so.0, pulled in as a
+        // dependency of libpulse-simple; resolve it from the same
+        // handle's global scope via a second dlopen of the soname.
+        let strerror = {
+            let lib_name = CString::new("libpulse.so.0").expect("static string");
+            let pulse_handle = dlopen(lib_name.as_ptr(), RTLD_NOW | RTLD_LOCAL);
+            if pulse_handle.is_null() {
+                None
+            } else {
+                let c_name = CString::new("pa_strerror").expect("static string");
+                let ptr = dlsym(pulse_handle, c_name.as_ptr());
+                if ptr.is_null() {
+                    None
+                } else {
+                    Some(std::mem::transmute::<*mut c_void, PaStrerrorFn>(ptr))
+                }
+            }
+        };
+        Ok(PulseApi {
+            simple_new: sym!("pa_simple_new", PaSimpleNewFn),
+            simple_read: sym!("pa_simple_read", PaSimpleReadFn),
+            simple_free: sym!("pa_simple_free", PaSimpleFreeFn),
+            strerror,
+        })
+    })
+    .as_ref()
+    .map_err(|e| e.clone())
 }
 
 fn pa_error_message(error: i32) -> String {
     if error == 0 {
         return "unknown PulseAudio error".to_string();
     }
+    let Some(strerror) = pulse_api().ok().and_then(|api| api.strerror) else {
+        return format!("PulseAudio error {error}");
+    };
     unsafe {
-        let ptr = pa_strerror(error);
+        let ptr = strerror(error);
         if ptr.is_null() {
             format!("PulseAudio error {error}")
         } else {
@@ -152,15 +237,8 @@ pub fn run_capture(
 ) {
     // Permanent refusals: report once, never capture, wait for stop.
     // Retrying these could only succeed by capturing the wrong thing.
-    if let CaptureKind::ProcessLoopback { target_process_id, exclude_tree } = kind {
-        let refusal = if exclude_tree {
-            Some(
-                "exclude-tree process loopback is not available on Linux \
-                 (no PipeWire/Pulse equivalent); refusing sink-monitor fallback \
-                 because it would include Fluxer's own playback"
-                    .to_string(),
-            )
-        } else if target_process_id == 0 {
+    if let CaptureKind::ProcessLoopback { target_process_id } = kind {
+        let refusal = if target_process_id == 0 {
             Some("app-output capture has no target process selected".to_string())
         } else if is_own_tree(target_process_id) {
             Some(format!(
@@ -355,9 +433,13 @@ fn pulse_reader(
         minreq: u32::MAX,
         fragsize: CHUNK_BYTES as u32,
     };
+    let api = match pulse_api() {
+        Ok(api) => api,
+        Err(message) => return fail(&tx, message),
+    };
     let mut error: i32 = 0;
     let simple = unsafe {
-        pa_simple_new(
+        (api.simple_new)(
             std::ptr::null(),
             app_name.as_ptr(),
             PA_STREAM_RECORD,
@@ -382,7 +464,7 @@ fn pulse_reader(
     while !session_stop.load(Ordering::SeqCst) {
         let mut error: i32 = 0;
         let result = unsafe {
-            pa_simple_read(simple, buffer.as_mut_ptr() as *mut c_void, buffer.len(), &mut error)
+            (api.simple_read)(simple, buffer.as_mut_ptr() as *mut c_void, buffer.len(), &mut error)
         };
         if result < 0 {
             if !session_stop.load(Ordering::SeqCst) {
@@ -402,7 +484,7 @@ fn pulse_reader(
         }
         ring.push(&samples);
     }
-    unsafe { pa_simple_free(simple) };
+    unsafe { (api.simple_free)(simple) };
 }
 
 // ---------------------------------------------------------------------
