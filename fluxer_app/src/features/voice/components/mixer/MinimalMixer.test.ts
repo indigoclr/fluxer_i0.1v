@@ -371,4 +371,44 @@ describe('fixed send audible warning state', () => {
 		selection.fixedSend.gainDb = -60;
 		expect(fixedSendAudible(selection)).toBe(false);
 	});
+
+	it('does not light for 0% preamps or a disabled fixed source', () => {
+		const selection = selectMinimalMixer(profile());
+		selection.fixedSend.enabled = true;
+		selection.fixedSend.muted = false;
+		selection.fixedSend.gainDb = -12;
+		selection.fixedStrip.preampPercent = 0;
+		expect(fixedSendAudible(selection)).toBe(false);
+		selection.fixedStrip.preampPercent = 100;
+		selection.bus.preampPercent = 0;
+		expect(fixedSendAudible(selection)).toBe(false);
+		selection.bus.preampPercent = 100;
+		selection.fixedSource.enabled = false;
+		expect(fixedSendAudible(selection)).toBe(false);
+	});
+
+	it('does not light while solo-in-place gates the fixed track', () => {
+		const selection = selectMinimalMixer(profile());
+		selection.fixedSend.enabled = true;
+		selection.fixedSend.muted = false;
+		selection.fixedSend.gainDb = -12;
+		// Soloed Bus1: send still feeds it, but the Master-direct
+		// copy is gated, so the copies do not sum.
+		selection.bus.solo = true;
+		expect(fixedSendAudible(selection)).toBe(false);
+		selection.bus.solo = false;
+		selection.additionalStrip.solo = true;
+		selection.additionalOutput = 'master';
+		expect(fixedSendAudible(selection)).toBe(false);
+		// A muted / unrouted solo gates nothing.
+		selection.additionalStrip.muted = true;
+		expect(fixedSendAudible(selection)).toBe(true);
+		selection.additionalStrip.muted = false;
+		selection.additionalOutput = 'off';
+		expect(fixedSendAudible(selection)).toBe(true);
+		// Solo Safe / soloed fixed track stays audible.
+		selection.additionalOutput = 'master';
+		selection.fixedStrip.soloSafe = true;
+		expect(fixedSendAudible(selection)).toBe(true);
+	});
 });
