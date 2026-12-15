@@ -6,9 +6,36 @@ import {getElectronAPI} from '@app/features/ui/utils/NativeUtils';
 const logger = new Logger('AutostartUtils');
 
 let cachedAutostartEnabled: boolean | null = null;
+let cachedPortable: boolean | null = null;
 
 export function getCachedAutostartStatus(): boolean | null {
 	return cachedAutostartEnabled;
+}
+
+/**
+ * Portable build flag once desktop info has been read (null =
+ * not read yet). Autostart does not work in the portable
+ * build, so its toggle and search entry are shown only when
+ * this is known to be false.
+ */
+export function getCachedPortableStatus(): boolean | null {
+	return cachedPortable;
+}
+
+export async function refreshPortableStatus(): Promise<boolean | null> {
+	const electronApi = getElectronAPI();
+	if (!electronApi) return cachedPortable;
+	try {
+		const desktopInfo = await electronApi.getDesktopInfo();
+		cachedPortable = desktopInfo?.portable === true;
+	} catch (error) {
+		logger.error('Failed to read desktop info for portable status', error);
+		// Unknown must not hide a working toggle forever: treat a
+		// failed read as non-portable (the toggle itself reports
+		// its real state when used).
+		if (cachedPortable === null) cachedPortable = false;
+	}
+	return cachedPortable;
 }
 
 export async function setAutostartEnabled(enabled: boolean): Promise<boolean | null> {
@@ -48,8 +75,9 @@ export async function ensureAutostartDefaultEnabled(): Promise<boolean | null> {
 	try {
 		const initialized = await electronApi.autostartIsInitialized();
 		let enabled = await electronApi.autostartIsEnabled();
+		const desktopInfo = await electronApi.getDesktopInfo().catch(() => null);
+		cachedPortable = desktopInfo?.portable === true;
 		if (!initialized && !enabled) {
-			const desktopInfo = await electronApi.getDesktopInfo().catch(() => null);
 			if (!desktopInfo?.flatpak && !desktopInfo?.portable) {
 				await electronApi.autostartEnable();
 				enabled = await electronApi.autostartIsEnabled();
