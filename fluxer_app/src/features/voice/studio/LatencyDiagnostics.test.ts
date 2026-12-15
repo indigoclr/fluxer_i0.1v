@@ -127,23 +127,23 @@ describe('formatStudioLatencyDiagnostics', () => {
 		});
 		const text = lines.join('\n');
 		expect(text).toContain('推定合計（設計値ベース');
-		expect(text).toContain('声 約38ms / Mix 約48ms');
+		expect(text).toContain('固定 約38ms / Master OUT 約48ms');
 		expect(text).toContain('キャプチャ滞留実測(マイク) 8.0ms');
 		expect(text).toContain('入力 14.0ms');
 		expect(text).toContain('ブロック推定 5ms');
 		expect(text).toContain('処理時間実測最大 2.5ms');
 		expect(text).toContain('ティック遅れ実測最大 1.5ms');
-		expect(text).toContain('プラグイン申告 声 2.00ms＋マスター 1.00ms');
-		expect(text).toContain('補正遅延 12.0ms');
+		expect(text).toContain('プラグイン申告 最長経路');
+		expect(text).toContain('補正遅延 12.0ms（追加入力を遅らせて固定チェーンと揃える。固定直行と固定→Bus経由の時間差は表示のみで補正対象外）');
 		expect(text).toContain('PCM転送実測(main→renderer) 4.0ms');
 		expect(text).toContain('ワークレット滞留実測 19.0ms');
 		expect(text).toContain('アンダーラン累計 12フレーム');
 		expect(text).toContain('ネットワーク／Opus／受信側は未計測');
 		expect(text).toContain('PCM欠落フレーム累計 3');
 		// Per-plugin breakdown with names and ms.
-		expect(text).toContain('声チェーン: Voice EQ 2.00ms（96 samples）');
-		expect(text).toContain('マスターチェーン: Master Limiter 1.00ms（48 samples）');
-		expect(text).toContain('master-2 0.00ms（0 samples）・読み込み失敗（バイパス中）');
+		expect(text).toContain('固定チェーン: Voice EQ 2.00ms（96 samples）');
+		expect(text).toContain('旧Master（保存のみ・未配線）: Master Limiter 1.00ms（48 samples）');
+		expect(text).toContain('master-2 0.00ms（0 samples）・読み込み失敗（このトラック無音）');
 	});
 
 	it('shows unmeasured segments as unmeasured, never as zero', () => {
@@ -201,6 +201,6 @@ describe('formatStudioPluginLatencyBreakdown', () => {
 			{slotId: 'b', latencySamples: 240, chain: 'voice'},
 		]);
 		expect(text).toContain('a 0.00ms（0 samples）・バイパス中（0ms扱い）');
-		expect(text).toContain('声チェーン: b 5.00ms（240 samples）');
+		expect(text).toContain('固定チェーン: b 5.00ms（240 samples）');
 	});
 });
