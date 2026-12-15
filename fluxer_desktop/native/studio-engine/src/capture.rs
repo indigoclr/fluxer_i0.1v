@@ -10,7 +10,7 @@
 mod capture_linux;
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub type EventSink = Arc<dyn Fn(serde_json::Value) + Send + Sync>;
@@ -49,11 +49,20 @@ pub struct Ring {
     /// the value at capture (re)build, so the counter stays
     /// monotonic for the ring's lifetime.
     frames_pushed: AtomicU64,
+    /// Capture-thread activity proof (see CaptureActivity):
+    /// the stall tracker must tell a named error/retry (device
+    /// invalidated, exclusive-mode contention, service down --
+    /// already reported with its classified guidance, backoff
+    /// capped at 5 s) from a silent wedge. Without it the
+    /// 1.5 s frame-absence deadline faults during every
+    /// legitimate Windows re-open/backoff and overwrites the
+    /// classified error with a generic stall message.
+    activity: AtomicU8,
 }
 
 impl Ring {
     pub fn new(capacity_frames: usize) -> Self {
-        Self { inner: Mutex::new(VecDeque::with_capacity(capacity_frames * 2)), capacity_samples: capacity_frames * 2, frames_pushed: AtomicU64::new(0) }
+        Self { inner: Mutex::new(VecDeque::with_capacity(capacity_frames * 2)), capacity_samples: capacity_frames * 2, frames_pushed: AtomicU64::new(0), activity: AtomicU8::new(CaptureActivity::Opening as u8) }
     }
 
     pub fn push(&self, interleaved_stereo: &[f32]) {
@@ -98,6 +107,16 @@ impl Ring {
         self.frames_pushed.load(Ordering::Relaxed)
     }
 
+    /// Capture thread reports its phase (opening an attempt /
+    /// delivering packets / named error + retry backoff).
+    pub fn set_activity(&self, activity: CaptureActivity) {
+        self.activity.store(activity as u8, Ordering::Relaxed);
+    }
+
+    pub fn activity(&self) -> CaptureActivity {
+        CaptureActivity::from_u8(self.activity.load(Ordering::Relaxed))
+    }
+
     /// Drop oldest whole frames until at most `max_frames` remain.
     /// Bounds standing latency after a stall: the newest audio is
     /// kept, the backlog is discarded instead of played out late.
@@ -113,6 +132,41 @@ impl Ring {
     pub fn clear(&self) {
         if let Ok(mut guard) = self.inner.lock() {
             guard.clear();
+        }
+    }
+}
+
+/// Phase of one capture thread, reported through its ring.
+///
+/// - `Opening`: an attempt is being opened (endpoint activate /
+///   stream open) or is open but has not delivered yet. No
+///   error has been named, so the stall start grace applies:
+///   an open that hangs must fault by deadline.
+/// - `Running`: packets are being delivered (silent samples
+///   included). Frame absence past the stall deadline faults.
+/// - `Retrying`: the attempt failed with a named, classified
+///   error (already emitted) and the thread is in capped
+///   backoff before re-opening -- the normal Windows path for
+///   device invalidation (DAW rate change), exclusive-mode
+///   contention and endpoint removal. Frame absence here is
+///   expected and already named; the stall tracker freezes
+///   its deadline instead of faulting over the classified
+///   error. The next attempt reports `Opening`, so an open
+///   that then wedges without packets faults on the grace.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum CaptureActivity {
+    Opening = 0,
+    Running = 1,
+    Retrying = 2,
+}
+
+impl CaptureActivity {
+    fn from_u8(value: u8) -> Self {
+        match value {
+            1 => CaptureActivity::Running,
+            2 => CaptureActivity::Retrying,
+            _ => CaptureActivity::Opening,
         }
     }
 }
@@ -186,9 +240,24 @@ impl CaptureStallTracker {
         now_ms: u64,
         frames: u64,
         active: bool,
+        activity: CaptureActivity,
     ) -> CaptureStallTransition {
         if !active {
             self.reset();
+            return CaptureStallTransition::None;
+        }
+        if activity == CaptureActivity::Retrying {
+            // Named error + capped backoff: frame absence is
+            // expected and already reported with its classified
+            // guidance, so freeze the deadline (fresh grace
+            // baseline each tick: the next Opening attempt gets
+            // the full start grace) instead of faulting over
+            // it. An already-latched stall stays latched until
+            // frames actually advance -- entering retry does
+            // not claim recovery.
+            self.started_ms = Some(now_ms);
+            self.last_frames = frames;
+            self.last_advance_ms = None;
             return CaptureStallTransition::None;
         }
         if self.started_ms.is_none() {
@@ -443,21 +512,21 @@ mod tests {
     fn stall_tracker_faults_only_on_frame_absence_not_silence() {
         let mut tracker = CaptureStallTracker::new();
         // Capture starts; silent frames keep arriving.
-        assert_eq!(tracker.observe(0, 0, true), CaptureStallTransition::None);
-        assert_eq!(tracker.observe(100, 4_800, true), CaptureStallTransition::None);
-        assert_eq!(tracker.observe(5_000, 240_000, true), CaptureStallTransition::None);
+        assert_eq!(tracker.observe(0, 0, true, CaptureActivity::Running), CaptureStallTransition::None);
+        assert_eq!(tracker.observe(100, 4_800, true, CaptureActivity::Running), CaptureStallTransition::None);
+        assert_eq!(tracker.observe(5_000, 240_000, true, CaptureActivity::Running), CaptureStallTransition::None);
         assert!(!tracker.stalled());
         // Frames stop: fault at last advance + deadline, once.
-        assert_eq!(tracker.observe(6_499, 240_000, true), CaptureStallTransition::None);
+        assert_eq!(tracker.observe(6_499, 240_000, true, CaptureActivity::Running), CaptureStallTransition::None);
         assert_eq!(
-            tracker.observe(6_500, 240_000, true),
+            tracker.observe(6_500, 240_000, true, CaptureActivity::Running),
             CaptureStallTransition::Stalled { frames: 240_000, age_ms: 1_500 }
         );
         assert!(tracker.stalled());
-        assert_eq!(tracker.observe(9_000, 240_000, true), CaptureStallTransition::None);
+        assert_eq!(tracker.observe(9_000, 240_000, true, CaptureActivity::Running), CaptureStallTransition::None);
         // Recovery is detected on the first new frame.
         assert_eq!(
-            tracker.observe(9_100, 240_240, true),
+            tracker.observe(9_100, 240_240, true, CaptureActivity::Running),
             CaptureStallTransition::Recovered { frames: 240_240 }
         );
         assert!(!tracker.stalled());
@@ -466,43 +535,100 @@ mod tests {
     #[test]
     fn stall_tracker_start_grace_and_inactive_reset() {
         let mut tracker = CaptureStallTracker::new();
-        assert_eq!(tracker.observe(0, 10, true), CaptureStallTransition::None);
+        assert_eq!(tracker.observe(0, 10, true, CaptureActivity::Running), CaptureStallTransition::None);
         // No first frame within the start grace: fault.
-        assert_eq!(tracker.observe(2_499, 10, true), CaptureStallTransition::None);
+        assert_eq!(tracker.observe(2_499, 10, true, CaptureActivity::Running), CaptureStallTransition::None);
         assert!(matches!(
-            tracker.observe(2_500, 10, true),
+            tracker.observe(2_500, 10, true, CaptureActivity::Running),
             CaptureStallTransition::Stalled { .. }
         ));
         // Releasing the capture clears the latch; a later
         // activation gets a fresh grace against a new baseline
         // (counter value itself is irrelevant, only advance).
-        assert_eq!(tracker.observe(3_000, 10, false), CaptureStallTransition::None);
+        assert_eq!(tracker.observe(3_000, 10, false, CaptureActivity::Running), CaptureStallTransition::None);
         assert!(!tracker.stalled());
-        assert_eq!(tracker.observe(10_000, 999, true), CaptureStallTransition::None);
-        assert_eq!(tracker.observe(12_499, 999, true), CaptureStallTransition::None);
-        assert_eq!(tracker.observe(12_400, 1_200, true), CaptureStallTransition::None);
+        assert_eq!(tracker.observe(10_000, 999, true, CaptureActivity::Running), CaptureStallTransition::None);
+        assert_eq!(tracker.observe(12_499, 999, true, CaptureActivity::Running), CaptureStallTransition::None);
+        assert_eq!(tracker.observe(12_400, 1_200, true, CaptureActivity::Running), CaptureStallTransition::None);
         assert!(!tracker.stalled());
     }
 
     #[test]
     fn stall_tracker_rearm_keeps_fault_until_frames_advance() {
         let mut tracker = CaptureStallTracker::new();
-        tracker.observe(0, 0, true);
+        tracker.observe(0, 0, true, CaptureActivity::Running);
         assert!(matches!(
-            tracker.observe(2_500, 0, true),
+            tracker.observe(2_500, 0, true, CaptureActivity::Running),
             CaptureStallTransition::Stalled { .. }
         ));
         // Device change rebuilds the capture: still faulted
         // through the new grace, recovered only by a frame.
         tracker.rearm(3_000, 0);
         assert!(tracker.stalled());
-        assert_eq!(tracker.observe(5_499, 0, true), CaptureStallTransition::None);
+        assert_eq!(tracker.observe(5_499, 0, true, CaptureActivity::Running), CaptureStallTransition::None);
         assert!(tracker.stalled());
         assert_eq!(
-            tracker.observe(5_600, 240, true),
+            tracker.observe(5_600, 240, true, CaptureActivity::Running),
             CaptureStallTransition::Recovered { frames: 240 }
         );
         assert!(!tracker.stalled());
+    }
+
+    #[test]
+    fn stall_tracker_freezes_during_named_retry_then_graces_reopen() {
+        // Windows device invalidation / exclusive contention:
+        // the capture thread names the classified error and
+        // retries with backoff capped at 5 s. Frame absence
+        // during that retry must not fault as a stall (it would
+        // overwrite the classified guidance), however long the
+        // backoff/re-open cycle runs.
+        let mut tracker = CaptureStallTracker::new();
+        tracker.observe(0, 0, true, CaptureActivity::Opening);
+        tracker.observe(100, 4_800, true, CaptureActivity::Running);
+        // Device invalidated at t=200; retrying for 10 s.
+        for now in [200, 1_700, 5_000, 10_200] {
+            assert_eq!(
+                tracker.observe(now, 4_800, true, CaptureActivity::Retrying),
+                CaptureStallTransition::None
+            );
+            assert!(!tracker.stalled());
+        }
+        // Re-open attempt: the full start grace runs from the
+        // end of retry, then a wedged open faults by deadline.
+        assert_eq!(
+            tracker.observe(10_300, 4_800, true, CaptureActivity::Opening),
+            CaptureStallTransition::None
+        );
+        assert_eq!(
+            tracker.observe(12_699, 4_800, true, CaptureActivity::Opening),
+            CaptureStallTransition::None
+        );
+        assert!(matches!(
+            tracker.observe(12_700, 4_800, true, CaptureActivity::Opening),
+            CaptureStallTransition::Stalled { .. }
+        ));
+        // Entering retry after a stall does not claim recovery:
+        // the latch clears only when frames advance.
+        assert_eq!(
+            tracker.observe(13_000, 4_800, true, CaptureActivity::Retrying),
+            CaptureStallTransition::None
+        );
+        assert!(tracker.stalled());
+        assert_eq!(
+            tracker.observe(14_000, 5_040, true, CaptureActivity::Running),
+            CaptureStallTransition::Recovered { frames: 5_040 }
+        );
+        assert!(!tracker.stalled());
+    }
+
+    #[test]
+    fn ring_activity_round_trips() {
+        let ring = Ring::new(CAPTURE_RING_CAPACITY_FRAMES);
+        assert_eq!(ring.activity(), CaptureActivity::Opening);
+        ring.set_activity(CaptureActivity::Retrying);
+        assert_eq!(ring.activity(), CaptureActivity::Retrying);
+        ring.set_activity(CaptureActivity::Running);
+        assert_eq!(ring.activity(), CaptureActivity::Running);
     }
 
     #[test]
