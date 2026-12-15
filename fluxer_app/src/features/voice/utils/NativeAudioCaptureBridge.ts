@@ -206,8 +206,23 @@ export function getActiveScreenShareAudioOutputIdentity(): {
 	targetProcessName?: string | null;
 	channelPairStart?: number | null;
 } | null {
-	const started = lastStartedCapture;
-	if (started == null) return null;
+	// No live bridge: no identity (a stale started capture from
+	// a previous share must never suppress the mixer).
+	if (activeBridge == null) return null;
+	const started =
+		lastStartedCapture != null && lastStartedCapture.captureId === activeBridge.captureId
+			? lastStartedCapture
+			: null;
+	if (started == null) {
+		return {
+			inputKind: 'unknown-system-audio',
+			inputGroup: null,
+			deviceId: null,
+			targetProcessId: null,
+			targetProcessName: null,
+			channelPairStart: null,
+		};
+	}
 	if (started.sourceMode === 'specific' && started.targetPid != null && started.targetPid > 0) {
 		return {
 			inputKind: 'wasapi-process-loopback',
@@ -228,17 +243,15 @@ export function getActiveScreenShareAudioOutputIdentity(): {
 			channelPairStart: null,
 		};
 	}
-	if (started.sourceMode === 'system' || started.sourceMode === 'specific') {
-		return {
-			inputKind: 'unknown-system-audio',
-			inputGroup: null,
-			deviceId: null,
-			targetProcessId: null,
-			targetProcessName: null,
-			channelPairStart: null,
-		};
-	}
-	return null;
+	// Live bridge with unknown/absent source mode: unknown-system.
+	return {
+		inputKind: 'unknown-system-audio',
+		inputGroup: null,
+		deviceId: null,
+		targetProcessId: null,
+		targetProcessName: null,
+		channelPairStart: null,
+	};
 }
 
 export async function refreshWindowsPlaybackDeviceListing(): Promise<Array<NativeAudioPlaybackDevice>> {
@@ -383,6 +396,9 @@ function attachNativeAudioCleanup(
 		}
 		if (activeBridge?.captureId === captureId) {
 			activeBridge = null;
+		}
+		if (lastStartedCapture?.captureId === captureId) {
+			lastStartedCapture = null;
 		}
 		unbindNativeAudioCaptureLifecycle(captureId, null);
 		await handle.cleanup(stopRemote, endDetail);
