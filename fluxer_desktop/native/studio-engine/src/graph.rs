@@ -31,7 +31,7 @@
 //! delay instead of an algebraic same-block feedback equation.
 
 use crate::config::{EngineConfig, RouteConfig, MASTER_IN_ID};
-use crate::dsp::{apply_preamp, balance_matrix, db_to_gain, fader_gain_db, mix_strip, sanitize, PanMatrix, Strip, BLOCK_FRAMES};
+use crate::dsp::{apply_preamp, balance_matrix, db_to_gain, fader_gain_db, fixed_pan_matrix, mix_strip, sanitize, PanMatrix, Strip, BLOCK_FRAMES};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -346,7 +346,11 @@ impl MixerGraph {
                     // for the main assignment always, and for a
                     // send only while Follow Main Pan is on.
                     let strip = strip_of(&route.from_id);
-                            strip.pan_matrix()
+                    if route.from_id == "voice-mic" {
+                        fixed_pan_matrix(strip.pan)
+                    } else {
+                        strip.pan_matrix()
+                    }
                 } else {
                     // Independent send pan replaces the main pan
                     // instead of stacking on top of it (a hard
@@ -941,7 +945,9 @@ mod tests {
             // Main + legacy Discord send both land in the one
             // master and sum (profile migration collapses such
             // parallel routes; the engine sums what it is given).
-            assert!((out.master[0] - 0.5 * CENTRE).abs() < 1e-6);
+            // Fixed main centre pan is unity; the legacy send pan
+            // keeps -3 dB centre.
+            assert!((out.master[0] - (0.25 + 0.25 * CENTRE)).abs() < 1e-6);
             assert!((out.node_outputs["voice-mic"][0] - 0.25 * CENTRE).abs() < 1e-6);
         }
         let cfg = config(json!({
@@ -952,7 +958,7 @@ mod tests {
         let inputs = HashMap::from([("voice-mic".to_string(), block(0.1))]);
         // preamp_applied empty: graph applies the input preamp.
         let out = MixerGraph::new().evaluate(&cfg, &inputs, &[]);
-        assert!((out.master[0] - 0.398 * CENTRE).abs() < 1e-6);
+        assert!((out.master[0] - 0.398).abs() < 1e-6);
     }
 
     #[test]
@@ -980,7 +986,7 @@ mod tests {
         let out = MixerGraph::new().evaluate(&cfg, &inputs, &["voice-mic"]);
         // Voice direct + voice via bus + input-1 via bus, all in
         // Master; the Monitor switch route adds nothing.
-        let expected = (0.5 + 0.5 * CENTRE + 0.25 * CENTRE) * CENTRE;
+        let expected = 0.5 + (0.5 * CENTRE + 0.25 * CENTRE) * CENTRE;
         assert!((out.master[0] - expected).abs() < 1e-6, "{} vs {expected}", out.master[0]);
         assert!(cfg.monitor_playback_enabled());
     }
