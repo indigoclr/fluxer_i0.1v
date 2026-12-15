@@ -152,19 +152,51 @@ export function audioShareOutputCandidates(raw: unknown): Array<AudioShareOutput
 	];
 }
 
+/**
+ * Canonical (group, inputKind) for a saved designated output.
+ * Group wins when present; a group-only process save and a
+ * capture-group legacy 'wasapi-loopback' must open as what
+ * they are, never as render loopback.
+ */
+export function canonicalAudioShareOutputKind(input: {
+	group?: unknown;
+	inputKind?: unknown;
+	targetProcessId?: unknown;
+	name?: unknown;
+}): {group: AudioShareOutputGroup; inputKind: string} {
+	const group =
+		input.group === 'capture' || input.group === 'render-loopback' || input.group === 'process-loopback'
+			? input.group
+			: null;
+	const kind = typeof input.inputKind === 'string' && input.inputKind !== '' ? input.inputKind : null;
+	const name = typeof input.name === 'string' ? input.name.toLowerCase() : '';
+	const captureNameHint =
+		name.includes('loopback') || name.includes('stereo mix') || name.includes('totalmix');
+	if (group === 'process-loopback' || kind === 'wasapi-process-loopback' ||
+		(group == null && kind == null && typeof input.targetProcessId === 'number')) {
+		return {group: 'process-loopback', inputKind: 'wasapi-process-loopback'};
+	}
+	if (group === 'render-loopback') return {group, inputKind: 'wasapi-loopback'};
+	if (group === 'capture') {
+		return {group, inputKind: kind === 'asio-loopback' ? kind : 'hardware-loopback'};
+	}
+	if (kind === 'wasapi-loopback') {
+		return captureNameHint
+			? {group: 'capture', inputKind: 'hardware-loopback'}
+			: {group: 'render-loopback', inputKind: 'wasapi-loopback'};
+	}
+	return {group: 'capture', inputKind: kind ?? GROUP_INPUT_KIND_FALLBACK.capture};
+}
+
 export function parseAudioShareOutput(raw: unknown): AudioShareOutputSelection | null {
 	if (raw == null || typeof raw !== 'object') return null;
 	const record = raw as Record<string, unknown>;
 	if (typeof record.id !== 'string' || record.id === '') return null;
-	const group: AudioShareOutputGroup =
-		record.group === 'render-loopback' || record.group === 'process-loopback' ? record.group : 'capture';
+	const {group, inputKind} = canonicalAudioShareOutputKind(record);
 	return {
 		id: record.id,
 		group,
-		inputKind:
-			typeof record.inputKind === 'string' && record.inputKind !== ''
-				? record.inputKind
-				: GROUP_INPUT_KIND_FALLBACK[group],
+		inputKind,
 		name: typeof record.name === 'string' && record.name !== '' ? record.name : record.id,
 		deviceId: typeof record.deviceId === 'string' ? record.deviceId : null,
 		targetProcessId: typeof record.targetProcessId === 'number' ? record.targetProcessId : null,
