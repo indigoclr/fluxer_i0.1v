@@ -1444,6 +1444,23 @@ export function discordSendPrimeBytes(readableLength: number): number {
 	return Math.ceil(deficit / chunk) * chunk;
 }
 
+/**
+ * The displayed Discord send gain is the one deliberate
+ * post-Master difference between the Fluxer and Discord
+ * copies: it applies in main to the engine's Discord tap
+ * (gated Master OUT plus designated-output direct audio
+ * share) and to nothing else. Clamped to the UI range so a
+ * saved out-of-range value cannot become a hidden gain.
+ */
+export function scaleDiscordSendPcm(samples: Float32Array, gainDb: number): Float32Array {
+	const clamped = Math.max(-60, Math.min(12, Number.isFinite(gainDb) ? gainDb : 0));
+	if (clamped === 0) return samples;
+	const gain = 10 ** (clamped / 20);
+	const scaled = new Float32Array(samples.length);
+	for (let i = 0; i < samples.length; i++) scaled[i] = (samples[i] ?? 0) * gain;
+	return scaled;
+}
+
 /** Feed Master OUT audio (interleaved stereo float32, 48 kHz). No-op unless sending. */
 export function pushDiscordPcm(samples: Float32Array): void {
 	if (!sending || voiceStatus !== 'ready') return;
