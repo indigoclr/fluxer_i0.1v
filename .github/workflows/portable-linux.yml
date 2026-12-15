@@ -1,4 +1,8 @@
 name: portable-linux
+
+permissions:
+  contents: read
+
 on:
   workflow_dispatch:
     inputs:
@@ -75,6 +79,7 @@ jobs:
         run: |
           cargo test --manifest-path fluxer_desktop/native/studio-engine/Cargo.toml
           node fluxer_desktop/scripts/build-studio-engine.mjs
+          test -x fluxer_desktop/native/studio-engine/dist-bin/studio-engine
           fluxer_desktop/native/studio-engine/dist-bin/studio-engine list-audio || true
       - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
@@ -93,7 +98,7 @@ jobs:
           # inside the ZIP; the launcher/startup doc disclose it too.
           FLUXER_ALLOW_STOCK_ELECTRON: '1'
         run: |
-          pnpm install --no-frozen-lockfile --filter 'fluxer_desktop...' --filter 'fluxer_app...'
+          pnpm install --frozen-lockfile --filter 'fluxer_desktop...' --filter 'fluxer_app...'
           pnpm --filter fluxer_desktop package:dir --linux --x64
           node fluxer_desktop/scripts/package-portable.mjs --input fluxer_desktop/dist-electron/linux-unpacked --output dist-portable --name Fluxer-Portable-linux-x64 --source-sha "${{ steps.source.outputs.sha }}" --electron-kind stock
       - name: Verify ZIP metadata and glibc ceiling
@@ -123,41 +128,123 @@ jobs:
           # electron-builder's own baseline check skips --dir packs,
           # so this is the check that actually covers the artifact.
           node fluxer_desktop/scripts/check-portable-glibc.mjs "$zip" --max 2.39
-      - name: Headless launch smoke (not a real-device guarantee)
+          # The published checksum must match the shipped ZIP bytes.
+          (cd dist-portable && sha256sum -c Fluxer-Portable-linux-x64.zip.sha256)
+      - name: Headless sandboxed launch proof (not a real-device guarantee)
         # Extracts the shipped ZIP and launches via the bundled
-        # launcher under Xvfb. Staying alive until the timeout (or
-        # exiting 0) is a pass. If the sandboxed launch fails, the
-        # reason is logged and a --no-sandbox retry distinguishes a
-        # sandbox restriction from an app failure; only the latter
-        # fails CI. This does not prove startup on real hardware.
+        # launcher under Xvfb. CI passes only if a SANDBOXED launch
+        # is proven by the app's startup proof file (main window
+        # shown + renderer launch confirmed over IPC + renderer
+        # process reporting OS-level sandboxing + no --no-sandbox
+        # switch). Staying alive until the timeout or exiting 0
+        # alone is NOT proof and does not pass this step:
+        # either as shipped, or after installing the bundled
+        # AppArmor profile exactly as LINUX-STARTUP.md instructs
+        # users to do on Ubuntu 24.04 (userns restriction). A
+        # --no-sandbox run is diagnostic log output only and never
+        # satisfies this step: if no sandboxed launch can be
+        # proven, the step fails. This still does not prove
+        # startup on real hardware.
         run: |
           set -uo pipefail
           rm -rf /tmp/fluxer-smoke
           mkdir -p /tmp/fluxer-smoke/home
           unzip -q dist-portable/Fluxer-Portable-linux-x64.zip -d /tmp/fluxer-smoke
           cd /tmp/fluxer-smoke/Fluxer-Portable-linux-x64
+          echo "kernel.apparmor_restrict_unprivileged_userns: $(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || echo unavailable)"
           run_smoke() {
             label="$1"; shift
             echo "=== smoke: $label ==="
-            HOME=/tmp/fluxer-smoke/home timeout --signal=TERM 25s \
+            # Isolate each attempt: a killed first run must not leave
+            # profile/singleton state that makes the retry exit early
+            # and look like a pass.
+            rm -rf "/tmp/fluxer-smoke/home-$label" data/fluxer
+            mkdir -p "/tmp/fluxer-smoke/home-$label"
+            rm -f "/tmp/fluxer-smoke/$label.proof.json"
+            HOME="/tmp/fluxer-smoke/home-$label" \
+              FLUXER_STARTUP_PROOF_FILE="/tmp/fluxer-smoke/$label.proof.json" \
+              timeout --signal=TERM --kill-after=5s 25s \
               xvfb-run -a ./fluxer-launcher.sh "$@" > "/tmp/fluxer-smoke/$label.log" 2>&1
             code=$?
             cat "/tmp/fluxer-smoke/$label.log"
             echo "smoke $label exit code: $code"
-            # 124 = still running at timeout (expected for a GUI app).
-            [ "$code" -eq 0 ] || [ "$code" -eq 124 ]
+            # Proof is the app-written file, not liveness: exit 0 or
+            # still-running-at-timeout (124) without it is a failure
+            # (splash stuck, renderer gone, sandbox silently off).
+            if [ ! -f "/tmp/fluxer-smoke/$label.proof.json" ]; then
+              echo "::error::smoke $label produced no startup proof file; sandboxed startup is NOT proven."
+              return 1
+            fi
+            cat "/tmp/fluxer-smoke/$label.proof.json"; echo
+            python3 - "/tmp/fluxer-smoke/$label.proof.json" <<'PYEOF'
+          import json, sys
+          proof = json.load(open(sys.argv[1]))
+          required = {"proof": "fluxer-startup-proof/v1", "windowReady": True,
+                      "rendererConfirmed": True, "rendererSandboxed": True,
+                      "noSandboxSwitch": False}
+          bad = {k: proof.get(k) for k, v in required.items() if proof.get(k) != v}
+          if bad:
+              sys.exit(f"startup proof incomplete: {bad}")
+          print("startup proof verified:", proof)
+          PYEOF
+          }
+          install_bundled_apparmor_profile() {
+            # The shipped template, with its placeholder path
+            # adjusted to this extracted binary, installed and
+            # loaded the same way LINUX-STARTUP.md tells users to.
+            echo "=== installing bundled fluxer.apparmor.profile ==="
+            if [ ! -f fluxer.apparmor.profile ]; then
+              echo "::error::fluxer.apparmor.profile is missing from the shipped ZIP."
+              return 1
+            fi
+            binary_path="$(pwd)/fluxer"
+            python3 - "$binary_path" <<'PY'
+          import pathlib, sys
+          binary_path = sys.argv[1]
+          profile = pathlib.Path('fluxer.apparmor.profile').read_text()
+          placeholder = '/opt/fluxer/fluxer'
+          if placeholder not in profile:
+              sys.exit(f'bundled AppArmor profile no longer contains the {placeholder} placeholder to adjust')
+          if 'userns' not in profile:
+              sys.exit('bundled AppArmor profile does not grant userns')
+          quoted = '"' + binary_path.replace('\\', '\\\\').replace('"', '\\"') + '"'
+          pathlib.Path('/tmp/fluxer-smoke/fluxer.apparmor.profile').write_text(
+              profile.replace(placeholder, quoted)
+          )
+          print(f'adjusted AppArmor profile path to {quoted}')
+          PY
+            python_status=$?
+            if [ "$python_status" -ne 0 ]; then
+              echo "::error::Could not adjust the bundled AppArmor profile (exit $python_status)."
+              return 1
+            fi
+            cat /tmp/fluxer-smoke/fluxer.apparmor.profile
+            if ! sudo install -m 0644 /tmp/fluxer-smoke/fluxer.apparmor.profile /etc/apparmor.d/fluxer; then
+              echo "::error::Could not install the bundled AppArmor profile to /etc/apparmor.d/fluxer."
+              return 1
+            fi
+            if ! sudo apparmor_parser -r /etc/apparmor.d/fluxer; then
+              echo "::error::apparmor_parser could not load the bundled AppArmor profile."
+              return 1
+            fi
+            echo "Bundled AppArmor profile installed and loaded for $binary_path."
           }
           if run_smoke sandboxed; then
-            echo "Sandboxed headless launch stayed up."
-          else
-            echo "::warning::Sandboxed headless launch failed; see log above. Retrying with --no-sandbox to isolate the cause (diagnostic only, not the shipped default)."
-            if run_smoke no-sandbox --no-sandbox; then
-              echo "::warning::App launches only with --no-sandbox in this CI environment; sandbox startup on real hardware remains unverified. See LINUX-STARTUP.md / fluxer.apparmor.profile in the ZIP."
-            else
-              echo "::error::Headless launch smoke failed even with --no-sandbox; see logs above."
-              exit 1
-            fi
+            echo "Sandboxed headless launch proven as shipped (no AppArmor profile needed in this CI environment)."
+            exit 0
           fi
+          echo "::warning::Sandboxed headless launch as shipped failed; see log above. Installing the bundled AppArmor profile and retrying sandboxed, as LINUX-STARTUP.md instructs on Ubuntu 24.04."
+          if install_bundled_apparmor_profile && run_smoke sandboxed-apparmor; then
+            echo "Sandboxed headless launch proven with the bundled AppArmor profile installed."
+            exit 0
+          fi
+          echo "::error::Sandboxed headless launch could not be proven, with or without the bundled AppArmor profile; see logs above. Running --no-sandbox once as a diagnostic only; it does not satisfy this step."
+          if run_smoke no-sandbox-diagnostic --no-sandbox; then
+            echo "::error::Diagnostic: the app launches only with --no-sandbox in this CI environment, so sandboxed startup is NOT proven and this step fails. See LINUX-STARTUP.md / fluxer.apparmor.profile in the ZIP."
+          else
+            echo "::error::Diagnostic: headless launch failed even with --no-sandbox; see logs above."
+          fi
+          exit 1
       - uses: actions/upload-artifact@v4
         with:
           name: Fluxer-Portable-linux-x64-${{ steps.source.outputs.short_sha }}
