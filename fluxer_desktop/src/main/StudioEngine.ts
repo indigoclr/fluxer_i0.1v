@@ -345,20 +345,29 @@ const STARTUP_TIMEOUT_MS = 15000;
  */
 const PCM_WATCHDOG_MS = 5000;
 /**
- * Deadline for one editor-open attempt to produce
- * editor-opened / editor-failed. This is the single owner of
- * the deadline (native mirrors the value as
- * EDITOR_OPEN_TIMEOUT_SECS in vst3.rs): neither platform
- * editor path had one (Windows only had the state-capture
- * watchdog), so a hung vendor createView/attached left the
- * slot "opening" forever. On expiry a named editor-failed
- * (stage=editor-open-timeout) is surfaced, the pending claim
- * is cleared so the user can retry, and the engine stays held
- * for that slot: vendor GUI creation cannot be killed
- * in-process and an authorization popup must never be timed
- * out on the user, so a late editor-opened still recovers.
- * Audio/call never stop for an editor hang; a timeout is
- * never a blacklist strike.
+ * Deadline for one editor-creation attempt to produce
+ * editor-opened / editor-failed, measured from creation
+ * start (the editor-opening breadcrumb), not from the open
+ * request. This is the single owner of the deadline (native
+ * mirrors the value as EDITOR_OPEN_TIMEOUT_SECS in vst3.rs):
+ * neither platform editor path had one (Windows only had the
+ * state-capture watchdog), so a hung vendor
+ * createView/attached left the slot "opening" forever. The
+ * plug-in load phase before creation has its own named
+ * loading state and 60 s native preload deadline, so while
+ * the slot is loading the editor deadline is disarmed -- a
+ * slow WaveShell load (or an authorization popup during
+ * load) must not consume the creation budget and fault the
+ * editor before creation even starts. On expiry a named
+ * editor-failed (stage=editor-open-timeout) is surfaced, the
+ * pending claim is cleared so the user can retry, and the
+ * engine stays held for that slot: vendor GUI creation
+ * cannot be killed in-process and an authorization popup
+ * must never be timed out on the user, so a late
+ * editor-opened still recovers, and a retry while creation
+ * is still in flight coalesces natively instead of queueing
+ * a second creation behind the popup. Audio/call never stop
+ * for an editor hang; a timeout is never a blacklist strike.
  */
 const EDITOR_OPEN_TIMEOUT_MS = 30000;
 
@@ -1285,16 +1294,25 @@ export class StudioEngine {
 			alwaysOnTop: this.profile?.settings.pluginEditorAlwaysOnTop === true,
 			...(position != null ? {x: position.x, y: position.y} : {}),
 		});
-		this.armEditorOpenDeadline(slotId, restartDeadline);
+		// Arm from the request as a backstop (a wedged engine
+		// that never starts creation still faults by deadline),
+		// unless the slot is already known to be loading: the
+		// load phase owns its own deadline and the creation
+		// deadline re-arms at plugin-loaded / editor-opening.
+		if (!this.loadingSlotIds.has(slotId)) {
+			this.armEditorOpenDeadline(slotId, restartDeadline);
+		}
 	}
 
 	/**
-	 * Arm the editor-open deadline for a request just sent to
-	 * the engine. A repeat click while an attempt is already
-	 * in flight does not extend the deadline (the first send
-	 * owns it); a replay on a fresh engine process restarts
-	 * it. Queued requests (stopping/restart backoff) arm only
-	 * when actually sent.
+	 * Arm the editor-creation deadline. The request send arms
+	 * it as a backstop; editor-opening (creation actually
+	 * starting, after any plug-in load) re-arms it so the
+	 * 30 s measures creation, not load. A repeat click while
+	 * creation is in flight does not extend it (native
+	 * coalesces the retry); a replay on a fresh engine
+	 * process restarts it. Queued requests
+	 * (stopping/restart backoff) arm only when actually sent.
 	 */
 	private armEditorOpenDeadline(slotId: string, restart: boolean): void {
 		if (this.editorOpenTimers.has(slotId) && !restart) return;
@@ -1315,7 +1333,7 @@ export class StudioEngine {
 					`editor failed (stage=editor-open-timeout): エディタ作成が` +
 					`${Math.round(this.editorOpenTimeoutMs / 1000)}秒以内に完了しませんでした。` +
 					'認証ポップアップ待ちの場合は完了後に開きます。' +
-					'音声・通話は継続しています。もう一度開く操作で再試行できます。',
+					'音声・通話は継続しています。作成が終わればもう一度開けます。',
 			});
 		}, this.editorOpenTimeoutMs);
 		timer.unref?.();
@@ -2078,9 +2096,23 @@ export class StudioEngine {
 			}
 			case 'plugin-loading':
 				this.loadingSlotIds.add(event.slotId);
+				// Load phase owns its own deadline (60 s native
+				// preload): disarm the editor-creation deadline
+				// so a slow load cannot fault the editor before
+				// creation starts. plugin-loaded / editor-opening
+				// re-arms it; a load failure surfaces as
+				// editor-failed (editor-load) for a pending editor.
+				if (this.pendingEditorSlotIds.has(event.slotId)) {
+					this.clearEditorOpenTimer(event.slotId);
+				}
 				break;
 			case 'editor-opening':
 				this.editorOpeningSlotIds.add(event.slotId);
+				// Creation actually starts now (after any load):
+				// the 30 s deadline measures from here.
+				if (this.pendingEditorSlotIds.has(event.slotId)) {
+					this.armEditorOpenDeadline(event.slotId, true);
+				}
 				break;
 			case 'plugin-state':
 				// Persisted by StudioIpc via onEvent; no engine
@@ -2096,6 +2128,13 @@ export class StudioEngine {
 				// Never blacklist from here, never dry-pass.
 				const reason = `プラグインの読み込みに失敗しました: ${event.reason}（再試行できます）`;
 				this.slotFaultReasons.set(event.slotId, reason);
+				// A pending editor for this slot must fail named
+				// (native editor-load); re-arm the deadline as a
+				// backstop so the pending claim can never stick
+				// with the creation deadline disarmed for load.
+				if (this.pendingEditorSlotIds.has(event.slotId)) {
+					this.armEditorOpenDeadline(event.slotId, true);
+				}
 				this.lastError = reason;
 				this.lastErrorSource = event.slotId;
 				logger.warn('Studio engine plugin load failed (not blacklisted)', {slotId: event.slotId, reason: event.reason});
@@ -2110,6 +2149,13 @@ export class StudioEngine {
 				this.failedSlotIds.delete(event.slotId);
 				this.slotFaultReasons.delete(event.slotId);
 				this.loadedSlotIds.add(event.slotId);
+				// Load finished with an editor pending: creation
+				// follows immediately; arm its deadline (the
+				// editor-opening breadcrumb re-arms from the
+				// exact creation start).
+				if (this.pendingEditorSlotIds.has(event.slotId)) {
+					this.armEditorOpenDeadline(event.slotId, true);
+				}
 				logger.info('Studio engine plugin loaded', {slotId: event.slotId, name: event.name, classId: event.classId, path: event.path, diagnostics: event.diagnostics});
 				break;
 			case 'error':
