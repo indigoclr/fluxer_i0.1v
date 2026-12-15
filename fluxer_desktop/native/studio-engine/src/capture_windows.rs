@@ -29,7 +29,10 @@
 
 #![cfg(windows)]
 
-use crate::capture::{CaptureKind, EventSink, Ring, CAPTURE_RING_TARGET_FRAMES, CAPTURE_RING_TRIM_FRAMES};
+use crate::capture::{
+    emit_capture_recovered, CaptureHealthAnnouncer, CaptureKind, EventSink, Ring,
+    CAPTURE_RING_TARGET_FRAMES, CAPTURE_RING_TRIM_FRAMES,
+};
 use crate::config::ProcessInfo;
 use crate::dsp::{DriftController, Resampler};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -465,11 +468,18 @@ pub fn run_capture(
     };
     let mut backoff_ms = 250u64;
     let mut last_error_message = String::new();
+    // Announce recovery on the first healthy packet of this
+    // capture instance even when THIS thread never errored:
+    // a device change rebuilds captures, and main may still
+    // hold the previous device's fixed-input error (explicit
+    // no-send) that only this announcement clears.
+    let mut health = CaptureHealthAnnouncer::new();
     while !stop.load(Ordering::SeqCst) {
         let started = std::time::Instant::now();
-        match capture_once(&kind, &ring, &stop, &events, source_name, &mut last_error_message) {
+        match capture_once(&kind, &ring, &stop, &events, source_name, &mut last_error_message, &mut health) {
             Ok(()) => break, // stopped cleanly
             Err(error) => {
+                health.on_error();
                 if stop.load(Ordering::SeqCst) {
                     break;
                 }
@@ -519,6 +529,7 @@ fn capture_once(
     events: &EventSink,
     source_name: &str,
     last_error_message: &mut String,
+    health: &mut CaptureHealthAnnouncer,
 ) -> WinResult<()> {
     // Event-driven capture leaves CPU to a running DAW; if the event
     // handle cannot be wired, fall back to polling on a fresh client
@@ -573,16 +584,19 @@ fn capture_once(
                     let mut frames: u32 = 0;
                     let mut flags: u32 = 0;
                     capture.GetBuffer(&mut data, &mut frames, &mut flags, None, None)?;
-                    if frames > 0 && !last_error_message.is_empty() {
-                        // First real packet after a failure: capture
-                        // recovered. Without this the UI would keep
-                        // showing the stale capture error (and, for
-                        // the fixed track, explicit no-send) forever.
+                    if frames > 0 {
+                        // First real packet of this healthy run:
+                        // announce recovery unconditionally (once
+                        // per run). Gating this on this thread's
+                        // own error history left a rebuilt capture
+                        // (device change) unable to clear the
+                        // previous device's error in main, so the
+                        // fixed track stayed explicit no-send
+                        // while the new device delivered audio.
                         last_error_message.clear();
-                        events(serde_json::json!({
-                            "type": "capture-recovered",
-                            "source": source_name,
-                        }));
+                        if health.on_healthy() {
+                            emit_capture_recovered(events, source_name);
+                        }
                     }
                     if frames > 0 {
                         if flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 {
