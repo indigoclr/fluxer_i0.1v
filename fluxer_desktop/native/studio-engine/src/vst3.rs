@@ -54,7 +54,11 @@ impl LoadedPlugin {
         }
     }
 
-    pub fn open_editor(&mut self, always_on_top: bool, position: Option<(i32, i32)>) -> Result<(), String> {
+    pub fn open_editor(
+        &mut self,
+        always_on_top: bool,
+        position: Option<(i32, i32)>,
+    ) -> Result<EditorOpenOutcome, String> {
         #[cfg(windows)]
         {
             self.inner.open_editor(always_on_top, position)
@@ -165,13 +169,18 @@ pub const MAX_PLUGIN_STATE_BYTES: usize = 16 * 1024 * 1024;
 #[cfg(windows)]
 pub const STATE_CAPTURE_TIMEOUT_SECS: u64 = 5;
 
-/// Deadline for one editor-open attempt to produce
-/// `editor-opened` / `editor-failed`. The single owner of this
+/// Deadline for one editor-creation attempt to produce
+/// `editor-opened` / `editor-failed`, measured from creation
+/// start (`editor-opening`), not from the open request: the
+/// plug-in load phase before it has its own named state and
+/// 60 s preload deadline, and a slow WaveShell load must not
+/// consume the creation budget or fault the editor while it
+/// is still legitimately loading. The single owner of this
 /// deadline is Electron (`EDITOR_OPEN_TIMEOUT_MS` in
-/// StudioEngine.ts, same value): it covers the queued/replayed
-/// request and both platform editor paths (Windows had no
-/// editor-open deadline either, only the state-capture one
-/// above). On expiry Electron surfaces a named
+/// StudioEngine.ts, same value); it covers both platform
+/// editor paths (Windows had no editor-open deadline either,
+/// only the state-capture one above). On expiry Electron
+/// surfaces a named
 /// `editor-failed` (stage=editor-open-timeout), clears the
 /// pending claim so the user can retry, and keeps holding the
 /// engine: vendor GUI creation cannot be killed in-process and
@@ -179,18 +188,199 @@ pub const STATE_CAPTURE_TIMEOUT_SECS: u64 = 5;
 /// user, so a late `editor-opened` still recovers the slot.
 /// Audio/call never stop for an editor hang, and a timeout is
 /// never a blacklist strike. The native side mirrors the value
-/// only so a retry against a still-hung Linux editor thread
-/// answers with the same named failure instead of blocking the
-/// audio loop on the editor lock or silently claiming success.
-// (Dead on Windows, where only the Electron owner applies it.)
-#[cfg_attr(windows, allow(dead_code))]
+/// so a retry against a still-creating editor (Linux editor
+/// thread / Windows plug-in UI thread) answers with the same
+/// named failure instead of queueing a second creation behind
+/// a vendor authorization popup -- which would re-popup after
+/// the user cancels the first, or race its controller/view.
 pub const EDITOR_OPEN_TIMEOUT_SECS: u64 = 30;
 
 /// True when an editor-open attempt has run past the deadline
 /// above without a completion event.
-#[cfg_attr(windows, allow(dead_code))]
 pub fn editor_open_timed_out(elapsed: std::time::Duration) -> bool {
     elapsed >= std::time::Duration::from_secs(EDITOR_OPEN_TIMEOUT_SECS)
+}
+
+/// What a repeat open-editor request does while a creation
+/// attempt for the same slot may still be in flight.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EditorOpenRetry {
+    /// No creation in flight (or the editor is already open
+    /// and this is a focus request): queue the request.
+    Queue,
+    /// Creation in flight within the deadline: coalesce into
+    /// it. The completion event is still coming and Electron's
+    /// deadline (re-armed at creation start) still owns it.
+    Coalesce,
+    /// Creation in flight past the deadline: answer with the
+    /// named `editor-open-timeout` failure. Never queue a
+    /// second creation behind a possible authorization popup,
+    /// and never kill the in-flight one: a late
+    /// `editor-opened` still recovers the slot, and a late
+    /// real failure re-enables a fresh retry.
+    TimedOut,
+}
+
+pub fn editor_open_retry(
+    creation_in_flight: bool,
+    elapsed: Option<std::time::Duration>,
+) -> EditorOpenRetry {
+    if !creation_in_flight {
+        return EditorOpenRetry::Queue;
+    }
+    match elapsed {
+        Some(elapsed) if editor_open_timed_out(elapsed) => EditorOpenRetry::TimedOut,
+        // In flight with no start stamp (creation began before
+        // this process recorded one): coalesce rather than
+        // queue a duplicate behind a possible popup.
+        _ => EditorOpenRetry::Coalesce,
+    }
+}
+
+/// The named failure a past-deadline retry answers with; the
+/// `stage=` prefix is parsed by the engine main loop.
+pub fn editor_open_timeout_error() -> String {
+    format!(
+        "stage=editor-open-timeout: エディタ作成が{}秒以内に完了しませんでした。\
+         認証ポップアップ待ちの場合は完了後に開きます。\
+         音声・通話は継続しています。作成が終わればもう一度開けます。",
+        EDITOR_OPEN_TIMEOUT_SECS
+    )
+}
+
+/// What one open-editor request did, so the caller can tell a
+/// fresh creation (arm the creation deadline / breadcrumb)
+/// from a repeat request coalesced into the in-flight
+/// creation (never re-arm, never queue a second creation
+/// behind a vendor authorization popup) and from a focus
+/// request against an already-open window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EditorOpenOutcome {
+    /// A new editor creation was queued/spawned.
+    Queued,
+    /// Creation already in flight; this request only updated
+    /// the latest desired-open intent.
+    Coalesced,
+    /// Editor already open; focus was requested/reported.
+    Focused,
+}
+
+/// What a queued open-editor job does when the plug-in UI
+/// thread reaches it. `desired_open` is the single-owner
+/// latest intent (lock-free atomic shared audio/UI): a close
+/// requested after the job was queued makes it stale, so it
+/// must not create (or resurrect) a window; a later re-open
+/// flips the intent back and the one queued job creates
+/// exactly one editor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EditorOpenJobAction {
+    Create,
+    Focus,
+    SkipStale,
+}
+
+pub fn editor_open_job_action(desired_open: bool, editor_open: bool) -> EditorOpenJobAction {
+    if !desired_open {
+        EditorOpenJobAction::SkipStale
+    } else if editor_open {
+        EditorOpenJobAction::Focus
+    } else {
+        EditorOpenJobAction::Create
+    }
+}
+
+/// What a queued close-editor job does when reached. A
+/// re-open after the close was queued flips the latest
+/// intent, so the close is stale and the in-flight creation
+/// simply stays open -- no create -> close -> create cycle
+/// and no second authorization popup if the first attempt
+/// is cancelled. With no window (creation failed, or the
+/// close ran after a failed creation) there is nothing to
+/// close and no retry is queued.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EditorCloseJobAction {
+    CloseNow,
+    SkipStale,
+    NoWindow,
+}
+
+pub fn editor_close_job_action(desired_open: bool, editor_open: bool) -> EditorCloseJobAction {
+    if desired_open {
+        EditorCloseJobAction::SkipStale
+    } else if editor_open {
+        EditorCloseJobAction::CloseNow
+    } else {
+        EditorCloseJobAction::NoWindow
+    }
+}
+
+/// What happens when an in-flight editor creation finishes:
+/// the latest intent decides, applied once on the UI thread
+/// that created the window. A close requested during
+/// creation (e.g. while an authorization popup was up, which
+/// is never interrupted) closes the just-created editor
+/// without showing it; a re-open after that close keeps it.
+/// Failure never queues a retry (no re-popup after cancel,
+/// no blacklist): the next explicit open starts fresh.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EditorCreationFinish {
+    Show,
+    CloseNow,
+    Failed,
+}
+
+pub fn editor_creation_finish(desired_open: bool, success: bool) -> EditorCreationFinish {
+    match (success, desired_open) {
+        (false, _) => EditorCreationFinish::Failed,
+        (true, true) => EditorCreationFinish::Show,
+        (true, false) => EditorCreationFinish::CloseNow,
+    }
+}
+
+/// Drop a plug-in instance off the audio loop. `Drop` waits
+/// for the plug-in UI/editor thread (bounded 3 s shutdown
+/// ack on Windows, editor-thread join + vendor getState /
+/// terminate on Linux), so dropping on the audio loop -- a
+/// chain rebuild discarding removed/re-pointed slots, the
+/// process-failure rebuild, a stale preload attach -- would
+/// stall every track and the call for seconds per instance,
+/// exactly when a vendor GUI is hung or an authorization
+/// popup is up. Retirement runs on a dedicated thread; the
+/// slot is already out of the chain, so its track is silent
+/// (never dry) while teardown finishes. If the retirement
+/// thread cannot spawn, the instance is leaked until process
+/// exit rather than stalling audio, and the failure is
+/// reported named. Teardown/state-capture events therefore
+/// arrive asynchronously; a capture from a retiring instance
+/// can in principle land after a fresh instance of the same
+/// slot captured newer state (bounded by the shutdown ack),
+/// which is the accepted cost of never blocking audio.
+pub fn retire_plugin(plugin: LoadedPlugin) {
+    retire_off_thread(plugin, "plug-in");
+}
+
+fn retire_off_thread<T: Send + 'static>(value: T, what: &str) {
+    // Shared cell so a spawn failure cannot drop the value on
+    // the caller thread through the failed closure: the cell
+    // is forgotten (leaked until process exit) instead.
+    let cell = std::sync::Arc::new(std::sync::Mutex::new(Some(value)));
+    let cell_thread = cell.clone();
+    let spawned = std::thread::Builder::new()
+        .name("vst3-retire".into())
+        .spawn(move || {
+            let value = cell_thread.lock().ok().and_then(|mut guard| guard.take());
+            drop(value);
+        });
+    if spawned.is_err() {
+        eprintln!(
+            "{}",
+            serde_json::json!({
+                "type": "error",
+                "message": format!("could not spawn {what} retirement thread; instance leaked until process exit instead of stalling audio (stage=plugin-retire-spawn)"),
+            })
+        );
+        std::mem::forget(cell);
+    }
 }
 
 #[derive(Default)]
@@ -611,6 +801,128 @@ mod tests {
         assert!(!editor_open_timed_out(std::time::Duration::from_secs(29)));
         assert!(editor_open_timed_out(std::time::Duration::from_secs(30)));
         assert!(editor_open_timed_out(std::time::Duration::from_secs(600)));
+    }
+
+    #[test]
+    fn editor_open_retry_never_queues_behind_a_popup() {
+        use std::time::Duration;
+        // No creation in flight: queue (fresh open / focus).
+        assert_eq!(editor_open_retry(false, None), EditorOpenRetry::Queue);
+        assert_eq!(
+            editor_open_retry(false, Some(Duration::from_secs(600))),
+            EditorOpenRetry::Queue
+        );
+        // In flight within the deadline: coalesce, no second
+        // creation queued behind the vendor popup.
+        assert_eq!(
+            editor_open_retry(true, Some(Duration::from_secs(29))),
+            EditorOpenRetry::Coalesce
+        );
+        assert_eq!(editor_open_retry(true, None), EditorOpenRetry::Coalesce);
+        // Past the deadline: named failure, still no queue and
+        // the in-flight creation is left to complete or fail.
+        assert_eq!(
+            editor_open_retry(true, Some(Duration::from_secs(30))),
+            EditorOpenRetry::TimedOut
+        );
+        assert!(editor_open_timeout_error()
+            .starts_with("stage=editor-open-timeout: "));
+    }
+
+    #[test]
+    fn editor_latest_intent_never_queues_a_second_creation() {
+        // Open -> close -> open while creation is in flight
+        // (e.g. authorization popup up): the repeat open
+        // coalesces, the queued close is stale, and the one
+        // creation stays open. No create/close/create cycle.
+        let mut desired_open = true; // first open queued creation
+        desired_open = false; // close during creation
+        assert_eq!(
+            editor_open_retry(true, Some(std::time::Duration::from_secs(1))),
+            EditorOpenRetry::Coalesce,
+            "repeat open during creation must not queue a second creation"
+        );
+        desired_open = true; // re-open: latest intent wins
+        assert_eq!(
+            editor_close_job_action(desired_open, true),
+            EditorCloseJobAction::SkipStale
+        );
+        assert_eq!(
+            editor_creation_finish(desired_open, true),
+            EditorCreationFinish::Show
+        );
+        // If that creation then fails (popup cancelled), no
+        // retry is queued behind it: failure is terminal for
+        // the attempt and never re-popups or blacklists.
+        assert_eq!(
+            editor_creation_finish(desired_open, false),
+            EditorCreationFinish::Failed
+        );
+        assert_eq!(
+            editor_close_job_action(false, false),
+            EditorCloseJobAction::NoWindow
+        );
+
+        // Open -> close during creation, no re-open: the
+        // popup is not interrupted, and the just-created
+        // editor closes without being shown.
+        assert_eq!(
+            editor_creation_finish(false, true),
+            EditorCreationFinish::CloseNow
+        );
+        // Close queued before the creation job even runs
+        // (UI thread busy): the job is stale and creates
+        // nothing; a re-open before it runs revives the one
+        // queued job instead of queueing another.
+        assert_eq!(
+            editor_open_job_action(false, false),
+            EditorOpenJobAction::SkipStale
+        );
+        assert_eq!(
+            editor_open_job_action(true, false),
+            EditorOpenJobAction::Create
+        );
+        // Close -> open while the window is up: the close job
+        // is stale and the open is a focus, never a recreate
+        // racing an asynchronous WM_CLOSE.
+        assert_eq!(
+            editor_close_job_action(true, true),
+            EditorCloseJobAction::SkipStale
+        );
+        assert_eq!(
+            editor_open_job_action(true, true),
+            EditorOpenJobAction::Focus
+        );
+        assert_eq!(
+            editor_close_job_action(false, true),
+            EditorCloseJobAction::CloseNow
+        );
+    }
+
+    #[test]
+    fn retire_drops_off_the_calling_thread() {
+        // A Drop that blocks (vendor shutdown ack / getState)
+        // must not run on the caller: the audio loop retires
+        // and keeps its tick.
+        struct SlowDrop(std::sync::mpsc::Sender<std::thread::ThreadId>);
+        impl Drop for SlowDrop {
+            fn drop(&mut self) {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                let _ = self.0.send(std::thread::current().id());
+            }
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let caller = std::thread::current().id();
+        let started = std::time::Instant::now();
+        retire_off_thread(SlowDrop(tx), "test");
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(100),
+            "retire must not block the caller on Drop"
+        );
+        let dropped_on = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("retirement thread drops the value");
+        assert_ne!(dropped_on, caller);
     }
 
     #[test]
