@@ -27,13 +27,15 @@ import {
  *   starts silent), additional input (stereo) --main-->
  *   Master | Bus | OFF, Bus --main--> Master
  *
- * plus the designated direct audio-share capture, which bypasses
- * the mixer/Master by design. Saved extra tracks/buses/routes,
- * voice/master inserts, Master gain/mute/Solo Safe, latency
- * compensation and Discord send gain cannot affect the audible
- * result while their controls are hidden. The renderer applies
- * the identical selection for display (MinimalMixer.ts); the
- * two must move together.
+ * Gate 3 wires the plugin chains of exactly those three tracks
+ * (fixed voiceFx slots, additional strip inserts, Bus inserts)
+ * plus latency compensation and insert freeze. Master inserts,
+ * Master gain/mute/Solo Safe and Discord send gain still cannot
+ * affect the audible result: Master is meter-only and Discord
+ * send returns at Gate 4. Saved extra tracks/buses/routes and
+ * their inserts stay preserved but unrouted. The renderer
+ * applies the identical selection for display
+ * (MinimalMixer.ts); the two must move together.
  */
 
 export const FIXED_TRACK_SOURCE_ID = 'voice-mic';
@@ -124,7 +126,10 @@ function monitorSwitchRoute(profile: StudioProfile, fromId: string): Route | nul
 		: null;
 }
 
-function neutralSettings(profile: StudioProfile): StudioProfile['settings'] {
+function neutralSettings(
+	profile: StudioProfile,
+	gate: number,
+): StudioProfile['settings'] {
 	return {
 		...profile.settings,
 		// Master is meter-only in the redesign: no hidden
@@ -135,10 +140,12 @@ function neutralSettings(profile: StudioProfile): StudioProfile['settings'] {
 		// Fixed-track entry is centre-monoized in the engine;
 		// the legacy channel selector is not a gate control.
 		voiceInputChannel: 'stereo',
-		// Plugin-latency compensation has no displayed effect
-		// while inserts are hidden.
-		latencyCompensationMs: 0,
-		mixerFrozenInsertEnabled: null,
+		// Plugin-latency compensation and insert freeze are
+		// Gate 3 controls: before Gate 3 they have no displayed
+		// effect and must not shape audio.
+		latencyCompensationMs: gate >= 3 ? profile.settings.latencyCompensationMs : 0,
+		mixerFrozenInsertEnabled:
+			gate >= 3 ? profile.settings.mixerFrozenInsertEnabled : null,
 	};
 }
 
@@ -174,6 +181,9 @@ function fixedTrack(profile: StudioProfile): {source: StudioSource; strip: Chann
 			preampPercent: 100,
 		}),
 		sourceId: source.id,
+		// The fixed chain is voiceFx.vst3Slots; a strip-level
+		// inserts field on the fixed strip is never a second chain.
+		inserts: undefined,
 		// Track OFF is not displayed for the fixed track.
 		inactive: false,
 		// Fixed track is mono (centre-monoized at entry): single
@@ -188,7 +198,7 @@ export function projectRuntimeProfile(
 	profile: StudioProfile,
 	gate: number = VOICE_SEND_GATE,
 ): StudioProfile {
-	if (gate !== 1 && gate !== 2) return profile;
+	if (gate !== 1 && gate !== 2 && gate !== 3) return profile;
 	const fixed = fixedTrack(profile);
 	const fixedMain: Route = {
 		id: 'route-mic-master',
@@ -198,16 +208,23 @@ export function projectRuntimeProfile(
 		gainDb: 0,
 		mainOutput: true,
 	};
+	const pluginsWired = gate >= 3;
 	const base = {
 		...profile,
 		voiceFx: {
 			inputDeviceId: fixed.source.deviceId ?? profile.voiceFx.inputDeviceId ?? null,
-			vst3Slots: [],
-			bypassed: true,
+			// Gate 3: the fixed track's displayed chain is the
+			// voiceFx slot list, exactly as shown. Before Gate 3
+			// hidden inserts must not sound.
+			vst3Slots: pluginsWired ? profile.voiceFx.vst3Slots.slice(0, 16) : [],
+			bypassed: pluginsWired ? profile.voiceFx.bypassed : true,
 		},
+		// Master has no plugin mechanism in the redesign: saved
+		// Master inserts are preserved in the profile, never
+		// displayed and never routed.
 		masterInserts: [],
 		discord: {...profile.discord, gainDb: 0},
-		settings: neutralSettings(profile),
+		settings: neutralSettings(profile, gate),
 	};
 	if (gate === 1) {
 		const routes: Array<Route> = [fixedMain];
@@ -225,7 +242,7 @@ export function projectRuntimeProfile(
 			routes,
 		};
 	}
-	// Gate 2 minimal configuration. Selection mirrors the
+	// Gate 2/3 minimal configuration. Selection mirrors the
 	// renderer display (MinimalMixer.ts): first mixer-input
 	// strip is the additional track, first bus is the stereo
 	// Bus; defaults are synthesized when absent so the engine
@@ -258,6 +275,9 @@ export function projectRuntimeProfile(
 			preampPercent: 100,
 		}),
 		sourceId: additionalSource.id,
+		inserts: pluginsWired
+			? (savedAdditionalStrip?.inserts ?? []).slice(0, 16)
+			: undefined,
 		// Stereo track: dual pan defaults L100/R100.
 		panLeft: savedAdditionalStrip?.panLeft ?? -1,
 		panRight: savedAdditionalStrip?.panRight ?? 1,
@@ -275,6 +295,7 @@ export function projectRuntimeProfile(
 	};
 	const normalizedBus: StereoBus = {
 		...bus,
+		inserts: pluginsWired ? (bus.inserts ?? []).slice(0, 16) : undefined,
 		panLeft: bus.panLeft ?? -1,
 		panRight: bus.panRight ?? 1,
 	};
