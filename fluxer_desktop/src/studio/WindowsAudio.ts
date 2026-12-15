@@ -101,7 +101,9 @@ export function classifyWindowsEndpoint(endpoint: WindowsCaptureEndpoint): Class
 		return {
 			...base,
 			kind: hearsExclusiveDaw ? 'asio-loopback' : 'wasapi-loopback',
-			inputKind: hearsExclusiveDaw ? 'asio-loopback' : 'wasapi-loopback',
+			// Capture endpoint: opened as plain WASAPI capture
+			// with its channel pair, never render loopback.
+			inputKind: hearsExclusiveDaw ? 'asio-loopback' : 'hardware-loopback',
 			hearsExclusiveDaw,
 			note: hearsExclusiveDaw
 				? 'Audio interface loopback. Enable loopback in the interface mixer and pick the loopback pair.'
@@ -112,9 +114,9 @@ export function classifyWindowsEndpoint(endpoint: WindowsCaptureEndpoint): Class
 		return {
 			...base,
 			kind: 'wasapi-loopback',
-			inputKind: 'wasapi-loopback',
+			inputKind: 'hardware-loopback',
 			hearsExclusiveDaw: false,
-			note: 'WASAPI loopback (shared mode only). Cannot hear DAW on exclusive ASIO.',
+			note: 'Capture-endpoint loopback (Stereo Mix style, shared mode only). Cannot hear DAW on exclusive ASIO.',
 		};
 	}
 	if (MIC_HINTS.some((hint) => name.includes(hint))) {
