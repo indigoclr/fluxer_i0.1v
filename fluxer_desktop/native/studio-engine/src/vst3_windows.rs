@@ -9,7 +9,8 @@
 //! Editor: IEditController::createView("editor") attached to a floating
 //! Win32 window owned by this engine process.
 //!
-//! Any failure fails only that slot (dry bypass). A hard crash takes
+//! Any failure fails only that slot (its track is silenced,
+//! never dry, unless manually bypassed). A hard crash takes
 //! down this engine process only; Electron restarts it and blacklists
 //! the offending slot. Unverified on real plugins until Windows
 //! real-device acceptance (SPEC §6).
@@ -1737,7 +1738,7 @@ fn load_plugin_inner(slot: &SlotConfig) -> Result<LoadedPlugin, String> {
             return Err(format!("{failure} (stage=activate-bus classId={class_id} name={name})"));
         }
         // 32-bit float only; a 64-bit-only plugin fails this slot
-        // (dry bypass) instead of processing garbage.
+        // (track silenced) instead of processing garbage.
         if (processor_vtable.can_process_sample_size)(processor, 0) != K_RESULT_OK {
             (component_vtable.terminate)(component);
             release(processor);
