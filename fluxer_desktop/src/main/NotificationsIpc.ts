@@ -402,11 +402,6 @@ export function registerNotificationIpcHandlers(getMainWindow: () => BrowserWind
 			return {id};
 		},
 	);
-	ipcMain.on('close-notification', (_event, id: string) => {
-		const handle = activeNotifications.get(id);
-		if (!handle) return;
-		closeNotificationHandle(id, handle);
-	});
 	ipcMain.on('close-notifications', (_event, ids: Array<string>) => {
 		for (const id of ids) {
 			const handle = activeNotifications.get(id);
