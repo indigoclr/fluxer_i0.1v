@@ -102,6 +102,18 @@ export interface StandardMicSyncState {
 }
 
 let standardMicSyncState: StandardMicSyncState = {unresolved: false, message: null};
+/**
+ * Mixer-chosen fixed device whose standard-settings sync failed.
+ * While set, standard->studio verification must not silently
+ * revert the mixer selection to the old standard device: it
+ * stays unresolved (explicit no-send + badge) until the
+ * standard selection matches the mixer-chosen device.
+ */
+let mixerSelectionGuard: {deviceId: string | null; name: string} | null = null;
+
+export function getMixerSelectionGuard(): {deviceId: string | null; name: string} | null {
+	return mixerSelectionGuard;
+}
 const standardMicSyncListeners = new Set<(state: StandardMicSyncState) => void>();
 
 export function getStandardMicSyncState(): StandardMicSyncState {
@@ -140,7 +152,19 @@ export function unresolvedMicBadge(label: string, match: MicNameMatch): string {
 
 export async function syncStandardMicToStudio(label: string): Promise<MicNameMatch | null> {
 	const api = studioMicBridge();
-	if (api == null || label.trim() === '') return null;
+	if (api == null || label.trim() === '') {
+		// Failure is never "resolved": explicit unresolved.
+		lastVerifiedAtMs = 0;
+		lastVerifiedDeviceId = null;
+		setStandardMicSyncState({
+			unresolved: true,
+			message:
+				api == null
+					? '固定入力デバイスを同期できません（デスクトップブリッジ未接続）。送信は停止しています。'
+					: '標準入力デバイス名を取得できません。送信は停止しています。入力デバイスを選び直してください',
+		});
+		return null;
+	}
 	try {
 		const lists = (await api.listShareInputs()) as {capture?: Array<Record<string, unknown>>} | null;
 		const capture = (lists?.capture ?? [])
@@ -158,7 +182,10 @@ export async function syncStandardMicToStudio(label: string): Promise<MicNameMat
 			const record = source as Record<string, unknown>;
 			return record.id === 'voice-mic' || record.kind === 'voice-mic';
 		}) as Record<string, unknown> | undefined;
-		if (currentFixed?.deviceId === match.device.id) {
+		// One truth: fixed source deviceId AND voiceFx.inputDeviceId
+		// must both equal the resolved device before "resolved".
+		const voiceFx = (profile.voiceFx as Record<string, unknown> | undefined) ?? {};
+		if (currentFixed?.deviceId === match.device.id && voiceFx.inputDeviceId === match.device.id) {
 			setStandardMicSyncState({unresolved: false, message: null});
 			return match;
 		}
@@ -169,6 +196,17 @@ export async function syncStandardMicToStudio(label: string): Promise<MicNameMat
 				? {...record, deviceId: match.device.id, deviceName: match.device.name}
 				: record;
 		});
+		if (currentFixed == null) {
+			nextSources.unshift({
+				id: 'voice-mic',
+				kind: 'voice-mic',
+				name: 'Mic',
+				enabled: true,
+				deviceId: match.device.id,
+				deviceName: match.device.name,
+				channelPairStart: 0,
+			});
+		}
 		const patch = {
 			voiceFx: {inputDeviceId: match.device.id},
 			sources: nextSources,
@@ -184,7 +222,13 @@ export async function syncStandardMicToStudio(label: string): Promise<MicNameMat
 		}
 		setStandardMicSyncState({unresolved: false, message: null});
 		return match;
-	} catch {
+	} catch (error) {
+		lastVerifiedAtMs = 0;
+		lastVerifiedDeviceId = null;
+		setStandardMicSyncState({
+			unresolved: true,
+			message: `固定入力デバイスの同期に失敗しました: ${error instanceof Error ? error.message : String(error)}。送信は停止しています。`,
+		});
 		return null;
 	}
 }
@@ -200,17 +244,28 @@ let lastVerifiedDeviceId: string | null = null;
  */
 export async function verifyStandardMicSync(): Promise<StandardMicSyncState> {
 	const api = studioMicBridge();
-	if (api == null) return standardMicSyncState;
+	if (api == null) {
+		setStandardMicSyncState({
+			unresolved: true,
+			message: '固定入力デバイスを同期できません（デスクトップブリッジ未接続）。送信は停止しています。',
+		});
+		return standardMicSyncState;
+	}
 	try {
 		const {default: VoiceSettings} = await import('@app/features/voice/state/VoiceSettings');
 		const selectedId = VoiceSettings.inputDeviceId;
 		const now = Date.now();
-		if (selectedId === lastVerifiedDeviceId && now - lastVerifiedAtMs < 5000) {
+		if (
+			mixerSelectionGuard == null &&
+			!standardMicSyncState.unresolved &&
+			selectedId === lastVerifiedDeviceId &&
+			now - lastVerifiedAtMs < 5000
+		) {
 			return standardMicSyncState;
 		}
-		lastVerifiedDeviceId = selectedId;
-		lastVerifiedAtMs = now;
 		if (typeof navigator === 'undefined' || navigator.mediaDevices == null) {
+			lastVerifiedAtMs = 0;
+			lastVerifiedDeviceId = null;
 			setStandardMicSyncState({
 				unresolved: true,
 				message: '標準入力デバイスを確認できません。送信は停止しています。',
@@ -224,6 +279,8 @@ export async function verifyStandardMicSync(): Promise<StandardMicSyncState> {
 			(selectedId === 'default' ? inputs.find((device) => device.deviceId === 'default') : undefined);
 		const label = selected?.label?.trim() ?? '';
 		if (label === '') {
+			lastVerifiedAtMs = 0;
+			lastVerifiedDeviceId = null;
 			setStandardMicSyncState({
 				unresolved: true,
 				message:
@@ -231,9 +288,52 @@ export async function verifyStandardMicSync(): Promise<StandardMicSyncState> {
 			});
 			return standardMicSyncState;
 		}
-		await syncStandardMicToStudio(label);
+		// Mixer selection guard: never silently revert a
+		// mixer-chosen device to the old standard device.
+		if (
+			mixerSelectionGuard != null &&
+			normalizeDeviceName(label) !== normalizeDeviceName(mixerSelectionGuard.name)
+		) {
+			lastVerifiedAtMs = 0;
+			lastVerifiedDeviceId = null;
+			setStandardMicSyncState({
+				unresolved: true,
+				message: `ミキサーで選んだ入力「${mixerSelectionGuard.name}」を標準設定へ同期できませんでした。送信は停止しています。標準設定でも同じ機器を選んでください`,
+			});
+			return standardMicSyncState;
+		}
+		const match = await syncStandardMicToStudio(label);
+		if (
+			mixerSelectionGuard != null &&
+			match?.kind === 'unique' &&
+			mixerSelectionGuard.deviceId != null &&
+			match.device.id !== mixerSelectionGuard.deviceId
+		) {
+			lastVerifiedAtMs = 0;
+			lastVerifiedDeviceId = null;
+			setStandardMicSyncState({
+				unresolved: true,
+				message: `ミキサーで選んだ入力「${mixerSelectionGuard.name}」と標準設定の機器が一致しません。送信は停止しています。両方で同じ機器を選んでください`,
+			});
+			return standardMicSyncState;
+		}
+		if (!standardMicSyncState.unresolved) {
+			// Cache only a verified success; failures retry at once.
+			mixerSelectionGuard = null;
+			lastVerifiedDeviceId = selectedId;
+			lastVerifiedAtMs = Date.now();
+		} else {
+			lastVerifiedAtMs = 0;
+			lastVerifiedDeviceId = null;
+		}
 		return standardMicSyncState;
-	} catch {
+	} catch (error) {
+		lastVerifiedAtMs = 0;
+		lastVerifiedDeviceId = null;
+		setStandardMicSyncState({
+			unresolved: true,
+			message: `固定入力デバイスの確認に失敗しました: ${error instanceof Error ? error.message : String(error)}。送信は停止しています。`,
+		});
 		return standardMicSyncState;
 	}
 }
@@ -243,9 +343,26 @@ export async function verifyStandardMicSync(): Promise<StandardMicSyncState> {
  * name against browser audioinput labels. Unique match updates
  * VoiceSettings.inputDeviceId; ambiguous changes nothing.
  */
-export async function syncStudioMicToStandard(name: string): Promise<MicNameMatch | null> {
-	if (name.trim() === '' || typeof navigator === 'undefined' || navigator.mediaDevices == null) {
+export async function syncStudioMicToStandard(
+	name: string,
+	deviceId: string | null = null,
+): Promise<MicNameMatch | null> {
+	const fail = (message: string): null => {
+		// Guard the mixer selection against silent revert and
+		// surface unresolved + badge instead of "resolved".
+		mixerSelectionGuard = {deviceId, name};
+		lastVerifiedAtMs = 0;
+		lastVerifiedDeviceId = null;
+		setStandardMicSyncState({unresolved: true, message});
 		return null;
+	};
+	if (name.trim() === '') {
+		return fail('ミキサーで選んだ入力デバイス名を取得できません。送信は停止しています。');
+	}
+	if (typeof navigator === 'undefined' || navigator.mediaDevices == null) {
+		return fail(
+			`ミキサーで選んだ入力「${name}」を標準設定へ同期できません。送信は停止しています。標準設定でも同じ機器を選んでください`,
+		);
 	}
 	try {
 		const devices = await navigator.mediaDevices.enumerateDevices();
@@ -253,11 +370,52 @@ export async function syncStudioMicToStandard(name: string): Promise<MicNameMatc
 			.filter((device) => device.kind === 'audioinput' && device.label !== '')
 			.map((device) => ({id: device.deviceId, name: device.label}));
 		const match = matchDeviceByName(name, inputs);
-		if (match.kind !== 'unique') return match;
+		if (match.kind !== 'unique') {
+			mixerSelectionGuard = {deviceId, name};
+			lastVerifiedAtMs = 0;
+			lastVerifiedDeviceId = null;
+			setStandardMicSyncState({
+				unresolved: true,
+				message:
+					match.kind === 'ambiguous'
+						? ambiguousMicBadge(name, match.count)
+						: `ミキサーで選んだ入力「${name}」に対応する標準入力デバイスが見つかりません。送信は停止しています。標準設定でも同じ機器を選んでください`,
+			});
+			return match;
+		}
 		const commands = await import('@app/features/voice/commands/VoiceSettingsCommands');
 		commands.update({inputDeviceId: match.device.id});
+		mixerSelectionGuard = null;
+		lastVerifiedAtMs = 0;
+		lastVerifiedDeviceId = null;
+		setStandardMicSyncState({unresolved: false, message: null});
 		return match;
-	} catch {
-		return null;
+	} catch (error) {
+		return fail(
+			`ミキサーで選んだ入力「${name}」の同期に失敗しました: ${error instanceof Error ? error.message : String(error)}。送信は停止しています。`,
+		);
 	}
+}
+
+/**
+ * Mixer "default/none" selection: sync the standard input to
+ * 'default' explicitly, then verification resolves it to the
+ * actual endpoint. Never leave the old standard device to
+ * silently revert the none selection.
+ */
+export async function syncStudioMicNoneToStandard(): Promise<void> {
+	mixerSelectionGuard = null;
+	lastVerifiedAtMs = 0;
+	lastVerifiedDeviceId = null;
+	try {
+		const commands = await import('@app/features/voice/commands/VoiceSettingsCommands');
+		commands.update({inputDeviceId: 'default'});
+	} catch (error) {
+		setStandardMicSyncState({
+			unresolved: true,
+			message: `既定マイクへの同期に失敗しました: ${error instanceof Error ? error.message : String(error)}。送信は停止しています。`,
+		});
+		return;
+	}
+	await verifyStandardMicSync();
 }
