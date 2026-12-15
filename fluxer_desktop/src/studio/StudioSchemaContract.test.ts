@@ -254,18 +254,20 @@ describe('shared defaults', () => {
 	it('renderer builtin-defaults.json equals desktop DEFAULT_BUILTIN_PARAMS', () => {
 		const renderer = JSON.parse(read('fluxer_app/src/features/voice/studio/builtin-defaults.json'));
 		expect(renderer).toEqual(JSON.parse(JSON.stringify(DEFAULT_BUILTIN_PARAMS)));
-		// Gain limiter section: off + TP off by default.
-		expect(renderer.gain).toMatchObject({limiterEnabled: false, limiterTruePeak: false, limiterCeilingDb: -1, limiterThresholdDb: -3, limiterReleaseMs: 100});
+		// Gain limiter section: off, attack 0us, release 100000us.
+		expect(renderer.gain).toMatchObject({limiterEnabled: false, limiterCeilingDb: -1, limiterThresholdDb: -3, limiterAttackUs: 0, limiterReleaseUs: 100000});
+		expect(renderer.gain).not.toHaveProperty('limiterTruePeak');
 		expect(renderer).not.toHaveProperty('limiter');
 	});
 
-	it('rust gain limiter defaults match (off, TP off, -1/-3/100)', () => {
+	it('rust gain limiter defaults match (off, -1/-3, attack 0us, release 100000us)', () => {
 		const dsp = read('fluxer_desktop/native/studio-engine/src/dsp.rs');
 		expect(dsp).toContain('limiter_enabled: false');
-		expect(dsp).toContain('limiter_true_peak: false');
+		expect(dsp).not.toContain('limiter_true_peak');
 		expect(dsp).toContain('limiter_ceiling_db: -1.0');
 		expect(dsp).toContain('limiter_threshold_db: -3.0');
-		expect(dsp).toContain('limiter_release_ms: 100.0');
+		expect(dsp).toContain('limiter_attack_us: 0.0');
+		expect(dsp).toContain('limiter_release_us: 100_000.0');
 		expect(dsp).not.toContain('upward_max_boost_db');
 	});
 
@@ -430,9 +432,13 @@ describe('builtin ranges single source (2026-12-15)', () => {
 			expect(line).not.toMatch(/\smax=\{/);
 			expect(line).not.toContain('defaultValue=');
 		}
-		// Gain limiter/TP fallbacks match defaults; no upward UI.
+		// Gain limiter fallbacks match defaults; no TP/upward UI.
 		expect(strip).toContain("bool('limiterEnabled', false)");
-		expect(strip).toContain("bool('limiterTruePeak', false)");
+		expect(strip).not.toContain('limiterTruePeak');
+		expect(strip).toContain("num('limiterAttackUs', 0)");
+		expect(strip).toContain("num('limiterReleaseUs', 100000)");
+		// Gate range -inf: GR displays -∞ at the -90 sentinel.
+		expect(strip).toContain("gateMinusInf ? '-∞'");
 		expect(strip).not.toContain('upward');
 	});
 
