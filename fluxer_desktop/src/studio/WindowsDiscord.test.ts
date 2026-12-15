@@ -29,6 +29,8 @@ describe('Windows endpoint classification', () => {
 		const endpoint = classifyWindowsEndpoint({id: 'x', name: 'Loopback (USB Audio Device)', channels: 2});
 		expect(endpoint.hearsExclusiveDaw).toBe(false);
 		expect(endpoint.kind).toBe('wasapi-loopback');
+		// Capture endpoint: plain capture kind, not render loopback.
+		expect(endpoint.inputKind).toBe('hardware-loopback');
 		const totalmix = classifyWindowsEndpoint({id: 'y', name: 'TotalMix Loopback', channels: 2});
 		expect(totalmix.hearsExclusiveDaw).toBe(true);
 	});
