@@ -3,8 +3,12 @@ import {describe, expect, it} from 'vitest';
 import {
 	fixedTrackPreampPercent,
 	inputVolumeSliderToPreampPercent,
+	parsePendingInputVolumeMigration,
 	planLegacyInputVolumeMigration,
 	preampPercentToInputVolumeSlider,
+	profileInputVolumeMigrated,
+	resolveLegacyInputVolumeMigration,
+	withFixedTrackMigration,
 	withFixedTrackPreampPercent,
 } from './FixedInputVolume';
 
@@ -56,6 +60,113 @@ describe('legacy input volume migration (once, no double gain)', () => {
 	});
 });
 
+describe('legacy migration crash safety (profile marker + pending record)', () => {
+	const pending = {legacyPercent: 50, basePreampPercent: 200, targetPreampPercent: 100};
+	it('first run folds once and writes ahead the pending record', () => {
+		expect(
+			resolveLegacyInputVolumeMigration({
+				legacyPercent: 50,
+				voiceSettingsMigrated: false,
+				profileMigrated: false,
+				pending: null,
+				currentPreampPercent: 200,
+			}),
+		).toEqual({preampPercent: 100, needsProfileSave: true, pending, alreadyMigrated: false});
+	});
+	it('crash after profile save, before neutralization: no double fold', () => {
+		// Profile marker landed with the fold.
+		expect(
+			resolveLegacyInputVolumeMigration({
+				legacyPercent: 50,
+				voiceSettingsMigrated: false,
+				profileMigrated: true,
+				pending,
+				currentPreampPercent: 100,
+			}),
+		).toEqual({preampPercent: 100, needsProfileSave: false, pending: null, alreadyMigrated: true});
+		// Even if the marker did not survive, the pending
+		// target already reached proves the fold.
+		expect(
+			resolveLegacyInputVolumeMigration({
+				legacyPercent: 50,
+				voiceSettingsMigrated: false,
+				profileMigrated: false,
+				pending,
+				currentPreampPercent: 100,
+			}).needsProfileSave,
+		).toBe(false);
+	});
+	it('crash before profile save: retry applies the absolute target, not a re-fold', () => {
+		const retry = resolveLegacyInputVolumeMigration({
+			legacyPercent: 50,
+			voiceSettingsMigrated: false,
+			profileMigrated: false,
+			pending,
+			currentPreampPercent: 200,
+		});
+		expect(retry).toEqual({
+			preampPercent: 100,
+			needsProfileSave: true,
+			pending,
+			alreadyMigrated: false,
+		});
+		// Re-running after that save lands is a no-op.
+		expect(
+			resolveLegacyInputVolumeMigration({
+				legacyPercent: 50,
+				voiceSettingsMigrated: false,
+				profileMigrated: true,
+				pending,
+				currentPreampPercent: retry.preampPercent,
+			}).preampPercent,
+		).toBe(100);
+	});
+	it('preamp changed by the user after an interrupted run is never re-folded', () => {
+		expect(
+			resolveLegacyInputVolumeMigration({
+				legacyPercent: 50,
+				voiceSettingsMigrated: false,
+				profileMigrated: false,
+				pending,
+				currentPreampPercent: 150,
+			}),
+		).toEqual({preampPercent: 150, needsProfileSave: false, pending: null, alreadyMigrated: true});
+	});
+	it('VoiceSettings flag alone finalizes without touching the preamp', () => {
+		expect(
+			resolveLegacyInputVolumeMigration({
+				legacyPercent: 50,
+				voiceSettingsMigrated: true,
+				profileMigrated: false,
+				pending,
+				currentPreampPercent: 100,
+			}).needsProfileSave,
+		).toBe(false);
+	});
+	it('unity legacy needs no save and no pending record', () => {
+		expect(
+			resolveLegacyInputVolumeMigration({
+				legacyPercent: 100,
+				voiceSettingsMigrated: false,
+				profileMigrated: false,
+				pending: null,
+				currentPreampPercent: 150,
+			}),
+		).toEqual({preampPercent: 150, needsProfileSave: false, pending: null, alreadyMigrated: false});
+	});
+	it('pending record parses strictly and clamps', () => {
+		expect(parsePendingInputVolumeMigration(JSON.stringify(pending))).toEqual(pending);
+		expect(parsePendingInputVolumeMigration(null)).toBeNull();
+		expect(parsePendingInputVolumeMigration('not json')).toBeNull();
+		expect(parsePendingInputVolumeMigration('{"legacyPercent":50}')).toBeNull();
+		expect(
+			parsePendingInputVolumeMigration(
+				'{"legacyPercent":999,"basePreampPercent":999,"targetPreampPercent":-5}',
+			),
+		).toEqual({legacyPercent: 200, basePreampPercent: 398, targetPreampPercent: 0});
+	});
+});
+
 describe('fixed track profile access', () => {
 	const profile = {
 		revision: 3,
@@ -74,5 +185,16 @@ describe('fixed track profile access', () => {
 		expect(fixedTrackPreampPercent(next)).toBe(50);
 		expect(next.strips?.[1]?.preampPercent).toBe(398);
 		expect(profile.strips[0]?.preampPercent).toBe(150);
+	});
+	it('migration save carries preamp and profile marker together', () => {
+		const withSettings = {...profile, settings: {mixerNarrow: true}};
+		expect(profileInputVolumeMigrated(withSettings)).toBe(false);
+		const next = withFixedTrackMigration(withSettings, 75);
+		expect(fixedTrackPreampPercent(next)).toBe(75);
+		expect(profileInputVolumeMigrated(next)).toBe(true);
+		// Other settings and hidden strips are preserved.
+		expect(next.settings?.mixerNarrow).toBe(true);
+		expect(next.strips?.[1]?.preampPercent).toBe(398);
+		expect(profileInputVolumeMigrated(null)).toBe(false);
 	});
 });
