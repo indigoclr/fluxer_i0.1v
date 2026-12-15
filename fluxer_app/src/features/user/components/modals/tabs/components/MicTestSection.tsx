@@ -36,8 +36,8 @@ export const MicTestSection: React.FC<MicTestSectionProps> = observer(({settings
 			<p className={styles.delayNote} data-flx="user.mic-test-section.delay-note">
 				{sendUnavailable
 					? VOICE_SEND_GATE <= 0
-						? '入力不可（マイクを開けませんでした）'
-						: 'Master OUT不可（エンジン停止／Master未配線）: 標準マイクでは代替しません'
+						? '入力不可（マイクを開けません）'
+						: 'Master OUT不可（エンジン停止／未配線）。標準マイクで代替しません（無送信）'
 					: i18n._(MIC_TEST_RETURN_DELAY_DESCRIPTOR, {delayMs: monitorDelayMs})}
 			</p>
 
