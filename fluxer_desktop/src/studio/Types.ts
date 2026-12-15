@@ -237,7 +237,7 @@ export const BUILTIN_PLUGIN_DEFS: Readonly<Record<BuiltinPluginKind, BuiltinPlug
 	gain: {
 		kind: 'gain',
 		label: '内蔵ゲイン',
-		description: 'ゲイン（-∞〜+48dB、既定0dBで透明、下限-∞は完全無音）＋内蔵リミッター（既定オフ、シーリング／しきい値／リリース、TPトゥルーピーク検出切替、GR・クリップ表示）。チェーン内任意位置に置ける。追加レイテンシなし。',
+		description: 'ゲイン（-∞〜+48dB、既定0dBで透明、下限-∞は完全無音）＋内蔵リミッター（既定オフ、シーリング／しきい値／アタック・リリース0μs〜、GR・クリップ表示）。チェーン内任意位置に置ける。追加レイテンシなし。',
 		latencySamples: 0,
 	},
 };
@@ -247,7 +247,8 @@ export const BUILTIN_PLUGIN_DEFS: Readonly<Record<BuiltinPluginKind, BuiltinPlug
  * their defaults (EQ flat with sections 1/3 off and the peaking
  * section 2 at 0 dB, compressor below typical voice level with no
  * makeup, gain 0 dB with its limiter section off; limiter ceiling
- * -1 dBFS / threshold -3 dB / release 100 ms once enabled). The gate defaults are the former strip
+ * -1 dBFS / threshold -3 dB / attack 0 us / release 100000 us
+ * (100 ms) once enabled). The gate defaults are the former strip
  * gate's defaults (threshold -45 dB, range -60 dB closed attenuation),
  * so a migrated gate sounds the same as before.
  * EQ: exactly 3 sections, each type-selectable via sectionNType
@@ -295,10 +296,10 @@ export const DEFAULT_BUILTIN_PARAMS: Readonly<Record<BuiltinPluginKind, BuiltinP
 	gain: Object.freeze({
 		gainDb: 0,
 		limiterEnabled: false,
-		limiterTruePeak: false,
 		limiterCeilingDb: -1,
 		limiterThresholdDb: -3,
-		limiterReleaseMs: 100,
+		limiterAttackUs: 0,
+		limiterReleaseUs: 100000,
 	}),
 };
 
@@ -343,7 +344,11 @@ export const BUILTIN_PARAM_RANGES: Readonly<Record<BuiltinPluginKind, Readonly<R
 		gainDb: [BUILTIN_MINUS_INF_DB, 48],
 		limiterCeilingDb: [-12, 0],
 		limiterThresholdDb: [-24, 0],
-		limiterReleaseMs: [10, 1000],
+		// Microseconds, 0 = effectively instant (within one
+		// 48 kHz sample period and below); attack to 100 ms,
+		// release to 1000 ms (former releaseMs range preserved).
+		limiterAttackUs: [0, 100000],
+		limiterReleaseUs: [0, 1000000],
 	},
 };
 
@@ -363,9 +368,20 @@ export function normalizeBuiltinParams(
 ): BuiltinPluginParams {
 	const defaults = DEFAULT_BUILTIN_PARAMS[kind];
 	const ranges = BUILTIN_PARAM_RANGES[kind];
+	// Legacy gain limiter release was milliseconds
+	// (limiterReleaseMs, 10..1000); convert to microseconds.
+	// limiterTruePeak is dropped (TP mode removed 2026-12-15).
+	const source: Readonly<Record<string, unknown>> | null | undefined =
+		kind === 'gain' &&
+		params != null &&
+		!(typeof params.limiterReleaseUs === 'number' && Number.isFinite(params.limiterReleaseUs)) &&
+		typeof params.limiterReleaseMs === 'number' &&
+		Number.isFinite(params.limiterReleaseMs)
+			? {...params, limiterReleaseUs: params.limiterReleaseMs * 1000}
+			: params;
 	const normalized: Record<string, number | boolean> = {};
 	for (const [key, fallback] of Object.entries(defaults)) {
-		const value = params?.[key];
+		const value = source?.[key];
 		if (typeof fallback === 'boolean') {
 			normalized[key] = typeof value === 'boolean' ? value : fallback;
 		} else if (typeof value === 'number' && Number.isFinite(value)) {
