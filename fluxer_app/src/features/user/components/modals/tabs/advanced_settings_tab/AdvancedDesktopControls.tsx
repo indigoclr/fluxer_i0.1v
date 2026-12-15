@@ -3,6 +3,7 @@
 import {ConfirmModal} from '@app/features/app/components/dialogs/ConfirmModal';
 import RuntimeConfig from '@app/features/app/state/RuntimeConfig';
 import {
+	clearDesktopHttpCache,
 	getCachedDesktopTroubleshootingSettings,
 	getDesktopTroubleshootingSettings,
 	setDesktopDisableHardwareAcceleration,
@@ -11,6 +12,7 @@ import {CANCEL_DESCRIPTOR} from '@app/features/i18n/utils/CommonMessageDescripto
 import SourceMaps from '@app/features/platform/state/SourceMaps';
 import * as ModalCommands from '@app/features/ui/commands/ModalCommands';
 import {modal} from '@app/features/ui/commands/ModalCommands';
+import {Button} from '@app/features/ui/button/Button';
 import {Switch} from '@app/features/ui/components/form/FormSwitch';
 import {
 	getCachedDesktopWindowBehaviorSettings,
@@ -239,3 +241,41 @@ export const HardwareAccelerationControl = observer(() => {
 	);
 });
 
+
+const CLEAR_HTTP_CACHE_DESCRIPTOR = msg({
+	message: 'Clear cache',
+	comment: 'Button in advanced desktop settings. Clears cached images and emoji only.',
+});
+const HTTP_CACHE_CLEARED_DESCRIPTOR = msg({
+	message: 'Cleared',
+	comment: 'Button label after the cached images and emoji were cleared.',
+});
+
+/**
+ * Standalone clear for re-fetchable cached images/emoji (Chromium HTTP
+ * cache). Sign-in, settings and stored data are not touched. No size
+ * cap is applied here; that value is still undecided.
+ */
+export const ClearHttpCacheControl = observer(() => {
+	const {i18n} = useLingui();
+	const [busy, setBusy] = useState(false);
+	const [cleared, setCleared] = useState(false);
+	if (!getElectronAPI()?.clearDesktopHttpCache) return null;
+	return (
+		<Button
+			small
+			variant="secondary"
+			disabled={busy}
+			onClick={() => {
+				setBusy(true);
+				setCleared(false);
+				void clearDesktopHttpCache()
+					.then((result) => setCleared(result !== null))
+					.finally(() => setBusy(false));
+			}}
+			data-flx="user.advanced-settings-tab.button.clear-http-cache"
+		>
+			{i18n._(cleared ? HTTP_CACHE_CLEARED_DESCRIPTOR : CLEAR_HTTP_CACHE_DESCRIPTOR)}
+		</Button>
+	);
+});
