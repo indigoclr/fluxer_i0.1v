@@ -2,6 +2,7 @@
 import {describe, expect, it} from 'vitest';
 import {
 	additionalSelfCaptureGain,
+	applyAdditionalOutput,
 	additionalSelfCaptures,
 	type MixerProfileLike,
 	ensureMinimalMixerEntities,
@@ -209,5 +210,38 @@ describe('Gate 3 insert chains in the minimal view', () => {
 		// Saved hidden assignments are preserved untouched.
 		expect(saved.strips[2]?.inserts).toHaveLength(1);
 		expect(saved.buses[1]?.inserts).toHaveLength(1);
+	});
+});
+
+describe('batch A: additional output + bus selection', () => {
+	it('selecting Master/Bus unmutes a legacy muted main and demotes extras', () => {
+		const routes = [
+			{id: 'm1', fromId: 'input-1', toId: 'bus-1', enabled: false, gainDb: 0, muted: true, mainOutput: true},
+			{id: 'm2', fromId: 'input-1', toId: 'master-in', enabled: true, gainDb: 0, muted: false, mainOutput: true},
+		];
+		applyAdditionalOutput(routes, 'input-1', 'master-in');
+		expect(resolveAdditionalOutput(routes, 'input-1', 'bus-1')).toBe('master');
+		expect(routes.filter((r) => r.mainOutput)).toHaveLength(1);
+		expect(routes[0]).toMatchObject({enabled: true, muted: false, toId: 'master-in'});
+	});
+
+	it('OFF disables every saved main so none revives', () => {
+		const routes = [
+			{id: 'm1', fromId: 'input-1', toId: 'bus-1', enabled: true, gainDb: 0, mainOutput: true},
+			{id: 'm2', fromId: 'input-1', toId: 'master-in', enabled: true, gainDb: 0, mainOutput: true},
+		];
+		applyAdditionalOutput(routes, 'input-1', null);
+		expect(resolveAdditionalOutput(routes, 'input-1', 'bus-1')).toBe('off');
+		expect(routes.every((r) => !r.enabled)).toBe(true);
+	});
+
+	it('reserved bus ids are skipped like the engine', () => {
+		const p = profile();
+		p.buses = [
+			{id: 'local-monitor', name: 'Reserved', gainDb: 0, muted: false, solo: false, pan: 0},
+			{id: 'input-2', name: 'AdditionalId', gainDb: 0, muted: false, solo: false, pan: 0},
+			{id: 'bus-9', name: 'Bus9', gainDb: 0, muted: false, solo: false, pan: 0},
+		];
+		expect(selectMinimalMixer(p).bus.id).toBe('bus-9');
 	});
 });
