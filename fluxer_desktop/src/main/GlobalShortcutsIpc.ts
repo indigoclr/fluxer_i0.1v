@@ -28,7 +28,13 @@ import {getLinuxInputHookMode, getLinuxPortalsMode} from '@electron/main/LaunchO
 import {LegacyGlobalKeyHookAdapter, registerLegacyGlobalKeyHookHandlers} from '@electron/main/LegacyGlobalKeyHookIpc';
 import {LinuxPortalShortcutsManager} from '@electron/main/LinuxGlobalShortcutsPortal';
 import {getFlatpakAppId, isFlatpakRuntime} from '@electron/main/LinuxSandbox';
-import {getLinuxDesktop, getLinuxSessionType, isKdePlasma5Session} from '@electron/main/LinuxSession';
+import {
+	getLinuxDesktop,
+	getLinuxSessionType,
+	isKdePlasma5Session,
+	ozoneSelectionFromCommandLine,
+	resolveEffectiveLinuxSessionType,
+} from '@electron/main/LinuxSession';
 import {requirePrivilegedRendererDocumentSender} from '@electron/main/PrivilegedRendererDocuments';
 import {getMainWindow, showWindow} from '@electron/main/Window';
 import {app, ipcMain, powerMonitor} from 'electron';
@@ -94,7 +100,13 @@ function getPortalParentWindow(linux: GlobalShortcutsLinuxEnvironment): string {
 	const window = getMainWindow();
 	if (window === null || window.isDestroyed()) return '';
 	if (linux.sandboxed && linux.session === 'wayland') return '';
-	const x11Window = app.commandLine.getSwitchValue('ozone-platform') === 'x11' || linux.session !== 'wayland';
+	// The window handle type follows the effective ozone session
+	// (explicit platform, hint switch, environment hint), the
+	// same decision as capture; linux.session itself stays the desktop
+	// session because portal shortcuts are a desktop-session
+	// feature even for an XWayland client.
+	const x11Window =
+		resolveEffectiveLinuxSessionType(linux.session, ozoneSelectionFromCommandLine(app.commandLine)) !== 'wayland';
 	if (!x11Window) return '';
 	const handle = window.getNativeWindowHandle();
 	if (handle.length === 8) return `x11:${handle.readBigUInt64LE(0).toString(16)}`;
