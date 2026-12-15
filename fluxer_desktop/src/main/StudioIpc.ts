@@ -1597,9 +1597,21 @@ export function registerStudioIpcHandlers(): void {
 				return {...slot, path: match.path};
 			};
 			const slots = current.voiceFx.vst3Slots.map(repoint);
+			const strips = current.strips.map((strip) =>
+				strip.inserts == null ? strip : {...strip, inserts: strip.inserts.map(repoint)},
+			);
+			const buses = current.buses.map((bus) =>
+				bus.inserts == null ? bus : {...bus, inserts: bus.inserts.map(repoint)},
+			);
 			const masterInserts = (current.masterInserts ?? []).map(repoint);
 			if (changed) {
-				const updated = {...current, voiceFx: {...current.voiceFx, vst3Slots: slots}, masterInserts};
+				const updated = {
+					...current,
+					voiceFx: {...current.voiceFx, vst3Slots: slots},
+					strips,
+					buses,
+					masterInserts,
+				};
 				const saved = saveStudioProfile(dataBase(), updated);
 				deferredProfileSave.adoptPersisted();
 				cachedProfile = saved;
