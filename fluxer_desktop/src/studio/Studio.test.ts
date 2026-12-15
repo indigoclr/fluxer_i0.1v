@@ -907,7 +907,7 @@ describe('built-in insert plugins (EQ / compressor / gate / gain+limiter)', () =
 		expect('panDepthDb' in again.settings).toBe(false);
 	});
 
-	it('preset JSON legacy backups are scrubbed and pan depth folded', () => {
+	it('abolished preset saved data is preserved exactly and unwired', () => {
 		const base = defaultStudioProfile();
 		const preset = {
 			name: 'old',
@@ -925,14 +925,8 @@ describe('built-in insert plugins (EQ / compressor / gate / gain+limiter)', () =
 			...base,
 			settings: {...base.settings, mixerPresets: [preset]},
 		});
-		const saved = migrated.settings.mixerPresets[0]!;
-		expect(saved.stripsJson).not.toContain('legacy');
-		expect(saved.mixerJson).not.toContain('legacy');
-		expect(saved.mixerJson).not.toContain('panDepthDb');
-		const strips = JSON.parse(saved.stripsJson) as Array<{gainDb: number; pan: number}>;
-		// Centre pan under -6 dB depth = -6 dB both sides -> gain -6.
-		expect(strips[0]!.gainDb).toBeCloseTo(-6, 6);
-		expect(strips[0]!.pan).toBeCloseTo(0, 9);
+		// No truncation, scrubbing or rewriting of saved presets.
+		expect(migrated.settings.mixerPresets[0]).toEqual(preset);
 	});
 
 	it('legacy app-audio / machine facts become runtime hints, not stored fields', () => {
