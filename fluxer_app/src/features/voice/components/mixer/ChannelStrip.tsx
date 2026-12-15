@@ -44,7 +44,6 @@ export {
 	historyCoalesceKey,
 	INSERT_CHAIN_CAPACITY,
 	INSERT_SLOT_COUNT,
-	MASTER_INSERT_CAPACITY,
 	insertSlotDisplayCount,
 	ProfileHistory,
 	sendSlotDisplayCount,
@@ -68,7 +67,7 @@ import {isIoDetectErrorResponse, masterIoDetectLine, retainPreviousOnIoDetectErr
 
 export type {MixerLatencyInfo} from '@app/features/voice/components/mixer/MasterLatency';
 export type {MixerIoDetectStatus} from '@app/features/voice/components/mixer/MasterIoDetect';
-import {ambiguousMicBadge, syncStudioMicToStandard} from '@app/features/voice/studio/MicDeviceSync';
+import {getStandardMicSyncState, syncStudioMicNoneToStandard, syncStudioMicToStandard} from '@app/features/voice/studio/MicDeviceSync';
 import {isStudioPluginUiVisible, isStudioRoutingUiVisible} from '@app/features/voice/studio/StudioSendPolicy';
 import {
 	FEEDBACK_LOOP_GAIN_CAP_DB,
@@ -1128,6 +1127,8 @@ export interface MixerInsertSlot {
 	inactive?: boolean;
 	empty?: boolean;
 	title?: string;
+	/** Fault reason: slot face shows ! and the track is silent. */
+	faultReason?: string;
 	/** Small badge text, e.g. 内蔵 for built-in inserts. */
 	badge?: string;
 	gr?: BuiltinLive;
@@ -2521,6 +2522,9 @@ export function ChannelStrip(props: ChannelStripProps) {
 								>
 									<span className={styles.slotLetter} data-flx="voice.mixer.strip.slot-letter">{letter}</span>
 									<span className={styles.slotName} data-flx="voice.mixer.strip.slot-name">{insert.label}</span>
+									{insert.faultReason != null && (
+										<span className={styles.warningBadge} role="img" aria-label={`故障: ${insert.faultReason}`} title={insert.faultReason} data-flx="voice.mixer.strip.slot-fault">!</span>
+									)}
 									{insert.badge != null && (
 										<span className={styles.slotState} data-flx="voice.mixer.strip.slot-badge">{insert.badge}</span>
 									)}
@@ -2731,7 +2735,7 @@ export function ChannelStrip(props: ChannelStripProps) {
 						className={clsx(styles.stateButton, styles.soloButton, props.solo && styles.soloActive, props.soloSafe && styles.safeActive)}
 						aria-pressed={props.onSoloChange != null ? props.solo === true : props.soloSafe === true}
 						aria-label={props.onSoloChange != null ? `${props.name} ソロ` : `${props.name} Solo Safe`}
-						title={props.onSoloChange != null ? (props.onSoloSafeChange != null || props.onSoloGesture != null ? 'ソロ（Ctrl+クリック: Solo Safe、Alt+クリック: 全トラック、Alt+Shift+クリック: 選択トラック）' : 'ソロ') : 'Solo Safe'}
+						title={props.onSoloChange != null ? (props.onSoloSafeChange != null || props.onSoloGesture != null ? 'ソロ（Ctrl+クリック: Solo Safe、Alt+クリック: 表示中全トラック、Alt+Shift+クリック: 選択中の表示トラック。非表示の保存トラックは対象外）' : 'ソロ') : 'Solo Safe'}
 						onClick={(e) => {if (props.onSoloChange == null) props.onSoloSafeChange?.(props.soloSafe !== true); else if ((e.ctrlKey || e.metaKey) && props.onSoloSafeChange) props.onSoloSafeChange(props.soloSafe !== true); else if (e.altKey && props.onSoloGesture) props.onSoloGesture(e.shiftKey ? 'selected' : 'all', props.solo !== true); else props.onSoloChange?.(props.solo !== true);}}
 						data-flx="voice.mixer.strip.solo"
 					>
@@ -2743,7 +2747,7 @@ export function ChannelStrip(props: ChannelStripProps) {
 					className={clsx(styles.stateButton, styles.muteButton, props.muted && styles.muteActive)}
 					aria-pressed={props.muted}
 					aria-label={`${props.name} ミュート`}
-					title={props.onMuteGesture != null ? 'ミュート（Alt+クリック: 全トラック、Alt+Shift+クリック: 選択トラック）' : 'ミュート'}
+					title={props.onMuteGesture != null ? 'ミュート（Alt+クリック: 表示中全トラック、Alt+Shift+クリック: 選択中の表示トラック。非表示の保存トラックは対象外）' : 'ミュート'}
 					onClick={(e) => {if (e.altKey && props.onMuteGesture) props.onMuteGesture(e.shiftKey ? 'selected' : 'all', !props.muted); else props.onMuteChange(!props.muted);}}
 					data-flx="voice.mixer.strip.mute"
 				>
@@ -2755,7 +2759,7 @@ export function ChannelStrip(props: ChannelStripProps) {
 						className={clsx(styles.stateButton, styles.monitorButton, props.monitor && styles.monitorActive)}
 						aria-pressed={props.monitor === true}
 						aria-label={`${props.name} 入力モニター`}
-						title="モニター: Master OUTを選択出力デバイスで聞く"
+						title="モニター: Master OUTを選択出力デバイスで聞く（いずれかのトラックのIがONで再生。トラック単体の音ではない）"
 						onClick={() => props.onMonitorChange?.(props.monitor !== true)}
 						data-flx="voice.mixer.strip.monitor"
 					>
@@ -3530,8 +3534,22 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 						bypassed: slot.bypassed,
 						inactive: !slot.enabled,
 						badge: slot.builtinKind != null ? '内蔵' : undefined,
+						faultReason: (() => {
+							if (!slot.enabled || slot.bypassed) return undefined;
+							const fault = (props.latency?.pluginSlots ?? []).find(
+								(entry) => entry.slotId === slot.id && entry.failed,
+							);
+							return fault == null ? undefined : (fault.reason ?? 'プラグイン故障（このトラックは無音）');
+						})(),
 						gr: levels?.builtinGr?.find((entry) => entry.slotId === slot.id),
-						title: slot.name,
+						title: (() => {
+							const fault = (props.latency?.pluginSlots ?? []).find(
+								(entry) => entry.slotId === slot.id && entry.failed,
+							);
+							return fault != null && slot.enabled && !slot.bypassed
+								? `${slot.name}: ${fault.reason ?? 'プラグイン故障（このトラックは無音）'}`
+								: slot.name;
+						})(),
 						onToggle: () =>
 							edit((draft) => {
 								const target = draftSlots(draft).find((candidate) => candidate.id === slot.id);
@@ -3778,9 +3796,13 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 					main.toId = target.toId;
 					main.masterDestination = target.masterDestination;
 					main.enabled = true;
+					// A legacy muted main must not leave the
+					// selector dead after Master/Bus selection.
+					main.muted = false;
 				} else if (existingSend) {
 					existingSend.mainOutput = true;
 					existingSend.enabled = true;
+					existingSend.muted = false;
 				} else {
 					draft.routes.push({
 						id: `route-${fromId}-${value}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
@@ -3921,15 +3943,17 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 	};
 
 
-	const failedSlotIds = new Set(
-		(props.latency?.pluginSlots ?? []).filter((slot) => slot.failed).map((slot) => slot.slotId),
+	const faultReasonBySlotId = new Map(
+		(props.latency?.pluginSlots ?? [])
+			.filter((slot) => slot.failed)
+			.map((slot) => [slot.slotId, slot.reason ?? '読込失敗／クラッシュ隔離'] as const),
 	);
 	const chainFaultWarnings = (slots: Array<MixerProfileInsertSlot>): Array<string> =>
 		slots
-			.filter((slot) => failedSlotIds.has(slot.id) && slot.enabled && !slot.bypassed)
+			.filter((slot) => faultReasonBySlotId.has(slot.id) && slot.enabled && !slot.bypassed)
 			.map(
 				(slot) =>
-					`プラグイン故障: ${slot.name || 'プラグイン'}（読込失敗／クラッシュ隔離）。このトラックは無音です。手動バイパスにするとドライ通過できます。`,
+					`プラグイン故障: ${slot.name || 'プラグイン'}（${faultReasonBySlotId.get(slot.id)}）。このトラックは無音です。手動バイパスにするとドライ通過できます。`,
 			);
 
 	const masterLatency: MixerLatencyInfo | null = (() => {
@@ -4005,11 +4029,14 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 				let ioInputNote: string | undefined = undefined;
 				if (isVoice) {
 					const captureInputs = (shareInputs ?? []).filter((input) => input.group === 'capture');
-					const currentMicId = profile.voiceFx.inputDeviceId ?? source?.deviceId ?? null;
+					// Display = actual fixed device (source deviceId is truth).
+					const currentMicId = source?.deviceId ?? profile.voiceFx.inputDeviceId ?? null;
 					const currentInList =
 						currentMicId == null || captureInputs.some((input) => input.id === currentMicId);
 					ioInputNote = shareInputNote ?? undefined;
-					ioInputSelector = (
+					// Enumeration failure: hide the dead selector
+					// (note + ! badge remain), never disabled residue.
+					ioInputSelector = shareInputsError != null && captureInputs.length === 0 ? undefined : (
 						<>
 							<select
 								className={styles.miniSelect}
@@ -4031,12 +4058,23 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 										}
 									}, true);
 									// Sync the standard mic selection by NAME (IDs are
-									// different namespaces); ambiguous = badge, no guess.
+									// different namespaces); any failure = unresolved
+									// badge, no guess, no silent revert.
 									if (chosen != null) {
-										void syncStudioMicToStandard(chosen.name).then((match) => {
-											if (match?.kind === 'ambiguous') {
-												setEditorNote(ambiguousMicBadge(chosen.name, match.count));
+										void syncStudioMicToStandard(chosen.name, chosen.id).then((match) => {
+											if (match?.kind !== 'unique') {
+												setEditorNote(
+													getStandardMicSyncState().message ??
+														'固定入力デバイスを同期できません。送信は停止しています。',
+												);
 											}
+										});
+									} else {
+										// Default/none: sync standard to 'default'
+										// explicitly and resolve the actual endpoint.
+										void syncStudioMicNoneToStandard().then(() => {
+											const sync = getStandardMicSyncState();
+											if (sync.unresolved) setEditorNote(sync.message);
 										});
 									}
 								}}
@@ -4094,7 +4132,7 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 					const selectedNote =
 						inputs.find((input) => `${input.group}:${input.id}` === currentValue)?.note ?? null;
 					ioInputNote = shareInputNote ?? selectedNote ?? undefined;
-					ioInputSelector = (
+					ioInputSelector = shareInputsError != null && inputs.length === 0 ? undefined : (
 						<>
 							<select
 								className={styles.miniSelect}
