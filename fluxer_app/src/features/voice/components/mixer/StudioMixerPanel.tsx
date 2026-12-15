@@ -187,6 +187,8 @@ interface EngineStatus {
 		captureRingMs?: number;
 	} | null;
 	silenceWarning: {source: string; silent: boolean; message: string} | null;
+	silenceWarnings?: Array<{source: string; silent: boolean; message: string}>;
+	slotFaults?: Array<{slotId: string; reason: string}>;
 	latency: {
 		totalMs: number;
 		path?: {
@@ -873,6 +875,8 @@ function StudioMixerPanel() {
 					next.running, next.ready, next.version, next.restartCount,
 					next.desiredRunning, next.stopReason, next.monitorMode,
 					next.lastError, next.silenceWarning?.silent, next.silenceWarning?.message,
+					(next.silenceWarnings ?? []).map((w) => `${w.source}:${w.message}`).join(','),
+					(next.slotFaults ?? []).map((f) => `${f.slotId}:${f.reason}`).join(','),
 					next.latency == null ? '' : [next.latency.path?.estimatedLiveMs ?? next.latency.totalMs, next.latency.totalMs, next.latency.path?.compensationMs ?? 0, next.levels?.captureRingMs ?? -1, next.levels?.tickLateMs ?? -1].map((v) => Math.round(v * 10)).join(','),
 					(next.activeSources ?? []).join(','),
 				].join('|');
@@ -1058,7 +1062,10 @@ function StudioMixerPanel() {
 		// eslint-disable-next-line react-hooks/exhaustive-deps -- content keys above
 	}, [routesKey, namesKey, selfCaptureKey]);
 	const panelWarnings: Array<string> = [
-		...(status?.silenceWarning?.silent ? [`無音です。入力を確認してください。${status.silenceWarning.message}`] : []),
+		// Every simultaneous silence warning shows; none hides another.
+		...((status?.silenceWarnings ?? (status?.silenceWarning ? [status.silenceWarning] : []))
+			.filter((warning) => warning.silent)
+			.map((warning) => `無音です。入力を確認してください。${warning.message}`)),
 		...(status?.fixedInputError ? [`入力デバイスから音声を取得できません（無送信）。${status.fixedInputError}`] : []),
 		...(status?.lastError ? [`エンジン警告。設定＞スタジオで状態を確認してください。${status.lastError}`] : []),
 		...(error != null ? [error] : []),
@@ -1206,16 +1213,31 @@ function StudioMixerPanel() {
 						levels={levels}
 						engineRunning={status == null ? null : status.running}
 						silenceSilent={status?.silenceWarning?.silent === true}
-						latency={status?.latency == null ? null : {
-						estimatedMs: status.latency.path?.estimatedLiveMs ?? status.latency.totalMs,
-						pluginMs: status.latency.path?.pluginMs ?? status.latency.totalMs,
-						compensationMs: status.latency.path?.compensationMs ?? null,
-						measuredCaptureMs: status.levels?.captureRingMs ?? null,
-						tickLateMs: status.levels?.tickLateMs ?? null,
-						captureMs: status.latency.path?.captureRingMs ?? null,
-						engineBlockMs: status.latency.path?.engineBlockMs ?? null,
-						workletMs: status.latency.path?.workletMs ?? null,
-						pluginSlots: status.latency.slots ?? [],
+						latency={status?.latency == null && (status?.slotFaults?.length ?? 0) === 0 ? null : {
+							estimatedMs: status?.latency?.path?.estimatedLiveMs ?? status?.latency?.totalMs ?? null,
+							pluginMs: status?.latency?.path?.pluginMs ?? status?.latency?.totalMs ?? null,
+							compensationMs: status?.latency?.path?.compensationMs ?? null,
+							measuredCaptureMs: status?.levels?.captureRingMs ?? null,
+							tickLateMs: status?.levels?.tickLateMs ?? null,
+							captureMs: status?.latency?.path?.captureRingMs ?? null,
+							engineBlockMs: status?.latency?.path?.engineBlockMs ?? null,
+							workletMs: status?.latency?.path?.workletMs ?? null,
+							// Per-slot fault reasons ride pluginSlots so the
+							// slot face shows ! + its specific reason.
+							pluginSlots: (() => {
+								const faults = new Map((status?.slotFaults ?? []).map((f) => [f.slotId, f.reason]));
+								const slots = (status?.latency?.slots ?? []).map((slot) => ({
+									...slot,
+									failed: slot.failed || faults.has(slot.slotId),
+									reason: faults.get(slot.slotId),
+								}));
+								for (const [slotId, reason] of faults) {
+									if (!slots.some((slot) => slot.slotId === slotId)) {
+										slots.push({slotId, latencySamples: 0, failed: true, reason});
+									}
+								}
+								return slots;
+							})(),
 					}}
 						fillHeight
 						onEdit={edit}
