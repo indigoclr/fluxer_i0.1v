@@ -141,5 +141,9 @@ describe('batch A: saved designated-output canonicalization', () => {
 		expect(
 			parseAudioShareOutput({id: '{spk}', inputKind: 'wasapi-loopback', name: 'Speakers'}),
 		).toMatchObject({group: 'render-loopback', inputKind: 'wasapi-loopback'});
+		// Japanese capture-endpoint name / deviceName-only hint.
+		expect(
+			parseAudioShareOutput({id: '{mix2}', inputKind: 'wasapi-loopback', name: 'ステレオ ミキサー'}),
+		).toMatchObject({group: 'capture', inputKind: 'hardware-loopback'});
 	});
 });
