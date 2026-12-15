@@ -43,8 +43,14 @@ import {
 	pluginAuthorizationInfo,
 	isWaveShellModule,
 	scanVst3FoldersAsync,
+	shouldRestartPendingVst3Scan,
 	standardVst3Folders,
 	vst3BlacklistKey,
+	vst3ScanTreeKillCommand,
+	VST3_SCAN_HARD_TIMEOUT_MS,
+	VST3_SCAN_RESTARTED_ERROR,
+	VST3_SCAN_RETRY_RESTART_AFTER_MS,
+	VST3_SCAN_TIMEOUT_ERROR,
 } from '@electron/studio/Vst3Host';
 import {
 	processLoopbackShareInput,
@@ -1196,6 +1202,54 @@ describe('vst3 host', () => {
 		// Vendor banner noise before the JSON must not hide a shell.
 		expect(parseVst3ScanOutput('Waves banner\n{"classes":[{"classId":"AAA","name":"CLA-2A","category":"Audio Module Class"}]}')?.classes?.length).toBe(1);
 		expect(parseVst3ScanOutput('not json')).toBeNull();
+		// Scan hang recovery: a finite hard timeout, and an
+		// explicit/force retry restarts a stale pending scan
+		// instead of rejoining a possibly-hung process. Catalog
+		// reads never spawn or kill; a fresh pending scan (vendor
+		// popup may be open) is rejoined, not restarted.
+		expect(VST3_SCAN_HARD_TIMEOUT_MS).toBeGreaterThan(VST3_SCAN_RETRY_RESTART_AFTER_MS);
+		expect(VST3_SCAN_TIMEOUT_ERROR).toContain('再スキャン');
+		const startedAtMs = 1_000_000;
+		expect(shouldRestartPendingVst3Scan({startedAtMs, nowMs: startedAtMs + VST3_SCAN_RETRY_RESTART_AFTER_MS - 1, mode: 'explicit'})).toBe(false);
+		expect(shouldRestartPendingVst3Scan({startedAtMs, nowMs: startedAtMs + VST3_SCAN_RETRY_RESTART_AFTER_MS, mode: 'explicit'})).toBe(true);
+		expect(shouldRestartPendingVst3Scan({startedAtMs, nowMs: startedAtMs + VST3_SCAN_RETRY_RESTART_AFTER_MS, mode: 'force'})).toBe(true);
+		expect(shouldRestartPendingVst3Scan({startedAtMs, nowMs: startedAtMs + VST3_SCAN_HARD_TIMEOUT_MS, mode: 'catalog'})).toBe(false);
+		// The IPC wiring actually applies both bounds.
+		const ipc = fs.readFileSync(new URL('../main/StudioIpc.ts', import.meta.url), 'utf8');
+		expect(ipc).toContain('timeout: VST3_SCAN_HARD_TIMEOUT_MS');
+		expect(ipc).toContain('shouldRestartPendingVst3Scan({startedAtMs: pendingEntry.startedAtMs');
+		expect(ipc).toContain('entry.kill()');
+		expect(ipc).not.toContain('timeout: 0');
+		// Hard timeout settles the pending scan itself (the
+		// execFile callback can be delayed past the deadline by a
+		// vendor helper holding stdout) and kills the process
+		// tree, not only the direct child; a retry restart waits
+		// for the old process to exit before respawning, and a
+		// replaced module supersedes its old pending scan.
+		expect(ipc).toContain('settle(errorResult(VST3_SCAN_TIMEOUT_ERROR))');
+		expect(ipc).toContain('vst3ScanTreeKillCommand(pid)');
+		expect(ipc).toContain("process.kill(-pid, 'SIGKILL')");
+		expect(ipc).toContain('await endPendingScan(pendingKey, pendingEntry)');
+		expect(ipc).toContain('entry.path === plugin.path && key !== pendingKey');
+		// Catalog reads never spawn or kill: the placeholder/cache
+		// decision returns before any pending-scan handling, and
+		// the restart predicate refuses catalog mode (above).
+		expect(ipc.indexOf("decision.action === 'placeholder'")).toBeLessThan(ipc.indexOf('const pendingKey'));
+		// Tree-kill command: Windows walks the tree with taskkill,
+		// POSIX uses the scan's own process group (no command),
+		// and a bogus pid never signals anything.
+		expect(vst3ScanTreeKillCommand(4242, 'win32')).toEqual({file: 'taskkill', args: ['/PID', '4242', '/T', '/F']});
+		expect(vst3ScanTreeKillCommand(4242, 'linux')).toBeNull();
+		expect(vst3ScanTreeKillCommand(0, 'win32')).toBeNull();
+		expect(vst3ScanTreeKillCommand(-1, 'win32')).toBeNull();
+		// Ended scans surface an explicit retryable error and the
+		// popup-pending guidance states the real bounds instead
+		// of claiming no limit.
+		expect(VST3_SCAN_RESTARTED_ERROR).toContain('再スキャン');
+		const popup = pluginAuthorizationInfo({name: 'X', scanError: 'popup-pending: 認証待ち'});
+		expect(popup.guidance).toContain('上限10分');
+		expect(popup.guidance).toContain('60秒');
+		expect(popup.guidance).not.toContain('上限は設けず');
 		// Blacklisting one Waves plugin must not blacklist the whole shell.
 		const slot = (classId: string) => ({
 			id: classId,
@@ -1533,7 +1587,7 @@ describe('profile robustness (bug hunt 2026-12-14)', () => {
 });
 
 describe('activity ownership (bug hunt 2026-12-14)', () => {
-	it('test toggles cannot clear discord/settings flags', async () => {
+	it('unknown/test source cannot clear discord/settings flags', async () => {
 		const {ActivityAggregator} = await import('@electron/studio/Activity');
 		const agg = new ActivityAggregator();
 		agg.update({source: 'discord', discordSending: true});
@@ -1560,13 +1614,19 @@ describe('activity ownership (bug hunt 2026-12-14)', () => {
 		expect(agg.state.liveSharing).toBe(false);
 		expect(agg.state.shareAudioDirect).toBe(true);
 		expect(agg.activeSources()).toContain('audio-share');
-		// A real send going live is owned independently.
+		// A real send going live is owned by the screen
+		// surface alone; the deleted test source cannot
+		// start or stop it.
 		agg.update({source: 'test', liveSharing: true});
+		expect(agg.state.liveSharing).toBe(false);
+		agg.update({source: 'screen', liveSharing: true});
 		expect(agg.state.liveSharing).toBe(true);
 		agg.update({source: 'share', shareAudioDirect: false});
 		expect(agg.state.liveSharing).toBe(true);
 		expect(agg.state.shareAudioDirect).toBe(false);
 		agg.update({source: 'test', liveSharing: false});
+		expect(agg.state.liveSharing).toBe(true);
+		agg.update({source: 'screen', liveSharing: false});
 		expect(agg.state.liveSharing).toBe(false);
 	});
 
