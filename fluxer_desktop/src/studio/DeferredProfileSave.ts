@@ -21,8 +21,12 @@
  * Failure discipline: a failed persist keeps the pending profile
  * and the original error, and retries automatically with
  * exponential backoff (1 s, 2 s, 4 s, ... capped at 30 s) until
- * it lands; success clears the failure state. Nothing is
- * silently dropped or replaced by a generic message.
+ * it lands; success clears the failure state. Scheduling a newer
+ * edit while a retry is armed only replaces the pending profile
+ * — it never cancels or shortens the backoff, so no save path
+ * (panel drag ticks, settings, Discord, picker, plugin state,
+ * editor position) can turn a failing write into a tight loop.
+ * Nothing is silently dropped or replaced by a generic message.
  */
 
 /** Exponential save-retry delay for attempt 1, 2, 3, ... */
@@ -101,7 +105,22 @@ export class DeferredProfileSave<P> {
 	 * one unbroken stream can defer.
 	 */
 	schedule(profile: P): void {
-		this.clearRetryTimer();
+		if (this.retryAttempt > 0) {
+			// A persist already failed and the exponential-backoff
+			// retry is armed: a newer edit only replaces the
+			// pending profile, it must not cancel the backoff and
+			// re-arm the short debounce. Drag ticks schedule every
+			// ~80/150 ms, so cancelling here turned a failing disk
+			// write into a full write+fsync attempt per tick once
+			// maxWait had elapsed (wait computed as 0). The armed
+			// retry flushes the latest pending profile; explicit
+			// flush() (drag end / exit) still tries at once.
+			this.pendingProfile = profile;
+			if (this.timer != null) clearTimeout(this.timer);
+			this.timer = null;
+			if (this.retryTimer == null) this.armRetryTimer();
+			return;
+		}
 		const now = Date.now();
 		if (this.pendingProfile == null || this.firstPendingAtMs == null) {
 			this.firstPendingAtMs = now;
