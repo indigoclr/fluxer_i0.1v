@@ -1,32 +1,34 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 /**
- * Local-monitor destination playback (engine bus 254) and
- * Discord Bot receive playback (bus 252, decoded in main).
+ * Local Monitor playback and Discord Bot receive playback
+ * (bus 252, decoded in main).
  *
- * The mixer graph always computed the local-monitor destination
- * sum, but nothing emitted or played it: input-monitor (I) routes
- * and monitor-bus assignments were silent. The engine now emits
- * bus 254 while a local-monitor route is enabled and audio
- * activity is live; main forwards it here and this player renders
- * it on the selected standard output device.
+ * There is no Monitor cue mix or bus: Monitor listens to
+ * Master OUT itself (bus 1, the same signal that is published
+ * and sent to Discord). A legacy Monitor route (input-monitor
+ * I) is only the playback switch; main flags bus-1 frames with
+ * `localMonitor` while that switch is on, and this player
+ * renders those flagged frames on the selected standard output
+ * device. Unflagged bus-1 frames are publish-only and never
+ * start local playback by themselves.
  *
  * Lazy by design: subscribing costs nothing, the AudioContext is
- * created on the first frame (which implies the user routed
- * something to local-monitor), and it is released after frames
- * stop. A suspended context (autoplay policy) retries on the
- * next user gesture instead of claiming to play.
+ * created on the first flagged frame (which implies the user
+ * switched Monitor on), and it is released after frames stop.
+ * A suspended context (autoplay policy) retries on the next
+ * user gesture instead of claiming to play.
  */
 
 import {
 	recordStudioContextLatency,
 	recordStudioPcmReceipt,
 	recordStudioWorkletStats,
-	studioLatencyPathForBus,
 } from '@app/features/voice/studio/LatencyDiagnostics';
 import {studioRingWorkletSource} from '@app/features/voice/studio/StudioWorkletSource';
 
-export const LOCAL_MONITOR_BUS = 254;
+/** Master OUT bus: local Monitor playback listens to it itself. */
+export const MASTER_OUT_BUS = 1;
 /** Discord Bot receive playback (decoded peer audio from main). */
 export const DISCORD_RECEIVE_BUS = 252;
 /** Jitter prebuffer for Discord receive. 60 ms proved too shallow
@@ -44,6 +46,8 @@ interface StudioPcmFrame {
 	sampleRate: number;
 	samples: Float32Array;
 	sentAtMs?: number;
+	/** Bus-1 only: a Monitor switch route is on, play locally. */
+	localMonitor?: boolean;
 }
 
 const WORKLET_SOURCE = studioRingWorkletSource({
@@ -62,9 +66,10 @@ interface Player {
 }
 
 let subscribed = false;
-/** One player per bus: local-monitor (254) and Discord receive
- * (252) sum at the OS output instead of interleaving frames
- * into one ring (which would time-multiplex the two). */
+/** One player per bus: Master OUT local playback (1, flagged
+ * frames only) and Discord receive (252) sum at the OS output
+ * instead of interleaving frames into one ring (which would
+ * time-multiplex the two). */
 interface BusPlayer {
 	player: Player | null;
 	starting: Promise<void> | null;
@@ -113,7 +118,7 @@ async function startPlayer(bus: number): Promise<void> {
 				jitterBufferMs: bus === DISCORD_RECEIVE_BUS ? DISCORD_RECEIVE_JITTER_MS : 0,
 			},
 		});
-		const path = studioLatencyPathForBus(bus);
+		const path = bus === DISCORD_RECEIVE_BUS ? 'discord-receive' : 'local-monitor';
 		node.port.onmessage = (event) => recordStudioWorkletStats(path, event.data);
 		recordStudioContextLatency(path, context);
 		let routed = false;
@@ -204,7 +209,7 @@ function stopPlayer(bus: number): void {
 	void current.context.close().catch(() => undefined);
 }
 
-/** Idempotent: subscribe to bus 254 and play it when it arrives. */
+/** Idempotent: subscribe and play flagged Master OUT frames. */
 export function ensureStudioLocalMonitor(): void {
 	if (subscribed) return;
 	try {
@@ -216,14 +221,20 @@ export function ensureStudioLocalMonitor(): void {
 		if (globalPcm == null) return;
 		subscribed = true;
 		globalPcm.subscribe((frame) => {
+			const isMonitorFrame = frame.bus === MASTER_OUT_BUS && frame.localMonitor === true;
 			if (
-				(frame.bus !== LOCAL_MONITOR_BUS && frame.bus !== DISCORD_RECEIVE_BUS) ||
+				(!isMonitorFrame && frame.bus !== DISCORD_RECEIVE_BUS) ||
 				frame.channels !== 2 ||
 				frame.sampleRate !== 48000
 			) {
 				return;
 			}
-			recordStudioPcmReceipt(frame.bus, frame.sentAtMs);
+			recordStudioPcmReceipt(
+				frame.bus,
+				frame.sentAtMs,
+				Date.now(),
+				isMonitorFrame ? 'local-monitor' : undefined,
+			);
 			const state = busState(frame.bus);
 			if (state.player != null) {
 				// A context suspended by autoplay policy must not
