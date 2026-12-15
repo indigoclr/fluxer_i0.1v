@@ -1045,8 +1045,8 @@ contextBridge.exposeInMainWorld('fluxerStudio', {
 	discordSetSending: (enabled: boolean) => ipcRenderer.invoke('fluxer-studio:discord-set-sending', enabled),
 	discordSendMessage: (channelId: string, content: string) =>
 		ipcRenderer.invoke('fluxer-studio:discord-send-message', channelId, content),
-	discordMessages: (channelId: string, limit: number) =>
-		ipcRenderer.invoke('fluxer-studio:discord-messages', channelId, limit),
+	discordMessages: (channelId: string, limit: number, force?: boolean) =>
+		ipcRenderer.invoke('fluxer-studio:discord-messages', channelId, limit, force === true),
 	discordOverview: (guildId: string, full?: boolean) => ipcRenderer.invoke('fluxer-studio:discord-overview', guildId, full === true),
 	discordAction: (action: string, payload: unknown) =>
 		ipcRenderer.invoke('fluxer-studio:discord-action', action, payload),
