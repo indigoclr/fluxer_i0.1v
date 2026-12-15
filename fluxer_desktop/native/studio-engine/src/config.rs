@@ -145,28 +145,28 @@ pub struct RouteConfig {
 }
 
 impl RouteConfig {
-    /// Canonical routing label: "fluxer-voice" | "fluxer-live" |
-    /// "local-monitor", the bus id for bus routes, or "" for an
-    /// unset MasterIN route (sends nowhere; no source-kind
-    /// default). Voice/Live labels both enter the one internal
-    /// master instance and split after processing; legacy
-    /// Discord routes join Live because Discord always receives
-    /// the whole Master OUT. There is no direct Discord bypass.
+    /// Canonical destination: "master" (the one transmitted OUT),
+    /// "local-monitor" (local cue send), or the bus id for bus
+    /// routes. Legacy Voice/Live/Discord labels are Master: no
+    /// Voice/Mix split, no direct Discord bypass, and no unset
+    /// state (a MasterIN route with no/legacy label is Master).
     pub fn destination(&self) -> &str {
         if self.to_id == MASTER_IN_ID {
-            match self.master_destination.as_deref() {
-                Some(d @ ("fluxer-voice" | "fluxer-live" | "local-monitor")) => d,
-                Some("discord-bot") => "fluxer-live",
-                _ => "",
+            if self.master_destination.as_deref() == Some("local-monitor") {
+                "local-monitor"
+            } else {
+                "master"
             }
-        } else if self.to_id == "discord-bot" {
-            "fluxer-live"
+        } else if self.to_id == "local-monitor" {
+            "local-monitor"
+        } else if matches!(self.to_id.as_str(), "fluxer-voice" | "fluxer-live" | "discord-bot") {
+            "master"
         } else {
             &self.to_id
         }
     }
-    /// True when this route enters the master stage: MasterIN
-    /// routes and every legacy destination route (canonicalized).
+    /// True when this route leaves the mixer graph: Master routes,
+    /// Monitor cue routes, and legacy destination routes.
     pub fn via_master(&self) -> bool {
         self.to_id == MASTER_IN_ID
             || matches!(
@@ -208,7 +208,8 @@ pub struct EngineConfig {
     pub blacklist: Vec<String>,
     /// Every channel strip by source id (voice-mic, input-1, ...).
     pub strips: Vec<(String, Strip)>,
-    /// Every bus by id (live-bus, mix-bus, ...), strip-shaped.
+    /// Every bus by id (bus-1, bus-2, ...), strip-shaped.
+    /// No bus id has a fixed internal meaning.
     pub buses: Vec<BusConfig>,
     pub master_gain_db: f32,
     pub master_muted: bool,
@@ -216,9 +217,6 @@ pub struct EngineConfig {
     // masterPan/legacyMasterPan fields are deleted by profile
     // migration and never read here; the image is always neutral.
     pub voice_strip: Strip,
-    pub live_bus_gain_db: f32,
-    pub live_bus_muted: bool,
-    pub live_bus_preamp_percent: f32,
     // No voice-chain Dry/Wet: removed 2026-12-15. Legacy dryWet
     // fields are deleted by profile migration, never read here.
     /// Mixer input sources in profile order (input-1 first).
@@ -244,9 +242,6 @@ impl Default for EngineConfig {
             master_gain_db: 0.0,
             master_muted: false,
             voice_strip: Strip::default(),
-            live_bus_gain_db: 0.0,
-            live_bus_muted: false,
-            live_bus_preamp_percent: 100.0,
             mixer_inputs: Vec::new(),
             mic_device_id: None,
             settings: Settings::default(),
@@ -677,14 +672,6 @@ impl EngineConfig {
                     str_of(bus.get("id")).map(|id| BusConfig { id, strip: strip_from_value(bus) })
                 })
                 .collect();
-            for bus in buses {
-                if bus.get("id").and_then(Value::as_str) == Some("live-bus") {
-                    config.live_bus_gain_db = f32_of(bus.get("gainDb"), 0.0).clamp(-60.0, 12.0);
-                    config.live_bus_muted = bool_of(bus.get("muted"), false);
-                    config.live_bus_preamp_percent =
-                        f32_of(bus.get("preampPercent"), 100.0).clamp(0.0, 398.0);
-                }
-            }
         }
 
         // Mixer inputs are sources[] kind 'mixer-input'; only an
@@ -750,12 +737,6 @@ impl EngineConfig {
             // (found above); no strip entry means the default
             // strip, whose tap gain is 0 dB. No input ever
             // shares another input's strip.
-            "live-bus" => Some(Strip {
-                gain_db: self.live_bus_gain_db,
-                muted: self.live_bus_muted,
-                preamp_percent: self.live_bus_preamp_percent,
-                ..Strip::default()
-            }),
             _ => None,
         }
     }
@@ -829,12 +810,9 @@ impl EngineConfig {
     /// Per source: a render-loopback input routed nowhere near a
     /// destination does not cap the other inputs.
     fn render_loopback_source_self_captures(&self, source_id: &str) -> bool {
-        // reaches_destination follows bus hops and MasterIN
-        // routing labels; empty routes reach nothing.
-        self.reaches_destination(
-            source_id,
-            &["fluxer-live", "fluxer-voice", "local-monitor"],
-        )
+        // reaches_destination follows bus hops to Master/Monitor;
+        // empty routes reach nothing.
+        self.reaches_destination(source_id, &["master", "local-monitor"])
     }
 
     /// Render-loopback self-capture cycle: an output device taken
@@ -923,13 +901,11 @@ impl EngineConfig {
     /// self-capture cap covers downstream buses/master, not just
     /// the first leg. Conservative bound when search is too large.
     fn worst_downstream_gain_db(&self, start: &str, gains: &[Option<f32>]) -> f32 {
-        const DESTINATIONS: [&str; 5] =
-            ["fluxer-live", "fluxer-voice", "discord-bot", "local-monitor", MASTER_IN_ID];
-        // Transmitted routes pass the single master; a Monitor
-        // cue route is cue-exclusive and bypasses master
-        // mute/fader, so its terminal gain carries no master
-        // stage (the processed-master Monitor split is reached
-        // through the source's transmitted route, counted there).
+        const DESTINATIONS: [&str; 6] =
+            ["master", "local-monitor", MASTER_IN_ID, "fluxer-voice", "fluxer-live", "discord-bot"];
+        // Master routes pass the single master stage; a Monitor
+        // cue route bypasses master inserts/PTT, so its terminal
+        // gain carries no master stage here.
         let terminal_db = |route: &RouteConfig| {
             if route.destination() == "local-monitor" {
                 0.0
@@ -988,19 +964,17 @@ impl EngineConfig {
             .count()
     }
 
-    /// True when `from` reaches any canonical routing label in
-    /// `destinations` through enabled, unmuted routes (bus hops
-    /// included). "discord-bot" is reached by Voice/Live labels
-    /// because Master OUT feeds Discord as a whole. Legacy empty
-    /// route table keeps voice->Voice / first mixer input->Live.
+    /// True when `from` reaches any canonical destination in
+    /// `destinations` ("master" / "local-monitor") through
+    /// enabled, unmuted routes (bus hops included). "discord-bot"
+    /// is reached by Master routes because Master OUT feeds
+    /// Discord. Empty route table reaches nothing: no canonical
+    /// paths are synthesized.
     pub fn reaches_destination(&self, from: &str, destinations: &[&str]) -> bool {
-        let wanted = |subset: &str| {
-            destinations.contains(&subset)
-                || (destinations.contains(&"discord-bot")
-                    && matches!(subset, "fluxer-voice" | "fluxer-live"))
+        let wanted = |destination: &str| {
+            destinations.contains(&destination)
+                || (destinations.contains(&"discord-bot") && destination == "master")
         };
-        // Empty route table = silence: no canonical paths are
-        // synthesized, so nothing reaches any destination.
         let mut visited: Vec<&str> = vec![from];
         let mut stack: Vec<&str> = vec![from];
         while let Some(node) = stack.pop() {
@@ -1009,22 +983,21 @@ impl EngineConfig {
                 .iter()
                 .filter(|r| r.enabled && !r.muted && r.from_id == node)
             {
-                let subset = route.destination();
-                if matches!(subset, "fluxer-voice" | "fluxer-live" | "local-monitor") {
-                    if wanted(subset) {
+                let destination = route.destination();
+                if matches!(destination, "master" | "local-monitor") {
+                    if wanted(destination) {
                         return true;
                     }
-                } else if !subset.is_empty() && !visited.contains(&subset) {
-                    visited.push(subset);
-                    stack.push(subset);
+                } else if !visited.contains(&destination) {
+                    visited.push(destination);
+                    stack.push(destination);
                 }
             }
         }
         false
     }
 
-    /// True when voice-mic audibly reaches the transmitted
-    /// master (Voice or Live label alike; label-independent).
+    /// True when voice-mic audibly reaches Master.
     /// Latency compensation aligns other inputs to the voice
     /// chain only then; with voice unrouted/muted/inactive the
     /// other inputs must not be delayed for a silent chain.
@@ -1046,8 +1019,8 @@ impl EngineConfig {
                     continue;
                 }
                 match route.destination() {
-                    "fluxer-voice" | "fluxer-live" => return true,
-                    "" | "local-monitor" => {}
+                    "master" => return true,
+                    "local-monitor" => {}
                     bus => {
                         let strip = self.node_strip(bus);
                         if strip.is_some_and(|strip| strip.inactive || strip.muted) {
@@ -1077,29 +1050,25 @@ impl EngineConfig {
     }
 
     /// Routing-aware capture need: a source is captured when the
-    /// monitor UI is visible or when it reaches the master while
-    /// a send is live. One master splits to Voice/Mix/Discord,
-    /// so Voice- and Live-labelled routes capture for call,
-    /// share and Discord sending alike; Monitor cue captures
-    /// while audio is live.
+    /// monitor UI is visible or when it reaches Master (or the
+    /// Monitor cue) while a send is live.
     /// Track-off always releases capture.
     pub fn voice_capture_needed(&self, activity: &Activity) -> bool {
         !self.voice_strip.inactive
             && (activity.studio_ui_visible
                 || activity.mic_test_monitor
                 || activity.in_call
-                // Sharing without a call publishes the Mix split
-                // of the same single Master OUT, so a
-                // Voice-labelled route wakes the mic too.
+                // Sharing without a call publishes Master OUT,
+                // so a Master-routed mic wakes for it too.
                 || (activity.live_sharing
                     && self.reaches_destination(
                         "voice-mic",
-                        &["fluxer-voice", "fluxer-live", "local-monitor"],
+                        &["master", "local-monitor"],
                     ))
                 || (activity.discord_sending
                     && self.reaches_destination(
                         "voice-mic",
-                        &["fluxer-voice", "fluxer-live", "local-monitor"],
+                        &["master", "local-monitor"],
                     )))
     }
 
@@ -1126,7 +1095,7 @@ impl EngineConfig {
         (activity.in_call || activity.live_sharing || activity.discord_sending)
             && self.reaches_destination(
                 source_id,
-                &["fluxer-voice", "fluxer-live", "local-monitor"],
+                &["master", "local-monitor"],
             )
     }
 
@@ -1596,7 +1565,8 @@ mod tests {
         assert_eq!(config.voice_strip.preamp_percent, 100.0);
         // Legacy outputPreampPercent/masterOutputPreampPercent in
         // the profile above are ignored (function removed).
-        assert_eq!(config.live_bus_preamp_percent, 100.0);
+        // No bus id has fixed meaning: an absent live-bus has no strip.
+        assert!(config.node_strip("live-bus").is_none());
         assert_eq!(config.mixer_inputs.len(), 1);
         assert_eq!(config.mixer_inputs[0].source_id, "input-1");
         assert_eq!(config.mixer_inputs[0].input_group.as_deref(), Some("process-loopback"));
@@ -1956,7 +1926,7 @@ mod tests {
         let config = EngineConfig::from_profile(&profile);
         assert_eq!(config.voice_strip.gain_db, 12.0);
         assert_eq!(config.voice_strip.pan, 1.0);
-        assert_eq!(config.live_bus_gain_db, -60.0);
+        assert_eq!(config.node_strip("live-bus").unwrap().gain_db, -60.0);
         assert_eq!(config.settings.latency_compensation_ms, 1000.0);
         assert_eq!(config.settings.meter_fps, 60);
         assert!(config.mixer_inputs.len() <= 8);
@@ -2048,21 +2018,21 @@ mod tests {
         });
         let config = EngineConfig::from_profile(&profile);
         let call = Activity { in_call: true, ..Default::default() };
-        // In a call the Mix track is published, so input routed to
-        // fluxer-live must capture even with the mixer closed.
+        // In a call Master OUT is published, so an input routed
+        // through a bus to Master must capture, mixer closed or not.
         assert!(config.voice_capture_needed(&call));
         assert!(config.any_mixer_input_capture_needed(&call));
         let share = Activity { live_sharing: true, ..Default::default() };
         assert!(config.any_mixer_input_capture_needed(&share));
-        // Voice reaches the one master (Voice-labelled): sharing
-        // publishes its Mix split, so capture wakes.
+        // Voice reaches the one Master: sharing publishes
+        // Master OUT, so capture wakes.
         assert!(config.voice_capture_needed(&share));
         // Discord sending takes Master OUT whole, so voice
-        // reaching Out·Voice must capture with the mixer closed.
+        // reaching Master must capture with the mixer closed.
         let discord = Activity { discord_sending: true, ..Default::default() };
         assert!(config.voice_capture_needed(&discord));
         assert!(config.any_mixer_input_capture_needed(&discord));
-        // Voice sent to the live destination wakes voice capture.
+        // Legacy Live-labelled voice route is Master: capture wakes.
         let profile = json!({
             "routes": [
                 {"id":"v","fromId":"voice-mic","toId":"fluxer-live","enabled":true,"gainDb":0}
@@ -2178,10 +2148,9 @@ mod tests {
         }));
         assert!(config.screen_share_suppressed_source_ids(&other).is_empty());
         assert!(config.any_mixer_input_capture_needed(&other));
-        // Separate tracks are fixed ON in code (no setting field
-        // exists to fold Voice into Live); stale profile values
-        // are simply unread. Destination routing stays changeable:
-        // an input route to Out·Voice reaches Voice and Discord.
+        // One Master OUT: stale separate-track values are unread
+        // and a legacy Out·Voice route reaches Master (hence
+        // Fluxer and Discord alike).
         let profile = json!({
             "settings": {"publishSeparateTracks": false, "maxTracks": 1},
             "routes": [
@@ -2189,9 +2158,9 @@ mod tests {
             ]
         });
         let config = EngineConfig::from_profile(&profile);
-        assert!(config.reaches_destination("input-1", &["fluxer-voice"]));
+        assert!(config.reaches_destination("input-1", &["master"]));
         assert!(config.reaches_destination("input-1", &["discord-bot"]));
-        assert!(!config.reaches_destination("input-1", &["fluxer-live"]));
+        assert!(!config.reaches_destination("input-1", &["local-monitor"]));
     }
 
     #[test]
@@ -2235,9 +2204,9 @@ mod tests {
                 {"id":"input-2","kind":"mixer-input","inputKind":"asio-loopback","deviceId":"{if-2}"}
             ]
         }));
-        assert!(!legacy.reaches_destination("voice-mic", &["fluxer-voice"]));
-        assert!(!legacy.reaches_destination("input-1", &["fluxer-live"]));
-        assert!(!legacy.reaches_destination("input-2", &["fluxer-live"]));
+        assert!(!legacy.reaches_destination("voice-mic", &["master"]));
+        assert!(!legacy.reaches_destination("input-1", &["master"]));
+        assert!(!legacy.reaches_destination("input-2", &["master"]));
         assert!(!legacy.voice_reaches_master());
         assert_eq!(legacy.compensation_frames(480), 0);
     }
