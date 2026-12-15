@@ -6,6 +6,7 @@ import {
 	type StudioBridgeSettings,
 } from '@app/features/voice/studio/StudioPcmBridge';
 import {ensureStudioLocalMonitor} from '@app/features/voice/studio/StudioLocalMonitor';
+import {resolveStudioSendMode, type StudioSendMode} from '@app/features/voice/studio/StudioSendPolicy';
 import type {LocalParticipant} from 'livekit-client';
 
 /**
@@ -21,15 +22,23 @@ import type {LocalParticipant} from 'livekit-client';
  * changes while connected start/stop it live.
  * All failures are contained: a bridge error never breaks the call.
  *
- * Single voice send: the Master track publishes muted. Only
- * after engine PCM actually arrives does this module declare the
- * studio send active; the media adapter then unpublishes the
- * standard mic before the Master track is unmuted, so exactly
- * one send is audible at any moment. Bridge failure, missing
- * bridge, nothing routed to Master, or PCM that does not arrive
- * in time all declare an explicit standard-mic fallback (with
- * reason) instead of silently doubling or dropping the voice.
- * Late PCM after a timeout still switches over.
+ * Single voice send: the Master OUT stereo track is the only
+ * send. The standard Fluxer mic path is abolished as a send
+ * path (permission/device/UI state flows one-way into Master);
+ * it may publish only in the explicit bypass fallback the user
+ * deliberately enables in the call bar (off by default, reset
+ * on disconnect). The Master track publishes muted and is
+ * enabled only after engine PCM actually arrives. Bridge
+ * failure, missing bridge, nothing routed to Master, or PCM
+ * that does not arrive in time resolve to `bypass-required`:
+ * no send, shown in the call bar, never a silent standard-mic
+ * fallback. Late PCM still switches to Master (unless the
+ * user has chosen bypass, which stays until turned off).
+ *
+ * Call mute and PTT both gate Master OUT after the master
+ * stage in the engine (reported by the media adapter as
+ * activity); neither mutes the Master/direct-share
+ * publication. This lifecycle only owns send activation.
  */
 
 interface StudioBridgeState {
@@ -131,17 +140,18 @@ let reconcileChain: Promise<void> = Promise.resolve();
 let latestState: StudioBridgeState | null = null;
 
 export interface StudioVoiceSendState {
-	readonly mode: 'studio' | 'standard-fallback' | 'inactive';
+	readonly mode: StudioSendMode;
 	readonly reason: string;
 }
 
 let voiceSendState: StudioVoiceSendState = {mode: 'inactive', reason: 'not-connected'};
+/** Engine PCM arrived for the current handle: Master can send. */
+let masterReady = false;
+/** Deliberate user choice; never set by failure handling. */
+let bypassEnabled = false;
+/** Why Master is not the send (shown with bypass-required). */
+let unavailableReason = 'not-connected';
 const voiceSendListeners = new Set<(state: StudioVoiceSendState) => Promise<void> | void>();
-let voiceMutedProvider: (() => boolean) | null = null;
-/** Last mute pushed through setStudioVoiceMuted; applied to the
- * running handle and guaranteed onto any handle that activates
- * later (mute toggled before/during bridge start is not lost). */
-let lastVoiceMuted: boolean | null = null;
 let startRetryTimer: ReturnType<typeof setTimeout> | null = null;
 let startRetryAttempts = 0;
 const START_RETRY_MAX_ATTEMPTS = 5;
@@ -157,33 +167,23 @@ export function studioBridgeRetryDelayMs(attempt: number): number {
 }
 
 export function isStudioVoiceSendActive(): boolean {
-	return voiceSendState.mode === 'studio';
+	return voiceSendState.mode === 'master';
 }
 
-/** Media adapter registers here to remove/restore the standard mic. */
+export function isStudioBypassActive(): boolean {
+	return voiceSendState.mode === 'bypass';
+}
+
+export function getStudioVoiceSendState(): StudioVoiceSendState {
+	return voiceSendState;
+}
+
+/** Media adapter registers here to remove/enable the bypass mic. */
 export function onStudioVoiceSendChange(
 	listener: (state: StudioVoiceSendState) => Promise<void> | void,
 ): () => void {
 	voiceSendListeners.add(listener);
 	return () => voiceSendListeners.delete(listener);
-}
-
-/** Effective call mute incl. PTT (publication state only;
- * the engine receives voice-mic mute and PTT gate separately). */
-export function setStudioVoiceMutedProvider(provider: (() => boolean) | null): void {
-	voiceMutedProvider = provider;
-}
-
-/**
- * Push the effective call mute into the lifecycle. Guaranteed:
- * stored even with no bridge running, applied to the current
- * handle immediately, and re-applied when a handle activates or
- * restarts, so no ordering of mute vs bridge start can leave the
- * studio voice track in the wrong state.
- */
-export function setStudioVoiceMuted(muted: boolean): void {
-	lastVoiceMuted = muted;
-	handle?.setVoiceSendMuted(muted);
 }
 
 async function setVoiceSendState(next: StudioVoiceSendState): Promise<void> {
@@ -199,29 +199,70 @@ async function setVoiceSendState(next: StudioVoiceSendState): Promise<void> {
 	}
 }
 
+/**
+ * Recompute the send mode from masterReady/bypassEnabled and
+ * notify listeners. Listeners run before this returns, so on
+ * `master` the bypass mic is unpublished before the caller
+ * enables the Master track, and on `bypass` the caller has
+ * already deactivated Master before the standard mic enables.
+ */
+async function publishSendMode(wanted: boolean, reason: string): Promise<void> {
+	const mode = resolveStudioSendMode({wanted, masterReady, bypassEnabled});
+	await setVoiceSendState({mode, reason: mode === 'bypass' ? 'user-bypass' : reason});
+}
+
+/**
+ * The explicit bypass fallback: the only way the standard mic
+ * may publish. Deliberate and user-visible (call-bar toggle),
+ * off by default and reset on disconnect. Turning it on
+ * deactivates Master first; turning it off unpublishes the
+ * standard mic (via listeners) before Master re-enables, or
+ * lands in bypass-required when Master is still unavailable.
+ */
+export async function setStudioBypassEnabled(enabled: boolean): Promise<void> {
+	// Per-call choice only: enabling outside a call must not
+	// carry into the next call as a silent standard send.
+	if (enabled && participant == null) return;
+	if (bypassEnabled === enabled) return;
+	bypassEnabled = enabled;
+	const wanted = participant != null;
+	if (enabled) {
+		handle?.setSendActive(false);
+		await publishSendMode(wanted, unavailableReason);
+		return;
+	}
+	await publishSendMode(wanted, unavailableReason);
+	if (voiceSendState.mode === 'master') handle?.setSendActive(true);
+}
+
 async function activateStudioVoice(started: StudioBridgeHandle, gen: number): Promise<void> {
 	if (handle !== started || gen !== generation) return;
-	// Listeners (media adapter) remove the standard mic first;
-	// only then is the studio track unmuted to the effective
-	// mute state. Single audible send throughout.
-	await setVoiceSendState({mode: 'studio', reason: started.voiceSend});
+	masterReady = true;
+	unavailableReason = started.voiceSend;
+	// Listeners (media adapter) unpublish the bypass mic first;
+	// only then is the Master track enabled. In deliberate
+	// bypass Master stays deactivated until the user turns
+	// bypass off. Call mute/PTT are post-master engine gates,
+	// never a publication mute.
+	await publishSendMode(true, started.voiceSend);
 	if (handle !== started || gen !== generation) return;
-	started.setVoiceSendMuted(lastVoiceMuted ?? voiceMutedProvider?.() ?? false);
+	if (voiceSendState.mode === 'master') started.setSendActive(true);
 }
 
 function watchVoicePcm(started: StudioBridgeHandle, gen: number): void {
 	let timedOut = false;
 	const timer = setTimeout(() => {
 		timedOut = true;
-		if (handle === started && gen === generation) {
-			void setVoiceSendState({mode: 'standard-fallback', reason: 'studio-pcm-timeout'});
+		if (handle === started && gen === generation && !masterReady) {
+			unavailableReason = 'studio-pcm-timeout';
+			void publishSendMode(true, unavailableReason);
 		}
 	}, 2500);
 	void started.firstMasterPcm.then((arrived) => {
 		clearTimeout(timer);
 		if (!arrived) return;
 		if (timedOut) {
-			console.info('[studio] studio PCM arrived after fallback; switching voice send');
+			console.info('[studio] studio PCM arrived after bypass-required; switching voice send');
 		}
 		void activateStudioVoice(started, gen);
 	});
@@ -242,7 +283,6 @@ export function studioBridgeKey(settings: StudioBridgeSettings): string {
 			audioShareOutputGroup: settings.audioShare?.outputGroup ?? null,
 			audioShareOutputName: settings.audioShare?.outputName ?? null,
 			audioShareChannelPairStart: settings.audioShare?.channelPairStart ?? null,
-			trackAssignments: settings.trackAssignments ?? [],
 		});
 	} catch {
 		return '';
@@ -308,15 +348,19 @@ async function reconcileNow(): Promise<void> {
 			// Tracks may still be live; do not claim inactive yet.
 			return;
 		}
-		await setVoiceSendState({mode: 'inactive', reason: 'bridge-not-wanted'});
+		masterReady = false;
+		unavailableReason = 'bridge-not-wanted';
+		await publishSendMode(false, unavailableReason);
 		return;
 	}
 	const key = bridgeKey(state);
 	if (handle != null && handleKey === key && handleParticipant === participant) {
 		clearStartRetry();
 		startRetryAttempts = 0;
-		// Re-assert mute on the surviving handle (restart-free path).
-		if (lastVoiceMuted != null) handle.setVoiceSendMuted(lastVoiceMuted);
+		// Re-assert send activation on the surviving handle
+		// (restart-free path): active only in Master mode; a
+		// pending/bypass-required/bypass bridge stays muted.
+		handle.setSendActive(voiceSendState.mode === 'master');
 		return;
 	}
 	if (handle != null) {
@@ -354,24 +398,31 @@ async function reconcileNow(): Promise<void> {
 		handleParticipant = target;
 		clearStartRetry();
 		startRetryAttempts = 0;
-		if (lastVoiceMuted != null) started.setVoiceSendMuted(lastVoiceMuted);
+		// Restart while Master is already the send: enable at
+		// once so the new Master track sends as soon as PCM
+		// lands. A first start stays muted until PCM activation;
+		// the standard mic is never the interim send.
+		masterReady = voiceSendState.mode === 'master';
+		if (masterReady) started.setSendActive(true);
 		if (!started.publishMaster) {
-			// Nothing reaches Master (dead-end routing): the
-			// standard mic is the send, immediately. An
-			// audio-share track may still be publishing.
-			await setVoiceSendState({mode: 'standard-fallback', reason: 'master-not-routed'});
+			// Nothing reaches Master (dead-end routing): no send
+			// until routing is fixed or the user chooses bypass.
+			// An audio-share track may still be publishing.
+			masterReady = false;
+			unavailableReason = 'master-not-routed';
+			await publishSendMode(true, unavailableReason);
 			return;
 		}
 		watchVoicePcm(started, gen);
 	} catch (error) {
-		// Contained: studio bridge failure must not affect the call,
-		// but it must be visible in logs instead of silently dead.
-		// The standard mic is the explicit fallback send, and the
-		// start is retried with backoff while still wanted (a
-		// transient publish/context failure used to stay dead
-		// until the next settings change).
+		// Contained: studio bridge failure must not break the
+		// call, but it must be visible (bypass-required in the
+		// call bar), never a silent standard-mic send. The start
+		// is retried with backoff while still wanted.
 		console.warn('[studio] PCM bridge start failed', error);
-		await setVoiceSendState({mode: 'standard-fallback', reason: 'bridge-start-failed'});
+		masterReady = false;
+		unavailableReason = 'bridge-start-failed';
+		await publishSendMode(true, unavailableReason);
 		if (gen === generation && participant === target) scheduleRetry(gen);
 	}
 }
@@ -390,9 +441,12 @@ export function notifyStudioRoomConnected(localParticipant: LocalParticipant): v
 	ensureStudioLocalMonitor();
 	const globalPcm = studioGlobal();
 	if (globalPcm?.getState == null) {
-		// No desktop bridge (web / bridge missing): standard mic
-		// is the explicit, only voice send.
-		void setVoiceSendState({mode: 'standard-fallback', reason: 'bridge-unavailable'});
+		// No desktop bridge (web / bridge missing): Master is
+		// unavailable. No silent standard send; the user may
+		// deliberately enable bypass in the call bar.
+		masterReady = false;
+		unavailableReason = 'bridge-unavailable';
+		void publishSendMode(true, unavailableReason);
 		return;
 	}
 	unsubscribeState?.();
@@ -416,8 +470,12 @@ export function notifyStudioRoomDisconnected(): void {
 	generation++;
 	clearStartRetry();
 	startRetryAttempts = 0;
-	lastVoiceMuted = null;
-	void setVoiceSendState({mode: 'inactive', reason: 'disconnected'});
+	// Bypass is a per-call deliberate choice, never carried
+	// into the next call as a silent standard send.
+	bypassEnabled = false;
+	masterReady = false;
+	unavailableReason = 'disconnected';
+	void publishSendMode(false, unavailableReason);
 	reportCallActivity(false);
 	notifyStudioScreenShareActive(false);
 	unsubscribeState?.();
@@ -425,8 +483,8 @@ export function notifyStudioRoomDisconnected(): void {
 	void reconcile(null);
 }
 
-// Local-monitor playback is independent of room lifecycle: routes
-// into local-monitor must be audible while setting up in the
-// mixer/settings too. Subscribing is free; playback starts lazily
-// on the first bus-254 frame.
+// Local Monitor playback is independent of room lifecycle: the
+// Monitor switch must be audible while setting up in the
+// mixer/settings too. Subscribing is free; playback starts
+// lazily on the first flagged Master OUT frame.
 ensureStudioLocalMonitor();
