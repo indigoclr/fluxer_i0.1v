@@ -30,10 +30,10 @@ export async function refreshPortableStatus(): Promise<boolean | null> {
 		cachedPortable = desktopInfo?.portable === true;
 	} catch (error) {
 		logger.error('Failed to read desktop info for portable status', error);
-		// Unknown must not hide a working toggle forever: treat a
-		// failed read as non-portable (the toggle itself reports
-		// its real state when used).
-		if (cachedPortable === null) cachedPortable = false;
+		// Unknown stays unknown: autostart does not work in the
+		// portable build, so offering the toggle on a failed read
+		// would show a control that cannot work. The toggle and
+		// its search entry appear only once non-portable is proven.
 	}
 	return cachedPortable;
 }
@@ -76,9 +76,12 @@ export async function ensureAutostartDefaultEnabled(): Promise<boolean | null> {
 		const initialized = await electronApi.autostartIsInitialized();
 		let enabled = await electronApi.autostartIsEnabled();
 		const desktopInfo = await electronApi.getDesktopInfo().catch(() => null);
-		cachedPortable = desktopInfo?.portable === true;
+		// A failed read proves nothing: keep the cached status
+		// unknown and never default-enable autostart on a guess
+		// (the portable build must not register host autostart).
+		if (desktopInfo != null) cachedPortable = desktopInfo.portable === true;
 		if (!initialized && !enabled) {
-			if (!desktopInfo?.flatpak && !desktopInfo?.portable) {
+			if (desktopInfo != null && !desktopInfo.flatpak && !desktopInfo.portable) {
 				await electronApi.autostartEnable();
 				enabled = await electronApi.autostartIsEnabled();
 			}
