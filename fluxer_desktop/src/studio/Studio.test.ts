@@ -10,10 +10,13 @@ import {
 	effectiveRouteGainDb,
 	FEEDBACK_LOOP_GAIN_CAP_DB,
 	findFeedbackLoops,
+	localMonitorPlaybackEnabled,
 	measureStereo,
 	mixStrips,
 	PAN_DEPTH_DB,
 	panGains,
+	reachesMaster,
+	renderLoopbackSelfCapture,
 	validateRouting,
 } from '@electron/studio/Mixer';
 import {legacyProfileHints, loadStudioProfile, migrateStudioProfile, saveStudioProfile, tryFsyncSync} from '@electron/studio/ProfileStore';
@@ -180,6 +183,58 @@ describe('routing validation', () => {
 		expect(again.routes).toContainEqual(
 			expect.objectContaining({id: 'e', toId: 'master-in'}),
 		);
+	});
+
+	it('Monitor route is a Master OUT playback switch: preserved, never retargeted to Master', () => {
+		const base = defaultStudioProfile();
+		const migrated = migrateStudioProfile({
+			...base,
+			routes: [
+				{id: 'm', fromId: 'input-1', toId: 'master-in', masterDestination: 'local-monitor', enabled: true, gainDb: -6, pan: -0.5},
+			],
+		});
+		// Stored state survives migration (reversible); the route
+		// does not become a Master route, so a cue-only source
+		// never starts transmitting.
+		expect(migrated.routes).toContainEqual(
+			expect.objectContaining({
+				id: 'm',
+				toId: 'master-in',
+				masterDestination: 'local-monitor',
+				enabled: true,
+				gainDb: -6,
+				pan: -0.5,
+			}),
+		);
+		expect(reachesMaster(migrated.routes, 'input-1')).toBe(false);
+		expect(localMonitorPlaybackEnabled(migrated.routes)).toBe(true);
+		// Muted/disabled switch routes keep local playback off.
+		for (const patch of [{muted: true}, {enabled: false}]) {
+			expect(
+				localMonitorPlaybackEnabled(
+					migrated.routes.map((route) => ({...route, ...patch})),
+				),
+			).toBe(false);
+		}
+		// Monitor playback is Master OUT itself: a render-loopback
+		// input with only a Monitor switch route feeds nothing
+		// back, so it is not self-capture (Master route is).
+		const source = {
+			id: 'input-1',
+			kind: 'mixer-input' as const,
+			name: 'Input 1',
+			enabled: true,
+			deviceId: 'dev-1',
+			channelPairStart: 0,
+			inputKind: 'wasapi-loopback' as const,
+		};
+		expect(renderLoopbackSelfCapture({routes: migrated.routes, sources: [source]})).toBe(false);
+		expect(
+			renderLoopbackSelfCapture({
+				routes: [{id: 'x', fromId: 'input-1', toId: 'master-in', enabled: true, gainDb: 0}],
+				sources: [source],
+			}),
+		).toBe(true);
 	});
 
 	it('audio share designated output: legacy inherits first mixer output, explicit clear stays', () => {
