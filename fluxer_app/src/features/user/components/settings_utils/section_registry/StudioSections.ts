@@ -78,7 +78,7 @@ export const studioSections: ReadonlyArray<SectionDefinition> = [
 		'studio-mixer',
 		msg({message: 'ミキサー', comment: 'Studio settings section label.'}),
 		msg({message: 'ミキサー全体設定と入口。編集はミキサー。', comment: 'Settings section description. One-line summary.'}),
-		['ミキサー', 'mixer', 'フェーダー', 'パン', 'センド', 'send', 'ルーティング', 'プリアンプ', 'プリセット', 'preset', 'フリーズ', 'freeze', '初期化', 'Narrow', 'Wide', 'メーター', 'ピークホールド'],
+		['ミキサー', 'mixer', 'フェーダー', 'パン', 'センド', 'send', 'ルーティング', 'プリアンプ', 'フリーズ', 'freeze', '初期化', 'Narrow', 'Wide', 'メーター', 'ピークホールド'],
 	),
 	studioSection(
 		'studio-tracks',
