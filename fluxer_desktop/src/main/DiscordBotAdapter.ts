@@ -822,7 +822,30 @@ function mixOneReceiveFrame(): Float32Array | null {
 	return mix;
 }
 
+/** Bot self/server deafen: Discord receive playback must be
+ * silent, including PCM already queued here or in the renderer
+ * ring (the renderer gain follows the same state). */
+export function discordBotDeafenedFromState(state: {
+	readonly botSelfDeaf: boolean;
+	readonly botServerDeaf: boolean;
+}): boolean {
+	return state.botSelfDeaf || state.botServerDeaf;
+}
+
+function discordBotDeafened(): boolean {
+	return discordBotDeafenedFromState({botSelfDeaf, botServerDeaf});
+}
+
 function receiveTick(): void {
+	if (discordBotDeafened()) {
+		// Drop queued receive audio instead of playing it out
+		// after a server/self deafen lands mid-utterance.
+		receiveSpeakers.clear();
+		if (receiveTickTimer != null) clearInterval(receiveTickTimer);
+		receiveTickTimer = null;
+		receiveNextTickAtMs = 0;
+		return;
+	}
 	const now = Date.now();
 	// Repay schedule debt: a tick delayed by a main-process stall
 	// emits every frame that fell due meanwhile as ONE chunk, so
@@ -878,6 +901,9 @@ export const RECEIVE_MAX_SPEAKERS = 128;
  * RECEIVE_QUEUE_CAP_FRAMES) so a stalled tick cannot accumulate
  * unbounded audio. */
 export function queueReceivedPcm(userId: string, samples: Float32Array): void {
+	// Deafened Bot: never queue receive audio for playback,
+	// even from a stream that outlived the deafen update.
+	if (discordBotDeafened()) return;
 	let speaker = receiveSpeakers.get(userId);
 	if (speaker == null) {
 		while (receiveSpeakers.size >= RECEIVE_MAX_SPEAKERS) {
@@ -1903,7 +1929,10 @@ if(message.guildId) prefetchDiscordGuild(message.guildId);
 			// A server mute/deaf landing mid-send/receive stops the
 			// local gate too: state must not keep claiming success.
 			if (sending && discordSendBlockReason() != null) resetSending();
-			if (receiving && discordReceiveBlockReason() != null) {
+			if (discordReceiveBlockReason() != null) {
+				// Deafen silences receive playback even when the
+				// receive toggle was already off but PCM is still
+				// queued: drop streams/queue, not just the flag.
 				receiving = false;
 				for (const stream of receiveStreams.values()) {
 					try { stream.destroy?.(); } catch { /* keep cleaning up */ }
