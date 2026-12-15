@@ -14,6 +14,8 @@
 
 import {
 	AUDIO_SHARE_OUTPUT_GROUPS,
+	AUDIO_SHARE_RENDER_LOOPBACK_REASON,
+	isAudioShareOutputShareable,
 	audioShareCandidateLabel,
 	audioShareOutputCandidates,
 	audioShareOutputValue,
@@ -29,8 +31,8 @@ import {useEffect, useState} from 'react';
 export type {AudioShareOutputCandidate, AudioShareOutputSelection};
 
 /**
- * Designated-output candidates (output device loopback / app
- * output / IF loopback pair), enumerated through the same
+ * Designated-output candidates (app output / IF loopback
+ * pair only; output-device loopback is never offered), enumerated through the same
  * listShareInputs API as the strip I/O selectors. Null while
  * loading; empty when the bridge or enumeration is unavailable.
  * Enumeration only runs while `enabled` (picker Studio tab open /
@@ -80,7 +82,9 @@ interface AudioShareOutputSelectProps {
 /**
  * The one designated-output selector. A saved designation that
  * enumeration no longer finds stays visible as （一覧に未検出）
- * instead of silently clearing the shared state.
+ * instead of silently clearing the shared state. A saved
+ * render-loopback designation stays visible with the reason it
+ * cannot be shared and counts as undesignated until reselected.
  */
 export function AudioShareOutputSelect({
 	designatedRaw,
@@ -99,8 +103,8 @@ export function AudioShareOutputSelect({
 	return (
 		<select
 			className={className}
-			aria-label="共有する音声（アプリ出力／アウトプット）"
-			title="共有する音声（アプリ出力／出力デバイス／IFループバック入力）。直接共有経路で送り、画面・システム音声とは二重にしません"
+			aria-label="音声共有アウトプット（共有する音声）"
+			title="音声共有アウトプット: 共有する音声（アプリ出力／IFループバック入力ペアのみ。出力デバイス直接共有は自再生音を分離できないため不可）。直接共有経路で送り、画面・システム音声とは二重にしません。再生アウトプット（標準出力）とは別の指定です"
 			value={designatedValue}
 			disabled={disabled || candidates == null}
 			onChange={(event) => {
@@ -118,15 +122,17 @@ export function AudioShareOutputSelect({
 			data-flx={`${dataFlxPrefix}.audio-share-output`}
 		>
 			<option value="" data-flx={`${dataFlxPrefix}.audio-share-output-option`}>
-				{candidates == null ? '…' : 'アウトプット未指定'}
+				{candidates == null ? '…' : '音声共有未指定'}
 			</option>
 			{designated != null && !designatedInList && (
 				<option value={designatedValue} data-flx={`${dataFlxPrefix}.audio-share-output-option`}>
-					{designated.name}
-					{designated.group === 'capture' && (designated.channelPairStart ?? 0) > 0
-						? `（Ch ${(designated.channelPairStart ?? 0) + 1}-${(designated.channelPairStart ?? 0) + 2}）`
-						: ''}
-					（一覧に未検出）
+					{isAudioShareOutputShareable(designated)
+						? `${designated.name}${
+								designated.group === 'capture' && (designated.channelPairStart ?? 0) > 0
+									? `（Ch ${(designated.channelPairStart ?? 0) + 1}-${(designated.channelPairStart ?? 0) + 2}）`
+									: ''
+							}（一覧に未検出）`
+						: `${designated.name}（共有不可・未指定扱い: ${AUDIO_SHARE_RENDER_LOOPBACK_REASON}）`}
 				</option>
 			)}
 			{AUDIO_SHARE_OUTPUT_GROUPS.map(([group, label]) => (
