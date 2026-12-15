@@ -288,6 +288,31 @@ pub enum CaptureKind {
     ProcessLoopback { target_process_id: u32 },
 }
 
+impl CaptureKind {
+    /// Whether frame absence past the stall deadline is a named
+    /// capture fault for this kind.
+    ///
+    /// An endpoint (mic / interface loopback pair) delivers
+    /// frames continuously, silent samples included, on both
+    /// WASAPI and Pulse/PipeWire: no frames means the device or
+    /// capture thread stalled, which is distinct from a quiet
+    /// room and must fault by deadline (fixed track, and the
+    /// additional input when it is an endpoint).
+    ///
+    /// A render loopback (Linux sink monitor / WASAPI output
+    /// loopback) and a process loopback (app output) may
+    /// legitimately deliver no packets at all while nothing
+    /// plays: that is empty-but-valid silence, not a stall.
+    /// Faulting it would badge every idle output/app selection.
+    /// Those paths are covered instead by the capture thread's
+    /// own error/retry events (stream open/read failure,
+    /// pw-record exit) and by the send-live silence warning,
+    /// which names the silence without claiming a stall.
+    pub fn frame_absence_is_fault(&self) -> bool {
+        matches!(self, CaptureKind::Endpoint { .. })
+    }
+}
+
 pub struct CaptureHandle {
     stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
@@ -478,6 +503,23 @@ mod tests {
             CaptureStallTransition::Recovered { frames: 240 }
         );
         assert!(!tracker.stalled());
+    }
+
+    #[test]
+    fn frame_absence_faults_only_for_endpoints() {
+        // Endpoint: silent frames flow, so absence is a stall.
+        assert!(CaptureKind::Endpoint { device_id: None, channel_pair_start: 0 }
+            .frame_absence_is_fault());
+        assert!(CaptureKind::Endpoint {
+            device_id: Some("if".to_string()),
+            channel_pair_start: 2,
+        }
+        .frame_absence_is_fault());
+        // Idle monitor / silent app: no packets is empty-but-
+        // valid, never a stall fault.
+        assert!(!CaptureKind::RenderLoopback { device_id: None }.frame_absence_is_fault());
+        assert!(!CaptureKind::ProcessLoopback { target_process_id: 42 }
+            .frame_absence_is_fault());
     }
 
     #[test]
