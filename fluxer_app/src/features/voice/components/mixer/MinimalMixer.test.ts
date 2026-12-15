@@ -169,6 +169,33 @@ describe('Gate 2/3 minimal mixer selection', () => {
 			savedDb: -3,
 			effectiveDb: -12,
 			capDb: -12,
+			externalGuarded: false,
+		});
+		// Built-in insert gain is part of the displayed path gain
+		// (iLIMIT +48 on the additional track, iCOMP makeup +10
+		// on the Bus): omitting it understated the loop by 58 dB.
+		// An enabled external slot flags the engine guard instead
+		// of adding an invented number.
+		const inserts = profile();
+		inserts.strips[1] = {
+			...inserts.strips[1]!,
+			inserts: [
+				{id: 'lim', name: 'iLIMIT', enabled: true, bypassed: false, builtinKind: 'gain', builtinParams: {gainDb: 48}},
+				{id: 'ext', name: 'Boost', enabled: true, bypassed: false, builtinKind: null},
+				{id: 'off', name: 'iLIMIT', enabled: true, bypassed: true, builtinKind: 'gain', builtinParams: {gainDb: 48}},
+			],
+		};
+		inserts.buses[0] = {
+			...inserts.buses[0]!,
+			inserts: [
+				{id: 'comp', name: 'iCOMP', enabled: true, bypassed: false, builtinKind: 'compressor', builtinParams: {makeupDb: 10}},
+			],
+		};
+		expect(additionalSelfCaptureGain(selectMinimalMixer(inserts))).toEqual({
+			savedDb: 55,
+			effectiveDb: -12,
+			capDb: -12,
+			externalGuarded: true,
 		});
 		// Below the cap the effective value is the path total itself
 		// (preamp 50% = -6.02 dB, fader -10 dB, Bus fader -2 dB).
@@ -233,6 +260,20 @@ describe('batch A: additional output + bus selection', () => {
 		applyAdditionalOutput(routes, 'input-1', null);
 		expect(resolveAdditionalOutput(routes, 'input-1', 'bus-1')).toBe('off');
 		expect(routes.every((r) => !r.enabled)).toBe(true);
+		// Exactly one disabled main remains for saving; extras
+		// are demoted so multiple mains never persist.
+		expect(routes.filter((r) => r.mainOutput)).toHaveLength(1);
+	});
+
+	it('legacy group-less wasapi on a capture endpoint is not self-capture', () => {
+		const saved = profile();
+		const additional = saved.sources[1]!;
+		delete additional.inputGroup;
+		additional.name = 'In1';
+		additional.deviceName = 'Loopback 1-2 (TotalMix)';
+		expect(additionalSelfCaptures(selectMinimalMixer(saved))).toBe(false);
+		additional.deviceName = 'Speakers';
+		expect(additionalSelfCaptures(selectMinimalMixer(saved))).toBe(true);
 	});
 
 	it('reserved bus ids are skipped like the engine', () => {
