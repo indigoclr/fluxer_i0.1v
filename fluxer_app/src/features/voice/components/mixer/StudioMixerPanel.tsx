@@ -8,8 +8,9 @@
  * profile as the スタジオ settings tab: every edit is persisted with
  * `saveProfile`, which reconfigures the native engine immediately.
  *
- * On web (bridge absent) the button and panel render nothing, so the
- * call UI is never affected. All bridge calls are isolated with
+ * In Gate 0 the mixer is not wired to the standard send, so
+ * the button and panel render nothing. On web (bridge absent)
+ * they also render nothing. All bridge calls are isolated with
  * try/catch and surface as text inside the panel instead of throwing.
  */
 
@@ -46,6 +47,7 @@ import Keybind from '@app/features/input/state/InputKeybind';
 import {observeDynamicDisplay} from '@app/features/voice/studio/DynamicDisplayVisibility';
 import {applyProfilePatch, flushDeferredProfileSave, PROFILE_SAVED_EVENT, profilePatch, saveProfilePatch, saveRetryDelayMs} from '@app/features/voice/studio/ProfilePatch';
 import {loadStudioUiState, patchStudioUiState} from '@app/features/voice/studio/StudioUiState';
+import {isStudioMixerUiVisible} from '@app/features/voice/studio/StudioSendPolicy';
 import {formatKeyCombo} from '@app/features/input/utils/KeybindUtils';
 import styles from '@app/features/voice/components/mixer/StudioMixerPanel.module.css';
 import {useLingui} from '@lingui/react/macro';
@@ -263,6 +265,10 @@ let mixerOpen: boolean | null = null;
 let mixerOpenTouched = false;
 let mixerOpenProfileLoaded = false;
 function readMixerOpen(): boolean {
+	// Gate 0: the mixer is not wired to the standard send, so
+	// it is not displayed even if a previous build persisted it
+	// open. The saved preference itself is preserved.
+	if (!isStudioMixerUiVisible()) return false;
 	if (mixerOpen == null) {
 		try {
 			mixerOpen = window.localStorage.getItem(OPEN_STORAGE_KEY) === '1';
@@ -288,6 +294,7 @@ function readMixerOpen(): boolean {
 }
 
 export function setStudioMixerOpen(open: boolean): void {
+	if (!isStudioMixerUiVisible()) return;
 	mixerOpenTouched = true;
 	mixerOpen = open;
 	patchStudioUiState({mixerOpen: open});
@@ -310,7 +317,7 @@ export function toggleStudioMixer(): void {
 const MIXER_HISTORY_EVENT = 'fluxer-studio-mixer-history';
 
 export function requestStudioMixerHistory(direction: 'undo' | 'redo'): void {
-	if (!readMixerOpen()) return;
+	if (!isStudioMixerUiVisible() || !readMixerOpen()) return;
 	window.dispatchEvent(new CustomEvent(MIXER_HISTORY_EVENT, {detail: direction}));
 }
 
@@ -340,7 +347,7 @@ export function StudioMixerButton({
 	iconClassName?: string;
 }) {
 	const open = useStudioMixerOpen();
-	if (getStudioApi() == null) return null;
+	if (!isStudioMixerUiVisible() || getStudioApi() == null) return null;
 	return (
 		<button
 			type="button"
@@ -1165,7 +1172,7 @@ function StudioMixerPanel() {
 
 export function StudioMixerHost() {
 	const open = useStudioMixerOpen();
-	const available = getStudioApi() != null;
+	const available = isStudioMixerUiVisible() && getStudioApi() != null;
 
 	useEffect(() => {
 		if (!available) return;
