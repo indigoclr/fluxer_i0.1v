@@ -31,7 +31,60 @@ function pollutedProfile(): StudioProfile {
 				preampPercent: 150,
 				inactive: true,
 			},
-			{sourceId: 'input-1', gainDb: 6, muted: false, solo: true, pan: 0, preampPercent: 398},
+			{
+				sourceId: 'input-1',
+				gainDb: 6,
+				muted: false,
+				solo: true,
+				pan: 0,
+				preampPercent: 398,
+				inserts: [
+					{
+						id: 'input-slot',
+						name: 'iCOMP',
+						path: '',
+						classId: '',
+						enabled: true,
+						bypassed: false,
+						builtinKind: 'compressor',
+					} as never,
+				],
+			},
+		],
+		buses: [
+			{
+				...base.buses[0]!,
+				inserts: [
+					{
+						id: 'bus-slot',
+						name: 'iLIMIT',
+						path: '',
+						classId: '',
+						enabled: true,
+						bypassed: false,
+						builtinKind: 'gain',
+					} as never,
+				],
+			},
+			{
+				id: 'bus-hidden',
+				name: 'HiddenBus',
+				gainDb: 0,
+				muted: false,
+				solo: false,
+				pan: 0,
+				inserts: [
+					{
+						id: 'hidden-bus-slot',
+						name: 'Hidden',
+						path: '',
+						classId: '',
+						enabled: true,
+						bypassed: false,
+						builtinKind: 'eq',
+					} as never,
+				],
+			},
 		],
 		routes: [
 			{id: 'route-mic-master', fromId: 'voice-mic', toId: 'bus-1', enabled: false, gainDb: -60, muted: true, mainOutput: true},
@@ -249,5 +302,38 @@ describe('Gate 2 runtime profile projection', () => {
 			runtime.routes.some((route) => route.fromId === 'input-1' && route.mainOutput),
 		).toBe(false);
 		expect(runtime.routes.find((route) => route.id === 'route-fixed-bus-send')?.gainDb).toBe(-60);
+	});
+});
+
+describe('Gate 3 runtime profile projection', () => {
+	it('wires fixed/additional/Bus chains, Master inserts stay silent', () => {
+		const saved = pollutedProfile();
+		const runtime = projectRuntimeProfile(saved, 3);
+		expect(runtime.voiceFx.vst3Slots.map((slot) => slot.id)).toEqual(['voice-slot']);
+		expect(runtime.voiceFx.bypassed).toBe(false);
+		expect(runtime.strips[1]?.inserts?.map((slot) => slot.id)).toEqual(['input-slot']);
+		expect(runtime.buses).toHaveLength(1);
+		expect(runtime.buses[0]?.inserts?.map((slot) => slot.id)).toEqual(['bus-slot']);
+		// Master meter-only and Discord send (Gate 4) stay inert.
+		expect(runtime.masterInserts).toEqual([]);
+		expect(runtime.settings.masterGainDb).toBe(0);
+		expect(runtime.settings.masterMuted).toBe(false);
+		expect(runtime.discord.gainDb).toBe(0);
+		// Latency compensation and freeze are Gate 3 controls.
+		expect(runtime.settings.latencyCompensationMs).toBe(250);
+		expect(runtime.settings.mixerFrozenInsertEnabled).toEqual({'voice-slot': true});
+		// Saved profile untouched: hidden/Master assignments preserved.
+		expect(saved.masterInserts).toHaveLength(1);
+		expect(saved.buses).toHaveLength(2);
+		expect(saved.buses[1]?.inserts).toHaveLength(1);
+	});
+
+	it('Gate 2 still hides every chain', () => {
+		const runtime = projectRuntimeProfile(pollutedProfile(), 2);
+		expect(runtime.voiceFx.vst3Slots).toEqual([]);
+		expect(runtime.strips[1]?.inserts).toBeUndefined();
+		expect(runtime.buses[0]?.inserts).toBeUndefined();
+		expect(runtime.settings.latencyCompensationMs).toBe(0);
+		expect(runtime.settings.mixerFrozenInsertEnabled).toBeNull();
 	});
 });
