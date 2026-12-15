@@ -1,17 +1,19 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import {describe, expect, it} from 'vitest';
 import {
+	AUDIO_SHARE_OUTPUT_GROUPS,
 	audioShareCandidateLabel,
 	audioShareIsActive,
 	audioShareOutputCandidates,
 	audioShareOutputValue,
+	isAudioShareOutputShareable,
 	parseAudioShareOutput,
 	planRegionShareAudio,
 	toAudioShareOutputSelection,
 } from './AudioShareOutput';
 
 describe('audio share designated output', () => {
-	it('offers output devices, app outputs and IF loopback pairs only', () => {
+	it('offers app outputs and IF loopback pairs only, never output-device loopback', () => {
 		const candidates = audioShareOutputCandidates({
 			capture: [
 				{id: '{if-loop}', name: 'Loopback In 1-2', inputKind: 'asio-loopback', hearsExclusiveDaw: true},
@@ -30,12 +32,12 @@ describe('audio share designated output', () => {
 			],
 		});
 		expect(candidates.map((candidate) => `${candidate.group}:${candidate.id}`)).toEqual([
-			'render-loopback:{spk}',
 			'process-loopback:process:200:DAW.exe',
 			'capture:{if-loop}',
 			'capture:{mix}',
 		]);
-		const app = candidates[1];
+		expect(AUDIO_SHARE_OUTPUT_GROUPS.map(([group]) => group)).toEqual(['process-loopback', 'capture']);
+		const app = candidates[0];
 		expect(app && toAudioShareOutputSelection(app)).toEqual({
 			id: 'process:200:DAW.exe',
 			group: 'process-loopback',
@@ -87,8 +89,8 @@ describe('audio share designated output', () => {
 		expect(parseAudioShareOutput({id: '{if-8ch}', group: 'capture', name: 'IF', channelPairStart: 3})?.channelPairStart).toBe(2);
 	});
 
-	it('is active only when enabled with a designated output (picker and mixer share this state)', () => {
-		const output = {id: '{spk}', group: 'render-loopback', name: 'Speakers'};
+	it('is active only when enabled with a shareable designated output (picker and mixer share this state)', () => {
+		const output = {id: 'process:200:DAW.exe', group: 'process-loopback', name: 'DAW', targetProcessId: 200};
 		expect(audioShareIsActive({audioShareEnabled: true, audioShareOutput: output})).toBe(true);
 		expect(audioShareIsActive({audioShareEnabled: true, audioShareOutput: null})).toBe(false);
 		expect(audioShareIsActive({audioShareEnabled: false, audioShareOutput: output})).toBe(false);
@@ -118,6 +120,16 @@ describe('audio share designated output', () => {
 		// No explicit toggle: follow the running direct-share state.
 		expect(planRegionShareAudio({audioShareEnabled: true, audioShareOutput: app}, null).audioShareEnabled).toBe(true);
 		expect(planRegionShareAudio({audioShareEnabled: false, audioShareOutput: app}, null).audioShareEnabled).toBe(false);
+		// A saved render-loopback designation is undesignated: armed
+	// region audio publishes nothing through it.
+		const render = {id: '{spk}', group: 'render-loopback', name: 'Speakers'};
+		expect(planRegionShareAudio({audioShareEnabled: true, audioShareOutput: render}, true)).toEqual({
+			audioShareEnabled: false,
+			designated: null,
+			includeDisplayAudio: false,
+		});
+		expect(isAudioShareOutputShareable(parseAudioShareOutput(render))).toBe(false);
+		expect(audioShareIsActive({audioShareEnabled: true, audioShareOutput: render})).toBe(false);
 		// Armed without a designated source publishes nothing.
 		expect(planRegionShareAudio({audioShareEnabled: false, audioShareOutput: null}, true)).toEqual({
 			audioShareEnabled: false,
