@@ -10,6 +10,7 @@ import {
 	recordStudioPcmReceipt,
 	recordStudioWorkletStats,
 	setStudioLatencyLogSink,
+	studioLatencyPathForBus,
 } from './LatencyDiagnostics';
 
 const latency = {
@@ -48,6 +49,20 @@ describe('latency diagnostics recording', () => {
 		const mix = getStudioLatencySnapshot().find((entry) => entry.path === 'mix');
 		expect(mix?.pcmIpcMs).toBe(12);
 		expect(mix?.pcmIpcMaxMs).toBe(12);
+	});
+
+	it('Master OUT is bus 1 for publish, Monitor and mic test (no 254/255 paths)', () => {
+		expect(studioLatencyPathForBus(1)).toBe('mix');
+		expect(studioLatencyPathForBus(254)).not.toBe('local-monitor');
+		expect(studioLatencyPathForBus(255)).not.toBe('mic-test');
+		// Local players record their bus-1 receipts under their
+		// own path so playback latency stays separable.
+		recordStudioPcmReceipt(1, 1000, 1009, 'local-monitor');
+		recordStudioPcmReceipt(1, 2000, 2011, 'mic-test');
+		const snapshot = getStudioLatencySnapshot();
+		expect(snapshot.find((entry) => entry.path === 'local-monitor')?.pcmIpcMs).toBe(9);
+		expect(snapshot.find((entry) => entry.path === 'mic-test')?.pcmIpcMs).toBe(11);
+		expect(snapshot.find((entry) => entry.path === 'mix')).toBeUndefined();
 	});
 
 	it('ignores implausible stamps instead of displaying them', () => {
