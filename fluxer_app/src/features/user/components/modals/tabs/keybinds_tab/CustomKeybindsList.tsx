@@ -18,6 +18,7 @@ import {
 	CUSTOM_SHORTCUTS_DESCRIPTOR,
 	SYNC_SHORTCUTS_DESCRIPTOR as SYNC_SHORTCUTS_ACROSS_DEVICES_DESCRIPTOR,
 } from '@app/features/user/utils/UserMessageDescriptors';
+import {isKeybindActionVisible} from '@app/features/voice/studio/StudioSendPolicy';
 import {msg} from '@lingui/core/macro';
 import {Trans, useLingui} from '@lingui/react/macro';
 import {PlusIcon} from '@phosphor-icons/react';
@@ -58,7 +59,13 @@ export const CustomKeybindsList: React.FC<{searchQuery: string}> = observer(({se
 	const {i18n} = useLingui();
 	const allCustomKeybinds = Keybind.getCustomKeybinds();
 	const customKeybinds = useMemo(
-		() => allCustomKeybinds.filter((entry) => !isBuiltinDisableMarker(entry)),
+		() =>
+			allCustomKeybinds.filter((entry) => {
+				if (isBuiltinDisableMarker(entry)) return false;
+				const action = resolveKeybindCommand(entry.action);
+				// Hidden gate assignments stay saved, just not shown.
+				return action == null || isKeybindActionVisible(action);
+			}),
 		[allCustomKeybinds],
 	);
 	const syncAcrossDevices = Keybind.getSyncAcrossDevices();
@@ -74,7 +81,7 @@ export const CustomKeybindsList: React.FC<{searchQuery: string}> = observer(({se
 	}, [customKeybinds, labelByAction, normalized, i18n, i18n.locale]);
 	const conflictLabels = useMemo(
 		() =>
-			findKeybindConflicts(allCustomKeybinds, Keybind.getDefaults(), (action) =>
+			findKeybindConflicts(customKeybinds, Keybind.getDefaults(), (action) =>
 				resolveActionLabel(labelByAction, action) ?? i18n._(UNASSIGNED_2_DESCRIPTOR),
 			),
 		[customKeybinds, labelByAction, i18n],
@@ -91,7 +98,18 @@ export const CustomKeybindsList: React.FC<{searchQuery: string}> = observer(({se
 					primaryText={i18n._(CLEAR_ALL_DESCRIPTOR)}
 					primaryVariant="danger"
 					onPrimary={() => {
-						Keybind.resetCustomKeybinds();
+						// Clear only displayed assignments; hidden
+						// gate assignments are preserved for later.
+						for (const entry of customKeybinds) Keybind.removeCustomKeybind(entry.id);
+						for (const config of Keybind.getDefaults()) {
+							if (
+								isKeybindActionVisible(config.action) &&
+								!config.informationalOnly &&
+								Keybind.hasDefaultAssignment(config.action)
+							) {
+								Keybind.clearKeybindAssignment(config.action);
+							}
+						}
 					}}
 					data-flx="user.keybinds-tab.handle-reset-all.confirm-modal"
 				/>
