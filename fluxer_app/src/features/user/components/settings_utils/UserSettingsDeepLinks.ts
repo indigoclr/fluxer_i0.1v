@@ -57,6 +57,28 @@ function isUserSettingsTabType(value: string | null | undefined): value is UserS
 	);
 }
 
+/**
+ * client_developer_settings has no tab of its own: developer
+ * mode lives in Advanced settings (developer category). Deep
+ * links naming the old tab land there instead of on a blank /
+ * missing tab.
+ */
+export const DEVELOPER_SETTINGS_SECTION_ID = 'advanced-settings-developer';
+
+function resolveDeveloperSettingsAlias(
+	tabType: UserSettingsTabType,
+	sectionId?: string,
+): {tab: UserSettingsTabType; section?: string} {
+	if (tabType !== 'client_developer_settings') return {tab: tabType, section: sectionId};
+	return {
+		tab: 'advanced_settings',
+		section:
+			sectionId && isAdvancedSettingsCategorySectionId(sectionId)
+				? sectionId
+				: DEVELOPER_SETTINGS_SECTION_ID,
+	};
+}
+
 function isUserSettingsSectionTarget(tabType: UserSettingsTabType, sectionId: string): boolean {
 	if (!SAFE_SETTINGS_PARAM_REGEX.test(sectionId)) return false;
 	if (isSectionIdValid(sectionId, tabType)) return true;
@@ -68,16 +90,22 @@ export function getUserSettingsSectionDeepLinkTarget(
 	tabType?: UserSettingsTabType,
 ): {tab: UserSettingsTabType; section: string} | null {
 	if (tabType) {
-		return isUserSettingsSectionTarget(tabType, sectionId) ? {tab: tabType, section: sectionId} : null;
+		if (!isUserSettingsSectionTarget(tabType, sectionId)) return null;
+		const resolved = resolveDeveloperSettingsAlias(tabType, sectionId);
+		return {tab: resolved.tab, section: resolved.section ?? sectionId};
 	}
 	const matchingSections = getAllSectionDefinitions().filter((section) => section.id === sectionId);
 	if (matchingSections.length !== 1) return null;
 	const section = matchingSections[0];
 	if (!section) return null;
-	return {tab: section.tabType, section: section.id};
+	const resolved = resolveDeveloperSettingsAlias(section.tabType, section.id);
+	return {tab: resolved.tab, section: resolved.section ?? section.id};
 }
 
 export function buildUserSettingsDeepLink(tabType: UserSettingsTabType, sectionId?: string): string {
+	const alias = resolveDeveloperSettingsAlias(tabType, sectionId);
+	tabType = alias.tab;
+	sectionId = alias.section;
 	const accountSection = getAccountSectionForNestedTab(tabType) ?? getAccountSectionForLegacySection(sectionId);
 	const shouldUseAccountTab = accountSection !== null || isAccountNestedSettingsTab(tabType);
 	const resolvedTabType = shouldUseAccountTab ? ACCOUNT_SETTINGS_TAB : tabType;
@@ -101,9 +129,13 @@ export function parseUserSettingsDeepLinkPath(path: string): UserSettingsDeepLin
 		if (tab !== 'voice_video' && !isUserSettingsTabType(tab)) return {};
 		const sectionParam = parsed.searchParams.get('section') ?? undefined;
 		const rawSection = sectionParam && sectionParam.trim().length > 0 ? sectionParam : undefined;
-		const accountSection = getAccountSectionForNestedTab(tab === 'voice_video' ? 'studio' : tab) ?? getAccountSectionForLegacySection(rawSection);
-		const resolvedTab = accountSection ? ACCOUNT_SETTINGS_TAB : tab === 'voice_video' ? 'studio' : tab;
-		const section = accountSection ?? rawSection;
+		const alias = resolveDeveloperSettingsAlias(
+			tab === 'voice_video' ? 'studio' : tab,
+			rawSection,
+		);
+		const accountSection = getAccountSectionForNestedTab(alias.tab) ?? getAccountSectionForLegacySection(rawSection);
+		const resolvedTab = accountSection ? ACCOUNT_SETTINGS_TAB : alias.tab;
+		const section = accountSection ?? alias.section;
 		if (section && !isUserSettingsSectionTarget(resolvedTab, section)) return {tab: resolvedTab};
 		return {tab: resolvedTab, section};
 	} catch {
