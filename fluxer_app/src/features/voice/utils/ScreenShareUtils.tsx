@@ -4,6 +4,7 @@ import {handleMediaPermissionBlocked} from '@app/features/permissions/system/com
 import {ScreenRecordingPermissionDeniedError} from '@app/features/permissions/system/utils/ScreenRecordingPermissionDeniedError';
 import {Logger} from '@app/features/platform/utils/AppLogger';
 import * as ModalCommands from '@app/features/ui/commands/ModalCommands';
+import * as ToastCommands from '@app/features/ui/commands/ToastCommands';
 import {modal} from '@app/features/ui/commands/ModalCommands';
 import {ScreenShareFailedModal} from '@app/features/voice/components/alerts/ScreenShareFailedModal';
 import {ScreenShareRollbackIncompleteModal} from '@app/features/voice/components/alerts/ScreenShareRollbackIncompleteModal';
@@ -11,10 +12,22 @@ import {ScreenShareUnsupportedModal} from '@app/features/voice/components/alerts
 import {isScreenShareAudioCaptureError} from '@app/features/voice/utils/ScreenShareAudioCaptureError';
 import {isScreenSharePortalUnavailableError} from '@app/features/voice/utils/ScreenSharePortalUnavailableError';
 import {isScreenShareRollbackIncompleteError} from '@app/features/voice/utils/ScreenShareRollbackIncompleteError';
+import {
+	isScreenShareMutationSupersededError,
+	isScreenShareMutationTimeoutError,
+} from '@app/features/voice/utils/ScreenShareMutation';
 
 const logger = new Logger('ScreenShareUtils');
 const SCREEN_SHARE_ROLLBACK_INCOMPLETE_MODAL_KEY = 'screen-share-rollback-incomplete';
 const SCREEN_SHARE_PORTAL_UNAVAILABLE_MODAL_KEY = 'screen-share-portal-unavailable';
+export function showScreenShareRollbackIncompleteModal(): void {
+	ModalCommands.pushWithKey(
+		modal(() => (
+			<ScreenShareRollbackIncompleteModal data-flx="voice.screen-share-utils.show-screen-share-rollback-incomplete-modal.rollback-incomplete-modal" />
+		)),
+		SCREEN_SHARE_ROLLBACK_INCOMPLETE_MODAL_KEY,
+	);
+}
 export function showScreenSharePortalUnavailableModal(): void {
 	ModalCommands.pushWithKey(
 		modal(() => (
@@ -33,6 +46,13 @@ const isScreenShareUnsupportedError = (error: unknown): boolean => {
 	);
 };
 export const handleScreenShareError = (error: unknown): void => {
+	if (isScreenShareMutationTimeoutError(error) || isScreenShareMutationSupersededError(error)) {
+		// Deadline / superseded failures name their reason instead
+		// of a generic modal or silence.
+		logger.warn('Screen share mutation did not complete', {error});
+		ToastCommands.createToast({type: 'error', children: error.message});
+		return;
+	}
 	if (error instanceof ScreenRecordingPermissionDeniedError) {
 		handleMediaPermissionBlocked('screen');
 		return;
@@ -48,12 +68,7 @@ export const handleScreenShareError = (error: unknown): void => {
 	}
 	if (isScreenShareRollbackIncompleteError(error)) {
 		logger.error('Screen share rollback was incomplete', {errors: error.errors});
-		ModalCommands.pushWithKey(
-			modal(() => (
-				<ScreenShareRollbackIncompleteModal data-flx="voice.screen-share-utils.handle-screen-share-error.rollback-incomplete-modal" />
-			)),
-			SCREEN_SHARE_ROLLBACK_INCOMPLETE_MODAL_KEY,
-		);
+		showScreenShareRollbackIncompleteModal();
 		return;
 	}
 	if (isScreenShareUnsupportedError(error)) {
