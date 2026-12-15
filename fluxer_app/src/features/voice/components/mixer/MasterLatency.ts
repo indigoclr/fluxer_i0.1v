@@ -68,8 +68,8 @@ export interface MasterLatencyLines {
 	rows: Array<MasterLatencyRow>;
 	pluginLine: string;
 	measuredLine: string;
-	/** Narrow-strip variants: same fixed-width digits, shorter
-	 * labels, so the group fits the 6rem master strip without
+	/** Compact variants: same fixed-width digits, shorter
+	 * labels, so the group fits the master strip without
 	 * clipping or jitter. Full text stays in `detail`. */
 	pluginLineCompact: string;
 	measuredLineCompact: string;
