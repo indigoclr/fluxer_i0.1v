@@ -6,6 +6,7 @@ import {
 	FEATURED_CUSTOM_KEYBIND_ACTIONS,
 	UNASSIGNED,
 } from '@app/features/user/components/modals/tabs/keybinds_tab/shared';
+import {isKeybindActionVisible} from '@app/features/voice/studio/StudioSendPolicy';
 import type {I18n, MessageDescriptor} from '@lingui/core';
 import {msg} from '@lingui/core/macro';
 
@@ -107,7 +108,9 @@ export function buildAssignableActionOptions(
 	const options: Array<ActionOption> = [{value: UNASSIGNED, label: i18n._(UNASSIGNED_DESCRIPTOR)}];
 	const includedActions = new Set<KeybindCommand>();
 	const appendAction = (action: KeybindCommand) => {
-		if (includedActions.has(action)) return;
+		// Unwired gate actions are not assignable/displayed;
+		// saved assignments are preserved for their gate.
+		if (!isKeybindActionVisible(action) || includedActions.has(action)) return;
 		const label = labelByAction.get(action) ?? getCustomKeybindActionLabel(i18n, action);
 		if (!label) return;
 		options.push({value: action, label});
