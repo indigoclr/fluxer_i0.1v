@@ -13,9 +13,12 @@
  * device. Unflagged bus-1 frames are publish-only and never
  * start local playback by themselves.
  *
+ * Gate 0 does not display or wire the mixer/Monitor surface,
+ * so flagged Master OUT frames are ignored even if an old
+ * profile has Monitor on; Discord receive (bus 252) remains.
  * Lazy by design: subscribing costs nothing, the AudioContext is
- * created on the first flagged frame (which implies the user
- * switched Monitor on), and it is released after frames stop.
+ * created on the first played frame, and it is released after
+ * frames stop.
  * A suspended context (autoplay policy) retries on the next
  * user gesture instead of claiming to play.
  */
@@ -25,6 +28,7 @@ import {
 	recordStudioPcmReceipt,
 	recordStudioWorkletStats,
 } from '@app/features/voice/studio/LatencyDiagnostics';
+import {isStudioMixerUiVisible} from '@app/features/voice/studio/StudioSendPolicy';
 import {studioRingWorkletSource} from '@app/features/voice/studio/StudioWorkletSource';
 
 /** Master OUT bus: local Monitor playback listens to it itself. */
@@ -209,7 +213,7 @@ function stopPlayer(bus: number): void {
 	void current.context.close().catch(() => undefined);
 }
 
-/** Idempotent: subscribe and play flagged Master OUT frames. */
+/** Idempotent: subscribe for Discord receive and, from Gate 1, Monitor. */
 export function ensureStudioLocalMonitor(): void {
 	if (subscribed) return;
 	try {
@@ -221,7 +225,8 @@ export function ensureStudioLocalMonitor(): void {
 		if (globalPcm == null) return;
 		subscribed = true;
 		globalPcm.subscribe((frame) => {
-			const isMonitorFrame = frame.bus === MASTER_OUT_BUS && frame.localMonitor === true;
+			const isMonitorFrame =
+				isStudioMixerUiVisible() && frame.bus === MASTER_OUT_BUS && frame.localMonitor === true;
 			if (
 				(!isMonitorFrame && frame.bus !== DISCORD_RECEIVE_BUS) ||
 				frame.channels !== 2 ||
