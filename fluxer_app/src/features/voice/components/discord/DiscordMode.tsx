@@ -10,10 +10,14 @@
  * thread creation, diagnostics) under 設定＞操作; the main screen is
  * pure chat (rail/sidebar, selected channel, voice tiles, messages
  * with reactions/embeds, composer, right member list). 「Fluxer」 returns to the normal UI.
- * Gate display scope: mixer entry returns at Gate 1 and Discord
- * voice-send controls/gain at Gate 4; before that they are not
- * rendered at all. Chat, settings, voice join/leave and receive
- * remain displayed because they are wired.
+ * Gate display scope: Gate 4 wires Discord voice send from the
+ * same Master OUT as Fluxer (plus designated-output direct
+ * audio share), so the send controls/gain are displayed; an
+ * engine/Master failure while sending is shown explicitly as
+ * no-send, never a raw-microphone bypass. Chat, settings,
+ * voice join/leave and receive remain displayed because they
+ * are wired, and connection lifecycle never depends on the
+ * audio graph.
  *
  * Notifications are always-on while the app runs: the main process
  * logs the bot into the Gateway when a token is saved (fixed
@@ -44,6 +48,7 @@ import {
 } from '@app/features/voice/components/discord/DiscordChatModel';
 import {DiscordPushToTalkToggle} from '@app/features/voice/components/discord/DiscordPushToTalkToggle';
 import {resolveDiscordVoiceActivation, type DiscordVoiceGesture} from '@app/features/voice/components/discord/DiscordVoiceJoinBehavior';
+import {discordSendUnavailableText} from '@app/features/voice/components/discord/DiscordVoiceSendState';
 import {isStudioMixerOpen, StudioMixerButton} from '@app/features/voice/components/mixer/StudioMixerPanel';
 import {reportPushToTalkGateToStudio} from '@app/features/voice/engine/VoiceAudioControls';
 import {observeDocumentDynamicDisplay} from '@app/features/voice/studio/DynamicDisplayVisibility';
@@ -322,6 +327,12 @@ interface DiscordModeApi {
 	discordAction(action: string, payload: unknown): Promise<DiscordActionResult<Record<string, unknown>>>;
 	discordSetReceiving(enabled: boolean): Promise<DiscordActionResult<DiscordBotStateInfo>>;
 	discordNotifications(): Promise<Array<DiscordNotificationInfo>>;
+	engineStatus?(): Promise<{
+		running?: boolean;
+		ready?: boolean;
+		lastError?: string | null;
+		fixedInputError?: string | null;
+	}>;
 	onDiscordNotification(callback: (notification: DiscordNotificationInfo) => void): () => void;
 }
 
@@ -871,6 +882,10 @@ function DiscordModeScreen() {
 	const [appId, setAppId] = useState('');
 	const [notificationsEnabled, setNotificationsEnabled] = useState(true);
 	const [discordGainDb, setDiscordGainDb] = useState(0);
+	// Gate 4 failure display: while Mix sending is on, an
+	// engine/Master failure is explicit no-send (the Bot stays
+	// connected; recovery resumes the same Master OUT).
+	const [discordSendUnavailable, setDiscordSendUnavailable] = useState<string | null>(null);
 	const profileRef = useRef<StudioProfileLike | null>(null);
 	const gainSaveTimerRef = useRef<number | null>(null);
 	const discordSettingsSaveChainRef = useRef<Promise<boolean>>(Promise.resolve(true));
@@ -1051,10 +1066,12 @@ function DiscordModeScreen() {
 
 	const refreshAll = useCallback(async () => {
 		if (api == null) return;
-		const [status, state] = await Promise.all([
+		const [status, state, engine] = await Promise.all([
 			api.discordStatus().catch(() => null),
 			api.discordState().catch(() => null),
+			api.engineStatus?.().catch(() => null) ?? Promise.resolve(null),
 		]);
+		setDiscordSendUnavailable(discordSendUnavailableText(state?.sending === true, engine));
 		if (status != null) { setHasToken(status.hasToken); setTokenDecryptable(status.decryptable); }
 		if (state != null) setBot(state);
 		if (state?.loggedIn) {
@@ -1067,15 +1084,17 @@ function DiscordModeScreen() {
 		if (!displayVisible) return;
 		void refreshAll();
 		const timer = window.setInterval(() => {
-			void api
-				?.discordState()
-				.then((next) => {
-					// Idle polls return an identical state object shape;
-					// keeping the previous reference avoids re-rendering
-					// the whole screen (lists + history) every 3 s.
-					setBot((prev) => (JSON.stringify(prev) === JSON.stringify(next) ? prev : next));
-				})
-				.catch(() => undefined);
+			void Promise.all([
+				api?.discordState().catch(() => null) ?? Promise.resolve(null),
+				api?.engineStatus?.().catch(() => null) ?? Promise.resolve(null),
+			]).then(([next, engine]) => {
+				if (next != null) setDiscordSendUnavailable(discordSendUnavailableText(next.sending === true, engine));
+				if (next == null) return;
+				// Idle polls return an identical state object shape;
+				// keeping the previous reference avoids re-rendering
+				// the whole screen (lists + history) every 3 s.
+				setBot((prev) => (JSON.stringify(prev) === JSON.stringify(next) ? prev : next));
+			}).catch(() => undefined);
 		}, 3000);
 		return () => window.clearInterval(timer);
 	}, [api, refreshAll, displayVisible]);
@@ -1380,8 +1399,9 @@ function DiscordModeScreen() {
 		void api.discordSetSending(next).then((result) => {
 			if (result.ok) { setBot(result.data ?? null); say(next ? 'Mix音声送信を開始しました。' : 'Mix音声送信を停止しました。'); }
 			else say(result.error ?? '送信切替に失敗しました。', false);
+			void refreshAll();
 		});
-	}, [api, bot?.sending, say]);
+	}, [api, bot?.sending, refreshAll, say]);
 	const toggleReceiving = useCallback(() => {
 		if (api == null) return;
 		void api.discordSetReceiving(!(bot?.receiving ?? false)).then((result) => {
@@ -1815,9 +1835,10 @@ function DiscordModeScreen() {
 						<section className={styles.card} data-flx="discord.mode.voice">
 							<h3 className={styles.cardTitle}>ボイス</h3>
 							<p className={styles.note} role="status">
-								{bot?.voiceStatus === 'connecting' ? 'ボイス接続中…' : bot?.voiceStatus === 'ready' && bot?.voiceChannelId ? `参加中: ${joinedVoiceName}` : bot?.voiceStatus === 'disconnected' ? 'ボイス切断（再接続中）' : selVoice ? `選択中: ${voiceName}（未参加）` : '上のボイス選択から選んでください'} {isDiscordVoiceSendUiVisible() ? `／ Mix送信: ${bot?.sending ? '中' : '停止'} ` : ''}／ 受信:{' '}
+								{bot?.voiceStatus === 'connecting' ? 'ボイス接続中…' : bot?.voiceStatus === 'ready' && bot?.voiceChannelId ? `参加中: ${joinedVoiceName}` : bot?.voiceStatus === 'disconnected' ? 'ボイス切断（再接続中）' : selVoice ? `選択中: ${voiceName}（未参加）` : '上のボイス選択から選んでください'} {isDiscordVoiceSendUiVisible() ? `／ Mix送信: ${discordSendUnavailable != null ? '不可（無送信）' : bot?.sending ? '中' : '停止'} ` : ''}／ 受信:{' '}
 								{bot?.receiving ? `中（${bot.receivedPackets ?? 0} pkt／復号${bot.decodedPackets ?? 0}／欠落${bot.receivedLostPackets ?? 0}（PLC${bot.receivedPlcFrames ?? 0}）／並替${bot.receivedReorderedPackets ?? 0}／遅延破棄${bot.receivedLatePackets ?? 0}／エラー${bot.decodeErrors ?? 0}／ピーク${bot.receivePeakDb ?? -120}dB／再生${bot.receivedPcmBytes ?? 0} bytes）` : '停止'} {isDiscordVoiceSendUiVisible() ? `／ 送信PCM: ${bot?.sentPcmBytes ?? 0} bytes（${bot?.sentFrames ?? 0} frame／ピーク${bot?.sendPeakDb ?? -120}dB／破棄${bot?.droppedSendBytes ?? 0} bytes）` : ''}{bot?.playerStatus ? ` ／ プレイヤー: ${bot.playerStatus}` : ''}{bot?.connectionStatus ? ` ／ 接続: ${bot.connectionStatus}（再接続${bot.rejoinAttempts ?? 0}）` : ''}{bot?.botServerMute || bot?.botSelfMute ? ' ／ Botミュート中' : ''}{bot?.botServerDeaf || bot?.botSelfDeaf ? ' ／ Botスピーカーミュート中' : ''}
 							</p>
+							{discordSendUnavailable ? <p className={styles.error} role="alert" data-flx="discord.mode.send-unavailable">{discordSendUnavailable}</p> : null}
 							{bot?.voiceError ? <p className={styles.error} role="alert" data-flx="discord.mode.voice-error">{bot.voiceError}</p> : null}
 						</section>
 
@@ -2297,6 +2318,9 @@ function DiscordModeScreen() {
 									}, 400);
 								}} data-flx="discord.settings.gain" />
 						</label>
+						)}
+						{isDiscordVoiceSendUiVisible() && (
+							<p className={styles.note}>Master OUT（＋指定出力の音声共有）へDiscord送信時だけ掛かる後段ゲイン。Fluxer送信とマイクテストには掛かりません。</p>
 						)}
 					</section>
 				)}
