@@ -150,6 +150,11 @@ export interface DesktopTroubleshootingSettings {
 	disableModuleUpdates: boolean;
 }
 
+export interface DesktopHttpCacheClearResult {
+	/** Chromium HTTP cache size before clearing; null when unreadable. */
+	cacheSizeBytesBefore: number | null;
+}
+
 export interface SetDesktopTroubleshootingDisableHardwareAccelerationOptions {
 	disable: boolean;
 	restart?: boolean;
