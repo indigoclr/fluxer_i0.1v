@@ -35,7 +35,6 @@ import type {
 	NativeAudioPlaybackDevice,
 	NativeAudioStartOptions,
 	NativeAudioStartResult,
-	NativeScreenCaptureLifecycleMessage,
 	SetDesktopTroubleshootingDisableHardwareAccelerationOptions,
 	SpellcheckBundledDictionary,
 	SpellcheckEngine,
@@ -279,7 +278,6 @@ export interface ElectronAPI {
 	onNotificationClick(callback: (id: string, url?: string | null, accountKey?: string | null) => void): () => void;
 	showNotification(payload: NotificationPayload): Promise<{id: string}>;
 	shouldPlayNotificationSound?(): Promise<boolean>;
-	closeNotification(id: string): void;
 	closeNotifications(ids: Array<string>): void;
 	onSpellcheckStateChanged(callback: (state: SpellcheckState) => void): () => void;
 	onSpellcheckEngineResolved?(callback: (info: SpellcheckResolvedEngineInfo) => void): () => void;
@@ -382,7 +380,6 @@ export interface ElectronAPI {
 	): Promise<AuthenticationResponseJSON>;
 	virtmic?: VirtmicApi;
 	nativeAudio?: NativeAudioApi;
-	nativeScreenCapture?: NativeScreenCaptureApi;
 	capabilities?: DesktopCapabilityManifest;
 	desktopAccounts?: DesktopAccountStorageAPI;
 	desktopStorage?: DesktopStorageAPI;
@@ -441,8 +438,4 @@ export interface NativeAudioApi {
 	stop(captureId: string): Promise<void>;
 	onFrame(callback: (message: NativeAudioFrameMessage) => void): () => void;
 	onEnd(callback: (message: NativeAudioEndMessage) => void): () => void;
-}
-
-export interface NativeScreenCaptureApi {
-	onLifecycleEvent(callback: (message: NativeScreenCaptureLifecycleMessage) => void): () => void;
 }
