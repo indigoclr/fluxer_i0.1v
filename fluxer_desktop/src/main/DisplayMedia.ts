@@ -6,13 +6,16 @@ import {
 	isValidDisplayMediaRequestId,
 	normalizeDesktopSourceTypes,
 } from '@electron/main/DisplayMediaValidation';
-import {isWaylandSession} from '@electron/main/LinuxSession';
+import {
+	resolveWaylandPortalDisplayMedia,
+	WaylandPortalPreferenceSlot,
+	type DisplayMediaPortalSurfacePreference,
+} from '@electron/main/DisplayMediaPortal';
+import {isWaylandCaptureSession, ozoneSelectionFromCommandLine} from '@electron/main/LinuxSession';
 import {startWindowsScreenCaptureGuardForSource} from '@electron/main/WindowsScreenCaptureGuard';
 import {reuseWindowsCaptureItemsForSource} from '@electron/main/WindowsWindowCaptureItemReuse';
-import {BrowserWindow, desktopCapturer, ipcMain, screen} from 'electron';
+import {app, BrowserWindow, desktopCapturer, ipcMain, screen} from 'electron';
 import log from 'electron-log';
-
-type DisplayMediaPortalSurfacePreference = 'window' | 'monitor';
 
 interface PendingDisplayMediaRequest {
 	callback: (streams: Electron.Streams | null) => void;
@@ -30,7 +33,17 @@ const DESKTOP_SOURCE_LIST_ONLY_THUMBNAIL_SIZE = {width: 0, height: 0};
 let displayMediaRequestCounter = 0;
 let latestDesktopSources: Array<Electron.DesktopCapturerSource> = [];
 let latestDesktopSourcesTimestamp = 0;
-let nextWaylandPortalSurfacePreference: DisplayMediaPortalSurfacePreference | null = null;
+const waylandPortalPreference = new WaylandPortalPreferenceSlot();
+
+/**
+ * Portal behaviour follows the effective ozone session (explicit
+ * platform, hint switch and environment hint), not just the
+ * desktop session: an XWayland client must use the explicit
+ * picker, never the portal path that shares the first source.
+ */
+function isWaylandPortalCapture(): boolean {
+	return isWaylandCaptureSession(ozoneSelectionFromCommandLine(app.commandLine));
+}
 let displayMediaHandlersRegistered = false;
 
 function isUsableDesktopSourceDataUrl(value?: string | null): value is string {
@@ -113,55 +126,13 @@ function collectOwnWindowMediaSourceIds(): Set<string> {
 	return ids;
 }
 
-function consumeWaylandPortalSurfacePreference(): DisplayMediaPortalSurfacePreference | null {
-	const preference = nextWaylandPortalSurfacePreference;
-	nextWaylandPortalSurfacePreference = null;
-	return preference;
-}
-
 const DISPLAY_MEDIA_PORTAL_EMPTY_CHANNEL = 'display-media-portal-empty';
-
-type WaylandPortalUnavailableReason = 'empty' | 'error';
-
-type WaylandPortalSourceProvider = (
-	preference: DisplayMediaPortalSurfacePreference | null,
-) => Promise<Array<Electron.DesktopCapturerSource>>;
-
-type WaylandPortalNotifier = (requestId: string, reason: WaylandPortalUnavailableReason) => void;
-
-interface WaylandPortalResolutionContext {
-	requestId: string;
-	preference: DisplayMediaPortalSurfacePreference | null;
-	getSources: WaylandPortalSourceProvider;
-	notifyUnavailable: WaylandPortalNotifier;
-}
 
 async function defaultWaylandPortalSourceProvider(
 	preference: DisplayMediaPortalSurfacePreference | null,
 ): Promise<Array<Electron.DesktopCapturerSource>> {
 	const types: Array<'screen' | 'window'> = preference === 'window' ? ['window'] : ['screen'];
 	return desktopCapturer.getSources({types, thumbnailSize: DESKTOP_SOURCE_LIST_ONLY_THUMBNAIL_SIZE});
-}
-
-async function resolveWaylandPortalDisplayMedia(
-	context: WaylandPortalResolutionContext,
-): Promise<Electron.Streams | null> {
-	const {requestId, preference, getSources, notifyUnavailable} = context;
-	let sources: Array<Electron.DesktopCapturerSource>;
-	try {
-		sources = await getSources(preference);
-	} catch (error) {
-		log.error('[DisplayMedia] xdg-desktop-portal picker failed', {requestId, preference, error});
-		notifyUnavailable(requestId, 'error');
-		return null;
-	}
-	const video = sources[0] ?? null;
-	if (!video) {
-		log.warn('[DisplayMedia] xdg-desktop-portal returned no source', {requestId, preference});
-		notifyUnavailable(requestId, 'empty');
-		return null;
-	}
-	return {video};
 }
 
 export function drainPendingDisplayMediaRequests(reason: string): void {
@@ -208,8 +179,8 @@ export function registerDisplayMediaRequestHandler(session: Electron.Session, we
 			invokeCallback(null);
 			return;
 		}
-		if (isWaylandSession()) {
-			const surfacePreference = consumeWaylandPortalSurfacePreference();
+		if (isWaylandPortalCapture()) {
+			const surfacePreference = waylandPortalPreference.consume();
 			log.info('[DisplayMedia] Wayland session detected; delegating picker to xdg-desktop-portal', {
 				audioRequested,
 				surfacePreference,
@@ -218,6 +189,7 @@ export function registerDisplayMediaRequestHandler(session: Electron.Session, we
 				requestId,
 				preference: surfacePreference,
 				getSources: defaultWaylandPortalSourceProvider,
+				log: (message, detail) => log.warn(message, detail),
 				notifyUnavailable: (id, _reason) => {
 					if (!webContents.isDestroyed()) {
 						webContents.send(DISPLAY_MEDIA_PORTAL_EMPTY_CHANNEL, id);
@@ -271,7 +243,7 @@ export function registerDisplayMediaHandlers(): void {
 				log.warn('[DisplayMedia] Ignoring invalid portal surface preference', {preference});
 				return;
 			}
-			nextWaylandPortalSurfacePreference = preference;
+			waylandPortalPreference.set(preference);
 		},
 	);
 	ipcMain.handle(
@@ -415,10 +387,10 @@ export function registerDisplayMediaHandlers(): void {
 					const sourceCacheAgeMs = Date.now() - latestDesktopSourcesTimestamp;
 					const hasFreshGlobalCache =
 						latestDesktopSources.length > 0 && sourceCacheAgeMs >= 0 && sourceCacheAgeMs <= DESKTOP_SOURCE_CACHE_TTL_MS;
-					if (hasFreshGlobalCache && (process.platform !== 'linux' || !isWaylandSession())) {
+					if (hasFreshGlobalCache && (process.platform !== 'linux' || !isWaylandPortalCapture())) {
 						log.debug('[selectDisplayMediaSource] Request cache miss, using fresh global source cache:', requestId);
 						sources = latestDesktopSources;
-					} else if (process.platform === 'linux' && isWaylandSession()) {
+					} else if (process.platform === 'linux' && isWaylandPortalCapture()) {
 						log.warn(
 							'[selectDisplayMediaSource] Source cache miss on Wayland; cancelling to avoid duplicate portal picker:',
 							requestId,
