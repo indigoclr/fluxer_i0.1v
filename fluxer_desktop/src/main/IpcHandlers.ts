@@ -69,6 +69,7 @@ import {
 import {registerThemeLocalFileHandlers} from '@electron/main/ThemeLocalFiles';
 import {downloadTrackedFile, registerTrackedDownloadsIpcHandlers} from '@electron/main/TrackedDownloads';
 import {
+	clearDesktopHttpCache,
 	relaunchAndExit,
 	setHardwareAccelerationDisabled,
 	setHardwareAccelerationDisabledAndRestart,
@@ -220,6 +221,9 @@ export function registerIpcHandlers(): void {
 			return getLaunchDesktopTroubleshootingSettings();
 		},
 	);
+	ipcMain.handle('desktop-clear-http-cache', async () => {
+		return clearDesktopHttpCache();
+	});
 	ipcMain.on('streaming-priority-acquire', (event) => {
 		acquireStreamingPriority(event.sender);
 	});
