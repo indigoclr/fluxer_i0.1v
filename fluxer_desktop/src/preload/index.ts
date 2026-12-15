@@ -1006,6 +1006,11 @@ contextBridge.exposeInMainWorld('fluxerStudio', {
 		ipcRenderer.on('fluxer-studio:discord-notification', listener as never);
 		return () => ipcRenderer.removeListener('fluxer-studio:discord-notification', listener as never);
 	},
+	onDiscordMessageActivity: (callback: (channelId: unknown) => void) => {
+		const listener = (_event: unknown, channelId: unknown) => callback(channelId);
+		ipcRenderer.on('fluxer-studio:discord-message-activity', listener as never);
+		return () => ipcRenderer.removeListener('fluxer-studio:discord-message-activity', listener as never);
+	},
 	// true = force rescan (discard cache), 'explicit' = rescan
 	// misses/errors/changed only, anything else = cache-authoritative
 	// catalog read (never spawns a scan process).
