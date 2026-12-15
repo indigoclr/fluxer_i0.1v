@@ -59,7 +59,7 @@ export interface StudioEngineSourceLevel {
 	readonly sourceId: string;
 	readonly leftDb: number;
 	readonly rightDb: number;
-	readonly state: 'signal' | 'silent' | 'unrouted' | 'no-input' | 'muted' | 'inactive';
+	readonly state: 'signal' | 'silent' | 'unrouted' | 'no-input' | 'muted' | 'inactive' | 'capture-stalled';
 	readonly clip?: boolean;
 }
 export interface StudioEngineBusLevel {
@@ -108,6 +108,12 @@ export interface StudioEngineLatencyDiagnostics {
 	readonly fixedCaptureFrames?: number;
 	readonly fixedCaptureAgeMs?: number | null;
 	readonly fixedCaptureStalled?: boolean;
+	/** Additional-input capture proof, same counters; the
+	 * stalled latch only ever sets for an endpoint selection
+	 * (monitor / app-output frame absence is idle silence). */
+	readonly additionalCaptureFrames?: number;
+	readonly additionalCaptureAgeMs?: number | null;
+	readonly additionalCaptureStalled?: boolean;
 	/** Direct-share capture proof counters (diagnostics). */
 	readonly shareCaptureFrames?: number;
 	readonly shareCaptureAgeMs?: number | null;
@@ -149,9 +155,12 @@ export interface StudioEngineSilenceWarning {
 	readonly source: string;
 	readonly silent: boolean;
 	readonly message: string;
-	/** Fixed-track fault kind: capture-stalled (frames stopped,
-	 * distinct from silent samples) / capture-missing /
-	 * recovered. Absent for plain silence warnings. */
+	/** Capture fault kind: capture-stalled (frames stopped,
+	 * distinct from silent samples; fixed track = Master
+	 * no-send, additional endpoint = that strip only) /
+	 * capture-missing / recovered / capture-stalled-cleared
+	 * (display gate change, not a frame recovery). Absent for
+	 * plain silence warnings. */
 	readonly kind?: string;
 	readonly framesCaptured?: number;
 	readonly lastFrameAgeMs?: number | null;
@@ -335,6 +344,23 @@ const STARTUP_TIMEOUT_MS = 15000;
  * wedged audio loop; kill + restart instead of silent dead air.
  */
 const PCM_WATCHDOG_MS = 5000;
+/**
+ * Deadline for one editor-open attempt to produce
+ * editor-opened / editor-failed. This is the single owner of
+ * the deadline (native mirrors the value as
+ * EDITOR_OPEN_TIMEOUT_SECS in vst3.rs): neither platform
+ * editor path had one (Windows only had the state-capture
+ * watchdog), so a hung vendor createView/attached left the
+ * slot "opening" forever. On expiry a named editor-failed
+ * (stage=editor-open-timeout) is surfaced, the pending claim
+ * is cleared so the user can retry, and the engine stays held
+ * for that slot: vendor GUI creation cannot be killed
+ * in-process and an authorization popup must never be timed
+ * out on the user, so a late editor-opened still recovers.
+ * Audio/call never stop for an editor hang; a timeout is
+ * never a blacklist strike.
+ */
+const EDITOR_OPEN_TIMEOUT_MS = 30000;
 
 export interface StudioEngineOptions {
 	/** Test seam; production uses STARTUP_TIMEOUT_MS. */
@@ -343,6 +369,8 @@ export interface StudioEngineOptions {
 	readonly pcmWatchdogMs?: number;
 	/** Test seam; production grace is fixed at 10 s (not a setting). */
 	readonly powerGraceMs?: number;
+	/** Test seam; production uses EDITOR_OPEN_TIMEOUT_MS. */
+	readonly editorOpenTimeoutMs?: number;
 }
 
 export const ENGINE_NOT_FOUND_ERROR =
@@ -496,7 +524,7 @@ export function parseEngineEvent(line: string): StudioEngineEvent | null {
 				...(typeof raw.engineProcessMsMax === 'number' && Number.isFinite(raw.engineProcessMsMax) ? {engineProcessMsMax: raw.engineProcessMsMax} : {}),
 				...(Array.isArray(raw.sources) ? {sources: raw.sources.filter(isRecord).map((e) => ({
 					sourceId: str(e.sourceId), leftDb: num(e.leftDb), rightDb: num(e.rightDb),
-					state: (['signal','silent','unrouted','no-input','muted','inactive'].includes(str(e.state)) ? str(e.state) : 'silent') as StudioEngineSourceLevel['state'], clip: e.clip === true,
+					state: (['signal','silent','unrouted','no-input','muted','inactive','capture-stalled'].includes(str(e.state)) ? str(e.state) : 'silent') as StudioEngineSourceLevel['state'], clip: e.clip === true,
 				}))} : {}),
 				...(Array.isArray(raw.buses) ? {buses: raw.buses.filter(isRecord).map((e) => ({
 					busId: str(e.busId), leftDb: num(e.leftDb), rightDb: num(e.rightDb), clip: e.clip === true,
@@ -611,6 +639,18 @@ export function parseEngineEvent(line: string): StudioEngineEvent | null {
 					: {}),
 				...(typeof raw.fixedCaptureStalled === 'boolean'
 					? {fixedCaptureStalled: raw.fixedCaptureStalled}
+					: {}),
+				...(typeof raw.additionalCaptureFrames === 'number' &&
+				Number.isFinite(raw.additionalCaptureFrames)
+					? {additionalCaptureFrames: raw.additionalCaptureFrames}
+					: {}),
+				...(raw.additionalCaptureAgeMs === null ||
+				(typeof raw.additionalCaptureAgeMs === 'number' &&
+					Number.isFinite(raw.additionalCaptureAgeMs))
+					? {additionalCaptureAgeMs: raw.additionalCaptureAgeMs as number | null}
+					: {}),
+				...(typeof raw.additionalCaptureStalled === 'boolean'
+					? {additionalCaptureStalled: raw.additionalCaptureStalled}
 					: {}),
 				...(typeof raw.shareCaptureFrames === 'number' &&
 				Number.isFinite(raw.shareCaptureFrames)
@@ -854,9 +894,20 @@ export class StudioEngine {
 	private openEditorSlotIds = new Set<string>();
 	/** Editor opens queued for the next engine process (stopping/restart). */
 	private pendingEditorSlotIds = new Set<string>();
+	/** Per-slot editor-open deadline timers (see EDITOR_OPEN_TIMEOUT_MS). */
+	private editorOpenTimers = new Map<string, NodeJS.Timeout>();
+	/**
+	 * Slots whose editor-open attempt timed out while creation
+	 * may still be running in the engine. They hold the engine
+	 * (a late editor-opened / editor-failed / editor-closed or
+	 * an explicit close releases the hold) so an idle shutdown
+	 * never kills a vendor authorization popup mid-wait.
+	 */
+	private timedOutEditorSlotIds = new Set<string>();
 	private readonly startupTimeoutMs: number;
 	private readonly pcmWatchdogMs: number;
 	private readonly powerGraceMs: number;
+	private readonly editorOpenTimeoutMs: number;
 
 	private stderrBuffer = '';
 	private pcmBuffer: Buffer = Buffer.alloc(0);
@@ -942,13 +993,17 @@ export class StudioEngine {
 		this.startupTimeoutMs = options.startupTimeoutMs ?? STARTUP_TIMEOUT_MS;
 		this.pcmWatchdogMs = options.pcmWatchdogMs ?? PCM_WATCHDOG_MS;
 		this.powerGraceMs = options.powerGraceMs ?? 10000;
+		this.editorOpenTimeoutMs = options.editorOpenTimeoutMs ?? EDITOR_OPEN_TIMEOUT_MS;
 	}
 
 	/** Activity, an open editor, or a queued editor all demand the engine. */
 	private wantsEngine(): boolean {
 		return (
 			!this.teardownRequested &&
-			(this.desiredRunning || this.openEditorSlotIds.size > 0 || this.pendingEditorSlotIds.size > 0)
+			(this.desiredRunning ||
+				this.openEditorSlotIds.size > 0 ||
+				this.pendingEditorSlotIds.size > 0 ||
+				this.timedOutEditorSlotIds.size > 0)
 		);
 	}
 
@@ -1079,7 +1134,11 @@ export class StudioEngine {
 			this.sendActivity();
 			// An open editor holds the engine indefinitely; the
 			// editor-closed event schedules the idle shutdown.
-			if (this.openEditorSlotIds.size === 0 && this.pendingEditorSlotIds.size === 0) {
+			if (
+				this.openEditorSlotIds.size === 0 &&
+				this.pendingEditorSlotIds.size === 0 &&
+				this.timedOutEditorSlotIds.size === 0
+			) {
 				const holdRemaining = Math.max(0, this.editorHoldUntilMs - Date.now());
 				this.scheduleShutdown(Math.max(0, this.powerGraceMs, holdRemaining));
 			}
@@ -1205,6 +1264,8 @@ export class StudioEngine {
 	/** Close one editor popup; other popups stay open. */
 	public closeEditor(slotId: string): {ok: boolean; error: string | null} {
 		this.pendingEditorSlotIds.delete(slotId);
+		this.clearEditorOpenTimer(slotId);
+		this.timedOutEditorSlotIds.delete(slotId);
 		if (this.child == null) {
 			this.openEditorSlotIds.delete(slotId);
 			return {ok: true, error: null};
@@ -1216,7 +1277,7 @@ export class StudioEngine {
 		return {ok: true, error: null};
 	}
 
-	private sendOpenEditor(slotId: string): void {
+	private sendOpenEditor(slotId: string, restartDeadline = false): void {
 		const position = this.profile?.settings.pluginEditorPositions?.[slotId];
 		this.send({
 			type: 'open-editor',
@@ -1224,6 +1285,53 @@ export class StudioEngine {
 			alwaysOnTop: this.profile?.settings.pluginEditorAlwaysOnTop === true,
 			...(position != null ? {x: position.x, y: position.y} : {}),
 		});
+		this.armEditorOpenDeadline(slotId, restartDeadline);
+	}
+
+	/**
+	 * Arm the editor-open deadline for a request just sent to
+	 * the engine. A repeat click while an attempt is already
+	 * in flight does not extend the deadline (the first send
+	 * owns it); a replay on a fresh engine process restarts
+	 * it. Queued requests (stopping/restart backoff) arm only
+	 * when actually sent.
+	 */
+	private armEditorOpenDeadline(slotId: string, restart: boolean): void {
+		if (this.editorOpenTimers.has(slotId) && !restart) return;
+		this.clearEditorOpenTimer(slotId);
+		const timer = setTimeout(() => {
+			this.editorOpenTimers.delete(slotId);
+			if (!this.pendingEditorSlotIds.has(slotId)) return;
+			// Named failure through the same event path as a
+			// native editor-failed: status, mixer ! badge and
+			// pending/opening state all update, and the user
+			// can retry. Creation may still complete late
+			// (authorization popup); editor-opened recovers.
+			this.applyEngineEvent({
+				type: 'editor-failed',
+				slotId,
+				stage: 'editor-open-timeout',
+				message:
+					`editor failed (stage=editor-open-timeout): エディタ作成が` +
+					`${Math.round(this.editorOpenTimeoutMs / 1000)}秒以内に完了しませんでした。` +
+					'認証ポップアップ待ちの場合は完了後に開きます。' +
+					'音声・通話は継続しています。もう一度開く操作で再試行できます。',
+			});
+		}, this.editorOpenTimeoutMs);
+		timer.unref?.();
+		this.editorOpenTimers.set(slotId, timer);
+	}
+
+	private clearEditorOpenTimer(slotId: string): void {
+		const timer = this.editorOpenTimers.get(slotId);
+		if (timer != null) clearTimeout(timer);
+		this.editorOpenTimers.delete(slotId);
+	}
+
+	private clearAllEditorOpenDeadlines(): void {
+		for (const timer of this.editorOpenTimers.values()) clearTimeout(timer);
+		this.editorOpenTimers.clear();
+		this.timedOutEditorSlotIds.clear();
 	}
 	/** Apply always-on-top to all open popups immediately. */
 	public setEditorAlwaysOnTop(alwaysOnTop: boolean): void {
@@ -1239,6 +1347,7 @@ export class StudioEngine {
 		this.teardownRequested = true;
 		this.openEditorSlotIds.clear();
 		this.pendingEditorSlotIds.clear();
+		this.clearAllEditorOpenDeadlines();
 		this.clearShutdownTimer();
 		this.clearRestartTimer();
 		this.stopChild();
@@ -1536,7 +1645,7 @@ export class StudioEngine {
 		// were open when it died: their windows died with it.
 		for (const slotId of new Set([...this.openEditorSlotIds, ...this.pendingEditorSlotIds])) {
 			this.pendingEditorSlotIds.add(slotId);
-			this.sendOpenEditor(slotId);
+			this.sendOpenEditor(slotId, true);
 		}
 		this.armStartupTimer(child);
 		this.armPcmWatchdog(child);
@@ -1633,6 +1742,7 @@ export class StudioEngine {
 			logger.warn('Studio engine restart budget exhausted');
 			this.openEditorSlotIds.clear();
 			this.pendingEditorSlotIds.clear();
+			this.clearAllEditorOpenDeadlines();
 			return;
 		}
 		this.restartCount += 1;
@@ -1672,6 +1782,7 @@ export class StudioEngine {
 		this.startupTimer = null;
 		if (this.pcmWatchdogTimer != null) clearInterval(this.pcmWatchdogTimer);
 		this.pcmWatchdogTimer = null;
+		this.clearAllEditorOpenDeadlines();
 		if (this.stoppingChild === child) this.stoppingChild = null;
 		const killReason = this.killReason;
 		this.killReason = null;
@@ -1756,6 +1867,10 @@ export class StudioEngine {
 			logger.debug('Studio engine log', {line});
 			return;
 		}
+		this.applyEngineEvent(event);
+	}
+
+	private applyEngineEvent(event: StudioEngineEvent): void {
 		switch (event.type) {
 			case 'ready': {
 				this.ready = true;
@@ -1905,6 +2020,15 @@ export class StudioEngine {
 					...(event.fixedCaptureStalled != null
 						? {fixedCaptureStalled: event.fixedCaptureStalled}
 						: {}),
+					...(event.additionalCaptureFrames != null
+						? {additionalCaptureFrames: event.additionalCaptureFrames}
+						: {}),
+					...(event.additionalCaptureAgeMs !== undefined
+						? {additionalCaptureAgeMs: event.additionalCaptureAgeMs}
+						: {}),
+					...(event.additionalCaptureStalled != null
+						? {additionalCaptureStalled: event.additionalCaptureStalled}
+						: {}),
 					...(event.shareCaptureFrames != null
 						? {shareCaptureFrames: event.shareCaptureFrames}
 						: {}),
@@ -1939,6 +2063,9 @@ export class StudioEngine {
 						fixedCaptureFrames: event.fixedCaptureFrames ?? null,
 						fixedCaptureAgeMs: event.fixedCaptureAgeMs ?? null,
 						fixedCaptureStalled: event.fixedCaptureStalled ?? null,
+						additionalCaptureFrames: event.additionalCaptureFrames ?? null,
+						additionalCaptureAgeMs: event.additionalCaptureAgeMs ?? null,
+						additionalCaptureStalled: event.additionalCaptureStalled ?? null,
 						shareCaptureFrames: event.shareCaptureFrames ?? null,
 						shareCaptureAgeMs: event.shareCaptureAgeMs ?? null,
 						suppressedPeakDb: event.suppressedPeakDb ?? null,
@@ -2020,6 +2147,8 @@ export class StudioEngine {
 				// minutes. editor-closed releases the hold.
 				this.pendingEditorSlotIds.delete(event.slotId);
 				this.editorOpeningSlotIds.delete(event.slotId);
+				this.clearEditorOpenTimer(event.slotId);
+				this.timedOutEditorSlotIds.delete(event.slotId);
 				this.openEditorSlotIds.add(event.slotId);
 				this.editorHoldUntilMs = Date.now() + EDITOR_HOLD_MIN_MS;
 				this.clearShutdownTimer();
@@ -2028,6 +2157,8 @@ export class StudioEngine {
 				this.openEditorSlotIds.delete(event.slotId);
 				this.editorOpeningSlotIds.delete(event.slotId);
 				this.pendingEditorSlotIds.delete(event.slotId);
+				this.clearEditorOpenTimer(event.slotId);
+				this.timedOutEditorSlotIds.delete(event.slotId);
 				if (!this.wantsEngine() && this.child != null) {
 					this.scheduleShutdown(this.powerGraceMs);
 				}
@@ -2038,7 +2169,19 @@ export class StudioEngine {
 				// Not retried automatically (no popup loop); the user
 				// reopens explicitly.
 				this.pendingEditorSlotIds.delete(event.slotId);
-				this.editorOpeningSlotIds.delete(event.slotId);
+				this.clearEditorOpenTimer(event.slotId);
+				if (event.stage === 'editor-open-timeout') {
+					// Creation may still be running (vendor
+					// popup): keep the opening breadcrumb for
+					// crash attribution and hold the engine
+					// until a late opened/failed/closed or an
+					// explicit close. The pending claim is
+					// cleared above, so retry is possible.
+					this.timedOutEditorSlotIds.add(event.slotId);
+				} else {
+					this.editorOpeningSlotIds.delete(event.slotId);
+					this.timedOutEditorSlotIds.delete(event.slotId);
+				}
 				this.lastError = event.message;
 				this.lastErrorSource = event.slotId;
 				logger.warn('Studio plugin editor failed', {slotId: event.slotId, stage: event.stage, message: event.message});
