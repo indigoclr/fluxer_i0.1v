@@ -61,10 +61,11 @@ impl LoadedPlugin {
         }
         #[cfg(target_os = "linux")]
         {
-            // Linux editor: X11 window; always-on-top/position are
-            // not yet applied by the X11 host (documented gap).
-            let _ = (always_on_top, position);
-            self.inner.open_editor()
+            // Linux editor: X11 window; always-on-top is applied
+            // via EWMH _NET_WM_STATE_ABOVE and the remembered
+            // position via the initial window geometry, matching
+            // the Windows editor (see vst3_linux.rs).
+            self.inner.open_editor(always_on_top, position)
         }
         #[cfg(not(any(windows, target_os = "linux")))]
         {
@@ -108,9 +109,9 @@ impl LoadedPlugin {
         self.inner.request_state_capture();
     }
     pub fn set_always_on_top(&mut self, always_on_top: bool) {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         self.inner.set_always_on_top(always_on_top);
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "linux")))]
         let _ = always_on_top;
     }
 }
@@ -166,15 +167,24 @@ pub const STATE_CAPTURE_TIMEOUT_SECS: u64 = 5;
 
 #[derive(Default)]
 pub struct StateCaptureGate {
-    state: std::sync::Mutex<(bool, bool, u64)>, // in_flight, pending, generation
+    // in_flight, pending, generation, closed (teardown done:
+    // no capture may start, and a queued capture job must not
+    // run against a terminated component or arm a watchdog
+    // that later reports a phantom timeout).
+    state: std::sync::Mutex<(bool, bool, u64, bool)>,
 }
 
 impl StateCaptureGate {
     /// Some(generation) when the caller should run a capture now;
     /// None when one is already in flight (a pending recapture is
-    /// remembered so the latest edit still gets captured).
+    /// remembered so the latest edit still gets captured) or the
+    /// gate is closed by teardown (no pending is remembered:
+    /// there is nothing left to capture from).
     pub fn begin(&self) -> Option<u64> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.3 {
+            return None;
+        }
         if state.0 {
             state.1 = true;
             return None;
@@ -183,6 +193,19 @@ impl StateCaptureGate {
         state.2 += 1;
         Some(state.2)
     }
+    /// Close the gate at teardown, after the final capture.
+    /// In-flight state is left for its owner to finish; pending
+    /// recaptures are dropped.
+    pub fn close(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.3 = true;
+        state.1 = false;
+    }
+    #[cfg(test)]
+    pub fn is_closed(&self) -> bool {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.3
+    }
     /// Finish `generation`; Some(next) when a pending recapture
     /// should run immediately on the same UI thread.
     pub fn finish(&self, generation: u64) -> Option<u64> {
@@ -190,11 +213,12 @@ impl StateCaptureGate {
         if !state.0 || state.2 != generation {
             return None;
         }
-        if state.1 {
+        if state.1 && !state.3 {
             state.1 = false;
             state.2 += 1;
             return Some(state.2);
         }
+        state.1 = false;
         state.0 = false;
         None
     }
@@ -541,6 +565,17 @@ mod tests {
         assert!(!gate.is_current(next));
         // Stale finish is a no-op.
         assert_eq!(gate.finish(first), None);
+        // Teardown closes the gate: no new capture starts, no
+        // pending recapture is remembered, and a pending one
+        // recorded before close is dropped at finish.
+        let gate = StateCaptureGate::default();
+        let first = gate.begin().expect("capture runs");
+        assert_eq!(gate.begin(), None); // pending
+        gate.close();
+        assert!(gate.is_closed());
+        assert_eq!(gate.finish(first), None);
+        assert_eq!(gate.begin(), None);
+        assert!(!gate.is_current(first));
     }
 
     #[test]
