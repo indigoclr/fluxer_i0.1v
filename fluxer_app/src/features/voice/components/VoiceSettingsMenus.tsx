@@ -34,7 +34,8 @@ import {isActiveVoiceChannelP2p} from '@app/features/voice/state/ChannelP2pStatu
 import VoiceCallLayout from '@app/features/voice/state/VoiceCallLayout';
 import VoicePrompts from '@app/features/voice/state/VoicePrompts';
 import VoiceSettings from '@app/features/voice/state/VoiceSettings';
-import {syncStandardMicToStudio} from '@app/features/voice/studio/MicDeviceSync';
+import {getStandardMicSyncState, onStandardMicSyncChange, verifyStandardMicSync} from '@app/features/voice/studio/MicDeviceSync';
+import {useFixedTrackInputVolume} from '@app/features/voice/studio/FixedInputVolume';
 import {isStandardInputVolumeUiVisible} from '@app/features/voice/studio/StudioSendPolicy';
 import {hasDeviceLabels, resolveEffectiveDeviceId} from '@app/features/voice/utils/VoiceDeviceManager';
 import {
@@ -130,8 +131,7 @@ const VoiceAudioDeviceSubmenu: React.FC<VoiceAudioDeviceSubmenuProps> = observer
 			VoiceSettingsCommands.update({inputDeviceId: deviceId});
 			// Keep the studio (WASAPI) mic in sync by name; ambiguous
 			// same-name devices are left unchanged (badge in settings).
-			const label = devices.find((device) => device.deviceId === deviceId)?.label;
-			if (label) void syncStandardMicToStudio(label).catch(() => undefined);
+			void verifyStandardMicSync().catch(() => undefined);
 			return;
 		}
 		VoiceSettingsCommands.update({outputDeviceId: deviceId});
@@ -247,15 +247,30 @@ const VoiceInputLevelItem: React.FC = () => {
 
 const VoiceInputVolumeItems: React.FC = observer(() => {
 	const {i18n} = useLingui();
+	const fixedInputVolume = useFixedTrackInputVolume();
+	const [micSyncMessage, setMicSyncMessage] = useState<string | null>(
+		() => getStandardMicSyncState().message,
+	);
+	useEffect(
+		() => onStandardMicSyncChange((state) => setMicSyncMessage(state.message)),
+		[],
+	);
 	return (
 		<>
-			{isStandardInputVolumeUiVisible() && (
+			{micSyncMessage && (
+				<div className={styles.inputLevelItem} role="alert" data-flx="voice.voice-settings-menus.mic-sync-warning">
+					<div className={styles.inputLevelLabel} data-flx="voice.voice-settings-menus.mic-sync-warning-text">
+						{micSyncMessage}
+					</div>
+				</div>
+			)}
+			{isStandardInputVolumeUiVisible() && fixedInputVolume.sliderPercent != null && (
 			<MenuItemSlider
 				label={i18n._(VOICE_INPUT_VOLUME_DESCRIPTOR)}
-				value={VoiceSettings.inputVolume}
+				value={fixedInputVolume.sliderPercent}
 				minValue={0}
 				maxValue={VOICE_VOLUME_MAX_PERCENT}
-				onChange={(value) => VoiceSettingsCommands.update({inputVolume: value})}
+				onChange={(value) => fixedInputVolume.setSliderPercent(value)}
 				onFormat={(value) => formatRoundedPercentage(getFormattingLocale(), value)}
 				data-flx="voice.voice-settings-menus.input-volume"
 			/>
