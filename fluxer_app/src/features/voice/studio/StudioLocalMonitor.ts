@@ -29,6 +29,7 @@ import {
 	recordStudioWorkletStats,
 } from '@app/features/voice/studio/LatencyDiagnostics';
 import {isStudioMixerUiVisible} from '@app/features/voice/studio/StudioSendPolicy';
+import {resolveStoredOutputSinkId, routeOutputToSink} from '@app/features/voice/utils/OutputSinkRouting';
 import {boostedVoiceVolumePercentToTrackVolume} from '@app/features/voice/utils/VoiceVolumeUtils';
 import {studioRingWorkletSource} from '@app/features/voice/studio/StudioWorkletSource';
 
@@ -44,6 +45,60 @@ export const DISCORD_RECEIVE_BUS = 252;
  * severely choppy while send was smooth. 120 ms absorbs those
  * stalls; the added latency is the stability-first trade. */
 export const DISCORD_RECEIVE_JITTER_MS = 120;
+
+/** Discord receive playback proof report to main: cumulative
+ * 20 ms frames posted to the worklet sink, AudioContext state,
+ * and start failures. Main claims 'proven' only from this —
+ * PCM arriving over IPC is not playback. Reports are throttled
+ * (frames arrive every 20 ms; proof needs ~2/s) except errors
+ * and state changes, which report immediately. */
+export const DISCORD_RECEIVE_REPORT_INTERVAL_MS = 500;
+export function discordReceiveReportDue(
+	lastReportAtMs: number,
+	nowMs: number,
+	force: boolean,
+): boolean {
+	return force || nowMs - lastReportAtMs >= DISCORD_RECEIVE_REPORT_INTERVAL_MS;
+}
+let discordReceiveSinkFrames = 0;
+let discordReceiveLastReportAtMs = 0;
+let discordReceiveLastContextState: string | null = null;
+function reportDiscordReceivePlayback(
+	contextState: string | null,
+	error: string | null,
+	force = false,
+): void {
+	const nowMs = Date.now();
+	const stateChanged = contextState !== discordReceiveLastContextState;
+	if (!discordReceiveReportDue(discordReceiveLastReportAtMs, nowMs, force || error != null || stateChanged)) {
+		return;
+	}
+	discordReceiveLastReportAtMs = nowMs;
+	discordReceiveLastContextState = contextState;
+	try {
+		const api = (
+			window as unknown as {
+				fluxerStudio?: {discordReceivePlaybackReport?: (report: unknown) => void};
+			}
+		).fluxerStudio;
+		api?.discordReceivePlaybackReport?.({
+			frames: discordReceiveSinkFrames,
+			contextState,
+			error,
+		});
+	} catch {
+		// Bridge absent (web): main keeps proof unproven, honestly.
+	}
+}
+/** Count one chunk posted to the Discord receive worklet sink. */
+export function noteDiscordReceiveSinkChunk(samples: Float32Array, contextState: string): void {
+	// Interleaved stereo: 960 samples/channel = one 20 ms frame.
+	discordReceiveSinkFrames += Math.max(1, Math.round(samples.length / 2 / 960));
+	reportDiscordReceivePlayback(contextState, null);
+}
+export function discordReceiveSinkFrameCount(): number {
+	return discordReceiveSinkFrames;
+}
 
 interface StudioPcmFrame {
 	bus: number;
@@ -62,8 +117,18 @@ const WORKLET_SOURCE = studioRingWorkletSource({
 });
 
 interface Player {
-	/** Standard playback device this player renders on. */
+	/** Effective sink this player renders on ('' = default
+	 * route, including a stale selection's fallback). */
 	sinkId: string;
+	/** Effective sink resolved from the stored selection at
+	 * start, before any missing-device fallback. While it
+	 * differs from sinkId the device vanished mid-start and
+	 * playback is on the default route; the poll must not
+	 * restart-flap against the still-listed device, but once
+	 * enumeration agrees it is gone (next resolves to '') the
+	 * request is dropped so a later reconnect restarts onto
+	 * the stored device by itself. */
+	requestedSinkId: string;
 	context: AudioContext;
 	node: AudioWorkletNode;
 	/** Standard output volume + speaker-mute (deafen) gain: Discord
@@ -101,11 +166,19 @@ function busState(bus: number): BusPlayer {
 	return state;
 }
 
+/**
+ * Effective playback sink for the stored standard output
+ * selection. A stale selection (device unplugged) resolves
+ * to the default route '' here — the stored id is preserved
+ * and the selectors show the not-detected notice — instead
+ * of starting Discord receive / Monitor on a sink that
+ * cannot sound. Reconnecting resolves back to the stored id,
+ * which the player poll turns into a restart onto it.
+ */
 async function selectedOutputDeviceId(): Promise<string> {
 	try {
 		const {default: VoiceSettings} = await import('@app/features/voice/state/VoiceSettings');
-		const id = VoiceSettings.getOutputDeviceId();
-		return id === 'default' ? '' : id;
+		return await resolveStoredOutputSinkId(VoiceSettings.getOutputDeviceId());
 	} catch {
 		return '';
 	}
@@ -206,10 +279,200 @@ export function setMicTestMonitorActive(active: boolean): void {
 	const wasActive = micTestMonitorCount > 0;
 	micTestMonitorCount = Math.max(0, micTestMonitorCount + (active ? 1 : -1));
 	if (!wasActive && micTestMonitorCount > 0) stopPlayer(MASTER_OUT_BUS);
+	if (wasActive && micTestMonitorCount === 0 && monitorWanted) {
+		// Monitor resumes after mic-test suppression: prove it
+		// fresh instead of instantly stalling on the old frame.
+		resetMonitorEpisode(Date.now());
+	}
+	if (monitorWanted) publishStudioMonitorProof(Date.now());
 }
 
 export function isMicTestMonitorActive(): boolean {
 	return micTestMonitorCount > 0;
+}
+
+/**
+ * Monitor playback proof: Monitor listens to Master OUT
+ * itself, so its failure modes are frame absence (engine /
+ * flag stopped), a non-running AudioContext, and a worklet
+ * that stopped rendering. All three were silent before: the
+ * player idle-stopped after 3 s and start failures were
+ * console-only. Wanted intent is registered by the mixer
+ * panel from the profile Monitor switch (a flagged frame
+ * also implies it); mic-test suppression is a named state,
+ * not a failure. Recovery is fresh frames + running context
+ * + rendered worklet stats again.
+ */
+export type StudioMonitorMode =
+	| 'inactive'
+	| 'proving'
+	| 'playing'
+	| 'stalled'
+	| 'failed'
+	| 'suppressed';
+
+export interface StudioMonitorState {
+	readonly mode: StudioMonitorMode;
+	readonly reason: string;
+	readonly lastFrameAtMs: number;
+	readonly framesReceived: number;
+	readonly contextState: string | null;
+}
+
+export const STUDIO_MONITOR_FRAME_STALL_MS = 1_500;
+export const STUDIO_MONITOR_PROOF_TIMEOUT_MS = 2_500;
+export const STUDIO_MONITOR_RENDER_STALL_MS = 3_000;
+
+export interface StudioMonitorProofInput {
+	readonly wanted: boolean;
+	readonly micTestActive: boolean;
+	readonly frameAgeMs: number | null;
+	readonly contextState: string | null;
+	readonly renderedAgeMs: number | null;
+	readonly provingAgeMs: number;
+	readonly episodeAgeMs: number;
+}
+
+/** Pure Monitor proof decision (exported for tests). */
+export function evaluateStudioMonitorProof(
+	input: StudioMonitorProofInput,
+): {mode: StudioMonitorMode; reason: string} {
+	if (!input.wanted) return {mode: 'inactive', reason: 'monitor-off'};
+	if (input.micTestActive) return {mode: 'suppressed', reason: 'mic-test-active'};
+	if (input.frameAgeMs != null && input.frameAgeMs > STUDIO_MONITOR_FRAME_STALL_MS) {
+		return {mode: 'stalled', reason: 'monitor-pcm-stopped'};
+	}
+	if (input.frameAgeMs == null) {
+		return input.provingAgeMs > STUDIO_MONITOR_PROOF_TIMEOUT_MS
+			? {mode: 'failed', reason: 'monitor-pcm-timeout'}
+			: {mode: 'proving', reason: 'monitor-pcm-waiting'};
+	}
+	if (input.contextState !== 'running') {
+		return input.provingAgeMs > STUDIO_MONITOR_PROOF_TIMEOUT_MS
+			? {mode: 'failed', reason: 'monitor-context-not-running'}
+			: {mode: 'proving', reason: 'monitor-context-starting'};
+	}
+	if (
+		input.renderedAgeMs != null &&
+		input.renderedAgeMs > STUDIO_MONITOR_RENDER_STALL_MS
+	) {
+		return {mode: 'stalled', reason: 'monitor-render-stopped'};
+	}
+	if (input.renderedAgeMs == null && input.episodeAgeMs > STUDIO_MONITOR_RENDER_STALL_MS) {
+		return {mode: 'stalled', reason: 'monitor-render-unproven'};
+	}
+	return {mode: 'playing', reason: 'monitor-playing'};
+}
+
+let monitorWanted = false;
+let monitorWantedSinceMs = 0;
+let monitorLastFrameAtMs = 0;
+let monitorFirstFrameAtMs = 0;
+let monitorFramesReceived = 0;
+let monitorLastRenderedAtMs = 0;
+let monitorState: StudioMonitorState = {
+	mode: 'inactive',
+	reason: 'monitor-off',
+	lastFrameAtMs: 0,
+	framesReceived: 0,
+	contextState: null,
+};
+const monitorListeners = new Set<(state: StudioMonitorState) => void>();
+let monitorWatchdog: ReturnType<typeof setInterval> | null = null;
+
+export function getStudioMonitorState(): StudioMonitorState {
+	return monitorState;
+}
+
+export function onStudioMonitorChange(
+	listener: (state: StudioMonitorState) => void,
+): () => void {
+	monitorListeners.add(listener);
+	return () => monitorListeners.delete(listener);
+}
+
+function publishStudioMonitorProof(nowMs: number): void {
+	const contextState = busState(MASTER_OUT_BUS).player?.context.state ?? null;
+	const decision = evaluateStudioMonitorProof({
+		wanted: monitorWanted,
+		micTestActive: isMicTestMonitorActive(),
+		frameAgeMs: monitorLastFrameAtMs > 0 ? nowMs - monitorLastFrameAtMs : null,
+		contextState,
+		renderedAgeMs:
+			monitorLastRenderedAtMs > 0 ? nowMs - monitorLastRenderedAtMs : null,
+		provingAgeMs: monitorWantedSinceMs > 0 ? nowMs - monitorWantedSinceMs : 0,
+		episodeAgeMs: monitorFirstFrameAtMs > 0 ? nowMs - monitorFirstFrameAtMs : 0,
+	});
+	const next: StudioMonitorState = {
+		mode: decision.mode,
+		reason: decision.reason,
+		lastFrameAtMs: monitorLastFrameAtMs,
+		framesReceived: monitorFramesReceived,
+		contextState,
+	};
+	if (
+		monitorState.mode === next.mode &&
+		monitorState.reason === next.reason &&
+		monitorState.contextState === next.contextState
+	) {
+		monitorState = next;
+		return;
+	}
+	monitorState = next;
+	console.info('[studio] monitor:', next.mode, next.reason);
+	for (const listener of [...monitorListeners]) {
+		try {
+			listener(next);
+		} catch (error) {
+			console.warn('[studio] monitor listener failed', error);
+		}
+	}
+}
+
+function ensureMonitorWatchdog(): void {
+	if (monitorWatchdog != null) return;
+	monitorWatchdog = setInterval(() => {
+		if (monitorWanted) publishStudioMonitorProof(Date.now());
+	}, 250);
+	(monitorWatchdog as {unref?: () => void}).unref?.();
+}
+
+function resetMonitorEpisode(nowMs: number): void {
+	monitorWantedSinceMs = nowMs;
+	monitorLastFrameAtMs = 0;
+	monitorFirstFrameAtMs = 0;
+	monitorLastRenderedAtMs = 0;
+}
+
+/** Register Monitor switch intent from the profile (mixer
+ * panel). Persisted across panel unmount: Monitor keeps
+ * playing in a call with the panel closed. */
+export function setStudioMonitorWanted(wanted: boolean): void {
+	if (wanted === monitorWanted) return;
+	monitorWanted = wanted;
+	resetMonitorEpisode(Date.now());
+	if (wanted) ensureMonitorWatchdog();
+	publishStudioMonitorProof(Date.now());
+}
+
+function noteMonitorFrame(nowMs: number): void {
+	if (!monitorWanted) {
+		// A flagged Master OUT frame only exists while the
+		// Monitor switch is on: it registers intent even if
+		// the panel has not mounted this session.
+		monitorWanted = true;
+		resetMonitorEpisode(nowMs);
+		ensureMonitorWatchdog();
+	}
+	if (
+		monitorLastFrameAtMs === 0 ||
+		nowMs - monitorLastFrameAtMs > STUDIO_MONITOR_FRAME_STALL_MS
+	) {
+		monitorFirstFrameAtMs = nowMs;
+		monitorLastRenderedAtMs = 0;
+	}
+	monitorLastFrameAtMs = nowMs;
+	monitorFramesReceived += 1;
 }
 
 async function startPlayer(bus: number): Promise<void> {
@@ -240,40 +503,30 @@ async function startPlayer(bus: number): Promise<void> {
 		outputGain.gain.value = await currentLocalPlaybackGain();
 		node.connect(outputGain);
 		const path = bus === DISCORD_RECEIVE_BUS ? 'discord-receive' : 'local-monitor';
-		node.port.onmessage = (event) => recordStudioWorkletStats(path, event.data);
+		node.port.onmessage = (event) => {
+			recordStudioWorkletStats(path, event.data);
+			if (bus === MASTER_OUT_BUS) monitorLastRenderedAtMs = Date.now();
+		};
 		recordStudioContextLatency(path, context);
-		let routed = false;
-		if (sinkId !== '') {
-			const sinkable = context as AudioContext & {setSinkId?: (id: string) => Promise<void>};
-			if (typeof sinkable.setSinkId === 'function') {
-				try {
-					await sinkable.setSinkId(sinkId);
-					routed = true;
-				} catch {
-					routed = false;
-				}
-			}
-			if (!routed) {
-				elementDestination = context.createMediaStreamDestination();
-				elementDestination.channelCount = 2;
-				elementDestination.channelCountMode = 'explicit';
-				elementDestination.channelInterpretation = 'speakers';
-				element = new Audio();
-				element.autoplay = true;
-				element.muted = false;
-				element.volume = 1;
-				element.srcObject = elementDestination.stream;
-				if (typeof element.setSinkId !== 'function') throw new Error('setSinkId unavailable');
-				await element.setSinkId(sinkId);
-				outputGain.connect(elementDestination);
-				await element.play();
-				routed = true;
-			}
+		// Stale selection already resolved to the default route
+		// above; a device vanishing between enumeration and
+		// start falls back to it inside routeOutputToSink
+		// instead of failing the player into silence. The
+		// stored selection is preserved either way.
+		const routedSink = await routeOutputToSink({context, source: outputGain, sinkId});
+		element = routedSink.element;
+		elementDestination = routedSink.elementDestination;
+		const effectiveSinkId = routedSink.effectiveSinkId;
+		if (effectiveSinkId !== sinkId) {
+			console.warn('[studio] selected output device unavailable; playing on default, selection preserved', {
+				bus,
+				sinkId,
+			});
 		}
-		if (!routed) outputGain.connect(context.destination);
 		if (context.state === 'suspended') await context.resume().catch(() => undefined);
 		const current: Player = {
-			sinkId,
+			sinkId: effectiveSinkId,
+			requestedSinkId: sinkId,
 			context,
 			node,
 			outputGain,
@@ -281,14 +534,28 @@ async function startPlayer(bus: number): Promise<void> {
 			elementDestination,
 			lastFrameAt: Date.now(),
 			stopTimer: setInterval(() => {
-				// Follow the standard playback device: if the user
-				// switches output while receiving/monitoring, drop
-				// this player so the next frame restarts on the new
-				// device instead of staying on the old one.
+				// Follow the effective standard playback sink: a
+				// user switch, the selected device vanishing
+				// (next resolves to the default route) or a stale
+				// selection's device reconnecting (next resolves
+				// back to the stored id) all drop this player so
+				// the next frame restarts on the right sink.
 				void selectedOutputDeviceId().then((nextSinkId) => {
-					if (busState(bus).player === current && nextSinkId !== current.sinkId) {
-						stopPlayer(bus);
+					if (busState(bus).player !== current) return;
+					if (nextSinkId === current.sinkId) {
+						// Enumeration agrees with where playback
+						// already is (e.g. stale fallback on the
+						// default route): forget any mid-start
+						// request so a reconnect is a change.
+						current.requestedSinkId = nextSinkId;
+						return;
 					}
+					// Mid-start missing-device fallback while the
+					// device is still enumerated: stay on the
+					// default route instead of restart-flapping
+					// against a sink that refuses to start.
+					if (nextSinkId === current.requestedSinkId) return;
+					stopPlayer(bus);
 				}).catch(() => undefined);
 				// Output volume / deafen changes apply within
 				// 250 ms, without restarting the player (a deafen
@@ -321,8 +588,14 @@ async function startPlayer(bus: number): Promise<void> {
 			return;
 		}
 		state.player = current;
-		for (const frame of state.pendingFrames) node.port.postMessage(frame);
+		for (const frame of state.pendingFrames) {
+			node.port.postMessage(frame);
+			if (bus === DISCORD_RECEIVE_BUS) noteDiscordReceiveSinkChunk(frame, context.state);
+		}
 		state.pendingFrames = [];
+		if (bus === DISCORD_RECEIVE_BUS) {
+			reportDiscordReceivePlayback(context.state, null, true);
+		}
 		if (context.state !== 'running') {
 			// Autoplay policy: retry resume on the next gesture
 			// rather than silently holding a dead context.
@@ -334,6 +607,14 @@ async function startPlayer(bus: number): Promise<void> {
 		}
 	} catch (error) {
 		console.warn('[studio] local-monitor playback failed to start', error);
+		if (bus === DISCORD_RECEIVE_BUS) {
+			// Named sink failure in Discord state, not console-only.
+			reportDiscordReceivePlayback(
+				null,
+				`Discord受信の再生を開始できませんでした: ${error instanceof Error ? error.message : String(error)}`,
+				true,
+			);
+		}
 		element?.pause();
 		if (element != null) element.srcObject = null;
 		elementDestination?.stream.getTracks().forEach((track) => track.stop());
@@ -389,6 +670,7 @@ export function ensureStudioLocalMonitor(): void {
 			) {
 				return;
 			}
+			if (isMonitorFrame) noteMonitorFrame(Date.now());
 			recordStudioPcmReceipt(
 				frame.bus,
 				frame.sentAtMs,
@@ -405,6 +687,9 @@ export function ensureStudioLocalMonitor(): void {
 				}
 				state.player.lastFrameAt = Date.now();
 				state.player.node.port.postMessage(frame.samples);
+				if (frame.bus === DISCORD_RECEIVE_BUS) {
+					noteDiscordReceiveSinkChunk(frame.samples, state.player.context.state);
+				}
 				return;
 			}
 			// Keep only the newest frames while the context starts
