@@ -1287,10 +1287,18 @@ export function migrateStudioProfile(raw: unknown): StudioProfile {
 			mainRouteIdByFrom.set(route.fromId, route.id);
 		}
 	}
-	const routesWithMain = normalizedRoutes.map((route) => ({
-		...route,
-		mainOutput: mainRouteIdByFrom.get(route.fromId) === route.id,
-	}));
+	const routesWithMain = normalizedRoutes.map((route) => {
+		const isMain = mainRouteIdByFrom.get(route.fromId) === route.id;
+		// A demoted extra main must not stay an enabled send:
+		// the saved profile keeps the route (assignment/gain
+		// preserved) but disabled, so several saved mains can
+		// never sound as a hidden branch beside the one main.
+		return {
+			...route,
+			mainOutput: isMain,
+			...(route.mainOutput === true && !isMain ? {enabled: false} : {}),
+		};
+	});
 	// Single-Master canonicalization (always): every transmitted
 	// route gathers at MasterIN with no label, and Master OUT is
 	// the one stereo signal to Fluxer + Discord + local Monitor
