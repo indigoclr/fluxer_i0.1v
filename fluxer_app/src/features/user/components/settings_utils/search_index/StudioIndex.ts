@@ -28,7 +28,9 @@ function studioItem(
 		tags: ['voice', 'desktop'],
 		// Search must not list a control whose section is not
 		// displayed (e.g. the never-visible manual test): the
-		// entry follows the same gate as the section itself.
+		// entry follows the same gate as the section itself. Deleted
+		// functions (mixer presets, Wide/Narrow, manual call test)
+		// have no search entry or keywords here.
 		isVisible: () => isDesktop() && isStudioSettingsSectionVisible(sectionId),
 	};
 }
@@ -108,8 +110,8 @@ export const studioIndex: Array<SearchableSettingDescriptor> = [
 		'studio-mixer-open',
 		'studio-mixer',
 		'ミキサーを開く',
-		['ミキサー', 'mixer', 'ストリップ', 'フェーダー', 'センド', 'ルーティング', 'Narrow', 'メーター', 'ピークホールド'],
-		'ストリップ・センド・I/O・インサート編集はミキサー側。',
+		['ミキサー', 'mixer', 'ストリップ', 'フェーダー', 'センド', 'ルーティング', 'メーター', 'ピークホールド'],
+		'音声チェック上のミキサーで直接編集（通話ミキサーと同一状態）。',
 	),
 	studioItem(
 		'studio-latency-compensation',
@@ -117,13 +119,6 @@ export const studioIndex: Array<SearchableSettingDescriptor> = [
 		'レイテンシ補正 ms',
 		['レイテンシ補正', 'latency', '補正', 'ms', 'ズレ'],
 		`追加入力を遅らせて固定チェーンと揃える補正（${STEREO_BUS_DISPLAY_NAME}経路の時間差は表示のみ）。`,
-	),
-	studioItem(
-		'studio-call-test',
-		'studio-test',
-		'通話テスト有効化（通話／Live共有／Discord送信）',
-		['通話テスト', 'call test', '有効化', 'Live共有', 'Discord送信'],
-		'チェーン・入力キャプチャ・Discord送信を手動で有効化。',
 	),
 	studioItem(
 		'studio-screen-share-region',
