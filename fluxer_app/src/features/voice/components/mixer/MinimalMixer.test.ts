@@ -9,6 +9,7 @@ import {
 	minimalMixerProfileView,
 	resolveAdditionalOutput,
 	selectMinimalMixer,
+	selectedInputWarning,
 } from './MinimalMixer';
 
 function profile(): MixerProfileLike {
@@ -284,5 +285,35 @@ describe('batch A: additional output + bus selection', () => {
 			{id: 'bus-9', name: 'Bus9', gainDb: 0, muted: false, solo: false, pan: 0},
 		];
 		expect(selectMinimalMixer(p).bus.id).toBe('bus-9');
+	});
+});
+
+describe('selected input warning badge', () => {
+	it('normal selections with informational notes do not warn', () => {
+		// Every enumerated input carries a note; the badge must
+		// stay off in the normal state.
+		expect(selectedInputWarning({
+			inputKind: 'wasapi-loopback',
+			note: '出力デバイスのループバック（WASAPI共有モード）。ASIO排他出力のDAWは聞こえません（無音警告対象）。',
+		})).toBeNull();
+		expect(selectedInputWarning({
+			inputKind: 'hardware-loopback',
+			note: 'マルチチャンネル入力（8ch）。IFのループバック入力ペアの候補です。',
+		})).toBeNull();
+		expect(selectedInputWarning({
+			inputKind: 'wasapi-process-loopback',
+			note: 'アプリ出力のプロセスループバック。',
+		})).toBeNull();
+		expect(selectedInputWarning(null)).toBeNull();
+		expect(selectedInputWarning(undefined)).toBeNull();
+	});
+
+	it('unsupported virtual device warns with its reason', () => {
+		expect(selectedInputWarning({
+			inputKind: 'virtual-device',
+			note: '仮想デバイスは非対応です。',
+		})).toBe('仮想デバイスは非対応です。');
+		expect(selectedInputWarning({inputKind: 'virtual-device', note: null}))
+			.toContain('非対応');
 	});
 });
