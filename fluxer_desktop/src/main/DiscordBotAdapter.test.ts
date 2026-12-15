@@ -3,9 +3,34 @@
 import {afterEach, describe, expect, it, vi} from 'vitest';
 import {
 	botCanViewChannel,
+	discordChannelPermissionState,
+	discordHistoryPermissionError,
+	DiscordMessageMutationGate,
+	DiscordMessageSendTimeoutError,
+	DISCORD_MESSAGE_SEND_TIMEOUT_ERROR,
+	evaluateDiscordReceivePlayback,
+	noteDiscordReceivePlaybackReport,
+	performDiscordAction,
+	sendDiscordMessage,
+	plainDiscordError,
+	shouldRefetchDiscordHistoryCache,
+	withDiscordHistoryTimeout,
+	DISCORD_HISTORY_ABANDON_MS,
+	DISCORD_HISTORY_BACKOFF_BASE_MS,
+	DISCORD_HISTORY_BACKOFF_MAX_MS,
+	DISCORD_HISTORY_FETCH_TIMEOUT_MS,
+	DISCORD_HISTORY_MAX_ZOMBIES,
+	DISCORD_HISTORY_TOTAL_DEADLINE_MS,
+	discordHistoryZombieCount,
+	discordHistoryRateLimitError,
+	DISCORD_HISTORY_MAX_RATE_LIMIT_WAIT_MS,
+	disconnectDiscordBot,
 	discordChannelGuildMismatch,
 	discordSendBacklogDropBytes,
 	discordSendPrimeBytes,
+	evaluateDiscordSendProof,
+	discordJoinRemainingMs,
+	leaveDiscordVoice,
 	DISCORD_INTENT_STAGES,
 	DISCORD_SEND_BACKLOG_CAP_BYTES,
 	DISCORD_SEND_FRAME_BYTES,
@@ -41,6 +66,11 @@ import {
 	setDiscordReceiving,
 	scaleDiscordSendPcm,
 	withDiscordJoinTimeout,
+	discordChannelKindForType,
+	isDiscordForumChannelType,
+	parseDiscordDmHistoryTarget,
+	withDiscordLoginTimeout,
+	getDiscordNotifications,
 } from './DiscordBotAdapter';
 
 function guildWithMe(): never {
@@ -64,9 +94,25 @@ describe('hidden Discord channels', () => {
 		expect(botCanViewChannel(guildWithMe(), channelWith(['ViewChannel']))).toBe(true);
 		expect(botCanViewChannel(guildWithMe(), channelWith(['Administrator']))).toBe(true);
 	});
-	it('fails open only when permissions are genuinely unknown', () => {
-		expect(botCanViewChannel(guildWithMe(), channelWith(null))).toBe(true);
-		expect(botCanViewChannel({members: {me: null}} as never, channelWith([]))).toBe(true);
+	it('fails closed when permissions are unknown (hidden must not leak)', () => {
+		expect(botCanViewChannel(guildWithMe(), channelWith(null))).toBe(false);
+		expect(botCanViewChannel({members: {me: null}} as never, channelWith([]))).toBe(false);
+		expect(botCanViewChannel(guildWithMe(), {id: '2', type: 0} as never)).toBe(false);
+		expect(
+			botCanViewChannel(
+				guildWithMe(),
+				{id: '2', type: 0, permissionsFor: () => { throw new Error('boom'); }} as never,
+			),
+		).toBe(false);
+		expect(discordChannelPermissionState(guildWithMe(), channelWith(null), 'ViewChannel')).toBe('unknown');
+		expect(discordChannelPermissionState(guildWithMe(), channelWith([]), 'ViewChannel')).toBe('missing');
+		expect(discordChannelPermissionState(guildWithMe(), channelWith(['ViewChannel']), 'ViewChannel')).toBe('granted');
+		// Guild-level Administrator bypasses overwrites even when
+		// the channel permission object is unavailable.
+		const adminGuild = {
+			members: {me: {id: '1', permissions: {has: (perm: string) => perm === 'Administrator', toArray: () => ['Administrator']}}},
+		} as never;
+		expect(botCanViewChannel(adminGuild, channelWith(null))).toBe(true);
 	});
 });
 
@@ -208,7 +254,7 @@ describe('Discord voice buffering', () => {
 	it('receive frames from one speaker stay sequential, never overlapped', () => {
 		vi.useFakeTimers();
 		const out: Array<Float32Array> = [];
-		setDiscordReceivePcmSink((samples) => out.push(samples));
+		setDiscordReceivePcmSink((samples) => { out.push(samples); });
 		const frame = (value: number) => new Float32Array(960 * 2).fill(value);
 		// Two packets arrive back-to-back (burst): old code summed
 		// them into one window; they must play as two 20 ms frames.
@@ -249,7 +295,7 @@ describe('Discord voice buffering', () => {
 		let nowMs = 1_000_000;
 		const dateSpy = vi.spyOn(Date, 'now').mockImplementation(() => nowMs);
 		const out: Array<Float32Array> = [];
-		setDiscordReceivePcmSink((samples) => out.push(samples));
+		setDiscordReceivePcmSink((samples) => { out.push(samples); });
 		// Ten sequential frames queue while the main process is
 		// stalled (tick cannot fire), then the tick runs 160 ms
 		// behind schedule. It must emit the due frames in ONE
@@ -289,7 +335,7 @@ describe('Discord voice buffering', () => {
 	it('message limit normalization is shared and bounded', () => {
 		expect(normalizeDiscordMessageLimit(20)).toBe(20);
 		expect(normalizeDiscordMessageLimit(20.9)).toBe(20);
-		expect(normalizeDiscordMessageLimit(1000)).toBe(50);
+		expect(normalizeDiscordMessageLimit(1000)).toBe(20); // latest 20 by requirement, never widened
 		expect(normalizeDiscordMessageLimit(0)).toBe(1);
 		expect(normalizeDiscordMessageLimit('20')).toBe(20);
 		expect(normalizeDiscordMessageLimit(undefined)).toBe(20);
@@ -308,14 +354,67 @@ describe('Discord voice buffering', () => {
 			setDiscordMessageActivitySink(null);
 		}
 	});
+	it('history permission error names the missing permission, fails closed when unknown', () => {
+		expect(discordHistoryPermissionError(guildWithMe(), channelWith(['ViewChannel']))).toContain('メッセージ履歴を読む');
+		expect(discordHistoryPermissionError(guildWithMe(), channelWith(['ReadMessageHistory']))).toContain('チャンネルを見る');
+		expect(discordHistoryPermissionError(guildWithMe(), channelWith(['ViewChannel', 'ReadMessageHistory']))).toBeNull();
+		expect(discordHistoryPermissionError(guildWithMe(), channelWith(['Administrator']))).toBeNull();
+		expect(discordHistoryPermissionError(guildWithMe(), channelWith(null))).toContain('判定できない');
+		expect(discordHistoryPermissionError(guildWithMe(), channelWith(null))).toContain('チャンネルを見る');
+		expect(discordHistoryPermissionError({members: {me: null}} as never, channelWith([]))).toContain('判定できない');
+	});
+	it('empty/failed cached history is refetched, non-empty stale copy is not', () => {
+		expect(shouldRefetchDiscordHistoryCache(undefined)).toBe(false);
+		expect(shouldRefetchDiscordHistoryCache({ok: false, error: 'x'})).toBe(true);
+		expect(shouldRefetchDiscordHistoryCache({ok: true, data: []})).toBe(true);
+		expect(shouldRefetchDiscordHistoryCache({ok: true, data: [{id: '1'} as never]})).toBe(false);
+	});
+	it('history fetch timeout is a retryable history error, not a voice error', async () => {
+		await expect(withDiscordHistoryTimeout(new Promise(() => undefined), 5)).rejects.toThrow(/history fetch timed out/);
+		expect(plainDiscordError(new Error('Discord history fetch timed out after 15000ms'))).toContain('履歴の取得が時間内に終わりませんでした');
+		await expect(withDiscordHistoryTimeout(Promise.resolve(42), 1000)).resolves.toBe(42);
+	});
+	it('history gate bounds are ordered: waiter timeout < abandon, backoff capped, zombies capped', () => {
+		expect(DISCORD_HISTORY_FETCH_TIMEOUT_MS).toBe(15_000);
+		expect(DISCORD_HISTORY_ABANDON_MS).toBeGreaterThan(DISCORD_HISTORY_FETCH_TIMEOUT_MS);
+		// Total deadline (queue + backoff + fetch) sits between the
+		// running-fetch waiter timeout and the abandon deadline.
+		expect(DISCORD_HISTORY_TOTAL_DEADLINE_MS).toBe(20_000);
+		expect(DISCORD_HISTORY_TOTAL_DEADLINE_MS).toBeGreaterThan(DISCORD_HISTORY_FETCH_TIMEOUT_MS);
+		expect(DISCORD_HISTORY_TOTAL_DEADLINE_MS).toBeLessThan(DISCORD_HISTORY_ABANDON_MS);
+		expect(DISCORD_HISTORY_MAX_ZOMBIES).toBeGreaterThan(0);
+		expect(DISCORD_HISTORY_BACKOFF_BASE_MS).toBeGreaterThan(0);
+		expect(DISCORD_HISTORY_BACKOFF_MAX_MS).toBeGreaterThanOrEqual(DISCORD_HISTORY_BACKOFF_BASE_MS);
+		// Disconnect with nothing running abandons cleanly and
+		// leaves no zombie REST behind.
+		disconnectDiscordBot();
+		expect(discordHistoryZombieCount()).toBe(0);
+	});
+	it('429 errors name the retry_after wait; bounded explicit queue window fits the guarantee', () => {
+		const rateLimited = Object.assign(new Error('You are being rate limited.'), {
+			name: 'RateLimitError', timeToReset: 12_500, global: false,
+		});
+		expect(plainDiscordError(rateLimited)).toContain('約13秒');
+		expect(discordHistoryRateLimitError(12_500)).toContain('約13秒');
+		expect(discordHistoryRateLimitError(12_500)).toContain('未取得');
+		// 45 s queued wait + 15 s waiter window = renderer explicit window.
+		expect(DISCORD_HISTORY_MAX_RATE_LIMIT_WAIT_MS + DISCORD_HISTORY_FETCH_TIMEOUT_MS).toBe(60_000);
+	});
 	it('explicit history fetch (force) is accepted and never fakes success', async () => {
 		// No login in this suite: both paths must report the real
 		// failure instead of serving a cached empty history as ok.
 		const plain = await listDiscordMessages('123456789012345678', 20);
 		const forced = await listDiscordMessages('123456789012345678', 20, true);
+		const explicit = await listDiscordMessages('123456789012345678', 20, true, true);
 		expect(plain.ok).toBe(false);
 		expect(forced.ok).toBe(false);
 		expect(forced.error).toBeTruthy();
+		// Explicit (button/retry) likewise answers with the real
+		// error + retry path, never a silent empty success.
+		expect(explicit.ok).toBe(false);
+		expect(explicit.error).toBeTruthy();
+		expect(typeof explicit.historySessionGeneration).toBe('number');
+		expect(explicit.historyStale).toBe(false);
 	});
 	it('RTP reorder: in-order passes immediately, reordered waits for the gap', () => {
 		// Same-host/LAN case must add zero latency: every in-order
@@ -391,7 +490,7 @@ describe('receive stream error queue retention', () => {
 		vi.useFakeTimers();
 		setDiscordReceiving(false); // reset timelines/tick leaked by earlier tests
 		const out: Array<Float32Array> = [];
-		setDiscordReceivePcmSink((samples) => out.push(samples));
+		setDiscordReceivePcmSink((samples) => { out.push(samples); });
 		const frame = (value: number) => new Float32Array(960 * 2).fill(value);
 		queueReceivedPcm('user-err', frame(0.25));
 		queueReceivedPcm('user-err', frame(0.5));
@@ -464,10 +563,250 @@ describe('discord.js manager cache caps', () => {
 describe('voice join preparation timeout', () => {
 	it('rejects a hung preparation step instead of waiting forever', async () => {
 		await expect(withDiscordJoinTimeout(new Promise<never>(() => undefined), 5)).rejects.toThrow(
-			/timed out/,
+			/時間切れ/,
 		);
 	});
 	it('passes through a step that completes in time', async () => {
 		await expect(withDiscordJoinTimeout(Promise.resolve(42), 1000)).resolves.toBe(42);
+	});
+});
+
+describe('Discord fix regressions (function first)', () => {
+	it('forum/media are not text; announcement is text-like', () => {
+		expect(discordChannelKindForType(15)).toBe('forum');
+		expect(discordChannelKindForType(16)).toBe('media');
+		expect(discordChannelKindForType(5)).toBe('text');
+		expect(discordChannelKindForType(0)).toBe('text');
+		expect(discordChannelKindForType(2)).toBe('voice');
+		expect(isDiscordForumChannelType(15)).toBe(true);
+		expect(isDiscordForumChannelType(5)).toBe(false);
+	});
+	it('DM history target parses guild proof segment, rejects raw ids', () => {
+		expect(parseDiscordDmHistoryTarget('dm:111111111111111111:222222222222222222'))
+			.toEqual({guildId: '111111111111111111', userId: '222222222222222222'});
+		expect(parseDiscordDmHistoryTarget('dm::222222222222222222'))
+			.toEqual({guildId: null, userId: '222222222222222222'});
+		expect(parseDiscordDmHistoryTarget('222222222222222222')).toBeNull();
+		expect(parseDiscordDmHistoryTarget('dm:evil')).toBeNull();
+		expect(parseDiscordDmHistoryTarget(undefined)).toBeNull();
+	});
+	it('login timeout rejects a hung handshake with a plain login error', async () => {
+		await expect(withDiscordLoginTimeout(new Promise(() => undefined), 5))
+			.rejects.toThrow('login timed out');
+		expect(plainDiscordError(new Error('Discord login timed out'))).toContain('ログインが時間内');
+		await expect(withDiscordLoginTimeout(Promise.resolve('ok'), 1000)).resolves.toBe('ok');
+	});
+	it('disconnect clears notification history and last error', () => {
+		disconnectDiscordBot();
+		expect(getDiscordNotifications()).toEqual([]);
+		expect(getDiscordBotState().error).toBeNull();
+		expect(getDiscordBotState().loggedIn).toBe(false);
+	});
+});
+
+describe('evaluateDiscordSendProof (Opus egress proof)', () => {
+	const base = {
+		armedAtMs: 1_000,
+		nowMs: 2_000,
+		daveTransitionedAtMs: 500,
+		baselineOpusPackets: 10,
+		opusPacketsSent: 11,
+		baselinePcmBytes: 100,
+		sentPcmBytes: 200,
+	};
+	it('proves only DAVE transition + Opus dispatch + Master PCM together', () => {
+		expect(evaluateDiscordSendProof(base)).toBe('proven');
+	});
+	it('prime silence / PCM pushes alone never prove egress', () => {
+		// PCM entered but no Opus dispatched past baseline.
+		expect(evaluateDiscordSendProof({...base, opusPacketsSent: 10})).toBe('awaiting-opus');
+		// Opus dispatched (prime) but no Master PCM entered.
+		expect(evaluateDiscordSendProof({...base, sentPcmBytes: 100})).toBe('awaiting-opus');
+		// No first-PCM baseline yet.
+		expect(evaluateDiscordSendProof({...base, baselineOpusPackets: null})).toBe('awaiting-opus');
+	});
+	it('prime-silence packets past the baseline never prove egress', () => {
+		// 3 prime frames dispatch after the first-PCM baseline:
+		// packets 11..13 are prime, only 14+ is Master audio.
+		expect(evaluateDiscordSendProof({...base, primeFrames: 3, opusPacketsSent: 13})).toBe('awaiting-opus');
+		expect(evaluateDiscordSendProof({...base, primeFrames: 3, opusPacketsSent: 14})).toBe('proven');
+	});
+	it('join total deadline budget shrinks across stages', () => {
+		expect(discordJoinRemainingMs(45_000, 0)).toBe(45_000);
+		expect(discordJoinRemainingMs(45_000, 44_000)).toBe(1_000);
+		expect(discordJoinRemainingMs(45_000, 46_000)).toBeLessThanOrEqual(0);
+	});
+	it('packets before the DAVE transition never prove egress', () => {
+		expect(evaluateDiscordSendProof({...base, daveTransitionedAtMs: null})).toBe('awaiting-opus');
+	});
+	it('deadline without proof is explicit failure, not sending', () => {
+		expect(
+			evaluateDiscordSendProof({...base, opusPacketsSent: 10, nowMs: 1_000 + 8_001}),
+		).toBe('failed');
+		expect(evaluateDiscordSendProof({...base, nowMs: 1_000 + 60_000})).toBe('proven');
+	});
+});
+
+describe('message send/edit deadline gate', () => {
+	it('deadline ends pending; late success is discarded, slot held by zombie', async () => {
+		vi.useFakeTimers();
+		try {
+			const gate = new DiscordMessageMutationGate();
+			let resolveLate: (value: string) => void = () => undefined;
+			const pending = gate.run(
+				() => new Promise<string>((resolve) => { resolveLate = resolve; }),
+				{timeoutMs: 1000, abandonMs: 5000},
+			);
+			const assertion = expect(pending).rejects.toBeInstanceOf(DiscordMessageSendTimeoutError);
+			await vi.advanceTimersByTimeAsync(1000);
+			await assertion;
+			// Zombie still holds the slot: a retry cannot duplicate
+			// a send that may still land.
+			await expect(gate.run(async () => 'retry', {timeoutMs: 1000})).rejects.toThrow(/確認中/);
+			resolveLate('late-success');
+			await Promise.resolve();
+			await Promise.resolve();
+			expect(gate.busy).toBe(false);
+			await expect(gate.run(async () => 'next', {timeoutMs: 1000})).resolves.toBe('next');
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+	it('concurrent mutation is refused explicitly; generation only grows', async () => {
+		const gate = new DiscordMessageMutationGate();
+		let release: () => void = () => undefined;
+		const first = gate.run(
+			() => new Promise<string>((resolve) => { release = () => resolve('one'); }),
+			{timeoutMs: 5000},
+		);
+		await expect(gate.run(async () => 'two', {timeoutMs: 5000})).rejects.toThrow(/確認中/);
+		const generation = gate.currentGeneration;
+		release();
+		await expect(first).resolves.toBe('one');
+		await expect(gate.run(async (gen) => gen, {timeoutMs: 5000})).resolves.toBe(generation + 1);
+	});
+	it('timeout error names the possible delivery and history check', () => {
+		expect(DISCORD_MESSAGE_SEND_TIMEOUT_ERROR).toContain('届いた可能性');
+		expect(plainDiscordError(new DiscordMessageSendTimeoutError())).toContain('履歴を確認');
+	});
+	it('send/edit validation: 2000 chars, empty, not logged in are named failures', async () => {
+		const tooLong = await sendDiscordMessage('123456789012345678', 'x'.repeat(2001));
+		expect(tooLong.ok).toBe(false);
+		expect(tooLong.error).toContain('2000文字');
+		const empty = await sendDiscordMessage('123456789012345678', '   ');
+		expect(empty.ok).toBe(false);
+		const editTooLong = await performDiscordAction('message-edit', {
+			guildId: '123456789012345678',
+			channelId: '123456789012345678',
+			messageId: '123456789012345678',
+			content: 'x'.repeat(2001),
+		});
+		// Not logged in in this suite: named failure, never ok.
+		expect(editTooLong.ok).toBe(false);
+		expect(editTooLong.error).toBeTruthy();
+	});
+});
+
+describe('receive playback proof', () => {
+	const base = {
+		receiving: true,
+		deafened: false,
+		nowMs: 10_000,
+		decodedPcmBytes: 3840,
+		lastDecodedPcmAtMs: 9_900,
+		receiveSinkFrames: 1,
+		lastReceiveSinkAtMs: 9_950,
+		receiveRendererSinkFrames: 1,
+		lastReceiveRendererSinkAtMs: 9_960,
+		queuedSamples: 0,
+		sinkError: null,
+		rendererContextState: 'running',
+	};
+	it('proven only when renderer sink accepted frames after decode', () => {
+		expect(evaluateDiscordReceivePlayback(base).proof).toBe('proven');
+		expect(
+			evaluateDiscordReceivePlayback({...base, receiveRendererSinkFrames: 0, lastReceiveRendererSinkAtMs: null}).proof,
+		).toBe('awaiting-sink');
+		expect(evaluateDiscordReceivePlayback({...base, decodedPcmBytes: 0, lastDecodedPcmAtMs: null}).proof)
+			.toBe('awaiting-sink');
+	});
+	it('deafen silence is distinct from stall and failure', () => {
+		const deafened = evaluateDiscordReceivePlayback({
+			...base, deafened: true, queuedSamples: 9600, nowMs: 99_000, sinkError: 'x',
+		});
+		expect(deafened.proof).toBe('deafened');
+		expect(deafened.error).toBeNull();
+	});
+	it('queued decoded audio without sink advance is a named stall', () => {
+		const stalled = evaluateDiscordReceivePlayback({
+			...base,
+			nowMs: 20_000,
+			lastDecodedPcmAtMs: 15_000,
+			lastReceiveSinkAtMs: 10_000,
+			lastReceiveRendererSinkAtMs: 10_000,
+			queuedSamples: 9600,
+		});
+		expect(stalled.proof).toBe('stalled');
+		expect(stalled.error).toContain('停滞');
+		// Speaker stopped (queue drained): not a stall.
+		expect(evaluateDiscordReceivePlayback({...stalledInput(), queuedSamples: 0}).proof).not.toBe('stalled');
+		function stalledInput() {
+			return {...base, nowMs: 20_000, lastDecodedPcmAtMs: 15_000, lastReceiveSinkAtMs: 10_000, lastReceiveRendererSinkAtMs: 10_000};
+		}
+	});
+	it('sink error and suspended context are named failures', () => {
+		expect(evaluateDiscordReceivePlayback({...base, sinkError: 'sink down'}))
+			.toEqual({proof: 'sink-failed', error: 'sink down'});
+		const suspended = evaluateDiscordReceivePlayback({...base, rendererContextState: 'suspended'});
+		expect(suspended.proof).toBe('sink-failed');
+		expect(suspended.error).toContain('一時停止');
+		expect(evaluateDiscordReceivePlayback({...base, receiving: false}).proof).toBe('idle');
+	});
+	it('sink delivery counts frames/bytes; missing sink is a named failure', () => {
+		vi.useFakeTimers();
+		try {
+			setDiscordReceiving(false);
+			const before = getDiscordBotState();
+			const out: Array<Float32Array> = [];
+			setDiscordReceivePcmSink((samples) => { out.push(samples); });
+			queueReceivedPcm('user-proof', new Float32Array(960 * 2).fill(0.25));
+			vi.advanceTimersByTime(20);
+			const delivered = getDiscordBotState();
+			expect(out).toHaveLength(1);
+			expect(delivered.receiveSinkFrames).toBe(before.receiveSinkFrames + 1);
+			expect(delivered.receivedPcmBytes).toBe(before.receivedPcmBytes + 960 * 2 * 2);
+			expect(delivered.lastReceiveSinkAtMs).not.toBeNull();
+			// Renderer counter is cumulative across joins: the
+			// first report after a reset is baseline only and
+			// proves nothing; only growth past it counts.
+			leaveDiscordVoice();
+			noteDiscordReceivePlaybackReport({frames: 999_001, contextState: 'running', error: null});
+			expect(getDiscordBotState().receiveRendererSinkFrames).toBe(0);
+			expect(getDiscordBotState().lastReceiveRendererSinkAtMs).toBeNull();
+			// A stale repeat of the same cumulative value (previous
+			// join) still proves nothing.
+			noteDiscordReceivePlaybackReport({frames: 999_001, contextState: 'running', error: null});
+			expect(getDiscordBotState().receiveRendererSinkFrames).toBe(0);
+			expect(getDiscordBotState().lastReceiveRendererSinkAtMs).toBeNull();
+			noteDiscordReceivePlaybackReport({frames: 999_003, contextState: 'running', error: null});
+			expect(getDiscordBotState().receiveRendererSinkFrames).toBe(2);
+			expect(getDiscordBotState().lastReceiveRendererSinkAtMs).not.toBeNull();
+			// Missing sink: frames drop with a named failure, and
+			// receivedPcmBytes does not grow on decode alone.
+			setDiscordReceivePcmSink(null);
+			const bytesBefore = getDiscordBotState().receivedPcmBytes;
+			const failuresBefore = getDiscordBotState().receiveSinkFailures;
+			queueReceivedPcm('user-proof', new Float32Array(960 * 2).fill(0.5));
+			vi.advanceTimersByTime(200);
+			const failed = getDiscordBotState();
+			expect(failed.receivedPcmBytes).toBe(bytesBefore);
+			expect(failed.receiveSinkFailures).toBeGreaterThan(failuresBefore);
+			// Not receiving in this suite: proof is idle, but the
+			// failure was counted instead of silently dropped.
+			expect(failed.receivePlaybackProof).toBe('idle');
+		} finally {
+			setDiscordReceivePcmSink(null);
+			vi.useRealTimers();
+		}
 	});
 });
