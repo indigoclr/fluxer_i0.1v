@@ -44,9 +44,9 @@ import {useMaybeVoiceRoom} from '@app/features/voice/components/VoiceRoomContext
 import {
 	getStudioVoiceSendState,
 	onStudioVoiceSendChange,
-	setStudioBypassEnabled,
 	type StudioVoiceSendState,
 } from '@app/features/voice/studio/StudioBridgeLifecycle';
+import {isStudioMixerUiVisible} from '@app/features/voice/studio/StudioSendPolicy';
 import {
 	openVoiceVideoSettings,
 	VoiceInputSettingsMenu,
@@ -491,39 +491,27 @@ const VoiceControlBarInner = observer(function VoiceControlBarInner() {
 		},
 		[isMobile, openAnchoredMenu],
 	);
-	// Explicit bypass fallback: visible only while Master is
-	// unavailable (bypass-required: nothing sends) or bypass is
-	// on. Deliberate toggle; never enabled by failure handling.
+	// Final-design failure state only: explicit no-send, never
+	// a raw-microphone bypass control. Gate 0 standard send does
+	// not render this status.
 	const [studioSendState, setStudioSendState] = useState<StudioVoiceSendState>(getStudioVoiceSendState);
 	useEffect(() => onStudioVoiceSendChange((state) => setStudioSendState(state)), []);
-	const showBypassControl = studioSendState.mode === 'bypass-required' || studioSendState.mode === 'bypass';
-	const bypassControl = showBypassControl ? (
-		<Tooltip
-			text={
-				studioSendState.mode === 'bypass'
-					? 'バイパス送信中（標準マイク）。クリックでMaster送信へ戻る'
-					: 'Master送信不可（無送信）。クリックで標準マイクのバイパス送信を有効化'
-			}
-			data-flx="voice.voice-control-bar.voice-control-bar-inner.tooltip.bypass"
-		>
-			<FocusRing offset={-2} data-flx="voice.voice-control-bar.voice-control-bar-inner.focus-ring.bypass">
-				<button
-					type="button"
-					className={clsx(
-						styles.button,
-						styles.bypassButton,
-						studioSendState.mode === 'bypass' ? styles.buttonMuted : styles.buttonUnmuted,
-					)}
-					onClick={() => void setStudioBypassEnabled(studioSendState.mode !== 'bypass')}
-					aria-label="バイパス送信"
-					aria-pressed={studioSendState.mode === 'bypass'}
-					data-flx="voice.voice-control-bar.voice-control-bar-inner.button.bypass"
+	const unavailableControl =
+		studioSendState.mode === 'unavailable' ? (
+			<Tooltip
+				text="送信不可（無送信）"
+				data-flx="voice.voice-control-bar.voice-control-bar-inner.tooltip.unavailable"
+			>
+				<span
+					className={clsx(styles.button, styles.bypassButton, styles.buttonUnmuted)}
+					role="status"
+					aria-label="送信不可（無送信）"
+					data-flx="voice.voice-control-bar.voice-control-bar-inner.status.unavailable"
 				>
-					バイパス
-				</button>
-			</FocusRing>
-		</Tooltip>
-	) : null;
+					無送信
+				</span>
+			</Tooltip>
+		) : null;
 	const controlState = transitionVoiceControlBarState({
 		isDeafened,
 		isGuildMuted,
@@ -882,7 +870,7 @@ const VoiceControlBarInner = observer(function VoiceControlBarInner() {
 				micControl
 			)}
 			{outputControl}
-			{bypassControl}
+			{unavailableControl}
 			{stageChannel && (
 				<StageRoleControls
 					channel={stageChannel}
@@ -908,7 +896,7 @@ const VoiceControlBarInner = observer(function VoiceControlBarInner() {
 					/>
 				</StageControlSlot>
 			)}
-			{getStudioApi() != null && (
+			{isStudioMixerUiVisible() && getStudioApi() != null && (
 				<Tooltip
 					text={() => (
 						<TooltipWithKeybind
