@@ -615,6 +615,12 @@ export function mergePluginStateIntoProfile(
 	return {
 		...profile,
 		voiceFx: {...profile.voiceFx, vst3Slots: replace(profile.voiceFx.vst3Slots)},
+		strips: profile.strips.map((strip) =>
+			strip.inserts == null ? strip : {...strip, inserts: replace(strip.inserts)},
+		),
+		buses: profile.buses.map((bus) =>
+			bus.inserts == null ? bus : {...bus, inserts: replace(bus.inserts)},
+		),
 		masterInserts: replace(profile.masterInserts ?? []),
 	};
 }
@@ -904,9 +910,21 @@ export class StudioEngine {
 		}
 		if (profile != null) this.profile = profile;
 		// Built-in inserts are edited in the app UI; they have no editor window.
-		const slot = this.profile != null ? allInsertSlots(this.profile).find((candidate) => candidate.id === slotId) : undefined;
+		// Only displayed chains (fixed/additional/Bus in the
+		// runtime projection) are editor-reachable: preserved
+		// Master inserts and hidden extra tracks stay saved but
+		// cannot be invoked while they are not displayed.
+		const visibleProfile =
+			this.profile != null ? projectRuntimeProfile(this.profile) : null;
+		const slot =
+			visibleProfile != null
+				? allInsertSlots(visibleProfile).find((candidate) => candidate.id === slotId)
+				: undefined;
 		if (slot == null) {
-			const known = this.profile != null ? allInsertSlots(this.profile).map((candidate) => candidate.id) : [];
+			const known =
+				visibleProfile != null
+					? allInsertSlots(visibleProfile).map((candidate) => candidate.id)
+					: [];
 			logger.warn('Studio plugin editor requested for unknown slot', {slotId, knownSlotIds: known});
 			return {ok: false, error: `スロット ${slotId} が現在のプロファイルにありません（既知スロット: ${known.length > 0 ? known.join(', ') : 'なし'}）。ミキサーを開き直して再保存してから開いてください。`};
 		}
@@ -1070,14 +1088,20 @@ export class StudioEngine {
 			);
 		// Only the current gate's wired surface reaches the
 		// engine; saved later-gate assignments stay in the
-		// profile but cannot sound while hidden (Gate 2:
-		// minimal fixed/additional/Bus -> Master OUT + direct
-		// audio share).
+		// profile but cannot sound while hidden (Gate 3:
+		// minimal fixed/additional/Bus chains -> Master OUT +
+		// direct audio share; Master inserts never routed).
 		const runtimeProfile = projectRuntimeProfile(this.profile);
 		const profileForEngine = {
 			...runtimeProfile,
 			ownProcessId: process.pid,
 			voiceFx: {...runtimeProfile.voiceFx, vst3Slots: isolate(runtimeProfile.voiceFx.vst3Slots)},
+			strips: runtimeProfile.strips.map((strip) =>
+				strip.inserts == null ? strip : {...strip, inserts: isolate(strip.inserts)},
+			),
+			buses: runtimeProfile.buses.map((bus) =>
+				bus.inserts == null ? bus : {...bus, inserts: isolate(bus.inserts)},
+			),
 			masterInserts: isolate(runtimeProfile.masterInserts ?? []),
 			settings: {
 				...runtimeProfile.settings,
