@@ -77,7 +77,8 @@ export function reachesMaster(
 /**
  * True when a source reaches Master: the studio send can sound.
  * When false Master is not published and the send is
- * bypass-required (no silent standard-mic fallback). An empty
+ * explicit no-send (no raw-mic bypass, no silent
+ * standard-mic fallback). An empty
  * bus routed to Master does not count: `sourceIds` are the
  * profile's source strip ids (Mic + mixer inputs). Without
  * source ids, any enabled Master route counts (legacy callers).
