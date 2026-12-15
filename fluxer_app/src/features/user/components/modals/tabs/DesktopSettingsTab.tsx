@@ -7,6 +7,8 @@ import {MacPermissionsSettingsRow} from '@app/features/permissions/system/compon
 import {
 	getAutostartStatus,
 	getCachedAutostartStatus,
+	getCachedPortableStatus,
+	refreshPortableStatus,
 	setAutostartEnabled,
 } from '@app/features/platform/utils/Autostart';
 import {Switch} from '@app/features/ui/components/form/FormSwitch';
@@ -16,6 +18,7 @@ import {
 	setDesktopWindowBehaviorSettings,
 } from '@app/features/ui/utils/DesktopWindowBehaviorUtils';
 import {getNativePlatformSync, isDesktop, isNativeLinux, isNativeMacOS, isNativeWindows} from '@app/features/ui/utils/NativeUtils';
+import {ClearHttpCacheControl} from '@app/features/user/components/modals/tabs/advanced_settings_tab/AdvancedDesktopControls';
 import {LAUNCH_AT_LOGIN_DESCRIPTOR as LAUNCH_PRODUCT_AT_LOGIN_DESCRIPTOR} from '@app/features/user/utils/UserMessageDescriptors';
 import type {DesktopWindowBehaviorSettings} from '@app/types/electron.d';
 import {msg} from '@lingui/core/macro';
@@ -56,6 +59,9 @@ const DesktopSettingsTab: React.FC = observer(() => {
 	const cachedAutostart = getCachedAutostartStatus();
 	const cachedWindowBehavior = getCachedDesktopWindowBehaviorSettings();
 	const [autostartEnabled, setAutostartEnabledState] = useState(cachedAutostart ?? false);
+	// Portable build: autostart does not work, so the toggle is
+	// shown only once the build is known to be non-portable.
+	const [portable, setPortable] = useState<boolean | null>(getCachedPortableStatus());
 	const [autostartBusy, setAutostartBusy] = useState(cachedAutostart === null);
 	const [desktopWindowBehavior, setDesktopWindowBehaviorState] = useState<DesktopWindowBehaviorSettings | null>(
 		cachedWindowBehavior,
@@ -75,6 +81,9 @@ const DesktopSettingsTab: React.FC = observer(() => {
 				}
 				return;
 			}
+			void refreshPortableStatus().then((value) => {
+				if (mounted) setPortable(value);
+			});
 			const needsAutostart = getCachedAutostartStatus() === null;
 			const needsWindowBehavior = getCachedDesktopWindowBehaviorSettings() === null;
 			if (!needsAutostart && !needsWindowBehavior) return;
@@ -122,7 +131,7 @@ const DesktopSettingsTab: React.FC = observer(() => {
 				title={<Trans>Desktop window</Trans>}
 				data-flx="user.desktop-settings-tab.settings-tab-section"
 			>
-				{isDesktop() && (
+				{isDesktop() && portable === false && (
 					<Switch
 						label={i18n._(LAUNCH_PRODUCT_AT_LOGIN_DESCRIPTOR, {productName: RuntimeConfig.productName})}
 						value={autostartEnabled}
@@ -163,6 +172,17 @@ const DesktopSettingsTab: React.FC = observer(() => {
 							/>
 						)}
 					</>
+				)}
+				{isDesktop() && (
+					<div data-flx="user.desktop-settings-tab.cache-row">
+						<div>
+							<Trans>Clear cached images and emoji</Trans>
+						</div>
+						<div>
+							<Trans>Delete re-downloadable cached images and emoji. Sign-in and settings are kept.</Trans>
+						</div>
+						<ClearHttpCacheControl data-flx="user.desktop-settings-tab.clear-http-cache-control" />
+					</div>
 				)}
 			</SettingsSection>
 			{isMac && (
