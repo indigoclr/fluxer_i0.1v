@@ -70,9 +70,9 @@ export interface ActivityState {
 	/**
 	 * Push-to-talk closed (PTT mode active, key not held). Applied
 	 * after the single master stage: the whole Master OUT
-	 * (Fluxer Voice/Mix split and Discord, mic-test return and
+	 * (Fluxer Master track and Discord, mic-test return and
 	 * master meter while a send is live) is silent. The
-	 * pre-PTT Monitor split/cue and
+	 * pre-PTT Monitor cue and
 	 * direct share/screen audio bypass it; a mic test with no
 	 * live send stays audible for checking.
 	 */
