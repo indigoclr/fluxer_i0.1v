@@ -17,11 +17,12 @@
 //!   editor-opened / editor-closed / editor-failed / plugin-loading /
 //!   editor-opening / plugin-state / error / pong)
 //! - stdout: binary PCM frames 'FXP1' (bus 1 = Master OUT
-//!   stereo, the one transmitted signal; bus 2 = direct share
-//!   audio stereo (bypasses mixer routing/master), bus 253 =
-//!   Discord stereo (same Master OUT), bus 254 = Monitor cue
-//!   stereo (local only), bus 255 = mic-test Master OUT return,
-//!   48 kHz f32 LE). There is no Voice/Mix split bus.
+//!   stereo, the one transmitted signal; also the local
+//!   Monitor playback and mic-test return signal), bus 2 =
+//!   direct share audio stereo (bypasses mixer routing/master),
+//!   bus 253 = Discord stereo (same Master OUT), 48 kHz f32
+//!   LE). There is no Voice/Mix split bus and no Monitor cue /
+//!   mic-test bus: both listen to Master OUT (bus 1) itself.
 //! - `studio-engine scan <path>`: throwaway VST3 scan, JSON to stdout.
 //!
 //! Power: idle activity stops all capture, unloads every VST3 plugin
@@ -276,13 +277,11 @@ fn ensure_editor_chain_slot(
 }
 
 /// The one master stage, applied exactly once per block to the
-/// transmitted union: Voice-labelled component + latency-delayed
-/// Live-labelled component -> master mute/fader -> the single
-/// master insert chain (exactly 5 slots, one instance per slot)
-/// -> Master OUT, which the caller then splits to Voice (mono),
-/// Mix/Live (stereo), Discord, mic test / master meter (PTT
-/// after the master). Monitor is separate (graph component +
-/// master mute/fader, pre-PTT). No plug-in
+/// pre-master union -> master mute/fader -> the single master
+/// insert chain (exactly 5 slots, one instance per slot) ->
+/// Master OUT, the one stereo signal the caller emits for the
+/// Fluxer track, Discord, local Monitor playback, mic test and
+/// the master meter (PTT after the master). No plug-in
 /// duplication and no parameter-edit replication exist: the
 /// editor drives the only instance. No output preamp exists.
 /// Call audio therefore always leaves through the master; there
@@ -363,15 +362,17 @@ fn mark_preload_failed(
     }
 }
 
-/// Post-master push-to-talk gate. PTT sits behind the single
-/// master stage (mute/fader -> inserts A-E), so the whole
-/// Master OUT is gated once before it splits to Fluxer Voice,
-/// Mix/Live and Discord. Master plug-ins keep processing while
-/// gated (tails are gated, state stays coherent). A 5 ms linear
-/// ramp avoids clicks; the first block snaps to the target so a
-/// gated start never leaks. The pre-PTT Monitor split and
-/// direct share audio never pass here.
-fn apply_push_to_talk_gate(
+/// Post-master send gate: call mute AND push-to-talk, OR-ed.
+/// Both sit behind the single master stage (mute/fader ->
+/// inserts A-E), so the whole Master OUT is gated once for
+/// every listener (Fluxer track, Discord, local Monitor
+/// playback, mic test) — this supersedes the old pre-master
+/// voice-mic mute, under which other strips kept sounding.
+/// Master plug-ins keep processing while gated (tails are
+/// gated, state stays coherent). A 5 ms linear ramp avoids
+/// clicks; the first block snaps to the target so a gated
+/// start never leaks. Direct share audio never passes here.
+fn apply_master_out_gate(
     master_out: &mut [f32],
     gated: bool,
     ramp_step_state: &mut Option<u16>,
@@ -398,28 +399,28 @@ fn apply_push_to_talk_gate(
     *ramp_step_state = Some(ramp_step);
 }
 
-/// PTT gate for one block, aware of send liveness. While no
-/// send is live the gate is held open (mic test alone stays
-/// audible), so the ramp sits at unity; when a send starts
-/// (joining a call, starting live share or Discord sending)
-/// with PTT closed, the first sent block must snap shut
-/// instead of ramping down from unity and leaking 5 ms of
-/// Master OUT. Key press/release during a live send still
-/// ramps for click avoidance.
-fn apply_push_to_talk_gate_for_send(
+/// Send gate for one block, aware of send liveness. While no
+/// send is live the gate is held open (mic test / Monitor
+/// listening alone stays audible), so the ramp sits at unity;
+/// when a send starts (joining a call, starting live share or
+/// Discord sending) while muted or PTT-closed, the first sent
+/// block must snap shut instead of ramping down from unity and
+/// leaking 5 ms of Master OUT. Mute/PTT changes during a live
+/// send still ramp for click avoidance.
+fn apply_master_out_gate_for_send(
     master_out: &mut [f32],
-    push_to_talk_gated: bool,
+    gated: bool,
     send_live: bool,
     previous_send_live: &mut bool,
     ramp_step_state: &mut Option<u16>,
 ) {
-    if send_live && !*previous_send_live && push_to_talk_gated {
+    if send_live && !*previous_send_live && gated {
         *ramp_step_state = None;
     }
     *previous_send_live = send_live;
-    apply_push_to_talk_gate(
+    apply_master_out_gate(
         master_out,
-        push_to_talk_gated && send_live,
+        gated && send_live,
         ramp_step_state,
     );
 }
@@ -917,9 +918,7 @@ fn audio_loop(
     let mut editor_options: std::collections::HashMap<String, EditorRequest> = std::collections::HashMap::new();
     let master_seq = AtomicU64::new(0);
     let share_direct_seq = AtomicU64::new(0);
-    let monitor_seq = AtomicU64::new(0);
     let discord_seq = AtomicU64::new(0);
-    let local_monitor_seq = AtomicU64::new(0);
     let stdout = std::io::stdout();
     let started = std::time::Instant::now();
     let mut next_levels_deadline_ms = 0.0f64;
@@ -1728,16 +1727,12 @@ fn audio_loop(
             }
         }
 
-        // Voice-mic mute gate (PTT excluded) applies while any
-        // send destination is live; a mic test alone (no
-        // call/share/Discord) must still hear the master output.
-        let voice_send_muted = activity.voice_send_muted
-            && (activity.in_call || activity.live_sharing || activity.discord_sending);
+        // No pre-master mute: the graph sums everything routed
+        // to Master; call mute and PTT gate Master OUT below.
         mixer_graph.evaluate_into(
             &config,
             &graph_inputs,
             &["voice-mic"],
-            voice_send_muted,
             &suppress_source_ids,
             &mut graph_out,
         );
@@ -1768,23 +1763,24 @@ fn audio_loop(
         // Master is the only transmitted OUT destination and
         // Master OUT is one stereo signal: Fluxer publishes it
         // as a single stereo track, Discord receives the same
-        // signal, mic-test/master meter return it. No Voice/Mix
-        // split, so nothing is heard twice. Monitor cue is a
-        // separate local-only component (below).
+        // signal, and local Monitor playback / mic test / the
+        // master meter listen to it itself. No Voice/Mix split
+        // and no Monitor cue mix, so nothing is heard twice.
         let mut master_out = graph_out.master.clone();
         apply_master_stage(&mut master_chain, &mut master_out, &config, activity.meters_visible, &events);
         clamp_output(&mut master_out);
-        // PTT behind the master: gate Master OUT once so the
-        // Fluxer track, Discord, mic-test return and the master
-        // meter all carry the gated signal while a send is live.
-        // Mic test alone stays audible (checking without holding
-        // PTT); the Monitor cue and direct share are separate
-        // paths and are not gated here.
+        // Mute + PTT behind the master: gate Master OUT once
+        // so the Fluxer track, Discord, local Monitor playback,
+        // the mic-test return and the master meter all carry
+        // the gated signal while a send is live (Monitor hears
+        // exactly what is sent). With no live send the gate
+        // stays open, so mic test / Monitor listening alone is
+        // audible. Direct share is exempt and not gated here.
         let send_live =
             activity.in_call || activity.live_sharing || activity.discord_sending;
-        apply_push_to_talk_gate_for_send(
+        apply_master_out_gate_for_send(
             &mut master_out,
-            activity.push_to_talk_gated,
+            activity.voice_send_muted || activity.push_to_talk_gated,
             send_live,
             &mut push_to_talk_send_live,
             &mut push_to_talk_ramp_step,
@@ -1805,9 +1801,16 @@ fn audio_loop(
             master_right_db = live_right_db;
         }
 
-        if activity.in_call || activity.live_sharing {
+        // Master OUT (bus 1) is emitted for every listener of
+        // the one signal: the Fluxer track (call/share), local
+        // Monitor playback (a Monitor switch route is on) and
+        // the mic-test return. One frame, one signal; main
+        // forwards it and each renderer consumer decides by
+        // its own state (publish bridge / monitor flag / test).
+        let monitor_playback = config.monitor_playback_enabled() && activity.any_audio();
+        if activity.in_call || activity.live_sharing || activity.mic_test_monitor || monitor_playback {
             encode_pcm_frame(1, 2, master_seq.fetch_add(1, Ordering::SeqCst) as u32, &master_tap, &mut frame_bytes);
-            if share_direct_live {
+            if (activity.in_call || activity.live_sharing) && share_direct_live {
                 encode_pcm_frame(2, 2, share_direct_seq.fetch_add(1, Ordering::SeqCst) as u32, &share_direct_block, &mut frame_bytes);
             }
         }
@@ -1829,34 +1832,6 @@ fn audio_loop(
                 encode_pcm_frame(253, 2, discord_seq.fetch_add(1, Ordering::SeqCst) as u32, &master_tap, &mut frame_bytes);
             }
         }
-        // Local Monitor (bus 254): graph monitor component
-        // (every Monitor cue send, gain/pan/mute effective,
-        // transmitting sources included) scaled by master
-        // mute/fader only, pre-PTT so PTT-closed monitoring
-        // continues. No master inserts here: the single master
-        // instance already processed the transmitted union.
-        let has_monitor_route = config.routes.iter().any(|r| {
-            r.enabled && r.destination() == "local-monitor"
-        });
-        if has_monitor_route && activity.any_audio() {
-            let mut monitor_mix = graph_out.monitor_cue.clone();
-            if config.master_muted {
-                monitor_mix.fill(0.0);
-            } else {
-                let gain = fader_gain_db(config.master_gain_db);
-                for sample in monitor_mix.iter_mut() {
-                    *sample = dsp::sanitize(*sample * gain);
-                }
-            }
-            clamp_output(&mut monitor_mix);
-            encode_pcm_frame(254, 2, local_monitor_seq.fetch_add(1, Ordering::SeqCst) as u32, &monitor_mix, &mut frame_bytes);
-        }
-        if activity.mic_test_monitor {
-            // Mic-test return is Master OUT (bus 255), never
-            // published, never a dry sum.
-            encode_pcm_frame(255, 2, monitor_seq.fetch_add(1, Ordering::SeqCst) as u32, &master_tap, &mut frame_bytes);
-        }
-
         if !frame_bytes.is_empty() {
             let mut lock = stdout.lock();
             if lock.write_all(&frame_bytes).is_err() || lock.flush().is_err() {
@@ -2701,7 +2676,7 @@ mod editor_slot_tests {
         // preloads exactly 1 instance (was 3 destination copies),
         // the rebuilt master chain holds each slot once, and one
         // apply_master_stage call processes the union that then
-        // splits to Voice/Mix/Monitor. A closed gate at B
+        // is Master OUT for every listener. A closed gate at B
         // (threshold 0 dB, range -60) silences a -6 dB block.
         let profile = serde_json::json!({
             "settings": {"masterGainDb": 0, "masterMuted": false},
@@ -3019,16 +2994,16 @@ mod editor_slot_tests {
     }
 
     #[test]
-    fn push_to_talk_gate_is_post_master_single_buffer() {
+    fn master_out_gate_is_post_master_single_buffer() {
         // One Master OUT buffer is gated once, then split.
         // Gated start snaps shut: no leak.
         let mut master_out = vec![0.5; 480];
         let mut gain = None;
-        apply_push_to_talk_gate(&mut master_out, true, &mut gain);
+        apply_master_out_gate(&mut master_out, true, &mut gain);
         assert!(master_out.iter().all(|sample| *sample == 0.0));
         // Opening ramps over 5 ms (240 frames).
         let mut master_out = vec![0.5; 480];
-        apply_push_to_talk_gate(&mut master_out, false, &mut gain);
+        apply_master_out_gate(&mut master_out, false, &mut gain);
         assert!(master_out[0] > 0.0 && master_out[0] < 0.5);
         assert!(master_out
             .chunks_exact(2)
@@ -3040,7 +3015,7 @@ mod editor_slot_tests {
         assert_eq!(master_out[478], 0.5);
         // Closing ramps back to exact silence by the end of the block.
         let mut master_out = vec![0.5; 480];
-        apply_push_to_talk_gate(&mut master_out, true, &mut gain);
+        apply_master_out_gate(&mut master_out, true, &mut gain);
         assert!(master_out[0] < 0.5);
         assert!(master_out
             .chunks_exact(2)
@@ -3051,33 +3026,62 @@ mod editor_slot_tests {
         assert_eq!(master_out[478], 0.0);
         // A following gated block is exact silence throughout.
         let mut master_out = vec![-0.5; 480];
-        apply_push_to_talk_gate(&mut master_out, true, &mut gain);
+        apply_master_out_gate(&mut master_out, true, &mut gain);
         assert!(master_out.iter().all(|sample| *sample == 0.0));
     }
 
     #[test]
-    fn push_to_talk_snaps_shut_when_send_starts_after_idle() {
+    fn master_out_gate_snaps_shut_when_send_starts_after_idle() {
         // Idle / mic-test alone: gate held open at unity.
         let mut ramp = None;
         let mut previous_send_live = false;
         let mut master_out = vec![0.5; 480];
-        apply_push_to_talk_gate_for_send(
+        apply_master_out_gate_for_send(
             &mut master_out, true, false, &mut previous_send_live, &mut ramp,
         );
         assert_eq!(master_out[478], 0.5);
         // Send starts with PTT closed: first block is exact
         // silence, no 5 ms ramp-down leak.
         let mut master_out = vec![0.5; 480];
-        apply_push_to_talk_gate_for_send(
+        apply_master_out_gate_for_send(
             &mut master_out, true, true, &mut previous_send_live, &mut ramp,
         );
         assert!(master_out.iter().all(|sample| *sample == 0.0));
         // Key press during the live send still ramps open.
         let mut master_out = vec![0.5; 480];
-        apply_push_to_talk_gate_for_send(
+        apply_master_out_gate_for_send(
             &mut master_out, false, true, &mut previous_send_live, &mut ramp,
         );
         assert!(master_out[0] > 0.0 && master_out[0] < 0.5);
+        assert_eq!(master_out[478], 0.5);
+    }
+
+    #[test]
+    fn call_mute_alone_gates_whole_master_out_post_master() {
+        // Mute (no PTT) silences every strip in Master OUT, not
+        // just voice: the gate input is voice_send_muted OR
+        // push_to_talk_gated on the single summed buffer.
+        let mut ramp = None;
+        let mut previous_send_live = false;
+        let mut master_out = vec![0.5; 480];
+        apply_master_out_gate_for_send(
+            &mut master_out,
+            true || false,
+            true,
+            &mut previous_send_live,
+            &mut ramp,
+        );
+        assert!(master_out.iter().all(|sample| *sample == 0.0));
+        // No live send: mic test / Monitor alone hears Master
+        // OUT even while muted (gate held open).
+        let mut master_out = vec![0.5; 480];
+        apply_master_out_gate_for_send(
+            &mut master_out,
+            true || false,
+            false,
+            &mut previous_send_live,
+            &mut ramp,
+        );
         assert_eq!(master_out[478], 0.5);
     }
 
