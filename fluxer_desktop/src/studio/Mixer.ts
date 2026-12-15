@@ -426,7 +426,8 @@ function renderLoopbackInputIds(sources: RouteGainContext['sources']): Set<strin
 			.filter(
 				(source) =>
 					source.kind === 'mixer-input' &&
-					(source.inputKind === 'wasapi-loopback' || source.inputGroup === 'render-loopback'),
+					(source.inputGroup === 'render-loopback' ||
+					(source.inputGroup !== 'capture' && source.inputKind === 'wasapi-loopback')),
 			)
 			.map((source) => source.id),
 	);
