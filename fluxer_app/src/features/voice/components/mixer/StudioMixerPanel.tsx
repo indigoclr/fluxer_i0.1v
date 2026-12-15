@@ -8,12 +8,14 @@
  * profile as the スタジオ settings tab: every edit is persisted with
  * `saveProfile`, which reconfigures the native engine immediately.
  *
- * Gate 1 wires only the fixed track through Master OUT; the
- * bank itself enforces the gate display scope. On web (bridge absent)
+ * Gate 2 wires the minimal configuration (fixed + additional
+ * input + stereo Bus) through Master OUT; the bank itself
+ * enforces the gate display scope. On web (bridge absent)
  * they also render nothing. All bridge calls are isolated with
  * try/catch and surface as text inside the panel instead of throwing.
  */
 
+import {minimalMixerProfileView} from '@app/features/voice/components/mixer/MinimalMixer';
 import {
 	FEEDBACK_LOOP_GAIN_CAP_DB,
 	feedbackLoopPath,
@@ -997,18 +999,21 @@ function StudioMixerPanel() {
 	// Feedback-loop warnings depend only on routes + names, not on
 	// fader values: keying by content keeps drag frames from
 	// re-running the cycle search for every route.
-	const routesKey = profile == null ? '' : JSON.stringify(profile.routes);
-	const namesKey = profile == null ? '' : profile.sources.map((x) => `${x.id}=${x.name}`).join('|') + '#' + profile.buses.map((x) => `${x.id}=${x.name}`).join('|');
+	// Warnings cover the displayed minimal configuration only;
+	// hidden saved routes must not surface as current faults.
+	const minimalProfile = profile == null || !isStudioRoutingUiVisible() ? null : minimalMixerProfileView(profile);
+	const routesKey = minimalProfile == null ? '' : JSON.stringify(minimalProfile.routes);
+	const namesKey = minimalProfile == null ? '' : minimalProfile.sources.map((x) => `${x.id}=${x.name}`).join('|') + '#' + minimalProfile.buses.map((x) => `${x.id}=${x.name}`).join('|');
 	const loopWarnings = useMemo<Array<string>>(() => {
-		if (profile == null || !isStudioRoutingUiVisible()) return [];
+		if (minimalProfile == null) return [];
 		const nameById = new Map<string, string>([
-			...profile.buses.map((bus) => [bus.id, bus.name] as const),
-			...profile.sources.map((source) => [source.id, source.name] as const),
+			...minimalProfile.buses.map((bus) => [bus.id, bus.name] as const),
+			...minimalProfile.sources.map((source) => [source.id, source.name] as const),
 		]);
 		const sourceName = (id: string) => nameById.get(id) ?? DESTINATION_LABELS[id] ?? id;
-		return profile.routes.flatMap((route) => {
+		return minimalProfile.routes.flatMap((route) => {
 			if (!route.enabled || route.muted) return [];
-			const loop = feedbackLoopPath(profile.routes.filter((c) => c.id !== route.id), route.fromId, route.toId);
+			const loop = feedbackLoopPath(minimalProfile.routes.filter((c) => c.id !== route.id), route.fromId, route.toId);
 			return loop != null ? [`循環: ${loop.map(sourceName).join(' → ')}。発振防止に実効${FEEDBACK_LOOP_GAIN_CAP_DB}dB上限。割当は保持。`] : [];
 		});
 		// eslint-disable-next-line react-hooks/exhaustive-deps -- content keys above
