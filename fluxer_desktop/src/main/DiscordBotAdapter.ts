@@ -50,6 +50,31 @@ async function cached<T>(key:string,ttl:number,loader:()=>Promise<DiscordActionR
     failureTtlMs:3000,
   }) as Promise<DiscordActionResult<T>>;
 }
+/** Upper bound for one voice-join preparation step (guild/member/
+ * channel fetch, library import). A hung REST/import must surface
+ * as an explicit, retryable join failure instead of leaving the
+ * UI in "joining" forever with no catch ever firing. */
+export const DISCORD_JOIN_PREPARE_TIMEOUT_MS = 15_000;
+export async function withDiscordJoinTimeout<T>(
+	promise: Promise<T>,
+	timeoutMs: number = DISCORD_JOIN_PREPARE_TIMEOUT_MS,
+): Promise<T> {
+	let timer: ReturnType<typeof setTimeout> | null = null;
+	try {
+		return await Promise.race([
+			promise,
+			new Promise<never>((_resolve, reject) => {
+				timer = setTimeout(
+					() => reject(new Error(`Discord voice join preparation timed out after ${timeoutMs}ms`)),
+					timeoutMs,
+				);
+				timer.unref?.();
+			}),
+		]);
+	} finally {
+		if (timer != null) clearTimeout(timer);
+	}
+}
 const prefetchQueued = new Set<string>();
 let prefetchTimer: ReturnType<typeof setTimeout> | null = null;
 /**
@@ -2279,7 +2304,12 @@ export async function joinDiscordVoice(
 	try {
 		leaveDiscordVoice();
 		joinGeneration = voiceJoinGeneration;
-		const guild = await fetchGuild(active, guildId);
+		// Connecting from the preparation stage on: state polls show
+		// it, and any preparation failure/timeout lands in the catch
+		// below as voiceStatus 'error' (retryable), never stuck.
+		voiceStatus = 'connecting';
+		voiceError = null;
+		const guild = await withDiscordJoinTimeout(fetchGuild(active, guildId));
 		if (joinStale()) return {ok: false, error: 'ボイス参加が取り消されました。'};
 		// discord.js forwards Gateway VOICE_STATE_UPDATE to the
 		// @discordjs/voice adapter only when the Bot's own member is
@@ -2290,9 +2320,9 @@ export async function joinDiscordVoice(
 		// (REST, cached afterwards) makes the forwarding — and the
 		// permission checks below — real instead of skipped.
 		if (guild.members.me == null && active.user?.id != null) {
-			await guild.members.fetch(active.user.id).catch(() => null);
+			await withDiscordJoinTimeout(guild.members.fetch(active.user.id).catch(() => null));
 		}
-		if (collectionSize(guild.channels.cache) === 0) { await guild.channels.fetch().catch(() => null); }
+		if (collectionSize(guild.channels.cache) === 0) { await withDiscordJoinTimeout(guild.channels.fetch().catch(() => null)); }
 		if (joinStale()) return {ok: false, error: 'ボイス参加が取り消されました。'};
 		const channel = [...guild.channels.cache.values()].find((entry) => entry.id === channelId);
 		if (channel == null) {
@@ -2332,7 +2362,7 @@ export async function joinDiscordVoice(
 			| ((connection: VoiceConnectionLike, status: unknown, timeout: number) => Promise<unknown>)
 			| undefined;
 		const readyStatus = (voiceLib.VoiceConnectionStatus as {Ready?: unknown} | undefined)?.Ready ?? 'ready';
-		const {Readable} = await import('node:stream');
+		const {Readable} = await withDiscordJoinTimeout(import('node:stream'));
 		// Send jitter buffer (2026-12-15 choppy-audio fix): the
 		// engine produces 5 ms chunks, @discordjs/voice consumes
 		// one 20 ms Opus frame per tick at an unrelated phase.
@@ -2404,7 +2434,7 @@ export async function joinDiscordVoice(
 		// to byte-count only with a named error, never a crash.
 		if (opusDecoderCtor == null) {
 			try {
-				const opusModule = (await import(/* @vite-ignore */ 'opusscript')) as {
+				const opusModule = (await withDiscordJoinTimeout(import(/* @vite-ignore */ 'opusscript'))) as {
 					default?: unknown;
 				};
 				const ctor = (opusModule.default ?? opusModule) as
