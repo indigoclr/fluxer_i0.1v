@@ -20,8 +20,8 @@ describe('resolveStudioSendMode', () => {
 		expect(resolveStudioSendMode({wanted: true, masterReady: true, gate: 0})).toBe('standard');
 		expect(standardMicMayPublish('standard')).toBe(true);
 	});
-	it('production Gate 3 sends Master only, never the standard mic in parallel', () => {
-		expect(VOICE_SEND_GATE).toBe(3);
+	it('production Gate 4 sends Master only, never the standard mic in parallel', () => {
+		expect(VOICE_SEND_GATE).toBe(4);
 		expect(resolveStudioSendMode({wanted: true, masterReady: true})).toBe('master');
 		expect(resolveStudioSendMode({wanted: true, masterReady: false})).toBe('unavailable');
 		expect(standardMicMayPublish('master')).toBe(false);
@@ -49,12 +49,12 @@ describe('gate display scope: unusable functions are not displayed', () => {
 		expect(isStandardInputVolumeUiVisible(0)).toBe(false);
 		expect(isDirectAudioShareUiVisible(0)).toBe(true);
 	});
-	it('production Gate 3 shows routing and plugins, Discord send still hidden', () => {
+	it('production Gate 4 shows routing, plugins and Discord send', () => {
 		expect(isStudioMixerUiVisible()).toBe(true);
 		expect(isStandardInputVolumeUiVisible()).toBe(true);
 		expect(isStudioRoutingUiVisible()).toBe(true);
 		expect(isStudioPluginUiVisible()).toBe(true);
-		expect(isDiscordVoiceSendUiVisible()).toBe(false);
+		expect(isDiscordVoiceSendUiVisible()).toBe(true);
 		expect(isDirectAudioShareUiVisible()).toBe(true);
 	});
 	it('restores each surface only at its wired gate', () => {
@@ -70,7 +70,7 @@ describe('gate display scope: unusable functions are not displayed', () => {
 		for (const sectionId of ['studio-mixer-inputs', 'studio-vst3', 'studio-mixer', 'studio-tracks', 'studio-test']) {
 			expect(isStudioSettingsSectionVisible(sectionId, 0)).toBe(false);
 		}
-		// Gate 3: plugin loading and mixer sections return;
+		// Gate 4: plugin loading and mixer sections return;
 		// manual test stays hidden.
 		expect(isStudioSettingsSectionVisible('studio-test')).toBe(false);
 		for (const sectionId of ['studio-mixer-inputs', 'studio-vst3', 'studio-mixer', 'studio-tracks', 'studio-discord', 'studio-screen-share', 'studio-low-spec']) {
