@@ -198,8 +198,10 @@ export interface StudioEngineStatus {
 
 export interface StudioEngineCallbacks {
 	/** Master OUT PCM (bus 1): interleaved stereo float32,
-	 * 48 kHz. The one transmitted signal; published as a single
-	 * stereo track. There is no Voice/Mix split bus. */
+	 * 48 kHz. The one signal: published as a single stereo
+	 * track and listened to locally by Monitor playback and
+	 * the mic test. There is no Voice/Mix split bus and no
+	 * Monitor cue / mic-test bus. */
 	readonly onMasterPcm?: (samples: Float32Array) => void;
 	/**
 	 * Direct share-audio PCM (bus 2): share-origin capture with
@@ -208,23 +210,10 @@ export interface StudioEngineCallbacks {
 	 */
 	readonly onShareDirectPcm?: (samples: Float32Array) => void;
 	/**
-	 * Mic-test final-output monitor PCM (reserved bus 255):
-	 * interleaved stereo float32, 48 kHz. Monitor only, never
-	 * published; kept off bus 1 so the test return never
-	 * contaminates the published Master track.
-	 */
-	readonly onMonitorPcm?: (samples: Float32Array) => void;
-	/**
 	 * Discord PCM (reserved bus 253): interleaved stereo
 	 * float32, 48 kHz. The same Master OUT as bus 1.
 	 */
 	readonly onDiscordPcm?: (samples: Float32Array) => void;
-	/**
-	 * Monitor cue PCM (reserved bus 254, local only):
-	 * interleaved stereo float32, 48 kHz, for actual playback on
-	 * the selected output device in the renderer.
-	 */
-	readonly onLocalMonitorPcm?: (samples: Float32Array) => void;
 	/** Every parsed engine event, for UI/logging. */
 	readonly onEvent?: (event: StudioEngineEvent) => void;
 	/**
@@ -243,12 +232,8 @@ const PCM_MAGIC = Buffer.from('FXP1', 'ascii');
 const PCM_HEADER_BYTES = 12; // magic(4) + bus(1) + channels(1) + frames u16 + seq u32
 const PCM_BUS_MASTER = 1;
 const PCM_BUS_SHARE_DIRECT = 2;
-/** Reserved mic-test monitor bus; extra publish buses stay <= 16. */
-const PCM_BUS_MONITOR = 255;
-/** Reserved dedicated Discord destination bus. */
+/** Reserved dedicated Discord destination bus (same Master OUT). */
 const PCM_BUS_DISCORD = 253;
-/** Reserved local-monitor destination bus. */
-const PCM_BUS_LOCAL_MONITOR = 254;
 const MAX_PCM_CHANNELS = 8;
 const MAX_PCM_FRAMES_PER_PACKET = 48000; // 1 s at 48 kHz; anything larger is corruption
 const MAX_RESTARTS = 5;
@@ -1604,14 +1589,7 @@ export class StudioEngine {
 				samples[i] = this.pcmBuffer.readFloatLE(PCM_HEADER_BYTES + i * 4);
 			}
 			this.pcmBuffer = this.pcmBuffer.subarray(PCM_HEADER_BYTES + sampleBytes);
-			if (
-				((bus === PCM_BUS_MASTER ||
-					bus === PCM_BUS_MONITOR ||
-					bus === PCM_BUS_DISCORD ||
-					bus === PCM_BUS_LOCAL_MONITOR) &&
-					channels !== 2)
-			)
-				continue;
+			if ((bus === PCM_BUS_MASTER || bus === PCM_BUS_DISCORD) && channels !== 2) continue;
 			if (frames === 0) continue;
 			const lastSeq = this.lastSeqByBus.get(bus);
 			if (lastSeq != null) {
@@ -1644,9 +1622,10 @@ export class StudioEngine {
 				// and never forwarded: Master OUT is bus 1 only.
 				if (bus === PCM_BUS_MASTER) this.callbacks.onMasterPcm?.(samples);
 				else if (bus === PCM_BUS_SHARE_DIRECT) this.callbacks.onShareDirectPcm?.(samples);
-				else if (bus === PCM_BUS_MONITOR) this.callbacks.onMonitorPcm?.(samples);
 				else if (bus === PCM_BUS_DISCORD) this.callbacks.onDiscordPcm?.(samples);
-				else if (bus === PCM_BUS_LOCAL_MONITOR) this.callbacks.onLocalMonitorPcm?.(samples);
+				// Any other bus (incl. retired Monitor cue 254 /
+				// mic-test 255 from an older engine) is ignored:
+				// Monitor and mic test listen to bus 1 itself.
 			} catch (error) {
 				logger.warn('Studio engine PCM callback failed', {
 					message: error instanceof Error ? error.message : String(error),
