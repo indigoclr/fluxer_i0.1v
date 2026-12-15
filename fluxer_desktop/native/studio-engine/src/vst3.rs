@@ -165,6 +165,34 @@ pub const MAX_PLUGIN_STATE_BYTES: usize = 16 * 1024 * 1024;
 #[cfg(windows)]
 pub const STATE_CAPTURE_TIMEOUT_SECS: u64 = 5;
 
+/// Deadline for one editor-open attempt to produce
+/// `editor-opened` / `editor-failed`. The single owner of this
+/// deadline is Electron (`EDITOR_OPEN_TIMEOUT_MS` in
+/// StudioEngine.ts, same value): it covers the queued/replayed
+/// request and both platform editor paths (Windows had no
+/// editor-open deadline either, only the state-capture one
+/// above). On expiry Electron surfaces a named
+/// `editor-failed` (stage=editor-open-timeout), clears the
+/// pending claim so the user can retry, and keeps holding the
+/// engine: vendor GUI creation cannot be killed in-process and
+/// a vendor authorization popup must never be timed out on the
+/// user, so a late `editor-opened` still recovers the slot.
+/// Audio/call never stop for an editor hang, and a timeout is
+/// never a blacklist strike. The native side mirrors the value
+/// only so a retry against a still-hung Linux editor thread
+/// answers with the same named failure instead of blocking the
+/// audio loop on the editor lock or silently claiming success.
+// (Dead on Windows, where only the Electron owner applies it.)
+#[cfg_attr(windows, allow(dead_code))]
+pub const EDITOR_OPEN_TIMEOUT_SECS: u64 = 30;
+
+/// True when an editor-open attempt has run past the deadline
+/// above without a completion event.
+#[cfg_attr(windows, allow(dead_code))]
+pub fn editor_open_timed_out(elapsed: std::time::Duration) -> bool {
+    elapsed >= std::time::Duration::from_secs(EDITOR_OPEN_TIMEOUT_SECS)
+}
+
 #[derive(Default)]
 pub struct StateCaptureGate {
     // in_flight, pending, generation, closed (teardown done:
@@ -576,6 +604,13 @@ mod tests {
         assert_eq!(gate.finish(first), None);
         assert_eq!(gate.begin(), None);
         assert!(!gate.is_current(first));
+    }
+
+    #[test]
+    fn editor_open_deadline_is_thirty_seconds() {
+        assert!(!editor_open_timed_out(std::time::Duration::from_secs(29)));
+        assert!(editor_open_timed_out(std::time::Duration::from_secs(30)));
+        assert!(editor_open_timed_out(std::time::Duration::from_secs(600)));
     }
 
     #[test]
