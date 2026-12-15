@@ -9,6 +9,7 @@ import {
 	minimalMixerProfileView,
 	resolveAdditionalOutput,
 	selectMinimalMixer,
+	defaultAdditionalSource,
 	selectedInputWarning,
 } from './MinimalMixer';
 
@@ -48,6 +49,25 @@ function profile(): MixerProfileLike {
 }
 
 describe('Gate 2/3 minimal mixer selection', () => {
+	it('additional input starts unassigned: no device, no kind/group invented', () => {
+		const source = defaultAdditionalSource();
+		expect(source.deviceId).toBeNull();
+		expect(source.targetProcessId).toBeNull();
+		expect(source.inputKind).toBeUndefined();
+		expect(source.inputGroup).toBeUndefined();
+		const empty: MixerProfileLike = {
+			sources: [{id: 'voice-mic', kind: 'voice-mic', name: 'Mic', enabled: true, deviceId: 'mic-1'}],
+			strips: [{sourceId: 'voice-mic', gainDb: 0, muted: false, solo: false, pan: 0}],
+			buses: [],
+			routes: [],
+			voiceFx: {},
+		};
+		const selection = selectMinimalMixer(empty);
+		expect(selection.additionalSource.deviceId).toBeNull();
+		expect(selection.additionalSource.inputKind).toBeUndefined();
+		expect(selection.additionalOutput).toBe('off');
+	});
+
 	it('selects fixed + first additional + first bus only', () => {
 		const view = minimalMixerProfileView(profile());
 		expect(view.sources.map((source) => source.id)).toEqual(['voice-mic', 'input-2']);
@@ -275,6 +295,22 @@ describe('batch A: additional output + bus selection', () => {
 		expect(additionalSelfCaptures(selectMinimalMixer(saved))).toBe(false);
 		additional.deviceName = 'Speakers';
 		expect(additionalSelfCaptures(selectMinimalMixer(saved))).toBe(true);
+	});
+
+	it('stereo Bus display name is unified to Bus1, saved name/id preserved', () => {
+		const saved = profile();
+		saved.buses[0] = {...saved.buses[0]!, id: 'bus-9', name: 'My Mix'};
+		saved.routes = saved.routes.map((route) =>
+			route.toId === 'bus-1' ? {...route, toId: 'bus-9'} : route,
+		);
+		const selection = selectMinimalMixer(saved);
+		expect(selection.bus.id).toBe('bus-9');
+		expect(selection.bus.name).toBe('Bus1');
+		expect(minimalMixerProfileView(saved).buses.map((bus) => bus.name)).toEqual(['Bus1']);
+		// Display copy only: the saved profile is never rewritten.
+		expect(saved.buses[0]?.name).toBe('My Mix');
+		ensureMinimalMixerEntities(saved);
+		expect(saved.buses[0]?.name).toBe('My Mix');
 	});
 
 	it('reserved bus ids are skipped like the engine', () => {
