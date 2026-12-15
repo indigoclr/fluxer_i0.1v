@@ -16,9 +16,12 @@ import type {ChannelStrip, Route, StudioProfile} from '@electron/studio/Types';
 
 /**
  * Canonical destination of a route: 'master' (the one transmitted
- * OUT), 'local-monitor' (local cue send), or the bus id for bus
- * routes. Legacy Voice/Live/Discord labels are Master: there is
- * no Voice/Mix split and no direct Discord bypass.
+ * OUT), 'local-monitor' (legacy Monitor route: local Master OUT
+ * playback switch only, carries no signal), or the bus id for
+ * bus routes. Legacy Voice/Live/Discord labels are Master:
+ * there is no Voice/Mix split, no Monitor cue mix and no
+ * direct Discord bypass. Local Monitor playback and the mic
+ * test listen to Master OUT itself.
  */
 export function routeDestination(route: {readonly toId: string; readonly masterDestination?: string}): string {
 	if (route.toId === MASTER_IN_ID) {
@@ -31,9 +34,24 @@ export function routeDestination(route: {readonly toId: string; readonly masterD
 	return route.toId;
 }
 
+/**
+ * Local Monitor playback switch: any enabled, unmuted legacy
+ * Monitor route turns local listening to Master OUT itself on.
+ * The route's gain/pan carry no signal (no cue mix exists);
+ * muted/disabled routes keep it off. Mirrors the engine's
+ * monitor_playback_enabled.
+ */
+export function localMonitorPlaybackEnabled(
+	routes: ReadonlyArray<RouteLike>,
+): boolean {
+	return routes.some(
+		(route) => route.enabled && !route.muted && routeDestination(route) === 'local-monitor',
+	);
+}
+
 /** True when an enabled, unmuted route chain from `fromId`
  * reaches Master (the transmitted OUT). Bus hops included;
- * Monitor cue does not count. */
+ * a Monitor switch route does not count. */
 export function reachesMaster(
 	routes: ReadonlyArray<RouteLike>,
 	fromId: string,
@@ -57,8 +75,8 @@ export function reachesMaster(
 
 /**
  * True when a source reaches Master: the studio send can sound.
- * When false the bridge must not take over the call send (it
- * would publish silence and remove the standard mic). An empty
+ * When false Master is not published and the send is
+ * bypass-required (no silent standard-mic fallback). An empty
  * bus routed to Master does not count: `sourceIds` are the
  * profile's source strip ids (Mic + mixer inputs). Without
  * source ids, any enabled Master route counts (legacy callers).
@@ -415,9 +433,10 @@ function renderLoopbackInputIds(sources: RouteGainContext['sources']): Set<strin
 
 /**
  * Per-source self-capture reachability, mirroring Rust
- * reaches_destination: follows bus hops to Master or the Monitor
- * cue. An empty route table reaches nothing (no synthesized
- * canonical paths).
+ * render_loopback_source_self_captures: follows bus hops to
+ * Master only. Local Monitor playback is Master OUT itself, so
+ * a Monitor switch route alone feeds nothing back. An empty
+ * route table reaches nothing (no synthesized canonical paths).
  */
 function renderSourceSelfCaptures(
 	routes: ReadonlyArray<RouteLike>,
@@ -430,7 +449,7 @@ function renderSourceSelfCaptures(
 		for (const route of routes) {
 			if (!route.enabled || route.muted || route.fromId !== node) continue;
 			const label = routeDestination(route);
-			if (label === 'master' || label === 'local-monitor') return true;
+			if (label === 'master') return true;
 			if (!visited.has(label)) {
 				visited.add(label);
 				stack.push(label);
@@ -570,15 +589,14 @@ export function effectiveRouteGainsDb(
 				? -120
 				: (settings?.masterGainDb ?? 0);
 		const destinations = ['master', 'local-monitor', MASTER_IN_ID, 'fluxer-voice', 'fluxer-live', 'discord-bot'];
-		// Master routes pass the single master stage; a Monitor
-		// cue route bypasses master inserts/PTT and its terminal
-		// gain carries no master stage here (Rust
-		// worst_downstream_gain_db terminal_db).
+		// Master routes pass the single master stage. A Monitor
+		// switch route carries no signal, so it contributes no
+		// downstream gain (Rust worst_downstream_gain_db).
 		const terminalDb = (route: RouteLikeFull): number =>
-			routeDestination(route) === 'local-monitor' ? 0 : masterDb;
+			routeDestination(route) === 'local-monitor' ? Number.NEGATIVE_INFINITY : masterDb;
 		const worstDownstream = (start: string): number => {
 			if (destinations.includes(start)) {
-				return start === 'local-monitor' ? 0 : masterDb;
+				return start === 'local-monitor' ? Number.NEGATIVE_INFINITY : masterDb;
 			}
 			let best = Number.NEGATIVE_INFINITY;
 			let guard = 0;
@@ -759,7 +777,7 @@ export function validateRouting(profile: StudioProfile): Array<RoutingProblem> {
 		list.push(route.toId);
 		const label = routeDestination(route);
 		if (label !== route.toId) list.push(label);
-		// Master OUT also feeds Discord (Monitor cue does not).
+		// Master OUT also feeds Discord; a Monitor switch route feeds nothing.
 		if (label === 'master') list.push('discord-bot');
 		edges.set(route.fromId, list);
 	}
@@ -816,8 +834,8 @@ export function validateRouting(profile: StudioProfile): Array<RoutingProblem> {
 	return problems;
 }
 
-/** Enabled, unmuted routes feeding a destination ('master' or
- * 'local-monitor' or a bus id). */
+/** Enabled, unmuted routes feeding a destination ('master', a
+ * Monitor switch route, or a bus id). */
 export function routesFeeding(
 	routes: ReadonlyArray<RouteLike>,
 	destination: string,
