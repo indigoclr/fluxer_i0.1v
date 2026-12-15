@@ -50,11 +50,11 @@ describe('bridge retry backoff', () => {
 	});
 });
 
-describe('Gate 0 standard foundation lifecycle', () => {
-	it('uses the standard send even when the studio bridge is absent', () => {
+describe('Gate 1 Master lifecycle', () => {
+	it('is explicit no-send when the studio bridge is absent (no raw bypass)', () => {
 		notifyStudioRoomConnected({} as never);
-		expect(getStudioVoiceSendState()).toEqual({mode: 'standard', reason: 'gate0-standard-send'});
-		expect(isStandardVoiceSendActive()).toBe(true);
+		expect(getStudioVoiceSendState()).toEqual({mode: 'unavailable', reason: 'bridge-unavailable'});
+		expect(isStandardVoiceSendActive()).toBe(false);
 		expect(isStudioVoiceSendActive()).toBe(false);
 	});
 
