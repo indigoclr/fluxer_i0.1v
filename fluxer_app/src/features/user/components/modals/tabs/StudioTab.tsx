@@ -1144,7 +1144,7 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 					data-flx="user.studio-tab.audio-settings-section"
 					inputExtras={<>
 				<Section id="studio-mixer-inputs" title="ミキサー入力">
-					<Note>入力の選択（①入力デバイス ②出力ループバック ③アプリ出力）はミキサーのI/Oで行います。ここではミキサー入力のチャンネルペア開始番号を設定します。オーディオ共有の指定出力は画面共有ピッカー／ミキサーのAudioで選択します。送り先はミキサーのI/O・センド（Out·Voice／Out·Live／Out·Monitor）。</Note>
+					<Note>入力の選択（①入力デバイス ②出力ループバック ③アプリ出力）はミキサーのI/Oで行います。ここではミキサー入力のチャンネルペア開始番号を設定します。オーディオ共有の指定出力は画面共有ピッカー／ミキサーのAudioで選択します。送り先はミキサーのI/O・センド（バス／Master、センドのみMonitor）。入力はミキサーの「＋入力」で追加できます。</Note>
 					{engine?.silenceWarning?.silent && (
 						<Note>⚠ 無音。ASIO排他出力はミキサーI/Oで①入力デバイス（IFループバック）を選択してください。</Note>
 					)}
