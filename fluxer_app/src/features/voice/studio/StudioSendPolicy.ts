@@ -19,14 +19,18 @@
  * plugin chains inside that same Master OUT. Gate 4 sends
  * that same Master OUT to Discord voice as well (plus the
  * designated-output direct audio share, never screen-share
- * direct audio). Until a later gate is actually wired, its
+ * direct audio). Gate 5 is the combined screen / region /
+ * audio-share acceptance on that same graph: share audio
+ * stays direct (never through Master or PTT), one direct
+ * track only, and the same output chosen on the additional
+ * input is suppressed while it sounds direct. Until a later gate is actually wired, its
  * controls are not displayed at all (not greyed out): every
  * visible control in a build must work in that build. The
  * current UI appearance is preserved for everything that is
  * displayed, and later gates restore the same appearance when
  * their wiring lands.
  */
-export const VOICE_SEND_GATE = 4;
+export const VOICE_SEND_GATE = 5;
 
 export type StudioSendMode = 'standard' | 'master' | 'unavailable' | 'inactive';
 
