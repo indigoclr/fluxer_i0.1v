@@ -338,6 +338,7 @@ interface DiscordModeApi {
 		fixedInputError?: string | null;
 	}>;
 	onDiscordNotification(callback: (notification: DiscordNotificationInfo) => void): () => void;
+	onDiscordMessageActivity?(callback: (channelId: unknown) => void): () => void;
 }
 
 export function getDiscordModeApi(): DiscordModeApi | null {
@@ -1212,16 +1213,32 @@ function DiscordModeScreen() {
 		}
 	}, [api]);
 	useEffect(() => { const chatId = selText || selVoice; if (chatId) void loadHistory(chatId); }, [loadHistory, selText, selVoice]);
-	// Open channel stays current: quiet force-refresh on a poll
-	// (Gateway notifications only cover mentions/DMs, not every
-	// message). Quiet = no loading flicker; scroll handling in
-	// the history effect keeps reading position / new-below pill.
+	// Open channel stays current: Gateway message activity
+	// (every messageCreate/Update/Delete, channel id only)
+	// refreshes the open channel immediately, coalesced so a
+	// burst costs one fetch. The 10 s quiet poll remains only
+	// as a fallback for a missed event / REST-only mode; it no
+	// longer sets the normal new-message delay. Quiet = no
+	// loading flicker; scroll handling in the history effect
+	// keeps reading position / new-below pill.
 	useEffect(() => {
 		const chatId = selText || selVoice;
 		if (!chatId || !displayVisible) return;
+		let activityTimer: number | null = null;
+		const unsubscribe = api?.onDiscordMessageActivity?.((channelId) => {
+			if (channelId !== chatId || activityTimer != null) return;
+			activityTimer = window.setTimeout(() => {
+				activityTimer = null;
+				void loadHistory(chatId, true, true);
+			}, 250);
+		});
 		const timer = window.setInterval(() => { void loadHistory(chatId, true, true); }, 10_000);
-		return () => window.clearInterval(timer);
-	}, [displayVisible, loadHistory, selText, selVoice]);
+		return () => {
+			window.clearInterval(timer);
+			if (activityTimer != null) window.clearTimeout(activityTimer);
+			unsubscribe?.();
+		};
+	}, [api, displayVisible, loadHistory, selText, selVoice]);
 	// No auto-open effect: selection alone never opens the center
 	// panel; only channel-row click handlers below do.
 	const runAction = useCallback(
