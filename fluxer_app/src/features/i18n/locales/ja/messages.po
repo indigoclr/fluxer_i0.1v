@@ -2225,12 +2225,12 @@ msgstr "{productName}は、このネットワークからのアクセスをブ�
 #. Linux settings text before system-wide shortcuts are set up. The desktop environment owns the keys. {productName} is the app name.
 #: src/features/user/components/modals/tabs/components/SystemShortcutsSection.tsx
 msgid "{productName} can ask your desktop to run its keybinds while {productName} is not focused. Your desktop asks you to confirm and lets you pick the keys."
-msgstr "{productName}は、{productName}がフォーカスされていない間もショートカットを実行するようデスクトップに依頼できます。デスクトップで確認が求められ、キーを選択できます。"
+msgstr "{productName}のフォーカス外でもデスクトップがキーを実行。確認とキー選択はデスクトップ側。"
 
 #. Description for the Linux direct input device access switch when it is on but the keyboard can no longer be read, on an X11 session. The app now listens for shortcuts through the X11 display server itself. Keep "X11" as written. {productName} is the app name.
 #: src/features/user/components/modals/tabs/components/SystemShortcutsSection.tsx
 msgid "{productName} can no longer read your keyboard, so it listens for keybinds through X11 instead."
-msgstr "{productName}がキーボードを読み取れなくなったため、代わりにX11経由でショートカットを受け付けます。"
+msgstr "{productName}がキーボードを読めないため、X11経由で受付中。"
 
 #. Description for the Linux direct input device access switch when it is on but the keyboard can no longer be read, for example after a restart removed the access. The app already falls back to the shortcuts the desktop runs. {productName} is the app name.
 #: src/features/user/components/modals/tabs/components/SystemShortcutsSection.tsx
@@ -2240,12 +2240,12 @@ msgstr "{productName}がキーボードを読み取れなくなったため、�
 #. Description for the Linux direct input device access switch when it is on but the keyboard can no longer be read and nothing else runs system-wide shortcuts. {productName} is the app name.
 #: src/features/user/components/modals/tabs/components/SystemShortcutsSection.tsx
 msgid "{productName} can no longer read your keyboard. Keybinds only work while {productName} is focused."
-msgstr "{productName}がキーボードを読み取れなくなりました。ショートカットは{productName}がフォーカスされている間のみ機能します。"
+msgstr "{productName}がキーボードを読めないため、フォーカス中のみ有効。"
 
 #. Linux settings text before system-wide shortcuts are set up on the Hyprland desktop. Hyprland shows no dialog. The config is hyprland.lua on Hyprland 0.55 and later, hyprland.conf before. {productName} is the app name.
 #: src/features/user/components/modals/tabs/components/SystemShortcutsSection.tsx
 msgid "{productName} can register its keybinds with Hyprland so they run while {productName} is not focused. You then bind the keys in your Hyprland config."
-msgstr "{productName}がフォーカスされていない間もショートカットが動作するよう、{productName}はショートカットをHyprlandに登録できます。登録後、Hyprlandの設定でキーをバインドしてください。"
+msgstr "{productName}をHyprlandに登録するとフォーカス外でも有効。キーはHyprland設定で割当。"
 
 #. Inline notice body on Windows. Explains that desktop audio is disabled because productName cannot exclude its own WebRTC/call playback on this OS build.
 #: src/features/voice/utils/VoiceSharedMessageDescriptors.ts
@@ -2349,12 +2349,12 @@ msgstr "{productName}にはマイクへのアクセスが必要です。OSのプ
 #. Camera settings notice shown when camera permission has not been granted.
 #: src/features/user/components/modals/tabs/UserVideoTab.tsx
 msgid "{productName} needs camera access to list your devices."
-msgstr "{productName}がデバイスを一覧表示するには、カメラへのアクセスが必要です。"
+msgstr "{productName}のデバイス一覧にはカメラ許可が必要。"
 
 #. Voice settings notice shown when microphone permission has not been granted.
 #: src/features/user/components/modals/tabs/UserVoiceTab.tsx
 msgid "{productName} needs microphone access to list your devices."
-msgstr "{productName}がデバイスを一覧表示するには、マイクへのアクセスが必要です。"
+msgstr "{productName}のデバイス一覧にはマイク許可が必要。"
 
 #. Body of the screen-permission-denied modal on non-mac desktop platforms. {productName} is Fluxer.
 #: src/features/permissions/system/components/MediaPermissionBlockedModal.tsx
@@ -2374,7 +2374,7 @@ msgstr "{productName}のリカバリーキット"
 #. Subtitle for system-wide shortcuts on the Hyprland desktop after setup. Hyprland shows no list of assigned keys. {productName} is the app name.
 #: src/features/user/components/modals/tabs/components/SystemShortcutsSection.tsx
 msgid "{productName} registered its keybinds with Hyprland. Bind them in your Hyprland config to use them while {productName} is not focused."
-msgstr "{productName}はショートカットをHyprlandに登録しました。{productName}がフォーカスされていない間も使うには、Hyprlandの設定でバインドしてください。"
+msgstr "{productName}はHyprlandに登録済み。フォーカス外で使うにはHyprland設定で割当。"
 
 #. Nagbar shown after the app restarts while the user was connected to a community voice channel. {productName} is Fluxer, {channelName} is the voice channel name, and {communityName} is the community name.
 #: src/features/app/components/layout/app_layout/nagbars/VoiceSessionRestoreNagbar.tsx
@@ -7228,7 +7228,7 @@ msgstr "通話は別ウィンドウで表示中です"
 #. Settings section description. One-line summary of what the settings section controls.
 #: src/features/user/components/settings_utils/section_registry/VoiceVideoSections.ts
 msgid "Call joining and connection display."
-msgstr ""
+msgstr "通話参加と接続表示。"
 
 #. Accessible label for the floating call participants strip shown above the DM message list during an active call.
 #: src/features/channel/components/channel_view/dm_channel_view/shared.ts
@@ -10043,7 +10043,7 @@ msgstr "ディスプレイを接続してから、もう一度お試しくださ
 
 #: src/features/user/components/modals/tabs/UserVoiceTab.tsx
 msgid "Connect a microphone and try again."
-msgstr "マイクを接続して、もう一度お試しください。"
+msgstr "マイクを接続して再試行。"
 
 #. Permission name: allows joining voice channels.
 #. Primary CTA in the mobile voice-channel lobby bottom sheet. Joins the voice channel.
@@ -12072,7 +12072,7 @@ msgstr "コミュニティのカスタム絵文字「{emojiName}」"
 #: src/features/user/components/modals/tabs/components/EntranceSoundSection.tsx
 #: src/features/user/components/modals/tabs/hooks/useEntranceSound.ts
 msgid "Custom entrance sounds are not enabled on this instance."
-msgstr "カスタム入室サウンドは、このインスタンスでは有効になっていません。"
+msgstr "このインスタンスでは無効。"
 
 #. Label of the numeric input shown after choosing "Custom..." in the invite expiration dropdown. The unit is seconds.
 #: src/features/invite/components/modals/InviteModal.tsx
@@ -12111,7 +12111,7 @@ msgstr "カスタム通知"
 #. Description for the custom profile option in the voice tab.
 #: src/features/user/components/modals/tabs/UserVoiceTab.tsx
 msgid "Custom processing only. Adjust activity detection and stereo yourself."
-msgstr ""
+msgstr "カスタム処理のみ。音声検出・ステレオは手動設定。"
 
 #. Settings search synonym. Used to match this term when the user types it in the settings search bar.
 #: src/features/user/components/settings_utils/section_registry/VoiceVideoSections.ts
@@ -14292,7 +14292,7 @@ msgstr "各コードは、認証アプリの代わりとして一度だけ使用
 #. Note under the list of system-wide shortcuts on Linux. The desktop cannot assign one key to two actions.
 #: src/features/user/components/modals/tabs/components/SystemShortcutsSection.tsx
 msgid "Each key can run only one system-wide keybind."
-msgstr "各キーで実行できるシステム全体のショートカットは1つだけです。"
+msgstr "1キーにつき割当は1つだけ。"
 
 #. Setup wizard body for the optional API keys.
 #: src/features/app/components/setup/SetupServicesStep.tsx
@@ -17019,17 +17019,17 @@ msgstr "英国の方だけのお楽しみ…"
 #. Warning on GNOME when the push-to-mute shortcut uses a key combination. Letting go of a modifier key such as Ctrl before the main key can leave the microphone muted.
 #: src/features/user/components/modals/tabs/components/SystemShortcutsSection.tsx
 msgid "For push-to-mute, use a single key without Ctrl, Alt or Shift. With a combination, let go of the main key first or the microphone can stay muted."
-msgstr "プッシュトゥミュートには、Ctrl、Alt、Shiftを含まない単一のキーを使用してください。組み合わせキーの場合は、先にメインキーを離さないとマイクがミュートのままになることがあります。"
+msgstr "Ctrl／Alt／Shiftなしの単一キーが安全。組合せではメインキーを先に離す（ミュートが残る恐れ）。"
 
 #. Warning on GNOME when the push-to-talk shortcut uses a key combination. Letting go of a modifier key such as Ctrl before the main key can leave the microphone on.
 #: src/features/user/components/modals/tabs/components/SystemShortcutsSection.tsx
 msgid "For push-to-talk, use a single key without Ctrl, Alt or Shift. With a combination, let go of the main key first or the microphone can stay on."
-msgstr "プッシュトゥトークには、Ctrl、Alt、Shiftを含まない単一のキーを使用してください。組み合わせキーの場合は、先にメインキーを離さないとマイクがオンのままになることがあります。"
+msgstr "Ctrl／Alt／Shiftなしの単一キーが安全。組合せではメインキーを先に離す（マイクが残る恐れ）。"
 
 #. Warning on GNOME when a hold shortcut uses a key combination. Letting go of a modifier key such as Ctrl before the main key can leave the shortcut active.
 #: src/features/user/components/modals/tabs/components/SystemShortcutsSection.tsx
 msgid "For this keybind, use a single key without Ctrl, Alt or Shift. With a combination, let go of the main key first or the keybind can stay active."
-msgstr "このショートカットには、Ctrl、Alt、Shiftを含まない単一のキーを使用してください。組み合わせキーの場合は、先にメインキーを離さないとショートカットが有効なままになることがあります。"
+msgstr "Ctrl／Alt／Shiftなしの単一キーが安全。組合せではメインキーを先に離す（有効なまま残る恐れ）。"
 
 #. Warning on GNOME when the voice activity priority shortcut uses a key combination. Letting go of a modifier key such as Ctrl before the main key can leave priority speaking on. "Voice activity priority" is the shortcut name.
 #: src/features/user/components/modals/tabs/components/SystemShortcutsSection.tsx
@@ -17236,7 +17236,7 @@ msgstr "フレームレート"
 #. Video settings note shown when higher frame rates require premium.
 #: src/features/user/components/modals/tabs/UserVideoTab.tsx
 msgid "Frame rates above 30 FPS require {premiumProductName}"
-msgstr "30 FPSを超えるフレームレートには{premiumProductName}が必要です"
+msgstr "30 FPS超は{premiumProductName}が必要"
 
 #. Country name. EU member state in the illegal-content report country dropdown.
 #: src/features/moderation/components/report/OptionDescriptors.ts
@@ -18628,7 +18628,7 @@ msgstr "長押しで録音。上にドラッグしてロック、指を離して
 #. Hint under a system-wide hold shortcut such as push-to-talk on Linux. The desktop ignores the key while other modifier keys are held.
 #: src/features/user/components/modals/tabs/keybinds_tab/SystemShortcutRowHint.tsx
 msgid "Holding Shift, Ctrl or Alt blocks this keybind. Add alternates in your system settings."
-msgstr "Shift、Ctrl、Altを押している間は、このショートカットは反応しません。システム設定で代替キーを追加してください。"
+msgstr "Shift／Ctrl／Alt押下中は反応しない。代替キーはシステム設定で追加。"
 
 #. Sidebar home button tooltip when the instance turns off direct messages, friend requests and personal notes.
 #: src/features/app/components/layout/MobileBottomNav.tsx
@@ -18776,12 +18776,12 @@ msgstr "ハイパーリンク"
 #. Instructions for the Hyprland desktop, shown above config lines for hyprland.lua (Hyprland 0.55 and later) and for hyprland.conf (before 0.55). Keep "KEY" exactly as written.
 #: src/features/user/components/modals/tabs/components/SystemShortcutsSection.tsx
 msgid "Hyprland has no keybind dialog. Add the lines for your Hyprland version to your Hyprland config and replace KEY with the key you want."
-msgstr "Hyprlandにはショートカットのダイアログがありません。お使いのHyprlandのバージョンに合った行をHyprlandの設定に追加し、KEYを使いたいキーに置き換えてください。"
+msgstr "ダイアログなし。バージョンに合う行を設定へ追加し、KEYを希望キーへ置換。"
 
 #. Instructions for the Hyprland desktop when the app id is unknown. The config is hyprland.lua on Hyprland 0.55 and later, hyprland.conf before.
 #: src/features/user/components/modals/tabs/components/SystemShortcutsSection.tsx
 msgid "Hyprland has no keybind dialog. Bind the keys in your Hyprland config."
-msgstr "Hyprlandにはショートカットのダイアログがありません。Hyprlandの設定でキーをバインドしてください。"
+msgstr "ダイアログなし。Hyprland設定で割当。"
 
 #. Label above Hyprland config lines in the older hyprlang format. Keep "hyprland.conf" exactly as written.
 #: src/features/user/components/modals/tabs/components/SystemShortcutsSection.tsx
@@ -19627,7 +19627,7 @@ msgstr "入力音量"
 #. Settings section description. One-line summary of what the settings section controls.
 #: src/features/user/components/settings_utils/section_registry/VoiceVideoSections.ts
 msgid "Input, processing, mixer, then output."
-msgstr ""
+msgstr "入力→処理→ミキサー→出力。"
 
 #: src/features/user/components/modals/tabs/component_gallery_tab/index.tsx
 msgid "Inputs & text"
@@ -20479,7 +20479,7 @@ msgstr "このページは安全な場所に保管してください。パスワ
 #. Description for push-to-talk release delay.
 #: src/features/user/components/modals/tabs/UserVoiceTab.tsx
 msgid "Keep transmitting briefly after release."
-msgstr "ボタンを離した後も、しばらく送信し続けます。"
+msgstr "離した後も少し送信を続ける。"
 
 #. Settings search entry description. One-line summary of what the settings search entry controls.
 #: src/features/user/components/settings_utils/search_index/DesktopSettingsIndex.ts
@@ -20527,7 +20527,7 @@ msgstr "キーボードショートカット"
 #. Short helper text in the keybinds tab.
 #: src/features/user/components/modals/tabs/keybinds_tab/CustomKeybindsList.tsx
 msgid "Keybinds are paused while recording."
-msgstr "記録中はショートカットが一時停止されます。"
+msgstr "記録中は一時停止。"
 
 #. Settings search synonym. Used to match this term when the user types it in the settings search bar.
 #: src/features/user/components/settings_utils/section_registry/SharedDescriptors.ts
@@ -20906,12 +20906,12 @@ msgstr "このコミュニティで再び他のメンバーの声が聞こえる
 #. Description for the Linux direct input device access switch while it is on, on a desktop that can also run system-wide shortcuts itself (KDE, GNOME, Hyprland). {productName} is the app name.
 #: src/features/user/components/modals/tabs/components/SystemShortcutsSection.tsx
 msgid "Lets {productName} read your keyboard directly. Turn this off to set up keybinds through your desktop instead."
-msgstr "{productName}がキーボードを直接読み取れるようにします。デスクトップ経由でショートカットを設定する場合は、オフにしてください。"
+msgstr "{productName}がキーボードを直接読む。オフでデスクトップ経由に切替。"
 
 #. Description for the Linux direct input device access switch. {productName} is the app name.
 #: src/features/user/components/modals/tabs/components/SystemShortcutsSection.tsx
 msgid "Lets {productName} read your keyboard directly. Your system already allows this."
-msgstr "{productName}がキーボードを直接読み取れるようにします。システムでは既に許可されています。"
+msgstr "{productName}がキーボードを直接読む。システム許可済み。"
 
 #. Description of the "Allow transparent desktop window" switch in Settings > Themes.
 #: src/features/theme_settings/components/DesktopWindowSection.tsx
@@ -24152,7 +24152,7 @@ msgstr "まだ接続はありません"
 
 #: src/features/user/components/modals/tabs/keybinds_tab/CustomKeybindsList.tsx
 msgid "No custom keybinds match that search."
-msgstr "検索条件に一致するカスタムショートカットはありません。"
+msgstr "一致する割当なし。"
 
 #: src/features/voice/components/modals/ScreenSharePickerModal.tsx
 msgid "No displays found"
@@ -24253,7 +24253,7 @@ msgstr "ショートカットは設定されていません"
 
 #: src/features/user/components/modals/tabs/keybinds_tab/CustomKeybindsList.tsx
 msgid "No keybinds assigned yet. Add one to build your own."
-msgstr ""
+msgstr "未割当。追加して作成。"
 
 #: src/features/user/components/modals/tabs/keybinds_tab/DefaultKeybindsList.tsx
 msgid "No keybinds match that search."
@@ -27928,12 +27928,12 @@ msgstr "プッシュトゥトーク（制限あり）"
 #. Voice settings warning on GNOME when the desktop has no key assigned to push-to-talk. Keep "Settings" and "Apps" as the GNOME menu names in your language. {productName} is the app name.
 #: src/features/user/components/modals/tabs/components/SystemShortcutsSection.tsx
 msgid "Push-to-talk has no system-wide key yet. To set one, go to Settings > Apps > {productName}."
-msgstr "プッシュトゥトークにシステム全体のキーがまだ割り当てられていません。設定するには、「設定」>「アプリ」>「{productName}」を開いてください。"
+msgstr "システム全体のキー未割当。設定は「設定」>「アプリ」>「{productName}」。"
 
 #. Voice settings warning on KDE Plasma when the desktop has no key assigned to push-to-talk. Keep "System Settings", "Keyboard" and "Shortcuts" as the KDE menu names in your language. {productName} is the app name.
 #: src/features/user/components/modals/tabs/components/SystemShortcutsSection.tsx
 msgid "Push-to-talk has no system-wide key yet. To set one, go to System Settings > Keyboard > Shortcuts > {productName}."
-msgstr "プッシュトゥトークにシステム全体のキーがまだ割り当てられていません。設定するには、「システム設定」>「キーボード」>「ショートカット」>「{productName}」を開いてください。"
+msgstr "システム全体のキー未割当。設定は「システム設定」>「キーボード」>「ショートカット」>「{productName}」。"
 
 #. Voice settings warning on an unrecognized Linux desktop when the desktop has no key assigned to push-to-talk.
 #: src/features/user/components/modals/tabs/components/SystemShortcutsSection.tsx
@@ -27978,22 +27978,22 @@ msgstr "デスクトップでシステム全体のショートカットが設定
 #. Voice settings warning shown when macOS Input Monitoring is required for system-wide push-to-talk. {productName} is the app name and {permissionName} is the macOS permission name.
 #: src/features/user/components/modals/tabs/UserVoiceTab.tsx
 msgid "Push-to-talk only works while {productName} is focused until {permissionName} is enabled."
-msgstr "{permissionName}を有効にするまで、プッシュトゥトークは{productName}がフォーカスされている間のみ機能します。"
+msgstr "{permissionName}を有効にするまで、{productName}がフォーカス中のみ有効。"
 
 #. Voice settings warning on Linux before system-wide shortcuts are set up. {productName} is the app name.
 #: src/features/user/components/modals/tabs/components/SystemShortcutsSection.tsx
 msgid "Push-to-talk only works while {productName} is focused until you set up system-wide keybinds."
-msgstr "システム全体のショートカットを設定するまで、プッシュトゥトークは{productName}がフォーカスされている間のみ機能します。"
+msgstr "システム全体のキーを設定するまで、{productName}のフォーカス中のみ有効。"
 
 #. Voice settings warning shown when push-to-talk is enabled in a browser.
 #: src/features/user/components/modals/tabs/UserVoiceTab.tsx
 msgid "Push-to-talk only works while the browser tab is focused."
-msgstr "プッシュトゥトークは、ブラウザのタブがアクティブな場合にのみ機能します。"
+msgstr "ブラウザのタブがアクティブな間だけ有効。"
 
 #. Linux warning next to the direct input device access switch when push-to-talk only has a key assigned by the desktop. With direct input on, only the push-to-talk key set in the app works, and without one the microphone sends whenever you speak. {productName} is the app name.
 #: src/features/user/components/modals/tabs/components/SystemShortcutsSection.tsx
 msgid "Push-to-talk will use the key you set in {productName}. Set one first, or your microphone will use voice activity."
-msgstr "プッシュトゥトークには{productName}で設定したキーが使われます。先にキーを設定してください。設定しないと、マイクは音声アクティビティで動作します。"
+msgstr "{productName}で設定したキーを使用。未設定だと音声検出で送信。"
 
 #. Modal description shown when a push-to-talk shortcut is pressed while the user is self-deafened.
 #: src/features/app/keybindings/keybind_manager/shared.ts
@@ -28003,12 +28003,12 @@ msgstr "プッシュトゥトークでは、スピーカーミュート中にマ
 #. Voice settings note on the Hyprland desktop when the app id is unknown. The config is hyprland.lua on Hyprland 0.55 and later, hyprland.conf before. {productName} is the app name.
 #: src/features/user/components/modals/tabs/components/SystemShortcutsSection.tsx
 msgid "Push-to-talk works outside {productName} only after you bind it in your Hyprland config."
-msgstr "プッシュトゥトークを{productName}の外で使うには、Hyprlandの設定でバインドする必要があります。"
+msgstr "{productName}の外で使うにはHyprland設定で割当が必要。"
 
 #. Voice settings note on the Hyprland desktop, shown above config lines for hyprland.lua (Hyprland 0.55 and later) and for hyprland.conf (before 0.55). Keep "KEY" exactly as written. {productName} is the app name.
 #: src/features/user/components/modals/tabs/components/SystemShortcutsSection.tsx
 msgid "Push-to-talk works outside {productName} only after you bind it in your Hyprland config. Add the line for your Hyprland version and replace KEY with the key you want."
-msgstr "プッシュトゥトークを{productName}の外で使うには、Hyprlandの設定でバインドする必要があります。お使いのHyprlandのバージョンに合った行を追加し、KEYを使いたいキーに置き換えてください。"
+msgstr "{productName}の外で使うにはHyprland設定で割当が必要。バージョンに合う行を追加し、KEYを希望キーへ置換。"
 
 #. Subsection title in the video tab. Keep it concise.
 #: src/features/user/components/modals/tabs/UserVideoTab.tsx
@@ -31717,7 +31717,7 @@ msgstr "このコミュニティではメッセージを送信できません"
 #. Description for the stereo microphone switch in the voice settings.
 #: src/features/voice/utils/VoiceMessageDescriptors.ts
 msgid "Sends both channels of a stereo microphone. Needs a channel at 64 kbps or higher."
-msgstr ""
+msgstr "ステレオ両chを送信。64 kbps以上のチャンネルが必要。"
 
 #. Settings search synonym. Used to match this term when the user types it in the settings search bar.
 #: src/features/user/utils/UserMessageDescriptors.ts
@@ -31943,7 +31943,7 @@ msgstr "投票に参加するには、パスワードを設定してください
 #. Video settings note shown when a streaming preset decides the screen share resolution and frame rate. preset is the Gaming or Screen share preset label, and Custom is the third preset label.
 #: src/features/user/components/modals/tabs/UserVideoTab.tsx
 msgid "Set by the {preset} preset. Picking a value here switches to Custom."
-msgstr "{preset}プリセットによって設定されています。ここで値を選択すると「カスタム」に切り替わります。"
+msgstr "{preset}プリセットで設定中。変更するとカスタムへ切替。"
 
 #. Short label in the custom status bottom sheet. Keep it concise.
 #: src/features/user/components/modals/CustomStatusBottomSheet.tsx
@@ -33004,7 +33004,7 @@ msgstr "Windowsのシステムフォントではなく、以前のデフォル�
 
 #: src/features/user/components/modals/tabs/UserVoiceTab.tsx
 msgid "Show the ID of each voice connection next to people in calls and in voice channels. With it off, each device shows its type."
-msgstr "通話中やボイスチャンネルで、各ボイス接続のIDをユーザー名の横に表示します。オフにすると、各デバイスの種類が表示されます。"
+msgstr "名前の横に接続IDを表示。オフではデバイス種別を表示。"
 
 #. Row in the quick CSS editor shortcuts dialog.
 #: src/features/theme_settings/components/QuickCssShortcutsModal.tsx
@@ -35312,7 +35312,7 @@ msgstr "システム全体のショートカット"
 #. Linux settings text when setting up system-wide shortcuts failed.
 #: src/features/user/components/modals/tabs/components/SystemShortcutsSection.tsx
 msgid "System-wide keybinds could not be set up."
-msgstr "システム全体のショートカットを設定できませんでした。"
+msgstr "システム全体のキーを設定できませんでした。"
 
 #. Hint under a shortcut on Linux showing the key the desktop assigned. {trigger} is the key, as named by the desktop.
 #: src/features/user/components/modals/tabs/keybinds_tab/SystemShortcutRowHint.tsx
@@ -36878,7 +36878,7 @@ msgstr "このインスタンスにはすでに管理者がいます。そのア
 #. Neutral video settings note shown when instance limits cap screen share quality. {resolution} is a short label such as 1080p and {frameRate} is a whole number such as 30. FPS is a technical token.
 #: src/features/user/components/modals/tabs/UserVideoTab.tsx
 msgid "This instance currently allows screen sharing up to {resolution} at {frameRate} FPS."
-msgstr "このインスタンスでは現在、最大{resolution}、{frameRate}FPSで画面共有が可能です。"
+msgstr "画面共有は最大{resolution}／{frameRate} FPS。"
 
 #. Setup wizard body explaining why the administrator needs a recovery kit.
 #: src/features/app/components/setup/SetupRecoveryKitStep.tsx
@@ -37039,7 +37039,7 @@ msgstr "これはあなた自身のアカウントで、このインスタンス
 #. Hint under the push-to-talk key recorder in voice settings on Linux when the desktop owns system-wide shortcuts. {settingsTabName} is the name of the settings tab with keyboard shortcuts and {sectionName} the title of its system-wide shortcuts section, both filled in by the app. {productName} is the app name.
 #: src/features/user/components/modals/tabs/keybinds_tab/SystemShortcutRowHint.tsx
 msgid "This key works while {productName} is focused. Your desktop sets the system-wide key, under {settingsTabName} > {sectionName}."
-msgstr "このキーは{productName}がフォーカスされている間に機能します。システム全体のキーはデスクトップが設定し、{settingsTabName} > {sectionName}で確認できます。"
+msgstr "このキーは{productName}のフォーカス中のみ有効。システム全体のキーは{settingsTabName} > {sectionName}で確認。"
 
 #. Extra file-too-large alert sentence shown when premium upload-limit upgrades are unavailable.
 #: src/features/messaging/components/alerts/FileSizeTooLargeModal.tsx
@@ -37226,7 +37226,7 @@ msgstr "すべての色、フォント、サイズの設定が削除されます
 #. Confirmation description in the keybinds tab. Keep the tone plain and specific.
 #: src/features/user/components/modals/tabs/keybinds_tab/CustomKeybindsList.tsx
 msgid "This removes every keybind assignment. All actions become unassigned. This cannot be undone."
-msgstr ""
+msgstr "全割当を削除し、未割当に戻す。取り消し不可。"
 
 #. Shown in the modal that applies a shared theme to the current account's own theme. {username} is the account's username and {instanceName} is its instance.
 #: src/features/theme/components/modals/ThemeAcceptModal.tsx
@@ -37726,12 +37726,12 @@ msgstr "から"
 #. Instructions for GNOME. Keep "Settings" and "Apps" as the GNOME menu names in your language. {productName} is the app name.
 #: src/features/user/components/modals/tabs/components/SystemShortcutsSection.tsx
 msgid "To change the keys, go to Settings > Apps > {productName}."
-msgstr "キーを変更するには、「設定」>「アプリ」>「{productName}」を開いてください。"
+msgstr "変更は「設定」>「アプリ」>「{productName}」。"
 
 #. Instructions for KDE Plasma. Keep "System Settings", "Keyboard" and "Shortcuts" as the KDE menu names in your language. {productName} is the app name.
 #: src/features/user/components/modals/tabs/components/SystemShortcutsSection.tsx
 msgid "To change the keys, go to System Settings > Keyboard > Shortcuts > {productName}."
-msgstr "キーを変更するには、「システム設定」>「キーボード」>「ショートカット」>「{productName}」を開いてください。"
+msgstr "変更は「システム設定」>「キーボード」>「ショートカット」>「{productName}」。"
 
 #. Instructions for changing system-wide shortcut keys on an unrecognized Linux desktop.
 #: src/features/user/components/modals/tabs/components/SystemShortcutsSection.tsx
@@ -39432,7 +39432,7 @@ msgstr "最新、最終コピー: {when}"
 #. Linux settings text when the installed desktop app is too old for system-wide shortcuts. {productName} is the app name.
 #: src/features/user/components/modals/tabs/components/SystemShortcutsSection.tsx
 msgid "Update {productName} to use system-wide keybinds on Wayland."
-msgstr "Waylandでシステム全体のショートカットを使うには、{productName}をアップデートしてください。"
+msgstr "Waylandで使うには{productName}を更新。"
 
 #. Message placeholder shown when the app cannot render a newer message type.
 #: src/features/channel/components/UnknownMessage.tsx
@@ -40081,7 +40081,7 @@ msgstr "リカバリーキットを使用してください"
 #. Description text in the entrance sound section.
 #: src/features/user/components/modals/tabs/components/EntranceSoundSection.tsx
 msgid "Used by default unless a community or DM sound overrides it."
-msgstr "コミュニティまたはDMのサウンドで上書きされない限り、デフォルトで使用されます。"
+msgstr "個別設定がなければこれを使用。"
 
 #. Description text in the entrance sound section.
 #: src/features/user/components/modals/tabs/components/EntranceSoundSection.tsx
@@ -40091,12 +40091,12 @@ msgstr "すべてのダイレクトメッセージ通話で使用されます。
 #. Description text in the entrance sound section.
 #: src/features/user/components/modals/tabs/components/EntranceSoundSection.tsx
 msgid "Used in communities that do not have their own sound set."
-msgstr "独自のサウンドセットがないコミュニティで使用されます。"
+msgstr "個別設定のないコミュニティで使用。"
 
 #. Description text in the entrance sound section.
 #: src/features/user/components/modals/tabs/components/EntranceSoundSection.tsx
 msgid "Used in communities that do not have their own sound."
-msgstr "独自のサウンドがないコミュニティで使用されます。"
+msgstr "個別設定のないコミュニティで使用。"
 
 #. Description for a WebRTC content hint select. Custom, Gaming and Screen share are the stream quality preset labels.
 #: src/features/user/components/modals/tabs/advanced_settings_tab/AdvancedVideoControls.tsx
@@ -40106,12 +40106,12 @@ msgstr "カスタムモードで使用されます。ゲームと画面共有の
 #. Description text in the entrance sound section.
 #: src/features/user/components/modals/tabs/components/EntranceSoundSection.tsx
 msgid "Used in direct-message calls. If you do not set one, your global sound is used instead."
-msgstr "ダイレクトメッセージの通話で使用されます。設定しない場合は、グローバルのサウンドが使用されます。"
+msgstr "DM通話で使用。未設定なら全体の音を使用。"
 
 #. Description text in the entrance sound section. Preserve {productName}; it is inserted by code and must appear verbatim in the translation.
 #: src/features/user/components/modals/tabs/components/EntranceSoundSection.tsx
 msgid "Used in this community. If you do not set one, {productName} falls back to your community default, then your global default."
-msgstr "このコミュニティで使用されます。設定しない場合、{productName}はコミュニティのデフォルト設定、それもなければグローバルのデフォルト設定を使用します。"
+msgstr "このコミュニティで使用。未設定なら{productName}はコミュニティ既定→全体既定の順。"
 
 #. Description text in the entrance sound section.
 #: src/features/user/components/modals/tabs/components/EntranceSoundSection.tsx
@@ -41084,7 +41084,7 @@ msgstr "音声ミュート解除"
 
 #: src/features/user/components/modals/tabs/UserVoiceTab.tsx
 msgid "Voice uses your system output device in this browser. Change it in your system settings."
-msgstr "このブラウザでは、音声はシステムの出力デバイスから再生されます。変更するにはシステム設定を開いてください。"
+msgstr "このブラウザではシステムの出力デバイスを使用。変更はシステム設定で。"
 
 #. Generic media-player / voice control: volume slider label.
 #. Settings search synonym. Used to match this term when the user types it in the settings search bar.
@@ -41792,7 +41792,7 @@ msgstr "会話の種類"
 
 #: src/features/user/components/modals/tabs/UserVoiceTab.tsx
 msgid "While push-to-talk is on, your keybind controls your microphone, so the mute button is disabled."
-msgstr "プッシュトゥトークがオンの場合、ショートカットでマイクを操作するため、ミュートボタンは無効になります。"
+msgstr "キーでマイクを操作するため、ミュートボタンは無効。"
 
 #. Note under the Visionary badge row in the "Badges" profile settings. {labsName} is the name of the official community, such as Fluxer Labs. Visionary is the role name and #operators is a channel name, keep both as is. Masked means the switch "Mask Visionary as subscription" is on.
 #: src/features/user/components/modals/tabs/my_profile_tab/ProfileBadgeSettings.tsx
@@ -41989,7 +41989,7 @@ msgstr "「友達とすべてのコミュニティ」以外を選ぶと、{labsN
 #. Description under the screen share bitrate select in the video tab. Automatic is the label of the default option.
 #: src/features/user/components/modals/tabs/UserVideoTab.tsx
 msgid "With Automatic, the bitrate follows your resolution and frame rate. Higher values keep fast motion sharper and use more upload bandwidth."
-msgstr "自動を選択すると、ビットレートは解像度とフレームレートに合わせて調整されます。値が高いほど、動きの速い映像が鮮明になり、アップロード帯域幅をより多く使用します。"
+msgstr "自動では解像度・フレームレートに追従。高いほど動きが鮮明で、帯域を多く使う。"
 
 #. Label in the messages tab.
 #: src/features/user/components/modals/tabs/appearance_tab/MessagesTab.tsx
@@ -42024,7 +42024,7 @@ msgstr "ワードマーク"
 #. Hint under a shortcut on Linux when the desktop owns system-wide shortcuts. The key shown here only works inside the app. {productName} is the app name.
 #: src/features/user/components/modals/tabs/keybinds_tab/SystemShortcutRowHint.tsx
 msgid "Works while {productName} is focused"
-msgstr "{productName}がフォーカスされている間に機能"
+msgstr "{productName}のフォーカス中のみ有効"
 
 #. Setting in "Editor settings" of the quick CSS editor.
 #: src/features/theme_settings/components/QuickCssEditorSettings.tsx
@@ -43204,7 +43204,7 @@ msgstr "デスクトップがこれらのキーを{productName}用に確保す�
 #. Subtitle above the list of system-wide shortcuts assigned by the Linux desktop. {productName} is the app name.
 #: src/features/user/components/modals/tabs/components/SystemShortcutsSection.tsx
 msgid "Your desktop runs these keybinds even while {productName} is not focused."
-msgstr "これらのショートカットは、{productName}がフォーカスされていなくてもデスクトップが実行します。"
+msgstr "{productName}のフォーカス外でもデスクトップが実行。"
 
 #. Body of the modal that asks the user to save an updated passkey. name is the name the user gave the passkey. Keep plain.
 #: src/features/auth/passkey_migration/PasskeyUpdateModal.tsx
@@ -43258,7 +43258,7 @@ msgstr "{requestedAt}にリクエストしたエクスポートの準備がで�
 #. Description text in the entrance sound section.
 #: src/features/user/components/modals/tabs/components/EntranceSoundSection.tsx
 msgid "Your fallback entrance sound for all communities and direct messages. More specific settings override it."
-msgstr "すべてのコミュニティとダイレクトメッセージで使われる、デフォルトの入室サウンドです。より個別の設定がある場合は、そちらが優先されます。"
+msgstr "全コミュニティ・DM共通の既定音。個別設定が優先。"
 
 #. Heading of the list of favorites in Favorites settings, also its entry in the settings sidebar.
 #: src/features/favorites/components/FavoritesMessages.ts
@@ -43456,7 +43456,7 @@ msgstr "報告を送信できませんでした。もう一度お試しくださ
 #. Video settings note shown when the saved screen share quality is above what this account can send. Resolutions are short labels such as 1440p or Source and rates are whole numbers. FPS is a technical token.
 #: src/features/user/components/modals/tabs/UserVideoTab.tsx
 msgid "Your saved {savedResolution} at {savedFrameRate} FPS needs {premiumProductName}, so shares use {resolution} at {frameRate} FPS."
-msgstr "保存済みの{savedResolution}、{savedFrameRate}FPSには{premiumProductName}が必要なため、{resolution}、{frameRate}FPSで共有されます。"
+msgstr "保存値{savedResolution}／{savedFrameRate} FPSは{premiumProductName}が必要なため、{resolution}／{frameRate} FPSで共有。"
 
 #. Body of a modal shown when the video codec the browser negotiated for an active screen share is outside the codecs the app allows and no allowed codec could be published, which forces the share to stop.
 #: src/features/voice/engine/v2/VoiceEngineV2AppScreenShareExecutionAdapter.tsx
