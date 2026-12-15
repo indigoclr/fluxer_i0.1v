@@ -180,15 +180,16 @@ export interface Route {
 }
 
 /**
- * Optional built-in insert plugins: five kinds —
+ * Optional built-in insert plugins: four kinds —
  * an EQ of exactly three sections (each selectable HP / peaking / LP,
- * defaulting HP -> peaking -> LP), a soft-knee compressor, a limiter
- * with upward compression (signal below upwardThresholdDb is raised
- * by up to upwardMaxBoostDb (0-18 dB) without raising peaks, so it can
- * be used as a maximizer; upwardMaxBoostDb 0 dB is a protective
- * limiter only), a gate (threshold / attack / hold / release /
- * range, stereo-linked, usable at any position in the chain) and a
- * plain gain (-inf to +48 dB). The -90 dB bottom of the gate range
+ * defaulting HP -> peaking -> LP), a soft-knee compressor, a gate
+ * (threshold / attack / hold / release / range, stereo-linked,
+ * usable at any position in the chain) and a gain (-inf to +48 dB)
+ * with an integrated limiter section (off by default; ceiling /
+ * threshold / release after the gain stage, optional true-peak
+ * (TP) inter-sample detection). The former standalone
+ * limiter and its upward compression were removed 2026-12-15;
+ * existing limiter slots migrate to gain with the limiter on. The -90 dB bottom of the gate range
  * and of the gain knob is the -inf sentinel: exact silence in the
  * engine, displayed as -∞ (BUILTIN_MINUS_INF_DB). They
  * share the insert chain with VST3 slots (max 16 slots total), need
@@ -201,7 +202,7 @@ export interface Route {
 /** -inf sentinel for gate range / gain: exact silence, shown as -∞. */
 export const BUILTIN_MINUS_INF_DB = -90;
 
-export type BuiltinPluginKind = 'eq' | 'compressor' | 'limiter' | 'gate' | 'gain';
+export type BuiltinPluginKind = 'eq' | 'compressor' | 'gate' | 'gain';
 
 export type BuiltinPluginParams = Readonly<Record<string, number | boolean>>;
 
@@ -227,12 +228,6 @@ export const BUILTIN_PLUGIN_DEFS: Readonly<Record<BuiltinPluginKind, BuiltinPlug
 		description: 'ソフトニー・コンプレッサー（ピーク/RMS検出）。追加レイテンシなし。',
 		latencySamples: 0,
 	},
-	limiter: {
-		kind: 'limiter',
-		label: '内蔵リミッター',
-		description: 'アップワードコンプ: しきい値下を持ち上げ、ピークを上げず音量感を出すゼロレイテンシ・ピークリミッター（最大ブースト0〜18dB、0dBで保護用リミッター。シーリング／クリップ表示付き）。',
-		latencySamples: 0,
-	},
 	gate: {
 		kind: 'gate',
 		label: '内蔵ゲート',
@@ -242,17 +237,17 @@ export const BUILTIN_PLUGIN_DEFS: Readonly<Record<BuiltinPluginKind, BuiltinPlug
 	gain: {
 		kind: 'gain',
 		label: '内蔵ゲイン',
-		description: 'プレーンゲイン（-∞〜+48dB、既定0dBで透明、下限-∞は完全無音）。チェーン内任意位置に置ける。追加レイテンシなし。',
+		description: 'ゲイン（-∞〜+48dB、既定0dBで透明、下限-∞は完全無音）＋内蔵リミッター（既定オフ、シーリング／しきい値／リリース、TPトゥルーピーク検出切替、GR・クリップ表示）。チェーン内任意位置に置ける。追加レイテンシなし。',
 		latencySamples: 0,
 	},
 };
 
 /**
- * Neutral defaults: EQ / compressor / limiter are transparent at
+ * Neutral defaults: EQ / compressor / gain are transparent at
  * their defaults (EQ flat with sections 1/3 off and the peaking
  * section 2 at 0 dB, compressor below typical voice level with no
- * makeup, limiter ceiling -1 dBFS with upward max boost 0 dB, i.e. a
- * protective limiter only). The gate defaults are the former strip
+ * makeup, gain 0 dB with its limiter section off; limiter ceiling
+ * -1 dBFS / threshold -3 dB / release 100 ms once enabled). The gate defaults are the former strip
  * gate's defaults (threshold -45 dB, range -60 dB closed attenuation),
  * so a migrated gate sounds the same as before.
  * EQ: exactly 3 sections, each type-selectable via sectionNType
@@ -290,15 +285,6 @@ export const DEFAULT_BUILTIN_PARAMS: Readonly<Record<BuiltinPluginKind, BuiltinP
 		releaseMs: 120,
 		makeupDb: 0,
 	}),
-	limiter: Object.freeze({
-		ceilingDb: -1,
-		thresholdDb: -3,
-		releaseMs: 100,
-		upwardThresholdDb: -24,
-		upwardMaxBoostDb: 0,
-		upwardAttackMs: 100,
-		upwardReleaseMs: 300,
-	}),
 	gate: Object.freeze({
 		thresholdDb: -45,
 		attackMs: 2,
@@ -308,6 +294,11 @@ export const DEFAULT_BUILTIN_PARAMS: Readonly<Record<BuiltinPluginKind, BuiltinP
 	}),
 	gain: Object.freeze({
 		gainDb: 0,
+		limiterEnabled: false,
+		limiterTruePeak: false,
+		limiterCeilingDb: -1,
+		limiterThresholdDb: -3,
+		limiterReleaseMs: 100,
 	}),
 };
 
@@ -333,17 +324,6 @@ export const BUILTIN_PARAM_RANGES: Readonly<Record<BuiltinPluginKind, Readonly<R
 		releaseMs: [10, 1000],
 		makeupDb: [-12, 24],
 	},
-	limiter: {
-		ceilingDb: [-12, 0],
-		thresholdDb: [-24, 0],
-		releaseMs: [10, 1000],
-		upwardThresholdDb: [-60, 0],
-		// 0 dB = protective limiter only; above that, below-threshold
-		// signal is raised by at most this much, peaks unchanged.
-		upwardMaxBoostDb: [0, 18],
-		upwardAttackMs: [10, 1000],
-		upwardReleaseMs: [10, 2000],
-	},
 	gate: {
 		// Editor knob + Rust GateParams::sanitized ranges (the
 		// threshold knob already reached -90 while this clamp
@@ -361,11 +341,14 @@ export const BUILTIN_PARAM_RANGES: Readonly<Record<BuiltinPluginKind, Readonly<R
 	gain: {
 		// BUILTIN_MINUS_INF_DB (-90) = -inf, exact silence.
 		gainDb: [BUILTIN_MINUS_INF_DB, 48],
+		limiterCeilingDb: [-12, 0],
+		limiterThresholdDb: [-24, 0],
+		limiterReleaseMs: [10, 1000],
 	},
 };
 
 export function isBuiltinPluginKind(value: unknown): value is BuiltinPluginKind {
-	return value === 'eq' || value === 'compressor' || value === 'limiter' || value === 'gate' || value === 'gain';
+	return value === 'eq' || value === 'compressor' || value === 'gate' || value === 'gain';
 }
 
 /**
