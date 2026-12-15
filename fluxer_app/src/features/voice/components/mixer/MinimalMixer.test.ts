@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import {describe, expect, it} from 'vitest';
 import {
+	additionalSelfCaptureGain,
 	additionalSelfCaptures,
 	type MixerProfileLike,
 	ensureMinimalMixerEntities,
@@ -123,6 +124,28 @@ describe('Gate 2/3 minimal mixer selection', () => {
 		expect(fresh.routes).toHaveLength(1);
 	});
 
+	it('saved enabled=false never silently silences the displayed tracks', () => {
+		// No In on/off is displayed: the displayed fixed and
+		// additional tracks are treated as enabled (matching
+		// the runtime projection), while the saved values are
+		// preserved untouched in the profile.
+		const saved = profile();
+		saved.sources[0] = {...saved.sources[0]!, enabled: false};
+		saved.sources[1] = {...saved.sources[1]!, enabled: false};
+		const selection = selectMinimalMixer(saved);
+		expect(selection.fixedSource.enabled).toBe(true);
+		expect(selection.additionalSource.enabled).toBe(true);
+		const view = minimalMixerProfileView(saved);
+		expect(view.sources.map((source) => source.enabled)).toEqual([true, true]);
+		// Self-capture warning follows the audible reality.
+		expect(additionalSelfCaptures(selection)).toBe(true);
+		// Saved assignments are not rewritten or deleted.
+		expect(saved.sources[0]?.enabled).toBe(false);
+		expect(saved.sources[1]?.enabled).toBe(false);
+		ensureMinimalMixerEntities(saved);
+		expect(saved.sources[1]?.enabled).toBe(false);
+	});
+
 	it('render-loopback additional reaching Master self-captures; process loopback does not', () => {
 		expect(additionalSelfCaptures(selectMinimalMixer(profile()))).toBe(true);
 		const process = profile();
@@ -137,6 +160,27 @@ describe('Gate 2/3 minimal mixer selection', () => {
 		const off = profile();
 		off.routes = off.routes.filter((route) => route.id !== 'r2');
 		expect(additionalSelfCaptures(selectMinimalMixer(off))).toBe(false);
+	});
+
+	it('self-capture gain shows the -12 dB cap and the current effective value', () => {
+		// Additional fader -3 dB through Bus (0 dB): saved -3, capped -12.
+		expect(additionalSelfCaptureGain(selectMinimalMixer(profile()))).toEqual({
+			savedDb: -3,
+			effectiveDb: -12,
+			capDb: -12,
+		});
+		// Below the cap the effective value is the path total itself
+		// (preamp 50% = -6.02 dB, fader -10 dB, Bus fader -2 dB).
+		const quiet = profile();
+		quiet.strips[1] = {...quiet.strips[1]!, gainDb: -10, preampPercent: 50};
+		quiet.buses[0] = {...quiet.buses[0]!, gainDb: -2};
+		const gain = additionalSelfCaptureGain(selectMinimalMixer(quiet));
+		expect(gain?.savedDb).toBeCloseTo(-18.02, 2);
+		expect(gain?.effectiveDb).toBeCloseTo(-18.02, 2);
+		// No self-capture, no warning value.
+		const off = profile();
+		off.routes = off.routes.filter((route) => route.id !== 'r2');
+		expect(additionalSelfCaptureGain(selectMinimalMixer(off))).toBeNull();
 	});
 });
 
