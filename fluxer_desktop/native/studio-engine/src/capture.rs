@@ -10,7 +10,7 @@
 mod capture_linux;
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub type EventSink = Arc<dyn Fn(serde_json::Value) + Send + Sync>;
@@ -41,17 +41,29 @@ pub const CAPTURE_RING_CAPACITY_FRAMES: usize = 4_800;
 pub struct Ring {
     inner: Mutex<VecDeque<f32>>,
     capacity_samples: usize,
+    /// Proof counter: stereo frames the capture producer has
+    /// actually delivered. A silent-but-healthy endpoint keeps
+    /// advancing this (zero samples are still frames); a stalled
+    /// capture (device hung / thread wedged / no packets) does
+    /// not. `clear` never resets it: consumers baseline against
+    /// the value at capture (re)build, so the counter stays
+    /// monotonic for the ring's lifetime.
+    frames_pushed: AtomicU64,
 }
 
 impl Ring {
     pub fn new(capacity_frames: usize) -> Self {
-        Self { inner: Mutex::new(VecDeque::with_capacity(capacity_frames * 2)), capacity_samples: capacity_frames * 2 }
+        Self { inner: Mutex::new(VecDeque::with_capacity(capacity_frames * 2)), capacity_samples: capacity_frames * 2, frames_pushed: AtomicU64::new(0) }
     }
 
     pub fn push(&self, interleaved_stereo: &[f32]) {
         // Whole frames only, and drop whole frames on overrun:
         // dropping a single sample swaps L/R permanently.
         let usable = interleaved_stereo.len() - (interleaved_stereo.len() % 2);
+        if usable > 0 {
+            self.frames_pushed
+                .fetch_add((usable / 2) as u64, Ordering::Relaxed);
+        }
         if let Ok(mut guard) = self.inner.lock() {
             guard.extend(interleaved_stereo[..usable].iter().copied());
             while guard.len() > self.capacity_samples {
@@ -79,6 +91,13 @@ impl Ring {
         self.inner.lock().map(|guard| guard.len() / 2).unwrap_or(0)
     }
 
+    /// Stereo frames delivered by the producer so far (proof
+    /// counter; see the field note). Zero-sample frames count:
+    /// silence is a signal state, frame absence is a fault.
+    pub fn frames_pushed(&self) -> u64 {
+        self.frames_pushed.load(Ordering::Relaxed)
+    }
+
     /// Drop oldest whole frames until at most `max_frames` remain.
     /// Bounds standing latency after a stall: the newest audio is
     /// kept, the backlog is discarded instead of played out late.
@@ -96,6 +115,164 @@ impl Ring {
             guard.clear();
         }
     }
+}
+
+/// Grace after a capture (re)build / need transition before
+/// "no frames at all" is a fault: endpoint open + first packet
+/// legitimately takes a while on some drivers.
+pub const CAPTURE_STALL_START_GRACE_MS: u64 = 2_500;
+/// After frames have flowed, this long without a single new
+/// frame is a stalled capture (not silence: a healthy silent
+/// endpoint keeps delivering zero-sample frames).
+pub const CAPTURE_STALL_MS: u64 = 1_500;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CaptureStallTransition {
+    None,
+    /// Deadline passed with no frame advance: explicit fault.
+    Stalled { frames: u64, age_ms: u64 },
+    /// Frames advanced again after a stall.
+    Recovered { frames: u64 },
+}
+
+/// Frame-arrival proof tracker for one capture. The engine
+/// observes the ring's `frames_pushed` counter every tick;
+/// the tracker owns the deadlines and the stalled latch so a
+/// frame stall becomes a named fault within a bounded time
+/// instead of zero-filled silence that looks like a quiet room.
+#[derive(Default)]
+pub struct CaptureStallTracker {
+    started_ms: Option<u64>,
+    last_frames: u64,
+    last_advance_ms: Option<u64>,
+    stalled: bool,
+}
+
+impl CaptureStallTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Capture rebuilt (device change) or released: the next
+    /// active observation starts a fresh grace window against
+    /// a fresh counter baseline.
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Capture rebuilt under a live fault (device change):
+    /// fresh grace/baseline, but the stalled latch is kept
+    /// until frames actually advance -- recovery is proven by
+    /// a frame, never claimed by the rebuild itself.
+    pub fn rearm(&mut self, now_ms: u64, frames: u64) {
+        self.started_ms = Some(now_ms);
+        self.last_frames = frames;
+        self.last_advance_ms = None;
+    }
+
+    pub fn stalled(&self) -> bool {
+        self.stalled
+    }
+
+    /// Age of the last frame advance (or of the grace window
+    /// when no frame has arrived yet); None while inactive.
+    pub fn age_ms(&self, now_ms: u64) -> Option<u64> {
+        let base = self.last_advance_ms.or(self.started_ms)?;
+        Some(now_ms.saturating_sub(base))
+    }
+
+    pub fn observe(
+        &mut self,
+        now_ms: u64,
+        frames: u64,
+        active: bool,
+    ) -> CaptureStallTransition {
+        if !active {
+            self.reset();
+            return CaptureStallTransition::None;
+        }
+        if self.started_ms.is_none() {
+            self.started_ms = Some(now_ms);
+            self.last_frames = frames;
+            self.last_advance_ms = None;
+            return CaptureStallTransition::None;
+        }
+        if frames != self.last_frames {
+            self.last_frames = frames;
+            self.last_advance_ms = Some(now_ms);
+            if self.stalled {
+                self.stalled = false;
+                return CaptureStallTransition::Recovered { frames };
+            }
+            return CaptureStallTransition::None;
+        }
+        if !self.stalled {
+            let deadline = match self.last_advance_ms {
+                Some(last) => last + CAPTURE_STALL_MS,
+                None => self.started_ms.unwrap_or(now_ms) + CAPTURE_STALL_START_GRACE_MS,
+            };
+            if now_ms >= deadline {
+                self.stalled = true;
+                return CaptureStallTransition::Stalled {
+                    frames,
+                    age_ms: self.age_ms(now_ms).unwrap_or(0),
+                };
+            }
+        }
+        CaptureStallTransition::None
+    }
+}
+
+/// Decides when a capture announces `capture-recovered`.
+///
+/// The announcement must fire on the first healthy packet of
+/// EVERY capture instance, not only when this same thread
+/// previously reported an error: after a device change the
+/// captures are rebuilt, so the new thread has no error
+/// history, yet main may still hold the previous device's
+/// fixed-input error (explicit Master no-send). Without the
+/// announcement that stale error — and the no-send — would
+/// stick forever despite the new capture delivering audio.
+/// Main reconciles by clearing its stored error for the
+/// source; a redundant announcement with no stored error is
+/// a no-op there. An error re-arms the announcer so the next
+/// healthy packet after a failure announces again.
+#[derive(Default)]
+#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
+pub struct CaptureHealthAnnouncer {
+    announced: bool,
+}
+
+impl CaptureHealthAnnouncer {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// True exactly once per healthy run: the caller emits
+    /// `capture-recovered` for its source.
+    pub fn on_healthy(&mut self) -> bool {
+        if self.announced {
+            return false;
+        }
+        self.announced = true;
+        true
+    }
+
+    /// A capture failure ends the healthy run; the next
+    /// success must announce recovery again.
+    pub fn on_error(&mut self) {
+        self.announced = false;
+    }
+}
+
+/// Emit the recovery event main reconciles against its
+/// stored per-source capture error.
+#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
+pub fn emit_capture_recovered(events: &EventSink, source_name: &str) {
+    events(serde_json::json!({
+        "type": "capture-recovered",
+        "source": source_name,
+    }));
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -200,6 +377,107 @@ mod tests {
         ring.pull(&mut out);
         // Oldest kept frame is 4800-480, L/R alignment preserved.
         assert_eq!(out, vec![4320.0, -4320.0, 4321.0, -4321.0]);
+    }
+
+    #[test]
+    fn health_announcer_fires_on_first_success_of_a_fresh_capture() {
+        // Device change: the rebuilt capture thread never
+        // reported the old device's error, but its first
+        // healthy packet must still announce recovery so
+        // main clears the stale fixed-input error / no-send.
+        let mut announcer = CaptureHealthAnnouncer::new();
+        assert!(announcer.on_healthy());
+        // Once per healthy run, not per packet.
+        assert!(!announcer.on_healthy());
+        // A failure re-arms: recovery after it announces again.
+        announcer.on_error();
+        assert!(announcer.on_healthy());
+        assert!(!announcer.on_healthy());
+    }
+
+    #[test]
+    fn ring_counts_delivered_frames_including_silence() {
+        let ring = Ring::new(CAPTURE_RING_CAPACITY_FRAMES);
+        assert_eq!(ring.frames_pushed(), 0);
+        // Zero-sample frames are still frames: a silent room
+        // must advance the proof counter, a stalled capture
+        // must not.
+        ring.push(&[0.0; 480]);
+        assert_eq!(ring.frames_pushed(), 240);
+        ring.push(&[0.5, -0.5]);
+        assert_eq!(ring.frames_pushed(), 241);
+        // Odd trailing sample is not a frame.
+        ring.push(&[0.5]);
+        assert_eq!(ring.frames_pushed(), 241);
+        // Clear (capture rebuild) keeps the counter monotonic.
+        ring.clear();
+        assert_eq!(ring.frames_pushed(), 241);
+    }
+
+    #[test]
+    fn stall_tracker_faults_only_on_frame_absence_not_silence() {
+        let mut tracker = CaptureStallTracker::new();
+        // Capture starts; silent frames keep arriving.
+        assert_eq!(tracker.observe(0, 0, true), CaptureStallTransition::None);
+        assert_eq!(tracker.observe(100, 4_800, true), CaptureStallTransition::None);
+        assert_eq!(tracker.observe(5_000, 240_000, true), CaptureStallTransition::None);
+        assert!(!tracker.stalled());
+        // Frames stop: fault at last advance + deadline, once.
+        assert_eq!(tracker.observe(6_499, 240_000, true), CaptureStallTransition::None);
+        assert_eq!(
+            tracker.observe(6_500, 240_000, true),
+            CaptureStallTransition::Stalled { frames: 240_000, age_ms: 1_500 }
+        );
+        assert!(tracker.stalled());
+        assert_eq!(tracker.observe(9_000, 240_000, true), CaptureStallTransition::None);
+        // Recovery is detected on the first new frame.
+        assert_eq!(
+            tracker.observe(9_100, 240_240, true),
+            CaptureStallTransition::Recovered { frames: 240_240 }
+        );
+        assert!(!tracker.stalled());
+    }
+
+    #[test]
+    fn stall_tracker_start_grace_and_inactive_reset() {
+        let mut tracker = CaptureStallTracker::new();
+        assert_eq!(tracker.observe(0, 10, true), CaptureStallTransition::None);
+        // No first frame within the start grace: fault.
+        assert_eq!(tracker.observe(2_499, 10, true), CaptureStallTransition::None);
+        assert!(matches!(
+            tracker.observe(2_500, 10, true),
+            CaptureStallTransition::Stalled { .. }
+        ));
+        // Releasing the capture clears the latch; a later
+        // activation gets a fresh grace against a new baseline
+        // (counter value itself is irrelevant, only advance).
+        assert_eq!(tracker.observe(3_000, 10, false), CaptureStallTransition::None);
+        assert!(!tracker.stalled());
+        assert_eq!(tracker.observe(10_000, 999, true), CaptureStallTransition::None);
+        assert_eq!(tracker.observe(12_499, 999, true), CaptureStallTransition::None);
+        assert_eq!(tracker.observe(12_400, 1_200, true), CaptureStallTransition::None);
+        assert!(!tracker.stalled());
+    }
+
+    #[test]
+    fn stall_tracker_rearm_keeps_fault_until_frames_advance() {
+        let mut tracker = CaptureStallTracker::new();
+        tracker.observe(0, 0, true);
+        assert!(matches!(
+            tracker.observe(2_500, 0, true),
+            CaptureStallTransition::Stalled { .. }
+        ));
+        // Device change rebuilds the capture: still faulted
+        // through the new grace, recovered only by a frame.
+        tracker.rearm(3_000, 0);
+        assert!(tracker.stalled());
+        assert_eq!(tracker.observe(5_499, 0, true), CaptureStallTransition::None);
+        assert!(tracker.stalled());
+        assert_eq!(
+            tracker.observe(5_600, 240, true),
+            CaptureStallTransition::Recovered { frames: 240 }
+        );
+        assert!(!tracker.stalled());
     }
 
     #[test]
