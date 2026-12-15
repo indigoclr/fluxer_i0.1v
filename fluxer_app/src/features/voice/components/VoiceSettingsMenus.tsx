@@ -35,6 +35,7 @@ import VoiceCallLayout from '@app/features/voice/state/VoiceCallLayout';
 import VoicePrompts from '@app/features/voice/state/VoicePrompts';
 import VoiceSettings from '@app/features/voice/state/VoiceSettings';
 import {syncStandardMicToStudio} from '@app/features/voice/studio/MicDeviceSync';
+import {isStandardInputVolumeUiVisible} from '@app/features/voice/studio/StudioSendPolicy';
 import {hasDeviceLabels, resolveEffectiveDeviceId} from '@app/features/voice/utils/VoiceDeviceManager';
 import {
 	formatVoiceAudioDeviceLabel,
@@ -248,6 +249,7 @@ const VoiceInputVolumeItems: React.FC = observer(() => {
 	const {i18n} = useLingui();
 	return (
 		<>
+			{isStandardInputVolumeUiVisible() && (
 			<MenuItemSlider
 				label={i18n._(VOICE_INPUT_VOLUME_DESCRIPTOR)}
 				value={VoiceSettings.inputVolume}
@@ -257,6 +259,7 @@ const VoiceInputVolumeItems: React.FC = observer(() => {
 				onFormat={(value) => formatRoundedPercentage(getFormattingLocale(), value)}
 				data-flx="voice.voice-settings-menus.input-volume"
 			/>
+			)}
 			<VoiceInputLevelItem data-flx="voice.voice-settings-menus.voice-input-volume-items.voice-input-level-item" />
 		</>
 	);
