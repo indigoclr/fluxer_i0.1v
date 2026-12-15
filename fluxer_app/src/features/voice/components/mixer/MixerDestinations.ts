@@ -15,8 +15,8 @@
  * Local Monitor playback and the mic test listen to Master
  * OUT itself; a legacy Monitor route (`master-in` +
  * `local-monitor`, toggled by the strip I button) is only the
- * local-playback switch and carries no signal. Main OUT and
- * send choices are therefore buses + Master only.
+ * local-playback switch and carries no signal. Main OUT
+ * choices are therefore buses + Master only.
  *
  * Legacy Voice/Live/Discord routes (direct or labelled) and
  * MasterIN routes with a missing/unknown label all canonicalize
@@ -28,10 +28,9 @@ export const MASTER_IN_ID = 'master-in';
 
 /** Final destination labels a stored route can carry. Only
  * Master feeds signal; 'local-monitor' is the playback switch. */
-export const FINAL_DESTINATION_IDS = ['master', 'local-monitor'] as const;
-export type FinalDestinationId = (typeof FINAL_DESTINATION_IDS)[number];
+type FinalDestinationId = 'master' | 'local-monitor';
 
-export const FINAL_DESTINATION_LABELS: Record<FinalDestinationId, string> = {
+const FINAL_DESTINATION_LABELS: Record<FinalDestinationId, string> = {
 	master: 'Master',
 	'local-monitor': 'Monitor',
 };
@@ -58,16 +57,6 @@ const MASTER_CHOICE: MixerDestinationChoice = {
 
 /** Main OUT choices beyond buses: Master only. */
 export const MIXER_MAIN_OUTPUT_CHOICES: ReadonlyArray<MixerDestinationChoice> = [MASTER_CHOICE];
-
-/** Send choices beyond buses: Master only (no Monitor cue). */
-export const MIXER_SEND_CHOICES: ReadonlyArray<MixerDestinationChoice> = [MASTER_CHOICE];
-
-/** Every destination choice offered for sends (compat alias). */
-export const MIXER_DESTINATION_CHOICES: ReadonlyArray<MixerDestinationChoice> = MIXER_SEND_CHOICES;
-
-export function isFinalDestinationId(value: string | undefined): value is FinalDestinationId {
-	return value != null && (FINAL_DESTINATION_IDS as ReadonlyArray<string>).includes(value);
-}
 
 /**
  * Canonical final destination of a stored route, or null for a
@@ -136,40 +125,4 @@ export function routeDestinationLabel(
 	const destination = canonicalMasterDestination(route);
 	if (destination != null) return FINAL_DESTINATION_LABELS[destination];
 	return nameOf(route.toId);
-}
-
-/** True when the route names a destination the engine can send to. */
-export function routeDestinationKnown(
-	route: MixerRouteDestinationLike,
-	knownNodeIds: ReadonlySet<string>,
-): boolean {
-	if (canonicalMasterDestination(route) != null) return true;
-	return knownNodeIds.has(route.toId);
-}
-
-/**
- * True when an enabled, unmuted route chain from `fromId`
- * reaches Master. Bus hops included; a Monitor switch route
- * does not count. Mirrors the engine/desktop reachability so
- * the mixer can warn about dead-end OUT assignments.
- */
-export function routeReachesMaster(
-	routes: ReadonlyArray<MixerRouteDestinationLike & {readonly fromId: string; readonly enabled?: boolean; readonly muted?: boolean}>,
-	fromId: string,
-): boolean {
-	const visited = new Set([fromId]);
-	const stack = [fromId];
-	while (stack.length > 0) {
-		const node = stack.pop() as string;
-		for (const route of routes) {
-			if (route.enabled === false || route.muted === true || route.fromId !== node) continue;
-			const destination = canonicalMasterDestination(route);
-			if (destination === 'master') return true;
-			if (destination == null && !visited.has(route.toId)) {
-				visited.add(route.toId);
-				stack.push(route.toId);
-			}
-		}
-	}
-	return false;
 }
