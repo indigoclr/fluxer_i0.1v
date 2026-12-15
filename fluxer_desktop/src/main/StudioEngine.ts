@@ -126,6 +126,9 @@ export interface StudioEngineLatencySlot {
 	readonly failed: boolean;
 	readonly bypassed?: boolean;
 	readonly chain?: string;
+	/** External VST3 load/reload in flight (track silent, not
+	 * dry-passed; distinct from failed). */
+	readonly loading?: boolean;
 }
 
 export interface StudioEngineLatencyPath {
@@ -179,6 +182,9 @@ export interface StudioEngineStatus {
 	readonly silenceWarnings: ReadonlyArray<StudioEngineSilenceWarning>;
 	/** Per-slot fault reasons (load failure / crash isolation). */
 	readonly slotFaults: ReadonlyArray<{readonly slotId: string; readonly reason: string}>;
+	/** External slots currently loading/reloading: slot face
+	 * shows 読込中, track silent (never dry-passed). */
+	readonly loadingSlotIds: ReadonlyArray<string>;
 	readonly latency: StudioEngineLatency | null;
 	/** Latest measured capture/engine diagnostics (1 Hz), or null. */
 	readonly latencyDiagnostics: StudioEngineLatencyDiagnostics | null;
@@ -486,6 +492,7 @@ export function parseEngineEvent(line: string): StudioEngineEvent | null {
 						latencySamples: num(slot.latencySamples),
 						failed: slot.failed === true,
 						bypassed: slot.bypassed === true,
+						loading: slot.loading === true,
 						...(str(slot.chain) ? {chain: str(slot.chain)} : {}),
 					})),
 			};
@@ -673,6 +680,10 @@ export class StudioEngine {
 	private lastPcmAtByBus = new Map<number, number>();
 	private pcmGapMaxMsByBus = new Map<number, number>();
 	private lastError: string | null = null;
+	/** Source/slot that raised lastError, so its recovery event
+	 * (capture-recovered / plugin-loaded / editor-opened) clears
+	 * the warning instead of leaving it displayed forever. */
+	private lastErrorSource: string | null = null;
 	private fixedInputError: string | null = null;
 	private restartCount = 0;
 	private droppedPcmFrames = 0;
@@ -815,6 +826,7 @@ export class StudioEngine {
 					.filter((slotId) => !this.slotFaultReasons.has(slotId))
 					.map((slotId) => ({slotId, reason: CRASH_ISOLATION_REASON})),
 			],
+			loadingSlotIds: [...this.loadingSlotIds],
 			latency: this.latency,
 			latencyDiagnostics: this.latencyDiagnostics,
 			lastError: binaryPath == null ? (this.lastError ?? ENGINE_NOT_FOUND_ERROR) : this.lastError,
@@ -1473,6 +1485,7 @@ export class StudioEngine {
 				this.version = event.version;
 				this.platform = event.platform;
 				this.lastError = null;
+				this.lastErrorSource = null;
 				this.lastPcmAtMs = Date.now();
 				if (this.startupTimer != null) clearTimeout(this.startupTimer);
 				this.startupTimer = null;
@@ -1525,6 +1538,13 @@ export class StudioEngine {
 				}
 				break;
 			case 'latency':
+				// Engine chain state is authoritative for loading
+				// placeholders (plugin-loading events only cover
+				// preload requests): sync so the 読込中 badge
+				// cannot stick or miss a reload.
+				this.loadingSlotIds = new Set(
+					event.slots.filter((slot) => slot.loading === true).map((slot) => slot.slotId),
+				);
 				this.latency = {
 					totalSamples: event.totalSamples,
 					totalMs: event.totalMs,
@@ -1597,10 +1617,15 @@ export class StudioEngine {
 				const reason = `プラグインの読み込みに失敗しました: ${event.reason}（再試行できます）`;
 				this.slotFaultReasons.set(event.slotId, reason);
 				this.lastError = reason;
+				this.lastErrorSource = event.slotId;
 				logger.warn('Studio engine plugin load failed (not blacklisted)', {slotId: event.slotId, reason: event.reason});
 				break;
 			}
 			case 'plugin-loaded':
+				if (this.lastErrorSource === event.slotId) {
+					this.lastError = null;
+					this.lastErrorSource = null;
+				}
 				this.loadingSlotIds.delete(event.slotId);
 				this.failedSlotIds.delete(event.slotId);
 				this.slotFaultReasons.delete(event.slotId);
@@ -1609,19 +1634,28 @@ export class StudioEngine {
 				break;
 			case 'error':
 				this.lastError = event.message;
+				this.lastErrorSource = event.source ?? event.slotId ?? null;
 				if (event.source === 'voice-mic') this.fixedInputError = event.message;
 				logger.warn('Studio engine error event', {message: event.message, source: event.source ?? null});
 				break;
 			case 'capture-recovered':
 				if (event.source === 'voice-mic') {
 					this.fixedInputError = null;
-					if (this.lastError != null && this.lastError.includes("capture 'voice-mic'")) {
-						this.lastError = null;
-					}
+				}
+				if (
+					this.lastErrorSource === event.source ||
+					(this.lastError != null && this.lastError.includes(`capture '${event.source}'`))
+				) {
+					this.lastError = null;
+					this.lastErrorSource = null;
 				}
 				logger.info('Studio capture recovered', {source: event.source});
 				break;
 			case 'editor-opened':
+				if (this.lastErrorSource === event.slotId) {
+					this.lastError = null;
+					this.lastErrorSource = null;
+				}
 				logger.info('Studio plugin editor opened', {slotId: event.slotId, name: event.name, visible: event.visible, diagnostics: event.diagnostics});
 				// An open editor holds the engine indefinitely, not
 				// for a fixed window: idle shutdown must not kill a
@@ -1649,6 +1683,7 @@ export class StudioEngine {
 				this.pendingEditorSlotIds.delete(event.slotId);
 				this.editorOpeningSlotIds.delete(event.slotId);
 				this.lastError = event.message;
+				this.lastErrorSource = event.slotId;
 				logger.warn('Studio plugin editor failed', {slotId: event.slotId, stage: event.stage, message: event.message});
 				if (!this.wantsEngine() && this.child != null) {
 					this.scheduleShutdown(this.powerGraceMs);
