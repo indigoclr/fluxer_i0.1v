@@ -126,7 +126,9 @@ export function isSectionIdValid(sectionId: string, tabType?: UserSettingsTabTyp
 	return SECTION_REGISTRY.some((section) => {
 		if (section.id !== sectionId) return false;
 		if (tabType && !sectionMatchesTab(section, tabType)) return false;
-		return true;
+		// Hidden/unusable sections have no rendered anchor and
+		// must not be deep-link entry points.
+		return isSectionVisible(section);
 	});
 }
 
