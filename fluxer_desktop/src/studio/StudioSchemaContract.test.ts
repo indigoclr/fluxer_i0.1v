@@ -479,12 +479,37 @@ describe('self/stereo test deletion (2026-12-15)', () => {
 		expect('stereoSeparationDb' in migrated.settings).toBe(false);
 	});
 
-	it('narrow effective state is manual OR panel width, saved value untouched', () => {
+	it('wide mode abolished: strips always narrow, saved mixerNarrow preserved unwired', () => {
 		const strip = read('fluxer_app/src/features/voice/components/mixer/ChannelStrip.tsx');
-		expect(strip).toContain('MIXER_NARROW_AUTO_MAX_WIDTH_PX');
-		expect(strip).toContain('settings.mixerNarrow === true || autoNarrow');
-		expect(strip).toContain('new ResizeObserver');
-		// Resizing never writes the manual setting back.
-		expect(strip).not.toMatch(/autoNarrow[^\n]*mixerNarrow\s*:/);
+		expect(strip).toContain('const narrow = true;');
+		expect(strip).not.toContain('MIXER_NARROW_AUTO_MAX_WIDTH_PX');
+		expect(strip).not.toContain("settings.mixerNarrow ? 'Narrow' : 'Wide'");
+		// Saved value still round-trips in the profile schema.
+		expect(read('fluxer_desktop/src/studio/ProfileStore.ts')).toContain('cleanSettings.mixerNarrow');
+	});
+
+	it('meter size change abolished: no Meters button, fixed-size meters, saved mixerWideMeters preserved unwired', () => {
+		const strip = read('fluxer_app/src/features/voice/components/mixer/ChannelStrip.tsx');
+		expect(strip).not.toContain('Wide Meters');
+		expect(strip).not.toContain('wideMeters');
+		expect(strip).not.toContain('onToggleWide');
+		expect(read('fluxer_app/src/features/voice/components/mixer/ChannelStrip.module.css')).not.toContain(
+			'.meterWide',
+		);
+		// Saved value still round-trips in the profile schema.
+		expect(read('fluxer_desktop/src/studio/ProfileStore.ts')).toContain('cleanSettings.mixerWideMeters');
+	});
+
+	it('mixer presets abolished: no preset UI/save/load, saved mixerPresets preserved unwired', () => {
+		const tab = read('fluxer_app/src/features/user/components/modals/tabs/StudioTab.tsx');
+		expect(tab).not.toContain('プリセット保存');
+		expect(tab).not.toContain('プリセット読込');
+		expect(tab).not.toContain('buildMinimalMixerPreset');
+		expect(tab).not.toContain('applyMinimalMixerPreset');
+		expect(
+			read('fluxer_app/src/features/user/components/settings_utils/search_index/StudioIndex.ts'),
+		).not.toContain('studio-mixer-preset');
+		// Saved preset data still round-trips in the profile schema.
+		expect(read('fluxer_desktop/src/studio/ProfileStore.ts')).toContain('cleanSettings.mixerPresets');
 	});
 });
