@@ -61,20 +61,19 @@ export interface ActivityState {
 	/** Mic test monitoring the final (post-chain/mixer) output. */
 	readonly micTestMonitor?: boolean;
 	/**
-	 * Effective call voice mute excluding PTT (self/server/deafen/
-	 * push-to-mute/permission/microphone disable). The engine
-	 * gates voice-mic before the master while set; other strips
-	 * routed to Out still sound. Local-monitor cue exempt.
+	 * Effective call mute excluding PTT (self/server/deafen/
+	 * push-to-mute/permission/microphone disable). Applied
+	 * POST-master: OR-ed with pushToTalkGated behind the single
+	 * master stage, gating the whole Master OUT (Fluxer track,
+	 * Discord, Monitor playback, mic test) while a send is
+	 * live. Supersedes the old pre-master voice-mic gate.
+	 * Direct share audio is exempt; with no live send the gate
+	 * stays open so mic test / Monitor alone stays audible.
 	 */
 	readonly voiceSendMuted?: boolean;
 	/**
-	 * Push-to-talk closed (PTT mode active, key not held). Applied
-	 * after the single master stage: the whole Master OUT
-	 * (Fluxer Master track and Discord, mic-test return and
-	 * master meter while a send is live) is silent. The
-	 * pre-PTT Monitor cue and
-	 * direct share/screen audio bypass it; a mic test with no
-	 * live send stays audible for checking.
+	 * Push-to-talk closed (PTT mode active, key not held).
+	 * Same post-master Master OUT gate as voiceSendMuted.
 	 */
 	readonly pushToTalkGated?: boolean;
 }
