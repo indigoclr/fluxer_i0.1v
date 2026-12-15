@@ -6,7 +6,6 @@ export const GLOBAL_SHORTCUT_ACTIONS = [
 	'voice_push_to_talk',
 	'voice_push_to_talk_priority',
 	'voice_push_to_mute',
-	'voice_priority_vad',
 	'voice_toggle_vad',
 	'voice_toggle_camera',
 	'voice_switch_channel',
@@ -26,7 +25,6 @@ export const GLOBAL_SHORTCUT_HOLD_ACTIONS: ReadonlySet<GlobalShortcutAction> = n
 	'voice_push_to_talk',
 	'voice_push_to_talk_priority',
 	'voice_push_to_mute',
-	'voice_priority_vad',
 ]);
 
 export const GLOBAL_SHORTCUT_DEFAULT_DESCRIPTIONS: Readonly<Record<GlobalShortcutAction, string>> = {
@@ -35,7 +33,6 @@ export const GLOBAL_SHORTCUT_DEFAULT_DESCRIPTIONS: Readonly<Record<GlobalShortcu
 	voice_push_to_talk: 'Push to talk',
 	voice_push_to_talk_priority: 'Push to talk (priority)',
 	voice_push_to_mute: 'Push to mute',
-	voice_priority_vad: 'Voice activity priority',
 	voice_toggle_vad: 'Toggle voice activity',
 	voice_toggle_camera: 'Open camera (screen-share picker)',
 	voice_switch_channel: 'Switch voice channel',
