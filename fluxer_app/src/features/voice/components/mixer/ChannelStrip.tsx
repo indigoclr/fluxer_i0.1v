@@ -95,11 +95,19 @@ import {
 	decodeRouteDestination,
 	encodeRouteDestination,
 	MASTER_IN_ID,
-	MIXER_DESTINATION_CHOICES,
+	MIXER_MAIN_OUTPUT_CHOICES,
+	MIXER_SEND_CHOICES,
 	routeDestinationKnown,
 	routeDestinationLabel,
+	routeReachesMaster,
 	sameRouteDestination,
 } from '@app/features/voice/components/mixer/MixerDestinations';
+import {
+	addMixerBus,
+	addMixerInput,
+	MAX_MIXER_INPUTS,
+	mixerInputCount,
+} from '@app/features/voice/components/mixer/MixerInputs';
 import {clsx} from 'clsx';
 import type {
 	KeyboardEvent as ReactKeyboardEvent,
@@ -234,13 +242,11 @@ export interface MixerLevels {
 
 export type MixerEdit<P> = (mutate: (draft: P) => void, immediate?: boolean) => void;
 
-// Track output candidates come from MixerDestinations: every
-// non-share track gathers at MasterIN ("Out") and Master OUT
-// exits to Fluxer (Voice+Live separate tracks, fixed ON) and
-// Discord voice at once, with the mic-test return on the same
-// signal. Choices are Out·Voice / Out·Live /
-// Out·Monitor (local cue); there is no direct bypass and no
-// source-kind default destination.
+// Track output candidates come from MixerDestinations: main
+// OUT is a bus or the one Master; Master OUT is one stereo
+// signal (Fluxer single track + Discord + mic-test return).
+// Sends may also go to Monitor (local cue, never transmitted).
+// Buses are generic: no bus id has a fixed internal meaning.
 
 const clamp = (value: number, min: number, max: number) =>
 	Number.isFinite(value) ? Math.min(max, Math.max(min, value)) : min;
@@ -3671,14 +3677,12 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 	const mainOutputOptions = [
 		{value: '', label: '—'},
 		...profile.buses.map((bus) => ({value: bus.id, label: bus.name})),
-		...MIXER_DESTINATION_CHOICES.map((choice) => ({value: choice.id, label: choice.name})),
+		...MIXER_MAIN_OUTPUT_CHOICES.map((choice) => ({value: choice.id, label: choice.name})),
 	];
 	/**
 	 * Retarget/create/remove the main-output route for each fromId.
-	 * `value` is an encoded destination (bus id, or
-	 * "master-in:<final>" / direct destination); the final
-	 * destination is exactly what the user picked, never derived
-	 * from the strip kind.
+	 * `value` is an encoded destination (bus id or "master-in");
+	 * Monitor is a cue send, never a main OUT.
 	 */
 	const setMainOutput = (fromIds: Array<string>, value: string) =>
 		edit((draft) => {
@@ -3726,9 +3730,8 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 		const value = main == null ? '' : encodeRouteDestination(main);
 		return {
 		ioOutputValue: value,
-		// An unset/invalid stored final destination stays visible
-		// as Out·未設定 (sends nowhere) instead of being silently
-		// shown as a Voice/Live route it is not.
+		// Legacy stored destinations canonicalize to Master in
+		// the encoding, so the selector shows the real target.
 		ioOutputOptions:
 			value !== '' && !mainOutputOptions.some((option) => option.value === value)
 				? [...mainOutputOptions, {value, label: routeDestinationLabel(main as MixerRouteLike, nameOf)}]
@@ -3806,8 +3809,7 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 				return {
 				routeId: route.id,
 				// The send slot names where it actually goes
-				// (Out·Voice / Out·Live /
-				// Out·Monitor), never a bare "Out".
+				// (bus name / Master / Monitor).
 				destName: destKnown
 					? routeDestinationLabel(route, nameOf)
 					: `⚠ 送り先なし (${routeDestinationLabel(route, nameOf)})`,
@@ -3822,6 +3824,16 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 				};
 			});
 
+	// Dead-end OUT: a main route into a bus that never reaches
+	// Master (and no Master send) sounds nowhere in the call.
+	// Warn on the strip instead of silently taking over the send.
+	const deadEndWarning = (fromId: string): string | null => {
+		const main = mainRouteFor(fromId);
+		if (main == null || !main.enabled || main.muted === true) return null;
+		if (routeReachesMaster(profile.routes, fromId)) return null;
+		return 'Masterへ未接続（このままでは通話に音が入りません）';
+	};
+
 	const knownFromIds = new Set([
 		...profile.strips.map((strip) => strip.sourceId),
 		...profile.buses.map((bus) => bus.id),
@@ -3834,7 +3846,7 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 		// gain-capped), it is never disabled for being an output/cycle.
 		const candidates = [
 			...profile.buses.map((bus) => ({id: bus.id, name: `${bus.name}バス`})),
-			...MIXER_DESTINATION_CHOICES.map((choice) => ({id: choice.id, name: choice.name})),
+			...MIXER_SEND_CHOICES.map((choice) => ({id: choice.id, name: choice.name})),
 		];
 		return candidates.map((candidate) => {
 			const target = decodeRouteDestination(candidate.id);
@@ -4181,7 +4193,11 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 						{...(isVoice
 							? insertHandlers(vst3Slots, voiceDraftSlots, INSERT_CHAIN_CAPACITY)
 							: {pluginCatalogLoading: pluginLoading, pluginCatalogError: pluginError, pluginCatalogScanned: pluginScanned})}
-						warnings={[...(silenceLine != null && isVoice ? [silenceLine] : []), ...(ioInputNote != null ? [ioInputNote] : [])]}
+						warnings={[
+							...(silenceLine != null && isVoice ? [silenceLine] : []),
+							...(ioInputNote != null ? [ioInputNote] : []),
+							...([deadEndWarning(strip.sourceId)].filter((w): w is string => w != null)),
+						]}
 						sends={sendsFor(strip.sourceId)}
 						sendSlotCount={sendSlotCountFor(strip.sourceId)}
 						sendDestinations={destinationsFor(strip.sourceId)}
@@ -4257,18 +4273,14 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 						const target = draft.buses.find((candidate) => candidate.id === bus.id);
 						if (target) Object.assign(target, patch);
 					}, immediate);
+				// Every bus is generic stereo: own bus meter only,
+				// no fixed-meaning fallback to voice/live levels.
 				const busMeterFeed = (live: MixerLevels): Array<number | null> => {
 					const entry = live.buses?.find((candidate) => candidate.busId === bus.id);
-					return bus.id === 'voice-bus'
-						? [live.voiceDb ?? entry?.leftDb ?? null]
-						: entry != null
-							? [entry.leftDb, entry.rightDb]
-							: bus.id === 'mix-bus' || bus.id === 'live-bus'
-								? [live.liveLeftDb, live.liveRightDb]
-								: [null, null];
+					return entry != null ? [entry.leftDb, entry.rightDb] : [null, null];
 				};
 				const busLevels: Array<number | null> =
-					levels == null ? (bus.id === 'voice-bus' ? [null] : [null, null]) : busMeterFeed(levels);
+					levels == null ? [null, null] : busMeterFeed(levels);
 				const busInputs = busInputCandidates(profile, bus.id);
 				const busInputSummary = busInputs.filter((candidate) => candidate.checked);
 				return (
@@ -4305,9 +4317,12 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 								);
 							}, true)
 						}
-						warnings={busInputs
-							.filter((candidate) => candidate.checked && candidate.loopPath != null)
-							.map((candidate) => `フィードバック循環中: ${candidate.loopPath}（割当保持・実効上限 ${FEEDBACK_LOOP_GAIN_CAP_DB}dB、センドでミュート可）`)}
+						warnings={[
+							...busInputs
+								.filter((candidate) => candidate.checked && candidate.loopPath != null)
+								.map((candidate) => `フィードバック循環中: ${candidate.loopPath}（割当保持・実効上限 ${FEEDBACK_LOOP_GAIN_CAP_DB}dB、センドでミュート可）`),
+							...([deadEndWarning(bus.id)].filter((w): w is string => w != null)),
+						]}
 						{...ioOutputHandlers(bus.id)}
 						{...monitorHandlers(bus.id)}
 						stateLines={[
@@ -4316,7 +4331,7 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 						]}
 						pan={bus.pan}
 						onPanChange={(pan) => patchBus({pan})}
-					dualPan={bus.id === 'voice-bus' ? null : {left: bus.panLeft ?? -1, right: bus.panRight ?? 1, onChange: (side, pan) => patchBus(side === 'left' ? {panLeft: pan} : {panRight: pan})}}
+					dualPan={{left: bus.panLeft ?? -1, right: bus.panRight ?? 1, onChange: (side, pan) => patchBus(side === 'left' ? {panLeft: pan} : {panRight: pan})}}
 					levelsPostFader
 						gainDb={bus.gainDb}
 						onGainChange={(gainDb) => patchBus({gainDb})}
@@ -4340,6 +4355,31 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 					/>
 				);
 			})}
+			<div className={styles.addTrackColumn} data-flx="voice.mixer.add-track">
+				<button
+					type="button"
+					className={styles.miniButton}
+					disabled={mixerInputCount(profile) >= MAX_MIXER_INPUTS}
+					title={
+						mixerInputCount(profile) >= MAX_MIXER_INPUTS
+							? `入力は最大${MAX_MIXER_INPUTS}本です`
+							: '入力ストリップを追加（INでデバイス／出力ループバック／アプリ出力を選択、OUT既定はMaster）'
+					}
+					onClick={() => edit((draft) => { addMixerInput(draft); }, true)}
+					data-flx="voice.mixer.add-input"
+				>
+					＋入力
+				</button>
+				<button
+					type="button"
+					className={styles.miniButton}
+					title="汎用バスを追加（初期ルーティングなし）"
+					onClick={() => edit((draft) => { addMixerBus(draft); }, true)}
+					data-flx="voice.mixer.add-bus"
+				>
+					＋Bus
+				</button>
+			</div>
 			<ChannelStrip
 				{...view}
 				name="Master"
@@ -4363,8 +4403,8 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 				sends={[]}
 				sendSlotCount={0}
 				sendDestinations={[]}
-				ioInput="MasterIN"
-				ioOutputText="Fluxer+Discord"
+				ioInput="Master"
+				ioOutputText="Master OUT"
 				stateLines={[engineLine]}
 				gainDb={settings.masterGainDb ?? 0}
 				onGainChange={(masterGainDb) =>
