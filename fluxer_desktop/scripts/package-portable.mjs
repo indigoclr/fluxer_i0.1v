@@ -35,6 +35,7 @@ const require = createRequire(import.meta.url);
 const {
 	detectBinary,
 	inferPlatformArchFromName,
+	normalizePlatform,
 	verifyPackagedAppDir,
 	verifyPortableZip,
 	verifyPortableZipGlibc,
@@ -60,7 +61,11 @@ if (!input || !fs.existsSync(input)) {
 // meaningless without a target, so an undetectable one fails here.
 function detectTarget() {
 	const inferred = inferPlatformArchFromName(name);
+	// Normalize aliases (--platform windows/mac) once, here: the raw
+	// value is recorded in BUILD-METADATA.json, whose verification
+	// expects the canonical win32/darwin/linux form on every OS.
 	let platform = argValue('--platform') ?? inferred.platform;
+	platform = platform == null ? null : normalizePlatform(platform);
 	let arch = argValue('--arch') ?? inferred.arch;
 	if (platform == null) {
 		const entries = fs.readdirSync(input);
@@ -86,6 +91,13 @@ function detectTarget() {
 		);
 		process.exit(1);
 	}
+	if (!['win32', 'darwin', 'linux'].includes(platform) || !['x64', 'arm64', 'universal'].includes(arch)) {
+		console.error(
+			`Unsupported target platform/arch for ${name} (platform=${platform}, arch=${arch}); ` +
+				'pass --platform win32|darwin|linux and --arch x64|arm64|universal.',
+		);
+		process.exit(1);
+	}
 	return {platform, arch};
 }
 
@@ -103,6 +115,7 @@ if (sourceSha != null && !/^[0-9a-f]{40}$/.test(sourceSha)) {
 if (sourceSha == null) {
 	console.warn('Warning: no --source-sha given; BUILD-METADATA.json will record sourceSha: null.');
 }
+const buildVersion = process.env.BUILD_VERSION || null;
 const electronKind =
 	argValue('--electron-kind') ??
 	(process.env.FLUXER_ALLOW_STOCK_ELECTRON === '1'
@@ -194,7 +207,7 @@ fs.writeFileSync(
 			name,
 			platform: target.platform,
 			arch: target.arch,
-			version: process.env.BUILD_VERSION || null,
+			version: buildVersion,
 			sourceSha,
 			electron: {kind: electronKind, disclosure: ELECTRON_DISCLOSURES[electronKind]},
 			...(target.platform === 'linux'
@@ -223,6 +236,8 @@ try {
 		portable: true,
 		expectedSourceSha: sourceSha ?? undefined,
 		expectedElectronKind: electronKind,
+		expectedName: name,
+		expectedVersion: buildVersion ?? undefined,
 	});
 } catch (error) {
 	console.error(`Portable packaging failed: ${error.message}`);
@@ -240,8 +255,14 @@ if (process.platform === 'win32') {
 		[
 			'-NoProfile',
 			'-Command',
+			// includeBaseDirectory: $true wraps the app in the
+			// '<name>/' folder, the same ZIP layout the non-Windows
+			// `zip -r <name>` path produces and the layout the CI
+			// launch proof extracts. Without it the entries land at
+			// the archive root and Fluxer.exe is not where consumers
+			// look for it.
 			'Add-Type -AssemblyName System.IO.Compression.FileSystem; ' +
-				'[System.IO.Compression.ZipFile]::CreateFromDirectory($env:FLUXER_PORTABLE_STAGE, $env:FLUXER_PORTABLE_ZIP)',
+				'[System.IO.Compression.ZipFile]::CreateFromDirectory($env:FLUXER_PORTABLE_STAGE, $env:FLUXER_PORTABLE_ZIP, [System.IO.Compression.CompressionLevel]::Optimal, $true)',
 		],
 		{
 			stdio: 'inherit',
@@ -260,9 +281,10 @@ if (process.platform === 'win32') {
 	execFileSync('zip', ['-r', '-y', '-q', path.resolve(zipPath), name], {cwd: output, stdio: 'inherit'});
 }
 try {
-	// The ZIP itself is the artifact users download: prove it holds
-	// the verified executable/engine/asar plus .portable, data/ and
-	// PORTABLE.md, byte-identical to the staged folder.
+	// The ZIP itself is the artifact users download: prove every
+	// entry matches the verified staged folder byte-for-byte (no
+	// extra/missing/altered entries), data/ ships empty apart from
+	// .keep, and every native binary matches the target arch.
 	verifyPortableZip(zipPath, {
 		name,
 		...target,
