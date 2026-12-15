@@ -13,7 +13,9 @@
 export interface DiscordChannelLike {
 	id: string;
 	name: string;
-	kind: 'text' | 'voice' | 'category' | 'thread' | 'other';
+	kind: 'text' | 'voice' | 'category' | 'thread' | 'forum' | 'media' | 'other';
+	/** Raw Discord channel type (5 announcement is text-like). */
+	channelType?: number | null;
 	threadParentId?: string | null;
 	parentId?: string | null;
 	position?: number | null;
@@ -49,14 +51,17 @@ export function groupDiscordChannels<T extends DiscordChannelLike>(
 		groups.set(category.id, {id: category.id, name: category.name, channels: [], textChannels: [], voiceChannels: []});
 	}
 	for (const channel of [...channels].sort(byPosition)) {
-		if (channel.kind !== 'text' && channel.kind !== 'voice') continue;
+		// Forum/media are not text channels (no direct post/history;
+		// posts are threads under them) but they list on the text
+		// side in position order, never as voice.
+		if (channel.kind !== 'text' && channel.kind !== 'voice' && channel.kind !== 'forum' && channel.kind !== 'media') continue;
 		// A parent that is not a shipped category (deleted category,
 		// thread parent) falls back to the root group, never dropped.
 		const group =
 			channel.parentId != null && categoryIds.has(channel.parentId)
 				? groups.get(channel.parentId)!
 				: root;
-		if (channel.kind === 'text') group.textChannels.push(channel);
+		if (channel.kind !== 'voice') group.textChannels.push(channel);
 		else group.voiceChannels.push(channel);
 	}
 	for (const group of groups.values()) {
@@ -75,4 +80,18 @@ export function groupUnreadCount<T extends DiscordChannelLike>(
 	// the category total must include them, not just text.
 	for (const channel of group.channels) total += unread.get(channel.id) ?? 0;
 	return total;
+}
+
+/** Forum (15) / media (16): posts are threads; the channel itself
+ * accepts no direct message and has no message history. */
+export function isDiscordForumLike(kind: string): boolean {
+	return kind === 'forum' || kind === 'media';
+}
+export function discordChannelKindLabel(channel: {kind: string; channelType?: number | null}): string {
+	if (channel.kind === 'forum') return 'フォーラム';
+	if (channel.kind === 'media') return 'メディア';
+	if (channel.channelType === 5) return 'アナウンス';
+	if (channel.kind === 'thread') return 'スレッド';
+	if (channel.kind === 'voice') return 'ボイスチャンネル';
+	return 'テキストチャンネル';
 }
