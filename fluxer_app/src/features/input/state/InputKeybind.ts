@@ -103,11 +103,9 @@ import {
 	TOGGLE_THE_GIF_PICKER_DESCRIPTOR,
 	TOGGLE_THE_INBOX_DESCRIPTOR,
 	TOGGLE_THE_MEMBER_LIST_OR_VOICE_CHAT_DESCRIPTOR,
-	TOGGLE_THE_SOUNDBOARD_DESCRIPTOR,
 	TOGGLE_THE_STICKER_PICKER_DESCRIPTOR,
 	TOGGLE_VOICE_ACTIVITY_DESCRIPTOR,
 	UPLOAD_A_FILE_DESCRIPTOR,
-	VOICE_ACTIVITY_PRIORITY_DESCRIPTOR,
 	ZOOM_IN_DESCRIPTOR,
 	ZOOM_OUT_DESCRIPTOR,
 } from '@app/features/input/state/input_keybind/shared';
@@ -714,13 +712,6 @@ const getDefaultKeybinds = (i18n: KeybindLabelI18n): ReadonlyArray<KeybindConfig
 			section: 'voice_and_video',
 		},
 		{
-			action: 'voice_toggle_soundboard',
-			label: i18n._(TOGGLE_THE_SOUNDBOARD_DESCRIPTOR),
-			combo: {key: ''},
-			assignable: true,
-			section: 'voice_and_video',
-		},
-		{
 			action: 'voice_toggle_compact_call_view',
 			label: i18n._(EXPAND_OR_COLLAPSE_COMPACT_CALL_VIEW_DESCRIPTOR),
 			combo: {key: ''},
@@ -861,14 +852,6 @@ const getDefaultKeybinds = (i18n: KeybindLabelI18n): ReadonlyArray<KeybindConfig
 		{
 			action: 'voice_push_to_mute',
 			label: i18n._(PUSH_TO_MUTE_DESCRIPTOR),
-			combo: {key: '', enabled: true, global: true},
-			allowGlobal: true,
-			assignable: true,
-			section: 'voice_and_video',
-		},
-		{
-			action: 'voice_priority_vad',
-			label: i18n._(VOICE_ACTIVITY_PRIORITY_DESCRIPTOR),
 			combo: {key: '', enabled: true, global: true},
 			allowGlobal: true,
 			assignable: true,
