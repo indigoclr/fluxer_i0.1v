@@ -142,7 +142,31 @@ export const FIXED_BUS_SEND_ROUTE_ID = 'route-fixed-bus-send';
 /** New sends start silent (-inf sentinel in route gain). */
 export const SEND_SILENT_GAIN_DB = -60;
 
+
 export type AdditionalOutput = 'master' | 'bus' | 'off';
+
+/**
+ * Whether the fixed -> Bus1 send actually reaches Master OUT
+ * audibly (so Master-direct and Bus1 copies really sum). The
+ * doubling warning must not light when the send, fixed strip
+ * or Bus1 is muted / at -60 dB / inactive: that is not the
+ * real state.
+ */
+export function fixedSendAudible(selection: MinimalMixerSelection): boolean {
+	const {fixedSend, fixedStrip, bus} = selection;
+	return (
+		fixedSend.enabled &&
+		fixedSend.muted !== true &&
+		fixedSend.gainDb > SEND_SILENT_GAIN_DB &&
+		!fixedStrip.muted &&
+		fixedStrip.gainDb > SEND_SILENT_GAIN_DB &&
+		fixedStrip.inactive !== true &&
+		!bus.muted &&
+		bus.gainDb > SEND_SILENT_GAIN_DB &&
+		bus.inactive !== true
+	);
+}
+
 
 export interface MinimalMixerSelection {
 	fixedSource: MixerSourceLike;
