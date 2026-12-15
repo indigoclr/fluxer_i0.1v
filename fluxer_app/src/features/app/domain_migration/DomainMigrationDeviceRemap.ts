@@ -12,6 +12,11 @@ import {awaitHydration} from '@app/features/platform/utils/MobXPersistence';
 import VoiceDevicePermissionState from '@app/features/voice/engine/VoiceDevicePermissionState';
 import VoiceSettings from '@app/features/voice/state/VoiceSettings';
 import {
+	failStandardMicExplicitChange,
+	noteStandardMicExplicitChange,
+	verifyStandardMicSync,
+} from '@app/features/voice/studio/MicDeviceSync';
+import {
 	getVoiceAudioDeviceMetadata,
 	normalizeDeviceMatchLabel,
 	type VoiceDeviceState,
@@ -130,7 +135,28 @@ function applyToVoiceSettings(): void {
 		next.videoDeviceId !== current.videoDeviceId ||
 		next.screenShareAudioDeviceId !== current.screenShareAudioDeviceId
 	) {
-		VoiceSettings.updateSettings(next);
+		// An automatic input remap is still a standard-selection
+		// change: guard before the write and verify after it,
+		// exactly like an explicit pick, so the fixed track
+		// never sends unverified under the remapped id (the
+		// persisted sync proof names the pre-migration id and
+		// must be re-proven by name, which also rewrites it).
+		const syncGeneration =
+			next.inputDeviceId !== current.inputDeviceId ? noteStandardMicExplicitChange(next.inputDeviceId) : null;
+		try {
+			VoiceSettings.updateSettings(next);
+		} catch (error) {
+			if (syncGeneration != null) {
+				failStandardMicExplicitChange(
+					syncGeneration,
+					`入力デバイスの変更に失敗しました: ${error instanceof Error ? error.message : String(error)}。送信は停止しています。入力デバイスを選び直してください`,
+				);
+			}
+			throw error;
+		}
+		if (syncGeneration != null) {
+			void verifyStandardMicSync().catch(() => undefined);
+		}
 	}
 }
 
