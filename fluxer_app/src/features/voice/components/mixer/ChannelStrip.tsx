@@ -1192,11 +1192,15 @@ function MasterLatencyReadout({info, ioDetect}: {info?: MixerLatencyInfo | null;
 				<span className={styles.masterLatencyFull}>{lines.measuredLine}</span>
 				<span className={styles.masterLatencyCompact} aria-hidden="true">{lines.measuredLineCompact}</span>
 			</div>
+			{/* No detection wiring = no row at all (never a permanently
+			    disabled button); the bank wires this from its real
+			    listShareInputs enumeration. */}
+			{ioDetect != null && (
 			<div className={styles.masterIoRow} data-flx="voice.mixer.strip.master-io-detect">
 				<button
 					type="button"
 					className={styles.masterIoButton}
-					disabled={detecting || ioDetect == null}
+					disabled={detecting}
 					aria-label="入力デバイス・出力デバイスのループバック・アプリ出力を検出"
 					title="I/O検出: 入力デバイス／出力デバイスのループバック／アプリ出力を再列挙し、全ストリップのI/O選択へ反映"
 					onClick={() => ioDetect?.onDetect()}
@@ -1215,6 +1219,7 @@ function MasterLatencyReadout({info, ioDetect}: {info?: MixerLatencyInfo | null;
 					<span className={styles.masterIoCountsCompact} data-flx="voice.mixer.strip.master-io-counts-compact">{ioLine.compact}</span>
 				</span>
 			</div>
+			)}
 		</div>
 	);
 }
@@ -4362,7 +4367,23 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 				showIo={false}
 				meterOnly
 				masterLatency={pluginVisible ? masterLatency : null}
-				masterIoDetect={null}
+				masterIoDetect={
+					routingVisible
+						? {
+								loading: shareInputsLoading,
+								counts:
+									shareInputs == null
+										? null
+										: {
+												inputs: shareInputs.filter((input) => input.group === 'capture').length,
+												outputs: shareInputs.filter((input) => input.group === 'render-loopback').length,
+												apps: shareInputs.filter((input) => input.group === 'process-loopback').length,
+											},
+								error: shareInputsError,
+								onDetect: () => void loadShareInputs(),
+							}
+						: null
+				}
 				inserts={[]}
 				sends={[]}
 				sendSlotCount={0}
