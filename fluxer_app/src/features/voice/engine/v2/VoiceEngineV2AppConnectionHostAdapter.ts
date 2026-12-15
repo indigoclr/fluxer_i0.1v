@@ -13,6 +13,7 @@ import {sendVoiceStateDisconnect} from '@app/features/voice/engine/VoiceChannelC
 import {
 	createVoiceConnectionSnapshot,
 	getVoiceConnectionFailedTarget,
+	getVoiceConnectionFailureReason,
 	isLatestVoiceConnectionAttempt,
 	isVoiceConnectionFailed,
 	selectVoiceConnectionServerUpdateDecision,
@@ -22,6 +23,10 @@ import {
 	type VoiceConnectionSnapshot,
 } from '@app/features/voice/engine/VoiceConnectionStateMachine';
 import {VoiceConnectionThrottle} from '@app/features/voice/engine/VoiceConnectionThrottle';
+import {
+	classifyVoiceJoinError,
+	type VoiceJoinFailureReason,
+} from '@app/features/voice/engine/VoiceJoinFailure';
 import {withVoiceTimeout} from '@app/features/voice/engine/VoiceTeardown';
 import {
 	createE2EEKeyProvider,
@@ -81,6 +86,8 @@ const QUEUED_JOIN_MAX_RETRIES = 30;
 const VIDEO_DECODER_EXCLUSION_TIMEOUT_MS = 500;
 const ROOM_CONNECT_TIMEOUT_MS = 15000;
 const E2EE_SETUP_TIMEOUT_MS = 10000;
+/** After roomReady, RoomEvent.Connected proof must arrive within this. */
+const CONNECTED_PROOF_TIMEOUT_MS = 10000;
 
 export interface VoiceServerUpdateData {
 	token: string;
@@ -294,6 +301,92 @@ class VoiceEngineV2AppConnectionHostAdapter extends Store {
 		return getVoiceConnectionFailedTarget(this.connectionSnapshot);
 	}
 
+	get connectFailureReason(): VoiceJoinFailureReason | null {
+		return getVoiceConnectionFailureReason(this.connectionSnapshot);
+	}
+
+	/**
+	 * Fail the current join attempt with a named reason (gateway
+	 * errors, pre-flight aborts after start). Only a connecting /
+	 * channel-move attempt can fail this way; an established
+	 * connection is never torn down by a late failure report.
+	 */
+	failConnectionAttempt(reason: VoiceJoinFailureReason): boolean {
+		const {connecting, connected, reconnecting} = this.connectionState;
+		if (connected || (!connecting && !reconnecting && !this.connectFailed)) return false;
+		this.clearConnectedProofDeadline();
+		this.update(() => {
+			this.transitionConnection({type: 'connection.failed', reason});
+		});
+		this.throttle.setInFlightConnect(false);
+		this.reconnect.setReconnectState('error');
+		return true;
+	}
+
+	private connectedProofTimer: ReturnType<typeof setTimeout> | null = null;
+	private pendingConnectFailed: {
+		guildId: string | null;
+		channelId: string;
+		connectionId: string | null;
+		attemptId: number;
+		handler: VoiceConnectFailureHandler | undefined;
+	} | null = null;
+
+	private clearConnectedProofDeadline(): void {
+		if (this.connectedProofTimer != null) clearTimeout(this.connectedProofTimer);
+		this.connectedProofTimer = null;
+		this.pendingConnectFailed = null;
+	}
+
+	/**
+	 * Room connect resolved but the Connected proof has not been
+	 * applied: bound the wait. Expiry is a named failure, the
+	 * room is disconnected, and the facade callback cleans the
+	 * gateway voice state. Nothing claims "connected" meanwhile.
+	 */
+	private scheduleConnectedProofDeadline(
+		room: Room,
+		guildId: string | null,
+		channelId: string,
+		connectionId: string | null,
+		attemptId: number,
+		onConnectFailed: VoiceConnectFailureHandler | undefined,
+	): void {
+		this.clearConnectedProofDeadline();
+		if (this.connectionState.connected) return;
+		this.pendingConnectFailed = {guildId, channelId, connectionId, attemptId, handler: onConnectFailed};
+		this.connectedProofTimer = setTimeout(() => {
+			this.connectedProofTimer = null;
+			const pending = this.pendingConnectFailed;
+			this.pendingConnectFailed = null;
+			if (pending == null || !this.isLatestConnectionAttempt(pending.attemptId)) return;
+			if (this.connectionState.connected || this.connectFailed) return;
+			logger.error('Connected proof timed out after roomReady', {
+				guildId: pending.guildId,
+				channelId: pending.channelId,
+				attemptId: pending.attemptId,
+			});
+			this.notifyStudioDisconnectedSafely();
+			this.disconnectRoomSafely(room, 'connected-proof-timeout');
+			this.update(() => {
+				this.transitionConnection({type: 'connection.failed', reason: 'connected-proof-timeout'});
+			});
+			this.throttle.setInFlightConnect(false);
+			this.reconnect.setReconnectState('error');
+			void Promise.resolve(
+				pending.handler?.(
+					pending.guildId,
+					pending.channelId,
+					pending.connectionId,
+					pending.attemptId,
+					new Error('Connected proof timed out'),
+				),
+			).catch((callbackError: unknown) =>
+				logger.warn('Voice connect-failed callback failed', {error: callbackError}),
+			);
+		}, CONNECTED_PROOF_TIMEOUT_MS);
+	}
+
 	private async drainHotSwapQueue(): Promise<void> {
 		const ops = this.hotSwapOperationQueue.splice(0);
 		if (ops.length === 0) return;
@@ -397,6 +490,7 @@ class VoiceEngineV2AppConnectionHostAdapter extends Store {
 	}
 
 	startConnection(guildId: string | null, channelId: string): boolean {
+		this.clearConnectedProofDeadline();
 		assertOptionalNonEmptyString(guildId, 'startConnection.guildId');
 		assertNonEmptyString(channelId, 'startConnection.channelId');
 		if (this.throttle.shouldThrottle()) {
@@ -453,7 +547,7 @@ class VoiceEngineV2AppConnectionHostAdapter extends Store {
 			const {connected, connecting, guildId, channelId, connectionId} = this.connectionState;
 			if (connecting && !connected && channelId != null) {
 				this.update(() => {
-					this.transitionConnection({type: 'connection.failed', reason: 'error'});
+					this.transitionConnection({type: 'connection.failed', reason: classifyVoiceJoinError(error)});
 				});
 				this.reconnect.setReconnectState('error');
 				void Promise.resolve(
@@ -608,13 +702,13 @@ class VoiceEngineV2AppConnectionHostAdapter extends Store {
 			this.runConnectionCleanupStep('close-room-release-e2ee', () => releaseE2EEWorker(room));
 			this.runConnectionCleanupStep('close-room-callback', () => onRoomClosed?.(room, attemptId));
 		};
-		const failConnectBeforeRoomConnect = (message: string, error?: unknown) => {
+		const failConnectBeforeRoomConnect = (message: string, error?: unknown, reason: VoiceJoinFailureReason = 'unknown') => {
 			logger.error(message, error);
 			closeRoom();
 			this.disconnectPreviousRoom(previousRoom);
 			if (!this.isLatestConnectionAttempt(attemptId)) return;
 			this.update(() => {
-				this.transitionConnection({type: 'connection.failed', reason: 'error'});
+				this.transitionConnection({type: 'connection.failed', reason});
 			});
 			this.throttle.setInFlightConnect(false);
 			this.reconnect.setReconnectState('error');
@@ -631,7 +725,7 @@ class VoiceEngineV2AppConnectionHostAdapter extends Store {
 			}
 			onRoomCreated(room, attemptId, guildId, resolvedChannelId);
 			if (!endpoint || !token) {
-				failConnectBeforeRoomConnect('Missing endpoint or token', {endpoint, hasToken: !!token});
+				failConnectBeforeRoomConnect('Missing endpoint or token', {endpoint, hasToken: !!token}, 'missing-endpoint-or-token');
 				return;
 			}
 			logger.debug('Attempting to connect to LiveKit', {endpoint, guildId, channelId: resolvedChannelId});
@@ -673,6 +767,7 @@ class VoiceEngineV2AppConnectionHostAdapter extends Store {
 					this.update(() => {
 						this.transitionConnection({type: 'connection.roomReady', room, attemptId});
 					});
+					this.scheduleConnectedProofDeadline(room, guildId, resolvedChannelId, connectionId, attemptId, onConnectFailed);
 				})
 				.catch((error) => {
 					closeRoom();
@@ -681,7 +776,13 @@ class VoiceEngineV2AppConnectionHostAdapter extends Store {
 					logger.error('LiveKit connection failed', {error, endpoint});
 					if (this.isLatestConnectionAttempt(attemptId)) {
 						this.update(() => {
-							this.transitionConnection({type: 'connection.failed', reason: 'error'});
+							this.transitionConnection({
+								type: 'connection.failed',
+								reason:
+									error instanceof Error && /timed out/iu.test(error.message)
+										? 'room-connect-timeout'
+										: 'room-connect-failed',
+							});
 						});
 						this.throttle.setInFlightConnect(false);
 						this.reconnect.setReconnectState('error');
@@ -694,7 +795,7 @@ class VoiceEngineV2AppConnectionHostAdapter extends Store {
 		};
 		if (e2eeKey) {
 			if (!e2eeKeyProvider) {
-				failConnectBeforeRoomConnect('Cannot join E2EE voice channel because E2EE setup failed');
+				failConnectBeforeRoomConnect('Cannot join E2EE voice channel because E2EE setup failed', undefined, 'e2ee-setup-failed');
 				return;
 			}
 			void withVoiceTimeout(
@@ -712,6 +813,7 @@ class VoiceEngineV2AppConnectionHostAdapter extends Store {
 					failConnectBeforeRoomConnect(
 						'Cannot join E2EE voice channel because the E2EE key failed to initialize',
 						error,
+						'e2ee-setup-failed',
 					);
 				});
 			return;
@@ -1026,7 +1128,15 @@ class VoiceEngineV2AppConnectionHostAdapter extends Store {
 	markConnected(): void {
 		assert.ok(this.connectionSnapshot !== null, 'markConnected pre-condition: connection snapshot present');
 		const {guildId, channelId} = this.connectionState;
-		assertNonEmptyString(channelId, 'markConnected pre-condition: channelId present');
+		if (channelId == null || this.connectFailed) {
+			// Late Connected proof for an attempt that already
+			// failed or was torn down: discard it instead of
+			// resurrecting the attempt or throwing.
+			logger.warn('Ignoring late connected proof', {channelId, connectFailed: this.connectFailed});
+			this.clearConnectedProofDeadline();
+			return;
+		}
+		this.clearConnectedProofDeadline();
 		this.update(() => {
 			this.transitionConnection({type: 'connection.connected'});
 		});
@@ -1036,12 +1146,16 @@ class VoiceEngineV2AppConnectionHostAdapter extends Store {
 		if (this.connectionState.room != null) {
 			this.notifyStudioConnectedSafely(this.connectionState.room);
 		}
-		assert.ok(this.connectionState.connected, 'markConnected post-condition: connection state reflects connected');
+		if (!this.connectionState.connected) {
+			logger.warn('Connected proof did not apply to the current state', {channelId});
+			return;
+		}
 		logger.debug('Connection established');
 	}
 
 	markDisconnected(reason: 'user' | 'error' | 'server' = 'user'): void {
 		assertDisconnectReason(reason, 'markDisconnected.reason');
+		this.clearConnectedProofDeadline();
 		try { this.notifyStudioDisconnectedSafely(); } finally {
 			this.update(() => { this.transitionConnection({type: 'connection.disconnected', reason}); });
 			this.runConnectionCleanupStep('invalidate-throttle', () => this.invalidateThrottleAttempt());
@@ -1072,6 +1186,7 @@ class VoiceEngineV2AppConnectionHostAdapter extends Store {
 
 	disconnectFromVoiceChannel(reason: 'user' | 'error' | 'server' = 'user'): void {
 		assertDisconnectReason(reason, 'disconnectFromVoiceChannel.reason');
+		this.clearConnectedProofDeadline();
 		const {room} = this.connectionState;
 		try {
 			this.notifyStudioDisconnectedSafely();
