@@ -37,10 +37,6 @@ pub struct Settings {
     /// Caps meter fps in-engine (see meter_fps_cap) so a hand-edited
     /// profile cannot defeat the tier's meter throttling.
     pub quality_tier: String,
-    /// Mono voice input channel: 0 = left (ch1), 1 = right (ch2),
-    /// 2 = stereo as-is. Mono selections are duplicated to L/R
-    /// before preamp/inserts/pan so voice is never left-only.
-    pub voice_input_channel: u8,
     /// Audio share: the designated output exits direct (bus 2)
     /// as screen share without video, bypassing mixer routing,
     /// strip controls, the master and PTT.
@@ -57,7 +53,6 @@ impl Default for Settings {
             latency_compensation_ms: 0.0,
             meter_fps: 60,
             quality_tier: "auto".into(),
-            voice_input_channel: 0,
             audio_share_enabled: false,
             audio_share_output: None,
         }
@@ -229,28 +224,32 @@ pub struct EngineConfig {
     pub slots: Vec<SlotConfig>,
     /// Additional-input / Bus insert chains by node id (Gate 3),
     /// capacity 16 each, built-in + VST3 mixed. The fixed
-    /// track's chain is `slots`; Master has no plugin mechanism.
+    /// track's chain is `slots`; Master has no plugin mechanism
+    /// and legacy Master inserts are never parsed.
     pub node_slots: Vec<(String, Vec<SlotConfig>)>,
-    /// Legacy Master inserts (profile.masterInserts) are
-    /// preserved in the profile but never displayed or routed
-    /// in the redesign: this stays empty so they cannot sound
-    /// even if an unprojected profile reaches the engine.
-    pub master_slots: Vec<SlotConfig>,
     pub blacklist: Vec<String>,
-    /// Every channel strip by source id (voice-mic, input-1, ...).
+    /// The displayed minimal strips only: fixed track
+    /// (voice-mic) and the one additional input. Extra saved
+    /// strips are preserved in the profile, never parsed into
+    /// the engine graph.
     pub strips: Vec<(String, Strip)>,
-    /// Every bus by id (bus-1, bus-2, ...), strip-shaped.
-    /// No bus id has a fixed internal meaning.
+    /// The one displayed stereo Bus only.
     pub buses: Vec<BusConfig>,
-    pub master_gain_db: f32,
-    pub master_muted: bool,
-    // No master pan: the function was removed entirely. Legacy
-    // masterPan/legacyMasterPan fields are deleted by profile
-    // migration and never read here; the image is always neutral.
+    /// The one additional-input node id (first mixer-input
+    /// strip, mirroring the TS projection/display selection),
+    /// synthesized as input-1 when the profile has none.
+    pub additional_input_id: Option<String>,
+    /// The one Bus node id (first bus), synthesized as bus-1
+    /// when the profile has none.
+    pub bus_id: Option<String>,
+    // No Master gain/mute/pan/output preamp/inserts exist in
+    // the engine: Master is meter-only, so legacy profile
+    // values for them are never parsed and cannot shape
+    // Master OUT even if an unprojected profile arrives.
     pub voice_strip: Strip,
     // No voice-chain Dry/Wet: removed 2026-12-15. Legacy dryWet
     // fields are deleted by profile migration, never read here.
-    /// Mixer input sources in profile order (input-1 first).
+    /// The one additional-input capture selection.
     pub mixer_inputs: Vec<CaptureInputConfig>,
     pub mic_device_id: Option<String>,
     pub settings: Settings,
@@ -267,12 +266,11 @@ impl Default for EngineConfig {
             routes: Vec::new(),
             slots: Vec::new(),
             node_slots: Vec::new(),
-            master_slots: Vec::new(),
             blacklist: Vec::new(),
             strips: Vec::new(),
             buses: Vec::new(),
-            master_gain_db: 0.0,
-            master_muted: false,
+            additional_input_id: None,
+            bus_id: None,
             voice_strip: Strip::default(),
             mixer_inputs: Vec::new(),
             mic_device_id: None,
@@ -457,17 +455,6 @@ fn strip_from_value(strip: &Value) -> Strip {
     }
 }
 
-fn strip_for(profile: &Value, source_id: &str) -> Strip {
-    if let Some(strips) = profile.get("strips").and_then(Value::as_array) {
-        for strip in strips {
-            if strip.get("sourceId").and_then(Value::as_str) == Some(source_id) {
-                return strip_from_value(strip);
-            }
-        }
-    }
-    Strip::default()
-}
-
 /// Legacy daw-share node id -> mixer input id (daw-share ->
 /// input-1, daw-share-N -> input-N); other ids pass through.
 /// Applied to strips/routes of an unmigrated profile so its
@@ -512,7 +499,9 @@ fn parse_capture_input(input: &Value) -> Option<CaptureInputConfig> {
 }
 
 /// Mixer inputs from `sources[]` kind 'mixer-input' (profile
-/// order, cap 8, duplicate ids keep the first). Each source
+/// order, duplicate ids keep the first). Only the selected
+/// additional input (see from_profile) is captured; the rest
+/// are selection candidates only. Each source
 /// carries its own deviceId / inputKind / inputGroup /
 /// targetProcessId / targetProcessName / channelPairStart; a
 /// missing inputKind defaults to the IF loopback pair capture,
@@ -547,9 +536,6 @@ fn parse_mixer_input_sources(profile: &Value) -> Vec<CaptureInputConfig> {
             target_process_name: str_of(source.get("targetProcessName")),
             channel_pair_start: channel_pair_start_of(source),
         });
-        if inputs.len() >= 8 {
-            break;
-        }
     }
     inputs
 }
@@ -585,7 +571,6 @@ fn parse_legacy_mixer_inputs(profile: &Value) -> Vec<CaptureInputConfig> {
                 .iter()
                 // Null placeholder slots keep UI positions; skip them.
                 .filter_map(parse_capture_input)
-                .take(8)
                 .collect()
         })
         .unwrap_or_default();
@@ -613,10 +598,6 @@ fn parse_legacy_mixer_inputs(profile: &Value) -> Vec<CaptureInputConfig> {
     }
     inputs
 }
-
-/// Legacy Master insert capacity (preserved profile data only;
-/// never displayed or routed in the redesign).
-pub const MASTER_INSERT_CAPACITY: usize = 5;
 
 /// Insert capacity per displayed track (fixed/additional/Bus).
 pub const TRACK_INSERT_CAPACITY: usize = 16;
@@ -670,18 +651,15 @@ impl EngineConfig {
                 .unwrap_or_else(|| "auto".into()),
             // settings.panDepthDb deliberately unread: pan depth
             // is fixed at -3 dB in dsp::PAN_DEPTH_DB.
-            voice_input_channel: match str_of(get("voiceInputChannel")).as_deref() {
-                Some("right") => 1,
-                Some("stereo") => 2,
-                _ => 0,
-            },
+            // settings.voiceInputChannel deliberately unread:
+            // fixed-track entry is always centre-monoized.
             audio_share_enabled: bool_of(get("audioShareEnabled"), false),
             audio_share_output: get("audioShareOutput").and_then(parse_capture_input),
         };
-        config.master_gain_db = f32_of(get("masterGainDb"), 0.0).clamp(-60.0, 12.0);
-        config.master_muted = bool_of(get("masterMuted"), false);
-        // settings.masterPan / legacyMasterPan deliberately unread:
-        // master pan no longer exists (see EngineConfig).
+        // settings.masterGainDb / masterMuted / masterPan /
+        // legacyMasterPan / masterOutputPreampPercent
+        // deliberately unread: Master is meter-only with no
+        // gain, mute, pan, output preamp or inserts.
 
         // No fixed strip/bus gate settings are read: gating is a
         // 'gate' insert in the chain. Legacy gate* settings in
@@ -706,75 +684,201 @@ impl EngineConfig {
         // Master inserts are deliberately NOT parsed: Master is
         // meter-only with no plugin mechanism. Saved slots stay
         // in the profile, neither displayed nor routed.
-        config.master_slots = Vec::new();
 
         if let Some(blacklist) = profile.get("vst3Blacklist").and_then(Value::as_array) {
             config.blacklist = blacklist.iter().take(1024).filter_map(|v| v.as_str().map(str::to_string)).collect();
         }
 
-        config.voice_strip = strip_for(profile, "voice-mic");
-        if let Some(strips) = profile.get("strips").and_then(Value::as_array) {
-            config.strips = strips
-                .iter()
-                .take(64)
-                .filter_map(|strip| {
-                    str_of(strip.get("sourceId"))
-                        .map(|id| (remap_legacy_input_id(&id), strip_from_value(strip)))
-                })
-                .collect();
+        // ---- Minimal-configuration guarantee (engine side) ----
+        // The TS runtime projection already sends only the
+        // displayed minimal graph, but the engine does not rely
+        // on it: an unprojected/legacy/hand-edited profile is
+        // canonicalized here with the identical selection rules
+        // (RuntimeProfile.ts / MinimalMixer.ts), so hidden
+        // legacy strips, buses, routes and node chains can
+        // never sound. Saved assignments stay in the profile;
+        // only the engine copy is pruned.
+        let sources_raw: Vec<&Value> = profile
+            .get("sources")
+            .and_then(Value::as_array)
+            .map(|entries| entries.iter().collect())
+            .unwrap_or_default();
+        let strips_raw: Vec<&Value> = profile
+            .get("strips")
+            .and_then(Value::as_array)
+            .map(|entries| entries.iter().collect())
+            .unwrap_or_default();
+        let buses_raw: Vec<&Value> = profile
+            .get("buses")
+            .and_then(Value::as_array)
+            .map(|entries| entries.iter().collect())
+            .unwrap_or_default();
+        // Fixed track: voice-mic id wins, else first
+        // voice-mic/microphone source; normalized to voice-mic
+        // (the capture/graph node id) whatever its saved id.
+        let fixed_raw_id: String = sources_raw
+            .iter()
+            .find(|source| str_of(source.get("id")).as_deref() == Some("voice-mic"))
+            .and_then(|source| str_of(source.get("id")))
+            .or_else(|| {
+                sources_raw
+                    .iter()
+                    .find(|source| {
+                        matches!(
+                            source.get("kind").and_then(Value::as_str),
+                            Some("voice-mic") | Some("microphone")
+                        )
+                    })
+                    .and_then(|source| str_of(source.get("id")))
+            })
+            .unwrap_or_else(|| "voice-mic".to_string());
+        let norm_id = |id: &str| -> String {
+            if id == fixed_raw_id || id == "voice-mic" {
+                "voice-mic".to_string()
+            } else {
+                remap_legacy_input_id(id)
+            }
+        };
+        let strip_raw_for = |node_id: &str| -> Option<&Value> {
+            strips_raw.iter().copied().find(|strip| {
+                str_of(strip.get("sourceId"))
+                    .map(|id| norm_id(&id) == node_id)
+                    .unwrap_or(false)
+            })
+        };
+
+        // Additional input: first mixer-input strip, else first
+        // mixer-input source, else the legacy dawShare first
+        // input, else a synthesized input-1 (display parity).
+        // Saved enabled=false is not a silence factor: no In
+        // on/off is displayed, so the displayed additional
+        // input is captured regardless (saved value preserved
+        // in the profile, matching the TS projection).
+        let mixer_captures = parse_mixer_input_sources(profile);
+        let legacy_captures = if mixer_captures.is_empty() {
+            parse_legacy_mixer_inputs(profile)
+        } else {
+            Vec::new()
+        };
+        let (mut additional_capture, additional_saved) = {
+            let by_strip = strips_raw.iter().find_map(|strip| {
+                let id = norm_id(&str_of(strip.get("sourceId"))?);
+                mixer_captures.iter().find(|input| input.source_id == id).cloned()
+            });
+            if let Some(capture) = by_strip.or_else(|| mixer_captures.first().cloned()) {
+                (capture, true)
+            } else if let Some(capture) = legacy_captures.first().cloned() {
+                (capture, true)
+            } else {
+                (
+                    CaptureInputConfig {
+                        source_id: "input-1".to_string(),
+                        input_kind: "wasapi-loopback".to_string(),
+                        input_group: Some("render-loopback".to_string()),
+                        device_id: None,
+                        target_process_id: None,
+                        target_process_name: None,
+                        channel_pair_start: Some(0),
+                    },
+                    false,
+                )
+            }
+        };
+        if additional_capture.source_id == "voice-mic"
+            || additional_capture.source_id == MASTER_IN_ID
+            || additional_capture.source_id.is_empty()
+        {
+            additional_capture.source_id = "input-1".to_string();
         }
-        if let Some(buses) = profile.get("buses").and_then(Value::as_array) {
-            config.buses = buses
-                .iter()
-                .take(64)
-                .filter_map(|bus| {
-                    str_of(bus.get("id")).map(|id| BusConfig { id, strip: strip_from_value(bus) })
-                })
-                .collect();
+        let additional_id = additional_capture.source_id.clone();
+        config.additional_input_id = Some(additional_id.clone());
+        config.mixer_inputs = vec![additional_capture];
+
+        // Stereo Bus: first bus, else synthesized bus-1.
+        let bus_raw = buses_raw.iter().copied().find(|bus| {
+            str_of(bus.get("id")).is_some_and(|id| {
+                id != "voice-mic"
+                    && id != additional_id
+                    && id != MASTER_IN_ID
+                    && !matches!(id.as_str(), "local-monitor" | "fluxer-voice" | "fluxer-live" | "discord-bot")
+            })
+        });
+        let bus_id = bus_raw
+            .and_then(|bus| str_of(bus.get("id")))
+            .unwrap_or_else(|| {
+                if additional_id == "bus-1" {
+                    "bus-2".to_string()
+                } else {
+                    "bus-1".to_string()
+                }
+            });
+        config.bus_id = Some(bus_id.clone());
+        let mut bus_strip = bus_raw.map(strip_from_value).unwrap_or_default();
+        // Bus pan is dual pan only; a legacy single pan is a
+        // hidden balance and must not shape audio.
+        bus_strip.pan = 0.0;
+        if bus_strip.pan_left.is_none() {
+            bus_strip.pan_left = Some(-1.0);
+        }
+        if bus_strip.pan_right.is_none() {
+            bus_strip.pan_right = Some(1.0);
+        }
+        config.buses = vec![BusConfig { id: bus_id.clone(), strip: bus_strip }];
+
+        // Fixed strip: track-off and dual pan are not displayed
+        // for the fixed track, so they cannot silence or
+        // reshape it. Additional strip: dual pan only.
+        let mut fixed_strip = strip_raw_for("voice-mic")
+            .map(strip_from_value)
+            .unwrap_or_default();
+        fixed_strip.inactive = false;
+        fixed_strip.pan_left = None;
+        fixed_strip.pan_right = None;
+        config.voice_strip = fixed_strip;
+        let mut additional_strip = strip_raw_for(&additional_id)
+            .map(strip_from_value)
+            .unwrap_or_default();
+        additional_strip.pan = 0.0;
+        if additional_strip.pan_left.is_none() {
+            additional_strip.pan_left = Some(-1.0);
+        }
+        if additional_strip.pan_right.is_none() {
+            additional_strip.pan_right = Some(1.0);
+        }
+        config.strips = vec![
+            ("voice-mic".to_string(), fixed_strip),
+            (additional_id.clone(), additional_strip),
+        ];
+
+        // Node insert chains: additional and Bus only. A
+        // strip-level chain on the fixed strip and every hidden
+        // node chain stay preserved in the profile, unparsed.
+        if let Some(slots) = strip_raw_for(&additional_id)
+            .and_then(|strip| strip.get("inserts"))
+            .and_then(Value::as_array)
+        {
+            config.node_slots.push((
+                additional_id.clone(),
+                parse_slots(slots, TRACK_INSERT_CAPACITY, false),
+            ));
+        }
+        if let Some(slots) = bus_raw
+            .and_then(|bus| bus.get("inserts"))
+            .and_then(Value::as_array)
+        {
+            config.node_slots.push((
+                bus_id.clone(),
+                parse_slots(slots, TRACK_INSERT_CAPACITY, false),
+            ));
         }
 
-        // Gate 3 node insert chains: additional-input strips
-        // (never the fixed strip, whose chain is voiceFx slots)
-        // and buses, capacity 16 each.
-        if let Some(strips) = profile.get("strips").and_then(Value::as_array) {
-            for strip in strips.iter().take(64) {
-                let Some(id) = str_of(strip.get("sourceId")) else { continue };
-                let id = remap_legacy_input_id(&id);
-                if id == "voice-mic" {
-                    continue;
-                }
-                if let Some(slots) = strip.get("inserts").and_then(Value::as_array) {
-                    config.node_slots.push((
-                        id,
-                        parse_slots(slots, TRACK_INSERT_CAPACITY, false),
-                    ));
-                }
-            }
-        }
-        if let Some(buses) = profile.get("buses").and_then(Value::as_array) {
-            for bus in buses.iter().take(64) {
-                let Some(id) = str_of(bus.get("id")) else { continue };
-                if let Some(slots) = bus.get("inserts").and_then(Value::as_array) {
-                    config.node_slots.push((
-                        id,
-                        parse_slots(slots, TRACK_INSERT_CAPACITY, false),
-                    ));
-                }
-            }
-        }
-
-        // Mixer inputs are sources[] kind 'mixer-input'; only an
-        // unmigrated profile (no such source) falls back to the
-        // legacy dawShare selection, synthesized as input-1...
-        config.mixer_inputs = parse_mixer_input_sources(profile);
-        if config.mixer_inputs.is_empty() {
-            config.mixer_inputs = parse_legacy_mixer_inputs(profile);
-        }
         // Profiles from before the designated output existed:
-        // inherit the first mixer input so an enabled audio share
-        // keeps sounding the same output. An explicit null
-        // designation (field present) stays undesignated.
-        if config.settings.audio_share_output.is_none() && get("audioShareOutput").is_none() {
+        // inherit the saved additional input so an enabled
+        // audio share keeps sounding the same output. An
+        // explicit null designation (field present) stays
+        // undesignated, and a synthesized additional input
+        // designates nothing.
+        if config.settings.audio_share_output.is_none() && get("audioShareOutput").is_none() && additional_saved {
             config.settings.audio_share_output = config
                 .mixer_inputs
                 .first()
@@ -789,20 +893,138 @@ impl EngineConfig {
                     input
                 });
         }
-        if let Some(routes) = profile.get("routes").and_then(Value::as_array) {
-            config.routes = routes.iter().take(256).map(|r| RouteConfig {
-                id: str_of(r.get("id")).unwrap_or_default(),
-                from_id: remap_legacy_input_id(&str_of(r.get("fromId")).unwrap_or_default()),
-                to_id: remap_legacy_input_id(&str_of(r.get("toId")).unwrap_or_default()),
-                enabled: bool_of(r.get("enabled"), true),
-                gain_db: f32_of(r.get("gainDb"), 0.0).clamp(-60.0, 12.0),
-                muted: bool_of(r.get("muted"), false),
-                main_output: bool_of(r.get("mainOutput"), false),
-                follow_main_pan: bool_of(r.get("followMainPan"), false),
-                pan: f32_of(r.get("pan"), 0.0).clamp(-1.0, 1.0),
-                master_destination: str_of(r.get("masterDestination")),
-            }).collect();
+
+        // Canonical minimal routes, mirroring the projection:
+        // fixed main -> Master always, one fixed -> Bus send
+        // (saved, else silent), additional main exactly
+        // Master/Bus/OFF, Bus -> Master always, and Monitor
+        // switches for the three displayed nodes. Every other
+        // saved route (extra sends, duplicates, Bus->Bus,
+        // legacy destinations) is preserved in the profile
+        // and sounds nowhere.
+        let raw_routes: Vec<RouteConfig> = profile
+            .get("routes")
+            .and_then(Value::as_array)
+            .map(|routes| {
+                routes
+                    .iter()
+                    .map(|r| RouteConfig {
+                        id: str_of(r.get("id")).unwrap_or_default(),
+                        from_id: norm_id(&str_of(r.get("fromId")).unwrap_or_default()),
+                        to_id: norm_id(&str_of(r.get("toId")).unwrap_or_default()),
+                        enabled: bool_of(r.get("enabled"), true),
+                        gain_db: f32_of(r.get("gainDb"), 0.0).clamp(-60.0, 12.0),
+                        muted: bool_of(r.get("muted"), false),
+                        main_output: bool_of(r.get("mainOutput"), false),
+                        follow_main_pan: bool_of(r.get("followMainPan"), false),
+                        pan: f32_of(r.get("pan"), 0.0).clamp(-1.0, 1.0),
+                        master_destination: str_of(r.get("masterDestination")),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let is_monitor = |route: &RouteConfig| route.destination() == "local-monitor";
+        let mut routes: Vec<RouteConfig> = vec![RouteConfig {
+            id: "route-mic-master".to_string(),
+            from_id: "voice-mic".to_string(),
+            to_id: MASTER_IN_ID.to_string(),
+            master_destination: None,
+            enabled: true,
+            gain_db: 0.0,
+            muted: false,
+            main_output: true,
+            follow_main_pan: false,
+            pan: 0.0,
+        }];
+        let fixed_send = raw_routes
+            .iter()
+            .find(|route| {
+                route.from_id == "voice-mic"
+                    && route.to_id == bus_id
+                    && !route.main_output
+                    && !is_monitor(route)
+            })
+            .cloned()
+            .unwrap_or(RouteConfig {
+                id: "route-fixed-bus-send".to_string(),
+                from_id: "voice-mic".to_string(),
+                to_id: bus_id.clone(),
+                master_destination: None,
+                enabled: true,
+                gain_db: -60.0,
+                muted: false,
+                main_output: false,
+                follow_main_pan: false,
+                pan: 0.0,
+            });
+        routes.push(fixed_send);
+        if let Some(main) = raw_routes
+            .iter()
+            .find(|route| route.from_id == additional_id && route.main_output)
+        {
+            let to_id = if !main.enabled || main.muted {
+                None
+            } else if main.to_id == bus_id {
+                Some(bus_id.clone())
+            } else if main.to_id == MASTER_IN_ID
+                && main.master_destination.as_deref() != Some("local-monitor")
+            {
+                Some(MASTER_IN_ID.to_string())
+            } else {
+                None
+            };
+            if let Some(to_id) = to_id {
+                routes.push(RouteConfig {
+                    id: format!("route-{additional_id}-main"),
+                    from_id: additional_id.clone(),
+                    to_id,
+                    master_destination: None,
+                    enabled: true,
+                    gain_db: 0.0,
+                    muted: false,
+                    main_output: true,
+                    follow_main_pan: true,
+                    pan: 0.0,
+                });
+            }
         }
+        routes.push(RouteConfig {
+            id: format!("route-{bus_id}-master"),
+            from_id: bus_id.clone(),
+            to_id: MASTER_IN_ID.to_string(),
+            master_destination: None,
+            enabled: true,
+            gain_db: 0.0,
+            muted: false,
+            main_output: true,
+            follow_main_pan: false,
+            pan: 0.0,
+        });
+        for from_id in ["voice-mic", additional_id.as_str(), bus_id.as_str()] {
+            if let Some(monitor) = raw_routes.iter().find(|route| {
+                route.from_id == from_id && is_monitor(route) && !route.main_output
+            }) {
+                if monitor.enabled && !monitor.muted {
+                    routes.push(RouteConfig {
+                        id: if monitor.id.is_empty() {
+                            format!("route-{from_id}-monitor")
+                        } else {
+                            monitor.id.clone()
+                        },
+                        from_id: from_id.to_string(),
+                        to_id: MASTER_IN_ID.to_string(),
+                        master_destination: Some("local-monitor".to_string()),
+                        enabled: true,
+                        gain_db: 0.0,
+                        muted: false,
+                        main_output: false,
+                        follow_main_pan: false,
+                        pan: 0.0,
+                    });
+                }
+            }
+        }
+        config.routes = routes;
         config.own_process_id = profile.get("ownProcessId").and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok());
         config.revision = profile.get("revision").and_then(Value::as_u64).unwrap_or(0);
         config.configure_sequence = profile
@@ -827,6 +1049,36 @@ impl EngineConfig {
             // strip, whose tap gain is 0 dB. No input ever
             // shares another input's strip.
             _ => None,
+        }
+    }
+
+    /// True only for the canonical minimal-configuration
+    /// routes: fixed main -> Master, fixed send -> Bus,
+    /// additional main -> Master/Bus, Bus -> Master, and
+    /// Monitor switches from the three displayed nodes.
+    /// Everything else is hidden legacy routing and must
+    /// never sound, however it reaches the engine.
+    pub fn is_minimal_route(&self, route: &RouteConfig) -> bool {
+        let additional_id = self.additional_input_id.as_deref();
+        let bus_id = self.bus_id.as_deref();
+        let from_allowed = route.from_id == "voice-mic"
+            || Some(route.from_id.as_str()) == additional_id
+            || Some(route.from_id.as_str()) == bus_id;
+        if !from_allowed {
+            return false;
+        }
+        if route.destination() == "local-monitor" {
+            return !route.main_output;
+        }
+        match (route.from_id.as_str(), route.to_id.as_str()) {
+            ("voice-mic", MASTER_IN_ID) => route.main_output,
+            ("voice-mic", to) => Some(to) == bus_id && !route.main_output,
+            (from, MASTER_IN_ID) => {
+                route.main_output && (Some(from) == additional_id || Some(from) == bus_id)
+            }
+            (from, to) => {
+                route.main_output && Some(from) == additional_id && Some(to) == bus_id
+            }
         }
     }
 
@@ -858,7 +1110,7 @@ impl EngineConfig {
         while !queue.is_empty() {
             let node = queue.remove(0);
             for (index, route) in self.routes.iter().enumerate() {
-                if !route.enabled || route.muted || route.from_id != node {
+                if !route.enabled || route.muted || route.from_id != node || !self.is_minimal_route(route) {
                     continue;
                 }
                 if visited.contains(&route.to_id.as_str()) {
@@ -987,37 +1239,29 @@ impl EngineConfig {
         Some(cycles)
     }
 
-    /// Master gain stages applied once to the transmitted union.
-    fn master_total_gain_db(&self) -> f32 {
-        if self.master_muted {
-            return -120.0;
-        }
-        self.master_gain_db
-    }
-
     /// Worst (largest) gain from `start` to any send destination
     /// through subsequent routes, including each traversed node's
-    /// tap gain and the master stages. Used so the render-loopback
+    /// tap gain. Used so the render-loopback
     /// self-capture cap covers downstream buses/master, not just
     /// the first leg. Conservative bound when search is too large.
     fn worst_downstream_gain_db(&self, start: &str, gains: &[Option<f32>]) -> f32 {
         const DESTINATIONS: [&str; 6] =
             ["master", "local-monitor", MASTER_IN_ID, "fluxer-voice", "fluxer-live", "discord-bot"];
-        // Master routes pass the single master stage. A Monitor
-        // switch route carries no signal, so it contributes no
-        // downstream gain at all.
+        // Master is meter-only: no master gain stage exists.
+        // A Monitor switch route carries no signal, so it
+        // contributes no downstream gain at all.
         let terminal_db = |route: &RouteConfig| {
             if route.destination() == "local-monitor" {
                 f32::NEG_INFINITY
             } else {
-                self.master_total_gain_db()
+                0.0
             }
         };
         if DESTINATIONS.contains(&start) {
             return if start == "local-monitor" {
                 f32::NEG_INFINITY
             } else {
-                self.master_total_gain_db()
+                0.0
             };
         }
         let mut best = f32::NEG_INFINITY;
@@ -1035,7 +1279,7 @@ impl EngineConfig {
                         gains[i].map(|g| (g + self.node_tap_gain_db(route)).max(0.0))
                     })
                     .sum();
-                return bound + self.master_total_gain_db().max(0.0);
+                return bound;
             }
             for (index, route) in self.routes.iter().enumerate() {
                 if route.from_id != node {
@@ -1186,6 +1430,11 @@ impl EngineConfig {
     /// suppresses only the input capturing the same output
     /// identity; other inputs keep capturing and sounding.
     pub fn mixer_input_capture_needed(&self, activity: &Activity, source_id: &str) -> bool {
+        // Only the displayed additional input can ever capture;
+        // hidden legacy inputs wake for nothing, UI included.
+        if self.additional_input_id.as_deref() != Some(source_id) {
+            return false;
+        }
         if self.node_strip(source_id).is_some_and(|strip| strip.inactive) {
             return false;
         }
@@ -1335,7 +1584,7 @@ impl EngineConfig {
             .routes
             .iter()
             .map(|route| {
-                if !route.enabled || route.muted {
+                if !route.enabled || route.muted || !self.is_minimal_route(route) {
                     None
                 } else if self.route_in_feedback_loop(route) {
                     Some(route.gain_db.min(FEEDBACK_LOOP_GAIN_CAP_DB))
@@ -1425,8 +1674,8 @@ impl EngineConfig {
         // Render-loopback self-capture cap, per render-loopback
         // source: the loop runs destination playback -> render
         // loopback -> that input's strip -> ... -> destination,
-        // so downstream bus taps, route gains and master stages
-        // count too, as do coherent render-loopback inputs
+        // so downstream bus taps and route gains count too, as
+        // do coherent render-loopback inputs
         // summing the same playback and parallel outgoing sends
         // from the same source. Other inputs are not capped.
         let render_inputs = self.render_loopback_input_count().max(1) as f32;
@@ -1709,6 +1958,7 @@ mod tests {
         assert_eq!(config.mixer_inputs[0].channel_pair_start, Some(2));
     }
 
+
     #[test]
     fn monitor_activity_and_route_gains() {
         let monitor = Activity { studio_ui_visible: true, ..Default::default() };
@@ -1720,135 +1970,118 @@ mod tests {
         let legacy = Activity::from_value(&json!({"studioUiVisible": true}));
         assert!(legacy.meters_visible);
         assert!(!Activity::default().any_audio());
-        let profile = json!({"routes": [
-            {"fromId":"input-1","toId":"live-bus","enabled":true,"gainDb":-6},
-            {"fromId":"input-2","toId":"live-bus","enabled":false,"gainDb":0},
-            {"fromId":"voice-mic","toId":"fluxer-voice","enabled":true,"gainDb":3,"muted":true}
-        ]});
+        // Canonical minimal routes only: the additional main
+        // route gain is normalized, hidden routes have no gain.
+        let profile = json!({
+            "sources": [{"id":"input-1","kind":"mixer-input","inputKind":"asio-loopback","deviceId":"{if-1}"}],
+            "buses": [{"id":"live-bus","gainDb":0}],
+            "routes": [
+                {"fromId":"input-1","toId":"live-bus","enabled":true,"gainDb":-6,"mainOutput":true},
+                {"fromId":"input-2","toId":"live-bus","enabled":true,"gainDb":12,"mainOutput":true},
+                {"fromId":"voice-mic","toId":"fluxer-voice","enabled":true,"gainDb":3,"muted":true}
+            ]});
         let config = EngineConfig::from_profile(&profile);
-        assert_eq!(config.route_gain("input-1", "live-bus"), Some(-6.0));
+        assert_eq!(config.route_gain("input-1", "live-bus"), Some(0.0));
         assert_eq!(config.route_gain("input-2", "live-bus"), None);
         assert_eq!(config.route_gain("voice-mic", "fluxer-voice"), None);
+        // Fixed main is canonical even when the saved route is
+        // muted/legacy-labelled.
+        assert_eq!(config.route_gain("voice-mic", "master-in"), Some(0.0));
         assert_eq!(EngineConfig::default().route_gain("input-1", "live-bus"), None);
     }
 
     #[test]
-    fn feedback_loop_route_gain_capped_assignment_kept() {
-        // Output (bus) assigned back as an input forming a loop: kept
-        // and audible, but effective gain capped; non-loop output->input
-        // assignment is untouched.
-        let profile = json!({"routes": [
-            {"fromId":"live-bus","toId":"mix-bus","enabled":true,"gainDb":6},
-            {"fromId":"mix-bus","toId":"live-bus","enabled":true,"gainDb":0},
-            {"fromId":"input-1","toId":"live-bus","enabled":true,"gainDb":3}
-        ]});
+    fn hidden_feedback_routes_are_silent_assignments_kept_in_profile() {
+        // Bus->Bus / self-loop legacy routing is not displayed
+        // and cannot sound in the minimal configuration. The
+        // assignments stay in the saved profile; the engine
+        // copy simply has no such routes.
+        let profile = json!({
+            "buses": [{"id":"live-bus","gainDb":0},{"id":"mix-bus","gainDb":0}],
+            "routes": [
+                {"fromId":"live-bus","toId":"mix-bus","enabled":true,"gainDb":6},
+                {"fromId":"mix-bus","toId":"live-bus","enabled":true,"gainDb":0},
+                {"fromId":"live-bus","toId":"live-bus","enabled":true,"gainDb":12}
+            ]});
         let config = EngineConfig::from_profile(&profile);
-        assert_eq!(config.route_gain("live-bus", "mix-bus"), Some(FEEDBACK_LOOP_GAIN_CAP_DB));
-        assert_eq!(config.route_gain("mix-bus", "live-bus"), Some(FEEDBACK_LOOP_GAIN_CAP_DB));
-        assert_eq!(config.route_gain("input-1", "live-bus"), Some(3.0));
-        // Muting one leg breaks the loop and restores stored gain.
-        let muted = json!({"routes": [
-            {"fromId":"live-bus","toId":"mix-bus","enabled":true,"gainDb":6},
-            {"fromId":"mix-bus","toId":"live-bus","enabled":true,"gainDb":0,"muted":true}
-        ]});
-        let config = EngineConfig::from_profile(&muted);
-        assert_eq!(config.route_gain("live-bus", "mix-bus"), Some(6.0));
+        assert_eq!(config.buses.len(), 1);
+        assert_eq!(config.buses[0].id, "live-bus");
+        assert_eq!(config.route_gain("live-bus", "mix-bus"), None);
         assert_eq!(config.route_gain("mix-bus", "live-bus"), None);
-        // Self-loop capped too.
-        let self_loop = json!({"routes": [
-            {"fromId":"live-bus","toId":"live-bus","enabled":true,"gainDb":12}
-        ]});
-        let config = EngineConfig::from_profile(&self_loop);
-        assert_eq!(config.route_gain("live-bus", "live-bus"), Some(FEEDBACK_LOOP_GAIN_CAP_DB));
+        assert!(config.routes.iter().all(|route| config.is_minimal_route(route)));
     }
 
     #[test]
-    fn feedback_cap_covers_all_gain_stages() {
-        // Route gains alone are capped at -12, but +12 dB faders and
-        // 398% (+12 dB) input preamps on both legs (legacy output
-        // preamp values ignored) would howl uncapped. Total caps -12.
+    fn self_capture_cap_covers_all_gain_stages() {
+        // Render-loopback additional input at +12 dB fader and
+        // 398% (+12 dB) preamp, main output to the Bus whose
+        // tap is also +24: the effective route gain is capped
+        // so the whole self-capture loop stays at -12 dB.
+        // Legacy output-preamp values are ignored everywhere.
         let profile = json!({
-            "strips": [],
-            "buses": [
-                {"id":"live-bus","gainDb":12,"preampPercent":398,"outputPreampPercent":200},
-                {"id":"mix-bus","gainDb":12,"preampPercent":398,"outputPreampPercent":200}
-            ],
+            "sources": [{"id":"input-1","kind":"mixer-input","inputKind":"wasapi-loopback","inputGroup":"render-loopback","deviceId":"{spk}"}],
+            "strips": [{"sourceId":"input-1","gainDb":12,"preampPercent":398,"outputPreampPercent":200}],
+            "buses": [{"id":"bus-1","gainDb":12,"preampPercent":398,"outputPreampPercent":200}],
             "routes": [
-                {"id":"a","fromId":"live-bus","toId":"mix-bus","enabled":true,"gainDb":12},
-                {"id":"b","fromId":"mix-bus","toId":"live-bus","enabled":true,"gainDb":12}
+                {"id":"main","fromId":"input-1","toId":"bus-1","enabled":true,"gainDb":12,"mainOutput":true}
             ]
         });
         let config = EngineConfig::from_profile(&profile);
-        let gains = config.effective_route_gains();
-        // Node tap gain per leg: +12 preamp +12 fader = +24.
-        let total = gains[0].unwrap() + gains[1].unwrap() + 48.0;
-        assert!(total <= FEEDBACK_LOOP_GAIN_CAP_DB + 0.01, "total={total} gains={gains:?}");
-        // Still audible (not muted/disabled) and assignment kept.
-        assert!(gains.iter().all(|gain| gain.is_some()));
-        // Legacy preFader in an old profile is ignored: sends are
-        // fixed post-fader, so the fader counts toward the loop
-        // total exactly like a route without the field.
-        let legacy = json!({
-            "buses": [
-                {"id":"live-bus","gainDb":12,"preampPercent":200},
-                {"id":"mix-bus","gainDb":12,"preampPercent":200}
-            ],
-            "routes": [
-                {"id":"a","fromId":"live-bus","toId":"mix-bus","enabled":true,"gainDb":0,"preFader":true},
-                {"id":"b","fromId":"mix-bus","toId":"live-bus","enabled":true,"gainDb":0,"legacyPreFader":true}
-            ]
-        });
-        let config = EngineConfig::from_profile(&legacy);
-        let gains = config.effective_route_gains();
-        // Node tap gain per leg: +6 preamp +12 fader = +18.
-        let total = gains[0].unwrap() + gains[1].unwrap() + 36.0;
-        assert!(total <= FEEDBACK_LOOP_GAIN_CAP_DB + 0.01, "legacy total={total}");
+        assert!(config.render_loopback_self_capture());
+        let gain = config.route_gain("input-1", "bus-1").unwrap();
+        // Additional tap +24, Bus tap +24, Bus route 0, Master 0.
+        assert!(gain + 48.0 <= FEEDBACK_LOOP_GAIN_CAP_DB + 0.01, "gain={gain}");
+        // Still audible at the cap, assignment kept.
+        assert!(gain > -120.0);
     }
 
     #[test]
     fn render_loopback_self_capture_detected_and_capped() {
         let profile = json!({
             "sources": [
-                {"id":"input-1","kind":"mixer-input","inputKind":"wasapi-loopback","inputGroup":"render-loopback","deviceId":null,"targetProcessId":null,"channelPairStart":0},
-                {"id":"input-2","kind":"mixer-input","inputKind":"wasapi-loopback","inputGroup":"render-loopback","deviceId":"{render-2}","targetProcessId":null,"channelPairStart":0}
+                {"id":"input-1","kind":"mixer-input","inputKind":"wasapi-loopback","inputGroup":"render-loopback","deviceId":"{spk}","channelPairStart":0},
+                {"id":"input-2","kind":"mixer-input","inputKind":"wasapi-loopback","inputGroup":"render-loopback","deviceId":"{render-2}","channelPairStart":0}
             ],
             "strips": [{"sourceId":"input-1","gainDb":12,"preampPercent":200}],
+            "buses": [{"id":"bus-1","gainDb":0}],
             "routes": [
-                {"id":"r1","fromId":"input-1","toId":"live-bus","enabled":true,"gainDb":12},
-                {"id":"r2","fromId":"live-bus","toId":"fluxer-live","enabled":true,"gainDb":0},
-                {"id":"r3","fromId":"input-2","toId":"record-bus","enabled":true,"gainDb":3}
+                {"id":"main","fromId":"input-1","toId":"bus-1","enabled":true,"gainDb":12,"mainOutput":true},
+                {"id":"hidden","fromId":"input-2","toId":"master-in","enabled":true,"gainDb":12,"mainOutput":true}
             ]
         });
         let config = EngineConfig::from_profile(&profile);
         assert!(config.render_loopback_self_capture());
-        // Outgoing input gain capped so node tap (+18) + route <= -12.
-        assert!(config.route_gain("input-1", "live-bus").unwrap() <= -30.0 + 0.01);
-        // Per-source cap: input-2 is render loopback too but
-        // routed nowhere near a destination, so it is not capped.
-        assert_eq!(config.route_gain("input-2", "record-bus"), Some(3.0));
-        // Process loopback excludes the own tree: no self-capture.
+        // Only the displayed additional input is captured; the
+        // hidden second render-loopback input neither captures
+        // nor sounds, and does not add coherent cap either.
+        assert_eq!(config.mixer_inputs.len(), 1);
+        assert_eq!(config.route_gain("input-2", "master-in"), None);
+        // Outgoing gain capped so tap (+18) + route + Bus tap
+        // (0) <= -12.
+        assert!(config.route_gain("input-1", "bus-1").unwrap() <= -30.0 + 0.01);
+        // Process loopback excludes the own tree: no self-capture,
+        // canonical main gain untouched.
         let process = json!({
             "sources": [{"id":"input-1","kind":"mixer-input","inputKind":"wasapi-process-loopback","inputGroup":"process-loopback","deviceId":null,"targetProcessId":1234,"targetProcessName":"DAW.exe","channelPairStart":0}],
             "routes": [
-                {"id":"r1","fromId":"input-1","toId":"live-bus","enabled":true,"gainDb":3},
-                {"id":"r2","fromId":"live-bus","toId":"fluxer-live","enabled":true,"gainDb":0}
+                {"id":"main","fromId":"input-1","toId":"master-in","enabled":true,"gainDb":3,"mainOutput":true}
             ]
         });
         let config = EngineConfig::from_profile(&process);
         assert!(!config.render_loopback_self_capture());
-        assert_eq!(config.route_gain("input-1", "live-bus"), Some(3.0));
-        // Render loopback routed nowhere near a destination: kept, no cap.
-        let monitor_only = json!({
-            "sources": [{"id":"input-1","kind":"mixer-input","inputKind":"wasapi-loopback","inputGroup":"render-loopback","deviceId":null,"targetProcessId":null,"channelPairStart":0}],
+        assert_eq!(config.route_gain("input-1", "master-in"), Some(0.0));
+        // Render loopback with output OFF: kept, no cap, silent.
+        let off = json!({
+            "sources": [{"id":"input-1","kind":"mixer-input","inputKind":"wasapi-loopback","inputGroup":"render-loopback","deviceId":"{spk}","channelPairStart":0}],
             "routes": [
-                {"id":"r1","fromId":"input-1","toId":"record-bus","enabled":true,"gainDb":3}
+                {"id":"main","fromId":"input-1","toId":"hidden-bus","enabled":true,"gainDb":3,"mainOutput":true}
             ]
         });
-        let config = EngineConfig::from_profile(&monitor_only);
+        let config = EngineConfig::from_profile(&off);
         assert!(!config.render_loopback_self_capture());
-        assert_eq!(config.route_gain("input-1", "record-bus"), Some(3.0));
+        assert_eq!(config.route_gain("input-1", "hidden-bus"), None);
+        assert!(!config.reaches_destination("input-1", &["master"]));
     }
-
     #[test]
     fn same_output_normalizes_notation_default_and_unknown() {
         let input = |kind: &str, group: Option<&str>, device: Option<&str>| CaptureInputConfig {
@@ -1950,7 +2183,6 @@ mod tests {
             ],
             "settings": {"masterPan": -1.0, "legacyMasterPan": -1.0}
         }));
-        assert!(config.master_slots.is_empty());
         assert_eq!(config.node_slots.len(), 2);
         assert_eq!(config.node_slots[0].0, "input-1");
         assert_eq!(config.node_slots[0].1.len(), 2);
@@ -2114,11 +2346,12 @@ mod tests {
         assert_eq!(config.own_process_id, None);
     }
 
+
     #[test]
-    fn feedback_cap_covers_longer_cycle_hidden_by_chords() {
-        // Square A-B-C-D-A with silent chords B-D / D-B: every leg's
-        // shortest cycle uses a chord, so shortest-only enumeration
-        // left the square (the real circulation path) uncapped.
+    fn hidden_cycle_routes_never_reach_master() {
+        // A legacy Bus cycle with chords is hidden routing:
+        // none of it is in the engine graph, so no cycle gain
+        // exists to cap and nothing circulates.
         let bus = |id: &str| json!({"id": id, "gainDb": 12, "preampPercent": 200});
         let profile = json!({
             "buses": [bus("a"), bus("b"), bus("c"), bus("d")],
@@ -2127,377 +2360,214 @@ mod tests {
                 {"id":"bc","fromId":"b","toId":"c","enabled":true,"gainDb":12},
                 {"id":"cd","fromId":"c","toId":"d","enabled":true,"gainDb":12},
                 {"id":"da","fromId":"d","toId":"a","enabled":true,"gainDb":12},
-                {"id":"bd","fromId":"b","toId":"d","enabled":true,"gainDb":-60},
-                {"id":"db","fromId":"d","toId":"b","enabled":true,"gainDb":-60}
+                {"id":"out","fromId":"d","toId":"master-in","enabled":true,"gainDb":12,"mainOutput":true}
             ]
         });
         let config = EngineConfig::from_profile(&profile);
-        let gains = config.effective_route_gains();
-        // Each leg tap is +18 dB (200% preamp + 12 dB fader).
-        let square_total: f32 = gains[0..4].iter().map(|g| g.unwrap() + 18.0).sum();
-        assert!(
-            square_total <= FEEDBACK_LOOP_GAIN_CAP_DB + 0.01,
-            "square total={square_total} gains={gains:?}"
-        );
+        assert_eq!(config.buses.len(), 1);
+        assert!(config.routes.iter().all(|route| config.is_minimal_route(route)));
+        assert_eq!(config.route_gain("a", "b"), None);
+        assert_eq!(config.route_gain("d", "master-in"), None);
     }
 
     #[test]
-    fn feedback_cap_covers_parallel_routes() {
-        // Two parallel sends A->B sum coherently; capping each
-        // single-leg cycle alone leaves the combined loop hotter.
+    fn parallel_hidden_routes_do_not_sum() {
+        // Duplicate/parallel legacy sends are hidden: only the
+        // one canonical route per displayed path exists, so
+        // coherent summing of duplicates cannot occur.
         let profile = json!({
-            "buses": [
-                {"id":"a","gainDb":12,"preampPercent":200},
-                {"id":"b","gainDb":12,"preampPercent":200}
-            ],
+            "sources": [{"id":"input-1","kind":"mixer-input","inputKind":"asio-loopback","deviceId":"{if-1}"}],
+            "buses": [{"id":"bus-1","gainDb":0}],
             "routes": [
-                {"id":"p1","fromId":"a","toId":"b","enabled":true,"gainDb":12},
-                {"id":"p2","fromId":"a","toId":"b","enabled":true,"gainDb":12},
-                {"id":"back","fromId":"b","toId":"a","enabled":true,"gainDb":12}
+                {"id":"p1","fromId":"input-1","toId":"bus-1","enabled":true,"gainDb":12,"mainOutput":true},
+                {"id":"p2","fromId":"input-1","toId":"bus-1","enabled":true,"gainDb":12},
+                {"id":"p3","fromId":"input-1","toId":"master-in","enabled":true,"gainDb":12},
+                {"id":"back","fromId":"bus-1","toId":"input-1","enabled":true,"gainDb":12}
             ]
         });
         let config = EngineConfig::from_profile(&profile);
-        let gains = config.effective_route_gains();
-        let parallel_linear: f32 =
-            [gains[0].unwrap(), gains[1].unwrap()].iter().map(|g| 10f32.powf(g / 20.0)).sum();
-        let total = 20.0 * parallel_linear.log10() + 18.0 + gains[2].unwrap() + 18.0;
-        assert!(total <= FEEDBACK_LOOP_GAIN_CAP_DB + 0.01, "total={total} gains={gains:?}");
+        let additional_routes: Vec<_> = config
+            .routes
+            .iter()
+            .filter(|route| route.from_id == "input-1")
+            .collect();
+        assert_eq!(additional_routes.len(), 1);
+        assert_eq!(additional_routes[0].to_id, "bus-1");
+        assert_eq!(config.route_gain("input-1", "bus-1"), Some(0.0));
+        assert_eq!(config.route_gain("bus-1", "input-1"), None);
     }
 
     #[test]
-    fn self_capture_cap_covers_downstream_and_master() {
-        // Downstream live-bus tap (+18), its route (+12) and master
-        // (+12 gain; legacy output preamp ignored) are in the loop.
+    fn self_capture_cap_covers_downstream_and_master_is_neutral() {
+        // Downstream Bus tap (+18) counts toward the loop;
+        // legacy Master gain/output-preamp values are unread
+        // and contribute exactly 0.
         let profile = json!({
-            "settings": {"masterGainDb": 12, "masterOutputPreampPercent": 200},
-            "sources": [{"id":"input-1","kind":"mixer-input","inputKind":"wasapi-loopback","inputGroup":"render-loopback","deviceId":null,"targetProcessId":null,"channelPairStart":0}],
+            "settings": {"masterGainDb": 12, "masterMuted": true, "masterPan": 1.0, "masterOutputPreampPercent": 200},
+            "sources": [{"id":"input-1","kind":"mixer-input","inputKind":"wasapi-loopback","inputGroup":"render-loopback","deviceId":"{spk}","channelPairStart":0}],
             "strips": [{"sourceId":"input-1","gainDb":0,"preampPercent":100}],
             "buses": [{"id":"live-bus","gainDb":12,"preampPercent":200}],
             "routes": [
-                {"id":"r1","fromId":"input-1","toId":"live-bus","enabled":true,"gainDb":12},
-                {"id":"r2","fromId":"live-bus","toId":"fluxer-live","enabled":true,"gainDb":12}
+                {"id":"main","fromId":"input-1","toId":"live-bus","enabled":true,"gainDb":12,"mainOutput":true},
+                {"id":"out","fromId":"live-bus","toId":"master-in","enabled":true,"gainDb":12,"mainOutput":true}
             ]
         });
         let config = EngineConfig::from_profile(&profile);
         let gain = config.route_gain("input-1", "live-bus").unwrap();
-        let downstream = 18.0 + 12.0 + 12.0;
+        // Bus tap +18, Bus route canonical 0, Master 0.
         assert!(
-            gain + downstream <= FEEDBACK_LOOP_GAIN_CAP_DB + 0.01,
-            "gain={gain} downstream={downstream}"
+            gain + 18.0 <= FEEDBACK_LOOP_GAIN_CAP_DB + 0.01,
+            "gain={gain}"
         );
+        assert_eq!(config.route_gain("live-bus", "master-in"), Some(0.0));
+        assert_eq!(config.route_gain("voice-mic", "master-in"), Some(0.0));
     }
 
     #[test]
     fn capture_need_follows_routing_and_track_off() {
-        let profile = json!({
-            "sources": [{"id":"input-1","kind":"mixer-input","inputKind":"asio-loopback","inputGroup":"capture","deviceId":"{if-1}","channelPairStart":0}],
-            "routes": [
-                {"id":"v","fromId":"voice-mic","toId":"fluxer-voice","enabled":true,"gainDb":0},
-                {"id":"d","fromId":"input-1","toId":"live-bus","enabled":true,"gainDb":0},
-                {"id":"l","fromId":"live-bus","toId":"fluxer-live","enabled":true,"gainDb":0}
-            ]
-        });
-        let config = EngineConfig::from_profile(&profile);
         let call = Activity { in_call: true, ..Default::default() };
-        // In a call Master OUT is published, so an input routed
-        // through a bus to Master must capture, mixer closed or not.
+        // Saved routes are empty: canonical fixed->Master and
+        // Bus->Master still sound, additional output is OFF.
+        let config = EngineConfig::from_profile(&json!({}));
         assert!(config.voice_capture_needed(&call));
+        assert!(!config.mixer_input_capture_needed(&call, "input-1"));
+        // Saved fixed track-off/inactive is hidden state: the
+        // displayed fixed track still sounds and captures.
+        let config = EngineConfig::from_profile(&json!({
+            "strips": [{"sourceId":"voice-mic","inactive":true}]
+        }));
+        assert!(config.voice_capture_needed(&call));
+        assert!(!config.voice_strip.inactive);
+        // Fixed muted is a displayed control; capture may stay
+        // awake for meters, the mute gates in the graph.
+        let config = EngineConfig::from_profile(&json!({
+            "strips": [{"sourceId":"voice-mic","muted":true}]
+        }));
+        assert!(config.voice_capture_needed(&call));
+        // Additional main output to Master wakes its capture;
+        // track-off releases it again.
+        let routed = |inactive: bool| json!({
+            "sources": [{"id":"input-1","kind":"mixer-input","inputKind":"asio-loopback","deviceId":"{if-1}"}],
+            "strips": [{"sourceId":"input-1","inactive":inactive}],
+            "routes": [{"fromId":"input-1","toId":"master-in","enabled":true,"mainOutput":true}]
+        });
+        let config = EngineConfig::from_profile(&routed(false));
+        assert!(config.mixer_input_capture_needed(&call, "input-1"));
         assert!(config.any_mixer_input_capture_needed(&call));
-        let share = Activity { live_sharing: true, ..Default::default() };
-        assert!(config.any_mixer_input_capture_needed(&share));
-        // Voice reaches the one Master: sharing publishes
-        // Master OUT, so capture wakes.
-        assert!(config.voice_capture_needed(&share));
-        // Discord sending takes Master OUT whole, so voice
-        // reaching Master must capture with the mixer closed.
-        let discord = Activity { discord_sending: true, ..Default::default() };
-        assert!(config.voice_capture_needed(&discord));
-        assert!(config.any_mixer_input_capture_needed(&discord));
-        // Legacy Live-labelled voice route is Master: capture wakes.
-        let profile = json!({
-            "routes": [
-                {"id":"v","fromId":"voice-mic","toId":"fluxer-live","enabled":true,"gainDb":0}
-            ]
-        });
-        let config = EngineConfig::from_profile(&profile);
-        assert!(config.voice_capture_needed(&share));
-        assert!(!config.any_mixer_input_capture_needed(&call));
-        // Track off releases capture in every activity.
-        let profile = json!({
-            "sources": [{"id":"input-1","kind":"mixer-input","inputKind":"asio-loopback","inputGroup":"capture","deviceId":"{if-1}","channelPairStart":0}],
-            "strips": [
-                {"sourceId":"voice-mic","inactive":true},
-                {"sourceId":"input-1","inactive":true}
-            ],
-            "routes": [
-                {"id":"v","fromId":"voice-mic","toId":"fluxer-voice","enabled":true,"gainDb":0},
-                {"id":"d","fromId":"input-1","toId":"fluxer-live","enabled":true,"gainDb":0}
-            ]
-        });
-        let config = EngineConfig::from_profile(&profile);
-        let monitor = Activity { studio_ui_visible: true, ..Default::default() };
-        assert!(!config.voice_capture_needed(&monitor));
-        assert!(!config.any_mixer_input_capture_needed(&monitor));
-        // Audio share is the designated output shared as screen
-        // share without video: its own direct capture wakes with
-        // no Out route and no mixer strip, while the input strip
-        // capture does not. No designated output = no capture.
-        let profile = json!({
-            "settings": {
-                "audioShareEnabled": true,
-                "audioShareOutput": {
-                    "id": "{render-1}", "group": "render-loopback",
-                    "inputKind": "wasapi-loopback", "name": "Speakers",
-                    "deviceId": "{render-1}",
-                    "targetProcessId": null, "targetProcessName": null
-                }
-            },
-            "routes": [
-                {"id":"v","fromId":"voice-mic","toId":"fluxer-voice","enabled":true,"gainDb":0}
-            ]
-        });
-        let config = EngineConfig::from_profile(&profile);
-        assert!(config.settings.audio_share_enabled);
-        assert!(config.audio_share_capture_needed(&call));
-        assert!(!config.any_mixer_input_capture_needed(&call));
-        // Screen-share audio direct wins: one direct track only.
-        let screen_direct_activity = Activity {
-            in_call: true,
-            live_sharing: true,
-            screen_share_audio_direct: true,
-            ..Default::default()
-        };
-        assert!(!config.audio_share_capture_needed(&screen_direct_activity));
-        let profile = json!({
-            "settings": {"audioShareEnabled": true, "audioShareOutput": null},
-            "routes": []
-        });
-        let config = EngineConfig::from_profile(&profile);
-        assert!(!config.audio_share_capture_needed(&call));
-        // Legacy profile without a designation inherits the first
-        // selected mixer input; only that same output's mixer
-        // sends are suppressed while audio share sounds direct.
-        let profile = json!({
-            "settings": {"audioShareEnabled": true},
-            "sources": [
-                {"id": "input-1", "kind": "mixer-input", "inputGroup": "process-loopback",
-                 "inputKind": "wasapi-process-loopback", "name": "DAW",
-                 "deviceId": null, "targetProcessId": 200,
-                 "targetProcessName": "DAW.exe", "channelPairStart": 0},
-                {"id": "input-2", "kind": "mixer-input", "inputGroup": "render-loopback",
-                 "inputKind": "wasapi-loopback", "name": "Other",
-                 "deviceId": "{render-2}",
-                 "targetProcessId": null, "targetProcessName": null,
-                 "channelPairStart": 0}
-            ],
-            "routes": []
-        });
-        let config = EngineConfig::from_profile(&profile);
-        assert!(config.audio_share_capture_needed(&call));
-        assert_eq!(
-            config.audio_share_suppressed_source_ids(),
-            vec!["input-1".to_string()]
-        );
-        let profile = json!({
-            "sources": [{"id":"input-1","kind":"mixer-input","inputKind":"asio-loopback","inputGroup":"capture","deviceId":"{if-1}","channelPairStart":0}],
-            "routes": [
-                {"id":"d","fromId":"input-1","toId":"fluxer-live","enabled":true,"gainDb":0}
-            ]
-        });
-        let config = EngineConfig::from_profile(&profile);
-        let screen_direct = Activity {
-            in_call: true,
-            live_sharing: true,
-            screen_share_audio_direct: true,
-            ..Default::default()
-        };
-        // Unknown screen-share output identity suppresses
-        // nothing (never every input): capture continues.
-        assert!(config.any_mixer_input_capture_needed(&screen_direct));
-        assert!(config.screen_share_suppressed_source_ids(&screen_direct).is_empty());
-        // Same output identity suppresses exactly that input.
-        let same = Activity::from_value(&json!({
-            "inCall": true, "liveSharing": true, "screenShareAudioDirect": true,
-            "screenShareAudioOutput": {"inputKind": "asio-loopback", "deviceId": "{if-1}", "channelPairStart": 0}
+        let config = EngineConfig::from_profile(&routed(true));
+        assert!(!config.mixer_input_capture_needed(&call, "input-1"));
+        // Additional output OFF (main route to a hidden bus):
+        // no call capture, but the mixer UI wakes it for meters.
+        let config = EngineConfig::from_profile(&json!({
+            "sources": [{"id":"input-1","kind":"mixer-input","inputKind":"asio-loopback","deviceId":"{if-1}"}],
+            "routes": [{"fromId":"input-1","toId":"hidden-bus","enabled":true,"mainOutput":true}]
         }));
-        assert_eq!(config.screen_share_suppressed_source_ids(&same), vec!["input-1".to_string()]);
-        assert!(!config.any_mixer_input_capture_needed(&same));
-        // A different output identity suppresses nothing.
-        let other = Activity::from_value(&json!({
-            "inCall": true, "liveSharing": true, "screenShareAudioDirect": true,
-            "screenShareAudioOutput": {"inputKind": "asio-loopback", "deviceId": "{if-2}", "channelPairStart": 0}
+        assert!(!config.mixer_input_capture_needed(&call, "input-1"));
+        let ui = Activity { in_call: true, studio_ui_visible: true, ..Default::default() };
+        assert!(config.mixer_input_capture_needed(&ui, "input-1"));
+        // Fixed send to the Bus wakes nothing extra: fixed
+        // already captures for its canonical main output.
+        let config = EngineConfig::from_profile(&json!({
+            "strips": [{"sourceId":"voice-mic","muted":true}],
+            "routes": [{"fromId":"voice-mic","toId":"bus-1","enabled":true,"gainDb":0}]
         }));
-        assert!(config.screen_share_suppressed_source_ids(&other).is_empty());
-        assert!(config.any_mixer_input_capture_needed(&other));
-        // One Master OUT: stale separate-track values are unread
-        // and a legacy Out·Voice route reaches Master (hence
-        // Fluxer and Discord alike).
-        let profile = json!({
-            "settings": {"publishSeparateTracks": false, "maxTracks": 1},
-            "routes": [
-                {"id":"d","fromId":"input-1","toId":"master-in","masterDestination":"fluxer-voice","enabled":true,"gainDb":0}
-            ]
-        });
-        let config = EngineConfig::from_profile(&profile);
-        assert!(config.reaches_destination("input-1", &["master"]));
-        assert!(config.reaches_destination("input-1", &["discord-bot"]));
-        assert!(!config.reaches_destination("input-1", &["local-monitor"]));
+        assert!(!config.voice_reaches_master(), "mute gates main and send");
+        // Monitor switch alone does not wake call capture, but
+        // monitor playback does.
+        let config = EngineConfig::from_profile(&json!({
+            "sources": [{"id":"input-1","kind":"mixer-input","inputKind":"asio-loopback","deviceId":"{if-1}"}],
+            "routes": [{"fromId":"input-1","toId":"master-in","masterDestination":"local-monitor","enabled":true}]
+        }));
+        assert!(!config.mixer_input_capture_needed(&call, "input-1"));
+        let monitoring = Activity { in_call: true, mic_test_monitor: true, ..Default::default() };
+        assert!(config.mixer_input_capture_needed(&monitoring, "input-1"));
+        assert!(config.monitor_playback_enabled());
     }
 
     #[test]
-    fn mixer_input_capture_need_is_per_source() {
-        // Each input captures on its own strip/routing: input-2
-        // track-off releases only input-2, and an unrouted input
-        // does not wake for a call (but the monitor wakes it).
-        let profile = json!({
-            "sources": [
-                {"id":"input-1","kind":"mixer-input","inputKind":"asio-loopback","deviceId":"{if-1}","channelPairStart":0},
-                {"id":"input-2","kind":"mixer-input","inputKind":"asio-loopback","deviceId":"{if-1}","channelPairStart":2},
-                {"id":"input-3","kind":"mixer-input","inputKind":"wasapi-loopback","deviceId":"{render-1}","channelPairStart":0}
-            ],
-            "strips": [{"sourceId":"input-2","inactive":true}],
-            "routes": [
-                {"id":"a","fromId":"input-1","toId":"fluxer-live","enabled":true,"gainDb":0},
-                {"id":"b","fromId":"input-2","toId":"fluxer-live","enabled":true,"gainDb":0}
-            ]
-        });
-        let config = EngineConfig::from_profile(&profile);
-        // Per-source IF loopback pair is carried through.
-        assert_eq!(config.mixer_inputs[1].channel_pair_start, Some(2));
+    fn mixer_input_capture_need_is_displayed_source_only() {
         let call = Activity { in_call: true, ..Default::default() };
-        let needed: Vec<&str> = config
-            .needed_mixer_inputs(&call)
-            .iter()
-            .map(|input| input.source_id.as_str())
-            .collect();
-        assert_eq!(needed, vec!["input-1"]);
-        let monitor = Activity { studio_ui_visible: true, ..Default::default() };
-        let needed: Vec<&str> = config
-            .needed_mixer_inputs(&monitor)
-            .iter()
-            .map(|input| input.source_id.as_str())
-            .collect();
-        assert_eq!(needed, vec!["input-1", "input-3"]);
-        // Empty routes = silence: nothing reaches a destination.
-        let legacy = EngineConfig::from_profile(&json!({
+        let profile = json!({
             "sources": [
                 {"id":"input-1","kind":"mixer-input","inputKind":"asio-loopback","deviceId":"{if-1}"},
                 {"id":"input-2","kind":"mixer-input","inputKind":"asio-loopback","deviceId":"{if-2}"}
-            ]
-        }));
-        assert!(!legacy.reaches_destination("voice-mic", &["master"]));
-        assert!(!legacy.reaches_destination("input-1", &["master"]));
-        assert!(!legacy.reaches_destination("input-2", &["master"]));
-        assert!(!legacy.voice_reaches_master());
-        assert_eq!(legacy.compensation_frames(480, 0), 0);
-    }
-
-    #[test]
-    fn compensation_is_label_independent_and_needs_voice_at_master() {
-        // Voice via Live label still reaches the master.
-        let live_label = EngineConfig::from_profile(&json!({
-            "settings": {"latencyCompensationMs": 10},
-            "routes": [{"id":"v","fromId":"voice-mic","toId":"master-in","masterDestination":"fluxer-live","enabled":true,"gainDb":0}]
-        }));
-        assert!(live_label.voice_reaches_master());
-        assert_eq!(live_label.compensation_frames(480, 0), 480 + 480);
-        // Additional chain latency is not double-delayed.
-        assert_eq!(live_label.compensation_frames(480, 480), 480);
-        assert_eq!(live_label.compensation_frames(480, 960), 480);
-        // Voice via a bus to Voice label.
-        let via_bus = EngineConfig::from_profile(&json!({
-            "routes": [
-                {"id":"a","fromId":"voice-mic","toId":"voice-bus","enabled":true,"gainDb":0},
-                {"id":"b","fromId":"voice-bus","toId":"master-in","masterDestination":"fluxer-voice","enabled":true,"gainDb":0}
-            ]
-        }));
-        assert!(via_bus.voice_reaches_master());
-        // Monitor-only voice does not delay other inputs.
-        let cue_only = EngineConfig::from_profile(&json!({
-            "settings": {"latencyCompensationMs": 10},
-            "routes": [{"id":"v","fromId":"voice-mic","toId":"master-in","masterDestination":"local-monitor","enabled":true,"gainDb":0}]
-        }));
-        assert!(!cue_only.voice_reaches_master());
-        assert_eq!(cue_only.compensation_frames(480, 0), 0);
-        // Muted voice strip / muted route: no compensation.
-        let muted = EngineConfig::from_profile(&json!({
-            "strips": [{"sourceId":"voice-mic","muted":true}],
-            "routes": [{"id":"v","fromId":"voice-mic","toId":"master-in","masterDestination":"fluxer-voice","enabled":true,"gainDb":0}]
-        }));
-        assert_eq!(muted.compensation_frames(480, 0), 0);
-    }
-
-    #[test]
-    fn legacy_daw_share_profile_synthesizes_mixer_inputs() {
-        // Unmigrated profile sent straight to the engine: capture
-        // is preserved as input-1/input-N, legacy strip/route ids
-        // are remapped, and the legacy pair applies per input.
-        let profile = json!({
-            "settings": {"audioShareEnabled": true, "dawChannelPairStart": 6},
-            "dawShare": {"inputKind": "wasapi-process-loopback", "channelPair": [2, 3],
-                "inputs": [
-                    {"group": "process-loopback", "inputKind": "wasapi-process-loopback",
-                     "deviceId": null, "targetProcessId": 200,
-                     "targetProcessName": "DAW.exe"},
-                    {"group": "render-loopback", "inputKind": "wasapi-loopback",
-                     "deviceId": "{render-2}", "targetProcessId": null,
-                     "targetProcessName": null, "channelPairStart": 4}
-                ]},
-            "strips": [
-                {"sourceId": "daw-share", "gainDb": -6},
-                {"sourceId": "daw-share-2", "inactive": true}
             ],
             "routes": [
-                {"id":"a","fromId":"daw-share","toId":"live-bus","enabled":true,"gainDb":0},
-                {"id":"b","fromId":"daw-share-2","toId":"live-bus","enabled":true,"gainDb":0},
-                {"id":"l","fromId":"live-bus","toId":"fluxer-live","enabled":true,"gainDb":0}
+                {"fromId":"input-1","toId":"master-in","enabled":true,"mainOutput":true},
+                {"fromId":"input-2","toId":"master-in","enabled":true,"mainOutput":true}
             ]
         });
         let config = EngineConfig::from_profile(&profile);
-        let ids: Vec<&str> = config
-            .mixer_inputs
-            .iter()
-            .map(|input| input.source_id.as_str())
-            .collect();
-        assert_eq!(ids, vec!["input-1", "input-2"]);
-        assert_eq!(config.mixer_inputs[0].channel_pair_start, Some(2));
-        assert_eq!(config.mixer_inputs[1].channel_pair_start, Some(4));
-        assert_eq!(config.node_strip("input-1").unwrap().gain_db, -6.0);
-        assert!(config.routes.iter().all(|route| !route.from_id.starts_with("daw-share")));
-        let call = Activity { in_call: true, ..Default::default() };
-        // input-2 is track-off; only input-1 captures.
-        let needed: Vec<&str> = config
-            .needed_mixer_inputs(&call)
-            .iter()
-            .map(|input| input.source_id.as_str())
-            .collect();
-        assert_eq!(needed, vec!["input-1"]);
-        // No designation field: first input inherited, suppressed
-        // by its synthesized source id while audio share sounds.
-        assert!(config.audio_share_capture_needed(&call));
-        assert_eq!(
-            config.audio_share_suppressed_source_ids(),
-            vec!["input-1".to_string()]
-        );
-        // Scalar-only legacy selection becomes one input-1.
-        let scalar = EngineConfig::from_profile(&json!({
-            "dawShare": {"inputKind": "asio-loopback", "deviceId": "{if-1}",
-                         "channelPair": [4, 5]}
-        }));
-        assert_eq!(scalar.mixer_inputs.len(), 1);
-        assert_eq!(scalar.mixer_inputs[0].source_id, "input-1");
-        assert_eq!(scalar.mixer_inputs[0].channel_pair_start, Some(4));
-        // Migrated sources win over a stray legacy selection.
-        let migrated = EngineConfig::from_profile(&json!({
-            "sources": [{"id":"input-1","kind":"mixer-input",
-                         "inputKind":"asio-loopback","deviceId":"{if-9}",
-                         "channelPairStart":0}],
-            "dawShare": {"inputKind": "asio-loopback", "deviceId": "{if-1}"}
-        }));
-        assert_eq!(migrated.mixer_inputs.len(), 1);
-        assert_eq!(migrated.mixer_inputs[0].device_id.as_deref(), Some("{if-9}"));
+        assert_eq!(config.mixer_inputs.len(), 1);
+        assert!(config.mixer_input_capture_needed(&call, "input-1"));
+        // The hidden second input never captures, even with the
+        // mixer UI visible.
+        assert!(!config.mixer_input_capture_needed(&call, "input-2"));
+        let ui = Activity { in_call: true, studio_ui_visible: true, ..Default::default() };
+        assert!(!config.mixer_input_capture_needed(&ui, "input-2"));
+        // Saved enabled=false on the displayed additional input
+        // is not a hidden silence factor: it still captures.
+        let profile = json!({
+            "sources": [{"id":"input-1","kind":"mixer-input","enabled":false,"inputKind":"asio-loopback","deviceId":"{if-1}"}],
+            "routes": [{"fromId":"input-1","toId":"master-in","enabled":true,"mainOutput":true}]
+        });
+        let config = EngineConfig::from_profile(&profile);
+        assert!(config.mixer_input_capture_needed(&call, "input-1"));
     }
 
+    #[test]
+    fn compensation_needs_voice_at_master() {
+        // Fixed main output is canonical: voice reaches Master
+        // unless muted, whatever legacy labels say.
+        let config = EngineConfig::from_profile(&json!({
+            "sources": [{"id":"input-1","kind":"mixer-input","inputKind":"asio-loopback","deviceId":"{if-1}"}],
+            "routes": [
+                {"fromId":"voice-mic","toId":"master-in","masterDestination":"local-monitor","enabled":true},
+                {"fromId":"input-1","toId":"master-in","enabled":true,"mainOutput":true}
+            ]
+        }));
+        assert_eq!(config.compensation_frames(480, 0), 480);
+        // Fixed muted: no voice at Master, no compensation.
+        let config = EngineConfig::from_profile(&json!({
+            "strips": [{"sourceId":"voice-mic","muted":true}],
+            "sources": [{"id":"input-1","kind":"mixer-input","inputKind":"asio-loopback","deviceId":"{if-1}"}],
+            "routes": [{"fromId":"input-1","toId":"master-in","enabled":true,"mainOutput":true}]
+        }));
+        assert_eq!(config.compensation_frames(480, 0), 0);
+        // Additional output OFF: compensation value is inert
+        // (the additional input is silent either way).
+        let config = EngineConfig::from_profile(&json!({}));
+        assert_eq!(config.compensation_frames(480, 0), 480);
+    }
+
+
+    #[test]
+    fn legacy_daw_share_profile_synthesizes_mixer_inputs() {
+        // Legacy dawShare inputs: only the first becomes the
+        // displayed additional input; routes to a hidden bus
+        // resolve to output OFF.
+        let profile = json!({
+            "dawShare": {"inputs": [
+                {"deviceId":"{if-1}","inputKind":"asio-loopback","enabled":true},
+                {"deviceId":"{if-2}","inputKind":"asio-loopback","enabled":true}
+            ]},
+            "routes": [{"fromId":"input-1","toId":"live-bus","enabled":true}]
+        });
+        let config = EngineConfig::from_profile(&profile);
+        assert_eq!(config.mixer_inputs.len(), 1);
+        assert_eq!(config.mixer_inputs[0].source_id, "input-1");
+        assert_eq!(config.mixer_inputs[0].device_id.as_deref(), Some("{if-1}"));
+        assert_eq!(config.route_gain("input-1", "live-bus"), None);
+        assert!(!config.reaches_destination("input-1", &["master"]));
+        // A legacy input routed to Master sounds as additional.
+        let profile = json!({
+            "dawShare": {"inputs": [{"deviceId":"{if-1}","inputKind":"asio-loopback","enabled":true}]},
+            "routes": [{"fromId":"input-1","toId":"master-in","enabled":true,"mainOutput":true}]
+        });
+        let config = EngineConfig::from_profile(&profile);
+        assert_eq!(config.additional_input_id.as_deref(), Some("input-1"));
+        assert_eq!(config.route_gain("input-1", "master-in"), Some(0.0));
+    }
     #[test]
     fn process_loopback_rejects_own_tree_ancestor_and_pid_reuse() {
         // Fluxer main 100 <- renderer 101; launcher 50 <- Fluxer;
@@ -2524,5 +2594,94 @@ mod tests {
         assert!(validate_process_loopback_target(999, Some("DAW.exe"), own, &processes).is_err());
         assert!(validate_process_loopback_target(200, None, own, &processes).is_err());
         assert!(validate_process_loopback_target(200, Some("DAW.exe"), None, &processes).is_err());
+    }
+    #[test]
+    fn minimal_configuration_guarantee_ignores_polluted_profile() {
+        // A hand-edited / unprojected / legacy profile must
+        // still yield exactly the displayed minimal graph:
+        // fixed 1, additional 1 (first mixer-input strip),
+        // Bus 1 (first bus), canonical routes only, no Master
+        // gain/mute/pan/preamp/inserts, no hidden chains. The
+        // saved profile itself is never mutated.
+        let profile = json!({
+            "settings": {
+                "masterGainDb": -60, "masterMuted": true, "masterPan": 1.0,
+                "masterOutputPreampPercent": 398, "masterSoloSafe": true,
+                "voiceInputChannel": "right"
+            },
+            "sources": [
+                {"id":"mic-a","kind":"microphone","deviceId":"{mic-a}"},
+                {"id":"input-9","kind":"mixer-input","enabled":false,"inputKind":"asio-loopback","deviceId":"{if-9}"},
+                {"id":"input-2","kind":"mixer-input","inputKind":"asio-loopback","deviceId":"{if-2}"}
+            ],
+            "strips": [
+                {"sourceId":"mic-a","gainDb":6,"inactive":true,"pan":1.0,
+                 "inserts":[{"id":"fixed-hidden","path":"C:/x.vst3","classId":"AA","enabled":true}]},
+                {"sourceId":"input-2","gainDb":12,"solo":true,
+                 "inserts":[{"id":"hidden-ext","path":"C:/y.vst3","classId":"BB","enabled":true}]},
+                {"sourceId":"input-9","gainDb":-6,"pan":-1.0,
+                 "inserts":[{"id":"shown-ext","path":"C:/z.vst3","classId":"CC","enabled":true}]}
+            ],
+            "buses": [
+                {"id":"bus-a","gainDb":-3,"pan":1.0,
+                 "inserts":[{"id":"bus-ext","path":"C:/b.vst3","classId":"DD","enabled":true}]},
+                {"id":"bus-b","gainDb":12,"solo":true,
+                 "inserts":[{"id":"bus-hidden","path":"C:/h.vst3","classId":"EE","enabled":true}]}
+            ],
+            "masterInserts": [
+                {"id":"m1","path":"C:/m.vst3","classId":"FF","enabled":true}
+            ],
+            "routes": [
+                {"fromId":"mic-a","toId":"fluxer-voice","enabled":true,"gainDb":12,"mainOutput":true},
+                {"fromId":"input-2","toId":"master-in","enabled":true,"gainDb":12,"mainOutput":true},
+                {"fromId":"input-9","toId":"bus-a","enabled":true,"gainDb":12,"mainOutput":true},
+                {"fromId":"input-9","toId":"master-in","enabled":true,"gainDb":12},
+                {"fromId":"bus-b","toId":"master-in","enabled":true,"gainDb":12,"mainOutput":true},
+                {"fromId":"bus-a","toId":"bus-b","enabled":true,"gainDb":12},
+                {"fromId":"voice-mic","toId":"bus-a","enabled":true,"gainDb":-12}
+            ]
+        });
+        let before = profile.clone();
+        let config = EngineConfig::from_profile(&profile);
+        assert_eq!(profile, before, "parsing never rewrites the saved profile");
+        // Fixed: first microphone source, normalized id, active,
+        // centre pan, strip inserts ignored.
+        assert_eq!(config.strips[0].0, "voice-mic");
+        assert_eq!(config.voice_strip.gain_db, 6.0);
+        assert!(!config.voice_strip.inactive);
+        // Fixed single pan is a displayed control: preserved.
+        assert_eq!(config.voice_strip.pan, 1.0);
+        assert_eq!(config.voice_strip.pan_left, None);
+        // Additional: first mixer-input strip in strip order is
+        // input-2? No: strips order is mic-a, input-2, input-9,
+        // so the displayed additional is input-2, matching the
+        // TS projection (first strip whose source is mixer-input).
+        assert_eq!(config.additional_input_id.as_deref(), Some("input-2"));
+        assert_eq!(config.mixer_inputs.len(), 1);
+        assert_eq!(config.mixer_inputs[0].source_id, "input-2");
+        assert_eq!(config.strips.len(), 2);
+        assert_eq!(config.buses.len(), 1);
+        assert_eq!(config.bus_id.as_deref(), Some("bus-a"));
+        assert_eq!(config.buses[0].strip.pan, 0.0, "legacy single pan normalized");
+        // Node chains: additional (input-2) + Bus (bus-a) only.
+        let chain_ids: Vec<&str> = config.node_slots.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(chain_ids, vec!["input-2", "bus-a"]);
+        assert_eq!(config.node_slots[0].1[0].id, "hidden-ext");
+        assert_eq!(config.node_slots[1].1[0].id, "bus-ext");
+        // Canonical routes only, each exactly once.
+        assert!(config.routes.iter().all(|route| config.is_minimal_route(route)));
+        assert_eq!(config.route_gain("voice-mic", "master-in"), Some(0.0));
+        assert_eq!(config.route_gain("voice-mic", "bus-a"), Some(-12.0));
+        assert_eq!(config.route_gain("input-2", "master-in"), Some(0.0));
+        assert_eq!(config.route_gain("bus-a", "master-in"), Some(0.0));
+        assert_eq!(config.route_gain("input-9", "bus-a"), None);
+        assert_eq!(config.route_gain("bus-b", "master-in"), None);
+        assert_eq!(config.route_gain("bus-a", "bus-b"), None);
+        // Master settings unread: fixed route is unity despite
+        // masterGainDb=-60 / masterMuted=true / pan / preamp.
+        let call = Activity { in_call: true, ..Default::default() };
+        assert!(config.voice_capture_needed(&call));
+        assert!(config.mixer_input_capture_needed(&call, "input-2"));
+        assert!(!config.mixer_input_capture_needed(&call, "input-9"));
     }
 }
