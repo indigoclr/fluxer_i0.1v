@@ -48,6 +48,10 @@ import {previewPushToTalkSound} from '@app/features/voice/engine/VoiceAudioContr
 import {supportsVoiceOutputDeviceSelection} from '@app/features/voice/engine/VoiceSharedAudioContext';
 import type VoiceSettings from '@app/features/voice/state/VoiceSettings';
 import {ambiguousMicBadge, syncStandardMicToStudio} from '@app/features/voice/studio/MicDeviceSync';
+import {
+	isStandardInputVolumeUiVisible,
+	isVoiceActivityThresholdUiVisible,
+} from '@app/features/voice/studio/StudioSendPolicy';
 import {buildSettingsDeviceOptions} from '@app/features/voice/utils/SettingsDeviceOptions';
 import {resolveEffectiveDeviceId} from '@app/features/voice/utils/VoiceDeviceManager';
 import {
@@ -85,6 +89,10 @@ const CUSTOM_DESCRIPTOR = msg({
 const CUSTOM_PROFILE_DESCRIPTION_DESCRIPTOR = msg({
 	message: 'Custom processing only. Adjust activity detection and stereo yourself.',
 	comment: 'Description for the custom profile option in the voice tab.',
+});
+const CUSTOM_PROFILE_GATE0_DESCRIPTION_DESCRIPTOR = msg({
+	message: 'Custom processing only. Adjust push-to-talk yourself.',
+	comment: 'Description for the custom profile option while activity threshold controls are not displayed.',
 });
 const PUSH_TO_TALK_LIMITED_DESCRIPTOR = msg({
 	message: 'Push-to-talk (limited)',
@@ -453,6 +461,8 @@ export const VoiceTab: React.FC<VoiceTabProps> = observer(
 	const renderCustomProfile = () => (
 		<div className={styles.profileSubSection} data-flx="user.voice-tab.render-custom-profile.profile-sub-section">
 			{renderPttControls()}
+			{isVoiceActivityThresholdUiVisible() && (
+				<>
 			<Switch
 				label={<Trans>Auto-set activity threshold</Trans>}
 				value={vadAutoSensitivity}
@@ -490,6 +500,8 @@ export const VoiceTab: React.FC<VoiceTabProps> = observer(
 						data-flx="user.voice-tab.render-custom-profile.slider"
 					/>
 				</div>
+			)}
+				</>
 			)}
 			{!isNativeDesktop &&
 				renderStereoMicrophoneSwitch('user.voice-tab.render-custom-profile.switch.set-stereo-microphone')}
@@ -569,6 +581,7 @@ export const VoiceTab: React.FC<VoiceTabProps> = observer(
 				{micSyncBadge && (
 					<WarningAlert data-flx="user.voice-tab.mic-sync-ambiguous">{micSyncBadge}</WarningAlert>
 				)}
+				{isStandardInputVolumeUiVisible() && (
 				<div data-flx="user.voice-tab.div--3">
 					<div className={styles.sliderLabelRow} data-flx="user.voice-tab.slider-label-row">
 						<div className={styles.sliderLabel} data-flx="user.voice-tab.slider-label">
@@ -597,6 +610,7 @@ export const VoiceTab: React.FC<VoiceTabProps> = observer(
 						data-flx="user.voice-tab.slider"
 					/>
 				</div>
+				)}
 			</SettingsTabSection>
 			{inputExtras}
 			<SettingsTabSection title={<Trans>Voice processing</Trans>} data-flx="user.voice-tab.voice-processing-section">
@@ -604,7 +618,7 @@ export const VoiceTab: React.FC<VoiceTabProps> = observer(
 					<div className={styles.audioProcessingCard} data-flx="user.voice-tab.audio-processing-card">
 						<div data-flx="user.voice-tab.custom-processing">
 							<div>{i18n._(CUSTOM_DESCRIPTOR)}</div>
-							<p>{i18n._(CUSTOM_PROFILE_DESCRIPTION_DESCRIPTOR)}</p>
+							<p>{i18n._(isVoiceActivityThresholdUiVisible() ? CUSTOM_PROFILE_DESCRIPTION_DESCRIPTOR : CUSTOM_PROFILE_GATE0_DESCRIPTION_DESCRIPTOR)}</p>
 						</div>
 						{renderCustomProfile()}
 					</div>
@@ -670,7 +684,7 @@ export const VoiceTab: React.FC<VoiceTabProps> = observer(
 					settings={{
 						inputDeviceId: effectiveInputDeviceId,
 						outputDeviceId: effectiveOutputDeviceId,
-						inputVolume,
+						inputVolume: isStandardInputVolumeUiVisible() ? inputVolume : 100,
 						outputVolume,
 						stereoMicrophone: voiceSettings.getStereoMicrophone() === true,
 					}}
