@@ -46,7 +46,16 @@ import {
 	ScreenSharePortalUnavailableError,
 } from '@app/features/voice/utils/ScreenSharePortalUnavailableError';
 import {isScreenShareRollbackIncompleteError} from '@app/features/voice/utils/ScreenShareRollbackIncompleteError';
-import {executeScreenShareOperation, handleScreenShareError} from '@app/features/voice/utils/ScreenShareUtils';
+import {
+	executeScreenShareOperation,
+	handleScreenShareError,
+	showScreenShareRollbackIncompleteModal,
+} from '@app/features/voice/utils/ScreenShareUtils';
+import {
+	ScreenShareMutationScheduler,
+	type ScreenShareMutationKind,
+	withScreenShareDeadline,
+} from '@app/features/voice/utils/ScreenShareMutation';
 import {
 	type AppShareAudioRoute,
 	resolveWindowShareAudioScope,
@@ -713,46 +722,20 @@ async function runConfiguredDisplayScreenShare(
 	return captured;
 }
 
-interface ConfiguredScreenShareMutationRequest {
-	execute: () => Promise<boolean>;
-	promise: Promise<boolean>;
-	resolve: (result: boolean) => void;
-	reject: (error: unknown) => void;
-}
+/**
+ * All screen-share mutations (start / switch / stop /
+ * settings push) go through one scheduler with generation
+ * tokens and deadlines (ScreenShareMutation). Deadlines are
+ * measured from the user action: start/switch include the OS
+ * source picker, so they are generous; stop is short because
+ * a stop that hangs leaves the user sharing.
+ */
+export const SCREEN_SHARE_START_TIMEOUT_MS = 90_000;
+export const SCREEN_SHARE_DEVICE_TIMEOUT_MS = 30_000;
+export const SCREEN_SHARE_STOP_TIMEOUT_MS = 15_000;
+export const SCREEN_SHARE_SETTINGS_TIMEOUT_MS = 30_000;
 
-let configuredScreenShareMutationActive = false;
-let pendingConfiguredScreenShareMutation: ConfiguredScreenShareMutationRequest | null = null;
-
-function createConfiguredScreenShareMutationRequest(
-	execute: () => Promise<boolean>,
-): ConfiguredScreenShareMutationRequest {
-	let resolveRequest: ((result: boolean) => void) | undefined;
-	let rejectRequest: ((error: unknown) => void) | undefined;
-	const promise = new Promise<boolean>((resolve, reject) => {
-		resolveRequest = resolve;
-		rejectRequest = reject;
-	});
-	if (!resolveRequest || !rejectRequest) {
-		throw new Error('Configured screen share mutation deferred was not initialized');
-	}
-	return {execute, promise, resolve: resolveRequest, reject: rejectRequest};
-}
-
-async function drainConfiguredScreenShareMutations(
-	initialRequest: ConfiguredScreenShareMutationRequest,
-): Promise<void> {
-	let request: ConfiguredScreenShareMutationRequest | null = initialRequest;
-	while (request) {
-		try {
-			request.resolve(await request.execute());
-		} catch (error) {
-			request.reject(error);
-		}
-		request = pendingConfiguredScreenShareMutation;
-		pendingConfiguredScreenShareMutation = null;
-	}
-	configuredScreenShareMutationActive = false;
-}
+const screenShareMutations = new ScreenShareMutationScheduler();
 
 function restoreCommittedScreenShareTarget(committed: ScreenShareTarget | null): void {
 	if (didScreenShareStart()) {
@@ -762,30 +745,84 @@ function restoreCommittedScreenShareTarget(committed: ScreenShareTarget | null):
 	ActiveScreenShareSource.clear();
 }
 
-async function runConfiguredScreenShareMutation(execute: () => Promise<boolean>): Promise<boolean> {
+async function runConfiguredScreenShareMutation(
+	execute: () => Promise<boolean>,
+	generation: number,
+): Promise<boolean> {
 	const committed = ActiveScreenShareSource.getTarget();
 	try {
 		const operationSucceeded = await execute();
-		if (!operationSucceeded) {
+		// A late result from an abandoned generation must not
+		// restore over a newer intent's committed target.
+		if (!operationSucceeded && screenShareMutations.isLatestGeneration(generation)) {
 			restoreCommittedScreenShareTarget(committed);
 		}
 		return operationSucceeded;
 	} catch (error) {
-		restoreCommittedScreenShareTarget(committed);
+		if (screenShareMutations.isLatestGeneration(generation)) {
+			restoreCommittedScreenShareTarget(committed);
+		}
 		throw error;
 	}
 }
 
-export function scheduleConfiguredScreenShareMutation(execute: () => Promise<boolean>): Promise<boolean> {
-	const request = createConfiguredScreenShareMutationRequest(() => runConfiguredScreenShareMutation(execute));
-	if (!configuredScreenShareMutationActive) {
-		configuredScreenShareMutationActive = true;
-		void drainConfiguredScreenShareMutations(request);
-		return request.promise;
-	}
-	pendingConfiguredScreenShareMutation?.resolve(false);
-	pendingConfiguredScreenShareMutation = request;
-	return request.promise;
+export function scheduleConfiguredScreenShareMutation(
+	execute: () => Promise<boolean>,
+	options: {kind?: ScreenShareMutationKind; timeoutMs?: number} = {},
+): Promise<boolean> {
+	const kind = options.kind ?? 'settings';
+	return screenShareMutations.schedule(
+		(generation) => runConfiguredScreenShareMutation(execute, generation),
+		{
+			kind,
+			timeoutMs: options.timeoutMs ?? SCREEN_SHARE_SETTINGS_TIMEOUT_MS,
+			rollbackLateStart: async () => {
+				// Abandoned start/switch published after a stop or
+				// after its timeout failure was shown: stop it and
+				// clear the source claim so nothing shares behind
+				// the user's back. Bounded, and only proven stopped
+				// (no live screen-share publication / self stream)
+				// counts as rolled back; anything else is a named
+				// failure surfaced to the user, never silence.
+				await withScreenShareDeadline(
+					MediaEngine.setScreenShareEnabled(false),
+					SCREEN_SHARE_STOP_TIMEOUT_MS,
+					'画面共有の停止が時間内に完了しませんでした。',
+				);
+				if (didScreenShareStart()) {
+					throw new Error('画面共有がまだ続いている可能性があります。');
+				}
+				ActiveScreenShareSource.clear();
+			},
+			onRollbackError: (error) => {
+				logger.error('Failed to roll back late screen-share start; share may still be running', {
+					error,
+				});
+				// The user was already told the share stopped or
+				// failed; if rollback cannot prove it stopped, say
+				// so visibly instead of leaving a share running
+				// behind that message.
+				showScreenShareRollbackIncompleteModal();
+			},
+		},
+	);
+}
+
+/**
+ * Stop the active share through the same mutation owner as
+ * start/switch, so a stop supersedes a pending start and a
+ * late start cannot overwrite it. Returns true only when the
+ * stop actually completed within its deadline.
+ */
+export async function stopConfiguredScreenShare(): Promise<boolean> {
+	return scheduleConfiguredScreenShareMutation(
+		async () => {
+			await MediaEngine.setScreenShareEnabled(false);
+			ActiveScreenShareSource.clear();
+			return !didScreenShareStart();
+		},
+		{kind: 'stop', timeoutMs: SCREEN_SHARE_STOP_TIMEOUT_MS},
+	);
 }
 
 export async function startConfiguredDisplayScreenShare(
@@ -796,26 +833,32 @@ export async function startConfiguredDisplayScreenShare(
 		handleMediaPermissionBlocked('screen');
 		return false;
 	}
-	return scheduleConfiguredScreenShareMutation(async () => {
-		let didStart = false;
-		await executeScreenShareOperation(async () => {
-			didStart = await runConfiguredDisplayScreenShare(sourceId, options, 'start');
-		});
-		return didStart;
-	});
+	return scheduleConfiguredScreenShareMutation(
+		async () => {
+			let didStart = false;
+			await executeScreenShareOperation(async () => {
+				didStart = await runConfiguredDisplayScreenShare(sourceId, options, 'start');
+			});
+			return didStart;
+		},
+		{kind: 'start', timeoutMs: SCREEN_SHARE_START_TIMEOUT_MS},
+	);
 }
 
 export async function switchConfiguredDisplayScreenShare(
 	sourceId?: string | null,
 	options?: ConfiguredDisplayScreenShareOptions,
 ): Promise<boolean> {
-	return scheduleConfiguredScreenShareMutation(async () => {
-		let didSwitch = false;
-		await executeScreenShareOperation(async () => {
-			didSwitch = await runConfiguredDisplayScreenShare(sourceId, options, 'switch');
-		});
-		return didSwitch;
-	});
+	return scheduleConfiguredScreenShareMutation(
+		async () => {
+			let didSwitch = false;
+			await executeScreenShareOperation(async () => {
+				didSwitch = await runConfiguredDisplayScreenShare(sourceId, options, 'switch');
+			});
+			return didSwitch;
+		},
+		{kind: 'switch', timeoutMs: SCREEN_SHARE_START_TIMEOUT_MS},
+	);
 }
 
 export async function restartActiveScreenShareCapture(): Promise<boolean> {
@@ -915,7 +958,8 @@ async function getConfiguredDeviceScreenShareAudio(videoDeviceId: string): Promi
 }
 
 export async function startConfiguredDeviceScreenShare(videoDeviceId: string): Promise<boolean> {
-	return scheduleConfiguredScreenShareMutation(async () => {
+	return scheduleConfiguredScreenShareMutation(
+		async () => {
 		const {captureOptions, publishOptions} = await getConfiguredScreenShareOptions({
 			shareContext: 'device',
 			displayShareEnvironment: 'desktop-custom',
@@ -935,6 +979,9 @@ export async function startConfiguredDeviceScreenShare(videoDeviceId: string): P
 				error,
 				videoDeviceId,
 			});
+			// Never swallow: the picker must show why the device
+			// share did not start.
+			throw error;
 		}
 		const didStart = didScreenShareStart();
 		if (didStart) {
@@ -943,11 +990,14 @@ export async function startConfiguredDeviceScreenShare(videoDeviceId: string): P
 		}
 		if (didStart && routeManualAudioSources) await linkManualAudioSourcesForDeviceShare('start');
 		return didStart;
-	});
+		},
+		{kind: 'start', timeoutMs: SCREEN_SHARE_DEVICE_TIMEOUT_MS},
+	);
 }
 
 export async function switchConfiguredDeviceScreenShare(videoDeviceId: string): Promise<boolean> {
-	return scheduleConfiguredScreenShareMutation(async () => {
+	return scheduleConfiguredScreenShareMutation(
+		async () => {
 		const {captureOptions, publishOptions} = await getConfiguredScreenShareOptions({
 			shareContext: 'device',
 			displayShareEnvironment: 'desktop-custom',
@@ -973,7 +1023,9 @@ export async function switchConfiguredDeviceScreenShare(videoDeviceId: string): 
 				error,
 				videoDeviceId,
 			});
-			return false;
+			throw error;
 		}
-	});
+		},
+		{kind: 'switch', timeoutMs: SCREEN_SHARE_DEVICE_TIMEOUT_MS},
+	);
 }
