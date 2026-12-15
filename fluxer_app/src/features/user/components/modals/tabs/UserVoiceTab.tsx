@@ -47,14 +47,18 @@ import {PUSH_TO_TALK_SOUND_DEFAULT_VOLUME_PERCENT} from '@app/features/voice/eng
 import {previewPushToTalkSound} from '@app/features/voice/engine/VoiceAudioControls';
 import {supportsVoiceOutputDeviceSelection} from '@app/features/voice/engine/VoiceSharedAudioContext';
 import type VoiceSettings from '@app/features/voice/state/VoiceSettings';
-import {getStandardMicSyncState, noteStandardMicExplicitChange, onStandardMicSyncChange, verifyStandardMicSync} from '@app/features/voice/studio/MicDeviceSync';
+import {failStandardMicExplicitChange, getStandardMicSyncState, noteStandardMicExplicitChange, onStandardMicSyncChange, verifyStandardMicSync} from '@app/features/voice/studio/MicDeviceSync';
 import {useFixedTrackInputVolume} from '@app/features/voice/studio/FixedInputVolume';
 import {
 	isStandardInputVolumeUiVisible,
 	isVoiceActivityThresholdUiVisible,
 } from '@app/features/voice/studio/StudioSendPolicy';
 import {buildSettingsDeviceOptions} from '@app/features/voice/utils/SettingsDeviceOptions';
-import {resolveEffectiveDeviceId} from '@app/features/voice/utils/VoiceDeviceManager';
+import {
+	isStoredDeviceIdStale,
+	resolveEffectiveDeviceId,
+	STALE_OUTPUT_DEVICE_NOTICE,
+} from '@app/features/voice/utils/VoiceDeviceManager';
 import {
 	STEREO_MICROPHONE_DESCRIPTION_DESCRIPTOR,
 	STEREO_MICROPHONE_DESCRIPTOR,
@@ -242,6 +246,9 @@ export const VoiceTab: React.FC<VoiceTabProps> = observer(
 	const effectiveOutputDeviceId = canSelectOutputDevice
 		? (resolveEffectiveDeviceId(outputDeviceId, outputDevices) ?? 'default')
 		: 'default';
+	// Stale stored output: preserved, effective default only,
+	// explicit notice (same wording as mixer / voice menu).
+	const staleOutputSelection = canSelectOutputDevice && isStoredDeviceIdStale(outputDeviceId, outputDevices);
 	useEffect(() => {
 		if (pttReleaseDelay !== selectedPttReleaseDelay) Keybind.setPushToTalkReleaseDelay(selectedPttReleaseDelay);
 	}, [pttReleaseDelay, selectedPttReleaseDelay]);
@@ -258,8 +265,19 @@ export const VoiceTab: React.FC<VoiceTabProps> = observer(
 		// bridge reconciles synchronously, and verification must
 		// already know this explicit selection supersedes any
 		// older mixer guard / in-flight sync.
-		noteStandardMicExplicitChange(value);
-		VoiceSettingsCommands.update({inputDeviceId: value});
+		const syncGeneration = noteStandardMicExplicitChange(value);
+		try {
+			VoiceSettingsCommands.update({inputDeviceId: value});
+		} catch (error) {
+			// The write threw after the provisional guard was
+			// raised: demote it to explicit no-send with the
+			// reason instead of leaving "syncing" up forever.
+			failStandardMicExplicitChange(
+				syncGeneration,
+				`入力デバイスの変更に失敗しました: ${error instanceof Error ? error.message : String(error)}。送信は停止しています。入力デバイスを選び直してください`,
+			);
+			return;
+		}
 		// Standard (browser) and studio (WASAPI) IDs are unrelated; sync
 		// the studio mic by device name. Ambiguous/no-match devices are
 		// never guessed: explicit badge + no-send until reselected.
@@ -641,6 +659,8 @@ export const VoiceTab: React.FC<VoiceTabProps> = observer(
 					description={
 						!canSelectOutputDevice ? (
 							<Trans>Voice uses your system output device in this browser. Change it in your system settings.</Trans>
+						) : staleOutputSelection ? (
+							`${STALE_OUTPUT_DEVICE_NOTICE}。再接続すれば自動で戻ります。`
 						) : null
 					}
 					value={effectiveOutputDeviceId}
