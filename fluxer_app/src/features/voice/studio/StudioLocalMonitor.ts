@@ -61,6 +61,8 @@ const WORKLET_SOURCE = studioRingWorkletSource({
 });
 
 interface Player {
+	/** Standard playback device this player renders on. */
+	sinkId: string;
 	context: AudioContext;
 	node: AudioWorkletNode;
 	element: HTMLAudioElement | null;
@@ -156,12 +158,22 @@ async function startPlayer(bus: number): Promise<void> {
 		if (!routed) node.connect(context.destination);
 		if (context.state === 'suspended') await context.resume().catch(() => undefined);
 		const current: Player = {
+			sinkId,
 			context,
 			node,
 			element,
 			elementDestination,
 			lastFrameAt: Date.now(),
 			stopTimer: setInterval(() => {
+				// Follow the standard playback device: if the user
+				// switches output while receiving/monitoring, drop
+				// this player so the next frame restarts on the new
+				// device instead of staying on the old one.
+				void selectedOutputDeviceId().then((nextSinkId) => {
+					if (busState(bus).player === current && nextSinkId !== current.sinkId) {
+						stopPlayer(bus);
+					}
+				}).catch(() => undefined);
 				// Discord receive pauses between utterances: tearing
 				// the context/worklet down after 3 s of silence made
 				// every later utterance pay context creation (a
