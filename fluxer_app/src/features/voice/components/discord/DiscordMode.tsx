@@ -9,8 +9,11 @@
  * moderation, channel management, invites/emoji/events/webhooks,
  * thread creation, diagnostics) under 設定＞操作; the main screen is
  * pure chat (rail/sidebar, selected channel, voice tiles, messages
- * with reactions/embeds, composer, right member list). 「Fluxer」 returns to the normal UI; the mixer and
- * settings are untouched.
+ * with reactions/embeds, composer, right member list). 「Fluxer」 returns to the normal UI.
+ * Gate display scope: mixer entry returns at Gate 1 and Discord
+ * voice-send controls/gain at Gate 4; before that they are not
+ * rendered at all. Chat, settings, voice join/leave and receive
+ * remain displayed because they are wired.
  *
  * Notifications are always-on while the app runs: the main process
  * logs the bot into the Gateway when a token is saved (fixed
@@ -46,6 +49,7 @@ import {reportPushToTalkGateToStudio} from '@app/features/voice/engine/VoiceAudi
 import {observeDocumentDynamicDisplay} from '@app/features/voice/studio/DynamicDisplayVisibility';
 import {saveProfilePatch} from '@app/features/voice/studio/ProfilePatch';
 import {getStudioUiState, loadStudioUiState, patchStudioUiState} from '@app/features/voice/studio/StudioUiState';
+import {isDiscordVoiceSendUiVisible, isStudioMixerUiVisible} from '@app/features/voice/studio/StudioSendPolicy';
 import {
 	ArrowLeftIcon,
 	BroadcastIcon,
@@ -815,6 +819,7 @@ function DiscordModeScreen() {
 	// Same-channel join already in flight (bot state polls lag the IPC):
 	// a double click must not issue a second join for one activation.
 	const joiningVoiceRef = useRef<string | null>(null);
+	const stoppingHiddenDiscordSendRef = useRef(false);
 	const messageListRef = useRef<HTMLDivElement | null>(null);
 	const [manualUserId, setManualUserId] = useState('');
 	const [threadName, setThreadName] = useState('');
@@ -1364,7 +1369,7 @@ function DiscordModeScreen() {
 		});
 	}, [api, say]);
 	const toggleSending = useCallback(() => {
-		if (api == null) return;
+		if (api == null || !isDiscordVoiceSendUiVisible()) return;
 		const next = !(bot?.sending ?? false);
 		// PTT gates Master OUT after the master, Discord included;
 		// report the current gate before sending starts so Discord-
@@ -1384,6 +1389,16 @@ function DiscordModeScreen() {
 			else say(result.error ?? '受信切替に失敗しました。', false);
 		});
 	}, [api, bot?.receiving, say]);
+	useEffect(() => {
+		if (api == null || isDiscordVoiceSendUiVisible() || bot?.sending !== true) return;
+		if (stoppingHiddenDiscordSendRef.current) return;
+		stoppingHiddenDiscordSendRef.current = true;
+		void api.discordSetSending(false).then((result) => {
+			if (result.ok) setBot(result.data ?? null);
+		}).catch(() => undefined).finally(() => {
+			stoppingHiddenDiscordSendRef.current = false;
+		});
+	}, [api, bot?.sending]);
 
 	// --- Context menus everywhere (Fluxer convention), one menu surface.
 	type MenuItem = {label: string; danger?: boolean; disabled?: boolean; onSelect: () => void};
@@ -1800,8 +1815,8 @@ function DiscordModeScreen() {
 						<section className={styles.card} data-flx="discord.mode.voice">
 							<h3 className={styles.cardTitle}>ボイス</h3>
 							<p className={styles.note} role="status">
-								{bot?.voiceStatus === 'connecting' ? 'ボイス接続中…' : bot?.voiceStatus === 'ready' && bot?.voiceChannelId ? `参加中: ${joinedVoiceName}` : bot?.voiceStatus === 'disconnected' ? 'ボイス切断（再接続中）' : selVoice ? `選択中: ${voiceName}（未参加）` : '上のボイス選択から選んでください'} ／ Mix送信: {bot?.sending ? '中' : '停止'} ／ 受信:{' '}
-								{bot?.receiving ? `中（${bot.receivedPackets ?? 0} pkt／復号${bot.decodedPackets ?? 0}／欠落${bot.receivedLostPackets ?? 0}（PLC${bot.receivedPlcFrames ?? 0}）／並替${bot.receivedReorderedPackets ?? 0}／遅延破棄${bot.receivedLatePackets ?? 0}／エラー${bot.decodeErrors ?? 0}／ピーク${bot.receivePeakDb ?? -120}dB／再生${bot.receivedPcmBytes ?? 0} bytes）` : '停止'} ／ 送信PCM: {bot?.sentPcmBytes ?? 0} bytes（{bot?.sentFrames ?? 0} frame／ピーク{bot?.sendPeakDb ?? -120}dB／破棄{bot?.droppedSendBytes ?? 0} bytes）{bot?.playerStatus ? ` ／ プレイヤー: ${bot.playerStatus}` : ''}{bot?.connectionStatus ? ` ／ 接続: ${bot.connectionStatus}（再接続${bot.rejoinAttempts ?? 0}）` : ''}{bot?.botServerMute || bot?.botSelfMute ? ' ／ Botミュート中' : ''}{bot?.botServerDeaf || bot?.botSelfDeaf ? ' ／ Botスピーカーミュート中' : ''}
+								{bot?.voiceStatus === 'connecting' ? 'ボイス接続中…' : bot?.voiceStatus === 'ready' && bot?.voiceChannelId ? `参加中: ${joinedVoiceName}` : bot?.voiceStatus === 'disconnected' ? 'ボイス切断（再接続中）' : selVoice ? `選択中: ${voiceName}（未参加）` : '上のボイス選択から選んでください'} {isDiscordVoiceSendUiVisible() ? `／ Mix送信: ${bot?.sending ? '中' : '停止'} ` : ''}／ 受信:{' '}
+								{bot?.receiving ? `中（${bot.receivedPackets ?? 0} pkt／復号${bot.decodedPackets ?? 0}／欠落${bot.receivedLostPackets ?? 0}（PLC${bot.receivedPlcFrames ?? 0}）／並替${bot.receivedReorderedPackets ?? 0}／遅延破棄${bot.receivedLatePackets ?? 0}／エラー${bot.decodeErrors ?? 0}／ピーク${bot.receivePeakDb ?? -120}dB／再生${bot.receivedPcmBytes ?? 0} bytes）` : '停止'} {isDiscordVoiceSendUiVisible() ? `／ 送信PCM: ${bot?.sentPcmBytes ?? 0} bytes（${bot?.sentFrames ?? 0} frame／ピーク${bot?.sendPeakDb ?? -120}dB／破棄${bot?.droppedSendBytes ?? 0} bytes）` : ''}{bot?.playerStatus ? ` ／ プレイヤー: ${bot.playerStatus}` : ''}{bot?.connectionStatus ? ` ／ 接続: ${bot.connectionStatus}（再接続${bot.rejoinAttempts ?? 0}）` : ''}{bot?.botServerMute || bot?.botSelfMute ? ' ／ Botミュート中' : ''}{bot?.botServerDeaf || bot?.botSelfDeaf ? ' ／ Botスピーカーミュート中' : ''}
 							</p>
 							{bot?.voiceError ? <p className={styles.error} role="alert" data-flx="discord.mode.voice-error">{bot.voiceError}</p> : null}
 						</section>
@@ -2266,6 +2281,7 @@ function DiscordModeScreen() {
 									draft.discord.applicationId = appId.trim() || null;
 								}).then((ok) => { if (ok) say('保存しました。'); else setAppId(profileRef.current?.discord.applicationId ?? ''); })} data-flx="discord.settings.ids-save">アプリIDを保存</button>
 						</div>
+						{isDiscordVoiceSendUiVisible() && (
 						<label className={styles.label}>Discord送信ゲイン（dB）
 							<input className={styles.input} type="number" min={-60} max={12} step={0.5} value={discordGainDb}
 								onChange={(event) => {
@@ -2281,6 +2297,7 @@ function DiscordModeScreen() {
 									}, 400);
 								}} data-flx="discord.settings.gain" />
 						</label>
+						)}
 					</section>
 				)}
 				{settingsCategory === 'invite' && (
@@ -2361,9 +2378,11 @@ function DiscordModeScreen() {
 						<GearIcon weight="bold" className={styles.mixerButtonIcon} />
 					</button>
 				</Tooltip>
-				<Tooltip text={() => <TooltipWithKeybind label="ミキサー" action="studio_toggle_mixer" data-flx="discord.mode.mixer-tooltip" />} data-flx="discord.mode.mixer-tooltip-wrap">
-					<StudioMixerButton className={styles.mixerButton} activeClassName={styles.mixerButtonActive} iconClassName={styles.mixerButtonIcon} />
-				</Tooltip>
+				{isStudioMixerUiVisible() && (
+					<Tooltip text={() => <TooltipWithKeybind label="ミキサー" action="studio_toggle_mixer" data-flx="discord.mode.mixer-tooltip" />} data-flx="discord.mode.mixer-tooltip-wrap">
+						<StudioMixerButton className={styles.mixerButton} activeClassName={styles.mixerButtonActive} iconClassName={styles.mixerButtonIcon} />
+					</Tooltip>
+				)}
 				<span className={styles.status} role="status" data-flx="discord.mode.status">
 					{loggedIn ? `● ${botName}` : '○ 未ログイン'}
 				</span>
@@ -2456,11 +2475,13 @@ function DiscordModeScreen() {
 							<span className={styles.connectedStatus} role="status">
 								{bot.voiceStatus === 'connecting' ? 'ボイス接続中…' : bot.voiceStatus === 'disconnected' ? 'ボイス切断（再接続中）' : `${joinedVoiceName} に参加中`}
 							</span>
+							{isDiscordVoiceSendUiVisible() && (
 							<Tooltip text={bot.sending ? 'Mix送信を停止' : 'Mix送信を開始'} data-flx="discord.mode.connected.send-tooltip">
 								<button type="button" className={`${styles.callControl}${bot.sending ? ` ${styles.callControlActive}` : ''}`} aria-label={bot.sending ? 'Mix送信を停止' : 'Mix送信を開始'} aria-pressed={bot.sending} onClick={toggleSending} data-flx="discord.mode.connected.send">
 									<BroadcastIcon weight="bold" className={styles.mixerButtonIcon} />
 								</button>
 							</Tooltip>
+							)}
 							<Tooltip text={bot.receiving ? '受信を停止' : '受信を開始'} data-flx="discord.mode.connected.receive-tooltip">
 								<button type="button" className={`${styles.callControl}${bot.receiving ? ` ${styles.callControlActive}` : ''}`} aria-label={bot.receiving ? '受信を停止' : '受信を開始'} aria-pressed={bot.receiving ?? false} onClick={toggleReceiving} data-flx="discord.mode.connected.receive">
 									<SpeakerHighIcon weight="bold" className={styles.mixerButtonIcon} />
@@ -2537,11 +2558,13 @@ function DiscordModeScreen() {
 							{bot?.voiceChannelId ? (
 								<>
 									<DiscordPushToTalkToggle variant="call-control" />
+									{isDiscordVoiceSendUiVisible() && (
 									<Tooltip text={bot.sending ? 'Mix送信を停止' : 'Mix送信を開始'} data-flx="discord.mode.call.send-tooltip">
 										<button type="button" className={`${styles.callControl}${bot.sending ? ` ${styles.callControlActive}` : ''}`} aria-label={bot.sending ? 'Mix送信を停止' : 'Mix送信を開始'} aria-pressed={bot.sending} onClick={toggleSending} data-flx="discord.mode.call.send">
 											<BroadcastIcon weight="bold" className={styles.mixerButtonIcon} />
 										</button>
 									</Tooltip>
+									)}
 									<Tooltip text={bot.receiving ? '受信を停止' : '受信を開始'} data-flx="discord.mode.call.receive-tooltip">
 										<button type="button" className={`${styles.callControl}${bot.receiving ? ` ${styles.callControlActive}` : ''}`} aria-label={bot.receiving ? '受信を停止' : '受信を開始'} aria-pressed={bot.receiving ?? false} onClick={toggleReceiving} data-flx="discord.mode.call.receive">
 											<SpeakerHighIcon weight="bold" className={styles.mixerButtonIcon} />
