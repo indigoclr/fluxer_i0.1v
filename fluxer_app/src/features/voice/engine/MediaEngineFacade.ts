@@ -469,16 +469,12 @@ class MediaEngineFacade extends Store {
 		logger.debug('MediaEngineFacade initialized');
 	}
 
-	private createSourceLifecycleBridge(): VoiceEngineV2AppSourceLifecycleBridge | null {
-		const api = getElectronAPI()?.nativeScreenCapture;
-		if (!api || typeof api.onLifecycleEvent !== 'function') return null;
-		const subscribe = api.onLifecycleEvent.bind(api);
+	private createSourceLifecycleBridge(): VoiceEngineV2AppSourceLifecycleBridge {
 		const host = this.voiceEngineV2Host;
 		return new VoiceEngineV2AppSourceLifecycleBridge({
 			dispatch: (event) => {
 				host.dispatch(event);
 			},
-			subscribe,
 		});
 	}
 
