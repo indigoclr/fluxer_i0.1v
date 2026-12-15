@@ -641,7 +641,7 @@ class VoiceEngineV2AppMediaExecutionAdapter extends Store {
 	 *   the master; other strips routed to Out still sound.
 	 * - pushToTalkGated is applied after the master stage, so the
 	 *   whole Master OUT (every Out-routed strip/bus, Fluxer
-	 *   Voice+Live and Discord) is silent until PTT is held.
+	 *   Master track and Discord) is silent until PTT is held.
 	 * The local-monitor cue and direct share audio stay audible.
 	 */
 	private reportStudioVoiceSendMuted(muted: boolean): void {
@@ -774,6 +774,12 @@ class VoiceEngineV2AppMediaExecutionAdapter extends Store {
 	}
 
 	private async runMicrophoneRefresh(room: Room | null, republish: boolean): Promise<void> {
+		// Studio Master is the send: standard-mic device/processor
+		// refresh must not run. Its republish path disables the
+		// microphone (muting Master + closing the engine gate)
+		// and re-enables the standard capture, fighting the
+		// bridge. Device changes reach the engine via profile sync.
+		if (isStudioVoiceSendActive()) return;
 		await this.microphoneEnablePromise?.catch(() => {});
 		if (!room?.localParticipant || !this.hasMicrophonePublication(room)) {
 			return;
@@ -840,6 +846,7 @@ class VoiceEngineV2AppMediaExecutionAdapter extends Store {
 	configureVoiceInput(room: Room | null): void {
 		assertNullableObjectLike<Room>(room, 'configureVoiceInput.room');
 		if (!room?.localParticipant) return;
+		if (isStudioVoiceSendActive()) return;
 		if (this.voiceInputRecovery?.lease.context.state === 'running') {
 			void this.reinstallVoiceInputProcessor(room);
 		}
@@ -927,6 +934,7 @@ class VoiceEngineV2AppMediaExecutionAdapter extends Store {
 
 	private async republishMicrophone(room: Room): Promise<void> {
 		assertObjectLike<Room>(room, 'republishMicrophone.room');
+		if (isStudioVoiceSendActive()) return;
 		await this.disableMicrophone(room);
 		await this.waitForRepublishGuardDeadline();
 		await this.enableMicrophone(room, this.getActiveChannelId());
@@ -1754,11 +1762,11 @@ class VoiceEngineV2AppMediaExecutionAdapter extends Store {
 		const muteStreamAudio = VoiceSettings.getMuteStreamAudio();
 		for (const publication of room.localParticipant.audioTrackPublications.values()) {
 			if (!publication) continue;
-			// Studio Live / direct-share tracks publish as
-			// ScreenShareAudio but are not screen-share audio:
+			// The direct-share track publishes as
+			// ScreenShareAudio but is not screen-share audio:
 			// mic mute / mute-stream-audio sync must never mute
-			// Master OUT Live or the direct share. Only the studio
-			// voice track (Microphone source) follows mic mute.
+			// it. Only the Master track (Microphone source)
+			// follows mic mute.
 			if (
 				publication.source !== Track.Source.Microphone &&
 				isStudioBridgeTrack(publication.track?.mediaStreamTrack)
