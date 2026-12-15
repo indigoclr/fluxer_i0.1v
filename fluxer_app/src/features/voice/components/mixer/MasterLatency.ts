@@ -26,7 +26,16 @@ export interface MixerLatencyInfo {
 	/** Non-zero per-plugin declared latency, for the tooltip. */
 	pluginBreakdown?: string | null;
 	/** Raw per-slot declared latency; names resolved by the strip bank. */
-	pluginSlots?: ReadonlyArray<{slotId: string; latencySamples: number; failed?: boolean; reason?: string}>;
+	pluginSlots?: ReadonlyArray<{
+		slotId: string;
+		latencySamples: number;
+		failed?: boolean;
+		reason?: string;
+		/** External VST3 load/reload in flight: slot face shows
+		 * 読込中 (distinct from the fault ! badge); its track is
+		 * silent, never dry-passed. */
+		loading?: boolean;
+	}>;
 }
 
 const finite = (value: number | null | undefined): value is number =>
