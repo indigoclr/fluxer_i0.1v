@@ -30,6 +30,12 @@ import {
 	rtpSeqDiff,
 	RECEIVE_REORDER_WINDOW_MS,
 	setDiscordReceivePcmSink,
+	discordManagerCacheLimits,
+	noteReceiveStreamData,
+	noteReceiveStreamFailure,
+	receiveResubscribeDelayMs,
+	receiveSpeakerQueuedSamples,
+	setDiscordReceiving,
 } from './DiscordBotAdapter';
 
 function guildWithMe(): never {
@@ -342,5 +348,81 @@ describe('Discord voice buffering', () => {
 		const base = {botSelfMute: false, botSelfDeaf: false, botServerMute: false, botServerDeaf: false};
 		expect(discordVoiceBlockReason({...base, botCanSpeak: false})).toContain('発言');
 		expect(discordVoiceBlockReason({...base, botCanSpeak: true})).toBeNull();
+	});
+});
+
+describe('receive stream error queue retention', () => {
+	afterEach(() => { vi.useRealTimers(); setDiscordReceivePcmSink(null); });
+	it('error/end keeps queued audio and PLC/fade tail instead of discarding', () => {
+		vi.useFakeTimers();
+		setDiscordReceiving(false); // reset timelines/tick leaked by earlier tests
+		const out: Array<Float32Array> = [];
+		setDiscordReceivePcmSink((samples) => out.push(samples));
+		const frame = (value: number) => new Float32Array(960 * 2).fill(value);
+		queueReceivedPcm('user-err', frame(0.25));
+		queueReceivedPcm('user-err', frame(0.5));
+		expect(receiveSpeakerQueuedSamples('user-err')).toBe(960 * 2 * 2);
+		// Stream error (decrypt failure): queue must survive.
+		noteReceiveStreamFailure('user-err', true);
+		expect(receiveSpeakerQueuedSamples('user-err')).toBe(960 * 2 * 2);
+		vi.advanceTimersByTime(20);
+		expect(out).toHaveLength(1);
+		expect(out[0]![0]).toBeCloseTo(0.25, 6); // queued frame 1 still plays
+		vi.advanceTimersByTime(20);
+		expect(out[1]![0]).toBeCloseTo(0.5, 6); // queued frame 2 still plays
+		// Then PLC decay + silence tail keeps the timeline (no hole).
+		vi.advanceTimersByTime(100);
+		expect(out.length).toBe(2 + 5);
+		expect(out[2]![0]).toBeGreaterThan(0);
+		expect(out[2]![0]).toBeLessThan(0.5);
+		expect(out[out.length - 1]!.every((v) => v === 0)).toBe(true);
+	});
+	it('resubscribe backoff grows, caps, and resets on real data', () => {
+		expect(receiveResubscribeDelayMs(1)).toBe(50);
+		expect(receiveResubscribeDelayMs(2)).toBe(100);
+		expect(receiveResubscribeDelayMs(3)).toBe(200);
+		expect(receiveResubscribeDelayMs(100)).toBe(5000);
+		expect(receiveResubscribeDelayMs(Number.NaN)).toBe(50);
+		// Not receiving in this suite: no resubscribe is scheduled,
+		// but failure bookkeeping still tracks consecutive errors.
+		expect(noteReceiveStreamFailure('user-backoff', true)).toBeNull();
+		noteReceiveStreamData('user-backoff');
+		expect(noteReceiveStreamFailure('user-backoff', false)).toBeNull();
+	});
+	it('per-speaker queue is bounded drop-oldest', () => {
+		vi.useFakeTimers();
+		setDiscordReceiving(false);
+		setDiscordReceivePcmSink(() => undefined);
+		const frame = (value: number) => new Float32Array(960 * 2).fill(value);
+		for (let i = 0; i < 40; i++) queueReceivedPcm('user-cap', frame(i / 100));
+		// 15-frame cap (300 ms), never 40 frames of backlog.
+		expect(receiveSpeakerQueuedSamples('user-cap')).toBe(15 * 960 * 2);
+		vi.advanceTimersByTime(1000);
+	});
+});
+
+describe('discord.js manager cache caps', () => {
+	it('caps every manager the adapter reads, pinning self/voice', () => {
+		const limits = discordManagerCacheLimits();
+		for (const name of [
+			'MessageManager', 'GuildMessageManager', 'DMMessageManager',
+			'GuildMemberManager', 'UserManager', 'VoiceStateManager',
+			'PresenceManager', 'ReactionManager', 'ReactionUserManager',
+			'ThreadManager', 'GuildEmojiManager', 'GuildStickerManager',
+			'GuildInviteManager', 'GuildScheduledEventManager',
+		]) {
+			expect(limits[name], name).toBeDefined();
+		}
+		const memberLimit = limits.GuildMemberManager as {
+			maxSize: number;
+			keepOverLimit: (m: unknown) => boolean;
+		};
+		expect(memberLimit.maxSize).toBe(1000);
+		expect(memberLimit.keepOverLimit({id: 'bot', client: {user: {id: 'bot'}}})).toBe(true);
+		expect(memberLimit.keepOverLimit({id: 'u1', client: {user: {id: 'bot'}}, voice: {channelId: 'vc1'}})).toBe(true);
+		expect(memberLimit.keepOverLimit({id: 'u2', client: {user: {id: 'bot'}}, voice: {channelId: null}})).toBe(false);
+		const voiceLimit = limits.VoiceStateManager as {keepOverLimit: (s: unknown) => boolean};
+		expect(voiceLimit.keepOverLimit({channelId: 'vc1'})).toBe(true);
+		expect(voiceLimit.keepOverLimit({channelId: null})).toBe(false);
 	});
 });
