@@ -246,6 +246,39 @@ function boolOr(value: unknown, fallback: boolean): boolean {
 function stringOrNull(value: unknown): string | null {
 	return typeof value === 'string' && value !== '' ? value : null;
 }
+/** Closed-record normalization of the fixed-device sync proof
+ * (voiceFx.standardMicSync): only the three known fields
+ * survive, ids must be non-empty strings, anything else is
+ * no proof at all (null) rather than a partial binding. */
+function standardMicSyncProofOrNull(
+	value: unknown,
+): {standardDeviceId: string; studioDeviceId: string; groupId: string | null} | null {
+	if (!isRecord(value)) return null;
+	const standardDeviceId = stringOrNull(value.standardDeviceId);
+	const studioDeviceId = stringOrNull(value.studioDeviceId);
+	if (standardDeviceId == null || studioDeviceId == null) return null;
+	return {standardDeviceId, studioDeviceId, groupId: stringOrNull(value.groupId)};
+}
+
+/** A sync proof is only meaningful for the fixed device it
+ * was written with: it binds a standard selection to
+ * voiceFx.inputDeviceId at name-resolution time. Any later
+ * edit that changes inputDeviceId without rewriting the
+ * proof (mixer input pick, whole-profile save from a stale
+ * draft, hand edit) must not retain the old binding — a
+ * retained proof naming a different studio device is stale
+ * evidence a passive verification could fall back on. Drop
+ * it to null on migration (load, patch and whole save all
+ * pass through here); name resolution rewrites a fresh one. */
+function standardMicSyncProofForDevice(
+	value: unknown,
+	inputDeviceId: string | null,
+): {standardDeviceId: string; studioDeviceId: string; groupId: string | null} | null {
+	const proof = standardMicSyncProofOrNull(value);
+	if (proof == null || inputDeviceId == null || proof.studioDeviceId !== inputDeviceId) return null;
+	return proof;
+}
+
 function snowflakeOrNull(value: unknown): string | null {
 	return typeof value === 'string' && /^\d{17,20}$/.test(value.trim()) ? value.trim() : null;
 }
@@ -842,6 +875,14 @@ export function migrateStudioProfile(raw: unknown): StudioProfile {
 			...('inputDeviceId' in merged.voiceFx
 				? {inputDeviceId: stringOrNull(merged.voiceFx.inputDeviceId)}
 				: {}),
+			...('standardMicSync' in merged.voiceFx
+				? {
+						standardMicSync: standardMicSyncProofForDevice(
+							merged.voiceFx.standardMicSync,
+							'inputDeviceId' in merged.voiceFx ? stringOrNull(merged.voiceFx.inputDeviceId) : null,
+						),
+					}
+				: {}),
 			bypassed:
 				'voiceFxBypassed' in rawSettingsEarly
 					? rawSettingsEarly.voiceFxBypassed === true
@@ -1118,6 +1159,10 @@ export function migrateStudioProfile(raw: unknown): StudioProfile {
 					entry[0] !== '__proto__' && typeof entry[1] === 'boolean')
 				.slice(0, 512),
 		);
+		// An emptied snapshot (unfreeze patch nulls removed keys)
+		// is "not frozen", never a frozen state with no entries:
+		// restart must read the same state unfreeze wrote.
+		if (Object.keys(frozen).length === 0) frozen = null;
 	}
 	cleanSettings.mixerFrozenInsertEnabled = frozen;
 	// VCA removed (2026-12-15): fold the effective offset into each
