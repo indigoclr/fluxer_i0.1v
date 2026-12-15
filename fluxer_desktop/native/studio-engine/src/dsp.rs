@@ -1454,32 +1454,49 @@ pub fn clamp_output(block: &mut [f32]) {
 /// engine-known stage, but a plug-in's internal gain is not in
 /// the profile, so a +24 dB makeup inside the plug-in would
 /// defeat the cap and howl. This guard bounds the chain's
-/// measured peak gain instead: the chain output peak may not
-/// exceed the chain input peak envelope times the allowance
-/// (the headroom the static loop total leaves below the cap).
-/// Gain reduction is instant within the block (the block peak is
-/// measured before scaling, so no sample overshoots) and release
-/// is smoothed upward only, which can only attenuate more than
-/// the bound requires. The input envelope decays slowly
-/// (-60 dB / 2 s) so delay/reverb tails are not chopped the
-/// moment the input stops, while a recirculating signal still
-/// decays: every loop trip passes the static -12 dB, and the
-/// envelope only ever refreshes from that attenuated return.
-/// A plug-in generating output from silence (self-oscillation)
-/// has a zero envelope and is silenced. Peak-based: a narrowband
-/// howl has peak ~= RMS, so bounding peak gain bounds the loop;
-/// broadband RMS-only boost (heavy compression) is bounded by
-/// the same peak ceiling plus its crest-factor reduction.
+/// measured gain instead, on BOTH peak and RMS: the chain output
+/// peak/RMS may not exceed the chain input peak/RMS envelope
+/// times the allowance (the headroom the static loop total
+/// leaves below the cap). Peak-only bounding missed broadband
+/// RMS boost (heavy compression raising RMS at the same peak,
+/// which raises the recirculating level just as surely); the RMS
+/// ceiling closes that. Gain reduction is instant within the
+/// block (the block peak/RMS are measured before scaling, so no
+/// sample overshoots) and release is smoothed upward only, which
+/// can only attenuate more than the bound requires. The input
+/// envelopes decay slowly (-60 dB / 2 s) so delay/reverb tails
+/// are not chopped the moment the input stops, while a
+/// recirculating signal still decays: every loop trip passes the
+/// static -12 dB, and the envelopes only ever refresh from that
+/// attenuated return. A plug-in generating output from silence
+/// (self-oscillation) has a zero envelope and is silenced.
+///
+/// Bus chains sum a non-loop contribution (the fixed send) with
+/// the loop contribution (the additional input) before the
+/// chain, so measuring the summed input would let a loud fixed
+/// signal inflate the envelope and hide external boost of the
+/// loop component under it. `process_with_other` therefore takes
+/// the two contributions separately: the output ceiling is
+/// other_envelope * other_allowance + loop_envelope *
+/// loop_allowance (peak and RMS alike), which bounds the loop
+/// component's gain even while the fixed send is loud. The cost,
+/// only in this self-capture-via-Bus-with-external-slot
+/// configuration, is that external boost of the fixed send
+/// through the Bus chain is also held to the built-in allowance:
+/// a nonlinear chain's output cannot be separated back into
+/// contributions, and the -12 dB loop guarantee wins over that
+/// boost (the assignment and saved gains are untouched).
+/// Frequency-selective boost that stays under both the peak and
+/// RMS ceilings of the summed signal is not separately bounded;
+/// it can only grow the loop until it reaches those ceilings,
+/// where the static -12 dB return keeps it decaying.
 #[derive(Clone, Copy, Debug)]
 pub struct LoopGainGuard {
-    envelope: f32,
+    loop_peak_envelope: f32,
+    loop_rms_envelope: f32,
+    other_peak_envelope: f32,
+    other_rms_envelope: f32,
     gain: f32,
-}
-
-impl Default for LoopGainGuard {
-    fn default() -> Self {
-        Self { envelope: 0.0, gain: 1.0 }
-    }
 }
 
 /// Envelope decay per 5 ms block: -60 dB over 2 s (400 blocks).
@@ -1487,22 +1504,75 @@ const LOOP_GUARD_ENVELOPE_DECAY: f32 = 0.982_8;
 /// Release smoothing per block toward a higher target gain.
 const LOOP_GUARD_RELEASE: f32 = 0.1;
 
+impl Default for LoopGainGuard {
+    fn default() -> Self {
+        Self {
+            loop_peak_envelope: 0.0,
+            loop_rms_envelope: 0.0,
+            other_peak_envelope: 0.0,
+            other_rms_envelope: 0.0,
+            gain: 1.0,
+        }
+    }
+}
+
+fn finite_abs(value: f32) -> f32 {
+    if value.is_finite() { value.abs() } else { 0.0 }
+}
+
 impl LoopGainGuard {
     /// Bound `block` (chain output, interleaved stereo) so its
-    /// peak stays within `input_peak * 10^(allowance_db/20)`
-    /// (envelope-held). Returns the gain applied (1.0 = untouched).
-    pub fn process(&mut self, input_peak: f32, allowance_db: f32, block: &mut [f32]) -> f32 {
-        let input_peak = if input_peak.is_finite() { input_peak.abs() } else { 0.0 };
-        self.envelope = input_peak.max(self.envelope * LOOP_GUARD_ENVELOPE_DECAY);
-        let ceiling = self.envelope * db_to_gain(allowance_db.max(0.0));
-        let out_peak = block
-            .iter()
-            .fold(0.0f32, |acc, s| acc.max(if s.is_finite() { s.abs() } else { 0.0 }));
-        let target = if out_peak > ceiling && out_peak > 0.0 {
-            (ceiling / out_peak).min(1.0)
-        } else {
-            1.0
-        };
+    /// peak and RMS stay within the loop input envelopes times
+    /// `10^(allowance_db/20)`. Returns the gain applied
+    /// (1.0 = untouched).
+    pub fn process(
+        &mut self,
+        input_peak: f32,
+        input_rms: f32,
+        allowance_db: f32,
+        block: &mut [f32],
+    ) -> f32 {
+        self.process_with_other(0.0, 0.0, 0.0, input_peak, input_rms, allowance_db, block)
+    }
+
+    /// Like `process`, for a chain whose input sums a non-loop
+    /// contribution (`other_*`, allowed `other_allowance_db` of
+    /// measured gain: the built-in bound the static cap already
+    /// paid for) with the loop contribution (`loop_*`, allowed
+    /// `loop_allowance_db`). Ceilings are the sum of the two
+    /// contribution ceilings, never the summed-input envelope.
+    #[allow(clippy::too_many_arguments)]
+    pub fn process_with_other(
+        &mut self,
+        other_peak: f32,
+        other_rms: f32,
+        other_allowance_db: f32,
+        loop_peak: f32,
+        loop_rms: f32,
+        loop_allowance_db: f32,
+        block: &mut [f32],
+    ) -> f32 {
+        self.loop_peak_envelope =
+            finite_abs(loop_peak).max(self.loop_peak_envelope * LOOP_GUARD_ENVELOPE_DECAY);
+        self.loop_rms_envelope =
+            finite_abs(loop_rms).max(self.loop_rms_envelope * LOOP_GUARD_ENVELOPE_DECAY);
+        self.other_peak_envelope =
+            finite_abs(other_peak).max(self.other_peak_envelope * LOOP_GUARD_ENVELOPE_DECAY);
+        self.other_rms_envelope =
+            finite_abs(other_rms).max(self.other_rms_envelope * LOOP_GUARD_ENVELOPE_DECAY);
+        let peak_ceiling = self.other_peak_envelope * db_to_gain(other_allowance_db.max(0.0))
+            + self.loop_peak_envelope * db_to_gain(loop_allowance_db.max(0.0));
+        let rms_ceiling = self.other_rms_envelope * db_to_gain(other_allowance_db.max(0.0))
+            + self.loop_rms_envelope * db_to_gain(loop_allowance_db.max(0.0));
+        let out_peak = block_peak(block);
+        let out_rms = block_rms(block);
+        let mut target = 1.0f32;
+        if out_peak > peak_ceiling && out_peak > 0.0 {
+            target = target.min(peak_ceiling / out_peak);
+        }
+        if out_rms > rms_ceiling && out_rms > 0.0 {
+            target = target.min(rms_ceiling / out_rms);
+        }
         if target < self.gain {
             self.gain = target;
         } else {
@@ -1526,6 +1596,19 @@ pub fn block_peak(interleaved: &[f32]) -> f32 {
     interleaved
         .iter()
         .fold(0.0f32, |acc, s| acc.max(if s.is_finite() { s.abs() } else { 0.0 }))
+}
+
+/// RMS of an interleaved block (finite samples only; non-finite
+/// samples count as silence, matching block_peak).
+pub fn block_rms(interleaved: &[f32]) -> f32 {
+    if interleaved.is_empty() {
+        return 0.0;
+    }
+    let sum: f32 = interleaved
+        .iter()
+        .map(|s| if s.is_finite() { s * s } else { 0.0 })
+        .sum();
+    (sum / interleaved.len() as f32).sqrt()
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1923,19 +2006,71 @@ mod tests {
         // the guarded peak may not exceed the input peak.
         let mut guard = LoopGainGuard::default();
         let mut block = vec![4.0f32, -4.0, 2.0, -2.0];
-        let gain = guard.process(0.25, 0.0, &mut block);
+        let gain = guard.process(0.25, 0.25, 0.0, &mut block);
         assert!(gain < 0.07, "gain={gain}");
         assert!(block_peak(&block) <= 0.25 + 1e-6, "peak={}", block_peak(&block));
         // Allowance is real headroom: with 12 dB allowance a
         // +12 dB plug-in boost passes untouched.
         let mut guard = LoopGainGuard::default();
         let mut block = vec![1.0f32, -1.0];
-        assert_eq!(guard.process(0.26, 12.0, &mut block), 1.0);
+        assert_eq!(guard.process(0.26, 0.26, 12.0, &mut block), 1.0);
         assert_eq!(block, vec![1.0, -1.0]);
         // Unity plug-in never engages the guard.
         let mut guard = LoopGainGuard::default();
         let mut block = vec![0.25f32, -0.1];
-        assert_eq!(guard.process(0.25, 0.0, &mut block), 1.0);
+        assert_eq!(guard.process(0.25, 0.25, 0.0, &mut block), 1.0);
+    }
+
+    #[test]
+    fn loop_gain_guard_bounds_rms_only_boost() {
+        // Heavy compression: peak unchanged (0.25) but RMS raised
+        // from a sparse input (peak 0.25, RMS 0.025) to a dense
+        // output (RMS 0.25). Peak-only bounding passed this; the
+        // RMS ceiling must pull the output RMS back to the input
+        // RMS envelope at 0 dB allowance.
+        let mut guard = LoopGainGuard::default();
+        let mut block = vec![0.25f32; 480];
+        let gain = guard.process(0.25, 0.025, 0.0, &mut block);
+        assert!(gain < 0.11, "gain={gain}");
+        assert!(block_rms(&block) <= 0.025 + 1e-6, "rms={}", block_rms(&block));
+        // Same crest factor in and out: untouched.
+        let mut guard = LoopGainGuard::default();
+        let mut block = vec![0.25f32, -0.25];
+        assert_eq!(guard.process(0.25, 0.25, 0.0, &mut block), 1.0);
+    }
+
+    #[test]
+    fn loop_gain_guard_bus_other_contribution_cannot_hide_loop_boost() {
+        // Bus sum: fixed send loud (peak/RMS 0.8), loop return
+        // quiet (0.05). A plug-in boosting the sum x4 must be
+        // bounded by other + loop allowance (0.8 + 0.05 at 0 dB),
+        // not by the summed-input envelope scaled by the boost.
+        let mut guard = LoopGainGuard::default();
+        let mut block = vec![3.4f32, -3.4];
+        let gain = guard.process_with_other(0.8, 0.8, 0.0, 0.05, 0.05, 0.0, &mut block);
+        assert!(gain < 0.26, "gain={gain}");
+        assert!(block_peak(&block) <= 0.85 + 1e-6, "peak={}", block_peak(&block));
+        // Fixed send alone at unity passes untouched even while
+        // the loop contribution is silent.
+        let mut guard = LoopGainGuard::default();
+        let mut block = vec![0.8f32, -0.8];
+        assert_eq!(
+            guard.process_with_other(0.8, 0.8, 0.0, 0.0, 0.0, 0.0, &mut block),
+            1.0
+        );
+        // Loop component alone is bounded by its own envelope,
+        // not by a decayed other envelope from an earlier block
+        // beyond the documented decay.
+        let mut guard = LoopGainGuard::default();
+        let mut loud = vec![0.8f32, -0.8];
+        guard.process_with_other(0.8, 0.8, 0.0, 0.0, 0.0, 0.0, &mut loud);
+        for _ in 0..400 {
+            let mut silent = vec![0.0f32, 0.0];
+            guard.process_with_other(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, &mut silent);
+        }
+        let mut howl = vec![0.5f32, -0.5];
+        guard.process_with_other(0.0, 0.0, 0.0, 0.05, 0.05, 0.0, &mut howl);
+        assert!(block_peak(&howl) <= 0.051, "peak={}", block_peak(&howl));
     }
 
     #[test]
@@ -1945,19 +2080,19 @@ mod tests {
         // the loop start from nothing.
         let mut guard = LoopGainGuard::default();
         let mut block = vec![0.5f32, -0.5];
-        guard.process(0.0, 0.0, &mut block);
+        guard.process(0.0, 0.0, 0.0, &mut block);
         assert_eq!(block, vec![0.0, 0.0]);
         // Delay tail after the input stops: the envelope holds
         // briefly, then forces the tail down over ~2 s instead
         // of chopping it in one block or sustaining it forever.
         let mut guard = LoopGainGuard::default();
         let mut block = vec![0.5f32, -0.5];
-        guard.process(0.5, 0.0, &mut block);
+        guard.process(0.5, 0.5, 0.0, &mut block);
         assert_eq!(block_peak(&block), 0.5);
         let mut previous = 0.5f32;
         for _ in 0..400 {
             let mut tail = vec![0.5f32, -0.5];
-            guard.process(0.0, 0.0, &mut tail);
+            guard.process(0.0, 0.0, 0.0, &mut tail);
             let peak = block_peak(&tail);
             assert!(peak <= previous + 1e-6, "tail grew: {peak} > {previous}");
             previous = peak;
