@@ -26,6 +26,28 @@
 import {canonicalAudioShareOutputKind} from '@app/features/voice/components/mixer/AudioShareOutput';
 import {MASTER_IN_ID} from '@app/features/voice/components/mixer/MixerDestinations';
 
+/**
+ * Warning text for the selected additional input, or null in the
+ * normal state. Every enumerated input carries an informational
+ * note (what it is, the ASIO blind spot, pair guidance); that
+ * note is not a fault, and putting it in the strip warnings lit
+ * the ! badge permanently for every normal selection. Only an
+ * unsupported selection (virtual device: never captured) is a
+ * warning. Actual silence / capture failure arrive as engine
+ * silence warnings with their own reasons.
+ */
+export function selectedInputWarning(input: {
+	inputKind?: string | null;
+	note?: string | null;
+} | null | undefined): string | null {
+	if (input == null) return null;
+	if (input.inputKind === 'virtual-device') {
+		return input.note ?? '仮想デバイスは非対応です。IFループバック入力ペアかアプリ出力を選んでください。';
+	}
+	return null;
+}
+
+
 // Structural profile shapes (subset of ChannelStrip's
 // MixerProfileLike), declared here so this module stays
 // unit-testable without importing the strip component.
