@@ -126,4 +126,18 @@ describe('push-to-talk right Ctrl default resolution', () => {
 		const leftConflicts = findKeybindConflicts([muteLeftCtrl], [pttDefault], (action) => action ?? '(unassigned)');
 		expect(leftConflicts.has('2')).toBe(false);
 	});
+	it('reports conflicts against hidden-action saved assignments passed in full', () => {
+		// The keybinds tab passes every custom entry (disable
+		// markers and hidden actions included): a saved legacy
+		// track-move assignment still conflicts for real.
+		const customs = [
+			entry('1', 'voice_toggle_mute', {key: 'x', ctrlOrMeta: true}),
+			entry('2', 'studio_mixer_track_move', {key: 'x', ctrl: true}),
+			entry('3', 'voice_push_to_talk_priority', {key: 'v'}),
+			entry('4', 'voice_push_to_talk', {key: 'v'}),
+		];
+		const conflicts = findKeybindConflicts(customs, [], (action) => action ?? '(unassigned)');
+		expect(conflicts.get('1')).toBe('studio_mixer_track_move');
+		expect(conflicts.get('3')).toBe('voice_push_to_talk');
+	});
 });
