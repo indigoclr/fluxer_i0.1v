@@ -9,7 +9,13 @@
  */
 
 import {describe, expect, it, vi} from 'vitest';
-import {effectiveRouteGainsDb, FEEDBACK_LOOP_GAIN_CAP_DB, renderLoopbackSelfCapture, validateRouting} from './Mixer';
+import {
+	anyRouteReachesMaster,
+	effectiveRouteGainsDb,
+	FEEDBACK_LOOP_GAIN_CAP_DB,
+	renderLoopbackSelfCapture,
+	validateRouting,
+} from './Mixer';
 import {migrateStudioProfile} from './ProfileStore';
 import {
 	defaultStudioProfile,
@@ -22,7 +28,7 @@ import {
 	MAX_SOURCES,
 	MAX_STRIPS,
 	VOICE_INSERT_CAPACITY,
-	type MasterDestinationId,
+	type StudioDestinationId,
 } from './Types';
 
 function rawProfile(mutate: (raw: Record<string, any>) => void): Record<string, any> {
@@ -67,10 +73,10 @@ describe('closed-record normalization', () => {
 	it('soloSafe validates as strict boolean', () => {
 		const migrated = migrateStudioProfile(rawProfile((raw) => {
 			raw.strips[0].soloSafe = 'yes';
-			raw.strips[1].soloSafe = true;
+			raw.buses[0].soloSafe = true;
 		}));
 		expect(migrated.strips[0]?.soloSafe).toBe(false);
-		expect(migrated.strips[1]?.soloSafe).toBe(true);
+		expect(migrated.buses[0]?.soloSafe).toBe(true);
 	});
 });
 
@@ -126,7 +132,9 @@ describe('caps warn and clamp consistently', () => {
 			expect(migrated.sources.length).toBeLessThanOrEqual(MAX_SOURCES);
 			expect(migrated.strips).toHaveLength(MAX_STRIPS);
 			expect(migrated.buses).toHaveLength(MAX_BUSES);
-			expect(migrated.routes).toHaveLength(MAX_ROUTES);
+			// 261 parallel legacy Voice routes collapse to one Master route.
+			expect(migrated.routes).toHaveLength(1);
+			expect(migrated.routes.length).toBeLessThanOrEqual(MAX_ROUTES);
 			expect(migrated.vst3Blacklist).toHaveLength(MAX_BLACKLIST_ENTRIES);
 			expect(migrated.settings.mixerPresets).toHaveLength(MAX_MIXER_PRESETS);
 			expect(warn).toHaveBeenCalled();
@@ -177,7 +185,7 @@ describe('insert slot ids unique across voice + master', () => {
 });
 
 describe('self-capture differentials vs Rust', () => {
-	const route = (id: string, fromId: string, toId: string, masterDestination?: MasterDestinationId) => ({
+	const route = (id: string, fromId: string, toId: string, masterDestination?: StudioDestinationId) => ({
 		id, fromId, toId, enabled: true, muted: false, gainDb: 0, masterDestination,
 	});
 	const context = (sources: Array<Record<string, unknown>>, masterGainDb = 0, masterMuted = false) => ({
@@ -193,10 +201,10 @@ describe('self-capture differentials vs Rust', () => {
 		expect(renderLoopbackSelfCapture({routes, sources: sources as never})).toBe(true);
 	});
 
-	it('unset Out alone does not self-capture', () => {
+	it('plain Master route self-captures (no unset Out state)', () => {
 		const sources = [{id: 'in-1', kind: 'mixer-input', inputKind: 'wasapi-loopback'}];
 		const routes = [route('r1', 'in-1', 'master-in')];
-		expect(renderLoopbackSelfCapture({routes, sources: sources as never})).toBe(false);
+		expect(renderLoopbackSelfCapture({routes, sources: sources as never})).toBe(true);
 	});
 
 	it('monitor terminal does not count master gain/mute', () => {
@@ -217,15 +225,64 @@ describe('self-capture differentials vs Rust', () => {
 			{id: 'in-1', kind: 'mixer-input', inputKind: 'wasapi-loopback'},
 			{id: 'in-2', kind: 'mixer-input', inputKind: 'wasapi-loopback'},
 		];
-		// in-1 self-captures via Live; in-2 only reaches unset Out.
+		// Legacy Live and plain Master are the same destination:
+		// both inputs self-capture through Master OUT playback.
 		const routes = [
 			route('r1', 'in-1', 'master-in', 'fluxer-live'),
 			route('r2', 'in-2', 'master-in'),
 		];
 		const gains = effectiveRouteGainsDb(routes, context(sources));
-		// Coherent count = all render inputs (2) x in-1's own
-		// outgoing routes (1); in-2 reaches no destination, untouched.
 		expect(gains.get('r1')).toBeCloseTo(FEEDBACK_LOOP_GAIN_CAP_DB - 20 * Math.log10(2), 6);
-		expect(gains.get('r2')).toBe(0);
+		expect(gains.get('r2')).toBeCloseTo(FEEDBACK_LOOP_GAIN_CAP_DB - 20 * Math.log10(2), 6);
+	});
+});
+
+
+describe('single Master OUT defaults and migration', () => {
+	it('default profile is Mic + Bus1..Bus6, Mic routed to Master', () => {
+		const profile = defaultStudioProfile();
+		expect(profile.sources.map((source) => source.name)).toEqual(['Mic']);
+		expect(profile.buses.map((bus) => bus.name)).toEqual(['Bus1', 'Bus2', 'Bus3', 'Bus4', 'Bus5', 'Bus6']);
+		expect(profile.routes).toHaveLength(1);
+		expect(profile.routes[0]).toMatchObject({fromId: 'voice-mic', toId: 'master-in', mainOutput: true});
+		expect(profile.routes[0]?.masterDestination).toBeUndefined();
+	});
+
+	it('factory bus names migrate to BusN, user names and routing survive', () => {
+		const migrated = migrateStudioProfile(rawProfile((raw) => {
+			raw.sources[0].name = 'Voice Mic';
+			raw.buses = [
+				{id: 'live-bus', name: 'Live', gainDb: 0, muted: false, solo: false, pan: 0},
+				{id: 'voice-bus', name: '声', gainDb: 0, muted: false, solo: false, pan: 0},
+				{id: 'mix-bus', name: 'My Mix', gainDb: 0, muted: false, solo: false, pan: 0},
+			];
+			raw.routes = [
+				{id: 'r1', fromId: 'voice-mic', toId: 'voice-bus', enabled: true, gainDb: 0, mainOutput: true},
+				{id: 'r2', fromId: 'voice-bus', toId: 'master-in', enabled: true, gainDb: 0, masterDestination: 'fluxer-voice'},
+				{id: 'r3', fromId: 'voice-bus', toId: 'master-in', enabled: true, gainDb: 0, masterDestination: 'fluxer-live'},
+			];
+		}));
+		expect(migrated.sources[0]?.name).toBe('Mic');
+		expect(migrated.buses.map((bus) => bus.name)).toEqual(['Bus1', 'Bus2', 'My Mix']);
+		// Voice + Live parallel routes collapse to one Master route.
+		const masterRoutes = migrated.routes.filter((route) => route.toId === 'master-in');
+		expect(masterRoutes).toHaveLength(1);
+		expect(masterRoutes[0]?.masterDestination).toBeUndefined();
+		expect(anyRouteReachesMaster(migrated.routes, ['voice-mic'])).toBe(true);
+	});
+
+	it('dead-end bus and empty bus to Master do not count as routed', () => {
+		const deadEnd = [
+			{id: 'r1', fromId: 'voice-mic', toId: 'bus-1', enabled: true, muted: false, gainDb: 0},
+		];
+		expect(anyRouteReachesMaster(deadEnd as never, ['voice-mic'])).toBe(false);
+		const emptyBus = [
+			{id: 'r2', fromId: 'bus-1', toId: 'master-in', enabled: true, muted: false, gainDb: 0},
+		];
+		expect(anyRouteReachesMaster(emptyBus as never, ['voice-mic'])).toBe(false);
+		const monitorOnly = [
+			{id: 'r3', fromId: 'voice-mic', toId: 'master-in', enabled: true, muted: false, gainDb: 0, masterDestination: 'local-monitor'},
+		];
+		expect(anyRouteReachesMaster(monitorOnly as never, ['voice-mic'])).toBe(false);
 	});
 });
