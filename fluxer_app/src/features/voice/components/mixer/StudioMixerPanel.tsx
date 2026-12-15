@@ -386,10 +386,11 @@ function ToggleButton({
 }
 
 const DESTINATION_LABELS: Record<string, string> = {
-	'master-in': 'Out',
-	'fluxer-voice': 'Voice',
-	'fluxer-live': 'Live',
-	'discord-bot': 'Discord',
+	'master-in': 'Master',
+	// Legacy labels canonicalize to the one Master OUT.
+	'fluxer-voice': 'Master',
+	'fluxer-live': 'Master',
+	'discord-bot': 'Master',
 	'local-monitor': 'Monitor',
 };
 
