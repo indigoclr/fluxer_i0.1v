@@ -107,7 +107,7 @@ function parseCandidates(raw: unknown, group: AudioShareOutputGroup): Array<Audi
 		// Capture endpoints are only designated outputs when they
 		// carry an output back in (IF loopback pair / stereo-mix
 		// style loopback); plain mic/line inputs are not outputs.
-		if (group === 'capture' && inputKind !== 'asio-loopback' && inputKind !== 'wasapi-loopback') continue;
+		if (group === 'capture' && inputKind !== 'asio-loopback' && inputKind !== 'wasapi-loopback' && !(inputKind === 'hardware-loopback' && record.kind === 'wasapi-loopback')) continue;
 		const channelCount =
 			typeof record.channels === 'number' && Number.isFinite(record.channels)
 				? Math.max(0, Math.floor(record.channels))
