@@ -86,6 +86,22 @@ pub struct MixerGraph {
     plan_builds: u64,
 }
 
+/// Peak/RMS of the contributions summed into a Bus chain input,
+/// split into the self-capture loop contribution (the additional
+/// input routed to this Bus) and everything else (the fixed
+/// send). Measured per contribution BEFORE summing (route gain
+/// and pan applied, Bus preamp applied), so the loop-gain guard
+/// never measures the summed signal: a loud fixed send must not
+/// inflate the envelope that bounds external VST3 boost of the
+/// loop component (see dsp::LoopGainGuard::process_with_other).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BusInputStats {
+    pub loop_peak: f32,
+    pub loop_rms: f32,
+    pub other_peak: f32,
+    pub other_rms: f32,
+}
+
 #[derive(Default)]
 pub struct GraphOutput {
     /// Pre-master component: every Master route summed. The
@@ -428,7 +444,7 @@ impl MixerGraph {
             preamp_applied,
             suppress_source_ids,
             output,
-            &mut |_, _| {},
+            &mut |_, _, _| {},
         );
     }
 
@@ -445,7 +461,7 @@ impl MixerGraph {
         preamp_applied: &[&str],
         suppress_source_ids: &[String],
         output: &mut GraphOutput,
-        bus_process: &mut dyn FnMut(&str, &mut [f32]),
+        bus_process: &mut dyn FnMut(&str, &mut [f32], BusInputStats),
     ) {
         let plan = self.plan_for(config, inputs);
         let routes: &[RouteConfig] = &plan.routes;
@@ -496,9 +512,30 @@ impl MixerGraph {
             let strip = plan.strips.get(id).copied().unwrap_or_default();
             input.resize(BLOCK_FRAMES * 2, 0.0);
             input.fill(0.0);
+            let is_bus = config.buses.iter().any(|bus| bus.id == *id);
+            // Per-contribution peak/RMS for the Bus loop-gain
+            // guard, accumulated while summing (bus nodes only;
+            // other nodes pay nothing). Sums of squares are kept
+            // per class and rooted after the Bus preamp factor.
+            let mut loop_peak = 0.0f32;
+            let mut loop_square_sum = 0.0f32;
+            let mut other_peak = 0.0f32;
+            let mut other_square_sum = 0.0f32;
+            let mut contribution_samples = 0usize;
             if let Some(external) = inputs.get(id) {
                 let copy_len = external.len().min(input.len());
                 input[..copy_len].copy_from_slice(&external[..copy_len]);
+                if is_bus {
+                    // A direct node input is not the loop
+                    // contribution (the additional input reaches
+                    // the Bus through its route, below).
+                    for sample in &input[..copy_len] {
+                        let value = if sample.is_finite() { *sample } else { 0.0 };
+                        other_peak = other_peak.max(value.abs());
+                        other_square_sum += value * value;
+                    }
+                    contribution_samples = contribution_samples.max(copy_len);
+                }
             }
             for (index, route) in routes.iter().enumerate() {
                 if route.to_id != *id {
@@ -507,17 +544,55 @@ impl MixerGraph {
                 if let Some((signal, gain, pan)) =
                     route_signal(&plan, index, suppress_source_ids, &self.post_taps, &self.prev_post)
                 {
+                    if is_bus {
+                        let is_loop = config.additional_input_id.as_deref()
+                            == Some(route.from_id.as_str());
+                        for frame in signal.chunks_exact(2) {
+                            let (l, r) = pan.apply(frame[0], frame[1]);
+                            for value in [l * gain, r * gain] {
+                                let value = if value.is_finite() { value } else { 0.0 };
+                                if is_loop {
+                                    loop_peak = loop_peak.max(value.abs());
+                                    loop_square_sum += value * value;
+                                } else {
+                                    other_peak = other_peak.max(value.abs());
+                                    other_square_sum += value * value;
+                                }
+                            }
+                        }
+                        contribution_samples =
+                            contribution_samples.max(signal.len().min(BLOCK_FRAMES * 2));
+                    }
                     add_scaled(&mut input, signal, gain, pan);
                 }
             }
             if strip.inactive {
                 input.fill(0.0);
             }
-            if !preamp_applied.contains(&id.as_str()) {
+            let preamp_factor = if preamp_applied.contains(&id.as_str()) {
+                1.0
+            } else {
                 apply_preamp(&mut input, strip.preamp_percent);
-            }
-            if config.buses.iter().any(|bus| bus.id == *id) {
-                bus_process(id, &mut input);
+                // Same clamp as dsp::apply_preamp.
+                if strip.preamp_percent.is_finite() {
+                    strip.preamp_percent.clamp(0.0, 398.0) / 100.0
+                } else {
+                    1.0
+                }
+            };
+            if is_bus {
+                let stats = if strip.inactive || contribution_samples == 0 {
+                    BusInputStats::default()
+                } else {
+                    let count = contribution_samples as f32;
+                    BusInputStats {
+                        loop_peak: loop_peak * preamp_factor,
+                        loop_rms: (loop_square_sum / count).sqrt() * preamp_factor,
+                        other_peak: other_peak * preamp_factor,
+                        other_rms: (other_square_sum / count).sqrt() * preamp_factor,
+                    }
+                };
+                bus_process(id, &mut input, stats);
             }
             let main = output.node_outputs.entry(id.clone()).or_insert_with(blank);
             main.resize(BLOCK_FRAMES * 2, 0.0);
@@ -630,7 +705,7 @@ mod tests {
             &["voice-mic"],
             &[],
             &mut output,
-            &mut |bus_id, block| {
+            &mut |bus_id, block, _stats| {
                 assert_eq!(bus_id, "bus-1");
                 calls += 1;
                 for sample in block.iter_mut() {
@@ -642,6 +717,60 @@ mod tests {
         // Direct 0.5 + send pan centre (CENTRE) -> Bus chain x0.5.
         assert!((output.master[0] - (0.5 + 0.5 * CENTRE * 0.5)).abs() < 1e-6, "{}", output.master[0]);
         assert!((output.master[1] - (0.5 + 0.5 * CENTRE * 0.5)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn bus_input_stats_split_loop_and_other_contributions() {
+        // Fixed send (other, 0.5 through centre send pan) and the
+        // additional input (loop, 0.25 main to Bus) sum into the
+        // Bus chain; the guard stats must report them separately,
+        // never as the summed 0.5*CENTRE+0.25 envelope.
+        let cfg = config(json!({
+            "sources": [{"id":"input-1","kind":"mixer-input","inputKind":"wasapi-loopback","inputGroup":"render-loopback","deviceId":"{spk}"}],
+            "strips": [
+                {"sourceId":"voice-mic","gainDb":0,"muted":false,"preampPercent":100},
+                {"sourceId":"input-1","gainDb":0,"muted":false,"preampPercent":100,"panLeft":-1,"panRight":1}
+            ],
+            "buses": [{"id":"bus-1","gainDb":0,"panLeft":-1,"panRight":1,"preampPercent":100}],
+            "routes": [
+                {"id":"send","fromId":"voice-mic","toId":"bus-1","enabled":true,"gainDb":0,"pan":0},
+                {"id":"main","fromId":"input-1","toId":"bus-1","enabled":true,"gainDb":0,"mainOutput":true},
+                {"id":"busmain","fromId":"bus-1","toId":"master-in","enabled":true,"gainDb":0,"mainOutput":true}
+            ]
+        }));
+        let inputs = HashMap::from([
+            ("voice-mic".to_string(), block(0.5)),
+            ("input-1".to_string(), block(0.25)),
+        ]);
+        let mut output = GraphOutput::default();
+        let mut seen: Option<BusInputStats> = None;
+        MixerGraph::new().evaluate_into_with_bus_process(
+            &cfg,
+            &inputs,
+            &["voice-mic", "input-1"],
+            &[],
+            &mut output,
+            &mut |_bus_id, _block, stats| {
+                seen = Some(stats);
+            },
+        );
+        let stats = seen.expect("bus process called");
+        // The render-loopback route gain is corrected to the
+        // -12 dB self-capture cap before the Bus, so the loop
+        // contribution arrives at 0.25 * 10^(-12/20).
+        let loop_expected = 0.25 * 10f32.powf(-12.0 / 20.0);
+        assert!((stats.loop_peak - loop_expected).abs() < 1e-6, "loop_peak={}", stats.loop_peak);
+        assert!((stats.loop_rms - loop_expected).abs() < 1e-6, "loop_rms={}", stats.loop_rms);
+        assert!(
+            (stats.other_peak - 0.5 * CENTRE).abs() < 1e-6,
+            "other_peak={}",
+            stats.other_peak
+        );
+        assert!(
+            (stats.other_rms - 0.5 * CENTRE).abs() < 1e-6,
+            "other_rms={}",
+            stats.other_rms
+        );
     }
 
     #[test]
