@@ -262,14 +262,6 @@ export function registerDefaultKeybindHandlers(host: HandlerHost, i18n: I18n): v
 			VoiceRuntime.engine?.applyPushToTalkHold(true);
 		}
 	});
-	host.register('voice_priority_vad', ({type, sourceId}) => {
-		if (type === 'release') {
-			Keybind.releaseHoldSource('voice_priority_vad', sourceId);
-			return;
-		}
-		if (Keybind.isPushToTalkEffective()) return;
-		Keybind.pressHoldSource('voice_priority_vad', sourceId);
-	});
 	host.register('voice_toggle_vad', ({type}) => {
 		if (type !== 'press') return;
 		Keybind.toggleTransmitMode();
@@ -301,10 +293,6 @@ export function registerDefaultKeybindHandlers(host: HandlerHost, i18n: I18n): v
 		void VoiceRuntime.engine
 			?.disconnectFromVoiceChannel('user')
 			.catch((error) => host.logger.error('voice_disconnect keybind failed', error));
-	});
-	host.register('voice_toggle_soundboard', ({type}) => {
-		if (type !== 'press') return;
-		ComponentBus.dispatch('SOUNDBOARD_TOGGLE');
 	});
 	host.register('voice_toggle_compact_call_view', ({type}) => {
 		if (type !== 'press') return;
