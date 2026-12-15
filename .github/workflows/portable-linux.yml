@@ -134,8 +134,10 @@ jobs:
         # Extracts the shipped ZIP and launches via the bundled
         # launcher under Xvfb. CI passes only if a SANDBOXED launch
         # is proven by the app's startup proof file (main window
-        # shown + renderer launch confirmed over IPC + renderer
-        # process reporting OS-level sandboxing + no --no-sandbox
+        # shown + renderer launch confirmed over IPC + a sandboxed
+        # proof renderer (the main renderer is unsandboxed by
+        # upstream design) reporting OS-level sandboxing + no
+        # --no-sandbox
         # switch). Staying alive until the timeout or exiting 0
         # alone is NOT proof and does not pass this step:
         # either as shipped, or after installing the bundled
@@ -181,6 +183,7 @@ jobs:
           proof = json.load(open(sys.argv[1]))
           required = {"proof": "fluxer-startup-proof/v1", "windowReady": True,
                       "rendererConfirmed": True, "rendererSandboxed": True,
+                      "proofRenderer": True,
                       "noSandboxSwitch": False}
           bad = {k: proof.get(k) for k, v in required.items() if proof.get(k) != v}
           if bad:
