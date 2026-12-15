@@ -16,13 +16,9 @@ import type {QualityTier} from '@electron/studio/QualityTier';
 
 export const STUDIO_PROFILE_VERSION = 1;
 
-/** Legacy Master insert capacity: saved slots are preserved
- * but never displayed or routed in the redesign (Gate 3+). */
-export const MASTER_INSERT_CAPACITY = 5;
-
 /**
  * Profile caps, aligned with the native engine's measured limits
- * (config.rs: voice slots 16, master slots 5, strips/buses 64,
+ * (config.rs: voice slots 16, strips/buses 64,
  * routes 256, blacklist 1024, mixer inputs 8) so nothing the UI
  * shows is silently ignored by the engine. ProfileStore clamps to
  * these and validateRouting warns at the cap; the scan cache cap
