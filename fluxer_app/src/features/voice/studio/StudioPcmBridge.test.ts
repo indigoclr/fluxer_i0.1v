@@ -4,28 +4,31 @@ import {planStudioTrackPublish} from './StudioPcmBridge';
 
 describe('planStudioTrackPublish', () => {
 	it('Gate 0 never publishes Master, so the standard mic cannot double-send', () => {
-		const plan = planStudioTrackPublish({});
+		const plan = planStudioTrackPublish({}, 0);
 		expect(plan.publishMaster).toBe(false);
 		expect(plan.voiceSend).toBe('standard');
 		expect(plan.publishShareDirect).toBe(false);
 	});
 
 	it('Gate 0 still publishes only the designated direct audio-share track', () => {
-		const plan = planStudioTrackPublish({
-			audioShare: {enabled: true, destination: 'both', trackName: 'Share', outputName: 'Speakers'},
-		});
+		const plan = planStudioTrackPublish(
+			{audioShare: {enabled: true, destination: 'both', trackName: 'Share', outputName: 'Speakers'}},
+			0,
+		);
 		expect(plan.publishMaster).toBe(false);
 		expect(plan.voiceSend).toBe('standard');
 		expect(plan.publishShareDirect).toBe(true);
 		expect(plan.shareDirectName).toBe('音声共有: Speakers');
 		expect(
-			planStudioTrackPublish({audioShare: {enabled: true, destination: 'both', trackName: 'Share'}})
-				.publishShareDirect,
+			planStudioTrackPublish(
+				{audioShare: {enabled: true, destination: 'both', trackName: 'Share'}},
+				0,
+			).publishShareDirect,
 		).toBe(false);
 	});
 
-	it('from Gate 1 publishes Master as the single studio send', () => {
-		const plan = planStudioTrackPublish({}, 1);
+	it('production Gate 1 publishes Master as the single studio send', () => {
+		const plan = planStudioTrackPublish({});
 		expect(plan.publishMaster).toBe(true);
 		expect(plan.masterName).toBe('Master');
 		expect(plan.voiceSend).toBe('master');
