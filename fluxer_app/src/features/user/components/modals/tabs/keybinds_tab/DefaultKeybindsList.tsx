@@ -21,6 +21,7 @@ import {
 	NAVIGATION_DESCRIPTOR,
 } from '@app/features/user/components/settings_utils/section_registry/SharedDescriptors';
 import {MESSAGES_AND_MEDIA_DESCRIPTOR as CHAT_DESCRIPTOR} from '@app/features/user/utils/UserMessageDescriptors';
+import {isKeybindActionVisible} from '@app/features/voice/studio/StudioSendPolicy';
 import {msg} from '@lingui/core/macro';
 import {Trans, useLingui} from '@lingui/react/macro';
 import {observer} from 'mobx-react-lite';
@@ -90,6 +91,7 @@ export const DefaultKeybindsList: React.FC<{searchQuery: string}> = observer(({s
 			studio: [],
 		};
 		for (const entry of defaults) {
+			if (!isKeybindActionVisible(entry.action)) continue;
 			const effectiveCombos = entry.informationalOnly ? undefined : Keybind.getActiveCombosForAction(entry.action);
 			if (!entryMatchesQuery(i18n, entry, normalized, effectiveCombos)) continue;
 			map[entry.section].push(entry);
