@@ -6,13 +6,12 @@ export class HoldSources {
 	private readonly pttSources = new Set<string>();
 	private readonly prioritySources = new Set<string>();
 	private readonly ptmSources = new Set<string>();
-	private readonly priorityVadSources = new Set<string>();
 	private releaseTimer: ReturnType<typeof setTimeout> | null = null;
 
 	constructor(private readonly getReleaseDelay: () => number) {}
 
 	get prioritySpeakerHeld(): boolean {
-		return this.prioritySources.size > 0 || this.priorityVadSources.size > 0;
+		return this.prioritySources.size > 0;
 	}
 
 	press(action: HoldAction, sourceId: string): boolean {
@@ -28,8 +27,6 @@ export class HoldSources {
 			}
 			case 'voice_push_to_mute':
 				return this.addSource(this.ptmSources, sourceId);
-			case 'voice_priority_vad':
-				return this.addSource(this.priorityVadSources, sourceId);
 		}
 	}
 
@@ -50,9 +47,6 @@ export class HoldSources {
 			case 'voice_push_to_mute':
 				if (this.removeSource(this.ptmSources, sourceId)) onReleased?.();
 				return;
-			case 'voice_priority_vad':
-				if (this.removeSource(this.priorityVadSources, sourceId)) onReleased?.();
-				return;
 		}
 	}
 
@@ -64,7 +58,6 @@ export class HoldSources {
 
 	resetPushToMute(): void {
 		this.ptmSources.clear();
-		this.priorityVadSources.clear();
 	}
 
 	private addSource(sources: Set<string>, sourceId: string): boolean {
