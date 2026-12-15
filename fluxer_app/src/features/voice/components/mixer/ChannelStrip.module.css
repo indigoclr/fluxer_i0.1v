@@ -324,14 +324,6 @@ button.slot:hover {
 	font-size: 0.6875rem;
 }
 
-.addTrackColumn {
-	display: flex;
-	flex-direction: column;
-	gap: 0.375rem;
-	flex: none;
-	padding-top: 0.125rem;
-}
-
 .miniButton {
 	min-height: 1.75rem;
 	padding: 0.125rem 0.5rem;
@@ -352,10 +344,6 @@ button.slot:hover {
 .miniButton:disabled {
 	opacity: 0.45;
 	cursor: default;
-}
-
-.deleteButton {
-	color: var(--strip-danger);
 }
 
 .cycleWarning {
@@ -379,47 +367,6 @@ button.slot:hover {
 	color: var(--strip-muted);
 	font-size: 0.625rem;
 	font-weight: 700;
-}
-
-/* Bus IN selector: same fixed-height well as the OUT select, so
-   changing the incoming summary never shifts the strip layout. */
-.ioInputButton {
-	flex: 1;
-	min-width: 0;
-	display: flex;
-	align-items: center;
-	gap: 0.25rem;
-	box-sizing: border-box;
-	padding: 0.125rem 0.25rem;
-	border: 0.0625rem solid var(--strip-border);
-	border-radius: 0.125rem;
-	background: var(--strip-surface-deep);
-	color: var(--strip-text);
-	font: inherit;
-	font-size: 0.6875rem;
-	cursor: pointer;
-}
-.ioInputButtonText {
-	flex: 1;
-	min-width: 0;
-	overflow: hidden;
-	text-align: start;
-	text-overflow: ellipsis;
-	white-space: nowrap;
-}
-.busInputItem {
-	display: flex;
-	align-items: center;
-	gap: 0.5rem;
-	width: 100%;
-	box-sizing: border-box;
-	min-height: 1.875rem;
-	padding: 0.25rem 0.5rem;
-	border-radius: 0.375rem;
-	cursor: pointer;
-}
-.busInputItem:hover, .busInputItem:focus-within {
-	background: var(--background-modifier-hover, rgba(255, 255, 255, 0.1));
 }
 
 .ioName {
@@ -852,11 +799,15 @@ button.slot:hover {
 	white-space: nowrap;
 }
 
-/* Send mini-fader popover (fixed so strip scrolling never clips it). */
+/* Send mini-fader popover (fixed so strip scrolling never clips it).
+   Backdrop/menus portal to document.body at the popout layer so
+   settings-embedded popovers clear the settings modal
+   (--z-index-modal: 10000); call-surface popovers use the
+   below-modal variants further down. */
 .popoverBackdrop {
 	position: fixed;
 	inset: var(--window-bar-reserved, 0px) 0 0;
-	z-index: 1099;
+	z-index: calc(var(--z-index-popout, 15000) + 99);
 	padding: 0;
 	border: none;
 	background: transparent;
@@ -865,7 +816,7 @@ button.slot:hover {
 
 .sendPopover {
 	position: fixed;
-	z-index: 1100;
+	z-index: calc(var(--z-index-popout, 15000) + 100);
 	overscroll-behavior-y: auto;
 	box-sizing: border-box;
 	width: 13rem;
@@ -961,7 +912,7 @@ button.slot:hover {
 
 /* Insert plugin picker / slot menus (Pro Tools-style click popovers) */
 .pluginPicker, .slotMenu {
-	position: fixed; z-index: 1100; box-sizing: border-box; width: 18rem;
+	position: fixed; z-index: calc(var(--z-index-popout, 15000) + 100); box-sizing: border-box; width: 18rem;
 	max-height: min(26rem, calc(100vh - var(--window-bar-reserved, 0px) - 1rem)); overflow-y: auto; overscroll-behavior-y: auto;
 	padding: 0.625rem; border: 0.0625rem solid var(--background-modifier-accent, rgba(255,255,255,0.16));
 	border-radius: 0.75rem; background: var(--background-primary, #17181c);
@@ -985,7 +936,6 @@ button.panReadout, button.preampReadout { border: none; background: transparent;
 .offActive { background: #555; color: #fff; border-color: #999; }
 .trackName { width: 100%; background: transparent; border-inline: none; border-bottom: none; color: inherit; font: inherit; cursor: pointer; }
 .renameInput { width: 100%; box-sizing: border-box; margin-top: 0.375rem; padding: 0.25rem; border-radius: 0.3125rem; border: 0.0625rem solid var(--strip-border); background: var(--strip-surface-deep); color: inherit; font: inherit; text-align: center; }
-.typeRow[draggable='true'] { cursor: grab; }
 
 /* ! warning badge: warning text lives only in the opened popover. */
 .warningBadge {
@@ -1072,15 +1022,6 @@ button.panReadout, button.preampReadout { border: none; background: transparent;
 	font-size: 0.8125rem;
 	font-weight: 700;
 	line-height: 1rem;
-}
-.masterLatencyLine {
-	height: 0.8125rem;
-	overflow: hidden;
-	color: var(--strip-muted);
-	font-size: 0.625rem;
-	line-height: 0.8125rem;
-	text-overflow: clip;
-	white-space: pre;
 }
 .masterIoRow {
 	display: flex;
@@ -1293,20 +1234,6 @@ button.panReadout:hover, button.preampReadout:hover { text-decoration: underline
 .knobDisabled { opacity: 0.4; }
 .knobDisabled .knob { cursor: not-allowed; }
 
-/* Master has no insert section in the redesign (meter only). */
-.masterInsertLabel {
-	position: absolute;
-	inset-inline: 0.25rem;
-	top: 0.125rem;
-	z-index: 1;
-	color: var(--strip-muted);
-	font-size: 0.5625rem;
-	font-weight: 800;
-	letter-spacing: 0.04em;
-	line-height: 0.75rem;
-	pointer-events: none;
-}
-.masterInsertSection .insertSlotList { padding-top: 0.875rem; box-sizing: border-box; }
 
 /* Layout stability (2026-12-15 jitter fix): reserve scrollbar space so
    a scrollbar appearing/disappearing mid-operation never shifts the
@@ -1316,26 +1243,36 @@ button.panReadout:hover, button.preampReadout:hover { text-decoration: underline
 }
 .strip { position: relative; }
 /* Colour palette floats over the strip instead of expanding it and
-   pushing every section below it down. */
+   pushing every section below it down. It sits above its own
+   full-screen backdrop (outside click closes, like every other
+   mixer popover). */
 .colorPalette {
 	position: absolute;
 	top: 0.375rem;
 	inset-inline: 0.25rem;
-	z-index: 5;
+	z-index: calc(var(--z-index-popout, 15000) + 100);
 	padding: 0.375rem;
 	background: #2b2b2d;
 	border: 0.0625rem solid rgba(255, 255, 255, 0.14);
 	border-radius: 0.25rem;
 }
-/* Menus/pickers sit above independent built-in editor windows.
-   These portal to document.body, so they must clear the settings
-   modal layer (--z-index-modal: 10000): at the old 1199/1200 the
-   insert picker, slot/send menus and warnings rendered BEHIND the
-   settings modal and could not be clicked there, while the same
-   controls worked in the call view. Popout is the above-modal
-   layer; backdrop one step below the menus it dismisses. */
-.popoverBackdrop { z-index: calc(var(--z-index-popout, 15000) + 99); }
-.pluginPicker:not(.builtinEditorPopup), .slotMenu, .sendPopover { z-index: calc(var(--z-index-popout, 15000) + 100); }
+/* Call-surface popovers stay below the settings modal, so a
+   popover left open in the call mixer never covers settings
+   opened over it (settings stays in front and operable; only
+   settings-embedded popovers use the popout layer above).
+   Layer order below the modal: call panel body (modal-52,
+   StudioMixerPanel.module.css), call built-in editors
+   (modal-51..modal-3, inline z-index from builtinEditorZIndex),
+   backdrop (modal-2, above the editors so outside click still
+   dismisses), menu (modal-1). Settings built-in editors use
+   the mirror band popout+50..popout+98, below the settings
+   backdrop (popout+99) and menus (popout+100). */
+.popoverBackdropBelowModal { z-index: calc(var(--z-index-modal, 10000) - 2); }
+.pluginPicker.popoverMenuBelowModal, .slotMenu.popoverMenuBelowModal, .sendPopover.popoverMenuBelowModal {
+	z-index: calc(var(--z-index-modal, 10000) - 1);
+}
+/* z-index is inline and surface-specific (builtinEditorZIndex),
+   overriding the .pluginPicker popout layer above. */
 .builtinEditorPopup { outline: none; }
 .builtinEditorHeader {
 	cursor: grab;
