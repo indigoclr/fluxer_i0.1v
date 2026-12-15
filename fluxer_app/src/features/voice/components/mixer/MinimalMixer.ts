@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 /**
- * Gate 2 minimal mixer view: fixed track + one stereo
+ * Gate 2/3 minimal mixer view: fixed track + one stereo
  * additional-input track + one stereo Bus + Master (meter only).
+ * Gate 3 adds the three tracks' insert chains to the view.
  *
  * The saved profile may still carry the old many-track/many-bus
  * structure. Those assignments are preserved in the profile but
- * are neither displayed nor routed: this module selects the one
+ * are neither displayed nor routed (their inserts included):
+ * this module selects the one
  * additional input (first mixer-input strip) and the one Bus
  * (first bus), synthesizing their defaults for display when the
  * profile has none yet, and normalizes the only routes Gate 2
@@ -40,6 +42,19 @@ export interface MixerSourceLike {
 	channelPairStart?: number;
 }
 
+export interface MixerInsertSlotLike {
+	id: string;
+	name: string;
+	enabled: boolean;
+	bypassed: boolean;
+	classId?: string | null;
+	path?: string;
+	stateBase64?: string | null;
+	builtinKind?: 'gate' | 'eq' | 'compressor' | 'gain' | null;
+	builtinParams?: Record<string, number | boolean>;
+	empty?: boolean;
+}
+
 export interface MixerStripLike {
 	sourceId: string;
 	gainDb: number;
@@ -52,6 +67,8 @@ export interface MixerStripLike {
 	soloSafe?: boolean;
 	color?: string | null;
 	inactive?: boolean;
+	/** Gate 3 insert chain (additional track; fixed uses voiceFx). */
+	inserts?: Array<MixerInsertSlotLike>;
 }
 
 export interface MixerBusLike {
@@ -67,6 +84,8 @@ export interface MixerBusLike {
 	preampPercent?: number;
 	color?: string | null;
 	inactive?: boolean;
+	/** Gate 3 insert chain. */
+	inserts?: Array<MixerInsertSlotLike>;
 }
 
 export interface MixerRouteLike {
@@ -87,7 +106,7 @@ export interface MixerProfileLike {
 	strips: Array<MixerStripLike>;
 	buses: Array<MixerBusLike>;
 	routes: Array<MixerRouteLike>;
-	voiceFx: {inputDeviceId?: string | null};
+	voiceFx: {inputDeviceId?: string | null; vst3Slots?: Array<MixerInsertSlotLike>; bypassed?: boolean};
 }
 
 export const FIXED_TRACK_SOURCE_ID = 'voice-mic';
@@ -188,7 +207,7 @@ export function resolveAdditionalOutput(
 	if (main.toId === busId) return 'bus';
 	if (main.toId === MASTER_IN_ID && main.masterDestination !== 'local-monitor') return 'master';
 	// A saved main route to a hidden bus/destination is preserved
-	// in the profile but sounds nowhere in Gate 2: display OFF.
+	// in the profile but sounds nowhere: display OFF.
 	return 'off';
 }
 
@@ -247,7 +266,7 @@ export function selectMinimalMixer(profile: MixerProfileLike): MinimalMixerSelec
 
 /**
  * Display profile for the strip bank: only the minimal tracks
- * and the routes Gate 2 wires. Edits still land on the saved
+ * and the routes the minimal configuration wires. Edits still land on the saved
  * profile draft (see ensureMinimalMixerEntities), so hidden
  * assignments survive untouched.
  */
