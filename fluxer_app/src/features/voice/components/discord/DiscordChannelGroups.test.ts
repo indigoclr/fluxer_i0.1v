@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import {describe, expect, it} from 'vitest';
-import {groupDiscordChannels, groupUnreadCount, type DiscordChannelLike} from './DiscordChannelGroups';
+import {discordChannelKindLabel, groupDiscordChannels, groupUnreadCount, isDiscordForumLike, type DiscordChannelLike} from './DiscordChannelGroups';
 
 const ch = (
 	id: string,
@@ -59,5 +59,20 @@ describe('groupDiscordChannels (Fluxer channel grouping)', () => {
 		]);
 		expect(groupUnreadCount(groups[1], new Map([['a', 2], ['b', 3], ['v', 4]]))).toBe(9);
 		expect(groupUnreadCount(groups[0], new Map([['a', 2]]))).toBe(0);
+	});
+});
+
+describe('forum/media classification', () => {
+	it('lists forum/media on the text side, never as text/voice', () => {
+		const groups = groupDiscordChannels([
+			ch('v', 'voice', 0), ch('f', 'forum', 2), ch('t', 'text', 1), ch('m', 'media', 3),
+		]);
+		expect(groups[0].channels.map((c) => c.id)).toEqual(['t', 'f', 'm', 'v']);
+		expect(isDiscordForumLike('forum')).toBe(true);
+		expect(isDiscordForumLike('media')).toBe(true);
+		expect(isDiscordForumLike('text')).toBe(false);
+		expect(discordChannelKindLabel({kind: 'forum'})).toBe('フォーラム');
+		expect(discordChannelKindLabel({kind: 'text', channelType: 5})).toBe('アナウンス');
+		expect(discordChannelKindLabel({kind: 'text', channelType: 0})).toBe('テキストチャンネル');
 	});
 });
