@@ -41,6 +41,8 @@ mod config;
 mod dsp;
 mod graph;
 mod vst3;
+#[cfg(target_os = "linux")]
+mod vst3_linux;
 #[cfg(windows)]
 mod vst3_windows;
 
@@ -493,12 +495,17 @@ fn main() {
             println!("{}", crate::capture_windows::list_audio_json());
             return;
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "linux")]
+        {
+            println!("{}", crate::capture::list_audio_json());
+            return;
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
         {
             println!(
                 "{}",
                 serde_json::json!({"capture": [], "render": [], "processes": [],
-                    "error": "audio enumeration is Windows-only in this engine"})
+                    "error": "audio enumeration is unsupported on this platform"})
             );
             return;
         }
@@ -574,7 +581,7 @@ fn serve() {
     events(serde_json::json!({
         "type": "ready",
         "version": env!("CARGO_PKG_VERSION"),
-        "platform": if cfg!(windows) { "windows" } else { "unsupported" },
+        "platform": if cfg!(windows) { "windows" } else if cfg!(target_os = "linux") { "linux" } else { "unsupported" },
     }));
 
     let audio = {
@@ -2842,7 +2849,7 @@ mod editor_slot_tests {
             preload_key("bus-1", "b-ext"),
             (
                 slot_signature(&config.node_slots[0].1[1]),
-                LoadedPlugin { latency_samples: 0 },
+                LoadedPlugin::dummy_for_test(),
             ),
         )]
         .into_iter()
