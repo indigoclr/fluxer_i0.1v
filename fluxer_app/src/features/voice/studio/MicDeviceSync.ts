@@ -176,7 +176,49 @@ let standardMicSyncState: StandardMicSyncState = {unresolved: false, message: nu
  * stays unresolved (explicit no-send + badge) until the
  * standard selection matches the mixer-chosen device.
  */
-let mixerSelectionGuard: {deviceId: string | null; name: string} | null = null;
+let mixerSelectionGuard: {
+	deviceId: string | null;
+	name: string;
+	generation: number;
+	standardDeviceId: string | null;
+} | null = null;
+
+/**
+ * Selection generation: every explicit selection (mixer or
+ * standard) starts a new generation. Async sync work captures
+ * its generation and must not write state, the guard, or the
+ * other side's selection after a newer selection superseded it
+ * — a slow enumerate/list resolving late otherwise rewound the
+ * user's newer choice.
+ */
+let syncGeneration = 0;
+let lastVerifiedAtMs = 0;
+let lastVerifiedDeviceId: string | null = null;
+
+function beginSelectionGeneration(): number {
+	syncGeneration += 1;
+	lastVerifiedAtMs = 0;
+	lastVerifiedDeviceId = null;
+	return syncGeneration;
+}
+
+function isCurrentGeneration(generation: number): boolean {
+	return generation === syncGeneration;
+}
+
+/**
+ * Standard-side explicit change: the user picked a device in
+ * standard settings, so any older mixer guard is superseded.
+ * Without this the guard blocked the standard choice forever
+ * (explicit no-send) until the mixer device was re-picked.
+ * Settings handlers call this before verify; verify also
+ * detects a changed standard id on its own (below) for entry
+ * points that do not.
+ */
+export function noteStandardMicExplicitChange(): void {
+	beginSelectionGeneration();
+	mixerSelectionGuard = null;
+}
 
 export function getMixerSelectionGuard(): {deviceId: string | null; name: string} | null {
 	return mixerSelectionGuard;
@@ -224,8 +266,12 @@ async function listWasapiCaptureDevices(api: StudioMicBridge): Promise<Array<Nam
 		.map((entry) => ({id: entry.id as string, name: entry.name as string}));
 }
 
-export async function syncStandardMicToStudio(label: string): Promise<MicNameMatch | null> {
+export async function syncStandardMicToStudio(
+	label: string,
+	generation: number = syncGeneration,
+): Promise<MicNameMatch | null> {
 	const api = studioMicBridge();
+	if (!isCurrentGeneration(generation)) return null;
 	if (api == null || label.trim() === '') {
 		// Failure is never "resolved": explicit unresolved.
 		lastVerifiedAtMs = 0;
@@ -241,12 +287,14 @@ export async function syncStandardMicToStudio(label: string): Promise<MicNameMat
 	}
 	try {
 		const capture = await listWasapiCaptureDevices(api);
+		if (!isCurrentGeneration(generation)) return null;
 		const match = matchDeviceByName(label, capture);
 		if (match.kind !== 'unique') {
 			setStandardMicSyncState({unresolved: true, message: unresolvedMicBadge(label, match)});
 			return match;
 		}
 		const raw = (await api.getProfile()) as {profile?: Record<string, unknown>} | Record<string, unknown>;
+		if (!isCurrentGeneration(generation)) return null;
 		const profile = ((raw as {profile?: unknown}).profile ?? raw) as Record<string, unknown>;
 		const currentSources = Array.isArray(profile.sources) ? profile.sources : [];
 		const currentFixed = currentSources.find((source) => {
@@ -282,6 +330,7 @@ export async function syncStandardMicToStudio(label: string): Promise<MicNameMat
 			voiceFx: {inputDeviceId: match.device.id},
 			sources: nextSources,
 		};
+		if (!isCurrentGeneration(generation)) return null;
 		if (typeof api.updateProfile === 'function') {
 			await api.updateProfile({patch, baseRevision: profile.revision ?? 0});
 		} else {
@@ -291,9 +340,11 @@ export async function syncStandardMicToStudio(label: string): Promise<MicNameMat
 				sources: nextSources,
 			});
 		}
+		if (!isCurrentGeneration(generation)) return null;
 		setStandardMicSyncState({unresolved: false, message: null});
 		return match;
 	} catch (error) {
+		if (!isCurrentGeneration(generation)) return null;
 		lastVerifiedAtMs = 0;
 		lastVerifiedDeviceId = null;
 		setStandardMicSyncState({
@@ -304,9 +355,6 @@ export async function syncStandardMicToStudio(label: string): Promise<MicNameMat
 	}
 }
 
-let lastVerifiedAtMs = 0;
-let lastVerifiedDeviceId: string | null = null;
-
 /**
  * Verify (and if needed sync) the standard input device before
  * the fixed track sends. Cached for 5 s per selected device so
@@ -314,6 +362,7 @@ let lastVerifiedDeviceId: string | null = null;
  * echo; a device change always re-verifies immediately.
  */
 export async function verifyStandardMicSync(): Promise<StandardMicSyncState> {
+	const generation = syncGeneration;
 	const api = studioMicBridge();
 	if (api == null) {
 		setStandardMicSyncState({
@@ -324,7 +373,19 @@ export async function verifyStandardMicSync(): Promise<StandardMicSyncState> {
 	}
 	try {
 		const {default: VoiceSettings} = await import('@app/features/voice/state/VoiceSettings');
+		if (!isCurrentGeneration(generation)) return standardMicSyncState;
 		const selectedId = VoiceSettings.inputDeviceId;
+		// A standard id different from the one current when the
+		// guard was set is an explicit standard-side change: it
+		// supersedes the old mixer guard instead of being
+		// blocked by it forever.
+		if (
+			mixerSelectionGuard != null &&
+			mixerSelectionGuard.standardDeviceId != null &&
+			selectedId !== mixerSelectionGuard.standardDeviceId
+		) {
+			mixerSelectionGuard = null;
+		}
 		const now = Date.now();
 		if (
 			mixerSelectionGuard == null &&
@@ -344,6 +405,7 @@ export async function verifyStandardMicSync(): Promise<StandardMicSyncState> {
 			return standardMicSyncState;
 		}
 		const devices = await navigator.mediaDevices.enumerateDevices();
+		if (!isCurrentGeneration(generation)) return standardMicSyncState;
 		const inputs = devices.filter((device) => device.kind === 'audioinput');
 		// Mirror the settings UI's effective-device display: a
 		// stale stored id is shown as the default-route device,
@@ -377,6 +439,7 @@ export async function verifyStandardMicSync(): Promise<StandardMicSyncState> {
 			let sameDevice = deviceNamesMatch(label, guard.name);
 			if (guard.deviceId != null) {
 				const resolved = matchDeviceByName(label, await listWasapiCaptureDevices(api));
+				if (!isCurrentGeneration(generation)) return standardMicSyncState;
 				sameDevice = resolved.kind === 'unique' && resolved.device.id === guard.deviceId;
 			}
 			if (!sameDevice) {
@@ -389,7 +452,8 @@ export async function verifyStandardMicSync(): Promise<StandardMicSyncState> {
 				return standardMicSyncState;
 			}
 		}
-		const match = await syncStandardMicToStudio(label);
+		const match = await syncStandardMicToStudio(label, generation);
+		if (!isCurrentGeneration(generation)) return standardMicSyncState;
 		if (
 			mixerSelectionGuard != null &&
 			match?.kind === 'unique' &&
@@ -415,6 +479,7 @@ export async function verifyStandardMicSync(): Promise<StandardMicSyncState> {
 		}
 		return standardMicSyncState;
 	} catch (error) {
+		if (!isCurrentGeneration(generation)) return standardMicSyncState;
 		lastVerifiedAtMs = 0;
 		lastVerifiedDeviceId = null;
 		setStandardMicSyncState({
@@ -434,10 +499,20 @@ export async function syncStudioMicToStandard(
 	name: string,
 	deviceId: string | null = null,
 ): Promise<MicNameMatch | null> {
+	const generation = beginSelectionGeneration();
+	let standardDeviceId: string | null = null;
+	try {
+		const {default: VoiceSettings} = await import('@app/features/voice/state/VoiceSettings');
+		standardDeviceId = VoiceSettings.inputDeviceId;
+	} catch {
+		// Guard still works via noteStandardMicExplicitChange.
+	}
+	if (!isCurrentGeneration(generation)) return null;
 	const fail = (message: string): null => {
+		if (!isCurrentGeneration(generation)) return null;
 		// Guard the mixer selection against silent revert and
 		// surface unresolved + badge instead of "resolved".
-		mixerSelectionGuard = {deviceId, name};
+		mixerSelectionGuard = {deviceId, name, generation, standardDeviceId};
 		lastVerifiedAtMs = 0;
 		lastVerifiedDeviceId = null;
 		setStandardMicSyncState({unresolved: true, message});
@@ -453,12 +528,13 @@ export async function syncStudioMicToStandard(
 	}
 	try {
 		const devices = await navigator.mediaDevices.enumerateDevices();
+		if (!isCurrentGeneration(generation)) return null;
 		const inputs = devices
 			.filter((device) => device.kind === 'audioinput' && device.label !== '')
 			.map((device) => ({id: device.deviceId, name: device.label, groupId: device.groupId}));
 		const match = matchDeviceByName(name, inputs);
 		if (match.kind !== 'unique') {
-			mixerSelectionGuard = {deviceId, name};
+			mixerSelectionGuard = {deviceId, name, generation, standardDeviceId};
 			lastVerifiedAtMs = 0;
 			lastVerifiedDeviceId = null;
 			setStandardMicSyncState({
@@ -471,6 +547,7 @@ export async function syncStudioMicToStandard(
 			return match;
 		}
 		const commands = await import('@app/features/voice/commands/VoiceSettingsCommands');
+		if (!isCurrentGeneration(generation)) return null;
 		commands.update({inputDeviceId: match.device.id});
 		mixerSelectionGuard = null;
 		lastVerifiedAtMs = 0;
@@ -491,13 +568,16 @@ export async function syncStudioMicToStandard(
  * silently revert the none selection.
  */
 export async function syncStudioMicNoneToStandard(): Promise<void> {
+	const generation = beginSelectionGeneration();
 	mixerSelectionGuard = null;
 	lastVerifiedAtMs = 0;
 	lastVerifiedDeviceId = null;
 	try {
 		const commands = await import('@app/features/voice/commands/VoiceSettingsCommands');
+		if (!isCurrentGeneration(generation)) return;
 		commands.update({inputDeviceId: 'default'});
 	} catch (error) {
+		if (!isCurrentGeneration(generation)) return;
 		setStandardMicSyncState({
 			unresolved: true,
 			message: `既定マイクへの同期に失敗しました: ${error instanceof Error ? error.message : String(error)}。送信は停止しています。`,
