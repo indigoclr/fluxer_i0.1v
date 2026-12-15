@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+import {STEREO_BUS_DISPLAY_NAME} from '@fluxer/desktop_ipc/src/DesktopLabels';
 import {VOICE_SEND_GATE} from './Gate';
 import {canonicalCaptureSelection} from './WindowsAudio';
 import {
@@ -129,17 +130,22 @@ export const RESERVED_BUS_IDS = new Set([
  * The one stereo Bus, mirroring the engine selection: first
  * saved bus whose id is not reserved and not the additional
  * input's id; synthesized bus-1 (bus-2 when the additional
- * input already owns bus-1) when none qualifies.
+ * input already owns bus-1) when none qualifies. The runtime
+ * copy always carries the unified display name
+ * (STEREO_BUS_DISPLAY_NAME, shared with the frontend) so the
+ * engine, logs and diagnostics use the same Bus1 notation as
+ * the mixer display. The saved profile's bus name and id are
+ * preserved untouched.
  */
 export function selectStereoBus(
 	buses: ReadonlyArray<StereoBus>,
 	additionalId: string,
 ): StereoBus {
 	const saved = buses.find((bus) => !RESERVED_BUS_IDS.has(bus.id) && bus.id !== additionalId);
-	if (saved != null) return saved;
+	if (saved != null) return {...saved, name: STEREO_BUS_DISPLAY_NAME};
 	return {
 		id: additionalId === STEREO_BUS_ID ? 'bus-2' : STEREO_BUS_ID,
-		name: 'Bus1',
+		name: STEREO_BUS_DISPLAY_NAME,
 		gainDb: 0,
 		muted: false,
 		solo: false,
@@ -316,13 +322,22 @@ export function projectRuntimeProfile(
 	// graph matches the displayed strips before any edit
 	// materializes them into the saved profile.
 	const savedAdditional = findAdditionalInputSource(profile);
-	const canonicalAdditional = canonicalCaptureSelection({
-		inputKind: savedAdditional?.inputKind ?? 'wasapi-loopback',
-		inputGroup: savedAdditional?.inputGroup ?? 'render-loopback',
-		targetProcessId: savedAdditional?.targetProcessId ?? null,
-		name: savedAdditional?.name ?? null,
-		deviceName: savedAdditional?.deviceName ?? null,
-	});
+	// Unassigned additional input (no device, no target app)
+	// stays unassigned: inventing a render-loopback selection
+	// made the engine capture the default output from the
+	// start. Canonical kind+group only for a real selection.
+	const additionalAssigned =
+		(savedAdditional?.deviceId != null && savedAdditional.deviceId !== '') ||
+		savedAdditional?.targetProcessId != null;
+	const canonicalAdditional = additionalAssigned
+		? canonicalCaptureSelection({
+				inputKind: savedAdditional?.inputKind ?? null,
+				inputGroup: savedAdditional?.inputGroup ?? null,
+				targetProcessId: savedAdditional?.targetProcessId ?? null,
+				name: savedAdditional?.name ?? null,
+				deviceName: savedAdditional?.deviceName ?? null,
+			})
+		: null;
 	const additionalSource: StudioSource = {
 		...(savedAdditional ?? {
 			id: ADDITIONAL_INPUT_ID,
@@ -331,8 +346,7 @@ export function projectRuntimeProfile(
 			enabled: true,
 			deviceId: null,
 			channelPairStart: 0,
-			inputKind: 'wasapi-loopback' as const,
-			inputGroup: 'render-loopback' as const,
+			// Unassigned (see above): no kind/group invented.
 			targetProcessId: null,
 			targetProcessName: null,
 			deviceName: null,
@@ -348,8 +362,10 @@ export function projectRuntimeProfile(
 		// Canonical kind+group pair so the engine opens the
 		// displayed capture (group-only process, capture-group
 		// legacy kind) instead of guessing from one half.
-		inputKind: canonicalAdditional.inputKind,
-		inputGroup: canonicalAdditional.inputGroup,
+		// Unassigned carries neither: the engine captures
+		// nothing until the user selects an input.
+		inputKind: canonicalAdditional?.inputKind,
+		inputGroup: canonicalAdditional?.inputGroup,
 		// With a PID, same-output suppression is PID-only: the
 		// saved exe name must not suppress another instance of
 		// the same app. Name-only saves keep name matching.
