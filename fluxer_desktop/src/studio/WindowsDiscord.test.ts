@@ -9,7 +9,7 @@ import {
 } from './DiscordSetup';
 import {defaultStudioProfile} from './Types';
 import {migrateStudioProfile} from './ProfileStore';
-import {classifyWindowsEndpoint, isLikelyDawProcessName, rankShareInputEndpoints} from './WindowsAudio';
+import {canonicalCaptureSelection, classifyWindowsEndpoint, isLikelyDawProcessName, rankShareInputEndpoints} from './WindowsAudio';
 
 describe('Windows endpoint classification', () => {
 	it('ranks ASIO loopback first and virtual cable last (unsupported)', () => {
@@ -42,6 +42,30 @@ describe('Windows endpoint classification', () => {
 		for (const name of ['Alive.exe', 'Logical.exe', 'Reasonable.exe', 'Observer.exe', 'LiveWallpaper.exe', 'ResolveDNS.exe']) {
 			expect(isLikelyDawProcessName(name), name).toBe(false);
 		}
+	});
+
+	it('canonicalizes legacy kind/group pairs (group wins, missing half inferred)', () => {
+		// Capture endpoint mislabeled wasapi-loopback: never render.
+		expect(canonicalCaptureSelection({inputKind: 'wasapi-loopback', inputGroup: 'capture'}))
+			.toEqual({inputKind: 'hardware-loopback', inputGroup: 'capture'});
+		// Group-only process save opens as process loopback.
+		expect(canonicalCaptureSelection({inputGroup: 'process-loopback', targetProcessId: 42}))
+			.toEqual({inputKind: 'wasapi-process-loopback', inputGroup: 'process-loopback'});
+		// Kind-only render stays render; name-marked capture does not.
+		expect(canonicalCaptureSelection({inputKind: 'wasapi-loopback', name: 'Speakers'}))
+			.toEqual({inputKind: 'wasapi-loopback', inputGroup: 'render-loopback'});
+		expect(canonicalCaptureSelection({inputKind: 'wasapi-loopback', name: 'Stereo Mix (Realtek)'}))
+			.toEqual({inputKind: 'hardware-loopback', inputGroup: 'capture'});
+		expect(canonicalCaptureSelection({inputKind: 'wasapi-loopback', deviceName: 'Loopback 1-2'}))
+			.toEqual({inputKind: 'hardware-loopback', inputGroup: 'capture'});
+	});
+
+	it('multichannel capture endpoint is an IF pair candidate; mic name is not', () => {
+		const multi = classifyWindowsEndpoint({id: 'm', name: 'Analog In (USB Audio)', channels: 8});
+		expect(multi.inputKind).toBe('hardware-loopback');
+		expect(multi.kind).toBe('wasapi-loopback');
+		const mic = classifyWindowsEndpoint({id: 'mic', name: 'Microphone Array', channels: 4});
+		expect(mic.kind).toBe('microphone');
 	});
 
 	it('classifies Focusrite loopback as ASIO loopback', () => {
