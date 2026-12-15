@@ -117,6 +117,7 @@ export const useMicTest = (settings: MicTestSettings) => {
 		peakLevelRef.current = 0;
 		testingRef.current = false;
 		setIsTesting(false);
+		setSendUnavailable(false);
 		setLevel(0);
 		setPeakLevel(0);
 	}, []);
