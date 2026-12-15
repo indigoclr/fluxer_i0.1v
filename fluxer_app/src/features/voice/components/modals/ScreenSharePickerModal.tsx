@@ -1333,9 +1333,14 @@ const ScreenSharePickerModalLoadedContent = observer(
 						const isOwnWindow = selectedSource?.isOwnWindow === true;
 					// Full screen/window/app share is not region capture; the
 					// Studio tab is the region entry and sets the flag itself.
-					await patchStudioShareProfile((profile) => {
+					const regionCleared = await patchStudioShareProfile((profile) => {
 						if (profile.settings) profile.settings.screenShareRegionEnabled = false;
 					}).catch(() => false);
+					if (!regionCleared) {
+						// Never start a possibly-cropped ordinary share.
+						setDeviceSelectionError('範囲共有フラグを解除できませんでした。もう一度お試しください。');
+						return;
+					}
 						let includeAudio: boolean | undefined;
 						if (platform === 'win32' || platform === 'darwin' || platform === 'linux') {
 							const captureScope = activeTab === 'apps' ? 'process' : 'system';
@@ -1567,12 +1572,11 @@ const ScreenSharePickerModalLoadedContent = observer(
 			}
 			const regionAudio = planRegionShareAudio(studioProfile?.settings, regionAudioArmed);
 			const previousAudioShareEnabled = studioProfile?.settings?.audioShareEnabled === true;
-			const previousRegionEnabled = studioProfile?.settings?.screenShareRegionEnabled === true;
 			restoreShareFlags = async () => {
 				await patchStudioShareProfile((profile) => {
 					if (!profile.settings) return;
 					profile.settings.audioShareEnabled = previousAudioShareEnabled;
-					profile.settings.screenShareRegionEnabled = previousRegionEnabled;
+					profile.settings.screenShareRegionEnabled = false;
 				}).catch(() => false);
 			};
 			const patched = await patchStudioShareProfile((profile) => {
