@@ -954,7 +954,8 @@ fn spawn_preload(
 }
 
 /// Attach one freshly loaded instance to its chain slot.
-/// Returns false (instance dropped) when the slot vanished,
+/// Returns false (instance retired off the audio loop) when
+/// the slot vanished,
 /// was re-pointed at another plug-in during the load, or
 /// already has an instance.
 fn attach_preloaded(
@@ -976,6 +977,10 @@ fn attach_preloaded(
             slot.slot_id == slot_id && slot.signature == signature && slot.plugin.is_none()
         })
     }) else {
+        // Stale instance: its Drop waits on the plug-in
+        // UI/editor thread, so retire it off this audio loop
+        // instead of stalling every track on teardown.
+        vst3::retire_plugin(plugin);
         return false;
     };
     slot.plugin = Some(plugin);
@@ -1104,7 +1109,12 @@ fn audio_loop(
     let mut fixed_stall = CaptureStallTracker::new();
     // Additional-input frame-arrival proof, same tracker and
     // deadlines as the fixed track (start grace 2.5 s, frame
-    // absence 1.5 s). It applies only while the additional
+    // absence 1.5 s). A named capture error/retry (Windows
+    // device invalidation, exclusive contention: classified
+    // error emitted, backoff capped at 5 s) freezes the
+    // deadline instead of faulting over that error; the next
+    // opening attempt gets the full start grace. It applies
+    // only while the additional
     // capture is an endpoint: a monitor / app-output selection
     // may legitimately deliver no packets while idle
     // (empty-but-valid), so frame absence there is silence,
@@ -1544,7 +1554,15 @@ fn audio_loop(
                     if let Some(plugin) = slot.plugin.as_mut() {
                         plugin.request_state_capture();
                     }
-                    slot.plugin = None;
+                    // Retire off the audio loop: Drop waits for
+                    // the plug-in UI thread ack (bounded 3 s)
+                    // and must not stall the call. The slot is
+                    // already out of processing and its track
+                    // stays silent until the fresh instance
+                    // attaches (never dry).
+                    if let Some(plugin) = slot.plugin.take() {
+                        vst3::retire_plugin(plugin);
+                    }
                     slot.failed = false;
                     slot.loading = true;
                     slot.process_failures = 0;
@@ -1640,6 +1658,12 @@ fn audio_loop(
                     }
                     _ => {}
                 }
+            }
+            if request.action == "close-editor" {
+                // Cancel a still-loading pending open too: the
+                // close is the latest intent, so the editor
+                // must not pop up when the load lands.
+                pending_editors.retain(|pending| pending != &slot_id);
             }
             if request.action == "close-editor" || request.action == "editor-always-on-top" {
                 for slot in all_chain_slots_mut(&mut chain, &mut node_chains) {
@@ -1741,11 +1765,21 @@ fn audio_loop(
                     }
                     match slot.plugin.as_mut() {
                     Some(plugin) => {
-                        // Breadcrumb before vendor GUI creation.
-                        events(serde_json::json!({
-                            "type": "editor-opening", "slotId": slot_id,
-                        }));
-                        if let Err(error) = plugin.open_editor(request.always_on_top, request.position) {
+                        // Breadcrumb only when a fresh creation
+                        // actually queues: a repeat open coalesced
+                        // into the in-flight creation must not
+                        // re-arm Electron's creation deadline (the
+                        // UI/editor thread emits editor-opening at
+                        // creation start), and a focus request is
+                        // not a creation.
+                        match plugin.open_editor(request.always_on_top, request.position) {
+                            Ok(crate::vst3::EditorOpenOutcome::Queued) => {
+                                events(serde_json::json!({
+                                    "type": "editor-opening", "slotId": slot_id,
+                                }));
+                            }
+                            Ok(_) => {}
+                            Err(error) => {
                             // A `stage=<name>: ` prefix in the
                             // error names the failure stage
                             // (e.g. editor-open-timeout on a retry
@@ -1760,12 +1794,13 @@ fn audio_loop(
                                 }
                                 _ => ("ui-thread".to_string(), error),
                             };
-                            events(serde_json::json!({
-                                "type": "editor-failed",
-                                "slotId": slot_id,
-                                "stage": stage,
-                                "message": format!("editor failed (stage={stage}): {detail}"),
-                            }));
+                                events(serde_json::json!({
+                                    "type": "editor-failed",
+                                    "slotId": slot_id,
+                                    "stage": stage,
+                                    "message": format!("editor failed (stage={stage}): {detail}"),
+                                }));
+                            }
                         }
                     }
                     None => {
@@ -1954,7 +1989,7 @@ fn audio_loop(
             voice_needed && !captures.mic.as_ref().is_some_and(|handle| handle.started());
         let fixed_frames = mic_ring.frames_pushed();
         if voice_needed && !fixed_capture_missing {
-            fixed_stall.observe(now_ms, fixed_frames, true);
+            fixed_stall.observe(now_ms, fixed_frames, true, mic_ring.activity());
         } else {
             fixed_stall.reset();
         }
@@ -2017,13 +2052,16 @@ fn audio_loop(
         });
         let additional_capture_frames =
             additional_entry.map(|(_, _, ring, _)| ring.frames_pushed()).unwrap_or(0);
+        let additional_capture_activity = additional_entry
+            .map(|(_, _, ring, _)| ring.activity())
+            .unwrap_or(capture::CaptureActivity::Opening);
         let additional_stall_applies = mixer_inputs_needed
             && additional_entry.is_some_and(|(_, handle, _, frame_absence_is_fault)| {
                 *frame_absence_is_fault
                     && handle.as_ref().is_some_and(|handle| handle.started())
             });
         if additional_stall_applies {
-            additional_stall.observe(now_ms, additional_capture_frames, true);
+            additional_stall.observe(now_ms, additional_capture_frames, true, additional_capture_activity);
         } else {
             additional_stall.reset();
         }
@@ -2806,7 +2844,10 @@ fn audio_loop(
         }
     }
     captures.stop_all();
-    // Dropping chain unloads plugins before exit.
+    // Dropping chain unloads plugins before exit. This is
+    // the one synchronous drop left: the audio loop is
+    // ending, so the bounded shutdown wait cannot stall a
+    // call, and unload state capture completes before exit.
     drop(chain);
     drop(node_chains);
 }
@@ -2976,6 +3017,24 @@ fn audio_share_capture_kind(config: &EngineConfig, events: &EventSink) -> Option
 /// Everything else in `old` is dropped here. Total chain latency
 /// is recalculated and reported by the caller after every rebuild
 /// (built-ins contribute 0).
+/// Retire every VST3 instance in discarded chain slots off
+/// the audio loop (built-in processors drop inline; they are
+/// plain DSP state). A discarded instance's Drop waits on
+/// its plug-in UI/editor thread, so dropping it here -- a
+/// rebuild removing/re-pointing slots, idle unload, a node
+/// chain vanishing -- would stall all tracks and the call
+/// for seconds per instance when a vendor GUI is hung or an
+/// authorization popup is up. The slots are already out of
+/// the live chain, so their tracks are silent (never dry)
+/// while teardown finishes on the retirement thread.
+fn retire_chain_slots(slots: Vec<ChainSlot>) {
+    for mut slot in slots {
+        if let Some(plugin) = slot.plugin.take() {
+            vst3::retire_plugin(plugin);
+        }
+    }
+}
+
 fn rebuild_chain(
     config: &EngineConfig,
     slots: &[config::SlotConfig],
@@ -2993,7 +3052,9 @@ fn rebuild_chain(
     if !active && editor_only.is_none_or(|ids| ids.is_empty()) {
         // Idle: every slot bypassed, VST3 unloaded and built-in
         // processors dropped (memory returned, zero idle cost).
-        drop(old);
+        // Instances retire off the audio loop (Drop waits on
+        // the plug-in UI thread; see retire_chain_slots).
+        retire_chain_slots(old);
         return slots
             .iter()
             .take(capacity)
@@ -3022,7 +3083,7 @@ fn rebuild_chain(
             })
             .collect();
     }
-    slots
+    let rebuilt: Vec<ChainSlot> = slots
         .iter()
         .take(capacity)
         .map(|slot| {
@@ -3118,9 +3179,14 @@ fn rebuild_chain(
                 .or_else(|| match preloaded.remove(&preload_key(chain_key, &slot.id)) {
                     // Signature must match the slot's current
                     // path|classId; a stale preload for a re-pointed
-                    // slot is dropped, never attached.
+                    // slot is retired off the audio loop, never
+                    // attached and never dropped here.
                     Some((signature, plugin)) if signature == base.signature => Some(plugin),
-                    _ => None,
+                    Some((_, plugin)) => {
+                        vst3::retire_plugin(plugin);
+                        None
+                    }
+                    None => None,
                 });
             if let Some(plugin) = reused {
                 return ChainSlot { bypassed: slot.bypassed, configured_bypassed: slot.bypassed, plugin: Some(plugin), ..base };
@@ -3139,7 +3205,12 @@ fn rebuild_chain(
                 ..base
             }
         })
-        .collect()
+        .collect();
+    // Whatever was not reused (removed / re-pointed /
+    // deactivated slots) retires off the audio loop instead
+    // of dropping here at the end of the rebuild.
+    retire_chain_slots(old);
+    rebuilt
 }
 
 
@@ -3265,6 +3336,11 @@ fn rebuild_all_chains(
                 preloaded,
             ),
         );
+    }
+    // Node chains whose node vanished from the config retire
+    // off the audio loop like any discarded slot.
+    for (_, slots) in node_chains {
+        retire_chain_slots(slots);
     }
     (chain, rebuilt_nodes)
 }
