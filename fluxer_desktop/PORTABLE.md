@@ -86,3 +86,18 @@ your PC"); choose "More info" → "Run anyway" only for builds whose
 SHA-256 you verified against the published checksum. Signing via
 Azure Trusted Signing can be added in CI later without changing the
 portable layout.
+
+## Linux audio requirements
+
+Linux capture uses PipeWire (through its PulseAudio compatibility
+layer) or PulseAudio. `libpulse-simple.so.0` is loaded at runtime and
+is not bundled; on a system without PipeWire-Pulse/PulseAudio the app
+still starts and capture reports an explicit error instead of failing
+silently. Install `pipewire-pulse` (or PulseAudio) for microphone,
+monitor-loopback and audio-share capture. Per-application capture
+additionally needs the PipeWire tools `pw-record` and `pw-dump`, and
+device enumeration uses `pactl` when present. VST3 editors attach to
+an X11 window, so on Wayland they need XWayland (`DISPLAY` set);
+audio processing works without an editor. Drag-region share is not
+offered on Wayland (the portal owns source selection); use the
+system picker for screen/window share there.
