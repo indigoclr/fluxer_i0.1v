@@ -162,7 +162,29 @@ const USE_THE_OPERATING_SYSTEM_S_WINDOW_CHROME_DESCRIPTOR = msg({
 	comment: 'Settings search entry description. One-line summary of what the settings search entry controls.',
 });
 
+const CLEAR_CACHED_IMAGES_DESCRIPTOR = msg({
+	message: 'Clear cached images and emoji',
+	comment: 'Settings search entry label. Names the settings search entry in the settings UI.',
+});
+const CACHE_DESCRIPTOR = msg({
+	message: 'Cache',
+	comment: 'Settings search synonym. Used to match this term when the user types it in the settings search bar.',
+});
+const CLEAR_CACHE_DESCRIPTION_DESCRIPTOR = msg({
+	message: 'Delete re-downloadable cached images and emoji. Sign-in and settings are kept.',
+	comment: 'Settings search entry description. One-line summary of what the settings search entry controls.',
+});
+
 export const desktopSettingsIndex: Array<SearchableSettingDescriptor> = [
+	{
+		id: 'desktop-clear-http-cache',
+		tabType: 'desktop_settings',
+		label: CLEAR_CACHED_IMAGES_DESCRIPTOR,
+		keywords: [CACHE_DESCRIPTOR],
+		description: CLEAR_CACHE_DESCRIPTION_DESCRIPTOR,
+		tags: ['desktop'],
+		isVisible: () => isDesktop() && getElectronAPI()?.clearDesktopHttpCache != null,
+	},
 	{
 		id: 'advanced-hardware-acceleration',
 		tabType: 'desktop_settings',
