@@ -204,8 +204,8 @@ interface EngineStatus {
 		tickLateMs?: number;
 		captureRingMs?: number;
 	} | null;
-	silenceWarning: {source: string; silent: boolean; message: string} | null;
-	silenceWarnings?: Array<{source: string; silent: boolean; message: string}>;
+	silenceWarning: {source: string; silent: boolean; message: string; kind?: string} | null;
+	silenceWarnings?: Array<{source: string; silent: boolean; message: string; kind?: string}>;
 	slotFaults?: Array<{slotId: string; reason: string}>;
 	loadingSlotIds?: Array<string>;
 	latency: {
@@ -896,7 +896,7 @@ function StudioMixerPanel() {
 					next.running, next.ready, next.version, next.restartCount,
 					next.desiredRunning, next.stopReason, next.monitorMode,
 					next.lastError, next.silenceWarning?.silent, next.silenceWarning?.message,
-					(next.silenceWarnings ?? []).map((w) => `${w.source}:${w.message}`).join(','),
+					(next.silenceWarnings ?? []).map((w) => `${w.source}:${w.kind ?? ''}:${w.message}`).join(','),
 					(next.slotFaults ?? []).map((f) => `${f.slotId}:${f.reason}`).join(','),
 					(next.loadingSlotIds ?? []).join(','),
 					next.latency == null ? '' : [next.latency.path?.estimatedLiveMs ?? next.latency.totalMs, next.latency.totalMs, next.latency.path?.compensationMs ?? 0, next.levels?.captureRingMs ?? -1, next.levels?.tickLateMs ?? -1].map((v) => Math.round(v * 10)).join(','),
@@ -1095,7 +1095,11 @@ function StudioMixerPanel() {
 		// Every simultaneous silence warning shows; none hides another.
 		...((status?.silenceWarnings ?? (status?.silenceWarning ? [status.silenceWarning] : []))
 			.filter((warning) => warning.silent)
-			.map((warning) => `無音です。入力を確認してください。${warning.message}`)),
+			.map((warning) =>
+				warning.kind === 'capture-stalled'
+					? `キャプチャ停滞。${warning.message}`
+					: `無音です。入力を確認してください。${warning.message}`,
+			)),
 		...(status?.fixedInputError ? [`入力デバイスから音声を取得できません（無送信）。${status.fixedInputError}`] : []),
 		...(status?.lastError ? [`エンジン警告。設定＞スタジオで状態を確認してください。${status.lastError}`] : []),
 		...(shareDirectState.mode === 'failed'
@@ -1328,6 +1332,9 @@ function StudioMixerPanel() {
 						engineRunning={status == null ? null : status.running}
 						silenceSources={(status?.silenceWarnings ?? (status?.silenceWarning ? [status.silenceWarning] : []))
 						.filter((warning) => warning.silent)
+						.map((warning) => warning.source)}
+						captureStallSources={(status?.silenceWarnings ?? (status?.silenceWarning ? [status.silenceWarning] : []))
+						.filter((warning) => warning.silent && warning.kind === 'capture-stalled')
 						.map((warning) => warning.source)}
 						latency={status?.latency == null && (status?.slotFaults?.length ?? 0) === 0 && (status?.loadingSlotIds?.length ?? 0) === 0 ? null : {
 							estimatedMs: status?.latency?.path?.estimatedLiveMs ?? status?.latency?.totalMs ?? null,
