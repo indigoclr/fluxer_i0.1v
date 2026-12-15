@@ -128,8 +128,10 @@ const VoiceAudioDeviceSubmenu: React.FC<VoiceAudioDeviceSubmenuProps> = observer
 		: i18n._(DEFAULT_3_DESCRIPTOR);
 	const selectDevice = (deviceId: string): void => {
 		if (isInput) {
+			// Provisional guard before the settings write (see
+			// noteStandardMicExplicitChange).
+			noteStandardMicExplicitChange(deviceId);
 			VoiceSettingsCommands.update({inputDeviceId: deviceId});
-			noteStandardMicExplicitChange();
 			// Keep the studio (WASAPI) mic in sync by name; ambiguous
 			// same-name devices are left unchanged (badge in settings).
 			void verifyStandardMicSync().catch(() => undefined);
