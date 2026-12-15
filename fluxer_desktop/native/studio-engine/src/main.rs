@@ -423,15 +423,15 @@ fn apply_master_out_gate_for_send(
     );
 }
 
-/// Mono voice: duplicate the selected input channel to L/R before
-/// preamp/inserts/pan, so a mic on one interface channel is never
-/// left-only in call/Discord/mic-test. Channel 2 = stereo as-is.
-fn duplicate_mono_voice_channel(block: &mut [f32], channel: u8) {
-    if channel > 1 {
-        return;
-    }
+/// Fixed-track entry: centre-monoize before preamp/inserts/pan.
+/// A mono capture arrives duplicated (L == R) and keeps its level;
+/// a stereo or one-sided input is averaged and placed equally on
+/// L/R, so the fixed track is never left-only and a stereo image
+/// cannot leak past the mono track. (L + R) / 2 cannot clip a
+/// full-scale input.
+fn centre_monoize_fixed_track(block: &mut [f32]) {
     for frame in block.chunks_exact_mut(2) {
-        let value = frame[channel as usize];
+        let value = (frame[0] + frame[1]) * 0.5;
         frame[0] = value;
         frame[1] = value;
     }
@@ -1549,19 +1549,21 @@ fn audio_loop(
             let block = &mut voice_block;
             block.fill(0.0);
             mic_ring.pull(block);
-            duplicate_mono_voice_channel(block, config.settings.voice_input_channel);
-            // Display-only metering: skip peak/clip computation
-            // while no meter is on screen. Capture, preamp, chain
-            // and routing below run exactly as before.
+            centre_monoize_fixed_track(block);
+            apply_preamp(block, config.voice_strip.preamp_percent);
+            // Voice chain output is always fully wet (Dry/Wet removed).
             let meters_visible = activity.meters_visible;
+            process_chain(&mut chain, block, meters_visible, &events);
+            // Display-only metering after centre-monoize + preamp +
+            // chain: the strip meter adds fader/mute in the UI, so
+            // measuring before the preamp would make the displayed
+            // input preamp invisible on the meter. Skip peak/clip
+            // computation while no meter is on screen.
             let (src_left, src_right, src_clip) = if meters_visible {
                 (peak_db_channel(block, 0), peak_db_channel(block, 1), clipped(block))
             } else {
                 (-120.0, -120.0, false)
             };
-            apply_preamp(block, config.voice_strip.preamp_percent);
-            // Voice chain output is always fully wet (Dry/Wet removed).
-            process_chain(&mut chain, block, meters_visible, &events);
             let routed = config.routes.iter().any(|r| r.enabled && !r.muted && r.from_id == "voice-mic");
             if meters_visible {
                 source_levels.push((
@@ -2970,16 +2972,22 @@ mod editor_slot_tests {
     }
 
     #[test]
-    fn mono_voice_channel_is_duplicated_to_both_sides() {
+    fn fixed_track_entry_centre_monoizes_every_input_shape() {
+        // Mono capture arrives duplicated and keeps its level.
+        let mut mono = vec![0.5, 0.5, -0.25, -0.25];
+        centre_monoize_fixed_track(&mut mono);
+        assert_eq!(mono, vec![0.5, 0.5, -0.25, -0.25]);
+        // One-sided inputs land equally on L/R (never left-only).
         let mut left_only = vec![0.5, 0.0, -0.25, 0.0];
-        duplicate_mono_voice_channel(&mut left_only, 0);
-        assert_eq!(left_only, vec![0.5, 0.5, -0.25, -0.25]);
+        centre_monoize_fixed_track(&mut left_only);
+        assert_eq!(left_only, vec![0.25, 0.25, -0.125, -0.125]);
         let mut right_only = vec![0.0, 0.5, 0.0, -0.25];
-        duplicate_mono_voice_channel(&mut right_only, 1);
-        assert_eq!(right_only, vec![0.5, 0.5, -0.25, -0.25]);
-        let mut stereo = vec![0.5, -0.5];
-        duplicate_mono_voice_channel(&mut stereo, 2);
-        assert_eq!(stereo, vec![0.5, -0.5]);
+        centre_monoize_fixed_track(&mut right_only);
+        assert_eq!(right_only, vec![0.25, 0.25, -0.125, -0.125]);
+        // Stereo is monoized at entry, not kept as an image.
+        let mut stereo = vec![0.5, -0.5, 0.75, 0.25];
+        centre_monoize_fixed_track(&mut stereo);
+        assert_eq!(stereo, vec![0.0, 0.0, 0.5, 0.5]);
     }
 
     #[test]
