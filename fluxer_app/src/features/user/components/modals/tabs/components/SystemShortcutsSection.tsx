@@ -11,6 +11,7 @@ import {Switch} from '@app/features/ui/components/form/FormSwitch';
 import {Spinner} from '@app/features/ui/components/Spinner';
 import {WarningAlert} from '@app/features/ui/warning_alert/WarningAlert';
 import styles from '@app/features/user/components/modals/tabs/KeybindsTab.module.css';
+import {isKeybindActionVisible} from '@app/features/voice/studio/StudioSendPolicy';
 import type {I18n, MessageDescriptor} from '@lingui/core';
 import {msg} from '@lingui/core/macro';
 import {useLingui} from '@lingui/react/macro';
@@ -252,11 +253,7 @@ const PTT_HYPRLAND_NO_APP_ID_DESCRIPTOR = msg({
 		'Voice settings note on the Hyprland desktop when the app id is unknown. The config is hyprland.lua on Hyprland 0.55 and later, hyprland.conf before. {productName} is the app name.',
 });
 
-export const HOLD_PORTAL_ACTIONS: ReadonlySet<string> = new Set([
-	'voice_push_to_talk',
-	'voice_push_to_talk_priority',
-	'voice_push_to_mute',
-]);
+export const HOLD_PORTAL_ACTIONS: ReadonlySet<string> = new Set(['voice_push_to_talk', 'voice_push_to_mute']);
 
 export function triggerHasModifiers(triggerDescription: string): boolean {
 	return triggerDescription.length > 1 && triggerDescription.includes('+');
@@ -271,7 +268,6 @@ export function isGnomeHoldTriggerRisky(action: string, triggerDescription: stri
 export function getGnomeHoldWarning(i18n: I18n, action: string): string {
 	switch (action) {
 		case 'voice_push_to_talk':
-		case 'voice_push_to_talk_priority':
 			return i18n._(GNOME_HOLD_WARNING_PUSH_TO_TALK_DESCRIPTOR);
 		case 'voice_push_to_mute':
 			return i18n._(GNOME_HOLD_WARNING_PUSH_TO_MUTE_DESCRIPTOR);
@@ -282,7 +278,10 @@ export function getGnomeHoldWarning(i18n: I18n, action: string): string {
 
 function getPortalActions(): Array<{action: string; label: string; triggerDescription: string | null}> {
 	return Keybind.getDefaults()
-		.filter((config) => config.allowGlobal)
+		// Same display scope as the keybinds tab: actions that are
+		// not usable/displayed there (e.g. priority PTT, fixed-order
+		// track move) are not offered as system-wide shortcuts.
+		.filter((config) => config.allowGlobal && isKeybindActionVisible(config.action))
 		.map((config) => ({
 			action: config.action,
 			label: config.label,
@@ -328,7 +327,7 @@ function getChangeInstructions(i18n: I18n): string {
 	}
 }
 
-const PUSH_TO_TALK_ACTIONS = ['voice_push_to_talk', 'voice_push_to_talk_priority'] as const;
+const PUSH_TO_TALK_ACTIONS = ['voice_push_to_talk'] as const;
 
 function isPushToTalkDesktopOnly(): boolean {
 	if (!Keybind.isPushToTalkEnabled()) return false;
