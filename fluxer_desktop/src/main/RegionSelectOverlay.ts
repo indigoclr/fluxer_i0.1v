@@ -29,11 +29,21 @@ export type ScreenRegionSelectResult =
 
 const COMPLETE_CHANNEL = 'fluxer-studio:region-select-complete';
 const CANCEL_CHANNEL = 'fluxer-studio:region-select-cancel';
+/** Overlay windows must appear promptly; a hung load is a named failure. */
+export const REGION_SELECT_LOAD_TIMEOUT_MS = 10_000;
+/**
+ * Overall selection deadline. Generous because the user is
+ * framing the region, but finite: an abandoned overlay must
+ * never hang the picker forever or share anything.
+ */
+export const REGION_SELECT_TIMEOUT_MS = 5 * 60_000;
 
 interface OverlaySession {
 	readonly windows: Map<number, {window: BrowserWindow; display: Electron.Display}>;
 	readonly resolve: (result: ScreenRegionSelectResult) => void;
 	finished: boolean;
+	deadlineTimer: ReturnType<typeof setTimeout> | null;
+	loadTimers: Array<ReturnType<typeof setTimeout>>;
 }
 
 let activeSession: OverlaySession | null = null;
@@ -90,7 +100,7 @@ function render(){
  bar.style.top=(rect.y+rect.height+10<innerHeight-48?rect.y+rect.height+10:Math.max(4,rect.y-48))+'px';
  hint.textContent='ドラッグで移動・枠で調整／Enterまたは共有開始で決定（Escでキャンセル）';
 }
-function finish(){if(rect&&rect.width*SCALE>=16&&rect.height*SCALE>=16)window.fluxerRegionSelect.complete(rect);}
+function finish(){if(rect&&rect.width*SCALE>=16&&rect.height*SCALE>=16){window.fluxerRegionSelect.complete(rect);}else{hint.textContent='範囲が小さすぎます。もう少し大きくドラッグしてください（Escでキャンセル）';}}
 document.getElementById('start').addEventListener('click',(e)=>{e.stopPropagation();finish();});
 document.getElementById('cancel').addEventListener('click',(e)=>{e.stopPropagation();window.fluxerRegionSelect.cancel();});
 addEventListener('contextmenu',(e)=>{e.preventDefault();window.fluxerRegionSelect.cancel();});
@@ -143,6 +153,8 @@ function finishSession(result: ScreenRegionSelectResult): void {
 	if (session == null || session.finished) return;
 	session.finished = true;
 	activeSession = null;
+	if (session.deadlineTimer != null) clearTimeout(session.deadlineTimer);
+	for (const timer of session.loadTimers) clearTimeout(timer);
 	for (const {window} of session.windows.values()) {
 		if (!window.isDestroyed()) window.close();
 	}
@@ -190,7 +202,7 @@ function registerRegionSelectIpc(): void {
 
 /** Open the drag-frame overlay on every display; resolves once. */
 export async function selectScreenRegion(): Promise<ScreenRegionSelectResult> {
-	if (activeSession != null) return {ok: false, cancelled: true, error: '範囲指定は既に開いています。'};
+	if (activeSession != null) return {ok: false, cancelled: false, error: '範囲指定は既に開いています。開いている範囲指定を完了またはキャンセルしてください。'};
 	if (process.platform === 'linux' && isWaylandSession()) {
 		// Wayland forbids global-position transparent overlays and the
 		// portal owns source choice; fail honestly instead of framing
@@ -206,7 +218,22 @@ export async function selectScreenRegion(): Promise<ScreenRegionSelectResult> {
 	if (displays.length === 0) return {ok: false, cancelled: false, error: 'ディスプレイが見つかりません。'};
 	const cursorDisplay = screen.getDisplayNearestPoint(screen.getCursorScreenPoint());
 	return new Promise<ScreenRegionSelectResult>((resolve) => {
-		const session: OverlaySession = {windows: new Map(), resolve, finished: false};
+		const session: OverlaySession = {
+			windows: new Map(),
+			resolve,
+			finished: false,
+			deadlineTimer: null,
+			loadTimers: [],
+		};
+		session.deadlineTimer = setTimeout(() => {
+			// Deadline expiry shares nothing and says so; the
+			// overlay windows close with the session.
+			finishSession({
+				ok: false,
+				cancelled: false,
+				error: '範囲指定が時間切れになりました。何も共有されていません。もう一度お試しください。',
+			});
+		}, REGION_SELECT_TIMEOUT_MS);
 		activeSession = session;
 		try {
 			for (const display of displays) {
@@ -249,14 +276,26 @@ export async function selectScreenRegion(): Promise<ScreenRegionSelectResult> {
 						finishSession({ok: false, cancelled: true});
 					}
 				});
+				const loadTimer = setTimeout(() => {
+					if (session.finished) return;
+					log.error('[RegionSelect] overlay load timed out');
+					finishSession({
+						ok: false,
+						cancelled: false,
+						error: '範囲指定画面を開けませんでした（時間切れ）。何も共有されていません。',
+					});
+				}, REGION_SELECT_LOAD_TIMEOUT_MS);
+				session.loadTimers.push(loadTimer);
 				void window
 					.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(overlayHtml(display.scaleFactor || 1))}`)
 					.then(() => {
+						clearTimeout(loadTimer);
 						if (session.finished || window.isDestroyed()) return;
 						window.show();
 						if (display.id === cursorDisplay.id) window.focus();
 					})
 					.catch((error: unknown) => {
+						clearTimeout(loadTimer);
 						log.error('[RegionSelect] overlay load failed', {error});
 						finishSession({ok: false, cancelled: false, error: '範囲指定画面を開けませんでした。'});
 					});
