@@ -1324,7 +1324,7 @@ impl LinuxPlugin {
         &mut self,
         always_on_top: bool,
         position: Option<(i32, i32)>,
-    ) -> Result<(), String> {
+    ) -> Result<crate::vst3::EditorOpenOutcome, String> {
         // Record the desired state even when the editor is
         // already open: the pump applies an always-on-top
         // change live; the position takes effect on the next
@@ -1354,7 +1354,7 @@ impl LinuxPlugin {
                         "name": guard.name, "visible": true,
                     }));
                     self.editor_open_started = None;
-                    return Ok(());
+                    return Ok(crate::vst3::EditorOpenOutcome::Focused);
                 }
             }
             // Still opening. Within the deadline the completion
@@ -1367,17 +1367,16 @@ impl LinuxPlugin {
             // killed (a vendor authorization popup may be
             // waiting on the user); if it eventually completes,
             // editor-opened recovers the slot. Audio continues.
-            if let Some(started) = self.editor_open_started {
-                if crate::vst3::editor_open_timed_out(started.elapsed()) {
-                    return Err(format!(
-                        "stage=editor-open-timeout: エディタ作成が{}秒以内に完了しませんでした。\
-                         認証ポップアップ待ちの場合は完了後に開きます。\
-                         音声・通話は継続しています。作成が終わればもう一度開けます。",
-                        crate::vst3::EDITOR_OPEN_TIMEOUT_SECS
-                    ));
-                }
+            if crate::vst3::editor_open_retry(
+                true,
+                self.editor_open_started.map(|started| started.elapsed()),
+            ) == crate::vst3::EditorOpenRetry::TimedOut
+            {
+                return Err(crate::vst3::editor_open_timeout_error());
             }
-            return Ok(());
+            // Coalesced into the in-flight creation: the
+            // caller must not re-arm the creation deadline.
+            return Ok(crate::vst3::EditorOpenOutcome::Coalesced);
         }
         self.editor_thread = None;
         self.editor_done_rx = None;
@@ -1427,7 +1426,7 @@ impl LinuxPlugin {
         self.editor_thread = Some(thread);
         self.editor_done_rx = Some(done_rx);
         self.editor_open_started = Some(std::time::Instant::now());
-        Ok(())
+        Ok(crate::vst3::EditorOpenOutcome::Queued)
     }
 }
 
@@ -2337,9 +2336,13 @@ mod tests {
             .desired_always_on_top
             .load(std::sync::atomic::Ordering::SeqCst));
         // Within the deadline: still opening, no false failure.
-        plugin
-            .open_editor(true, Some((10, 20)))
-            .expect("within deadline stays pending");
+        assert_eq!(
+            plugin
+                .open_editor(true, Some((10, 20)))
+                .expect("within deadline stays pending"),
+            crate::vst3::EditorOpenOutcome::Coalesced,
+            "repeat open coalesces; no second editor thread"
+        );
         // Past the deadline: named failure, immediately.
         plugin.editor_open_started = Some(
             std::time::Instant::now()
