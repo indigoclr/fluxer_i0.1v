@@ -24,7 +24,9 @@ import {
 	useAudioShareOutputCandidates,
 } from '@app/features/voice/components/mixer/AudioShareControl';
 import {
+	AUDIO_SHARE_RENDER_LOOPBACK_REASON,
 	audioShareIsActive,
+	isAudioShareOutputShareable,
 	parseAudioShareOutput,
 	planRegionShareAudio,
 	type AudioShareOutputSelection,
@@ -105,6 +107,7 @@ import {
 	switchConfiguredDeviceScreenShare,
 	switchConfiguredDisplayScreenShare,
 } from '@app/features/voice/utils/ScreenShareStartFlow';
+import {withScreenShareDeadline} from '@app/features/voice/utils/ScreenShareMutation';
 import {manualAudioSourcesGovernShare} from '@app/features/voice/utils/StreamSettingsUpdatePolicy';
 import {
 	formatFallbackCameraLabel,
@@ -540,6 +543,9 @@ async function patchStudioShareProfile(patch: (profile: StudioShareProfile) => v
 	const result = await saveProfilePatch(api, profile, next, {source: 'picker'});
 	return result == null || result.ok;
 }
+
+const REGION_FLAG_RESTORE_FAILED_MESSAGE =
+	'範囲共有フラグを復旧できませんでした。次の通常共有が範囲で切り取られたり、音声共有が有効なままになったりする可能性があります。設定で範囲共有と音声共有を確認してください。';
 
 function getPickerShareContext(tab: ScreenSharePickerTab): ScreenShareContext {
 	if (tab === 'devices') return 'device';
@@ -1367,8 +1373,17 @@ const ScreenSharePickerModalLoadedContent = observer(
 					if (didSelect) {
 						resumeDevicePreviews = false;
 						ModalCommands.pop();
-					} else if (activeTab !== 'devices') {
-						void loadDesktopSources({force: true, silent: true});
+					} else {
+						// A start/switch that returned without sharing is a
+						// failure with a visible reason, never silence.
+						setDeviceSelectionError(
+							mode === 'switch'
+								? '共有先を切り替えられませんでした。もう一度お試しください。'
+								: '共有を開始できませんでした。もう一度お試しください。',
+						);
+						if (activeTab !== 'devices') {
+							void loadDesktopSources({force: true, silent: true});
+						}
 					}
 				} catch (error) {
 					logger.warn('Screen share selection failed; invalidating source cache', {error, cardId});
@@ -1378,8 +1393,15 @@ const ScreenSharePickerModalLoadedContent = observer(
 							message: () => i18n._(SCREEN_SHARE_AUDIO_UNAVAILABLE_BODY_DESCRIPTOR),
 							dataFlx: 'voice.screen-share-picker-modal.audio-capture-error-modal',
 						});
-					} else if (activeTab !== 'devices') {
-						void loadDesktopSources({force: true, silent: true});
+					} else {
+						setDeviceSelectionError(
+							error instanceof Error && error.message
+								? `共有を開始できませんでした: ${error.message}`
+								: '共有を開始できませんでした。もう一度お試しください。',
+						);
+						if (activeTab !== 'devices') {
+							void loadDesktopSources({force: true, silent: true});
+						}
 					}
 				} finally {
 					if (resumeDevicePreviews) pickerGridRef.current?.resumeDevicePreviews();
@@ -1428,6 +1450,11 @@ const ScreenSharePickerModalLoadedContent = observer(
 				ModalCommands.pop();
 			} catch (error) {
 				logger.warn('Camera toggle from share picker failed', {error});
+				setDeviceSelectionError(
+					isCameraOn
+						? 'カメラを停止できませんでした。もう一度お試しください。'
+						: 'カメラを開始できませんでした。デバイスと権限を確認してください。',
+				);
 			} finally {
 				if (resumeDevicePreviews) pickerGridRef.current?.resumeDevicePreviews();
 				pendingSelectionIdRef.current = null;
@@ -1467,7 +1494,7 @@ const ScreenSharePickerModalLoadedContent = observer(
 				setStudioBusy(true);
 				try {
 					const ok = await patchStudioShareProfile(patch);
-					setStudioProfile(await loadStudioShareProfile());
+					setStudioProfile(await withScreenShareDeadline(loadStudioShareProfile(), 15_000, 'プロファイル再読込が時間切れになりました。').catch(() => null));
 					return ok;
 				} catch (error) {
 					logger.warn('Studio share profile patch failed', {error});
@@ -1492,7 +1519,7 @@ const ScreenSharePickerModalLoadedContent = observer(
 					if (!profile.settings) return;
 					// Selecting from undesignated never starts sharing
 					// by itself (legacy armed enabled is cleared).
-					if (parseAudioShareOutput(profile.settings.audioShareOutput) == null) {
+					if (!isAudioShareOutputShareable(parseAudioShareOutput(profile.settings.audioShareOutput))) {
 						profile.settings.audioShareEnabled = false;
 					}
 					profile.settings.audioShareOutput = selection;
@@ -1516,8 +1543,12 @@ const ScreenSharePickerModalLoadedContent = observer(
 			const settings = studioProfile?.settings ?? {};
 			const designated = parseAudioShareOutput(settings.audioShareOutput);
 			const active = audioShareIsActive(settings);
-			if (!active && designated == null) {
-				setAudioShareError('共有するアウトプットを指定してください。');
+			if (!active && !isAudioShareOutputShareable(designated)) {
+				setAudioShareError(
+					designated == null
+						? '共有するアウトプットを指定してください。'
+						: `保存済みの指定は共有できません（未指定扱い）: ${AUDIO_SHARE_RENDER_LOOPBACK_REASON}`,
+				);
 				return;
 			}
 			setAudioShareError(null);
@@ -1552,9 +1583,17 @@ const ScreenSharePickerModalLoadedContent = observer(
 		// flag would crop the next ordinary share, and a leftover
 		// audio-share flag would share audio the user never armed.
 		// Saved region geometry itself is kept.
-		let restoreShareFlags: (() => Promise<void>) | null = null;
+		let restoreShareFlags: (() => Promise<boolean>) | null = null;
 		try {
-			const result = await api.selectScreenRegion();
+			// Selection deadline: main owns the overlay deadline
+			// (5 min framing + load); this guard only fires if the
+			// IPC itself hangs, and a late selection is discarded
+			// so nothing is shared after the failure is shown.
+			const result = await withScreenShareDeadline(
+				api.selectScreenRegion(),
+				5 * 60_000 + 15_000,
+				'範囲指定が時間切れになりました。何も共有されていません。もう一度お試しください。',
+			);
 			if (!result.ok || result.selection == null) {
 				if (!result.cancelled) {
 					setRegionError(result.error ?? '範囲指定に失敗しました。');
@@ -1572,14 +1611,26 @@ const ScreenSharePickerModalLoadedContent = observer(
 			}
 			const regionAudio = planRegionShareAudio(studioProfile?.settings, regionAudioArmed);
 			const previousAudioShareEnabled = studioProfile?.settings?.audioShareEnabled === true;
-			restoreShareFlags = async () => {
-				await patchStudioShareProfile((profile) => {
-					if (!profile.settings) return;
-					profile.settings.audioShareEnabled = previousAudioShareEnabled;
-					profile.settings.screenShareRegionEnabled = false;
-				}).catch(() => false);
+			restoreShareFlags = async (): Promise<boolean> => {
+				// Bounded: flag restore must never hang the picker.
+				// IPC order preserves patch-before-restore, so a
+				// late original patch cannot overwrite the restore.
+				// Returns whether the restore is proven saved; a
+				// failed restore is surfaced to the user (the next
+				// ordinary share could be cropped, or audio share
+				// could stay armed), never swallowed.
+				return withScreenShareDeadline(
+					patchStudioShareProfile((profile) => {
+						if (!profile.settings) return;
+						profile.settings.audioShareEnabled = previousAudioShareEnabled;
+						profile.settings.screenShareRegionEnabled = false;
+					}),
+					15_000,
+					'範囲共有フラグの復旧が時間切れになりました。',
+				).catch(() => false);
 			};
-			const patched = await patchStudioShareProfile((profile) => {
+			const patched = await withScreenShareDeadline(
+				patchStudioShareProfile((profile) => {
 				if (!profile.settings) return;
 				profile.settings.audioShareEnabled = regionAudio.audioShareEnabled;
 				profile.settings.screenShareRegionEnabled = true;
@@ -1589,10 +1640,19 @@ const ScreenSharePickerModalLoadedContent = observer(
 				profile.settings.screenShareRegionHeight = selection.native.height;
 				profile.settings.screenShareRegionDisplayId = selection.displayId;
 				profile.settings.screenShareRegionScaleFactor = selection.scaleFactor;
-				profile.settings.screenShareRegionNormalized = selection.normalized;
-			});
+					profile.settings.screenShareRegionNormalized = selection.normalized;
+				}),
+				15_000,
+				'範囲共有の設定保存が時間切れになりました。何も共有されていません。',
+			);
 			if (!patched) {
-				setRegionError('範囲共有の設定を保存できませんでした。');
+				const restored = (await restoreShareFlags?.()) ?? true;
+				restoreShareFlags = null;
+				setRegionError(
+					restored
+						? '範囲共有の設定を保存できませんでした。'
+						: `範囲共有の設定を保存できませんでした。${REGION_FLAG_RESTORE_FAILED_MESSAGE}`,
+				);
 				return;
 			}
 			const didSelect =
@@ -1615,15 +1675,23 @@ const ScreenSharePickerModalLoadedContent = observer(
 				// The region video never started: restore both flags
 				// instead of leaving audio-only sharing running (or
 				// stopped) / the region flag set behind the user.
-				await restoreShareFlags?.();
+				const restored = (await restoreShareFlags?.()) ?? true;
 				restoreShareFlags = null;
-				setRegionError('範囲共有を開始できませんでした。');
+				setRegionError(
+					restored
+						? '範囲共有を開始できませんでした。'
+						: `範囲共有を開始できませんでした。${REGION_FLAG_RESTORE_FAILED_MESSAGE}`,
+				);
 				setStudioProfile(await loadStudioShareProfile());
 			}
 		} catch (error) {
-			await restoreShareFlags?.().catch(() => undefined);
+			const restored = (await restoreShareFlags?.().catch(() => false)) ?? true;
 			logger.warn('Region drag share failed', {error});
-			setRegionError('範囲指定に失敗しました。');
+			const baseMessage =
+				error instanceof Error && error.message
+					? error.message
+					: '範囲指定に失敗しました。何も共有されていません。';
+			setRegionError(restored ? baseMessage : `${baseMessage}${REGION_FLAG_RESTORE_FAILED_MESSAGE}`);
 		} finally {
 			pendingSelectionIdRef.current = null;
 			setPendingSelectionId(null);
@@ -1776,7 +1844,7 @@ const ScreenSharePickerModalLoadedContent = observer(
 			audioSummary = null;
 		}
 		const streamSummaryDetails = [
-			activeTab === 'devices' ? deviceSelectionError : null,
+			deviceSelectionError,
 			streamSummaryDescription,
 			getStreamSummaryResolutionLabel(streamSummary.resolution, i18n._(SOURCE_DESCRIPTOR)),
 			i18n._(FPS_DESCRIPTOR, {fps: i18n.number(streamSummary.frameRate)}),
@@ -1841,7 +1909,7 @@ const ScreenSharePickerModalLoadedContent = observer(
 					<Switch
 						label="範囲共有に音声を付ける"
 						value={planRegionShareAudio(settings, regionAudioArmed).audioShareEnabled}
-						disabled={studioBusy || studioProfile == null || audioShareDesignated == null || pendingSelectionId != null}
+						disabled={studioBusy || studioProfile == null || !isAudioShareOutputShareable(audioShareDesignated) || pendingSelectionId != null}
 						onChange={setRegionAudioArmed}
 						data-flx="voice.screen-share-picker-modal.studio.region-audio-toggle"
 					/>
@@ -1858,7 +1926,9 @@ const ScreenSharePickerModalLoadedContent = observer(
 				<div className={styles.stateTitle} data-flx="voice.screen-share-picker-modal.studio.region-audio-note">
 					{audioShareDesignated == null
 						? '音声を付ける場合は、共有するアプリ出力を選んでください。'
-						: `選択中の音声を直接共有します（画面・システム音声とは二重にしません）: ${audioShareDesignated.name}`}
+						: isAudioShareOutputShareable(audioShareDesignated)
+							? `選択中の音声を直接共有します（画面・システム音声とは二重にしません）: ${audioShareDesignated.name}`
+							: `保存済みの指定（${audioShareDesignated.name}）は共有できません（未指定扱い）: ${AUDIO_SHARE_RENDER_LOOPBACK_REASON}`}
 				</div>
 					{displayShareEnvironment !== 'desktop-wayland' && (
 					<>
@@ -1893,7 +1963,7 @@ const ScreenSharePickerModalLoadedContent = observer(
 				<div className={styles.stateActions} data-flx="voice.screen-share-picker-modal.studio.audio-share-actions">
 					<Button
 						variant={audioShareActive ? 'secondary' : 'primary'}
-						disabled={studioBusy || studioProfile == null || (!audioShareActive && audioShareDesignated == null)}
+						disabled={studioBusy || studioProfile == null || (!audioShareActive && !isAudioShareOutputShareable(audioShareDesignated))}
 						submitting={studioBusy}
 						aria-pressed={audioShareActive}
 						onClick={() => void handleAudioShareToggle()}
