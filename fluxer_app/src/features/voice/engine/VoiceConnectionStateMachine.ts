@@ -2,6 +2,8 @@
 
 import {assign, initialTransition, type SnapshotFrom, setup, transition} from 'xstate';
 
+import type {VoiceJoinFailureReason} from './VoiceJoinFailure';
+
 type VoiceConnectionDisconnectReason = 'user' | 'error' | 'server';
 export type VoiceConnectionLocalDisconnectReason =
 	| VoiceConnectionDisconnectReason
@@ -9,7 +11,8 @@ export type VoiceConnectionLocalDisconnectReason =
 	| 'abort'
 	| 'replaced'
 	| null;
-type VoiceConnectionFailureReason = 'connectTimeout' | 'gatewayTimeout' | 'transport' | null;
+/** Named join failure shown to the user; null outside the failed state. */
+type VoiceConnectionFailureReason = VoiceJoinFailureReason | null;
 
 export const VoiceEngineConnectionState = Object.freeze({
 	Disconnected: 'disconnected',
@@ -91,7 +94,7 @@ export type VoiceConnectionEvent =
 	  }
 	| {type: 'voiceServer.timeout'; guildId: string | null; channelId: string}
 	| {type: 'connection.roomReady'; room: unknown; attemptId: number}
-	| {type: 'connection.failed'; reason: 'error'}
+	| {type: 'connection.failed'; reason: VoiceJoinFailureReason}
 	| {type: 'connection.recover'; guildId: string | null; channelId: string}
 	| {type: 'connection.connected'}
 	| {type: 'connection.disconnected'; reason: VoiceConnectionDisconnectReason}
@@ -299,8 +302,10 @@ const voiceConnectionStateMachine = setup({
 				localDisconnectReason: context.connected ? ('replaced' as const) : null,
 			};
 		}),
-		timeout: assign(({context}) => failConnection(context, 'connectTimeout')),
-		failTransport: assign(({context}) => failConnection(context, 'transport')),
+		timeout: assign(({context}) => failConnection(context, 'voice-server-timeout')),
+		failTransport: assign(({context, event}) =>
+			failConnection(context, event.type === 'connection.failed' ? event.reason : 'transport'),
+		),
 		recover: assign(({context, event}) =>
 			event.type === 'connection.recover' ? startConnection(context, event.guildId, event.channelId, false) : context,
 		),
@@ -478,6 +483,7 @@ const voiceConnectionStateMachine = setup({
 				},
 				'connection.reconnected': {target: 'connected', actions: 'reconnected'},
 				'connection.connected': {target: 'connected', actions: 'connected'},
+				'connection.failed': {target: 'failed', actions: 'failTransport'},
 				'connection.disconnected': {target: 'disconnected', actions: 'disconnected'},
 				'connection.start': {target: 'connecting', actions: 'start'},
 				'connection.recoverExpectation': {target: 'connecting', actions: 'recoverExpectation'},
@@ -509,6 +515,7 @@ const voiceConnectionStateMachine = setup({
 		},
 		failed: {
 			on: {
+				'connection.failed': {actions: 'failTransport'},
 				'connection.start': {target: 'connecting', actions: 'start'},
 				'connection.recover': {target: 'connecting', actions: 'recover'},
 				'connection.recoverExpectation': {target: 'connecting', actions: 'recoverExpectation'},
@@ -553,6 +560,12 @@ export function isLatestVoiceConnectionAttempt(snapshot: VoiceConnectionSnapshot
 
 export function isVoiceConnectionFailed(snapshot: VoiceConnectionSnapshot): boolean {
 	return snapshot.value === 'failed';
+}
+
+export function getVoiceConnectionFailureReason(
+	snapshot: VoiceConnectionSnapshot,
+): VoiceJoinFailureReason | null {
+	return snapshot.context.failureReason;
 }
 
 export function getVoiceConnectionFailedTarget(
