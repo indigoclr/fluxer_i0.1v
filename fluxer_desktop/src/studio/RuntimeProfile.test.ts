@@ -359,3 +359,22 @@ describe('Gate 4 runtime profile projection', () => {
 		expect(saved.buses).toHaveLength(2);
 	});
 });
+
+describe('Gate 5 runtime profile projection', () => {
+	it('keeps the minimal graph and direct audio share; legacy graph never revives', () => {
+		const saved = pollutedProfile();
+		const runtime = projectRuntimeProfile(saved, 5);
+		expect(runtime.sources.map((source) => source.id)).toEqual(['voice-mic', 'input-1']);
+		expect(runtime.buses.map((bus) => bus.id)).toEqual(['bus-1']);
+		expect(runtime.masterInserts).toEqual([]);
+		expect(runtime.settings.masterGainDb).toBe(0);
+		expect(runtime.settings.audioShareEnabled).toBe(true);
+		expect(runtime.settings.audioShareOutput?.id).toBe('out-1');
+		expect(saved.buses).toHaveLength(2);
+	});
+	it('production gate is 5 and projects by default', () => {
+		const runtime = projectRuntimeProfile(pollutedProfile());
+		expect(runtime.sources).toHaveLength(2);
+		expect(runtime.buses).toHaveLength(1);
+	});
+});
