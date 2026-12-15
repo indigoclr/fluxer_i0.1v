@@ -19,8 +19,13 @@ import {
 	mergeVst3ScanCaches,
 	saveVst3ScanCache,
 	scanVst3FoldersAsync,
+	shouldRestartPendingVst3Scan,
 	standardVst3Folders,
 	storeVst3ScanCache,
+	VST3_SCAN_HARD_TIMEOUT_MS,
+	VST3_SCAN_RESTARTED_ERROR,
+	VST3_SCAN_TIMEOUT_ERROR,
+	vst3ScanTreeKillCommand,
 	vst3BlacklistKey,
 	vst3CatalogDecision,
 	vst3ModuleFingerprint,
@@ -65,13 +70,14 @@ import {
 	setDiscordNotificationSink,
 	setDiscordNotificationsEnabled,
 	setDiscordReceivePcmSink,
+	noteDiscordReceivePlaybackReport,
 	setDiscordVoiceStateSink,
 	validateDiscordToken,
 	sendDiscordMessage,
 	setDiscordSending,
 } from '@electron/main/DiscordBotAdapter';
 import {locateStudioEngineBinary, mergePluginStateIntoProfile, StudioEngine} from '@electron/main/StudioEngine';
-import {execFile} from 'node:child_process';
+import {execFile, type ExecFileOptionsWithStringEncoding} from 'node:child_process';
 import * as os from 'node:os';
 import {ActivityAggregator, IDLE_ACTIVITY, PowerManager, type ActivityReport, type ActivityState} from '@electron/studio/Activity';
 import {
@@ -110,6 +116,7 @@ export const STUDIO_IPC_CHANNELS = Object.freeze({
 	discordOverview: 'fluxer-studio:discord-overview',
 	discordAction: 'fluxer-studio:discord-action',
 	discordSetReceiving: 'fluxer-studio:discord-set-receiving',
+	discordReceivePlayback: 'fluxer-studio:discord-receive-playback',
 	discordValidate: 'fluxer-studio:discord-validate',
 	discordNotifications: 'fluxer-studio:discord-notifications',
 	updateActivity: 'fluxer-studio:update-activity',
@@ -367,11 +374,13 @@ let registered = false;
 let lastEncodeOverload = false;
 const powerManager = new PowerManager();
 const activityAggregator = new ActivityAggregator();
+/** Latest renderer gate-report seq: only it may latch fail-closed. */
+let latestGateReportSeq = 0;
 let lastActivity: ActivityState = IDLE_ACTIVITY;
 
 /**
  * Apply an activity report from one surface (voice connection, mixer,
- * settings, manual test, Discord) and drive the engine. Transitions
+ * settings, screen share, Discord) and drive the engine. Transitions
  * are logged with their owners so "engine stopped in a call" is
  * diagnosable from the log/status instead of silent. Never throws:
  * a profile that cannot be loaded yet falls back to the cached or
@@ -381,7 +390,7 @@ let lastAppliedActivityProfile: StudioProfile | null = null;
 
 function applyActivityReport(reportInput: ActivityReport, profile?: StudioProfile): ActivityState {
 	// Gate < 4: Discord voice send is hidden/unwired. Stale bot
-	// state, manual-test flags and direct IPC reports cannot
+	// state and direct IPC reports cannot
 	// turn it on in the aggregated activity.
 	const report: ActivityReport = isDiscordVoiceSendGateOpen()
 		? reportInput
@@ -641,14 +650,14 @@ function queuePcmForRenderer(
 	channels: number,
 	samples: Float32Array,
 	options?: {readonly localMonitor?: boolean},
-): void {
+): boolean {
 	let target =
 		pcmTargetWebContentsId != null ? windowByWebContentsId(pcmTargetWebContentsId) : null;
 	if (target == null && pcmTargetWebContentsId != null) {
 		// Registered window is gone: drop frames rather than
 		// retargeting audio to an arbitrary window.
 		pcmTargetWebContentsId = null;
-		return;
+		return false;
 	}
 	if (target == null) {
 		// No renderer has registered yet (early startup): legacy
@@ -658,7 +667,8 @@ function queuePcmForRenderer(
 				(win) => !win.isDestroyed() && win.getTitle() !== 'Fluxer Studio 設定',
 			) ?? null;
 	}
-	target?.webContents.send(PCM_FORWARD_CHANNEL, {
+	if (target == null) return false;
+	target.webContents.send(PCM_FORWARD_CHANNEL, {
 		bus,
 		channels,
 		sampleRate: 48000,
@@ -673,6 +683,7 @@ function queuePcmForRenderer(
 		// only: forwarding timing/buffering is unchanged.
 		sentAtMs: Date.now(),
 	});
+	return true;
 }
 
 function bridgeState(): unknown {
@@ -1390,16 +1401,33 @@ export function registerStudioIpcHandlers(): void {
 		return bridgeState();
 	});
 	// WaveShell scans that outlive the catalog wait (vendor popup):
-	// the process is never killed for waiting on the user; it keeps
-	// running in the background and its result lands in the cache.
-	// Keyed by module path + fingerprint: a module replaced on disk
-	// while an old scan is pending must not inherit its result.
-	const pendingScans = new Map<string, Promise<Array<DiscoveredPlugin & {scanError?: string; blacklistCandidate?: boolean}>>>();
+	// the process keeps running in the background and its result
+	// lands in the cache. It is not immortal, though: a hard
+	// timeout kills a hung process, and an explicit/force retry
+	// after the restart threshold kills and respawns it, so a
+	// hang is always recoverable (see Vst3Host). Keyed by module
+	// path + fingerprint: a module replaced on disk while an old
+	// scan is pending must not inherit its result.
+	interface PendingScan {
+		readonly promise: Promise<Array<DiscoveredPlugin & {scanError?: string; blacklistCandidate?: boolean}>>;
+		readonly startedAtMs: number;
+		readonly path: string;
+		/** Kill the process tree and settle the scan with an
+		 * explicit retryable error at once (a late completion
+		 * callback is discarded, so it cannot overwrite the
+		 * respawned scan's cache entry). */
+		readonly kill: () => void;
+		/** Resolves when the scan process itself has exited, so a
+		 * respawn does not run two scans of one module at once. */
+		readonly exited: Promise<void>;
+	}
+	const pendingScans = new Map<string, PendingScan>();
 	// Scan generations: a force rescan supersedes (cancels) every
 	// earlier scan. Superseded scans stop spawning new module scans
-	// and their cache/profile writes are discarded; a scan process
-	// already waiting on a vendor popup is never killed, only its
-	// result is dropped. Non-force scans never cancel each other.
+	// and their cache/profile writes are discarded; their scan
+	// processes are left to the hard timeout / retry restart
+	// above, only their results are dropped. Non-force scans
+	// never cancel each other.
 	let scanGeneration = 0;
 	let forceScanGeneration = 0;
 	ipcMain.handle(STUDIO_IPC_CHANNELS.scanVst3, async (_event, extraFolders: unknown, forceRescan?: unknown) => {
@@ -1447,9 +1475,10 @@ export function registerStudioIpcHandlers(): void {
 					: withAuthorizationInfo(plugin),
 			);
 		}
-		// Throwaway-process scan per module: a crashing module cannot
-		// take down the app; crash/timeout marks a blacklist candidate
-		// for that module entry only.
+		// Throwaway-process scan per module: a crashing or hanging
+		// module cannot take down the app; the failure stays a
+		// visible, retryable scan error on that module only and
+		// never blacklists it.
 		type ScannedPlugin = DiscoveredPlugin & {scanError?: string; blacklistCandidate?: boolean};
 		// Scan cache (path+size+mtime): unchanged modules never
 		// re-run the throwaway scan process; a changed module
@@ -1504,20 +1533,60 @@ export function registerStudioIpcHandlers(): void {
 			dirtyScanCache = storeVst3ScanCache(dirtyScanCache, plugin.path, fingerprint, result);
 			scheduleScanCacheSave();
 		};
-		const runScan = (plugin: DiscoveredPlugin): Promise<Array<ScannedPlugin>> =>
-			new Promise<Array<ScannedPlugin>>((resolve) => {
+		const runScan = (plugin: DiscoveredPlugin): PendingScan => {
+			const startedAtMs = Date.now();
+			let killScan: () => void = () => undefined;
+			let resolveExited: () => void = () => undefined;
+			const exited = new Promise<void>((resolve) => {
+				resolveExited = resolve;
+			});
+			const promise = new Promise<Array<ScannedPlugin>>((resolve) => {
 				const isShell = isWaveShellModule(plugin.path);
-				// WaveShell: do not hide the scan process window and do
-				// not time out the user. First run may show the vendor
-				// plug-ins-folder / licence dialog; hidden or killed,
-				// no Waves plugin is ever listed. The engine detaches
-				// its console in scan mode, so no console remains.
-				const startedAt = Date.now();
-				execFile(binary, ['scan', plugin.path], {timeout: 0, maxBuffer: 16 * 1024 * 1024, windowsHide: false}, (error, stdout) => {
+				let settled = false;
+				let processExited = false;
+				const settle = (result: Array<ScannedPlugin>): void => {
+					if (settled) return;
+					settled = true;
+					clearTimeout(hardTimer);
+					resolve(result);
+				};
+				const errorResult = (scanError: string): Array<ScannedPlugin> => {
+					const entries = moduleEntries.get(plugin.path) ?? [plugin];
+					return entries.map((entry) => withAuthorizationInfo({
+						...entry,
+						isWaveShell: isShell || entry.isWaveShell,
+						scanError,
+						blacklistCandidate: false /* scan failure never blacklists */,
+						scanDiagnostics: `shell=${plugin.path}; scan=ended-by-host ${Date.now() - startedAtMs}ms; failedStage=scan-process`,
+					}));
+				};
+				// WaveShell: do not hide the scan process window.
+				// First run may show the vendor plug-ins-folder /
+				// licence dialog; hidden, no Waves plugin is ever
+				// listed. The engine detaches its console in scan
+				// mode, so no console remains. The hard timeout is
+				// generous (licence dialogs wait on the user) but
+				// finite: a hung process is killed and reported as
+				// a retryable timeout instead of wedging the module.
+				// POSIX scans run in their own process group so the
+				// whole vendor helper tree can be killed; Windows
+				// uses taskkill /T (see vst3ScanTreeKillCommand).
+				// detached is a spawn option execFile forwards at
+				// runtime but its option type omits; POSIX scans need
+				// their own process group for the tree kill above.
+				const scanOptions: ExecFileOptionsWithStringEncoding & {detached: boolean} = {
+					encoding: 'utf8',
+					timeout: VST3_SCAN_HARD_TIMEOUT_MS,
+					killSignal: 'SIGKILL',
+					maxBuffer: 16 * 1024 * 1024,
+					windowsHide: false,
+					detached: process.platform !== 'win32',
+				};
+				const child = execFile(binary, ['scan', plugin.path], scanOptions, (error, stdout) => {
 					let result: Array<ScannedPlugin>;
 					const parsed = parseVst3ScanOutput(stdout);
 					const diag = parsed?.diagnostics;
-					const diagText = `shell=${plugin.path}; countClasses=${String(diag?.countClasses ?? '不明')}; audioModule=${String(diag?.audioModuleCount ?? '不明')}; enumerated=${String(diag?.enumeratedClasses ?? parsed?.classes?.length ?? 0)}; method=${String(diag?.enumerationMethod ?? 'factory enumerate')}; hostContext=${String(diag?.hostContext ?? '不明')}; cache=${force ? 'force-rescan(old discarded)' : 'miss'}; scan=${error ? 'failed/timeout' : 'success'} ${Date.now() - startedAt}ms; failedStage=${String(diag?.failedStage || (error ? 'scan-process' : 'none'))}${error ? `; error=${error.message}` : ''}`;
+					const diagText = `shell=${plugin.path}; countClasses=${String(diag?.countClasses ?? '不明')}; audioModule=${String(diag?.audioModuleCount ?? '不明')}; enumerated=${String(diag?.enumeratedClasses ?? parsed?.classes?.length ?? 0)}; method=${String(diag?.enumerationMethod ?? 'factory enumerate')}; hostContext=${String(diag?.hostContext ?? '不明')}; cache=${force ? 'force-rescan(old discarded)' : 'miss'}; scan=${error ? 'failed/timeout' : 'success'} ${Date.now() - startedAtMs}ms; failedStage=${String(diag?.failedStage || (error ? 'scan-process' : 'none'))}${error ? `; error=${error.message}` : ''}`;
 					logger.info('VST3 scan diagnostics', {path: plugin.path, diagnostics: diag ?? null, diagText});
 					if (parsed != null && (parsed.classes?.length ?? 0) > 0) {
 						result = expandScannedPluginClasses(plugin, parsed.classes);
@@ -1531,12 +1600,21 @@ export function registerStudioIpcHandlers(): void {
 					} else {
 						// Keep every moduleinfo-expanded class visible
 						// with the scan error; collapsing to one entry
-						// hides the module's other plug-ins.
+						// hides the module's other plug-ins. Every
+						// failure is an explicit, retryable scan
+						// error; none of them blacklists.
+						const errorCode = (error as {code?: unknown} | null)?.code;
 						const entries = moduleEntries.get(plugin.path) ?? [plugin];
 						result = entries.map((entry) => withAuthorizationInfo({
 							...entry,
 							isWaveShell: isShell || entry.isWaveShell,
-							scanError: parsed?.error ?? (error != null ? error.message : 'scan failed'),
+							scanError: parsed?.error ?? (error != null
+								? errorCode === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER'
+									? 'プラグインスキャンの出力が大きすぎるため中止しました。再スキャンしてください。'
+									: (error as {killed?: boolean}).killed === true
+										? VST3_SCAN_TIMEOUT_ERROR
+										: `プラグインスキャンが失敗しました。再スキャンしてください。（${error.message}）`
+								: 'プラグインスキャンが失敗しました。再スキャンしてください。'),
 							blacklistCandidate: false /* scan failure never blacklists */,
 						}));
 					}
@@ -1544,10 +1622,92 @@ export function registerStudioIpcHandlers(): void {
 					// No cache write here: the consuming scan stores
 					// the result under its own generation, so a force
 					// rescan reusing this still-running process can
-					// cache it while a superseded scan cannot.
-					resolve(result);
+					// cache it while a superseded scan cannot. If the
+					// host already ended this scan (hard timeout /
+					// retry restart), settle() discards this late
+					// result so it cannot overwrite a newer entry.
+					settle(result);
 				});
+				child.once('exit', () => {
+					processExited = true;
+					resolveExited();
+				});
+				child.once('error', () => {
+					processExited = true;
+					resolveExited();
+				});
+				const killTree = (): void => {
+					// Never signal a pid the OS may have reused.
+					if (processExited) return;
+					const pid = child.pid;
+					const command = pid != null ? vst3ScanTreeKillCommand(pid) : null;
+					if (command != null) {
+						// taskkill walks the tree from the still-live
+						// parent; killing the child first would orphan
+						// the helpers it must find.
+						execFile(command.file, [...command.args], {windowsHide: true}, (killError) => {
+							if (killError != null && !processExited) {
+								try {
+									child.kill('SIGKILL');
+								} catch {
+									// Already exited; the callback settles.
+								}
+							}
+						});
+						return;
+					}
+					if (pid != null && process.platform !== 'win32') {
+						try {
+							process.kill(-pid, 'SIGKILL');
+							return;
+						} catch {
+							// Group already gone; fall through.
+						}
+					}
+					try {
+						child.kill('SIGKILL');
+					} catch {
+						// Already exited; the callback settles the scan.
+					}
+				};
+				// Own hard timer, not only execFile's timeout: the
+				// execFile callback waits for stdio to close, so a
+				// vendor helper inheriting stdout could delay it
+				// past the deadline and wedge the pending entry.
+				// This settles the scan with the explicit timeout
+				// error and tree-kills regardless.
+				const hardTimer = setTimeout(() => {
+					logger.warn('VST3 scan hard timeout; killing scan process tree', {path: plugin.path});
+					killTree();
+					settle(errorResult(VST3_SCAN_TIMEOUT_ERROR));
+				}, VST3_SCAN_HARD_TIMEOUT_MS);
+				hardTimer.unref?.();
+				killScan = () => {
+					killTree();
+					settle(errorResult(VST3_SCAN_RESTARTED_ERROR));
+				};
 			});
+			return {promise, startedAtMs, path: plugin.path, kill: () => killScan(), exited};
+		};
+		// End a pending scan and wait (bounded) for its process to
+		// actually exit before respawning, so two scans of one
+		// module (and two vendor popups) never run at once. An
+		// unkillable process does not block the retry forever.
+		const endPendingScan = async (key: string, entry: PendingScan): Promise<void> => {
+			entry.kill();
+			if (pendingScans.get(key) === entry) pendingScans.delete(key);
+			let graceTimer: ReturnType<typeof setTimeout> | undefined;
+			const exitedInTime = await Promise.race([
+				entry.exited.then(() => true),
+				new Promise<boolean>((resolve) => {
+					graceTimer = setTimeout(() => resolve(false), 5000);
+				}),
+			]);
+			if (graceTimer != null) clearTimeout(graceTimer);
+			if (!exitedInTime) {
+				logger.warn('VST3 scan process did not exit after kill; respawning anyway', {path: entry.path});
+			}
+		};
 		const scanOne = async (plugin: DiscoveredPlugin): Promise<Array<ScannedPlugin>> => {
 			const fingerprint = vst3ModuleFingerprint(plugin.path);
 			const decision = vst3CatalogDecision(scanCache, plugin.path, fingerprint, scanMode);
@@ -1567,26 +1727,81 @@ export function registerStudioIpcHandlers(): void {
 					scanDiagnostics: `shell=${plugin.path}; cache=authoritative-miss; scan=not-run(explicit rescan required)`,
 				})];
 			}
-			// Popup wait is indefinite for the process, bounded for the
-			// catalog: after 25s the module shows as 認証待ち and the scan
-			// continues in the background (no duplicate spawn). This
-			// applies to every vendor, not only WaveShell: a hidden or
-			// killed first-run/licence dialog makes authorized plugins
-			// vanish from the catalog.
+			// Popup wait is bounded for the catalog: after 25s the
+			// module shows as 認証待ち and the scan continues in the
+			// background (no duplicate spawn). This applies to every
+			// vendor, not only WaveShell: a hidden first-run/licence
+			// dialog makes authorized plugins vanish from the
+			// catalog. Recovery: an explicit/force retry that finds
+			// the pending scan older than the restart threshold
+			// kills and respawns it instead of rejoining a possibly
+			// hung process; the hard timeout bounds it regardless.
 			const pendingKey = `${plugin.path}|${fingerprint?.size ?? 'none'}|${fingerprint?.mtimeMs ?? 'none'}`;
-			let pending = pendingScans.get(pendingKey);
-			if (pending == null) {
-				pending = runScan(plugin).finally(() => pendingScans.delete(pendingKey));
-				pendingScans.set(pendingKey, pending);
+			// Acquire the pending scan. Ending a stale/superseded
+			// scan awaits its process exit, which yields: another
+			// concurrent explicit scan may spawn meanwhile, so
+			// re-check after every await and only spawn when the
+			// slot is still empty (check-and-set stays synchronous,
+			// so one module never gets two concurrent scans).
+			let pendingEntry = pendingScans.get(pendingKey);
+			for (let pass = 0; pass < 8; pass += 1) {
+				if (
+					pendingEntry != null &&
+					shouldRestartPendingVst3Scan({startedAtMs: pendingEntry.startedAtMs, nowMs: Date.now(), mode: scanMode})
+				) {
+					logger.warn('Restarting stale pending VST3 scan on explicit retry', {path: plugin.path});
+					await endPendingScan(pendingKey, pendingEntry);
+					pendingEntry = pendingScans.get(pendingKey);
+					continue;
+				}
+				if (pendingEntry != null) break;
+				// Same module, different fingerprint: the file was
+				// replaced while an old scan is pending. End the
+				// old scan instead of running both and letting the
+				// stale result race the new cache entry.
+				const superseded = [...pendingScans].filter(
+					([key, entry]) => entry.path === plugin.path && key !== pendingKey,
+				);
+				if (superseded.length > 0) {
+					for (const [key, entry] of superseded) await endPendingScan(key, entry);
+					pendingEntry = pendingScans.get(pendingKey);
+					continue;
+				}
+				const started = runScan(plugin);
+				const entry: PendingScan = {
+					...started,
+					promise: started.promise.finally(() => {
+						// Only clear our own entry: a retry restart may
+						// already have replaced it with a fresh scan.
+						if (pendingScans.get(pendingKey) === entry) pendingScans.delete(pendingKey);
+					}),
+				};
+				pendingScans.set(pendingKey, entry);
+				pendingEntry = entry;
+				break;
 			}
+			if (pendingEntry == null) {
+				// Acquisition kept losing races; join whatever is
+				// pending now or report explicitly instead of
+				// spawning a duplicate.
+				pendingEntry = pendingScans.get(pendingKey);
+				if (pendingEntry == null) {
+					return [withAuthorizationInfo({...plugin, isWaveShell: isWaveShellModule(plugin.path), scanError: 'プラグインスキャンを開始できませんでした。再スキャンしてください。', blacklistCandidate: false})];
+				}
+			}
+			const pending = pendingEntry.promise;
 			// Store on completion even when the catalog wait below
 			// times out (popup-pending): the background result lands
 			// in the cache unless a force rescan superseded us.
 			void pending.then((result) => storeScanResult(plugin, fingerprint, result));
+			let waitTimer: ReturnType<typeof setTimeout> | undefined;
 			const waited = await Promise.race([
 				pending,
-				new Promise<null>((resolve) => setTimeout(() => resolve(null), 25000)),
+				new Promise<null>((resolve) => {
+					waitTimer = setTimeout(() => resolve(null), 25000);
+				}),
 			]);
+			if (waitTimer != null) clearTimeout(waitTimer);
 			if (waited != null) return waited;
 			return [withAuthorizationInfo({...plugin, isWaveShell: isWaveShellModule(plugin.path), scanError: 'popup-pending: プラグインスキャン継続中。ポップアップが表示されている場合は完了し、しばらくして再スキャンしてください。', blacklistCandidate: false, scanDiagnostics: `shell=${plugin.path}; cache=${force ? 'force-rescan' : 'miss'}; scan=catalog-timeout-25s(background continues); failedStage=catalog-wait`})];
 		};
@@ -1810,6 +2025,16 @@ export function registerStudioIpcHandlers(): void {
 		return {ok: true, data: state};
 	});
 	ipcMain.handle(STUDIO_IPC_CHANNELS.discordSetSending, (_event, enabled: unknown) => {
+		if (enabled === true && studioEngine.getStatus().gateAck.failed) {
+			// Unacknowledged mute/PTT/block gate: fail closed
+			// instead of starting a send whose gate is unproven.
+			setDiscordSending(false);
+			syncDiscordActivity();
+			return {
+				ok: false,
+				error: 'ミュート／PTTゲートの適用を確認できないためMix送信を開始できません（無送信）。',
+			};
+		}
 		if (enabled === true && !isDiscordVoiceSendGateOpen()) {
 			setDiscordSending(false);
 			syncDiscordActivity();
@@ -1822,8 +2047,10 @@ export function registerStudioIpcHandlers(): void {
 	ipcMain.handle(STUDIO_IPC_CHANNELS.discordSendMessage, async (_event, channelId: unknown, content: unknown) =>
 		sendDiscordMessage(channelId, content),
 	);
-	ipcMain.handle(STUDIO_IPC_CHANNELS.discordMessages, async (_event, channelId: unknown, limit: unknown, force?: unknown) =>
-		listDiscordMessages(channelId, limit, force === true),
+	ipcMain.handle(
+		STUDIO_IPC_CHANNELS.discordMessages,
+		async (_event, channelId: unknown, limit: unknown, force?: unknown, explicit?: unknown) =>
+			listDiscordMessages(channelId, limit, force === true, explicit === true),
 	);
 	ipcMain.handle(STUDIO_IPC_CHANNELS.discordOverview, async (_event, guildId: unknown, full?: unknown) =>
 		getDiscordGuildOverview(guildId, full === true),
@@ -1836,10 +2063,18 @@ export function registerStudioIpcHandlers(): void {
 	ipcMain.handle(STUDIO_IPC_CHANNELS.discordSetReceiving, (_event, enabled: unknown) =>
 		setDiscordReceiving(enabled),
 	);
-	ipcMain.handle(STUDIO_IPC_CHANNELS.updateActivity, (event, raw: unknown) => {
+	// Renderer worklet sink proof for Discord receive playback
+	// (frames accepted + AudioContext state + start failure).
+	// Fire-and-forget, throttled renderer-side; validated in
+	// the adapter. Without it, main-sink delivery alone would
+	// be claimed as playback.
+	ipcMain.on(STUDIO_IPC_CHANNELS.discordReceivePlayback, (_event, report: unknown) => {
+		noteDiscordReceivePlaybackReport(report);
+	});
+	ipcMain.handle(STUDIO_IPC_CHANNELS.updateActivity, async (event, raw: unknown) => {
 		// Per-source ownership (ActivityAggregator): the voice
 		// connection owns inCall, mixer/settings own their UI
-		// visibility, manual test toggles own the manual flags.
+		// visibility, unknown sources are ignored.
 		registerStudioWindow(event.sender.id);
 		const report = (raw ?? {}) as ActivityReport;
 		if (typeof report.metersVisible === 'boolean') {
@@ -1848,7 +2083,49 @@ export function registerStudioIpcHandlers(): void {
 			metersVisibleByWindow.set(event.sender.id, bySource);
 		}
 		applyActivityReport(report);
-		return powerManager.update(lastActivity, Date.now());
+		const plan = powerManager.update(lastActivity, Date.now());
+		// Gate reports (mute/PTT/masterSendBlocked, source
+		// 'voice') are acked only after main applied them and
+		// the native engine acked the activity command (or is
+		// stopped, when no Master audio exists and the stored
+		// gate ships on spawn). The renderer must not claim a
+		// gate applied without this echo; on failure main has
+		// already latched the Master portion fail-closed in
+		// the engine, and a live Discord send is stopped here
+		// too (its PCM tap is main-gated) instead of trusting
+		// a hung engine to honor the block. Direct audio
+		// share is a separate path and is not stopped.
+		const isGateReport =
+			report.source === 'voice' &&
+			(typeof report.voiceSendMuted === 'boolean' ||
+				typeof report.pushToTalkGated === 'boolean' ||
+				typeof report.masterSendBlocked === 'boolean');
+		if (!isGateReport) return plan;
+		const desired = {
+			voiceSendMuted: lastActivity.voiceSendMuted === true,
+			pushToTalkGated: lastActivity.pushToTalkGated === true,
+			masterSendBlocked: lastActivity.masterSendBlocked === true,
+		};
+		const gateSeq = typeof report.gateSeq === 'number' ? report.gateSeq : 0;
+		if (gateSeq > latestGateReportSeq) latestGateReportSeq = gateSeq;
+		const ack = await studioEngine.waitForGateAck(
+			desired,
+			2_000,
+			() => gateSeq >= latestGateReportSeq,
+		);
+		if (!ack.ok && gateSeq >= latestGateReportSeq && getDiscordBotState().sending) {
+			setDiscordSending(false);
+			syncDiscordActivity();
+		}
+		return {
+			...plan,
+			gateAck: {
+				ok: ack.ok,
+				engineAcked: ack.engineAcked,
+				error: ack.error,
+				...desired,
+			},
+		};
 	});
 	ipcMain.handle(STUDIO_IPC_CHANNELS.powerPlan, () => {
 		const plan = powerManager.update(lastActivity, Date.now());
