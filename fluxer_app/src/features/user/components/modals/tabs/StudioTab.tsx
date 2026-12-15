@@ -650,8 +650,6 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 	const [foundIndex, setFoundIndex] = useState(0);
 	const [pluginFilter, setPluginFilter] = useState('');
 	const [scanStatus, setScanStatus] = useState('未スキャン');
-	// Call test panel
-	const [activity, setActivity] = useState({inCall: false, liveSharing: false, discordSending: false});
 	const [powerText, setPowerText] = useState('');
 	const [dirty, setDirty] = useState(false);
 	const [savedText, setSavedText] = useState('');
@@ -1111,7 +1109,6 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 	const showMixerSettings = isStudioSettingsSectionVisible('studio-mixer');
 	const showTracksSettings = isStudioSettingsSectionVisible('studio-tracks');
 	const showEmbeddedMixer = isStudioMixerUiVisible();
-	const showManualTest = isStudioSettingsSectionVisible('studio-test');
 	const showEngineStatus = showEmbeddedMixer || showPluginSettings || showMixerSettings;
 	const msg = (section: string): React.ReactElement | null => {
 		const m = messages[section];
@@ -1159,16 +1156,6 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 		: [];
 
 	// ---- actions ----
-	const applyActivity = async (next: typeof activity): Promise<void> => {
-		setActivity(next);
-		try {
-			const plan = await api.updateActivity({...next, studioUiVisible: isStudioMixerUiVisible(), metersVisible: isStudioMixerUiVisible() && displayVisible, source: 'test'});
-			setPowerText(powerPlanText(plan));
-		} catch (error) {
-			setPowerText(`電源プラン取得失敗: ${String(error)}`);
-		}
-	};
-
 	const resetSettings = async (): Promise<void> => {
 		if (!window.confirm('レイテンシ補正・表示設定を初期化？ 画質・Discord・品質ティア・ルーティング・非表示の旧設定は保持。Ctrl+Z可。')) return;
 		// Displayed settings only: hidden legacy Master gain/
@@ -1494,42 +1481,7 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 							/>
 						</section>
 					) : undefined}
-					testExtras={showManualTest ? <>
-				<Section id="studio-test" title="通話テスト">
-					<Note>有効化でチェーン・入力が動作。処理は固定・追加入力・{STEREO_BUS_DISPLAY_NAME}のみ（Masterはメーターのみ）。</Note>
-					<Check
-						label="通話中（固定トラックのインサートチェーン有効）"
-						checked={activity.inCall}
-						onChange={(v) => void applyActivity({...activity, inCall: v})}
 					/>
-					<Check
-						label="Live共有中（入力キャプチャ 有効）"
-						checked={activity.liveSharing}
-						onChange={(v) => void applyActivity({...activity, liveSharing: v})}
-					/>
-					<Check
-						label="Discord送信中（Botアダプタ 有効）"
-						checked={activity.discordSending}
-						onChange={(v) => void applyActivity({...activity, discordSending: v})}
-					/>
-					<div className={styles.row}>
-						<Btn
-							onClick={() => void applyActivity({inCall: true, liveSharing: true, discordSending: true})}
-						>
-							全機能を有効化
-						</Btn>
-						<Btn
-							onClick={() =>
-								void applyActivity({inCall: false, liveSharing: false, discordSending: false})
-							}
-						>
-							全て無効化（通話外・低CPU）
-						</Btn>
-					</div>
-					{powerText && <Note>{powerText}</Note>}
-				</Section>
-				</> : undefined}
-				/>
 				<VideoSettingsSection
 					data-flx="user.studio-tab.video-settings-section"
 					sourceExtras={<>
