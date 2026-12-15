@@ -11,9 +11,12 @@ import {
 	DISCORD_SEND_FRAME_BYTES,
 	DISCORD_SEND_PRIME_BYTES,
 	isDisallowedIntentsError,
+	listDiscordMessages,
 	normalizeDiscordMessageLimit,
 	plcFrame,
+	receiveCatchupFrames,
 	receiveConsumeFrames,
+	RECEIVE_MAX_CATCHUP_FRAMES,
 	discordVoiceBlockReason,
 	getDiscordBotState,
 	invalidateMembers,
@@ -197,6 +200,51 @@ describe('Discord voice buffering', () => {
 		vi.advanceTimersByTime(100);
 		expect(out).toHaveLength(7); // then the timer stops
 	});
+	it('late receive tick repays schedule debt as one burst chunk', () => {
+		// Pure schedule math: on-time/short-late ticks emit one
+		// frame; each whole missed 20 ms slot adds one, capped.
+		expect(receiveCatchupFrames(0)).toBe(1);
+		expect(receiveCatchupFrames(19)).toBe(1);
+		expect(receiveCatchupFrames(20)).toBe(2);
+		expect(receiveCatchupFrames(160)).toBe(9);
+		expect(receiveCatchupFrames(60_000)).toBe(RECEIVE_MAX_CATCHUP_FRAMES);
+		expect(receiveCatchupFrames(Number.NaN)).toBe(1);
+
+		// Fake only the interval; Date.now is stubbed separately so
+		// the tick can fire LATE (a blocked main process coalesces
+		// missed interval slots into one late callback, which fake
+		// timers would otherwise replay as on-time ticks).
+		vi.useFakeTimers({toFake: ['setInterval', 'clearInterval']});
+		let nowMs = 1_000_000;
+		const dateSpy = vi.spyOn(Date, 'now').mockImplementation(() => nowMs);
+		const out: Array<Float32Array> = [];
+		setDiscordReceivePcmSink((samples) => out.push(samples));
+		// Ten sequential frames queue while the main process is
+		// stalled (tick cannot fire), then the tick runs 160 ms
+		// behind schedule. It must emit the due frames in ONE
+		// chunk so the renderer ring refills at once; releasing
+		// one frame per tick left the ring at zero standing fill
+		// and receive severely choppy thereafter.
+		for (let i = 0; i < 10; i++) {
+			queueReceivedPcm('user-late', new Float32Array(960 * 2).fill((i + 1) / 100));
+		}
+		nowMs += 180; // tick was due at +20, fires at +180
+		vi.advanceTimersByTime(20);
+		expect(out).toHaveLength(1);
+		const chunk = out[0]!;
+		expect(chunk.length).toBe(9 * 960 * 2);
+		for (let i = 0; i < 9; i++) {
+			expect(chunk[i * 960 * 2]).toBeCloseTo((i + 1) / 100, 6);
+		}
+		// Next tick is back on schedule: exactly one frame (the
+		// tenth queued frame), no lingering debt burst.
+		nowMs += 20;
+		vi.advanceTimersByTime(20);
+		dateSpy.mockRestore();
+		expect(out).toHaveLength(2);
+		expect(out[1]!.length).toBe(960 * 2);
+		expect(out[1]![0]).toBeCloseTo(0.1, 6);
+	});
 	it('intent stages try both privileged, each alone, then base', () => {
 		expect(DISCORD_INTENT_STAGES.map((stage) => [stage.messageContent, stage.guildMembers])).toEqual([
 			[true, true], [true, false], [false, true], [false, false],
@@ -215,6 +263,15 @@ describe('Discord voice buffering', () => {
 		expect(normalizeDiscordMessageLimit('20')).toBe(20);
 		expect(normalizeDiscordMessageLimit(undefined)).toBe(20);
 		expect(normalizeDiscordMessageLimit(Number.NaN)).toBe(20);
+	});
+	it('explicit history fetch (force) is accepted and never fakes success', async () => {
+		// No login in this suite: both paths must report the real
+		// failure instead of serving a cached empty history as ok.
+		const plain = await listDiscordMessages('123456789012345678', 20);
+		const forced = await listDiscordMessages('123456789012345678', 20, true);
+		expect(plain.ok).toBe(false);
+		expect(forced.ok).toBe(false);
+		expect(forced.error).toBeTruthy();
 	});
 	it('speak permission loss is a named send blocker', () => {
 		const base = {botSelfMute: false, botSelfDeaf: false, botServerMute: false, botServerDeaf: false};
