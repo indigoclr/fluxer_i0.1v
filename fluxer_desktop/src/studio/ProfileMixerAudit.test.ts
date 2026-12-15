@@ -207,17 +207,18 @@ describe('self-capture differentials vs Rust', () => {
 		expect(renderLoopbackSelfCapture({routes, sources: sources as never})).toBe(true);
 	});
 
-	it('monitor terminal does not count master gain/mute', () => {
+	it('monitor switch terminal carries no signal and caps nothing', () => {
 		const sources = [{id: 'in-1', kind: 'mixer-input', inputKind: 'wasapi-loopback'}];
 		const routes = [
 			route('r1', 'in-1', 'bus-1'),
 			route('r2', 'bus-1', 'master-in', 'local-monitor'),
 		];
-		// Master muted + hot: monitor playback bypasses the master
-		// fader, so the cap is computed from the 0 dB terminal.
+		// No cue mix exists: Monitor playback is Master OUT itself
+		// and this input never reaches Master, so there is no
+		// self-capture loop and no gain cap (mirrors Rust).
+		expect(renderLoopbackSelfCapture({routes, sources: sources as never})).toBe(false);
 		const gains = effectiveRouteGainsDb(routes, context(sources, 12, true));
-		expect(gains.get('r1')).toBeLessThanOrEqual(FEEDBACK_LOOP_GAIN_CAP_DB);
-		expect(gains.get('r1')).toBe(FEEDBACK_LOOP_GAIN_CAP_DB);
+		expect(gains.get('r1')).toBe(0);
 	});
 
 	it('coherent count is per input, not global', () => {
