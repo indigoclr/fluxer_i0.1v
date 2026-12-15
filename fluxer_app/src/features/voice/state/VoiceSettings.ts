@@ -68,6 +68,7 @@ export type VoiceSettingsUpdate = Partial<{
 	outputDeviceId: string;
 	videoDeviceId: string;
 	inputVolume: number;
+	inputVolumeMigratedToFixedTrackV1: boolean;
 	outputVolume: number;
 	stereoMicrophone: boolean | null;
 	cameraResolution: CameraResolution;
@@ -410,6 +411,7 @@ class VoiceSettings {
 	outputDeviceId = 'default';
 	videoDeviceId = 'default';
 	inputVolume = 100;
+	inputVolumeMigratedToFixedTrackV1 = false;
 	outputVolume = 100;
 	stereoMicrophonePrefV1: boolean | null = null;
 	voiceProcessingLegacyBackupV1: VoiceProcessingLegacyBackupV1 | null = null;
@@ -586,6 +588,7 @@ class VoiceSettings {
 				'outputDeviceId',
 				'videoDeviceId',
 				'inputVolume',
+				'inputVolumeMigratedToFixedTrackV1',
 				'outputVolume',
 				'stereoMicrophonePrefV1',
 				'voiceProcessingLegacyBackupV1',
@@ -942,6 +945,8 @@ class VoiceSettings {
 		if (validated.outputDeviceId !== undefined) this.outputDeviceId = validated.outputDeviceId;
 		if (validated.videoDeviceId !== undefined) this.videoDeviceId = validated.videoDeviceId;
 		if (validated.inputVolume !== undefined) this.inputVolume = validated.inputVolume;
+		if (validated.inputVolumeMigratedToFixedTrackV1 !== undefined)
+			this.inputVolumeMigratedToFixedTrackV1 = validated.inputVolumeMigratedToFixedTrackV1;
 		if (validated.outputVolume !== undefined) this.outputVolume = validated.outputVolume;
 		if (validated.stereoMicrophone !== undefined) this.stereoMicrophone = validated.stereoMicrophone;
 		if (validated.cameraResolution !== undefined) this.cameraResolution = validated.cameraResolution;
@@ -1062,6 +1067,8 @@ class VoiceSettings {
 			outputDeviceId: data.outputDeviceId ?? this.outputDeviceId,
 			videoDeviceId: data.videoDeviceId ?? this.videoDeviceId,
 			inputVolume: clampVoiceVolumePercent(data.inputVolume ?? this.inputVolume),
+			inputVolumeMigratedToFixedTrackV1:
+				data.inputVolumeMigratedToFixedTrackV1 ?? this.inputVolumeMigratedToFixedTrackV1,
 			outputVolume: clampVoiceVolumePercent(data.outputVolume ?? this.outputVolume),
 			stereoMicrophone:
 				data.stereoMicrophone === undefined ? this.stereoMicrophone : validateStereoMicrophone(data.stereoMicrophone),
