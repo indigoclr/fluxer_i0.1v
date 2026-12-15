@@ -14,10 +14,26 @@
 //!   cap; as a direct audio-share designation it is refused before
 //!   capture (own playback cannot be separated). It is never used as
 //!   a silent fallback for per-app capture.
-//! - Channel pair: the PulseAudio simple API cannot select a
-//!   non-default pair of a multichannel source reliably, so a pair
-//!   starting above channel 1 is refused with an explicit error and
-//!   no capture, never silently recorded from the default pair.
+//! - Channel pair: a pair is never selected by asking the server
+//!   for a stereo downmix (that could mix in other pairs). The
+//!   source layout (channel count + channel map) is resolved via
+//!   `pactl`, the record stream is opened with exactly that layout
+//!   (`pa_simple_new` sample spec + `pa_channel_map`), and the
+//!   requested pair is extracted locally from the full multichannel
+//!   stream. If the layout cannot be verified, the pair is outside
+//!   the source, or the map has unknown/duplicate positions, capture
+//!   is refused with an explicit error and no audio, retrying in
+//!   case the device (re)appears; a different pair is never
+//!   substituted silently. A mono source (pair 1-2 only) and a
+//!   two-channel source whose map `pactl` did not report keep the
+//!   plain stereo request, since no other pair exists to confuse.
+//! - Clock drift: the server resamples to a nominal 48 kHz, but its
+//!   clock and the engine tick still drift apart. Both the Pulse
+//!   and the `pw-record` path therefore run the same
+//!   `DriftController` + resampler as Windows capture, observing
+//!   ring fill before each push, and trim standing fill
+//!   oldest-first, so a stall backlog cannot become permanent
+//!   latency and drift does not turn into periodic drops/underruns.
 //! - ProcessLoopback (app output): PipeWire per-node capture via
 //!   `pw-record --target <object.serial>` after a `pw-dump` lookup of
 //!   the target pid's `Stream/Output/Audio` node. If the tools or the
@@ -30,21 +46,33 @@
 //! crates) and loaded with dlopen at runtime, never linked, so a
 //! system without it still starts the engine and gets an explicit
 //! capture error instead of a silent loader death. The server
-//! resamples to 48 kHz stereo float32 for us (sample spec), so no
-//! local resampler is needed; a mono source is upmixed by the server.
+//! resamples to 48 kHz float32 for us (sample spec); a mono source
+//! is upmixed by the server. The local resampler only applies the
+//! small clock-drift correction described above.
 //!
 //! `pa_simple_read` blocks until a fragment arrives, and a suspended
 //! source (e.g. the monitor of an idle sink) may deliver nothing for
 //! a long time. The blocking read therefore runs on an inner thread:
-//! stopping a capture sets a flag and returns immediately instead of
-//! joining a thread stuck in `read`. The inner thread checks the flag
-//! before pushing, so a detached reader never feeds a later capture
-//! generation; it exits (freeing the stream) as soon as data or an
-//! error arrives, or at process exit. The alternative — joining a
-//! blocked read — would hang config changes and shutdown.
+//! stopping a capture closes a gate and returns immediately instead
+//! of joining a thread stuck in `read`. The gate serializes the
+//! reader's check-and-push against the stop, so a detached reader
+//! can never push a stale fragment into a later capture generation
+//! (the fixed-input ring is reused across generations); it exits
+//! (freeing the stream) as soon as data or an error arrives, or at
+//! process exit. Detached blocked readers are capped per
+//! source/device and globally, so stop/start cycles on a suspended
+//! source cannot accumulate readers (or server streams) without
+//! bound, and one wedged source cannot exhaust the budget for the
+//! others. Past a cap, new sessions fail explicitly and retry, so
+//! capture recovers by itself once blocked readers wake and exit.
+//! The alternative — joining a blocked read — would hang config
+//! changes and shutdown.
 
-use super::{CaptureKind, EventSink, Ring, CAPTURE_RING_TRIM_FRAMES};
-use std::collections::HashSet;
+use super::{
+    CaptureKind, EventSink, Ring, CAPTURE_RING_TARGET_FRAMES, CAPTURE_RING_TRIM_FRAMES,
+};
+use crate::dsp::{DriftController, Resampler};
+use std::collections::{HashMap, HashSet};
 use std::ffi::{c_char, c_void, CString};
 use std::io::Read;
 use std::path::PathBuf;
@@ -80,6 +108,58 @@ struct PaBufferAttr {
     fragsize: u32,
 }
 
+/// `pa_channel_map` (pulse/channelmap.h): a channel count plus one
+/// `pa_channel_position_t` per channel, `PA_CHANNELS_MAX` = 32
+/// entries; unused entries are `PA_CHANNEL_POSITION_INVALID` (-1),
+/// matching `pa_channel_map_init`.
+#[repr(C)]
+struct PaChannelMap {
+    channels: u8,
+    map: [i32; PA_CHANNELS_MAX],
+}
+
+const PA_CHANNELS_MAX: usize = 32;
+
+/// `pa_channel_position_t` value for a `pactl` channel-map name
+/// (pulse/channelmap.h order: mono=0, front-left=1, front-right=2,
+/// front-center=3, rear-center=4, rear-left=5, rear-right=6, lfe=7,
+/// front-left-of-center=8, front-right-of-center=9, side-left=10,
+/// side-right=11, aux0..aux31=12..43, top-center=44,
+/// top-front-left=45, top-front-right=46, top-front-center=47,
+/// top-rear-left=48, top-rear-right=49, top-rear-center=50).
+/// Aliases `left`/`right`/`center`/`subwoofer` are the names
+/// `pa_channel_position_from_string` also accepts.
+fn channel_position(name: &str) -> Option<i32> {
+    Some(match name {
+        "mono" => 0,
+        "front-left" | "left" => 1,
+        "front-right" | "right" => 2,
+        "front-center" | "center" => 3,
+        "rear-center" => 4,
+        "rear-left" => 5,
+        "rear-right" => 6,
+        "lfe" | "subwoofer" => 7,
+        "front-left-of-center" => 8,
+        "front-right-of-center" => 9,
+        "side-left" => 10,
+        "side-right" => 11,
+        "top-center" => 44,
+        "top-front-left" => 45,
+        "top-front-right" => 46,
+        "top-front-center" => 47,
+        "top-rear-left" => 48,
+        "top-rear-right" => 49,
+        "top-rear-center" => 50,
+        _ => {
+            let index: i32 = name.strip_prefix("aux")?.parse().ok()?;
+            if !(0..32).contains(&index) {
+                return None;
+            }
+            12 + index
+        }
+    })
+}
+
 enum PaSimple {}
 
 // libpulse is loaded with dlopen at runtime, never linked: a system
@@ -98,7 +178,7 @@ type PaSimpleNewFn = unsafe extern "C" fn(
     *const c_char,
     *const c_char,
     *const PaSampleSpec,
-    *const c_void,
+    *const PaChannelMap,
     *const PaBufferAttr,
     *mut i32,
 ) -> *mut PaSimple;
@@ -207,9 +287,202 @@ fn pa_error_message(error: i32) -> String {
     }
 }
 
-/// 10 ms of 48 kHz stereo f32, matching the engine tick.
+/// 10 ms of 48 kHz f32 per Pulse read (two engine ticks; the
+/// drift controller's trough target is one tick, 240 frames).
 const CHUNK_FRAMES: usize = 480;
-const CHUNK_BYTES: usize = CHUNK_FRAMES * 2 * 4;
+
+// ---------------------------------------------------------------------
+// Source layout + pair extraction
+// ---------------------------------------------------------------------
+
+/// A verified multichannel source layout: open the stream with
+/// exactly these channels/positions (identity remix on the server)
+/// and extract `pair_start`/`pair_start + 1` locally.
+#[derive(Clone, Debug, PartialEq)]
+struct SourceLayout {
+    channels: usize,
+    positions: Vec<i32>,
+    pair_start: usize,
+}
+
+impl SourceLayout {
+    fn validate(
+        channels: usize,
+        channel_map: &[String],
+        pair_start: usize,
+    ) -> Result<Self, String> {
+        let pair_label = format!("Ch {}-{}", pair_start + 1, pair_start + 2);
+        if channels > PA_CHANNELS_MAX {
+            return Err(format!(
+                "source has {channels} channels, above the PulseAudio maximum of \
+                 {PA_CHANNELS_MAX}; refusing to record {pair_label} from a \
+                 truncated layout"
+            ));
+        }
+        if pair_start + 2 > channels {
+            return Err(format!(
+                "{pair_label} is outside this {channels}-channel source; \
+                 refusing to record a different pair instead"
+            ));
+        }
+        if channel_map.len() != channels {
+            return Err(format!(
+                "source channel map has {} entries for {channels} channels; \
+                 the layout cannot be verified, so {pair_label} is not recorded \
+                 from a guessed layout",
+                channel_map.len()
+            ));
+        }
+        let mut positions = Vec::with_capacity(channels);
+        for name in channel_map {
+            let Some(position) = channel_position(name) else {
+                return Err(format!(
+                    "source channel map entry '{name}' is not a known PulseAudio \
+                     channel position; the layout cannot be verified, so \
+                     {pair_label} is not recorded from a guessed layout"
+                ));
+            };
+            if positions.contains(&position) {
+                return Err(format!(
+                    "source channel map repeats '{name}'; server remixing of a \
+                     duplicated position is ambiguous, so {pair_label} is not \
+                     recorded from it"
+                ));
+            }
+            positions.push(position);
+        }
+        Ok(Self { channels, positions, pair_start })
+    }
+
+    fn pa_channel_map(&self) -> PaChannelMap {
+        let mut map = [-1i32; PA_CHANNELS_MAX];
+        map[..self.positions.len()].copy_from_slice(&self.positions);
+        PaChannelMap { channels: self.channels as u8, map }
+    }
+}
+
+/// Extract exactly the layout's pair from interleaved multichannel
+/// samples into interleaved stereo. Other channels never leak in;
+/// non-finite samples are silenced, not propagated.
+fn extract_pair(input: &[f32], layout: &SourceLayout, out: &mut Vec<f32>) {
+    out.clear();
+    for frame in input.chunks_exact(layout.channels) {
+        for offset in [layout.pair_start, layout.pair_start + 1] {
+            let value = frame[offset];
+            out.push(if value.is_finite() { value } else { 0.0 });
+        }
+    }
+}
+
+// ---------------------------------------------------------------------
+// Clock-drift correction (same controller/resampler as Windows)
+// ---------------------------------------------------------------------
+
+/// Which standing-fill cap a path trims to after each push. The cap
+/// must cover the drift trough target plus one delivery packet, or
+/// normal packets would be cut; it must stay bounded, or a stall
+/// backlog would sit in the ring as permanent latency.
+#[derive(Clone, Copy)]
+enum TrimMode {
+    /// Pulse fragments are `CHUNK_FRAMES`; keep the previous bound
+    /// (two fragments) so a server quantum larger than the fragment
+    /// is not cut in half.
+    Pulse,
+    /// `pw-record` pipe reads carry up to a PipeWire quantum; the
+    /// cap is the trough target plus that packet.
+    Process,
+}
+
+struct DriftCorrector {
+    drift: DriftController,
+    resampler: Resampler,
+    out: Vec<f32>,
+    trim_mode: TrimMode,
+}
+
+impl DriftCorrector {
+    fn new(trim_mode: TrimMode) -> Self {
+        Self {
+            drift: DriftController::new(CAPTURE_RING_TARGET_FRAMES),
+            resampler: Resampler::new(48_000),
+            out: Vec::with_capacity(8192),
+            trim_mode,
+        }
+    }
+
+    /// Drift-correct one interleaved-stereo packet. Ring fill is
+    /// observed before the push (the trough, as on Windows), so the
+    /// controller steers standing latency toward the target instead
+    /// of reacting to the packet just added. The corrected packet
+    /// is in `out()`; push it and trim to `trim_cap_frames()`.
+    fn process(&mut self, stereo: &[f32], ring: &Ring) {
+        self.out.clear();
+        if stereo.is_empty() {
+            return;
+        }
+        self.resampler.set_drift_ppm(self.drift.update(ring.fill_frames()));
+        self.resampler.process(stereo, 2, 0, &mut self.out);
+    }
+
+    fn out(&self) -> &[f32] {
+        &self.out
+    }
+
+    fn trim_cap_frames(&self) -> usize {
+        let packet_frames = self.out.len() / 2;
+        match self.trim_mode {
+            TrimMode::Pulse => CAPTURE_RING_TRIM_FRAMES.max(packet_frames * 2),
+            TrimMode::Process => {
+                CAPTURE_RING_TRIM_FRAMES.max(CAPTURE_RING_TARGET_FRAMES + packet_frames)
+            }
+        }
+    }
+
+    fn push_to_ring(&mut self, stereo: &[f32], ring: &Ring) {
+        self.process(stereo, ring);
+        if !self.out.is_empty() {
+            ring.push(&self.out);
+            ring.trim_to_frames(self.trim_cap_frames());
+        }
+    }
+}
+
+/// Serializes a Pulse reader's check-and-push against session stop.
+/// Without it, a reader that checked the stop flag just before it
+/// was set could still push one stale fragment after detach —
+/// into the reused fixed-input ring, after the next generation
+/// started. With the gate, a push either completes before stop
+/// returns (and is cleared with the old generation) or is dropped.
+#[derive(Clone)]
+struct SessionGate {
+    stopped: Arc<Mutex<bool>>,
+}
+
+impl SessionGate {
+    fn new() -> Self {
+        Self { stopped: Arc::new(Mutex::new(false)) }
+    }
+    fn stop(&self) {
+        if let Ok(mut stopped) = self.stopped.lock() {
+            *stopped = true;
+        }
+    }
+    fn is_stopped(&self) -> bool {
+        self.stopped.lock().map(|stopped| *stopped).unwrap_or(true)
+    }
+    /// Push + trim unless stopped. Returns whether it pushed.
+    fn push_if_active(&self, ring: &Ring, samples: &[f32], trim_cap_frames: usize) -> bool {
+        let Ok(stopped) = self.stopped.lock() else {
+            return false;
+        };
+        if *stopped {
+            return false;
+        }
+        ring.push(samples);
+        ring.trim_to_frames(trim_cap_frames);
+        true
+    }
+}
 
 // ---------------------------------------------------------------------
 // Capture entry point (mirrors capture_windows::run_capture)
@@ -251,24 +524,10 @@ pub fn run_capture(
 ) {
     // Permanent refusals: report once, never capture, wait for stop.
     // Retrying these could only succeed by capturing the wrong thing.
-    if let CaptureKind::Endpoint { channel_pair_start, .. } = kind {
-        if channel_pair_start != 0 {
-            events(serde_json::json!({
-                "type": "error",
-                "source": source_name,
-                "message": format!(
-                    "capture '{source_name}': channel pair starting at {} cannot be \
-                     selected through the PulseAudio simple API on Linux; \
-                     refusing to record a different pair instead. No audio \
-                     is captured from this source until the first pair is \
-                     selected or pair selection is implemented.",
-                    channel_pair_start + 1
-                ),
-            }));
-            wait_for_stop(&stop);
-            return;
-        }
-    }
+    // (A non-first channel pair is not one: it is captured by
+    // full-layout extraction, or refused explicitly per attempt in
+    // capture_once when the layout cannot be verified, retrying so
+    // a device that appears later recovers without a restart.)
     if let CaptureKind::ProcessLoopback { target_process_id } = kind {
         let refusal = if target_process_id == 0 {
             Some("app-output capture has no target process selected".to_string())
@@ -343,10 +602,14 @@ fn capture_once(
 ) -> Result<(), String> {
     match kind {
         CaptureKind::Endpoint { device_id, channel_pair_start } => {
-            // Non-zero pairs are refused in run_capture before
-            // this point; never record a substitute pair.
-            debug_assert_eq!(*channel_pair_start, 0);
-            pulse_session(device_id.clone(), ring, events, source_name, stop, state)
+            // Resolve the exact source layout first; a pair that
+            // cannot be verified is an explicit error here (no
+            // audio, retry), never a substitute pair or downmix.
+            let layout = resolve_endpoint_layout(device_id, *channel_pair_start)?;
+            if stop.load(Ordering::SeqCst) {
+                return Ok(());
+            }
+            pulse_session(device_id.clone(), layout, ring, events, source_name, stop, state)
         }
         CaptureKind::RenderLoopback { device_id } => {
             let dev = match device_id {
@@ -354,7 +617,9 @@ fn capture_once(
                 // Server magic name for the default sink's monitor.
                 None => "@DEFAULT_MONITOR@".to_string(),
             };
-            pulse_session(Some(dev), ring, events, source_name, stop, state)
+            // A monitor is taken as a stereo downmix of the sink
+            // by design; no channel pair is selected here.
+            pulse_session(Some(dev), None, ring, events, source_name, stop, state)
         }
         CaptureKind::ProcessLoopback { target_process_id, .. } => {
             process_session(*target_process_id, ring, events, source_name, stop, state)
@@ -371,6 +636,87 @@ fn monitor_source_name(sink: &str) -> String {
     }
 }
 
+/// Layout decision for one enumerated source. `Ok(None)` is the
+/// plain stereo request, allowed only when no other pair exists:
+/// a mono source (server upmix) or a two-channel source whose map
+/// `pactl` did not report. A multichannel source always goes
+/// through verified full-layout extraction, pair 1-2 included —
+/// a stereo request there would be a downmix of every pair.
+fn layout_for_device(
+    device: &PactlDevice,
+    pair_start: usize,
+) -> Result<Option<SourceLayout>, String> {
+    let plain_stereo = device.channels == 1
+        || (device.channels == 2 && device.channel_map.len() != 2);
+    if pair_start == 0 && plain_stereo {
+        return Ok(None);
+    }
+    SourceLayout::validate(device.channels as usize, &device.channel_map, pair_start).map(Some)
+}
+
+/// Resolve an endpoint's layout via `pactl`. Tool/source lookup
+/// failures fall back to the plain stereo request only for pair
+/// 1-2 (the pre-existing default-device behaviour, e.g. no pactl
+/// installed); for any other pair — and for a found multichannel
+/// source with an unverifiable layout — they are explicit errors
+/// with no capture, so a different pair is never recorded.
+fn resolve_endpoint_layout(
+    device_id: &Option<String>,
+    pair_start: usize,
+) -> Result<Option<SourceLayout>, String> {
+    let pair_label = format!("Ch {}-{}", pair_start + 1, pair_start + 2);
+    let unverifiable = |reason: String| -> Result<Option<SourceLayout>, String> {
+        if pair_start == 0 {
+            Ok(None)
+        } else {
+            Err(format!(
+                "{reason}; {pair_label} cannot be verified, refusing to record \
+                 a different pair instead (no audio from this source)"
+            ))
+        }
+    };
+    let Some(pactl) = find_in_path("pactl") else {
+        return unverifiable(
+            "pactl not found in PATH, so the source channel layout is unknown".to_string(),
+        );
+    };
+    let source_name = match device_id {
+        Some(name) => name.clone(),
+        None => {
+            let defaults = run_tool(&pactl, &["info"], Duration::from_secs(3))
+                .ok()
+                .filter(|out| out.status_success)
+                .map(|out| parse_pactl_defaults(&out.stdout).1)
+                .unwrap_or_default();
+            match defaults {
+                Some(name) => name,
+                None => {
+                    return unverifiable(
+                        "the default source could not be determined via pactl".to_string(),
+                    )
+                }
+            }
+        }
+    };
+    let listed = run_tool(&pactl, &["list", "sources"], Duration::from_secs(3));
+    let devices = match listed {
+        Ok(out) if out.status_success => parse_pactl_devices(&out.stdout, "Source #"),
+        Ok(out) => {
+            return unverifiable(format!(
+                "pactl list sources failed: {}",
+                first_line(&out.stderr)
+            ))
+        }
+        Err(error) => return unverifiable(error),
+    };
+    match devices.iter().find(|device| device.name == source_name) {
+        Some(device) => layout_for_device(device, pair_start),
+        // Pair 1-2: let the Pulse open itself report a bad device
+        // name explicitly. Other pairs: nothing to verify against.
+        None => unverifiable(format!("source '{source_name}' not found via pactl")),
+    }
+}
+
 // ---------------------------------------------------------------------
 // PulseAudio simple-API session (mic / monitor)
 // ---------------------------------------------------------------------
@@ -380,57 +726,163 @@ enum SessionMsg {
     Failed(String),
 }
 
-/// Live pulse reader threads, including detached ones blocked
-/// in `pa_simple_read` on a suspended source. Each stop/start
-/// cycle on such a source would otherwise accumulate another
-/// blocked reader (and another server stream) forever; past
-/// the cap, new sessions fail explicitly instead.
-static LIVE_PULSE_READERS: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
-const MAX_LIVE_PULSE_READERS: usize = 8;
+/// Live Pulse reader threads, including detached ones blocked in
+/// `pa_simple_read` on a suspended source. Each stop/start cycle
+/// on such a source would otherwise accumulate another blocked
+/// reader (and another server stream) forever. Two caps bound it:
+///
+/// - per source/device: at most
+///   `MAX_DETACHED_PULSE_READERS_PER_SOURCE` detached readers, so
+///   toggling one suspended source cannot exhaust the budget for
+///   the fixed mic / other inputs (the old single global cap let
+///   exactly that kill every capture until restart);
+/// - globally: at most `MAX_LIVE_PULSE_READERS` live readers
+///   (legitimate concurrent captures are the fixed input, the
+///   additional input and the audio share), as a backstop across
+///   many devices.
+///
+/// Past a cap, new sessions fail explicitly and the capture retry
+/// loop keeps trying, so capture recovers by itself once blocked
+/// readers wake (source resumes) and exit; restarting Fluxer also
+/// clears them. Slot state lives under one mutex so marking a
+/// reader detached racing its exit cannot leak a detached count:
+/// whichever happens second sees the slot already gone/detached.
+const MAX_LIVE_PULSE_READERS: usize = 12;
+const MAX_DETACHED_PULSE_READERS_PER_SOURCE: usize = 2;
 
-struct PulseReaderGuard;
-impl PulseReaderGuard {
-    fn acquire() -> Option<Self> {
-        let live = LIVE_PULSE_READERS.fetch_add(1, Ordering::SeqCst);
-        if live >= MAX_LIVE_PULSE_READERS {
-            LIVE_PULSE_READERS.fetch_sub(1, Ordering::SeqCst);
-            None
-        } else {
-            Some(Self)
+#[derive(Default)]
+struct ReaderRegistry {
+    next_id: u64,
+    /// slot id -> (source/device key, detached)
+    slots: HashMap<u64, (String, bool)>,
+    detached_by_key: HashMap<String, usize>,
+}
+
+impl ReaderRegistry {
+    fn acquire(&mut self, key: &str) -> Result<u64, String> {
+        if self.detached_by_key.get(key).copied().unwrap_or(0)
+            >= MAX_DETACHED_PULSE_READERS_PER_SOURCE
+        {
+            return Err(format!(
+                "{MAX_DETACHED_PULSE_READERS_PER_SOURCE} capture readers for this \
+                 source are already detached and blocked on a suspended source; \
+                 refusing to accumulate another (no audio from this source until \
+                 they wake or Fluxer restarts)"
+            ));
+        }
+        if self.slots.len() >= MAX_LIVE_PULSE_READERS {
+            return Err(format!(
+                "{MAX_LIVE_PULSE_READERS} capture readers are already live, blocked \
+                 on suspended sources; refusing to accumulate another (no audio \
+                 from this source until they wake or Fluxer restarts)"
+            ));
+        }
+        self.next_id += 1;
+        let id = self.next_id;
+        self.slots.insert(id, (key.to_string(), false));
+        Ok(id)
+    }
+
+    fn mark_detached(&mut self, id: u64) {
+        if let Some((key, detached)) = self.slots.get_mut(&id) {
+            if !*detached {
+                *detached = true;
+                *self.detached_by_key.entry(key.clone()).or_insert(0) += 1;
+            }
+        }
+        // Slot already released (reader exited first): no-op, so
+        // the detached count cannot leak for a dead reader.
+    }
+
+    fn release(&mut self, id: u64) {
+        if let Some((key, detached)) = self.slots.remove(&id) {
+            if detached {
+                if let Some(count) = self.detached_by_key.get_mut(&key) {
+                    *count = count.saturating_sub(1);
+                    if *count == 0 {
+                        self.detached_by_key.remove(&key);
+                    }
+                }
+            }
         }
     }
 }
+
+/// One registered reader slot. The session keeps a clone to mark
+/// it detached; the reader thread owns the guard that releases it.
+struct PulseReaderSlot {
+    registry: Arc<Mutex<ReaderRegistry>>,
+    id: u64,
+}
+
+impl PulseReaderSlot {
+    fn mark_detached(&self) {
+        if let Ok(mut registry) = self.registry.lock() {
+            registry.mark_detached(self.id);
+        }
+    }
+}
+
+struct PulseReaderGuard {
+    slot: Arc<PulseReaderSlot>,
+}
+
 impl Drop for PulseReaderGuard {
     fn drop(&mut self) {
-        LIVE_PULSE_READERS.fetch_sub(1, Ordering::SeqCst);
+        if let Ok(mut registry) = self.slot.registry.lock() {
+            registry.release(self.slot.id);
+        }
     }
+}
+
+fn acquire_reader_slot(
+    registry: &Arc<Mutex<ReaderRegistry>>,
+    key: &str,
+) -> Result<Arc<PulseReaderSlot>, String> {
+    let id = registry
+        .lock()
+        .map_err(|_| "capture reader registry poisoned".to_string())?
+        .acquire(key)?;
+    Ok(Arc::new(PulseReaderSlot { registry: registry.clone(), id }))
+}
+
+fn pulse_reader_registry() -> &'static Arc<Mutex<ReaderRegistry>> {
+    static REGISTRY: std::sync::OnceLock<Arc<Mutex<ReaderRegistry>>> =
+        std::sync::OnceLock::new();
+    REGISTRY.get_or_init(|| Arc::new(Mutex::new(ReaderRegistry::default())))
 }
 
 fn pulse_session(
     device: Option<String>,
+    layout: Option<SourceLayout>,
     ring: &Arc<Ring>,
     events: &EventSink,
     source_name: &str,
     stop: &Arc<AtomicBool>,
     state: &mut RetryState,
 ) -> Result<(), String> {
-    let Some(reader_guard) = PulseReaderGuard::acquire() else {
-        return Err(format!(
-            "{MAX_LIVE_PULSE_READERS} capture readers are already blocked on \
-             suspended sources; refusing to accumulate another. Restarting \
-             Fluxer clears them."
-        ));
-    };
-    let session_stop = Arc::new(AtomicBool::new(false));
+    // Reader budget is keyed by source + device: toggling the
+    // same suspended source is the accumulation case, while a
+    // different source must keep its own chance to capture.
+    let reader_key = format!(
+        "{source_name}\0{}",
+        device.as_deref().unwrap_or("<default source>")
+    );
+    let slot = acquire_reader_slot(pulse_reader_registry(), &reader_key)?;
+    let reader_guard = PulseReaderGuard { slot: slot.clone() };
+    let gate = SessionGate::new();
     let (tx, rx) = mpsc::channel::<SessionMsg>();
     let inner = {
-        let session_stop = session_stop.clone();
+        let gate = gate.clone();
         let ring = ring.clone();
         let reader_source = source_name.to_string();
         std::thread::Builder::new()
             .name(format!("capture-linux-{source_name}"))
-            .spawn(move || pulse_reader(device, ring, reader_source, session_stop, tx, reader_guard))
+            .spawn(move || {
+                pulse_reader(device, layout, ring, reader_source, gate, tx, reader_guard)
+            })
+            // On spawn failure the closure (and guard) is dropped,
+            // releasing the slot; nothing accumulates.
             .map_err(|e| format!("spawn capture thread: {e}"))?
     };
     loop {
@@ -441,21 +893,27 @@ fn pulse_session(
                 }
             }
             Ok(SessionMsg::Failed(error)) => {
+                gate.stop();
                 let _ = inner.join();
                 return Err(error);
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 if stop.load(Ordering::SeqCst) {
                     // Detach: the reader may be blocked in
-                    // pa_simple_read on a suspended source. It checks
-                    // session_stop before pushing and frees the
-                    // stream when it next wakes.
-                    session_stop.store(true, Ordering::SeqCst);
+                    // pa_simple_read (or pa_simple_new) on a
+                    // suspended source. Closing the gate first
+                    // guarantees no fragment is pushed after this
+                    // point; marking the slot detached charges it
+                    // against the per-source cap until it wakes,
+                    // frees the stream and exits.
+                    gate.stop();
+                    slot.mark_detached();
                     drop(inner);
                     return Ok(());
                 }
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
+                gate.stop();
                 let _ = inner.join();
                 if stop.load(Ordering::SeqCst) {
                     return Ok(());
@@ -468,9 +926,10 @@ fn pulse_session(
 
 fn pulse_reader(
     device: Option<String>,
+    layout: Option<SourceLayout>,
     ring: Arc<Ring>,
     source_name: String,
-    session_stop: Arc<AtomicBool>,
+    gate: SessionGate,
     tx: mpsc::Sender<SessionMsg>,
     _reader_guard: PulseReaderGuard,
 ) {
@@ -491,13 +950,24 @@ fn pulse_reader(
         },
         None => None,
     };
-    let spec = PaSampleSpec { format: PA_SAMPLE_FLOAT32NE, rate: 48_000, channels: 2 };
+    // With a verified layout, request exactly the source's own
+    // channels/positions so the server remix is the identity and
+    // the pair can be extracted locally. Without one (mono, plain
+    // stereo, monitor), request stereo with the default map.
+    let channels = layout.as_ref().map(|layout| layout.channels).unwrap_or(2);
+    let chunk_bytes = CHUNK_FRAMES * channels * 4;
+    let spec = PaSampleSpec {
+        format: PA_SAMPLE_FLOAT32NE,
+        rate: 48_000,
+        channels: channels as u8,
+    };
+    let channel_map = layout.as_ref().map(|layout| layout.pa_channel_map());
     let attr = PaBufferAttr {
         maxlength: u32::MAX,
         tlength: u32::MAX,
         prebuf: u32::MAX,
         minreq: u32::MAX,
-        fragsize: CHUNK_BYTES as u32,
+        fragsize: chunk_bytes as u32,
     };
     let api = match pulse_api() {
         Ok(api) => api,
@@ -512,12 +982,17 @@ fn pulse_reader(
             dev_cstring.as_ref().map(|c| c.as_ptr()).unwrap_or(std::ptr::null()),
             stream_name.as_ptr(),
             &spec,
-            std::ptr::null(),
+            channel_map
+                .as_ref()
+                .map(|map| map as *const PaChannelMap)
+                .unwrap_or(std::ptr::null()),
             &attr,
             &mut error,
         )
     };
     if simple.is_null() {
+        // A layout the server rejects is an explicit failure with
+        // no audio; there is no stereo/downmix fallback.
         return fail(
             &tx,
             format!("open source '{dev_label}': {}", pa_error_message(error)),
@@ -525,15 +1000,17 @@ fn pulse_reader(
     }
     let _ = tx.send(SessionMsg::Started);
 
-    let mut buffer = vec![0u8; CHUNK_BYTES];
-    let mut samples = vec![0.0f32; CHUNK_FRAMES * 2];
-    while !session_stop.load(Ordering::SeqCst) {
+    let mut buffer = vec![0u8; chunk_bytes];
+    let mut samples = vec![0.0f32; CHUNK_FRAMES * channels];
+    let mut stereo: Vec<f32> = Vec::with_capacity(CHUNK_FRAMES * 2);
+    let mut corrector = DriftCorrector::new(TrimMode::Pulse);
+    while !gate.is_stopped() {
         let mut error: i32 = 0;
         let result = unsafe {
             (api.simple_read)(simple, buffer.as_mut_ptr() as *mut c_void, buffer.len(), &mut error)
         };
         if result < 0 {
-            if !session_stop.load(Ordering::SeqCst) {
+            if !gate.is_stopped() {
                 fail(
                     &tx,
                     format!("read source '{dev_label}': {}", pa_error_message(error)),
@@ -541,20 +1018,29 @@ fn pulse_reader(
             }
             break;
         }
-        if session_stop.load(Ordering::SeqCst) {
+        if gate.is_stopped() {
             break; // drop this fragment; a newer generation owns the ring
         }
         for (slot, bytes) in samples.iter_mut().zip(buffer.chunks_exact(4)) {
             let value = f32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
             *slot = if value.is_finite() { value } else { 0.0 };
         }
-        ring.push(&samples);
-        // Drift/backlog bound, mirroring the Windows capture:
-        // the server resamples to 48 kHz but its clock and the
-        // engine tick still drift, and a stall backlog must be
-        // dropped oldest-first instead of sitting in the ring
-        // as permanent standing latency.
-        ring.trim_to_frames(CAPTURE_RING_TRIM_FRAMES.max(CHUNK_FRAMES * 2));
+        match &layout {
+            Some(layout) => extract_pair(&samples, layout, &mut stereo),
+            None => {
+                stereo.clear();
+                stereo.extend_from_slice(&samples);
+            }
+        }
+        // Clock-drift correction + bounded standing fill, as on
+        // Windows (see DriftCorrector). The gate makes the final
+        // check-and-push atomic against session stop/detach.
+        corrector.process(&stereo, &ring);
+        if !corrector.out().is_empty()
+            && !gate.push_if_active(&ring, corrector.out(), corrector.trim_cap_frames())
+        {
+            break;
+        }
     }
     unsafe { (api.simple_free)(simple) };
 }
@@ -624,6 +1110,11 @@ fn process_session(
 
     // Bounded queue: a flooding pw-record backpressures into
     // its pipe instead of accumulating unbounded chunks here.
+    // The reader threads are detached, but each is guaranteed to
+    // exit: stdout on pipe EOF (child killed/exited on every
+    // return path below) or when the queue receiver is dropped
+    // on return (a blocked send then errors); stderr on pipe EOF,
+    // draining with a capped buffer. Neither can accumulate.
     let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(16);
     let stdout_thread = match child.stdout.take() {
         Some(mut stdout) => std::thread::Builder::new()
@@ -683,6 +1174,11 @@ fn process_session(
 
     let mut carry: Vec<u8> = Vec::new();
     let mut healthy = false;
+    // Same clock-drift correction as the Pulse/Windows paths:
+    // pw-record's nominal 48 kHz still drifts against the engine
+    // tick, and its quantum-sized packets must not become
+    // standing latency.
+    let mut corrector = DriftCorrector::new(TrimMode::Process);
     loop {
         match rx.recv_timeout(Duration::from_millis(50)) {
             Ok(bytes) => {
@@ -701,11 +1197,14 @@ fn process_session(
                 }
                 let samples = bytes_to_stereo_f32(&mut carry, &bytes);
                 if !samples.is_empty() {
-                    ring.push(&samples);
-                    // Drift/backlog bound (see pulse_reader).
-                    ring.trim_to_frames(
-                        CAPTURE_RING_TRIM_FRAMES.max(samples.len() / 2),
-                    );
+                    // Re-check stop immediately before pushing so
+                    // a stopped generation adds no further audio.
+                    if stop.load(Ordering::SeqCst) {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Ok(());
+                    }
+                    corrector.push_to_ring(&samples, ring);
                 }
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
@@ -722,14 +1221,29 @@ fn process_session(
                         return Err(format!("pw-record exited ({status}): {detail}"));
                     }
                     Ok(None) => {}
-                    Err(e) => return Err(format!("pw-record wait: {e}")),
+                    Err(e) => {
+                        // Never leave the child (and its reader
+                        // threads) behind on an error return; the
+                        // retry loop would accumulate them.
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(format!("pw-record wait: {e}"));
+                    }
                 }
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
+                // Output ended: the capture is dead either way.
+                // Kill before waiting — a child that closed stdout
+                // but hung would otherwise block this thread (and
+                // the capture stop join) in wait() forever, and
+                // stop would never be observed.
+                let _ = child.kill();
                 let status = child.wait().map(|s| s.to_string()).unwrap_or_default();
                 if stop.load(Ordering::SeqCst) {
                     return Ok(());
                 }
+                // Give the stderr thread a moment to land.
+                std::thread::sleep(Duration::from_millis(50));
                 let detail = stderr_text.lock().map(|g| first_line(&g)).unwrap_or_default();
                 return Err(format!("pw-record output ended ({status}): {detail}"));
             }
@@ -1048,6 +1562,10 @@ struct PactlDevice {
     name: String,
     description: String,
     channels: u32,
+    /// `Channel Map:` entries in order (e.g. aux0..aux7); empty
+    /// when pactl did not report one. Used to verify a channel
+    /// pair layout before capture.
+    channel_map: Vec<String>,
 }
 
 /// Parse `pactl list sources|sinks` blocks. `header` is "Source #"
@@ -1065,7 +1583,12 @@ fn parse_pactl_devices(text: &str, header: &str) -> Vec<PactlDevice> {
     for line in text.lines() {
         if line.starts_with(header) {
             flush(&mut current);
-            current = Some(PactlDevice { name: String::new(), description: String::new(), channels: 2 });
+            current = Some(PactlDevice {
+                name: String::new(),
+                description: String::new(),
+                channels: 2,
+                channel_map: Vec::new(),
+            });
             continue;
         }
         let Some(device) = current.as_mut() else { continue };
@@ -1078,6 +1601,12 @@ fn parse_pactl_devices(text: &str, header: &str) -> Vec<PactlDevice> {
             if let Some(channels) = parse_sample_spec_channels(value) {
                 device.channels = channels;
             }
+        } else if let Some(value) = trimmed.strip_prefix("Channel Map:") {
+            device.channel_map = value
+                .split(',')
+                .map(|name| name.trim().to_string())
+                .filter(|name| !name.is_empty())
+                .collect();
         }
     }
     flush(&mut current);
@@ -1505,5 +2034,229 @@ Sink Input #10
         let parent = parent_pid(std::process::id()).expect("ppid");
         assert!(parent > 0);
         assert!(ancestor_pids(std::process::id()).contains(&parent));
+    }
+
+    fn aux_map(channels: usize) -> Vec<String> {
+        (0..channels).map(|index| format!("aux{index}")).collect()
+    }
+
+    #[test]
+    fn channel_position_names_match_pulse_enum() {
+        assert_eq!(channel_position("mono"), Some(0));
+        assert_eq!(channel_position("front-left"), Some(1));
+        assert_eq!(channel_position("front-right"), Some(2));
+        assert_eq!(channel_position("rear-left"), Some(5));
+        assert_eq!(channel_position("lfe"), Some(7));
+        assert_eq!(channel_position("side-right"), Some(11));
+        assert_eq!(channel_position("aux0"), Some(12));
+        assert_eq!(channel_position("aux7"), Some(19));
+        assert_eq!(channel_position("aux31"), Some(43));
+        assert_eq!(channel_position("top-rear-center"), Some(50));
+        assert_eq!(channel_position("aux32"), None);
+        assert_eq!(channel_position("bogus"), None);
+    }
+
+    #[test]
+    fn pair_extraction_takes_exactly_the_selected_pair() {
+        // Synthetic 8-channel source: frame = [1..8], [11..18].
+        // Pair Ch 3-4 must come out alone; no other pair leaks in.
+        let layout = SourceLayout::validate(8, &aux_map(8), 2).expect("valid layout");
+        let input: Vec<f32> = (0..2)
+            .flat_map(|frame| (1..=8).map(move |ch| (frame * 10 + ch) as f32))
+            .collect();
+        let mut out = Vec::new();
+        extract_pair(&input, &layout, &mut out);
+        assert_eq!(out, vec![3.0, 4.0, 13.0, 14.0]);
+        // The FFI map carries the source's own positions, padded
+        // with INVALID, so the server remix is the identity.
+        let pa_map = layout.pa_channel_map();
+        assert_eq!(pa_map.channels, 8);
+        assert_eq!(&pa_map.map[..8], &[12, 13, 14, 15, 16, 17, 18, 19]);
+        assert_eq!(pa_map.map[8], -1);
+        // Non-finite samples in the pair are silenced.
+        let mut bad = input.clone();
+        bad[2] = f32::NAN;
+        bad[3] = f32::INFINITY;
+        extract_pair(&bad, &layout, &mut out);
+        assert_eq!(&out[..2], &[0.0, 0.0]);
+    }
+
+    #[test]
+    fn unverifiable_or_out_of_range_pair_is_refused_not_substituted() {
+        // Pair beyond the source.
+        assert!(SourceLayout::validate(4, &aux_map(4), 4).is_err());
+        // Map length mismatch / unknown / duplicate positions.
+        assert!(SourceLayout::validate(8, &aux_map(4), 2).is_err());
+        let mut unknown = aux_map(4);
+        unknown[2] = "bogus".to_string();
+        assert!(SourceLayout::validate(4, &unknown, 2).is_err());
+        let duplicate = vec![
+            "front-left".to_string(),
+            "front-right".to_string(),
+            "front-left".to_string(),
+            "front-right".to_string(),
+        ];
+        assert!(SourceLayout::validate(4, &duplicate, 2).is_err());
+        // Above the PulseAudio channel maximum.
+        assert!(SourceLayout::validate(34, &aux_map(32), 0).is_err());
+    }
+
+    #[test]
+    fn layout_decision_never_downmixes_a_multichannel_source() {
+        let device = |channels: u32, channel_map: Vec<String>| PactlDevice {
+            name: "alsa_input.if".to_string(),
+            description: "IF".to_string(),
+            channels,
+            channel_map,
+        };
+        // Mono and map-less stereo keep the plain stereo request.
+        assert_eq!(layout_for_device(&device(1, vec!["mono".into()]), 0), Ok(None));
+        assert_eq!(layout_for_device(&device(2, vec![]), 0), Ok(None));
+        // Two-channel aux pair goes through exact extraction.
+        let layout = layout_for_device(&device(2, aux_map(2)), 0)
+            .expect("ok")
+            .expect("layout");
+        assert_eq!(layout.positions, vec![12, 13]);
+        // Multichannel pair 1-2 is extracted, not downmixed; an
+        // unverifiable multichannel layout is refused outright.
+        let layout = layout_for_device(&device(8, aux_map(8)), 0)
+            .expect("ok")
+            .expect("layout");
+        assert_eq!(layout.pair_start, 0);
+        assert!(layout_for_device(&device(8, vec![]), 0).is_err());
+        assert!(layout_for_device(&device(8, aux_map(8)), 6).is_ok());
+        assert!(layout_for_device(&device(1, vec!["mono".into()]), 2).is_err());
+    }
+
+    #[test]
+    fn pactl_channel_map_parses() {
+        let text = "\
+Source #54\n\
+\tName: alsa_input.usb-if\n\
+\tDescription: USB Interface\n\
+\tSample Specification: s32le 8ch 48000Hz\n\
+\tChannel Map: aux0,aux1,aux2,aux3,aux4,aux5,aux6,aux7\n";
+        let devices = parse_pactl_devices(text, "Source #");
+        assert_eq!(devices.len(), 1);
+        assert_eq!(devices[0].channels, 8);
+        assert_eq!(devices[0].channel_map, aux_map(8));
+    }
+
+    #[test]
+    fn drift_corrector_bounds_standing_fill() {
+        // A stall backlog pushed at once is trimmed oldest-first
+        // to the cap instead of sitting in the ring.
+        let ring = Ring::new(super::super::CAPTURE_RING_CAPACITY_FRAMES);
+        let mut corrector = DriftCorrector::new(TrimMode::Pulse);
+        let packet = vec![0.5f32; CHUNK_FRAMES * 2];
+        for _ in 0..20 {
+            corrector.push_to_ring(&packet, &ring);
+        }
+        assert!(ring.fill_frames() <= CHUNK_FRAMES * 2);
+        // pw-record packets keep trough target + one quantum.
+        let ring = Ring::new(super::super::CAPTURE_RING_CAPACITY_FRAMES);
+        let mut corrector = DriftCorrector::new(TrimMode::Process);
+        let packet = vec![0.5f32; 1024 * 2];
+        for _ in 0..20 {
+            corrector.push_to_ring(&packet, &ring);
+        }
+        assert!(ring.fill_frames() <= CAPTURE_RING_TARGET_FRAMES + 1024);
+    }
+
+    #[test]
+    fn drift_corrector_tracks_fast_and_slow_producer_clocks() {
+        // Synthetic VM simulation (not a real device): producer
+        // delivers a nominal 480-frame packet per engine interval
+        // but its clock is off by +-1000 ppm; the engine consumes
+        // exactly 480 frames per interval. Without correction the
+        // ring would gain/lose ~240 frames over the run and then
+        // drop/underrun periodically; with it, trough fill settles
+        // near the 240-frame target and never underruns after
+        // priming.
+        for ppm in [1000.0f64, -1000.0] {
+            let ring = Ring::new(super::super::CAPTURE_RING_CAPACITY_FRAMES);
+            ring.push(&vec![0.25f32; CAPTURE_RING_TARGET_FRAMES * 2]);
+            let mut corrector = DriftCorrector::new(TrimMode::Pulse);
+            let mut accumulator = 0.0f64;
+            let mut underruns = 0usize;
+            let mut consumed = vec![0.0f32; CHUNK_FRAMES * 2];
+            for interval in 0..500 {
+                accumulator += CHUNK_FRAMES as f64 * (1.0 + ppm / 1_000_000.0);
+                let frames = accumulator.floor() as usize;
+                accumulator -= frames as f64;
+                let packet = vec![0.25f32; frames * 2];
+                corrector.push_to_ring(&packet, &ring);
+                if interval > 50 && ring.fill_frames() < CHUNK_FRAMES {
+                    underruns += 1;
+                }
+                ring.pull(&mut consumed);
+                assert!(ring.fill_frames() <= CHUNK_FRAMES * 2);
+            }
+            assert_eq!(underruns, 0, "ppm {ppm}");
+            let trough = ring.fill_frames();
+            assert!(
+                (100..=400).contains(&trough),
+                "ppm {ppm}: trough {trough} not near target {CAPTURE_RING_TARGET_FRAMES}"
+            );
+        }
+    }
+
+    #[test]
+    fn reader_registry_caps_detached_per_source_and_recovers() {
+        let registry = Arc::new(Mutex::new(ReaderRegistry::default()));
+        let acquire = |key: &str| acquire_reader_slot(&registry, key);
+        // Two detached readers on the same suspended source fill
+        // its budget; a third session for it is refused...
+        let first = acquire("input\0dev-a").expect("first");
+        let second = acquire("input\0dev-a").expect("second");
+        first.mark_detached();
+        second.mark_detached();
+        assert!(acquire("input\0dev-a").is_err());
+        // ...but a different source (e.g. the fixed mic) still
+        // gets a reader: one wedged source cannot starve others.
+        let mic = acquire("voice-mic\0dev-b").expect("mic unaffected");
+        // Recovery: a blocked reader wakes and exits (guard drop),
+        // freeing the per-source budget without a restart.
+        drop(PulseReaderGuard { slot: first });
+        let third = acquire("input\0dev-a").expect("recovered after wake");
+        // Marking detached after the reader already exited must
+        // not leak a detached count: only `second` is detached,
+        // so one more reader still fits the per-source cap.
+        drop(PulseReaderGuard { slot: third.clone() });
+        third.mark_detached();
+        let fourth = acquire("input\0dev-a").expect("no leaked detached count");
+        fourth.mark_detached();
+        assert!(acquire("input\0dev-a").is_err());
+        drop(PulseReaderGuard { slot: fourth });
+        drop(PulseReaderGuard { slot: second });
+        drop(PulseReaderGuard { slot: mic });
+    }
+
+    #[test]
+    fn reader_registry_global_cap_is_a_backstop() {
+        let registry = Arc::new(Mutex::new(ReaderRegistry::default()));
+        let mut guards = Vec::new();
+        for index in 0..MAX_LIVE_PULSE_READERS {
+            let slot = acquire_reader_slot(&registry, &format!("source-{index}\0dev"))
+                .expect("within global cap");
+            guards.push(PulseReaderGuard { slot });
+        }
+        assert!(acquire_reader_slot(&registry, "extra\0dev").is_err());
+        guards.pop();
+        assert!(acquire_reader_slot(&registry, "extra\0dev").is_ok());
+    }
+
+    #[test]
+    fn session_gate_drops_pushes_after_stop() {
+        let ring = Ring::new(super::super::CAPTURE_RING_CAPACITY_FRAMES);
+        let gate = SessionGate::new();
+        assert!(gate.push_if_active(&ring, &[1.0, -1.0], 480));
+        assert_eq!(ring.fill_frames(), 1);
+        gate.stop();
+        // A detached reader waking after stop must not feed the
+        // (possibly reused) ring of a later generation.
+        assert!(!gate.push_if_active(&ring, &[2.0, -2.0], 480));
+        assert_eq!(ring.fill_frames(), 1);
+        assert!(gate.is_stopped());
     }
 }
