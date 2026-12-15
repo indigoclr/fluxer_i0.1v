@@ -75,6 +75,7 @@ import {isIoDetectErrorResponse, masterIoDetectLine, retainPreviousOnIoDetectErr
 export type {MixerLatencyInfo} from '@app/features/voice/components/mixer/MasterLatency';
 export type {MixerIoDetectStatus} from '@app/features/voice/components/mixer/MasterIoDetect';
 import {ambiguousMicBadge, syncStudioMicToStandard} from '@app/features/voice/studio/MicDeviceSync';
+import {isStudioPluginUiVisible, isStudioRoutingUiVisible} from '@app/features/voice/studio/StudioSendPolicy';
 import {
 	busInputCandidates,
 	FEEDBACK_LOOP_GAIN_CAP_DB,
@@ -1298,6 +1299,10 @@ export interface ChannelStripProps {
 	dualPan?: {left: number; right: number; onChange: (side: 'left' | 'right', pan: number) => void} | null;
 	/** levelsDb already post-fader (bus/master node output): no gain re-add. */
 	levelsPostFader?: boolean;
+	/** Master in the redesign: meter + meter scale only. No
+	 * operable fader, gain readout, mute or Solo Safe is
+	 * rendered; layout spacers keep strip alignment. */
+	meterOnly?: boolean;
 	gainDb: number;
 	onGainChange: (db: number) => void;
 	levelsDb: Array<number | null>;
@@ -2375,10 +2380,10 @@ export function ChannelStrip(props: ChannelStripProps) {
 	const peakLevelDb = Math.max(
 		...props.levelsDb.map((db) => (db == null || !Number.isFinite(db) ? Number.NEGATIVE_INFINITY : db)),
 	);
-	const preampClipApprox = (percent: number) => {
-		const preampDb = preampPercentToDb(percent);
-		return Number.isFinite(peakLevelDb) && Number.isFinite(preampDb) && peakLevelDb + preampDb > 0;
-	};
+	// Engine source levels are measured after centre-monoize +
+	// preamp + chain, so clip is the reported peak itself.
+	const preampClipApprox = (_percent: number) =>
+		Number.isFinite(peakLevelDb) && peakLevelDb > 0;
 
 	const commitGainText = () => {
 		if (gainCancelledRef.current) {gainCancelledRef.current = false; setGainText(null); return;}
@@ -2427,7 +2432,8 @@ export function ChannelStrip(props: ChannelStripProps) {
 			</div>
 
 			<div className={clsx((props.dimmed || props.inactive) && styles.dimmed)} data-flx="voice.mixer.strip.sections">
-				{props.inputPreamp == null && props.kind === 'master' && <MasterLatencyReadout info={props.masterLatency} ioDetect={props.masterIoDetect} />}
+				{props.inputPreamp == null && props.kind === 'master' && !props.meterOnly && <MasterLatencyReadout info={props.masterLatency} ioDetect={props.masterIoDetect} />}
+				{props.inputPreamp == null && props.kind === 'master' && props.meterOnly && <div className={styles.preampSpacer} aria-hidden="true" />}
 				{props.inputPreamp == null && props.kind !== 'master' && <div className={styles.preampSpacer} aria-hidden="true" />}
 				{props.inputPreamp != null && (
 					<PreampControl
@@ -2655,7 +2661,7 @@ export function ChannelStrip(props: ChannelStripProps) {
 									))}
 								</select>
 							) : (
-								<span className={styles.ioName} title={props.kind === 'master' ? 'Master OUT: Fluxerボイスチャンネル＋Discordボイス（マイクテスト返しも同信号）' : props.ioOutputText} data-flx="voice.mixer.strip.io-name">
+								<span className={styles.ioName} title={props.kind === 'master' ? 'Master OUT: Fluxerボイスチャンネル（マイクテスト返しも同信号）' : props.ioOutputText} data-flx="voice.mixer.strip.io-name">
 									{props.ioOutputText ?? '—'}
 								</span>
 							)}
@@ -2674,7 +2680,14 @@ export function ChannelStrip(props: ChannelStripProps) {
 				{props.kind !== 'master' && props.dualPan == null && props.onPanChange != null && <PanKnob value={props.pan ?? 0} label={`${props.name} パン`} onChange={props.onPanChange} />}
 
 				<div className={styles.faderUnit} data-flx="voice.mixer.strip.fader-unit">
-					<VerticalFader valueDb={props.gainDb} label={`${props.name} フェーダー`} onChange={props.onGainChange} />
+					{props.meterOnly ? (
+						<div className={styles.faderTrack} aria-hidden="true" data-flx="voice.mixer.strip.fader-spacer" />
+					) : (
+						<VerticalFader valueDb={props.gainDb} label={`${props.name} フェーダー`} onChange={props.onGainChange} />
+					)}
+					{props.meterOnly ? (
+						<div className={styles.scale} aria-hidden="true" data-flx="voice.mixer.strip.fader-scale-spacer" />
+					) : (
 					<div className={styles.scale} aria-hidden="true" data-flx="voice.mixer.strip.fader-scale">
 						{FADER_MARKS.map((mark) => (
 							<span
@@ -2690,6 +2703,7 @@ export function ChannelStrip(props: ChannelStripProps) {
 							{props.narrow ? '' : '-∞'}
 						</span>
 					</div>
+					)}
 					<div className={styles.scale} aria-hidden="true" data-flx="voice.mixer.strip.meter-scale">
 						{METER_MARKS.map((mark) => (
 							<span
@@ -2712,6 +2726,9 @@ export function ChannelStrip(props: ChannelStripProps) {
 					/>
 				</div>
 
+				{props.meterOnly ? (
+					<div className={styles.readoutRow} aria-hidden="true" data-flx="voice.mixer.strip.readout-spacer" />
+				) : (
 				<div className={styles.readoutRow} data-flx="voice.mixer.strip.readout">
 					<input
 						type="text"
@@ -2730,8 +2747,12 @@ export function ChannelStrip(props: ChannelStripProps) {
 					/>
 					<span className={styles.unit} data-flx="voice.mixer.strip.unit">dB</span>
 				</div>
+				)}
 			</div>
 
+			{props.meterOnly ? (
+				<div className={styles.buttonRow} aria-hidden="true" data-flx="voice.mixer.strip.buttons-spacer" />
+			) : (
 			<div className={styles.buttonRow} data-flx="voice.mixer.strip.buttons">
 				{props.onInactiveChange != null && (
 					<button type="button" className={clsx(styles.stateButton, props.inactive && styles.offActive)} aria-pressed={props.inactive === true} aria-label={`${props.name} トラックオフ`} title="トラックオフ（無効化）: 音声停止・キャプチャ/処理解放、設定保持。ミュートとは別" onClick={() => props.onInactiveChange?.(props.inactive !== true)} data-flx="voice.mixer.strip.track-off">OFF</button>
@@ -2742,7 +2763,7 @@ export function ChannelStrip(props: ChannelStripProps) {
 						className={clsx(styles.stateButton, styles.soloButton, props.solo && styles.soloActive, props.soloSafe && styles.safeActive)}
 						aria-pressed={props.onSoloChange != null ? props.solo === true : props.soloSafe === true}
 						aria-label={props.onSoloChange != null ? `${props.name} ソロ` : `${props.name} Solo Safe`}
-						title={props.onSoloChange != null ? 'ソロ（Ctrl+クリック: Solo Safe、Alt+クリック: 全トラック、Alt+Shift+クリック: 選択トラック）' : 'Solo Safe（マスターはソロ対象外。ソロ時もマスターを止めない）'}
+						title={props.onSoloChange != null ? (props.onSoloSafeChange != null || props.onSoloGesture != null ? 'ソロ（Ctrl+クリック: Solo Safe、Alt+クリック: 全トラック、Alt+Shift+クリック: 選択トラック）' : 'ソロ') : 'Solo Safe'}
 						onClick={(e) => {if (props.onSoloChange == null) props.onSoloSafeChange?.(props.soloSafe !== true); else if ((e.ctrlKey || e.metaKey) && props.onSoloSafeChange) props.onSoloSafeChange(props.soloSafe !== true); else if (e.altKey && props.onSoloGesture) props.onSoloGesture(e.shiftKey ? 'selected' : 'all', props.solo !== true); else props.onSoloChange?.(props.solo !== true);}}
 						data-flx="voice.mixer.strip.solo"
 					>
@@ -2754,7 +2775,7 @@ export function ChannelStrip(props: ChannelStripProps) {
 					className={clsx(styles.stateButton, styles.muteButton, props.muted && styles.muteActive)}
 					aria-pressed={props.muted}
 					aria-label={`${props.name} ミュート`}
-					title="ミュート（Alt+クリック: 全トラック、Alt+Shift+クリック: 選択トラック）"
+					title={props.onMuteGesture != null ? 'ミュート（Alt+クリック: 全トラック、Alt+Shift+クリック: 選択トラック）' : 'ミュート'}
 					onClick={(e) => {if (e.altKey && props.onMuteGesture) props.onMuteGesture(e.shiftKey ? 'selected' : 'all', !props.muted); else props.onMuteChange(!props.muted);}}
 					data-flx="voice.mixer.strip.mute"
 				>
@@ -2766,7 +2787,7 @@ export function ChannelStrip(props: ChannelStripProps) {
 						className={clsx(styles.stateButton, styles.monitorButton, props.monitor && styles.monitorActive)}
 						aria-pressed={props.monitor === true}
 						aria-label={`${props.name} 入力モニター`}
-						title="入力モニター"
+						title="モニター: Master OUTを選択出力デバイスで聞く"
 						onClick={() => props.onMonitorChange?.(props.monitor !== true)}
 						data-flx="voice.mixer.strip.monitor"
 					>
@@ -2774,6 +2795,7 @@ export function ChannelStrip(props: ChannelStripProps) {
 					</button>
 				)}
 			</div>
+			)}
 
 			{renameText != null ? (
 				<input ref={focusWithoutScroll} className={styles.renameInput} aria-label="トラック名" value={renameText} onChange={(e) => setRenameText(e.target.value)} onBlur={() => {const n = renameText.trim(); if (n && !renameCancelledRef.current) props.onRename?.(n); renameCancelledRef.current = false; setRenameText(null);}} onKeyDown={(e) => {if (e.key === 'Enter') (e.target as HTMLInputElement).blur(); if (e.key === 'Escape') {renameCancelledRef.current = true; (e.target as HTMLInputElement).blur();}}} data-flx="voice.mixer.strip.rename" />
@@ -3238,6 +3260,13 @@ export const MIXER_NARROW_AUTO_MAX_WIDTH_PX = 960;
 
 export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBankProps<P>) {
 	const profile = props.profile as MixerProfileLike;
+	// Gate display scope: Gate 1 shows only the fixed track +
+	// Master meter. Routing (additional input/Bus/sends/I/O)
+	// returns at Gate 2, plugins at Gate 3. Saved assignments
+	// for hidden surfaces are preserved, never rendered.
+	const routingVisible = isStudioRoutingUiVisible();
+	const pluginVisible = isStudioPluginUiVisible();
+	const fixedOnly = !routingVisible;
 	// Auto-narrow by panel width: effective narrow = saved manual
 	// setting OR bank width at/below the threshold. The saved
 	// mixerNarrow value is never rewritten by resizing.
@@ -3311,8 +3340,8 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 		}
 	}, []);
 	useEffect(() => {
-		void loadShareInputs();
-	}, [loadShareInputs]);
+		if (routingVisible) void loadShareInputs();
+	}, [loadShareInputs, routingVisible]);
 	// Plugin catalog for insert picker: scan expands WaveShell into
 	// individual plugins (name+classId); never insert shell generically.
 	interface FoundPluginLike {name: string; path: string; classId?: string | null; category?: string | null; moduleName?: string; isWaveShell?: boolean; vendor?: string|null; authorization?: {status:string;source:string;detail:string;guidance:string}; scanError?: string | null; blacklistCandidate?: boolean; scanDiagnostics?: string}
@@ -3333,6 +3362,7 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 		return api.onLevels((raw) => publishMixerLevels(raw));
 	}, []);
 	useEffect(() => {
+		if (!pluginVisible) return;
 		const api = (window as unknown as {fluxerStudio?: {onEditorEvent?: (cb: (event: unknown) => void) => () => void}}).fluxerStudio;
 		if (api?.onEditorEvent == null) return;
 		return api.onEditorEvent((raw) => {
@@ -3344,7 +3374,7 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 				setEditorNote(null);
 			}
 		});
-	}, []);
+	}, [pluginVisible]);
 	const [dragTrack, setDragTrack] = useState<{group: 'strip'|'bus'; id: string} | null>(null);
 	const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
 	const [orphanOpen, setOrphanOpen] = useState(false);
@@ -3355,6 +3385,7 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 		for (const bus of draft.buses) if (hit(bus.id)) bus[kind] = value;
 	}, true);
 	const scanPlugins = useCallback(async (explicit = false) => {
+		if (!isStudioPluginUiVisible()) return;
 		const api = (window as unknown as {fluxerStudio?: {scanVst3?: (f: Array<string>, mode?: unknown) => Promise<unknown>}}).fluxerStudio;
 		if (api?.scanVst3 == null) {setPluginError('VST3スキャンはデスクトップ版でのみ利用できます。内蔵プラグインは追加できます。'); setPluginScanned(true); return;}
 		setPluginLoading(true);
@@ -3470,9 +3501,9 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 	const narrow = settings.mixerNarrow === true || autoNarrow;
 	const peakHold = settings.mixerPeakHold ?? '3s';
 	const view = {
-		showInserts: true,
-		showSends: true,
-		showIo: true,
+		showInserts: pluginVisible,
+		showSends: routingVisible,
+		showIo: routingVisible,
 		narrow,
 		wideMeters: settings.mixerWideMeters === true,
 		onToggleWideMeters: () => edit((draft) => {draft.settings.mixerWideMeters = draft.settings.mixerWideMeters !== true;}, true),
@@ -3481,7 +3512,12 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 	};
 
 	const levels = props.levels;
-	const anySolo = profile.strips.some((strip) => strip.solo) || profile.buses.some((bus) => bus.solo);
+	const anySolo = fixedOnly
+		? profile.strips.some((strip) => {
+				const source = profile.sources.find((candidate) => candidate.id === strip.sourceId);
+				return strip.solo && (source?.kind === 'voice-mic' || source?.kind === 'microphone');
+			})
+		: profile.strips.some((strip) => strip.solo) || profile.buses.some((bus) => bus.solo);
 	const nameById = new Map<string, string>([
 		...profile.buses.map((bus) => [bus.id, bus.name] as const),
 		...profile.sources.map((source) => [source.id, source.name] as const),
@@ -3975,7 +4011,13 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 	return (
 		<div ref={bankRef} className={clsx(styles.bank, props.fillHeight && styles.bankFill)} data-flx="voice.mixer.bank">
 			{editorNote != null && <button type="button" className={styles.warningBadge} aria-label={`警告: ${editorNote}`} title={editorNote} onClick={() => setEditorNote(null)} data-flx="voice.mixer.editor-note">!</button>}
-			{profile.strips.map((strip, stripIndex) => {
+			{profile.strips
+				.filter((strip) => {
+					if (!fixedOnly) return true;
+					const source = profile.sources.find((candidate) => candidate.id === strip.sourceId);
+					return source?.kind === 'voice-mic' || source?.kind === 'microphone';
+				})
+				.map((strip, stripIndex) => {
 				const source = profile.sources.find((candidate) => candidate.id === strip.sourceId);
 				const name = source?.name ?? strip.sourceId;
 				const isVoice = source?.kind === 'voice-mic' || source?.kind === 'microphone';
@@ -4184,33 +4226,35 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 						name={name}
 						typeLabel={typeLabel}
 						kind={kind}
-						dimmed={anySolo && !strip.solo && strip.soloSafe !== true}
-						selected={selectedIds.has(strip.sourceId)}
-						onSelectTrack={(additive) => selectTrack(strip.sourceId, additive)}
-						onMuteGesture={(scope, muted) => gesture('muted', scope, muted)}
-						onSoloGesture={(scope, solo) => gesture('solo', scope, solo)}
+						dimmed={!fixedOnly && anySolo && !strip.solo && strip.soloSafe !== true}
+						selected={!fixedOnly && selectedIds.has(strip.sourceId)}
+						onSelectTrack={fixedOnly ? undefined : (additive) => selectTrack(strip.sourceId, additive)}
+						onMuteGesture={fixedOnly ? undefined : (scope, muted) => gesture('muted', scope, muted)}
+						onSoloGesture={fixedOnly ? undefined : (scope, solo) => gesture('solo', scope, solo)}
 						inputPreamp={{
 							percent: strip.preampPercent ?? 100,
 							onChange: (preampPercent) => patchStrip({preampPercent}),
 						}}
-						inserts={inserts}
+						inserts={pluginVisible ? inserts : []}
 						insertNote={undefined}
-						{...(isVoice
+						{...(pluginVisible && isVoice
 							? insertHandlers(vst3Slots, voiceDraftSlots, INSERT_CHAIN_CAPACITY)
-							: {pluginCatalogLoading: pluginLoading, pluginCatalogError: pluginError, pluginCatalogScanned: pluginScanned})}
+							: {})}
 						warnings={[
 							...(silenceLine != null && isVoice ? [silenceLine] : []),
-							...(ioInputNote != null ? [ioInputNote] : []),
-							...([deadEndWarning(strip.sourceId)].filter((w): w is string => w != null)),
+							...(routingVisible && ioInputNote != null ? [ioInputNote] : []),
+							...(routingVisible
+								? [deadEndWarning(strip.sourceId)].filter((w): w is string => w != null)
+								: []),
 						]}
-						sends={sendsFor(strip.sourceId)}
-						sendSlotCount={sendSlotCountFor(strip.sourceId)}
-						sendDestinations={destinationsFor(strip.sourceId)}
-						{...sendHandlers(strip.sourceId)}
+						sends={routingVisible ? sendsFor(strip.sourceId) : []}
+						sendSlotCount={routingVisible ? sendSlotCountFor(strip.sourceId) : 0}
+						sendDestinations={routingVisible ? destinationsFor(strip.sourceId) : []}
+						{...(routingVisible ? sendHandlers(strip.sourceId) : {})}
 						ioInput={source == null ? strip.sourceId : `${source.name}（${source.kind}）`}
-						ioInputSelector={ioInputSelector}
+						ioInputSelector={routingVisible ? ioInputSelector : undefined}
 						ioInputNote={undefined}
-						{...ioOutputHandlers(strip.sourceId)}
+						{...(routingVisible ? ioOutputHandlers(strip.sourceId) : {})}
 						stateLines={[engineLine, sourceState]}
 						inputEnabled={source?.enabled ?? true}
 						inputEnabledLabel="In"
@@ -4240,13 +4284,13 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 						onMuteChange={(muted) => patchStrip({muted}, true)}
 						solo={strip.solo}
 						onSoloChange={(solo) => patchStrip({solo}, true)}
-						soloSafe={strip.soloSafe === true}
-						onSoloSafeChange={(soloSafe) => patchStrip({soloSafe}, true)}
+						soloSafe={fixedOnly ? false : strip.soloSafe === true}
+						onSoloSafeChange={fixedOnly ? undefined : (soloSafe) => patchStrip({soloSafe}, true)}
 						{...monitorHandlers(strip.sourceId)}
 						trackColor={strip.color ?? null}
 						onTrackColorChange={(color) => patchStrip({color}, true)}
-						inactive={strip.inactive === true}
-						onInactiveChange={(inactive) => patchStrip({inactive}, true)}
+						inactive={fixedOnly ? false : strip.inactive === true}
+						onInactiveChange={fixedOnly ? undefined : (inactive) => patchStrip({inactive}, true)}
 						onRename={
 							source == null
 								? undefined
@@ -4258,21 +4302,21 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 											}
 										}, true)
 						}
-						frozen={isVoice && settings.mixerFrozenInsertEnabled != null}
-						onToggleFreeze={isVoice ? () => edit((draft) => {
+						frozen={pluginVisible && isVoice && settings.mixerFrozenInsertEnabled != null}
+						onToggleFreeze={pluginVisible && isVoice ? () => edit((draft) => {
 							const slots = draft.voiceFx.vst3Slots ?? [];
 							if (draft.settings.mixerFrozenInsertEnabled == null) {draft.settings.mixerFrozenInsertEnabled = Object.fromEntries(slots.map((x) => [x.id, x.enabled])); for (const x of slots) x.enabled = false;}
 							else {const saved = draft.settings.mixerFrozenInsertEnabled; for (const x of slots) x.enabled = saved[x.id] ?? x.enabled; draft.settings.mixerFrozenInsertEnabled = null;}
 						}, true) : undefined}
-						onMoveTrack={(direction) => moveStrip(stripIndex, direction)}
-						onDragTrackStart={() => setDragTrack({group: 'strip', id: strip.sourceId})}
-						onDropTrack={() => dropTrack('strip', stripIndex)}
-						dropTrackActive={dragTrack?.group === 'strip' && dragTrack.id !== strip.sourceId}
+						onMoveTrack={fixedOnly ? undefined : (direction) => moveStrip(stripIndex, direction)}
+						onDragTrackStart={fixedOnly ? undefined : () => setDragTrack({group: 'strip', id: strip.sourceId})}
+						onDropTrack={fixedOnly ? undefined : () => dropTrack('strip', stripIndex)}
+						dropTrackActive={!fixedOnly && dragTrack?.group === 'strip' && dragTrack.id !== strip.sourceId}
 					/>
 				);
 			})}
 
-			{profile.buses.map((bus, busIndex) => {
+			{routingVisible && profile.buses.map((bus, busIndex) => {
 				const patchBus = (patch: Partial<MixerBusLike>, immediate = false) =>
 					edit((draft) => {
 						const target = draft.buses.find((candidate) => candidate.id === bus.id);
@@ -4360,6 +4404,7 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 					/>
 				);
 			})}
+			{routingVisible && (
 			<div className={styles.addTrackColumn} data-flx="voice.mixer.add-track">
 				<button
 					type="button"
@@ -4385,55 +4430,36 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 					＋Bus
 				</button>
 			</div>
+			)}
 			<ChannelStrip
 				{...view}
 				name="Master"
 				typeLabel="Master"
 				kind="master"
-				dimmed={anySolo && settings.masterSoloSafe === false}
+				dimmed={false}
 				showSends={false}
-				masterLatency={masterLatency}
-				masterIoDetect={{
-					loading: shareInputsLoading,
-					counts: shareInputs == null ? null : {
-						inputs: shareInputs.filter((input) => input.group === 'capture').length,
-						outputs: shareInputs.filter((input) => input.group === 'render-loopback').length,
-						apps: shareInputs.filter((input) => input.group === 'process-loopback').length,
-					},
-					error: shareInputsError,
-					onDetect: () => void loadShareInputs(),
-				}}
-				inserts={masterInserts}
-				{...insertHandlers(masterSlots, masterDraftSlots, MASTER_INSERT_CAPACITY)}
+				showInserts={false}
+				showIo={false}
+				meterOnly
+				masterLatency={null}
+				masterIoDetect={null}
+				inserts={[]}
 				sends={[]}
 				sendSlotCount={0}
 				sendDestinations={[]}
 				ioInput="Master"
 				ioOutputText="Master OUT"
 				stateLines={[engineLine]}
-				gainDb={settings.masterGainDb ?? 0}
-				onGainChange={(masterGainDb) =>
-					edit((draft) => {
-						draft.settings.masterGainDb = masterGainDb;
-					})
-				}
+				gainDb={0}
+onGainChange={() => {}}
 				levelsDb={levels == null ? [null, null] : [levels.masterLeftDb ?? levels.liveLeftDb, levels.masterRightDb ?? levels.liveRightDb]}
 				meterFeed={(live) => [live.masterLeftDb ?? live.liveLeftDb, live.masterRightDb ?? live.liveRightDb]}
 				levelsPostFader
-				muted={settings.masterMuted === true}
-				onMuteChange={(masterMuted) =>
-					edit((draft) => {
-						draft.settings.masterMuted = masterMuted;
-					}, true)
-				}
-				soloSafe={settings.masterSoloSafe !== false}
-				onSoloSafeChange={(masterSoloSafe) =>
-					edit((draft) => {
-						draft.settings.masterSoloSafe = masterSoloSafe;
-					}, true)
-				}
+				muted={false}
+onMuteChange={() => {}}
+soloSafe={false}
 			/>
-			{orphanRoutes.length > 0 && (
+			{routingVisible && orphanRoutes.length > 0 && (
 				<div data-flx="voice.mixer.orphan-routes">
 					<button type="button" className={styles.warningBadge} aria-expanded={orphanOpen} aria-label="警告" title="警告" onClick={() => setOrphanOpen((v) => !v)}>!{orphanRoutes.length}</button>
 					{orphanOpen && <>
