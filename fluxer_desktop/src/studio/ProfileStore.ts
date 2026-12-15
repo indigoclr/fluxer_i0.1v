@@ -488,7 +488,7 @@ function migrateLegacyDawShareProfile(raw: Record<string, unknown>): Record<stri
 			...old,
 			id: newIdByIndex.get(index)!,
 			kind: 'mixer-input',
-			name: genericNames.has(name) ? (index === 0 ? '入力' : `入力 ${index + 1}`) : name,
+			name: genericNames.has(name) ? `In${index + 1}` : name,
 			enabled: old.enabled !== false,
 			channelPairStart: 'dawChannelPairStart' in rawSettings || daw?.channelPair != null
 				? pairStart
@@ -556,8 +556,8 @@ function migrateLegacyDawShareProfile(raw: Record<string, unknown>): Record<stri
 		const sourceId = newIdByIndex.get(index)!;
 		if (!routes.some((route) => route.fromId === sourceId)) {
 			routes.push({
-				...(primaryRoute ?? {toId: 'live-bus', enabled: true, gainDb: 0}),
-				id: `route-${sourceId}-live`,
+				...(primaryRoute ?? {toId: MASTER_IN_ID, enabled: true, gainDb: 0}),
+				id: `route-${sourceId}-master`,
 				fromId: sourceId,
 				mainOutput: true,
 			});
@@ -1106,7 +1106,7 @@ export function migrateStudioProfile(raw: unknown): StudioProfile {
 		discord: ['discord-bot', 'discord-bus'],
 		monitor: ['local-monitor', 'monitor-bus'],
 	};
-	const DEFAULT_MAIN_ROUTE_IDS = new Set(['route-voice-mic-call', 'route-input-live', 'route-live-fluxer']);
+	const DEFAULT_MAIN_ROUTE_IDS = new Set(['route-voice-mic-call', 'route-mic-master', 'route-input-live', 'route-live-fluxer']);
 	const normalizedRoutes = uniqueIds(
 		((Array.isArray(gateMigrated.routes) ? gateMigrated.routes : defaults.routes) as unknown as Array<Record<string, unknown>>)
 			.filter(isRecord)
@@ -1121,15 +1121,14 @@ export function migrateStudioProfile(raw: unknown): StudioProfile {
 				// Closed record: Pre/Post tap fields (preFader) and
 				// any other legacy/unknown key are deleted; sends
 				// are fixed post-fader.
+				// Only the Monitor cue label survives; every other
+				// MasterIN route is Master, the one transmitted OUT.
+				// Legacy Voice/Live/Discord/unset labels all become
+				// Master (an unset route previously sent nowhere
+				// while showing an OUT assignment).
 				const masterDestination =
-					route.toId === MASTER_IN_ID
-						? ['fluxer-voice', 'fluxer-live', 'local-monitor'].includes(
-								route.masterDestination as string,
-							)
-							? (route.masterDestination as string)
-							: route.masterDestination === 'discord-bot'
-								? 'fluxer-live'
-								: undefined
+					route.toId === MASTER_IN_ID && route.masterDestination === 'local-monitor'
+						? 'local-monitor'
 						: undefined;
 				return {
 				id: route.id,
@@ -1141,11 +1140,8 @@ export function migrateStudioProfile(raw: unknown): StudioProfile {
 				gainDb: finiteClamped(route.gainDb, 0, -60, 12),
 				pan: finiteClamped(route.pan, 0, -1, 1),
 				mainOutput: route.mainOutput === true,
-				// MasterIN routes keep a valid routing label;
-				// legacy discord-bot joins Live (Discord always
-				// receives the whole Master OUT). Missing/invalid
-				// stays unset (Out·未設定, sends nowhere) — never
-				// a source-kind default.
+				// MasterIN routes: absent label = Master;
+				// 'local-monitor' = Monitor cue send.
 				...(masterDestination !== undefined ? {masterDestination} : {}),
 				};
 			}),
@@ -1182,36 +1178,56 @@ export function migrateStudioProfile(raw: unknown): StudioProfile {
 		...route,
 		mainOutput: mainRouteIdByFrom.get(route.fromId) === route.id,
 	}));
-	// MasterIN canonicalization (always): every non-share track
-	// gathers at MasterIN and Master OUT exits to Fluxer+Discord
-	// at once. Legacy direct destination routes therefore become
-	// Out routes (Discord joins the Live label, since Discord
-	// receives the whole Master OUT); no direct bypass remains.
-	// A Discord route converted next to an existing Live route
-	// from the same node would double that node into both voice
-	// outputs, so the converted duplicate is dropped (the Live
-	// route already reaches Discord via Master OUT).
-	const convertedDiscordIds = new Set<string>();
+	// Single-Master canonicalization (always): every transmitted
+	// route gathers at MasterIN with no label, and Master OUT is
+	// the one stereo signal to Fluxer + Discord + mic test.
+	// Legacy direct Voice/Live/Discord routes and labelled
+	// MasterIN routes therefore become plain Master routes;
+	// Monitor routes stay Monitor cue sends (never a main OUT:
+	// the OUT selector offers buses plus Master only).
+	// Collapsing Voice+Live can leave parallel Master routes from
+	// one node, which summed (doubled) in the old master; keep
+	// exactly one per node (main OUT first, then enabled, then
+	// first) so the node sounds once. Same for parallel Monitor
+	// cue routes. Assignments to buses are untouched.
 	const canonicalRoutes = routesWithMain.map((route) => {
-		if (route.toId === 'discord-bot') {
-			convertedDiscordIds.add(route.id);
-			return {...route, toId: MASTER_IN_ID, masterDestination: 'fluxer-live'};
+		if (route.toId === 'local-monitor') {
+			return {...route, toId: MASTER_IN_ID, masterDestination: 'local-monitor', mainOutput: false};
 		}
-		if (['fluxer-voice', 'fluxer-live', 'local-monitor'].includes(route.toId)) {
-			return {...route, toId: MASTER_IN_ID, masterDestination: route.toId};
+		if (['fluxer-voice', 'fluxer-live', 'discord-bot'].includes(route.toId)) {
+			return {...route, toId: MASTER_IN_ID, masterDestination: undefined};
+		}
+		if (route.toId === MASTER_IN_ID && route.masterDestination === 'local-monitor') {
+			return {...route, mainOutput: false};
 		}
 		return route;
 	});
-	const routesFinal = canonicalRoutes.filter((route) => {
-		if (!convertedDiscordIds.has(route.id)) return true;
-		return !canonicalRoutes.some(
-			(other) =>
-				other.id !== route.id &&
-				other.fromId === route.fromId &&
-				other.toId === MASTER_IN_ID &&
-				other.masterDestination === 'fluxer-live',
+	const dedupeMasterRoutes = (
+		routes: typeof canonicalRoutes,
+		isTarget: (route: (typeof canonicalRoutes)[number]) => boolean,
+	) => {
+		const keepByFrom = new Map<string, string>();
+		const rank = (route: (typeof canonicalRoutes)[number]): number => {
+			const record = route as unknown as Record<string, unknown>;
+			return (route.mainOutput === true ? 0 : 2) + (record.enabled !== false && record.muted !== true ? 0 : 1);
+		};
+		for (const route of routes) {
+			if (!isTarget(route)) continue;
+			const keptId = keepByFrom.get(route.fromId);
+			const kept = routes.find((candidate) => candidate.id === keptId);
+			if (kept == null || rank(route) < rank(kept)) keepByFrom.set(route.fromId, route.id);
+		}
+		return routes.filter(
+			(route) => !isTarget(route) || keepByFrom.get(route.fromId) === route.id,
 		);
-	});
+	};
+	const routesFinal = dedupeMasterRoutes(
+		dedupeMasterRoutes(
+			canonicalRoutes,
+			(route) => route.toId === MASTER_IN_ID && route.masterDestination !== 'local-monitor',
+		),
+		(route) => route.toId === MASTER_IN_ID && route.masterDestination === 'local-monitor',
+	);
 	// Audio-share destination/track-name choices were removed:
 	// the designated output is shared as screen share (no video)
 	// with a fixed track name; old fields are deleted above.
@@ -1272,8 +1288,49 @@ export function migrateStudioProfile(raw: unknown): StudioProfile {
 			delete cleanSettings[key];
 		}
 	}
+	// Factory-name rename (2026-12-15): the initial mixer is Mic,
+	// then generic Bus1..BusN. Buses carry no fixed internal
+	// meaning, so factory-named legacy buses (Live/声/Mix/Discord/
+	// モニター/録音, incl. the mysterious mono 声 bus) become
+	// BusN; user-renamed tracks keep their names and all routing
+	// (ids unchanged). Voice Mic -> Mic, 入力 -> InN likewise.
+	const FACTORY_BUS_NAMES: Record<string, string> = {
+		'live-bus': 'Live',
+		'voice-bus': '声',
+		'mix-bus': 'Mix',
+		'discord-bus': 'Discord',
+		'monitor-bus': 'モニター',
+		'record-bus': '録音',
+	};
+	const usedBusNames = new Set(
+		gateMigrated.buses
+			.filter((bus) => FACTORY_BUS_NAMES[bus.id] !== bus.name)
+			.map((bus) => bus.name),
+	);
+	const renamedBuses = gateMigrated.buses.map((bus) => {
+		if (FACTORY_BUS_NAMES[bus.id] !== bus.name) return bus;
+		let n = 1;
+		while (usedBusNames.has(`Bus${n}`)) n += 1;
+		usedBusNames.add(`Bus${n}`);
+		return {...bus, name: `Bus${n}`};
+	});
+	let inputIndex = 0;
+	const renamedSources = gateMigrated.sources.map((source) => {
+		if (source.kind === 'voice-mic' && source.name === 'Voice Mic') {
+			return {...source, name: 'Mic'};
+		}
+		if (source.kind === 'mixer-input') {
+			inputIndex += 1;
+			if (source.name === '入力' || source.name === `入力 ${inputIndex}`) {
+				return {...source, name: `In${inputIndex}`};
+			}
+		}
+		return source;
+	});
 	return {
 		...gateMigrated,
+		sources: renamedSources,
+		buses: renamedBuses,
 		strips: migratedStrips,
 		settings: cleanSettings as unknown as StudioProfile['settings'],
 		routes: clampToCap(routesFinal, MAX_ROUTES, 'routes') as unknown as StudioProfile['routes'],
