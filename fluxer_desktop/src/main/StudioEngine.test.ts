@@ -396,6 +396,17 @@ process.stdin.on('data', (chunk) => {
 				// completion event); the explicit retry opens.
 				globalThis.__editorAttempts = (globalThis.__editorAttempts || 0) + 1;
 				if (globalThis.__editorAttempts >= 2) emit({type: 'editor-opened', slotId: command.slotId, name: 'Fake', visible: true, diagnostics: ''});
+			} else if (mode === 'editor-load-slow') {
+				// Plug-in load outlasts the editor deadline, then
+				// creation starts and completes: the load phase
+				// must not fault the editor (its own deadline
+				// owns load; creation measures from opening).
+				emit({type: 'plugin-loading', slotId: command.slotId});
+				setTimeout(() => {
+					emit({type: 'plugin-loaded', slotId: command.slotId, name: 'Fake', classId: '', path: '', inputBuses: 1, outputBuses: 1, inChannels: 2, outChannels: 2, latencySamples: 0, hostContext: 'set'});
+					emit({type: 'editor-opening', slotId: command.slotId});
+					emit({type: 'editor-opened', slotId: command.slotId, name: 'Fake', visible: true, diagnostics: ''});
+				}, 700);
 			} else if (mode === 'editor-slow') {
 				// Completes only after the deadline (auth popup).
 				setTimeout(() => emit({type: 'editor-opened', slotId: command.slotId, name: 'Fake', visible: true, diagnostics: ''}), 700);
@@ -541,6 +552,22 @@ describe('StudioEngine lifecycle (fake engine process)', () => {
 		await waitFor(() => events.some((event) => event.type === 'editor-opened'));
 		await waitFor(() => engine.getStatus().lastError == null);
 		expect(engine.getStatus().running).toBe(true);
+	});
+
+	it('slow plug-in load does not consume the editor-creation deadline', async () => {
+		const events: Array<{type: string; stage?: string}> = [];
+		const {engine} = makeEngine(
+			'editor-load-slow',
+			{editorOpenTimeoutMs: 200},
+			{onEvent: (event: {type: string; stage?: string}) => events.push(event)},
+		);
+		const profile = profileWithSlot();
+		expect(engine.openEditor('slot-1', profile).ok).toBe(true);
+		await waitFor(() => events.some((event) => event.type === 'editor-opened'));
+		expect(
+			events.some((event) => event.type === 'editor-failed' && event.stage === 'editor-open-timeout'),
+		).toBe(false);
+		expect(engine.getStatus().lastError).toBeNull();
 	});
 
 	it('sends the saved per-slot editor position on open-editor', async () => {
