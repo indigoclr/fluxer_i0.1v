@@ -18,8 +18,17 @@ import {useEffect, useRef, useState} from 'react';
  * and write the fixed strip's preampPercent through this module,
  * never a separate VoiceSettings gain. The legacy
  * VoiceSettings.inputVolume is folded into the preamp exactly
- * once (migration flag + neutralized legacy value), so it can
- * never be applied twice.
+ * once, so it can never be applied twice and never lost: the
+ * fold and a profile-side migration marker
+ * (settings.inputVolumeMigratedToFixedTrackV1) are written in
+ * the same profile save, a write-ahead pending record
+ * (legacy/base/target) is stored before that save, and the
+ * legacy value is neutralized only afterwards. A crash or
+ * failure between any two steps re-runs idempotently: marker
+ * or pending-target already reached means finalize only,
+ * pending-base still current means apply the absolute target,
+ * and a preamp the user changed meanwhile is never folded
+ * again.
  *
  * Slider scale 0-200% maps onto preamp 0-398%: linear up to
  * unity (100% = 100%), then exponential so 200% reaches the
@@ -74,6 +83,120 @@ export function planLegacyInputVolumeMigration(input: {
 	return {preampPercent: next, changed: next !== current};
 }
 
+/** Profile-side migration marker key (settings record). */
+export const PROFILE_INPUT_VOLUME_MIGRATED_KEY = 'inputVolumeMigratedToFixedTrackV1';
+
+/**
+ * Write-ahead pending record, stored before the profile save
+ * that folds the legacy value. It makes the two-store
+ * migration (profile + VoiceSettings) re-runnable after a
+ * crash at any point without double gain or loss.
+ */
+export interface PendingInputVolumeMigration {
+	readonly legacyPercent: number;
+	readonly basePreampPercent: number;
+	readonly targetPreampPercent: number;
+}
+
+export function parsePendingInputVolumeMigration(
+	raw: string | null,
+): PendingInputVolumeMigration | null {
+	if (raw == null || raw === '') return null;
+	try {
+		const parsed: unknown = JSON.parse(raw);
+		if (parsed == null || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+		const record = parsed as Record<string, unknown>;
+		const legacy = record.legacyPercent;
+		const base = record.basePreampPercent;
+		const target = record.targetPreampPercent;
+		if (
+			typeof legacy !== 'number' ||
+			typeof base !== 'number' ||
+			typeof target !== 'number' ||
+			!Number.isFinite(legacy) ||
+			!Number.isFinite(base) ||
+			!Number.isFinite(target)
+		) {
+			return null;
+		}
+		return {
+			legacyPercent: Math.min(INPUT_VOLUME_SLIDER_MAX_PERCENT, Math.max(0, legacy)),
+			basePreampPercent: clampFixedPreampPercent(base),
+			targetPreampPercent: clampFixedPreampPercent(target),
+		};
+	} catch {
+		return null;
+	}
+}
+
+export interface LegacyMigrationResolution {
+	/** Preamp percent after this run. */
+	readonly preampPercent: number;
+	/** True when the profile must be saved (fold + marker). */
+	readonly needsProfileSave: boolean;
+	/** Pending record to write ahead of the save, if any. */
+	readonly pending: PendingInputVolumeMigration | null;
+	/** True when the fold is already reflected; finalize only. */
+	readonly alreadyMigrated: boolean;
+}
+
+function samePercent(a: number, b: number): boolean {
+	return Math.abs(a - b) < 1e-6;
+}
+
+/**
+ * Decide one migration run from every durable witness: the
+ * VoiceSettings flag, the profile-side marker, and the
+ * write-ahead pending record. Pure and idempotent: applying
+ * the decision and re-deciding from the resulting state never
+ * folds twice.
+ */
+export function resolveLegacyInputVolumeMigration(input: {
+	readonly legacyPercent: number;
+	readonly voiceSettingsMigrated: boolean;
+	readonly profileMigrated: boolean;
+	readonly pending: PendingInputVolumeMigration | null;
+	readonly currentPreampPercent: number;
+}): LegacyMigrationResolution {
+	const current = clampFixedPreampPercent(input.currentPreampPercent);
+	if (input.voiceSettingsMigrated || input.profileMigrated) {
+		return {preampPercent: current, needsProfileSave: false, pending: null, alreadyMigrated: true};
+	}
+	if (input.pending != null) {
+		if (samePercent(current, input.pending.basePreampPercent)) {
+			// The profile save did not land (or was reverted):
+			// apply the absolute target, never a second fold.
+			return {
+				preampPercent: input.pending.targetPreampPercent,
+				needsProfileSave: !samePercent(input.pending.targetPreampPercent, current),
+				pending: input.pending,
+				alreadyMigrated: false,
+			};
+		}
+		// Target already reached, or the user changed the
+		// preamp after the interrupted run: their value wins
+		// and the legacy gain is never folded a second time.
+		return {preampPercent: current, needsProfileSave: false, pending: null, alreadyMigrated: true};
+	}
+	const plan = planLegacyInputVolumeMigration({
+		legacyPercent: input.legacyPercent,
+		migrated: false,
+		currentPreampPercent: current,
+	});
+	return {
+		preampPercent: plan.preampPercent,
+		needsProfileSave: plan.changed,
+		pending: plan.changed
+			? {
+					legacyPercent: input.legacyPercent,
+					basePreampPercent: current,
+					targetPreampPercent: plan.preampPercent,
+				}
+			: null,
+		alreadyMigrated: false,
+	};
+}
+
 type PlainRecord = Record<string, unknown>;
 
 function isRecord(value: unknown): value is PlainRecord {
@@ -84,6 +207,12 @@ export interface FixedTrackProfile extends PlainRecord {
 	revision?: number;
 	sources?: Array<PlainRecord>;
 	strips?: Array<PlainRecord>;
+	settings?: PlainRecord;
+}
+
+/** True when the profile itself records the fold as done. */
+export function profileInputVolumeMigrated(profile: FixedTrackProfile | null): boolean {
+	return profile?.settings?.[PROFILE_INPUT_VOLUME_MIGRATED_KEY] === true;
 }
 
 export function fixedTrackPreampPercent(profile: FixedTrackProfile | null): number {
@@ -118,6 +247,26 @@ export function withFixedTrackPreampPercent(
 	};
 }
 
+/**
+ * The migration save: folded preamp and the profile-side
+ * marker in one profile write, so the profile alone proves
+ * the fold happened even if VoiceSettings neutralization
+ * never ran.
+ */
+export function withFixedTrackMigration(
+	profile: FixedTrackProfile,
+	preampPercent: number,
+): FixedTrackProfile {
+	const next = withFixedTrackPreampPercent(profile, preampPercent);
+	return {
+		...next,
+		settings: {
+			...(isRecord(next.settings) ? next.settings : {}),
+			[PROFILE_INPUT_VOLUME_MIGRATED_KEY]: true,
+		},
+	};
+}
+
 interface StudioProfileApi {
 	getProfile(): Promise<unknown>;
 	saveProfile(profile: unknown): Promise<unknown>;
@@ -142,14 +291,50 @@ function unwrapProfile(raw: unknown): FixedTrackProfile | null {
 	return profile != null && Array.isArray(profile.strips) ? (profile as FixedTrackProfile) : null;
 }
 
+const PENDING_MIGRATION_STORAGE_KEY = 'fluxer-fixed-input-volume-migration-pending-v1';
+
+function readPendingMigration(): PendingInputVolumeMigration | null {
+	try {
+		return parsePendingInputVolumeMigration(window.localStorage.getItem(PENDING_MIGRATION_STORAGE_KEY));
+	} catch {
+		return null;
+	}
+}
+
+function writePendingMigration(pending: PendingInputVolumeMigration): void {
+	try {
+		window.localStorage.setItem(PENDING_MIGRATION_STORAGE_KEY, JSON.stringify(pending));
+	} catch {
+		// Best-effort: the profile-side marker still proves the
+		// fold once the save lands.
+	}
+}
+
+function clearPendingMigration(): void {
+	try {
+		window.localStorage.removeItem(PENDING_MIGRATION_STORAGE_KEY);
+	} catch {
+		// A stale pending record is harmless: the migrated flag
+		// and profile marker take precedence on the next run.
+	}
+}
+
 let migrationInFlight: Promise<number | null> | null = null;
 
 /**
  * Run the one-time legacy migration (idempotent, shared by every
  * entrance). Returns the fixed preamp percent, or null when the
  * desktop bridge/profile is unavailable or the save failed (the
- * migration flag stays unset so a later entrance retries; the
- * legacy value is never applied as a separate gain meanwhile).
+ * pending record and legacy value stay in place so a later
+ * entrance retries the same absolute target; the legacy value
+ * is never applied as a separate gain meanwhile).
+ *
+ * Order is crash-safe: write-ahead pending record, then the
+ * profile save carrying both the folded preamp and the
+ * profile-side marker, then VoiceSettings neutralization,
+ * then pending cleanup. Interruption between any two steps
+ * re-runs through resolveLegacyInputVolumeMigration without
+ * double gain or loss.
  */
 export function ensureFixedTrackInputVolumeMigrated(): Promise<number | null> {
 	if (migrationInFlight != null) return migrationInFlight;
@@ -160,28 +345,34 @@ export function ensureFixedTrackInputVolumeMigrated(): Promise<number | null> {
 			const profile = unwrapProfile(await api.getProfile());
 			if (profile == null) return null;
 			const current = fixedTrackPreampPercent(profile);
-			if (VoiceSettings.inputVolumeMigratedToFixedTrackV1) return current;
-			const plan = planLegacyInputVolumeMigration({
+			const resolution = resolveLegacyInputVolumeMigration({
 				legacyPercent: VoiceSettings.inputVolume,
-				migrated: false,
+				voiceSettingsMigrated: VoiceSettings.inputVolumeMigratedToFixedTrackV1,
+				profileMigrated: profileInputVolumeMigrated(profile),
+				pending: readPendingMigration(),
 				currentPreampPercent: current,
 			});
-			if (plan.changed) {
+			if (resolution.needsProfileSave) {
+				if (resolution.pending != null) writePendingMigration(resolution.pending);
 				const result = await saveProfilePatch(
 					api,
 					profile,
-					withFixedTrackPreampPercent(profile, plan.preampPercent),
+					withFixedTrackMigration(profile, resolution.preampPercent),
 					{source: 'fixed-input-volume-migration'},
 				);
 				if (result != null && !result.ok) return null;
 			}
 			// Neutralize the legacy value only after the fold is
-			// saved, so a failed save retries instead of losing it.
-			VoiceSettingsCommands.update({
-				inputVolume: 100,
-				inputVolumeMigratedToFixedTrackV1: true,
-			});
-			return plan.preampPercent;
+			// saved (or proven already saved), so a failed save
+			// retries instead of losing it.
+			if (!VoiceSettings.inputVolumeMigratedToFixedTrackV1 || VoiceSettings.inputVolume !== 100) {
+				VoiceSettingsCommands.update({
+					inputVolume: 100,
+					inputVolumeMigratedToFixedTrackV1: true,
+				});
+			}
+			clearPendingMigration();
+			return resolution.preampPercent;
 		} catch {
 			return null;
 		} finally {
