@@ -3656,23 +3656,28 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 	const masterInserts: Array<MixerInsertSlot> = buildInsertSlots(masterSlots, masterDraftSlots);
 	while (masterInserts.length < MASTER_INSERT_CAPACITY) masterInserts.push({label: '—', empty: true});
 
-	// Sends exclude the main-output route (edited in I/O OUT) so one
-	// route never has two editors. The monitor route IS a send (its
-	// gain is edited in the send slot; the I button toggles it).
+	// A legacy Monitor route is only the local Master OUT
+	// playback switch (I button): it carries no signal, so it
+	// is not a send and gets no send slot (its stored gain/pan
+	// shape nothing and must not look editable).
+	const isMonitorRoute = (route: (typeof profile.routes)[number]) =>
+		route.toId === 'local-monitor' ||
+		(route.toId === MASTER_IN_ID && route.masterDestination === 'local-monitor');
+	// Sends exclude the main-output route (edited in I/O OUT) and
+	// the Monitor switch route (I button) so one route never has
+	// two editors.
 	const sendSlotCountFor = (fromId: string) =>
 		sendSlotDisplayCount(
-			profile.routes.filter((route) => route.fromId === fromId && route.mainOutput !== true).length,
+			profile.routes.filter(
+				(route) => route.fromId === fromId && route.mainOutput !== true && !isMonitorRoute(route),
+			).length,
 		);
 
 	const mainRouteFor = (fromId: string) =>
 		profile.routes.find((route) => route.fromId === fromId && route.mainOutput === true);
 	const monitorRouteFor = (fromId: string) =>
 		profile.routes.find(
-			(route) =>
-				route.fromId === fromId &&
-				(route.toId === 'local-monitor' ||
-					(route.toId === MASTER_IN_ID && route.masterDestination === 'local-monitor')) &&
-				route.mainOutput !== true,
+			(route) => route.fromId === fromId && isMonitorRoute(route) && route.mainOutput !== true,
 		);
 	const mainOutputOptions = [
 		{value: '', label: '—'},
@@ -3682,7 +3687,7 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 	/**
 	 * Retarget/create/remove the main-output route for each fromId.
 	 * `value` is an encoded destination (bus id or "master-in");
-	 * Monitor is a cue send, never a main OUT.
+	 * Monitor is a playback switch, never a main OUT.
 	 */
 	const setMainOutput = (fromIds: Array<string>, value: string) =>
 		edit((draft) => {
@@ -3747,7 +3752,13 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 			),
 		};
 	};
-	/** Input monitor (I): a post-fader route to local-monitor. */
+	/**
+	 * Input monitor (I): toggles local playback of Master OUT
+	 * itself via the legacy Monitor switch route. It does not
+	 * solo this strip into a cue: what is heard is exactly the
+	 * transmitted Master OUT (PTT/voice-mute included while a
+	 * send is live; audible alone without PTT).
+	 */
 	const monitorHandlers = (fromId: string) => {
 		const route = monitorRouteFor(fromId);
 		return {
@@ -3762,8 +3773,8 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 							r.mainOutput !== true,
 					);
 					if (existing) {
-						// Canonicalize a legacy direct monitor route:
-						// the cue always passes the master now.
+						// Canonicalize a legacy direct monitor route to
+						// the switch form; stored gain/pan are kept.
 						existing.toId = MASTER_IN_ID;
 						existing.masterDestination = 'local-monitor';
 						existing.enabled = on;
@@ -3772,8 +3783,7 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 						draft.routes.push({
 							id: `route-${fromId}-local-monitor-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
 							fromId,
-							// Monitor cue via MasterIN (Out), as before:
-							// master mute/fader/inserts apply.
+							// Playback switch only; no signal flows here.
 							toId: MASTER_IN_ID,
 							masterDestination: 'local-monitor',
 							enabled: true,
@@ -3789,7 +3799,9 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 
 	const sendsFor = (fromId: string): Array<MixerSendSlot> =>
 		profile.routes
-			.filter((route) => route.fromId === fromId && route.mainOutput !== true)
+			.filter(
+				(route) => route.fromId === fromId && route.mainOutput !== true && !isMonitorRoute(route),
+			)
 			.map((route) => {
 				const loop =
 					route.enabled && !route.muted
@@ -3809,7 +3821,7 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 				return {
 				routeId: route.id,
 				// The send slot names where it actually goes
-				// (bus name / Master / Monitor).
+				// (bus name / Master).
 				destName: destKnown
 					? routeDestinationLabel(route, nameOf)
 					: `⚠ 送り先なし (${routeDestinationLabel(route, nameOf)})`,
