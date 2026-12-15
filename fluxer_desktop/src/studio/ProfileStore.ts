@@ -1121,7 +1121,7 @@ export function migrateStudioProfile(raw: unknown): StudioProfile {
 				// Closed record: Pre/Post tap fields (preFader) and
 				// any other legacy/unknown key are deleted; sends
 				// are fixed post-fader.
-				// Only the Monitor cue label survives; every other
+				// Only the Monitor switch label survives; every other
 				// MasterIN route is Master, the one transmitted OUT.
 				// Legacy Voice/Live/Discord/unset labels all become
 				// Master (an unset route previously sent nowhere
@@ -1141,7 +1141,9 @@ export function migrateStudioProfile(raw: unknown): StudioProfile {
 				pan: finiteClamped(route.pan, 0, -1, 1),
 				mainOutput: route.mainOutput === true,
 				// MasterIN routes: absent label = Master;
-				// 'local-monitor' = Monitor cue send.
+				// 'local-monitor' = Monitor playback switch route
+				// (kept as stored, gain/pan preserved for
+				// reversibility; it carries no signal).
 				...(masterDestination !== undefined ? {masterDestination} : {}),
 				};
 			}),
@@ -1180,16 +1182,18 @@ export function migrateStudioProfile(raw: unknown): StudioProfile {
 	}));
 	// Single-Master canonicalization (always): every transmitted
 	// route gathers at MasterIN with no label, and Master OUT is
-	// the one stereo signal to Fluxer + Discord + mic test.
-	// Legacy direct Voice/Live/Discord routes and labelled
-	// MasterIN routes therefore become plain Master routes;
-	// Monitor routes stay Monitor cue sends (never a main OUT:
-	// the OUT selector offers buses plus Master only).
+	// the one stereo signal to Fluxer + Discord + local Monitor
+	// playback + mic test. Legacy direct Voice/Live/Discord
+	// routes and labelled MasterIN routes therefore become plain
+	// Master routes; Monitor routes stay Monitor switch routes
+	// as stored (never a main OUT, never retargeted to Master:
+	// a cue-only source must not start transmitting, and the
+	// stored gain/pan/enabled state is preserved).
 	// Collapsing Voice+Live can leave parallel Master routes from
 	// one node, which summed (doubled) in the old master; keep
 	// exactly one per node (main OUT first, then enabled, then
 	// first) so the node sounds once. Same for parallel Monitor
-	// cue routes. Assignments to buses are untouched.
+	// switch routes. Assignments to buses are untouched.
 	const canonicalRoutes = routesWithMain.map((route) => {
 		if (route.toId === 'local-monitor') {
 			return {...route, toId: MASTER_IN_ID, masterDestination: 'local-monitor', mainOutput: false};
