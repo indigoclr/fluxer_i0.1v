@@ -198,3 +198,24 @@ describe('fixed track profile access', () => {
 		expect(profileInputVolumeMigrated(null)).toBe(false);
 	});
 });
+
+describe('batch A: fixed strip materialization', () => {
+	it('no source/no strip: value and marker land on a materialized strip', () => {
+		const next = withFixedTrackMigration({sources: [], strips: [], settings: {}}, 50);
+		expect(next.sources?.[0]).toMatchObject({id: 'voice-mic', kind: 'voice-mic'});
+		expect(next.strips?.[0]).toMatchObject({sourceId: 'voice-mic', preampPercent: 50});
+		expect(profileInputVolumeMigrated(next)).toBe(true);
+		expect(fixedTrackPreampPercent(next)).toBe(50);
+	});
+
+	it('missing arrays and source-without-strip materialize', () => {
+		const bare = withFixedTrackPreampPercent({}, 150);
+		expect(bare.strips?.[0]).toMatchObject({sourceId: 'voice-mic', preampPercent: 150});
+		const sourceOnly = withFixedTrackPreampPercent(
+			{sources: [{id: 'voice-mic', kind: 'voice-mic', deviceId: 'mic-1'}], strips: []},
+			75,
+		);
+		expect(sourceOnly.sources).toHaveLength(1);
+		expect(sourceOnly.strips?.[0]).toMatchObject({sourceId: 'voice-mic', preampPercent: 75});
+	});
+});
