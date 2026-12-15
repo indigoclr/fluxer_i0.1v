@@ -277,25 +277,26 @@ SmartScreenの案内を `PORTABLE.md` に明記する。
   ブラックリスト経路を持たない直接DSPノードで、VST3と共有するのはスロットモデルのみ。
   即時ロード・レイテンシ0。EQは3セクションタイプ選択式（HP/ピーキング/LP、既定
   HP→ピーキング→LP）、コンプはパラレルミックス/サイドチェーンHPFなし、ゲートはしきい値/アタック/ホールド/リリース/レンジ
-  （レンジ・しきい値下限-90dB＝-∞センチネル）・開閉GR表示・ステレオリンク・
+  （レンジ・しきい値下限-90dB＝-∞センチネル、閉時完全無音・GR表示-∞）・開閉GR表示・ステレオリンク・
   チャタリング防止、ゲインは-∞〜+48dB（既定0dB）＋後段リミッター部
   （`limiterEnabled`既定false、`limiterCeilingDb`既定-1、`limiterThresholdDb`既定-3、
-  `limiterReleaseMs`既定100、上限min(シーリング,しきい値)、GR・クリップ表示。
-  `limiterTruePeak`（TP、既定false、リミッターON時のみ操作可）は直近4サンプルの
-  三次補間でサンプル間ピークを1/4・1/2・3/4位置で推定して検出するゼロ遅延TP検出。
+  `limiterAttackUs`既定0（0〜100000μs）、`limiterReleaseUs`既定100000（0〜1000000μs）、
+  上限min(シーリング,しきい値)、GR・クリップ表示。0μsは実質0ms＝即時。
+  TPモードは無し（旧`limiterTruePeak`は移行で破棄）。
   旧単体リミッター（アップワード含む）は削除し、旧スロットはProfileStore移行と
-  エンジン`parse_builtin`の両方でゲイン＋リミッターONへ変換、アップワード値は破棄）。範囲・既定値は
+  エンジン`parse_builtin`の両方でゲイン＋リミッターONへ変換（リリースms→μs）、
+  アップワード値は破棄）。範囲・既定値は
   `BUILTIN_PARAM_RANGES`＝`builtin-ranges.json`＝エディタノブ、
   `builtin-defaults.json`＝Rust既定の単一源で契約テスト固定
-  （ゲインリミッター既定オフ・TPオフ・シーリング-1dB・しきい値-3dB・リリース100ms、EQスロープ24スナップ）。既存プロファイルはストリップゲートを
+  （ゲインリミッター既定オフ・シーリング-1dB・しきい値-3dB・アタック0μs・リリース100000μs、EQスロープ24スナップ）。既存プロファイルはストリップゲートを
   チェーン末尾のゲートインサートへ移行して音を保持、新規はゲート無し。最小位相IIR
   （RBJ biquad DF2T）・フィードフォワードダイナミクスで追加レイテンシ0サンプル、
-  ルックアヘッドなし（TPは補間推定）、コールバック内アロケーション/ロック/
+  ルックアヘッドなし）、コールバック内アロケーション/ロック/
   IO/ログなし、デノーマルガード、パラメータスムージング、ステレオリンク。
   スロットは `builtinKind`/`builtinParams` でプロファイル/プリセット保存、複数
   インスタンス・並び替え・複製・バイパス・削除可、ブラックリスト対象外。
   状態: 実装済み（単体テスト: インパルス遅延0・EQ応答・コンプ静特性・ゲインリミッター
-  シーリング・TP検出・バイパス透明・極端設定安定）、実機聴感・CPU実測は未了。
+  シーリング・アタック/リリースμs・ゲート-∞完全無音・バイパス透明・極端設定安定）、実機聴感・CPU実測は未了。
 - 音声処理（内蔵インサート＋VST3チェーン）は**直接入力（声マイク、最大16段）と
   マスター（ちょうど5枠、ポストフェーダー）のみ**に適用する。汎用ミキサー入力・
   アプリ音声・バスはミキサー（入力プリアンプ/フェーダー/パン/ミュート/ソロ/
@@ -1905,7 +1906,7 @@ Windows実機・実プラグイン・実Discord未検証。
 | 項目 | 状態 | 備考 |
 |---|---|---|
 | セルフ／ステレオテスト削除 | 実装済み・配線済み | UI・preload・検索・固定設定（計15件）・`StereoCheck`削除。main IPCハンドラも撤去。マイクテスト最終出力モニター維持 |
-| 内蔵4種の範囲・既定値単一源 | 実装済み | TS＝`builtin-ranges.json`＝エディタノブ、既定値JSON＝Rust既定を契約テストで固定。ゲート-90、ゲインリミッター既定オフ・TPオフ・-1/-3dB/100ms、EQスロープ24スナップ |
+| 内蔵4種の範囲・既定値単一源 | 実装済み | TS＝`builtin-ranges.json`＝エディタノブ、既定値JSON＝Rust既定を契約テストで固定。ゲート-90＝-∞完全無音・GR-∞表示、ゲインリミッター既定オフ・-1/-3dB・アタック0μs・リリース100000μs、EQスロープ24スナップ |
 | TS/Rust自己キャプチャ差分 | 実装済み | render-loopbackは種別ORグループ、Monitor終端はマスター不算入、未設定Outは循環なし、coherent数は全render入力×自source送り数 |
 | 正規化の閉レコード化 | 実装済み | 許可リストのみ。`source.mono`削除、`source.enabled`は実使用のため維持、`soloSafe`厳密boolean |
 | 上限の整合 | 実装済み | 声16／マスター5／入力8／source・strip・bus各64／route256／blacklist・strikes1024／preset64／状態16MiB文字。警告付きクランプ＋`cap-exceeded`検証警告 |
@@ -1955,15 +1956,20 @@ Windows実機・実プラグイン・実Discord未検証。
 - エディタ位置は現状維持（剪定なし）。死にアクション／コード削除はscripts/codegen参照確認済みのもののみ。
 - 状態: 実装済み・配線済み（単体テスト）、ビルド／実機確認未了。
 
-### 内蔵リミッターのゲイン統合・TPモード（2026-12-15）
+### 内蔵リミッターのゲイン統合・アタック/リリースμs化（2026-12-15）
 - `BuiltinKind`はeq/compressor/gate/gainの4種。`GainParams{gain_db, limiter_enabled,
-  limiter_true_peak, limiter_ceiling_db, limiter_threshold_db, limiter_release_ms}`。
-  信号順はゲイン（平滑化）→リミッター（即時アタック、dB域指数リリース、ステレオリンク）。
-  リミッターオフ時はGR0・透明（クリップ表示のみ）。
-- TP: `true_peak_estimate`が直近3フレーム＋現フレームの三次Lagrange補間を
-  サンプル間1/4・1/2・3/4位置で評価し、サンプルピークとの最大で制限・クリップ判定。
-  遅延・ルックアヘッドなし。12kHz/45°位相（サンプル-3.9dB・真ピーク-0.9dB）で
-  サンプル検出は無制限、TPはGR発生を単体テストで固定。
-- 移行: TS `migratePluginSlot`とRust `parse_builtin`が旧`builtinKind:"limiter"`を
-  ゲイン＋リミッターON（TPオフ）へ変換。`upwardGainDb`報告経路・Up表示・関連CSS削除。
+  limiter_ceiling_db, limiter_threshold_db, limiter_attack_us, limiter_release_us}`。
+  信号順はゲイン（平滑化）→リミッター（サンプルピーク検出、アタック平滑化、
+  dB域指数リリース、ステレオリンク）。リミッターオフ時はGR0・透明（クリップ表示のみ）。
+- TPモードは削除（`true_peak_estimate`・`limiterTruePeak`・TPトグル無し）。
+  アタック0〜100000μs（既定0）／リリース0〜1000000μs（既定100000）。
+  `envelope_coeff_us`は0μsで係数1（即時）、1μsでも1サンプル以内に収束。
+  アタック0/1μsは上限超過なし、1000μsは初回超過後に収束、リリース0/1μsは
+  次フレームでGR0を単体テストで固定。エディタノブは立方根テーパー（`us`）、
+  矢印キー1μs刻み、数値入力μs。
+- ゲートレンジ-∞（-90センチネル）は閉時ゲイン0で完全無音、GRは-90を報告し
+  エディタは-∞と表示（GRスケール90dB）。
+- 移行: TS `migratePluginSlot`/`normalizeBuiltinParams`とRust `parse_builtin`が
+  旧`builtinKind:"limiter"`と旧`limiterReleaseMs`をμsへ変換し、`limiterTruePeak`を破棄。
+  `upwardGainDb`報告経路・Up表示・関連CSS削除。
 - 状態: 実装済み（Rust/TS単体・契約テスト）、ビルド／実機確認未了。
