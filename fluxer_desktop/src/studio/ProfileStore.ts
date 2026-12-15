@@ -10,7 +10,6 @@ import {
 	isBuiltinPluginKind,
 	isBuiltinSlot,
 	MASTER_IN_ID,
-	MASTER_INSERT_CAPACITY,
 	MAX_BLACKLIST_ENTRIES,
 	MAX_BUSES,
 	MAX_MIXER_INPUTS,
@@ -28,6 +27,7 @@ import {
 } from '@electron/studio/Types';
 import {fromPortableRelative, toPortableRelative} from '@electron/studio/AudioPolicy';
 import {panGains} from '@electron/studio/Mixer';
+import {canonicalCaptureSelection} from '@electron/studio/WindowsAudio';
 
 /**
  * Persists the studio profile inside the portable data directory.
@@ -388,12 +388,29 @@ const CAPTURE_INPUT_KINDS = [
 function sanitizeShareInputSelection(raw: unknown): Record<string, unknown> | null {
 	if (!isRecord(raw)) return null;
 	if (typeof raw.id !== 'string' || raw.id === '') return null;
-	if (!SHARE_INPUT_GROUPS.includes(raw.group as (typeof SHARE_INPUT_GROUPS)[number])) return null;
-	if (!CAPTURE_INPUT_KINDS.includes(raw.inputKind as (typeof CAPTURE_INPUT_KINDS)[number])) return null;
+	const group = SHARE_INPUT_GROUPS.includes(raw.group as (typeof SHARE_INPUT_GROUPS)[number])
+		? (raw.group as string)
+		: null;
+	const inputKind = CAPTURE_INPUT_KINDS.includes(raw.inputKind as (typeof CAPTURE_INPUT_KINDS)[number])
+		? (raw.inputKind as string)
+		: null;
+	const pid =
+		typeof raw.targetProcessId === 'number' && Number.isInteger(raw.targetProcessId) && raw.targetProcessId > 0
+			? raw.targetProcessId
+			: null;
+	// A legacy save carrying only group (or only kind) still opens:
+	// the missing half is inferred, never dropped to unselected.
+	if (group == null && inputKind == null && pid == null) return null;
+	const canonical = canonicalCaptureSelection({
+		inputKind,
+		inputGroup: group,
+		targetProcessId: pid,
+		name: typeof raw.name === 'string' ? raw.name : null,
+	});
 	return {
 		id: raw.id,
-		group: raw.group,
-		inputKind: raw.inputKind,
+		group: canonical.inputGroup,
+		inputKind: canonical.inputKind,
 		name: typeof raw.name === 'string' && raw.name !== '' ? raw.name : raw.id,
 		deviceId: typeof raw.deviceId === 'string' && raw.deviceId !== '' ? raw.deviceId : null,
 		targetProcessId:
@@ -689,12 +706,29 @@ export function migrateStudioProfile(raw: unknown): StudioProfile {
 								: null;
 					const SOURCE_KINDS = ['voice-mic', 'mixer-input', 'display', 'window', 'application-audio', 'system-audio', 'camera', 'microphone'];
 					const kind = SOURCE_KINDS.includes(source.kind as string) ? (source.kind as string) : 'mixer-input';
-					const inputKind = CAPTURE_INPUT_KINDS.includes(source.inputKind as (typeof CAPTURE_INPUT_KINDS)[number])
-						? source.inputKind
+					const rawInputKind = CAPTURE_INPUT_KINDS.includes(source.inputKind as (typeof CAPTURE_INPUT_KINDS)[number])
+						? (source.inputKind as string)
 						: undefined;
-					const inputGroup = SHARE_INPUT_GROUPS.includes(source.inputGroup as (typeof SHARE_INPUT_GROUPS)[number])
-						? source.inputGroup
+					const rawInputGroup = SHARE_INPUT_GROUPS.includes(source.inputGroup as (typeof SHARE_INPUT_GROUPS)[number])
+						? (source.inputGroup as string)
 						: undefined;
+					// Mixer inputs always carry a canonical kind+group
+					// pair: a group-only process save opens as process
+					// loopback, and a capture endpoint mislabeled
+					// 'wasapi-loopback' never opens as render.
+					const canonical =
+						kind === 'mixer-input'
+							? canonicalCaptureSelection({
+									inputKind: rawInputKind ?? null,
+									inputGroup: rawInputGroup ?? null,
+									targetProcessId:
+										typeof source.targetProcessId === 'number' ? source.targetProcessId : null,
+									name: typeof source.name === 'string' ? source.name : null,
+									deviceName,
+								})
+							: null;
+					const inputKind = canonical?.inputKind ?? rawInputKind;
+					const inputGroup = canonical?.inputGroup ?? rawInputGroup;
 					return {
 						id: source.id,
 						kind,
@@ -834,12 +868,12 @@ export function migrateStudioProfile(raw: unknown): StudioProfile {
 			vst3Slots: migrateSlotList(merged.voiceFx.vst3Slots, VOICE_INSERT_CAPACITY),
 		},
 	};
-	// Master inserts: absent in older profiles -> empty chain.
-	// Occupied capacity is exactly 5; empty wells keep positions,
-	// so keep at most 5 wells total in the stored list.
+	// Legacy Master inserts: saved slots are preserved exactly
+	// (never displayed or routed; Master has no insert chain).
+	// No display capacity exists, so only a sanity bound applies.
 	(withDefaults as {masterInserts: ReadonlyArray<Vst3PluginSlot>}).masterInserts = migrateSlotList(
 		(merged as {masterInserts?: unknown}).masterInserts,
-		MASTER_INSERT_CAPACITY,
+		256,
 	);
 	// Slot ids are unique across ALL chains (freeze snapshot and
 	// editor positions key by slotId): a later chain reusing an
