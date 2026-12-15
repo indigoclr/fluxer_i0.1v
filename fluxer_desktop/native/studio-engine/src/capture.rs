@@ -27,7 +27,7 @@ pub type EventSink = Arc<dyn Fn(serde_json::Value) + Send + Sync>;
 /// (2026-12-15 latency pass). Observed pre-push, so mean standing
 /// fill is ~7.5-10 ms with a 5-10 ms WASAPI packet and the 5 ms
 /// engine block (was: 480 trough / ~15 ms mean).
-#[cfg_attr(not(windows), allow(dead_code))] // drift target, Windows capture only
+#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))] // drift target
 pub const CAPTURE_RING_TARGET_FRAMES: usize = 240;
 /// Hard standing-fill cap after each push: 480 frames = 10 ms
 /// (producer widens it to 2x packet for large-period devices, so a
