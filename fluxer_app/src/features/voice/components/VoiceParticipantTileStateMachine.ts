@@ -14,6 +14,9 @@ export type VoiceParticipantTileScreenShareStateValue =
 export interface VoiceParticipantTileScreenShareSignals {
 	graphTileState: VoiceMediaGraphStreamTileState;
 	isScreenShare: boolean;
+	/** Audio-only share tile (placeholder, no video publication):
+	 * watch prompt shows, stream-ended/buffering never do. */
+	hasAudioOnlyScreenShare?: boolean;
 	isOwnScreenShare: boolean;
 	isFocusedPlaceholderTile: boolean;
 	isFocusPresentationTile: boolean;
@@ -110,6 +113,7 @@ function shouldShowWatchFailed(signals: VoiceParticipantTileScreenShareSignals):
 }
 
 function shouldShowScreenShareBuffering(signals: VoiceParticipantTileScreenShareSignals): boolean {
+	if (signals.hasAudioOnlyScreenShare) return false;
 	if (!isRemoteVisibleScreenShare(signals)) return false;
 	if (signals.cameraLocallyDisabled) return false;
 	switch (signals.graphTileState) {
@@ -148,6 +152,7 @@ export function selectScreenShareBufferingPresentation(
 }
 
 function shouldShowStreamEnded(signals: VoiceParticipantTileScreenShareSignals): boolean {
+	if (signals.hasAudioOnlyScreenShare) return false;
 	if (!isRemoteVisibleScreenShare(signals)) return false;
 	if (signals.isFocusPresentationTile) return false;
 	if (signals.graphTileState !== 'publicationMissing') return false;
@@ -158,7 +163,7 @@ function shouldShowStreamEnded(signals: VoiceParticipantTileScreenShareSignals):
 function shouldShowWatchPrompt(signals: VoiceParticipantTileScreenShareSignals): boolean {
 	if (!isRemoteVisibleScreenShare(signals)) return false;
 	if (graphTileStateHoldsWatchIntent(signals.graphTileState)) return false;
-	if (!signals.isTrackReference) return false;
+	if (!signals.isTrackReference && !signals.hasAudioOnlyScreenShare) return false;
 	if (signals.cameraLocallyDisabled) return false;
 	return !signals.isFocusPresentationTile;
 }
