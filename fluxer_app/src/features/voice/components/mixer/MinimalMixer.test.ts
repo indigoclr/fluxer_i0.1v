@@ -44,7 +44,7 @@ function profile(): MixerProfileLike {
 	};
 }
 
-describe('Gate 2 minimal mixer selection', () => {
+describe('Gate 2/3 minimal mixer selection', () => {
 	it('selects fixed + first additional + first bus only', () => {
 		const view = minimalMixerProfileView(profile());
 		expect(view.sources.map((source) => source.id)).toEqual(['voice-mic', 'input-2']);
@@ -137,5 +137,33 @@ describe('Gate 2 minimal mixer selection', () => {
 		const off = profile();
 		off.routes = off.routes.filter((route) => route.id !== 'r2');
 		expect(additionalSelfCaptures(selectMinimalMixer(off))).toBe(false);
+	});
+});
+
+describe('Gate 3 insert chains in the minimal view', () => {
+	it('shows fixed/additional/Bus inserts, hidden chains stay out', () => {
+		const saved = profile();
+		saved.voiceFx.vst3Slots = [
+			{id: 'fixed-1', name: 'iEQ', enabled: true, bypassed: false, builtinKind: 'eq'},
+		];
+		saved.strips[1]!.inserts = [
+			{id: 'input-1-slot', name: 'iCOMP', enabled: true, bypassed: false, builtinKind: 'compressor'},
+		];
+		saved.strips[2]!.inserts = [
+			{id: 'hidden-slot', name: 'Hidden', enabled: true, bypassed: false},
+		];
+		saved.buses[0]!.inserts = [
+			{id: 'bus-slot', name: 'iLIMIT', enabled: true, bypassed: false, builtinKind: 'gain'},
+		];
+		saved.buses[1]!.inserts = [
+			{id: 'hidden-bus-slot', name: 'Hidden', enabled: true, bypassed: false},
+		];
+		const view = minimalMixerProfileView(saved);
+		expect(view.voiceFx.vst3Slots?.map((slot) => slot.id)).toEqual(['fixed-1']);
+		expect(view.strips[1]?.inserts?.map((slot) => slot.id)).toEqual(['input-1-slot']);
+		expect(view.buses[0]?.inserts?.map((slot) => slot.id)).toEqual(['bus-slot']);
+		// Saved hidden assignments are preserved untouched.
+		expect(saved.strips[2]?.inserts).toHaveLength(1);
+		expect(saved.buses[1]?.inserts).toHaveLength(1);
 	});
 });
