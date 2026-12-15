@@ -2201,6 +2201,15 @@ pub struct Activity {
     /// live send the gate stays open, so a mic test or Monitor
     /// listening alone is audible without holding PTT.
     pub push_to_talk_gated: bool,
+    /// Explicit Master OUT no-send (input sync unresolved
+    /// incl. explicit-selection guards, or fixed-input
+    /// capture failure), reported screen-independently.
+    /// Gates only the Master OUT portion of every send
+    /// (Fluxer track, Discord tap); the designated-output
+    /// direct audio share is summed after the gate and is
+    /// not gated. Snaps shut (no ramp leak from the old
+    /// device); resolution/recovery reopens it.
+    pub master_send_blocked: bool,
 }
 
 impl Activity {
@@ -2223,6 +2232,7 @@ impl Activity {
             mic_test_monitor: bool_of(value.get("micTestMonitor"), false),
             voice_send_muted: bool_of(value.get("voiceSendMuted"), false),
             push_to_talk_gated: bool_of(value.get("pushToTalkGated"), false),
+            master_send_blocked: bool_of(value.get("masterSendBlocked"), false),
         }
     }
     pub fn any_audio(&self) -> bool {
