@@ -12,7 +12,7 @@ import {startFinalOutputMonitor, type FinalOutputMonitor} from '@app/features/us
 import {VOICE_SEND_GATE} from '@app/features/voice/studio/StudioSendPolicy';
 import {ensureFixedTrackInputVolumeMigrated} from '@app/features/voice/studio/FixedInputVolume';
 import {getStandardMicSyncState, verifyStandardMicSync} from '@app/features/voice/studio/MicDeviceSync';
-import LocalVoiceState from '@app/features/voice/state/LocalVoiceState';
+import {currentLocalPlaybackDeafened} from '@app/features/voice/studio/StudioLocalMonitor';
 import {boostedVoiceVolumePercentToTrackVolume} from '@app/features/voice/utils/VoiceVolumeUtils';
 import {observeDocumentDynamicDisplay} from '@app/features/voice/studio/DynamicDisplayVisibility';
 import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
@@ -165,11 +165,11 @@ export const useMicTest = (settings: MicTestSettings) => {
 							inputDeviceId: settings.inputDeviceId,
 							outputDeviceId: settings.outputDeviceId,
 							stereoMicrophone: settings.stereoMicrophone,
-							outputGain: LocalVoiceState.getSelfDeaf() ? 0 : boostedVoiceVolumePercentToTrackVolume(settings.outputVolume),
+							outputGain: (await currentLocalPlaybackDeafened()) ? 0 : boostedVoiceVolumePercentToTrackVolume(settings.outputVolume),
 							delaySeconds: MIC_TEST_MONITOR_DELAY_SECONDS,
 						})
 					: await startFinalOutputMonitor({
-							outputGain: LocalVoiceState.getSelfDeaf() ? 0 : boostedVoiceVolumePercentToTrackVolume(settings.outputVolume),
+							outputGain: (await currentLocalPlaybackDeafened()) ? 0 : boostedVoiceVolumePercentToTrackVolume(settings.outputVolume),
 							delaySeconds: MIC_TEST_MONITOR_DELAY_SECONDS,
 							outputDeviceId: settings.outputDeviceId,
 						});
@@ -218,13 +218,17 @@ export const useMicTest = (settings: MicTestSettings) => {
 		if (!isTesting) return;
 		// Mic-test return follows standard output volume AND
 		// speaker-mute (deafen), like every other local playback:
-		// deafen has no change event here, so poll while testing.
+		// Fluxer self/server deafen and Discord Bot self/server
+		// deafen all silence it. Deafen has no change event here,
+		// so poll while testing.
 		const applyGain = (): void => {
-			if (finalMonitorRef.current) {
-				finalMonitorRef.current.outputGain.gain.value = LocalVoiceState.getSelfDeaf()
-					? 0
-					: boostedVoiceVolumePercentToTrackVolume(settings.outputVolume);
-			}
+			void currentLocalPlaybackDeafened().then((deafened) => {
+				if (finalMonitorRef.current) {
+					finalMonitorRef.current.outputGain.gain.value = deafened
+						? 0
+						: boostedVoiceVolumePercentToTrackVolume(settings.outputVolume);
+				}
+			});
 		};
 		applyGain();
 		const timer = window.setInterval(applyGain, 500);
