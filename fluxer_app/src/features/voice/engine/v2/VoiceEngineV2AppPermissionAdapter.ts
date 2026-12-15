@@ -276,7 +276,8 @@ class VoiceEngineV2AppPermissionAdapter extends Store {
 		try {
 			switch (source) {
 				case 'audio': {
-					// Bypass mic only: the studio Master track is
+					// Non-studio (Gate 0 standard) mic only — there
+					// is no failure bypass mic. The studio Master track is
 					// bridge-owned and never unpublished/muted here.
 					// Permission loss flows one-way into Master: the
 					// media adapter's voice-state sync closes the
