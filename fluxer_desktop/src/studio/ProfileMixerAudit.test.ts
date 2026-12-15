@@ -66,7 +66,8 @@ describe('closed-record normalization', () => {
 		expect(migrated.settings).not.toHaveProperty('bogusKey');
 		expect(migrated.voiceFx).not.toHaveProperty('bogusKey');
 		expect(migrated.voiceFx).not.toHaveProperty('dryWet');
-		expect(migrated.settings.mixerPresets?.[0]).toEqual({name: 'p', stripsJson: '[]'});
+		// Abolished presets: saved data preserved exactly, unwired.
+		expect(migrated.settings.mixerPresets?.[0]).toEqual({name: 'p', stripsJson: '[]', bogusKey: 7});
 		expect(migrated.voiceFx.vst3Slots[0]).not.toHaveProperty('bogusKey');
 	});
 
@@ -152,7 +153,8 @@ describe('caps warn and clamp consistently', () => {
 			expect(migrated.routes).toHaveLength(1);
 			expect(migrated.routes.length).toBeLessThanOrEqual(MAX_ROUTES);
 			expect(migrated.vst3Blacklist).toHaveLength(MAX_BLACKLIST_ENTRIES);
-			expect(migrated.settings.mixerPresets).toHaveLength(MAX_MIXER_PRESETS);
+			// Saved presets are never truncated.
+		expect(migrated.settings.mixerPresets).toHaveLength(MAX_MIXER_PRESETS + 5);
 			expect(warn).toHaveBeenCalled();
 		} finally {
 			warn.mockRestore();
