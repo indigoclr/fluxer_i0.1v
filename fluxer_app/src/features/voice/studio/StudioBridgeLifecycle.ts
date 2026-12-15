@@ -323,6 +323,9 @@ export function studioBridgeKey(settings: StudioBridgeSettings): string {
 			audioBitrateKbps: settings.audioBitrateKbps ?? null,
 			musicPreset: settings.musicPreset ?? null,
 			audioShareEnabled: settings.audioShare?.enabled === true,
+			// Direct-audio handoff: screen direct live drops the
+			// audio-share track, mute/stop brings it back.
+			screenShareAudioDirect: settings.screenShareAudioDirect === true,
 			// Output identity, not just its display name: a
 			// same-named different device, another group, or
 			// another IF channel pair is a different capture.
