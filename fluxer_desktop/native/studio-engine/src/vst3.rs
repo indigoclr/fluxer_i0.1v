@@ -154,6 +154,55 @@ pub fn scan_plugin(path: &str) -> Result<serde_json::Value, String> {
 /// profile; oversize state is rejected, never truncated silently
 /// into a corrupt restore.
 pub const MAX_PLUGIN_STATE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Vendor `getState` runs in-process on the plug-in UI thread and
+/// cannot be killed safely if it hangs. The gate bounds the
+/// damage: requests coalesce (one in flight + one pending
+/// recapture, never an unbounded queue behind a hung vendor
+/// call) and a watchdog reports the timeout explicitly while
+/// audio keeps flowing on its own thread.
+#[cfg(windows)]
+pub const STATE_CAPTURE_TIMEOUT_SECS: u64 = 5;
+
+#[derive(Default)]
+pub struct StateCaptureGate {
+    state: std::sync::Mutex<(bool, bool, u64)>, // in_flight, pending, generation
+}
+
+impl StateCaptureGate {
+    /// Some(generation) when the caller should run a capture now;
+    /// None when one is already in flight (a pending recapture is
+    /// remembered so the latest edit still gets captured).
+    pub fn begin(&self) -> Option<u64> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.0 {
+            state.1 = true;
+            return None;
+        }
+        state.0 = true;
+        state.2 += 1;
+        Some(state.2)
+    }
+    /// Finish `generation`; Some(next) when a pending recapture
+    /// should run immediately on the same UI thread.
+    pub fn finish(&self, generation: u64) -> Option<u64> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.0 || state.2 != generation {
+            return None;
+        }
+        if state.1 {
+            state.1 = false;
+            state.2 += 1;
+            return Some(state.2);
+        }
+        state.0 = false;
+        None
+    }
+    pub fn is_current(&self, generation: u64) -> bool {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.0 && state.2 == generation
+    }
+}
 const STATE_BLOB_MAGIC: &[u8; 4] = b"FXS1";
 
 const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -473,6 +522,25 @@ mod tests {
         // Oversize rejects instead of truncating.
         let big = vec![0u8; MAX_PLUGIN_STATE_BYTES + 1];
         assert_eq!(encode_state_blob(&big, b""), None);
+    }
+
+    #[test]
+    fn state_capture_gate_coalesces_and_recaptures_pending() {
+        let gate = StateCaptureGate::default();
+        let first = gate.begin().expect("first capture runs");
+        assert!(gate.is_current(first));
+        // Requests during a (possibly hung) vendor getState
+        // coalesce into one pending recapture, never a queue.
+        assert_eq!(gate.begin(), None);
+        assert_eq!(gate.begin(), None);
+        let next = gate.finish(first).expect("pending recapture runs");
+        assert_ne!(next, first);
+        assert!(!gate.is_current(first));
+        assert!(gate.is_current(next));
+        assert_eq!(gate.finish(next), None);
+        assert!(!gate.is_current(next));
+        // Stale finish is a no-op.
+        assert_eq!(gate.finish(first), None);
     }
 
     #[test]
