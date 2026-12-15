@@ -63,6 +63,13 @@ export async function startFinalOutputMonitor(options: {
 	if (globals.fluxerStudio == null || globals.fluxerStudioPcm == null) return null;
 	const sinkId =
 		options.outputDeviceId == null || options.outputDeviceId === 'default' ? '' : options.outputDeviceId;
+	// Suppress Monitor playback BEFORE subscribing / waking the
+	// engine: frames arriving during setup must not play in both
+	// the Monitor player and this mic-test return (same Master
+	// OUT signal at two delays). Released on failure below and
+	// in stop().
+	setMicTestMonitorActive(true);
+	let suppressionHeld = true;
 	const context = new AudioContext({sampleRate: 48000, latencyHint: 'interactive'});
 	let element: HTMLAudioElement | null = null;
 	let elementDestination: MediaStreamAudioDestinationNode | null = null;
@@ -140,10 +147,6 @@ export async function startFinalOutputMonitor(options: {
 		await globals.fluxerStudio
 			.updateActivity({source: 'mic-test', micTestMonitor: true})
 			.catch(() => undefined);
-		// Same Master OUT signal as Monitor playback: suppress
-		// the Monitor player while the test runs (no double
-		// playback at two delays).
-		setMicTestMonitorActive(true);
 		let stopped = false;
 		return {
 			analyser,
@@ -152,7 +155,10 @@ export async function startFinalOutputMonitor(options: {
 			stop(): void {
 				if (stopped) return;
 				stopped = true;
-				setMicTestMonitorActive(false);
+				if (suppressionHeld) {
+					suppressionHeld = false;
+					setMicTestMonitorActive(false);
+				}
 				clearTimeout(timeout);
 				unsubscribe();
 				void globals.fluxerStudio
@@ -176,6 +182,10 @@ export async function startFinalOutputMonitor(options: {
 			},
 		};
 	} catch {
+		if (suppressionHeld) {
+			suppressionHeld = false;
+			setMicTestMonitorActive(false);
+		}
 		if (element != null) {
 			element.pause();
 			element.srcObject = null;
