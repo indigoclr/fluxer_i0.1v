@@ -27,10 +27,9 @@ function studioItem(
 		audience: 'primary',
 		tags: ['voice', 'desktop'],
 		// Search must not list a control whose section is not
-		// displayed (e.g. the never-visible manual test): the
-		// entry follows the same gate as the section itself. Deleted
-		// functions (mixer presets, Wide/Narrow, manual call test)
-		// have no search entry or keywords here.
+		// displayed: the entry follows the same gate as the
+		// section itself. Deleted functions have no search
+		// entry or keywords here.
 		isVisible: () => isDesktop() && isStudioSettingsSectionVisible(sectionId),
 	};
 }
