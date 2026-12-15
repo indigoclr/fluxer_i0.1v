@@ -17,23 +17,18 @@ export type RuntimeKeybindBaseResolver = (action: KeybindCommand) => KeybindConf
 export type HoldAction =
 	| 'voice_push_to_talk'
 	| 'voice_push_to_talk_priority'
-	| 'voice_push_to_mute'
-	| 'voice_priority_vad';
+	| 'voice_push_to_mute';
 
 export const HOLD_ACTIONS: ReadonlyArray<HoldAction> = [
 	'voice_push_to_talk',
 	'voice_push_to_talk_priority',
 	'voice_push_to_mute',
-	'voice_priority_vad',
 ];
 export const HOLD_ACTIONS_FOR_PTT_MODE: ReadonlyArray<HoldAction> = [
 	'voice_push_to_talk',
 	'voice_push_to_talk_priority',
 ];
-export const HOLD_ACTIONS_FOR_VOICE_ACTIVITY_MODE: ReadonlyArray<HoldAction> = [
-	'voice_push_to_mute',
-	'voice_priority_vad',
-];
+export const HOLD_ACTIONS_FOR_VOICE_ACTIVITY_MODE: ReadonlyArray<HoldAction> = ['voice_push_to_mute'];
 
 export function sourceIdForKeybind(keybind: {id: string | null; action: KeybindCommand}): string {
 	if (keybind.id === null) return `default:${keybind.action}`;
