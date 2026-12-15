@@ -4,19 +4,7 @@ import {handleMediaPermissionBlocked} from '@app/features/permissions/system/com
 import MediaPermission from '@app/features/permissions/system/state/MediaPermission';
 import {ensureMacPermission} from '@app/features/permissions/system/utils/MacPermissionGate';
 import {Logger} from '@app/features/platform/utils/AppLogger';
-import {
-	createMicTestAudioGraph,
-	type MicTestAudioGraph,
-} from '@app/features/user/components/modals/tabs/hooks/MicTestAudioGraph';
 import {startFinalOutputMonitor, type FinalOutputMonitor} from '@app/features/user/components/modals/tabs/hooks/StudioFinalOutputMonitor';
-import {
-	acquireIdleVoiceInputSource,
-	type VoiceInputContextLease,
-} from '@app/features/voice/engine/VoiceInputAudioContext';
-import {
-	applyContentHintToTrack,
-	resolveVoiceProcessing,
-} from '@app/features/voice/utils/VoiceProcessingProfile';
 import {boostedVoiceVolumePercentToTrackVolume} from '@app/features/voice/utils/VoiceVolumeUtils';
 import {observeDocumentDynamicDisplay} from '@app/features/voice/studio/DynamicDisplayVisibility';
 import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
@@ -33,22 +21,23 @@ export interface MicTestSettings {
 	stereoMicrophone: boolean;
 }
 
-function normalizeOutputDeviceId(deviceId: string): string {
-	return deviceId === 'default' ? '' : deviceId;
-}
-
+/**
+ * Mic test listens to Master OUT itself — the same single
+ * stereo signal that is sent. The standard mic graph fallback
+ * is abolished: when the engine/Master is unavailable (or
+ * nothing is routed to Master, so no PCM arrives) the test
+ * reports `masterUnavailable` instead of silently playing the
+ * raw microphone. Permission/device state still flows in:
+ * the native permission prompt runs here, and device selection
+ * reaches the engine through the studio profile sync.
+ */
 export const useMicTest = (settings: MicTestSettings) => {
 	const [isTesting, setIsTesting] = useState(false);
 	const [isStarting, setIsStarting] = useState(false);
+	const [masterUnavailable, setMasterUnavailable] = useState(false);
 	const [level, setLevel] = useState(0);
 	const [peakLevel, setPeakLevel] = useState(0);
-	const inputLeaseRef = useRef<VoiceInputContextLease | null>(null);
-	const inputVolumeRef = useRef(settings.inputVolume);
-	const graphRef = useRef<MicTestAudioGraph | null>(null);
 	const finalMonitorRef = useRef<FinalOutputMonitor | null>(null);
-	const playbackDestinationRef = useRef<MediaStreamAudioDestinationNode | null>(null);
-	const audioElementRef = useRef<HTMLAudioElement | null>(null);
-	const micStreamRef = useRef<MediaStream | null>(null);
 	const animationFrameRef = useRef<number | null>(null);
 	const timeDomainDataRef = useRef<Float32Array<ArrayBuffer> | null>(null);
 	const peakLevelRef = useRef(0);
@@ -56,7 +45,6 @@ export const useMicTest = (settings: MicTestSettings) => {
 	const testingRef = useRef(false);
 	const displayVisibleRef = useRef(true);
 	const attemptRef = useRef(0);
-	const abortRef = useRef<AbortController | null>(null);
 	const activeCaptureSignatureRef = useRef<string | null>(null);
 	const micExplicitlyDenied = MediaPermission.microphoneExplicitlyDenied;
 	const captureSignature = useMemo(
@@ -66,17 +54,16 @@ export const useMicTest = (settings: MicTestSettings) => {
 				outputDeviceId: settings.outputDeviceId,
 				stereoMicrophone: settings.stereoMicrophone,
 			}),
-		[
-			settings.inputDeviceId,
-			settings.outputDeviceId,
-			settings.stereoMicrophone,
-		],
+		[settings.inputDeviceId, settings.outputDeviceId, settings.stereoMicrophone],
 	);
 	const updateLevel = useCallback(() => {
 		// Display only: while minimized/background the level rAF
-		// stops; mic capture and final-output monitor audio continue.
-		if (!displayVisibleRef.current) { animationFrameRef.current = null; return; }
-		const analyser = finalMonitorRef.current?.analyser ?? graphRef.current?.analyser;
+		// stops; the Master OUT monitor audio continues.
+		if (!displayVisibleRef.current) {
+			animationFrameRef.current = null;
+			return;
+		}
+		const analyser = finalMonitorRef.current?.analyser;
 		if (!analyser || !timeDomainDataRef.current) {
 			animationFrameRef.current = requestAnimationFrame(updateLevel);
 			return;
@@ -98,48 +85,29 @@ export const useMicTest = (settings: MicTestSettings) => {
 		setPeakLevel(nextPeak);
 		animationFrameRef.current = requestAnimationFrame(updateLevel);
 	}, []);
-	useEffect(() => observeDocumentDynamicDisplay((visible) => {
-		displayVisibleRef.current = visible;
-		if (!visible) {
-			if (animationFrameRef.current !== null) cancelAnimationFrame(animationFrameRef.current);
-			animationFrameRef.current = null;
-			return;
-		}
-		// Resume the meter (peak preserved) if the test still runs.
-		if (testingRef.current && animationFrameRef.current === null) updateLevel();
-	}), [updateLevel]);
+	useEffect(
+		() =>
+			observeDocumentDynamicDisplay((visible) => {
+				displayVisibleRef.current = visible;
+				if (!visible) {
+					if (animationFrameRef.current !== null) cancelAnimationFrame(animationFrameRef.current);
+					animationFrameRef.current = null;
+					return;
+				}
+				if (testingRef.current && animationFrameRef.current === null) updateLevel();
+			}),
+		[updateLevel],
+	);
 	const stop = useCallback(() => {
 		attemptRef.current++;
-		abortRef.current?.abort();
-		abortRef.current = null;
 		isStartingRef.current = false;
 		setIsStarting(false);
 		if (animationFrameRef.current !== null) {
 			cancelAnimationFrame(animationFrameRef.current);
 			animationFrameRef.current = null;
 		}
-		if (audioElementRef.current) {
-			audioElementRef.current.pause();
-			audioElementRef.current.srcObject = null;
-			audioElementRef.current = null;
-		}
 		finalMonitorRef.current?.stop();
 		finalMonitorRef.current = null;
-		const graph = graphRef.current;
-		graphRef.current = null;
-		graph?.dispose();
-		const playbackDestination = playbackDestinationRef.current;
-		playbackDestinationRef.current = null;
-		if (playbackDestination) {
-			playbackDestination.disconnect();
-			playbackDestination.stream.getTracks().forEach((track) => track.stop());
-		}
-		if (micStreamRef.current) {
-			micStreamRef.current.getTracks().forEach((track) => track.stop());
-			micStreamRef.current = null;
-		}
-		inputLeaseRef.current?.release();
-		inputLeaseRef.current = null;
 		timeDomainDataRef.current = null;
 		peakLevelRef.current = 0;
 		testingRef.current = false;
@@ -154,10 +122,9 @@ export const useMicTest = (settings: MicTestSettings) => {
 			return;
 		}
 		stop();
+		setMasterUnavailable(false);
 		const attempt = ++attemptRef.current;
-		const controller = new AbortController();
-		abortRef.current = controller;
-		const isCurrent = () => attempt === attemptRef.current && !controller.signal.aborted;
+		const isCurrent = () => attempt === attemptRef.current;
 		isStartingRef.current = true;
 		setIsStarting(true);
 		try {
@@ -176,119 +143,31 @@ export const useMicTest = (settings: MicTestSettings) => {
 					return exhaustive;
 				}
 			}
-			// Final-output monitor (post chain/mixer/master) when the
-			// studio engine is available; standard graph is the fallback.
 			const finalMonitor = await startFinalOutputMonitor({
 				outputGain: boostedVoiceVolumePercentToTrackVolume(settings.outputVolume),
 				delaySeconds: MIC_TEST_MONITOR_DELAY_SECONDS,
 				outputDeviceId: settings.outputDeviceId,
 			});
-			if (finalMonitor != null && (await finalMonitor.ready) && isCurrent()) {
-				finalMonitorRef.current = finalMonitor;
-				timeDomainDataRef.current = new Float32Array(finalMonitor.analyser.fftSize);
-				testingRef.current = true;
-				setIsTesting(true);
-				activeCaptureSignatureRef.current = captureSignature;
-				updateLevel();
+			if (!isCurrent()) {
+				finalMonitor?.stop();
 				return;
 			}
-			finalMonitor?.stop();
-			if (!isCurrent()) return;
-			const profile = resolveVoiceProcessing(settings.stereoMicrophone);
-			const baseAudioConstraints: MediaTrackConstraints & {voiceIsolation?: boolean} = {
-				echoCancellation: false,
-				noiseSuppression: false,
-				// Automatic gain control is removed; never request it.
-				autoGainControl: false,
-				voiceIsolation: false,
-				...(profile.stereoCapture ? {channelCount: {ideal: 2}} : {}),
-			};
-			const useExactDeviceId = settings.inputDeviceId !== 'default';
-			const buildAudioConstraints = (exact: boolean): MediaTrackConstraints =>
-				useExactDeviceId
-					? {
-							...baseAudioConstraints,
-							deviceId: exact ? {exact: settings.inputDeviceId} : {ideal: settings.inputDeviceId},
-						}
-					: baseAudioConstraints;
-			let stream: MediaStream;
-			try {
-				stream = await navigator.mediaDevices.getUserMedia({audio: buildAudioConstraints(true)});
-			} catch (error) {
+			if (finalMonitor == null || !(await finalMonitor.ready)) {
+				// Engine/Master unavailable or nothing routed to
+				// Master: explicit unavailable state, no raw-mic
+				// standard graph pretending to be the send.
+				finalMonitor?.stop();
 				if (!isCurrent()) return;
-				if (!useExactDeviceId || !(error instanceof Error) || error.name !== 'OverconstrainedError') {
-					throw error;
-				}
-				stream = await navigator.mediaDevices.getUserMedia({audio: buildAudioConstraints(false)});
+				logger.warn('Mic test: Master OUT unavailable (engine down or nothing routed to Master)');
+				setMasterUnavailable(true);
+				return;
 			}
 			if (!isCurrent()) {
-				stream.getTracks().forEach((track) => track.stop());
+				finalMonitor.stop();
 				return;
 			}
-			micStreamRef.current = stream;
-			const sourceTrack = stream.getAudioTracks()[0];
-			if (!sourceTrack) {
-				throw new Error('getUserMedia returned no audio tracks for mic test');
-			}
-			applyContentHintToTrack(sourceTrack, profile.contentHint);
-			const acquired = acquireIdleVoiceInputSource(sourceTrack);
-			if (!acquired) {
-				throw new Error('No AudioContext is available for the mic test');
-			}
-			inputLeaseRef.current = acquired.lease;
-			const audioContext = acquired.lease.context;
-			inputVolumeRef.current = settings.inputVolume;
-			const outputSinkId = normalizeOutputDeviceId(settings.outputDeviceId);
-			const playbackDestination = audioContext.createMediaStreamDestination();
-			playbackDestinationRef.current = playbackDestination;
-			let playbackTarget: AudioNode = playbackDestination;
-			graphRef.current = createMicTestAudioGraph({
-				signal: controller.signal,
-				source: acquired.source,
-				sourceTrack,
-				channelCount: profile.stereoCapture ? 2 : 1,
-				resolveConfig: () => ({
-					inputVolumePercent: inputVolumeRef.current,
-					gateEnabled: false,
-					gateAuto: true,
-					gateThresholdRms: 0,
-				}),
-				outputGain: boostedVoiceVolumePercentToTrackVolume(settings.outputVolume),
-				playbackTarget,
-				playbackDelaySeconds: MIC_TEST_MONITOR_DELAY_SECONDS,
-			});
-			timeDomainDataRef.current = new Float32Array(graphRef.current.analyser.fftSize);
-			const audioElement = new Audio();
-			audioElementRef.current = audioElement;
-			audioElement.autoplay = true;
-			audioElement.muted = false;
-			audioElement.volume = 1;
-			audioElement.srcObject = playbackDestination.stream;
-			if (settings.outputDeviceId !== 'default' && typeof audioElement.setSinkId === 'function') {
-				try {
-					await audioElement.setSinkId(outputSinkId);
-				} catch (error) {
-					logger.warn('Failed to set mic test media element output device', error);
-				}
-			}
-			if (!isCurrent()) return;
-			try {
-				await audioElement.play();
-			} catch (error) {
-				if (!isCurrent()) return;
-				logger.warn('Failed to start mic test media element playback; falling back to AudioContext destination', error);
-				audioElement.pause();
-				audioElement.srcObject = null;
-				audioElementRef.current = null;
-				playbackDestination.disconnect();
-				playbackDestination.stream.getTracks().forEach((track) => track.stop());
-				playbackDestinationRef.current = null;
-				graphRef.current.softClipOutput.disconnect();
-				playbackTarget = audioContext.destination;
-				graphRef.current.softClipOutput.connect(playbackTarget);
-				graphRef.current.playbackTarget = playbackTarget;
-			}
-			if (!isCurrent()) return;
+			finalMonitorRef.current = finalMonitor;
+			timeDomainDataRef.current = new Float32Array(finalMonitor.analyser.fftSize);
 			testingRef.current = true;
 			setIsTesting(true);
 			activeCaptureSignatureRef.current = captureSignature;
@@ -310,23 +189,18 @@ export const useMicTest = (settings: MicTestSettings) => {
 	}, [captureSignature, settings, updateLevel, stop, micExplicitlyDenied]);
 	useEffect(() => {
 		if (!isTesting) return;
-		if (graphRef.current) {
-			inputVolumeRef.current = settings.inputVolume;
-			void graphRef.current.configure();
-			graphRef.current.outputGain.gain.value = boostedVoiceVolumePercentToTrackVolume(settings.outputVolume);
-		}
 		if (finalMonitorRef.current) {
-			finalMonitorRef.current.outputGain.gain.value = boostedVoiceVolumePercentToTrackVolume(settings.outputVolume);
+			finalMonitorRef.current.outputGain.gain.value = boostedVoiceVolumePercentToTrackVolume(
+				settings.outputVolume,
+			);
 		}
-	}, [isTesting, settings.inputVolume, settings.outputVolume]);
+	}, [isTesting, settings.outputVolume]);
 	useEffect(() => {
 		if (!isTesting) {
 			activeCaptureSignatureRef.current = captureSignature;
 			return;
 		}
-		if (activeCaptureSignatureRef.current === captureSignature) {
-			return;
-		}
+		if (activeCaptureSignatureRef.current === captureSignature) return;
 		activeCaptureSignatureRef.current = captureSignature;
 		void start();
 	}, [captureSignature, isTesting, start]);
@@ -338,6 +212,7 @@ export const useMicTest = (settings: MicTestSettings) => {
 	return {
 		isTesting,
 		isStarting,
+		masterUnavailable,
 		level,
 		peakLevel,
 		monitorDelayMs: Math.round(MIC_TEST_MONITOR_DELAY_SECONDS * 1000),
