@@ -203,12 +203,6 @@ const GNOME_HOLD_WARNING_PUSH_TO_MUTE_DESCRIPTOR = msg({
 	comment:
 		'Warning on GNOME when the push-to-mute shortcut uses a key combination. Letting go of a modifier key such as Ctrl before the main key can leave the microphone muted.',
 });
-const GNOME_HOLD_WARNING_PRIORITY_DESCRIPTOR = msg({
-	message:
-		'For voice activity priority, use a single key without Ctrl, Alt or Shift. With a combination, let go of the main key first or priority can stay on.',
-	comment:
-		'Warning on GNOME when the voice activity priority shortcut uses a key combination. Letting go of a modifier key such as Ctrl before the main key can leave priority speaking on. "Voice activity priority" is the shortcut name.',
-});
 const GNOME_HOLD_WARNING_GENERIC_DESCRIPTOR = msg({
 	message:
 		'For this keybind, use a single key without Ctrl, Alt or Shift. With a combination, let go of the main key first or the keybind can stay active.',
@@ -262,7 +256,6 @@ export const HOLD_PORTAL_ACTIONS: ReadonlySet<string> = new Set([
 	'voice_push_to_talk',
 	'voice_push_to_talk_priority',
 	'voice_push_to_mute',
-	'voice_priority_vad',
 ]);
 
 export function triggerHasModifiers(triggerDescription: string): boolean {
@@ -282,8 +275,6 @@ export function getGnomeHoldWarning(i18n: I18n, action: string): string {
 			return i18n._(GNOME_HOLD_WARNING_PUSH_TO_TALK_DESCRIPTOR);
 		case 'voice_push_to_mute':
 			return i18n._(GNOME_HOLD_WARNING_PUSH_TO_MUTE_DESCRIPTOR);
-		case 'voice_priority_vad':
-			return i18n._(GNOME_HOLD_WARNING_PRIORITY_DESCRIPTOR);
 		default:
 			return i18n._(GNOME_HOLD_WARNING_GENERIC_DESCRIPTOR);
 	}
