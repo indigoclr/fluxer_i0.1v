@@ -107,6 +107,23 @@ describe('package verification (release gate)', () => {
 		);
 	});
 
+	it('uses lowercase fluxer executable on Linux even with productFilename Fluxer', () => {
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pkg-verify-'));
+		dirs.push(root);
+		const app = path.join(root, 'linux-unpacked');
+		fs.mkdirSync(path.join(app, 'resources', 'studio-engine'), {recursive: true});
+		fs.writeFileSync(path.join(app, 'fluxer'), elf(62));
+		fs.writeFileSync(path.join(app, 'resources', 'studio-engine', 'studio-engine'), elf(62));
+		const packages = [...DISCORD_RUNTIME_PACKAGES, '@snazzah/davey-linux-x64-gnu'];
+		fs.writeFileSync(
+			path.join(app, 'resources', 'app.asar'),
+			asar(packages.map((name) => `node_modules/${name}/package.json`)),
+		);
+		expect(() =>
+			verifyPackagedAppDir(app, {platform: 'linux', arch: 'x64', productFilename: 'Fluxer'}),
+		).not.toThrow();
+	});
+
 	it('fails when the studio engine or Discord runtime is missing', () => {
 		const app = stagedWinApp();
 		fs.rmSync(path.join(app, 'resources', 'studio-engine', 'studio-engine.exe'));
