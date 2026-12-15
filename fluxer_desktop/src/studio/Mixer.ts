@@ -14,6 +14,7 @@ import {
 	VOICE_INSERT_CAPACITY,
 } from '@electron/studio/Types';
 import type {ChannelStrip, Route, StudioProfile} from '@electron/studio/Types';
+import {canonicalCaptureSelection} from '@electron/studio/WindowsAudio';
 
 /**
  * Canonical destination of a route: 'master' (the one transmitted
@@ -367,11 +368,13 @@ export interface RouteGainContext {
 		readonly sourceId: string;
 		readonly gainDb: number;
 		readonly preampPercent?: number;
+		readonly inserts?: ReadonlyArray<InsertGainSlotLike>;
 	}>;
 	readonly buses: ReadonlyArray<{
 		readonly id: string;
 		readonly gainDb: number;
 		readonly preampPercent?: number;
+		readonly inserts?: ReadonlyArray<InsertGainSlotLike>;
 	}>;
 	/** Mixer input sources, for render-loopback self-capture. */
 	readonly sources?: ReadonlyArray<{
@@ -379,6 +382,9 @@ export interface RouteGainContext {
 		readonly kind: string;
 		readonly inputKind?: string;
 		readonly inputGroup?: string;
+		readonly name?: string;
+		readonly deviceName?: string | null;
+		readonly targetProcessId?: number | null;
 	}>;
 	/** Master stages on every destination (self-capture loop). */
 	readonly settings?: {
@@ -389,9 +395,49 @@ export interface RouteGainContext {
 
 type RouteLikeFull = RouteLike & {readonly mainOutput?: boolean};
 
+export interface InsertGainSlotLike {
+	readonly enabled: boolean;
+	readonly bypassed: boolean;
+	readonly builtinKind?: string | null;
+	readonly builtinParams?: Readonly<Record<string, number | boolean>> | null;
+}
+
+/** Worst-case built-in insert gain of one slot, mirroring
+ * config.rs builtin_insert_gain_db (EQ trim + enabled peaking
+ * boosts, compressor makeup, iLIMIT gain, gate <= unity).
+ * External VST3 internal gain is not in the profile; the engine
+ * bounds it dynamically (LoopGainGuard), so it adds 0 here. */
+export function builtinInsertGainDb(slot: InsertGainSlotLike): number {
+	if (!slot.enabled || slot.bypassed || slot.builtinKind == null) return 0;
+	const params = slot.builtinParams ?? {};
+	const num = (key: string): number => {
+		const value = params[key];
+		return typeof value === 'number' && Number.isFinite(value) ? value : 0;
+	};
+	switch (slot.builtinKind) {
+		case 'eq': {
+			let total = num('outputTrimDb');
+			for (const section of [1, 2, 3]) {
+				if (params[`section${section}Enabled`] === true && num(`section${section}Type`) === 1) {
+					total += Math.max(0, num(`section${section}GainDb`));
+				}
+			}
+			return total;
+		}
+		case 'compressor':
+			return num('makeupDb');
+		case 'gain':
+			return num('gainDb');
+		default:
+			return 0;
+	}
+}
+
 /** Gain picked up traversing a node to a route tap: input preamp
- * plus the fader (every route is fixed post-fader). No output
- * preamp exists. Mirrors config.rs node_tap_gain_db. */
+ * plus built-in insert gain plus the fader (every route is
+ * fixed post-fader). No output preamp exists. Mirrors
+ * config.rs node_tap_gain_db; omitting the insert term
+ * understated the self-capture loop by up to iLIMIT's +48 dB. */
 function nodeTapGainDb(context: RouteGainContext, route: RouteLikeFull): number {
 	const strip =
 		context.strips.find((candidate) => candidate.sourceId === route.fromId) ??
@@ -399,8 +445,11 @@ function nodeTapGainDb(context: RouteGainContext, route: RouteLikeFull): number 
 	if (strip == null) return 0;
 	const preampPercent = strip.preampPercent ?? 100;
 	const preampDb = preampPercent > 0 ? 20 * Math.log10(preampPercent / 100) : -60;
-	const faderDb = strip.gainDb;
-	return preampDb + faderDb;
+	const insertDb = (strip.inserts ?? []).reduce(
+		(sum, slot) => sum + builtinInsertGainDb(slot),
+		0,
+	);
+	return preampDb + insertDb + strip.gainDb;
 }
 
 /**
@@ -417,17 +466,17 @@ function nodeTapGainDb(context: RouteGainContext, route: RouteLikeFull): number 
  * only what the interface routes into them.
  */
 function renderLoopbackInputIds(sources: RouteGainContext['sources']): Set<string> {
-	// Mirrors Rust CaptureInputConfig::is_render_loopback: either
-	// the capture kind or the selection group marks a render
-	// endpoint loopback (a group-only record still recaptures
-	// Fluxer's own playback).
+	// Canonical kind+group, same as capture opening / profile
+	// migration: a legacy group-less 'wasapi-loopback' on a
+	// capture endpoint (Loopback / Stereo Mix / TotalMix name)
+	// is capture and does not recapture own playback; a
+	// group-only render record still does.
 	return new Set(
 		(sources ?? [])
 			.filter(
 				(source) =>
 					source.kind === 'mixer-input' &&
-					(source.inputGroup === 'render-loopback' ||
-					(source.inputGroup !== 'capture' && source.inputKind === 'wasapi-loopback')),
+					canonicalCaptureSelection(source).inputGroup === 'render-loopback',
 			)
 			.map((source) => source.id),
 	);
