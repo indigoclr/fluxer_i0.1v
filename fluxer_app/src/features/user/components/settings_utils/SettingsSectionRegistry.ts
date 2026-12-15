@@ -132,6 +132,11 @@ export function isSectionIdValid(sectionId: string, tabType?: UserSettingsTabTyp
 	});
 }
 
+/** Visibility snapshot of every section, for search-cache invalidation. */
+export function getSectionVisibilityFingerprint(): string {
+	return SECTION_REGISTRY.map((section) => (isSectionVisible(section) ? '1' : '0')).join('');
+}
+
 export function getSearchableItemsFromRegistry(i18n: I18n): Array<SearchableSettingItem> {
 	return SECTION_REGISTRY.filter((section) => isSectionVisible(section)).map((section) =>
 		toSearchableSettingItem(section, i18n),
