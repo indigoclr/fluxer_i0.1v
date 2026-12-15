@@ -1,0 +1,141 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+import {describe, expect, it} from 'vitest';
+import {
+	additionalSelfCaptures,
+	type MixerProfileLike,
+	ensureMinimalMixerEntities,
+	minimalMixerProfileView,
+	resolveAdditionalOutput,
+	selectMinimalMixer,
+} from './MinimalMixer';
+
+function profile(): MixerProfileLike {
+	return {
+		sources: [
+			{id: 'voice-mic', kind: 'voice-mic', name: 'Mic', enabled: true, deviceId: 'mic-1'},
+			{
+				id: 'input-2',
+				kind: 'mixer-input',
+				name: 'DAW',
+				enabled: true,
+				deviceId: 'loop-1',
+				inputKind: 'wasapi-loopback',
+				inputGroup: 'render-loopback',
+				channelPairStart: 2,
+			},
+			{id: 'input-3', kind: 'mixer-input', name: 'Extra', enabled: true, deviceId: 'x'},
+		],
+		strips: [
+			{sourceId: 'voice-mic', gainDb: 0, muted: false, solo: false, pan: 0, preampPercent: 100},
+			{sourceId: 'input-2', gainDb: -3, muted: false, solo: false, pan: 0, panLeft: -1, panRight: 1},
+			{sourceId: 'input-3', gainDb: 12, muted: false, solo: true, pan: 0},
+		],
+		buses: [
+			{id: 'bus-1', name: 'Bus1', gainDb: 0, muted: false, solo: false, pan: 0, panLeft: -1, panRight: 1},
+			{id: 'bus-2', name: 'Bus2', gainDb: 12, muted: false, solo: true, pan: 0},
+		],
+		routes: [
+			{id: 'r1', fromId: 'voice-mic', toId: 'master-in', enabled: true, gainDb: 0, mainOutput: true},
+			{id: 'r2', fromId: 'input-2', toId: 'bus-1', enabled: true, gainDb: 12, mainOutput: true},
+			{id: 'r3', fromId: 'input-3', toId: 'master-in', enabled: true, gainDb: 0, mainOutput: true},
+			{id: 'r4', fromId: 'bus-2', toId: 'master-in', enabled: true, gainDb: 0, mainOutput: true},
+		],
+		voiceFx: {inputDeviceId: 'mic-1'},
+	};
+}
+
+describe('Gate 2 minimal mixer selection', () => {
+	it('selects fixed + first additional + first bus only', () => {
+		const view = minimalMixerProfileView(profile());
+		expect(view.sources.map((source) => source.id)).toEqual(['voice-mic', 'input-2']);
+		expect(view.strips.map((strip) => strip.sourceId)).toEqual(['voice-mic', 'input-2']);
+		expect(view.buses.map((bus) => bus.id)).toEqual(['bus-1']);
+	});
+
+	it('fixed send starts silent when no saved send exists', () => {
+		const selection = selectMinimalMixer(profile());
+		expect(selection.fixedSend).toMatchObject({
+			fromId: 'voice-mic',
+			toId: 'bus-1',
+			gainDb: -60,
+			muted: false,
+			enabled: true,
+		});
+		expect(selection.fixedSend.mainOutput).toBeUndefined();
+	});
+
+	it('additional output is exactly Master, Bus or OFF', () => {
+		const saved = profile();
+		expect(selectMinimalMixer(saved).additionalOutput).toBe('bus');
+		const toMaster = {
+			...saved,
+			routes: saved.routes.map((route) =>
+				route.id === 'r2' ? {...route, toId: 'master-in'} : route,
+			),
+		};
+		expect(selectMinimalMixer(toMaster).additionalOutput).toBe('master');
+		const toHiddenBus = {
+			...saved,
+			routes: saved.routes.map((route) =>
+				route.id === 'r2' ? {...route, toId: 'bus-2'} : route,
+			),
+		};
+		expect(selectMinimalMixer(toHiddenBus).additionalOutput).toBe('off');
+		expect(resolveAdditionalOutput([], 'input-2', 'bus-1')).toBe('off');
+		const mutedMain = saved.routes.map((route) =>
+			route.id === 'r2' ? {...route, muted: true} : route,
+		);
+		expect(resolveAdditionalOutput(mutedMain, 'input-2', 'bus-1')).toBe('off');
+	});
+
+	it('view routes are only the wired minimal routes', () => {
+		const view = minimalMixerProfileView(profile());
+		expect(view.routes.map((route) => `${route.fromId}->${route.toId}`)).toEqual([
+			'voice-mic->master-in',
+			'voice-mic->bus-1',
+			'input-2->bus-1',
+			'bus-1->master-in',
+		]);
+		// Hidden saved main-route gain cannot boost the output.
+		expect(view.routes.find((route) => route.fromId === 'input-2')?.gainDb).toBe(0);
+	});
+
+	it('synthesizes additional/bus/send for a fresh profile and materializes on edit', () => {
+		const fresh: MixerProfileLike = {
+			sources: [{id: 'voice-mic', kind: 'voice-mic', name: 'Mic', enabled: true, deviceId: null}],
+			strips: [{sourceId: 'voice-mic', gainDb: 0, muted: false, solo: false, pan: 0}],
+			buses: [],
+			routes: [],
+			voiceFx: {},
+		};
+		const selection = selectMinimalMixer(fresh);
+		expect(selection.additionalSource.id).toBe('input-1');
+		expect(selection.bus.id).toBe('bus-1');
+		expect(selection.additionalOutput).toBe('off');
+		ensureMinimalMixerEntities(fresh);
+		expect(fresh.sources.map((source) => source.id)).toEqual(['voice-mic', 'input-1']);
+		expect(fresh.buses.map((bus) => bus.id)).toEqual(['bus-1']);
+		expect(fresh.routes).toHaveLength(1);
+		expect(fresh.routes[0]?.gainDb).toBe(-60);
+		// Idempotent: a second edit does not duplicate entities.
+		ensureMinimalMixerEntities(fresh);
+		expect(fresh.sources).toHaveLength(2);
+		expect(fresh.routes).toHaveLength(1);
+	});
+
+	it('render-loopback additional reaching Master self-captures; process loopback does not', () => {
+		expect(additionalSelfCaptures(selectMinimalMixer(profile()))).toBe(true);
+		const process = profile();
+		process.sources[1] = {
+			...process.sources[1]!,
+			inputKind: 'wasapi-process-loopback',
+			inputGroup: 'process-loopback',
+			deviceId: null,
+			targetProcessId: 42,
+		};
+		expect(additionalSelfCaptures(selectMinimalMixer(process))).toBe(false);
+		const off = profile();
+		off.routes = off.routes.filter((route) => route.id !== 'r2');
+		expect(additionalSelfCaptures(selectMinimalMixer(off))).toBe(false);
+	});
+});
