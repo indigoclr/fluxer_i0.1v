@@ -56,7 +56,6 @@ import {
 	STAGE_FULL_DESCRIPTOR,
 	STAGE_UNAVAILABLE_DESCRIPTOR,
 	VOICE_CHANNEL_NO_LONGER_AVAILABLE_DESCRIPTOR,
-	VOICE_CONNECTION_FAILED_DESCRIPTOR,
 	VOICE_CONNECTION_LIMIT_REACHED_DESCRIPTOR,
 	VOICE_E2EE_NEEDS_HTTPS_DESCRIPTOR,
 	VOICE_E2EE_REQUIRED_DESCRIPTOR,
@@ -156,7 +155,12 @@ import {VoiceEngineV2AppSourceLifecycleBridge} from '@app/features/voice/engine/
 import {VoiceEngineV2AppStatsHostAdapter} from '@app/features/voice/engine/v2/VoiceEngineV2AppStatsHostAdapter';
 import VoiceEngineV2AppSubscriptionAdapter from '@app/features/voice/engine/v2/VoiceEngineV2AppSubscriptionAdapter';
 import voiceEngineV2AppVoiceStateAdapter from '@app/features/voice/engine/v2/VoiceEngineV2AppVoiceStateAdapter';
-import {runBoundedTeardown} from '@app/features/voice/engine/VoiceTeardown';
+import {runBoundedTeardown, withVoiceTimeout} from '@app/features/voice/engine/VoiceTeardown';
+import {
+	voiceJoinFailureText,
+	type VoiceJoinFailureReason,
+} from '@app/features/voice/engine/VoiceJoinFailure';
+import {GatewayErrorCodes} from '@fluxer/constants/src/GatewayConstants';
 import type {DisplayScreenShareCaptureContext} from '@app/features/voice/engine/voice_screen_share_manager/shared';
 import ActiveScreenShareSource from '@app/features/voice/state/ActiveScreenShareSource';
 import CallMediaPrefs from '@app/features/voice/state/CallMediaPrefs';
@@ -228,6 +232,8 @@ const VOICE_P2P_PEER_FAILED_MODAL_KEY = 'voice-p2p-peer-failed';
 const VOICE_TEARDOWN_TIMEOUT_MS = 2500;
 /** Connection throttle is 1s; an explicit rejoin waits it out once. */
 const VOICE_CONNECT_THROTTLE_RETRY_MS = 1100;
+/** Join may wait for prior teardown only this long before failing visibly. */
+const VOICE_JOIN_TEARDOWN_WAIT_TIMEOUT_MS = 10_000;
 
 function voiceGateAction(channelType: number | undefined): TierGatedAction {
 	if (channelType === ChannelTypes.DM) return TierGatedActions.CALL;
@@ -358,6 +364,31 @@ interface VoiceEngineConnectionContext {
 	connected: boolean;
 	connecting: boolean;
 	reconnecting: boolean;
+}
+
+function gatewayErrorJoinFailureReason(code: number): VoiceJoinFailureReason {
+	switch (code) {
+		case GatewayErrorCodes.VOICE_PERMISSION_DENIED:
+			return 'permission-denied';
+		case GatewayErrorCodes.VOICE_CHANNEL_FULL:
+		case GatewayErrorCodes.STAGE_FULL:
+			return 'channel-full';
+		case GatewayErrorCodes.VOICE_CONNECTION_LIMIT_REACHED:
+			return 'connection-limit';
+		case GatewayErrorCodes.VOICE_MEMBER_TIMED_OUT:
+			return 'timed-out-member';
+		case GatewayErrorCodes.VOICE_UNCLAIMED_ACCOUNT:
+		case GatewayErrorCodes.VOICE_ACCOUNT_VERIFICATION_REQUIRED:
+			return 'account-gate';
+		case GatewayErrorCodes.VOICE_CHANNEL_NOT_FOUND:
+		case GatewayErrorCodes.VOICE_INVALID_CHANNEL_TYPE:
+		case GatewayErrorCodes.VOICE_GUILD_NOT_FOUND:
+			return 'channel-unavailable';
+		case GatewayErrorCodes.VOICE_E2EE_REQUIRED:
+			return 'e2ee-setup-failed';
+		default:
+			return 'gateway-error';
+	}
 }
 
 class MediaEngineFacade extends Store {
@@ -557,11 +588,17 @@ class MediaEngineFacade extends Store {
 		if (failed === this.lastVoiceConnectFailed) return;
 		this.lastVoiceConnectFailed = failed;
 		if (!failed) return;
-		if (!this.i18n) return;
+		// The reason is part of the failure state; show it even
+		// before i18n is ready instead of failing silently.
 		ToastCommands.createToast({
 			type: 'error',
-			children: this.i18n._(VOICE_CONNECTION_FAILED_DESCRIPTOR),
+			children: voiceJoinFailureText(voiceEngineV2AppConnectionHostAdapter.connectFailureReason),
 		});
+	}
+
+	/** Visible reason for a join that never started an attempt. */
+	private showJoinFailure(reason: VoiceJoinFailureReason, detail?: string): void {
+		ToastCommands.createToast({type: 'error', children: voiceJoinFailureText(reason, detail)});
 	}
 
 	private syncVoiceEngineV2ConnectionLifecycle(): void {
@@ -691,6 +728,10 @@ class MediaEngineFacade extends Store {
 
 	get connectFailedTarget(): {guildId: string | null; channelId: string} | null {
 		return voiceEngineV2AppConnectionHostAdapter.connectFailedTarget;
+	}
+
+	get connectFailureReason(): VoiceJoinFailureReason | null {
+		return voiceEngineV2AppConnectionHostAdapter.connectFailureReason;
 	}
 
 	get voiceServerEndpoint(): string | null {
@@ -1092,7 +1133,8 @@ class MediaEngineFacade extends Store {
 			retryAfterMs,
 			() => sendVoiceStateConnect(guildId, channelId, LocalVoiceState.getViewerStreamKeys()),
 			() => {
-				this.abortVoiceConnection();
+				this.transitionFacadeState({type: 'screenShareReconnect.clear'});
+				voiceEngineV2AppConnectionHostAdapter.failConnectionAttempt('channel-full');
 				this.showVoiceErrorModal(STAGE_FULL_DESCRIPTOR, 'voice.media-engine-facade.stage-join-queue-gave-up-modal');
 			},
 		);
@@ -1114,7 +1156,14 @@ class MediaEngineFacade extends Store {
 
 	private showVoiceErrorModal(message: MessageDescriptor, dataFlx: string, values?: Record<string, unknown>): void {
 		const i18n = this.i18n;
-		if (!i18n) return;
+		if (!i18n) {
+			// Never silent: surface the source message as a toast.
+			ToastCommands.createToast({
+				type: 'error',
+				children: typeof message.message === 'string' ? message.message : voiceJoinFailureText('unknown'),
+			});
+			return;
+		}
 		showGenericErrorModal({
 			title: () => i18n._(SOMETHING_WENT_WRONG_DESCRIPTOR),
 			message: () => i18n._(message, values),
@@ -1124,7 +1173,10 @@ class MediaEngineFacade extends Store {
 
 	private promptAccountForVoice(action: TierGatedAction): void {
 		const i18n = this.i18n;
-		if (!i18n) return;
+		if (!i18n) {
+			this.showJoinFailure('account-gate');
+			return;
+		}
 		const user = Users.getCurrentUser();
 		const need =
 			user?.verificationNeed ??
@@ -1138,7 +1190,10 @@ class MediaEngineFacade extends Store {
 	}
 
 	private showVoiceChannelUnavailableErrorModal(): void {
-		if (!this.i18n) return;
+		if (!this.i18n) {
+			this.showJoinFailure('channel-unavailable');
+			return;
+		}
 		this.showVoiceErrorModal(
 			VOICE_CHANNEL_NO_LONGER_AVAILABLE_DESCRIPTOR,
 			'voice.media-engine-facade.channel-unavailable-error-modal',
@@ -1222,11 +1277,14 @@ class MediaEngineFacade extends Store {
 			return;
 		}
 		if (preflightDecision.type === 'toast') {
-			if (!this.i18n) {
-				throw new Error('MediaEngineFacade: i18n not initialized');
-			}
 			if (preflightDecision.reason === 'account-gate') {
-				if (!voiceGate.allowed) openAccountGateFlow(this.i18n, {action: voiceGate.action, need: voiceGate.need});
+				if (!voiceGate.allowed) {
+					if (this.i18n) {
+						openAccountGateFlow(this.i18n, {action: voiceGate.action, need: voiceGate.need});
+					} else {
+						this.showJoinFailure('account-gate');
+					}
+				}
 				return;
 			}
 			const descriptor = YOU_CAN_T_JOIN_WHILE_YOU_RE_ON_DESCRIPTOR;
@@ -1239,6 +1297,7 @@ class MediaEngineFacade extends Store {
 		if (preflightDecision.type === 'abort') {
 			if (preflightDecision.reason === 'missing-gateway-socket') {
 				logger.warn('No socket');
+				this.showJoinFailure('gateway-socket-missing');
 			}
 			return;
 		}
@@ -1256,6 +1315,7 @@ class MediaEngineFacade extends Store {
 			channelLimitAllowed,
 		});
 		if (channelLimitDecision.type === 'abort') {
+			// checkChannelLimit already showed the channel-full modal.
 			return;
 		}
 		const hasP2pConsent = checkP2pConsent(
@@ -1295,7 +1355,17 @@ class MediaEngineFacade extends Store {
 		VoiceCallLayout.reset();
 		if (this.disconnectPromise) {
 			logger.debug('Waiting for voice teardown before starting a new connection', {guildId, channelId});
-			await this.disconnectPromise;
+			try {
+				await withVoiceTimeout(
+					this.disconnectPromise,
+					VOICE_JOIN_TEARDOWN_WAIT_TIMEOUT_MS,
+					'Voice teardown timed out before join',
+				);
+			} catch (error) {
+				logger.warn('Join aborted: prior teardown did not finish', {guildId, channelId, error});
+				this.showJoinFailure('teardown-timeout');
+				return;
+			}
 		}
 		const initialDecision = selectMediaEngineConnectRequestDecision(this.facadeSnapshot, {
 			guildId,
@@ -1352,6 +1422,7 @@ class MediaEngineFacade extends Store {
 			if (retryDecision.type === 'noop') return;
 			if (!voiceEngineV2AppConnectionHostAdapter.startConnection(guildId, channelId)) {
 				logger.warn('Voice connection still throttled after retry; join not started', {guildId, channelId});
+				this.showJoinFailure('throttled');
 				return;
 			}
 		}
@@ -1361,7 +1432,11 @@ class MediaEngineFacade extends Store {
 		if (!options.deferNavigationUntilConnected) {
 			this.navigateToVoiceChannel(guildId, channelId);
 		}
-		sendVoiceStateConnect(guildId, channelId, initialViewerStreamKeys);
+		if (!sendVoiceStateConnect(guildId, channelId, initialViewerStreamKeys)) {
+			// Attempt started but the gateway hop never left:
+			// named failure state with retry, not a 5s silent wait.
+			voiceEngineV2AppConnectionHostAdapter.failConnectionAttempt('gateway-socket-missing');
+		}
 	}
 
 	async restoreVoiceSession(
@@ -2184,10 +2259,11 @@ class MediaEngineFacade extends Store {
 	private async reconcileLocalAudioState(reason: string): Promise<void> {
 		const {channelId, connectionId} = voiceEngineV2AppConnectionHostAdapter.connectionState;
 		if (!channelId || !connectionId) {
-			// No Fluxer call: overall mute still gates Discord
-			// sending, so report the current value instead of
-			// dropping the change on the floor.
-			reportStudioVoiceGateState();
+			// No Fluxer call: the single post-master gate
+			// (overall + effective + explicit mute, PTT) still
+			// gates Discord sending, so report the current
+			// value instead of dropping the change.
+			await reportStudioVoiceGateState();
 			logger.debug('Skipping local audio reconciliation without an active voice connection', {
 				reason,
 				channelId,
@@ -2843,15 +2919,20 @@ class MediaEngineFacade extends Store {
 		}
 		if (decision.abortConnection) {
 			logger.debug('Gateway voice error while connecting, aborting', {code: error.code});
-			this.abortVoiceConnection();
+			// Named failure state (retry UI + reason toast) instead
+			// of an abort that silently returns to disconnected.
+			this.transitionFacadeState({type: 'screenShareReconnect.clear'});
+			if (decision.toast || decision.p2pRefusal || decision.showUnavailableToast) {
+				this.lastVoiceConnectFailed = true; // modal below is the visible reason
+			}
+			voiceEngineV2AppConnectionHostAdapter.failConnectionAttempt(
+				gatewayErrorJoinFailureReason(error.code),
+			);
 		}
 		if (decision.disconnectReason) {
 			void this.disconnectFromVoiceChannel(decision.disconnectReason);
 		}
 		if (decision.toast) {
-			if (!this.i18n) {
-				throw new Error('MediaEngineFacade: i18n not initialized');
-			}
 			if (decision.toast === 'unclaimed-account') {
 				this.promptAccountForVoice(TierGatedActions.VOICE);
 				return;
@@ -2871,6 +2952,17 @@ class MediaEngineFacade extends Store {
 		}
 		if (decision.p2pRefusal) {
 			this.handleP2pRefusal(decision.p2pRefusal, decision.abortConnection && channelId ? {guildId, channelId} : null);
+		}
+		if (
+			!decision.abortConnection &&
+			!decision.toast &&
+			!decision.p2pRefusal &&
+			!decision.showUnavailableToast &&
+			!decision.disconnectReason
+		) {
+			// A voice gateway error that neither aborts nor shows
+			// anything must still name its reason.
+			this.showJoinFailure(gatewayErrorJoinFailureReason(error.code), error.message);
 		}
 	}
 
