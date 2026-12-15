@@ -87,12 +87,39 @@ async function resolveAvailableOutputDeviceId(deviceId: string): Promise<string>
 	if (deviceId === 'default') {
 		return deviceId;
 	}
-	const state = await voiceDeviceManager.ensureDevices({requestPermissions: false});
+	let state: ReturnType<typeof voiceDeviceManager.getState>;
+	try {
+		state = await voiceDeviceManager.ensureDevices({requestPermissions: false});
+	} catch {
+		// Enumeration outright failed: fall back to the last
+		// known device list (the manager preserves it across a
+		// failed enumeration) instead of applying the stored
+		// id unproven. A specific device that list does not
+		// contain is not detected, so the effective sink is
+		// the default route below — never the possibly stale
+		// stored sink, which would pin LiveKit's active device
+		// and future tracks to a sink that cannot sound while
+		// the selectors show the not-detected notice.
+		state = voiceDeviceManager.getState();
+	}
 	const currentDeviceId = VoiceSettings.getOutputDeviceId();
 	if (currentDeviceId !== deviceId) {
 		return currentDeviceId;
 	}
 	if (state.outputDevices.length === 0) {
+		// Empty enumeration = not detected (permission /
+		// transient failure / no outputs): effective default
+		// route, stored selection preserved. Returning the
+		// stored id here applied a stale sink exactly when
+		// enumeration could not prove it exists; the
+		// device-list signature watch re-applies it when an
+		// enumeration contains it again (reconnect).
+		if (deviceId !== 'communications') {
+			logger.warn('Selected audio output device not detected; playing on default, selection preserved', {
+				deviceId,
+			});
+			return 'default';
+		}
 		return deviceId;
 	}
 	if (state.outputDevices.some((device) => device.deviceId === deviceId)) {
@@ -101,8 +128,14 @@ async function resolveAvailableOutputDeviceId(deviceId: string): Promise<string>
 	if (isPendingMigratedDeviceId(deviceId)) {
 		return 'default';
 	}
-	logger.warn('Selected audio output device no longer available; falling back to default', {deviceId});
-	VoiceSettings.updateSettings({outputDeviceId: 'default'});
+	// Stale selection: keep the stored id (the device may
+	// reconnect, and every selector shows the explicit
+	// not-detected notice); only the effective sink falls back
+	// to the default route. Never rewrite the user's selection
+	// to 'default' behind their back.
+	logger.warn('Selected audio output device no longer available; playing on default, selection preserved', {
+		deviceId,
+	});
 	return 'default';
 }
 
@@ -118,11 +151,11 @@ async function applyOutputDeviceToWebAudioMixer(room: Room, deviceId: string): P
 		await applySink(sinkId);
 	} catch (error) {
 		if (isDeviceMissingError(error)) {
-			logger.warn('Web Audio mixer sink no longer available', {deviceId});
+			// Same stale-selection rule as enumeration: fall back
+			// effectively, preserve the stored selection, and let
+			// the selectors show the not-detected notice.
+			logger.warn('Web Audio mixer sink no longer available; playing on default, selection preserved', {deviceId});
 			if (deviceId !== 'default') {
-				if (VoiceSettings.getOutputDeviceId() === deviceId && !isPendingMigratedDeviceId(deviceId)) {
-					VoiceSettings.updateSettings({outputDeviceId: 'default'});
-				}
 				try {
 					await applySink('');
 				} catch (fallbackError) {
@@ -200,7 +233,7 @@ export function bindOutputDeviceSync(room: Room): () => void {
 		});
 	}
 	let previousDeviceId = initial;
-	return VoiceSettings.subscribe(() => {
+	const disposeSettings = VoiceSettings.subscribe(() => {
 		const deviceId = VoiceSettings.getOutputDeviceId();
 		if (!deviceId || deviceId === previousDeviceId) return;
 		previousDeviceId = deviceId;
@@ -208,4 +241,28 @@ export function bindOutputDeviceSync(room: Room): () => void {
 			logger.warn('Audio output sync failed', {deviceId, error});
 		});
 	});
+	// A preserved stale selection must take effect again when
+	// its device reconnects (and drop to the effective default
+	// when it vanishes) without the user reselecting it: the
+	// stored id never changes, so watch the enumerated output
+	// set instead. subscribe() fires immediately with the
+	// current state; the signature guard keeps that a no-op.
+	let outputSignature: string | null = null;
+	const disposeDevices = voiceDeviceManager.subscribe((state) => {
+		const signature = state.outputDevices.map((device) => device.deviceId).join('\n');
+		if (outputSignature === null || signature === outputSignature) {
+			outputSignature = signature;
+			return;
+		}
+		outputSignature = signature;
+		const deviceId = VoiceSettings.getOutputDeviceId();
+		if (!deviceId) return;
+		void applyOutputDeviceToRoom(room, deviceId).catch((error) => {
+			logger.warn('Audio output sync after device change failed', {deviceId, error});
+		});
+	});
+	return () => {
+		disposeSettings();
+		disposeDevices();
+	};
 }
