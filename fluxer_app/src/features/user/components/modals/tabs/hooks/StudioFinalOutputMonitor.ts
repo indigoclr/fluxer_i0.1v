@@ -20,6 +20,7 @@ import {
 	recordStudioPcmReceipt,
 	recordStudioWorkletStats,
 } from '@app/features/voice/studio/LatencyDiagnostics';
+import {setMicTestMonitorActive} from '@app/features/voice/studio/StudioLocalMonitor';
 import {studioRingWorkletSource} from '@app/features/voice/studio/StudioWorkletSource';
 
 /** Master OUT bus: the mic test listens to it itself. */
@@ -139,6 +140,10 @@ export async function startFinalOutputMonitor(options: {
 		await globals.fluxerStudio
 			.updateActivity({source: 'mic-test', micTestMonitor: true})
 			.catch(() => undefined);
+		// Same Master OUT signal as Monitor playback: suppress
+		// the Monitor player while the test runs (no double
+		// playback at two delays).
+		setMicTestMonitorActive(true);
 		let stopped = false;
 		return {
 			analyser,
@@ -147,6 +152,7 @@ export async function startFinalOutputMonitor(options: {
 			stop(): void {
 				if (stopped) return;
 				stopped = true;
+				setMicTestMonitorActive(false);
 				clearTimeout(timeout);
 				unsubscribe();
 				void globals.fluxerStudio
