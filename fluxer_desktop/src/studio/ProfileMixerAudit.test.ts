@@ -70,6 +70,22 @@ describe('closed-record normalization', () => {
 		expect(migrated.voiceFx.vst3Slots[0]).not.toHaveProperty('bogusKey');
 	});
 
+	it('multiple saved mains normalize to one; extras demoted and disabled', () => {
+		const migrated = migrateStudioProfile(rawProfile((raw) => {
+			raw.routes = [
+				{id: 'm1', fromId: 'input-1', toId: 'master-in', enabled: true, gainDb: 0, mainOutput: true},
+				{id: 'm2', fromId: 'input-1', toId: 'bus-1', enabled: true, gainDb: -3, mainOutput: true},
+			];
+		}));
+		const mains = migrated.routes.filter((route) => route.fromId === 'input-1' && route.mainOutput);
+		expect(mains).toHaveLength(1);
+		expect(migrated.routes.find((route) => route.id === 'm2')).toMatchObject({
+			mainOutput: false,
+			enabled: false,
+			gainDb: -3,
+		});
+	});
+
 	it('soloSafe validates as strict boolean', () => {
 		const migrated = migrateStudioProfile(rawProfile((raw) => {
 			raw.strips[0].soloSafe = 'yes';
@@ -252,6 +268,29 @@ describe('self-capture differentials vs Rust', () => {
 		expect(renderLoopbackSelfCapture({routes, sources: sources as never})).toBe(false);
 		const gains = effectiveRouteGainsDb(routes, context(sources, 12, true));
 		expect(gains.get('r1')).toBe(0);
+	});
+
+	it('self-capture cap includes built-in insert gain (mirrors Rust)', () => {
+		// iLIMIT +48 on the render-loopback input: the effective
+		// route gain must drop by the full insert gain so the
+		// loop total stays at the -12 dB cap.
+		const sources = [{id: 'in-1', kind: 'mixer-input', inputKind: 'wasapi-loopback'}];
+		const routes = [route('r1', 'in-1', 'master-in')];
+		const gains = effectiveRouteGainsDb(routes, {
+			strips: [{
+				sourceId: 'in-1',
+				gainDb: 0,
+				preampPercent: 100,
+				inserts: [
+					{enabled: true, bypassed: false, builtinKind: 'gain', builtinParams: {gainDb: 48}},
+					{enabled: true, bypassed: false, builtinKind: null},
+				],
+			}],
+			buses: [],
+			sources: sources as never,
+			settings: {masterGainDb: 0, masterMuted: false},
+		});
+		expect((gains.get('r1') ?? 0) + 48).toBeLessThanOrEqual(FEEDBACK_LOOP_GAIN_CAP_DB + 0.01);
 	});
 
 	it('coherent count is per input, not global', () => {
