@@ -91,7 +91,7 @@ import type {VoiceEngineV2AppSourceLifecycleBridge} from '@app/features/voice/en
 import {ensureNativeMediaPermission} from '@app/features/voice/engine/voice_screen_share_manager/NativePermissionGate';
 import {
 	getStudioVoiceSendState,
-	isStudioBypassActive,
+	isStandardVoiceSendActive,
 	isStudioVoiceSendActive,
 	onStudioVoiceSendChange,
 	type StudioVoiceSendState,
@@ -440,10 +440,10 @@ class VoiceEngineV2AppMediaExecutionAdapter extends Store {
 		this.studioVoiceExplicitlyMuted = false;
 		const audioState = getEffectiveAudioState();
 		this.reportStudioVoiceSendMuted(this.shouldMuteMicrophonePublication());
-		if (!isStudioBypassActive()) {
-			// Master is the only send (or bypass-required: no
+		if (!isStandardVoiceSendActive()) {
+			// Master is the send from Gate 1 (or unavailable: no
 			// send). Permission/device/UI state above flows into
-			// Master; the standard mic never publishes here.
+			// Master; the standard mic does not publish here.
 			this.setMicrophonePublicationsMuted(
 				room,
 				this.shouldMuteMicrophonePublication(),
@@ -543,9 +543,9 @@ class VoiceEngineV2AppMediaExecutionAdapter extends Store {
 			this.syncLocalSpeaking(room);
 			return;
 		}
-		if (!isStudioBypassActive()) {
+		if (!isStandardVoiceSendActive()) {
 			// No standard publication to restore: Master (or
-			// bypass-required silence) is the send. Keep the
+			// unavailable silence) is the send. Keep the
 			// post-master mute/PTT gates and speaking state
 			// current; never resurrect the standard mic.
 			this.setAudioPublicationsMuted(room, this.shouldMuteMicrophonePublication(), 'voice state update');
@@ -592,10 +592,10 @@ class VoiceEngineV2AppMediaExecutionAdapter extends Store {
 
 	private getMicrophonePublication(room: Room): LocalTrackPublication | null {
 		if (!room.localParticipant) return null;
-		// Bypass mic only: the studio Master publication shares
+		// Standard mic only: the studio Master publication shares
 		// the Microphone source but is bridge-owned (mute/PTT are
 		// post-master engine gates, not a publication mute) and
-		// must never be mistaken for the bypass capture.
+		// must never be mistaken for the standard capture.
 		return (
 			getLocalMicrophonePublications(room.localParticipant).find(
 				(publication) => !isStudioBridgeTrack(publication.track?.mediaStreamTrack),
@@ -604,14 +604,13 @@ class VoiceEngineV2AppMediaExecutionAdapter extends Store {
 	}
 
 	/**
-	 * Single voice send coordination. Master OUT is the only
-	 * send; the standard mic publishes only in the explicit
-	 * bypass the user deliberately enables. On `master` the
-	 * bypass mic is unpublished before Master enables; on
-	 * `bypass-required` (engine/Master unavailable, nothing
-	 * routed, PCM timeout) the standard mic is removed and
-	 * nothing sends — the call bar shows the state and offers
-	 * bypass. Exactly one audible send, never a silent fallback.
+	 * Single voice send coordination. Gate 0 uses the standard
+	 * microphone as the temporary foundation send. From Gate 1
+	 * Master OUT is the only send; on `master` the standard mic
+	 * is unpublished before Master enables, and on
+	 * `unavailable` it is removed and nothing sends, with the
+	 * state shown explicitly. Exactly one audible send, never
+	 * a silent raw-microphone fallback.
 	 */
 	private ensureStudioVoiceHandler(): void {
 		if (this.studioVoiceHandlerRegistered) return;
@@ -629,20 +628,19 @@ class VoiceEngineV2AppMediaExecutionAdapter extends Store {
 				);
 				this.startLocalSpeakingDetector(room);
 				this.syncLocalSpeaking(room);
-			} else if (state.mode === 'bypass') {
-				logger.warn('Explicit bypass enabled by user; standard microphone is the voice send', {
-					reason: state.reason,
-				});
+			} else if (state.mode === 'standard') {
 				const channelId = this.getActiveChannelId();
 				if (channelId != null) {
 					await this.ensureMicrophone(room, channelId).catch((error: unknown) =>
-						logger.warn('Bypass microphone enable failed', {error}),
+						logger.warn('Standard foundation microphone enable failed', {error}),
 					);
 				}
-			} else if (state.mode === 'bypass-required') {
-				logger.warn('Master unavailable; no voice send until Master recovers or user enables bypass', {
-					reason: state.reason,
-				});
+			} else if (state.mode === 'unavailable' || state.mode === 'inactive') {
+				if (state.mode === 'unavailable') {
+					logger.warn('Master unavailable; explicit no-send until Master recovers', {
+						reason: state.reason,
+					});
+				}
 				await this.disableStandardMicrophone(room);
 				this.startLocalSpeakingDetector(room);
 				this.syncLocalSpeaking(room);
@@ -658,7 +656,7 @@ class VoiceEngineV2AppMediaExecutionAdapter extends Store {
 	 * pushToTalkGated are OR-ed behind the master stage, so
 	 * Fluxer, Discord, Monitor playback and mic test all carry
 	 * the same gated signal while a send is live. Direct share
-	 * audio is exempt. In bypass the same state mutes the
+	 * audio is exempt. In Gate 0 the same state mutes the
 	 * standard publication directly.
 	 */
 	private reportStudioVoiceSendMuted(muted: boolean): void {
@@ -684,7 +682,7 @@ class VoiceEngineV2AppMediaExecutionAdapter extends Store {
 				?.updateActivity({source: 'voice', voiceSendMuted, pushToTalkGated})
 				.catch(() => undefined);
 		} catch {
-			// Desktop bridge absent (web): bypass mic only.
+			// Desktop bridge absent (web): standard foundation mic only.
 		}
 	}
 
@@ -734,7 +732,7 @@ class VoiceEngineV2AppMediaExecutionAdapter extends Store {
 	async refreshMicrophonePublishSettings(room: Room | null, channelId: string | null): Promise<void> {
 		assertNullableObjectLike<Room>(room, 'refreshMicrophonePublishSettings.room');
 		assertOptionalNonEmptyString(channelId, 'refreshMicrophonePublishSettings.channelId');
-		// Bypass mic only; Master publish settings are bridge-owned.
+		// Standard mic only; Master publish settings are bridge-owned.
 		if (!standardMicMayPublish(getStudioVoiceSendState().mode)) return;
 		if (!room?.localParticipant || !this.hasMicrophonePublication(room)) {
 			return;
@@ -789,11 +787,11 @@ class VoiceEngineV2AppMediaExecutionAdapter extends Store {
 	}
 
 	private async runMicrophoneRefresh(room: Room | null, republish: boolean): Promise<void> {
-		// Standard-mic refresh exists only for the explicit
-		// bypass send. In Master/bypass-required mode device and
+		// Standard-mic refresh exists only for the Gate 0
+		// foundation send. In Master/unavailable mode device and
 		// settings changes flow one-way into Master (profile /
 		// device sync) and must never touch a standard capture.
-		if (!isStudioBypassActive()) return;
+		if (!isStandardVoiceSendActive()) return;
 		await this.microphoneEnablePromise?.catch(() => {});
 		if (!room?.localParticipant || !this.hasMicrophonePublication(room)) {
 			return;
@@ -812,10 +810,10 @@ class VoiceEngineV2AppMediaExecutionAdapter extends Store {
 			try {
 				await audioTrack.restartTrack(captureOptions);
 				this.transitionMediaState({type: 'refresh.restart.success'});
-				logger.debug('Restarted bypass microphone capture with new settings', {captureOptions});
+				logger.debug('Restarted standard microphone capture with new settings', {captureOptions});
 			} catch (error) {
 				this.transitionMediaState({type: 'refresh.restart.failure'});
-				logger.warn('Failed to restart bypass microphone capture; re-publishing from scratch', {error, captureOptions});
+				logger.warn('Failed to restart standard microphone capture; re-publishing from scratch', {error, captureOptions});
 				await this.republishMicrophoneAfterSettingsChange(room);
 				return;
 			}
@@ -852,13 +850,13 @@ class VoiceEngineV2AppMediaExecutionAdapter extends Store {
 		assertNullableObjectLike<Room>(room, 'configureVoiceInput.room');
 		// The standard input graph is abolished: there is no
 		// processor to configure. Input volume/VAD/device state
-		// flows one-way into the studio Master; the bypass mic
-		// is raw and follows device changes via refresh only.
+		// flows one-way into the studio Master; the Gate 0
+		// standard mic follows device changes via refresh only.
 	}
 
 	private async republishMicrophone(room: Room): Promise<void> {
 		assertObjectLike<Room>(room, 'republishMicrophone.room');
-		if (!isStudioBypassActive()) return;
+		if (!isStandardVoiceSendActive()) return;
 		await this.disableMicrophone(room);
 		await this.waitForRepublishGuardDeadline();
 		await this.enableMicrophone(room, this.getActiveChannelId());
@@ -916,8 +914,8 @@ class VoiceEngineV2AppMediaExecutionAdapter extends Store {
 	): Promise<void> {
 		this.ensureStudioVoiceHandler();
 		this.studioVoiceExplicitlyMuted = false;
-		if (!isStudioBypassActive()) {
-			// Master is the only send (or bypass-required: no
+		if (!isStandardVoiceSendActive()) {
+			// Master is the send from Gate 1 (or unavailable: no
 			// send). Enabling the microphone only refreshes
 			// permission/device state, which flows into Master;
 			// the standard mic is never captured or published.
@@ -1000,8 +998,8 @@ class VoiceEngineV2AppMediaExecutionAdapter extends Store {
 	private async publishMicrophoneAudioTrack(ctx: MicrophoneEnableContext, state: MicrophoneEnableState): Promise<void> {
 		assertObjectLike<MicrophoneEnableContext>(ctx, 'publishMicrophoneAudioTrack.ctx');
 		assertObjectLike<MicrophoneEnableState>(state, 'publishMicrophoneAudioTrack.state');
-		// Explicit bypass only, and raw: the standard input
-		// graph (gate/volume/soft-clip processor) is abolished.
+		// Gate 0 foundation only: publish the standard input
+		// device directly (AEC/NS/AGC remain disabled).
 		const tracks = await ctx.room.localParticipant.createTracks({
 			audio: this.getMicrophoneCaptureOptions(ctx.options, ctx.channelId),
 		});
@@ -1078,7 +1076,7 @@ class VoiceEngineV2AppMediaExecutionAdapter extends Store {
 		assertObjectLike<Room>(room, 'disableMicrophone.room');
 		// Disabling the microphone closes the post-master mute
 		// gate (whole Master OUT silent while a send is live)
-		// and unpublishes any bypass mic. The Master track stays
+		// and unpublishes any standard mic. The Master track stays
 		// published (bridge-owned) so re-enable needs no bridge
 		// restart; the gate, not the publication, silences it.
 		this.studioVoiceExplicitlyMuted = true;
@@ -1087,7 +1085,7 @@ class VoiceEngineV2AppMediaExecutionAdapter extends Store {
 		await this.disableStandardMicrophone(room);
 	}
 
-	/** Unpublish only the bypass mic; Master is bridge-owned. */
+	/** Unpublish only the standard mic; Master is bridge-owned. */
 	private async disableStandardMicrophone(room: Room): Promise<void> {
 		if (!room.localParticipant) {
 			logger.warn('No local participant');
@@ -1108,7 +1106,7 @@ class VoiceEngineV2AppMediaExecutionAdapter extends Store {
 					.filter((track): track is LocalAudioTrack => Boolean(track));
 				if (!isStudioVoiceSendActive()) this.stopLocalSpeakingDetector(room);
 				await Promise.allSettled(tracks.map((track) => participant.unpublishTrack(track)));
-				logger.debug('Successfully disabled bypass microphone', {
+				logger.debug('Successfully disabled standard microphone', {
 					tracksUnpublished: tracks.length,
 				});
 			}
@@ -1692,7 +1690,7 @@ class VoiceEngineV2AppMediaExecutionAdapter extends Store {
 			// source, direct share on ScreenShareAudio) are excluded
 			// from mute sync entirely: mute/PTT are post-master
 			// engine gates and the lifecycle owns Master activation.
-			// Only the bypass mic / real share audio sync here.
+			// Only the standard mic / real share audio sync here.
 			const target = muteSyncTargetForPublication({
 				studioOwned: isStudioBridgeTrack(publication.track?.mediaStreamTrack),
 				isMicrophone: publication.source === Track.Source.Microphone,
@@ -1716,7 +1714,7 @@ class VoiceEngineV2AppMediaExecutionAdapter extends Store {
 		this.ensureStudioVoiceHandler();
 		this.reportStudioVoiceSendMuted(muted);
 		if (!room?.localParticipant) return true;
-		// Bypass mic only: the Master track shares the Microphone
+		// Standard mic only: the Master track shares the Microphone
 		// source but must never be publication-muted by call
 		// mute/PTT (both are post-master engine gates, reported
 		// above; direct share stays exempt).
