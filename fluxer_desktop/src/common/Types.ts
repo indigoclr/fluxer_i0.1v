@@ -5,6 +5,7 @@ import type {
 	ChromiumRuntimeInfo,
 	ClipboardWriteFileOptions,
 	ClipboardWriteFileResult,
+	DesktopHttpCacheClearResult,
 	DesktopTroubleshootingSettings,
 	DesktopVoiceDebugEventSinkEntry,
 	DisplayMediaPortalSurfacePreference,
@@ -234,6 +235,7 @@ export interface ElectronAPI {
 	deleteVoiceBackgroundMedia: (id: string) => Promise<void>;
 	favoritesCopies: DesktopFavoritesCopiesAPI;
 	getDesktopTroubleshootingSettings: () => Promise<DesktopTroubleshootingSettings>;
+	clearDesktopHttpCache: () => Promise<DesktopHttpCacheClearResult>;
 	setDesktopDisableHardwareAcceleration: (
 		options: SetDesktopTroubleshootingDisableHardwareAccelerationOptions,
 	) => Promise<DesktopTroubleshootingSettings>;
