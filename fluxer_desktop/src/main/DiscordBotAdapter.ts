@@ -5,9 +5,10 @@ import {getConfiguredUserDataPaths} from '@electron/common/UserDataPath';
 import {loadStudioProfile} from '@electron/studio/ProfileStore';
 import {getStudioSecret} from '@electron/main/StudioSecrets';
 import {DISCORD_FIXED_PRESENCE} from '@electron/studio/DiscordSetup';
-import {normalizeCacheLimit, SwrCache} from '@electron/studio/DiscordCache';
+import {discordRateLimitInfo, normalizeCacheLimit, SerializedLoadGate, SwrCache} from '@electron/studio/DiscordCache';
 import {
 	discordHierarchyAllows,
+	discordMissingPermissionText,
 	DISCORD_PERMISSION_LABELS_JA,
 	evaluateDiscordCapabilities,
 	isDiscordSnowflake,
@@ -55,6 +56,15 @@ async function cached<T>(key:string,ttl:number,loader:()=>Promise<DiscordActionR
  * as an explicit, retryable join failure instead of leaving the
  * UI in "joining" forever with no catch ever firing. */
 export const DISCORD_JOIN_PREPARE_TIMEOUT_MS = 15_000;
+/** Total wall-clock bound for one voice join, all stages
+ * combined (prepare fetches + signalling + Ready). Per-stage
+ * timeouts alone could stack into minutes of "connecting"
+ * with no cancel path; the total deadline ends the attempt
+ * in a named, retryable failure. */
+export const DISCORD_JOIN_TOTAL_TIMEOUT_MS = 45_000;
+export function discordJoinRemainingMs(deadlineMs: number, nowMs: number): number {
+	return deadlineMs - nowMs;
+}
 export async function withDiscordJoinTimeout<T>(
 	promise: Promise<T>,
 	timeoutMs: number = DISCORD_JOIN_PREPARE_TIMEOUT_MS,
@@ -65,7 +75,7 @@ export async function withDiscordJoinTimeout<T>(
 			promise,
 			new Promise<never>((_resolve, reject) => {
 				timer = setTimeout(
-					() => reject(new Error(`Discord voice join preparation timed out after ${timeoutMs}ms`)),
+					() => reject(new Error('Discordボイス参加が時間切れになりました。再度参加してください。')),
 					timeoutMs,
 				);
 				timer.unref?.();
@@ -75,8 +85,136 @@ export async function withDiscordJoinTimeout<T>(
 		if (timer != null) clearTimeout(timer);
 	}
 }
+/** Upper bound for one history fetch (channel resolve + REST).
+ * A hung/rate-limit-queued fetch must surface as an explicit,
+ * retryable error instead of "履歴を読み込み中…" forever with the
+ * fetch button disabled. */
+export const DISCORD_HISTORY_FETCH_TIMEOUT_MS = 15_000;
+export async function withDiscordHistoryTimeout<T>(
+	promise: Promise<T>,
+	timeoutMs: number = DISCORD_HISTORY_FETCH_TIMEOUT_MS,
+): Promise<T> {
+	let timer: ReturnType<typeof setTimeout> | null = null;
+	try {
+		return await Promise.race([
+			promise,
+			new Promise<never>((_resolve, reject) => {
+				timer = setTimeout(
+					() => reject(new Error(`Discord history fetch timed out after ${timeoutMs}ms`)),
+					timeoutMs,
+				);
+				timer.unref?.();
+			}),
+		]);
+	} finally {
+		if (timer != null) clearTimeout(timer);
+	}
+}
+/**
+ * History REST gate (zombie / poll-storm guard). SWR invalidation
+ * detaches an in-flight loader, so without this every gateway
+ * message, force poll and explicit fetch issued a parallel REST
+ * request while the previous one was still running, and the 15 s
+ * waiter timeout freed callers while the underlying discord.js
+ * fetch (no AbortSignal on messages.fetch) kept running — a 10 s
+ * poll stacked a new zombie every cycle, and disconnect left REST
+ * running against a destroyed client. The gate serializes actual
+ * history REST per channel (plain joins, force queues one
+ * coalesced trailing load), holds the slot past the waiter
+ * timeout until settle or the abandon deadline, caps zombies
+ * globally with an explicit fail-fast, backs off actual starts
+ * after transient failures, and abandonAll() on disconnect drops
+ * queued loads and discards late results. Deterministic local
+ * failures (not logged in / permission) never back off, so fixing
+ * the cause and retrying is not delayed.
+ */
+export const DISCORD_HISTORY_ABANDON_MS = 45_000;
+/** Total deadline for one history request end to end (gate queue
+ * + failure backoff + fetch), not just the running fetch: a force
+ * queued behind a hung load would otherwise wait abandon (45 s) +
+ * backoff + its own waiter timeout (15 s) in loading with no
+ * error. 20 s matches the renderer's per-fetch flight timeout, so
+ * no slow success the renderer would still paint is cut off, and
+ * expiry surfaces the same explicit timeout error + retry while
+ * freeing the queued gate slot for a fresh fetch. */
+export const DISCORD_HISTORY_TOTAL_DEADLINE_MS = 20_000;
+export const DISCORD_HISTORY_MAX_ZOMBIES = 4;
+export const DISCORD_HISTORY_BACKOFF_BASE_MS = 5_000;
+export const DISCORD_HISTORY_BACKOFF_MAX_MS = 30_000;
+type DiscordHistoryLoadResult = DiscordActionResult<Array<DiscordMessageInfo>> & {
+	/** Transient REST failure: back off the next actual start. */
+	transientFailure?: boolean;
+};
+/** Longest Discord 429 retry_after an explicit history fetch
+ * queues through in the gate. Beyond it the fetch is answered
+ * at once with the remaining wait named, instead of issuing
+ * early or loading past the renderer's explicit window
+ * (45 s wait + 15 s waiter window = the 60 s guarantee). */
+export const DISCORD_HISTORY_MAX_RATE_LIMIT_WAIT_MS = 45_000;
+export function discordHistoryRateLimitError(retryAfterMs: number): string {
+	const seconds = Math.max(1, Math.ceil(retryAfterMs / 1000));
+	return `Discordのレート制限に達しました（直近20件の履歴は未取得です）。約${seconds}秒待ってから再取得してください。`;
+}
+const discordHistoryGate = new SerializedLoadGate<DiscordHistoryLoadResult>({
+	waiterTimeoutMs: DISCORD_HISTORY_FETCH_TIMEOUT_MS,
+	totalDeadlineMs: DISCORD_HISTORY_TOTAL_DEADLINE_MS,
+	abandonMs: DISCORD_HISTORY_ABANDON_MS,
+	maxZombies: DISCORD_HISTORY_MAX_ZOMBIES,
+	backoffBaseMs: DISCORD_HISTORY_BACKOFF_BASE_MS,
+	backoffMaxMs: DISCORD_HISTORY_BACKOFF_MAX_MS,
+	isTransientFailure: (data) => data.transientFailure === true,
+	// 429 retry_after is a hard not-before in the gate: explicit
+	// fetch queues through it (bounded) or is answered with the
+	// remaining wait; it never bypasses it like generic backoff.
+	retryAfterMs: (data) => data.retryAfterMs,
+	maxRateLimitWaitMs: DISCORD_HISTORY_MAX_RATE_LIMIT_WAIT_MS,
+	onRateLimited: (retryAfterMs) => ({
+		ok: false,
+		error: discordHistoryRateLimitError(retryAfterMs),
+		transientFailure: true,
+		retryAfterMs,
+	}),
+	onTimeout: () => ({
+		ok: false,
+		error: '履歴の取得が時間内に終わりませんでした（直近20件）。ネットワーク／Discord側の混雑を確認して再取得してください。',
+		transientFailure: true,
+	}),
+	onBusy: () => ({
+		ok: false,
+		error: '履歴の取得が混雑しています（直近20件）。少し待ってから再取得してください。',
+		transientFailure: true,
+	}),
+	onAbandoned: () => ({
+		ok: false,
+		error: 'Discord接続が終了したため履歴の取得を取り消しました（直近20件）。ログイン後に再取得してください。',
+	}),
+});
+/** Diagnostics/tests: abandoned history REST still running. */
+export function discordHistoryZombieCount(): number {
+	return discordHistoryGate.zombieCount;
+}
 const prefetchQueued = new Set<string>();
 let prefetchTimer: ReturnType<typeof setTimeout> | null = null;
+/** Login must never hang forever (auto-login included): a stuck
+ * Gateway handshake surfaces as a plain failure in state.error. */
+export const DISCORD_LOGIN_TIMEOUT_MS = 30_000;
+export async function withDiscordLoginTimeout<T>(
+	promise: Promise<T>,
+	timeoutMs: number = DISCORD_LOGIN_TIMEOUT_MS,
+): Promise<T> {
+	let timer: ReturnType<typeof setTimeout> | null = null;
+	try {
+		return await Promise.race([
+			promise,
+			new Promise<never>((_resolve, reject) => {
+				timer = setTimeout(() => reject(new Error('Discord login timed out')), timeoutMs);
+			}),
+		]);
+	} finally {
+		if (timer != null) clearTimeout(timer);
+	}
+}
+
 /**
  * Prefetch channels only (notifications/login/hover): members and
  * overview are lazy and never prefetched, so warming a guild stays
@@ -152,7 +290,25 @@ export function prefetchDiscordGuild(guildId:string):void{
 export interface DiscordActionResult<T = Record<string, never>> {
 	readonly ok: boolean;
 	readonly error?: string;
+	/** Non-fatal named degradation alongside data (e.g. channels
+	 * hidden because ViewChannel could not be determined). The
+	 * data is still usable; the warning must be shown, never
+	 * silently dropped with the hidden entries. */
+	readonly warning?: string;
 	readonly data?: T;
+	/** History only: Discord 429 wait the caller must honour
+	 * before the next fetch (renderer quiet backoff floor). */
+	readonly retryAfterMs?: number;
+	/** History only: when the returned messages actually landed
+	 * from Discord (SWR entry time; null = unknown). A stale
+	 * cache answer carries its original landing time, never the
+	 * answer time, so the UI cannot claim it as a fresh fetch. */
+	readonly historyFetchedAt?: number | null;
+	readonly historyFromCache?: boolean;
+	readonly historyStale?: boolean;
+	/** History only: main session generation that produced the
+	 * answer; a changed generation means a different login. */
+	readonly historySessionGeneration?: number;
 }
 
 export interface DiscordBotState {
@@ -180,7 +336,19 @@ export interface DiscordBotState {
 	/** GuildMembers privileged intent actually granted at login. */
 	readonly guildMembersEnabled: boolean;
 	readonly voiceChannelId: string | null;
+	/** Send intent armed (PCM gate open). NOT proof of egress:
+	 * claim "sending" only when sendProof is 'proven'. */
 	readonly sending: boolean;
+	/** Opus egress proof: 'awaiting-opus' until DAVE transition
+	 * + Opus packets actually dispatched to UDP + Master PCM
+	 * entered the stream; 'failed' is explicit no-send. */
+	readonly sendProof: 'idle' | 'awaiting-opus' | 'proven' | 'failed';
+	/** @discordjs/voice packetsPlayed: Opus packets dispatched
+	 * (DAVE-encrypted) to UDP on this connection. */
+	readonly opusPacketsSent: number;
+	readonly lastOpusSentAtMs: number | null;
+	readonly daveTransitionId: number | null;
+	readonly daveTransitionedAtMs: number | null;
 	readonly receiving: boolean;
 	readonly receivedBytes: number;
 	/** Diagnostics (2026-12-15): PCM bytes handed to the voice player
@@ -189,8 +357,37 @@ export interface DiscordBotState {
 	readonly sentPcmBytes: number;
 	/** @discordjs/voice AudioPlayer status (idle/buffering/playing/paused/autopaused). */
 	readonly playerStatus: string;
-	/** Decoded receive PCM bytes actually played to the output device. */
+	/** Receive PCM bytes (s16-equivalent) handed to the playback
+	 * sink successfully. Decode alone never increments this:
+	 * "再生" is a claim about the sink, not the decoder. */
 	readonly receivedPcmBytes: number;
+	/** Decoded receive PCM bytes queued for pacing (pre-sink). */
+	readonly decodedPcmBytes: number;
+	/** 20 ms frames handed to the main-process playback sink. */
+	readonly receiveSinkFrames: number;
+	readonly lastReceiveSinkAtMs: number | null;
+	readonly lastDecodedPcmAtMs: number | null;
+	/** Frames the renderer worklet player actually accepted
+	 * (reported back over IPC); main-sink delivery alone does
+	 * not prove the playback sink sounded. */
+	readonly receiveRendererSinkFrames: number;
+	readonly lastReceiveRendererSinkAtMs: number | null;
+	readonly receiveRendererContextState: string | null;
+	/** Receive playback proof: 'proven' only after decoded PCM
+	 * reached the renderer worklet sink; 'stalled' = decoded
+	 * PCM queued but the sink stopped advancing; 'sink-failed'
+	 * = sink missing/throwing/reporting failure; 'deafened' =
+	 * intentional Bot self/server deafen silence, never merged
+	 * with a failure. */
+	readonly receivePlaybackProof:
+		| 'idle'
+		| 'awaiting-sink'
+		| 'proven'
+		| 'stalled'
+		| 'sink-failed'
+		| 'deafened';
+	readonly receivePlaybackError: string | null;
+	readonly receiveSinkFailures: number;
 	readonly lastSpeakerId: string | null;
 	/** Numeric voice diagnostics (2026-12-15): distinguish silent
 	 * master (sent bytes grow, peak -120) from Discord-side block
@@ -234,7 +431,11 @@ export interface DiscordGuildInfo {
 export interface DiscordChannelInfo {
 	readonly id: string;
 	readonly name: string;
-	readonly kind: 'text' | 'voice' | 'category' | 'thread' | 'other';
+	readonly kind: 'text' | 'voice' | 'category' | 'thread' | 'forum' | 'media' | 'other';
+	/** Raw Discord channel type: 5 announcement is text-like
+	 * (post/history/topic/slowmode all work); 15 forum / 16 media
+	 * are not (posts are threads under them). */
+	readonly channelType?: number | null;
 	/** Thread parent text channel id (kind='thread' only). */
 	readonly threadParentId?: string | null;
 	readonly messageCount?: number | null;
@@ -265,7 +466,11 @@ export interface DiscordGuildOverview {
 	readonly capabilities: Array<DiscordCapabilityState>;
 	readonly roles: Array<DiscordRoleInfo>;
 	readonly emojis: Array<{id: string; name: string; animated: boolean; url: string}>;
+	/** True when events/webhooks/invites were actually fetched;
+	 * a core overview must never render them as なし. */
+	readonly full?: boolean;
 	readonly events: Array<{id: string; name: string; startsAt: string | null; channelId: string | null; channelName: string | null}>;
+	readonly eventsError?: string | null;
 	readonly webhooks: Array<{id: string; name: string; channelId: string | null; channelName: string | null}>;
 	readonly webhooksError: string | null;
 	readonly invites: Array<{code: string; channelId: string | null; channelName: string | null; uses: number | null; expiresAt: string | null}>;
@@ -392,6 +597,8 @@ interface ChannelLike {
 	createInvite?: (options: unknown) => Promise<{code: string; url?: string}>;
 	createWebhook?: (options: unknown) => Promise<{id: string; url?: string}>;
 	permissionsFor?: (member: MemberLike) => PermissionsLike | null;
+	recipientId?: string | null;
+	recipient?: {id?: string} | null;
 	userLimit?: number;
 	messageCount?: number | null;
 	archived?: boolean;
@@ -425,6 +632,7 @@ interface MessageLike {
 	author?: {id?: string; username?: string; tag?: string; globalName?: string | null; displayAvatarURL?: () => string};
 	member?: {displayName?: string; displayAvatarURL?: () => string} | null;
 	delete?: () => Promise<unknown>;
+	edit?: (content: string) => Promise<MessageLike | unknown>;
 	pin?: (reason?: string) => Promise<unknown>;
 	unpin?: (reason?: string) => Promise<unknown>;
 	startThread?: (options: unknown) => Promise<{id: string; name?: string}>;
@@ -466,9 +674,10 @@ interface MemberLike {
 		globalName?: string | null;
 		displayAvatarURL?: () => string;
 		bot?: boolean;
-		createDM?: () => Promise<{send(content: string): Promise<{id: string}>}>;
+		createDM?: () => Promise<ChannelLike>;
 	};
 	send?: (content: string) => Promise<{id: string}>;
+	createDM?: () => Promise<ChannelLike>;
 	kick?: (reason?: string) => Promise<unknown>;
 	ban?: (options: unknown) => Promise<unknown>;
 	timeout?: (ms: number | null, reason?: string) => Promise<unknown>;
@@ -536,6 +745,9 @@ interface ClientLike {
 		cache?: CollectionLike<ChannelLike>;
 		fetch(id: string): Promise<ChannelLike | null>;
 	};
+	users?: {
+		fetch(id: string): Promise<{id: string; createDM?: () => Promise<ChannelLike>}>;
+	};
 	rest?: {get(route: string, options?: {query?: URLSearchParams}): Promise<unknown>};
 }
 interface VoiceReceiverLike {
@@ -599,7 +811,100 @@ export function isDisallowedIntentsError(error: unknown): boolean {
 /** Fixed invisible presence: offline display, no activity. Not a setting. */
 export const DISCORD_PRESENCE = DISCORD_FIXED_PRESENCE;
 const SEND_MESSAGE_COOLDOWN_MS = 1500;
-const MAX_MESSAGE_LENGTH = 2000;
+export const DISCORD_MESSAGE_MAX_LENGTH = 2000;
+const MAX_MESSAGE_LENGTH = DISCORD_MESSAGE_MAX_LENGTH;
+/** Caller deadline for one message send/edit (channel resolve +
+ * REST). discord.js has no AbortSignal for these calls, so a
+ * hung/rate-limit-queued request cannot be cancelled; the
+ * deadline bounds the caller's pending state, the late result
+ * is discarded (never reported as a late success), and the
+ * mutation slot stays held by the zombie until it settles or
+ * the abandon bound passes, so a retry cannot silently
+ * duplicate a send that may still land. */
+export const DISCORD_MESSAGE_SEND_TIMEOUT_MS = 15_000;
+export const DISCORD_MESSAGE_SEND_ABANDON_MS = 45_000;
+export const DISCORD_MESSAGE_SEND_TIMEOUT_ERROR =
+	'メッセージの送信／編集が時間内に完了しませんでした。Discord側に届いた可能性があるため、履歴を確認してから再送してください。';
+export const DISCORD_MESSAGE_SEND_BUSY_ERROR =
+	'前回のメッセージ送信／編集の結果を確認中です。完了するか時間切れになるまで待ってから再送してください（重複送信防止）。';
+
+export class DiscordMessageSendTimeoutError extends Error {
+	constructor() {
+		super(DISCORD_MESSAGE_SEND_TIMEOUT_ERROR);
+		this.name = 'DiscordMessageSendTimeoutError';
+	}
+}
+
+/**
+ * Single-flight gate for message send/edit with a caller
+ * deadline and a zombie slot. One mutation at a time (the
+ * existing global send cooldown already serializes intent);
+ * a concurrent attempt fails explicitly instead of racing
+ * two REST calls past the cooldown check. Generation: every
+ * accepted mutation gets a monotonic generation; only the
+ * current generation may report success — a result landing
+ * after its deadline (or after a newer mutation was accepted
+ * past the abandon bound) is discarded by the race and can
+ * never flip the UI to a late success.
+ */
+export class DiscordMessageMutationGate {
+	private generation = 0;
+	private busyUntilSettle: Promise<unknown> | null = null;
+	private busySinceMs = 0;
+
+	get currentGeneration(): number {
+		return this.generation;
+	}
+	get busy(): boolean {
+		return this.busyUntilSettle != null;
+	}
+
+	async run<T>(
+		operation: (generation: number) => Promise<T>,
+		options?: {readonly timeoutMs?: number; readonly abandonMs?: number; readonly nowMs?: () => number},
+	): Promise<T> {
+		const nowMs = options?.nowMs ?? Date.now;
+		const abandonMs = options?.abandonMs ?? DISCORD_MESSAGE_SEND_ABANDON_MS;
+		if (this.busyUntilSettle != null && nowMs() - this.busySinceMs < abandonMs) {
+			throw new Error(DISCORD_MESSAGE_SEND_BUSY_ERROR);
+		}
+		const generation = ++this.generation;
+		this.busySinceMs = nowMs();
+		let operationPromise: Promise<T>;
+		try {
+			operationPromise = Promise.resolve(operation(generation));
+		} catch (error) {
+			operationPromise = Promise.reject(error);
+		}
+		this.busyUntilSettle = operationPromise;
+		const release = (): void => {
+			if (this.busyUntilSettle === operationPromise) this.busyUntilSettle = null;
+		};
+		// The slot is held until the underlying REST settles,
+		// even past the caller deadline (zombie), so a retry
+		// cannot duplicate a send that may still land. Past
+		// the abandon bound a new mutation may take the slot;
+		// the zombie's late settle then releases nothing.
+		void operationPromise.then(release, release);
+		const timeoutMs = options?.timeoutMs ?? DISCORD_MESSAGE_SEND_TIMEOUT_MS;
+		let timer: ReturnType<typeof setTimeout> | null = null;
+		try {
+			return await Promise.race([
+				operationPromise,
+				new Promise<never>((_resolve, reject) => {
+					timer = setTimeout(() => reject(new DiscordMessageSendTimeoutError()), timeoutMs);
+					timer.unref?.();
+				}),
+			]);
+		} finally {
+			if (timer != null) clearTimeout(timer);
+		}
+	}
+}
+const discordMessageMutationGate = new DiscordMessageMutationGate();
+export function discordMessageMutationBusy(): boolean {
+	return discordMessageMutationGate.busy;
+}
 
 let client: ClientLike | null = null;
 // Login/join generations: disconnect (or a newer join) invalidates
@@ -614,6 +919,176 @@ let connection: VoiceConnectionLike | null = null;
 let player: AudioPlayerLike | null = null;
 let pcmPush: ((chunk: Buffer) => void) | null = null;
 let sending = false;
+/** Opus egress proof state (see DiscordBotState.sendProof). */
+let sendProof: DiscordBotState['sendProof'] = 'idle';
+let sendProofArmedAtMs = 0;
+let sendProofBaselineOpus: number | null = null;
+let sendProofBaselinePcmBytes = 0;
+/** Silence-prime frames queued before the gate opened: their
+ * Opus packets dispatch after the baseline and must not prove
+ * Master egress, so proof requires packets beyond them. */
+let sendProofPrimeFrames = 0;
+let sendProofTimer: ReturnType<typeof setInterval> | null = null;
+let lastOpusPacketsSent = 0;
+let lastOpusSentAtMs: number | null = null;
+let lastOpusIncreaseAtMs = 0;
+let daveTransitionId: number | null = null;
+let daveTransitionedAtMs: number | null = null;
+export const DISCORD_SEND_PROOF_TIMEOUT_MS = 8_000;
+export const DISCORD_SEND_PROOF_STALL_MS = 6_000;
+export const DISCORD_SEND_PROOF_POLL_MS = 250;
+
+/**
+ * Pure send-proof evaluation. Proven only when the DAVE
+ * transition executed, Opus packets dispatched past the
+ * baseline taken at first Master PCM, and Master PCM bytes
+ * entered the stream past the arm baseline. Prime silence
+ * alone, PCM pushes alone, or packets before the DAVE
+ * transition never prove egress. Past the deadline without
+ * proof is explicit failure, not "sending".
+ */
+export function evaluateDiscordSendProof(input: {
+	readonly armedAtMs: number;
+	readonly nowMs: number;
+	readonly timeoutMs?: number;
+	readonly daveTransitionedAtMs: number | null;
+	readonly baselineOpusPackets: number | null;
+	readonly opusPacketsSent: number;
+	readonly baselinePcmBytes: number;
+	readonly sentPcmBytes: number;
+	/** Prime-silence Opus frames to exclude past the baseline. */
+	readonly primeFrames?: number;
+}): 'proven' | 'awaiting-opus' | 'failed' {
+	const proven =
+		input.daveTransitionedAtMs != null &&
+		input.baselineOpusPackets != null &&
+		input.opusPacketsSent > input.baselineOpusPackets + (input.primeFrames ?? 0) &&
+		input.sentPcmBytes > input.baselinePcmBytes;
+	if (proven) return 'proven';
+	if (input.nowMs - input.armedAtMs > (input.timeoutMs ?? DISCORD_SEND_PROOF_TIMEOUT_MS)) {
+		return 'failed';
+	}
+	return 'awaiting-opus';
+}
+
+/** Live Opus dispatch counter from @discordjs/voice networking
+ * state (packetsPlayed increments at UDP send, after DAVE
+ * encryption). Defensive: shape changes read as 0/unproven. */
+function readOpusPacketsSent(): number {
+	try {
+		const networking = (connection?.state as {networking?: unknown} | undefined)?.networking as
+			| {state?: {connectionData?: {packetsPlayed?: unknown}; dave?: {lastTransitionId?: unknown}}}
+			| undefined;
+		const packets = networking?.state?.connectionData?.packetsPlayed;
+		// DAVE transition fallback: if the 'transitioned' event
+		// fired before our listener attached, the executed
+		// transition id on the session still proves it.
+		const lastTransition = networking?.state?.dave?.lastTransitionId;
+		if (daveTransitionedAtMs == null && typeof lastTransition === 'number') {
+			daveTransitionId = lastTransition;
+			// Discovery time is not transition time: packets/PCM
+			// from before discovery cannot prove egress under
+			// this epoch, so an in-flight proof re-baselines
+			// (and a proven claim drops back to awaiting).
+			daveTransitionedAtMs = Date.now();
+			if (sending && sendProof !== 'idle' && sendProof !== 'failed') {
+				sendProof = 'awaiting-opus';
+				sendProofArmedAtMs = Date.now();
+				sendProofBaselineOpus = null;
+				sendProofBaselinePcmBytes = sentPcmBytes;
+			}
+		}
+		return typeof packets === 'number' && Number.isFinite(packets) ? packets : 0;
+	} catch {
+		return 0;
+	}
+}
+
+function stopSendProofTimer(): void {
+	if (sendProofTimer != null) clearInterval(sendProofTimer);
+	sendProofTimer = null;
+}
+
+function failSendProof(reason: string): void {
+	stopSendProofTimer();
+	voiceError = reason;
+	resetSending();
+	sendProof = 'failed';
+	notifyVoiceStateChanged();
+}
+
+function pollSendProof(): void {
+	if (!sending) {
+		stopSendProofTimer();
+		return;
+	}
+	const nowMs = Date.now();
+	const opusPacketsSent = readOpusPacketsSent();
+	if (opusPacketsSent < lastOpusPacketsSent) {
+		// Counter went backwards: a new connection/epoch replaced
+		// the old one. Old proof never carries over.
+		lastOpusPacketsSent = opusPacketsSent;
+		lastOpusIncreaseAtMs = 0;
+		if (sendProof === 'proven') {
+			sendProof = 'awaiting-opus';
+			sendProofArmedAtMs = nowMs;
+			sendProofBaselineOpus = null;
+			sendProofBaselinePcmBytes = sentPcmBytes;
+		}
+	}
+	if (opusPacketsSent > lastOpusPacketsSent) {
+		lastOpusPacketsSent = opusPacketsSent;
+		lastOpusSentAtMs = nowMs;
+		lastOpusIncreaseAtMs = nowMs;
+	}
+	if (sendProof === 'awaiting-opus') {
+		const result = evaluateDiscordSendProof({
+			armedAtMs: sendProofArmedAtMs,
+			nowMs,
+			daveTransitionedAtMs,
+			baselineOpusPackets: sendProofBaselineOpus,
+			opusPacketsSent,
+			baselinePcmBytes: sendProofBaselinePcmBytes,
+			sentPcmBytes,
+			primeFrames: sendProofPrimeFrames,
+		});
+		if (result === 'proven') {
+			sendProof = 'proven';
+			lastOpusIncreaseAtMs = nowMs;
+			notifyVoiceStateChanged();
+		} else if (result === 'failed') {
+			failSendProof(
+				'Mix送信の送出を確認できませんでした（DAVE遷移後のOpus送出なし）。無送信にしています。再度「Mix送信を開始」してください。',
+			);
+		}
+		return;
+	}
+	if (
+		sendProof === 'proven' &&
+		lastOpusIncreaseAtMs > 0 &&
+		nowMs - lastOpusIncreaseAtMs > DISCORD_SEND_PROOF_STALL_MS
+	) {
+		failSendProof(
+			'Mix送信のOpus送出が停止しました。無送信にしています。再度「Mix送信を開始」してください。',
+		);
+	}
+}
+
+/** Arm proof tracking at send start; baselines exclude the
+ * silence prime (PCM baseline) and pre-PCM packets (Opus
+ * baseline is taken at the first Master PCM push). */
+function armSendProof(primeBytes = 0): void {
+	stopSendProofTimer();
+	sendProof = 'awaiting-opus';
+	sendProofArmedAtMs = Date.now();
+	sendProofBaselineOpus = null;
+	sendProofBaselinePcmBytes = sentPcmBytes;
+	sendProofPrimeFrames = Math.ceil(primeBytes / DISCORD_SEND_FRAME_BYTES);
+	lastOpusPacketsSent = readOpusPacketsSent();
+	lastOpusIncreaseAtMs = 0;
+	sendProofTimer = setInterval(pollSendProof, DISCORD_SEND_PROOF_POLL_MS);
+	sendProofTimer.unref?.();
+}
 let voiceGuildId: string | null = null;
 let voiceChannelId: string | null = null;
 let voiceStatus: DiscordBotState['voiceStatus'] = 'idle';
@@ -627,6 +1102,149 @@ let receiving = false;
 let receivedBytes = 0;
 let sentPcmBytes = 0;
 let receivedPcmBytes = 0;
+let decodedPcmBytes = 0;
+let receiveSinkFrames = 0;
+let lastReceiveSinkAtMs: number | null = null;
+let lastDecodedPcmAtMs: number | null = null;
+let receiveRendererSinkFrames = 0;
+/** Renderer sink counter is cumulative for the renderer's
+ * lifetime and never resets on join/leave. The first report
+ * after a proof reset only establishes this baseline; frames
+ * at or below it are a previous join's and prove nothing. */
+let receiveRendererSinkBaseline: number | null = null;
+let lastReceiveRendererSinkAtMs: number | null = null;
+let receiveRendererContextState: string | null = null;
+let receivePlaybackError: string | null = null;
+let receiveSinkFailures = 0;
+/** Decoded PCM queued but no sink advance for this long is a
+ * named stall, not silence: the pacing tick delivers every
+ * 20 ms, so 1 s without a sink frame while audio is queued
+ * means the tick/sink/renderer path is broken. A speaker
+ * simply stopping drains the queue (PLC tail) and is idle. */
+export const DISCORD_RECEIVE_SINK_STALL_MS = 1_000;
+
+export type DiscordReceivePlaybackProof = DiscordBotState['receivePlaybackProof'];
+
+/** Pure receive-playback proof evaluation (see state fields). */
+export function evaluateDiscordReceivePlayback(input: {
+	readonly receiving: boolean;
+	readonly deafened: boolean;
+	readonly nowMs: number;
+	readonly decodedPcmBytes: number;
+	readonly lastDecodedPcmAtMs: number | null;
+	readonly receiveSinkFrames: number;
+	readonly lastReceiveSinkAtMs: number | null;
+	readonly receiveRendererSinkFrames: number;
+	readonly lastReceiveRendererSinkAtMs: number | null;
+	readonly queuedSamples: number;
+	readonly sinkError: string | null;
+	readonly rendererContextState: string | null;
+	readonly stallMs?: number;
+}): {proof: DiscordReceivePlaybackProof; error: string | null} {
+	if (!input.receiving) return {proof: 'idle', error: null};
+	// Intentional deafen silence is its own state: queued audio
+	// is dropped by design and must never read as a stall.
+	if (input.deafened) return {proof: 'deafened', error: null};
+	if (input.sinkError != null) return {proof: 'sink-failed', error: input.sinkError};
+	if (input.rendererContextState === 'suspended' && input.decodedPcmBytes > 0) {
+		return {
+			proof: 'sink-failed',
+			error: 'Discord受信の再生が一時停止中です（AudioContext suspended）。画面をクリックするか出力デバイスを確認してください。',
+		};
+	}
+	if (input.decodedPcmBytes === 0 || input.lastDecodedPcmAtMs == null) {
+		return {proof: 'awaiting-sink', error: null};
+	}
+	const stallMs = input.stallMs ?? DISCORD_RECEIVE_SINK_STALL_MS;
+	const sinkAt = input.lastReceiveRendererSinkAtMs ?? input.lastReceiveSinkAtMs;
+	const sinkFrames = input.receiveRendererSinkFrames > 0
+		? input.receiveRendererSinkFrames
+		: input.receiveSinkFrames;
+	// Audio is decoded and still queued, but nothing reached
+	// the sink within the stall bound: name the broken hop.
+	if (
+		input.queuedSamples > 0 &&
+		input.nowMs - input.lastDecodedPcmAtMs > stallMs &&
+		(sinkAt == null || input.nowMs - sinkAt > stallMs)
+	) {
+		return {
+			proof: 'stalled',
+			error: 'Discord受信音声が復号できても再生sinkへ届いていません（停滞）。出力デバイスと再生状態を確認してください。',
+		};
+	}
+	// Proven only when the renderer worklet accepted frames at
+	// or after the latest decoded PCM (within one stall bound
+	// of it, so an old utterance cannot prove a new one).
+	if (
+		input.receiveRendererSinkFrames > 0 &&
+		input.lastReceiveRendererSinkAtMs != null &&
+		input.lastReceiveRendererSinkAtMs >= input.lastDecodedPcmAtMs - stallMs
+	) {
+		return {proof: 'proven', error: null};
+	}
+	if (sinkFrames > 0 && sinkAt != null && input.nowMs - sinkAt > stallMs && input.queuedSamples > 0) {
+		return {
+			proof: 'stalled',
+			error: 'Discord受信の再生sinkが停滞しています。出力デバイスと再生状態を確認してください。',
+		};
+	}
+	return {proof: 'awaiting-sink', error: null};
+}
+
+function resetReceivePlaybackProof(): void {
+	decodedPcmBytes = 0;
+	receiveSinkFrames = 0;
+	lastReceiveSinkAtMs = null;
+	lastDecodedPcmAtMs = null;
+	receiveRendererSinkFrames = 0;
+	receiveRendererSinkBaseline = null;
+	lastReceiveRendererSinkAtMs = null;
+	receiveRendererContextState = null;
+	receivePlaybackError = null;
+	receiveSinkFailures = 0;
+}
+
+function noteReceiveSinkFailure(message: string): void {
+	receiveSinkFailures += 1;
+	receivePlaybackError = message;
+}
+
+/** Renderer worklet sink report (IPC): frames actually posted
+ * to the playback worklet, its AudioContext state, and any
+ * start failure. Validated/capped here; a stale report from
+ * a previous join cannot prove the current one because the
+ * counters reset on join/leave and only grow. */
+export function noteDiscordReceivePlaybackReport(report: unknown): void {
+	if (report == null || typeof report !== 'object') return;
+	const record = report as Record<string, unknown>;
+	const frames = record.frames;
+	let framesThisJoin = 0;
+	if (typeof frames === 'number' && Number.isFinite(frames) && frames >= 0) {
+		const capped = Math.min(Math.floor(frames), Number.MAX_SAFE_INTEGER);
+		if (receiveRendererSinkBaseline == null || capped < receiveRendererSinkBaseline) {
+			// First report after reset (or renderer restarted and
+			// its counter went backwards): baseline only.
+			receiveRendererSinkBaseline = capped;
+		}
+		framesThisJoin = capped - receiveRendererSinkBaseline;
+		if (framesThisJoin > receiveRendererSinkFrames) {
+			receiveRendererSinkFrames = framesThisJoin;
+			lastReceiveRendererSinkAtMs = Date.now();
+			// A live renderer sink clears a previous sink failure.
+			if (receivePlaybackError != null && record.error == null) receivePlaybackError = null;
+		}
+	}
+	// Error/context reports are accepted fail-closed: a stale
+	// one can name a failure, but suppressing it could hide a
+	// real sink failure before any frame this join. Frames
+	// themselves never carry over (baseline above).
+	if (typeof record.contextState === 'string' && record.contextState.length <= 32) {
+		receiveRendererContextState = record.contextState;
+	}
+	if (typeof record.error === 'string' && record.error !== '') {
+		noteReceiveSinkFailure(record.error.slice(0, 300));
+	}
+}
 let sentFrames = 0;
 let sendPeakDb = -120;
 let droppedSendBytes = 0;
@@ -654,9 +1272,11 @@ let subscribeReceiveUser: ((userId: string) => void) | null = null;
  * StudioIpc forwards it to the renderer output-device player.
  * Before 2026-12-15 received audio was only byte-counted and
  * never played, so Discord peers were inaudible. */
-let receivePcmSink: ((samples: Float32Array) => void) | null = null;
+let receivePcmSink: ((samples: Float32Array) => boolean | void) | null = null;
 
-export function setDiscordReceivePcmSink(sink: ((samples: Float32Array) => void) | null): void {
+export function setDiscordReceivePcmSink(
+	sink: ((samples: Float32Array) => boolean | void) | null,
+): void {
 	receivePcmSink = sink;
 }
 
@@ -877,10 +1497,34 @@ function receiveTick(): void {
 			chunk.set(frame, index * RECEIVE_FRAME_FRAMES * 2);
 		});
 	}
+	if (receivePcmSink == null) {
+		// Decoded audio with nowhere to play is a named sink
+		// failure, never silent drop (the old optional-call
+		// discarded every frame while state claimed 再生).
+		noteReceiveSinkFailure(
+			'Discord受信の再生sinkが接続されていません。アプリ画面を開いて出力デバイスを確認してください。',
+		);
+		return;
+	}
 	try {
-		receivePcmSink?.(chunk);
-	} catch {
-		// Playback sink failure must not break the voice connection.
+		const delivered = receivePcmSink(chunk);
+		if (delivered === false) {
+			noteReceiveSinkFailure(
+				'Discord受信音声を再生画面へ届けられませんでした。アプリ画面を開いて出力デバイスを確認してください。',
+			);
+			return;
+		}
+		receiveSinkFrames += frames.length;
+		// s16-equivalent bytes, matching the pre-proof scale.
+		receivedPcmBytes += chunk.length * 2;
+		lastReceiveSinkAtMs = Date.now();
+		if (receiveRendererSinkFrames > 0) receivePlaybackError = null;
+	} catch (error) {
+		// Playback sink failure must not break the voice
+		// connection, but it must be named in state.
+		noteReceiveSinkFailure(
+			`Discord受信の再生sinkでエラーが発生しました: ${error instanceof Error ? error.message : String(error)}`,
+		);
 	}
 }
 
@@ -903,7 +1547,10 @@ export const RECEIVE_MAX_SPEAKERS = 128;
 export function queueReceivedPcm(userId: string, samples: Float32Array): void {
 	// Deafened Bot: never queue receive audio for playback,
 	// even from a stream that outlived the deafen update.
+	// Proof reads 'deafened', distinct from stall/failure.
 	if (discordBotDeafened()) return;
+	decodedPcmBytes += samples.length * 2;
+	lastDecodedPcmAtMs = Date.now();
 	let speaker = receiveSpeakers.get(userId);
 	if (speaker == null) {
 		while (receiveSpeakers.size >= RECEIVE_MAX_SPEAKERS) {
@@ -1282,6 +1929,11 @@ function notifyVoiceStateChanged(): void {
 function resetSending(): void {
 	const was = sending;
 	sending = false;
+	stopSendProofTimer();
+	// A proof failure stays visible until the next arm/join;
+	// every other stop returns to idle.
+	if (sendProof !== 'failed') sendProof = 'idle';
+	sendProofBaselineOpus = null;
 	try {
 		player?.pause();
 	} catch {
@@ -1471,7 +2123,7 @@ export function discordVoiceBlockReason(state: {
 	botCanSpeak?: boolean;
 }): string | null {
 	if (state.botCanSpeak === false && !state.botServerMute && !state.botSelfMute) {
-		return 'Botに「発言」権限が無いためMix音声を送信できません。Discord側でBotのロール／チャンネル権限上書きに「発言」を許可してください。';
+		return discordMissingPermissionText(['Speak'], 'Mix音声を送信できません。');
 	}
 	if (state.botServerMute && state.botServerDeaf) {
 		return 'Botがサーバーミュート＋サーバースピーカーミュートされています。Discord側で解除してください（送信・受信とも届きません）。';
@@ -1495,7 +2147,7 @@ function refreshBotVoiceBlockError(): void {
 export function discordSendBlockReason(): string | null {
 	if (botServerMute) return 'Botがサーバーミュートされています。Discord側で解除してください（Mix送信が届きません）。';
 	if (botSelfMute) return 'Botが自己ミュート状態です。再度参加し直してください（Mix送信が届きません）。';
-	if (!botCanSpeak) return 'Botに「発言」権限が無いためMix音声を送信できません。Discord側で「発言」を許可してください。';
+	if (!botCanSpeak) return discordMissingPermissionText(['Speak'], 'Mix音声を送信できません。');
 	return null;
 }
 /** Why receiving cannot start right now, or null. */
@@ -1554,11 +2206,22 @@ export function scaleDiscordSendPcm(samples: Float32Array, gainDb: number): Floa
 /** Feed Master OUT audio (interleaved stereo float32, 48 kHz). No-op unless sending. */
 export function pushDiscordPcm(samples: Float32Array): void {
 	if (!sending || voiceStatus !== 'ready') return;
+	// Opus baseline at first Master PCM after arming: packets
+	// dispatched before this (silence prime) cannot prove
+	// that Master audio egresses.
+	if (sendProof === 'awaiting-opus' && sendProofBaselineOpus == null) {
+		sendProofBaselineOpus = readOpusPacketsSent();
+	}
 	const chunk = float32ToS16le(samples);
-	sentPcmBytes += chunk.length;
-	sentFrames += 1;
 	sendPeakDb = pcmPeakDb(samples);
-	try { pcmPush?.(chunk); } catch { droppedSendBytes += chunk.length; }
+	if (pcmPush == null) { droppedSendBytes += chunk.length; return; }
+	try {
+		pcmPush(chunk);
+		// Counted only after hand-off: dropped PCM must not
+		// satisfy the egress proof's PCM leg.
+		sentPcmBytes += chunk.length;
+		sentFrames += 1;
+	} catch { droppedSendBytes += chunk.length; }
 }
 
 /** Avatar URL if the library object offers one; never throws into state reads. */
@@ -1572,6 +2235,22 @@ function safeAvatarUrl(source: {displayAvatarURL?: () => string} | null | undefi
 }
 
 export function getDiscordBotState(): DiscordBotState {
+	let queuedSamples = 0;
+	for (const speaker of receiveSpeakers.values()) queuedSamples += speaker.buffer.length;
+	const playback = evaluateDiscordReceivePlayback({
+		receiving,
+		deafened: discordBotDeafened(),
+		nowMs: Date.now(),
+		decodedPcmBytes,
+		lastDecodedPcmAtMs,
+		receiveSinkFrames,
+		lastReceiveSinkAtMs,
+		receiveRendererSinkFrames,
+		lastReceiveRendererSinkAtMs,
+		queuedSamples,
+		sinkError: receivePlaybackError,
+		rendererContextState: receiveRendererContextState,
+	});
 	return {
 		loggedIn: client != null,
 		botTag: client?.user?.tag ?? client?.user?.username ?? null,
@@ -1590,11 +2269,26 @@ export function getDiscordBotState(): DiscordBotState {
 		messageContentEnabled: messageContentIntentEnabled,
 		guildMembersEnabled: memberIntentEnabled,
 		sending,
+		sendProof,
+		opusPacketsSent: readOpusPacketsSent(),
+		lastOpusSentAtMs,
+		daveTransitionId,
+		daveTransitionedAtMs,
 		receiving,
 		receivedBytes,
 		sentPcmBytes,
 		playerStatus: player?.state?.status ?? 'idle',
 		receivedPcmBytes,
+		decodedPcmBytes,
+		receiveSinkFrames,
+		lastReceiveSinkAtMs,
+		lastDecodedPcmAtMs,
+		receiveRendererSinkFrames,
+		lastReceiveRendererSinkAtMs,
+		receiveRendererContextState,
+		receivePlaybackProof: playback.proof,
+		receivePlaybackError: playback.error,
+		receiveSinkFailures,
 		lastSpeakerId,
 		sentFrames,
 		sendPeakDb: Math.round(sendPeakDb * 10) / 10,
@@ -1633,14 +2327,23 @@ export function plainDiscordError(error: unknown): string {
 		return 'そのサーバー／チャンネルへBotがアクセスできません。招待済みか、チャンネルの権限上書きでBotが見えるか確認してください。';
 	}
 	if (/missing permissions|50013/i.test(message)) {
-		return 'Botの権限が不足しています。Discord側でBotのロールに権限を足してください。';
+		return 'Botに必要な権限がありません。Discord側でBotのロール／チャンネルの権限上書きに権限を足してください。';
 	}
 	if (/unknown guild|10004/i.test(message)) return 'サーバーが見つかりません（Bot未参加か削除済みです）。招待URLからBotを追加してください。';
 	if (/unknown channel|10003/i.test(message)) return 'チャンネルが見つかりません（削除済みかBotに見えません）。一覧を更新してください。';
 	if (/unknown message|10008/i.test(message)) return 'メッセージが見つかりません（削除済みの可能性があります）。一覧を更新してください。';
 	if (/invalid form|50035/i.test(message)) return '入力値がDiscordの制限に合っていません（名前・長さ・範囲を確認してください）。';
+	const rateLimit = discordRateLimitInfo(error);
+	if (rateLimit != null) {
+		const seconds = Math.max(1, Math.ceil(rateLimit.retryAfterMs / 1000));
+		return `Discordのレート制限に達しました。約${seconds}秒待ってから再試行してください。`;
+	}
 	if (/rate limit|\b429\b/i.test(message)) return 'Discordのレート制限に達しました。少し待ってから再試行してください。';
 	if (/channel.*full|50040|user limit/i.test(message)) return 'ボイスチャンネルが満員です。空きが出てから参加してください。';
+	if (/login timed out/i.test(message)) return 'Discordへのログインが時間内に完了しませんでした。ネットワークを確認して再試行してください。';
+	if (/history fetch timed out/i.test(message)) return '履歴の取得が時間内に終わりませんでした（直近20件）。ネットワーク／Discord側の混雑を確認して再取得してください。';
+	if (error instanceof DiscordMessageSendTimeoutError) return DISCORD_MESSAGE_SEND_TIMEOUT_ERROR;
+	if (message === DISCORD_MESSAGE_SEND_BUSY_ERROR) return DISCORD_MESSAGE_SEND_BUSY_ERROR;
 	if (/abort|timed out|timeout/i.test(message)) return 'ボイス接続が時間内に完了しませんでした。Botの「接続」権限、チャンネルの権限上書き、ネットワーク（UDP）を確認して再試行してください。';
 	if (/cannot send messages to this user|50007/i.test(message)) {
 		return 'DMを送れません。相手がサーバーメンバーからのDMを閉じている可能性があります。';
@@ -1739,7 +2442,8 @@ async function loginDiscordBotOnce(generation: number): Promise<DiscordActionRes
 	const profile = loadStudioProfile(configured.base).profile;
 	const token = getStudioSecret(configured.base, profile.discord.tokenSecretName);
 	if (token == null) {
-		return {ok: false, error: 'Botトークンが未保存か、このPCで復号できません。再入力してください。'};
+		lastError = 'Botトークンが未保存か、このPCで復号できません。再入力してください。';
+		return {ok: false, error: lastError};
 	}
 	try {
 		const discordJs = (await import(/* @vite-ignore */ 'discord.js')) as Record<string, unknown>;
@@ -1773,7 +2477,7 @@ async function loginDiscordBotOnce(generation: number): Promise<DiscordActionRes
 			});
 			registerGatewayHandlers(candidate);
 			try {
-				await candidate.login(token);
+				await withDiscordLoginTimeout(candidate.login(token));
 				return candidate;
 			} catch (error) {
 				void candidate.destroy().catch(() => null);
@@ -1810,6 +2514,15 @@ async function loginDiscordBotOnce(generation: number): Promise<DiscordActionRes
 			}
 			memberIntentEnabled = landedStage.guildMembers;
 			messageContentIntentEnabled = landedStage.messageContent;
+			// A (re)login may be a different Bot: no cache entry,
+			// queued history load or 429/backoff state from the
+			// previous session may answer in this one. Disconnect
+			// already cleared these on the token-replace path;
+			// clearing again here covers login after a failure
+			// where no disconnect ran.
+			discordHistoryGate.abandonAll();
+			discordCache.invalidate();
+			memberRosterCache.invalidate();
 			client = next;
 			applyInvisiblePresence(next);
 			// Gateway ready already populated the guild/channel caches;
@@ -1837,6 +2550,7 @@ interface GatewayMessageLike {
 	guildId?: string | null;
 	channelId?: string;
 	channel?: {id?: string; type?: number; name?: string};
+	guild?: unknown;
 	mentions?: {users?: {has?: (id: string) => boolean}};
 	content?: string;
 }
@@ -1844,12 +2558,12 @@ interface GatewayVoiceStateLike {
 	id?: string;
 	channelId?: string | null;
 	channel?: {name?: string} | null;
+	guild?: {id?: string; name?: string} | null;
 	selfMute?: boolean;
 	selfDeaf?: boolean;
 	serverMute?: boolean;
 	serverDeaf?: boolean;
 	member?: {displayName?: string; user?: {id?: string; username?: string; bot?: boolean}};
-	guild?: {id?: string; name?: string};
 }
 
 /**
@@ -1889,8 +2603,18 @@ function registerGatewayHandlers(active: ClientLike): void {
 		const botId = active.user?.id;
 		if (message.author?.bot || (botId != null && message.author?.id === botId)) return;
 		const isDm = message.guildId == null || message.channel?.type === 1;
+		if (isDm && message.author?.id != null && message.author.id !== botId) {
+			// DM history is keyed dm:<guild>:<user>; drop every DM
+			// history copy and wake an open DM for this author.
+			discordCache.invalidate('messages:dm:');
+			try { messageActivitySink?.(`dm:${message.author.id}`); } catch { /* consumer must not break the bot */ }
+		}
 		const mentioned = botId != null && (message.mentions?.users?.has?.(botId) ?? false);
 		if (!isDm && !mentioned) return;
+		// Fail closed: a mention notification must not surface a
+		// channel the Bot cannot (or cannot prove it can) view.
+		if (!isDm && message.guild != null && message.channel != null &&
+			!botCanViewChannel(message.guild as never, message.channel as never)) return;
 if(message.guildId) prefetchDiscordGuild(message.guildId);
 		const author = message.author?.globalName ?? message.author?.username ?? '不明なユーザー';
 		emitNotification({
@@ -1939,7 +2663,17 @@ if(message.guildId) prefetchDiscordGuild(message.guildId);
 	active.on('channelDelete', invalidateFor('channels') as never);
 	active.on('channelUpdate', invalidateFor('channels') as never);
 	active.on('guildUpdate', (() => discordCache.invalidate('guilds')) as never);
-	active.on('guildDelete', (() => { discordCache.invalidate(); memberRosterCache.invalidate(); }) as never);
+	active.on('guildDelete', ((guild: {id?: string}) => {
+		discordCache.invalidate();
+		memberRosterCache.invalidate();
+		// Notices for a guild the Bot left can no longer be opened;
+		// drop them so history replay cannot resurrect dead badges.
+		if (guild?.id != null) {
+			for (let i = recentNotifications.length - 1; i >= 0; i--) {
+				if (recentNotifications[i]?.guildId === guild.id) recentNotifications.splice(i, 1);
+			}
+		}
+	}) as never);
 	active.on('voiceStateUpdate', ((
 		oldState: GatewayVoiceStateLike,
 		newState: GatewayVoiceStateLike,
@@ -1977,10 +2711,17 @@ if(message.guildId) prefetchDiscordGuild(message.guildId);
 		const name =
 			newState.member?.displayName ?? newState.member?.user?.username ?? 'メンバー';
 		const guildName = newState.guild?.name ?? '';
+		// Fail closed: never name a voice channel the Bot cannot
+		// (or cannot prove it can) view in a notification.
+		const channelName =
+			newState.guild != null && newState.channel != null &&
+			botCanViewChannel(newState.guild as never, newState.channel as never)
+				? (newState.channel.name ?? 'ボイスチャンネル')
+				: 'ボイスチャンネル';
 		const body =
 			newState.channelId == null
 				? `${name} がボイスから退出しました${guildName ? `（${guildName}）` : ''}`
-				: `${name} が ${newState.channel?.name ?? 'ボイスチャンネル'} に参加しました${guildName ? `（${guildName}）` : ''}`;
+				: `${name} が ${channelName} に参加しました${guildName ? `（${guildName}）` : ''}`;
 		emitNotification({
 			kind: 'voice',
 			title: 'Discord ボイス',
@@ -2013,19 +2754,66 @@ export async function validateDiscordToken(): Promise<
 export async function listDiscordGuilds(){return cached('guilds',10_000,()=>listDiscordGuildsUncached());}
 export async function listDiscordChannels(guildId:unknown){return cached(`channels:${String(guildId)}`,10_000,()=>listDiscordChannelsUncached(guildId));}
 export async function listDiscordMembers(guildId:unknown){return listDiscordMembersWithOverlay(guildId);}
-/** Message-history limit normalized once (1-50, default 20) so
+/** Message-history limit normalized once (1-20, default 20) so
  * equivalent limits share one cache key and junk limits cannot
- * mint unbounded keys. */
+ * mint unbounded keys. History is the latest 20 by requirement;
+ * no caller may widen it. */
+export const DISCORD_HISTORY_LIMIT = 20;
 export function normalizeDiscordMessageLimit(limit: unknown): number {
-	return normalizeCacheLimit(typeof limit === 'number' ? limit : Number.NaN, 20, 1, 50);
+	return normalizeCacheLimit(typeof limit === 'number' ? limit : Number.NaN, DISCORD_HISTORY_LIMIT, 1, DISCORD_HISTORY_LIMIT);
 }
-export async function listDiscordMessages(channelId:unknown,limit:unknown,force=false){
+/** An empty or failed cached history must never answer a later
+ * open: it is indistinguishable from "history did not load" and
+ * used to stick until the poll/force path happened to run. A
+ * non-empty stale copy still serves instantly (SWR) while the
+ * activity bridge / poll force-refreshes it. */
+export function shouldRefetchDiscordHistoryCache(
+	cachedResult: DiscordActionResult<Array<DiscordMessageInfo>> | undefined,
+): boolean {
+	return cachedResult != null && (!cachedResult.ok || (cachedResult.data ?? []).length === 0);
+}
+export async function listDiscordMessages(channelId:unknown,limit:unknown,force=false,explicit=false):Promise<DiscordActionResult<Array<DiscordMessageInfo>>>{
   const capped=normalizeDiscordMessageLimit(limit);
+  const key=`messages:${String(channelId)}:${capped}`;
   // Explicit history fetch (the UI button) must reach Discord: the
   // SWR stale copy (empty/failed first load) used to answer it, so
   // history stayed invisible no matter how often it was requested.
-  if(force===true) discordCache.invalidate(`messages:${String(channelId)}:`);
-  return cached(`messages:${String(channelId)}:${capped}`,10_000,()=>listDiscordMessagesUncached(channelId,capped));
+  // The same applies to a plain reopen over an empty/failed copy.
+  // Invalidation only detaches the SWR loader; the gate below is
+  // what serializes the actual REST, so a force/poll/activity
+  // burst can never stack parallel (zombie) fetches for a channel.
+  // Explicit (history button / retry) is not just force: it must
+  // reach Discord (never the SWR stale/empty/failed copy) and the
+  // gate guarantees it against backoff/queue/total-deadline drops.
+  // A quiet force (poll/activity) keeps the pacing bounds.
+  const refetch=force===true||explicit===true||shouldRefetchDiscordHistoryCache(discordCache.peek(key) as DiscordActionResult<Array<DiscordMessageInfo>>|undefined);
+  if(refetch) discordCache.invalidate(`messages:${String(channelId)}:`);
+  // Freshness proof travels with the answer: a plain open may be
+  // served a fresh or stale SWR copy, and the renderer must
+  // report that copy's original landing time as cache, never
+  // claim it as a fetch that just happened. The session
+  // generation pins the answer to this login; if the session
+  // changed while awaiting (disconnect/token replace/new
+  // login), the old session's answer is discarded here too,
+  // not only in the renderer.
+  const generation=sessionGeneration;
+  const freshness=await discordCache.getWithFreshness(key,10_000,()=>discordHistoryGate.run(String(channelId),refetch,()=>listDiscordMessagesUncached(channelId,capped),explicit===true) as Promise<DiscordActionResult<never>>,{
+    isFailure:(data)=> (data as DiscordActionResult<unknown>).ok === false,
+    failureTtlMs:3000,
+  });
+  if(generation!==sessionGeneration){
+    return {ok:false,error:'Discord接続が終了したため履歴の取得を取り消しました（直近20件）。ログイン後に再取得してください。',historySessionGeneration:sessionGeneration};
+  }
+  // Strip the gate-internal backoff tag before IPC/cache consumers
+  // beyond this module see the result shape.
+  const {transientFailure:_transientFailure,...rest}=freshness.data as DiscordHistoryLoadResult;
+  return {
+    ...rest,
+    historyFetchedAt:freshness.fetchedAt,
+    historyFromCache:freshness.fromCache,
+    historyStale:freshness.stale,
+    historySessionGeneration:generation,
+  };
 }
 export async function getDiscordGuildOverview(guildId:unknown,full=false){return cached(`overview:${String(guildId)}:${full?'full':'core'}`,10_000,()=>getDiscordGuildOverviewUncached(guildId,full));}
 
@@ -2052,24 +2840,125 @@ async function listDiscordGuildsUncached(): Promise<DiscordActionResult<Array<Di
 	}
 }
 
-/**
- * Can the Bot view this channel (ViewChannel incl. overwrites;
- * Administrator implies it in discord.js permission checks)?
- * Hidden channels must not appear anywhere in Discord mode.
- * If the Bot member/permissions are genuinely unknown (cache
- * miss), fail open rather than emptying the whole list; the
- * join/message paths still permission-check before acting.
- */
-export function botCanViewChannel(guild: GuildLike, channel: ChannelLike): boolean {
-	const me = guild.members.me;
-	if (me == null || channel.permissionsFor == null) return true;
-	try {
-		const perms = channel.permissionsFor(me);
-		if (perms == null) return true;
-		return perms.has('Administrator') || perms.has('ViewChannel');
-	} catch {
-		return true;
+/** Discord channel type -> UI kind. Announcement (5) is a real
+ * text channel (post/history/topic/slowmode/webhook/thread all
+ * work, labelled アナウンス in the UI); forum (15) / media (16)
+ * accept no direct post and have no history — their posts are
+ * threads — so they must never classify as text. */
+export function discordChannelKindForType(
+	type: number,
+): DiscordChannelInfo['kind'] {
+	switch (type) {
+		case 4: return 'category';
+		case 10:
+		case 11:
+		case 12: return 'thread';
+		case 0:
+		case 5: return 'text';
+		case 15: return 'forum';
+		case 16: return 'media';
+		case 2:
+		case 13: return 'voice';
+		default: return 'other';
 	}
+}
+export function isDiscordForumChannelType(type: number): boolean {
+	return type === 15 || type === 16;
+}
+export const DISCORD_FORUM_CHANNEL_ERROR =
+	'フォーラム／メディアチャンネル自体へは投稿できず履歴もありません。投稿（スレッド）を開いてください。';
+
+/** DM history target encoded by the renderer as dm:<guildId>:<userId>
+ * (guild segment may be empty for a notification DM). The guild is
+ * the shared-membership proof checked before resolving the DM
+ * channel; a raw DM channel id is never accepted from the UI. */
+export function parseDiscordDmHistoryTarget(
+	value: unknown,
+): {guildId: string | null; userId: string} | null {
+	if (typeof value !== 'string') return null;
+	const match = /^dm:(\d{17,20})?:(\d{17,20})$/.exec(value.trim());
+	if (match == null) return null;
+	return {guildId: match[1] ?? null, userId: match[2]!};
+}
+
+/**
+ * Channel permission state, three-valued. 'unknown' (Bot member
+ * not cached, permissionsFor missing/null/throwing) is NOT
+ * permission: hidden channels (no ViewChannel) must never
+ * surface because the check failed. Every consumer fails
+ * closed on 'unknown' and names the reason; Administrator
+ * (guild-level, bypasses overwrites) is the only shortcut.
+ */
+export type DiscordChannelPermissionState = 'granted' | 'missing' | 'unknown';
+export function discordChannelPermissionState(
+	guild: GuildLike,
+	channel: ChannelLike,
+	permission: DiscordPermissionName,
+): DiscordChannelPermissionState {
+	const me = guild.members.me;
+	if (me == null) return 'unknown';
+	try {
+		if (me.permissions?.has('Administrator')) return 'granted';
+	} catch {
+		return 'unknown';
+	}
+	if (channel.permissionsFor == null) return 'unknown';
+	let perms: PermissionsLike | null;
+	try {
+		perms = channel.permissionsFor(me);
+	} catch {
+		return 'unknown';
+	}
+	if (perms == null) return 'unknown';
+	try {
+		return perms.has('Administrator') || perms.has(permission) ? 'granted' : 'missing';
+	} catch {
+		return 'unknown';
+	}
+}
+
+export const DISCORD_VIEW_UNKNOWN_ERROR =
+	'Botの「チャンネルを見る」権限を判定できないため、そのチャンネルを隠しています。一覧を更新するか、ログインし直してください。Discord側でBotのロール／チャンネルの権限上書きも確認してください。';
+
+/** Can the Bot view this channel (ViewChannel incl. overwrites)?
+ * Fail-closed: unknown hides the channel (see above). */
+export function botCanViewChannel(guild: GuildLike, channel: ChannelLike): boolean {
+	return discordChannelPermissionState(guild, channel, 'ViewChannel') === 'granted';
+}
+
+/**
+ * History needs ViewChannel + ReadMessageHistory on this channel
+ * (overwrites included). Name the missing permission instead of
+ * letting REST fail generically — or worse, rendering an empty
+ * list. Unknown permissions fail closed with the reason named:
+ * a hidden channel's history must not load because the check
+ * itself failed.
+ */
+export function discordHistoryPermissionError(guild: GuildLike, channel: ChannelLike): string | null {
+	for (const permission of ['ViewChannel', 'ReadMessageHistory'] as const) {
+		const state = discordChannelPermissionState(guild, channel, permission);
+		if (state === 'missing') {
+			return discordMissingPermissionText([permission], '履歴を読めません。') + '再取得してください。';
+		}
+		if (state === 'unknown') {
+			return permission === 'ViewChannel'
+				? DISCORD_VIEW_UNKNOWN_ERROR
+				: 'Botの「メッセージ履歴を読む」権限を判定できないため履歴を読めません。一覧を更新するか、ログインし直して再取得してください。';
+		}
+	}
+	return null;
+}
+
+/** Fetch the Bot's own guild member once when the cache misses
+ * it (GuildMembers intent off), so permission checks judge
+ * real overwrites instead of 'unknown'. Bounded; failure
+ * leaves 'unknown' and consumers fail closed with a reason. */
+async function ensureBotGuildMember(active: ClientLike, guild: GuildLike): Promise<void> {
+	if (guild.members.me != null || active.user?.id == null) return;
+	await withDiscordJoinTimeout(
+		guild.members.fetch(active.user.id).catch(() => null),
+		5_000,
+	).catch(() => null);
 }
 
 /**
@@ -2083,12 +2972,18 @@ export function discordChannelGuildMismatch(channelGuildId: string | null | unde
 	return channelGuildId != null && channelGuildId !== guildId;
 }
 async function channelAccessError(active: ClientLike, channel: ChannelLike): Promise<string | null> {
+	if (isDiscordForumChannelType(channel.type)) return DISCORD_FORUM_CHANNEL_ERROR;
 	if (channel.type === 1 || channel.guildId == null) {
 		return 'そのチャンネルには直接投稿／閲覧できません（DMはメンバーから送信してください）。';
 	}
 	try {
 		const guild = await fetchGuild(active, channel.guildId);
-		if (!botCanViewChannel(guild, channel)) return 'そのチャンネルはBotに見えません（権限上書きを確認してください）。';
+		await ensureBotGuildMember(active, guild);
+		const view = discordChannelPermissionState(guild, channel, 'ViewChannel');
+		if (view === 'unknown') return DISCORD_VIEW_UNKNOWN_ERROR;
+		if (view === 'missing') {
+			return discordMissingPermissionText(['ViewChannel'], 'そのチャンネルはBotに見えません。');
+		}
 	} catch {
 		return 'チャンネルのサーバーを確認できませんでした。一覧を更新してください。';
 	}
@@ -2122,6 +3017,7 @@ async function listDiscordChannelsUncached(
 	if (!isSnowflake(guildId)) return {ok: false, error: 'サーバーを選択してください。'};
 	try {
 		const guild = await fetchGuild(active, guildId);
+		await ensureBotGuildMember(active, guild);
 		// The Guilds intent keeps guild.channels.cache live over the
 		// gateway (create/update/delete), so a populated cache needs
 		// no REST at all; fetch only fills an empty cache.
@@ -2129,6 +3025,7 @@ async function listDiscordChannelsUncached(
 			await guild.channels.fetch();
 		}
 		const channels: Array<DiscordChannelInfo> = [];
+		let viewUnknownCount = 0;
 		for (const channel of guild.channels.cache.values()) {
 			// discord.js ChannelType: 0 GuildText, 2 GuildVoice,
 			// 4 Category, 5 Announcement, 13 StageVoice, 15 Forum,
@@ -2138,19 +3035,22 @@ async function listDiscordChannelsUncached(
 			// 10 announcement thread, 11 public thread, 12 private
 			// thread: listed under their parent text channel and
 			// readable/postable like one (Fluxer thread list).
-			const kind = channel.type === 4 ? 'category'
-				: channel.type === 10 || channel.type === 11 || channel.type === 12 ? 'thread'
-				: channel.type === 0 || channel.type === 5 || channel.type === 15 || channel.type === 16 ? 'text'
-				: channel.type === 2 || channel.type === 13 ? 'voice' : 'other';
+			const kind = discordChannelKindForType(channel.type);
 			if (kind === 'other') continue;
 			// Hidden channels do not appear at all (2026-12-15):
 			// no name, no placeholder. Categories are decided
 			// after children below.
-			if (kind !== 'category' && !botCanViewChannel(guild, channel)) continue;
+			if (kind !== 'category') {
+				const view = discordChannelPermissionState(guild, channel, 'ViewChannel');
+				if (view === 'unknown') viewUnknownCount += 1;
+				// Fail-closed: missing AND unknown both hide.
+				if (view !== 'granted') continue;
+			}
 			channels.push({
 				id: channel.id,
 				name: channel.name ?? 'チャンネル',
 				kind,
+				channelType: channel.type,
 				topic: channel.topic ?? null,
 				slowmodeSeconds: channel.rateLimitPerUser ?? null,
 				parentId: kind === 'thread' ? null : channel.parentId ?? null,
@@ -2184,7 +3084,17 @@ async function listDiscordChannelsUncached(
 		// Discord order is position, not kind/name: the renderer groups
 		// root -> categories, exact position order inside each group.
 		channels.sort((a, b) => (a.position ?? Number.MAX_SAFE_INTEGER) - (b.position ?? Number.MAX_SAFE_INTEGER) || a.name.localeCompare(b.name, 'ja'));
-		return {ok: true, data: channels};
+		return {
+			ok: true,
+			data: channels,
+			// Hidden-by-unknown is named (count only, never the
+			// channel names) instead of a silently shorter list.
+			...(viewUnknownCount > 0
+				? {
+						warning: `権限「チャンネルを見る」を判定できないチャンネル${viewUnknownCount}件を隠しています。一覧を更新するか、ログインし直してください。Discord側でBotのロール／チャンネルの権限上書きも確認してください。`,
+					}
+				: {}),
+		};
 	} catch (error) {
 		return fail(error);
 	}
@@ -2372,6 +3282,17 @@ export async function joinDiscordVoice(
 	}
 	let joinGeneration = voiceJoinGeneration;
 	const joinStale = (): boolean => joinGeneration !== voiceJoinGeneration || client !== active;
+	// One total deadline for the whole attempt: every stage
+	// gets only the remaining budget, so stacked per-stage
+	// timeouts cannot stretch "connecting" for minutes.
+	const joinDeadlineMs = Date.now() + DISCORD_JOIN_TOTAL_TIMEOUT_MS;
+	const joinStage = <T,>(promise: Promise<T>, stageMs = DISCORD_JOIN_PREPARE_TIMEOUT_MS): Promise<T> => {
+		const remaining = discordJoinRemainingMs(joinDeadlineMs, Date.now());
+		if (remaining <= 0) {
+			return Promise.reject(new Error('Discordボイス参加が時間切れになりました。再度参加してください。'));
+		}
+		return withDiscordJoinTimeout(promise, Math.min(stageMs, remaining));
+	};
 	try {
 		leaveDiscordVoice();
 		joinGeneration = voiceJoinGeneration;
@@ -2380,7 +3301,7 @@ export async function joinDiscordVoice(
 		// below as voiceStatus 'error' (retryable), never stuck.
 		voiceStatus = 'connecting';
 		voiceError = null;
-		const guild = await withDiscordJoinTimeout(fetchGuild(active, guildId));
+		const guild = await joinStage(fetchGuild(active, guildId));
 		if (joinStale()) return {ok: false, error: 'ボイス参加が取り消されました。'};
 		// discord.js forwards Gateway VOICE_STATE_UPDATE to the
 		// @discordjs/voice adapter only when the Bot's own member is
@@ -2391,9 +3312,9 @@ export async function joinDiscordVoice(
 		// (REST, cached afterwards) makes the forwarding — and the
 		// permission checks below — real instead of skipped.
 		if (guild.members.me == null && active.user?.id != null) {
-			await withDiscordJoinTimeout(guild.members.fetch(active.user.id).catch(() => null));
+			await joinStage(guild.members.fetch(active.user.id).catch(() => null));
 		}
-		if (collectionSize(guild.channels.cache) === 0) { await withDiscordJoinTimeout(guild.channels.fetch().catch(() => null)); }
+		if (collectionSize(guild.channels.cache) === 0) { await joinStage(guild.channels.fetch().catch(() => null)); }
 		if (joinStale()) return {ok: false, error: 'ボイス参加が取り消されました。'};
 		const channel = [...guild.channels.cache.values()].find((entry) => entry.id === channelId);
 		if (channel == null) {
@@ -2407,14 +3328,18 @@ export async function joinDiscordVoice(
 			return {ok: false, error: voiceError};
 		}
 		const me = guild.members.me;
-		const channelPerms = me != null ? channel.permissionsFor?.(me) ?? me.permissions : null;
-		if (channelPerms != null && !channelPerms.has('Administrator')) {
-			for (const [permission, label] of [['ViewChannel', 'チャンネルを見る'], ['Connect', '接続']] as const) {
-				if (!channelPerms.has(permission)) {
-					voiceStatus = 'error';
-					voiceError = `「${channel.name ?? 'ボイスチャンネル'}」へ参加できません。Botに「${label}」権限がありません（チャンネルの権限上書きを確認してください）。`;
-					return {ok: false, error: voiceError};
-				}
+		const channelPerms = me != null ? channel.permissionsFor?.(me) ?? null : null;
+		for (const permission of ['ViewChannel', 'Connect'] as const) {
+			const state = discordChannelPermissionState(guild, channel, permission);
+			if (state === 'unknown') {
+				voiceStatus = 'error';
+				voiceError = DISCORD_VIEW_UNKNOWN_ERROR;
+				return {ok: false, error: voiceError};
+			}
+			if (state === 'missing') {
+				voiceStatus = 'error';
+				voiceError = discordMissingPermissionText([permission], `「${channel.name ?? 'ボイスチャンネル'}」へ参加できません。`);
+				return {ok: false, error: voiceError};
 			}
 		}
 		if (channel.userLimit != null && channel.userLimit > 0) {
@@ -2433,7 +3358,7 @@ export async function joinDiscordVoice(
 			| ((connection: VoiceConnectionLike, status: unknown, timeout: number) => Promise<unknown>)
 			| undefined;
 		const readyStatus = (voiceLib.VoiceConnectionStatus as {Ready?: unknown} | undefined)?.Ready ?? 'ready';
-		const {Readable} = await withDiscordJoinTimeout(import('node:stream'));
+		const {Readable} = await joinStage(import('node:stream'));
 		// Send jitter buffer (2026-12-15 choppy-audio fix): the
 		// engine produces 5 ms chunks, @discordjs/voice consumes
 		// one 20 ms Opus frame per tick at an unrelated phase.
@@ -2489,7 +3414,16 @@ export async function joinDiscordVoice(
 		}) as never);
 		sentPcmBytes = 0;
 		receivedPcmBytes = 0;
+		resetReceivePlaybackProof();
 		sentFrames = 0;
+		stopSendProofTimer();
+		sendProof = 'idle';
+		sendProofBaselineOpus = null;
+		lastOpusPacketsSent = 0;
+		lastOpusSentAtMs = null;
+		lastOpusIncreaseAtMs = 0;
+		daveTransitionId = null;
+		daveTransitionedAtMs = null;
 		sendPeakDb = -120;
 		droppedSendBytes = 0;
 		receivedPackets = 0;
@@ -2505,7 +3439,7 @@ export async function joinDiscordVoice(
 		// to byte-count only with a named error, never a crash.
 		if (opusDecoderCtor == null) {
 			try {
-				const opusModule = (await withDiscordJoinTimeout(import(/* @vite-ignore */ 'opusscript'))) as {
+				const opusModule = (await joinStage(import(/* @vite-ignore */ 'opusscript'))) as {
 					default?: unknown;
 				};
 				const ctor = (opusModule.default ?? opusModule) as
@@ -2539,6 +3473,23 @@ export async function joinDiscordVoice(
 			voiceError = plainDiscordError(error);
 			if (voiceStatus !== 'ready') voiceStatus = 'error';
 			logger.warn('Discord voice connection error', {message: voiceError});
+		}) as never);
+		current.on?.('transitioned', ((transitionId: number) => {
+			if (connection !== current) return;
+			daveTransitionId = typeof transitionId === 'number' ? transitionId : daveTransitionId;
+			daveTransitionedAtMs = Date.now();
+			// Packets/PCM from before this transition do not
+			// prove egress under the new DAVE epoch: re-baseline
+			// an awaiting proof.
+			if (sending && (sendProof === 'awaiting-opus' || sendProof === 'proven')) {
+				// New DAVE epoch: previous proof is void until
+				// packets dispatch under this transition.
+				sendProof = 'awaiting-opus';
+				sendProofArmedAtMs = Date.now();
+				sendProofBaselineOpus = null;
+				sendProofBaselinePcmBytes = sentPcmBytes;
+				notifyVoiceStateChanged();
+			}
 		}) as never);
 		current.on?.('stateChange', ((_old: {status?: string}, next: {status?: string}) => {
 			if (connection !== current) return;
@@ -2616,7 +3567,12 @@ export async function joinDiscordVoice(
 					noteReceiveStreamData(userId);
 					pruneBoundedMap(lastReceiveDataAtMs, RECEIVE_USER_MAP_CAP);
 					lastReceiveDataAtMs.set(userId, Date.now());
-					if (decoder == null || receivePcmSink == null) return;
+					if (decoder == null) {
+						noteReceiveSinkFailure(
+							'Discord受信音声のデコーダ（opusscript）が無いため再生できません。',
+						);
+						return;
+					}
 					try {
 						// Declared-lost frames before this packet:
 						// Opus PLC (empty payload) keeps the 20 ms
@@ -2647,7 +3603,8 @@ export async function joinDiscordVoice(
 							}
 						}
 						const pcm = decoder.decode(chunk);
-						receivedPcmBytes += pcm.length;
+						// Decode is not playback: receivedPcmBytes
+						// only grows at the sink (receiveTick).
 						decodedPackets += 1;
 						const samples = new Float32Array(Math.floor(pcm.length / 2));
 						for (let i = 0; i < samples.length; i++) {
@@ -2718,9 +3675,15 @@ export async function joinDiscordVoice(
 		// Joined means Ready (voice gateway + DAVE handshake done),
 		// not merely "joinVoiceChannel returned". Before this wait the
 		// UI reported success for connections that never completed.
-		if (entersState != null) await entersState(current, readyStatus, 20_000);
-		else if (current.state?.status !== 'ready') throw new Error('voice connection did not reach ready');
-		if (joinStale() || connection !== current) return {ok: false, error: 'ボイス参加が取り消されました。'};
+		if (entersState != null) await joinStage(entersState(current, readyStatus, 20_000), 20_000);
+		else if (current.state?.status !== 'ready') throw new Error('Discordボイス接続が完了しませんでした。再度参加してください。');
+		if (joinStale() || connection !== current) {
+			// Cancelled while connecting: tear down this attempt's
+			// connection (never a successor's) so a cancelled join
+			// cannot resurrect as a live, unowned connection.
+			if (connection === current) leaveDiscordVoice();
+			return {ok: false, error: 'ボイス参加が取り消されました。'};
+		}
 		voiceStatus = 'ready';
 		voiceGuildId = guildId;
 		voiceChannelId = channelId;
@@ -2748,8 +3711,15 @@ export function leaveDiscordVoice(): DiscordBotState {
 	voiceJoinGeneration += 1;
 	const wasSending = sending;
 	sending = false;
+	stopSendProofTimer();
+	sendProof = 'idle';
+	sendProofBaselineOpus = null;
+	daveTransitionId = null;
+	daveTransitionedAtMs = null;
 	voiceStatus = 'idle';
 	receiving = false;
+	resetReceivePlaybackProof();
+	receivedPcmBytes = 0;
 	botSelfMute = false;
 	botSelfDeaf = false;
 	botServerMute = false;
@@ -2811,6 +3781,8 @@ export function setDiscordSending(enabled: unknown): DiscordActionResult<Discord
 		const primeBytes = discordSendPrimeBytes(sendBacklogBytes?.() ?? 0);
 		if (primeBytes > 0) pcmPush?.(Buffer.alloc(primeBytes));
 		sending = true;
+		// Intent only: UI claims sending after Opus proof.
+		armSendProof(primeBytes);
 	} catch (error) {
 		resetSending();
 		return {ok: false, error: plainDiscordError(error)};
@@ -2819,31 +3791,81 @@ export function setDiscordSending(enabled: unknown): DiscordActionResult<Discord
 	return {ok: true, data: getDiscordBotState()};
 }
 
-/** Explicit user action (UI confirms first): post a text message as the bot. */
+/** Explicit user action (UI confirms first): post a text message as the bot.
+ * Deadline + generation + single-flight via the mutation gate:
+ * pending always ends (success, named failure, or timeout),
+ * a late REST success after the deadline is never reported,
+ * and a session change mid-send is a named cancellation. */
 export async function sendDiscordMessage(
 	channelId: unknown,
 	content: unknown,
 ): Promise<DiscordActionResult<{messageId: string}>> {
-	const active = requireClient<{messageId: string}>();
-	if (!('guilds' in active)) return active;
 	if (!isSnowflake(channelId)) return {ok: false, error: 'テキストチャンネルを選択してください。'};
 	if (typeof content !== 'string' || content.trim() === '') return {ok: false, error: 'メッセージを入力してください。'};
 	if (content.length > MAX_MESSAGE_LENGTH) {
 		return {ok: false, error: `メッセージは${MAX_MESSAGE_LENGTH}文字までです。`};
 	}
+	try {
+		return await discordMessageMutationGate.run(() => sendDiscordMessageInner(channelId, content));
+	} catch (error) {
+		return {ok: false, error: plainDiscordError(error)};
+	}
+}
+
+async function sendDiscordMessageInner(
+	channelId: string,
+	content: string,
+): Promise<DiscordActionResult<{messageId: string}>> {
+	const active = requireClient<{messageId: string}>();
+	if (!('guilds' in active)) return active;
+	const generation = sessionGeneration;
+	const sessionStale = (): DiscordActionResult<{messageId: string}> | null =>
+		client !== active || generation !== sessionGeneration
+			? {
+					ok: false,
+					error: 'Discord接続が終了したため送信結果を確認できません。ログイン後に履歴を確認してから再送してください。',
+				}
+			: null;
 	const now = Date.now();
 	if (now - lastMessageAt < SEND_MESSAGE_COOLDOWN_MS) {
 		return {ok: false, error: '送信間隔が短すぎます。少し待ってから再送してください（レート制限対策）。'};
 	}
 	try {
 		const channel = await resolveChannel(active, channelId);
+		const staleAfterResolve = sessionStale();
+		if (staleAfterResolve != null) return staleAfterResolve;
 		if (channel == null || typeof channel.send !== 'function') {
-			return {ok: false, error: 'そのチャンネルには投稿できません（テキストチャンネルと権限を確認してください）。'};
+			return {ok: false, error: discordMissingPermissionText(['ViewChannel', 'SendMessages'], 'そのチャンネルには投稿できません。')};
 		}
 		const accessError = await channelAccessError(active, channel);
+		const staleAfterAccess = sessionStale();
+		if (staleAfterAccess != null) return staleAfterAccess;
 		if (accessError != null) return {ok: false, error: accessError};
-		lastMessageAt = now;
+		// SendMessages on this channel (overwrites): unknown
+		// fails closed with the permission named, like hidden.
+		if (channel.guildId != null) {
+			const guild = await fetchGuild(active, channel.guildId).catch(() => null);
+			if (guild == null) {
+				return {ok: false, error: 'チャンネルのサーバーを確認できないため投稿できません。一覧を更新してください。'};
+			}
+			await ensureBotGuildMember(active, guild);
+			const sendState = discordChannelPermissionState(guild, channel, 'SendMessages');
+			if (sendState === 'unknown') {
+				return {
+					ok: false,
+					error: 'Botの「メッセージを送信」権限を判定できないため投稿できません。一覧を更新するか、ログインし直してください。Discord側でBotのロール／チャンネルの権限上書きも確認してください。',
+				};
+			}
+			if (sendState === 'missing') {
+				return {ok: false, error: discordMissingPermissionText(['SendMessages'], 'そのチャンネルには投稿できません。')};
+			}
+		}
+		const staleBeforeSend = sessionStale();
+		if (staleBeforeSend != null) return staleBeforeSend;
+		lastMessageAt = Date.now();
 		const sent = await channel.send(content);
+		const staleAfterSend = sessionStale();
+		if (staleAfterSend != null) return staleAfterSend;
 		lastError = null;
 		discordCache.invalidate(`messages:${channelId}:`);
 		return {ok: true, data: {messageId: sent.id}};
@@ -2860,19 +3882,59 @@ export async function sendDiscordMessage(
 async function listDiscordMessagesUncached(
 	channelId: unknown,
 	limit: unknown,
-): Promise<DiscordActionResult<Array<DiscordMessageInfo>>> {
+): Promise<DiscordHistoryLoadResult> {
 	const active = requireClient<Array<DiscordMessageInfo>>();
 	if (!('guilds' in active)) return active;
-	if (!isSnowflake(channelId)) return {ok: false, error: 'テキストチャンネルを選択してください。'};
+	const dmTarget = parseDiscordDmHistoryTarget(channelId);
+	if (!isSnowflake(channelId) && dmTarget == null) return {ok: false, error: 'テキストチャンネルを選択してください。'};
 	const capped = normalizeDiscordMessageLimit(limit);
+	// Session discard: if disconnect/token-replace swapped the
+	// client while this load was queued or awaiting, do not issue
+	// the next REST step against the destroyed session. The one
+	// already-issued fetch cannot be aborted (no AbortSignal in
+	// discord.js); the gate zombie-counts and discards it.
+	const sessionStale = (): DiscordHistoryLoadResult | null =>
+		client !== active
+			? {ok: false, error: 'Discord接続が終了したため履歴の取得を取り消しました（直近20件）。ログイン後に再取得してください。'}
+			: null;
 	try {
-		const channel = await resolveChannel(active, channelId);
-		if (channel == null || channel.messages == null) {
-			return {ok: false, error: 'そのチャンネルの履歴は読めません（権限を確認してください）。'};
+		// DM history: resolve the DM channel through shared-guild
+		// membership instead of rejecting DM channels outright, so
+		// an opened DM shows its latest 20 like any channel.
+		let channel: ChannelLike | null;
+		if (dmTarget != null) {
+			const resolved = await resolveDiscordDmChannel(active, dmTarget.guildId, dmTarget.userId);
+			if ('error' in resolved) return {ok: false, error: resolved.error};
+			channel = resolved;
+		} else {
+			channel = await resolveChannel(active, channelId as string);
 		}
-		const accessError = await channelAccessError(active, channel);
+		const staleAfterResolve = sessionStale();
+		if (staleAfterResolve != null) return staleAfterResolve;
+		if (channel == null || channel.messages == null) {
+			return {ok: false, error: discordMissingPermissionText(['ViewChannel', 'ReadMessageHistory'], '履歴を読めません。')};
+		}
+		const accessError = dmTarget != null ? null : await channelAccessError(active, channel);
+		const staleAfterAccess = sessionStale();
+		if (staleAfterAccess != null) return staleAfterAccess;
 		if (accessError != null) return {ok: false, error: accessError};
+		// Name a missing history permission up front (channelAccessError
+		// only proved the channel is not hidden/DM). Guild lookup is
+		// cache-first here; a failure fails open to the REST verdict.
+		if (channel.guildId != null) {
+			const guild = await fetchGuild(active, channel.guildId).catch(() => null);
+			if (guild == null) {
+				return {ok: false, error: 'チャンネルのサーバーを確認できないため履歴を読めません。一覧を更新して再取得してください。'};
+			}
+			await ensureBotGuildMember(active, guild);
+			const permissionError = discordHistoryPermissionError(guild, channel);
+			if (permissionError != null) return {ok: false, error: permissionError};
+		}
+		const staleBeforeFetch = sessionStale();
+		if (staleBeforeFetch != null) return staleBeforeFetch;
 		const fetched = (await channel.messages.fetch({limit: capped})) as CollectionLike<MessageLike>;
+		const staleAfterFetch = sessionStale();
+		if (staleAfterFetch != null) return staleAfterFetch;
 		const messages = [...fetched.values()].map((message) => ({
 			edited: message.editedAt != null,
 			replyTo: message.reference?.messageId != null
@@ -2896,7 +3958,25 @@ async function listDiscordMessagesUncached(
 		messages.reverse();
 		return {ok: true, data: messages};
 	} catch (error) {
-		return fail(error);
+		// A REST-layer failure (rate limit, network, 5xx) backs off
+		// the next actual start; local/permission failures above
+		// return untagged and never delay a fixed-cause retry. A
+		// 429 additionally carries its retry_after: the gate
+		// records it as a hard not-before (explicit fetch queues
+		// through it or is answered with the wait named), and the
+		// renderer floors its quiet backoff at it.
+		const rateLimit = discordRateLimitInfo(error);
+		if (rateLimit != null) {
+			lastError = discordHistoryRateLimitError(rateLimit.retryAfterMs);
+			logger.warn('Discord history rate limited', {retryAfterMs: rateLimit.retryAfterMs, global: rateLimit.global});
+			return {
+				ok: false,
+				error: lastError,
+				transientFailure: true,
+				retryAfterMs: rateLimit.retryAfterMs,
+			};
+		}
+		return {...fail<Array<DiscordMessageInfo>>(error), transientFailure: true};
 	}
 }
 
@@ -2954,6 +4034,57 @@ async function fetchGuild(active: ClientLike, guildId: string): Promise<GuildLik
 	return (await active.guilds.fetch(guildId)) as GuildLike;
 }
 
+/** Resolve the Bot DM channel with a user, proving shared-guild
+ * membership first (the same rule as dm-send): the named guild's
+ * member, else a cached member of any joined guild, else a bounded
+ * REST member probe, else an already-open DM channel in cache.
+ * Never opens a DM with a user sharing no server with the Bot. */
+async function resolveDiscordDmChannel(
+	active: ClientLike,
+	guildId: string | null,
+	userId: string,
+): Promise<ChannelLike | {error: string}> {
+	const openFrom = async (member: MemberLike | null): Promise<ChannelLike | null> => {
+		if (member == null) return null;
+		try {
+			if (member.createDM != null) return await member.createDM();
+			if (member.user?.createDM != null) return await member.user.createDM();
+		} catch {
+			return null;
+		}
+		return null;
+	};
+	if (guildId != null) {
+		const guild = await fetchGuild(active, guildId).catch(() => null);
+		const channel = guild == null ? null : await openFrom(await fetchMember(guild, userId));
+		if (channel != null) return channel;
+		return {error: 'そのユーザーはこのサーバーのメンバーとして確認できません（Botと共通サーバーにいるユーザーのみ対象です）。'};
+	}
+	for (const guild of active.guilds.cache.values()) {
+		const cached = collectionGet(guild.members.cache, userId);
+		const channel = await openFrom(cached ?? null);
+		if (channel != null) return channel;
+	}
+	// Notification DM before any guild is opened: the author shares
+	// a server with the Bot, but the member may not be cached
+	// (GuildMembers intent off). Bounded REST probe to prove it.
+	let probed = 0;
+	for (const guild of active.guilds.cache.values()) {
+		if (probed >= 25) break;
+		probed += 1;
+		const channel = await openFrom(await fetchMember(guild, userId));
+		if (channel != null) return channel;
+	}
+	if (active.channels.cache != null) {
+		for (const channel of active.channels.cache.values()) {
+			if (channel.type === 1 && (channel.recipientId === userId || channel.recipient?.id === userId)) {
+				return channel;
+			}
+		}
+	}
+	return {error: '共通サーバーを確認できないためDM履歴を読めません。サーバーを選択してからDMを開いてください。'};
+}
+
 function botPermissions(guild: GuildLike): Array<string> {
 	return guild.members.me?.permissions?.toArray() ?? [];
 }
@@ -2967,12 +4098,22 @@ function missingPermission<T = Record<string, never>>(
 	if (me?.permissions == null) {
 		return {ok: false, error: 'Botの権限を取得できませんでした。ログインし直してください。'};
 	}
-	const channelPerms = channel?.permissionsFor?.(me) ?? null;
-	const granted = channelPerms != null ? channelPerms.has(permission) : me.permissions.has(permission);
-	if (granted || me.permissions.has('Administrator')) return null;
+	if (me.permissions.has('Administrator')) return null;
+	if (channel != null) {
+		const state = discordChannelPermissionState(guild, channel, permission);
+		if (state === 'granted') return null;
+		if (state === 'unknown') {
+			return {
+				ok: false,
+				error: `Botの権限を判定できないため実行できません。一覧を更新するか、ログインし直してください。Discord側でBotのロール／チャンネルの権限上書きに権限「${DISCORD_PERMISSION_LABELS_JA[permission]}」があるか確認してください。`,
+			};
+		}
+		return {ok: false, error: discordMissingPermissionText([permission])};
+	}
+	if (me.permissions.has(permission)) return null;
 	return {
 		ok: false,
-		error: `権限「${DISCORD_PERMISSION_LABELS_JA[permission]}」がありません。Discord側でBotのロールに権限を足してください。`,
+		error: discordMissingPermissionText([permission]),
 	};
 }
 
@@ -3019,25 +4160,28 @@ async function getDiscordGuildOverviewUncached(
 		const visibleRefs = visibleChannelRefs(guild);
 		const refOf = (channelId: string | null | undefined) =>
 			(channelId != null ? visibleRefs.get(channelId) : undefined) ?? {channelId: null, channelName: null};
+		const notFetched = '未取得（概要を開くと取得）';
 		let webhooks: DiscordGuildOverview['webhooks'] = [];
-		let webhooksError: string | null = null;
+		let webhooksError: string | null = full ? null : notFetched;
 		let invites: DiscordGuildOverview['invites'] = [];
-		let invitesError: string | null = null;
+		let invitesError: string | null = full ? null : notFetched;
+		let eventsError: string | null = full ? null : notFetched;
 		if (full) {
 			const [eventsR, hooksR, invitesR] = await Promise.allSettled([
 				guild.scheduledEvents.fetch(),
 				guild.fetchWebhooks != null ? guild.fetchWebhooks() : Promise.reject(new Error('unavailable')),
 				guild.invites != null ? guild.invites.fetch() : Promise.reject(new Error('unavailable')),
 			]);
-			void eventsR;
+			if (eventsR.status === 'rejected') eventsError = 'イベント一覧を取得できませんでした（権限／取得失敗）。更新してください。';
 			if (hooksR.status === 'fulfilled') webhooks = [...hooksR.value.values()].map((hook) => ({id: hook.id, name: hook.name ?? 'ウェブフック', ...refOf(hook.channelId)}));
-			else webhooksError = 'ウェブフック一覧を読めません（「ウェブフックの管理」権限が必要です）。';
+			else webhooksError = discordMissingPermissionText(['ManageWebhooks'], 'ウェブフック一覧を読めません。');
 			if (invitesR.status === 'fulfilled') invites = [...invitesR.value.values()].map((invite) => ({code: invite.code, ...refOf(invite.channelId), uses: invite.uses ?? null, expiresAt: invite.expiresAt instanceof Date ? invite.expiresAt.toISOString() : null}));
-			else invitesError = '招待一覧を読めません（「サーバーの管理」権限が必要です）。';
+			else invitesError = discordMissingPermissionText(['ManageGuild'], '招待一覧を読めません。');
 		}
 		return {
 			ok: true,
 			data: {
+				full,
 				guildId: guild.id,
 				botPermissions: permissions,
 				capabilities: evaluateDiscordCapabilities(permissions),
@@ -3064,6 +4208,7 @@ async function getDiscordGuildOverviewUncached(
 					startsAt: event.scheduledStartAt instanceof Date ? event.scheduledStartAt.toISOString() : null,
 					...refOf(event.channelId),
 				})),
+				eventsError,
 				webhooks,
 				webhooksError,
 				invites,
@@ -3088,6 +4233,10 @@ export function setDiscordReceiving(enabled: unknown): DiscordActionResult<Disco
 		}
 	}
 	receiving = enabled === true;
+	if (receiving) {
+		resetReceivePlaybackProof();
+		receivedPcmBytes = 0;
+	}
 	if (!receiving) {
 		for (const stream of receiveStreams.values()) {
 			try { stream.destroy?.(); } catch { /* keep cleaning up */ }
@@ -3107,12 +4256,14 @@ export function setDiscordReceiving(enabled: unknown): DiscordActionResult<Disco
 		}
 		if (opusDecoderCtor == null) {
 			voiceError = '受信音声のデコーダ（opusscript）がビルドに含まれていないため、受信音声を再生できません。';
+			noteReceiveSinkFailure(voiceError);
 		}
 	}
 	return {ok: true, data: getDiscordBotState()};
 }
 
 export type DiscordBotAction =
+	| 'message-edit'
 	| 'message-delete'
 	| 'message-pin'
 	| 'message-unpin'
@@ -3145,6 +4296,24 @@ export async function performDiscordAction(
 	action: unknown,
 	rawPayload: unknown,
 ): Promise<DiscordActionResult<Record<string, unknown>>> {
+	// Message send (DM) and edit share the send deadline /
+	// generation / single-flight gate with channel sends.
+	if (action === 'dm-send' || action === 'message-edit') {
+		try {
+			return await discordMessageMutationGate.run(() =>
+				performDiscordActionInner(action, rawPayload),
+			);
+		} catch (error) {
+			return {ok: false, error: plainDiscordError(error)};
+		}
+	}
+	return performDiscordActionInner(action, rawPayload);
+}
+
+async function performDiscordActionInner(
+	action: unknown,
+	rawPayload: unknown,
+): Promise<DiscordActionResult<Record<string, unknown>>> {
 	const active = requireClient<Record<string, unknown>>();
 	if (!('guilds' in active)) return active;
 	const payload: Payload =
@@ -3153,13 +4322,30 @@ export async function performDiscordAction(
 	if (guildId == null) return {ok: false, error: 'サーバーを選択してください。'};
 	try {
 		const guild = await fetchGuild(active, guildId);
-		const channelId = payloadId(payload, 'channelId');
-		const channel = channelId != null ? await resolveChannel(active, channelId).catch(() => null) : null;
+		const rawChannelId = typeof payload.channelId === 'string' ? payload.channelId.trim() : null;
+		const dmChannelTarget =
+			rawChannelId != null && /^dm:\d{17,20}$/.test(rawChannelId)
+				? {guildId, userId: rawChannelId.slice(3)}
+				: parseDiscordDmHistoryTarget(rawChannelId);
+		const channelId = dmChannelTarget != null ? rawChannelId : payloadId(payload, 'channelId');
+		let channel: ChannelLike | null = null;
+		if (dmChannelTarget != null) {
+			const resolved = await resolveDiscordDmChannel(active, guildId, dmChannelTarget.userId);
+			if ('error' in resolved) return {ok: false, error: resolved.error};
+			channel = resolved;
+		} else if (channelId != null) {
+			channel = await resolveChannel(active, channelId).catch(() => null);
+		}
 		if (channel != null && discordChannelGuildMismatch(channel.guildId, guildId)) {
 			return {ok: false, error: 'そのチャンネルは選択中のサーバーのものではありません。一覧を更新してください。'};
 		}
-		if (channel != null && channel.guildId != null && !botCanViewChannel(guild, channel)) {
-			return {ok: false, error: 'そのチャンネルはBotに見えません（権限上書きを確認してください）。'};
+		if (channel != null && channel.guildId != null) {
+			await ensureBotGuildMember(active, guild);
+			const view = discordChannelPermissionState(guild, channel, 'ViewChannel');
+			if (view === 'unknown') return {ok: false, error: DISCORD_VIEW_UNKNOWN_ERROR};
+			if (view === 'missing') {
+				return {ok: false, error: discordMissingPermissionText(['ViewChannel'], 'そのチャンネルはBotに見えません。')};
+			}
 		}
 		const memberId = payloadId(payload, 'memberId') ?? payloadId(payload, 'userId');
 		const reason = payloadText(payload, 'reason', 400) ?? AUDIT_REASON;
@@ -3188,6 +4374,52 @@ export async function performDiscordAction(
 		};
 
 		switch (action as DiscordBotAction) {
+			case 'message-edit': {
+				// Bot's own messages only. ManageMessages never
+				// allows editing another user's message (Discord
+				// API rule); name that instead of a generic fail.
+				const content = typeof payload.content === 'string' ? payload.content : null;
+				if (content == null || content.trim() === '') {
+					return {ok: false, error: '編集後の本文を入力してください。'};
+				}
+				if (content.length > MAX_MESSAGE_LENGTH) {
+					return {ok: false, error: `メッセージは${MAX_MESSAGE_LENGTH}文字までです。`};
+				}
+				const now = Date.now();
+				if (now - lastMessageAt < SEND_MESSAGE_COOLDOWN_MS) {
+					return {ok: false, error: '送信間隔が短すぎます。少し待ってから再送してください（レート制限対策）。'};
+				}
+				const message = await fetchMessage();
+				if (!('id' in message)) return message;
+				const own = message.author?.id != null && message.author.id === active.user?.id;
+				if (!own) {
+					return {
+						ok: false,
+						error: '他者のメッセージは編集できません（Bot自身のメッセージのみ編集できます。権限があっても編集できません）。',
+					};
+				}
+				if (message.edit == null) return missingMethod('メッセージ編集');
+				if (client !== active) {
+					return {ok: false, error: 'Discord接続が終了したため編集を取り消しました。ログイン後に履歴を確認してください。'};
+				}
+				lastMessageAt = Date.now();
+				const edited = (await message.edit(content)) as MessageLike | null;
+				if (client !== active) {
+					return {
+						ok: false,
+						error: 'Discord接続が終了したため編集結果を確認できません。ログイン後に履歴を確認してください。',
+					};
+				}
+				if (channelId != null) discordCache.invalidate(channelId.startsWith('dm:') ? 'messages:dm:' : `messages:${channelId}:`);
+				return {
+					ok: true,
+					data: {
+						messageId: edited?.id ?? message.id,
+						content: typeof edited?.content === 'string' ? edited.content : content,
+						edited: true,
+					},
+				};
+			}
 			case 'message-delete':
 			case 'message-pin':
 			case 'message-unpin': {
@@ -3198,9 +4430,14 @@ export async function performDiscordAction(
 					// Since 2026-02-23 pinning needs PIN_MESSAGES (1<<51);
 					// ManageMessages alone no longer suffices (Discord
 					// change log 2025-11-24 permission split).
-					const denied = missingPermission(guild, 'PinMessages', channel);
-					if (denied) return denied;
+					if (dmChannelTarget == null) {
+						const denied = missingPermission(guild, 'PinMessages', channel);
+						if (denied) return denied;
+					}
 				} else if (!own) {
+					if (dmChannelTarget != null) {
+						return {ok: false, error: 'DMでは相手のメッセージを削除できません（自分のメッセージのみ削除できます）。'};
+					}
 					const denied = missingPermission(guild, 'ManageMessages', channel);
 					if (denied) return denied;
 				}
@@ -3214,13 +4451,15 @@ export async function performDiscordAction(
 					if (message.unpin == null) return missingMethod('ピン解除');
 					await message.unpin(reason);
 				}
-				if (channelId != null) discordCache.invalidate(`messages:${channelId}:`);
+				if (channelId != null) discordCache.invalidate(channelId.startsWith('dm:') ? 'messages:dm:' : `messages:${channelId}:`);
 				return {ok: true, data: {messageId: message.id}};
 			}
 			case 'message-react':
 			case 'message-unreact': {
-				const denied = missingPermission(guild, 'AddReactions', channel);
-				if (denied) return denied;
+				if (dmChannelTarget == null) {
+					const denied = missingPermission(guild, 'AddReactions', channel);
+					if (denied) return denied;
+				}
 				const message = await fetchMessage();
 				if (!('id' in message)) return message;
 				// Custom emoji: name:id from this guild only; unicode
@@ -3249,10 +4488,14 @@ export async function performDiscordAction(
 					}
 					await reaction.users.remove(active.user.id);
 				}
-				if (channelId != null) discordCache.invalidate(`messages:${channelId}:`);
+				if (channelId != null) discordCache.invalidate(channelId.startsWith('dm:') ? 'messages:dm:' : `messages:${channelId}:`);
 				return {ok: true, data: {messageId: message.id}};
 			}
 			case 'thread-create': {
+				if (dmChannelTarget != null) return {ok: false, error: 'DMではスレッドを作成できません。'};
+				if (channel != null && isDiscordForumChannelType(channel.type)) {
+					return {ok: false, error: 'フォーラム／メディアの投稿作成は未対応です（既存の投稿スレッドは開けます）。'};
+				}
 				const denied = missingPermission(guild, 'CreatePublicThreads', channel);
 				if (denied) return denied;
 				const name = payloadText(payload, 'name', 100);
@@ -3266,7 +4509,7 @@ export async function performDiscordAction(
 						return missingMethod('スレッド作成');
 					}
 					discordCache.invalidate(`channels:${guildId}`);
-					if (channelId != null) discordCache.invalidate(`messages:${channelId}:`);
+					if (channelId != null) discordCache.invalidate(channelId.startsWith('dm:') ? 'messages:dm:' : `messages:${channelId}:`);
 					return {ok: true, data: {threadId: thread.id, name}};
 				}
 				const target = needChannel();
@@ -3372,7 +4615,10 @@ export async function performDiscordAction(
 				}
 				const name = payloadText(payload, 'name', 100);
 				const topic = typeof payload.topic === 'string' ? payload.topic.slice(0, 1024) : null;
-				const applyTopic = topic != null && target.type === 0;
+				if (topic != null && target.type !== 0 && target.type !== 5) {
+					return {ok: false, error: 'このチャンネル種別にはトピックを設定できません。'};
+				}
+				const applyTopic = topic != null;
 				if (name == null && !applyTopic && slowmode == null) {
 					return {ok: false, error: '変更する項目（名前・トピック・低速モード）を指定してください。'};
 				}
@@ -3421,6 +4667,9 @@ export async function performDiscordAction(
 				return {ok: true, data: {code: invite.code, url: invite.url ?? `https://discord.gg/${invite.code}`}};
 			}
 			case 'webhook-create': {
+				if (channel != null && channel.type !== 0 && channel.type !== 5) {
+					return {ok: false, error: 'ウェブフックはテキスト／アナウンスチャンネルに作成してください。'};
+				}
 				const target = needChannel();
 				if (!('id' in target) || target.createWebhook == null) {
 					return {ok: false, error: 'ウェブフックを作れるテキストチャンネルを選択してください。'};
@@ -3488,19 +4737,31 @@ export async function performDiscordAction(
 				// No dedicated/temporary server or channel is created.
 				const member = await needMember();
 				if (!('id' in member)) return member;
+				if (typeof payload.content === 'string' && payload.content.length > MAX_MESSAGE_LENGTH) {
+					return {ok: false, error: `メッセージは${MAX_MESSAGE_LENGTH}文字までです。`};
+				}
 				const content = payloadText(payload, 'content', MAX_MESSAGE_LENGTH);
 				if (content == null) return {ok: false, error: 'DM本文を入力してください（2000文字まで）。'};
 				const now = Date.now();
 				if (now - lastMessageAt < SEND_MESSAGE_COOLDOWN_MS) {
 					return {ok: false, error: '送信間隔が短すぎます。少し待ってから再送してください（レート制限対策）。'};
 				}
-				lastMessageAt = now;
+				if (client !== active) {
+					return {ok: false, error: 'Discord接続が終了したためDM送信を取り消しました。ログイン後に再送してください。'};
+				}
+				lastMessageAt = Date.now();
 				try {
-					const sent =
-						member.send != null
-							? await member.send(content)
-							: await (await member.user?.createDM?.())?.send(content);
+					const sendDm: ((content: string) => Promise<{id: string}>) | undefined = member.send;
+					const dmChannel = sendDm ? null : await member.user?.createDM?.();
+					const sent = sendDm ? await sendDm(content) : await dmChannel?.send?.(content);
 					if (sent == null) throw new Error('DMチャンネルを開けませんでした。');
+					if (client !== active) {
+						return {
+							ok: false,
+							error: 'Discord接続が終了したためDM送信結果を確認できません。ログイン後に履歴を確認してから再送してください。',
+						};
+					}
+					discordCache.invalidate('messages:dm:');
 					return {ok: true, data: {messageId: sent.id, userId: member.id}};
 				} catch (error) {
 					return {
@@ -3525,6 +4786,19 @@ export function disconnectDiscordBot(): void {
 	memberIntentEnabled = false;
 	messageContentIntentEnabled = false;
 	loginInFlight = null;
+	recentNotifications.length = 0;
+	lastError = null;
+	voiceError = null;
+	botSelfMute = false;
+	botSelfDeaf = false;
+	botServerMute = false;
+	botServerDeaf = false;
+	botCanSpeak = true;
+	// History: queued loads are dropped without issuing REST,
+	// waiters get an explicit cancelled failure (never a silent
+	// empty), and a running fetch becomes a capped zombie whose
+	// late result is discarded instead of repopulating anything.
+	discordHistoryGate.abandonAll();
 	discordCache.invalidate();
 	memberRosterCache.invalidate();
 	leaveDiscordVoice();
