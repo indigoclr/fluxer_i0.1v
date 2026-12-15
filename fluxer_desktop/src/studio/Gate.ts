@@ -3,14 +3,13 @@
 /**
  * Main-process mirror of the renderer voice-send gate
  * (fluxer_app StudioSendPolicy). The two constants must move
- * together: Gate 3 wires the fixed / additional / Bus plugin
- * chains inside the minimal configuration (fixed + one
- * additional input + one stereo Bus) through Master OUT, so
- * the main process must not let saved Gate 4 state (Discord
- * send), Master inserts, or hidden extra tracks/buses reach
- * the engine or a destination while those controls are hidden.
+ * together: Gate 4 wires Discord voice send from the same
+ * Master OUT as the Fluxer send, inside the minimal
+ * configuration (fixed + one additional input + one stereo
+ * Bus). Master inserts and hidden extra tracks/buses must
+ * still not reach the engine or a destination.
  */
-export const VOICE_SEND_GATE = 3;
+export const VOICE_SEND_GATE = 4;
 
 export function isRoutingGateOpen(gate: number = VOICE_SEND_GATE): boolean {
 	return gate >= 2;
