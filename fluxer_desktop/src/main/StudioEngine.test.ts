@@ -335,13 +335,13 @@ describe('StudioEngine lifecycle (fake engine process)', () => {
 		return {engine, logPath};
 	}
 
-	function commands(logPath: string): Array<{type: string; slotId?: string; configureSequence?: number; profile?: StudioProfile}> {
+	function commands(logPath: string): Array<{type: string; slotId?: string; x?: number; y?: number; configureSequence?: number; profile?: StudioProfile}> {
 		try {
 			return fs
 				.readFileSync(logPath, 'utf8')
 				.split('\n')
 				.filter(Boolean)
-				.map((line) => JSON.parse(line) as {type: string; slotId?: string; configureSequence?: number; profile?: StudioProfile});
+				.map((line) => JSON.parse(line) as {type: string; slotId?: string; x?: number; y?: number; configureSequence?: number; profile?: StudioProfile});
 		} catch {
 			return [];
 		}
@@ -367,6 +367,19 @@ describe('StudioEngine lifecycle (fake engine process)', () => {
 		// Closing the editor releases the hold; idle shutdown follows.
 		engine.closeEditor('slot-1');
 		await waitFor(() => !engine.getStatus().running);
+	});
+
+	it('sends the saved per-slot editor position on open-editor', async () => {
+		const {engine, logPath} = makeEngine('ready-pcm');
+		const base = profileWithSlot();
+		const profile: StudioProfile = {
+			...base,
+			settings: {...base.settings, pluginEditorPositions: {'slot-1': {x: -120, y: 340}, other: {x: 1, y: 2}}},
+		};
+		expect(engine.openEditor('slot-1', profile).ok).toBe(true);
+		await waitFor(() => commands(logPath).some((command) => command.type === 'open-editor'));
+		const open = commands(logPath).find((command) => command.type === 'open-editor');
+		expect(open).toMatchObject({slotId: 'slot-1', x: -120, y: 340});
 	});
 
 	it('queues an editor open during shutdown and replays it after respawn', async () => {
