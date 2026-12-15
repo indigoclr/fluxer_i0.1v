@@ -1168,16 +1168,19 @@ class VoiceEngineV2AppScreenShareExecutionAdapter extends Store {
 		return geometryUpdate !== 'needs-capture-restart' && geometryUpdate !== 'failed';
 	}
 
-	setScreenShareAudioMuted(room: Room | null, muted: boolean): void {
+	setScreenShareAudioMuted(room: Room | null, muted: boolean): Promise<void> {
 		assert.equal(typeof muted, 'boolean');
 		const participant = room?.localParticipant;
-		if (!participant) return;
+		if (!participant) return Promise.resolve();
 		const publication = getPrimaryLocalScreenShareAudioPublication(participant);
-		if (!publication) return;
+		if (!publication) return Promise.resolve();
 		const operation = muted ? publication.mute() : publication.unmute();
-		operation.catch((error) => {
-			logger.warn('Failed to apply immediate screen share audio mute', {error, muted});
-		});
+		return operation.then(
+			() => undefined,
+			(error) => {
+				logger.warn('Failed to apply immediate screen share audio mute', {error, muted});
+			},
+		);
 	}
 
 	resetStreamTracking(): void {
