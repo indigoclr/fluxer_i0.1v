@@ -18,7 +18,9 @@ import * as ModalCommands from '@app/features/ui/commands/ModalCommands';
 import * as VoiceSettingsCommands from '@app/features/voice/commands/VoiceSettingsCommands';
 import {openDiscordModeSettings} from '@app/features/voice/components/discord/DiscordMode';
 import {MixerStripBank, MixerViewControls} from '@app/features/voice/components/mixer/ChannelStrip';
+import {unfreezeDisplayedInserts} from '@app/features/voice/components/mixer/MixerFreeze';
 import {
+	countExternalVst3Slots,
 	ensureMinimalMixerEntities,
 	selectMinimalMixer,
 	STEREO_BUS_DISPLAY_NAME,
@@ -50,7 +52,7 @@ import {useCallback, useEffect, useId, useRef, useState} from 'react';
  * greyed out), while displayed UI keeps its current appearance.
  * Gate 0 therefore shows standard audio/video/in-call settings,
  * the Discord entry, screen-share entry and low-spec controls;
- * mixer/routing/plugin/Master/manual-test surfaces return only
+ * mixer/routing/plugin/Master surfaces return only
  * at their wired gates. The mic test follows the actual send:
  * standard input in Gate 0, Master OUT from Gate 1.
  *
@@ -143,14 +145,12 @@ interface StudioSettings {
 	masterMuted: boolean;
 	masterSoloSafe: boolean;
 	voiceInputChannel?: 'left' | 'right' | 'stereo';
-	mixerNarrow: boolean;
 	mixerPeakHold: '3s' | 'infinite' | 'none';
 	mixerPanelHeightPx?: number;
 	mixerBottomCollapsed?: boolean;
-	mixerWideMeters?: boolean;
 	mixerFrozenInsertEnabled?: Record<string, boolean> | null;
-	/** Saved only: mixer presets abolished 2026-12-15, never displayed or wired. */
-	mixerPresets: Array<{name: string; stripsJson: string; mixerJson?: string}>;
+	// Saved legacy mixer display/preset data is preserved in
+	// the profile by the backend, never displayed or wired.
 	screenShareRegionEnabled: boolean;
 	screenShareRegionX: number;
 	screenShareRegionY: number;
@@ -345,19 +345,10 @@ interface FluxerStudioApi {
 // ---- Mixer initialization: minimal configuration only ----
 //
 // Mixer presets were abolished 2026-12-15 (deletion decision):
-// no preset UI, save, load or list. Saved mixerPresets data is
+// no preset UI, save, load or list. The saved preset data is
 // preserved untouched in the profile, neither displayed nor
 // wired. Initialization touches exactly the displayed minimal
 // configuration; hidden legacy state stays preserved.
-
-function displayedSlotIds(profile: StudioProfile): Array<string> {
-	const selection = selectMinimalMixer(profile);
-	return [
-		...profile.voiceFx.vst3Slots.map((slot) => slot.id),
-		...(selection.additionalStrip.inserts ?? []).map((slot) => slot.id),
-		...(selection.bus.inserts ?? []).map((slot) => slot.id),
-	];
-}
 
 /** Initialize only the displayed minimal configuration. */
 function resetMinimalMixer(next: StudioProfile): void {
@@ -393,21 +384,16 @@ function resetMinimalMixer(next: StudioProfile): void {
 		bus.inactive = false;
 	}
 	// Unfreeze the displayed chains only, restoring their
-	// saved enabled state; hidden freeze entries are kept.
-	const frozen = next.settings.mixerFrozenInsertEnabled;
-	if (frozen != null) {
-		const displayed = new Set(displayedSlotIds(next));
-		for (const slot of [
+	// saved enabled state; hidden freeze entries are kept
+	// (same MixerFreeze model as the mixer toggle).
+	next.settings.mixerFrozenInsertEnabled = unfreezeDisplayedInserts(
+		[
 			...next.voiceFx.vst3Slots,
 			...(selection.additionalStrip.inserts ?? []),
 			...(selection.bus.inserts ?? []),
-		]) {
-			const saved = frozen[slot.id];
-			if (typeof saved === 'boolean') slot.enabled = saved;
-		}
-		const rest = Object.fromEntries(Object.entries(frozen).filter(([slotId]) => !displayed.has(slotId)));
-		next.settings.mixerFrozenInsertEnabled = Object.keys(rest).length === 0 ? null : rest;
-	}
+		],
+		next.settings.mixerFrozenInsertEnabled,
+	);
 	next.voiceFx.bypassed = false;
 	for (const slot of [
 		...next.voiceFx.vst3Slots,
@@ -841,9 +827,6 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 	useEffect(() => () => {
 		if (!api) return;
 		void api.updateActivity({studioUiVisible: false, metersVisible: false, source: 'settings'}).catch(() => undefined);
-		// Test toggles must not outlive the settings tab: clear the manual
-		// test flags too, or the engine keeps running after close.
-		void api.updateActivity({inCall: false, liveSharing: false, discordSending: false, source: 'test'}).catch(() => undefined);
 	}, [api]);
 
 	const engineKeyRef = useRef('');
@@ -1165,7 +1148,6 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 			next.settings = {
 				...next.settings,
 				latencyCompensationMs: 0,
-				mixerNarrow: false,
 				mixerPeakHold: '3s',
 			};
 		}, true);
@@ -1207,7 +1189,7 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 				.toLowerCase()
 				.includes(query);
 		});
-	const vst3SlotCount = profile.voiceFx.vst3Slots.filter((slot) => slot.empty !== true).length;
+	const vst3SlotCount = countExternalVst3Slots(profile);
 	const pluginWarnAbove = mainQuality?.pluginWarnAbove ?? TIER_TABLE[displayedTier].pluginWarnAbove;
 	const onTierSelectionChange = (value: QualityTierSetting): void => {
 		// Selection only: main resolves caps/degrade from this + runtime
@@ -1273,7 +1255,7 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 					processingExtras={showPluginSettings && showMixerSettings ? <>
 				<Section id="studio-vst3" title="プラグイン読み込み">
 					<Note>
-						スキャン・読み込み管理のみ。編集はミキサー。
+						スキャン・読み込み管理。編集・開閉は音声チェック上の実ミキサーのスロットから（通話ミキサーと同一状態）。
 					</Note>
 					<div className={styles.scanCard} data-insert-kind="vst3">
 						<strong>VST3スキャン</strong>
@@ -1369,7 +1351,7 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 							プラグインポップアップを常に手前に表示
 						</label>
 					</div>
-					<Note>開閉・前面化はミキサーのスロットから。位置はスロット毎に保存。</Note>
+					<Note>位置はスロット毎に保存。</Note>
 					<Note>
 						{profile.vst3Blacklist?.length
 							? `ブラックリスト: ${profile.vst3Blacklist.join(', ')}`
@@ -1409,7 +1391,7 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 					</div>
 					{msg('mixer')}
 					<Note>全体バイパスは固定のみ（追加入力・{STEREO_BUS_DISPLAY_NAME}はスロット単位）。iGATEは追加・並替可。</Note>
-					<Note>フリーズ: 表示中のインサートを一括無効化。解除で元の状態へ。Master・非表示の旧構成は対象外。</Note>
+					<Note>フリーズ: トラック名（固定・追加入力・{STEREO_BUS_DISPLAY_NAME}）を右クリックで表示中のインサートを一括無効化。もう一度右クリックで元の状態へ。Master・非表示の旧構成は対象外。</Note>
 					<Check
 						label="固定トラックのインサートチェーン全体をバイパス"
 						checked={profile.voiceFx.bypassed}
@@ -1449,6 +1431,7 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 								<MixerViewControls profile={profile} onEdit={update} />
 							</div>
 							<MixerStripBank
+								popoverSurface="settings"
 								profile={profile}
 								levels={engine?.levels ?? null}
 								engineRunning={engine == null ? null : engine.running === true}
