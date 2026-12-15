@@ -122,7 +122,7 @@ export const studioIndex: Array<SearchableSettingDescriptor> = [
 		'studio-tracks',
 		'レイテンシ補正 ms',
 		['レイテンシ補正', 'latency', '補正', 'ms', 'ズレ'],
-		'全体のレイテンシ補正（エンジン実効）。',
+		'追加入力を遅らせて固定チェーンと揃える補正（Bus経路の時間差は表示のみ）。',
 	),
 	studioItem(
 		'studio-call-test',
