@@ -224,3 +224,32 @@ export async function flushDeferredProfileSave<P extends {revision?: number}>(
 	if (result.ok) announceProfileSaved(result.profile, source);
 	return result;
 }
+
+/**
+ * Clear the region-share flag after a share stops (geometry is
+ * preserved). A leftover flag would crop the next ordinary
+ * share started from another entry point. No-op when the flag
+ * is already off or the desktop bridge is absent.
+ */
+export async function clearScreenShareRegionFlag(): Promise<boolean> {
+	try {
+		const api = (
+			window as unknown as {
+				fluxerStudio?: StudioSaveApi & {getProfile?: () => Promise<unknown>};
+			}
+		).fluxerStudio;
+		if (api == null || typeof api.getProfile !== 'function') return false;
+		const raw = await api.getProfile();
+		const profile = ((raw as {profile?: unknown} | null)?.profile ?? raw) as
+			| (PlainRecord & {revision?: number; settings?: PlainRecord})
+			| null;
+		if (profile == null || typeof profile !== 'object') return false;
+		if (profile.settings?.screenShareRegionEnabled !== true) return true;
+		const next = structuredClone(profile);
+		next.settings = {...(next.settings ?? {}), screenShareRegionEnabled: false};
+		const result = await saveProfilePatch(api, profile, next, {source: 'region-clear'});
+		return result == null || result.ok;
+	} catch {
+		return false;
+	}
+}
