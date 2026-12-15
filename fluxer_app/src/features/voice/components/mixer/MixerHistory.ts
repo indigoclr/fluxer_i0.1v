@@ -112,13 +112,6 @@ export function insertSlotDisplayCount(occupied: number): number {
 	);
 }
 
-/** Send slots in banks of five (A-E, F-J, …) with one empty well
- *  after the occupied sends, counted per strip: one busy strip must
- *  not pad every other strip (or the master) with empty wells. */
-export function sendSlotDisplayCount(occupied: number): number {
-	return Math.max(10, Math.ceil((Math.max(0, occupied) + 1) / 5) * 5);
-}
-
 // ---------------------------------------------------------------------------
 // Mixer panel height limit: min(1600, 85vh, 100vh - 96px reserved).
 // The reserved strip keeps the drag handle + call bar reachable at any
