@@ -138,6 +138,7 @@ pub fn spawn_capture(
                 let _ = (kind, ring);
                 events(serde_json::json!({
                     "type": "error",
+                    "source": source_name,
                     "message": format!("capture '{source_name}' unsupported on this platform (Windows engine)"),
                 }));
                 while !stop_thread.load(Ordering::SeqCst) {
