@@ -1,17 +1,63 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import {describe, expect, it, vi} from 'vitest';
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import {afterEach, describe, expect, it, vi} from 'vitest';
 
-vi.mock('electron', () => ({app: {getAppMetrics: () => []}, BrowserWindow: class {}}));
+const mockState = vi.hoisted(() => ({
+	metrics: [] as Array<{type: string; sandboxed?: boolean}>,
+	proofWindows: [] as Array<{destroyed: boolean; options: unknown}>,
+	mainWindowCreated: null as ((window: unknown) => void) | null,
+	mainWindowReady: null as (() => void) | null,
+	rendererConfirmed: null as (() => void) | null,
+	appOnce: {} as Record<string, () => void>,
+}));
+
+vi.mock('electron', () => ({
+	app: {
+		getAppMetrics: () => mockState.metrics,
+		once: (event: string, listener: () => void) => {
+			mockState.appOnce[event] = listener;
+		},
+	},
+	BrowserWindow: class {
+		destroyed = false;
+		options: unknown;
+		webContents = {getOSProcessId: () => 4242};
+		constructor(options: unknown) {
+			this.options = options;
+			mockState.proofWindows.push(this);
+		}
+		loadURL(): Promise<void> {
+			return Promise.resolve();
+		}
+		isDestroyed(): boolean {
+			return this.destroyed;
+		}
+		destroy(): void {
+			this.destroyed = true;
+		}
+	},
+}));
 vi.mock('@electron/common/Logger', () => ({
 	createChildLogger: () => ({info: vi.fn(), warn: vi.fn(), error: vi.fn()}),
 }));
 vi.mock('@electron/main/ModuleBootHandoff', () => ({
-	observeRendererLaunchConfirmed: () => () => {},
-	onMainWindowReady: () => {},
+	observeRendererLaunchConfirmed: (listener: () => void) => {
+		mockState.rendererConfirmed = listener;
+		return () => {};
+	},
+	onMainWindowCreated: (listener: (window: unknown) => void) => {
+		mockState.mainWindowCreated = listener;
+	},
+	onMainWindowReady: (listener: () => void) => {
+		mockState.mainWindowReady = listener;
+	},
 }));
 
 import {
+	armStartupProof,
 	buildStartupProofPayload,
 	hasNoSandboxSwitch,
 	linuxSandboxProbeSatisfied,
@@ -136,5 +182,126 @@ describe('startup proof hops', () => {
 		expect(rendererSandboxedFromMetrics([{type: 'Tab'}])).toBe(false);
 		expect(rendererSandboxedFromMetrics([{type: 'Browser', sandboxed: true}])).toBe(false);
 		expect(rendererSandboxedFromMetrics([])).toBe(false);
+	});
+});
+
+describe('armStartupProof (Windows path)', () => {
+	const dirs: Array<string> = [];
+	const realPlatform = process.platform;
+
+	afterEach(() => {
+		vi.useRealTimers();
+		Object.defineProperty(process, 'platform', {value: realPlatform});
+		mockState.metrics = [];
+		mockState.proofWindows = [];
+		mockState.mainWindowCreated = null;
+		mockState.mainWindowReady = null;
+		mockState.rendererConfirmed = null;
+		mockState.appOnce = {};
+		for (const dir of dirs.splice(0)) fs.rmSync(dir, {recursive: true, force: true});
+	});
+
+	function proofFilePath(): string {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'startup-proof-'));
+		dirs.push(dir);
+		return path.join(dir, 'proof.json');
+	}
+
+	function fakeMainWindow(): {emitClosed: () => void} {
+		let closed: (() => void) | null = null;
+		const window = {
+			once: (event: string, listener: () => void) => {
+				if (event === 'closed') closed = listener;
+			},
+		};
+		mockState.mainWindowCreated?.(window);
+		return {emitClosed: () => closed?.()};
+	}
+
+	async function flushLoad(): Promise<void> {
+		await Promise.resolve();
+		await Promise.resolve();
+		await Promise.resolve();
+	}
+
+	it('does nothing on normal launch without the env opt-in', () => {
+		armStartupProof({});
+		armStartupProof({FLUXER_STARTUP_PROOF_FILE: ''});
+		expect(mockState.mainWindowCreated).toBeNull();
+		expect(mockState.mainWindowReady).toBeNull();
+		expect(mockState.rendererConfirmed).toBeNull();
+		expect(mockState.proofWindows).toEqual([]);
+	});
+
+	it('win32: slow cold start does not expire the sandbox-hop deadline', async () => {
+		Object.defineProperty(process, 'platform', {value: 'win32'});
+		vi.useFakeTimers();
+		vi.setSystemTime(new Date('2026-12-16T00:00:00.000Z'));
+		const proofFile = proofFilePath();
+		mockState.metrics = [
+			{type: 'Tab', sandboxed: false},
+			{type: 'Tab', sandboxed: true},
+		];
+		armStartupProof({FLUXER_STARTUP_PROOF_FILE: proofFile});
+		fakeMainWindow();
+		// 60s of startup (AV scan / splash) before the hops land: the
+		// 20s deadline must run from ready+confirmed, not arm time.
+		vi.advanceTimersByTime(60_000);
+		mockState.mainWindowReady?.();
+		mockState.rendererConfirmed?.();
+		await flushLoad();
+		const payload = JSON.parse(fs.readFileSync(proofFile, 'utf8')) as Record<string, unknown>;
+		expect(payload).toMatchObject({
+			proof: 'fluxer-startup-proof/v1',
+			proofRenderer: true,
+			rendererSandboxed: true,
+			noSandboxSwitch: false,
+			platform: 'win32',
+		});
+		expect(mockState.proofWindows).toHaveLength(1);
+		expect(mockState.proofWindows[0]?.destroyed).toBe(true);
+	});
+
+	it('win32: main window close destroys the proof window and stops polling', async () => {
+		Object.defineProperty(process, 'platform', {value: 'win32'});
+		vi.useFakeTimers();
+		const proofFile = proofFilePath();
+		mockState.metrics = [{type: 'Tab', sandboxed: false}];
+		armStartupProof({FLUXER_STARTUP_PROOF_FILE: proofFile});
+		const main = fakeMainWindow();
+		mockState.mainWindowReady?.();
+		mockState.rendererConfirmed?.();
+		await flushLoad();
+		expect(mockState.proofWindows).toHaveLength(1);
+		expect(mockState.proofWindows[0]?.destroyed).toBe(false);
+		main.emitClosed();
+		expect(mockState.proofWindows[0]?.destroyed).toBe(true);
+		// Even if sandbox evidence appears later, no proof is written
+		// and no new proof window keeps the app alive.
+		mockState.metrics = [{type: 'Tab', sandboxed: true}];
+		mockState.rendererConfirmed?.();
+		vi.advanceTimersByTime(30_000);
+		await flushLoad();
+		expect(mockState.proofWindows).toHaveLength(1);
+		expect(fs.existsSync(proofFile)).toBe(false);
+	});
+
+	it('win32: a transient proof-file write failure retries until the deadline', async () => {
+		Object.defineProperty(process, 'platform', {value: 'win32'});
+		vi.useFakeTimers();
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'startup-proof-'));
+		dirs.push(dir);
+		const proofFile = path.join(dir, 'late', 'proof.json');
+		mockState.metrics = [{type: 'Tab', sandboxed: true}];
+		armStartupProof({FLUXER_STARTUP_PROOF_FILE: proofFile});
+		fakeMainWindow();
+		mockState.mainWindowReady?.();
+		mockState.rendererConfirmed?.();
+		await flushLoad();
+		expect(fs.existsSync(proofFile)).toBe(false);
+		fs.mkdirSync(path.dirname(proofFile), {recursive: true});
+		await vi.advanceTimersByTimeAsync(300);
+		expect(fs.existsSync(proofFile)).toBe(true);
+		expect(mockState.proofWindows[0]?.destroyed).toBe(true);
 	});
 });
