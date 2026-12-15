@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-import {describe, expect, it} from 'vitest';
+import {describe, expect, it, vi} from 'vitest';
 import {
 	getStudioVoiceSendState,
 	isStandardVoiceSendActive,
@@ -85,5 +85,30 @@ describe('Gate 1 Master lifecycle', () => {
 		notifyStudioRoomDisconnected();
 		expect(getStudioVoiceSendState().mode).toBe('inactive');
 		expect(isStandardVoiceSendActive()).toBe(false);
+	});
+});
+
+describe('batch A: hung initial getState', () => {
+	it('times out into explicit unavailable no-send', async () => {
+		vi.useFakeTimers();
+		try {
+			(globalThis as Record<string, unknown>).window = {
+				fluxerStudioPcm: {
+					getState: () => new Promise(() => undefined),
+					onState: () => () => undefined,
+				},
+			};
+			notifyStudioRoomConnected({} as never);
+			await vi.advanceTimersByTimeAsync(5_000);
+			expect(getStudioVoiceSendState()).toEqual({
+				mode: 'unavailable',
+				reason: 'bridge-state-timeout',
+			});
+			expect(isStandardVoiceSendActive()).toBe(false);
+		} finally {
+			notifyStudioRoomDisconnected();
+			delete (globalThis as Record<string, unknown>).window;
+			vi.useRealTimers();
+		}
 	});
 });
