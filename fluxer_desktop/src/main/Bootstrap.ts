@@ -56,6 +56,7 @@ import {
 	type SplashStatus,
 	setSplashState,
 } from '@electron/main/SplashWindow';
+import {armStartupProof} from '@electron/main/StartupProof';
 import {createWindow, getMainWindow} from '@electron/main/Window';
 import {repairWindowsShortcuts} from '@electron/main/WindowsShortcuts';
 import {app, clipboard, dialog, shell} from 'electron';
@@ -71,6 +72,7 @@ if (process.platform === 'win32') {
 }
 
 armOpenUrlForwarding();
+armStartupProof();
 
 const MAIN_PROCESS_ENTRY_URL = new URL(`./${__FLUXER_MAIN_APP_OUTPUT_FILE__}`, import.meta.url).href;
 
