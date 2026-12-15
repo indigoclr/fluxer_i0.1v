@@ -832,8 +832,13 @@ impl BuiltinCompressor {
         let knee_floor_level = db_to_gain(p.threshold_db - p.knee_db.abs() / 2.0);
         // Exact-silence block: advance detector/GR/makeup state
         // analytically instead of per frame. Output stays zero;
-        // state evolution matches the per-frame recurrence.
-        if interleaved_stereo.iter().all(|sample| *sample == 0.0) {
+        // state evolution matches the per-frame recurrence. In RMS
+        // mode a residual mean-square still above the knee would
+        // keep producing gain reduction on the normal path, so
+        // that state must not take this shortcut.
+        if interleaved_stereo.iter().all(|sample| *sample == 0.0)
+            && (!p.rms || self.rms_mean_square.sqrt() <= knee_floor_level)
+        {
             let frames = (interleaved_stereo.len() / 2) as i32;
             self.rms_mean_square = flush_denormal(
                 self.rms_mean_square * (1.0 - rms_coeff).powi(frames),
@@ -968,9 +973,15 @@ impl BuiltinGate {
         let open_level = db_to_gain(p.threshold_db);
         let hold_level = db_to_gain(p.threshold_db - GATE_HYSTERESIS_DB);
         // Exact-silence block while closed and settled at the
-        // range floor: only the detector envelope decays.
+        // range floor: only the detector envelope decays. The
+        // envelope must already be below the open threshold:
+        // a decaying envelope still at/above it would OPEN the
+        // gate on the normal path (hold + attack toward 0 dB)
+        // even with silent input, so that state is not a
+        // shortcut candidate.
         if !self.open
             && self.gain_db == p.range_db
+            && self.envelope < open_level
             && interleaved_stereo.iter().all(|sample| *sample == 0.0)
         {
             let frames = (interleaved_stereo.len() / 2) as i32;
@@ -2705,5 +2716,109 @@ mod tests {
             assert!(buf.iter().all(|s| s.is_finite() && s.abs() <= 1.5), "{kind:?} swing");
             assert!(processor.gain_reduction_db().is_finite());
         }
+    }
+
+    #[test]
+    fn gate_silence_fast_path_matches_normal_path_state() {
+        // Regression: a closed, settled gate whose detector
+        // envelope is still at/above the open threshold must
+        // OPEN on silent input (normal path), not stay closed
+        // via the exact-silence shortcut.
+        let params = GateParams::default();
+        let mut gate = BuiltinGate::new(params);
+        gate.envelope = db_to_gain(params.threshold_db) * 2.0;
+        let mut silence = vec![0.0f32; 240 * 2];
+        gate.process(&mut silence);
+        assert!(silence.iter().all(|sample| *sample == 0.0));
+        assert!(gate.open, "residual envelope above threshold opens the gate");
+        assert!(gate.gain_db > params.range_db, "attack toward 0 dB, gain={}", gate.gain_db);
+        assert!(gate.hold_frames_remaining > 0);
+
+        // Eligible shortcut state (envelope below threshold):
+        // one silent block and the same frames one at a time
+        // land on the same output and state.
+        let make = || {
+            let mut gate = BuiltinGate::new(params);
+            gate.envelope = db_to_gain(params.threshold_db) * 0.5;
+            gate.clip_hold_frames = 100;
+            gate
+        };
+        let mut block_gate = make();
+        let mut block = vec![0.0f32; 240 * 2];
+        block_gate.process(&mut block);
+        let mut frame_gate = make();
+        for _ in 0..240 {
+            let mut frame = [0.0f32, 0.0];
+            frame_gate.process(&mut frame);
+            assert_eq!(frame, [0.0, 0.0]);
+        }
+        assert!(block.iter().all(|sample| *sample == 0.0));
+        assert_eq!(block_gate.open, frame_gate.open);
+        assert_eq!(block_gate.gain_db, frame_gate.gain_db);
+        assert_eq!(block_gate.hold_frames_remaining, frame_gate.hold_frames_remaining);
+        assert_eq!(block_gate.clip_hold_frames, frame_gate.clip_hold_frames);
+        assert!(
+            (block_gate.envelope - frame_gate.envelope).abs() <= frame_gate.envelope * 1e-5,
+            "envelope block={} frame={}",
+            block_gate.envelope,
+            frame_gate.envelope
+        );
+    }
+
+    #[test]
+    fn compressor_silence_fast_path_matches_normal_path_state() {
+        // RMS residual above the knee: silent input still
+        // produces gain reduction on the normal path; the
+        // shortcut must not decay GR straight to zero.
+        let params = CompressorParams { rms: true, ..Default::default() };
+        let make = || {
+            let mut comp = BuiltinCompressor::new(params);
+            comp.rms_mean_square = 0.25; // -6 dBFS RMS, above threshold
+            comp.gain_reduction_db = -2.0;
+            comp
+        };
+        let mut block_comp = make();
+        let mut block = vec![0.0f32; 240 * 2];
+        block_comp.process(&mut block);
+        assert!(block.iter().all(|sample| *sample == 0.0));
+        assert!(
+            block_comp.gain_reduction_db < -2.0,
+            "GR keeps attacking on residual RMS, gr={}",
+            block_comp.gain_reduction_db
+        );
+        let mut frame_comp = make();
+        for _ in 0..240 {
+            let mut frame = [0.0f32, 0.0];
+            frame_comp.process(&mut frame);
+        }
+        assert!(
+            (block_comp.gain_reduction_db - frame_comp.gain_reduction_db).abs() < 1e-4,
+            "gr block={} frame={}",
+            block_comp.gain_reduction_db,
+            frame_comp.gain_reduction_db
+        );
+        assert!(
+            (block_comp.rms_mean_square - frame_comp.rms_mean_square).abs()
+                <= frame_comp.rms_mean_square * 1e-5
+        );
+
+        // Below-knee residual: shortcut and per-frame agree.
+        let make_quiet = || {
+            let mut comp = BuiltinCompressor::new(params);
+            comp.rms_mean_square = 1e-8;
+            comp.gain_reduction_db = -6.0;
+            comp.clip_hold_frames = 50;
+            comp
+        };
+        let mut block_comp = make_quiet();
+        let mut block = vec![0.0f32; 240 * 2];
+        block_comp.process(&mut block);
+        let mut frame_comp = make_quiet();
+        for _ in 0..240 {
+            let mut frame = [0.0f32, 0.0];
+            frame_comp.process(&mut frame);
+        }
+        assert!((block_comp.gain_reduction_db - frame_comp.gain_reduction_db).abs() < 1e-4);
+        assert_eq!(block_comp.clip_hold_frames, frame_comp.clip_hold_frames);
     }
 }
