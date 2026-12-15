@@ -162,7 +162,7 @@ describe('caps warn and clamp consistently', () => {
 	});
 });
 
-describe('insert slot ids unique across voice + master', () => {
+describe('insert slot ids unique across all chains', () => {
 	it('duplicate master id is renamed, both slots preserved', () => {
 		const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
 		try {
@@ -178,6 +178,39 @@ describe('insert slot ids unique across voice + master', () => {
 			const ids = ['x', ...(migrated.masterInserts?.map((s) => s.id) ?? [])];
 			expect(new Set(ids).size).toBe(3);
 			expect(migrated.masterInserts).toHaveLength(2);
+		} finally {
+			warn.mockRestore();
+		}
+	});
+
+	it('additional/Bus inserts migrate, clamp to 16 and uniquify', () => {
+		const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+		try {
+			const slot = (id: string) => ({
+				id, name: 'Plug', enabled: true, bypassed: false,
+				classId: 'abc', path: 'C:/p.vst3', stateBase64: null,
+			});
+			const migrated = migrateStudioProfile(rawProfile((raw) => {
+				raw.voiceFx.vst3Slots = [slot('x')];
+				raw.strips = [
+					{sourceId: 'voice-mic', gainDb: 0, muted: false, solo: false, pan: 0},
+					{
+						sourceId: 'input-1', gainDb: 0, muted: false, solo: false, pan: 0,
+						inserts: [slot('x'), ...Array.from({length: 20}, (_, i) => slot(`i${i}`))],
+					},
+				];
+				raw.buses = [{
+					id: 'bus-1', name: 'Bus1', gainDb: 0, muted: false, solo: false, pan: 0,
+					inserts: [slot('x')],
+				}];
+			}));
+			expect(migrated.strips[1]?.inserts).toHaveLength(16);
+			const ids = [
+				'x',
+				...(migrated.strips[1]?.inserts?.map((slot) => slot.id) ?? []),
+				...(migrated.buses[0]?.inserts?.map((slot) => slot.id) ?? []),
+			];
+			expect(new Set(ids).size).toBe(ids.length);
 		} finally {
 			warn.mockRestore();
 		}
