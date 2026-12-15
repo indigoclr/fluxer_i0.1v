@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import {describe, expect, it} from 'vitest';
 import {
+	discordReceiveReportDue,
+	discordReceiveSinkFrameCount,
 	isLocalPlaybackDeafened,
+	noteDiscordReceiveSinkChunk,
 	isMicTestMonitorActive,
 	localPlaybackGain,
 	setMicTestMonitorActive,
@@ -51,5 +54,64 @@ describe('local playback deafen (Discord receive / Monitor / mic test)', () => {
 		// Extra release never goes negative / stuck.
 		setMicTestMonitorActive(false);
 		expect(isMicTestMonitorActive()).toBe(false);
+	});
+});
+
+describe('Discord receive sink proof reporting', () => {
+	it('reports are throttled except forced/error/state-change', () => {
+		expect(discordReceiveReportDue(1000, 1200, false)).toBe(false);
+		expect(discordReceiveReportDue(1000, 1500, false)).toBe(true);
+		expect(discordReceiveReportDue(1000, 1001, true)).toBe(true);
+	});
+	it('sink chunks count 20 ms frames (catch-up chunk counts each frame)', () => {
+		const before = discordReceiveSinkFrameCount();
+		noteDiscordReceiveSinkChunk(new Float32Array(960 * 2), 'running');
+		noteDiscordReceiveSinkChunk(new Float32Array(960 * 2 * 9), 'running');
+		expect(discordReceiveSinkFrameCount()).toBe(before + 10);
+	});
+});
+
+describe('Monitor playback proof (Master OUT return)', () => {
+	const base = {
+		wanted: true,
+		micTestActive: false,
+		frameAgeMs: 10,
+		contextState: 'running',
+		renderedAgeMs: 100,
+		provingAgeMs: 500,
+		episodeAgeMs: 500,
+	};
+	it('playing only with fresh frames, running context and rendering', async () => {
+		const {evaluateStudioMonitorProof} = await import('./StudioLocalMonitor');
+		expect(evaluateStudioMonitorProof(base)).toEqual({
+			mode: 'playing',
+			reason: 'monitor-playing',
+		});
+		expect(evaluateStudioMonitorProof({...base, frameAgeMs: 1_501})).toEqual({
+			mode: 'stalled',
+			reason: 'monitor-pcm-stopped',
+		});
+		expect(
+			evaluateStudioMonitorProof({
+				...base,
+				contextState: 'suspended',
+				provingAgeMs: 2_501,
+			}),
+		).toEqual({mode: 'failed', reason: 'monitor-context-not-running'});
+		expect(evaluateStudioMonitorProof({...base, renderedAgeMs: 3_001})).toEqual({
+			mode: 'stalled',
+			reason: 'monitor-render-stopped',
+		});
+		expect(
+			evaluateStudioMonitorProof({...base, frameAgeMs: null, provingAgeMs: 2_501}),
+		).toEqual({mode: 'failed', reason: 'monitor-pcm-timeout'});
+	});
+	it('mic-test suppression and off are named, not failures; recovery plays', async () => {
+		const {evaluateStudioMonitorProof} = await import('./StudioLocalMonitor');
+		expect(evaluateStudioMonitorProof({...base, micTestActive: true}).mode).toBe(
+			'suppressed',
+		);
+		expect(evaluateStudioMonitorProof({...base, wanted: false}).mode).toBe('inactive');
+		expect(evaluateStudioMonitorProof(base).mode).toBe('playing');
 	});
 });
