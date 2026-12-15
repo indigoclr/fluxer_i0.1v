@@ -12,6 +12,7 @@
  * or plugin licence must never be written into the profile as plain text.
  */
 
+import {STEREO_BUS_DISPLAY_NAME} from '@fluxer/desktop_ipc/src/DesktopLabels';
 import type {QualityTier} from '@electron/studio/QualityTier';
 
 export const STUDIO_PROFILE_VERSION = 1;
@@ -879,7 +880,9 @@ export function defaultStudioProfile(): StudioProfile {
 	};
 	const buses: Array<StereoBus> = Array.from({length: 6}, (_, index) => ({
 		id: `bus-${index + 1}`,
-		name: `Bus${index + 1}`,
+		// The displayed stereo Bus takes the shared display name;
+		// the remaining saved buses are hidden legacy state.
+		name: index === 0 ? STEREO_BUS_DISPLAY_NAME : `Bus${index + 1}`,
 		gainDb: 0,
 		muted: false,
 		solo: false,
