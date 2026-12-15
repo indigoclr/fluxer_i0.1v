@@ -193,21 +193,28 @@ describe('activity power management', () => {
 		agg.update({source: 'mixer', studioUiVisible: true});
 		expect(agg.update({source: 'mixer', studioUiVisible: false}).inCall).toBe(true);
 		expect(agg.state.studioUiVisible).toBe(false);
-		// Manual test toggle off does not end the real call either.
+		// The deleted manual call-test source is unknown now:
+		// it neither ends nor starts the real call.
 		expect(agg.update({source: 'test', inCall: false}).inCall).toBe(true);
 		// Leaving the channel clears only the voice flag.
 		expect(agg.update({source: 'voice', inCall: false}).inCall).toBe(false);
 	});
 
-	it('manual test and monitor visibility are independent per surface', () => {
+	it('monitor visibility is independent per surface; deleted test source is ignored', () => {
 		const agg = new ActivityAggregator();
-		agg.update({source: 'test', inCall: true});
+		// No manual test toggles exist anymore: 'test' cannot
+		// put the aggregator in a call by itself.
+		expect(agg.update({source: 'test', inCall: true, liveSharing: true, discordSending: true})).toMatchObject({
+			inCall: false,
+			liveSharing: false,
+			discordSending: false,
+		});
+		agg.update({source: 'voice', inCall: true});
 		agg.update({source: 'settings', studioUiVisible: true});
 		agg.update({source: 'mixer', studioUiVisible: true});
 		// Settings closes while mixer stays open: still visible.
 		expect(agg.update({source: 'settings', studioUiVisible: false}).studioUiVisible).toBe(true);
-		// Voice disconnect does not clear the manual test call.
-		expect(agg.update({source: 'voice', inCall: false}).inCall).toBe(true);
+		expect(agg.update({source: 'voice', inCall: false}).inCall).toBe(false);
 		expect(agg.reset()).toEqual(IDLE_ACTIVITY);
 	});
 
@@ -274,6 +281,7 @@ describe('48kHz resampling policy', () => {
 
 import {
 	discordHierarchyAllows,
+	discordMissingPermissionText,
 	discordBasicInvitePermissions,
 	DISCORD_BASIC_INVITE_PERMISSIONS,
 	DISCORD_CAPABILITY_MATRIX,
@@ -331,6 +339,14 @@ describe('Discord Bot capabilities', () => {
 		expect(noSpeak.find((cap) => cap.id === 'voice-join-send')?.available).toBe(false);
 		expect(noSpeak.find((cap) => cap.id === 'voice-join-send')?.reasonJa).toContain('発言');
 		expect(noSpeak.find((cap) => cap.id === 'voice-receive')?.available).toBe(true);
+	});
+
+	it('missing-permission wording is one sentence on every surface', () => {
+		expect(discordMissingPermissionText(['ReadMessageHistory'], '履歴を読めません。')).toBe(
+			'履歴を読めません。Botに権限「メッセージ履歴を読む」がありません。Discord側でBotのロール／チャンネルの権限上書きに権限を足してください。',
+		);
+		const kick = evaluateDiscordCapabilities([]).find((cap) => cap.id === 'kick');
+		expect(kick?.reasonJa).toBe(discordMissingPermissionText(['KickMembers']));
 	});
 
 	it('hierarchy guard blocks owner, self and equal/higher roles', () => {
