@@ -43,30 +43,29 @@ export const MAX_PLUGIN_STATE_BASE64_CHARS = 16 * 1024 * 1024;
 export type StudioSourceKind =
 	'voice-mic' | 'mixer-input' | 'display' | 'window' | 'application-audio' | 'system-audio' | 'camera' | 'microphone';
 
-/** Routing labels an Out route can carry into the one internal
- * master instance (Voice/Live labels sum before processing and
- * split after; Monitor is the cue label). Discord is not a
- * label: it always receives the whole Master OUT. */
-export type MasterDestinationId = 'fluxer-voice' | 'fluxer-live' | 'local-monitor';
-/** Derived/legacy destination ids (discord-bot = Master OUT). */
-export type StudioDestinationId = MasterDestinationId | 'discord-bot';
+/**
+ * The one transmitted routing destination is Master (a route to
+ * MASTER_IN_ID with no masterDestination). The only label a
+ * MasterIN route may carry is the local Monitor cue: a send, not
+ * an OUT system, which never reaches a call. Legacy Voice/Live/
+ * Discord labels canonicalize to Master in ProfileStore.
+ */
+export type MasterDestinationId = 'local-monitor';
+/** Legacy destination ids, read once by migration only. */
+export type StudioDestinationId = MasterDestinationId | 'fluxer-voice' | 'fluxer-live' | 'discord-bot';
 
 /**
- * Master input node: the one gathering point. The master strip's
- * IN is fixed to this node and is not displayed; every non-share
- * track/bus output candidate offers it as Out·Voice /
- * Out·Live / Out·Monitor. Only tracks routed here enter
- * the master stage (master mute/fader -> master inserts A-E ->
- * Master OUT). Internally one master instance processes the
- * union once;
- * Master OUT then splits to BOTH voice outputs at once:
- * the Fluxer voice channel (Voice mono fold + Live stereo,
- * separate tracks fixed ON) and Discord voice, and the
- * mic-test return / master meter are exactly that Master OUT
- * signal. Monitor is the pre-PTT split plus cue-exclusive
- * Out·Monitor audio. There is no direct
- * Discord/Monitor bypass; screen/app share audio is the sole
- * exempt path and never enters this routing.
+ * Master input node: the one gathering point and the only
+ * transmitted OUT destination. The master strip's IN is fixed
+ * to this node; every strip/bus main OUT offers buses plus
+ * Master, and sends offer buses plus Master plus the Monitor
+ * cue. Only Master routes enter the master stage (master
+ * mute/fader -> master inserts A-E -> Master OUT, one
+ * instance). Master OUT is ONE stereo signal: it is published
+ * to Fluxer as a single stereo track (no Voice/Mix split, so
+ * nothing is heard twice), sent to Discord voice, and returned
+ * by the mic test / master meter. Monitor cue sends are heard
+ * locally only. Screen/app share audio is the sole exempt path.
  */
 export const MASTER_IN_ID = 'master-in';
 
@@ -91,7 +90,7 @@ export interface StudioSource {
 	// Legacy per-source trackName/trackEnabled/latencyCompensationMs
 	// are read once by ProfileStore migration (trackName only to
 	// unwind a device label into deviceName) and never re-saved:
-	// publish tracks are the fixed Voice/Live Master OUT tracks and
+	// the publish track is the single Master OUT track and
 	// latency compensation is the single settings value.
 }
 
@@ -170,13 +169,9 @@ export interface Route {
 	 * Sends are routes without this flag; at most one per fromId. */
 	readonly mainOutput?: boolean;
 	/**
-	 * Only for routes to MASTER_IN_ID ("Out"): which routing
-	 * label this route carries into the one master (Voice label,
-	 * Live label, or local Monitor cue). Voice/Live labels are
-	 * changeable routing, summed before the single master stage
-	 * and split after it; both reach Discord + mic test via
-	 * Master OUT. Absent/invalid = unset: shown as Out·未設定
-	 * and sends nowhere; no source-kind default is ever assumed.
+	 * Only for routes to MASTER_IN_ID: absent = Master, the one
+	 * transmitted OUT. 'local-monitor' = local Monitor cue send
+	 * (never transmitted). No other label exists.
 	 */
 	readonly masterDestination?: MasterDestinationId;
 }
@@ -632,7 +627,7 @@ export interface DiscordBotConfig {
  * deleted on migration; these constants are the single source.
  */
 export const FIXED_STUDIO_SETTINGS = {
-	publishSeparateTracks: true,
+	publishSeparateTracks: false,
 	musicPreset: true,
 	silenceWarningEnabled: true,
 	silenceThresholdDb: -70,
@@ -820,7 +815,7 @@ export interface StudioProfile {
 	 * capacity), built-in + external VST3 mixed in the same insert
 	 * system as the voice chain (picker / No Insert / bypass /
 	 * deactivate / reorder / params / editor). Signal order per
-	 * destination: strips/buses sends -> destination sum -> master
+	 * strips/buses -> Master sum -> master
 	 * mute/fader -> master inserts -> Master OUT (no output
 	 * preamp, no master pan). Migrated profiles start empty.
 	 */
@@ -841,50 +836,42 @@ export function allInsertSlots(profile: Pick<StudioProfile, 'voiceFx' | 'masterI
 }
 
 export function defaultStudioProfile(): StudioProfile {
-	const voiceMic: StudioSource = {
+	// Initial mixer, left to right: Mic (mono direct input), then
+	// generic stereo buses Bus1..Bus6, then the pinned Master.
+	// No bus has a fixed internal destination or meaning: every
+	// bus is identical, starts empty (no route in or out), and is
+	// routed by the user. Generic device/app inputs are added as
+	// input strips (up to MAX_MIXER_INPUTS) from the mixer; a new
+	// input strip's main OUT is Master so choosing its IN sounds.
+	const mic: StudioSource = {
 		id: 'voice-mic',
 		kind: 'voice-mic',
-		name: 'Voice Mic',
+		name: 'Mic',
 		enabled: true,
 		deviceId: null,
 		channelPairStart: 0,
 	};
-	const mixerInput: StudioSource = {
-		id: 'input-1',
-		kind: 'mixer-input',
-		name: '入力',
-		enabled: true,
-		deviceId: null,
-		channelPairStart: 0,
-	};
-	const liveBus: StereoBus = {id: 'live-bus', name: 'Live', gainDb: 0, muted: false, solo: false, pan: 0, panLeft: -1, panRight: 1};
-	const extraBuses: Array<StereoBus> = [
-		{id: 'voice-bus', name: '声', gainDb: 0, muted: false, solo: false, pan: 0, panLeft: -1, panRight: 1},
-		{id: 'mix-bus', name: 'Mix', gainDb: 0, muted: false, solo: false, pan: 0, panLeft: -1, panRight: 1},
-		{id: 'discord-bus', name: 'Discord', gainDb: 0, muted: false, solo: false, pan: 0, panLeft: -1, panRight: 1},
-		{id: 'monitor-bus', name: 'モニター', gainDb: 0, muted: false, solo: false, pan: 0, panLeft: -1, panRight: 1},
-		{id: 'record-bus', name: '録音', gainDb: 0, muted: false, solo: false, pan: 0, panLeft: -1, panRight: 1},
-	];
+	const buses: Array<StereoBus> = Array.from({length: 6}, (_, index) => ({
+		id: `bus-${index + 1}`,
+		name: `Bus${index + 1}`,
+		gainDb: 0,
+		muted: false,
+		solo: false,
+		pan: 0,
+		panLeft: -1,
+		panRight: 1,
+	}));
 	return {
 		version: STUDIO_PROFILE_VERSION,
 		revision: 0,
-		sources: [voiceMic, mixerInput],
-		strips: [
-			{sourceId: voiceMic.id, gainDb: 0, muted: false, solo: false, pan: 0, preampPercent: 100},
-			{sourceId: mixerInput.id, gainDb: 0, muted: false, solo: false, pan: 0, panLeft: -1, panRight: 1, preampPercent: 100},
-		],
-		buses: [liveBus, ...extraBuses],
-		// Initial routing only (changeable in the mixer): voice
-		// carries the Voice label into the one master. Every bus
-		// track starts empty: no route
-		// into or out of any bus by default, and the generic input
-		// is unrouted until the user assigns it (directly to Out or
-		// via a bus). Existing profiles keep their routing; this
-		// only shapes new profiles. Master OUT splits to Fluxer
-		// Voice/Mix and Discord at once, so no separate Discord
-		// route exists.
+		sources: [mic],
+		strips: [{sourceId: mic.id, gainDb: 0, muted: false, solo: false, pan: 0, preampPercent: 100}],
+		buses,
+		// Initial routing only (changeable in the mixer): Mic main
+		// OUT is Master, so a fresh profile sounds in a call with
+		// no routing setup. Every bus starts empty.
 		routes: [
-			{id: 'route-voice-mic-call', fromId: voiceMic.id, toId: MASTER_IN_ID, masterDestination: 'fluxer-voice', enabled: true, gainDb: 0, mainOutput: true},
+			{id: 'route-mic-master', fromId: mic.id, toId: MASTER_IN_ID, enabled: true, gainDb: 0, mainOutput: true},
 		],
 		voiceFx: {
 			// New profiles have no gate: the gate is an optional insert
