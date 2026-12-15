@@ -36,6 +36,7 @@ import {
 	receiveResubscribeDelayMs,
 	receiveSpeakerQueuedSamples,
 	setDiscordReceiving,
+	scaleDiscordSendPcm,
 } from './DiscordBotAdapter';
 
 function guildWithMe(): never {
@@ -167,6 +168,17 @@ describe('Discord voice buffering', () => {
 		expect(discordSendPrimeBytes(DISCORD_SEND_FRAME_BYTES)).toBe(DISCORD_SEND_PRIME_BYTES - DISCORD_SEND_FRAME_BYTES);
 		expect(discordSendPrimeBytes(DISCORD_SEND_PRIME_BYTES)).toBe(0);
 		expect(discordSendPrimeBytes(DISCORD_SEND_PRIME_BYTES * 2)).toBe(0);
+	});
+	it('Gate 4 send gain is the only post-Master difference and is clamped', () => {
+		const master = new Float32Array([0.5, -0.25]);
+		// 0 dB: identical signal, same buffer.
+		expect(scaleDiscordSendPcm(master, 0)).toBe(master);
+		const louder = scaleDiscordSendPcm(master, 6);
+		expect(louder[0]).toBeCloseTo(0.5 * 10 ** (6 / 20), 6);
+		expect(louder[1]).toBeCloseTo(-0.25 * 10 ** (6 / 20), 6);
+		// Out-of-range saved values clamp to the displayed range.
+		expect(scaleDiscordSendPcm(master, 24)[0]).toBeCloseTo(0.5 * 10 ** (12 / 20), 6);
+		expect(scaleDiscordSendPcm(master, Number.NaN)).toBe(master);
 	});
 	it('receive drift servo consumes gradually by depth', () => {
 		expect(receiveConsumeFrames(1)).toBe(960); // jitter deadband: bit-exact
