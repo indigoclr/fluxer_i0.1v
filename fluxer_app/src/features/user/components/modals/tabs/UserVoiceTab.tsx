@@ -584,6 +584,9 @@ export const VoiceTab: React.FC<VoiceTabProps> = observer(
 				{micSyncBadge && (
 					<WarningAlert data-flx="user.voice-tab.mic-sync-ambiguous">{micSyncBadge}</WarningAlert>
 				)}
+				{fixedInputVolume.error && (
+					<WarningAlert data-flx="user.voice-tab.fixed-input-volume-error">{fixedInputVolume.error}</WarningAlert>
+				)}
 				{isStandardInputVolumeUiVisible() && fixedInputVolume.sliderPercent != null && (
 				<div data-flx="user.voice-tab.div--3">
 					<div className={styles.sliderLabelRow} data-flx="user.voice-tab.slider-label-row">
