@@ -25,6 +25,32 @@ export function isPushToTalkGatedFromAppState(): boolean {
  * having reported first.
  */
 export function reportPushToTalkGateToStudio(): void {
+	reportStudioVoiceGateState();
+}
+
+/**
+ * Overall (non-PTT) mute from app state: self mute, deafen, or
+ * push-to-mute held. This is shared Master OUT state — it gates
+ * Fluxer and Discord sending alike, with or without a Fluxer
+ * call. Server/permission mute is added by the voice adapter
+ * while actually in a call.
+ */
+export function isOverallVoiceMutedFromAppState(): boolean {
+	return (
+		LocalVoiceState.getSelfMute() ||
+		LocalVoiceState.getSelfDeaf() ||
+		(Keybind.isPushToMuteEffective() && Keybind.pushToMuteHeld)
+	);
+}
+
+/**
+ * Report the current overall mute + PTT gate to the studio
+ * engine regardless of Fluxer call state. Discord-only sending
+ * calls this on start and on every mute change so it never
+ * depends on a Fluxer call having reported first, and leaving
+ * a Fluxer call never unmutes Discord.
+ */
+export function reportStudioVoiceGateState(): void {
 	try {
 		const api = (
 			window as unknown as {
@@ -32,7 +58,11 @@ export function reportPushToTalkGateToStudio(): void {
 			}
 		).fluxerStudio;
 		void api
-			?.updateActivity({source: 'voice', pushToTalkGated: isPushToTalkGatedFromAppState()})
+			?.updateActivity({
+				source: 'voice',
+				voiceSendMuted: isOverallVoiceMutedFromAppState(),
+				pushToTalkGated: isPushToTalkGatedFromAppState(),
+			})
 			.catch(() => undefined);
 	} catch {
 		// Desktop bridge absent (web): no Master; bypass only.
