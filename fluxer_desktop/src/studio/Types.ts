@@ -46,9 +46,11 @@ export type StudioSourceKind =
 /**
  * The one transmitted routing destination is Master (a route to
  * MASTER_IN_ID with no masterDestination). The only label a
- * MasterIN route may carry is the local Monitor cue: a send, not
- * an OUT system, which never reaches a call. Legacy Voice/Live/
- * Discord labels canonicalize to Master in ProfileStore.
+ * MasterIN route may carry is the legacy local Monitor route:
+ * not an OUT system and not a cue send -- it only switches
+ * local playback of Master OUT itself on, and carries no
+ * signal. Legacy Voice/Live/Discord labels canonicalize to
+ * Master in ProfileStore.
  */
 export type MasterDestinationId = 'local-monitor';
 /** Legacy destination ids, read once by migration only. */
@@ -57,15 +59,15 @@ export type StudioDestinationId = MasterDestinationId | 'fluxer-voice' | 'fluxer
 /**
  * Master input node: the one gathering point and the only
  * transmitted OUT destination. The master strip's IN is fixed
- * to this node; every strip/bus main OUT offers buses plus
- * Master, and sends offer buses plus Master plus the Monitor
- * cue. Only Master routes enter the master stage (master
- * mute/fader -> master inserts A-E -> Master OUT, one
+ * to this node; every strip/bus main OUT and send offers buses
+ * plus Master. Only Master routes enter the master stage
+ * (master mute/fader -> master inserts A-E -> Master OUT, one
  * instance). Master OUT is ONE stereo signal: it is published
  * to Fluxer as a single stereo track (no Voice/Mix split, so
- * nothing is heard twice), sent to Discord voice, and returned
- * by the mic test / master meter. Monitor cue sends are heard
- * locally only. Screen/app share audio is the sole exempt path.
+ * nothing is heard twice), sent to Discord voice, and listened
+ * to locally by Monitor playback, the mic test and the master
+ * meter. A legacy Monitor route only switches that local
+ * listening on. Screen/app share audio is the sole exempt path.
  */
 export const MASTER_IN_ID = 'master-in';
 
@@ -170,8 +172,9 @@ export interface Route {
 	readonly mainOutput?: boolean;
 	/**
 	 * Only for routes to MASTER_IN_ID: absent = Master, the one
-	 * transmitted OUT. 'local-monitor' = local Monitor cue send
-	 * (never transmitted). No other label exists.
+	 * transmitted OUT. 'local-monitor' = legacy Monitor route:
+	 * local Master OUT playback switch, carries no signal and
+	 * never transmits. No other label exists.
 	 */
 	readonly masterDestination?: MasterDestinationId;
 }
