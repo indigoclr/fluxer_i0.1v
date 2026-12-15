@@ -12,13 +12,14 @@ import {Logger} from '@app/features/platform/utils/AppLogger';
 import {MenuGroup} from '@app/features/ui/action_menu/MenuGroup';
 import {MenuItem} from '@app/features/ui/action_menu/MenuItem';
 import * as ContextMenuCommands from '@app/features/ui/commands/ContextMenuCommands';
+import * as ToastCommands from '@app/features/ui/commands/ToastCommands';
 import * as SoundCommands from '@app/features/ui/commands/SoundCommands';
 import FocusRing from '@app/features/ui/focus_ring/FocusRing';
 import {TooltipWithKeybind} from '@app/features/ui/keybind_hint/KeybindHint';
 import MobileLayout from '@app/features/ui/state/MobileLayout';
 import {Tooltip} from '@app/features/ui/tooltip/Tooltip';
 import {isDesktop} from '@app/features/ui/utils/NativeUtils';
-import {ActiveScreenShareMenu} from '@app/features/voice/components/ActiveScreenShareMenu';
+import {ActiveScreenShareMenu, stopActiveScreenShare} from '@app/features/voice/components/ActiveScreenShareMenu';
 import {
 	VoiceAudioSettingsBottomSheet,
 	VoiceMoreOptionsBottomSheet,
@@ -27,7 +28,9 @@ import {
 	openScreenSharePickerModal,
 	preloadScreenSharePickerSources,
 } from '@app/features/voice/components/modals/ScreenSharePickerModal';
+import {isAudioShareOnlyPublications} from '@app/features/voice/components/mixer/AudioShareOutput';
 import {getStudioApi, StudioMixerButton} from '@app/features/voice/components/mixer/StudioMixerPanel';
+import {saveProfilePatch} from '@app/features/voice/studio/ProfilePatch';
 import {getStreamKey} from '@app/features/voice/components/StreamKeys';
 import {StreamSettingsMenuContent} from '@app/features/voice/components/StreamSettingsMenuContent';
 import {StageMenuButton} from '@app/features/voice/components/stage/StageHeader';
@@ -42,8 +45,11 @@ import {
 } from '@app/features/voice/components/VoiceControlBarStateMachine';
 import {useMaybeVoiceRoom} from '@app/features/voice/components/VoiceRoomContext';
 import {
+	getStudioShareDirectState,
 	getStudioVoiceSendState,
+	onStudioShareDirectChange,
 	onStudioVoiceSendChange,
+	type StudioShareDirectState,
 	type StudioVoiceSendState,
 } from '@app/features/voice/studio/StudioBridgeLifecycle';
 import {isStudioMixerUiVisible} from '@app/features/voice/studio/StudioSendPolicy';
@@ -135,6 +141,8 @@ interface VoiceControlLocalMediaState {
 	localParticipant: LocalParticipant | null;
 	isCameraEnabled: boolean;
 	isScreenShareEnabled: boolean;
+	/** Audio-only share (no video) is live. */
+	isAudioShareOnlyEnabled: boolean;
 	isConnected: boolean;
 }
 
@@ -154,6 +162,16 @@ function getLiveKitLocalMediaState(room: Room): VoiceControlLocalMediaState {
 		localParticipant,
 		isCameraEnabled: localParticipant.isCameraEnabled,
 		isScreenShareEnabled: localParticipant.isScreenShareEnabled,
+		// Audio-only share publishes no video track, so
+		// isScreenShareEnabled stays false while it is live; the
+		// share button must still read ON and offer stop.
+		isAudioShareOnlyEnabled: isAudioShareOnlyPublications(
+			[...localParticipant.trackPublications.values()].map((pub) => ({
+				source: pub.source,
+				trackName: pub.trackName,
+				isMuted: pub.isMuted,
+			})),
+		),
 		isConnected: true,
 	};
 }
@@ -198,6 +216,9 @@ function useVoiceControlLocalMediaState(): VoiceControlLocalMediaState {
 		localParticipant: null,
 		isCameraEnabled: localParticipantSnapshot?.isCameraEnabled ?? false,
 		isScreenShareEnabled: localParticipantSnapshot?.isScreenShareEnabled ?? false,
+		isAudioShareOnlyEnabled:
+			(localParticipantSnapshot?.isScreenShareAudioEnabled ?? false) &&
+			!(localParticipantSnapshot?.isScreenShareEnabled ?? false),
 		isConnected,
 	};
 }
@@ -205,7 +226,8 @@ function useVoiceControlLocalMediaState(): VoiceControlLocalMediaState {
 const VoiceControlBarInner = observer(function VoiceControlBarInner() {
 	const {i18n} = useLingui();
 	useMediaEngineVersion();
-	const {isCameraEnabled, isScreenShareEnabled, isConnected} = useVoiceControlLocalMediaState();
+	const {isCameraEnabled, isScreenShareEnabled, isAudioShareOnlyEnabled, isConnected} =
+		useVoiceControlLocalMediaState();
 	const voiceState = MediaEngine.getCurrentUserVoiceState();
 	const localSelfMute = LocalVoiceState.getSelfMute();
 	const localSelfDeaf = LocalVoiceState.getSelfDeaf();
@@ -230,7 +252,7 @@ const VoiceControlBarInner = observer(function VoiceControlBarInner() {
 		!guildId ||
 		!channelId ||
 		(isStageChannelId(channelId) ? stageCanStream : Permission.can(Permissions.STREAM, {channelId}));
-	const screenShareDisabled = !canStream && !isScreenShareEnabled;
+	const screenShareDisabled = !canStream && !isScreenShareEnabled && !isAudioShareOnlyEnabled;
 	const serverMuteReason = VoiceRuntime.getMuteReason(voiceState);
 	const muteReason = stageSpeakerPending && serverMuteReason === 'permission' ? 'self' : serverMuteReason;
 	const isPermissionMuted = muteReason === 'permission';
@@ -276,6 +298,18 @@ const VoiceControlBarInner = observer(function VoiceControlBarInner() {
 	}, []);
 	const handleToggleDeafen = useCallback(() => {
 		VoiceStateCommands.toggleSelfDeaf(null);
+	}, []);
+	const stopAudioShareOnly = useCallback(async (): Promise<boolean> => {
+		const api = getStudioApi();
+		if (api == null) return false;
+		const raw = await api.getProfile();
+		const profile = (raw as {profile?: unknown} | null)?.profile ?? raw;
+		if (profile == null || typeof profile !== 'object') return false;
+		const base = profile as {revision?: number; settings?: Record<string, unknown>};
+		const next = structuredClone(base);
+		next.settings = {...(next.settings ?? {}), audioShareEnabled: false};
+		const result = await saveProfilePatch(api, base, next, {source: 'control-bar'});
+		return result == null || result.ok;
 	}, []);
 	const renderScreenShareMenu = useCallback(
 		({onClose}: {onClose: () => void}) => {
@@ -345,6 +379,37 @@ const VoiceControlBarInner = observer(function VoiceControlBarInner() {
 			}
 			return (
 				<>
+					{isAudioShareOnlyEnabled && (
+						<MenuGroup data-flx="voice.voice-control-bar.render-screen-share-menu.audio-share-only-group">
+							<MenuItem
+								icon={
+									<MonitorArrowUpIcon
+										weight="bold"
+										className={styles.icon}
+										data-flx="voice.voice-control-bar.render-screen-share-menu.audio-share-only-icon"
+									/>
+								}
+								danger
+								onClick={() => {
+									onClose();
+									void stopAudioShareOnly()
+										.then((ok) => {
+											if (!ok) throw new Error('audio share stop was not confirmed');
+										})
+										.catch((error: unknown) => {
+											logger.error('Failed to stop audio-only share', error);
+											ToastCommands.createToast({
+												type: 'error',
+												children: '音声共有を停止できませんでした。共有は続いています。もう一度お試しください。',
+											});
+										});
+								}}
+								data-flx="voice.voice-control-bar.render-screen-share-menu.menu-item.stop-audio-share"
+							>
+								音声共有中（画面なし）— 停止
+							</MenuItem>
+						</MenuGroup>
+					)}
 					<StreamSettingsMenuContent
 						applyToLiveStream={false}
 						displayShareEnvironment={displayShareEnvironment}
@@ -356,7 +421,7 @@ const VoiceControlBarInner = observer(function VoiceControlBarInner() {
 				</>
 			);
 		},
-		[displayShareEnvironment, isScreenShareEnabled, i18n],
+		[displayShareEnvironment, isAudioShareOnlyEnabled, isScreenShareEnabled, i18n, stopAudioShareOnly],
 	);
 	const openScreenShareMenu = useCallback(
 		(event: React.MouseEvent<HTMLElement>, options?: {anchorToButton?: boolean}) => {
@@ -373,14 +438,27 @@ const VoiceControlBarInner = observer(function VoiceControlBarInner() {
 		if (!isConnected) return;
 		try {
 			if (isScreenShareEnabled) {
-				await MediaEngine.setScreenShareEnabled(false);
+				await stopActiveScreenShare();
+				return;
+			}
+			if (isAudioShareOnlyEnabled) {
+				if (!(await stopAudioShareOnly())) {
+					throw new Error('audio share stop was not confirmed');
+				}
 				return;
 			}
 			await openScreenSharePickerModal();
 		} catch (error) {
 			logger.error('Failed to toggle screen share:', error);
+			ToastCommands.createToast({
+				type: 'error',
+				children:
+					isScreenShareEnabled || isAudioShareOnlyEnabled
+						? '共有を停止できませんでした。共有は続いています。もう一度お試しください。'
+						: '共有を開始できませんでした。もう一度お試しください。',
+			});
 		}
-	}, [isScreenShareEnabled, isConnected]);
+	}, [isAudioShareOnlyEnabled, isScreenShareEnabled, isConnected, stopAudioShareOnly]);
 	const handleScreenSharePreload = useCallback(() => {
 		if (!isConnected || isScreenShareEnabled) {
 			return;
@@ -496,6 +574,11 @@ const VoiceControlBarInner = observer(function VoiceControlBarInner() {
 	// not render this status.
 	const [studioSendState, setStudioSendState] = useState<StudioVoiceSendState>(getStudioVoiceSendState);
 	useEffect(() => onStudioVoiceSendChange((state) => setStudioSendState(state)), []);
+	// Direct audio-share proof (bus 2), independent of Master:
+	// enabled alone never claims sharing.
+	const [shareDirectState, setShareDirectState] =
+		useState<StudioShareDirectState>(getStudioShareDirectState);
+	useEffect(() => onStudioShareDirectChange((state) => setShareDirectState(state)), []);
 	const unavailableText =
 		studioSendState.reason === 'fixed-input-capture-failed'
 			? '送信不可（無送信）: 入力デバイスから音声を取得できません'
@@ -503,7 +586,12 @@ const VoiceControlBarInner = observer(function VoiceControlBarInner() {
 				? '送信不可（無送信）: 標準入力デバイスを特定できません。設定で選び直してください'
 				: studioSendState.reason === 'master-not-routed'
 					? '送信不可（無送信）: Master OUTへ接続されていません'
-					: '送信不可（無送信）: 音声エンジン／Master OUTが未準備です';
+					: studioSendState.reason === 'master-sender-unproven' ||
+						  studioSendState.reason === 'master-sender-stalled'
+						? '送信不可（無送信）: Master OUTの送信（sender送出）を確認できません。再試行しています'
+						: studioSendState.reason === 'gate-ack-failed'
+							? '送信不可（無送信）: ミュート／PTTゲートの適用を確認できません'
+							: '送信不可（無送信）: 音声エンジン／Master OUTが未準備です';
 	const unavailableControl =
 		studioSendState.mode === 'unavailable' ? (
 			<Tooltip
@@ -529,7 +617,7 @@ const VoiceControlBarInner = observer(function VoiceControlBarInner() {
 		isSelfMuted: effectiveAudioState.effectiveMute || muteReason === 'self',
 		effectiveMuted,
 		canStream,
-		isScreenShareEnabled,
+		isScreenShareEnabled: isScreenShareEnabled || isAudioShareOnlyEnabled,
 		screenShareDisabled,
 	});
 	const getMuteTooltipLabel = useCallback(
@@ -579,7 +667,39 @@ const VoiceControlBarInner = observer(function VoiceControlBarInner() {
 	);
 	const muteControlLabel = getMuteTooltipLabel(controlState.mute.label);
 	const deafenControlLabel = getDeafenTooltipLabel(controlState.deafen.label);
-	const screenShareControlLabel = getScreenShareTooltipLabel(controlState.screenShare.label);
+	const screenShareControlLabel =
+		isAudioShareOnlyEnabled && !isScreenShareEnabled
+			? shareDirectState.mode === 'failed'
+				? '音声共有失敗（未送信）— クリックで停止'
+				: shareDirectState.mode === 'proven'
+					? '音声共有中（画面なし）— クリックで停止'
+					: shareDirectState.mode === 'suppressed'
+						? '音声共有抑止中（画面共有直接音声優先）— クリックで停止'
+						: '音声共有確認中… — クリックで停止'
+			: getScreenShareTooltipLabel(controlState.screenShare.label);
+	const shareFailedText =
+		shareDirectState.reason === 'share-suppression-unproven'
+			? '音声共有失敗: 画面共有直接音声との二重化防止（抑止）を確認できません'
+			: shareDirectState.reason === 'share-pcm-stopped' ||
+				  shareDirectState.reason === 'share-pcm-timeout'
+				? '音声共有失敗（未送信）: 共有音声フレームが届いていません'
+				: '音声共有失敗（未送信）: 共有トラックの送出（sender）を確認できません';
+	const shareFailedControl =
+		shareDirectState.mode === 'failed' ? (
+			<Tooltip
+				text={shareFailedText}
+				data-flx="voice.voice-control-bar.voice-control-bar-inner.tooltip.share-failed"
+			>
+				<span
+					className={clsx(styles.button, styles.bypassButton, styles.buttonUnmuted)}
+					role="status"
+					aria-label={shareFailedText}
+					data-flx="voice.voice-control-bar.voice-control-bar-inner.status.share-failed"
+				>
+					共有失敗
+				</span>
+			</Tooltip>
+		) : null;
 	const isMuteToggleLocked = controlState.mute.disabled;
 	const isMutePressed = controlState.mute.pressed;
 	const isDeafenLocked = controlState.deafen.disabled;
@@ -740,7 +860,9 @@ const VoiceControlBarInner = observer(function VoiceControlBarInner() {
 						type="button"
 						className={clsx(
 							styles.button,
-							isScreenShareEnabled || isCameraEnabled ? styles.buttonScreenShareOn : styles.buttonScreenShareOff,
+							isScreenShareEnabled || isAudioShareOnlyEnabled || isCameraEnabled
+							? styles.buttonScreenShareOn
+							: styles.buttonScreenShareOff,
 						)}
 						onClick={resolvedScreenShareDisabled ? undefined : () => void handleScreenShare()}
 						onContextMenu={resolvedScreenShareDisabled ? undefined : openScreenShareMenu}
@@ -748,7 +870,7 @@ const VoiceControlBarInner = observer(function VoiceControlBarInner() {
 						onPointerEnter={resolvedScreenShareDisabled ? undefined : handleScreenSharePreload}
 						disabled={resolvedScreenShareDisabled}
 						aria-label={screenShareControlLabel}
-						aria-pressed={isScreenShareEnabled || isCameraEnabled}
+						aria-pressed={isScreenShareEnabled || isAudioShareOnlyEnabled || isCameraEnabled}
 						data-flx="voice.voice-control-bar.voice-control-bar-inner.button.undefined--4"
 					>
 						<MonitorArrowUpIcon
@@ -879,6 +1001,7 @@ const VoiceControlBarInner = observer(function VoiceControlBarInner() {
 			)}
 			{outputControl}
 			{unavailableControl}
+			{shareFailedControl}
 			{stageChannel && (
 				<StageRoleControls
 					channel={stageChannel}
