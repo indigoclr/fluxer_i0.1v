@@ -264,6 +264,11 @@ const VoiceInputVolumeItems: React.FC = observer(() => {
 					</div>
 				</div>
 			)}
+			{fixedInputVolume.error && (
+				<div className={styles.inputLevelItem} role="alert" data-flx="voice.voice-settings-menus.fixed-input-volume-error">
+					<div className={styles.inputLevelLabel}>{fixedInputVolume.error}</div>
+				</div>
+			)}
 			{isStandardInputVolumeUiVisible() && fixedInputVolume.sliderPercent != null && (
 			<MenuItemSlider
 				label={i18n._(VOICE_INPUT_VOLUME_DESCRIPTOR)}
