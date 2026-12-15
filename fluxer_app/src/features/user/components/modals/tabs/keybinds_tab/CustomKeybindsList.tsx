@@ -64,7 +64,11 @@ export const CustomKeybindsList: React.FC<{searchQuery: string}> = observer(({se
 				if (isBuiltinDisableMarker(entry)) return false;
 				const action = resolveKeybindCommand(entry.action);
 				// Hidden gate assignments stay saved, just not shown.
-				return action == null || isKeybindActionVisible(action);
+				// A saved legacy track-move assignment is the exception:
+				// track order is fixed and it does nothing, so it is
+				// listed (labelled unavailable) for individual removal
+				// instead of being silently kept forever.
+				return action == null || isKeybindActionVisible(action) || action === 'studio_mixer_track_move';
 			}),
 		[allCustomKeybinds],
 	);
@@ -81,10 +85,14 @@ export const CustomKeybindsList: React.FC<{searchQuery: string}> = observer(({se
 	}, [customKeybinds, labelByAction, normalized, i18n, i18n.locale]);
 	const conflictLabels = useMemo(
 		() =>
-			findKeybindConflicts(customKeybinds, Keybind.getDefaults(), (action) =>
+			// All custom entries, including disable markers and
+			// hidden-action assignments: a marker suppresses its
+			// default (no false conflict) and a hidden assignment
+			// still really conflicts with a visible one.
+			findKeybindConflicts(allCustomKeybinds, Keybind.getDefaults(), (action) =>
 				resolveActionLabel(labelByAction, action) ?? i18n._(UNASSIGNED_2_DESCRIPTOR),
 			),
-		[customKeybinds, labelByAction, i18n],
+		[allCustomKeybinds, labelByAction, i18n],
 	);
 	const handleAdd = () => {
 		Keybind.addCustomKeybind();
@@ -98,25 +106,25 @@ export const CustomKeybindsList: React.FC<{searchQuery: string}> = observer(({se
 					primaryText={i18n._(CLEAR_ALL_DESCRIPTOR)}
 					primaryVariant="danger"
 					onPrimary={() => {
-						// Clear only displayed assignments; hidden
-						// gate assignments are preserved for later.
-						for (const entry of customKeybinds) Keybind.removeCustomKeybind(entry.id);
-						for (const config of Keybind.getDefaults()) {
-							if (
-								isKeybindActionVisible(config.action) &&
-								!config.informationalOnly &&
-								Keybind.hasDefaultAssignment(config.action)
-							) {
-								Keybind.clearKeybindAssignment(config.action);
-							}
-						}
+						// Clear all means all: every custom assignment
+						// (including hidden-action and legacy ones) is
+						// removed and every default assignment is
+						// recorded unassigned, exactly as confirmed.
+						Keybind.resetCustomKeybinds();
 					}}
 					data-flx="user.keybinds-tab.handle-reset-all.confirm-modal"
 				/>
 			)),
 		);
 	};
-	const hasAnyAssignments = customKeybinds.length > 0;
+	const hasAnyAssignments =
+		allCustomKeybinds.some((entry) => !isBuiltinDisableMarker(entry)) ||
+		Keybind.getDefaults().some(
+			(config) =>
+				!config.informationalOnly &&
+				Keybind.hasDefaultAssignment(config.action) &&
+				!Keybind.isDefaultAssignmentCleared(config.action),
+		);
 	let customList: React.ReactNode;
 	if (customKeybinds.length === 0) {
 		customList = (
