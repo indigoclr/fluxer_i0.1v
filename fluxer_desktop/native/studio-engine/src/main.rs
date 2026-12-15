@@ -32,7 +32,8 @@
 //! There is no fixed strip/bus gate; gating is a gate insert.
 //! Electron additionally stops this process after the grace period, so
 //! idle CPU/memory is zero. Stability first: any plugin/source failure
-//! degrades to dry/silence for that path only, never a crash loop.
+//! silences only that track (never dry pass past a visible
+//! insert, manual bypass excepted), never a crash loop.
 
 mod capture;
 #[cfg(windows)]
@@ -169,6 +170,12 @@ struct ChainSlot {
     /// Load failure / crash isolation: this track sounds
     /// silence (never dry) unless manually bypassed.
     fault: bool,
+    /// External instance still loading (preload pending or
+    /// editor placeholder): not failed, but the track is
+    /// silent until the instance attaches or the load fails.
+    /// Passing dry while loading would send raw audio past a
+    /// visible insert, exactly like a fault dry pass.
+    loading: bool,
     /// User-configured bypass (manual bypass is not a fault
     /// and passes dry by choice).
     configured_bypassed: bool,
@@ -189,10 +196,10 @@ struct ChainSlot {
     held_builtin_in_db: f32,
     held_builtin_out_db: f32,
     held_builtin_gate_open: Option<bool>,
-    /// Consecutive process() failures and the dry cooldown
-    /// before the next retry; repeated failure requests a
-    /// chain rebuild (fresh instance) instead of staying dry
-    /// until an unrelated structural edit.
+    /// Consecutive process() failures and the fault-silence
+    /// cooldown before the next retry; repeated failure
+    /// requests a chain rebuild (fresh instance) instead of
+    /// staying faulted until an unrelated structural edit.
     process_failures: u32,
     process_cooldown_blocks: u32,
     needs_rebuild: bool,
@@ -215,9 +222,12 @@ fn editor_slot_position(slots: &[config::SlotConfig], capacity: usize, slot_id: 
 /// that inserted/re-pointed the slot, before the audio loop has
 /// rebuilt the chain. The old code then reported
 /// `unknown-slot` for a perfectly valid mixer slot.
-/// Insert a dry placeholder at the configured position instead;
+/// Insert a placeholder at the configured position instead;
 /// the normal editor path preloads it and retries, and the next
-/// rebuild preserves/replaces it by slot id + signature.
+/// rebuild preserves/replaces it by slot id + signature. The
+/// placeholder is in the loading state: its track is silent
+/// (manual bypass excepted) until the instance attaches, never
+/// dry past a visible insert.
 fn ensure_editor_chain_slot(
     chain: &mut Vec<ChainSlot>,
     slots: &[config::SlotConfig],
@@ -244,6 +254,7 @@ fn ensure_editor_chain_slot(
         builtin_processor: None,
         failed: false,
         fault: false,
+        loading: slot.enabled && slot.builtin_kind.is_none(),
         configured_bypassed: slot.bypassed,
         diag_in_db: -120.0,
         diag_out_db: -120.0,
@@ -261,9 +272,11 @@ fn ensure_editor_chain_slot(
 }
 
 /// Mark slots whose external instance is still loading (preload
-/// pending) as not failed: the immediate rebuild leaves them dry
-/// placeholders, and reporting them failed while a slow/licensing
-/// plug-in loads would mislead the UI into a load error.
+/// pending) as loading, not failed: the immediate rebuild leaves
+/// them placeholders, and reporting them failed while a
+/// slow/licensing plug-in loads would mislead the UI into a load
+/// error. Loading silences the track (manual bypass excepted)
+/// until attach or failure; it never passes dry.
 fn mark_preload_loading(
     chain: &mut [ChainSlot],
     chain_key: &str,
@@ -276,13 +289,17 @@ fn mark_preload_loading(
         {
             slot.failed = false;
             slot.fault = false;
+            if slot.plugin.is_none() {
+                slot.loading = true;
+            }
         }
     }
 }
 
 /// Mark requested preload slots failed when the preload itself
-/// died (thread spawn failure / preload thread terminated):
-/// otherwise they would stay dry "loading" forever with no error.
+/// died (thread spawn failure / preload thread terminated /
+/// preload timeout): otherwise they would stay "loading"
+/// forever with no error.
 fn mark_preload_failed(
     chain: &mut Vec<ChainSlot>,
     node_chains: &mut NodeChains,
@@ -304,6 +321,7 @@ fn mark_preload_failed(
         }) {
             slot.failed = true;
             slot.fault = true;
+            slot.loading = false;
         }
         if !reported.contains(&slot_id) {
             reported.push(slot_id.clone());
@@ -779,6 +797,7 @@ fn emit_latency(
                 "slotId": slot.slot_id,
                 "latencySamples": slot.latency_samples(),
                 "failed": slot.failed,
+                "loading": slot.loading,
                 "bypassed": slot.bypassed,
                 "chain": chain_name,
             })).collect::<Vec<_>>(),
@@ -788,23 +807,64 @@ fn emit_latency(
 
 type PreloadResult = HashMap<String, (String, LoadedPlugin)>;
 
+/// One finished preload slot, reported as soon as it completes:
+/// a slow or hung plug-in must not delay the attach (or the
+/// failure badge) of every slot queued behind it.
+enum PreloadMsg {
+    Loaded { key: String, signature: String, plugin: LoadedPlugin },
+    Failed { key: String, signature: String },
+    Done,
+}
+
+/// A running preload job. `remaining` holds the (key,
+/// signature) pairs not yet reported; the job times out into
+/// fault (see PRELOAD_TIMEOUT) instead of leaving its slots
+/// loading forever behind a hung vendor load.
+struct PreloadJob {
+    requested: Vec<(String, String)>,
+    remaining: Vec<(String, String)>,
+    rx: std::sync::mpsc::Receiver<PreloadMsg>,
+    /// Last completion (or spawn): timeout is per slot, so a
+    /// queue of legitimately slow loads is not faulted for
+    /// total time, only a hung slot is.
+    last_progress: std::time::Instant,
+    cancelled: Arc<AtomicBool>,
+}
+
+/// Preload timeout: a slot whose load has not reported within
+/// this window transitions to fault (track silent, load-failed
+/// badge with the timeout reason). The vendor load thread
+/// cannot be killed safely; it is told to stop between slots
+/// and its late results are discarded.
+const PRELOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// Load VST3 slots on a side thread (the chain already rebuilt
-/// immediately; missing slots pass dry until they attach).
-/// Entries are (preload key, slot): the key namespaces
-/// master-chain copies per destination while load-failed events
-/// still report the real slot id. Preloaded plugins carry their
-/// slot signature (path|classId) so a config change during preload
-/// cannot attach the old plugin to a re-pointed slot with the same
-/// id. Returns the requested (key, signature) list plus the result
-/// receiver, or None when the thread cannot spawn.
+/// immediately; loading slots silence their track, manual
+/// bypass excepted, until they attach). Entries are (preload
+/// key, slot): the key namespaces node-chain copies while
+/// load-failed events still report the real slot id. Each
+/// completion is sent as it happens. Preloaded plugins carry
+/// their slot signature (path|classId) so a config change
+/// during preload cannot attach the old plugin to a re-pointed
+/// slot with the same id. `plugin-loading` is emitted for
+/// every requested slot up front (queued slots are loading
+/// too), and again by the thread when its load actually
+/// starts. Returns None when the thread cannot spawn.
 fn spawn_preload(
     needed: Vec<(String, config::SlotConfig)>,
     events: &EventSink,
-) -> Option<(Vec<(String, String)>, std::sync::mpsc::Receiver<PreloadResult>)> {
+) -> Option<PreloadJob> {
     let requested: Vec<(String, String)> =
         needed.iter().map(|(key, slot)| (key.clone(), slot_signature(slot))).collect();
+    for (_, slot) in &needed {
+        events(serde_json::json!({
+            "type": "plugin-loading", "slotId": slot.id,
+        }));
+    }
     let (tx, rx) = std::sync::mpsc::channel();
     let preload_events = events.clone();
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let thread_cancelled = cancelled.clone();
     std::thread::Builder::new()
         .name("vst3-preload".into())
         .spawn(move || {
@@ -812,8 +872,10 @@ fn spawn_preload(
             // that loads/initializes them (GUI, drag-drop, licensing
             // helpers); without it authorized plug-ins fail en masse.
             let _com = vst3::init_com_sta();
-            let mut loaded = HashMap::new();
             for (key, slot) in &needed {
+                if thread_cancelled.load(Ordering::SeqCst) {
+                    break;
+                }
                 // Breadcrumb before risky vendor load code: if the
                 // engine dies here, Electron can name this slot.
                 preload_events(serde_json::json!({
@@ -821,19 +883,108 @@ fn spawn_preload(
                 }));
                 match vst3::load_plugin(slot) {
                     Ok(plugin) => {
-                        loaded.insert(key.clone(), (slot_signature(slot), plugin));
+                        if thread_cancelled.load(Ordering::SeqCst) {
+                            // Timed out while loading: discard the
+                            // late instance instead of attaching it
+                            // over the fault state.
+                            drop(plugin);
+                            break;
+                        }
+                        let _ = tx.send(PreloadMsg::Loaded {
+                            key: key.clone(),
+                            signature: slot_signature(slot),
+                            plugin,
+                        });
                     }
-                    Err(error) => preload_events(serde_json::json!({
-                        "type": "load-failed",
-                        "slotId": slot.id,
-                        "reason": error,
-                    })),
+                    Err(error) => {
+                        preload_events(serde_json::json!({
+                            "type": "load-failed",
+                            "slotId": slot.id,
+                            "reason": error,
+                        }));
+                        let _ = tx.send(PreloadMsg::Failed {
+                            key: key.clone(),
+                            signature: slot_signature(slot),
+                        });
+                    }
                 }
             }
-            let _ = tx.send(loaded);
+            let _ = tx.send(PreloadMsg::Done);
         })
         .ok()?;
-    Some((requested, rx))
+    Some(PreloadJob {
+        remaining: requested.clone(),
+        requested,
+        rx,
+        last_progress: std::time::Instant::now(),
+        cancelled,
+    })
+}
+
+/// Attach one freshly loaded instance to its chain slot.
+/// Returns false (instance dropped) when the slot vanished,
+/// was re-pointed at another plug-in during the load, or
+/// already has an instance.
+fn attach_preloaded(
+    chain: &mut Vec<ChainSlot>,
+    node_chains: &mut NodeChains,
+    config: &EngineConfig,
+    key: &str,
+    signature: &str,
+    plugin: LoadedPlugin,
+) -> bool {
+    let (chain_key, slot_id) = parse_preload_key(key);
+    let target: Option<&mut Vec<ChainSlot>> = match chain_key.as_str() {
+        "voice" => Some(chain),
+        "master" => None,
+        node_id => node_chains.get_mut(node_id),
+    };
+    let Some(slot) = target.and_then(|live| {
+        live.iter_mut().find(|slot| {
+            slot.slot_id == slot_id && slot.signature == signature && slot.plugin.is_none()
+        })
+    }) else {
+        return false;
+    };
+    slot.plugin = Some(plugin);
+    slot.failed = false;
+    slot.fault = false;
+    slot.loading = false;
+    slot.process_failures = 0;
+    slot.process_cooldown_blocks = 0;
+    slot.needs_rebuild = false;
+    if let Some(cfg) = configured_slots(config).find(|cfg| cfg.id == slot.slot_id) {
+        slot.bypassed = cfg.bypassed;
+        slot.configured_bypassed = cfg.bypassed;
+    } else {
+        slot.bypassed = slot.configured_bypassed;
+    }
+    true
+}
+
+/// Mark one preload slot failed in its chain (its load-failed
+/// event was already emitted by the preload thread).
+fn mark_preload_slot_failed(
+    chain: &mut Vec<ChainSlot>,
+    node_chains: &mut NodeChains,
+    key: &str,
+    signature: &str,
+) {
+    let (chain_key, slot_id) = parse_preload_key(key);
+    let target: Option<&mut Vec<ChainSlot>> = match chain_key.as_str() {
+        "voice" => Some(chain),
+        "master" => None,
+        node_id => node_chains.get_mut(node_id),
+    };
+    if let Some(slot) = target.and_then(|live| {
+        live.iter_mut().find(|slot| {
+            slot.slot_id == slot_id && slot.signature == signature && slot.plugin.is_none()
+        })
+    }) {
+        slot.failed = true;
+        slot.fault = true;
+        slot.loading = false;
+    }
 }
 
 /// Meter emission schedule: the audio tick is 5 ms, so an
@@ -900,7 +1051,9 @@ fn audio_loop(
     // last synced into the chains (see sync_chain_live).
     let mut live_synced_config: Option<Arc<EngineConfig>> = None;
     let mut silence = SilenceDetector::new();
-    let mut silence_warned = false;
+    // None / Some("silent") / Some("no-capture"): capture not
+    // established warns too, not only established silence.
+    let mut silence_warned: Option<&'static str> = None;
     // Source id the aggregate silence warning is reported under
     // (first captured mixer input), so clearing it targets the
     // same strip even after the needed set changes.
@@ -910,7 +1063,8 @@ fn audio_loop(
     // on the share path even when a mixer input has signal, and
     // share-only use captures no mixer input at all.
     let mut share_silence = SilenceDetector::new();
-    let mut share_silence_warned = false;
+    let mut share_silence_warned: Option<&'static str> = None;
+    let mut fixed_capture_warned = false;
     // Post-master PTT gate ramp state (None = snap on first block).
     let mut push_to_talk_ramp_step: Option<u16> = None;
     let mut push_to_talk_send_live = false;
@@ -934,15 +1088,12 @@ fn audio_loop(
     let mut share_direct_block = vec![0.0f32; BLOCK_FRAMES * 2];
     let mut input_part = vec![0.0f32; BLOCK_FRAMES * 2];
     let mut self_capture_warned = false;
-    let mut share_self_capture_warned = false;
     // VST3 preload: new/changed plugins load on a side thread;
-    // chains rebuild immediately with dry placeholders for the
-    // missing slots (built-ins effective at once) and the loaded
-    // instances attach at a block boundary when loading finishes.
-    let mut preload_rx: Option<(
-        Vec<(String, String)>,
-        std::sync::mpsc::Receiver<PreloadResult>,
-    )> = None;
+    // chains rebuild immediately with loading placeholders for
+    // the missing slots (built-ins effective at once, loading
+    // tracks silent) and each instance attaches at a block
+    // boundary as soon as its own load finishes.
+    let mut preload_rx: Option<PreloadJob> = None;
     let mut pending_editors: Vec<String> = Vec::new();
     // Signatures already load-attempted for an editor: a failed load
     // must not retry (and re-popup) every loop iteration.
@@ -983,7 +1134,7 @@ fn audio_loop(
     // identity/state change (loaded/bypassed/failed) is reported
     // on the next levels event, never delayed by the 1 Hz gate.
     let mut next_diagnostics_ms = 0u64;
-    let mut reported_chain_state: Vec<(String, bool, bool, bool)> = Vec::new();
+    let mut reported_chain_state: Vec<(String, bool, bool, bool, bool)> = Vec::new();
     let mut frame_bytes: Vec<u8> = Vec::with_capacity(8192);
 
     while !shutdown.load(Ordering::SeqCst) {
@@ -1033,7 +1184,7 @@ fn audio_loop(
                     },
                     mic_ring.clone(),
                     events.clone(),
-                    "voice-mic",
+                    "voice-mic".to_string(),
                 ));
             }
             // One capture per needed mixer input, under its own
@@ -1044,7 +1195,7 @@ fn audio_loop(
             for (source_id, kind) in mixer_input_capture_kinds(&config, &activity, &events) {
                 let ring = Arc::new(Ring::new(CAPTURE_RING_CAPACITY_FRAMES));
                 let handle = kind.map(|kind| {
-                    spawn_capture(kind, ring.clone(), events.clone(), "mixer-input")
+                    spawn_capture(kind, ring.clone(), events.clone(), source_id.clone())
                 });
                 captures.mixer_inputs.push((source_id, handle, ring));
             }
@@ -1052,126 +1203,153 @@ fn audio_loop(
                 if let Some(kind) = audio_share_capture_kind(&config, &events) {
                     let ring = Arc::new(Ring::new(CAPTURE_RING_CAPACITY_FRAMES));
                     let handle =
-                        spawn_capture(kind, ring.clone(), events.clone(), "audio-share");
+                        spawn_capture(kind, ring.clone(), events.clone(), "audio-share".to_string());
                     captures.audio_share = Some((handle, ring));
                 }
             }
         }
-        // Preload finished? Swap the chains in at this block boundary.
-        if let Some((_, rx)) = &preload_rx {
-            match rx.try_recv() {
-                Ok(mut preloaded) => {
-                    let (requested, _) = preload_rx.take().unwrap();
-                    // Plugins loaded only for a pending editor (idle
-                    // or bypassed slot) survive the rebuild by being
-                    // attached afterwards; the rebuild itself would
-                    // drop them. Keys are voice slot ids or
-                    // master:<slotId> for the single master chain.
-                    let editor_keys: Vec<String> = preloaded
-                        .keys()
-                        .filter(|key| {
-                            pending_editors
-                                .iter()
-                                .any(|slot_id| parse_preload_key(key).1 == *slot_id)
-                        })
-                        .cloned()
-                        .collect();
-                    let editor_plugins: Vec<(String, (String, LoadedPlugin))> = editor_keys
-                        .into_iter()
-                        .filter_map(|key| preloaded.remove(&key).map(|entry| (key, entry)))
-                        .collect();
-                    let editor_keep: Vec<String> = pending_editors
-                        .iter()
-                        .cloned()
-                        .chain(all_chain_slots(&chain, &node_chains).filter(|slot| slot.plugin.as_ref().is_some_and(|plugin| plugin.has_editor())).map(|slot| slot.slot_id.clone()))
-                        .collect();
-                    (chain, node_chains) = rebuild_all_chains(
-                        &config,
-                        voice_needed,
-                        nodes_needed,
-                        &editor_keep,
-                        &events,
-                        std::mem::take(&mut chain),
-                        std::mem::take(&mut node_chains),
-                        &mut preloaded,
-                    );
-                    for (key, (signature, plugin)) in editor_plugins {
-                        // Attach to the chain the key names: fixed
-                        // or a node chain (Master has no chain).
-                        let (chain_key, slot_id) = parse_preload_key(&key);
-                        let target_chain: Option<&mut Vec<ChainSlot>> =
-                            match chain_key.as_str() {
-                                "voice" => Some(&mut chain),
-                                "master" => None,
-                                node_id => node_chains.get_mut(node_id),
-                            };
-                        if let Some(slot) = target_chain
-                            .and_then(|live| live.iter_mut().find(|slot| slot.slot_id == slot_id))
-                        {
-                            // Only attach when the slot still points at
-                            // the plugin that was loaded for the editor.
-                            if slot.plugin.is_none() && slot.signature == signature {
-                                slot.plugin = Some(plugin);
-                                slot.failed = false;
-                                let cfg = configured_slots(&config)
-                                    .find(|c| c.id == slot.slot_id);
-                                if let Some(cfg) = cfg {
-                                    slot.bypassed = cfg.bypassed;
-                                }
-                            }
+        // Preload completions attach/fail per slot as they
+        // arrive: a slow plug-in queued first must not delay
+        // the attach or the failure badge of the slots behind
+        // it, and no slot passes dry while it loads.
+        let mut preload_finished: Option<Vec<(String, String)>> = None;
+        let mut preload_latency_dirty = false;
+        if let Some(job) = &mut preload_rx {
+            loop {
+                match job.rx.try_recv() {
+                    Ok(PreloadMsg::Loaded { key, signature, plugin }) => {
+                        job.last_progress = std::time::Instant::now();
+                        job.remaining
+                            .retain(|(k, sig)| !(k == &key && sig == &signature));
+                        if attach_preloaded(
+                            &mut chain,
+                            &mut node_chains,
+                            &config,
+                            &key,
+                            &signature,
+                            plugin,
+                        ) {
+                            preload_latency_dirty = true;
                         }
                     }
-                    applied_compensation_frames = emit_latency(&chain, &node_chains, &config, &events);
-                    // Slots added/re-pointed while this preload ran
-                    // were not in its request list: queue them now
-                    // instead of leaving them dry until the next
-                    // unrelated config change. Slots that were
-                    // requested but absent failed to load (already
-                    // reported) and are not retried here.
-                    let missing: Vec<(String, config::SlotConfig)> =
-                        needed_preload(&config, voice_needed, nodes_needed, &chain, &node_chains)
-                            .into_iter()
-                            .filter(|(key, slot)| {
-                                !requested.iter().any(|(requested_key, signature)| {
-                                    requested_key == key && signature == &slot_signature(slot)
-                                })
-                            })
-                            .collect();
-                    if !missing.is_empty() {
-                        let missing_keys: Vec<String> =
-                            missing.iter().map(|(key, _)| key.clone()).collect();
-                        preload_rx = spawn_preload(missing, &events);
-                        if preload_rx.is_none() {
+                    Ok(PreloadMsg::Failed { key, signature }) => {
+                        job.last_progress = std::time::Instant::now();
+                        job.remaining
+                            .retain(|(k, sig)| !(k == &key && sig == &signature));
+                        mark_preload_slot_failed(
+                            &mut chain,
+                            &mut node_chains,
+                            &key,
+                            &signature,
+                        );
+                        // A pending editor for this slot must fail
+                        // once, not retry the load (and its popups)
+                        // every tick.
+                        editor_load_attempts.insert(signature);
+                    }
+                    Ok(PreloadMsg::Done) => {
+                        if !job.remaining.is_empty() {
+                            let keys: Vec<String> =
+                                job.remaining.iter().map(|(key, _)| key.clone()).collect();
                             mark_preload_failed(
                                 &mut chain,
                                 &mut node_chains,
-                                &missing_keys,
+                                &keys,
                                 &events,
-                                "could not spawn the plug-in preload thread",
+                                "preload ended without reporting a result for this slot",
                             );
                         }
+                        preload_finished = Some(job.requested.clone());
+                        break;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        // Preload thread died without reporting
+                        // (panic in vendor load code): unreported
+                        // slots surface as failed, not loading
+                        // forever.
+                        if !job.remaining.is_empty() {
+                            let keys: Vec<String> =
+                                job.remaining.iter().map(|(key, _)| key.clone()).collect();
+                            for (_, signature) in &job.remaining {
+                                editor_load_attempts.insert(signature.clone());
+                            }
+                            mark_preload_failed(
+                                &mut chain,
+                                &mut node_chains,
+                                &keys,
+                                &events,
+                                "preload thread terminated before reporting a result",
+                            );
+                        }
+                        preload_finished = Some(job.requested.clone());
+                        break;
                     }
                 }
-                Err(std::sync::mpsc::TryRecvError::Empty) => {}
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    // Preload thread died without reporting (panic
-                    // in vendor load code): the requested slots
-                    // must surface as failed, not stay dry and
-                    // "loading" forever. The chains were already
-                    // rebuilt immediately, so built-ins and loaded
-                    // slots keep processing.
-                    let (requested, _) = preload_rx.take().unwrap();
+            }
+            if preload_finished.is_none() && job.last_progress.elapsed() > PRELOAD_TIMEOUT {
+                // Hung vendor load: transition unreported slots
+                // to fault now. The thread is told to stop
+                // between slots; a late instance is discarded.
+                job.cancelled.store(true, Ordering::SeqCst);
+                if !job.remaining.is_empty() {
                     let keys: Vec<String> =
-                        requested.iter().map(|(key, _)| key.clone()).collect();
+                        job.remaining.iter().map(|(key, _)| key.clone()).collect();
+                    for (_, signature) in &job.remaining {
+                        editor_load_attempts.insert(signature.clone());
+                    }
                     mark_preload_failed(
                         &mut chain,
                         &mut node_chains,
                         &keys,
                         &events,
-                        "preload thread terminated before reporting a result",
+                        "plug-in load timed out after 60 s (stage=preload-timeout); track silenced, retry by re-selecting the plug-in",
+                    );
+                }
+                preload_finished = Some(job.requested.clone());
+            }
+        }
+        if let Some(requested) = preload_finished {
+            preload_rx = None;
+            if preload_latency_dirty {
+                applied_compensation_frames =
+                    emit_latency(&chain, &node_chains, &config, &events);
+            }
+            // Slots added/re-pointed while this preload ran were
+            // not in its request list: queue them now instead of
+            // leaving them loading until the next unrelated
+            // config change. Requested slots that failed were
+            // already reported and are not retried here.
+            let missing: Vec<(String, config::SlotConfig)> =
+                needed_preload(&config, voice_needed, nodes_needed, &chain, &node_chains)
+                    .into_iter()
+                    .filter(|(key, slot)| {
+                        !requested.iter().any(|(requested_key, signature)| {
+                            requested_key == key && signature == &slot_signature(slot)
+                        })
+                    })
+                    .collect();
+            if !missing.is_empty() {
+                mark_preload_loading(&mut chain, "voice", &missing);
+                for (node_id, slots) in node_chains.iter_mut() {
+                    mark_preload_loading(slots, node_id, &missing);
+                }
+                let missing_keys: Vec<String> =
+                    missing.iter().map(|(key, _)| key.clone()).collect();
+                preload_rx = spawn_preload(missing, &events);
+                if preload_rx.is_none() {
+                    mark_preload_failed(
+                        &mut chain,
+                        &mut node_chains,
+                        &missing_keys,
+                        &events,
+                        "could not spawn the plug-in preload thread",
                     );
                 }
             }
+        } else if preload_latency_dirty {
+            applied_compensation_frames =
+                emit_latency(&chain, &node_chains, &config, &events);
         }
         if chain_version_now != chain_version {
             chain_version = chain_version_now;
@@ -1186,9 +1364,10 @@ fn audio_loop(
             // slow/licensing/hung plug-in load made every newly
             // inserted built-in (and every other structural edit)
             // ineffective until the load finished. Missing
-            // external slots pass dry as loading placeholders and
-            // attach at preload completion; only the slot being
-            // replaced goes dry during its load, never the call.
+            // external slots are loading placeholders (their
+            // track silent, manual bypass excepted) and attach
+            // as each load completes; other tracks and the call
+            // continue.
             let editor_keep: Vec<String> = pending_editors
                 .iter()
                 .cloned()
@@ -1227,9 +1406,10 @@ fn audio_loop(
                 }
             }
             // If a preload is already running for an older config,
-            // its completion rebuild uses the latest config and
-            // re-queues any still-missing slots; the immediate
-            // rebuild above already applied everything else.
+            // its completions attach against the latest chains
+            // (signature-checked) and its finish re-queues any
+            // still-missing slots; the immediate rebuild above
+            // already applied everything else.
         }
         // Live slot sync: parameter/bypass-only configures bump
         // neither capture nor chain version, so apply them to the
@@ -1267,7 +1447,7 @@ fn audio_loop(
 
         // Repeated process() failure: drop the instance (state
         // captured on unload) and force a rebuild so preload
-        // loads a fresh one; dry audio keeps passing meanwhile.
+        // loads a fresh one; the track stays silent meanwhile.
         if preload_rx.is_none()
             && all_chain_slots(&chain, &node_chains)
                 .any(|slot| slot.needs_rebuild)
@@ -1279,6 +1459,7 @@ fn audio_loop(
                     }
                     slot.plugin = None;
                     slot.failed = false;
+                    slot.loading = true;
                     slot.process_failures = 0;
                     slot.process_cooldown_blocks = 0;
                     slot.needs_rebuild = false;
@@ -1416,8 +1597,9 @@ fn audio_loop(
             match editor_slot {
                 Some(slot) => {
                     // Editor for an unloaded plugin: load on the
-                    // preload thread (dry audio keeps passing) and
-                    // retry the editor when it lands. Never load
+                    // preload thread (the track is silent while
+                    // loading, manual bypass excepted) and retry
+                    // the editor when it lands. Never load
                     // synchronously on the audio loop.
                     if slot.plugin.is_none() {
                         let loadable = configured_slots(&editor_config)
@@ -1440,6 +1622,9 @@ fn audio_loop(
                                 }));
                                 continue;
                             }
+                            slot.loading = true;
+                            slot.failed = false;
+                            slot.fault = false;
                             if preload_rx.is_none() {
                                 editor_load_attempts.insert(signature);
                                 // Each displayed slot loads exactly
@@ -1450,6 +1635,16 @@ fn audio_loop(
                                 let entries: Vec<(String, config::SlotConfig)> =
                                     vec![(preload_key(&chain_key, &slot_id), slot_config)];
                                 preload_rx = spawn_preload(entries, &events);
+                                if preload_rx.is_none() {
+                                    slot.loading = false;
+                                    slot.failed = true;
+                                    slot.fault = true;
+                                    events(serde_json::json!({
+                                        "type": "load-failed",
+                                        "slotId": slot_id,
+                                        "reason": "could not spawn the plug-in preload thread",
+                                    }));
+                                }
                             }
                             if !pending_editors.contains(&slot_id) {
                                 pending_editors.push(slot_id);
@@ -1575,7 +1770,8 @@ fn audio_loop(
             if self_capture_warned {
                 events(serde_json::json!({
                     "type": "error",
-                    "message": "出力デバイスのループバックはFluxer自身の再生音（相手の声）も拾います。送信先へ戻る自己キャプチャ循環のため、入力の実効ゲインを制限しました。割当は保持されます。アプリ出力（プロセスループバック、自ツリー除外）への切替を推奨します。",
+                    "source": config.mixer_inputs.first().map(|input| input.source_id.clone()),
+                    "message": "出力デバイスのループバックはFluxer自身の再生音（相手の声）も拾います。送信先へ戻る自己キャプチャ循環のため、入力の実効ゲイン（プリアンプ＋内蔵インサート＋フェーダー＋下流）を制限しました。割当は保持されます。アプリ出力（プロセスループバック、自ツリー除外）への切替を推奨します。",
                 }));
             }
         }
@@ -1618,6 +1814,27 @@ fn audio_loop(
             source_levels.push((std::borrow::Cow::Borrowed("voice-mic"), -120.0, -120.0, false, "inactive"));
         }
 
+        // Fixed track capture not established (thread spawn
+        // failure): explicit silence warning under voice-mic,
+        // the same source fixed-input capture errors carry.
+        // Device-level failures inside the capture thread are
+        // reported as error events with that source already.
+        let fixed_capture_missing =
+            voice_needed && !captures.mic.as_ref().is_some_and(|handle| handle.started());
+        if fixed_capture_missing != fixed_capture_warned {
+            fixed_capture_warned = fixed_capture_missing;
+            events(serde_json::json!({
+                "type": "silence-warning",
+                "source": "voice-mic",
+                "silent": fixed_capture_missing,
+                "message": if fixed_capture_missing {
+                    "固定入力のキャプチャが成立していません。入力デバイスを確認してください。"
+                } else {
+                    "固定入力のキャプチャを開始しました。"
+                },
+            }));
+        }
+
         if mixer_inputs_needed {
             // Levels are per source id; silence is aggregate over
             // every captured mixer input (any signal clears it).
@@ -1626,10 +1843,10 @@ fn audio_loop(
             for (source_id, handle, ring) in captures.mixer_inputs.iter() {
                 input_part.fill(0.0);
                 ring.pull(&mut input_part);
-                if handle.is_some() {
+                if handle.as_ref().is_some_and(|handle| handle.started()) {
                     any_capture = true;
                     if silence_source.as_deref() != Some(source_id.as_str())
-                        && !silence_warned
+                        && silence_warned.is_none()
                     {
                         silence_source = Some(source_id.clone());
                     }
@@ -1657,7 +1874,7 @@ fn audio_loop(
                         left,
                         right,
                         clipped(&input_part),
-                        if handle.is_none() {
+                        if !handle.as_ref().is_some_and(|handle| handle.started()) {
                             "no-input"
                         } else if !routed {
                             "unrouted"
@@ -1688,27 +1905,41 @@ fn audio_loop(
                 }
             }
             // Silence warning is always on (fixed threshold/delay
-            // in dsp::SilenceDetector; no profile toggle).
-            let warning = any_capture && silence.observe(&mixer_raw_block, now_ms);
+            // in dsp::SilenceDetector; no profile toggle). A
+            // capture that never established (invalid kind,
+            // validation refusal, spawn failure) warns as
+            // no-capture instead of staying silent about silence.
+            let warning: Option<&'static str> = if any_capture {
+                silence.observe(&mixer_raw_block, now_ms).then_some("silent")
+            } else if !captures.mixer_inputs.is_empty() {
+                if silence_source.is_none() {
+                    silence_source = captures
+                        .mixer_inputs
+                        .first()
+                        .map(|(source_id, _, _)| source_id.clone());
+                }
+                Some("no-capture")
+            } else {
+                None
+            };
             if warning != silence_warned {
                 silence_warned = warning;
                 events(serde_json::json!({
                     "type": "silence-warning",
                     "source": silence_source.clone().unwrap_or_else(|| "input-1".to_string()),
-                    "silent": warning,
-                    "message": if warning {
-                        "入力が無音です。対象アプリがASIO出力の場合、WASAPIループバックでは取得できません。オーディオインターフェースのループバック入力ペアを選択してください。"
-                    } else if any_capture {
-                        "入力の音声を検出しました。"
-                    } else {
-                        "入力は停止中です。"
+                    "silent": warning.is_some(),
+                    "message": match warning {
+                        Some("no-capture") => "入力キャプチャが成立していません。選択した入力・アプリ出力を確認してください（理由は直前のエラー表示）。",
+                        Some(_) => "入力が無音です。対象アプリがASIO出力の場合、WASAPIループバックでは取得できません。オーディオインターフェースのループバック入力ペアを選択してください。",
+                        None if any_capture => "入力の音声を検出しました。",
+                        None => "入力は停止中です。",
                     },
                 }));
             }
-        } else if silence_warned {
+        } else if silence_warned.is_some() {
             // Track off / capture released: a stale silence
             // warning must not stick in the UI.
-            silence_warned = false;
+            silence_warned = None;
             events(serde_json::json!({
                 "type": "silence-warning",
                 "source": silence_source.clone().unwrap_or_else(|| "input-1".to_string()),
@@ -1746,50 +1977,51 @@ fn audio_loop(
         // routing, no strip preamp/fader/pan/mute, no bus, no
         // master, no PTT. Screen-share audio direct wins over
         // audio share (one direct ScreenShareAudio track).
-        let share_direct_live = audio_share_needed;
+        // Direct share only sounds when its capture actually
+        // established. A designation that may contain own
+        // playback (output-device loopback / unknown system
+        // audio) is refused in audio_share_capture_kind with an
+        // explicit reason and never captured: attenuating the
+        // whole share and resending own playback quieter is
+        // not a substitute for separation. Process loopback
+        // (own tree excluded) and IF loopback input pairs
+        // (TotalMix etc., no own playback) share at full level.
+        let share_capture_established = captures
+            .audio_share
+            .as_ref()
+            .is_some_and(|(handle, _)| handle.started());
+        let share_direct_live = audio_share_needed && share_capture_established;
         share_direct_block.fill(0.0);
         if share_direct_live {
             if let Some((_, ring)) = &captures.audio_share {
                 ring.pull(&mut share_direct_block);
-                if config.audio_share_self_captures() {
-                    // Render-loopback direct share recaptures own
-                    // playback (remote voice / monitor): cap the
-                    // direct path at the feedback ceiling and
-                    // warn, instead of resending it at unity.
-                    let cap = dsp::db_to_gain(config::FEEDBACK_LOOP_GAIN_CAP_DB);
-                    for sample in share_direct_block.iter_mut() {
-                        *sample = dsp::sanitize(*sample * cap);
-                    }
-                }
                 clamp_output(&mut share_direct_block);
             }
         }
-        if share_direct_live && config.audio_share_self_captures() != share_self_capture_warned {
-            share_self_capture_warned = config.audio_share_self_captures();
-            if share_self_capture_warned {
-                events(serde_json::json!({
-                    "type": "error",
-                    "message": "出力デバイスのループバック音声共有はFluxer自身の再生音（相手の声）も拾います。直接共有の実効ゲインを-12dBに制限しました。アプリ出力（プロセスループバック、自ツリー除外）またはIFループバック入力ペアへの切替を推奨します。",
-                }));
-            }
-        }
-        // ASIO blind spot on the share path: warn instead of
-        // pretending the designated output is being captured.
-        // Reported under its own source so it neither clears nor
-        // is cleared by the mixer-input warning.
-        let share_warning = share_direct_live
-            && captures.audio_share.is_some()
-            && share_silence.observe(&share_direct_block, now_ms);
+        // ASIO blind spot / capture-not-established on the share
+        // path: warn instead of pretending the designated
+        // output is being shared. Reported under its own
+        // source so it neither clears nor is cleared by the
+        // mixer-input warning.
+        let share_warning: Option<&'static str> = if !audio_share_needed {
+            None
+        } else if !share_capture_established {
+            Some("no-capture")
+        } else if share_silence.observe(&share_direct_block, now_ms) {
+            Some("silent")
+        } else {
+            None
+        };
         if share_warning != share_silence_warned {
             share_silence_warned = share_warning;
             events(serde_json::json!({
                 "type": "silence-warning",
                 "source": "audio-share",
-                "silent": share_warning,
-                "message": if share_warning {
-                    "音声共有が無音です。対象アプリがASIO出力の場合、WASAPIループバックでは取得できません。IFのループバック入力ペア（TotalMix等）を共有先に選択してください。"
-                } else {
-                    "音声共有の音声を検出しました。"
+                "silent": share_warning.is_some(),
+                "message": match share_warning {
+                    Some("no-capture") => "音声共有のキャプチャが成立していないため直接共有を停止しています。共有先の選択を確認してください（理由は直前のエラー表示）。",
+                    Some(_) => "音声共有が無音です。対象アプリがASIO出力の場合、WASAPIループバックでは取得できません。IFのループバック入力ペア（TotalMix等）を共有先に選択してください。",
+                    None => "音声共有の音声を検出しました。",
                 },
             }));
         }
@@ -2084,6 +2316,7 @@ fn audio_loop(
                                 || slot.plugin.is_some() != reported.1
                                 || slot.bypassed != reported.2
                                 || slot.failed != reported.3
+                                || slot.loading != reported.4
                         },
                     )
             };
@@ -2111,6 +2344,7 @@ fn audio_loop(
                             "loaded": slot.plugin.is_some(),
                             "bypassed": slot.bypassed,
                             "failed": slot.failed,
+                            "loading": slot.loading,
                             "processed": slot.diag_processed,
                             "inDb": slot.diag_in_db,
                             "outDb": slot.diag_out_db,
@@ -2126,6 +2360,7 @@ fn audio_loop(
                             slot.plugin.is_some(),
                             slot.bypassed,
                             slot.failed,
+                            slot.loading,
                         )
                     })
                     .collect();
@@ -2178,16 +2413,24 @@ fn audio_loop(
 fn process_table_for<'a>(
     inputs: impl Iterator<Item = &'a config::CaptureInputConfig>,
 ) -> Vec<config::ProcessInfo> {
+    if !inputs
+        .into_iter()
+        .any(|input| input.capture_category() == "process")
+    {
+        return Vec::new();
+    }
     #[cfg(windows)]
     {
-        if inputs.into_iter().any(|input| input.input_kind == "wasapi-process-loopback") {
-            return crate::capture_windows::list_processes();
-        }
-        Vec::new()
+        crate::capture_windows::list_processes()
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
     {
-        let _ = inputs;
+        // /proc table: an empty table here refused every Linux
+        // app-output capture as "app not found" (H-1).
+        crate::capture::list_processes()
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
         Vec::new()
     }
 }
@@ -2201,6 +2444,7 @@ fn capture_kind_for(
     config: &EngineConfig,
     events: &EventSink,
     processes: &[config::ProcessInfo],
+    source: &str,
 ) -> Option<CaptureKind> {
     // Group wins over kind notation: a capture-endpoint
     // loopback (Stereo Mix / IF pair, legacy wasapi-loopback
@@ -2211,6 +2455,7 @@ fn capture_kind_for(
             if input.input_kind == "virtual-device" {
                 events(serde_json::json!({
                     "type": "error",
+                    "source": source,
                     "message": "virtual audio devices are unsupported; use IF loopback pair or process loopback",
                 }));
                 return None;
@@ -2245,6 +2490,7 @@ fn capture_kind_for(
                     Err(message) => {
                         events(serde_json::json!({
                             "type": "error",
+                            "source": source,
                             "message": message,
                         }));
                         None
@@ -2255,6 +2501,7 @@ fn capture_kind_for(
                 // Never pretend: no target app selected means no capture.
                 events(serde_json::json!({
                     "type": "error",
+                    "source": source,
                     "message": "アプリ出力が選択されていません。アプリ出力を指定してください。",
                 }));
                 None
@@ -2263,7 +2510,8 @@ fn capture_kind_for(
         other => {
             events(serde_json::json!({
                 "type": "error",
-                "message": format!("input kind '{other}' not supported by Windows engine"),
+                "source": source,
+                "message": format!("input kind '{other}' cannot be captured (own playback cannot be excluded); select an app output or an IF loopback input pair"),
             }));
             None
         }
@@ -2285,33 +2533,46 @@ fn mixer_input_capture_kinds(
         .map(|input| {
             (
                 input.source_id.clone(),
-                capture_kind_for(input, config, events, &processes),
+                capture_kind_for(input, config, events, &processes, &input.source_id),
             )
         })
         .collect()
 }
 
-/// Designated audio-share output capture kind (direct; the same
-/// endpoint/app/process-loopback validation as mixer inputs,
-/// including own-tree exclusion and PID-reuse checks).
+/// Designated audio-share output capture kind (direct).
+/// Ruling: a designation that may contain own playback and
+/// cannot separate it (output-device loopback, unknown system
+/// audio) is refused here with the reason, and direct share
+/// stops; it is never captured and resent attenuated.
+/// Process loopback (own tree excluded by validation) and
+/// capture endpoints (IF/TotalMix loopback input pairs, no
+/// own playback) share at full level.
 fn audio_share_capture_kind(config: &EngineConfig, events: &EventSink) -> Option<CaptureKind> {
     let designated = config.settings.audio_share_output.as_ref()?;
+    if config.audio_share_self_captures() {
+        events(serde_json::json!({
+            "type": "error",
+            "source": "audio-share",
+            "message": "出力デバイスのループバックはFluxer自身の再生音（相手の声）も含み分離できないため、直接音声共有を停止しました。アプリ出力（プロセスループバック、自ツリー除外）またはIFのループバック入力ペア（TotalMix等、自再生音が乗っていない入力）を共有先に選択してください。",
+        }));
+        return None;
+    }
     let processes = process_table_for(std::iter::once(designated));
-    capture_kind_for(designated, config, events, &processes)
+    capture_kind_for(designated, config, events, &processes, "audio-share")
 }
 /// Rebuild one insert chain (VST3 + built-in, same slots;
-/// voice capacity 16, master capacity exactly 5).
+/// capacity 16 per displayed track; Master has no chain).
 /// `old` is the previous chain. Reorder preserves built-in state:
 /// a still-active built-in slot reuses its processor matched by
 /// slot id (not position), with parameter changes smoothed.
 /// VST3 instances are preserved across a rebuild when slot id and
 /// path|classId signature match (reorder / built-in tweak never
 /// reloads a plugin). New or changed VST3 slots are loaded by the
-/// preload thread while that slot passes dry, then attached at
-/// a block boundary via `preloaded`. Everything else in `old`
-/// is dropped
-/// here. Total chain latency is recalculated and reported by the
-/// caller after every rebuild (built-ins contribute 0).
+/// preload thread while their track is silent (loading state,
+/// manual bypass excepted), then attached at a block boundary.
+/// Everything else in `old` is dropped here. Total chain latency
+/// is recalculated and reported by the caller after every rebuild
+/// (built-ins contribute 0).
 fn rebuild_chain(
     config: &EngineConfig,
     slots: &[config::SlotConfig],
@@ -2342,6 +2603,7 @@ fn rebuild_chain(
                 builtin_processor: None,
                 failed: false,
                 fault: false,
+                loading: false,
                 configured_bypassed: false,
                 diag_in_db: -120.0,
                 diag_out_db: -120.0,
@@ -2370,6 +2632,7 @@ fn rebuild_chain(
                 builtin_processor: None,
                 failed: false,
                 fault: false,
+                loading: false,
                 configured_bypassed: false,
                 diag_in_db: -120.0,
                 diag_out_db: -120.0,
@@ -2434,6 +2697,7 @@ fn rebuild_chain(
                 return ChainSlot {
                     failed: true,
                     fault: true,
+                    loading: false,
                     configured_bypassed: slot.bypassed,
                     ..base
                 };
@@ -2459,14 +2723,15 @@ fn rebuild_chain(
                 return ChainSlot { bypassed: slot.bypassed, configured_bypassed: slot.bypassed, plugin: Some(plugin), ..base };
             }
             // Never load synchronously on the audio loop: a missing
-            // instance means preload is still running (marked
-            // loading, fault cleared) or already reported
-            // load-failed. A failed slot silences its track;
-            // dry pass would be raw-mic sending past the chain.
+            // instance means preload is still running (the caller
+            // marks it loading, fault cleared) or already reported
+            // load-failed. Either way the track is silent until
+            // attach; dry pass would be raw sending past the chain.
             let _ = events;
             ChainSlot {
                 failed: true,
                 fault: true,
+                loading: false,
                 configured_bypassed: slot.bypassed,
                 ..base
             }
@@ -2605,7 +2870,7 @@ fn rebuild_all_chains(
 /// loaded via chain rebuild.
 const PROCESS_FAILURE_REBUILD_AFTER: u32 = 5;
 
-/// Dry cooldown before retrying a failed process(): 1 s, 2 s,
+/// Fault-silence cooldown before retrying a failed process(): 1 s, 2 s,
 /// 4 s, 8 s, capped at 30 s (5 ms blocks).
 fn process_retry_cooldown_blocks(failures: u32) -> u32 {
     let shift = failures.saturating_sub(1).min(5);
@@ -2615,9 +2880,10 @@ fn process_retry_cooldown_blocks(failures: u32) -> u32 {
 /// Run one block through an insert chain (built-in DSP nodes and
 /// VST3 instances mixed). Manual bypass passes dry by choice;
 /// a fault slot (load failure / crash isolation / process
-/// failure) silences its whole track instead of passing dry,
-/// which would be raw sending past the visible chain. Other
-/// tracks and the call continue. Shared by all three chains.
+/// failure) or a still-loading external slot silences its whole
+/// track instead of passing dry, which would be raw sending
+/// past the visible chain. Other tracks and the call continue.
+/// Shared by all three chains.
 fn process_chain(chain: &mut [ChainSlot], block: &mut [f32], meters_visible: bool, events: &EventSink) {
     // Previous slot's output peak is this slot's input peak:
     // one scan per processed slot instead of two channel scans
@@ -2669,7 +2935,7 @@ fn process_chain(chain: &mut [ChainSlot], block: &mut [f32], meters_visible: boo
             prev_out_db = Some(slot.diag_out_db);
             continue;
         }
-        // process() failure recovery: dry bypass with an
+        // process() failure recovery: fault silence with an
         // exponential cooldown, then retry the same instance;
         // repeated failure requests a rebuild (fresh instance).
         // A non-OK tresult is NOT a confirmed crash and never
@@ -2718,7 +2984,7 @@ fn process_chain(chain: &mut [ChainSlot], block: &mut [f32], meters_visible: boo
     }
     if chain
         .iter()
-        .any(|slot| slot.fault && !slot.configured_bypassed)
+        .any(|slot| (slot.fault || slot.loading) && !slot.configured_bypassed)
     {
         block.fill(0.0);
         for slot in chain.iter_mut() {
@@ -2759,6 +3025,7 @@ mod editor_slot_tests {
             builtin_processor: None,
             failed: false,
             fault: false,
+            loading: false,
             configured_bypassed: false,
             diag_in_db: -120.0,
             diag_out_db: -120.0,
@@ -2926,7 +3193,10 @@ mod editor_slot_tests {
         let input_chain = node_chains.get_mut("input-1").expect("input chain");
         mark_preload_loading(input_chain, "input-1", &needed);
         assert!(input_chain[0].builtin_processor.is_some() && !input_chain[0].bypassed);
-        assert!(input_chain[1].plugin.is_none() && !input_chain[1].failed, "loading, not failed");
+        assert!(
+            input_chain[1].plugin.is_none() && !input_chain[1].failed && input_chain[1].loading,
+            "loading, not failed"
+        );
         let mut buffer = vec![0.5f32; BLOCK_FRAMES * 2];
         process_chain(input_chain, &mut buffer, true, &events);
         assert!(buffer.iter().all(|sample| *sample == 0.0));
@@ -3035,6 +3305,7 @@ mod editor_slot_tests {
             builtin_processor: Some(processor),
             failed: false,
             fault: false,
+            loading: false,
             configured_bypassed: false,
             diag_in_db: -120.0,
             diag_out_db: -120.0,
@@ -3138,6 +3409,7 @@ mod editor_slot_tests {
             builtin_processor: None,
             failed: true,
             fault: true,
+            loading: false,
             configured_bypassed,
             diag_in_db: -120.0,
             diag_out_db: -120.0,
@@ -3157,6 +3429,145 @@ mod editor_slot_tests {
         let mut block = vec![0.5, 0.5];
         process_chain(&mut [make(true)], &mut block, false, &events);
         assert_eq!(block, vec![0.5, 0.5], "manual bypass passes dry");
+    }
+
+    #[test]
+    fn loading_slot_silences_track_unless_manually_bypassed() {
+        // Read/reload/placeholder dry pass is abolished: a
+        // loading external slot silences its track exactly like
+        // a fault, manual bypass excepted.
+        let events: EventSink = std::sync::Arc::new(|_| {});
+        let make = |configured_bypassed: bool| ChainSlot {
+            slot_id: "loading".into(),
+            signature: String::new(),
+            bypassed: true,
+            plugin: None,
+            builtin: None,
+            builtin_processor: None,
+            failed: false,
+            fault: false,
+            loading: true,
+            configured_bypassed,
+            diag_in_db: -120.0,
+            diag_out_db: -120.0,
+            diag_processed: false,
+            held_builtin_gr_db: 0.0,
+            held_builtin_clip: false,
+            held_builtin_in_db: -120.0,
+            held_builtin_out_db: -120.0,
+            held_builtin_gate_open: None,
+            process_failures: 0,
+            process_cooldown_blocks: 0,
+            needs_rebuild: false,
+        };
+        let mut block = vec![0.5, 0.5];
+        process_chain(&mut [make(false)], &mut block, false, &events);
+        assert_eq!(block, vec![0.0, 0.0], "loading: no dry pass");
+        let mut block = vec![0.5, 0.5];
+        process_chain(&mut [make(true)], &mut block, false, &events);
+        assert_eq!(block, vec![0.5, 0.5], "manual bypass passes dry");
+    }
+
+    #[test]
+    fn direct_share_refuses_self_capturing_designation() {
+        // Ruling: output-device loopback direct share stops
+        // with a reason (no -12 dB attenuated resend); an IF
+        // loopback input pair (no own playback) shares.
+        let captured: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink = captured.clone();
+        let events: EventSink = Arc::new(move |value| sink.lock().unwrap().push(value));
+        let designated = |kind: &str, group: Option<&str>| config::CaptureInputConfig {
+            source_id: String::new(),
+            input_kind: kind.into(),
+            input_group: group.map(str::to_string),
+            device_id: Some("{dev}".into()),
+            target_process_id: None,
+            target_process_name: None,
+            channel_pair_start: Some(2),
+        };
+        let mut config = EngineConfig::default();
+        config.settings.audio_share_enabled = true;
+        config.settings.audio_share_output =
+            Some(designated("wasapi-loopback", Some("render-loopback")));
+        assert!(audio_share_capture_kind(&config, &events).is_none());
+        let errors = captured.lock().unwrap();
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0]["source"], "audio-share");
+        assert!(errors[0]["message"].as_str().unwrap().contains("直接音声共有を停止"));
+        drop(errors);
+        // Unknown system audio may contain own playback: refused.
+        config.settings.audio_share_output = Some(designated("unknown-system-audio", None));
+        assert!(audio_share_capture_kind(&config, &events).is_none());
+        // IF/TotalMix loopback input pair: shareable, pair kept.
+        config.settings.audio_share_output =
+            Some(designated("wasapi-loopback", Some("capture")));
+        assert_eq!(
+            audio_share_capture_kind(&config, &events),
+            Some(CaptureKind::Endpoint {
+                device_id: Some("{dev}".into()),
+                channel_pair_start: 2,
+            })
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn preload_attach_and_failure_update_slot_state_immediately() {
+        // Per-slot completion: attach clears loading/fault and
+        // restores the configured bypass; failure marks fault
+        // at once instead of waiting for later loads.
+        let mut config = EngineConfig::default();
+        config.slots = vec![slot("ext")];
+        let signature = slot_signature(&config.slots[0]);
+        let make_chain = |signature: &str| {
+            vec![ChainSlot {
+                slot_id: "ext".into(),
+                signature: signature.into(),
+                bypassed: true,
+                plugin: None,
+                builtin: None,
+                builtin_processor: None,
+                failed: false,
+                fault: false,
+                loading: true,
+                configured_bypassed: false,
+                diag_in_db: -120.0,
+                diag_out_db: -120.0,
+                diag_processed: false,
+                held_builtin_gr_db: 0.0,
+                held_builtin_clip: false,
+                held_builtin_in_db: -120.0,
+                held_builtin_out_db: -120.0,
+                held_builtin_gate_open: None,
+                process_failures: 0,
+                process_cooldown_blocks: 0,
+                needs_rebuild: false,
+            }]
+        };
+        let mut chain = make_chain(&signature);
+        let mut node_chains = NodeChains::new();
+        assert!(attach_preloaded(
+            &mut chain,
+            &mut node_chains,
+            &config,
+            "ext",
+            &signature,
+            LoadedPlugin::dummy_for_test(),
+        ));
+        assert!(chain[0].plugin.is_some() && !chain[0].loading && !chain[0].bypassed);
+        // Stale signature never attaches.
+        let mut chain = make_chain("other|sig");
+        assert!(!attach_preloaded(
+            &mut chain,
+            &mut node_chains,
+            &config,
+            "ext",
+            &signature,
+            LoadedPlugin::dummy_for_test(),
+        ));
+        assert!(chain[0].plugin.is_none() && chain[0].loading);
+        mark_preload_slot_failed(&mut chain, &mut node_chains, "ext", "other|sig");
+        assert!(chain[0].failed && chain[0].fault && !chain[0].loading);
     }
 
     #[test]
