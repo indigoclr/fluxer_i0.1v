@@ -113,16 +113,95 @@ export function localPlaybackGain(outputVolumePercent: number, deafened: boolean
 	return deafened ? 0 : boostedVoiceVolumePercentToTrackVolume(outputVolumePercent);
 }
 
+/** Every deafen source that silences local playback (Discord
+ * receive, Monitor, mic-test return): Fluxer self/server deafen
+ * and the Discord Bot's self/server deafen. The displayed
+ * deafen state in either voice surface must be the effective
+ * state here; previously only Fluxer self-deafen was wired, so
+ * a Discord server-deafen (or Fluxer server-deafen) left
+ * Discord receive and Monitor audible. */
+export interface LocalDeafenState {
+	fluxerSelfDeaf: boolean;
+	fluxerServerDeaf: boolean;
+	discordSelfDeaf: boolean;
+	discordServerDeaf: boolean;
+}
+
+export function isLocalPlaybackDeafened(state: LocalDeafenState): boolean {
+	return (
+		state.fluxerSelfDeaf ||
+		state.fluxerServerDeaf ||
+		state.discordSelfDeaf ||
+		state.discordServerDeaf
+	);
+}
+
+/** Last known Discord Bot deafen state: a transient IPC failure
+ * must not un-deafen playback the Bot still reports deafened. */
+let lastDiscordDeafened = false;
+
+async function discordBotDeafened(): Promise<boolean> {
+	try {
+		const api = (
+			window as unknown as {
+				fluxerStudio?: {
+					discordState?: () => Promise<{botSelfDeaf?: boolean; botServerDeaf?: boolean}>;
+				};
+			}
+		).fluxerStudio;
+		if (api?.discordState == null) return lastDiscordDeafened;
+		const state = await api.discordState();
+		lastDiscordDeafened = state.botSelfDeaf === true || state.botServerDeaf === true;
+		return lastDiscordDeafened;
+	} catch {
+		return lastDiscordDeafened;
+	}
+}
+
+/** Effective deafen for every local playback path. */
+export async function currentLocalPlaybackDeafened(): Promise<boolean> {
+	try {
+		const [{getEffectiveAudioState}, discordDeafened] = await Promise.all([
+			import('@app/features/voice/engine/VoiceEffectiveAudioState'),
+			discordBotDeafened(),
+		]);
+		const fluxer = getEffectiveAudioState();
+		return isLocalPlaybackDeafened({
+			fluxerSelfDeaf: fluxer.selfDeaf,
+			fluxerServerDeaf: fluxer.serverDeaf,
+			discordSelfDeaf: discordDeafened,
+			discordServerDeaf: false,
+		});
+	} catch {
+		return lastDiscordDeafened;
+	}
+}
+
 async function currentLocalPlaybackGain(): Promise<number> {
 	try {
-		const [{default: VoiceSettings}, {default: LocalVoiceState}] = await Promise.all([
+		const [{default: VoiceSettings}, deafened] = await Promise.all([
 			import('@app/features/voice/state/VoiceSettings'),
-			import('@app/features/voice/state/LocalVoiceState'),
+			currentLocalPlaybackDeafened(),
 		]);
-		return localPlaybackGain(VoiceSettings.getOutputVolume(), LocalVoiceState.getSelfDeaf());
+		return localPlaybackGain(VoiceSettings.getOutputVolume(), deafened);
 	} catch {
-		return 1;
+		return lastDiscordDeafened ? 0 : 1;
 	}
+}
+
+/** Mic-test return and Monitor both play Master OUT itself:
+ * while the mic test runs, Monitor frames are dropped (and any
+ * ringing Monitor player stopped) so the same signal is never
+ * heard twice at two delays. */
+let micTestMonitorActive = false;
+
+export function setMicTestMonitorActive(active: boolean): void {
+	micTestMonitorActive = active;
+	if (active) stopPlayer(MASTER_OUT_BUS);
+}
+
+export function isMicTestMonitorActive(): boolean {
+	return micTestMonitorActive;
 }
 
 async function startPlayer(bus: number): Promise<void> {
@@ -202,8 +281,9 @@ async function startPlayer(bus: number): Promise<void> {
 						stopPlayer(bus);
 					}
 				}).catch(() => undefined);
-				// Output volume / deafen changes apply within a
-				// second, without restarting the player.
+				// Output volume / deafen changes apply within
+				// 250 ms, without restarting the player (a deafen
+				// must silence the ring promptly, not after 1 s).
 				void currentLocalPlaybackGain().then((gain) => {
 					if (busState(bus).player === current) current.outputGain.gain.value = gain;
 				}).catch(() => undefined);
@@ -215,7 +295,7 @@ async function startPlayer(bus: number): Promise<void> {
 				// the short release.
 				const idleLimitMs = bus === DISCORD_RECEIVE_BUS ? 30_000 : 3000;
 				if (Date.now() - current.lastFrameAt > idleLimitMs) stopPlayer(bus);
-			}, 1000),
+			}, 250),
 		};
 		const state = busState(bus);
 		state.player = current;
@@ -272,7 +352,10 @@ export function ensureStudioLocalMonitor(): void {
 		subscribed = true;
 		globalPcm.subscribe((frame) => {
 			const isMonitorFrame =
-				isStudioMixerUiVisible() && frame.bus === MASTER_OUT_BUS && frame.localMonitor === true;
+				!micTestMonitorActive &&
+				isStudioMixerUiVisible() &&
+				frame.bus === MASTER_OUT_BUS &&
+				frame.localMonitor === true;
 			if (
 				(!isMonitorFrame && frame.bus !== DISCORD_RECEIVE_BUS) ||
 				frame.channels !== 2 ||
