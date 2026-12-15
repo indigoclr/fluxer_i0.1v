@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+import {isAudioShareOnlyPublications, type AudioSharePublicationLike} from '@app/features/voice/components/mixer/AudioShareOutput';
 import {dedupeTrackRefsByParticipantAndSource} from '@app/features/voice/components/VoiceParticipantRenderUtils';
 import ScreenSharePublicationMigration, {
 	isScreenShareMigrationCandidatePublication,
@@ -61,4 +62,22 @@ export function splitVoiceCallRenderableTracks(
 		screenShareTracks: dedupeScreenShareTracks(screens),
 		cameraTracksAll: dedupeTrackRefsByParticipantAndSource(camerasPlusPlaceholders),
 	};
+}
+
+
+/** Placeholder screen-share refs for audio-share-only participants. */
+export function audioShareOnlyScreenShareTracks(
+	participants: ReadonlyArray<TrackReferenceOrPlaceholder['participant']>,
+	existingScreenShareTracks: ReadonlyArray<TrackReferenceOrPlaceholder>,
+): Array<TrackReferenceOrPlaceholder> {
+	const existing = new Set(existingScreenShareTracks.map((tr) => tr.participant.identity));
+	const out: Array<TrackReferenceOrPlaceholder> = [];
+	for (const participant of participants) {
+		if (existing.has(participant.identity)) continue;
+		const publications = Array.from(participant.trackPublications.values()) as Array<AudioSharePublicationLike>;
+		if (isAudioShareOnlyPublications(publications)) {
+			out.push({participant, source: VoiceTrackSource.ScreenShare as TrackReferenceOrPlaceholder['source']});
+		}
+	}
+	return out;
 }
