@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+import {STEREO_BUS_DISPLAY_NAME} from '@fluxer/desktop_ipc/src/DesktopLabels';
+
 /**
  * Latency readout shown at the top of the master strip, in the
  * section where input/bus strips carry their input preamp.
@@ -53,8 +55,17 @@ export function formatLatencyMs0(value: number | null | undefined): string {
 	return String(Math.round(Math.max(0, value))).padStart(3, ' ');
 }
 
+export interface MasterLatencyRow {
+	label: string;
+	value: string;
+}
+
 export interface MasterLatencyLines {
 	headline: string;
+	/** Detail rows for the Master strip's empty insert area:
+	 * one label/value per row at readable size, instead of
+	 * cramming every value into the top preamp section. */
+	rows: Array<MasterLatencyRow>;
 	pluginLine: string;
 	measuredLine: string;
 	/** Narrow-strip variants: same fixed-width digits, shorter
@@ -76,11 +87,24 @@ export function masterLatencyLines(info: MixerLatencyInfo | null | undefined): M
 			? `送信経路レイテンシ推定 約${info.estimatedMs.toFixed(0)}ms（ネットワーク／Opus／受信側除く）`
 			: '送信経路レイテンシ推定 未取得',
 		`内訳 キャプチャ約${formatLatencyMs1(info?.captureMs).trim()}＋ブロック${formatLatencyMs1(info?.engineBlockMs).trim()}＋プラグイン最長経路${formatLatencyMs1(info?.pluginMs).trim()}＋再生約${formatLatencyMs1(info?.workletMs).trim()}ms`,
-		`補正${formatLatencyMs1(info?.compensationMs).trim()}msは追加入力を遅らせて固定チェーンと揃える遅延で、送信経路推定には加算しない。固定直行と固定→Bus経由の時間差は表示のみで補正対象外`,
+		`補正${formatLatencyMs1(info?.compensationMs).trim()}msは追加入力を遅らせて固定チェーンと揃える遅延で、送信経路推定には加算しない。固定直行と固定→${STEREO_BUS_DISPLAY_NAME}経由の時間差は表示のみで補正対象外`,
 		finite(info?.measuredCaptureMs) || finite(info?.tickLateMs)
 			? `実測 キャプチャ滞留${formatLatencyMs1(info?.measuredCaptureMs).trim()}ms／ティック遅れ最大${formatLatencyMs1(info?.tickLateMs).trim()}ms`
 			: '実測 未取得',
 	];
 	if (info?.pluginBreakdown) detailParts.push(`プラグイン内訳 ${info.pluginBreakdown}`);
-	return {headline, pluginLine, measuredLine, pluginLineCompact, measuredLineCompact, detail: detailParts.join('。')};
+	const row = (label: string, value: number | null | undefined): MasterLatencyRow => ({
+		label,
+		value: `${formatLatencyMs1(value).trim()}ms`,
+	});
+	const rows = [
+		row('PLG', info?.pluginMs),
+		row('補正', info?.compensationMs),
+		row('CAP実測', info?.measuredCaptureMs),
+		row('ティック遅れ', info?.tickLateMs),
+		row('CAP推定', info?.captureMs),
+		row('ブロック', info?.engineBlockMs),
+		row('再生', info?.workletMs),
+	];
+	return {headline, rows, pluginLine, measuredLine, pluginLineCompact, measuredLineCompact, detail: detailParts.join('。')};
 }
