@@ -360,13 +360,13 @@ describe('StudioEngine lifecycle (fake engine process)', () => {
 		return {engine, logPath};
 	}
 
-	function commands(logPath: string): Array<{type: string; slotId?: string; x?: number; y?: number; configureSequence?: number; profile?: StudioProfile}> {
+	function commands(logPath: string): Array<{type: string; slotId?: string; x?: number; y?: number; alwaysOnTop?: boolean; configureSequence?: number; profile?: StudioProfile}> {
 		try {
 			return fs
 				.readFileSync(logPath, 'utf8')
 				.split('\n')
 				.filter(Boolean)
-				.map((line) => JSON.parse(line) as {type: string; slotId?: string; x?: number; y?: number; configureSequence?: number; profile?: StudioProfile});
+				.map((line) => JSON.parse(line) as {type: string; slotId?: string; x?: number; y?: number; alwaysOnTop?: boolean; configureSequence?: number; profile?: StudioProfile});
 		} catch {
 			return [];
 		}
@@ -407,6 +407,22 @@ describe('StudioEngine lifecycle (fake engine process)', () => {
 		await waitFor(() => commands(logPath).some((command) => command.type === 'open-editor'));
 		const open = commands(logPath).find((command) => command.type === 'open-editor');
 		expect(open).toMatchObject({slotId: 'slot-1', x: -120, y: 340});
+	});
+
+	it('applies an always-on-top toggle to open editors on profile save', async () => {
+		const {engine, logPath} = makeEngine('ready-pcm');
+		const base = profileWithSlot();
+		expect(engine.openEditor('slot-1', base).ok).toBe(true);
+		await waitFor(() => commands(logPath).some((command) => command.type === 'open-editor'));
+		// Toggling the setting while the editor is open sends the
+		// live command; an unchanged save does not resend it.
+		const on: StudioProfile = {...base, settings: {...base.settings, pluginEditorAlwaysOnTop: true}};
+		engine.configure(on);
+		engine.configure(on);
+		await waitFor(() => commands(logPath).some((command) => command.type === 'editor-always-on-top'));
+		await sleep(100);
+		const toggles = commands(logPath).filter((command) => command.type === 'editor-always-on-top');
+		expect(toggles).toEqual([{type: 'editor-always-on-top', alwaysOnTop: true}]);
 	});
 
 	it('queues an editor open during shutdown and replays it after respawn', async () => {
