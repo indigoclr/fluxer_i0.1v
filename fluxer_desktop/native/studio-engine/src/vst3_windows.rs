@@ -1438,6 +1438,16 @@ pub struct EditorShared {
     /// teardown) goes through it, so none bypasses coalescing
     /// or the hang watchdog.
     capture_gate: std::sync::Arc<crate::vst3::StateCaptureGate>,
+    /// Latest desired-open intent, lock-free and shared with
+    /// WindowsPlugin: open/close requests only flip this (and
+    /// queue at most one job), and the UI thread applies the
+    /// final intent when it reaches a queued job or finishes
+    /// a creation. This is the single owner of editor intent;
+    /// queued jobs whose intent was superseded are stale and
+    /// create/close nothing (see crate::vst3 editor job
+    /// actions), so a second creation is never queued behind
+    /// a vendor authorization popup.
+    desired_open: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 // COM pointers are only dereferenced under the shared Mutex or on
@@ -1454,6 +1464,19 @@ pub struct WindowsPlugin {
     ui_tx: Option<std::sync::mpsc::Sender<UiJob>>,
     ui_thread_id: u32,
     ui_thread: Option<std::thread::JoinHandle<()>>,
+    /// When the in-flight editor creation was queued (audio
+    /// thread side). A repeat open while creation is in flight
+    /// coalesces within the deadline and answers the named
+    /// editor-open-timeout past it, instead of queueing a
+    /// second creation job behind a vendor authorization
+    /// popup on the UI thread (which would re-popup after the
+    /// user cancels the first). Mirrors the Linux editor
+    /// thread rule via crate::vst3::editor_open_retry.
+    editor_open_started: Option<std::time::Instant>,
+    /// Same latest-intent atomic as EditorShared::desired_open
+    /// (audio-loop side handle; flipping it never blocks on
+    /// the editor Mutex a hung vendor creation may hold).
+    editor_desired_open: std::sync::Arc<std::sync::atomic::AtomicBool>,
     restart_flags: std::sync::Arc<std::sync::atomic::AtomicI32>,
     /// Main-bus channel counts after arrangement negotiation
     /// (1 = mono plugin, 2 = stereo). Mismatched plugins are
@@ -1816,6 +1839,8 @@ fn load_plugin_inner(
                 );
                 let input_events = empty_event_list();
                 let output_events = empty_event_list();
+                let editor_desired_open =
+                    std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
                 WindowsPlugin {
                     capture_gate: capture_gate.clone(),
                     param_edits,
@@ -1846,10 +1871,13 @@ fn load_plugin_inner(
                         torn_down: false,
                         controller_state: restored_controller_state,
                         capture_gate,
+                        desired_open: editor_desired_open.clone(),
                     })),
                     ui_tx: None,
                     ui_thread_id: 0,
                     ui_thread: None,
+                    editor_open_started: None,
+                    editor_desired_open,
                     restart_flags,
                     in_channels,
                     out_channels,
@@ -2067,14 +2095,88 @@ impl WindowsPlugin {
             .map(|guard| guard.editor_hwnd.is_some() || guard.editor_opening)
             .unwrap_or(true)
     }
-    pub fn open_editor(&mut self, always_on_top: bool, position: Option<(i32, i32)>) -> Result<(), String> {
+    pub fn open_editor(
+        &mut self,
+        always_on_top: bool,
+        position: Option<(i32, i32)>,
+    ) -> Result<crate::vst3::EditorOpenOutcome, String> {
         // Controller/view/HWND creation happens on the plug-in UI
         // thread that initialized the component; the audio loop
         // never blocks on vendor GUI code. Success/failure arrives
         // as editor-opened / editor-failed events with the stage.
-        self.send_ui_job(UiJob::OpenEditor { always_on_top, position })
+        //
+        // Latest intent is the single owner: record it lock-free
+        // first, then queue at most one job. While a creation is
+        // in flight -- queued or running on the UI thread, e.g.
+        // waiting on a vendor authorization popup -- a repeat
+        // open (including open -> close -> open) only flips the
+        // intent back and coalesces: never queue a second
+        // creation behind the popup, which would re-popup after
+        // the user cancels the first attempt or race its
+        // controller/view. The queued close becomes stale and
+        // the one creation simply stays open. Within the
+        // deadline coalesce (the completion event is still
+        // coming); past it answer the named editor-open-timeout
+        // and leave the in-flight creation alone: a late
+        // editor-opened recovers, a late real failure re-enables
+        // a fresh retry, and nothing is blacklisted. An
+        // already-open editor is a focus request; if a close job
+        // is still queued ahead of it, the flipped intent makes
+        // that close stale instead of closing the window the
+        // user just asked to keep.
+        self.editor_desired_open
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let (editor_open, creation_in_flight) = self
+            .editor
+            .try_lock()
+            .map(|guard| (guard.editor_hwnd.is_some(), guard.editor_opening))
+            .unwrap_or((false, true));
+        if editor_open {
+            let result = self.send_ui_job(UiJob::OpenEditor { always_on_top, position });
+            return result.map(|()| crate::vst3::EditorOpenOutcome::Focused);
+        }
+        match crate::vst3::editor_open_retry(
+            creation_in_flight,
+            self.editor_open_started.map(|started| started.elapsed()),
+        ) {
+            crate::vst3::EditorOpenRetry::Coalesce => {
+                return Ok(crate::vst3::EditorOpenOutcome::Coalesced)
+            }
+            crate::vst3::EditorOpenRetry::TimedOut => {
+                return Err(crate::vst3::editor_open_timeout_error());
+            }
+            crate::vst3::EditorOpenRetry::Queue => {}
+        }
+        // Mark creation in flight at queue time, not when the
+        // UI thread picks the job up: a repeat open while the
+        // UI thread is busy (state capture, a popup from this
+        // same attempt) must coalesce too. open_editor_on_ui
+        // clears it on every outcome (opened / focused /
+        // failed / stale-skipped).
+        if let Ok(mut guard) = self.editor.try_lock() {
+            guard.editor_opening = true;
+        }
+        self.editor_open_started = Some(std::time::Instant::now());
+        let result = self.send_ui_job(UiJob::OpenEditor { always_on_top, position });
+        if result.is_err() {
+            if let Ok(mut guard) = self.editor.try_lock() {
+                guard.editor_opening = false;
+            }
+            self.editor_open_started = None;
+            self.editor_desired_open
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+        result.map(|()| crate::vst3::EditorOpenOutcome::Queued)
     }
     pub fn close_editor(&mut self) {
+        // Flip the latest intent lock-free, then queue one
+        // close job. If creation is still in flight (popup
+        // up), the popup is not interrupted: the job runs
+        // after creation on the UI thread and closes the
+        // just-created editor, unless a re-open flipped the
+        // intent back first, which makes this job stale.
+        self.editor_desired_open
+            .store(false, std::sync::atomic::Ordering::SeqCst);
         let _ = self.send_ui_job(UiJob::CloseEditor);
     }
     pub fn take_state_dirty(&mut self) -> bool {
@@ -2211,7 +2313,6 @@ fn ensure_controller(shared: &mut EditorShared) -> Result<*mut c_void, String> {
 }
 
 struct EditorWindowData {
-    slot_id: String,
     shared: std::sync::Arc<std::sync::Mutex<EditorShared>>,
 }
 
@@ -2246,15 +2347,62 @@ fn open_editor_on_ui(
     always_on_top: bool,
     position: Option<(i32, i32)>,
 ) {
-    let (slot_id, name, existing_hwnd) = {
+    let (slot_id, name, existing_hwnd, desired_open) = {
         let Ok(mut guard) = shared.lock() else { return };
         guard.always_on_top = always_on_top;
         if position.is_some() {
             guard.position = position;
         }
-        (guard.slot_id.clone(), guard.name.clone(), guard.editor_hwnd)
+        (
+            guard.slot_id.clone(),
+            guard.name.clone(),
+            guard.editor_hwnd,
+            guard.desired_open.clone(),
+        )
     };
+    // Stale-job check against the latest intent: a close
+    // requested after this job was queued (UI thread was busy
+    // capturing state, say) supersedes it, so it must not
+    // create a window -- or resurrect one the user just
+    // closed -- and no authorization popup appears for a
+    // request nobody wants anymore. Clearing editor_opening
+    // and re-reading the intent under the same lock closes
+    // the race with a re-open that coalesced into this job:
+    // that re-open flipped the intent before reading
+    // editor_opening=true, so the re-read sees it and this
+    // one job creates; a re-open after the clear sees
+    // editor_opening=false and queues its own job.
+    if crate::vst3::editor_open_job_action(
+        desired_open.load(std::sync::atomic::Ordering::SeqCst),
+        existing_hwnd.is_some(),
+    ) == crate::vst3::EditorOpenJobAction::SkipStale
+    {
+        let still_stale = {
+            let Ok(mut guard) = shared.lock() else { return };
+            guard.editor_opening = false;
+            !desired_open.load(std::sync::atomic::Ordering::SeqCst)
+        };
+        if still_stale {
+            if existing_hwnd.is_none() {
+                // Settle Electron's opening state; the close
+                // already cleared its pending claim.
+                eprintln!("{}", serde_json::json!({
+                    "type": "editor-closed", "slotId": slot_id,
+                }));
+            }
+            return;
+        }
+        if existing_hwnd.is_none() {
+            if let Ok(mut guard) = shared.lock() {
+                guard.editor_opening = true;
+            }
+        }
+    }
     if let Some(hwnd) = existing_hwnd {
+        // Focus request: no creation is in flight after this.
+        if let Ok(mut guard) = shared.lock() {
+            guard.editor_opening = false;
+        }
         let hwnd = HWND(hwnd as *mut c_void);
         let visible = show_editor_window(hwnd, always_on_top);
         eprintln!("{}", serde_json::json!({
@@ -2305,6 +2453,7 @@ fn open_editor_on_ui(
             torn_down: snapshot.torn_down,
             controller_state: snapshot.controller_state.clone(),
             capture_gate: snapshot.capture_gate.clone(),
+            desired_open: snapshot.desired_open.clone(),
         }
     };
     let controller = match ensure_controller(&mut guard) {
@@ -2332,7 +2481,6 @@ fn open_editor_on_ui(
     }
     let separated = guard.controller_separated;
     let window_data = Box::into_raw(Box::new(EditorWindowData {
-        slot_id: slot_id.clone(),
         shared: shared.clone(),
     }));
     unsafe {
@@ -2459,11 +2607,36 @@ fn open_editor_on_ui(
         );
         let mut size = ViewRect { left: 0, top: 0, right: width, bottom: height };
         let on_size_result = (view_vtable.on_size)(view, &mut size);
-        if let Ok(mut shared_guard) = shared.lock() {
+        // Apply the latest intent once, here on the creating
+        // thread: a close requested during creation (popup
+        // never interrupted) closes the just-created editor
+        // without showing it; a re-open after that close
+        // keeps it. Clearing editor_opening before reading
+        // the intent under this lock closes the coalesce race
+        // (see the stale-job check above): a re-open that
+        // coalesced is seen here, a later one queues a focus
+        // job that creates after the close completes.
+        let finish = {
+            let Ok(mut shared_guard) = shared.lock() else { return };
             shared_guard.view = view;
             shared_guard.frame = frame;
             shared_guard.editor_hwnd = Some(hwnd.0 as isize);
             shared_guard.editor_opening = false;
+            crate::vst3::editor_creation_finish(
+                shared_guard
+                    .desired_open
+                    .load(std::sync::atomic::Ordering::SeqCst),
+                true,
+            )
+        };
+        if finish == crate::vst3::EditorCreationFinish::CloseNow {
+            eprintln!("{}", serde_json::json!({
+                "type": "editor-opened", "slotId": slot_id, "name": name,
+                "hwnd": hwnd.0 as isize, "visible": false, "focused": false,
+                "diagnostics": "stage=close-on-finish close requested during creation",
+            }));
+            close_editor_window(shared, hwnd.0 as isize);
+            return;
         }
         let visible = show_editor_window(hwnd, guard.always_on_top);
         let mut window_rect = RECT::default();
@@ -2786,14 +2959,31 @@ fn ui_thread_main(
                             }
                         }
                         UiJob::CloseEditor => {
-                            if let Ok(guard) = shared.lock() {
-                                if let Some(hwnd) = guard.editor_hwnd {
-                                    let _ = PostMessageW(
-                                        HWND(hwnd as *mut c_void),
-                                        WM_CLOSE,
-                                        WPARAM(0),
-                                        LPARAM(0),
-                                    );
+                            // Synchronous on this UI thread (not
+                            // a posted WM_CLOSE): job FIFO order
+                            // is then real, so a focus/create job
+                            // queued after this close cannot run
+                            // before the window is gone and be
+                            // closed by the late WM_CLOSE. A
+                            // re-open after this close was queued
+                            // makes it stale and the editor (or
+                            // in-flight creation) stays.
+                            let (desired_open, editor_hwnd) = match shared.lock() {
+                                Ok(guard) => (
+                                    guard
+                                        .desired_open
+                                        .load(std::sync::atomic::Ordering::SeqCst),
+                                    guard.editor_hwnd,
+                                ),
+                                Err(_) => (true, None),
+                            };
+                            if crate::vst3::editor_close_job_action(
+                                desired_open,
+                                editor_hwnd.is_some(),
+                            ) == crate::vst3::EditorCloseJobAction::CloseNow
+                            {
+                                if let Some(hwnd) = editor_hwnd {
+                                    close_editor_window(&shared, hwnd);
                                 }
                             }
                         }
@@ -2819,6 +3009,57 @@ fn ui_thread_main(
         }
     }
     teardown_plugin(&shared);
+}
+
+/// Close the editor window synchronously on the plug-in UI
+/// thread: report position, capture state through the gate,
+/// detach the view while its parent exists, destroy the
+/// window. Shared by the CloseEditor job, creation-finish
+/// close, and WM_CLOSE so every path settles identically and
+/// in job order. No-op when this hwnd is no longer the
+/// current editor (already closed/replaced).
+fn close_editor_window(
+    shared: &std::sync::Arc<std::sync::Mutex<EditorShared>>,
+    hwnd_isize: isize,
+) {
+    let slot_id = {
+        let Ok(guard) = shared.lock() else { return };
+        if guard.editor_hwnd != Some(hwnd_isize) {
+            return;
+        }
+        guard.slot_id.clone()
+    };
+    let hwnd = HWND(hwnd_isize as *mut c_void);
+    // Report final position so Electron remembers it per slot.
+    let mut rect = RECT::default();
+    if unsafe { GetWindowRect(hwnd, &mut rect) }.is_ok() {
+        eprintln!("{}", serde_json::json!({"type": "editor-closed", "slotId": slot_id, "x": rect.left, "y": rect.top}));
+    } else {
+        eprintln!("{}", serde_json::json!({"type": "editor-closed", "slotId": slot_id}));
+    }
+    // Editor-close capture before the view detaches, through
+    // the gate (coalescing + hang watchdog).
+    capture_plugin_state_gated(shared);
+    if let Ok(mut guard) = shared.lock() {
+        if guard.editor_hwnd == Some(hwnd_isize) {
+            guard.editor_hwnd = None;
+        }
+        guard.editor_opening = false;
+        unsafe {
+            if !guard.view.is_null() {
+                let view_vtable = &**(guard.view as *const *const IPlugViewVTable);
+                let _ = (view_vtable.removed)(guard.view);
+                let _ = (view_vtable.set_frame)(guard.view, std::ptr::null_mut());
+                release(guard.view);
+                guard.view = std::ptr::null_mut();
+            }
+            if !guard.frame.is_null() {
+                release(guard.frame);
+                guard.frame = std::ptr::null_mut();
+            }
+        }
+    }
+    let _ = unsafe { DestroyWindow(hwnd) };
 }
 
 unsafe extern "system" fn editor_wnd_proc(
@@ -2874,39 +3115,20 @@ unsafe extern "system" fn editor_wnd_proc(
         return LRESULT(0);
     }
     if message == WM_CLOSE {
-        // Report final position so Electron remembers it per slot.
+        // User closed the window (or teardown sent WM_CLOSE):
+        // latest intent is closed, so any open job queued
+        // before this cannot resurrect the editor.
         let slot_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut EditorWindowData;
-        let slot_id = if slot_ptr.is_null() { String::new() } else { (*slot_ptr).slot_id.clone() };
-        let mut rect = RECT::default();
-        if GetWindowRect(hwnd, &mut rect).is_ok() {
-            eprintln!("{}", serde_json::json!({"type": "editor-closed", "slotId": slot_id, "x": rect.left, "y": rect.top}));
-        }
-        // Editor-close capture before the view detaches,
-        // through the gate (coalescing + hang watchdog).
         if !slot_ptr.is_null() {
-            capture_plugin_state_gated(&(*slot_ptr).shared);
-        }
-        // Detach the view while its parent still exists.
-        if !slot_ptr.is_null() {
-            if let Ok(mut guard) = (*slot_ptr).shared.lock() {
-                guard.editor_hwnd = None;
-                guard.editor_opening = false;
-                unsafe {
-                    if !guard.view.is_null() {
-                        let view_vtable = &**(guard.view as *const *const IPlugViewVTable);
-                        let _ = (view_vtable.removed)(guard.view);
-                        let _ = (view_vtable.set_frame)(guard.view, std::ptr::null_mut());
-                        release(guard.view);
-                        guard.view = std::ptr::null_mut();
-                    }
-                    if !guard.frame.is_null() {
-                        release(guard.frame);
-                        guard.frame = std::ptr::null_mut();
-                    }
-                }
+            if let Ok(guard) = (*slot_ptr).shared.lock() {
+                guard
+                    .desired_open
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
             }
+            close_editor_window(&(*slot_ptr).shared, hwnd.0 as isize);
+        } else {
+            let _ = DestroyWindow(hwnd);
         }
-        let _ = DestroyWindow(hwnd);
         return LRESULT(0);
     }
     if message == WM_DESTROY {
@@ -2921,6 +3143,13 @@ unsafe extern "system" fn editor_wnd_proc(
 
 impl Drop for WindowsPlugin {
     fn drop(&mut self) {
+        // No queued open job may create an editor (or popup)
+        // for an instance being unloaded; it stale-skips and
+        // teardown proceeds. Callers retire instances off the
+        // audio loop (crate::vst3::retire_plugin), so the
+        // bounded shutdown-ack wait below never stalls audio.
+        self.editor_desired_open
+            .store(false, std::sync::atomic::Ordering::SeqCst);
         // Teardown runs on the plug-in UI thread that owns the
         // component/controller/editor. Wait briefly for its ack; a
         // vendor GUI hang must never stall the audio loop forever,
