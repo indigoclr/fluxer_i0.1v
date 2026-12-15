@@ -33,8 +33,9 @@ export function isStudioBridgeTrack(track: MediaStreamTrack | null | undefined):
  * mute and stop the direct share on mute-stream-audio. Call mute
  * and PTT are both post-master engine gates on Master OUT; the
  * bridge lifecycle owns the Master track's enabled/muted state.
- * Only the explicit-bypass mic follows mic mute and only real
- * screen-share audio follows mute-stream-audio.
+ * Only the non-studio Gate 0 standard mic (never a failure
+ * bypass; fault state is explicit no-send) follows mic mute,
+ * and only real screen-share audio follows mute-stream-audio.
  */
 export function muteSyncTargetForPublication(input: {
 	readonly studioOwned: boolean;
