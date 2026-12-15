@@ -48,7 +48,8 @@ mod vst3_linux;
 mod vst3_windows;
 
 use capture::{
-    spawn_capture, CaptureHandle, CaptureKind, EventSink, Ring, CAPTURE_RING_CAPACITY_FRAMES,
+    spawn_capture, CaptureHandle, CaptureKind, CaptureStallTracker, EventSink, Ring,
+    CAPTURE_RING_CAPACITY_FRAMES,
 };
 use config::{validate_process_loopback_target, Activity, EngineConfig};
 use dsp::{
@@ -381,17 +382,25 @@ fn apply_master_out_gate(
 fn apply_master_out_gate_for_send(
     master_out: &mut [f32],
     gated: bool,
+    blocked: bool,
     send_live: bool,
     previous_send_live: &mut bool,
     ramp_step_state: &mut Option<u16>,
 ) {
-    if send_live && !*previous_send_live && gated {
+    // Explicit no-send (unresolved sync / fixed capture
+    // failure) snaps shut even mid-send: ramping down would
+    // leak the previously synced device into a live Discord
+    // or Fluxer send. Mute/PTT changes still ramp, and
+    // recovery ramps back open for click avoidance.
+    if send_live && blocked {
+        *ramp_step_state = Some(0);
+    } else if send_live && !*previous_send_live && gated {
         *ramp_step_state = None;
     }
     *previous_send_live = send_live;
     apply_master_out_gate(
         master_out,
-        gated && send_live,
+        (gated || blocked) && send_live,
         ramp_step_state,
     );
 }
@@ -663,8 +672,28 @@ fn serve() {
             }
             Some("activity") => {
                 let profile = last_profile.lock().unwrap().clone();
+                let gate_seq = command.get("gateSeq").and_then(|v| v.as_u64()).unwrap_or(0);
+                let applied = {
+                    let mut guard = shared.lock().unwrap();
+                    guard.activity = Activity::from_value(&command);
+                    (
+                        guard.activity.voice_send_muted,
+                        guard.activity.push_to_talk_gated,
+                        guard.activity.master_send_blocked,
+                    )
+                };
+                // Gate ack: emitted only after the activity (and
+                // its mute/PTT/masterSendBlocked gate) is stored
+                // in shared state the audio loop reads. Main must
+                // not claim a gate applied without this echo.
+                events(serde_json::json!({
+                    "type": "activity-ack",
+                    "gateSeq": gate_seq,
+                    "voiceSendMuted": applied.0,
+                    "pushToTalkGated": applied.1,
+                    "masterSendBlocked": applied.2,
+                }));
                 let mut guard = shared.lock().unwrap();
-                guard.activity = Activity::from_value(&command);
                 let voice_needed = guard.config.voice_capture_needed(&guard.activity);
                 let mixer_input_ids: Vec<String> = guard
                     .config
@@ -1065,6 +1094,20 @@ fn audio_loop(
     let mut share_silence = SilenceDetector::new();
     let mut share_silence_warned: Option<&'static str> = None;
     let mut fixed_capture_warned = false;
+    // Fixed-track frame-arrival proof: a capture that stops
+    // delivering frames (not merely silent samples) faults
+    // within the tracker deadline, blocks Master OUT in this
+    // process immediately, and recovers on the first new frame.
+    let mut fixed_stall = CaptureStallTracker::new();
+    // Direct-share capture proof counters (diagnostics: a
+    // silent designated output and a stalled capture both read
+    // as silence; frames/age tell them apart).
+    let mut share_last_frames: u64 = 0;
+    let mut share_last_advance_ms: Option<u64> = None;
+    // Suppression proof accumulation since the last diagnostics
+    // emission, plus the last emitted suppression state key.
+    let mut suppressed_peak_max: f32 = 0.0;
+    let mut last_suppression_key: Option<String> = None;
     // Post-master PTT gate ramp state (None = snap on first block).
     let mut push_to_talk_ramp_step: Option<u16> = None;
     let mut push_to_talk_send_live = false;
@@ -1180,8 +1223,19 @@ fn audio_loop(
         // (Re)build captures + chain when config/activity changes.
         if capture_version != captures.generation {
             captures.generation = capture_version;
+            // New capture instances: fresh stall grace/baseline
+            // (a live fault stays latched until frames advance)
+            // and fresh share proof counters.
+            share_last_frames = 0;
+            share_last_advance_ms = None;
             captures.stop_all();
             mic_ring.clear();
+            // Baseline after the old capture stopped, so its
+            // last frames cannot fake the new capture's proof.
+            fixed_stall.rearm(
+                started.elapsed().as_millis() as u64,
+                mic_ring.frames_pushed(),
+            );
             if voice_needed {
                 captures.mic = Some(spawn_capture(
                     CaptureKind::Endpoint {
@@ -1845,25 +1899,62 @@ fn audio_loop(
             source_levels.push((std::borrow::Cow::Borrowed("voice-mic"), -120.0, -120.0, false, "inactive"));
         }
 
-        // Fixed track capture not established (thread spawn
-        // failure): explicit silence warning under voice-mic,
-        // the same source fixed-input capture errors carry.
-        // Device-level failures inside the capture thread are
-        // reported as error events with that source already.
+        // Fixed track capture fault: not established (thread
+        // spawn failure) OR established but frame-stalled (the
+        // device/thread stopped delivering frames; zero-filled
+        // ring pulls would otherwise look like a silent room
+        // while Master PCM and sender bytes keep flowing).
+        // Either is explicit no-send: the Master gate below
+        // blocks in this process at once, and the error /
+        // capture-recovered pair drives main's fixedInputError
+        // (bridge deactivation + Discord Master block) through
+        // the existing path. Recovery is the first new frame.
         let fixed_capture_missing =
             voice_needed && !captures.mic.as_ref().is_some_and(|handle| handle.started());
-        if fixed_capture_missing != fixed_capture_warned {
-            fixed_capture_warned = fixed_capture_missing;
+        let fixed_frames = mic_ring.frames_pushed();
+        if voice_needed && !fixed_capture_missing {
+            fixed_stall.observe(now_ms, fixed_frames, true);
+        } else {
+            fixed_stall.reset();
+        }
+        let fixed_capture_stalled = fixed_stall.stalled();
+        let fixed_capture_fault = fixed_capture_missing || fixed_capture_stalled;
+        if fixed_capture_fault != fixed_capture_warned {
+            fixed_capture_warned = fixed_capture_fault;
+            let message = if fixed_capture_stalled {
+                "固定入力のフレームが停止しています（無音ではなくキャプチャ停滞）。Master OUTは無送信です。入力デバイスを確認してください。"
+            } else if fixed_capture_missing {
+                "固定入力のキャプチャが成立していません。入力デバイスを確認してください。"
+            } else {
+                "固定入力のキャプチャが回復しました。"
+            };
             events(serde_json::json!({
                 "type": "silence-warning",
                 "source": "voice-mic",
-                "silent": fixed_capture_missing,
-                "message": if fixed_capture_missing {
-                    "固定入力のキャプチャが成立していません。入力デバイスを確認してください。"
+                "silent": fixed_capture_fault,
+                "kind": if fixed_capture_stalled {
+                    "capture-stalled"
+                } else if fixed_capture_missing {
+                    "capture-missing"
                 } else {
-                    "固定入力のキャプチャを開始しました。"
+                    "recovered"
                 },
+                "framesCaptured": fixed_frames,
+                "lastFrameAgeMs": fixed_stall.age_ms(now_ms),
+                "message": message,
             }));
+            if fixed_capture_fault {
+                events(serde_json::json!({
+                    "type": "error",
+                    "source": "voice-mic",
+                    "message": message,
+                }));
+            } else {
+                events(serde_json::json!({
+                    "type": "capture-recovered",
+                    "source": "voice-mic",
+                }));
+            }
         }
 
         if mixer_inputs_needed {
@@ -2087,6 +2178,23 @@ fn audio_loop(
             // carry across a stopped share.
             share_silence = SilenceDetector::new();
         }
+        // Direct-share capture proof: frames delivered + age of
+        // the last advance. A process-loopback source may
+        // legitimately deliver no packets while silent, so age
+        // alone never faults the share; it distinguishes a
+        // silent source from a stalled capture in diagnostics
+        // alongside the silence warning above.
+        let share_frames = captures
+            .audio_share
+            .as_ref()
+            .map(|(_, ring)| ring.frames_pushed())
+            .unwrap_or(0);
+        if share_frames != share_last_frames {
+            share_last_frames = share_frames;
+            share_last_advance_ms = Some(now_ms);
+        }
+        let share_frame_age_ms =
+            share_last_advance_ms.map(|last| now_ms.saturating_sub(last));
         // Double prevention: while a direct track sounds, sends
         // from the SAME output stay out of buses/master. Screen
         // direct suppresses only the input capturing its output
@@ -2146,6 +2254,43 @@ fn audio_loop(
                 }
             },
         );
+        // Suppression proof state, emitted on change: screen
+        // direct vs audio-share direct (one direct track), and
+        // the same-output additional input excluded from
+        // Bus/Master with its measured would-be peak. Release
+        // (screen direct ends / share stops) emits the cleared
+        // state the same way, so the display can never stick.
+        suppressed_peak_max = suppressed_peak_max.max(graph_out.suppressed_peak);
+        let audio_share_wanted = config.settings.audio_share_enabled
+            && config.settings.audio_share_output.is_some()
+            && (activity.in_call || activity.live_sharing || activity.discord_sending);
+        let audio_share_suppressed =
+            audio_share_wanted && activity.screen_share_audio_direct && !share_direct_live;
+        let suppression_key = format!(
+            "{}|{}|{}|{}|{}",
+            activity.screen_share_audio_direct,
+            audio_share_wanted,
+            share_direct_live,
+            audio_share_suppressed,
+            suppress_source_ids.join(",")
+        );
+        if last_suppression_key.as_deref() != Some(suppression_key.as_str()) {
+            last_suppression_key = Some(suppression_key);
+            events(serde_json::json!({
+                "type": "suppression-state",
+                "screenShareDirect": activity.screen_share_audio_direct,
+                "audioShareWanted": audio_share_wanted,
+                "audioShareDirectLive": share_direct_live,
+                "audioShareSuppressed": audio_share_suppressed,
+                "suppressedSourceIds": suppress_source_ids,
+                "suppressedPeakDb": if graph_out.suppressed_peak > 0.0 {
+                    20.0 * graph_out.suppressed_peak.log10()
+                } else {
+                    -120.0
+                },
+                "suppressedRoutes": graph_out.suppressed_routes,
+            }));
+        }
         // (busId, leftDb, rightDb, clip) in profile order; JSON is
         // built only when a levels report is actually emitted.
         let bus_levels: Vec<(&str, f32, f32, bool)> = if activity.meters_visible {
@@ -2194,6 +2339,12 @@ fn audio_loop(
         apply_master_out_gate_for_send(
             &mut master_out,
             activity.voice_send_muted || activity.push_to_talk_gated,
+            // Fixed capture fault blocks Master OUT here, in
+            // the same tick it is detected; main's
+            // fixedInputError ORs the same block for Discord /
+            // bridge state. Direct share is exempt (separate
+            // path, added after this gate for Discord / bus 2).
+            activity.master_send_blocked || fixed_capture_warned,
             send_live,
             &mut push_to_talk_send_live,
             &mut push_to_talk_ramp_step,
@@ -2281,7 +2432,25 @@ fn audio_loop(
                 "captureRingMicMs": snapshot.2,
                 "captureRingInputMs": snapshot.3,
                 "engineProcessMsMax": snapshot.4,
+                // Reachability proof counters (1 Hz): fixed
+                // capture frames/age/stall, direct-share
+                // capture frames/age, suppression peak/routes.
+                "fixedCaptureFrames": mic_ring.frames_pushed(),
+                "fixedCaptureAgeMs": fixed_stall.age_ms(now_ms),
+                "fixedCaptureStalled": fixed_stall.stalled(),
+                "shareCaptureFrames": share_frames,
+                "shareCaptureAgeMs": share_frame_age_ms,
+                "suppressedPeakDb": if suppressed_peak_max > 0.0 {
+                    20.0 * suppressed_peak_max.log10()
+                } else {
+                    -120.0
+                },
+                "suppressedRoutes": graph_out.suppressed_routes,
+                "screenShareDirect": activity.screen_share_audio_direct,
+                "audioShareDirectLive": share_direct_live,
+                "audioShareSuppressed": audio_share_suppressed,
             }));
+            suppressed_peak_max = 0.0;
         }
 
         // Meter peaks accumulate every tick while a meter is on screen
@@ -3694,20 +3863,20 @@ mod editor_slot_tests {
         let mut previous_send_live = false;
         let mut master_out = vec![0.5; 480];
         apply_master_out_gate_for_send(
-            &mut master_out, true, false, &mut previous_send_live, &mut ramp,
+            &mut master_out, true, false, false, &mut previous_send_live, &mut ramp,
         );
         assert_eq!(master_out[478], 0.5);
         // Send starts with PTT closed: first block is exact
         // silence, no 5 ms ramp-down leak.
         let mut master_out = vec![0.5; 480];
         apply_master_out_gate_for_send(
-            &mut master_out, true, true, &mut previous_send_live, &mut ramp,
+            &mut master_out, true, false, true, &mut previous_send_live, &mut ramp,
         );
         assert!(master_out.iter().all(|sample| *sample == 0.0));
         // Key press during the live send still ramps open.
         let mut master_out = vec![0.5; 480];
         apply_master_out_gate_for_send(
-            &mut master_out, false, true, &mut previous_send_live, &mut ramp,
+            &mut master_out, false, false, true, &mut previous_send_live, &mut ramp,
         );
         assert!(master_out[0] > 0.0 && master_out[0] < 0.5);
         assert_eq!(master_out[478], 0.5);
@@ -3724,6 +3893,7 @@ mod editor_slot_tests {
         apply_master_out_gate_for_send(
             &mut master_out,
             true || false,
+            false,
             true,
             &mut previous_send_live,
             &mut ramp,
@@ -3736,8 +3906,46 @@ mod editor_slot_tests {
             &mut master_out,
             true || false,
             false,
+            false,
             &mut previous_send_live,
             &mut ramp,
+        );
+        assert_eq!(master_out[478], 0.5);
+    }
+
+    #[test]
+    fn master_send_blocked_snaps_shut_mid_send_and_recovers() {
+        // Live Discord-only send (send_live via discord_sending
+        // in the caller): unresolved sync / fixed capture
+        // failure must silence the Master portion at once, with
+        // no ramp leak from the previously synced device, even
+        // though mute/PTT are open. The direct audio share is
+        // summed after this gate and stays ungated.
+        let mut ramp = Some(240);
+        let mut previous_send_live = true;
+        let mut master_out = vec![0.5; 480];
+        apply_master_out_gate_for_send(
+            &mut master_out, false, true, true, &mut previous_send_live, &mut ramp,
+        );
+        assert!(master_out.iter().all(|sample| *sample == 0.0));
+        // Still blocked: exact silence continues.
+        let mut master_out = vec![0.5; 480];
+        apply_master_out_gate_for_send(
+            &mut master_out, false, true, true, &mut previous_send_live, &mut ramp,
+        );
+        assert!(master_out.iter().all(|sample| *sample == 0.0));
+        // Resolution/recovery: same send resumes (ramp open).
+        let mut master_out = vec![0.5; 480];
+        apply_master_out_gate_for_send(
+            &mut master_out, false, false, true, &mut previous_send_live, &mut ramp,
+        );
+        assert!(master_out[0] > 0.0 && master_out[0] < 0.5);
+        assert_eq!(master_out[478], 0.5);
+        // No live send: blocked alone does not silence local
+        // mic-test/Monitor listening (nothing is transmitted).
+        let mut master_out = vec![0.5; 480];
+        apply_master_out_gate_for_send(
+            &mut master_out, false, true, false, &mut previous_send_live, &mut ramp,
         );
         assert_eq!(master_out[478], 0.5);
     }
