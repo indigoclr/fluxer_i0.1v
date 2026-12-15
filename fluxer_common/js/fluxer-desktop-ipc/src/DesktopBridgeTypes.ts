@@ -178,16 +178,6 @@ export interface ClipboardWriteFileResult {
 	error?: string;
 }
 
-export type UpdaterDownloadFormat = 'setup' | 'dmg' | 'zip' | 'appimage' | 'deb' | 'rpm' | 'tar_gz';
-
-export interface UpdaterDownloadOption {
-	format: UpdaterDownloadFormat;
-	label: string;
-	url: string;
-	suggestedName?: string;
-	sha256?: string | null;
-}
-
 export type MediaAccessType = 'microphone' | 'camera' | 'screen';
 
 export type MediaAccessStatus = 'granted' | 'denied' | 'not-determined' | 'restricted' | 'unknown';
@@ -287,17 +277,6 @@ export interface NativeAudioEndMessage {
 	captureId: string;
 	reason: NativeAudioEndReason;
 	detail?: string;
-}
-
-export type NativeScreenCaptureLifecycleEventKind = 'error' | 'closed' | 'closed-clean' | 'stalled' | 'diagnostic';
-
-export type NativeScreenCaptureLifecycleSource = 'delegate' | 'programmatic';
-
-export interface NativeScreenCaptureLifecycleMessage {
-	captureId: string;
-	kind: NativeScreenCaptureLifecycleEventKind;
-	message: string;
-	source?: NativeScreenCaptureLifecycleSource;
 }
 
 export type DisplayMediaPortalSurfacePreference = 'window' | 'monitor';
