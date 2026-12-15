@@ -92,8 +92,8 @@
 //! changes and shutdown.
 
 use super::{
-    emit_capture_recovered, CaptureHealthAnnouncer, CaptureKind, EventSink, Ring,
-    CAPTURE_RING_TARGET_FRAMES, CAPTURE_RING_TRIM_FRAMES,
+    emit_capture_recovered, CaptureActivity, CaptureHealthAnnouncer, CaptureKind, EventSink,
+    Ring, CAPTURE_RING_TARGET_FRAMES, CAPTURE_RING_TRIM_FRAMES,
 };
 use crate::dsp::{DriftController, Resampler};
 use std::collections::{HashMap, HashSet};
@@ -606,9 +606,14 @@ pub fn run_capture(
 
     let mut state = RetryState::new();
     while !stop.load(Ordering::SeqCst) {
+        // Same activity proof as Windows: Opening bounds a
+        // wedged open by the stall grace; Retrying (named
+        // error + capped backoff) freezes that deadline.
+        ring.set_activity(CaptureActivity::Opening);
         match capture_once(&kind, &ring, &events, source_name, &stop, &mut state) {
             Ok(()) => break, // stopped cleanly
             Err(error) => {
+                ring.set_activity(CaptureActivity::Retrying);
                 state.mark_failed();
                 if stop.load(Ordering::SeqCst) {
                     break;
@@ -1035,6 +1040,7 @@ fn pulse_session(
     loop {
         match rx.recv_timeout(Duration::from_millis(50)) {
             Ok(SessionMsg::Established) => {
+                ring.set_activity(CaptureActivity::Running);
                 if state.mark_healthy() {
                     emit_capture_recovered(events, source_name);
                 }
@@ -1361,6 +1367,7 @@ fn process_session(
                         // the first pipe bytes (a partial frame
                         // proves nothing yet).
                         healthy = true;
+                        ring.set_activity(CaptureActivity::Running);
                         if state.mark_healthy() {
                             emit_capture_recovered(events, source_name);
                         }
