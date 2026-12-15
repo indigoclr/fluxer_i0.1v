@@ -8,8 +8,13 @@
  *     --output dist-portable --name Fluxer-Portable-win-x64
  *
  * The result is the app files plus a `.portable` marker (which is what
- * turns portable mode on), PORTABLE.md, a `data/` directory and a
- * SHA-256 checksum file next to the ZIP. The input directory, the
+ * turns portable mode on), PORTABLE.md, BUILD-METADATA.json (source
+ * commit + bundled Electron kind, so the stock-Electron disclosure
+ * travels with the artifact), a `data/` directory and a SHA-256
+ * checksum file next to the ZIP. Linux packages also ship
+ * fluxer-launcher.sh (sandbox on; never --no-sandbox by default),
+ * fluxer.apparmor.profile and LINUX-STARTUP.md, and the finished ZIP
+ * is checked against the GLIBC_2.39 ceiling. The input directory, the
  * staged folder and the finished ZIP are all verified (executable,
  * studio engine platform/arch, Discord runtime, .portable, data/,
  * PORTABLE.md); any miss fails the packaging and no ZIP is kept. Signing/notarization is not done
@@ -27,8 +32,13 @@ import {createRequire} from 'node:module';
 import {fileURLToPath} from 'node:url';
 
 const require = createRequire(import.meta.url);
-const {detectBinary, inferPlatformArchFromName, verifyPackagedAppDir, verifyPortableZip} =
-	require('./package-verify.cjs');
+const {
+	detectBinary,
+	inferPlatformArchFromName,
+	verifyPackagedAppDir,
+	verifyPortableZip,
+	verifyPortableZipGlibc,
+} = require('./package-verify.cjs');
 
 function argValue(name) {
 	const index = process.argv.indexOf(name);
@@ -40,7 +50,7 @@ const output = argValue('--output') ?? 'dist-portable';
 const name = argValue('--name') ?? 'Fluxer-Portable';
 if (!input || !fs.existsSync(input)) {
 	console.error(
-		'Usage: package-portable.mjs --input <unpacked-dir> [--output <dir>] [--name <name>] [--platform win32|darwin|linux] [--arch x64|arm64|universal]',
+		'Usage: package-portable.mjs --input <unpacked-dir> [--output <dir>] [--name <name>] [--platform win32|darwin|linux] [--arch x64|arm64|universal] [--source-sha <40-hex>] [--electron-kind stock|patched|unknown]',
 	);
 	process.exit(1);
 }
@@ -80,6 +90,35 @@ function detectTarget() {
 }
 
 const target = detectTarget();
+
+// Build metadata recorded in the package: the exact source commit
+// (CI passes --source-sha; a mismatch with the checkout fails there)
+// and which Electron build is bundled. Stock Electron (no VA-API
+// patch) must be disclosed in the artifact, not only in CI logs.
+const sourceSha = argValue('--source-sha') ?? process.env.FLUXER_SOURCE_SHA ?? process.env.GITHUB_SHA ?? null;
+if (sourceSha != null && !/^[0-9a-f]{40}$/.test(sourceSha)) {
+	console.error(`Portable packaging failed: --source-sha is not a full commit SHA: ${sourceSha}`);
+	process.exit(1);
+}
+if (sourceSha == null) {
+	console.warn('Warning: no --source-sha given; BUILD-METADATA.json will record sourceSha: null.');
+}
+const electronKind =
+	argValue('--electron-kind') ??
+	(process.env.FLUXER_ALLOW_STOCK_ELECTRON === '1'
+		? 'stock'
+		: process.env.FLUXER_ELECTRON_DIST
+			? 'patched'
+			: 'unknown');
+const ELECTRON_DISCLOSURES = {
+	stock: 'The bundled Electron is the stock Electron build, without the VA-API synchronization patch.',
+	patched: 'The bundled Electron is the patched Electron build (VA-API synchronization patch).',
+	unknown: 'The bundled Electron kind was not recorded at packaging time; treat it as unverified.',
+};
+if (!Object.hasOwn(ELECTRON_DISCLOSURES, electronKind)) {
+	console.error(`Portable packaging failed: --electron-kind must be stock, patched or unknown, got ${electronKind}`);
+	process.exit(1);
+}
 try {
 	// Fail before staging anything when the unpacked app is already
 	// missing its executable, studio engine or Discord runtime.
@@ -124,7 +163,9 @@ if (fs.existsSync(localesDir)) {
 		}
 	}
 }
-console.log(`Stripped ${strippedFiles} files (${(strippedBytes / 1024 / 1024).toFixed(1)} MiB) for lightweight portable build`);
+console.log(
+	`Stripped ${strippedFiles} files (${(strippedBytes / 1024 / 1024).toFixed(1)} MiB) for lightweight portable build`,
+);
 
 // Portable marker + data directory + docs, next to the executable.
 // PORTABLE.md is required: shipping without the portable-mode docs
@@ -141,8 +182,44 @@ if (!fs.existsSync(portableDoc)) {
 	process.exit(1);
 }
 fs.copyFileSync(portableDoc, path.join(stage, 'PORTABLE.md'));
+fs.writeFileSync(
+	path.join(stage, 'BUILD-METADATA.json'),
+	`${JSON.stringify(
+		{
+			schemaVersion: 1,
+			name,
+			platform: target.platform,
+			arch: target.arch,
+			version: process.env.BUILD_VERSION || null,
+			sourceSha,
+			electron: {kind: electronKind, disclosure: ELECTRON_DISCLOSURES[electronKind]},
+			...(target.platform === 'linux'
+				? {glibcCeiling: 'GLIBC_2.39', minimumEnvironment: 'Ubuntu 24.04 LTS equivalent'}
+				: {}),
+		},
+		null,
+		'\t',
+	)}\n`,
+);
+if (target.platform === 'linux') {
+	const linuxPackagingDir = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'packaging', 'linux');
+	for (const file of ['fluxer-launcher.sh', 'fluxer.apparmor.profile', 'LINUX-STARTUP.md']) {
+		const source = path.join(linuxPackagingDir, file);
+		if (!fs.existsSync(source)) {
+			console.error(`Portable packaging failed: Linux portable file not found at ${source}`);
+			process.exit(1);
+		}
+		fs.copyFileSync(source, path.join(stage, file));
+	}
+	fs.chmodSync(path.join(stage, 'fluxer-launcher.sh'), 0o755);
+}
 try {
-	verifyPackagedAppDir(stage, {...target, portable: true});
+	verifyPackagedAppDir(stage, {
+		...target,
+		portable: true,
+		expectedSourceSha: sourceSha ?? undefined,
+		expectedElectronKind: electronKind,
+	});
 } catch (error) {
 	console.error(`Portable packaging failed: ${error.message}`);
 	process.exit(1);
@@ -178,7 +255,20 @@ try {
 	// The ZIP itself is the artifact users download: prove it holds
 	// the verified executable/engine/asar plus .portable, data/ and
 	// PORTABLE.md, byte-identical to the staged folder.
-	verifyPortableZip(zipPath, {name, ...target, stagedDir: stage});
+	verifyPortableZip(zipPath, {
+		name,
+		...target,
+		stagedDir: stage,
+		expectedSourceSha: sourceSha ?? undefined,
+		expectedElectronKind: electronKind,
+	});
+	if (target.platform === 'linux') {
+		// electron-builder's glibc baseline check skips --dir packs,
+		// so check the shipped ZIP itself against the Ubuntu 24.04
+		// ceiling; a newer requirement fails packaging.
+		const checked = verifyPortableZipGlibc(zipPath);
+		console.log(`glibc check: ${checked.length} ELF file(s) at or below GLIBC_2.39`);
+	}
 } catch (error) {
 	fs.rmSync(zipPath, {force: true});
 	fs.rmSync(`${zipPath}.sha256`, {force: true});
