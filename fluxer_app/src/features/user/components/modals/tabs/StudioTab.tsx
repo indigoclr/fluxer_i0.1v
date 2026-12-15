@@ -1828,6 +1828,7 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 					</div>
 					{msg('mixer')}
 					<Note>全体バイパスは固定トラック専用（追加入力・Busはスロット単位）。iGATEはチェーンへ追加し並替可。内蔵4種はレイテンシ0。</Note>
+					<Note>フリーズ: 表示中の固定・追加入力・Busチェーンのインサートを一括無効化し、解除で元の有効状態へ戻します。Masterと非表示の旧構成は対象外です。</Note>
 					<Check
 						label="固定トラックのインサートチェーン全体をバイパス"
 						checked={profile.voiceFx.bypassed}
