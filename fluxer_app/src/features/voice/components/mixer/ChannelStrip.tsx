@@ -43,7 +43,6 @@ import {
 	occupiedInsertCount,
 	placeInsertAt,
 	removeInsertAt,
-	sendSlotDisplayCount,
 } from '@app/features/voice/components/mixer/MixerHistory';
 
 export {
@@ -77,10 +76,8 @@ export type {MixerIoDetectStatus} from '@app/features/voice/components/mixer/Mas
 import {ambiguousMicBadge, syncStudioMicToStandard} from '@app/features/voice/studio/MicDeviceSync';
 import {isStudioPluginUiVisible, isStudioRoutingUiVisible} from '@app/features/voice/studio/StudioSendPolicy';
 import {
-	busInputCandidates,
 	FEEDBACK_LOOP_GAIN_CAP_DB,
 	feedbackLoopPath,
-	setBusInput,
 	type MixerBusInputCandidate,
 } from '@app/features/voice/components/mixer/BusInput';
 
@@ -97,18 +94,16 @@ import {
 	encodeRouteDestination,
 	MASTER_IN_ID,
 	MIXER_MAIN_OUTPUT_CHOICES,
-	MIXER_SEND_CHOICES,
 	routeDestinationKnown,
 	routeDestinationLabel,
-	routeReachesMaster,
 	sameRouteDestination,
 } from '@app/features/voice/components/mixer/MixerDestinations';
 import {
-	addMixerBus,
-	addMixerInput,
-	MAX_MIXER_INPUTS,
-	mixerInputCount,
-} from '@app/features/voice/components/mixer/MixerInputs';
+	additionalSelfCaptures,
+	ensureMinimalMixerEntities,
+	minimalMixerProfileView,
+	selectMinimalMixer,
+} from '@app/features/voice/components/mixer/MinimalMixer';
 import {clsx} from 'clsx';
 import type {
 	KeyboardEvent as ReactKeyboardEvent,
@@ -3259,14 +3254,19 @@ function parseShareInputs(raw: unknown, group: ShareInputGroup): Array<MixerShar
 export const MIXER_NARROW_AUTO_MAX_WIDTH_PX = 960;
 
 export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBankProps<P>) {
-	const profile = props.profile as MixerProfileLike;
+	const rawProfile = props.profile as MixerProfileLike;
 	// Gate display scope: Gate 1 shows only the fixed track +
-	// Master meter. Routing (additional input/Bus/sends/I/O)
-	// returns at Gate 2, plugins at Gate 3. Saved assignments
-	// for hidden surfaces are preserved, never rendered.
+	// Master meter. Gate 2 shows the minimal configuration
+	// (fixed + one stereo additional input + one stereo Bus +
+	// Master meter) through minimalMixerProfileView: saved
+	// extra tracks/buses/routes are preserved in the profile
+	// but neither displayed nor routed. Plugins return at
+	// Gate 3.
 	const routingVisible = isStudioRoutingUiVisible();
 	const pluginVisible = isStudioPluginUiVisible();
 	const fixedOnly = !routingVisible;
+	const profile = routingVisible ? minimalMixerProfileView(rawProfile) : rawProfile;
+	const minimal = routingVisible ? selectMinimalMixer(rawProfile) : null;
 	// Auto-narrow by panel width: effective narrow = saved manual
 	// setting OR bank width at/below the threshold. The saved
 	// mixerNarrow value is never rewritten by resizing.
@@ -3283,8 +3283,14 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 	}, []);
 	const settings = profile.settings;
 	const edit = (mutate: (draft: MixerProfileLike) => void, immediate = false) =>
-		props.onEdit((draft) => mutate(draft as unknown as MixerProfileLike), immediate);
-	const moveInArray = <T,>(arr: Array<T>, from: number, to: number) => { if (from < 0 || to < 0 || from >= arr.length || to >= arr.length || from === to) return; const [m] = arr.splice(from, 1); if (m != null) arr.splice(to, 0, m); };
+		props.onEdit((draft) => {
+			const target = draft as unknown as MixerProfileLike;
+			// Materialize synthesized minimal entities before the
+			// edit lands, so displayed defaults persist instead of
+			// editing a display-only copy.
+			if (routingVisible) ensureMinimalMixerEntities(target);
+			mutate(target);
+		}, immediate);
 
 	// Input enumeration for the I/O selectors (same preload API as the
 	// スタジオ settings tab). Fetched when the bank mounts (panel/tab
@@ -3375,12 +3381,16 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 			}
 		});
 	}, [pluginVisible]);
-	const [dragTrack, setDragTrack] = useState<{group: 'strip'|'bus'; id: string} | null>(null);
 	const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
-	const [orphanOpen, setOrphanOpen] = useState(false);
 	const selectTrack = (id: string, additive: boolean) => setSelectedIds((prev) => {const next = additive ? new Set(prev) : new Set<string>(); if (additive && next.has(id)) next.delete(id); else next.add(id); return next;});
 	const gesture = (kind: 'muted'|'solo', scope: 'all'|'selected', value: boolean) => edit((draft) => {
-		const hit = (id: string) => scope === 'all' || selectedIds.has(id);
+		// Scope covers displayed tracks only; hidden saved
+		// tracks/buses keep their state untouched.
+		const displayed = new Set([
+			...profile.strips.map((strip) => strip.sourceId),
+			...profile.buses.map((bus) => bus.id),
+		]);
+		const hit = (id: string) => displayed.has(id) && (scope === 'all' || selectedIds.has(id));
 		for (const strip of draft.strips) if (hit(strip.sourceId)) strip[kind] = value;
 		for (const bus of draft.buses) if (hit(bus.id)) bus[kind] = value;
 	}, true);
@@ -3695,23 +3705,19 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 	// Sends exclude the main-output route (edited in I/O OUT) and
 	// the Monitor switch route (I button) so one route never has
 	// two editors.
-	const sendSlotCountFor = (fromId: string) =>
-		sendSlotDisplayCount(
-			profile.routes.filter(
-				(route) => route.fromId === fromId && route.mainOutput !== true && !isMonitorRoute(route),
-			).length,
-		);
-
 	const mainRouteFor = (fromId: string) =>
 		profile.routes.find((route) => route.fromId === fromId && route.mainOutput === true);
 	const monitorRouteFor = (fromId: string) =>
 		profile.routes.find(
 			(route) => route.fromId === fromId && isMonitorRoute(route) && route.mainOutput !== true,
 		);
+	// Gate 2: only the additional track chooses its output, and
+	// only Master / Bus / OFF. Fixed and Bus outputs are fixed
+	// to Master and shown as text, never as a selector.
 	const mainOutputOptions = [
-		{value: '', label: '—'},
-		...profile.buses.map((bus) => ({value: bus.id, label: bus.name})),
 		...MIXER_MAIN_OUTPUT_CHOICES.map((choice) => ({value: choice.id, label: choice.name})),
+		...profile.buses.map((bus) => ({value: bus.id, label: bus.name})),
+		{value: '', label: 'OFF'},
 	];
 	/**
 	 * Retarget/create/remove the main-output route for each fromId.
@@ -3766,19 +3772,11 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 		ioOutputValue: value,
 		// Legacy stored destinations canonicalize to Master in
 		// the encoding, so the selector shows the real target.
-		ioOutputOptions:
-			value !== '' && !mainOutputOptions.some((option) => option.value === value)
-				? [...mainOutputOptions, {value, label: routeDestinationLabel(main as MixerRouteLike, nameOf)}]
-				: mainOutputOptions,
-		onIoOutputChange: (toId: string, scope?: 'all' | 'selected') =>
-			setMainOutput(
-				scope == null
-					? [fromId]
-					: [...profile.strips.map((x) => x.sourceId), ...profile.buses.map((x) => x.id)].filter(
-							(id) => scope === 'all' || selectedIds.has(id),
-						),
-				toId,
-			),
+		ioOutputOptions: mainOutputOptions,
+		// Alt-scope output changes would retarget fixed/Bus
+		// outputs that are fixed to Master; the additional
+		// track's 3-choice output is its own only.
+		onIoOutputChange: (toId: string) => setMainOutput([fromId], toId),
 		};
 	};
 	/**
@@ -3865,95 +3863,16 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 				};
 			});
 
-	// Dead-end OUT: a main route into a bus that never reaches
-	// Master (and no Master send) sounds nowhere in the call.
-	// Warn on the strip instead of silently taking over the send.
-	const deadEndWarning = (fromId: string): string | null => {
-		const main = mainRouteFor(fromId);
-		if (main == null || !main.enabled || main.muted === true) return null;
-		if (routeReachesMaster(profile.routes, fromId)) return null;
-		return 'Masterへ未接続（このままでは通話に音が入りません）';
-	};
-
-	const knownFromIds = new Set([
-		...profile.strips.map((strip) => strip.sourceId),
-		...profile.buses.map((bus) => bus.id),
-	]);
-	const orphanRoutes = profile.routes.filter((route) => !knownFromIds.has(route.fromId));
-
-	const destinationsFor = (fromId: string): Array<MixerSendDestination> => {
-		// Outputs are legitimate input candidates, including a bus feeding
-		// itself; a loop-closing destination stays selectable (warned,
-		// gain-capped), it is never disabled for being an output/cycle.
-		const candidates = [
-			...profile.buses.map((bus) => ({id: bus.id, name: `${bus.name}バス`})),
-			...MIXER_SEND_CHOICES.map((choice) => ({id: choice.id, name: choice.name})),
-		];
-		return candidates.map((candidate) => {
-			const target = decodeRouteDestination(candidate.id);
-			if (
-				target != null &&
-				profile.routes.some(
-					(route) => route.fromId === fromId && sameRouteDestination(route, target),
-				)
-			) {
-				return {...candidate, disabled: true, reason: 'exists'};
-			}
-			const loop = feedbackLoopPath(profile.routes, fromId, target?.toId ?? candidate.id);
-			if (loop != null) {
-				return {
-					...candidate,
-					disabled: false,
-					reason: 'cycle',
-					loopPath: loop.map((id) => nameOf(id)).join(' → '),
-				};
-			}
-			return {...candidate, disabled: false};
-		});
-	};
-
-	const sendHandlers = (fromId: string) => ({
-		onAddSend: (value: string, scope?: 'all'|'selected') =>
-			edit((draft) => {
-				const target = decodeRouteDestination(value);
-				if (target == null) return;
-				const fromIds = scope == null ? [fromId] : [...draft.strips.map((x) => x.sourceId), ...draft.buses.map((x) => x.id)].filter((id) => scope === 'all' || selectedIds.has(id));
-				for (const fid of fromIds) {
-				if (draft.routes.some((route) => route.fromId === fid && sameRouteDestination(route, target))) continue;
-				// Loop-closing sends are kept as user intent (warned +
-				// gain-capped), never rejected or auto-disabled.
-				// A newly created send always starts silent (-inf).
-				draft.routes.push({
-					id: `route-${fid}-${value}-${Date.now()}-${Math.random().toString(36).slice(2,6)}`,
-					fromId: fid,
-					toId: target.toId,
-					...(target.masterDestination != null ? {masterDestination: target.masterDestination} : {}),
-					enabled: true,
-					gainDb: -60,
-					followMainPan: false,
-					pan: 0,
-					muted: false,
-				});
-				}
-			}, true),
+	// Gate 2 fixed send: level/pan/mute/on-off only. The send
+	// itself is part of the fixed configuration, so there is no
+	// add/delete/replace destination surface.
+	const fixedSendHandlers = {
 		onSendChange: (routeId: string, patch: Partial<MixerRouteLike>) =>
 			edit((draft) => {
 				const route = draft.routes.find((candidate) => candidate.id === routeId);
 				if (route) Object.assign(route, patch);
 			}),
-		onDeleteSend: (routeId: string) =>
-			edit((draft) => {
-				draft.routes = draft.routes.filter((route) => route.id !== routeId);
-			}, true),
-		onReplaceSend: (routeId: string, value: string) =>
-			edit((draft) => {
-				const target = decodeRouteDestination(value);
-				const route = draft.routes.find((candidate) => candidate.id === routeId);
-				if (target == null || route == null || draft.routes.some((r) => r.id !== routeId && r.fromId === fromId && sameRouteDestination(r, target))) return;
-				route.toId = target.toId;
-				route.masterDestination = target.masterDestination;
-			}, true),
-	});
+	};
 
 
 	const masterLatency: MixerLatencyInfo | null = (() => {
@@ -3973,40 +3892,6 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 		props.engineRunning == null ? '—' : props.engineRunning ? '●' : '○';
 	const silenceLine = props.silenceSilent ? '無音（ASIO排他／未再生の可能性）' : null;
 
-	const moveStrip = (index: number, direction: -1 | 1) =>
-		edit((draft) => {
-			const target = index + direction;
-			if (target < 0 || target >= draft.strips.length) return;
-			const fromId = draft.strips[index]?.sourceId;
-			const toId = draft.strips[target]?.sourceId;
-			moveInArray(draft.strips, index, target);
-			// Keep the source list in the same order as the strips.
-			const fromSource = draft.sources.findIndex((source) => source.id === fromId);
-			const toSource = draft.sources.findIndex((source) => source.id === toId);
-			if (fromSource >= 0 && toSource >= 0) moveInArray(draft.sources, fromSource, toSource);
-		}, true);
-	const moveBus = (index: number, direction: -1 | 1) =>
-		edit((draft) => moveInArray(draft.buses, index, index + direction), true);
-	const dropTrack = (group: 'strip' | 'bus', index: number) => {
-		const drag = dragTrack;
-		setDragTrack(null);
-		if (drag == null || drag.group !== group) return;
-		edit((draft) => {
-			if (group === 'strip') {
-				const from = draft.strips.findIndex((strip) => strip.sourceId === drag.id);
-				if (from < 0 || from === index) return;
-				const fromId = draft.strips[from]?.sourceId;
-				const toId = draft.strips[index]?.sourceId;
-				moveInArray(draft.strips, from, index);
-				const fromSource = draft.sources.findIndex((source) => source.id === fromId);
-				const toSource = draft.sources.findIndex((source) => source.id === toId);
-				if (fromSource >= 0 && toSource >= 0) moveInArray(draft.sources, fromSource, toSource);
-			} else {
-				const from = draft.buses.findIndex((bus) => bus.id === drag.id);
-				if (from >= 0) moveInArray(draft.buses, from, index);
-			}
-		}, true);
-	};
 
 	return (
 		<div ref={bankRef} className={clsx(styles.bank, props.fillHeight && styles.bankFill)} data-flx="voice.mixer.bank">
@@ -4017,7 +3902,7 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 					const source = profile.sources.find((candidate) => candidate.id === strip.sourceId);
 					return source?.kind === 'voice-mic' || source?.kind === 'microphone';
 				})
-				.map((strip, stripIndex) => {
+				.map((strip) => {
 				const source = profile.sources.find((candidate) => candidate.id === strip.sourceId);
 				const name = source?.name ?? strip.sourceId;
 				const isVoice = source?.kind === 'voice-mic' || source?.kind === 'microphone';
@@ -4226,7 +4111,7 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 						name={name}
 						typeLabel={typeLabel}
 						kind={kind}
-						dimmed={!fixedOnly && anySolo && !strip.solo && strip.soloSafe !== true}
+						dimmed={anySolo && !strip.solo && strip.soloSafe !== true}
 						selected={!fixedOnly && selectedIds.has(strip.sourceId)}
 						onSelectTrack={fixedOnly ? undefined : (additive) => selectTrack(strip.sourceId, additive)}
 						onMuteGesture={fixedOnly ? undefined : (scope, muted) => gesture('muted', scope, muted)}
@@ -4243,18 +4128,31 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 						warnings={[
 							...(silenceLine != null && isVoice ? [silenceLine] : []),
 							...(routingVisible && ioInputNote != null ? [ioInputNote] : []),
-							...(routingVisible
-								? [deadEndWarning(strip.sourceId)].filter((w): w is string => w != null)
+							// Fixed send audible: Master-direct and
+							// Bus-routed copies intentionally sum.
+							...(routingVisible && isVoice && minimal != null &&
+							minimal.fixedSend.enabled && minimal.fixedSend.muted !== true &&
+							minimal.fixedSend.gainDb > -60
+								? [`${minimal.bus.name}センド有効: Master直行と${minimal.bus.name}経由の音が重なります（センド初期は無音）`]
+								: []),
+							// Render-loopback self-capture feedback:
+							// path + warning + effective cap; one-click
+							// mute is this strip's M button. Assignment
+							// is kept, saved gain untouched.
+							...(routingVisible && !isVoice && minimal != null && additionalSelfCaptures(minimal)
+								? [`フィードバック循環: 出力ループバック → ${name} → ${minimal.additionalOutput === 'bus' ? `${minimal.bus.name} → ` : ''}Master OUT → 自再生。割当は保持され実効ゲイン上限 ${FEEDBACK_LOOP_GAIN_CAP_DB}dB。Mボタンでワンクリックミュート`]
 								: []),
 						]}
-						sends={routingVisible ? sendsFor(strip.sourceId) : []}
-						sendSlotCount={routingVisible ? sendSlotCountFor(strip.sourceId) : 0}
-						sendDestinations={routingVisible ? destinationsFor(strip.sourceId) : []}
-						{...(routingVisible ? sendHandlers(strip.sourceId) : {})}
+						showSends={routingVisible && isVoice}
+						sends={routingVisible && isVoice ? sendsFor(strip.sourceId) : []}
+						sendSlotCount={routingVisible && isVoice ? 1 : 0}
+						sendDestinations={[]}
+						{...(routingVisible && isVoice ? fixedSendHandlers : {})}
 						ioInput={source == null ? strip.sourceId : `${source.name}（${source.kind}）`}
 						ioInputSelector={routingVisible ? ioInputSelector : undefined}
 						ioInputNote={undefined}
-						{...(routingVisible ? ioOutputHandlers(strip.sourceId) : {})}
+						ioOutputText={isVoice ? 'Master' : undefined}
+						{...(routingVisible && !isVoice ? ioOutputHandlers(strip.sourceId) : {})}
 						stateLines={[engineLine, sourceState]}
 						inputEnabled={source?.enabled ?? true}
 						inputEnabledLabel="In"
@@ -4284,13 +4182,13 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 						onMuteChange={(muted) => patchStrip({muted}, true)}
 						solo={strip.solo}
 						onSoloChange={(solo) => patchStrip({solo}, true)}
-						soloSafe={fixedOnly ? false : strip.soloSafe === true}
+						soloSafe={strip.soloSafe === true}
 						onSoloSafeChange={fixedOnly ? undefined : (soloSafe) => patchStrip({soloSafe}, true)}
 						{...monitorHandlers(strip.sourceId)}
 						trackColor={strip.color ?? null}
 						onTrackColorChange={(color) => patchStrip({color}, true)}
-						inactive={fixedOnly ? false : strip.inactive === true}
-						onInactiveChange={fixedOnly ? undefined : (inactive) => patchStrip({inactive}, true)}
+						inactive={!isVoice && strip.inactive === true}
+						onInactiveChange={fixedOnly || isVoice ? undefined : (inactive) => patchStrip({inactive}, true)}
 						onRename={
 							source == null
 								? undefined
@@ -4308,15 +4206,15 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 							if (draft.settings.mixerFrozenInsertEnabled == null) {draft.settings.mixerFrozenInsertEnabled = Object.fromEntries(slots.map((x) => [x.id, x.enabled])); for (const x of slots) x.enabled = false;}
 							else {const saved = draft.settings.mixerFrozenInsertEnabled; for (const x of slots) x.enabled = saved[x.id] ?? x.enabled; draft.settings.mixerFrozenInsertEnabled = null;}
 						}, true) : undefined}
-						onMoveTrack={fixedOnly ? undefined : (direction) => moveStrip(stripIndex, direction)}
-						onDragTrackStart={fixedOnly ? undefined : () => setDragTrack({group: 'strip', id: strip.sourceId})}
-						onDropTrack={fixedOnly ? undefined : () => dropTrack('strip', stripIndex)}
-						dropTrackActive={!fixedOnly && dragTrack?.group === 'strip' && dragTrack.id !== strip.sourceId}
+						onMoveTrack={undefined}
+						onDragTrackStart={undefined}
+						onDropTrack={undefined}
+						dropTrackActive={false}
 					/>
 				);
 			})}
 
-			{routingVisible && profile.buses.map((bus, busIndex) => {
+			{routingVisible && profile.buses.map((bus) => {
 				const patchBus = (patch: Partial<MixerBusLike>, immediate = false) =>
 					edit((draft) => {
 						const target = draft.buses.find((candidate) => candidate.id === bus.id);
@@ -4330,8 +4228,14 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 				};
 				const busLevels: Array<number | null> =
 					levels == null ? [null, null] : busMeterFeed(levels);
-				const busInputs = busInputCandidates(profile, bus.id);
-				const busInputSummary = busInputs.filter((candidate) => candidate.checked);
+				// Bus inputs are exactly the fixed send and the
+				// additional track when its output is Bus; shown
+				// as a summary, edited on those strips only.
+				const busInputNames: Array<string> = [];
+				if (minimal != null && minimal.fixedSend.enabled && minimal.fixedSend.muted !== true && minimal.fixedSend.gainDb > -60) {
+					busInputNames.push(`${minimal.fixedSource.name}センド`);
+				}
+				if (minimal?.additionalOutput === 'bus') busInputNames.push(minimal.additionalSource.name);
 				return (
 					<ChannelStrip
 						key={bus.id}
@@ -4349,30 +4253,13 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 							onChange: (preampPercent) => patchBus({preampPercent}),
 						}}
 						inserts={[]}
-						sends={sendsFor(bus.id)}
-						sendSlotCount={sendSlotCountFor(bus.id)}
-						sendDestinations={destinationsFor(bus.id)}
-						{...sendHandlers(bus.id)}
-						ioInput={busInputSummary.length === 0 ? '—' : busInputSummary.map((candidate) => candidate.name).join(' + ')}
-						busInputs={busInputs}
-						onBusInputToggle={(fromId, checked) =>
-							edit((draft) => {
-								setBusInput(
-									draft.routes,
-									fromId,
-									bus.id,
-									checked,
-									() => `route-${fromId}-${bus.id}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-								);
-							}, true)
-						}
-						warnings={[
-							...busInputs
-								.filter((candidate) => candidate.checked && candidate.loopPath != null)
-								.map((candidate) => `フィードバック循環中: ${candidate.loopPath}（割当保持・実効上限 ${FEEDBACK_LOOP_GAIN_CAP_DB}dB、センドでミュート可）`),
-							...([deadEndWarning(bus.id)].filter((w): w is string => w != null)),
-						]}
-						{...ioOutputHandlers(bus.id)}
+						showSends={false}
+						sends={[]}
+						sendSlotCount={0}
+						sendDestinations={[]}
+						ioInput={busInputNames.length === 0 ? '—' : busInputNames.join(' + ')}
+						warnings={[]}
+						ioOutputText="Master"
 						{...monitorHandlers(bus.id)}
 						stateLines={[
 							engineLine,
@@ -4397,40 +4284,13 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 						inactive={bus.inactive === true}
 						onInactiveChange={(inactive) => patchBus({inactive}, true)}
 						onRename={(name) => patchBus({name}, true)}
-						onMoveTrack={(direction) => moveBus(busIndex, direction)}
-						onDragTrackStart={() => setDragTrack({group: 'bus', id: bus.id})}
-						onDropTrack={() => dropTrack('bus', busIndex)}
-						dropTrackActive={dragTrack?.group === 'bus' && dragTrack.id !== bus.id}
+						onMoveTrack={undefined}
+						onDragTrackStart={undefined}
+						onDropTrack={undefined}
+						dropTrackActive={false}
 					/>
 				);
 			})}
-			{routingVisible && (
-			<div className={styles.addTrackColumn} data-flx="voice.mixer.add-track">
-				<button
-					type="button"
-					className={styles.miniButton}
-					disabled={mixerInputCount(profile) >= MAX_MIXER_INPUTS}
-					title={
-						mixerInputCount(profile) >= MAX_MIXER_INPUTS
-							? `入力は最大${MAX_MIXER_INPUTS}本です`
-							: '入力ストリップを追加（INでデバイス／出力ループバック／アプリ出力を選択、OUT既定はMaster）'
-					}
-					onClick={() => edit((draft) => { addMixerInput(draft); }, true)}
-					data-flx="voice.mixer.add-input"
-				>
-					＋入力
-				</button>
-				<button
-					type="button"
-					className={styles.miniButton}
-					title="汎用バスを追加（初期ルーティングなし）"
-					onClick={() => edit((draft) => { addMixerBus(draft); }, true)}
-					data-flx="voice.mixer.add-bus"
-				>
-					＋Bus
-				</button>
-			</div>
-			)}
 			<ChannelStrip
 				{...view}
 				name="Master"
@@ -4459,29 +4319,6 @@ onGainChange={() => {}}
 onMuteChange={() => {}}
 soloSafe={false}
 			/>
-			{routingVisible && orphanRoutes.length > 0 && (
-				<div data-flx="voice.mixer.orphan-routes">
-					<button type="button" className={styles.warningBadge} aria-expanded={orphanOpen} aria-label="警告" title="警告" onClick={() => setOrphanOpen((v) => !v)}>!{orphanRoutes.length}</button>
-					{orphanOpen && <>
-					{orphanRoutes.map((route) => (
-						<div key={route.id} data-flx="voice.mixer.orphan-route">
-							<span>
-								{route.fromId} → {routeDestinationLabel(route, nameOf)}
-							</span>
-							<button
-								type="button"
-								onClick={() => { if (!window.confirm('送り元なしセンドを削除しますか？（Ctrl+Zで戻せます）')) return;
-									edit((draft) => {
-										draft.routes = draft.routes.filter((candidate) => candidate.id !== route.id);
-									}, true); }}
-								data-flx="voice.mixer.orphan-route-delete"
-							>
-								削除
-							</button>
-						</div>
-					))}</>}
-				</div>
-			)}
 		</div>
 	);
 }
