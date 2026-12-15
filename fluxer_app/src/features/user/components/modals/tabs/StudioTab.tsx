@@ -88,6 +88,7 @@ interface ChannelStrip {
 	soloSafe?: boolean;
 	color?: string | null;
 	inactive?: boolean;
+	inserts?: Array<Vst3Slot>;
 }
 
 interface StereoBus {
@@ -103,6 +104,7 @@ interface StereoBus {
 	preampPercent?: number;
 	color?: string | null;
 	inactive?: boolean;
+	inserts?: Array<Vst3Slot>;
 }
 
 interface Route {
@@ -1067,7 +1069,7 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 				measured: engine.latencyDiagnostics ?? engine.levels ?? null,
 				snapshot: getStudioLatencySnapshot(),
 				slotNameFor: (slotId) =>
-					[...(profile?.voiceFx.vst3Slots ?? []), ...(profile?.masterInserts ?? [])].find(
+					[...(profile?.voiceFx.vst3Slots ?? []), ...(profile?.strips.flatMap((strip) => strip.inserts ?? []) ?? []), ...(profile?.buses.flatMap((bus) => bus.inserts ?? []) ?? [])].find(
 						(slot) => slot.id === slotId,
 					)?.name,
 				droppedPcmFrames: engine.droppedPcmFrames,
@@ -1323,7 +1325,7 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 					<div className={styles.row}>
 						<Btn onClick={() => { setStudioMixerOpen(true); ModalCommands.popByModalType('user-settings'); }}>ミキサーを開く</Btn>
 					</div>
-					<Note>内蔵5種は声・マスター共用・レイテンシ0。プリセット範囲: ストリップ・バス・ルーティング・マスター・フリーズ・バイパス（インサート構成・パラメータ保持）。</Note>
+					<Note>内蔵4種（iEQ／iGATE／iCOMP／iLIMIT）は固定・追加入力・Busで共用・レイテンシ0。Masterにプラグインはありません。プリセット範囲: ストリップ・バス・ルーティング・フリーズ・バイパス（追加入力／Busインサート構成・パラメータ含む）。</Note>
 					<div className={styles.row}>
 						<Btn
 							onClick={() => {
@@ -1339,24 +1341,22 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 										bus.soloSafe = false; bus.preampPercent = 100;
 										bus.inactive = false;
 									}
-									next.settings.masterGainDb = 0; next.settings.masterMuted = false;
-									next.settings.masterSoloSafe = true;
 									// Freeze / bypass are part of initialization:
 									// unfreeze (restoring slot
 									// enabled state), and clear chain+slot bypass.
 									const frozen = next.settings.mixerFrozenInsertEnabled;
 									if (frozen != null) {
-										next.voiceFx.vst3Slots.forEach((slot) => {
+										for (const slot of [...next.voiceFx.vst3Slots, ...next.strips.flatMap((strip) => strip.inserts ?? []), ...next.buses.flatMap((bus) => bus.inserts ?? [])]) {
 											const saved = frozen[slot.id];
 											if (typeof saved === 'boolean') slot.enabled = saved;
-										});
+										}
 										next.settings.mixerFrozenInsertEnabled = null;
 									}
 									next.voiceFx.bypassed = false;
 									for (const slot of next.voiceFx.vst3Slots) {
 										if (slot.empty !== true) slot.bypassed = false;
 									}
-									for (const slot of next.masterInserts ?? []) {
+									for (const slot of [...next.strips.flatMap((strip) => strip.inserts ?? []), ...next.buses.flatMap((bus) => bus.inserts ?? [])]) {
 										if (slot.empty !== true) slot.bypassed = false;
 									}
 								}, true);
@@ -1380,19 +1380,14 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 								update((next) => {
 									const name = presetName.trim() || `プリセット ${(next.settings.mixerPresets || []).length + 1}`;
 									// Complete mixer scope (v2): strips, buses, routes,
-									// master, freeze snapshot and bypass state.
+									// freeze snapshot and bypass state. Master has no
+									// operation, so legacy Master state is not saved.
 									// stripsJson stays for downgrade compatibility.
 									const mixerJson = JSON.stringify({
 										version: 2,
 										strips: next.strips,
 										buses: next.buses,
 										routes: next.routes,
-										master: {
-											gainDb: next.settings.masterGainDb,
-											muted: next.settings.masterMuted,
-										insertSlots: (next.masterInserts ?? []).map((slot) => ({id: slot.id, enabled: slot.enabled, bypassed: slot.bypassed})),
-											soloSafe: next.settings.masterSoloSafe,
-										},
 										frozenInsertEnabled: next.settings.mixerFrozenInsertEnabled ?? null,
 										voiceFx: {
 											bypassed: next.voiceFx.bypassed,
@@ -1408,7 +1403,7 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 										{name, stripsJson: JSON.stringify(next.strips), mixerJson},
 									];
 								}, true);
-								setMsg('mixer', 'プリセットを保存しました（バス・ルーティング・マスター・フリーズ・バイパス含む）。');
+								setMsg('mixer', 'プリセットを保存しました（バス・ルーティング・フリーズ・バイパス含む）。');
 							}}
 						>
 							プリセット保存
@@ -1462,30 +1457,10 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 												return {...bus, ...rest, id: bus.id};
 												});
 											}
-											// Master insert enabled/bypass state (composition kept).
-											if (Array.isArray(full.master?.insertSlots)) {
-												const masterById = new Map<string, {enabled: boolean; bypassed: boolean}>(
-													full.master.insertSlots.map(
-														(slot: {id: string; enabled: boolean; bypassed: boolean}) => [slot.id, slot] as const,
-													),
-												);
-												for (const slot of next.masterInserts ?? []) {
-													const saved = masterById.get(slot.id);
-													if (saved != null) {
-														slot.enabled = saved.enabled === true;
-														slot.bypassed = saved.bypassed === true;
-													}
-												}
-											}
 											if (Array.isArray(full.routes)) {
 												next.routes = (full.routes as Array<Route & {preFader?: boolean; legacyPreFader?: boolean}>).map(
 													({preFader: _preFader, legacyPreFader: _legacyPreFader, ...route}) => route,
 												);
-											}
-											if (full.master != null) {
-												next.settings.masterGainDb = full.master.gainDb ?? 0;
-												next.settings.masterMuted = full.master.muted === true;
-												next.settings.masterSoloSafe = full.master.soloSafe !== false;
 											}
 											// Freeze snapshot keyed by slotId; convert legacy positional
 										// arrays against current slot order.
@@ -1517,8 +1492,8 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 									setMsg(
 										'mixer',
 										full != null
-											? 'プリセットを読み込みました（バス・ルーティング・マスター・フリーズ・バイパス含む。インサート構成・パラメータ保持）。'
-											: '旧プリセットを読み込みました（ストリップのみ。バス・ルーティング・マスター・フリーズ・バイパスは現状保持）。',
+											? 'プリセットを読み込みました（バス・ルーティング・フリーズ・バイパス含む）。'
+											: '旧プリセットを読み込みました（ストリップのみ。バス・ルーティング・フリーズ・バイパスは現状保持）。',
 									);
 								} catch {
 									setMsg('mixer', 'プリセットの読み込みに失敗しました。', false);
@@ -1529,9 +1504,9 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 						</Btn>
 					</div>
 					{msg('mixer')}
-					<Note>全体バイパスは声専用（マスターはスロット単位）。ゲートはチェーンへ追加し並替可。内蔵5種はレイテンシ0。</Note>
+					<Note>全体バイパスは固定トラック専用（追加入力・Busはスロット単位）。iGATEはチェーンへ追加し並替可。内蔵4種はレイテンシ0。</Note>
 					<Check
-						label="直接入力専用インサートチェーン全体をバイパス"
+						label="固定トラックのインサートチェーン全体をバイパス"
 						checked={profile.voiceFx.bypassed}
 						onChange={(v) => update((draft) => { draft.voiceFx.bypassed = v; })}
 					/>
@@ -1546,7 +1521,7 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 					<Note>固定トラック入口でセンターモノラル化し、左右同量にします（左だけになりません）。</Note>
 					{showPluginSettings && (
 						<>
-							<NumField label="レイテンシ補正 ms（全体・エンジン実効）" value={settings.latencyCompensationMs} min={0} max={1000} onChange={(v) => setSetting('latencyCompensationMs', v)} />
+							<NumField label="レイテンシ補正 ms（追加入力を遅らせて固定チェーンと揃える追加量）" value={settings.latencyCompensationMs} min={0} max={1000} onChange={(v) => setSetting('latencyCompensationMs', v)} />
 							<div className={styles.row}>
 								<Btn onClick={() => void resetSettings()}>送信・マスター・表示設定を初期化</Btn>
 							</div>
@@ -1591,9 +1566,9 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 					testExtras={showManualTest ? <>
 				<Section id="studio-test" title="通話テスト">
 					<Note>この画面で主要機能を確認可。</Note>
-					<Note>有効化でチェーン・入力キャプチャ・Discord送信が動作。処理は直接入力とマスターのみ。</Note>
+					<Note>有効化でチェーン・入力キャプチャが動作。処理は固定・追加入力・Busのみ（Masterはメーターのみ）。</Note>
 					<Check
-						label="通話中（直接入力専用インサートチェーン・Voice FX 有効）"
+						label="通話中（固定トラックのインサートチェーン有効）"
 						checked={activity.inCall}
 						onChange={(v) => void applyActivity({...activity, inCall: v})}
 					/>
