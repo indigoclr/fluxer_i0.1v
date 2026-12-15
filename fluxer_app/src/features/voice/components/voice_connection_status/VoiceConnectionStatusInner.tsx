@@ -27,6 +27,7 @@ import {
 } from '@app/features/voice/components/VoiceParticipantAvatarList';
 import {VoiceDetailsPopout} from '@app/features/voice/components/voice_connection_status/VoiceDetailsPopout';
 import MediaEngine, {useMediaEngineVersion} from '@app/features/voice/engine/MediaEngineFacade';
+import {voiceJoinFailureMessage} from '@app/features/voice/engine/VoiceJoinFailure';
 import StageOptimisticRoles from '@app/features/voice/state/StageOptimisticRoles';
 import VoiceSettings from '@app/features/voice/state/VoiceSettings';
 import {IN_STAGE_STATUS_DESCRIPTOR} from '@app/features/voice/utils/StageMessageDescriptors';
@@ -406,6 +407,7 @@ const FailedVoiceConnectionStatus = observer(function FailedVoiceConnectionStatu
 	const {i18n} = useLingui();
 	useMediaEngineVersion();
 	const target = MediaEngine.connectFailedTarget;
+	const failureReason = MediaEngine.connectFailureReason;
 	const handleRetry = useCallback(() => {
 		void MediaEngine.retryFailedVoiceConnection();
 	}, []);
@@ -485,6 +487,12 @@ const FailedVoiceConnectionStatus = observer(function FailedVoiceConnectionStatu
 						</FocusRing>
 					</Tooltip>
 				</div>
+			</div>
+			<div
+				className={styles.channelSourceText}
+				data-flx="voice.voice-connection-status.failed-voice-connection-status.failure-reason"
+			>
+				{voiceJoinFailureMessage(failureReason)}
 			</div>
 		</div>
 	);
