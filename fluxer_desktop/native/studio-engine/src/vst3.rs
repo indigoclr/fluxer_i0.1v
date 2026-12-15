@@ -26,8 +26,9 @@ impl LoadedPlugin {
         }
     }
 
-    /// Process interleaved stereo in place. Returns false on failure
-    /// (caller bypasses the slot; audio keeps flowing dry).
+    /// Process interleaved stereo in place. Returns false on
+    /// failure (caller silences that track; never dry pass
+    /// unless the slot is manually bypassed).
     pub fn process(&mut self, interleaved_stereo: &mut [f32]) -> bool {
         #[cfg(any(windows, target_os = "linux"))]
         {
@@ -90,11 +91,11 @@ impl LoadedPlugin {
     /// True when an endEdit arrived since the last state capture
     /// request (debounced by the caller, captured on the UI thread).
     pub fn take_state_dirty(&mut self) -> bool {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         {
             self.inner.take_state_dirty()
         }
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "linux")))]
         {
             false
         }
@@ -103,7 +104,7 @@ impl LoadedPlugin {
     /// state and emit a `plugin-state` event (editor close /
     /// endEdit debounce / unload paths also capture directly).
     pub fn request_state_capture(&mut self) {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         self.inner.request_state_capture();
     }
     pub fn set_always_on_top(&mut self, always_on_top: bool) {
