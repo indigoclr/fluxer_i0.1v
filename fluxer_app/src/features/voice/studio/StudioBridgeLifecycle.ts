@@ -165,6 +165,38 @@ export function studioBridgeRetryDelayMs(attempt: number): number {
 	return Math.min(15_000, 1000 * Math.pow(2, Math.max(0, attempt)));
 }
 
+/** Bridge start/stop upper bounds: a hang must surface as
+ * explicit unavailable and release the reconcile chain, never
+ * leave a rejoined call silently muted with no indication. */
+export const STUDIO_BRIDGE_START_TIMEOUT_MS = 10_000;
+export const STUDIO_BRIDGE_STOP_TIMEOUT_MS = 5_000;
+
+export async function withStudioBridgeTimeout<T>(
+	promise: Promise<T>,
+	timeoutMs: number,
+	label: string,
+	onLateResolve?: (value: T) => void,
+): Promise<T> {
+	let timer: ReturnType<typeof setTimeout> | null = null;
+	let timedOut = false;
+	try {
+		return await Promise.race([
+			promise.then((value) => {
+				if (timedOut) onLateResolve?.(value);
+				return value;
+			}),
+			new Promise<never>((_resolve, reject) => {
+				timer = setTimeout(() => {
+					timedOut = true;
+					reject(new Error(`studio bridge ${label} timed out after ${timeoutMs}ms`));
+				}, timeoutMs);
+			}),
+		]);
+	} finally {
+		if (timer != null) clearTimeout(timer);
+	}
+}
+
 export function isStudioVoiceSendActive(): boolean {
 	return voiceSendState.mode === 'master';
 }
@@ -338,7 +370,7 @@ async function stopCurrentHandle(gen: number): Promise<boolean> {
 	if (handle == null) return true;
 	const current = handle;
 	try {
-		await current.stop();
+		await withStudioBridgeTimeout(current.stop(), STUDIO_BRIDGE_STOP_TIMEOUT_MS, 'stop');
 	} catch (error) {
 		console.warn('[studio] PCM bridge stop failed; keeping handle, will retry', error);
 		scheduleRetry(gen);
@@ -360,8 +392,16 @@ async function reconcileNow(): Promise<void> {
 		// verification land before Master can publish, so the
 		// first audible frame already uses the unified state
 		// and the selected device.
-		await ensureFixedTrackInputVolumeMigrated().catch(() => null);
-		await verifyStandardMicSync().catch(() => getStandardMicSyncState());
+		await withStudioBridgeTimeout(
+			ensureFixedTrackInputVolumeMigrated(),
+			STUDIO_BRIDGE_START_TIMEOUT_MS,
+			'input-volume-migration',
+		).catch(() => null);
+		await withStudioBridgeTimeout(
+			verifyStandardMicSync(),
+			STUDIO_BRIDGE_START_TIMEOUT_MS,
+			'mic-sync-verify',
+		).catch(() => getStandardMicSyncState());
 		if (gen !== generation) return;
 	}
 	const voiceWanted = participant != null;
@@ -428,13 +468,25 @@ async function reconcileNow(): Promise<void> {
 		// Settings or participant changed: restart with the new
 		// shape, but only after the old tracks are really gone.
 		if (!(await stopCurrentHandle(gen))) {
-			if (VOICE_SEND_GATE <= 0) await publishSendMode(true, unavailableReason);
+			// A hung/failed stop is explicit unavailable no-send
+			// (retry scheduled), never silent muted rejoin.
+			masterReady = false;
+			unavailableReason = VOICE_SEND_GATE <= 0 ? 'gate0-standard-send' : 'bridge-stop-failed';
+			handle?.setSendActive(false);
+			await publishSendMode(true, unavailableReason);
 			return;
 		}
 	}
 	const target = participant;
 	try {
-		const started = await startStudioPcmBridge(target, effectiveSettings);
+		const started = await withStudioBridgeTimeout(
+			startStudioPcmBridge(target, effectiveSettings),
+			STUDIO_BRIDGE_START_TIMEOUT_MS,
+			'start',
+			// A start that resolves after the timeout must not
+			// leak a published Master/share track.
+			(late) => void late.stop().catch(() => undefined),
+		);
 		const stillWanted =
 			gen === generation &&
 			participant === target &&
@@ -452,7 +504,7 @@ async function reconcileNow(): Promise<void> {
 			// this one first; if that fails keep it registered so
 			// the retry stops it before any replacement publishes.
 			try {
-				await started.stop();
+				await withStudioBridgeTimeout(started.stop(), STUDIO_BRIDGE_STOP_TIMEOUT_MS, 'stop');
 			} catch {
 				handle = started;
 				handleKey = null;
