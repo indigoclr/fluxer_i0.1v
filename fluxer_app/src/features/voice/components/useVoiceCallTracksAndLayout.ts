@@ -6,6 +6,7 @@ import * as VoiceCallLayoutCommands from '@app/features/voice/commands/VoiceCall
 import {getStreamKey, parseStreamKey} from '@app/features/voice/components/StreamKeys';
 import {usePinnedTrackRef} from '@app/features/voice/components/usePinnedTrackRef';
 import {
+	audioShareOnlyScreenShareTracks,
 	dedupeScreenShareTracks,
 	splitVoiceCallRenderableTracks,
 } from '@app/features/voice/components/VoiceCallTrackPartition';
@@ -251,9 +252,18 @@ export function useVoiceCallTracksAndLayout({channel, expandedUserIds}: UseVoice
 			const voiceState = connectionVoiceStates[connectionId];
 			return Boolean(voiceState?.self_stream && voiceState.channel_id === channel.id);
 		});
-		return {screenShareTracks: activeScreenShareTracks, cameraTracksAll: split.cameraTracksAll};
+		// Audio-only share: no video publication and self_stream
+		// is never set, so the filter above cannot see it. The
+		// share audio publication itself is the presentation
+		// signal: synthesize its screen-share tile (placeholder).
+		const audioShareTracks = audioShareOnlyScreenShareTracks(participants, activeScreenShareTracks);
+		return {
+			screenShareTracks: [...activeScreenShareTracks, ...audioShareTracks],
+			cameraTracksAll: split.cameraTracksAll,
+		};
 	}, [
 		renderableTracks,
+		participants,
 		screenSharePublicationMigrationVersion,
 		connectionVoiceStates,
 		localConnectionId,
