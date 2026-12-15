@@ -2281,6 +2281,11 @@ class MediaEngineFacade extends Store {
 			Array.from(participant.trackPublications.values()).some(
 				(publication) =>
 					asVoiceTrackSource(publication.source) === VoiceTrackSource.ScreenShareAudio &&
+					// A muted share-audio publication is not direct
+					// audio: counting it stopped the audio-share
+					// direct track AND the same-output mixer input
+					// while nothing actually sounded (triple stop).
+					publication.isMuted !== true &&
 					!isStudioBridgeTrack(publication.track?.mediaStreamTrack),
 			);
 		void Promise.all([
@@ -2443,6 +2448,9 @@ class MediaEngineFacade extends Store {
 
 	setScreenShareAudioMuted(muted: boolean): void {
 		voiceEngineV2AppScreenShareExecutionAdapter.setScreenShareAudioMuted(this.room, muted);
+		// Mute/unmute changes whether direct audio is live; the
+		// studio activity (audio-share suppression) must follow.
+		this.reportStudioScreenShareState();
 	}
 
 	async updateActiveScreenShareSettings(
