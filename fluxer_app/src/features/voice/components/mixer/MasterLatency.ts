@@ -26,7 +26,7 @@ export interface MixerLatencyInfo {
 	/** Non-zero per-plugin declared latency, for the tooltip. */
 	pluginBreakdown?: string | null;
 	/** Raw per-slot declared latency; names resolved by the strip bank. */
-	pluginSlots?: ReadonlyArray<{slotId: string; latencySamples: number; failed?: boolean}>;
+	pluginSlots?: ReadonlyArray<{slotId: string; latencySamples: number; failed?: boolean; reason?: string}>;
 }
 
 const finite = (value: number | null | undefined): value is number =>
