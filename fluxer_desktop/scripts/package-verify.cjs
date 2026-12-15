@@ -34,13 +34,12 @@ const DISCORD_RUNTIME_PACKAGES = Object.freeze([
 	'undici',
 ]);
 
-/** Files a Linux portable package must ship next to the executable. */
-const LINUX_PORTABLE_FILES = Object.freeze([
-	'fluxer-launcher.sh',
-	'fluxer.apparmor.profile',
-	'LINUX-STARTUP.md',
-	'BUILD-METADATA.json',
-]);
+/**
+ * Linux-only files a portable package must ship next to the
+ * executable. BUILD-METADATA.json is required on every platform and
+ * is checked separately, so it is not listed here.
+ */
+const LINUX_PORTABLE_FILES = Object.freeze(['fluxer-launcher.sh', 'fluxer.apparmor.profile', 'LINUX-STARTUP.md']);
 
 /**
  * glibc ceiling for the Linux portable ZIP: it is built on
@@ -326,21 +325,40 @@ function verifyPackagedAppDir(
 			throw new Error(`portable data directory is missing: ${dataDir}`);
 		}
 		readFileOrThrow(path.join(appOutDir, 'PORTABLE.md'), 'portable documentation (PORTABLE.md)');
+		// BUILD-METADATA.json (source commit + Electron kind) ships on
+		// every platform, so verify it on every platform: a Windows
+		// package must not silently lose its provenance/disclosure.
+		verifyBuildMetadataBytes(readFileOrThrow(path.join(appOutDir, 'BUILD-METADATA.json'), 'BUILD-METADATA.json'), {
+			platform: targetPlatform,
+			arch,
+			expectedSourceSha,
+			expectedElectronKind,
+		});
 		if (targetPlatform === 'linux') {
 			for (const file of LINUX_PORTABLE_FILES) {
 				readFileOrThrow(path.join(appOutDir, file), `Linux portable file (${file})`);
 			}
-			verifyBuildMetadataBytes(fs.readFileSync(path.join(appOutDir, 'BUILD-METADATA.json')), {
-				platform: targetPlatform,
-				arch,
-				expectedSourceSha,
-				expectedElectronKind,
-			});
+			// Without chrome-sandbox the Chromium sandbox cannot start
+			// via the setuid helper path at all; its absence must fail
+			// packaging, not surface as a cryptic launch error.
+			readFileOrThrow(path.join(appOutDir, 'chrome-sandbox'), 'Linux sandbox helper (chrome-sandbox)');
 			// The launcher must never make --no-sandbox the default:
 			// it is a diagnostic the user may pass explicitly only.
 			const launcher = fs.readFileSync(path.join(appOutDir, 'fluxer-launcher.sh'), 'utf8');
 			if (/^\s*exec\b[^\n]*--no-sandbox/m.test(launcher)) {
 				throw new Error('fluxer-launcher.sh must not pass --no-sandbox by default.');
+			}
+			// Disclosure proof, not just file presence: the startup doc
+			// shipped in the ZIP must state the stock Electron build
+			// and the glibc minimum, and the AppArmor template must
+			// actually grant userns. Editing those away fails here.
+			const startup = fs.readFileSync(path.join(appOutDir, 'LINUX-STARTUP.md'), 'utf8');
+			if (!/stock/i.test(startup) || !/glibc 2\.39/i.test(startup)) {
+				throw new Error('LINUX-STARTUP.md must disclose the stock Electron build and the glibc 2.39 minimum.');
+			}
+			const apparmor = fs.readFileSync(path.join(appOutDir, 'fluxer.apparmor.profile'), 'utf8');
+			if (!/^\s*userns\s*,/m.test(apparmor)) {
+				throw new Error('fluxer.apparmor.profile must grant the userns permission.');
 			}
 		}
 	}
@@ -401,6 +419,11 @@ function listZipEntries(zipPath) {
 	if (eocd < 0) throw new Error(`portable ZIP has no end-of-central-directory record: ${zipPath}`);
 	const count = buffer.readUInt16LE(eocd + 10);
 	let offset = buffer.readUInt32LE(eocd + 16);
+	// ZIP64 sentinels: this reader does not parse ZIP64, so name that
+	// failure instead of misreading counts/sizes as a corrupt archive.
+	if (count === 0xffff || offset === 0xffffffff) {
+		throw new Error(`portable ZIP uses ZIP64, which package verification does not support yet: ${zipPath}`);
+	}
 	const entries = [];
 	for (let index = 0; index < count; index += 1) {
 		if (offset + 46 > buffer.length || buffer.readUInt32LE(offset) !== 0x02014b50) {
@@ -409,6 +432,13 @@ function listZipEntries(zipPath) {
 		const nameLength = buffer.readUInt16LE(offset + 28);
 		const extraLength = buffer.readUInt16LE(offset + 30);
 		const commentLength = buffer.readUInt16LE(offset + 32);
+		if (
+			buffer.readUInt32LE(offset + 20) === 0xffffffff ||
+			buffer.readUInt32LE(offset + 24) === 0xffffffff ||
+			buffer.readUInt32LE(offset + 42) === 0xffffffff
+		) {
+			throw new Error(`portable ZIP uses ZIP64, which package verification does not support yet: ${zipPath}`);
+		}
 		entries.push({
 			name: buffer.toString('utf8', offset + 46, offset + 46 + nameLength).replace(/\\/g, '/'),
 			method: buffer.readUInt16LE(offset + 10),
@@ -453,6 +483,26 @@ function verifyPortableZip(zipPath, {name, platform, arch, stagedDir, expectedSo
 	const targetPlatform = normalizePlatform(platform);
 	const entries = listZipEntries(zipPath);
 	const byName = new Map(entries.map((entry) => [entry.name, entry]));
+	if (byName.size !== entries.length) {
+		// Duplicate names make "the shipped file" ambiguous: extractors
+		// disagree on which copy wins, so this is a packaging failure.
+		const seen = new Set();
+		const duplicates = entries.filter((entry) => (seen.has(entry.name) ? true : (seen.add(entry.name), false)));
+		throw new Error(
+			`portable ZIP contains duplicate entries: ${[...new Set(duplicates.map((entry) => entry.name))].join(', ')}`,
+		);
+	}
+	for (const entry of entries) {
+		// A symlink entry must stay inside the package: an absolute or
+		// escaping target would point the extracted app at host files.
+		if (((entry.externalAttrs >>> 16) & 0o170000) === 0o120000) {
+			const target = readZipEntry(zipPath, entry).toString('utf8');
+			const resolved = path.posix.normalize(path.posix.join(path.posix.dirname(entry.name), target));
+			if (path.posix.isAbsolute(target) || resolved.startsWith('../') || resolved === '..') {
+				throw new Error(`portable ZIP symlink ${entry.name} escapes the package: ${target}`);
+			}
+		}
+	}
 	const layout = stagedDir
 		? resolvePackagedLayout(stagedDir, {platform: targetPlatform})
 		: resolvePackagedLayout('.', {platform: targetPlatform});
@@ -462,8 +512,8 @@ function verifyPortableZip(zipPath, {name, platform, arch, stagedDir, expectedSo
 	const resourcesRel = relative(layout.resourcesDir);
 	const engineRel = `${resourcesRel}/studio-engine/${studioEngineBinaryName(targetPlatform)}`;
 	const asarRel = `${resourcesRel}/app.asar`;
-	const required = [executableRel, engineRel, asarRel, '.portable', 'PORTABLE.md'];
-	if (targetPlatform === 'linux') required.push(...LINUX_PORTABLE_FILES);
+	const required = [executableRel, engineRel, asarRel, '.portable', 'PORTABLE.md', 'BUILD-METADATA.json'];
+	if (targetPlatform === 'linux') required.push(...LINUX_PORTABLE_FILES, 'chrome-sandbox');
 	// Root prefix: '<name>/' when the archive wraps the folder, else ''.
 	const prefix = name != null && byName.has(`${name}/${executableRel}`) ? `${name}/` : '';
 	const missing = required.filter((entryName) => !byName.has(`${prefix}${entryName}`));
@@ -491,26 +541,28 @@ function verifyPortableZip(zipPath, {name, platform, arch, stagedDir, expectedSo
 		arch,
 		label: `executable inside portable ZIP (${prefix}${executableRel})`,
 	});
+	verifyBuildMetadataBytes(readZipEntry(zipPath, byName.get(`${prefix}BUILD-METADATA.json`)), {
+		platform: targetPlatform,
+		arch,
+		expectedSourceSha,
+		expectedElectronKind,
+	});
 	if (targetPlatform === 'linux') {
-		verifyBuildMetadataBytes(readZipEntry(zipPath, byName.get(`${prefix}BUILD-METADATA.json`)), {
-			platform: targetPlatform,
-			arch,
-			expectedSourceSha,
-			expectedElectronKind,
-		});
-		const launcherEntry = byName.get(`${prefix}fluxer-launcher.sh`);
-		const launcherMode = (launcherEntry.externalAttrs >>> 16) & 0o7777;
+		// Everything the user/engine/sandbox must execute needs its
+		// execute bit in the ZIP, not just the launcher: a non-exec
+		// fluxer/studio-engine/chrome-sandbox is a dead package.
 		// Only enforce when the ZIP carries Unix modes (zip -r does);
 		// a zero mode means the archiver recorded none.
-		if (launcherMode !== 0 && (launcherMode & 0o111) === 0) {
-			throw new Error(
-				`portable ZIP entry ${prefix}fluxer-launcher.sh is not executable (mode ${launcherMode.toString(8)}).`,
-			);
+		for (const entryName of [executableRel, engineRel, 'chrome-sandbox', 'fluxer-launcher.sh']) {
+			const mode = (byName.get(`${prefix}${entryName}`).externalAttrs >>> 16) & 0o7777;
+			if (mode !== 0 && (mode & 0o111) === 0) {
+				throw new Error(`portable ZIP entry ${prefix}${entryName} is not executable (mode ${mode.toString(8)}).`);
+			}
 		}
 	}
 	if (stagedDir) {
-		const stagedEntries = [executableRel, engineRel, asarRel, '.portable', 'PORTABLE.md'];
-		if (targetPlatform === 'linux') stagedEntries.push(...LINUX_PORTABLE_FILES);
+		const stagedEntries = [executableRel, engineRel, asarRel, '.portable', 'PORTABLE.md', 'BUILD-METADATA.json'];
+		if (targetPlatform === 'linux') stagedEntries.push(...LINUX_PORTABLE_FILES, 'chrome-sandbox');
 		for (const entryName of stagedEntries) {
 			const staged = fs.readFileSync(path.join(stagedDir, ...entryName.split('/')));
 			const zipped = byName.get(`${prefix}${entryName}`);
@@ -568,6 +620,17 @@ function verifyBuildMetadataBytes(buffer, {platform, arch, expectedSourceSha, ex
 	}
 	if (expectedElectronKind != null && electronKind !== expectedElectronKind) {
 		throw new Error(`BUILD-METADATA.json electron.kind is ${electronKind}, expected ${expectedElectronKind}.`);
+	}
+	if (normalizePlatform(platform) === 'linux') {
+		if (metadata.glibcCeiling !== LINUX_PORTABLE_GLIBC_CEILING.name) {
+			throw new Error(
+				`BUILD-METADATA.json glibcCeiling is ${metadata.glibcCeiling ?? '(none)'}, ` +
+					`expected ${LINUX_PORTABLE_GLIBC_CEILING.name}.`,
+			);
+		}
+		if (typeof metadata.minimumEnvironment !== 'string' || metadata.minimumEnvironment.trim() === '') {
+			throw new Error('BUILD-METADATA.json minimumEnvironment must state the Linux minimum environment.');
+		}
 	}
 	return metadata;
 }
@@ -663,16 +726,16 @@ function elfGlibcRequirements(buffer) {
 	return [...versions.values()].sort(compareGlibcVersions);
 }
 
-/** ZIP entries that can be ELF files in the Linux portable package. */
+/**
+ * ZIP entries that can be ELF files in the Linux portable package.
+ * Extensionless names are included so helpers like
+ * chrome_crashpad_handler are checked too, not only the three named
+ * binaries; non-ELF candidates (LICENSE, symlink targets) are
+ * skipped by the ELF magic check in verifyPortableZipGlibc.
+ */
 function isPortableElfEntryName(entryName) {
 	const base = entryName.split('/').at(-1);
-	return (
-		base === 'fluxer' ||
-		base === 'chrome-sandbox' ||
-		base === 'studio-engine' ||
-		/\.so(\.\d+)*$/.test(base) ||
-		base.endsWith('.node')
-	);
+	return !base.includes('.') || /\.so(\.\d+)*$/.test(base) || base.endsWith('.node');
 }
 
 /**
