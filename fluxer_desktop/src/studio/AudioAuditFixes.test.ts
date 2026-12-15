@@ -4,7 +4,7 @@ import {ActivityAggregator} from './Activity';
 import {effectiveRouteGainsDb, FEEDBACK_LOOP_GAIN_CAP_DB} from './Mixer';
 
 describe('voiceSendMuted activity ownership', () => {
-	it('only the voice surface owns it, and leaving the call clears it', () => {
+	it('only the voice surface owns it, and leaving the call keeps it for Discord', () => {
 		const agg = new ActivityAggregator();
 		agg.update({source: 'voice', inCall: true, voiceSendMuted: true});
 		expect(agg.state.voiceSendMuted).toBe(true);
@@ -13,10 +13,20 @@ describe('voiceSendMuted activity ownership', () => {
 		expect(agg.state.voiceSendMuted).toBe(true);
 		agg.update({source: 'discord', discordSending: true, voiceSendMuted: false});
 		expect(agg.state.voiceSendMuted).toBe(true);
-		// Leaving the call clears it so Discord-only sending is not
-		// silently gated by a stale call mute.
+		// Leaving the call must NOT unmute Discord sending:
+		// overall mute is shared current state.
 		agg.update({source: 'voice', inCall: false});
+		expect(agg.state.voiceSendMuted).toBe(true);
+		agg.update({source: 'voice', voiceSendMuted: false});
 		expect(agg.state.voiceSendMuted).toBe(false);
+	});
+
+	it('live screen-share direct audio with null identity is unknown-system', () => {
+		const agg = new ActivityAggregator();
+		agg.update({source: 'screen', liveSharing: true, screenShareAudioDirect: true, screenShareAudioOutput: null});
+		expect(agg.state.screenShareAudioOutput?.inputKind).toBe('unknown-system-audio');
+		agg.update({source: 'screen', liveSharing: false, screenShareAudioDirect: false});
+		expect(agg.state.screenShareAudioOutput).toBeNull();
 	});
 
 	it('pushToTalkGated is voice-owned and survives leaving the call for Discord', () => {
@@ -25,8 +35,8 @@ describe('voiceSendMuted activity ownership', () => {
 		expect(agg.state.pushToTalkGated).toBe(true);
 		agg.update({source: 'mixer', studioUiVisible: true, pushToTalkGated: false});
 		expect(agg.state.pushToTalkGated).toBe(true);
-		// Unlike the voice-mic mute, PTT state is current key/mode
-		// state: Discord-only sending must remain gated.
+		// PTT state is current key/mode state: Discord-only
+		// sending must remain gated.
 		agg.update({source: 'voice', inCall: false});
 		expect(agg.state.pushToTalkGated).toBe(true);
 		agg.update({source: 'voice', pushToTalkGated: false});
