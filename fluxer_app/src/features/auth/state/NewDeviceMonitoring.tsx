@@ -17,6 +17,11 @@ import * as ModalCommands from '@app/features/ui/commands/ModalCommands';
 import {modal} from '@app/features/ui/commands/ModalCommands';
 import VoiceDevicePermissionState from '@app/features/voice/engine/VoiceDevicePermissionState';
 import VoiceSettings from '@app/features/voice/state/VoiceSettings';
+import {
+	failStandardMicExplicitChange,
+	noteStandardMicExplicitChange,
+	verifyStandardMicSync,
+} from '@app/features/voice/studio/MicDeviceSync';
 import type {VoiceDeviceState} from '@app/features/voice/utils/VoiceDeviceManager';
 import type {I18n} from '@lingui/core';
 import {msg, ph} from '@lingui/core/macro';
@@ -249,12 +254,47 @@ class NewDeviceMonitoring {
 							/>
 						}
 						onPrimary={(dontAskAgain) => {
-							if (inputDeviceId !== undefined && outputDeviceId !== undefined) {
-								VoiceSettings.updateSettings({inputDeviceId, outputDeviceId});
-							} else if (inputDeviceId !== undefined) {
-								VoiceSettings.updateSettings({inputDeviceId});
-							} else if (outputDeviceId !== undefined) {
-								VoiceSettings.updateSettings({outputDeviceId});
+							// Switching the input from this prompt is an
+							// explicit standard selection, exactly like
+							// picking it in settings: raise the sync
+							// guard BEFORE the settings write (send
+							// stops from the old device at once) and
+							// verify afterwards, so the fixed track
+							// never sends unverified from the old or
+							// the new device. Output-only switches do
+							// not touch the mic sync.
+							const syncGeneration =
+								inputDeviceId !== undefined ? noteStandardMicExplicitChange(inputDeviceId) : null;
+							try {
+								if (inputDeviceId !== undefined && outputDeviceId !== undefined) {
+									VoiceSettings.updateSettings({inputDeviceId, outputDeviceId});
+								} else if (inputDeviceId !== undefined) {
+									VoiceSettings.updateSettings({inputDeviceId});
+								} else if (outputDeviceId !== undefined) {
+									VoiceSettings.updateSettings({outputDeviceId});
+								}
+							} catch (error) {
+								if (syncGeneration != null) {
+									failStandardMicExplicitChange(
+										syncGeneration,
+										`入力デバイスの変更に失敗しました: ${error instanceof Error ? error.message : String(error)}。送信は停止しています。入力デバイスを選び直してください`,
+									);
+								}
+								throw error;
+							}
+							if (syncGeneration != null) {
+								const generation = syncGeneration;
+								void verifyStandardMicSync().catch((error: unknown) => {
+									// A verification that throws must not
+									// leave the provisional guard reading
+									// "syncing" until its watchdog: demote
+									// it to the explicit no-send state with
+									// the recovery named, at once.
+									failStandardMicExplicitChange(
+										generation,
+										`入力デバイスの同期確認に失敗しました: ${error instanceof Error ? error.message : String(error)}。送信は停止しています。入力デバイスを選び直してください`,
+									);
+								});
 							}
 							if (dontAskAgain) {
 								this.addToIgnored(deviceIds);
