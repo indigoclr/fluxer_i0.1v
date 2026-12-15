@@ -81,7 +81,7 @@ describe('closed-record normalization', () => {
 });
 
 describe('caps warn and clamp consistently', () => {
-	it('voice inserts clamp to 16, master to 5, with warnings', () => {
+	it('voice inserts clamp to 16 with warnings; legacy master inserts preserved unrouted', () => {
 		const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
 		try {
 			const slot = (id: string) => ({
@@ -93,7 +93,7 @@ describe('caps warn and clamp consistently', () => {
 				raw.masterInserts = Array.from({length: 8}, (_, i) => slot(`m${i}`));
 			}));
 			expect(migrated.voiceFx.vst3Slots).toHaveLength(VOICE_INSERT_CAPACITY);
-			expect(migrated.masterInserts).toHaveLength(5);
+			expect(migrated.masterInserts).toHaveLength(8); // preserved, never displayed/routed
 			expect(warn).toHaveBeenCalled();
 			const problems = validateRouting(migrated);
 			expect(problems.some((p) => p.kind === 'cap-exceeded')).toBe(true);
