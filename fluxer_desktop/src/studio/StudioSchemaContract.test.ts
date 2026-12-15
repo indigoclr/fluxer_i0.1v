@@ -101,6 +101,22 @@ describe('single-field migration', () => {
 		expect(migrated.settings.mixerFrozenInsertEnabled).toEqual({'slot-a': true, 'slot-b': false});
 	});
 
+	it('emptied freeze snapshot normalizes to null, hidden entries survive', () => {
+		const emptied = migrateStudioProfile(
+			legacyRaw((raw) => {
+				// Unfreeze patch shape: removed keys arrive as null.
+				raw.settings.mixerFrozenInsertEnabled = {'slot-a': null};
+			}),
+		);
+		expect(emptied.settings.mixerFrozenInsertEnabled).toBeNull();
+		const withHidden = migrateStudioProfile(
+			legacyRaw((raw) => {
+				raw.settings.mixerFrozenInsertEnabled = {'slot-a': null, 'hidden-slot': true};
+			}),
+		);
+		expect(withHidden.settings.mixerFrozenInsertEnabled).toEqual({'hidden-slot': true});
+	});
+
 	it('VCA removal folds the effective offset into gainDb once, then deletes group/offset', () => {
 		// Separate-offset shape: base -9 + offset +6 = effective -3.
 		const migrated = migrateStudioProfile(
@@ -234,18 +250,19 @@ describe('partial update + revision', () => {
 	});
 });
 
-describe('test activity residue', () => {
-	it('test discord toggle works and never clears the real adapter', () => {
+describe('deleted manual test activity source', () => {
+	it('test source is ignored and cannot set or clear real flags', () => {
 		const activity = new ActivityAggregator();
 		activity.update({source: 'discord', discordSending: true});
-		expect(activity.update({source: 'test', discordSending: true}).discordSending).toBe(true);
-		expect(activity.activeSources()).toContain('manual-test-discord');
-		// Clearing the test toggle leaves real sending untouched.
+		// The manual call-test panel is deleted; its source
+		// must not resurrect manual flags or clear real ones.
 		expect(activity.update({source: 'test', discordSending: false}).discordSending).toBe(true);
+		expect(activity.activeSources()).not.toContain('manual-test-discord');
 		activity.update({source: 'discord', discordSending: false});
 		expect(activity.state.discordSending).toBe(false);
-		// Reset clears manual flags too.
-		activity.update({source: 'test', inCall: true, liveSharing: true, discordSending: true});
+		expect(
+			activity.update({source: 'test', inCall: true, liveSharing: true, discordSending: true}),
+		).toMatchObject({inCall: false, liveSharing: false, discordSending: false});
 		expect(activity.reset()).toMatchObject({inCall: false, liveSharing: false, discordSending: false});
 	});
 });
@@ -404,9 +421,31 @@ describe('renderer single-source contract', () => {
 		const sync = read('fluxer_app/src/features/voice/studio/MicDeviceSync.ts');
 		expect(sync).toContain('matchDeviceByName');
 		expect(sync).toContain('ambiguousMicBadge');
-		expect(read('fluxer_app/src/features/user/components/modals/tabs/UserVoiceTab.tsx')).toContain(
-			'syncStandardMicToStudio',
-		);
+		const voiceTab = read('fluxer_app/src/features/user/components/modals/tabs/UserVoiceTab.tsx');
+		expect(voiceTab).toContain('noteStandardMicExplicitChange');
+		expect(voiceTab).toContain('verifyStandardMicSync');
+	});
+
+	it('every standard inputDeviceId writer goes through the explicit-selection guard + verify', () => {
+		// Settings tab, voice settings menu, new-device prompt
+		// and the domain-migration auto-remap all change the
+		// standard selection; none may write it unverified.
+		// (Mixer-side changes go through the mixer guard in
+		// MicDeviceSync; hydration after restart is gated by
+		// the persisted standardMicSync proof.)
+		for (const surface of [
+			'fluxer_app/src/features/user/components/modals/tabs/UserVoiceTab.tsx',
+			'fluxer_app/src/features/voice/components/VoiceSettingsMenus.tsx',
+			'fluxer_app/src/features/auth/state/NewDeviceMonitoring.tsx',
+			'fluxer_app/src/features/app/domain_migration/DomainMigrationDeviceRemap.ts',
+		]) {
+			const source = read(surface);
+			expect(source, surface).toContain('noteStandardMicExplicitChange');
+			expect(source, surface).toContain('failStandardMicExplicitChange');
+			expect(source, surface).toContain('verifyStandardMicSync');
+		}
+		const sync = read('fluxer_app/src/features/voice/studio/MicDeviceSync.ts');
+		expect(sync).toContain('standardMicSync');
 	});
 });
 
@@ -481,7 +520,11 @@ describe('self/stereo test deletion (2026-12-15)', () => {
 
 	it('wide mode abolished: strips always narrow, saved mixerNarrow preserved unwired', () => {
 		const strip = read('fluxer_app/src/features/voice/components/mixer/ChannelStrip.tsx');
-		expect(strip).toContain('const narrow = true;');
+		// No narrow/wide switch remains: the narrow strip class
+		// is applied unconditionally and no prop branches on it.
+		expect(strip).toContain('styles.stripNarrow,');
+		expect(strip).not.toContain('props.narrow');
+		expect(strip).not.toContain('mixerNarrow');
 		expect(strip).not.toContain('MIXER_NARROW_AUTO_MAX_WIDTH_PX');
 		expect(strip).not.toContain("settings.mixerNarrow ? 'Narrow' : 'Wide'");
 		// Saved value still round-trips in the profile schema.
