@@ -228,6 +228,12 @@ struct ChainSlot {
     /// bypassed (dropped on idle/bypass, like VST3 unload).
     builtin_processor: Option<BuiltinProcessor>,
     failed: bool,
+    /// Load failure / crash isolation: this track sounds
+    /// silence (never dry) unless manually bypassed.
+    fault: bool,
+    /// User-configured bypass (manual bypass is not a fault
+    /// and passes dry by choice).
+    configured_bypassed: bool,
     /// Wet/dry diagnostics for the last processed block: peak dB
     /// before/after this slot and whether process() actually ran.
     /// Lets the UI prove an external plug-in is in the path (or
@@ -299,6 +305,8 @@ fn ensure_editor_chain_slot(
         builtin: slot.builtin_kind,
         builtin_processor: None,
         failed: false,
+        fault: false,
+        configured_bypassed: slot.bypassed,
         diag_in_db: -120.0,
         diag_out_db: -120.0,
         diag_processed: false,
@@ -344,6 +352,7 @@ fn mark_preload_loading(
             .any(|(key, _)| key == &preload_key(chain_key, &slot.slot_id))
         {
             slot.failed = false;
+            slot.fault = false;
         }
     }
 }
@@ -372,6 +381,7 @@ fn mark_preload_failed(
                 .find(|slot| slot.slot_id == slot_id && slot.plugin.is_none())
         }) {
             slot.failed = true;
+            slot.fault = true;
         }
         if !reported.contains(&slot_id) {
             reported.push(slot_id.clone());
@@ -448,14 +458,16 @@ fn apply_master_out_gate_for_send(
 }
 
 /// Fixed-track entry: centre-monoize before preamp/inserts/pan.
-/// A mono capture arrives duplicated (L == R) and keeps its level;
-/// a stereo or one-sided input is averaged and placed equally on
-/// L/R, so the fixed track is never left-only and a stereo image
-/// cannot leak past the mono track. (L + R) / 2 cannot clip a
-/// full-scale input.
+/// Level baseline (ruling): a one-sided input at preamp 100%,
+/// fader 0 dB, centre pan reaches Master at its input peak,
+/// equal L/R. Entry sums L + R and the fixed centre pan is
+/// unity (dsp::fixed_pan_matrix), so no -3 dB is stacked.
+/// Identical signal on both channels therefore rises (up to
+/// +6 dB, clip indication + preamp can pull it down); opposite
+/// phase cancels, which is the nature of monoizing.
 fn centre_monoize_fixed_track(block: &mut [f32]) {
     for frame in block.chunks_exact_mut(2) {
-        let value = (frame[0] + frame[1]) * 0.5;
+        let value = dsp::sanitize(frame[0] + frame[1]);
         frame[0] = value;
         frame[1] = value;
     }
@@ -1003,6 +1015,7 @@ fn audio_loop(
     let mut share_direct_block = vec![0.0f32; BLOCK_FRAMES * 2];
     let mut input_part = vec![0.0f32; BLOCK_FRAMES * 2];
     let mut self_capture_warned = false;
+    let mut share_self_capture_warned = false;
     // VST3 preload: new/changed plugins load on a side thread;
     // chains rebuild immediately with dry placeholders for the
     // missing slots (built-ins effective at once) and the loaded
@@ -1826,7 +1839,26 @@ fn audio_loop(
         if share_direct_live {
             if let Some((_, ring)) = &captures.audio_share {
                 ring.pull(&mut share_direct_block);
+                if config.audio_share_self_captures() {
+                    // Render-loopback direct share recaptures own
+                    // playback (remote voice / monitor): cap the
+                    // direct path at the feedback ceiling and
+                    // warn, instead of resending it at unity.
+                    let cap = dsp::db_to_gain(config::FEEDBACK_LOOP_GAIN_CAP_DB);
+                    for sample in share_direct_block.iter_mut() {
+                        *sample = dsp::sanitize(*sample * cap);
+                    }
+                }
                 clamp_output(&mut share_direct_block);
+            }
+        }
+        if share_direct_live && config.audio_share_self_captures() != share_self_capture_warned {
+            share_self_capture_warned = config.audio_share_self_captures();
+            if share_self_capture_warned {
+                events(serde_json::json!({
+                    "type": "error",
+                    "message": "出力デバイスのループバック音声共有はFluxer自身の再生音（相手の声）も拾います。直接共有の実効ゲインを-12dBに制限しました。アプリ出力（プロセスループバック、自ツリー除外）またはIFループバック入力ペアへの切替を推奨します。",
+                }));
             }
         }
         // ASIO blind spot on the share path: warn instead of
@@ -2256,17 +2288,29 @@ fn capture_kind_for(
     events: &EventSink,
     processes: &[config::ProcessInfo],
 ) -> Option<CaptureKind> {
-    match input.input_kind.as_str() {
-        // IF loopback pair / hardware loopback: plain WASAPI capture.
-        "asio-loopback" | "hardware-loopback" => Some(CaptureKind::Endpoint {
-            device_id: input.device_id.clone(),
-            channel_pair_start: input.channel_pair_start(),
-        }),
+    // Group wins over kind notation: a capture-endpoint
+    // loopback (Stereo Mix / IF pair, legacy wasapi-loopback
+    // kind) opens as a capture endpoint with its channel pair,
+    // never as render loopback.
+    match input.capture_category() {
+        "capture" => {
+            if input.input_kind == "virtual-device" {
+                events(serde_json::json!({
+                    "type": "error",
+                    "message": "virtual audio devices are unsupported; use IF loopback pair or process loopback",
+                }));
+                return None;
+            }
+            Some(CaptureKind::Endpoint {
+                device_id: input.device_id.clone(),
+                channel_pair_start: input.channel_pair_start(),
+            })
+        }
         // Output device taken as input via render loopback.
-        "wasapi-loopback" => Some(CaptureKind::RenderLoopback {
+        "render" => Some(CaptureKind::RenderLoopback {
             device_id: input.device_id.clone(),
         }),
-        "wasapi-process-loopback" => match input.target_process_id {
+        "process" => match input.target_process_id {
             Some(target) => {
                 // Own tree / ancestor / PID-reuse validation
                 // against the live process table. The old
@@ -2302,13 +2346,6 @@ fn capture_kind_for(
                 None
             }
         },
-        "virtual-device" => {
-            events(serde_json::json!({
-                "type": "error",
-                "message": "virtual audio devices are unsupported; use IF loopback pair or process loopback",
-            }));
-            None
-        }
         other => {
             events(serde_json::json!({
                 "type": "error",
@@ -2390,6 +2427,8 @@ fn rebuild_chain(
                 builtin: slot.builtin_kind,
                 builtin_processor: None,
                 failed: false,
+                fault: false,
+                configured_bypassed: false,
                 diag_in_db: -120.0,
                 diag_out_db: -120.0,
                 diag_processed: false,
@@ -2416,6 +2455,8 @@ fn rebuild_chain(
                 builtin: slot.builtin_kind,
                 builtin_processor: None,
                 failed: false,
+                fault: false,
+                configured_bypassed: false,
                 diag_in_db: -120.0,
                 diag_out_db: -120.0,
                 diag_processed: false,
@@ -2469,12 +2510,19 @@ fn rebuild_chain(
                 processor.set_bypassed(slot.bypassed);
                 return ChainSlot {
                     bypassed: slot.bypassed,
+                    configured_bypassed: slot.bypassed,
                     builtin_processor: Some(processor),
                     ..base
                 };
             }
             if config.slot_blacklisted(slot) {
-                return base;
+                // Crash-isolated: fault silence, not dry.
+                return ChainSlot {
+                    failed: true,
+                    fault: true,
+                    configured_bypassed: slot.bypassed,
+                    ..base
+                };
             }
             // Reuse the live instance (same slot id + signature) or
             // the preload thread's freshly loaded instance.
@@ -2494,13 +2542,20 @@ fn rebuild_chain(
                     _ => None,
                 });
             if let Some(plugin) = reused {
-                return ChainSlot { bypassed: slot.bypassed, plugin: Some(plugin), ..base };
+                return ChainSlot { bypassed: slot.bypassed, configured_bypassed: slot.bypassed, plugin: Some(plugin), ..base };
             }
             // Never load synchronously on the audio loop: a missing
-            // instance means preload is still running or already
-            // reported load-failed. Dry audio passes for this slot.
+            // instance means preload is still running (marked
+            // loading, fault cleared) or already reported
+            // load-failed. A failed slot silences its track;
+            // dry pass would be raw-mic sending past the chain.
             let _ = events;
-            ChainSlot { failed: true, ..base }
+            ChainSlot {
+                failed: true,
+                fault: true,
+                configured_bypassed: slot.bypassed,
+                ..base
+            }
         })
         .collect()
 }
@@ -2536,6 +2591,7 @@ fn sync_chain_live(chain: &mut [ChainSlot], slots: &[config::SlotConfig], capaci
             processor.set_bypassed(cfg.bypassed);
         }
         let live = slot.plugin.is_some() || slot.builtin_processor.is_some();
+        slot.configured_bypassed = cfg.bypassed;
         slot.bypassed = cfg.bypassed || (!live && slot.bypassed);
     }
 }
@@ -2662,8 +2718,11 @@ fn process_retry_cooldown_blocks(failures: u32) -> u32 {
 }
 
 /// Run one block through an insert chain (built-in DSP nodes and
-/// VST3 instances mixed, bypass/inactive/failed slots pass dry).
-/// Shared by the fixed, additional and Bus chains.
+/// VST3 instances mixed). Manual bypass passes dry by choice;
+/// a fault slot (load failure / crash isolation / process
+/// failure) silences its whole track instead of passing dry,
+/// which would be raw sending past the visible chain. Other
+/// tracks and the call continue. Shared by all three chains.
 fn process_chain(chain: &mut [ChainSlot], block: &mut [f32], meters_visible: bool, events: &EventSink) {
     for slot in chain.iter_mut() {
         slot.diag_processed = false;
@@ -2720,6 +2779,7 @@ fn process_chain(chain: &mut [ChainSlot], block: &mut [f32], meters_visible: boo
                 continue;
             }
             slot.failed = false; // cooldown elapsed: retry below
+            slot.fault = false;
         }
         if !slot.failed {
             if let Some(plugin) = slot.plugin.as_mut() {
@@ -2730,8 +2790,10 @@ fn process_chain(chain: &mut [ChainSlot], block: &mut [f32], meters_visible: boo
                 }
                 if processed {
                     slot.process_failures = 0;
+                    slot.fault = false;
                 } else {
                     slot.failed = true;
+                    slot.fault = true;
                     slot.process_failures += 1;
                     slot.process_cooldown_blocks =
                         process_retry_cooldown_blocks(slot.process_failures);
@@ -2742,13 +2804,22 @@ fn process_chain(chain: &mut [ChainSlot], block: &mut [f32], meters_visible: boo
                         "type": "load-failed",
                         "slotId": slot.slot_id,
                         "reason": format!(
-                            "process() returned failure (stage=process, attempt {}); slot bypassed dry, retrying with backoff{}, not blacklisted",
+                            "process() returned failure (stage=process, attempt {}); track silenced, retrying with backoff{}, not blacklisted",
                             slot.process_failures,
                             if slot.needs_rebuild { ", rebuilding instance" } else { "" }
                         ),
                     }));
                 }
             }
+        }
+    }
+    if chain
+        .iter()
+        .any(|slot| slot.fault && !slot.configured_bypassed)
+    {
+        block.fill(0.0);
+        for slot in chain.iter_mut() {
+            slot.diag_out_db = -120.0;
         }
     }
 }
@@ -2784,6 +2855,8 @@ mod editor_slot_tests {
             builtin: None,
             builtin_processor: None,
             failed: false,
+            fault: false,
+            configured_bypassed: false,
             diag_in_db: -120.0,
             diag_out_db: -120.0,
             diag_processed: false,
@@ -3058,6 +3131,8 @@ mod editor_slot_tests {
             builtin: slot_cfg.builtin_kind,
             builtin_processor: Some(processor),
             failed: false,
+            fault: false,
+            configured_bypassed: false,
             diag_in_db: -120.0,
             diag_out_db: -120.0,
             diag_processed: false,
@@ -3130,21 +3205,55 @@ mod editor_slot_tests {
 
     #[test]
     fn fixed_track_entry_centre_monoizes_every_input_shape() {
-        // Mono capture arrives duplicated and keeps its level.
-        let mut mono = vec![0.5, 0.5, -0.25, -0.25];
-        centre_monoize_fixed_track(&mut mono);
-        assert_eq!(mono, vec![0.5, 0.5, -0.25, -0.25]);
-        // One-sided inputs land equally on L/R (never left-only).
+        // Ruling baseline: one-sided peak reaches Master at
+        // the same level (entry sum + unity centre pan).
         let mut left_only = vec![0.5, 0.0, -0.25, 0.0];
         centre_monoize_fixed_track(&mut left_only);
-        assert_eq!(left_only, vec![0.25, 0.25, -0.125, -0.125]);
+        assert_eq!(left_only, vec![0.5, 0.5, -0.25, -0.25]);
         let mut right_only = vec![0.0, 0.5, 0.0, -0.25];
         centre_monoize_fixed_track(&mut right_only);
-        assert_eq!(right_only, vec![0.25, 0.25, -0.125, -0.125]);
-        // Stereo is monoized at entry, not kept as an image.
+        assert_eq!(right_only, vec![0.5, 0.5, -0.25, -0.25]);
+        // Identical signal on both channels rises (sum).
+        let mut mono = vec![0.5, 0.5, -0.25, -0.25];
+        centre_monoize_fixed_track(&mut mono);
+        assert_eq!(mono, vec![1.0, 1.0, -0.5, -0.5]);
+        // Opposite phase cancels: nature of monoizing.
         let mut stereo = vec![0.5, -0.5, 0.75, 0.25];
         centre_monoize_fixed_track(&mut stereo);
-        assert_eq!(stereo, vec![0.0, 0.0, 0.5, 0.5]);
+        assert_eq!(stereo, vec![0.0, 0.0, 1.0, 1.0]);
+    }
+
+    #[test]
+    fn fault_slot_silences_track_unless_manually_bypassed() {
+        let events: EventSink = std::sync::Arc::new(|_| {});
+        let make = |configured_bypassed: bool| ChainSlot {
+            slot_id: "bad".into(),
+            signature: String::new(),
+            bypassed: true,
+            plugin: None,
+            builtin: None,
+            builtin_processor: None,
+            failed: true,
+            fault: true,
+            configured_bypassed,
+            diag_in_db: -120.0,
+            diag_out_db: -120.0,
+            diag_processed: false,
+            held_builtin_gr_db: 0.0,
+            held_builtin_clip: false,
+            held_builtin_in_db: -120.0,
+            held_builtin_out_db: -120.0,
+            held_builtin_gate_open: None,
+            process_failures: 0,
+            process_cooldown_blocks: 0,
+            needs_rebuild: false,
+        };
+        let mut block = vec![0.5, 0.5];
+        process_chain(&mut [make(false)], &mut block, false, &events);
+        assert_eq!(block, vec![0.0, 0.0], "fault: no dry pass");
+        let mut block = vec![0.5, 0.5];
+        process_chain(&mut [make(true)], &mut block, false, &events);
+        assert_eq!(block, vec![0.5, 0.5], "manual bypass passes dry");
     }
 
     #[test]
