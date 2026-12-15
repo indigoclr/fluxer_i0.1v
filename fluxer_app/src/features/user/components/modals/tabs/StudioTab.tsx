@@ -117,7 +117,7 @@ interface Vst3Slot {
 	bypassed: boolean;
 	stateBase64: string | null;
 	/** Built-in insert kind; absent/null for VST3 slots. */
-	builtinKind?: 'gate' | 'eq' | 'compressor' | 'limiter' | 'gain' | null;
+	builtinKind?: 'gate' | 'eq' | 'compressor' | 'gain' | null;
 	/** Built-in insert parameters (saved in profile/presets). */
 	builtinParams?: Record<string, number | boolean>;
 	/** Empty well placeholder: position kept, engine skips it. */
@@ -230,7 +230,7 @@ interface EngineStatus {
 		liveLeftDb: number;
 		liveRightDb: number;
 		/** Per built-in-slot gain reduction, when the engine reports it. */
-		builtinGr?: Array<{slotId: string; grDb: number; clip: boolean; upwardGainDb?: number; gateOpen?: boolean | null; inDb?: number; outDb?: number}>;
+		builtinGr?: Array<{slotId: string; grDb: number; clip: boolean; gateOpen?: boolean | null; inDb?: number; outDb?: number}>;
 		chainSlots?: Array<{slotId: string; loaded: boolean; bypassed: boolean; failed: boolean; processed: boolean; inDb: number; outDb: number}>;
 		tickLateMs?: number;
 		captureRingMs?: number;
