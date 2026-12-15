@@ -5,7 +5,7 @@
 
 use crate::dsp::{
     BuiltinKind, BuiltinParams, CompressorParams, EqParams, EqSectionParams, GainParams,
-    GateParams, LimiterParams, Strip,
+    GateParams, Strip,
 };
 use serde_json::Value;
 
@@ -19,8 +19,8 @@ pub struct SlotConfig {
     pub bypassed: bool,
     #[cfg_attr(not(windows), allow(dead_code))] // applied by the Windows VST3 loader
     pub state_base64: Option<String>,
-    /// Built-in insert kind ('eq' | 'compressor' | 'limiter' |
-    /// 'gate' | 'gain'); None for VST3 slots. The five built-ins are direct
+    /// Built-in insert kind ('eq' | 'compressor' | 'gate' |
+    /// 'gain'); None for VST3 slots. The four built-ins are direct
     /// DSP nodes, not VST3 modules: path '' and classId null, no
     /// scan, helper process or blacklist, load instantly, 0 latency.
     pub builtin_kind: Option<BuiltinKind>,
@@ -280,10 +280,15 @@ fn class_id_of(value: Option<&Value>) -> Option<String> {
 /// params fall back to the shared defaults, values are clamped to
 /// safe ranges by `sanitized()`.
 fn parse_builtin(slot: &Value) -> (Option<BuiltinKind>, Option<BuiltinParams>) {
+    // Former standalone limiter slots (pre-migration profile
+    // reaching the engine directly) map to gain with its
+    // limiter section on; upward params are ignored.
+    let legacy_limiter = slot.get("builtinKind").and_then(Value::as_str) == Some("limiter");
     let Some(kind) = slot
         .get("builtinKind")
         .and_then(Value::as_str)
         .and_then(BuiltinKind::from_name)
+        .or(if legacy_limiter { Some(BuiltinKind::Gain) } else { None })
     else {
         return (None, None);
     };
@@ -340,27 +345,6 @@ fn parse_builtin(slot: &Value) -> (Option<BuiltinKind>, Option<BuiltinParams>) {
                 .sanitized(),
             )
         }
-        BuiltinKind::Limiter => {
-            let defaults = LimiterParams::default();
-            BuiltinParams::Limiter(
-                LimiterParams {
-                    ceiling_db: num("ceilingDb", defaults.ceiling_db),
-                    threshold_db: num("thresholdDb", defaults.threshold_db),
-                    release_ms: num("releaseMs", defaults.release_ms),
-                    upward_threshold_db: num(
-                        "upwardThresholdDb",
-                        defaults.upward_threshold_db,
-                    ),
-                    upward_max_boost_db: num(
-                        "upwardMaxBoostDb",
-                        defaults.upward_max_boost_db,
-                    ),
-                    upward_attack_ms: num("upwardAttackMs", defaults.upward_attack_ms),
-                    upward_release_ms: num("upwardReleaseMs", defaults.upward_release_ms),
-                }
-                .sanitized(),
-            )
-        }
         BuiltinKind::Gate => {
             let defaults = GateParams::default();
             BuiltinParams::Gate(
@@ -378,7 +362,24 @@ fn parse_builtin(slot: &Value) -> (Option<BuiltinKind>, Option<BuiltinParams>) {
             let defaults = GainParams::default();
             BuiltinParams::Gain(
                 GainParams {
-                    gain_db: num("gainDb", defaults.gain_db),
+                    gain_db: if legacy_limiter { 0.0 } else { num("gainDb", defaults.gain_db) },
+                    limiter_enabled: legacy_limiter || boolean("limiterEnabled", defaults.limiter_enabled),
+                    limiter_true_peak: boolean("limiterTruePeak", defaults.limiter_true_peak),
+                    limiter_ceiling_db: if legacy_limiter {
+                        num("ceilingDb", defaults.limiter_ceiling_db)
+                    } else {
+                        num("limiterCeilingDb", defaults.limiter_ceiling_db)
+                    },
+                    limiter_threshold_db: if legacy_limiter {
+                        num("thresholdDb", defaults.limiter_threshold_db)
+                    } else {
+                        num("limiterThresholdDb", defaults.limiter_threshold_db)
+                    },
+                    limiter_release_ms: if legacy_limiter {
+                        num("releaseMs", defaults.limiter_release_ms)
+                    } else {
+                        num("limiterReleaseMs", defaults.limiter_release_ms)
+                    },
                 }
                 .sanitized(),
             )
@@ -1820,7 +1821,7 @@ mod tests {
                  "builtinParams": {"thresholdDb": -12, "rms": true, "makeupDb": 3}},
                 {"id": "b3", "classId": null, "name": "内蔵リミッター", "path": "",
                  "enabled": true, "bypassed": true, "builtinKind": "limiter",
-                 "builtinParams": {"upwardThresholdDb": -30, "upwardMaxBoostDb": 12}},
+                 "builtinParams": {"ceilingDb": -2, "thresholdDb": -6, "releaseMs": 250, "upwardMaxBoostDb": 12}},
                 {"id": "b4", "classId": null, "name": "内蔵ゲート", "path": "",
                  "enabled": true, "bypassed": false,
                  "builtinKind": "gate",
@@ -1828,7 +1829,7 @@ mod tests {
                 {"id": "b5", "classId": null, "name": "内蔵ゲイン", "path": "",
                  "enabled": true, "bypassed": false,
                  "builtinKind": "gain",
-                 "builtinParams": {"gainDb": 999}},
+                 "builtinParams": {"gainDb": 999, "limiterEnabled": true, "limiterTruePeak": true, "limiterCeilingDb": -2}},
                 {"id": "v1", "classId": "ABC", "name": "Plug", "path": "C:/x.vst3",
                  "enabled": true, "bypassed": false, "builtinKind": null, "builtinParams": null}
             ]},
@@ -1882,22 +1883,21 @@ mod tests {
         assert_eq!(params.release_ms, 120.0);
         assert_eq!(params.makeup_db, 3.0);
 
-        // Upward params parse; untouched limiter fields keep
-        // the shared defaults (protective ceiling, lift times).
+        // Legacy standalone limiter maps to gain+limiter on,
+        // ceiling/threshold/release preserved, upward ignored.
         let limiter = &config.slots[2];
-        assert_eq!(limiter.builtin_kind, Some(BuiltinKind::Limiter));
+        assert_eq!(limiter.builtin_kind, Some(BuiltinKind::Gain));
         assert!(limiter.bypassed);
         assert!(!config.slot_blacklisted(limiter));
-        let Some(BuiltinParams::Limiter(params)) = limiter.builtin_params else {
-            panic!("expected limiter params, got {:?}", limiter.builtin_params);
+        let Some(BuiltinParams::Gain(params)) = limiter.builtin_params else {
+            panic!("expected gain params, got {:?}", limiter.builtin_params);
         };
-        assert_eq!(params.ceiling_db, -1.0);
-        assert_eq!(params.threshold_db, -3.0);
-        assert_eq!(params.release_ms, 100.0);
-        assert_eq!(params.upward_threshold_db, -30.0);
-        assert_eq!(params.upward_max_boost_db, 12.0);
-        assert_eq!(params.upward_attack_ms, 100.0);
-        assert_eq!(params.upward_release_ms, 300.0);
+        assert_eq!(params.gain_db, 0.0);
+        assert!(params.limiter_enabled);
+        assert!(!params.limiter_true_peak);
+        assert_eq!(params.limiter_ceiling_db, -2.0);
+        assert_eq!(params.limiter_threshold_db, -6.0);
+        assert_eq!(params.limiter_release_ms, 250.0);
 
         // Gate: untouched fields
         // keep the shared defaults.
@@ -1913,7 +1913,7 @@ mod tests {
         assert_eq!(params.release_ms, 150.0);
         assert_eq!(params.range_db, -30.0);
 
-        // Gain is the fifth built-in kind; +48 dB is the cap and
+        // Gain (with limiter/TP section); +48 dB is the cap and
         // the -90 dB floor is the -inf sentinel (see dsp).
         let gain = &config.slots[4];
         assert_eq!(gain.builtin_kind, Some(BuiltinKind::Gain));
@@ -1922,6 +1922,9 @@ mod tests {
             panic!("expected gain params, got {:?}", gain.builtin_params);
         };
         assert_eq!(params.gain_db, 48.0);
+        assert!(params.limiter_enabled);
+        assert!(params.limiter_true_peak);
+        assert_eq!(params.limiter_ceiling_db, -2.0);
 
         // VST3 slot stays a VST3 slot.
         let vst3 = &config.slots[5];
