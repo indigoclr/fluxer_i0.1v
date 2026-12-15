@@ -118,10 +118,6 @@ export function isStudioSettingsSectionVisible(sectionId: string, gate: number =
 			return isStudioPluginUiVisible(gate);
 		case 'studio-tracks':
 			return isStudioMixerUiVisible(gate);
-		case 'studio-test':
-			// Manual activity overrides are not a user function in
-			// any accepted gate; do not display them.
-			return false;
 		default:
 			return true;
 	}
@@ -147,13 +143,15 @@ const ROUTING_KEYBIND_ACTIONS = new Set([
 
 // The minimal configuration has a fixed track order
 // (fixed / additional / Bus / Master); track move is not a
-// usable function in any redesign gate and is never displayed.
-// Priority push-to-talk likewise has no priority effect wired
-// (prioritySpeakerHeld has no consumer; it only behaves as a
-// second plain PTT), so it is not displayed or assignable.
-// Saved assignments for both are preserved and keep working
-// as before; only the display/assignment surface is hidden.
-const NEVER_VISIBLE_KEYBIND_ACTIONS = new Set(['studio_mixer_track_move', 'voice_push_to_talk_priority']);
+// usable function in any redesign gate and is never offered
+// for new assignment. A saved track-move assignment is still
+// listed in the custom keybinds (labelled unavailable) so it
+// can be removed individually instead of being silently kept.
+// Priority push-to-talk has no priority effect wired
+// (prioritySpeakerHeld has no consumer), but it does work as
+// a second plain PTT, so it is displayed and assignable as
+// exactly that (追加 PTT) — never as a priority function.
+const NEVER_VISIBLE_KEYBIND_ACTIONS = new Set(['studio_mixer_track_move']);
 
 const PLUGIN_KEYBIND_ACTIONS = new Set([
 	'studio_mixer_insert_bypass',
