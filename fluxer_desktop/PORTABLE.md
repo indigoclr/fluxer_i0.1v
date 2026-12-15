@@ -104,29 +104,44 @@ system picker for screen/window share there.
 
 ## Linux startup, sandbox and minimum environment
 
-Linux builds are produced on ubuntu-24.04, so the minimum environment
-is raised to Ubuntu 24.04 LTS equivalent (glibc floor from the build
-environment). Running on older distributions is not verified; do not
-assume it works there.
+This section is the canonical Linux startup guidance in the repo; the
+bundled `LINUX-STARTUP.md` in the Linux ZIP is its user-facing summary
+and must be kept in sync with it (edit both together).
 
-Portable startup on Ubuntu 24.04 is not yet guaranteed with respect to
-the Chromium sandbox. Whether `--no-sandbox` is required is **not**
-determined here; do not treat it as a required or recommended flag.
+Linux builds are produced on ubuntu-24.04, so the minimum environment
+is Ubuntu 24.04 LTS equivalent (glibc 2.39). Every shipped ELF in the
+portable ZIP is checked against that glibc ceiling during packaging;
+a package that exceeds it is not produced. Running on older
+distributions is not verified; do not assume it works there.
+
+Start with `./fluxer-launcher.sh` from the extracted folder. It
+launches `./fluxer` with the Chromium sandbox enabled;
+`--no-sandbox` is never passed by default. The bundled Electron is
+the stock Electron build (not a self-built/patched Electron), and
+`BUILD-METADATA.json` next to the executable records the exact
+source commit and the Electron kind. Startup on real hardware with
+the sandbox enabled is not yet verified; a CI headless smoke run is
+not a substitute for that check.
+
 If the app does not start:
 
-1. Launch it from a terminal and keep the exact error output.
+1. Launch `./fluxer-launcher.sh` from a terminal and keep the exact
+   error output.
 2. Check that the extracted folder and its `data/` directory are
    writable, and that you are on Ubuntu 24.04 LTS equivalent or newer.
-3. Check whether your system restricts unprivileged user namespaces
-   (a common cause of Chromium sandbox startup failures) and report
-   the error text rather than silently changing system settings.
-4. Only as a diagnostic, you may try starting once with `--no-sandbox`
-   to see whether the sandbox is the cause. This disables a security
-   boundary, so do not keep using it as the normal launch method, and
-   report the result.
+3. If the error mentions the sandbox or user namespaces: Ubuntu
+   24.04 restricts unprivileged user namespaces by default. Install
+   the bundled AppArmor profile template `fluxer.apparmor.profile`
+   (instructions are in that file; the binary path in it must match
+   where you extracted the ZIP), then start the launcher again.
+4. Only as a one-off diagnostic, you may try
+   `./fluxer-launcher.sh --no-sandbox` once to see whether the
+   sandbox is the cause. This disables a security boundary, so do
+   not keep using it as the normal launch method, and report the
+   result with the original error text.
 
-Known Linux limitations: plug-in editor always-on-top and position
-restore are shown in the UI but do not take effect on Linux yet.
-The bundled Electron is the stock Electron build. The Linux ZIP is
-currently about 861 MB and contains duplicated content; this is a
-known unresolved issue, not a requirement.
+Known Linux limitations: plug-in editor always-on-top uses the EWMH
+`_NET_WM_STATE_ABOVE` request and editor position is saved/restored,
+but a window manager that does not honour EWMH may ignore
+always-on-top, and real-window-manager behaviour is not yet verified.
+VST3 editors need X11/XWayland; `IRunLoop` is not implemented.
