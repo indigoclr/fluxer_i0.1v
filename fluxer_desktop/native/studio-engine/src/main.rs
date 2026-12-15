@@ -201,7 +201,6 @@ struct ChainSlot {
     /// interpolates to display rate. Display only: holding these
     /// values never touches the audio path.
     held_builtin_gr_db: f32,
-    held_builtin_upward_db: f32,
     held_builtin_clip: bool,
     held_builtin_in_db: f32,
     held_builtin_out_db: f32,
@@ -264,7 +263,6 @@ fn ensure_editor_chain_slot(
         diag_out_db: -120.0,
         diag_processed: false,
         held_builtin_gr_db: 0.0,
-        held_builtin_upward_db: 0.0,
         held_builtin_clip: false,
         held_builtin_in_db: -120.0,
         held_builtin_out_db: -120.0,
@@ -1959,14 +1957,12 @@ fn audio_loop(
                     let report = serde_json::json!({
                         "slotId": slot.slot_id,
                         "grDb": slot.held_builtin_gr_db,
-                        "upwardGainDb": slot.held_builtin_upward_db,
                         "clip": slot.held_builtin_clip,
                         "inDb": slot.held_builtin_in_db,
                         "outDb": slot.held_builtin_out_db,
                         "gateOpen": slot.held_builtin_gate_open,
                     });
                     slot.held_builtin_gr_db = 0.0;
-                    slot.held_builtin_upward_db = 0.0;
                     slot.held_builtin_clip = false;
                     slot.held_builtin_in_db = -120.0;
                     slot.held_builtin_out_db = -120.0;
@@ -2244,7 +2240,6 @@ fn rebuild_chain(
                 diag_out_db: -120.0,
                 diag_processed: false,
                 held_builtin_gr_db: 0.0,
-                held_builtin_upward_db: 0.0,
                 held_builtin_clip: false,
                 held_builtin_in_db: -120.0,
                 held_builtin_out_db: -120.0,
@@ -2271,7 +2266,6 @@ fn rebuild_chain(
                 diag_out_db: -120.0,
                 diag_processed: false,
                 held_builtin_gr_db: 0.0,
-                held_builtin_upward_db: 0.0,
                 held_builtin_clip: false,
                 held_builtin_in_db: -120.0,
                 held_builtin_out_db: -120.0,
@@ -2502,7 +2496,6 @@ fn process_chain(chain: &mut [ChainSlot], block: &mut [f32], meters_visible: boo
             // No stale GR/clip/operating point may surface on
             // resume; the processor itself keeps running.
             slot.held_builtin_gr_db = 0.0;
-            slot.held_builtin_upward_db = 0.0;
             slot.held_builtin_clip = false;
             slot.held_builtin_in_db = -120.0;
             slot.held_builtin_out_db = -120.0;
@@ -2513,7 +2506,6 @@ fn process_chain(chain: &mut [ChainSlot], block: &mut [f32], meters_visible: boo
                 // Bypassed built-in: operating point sits on the
                 // unity diagonal (in == out), GR zero.
                 slot.held_builtin_gr_db = 0.0;
-                slot.held_builtin_upward_db = 0.0;
                 slot.held_builtin_clip = false;
                 if meters_visible {
                     slot.held_builtin_in_db = slot.held_builtin_in_db.max(slot.diag_in_db);
@@ -2529,7 +2521,6 @@ fn process_chain(chain: &mut [ChainSlot], block: &mut [f32], meters_visible: boo
             if meters_visible {
                 slot.diag_out_db = peak_db_channel(block, 0).max(peak_db_channel(block, 1));
                 slot.held_builtin_gr_db = slot.held_builtin_gr_db.min(processor.gain_reduction_db());
-                slot.held_builtin_upward_db = slot.held_builtin_upward_db.max(processor.upward_gain_db());
                 slot.held_builtin_clip |= processor.clip();
                 slot.held_builtin_in_db = slot.held_builtin_in_db.max(slot.diag_in_db);
                 slot.held_builtin_out_db = slot.held_builtin_out_db.max(slot.diag_out_db);
@@ -2616,7 +2607,6 @@ mod editor_slot_tests {
             diag_out_db: -120.0,
             diag_processed: false,
             held_builtin_gr_db: 0.0,
-            held_builtin_upward_db: 0.0,
             held_builtin_clip: false,
             held_builtin_in_db: -120.0,
             held_builtin_out_db: -120.0,
@@ -2872,7 +2862,7 @@ mod editor_slot_tests {
             chain_key(&base, true, true),
         );
         // Master insert changes / master activity rebuild too.
-        let with_master = serde_json::json!({"voiceFx": {"vst3Slots": []}, "masterInserts": [{"id":"m1","builtinKind":"limiter"}]});
+        let with_master = serde_json::json!({"voiceFx": {"vst3Slots": []}, "masterInserts": [{"id":"m1","builtinKind":"gain"}]});
         assert_ne!(chain_key(&base, true, true), chain_key(&with_master, true, true));
         assert_ne!(chain_key(&with_master, true, true), chain_key(&with_master, true, false));
         // Empty wells and beyond-capacity slots do not exist for
@@ -2913,7 +2903,6 @@ mod editor_slot_tests {
             diag_out_db: -120.0,
             diag_processed: false,
             held_builtin_gr_db: 0.0,
-            held_builtin_upward_db: 0.0,
             held_builtin_clip: false,
             held_builtin_in_db: -120.0,
             held_builtin_out_db: -120.0,
