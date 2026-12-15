@@ -73,7 +73,7 @@ import ScreenShareCodecNegotiation from '@app/features/voice/engine/ScreenShareC
 import ScreenSharePublicationMigration from '@app/features/voice/engine/ScreenSharePublicationMigration';
 import {Store, useStoreVersion} from '@app/features/voice/engine/Store';
 import {shouldMoveToAfkOnTick} from '@app/features/voice/engine/VoiceAfkTracking';
-import {getVoiceAudioControlsFromAppState} from '@app/features/voice/engine/VoiceAudioControls';
+import {getVoiceAudioControlsFromAppState, reportStudioVoiceGateState} from '@app/features/voice/engine/VoiceAudioControls';
 import {
 	checkChannelLimit,
 	checkMultipleConnections,
@@ -380,6 +380,9 @@ class MediaEngineFacade extends Store {
 	private terminalUnloadVoiceDisconnectSent = false;
 	private voiceEngineV2EstablishedConnectionKey: string | null = null;
 	private lastVoiceConnectFailed = false;
+	/** Monotonic screen-share report sequence (stale async guard). */
+	private studioScreenShareReportSeq = 0;
+	private studioScreenShareWasActive = false;
 
 	constructor() {
 		super();
@@ -2181,6 +2184,10 @@ class MediaEngineFacade extends Store {
 	private async reconcileLocalAudioState(reason: string): Promise<void> {
 		const {channelId, connectionId} = voiceEngineV2AppConnectionHostAdapter.connectionState;
 		if (!channelId || !connectionId) {
+			// No Fluxer call: overall mute still gates Discord
+			// sending, so report the current value instead of
+			// dropping the change on the floor.
+			reportStudioVoiceGateState();
 			logger.debug('Skipping local audio reconciliation without an active voice connection', {
 				reason,
 				channelId,
@@ -2272,7 +2279,7 @@ class MediaEngineFacade extends Store {
 	 * keeps the share-origin input out of Master OUT, preventing
 	 * the same audio arriving direct and through the master.
 	 */
-	private reportStudioScreenShareState(): void {
+	private reportStudioScreenShareState(mutedOverride?: boolean): void {
 		const participant = this.room?.localParticipant;
 		const active = participant?.isScreenShareEnabled === true;
 		const audioDirect =
@@ -2285,20 +2292,43 @@ class MediaEngineFacade extends Store {
 					// audio: counting it stopped the audio-share
 					// direct track AND the same-output mixer input
 					// while nothing actually sounded (triple stop).
-					publication.isMuted !== true &&
+					// mutedOverride wins over the not-yet-settled
+					// publication state during mute/unmute.
+					(mutedOverride ?? publication.isMuted) !== true &&
 					!isStudioBridgeTrack(publication.track?.mediaStreamTrack),
 			);
+		// Share stopped: clear the region flag so it cannot crop
+		// the next ordinary share (geometry is preserved).
+		if (!active && this.studioScreenShareWasActive) {
+			void import('@app/features/voice/studio/ProfilePatch')
+				.then((m) => m.clearScreenShareRegionFlag())
+				.catch(() => undefined);
+		}
+		this.studioScreenShareWasActive = active;
+		const seq = ++this.studioScreenShareReportSeq;
 		void Promise.all([
 			import('@app/features/voice/studio/StudioBridgeLifecycle'),
 			import('@app/features/voice/utils/NativeAudioCaptureBridge').catch(() => null),
 		])
-			.then(([m, nativeAudio]) =>
+			.then(([m, nativeAudio]) => {
+				// A newer report already landed; never let a stale
+				// async report overwrite it.
+				if (seq !== this.studioScreenShareReportSeq) return;
 				m.notifyStudioScreenShareActive(
 					active,
 					audioDirect,
-					audioDirect ? (nativeAudio?.getActiveScreenShareAudioOutputIdentity() ?? null) : null,
-				),
-			)
+					audioDirect
+						? (nativeAudio?.getActiveScreenShareAudioOutputIdentity() ?? {
+								inputKind: 'unknown-system-audio',
+								inputGroup: null,
+								deviceId: null,
+								targetProcessId: null,
+								targetProcessName: null,
+								channelPairStart: null,
+							})
+						: null,
+				);
+			})
 			.catch(() => undefined);
 	}
 
@@ -2447,10 +2477,14 @@ class MediaEngineFacade extends Store {
 	}
 
 	setScreenShareAudioMuted(muted: boolean): void {
-		voiceEngineV2AppScreenShareExecutionAdapter.setScreenShareAudioMuted(this.room, muted);
-		// Mute/unmute changes whether direct audio is live; the
-		// studio activity (audio-share suppression) must follow.
-		this.reportStudioScreenShareState();
+		const settled = voiceEngineV2AppScreenShareExecutionAdapter.setScreenShareAudioMuted(this.room, muted);
+		// Report with the intended state immediately (publication
+		// isMuted lags the async mute), then again from the real
+		// publication state once it settles.
+		this.reportStudioScreenShareState(muted);
+		void Promise.resolve(settled)
+			.catch(() => undefined)
+			.then(() => this.reportStudioScreenShareState());
 	}
 
 	async updateActiveScreenShareSettings(
