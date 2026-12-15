@@ -1303,7 +1303,7 @@ button.panReadout:hover, button.preampReadout:hover { text-decoration: underline
 .paramGrFill { display: block; width: 100%; height: 100%; background: #e8a13a; transform-origin: left center; will-change: transform; }
 .paramGateOpen { color: var(--status-online, #30d158); font-weight: 800; }
 .knobRow { display: flex; flex-wrap: wrap; gap: 0.375rem 0.25rem; justify-content: flex-start; }
-.knobCell { display: flex; flex-direction: column; align-items: center; gap: 0.125rem; width: 4.25rem; }
+.knobCell { display: flex; flex-direction: column; align-items: center; gap: 0.125rem; width: 4.75rem; }
 .knob { width: 3rem; height: 3rem; border-radius: 50%; cursor: ns-resize; touch-action: none; }
 .knob:focus-visible { outline: 0.125rem solid var(--status-online, #30d158); outline-offset: 0.125rem; }
 .knobSvg { width: 100%; height: 100%; display: block; }
@@ -1313,14 +1313,12 @@ button.panReadout:hover, button.preampReadout:hover { text-decoration: underline
 .knobPointer { stroke: #f2f2f2; stroke-width: 2.5; stroke-linecap: round; }
 .knobLabel { color: var(--text-secondary, rgba(255,255,255,0.68)); font-size: 0.6875rem; font-weight: 700; text-align: center; }
 .knobValueRow { display: flex; align-items: center; gap: 0.125rem; }
-.knobValue { width: 3rem; box-sizing: border-box; background: #1b1b1d; color: inherit; border: 1px solid rgba(255,255,255,0.14); font: inherit; font-size: 0.6875rem; font-variant-numeric: tabular-nums; text-align: end; padding: 0.0625rem 0.1875rem; }
+.knobValue { width: 3.625rem; box-sizing: border-box; background: #1b1b1d; color: inherit; border: 1px solid rgba(255,255,255,0.14); font: inherit; font-size: 0.6875rem; font-variant-numeric: tabular-nums; text-align: end; padding: 0.0625rem 0.1875rem; }
 .knobUnit { color: var(--strip-muted, rgba(255,255,255,0.55)); font-size: 0.625rem; }
 .knobDisabled { opacity: 0.4; }
 .knobDisabled .knob { cursor: not-allowed; }
 
-/* Master inserts: exactly five always-visible wells A-E. The label
-   sits inside the fixed insert section so strip alignment is kept. */
-.masterInsertSection { position: relative; }
+/* Master has no insert section in the redesign (meter only). */
 .masterInsertLabel {
 	position: absolute;
 	inset-inline: 0.25rem;
