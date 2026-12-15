@@ -1439,6 +1439,7 @@ pub struct EditorShared {
 unsafe impl Send for EditorShared {}
 
 pub struct WindowsPlugin {
+    capture_gate: std::sync::Arc<crate::vst3::StateCaptureGate>,
     param_edits: std::sync::Arc<std::sync::Mutex<Vec<(u32, f64)>>>,
     state_dirty: std::sync::Arc<std::sync::atomic::AtomicBool>,
     component: *mut c_void,
@@ -1484,7 +1485,7 @@ const SPEAKER_MONO: u64 = 0x4; // kSpeakerC
 enum UiJob {
     OpenEditor { always_on_top: bool, position: Option<(i32, i32)> },
     CloseEditor,
-    CaptureState,
+    CaptureState(u64),
     SetAlwaysOnTop(bool),
     Shutdown(std::sync::mpsc::Sender<()>),
 }
@@ -1512,13 +1513,16 @@ pub fn load_plugin(slot: &SlotConfig) -> Result<LoadedPlugin, String> {
     let (load_tx, load_rx) = std::sync::mpsc::channel::<Result<LoadedPlugin, String>>();
     let thread_id = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
     let thread_id_writer = thread_id.clone();
+    let capture_gate = std::sync::Arc::new(crate::vst3::StateCaptureGate::default());
+    let capture_gate_thread = capture_gate.clone();
     let slot = slot.clone();
     let thread = std::thread::Builder::new()
         .name(format!("vst3-ui-{}", slot.name))
-        .spawn(move || ui_thread_main(slot, job_rx, load_tx, thread_id_writer))
+        .spawn(move || ui_thread_main(slot, job_rx, load_tx, thread_id_writer, capture_gate_thread))
         .map_err(|error| format!("plug-in UI thread spawn failed: {error} (stage=ui-thread)"))?;
     match load_rx.recv() {
         Ok(Ok(mut plugin)) => {
+            plugin.inner.capture_gate = capture_gate;
             plugin.inner.ui_tx = Some(job_tx);
             plugin.inner.ui_thread_id = thread_id.load(std::sync::atomic::Ordering::SeqCst);
             plugin.inner.ui_thread = Some(thread);
@@ -1804,6 +1808,7 @@ fn load_plugin_inner(slot: &SlotConfig) -> Result<LoadedPlugin, String> {
                 let input_events = empty_event_list();
                 let output_events = empty_event_list();
                 WindowsPlugin {
+                    capture_gate: std::sync::Arc::new(crate::vst3::StateCaptureGate::default()),
                     param_edits,
                     state_dirty,
                     component,
@@ -2067,7 +2072,22 @@ impl WindowsPlugin {
             .swap(false, std::sync::atomic::Ordering::SeqCst)
     }
     pub fn request_state_capture(&mut self) {
-        let _ = self.send_ui_job(UiJob::CaptureState);
+        // Coalesce behind an in-flight vendor getState: a hung
+        // capture must not pile up UI jobs. The watchdog reports
+        // the timeout explicitly (the vendor call itself cannot
+        // be killed in-process); audio runs on another thread.
+        let Some(generation) = self.capture_gate.begin() else {
+            return;
+        };
+        let slot_id = self
+            .editor
+            .try_lock()
+            .map(|guard| guard.slot_id.clone())
+            .unwrap_or_default();
+        spawn_capture_watchdog(self.capture_gate.clone(), generation, slot_id);
+        if self.send_ui_job(UiJob::CaptureState(generation)).is_err() {
+            let _ = self.capture_gate.finish(generation);
+        }
     }
     pub fn set_always_on_top(&mut self, always_on_top: bool) {
         let _ = self.send_ui_job(UiJob::SetAlwaysOnTop(always_on_top));
@@ -2460,6 +2480,29 @@ fn open_editor_on_ui(
 /// UI thread (editor close / endEdit debounce / unload). When no
 /// controller exists yet, the restored controller state is
 /// preserved verbatim. Oversize state is reported, not saved.
+fn spawn_capture_watchdog(
+    gate: std::sync::Arc<crate::vst3::StateCaptureGate>,
+    generation: u64,
+    slot_id: String,
+) {
+    let _ = std::thread::Builder::new()
+        .name("vst3-capture-watchdog".into())
+        .spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(
+                crate::vst3::STATE_CAPTURE_TIMEOUT_SECS,
+            ));
+            if gate.is_current(generation) {
+                eprintln!("{}", serde_json::json!({
+                    "type": "error", "slotId": slot_id,
+                    "message": format!(
+                        "plug-in state capture timed out after {}s (vendor getState did not return); state not saved, audio continues (stage=state-capture-timeout)",
+                        crate::vst3::STATE_CAPTURE_TIMEOUT_SECS
+                    ),
+                }));
+            }
+        });
+}
+
 fn capture_plugin_state(shared: &std::sync::Arc<std::sync::Mutex<EditorShared>>) {
     let (slot_id, component, controller, fallback_controller) = {
         let Ok(guard) = shared.lock() else { return };
@@ -2630,6 +2673,7 @@ fn ui_thread_main(
     job_rx: std::sync::mpsc::Receiver<UiJob>,
     load_tx: std::sync::mpsc::Sender<Result<LoadedPlugin, String>>,
     thread_id: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    capture_gate: std::sync::Arc<crate::vst3::StateCaptureGate>,
 ) {
     extern "system" {
         fn GetCurrentThreadId() -> u32;
@@ -2668,7 +2712,27 @@ fn ui_thread_main(
                         UiJob::OpenEditor { always_on_top, position } => {
                             open_editor_on_ui(&shared, always_on_top, position)
                         }
-                        UiJob::CaptureState => capture_plugin_state(&shared),
+                        UiJob::CaptureState(generation) => {
+                            let mut generation = generation;
+                            loop {
+                                capture_plugin_state(&shared);
+                                match capture_gate.finish(generation) {
+                                    Some(next) => {
+                                        generation = next;
+                                        let slot_id = shared
+                                            .try_lock()
+                                            .map(|guard| guard.slot_id.clone())
+                                            .unwrap_or_default();
+                                        spawn_capture_watchdog(
+                                            capture_gate.clone(),
+                                            generation,
+                                            slot_id,
+                                        );
+                                    }
+                                    None => break,
+                                }
+                            }
+                        }
                         UiJob::CloseEditor => {
                             if let Ok(guard) = shared.lock() {
                                 if let Some(hwnd) = guard.editor_hwnd {
