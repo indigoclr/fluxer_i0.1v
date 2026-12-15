@@ -2,7 +2,8 @@
 
 import {
 	MASTER_IN_ID,
-	MASTER_INSERT_CAPACITY,
+	allInsertSlots,
+	TRACK_INSERT_CAPACITY,
 	MAX_BLACKLIST_ENTRIES,
 	MAX_BUSES,
 	MAX_MIXER_INPUTS,
@@ -686,8 +687,21 @@ export function validateRouting(profile: StudioProfile): Array<RoutingProblem> {
 	// (never silently — it logs), and sitting at a cap is surfaced
 	// here so the save result shows it in the UI.
 	const capChecks: Array<[string, number, number]> = [
-		['声インサート', profile.voiceFx.vst3Slots.length, VOICE_INSERT_CAPACITY],
-		['マスターインサート', (profile.masterInserts ?? []).length, MASTER_INSERT_CAPACITY],
+		['固定インサート', profile.voiceFx.vst3Slots.length, VOICE_INSERT_CAPACITY],
+		...profile.strips.map(
+			(strip): [string, number, number] => [
+				`インサート（${strip.sourceId}）`,
+				(strip.inserts ?? []).length,
+				TRACK_INSERT_CAPACITY,
+			],
+		),
+		...profile.buses.map(
+			(bus): [string, number, number] => [
+				`インサート（${bus.name}）`,
+				(bus.inserts ?? []).length,
+				TRACK_INSERT_CAPACITY,
+			],
+		),
 		['ミキサー入力', profile.sources.filter((source) => source.kind === 'mixer-input').length, MAX_MIXER_INPUTS],
 		['ストリップ', profile.strips.length, MAX_STRIPS],
 		['バス', profile.buses.length, MAX_BUSES],
@@ -704,7 +718,7 @@ export function validateRouting(profile: StudioProfile): Array<RoutingProblem> {
 			});
 		}
 	}
-	for (const slot of [...profile.voiceFx.vst3Slots, ...(profile.masterInserts ?? [])]) {
+	for (const slot of allInsertSlots(profile)) {
 		if (slot.stateBase64 != null && slot.stateBase64.length > MAX_PLUGIN_STATE_BASE64_CHARS) {
 			problems.push({
 				kind: 'cap-exceeded',
@@ -718,12 +732,12 @@ export function validateRouting(profile: StudioProfile): Array<RoutingProblem> {
 	// profile bypassed migration.
 	{
 		const seen = new Set<string>();
-		for (const slot of [...profile.voiceFx.vst3Slots, ...(profile.masterInserts ?? [])]) {
+		for (const slot of allInsertSlots(profile)) {
 			if (seen.has(slot.id)) {
 				problems.push({
 					kind: 'duplicate-route',
 					routeId: null,
-					message: `インサートスロットID ${slot.id} が声／マスターで重複しています`,
+					message: `インサートスロットID ${slot.id} がチェーン間で重複しています`,
 				});
 			}
 			seen.add(slot.id);
