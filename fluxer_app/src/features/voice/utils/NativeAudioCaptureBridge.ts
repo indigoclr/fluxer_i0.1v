@@ -194,7 +194,9 @@ function rememberStartedCapture(capture: NativeAudioStartedCaptureDiagnostic): v
  * captures, for same-output suppression in the studio engine.
  * Specific capture = that app process; system capture with one
  * known endpoint = that render endpoint. Unknown/system-wide
- * identity returns null and suppresses nothing.
+ * identity is reported as unknown-system-audio so the engine
+ * suppresses render/process mixer inputs instead of doubling
+ * (assignment kept, restored when sharing stops).
  */
 export function getActiveScreenShareAudioOutputIdentity(): {
 	inputKind: string;
@@ -221,6 +223,16 @@ export function getActiveScreenShareAudioOutputIdentity(): {
 			inputKind: 'wasapi-loopback',
 			inputGroup: 'render-loopback',
 			deviceId: started.winEndpoints[0] ?? null,
+			targetProcessId: null,
+			targetProcessName: null,
+			channelPairStart: null,
+		};
+	}
+	if (started.sourceMode === 'system' || started.sourceMode === 'specific') {
+		return {
+			inputKind: 'unknown-system-audio',
+			inputGroup: null,
+			deviceId: null,
 			targetProcessId: null,
 			targetProcessName: null,
 			channelPairStart: null,
