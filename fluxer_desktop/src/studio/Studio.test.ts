@@ -806,7 +806,7 @@ describe('built-in insert plugins (EQ / compressor / gate / gain+limiter)', () =
 				})),
 			],
 		});
-		expect(withMaster.masterInserts).toHaveLength(5);
+		expect(withMaster.masterInserts).toHaveLength(7); // legacy preserved, unrouted
 		expect(withMaster.masterInserts[0]).toMatchObject({builtinKind: 'gain', path: ''});
 		expect(withMaster.masterInserts[0]!.builtinParams).toMatchObject({limiterEnabled: true});
 	});
