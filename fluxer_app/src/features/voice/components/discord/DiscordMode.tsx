@@ -52,6 +52,10 @@ import {discordSendUnavailableText} from '@app/features/voice/components/discord
 import {isStudioMixerOpen, StudioMixerButton} from '@app/features/voice/components/mixer/StudioMixerPanel';
 import {reportPushToTalkGateToStudio} from '@app/features/voice/engine/VoiceAudioControls';
 import {observeDocumentDynamicDisplay} from '@app/features/voice/studio/DynamicDisplayVisibility';
+import {ensureFixedTrackInputVolumeMigrated} from '@app/features/voice/studio/FixedInputVolume';
+import {
+	getStandardMicSyncState, onStandardMicSyncChange, verifyStandardMicSync,
+} from '@app/features/voice/studio/MicDeviceSync';
 import {saveProfilePatch} from '@app/features/voice/studio/ProfilePatch';
 import {getStudioUiState, loadStudioUiState, patchStudioUiState} from '@app/features/voice/studio/StudioUiState';
 import {isDiscordVoiceSendUiVisible, isStudioMixerUiVisible} from '@app/features/voice/studio/StudioSendPolicy';
@@ -380,6 +384,24 @@ let openDestination: {channelId: string | null; dmAuthorId: string | null; voice
 	voiceChannelId: null,
 };
 let toast: DiscordNotificationInfo | null = null;
+/** Notifications toggle as last known by this renderer. History
+ * replay must not resurrect badges/toasts while it is OFF, even
+ * if main still holds pre-OFF history. Unknown = enabled (main
+ * gates delivery/history authoritatively). */
+let discordNotificationsEnabled = true;
+function setDiscordNotificationsEnabled(enabled: boolean): void {
+	discordNotificationsEnabled = enabled;
+	if (!enabled) {
+		// Turning OFF clears what is on screen too; saved settings
+		// and the notification history itself are untouched.
+		unreadByChannel = new Map();
+		notifications = [];
+		toast = null;
+		if (toastTimer != null) window.clearTimeout(toastTimer);
+		toastTimer = null;
+		emit();
+	}
+}
 
 function totalUnreadCount(): number {
 	return discordUnreadTotal(unreadByChannel);
@@ -475,6 +497,7 @@ const seenNotificationIds = new Set<string>();
 const SEEN_NOTIFICATION_CAP = 200;
 
 function pushNotification(notification: DiscordNotificationInfo): void {
+	if (!discordNotificationsEnabled) return;
 	if (seenNotificationIds.has(notification.id)) return;
 	seenNotificationIds.add(notification.id);
 	while (seenNotificationIds.size > SEEN_NOTIFICATION_CAP) {
@@ -535,7 +558,13 @@ function ensureNotificationSubscription(): void {
 	});
 	const loadHistory = (attempt: number): void => {
 		void api
-			.discordNotifications()
+			.discordStatus()
+			.then((status) => {
+				if (status != null && typeof status.notificationsEnabled === 'boolean') {
+					setDiscordNotificationsEnabled(status.notificationsEnabled);
+				}
+				return discordNotificationsEnabled ? api.discordNotifications() : [];
+			})
 			.then((recent) => {
 				if (Array.isArray(recent)) {
 					// Oldest first so counts/toast end at the newest;
@@ -952,6 +981,7 @@ function DiscordModeScreen() {
 		profileRef.current = profile;
 		setAppId(profile.discord.applicationId ?? '');
 		setNotificationsEnabled(profile.discord.notificationsEnabled !== false);
+		setDiscordNotificationsEnabled(profile.discord.notificationsEnabled !== false);
 		setDiscordGainDb(profile.discord.gainDb ?? 0);
 	}, [api, saveDiscordSettings]);
 	useEffect(() => { if (view === 'settings') void loadDiscordSettings(); }, [loadDiscordSettings, view]);
@@ -1141,9 +1171,9 @@ function DiscordModeScreen() {
 		}
 	}, [api, clearUnread, guilds, refreshGuild, target]);
 
-	const loadHistory = useCallback(async (channelId: string, force = false) => {
+	const loadHistory = useCallback(async (channelId: string, force = false, quiet = false) => {
 		if (api == null || !channelId) return;
-		setHistoryLoading(true);
+		if (!quiet) setHistoryLoading(true);
 		if (force) {
 			historyCache.delete(channelId);
 			bumpHistoryGeneration(channelId);
@@ -1182,6 +1212,16 @@ function DiscordModeScreen() {
 		}
 	}, [api]);
 	useEffect(() => { const chatId = selText || selVoice; if (chatId) void loadHistory(chatId); }, [loadHistory, selText, selVoice]);
+	// Open channel stays current: quiet force-refresh on a poll
+	// (Gateway notifications only cover mentions/DMs, not every
+	// message). Quiet = no loading flicker; scroll handling in
+	// the history effect keeps reading position / new-below pill.
+	useEffect(() => {
+		const chatId = selText || selVoice;
+		if (!chatId || !displayVisible) return;
+		const timer = window.setInterval(() => { void loadHistory(chatId, true, true); }, 10_000);
+		return () => window.clearInterval(timer);
+	}, [displayVisible, loadHistory, selText, selVoice]);
 	// No auto-open effect: selection alone never opens the center
 	// panel; only channel-row click handlers below do.
 	const runAction = useCallback(
@@ -1322,6 +1362,10 @@ function DiscordModeScreen() {
 		void api.discordJoinVoice(selGuild, channelId).then((result) => {
 			if (result.ok) { setBot(result.data ?? null); say('参加しました（送信停止中）。'); }
 			else say(result.error ?? '参加に失敗しました。', false);
+		}).catch(() => {
+			// IPC-level failure (main timeout/restart): explicit and
+			// retryable, never a silent stuck "joining" state.
+			say('参加に失敗しました。再度参加してください。', false);
 		}).finally(() => { if (joiningVoiceRef.current === channelId) joiningVoiceRef.current = null; });
 	}, [api, bot?.voiceChannelId, bot?.voiceStatus, channels, say, selGuild]);
 	// Voice row activation = Fluxer channel list: single click (and
@@ -1385,7 +1429,7 @@ function DiscordModeScreen() {
 		void api.discordLeaveVoice().then((result) => {
 			setBot(result.data ?? null);
 			say('ボイスから退出しました。');
-		});
+		}).catch(() => say('退出に失敗しました。再度お試しください。', false));
 	}, [api, say]);
 	const toggleSending = useCallback(() => {
 		if (api == null || !isDiscordVoiceSendUiVisible()) return;
@@ -1396,12 +1440,43 @@ function DiscordModeScreen() {
 		if (next) reportPushToTalkGateToStudio();
 		// Call-control toggle: the click itself is the explicit
 		// action (Fluxer mute/share toggles never confirm).
-		void api.discordSetSending(next).then((result) => {
+		void (async () => {
+			if (next) {
+				// Discord-only sending runs the same fixed-input
+				// preparation as a Fluxer call (the bridge lifecycle
+				// only runs it while a Fluxer room is joined):
+				// one-time input-volume migration + standard-device
+				// sync. Unresolved device = explicit no-send; the
+				// send is not enabled and no raw mic is substituted.
+				await ensureFixedTrackInputVolumeMigrated().catch(() => null);
+				const sync = await verifyStandardMicSync().catch(() => getStandardMicSyncState());
+				if (sync.unresolved) {
+					say(`Mix送信不可（無送信）: ${sync.message ?? '標準入力デバイスを解決できません。'}`, false);
+					setDiscordSendUnavailable(`Mix送信不可（無送信）: ${sync.message ?? '標準入力デバイスを解決できません。'}`);
+					return;
+				}
+			}
+			const result = await api.discordSetSending(next);
 			if (result.ok) { setBot(result.data ?? null); say(next ? 'Mix音声送信を開始しました。' : 'Mix音声送信を停止しました。'); }
 			else say(result.error ?? '送信切替に失敗しました。', false);
 			void refreshAll();
-		});
+		})().catch(() => say('送信切替に失敗しました。再度お試しください。', false));
 	}, [api, bot?.sending, refreshAll, say]);
+	// Device becomes unresolved mid-send (Discord-only included):
+	// stop sending explicitly instead of continuing from the
+	// previously synced device. Re-enabling is a fresh toggle,
+	// which re-runs the preparation above.
+	const botSendingRef = useRef(false);
+	useEffect(() => { botSendingRef.current = bot?.sending === true; }, [bot?.sending]);
+	useEffect(() => onStandardMicSyncChange((sync) => {
+		if (!sync.unresolved || api == null || !botSendingRef.current) return;
+		void api.discordSetSending(false).then((result) => {
+			if (result.ok) setBot(result.data ?? null);
+		}).catch(() => undefined);
+		say(`Mix送信を停止しました（無送信）: ${sync.message ?? '標準入力デバイスを解決できません。'}`, false);
+		setDiscordSendUnavailable(`Mix送信不可（無送信）: ${sync.message ?? '標準入力デバイスを解決できません。'}`);
+		void refreshAll();
+	}), [api, refreshAll, say]);
 	const toggleReceiving = useCallback(() => {
 		if (api == null) return;
 		void api.discordSetReceiving(!(bot?.receiving ?? false)).then((result) => {
@@ -2353,7 +2428,7 @@ function DiscordModeScreen() {
 									const nextNotifications = event.target.checked;
 									setNotificationsEnabled(nextNotifications);
 									void saveDiscordSettings((draft) => { draft.discord.notificationsEnabled = nextNotifications; })
-										.then((ok) => { if (ok) say(nextNotifications ? '通知・自動ログインを有効にしました。' : '通知・自動ログインを止めました（手動ログインは可）。'); else setNotificationsEnabled(previousNotifications); });
+										.then((ok) => { if (ok) { setDiscordNotificationsEnabled(nextNotifications); say(nextNotifications ? '通知・自動ログインを有効にしました。' : '通知・自動ログインを止めました（手動ログインは可）。'); } else setNotificationsEnabled(previousNotifications); });
 								}} data-flx="discord.settings.notifications-toggle" /> 通知・自動ログイン（バッジ・トースト／起動時ログイン）</span>
 						</label>
 						<p className={styles.note}>通知と自動ログインは同じ設定。OFFで両方停止（手動ログインは可）。参加・送信・投稿は明示操作のみ。切断で自動ログイン抑制。</p>
