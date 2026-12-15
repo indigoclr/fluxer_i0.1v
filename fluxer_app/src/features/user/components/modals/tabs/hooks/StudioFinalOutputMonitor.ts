@@ -1,16 +1,18 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 /**
- * Mic-test final-output monitor: plays the native engine's monitor
- * bus (reserved bus 255: Mix final output with the voice destination
- * folded in, post insert-chain / mixer / master) so the user hears
- * exactly what will be sent, not the raw microphone. Bus 255 is
- * monitor-only and never published, so the test return works during
- * a call/share/Discord sending without contaminating the Mix track.
- * Falls back to the standard mic graph when the studio bridge is
+ * Mic-test final-output monitor: plays Master OUT itself
+ * (engine bus 1, post insert-chain / mixer / master / mute+PTT gate) so
+ * the user hears exactly what will be sent, not the raw
+ * microphone. There is no mic-test bus or separate return
+ * path: this player subscribes only while the test runs, and
+ * main forwards bus 1 while the test is live (in a call it is
+ * forwarded for publish anyway; same signal, heard once here).
+ * No standard-graph fallback: when the studio bridge is
  * unavailable, the context cannot run, or the selected output
- * device cannot be routed (never silently plays to the wrong
- * device while reporting success).
+ * device cannot be routed, this returns null / never becomes
+ * ready and the test shows Master unavailable instead of
+ * silently playing the raw mic or the wrong device.
  */
 
 import {
@@ -20,8 +22,8 @@ import {
 } from '@app/features/voice/studio/LatencyDiagnostics';
 import {studioRingWorkletSource} from '@app/features/voice/studio/StudioWorkletSource';
 
-/** Reserved engine PCM bus for the mic-test monitor. */
-export const FINAL_OUTPUT_MONITOR_BUS = 255;
+/** Master OUT bus: the mic test listens to it itself. */
+export const FINAL_OUTPUT_MONITOR_BUS = 1;
 
 interface StudioPcmFrame {
 	bus: number;
@@ -100,7 +102,7 @@ export async function startFinalOutputMonitor(options: {
 				}
 			}
 			if (!routed) {
-				// Media-element route (same as the standard mic graph).
+				// Media-element route for output-device selection.
 				elementDestination = context.createMediaStreamDestination();
 				elementDestination.channelCount = 2;
 				elementDestination.channelCountMode = 'explicit';
@@ -119,8 +121,8 @@ export async function startFinalOutputMonitor(options: {
 		}
 		if (!routed) gain.connect(context.destination);
 		if (context.state === 'suspended') await context.resume().catch(() => undefined);
-		// A suspended/interrupted context plays nothing; do not claim
-		// the final-output path and block the standard fallback.
+		// A suspended/interrupted context plays nothing; do not
+		// claim the Master OUT path.
 		if (context.state !== 'running') throw new Error(`AudioContext not running (${context.state})`);
 		let resolveReady: (value: boolean) => void = () => undefined;
 		const ready = new Promise<boolean>((resolve) => {
@@ -129,7 +131,7 @@ export async function startFinalOutputMonitor(options: {
 		const timeout = setTimeout(() => resolveReady(false), 2500);
 		const unsubscribe = globals.fluxerStudioPcm.subscribe((frame) => {
 			if (frame.bus !== FINAL_OUTPUT_MONITOR_BUS || frame.channels !== 2 || frame.sampleRate !== 48000) return;
-			recordStudioPcmReceipt(frame.bus, frame.sentAtMs);
+			recordStudioPcmReceipt(frame.bus, frame.sentAtMs, Date.now(), 'mic-test');
 			clearTimeout(timeout);
 			resolveReady(true);
 			node.port.postMessage(frame.samples);
