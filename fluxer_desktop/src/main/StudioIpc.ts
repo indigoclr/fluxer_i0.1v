@@ -62,6 +62,7 @@ import {
 	pushDiscordPcm,
 	scaleDiscordSendPcm,
 	setDiscordNotificationSink,
+	setDiscordNotificationsEnabled,
 	setDiscordReceivePcmSink,
 	setDiscordVoiceStateSink,
 	validateDiscordToken,
@@ -1066,6 +1067,7 @@ export function registerStudioIpcHandlers(): void {
 	const currentProfile = (): StudioProfile => {
 		const profile = latestProfile(dataBase());
 		cachedProfile = profile;
+		setDiscordNotificationsEnabled(profile.discord.notificationsEnabled !== false);
 		return profile;
 	};
 
@@ -1079,6 +1081,10 @@ export function registerStudioIpcHandlers(): void {
 	} catch {
 		// Retried lazily by the sink / auto-login.
 	}
+	// Adapter-level switch: while OFF, notifications neither
+	// accumulate nor deliver (no OFF-period history revival).
+	// Unknown profile fails closed until a save/load resolves it.
+	setDiscordNotificationsEnabled(cachedProfile?.discord.notificationsEnabled !== false && cachedProfile != null);
 	// Machine detection is runtime state: detect the current PC once
 	// so the auto tier is right without opening settings, and never
 	// reuse facts stored by a legacy profile on another PC.
@@ -1321,6 +1327,7 @@ export function registerStudioIpcHandlers(): void {
 		// Broadcasts bridge state itself; a second broadcast here
 		// only re-stringified the same state.
 		syncAudioShareActivity(saved);
+		setDiscordNotificationsEnabled(saved.discord.notificationsEnabled !== false);
 		// Auto-login only when this save could change its outcome
 		// (enabled flag / token slot). Every mixer/settings save used
 		// to re-read + DPAPI-decrypt the secret just to discover the
@@ -1740,11 +1747,9 @@ export function registerStudioIpcHandlers(): void {
 		if (sendingNow !== lastActivity.discordSending) {
 			applyActivityReport({source: 'discord', discordSending: sendingNow}, currentProfile());
 		}
-		// Explicit Discord sending outside a Fluxer call must not
-		// stay gated by a stale call mute reported during teardown.
-		if (sendingNow && !lastActivity.inCall && lastActivity.voiceSendMuted === true) {
-			applyActivityReport({source: 'voice', voiceSendMuted: false}, currentProfile());
-		}
+		// Overall mute is shared state: Discord sending outside a
+		// Fluxer call stays gated while the user is muted. The
+		// renderer reports the current value on Discord start.
 	};
 	// Async disconnect / player error / destroyed also sync engine
 	// activity, not only join/leave/set-sending IPC replies.
