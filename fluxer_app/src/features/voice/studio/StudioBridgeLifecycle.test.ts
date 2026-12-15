@@ -1,10 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import {describe, expect, it} from 'vitest';
-import {
-	setStudioVoiceMuted,
-	studioBridgeKey,
-	studioBridgeRetryDelayMs,
-} from './StudioBridgeLifecycle';
+import {isStudioVoiceSendActive, studioBridgeKey, studioBridgeRetryDelayMs} from './StudioBridgeLifecycle';
 
 describe('studioBridgeKey (restart identity)', () => {
 	const base = {
@@ -46,9 +42,10 @@ describe('bridge retry backoff', () => {
 	});
 });
 
-describe('setStudioVoiceMuted guarantee', () => {
-	it('is safe with no bridge running (stored for later activation)', () => {
-		expect(() => setStudioVoiceMuted(true)).not.toThrow();
-		expect(() => setStudioVoiceMuted(false)).not.toThrow();
+describe('studio send activation', () => {
+	it('is inactive until PCM activation (no standard-mic interim send)', () => {
+		// Call mute/PTT have no lifecycle entry point: both are
+		// post-master engine gates, never a publication mute.
+		expect(isStudioVoiceSendActive()).toBe(false);
 	});
 });
