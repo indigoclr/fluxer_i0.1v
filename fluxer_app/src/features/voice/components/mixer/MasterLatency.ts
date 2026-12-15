@@ -9,9 +9,12 @@
 export interface MixerLatencyInfo {
 	/** Whole send-path estimate, excluding network/Opus/receiver. */
 	estimatedMs: number | null;
-	/** Declared insert latency, voice + master chains. */
+	/** Declared insert latency of the longest audible path
+	 * (fixed / fixed+Bus / additional / additional+Bus). */
 	pluginMs: number | null;
-	/** Automatic compensation delay applied to the Mix side. */
+	/** Compensation delay applied to the additional input so it
+	 * aligns with the fixed chain. It is not added to the send
+	 * estimate, and the Bus-path time difference is display-only. */
 	compensationMs: number | null;
 	/** Measured capture-ring standing fill, when reported. */
 	measuredCaptureMs?: number | null;
@@ -63,7 +66,8 @@ export function masterLatencyLines(info: MixerLatencyInfo | null | undefined): M
 		finite(info?.estimatedMs)
 			? `送信経路レイテンシ推定 約${info.estimatedMs.toFixed(0)}ms（ネットワーク／Opus／受信側除く）`
 			: '送信経路レイテンシ推定 未取得',
-		`内訳 キャプチャ約${formatLatencyMs1(info?.captureMs).trim()}＋ブロック${formatLatencyMs1(info?.engineBlockMs).trim()}＋プラグイン${formatLatencyMs1(info?.pluginMs).trim()}＋補正${formatLatencyMs1(info?.compensationMs).trim()}＋再生約${formatLatencyMs1(info?.workletMs).trim()}ms`,
+		`内訳 キャプチャ約${formatLatencyMs1(info?.captureMs).trim()}＋ブロック${formatLatencyMs1(info?.engineBlockMs).trim()}＋プラグイン最長経路${formatLatencyMs1(info?.pluginMs).trim()}＋再生約${formatLatencyMs1(info?.workletMs).trim()}ms`,
+		`補正${formatLatencyMs1(info?.compensationMs).trim()}msは追加入力を遅らせて固定チェーンと揃える遅延で、送信経路推定には加算しない。固定直行と固定→Bus経由の時間差は表示のみで補正対象外`,
 		finite(info?.measuredCaptureMs) || finite(info?.tickLateMs)
 			? `実測 キャプチャ滞留${formatLatencyMs1(info?.measuredCaptureMs).trim()}ms／ティック遅れ最大${formatLatencyMs1(info?.tickLateMs).trim()}ms`
 			: '実測 未取得',
