@@ -19,6 +19,7 @@ import * as VoiceSettingsCommands from '@app/features/voice/commands/VoiceSettin
 import {openDiscordModeSettings} from '@app/features/voice/components/discord/DiscordMode';
 import {MixerStripBank, MixerViewControls} from '@app/features/voice/components/mixer/ChannelStrip';
 import {
+	applyAdditionalOutput,
 	ensureMinimalMixerEntities,
 	selectMinimalMixer,
 } from '@app/features/voice/components/mixer/MinimalMixer';
@@ -264,6 +265,8 @@ interface EngineStatus {
 	} | null;
 	droppedPcmFrames?: number;
 	silenceWarning?: {silent: boolean; message?: string} | null;
+	silenceWarnings?: Array<{source: string; silent: boolean; message: string}>;
+	slotFaults?: Array<{slotId: string; reason: string}>;
 	desiredRunning?: boolean;
 	stopReason?: string | null;
 	activeSources?: Array<string>;
@@ -464,33 +467,13 @@ function applyMinimalRoutes(
 	} else {
 		next.routes.push({id: 'route-fixed-bus-send', fromId: fixedId, toId: busId, ...fixedSend});
 	}
-	// Additional main output: exactly Master / Bus / OFF.
-	// OFF disables the existing main route in place so the
-	// assignment itself is preserved.
-	const main = next.routes.find((route) => route.fromId === additionalId && route.mainOutput === true);
-	if (additionalOutput === 'off') {
-		if (main != null) main.enabled = false;
-	} else if (main != null) {
-		main.toId = additionalOutput === 'bus' ? busId : MASTER_IN_ID;
-		main.enabled = true;
-		main.muted = false;
-		main.gainDb = 0;
-		main.followMainPan = true;
-		main.pan = 0;
-		delete main.masterDestination;
-	} else {
-		next.routes.push({
-			id: `route-${additionalId}-main`,
-			fromId: additionalId,
-			toId: additionalOutput === 'bus' ? busId : MASTER_IN_ID,
-			enabled: true,
-			gainDb: 0,
-			followMainPan: true,
-			pan: 0,
-			muted: false,
-			mainOutput: true,
-		});
-	}
+	// Additional main output: exactly Master / Bus / OFF,
+	// normalized (one main, unmuted; OFF disables every main).
+	applyAdditionalOutput(
+		next.routes,
+		additionalId,
+		additionalOutput === 'off' ? null : additionalOutput === 'bus' ? busId : MASTER_IN_ID,
+	);
 	// Local Monitor switches for the displayed tracks only.
 	for (const [fromId, on] of [
 		[fixedId, monitor.fixed],
@@ -1096,6 +1079,8 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 				status.restartCount, status.stopReason, status.monitorMode,
 				status.binaryPath, status.lastError,
 				status.silenceWarning?.silent, status.silenceWarning?.message,
+				(status.silenceWarnings ?? []).map((w) => `${w.source}:${w.message}`).join(','),
+				(status.slotFaults ?? []).map((f) => `${f.slotId}:${f.reason}`).join(','),
 				(status.activeSources ?? []).join(','),
 				status.activity?.inCall, status.activity?.liveSharing, status.activity?.discordSending,
 				status.latency == null ? '' : [status.latency.totalMs, status.latency.path?.estimatedVoiceMs ?? 0, status.latency.path?.estimatedLiveMs ?? 0, status.latency.path?.captureRingMs ?? 0, status.latency.path?.compensationMs ?? 0, status.latency.path?.workletMs ?? 0].map((v) => Math.round(v)).join(','),
@@ -1149,7 +1134,7 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 					if (plan.load) setLoadSample(plan.load);
 				}
 			} catch (error) {
-				if (!cancelled) setLoadError(`プロファイル読み込みに失敗しました: ${String(error)}`);
+				if (!cancelled) setLoadError(`プロファイル読込失敗: ${String(error)}`);
 			}
 		})();
 		return () => {
@@ -1283,7 +1268,7 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 					}。${initial ? '有効ティアは自動で決まります。' : ''}`,
 				);
 			} catch (error) {
-				setMsg('low-spec', `マシン検出に失敗しました: ${String(error)}。ティアは手動で選べます。`, false);
+				setMsg('low-spec', `マシン検出失敗: ${String(error)}。ティアは手動選択可。`, false);
 			}
 		},
 		[api, setMsg],
@@ -1303,7 +1288,7 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 		return (
 			<SettingsTabContainer data-flx="user.studio-tab.settings-tab-container">
 				<div className={styles.root}>
-					<p className={styles.err}>スタジオ未読込。標準の音声・ビデオ設定は使用できます。</p>
+					<p className={styles.err}>スタジオ未読込。標準の音声・ビデオ設定は使用可。</p>
 					<AudioSettingsSection data-flx="user.studio-tab.audio-settings-section" />
 					<VideoSettingsSection data-flx="user.studio-tab.video-settings-section" />
 					<InCallSettingsSection data-flx="user.studio-tab.in-call-settings-section" />
@@ -1371,7 +1356,7 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 								: ''
 						}`;
 	const engineIsError = engineError || (engine != null && !engine.binaryPath) || (engine?.lastError != null && !engine.ready) || engine?.fixedInputError != null;
-	const fixedInputText = engine?.fixedInputError ? `入力デバイスから音声を取得できません（無送信）: ${engine.fixedInputError}` : null;
+	const fixedInputText = engine?.fixedInputError ? `入力を取得できません（無送信）: ${engine.fixedInputError}` : null;
 	// Per-path latency diagnostics: measured fragments (capture
 	// ring, engine tick/process, PCM transfer, worklet standing)
 	// are labelled 実測, plug-in latency 申告, and the total stays
@@ -1401,7 +1386,7 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 	};
 
 	const resetSettings = async (): Promise<void> => {
-		if (!window.confirm('レイテンシ補正・ミキサー表示設定を初期化しますか？ プリセット・画質・Discord・品質ティア・ルーティング・非表示の旧設定は保持。Ctrl+Z可。')) return;
+		if (!window.confirm('レイテンシ補正・表示設定を初期化？ プリセット・画質・Discord・品質ティア・ルーティング・非表示の旧設定は保持。Ctrl+Z可。')) return;
 		// Displayed settings only: hidden legacy Master gain/
 		// mute/Solo Safe and the legacy input-channel value are
 		// preserved saved data, never rewritten by initialization.
@@ -1479,7 +1464,7 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 					{showEngineStatus && (showPluginSettings || showMixerSettings) &&
 						latencyLines.map((line) => <Note key={line}>{line}</Note>)}
 					<p className={dirty ? styles.note : styles.ok} role="status">
-						{dirty ? '未保存の変更があります（自動で保存・即時反映します）' : savedText || '保存済み'}
+						{dirty ? '未保存（自動保存・即時反映）' : savedText || '保存済み'}
 					</p>
 				</div>
 
@@ -1487,10 +1472,12 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 					data-flx="user.studio-tab.audio-settings-section"
 					inputExtras={showMixerInputs ? <>
 				<Section id="studio-mixer-inputs" title="ミキサー入力">
-					<Note>追加入力トラック1本の入力選択（①入力デバイス ②出力ループバック ③アプリ出力）と出力先（Master／Bus／OFF）はミキサーのI/Oで行います。ここでは追加入力のチャンネルペア開始番号を設定します。オーディオ共有の指定出力は画面共有ピッカー／ミキサーのAudioで選択します。</Note>
-					{engine?.silenceWarning?.silent && (
-						<Note>⚠ 無音。ASIO排他出力はミキサーI/Oで①入力デバイス（IFループバック）を選択してください。</Note>
-					)}
+					<Note>追加入力の選択（デバイス／ループバック／アプリ）と出力先（Master／Bus／OFF）はミキサーI/O。ここはチャンネルペア開始番号のみ。音声共有の出力はピッカー／ミキサーAudioで選択。</Note>
+					{(engine?.silenceWarnings ?? (engine?.silenceWarning ? [engine.silenceWarning] : []))
+						.filter((warning) => warning.silent)
+						.map((warning, index) => (
+							<Note key={index}>⚠ 無音。{warning.message} ASIO排他出力はミキサーI/OでIFループバックを選択。</Note>
+						))}
 					{(() => {
 						const additional = selectMinimalMixer(profile).additionalSource;
 						return (
@@ -1499,11 +1486,13 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 								<Note>
 									{additional.deviceName || additional.targetProcessName || additional.deviceId || '未選択'}
 								</Note>
+								{additional.inputGroup === 'capture' && (
 								<NumField label={`${additional.name} チャンネルペア開始番号`} value={additional.channelPairStart ?? 0} min={0} max={62} step={2} onChange={(v) => update((draft) => {
 									ensureMinimalMixerEntities(draft);
 									const target = draft.sources.find((candidate) => candidate.id === additional.id);
 									if (target) target.channelPairStart = v;
 								})} />
+								)}
 							</div>
 						);
 					})()}
@@ -1540,7 +1529,7 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 											setFoundIndex(0);
 											const waves = found.filter((plugin) => plugin.isWaveShell && plugin.classId != null).length;
 											const failed = found.filter((plugin) => plugin.scanError != null).length;
-											const summary = `${found.length} 件見つかりました（Waves個別 ${waves} 件、エラー／認証待ち ${failed} 件）。`;
+											const summary = `${found.length} 件（Waves個別 ${waves} 件、エラー／認証待ち ${failed} 件）。`;
 											setScanStatus(summary);
 											setMsg('vst3', summary);
 										})
@@ -1554,7 +1543,7 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 						</div>
 						<Note>{scanStatus}</Note>
 						<Note>成功のみキャッシュ。失敗は再試行。</Note>
-						<Note>WaveShell内は個別・複数可。ライセンス等は範囲外。未認証も選択可。認証後は再スキャン。パスワード入力禁止。</Note>
+						<Note>WaveShell内は個別に複数選択可。未認証も選択可（認証後は再スキャン）。ライセンスは範囲外。パスワード入力禁止。</Note>
 						<label className={styles.label}>
 							プラグイン検索（名前・モジュール名）
 							<input
@@ -1568,7 +1557,7 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 						<Note>
 							{foundPlugins.length
 								? `${filteredPlugins.length} / ${foundPlugins.length} 件を表示中`
-								: 'スキャンするとプラグイン一覧が表示されます。'}
+								: 'スキャンで一覧表示。'}
 						</Note>
 						<select
 							className={styles.select}
@@ -1609,7 +1598,7 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 							プラグインポップアップを常に手前に表示
 						</label>
 					</div>
-					<Note>エディタの開閉・前面化はミキサーのスロットから。位置はスロット毎に保存。</Note>
+					<Note>開閉・前面化はミキサーのスロットから。位置はスロット毎に保存。</Note>
 					<Note>
 						{profile.vst3Blacklist?.length
 							? `ブラックリスト: ${profile.vst3Blacklist.join(', ')}`
@@ -1632,15 +1621,15 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 					{msg('vst3')}
 				</Section>
 				<Section id="studio-mixer" title="ミキサー" defaultOpen>
-					<Note>ストリップ・センド・I/O・ルーティング・インサート編集はミキサー側で完結。ここはミキサーに無い全体設定のみ。</Note>
+					<Note>編集はミキサー側。ここは全体設定のみ。</Note>
 					<div className={styles.row}>
 						<Btn onClick={() => { setStudioMixerOpen(true); ModalCommands.popByModalType('user-settings'); }}>ミキサーを開く</Btn>
 					</div>
-					<Note>内蔵4種（iEQ／iGATE／iCOMP／iLIMIT）は固定・追加入力・Busで共用・レイテンシ0。Masterにプラグインはありません。プリセット範囲: 表示中の固定・追加入力（入力割当含む）・Bus、固定チェーン構成・パラメータ、追加入力／Busインサート、センド・出力先・モニター・フリーズ・バイパス。標準入力デバイスと非表示の旧トラック／Bus／ルーティングは含まず、読込でも保持します。</Note>
+					<Note>内蔵4種（iEQ／iGATE／iCOMP／iLIMIT）は固定・追加入力・Bus共用、レイテンシ0。Masterにプラグインなし。プリセット対象: 表示中の固定（チェーン含む）・追加入力（割当・インサート含む）・Bus、センド・出力先・モニター・フリーズ・バイパス。標準入力デバイスと非表示の旧構成は含まず、読込でも保持。</Note>
 					<div className={styles.row}>
 						<Btn
 							onClick={() => {
-								if (!window.confirm('ミキサー初期化？ 表示中の固定・追加入力・Busのレベル・パン・ミュート・ソロ・プリアンプ・フリーズ・バイパスを既定へ。名前・色・順序・ルーティング割当・インサート構成と非表示の旧構成は保持。Ctrl+Z可。')) return;
+								if (!window.confirm('ミキサー初期化？ 表示中の固定・追加入力・Busのレベル／パン／ミュート／ソロ／プリアンプ／フリーズ／バイパスを既定へ。名前・色・順序・割当・インサートと非表示の旧構成は保持。Ctrl+Z可。')) return;
 								update((next) => resetMinimalMixer(next), true);
 							}}
 						>
@@ -1677,7 +1666,7 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 										},
 									];
 								}, true);
-								setMsg('mixer', 'プリセットを保存しました（表示中の固定・追加入力割当・Bus・固定チェーン・センド／出力先含む）。');
+								setMsg('mixer', 'プリセット保存済み（表示中の構成・割当・センド／出力先含む）。');
 							}}
 						>
 							プリセット保存
@@ -1709,7 +1698,7 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 											!Array.isArray(full.voiceFx?.slots)
 										) throw new Error('invalid preset');
 										update((next) => applyMinimalMixerPreset(next, full as MinimalMixerPresetV3), true);
-										setMsg('mixer', 'プリセットを読み込みました（表示中の最小構成のみ。非表示の旧構成は保持）。');
+										setMsg('mixer', 'プリセット読込済み（表示中のみ。非表示の旧構成は保持）。');
 										return;
 									}
 									// Legacy presets (v2 / strips-only) may carry
@@ -1815,8 +1804,8 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 									setMsg(
 										'mixer',
 										full != null
-											? '旧プリセットを読み込みました（表示中の最小構成のみ。追加入力割当・固定チェーン構成は現状保持、非表示の旧構成も保持）。'
-											: '旧プリセットを読み込みました（表示中ストリップのみ。バス・ルーティング・フリーズ・バイパスと非表示の旧構成は現状保持）。',
+											? '旧プリセット読込済み（表示中のみ。割当・固定チェーン・非表示の旧構成は保持）。'
+											: '旧プリセット読込済み（表示中のみ。Bus・ルーティング等と非表示の旧構成は保持）。',
 									);
 								} catch {
 									setMsg('mixer', 'プリセットの読み込みに失敗しました。', false);
@@ -1827,8 +1816,8 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 						</Btn>
 					</div>
 					{msg('mixer')}
-					<Note>全体バイパスは固定トラック専用（追加入力・Busはスロット単位）。iGATEはチェーンへ追加し並替可。内蔵4種はレイテンシ0。</Note>
-					<Note>フリーズ: 表示中の固定・追加入力・Busチェーンのインサートを一括無効化し、解除で元の有効状態へ戻します。Masterと非表示の旧構成は対象外です。</Note>
+					<Note>全体バイパスは固定のみ（追加入力・Busはスロット単位）。iGATEは追加・並替可。</Note>
+					<Note>フリーズ: 表示中のインサートを一括無効化。解除で元の状態へ。Master・非表示の旧構成は対象外。</Note>
 					<Check
 						label="固定トラックのインサートチェーン全体をバイパス"
 						checked={profile.voiceFx.bypassed}
@@ -1839,13 +1828,13 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 					outputExtras={<>
 				{showTracksSettings && (
 				<Section id="studio-tracks" title="出力（Master OUT）">
-					<Note>固定トラック・追加入力トラック・ステレオBusがMaster OUT（ステレオ1トラック）へ出力されます。マイクテスト返しも同信号です。音声共有は指定アウトプットを画面共有（画面なし）で直接共有し、開始・停止と指定は画面共有ピッカーのスタジオタブとミキサーのAudio（同一状態）。</Note>
-					<Note>AEC常時無効。自アプリ音の除外は維持。</Note>
+					<Note>固定・追加入力・BusはMaster OUT（ステレオ1本）へ。マイクテスト返しも同じ音。音声共有は指定出力を直接共有（開始・指定はピッカー／ミキサーAudio、同一状態）。</Note>
+					<Note>AECは常時無効。自アプリ音は除外。</Note>
 					<Note>レートはデバイス追従（内部48kHz）。デバイス・音量は音声設定。</Note>
-					<Note>固定トラック入口でセンターモノラル化し、左右同量にします（左だけになりません）。</Note>
+					<Note>固定トラック入口でセンターモノラル化（左右同量）。</Note>
 					{showPluginSettings && (
 						<>
-							<NumField label="レイテンシ補正 ms（追加入力を遅らせて固定チェーンと揃える追加量）" value={settings.latencyCompensationMs} min={0} max={1000} onChange={(v) => setSetting('latencyCompensationMs', v)} />
+							<NumField label="レイテンシ補正 ms（追加入力を遅らせて固定に揃える）" value={settings.latencyCompensationMs} min={0} max={1000} onChange={(v) => setSetting('latencyCompensationMs', v)} />
 							<div className={styles.row}>
 								<Btn onClick={() => void resetSettings()}>レイテンシ補正・表示設定を初期化</Btn>
 							</div>
@@ -1881,7 +1870,14 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 									captureMs: engine.latency.path?.captureRingMs ?? null,
 									engineBlockMs: engine.latency.path?.engineBlockMs ?? null,
 									workletMs: engine.latency.path?.workletMs ?? null,
-									pluginSlots: engine.latency.slots.map((slot) => ({slotId: slot.slotId, latencySamples: slot.latencySamples ?? 0, failed: slot.failed})),
+									pluginSlots: (() => {
+										const faults = new Map((engine.slotFaults ?? []).map((f) => [f.slotId, f.reason]));
+										const slots = engine.latency.slots.map((slot) => ({slotId: slot.slotId, latencySamples: slot.latencySamples ?? 0, failed: slot.failed || faults.has(slot.slotId), reason: faults.get(slot.slotId)}));
+										for (const [slotId, reason] of faults) {
+											if (!slots.some((slot) => slot.slotId === slotId)) slots.push({slotId, latencySamples: 0, failed: true, reason});
+										}
+										return slots;
+									})(),
 								}}
 								onEdit={update}
 							/>
@@ -1889,8 +1885,7 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 					) : undefined}
 					testExtras={showManualTest ? <>
 				<Section id="studio-test" title="通話テスト">
-					<Note>この画面で主要機能を確認可。</Note>
-					<Note>有効化でチェーン・入力キャプチャが動作。処理は固定・追加入力・Busのみ（Masterはメーターのみ）。</Note>
+					<Note>有効化でチェーン・入力が動作。処理は固定・追加入力・Busのみ（Masterはメーターのみ）。</Note>
 					<Check
 						label="通話中（固定トラックのインサートチェーン有効）"
 						checked={activity.inCall}
@@ -1932,17 +1927,16 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 					<div className={styles.row}>
 						<Btn big onClick={() => { void import('@app/features/voice/components/modals/ScreenSharePickerModal').then((m) => m.openScreenSharePickerModal()); }}>画面共有ピッカーを開く</Btn>
 					</div>
-					<Note>範囲はピッカーのスタジオタブで、画面上をドラッグして枠指定します（スクリーンショット方式）。</Note>
 					<Note>
 						{settings.screenShareRegionNormalized
 							? `前回の範囲: ${settings.screenShareRegionWidth} × ${settings.screenShareRegionHeight} px`
-							: '範囲はまだ指定されていません。'}
+							: '範囲未指定。'}
 					</Note>
 				</Section>
 				</>}
 					qualityExtras={<>
 				<Section id="studio-low-spec" title="低スペック">
-					<Note>ティア変更は映像・メーターのみ。音声は不変。</Note>
+					<Note>ティアは映像・メーターのみ変更。音声は不変。</Note>
 					{machineNotice && (
 						<p className={styles.ok} role="status">
 							{machineNotice}
@@ -2000,13 +1994,13 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 						{mainQuality?.videoHeight ?? TIER_TABLE[displayedTier].videoHeight} / {mainQuality?.videoFps ?? TIER_TABLE[displayedTier].videoFps}fps /{' '}
 						{mainQuality?.videoBitrateKbps ?? TIER_TABLE[displayedTier].videoBitrateKbps}kbps、プレビュー{mainQuality?.previewFps ?? '-'}fps、
 						simulcast {mainQuality?.simulcastLayers ?? '-'}層、アニメーション
-						{mainQuality?.animationsEnabled === false ? 'オフ' : 'オン'}（設定値は書き換えず、使用時に上限で抑えます）
+						{mainQuality?.animationsEnabled === false ? 'オフ' : 'オン'}（設定値は保持、上限のみ適用）
 					</Note>
 					{loadSample && tierSelection === 'auto' && !settings.qualityTierLocked && (
 						<Note>
 							負荷サンプル: CPU {loadSample.cpuPercent}%（システム全体 {loadSample.systemCpuPercent ?? '-'}% / アプリ全体{' '}
 							{loadSample.appTreeCpuPercent ?? '-'}%）/ メモリ圧迫{' '}
-							{Math.round(loadSample.memoryPressure01 * 100)}% / RSS {loadSample.rssMB}MB（自動降格・回復は本体側で判定）
+							{Math.round(loadSample.memoryPressure01 * 100)}% / RSS {loadSample.rssMB}MB（降格・回復は自動判定）
 						</Note>
 					)}
 					<div className={styles.row}>
