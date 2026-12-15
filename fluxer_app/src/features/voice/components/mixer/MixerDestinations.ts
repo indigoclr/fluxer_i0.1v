@@ -11,10 +11,12 @@
  * Voice/Live split and no direct Discord bypass, so nothing is
  * heard twice.
  *
- * The only other destination is Monitor: a local cue send
- * (`master-in` + `local-monitor`), never a main OUT system and
- * never transmitted. Main OUT choices are therefore buses +
- * Master; send choices are buses + Master + Monitor.
+ * Monitor is not a destination: there is no cue mix or bus.
+ * Local Monitor playback and the mic test listen to Master
+ * OUT itself; a legacy Monitor route (`master-in` +
+ * `local-monitor`, toggled by the strip I button) is only the
+ * local-playback switch and carries no signal. Main OUT and
+ * send choices are therefore buses + Master only.
  *
  * Legacy Voice/Live/Discord routes (direct or labelled) and
  * MasterIN routes with a missing/unknown label all canonicalize
@@ -24,7 +26,8 @@
 
 export const MASTER_IN_ID = 'master-in';
 
-/** Final destinations a route can feed. */
+/** Final destination labels a stored route can carry. Only
+ * Master feeds signal; 'local-monitor' is the playback switch. */
 export const FINAL_DESTINATION_IDS = ['master', 'local-monitor'] as const;
 export type FinalDestinationId = (typeof FINAL_DESTINATION_IDS)[number];
 
@@ -53,18 +56,11 @@ const MASTER_CHOICE: MixerDestinationChoice = {
 	toId: MASTER_IN_ID,
 };
 
-const MONITOR_CHOICE: MixerDestinationChoice = {
-	id: `${MASTER_IN_ID}:local-monitor`,
-	name: FINAL_DESTINATION_LABELS['local-monitor'],
-	toId: MASTER_IN_ID,
-	masterDestination: 'local-monitor',
-};
-
 /** Main OUT choices beyond buses: Master only. */
 export const MIXER_MAIN_OUTPUT_CHOICES: ReadonlyArray<MixerDestinationChoice> = [MASTER_CHOICE];
 
-/** Send choices beyond buses: Master + Monitor cue. */
-export const MIXER_SEND_CHOICES: ReadonlyArray<MixerDestinationChoice> = [MASTER_CHOICE, MONITOR_CHOICE];
+/** Send choices beyond buses: Master only (no Monitor cue). */
+export const MIXER_SEND_CHOICES: ReadonlyArray<MixerDestinationChoice> = [MASTER_CHOICE];
 
 /** Every destination choice offered for sends (compat alias). */
 export const MIXER_DESTINATION_CHOICES: ReadonlyArray<MixerDestinationChoice> = MIXER_SEND_CHOICES;
@@ -102,7 +98,10 @@ export function encodeRouteDestination(route: MixerRouteDestinationLike): string
 /**
  * Decode a selector value into route fields. Legacy values
  * decode to plain Master, so a caller can never create a
- * master-bypass or unset route. Returns null only for ''.
+ * master-bypass or unset route. A stored Monitor value still
+ * decodes to the switch route so existing assignments display
+ * and toggle as stored; it is never offered as a new send.
+ * Returns null only for ''.
  */
 export function decodeRouteDestination(
 	value: string,
@@ -150,9 +149,9 @@ export function routeDestinationKnown(
 
 /**
  * True when an enabled, unmuted route chain from `fromId`
- * reaches Master. Bus hops included; Monitor cue does not
- * count. Mirrors the engine/desktop reachability so the mixer
- * can warn about dead-end OUT assignments.
+ * reaches Master. Bus hops included; a Monitor switch route
+ * does not count. Mirrors the engine/desktop reachability so
+ * the mixer can warn about dead-end OUT assignments.
  */
 export function routeReachesMaster(
 	routes: ReadonlyArray<MixerRouteDestinationLike & {readonly fromId: string; readonly enabled?: boolean; readonly muted?: boolean}>,
