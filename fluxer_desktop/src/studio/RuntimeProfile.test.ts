@@ -155,3 +155,99 @@ describe('Gate 1 runtime profile projection', () => {
 		expect(runtime.routes[1]).toMatchObject({enabled: true, gainDb: 0, muted: false});
 	});
 });
+
+describe('Gate 2 runtime profile projection', () => {
+	it('wires fixed + additional + Bus minimal configuration only', () => {
+		const saved = pollutedProfile();
+		const runtime = projectRuntimeProfile(saved, 2);
+		expect(runtime.sources.map((source) => source.id)).toEqual(['voice-mic', 'input-1']);
+		expect(runtime.strips.map((strip) => strip.sourceId)).toEqual(['voice-mic', 'input-1']);
+		expect(runtime.buses.map((bus) => bus.id)).toEqual(['bus-1']);
+		// Additional stereo preserved with dual pan.
+		expect(runtime.strips[1]).toMatchObject({gainDb: 6, panLeft: -1, panRight: 1});
+		expect(runtime.routes.map((route) => `${route.fromId}->${route.toId}`)).toEqual([
+			'voice-mic->master-in',
+			'voice-mic->bus-1',
+			'input-1->master-in',
+			'bus-1->master-in',
+			'input-1->master-in',
+		]);
+		// Fixed send starts silent; additional main gain normalized.
+		expect(runtime.routes[1]).toMatchObject({gainDb: -60, muted: false, enabled: true});
+		expect(runtime.routes[1]?.mainOutput).toBeUndefined();
+		expect(runtime.routes[2]).toMatchObject({gainDb: 0, mainOutput: true});
+		// Monitor switch for the additional track only.
+		expect(runtime.routes[4]?.masterDestination).toBe('local-monitor');
+	});
+
+	it('additional output Bus and OFF are exclusive', () => {
+		const saved = pollutedProfile();
+		const toBus: StudioProfile = {
+			...saved,
+			routes: saved.routes.map((route) =>
+				route.id === 'route-input-master' ? {...route, toId: 'bus-1'} : route,
+			),
+		};
+		const busRuntime = projectRuntimeProfile(toBus, 2);
+		expect(
+			busRuntime.routes.filter((route) => route.fromId === 'input-1' && route.mainOutput),
+		).toEqual([expect.objectContaining({toId: 'bus-1'})]);
+		const off: StudioProfile = {
+			...saved,
+			routes: saved.routes.filter((route) => route.id !== 'route-input-master'),
+		};
+		const offRuntime = projectRuntimeProfile(off, 2);
+		expect(
+			offRuntime.routes.some((route) => route.fromId === 'input-1' && route.mainOutput),
+		).toBe(false);
+	});
+
+	it('saved fixed send level/pan/mute are wired post-fader', () => {
+		const saved = pollutedProfile();
+		const withSend: StudioProfile = {
+			...saved,
+			routes: [
+				...saved.routes,
+				{
+					id: 'my-send',
+					fromId: 'voice-mic',
+					toId: 'bus-1',
+					enabled: true,
+					gainDb: -9,
+					pan: 0.5,
+					muted: false,
+				},
+			],
+		};
+		const runtime = projectRuntimeProfile(withSend, 2);
+		expect(runtime.routes.find((route) => route.id === 'my-send')).toMatchObject({
+			gainDb: -9,
+			pan: 0.5,
+		});
+	});
+
+	it('hidden plugins, Master controls and extra tracks cannot shape Gate 2 audio', () => {
+		const saved = pollutedProfile();
+		const runtime = projectRuntimeProfile(saved, 2);
+		expect(runtime.voiceFx.vst3Slots).toEqual([]);
+		expect(runtime.masterInserts).toEqual([]);
+		expect(runtime.settings.masterGainDb).toBe(0);
+		expect(runtime.settings.masterMuted).toBe(false);
+		expect(runtime.discord.gainDb).toBe(0);
+		// Saved profile untouched: hidden assignments preserved.
+		expect(saved.buses.length).toBeGreaterThan(1);
+		expect(saved.voiceFx.vst3Slots).toHaveLength(1);
+		expect(runtime.settings.audioShareEnabled).toBe(true);
+	});
+
+	it('synthesizes additional/Bus/send for a fresh profile', () => {
+		const runtime = projectRuntimeProfile(defaultStudioProfile(), 2);
+		expect(runtime.sources.map((source) => source.id)).toEqual(['voice-mic', 'input-1']);
+		expect(runtime.buses.map((bus) => bus.id)).toEqual(['bus-1']);
+		// No input selected and no main route: additional is OFF.
+		expect(
+			runtime.routes.some((route) => route.fromId === 'input-1' && route.mainOutput),
+		).toBe(false);
+		expect(runtime.routes.find((route) => route.id === 'route-fixed-bus-send')?.gainDb).toBe(-60);
+	});
+});
