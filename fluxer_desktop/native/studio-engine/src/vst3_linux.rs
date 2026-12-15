@@ -17,7 +17,8 @@
 //! IEditController::createView("editor") attached to a floating X11
 //! window owned by this engine process.
 //!
-//! Any failure fails only that slot (dry bypass). A hard crash takes
+//! Any failure makes only that slot's track silent (no dry pass,
+//! per §0.5). A hard crash takes
 //! down this engine process only; Electron restarts it and blacklists
 //! the offending slot. Unverified on real plugins until Linux
 //! real-device acceptance; verified so far only against a synthetic
@@ -597,7 +598,9 @@ impl Factory {
             if let Some(module_exit) = self.module_exit {
                 let _ = module_exit();
             }
-            let _ = dlclose(self.handle);
+            if !self.handle.is_null() {
+                let _ = dlclose(self.handle);
+            }
         }
     }
 }
@@ -928,7 +931,7 @@ pub fn load_plugin(slot: &SlotConfig) -> Result<LoadedPlugin, String> {
 
         // Restore state if provided (component state blob).
         if let Some(state) = &slot.state_base64 {
-            let stream = memory_stream(base64_decode(state));
+            let stream = memory_stream(crate::vst3::decode_state_blob(state).map(|(component, _)| component).unwrap_or_default());
             let _ = (component_vtable.set_state)(component, stream);
             release(stream);
         }
@@ -939,9 +942,8 @@ pub fn load_plugin(slot: &SlotConfig) -> Result<LoadedPlugin, String> {
 
         let restart_flags = std::sync::Arc::new(std::sync::atomic::AtomicI32::new(0));
         let handler = component_handler(restart_flags.clone());
+        let _ = class_id;
         Ok(LoadedPlugin {
-            slot_id: slot.id.clone(),
-            class_id,
             latency_samples,
             inner: LinuxPlugin {
                 handle: factory.handle,
@@ -980,7 +982,46 @@ pub fn load_plugin(slot: &SlotConfig) -> Result<LoadedPlugin, String> {
 }
 
 impl LinuxPlugin {
+    #[cfg(test)]
+    pub fn dummy_for_test() -> Self {
+        LinuxPlugin {
+            handle: std::ptr::null_mut(),
+            factory: std::ptr::null_mut(),
+            module_exit: None,
+            component: std::ptr::null_mut(),
+            processor: std::ptr::null_mut(),
+            editor: std::sync::Arc::new(std::sync::Mutex::new(EditorShared {
+                factory: std::ptr::null_mut(),
+                component: std::ptr::null_mut(),
+                controller: std::ptr::null_mut(),
+                view: std::ptr::null_mut(),
+                editor_window: None,
+                handler: std::ptr::null_mut(),
+                name: "dummy".into(),
+            })),
+            editor_thread: None,
+            editor_close: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            restart_flags: std::sync::Arc::new(std::sync::atomic::AtomicI32::new(0)),
+            name: "dummy".into(),
+            in_channels: 2,
+            out_channels: 2,
+            input_buses: 1,
+            output_buses: 1,
+            in_bus_channels: vec![2],
+            out_bus_channels: vec![2],
+            in_left: Vec::new(),
+            in_right: Vec::new(),
+            out_left: Vec::new(),
+            out_right: Vec::new(),
+            silence: Vec::new(),
+            aux_out: Vec::new(),
+        }
+    }
+
     pub fn process(&mut self, interleaved_stereo: &mut [f32]) -> bool {
+        if self.processor.is_null() {
+            return true; // test dummy only; real loads never null
+        }
         let frames = interleaved_stereo.len() / 2;
         if frames == 0 || frames > MAX_BLOCK {
             return false;
@@ -1080,6 +1121,17 @@ impl LinuxPlugin {
 
     /// Some(samples) after restartComponent reported a change;
     /// latency is re-read from the processor.
+    pub fn has_editor(&self) -> bool {
+        self.editor_thread
+            .as_ref()
+            .is_some_and(|thread| !thread.is_finished())
+    }
+
+    pub fn close_editor(&mut self) {
+        self.editor_close
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
     pub fn poll_latency_change(&mut self) -> Option<u32> {
         let flags = self
             .restart_flags
@@ -1297,7 +1349,9 @@ impl X11 {
             if !self.display.is_null() {
                 let _ = (self.close_display)(self.display);
             }
-            let _ = dlclose(self.handle);
+            if !self.handle.is_null() {
+                let _ = dlclose(self.handle);
+            }
         }
     }
 }
@@ -1527,7 +1581,9 @@ impl Drop for LinuxPlugin {
             if let Some(module_exit) = self.module_exit {
                 let _ = module_exit();
             }
-            let _ = dlclose(self.handle);
+            if !self.handle.is_null() {
+                let _ = dlclose(self.handle);
+            }
         }
     }
 }
