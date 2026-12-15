@@ -4,80 +4,82 @@ import {
 	decodeRouteDestination,
 	encodeRouteDestination,
 	MIXER_DESTINATION_CHOICES,
+	MIXER_MAIN_OUTPUT_CHOICES,
+	MIXER_SEND_CHOICES,
 	routeDestinationKnown,
 	routeDestinationLabel,
+	routeReachesMaster,
 	sameRouteDestination,
 } from './MixerDestinations';
 
-describe('mixer destinations (MasterIN gathers, Master OUT exits to Fluxer+Discord)', () => {
-	it('offers only Out choices: Voice/Live (both +Discord) and Monitor cue', () => {
-		expect(MIXER_DESTINATION_CHOICES.map((choice) => choice.name)).toEqual([
-			'Out·Voice',
-			'Out·Live',
-			'Out·Monitor',
-		]);
-		// No direct Discord/Monitor bypass choice exists.
-		expect(MIXER_DESTINATION_CHOICES.every((choice) => choice.toId === 'master-in')).toBe(true);
-		// No source-kind default: the chosen value alone decides
-		// which separate Fluxer track a strip joins.
-		expect(decodeRouteDestination('master-in:fluxer-live')).toEqual({
+describe('mixer destinations (one Master OUT, Monitor cue send)', () => {
+	it('main OUT offers Master only; sends offer Master + Monitor', () => {
+		expect(MIXER_MAIN_OUTPUT_CHOICES.map((choice) => choice.name)).toEqual(['Master']);
+		expect(MIXER_SEND_CHOICES.map((choice) => choice.name)).toEqual(['Master', 'Monitor']);
+		expect(MIXER_DESTINATION_CHOICES).toEqual(MIXER_SEND_CHOICES);
+		expect(MIXER_SEND_CHOICES.every((choice) => choice.toId === 'master-in')).toBe(true);
+		expect(decodeRouteDestination('master-in')).toEqual({toId: 'master-in'});
+		expect(decodeRouteDestination('master-in:local-monitor')).toEqual({
 			toId: 'master-in',
-			masterDestination: 'fluxer-live',
-		});
-		expect(decodeRouteDestination('master-in:fluxer-voice')).toEqual({
-			toId: 'master-in',
-			masterDestination: 'fluxer-voice',
+			masterDestination: 'local-monitor',
 		});
 	});
 
 	it('labels a route by where it actually goes', () => {
 		const nameOf = (id: string) => `bus:${id}`;
+		expect(routeDestinationLabel({toId: 'master-in'}, nameOf)).toBe('Master');
 		expect(
 			routeDestinationLabel({toId: 'master-in', masterDestination: 'fluxer-live'}, nameOf),
-		).toBe('Out·Live');
-		expect(
-			routeDestinationLabel({toId: 'master-in', masterDestination: 'fluxer-voice'}, nameOf),
-		).toBe('Out·Voice');
+		).toBe('Master');
 		expect(
 			routeDestinationLabel({toId: 'master-in', masterDestination: 'local-monitor'}, nameOf),
-		).toBe('Out·Monitor');
-		expect(routeDestinationLabel({toId: 'live-bus'}, nameOf)).toBe('bus:live-bus');
+		).toBe('Monitor');
+		expect(routeDestinationLabel({toId: 'bus-1'}, nameOf)).toBe('bus:bus-1');
 	});
 
-	it('canonicalizes legacy Discord/direct routes into MasterIN, never bypass', () => {
-		// Discord always receives the whole Master OUT now, so a
-		// legacy Discord route joins the Live subset.
-		expect(encodeRouteDestination({toId: 'discord-bot'})).toBe('master-in:fluxer-live');
+	it('canonicalizes legacy Voice/Live/Discord routes to plain Master', () => {
+		for (const legacy of ['fluxer-voice', 'fluxer-live', 'discord-bot']) {
+			expect(encodeRouteDestination({toId: legacy})).toBe('master-in');
+			expect(decodeRouteDestination(legacy)).toEqual({toId: 'master-in'});
+			expect(routeDestinationLabel({toId: legacy}, (id) => id)).toBe('Master');
+		}
 		expect(encodeRouteDestination({toId: 'master-in', masterDestination: 'discord-bot'})).toBe(
-			'master-in:fluxer-live',
+			'master-in',
 		);
-		expect(decodeRouteDestination('discord-bot')).toEqual({
-			toId: 'master-in',
-			masterDestination: 'fluxer-live',
-		});
 		expect(decodeRouteDestination('local-monitor')).toEqual({
 			toId: 'master-in',
 			masterDestination: 'local-monitor',
 		});
-		expect(routeDestinationLabel({toId: 'discord-bot'}, (id) => id)).toBe('Out·Live');
 	});
 
-	it('never assumes Voice/Live for an unset MasterIN route', () => {
-		expect(encodeRouteDestination({toId: 'master-in'})).toBe('master-in:');
-		expect(decodeRouteDestination('master-in:')).toBeNull();
-		expect(decodeRouteDestination('master-in')).toBeNull();
-		expect(routeDestinationLabel({toId: 'master-in'}, (id) => id)).toBe('Out·未設定');
-		expect(routeDestinationKnown({toId: 'master-in'}, new Set())).toBe(false);
+	it('an unset MasterIN route is Master, never a silent dead end', () => {
+		expect(encodeRouteDestination({toId: 'master-in'})).toBe('master-in');
+		expect(decodeRouteDestination('master-in:')).toEqual({toId: 'master-in'});
+		expect(routeDestinationKnown({toId: 'master-in'}, new Set())).toBe(true);
+		expect(decodeRouteDestination('')).toBeNull();
 	});
 
-	it('treats Out·Voice and Out·Live as distinct, legacy Discord as Live', () => {
+	it('legacy Voice and Live are the same destination now', () => {
 		const voice = {toId: 'master-in', masterDestination: 'fluxer-voice'};
 		const live = {toId: 'master-in', masterDestination: 'fluxer-live'};
-		expect(sameRouteDestination(voice, live)).toBe(false);
-		expect(sameRouteDestination(voice, {...voice})).toBe(true);
+		expect(sameRouteDestination(voice, live)).toBe(true);
 		expect(sameRouteDestination(live, {toId: 'discord-bot'})).toBe(true);
 		expect(
 			sameRouteDestination(live, {toId: 'master-in', masterDestination: 'local-monitor'}),
 		).toBe(false);
+	});
+
+	it('routeReachesMaster follows bus hops and ignores Monitor/dead ends', () => {
+		const routes = [
+			{fromId: 'voice-mic', toId: 'bus-1', enabled: true},
+			{fromId: 'bus-1', toId: 'master-in', enabled: true},
+			{fromId: 'input-1', toId: 'bus-2', enabled: true},
+			{fromId: 'input-2', toId: 'master-in', masterDestination: 'local-monitor', enabled: true},
+			{fromId: 'input-3', toId: 'bus-1', enabled: true, muted: true},
+		];
+		expect(routeReachesMaster(routes, 'voice-mic')).toBe(true);
+		expect(routeReachesMaster(routes, 'input-1')).toBe(false);
+		expect(routeReachesMaster(routes, 'input-2')).toBe(false);
+		expect(routeReachesMaster(routes, 'input-3')).toBe(false);
 	});
 });
