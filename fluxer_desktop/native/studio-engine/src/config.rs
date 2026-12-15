@@ -17,7 +17,7 @@ pub struct SlotConfig {
     pub path: String,
     pub enabled: bool,
     pub bypassed: bool,
-    #[cfg_attr(not(windows), allow(dead_code))] // applied by the Windows VST3 loader
+    #[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))] // applied by the VST3 loaders
     pub state_base64: Option<String>,
     /// Built-in insert kind ('eq' | 'compressor' | 'gate' |
     /// 'gain'); None for VST3 slots. The four built-ins are direct
@@ -41,9 +41,11 @@ pub struct Settings {
     /// as screen share without video, bypassing mixer routing,
     /// strip controls, the master and PTT.
     pub audio_share_enabled: bool,
-    /// Designated output for audio share (output-device
-    /// loopback / app output / IF loopback pair). None = not
-    /// designated; nothing is published.
+    /// Designated output for audio share (app output via
+    /// process loopback / IF loopback input pair; an output
+    /// device's own loopback is refused at capture time
+    /// because own playback cannot be separated from it).
+    /// None = not designated; nothing is published.
     pub audio_share_output: Option<CaptureInputConfig>,
 }
 
@@ -1082,18 +1084,64 @@ impl EngineConfig {
         }
     }
 
+    /// Worst-case gain of one built-in insert (the bound the
+    /// self-capture / feedback effective-gain calculation must
+    /// include; omitting it understated the loop gain by up to
+    /// iLIMIT's +48 dB). EQ: output trim plus every enabled
+    /// peaking section's positive gain (sections cascade, so
+    /// their boosts can stack). Compressor: makeup (gain
+    /// reduction only ever subtracts). Gate: never above
+    /// unity. iLIMIT: its gain (the limiter only subtracts).
+    /// External VST3 gain is plug-in-internal and cannot be
+    /// bounded from the profile; it contributes 0 here, so the
+    /// effective value covers every engine-known stage.
+    fn builtin_insert_gain_db(slot: &SlotConfig) -> f32 {
+        if !slot.enabled || slot.bypassed {
+            return 0.0;
+        }
+        match &slot.builtin_params {
+            Some(BuiltinParams::Eq(params)) => {
+                params.output_trim_db
+                    + params
+                        .sections
+                        .iter()
+                        .filter(|section| section.enabled && section.filter_type == 1)
+                        .map(|section| section.gain_db.max(0.0))
+                        .sum::<f32>()
+            }
+            Some(BuiltinParams::Compressor(params)) => params.makeup_db,
+            Some(BuiltinParams::Gate(_)) => 0.0,
+            Some(BuiltinParams::Gain(params)) => params.gain_db,
+            None => 0.0,
+        }
+    }
+
+    /// Total built-in insert gain on one node's chain (fixed
+    /// track, additional input or Bus).
+    fn node_insert_gain_db(&self, node_id: &str) -> f32 {
+        let slots: &[SlotConfig] = if node_id == "voice-mic" {
+            &self.slots
+        } else {
+            match self.node_slots.iter().find(|(id, _)| id == node_id) {
+                Some((_, slots)) => slots,
+                None => return 0.0,
+            }
+        };
+        slots.iter().map(Self::builtin_insert_gain_db).sum()
+    }
+
     /// Gain a signal picks up traversing a node to a route's tap
-    /// point: input preamp plus fader (every route is fixed
-    /// post-fader; Pre/Post switching was removed).
-    /// No output preamp exists. Insert-chain gain is user/plugin
-    /// dependent and cannot be bounded here; the cap below covers
-    /// every mixer gain stage (input preamp, faders, route gains).
+    /// point: input preamp plus built-in insert gain plus fader
+    /// (every route is fixed post-fader; Pre/Post switching was
+    /// removed). No output preamp exists.
     fn node_tap_gain_db(&self, route: &RouteConfig) -> f32 {
         let Some(strip) = self.node_strip(&route.from_id) else { return 0.0 };
         let percent_db = |percent: f32| {
             if percent > 0.0 { 20.0 * (percent / 100.0).log10() } else { -60.0 }
         };
-        percent_db(strip.preamp_percent) + strip.gain_db
+        percent_db(strip.preamp_percent)
+            + self.node_insert_gain_db(&route.from_id)
+            + strip.gain_db
     }
 
     /// Shortest enabled/unmuted route path from `from` to `to` as
@@ -1542,15 +1590,22 @@ impl EngineConfig {
         }
     }
 
-    /// Direct audio-share self-capture: a render-loopback
-    /// designated output also captures Fluxer's own playback.
-    /// Process loopback excludes the own tree; capture
-    /// endpoints hear only what the interface routes in.
+    /// Direct audio-share self-capture: the designated output
+    /// may contain Fluxer's own playback and it cannot be
+    /// separated (render-endpoint loopback, or an unknown
+    /// system-audio identity). Such a designation is refused
+    /// for direct share with an explicit reason; attenuating
+    /// the whole share by a fixed cap and resending own
+    /// playback quieter is not an accepted substitute.
+    /// Process loopback excludes the own tree and is shareable;
+    /// capture endpoints (IF/TotalMix loopback input pairs)
+    /// hear only what the interface routes in and are
+    /// shareable. The test is exactly "can this input contain
+    /// own-process playback?".
     pub fn audio_share_self_captures(&self) -> bool {
-        self.settings
-            .audio_share_output
-            .as_ref()
-            .is_some_and(|output| output.is_render_loopback())
+        self.settings.audio_share_output.as_ref().is_some_and(|output| {
+            output.is_render_loopback() || output.capture_category() == "unknown-system"
+        })
     }
 
     /// Mixer source ids capturing the designated audio-share
@@ -1756,6 +1811,13 @@ pub struct ProcessInfo {
     pub pid: u32,
     pub parent_pid: u32,
     pub name: String,
+    /// Other names the same process is known by (Linux: comm,
+    /// exe basename, argv[0] basename). The saved target name
+    /// comes from the enumeration display name, which on Linux
+    /// is the PipeWire/Pulse application name and may differ
+    /// from every /proc name; matching any alias still proves
+    /// the PID was not reused by an unrelated process.
+    pub aliases: Vec<String>,
 }
 
 /// Validate a process-loopback target against the live process
@@ -1839,7 +1901,12 @@ pub fn validate_process_loopback_target(
                 .to_string(),
         );
     };
-    if !target.name.eq_ignore_ascii_case(expected) {
+    if !target.name.eq_ignore_ascii_case(expected)
+        && !target
+            .aliases
+            .iter()
+            .any(|alias| alias.eq_ignore_ascii_case(expected))
+    {
         return Err(format!(
             "選択したアプリのPIDが別のプロセス（{}）に再利用されているため取得しません。アプリ出力を選び直してください。",
             target.name
@@ -2033,6 +2100,53 @@ mod tests {
         assert!(gain + 48.0 <= FEEDBACK_LOOP_GAIN_CAP_DB + 0.01, "gain={gain}");
         // Still audible at the cap, assignment kept.
         assert!(gain > -120.0);
+    }
+
+    #[test]
+    fn self_capture_cap_includes_builtin_insert_gain() {
+        // iLIMIT +48 dB on the render-loopback additional
+        // input is part of the self-capture loop gain: the
+        // effective route gain must drop by the full insert
+        // gain, not just cover preamp/fader.
+        let profile = |bypassed: bool| json!({
+            "sources": [{"id":"input-1","kind":"mixer-input","inputKind":"wasapi-loopback","inputGroup":"render-loopback","deviceId":"{spk}"}],
+            "strips": [{"sourceId":"input-1","gainDb":0,"preampPercent":100,"inserts":[
+                {"id":"lim","name":"iLIMIT","path":"","classId":null,"enabled":true,
+                 "bypassed":bypassed,"builtinKind":"gain","builtinParams":{"gainDb":48}}
+            ]}],
+            "routes": [
+                {"id":"main","fromId":"input-1","toId":"master-in","enabled":true,"gainDb":0,"mainOutput":true}
+            ]
+        });
+        let config = EngineConfig::from_profile(&profile(false));
+        assert_eq!(config.node_insert_gain_db("input-1"), 48.0);
+        let gain = config.route_gain("input-1", "master-in").unwrap();
+        assert!(gain + 48.0 <= FEEDBACK_LOOP_GAIN_CAP_DB + 0.01, "gain={gain}");
+        // Manually bypassed insert contributes nothing.
+        let config = EngineConfig::from_profile(&profile(true));
+        assert_eq!(config.node_insert_gain_db("input-1"), 0.0);
+        assert_eq!(
+            config.route_gain("input-1", "master-in"),
+            Some(FEEDBACK_LOOP_GAIN_CAP_DB)
+        );
+        // EQ trim + stacked peaking boosts and compressor
+        // makeup count; gate never adds gain.
+        let profile = json!({
+            "strips": [{"sourceId":"input-1","inserts":[
+                {"id":"eq","path":"","classId":null,"enabled":true,"bypassed":false,
+                 "builtinKind":"eq","builtinParams":{
+                    "outputTrimDb":3,
+                    "section1Type":1,"section1Enabled":true,"section1GainDb":6,
+                    "section2Type":1,"section2Enabled":true,"section2GainDb":-9,
+                    "section3Type":0,"section3Enabled":true,"section3GainDb":24}},
+                {"id":"comp","path":"","classId":null,"enabled":true,"bypassed":false,
+                 "builtinKind":"compressor","builtinParams":{"makeupDb":10}},
+                {"id":"gate","path":"","classId":null,"enabled":true,"bypassed":false,
+                 "builtinKind":"gate","builtinParams":{"rangeDb":-60}}
+            ]}]
+        });
+        let config = EngineConfig::from_profile(&profile);
+        assert_eq!(config.node_insert_gain_db("input-1"), 3.0 + 6.0 + 10.0);
     }
 
     #[test]
@@ -2573,11 +2687,11 @@ mod tests {
         // Fluxer main 100 <- renderer 101; launcher 50 <- Fluxer;
         // DAW 200 <- plugin host 201.
         let processes = vec![
-            ProcessInfo { pid: 50, parent_pid: 4, name: "launcher.exe".into() },
-            ProcessInfo { pid: 100, parent_pid: 50, name: "Fluxer.exe".into() },
-            ProcessInfo { pid: 101, parent_pid: 100, name: "Fluxer.exe".into() },
-            ProcessInfo { pid: 200, parent_pid: 4, name: "DAW.exe".into() },
-            ProcessInfo { pid: 201, parent_pid: 200, name: "plugin-host.exe".into() },
+            ProcessInfo { pid: 50, parent_pid: 4, name: "launcher.exe".into(), aliases: Vec::new() },
+            ProcessInfo { pid: 100, parent_pid: 50, name: "Fluxer.exe".into(), aliases: Vec::new() },
+            ProcessInfo { pid: 101, parent_pid: 100, name: "Fluxer.exe".into(), aliases: Vec::new() },
+            ProcessInfo { pid: 200, parent_pid: 4, name: "DAW.exe".into(), aliases: Vec::new() },
+            ProcessInfo { pid: 201, parent_pid: 200, name: "plugin-host.exe".into(), aliases: Vec::new() },
         ];
         let own = Some(100);
         // Legit DAW (and its child) passes, name case-insensitive.
