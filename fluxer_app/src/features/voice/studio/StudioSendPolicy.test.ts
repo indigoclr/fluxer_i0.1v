@@ -9,6 +9,7 @@ import {
 	isStudioPluginUiVisible,
 	isStudioRoutingUiVisible,
 	isStudioSettingsSectionVisible,
+	isVoiceActivityThresholdUiVisible,
 	resolveStudioSendMode,
 	standardMicMayPublish,
 	VOICE_SEND_GATE,
@@ -20,8 +21,8 @@ describe('resolveStudioSendMode', () => {
 		expect(resolveStudioSendMode({wanted: true, masterReady: true, gate: 0})).toBe('standard');
 		expect(standardMicMayPublish('standard')).toBe(true);
 	});
-	it('production Gate 4 sends Master only, never the standard mic in parallel', () => {
-		expect(VOICE_SEND_GATE).toBe(4);
+	it('production Gate 5 sends Master only, never the standard mic in parallel', () => {
+		expect(VOICE_SEND_GATE).toBe(5);
 		expect(resolveStudioSendMode({wanted: true, masterReady: true})).toBe('master');
 		expect(resolveStudioSendMode({wanted: true, masterReady: false})).toBe('unavailable');
 		expect(standardMicMayPublish('master')).toBe(false);
@@ -49,13 +50,16 @@ describe('gate display scope: unusable functions are not displayed', () => {
 		expect(isStandardInputVolumeUiVisible(0)).toBe(false);
 		expect(isDirectAudioShareUiVisible(0)).toBe(true);
 	});
-	it('production Gate 4 shows routing, plugins and Discord send', () => {
+	it('production Gate 5 shows routing, plugins, Discord send and direct share', () => {
 		expect(isStudioMixerUiVisible()).toBe(true);
 		expect(isStandardInputVolumeUiVisible()).toBe(true);
 		expect(isStudioRoutingUiVisible()).toBe(true);
 		expect(isStudioPluginUiVisible()).toBe(true);
 		expect(isDiscordVoiceSendUiVisible()).toBe(true);
 		expect(isDirectAudioShareUiVisible()).toBe(true);
+		// VAD threshold has no wired design in any gate: hidden,
+		// saved values preserved.
+		expect(isVoiceActivityThresholdUiVisible()).toBe(false);
 	});
 	it('restores each surface only at its wired gate', () => {
 		expect(isStudioMixerUiVisible(1)).toBe(true);
