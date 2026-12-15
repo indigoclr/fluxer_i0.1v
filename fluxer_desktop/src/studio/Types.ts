@@ -35,7 +35,6 @@ export const MAX_STRIPS = 64;
 export const MAX_BUSES = 64;
 export const MAX_ROUTES = 256;
 export const MAX_BLACKLIST_ENTRIES = 1024;
-export const MAX_MIXER_PRESETS = 64;
 export const MAX_PLUGIN_STATE_BASE64_CHARS = 16 * 1024 * 1024;
 
 export type StudioSourceKind =
@@ -577,11 +576,31 @@ export function eqResponseDb(
 	return totalDb;
 }
 
+/**
+ * Persisted proof that a standard-settings input selection
+ * (browser deviceId) was resolved by name to a studio WASAPI
+ * device. The renderer writes it in the same profile write
+ * that syncs the fixed device; after a restart it is the only
+ * evidence that the current standard selection and the agreed
+ * profile device correspond, so the passive agreed-profile
+ * fallback requires it (see MicDeviceSync). groupId is the
+ * browser group of the resolved row — the endpoint identity
+ * behind a 'default'/'communications' route selection.
+ */
+export interface StandardMicSyncProof {
+	readonly standardDeviceId: string;
+	readonly studioDeviceId: string;
+	readonly groupId: string | null;
+}
+
 export interface VoiceFxChain {
 	/** Legacy mic endpoint mirror: preserved when present (the mixer
 	 * I/O selector still reads/writes it), absent in new profiles
 	 * until a device is explicitly selected. */
 	readonly inputDeviceId?: string | null;
+	/** Restart proof for the fixed-device sync; absent until a
+	 * name resolution writes it, null when explicitly cleared. */
+	readonly standardMicSync?: StandardMicSyncProof | null;
 	readonly vst3Slots: ReadonlyArray<Vst3PluginSlot>;
 	readonly bypassed: boolean;
 }
@@ -702,6 +721,7 @@ export interface StudioSettings {
 	 * never left-only; 'stereo' keeps the device image as-is.
 	 */
 	readonly voiceInputChannel: 'left' | 'right' | 'stereo';
+	/** Saved legacy value, preserved unwired (never displayed). */
 	readonly mixerNarrow: boolean;
 	// Meters are fixed post-fader (what the output receives);
 	// the removed Pre/Post tap is deleted on migration.
@@ -710,6 +730,7 @@ export interface StudioSettings {
 	readonly mixerPanelHeightPx: number;
 	/** Mixer bottom explanation/settings collapsed (default true). */
 	readonly mixerBottomCollapsed: boolean;
+	/** Saved legacy value, preserved unwired (meters are fixed size). */
 	readonly mixerWideMeters: boolean;
 	// Removed VCA: ProfileStore folds a live legacy offset into
 	// member gainDb once on migration, then deletes group/offset.
@@ -723,6 +744,7 @@ export interface StudioSettings {
 	readonly masterInMigrated?: boolean;
 	/** Freeze snapshot keyed by slotId (reorder-safe); null = not frozen. */
 	readonly mixerFrozenInsertEnabled: Readonly<Record<string, boolean>> | null;
+	/** Saved legacy data, preserved exactly as stored, unwired. */
 	readonly mixerPresets: ReadonlyArray<{name: string; stripsJson: string; mixerJson?: string}>;
 	/** Screen share region: screenshot-style drag frame on one
 	 * display (RegionSelectOverlay). X/Y/Width/Height are native
