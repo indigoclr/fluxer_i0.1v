@@ -4,11 +4,15 @@ import {
 	additionalSelfCaptureGain,
 	applyAdditionalOutput,
 	additionalSelfCaptures,
+	type MixerInsertSlotLike,
 	type MixerProfileLike,
 	ensureMinimalMixerEntities,
 	minimalMixerProfileView,
 	resolveAdditionalOutput,
 	selectMinimalMixer,
+	busInputSummaryNames,
+	chainSilent,
+	countExternalVst3Slots,
 	defaultAdditionalSource,
 	fixedSendAudible,
 	selectedInputWarning,
@@ -410,5 +414,205 @@ describe('fixed send audible warning state', () => {
 		selection.additionalOutput = 'master';
 		selection.fixedStrip.soloSafe = true;
 		expect(fixedSendAudible(selection)).toBe(true);
+	});
+
+	// Engine solo condition (graph.rs is_solo_node) is
+	// solo && !muted && !inactive only: a soloed additional
+	// input parked at -60 dB or 0% preamp still gates the
+	// fixed track, so the warning must stay off there too.
+	it('solo at -60 dB / 0% preamp still gates the fixed track', () => {
+		const selection = selectMinimalMixer(profile());
+		selection.fixedSend.enabled = true;
+		selection.fixedSend.muted = false;
+		selection.fixedSend.gainDb = -12;
+		selection.additionalStrip.solo = true;
+		selection.additionalOutput = 'master';
+		selection.additionalStrip.gainDb = -60;
+		expect(fixedSendAudible(selection)).toBe(false);
+		selection.additionalStrip.gainDb = 0;
+		selection.additionalStrip.preampPercent = 0;
+		expect(fixedSendAudible(selection)).toBe(false);
+		selection.additionalStrip.preampPercent = 100;
+		selection.additionalSource.enabled = false;
+		expect(fixedSendAudible(selection)).toBe(false);
+		selection.additionalSource.enabled = true;
+		// Muted / inactive solo gates nothing in the engine.
+		selection.additionalStrip.inactive = true;
+		expect(fixedSendAudible(selection)).toBe(true);
+	});
+
+	it('does not light while a fixed/Bus1 insert chain is faulted', () => {
+		const selection = selectMinimalMixer(profile());
+		selection.fixedSend.enabled = true;
+		selection.fixedSend.muted = false;
+		selection.fixedSend.gainDb = -12;
+		expect(fixedSendAudible(selection)).toBe(true);
+		expect(fixedSendAudible(selection, true)).toBe(false);
+	});
+});
+
+describe('Bus1 input summary', () => {
+	function audibleSelection() {
+		const selection = selectMinimalMixer(profile());
+		selection.fixedSend.enabled = true;
+		selection.fixedSend.muted = false;
+		selection.fixedSend.gainDb = -12;
+		return selection;
+	}
+
+	it('lists only sources actually feeding Bus1', () => {
+		const selection = audibleSelection();
+		expect(busInputSummaryNames(selection)).toEqual(['Micセンド', 'DAW']);
+		// Bus1 mute / -60 dB / 0% preamp silence Master, not its inputs.
+		selection.bus.muted = true;
+		expect(busInputSummaryNames(selection)).toEqual(['Micセンド', 'DAW']);
+		expect(fixedSendAudible(selection)).toBe(false);
+		selection.bus.muted = false;
+		// Additional leg silent in any real-state factor drops out.
+		selection.additionalStrip.muted = true;
+		expect(busInputSummaryNames(selection)).toEqual(['Micセンド']);
+		selection.additionalStrip.muted = false;
+		selection.additionalStrip.gainDb = -60;
+		expect(busInputSummaryNames(selection)).toEqual(['Micセンド']);
+		selection.additionalStrip.gainDb = 0;
+		selection.additionalStrip.preampPercent = 0;
+		expect(busInputSummaryNames(selection)).toEqual(['Micセンド']);
+		selection.additionalStrip.preampPercent = 100;
+		selection.additionalStrip.inactive = true;
+		expect(busInputSummaryNames(selection)).toEqual(['Micセンド']);
+		selection.additionalStrip.inactive = false;
+		selection.additionalOutput = 'master';
+		expect(busInputSummaryNames(selection)).toEqual(['Micセンド']);
+		// Fixed leg silent drops out the same way.
+		selection.additionalOutput = 'bus';
+		selection.fixedSend.muted = true;
+		expect(busInputSummaryNames(selection)).toEqual(['DAW']);
+		selection.fixedSend.muted = false;
+		selection.fixedStrip.preampPercent = 0;
+		expect(busInputSummaryNames(selection)).toEqual(['DAW']);
+	});
+
+	it('follows engine solo gating per leg', () => {
+		const selection = audibleSelection();
+		// Soloed Bus1: both feeders stay listed (exempt), but
+		// the Master-direct copy is gated so no doubling.
+		selection.bus.solo = true;
+		expect(busInputSummaryNames(selection)).toEqual(['Micセンド', 'DAW']);
+		expect(fixedSendAudible(selection)).toBe(false);
+		selection.bus.solo = false;
+		// Soloed fixed track gates the additional input.
+		selection.fixedStrip.solo = true;
+		expect(busInputSummaryNames(selection)).toEqual(['Micセンド']);
+		selection.additionalStrip.soloSafe = true;
+		expect(busInputSummaryNames(selection)).toEqual(['Micセンド', 'DAW']);
+		selection.fixedStrip.solo = false;
+		selection.additionalStrip.soloSafe = false;
+		// Soloed additional input gates the fixed send only.
+		selection.additionalStrip.solo = true;
+		expect(busInputSummaryNames(selection)).toEqual(['DAW']);
+		expect(fixedSendAudible(selection)).toBe(false);
+	});
+
+	// A faulted or still-loading insert chain silences its
+	// whole track (never dry), so that feeder delivers
+	// nothing to Bus1 and leaves the summary. Bus1's own
+	// chain state is not a summary input: the feeders still
+	// arrive, Bus1 goes silent, and its own badge shows the
+	// state (same rule as Bus1 mute / -60 dB / 0% preamp
+	// above). fixedSendAudible is the Master-reach question
+	// and does include the Bus1 chain state.
+	it('drops silent (faulted or loading) feeder chains from the summary', () => {
+		const selection = audibleSelection();
+		expect(busInputSummaryNames(selection, {fixedChainSilent: true})).toEqual(['DAW']);
+		expect(busInputSummaryNames(selection, {additionalChainSilent: true})).toEqual(['Micセンド']);
+		expect(
+			busInputSummaryNames(selection, {fixedChainSilent: true, additionalChainSilent: true}),
+		).toEqual([]);
+		expect(busInputSummaryNames(selection, {})).toEqual(['Micセンド', 'DAW']);
+		// Bus1-side silence keeps its inputs listed, while the
+		// doubling warning (Master reach) stays off.
+		selection.bus.muted = true;
+		expect(busInputSummaryNames(selection, {})).toEqual(['Micセンド', 'DAW']);
+		expect(fixedSendAudible(selection, true)).toBe(false);
+	});
+
+	// Engine solo node (graph.rs is_solo_node) ignores chain
+	// state: a silent-but-soloed feeder still solo-gates
+	// the other leg, so both entries leave the summary.
+	it('silent solo feeder still gates the other leg', () => {
+		const selection = audibleSelection();
+		selection.fixedStrip.solo = true;
+		expect(busInputSummaryNames(selection, {fixedChainSilent: true})).toEqual([]);
+		selection.fixedStrip.solo = false;
+		selection.additionalStrip.solo = true;
+		expect(busInputSummaryNames(selection, {additionalChainSilent: true})).toEqual([]);
+	});
+
+	describe('chainSilent (fault and plugin loading)', () => {
+		const slot = (patch: Partial<MixerInsertSlotLike> = {}): MixerInsertSlotLike => ({
+			id: 'slot-1',
+			name: 'VST3',
+			enabled: true,
+			bypassed: false,
+			builtinKind: null,
+			...patch,
+		});
+
+		it('loading external slot silences its track like a fault', () => {
+			expect(chainSilent([slot()], [{slotId: 'slot-1', loading: true}])).toBe(true);
+			expect(chainSilent([slot()], [{slotId: 'slot-1', failed: true}])).toBe(true);
+			expect(chainSilent([slot()], [{slotId: 'slot-1'}])).toBe(false);
+			expect(chainSilent([slot()], [])).toBe(false);
+			expect(chainSilent([slot()], null)).toBe(false);
+		});
+
+		it('bypassed, inactive and built-in slots do not silence on loading', () => {
+			expect(chainSilent([slot({bypassed: true})], [{slotId: 'slot-1', loading: true}])).toBe(false);
+			expect(chainSilent([slot({enabled: false})], [{slotId: 'slot-1', loading: true}])).toBe(false);
+			expect(
+				chainSilent([slot({builtinKind: 'eq'})], [{slotId: 'slot-1', loading: true}]),
+			).toBe(false);
+			// A faulted built-in still silences its track.
+			expect(
+				chainSilent([slot({builtinKind: 'eq'})], [{slotId: 'slot-1', failed: true}]),
+			).toBe(true);
+			// Another slot's state never silences this chain.
+			expect(chainSilent([slot()], [{slotId: 'other', loading: true}])).toBe(false);
+		});
+
+		it('loading feeder leaves the summary and kills the doubling warning', () => {
+			const selection = audibleSelection();
+			const loading = chainSilent([slot()], [{slotId: 'slot-1', loading: true}]);
+			expect(busInputSummaryNames(selection, {fixedChainSilent: loading})).toEqual(['DAW']);
+			expect(busInputSummaryNames(selection, {additionalChainSilent: loading})).toEqual([
+				'Micセンド',
+			]);
+			expect(fixedSendAudible(selection, loading)).toBe(false);
+		});
+	});
+});
+
+describe('external VST3 slot count for the load warning', () => {
+	it('counts only enabled external slots on fixed / In1 / Bus1', () => {
+		const saved = profile();
+		const slot = (id: string, extra: Partial<MixerInsertSlotLike> = {}): MixerInsertSlotLike => ({
+			id,
+			name: id,
+			enabled: true,
+			bypassed: false,
+			...extra,
+		});
+		saved.voiceFx.vst3Slots = [
+			slot('fixed-vst'),
+			slot('fixed-builtin', {builtinKind: 'eq'}),
+			slot('fixed-empty', {empty: true}),
+			slot('fixed-off', {enabled: false}),
+			slot('fixed-bypassed', {bypassed: true}),
+		];
+		saved.strips[1]!.inserts = [slot('in1-vst'), slot('in1-builtin', {builtinKind: 'gain'})];
+		saved.strips[2]!.inserts = [slot('legacy-track-vst')];
+		saved.buses[0]!.inserts = [slot('bus1-vst')];
+		saved.buses[1]!.inserts = [slot('legacy-bus-vst')];
+		expect(countExternalVst3Slots(saved)).toBe(4);
 	});
 });
