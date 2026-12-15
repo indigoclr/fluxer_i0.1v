@@ -33,7 +33,10 @@ import {
  * exactly that minimal graph and returns Discord voice send
  * from the same Master OUT; only then may the displayed
  * Discord send gain (applied in main after Master OUT plus
- * direct audio share) shape the Discord copy. Master inserts
+ * direct audio share) shape the Discord copy. Gate 5 keeps
+ * exactly that minimal graph for the combined screen /
+ * region / audio-share acceptance; advancing the gate must
+ * never revive the saved legacy graph. Master inserts
  * and Master gain/mute/Solo Safe still cannot affect the
  * audible result: Master is meter-only. Saved extra
  * tracks/buses/routes and
@@ -202,7 +205,7 @@ export function projectRuntimeProfile(
 	profile: StudioProfile,
 	gate: number = VOICE_SEND_GATE,
 ): StudioProfile {
-	if (gate !== 1 && gate !== 2 && gate !== 3 && gate !== 4) return profile;
+	if (gate < 1) return profile;
 	const fixed = fixedTrack(profile);
 	const fixedMain: Route = {
 		id: 'route-mic-master',
@@ -249,7 +252,7 @@ export function projectRuntimeProfile(
 			routes,
 		};
 	}
-	// Gate 2/3/4 minimal configuration. Selection mirrors the
+	// Gate 2+ minimal configuration. Selection mirrors the
 	// renderer display (MinimalMixer.ts): first mixer-input
 	// strip is the additional track, first bus is the stereo
 	// Bus; defaults are synthesized when absent so the engine
