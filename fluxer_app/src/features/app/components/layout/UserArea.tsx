@@ -35,6 +35,7 @@ import {LazyVoiceAudioSettingsMenu} from '@app/features/voice/components/LazyVoi
 import {DiscordModeButton, DiscordModeHost} from '@app/features/voice/components/discord/DiscordMode';
 import {getStudioApi, StudioMixerButton, StudioMixerHost} from '@app/features/voice/components/mixer/StudioMixerPanel';
 import {VoiceConnectionStatus} from '@app/features/voice/components/VoiceConnectionStatus';
+import {isStudioMixerUiVisible} from '@app/features/voice/studio/StudioSendPolicy';
 import VoiceRuntime from '@app/features/voice/engine/VoiceRuntime';
 import {useMediaDevices} from '@app/features/voice/hooks/useMediaDevices';
 import LocalVoiceState from '@app/features/voice/state/LocalVoiceState';
@@ -284,7 +285,7 @@ const UserAreaInner = observer(
 						)}
 					</div>
 				)}
-				{getStudioApi() != null && (
+				{isStudioMixerUiVisible() && getStudioApi() != null && (
 					<DiscordModeButton data-flx="app.user-area.user-area-inner.discord-mode-button" />
 				)}
 				<div className={styles.userAreaContainer} data-flx="app.user-area.user-area-inner.user-area-container">
