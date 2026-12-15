@@ -10,7 +10,7 @@ vi.mock('@electron/common/Logger', () => ({
 	createChildLogger: () => ({info: () => undefined, warn: () => undefined, debug: () => undefined}),
 }));
 
-import {identifyCrashCulprit, mergeLevelsDiagnostics, mergePluginStateIntoProfile, parseEngineEvent, StudioEngine} from '@electron/main/StudioEngine';
+import {identifyCrashCulprit, mergeLevelsDiagnostics, mergePluginStateIntoProfile, parseEngineEvent, runtimeIsolationBlacklist, StudioEngine} from '@electron/main/StudioEngine';
 import {IDLE_ACTIVITY} from '@electron/studio/Activity';
 import {defaultStudioProfile, type StudioProfile} from '@electron/studio/Types';
 
@@ -349,7 +349,9 @@ describe('StudioEngine lifecycle (fake engine process)', () => {
 
 	afterEach(() => {
 		for (const engine of engines.splice(0)) engine.shutdownNow();
-		for (const dir of dirs.splice(0)) fs.rmSync(dir, {recursive: true, force: true});
+		for (const dir of dirs.splice(0)) {
+			fs.rmSync(dir, {recursive: true, force: true, maxRetries: 20, retryDelay: 50});
+		}
 		delete process.env.FLUXER_STUDIO_ENGINE;
 		delete process.env.FAKE_ENGINE_MODE;
 		delete process.env.FAKE_ENGINE_LOG;
@@ -532,13 +534,15 @@ describe('StudioEngine lifecycle (fake engine process)', () => {
 		engine.setActivity({...IDLE_ACTIVITY, inCall: true}, profile);
 		await waitFor(() => engine.getStatus().isolatedSlotIds.length === 2, 8000);
 		expect(strikes).toEqual([]);
-		// Next configure bypasses both suspects in the engine copy
-		// only; the profile itself is untouched.
+		// Next configure faults both suspects via the runtime
+		// blacklist only (track silence, never dry bypass); the
+		// profile itself is untouched.
 		await waitFor(() =>
 			commands(logPath).some(
 				(command) =>
 					command.type === 'configure' &&
-					command.profile?.voiceFx.vst3Slots.every((slot) => slot.bypassed),
+					command.profile?.voiceFx.vst3Slots.every((slot) => !slot.bypassed) &&
+					(command.profile?.vst3Blacklist.length ?? 0) >= 2,
 			),
 		);
 		expect(profile.voiceFx.vst3Slots.every((slot) => !slot.bypassed)).toBe(true);
@@ -697,5 +701,27 @@ describe('plugin-state capture plumbing', () => {
 		expect(mergePluginStateIntoProfile(merged!, 'slot-1', 'RlhTMQ==')).toBeNull();
 		expect(mergePluginStateIntoProfile(pending, 'missing', 'RlhTMQ==')).toBeNull();
 		expect(mergePluginStateIntoProfile(pending, 'slot-1', 'A'.repeat(23_000_001))).toBeNull();
+	});
+});
+
+describe('batch A: crash isolation is a fault, never dry bypass', () => {
+	it('runtime blacklist gains the isolated slot key; saved profile untouched', () => {
+		const profile = defaultStudioProfile();
+		const strip = profile.strips[0]! as {inserts?: Array<{bypassed: boolean}>};
+		strip.inserts = [
+			{
+				id: 'slot-1',
+				name: 'Suspect',
+				path: 'C:\\VST3\\Suspect.vst3',
+				classId: 'ABC123',
+				enabled: true,
+				bypassed: false,
+			} as never,
+		];
+		const before = [...profile.vst3Blacklist];
+		const runtime = runtimeIsolationBlacklist(profile, new Set(['slot-1']));
+		expect(runtime).toContain('ABC123|suspect.vst3');
+		expect(profile.vst3Blacklist).toEqual(before);
+		expect(strip.inserts[0]!.bypassed).toBe(false);
 	});
 });
