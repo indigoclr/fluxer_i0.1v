@@ -19,6 +19,7 @@ import {
 	MAX_ROUTES,
 	MAX_SOURCES,
 	MAX_STRIPS,
+	TRACK_INSERT_CAPACITY,
 	VOICE_INSERT_CAPACITY,
 	normalizeBuiltinParams,
 	STUDIO_PROFILE_VERSION,
@@ -121,13 +122,17 @@ function migratePluginSlot(slot: Vst3PluginSlot): Vst3PluginSlot {
 		// Former standalone limiter (removed 2026-12-15, upward
 		// compression included): migrate to the gain plug-in with
 		// its limiter section on, preserving ceiling/threshold/
-		// release (ms -> us, attack 0 us = former instant attack)
+		// release (attack 0.01 ms = former instant attack, Gate 3)
 		// and slot identity/order/bypass. Upward params
 		// are dropped, never re-saved.
 		const raw = isRecord(slot.builtinParams) ? slot.builtinParams : {};
 		return {
 			...base,
-			name: base.name.length > 0 && base.name !== '内蔵リミッター' ? base.name : BUILTIN_PLUGIN_DEFS.gain.label,
+			name:
+				base.name.length > 0 &&
+				!['内蔵リミッター', '内蔵ゲイン'].includes(base.name)
+					? base.name
+					: BUILTIN_PLUGIN_DEFS.gain.label,
 			path: '',
 			classId: null,
 			stateBase64: null,
@@ -137,10 +142,10 @@ function migratePluginSlot(slot: Vst3PluginSlot): Vst3PluginSlot {
 				limiterEnabled: true,
 				limiterCeilingDb: raw.ceilingDb,
 				limiterThresholdDb: raw.thresholdDb,
-				limiterAttackUs: 0,
-				limiterReleaseUs:
+				limiterAttackMs: 0.01,
+				limiterReleaseMs:
 					typeof raw.releaseMs === 'number' && Number.isFinite(raw.releaseMs)
-						? raw.releaseMs * 1000
+						? raw.releaseMs
 						: undefined,
 			}),
 		};
@@ -149,7 +154,22 @@ function migratePluginSlot(slot: Vst3PluginSlot): Vst3PluginSlot {
 		const kind = slot.builtinKind;
 		return {
 			...base,
-			name: base.name.length > 0 ? base.name : BUILTIN_PLUGIN_DEFS[kind].label,
+			// Gate 3 rename: old built-in labels become
+			// iEQ/iGATE/iCOMP/iLIMIT; custom names are preserved.
+			name:
+				base.name.length > 0 &&
+				![
+					'内蔵EQ',
+					'内蔵ゲート',
+					'内蔵コンプレッサー',
+					'内蔵ゲイン',
+					'Gate',
+					'EQ',
+					'Comp',
+					'Gain',
+				].includes(base.name)
+					? base.name
+					: BUILTIN_PLUGIN_DEFS[kind].label,
 			path: '',
 			classId: null,
 			stateBase64: null,
@@ -746,6 +766,12 @@ export function migrateStudioProfile(raw: unknown): StudioProfile {
 					preampPercent: finiteClamped(strip.preampPercent, 100, 0, 398),
 					color: stringOrNull(strip.color),
 					inactive: strip.inactive === true,
+					// Gate 3 insert chain (additional track). The fixed
+					// track chain is voiceFx.vst3Slots; a strip-level
+					// list there is preserved but never a second chain.
+					...(Array.isArray(strip.inserts)
+						? {inserts: migrateSlotList(strip.inserts, TRACK_INSERT_CAPACITY)}
+						: {}),
 				};
 			}),
 			MAX_STRIPS,
@@ -772,6 +798,9 @@ export function migrateStudioProfile(raw: unknown): StudioProfile {
 					preampPercent: finiteClamped(bus.preampPercent, 100, 0, 398),
 					color: stringOrNull(bus.color),
 					inactive: bus.inactive === true,
+					...(Array.isArray(bus.inserts)
+						? {inserts: migrateSlotList(bus.inserts, TRACK_INSERT_CAPACITY)}
+						: {}),
 				};
 			}),
 			MAX_BUSES,
@@ -812,13 +841,16 @@ export function migrateStudioProfile(raw: unknown): StudioProfile {
 		(merged as {masterInserts?: unknown}).masterInserts,
 		MASTER_INSERT_CAPACITY,
 	);
-	// Slot ids are unique across BOTH chains (freeze snapshot and
-	// editor positions key by slotId): a master slot reusing a
-	// voice slot id is renamed, never merged or dropped.
+	// Slot ids are unique across ALL chains (freeze snapshot and
+	// editor positions key by slotId): a later chain reusing an
+	// earlier slot id is renamed, never merged or dropped. Order:
+	// fixed, strips, buses, legacy Master.
 	{
-		const seen = new Set(withDefaults.voiceFx.vst3Slots.map((slot) => slot.id));
-		(withDefaults as {masterInserts: ReadonlyArray<Vst3PluginSlot>}).masterInserts =
-			withDefaults.masterInserts.map((slot) => {
+		const seen = new Set<string>();
+		const uniquify = (
+			slots: ReadonlyArray<Vst3PluginSlot>,
+		): Array<Vst3PluginSlot> =>
+			slots.map((slot) => {
 				if (!seen.has(slot.id)) {
 					seen.add(slot.id);
 					return slot;
@@ -828,10 +860,26 @@ export function migrateStudioProfile(raw: unknown): StudioProfile {
 				const renamed = {...slot, id: `${slot.id}-${suffix}`};
 				seen.add(renamed.id);
 				console.warn(
-					`[studio] master insert id ${slot.id} duplicates a voice slot id; renamed to ${renamed.id}`,
+					`[studio] insert id ${slot.id} duplicates an earlier chain slot id; renamed to ${renamed.id}`,
 				);
 				return renamed;
 			});
+		(withDefaults as {voiceFx: StudioProfile['voiceFx']}).voiceFx = {
+			...withDefaults.voiceFx,
+			vst3Slots: uniquify(withDefaults.voiceFx.vst3Slots),
+		};
+		(withDefaults as {strips: StudioProfile['strips']}).strips =
+			withDefaults.strips.map((strip) =>
+				strip.inserts == null
+					? strip
+					: {...strip, inserts: uniquify(strip.inserts)},
+			);
+		(withDefaults as {buses: StudioProfile['buses']}).buses =
+			withDefaults.buses.map((bus) =>
+				bus.inserts == null ? bus : {...bus, inserts: uniquify(bus.inserts)},
+			);
+		(withDefaults as {masterInserts: ReadonlyArray<Vst3PluginSlot>}).masterInserts =
+			uniquify(withDefaults.masterInserts);
 	}
 	// Master pan / master output preamp were removed: legacy values
 	// are deleted with the rest of DEAD_SETTINGS_KEYS below.
@@ -1420,32 +1468,42 @@ function readProfileFile(file: string): {profile: StudioProfile; hints: ReturnTy
  * (absolutizing '' would invent a bogus path inside the data folder).
  */
 function relativizePaths(profile: StudioProfile, dataBase: string): StudioProfile {
+	const mapSlots = (slots: ReadonlyArray<Vst3PluginSlot>) =>
+		slots.map((slot) =>
+			isBuiltinSlot(slot)
+				? {...slot, path: ''}
+				: {...slot, path: toPortableRelative(slot.path, dataBase)},
+		);
 	return {
 		...profile,
-		voiceFx: {
-			...profile.voiceFx,
-			vst3Slots: profile.voiceFx.vst3Slots.map((slot) =>
-				isBuiltinSlot(slot) ? {...slot, path: ''} : {...slot, path: toPortableRelative(slot.path, dataBase)},
-			),
-		},
-		masterInserts: (profile.masterInserts ?? []).map((slot) =>
-			isBuiltinSlot(slot) ? {...slot, path: ''} : {...slot, path: toPortableRelative(slot.path, dataBase)},
+		voiceFx: {...profile.voiceFx, vst3Slots: mapSlots(profile.voiceFx.vst3Slots)},
+		strips: profile.strips.map((strip) =>
+			strip.inserts == null ? strip : {...strip, inserts: mapSlots(strip.inserts)},
 		),
+		buses: profile.buses.map((bus) =>
+			bus.inserts == null ? bus : {...bus, inserts: mapSlots(bus.inserts)},
+		),
+		masterInserts: mapSlots(profile.masterInserts ?? []),
 	};
 }
 
 function absolutizePaths(profile: StudioProfile, dataBase: string): StudioProfile {
+	const mapSlots = (slots: ReadonlyArray<Vst3PluginSlot>) =>
+		slots.map((slot) =>
+			isBuiltinSlot(slot)
+				? {...slot, path: ''}
+				: {...slot, path: fromPortableRelative(slot.path, dataBase)},
+		);
 	return {
 		...profile,
-		voiceFx: {
-			...profile.voiceFx,
-			vst3Slots: profile.voiceFx.vst3Slots.map((slot) =>
-				isBuiltinSlot(slot) ? {...slot, path: ''} : {...slot, path: fromPortableRelative(slot.path, dataBase)},
-			),
-		},
-		masterInserts: (profile.masterInserts ?? []).map((slot) =>
-			isBuiltinSlot(slot) ? {...slot, path: ''} : {...slot, path: fromPortableRelative(slot.path, dataBase)},
+		voiceFx: {...profile.voiceFx, vst3Slots: mapSlots(profile.voiceFx.vst3Slots)},
+		strips: profile.strips.map((strip) =>
+			strip.inserts == null ? strip : {...strip, inserts: mapSlots(strip.inserts)},
 		),
+		buses: profile.buses.map((bus) =>
+			bus.inserts == null ? bus : {...bus, inserts: mapSlots(bus.inserts)},
+		),
+		masterInserts: mapSlots(profile.masterInserts ?? []),
 	};
 }
 
