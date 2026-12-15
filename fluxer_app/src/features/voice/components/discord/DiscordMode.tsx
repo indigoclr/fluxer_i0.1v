@@ -157,6 +157,10 @@ interface DiscordBotStateInfo {
 	receivedPackets?: number;
 	decodedPackets?: number;
 	decodeErrors?: number;
+	receivedLostPackets?: number;
+	receivedReorderedPackets?: number;
+	receivedLatePackets?: number;
+	receivedPlcFrames?: number;
 	receivePeakDb?: number;
 	connectionStatus?: string;
 	rejoinAttempts?: number;
@@ -1719,7 +1723,7 @@ function DiscordModeScreen() {
 							<h3 className={styles.cardTitle}>ボイス</h3>
 							<p className={styles.note} role="status">
 								{bot?.voiceStatus === 'connecting' ? 'ボイス接続中…' : bot?.voiceStatus === 'ready' && bot?.voiceChannelId ? `参加中: ${joinedVoiceName}` : bot?.voiceStatus === 'disconnected' ? 'ボイス切断（再接続中）' : selVoice ? `選択中: ${voiceName}（未参加）` : '上のボイス選択から選んでください'} ／ Mix送信: {bot?.sending ? '中' : '停止'} ／ 受信:{' '}
-								{bot?.receiving ? `中（${bot.receivedPackets ?? 0} pkt／復号${bot.decodedPackets ?? 0}／エラー${bot.decodeErrors ?? 0}／ピーク${bot.receivePeakDb ?? -120}dB／再生${bot.receivedPcmBytes ?? 0} bytes）` : '停止'} ／ 送信PCM: {bot?.sentPcmBytes ?? 0} bytes（{bot?.sentFrames ?? 0} frame／ピーク{bot?.sendPeakDb ?? -120}dB／破棄{bot?.droppedSendBytes ?? 0} bytes）{bot?.playerStatus ? ` ／ プレイヤー: ${bot.playerStatus}` : ''}{bot?.connectionStatus ? ` ／ 接続: ${bot.connectionStatus}（再接続${bot.rejoinAttempts ?? 0}）` : ''}{bot?.botServerMute || bot?.botSelfMute ? ' ／ Botミュート中' : ''}{bot?.botServerDeaf || bot?.botSelfDeaf ? ' ／ Botスピーカーミュート中' : ''}
+								{bot?.receiving ? `中（${bot.receivedPackets ?? 0} pkt／復号${bot.decodedPackets ?? 0}／欠落${bot.receivedLostPackets ?? 0}（PLC${bot.receivedPlcFrames ?? 0}）／並替${bot.receivedReorderedPackets ?? 0}／遅延破棄${bot.receivedLatePackets ?? 0}／エラー${bot.decodeErrors ?? 0}／ピーク${bot.receivePeakDb ?? -120}dB／再生${bot.receivedPcmBytes ?? 0} bytes）` : '停止'} ／ 送信PCM: {bot?.sentPcmBytes ?? 0} bytes（{bot?.sentFrames ?? 0} frame／ピーク{bot?.sendPeakDb ?? -120}dB／破棄{bot?.droppedSendBytes ?? 0} bytes）{bot?.playerStatus ? ` ／ プレイヤー: ${bot.playerStatus}` : ''}{bot?.connectionStatus ? ` ／ 接続: ${bot.connectionStatus}（再接続${bot.rejoinAttempts ?? 0}）` : ''}{bot?.botServerMute || bot?.botSelfMute ? ' ／ Botミュート中' : ''}{bot?.botServerDeaf || bot?.botSelfDeaf ? ' ／ Botスピーカーミュート中' : ''}
 							</p>
 							{bot?.voiceError ? <p className={styles.error} role="alert" data-flx="discord.mode.voice-error">{bot.voiceError}</p> : null}
 						</section>
