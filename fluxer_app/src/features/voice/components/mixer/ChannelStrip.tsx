@@ -98,6 +98,7 @@ import {
 	minimalMixerProfileView,
 	selectMinimalMixer,
 } from '@app/features/voice/components/mixer/MinimalMixer';
+import {canonicalAudioShareOutputKind} from '@app/features/voice/components/mixer/AudioShareOutput';
 import {clsx} from 'clsx';
 import type {
 	KeyboardEvent as ReactKeyboardEvent,
@@ -1129,6 +1130,9 @@ export interface MixerInsertSlot {
 	title?: string;
 	/** Fault reason: slot face shows ! and the track is silent. */
 	faultReason?: string;
+	/** External VST3 loading/reloading: slot face shows 読込中
+	 * (distinct from fault !); the track is silent, not dry. */
+	loading?: boolean;
 	/** Small badge text, e.g. 内蔵 for built-in inserts. */
 	badge?: string;
 	gr?: BuiltinLive;
@@ -2525,6 +2529,9 @@ export function ChannelStrip(props: ChannelStripProps) {
 									{insert.faultReason != null && (
 										<span className={styles.warningBadge} role="img" aria-label={`故障: ${insert.faultReason}`} title={insert.faultReason} data-flx="voice.mixer.strip.slot-fault">!</span>
 									)}
+									{insert.loading === true && insert.faultReason == null && (
+										<span className={styles.slotState} role="status" aria-label="プラグイン読込中（このトラックは無音）" title="プラグイン読込中（このトラックは無音）" data-flx="voice.mixer.strip.slot-loading">読込中…</span>
+									)}
 									{insert.badge != null && (
 										<span className={styles.slotState} data-flx="voice.mixer.strip.slot-badge">{insert.badge}</span>
 									)}
@@ -3541,14 +3548,25 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 							);
 							return fault == null ? undefined : (fault.reason ?? 'プラグイン故障（このトラックは無音）');
 						})(),
+						loading:
+							slot.enabled &&
+							!slot.bypassed &&
+							slot.builtinKind == null &&
+							(props.latency?.pluginSlots ?? []).some(
+								(entry) => entry.slotId === slot.id && entry.loading === true && !entry.failed,
+							),
 						gr: levels?.builtinGr?.find((entry) => entry.slotId === slot.id),
 						title: (() => {
-							const fault = (props.latency?.pluginSlots ?? []).find(
-								(entry) => entry.slotId === slot.id && entry.failed,
+							const entry = (props.latency?.pluginSlots ?? []).find(
+								(candidate) => candidate.slotId === slot.id,
 							);
-							return fault != null && slot.enabled && !slot.bypassed
-								? `${slot.name}: ${fault.reason ?? 'プラグイン故障（このトラックは無音）'}`
-								: slot.name;
+							if (entry?.failed && slot.enabled && !slot.bypassed) {
+								return `${slot.name}: ${entry.reason ?? 'プラグイン故障（このトラックは無音）'}`;
+							}
+							if (entry?.loading === true && slot.enabled && !slot.bypassed) {
+								return `${slot.name}: 読込中（このトラックは無音）`;
+							}
+							return slot.name;
 						})(),
 						onToggle: () =>
 							edit((draft) => {
@@ -3780,9 +3798,13 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 					extra.enabled = false;
 				}
 				if (target == null) {
+					// Keep exactly one disabled main (extras were
+					// demoted above): no main at all would let
+					// profile migration re-flag a legacy/default
+					// route as the main on save.
 					if (main) {
-						main.mainOutput = false;
 						main.enabled = false;
+						main.muted = true;
 					}
 					continue;
 				}
@@ -4115,14 +4137,22 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 								: `process-loopback:process:${source.targetProcessId}:${source.targetProcessName ?? ''}`;
 						currentLabel = found?.name ?? source.targetProcessName ?? `PID ${source.targetProcessId}`;
 					} else if (source?.deviceId != null && source.deviceId !== '') {
+						// Canonical group, same as capture opening: a
+						// legacy group-less 'wasapi-loopback' render
+						// selection displays under ② even before the
+						// enumeration lists it, and a capture-endpoint
+						// loopback name displays under ①.
+						const group = canonicalAudioShareOutputKind({
+							group: source.inputGroup,
+							inputKind: source.inputKind,
+							targetProcessId: source.targetProcessId,
+							name: source.name,
+							deviceName: source.deviceName,
+						}).group;
 						const found =
 							inputs.find(
-								(input) => input.id === source.deviceId && input.group === source.inputGroup,
+								(input) => input.id === source.deviceId && input.group === group,
 							) ?? inputs.find((input) => input.id === source.deviceId);
-						const group =
-							source.inputGroup === 'render-loopback' || source.inputGroup === 'process-loopback'
-								? source.inputGroup
-								: (found?.group ?? 'capture');
 						currentValue = `${group}:${source.deviceId}`;
 						currentLabel = found?.name ?? source.deviceName ?? source.deviceId;
 					}
@@ -4237,7 +4267,7 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 							// mute is this strip's M button. Assignment
 							// is kept, saved gain untouched.
 							...(routingVisible && !isVoice && minimal != null && additionalSelfCaptures(minimal)
-								? [`フィードバック循環: 出力ループバック → ${name} → ${minimal.additionalOutput === 'bus' ? `${minimal.bus.name} → ` : ''}Master OUT → 自再生。割当は保持され実効ゲイン上限 ${FEEDBACK_LOOP_GAIN_CAP_DB}dB。Mボタンでワンクリックミュート`]
+								? [`フィードバック循環: 出力ループバック → ${name} → ${minimal.additionalOutput === 'bus' ? `${minimal.bus.name} → ` : ''}Master OUT → 自再生。割当は保持され実効ゲイン上限 ${FEEDBACK_LOOP_GAIN_CAP_DB}dB（外部VST3内部ゲイン含む・実測制限）。Mボタンでワンクリックミュート`]
 								: []),
 						]}
 						showSends={routingVisible && isVoice}
