@@ -362,7 +362,8 @@ export function ensureMinimalMixerEntities(draft: MixerProfileLike): MinimalMixe
 export function additionalSelfCaptures(selection: MinimalMixerSelection): boolean {
 	const source = selection.additionalSource;
 	const renderLoopback =
-		source.inputKind === 'wasapi-loopback' || source.inputGroup === 'render-loopback';
+		source.inputGroup === 'render-loopback' ||
+		(source.inputGroup !== 'capture' && source.inputKind === 'wasapi-loopback');
 	return (
 		renderLoopback &&
 		source.enabled &&
