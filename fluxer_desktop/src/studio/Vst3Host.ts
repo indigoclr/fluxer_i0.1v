@@ -215,8 +215,10 @@ export function standardVst3Folders(
 		}
 		case 'darwin':
 			return ['/Library/Audio/Plug-Ins/VST3', '/Applications/Waves'];
-		default:
-			return ['/usr/lib/vst3', '/usr/local/lib/vst3', `${process.env.HOME ?? ''}/.vst3`];
+		default: {
+			const home = env.HOME?.trim();
+			return ['/usr/lib/vst3', '/usr/local/lib/vst3', ...(home ? [`${home}/.vst3`] : [])];
+		}
 	}
 }
 
@@ -226,6 +228,7 @@ export function standardVst3Folders(
 export async function scanVst3FoldersAsync(
 	folders: ReadonlyArray<string>,
 	maxDepth = 3,
+	platform: NodeJS.Platform = process.platform,
 ): Promise<Array<DiscoveredPlugin>> {
 	const found: Array<DiscoveredPlugin> = [];
 	const seen = new Set<string>();
@@ -238,9 +241,15 @@ export async function scanVst3FoldersAsync(
 		}
 		for (const entry of entries) {
 			const full = path.join(dir, entry.name);
-			if (entry.name.toLowerCase().endsWith('.vst3')) {
+			// Linux modules are .vst3 bundles (Contents/<arch>/*.so)
+			// or plain .so files; the engine loads both. Discovering
+			// only *.vst3 made plain-.so plug-ins invisible on Linux.
+			const lowerName = entry.name.toLowerCase();
+			const isModule =
+				lowerName.endsWith('.vst3') || (platform === 'linux' && lowerName.endsWith('.so') && !entry.isDirectory());
+			if (isModule) {
 				const base: DiscoveredPlugin = {
-					name: entry.name.replace(/\.vst3$/iu, ''),
+					name: entry.name.replace(/\.(?:vst3|so)$/iu, ''),
 					path: full,
 					classId: null,
 				};
@@ -388,7 +397,11 @@ export function vst3ModuleFingerprint(modulePath: string): Vst3ModuleFingerprint
 				continue;
 			}
 			for (const entry of entries) {
-				if (!entry.toLowerCase().endsWith('.vst3')) continue;
+				// Bundle inner binary: *.vst3 on Windows/macOS,
+				// *.so under Contents/<arch> on Linux. Missing the
+				// .so left the fingerprint unchanged across updates.
+				const lowerEntry = entry.toLowerCase();
+				if (!lowerEntry.endsWith('.vst3') && !lowerEntry.endsWith('.so')) continue;
 				const inner = fs.statSync(path.join(dir, entry));
 				size += inner.size;
 				mtimeMs = Math.max(mtimeMs, Math.round(inner.mtimeMs));
