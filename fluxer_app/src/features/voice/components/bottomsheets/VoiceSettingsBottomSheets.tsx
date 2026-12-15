@@ -23,6 +23,7 @@ import MediaEngine, {useMediaEngineVersion} from '@app/features/voice/engine/Med
 import VoiceCallLayout from '@app/features/voice/state/VoiceCallLayout';
 import VoiceSettings from '@app/features/voice/state/VoiceSettings';
 import {isStandardInputVolumeUiVisible} from '@app/features/voice/studio/StudioSendPolicy';
+import {useFixedTrackInputVolume} from '@app/features/voice/studio/FixedInputVolume';
 import {
 	getVoiceDeafenedByModeratorsStatusLabel,
 	getVoiceVideoSettingsLabel,
@@ -75,6 +76,7 @@ export const VoiceAudioSettingsBottomSheet: React.FC<VoiceAudioSettingsBottomShe
 		const {i18n} = useLingui();
 		useMediaEngineVersion();
 		const voiceSettings = VoiceSettings;
+		const fixedInputVolume = useFixedTrackInputVolume();
 		const voiceState = MediaEngine.getCurrentUserVoiceState();
 		const isGuildDeafened = voiceState?.deaf ?? false;
 		const isDeafened = (voiceState?.self_deaf ?? false) || isGuildDeafened;
@@ -152,15 +154,15 @@ export const VoiceAudioSettingsBottomSheet: React.FC<VoiceAudioSettingsBottomShe
 			items: deviceItems,
 		});
 		const volumeItems = [
-			...(isStandardInputVolumeUiVisible()
+			...(isStandardInputVolumeUiVisible() && fixedInputVolume.sliderPercent != null
 				? [
 						{
 							label: i18n._(VOICE_INPUT_VOLUME_DESCRIPTOR),
-				value: voiceSettings.inputVolume,
+				value: fixedInputVolume.sliderPercent,
 				minValue: 0,
 				maxValue: VOICE_VOLUME_MAX_PERCENT,
 				onChange: (value: number) => {
-					VoiceSettingsCommands.update({inputVolume: value});
+					fixedInputVolume.setSliderPercent(value);
 				},
 				onFormat: (value: number) => formatRoundedPercentage(getFormattingLocale(), value),
 							factoryDefaultValue: 100,
