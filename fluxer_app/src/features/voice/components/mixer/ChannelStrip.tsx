@@ -104,6 +104,7 @@ import {
 import {
 	additionalSelfCaptures,
 	ensureMinimalMixerEntities,
+	fixedSendAudible,
 	selectedInputWarning,
 	minimalMixerProfileView,
 	selectMinimalMixer,
@@ -4354,9 +4355,7 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 							...(routingVisible && ioInputNote != null ? [ioInputNote] : []),
 							// Fixed send audible: Master-direct and
 							// Bus-routed copies intentionally sum.
-							...(routingVisible && isVoice && minimal != null &&
-							minimal.fixedSend.enabled && minimal.fixedSend.muted !== true &&
-							minimal.fixedSend.gainDb > -60
+							...(routingVisible && isVoice && minimal != null && fixedSendAudible(minimal)
 								? [`${minimal.bus.name}センド有効: Master直行と${minimal.bus.name}経由の音が重なります（センド初期は無音）`]
 								: []),
 							// Render-loopback self-capture feedback:
@@ -4452,7 +4451,7 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 				// additional track when its output is Bus; shown
 				// as a summary, edited on those strips only.
 				const busInputNames: Array<string> = [];
-				if (minimal != null && minimal.fixedSend.enabled && minimal.fixedSend.muted !== true && minimal.fixedSend.gainDb > -60) {
+				if (minimal != null && fixedSendAudible(minimal)) {
 					busInputNames.push(`${minimal.fixedSource.name}センド`);
 				}
 				if (minimal?.additionalOutput === 'bus') busInputNames.push(minimal.additionalSource.name);
