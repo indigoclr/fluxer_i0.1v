@@ -279,8 +279,9 @@ export function getGnomeHoldWarning(i18n: I18n, action: string): string {
 function getPortalActions(): Array<{action: string; label: string; triggerDescription: string | null}> {
 	return Keybind.getDefaults()
 		// Same display scope as the keybinds tab: actions that are
-		// not usable/displayed there (e.g. priority PTT, fixed-order
-		// track move) are not offered as system-wide shortcuts.
+		// not usable/displayed there (e.g. fixed-order track move)
+		// are not offered as system-wide shortcuts. The extra PTT
+		// (voice_push_to_talk_priority) is a plain PTT and is offered.
 		.filter((config) => config.allowGlobal && isKeybindActionVisible(config.action))
 		.map((config) => ({
 			action: config.action,
