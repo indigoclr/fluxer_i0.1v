@@ -30,8 +30,8 @@
 #![cfg(windows)]
 
 use crate::capture::{
-    emit_capture_recovered, CaptureHealthAnnouncer, CaptureKind, EventSink, Ring,
-    CAPTURE_RING_TARGET_FRAMES, CAPTURE_RING_TRIM_FRAMES,
+    emit_capture_recovered, CaptureActivity, CaptureHealthAnnouncer, CaptureKind, EventSink,
+    Ring, CAPTURE_RING_TARGET_FRAMES, CAPTURE_RING_TRIM_FRAMES,
 };
 use crate::config::ProcessInfo;
 use crate::dsp::{DriftController, Resampler};
@@ -476,9 +476,17 @@ pub fn run_capture(
     let mut health = CaptureHealthAnnouncer::new();
     while !stop.load(Ordering::SeqCst) {
         let started = std::time::Instant::now();
+        // Opening until the first packet: the stall tracker's
+        // start grace bounds a wedged open. A failure below
+        // switches to Retrying (named classified error +
+        // capped backoff), which freezes that deadline so a
+        // legitimate device-invalidation / exclusive-mode
+        // re-open never faults as a generic stall.
+        ring.set_activity(CaptureActivity::Opening);
         match capture_once(&kind, &ring, &stop, &events, source_name, &mut last_error_message, &mut health) {
             Ok(()) => break, // stopped cleanly
             Err(error) => {
+                ring.set_activity(CaptureActivity::Retrying);
                 health.on_error();
                 if stop.load(Ordering::SeqCst) {
                     break;
@@ -594,6 +602,7 @@ fn capture_once(
                         // fixed track stayed explicit no-send
                         // while the new device delivered audio.
                         last_error_message.clear();
+                        ring.set_activity(CaptureActivity::Running);
                         if health.on_healthy() {
                             emit_capture_recovered(events, source_name);
                         }
