@@ -29,6 +29,7 @@ import {
 	recordStudioWorkletStats,
 } from '@app/features/voice/studio/LatencyDiagnostics';
 import {isStudioMixerUiVisible} from '@app/features/voice/studio/StudioSendPolicy';
+import {boostedVoiceVolumePercentToTrackVolume} from '@app/features/voice/utils/VoiceVolumeUtils';
 import {studioRingWorkletSource} from '@app/features/voice/studio/StudioWorkletSource';
 
 /** Master OUT bus: local Monitor playback listens to it itself. */
@@ -65,6 +66,10 @@ interface Player {
 	sinkId: string;
 	context: AudioContext;
 	node: AudioWorkletNode;
+	/** Standard output volume + speaker-mute (deafen) gain: Discord
+	 * receive and Monitor follow the same controls as Fluxer
+	 * receive, so the displayed volume/deafen state is real. */
+	outputGain: GainNode;
 	element: HTMLAudioElement | null;
 	elementDestination: MediaStreamAudioDestinationNode | null;
 	lastFrameAt: number;
@@ -101,6 +106,25 @@ async function selectedOutputDeviceId(): Promise<string> {
 	}
 }
 
+/** Gain for local playback: standard output volume, zero while
+ * speaker-muted (deafened). Same conversion as Fluxer receive /
+ * mic-test return (boostedVoiceVolumePercentToTrackVolume). */
+export function localPlaybackGain(outputVolumePercent: number, deafened: boolean): number {
+	return deafened ? 0 : boostedVoiceVolumePercentToTrackVolume(outputVolumePercent);
+}
+
+async function currentLocalPlaybackGain(): Promise<number> {
+	try {
+		const [{default: VoiceSettings}, {default: LocalVoiceState}] = await Promise.all([
+			import('@app/features/voice/state/VoiceSettings'),
+			import('@app/features/voice/state/LocalVoiceState'),
+		]);
+		return localPlaybackGain(VoiceSettings.getOutputVolume(), LocalVoiceState.getSelfDeaf());
+	} catch {
+		return 1;
+	}
+}
+
 async function startPlayer(bus: number): Promise<void> {
 	const sinkId = await selectedOutputDeviceId();
 	const context = new AudioContext({sampleRate: 48000, latencyHint: 'interactive'});
@@ -124,6 +148,9 @@ async function startPlayer(bus: number): Promise<void> {
 				jitterBufferMs: bus === DISCORD_RECEIVE_BUS ? DISCORD_RECEIVE_JITTER_MS : 0,
 			},
 		});
+		const outputGain = context.createGain();
+		outputGain.gain.value = await currentLocalPlaybackGain();
+		node.connect(outputGain);
 		const path = bus === DISCORD_RECEIVE_BUS ? 'discord-receive' : 'local-monitor';
 		node.port.onmessage = (event) => recordStudioWorkletStats(path, event.data);
 		recordStudioContextLatency(path, context);
@@ -150,17 +177,18 @@ async function startPlayer(bus: number): Promise<void> {
 				element.srcObject = elementDestination.stream;
 				if (typeof element.setSinkId !== 'function') throw new Error('setSinkId unavailable');
 				await element.setSinkId(sinkId);
-				node.connect(elementDestination);
+				outputGain.connect(elementDestination);
 				await element.play();
 				routed = true;
 			}
 		}
-		if (!routed) node.connect(context.destination);
+		if (!routed) outputGain.connect(context.destination);
 		if (context.state === 'suspended') await context.resume().catch(() => undefined);
 		const current: Player = {
 			sinkId,
 			context,
 			node,
+			outputGain,
 			element,
 			elementDestination,
 			lastFrameAt: Date.now(),
@@ -173,6 +201,11 @@ async function startPlayer(bus: number): Promise<void> {
 					if (busState(bus).player === current && nextSinkId !== current.sinkId) {
 						stopPlayer(bus);
 					}
+				}).catch(() => undefined);
+				// Output volume / deafen changes apply within a
+				// second, without restarting the player.
+				void currentLocalPlaybackGain().then((gain) => {
+					if (busState(bus).player === current) current.outputGain.gain.value = gain;
 				}).catch(() => undefined);
 				// Discord receive pauses between utterances: tearing
 				// the context/worklet down after 3 s of silence made
@@ -214,6 +247,7 @@ function stopPlayer(bus: number): void {
 	if (current == null) return;
 	clearInterval(current.stopTimer);
 	current.node.disconnect();
+	current.outputGain.disconnect();
 	if (current.element != null) {
 		current.element.pause();
 		current.element.srcObject = null;
