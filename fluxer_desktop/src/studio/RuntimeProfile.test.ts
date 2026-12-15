@@ -36,7 +36,7 @@ function pollutedProfile(): StudioProfile {
 				gainDb: 6,
 				muted: false,
 				solo: true,
-				pan: 0,
+				pan: 0.75,
 				preampPercent: 398,
 				inserts: [
 					{
@@ -54,6 +54,7 @@ function pollutedProfile(): StudioProfile {
 		buses: [
 			{
 				...base.buses[0]!,
+				pan: -0.5,
 				inserts: [
 					{
 						id: 'bus-slot',
@@ -218,6 +219,10 @@ describe('Gate 2 runtime profile projection', () => {
 		expect(runtime.buses.map((bus) => bus.id)).toEqual(['bus-1']);
 		// Additional stereo preserved with dual pan.
 		expect(runtime.strips[1]).toMatchObject({gainDb: 6, panLeft: -1, panRight: 1});
+		// Legacy single pan is hidden balance: neutralized in
+		// projection, preserved in the saved profile.
+		expect(runtime.strips[1]?.pan).toBe(0);
+		expect(runtime.buses[0]?.pan).toBe(0);
 		expect(runtime.routes.map((route) => `${route.fromId}->${route.toId}`)).toEqual([
 			'voice-mic->master-in',
 			'voice-mic->bus-1',
