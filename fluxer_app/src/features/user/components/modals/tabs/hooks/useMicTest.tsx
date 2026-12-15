@@ -10,6 +10,8 @@ import {
 } from '@app/features/user/components/modals/tabs/hooks/StandardMicTestMonitor';
 import {startFinalOutputMonitor, type FinalOutputMonitor} from '@app/features/user/components/modals/tabs/hooks/StudioFinalOutputMonitor';
 import {VOICE_SEND_GATE} from '@app/features/voice/studio/StudioSendPolicy';
+import {ensureFixedTrackInputVolumeMigrated} from '@app/features/voice/studio/FixedInputVolume';
+import {getStandardMicSyncState, verifyStandardMicSync} from '@app/features/voice/studio/MicDeviceSync';
 import {boostedVoiceVolumePercentToTrackVolume} from '@app/features/voice/utils/VoiceVolumeUtils';
 import {observeDocumentDynamicDisplay} from '@app/features/voice/studio/DynamicDisplayVisibility';
 import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
@@ -143,6 +145,16 @@ export const useMicTest = (settings: MicTestSettings) => {
 				default: {
 					const exhaustive: never = nativeResult;
 					return exhaustive;
+				}
+			}
+			if (VOICE_SEND_GATE >= 1) {
+				await ensureFixedTrackInputVolumeMigrated().catch(() => null);
+				await verifyStandardMicSync().catch(() => getStandardMicSyncState());
+				if (!isCurrent()) return;
+				if (getStandardMicSyncState().unresolved) {
+					logger.warn('Mic test: standard input device unresolved; Master OUT unavailable');
+					setSendUnavailable(true);
+					return;
 				}
 			}
 			const finalMonitor =
