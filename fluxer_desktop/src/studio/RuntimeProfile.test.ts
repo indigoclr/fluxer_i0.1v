@@ -337,3 +337,25 @@ describe('Gate 3 runtime profile projection', () => {
 		expect(runtime.settings.mixerFrozenInsertEnabled).toBeNull();
 	});
 });
+
+describe('Gate 4 runtime profile projection', () => {
+	it('keeps the Gate 3 minimal graph and returns only the displayed Discord send gain', () => {
+		const saved = pollutedProfile();
+		const runtime = projectRuntimeProfile(saved, 4);
+		// Same minimal configuration as Gate 3: Discord send does
+		// not resurrect hidden tracks/buses/routes or Master inserts.
+		expect(runtime.sources.map((source) => source.id)).toEqual(['voice-mic', 'input-1']);
+		expect(runtime.buses.map((bus) => bus.id)).toEqual(['bus-1']);
+		expect(runtime.voiceFx.vst3Slots.map((slot) => slot.id)).toEqual(['voice-slot']);
+		expect(runtime.masterInserts).toEqual([]);
+		expect(runtime.settings.masterGainDb).toBe(0);
+		expect(runtime.settings.masterMuted).toBe(false);
+		// Saved +24 dB is clamped to the displayed UI range.
+		expect(runtime.discord.gainDb).toBe(12);
+		// Direct audio share settings survive for the Discord tap.
+		expect(runtime.settings.audioShareEnabled).toBe(true);
+		// Saved profile untouched.
+		expect(saved.discord.gainDb).toBe(24);
+		expect(saved.buses).toHaveLength(2);
+	});
+});
