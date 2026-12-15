@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import {describe,expect,it} from 'vitest';
-import {SwrCache} from '@electron/studio/DiscordCache';
+import {discordRateLimitInfo,exponentialBackoffMs,SerializedLoadGate,SwrCache} from '@electron/studio/DiscordCache';
 describe('SwrCache',()=>{
  it('dedupes and serves stale instantly',async()=>{
   let now=0;const cache=new SwrCache<number>(()=>now);let loads=0;
@@ -21,6 +21,33 @@ describe('SwrCache generation + failure TTL',()=>{
   expect(await pending).toBe('pre-send');
   expect(cache.peek('messages:1:50')).toBeUndefined();
   expect(await cache.get('messages:1:50',10000,async()=>'post-send')).toBe('post-send');
+ });
+ it('slow detached load landing after a newer entry does not overwrite it',async()=>{
+  const cache=new SwrCache<string>(()=>0);
+  let resolveOld:(v:string)=>void=()=>undefined;
+  const old=cache.get('messages:1:20',10000,()=>new Promise<string>((r)=>{resolveOld=r;}));
+  // Force/explicit refresh invalidates and lands first.
+  cache.invalidate('messages:1:');
+  expect(await cache.get('messages:1:20',10000,async()=>'newer')).toBe('newer');
+  expect(cache.peek('messages:1:20')).toBe('newer');
+  // The older detached load is still running; its generation row
+  // must survive until it settles or it would pass as generation 0
+  // and store pre-refresh data over the newer entry.
+  resolveOld('pre-refresh');
+  expect(await old).toBe('pre-refresh');
+  expect(cache.peek('messages:1:20')).toBe('newer');
+  expect(cache.generationCount).toBe(0);
+ });
+ it('slow detached load after expire does not overwrite the refreshed entry',async()=>{
+  const cache=new SwrCache<string>(()=>0);
+  let resolveOld:(v:string)=>void=()=>undefined;
+  const old=cache.get('messages:2:20',10000,()=>new Promise<string>((r)=>{resolveOld=r;}));
+  cache.expire('messages:2:');
+  expect(await cache.get('messages:2:20',10000,async()=>'refreshed')).toBe('refreshed');
+  resolveOld('stale');
+  expect(await old).toBe('stale');
+  expect(cache.peek('messages:2:20')).toBe('refreshed');
+  expect(cache.generationCount).toBe(0);
  });
  it('failure results expire after the short failure TTL',async()=>{
   let now=0;const cache=new SwrCache<{ok:boolean}>(()=>now);let loads=0;
@@ -97,5 +124,404 @@ describe('SwrCache pinned keys (selected/voice/unread)',()=>{
   expect(cache.peek('messages:unread-ch:20')).toBe(1);
   // Cap exceeded only by pins + newest entry.
   expect(cache.size).toBeLessThanOrEqual(4);
+ });
+});
+
+describe('SerializedLoadGate (history zombie / poll-storm guard)',()=>{
+ type R={ok:boolean;error?:string;transientFailure?:boolean};
+ const gate=(over:Partial<ConstructorParameters<typeof SerializedLoadGate<R>>[0]>={})=>new SerializedLoadGate<R>({
+  waiterTimeoutMs:20,totalDeadlineMs:5000,abandonMs:60,maxZombies:2,backoffBaseMs:30,backoffMaxMs:90,
+  isTransientFailure:(d)=>d.transientFailure===true,
+  onTimeout:()=>({ok:false,error:'timeout',transientFailure:true}),
+  onBusy:()=>({ok:false,error:'busy',transientFailure:true}),
+  onAbandoned:()=>({ok:false,error:'abandoned'}),
+  ...over,
+ });
+ const deferred=()=>{let resolve:(v:R)=>void=()=>undefined;const promise=new Promise<R>((r)=>{resolve=r;});return{promise,resolve};};
+ const sleep=(ms:number)=>new Promise((r)=>setTimeout(r,ms));
+ it('backoff delay doubles to the cap and is zero without failures',()=>{
+  expect(exponentialBackoffMs(0,5000,30000)).toBe(0);
+  expect(exponentialBackoffMs(1,5000,30000)).toBe(5000);
+  expect(exponentialBackoffMs(2,5000,30000)).toBe(10000);
+  expect(exponentialBackoffMs(3,5000,30000)).toBe(20000);
+  expect(exponentialBackoffMs(9,5000,30000)).toBe(30000);
+ });
+ it('force behind a running load queues one coalesced trailing load, never parallel REST',async()=>{
+  const g=gate({waiterTimeoutMs:1000,abandonMs:5000});
+  const gates=[deferred(),deferred()];let calls=0;
+  const loader=()=>gates[calls++]!.promise;
+  const first=g.run('c1',true,loader);
+  const poll=g.run('c1',true,loader);
+  const activity=g.run('c1',true,loader);
+  const plain=g.run('c1',false,loader);
+  expect(calls).toBe(1);
+  gates[0]!.resolve({ok:true});
+  expect((await first).ok).toBe(true);
+  expect((await plain).ok).toBe(true);
+  expect(calls).toBe(2);
+  gates[1]!.resolve({ok:true});
+  expect((await poll).ok).toBe(true);
+  expect((await activity).ok).toBe(true);
+  expect(calls).toBe(2);
+  expect(g.isPending('c1')).toBe(false);
+ });
+ it('waiter timeout answers explicitly but holds the slot; abandon frees it as a counted zombie',async()=>{
+  const g=gate({waiterTimeoutMs:200,abandonMs:600});
+  const hung=deferred();const gates=[hung,deferred()];let calls=0;
+  const loader=()=>gates[calls++]!.promise;
+  const first=g.run('c1',true,loader);
+  const poll=g.run('c1',true,loader);
+  // Waiter timeout: explicit failure, but no parallel REST yet.
+  expect(await first).toMatchObject({ok:false,error:'timeout'});
+  expect(calls).toBe(1);
+  // Abandon deadline: trailing load starts, hung load is a zombie.
+  await sleep(450);
+  expect(calls).toBe(2);
+  expect(g.zombieCount).toBe(1);
+  gates[1]!.resolve({ok:true});
+  expect((await poll).ok).toBe(true);
+  // Late zombie result is discarded and uncounted on settle.
+  hung.resolve({ok:true});
+  await sleep(0);
+  expect(g.zombieCount).toBe(0);
+ });
+ it('zombie cap fails fast instead of issuing REST on top of hangs',async()=>{
+  const g=gate({maxZombies:1});
+  const hung=deferred();
+  const first=g.run('c1',true,()=>hung.promise);
+  expect((await first).error).toBe('timeout');
+  await sleep(80); // abandoned -> 1 zombie, slot freed
+  expect(g.zombieCount).toBe(1);
+  let calls=0;
+  const busy=await g.run('c2',true,async()=>{calls++;return{ok:true};});
+  expect(busy).toMatchObject({ok:false,error:'busy'});
+  expect(calls).toBe(0);
+  hung.resolve({ok:true});
+  await sleep(0);
+  expect(g.zombieCount).toBe(0);
+  expect((await g.run('c2',true,async()=>({ok:true}))).ok).toBe(true);
+ });
+ it('abandonAll drops queued loads, answers waiters explicitly, discards late results',async()=>{
+  const g=gate({waiterTimeoutMs:1000,abandonMs:5000});
+  const hung=deferred();let calls=0;
+  const loader=()=>{calls++;return hung.promise;};
+  const first=g.run('c1',true,loader);
+  const queued=g.run('c1',true,loader);
+  g.abandonAll();
+  expect(await first).toMatchObject({ok:false,error:'abandoned'});
+  expect(await queued).toMatchObject({ok:false,error:'abandoned'});
+  expect(calls).toBe(1); // queued load never issued
+  expect(g.zombieCount).toBe(1);
+  hung.resolve({ok:true});
+  await sleep(0);
+  expect(g.zombieCount).toBe(0);
+  expect(g.isPending('c1')).toBe(false);
+ });
+ it('transient failures back off the next actual start; local failures and success do not',async()=>{
+  const g=gate({waiterTimeoutMs:1000,abandonMs:5000});
+  let calls=0;
+  const failLoader=async():Promise<R>=>{calls++;return{ok:false,error:'429',transientFailure:true};};
+  expect((await g.run('c1',true,failLoader)).ok).toBe(false);
+  const started=Date.now();
+  const second=g.run('c1',true,failLoader);
+  await sleep(10);
+  expect(calls).toBe(1); // still backing off, no REST issued
+  expect((await second).ok).toBe(false);
+  expect(Date.now()-started).toBeGreaterThanOrEqual(25);
+  expect(calls).toBe(2);
+  // Deterministic local failure: next start is not delayed.
+  const local=async():Promise<R>=>({ok:false,error:'permission'});
+  expect((await g.run('c2',true,local)).ok).toBe(false);
+  const localStart=Date.now();
+  expect((await g.run('c2',true,local)).ok).toBe(false);
+  expect(Date.now()-localStart).toBeLessThan(25);
+ });
+ it('total deadline answers a waiter queued behind a hung load and drops its unissued trailing load',async()=>{
+  // Individual bounds are generous (waiter 1000, abandon 5000):
+  // only the total deadline can answer the queued waiter.
+  const g=gate({waiterTimeoutMs:1000,totalDeadlineMs:50,abandonMs:5000});
+  const hung=deferred();let calls=0;
+  const loader=()=>{calls++;return hung.promise;};
+  const first=g.run('c1',true,loader);
+  const queued=g.run('c1',true,loader);
+  expect(await queued).toMatchObject({ok:false,error:'timeout'});
+  expect(await first).toMatchObject({ok:false,error:'timeout'});
+  expect(calls).toBe(1); // trailing load dropped, never issued
+  // The hung load still holds its slot until it settles; its late
+  // success is discarded (waiters already answered), then the key
+  // is free and a fresh retry reaches Discord.
+  hung.resolve({ok:true});
+  await sleep(0);
+  expect(calls).toBe(1);
+  expect(g.isPending('c1')).toBe(false);
+  expect(g.zombieCount).toBe(0);
+  expect((await g.run('c1',true,async()=>({ok:true}))).ok).toBe(true);
+ });
+ it('total deadline answers a waiter queued in failure backoff; retry after the window succeeds',async()=>{
+  const g=gate({waiterTimeoutMs:1000,totalDeadlineMs:50,abandonMs:5000,backoffBaseMs:300,backoffMaxMs:300});
+  let calls=0;
+  const failLoader=async():Promise<R>=>{calls++;return{ok:false,error:'429',transientFailure:true};};
+  expect((await g.run('c1',true,failLoader)).ok).toBe(false);
+  // Queued behind a 200 ms backoff: the 50 ms total deadline
+  // answers explicitly instead of loading through the whole wait.
+  const queued=g.run('c1',true,async()=>{calls++;return{ok:true};});
+  expect(await queued).toMatchObject({ok:false,error:'timeout'});
+  expect(calls).toBe(1); // dropped before issuing REST
+  expect(g.isPending('c1')).toBe(false);
+  await sleep(340); // backoff window over
+  expect((await g.run('c1',true,async()=>({ok:true}))).ok).toBe(true);
+ });
+ it('one waiter expiring does not kill a later waiter; its slow success is still delivered',async()=>{
+  const g=gate({waiterTimeoutMs:1000,totalDeadlineMs:120,abandonMs:5000,backoffBaseMs:0,backoffMaxMs:0});
+  const gates=[deferred(),deferred()];let calls=0;
+  const loader=()=>gates[calls++]!.promise;
+  const first=g.run('c1',true,loader);
+  await sleep(60);
+  const queued=g.run('c1',true,loader); // total deadline at ~180 ms
+  expect(await first).toMatchObject({ok:false,error:'timeout'}); // expires at ~120 ms
+  gates[0]!.resolve({ok:true}); // slow success, discarded for first
+  await sleep(0);
+  expect(calls).toBe(2); // trailing load still runs for its waiter
+  gates[1]!.resolve({ok:true});
+  expect((await queued).ok).toBe(true);
+  expect(g.isPending('c1')).toBe(false);
+ });
+ it('explicit fetch bypasses failure backoff and wakes a pending quiet start',async()=>{
+  const g=gate({waiterTimeoutMs:1000,totalDeadlineMs:50,abandonMs:5000,backoffBaseMs:300,backoffMaxMs:300});
+  let calls=0;
+  const failLoader=async():Promise<R>=>{calls++;return{ok:false,error:'429',transientFailure:true};};
+  expect((await g.run('c1',true,failLoader)).ok).toBe(false);
+  // Quiet force queues in the 300 ms backoff (its 50 ms total
+  // deadline would drop it unissued, as before)...
+  const quiet=g.run('c1',true,async()=>{calls++;return{ok:true};});
+  await sleep(10);
+  expect(calls).toBe(1);
+  // ...but the explicit click coalesces into that trailing load,
+  // wakes it at once instead of waiting out the backoff, and the
+  // load actually issues and answers both waiters.
+  const started=Date.now();
+  const explicit=g.run('c1',true,async()=>{calls++;return{ok:true};},true);
+  expect((await explicit).ok).toBe(true);
+  expect((await quiet).ok).toBe(true);
+  expect(Date.now()-started).toBeLessThan(150);
+  expect(calls).toBe(2);
+  expect(g.isPending('c1')).toBe(false);
+ });
+ it('explicit fetch queued behind a hung load survives the total deadline and issues after abandonment',async()=>{
+  // Quiet total deadline 50 ms would drop the queued load
+  // unissued (see above); the explicit deadline covers abandon
+  // (120 ms) + waiter window, and backoff from the hung load's
+  // timeout does not delay its start either.
+  const g=gate({waiterTimeoutMs:1000,totalDeadlineMs:50,abandonMs:120,backoffBaseMs:300,backoffMaxMs:300});
+  const hung=deferred();let calls=0;
+  const first=g.run('c1',true,()=>{calls++;return hung.promise;});
+  const explicit=g.run('c1',true,async()=>{calls++;return{ok:true};},true);
+  expect(await first).toMatchObject({ok:false,error:'timeout'});
+  expect(calls).toBe(1); // still serialized behind the hung load
+  expect((await explicit).ok).toBe(true);
+  expect(calls).toBe(2); // issued after abandonment, not dropped
+  expect(g.zombieCount).toBe(1);
+  hung.resolve({ok:true});
+  await sleep(0);
+  expect(g.zombieCount).toBe(0);
+  expect(g.isPending('c1')).toBe(false);
+ });
+ it('explicit fetch after a transient failure starts at once, quiet still backs off',async()=>{
+  const g=gate({waiterTimeoutMs:1000,abandonMs:5000,backoffBaseMs:300,backoffMaxMs:300});
+  let calls=0;
+  const failLoader=async():Promise<R>=>{calls++;return{ok:false,error:'429',transientFailure:true};};
+  expect((await g.run('c1',true,failLoader)).ok).toBe(false);
+  const started=Date.now();
+  expect((await g.run('c1',true,async()=>{calls++;return{ok:true};},true)).ok).toBe(true);
+  expect(Date.now()-started).toBeLessThan(150);
+  expect(calls).toBe(2);
+ });
+});
+describe('SwrCache freshness proof (stale is never a new fetch)',()=>{
+ it('reports original landing time for fresh/stale cache and landing time for a load',async()=>{
+  let now=1000;const cache=new SwrCache<number>(()=>now);let loads=0;
+  const loader=async()=>{loads++;return loads;};
+  const landed=await cache.getWithFreshness('messages:c1:20',10000,loader);
+  expect(landed).toEqual({data:1,fetchedAt:1000,fromCache:false,stale:false});
+  now=5000;
+  const freshHit=await cache.getWithFreshness('messages:c1:20',10000,loader);
+  expect(freshHit).toEqual({data:1,fetchedAt:1000,fromCache:true,stale:false});
+  expect(loads).toBe(1);
+  now=20000;
+  const staleHit=await cache.getWithFreshness('messages:c1:20',10000,loader);
+  // Stale answer keeps the original fetch time, not now.
+  expect(staleHit).toEqual({data:1,fetchedAt:1000,fromCache:true,stale:true});
+  await new Promise((r)=>setTimeout(r,0));
+  expect(loads).toBe(2);
+  const refreshed=await cache.getWithFreshness('messages:c1:20',10000,loader);
+  expect(refreshed).toEqual({data:2,fetchedAt:20000,fromCache:true,stale:false});
+ });
+ it('expire() makes the fetch time unknown instead of inventing one',async()=>{
+  let now=1000;const cache=new SwrCache<number>(()=>now);
+  await cache.get('messages:c2:20',60000,async()=>1);
+  cache.expire('messages:c2:');
+  now=2000;
+  const stale=await cache.getWithFreshness('messages:c2:20',60000,async()=>2);
+  expect(stale).toEqual({data:1,fetchedAt:null,fromCache:true,stale:true});
+ });
+});
+describe('discordRateLimitInfo (429 retry_after shapes)',()=>{
+ it('parses discord.js, API body and header shapes',()=>{
+  expect(discordRateLimitInfo({name:'RateLimitError',timeToReset:2500,global:true}))
+   .toEqual({retryAfterMs:2500,global:true});
+  expect(discordRateLimitInfo({status:429,rawError:{retry_after:1.5}}))
+   .toEqual({retryAfterMs:1500,global:false});
+  expect(discordRateLimitInfo({status:429,headers:{'retry-after':'3'}}))
+   .toEqual({retryAfterMs:3000,global:false});
+  expect(discordRateLimitInfo({headers:new Headers({'x-ratelimit-reset-after':'0.25'})}))
+   .toEqual({retryAfterMs:250,global:false});
+  // Bare 429 still floors the wait; unrelated errors do not invent one.
+  expect(discordRateLimitInfo(new Error('429 Too Many Requests'))?.retryAfterMs).toBe(1000);
+  expect(discordRateLimitInfo(new Error('Missing Permissions'))).toBeNull();
+  expect(discordRateLimitInfo(null)).toBeNull();
+ });
+});
+describe('SerializedLoadGate 429 retry_after (explicit guarantee)',()=>{
+ type R={ok:boolean;error?:string;transientFailure?:boolean;retryAfterMs?:number};
+ const gate=(over:Partial<ConstructorParameters<typeof SerializedLoadGate<R>>[0]>={})=>new SerializedLoadGate<R>({
+  waiterTimeoutMs:1000,totalDeadlineMs:5000,abandonMs:5000,maxZombies:2,backoffBaseMs:30,backoffMaxMs:90,
+  isTransientFailure:(d)=>d.transientFailure===true,
+  retryAfterMs:(d)=>d.retryAfterMs,
+  maxRateLimitWaitMs:500,
+  onTimeout:()=>({ok:false,error:'timeout',transientFailure:true}),
+  onBusy:()=>({ok:false,error:'busy',transientFailure:true}),
+  onAbandoned:()=>({ok:false,error:'abandoned'}),
+  onRateLimited:(ms)=>({ok:false,error:`rate-limited:${ms}`,transientFailure:true,retryAfterMs:ms}),
+  ...over,
+ });
+ const sleep=(ms:number)=>new Promise((r)=>setTimeout(r,ms));
+ it('explicit fetch queues through retry_after instead of bypassing it like backoff',async()=>{
+  const g=gate();
+  let calls=0;
+  const limited=async():Promise<R>=>{calls++;return{ok:false,error:'429',transientFailure:true,retryAfterMs:120};};
+  expect((await g.run('c1',true,limited)).error).toBe('429');
+  const started=Date.now();
+  const explicit=g.run('c1',true,async()=>{calls++;return{ok:true};},true);
+  await sleep(30);
+  expect(calls).toBe(1); // not issued inside retry_after
+  expect((await explicit).ok).toBe(true);
+  expect(Date.now()-started).toBeGreaterThanOrEqual(100);
+  expect(calls).toBe(2);
+ });
+ it('retry_after beyond the bounded wait answers explicit rate-limit at once, never early or silent',async()=>{
+  const g=gate({maxRateLimitWaitMs:100});
+  let calls=0;
+  const limited=async():Promise<R>=>{calls++;return{ok:false,error:'429',transientFailure:true,retryAfterMs:60000};};
+  expect((await g.run('c1',true,limited)).error).toBe('429');
+  const started=Date.now();
+  const explicit=await g.run('c1',true,async()=>{calls++;return{ok:true};},true);
+  expect(explicit.ok).toBe(false);
+  expect(explicit.error).toMatch(/^rate-limited:/);
+  expect(explicit.retryAfterMs).toBeGreaterThan(59000);
+  expect(Date.now()-started).toBeLessThan(500); // answered, not loading
+  expect(calls).toBe(1); // never issued inside retry_after
+  expect(g.isPending('c1')).toBe(false); // no zombie/queued residue
+  // Quiet poll is bounded by its total deadline the same way.
+  const quiet=await g.run('c1',true,async()=>{calls++;return{ok:true};});
+  expect(quiet.error).toMatch(/^rate-limited:/);
+  expect(calls).toBe(1);
+ });
+ it('a zombie settling with a 429 still records the not-before in the same session',async()=>{
+  const g=gate({waiterTimeoutMs:20,abandonMs:40});
+  let resolveHung:(v:R)=>void=()=>undefined;
+  const hung=new Promise<R>((r)=>{resolveHung=r;});
+  const first=g.run('c1',true,()=>hung);
+  expect((await first).error).toBe('timeout');
+  await sleep(60); // abandoned as zombie, slot freed
+  expect(g.zombieCount).toBe(1);
+  resolveHung({ok:false,error:'429',transientFailure:true,retryAfterMs:120});
+  await sleep(0);
+  expect(g.zombieCount).toBe(0);
+  let calls=0;
+  const started=Date.now();
+  const explicit=g.run('c1',true,async()=>{calls++;return{ok:true};},true);
+  await sleep(30);
+  expect(calls).toBe(0); // zombie's retry_after honoured
+  expect((await explicit).ok).toBe(true);
+  expect(Date.now()-started).toBeGreaterThanOrEqual(100);
+ });
+ it('abandonAll clears the 429 wait and a late zombie cannot re-record it in the new session',async()=>{
+  const g=gate({waiterTimeoutMs:20,abandonMs:40});
+  let resolveHung:(v:R)=>void=()=>undefined;
+  const hung=new Promise<R>((r)=>{resolveHung=r;});
+  const first=g.run('c1',true,()=>hung);
+  expect((await first).error).toBe('timeout');
+  g.abandonAll();
+  resolveHung({ok:false,error:'429',transientFailure:true,retryAfterMs:60000});
+  await sleep(0);
+  const started=Date.now();
+  expect((await g.run('c1',true,async()=>({ok:true}),true)).ok).toBe(true);
+  expect(Date.now()-started).toBeLessThan(200);
+ });
+});
+
+describe('SerializedLoadGate explicit deadline wall-clock + combined 429 queue',()=>{
+ type R={ok:boolean;error?:string;transientFailure?:boolean;retryAfterMs?:number};
+ const sleep=(ms:number)=>new Promise((r)=>setTimeout(r,ms));
+ const makeGate=(over:Partial<ConstructorParameters<typeof SerializedLoadGate<R>>[0]>={})=>new SerializedLoadGate<R>({
+  waiterTimeoutMs:20,totalDeadlineMs:100,abandonMs:100,maxZombies:4,backoffBaseMs:30,backoffMaxMs:90,
+  isTransientFailure:(d)=>d.transientFailure===true,
+  retryAfterMs:(d)=>d.retryAfterMs,
+  maxRateLimitWaitMs:200,
+  onTimeout:()=>({ok:false,error:'timeout',transientFailure:true}),
+  onBusy:()=>({ok:false,error:'busy',transientFailure:true}),
+  onAbandoned:()=>({ok:false,error:'abandoned'}),
+  onRateLimited:(ms)=>({ok:false,error:`rate-limited:${ms}`,transientFailure:true,retryAfterMs:ms}),
+  ...over,
+ });
+ it('run() sweeps waiters past their wall-clock deadline even if timers were delayed',async()=>{
+  let now=0;
+  const g=makeGate({now:()=>now,waiterTimeoutMs:1000,abandonMs:5000});
+  let resolveHung:(v:R)=>void=()=>undefined;
+  const hung=new Promise<R>((r)=>{resolveHung=r;});
+  let calls=0;
+  const first=g.run('c1',true,()=>{calls++;return hung;});
+  const queued=g.run('c1',true,async()=>{calls++;return{ok:true};});
+  // Event loop blocked past both total deadlines (100ms): the
+  // next request must expire them synchronously instead of
+  // coalescing into the dead trailing load.
+  now=150;
+  const explicit=g.run('c1',true,async()=>{calls++;return{ok:true};},true);
+  expect((await first).error).toBe('timeout');
+  expect((await queued).error).toBe('timeout');
+  expect(calls).toBe(1); // dead trailing load dropped unissued
+  g.abandonAll();
+  expect((await explicit).error).toBe('abandoned');
+  resolveHung({ok:true});
+ });
+ it('hung abandonment plus a zombie-recorded 429 wait ends explicit in a named rate-limit answer, never issued early',async()=>{
+  const g=makeGate();
+  let resolveFirst:(v:R)=>void=()=>undefined;
+  let resolveSecond:(v:R)=>void=()=>undefined;
+  const firstHung=new Promise<R>((r)=>{resolveFirst=r;});
+  const secondHung=new Promise<R>((r)=>{resolveSecond=r;});
+  let explicitCalls=0;
+  const first=g.run('c1',true,()=>firstHung);
+  expect((await first).error).toBe('timeout'); // waiter window
+  await sleep(100); // abandonment: slot freed, zombie counted
+  expect(g.zombieCount).toBe(1);
+  const second=g.run('c1',true,()=>secondHung);
+  const explicit=g.run('c1',true,async()=>{explicitCalls++;return{ok:true};},true);
+  // The zombie settles with a 429 whose retry_after extends past
+  // the second load's abandonment + the explicit deadline
+  // (max(100,200)+20 from queueing): the explicit fetch must end
+  // by its deadline naming the remaining wait, not issue inside
+  // retry_after and not hang in loading.
+  resolveFirst({ok:false,error:'429',transientFailure:true,retryAfterMs:250});
+  const started=Date.now();
+  const answer=await explicit;
+  expect(answer.ok).toBe(false);
+  expect(answer.error).toMatch(/^rate-limited:/);
+  expect(answer.retryAfterMs).toBeGreaterThan(0);
+  expect(explicitCalls).toBe(0);
+  expect(Date.now()-started).toBeLessThan(600);
+  expect((await second).error).toBe('timeout');
+  resolveSecond({ok:true});
+  await sleep(0);
  });
 });
