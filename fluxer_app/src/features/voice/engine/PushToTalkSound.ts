@@ -17,6 +17,8 @@
  * cancels the pending tone instead of replaying it.
  */
 
+import {isSinkDeviceMissingError} from '@app/features/voice/utils/DeviceOptionModel';
+
 export type PushToTalkSoundKind = 'on' | 'off';
 
 export interface PushToTalkSoundSettings {
@@ -200,6 +202,18 @@ export class PushToTalkSoundPlayer {
 			const previousSinkId = this.lastAppliedSinkId;
 			this.lastAppliedSinkId = sinkId;
 			void sinkable.setSinkId(sinkId).catch((error) => {
+				if (isSinkDeviceMissingError(error) && sinkId !== '') {
+					// Stale selection: the tone follows the same
+					// effective sink as receive / Monitor — the
+					// default route, selection preserved — instead
+					// of staying on whatever sink applied last.
+					// lastAppliedSinkId '' makes the next tone
+					// retry the stored device, so a reconnect
+					// re-applies it by itself.
+					this.lastAppliedSinkId = '';
+					void sinkable.setSinkId('').catch((fallbackError) => this.deps.onError?.(fallbackError));
+					return;
+				}
 				this.lastAppliedSinkId = previousSinkId;
 				this.deps.onError?.(error);
 			});
@@ -221,7 +235,16 @@ export class PushToTalkSoundPlayer {
 			return;
 		}
 		if (this.element && typeof this.element.setSinkId === 'function') {
-			void this.element.setSinkId(sinkId).catch((error) => this.deps.onError?.(error));
+			void this.element.setSinkId(sinkId).catch((error) => {
+				if (isSinkDeviceMissingError(error)) {
+					// Stale selection: back to the default route
+					// (selection preserved; next tone retries the
+					// stored device after a reconnect).
+					this.applyOutputDevice(ctx, 'default');
+					return;
+				}
+				this.deps.onError?.(error);
+			});
 			return;
 		}
 		const destination = ctx.createMediaStreamDestination();
@@ -242,6 +265,13 @@ export class PushToTalkSoundPlayer {
 				element.pause();
 				element.srcObject = null;
 				destination.stream.getTracks().forEach((track) => track.stop());
+				if (isSinkDeviceMissingError(error)) {
+					// Output never left the default destination;
+					// forget the applied sink so the next tone
+					// retries the stored device after reconnect.
+					this.lastAppliedSinkId = '';
+					return;
+				}
 				this.deps.onError?.(error);
 			});
 	}
