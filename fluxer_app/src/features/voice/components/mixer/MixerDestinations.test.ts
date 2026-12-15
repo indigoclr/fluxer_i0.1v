@@ -3,21 +3,15 @@ import {describe, expect, it} from 'vitest';
 import {
 	decodeRouteDestination,
 	encodeRouteDestination,
-	MIXER_DESTINATION_CHOICES,
 	MIXER_MAIN_OUTPUT_CHOICES,
-	MIXER_SEND_CHOICES,
-	routeDestinationKnown,
 	routeDestinationLabel,
-	routeReachesMaster,
 	sameRouteDestination,
 } from './MixerDestinations';
 
 describe('mixer destinations (one Master OUT, Monitor is a playback switch)', () => {
-	it('main OUT and sends offer Master only; Monitor is not a send destination', () => {
+	it('main OUT offers Master only; Monitor is not a destination', () => {
 		expect(MIXER_MAIN_OUTPUT_CHOICES.map((choice) => choice.name)).toEqual(['Master']);
-		expect(MIXER_SEND_CHOICES.map((choice) => choice.name)).toEqual(['Master']);
-		expect(MIXER_DESTINATION_CHOICES).toEqual(MIXER_SEND_CHOICES);
-		expect(MIXER_SEND_CHOICES.every((choice) => choice.toId === 'master-in')).toBe(true);
+		expect(MIXER_MAIN_OUTPUT_CHOICES.every((choice) => choice.toId === 'master-in')).toBe(true);
 		expect(decodeRouteDestination('master-in')).toEqual({toId: 'master-in'});
 		// A stored Monitor switch route still decodes as stored
 		// (I-button toggle), it is just never offered as a send.
@@ -57,7 +51,6 @@ describe('mixer destinations (one Master OUT, Monitor is a playback switch)', ()
 	it('an unset MasterIN route is Master, never a silent dead end', () => {
 		expect(encodeRouteDestination({toId: 'master-in'})).toBe('master-in');
 		expect(decodeRouteDestination('master-in:')).toEqual({toId: 'master-in'});
-		expect(routeDestinationKnown({toId: 'master-in'}, new Set())).toBe(true);
 		expect(decodeRouteDestination('')).toBeNull();
 	});
 
@@ -71,17 +64,4 @@ describe('mixer destinations (one Master OUT, Monitor is a playback switch)', ()
 		).toBe(false);
 	});
 
-	it('routeReachesMaster follows bus hops and ignores Monitor/dead ends', () => {
-		const routes = [
-			{fromId: 'voice-mic', toId: 'bus-1', enabled: true},
-			{fromId: 'bus-1', toId: 'master-in', enabled: true},
-			{fromId: 'input-1', toId: 'bus-2', enabled: true},
-			{fromId: 'input-2', toId: 'master-in', masterDestination: 'local-monitor', enabled: true},
-			{fromId: 'input-3', toId: 'bus-1', enabled: true, muted: true},
-		];
-		expect(routeReachesMaster(routes, 'voice-mic')).toBe(true);
-		expect(routeReachesMaster(routes, 'input-1')).toBe(false);
-		expect(routeReachesMaster(routes, 'input-2')).toBe(false);
-		expect(routeReachesMaster(routes, 'input-3')).toBe(false);
-	});
 });
