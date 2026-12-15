@@ -61,6 +61,7 @@ import {
 	loginDiscordBot,
 	pushDiscordPcm,
 	scaleDiscordSendPcm,
+	setDiscordMessageActivitySink,
 	setDiscordNotificationSink,
 	setDiscordNotificationsEnabled,
 	setDiscordReceivePcmSink,
@@ -1093,6 +1094,16 @@ export function registerStudioIpcHandlers(): void {
 	// Discord always-on notifications: Gateway events broadcast to every
 	// window so the renderer can badge/toast outside Discord mode and
 	// open Discord mode at the relevant channel on click.
+	// Message activity (channel id only) wakes an open Discord
+	// channel immediately; it is data refresh, not a
+	// notification, so the notifications toggle does not gate it.
+	setDiscordMessageActivitySink((channelId) => {
+		for (const win of BrowserWindow.getAllWindows()) {
+			if (!win.isDestroyed()) {
+				win.webContents.send('fluxer-studio:discord-message-activity', channelId);
+			}
+		}
+	});
 	setDiscordNotificationSink((notification) => {
 		// Notifications OFF stops delivery too, not only auto-login.
 		// Unknown (profile not loadable yet) fails closed instead of
