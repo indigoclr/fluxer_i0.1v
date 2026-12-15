@@ -52,7 +52,7 @@ use capture::{
 };
 use config::{validate_process_loopback_target, Activity, EngineConfig};
 use dsp::{
-    apply_preamp, block_peak, clamp_output, clipped, encode_pcm_frame, peak_db, peak_db_channel, BuiltinKind, BuiltinProcessor, DelayLine,
+    apply_preamp, block_peak, block_rms, clamp_output, clipped, encode_pcm_frame, peak_db, peak_db_channel, BuiltinKind, BuiltinProcessor, DelayLine,
     LoopGainGuard, SilenceDetector, BLOCK_FRAMES,
 };
 use graph::MixerGraph;
@@ -1093,7 +1093,7 @@ fn audio_loop(
     // (additional chain, Bus chain) allowances cached per config
     // identity, guards reset whenever the config identity moves.
     let mut loop_guards = (LoopGainGuard::default(), LoopGainGuard::default());
-    let mut loop_guard_plan: Option<((u64, u64), (Option<f32>, Option<f32>))> = None;
+    let mut loop_guard_plan: Option<((u64, u64), (Option<f32>, Option<(f32, f32)>))> = None;
     // VST3 preload: new/changed plugins load on a side thread;
     // chains rebuild immediately with loading placeholders for
     // the missing slots (built-ins effective at once, loading
@@ -1892,20 +1892,21 @@ fn audio_loop(
                 let strip = config.node_strip(source_id).unwrap_or_default();
                 apply_preamp(&mut input_part, strip.preamp_percent);
                 // Self-capture loop guard: bound the additional
-                // chain's measured peak gain (external VST3
-                // internal gain included) to its allowance, so
-                // the -12 dB effective loop cap holds in fact.
+                // chain's measured peak AND RMS gain (external
+                // VST3 internal gain included) to its allowance,
+                // so the -12 dB effective loop cap holds in fact
+                // for broadband RMS boost as well as peak boost.
                 let guard_allowance = if config.additional_input_id.as_deref() == Some(source_id.as_str()) {
                     additional_guard_allowance
                 } else {
                     None
                 };
-                let chain_input_peak = guard_allowance.map(|_| block_peak(&input_part));
+                let chain_input = guard_allowance.map(|_| (block_peak(&input_part), block_rms(&input_part)));
                 if let Some(node_chain) = node_chains.get_mut(source_id.as_str()) {
                     process_chain(node_chain, &mut input_part, activity.meters_visible, &events);
                 }
-                if let (Some(allowance), Some(input_peak)) = (guard_allowance, chain_input_peak) {
-                    loop_guards.0.process(input_peak, allowance, &mut input_part);
+                if let (Some(allowance), Some((input_peak, input_rms))) = (guard_allowance, chain_input) {
+                    loop_guards.0.process(input_peak, input_rms, allowance, &mut input_part);
                 }
                 if activity.meters_visible {
                     let left = peak_db_channel(&input_part, 0);
@@ -1953,9 +1954,21 @@ fn audio_loop(
             // capture that never established (invalid kind,
             // validation refusal, spawn failure) warns as
             // no-capture instead of staying silent about silence.
+            // Normal idle is not a warning: unselected / OFF /
+            // muted inputs never warn, and established-but-silent
+            // only warns while a send (or the mic test) is live.
+            // See config::additional_silence_warning.
+            let (warn_no_capture, warn_silent) =
+                config.additional_silence_warning(&activity);
+            if !warn_silent {
+                // Idle preview silence must not carry into a
+                // live send as an instant warning; the 3 s
+                // window starts when the send goes live.
+                silence = SilenceDetector::new();
+            }
             let warning: Option<&'static str> = if any_capture {
-                silence.observe(&mixer_raw_block, now_ms).then_some("silent")
-            } else if !captures.mixer_inputs.is_empty() {
+                (warn_silent && silence.observe(&mixer_raw_block, now_ms)).then_some("silent")
+            } else if warn_no_capture && !captures.mixer_inputs.is_empty() {
                 if silence_source.is_none() {
                     silence_source = captures
                         .mixer_inputs
@@ -2104,21 +2117,32 @@ fn audio_loop(
             &preamp_applied,
             &suppress_source_ids,
             &mut graph_out,
-            &mut |bus_id, block| {
+            &mut |bus_id, block, stats| {
                 // Bus leg of the self-capture loop guard (only
                 // when the additional input routes through this
                 // Bus and its chain carries an external slot).
+                // Measured per contribution, never on the summed
+                // Bus input: a loud fixed send must not lend its
+                // envelope to external boost of the loop
+                // component (see dsp::LoopGainGuard).
                 let guard_allowance = if config.bus_id.as_deref() == Some(bus_id) {
                     bus_guard_allowance
                 } else {
                     None
                 };
-                let chain_input_peak = guard_allowance.map(|_| block_peak(block));
                 if let Some(bus_chain) = node_chains.get_mut(bus_id) {
                     process_chain(bus_chain, block, activity.meters_visible, &events);
                 }
-                if let (Some(allowance), Some(input_peak)) = (guard_allowance, chain_input_peak) {
-                    loop_guards.1.process(input_peak, allowance, block);
+                if let Some((loop_allowance, other_allowance)) = guard_allowance {
+                    loop_guards.1.process_with_other(
+                        stats.other_peak,
+                        stats.other_rms,
+                        other_allowance,
+                        stats.loop_peak,
+                        stats.loop_rms,
+                        loop_allowance,
+                        block,
+                    );
                 }
             },
         );
