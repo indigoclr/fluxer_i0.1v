@@ -10,8 +10,8 @@ import {
 	isX11WindowToken,
 	parseWindowSourceToken,
 } from '@electron/main/LinuxAudioCaptureHelpers';
-import {isWaylandSession, isX11Session} from '@electron/main/LinuxSession';
-import {ipcMain} from 'electron';
+import {getEffectiveLinuxSessionType, ozoneSelectionFromCommandLine} from '@electron/main/LinuxSession';
+import {app, ipcMain} from 'electron';
 
 const logger = createChildLogger('LinuxAudioCapture');
 const requireModule = createRequire(import.meta.url);
@@ -218,11 +218,15 @@ export async function resolveVirtmicWindowPid(sourceId: unknown): Promise<number
 	if (process.platform !== 'linux') return null;
 	const token = parseWindowSourceToken(sourceId);
 	if (!token) return null;
-	if (isX11Session() && isX11WindowToken(token)) {
+	// X11 ozone (explicit, hint switch or environment hint) on a
+	// Wayland desktop yields X11 window tokens; resolve them
+	// through X11, not the compositor pid lookups.
+	const effectiveSession = getEffectiveLinuxSessionType(ozoneSelectionFromCommandLine(app.commandLine));
+	if (effectiveSession === 'x11' && isX11WindowToken(token)) {
 		const pid = await resolveWindowPidViaX11(token);
 		if (pid) return pid;
 	}
-	if (isWaylandSession()) {
+	if (effectiveSession === 'wayland') {
 		const kwinPid = await resolveWindowPidViaKWin(token);
 		if (kwinPid) return kwinPid;
 		const gnomePid = await resolveWindowPidViaGnomeShell(token);
