@@ -84,7 +84,7 @@ export const studioSections: ReadonlyArray<SectionDefinition> = [
 		'studio-tracks',
 		msg({message: '出力（Master OUT）', comment: 'Studio settings section label.'}),
 		msg({message: 'Master OUTの出力設定。', comment: 'Settings section description. One-line summary.'}),
-		['出力', 'output', 'トラック', 'track', 'オーディオ共有', 'audio share', 'Master', 'Master OUT', 'Discord', 'レイテンシ補正', 'latency', '音声入力チャンネル', 'モノラル', 'Ch1', 'Ch2'],
+		['出力', 'output', 'トラック', 'track', 'オーディオ共有', 'audio share', 'Master', 'Master OUT', 'Discord', 'レイテンシ補正', 'latency'],
 	),
 	studioSection(
 		'studio-discord',
