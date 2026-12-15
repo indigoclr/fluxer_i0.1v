@@ -42,6 +42,12 @@ import {
 } from '@app/features/voice/components/VoiceControlBarStateMachine';
 import {useMaybeVoiceRoom} from '@app/features/voice/components/VoiceRoomContext';
 import {
+	getStudioVoiceSendState,
+	onStudioVoiceSendChange,
+	setStudioBypassEnabled,
+	type StudioVoiceSendState,
+} from '@app/features/voice/studio/StudioBridgeLifecycle';
+import {
 	openVoiceVideoSettings,
 	VoiceInputSettingsMenu,
 	VoiceMoreOptionsMenu,
@@ -485,6 +491,39 @@ const VoiceControlBarInner = observer(function VoiceControlBarInner() {
 		},
 		[isMobile, openAnchoredMenu],
 	);
+	// Explicit bypass fallback: visible only while Master is
+	// unavailable (bypass-required: nothing sends) or bypass is
+	// on. Deliberate toggle; never enabled by failure handling.
+	const [studioSendState, setStudioSendState] = useState<StudioVoiceSendState>(getStudioVoiceSendState);
+	useEffect(() => onStudioVoiceSendChange((state) => setStudioSendState(state)), []);
+	const showBypassControl = studioSendState.mode === 'bypass-required' || studioSendState.mode === 'bypass';
+	const bypassControl = showBypassControl ? (
+		<Tooltip
+			text={
+				studioSendState.mode === 'bypass'
+					? 'バイパス送信中（標準マイク）。クリックでMaster送信へ戻る'
+					: 'Master送信不可（無送信）。クリックで標準マイクのバイパス送信を有効化'
+			}
+			data-flx="voice.voice-control-bar.voice-control-bar-inner.tooltip.bypass"
+		>
+			<FocusRing offset={-2} data-flx="voice.voice-control-bar.voice-control-bar-inner.focus-ring.bypass">
+				<button
+					type="button"
+					className={clsx(
+						styles.button,
+						styles.bypassButton,
+						studioSendState.mode === 'bypass' ? styles.buttonMuted : styles.buttonUnmuted,
+					)}
+					onClick={() => void setStudioBypassEnabled(studioSendState.mode !== 'bypass')}
+					aria-label="バイパス送信"
+					aria-pressed={studioSendState.mode === 'bypass'}
+					data-flx="voice.voice-control-bar.voice-control-bar-inner.button.bypass"
+				>
+					バイパス
+				</button>
+			</FocusRing>
+		</Tooltip>
+	) : null;
 	const controlState = transitionVoiceControlBarState({
 		isDeafened,
 		isGuildMuted,
@@ -494,9 +533,6 @@ const VoiceControlBarInner = observer(function VoiceControlBarInner() {
 		isSelfMuted: effectiveAudioState.effectiveMute || muteReason === 'self',
 		effectiveMuted,
 		canStream,
-		isCameraEnabled,
-		isCameraLimitReached: false,
-		isCameraUserCapReached: false,
 		isScreenShareEnabled,
 		screenShareDisabled,
 	});
@@ -846,6 +882,7 @@ const VoiceControlBarInner = observer(function VoiceControlBarInner() {
 				micControl
 			)}
 			{outputControl}
+			{bypassControl}
 			{stageChannel && (
 				<StageRoleControls
 					channel={stageChannel}
