@@ -2,7 +2,7 @@
 
 import {Logger} from '@app/features/platform/utils/AppLogger';
 import {getElectronAPI} from '@app/features/ui/utils/NativeUtils';
-import type {DesktopTroubleshootingSettings} from '@app/types/electron.d';
+import type {DesktopHttpCacheClearResult, DesktopTroubleshootingSettings} from '@app/types/electron.d';
 
 const logger = new Logger('DesktopTroubleshootingUtils');
 
@@ -56,3 +56,15 @@ export async function setDesktopDisableHardwareAcceleration(
 	}
 }
 
+
+/** Clear only the re-fetchable HTTP cache (images/emoji); sign-in and settings stay. */
+export async function clearDesktopHttpCache(): Promise<DesktopHttpCacheClearResult | null> {
+	const electronApi = getElectronAPI();
+	if (!electronApi?.clearDesktopHttpCache) return null;
+	try {
+		return await electronApi.clearDesktopHttpCache();
+	} catch (error) {
+		logger.error('Failed to clear desktop HTTP cache', error);
+		return null;
+	}
+}
