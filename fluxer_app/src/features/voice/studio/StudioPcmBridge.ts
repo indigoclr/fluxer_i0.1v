@@ -13,6 +13,7 @@ import {
 	studioLatencyPathForBus,
 } from '@app/features/voice/studio/LatencyDiagnostics';
 import {registerStudioBridgeTrack} from '@app/features/voice/studio/StudioBridgeTracks';
+import {VOICE_SEND_GATE} from '@app/features/voice/studio/StudioSendPolicy';
 import {studioRingWorkletSource} from '@app/features/voice/studio/StudioWorkletSource';
 import {type LocalParticipant, type LocalTrackPublication} from 'livekit-client';
 
@@ -34,18 +35,19 @@ export {isStudioBridgeTrack} from '@app/features/voice/studio/StudioBridgeTracks
  * handoff. One Microphone-source stereo track is subscribed
  * like any mic and heard exactly once.
  *
- * Single voice send: the Master track publishes muted and
- * becomes the audible send only after engine PCM actually
- * arrives (see StudioBridgeLifecycle). The standard mic is
- * abolished as a send path: until PCM arrives, and if it never
- * does, nothing sends (bypass-required, shown in the call bar)
- * unless the user deliberately enables the bypass fallback.
- * When no route reaches Master (`masterRouted: false`) the
- * Master track is not published at all; an audio-share-only
- * bridge still publishes its share track. Once active, the
- * Master track is never publication-muted: call mute and PTT
- * both gate the whole Master OUT after the master stage in
- * the engine. The direct share track is exempt from both.
+ * Gate 0: the standard Fluxer microphone is the only voice
+ * send, so this bridge never publishes Master; it exists only
+ * for the existing direct audio-share track. From Gate 1 the
+ * Master track publishes muted and becomes the audible send
+ * only after engine PCM actually arrives (see
+ * StudioBridgeLifecycle); if it never does, nothing sends and
+ * the state is shown explicitly, with no raw-mic bypass. When
+ * no route reaches Master (`masterRouted: false`) the Master
+ * track is not published at all; an audio-share-only bridge
+ * still publishes its share track. Once active, the Master
+ * track is never publication-muted: call mute and PTT both
+ * gate the whole Master OUT after the master stage in the
+ * engine. The direct share track is exempt from both.
  *
  * The AudioContext must actually be running before anything
  * publishes: PCM receipt alone does not prove the worklet
@@ -94,8 +96,8 @@ export interface StudioBridgeSettings extends StudioMixPublishSettings {
 	readonly trackFallback?: 'mix' | 'none';
 	/**
 	 * False when no source route reaches Master: do not publish
-	 * the Master track; the send is bypass-required (no silent
-	 * standard fallback). Absent = routed (legacy).
+	 * the Master track; from Gate 1 the send is unavailable
+	 * (explicit no-send, no raw fallback). Absent = routed.
 	 */
 	readonly masterRouted?: boolean;
 	/** Audio share: designated output as screen share without
@@ -116,17 +118,22 @@ export interface StudioTrackPublishPlan {
 	readonly shareDirectName: string;
 	/** Back-compat alias for publishShareDirect. */
 	readonly audioShareToFluxer: boolean;
-	readonly voiceSend: 'master';
+	readonly voiceSend: 'standard' | 'master';
 }
 
 /**
- * Pure publish plan: Master OUT publishes as one stereo track
- * unless nothing reaches Master; audio share publishes the
- * designated output as its own screen-share audio-only track
- * bypassing routing/master/PTT.
+ * Pure publish plan. Gate 0 never publishes Master (the
+ * standard mic is the foundation send) and only carries the
+ * direct audio-share track. From Gate 1, Master OUT publishes
+ * as one stereo track unless nothing reaches Master; audio
+ * share publishes the designated output as its own
+ * screen-share audio-only track bypassing routing/master/PTT.
  */
-export function planStudioTrackPublish(settings: StudioBridgeSettings): StudioTrackPublishPlan {
-	const publishMaster = settings.masterRouted !== false;
+export function planStudioTrackPublish(
+	settings: StudioBridgeSettings,
+	gate: number = VOICE_SEND_GATE,
+): StudioTrackPublishPlan {
+	const publishMaster = gate > 0 && settings.masterRouted !== false;
 	const outputName = settings.audioShare?.outputName?.trim() ?? '';
 	const publishShareDirect = settings.audioShare?.enabled === true && outputName !== '';
 	return {
@@ -135,25 +142,25 @@ export function planStudioTrackPublish(settings: StudioBridgeSettings): StudioTr
 		publishShareDirect,
 		shareDirectName: audioShareTrackName(outputName),
 		audioShareToFluxer: publishShareDirect,
-		voiceSend: 'master',
+		voiceSend: gate > 0 ? 'master' : 'standard',
 	};
 }
 
 export interface StudioBridgeHandle {
 	stop(): Promise<void>;
 	readonly voiceSend: StudioTrackPublishPlan['voiceSend'];
-	/** False when nothing reaches Master: bypass-required. */
+	/** False in Gate 0, or when nothing reaches Master. */
 	readonly publishMaster: boolean;
 	/**
 	 * Resolves true when the first Master PCM frame (bus 1)
 	 * actually arrives; false when the bridge stops first. The
 	 * lifecycle uses this to activate Master as the send, or
-	 * stay in bypass-required / deliberate bypass.
+	 * stay in explicit unavailable no-send.
 	 */
 	readonly firstMasterPcm: Promise<boolean>;
 	/**
 	 * Activate/deactivate the Master track as the audible send.
-	 * Activation (lifecycle confirmed PCM, bypass off) enables
+	 * Activation (lifecycle confirmed PCM) enables
 	 * + unmutes it regardless of call mute; mute/PTT are
 	 * post-master engine gates, never a publication mute.
 	 */
@@ -248,7 +255,8 @@ export async function startStudioPcmBridge(
 		if (context.state !== 'running') {
 			// A suspended context renders silence: publishing now
 			// would claim the send with a dead track. Fail so the
-			// lifecycle shows bypass-required and retries.
+			// lifecycle keeps the standard Gate 0 send (or shows
+			// unavailable from Gate 1) and retries the share.
 			throw new Error(`studio AudioContext not running (${context.state})`);
 		}
 		master = plan.publishMaster ? await createBusTrack(context, 1, 2) : null;
