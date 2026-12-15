@@ -98,6 +98,7 @@ import {
 	selectedInputWarning,
 	minimalMixerProfileView,
 	selectMinimalMixer,
+	STEREO_BUS_DISPLAY_NAME,
 } from '@app/features/voice/components/mixer/MinimalMixer';
 import {canonicalAudioShareOutputKind} from '@app/features/voice/components/mixer/AudioShareOutput';
 import {clsx} from 'clsx';
@@ -185,6 +186,7 @@ export interface MixerSettingsLike {
 	mixerNarrow?: boolean;
 	mixerPeakHold?: '3s' | 'infinite' | 'none';
 	mixerBottomCollapsed?: boolean;
+	/** Saved only: meter size change abolished 2026-12-15, never displayed or wired. */
 	mixerWideMeters?: boolean;
 	mixerPanelHeightPx?: number;
 	mixerFrozenInsertEnabled?: Record<string, boolean> | null;
@@ -560,8 +562,6 @@ function StripMeter({
 	feed,
 	peakHold,
 	label,
-	wide,
-	onToggleWide,
 }: {
 	/** Slow-poll snapshot: aria text, channel count, fallback target. */
 	levelsDb: Array<number | null>;
@@ -569,8 +569,6 @@ function StripMeter({
 	feed?: (levels: MixerLevels) => Array<number | null>;
 	peakHold: '3s' | 'infinite' | 'none';
 	label: string;
-	wide?: boolean;
-	onToggleWide?: () => void;
 }) {
 	const rootRef = useRef<HTMLButtonElement | null>(null);
 	// Dynamic-display gate: invisible (minimized/background/stored/
@@ -818,12 +816,11 @@ function StripMeter({
 		<button
 			ref={rootRef}
 			type="button"
-			className={clsx(styles.meter, wide && styles.meterWide)}
+			className={styles.meter}
 			aria-label={`${label} メーター ${levelsDb.length > 1 ? 'L/R ' : ''}${levelText} ピーク ${peakText}${clipRef.current.some(Boolean) ? ' クリップ' : ''}（クリックでクリア、Alt+クリックで全クリア）`}
 			title={`${label}: ${levelText}（バス計測・近似）クリックでクリア / Alt+クリックで全クリア`}
 			onClick={(event) => {
 				if (event.altKey) clearAllMeters();
-				else if (event.ctrlKey || event.metaKey) onToggleWide?.();
 				else clear();
 			}}
 			data-flx="voice.mixer.strip.meter"
@@ -1190,14 +1187,9 @@ function MasterLatencyReadout({info, ioDetect}: {info?: MixerLatencyInfo | null;
 				<span className={clsx(styles.sectionLabel, styles.masterLatencyCompact)} aria-hidden="true" data-flx="voice.mixer.strip.master-latency-label-compact">LAT</span>
 				<span className={styles.masterLatencyTotal} data-flx="voice.mixer.strip.master-latency-total">{lines.headline}</span>
 			</div>
-			<div className={styles.masterLatencyLine} title={lines.detail} data-flx="voice.mixer.strip.master-latency-plugin">
-				<span className={styles.masterLatencyFull}>{lines.pluginLine}</span>
-				<span className={styles.masterLatencyCompact} aria-hidden="true">{lines.pluginLineCompact}</span>
-			</div>
-			<div className={styles.masterLatencyLine} title={lines.detail} data-flx="voice.mixer.strip.master-latency-measured">
-				<span className={styles.masterLatencyFull}>{lines.measuredLine}</span>
-				<span className={styles.masterLatencyCompact} aria-hidden="true">{lines.measuredLineCompact}</span>
-			</div>
+			{/* Detail values live in the empty insert area below
+			    (MasterLatencyDetail), not crammed into this top
+			    section at unreadable size. */}
 			{/* No detection wiring = no row at all (never a permanently
 			    disabled button); the bank wires this from its real
 			    listShareInputs enumeration. */}
@@ -1226,6 +1218,25 @@ function MasterLatencyReadout({info, ioDetect}: {info?: MixerLatencyInfo | null;
 				</span>
 			</div>
 			)}
+		</div>
+	);
+}
+
+/** Latency detail in the Master strip's empty insert area.
+ * Master has no insert chain, so this area is always empty and
+ * the rows never compete with plug-in slots. One label/value
+ * per row at readable size; full explanation stays in title. */
+function MasterLatencyDetail({info}: {info?: MixerLatencyInfo | null}) {
+	const lines = masterLatencyLines(info);
+	return (
+		<div className={styles.masterLatencyDetail} title={lines.detail} data-flx="voice.mixer.strip.master-latency-detail">
+			<div className={styles.sectionLabel} data-flx="voice.mixer.strip.master-latency-detail-label">LATENCY内訳</div>
+			{lines.rows.map((row) => (
+				<div key={row.label} className={styles.masterLatencyRow} data-flx="voice.mixer.strip.master-latency-row">
+					<span className={styles.masterLatencyRowLabel}>{row.label}</span>
+					<span className={styles.masterLatencyRowValue}>{row.value}</span>
+				</div>
+			))}
 		</div>
 	);
 }
@@ -1282,6 +1293,10 @@ export interface ChannelStripProps {
 	onDeleteSend?: (routeId: string) => void;
 	onReplaceSend?: (routeId: string, toId: string) => void;
 	ioInput: string;
+	/** Tooltip for the IN row; defaults to `入力: {ioInput}`. The
+	 * Bus strip shows the unified Bus1 name in the row and keeps
+	 * the actual senders summary here. */
+	ioInputTitle?: string;
 	/** Bus strips only: incoming-route candidates for the IN selector. */
 	busInputs?: Array<MixerBusInputCandidate>;
 	onBusInputToggle?: (fromId: string, checked: boolean) => void;
@@ -1336,8 +1351,6 @@ export interface ChannelStripProps {
 	dropTrackActive?: boolean;
 	selected?: boolean;
 	frozen?: boolean;
-	wideMeters?: boolean;
-	onToggleWideMeters?: () => void;
 	onSoloGesture?: (scope: 'all' | 'selected', solo: boolean) => void;
 	onMuteGesture?: (scope: 'all' | 'selected', muted: boolean) => void;
 	onSelectTrack?: (additive: boolean) => void;
@@ -2419,7 +2432,13 @@ export function ChannelStrip(props: ChannelStripProps) {
 						onChange={props.inputPreamp.onChange}
 					/>
 				)}
-				{!(props.kind !== 'master' && props.showInserts) && <div className={styles.insertSpacer} aria-hidden="true" />}
+				{props.kind === 'master' && props.masterLatency != null ? (
+					<div className={styles.insertSpacer} data-flx="voice.mixer.strip.master-insert-area">
+						<MasterLatencyDetail info={props.masterLatency} />
+					</div>
+				) : (
+					!(props.kind !== 'master' && props.showInserts) && <div className={styles.insertSpacer} aria-hidden="true" />
+				)}
 				{props.kind !== 'master' && props.showInserts && (
 					<div className={clsx(styles.section, styles.insertSection)} data-flx="voice.mixer.strip.inserts">
 						<div className={styles.insertSlotList} aria-label="インサート A-J（10スロット表示、最大16段、11段目以降は領域内スクロール）" data-flx="voice.mixer.strip.insert-slot-list">
@@ -2603,7 +2622,7 @@ export function ChannelStrip(props: ChannelStripProps) {
 							// keep the row height so strips stay aligned.
 							<div className={styles.ioRow} aria-hidden="true" data-flx="voice.mixer.strip.io-input-hidden" />
 						) : (
-							<div className={styles.ioRow} title={`入力: ${props.ioInput}`} data-flx="voice.mixer.strip.io-input">
+							<div className={styles.ioRow} title={props.ioInputTitle ?? `入力: ${props.ioInput}`} data-flx="voice.mixer.strip.io-input">
 								<span className={styles.ioTag} data-flx="voice.mixer.strip.io-tag">IN</span>
 								{props.busInputs != null ? (
 									<button
@@ -2701,8 +2720,6 @@ export function ChannelStrip(props: ChannelStripProps) {
 						feed={meterFeed}
 						peakHold={props.peakHold}
 						label={props.name}
-						wide={props.wideMeters}
-						onToggleWide={props.onToggleWideMeters}
 					/>
 				</div>
 
@@ -2902,7 +2919,7 @@ export function ChannelStrip(props: ChannelStripProps) {
 						className={clsx(styles.pluginPicker, styles.paramPopover, styles.builtinEditorPopup)}
 						role="dialog"
 						aria-label={`${props.name} ${BANK_LETTERS[index] ?? ''} ${slot.label} エディタ`}
-						style={{left: popup.x, top: popup.y, zIndex: 1150 + popup.z}}
+						style={{left: popup.x, top: popup.y, zIndex: 15050 + popup.z}}
 						onPointerDown={() => setBuiltinPopups((popups) => raiseBuiltinEditorPopup(popups, popup.slotId))}
 						onKeyDown={(e) => {
 							if (e.key === 'Escape') {e.stopPropagation(); closeBuiltinEditor(popup.slotId, true);}
@@ -3134,13 +3151,8 @@ export function MixerViewControls<P extends MixerProfileLike>({
 		onEdit((draft) => {
 			Object.assign((draft as unknown as MixerProfileLike).settings, patch);
 		}, true);
-	const toggle = (label: string, active: boolean, patch: Partial<MixerSettingsLike>, title?: string) => (
-		<button type="button" className={clsx(styles.viewToggle, active && styles.viewToggleActive)} aria-pressed={active} title={title ?? label} onClick={() => edit(patch)} data-flx="voice.mixer.view-toggle">{label}</button>
-	);
 	return (
 		<div className={styles.viewControls} aria-label="View" data-flx="voice.mixer.view-controls">
-			{toggle(settings.mixerNarrow ? 'Narrow' : 'Wide', settings.mixerNarrow === true, {mixerNarrow: settings.mixerNarrow !== true}, 'Narrow（手動。パネル幅が狭い時は自動でもNarrow、保存値は不変）')}
-			{toggle('Meters', settings.mixerWideMeters === true, {mixerWideMeters: settings.mixerWideMeters !== true}, 'Wide Meters')}
 			<select className={styles.miniSelect} aria-label="Peak" title="Peak" value={settings.mixerPeakHold ?? '3s'} onChange={(event) => edit({mixerPeakHold: event.target.value as '3s' | 'infinite' | 'none'})} data-flx="voice.mixer.view-peak-hold-select">
 				<option value="3s">3s</option><option value="infinite">∞</option><option value="none">Off</option>
 			</select>
@@ -3237,12 +3249,6 @@ function parseShareInputs(raw: unknown, group: ShareInputGroup): Array<MixerShar
 	return inputs;
 }
 
-/** Panel width (px) below which strips auto-narrow. Wide strips
- * are 7.5rem (master 8.5rem); the default 9-track bank needs
- * ~1096px wide and ~768px narrow, so 960px switches before the
- * wide bank would scroll in a typical split panel. */
-export const MIXER_NARROW_AUTO_MAX_WIDTH_PX = 960;
-
 export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBankProps<P>) {
 	const rawProfile = props.profile as MixerProfileLike;
 	// Gate display scope: Gate 1 shows only the fixed track +
@@ -3257,20 +3263,7 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 	const fixedOnly = !routingVisible;
 	const profile = routingVisible ? minimalMixerProfileView(rawProfile) : rawProfile;
 	const minimal = routingVisible ? selectMinimalMixer(rawProfile) : null;
-	// Auto-narrow by panel width: effective narrow = saved manual
-	// setting OR bank width at/below the threshold. The saved
-	// mixerNarrow value is never rewritten by resizing.
 	const bankRef = useRef<HTMLDivElement | null>(null);
-	const [autoNarrow, setAutoNarrow] = useState(false);
-	useEffect(() => {
-		const bank = bankRef.current;
-		if (bank == null || typeof ResizeObserver === 'undefined') return;
-		const update = () => setAutoNarrow(bank.clientWidth <= MIXER_NARROW_AUTO_MAX_WIDTH_PX);
-		update();
-		const observer = new ResizeObserver(update);
-		observer.observe(bank);
-		return () => observer.disconnect();
-	}, []);
 	const settings = profile.settings;
 	const edit = (mutate: (draft: MixerProfileLike) => void, immediate = false) =>
 		props.onEdit((draft) => {
@@ -3498,15 +3491,17 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 			? '入力が未検出です。マスター上部のI/O検出を押してください（現在の入力は保持されます）。'
 			: null);
 
-	const narrow = settings.mixerNarrow === true || autoNarrow;
+	// Wide mode and meter size change abolished (2026-12-15):
+	// strips are always narrow and meters are fixed size. Saved
+	// mixerNarrow / mixerWideMeters values are preserved in the
+	// profile but neither displayed nor wired.
+	const narrow = true;
 	const peakHold = settings.mixerPeakHold ?? '3s';
 	const view = {
 		showInserts: pluginVisible,
 		showSends: routingVisible,
 		showIo: routingVisible,
 		narrow,
-		wideMeters: settings.mixerWideMeters === true,
-		onToggleWideMeters: () => edit((draft) => {draft.settings.mixerWideMeters = draft.settings.mixerWideMeters !== true;}, true),
 		fillHeight: props.fillHeight,
 		peakHold,
 	};
@@ -4180,6 +4175,24 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 								value={currentValue}
 								disabled={shareInputs == null || inputs.length === 0}
 								onChange={(event) => {
+									if (event.target.value === '') {
+										// Back to unassigned: silent, no default
+										// endpoint is captured.
+										edit((draft) => {
+											const target = draft.sources.find(
+												(candidate) => candidate.id === strip.sourceId,
+											);
+											if (target) {
+												target.deviceId = null;
+												target.inputKind = undefined;
+												target.inputGroup = undefined;
+												target.targetProcessId = null;
+												target.targetProcessName = null;
+												target.deviceName = null;
+											}
+										}, true);
+										return;
+									}
 									const separator = event.target.value.indexOf(':');
 									if (separator < 0) return;
 									const group = event.target.value.slice(0, separator);
@@ -4205,15 +4218,9 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 								}}
 								data-flx="voice.mixer.strip.io-input-select"
 							>
-								{currentValue === '' && (
-									<option value="" data-flx="voice.mixer.strip.io-input-option">
-										{shareInputs == null
-											? '…'
-											: inputs.length === 0
-												? '—'
-												: '—'}
-									</option>
-								)}
+								<option value="" data-flx="voice.mixer.strip.io-input-option">
+									{shareInputs == null ? '…' : '— 未割当'}
+								</option>
 								{currentValue !== '' && !currentInList && (
 									<option value={currentValue} data-flx="voice.mixer.strip.io-input-option">
 										現在: {currentLabel ?? currentValue}（一覧に未検出）
@@ -4400,7 +4407,8 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 						sends={[]}
 						sendSlotCount={0}
 						sendDestinations={[]}
-						ioInput={busInputNames.length === 0 ? '—' : busInputNames.join(' + ')}
+						ioInput={STEREO_BUS_DISPLAY_NAME}
+						ioInputTitle={`入力: ${STEREO_BUS_DISPLAY_NAME}（${busInputNames.length === 0 ? '送り元なし' : busInputNames.join(' + ')}）`}
 						warnings={pluginVisible ? chainFaultWarnings(busChainSlots) : []}
 						ioOutputText="Master"
 						{...monitorHandlers(bus.id)}
@@ -4425,7 +4433,11 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 						onTrackColorChange={(color) => patchBus({color}, true)}
 						inactive={bus.inactive === true}
 						onInactiveChange={(inactive) => patchBus({inactive}, true)}
-						onRename={(name) => patchBus({name}, true)}
+						// Display name is unified to Bus1 (shared
+						// frontend/backend notation); a rename control
+						// would not change what is shown, so it is not
+						// displayed. The saved bus name is preserved.
+						onRename={undefined}
 						frozen={pluginVisible && settings.mixerFrozenInsertEnabled != null}
 						onToggleFreeze={pluginVisible ? toggleFreezeAll : undefined}
 						onMoveTrack={undefined}
