@@ -39,6 +39,10 @@ export class SwrCache<T> {
 	constructor(
 		private now: () => number = Date.now,
 		private maxEntries: number = SWR_CACHE_DEFAULT_MAX_ENTRIES,
+		/** Keys that must never be evicted (selected / joined-voice /
+		 * unread locations). The cache may exceed the cap by the pin
+		 * set only; pins are bounded by those locations. */
+		private isPinned: (key: string) => boolean = () => false,
 	) {
 		this.maxEntries = normalizeCacheLimit(maxEntries, SWR_CACHE_DEFAULT_MAX_ENTRIES, 1, 100_000);
 	}
@@ -65,7 +69,7 @@ export class SwrCache<T> {
 		while (this.entries.size > this.maxEntries) {
 			let evicted = false;
 			for (const key of this.entries.keys()) {
-				if (key === keepKey || this.inflight.has(key)) continue;
+				if (key === keepKey || this.inflight.has(key) || this.isPinned(key)) continue;
 				this.entries.delete(key);
 				if (!this.inflight.has(key)) this.generations.delete(key);
 				evicted = true;
@@ -171,6 +175,8 @@ export class SwrCache<T> {
 	}
 
 	peek(key: string): T | undefined {
-		return this.entries.get(key)?.data;
+		const entry = this.entries.get(key);
+		if (entry != null) this.touch(key);
+		return entry?.data;
 	}
 }
