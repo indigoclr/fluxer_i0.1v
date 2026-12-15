@@ -1264,6 +1264,16 @@ pub fn balance_matrix(pan: f32) -> PanMatrix {
     PanMatrix { ll: bal.0, lr: 0.0, rl: 0.0, rr: bal.1 }
 }
 
+/// Fixed-track pan: centre is unity (0 dB law). Entry
+/// centre-monoize already sums L+R, so stacking the -3 dB
+/// centre attenuation would put a one-sided input -3 dB under
+/// its input peak at Master; the ruling baseline is equal
+/// level, equal L/R, at centre.
+pub fn fixed_pan_matrix(pan: f32) -> PanMatrix {
+    let bal = pan_gains_depth(pan, 0.0);
+    PanMatrix { ll: bal.0, lr: 0.0, rl: 0.0, rr: bal.1 }
+}
+
 /// Peak dB of one channel (0=L, 1=R) of interleaved stereo, no alloc.
 /// Meter tap helper: source meters read the raw input tap, bus meters
 /// read the summed bus; neither approximates from the other.
