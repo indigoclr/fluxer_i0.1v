@@ -482,11 +482,58 @@ fn channel_pair_start_of(value: &Value) -> Option<usize> {
         .map(|start| start.min(62) as usize)
 }
 
+/// Canonicalize a parsed capture selection in place, mirroring
+/// canonicalCaptureSelection in WindowsAudio.ts: the group wins
+/// when present; a group-less legacy 'wasapi-loopback' whose
+/// saved name/deviceName marks a capture-endpoint loopback
+/// (Loopback / Stereo Mix / TotalMix) is capture, not render.
+/// Without this the engine opened such a pair as render
+/// loopback (wrong endpoint, self-capture cap and warning)
+/// whenever an unmigrated profile reached it directly.
+fn canonicalize_capture_input(input: &mut CaptureInputConfig, raw: &Value) {
+    match input.input_group.as_deref() {
+        Some("capture") => {
+            if input.input_kind == "wasapi-loopback" {
+                input.input_kind = "hardware-loopback".into();
+            }
+        }
+        Some("render-loopback") => {
+            input.input_kind = "wasapi-loopback".into();
+        }
+        Some("process-loopback") => {
+            input.input_kind = "wasapi-process-loopback".into();
+        }
+        _ => {
+            if input.input_kind == "wasapi-loopback" {
+                let name = format!(
+                    "{} {}",
+                    str_of(raw.get("deviceName")).unwrap_or_default(),
+                    str_of(raw.get("name")).unwrap_or_default()
+                )
+                .to_lowercase();
+                let capture_hint = name.contains("loopback")
+                    || name.contains("stereo mix")
+                    || name.contains("totalmix")
+                    || name.contains("ステレオ ミキサー")
+                    || name.contains("what u hear");
+                if capture_hint {
+                    input.input_kind = "hardware-loopback".into();
+                    input.input_group = Some("capture".into());
+                } else {
+                    input.input_group = Some("render-loopback".into());
+                }
+            } else if input.input_kind == "wasapi-process-loopback" {
+                input.input_group = Some("process-loopback".into());
+            }
+        }
+    }
+}
+
 /// Parse one capture selection (designated audio-share output or
 /// a legacy dawShare input). Requires an inputKind.
 fn parse_capture_input(input: &Value) -> Option<CaptureInputConfig> {
     let input_kind = str_of(input.get("inputKind"))?;
-    Some(CaptureInputConfig {
+    let mut parsed = CaptureInputConfig {
         source_id: String::new(),
         input_kind,
         input_group: str_of(input.get("inputGroup")).or_else(|| str_of(input.get("group"))),
@@ -497,7 +544,9 @@ fn parse_capture_input(input: &Value) -> Option<CaptureInputConfig> {
             .and_then(|v| u32::try_from(v).ok()),
         target_process_name: str_of(input.get("targetProcessName")),
         channel_pair_start: channel_pair_start_of(input),
-    })
+    };
+    canonicalize_capture_input(&mut parsed, input);
+    Some(parsed)
 }
 
 /// Mixer inputs from `sources[]` kind 'mixer-input' (profile
@@ -524,7 +573,7 @@ fn parse_mixer_input_sources(profile: &Value) -> Vec<CaptureInputConfig> {
         if inputs.iter().any(|input| input.source_id == source_id) {
             continue;
         }
-        inputs.push(CaptureInputConfig {
+        let mut parsed = CaptureInputConfig {
             source_id,
             input_kind: str_of(source.get("inputKind"))
                 .unwrap_or_else(|| "asio-loopback".into()),
@@ -537,7 +586,9 @@ fn parse_mixer_input_sources(profile: &Value) -> Vec<CaptureInputConfig> {
                 .and_then(|v| u32::try_from(v).ok()),
             target_process_name: str_of(source.get("targetProcessName")),
             channel_pair_start: channel_pair_start_of(source),
-        });
+        };
+        canonicalize_capture_input(&mut parsed, source);
+        inputs.push(parsed);
     }
     inputs
 }
@@ -577,7 +628,7 @@ fn parse_legacy_mixer_inputs(profile: &Value) -> Vec<CaptureInputConfig> {
         })
         .unwrap_or_default();
     if inputs.is_empty() {
-        inputs.push(CaptureInputConfig {
+        let mut parsed = CaptureInputConfig {
             source_id: String::new(),
             input_kind: str_of(legacy.get("inputKind"))
                 .unwrap_or_else(|| "asio-loopback".into()),
@@ -590,7 +641,9 @@ fn parse_legacy_mixer_inputs(profile: &Value) -> Vec<CaptureInputConfig> {
                 .and_then(|v| u32::try_from(v).ok()),
             target_process_name: str_of(legacy.get("targetProcessName")),
             channel_pair_start: None,
-        });
+        };
+        canonicalize_capture_input(&mut parsed, legacy);
+        inputs.push(parsed);
     }
     for (index, input) in inputs.iter_mut().enumerate() {
         input.source_id = format!("input-{}", index + 1);
@@ -1294,7 +1347,8 @@ impl EngineConfig {
     }
 
     /// Per-chain LoopGainGuard allowances for the self-capture
-    /// path: (additional chain, Bus chain), each None when that
+    /// path: (additional chain, Bus chain as (loop allowance,
+    /// other-contribution allowance)), each None when that
     /// chain needs no guard (no enabled external slot, or not on
     /// the loop path). The external headroom is split evenly
     /// across the external-bearing chains on the path, and each
@@ -1304,7 +1358,7 @@ impl EngineConfig {
     /// capping the chain at headroom-share + built-in bound
     /// bounds the external remainder without negating a
     /// legitimate built-in boost the route correction paid for.
-    pub fn self_capture_guard_allowances(&self) -> (Option<f32>, Option<f32>) {
+    pub fn self_capture_guard_allowances(&self) -> (Option<f32>, Option<(f32, f32)>) {
         let Some(additional_id) = self.additional_input_id.as_deref() else {
             return (None, None);
         };
@@ -1331,7 +1385,15 @@ impl EngineConfig {
         (
             additional_external
                 .then(|| share + self.node_insert_gain_db(additional_id)),
-            bus_external.then(|| share + self.node_insert_gain_db(bus_id.unwrap_or_default())),
+            // Bus: the loop contribution may use share +
+            // built-in bound; the non-loop (fixed send)
+            // contribution only the built-in bound, so a loud
+            // fixed send cannot lend its envelope to external
+            // boost of the loop component (see dsp.rs).
+            bus_external.then(|| {
+                let builtin = self.node_insert_gain_db(bus_id.unwrap_or_default());
+                (share + builtin, builtin)
+            }),
         )
     }
 
@@ -1631,6 +1693,58 @@ impl EngineConfig {
             .iter()
             .filter(|input| self.mixer_input_capture_needed(activity, &input.source_id))
             .collect()
+    }
+
+    /// Whether the additional input's silence is an abnormal
+    /// state worth a ! badge, as opposed to the normal idle
+    /// state. The badge must not show in the normal state:
+    /// opening the mixer with nothing selected, output OFF,
+    /// muted, or simply nothing playing yet is not a fault.
+    /// - `no_capture`: the user selected an input (device or
+    ///   app), it is routed to Master (directly or via Bus) and
+    ///   not muted/inactive, but capture never established.
+    ///   That is a fault whenever capture is being attempted
+    ///   (settings preview included: the user just picked it).
+    /// - `silent`: capture established but silent. Only while
+    ///   a send is live (call / share / Discord) or the mic
+    ///   test runs is silence unexpected (the ASIO blind-spot
+    ///   warning); idle preview silence is the strip's 無音
+    ///   state line, not a warning.
+    pub fn additional_silence_warning(&self, activity: &Activity) -> (bool, bool) {
+        let Some(additional_id) = self.additional_input_id.as_deref() else {
+            return (false, false);
+        };
+        let Some(input) = self
+            .mixer_inputs
+            .iter()
+            .find(|input| input.source_id == additional_id)
+        else {
+            return (false, false);
+        };
+        let selected = input.device_id.as_deref().is_some_and(|id| !id.is_empty())
+            || input.target_process_id.is_some();
+        if !selected {
+            return (false, false);
+        }
+        let strip = self.node_strip(additional_id).unwrap_or_default();
+        if strip.inactive || strip.muted {
+            return (false, false);
+        }
+        if !self.reaches_destination(additional_id, &["master"]) {
+            return (false, false);
+        }
+        if self
+            .screen_share_suppressed_source_ids(activity)
+            .iter()
+            .any(|id| id == additional_id)
+        {
+            return (false, false);
+        }
+        let send_live = activity.in_call
+            || activity.live_sharing
+            || activity.discord_sending
+            || activity.mic_test_monitor;
+        (true, send_live)
     }
 
     pub fn any_mixer_input_capture_needed(&self, activity: &Activity) -> bool {
@@ -2334,7 +2448,37 @@ mod tests {
         // Static total -24 (additional fader) + 0 (Bus) = -24,
         // headroom 12, split 6 + 6, no built-in gain either side.
         assert_eq!(additional, Some(6.0));
-        assert_eq!(bus, Some(6.0));
+        assert_eq!(bus, Some((6.0, 0.0)));
+    }
+
+    #[test]
+    fn legacy_group_less_wasapi_loopback_canonicalizes_by_name() {
+        // Capture-endpoint loopback saved group-less as
+        // 'wasapi-loopback' (generic track name, endpoint identity
+        // in deviceName): opens as capture, no self-capture.
+        let profile = json!({
+            "sources": [{"id":"input-1","kind":"mixer-input","name":"In1","inputKind":"wasapi-loopback","deviceId":"{cap-1}","deviceName":"Loopback 1-2 (TotalMix)"}],
+            "routes": [{"id":"main","fromId":"input-1","toId":"master-in","enabled":true,"mainOutput":true}]
+        });
+        let config = EngineConfig::from_profile(&profile);
+        assert_eq!(config.mixer_inputs[0].input_group.as_deref(), Some("capture"));
+        assert_eq!(config.mixer_inputs[0].input_kind, "hardware-loopback");
+        assert!(!config.render_loopback_self_capture());
+        // Render endpoint name: stays render loopback.
+        let profile = json!({
+            "sources": [{"id":"input-1","kind":"mixer-input","name":"In1","inputKind":"wasapi-loopback","deviceId":"{spk}","deviceName":"Speakers"}],
+            "routes": [{"id":"main","fromId":"input-1","toId":"master-in","enabled":true,"mainOutput":true}]
+        });
+        let config = EngineConfig::from_profile(&profile);
+        assert_eq!(config.mixer_inputs[0].input_group.as_deref(), Some("render-loopback"));
+        assert!(config.render_loopback_self_capture());
+        // Unmigrated dawShare scalars take the same path.
+        let profile = json!({
+            "dawShare": {"inputKind":"wasapi-loopback","deviceId":"{cap-1}","deviceName":"Stereo Mix (Realtek)"}
+        });
+        let config = EngineConfig::from_profile(&profile);
+        assert_eq!(config.mixer_inputs[0].input_group.as_deref(), Some("capture"));
+        assert!(!config.render_loopback_self_capture());
     }
 
     #[test]
@@ -2784,6 +2928,39 @@ mod tests {
         let monitoring = Activity { in_call: true, mic_test_monitor: true, ..Default::default() };
         assert!(config.mixer_input_capture_needed(&monitoring, "input-1"));
         assert!(config.monitor_playback_enabled());
+    }
+
+    #[test]
+    fn silence_warning_only_when_abnormal_not_normal_idle() {
+        let ui = Activity { studio_ui_visible: true, ..Default::default() };
+        let call = Activity { in_call: true, studio_ui_visible: true, ..Default::default() };
+        // Fresh profile: synthesized additional input, nothing
+        // selected. Normal state: no warning of either kind,
+        // in preview or in a call.
+        let config = EngineConfig::from_profile(&json!({}));
+        assert_eq!(config.additional_silence_warning(&ui), (false, false));
+        assert_eq!(config.additional_silence_warning(&call), (false, false));
+        // Selected + routed: capture failure warns even in
+        // preview; established-but-silent warns only live.
+        let selected = |muted: bool, to: &str| json!({
+            "sources": [{"id":"input-1","kind":"mixer-input","inputKind":"asio-loopback","deviceId":"{if-1}"}],
+            "strips": [{"sourceId":"input-1","muted":muted}],
+            "buses": [{"id":"bus-1","gainDb":0}],
+            "routes": [{"fromId":"input-1","toId":to,"enabled":true,"mainOutput":true}]
+        });
+        let config = EngineConfig::from_profile(&selected(false, "master-in"));
+        assert_eq!(config.additional_silence_warning(&ui), (true, false));
+        assert_eq!(config.additional_silence_warning(&call), (true, true));
+        let mic_test = Activity { mic_test_monitor: true, ..Default::default() };
+        assert_eq!(config.additional_silence_warning(&mic_test), (true, true));
+        // Via Bus counts as routed.
+        let config = EngineConfig::from_profile(&selected(false, "bus-1"));
+        assert_eq!(config.additional_silence_warning(&call), (true, true));
+        // Muted or output OFF: silence is the chosen state.
+        let config = EngineConfig::from_profile(&selected(true, "master-in"));
+        assert_eq!(config.additional_silence_warning(&call), (false, false));
+        let config = EngineConfig::from_profile(&selected(false, "hidden-bus"));
+        assert_eq!(config.additional_silence_warning(&call), (false, false));
     }
 
     #[test]
