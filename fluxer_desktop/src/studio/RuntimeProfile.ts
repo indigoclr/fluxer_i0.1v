@@ -259,18 +259,28 @@ export function projectRuntimeProfile(
 	// graph matches the displayed strips before any edit
 	// materializes them into the saved profile.
 	const savedAdditional = findAdditionalInputSource(profile);
-	const additionalSource: StudioSource = savedAdditional ?? {
-		id: ADDITIONAL_INPUT_ID,
-		kind: 'mixer-input',
-		name: 'In1',
+	const additionalSource: StudioSource = {
+		...(savedAdditional ?? {
+			id: ADDITIONAL_INPUT_ID,
+			kind: 'mixer-input' as const,
+			name: 'In1',
+			enabled: true,
+			deviceId: null,
+			channelPairStart: 0,
+			inputKind: 'wasapi-loopback' as const,
+			inputGroup: 'render-loopback' as const,
+			targetProcessId: null,
+			targetProcessName: null,
+			deviceName: null,
+		}),
+		// No In on/off control is displayed for the additional
+		// track (output OFF / mute / track-off are the visible
+		// silences), so a saved enabled=false must not be a
+		// hidden silence factor: the displayed additional input
+		// is treated as enabled, matching the display selection
+		// (MinimalMixer.ts). The saved value is preserved in
+		// the profile; only this runtime copy is normalized.
 		enabled: true,
-		deviceId: null,
-		channelPairStart: 0,
-		inputKind: 'wasapi-loopback',
-		inputGroup: 'render-loopback',
-		targetProcessId: null,
-		targetProcessName: null,
-		deviceName: null,
 	};
 	const savedAdditionalStrip = profile.strips.find(
 		(strip) => strip.sourceId === additionalSource.id,
