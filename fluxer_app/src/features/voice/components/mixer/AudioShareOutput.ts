@@ -13,6 +13,55 @@
 
 export type AudioShareOutputGroup = 'capture' | 'render-loopback' | 'process-loopback';
 
+/**
+ * Published track name marker for the audio-only share. Peers
+ * use it to present the ScreenShareAudio-only publication as a
+ * screen-share tile despite no video track (and to tell it
+ * apart from a real share's audio / extra studio tracks).
+ */
+export const AUDIO_SHARE_TRACK_NAME_PREFIX = '音声共有: ';
+export const AUDIO_SHARE_TRACK_FALLBACK_NAME = 'オーディオ共有';
+
+export function audioShareTrackName(outputName: string | null | undefined): string {
+	const name = outputName?.trim() ?? '';
+	return name === '' ? AUDIO_SHARE_TRACK_FALLBACK_NAME : `${AUDIO_SHARE_TRACK_NAME_PREFIX}${name}`;
+}
+
+export interface AudioSharePublicationLike {
+	readonly source?: unknown;
+	readonly trackName?: string | null;
+	readonly isMuted?: boolean;
+}
+
+/**
+ * Audio-only share presentation: share audio publication with
+ * no screen-share video. Peers synthesize a placeholder
+ * screen-share tile; a real video share wins.
+ */
+export function isAudioShareOnlyPublications(
+	publications: Iterable<AudioSharePublicationLike>,
+): boolean {
+	let hasAudioShare = false;
+	for (const publication of publications) {
+		if (publication.source === 'screen_share' && publication.isMuted !== true) return false;
+		if (
+			publication.source === 'screen_share_audio' &&
+			publication.isMuted !== true &&
+			isAudioShareTrackName(publication.trackName)
+		) {
+			hasAudioShare = true;
+		}
+	}
+	return hasAudioShare;
+}
+
+export function isAudioShareTrackName(trackName: string | null | undefined): boolean {
+	return (
+		trackName === AUDIO_SHARE_TRACK_FALLBACK_NAME ||
+		(trackName?.startsWith(AUDIO_SHARE_TRACK_NAME_PREFIX) ?? false)
+	);
+}
+
 export interface AudioShareOutputSelection {
 	id: string;
 	group: AudioShareOutputGroup;
