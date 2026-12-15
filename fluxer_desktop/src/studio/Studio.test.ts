@@ -368,7 +368,7 @@ describe('routing validation', () => {
 	});
 });
 
-describe('built-in insert plugins (EQ / compressor / limiter / gate)', () => {
+describe('built-in insert plugins (EQ / compressor / gate / gain+limiter)', () => {
 	it('createBuiltinSlot makes a zero-latency slot with neutral defaults and no file', () => {
 		const eq = createBuiltinSlot('eq', 'builtin-1');
 		expect(eq).toMatchObject({
@@ -420,24 +420,8 @@ describe('built-in insert plugins (EQ / compressor / limiter / gate)', () => {
 		expect(Object.keys(DEFAULT_BUILTIN_PARAMS.compressor).sort()).toEqual(
 			['attackMs', 'kneeDb', 'makeupDb', 'ratio', 'releaseMs', 'rms', 'thresholdDb'].sort(),
 		);
-		expect(createBuiltinSlot('limiter', 'l1').name).toBe('内蔵リミッター');
-		// Upward compression, not input gain: below-threshold signal is
-		// raised by up to upwardMaxBoostDb; the 0 dB default is a
-		// protective limiter only.
-		expect(createBuiltinSlot('limiter', 'l1').builtinParams).toEqual({
-			ceilingDb: -1,
-			thresholdDb: -3,
-			releaseMs: 100,
-			upwardThresholdDb: -24,
-			upwardMaxBoostDb: 0,
-			upwardAttackMs: 100,
-			upwardReleaseMs: 300,
-		});
-		expect(BUILTIN_PLUGIN_DEFS.limiter.description).toContain(
-			'アップワードコンプ: しきい値下を持ち上げ、ピークを上げず音量感',
-		);
-		expect(BUILTIN_PLUGIN_DEFS.limiter.description).toContain('最大ブースト0〜18dB');
-		expect(BUILTIN_PLUGIN_DEFS.limiter.description).toContain('0dBで保護用リミッター');
+		// No standalone limiter kind remains.
+		expect(Object.keys(BUILTIN_PLUGIN_DEFS).sort()).toEqual(['compressor', 'eq', 'gain', 'gate']);
 		// Gate is a built-in insert (not an always-on strip
 		// processor), with the former strip gate's defaults plus range.
 		const gate = createBuiltinSlot('gate', 'g1');
@@ -463,7 +447,7 @@ describe('built-in insert plugins (EQ / compressor / limiter / gate)', () => {
 		);
 		expect(BUILTIN_PLUGIN_DEFS.gate.label).toBe('内蔵ゲート');
 		expect(isBuiltinSlot(gate)).toBe(true);
-		// Gain is the fifth built-in: -inf to +48 dB, 0 dB default.
+		// Gain: -inf to +48 dB, 0 dB default, limiter+TP off.
 		const gain = createBuiltinSlot('gain', 'gain-1');
 		expect(gain).toMatchObject({
 			id: 'gain-1',
@@ -475,7 +459,8 @@ describe('built-in insert plugins (EQ / compressor / limiter / gate)', () => {
 			stateBase64: null,
 			builtinKind: 'gain',
 		});
-		expect(gain.builtinParams).toEqual({gainDb: 0});
+		expect(gain.builtinParams).toEqual({gainDb: 0, limiterEnabled: false, limiterTruePeak: false, limiterCeilingDb: -1, limiterThresholdDb: -3, limiterReleaseMs: 100});
+		expect(BUILTIN_PLUGIN_DEFS.gain.description).toContain('TPトゥルーピーク');
 		expect(BUILTIN_PLUGIN_DEFS.gain.label).toBe('内蔵ゲイン');
 		expect(isBuiltinSlot(gain)).toBe(true);
 		for (const def of Object.values(BUILTIN_PLUGIN_DEFS)) {
@@ -529,24 +514,17 @@ describe('built-in insert plugins (EQ / compressor / limiter / gate)', () => {
 		expect(comp.thresholdDb).toBe(-18);
 		expect(Object.keys(comp).sort()).toEqual(Object.keys(DEFAULT_BUILTIN_PARAMS.compressor).sort());
 
-		const limiter = normalizeBuiltinParams('limiter', {
-			ceilingDb: 3,
-			upwardThresholdDb: -99,
-			upwardMaxBoostDb: 99,
-			upwardAttackMs: 0,
-			upwardReleaseMs: 99999,
+		const gainLim = normalizeBuiltinParams('gain', {
+			gainDb: 12,
+			limiterEnabled: true,
+			limiterTruePeak: true,
+			limiterCeilingDb: 3,
+			limiterThresholdDb: -99,
+			limiterReleaseMs: 99999,
+			upwardMaxBoostDb: 18,
 		});
-		expect(limiter.ceilingDb).toBe(0);
-		expect(limiter.upwardThresholdDb).toBe(-60);
-		expect(limiter.upwardMaxBoostDb).toBe(18);
-		expect(limiter.upwardAttackMs).toBe(10);
-		expect(limiter.upwardReleaseMs).toBe(2000);
-		expect(normalizeBuiltinParams('limiter', {upwardMaxBoostDb: -2}).upwardMaxBoostDb).toBe(0);
-		expect(normalizeBuiltinParams('limiter', {upwardThresholdDb: 3}).upwardThresholdDb).toBe(0);
-		expect(normalizeBuiltinParams('limiter', {upwardAttackMs: 99999}).upwardAttackMs).toBe(1000);
-		expect(normalizeBuiltinParams('limiter', {upwardReleaseMs: 0}).upwardReleaseMs).toBe(10);
-		expect(Object.keys(limiter).sort()).toEqual(Object.keys(DEFAULT_BUILTIN_PARAMS.limiter).sort());
-		expect(normalizeBuiltinParams('limiter', null)).toEqual(DEFAULT_BUILTIN_PARAMS.limiter);
+		expect(gainLim).toEqual({gainDb: 12, limiterEnabled: true, limiterTruePeak: true, limiterCeilingDb: 0, limiterThresholdDb: -24, limiterReleaseMs: 1000});
+		expect(gainLim).not.toHaveProperty('upwardMaxBoostDb');
 		expect(normalizeBuiltinParams('eq', undefined)).toEqual(DEFAULT_BUILTIN_PARAMS.eq);
 
 		const gate = normalizeBuiltinParams('gate', {
@@ -572,9 +550,9 @@ describe('built-in insert plugins (EQ / compressor / limiter / gate)', () => {
 		expect(normalizeBuiltinParams('gate', {thresholdDb: Number.NaN}).thresholdDb).toBe(-45);
 		expect(normalizeBuiltinParams('gate', {rangeDb: -90}).rangeDb).toBe(-90);
 		// Gain: -inf sentinel to +48 dB, unknown keys dropped.
-		expect(normalizeBuiltinParams('gain', {gainDb: 999, bogusKey: 1})).toEqual({gainDb: 48});
-		expect(normalizeBuiltinParams('gain', {gainDb: -999})).toEqual({gainDb: -90});
-		expect(normalizeBuiltinParams('gain', {gainDb: Number.NaN})).toEqual({gainDb: 0});
+		expect(normalizeBuiltinParams('gain', {gainDb: 999, bogusKey: 1})).toEqual({...DEFAULT_BUILTIN_PARAMS.gain, gainDb: 48});
+		expect(normalizeBuiltinParams('gain', {gainDb: -999})).toEqual({...DEFAULT_BUILTIN_PARAMS.gain, gainDb: -90});
+		expect(normalizeBuiltinParams('gain', {gainDb: Number.NaN})).toEqual(DEFAULT_BUILTIN_PARAMS.gain);
 		expect(normalizeBuiltinParams('gain', null)).toEqual(DEFAULT_BUILTIN_PARAMS.gain);
 	});
 
@@ -674,7 +652,7 @@ describe('built-in insert plugins (EQ / compressor / limiter / gate)', () => {
 			},
 		});
 		expect(gainMigrated.masterInserts[0]).toMatchObject({builtinKind: 'gain', path: '', classId: null});
-		expect(gainMigrated.masterInserts[0]!.builtinParams).toEqual({gainDb: 48});
+		expect(gainMigrated.masterInserts[0]!.builtinParams).toEqual({...DEFAULT_BUILTIN_PARAMS.gain, gainDb: 48});
 		expect(gainMigrated.masterInserts[1]!.builtinParams).toMatchObject({rangeDb: -90});
 		const presetJson = JSON.parse(gainMigrated.settings.mixerPresets[0]!.mixerJson!);
 		expect(presetJson.master.insertSlots).toEqual([{id: 'master-gain', enabled: true, bypassed: true}]);
@@ -693,8 +671,15 @@ describe('built-in insert plugins (EQ / compressor / limiter / gate)', () => {
 						stateBase64: 'AAAA',
 					},
 					{
-						...createBuiltinSlot('limiter', 'builtin-limiter'),
-						builtinParams: {upwardThresholdDb: -30, upwardMaxBoostDb: 6, bogusKey: 1},
+						id: 'builtin-limiter',
+						name: '内蔵リミッター',
+						path: '',
+						classId: null,
+						enabled: true,
+						bypassed: true,
+						stateBase64: null,
+						builtinKind: 'limiter',
+						builtinParams: {ceilingDb: -2, thresholdDb: -6, releaseMs: 250, upwardThresholdDb: -30, upwardMaxBoostDb: 6, bogusKey: 1},
 					},
 					{
 						id: 'vst-1',
@@ -720,13 +705,17 @@ describe('built-in insert plugins (EQ / compressor / limiter / gate)', () => {
 			},
 		});
 		const [comp, limiter, vst, future] = migrated.voiceFx.vst3Slots;
+		// Former limiter migrates to gain+limiter on, upward dropped.
 		expect(comp).toMatchObject({builtinKind: 'compressor', path: '', classId: null, stateBase64: null});
 		expect(comp!.builtinParams).toEqual({...DEFAULT_BUILTIN_PARAMS.compressor, thresholdDb: -24, ratio: 4});
-		expect(limiter).toMatchObject({builtinKind: 'limiter', path: '', classId: null, stateBase64: null});
+		expect(limiter).toMatchObject({id: 'builtin-limiter', name: '内蔵ゲイン', builtinKind: 'gain', path: '', classId: null, stateBase64: null, bypassed: true});
 		expect(limiter!.builtinParams).toEqual({
-			...DEFAULT_BUILTIN_PARAMS.limiter,
-			upwardThresholdDb: -30,
-			upwardMaxBoostDb: 6,
+			gainDb: 0,
+			limiterEnabled: true,
+			limiterTruePeak: false,
+			limiterCeilingDb: -2,
+			limiterThresholdDb: -6,
+			limiterReleaseMs: 250,
 		});
 		expect(vst).toMatchObject({path: '/plugins/External.vst3', classId: 'XYZ'});
 		// Unknown kind: slot kept, kind dropped to null, params removed.
@@ -795,7 +784,7 @@ describe('built-in insert plugins (EQ / compressor / limiter / gate)', () => {
 		const withMaster = migrateStudioProfile({
 			...base,
 			masterInserts: [
-				createBuiltinSlot('limiter', 'm-limiter'),
+				{id: 'm-limiter', name: '内蔵リミッター', path: '', classId: null, enabled: true, bypassed: false, stateBase64: null, builtinKind: 'limiter', builtinParams: {ceilingDb: -1, thresholdDb: -3, releaseMs: 100}},
 				...Array.from({length: 6}, (_, i) => ({
 					id: `m-${i}`,
 					classId: null,
@@ -808,7 +797,8 @@ describe('built-in insert plugins (EQ / compressor / limiter / gate)', () => {
 			],
 		});
 		expect(withMaster.masterInserts).toHaveLength(5);
-		expect(withMaster.masterInserts[0]).toMatchObject({builtinKind: 'limiter', path: ''});
+		expect(withMaster.masterInserts[0]).toMatchObject({builtinKind: 'gain', path: ''});
+		expect(withMaster.masterInserts[0]!.builtinParams).toMatchObject({limiterEnabled: true});
 	});
 
 
