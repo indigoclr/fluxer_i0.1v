@@ -278,17 +278,20 @@ impl GateParams {
 /// (BUILTIN_MINUS_INF_DB = -inf exact silence to +48 dB, 0 dB
 /// transparent) followed by an integrated limiter section
 /// (off by default so existing gain slots stay transparent;
-/// migrated former-limiter slots enable it). `limiter_true_peak`
-/// switches the limiter detector to true-peak (TP) mode:
-/// 4x cubic inter-sample peak estimation, zero added latency.
+/// migrated former-limiter slots enable it). Attack/release
+/// are microseconds down to 0 (effectively instant: below one
+/// 48 kHz sample period, 20.833 us, the envelope settles
+/// within a sample). No true-peak mode (removed 2026-12-15).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GainParams {
     pub gain_db: f32,
     pub limiter_enabled: bool,
-    pub limiter_true_peak: bool,
     pub limiter_ceiling_db: f32,
     pub limiter_threshold_db: f32,
-    pub limiter_release_ms: f32,
+    /// 0..=100_000 us (0 = instant attack, former behaviour).
+    pub limiter_attack_us: f32,
+    /// 0..=1_000_000 us (0 = instant release).
+    pub limiter_release_us: f32,
 }
 
 impl Default for GainParams {
@@ -296,10 +299,10 @@ impl Default for GainParams {
         Self {
             gain_db: 0.0,
             limiter_enabled: false,
-            limiter_true_peak: false,
             limiter_ceiling_db: -1.0,
             limiter_threshold_db: -3.0,
-            limiter_release_ms: 100.0,
+            limiter_attack_us: 0.0,
+            limiter_release_us: 100_000.0,
         }
     }
 }
@@ -321,11 +324,17 @@ impl GainParams {
             0.0,
             defaults.limiter_threshold_db,
         );
-        self.limiter_release_ms = clamp_finite(
-            self.limiter_release_ms,
-            10.0,
-            1000.0,
-            defaults.limiter_release_ms,
+        self.limiter_attack_us = clamp_finite(
+            self.limiter_attack_us,
+            0.0,
+            100_000.0,
+            defaults.limiter_attack_us,
+        );
+        self.limiter_release_us = clamp_finite(
+            self.limiter_release_us,
+            0.0,
+            1_000_000.0,
+            defaults.limiter_release_us,
         );
         self
     }
@@ -691,6 +700,18 @@ fn envelope_coeff(time_ms: f32) -> f32 {
     1.0 - (-1.0f32 / frames).exp()
 }
 
+/// Microsecond envelope coefficient. 0 us (and anything far
+/// below one sample period) is effectively instant: the
+/// coefficient reaches 1 within a single frame, unlike
+/// `envelope_coeff`, which floors at one frame (20.833 us).
+fn envelope_coeff_us(time_us: f32) -> f32 {
+    if time_us <= 0.0 {
+        return 1.0;
+    }
+    let frames = time_us / 1_000_000.0 * SAMPLE_RATE as f32;
+    1.0 - (-1.0f32 / frames).exp()
+}
+
 /// Built-in compressor: feedforward, stereo-linked peak or RMS
 /// detector on the input itself, soft knee, attack / release
 /// smoothing on the gain reduction itself (which also bounds
@@ -904,43 +925,21 @@ impl BuiltinGate {
 /// Built-in gain insert: smoothed plain gain (-inf to +48 dB)
 /// followed by the integrated limiter section. Limiter off =
 /// transparent gain (clip indication only). Limiter on =
-/// zero-latency feedforward peak limiting, stereo-linked,
-/// instant attack so the output cap min(ceiling, threshold)
-/// is never exceeded on sample peaks, exponential dB-domain
-/// release. TP (true-peak) mode additionally estimates
-/// inter-sample peaks at 4x sub-sample positions with cubic
-/// interpolation over the last four post-gain samples (no
-/// lookahead/delay, so latency stays 0) and limits against
-/// that estimate, catching peaks the sample values miss.
+/// zero-latency feedforward sample-peak limiting, stereo-linked.
+/// Attack/release are microseconds down to 0: attack 0 is
+/// instant (output cap min(ceiling, threshold) never exceeded
+/// on sample peaks); a nonzero attack lets transients pass
+/// above the cap while the gain settles, by user choice.
+/// Release is exponential in the dB domain; 0 is instant.
+/// No true-peak detection (removed 2026-12-15).
 pub struct BuiltinGain {
     params: GainParams,
     gain: f32,
     gain_target: f32,
     /// Limiter-stage gain (<= 1).
     limiter_gain: f32,
-    /// Last three post-gain, pre-limiter frames for TP estimation.
-    tp_history: [[f32; 2]; 3],
     bypassed: bool,
     clip_hold_frames: usize,
-}
-
-/// Cubic (Lagrange, nodes -3..0) inter-sample peak estimate for
-/// the segment between the previous sample (history[2]) and the
-/// current one, evaluated at 1/4, 1/2 and 3/4 positions plus
-/// both endpoints. Slight over-estimation at very high
-/// frequencies is intentional (safe side for a ceiling).
-fn true_peak_estimate(history: [f32; 3], current: f32) -> f32 {
-    let x = [history[0], history[1], history[2], current];
-    let mut peak = history[2].abs().max(current.abs());
-    for t in [-0.75f32, -0.5, -0.25] {
-        // Lagrange basis for nodes -3, -2, -1, 0.
-        let v = x[0] * (-(t + 2.0) * (t + 1.0) * t / 6.0)
-            + x[1] * ((t + 3.0) * (t + 1.0) * t / 2.0)
-            + x[2] * (-(t + 3.0) * (t + 2.0) * t / 2.0)
-            + x[3] * ((t + 3.0) * (t + 2.0) * (t + 1.0) / 6.0);
-        peak = peak.max(v.abs());
-    }
-    peak
 }
 
 impl BuiltinGain {
@@ -954,21 +953,16 @@ impl BuiltinGain {
             gain,
             gain_target: gain,
             limiter_gain: 1.0,
-            tp_history: [[0.0; 2]; 3],
             bypassed: false,
             clip_hold_frames: 0,
         }
     }
 
     pub fn set_params(&mut self, params: GainParams) {
-        let was_tp = self.params.limiter_enabled && self.params.limiter_true_peak;
         self.params = params.sanitized();
         self.gain_target = builtin_gain(self.params.gain_db);
         if !self.params.limiter_enabled {
             self.limiter_gain = 1.0;
-        }
-        if !(self.params.limiter_enabled && self.params.limiter_true_peak) || !was_tp {
-            self.tp_history = [[0.0; 2]; 3];
         }
     }
 
@@ -978,7 +972,15 @@ impl BuiltinGain {
         }
         let p = self.params;
         let cap = db_to_gain(p.limiter_cap_db());
-        let release_factor = 1.0 / (1.0 - envelope_coeff(p.limiter_release_ms));
+        let attack_coeff = envelope_coeff_us(p.limiter_attack_us);
+        // dB-domain release: multiply by exp(1/frames) per frame.
+        // 0 us (or far below one sample) recovers instantly.
+        let release_frames = p.limiter_release_us / 1_000_000.0 * SAMPLE_RATE as f32;
+        let release_factor = if release_frames <= 0.0 {
+            f32::INFINITY
+        } else {
+            (1.0 / release_frames).min(50.0).exp()
+        };
         for frame in interleaved_stereo.chunks_exact_mut(2) {
             self.gain += (self.gain_target - self.gain) * PARAM_SMOOTH;
             if (self.gain_target - self.gain).abs() < 1e-7 {
@@ -988,22 +990,9 @@ impl BuiltinGain {
                 sanitize(frame[0]) * self.gain,
                 sanitize(frame[1]) * self.gain,
             ];
-            // Clip = pre-limiter peak above 0 dBFS (TP estimate
-            // included in TP mode), separate from limiting GR.
-            let sample_peak = gained[0].abs().max(gained[1].abs());
-            let detect_peak = if p.limiter_enabled && p.limiter_true_peak {
-                true_peak_estimate(
-                    [self.tp_history[0][0], self.tp_history[1][0], self.tp_history[2][0]],
-                    gained[0],
-                )
-                .max(true_peak_estimate(
-                    [self.tp_history[0][1], self.tp_history[1][1], self.tp_history[2][1]],
-                    gained[1],
-                ))
-            } else {
-                sample_peak
-            };
-            self.tp_history = [self.tp_history[1], self.tp_history[2], gained];
+            // Clip = pre-limiter sample peak above 0 dBFS,
+            // separate from limiting GR.
+            let detect_peak = gained[0].abs().max(gained[1].abs());
             if detect_peak > 1.0 {
                 self.clip_hold_frames = CLIP_HOLD_FRAMES;
             } else if self.clip_hold_frames > 0 {
@@ -1016,8 +1005,12 @@ impl BuiltinGain {
                     1.0
                 };
                 if target < self.limiter_gain {
-                    // Instant attack: never above this frame target.
-                    self.limiter_gain = target;
+                    // Attack smoothing; 0 us = instant, so the
+                    // cap is never exceeded on sample peaks.
+                    self.limiter_gain += (target - self.limiter_gain) * attack_coeff;
+                    if (target - self.limiter_gain).abs() < 1e-7 {
+                        self.limiter_gain = target;
+                    }
                 } else {
                     self.limiter_gain = (self.limiter_gain * release_factor).min(target);
                 }
@@ -1116,7 +1109,6 @@ impl BuiltinProcessor {
                 gain.bypassed = bypassed;
                 if bypassed {
                     gain.limiter_gain = 1.0;
-                    gain.tp_history = [[0.0; 2]; 3];
                     gain.clip_hold_frames = 0;
                 }
             }
@@ -1828,7 +1820,7 @@ mod tests {
         let cases = [
             BuiltinParams::Eq(eq_params),
             BuiltinParams::Compressor(CompressorParams::default()),
-            BuiltinParams::Gain(GainParams { limiter_enabled: true, limiter_true_peak: true, ..Default::default() }),
+            BuiltinParams::Gain(GainParams { limiter_enabled: true, ..Default::default() }),
             BuiltinParams::Gate(GateParams::default()),
         ];
         for params in cases {
@@ -2060,14 +2052,15 @@ mod tests {
 
     #[test]
     fn builtin_gain_limiter_ceiling_never_exceeded_and_clip_flag() {
-        // Defaults: limiter+TP off (transparent gain). Enabled:
+        // Defaults: limiter off (transparent gain), attack
+        // 0 us / release 100000 us. Enabled:
         // cap = min(ceiling -1, threshold -3) = -3 dBFS.
         let defaults = GainParams::default();
         assert!(!defaults.limiter_enabled);
-        assert!(!defaults.limiter_true_peak);
         assert_eq!(defaults.limiter_ceiling_db, -1.0);
         assert_eq!(defaults.limiter_threshold_db, -3.0);
-        assert_eq!(defaults.limiter_release_ms, 100.0);
+        assert_eq!(defaults.limiter_attack_us, 0.0);
+        assert_eq!(defaults.limiter_release_us, 100_000.0);
         assert_eq!(BuiltinKind::from_name("limiter"), None);
         let params = GainParams { limiter_enabled: true, ..defaults };
         let mut gain = BuiltinProcessor::new(BuiltinParams::Gain(params));
@@ -2107,60 +2100,76 @@ mod tests {
         let clamped = GainParams {
             limiter_ceiling_db: 3.0,
             limiter_threshold_db: -99.0,
-            limiter_release_ms: 99999.0,
+            limiter_attack_us: 999_999.0,
+            limiter_release_us: 99_999_999.0,
             ..Default::default()
         }
         .sanitized();
         assert_eq!(clamped.limiter_ceiling_db, 0.0);
         assert_eq!(clamped.limiter_threshold_db, -24.0);
-        assert_eq!(clamped.limiter_release_ms, 1000.0);
+        assert_eq!(clamped.limiter_attack_us, 100_000.0);
+        assert_eq!(clamped.limiter_release_us, 1_000_000.0);
+        let clamped = GainParams {
+            limiter_attack_us: -5.0,
+            limiter_release_us: -5.0,
+            ..Default::default()
+        }
+        .sanitized();
+        assert_eq!(clamped.limiter_attack_us, 0.0);
+        assert_eq!(clamped.limiter_release_us, 0.0);
     }
 
     #[test]
-    fn builtin_gain_limiter_true_peak_catches_inter_sample_peak() {
-        // 12 kHz sine at 48 kHz, phase 45 degrees: sample peaks
-        // are only amp/sqrt(2) while the true peak is amp.
-        // amp 0.9: samples 0.636 (-3.9 dB), true peak -0.9 dB.
-        // Ceiling -3 dB: sample-peak mode does not limit, TP
-        // mode must (inter-sample peak above ceiling).
-        let make = |tp: bool| {
+    fn builtin_gain_limiter_attack_release_microseconds_to_zero() {
+        // Attack 0 us: instant, cap never exceeded. Attack
+        // 1 us: below one sample period (20.833 us), still
+        // effectively instant. Attack 1000 us: first frames
+        // overshoot the cap, then settle onto it.
+        let make = |attack_us: f32, release_us: f32| {
             let params = GainParams {
                 limiter_enabled: true,
-                limiter_true_peak: tp,
                 limiter_ceiling_db: -3.0,
                 limiter_threshold_db: 0.0,
+                limiter_attack_us: attack_us,
+                limiter_release_us: release_us,
                 ..Default::default()
             };
-            let mut gain = BuiltinProcessor::new(BuiltinParams::Gain(params));
-            let mut buf = Vec::new();
-            for i in 0..4800 {
-                let v = (2.0 * std::f32::consts::PI * 12_000.0 * i as f32 / SAMPLE_RATE as f32
-                    + std::f32::consts::FRAC_PI_4)
-                    .sin()
-                    * 0.9;
-                buf.push(v);
-                buf.push(v);
-            }
-            let sample_peak = buf.iter().fold(0.0f32, |a, s| a.max(s.abs()));
-            assert!(sample_peak < db_to_gain(-3.0), "sample peak {sample_peak}");
-            gain.process(&mut buf);
-            (gain, buf)
+            BuiltinProcessor::new(BuiltinParams::Gain(params))
         };
-        let (sample_mode, _) = make(false);
-        assert_eq!(sample_mode.gain_reduction_db(), 0.0);
-        assert!(!sample_mode.clip());
-        let (tp_mode, buf) = make(true);
-        assert!(
-            tp_mode.gain_reduction_db() < -1.0,
-            "TP GR={}",
-            tp_mode.gain_reduction_db()
-        );
-        let peak = buf.iter().fold(0.0f32, |a, s| a.max(s.abs()));
-        assert!(peak <= db_to_gain(-3.0) + 1e-6, "peak={peak}");
+        let cap = db_to_gain(-3.0);
+        for attack_us in [0.0, 1.0] {
+            let mut gain = make(attack_us, 100_000.0);
+            let mut buf = vec![0.9f32; 4800 * 2];
+            gain.process(&mut buf);
+            let peak = buf.iter().fold(0.0f32, |a, s| a.max(s.abs()));
+            assert!(peak <= cap + 1e-6, "attack {attack_us}us peak={peak}");
+            assert!(gain.gain_reduction_db() < -1.0);
+        }
+        let mut gain = make(1000.0, 100_000.0);
+        let mut buf = vec![0.9f32; 4800 * 2];
+        gain.process(&mut buf);
+        assert!(buf[0] > cap, "slow attack overshoots first frame: {}", buf[0]);
+        let tail_peak = buf[buf.len() - 200..].iter().fold(0.0f32, |a, s| a.max(s.abs()));
+        assert!(tail_peak <= cap + 1e-4, "settled tail peak={tail_peak}");
 
-        // TP estimate itself: history of the same sine.
-        let est = true_peak_estimate([-0.6364, -0.6364, 0.6364], 0.6364);
-        assert!(est > 0.8, "estimate={est}");
+        // Release 0 us and 1 us: GR recovers on the first
+        // quiet frame. Long release: GR is held.
+        for release_us in [0.0, 1.0] {
+            let mut gain = make(0.0, release_us);
+            let mut burst = vec![0.9f32; 4800 * 2];
+            gain.process(&mut burst);
+            assert!(gain.gain_reduction_db() < -1.0);
+            let mut quiet = vec![0.001f32; 2];
+            gain.process(&mut quiet);
+            assert_eq!(gain.gain_reduction_db(), 0.0, "release {release_us}us");
+            assert_eq!(quiet, vec![0.001, 0.001]);
+        }
+        let mut gain = make(0.0, 1_000_000.0);
+        let mut burst = vec![0.9f32; 4800 * 2];
+        gain.process(&mut burst);
+        let mut quiet = vec![0.001f32; 4800 * 2];
+        gain.process(&mut quiet);
+        assert!(gain.gain_reduction_db() < -1.0, "long release holds GR");
     }
 
     #[test]
@@ -2218,7 +2227,8 @@ mod tests {
     #[test]
     fn builtin_gate_range_minus_inf_is_exact_silence() {
         // Range at the -inf sentinel: closed gate leaks nothing
-        // at all (not even db_to_gain(-90)), GR reports -90.
+        // at all (not even db_to_gain(-90)); GR reports the -90
+        // sentinel, which the editor displays as -∞.
         let params = GateParams {
             range_db: BUILTIN_MINUS_INF_DB,
             ..Default::default()
@@ -2423,7 +2433,7 @@ mod tests {
         let cases = [
             BuiltinParams::Eq(bypass_eq),
             BuiltinParams::Compressor(CompressorParams::default()),
-            BuiltinParams::Gain(GainParams { gain_db: 12.0, limiter_enabled: true, limiter_true_peak: true, ..Default::default() }),
+            BuiltinParams::Gain(GainParams { gain_db: 12.0, limiter_enabled: true, ..Default::default() }),
             BuiltinParams::Gate(GateParams::default()),
         ];
         for params in cases {
@@ -2463,7 +2473,7 @@ mod tests {
                 release_ms: 1.0,
                 makeup_db: 24.0,
             }),
-            BuiltinParams::Gain(GainParams { gain_db: 48.0, limiter_enabled: true, limiter_true_peak: true, limiter_ceiling_db: 0.0, limiter_threshold_db: -24.0, limiter_release_ms: 10.0 }),
+            BuiltinParams::Gain(GainParams { gain_db: 48.0, limiter_enabled: true, limiter_ceiling_db: 0.0, limiter_threshold_db: -24.0, limiter_attack_us: 0.0, limiter_release_us: 0.0 }),
             BuiltinParams::Gate(GateParams {
                 threshold_db: 0.0,
                 attack_ms: 0.1,
