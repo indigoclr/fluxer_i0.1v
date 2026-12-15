@@ -102,6 +102,38 @@ export interface StudioEngineLatencyDiagnostics {
 	readonly captureRingMicMs: number;
 	readonly captureRingInputMs: number;
 	readonly engineProcessMsMax: number;
+	/** Fixed-track capture proof: frames delivered, age of the
+	 * last frame advance, stalled latch (frame absence, not
+	 * silent samples). Absent on old engines. */
+	readonly fixedCaptureFrames?: number;
+	readonly fixedCaptureAgeMs?: number | null;
+	readonly fixedCaptureStalled?: boolean;
+	/** Direct-share capture proof counters (diagnostics). */
+	readonly shareCaptureFrames?: number;
+	readonly shareCaptureAgeMs?: number | null;
+	/** Suppression proof: would-be peak kept out of Bus/Master. */
+	readonly suppressedPeakDb?: number;
+	readonly suppressedRoutes?: number;
+	readonly screenShareDirect?: boolean;
+	readonly audioShareDirectLive?: boolean;
+	readonly audioShareSuppressed?: boolean;
+}
+
+/** Direct-share suppression proof state (engine, on change). */
+export interface StudioSuppressionState {
+	readonly screenShareDirect: boolean;
+	readonly audioShareWanted: boolean;
+	readonly audioShareDirectLive: boolean;
+	/** Audio-share direct output is actually stopped because
+	 * screen-share direct audio wins (one direct track). */
+	readonly audioShareSuppressed: boolean;
+	/** Same-output additional inputs excluded from Bus/Master. */
+	readonly suppressedSourceIds: ReadonlyArray<string>;
+	/** Would-be peak (dB) measured on the excluded routes;
+	 * -120 = suppressed source silent (structural only). */
+	readonly suppressedPeakDb: number;
+	readonly suppressedRoutes: number;
+	readonly atMs: number;
 }
 export interface StudioEngineChainSlotDiag {
 	readonly slotId: string;
@@ -117,6 +149,12 @@ export interface StudioEngineSilenceWarning {
 	readonly source: string;
 	readonly silent: boolean;
 	readonly message: string;
+	/** Fixed-track fault kind: capture-stalled (frames stopped,
+	 * distinct from silent samples) / capture-missing /
+	 * recovered. Absent for plain silence warnings. */
+	readonly kind?: string;
+	readonly framesCaptured?: number;
+	readonly lastFrameAgeMs?: number | null;
 }
 
 export interface StudioEngineLatencySlot {
@@ -162,13 +200,38 @@ export type StudioEngineEvent =
 	| {readonly type: 'plugin-loaded'; readonly slotId: string; readonly name: string; readonly classId: string; readonly path: string; readonly diagnostics: string}
 	| {readonly type: 'error'; readonly message: string; readonly slotId?: string; readonly source?: string}
 	| {readonly type: 'capture-recovered'; readonly source: string}
+	| ({readonly type: 'suppression-state'} & Omit<StudioSuppressionState, 'atMs'>)
 	| {readonly type: 'editor-opened'; readonly slotId: string; readonly name: string; readonly visible: boolean; readonly diagnostics: string}
 	| {readonly type: 'editor-failed'; readonly slotId: string; readonly stage: string; readonly message: string}
 	| {readonly type: 'editor-closed'; readonly slotId: string; readonly x?: number; readonly y?: number}
 	| {readonly type: 'plugin-loading'; readonly slotId: string}
 	| {readonly type: 'editor-opening'; readonly slotId: string}
 	| {readonly type: 'plugin-state'; readonly slotId: string; readonly stateBase64: string}
+	| {
+			readonly type: 'activity-ack';
+			readonly gateSeq: number;
+			readonly voiceSendMuted: boolean;
+			readonly pushToTalkGated: boolean;
+			readonly masterSendBlocked: boolean;
+	  }
 	| {readonly type: 'pong'};
+
+/** Desired Master OUT gate values a gate report must ack. */
+export interface StudioGateValues {
+	readonly voiceSendMuted: boolean;
+	readonly pushToTalkGated: boolean;
+	readonly masterSendBlocked: boolean;
+}
+
+export interface StudioGateAckResult {
+	readonly ok: boolean;
+	/** True only when the native engine itself acked applying
+	 * the gate. False with ok:true means the engine is stopped
+	 * (no Master audio exists; the stored gate is sent on
+	 * spawn before any PCM). */
+	readonly engineAcked: boolean;
+	readonly error: string | null;
+}
 
 export interface StudioEngineStatus {
 	readonly running: boolean;
@@ -188,6 +251,9 @@ export interface StudioEngineStatus {
 	readonly latency: StudioEngineLatency | null;
 	/** Latest measured capture/engine diagnostics (1 Hz), or null. */
 	readonly latencyDiagnostics: StudioEngineLatencyDiagnostics | null;
+	/** Latest suppression proof state, or null before the
+	 * engine first reports it. */
+	readonly suppression: StudioSuppressionState | null;
 	readonly lastError: string | null;
 	/** Fixed-track (standard input) capture failure, or null.
 	 * While set, Master OUT is explicit no-send in Gate 1. */
@@ -205,6 +271,12 @@ export interface StudioEngineStatus {
 	readonly isolatedSlotIds: ReadonlyArray<string>;
 	/** Why the engine is not running, or null while running/starting. */
 	readonly stopReason: string | null;
+	/** Gate ack diagnostics: failure latch + last engine ack. */
+	readonly gateAck: {
+		readonly failed: boolean;
+		readonly lastEngineAckAtMs: number | null;
+		readonly lastEngineAck: StudioGateValues | null;
+	};
 }
 
 export interface StudioEngineCallbacks {
@@ -463,6 +535,29 @@ export function parseEngineEvent(line: string): StudioEngineEvent | null {
 				source: str(raw.source),
 				silent: raw.silent === true,
 				message: str(raw.message),
+				...(str(raw.kind) ? {kind: str(raw.kind)} : {}),
+				...(typeof raw.framesCaptured === 'number' && Number.isFinite(raw.framesCaptured)
+					? {framesCaptured: raw.framesCaptured}
+					: {}),
+				...(raw.lastFrameAgeMs === null ||
+				(typeof raw.lastFrameAgeMs === 'number' && Number.isFinite(raw.lastFrameAgeMs))
+					? {lastFrameAgeMs: raw.lastFrameAgeMs as number | null}
+					: {}),
+			};
+		case 'suppression-state':
+			return {
+				type: 'suppression-state',
+				screenShareDirect: raw.screenShareDirect === true,
+				audioShareWanted: raw.audioShareWanted === true,
+				audioShareDirectLive: raw.audioShareDirectLive === true,
+				audioShareSuppressed: raw.audioShareSuppressed === true,
+				suppressedSourceIds: Array.isArray(raw.suppressedSourceIds)
+					? raw.suppressedSourceIds.filter(
+							(id): id is string => typeof id === 'string' && id !== '',
+						)
+					: [],
+				suppressedPeakDb: num(raw.suppressedPeakDb),
+				suppressedRoutes: num(raw.suppressedRoutes),
 			};
 		case 'latency': {
 			const path = isRecord(raw.path) ? raw.path : null;
@@ -505,6 +600,44 @@ export function parseEngineEvent(line: string): StudioEngineEvent | null {
 				captureRingMicMs: num(raw.captureRingMicMs),
 				captureRingInputMs: num(raw.captureRingInputMs),
 				engineProcessMsMax: num(raw.engineProcessMsMax),
+				...(typeof raw.fixedCaptureFrames === 'number' &&
+				Number.isFinite(raw.fixedCaptureFrames)
+					? {fixedCaptureFrames: raw.fixedCaptureFrames}
+					: {}),
+				...(raw.fixedCaptureAgeMs === null ||
+				(typeof raw.fixedCaptureAgeMs === 'number' &&
+					Number.isFinite(raw.fixedCaptureAgeMs))
+					? {fixedCaptureAgeMs: raw.fixedCaptureAgeMs as number | null}
+					: {}),
+				...(typeof raw.fixedCaptureStalled === 'boolean'
+					? {fixedCaptureStalled: raw.fixedCaptureStalled}
+					: {}),
+				...(typeof raw.shareCaptureFrames === 'number' &&
+				Number.isFinite(raw.shareCaptureFrames)
+					? {shareCaptureFrames: raw.shareCaptureFrames}
+					: {}),
+				...(raw.shareCaptureAgeMs === null ||
+				(typeof raw.shareCaptureAgeMs === 'number' &&
+					Number.isFinite(raw.shareCaptureAgeMs))
+					? {shareCaptureAgeMs: raw.shareCaptureAgeMs as number | null}
+					: {}),
+				...(typeof raw.suppressedPeakDb === 'number' &&
+				Number.isFinite(raw.suppressedPeakDb)
+					? {suppressedPeakDb: raw.suppressedPeakDb}
+					: {}),
+				...(typeof raw.suppressedRoutes === 'number' &&
+				Number.isFinite(raw.suppressedRoutes)
+					? {suppressedRoutes: raw.suppressedRoutes}
+					: {}),
+				...(typeof raw.screenShareDirect === 'boolean'
+					? {screenShareDirect: raw.screenShareDirect}
+					: {}),
+				...(typeof raw.audioShareDirectLive === 'boolean'
+					? {audioShareDirectLive: raw.audioShareDirectLive}
+					: {}),
+				...(typeof raw.audioShareSuppressed === 'boolean'
+					? {audioShareSuppressed: raw.audioShareSuppressed}
+					: {}),
 			};
 		case 'load-failed':
 			return {type: 'load-failed', slotId: str(raw.slotId), reason: str(raw.reason)};
@@ -540,6 +673,14 @@ export function parseEngineEvent(line: string): StudioEngineEvent | null {
 			}
 			return {type: 'plugin-state', slotId: str(raw.slotId), stateBase64: state};
 		}
+		case 'activity-ack':
+			return {
+				type: 'activity-ack',
+				gateSeq: num(raw.gateSeq),
+				voiceSendMuted: raw.voiceSendMuted === true,
+				pushToTalkGated: raw.pushToTalkGated === true,
+				masterSendBlocked: raw.masterSendBlocked === true,
+			};
 		case 'pong':
 			return {type: 'pong'};
 		default:
@@ -675,6 +816,7 @@ export class StudioEngine {
 	private silenceWarnings = new Map<string, StudioEngineSilenceWarning>();
 	private latency: StudioEngineLatency | null = null;
 	private latencyDiagnostics: StudioEngineLatencyDiagnostics | null = null;
+	private suppression: StudioSuppressionState | null = null;
 	private lastLatencyLogAtMs = 0;
 	/** Measured engine->main PCM inter-arrival gaps per bus. */
 	private lastPcmAtByBus = new Map<number, number>();
@@ -753,6 +895,16 @@ export class StudioEngine {
 	private tierOverride: QualityTier | null = null;
 	/** Runtime machine detection (main process); never persisted. */
 	private machineSpec: MachineSpec | null = null;
+	/** Gate ack: monotonic seq stamped on each activity send;
+	 * the engine echoes it in activity-ack after applying. */
+	private gateSeqCounter = 0;
+	private lastSentGateSeq = 0;
+	private lastEngineGateAck: (StudioGateValues & {gateSeq: number; atMs: number}) | null = null;
+	private gateAckWaiters = new Set<() => void>();
+	/** Ack failure latch: OR-ed into masterSendBlocked so an
+	 * unacknowledged gate change fails closed in the engine
+	 * until a later gate report acks. */
+	private gateAckFailed = false;
 
 	/** Apply runtime machine detection and reconfigure if caps move. */
 	public setMachineSpec(spec: MachineSpec | null): void {
@@ -829,6 +981,7 @@ export class StudioEngine {
 			loadingSlotIds: [...this.loadingSlotIds],
 			latency: this.latency,
 			latencyDiagnostics: this.latencyDiagnostics,
+			suppression: this.suppression,
 			lastError: binaryPath == null ? (this.lastError ?? ENGINE_NOT_FOUND_ERROR) : this.lastError,
 			fixedInputError: this.fixedInputError,
 			restartCount: this.restartCount,
@@ -837,6 +990,18 @@ export class StudioEngine {
 			monitorMode: this.activity.studioUiVisible && !this.activity.inCall && !this.activity.liveSharing && !this.activity.discordSending,
 			desiredRunning: this.desiredRunning,
 			isolatedSlotIds: [...this.isolatedSlotIds],
+			gateAck: {
+				failed: this.gateAckFailed,
+				lastEngineAckAtMs: this.lastEngineGateAck?.atMs ?? null,
+				lastEngineAck:
+					this.lastEngineGateAck == null
+						? null
+						: {
+								voiceSendMuted: this.lastEngineGateAck.voiceSendMuted,
+								pushToTalkGated: this.lastEngineGateAck.pushToTalkGated,
+								masterSendBlocked: this.lastEngineGateAck.masterSendBlocked,
+							},
+			},
 			stopReason:
 				this.child != null
 					? null
@@ -855,7 +1020,7 @@ export class StudioEngine {
 	 */
 	public setActivity(activityInput: ActivityState, profile: StudioProfile): void {
 		// Gate < 4: Discord voice send is not wired, so a stale
-		// bot state / manual-test flag / direct IPC report must
+		// bot state / direct IPC report must
 		// not start Discord sending or hold the engine for it.
 		const activity: ActivityState = isDiscordVoiceSendGateOpen()
 			? activityInput
@@ -1189,9 +1354,109 @@ export class StudioEngine {
 	}
 
 	private sendActivity(): void {
-		const json = JSON.stringify({type: 'activity', ...this.activity});
-		if (json === this.lastActivityJson) return;
-		if (this.sendRaw(json)) this.lastActivityJson = json;
+		// Fixed-input capture failure is a Master no-send
+		// condition owned here in main: OR it into the
+		// renderer-reported block so a live Discord send
+		// (mode screen open or closed) stops its Master OUT
+		// portion instead of continuing from the other
+		// strips, and resumes on capture recovery. The
+		// designated-output direct share is added after the
+		// Master gate in the engine and is not gated. The
+		// gate-ack failure latch ORs in the same way: an
+		// unacknowledged mute/PTT/block change fails closed.
+		const effective: ActivityState = {
+			...this.activity,
+			masterSendBlocked:
+				this.activity.masterSendBlocked === true ||
+				this.fixedInputError != null ||
+				this.gateAckFailed,
+		};
+		const baseJson = JSON.stringify({type: 'activity', ...effective});
+		if (baseJson === this.lastActivityJson) return;
+		this.gateSeqCounter += 1;
+		const gateSeq = this.gateSeqCounter;
+		const json = JSON.stringify({type: 'activity', gateSeq, ...effective});
+		if (this.sendRaw(json)) {
+			this.lastActivityJson = baseJson;
+			this.lastSentGateSeq = gateSeq;
+		}
+	}
+
+	/** Engine ack matches desired gate when mute/PTT echo
+	 * exactly and the engine block is at least the desired
+	 * block (main ORs fixed-input failure / ack latch in). */
+	private engineGateAckMatches(desired: StudioGateValues): boolean {
+		const ack = this.lastEngineGateAck;
+		if (ack == null || ack.gateSeq < this.lastSentGateSeq) return false;
+		return (
+			ack.voiceSendMuted === desired.voiceSendMuted &&
+			ack.pushToTalkGated === desired.pushToTalkGated &&
+			(!desired.masterSendBlocked || ack.masterSendBlocked)
+		);
+	}
+
+	/**
+	 * Wait until the native engine acks applying the desired
+	 * gate (deadline-bounded). Engine stopped: ok without an
+	 * engine ack — no Master audio exists and the stored gate
+	 * is sent on spawn before PCM. Timeout/mismatch sets the
+	 * fail-closed latch (Master portion blocked in-engine)
+	 * and returns ok:false; the caller must not claim the
+	 * gate applied. A later acked report clears the latch.
+	 */
+	public async waitForGateAck(
+		desired: StudioGateValues,
+		timeoutMs = 2_000,
+		isLatest: () => boolean = () => true,
+	): Promise<StudioGateAckResult> {
+		if (this.child == null || this.stoppingChild === this.child) {
+			return {ok: true, engineAcked: false, error: null};
+		}
+		// Make sure the latest activity (with this gate) is on
+		// the wire before waiting; dedupe makes this free when
+		// setActivity already sent it.
+		this.sendActivity();
+		const deadlineMs = Date.now() + timeoutMs;
+		for (;;) {
+			if (!isLatest()) {
+				// A newer gate report superseded this one: its
+				// outcome owns the latch, never this stale wait.
+				return {ok: false, engineAcked: false, error: 'superseded by a newer gate report'};
+			}
+			if (this.engineGateAckMatches(desired)) {
+				if (this.gateAckFailed) {
+					this.gateAckFailed = false;
+					this.sendActivity();
+				}
+				return {ok: true, engineAcked: true, error: null};
+			}
+			if (this.child == null) return {ok: true, engineAcked: false, error: null};
+			const remainingMs = deadlineMs - Date.now();
+			if (remainingMs <= 0) break;
+			await new Promise<void>((resolve) => {
+				const timer = setTimeout(() => {
+					this.gateAckWaiters.delete(onAck);
+					resolve();
+				}, remainingMs);
+				const onAck = (): void => {
+					clearTimeout(timer);
+					this.gateAckWaiters.delete(onAck);
+					resolve();
+				};
+				this.gateAckWaiters.add(onAck);
+			});
+		}
+		if (!isLatest()) {
+			return {ok: false, engineAcked: false, error: 'superseded by a newer gate report'};
+		}
+		this.gateAckFailed = true;
+		this.sendActivity();
+		logger.warn('Studio engine gate ack timed out; Master portion fail-closed', {desired});
+		return {
+			ok: false,
+			engineAcked: false,
+			error: `音声エンジンがミュート／PTTゲート適用を確認しませんでした（${timeoutMs}ms）。無送信にしています。`,
+		};
 	}
 
 	private spawnEngine(): boolean {
@@ -1227,6 +1492,7 @@ export class StudioEngine {
 		this.fixedInputError = null;
 		this.lastPcmAtMs = Date.now();
 		this.latencyDiagnostics = null;
+		this.suppression = null;
 		this.lastPcmAtByBus.clear();
 		this.pcmGapMaxMsByBus.clear();
 		this.stderrBuffer = '';
@@ -1236,6 +1502,8 @@ export class StudioEngine {
 		this.lastConfigureProfile = null;
 		this.lastConfigureFingerprint = null;
 		this.lastActivityJson = null;
+		this.lastEngineGateAck = null;
+		this.lastSentGateSeq = 0;
 		this.spawnFailed = false;
 		this.loadedSlotIds.clear();
 		this.loadingSlotIds.clear();
@@ -1390,6 +1658,7 @@ export class StudioEngine {
 		this.levels = null;
 		this.latency = null;
 		this.latencyDiagnostics = null;
+		this.suppression = null;
 		this.silenceWarnings.clear();
 		this.lastConfigureJson = null;
 		this.lastConfigureProfile = null;
@@ -1540,10 +1809,50 @@ export class StudioEngine {
 						source: event.source,
 						silent: true,
 						message: event.message,
+						...(event.kind != null ? {kind: event.kind} : {}),
+						...(event.framesCaptured != null
+							? {framesCaptured: event.framesCaptured}
+							: {}),
+						...(event.lastFrameAgeMs !== undefined
+							? {lastFrameAgeMs: event.lastFrameAgeMs}
+							: {}),
 					});
 				} else {
 					this.silenceWarnings.delete(event.source);
 				}
+				// Fixed-track capture fault (missing or frame-
+				// stalled) is Master explicit no-send, not a mere
+				// silence badge: latch fixedInputError so the
+				// activity block ORs masterSendBlocked and the
+				// bridge state deactivates Master. The engine
+				// also emits error/capture-recovered for the
+				// same transition; this keeps the latch correct
+				// even if only the warning arrives. Recovery
+				// (frames advancing again) clears it.
+				if (
+					event.source === 'voice-mic' &&
+					(event.kind === 'capture-stalled' ||
+						event.kind === 'capture-missing' ||
+						event.kind === 'recovered')
+				) {
+					const nextError = event.silent ? event.message : null;
+					if (this.fixedInputError !== nextError) {
+						this.fixedInputError = nextError;
+						this.sendActivity();
+					}
+				}
+				break;
+			case 'suppression-state':
+				this.suppression = {
+					screenShareDirect: event.screenShareDirect,
+					audioShareWanted: event.audioShareWanted,
+					audioShareDirectLive: event.audioShareDirectLive,
+					audioShareSuppressed: event.audioShareSuppressed,
+					suppressedSourceIds: event.suppressedSourceIds,
+					suppressedPeakDb: event.suppressedPeakDb,
+					suppressedRoutes: event.suppressedRoutes,
+					atMs: Date.now(),
+				};
 				break;
 			case 'latency':
 				// Engine chain state is authoritative for loading
@@ -1587,6 +1896,36 @@ export class StudioEngine {
 					captureRingMicMs: event.captureRingMicMs,
 					captureRingInputMs: event.captureRingInputMs,
 					engineProcessMsMax: event.engineProcessMsMax,
+					...(event.fixedCaptureFrames != null
+						? {fixedCaptureFrames: event.fixedCaptureFrames}
+						: {}),
+					...(event.fixedCaptureAgeMs !== undefined
+						? {fixedCaptureAgeMs: event.fixedCaptureAgeMs}
+						: {}),
+					...(event.fixedCaptureStalled != null
+						? {fixedCaptureStalled: event.fixedCaptureStalled}
+						: {}),
+					...(event.shareCaptureFrames != null
+						? {shareCaptureFrames: event.shareCaptureFrames}
+						: {}),
+					...(event.shareCaptureAgeMs !== undefined
+						? {shareCaptureAgeMs: event.shareCaptureAgeMs}
+						: {}),
+					...(event.suppressedPeakDb != null
+						? {suppressedPeakDb: event.suppressedPeakDb}
+						: {}),
+					...(event.suppressedRoutes != null
+						? {suppressedRoutes: event.suppressedRoutes}
+						: {}),
+					...(event.screenShareDirect != null
+						? {screenShareDirect: event.screenShareDirect}
+						: {}),
+					...(event.audioShareDirectLive != null
+						? {audioShareDirectLive: event.audioShareDirectLive}
+						: {}),
+					...(event.audioShareSuppressed != null
+						? {audioShareSuppressed: event.audioShareSuppressed}
+						: {}),
 				};
 				const nowMs = Date.now();
 				if (nowMs - this.lastLatencyLogAtMs >= 10000) {
@@ -1597,6 +1936,12 @@ export class StudioEngine {
 						captureRingMicMs: event.captureRingMicMs,
 						captureRingInputMs: event.captureRingInputMs,
 						engineProcessMsMax: event.engineProcessMsMax,
+						fixedCaptureFrames: event.fixedCaptureFrames ?? null,
+						fixedCaptureAgeMs: event.fixedCaptureAgeMs ?? null,
+						fixedCaptureStalled: event.fixedCaptureStalled ?? null,
+						shareCaptureFrames: event.shareCaptureFrames ?? null,
+						shareCaptureAgeMs: event.shareCaptureAgeMs ?? null,
+						suppressedPeakDb: event.suppressedPeakDb ?? null,
 						pcmGapMaxMsByBus: Object.fromEntries(this.pcmGapMaxMsByBus),
 						droppedPcmFrames: this.droppedPcmFrames,
 					});
@@ -1643,12 +1988,16 @@ export class StudioEngine {
 			case 'error':
 				this.lastError = event.message;
 				this.lastErrorSource = event.source ?? event.slotId ?? null;
-				if (event.source === 'voice-mic') this.fixedInputError = event.message;
+				if (event.source === 'voice-mic' && this.fixedInputError !== event.message) {
+					this.fixedInputError = event.message;
+					this.sendActivity();
+				}
 				logger.warn('Studio engine error event', {message: event.message, source: event.source ?? null});
 				break;
 			case 'capture-recovered':
-				if (event.source === 'voice-mic') {
+				if (event.source === 'voice-mic' && this.fixedInputError != null) {
 					this.fixedInputError = null;
+					this.sendActivity();
 				}
 				if (
 					this.lastErrorSource === event.source ||
@@ -1696,6 +2045,16 @@ export class StudioEngine {
 				if (!this.wantsEngine() && this.child != null) {
 					this.scheduleShutdown(this.powerGraceMs);
 				}
+				break;
+			case 'activity-ack':
+				this.lastEngineGateAck = {
+					gateSeq: event.gateSeq,
+					voiceSendMuted: event.voiceSendMuted,
+					pushToTalkGated: event.pushToTalkGated,
+					masterSendBlocked: event.masterSendBlocked,
+					atMs: Date.now(),
+				};
+				for (const waiter of [...this.gateAckWaiters]) waiter();
 				break;
 			case 'pong':
 				break;
