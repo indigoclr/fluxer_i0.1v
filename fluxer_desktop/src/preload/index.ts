@@ -992,13 +992,15 @@ contextBridge.exposeInMainWorld('fluxerStudio', {
 	discordSetSending: (enabled: boolean) => ipcRenderer.invoke('fluxer-studio:discord-set-sending', enabled),
 	discordSendMessage: (channelId: string, content: string) =>
 		ipcRenderer.invoke('fluxer-studio:discord-send-message', channelId, content),
-	discordMessages: (channelId: string, limit: number, force?: boolean) =>
-		ipcRenderer.invoke('fluxer-studio:discord-messages', channelId, limit, force === true),
+	discordMessages: (channelId: string, limit: number, force?: boolean, explicit?: boolean) =>
+		ipcRenderer.invoke('fluxer-studio:discord-messages', channelId, limit, force === true, explicit === true),
 	discordOverview: (guildId: string, full?: boolean) => ipcRenderer.invoke('fluxer-studio:discord-overview', guildId, full === true),
 	discordAction: (action: string, payload: unknown) =>
 		ipcRenderer.invoke('fluxer-studio:discord-action', action, payload),
 	discordSetReceiving: (enabled: boolean) =>
 		ipcRenderer.invoke('fluxer-studio:discord-set-receiving', enabled),
+	discordReceivePlaybackReport: (report: unknown) =>
+		ipcRenderer.send('fluxer-studio:discord-receive-playback', report),
 	discordValidate: () => ipcRenderer.invoke('fluxer-studio:discord-validate'),
 	discordNotifications: () => ipcRenderer.invoke('fluxer-studio:discord-notifications'),
 	onDiscordNotification: (callback: (notification: unknown) => void) => {
