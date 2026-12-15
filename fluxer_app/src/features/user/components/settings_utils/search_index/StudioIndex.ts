@@ -68,7 +68,7 @@ export const studioIndex: Array<SearchableSettingDescriptor> = [
 		'studio-discord-bot-invite',
 		'studio-discord',
 		'Discord Bot招待URL',
-		['Discord', 'Bot招待', '招待URL', 'invite', '権限プリセット'],
+		['Discord', 'Bot招待', '招待URL', 'invite'],
 		'Botをサーバーへ追加するURL。Discordモード設定への入口。',
 	),
 	studioItem(
