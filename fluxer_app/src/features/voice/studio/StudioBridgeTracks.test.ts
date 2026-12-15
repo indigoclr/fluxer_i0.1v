@@ -39,7 +39,7 @@ describe('muteSyncTargetForPublication (studio tracks excluded)', () => {
 		).toBeNull();
 	});
 
-	it('explicit-bypass mic follows mic mute, real share audio follows mute-stream-audio', () => {
+	it('Gate 0 standard mic follows mic mute, real share audio follows mute-stream-audio', () => {
 		expect(
 			muteSyncTargetForPublication({
 				studioOwned: false,
