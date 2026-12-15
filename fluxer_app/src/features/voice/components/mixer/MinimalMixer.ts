@@ -146,44 +146,173 @@ export const SEND_SILENT_GAIN_DB = -60;
 export type AdditionalOutput = 'master' | 'bus' | 'off';
 
 /**
+ * Engine solo-in-place node condition (graph.rs is_solo_node):
+ * solo && !muted && !inactive. The fader, preamp and source
+ * enabled flag do not stop a solo from gating the other
+ * tracks: a soloed additional input parked at -60 dB or 0%
+ * preamp still silences the fixed track in the engine, so
+ * the doubling warning must not light in that state either.
+ * A solo only gates when it also has an audible route to a
+ * destination (graph.rs solo_keys): the additional input
+ * routed OFF gates nothing, while Bus1's Master route is
+ * always present in the minimal configuration.
+ */
+function isSoloNode(node: {solo: boolean; muted: boolean; inactive?: boolean}): boolean {
+	return node.solo && !node.muted && node.inactive !== true;
+}
+
+function stripPasses(strip: MixerStripLike): boolean {
+	return (
+		!strip.muted &&
+		strip.gainDb > SEND_SILENT_GAIN_DB &&
+		strip.inactive !== true &&
+		(strip.preampPercent ?? 100) > 0
+	);
+}
+
+/**
+ * Whether the fixed -> Bus1 send actually feeds Bus1 in the
+ * real state (the Bus input summary), regardless of whether
+ * Bus1 itself passes signal on to Master. Solo gating of
+ * this leg follows the engine: a soloed additional input
+ * with a routed output gates the send, but a soloed Bus1
+ * does not (routes feeding a soloed bus are exempt), and a
+ * soloed / Solo Safe fixed track is never gated.
+ */
+export function fixedSendFeedsBus(selection: MinimalMixerSelection): boolean {
+	const {fixedSend, fixedSource, fixedStrip, additionalStrip, additionalOutput} = selection;
+	const sendPasses =
+		fixedSend.enabled &&
+		fixedSend.muted !== true &&
+		fixedSend.gainDb > SEND_SILENT_GAIN_DB &&
+		fixedSource.enabled &&
+		stripPasses(fixedStrip);
+	if (!sendPasses) return false;
+	if (fixedStrip.solo || fixedStrip.soloSafe === true) return true;
+	return !(isSoloNode(additionalStrip) && additionalOutput !== 'off');
+}
+
+/**
+ * Whether the additional input actually feeds Bus1 in the
+ * real state (the Bus input summary): output Bus1, strip
+ * passing, and not solo-gated. A soloed fixed track gates
+ * it; a soloed Bus1 does not (feeder exemption); its own
+ * solo / Solo Safe exempts it.
+ */
+export function additionalFeedsBus(selection: MinimalMixerSelection): boolean {
+	const {fixedStrip, additionalSource, additionalStrip, additionalOutput} = selection;
+	if (additionalOutput !== 'bus' || !additionalSource.enabled || !stripPasses(additionalStrip)) {
+		return false;
+	}
+	if (additionalStrip.solo || additionalStrip.soloSafe === true) return true;
+	return !isSoloNode(fixedStrip);
+}
+
+export interface PluginSlotStateLike {
+	slotId: string;
+	failed?: boolean;
+	/** External VST3 load/reload in flight. */
+	loading?: boolean;
+}
+
+/**
+ * Whether an insert chain currently silences its whole track:
+ * an enabled, unbypassed slot that faulted, or an external
+ * VST3 slot still loading (built-ins load synchronously, so a
+ * loading flag on one is not a silence). Fault and loading
+ * both mean no dry pass, so summaries and warnings must treat
+ * a loading feeder exactly like a faulted one.
+ */
+export function chainSilent(
+	slots: ReadonlyArray<MixerInsertSlotLike>,
+	pluginSlots: ReadonlyArray<PluginSlotStateLike> | null | undefined,
+): boolean {
+	if (pluginSlots == null || pluginSlots.length === 0) return false;
+	return slots.some(
+		(slot) =>
+			slot.enabled &&
+			!slot.bypassed &&
+			pluginSlots.some(
+				(entry) =>
+					entry.slotId === slot.id &&
+					(entry.failed === true || (entry.loading === true && slot.builtinKind == null)),
+				),
+	);
+}
+
+/**
+ * Silent insert chains of the two Bus1 feeder tracks (faulted
+ * or still loading; see chainSilent). A silent chain delivers
+ * nothing to Bus1, so that feeder leaves the summary. Bus1's
+ * own silent chain is deliberately not an input here: the
+ * feeders still arrive at Bus1 and Bus1 itself goes silent,
+ * exactly like Bus1 mute / -60 dB / 0% preamp, which likewise
+ * keep the input summary (the Bus strip's own badge shows
+ * the state). fixedSendAudible answers the different
+ * question "does the send reach Master OUT", so it does take
+ * the Bus1 chain state into account.
+ */
+export interface BusInputChainSilence {
+	fixedChainSilent?: boolean;
+	additionalChainSilent?: boolean;
+}
+
+/**
+ * Bus1 input summary names, in signal order. Both entries
+ * follow the same real-state rule: a source is listed only
+ * while it actually feeds Bus1 (mute / -60 dB / inactive /
+ * 0% preamp / solo gate / feeder chain fault or plugin
+ * loading remove it). Bus1's own mute, fader, preamp and
+ * chain state do not remove its inputs from the summary.
+ * Solo gating follows the engine (graph.rs is_solo_node:
+ * solo && !muted && !inactive), so a silent-but-soloed
+ * feeder still gates the other leg even though its own
+ * entry is gone.
+ */
+export function busInputSummaryNames(
+	selection: MinimalMixerSelection,
+	chainSilence: BusInputChainSilence = {},
+): Array<string> {
+	const names: Array<string> = [];
+	if (!chainSilence.fixedChainSilent && fixedSendFeedsBus(selection)) {
+		names.push(`${selection.fixedSource.name}センド`);
+	}
+	if (!chainSilence.additionalChainSilent && additionalFeedsBus(selection)) {
+		names.push(selection.additionalSource.name);
+	}
+	return names;
+}
+
+/**
  * Whether the fixed -> Bus1 send actually reaches Master OUT
  * audibly (so Master-direct and Bus1 copies really sum). The
  * doubling warning must not light when any leg is silent in
  * the real state: send / fixed strip / Bus1 muted, at -60 dB
  * or inactive, a 0% input preamp on the fixed strip or Bus1,
- * the fixed source disabled, or solo-in-place gating the
- * fixed track (another audible solo while the fixed track is
- * neither soloed nor Solo Safe; a soloed Bus1 still receives
- * the send but the Master-direct copy is gated, so the two
- * copies do not sum). Lighting the ! badge for a state that
- * cannot sound is the always-on warning this guards against.
+ * the fixed source disabled, a silent fixed/Bus1 insert
+ * chain (faulted or plugin loading; that track is silent,
+ * never dry), or solo-in-place
+ * gating either copy (a soloed Bus1 still receives the send
+ * but the Master-direct copy is gated, so the two copies do
+ * not sum). Lighting the ! badge for a state that cannot
+ * sound is the always-on warning this guards against.
  */
-export function fixedSendAudible(selection: MinimalMixerSelection): boolean {
-	const {fixedSend, fixedSource, fixedStrip, additionalSource, additionalStrip, additionalOutput, bus} = selection;
-	const legsAudible =
-		fixedSend.enabled &&
-		fixedSend.muted !== true &&
-		fixedSend.gainDb > SEND_SILENT_GAIN_DB &&
-		fixedSource.enabled &&
-		!fixedStrip.muted &&
-		fixedStrip.gainDb > SEND_SILENT_GAIN_DB &&
-		fixedStrip.inactive !== true &&
-		(fixedStrip.preampPercent ?? 100) > 0 &&
+export function fixedSendAudible(
+	selection: MinimalMixerSelection,
+	chainIsSilent = false,
+): boolean {
+	if (chainIsSilent || !fixedSendFeedsBus(selection)) return false;
+	const {fixedStrip, bus} = selection;
+	const busPasses =
 		!bus.muted &&
 		bus.gainDb > SEND_SILENT_GAIN_DB &&
 		bus.inactive !== true &&
 		(bus.preampPercent ?? 100) > 0;
-	if (!legsAudible) return false;
+	if (!busPasses) return false;
+	// The send leg is already known to feed Bus1; only the
+	// Master-direct copy can still be solo-gated, by Bus1.
 	if (fixedStrip.solo || fixedStrip.soloSafe === true) return true;
-	const busSoloAudible = bus.solo && !bus.muted && bus.inactive !== true;
-	const additionalSoloAudible =
-		additionalStrip.solo &&
-		!additionalStrip.muted &&
-		additionalStrip.inactive !== true &&
-		additionalStrip.gainDb > SEND_SILENT_GAIN_DB &&
-		additionalOutput !== 'off' &&
-		additionalSource.enabled;
-	return !busSoloAudible && !additionalSoloAudible;
+	return !isSoloNode(bus);
 }
 
 
@@ -378,6 +507,29 @@ export function resolveAdditionalOutput(
 	return 'off';
 }
 
+/**
+ * External VST3 stages actually in the minimal chains
+ * (fixed / In1 / Bus1) for the load warning. Built-in inserts
+ * (iEQ/iGATE/iCOMP/iLIMIT), empty wells and deactivated slots
+ * do not count; legacy extra tracks/buses and Master inserts
+ * are not wired and do not count either. Bypassed external
+ * slots stay loaded, so they count.
+ */
+export function countExternalVst3Slots(profile: MixerProfileLike): number {
+	const selection = selectMinimalMixer(profile);
+	const chains = [
+		profile.voiceFx.vst3Slots ?? [],
+		selection.additionalStrip.inserts ?? [],
+		selection.bus.inserts ?? [],
+	];
+	return chains.reduce(
+		(total, slots) =>
+			total +
+			slots.filter((slot) => slot.builtinKind == null && slot.empty !== true && slot.enabled).length,
+		0,
+	);
+}
+
 export function selectMinimalMixer(profile: MixerProfileLike): MinimalMixerSelection {
 	const savedFixedSource =
 		profile.sources.find((source) => source.id === FIXED_TRACK_SOURCE_ID) ??
@@ -566,7 +718,7 @@ export function additionalSelfCaptures(selection: MinimalMixerSelection): boolea
 }
 
 /** Effective-gain cap for feedback / self-capture loops (dB).
- * Mirrors FEEDBACK_LOOP_GAIN_CAP_DB in BusInput.ts / Mixer.ts;
+ * Mirrors FEEDBACK_LOOP_GAIN_CAP_DB in Mixer.ts;
  * duplicated as a literal here to keep this module import-light
  * for the panel warning (the values must move together). */
 export const SELF_CAPTURE_GAIN_CAP_DB = -12;
