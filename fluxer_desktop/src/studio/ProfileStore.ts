@@ -639,7 +639,14 @@ function migrateLegacyDawShareProfile(raw: Record<string, unknown>): Record<stri
 		?? routes.find((route) => route.fromId === newIdByIndex.get(0));
 	for (let index = 0; index < count; index += 1) {
 		const sourceId = newIdByIndex.get(index)!;
-		if (!routes.some((route) => route.fromId === sourceId)) {
+		// No selection = unassigned and silent: never invent a
+		// main route to Master for an input the user never
+		// routed. An explicit saved selection keeps its route.
+		const migrated = migratedByIndex.get(index);
+		const assigned =
+			(typeof migrated?.deviceId === 'string' && migrated.deviceId !== '') ||
+			(typeof migrated?.targetProcessId === 'number' && migrated.targetProcessId > 0);
+		if (assigned && !routes.some((route) => route.fromId === sourceId)) {
 			routes.push({
 				...(primaryRoute ?? {toId: MASTER_IN_ID, enabled: true, gainDb: 0}),
 				id: `route-${sourceId}-master`,
@@ -736,8 +743,17 @@ export function migrateStudioProfile(raw: unknown): StudioProfile {
 					// pair: a group-only process save opens as process
 					// loopback, and a capture endpoint mislabeled
 					// 'wasapi-loopback' never opens as render.
+					// Unassigned mixer input (no device, no target
+					// app, no saved kind/group) stays unassigned:
+					// canonicalizing it invented a capture
+					// selection for In1 from the start.
+					const hasSelection =
+						(typeof source.deviceId === 'string' && source.deviceId !== '') ||
+						(typeof source.targetProcessId === 'number' && source.targetProcessId > 0) ||
+						rawInputKind !== undefined ||
+						rawInputGroup !== undefined;
 					const canonical =
-						kind === 'mixer-input'
+						kind === 'mixer-input' && hasSelection
 							? canonicalCaptureSelection({
 									inputKind: rawInputKind ?? null,
 									inputGroup: rawInputGroup ?? null,
