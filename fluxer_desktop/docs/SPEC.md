@@ -1939,3 +1939,11 @@ Windows実機・実プラグイン・実Discord未検証。
 | 維持項目 | 維持 | フリーズ、プリセット、エディタ位置、品質手動ロック、演出オフ、WASAPI、マイクテスト |
 
 - 内蔵エフェクトポップアップ可動範囲（2026-12-15）: `clampBuiltinEditorPosition` は右端 `viewport.width-96`、下端 `viewport.height-48` まで許可し、左8px・上はウィンドウバー予約を維持。初期アンカーは全体表示、保存位置の部分画面外は保持。共通 `ChannelStrip`／bodyポータルのため通話・設定内ミキサー・Discordモードで同一。状態: 実装済み（単体テスト）、Windows実機確認未了。
+
+### 実機問題修正（2026-12-15）
+- 初期ストリップ Mic→Bus1〜Bus6→Master、汎用バスのみ（voice-bus等特殊処理削除）、＋入力（上限8）／＋Bus。OUT宛先はバス＋Masterのみ、Monitorはキュー。旧宛先はMasterへ正規化・並行畳み込み。
+- Master OUTは単一ステレオMicrophoneトラックpublish。masterRoutedで到達判定し未到達時は標準マイク維持＋警告。標準IOガード、AudioContext running確認。
+- 音声共有マーカーにより相手側画面共有プレースホルダ合成。
+- Discord受信キャッチアップ最大12フレーム、ジッタ120ms、保持30秒、再プライム60ms。
+- Discord履歴forceはIPC経由でmainキャッシュ無効化、エラー表示、中央はチャンネル行クリックのみ開、履歴ボタン、テーマ変数のみ。
+- 状態: 実装済み・配線済み、ビルド／実機確認未了。
