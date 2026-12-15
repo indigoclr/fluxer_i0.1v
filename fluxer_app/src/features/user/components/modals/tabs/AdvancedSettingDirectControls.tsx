@@ -36,6 +36,7 @@ import {
 } from '@app/features/user/components/modals/tabs/advanced_settings_tab/AdvancedChatControls';
 import {DeveloperModeControl} from '@app/features/user/components/modals/tabs/advanced_settings_tab/AdvancedClientDeveloperControls';
 import {
+	ClearHttpCacheControl,
 	HardwareAccelerationControl,
 	NativeTitleBarControl,
 	SourceMapsControl,
@@ -101,6 +102,7 @@ export const DIRECT_CONTROL_ITEM_IDS = new Set([
 	'accessibility-stay-interactive-unfocused',
 	'advanced-native-title-bar',
 	'advanced-hardware-acceleration',
+	'desktop-clear-http-cache',
 	'desktop-source-maps',
 ]);
 
@@ -324,6 +326,10 @@ export const AdvancedSettingControl = observer(({item}: {item: SearchableSetting
 		case 'accessibility-stay-interactive-unfocused':
 			return (
 				<StayInteractiveUnfocusedControl data-flx="user.advanced-setting-direct-controls.advanced-setting-control.stay-interactive-unfocused-control" />
+			);
+		case 'desktop-clear-http-cache':
+			return (
+				<ClearHttpCacheControl data-flx="user.advanced-setting-direct-controls.advanced-setting-control.clear-http-cache-control" />
 			);
 		case 'desktop-source-maps':
 			return (
