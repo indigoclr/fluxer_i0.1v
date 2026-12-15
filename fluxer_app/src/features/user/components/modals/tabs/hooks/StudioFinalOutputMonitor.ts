@@ -12,7 +12,10 @@
  * unavailable, the context cannot run, or the selected output
  * device cannot be routed, this returns null / never becomes
  * ready and the test shows Master unavailable instead of
- * silently playing the raw mic or the wrong device.
+ * silently playing the raw mic or the wrong device. A stale
+ * selection (device unplugged) is the one explicit exception:
+ * it plays on the default route, exactly as the selectors'
+ * not-detected notice states, with the selection preserved.
  */
 
 import {
@@ -22,6 +25,7 @@ import {
 } from '@app/features/voice/studio/LatencyDiagnostics';
 import {setMicTestMonitorActive} from '@app/features/voice/studio/StudioLocalMonitor';
 import {studioRingWorkletSource} from '@app/features/voice/studio/StudioWorkletSource';
+import {resolveStoredOutputSinkId, routeOutputToSink} from '@app/features/voice/utils/OutputSinkRouting';
 
 /** Master OUT bus: the mic test listens to it itself. */
 export const FINAL_OUTPUT_MONITOR_BUS = 1;
@@ -50,19 +54,33 @@ export interface FinalOutputMonitor {
 	outputGain: GainNode;
 	/** Resolves true once final-output PCM actually arrives. */
 	ready: Promise<boolean>;
+	/** Proof counters: latest Master OUT frame / frame count. */
+	lastFrameAtMs(): number;
+	framesReceived(): number;
 	stop(): void;
 }
+
+/** Ready-then-stalled deadline for the mic-test return. */
+export const FINAL_OUTPUT_STALL_MS = 1_500;
 
 export async function startFinalOutputMonitor(options: {
 	outputGain: number;
 	delaySeconds: number;
 	/** Selected standard output device; ''/'default' = system default. */
 	outputDeviceId?: string;
+	/** Playback stall/recovery after ready: frame absence,
+	 * context leaving 'running', or worklet render stop. The
+	 * test must show unavailable, never keep claiming return. */
+	onPlaybackState?: (stalled: boolean, reason: string) => void;
 }): Promise<FinalOutputMonitor | null> {
 	const globals = window as unknown as StudioGlobals;
 	if (globals.fluxerStudio == null || globals.fluxerStudioPcm == null) return null;
-	const sinkId =
-		options.outputDeviceId == null || options.outputDeviceId === 'default' ? '' : options.outputDeviceId;
+	// Effective sink: a stale selection (device unplugged)
+	// starts on the default route, matching the selectors'
+	// not-detected notice, with the stored selection preserved
+	// for reconnect. Callers may already pass the effective id;
+	// resolving again also covers a device vanishing since.
+	const sinkId = await resolveStoredOutputSinkId(options.outputDeviceId ?? '');
 	// Suppress Monitor playback BEFORE subscribing / waking the
 	// engine: frames arriving during setup must not play in both
 	// the Monitor player and this mic-test return (same Master
@@ -82,7 +100,11 @@ export async function startFinalOutputMonitor(options: {
 			numberOfOutputs: 1,
 			outputChannelCount: [2],
 		});
-		node.port.onmessage = (event) => recordStudioWorkletStats('mic-test', event.data);
+		let lastRenderedAtMs = 0;
+		node.port.onmessage = (event) => {
+			recordStudioWorkletStats('mic-test', event.data);
+			lastRenderedAtMs = Date.now();
+		};
 		recordStudioContextLatency('mic-test', context);
 		const analyser = context.createAnalyser();
 		analyser.fftSize = 2048;
@@ -98,36 +120,9 @@ export async function startFinalOutputMonitor(options: {
 		// always played to the system default destination, so with a
 		// non-default output (e.g. an audio interface) the mic-test
 		// return was inaudible while the test reported running.
-		let routed = false;
-		if (sinkId !== '') {
-			const sinkable = context as AudioContext & {setSinkId?: (id: string) => Promise<void>};
-			if (typeof sinkable.setSinkId === 'function') {
-				try {
-					await sinkable.setSinkId(sinkId);
-					routed = true;
-				} catch {
-					routed = false;
-				}
-			}
-			if (!routed) {
-				// Media-element route for output-device selection.
-				elementDestination = context.createMediaStreamDestination();
-				elementDestination.channelCount = 2;
-				elementDestination.channelCountMode = 'explicit';
-				elementDestination.channelInterpretation = 'speakers';
-				element = new Audio();
-				element.autoplay = true;
-				element.muted = false;
-				element.volume = 1;
-				element.srcObject = elementDestination.stream;
-				if (typeof element.setSinkId !== 'function') throw new Error('setSinkId unavailable');
-				await element.setSinkId(sinkId);
-				gain.connect(elementDestination);
-				await element.play();
-				routed = true;
-			}
-		}
-		if (!routed) gain.connect(context.destination);
+		const routedSink = await routeOutputToSink({context, source: gain, sinkId});
+		element = routedSink.element;
+		elementDestination = routedSink.elementDestination;
 		if (context.state === 'suspended') await context.resume().catch(() => undefined);
 		// A suspended/interrupted context plays nothing; do not
 		// claim the Master OUT path.
@@ -137,13 +132,38 @@ export async function startFinalOutputMonitor(options: {
 			resolveReady = resolve;
 		});
 		const timeout = setTimeout(() => resolveReady(false), 2500);
+		let lastFrameAtMs = 0;
+		let framesReceived = 0;
+		let playbackStalled = false;
 		const unsubscribe = globals.fluxerStudioPcm.subscribe((frame) => {
 			if (frame.bus !== FINAL_OUTPUT_MONITOR_BUS || frame.channels !== 2 || frame.sampleRate !== 48000) return;
 			recordStudioPcmReceipt(frame.bus, frame.sentAtMs, Date.now(), 'mic-test');
+			lastFrameAtMs = Date.now();
+			framesReceived += 1;
 			clearTimeout(timeout);
 			resolveReady(true);
 			node.port.postMessage(frame.samples);
 		});
+		// Post-ready stall watchdog: ready once is not proof
+		// forever. Frame absence / context stop / render stop
+		// reports stalled; fresh frames report recovery.
+		const stallWatchdog = setInterval(() => {
+			if (lastFrameAtMs === 0) return;
+			const nowMs = Date.now();
+			const reason =
+				nowMs - lastFrameAtMs > FINAL_OUTPUT_STALL_MS
+					? 'mic-test-pcm-stopped'
+					: context.state !== 'running'
+						? 'mic-test-context-not-running'
+						: lastRenderedAtMs > 0 && nowMs - lastRenderedAtMs > 3_000
+							? 'mic-test-render-stopped'
+							: null;
+			const stalled = reason != null;
+			if (stalled !== playbackStalled) {
+				playbackStalled = stalled;
+				options.onPlaybackState?.(stalled, reason ?? 'mic-test-playing');
+			}
+		}, 250);
 		await globals.fluxerStudio
 			.updateActivity({source: 'mic-test', micTestMonitor: true})
 			.catch(() => undefined);
@@ -152,9 +172,12 @@ export async function startFinalOutputMonitor(options: {
 			analyser,
 			outputGain: gain,
 			ready,
+			lastFrameAtMs: () => lastFrameAtMs,
+			framesReceived: () => framesReceived,
 			stop(): void {
 				if (stopped) return;
 				stopped = true;
+				clearInterval(stallWatchdog);
 				if (suppressionHeld) {
 					suppressionHeld = false;
 					setMicTestMonitorActive(false);
