@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 /**
- * Tracks owned by a running studio bridge (Voice + Live master
- * tracks and the direct audio-share track). Live and direct
- * share publish with the ScreenShareAudio source, so screen-share
+ * Tracks owned by a running studio bridge (Master track and
+ * the direct audio-share track). Direct share publishes with
+ * the ScreenShareAudio source, so screen-share
  * handling must never treat them as screen-share audio: stopping/
  * reconfiguring a share, the publication cap, mute sync and
  * reconnect snapshots all exclude these tracks, otherwise master
