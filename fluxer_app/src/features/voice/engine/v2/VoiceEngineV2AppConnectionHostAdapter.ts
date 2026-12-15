@@ -22,6 +22,7 @@ import {
 	type VoiceConnectionSnapshot,
 } from '@app/features/voice/engine/VoiceConnectionStateMachine';
 import {VoiceConnectionThrottle} from '@app/features/voice/engine/VoiceConnectionThrottle';
+import {withVoiceTimeout} from '@app/features/voice/engine/VoiceTeardown';
 import {
 	createE2EEKeyProvider,
 	createE2EEWorker,
@@ -78,6 +79,8 @@ const QUEUED_JOIN_MAX_RETRY_MS = 30_000;
 const QUEUED_JOIN_MIN_JITTER_MS = 250;
 const QUEUED_JOIN_MAX_RETRIES = 30;
 const VIDEO_DECODER_EXCLUSION_TIMEOUT_MS = 500;
+const ROOM_CONNECT_TIMEOUT_MS = 15000;
+const E2EE_SETUP_TIMEOUT_MS = 10000;
 
 export interface VoiceServerUpdateData {
 	token: string;
@@ -366,6 +369,33 @@ class VoiceEngineV2AppConnectionHostAdapter extends Store {
 		this.throttle.setLatestAttemptId(this.connectionSnapshot.context.connectionAttemptId + 1);
 	}
 
+	private runConnectionCleanupStep(step: string, action: () => void): void {
+		try {
+			action();
+		} catch (error) {
+			// Gate 0: studio/room cleanup failure must never prevent
+			// the connection-state transition that clears the UI.
+			logger.warn('Voice connection cleanup step failed; continuing', {step, error});
+		}
+	}
+
+	private notifyStudioDisconnectedSafely(): void {
+		this.runConnectionCleanupStep('notify-studio-disconnected', () => notifyStudioRoomDisconnected());
+	}
+
+	private notifyStudioConnectedSafely(room: Room): void {
+		this.runConnectionCleanupStep('notify-studio-connected', () =>
+			notifyStudioRoomConnected(room.localParticipant),
+		);
+	}
+
+	private disconnectRoomSafely(room: Room | null, label: string, stopTracks?: boolean): void {
+		if (!room) return;
+		this.runConnectionCleanupStep(`${label}-remove-listeners`, () => room.removeAllListeners());
+		this.runConnectionCleanupStep(`${label}-disconnect`, () => room.disconnect(stopTracks));
+		this.runConnectionCleanupStep(`${label}-release-e2ee`, () => releaseE2EEWorker(room));
+	}
+
 	startConnection(guildId: string | null, channelId: string): boolean {
 		assertOptionalNonEmptyString(guildId, 'startConnection.guildId');
 		assertNonEmptyString(channelId, 'startConnection.channelId');
@@ -415,10 +445,29 @@ class VoiceEngineV2AppConnectionHostAdapter extends Store {
 			onHotSwapComplete,
 			onConnectFailed,
 		).catch((error) => {
-			// Never leave an unhandled rejection / stuck in-flight flag.
+			// Never leave an unhandled rejection, stuck in-flight
+			// flag, or a connecting UI with no failure/retry state.
 			logger.error('Voice server update handling failed', {error});
 			this.throttle.setInFlightConnect(false);
-			notifyStudioRoomDisconnected();
+			this.notifyStudioDisconnectedSafely();
+			const {connected, connecting, guildId, channelId, connectionId} = this.connectionState;
+			if (connecting && !connected && channelId != null) {
+				this.update(() => {
+					this.transitionConnection({type: 'connection.failed', reason: 'error'});
+				});
+				this.reconnect.setReconnectState('error');
+				void Promise.resolve(
+					onConnectFailed?.(
+						guildId,
+						channelId,
+						connectionId,
+						this.connectionSnapshot.context.connectionAttemptId,
+						error,
+					),
+				).catch((callbackError: unknown) =>
+					logger.warn('Voice connect-failed callback failed', {error: callbackError}),
+				);
+			}
 		});
 	}
 
@@ -511,8 +560,8 @@ class VoiceEngineV2AppConnectionHostAdapter extends Store {
 		let shouldStopPreviousRoomTracks = true;
 		if (previousRoom) {
 			shouldStopPreviousRoomTracks = isChannelMove || onBeforeReconnect?.(isChannelMove, previousRoom) !== true;
-			previousRoom.removeAllListeners();
-			holdVoiceMeshConversion(previousRoom, true);
+			this.runConnectionCleanupStep('previous-room-remove-listeners', () => previousRoom?.removeAllListeners());
+			this.runConnectionCleanupStep('previous-room-hold-mesh', () => holdVoiceMeshConversion(previousRoom, true));
 			if (isChannelMove) {
 				this.disconnectPreviousRoom(previousRoom);
 				previousRoom = null;
@@ -556,8 +605,8 @@ class VoiceEngineV2AppConnectionHostAdapter extends Store {
 		const closeRoom = () => {
 			if (roomClosed) return;
 			roomClosed = true;
-			releaseE2EEWorker(room);
-			onRoomClosed?.(room, attemptId);
+			this.runConnectionCleanupStep('close-room-release-e2ee', () => releaseE2EEWorker(room));
+			this.runConnectionCleanupStep('close-room-callback', () => onRoomClosed?.(room, attemptId));
 		};
 		const failConnectBeforeRoomConnect = (message: string, error?: unknown) => {
 			logger.error(message, error);
@@ -569,7 +618,11 @@ class VoiceEngineV2AppConnectionHostAdapter extends Store {
 			});
 			this.throttle.setInFlightConnect(false);
 			this.reconnect.setReconnectState('error');
-			void onConnectFailed?.(guildId, resolvedChannelId, connectionId, attemptId, error ?? new Error(message));
+			void Promise.resolve(
+				onConnectFailed?.(guildId, resolvedChannelId, connectionId, attemptId, error ?? new Error(message)),
+			).catch((callbackError: unknown) =>
+				logger.warn('Voice connect-failed callback failed', {error: callbackError}),
+			);
 		};
 		const connectRoom = () => {
 			if (!this.isLatestConnectionAttempt(attemptId)) {
@@ -583,8 +636,18 @@ class VoiceEngineV2AppConnectionHostAdapter extends Store {
 			}
 			logger.debug('Attempting to connect to LiveKit', {endpoint, guildId, channelId: resolvedChannelId});
 			const connectOptions = createRoomConnectOptions();
-			room
-				.connect(endpoint, token, connectOptions)
+			const connectPromise = room.connect(endpoint, token, connectOptions);
+			// If the timeout/disconnect wins, a late success must
+			// disconnect the stale room instead of resurrecting it.
+			void connectPromise.then(
+				() => {
+					if (!this.isLatestConnectionAttempt(attemptId) || this.connectFailed) {
+						this.disconnectRoomSafely(room, 'late-connect');
+					}
+				},
+				() => undefined,
+			);
+			withVoiceTimeout(connectPromise, ROOM_CONNECT_TIMEOUT_MS, 'LiveKit room connect timed out')
 				.then(() => {
 					this.disconnectPreviousRoom(previousRoom, shouldStopPreviousRoomTracks);
 					logger.debug('LiveKit connection succeeded');
@@ -613,6 +676,7 @@ class VoiceEngineV2AppConnectionHostAdapter extends Store {
 				})
 				.catch((error) => {
 					closeRoom();
+					this.disconnectRoomSafely(room, 'failed-connect');
 					this.disconnectPreviousRoom(previousRoom);
 					logger.error('LiveKit connection failed', {error, endpoint});
 					if (this.isLatestConnectionAttempt(attemptId)) {
@@ -621,7 +685,10 @@ class VoiceEngineV2AppConnectionHostAdapter extends Store {
 						});
 						this.throttle.setInFlightConnect(false);
 						this.reconnect.setReconnectState('error');
-						void onConnectFailed?.(guildId, resolvedChannelId, connectionId, attemptId, error);
+						void Promise.resolve(onConnectFailed?.(guildId, resolvedChannelId, connectionId, attemptId, error)).catch(
+							(callbackError: unknown) =>
+								logger.warn('Voice connect-failed callback failed', {error: callbackError}),
+						);
 					}
 				});
 		};
@@ -630,9 +697,14 @@ class VoiceEngineV2AppConnectionHostAdapter extends Store {
 				failConnectBeforeRoomConnect('Cannot join E2EE voice channel because E2EE setup failed');
 				return;
 			}
-			void e2eeKeyProvider
-				.setKey(e2eeKey)
-				.then(() => room.setE2EEEnabled(true))
+			void withVoiceTimeout(
+				(async () => {
+					await e2eeKeyProvider.setKey(e2eeKey);
+					await room.setE2EEEnabled(true);
+				})(),
+				E2EE_SETUP_TIMEOUT_MS,
+				'E2EE setup timed out',
+			)
 				.then(() => {
 					connectRoom();
 				})
@@ -941,21 +1013,14 @@ class VoiceEngineV2AppConnectionHostAdapter extends Store {
 		if (!this.hotSwapState.inProgress) return;
 		const {pendingRoom, previousRoom} = this.hotSwapState;
 		logger.debug('Aborting region hot-swap');
-		if (pendingRoom) {
-			try {
-				pendingRoom.removeAllListeners();
-				pendingRoom.disconnect(false);
-			} catch (error) {
-				logger.warn('Failed to disconnect pending hot-swap room', {error});
-			}
-			releaseE2EEWorker(pendingRoom);
+		try {
+			if (pendingRoom) this.disconnectRoomSafely(pendingRoom, 'pending-hot-swap', false);
+		} finally {
+			this.update(() => { this.transitionConnection({type: 'hotSwap.abort'}); });
+			this.runConnectionCleanupStep('release-mesh-hold', () => holdVoiceMeshConversion(previousRoom, false));
+			this.runConnectionCleanupStep('clear-hot-swap-timeout', () => this.clearHotSwapTimeout());
+			this.runConnectionCleanupStep('clear-hot-swap-queue', () => this.clearHotSwapQueue());
 		}
-		this.update(() => {
-			this.transitionConnection({type: 'hotSwap.abort'});
-		});
-		holdVoiceMeshConversion(previousRoom, false);
-		this.clearHotSwapTimeout();
-		this.clearHotSwapQueue();
 	}
 
 	markConnected(): void {
@@ -968,9 +1033,8 @@ class VoiceEngineV2AppConnectionHostAdapter extends Store {
 		this.reconnect.setLastConnectedChannel(guildId, channelId);
 		this.throttle.setInFlightConnect(false);
 		this.reconnect.resetOnConnection();
-		// Studio PCM bridge: starts only if studio activity is enabled.
 		if (this.connectionState.room != null) {
-			notifyStudioRoomConnected(this.connectionState.room.localParticipant);
+			this.notifyStudioConnectedSafely(this.connectionState.room);
 		}
 		assert.ok(this.connectionState.connected, 'markConnected post-condition: connection state reflects connected');
 		logger.debug('Connection established');
@@ -978,13 +1042,12 @@ class VoiceEngineV2AppConnectionHostAdapter extends Store {
 
 	markDisconnected(reason: 'user' | 'error' | 'server' = 'user'): void {
 		assertDisconnectReason(reason, 'markDisconnected.reason');
-		notifyStudioRoomDisconnected();
-		this.update(() => {
-			this.transitionConnection({type: 'connection.disconnected', reason});
-		});
-		this.invalidateThrottleAttempt();
-		this.throttle.setInFlightConnect(false);
-		this.reconnect.setReconnectState(reason);
+		try { this.notifyStudioDisconnectedSafely(); } finally {
+			this.update(() => { this.transitionConnection({type: 'connection.disconnected', reason}); });
+			this.runConnectionCleanupStep('invalidate-throttle', () => this.invalidateThrottleAttempt());
+			this.runConnectionCleanupStep('clear-in-flight', () => this.throttle.setInFlightConnect(false));
+			this.runConnectionCleanupStep('reconnect-state', () => this.reconnect.setReconnectState(reason));
+		}
 		logger.debug('Connection terminated', {reason});
 	}
 
@@ -998,70 +1061,55 @@ class VoiceEngineV2AppConnectionHostAdapter extends Store {
 
 	markReconnected(): void {
 		assert.ok(this.connectionSnapshot !== null, 'markReconnected pre-condition: connection snapshot present');
-		if (this.connectionState.room != null) {
-			notifyStudioRoomConnected(this.connectionState.room.localParticipant);
+		try {
+			if (this.connectionState.room != null) this.notifyStudioConnectedSafely(this.connectionState.room);
+		} finally {
+			this.update(() => { this.transitionConnection({type: 'connection.reconnected'}); });
+			this.runConnectionCleanupStep('reconnect-reset', () => this.reconnect.resetOnConnection());
 		}
-		this.update(() => {
-			this.transitionConnection({type: 'connection.reconnected'});
-		});
-		this.reconnect.resetOnConnection();
 		logger.debug('Connection reconnected');
 	}
 
 	disconnectFromVoiceChannel(reason: 'user' | 'error' | 'server' = 'user'): void {
 		assertDisconnectReason(reason, 'disconnectFromVoiceChannel.reason');
-		notifyStudioRoomDisconnected();
 		const {room} = this.connectionState;
-		this.update(() => {
-			this.isLocalDisconnecting = reason === 'user';
-		});
-		this.clearVoiceServerTimeout();
-		this.abortHotSwap();
-		if (room) {
-			room.removeAllListeners();
-			room.disconnect();
-			releaseE2EEWorker(room);
+		try {
+			this.notifyStudioDisconnectedSafely();
+			this.update(() => { this.isLocalDisconnecting = reason === 'user'; });
+			this.runConnectionCleanupStep('clear-voice-server-timeout', () => this.clearVoiceServerTimeout());
+			this.runConnectionCleanupStep('abort-hot-swap', () => this.abortHotSwap());
+			this.disconnectRoomSafely(room, 'disconnect');
+		} finally {
+			this.update(() => { this.transitionConnection({type: 'connection.disconnected', reason}); });
+			this.runConnectionCleanupStep('invalidate-throttle', () => this.invalidateThrottleAttempt());
+			this.runConnectionCleanupStep('clear-in-flight', () => this.throttle.setInFlightConnect(false));
+			this.runConnectionCleanupStep('reconnect-state', () => this.reconnect.setReconnectState(reason));
+			this.update(() => { this.isLocalDisconnecting = false; });
 		}
-		this.update(() => {
-			this.transitionConnection({type: 'connection.disconnected', reason});
-		});
-		this.invalidateThrottleAttempt();
-		this.reconnect.setReconnectState(reason);
-		this.update(() => {
-			this.isLocalDisconnecting = false;
-		});
 		logger.debug('Disconnected from voice channel', {reason});
 	}
 
 	disconnectForChannelMove(): void {
-		notifyStudioRoomDisconnected();
 		assert.ok(this.connectionSnapshot !== null, 'disconnectForChannelMove pre-condition: connection snapshot present');
 		const {room} = this.connectionState;
-		this.clearVoiceServerTimeout();
-		this.abortHotSwap();
-		if (room) {
-			room.removeAllListeners();
-			room.disconnect();
-			releaseE2EEWorker(room);
+		try {
+			this.notifyStudioDisconnectedSafely();
+			this.runConnectionCleanupStep('clear-voice-server-timeout', () => this.clearVoiceServerTimeout());
+			this.runConnectionCleanupStep('abort-hot-swap', () => this.abortHotSwap());
+			this.disconnectRoomSafely(room, 'channel-move');
+		} finally {
+			this.update(() => { this.transitionConnection({type: 'connection.disconnectForChannelMove'}); });
+			this.runConnectionCleanupStep('invalidate-throttle', () => this.invalidateThrottleAttempt());
+			this.runConnectionCleanupStep('clear-in-flight', () => this.throttle.setInFlightConnect(false));
 		}
-		this.update(() => {
-			this.transitionConnection({type: 'connection.disconnectForChannelMove'});
-		});
-		this.invalidateThrottleAttempt();
 		logger.debug('Disconnected for channel move (preserving connectionId)');
 	}
 
 	private disconnectRoomForTerminalUnload(room: Room | null, label: string): void {
-		notifyStudioRoomDisconnected();
+		this.notifyStudioDisconnectedSafely();
 		if (!room) return;
-		try {
-			room.removeAllListeners();
-			room.disconnect();
-			logger.debug('Terminal unload LiveKit room disconnect requested', {label});
-		} catch (error) {
-			logger.warn('Terminal unload LiveKit room disconnect failed', {label, error});
-		}
-		releaseE2EEWorker(room);
+		this.disconnectRoomSafely(room, `terminal-unload-${label}`);
+		logger.debug('Terminal unload LiveKit room disconnect requested', {label});
 	}
 
 	hasTerminalUnloadTransports(): boolean {
@@ -1070,26 +1118,26 @@ class VoiceEngineV2AppConnectionHostAdapter extends Store {
 	}
 
 	disconnectTransportsForTerminalUnload(): void {
-		assert.ok(
-			this.connectionSnapshot !== null,
-			'disconnectTransportsForTerminalUnload pre-condition: snapshot present',
-		);
+		assert.ok(this.connectionSnapshot !== null, 'disconnectTransportsForTerminalUnload pre-condition: snapshot present');
 		const {room} = this.connectionState;
 		const {pendingRoom, previousRoom} = this.hotSwapState;
-		this.clearVoiceServerTimeout();
-		this.clearHotSwapTimeout();
-		this.clearHotSwapQueue();
-		this.disconnectRoomForTerminalUnload(pendingRoom, 'pending-hot-swap');
-		if (previousRoom && previousRoom !== room && previousRoom !== pendingRoom) {
-			this.disconnectRoomForTerminalUnload(previousRoom, 'previous-hot-swap');
+		try {
+			this.runConnectionCleanupStep('clear-voice-server-timeout', () => this.clearVoiceServerTimeout());
+			this.runConnectionCleanupStep('clear-hot-swap-timeout', () => this.clearHotSwapTimeout());
+			this.runConnectionCleanupStep('clear-hot-swap-queue', () => this.clearHotSwapQueue());
+			this.disconnectRoomForTerminalUnload(pendingRoom, 'pending-hot-swap');
+			if (previousRoom && previousRoom !== room && previousRoom !== pendingRoom) {
+				this.disconnectRoomForTerminalUnload(previousRoom, 'previous-hot-swap');
+			}
+			this.disconnectRoomForTerminalUnload(room, 'current');
+		} finally {
+			this.runConnectionCleanupStep('clear-in-flight', () => this.throttle.setInFlightConnect(false));
+			this.update(() => {
+				this.isLocalDisconnecting = false;
+				this.transitionConnection({type: 'connection.cleanup'});
+			});
+			this.runConnectionCleanupStep('invalidate-throttle', () => this.invalidateThrottleAttempt());
 		}
-		this.disconnectRoomForTerminalUnload(room, 'current');
-		this.throttle.setInFlightConnect(false);
-		this.update(() => {
-			this.isLocalDisconnecting = false;
-			this.transitionConnection({type: 'connection.cleanup'});
-		});
-		this.invalidateThrottleAttempt();
 	}
 
 	markReconnectionAttempted(): void {
@@ -1128,14 +1176,17 @@ class VoiceEngineV2AppConnectionHostAdapter extends Store {
 
 	resetConnectionState(): void {
 		assert.ok(this.connectionSnapshot !== null, 'resetConnectionState pre-condition: snapshot present');
-		notifyStudioRoomDisconnected();
-		this.abortHotSwap();
-		this.update(() => {
-			this.isLocalDisconnecting = false;
-			this.transitionConnection({type: 'connection.reset'});
-		});
-		this.invalidateThrottleAttempt();
-		this.throttle.setInFlightConnect(false);
+		try {
+			this.notifyStudioDisconnectedSafely();
+			this.runConnectionCleanupStep('abort-hot-swap', () => this.abortHotSwap());
+		} finally {
+			this.update(() => {
+				this.isLocalDisconnecting = false;
+				this.transitionConnection({type: 'connection.reset'});
+			});
+			this.runConnectionCleanupStep('invalidate-throttle', () => this.invalidateThrottleAttempt());
+			this.runConnectionCleanupStep('clear-in-flight', () => this.throttle.setInFlightConnect(false));
+		}
 	}
 
 	clearInFlightConnect(): void {
@@ -1145,15 +1196,18 @@ class VoiceEngineV2AppConnectionHostAdapter extends Store {
 
 	abortConnection(): void {
 		assert.ok(this.connectionSnapshot !== null, 'abortConnection pre-condition: snapshot present');
-		notifyStudioRoomDisconnected();
-		this.clearVoiceServerTimeout();
-		this.abortHotSwap();
-		this.update(() => {
-			this.isLocalDisconnecting = false;
-			this.transitionConnection({type: 'connection.abort'});
-		});
-		this.invalidateThrottleAttempt();
-		this.throttle.setInFlightConnect(false);
+		try {
+			this.notifyStudioDisconnectedSafely();
+			this.runConnectionCleanupStep('clear-voice-server-timeout', () => this.clearVoiceServerTimeout());
+			this.runConnectionCleanupStep('abort-hot-swap', () => this.abortHotSwap());
+		} finally {
+			this.update(() => {
+				this.isLocalDisconnecting = false;
+				this.transitionConnection({type: 'connection.abort'});
+			});
+			this.runConnectionCleanupStep('invalidate-throttle', () => this.invalidateThrottleAttempt());
+			this.runConnectionCleanupStep('clear-in-flight', () => this.throttle.setInFlightConnect(false));
+		}
 		logger.debug('Connection aborted due to gateway error');
 	}
 
@@ -1198,7 +1252,7 @@ class VoiceEngineV2AppConnectionHostAdapter extends Store {
 		} catch (error) {
 			logger.warn('Failed to disconnect previous room', error);
 		}
-		releaseE2EEWorker(previousRoom);
+		this.runConnectionCleanupStep('previous-room-release-e2ee', () => releaseE2EEWorker(previousRoom));
 	}
 
 	private getPreviousRoomNonScreenShareTracks(previousRoom: Room): Array<LocalTrack> {
@@ -1278,26 +1332,26 @@ class VoiceEngineV2AppConnectionHostAdapter extends Store {
 	}
 
 	cleanup(): void {
-		notifyStudioRoomDisconnected();
 		assert.ok(this.connectionSnapshot !== null, 'cleanup pre-condition: snapshot present');
 		assert.ok(this.hotSwapOperationQueue.length <= 4096, 'cleanup pre-condition: queue under cap');
 		const {room} = this.connectionState;
-		this.clearVoiceServerTimeout();
-		this.abortHotSwap();
-		if (room) {
-			room.removeAllListeners();
-			room.disconnect();
-			releaseE2EEWorker(room);
+		try {
+			this.notifyStudioDisconnectedSafely();
+			this.runConnectionCleanupStep('clear-voice-server-timeout', () => this.clearVoiceServerTimeout());
+			this.runConnectionCleanupStep('abort-hot-swap', () => this.abortHotSwap());
+			this.disconnectRoomSafely(room, 'cleanup');
+		} finally {
+			this.update(() => {
+				this.isLocalDisconnecting = false;
+				this.transitionConnection({type: 'connection.cleanup'});
+			});
+			this.runConnectionCleanupStep('throttle-reset', () => this.throttle.reset());
+			this.runConnectionCleanupStep('invalidate-throttle', () => this.invalidateThrottleAttempt());
+			this.runConnectionCleanupStep('reconnect-cleanup', () => this.reconnect.cleanup());
 		}
-		this.update(() => {
-			this.isLocalDisconnecting = false;
-			this.transitionConnection({type: 'connection.cleanup'});
-		});
-		this.throttle.reset();
-		this.invalidateThrottleAttempt();
-		this.reconnect.cleanup();
 		logger.debug('Cleanup complete');
 	}
+
 }
 
 export default new VoiceEngineV2AppConnectionHostAdapter();
