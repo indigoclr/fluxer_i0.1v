@@ -77,8 +77,8 @@ export const studioSections: ReadonlyArray<SectionDefinition> = [
 	studioSection(
 		'studio-mixer',
 		msg({message: 'ミキサー', comment: 'Studio settings section label.'}),
-		msg({message: 'ミキサー全体設定と入口。編集はミキサー。', comment: 'Settings section description. One-line summary.'}),
-		['ミキサー', 'mixer', 'フェーダー', 'パン', 'センド', 'send', 'ルーティング', 'プリアンプ', 'フリーズ', 'freeze', '初期化', 'Narrow', 'Wide', 'メーター', 'ピークホールド'],
+		msg({message: '音声チェック上のミキサーで直接編集（通話ミキサーと同一状態）。', comment: 'Settings section description. One-line summary.'}),
+		['ミキサー', 'mixer', 'フェーダー', 'パン', 'センド', 'send', 'ルーティング', 'プリアンプ', 'フリーズ', 'freeze', '初期化', 'メーター', 'ピークホールド'],
 	),
 	studioSection(
 		'studio-tracks',
@@ -91,12 +91,6 @@ export const studioSections: ReadonlyArray<SectionDefinition> = [
 		msg({message: 'Discord', comment: 'Studio settings section label.'}),
 		msg({message: 'Discord出力・設定への入口。', comment: 'Settings section description. One-line summary.'}),
 		['Discord', 'Bot', 'トークン', 'token', '招待', '通知'],
-	),
-	studioSection(
-		'studio-test',
-		msg({message: '通話テスト', comment: 'Studio settings section label.'}),
-		msg({message: '通話／Live共有／Discord送信の有効化。', comment: 'Settings section description. One-line summary.'}),
-		['通話テスト', 'call test', '有効化', 'Live共有', 'Discord送信', '全機能を有効化'],
 	),
 	studioSection(
 		'studio-screen-share',
