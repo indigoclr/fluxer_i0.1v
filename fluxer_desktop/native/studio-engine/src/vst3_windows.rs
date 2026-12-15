@@ -1432,6 +1432,12 @@ pub struct EditorShared {
     /// across captures when no controller exists yet (editor
     /// never opened), so unload cannot erase it.
     controller_state: Vec<u8>,
+    /// The one state-capture gate for this plug-in, shared with
+    /// WindowsPlugin and the UI thread: EVERY vendor getState
+    /// for persistence (debounce request, editor WM_CLOSE,
+    /// teardown) goes through it, so none bypasses coalescing
+    /// or the hang watchdog.
+    capture_gate: std::sync::Arc<crate::vst3::StateCaptureGate>,
 }
 
 // COM pointers are only dereferenced under the shared Mutex or on
@@ -1539,7 +1545,10 @@ pub fn load_plugin(slot: &SlotConfig) -> Result<LoadedPlugin, String> {
     }
 }
 
-fn load_plugin_inner(slot: &SlotConfig) -> Result<LoadedPlugin, String> {
+fn load_plugin_inner(
+    slot: &SlotConfig,
+    capture_gate: std::sync::Arc<crate::vst3::StateCaptureGate>,
+) -> Result<LoadedPlugin, String> {
     let factory = load_factory(&slot.path)
         .map_err(|error| format!("{error} (stage=load-library path={})", slot.path))?;
     let classes = factory_classes(&factory);
@@ -1808,7 +1817,7 @@ fn load_plugin_inner(slot: &SlotConfig) -> Result<LoadedPlugin, String> {
                 let input_events = empty_event_list();
                 let output_events = empty_event_list();
                 WindowsPlugin {
-                    capture_gate: std::sync::Arc::new(crate::vst3::StateCaptureGate::default()),
+                    capture_gate: capture_gate.clone(),
                     param_edits,
                     state_dirty,
                     component,
@@ -1836,6 +1845,7 @@ fn load_plugin_inner(slot: &SlotConfig) -> Result<LoadedPlugin, String> {
                         editor_opening: false,
                         torn_down: false,
                         controller_state: restored_controller_state,
+                        capture_gate,
                     })),
                     ui_tx: None,
                     ui_thread_id: 0,
@@ -2294,6 +2304,7 @@ fn open_editor_on_ui(
             editor_opening: true,
             torn_down: snapshot.torn_down,
             controller_state: snapshot.controller_state.clone(),
+            capture_gate: snapshot.capture_gate.clone(),
         }
     };
     let controller = match ensure_controller(&mut guard) {
@@ -2562,12 +2573,49 @@ fn capture_plugin_state(shared: &std::sync::Arc<std::sync::Mutex<EditorShared>>)
     }
 }
 
+/// Capture through the gate (coalescing + hang watchdog), the
+/// same path a debounce request takes. Editor-close and
+/// teardown captures used to call capture_plugin_state directly,
+/// bypassing both: a hung vendor getState there had no timeout
+/// warning, and a capture already queued behind it ran again
+/// unbounded. When a capture is already in flight/queued, this
+/// only marks the pending recapture; the queued job (FIFO ahead
+/// of Shutdown) or the in-flight capture's finish runs it while
+/// the component is still alive.
+fn capture_plugin_state_gated(shared: &std::sync::Arc<std::sync::Mutex<EditorShared>>) {
+    let (gate, slot_id) = {
+        let Ok(guard) = shared.lock() else { return };
+        if guard.torn_down {
+            return;
+        }
+        (guard.capture_gate.clone(), guard.slot_id.clone())
+    };
+    let Some(mut generation) = gate.begin() else {
+        return;
+    };
+    loop {
+        spawn_capture_watchdog(gate.clone(), generation, slot_id.clone());
+        capture_plugin_state(shared);
+        match gate.finish(generation) {
+            Some(next) => generation = next,
+            None => break,
+        }
+    }
+}
+
 /// Full plug-in teardown on the UI thread (editor removed first,
 /// audio stopped, halves disconnected, controller/component
 /// terminated once). Idempotent via torn_down.
 fn teardown_plugin(shared: &std::sync::Arc<std::sync::Mutex<EditorShared>>) {
-    // Unload capture: last chance to persist editor edits.
-    capture_plugin_state(shared);
+    // Unload capture: last chance to persist editor edits,
+    // through the gate like every other capture.
+    capture_plugin_state_gated(shared);
+    // No capture may start after this point: a request racing
+    // teardown must not queue a getState against the terminated
+    // component or arm a phantom timeout watchdog.
+    if let Ok(guard) = shared.lock() {
+        guard.capture_gate.close();
+    }
     let Ok(mut guard) = shared.lock() else { return };
     if guard.torn_down {
         return;
@@ -2687,7 +2735,7 @@ fn ui_thread_main(
         let mut message = MSG::default();
         let _ = PeekMessageW(&mut message, None, 0, 0, PM_NOREMOVE);
     }
-    let plugin = match load_plugin_inner(&slot) {
+    let plugin = match load_plugin_inner(&slot, capture_gate.clone()) {
         Ok(plugin) => plugin,
         Err(error) => {
             let _ = load_tx.send(Err(error));
@@ -2715,6 +2763,10 @@ fn ui_thread_main(
                         UiJob::CaptureState(generation) => {
                             let mut generation = generation;
                             loop {
+                                // capture_plugin_state itself
+                                // refuses a torn-down component;
+                                // the gate finish below still runs
+                                // so no generation leaks.
                                 capture_plugin_state(&shared);
                                 match capture_gate.finish(generation) {
                                     Some(next) => {
@@ -2829,9 +2881,10 @@ unsafe extern "system" fn editor_wnd_proc(
         if GetWindowRect(hwnd, &mut rect).is_ok() {
             eprintln!("{}", serde_json::json!({"type": "editor-closed", "slotId": slot_id, "x": rect.left, "y": rect.top}));
         }
-        // Editor-close capture before the view detaches.
+        // Editor-close capture before the view detaches,
+        // through the gate (coalescing + hang watchdog).
         if !slot_ptr.is_null() {
-            capture_plugin_state(&(*slot_ptr).shared);
+            capture_plugin_state_gated(&(*slot_ptr).shared);
         }
         // Detach the view while its parent still exists.
         if !slot_ptr.is_null() {
