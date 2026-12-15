@@ -204,9 +204,14 @@ pub struct EngineConfig {
     pub configure_sequence: u64,
     pub routes: Vec<RouteConfig>,
     pub slots: Vec<SlotConfig>,
-    /// Master insert chain (profile.masterInserts): exactly 5 slots
-    /// max, built-in + VST3 mixed, after the master fader, then
-    /// straight to output (no output preamp).
+    /// Additional-input / Bus insert chains by node id (Gate 3),
+    /// capacity 16 each, built-in + VST3 mixed. The fixed
+    /// track's chain is `slots`; Master has no plugin mechanism.
+    pub node_slots: Vec<(String, Vec<SlotConfig>)>,
+    /// Legacy Master inserts (profile.masterInserts) are
+    /// preserved in the profile but never displayed or routed
+    /// in the redesign: this stays empty so they cannot sound
+    /// even if an unprojected profile reaches the engine.
     pub master_slots: Vec<SlotConfig>,
     pub blacklist: Vec<String>,
     /// Every channel strip by source id (voice-mic, input-1, ...).
@@ -238,6 +243,7 @@ impl Default for EngineConfig {
             configure_sequence: 0,
             routes: Vec::new(),
             slots: Vec::new(),
+            node_slots: Vec::new(),
             master_slots: Vec::new(),
             blacklist: Vec::new(),
             strips: Vec::new(),
@@ -381,23 +387,27 @@ fn parse_builtin(slot: &Value) -> (Option<BuiltinKind>, Option<BuiltinParams>) {
                     } else {
                         num("limiterThresholdDb", defaults.limiter_threshold_db)
                     },
-                    // Attack/release are microseconds to 0.
-                    // Legacy release was milliseconds
-                    // (releaseMs / limiterReleaseMs); convert.
+                    // Attack/release are milliseconds (Gate 3:
+                    // attack min 0.01, release min 1). Legacy
+                    // microsecond fields convert once here.
                     // limiterTruePeak is ignored (TP removed).
-                    limiter_attack_us: if legacy_limiter {
-                        0.0
+                    limiter_attack_ms: if legacy_limiter {
+                        0.01
+                    } else if let Some(ms) = opt_num("limiterAttackMs") {
+                        ms
+                    } else if let Some(us) = opt_num("limiterAttackUs") {
+                        us / 1000.0
                     } else {
-                        num("limiterAttackUs", defaults.limiter_attack_us)
+                        defaults.limiter_attack_ms
                     },
-                    limiter_release_us: if legacy_limiter {
-                        opt_num("releaseMs").map_or(defaults.limiter_release_us, |ms| ms * 1000.0)
-                    } else if let Some(us) = opt_num("limiterReleaseUs") {
-                        us
+                    limiter_release_ms: if legacy_limiter {
+                        opt_num("releaseMs").unwrap_or(defaults.limiter_release_ms)
                     } else if let Some(ms) = opt_num("limiterReleaseMs") {
-                        ms * 1000.0
+                        ms
+                    } else if let Some(us) = opt_num("limiterReleaseUs") {
+                        us / 1000.0
                     } else {
-                        defaults.limiter_release_us
+                        defaults.limiter_release_ms
                     },
                 }
                 .sanitized(),
@@ -581,10 +591,14 @@ fn parse_legacy_mixer_inputs(profile: &Value) -> Vec<CaptureInputConfig> {
     inputs
 }
 
-/// Master insert capacity: exactly 5 slots (display and engine).
+/// Legacy Master insert capacity (preserved profile data only;
+/// never displayed or routed in the redesign).
 pub const MASTER_INSERT_CAPACITY: usize = 5;
 
-/// Parse insert slots (voice chain capacity 16, master capacity 5).
+/// Insert capacity per displayed track (fixed/additional/Bus).
+pub const TRACK_INSERT_CAPACITY: usize = 16;
+
+/// Parse insert slots (capacity 16 per displayed track).
 /// Empty-well placeholders keep UI positions; they never load.
 fn parse_slots(slots: &[Value], capacity: usize, chain_bypassed: bool) -> Vec<SlotConfig> {
     // Capacity counts wells, empty placeholders included: a
@@ -663,14 +677,13 @@ impl EngineConfig {
             // voice-chain Dry/Wet was removed; the chain output is
             // always fully wet (bypass is the only whole-chain switch).
             if let Some(slots) = voice_fx.get("vst3Slots").and_then(Value::as_array) {
-                config.slots = parse_slots(slots, 16, chain_bypassed);
+                config.slots = parse_slots(slots, TRACK_INSERT_CAPACITY, chain_bypassed);
             }
         }
-        // Master inserts: same slot shape/system as the voice chain,
-        // capacity exactly 5. No whole-chain bypass for master.
-        if let Some(slots) = profile.get("masterInserts").and_then(Value::as_array) {
-            config.master_slots = parse_slots(slots, MASTER_INSERT_CAPACITY, false);
-        }
+        // Master inserts are deliberately NOT parsed: Master is
+        // meter-only with no plugin mechanism. Saved slots stay
+        // in the profile, neither displayed nor routed.
+        config.master_slots = Vec::new();
 
         if let Some(blacklist) = profile.get("vst3Blacklist").and_then(Value::as_array) {
             config.blacklist = blacklist.iter().take(1024).filter_map(|v| v.as_str().map(str::to_string)).collect();
@@ -695,6 +708,36 @@ impl EngineConfig {
                     str_of(bus.get("id")).map(|id| BusConfig { id, strip: strip_from_value(bus) })
                 })
                 .collect();
+        }
+
+        // Gate 3 node insert chains: additional-input strips
+        // (never the fixed strip, whose chain is voiceFx slots)
+        // and buses, capacity 16 each.
+        if let Some(strips) = profile.get("strips").and_then(Value::as_array) {
+            for strip in strips.iter().take(64) {
+                let Some(id) = str_of(strip.get("sourceId")) else { continue };
+                let id = remap_legacy_input_id(&id);
+                if id == "voice-mic" {
+                    continue;
+                }
+                if let Some(slots) = strip.get("inserts").and_then(Value::as_array) {
+                    config.node_slots.push((
+                        id,
+                        parse_slots(slots, TRACK_INSERT_CAPACITY, false),
+                    ));
+                }
+            }
+        }
+        if let Some(buses) = profile.get("buses").and_then(Value::as_array) {
+            for bus in buses.iter().take(64) {
+                let Some(id) = str_of(bus.get("id")) else { continue };
+                if let Some(slots) = bus.get("inserts").and_then(Value::as_array) {
+                    config.node_slots.push((
+                        id,
+                        parse_slots(slots, TRACK_INSERT_CAPACITY, false),
+                    ));
+                }
+            }
         }
 
         // Mixer inputs are sources[] kind 'mixer-input'; only an
@@ -1071,15 +1114,21 @@ impl EngineConfig {
         false
     }
 
-    /// Input-side latency compensation in frames: voice-chain
-    /// declared latency + user offset, applied to non-voice
-    /// inputs (never to a routing label), and only while voice
-    /// actually reaches the master.
-    pub fn compensation_frames(&self, voice_latency_samples: u32) -> usize {
+    /// Input-side latency compensation in frames, applied to
+    /// the additional input: delay it by the fixed chain's
+    /// declared latency minus its own chain latency (never
+    /// negative, so its own plug-ins are not double-delayed)
+    /// plus the user offset. Only while the fixed track
+    /// actually reaches Master.
+    pub fn compensation_frames(
+        &self,
+        fixed_latency_samples: u32,
+        additional_latency_samples: u32,
+    ) -> usize {
         if !self.voice_reaches_master() {
             return 0;
         }
-        voice_latency_samples as usize
+        fixed_latency_samples.saturating_sub(additional_latency_samples) as usize
             + (self.settings.latency_compensation_ms.max(0.0) * 48.0) as usize
     }
 
@@ -1792,33 +1841,37 @@ mod tests {
     }
 
     #[test]
-    fn master_inserts_parse_with_capacity_five_and_mixed_kinds() {
-        let slots: Vec<_> = (0..7)
-            .map(|i| {
-                if i == 0 {
-                    json!({"id":"m-eq","name":"EQ","enabled":true,"bypassed":false,"builtinKind":"eq","builtinParams":{}})
-                } else if i == 1 {
-                    json!({"id":"m-empty","empty":true})
-                } else {
-                    json!({"id":format!("m-{i}"),"name":format!("P{i}"),"path":format!("C:/VST3/P{i}.vst3"),"enabled":true,"bypassed":i==2})
-                }
-            })
-            .collect();
+    fn legacy_master_inserts_never_parse_and_node_inserts_do() {
+        // Master is meter-only: saved Master inserts are
+        // preserved profile data, never parsed or routed.
+        // Additional/Bus inserts parse with capacity 16.
         let config = EngineConfig::from_profile(&json!({
-            "masterInserts": slots,
+            "masterInserts": [
+                {"id":"m-eq","name":"iEQ","enabled":true,"bypassed":false,"builtinKind":"eq","builtinParams":{}}
+            ],
+            "strips": [
+                {"sourceId":"voice-mic","inserts":[{"id":"fixed-strip","enabled":true}]},
+                {"sourceId":"input-1","inserts":[
+                    {"id":"i-eq","name":"iEQ","enabled":true,"bypassed":false,"builtinKind":"eq","builtinParams":{}},
+                    {"id":"i-empty","empty":true},
+                    {"id":"i-ext","name":"P","path":"C:/VST3/P.vst3","enabled":true,"bypassed":true}
+                ]}
+            ],
+            "buses": [
+                {"id":"bus-1","name":"Bus1","inserts":[
+                    {"id":"b-ext","name":"P","path":"C:/VST3/P.vst3","enabled":true}
+                ]}
+            ],
             "settings": {"masterPan": -1.0, "legacyMasterPan": -1.0}
         }));
-        // Capacity counts wells A-E including the empty well:
-        // slots past E (m-5/m-6) never sound while invisible.
-        assert_eq!(config.master_slots.len(), 4);
-        assert_eq!(config.master_slots[3].id, "m-4");
-        assert_eq!(config.master_slots[0].id, "m-eq");
-        assert!(config.master_slots[0].builtin_kind.is_some());
-        assert!(config.master_slots[1].bypassed);
-        // No master pan field exists to apply the legacy value.
-        assert_eq!(config.master_gain_db, 0.0);
-        // Absent masterInserts (migrated profile) = empty chain.
-        assert!(EngineConfig::from_profile(&json!({})).master_slots.is_empty());
+        assert!(config.master_slots.is_empty());
+        assert_eq!(config.node_slots.len(), 2);
+        assert_eq!(config.node_slots[0].0, "input-1");
+        assert_eq!(config.node_slots[0].1.len(), 2);
+        assert!(config.node_slots[0].1[0].builtin_kind.is_some());
+        assert!(config.node_slots[0].1[1].bypassed);
+        assert_eq!(config.node_slots[1].0, "bus-1");
+        assert!(EngineConfig::from_profile(&json!({})).node_slots.is_empty());
     }
 
     #[test]
@@ -1915,8 +1968,8 @@ mod tests {
         assert!(params.limiter_enabled);
         assert_eq!(params.limiter_ceiling_db, -2.0);
         assert_eq!(params.limiter_threshold_db, -6.0);
-        assert_eq!(params.limiter_attack_us, 0.0);
-        assert_eq!(params.limiter_release_us, 250_000.0);
+        assert_eq!(params.limiter_attack_ms, 0.01);
+        assert_eq!(params.limiter_release_ms, 250.0);
 
         // Gate: untouched fields
         // keep the shared defaults.
@@ -1932,8 +1985,8 @@ mod tests {
         assert_eq!(params.release_ms, 150.0);
         assert_eq!(params.range_db, -30.0);
 
-        // Gain (limiter section; legacy TP ignored, legacy
-        // limiterReleaseMs converted to us); +48 dB is the cap and
+        // Gain (limiter section; legacy TP ignored, ms times);
+        // +48 dB is the cap and
         // the -90 dB floor is the -inf sentinel (see dsp).
         let gain = &config.slots[4];
         assert_eq!(gain.builtin_kind, Some(BuiltinKind::Gain));
@@ -1944,8 +1997,8 @@ mod tests {
         assert_eq!(params.gain_db, 48.0);
         assert!(params.limiter_enabled);
         assert_eq!(params.limiter_ceiling_db, -2.0);
-        assert_eq!(params.limiter_attack_us, 0.0);
-        assert_eq!(params.limiter_release_us, 250_000.0);
+        assert_eq!(params.limiter_attack_ms, 0.01);
+        assert_eq!(params.limiter_release_ms, 250.0);
 
         // VST3 slot stays a VST3 slot.
         let vst3 = &config.slots[5];
@@ -2250,7 +2303,7 @@ mod tests {
         assert!(!legacy.reaches_destination("input-1", &["master"]));
         assert!(!legacy.reaches_destination("input-2", &["master"]));
         assert!(!legacy.voice_reaches_master());
-        assert_eq!(legacy.compensation_frames(480), 0);
+        assert_eq!(legacy.compensation_frames(480, 0), 0);
     }
 
     #[test]
@@ -2261,7 +2314,10 @@ mod tests {
             "routes": [{"id":"v","fromId":"voice-mic","toId":"master-in","masterDestination":"fluxer-live","enabled":true,"gainDb":0}]
         }));
         assert!(live_label.voice_reaches_master());
-        assert_eq!(live_label.compensation_frames(480), 480 + 480);
+        assert_eq!(live_label.compensation_frames(480, 0), 480 + 480);
+        // Additional chain latency is not double-delayed.
+        assert_eq!(live_label.compensation_frames(480, 480), 480);
+        assert_eq!(live_label.compensation_frames(480, 960), 480);
         // Voice via a bus to Voice label.
         let via_bus = EngineConfig::from_profile(&json!({
             "routes": [
@@ -2276,13 +2332,13 @@ mod tests {
             "routes": [{"id":"v","fromId":"voice-mic","toId":"master-in","masterDestination":"local-monitor","enabled":true,"gainDb":0}]
         }));
         assert!(!cue_only.voice_reaches_master());
-        assert_eq!(cue_only.compensation_frames(480), 0);
+        assert_eq!(cue_only.compensation_frames(480, 0), 0);
         // Muted voice strip / muted route: no compensation.
         let muted = EngineConfig::from_profile(&json!({
             "strips": [{"sourceId":"voice-mic","muted":true}],
             "routes": [{"id":"v","fromId":"voice-mic","toId":"master-in","masterDestination":"fluxer-voice","enabled":true,"gainDb":0}]
         }));
-        assert_eq!(muted.compensation_frames(480), 0);
+        assert_eq!(muted.compensation_frames(480, 0), 0);
     }
 
     #[test]
