@@ -974,6 +974,12 @@ fn audio_loop(
     // (first captured mixer input), so clearing it targets the
     // same strip even after the needed set changes.
     let mut silence_source: Option<String> = None;
+    // Audio-share direct capture has its own detector: an
+    // ASIO-output DAW chosen through WASAPI loopback is silent
+    // on the share path even when a mixer input has signal, and
+    // share-only use captures no mixer input at all.
+    let mut share_silence = SilenceDetector::new();
+    let mut share_silence_warned = false;
     // Post-master PTT gate ramp state (None = snap on first block).
     let mut push_to_talk_ramp_step: Option<u16> = None;
     let mut push_to_talk_send_live = false;
@@ -1822,6 +1828,31 @@ fn audio_loop(
                 ring.pull(&mut share_direct_block);
                 clamp_output(&mut share_direct_block);
             }
+        }
+        // ASIO blind spot on the share path: warn instead of
+        // pretending the designated output is being captured.
+        // Reported under its own source so it neither clears nor
+        // is cleared by the mixer-input warning.
+        let share_warning = share_direct_live
+            && captures.audio_share.is_some()
+            && share_silence.observe(&share_direct_block, now_ms);
+        if share_warning != share_silence_warned {
+            share_silence_warned = share_warning;
+            events(serde_json::json!({
+                "type": "silence-warning",
+                "source": "audio-share",
+                "silent": share_warning,
+                "message": if share_warning {
+                    "音声共有が無音です。対象アプリがASIO出力の場合、WASAPIループバックでは取得できません。IFのループバック入力ペア（TotalMix等）を共有先に選択してください。"
+                } else {
+                    "音声共有の音声を検出しました。"
+                },
+            }));
+        }
+        if !share_direct_live {
+            // Fresh start next time: silence timing must not
+            // carry across a stopped share.
+            share_silence = SilenceDetector::new();
         }
         // Double prevention: while a direct track sounds, sends
         // from the SAME output stay out of buses/master. Screen
