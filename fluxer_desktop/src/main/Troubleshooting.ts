@@ -4,6 +4,7 @@ import {setDesktopTroubleshootingSettings} from '@electron/common/DesktopConfig'
 import {createChildLogger} from '@electron/common/Logger';
 import {wipeAllBootState} from '@electron/main/BootState';
 import {getLaunchDesktopTroubleshootingSettings} from '@electron/main/DesktopDebugInfo';
+import {clearReFetchableHttpCache, type HttpCacheClearResult} from '@electron/main/HttpCacheClear';
 import {relaunchStableLaunchPath} from '@electron/main/LinuxLaunchPath';
 import {t} from '@electron/main/MainI18n';
 import {clearSavedWindowBounds, getMainWindow, setQuitting} from '@electron/main/Window';
@@ -41,6 +42,14 @@ export function setHardwareAccelerationDisabledAndRestart(disable: boolean): voi
 	}
 	logger.info('Restarting to apply hardware acceleration change', {disable});
 	relaunchAndExit();
+}
+
+/** Clear only re-fetchable HTTP cache (images/emoji); keeps sign-in and settings. */
+export async function clearDesktopHttpCache(): Promise<HttpCacheClearResult> {
+	const partition = getMainWindow()?.webContents.session ?? session.defaultSession;
+	const result = await clearReFetchableHttpCache(partition);
+	logger.info('Cleared HTTP cache', {cacheSizeBytesBefore: result.cacheSizeBytesBefore});
+	return result;
 }
 
 function reloadMainWindow(): void {
@@ -114,6 +123,12 @@ export function buildTroubleshootingMenuItems(): Array<MenuItemConstructorOption
 		{
 			label: toggleHwAccelLabel,
 			click: () => setHardwareAccelerationDisabledAndRestart(!hwAccelDisabled),
+		},
+		{
+			label: t('desktop.troubleshooting.clearHttpCache'),
+			click: () => {
+				void clearDesktopHttpCache().catch((error) => logger.warn('Failed to clear HTTP cache', {error}));
+			},
 		},
 		{
 			label: t('desktop.troubleshooting.reload'),
