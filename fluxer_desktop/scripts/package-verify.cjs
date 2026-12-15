@@ -34,6 +34,24 @@ const DISCORD_RUNTIME_PACKAGES = Object.freeze([
 	'undici',
 ]);
 
+/** Files a Linux portable package must ship next to the executable. */
+const LINUX_PORTABLE_FILES = Object.freeze([
+	'fluxer-launcher.sh',
+	'fluxer.apparmor.profile',
+	'LINUX-STARTUP.md',
+	'BUILD-METADATA.json',
+]);
+
+/**
+ * glibc ceiling for the Linux portable ZIP: it is built on
+ * Ubuntu 24.04 (glibc 2.39), which is also the documented minimum
+ * environment. This is deliberately separate from the stricter
+ * baseline electron-builder enforces for distributable Linux targets
+ * (deb/rpm/...): the portable build packages with `--dir`, which that
+ * check skips, so the ZIP itself is checked here instead.
+ */
+const LINUX_PORTABLE_GLIBC_CEILING = Object.freeze({major: 2, minor: 39, patch: 0, name: 'GLIBC_2.39'});
+
 function normalizePlatform(platform) {
 	if (platform === 'windows' || platform === 'win') return 'win32';
 	if (platform === 'mac' || platform === 'macos' || platform === 'mas') return 'darwin';
@@ -236,8 +254,7 @@ function resolvePackagedLayout(appOutDir, {platform, productFilename} = {}) {
 	const appBundle = selfBundle
 		? path.basename(appOutDir)
 		: targetPlatform === 'darwin'
-			? (entries.find((name) => name.endsWith('.app')) ??
-				(productFilename ? `${productFilename}.app` : null))
+			? (entries.find((name) => name.endsWith('.app')) ?? (productFilename ? `${productFilename}.app` : null))
 			: null;
 	if (appBundle != null) {
 		const bundleName = path.basename(appBundle, '.app');
@@ -274,7 +291,18 @@ function resolvePackagedLayout(appOutDir, {platform, productFilename} = {}) {
  * `portable: true` also the .portable marker, data/ and PORTABLE.md
  * next to the executable (next to the .app on macOS).
  */
-function verifyPackagedAppDir(appOutDir, {platform, arch, portable = false, productFilename, requireEngine = true} = {}) {
+function verifyPackagedAppDir(
+	appOutDir,
+	{
+		platform,
+		arch,
+		portable = false,
+		productFilename,
+		requireEngine = true,
+		expectedSourceSha,
+		expectedElectronKind,
+	} = {},
+) {
 	const targetPlatform = normalizePlatform(platform);
 	if (!fs.existsSync(appOutDir) || !fs.statSync(appOutDir).isDirectory()) {
 		throw new Error(`packaged app directory is missing: ${appOutDir}`);
@@ -285,11 +313,7 @@ function verifyPackagedAppDir(appOutDir, {platform, arch, portable = false, prod
 		arch,
 		label: `packaged executable at ${layout.executable}`,
 	});
-	const enginePath = path.join(
-		layout.resourcesDir,
-		'studio-engine',
-		studioEngineBinaryName(targetPlatform),
-	);
+	const enginePath = path.join(layout.resourcesDir, 'studio-engine', studioEngineBinaryName(targetPlatform));
 	if (requireEngine) verifyStudioEngineBinary(enginePath, {platform: targetPlatform, arch});
 	verifyDiscordRuntime(layout.resourcesDir, {platform: targetPlatform, arch});
 	if (portable) {
@@ -302,6 +326,23 @@ function verifyPackagedAppDir(appOutDir, {platform, arch, portable = false, prod
 			throw new Error(`portable data directory is missing: ${dataDir}`);
 		}
 		readFileOrThrow(path.join(appOutDir, 'PORTABLE.md'), 'portable documentation (PORTABLE.md)');
+		if (targetPlatform === 'linux') {
+			for (const file of LINUX_PORTABLE_FILES) {
+				readFileOrThrow(path.join(appOutDir, file), `Linux portable file (${file})`);
+			}
+			verifyBuildMetadataBytes(fs.readFileSync(path.join(appOutDir, 'BUILD-METADATA.json')), {
+				platform: targetPlatform,
+				arch,
+				expectedSourceSha,
+				expectedElectronKind,
+			});
+			// The launcher must never make --no-sandbox the default:
+			// it is a diagnostic the user may pass explicitly only.
+			const launcher = fs.readFileSync(path.join(appOutDir, 'fluxer-launcher.sh'), 'utf8');
+			if (/^\s*exec\b[^\n]*--no-sandbox/m.test(launcher)) {
+				throw new Error('fluxer-launcher.sh must not pass --no-sandbox by default.');
+			}
+		}
 	}
 	return {...layout, enginePath};
 }
@@ -375,14 +416,17 @@ function listZipEntries(zipPath) {
 			compressedSize: buffer.readUInt32LE(offset + 20),
 			size: buffer.readUInt32LE(offset + 24),
 			localHeaderOffset: buffer.readUInt32LE(offset + 42),
+			externalAttrs: buffer.readUInt32LE(offset + 38),
 		});
 		offset += 46 + nameLength + extraLength + commentLength;
 	}
 	return entries;
 }
 
-function readZipEntry(zipPath, entry) {
-	const buffer = fs.readFileSync(zipPath);
+function readZipEntry(zipPath, entry, zipBuffer) {
+	// Callers checking many entries pass the ZIP bytes once instead
+	// of re-reading a several-hundred-MB archive per entry.
+	const buffer = zipBuffer ?? fs.readFileSync(zipPath);
 	const offset = entry.localHeaderOffset;
 	if (offset + 30 > buffer.length || buffer.readUInt32LE(offset) !== 0x04034b50) {
 		throw new Error(`portable ZIP local header is corrupt for ${entry.name}: ${zipPath}`);
@@ -405,7 +449,7 @@ function readZipEntry(zipPath, entry) {
  * CRC) to the staged files that already passed directory checks, so
  * the Discord runtime verified in the staged asar is the one shipped.
  */
-function verifyPortableZip(zipPath, {name, platform, arch, stagedDir} = {}) {
+function verifyPortableZip(zipPath, {name, platform, arch, stagedDir, expectedSourceSha, expectedElectronKind} = {}) {
 	const targetPlatform = normalizePlatform(platform);
 	const entries = listZipEntries(zipPath);
 	const byName = new Map(entries.map((entry) => [entry.name, entry]));
@@ -419,12 +463,12 @@ function verifyPortableZip(zipPath, {name, platform, arch, stagedDir} = {}) {
 	const engineRel = `${resourcesRel}/studio-engine/${studioEngineBinaryName(targetPlatform)}`;
 	const asarRel = `${resourcesRel}/app.asar`;
 	const required = [executableRel, engineRel, asarRel, '.portable', 'PORTABLE.md'];
+	if (targetPlatform === 'linux') required.push(...LINUX_PORTABLE_FILES);
 	// Root prefix: '<name>/' when the archive wraps the folder, else ''.
 	const prefix = name != null && byName.has(`${name}/${executableRel}`) ? `${name}/` : '';
 	const missing = required.filter((entryName) => !byName.has(`${prefix}${entryName}`));
 	const hasData =
-		byName.has(`${prefix}data/`) ||
-		[...byName.keys()].some((entryName) => entryName.startsWith(`${prefix}data/`));
+		byName.has(`${prefix}data/`) || [...byName.keys()].some((entryName) => entryName.startsWith(`${prefix}data/`));
 	if (!hasData) missing.push('data/');
 	if (missing.length > 0) {
 		throw new Error(
@@ -447,8 +491,27 @@ function verifyPortableZip(zipPath, {name, platform, arch, stagedDir} = {}) {
 		arch,
 		label: `executable inside portable ZIP (${prefix}${executableRel})`,
 	});
+	if (targetPlatform === 'linux') {
+		verifyBuildMetadataBytes(readZipEntry(zipPath, byName.get(`${prefix}BUILD-METADATA.json`)), {
+			platform: targetPlatform,
+			arch,
+			expectedSourceSha,
+			expectedElectronKind,
+		});
+		const launcherEntry = byName.get(`${prefix}fluxer-launcher.sh`);
+		const launcherMode = (launcherEntry.externalAttrs >>> 16) & 0o7777;
+		// Only enforce when the ZIP carries Unix modes (zip -r does);
+		// a zero mode means the archiver recorded none.
+		if (launcherMode !== 0 && (launcherMode & 0o111) === 0) {
+			throw new Error(
+				`portable ZIP entry ${prefix}fluxer-launcher.sh is not executable (mode ${launcherMode.toString(8)}).`,
+			);
+		}
+	}
 	if (stagedDir) {
-		for (const entryName of [executableRel, engineRel, asarRel, '.portable', 'PORTABLE.md']) {
+		const stagedEntries = [executableRel, engineRel, asarRel, '.portable', 'PORTABLE.md'];
+		if (targetPlatform === 'linux') stagedEntries.push(...LINUX_PORTABLE_FILES);
+		for (const entryName of stagedEntries) {
 			const staged = fs.readFileSync(path.join(stagedDir, ...entryName.split('/')));
 			const zipped = byName.get(`${prefix}${entryName}`);
 			if (zipped.size !== staged.length || zipped.crc !== crc32(staged)) {
@@ -462,8 +525,205 @@ function verifyPortableZip(zipPath, {name, platform, arch, stagedDir} = {}) {
 	return {entries, prefix};
 }
 
+/**
+ * Validate BUILD-METADATA.json bytes shipped in a portable package.
+ * The metadata records the exact source commit the package was built
+ * from and whether the bundled Electron is the stock build (without
+ * the VA-API patch) or the patched build, so that disclosure travels
+ * with the artifact instead of living only in CI logs. When
+ * `expectedSourceSha` / `expectedElectronKind` are given, a mismatch
+ * is a packaging failure.
+ */
+function verifyBuildMetadataBytes(buffer, {platform, arch, expectedSourceSha, expectedElectronKind} = {}) {
+	let metadata;
+	try {
+		metadata = JSON.parse(buffer.toString('utf8'));
+	} catch {
+		throw new Error('BUILD-METADATA.json is not valid JSON.');
+	}
+	if (metadata?.schemaVersion !== 1) throw new Error('BUILD-METADATA.json schemaVersion must be 1.');
+	if (platform != null && metadata.platform !== normalizePlatform(platform)) {
+		throw new Error(`BUILD-METADATA.json platform is ${metadata.platform}, expected ${normalizePlatform(platform)}.`);
+	}
+	if (arch != null && metadata.arch !== arch) {
+		throw new Error(`BUILD-METADATA.json arch is ${metadata.arch}, expected ${arch}.`);
+	}
+	if (metadata.sourceSha != null && !/^[0-9a-f]{40}$/.test(metadata.sourceSha)) {
+		throw new Error(`BUILD-METADATA.json sourceSha is not a full commit SHA: ${metadata.sourceSha}`);
+	}
+	if (expectedSourceSha != null && metadata.sourceSha !== expectedSourceSha) {
+		throw new Error(
+			`BUILD-METADATA.json sourceSha ${metadata.sourceSha ?? '(none)'} does not match the expected commit ${expectedSourceSha}.`,
+		);
+	}
+	const electronKind = metadata.electron?.kind;
+	if (!['stock', 'patched', 'unknown'].includes(electronKind)) {
+		throw new Error(`BUILD-METADATA.json electron.kind must be stock, patched or unknown, got ${electronKind}.`);
+	}
+	if (typeof metadata.electron?.disclosure !== 'string' || metadata.electron.disclosure.trim() === '') {
+		throw new Error('BUILD-METADATA.json electron.disclosure must state which Electron build is bundled.');
+	}
+	if (electronKind === 'stock' && !/stock/i.test(metadata.electron.disclosure)) {
+		throw new Error('BUILD-METADATA.json must disclose that the bundled Electron is the stock build.');
+	}
+	if (expectedElectronKind != null && electronKind !== expectedElectronKind) {
+		throw new Error(`BUILD-METADATA.json electron.kind is ${electronKind}, expected ${expectedElectronKind}.`);
+	}
+	return metadata;
+}
+
+function parseGlibcVersionName(name) {
+	const match = /^GLIBC_(\d+)\.(\d+)(?:\.(\d+))?$/.exec(name);
+	if (!match) return null;
+	return {
+		major: Number.parseInt(match[1], 10),
+		minor: Number.parseInt(match[2], 10),
+		patch: Number.parseInt(match[3] ?? '0', 10),
+		name,
+	};
+}
+
+function compareGlibcVersions(left, right) {
+	for (const key of ['major', 'minor', 'patch']) {
+		if (left[key] !== right[key]) return left[key] - right[key];
+	}
+	return 0;
+}
+
+/**
+ * GLIBC_* version requirements of one ELF buffer, read from its
+ * .gnu.version_r (SHT_GNU_verneed) section — the same data
+ * `readelf --version-info` prints, without depending on binutils.
+ * Returns [] for non-ELF buffers and ELFs with no glibc version
+ * needs (static/musl). If the section headers are absent entirely
+ * (sstrip-style), falls back to scanning for NUL-terminated
+ * GLIBC_x.y strings so such a file is not silently passed.
+ */
+function elfGlibcRequirements(buffer) {
+	if (!Buffer.isBuffer(buffer) || buffer.length < 64) return [];
+	if (buffer[0] !== 0x7f || buffer.toString('ascii', 1, 4) !== 'ELF') return [];
+	const is64 = buffer[4] === 2;
+	const littleEndian = buffer[5] !== 2;
+	const u16 = (offset) => (littleEndian ? buffer.readUInt16LE(offset) : buffer.readUInt16BE(offset));
+	const u32 = (offset) => (littleEndian ? buffer.readUInt32LE(offset) : buffer.readUInt32BE(offset));
+	const u64 = (offset) => Number(littleEndian ? buffer.readBigUInt64LE(offset) : buffer.readBigUInt64BE(offset));
+	const versions = new Map();
+	const addName = (name) => {
+		const version = parseGlibcVersionName(name);
+		if (version != null) versions.set(version.name, version);
+	};
+	const sectionHeaderOffset = is64 ? u64(0x28) : u32(0x20);
+	const sectionHeaderSize = u16(is64 ? 0x3a : 0x2e);
+	let sectionCount = u16(is64 ? 0x3c : 0x30);
+	const readSection = (index) => {
+		const offset = sectionHeaderOffset + index * sectionHeaderSize;
+		if (offset + sectionHeaderSize > buffer.length) return null;
+		return is64
+			? {type: u32(offset + 4), offset: u64(offset + 0x18), size: u64(offset + 0x20), link: u32(offset + 0x28)}
+			: {type: u32(offset + 4), offset: u32(offset + 0x10), size: u32(offset + 0x14), link: u32(offset + 0x18)};
+	};
+	if (sectionHeaderOffset > 0 && sectionHeaderSize > 0) {
+		if (sectionCount === 0) sectionCount = readSection(0)?.size ?? 0; // extended numbering
+		for (let index = 0; index < sectionCount; index += 1) {
+			const section = readSection(index);
+			if (section == null || section.type !== 0x6ffffffe) continue; // SHT_GNU_verneed
+			const strtab = readSection(section.link);
+			if (strtab == null) continue;
+			const readString = (nameOffset) => {
+				const start = strtab.offset + nameOffset;
+				const end = buffer.indexOf(0, start);
+				return end < 0 || start >= buffer.length ? '' : buffer.toString('utf8', start, end);
+			};
+			let verneed = section.offset;
+			const verneedEnd = section.offset + section.size;
+			while (verneed > 0 && verneed + 16 <= verneedEnd && verneed + 16 <= buffer.length) {
+				let vernaux = verneed + u32(verneed + 8);
+				while (vernaux > 0 && vernaux + 16 <= buffer.length) {
+					addName(readString(u32(vernaux + 8)));
+					const next = u32(vernaux + 12);
+					if (next === 0) break;
+					vernaux += next;
+				}
+				const next = u32(verneed + 12);
+				if (next === 0) break;
+				verneed += next;
+			}
+			return [...versions.values()].sort(compareGlibcVersions);
+		}
+	}
+	// No verneed section: either no glibc needs at all, or section
+	// headers were stripped. Only trust the string scan in the
+	// latter case (no section header table), where it is the only
+	// evidence available.
+	if (sectionHeaderOffset === 0) {
+		for (const match of buffer.toString('latin1').matchAll(/GLIBC_\d+\.\d+(?:\.\d+)?(?=\0)/g)) {
+			addName(match[0]);
+		}
+	}
+	return [...versions.values()].sort(compareGlibcVersions);
+}
+
+/** ZIP entries that can be ELF files in the Linux portable package. */
+function isPortableElfEntryName(entryName) {
+	const base = entryName.split('/').at(-1);
+	return (
+		base === 'fluxer' ||
+		base === 'chrome-sandbox' ||
+		base === 'studio-engine' ||
+		/\.so(\.\d+)*$/.test(base) ||
+		base.endsWith('.node')
+	);
+}
+
+/**
+ * Check every ELF shipped in the portable ZIP against a glibc
+ * ceiling (default: Ubuntu 24.04 / GLIBC_2.39). Throws listing each
+ * offending file and its maximum requirement; also throws when the
+ * ZIP contains no ELF at all, so a wrong/empty archive cannot pass.
+ * Returns [{name, maximum}] for the checked files.
+ */
+function verifyPortableZipGlibc(zipPath, {ceiling = LINUX_PORTABLE_GLIBC_CEILING} = {}) {
+	const entries = listZipEntries(zipPath).filter(
+		(entry) => !entry.name.endsWith('/') && isPortableElfEntryName(entry.name),
+	);
+	const checked = [];
+	const violations = [];
+	const zipBuffer = fs.readFileSync(zipPath);
+	for (const entry of entries) {
+		const buffer = readZipEntry(zipPath, entry, zipBuffer);
+		if (buffer.length < 4 || buffer[0] !== 0x7f || buffer.toString('ascii', 1, 4) !== 'ELF') continue;
+		const requirements = elfGlibcRequirements(buffer);
+		const maximum = requirements.at(-1) ?? null;
+		checked.push({name: entry.name, maximum});
+		if (maximum != null && compareGlibcVersions(maximum, ceiling) > 0) {
+			violations.push(`${entry.name} requires ${maximum.name}`);
+		}
+	}
+	if (checked.length === 0) {
+		throw new Error(`portable ZIP contains no ELF files to check against ${ceiling.name}: ${zipPath}`);
+	}
+	if (violations.length > 0) {
+		throw new Error(
+			[
+				`Linux portable ZIP exceeds the ${ceiling.name} ceiling (Ubuntu 24.04 equivalent):`,
+				...violations.map((line) => `  - ${line}`),
+				'Build on Ubuntu 24.04 or older, or raise the documented minimum environment first.',
+			].join('\n'),
+		);
+	}
+	return checked;
+}
+
 module.exports = {
 	DISCORD_RUNTIME_PACKAGES,
+	LINUX_PORTABLE_FILES,
+	LINUX_PORTABLE_GLIBC_CEILING,
+	compareGlibcVersions,
+	elfGlibcRequirements,
+	isPortableElfEntryName,
+	parseGlibcVersionName,
+	verifyBuildMetadataBytes,
+	verifyPortableZipGlibc,
 	crc32,
 	detectBinary,
 	inferPlatformArchFromName,
