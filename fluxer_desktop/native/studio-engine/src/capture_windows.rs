@@ -450,7 +450,7 @@ pub fn run_capture(
     kind: CaptureKind,
     ring: Arc<Ring>,
     events: EventSink,
-    source_name: &'static str,
+    source_name: &str,
     stop: Arc<AtomicBool>,
 ) {
     unsafe {
@@ -517,7 +517,7 @@ fn capture_once(
     ring: &Arc<Ring>,
     stop: &Arc<AtomicBool>,
     events: &EventSink,
-    source_name: &'static str,
+    source_name: &str,
     last_error_message: &mut String,
 ) -> WinResult<()> {
     // Event-driven capture leaves CPU to a running DAW; if the event
@@ -742,6 +742,7 @@ pub fn list_processes() -> Vec<ProcessInfo> {
                         pid: entry.th32ProcessID,
                         parent_pid: entry.th32ParentProcessID,
                         name,
+                        aliases: Vec::new(),
                     });
                 }
                 if Process32NextW(snapshot, &mut entry).is_err() {
