@@ -4,7 +4,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {createChildLogger} from '@electron/common/Logger';
 import {getConfiguredUserDataPaths, isPortableMode} from '@electron/common/UserDataPath';
-import {anyRouteReachesMaster, localMonitorPlaybackEnabled, validateRouting} from '@electron/studio/Mixer';
+import {localMonitorPlaybackEnabled, validateRouting} from '@electron/studio/Mixer';
+import {isDiscordVoiceSendGateOpen, isPluginGateOpen, isRoutingGateOpen} from '@electron/studio/Gate';
+import {fixedTrackRoutedToMaster, projectRuntimeProfile} from '@electron/studio/RuntimeProfile';
 import {applyProfilePatch, legacyProfileHints, loadStudioProfile, migrateStudioProfile, saveStudioProfile, type ProfileLoadResult} from '@electron/studio/ProfileStore';
 import {DeferredProfileSave} from '@electron/studio/DeferredProfileSave';
 import {discordInviteUrl, isPlausibleApplicationId, isPlausibleBotToken} from '@electron/studio/DiscordSetup';
@@ -176,7 +178,9 @@ function captureSelectionProblems(profile: StudioProfile): Array<string> {
 			problems.push(`${label}はプロセスループバックですが対象アプリが未選択です。`);
 		}
 	};
-	for (const source of profile.sources) {
+	// Gate < 2: additional inputs are hidden and cannot sound;
+	// their saved assignments must not surface as current faults.
+	for (const source of isRoutingGateOpen() ? profile.sources : []) {
 		if (source.kind !== 'mixer-input' || !source.enabled) continue;
 		check(`入力「${source.name}」`, source.inputKind, source.targetProcessId);
 	}
@@ -373,7 +377,13 @@ let lastActivity: ActivityState = IDLE_ACTIVITY;
  */
 let lastAppliedActivityProfile: StudioProfile | null = null;
 
-function applyActivityReport(report: ActivityReport, profile?: StudioProfile): ActivityState {
+function applyActivityReport(reportInput: ActivityReport, profile?: StudioProfile): ActivityState {
+	// Gate < 4: Discord voice send is hidden/unwired. Stale bot
+	// state, manual-test flags and direct IPC reports cannot
+	// turn it on in the aggregated activity.
+	const report: ActivityReport = isDiscordVoiceSendGateOpen()
+		? reportInput
+		: {...reportInput, discordSending: false};
 	if (typeof report.encodeOverload === 'boolean') lastEncodeOverload = report.encodeOverload;
 	if (report.source === 'screen' && report.liveSharing === false) lastEncodeOverload = false;
 	const previous = lastActivity;
@@ -646,13 +656,14 @@ function bridgeState(): unknown {
 		activity: {inCall: lastActivity.inCall, liveSharing: lastActivity.liveSharing},
 		settings: {
 			publishSeparateTracks: FIXED_STUDIO_SETTINGS.publishSeparateTracks,
-			// False when no route reaches Master: Master is not
-			// published and the send is bypass-required, never a
-			// silent standard mic (audio-share-only may still
-			// publish its direct share track).
-			masterRouted:
-				cachedProfile != null &&
-				anyRouteReachesMaster(cachedProfile.routes, cachedProfile.sources.map((source) => source.id)),
+			// Gate 1 synthesizes the canonical fixed-track ->
+			// Master route in the runtime projection, so Master
+			// is routed whenever a profile exists. A fixed-input
+			// capture failure is explicit no-send, never a silent
+			// standard mic (audio-share-only may still publish
+			// its direct share track).
+			masterRouted: cachedProfile != null && fixedTrackRoutedToMaster(),
+			fixedInputError: studioEngine.getFixedInputError(),
 			musicPreset: FIXED_STUDIO_SETTINGS.musicPreset,
 			audioBitrateKbps: FIXED_STUDIO_SETTINGS.audioBitrateKbps,
 			maxTracks: FIXED_STUDIO_SETTINGS.maxTracks,
@@ -737,7 +748,7 @@ const studioEngine = new StudioEngine({
 		const localMonitor =
 			lastActivity.micTestMonitor !== true &&
 			cachedProfile != null &&
-			localMonitorPlaybackEnabled(cachedProfile.routes);
+			localMonitorPlaybackEnabled(projectRuntimeProfile(cachedProfile).routes);
 		if (
 			lastActivity.liveSharing ||
 			lastActivity.inCall ||
@@ -764,7 +775,7 @@ const studioEngine = new StudioEngine({
 		// Master OUT from the engine (bus 253): the same signal
 		// as the Fluxer Master track and mic-test return. Only the
 		// Discord send gain applies on top.
-		if (!lastActivity.discordSending) return;
+		if (!isDiscordVoiceSendGateOpen() || !lastActivity.discordSending) return;
 		const gainDb = cachedProfile?.discord.gainDb ?? 0;
 		if (gainDb === 0) {
 			pushDiscordPcm(samples);
@@ -777,6 +788,12 @@ const studioEngine = new StudioEngine({
 	},
 	onBlacklistSlots: (slotIds, reason) => persistBlacklistedSlots(slotIds, reason),
 	onEvent: (event) => {
+		if (
+			(event.type === 'error' && event.source === 'voice-mic') ||
+			(event.type === 'capture-recovered' && event.source === 'voice-mic')
+		) {
+			broadcastBridgeState();
+		}
 		if (event.type === 'levels' && lastActivity.metersVisible === true) {
 			// Meter push (2026-12-14): levels go straight to visible
 			// windows at the engine's tier-capped rate (high 60 fps)
@@ -1243,8 +1260,11 @@ export function registerStudioIpcHandlers(): void {
 			vst3Blacklist: mainOwnedBase.vst3Blacklist,
 			vst3CrashStrikes: mainOwnedBase.vst3CrashStrikes ?? {},
 		};
+		// Only the current gate's audible surface can raise a
+		// current problem; hidden later-gate assignments are
+		// preserved without being reported as live faults.
 		const problems = [
-			...validateRouting(profile).map((problem) => problem.message),
+			...validateRouting(projectRuntimeProfile(profile)).map((problem) => problem.message),
 			...captureSelectionProblems(profile),
 		];
 		let saved: StudioProfile;
@@ -1344,6 +1364,7 @@ export function registerStudioIpcHandlers(): void {
 	let scanGeneration = 0;
 	let forceScanGeneration = 0;
 	ipcMain.handle(STUDIO_IPC_CHANNELS.scanVst3, async (_event, extraFolders: unknown, forceRescan?: unknown) => {
+		if (!isPluginGateOpen()) return [];
 		// Scan cache is authoritative: a plain catalog request
 		// (picker opening) never spawns a scan process. Only an
 		// explicit rescan does: 'explicit' (mixer ↻ / retry click)
@@ -1679,7 +1700,10 @@ export function registerStudioIpcHandlers(): void {
 	// confirms before joining voice and before posting). Failures
 	// return {ok:false,error} and never touch the Fluxer call.
 	const syncDiscordActivity = (): void => {
-		const sendingNow = getDiscordBotState().sending;
+		if (!isDiscordVoiceSendGateOpen() && getDiscordBotState().sending) {
+			setDiscordSending(false);
+		}
+		const sendingNow = isDiscordVoiceSendGateOpen() && getDiscordBotState().sending;
 		if (sendingNow !== lastActivity.discordSending) {
 			applyActivityReport({source: 'discord', discordSending: sendingNow}, currentProfile());
 		}
@@ -1728,6 +1752,11 @@ export function registerStudioIpcHandlers(): void {
 		return {ok: true, data: state};
 	});
 	ipcMain.handle(STUDIO_IPC_CHANNELS.discordSetSending, (_event, enabled: unknown) => {
+		if (enabled === true && !isDiscordVoiceSendGateOpen()) {
+			setDiscordSending(false);
+			syncDiscordActivity();
+			return {ok: false, error: 'DiscordへのMix送信は現在の門では表示されていません。'};
+		}
 		const result = setDiscordSending(enabled);
 		syncDiscordActivity();
 		return result;
@@ -1792,6 +1821,7 @@ export function registerStudioIpcHandlers(): void {
 		};
 	});
 	ipcMain.handle(STUDIO_IPC_CHANNELS.clearBlacklist, () => {
+		if (!isPluginGateOpen()) return {ok: false, error: 'プラグイン設定は現在の門では表示されていません。'};
 		const current = latestProfile(dataBase());
 		const profile = saveStudioProfile(dataBase(), {...current, vst3Blacklist: [], vst3CrashStrikes: {}});
 		deferredProfileSave.adoptPersisted();
@@ -1800,6 +1830,7 @@ export function registerStudioIpcHandlers(): void {
 		return {ok: true, profile, problems: [], revision: profile.revision ?? 0};
 	});
 	ipcMain.handle(STUDIO_IPC_CHANNELS.clearBlacklistEntry, (_event, raw: unknown) => {
+		if (!isPluginGateOpen()) return {ok: false, error: 'プラグイン設定は現在の門では表示されていません。'};
 		const record = raw != null && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
 		const pluginPath = typeof record.path === 'string' ? record.path : '';
 		const classId = typeof record.classId === 'string' && record.classId !== '' ? record.classId : null;
@@ -1812,6 +1843,9 @@ export function registerStudioIpcHandlers(): void {
 		activeSources: activityAggregator.activeSources(),
 	}));
 	ipcMain.handle(STUDIO_IPC_CHANNELS.openEditor, (_event, raw: unknown) => {
+		if (!isPluginGateOpen()) {
+			return {ok: false, error: 'プラグイン呼び出しは現在の門では表示されていません。'};
+		}
 		if (typeof raw !== 'string' || raw.length === 0) {
 			return {ok: false, error: 'スロットIDが指定されていません。'};
 		}
