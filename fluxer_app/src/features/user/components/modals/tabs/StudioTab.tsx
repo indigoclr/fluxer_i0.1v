@@ -33,6 +33,7 @@ import {
 	isStudioPluginUiVisible,
 	isStudioSettingsSectionVisible,
 } from '@app/features/voice/studio/StudioSendPolicy';
+import {ensureFixedTrackInputVolumeMigrated} from '@app/features/voice/studio/FixedInputVolume';
 import type React from 'react';
 import {useCallback, useEffect, useId, useRef, useState} from 'react';
 
@@ -228,12 +229,15 @@ interface EngineStatus {
 	platform?: string | null;
 	restartCount?: number;
 	lastError?: string | null;
+	fixedInputError?: string | null;
 	levels?: {
 		sources?: Array<{sourceId: string; leftDb: number; rightDb: number; state: string}>;
 		buses?: Array<{busId: string; leftDb: number; rightDb: number}>;
 		voiceDb: number;
 		liveLeftDb: number;
 		liveRightDb: number;
+		masterLeftDb?: number;
+		masterRightDb?: number;
 		/** Per built-in-slot gain reduction, when the engine reports it. */
 		builtinGr?: Array<{slotId: string; grDb: number; clip: boolean; gateOpen?: boolean | null; inDb?: number; outDb?: number}>;
 		chainSlots?: Array<{slotId: string; loaded: boolean; bypassed: boolean; failed: boolean; processed: boolean; inDb: number; outDb: number}>;
@@ -806,6 +810,7 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 		const versionAtLoad = versionRef.current;
 		void (async () => {
 			try {
+				await ensureFixedTrackInputVolumeMigrated();
 				const loaded = await api.getProfile();
 				const loadedProfile = ('profile' in loaded ? loaded.profile : loaded) as StudioProfile;
 				if (cancelled) return;
@@ -1019,7 +1024,7 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 	const showTracksSettings = isStudioSettingsSectionVisible('studio-tracks');
 	const showEmbeddedMixer = isStudioMixerUiVisible();
 	const showManualTest = isStudioSettingsSectionVisible('studio-test');
-	const showEngineStatus = showPluginSettings || showMixerSettings;
+	const showEngineStatus = showEmbeddedMixer || showPluginSettings || showMixerSettings;
 	const msg = (section: string): React.ReactElement | null => {
 		const m = messages[section];
 		if (!m) return null;
@@ -1038,7 +1043,7 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 							engine.platform ? ` (${engine.platform})` : ''
 						}${engine.restartCount ? ` / 再起動 ${engine.restartCount} 回` : ''}${
 							engine.levels
-								? ` / レベル 声 ${engine.levels.voiceDb.toFixed(1)}dB Live L ${engine.levels.liveLeftDb.toFixed(1)}dB R ${engine.levels.liveRightDb.toFixed(1)}dB`
+								? ` / Master L ${(engine.levels.masterLeftDb ?? engine.levels.liveLeftDb).toFixed(1)}dB R ${(engine.levels.masterRightDb ?? engine.levels.liveRightDb).toFixed(1)}dB`
 								: ''
 						}`
 					: `音声エンジン: 停止中（${engine.stopReason ?? '通話・共有・Discord送信で自動起動'}）${
@@ -1046,7 +1051,8 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 								? ` / 起動要因: ${engine.activeSources.join(', ')}`
 								: ''
 						}`;
-	const engineIsError = engineError || (engine != null && !engine.binaryPath) || (engine?.lastError != null && !engine.ready);
+	const engineIsError = engineError || (engine != null && !engine.binaryPath) || (engine?.lastError != null && !engine.ready) || engine?.fixedInputError != null;
+	const fixedInputText = engine?.fixedInputError ? `入力デバイスから音声を取得できません（無送信）: ${engine.fixedInputError}` : null;
 	// Per-path latency diagnostics: measured fragments (capture
 	// ring, engine tick/process, PCM transfer, worklet standing)
 	// are labelled 実測, plug-in latency 申告, and the total stays
@@ -1152,7 +1158,8 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 				<div>
 					{props.embedded ? null : <h2 className={styles.sectionTitle}>スタジオ</h2>}
 					{showEngineStatus && <p className={engineIsError ? styles.err : styles.note}>{engineText}</p>}
-					{showEngineStatus &&
+					{showEngineStatus && fixedInputText && <p className={styles.err}>{fixedInputText}</p>}
+					{showEngineStatus && (showPluginSettings || showMixerSettings) &&
 						latencyLines.map((line) => <Note key={line}>{line}</Note>)}
 					<p className={dirty ? styles.note : styles.ok} role="status">
 						{dirty ? '未保存の変更があります（自動で保存・即時反映します）' : savedText || '保存済み'}
@@ -1530,26 +1537,18 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 					outputExtras={<>
 				{showTracksSettings && (
 				<Section id="studio-tracks" title="出力（Master OUT）">
-					<Note>全トラックはMasterIN（Out）へ集約し、Master OUTがFluxer（Voice＋Live別トラック）とDiscordへ同時に出力。マイクテスト返しも同信号。音声共有は指定アウトプットを画面共有（画面なし）で直接共有し、開始・停止と指定は画面共有ピッカーのスタジオタブとミキサーのAudio（同一状態）。</Note>
+					<Note>標準入力の固定トラックがMaster OUT（ステレオ1トラック）へ出力されます。マイクテスト返しも同信号です。音声共有は指定アウトプットを画面共有（画面なし）で直接共有し、開始・停止と指定は画面共有ピッカーのスタジオタブとミキサーのAudio（同一状態）。</Note>
 					<Note>AEC常時無効。自アプリ音の除外は維持。</Note>
 					<Note>レートはデバイス追従（内部48kHz）。デバイス・音量は音声設定。</Note>
-					<label className={styles.label}>
-						音声入力チャンネル（モノラル）
-						<select
-							className={styles.select}
-							value={settings.voiceInputChannel ?? 'left'}
-							onChange={(e) => setSetting('voiceInputChannel', e.target.value as StudioSettings['voiceInputChannel'])}
-						>
-							<option value="left">Ch1（L）を左右へ複製</option>
-							<option value="right">Ch2（R）を左右へ複製</option>
-							<option value="stereo">ステレオのまま</option>
-						</select>
-					</label>
-					<Note>モノラル音声はパン前に左右へ複製（左だけにならない）。</Note>
-					<NumField label="レイテンシ補正 ms（全体・エンジン実効）" value={settings.latencyCompensationMs} min={0} max={1000} onChange={(v) => setSetting('latencyCompensationMs', v)} />
-					<div className={styles.row}>
-						<Btn onClick={() => void resetSettings()}>送信・マスター・表示設定を初期化</Btn>
-					</div>
+					<Note>固定トラック入口でセンターモノラル化し、左右同量にします（左だけになりません）。</Note>
+					{showPluginSettings && (
+						<>
+							<NumField label="レイテンシ補正 ms（全体・エンジン実効）" value={settings.latencyCompensationMs} min={0} max={1000} onChange={(v) => setSetting('latencyCompensationMs', v)} />
+							<div className={styles.row}>
+								<Btn onClick={() => void resetSettings()}>送信・マスター・表示設定を初期化</Btn>
+							</div>
+						</>
+					)}
 					{msg('settings')}
 				</Section>
 				)}
