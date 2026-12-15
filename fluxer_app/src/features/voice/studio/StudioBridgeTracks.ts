@@ -20,3 +20,31 @@ export function registerStudioBridgeTrack(track: MediaStreamTrack): void {
 export function isStudioBridgeTrack(track: MediaStreamTrack | null | undefined): boolean {
 	return track != null && studioBridgeTracks.has(track);
 }
+
+/**
+ * Mute-sync target for one local audio publication, or null when
+ * mute sync must not touch it at all.
+ *
+ * Studio-owned tracks are always excluded, whatever source they
+ * publish with: the single Master OUT track rides the Microphone
+ * source and the direct audio-share track rides ScreenShareAudio,
+ * so source-based sync used to mute the whole Master OUT (every
+ * strip routed to it, not just the voice) on self/server/deafen
+ * mute and stop the direct share on mute-stream-audio. Call mute
+ * and PTT are both post-master engine gates on Master OUT; the
+ * bridge lifecycle owns the Master track's enabled/muted state.
+ * Only the explicit-bypass mic follows mic mute and only real
+ * screen-share audio follows mute-stream-audio.
+ */
+export function muteSyncTargetForPublication(input: {
+	readonly studioOwned: boolean;
+	readonly isMicrophone: boolean;
+	readonly isScreenShareAudio: boolean;
+	readonly micMuted: boolean;
+	readonly muteStreamAudio: boolean;
+}): boolean | null {
+	if (input.studioOwned) return null;
+	if (input.isMicrophone) return input.micMuted;
+	if (input.isScreenShareAudio) return input.muteStreamAudio;
+	return null;
+}
