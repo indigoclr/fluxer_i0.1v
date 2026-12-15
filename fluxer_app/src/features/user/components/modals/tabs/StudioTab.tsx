@@ -1863,7 +1863,9 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 								profile={profile}
 								levels={engine?.levels ?? null}
 								engineRunning={engine == null ? null : engine.running === true}
-								silenceSilent={engine?.silenceWarning?.silent === true}
+								silenceSources={(engine?.silenceWarnings ?? [])
+								.filter((warning) => warning.silent)
+								.map((warning) => warning.source)}
 								latency={engine?.latency == null && (engine?.slotFaults?.length ?? 0) === 0 && (engine?.loadingSlotIds?.length ?? 0) === 0 ? null : {
 									estimatedMs: engine?.latency?.path?.estimatedLiveMs ?? engine?.latency?.totalMs ?? null,
 									pluginMs: engine?.latency?.path?.pluginMs ?? engine?.latency?.totalMs ?? null,
