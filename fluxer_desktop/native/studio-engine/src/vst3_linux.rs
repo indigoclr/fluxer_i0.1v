@@ -349,6 +349,14 @@ unsafe extern "C" fn stream_write(
 ) -> Tresult {
     let stream = &mut *(this as *mut MemoryStream);
     let bytes = std::slice::from_raw_parts(buffer as *const u8, num_bytes.max(0) as usize);
+    // Size validation: unbounded state writes must not OOM the
+    // engine. Reject (never truncate into a corrupt restore).
+    if stream.position + bytes.len() > crate::vst3::MAX_PLUGIN_STATE_BYTES {
+        if !num_bytes_written.is_null() {
+            *num_bytes_written = 0;
+        }
+        return 1; // kResultFalse
+    }
     if stream.position + bytes.len() > stream.data.len() {
         stream.data.resize(stream.position + bytes.len(), 0);
     }
@@ -424,6 +432,7 @@ struct ComponentHandler {
     vtable: *const IComponentHandlerVTable,
     ref_count: u32,
     restart_flags: std::sync::Arc<std::sync::atomic::AtomicI32>,
+    state_dirty: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 unsafe extern "C" fn handler_qi(this: *mut c_void, iid: *const Tuid, out: *mut *mut c_void) -> Tresult {
@@ -457,7 +466,13 @@ unsafe extern "C" fn handler_begin_edit(_this: *mut c_void, _id: u32) -> Tresult
 unsafe extern "C" fn handler_perform_edit(_this: *mut c_void, _id: u32, _value: f64) -> Tresult {
     K_RESULT_OK
 }
-unsafe extern "C" fn handler_end_edit(_this: *mut c_void, _id: u32) -> Tresult {
+unsafe extern "C" fn handler_end_edit(this: *mut c_void, _id: u32) -> Tresult {
+    // endEdit: the audio loop debounces this into a state
+    // capture so editor edits persist (mirrors Windows).
+    let handler = &*(this as *const ComponentHandler);
+    handler
+        .state_dirty
+        .store(true, std::sync::atomic::Ordering::SeqCst);
     K_RESULT_OK
 }
 unsafe extern "C" fn handler_restart_component(this: *mut c_void, flags: i32) -> Tresult {
@@ -482,11 +497,13 @@ static HANDLER_VTABLE: IComponentHandlerVTable = IComponentHandlerVTable {
 
 fn component_handler(
     restart_flags: std::sync::Arc<std::sync::atomic::AtomicI32>,
+    state_dirty: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) -> *mut c_void {
     Box::into_raw(Box::new(ComponentHandler {
         vtable: &HANDLER_VTABLE,
         ref_count: 1,
         restart_flags,
+        state_dirty,
     })) as *mut c_void
 }
 
@@ -726,6 +743,12 @@ pub struct EditorShared {
     editor_window: Option<u64>,
     handler: *mut c_void,
     name: String,
+    slot_id: String,
+    /// Restored controller state, applied when the controller
+    /// is created and preserved verbatim in captures until then.
+    controller_state: Vec<u8>,
+    /// Editor window attached and visible (editor-opened sent).
+    editor_open: bool,
 }
 
 // COM pointers are only dereferenced under the shared Mutex or on
@@ -742,6 +765,8 @@ pub struct LinuxPlugin {
     editor_thread: Option<std::thread::JoinHandle<()>>,
     editor_close: std::sync::Arc<std::sync::atomic::AtomicBool>,
     restart_flags: std::sync::Arc<std::sync::atomic::AtomicI32>,
+    state_dirty: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    state_capture_requested: std::sync::Arc<std::sync::atomic::AtomicBool>,
     name: String,
     /// Main-bus channel counts after arrangement negotiation
     /// (1 = mono plugin, 2 = stereo). Mismatched plugins are
@@ -782,7 +807,7 @@ pub fn load_plugin(slot: &SlotConfig) -> Result<LoadedPlugin, String> {
     // A slot pinned to a classId must instantiate exactly that
     // class. Falling back to the first class would silently load a
     // different plugin, so a missing classId is a load failure
-    // (slot bypassed, call continues). Old profiles without a
+    // (its track silenced, call continues). Old profiles without a
     // classId keep first-class behaviour.
     let chosen = match &slot.class_id {
         Some(class_id) => match audio_classes
@@ -908,14 +933,27 @@ pub fn load_plugin(slot: &SlotConfig) -> Result<LoadedPlugin, String> {
             (0..output_buses.max(0)).map(|index| bus_channels(K_OUTPUT, index)).collect();
         let in_channels = in_bus_channels.first().copied().unwrap_or(0);
         let out_channels = out_bus_channels.first().copied().unwrap_or(2);
-        for index in 0..input_buses {
-            let _ = (component_vtable.activate_bus)(component, K_AUDIO, K_INPUT, index, 1);
-        }
-        for index in 0..output_buses {
-            let _ = (component_vtable.activate_bus)(component, K_AUDIO, K_OUTPUT, index, 1);
+        // Main-bus activation failure is a load failure, never
+        // ignored: processing a bus the plug-in refused would
+        // be silent garbage. Aux buses stay best-effort (their
+        // buffers are provided silent either way).
+        for (direction, count) in [(K_INPUT, input_buses), (K_OUTPUT, output_buses)] {
+            for index in 0..count.max(0) {
+                let result =
+                    (component_vtable.activate_bus)(component, K_AUDIO, direction, index, 1);
+                if index == 0 && result != K_RESULT_OK {
+                    return Err(fail(
+                        component,
+                        processor,
+                        factory,
+                        true,
+                        &format!("activateBus direction={direction} result={result} (stage=activate-bus)"),
+                    ));
+                }
+            }
         }
         // 32-bit float only; a 64-bit-only plugin fails this slot
-        // (dry bypass) instead of processing garbage.
+        // (track silenced) instead of processing garbage.
         if (processor_vtable.can_process_sample_size)(processor, 0) != K_RESULT_OK {
             return Err(fail(component, processor, factory, true, "plugin cannot process 32-bit float"));
         }
@@ -929,20 +967,68 @@ pub fn load_plugin(slot: &SlotConfig) -> Result<LoadedPlugin, String> {
             return Err(fail(component, processor, factory, true, "setupProcessing failed"));
         }
 
-        // Restore state if provided (component state blob).
+        // Restore state if provided: the blob carries
+        // component + controller state (legacy = component
+        // only). Corrupt/oversize blobs and setState failures
+        // are reported explicitly, never silently defaulted;
+        // the controller part is applied when the controller
+        // is created and preserved in captures until then.
+        let mut restored_controller_state: Vec<u8> = Vec::new();
         if let Some(state) = &slot.state_base64 {
-            let stream = memory_stream(crate::vst3::decode_state_blob(state).map(|(component, _)| component).unwrap_or_default());
-            let _ = (component_vtable.set_state)(component, stream);
-            release(stream);
+            if !state.is_empty() {
+                match crate::vst3::decode_state_blob(state) {
+                    Some((component_state, controller_state)) => {
+                        if !component_state.is_empty() {
+                            let stream = memory_stream(component_state);
+                            let result = (component_vtable.set_state)(component, stream);
+                            release(stream);
+                            if result != K_RESULT_OK {
+                                eprintln!("{}", serde_json::json!({
+                                    "type": "error", "slotId": slot.id,
+                                    "message": format!("plug-in component state restore failed: IComponent::setState result={result}; loading with defaults"),
+                                }));
+                            }
+                        }
+                        restored_controller_state = controller_state;
+                    }
+                    None => {
+                        eprintln!("{}", serde_json::json!({
+                            "type": "error", "slotId": slot.id,
+                            "message": "stored plug-in state rejected (corrupt or oversize); loading with defaults",
+                        }));
+                    }
+                }
+            }
         }
 
-        let _ = (component_vtable.set_active)(component, 1);
-        let _ = (processor_vtable.set_processing)(processor, 1);
+        let active_result = (component_vtable.set_active)(component, 1);
+        let processing_result = (processor_vtable.set_processing)(processor, 1);
+        if active_result != K_RESULT_OK || processing_result != K_RESULT_OK {
+            let _ = (processor_vtable.set_processing)(processor, 0);
+            let _ = (component_vtable.set_active)(component, 0);
+            return Err(fail(
+                component,
+                processor,
+                factory,
+                true,
+                &format!("setActive result={active_result} setProcessing result={processing_result} (stage=activate)"),
+            ));
+        }
         let latency_samples = (processor_vtable.get_latency_samples)(processor);
+        // Completion event (mirrors Windows): without it the
+        // slot stays "loading" in Electron and a later engine
+        // death could misattribute a crash to this slot.
+        eprintln!("{}", serde_json::json!({
+            "type": "plugin-loaded", "slotId": slot.id, "name": name,
+            "classId": class_id, "path": slot.path,
+            "inputBuses": input_buses, "outputBuses": output_buses,
+            "inChannels": in_channels, "outChannels": out_channels,
+            "latencySamples": latency_samples,
+        }));
 
         let restart_flags = std::sync::Arc::new(std::sync::atomic::AtomicI32::new(0));
-        let handler = component_handler(restart_flags.clone());
-        let _ = class_id;
+        let state_dirty = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let handler = component_handler(restart_flags.clone(), state_dirty.clone());
         Ok(LoadedPlugin {
             latency_samples,
             inner: LinuxPlugin {
@@ -959,10 +1045,17 @@ pub fn load_plugin(slot: &SlotConfig) -> Result<LoadedPlugin, String> {
                     editor_window: None,
                     handler,
                     name: name.clone(),
+                    slot_id: slot.id.clone(),
+                    controller_state: restored_controller_state,
+                    editor_open: false,
                 })),
                 editor_thread: None,
                 editor_close: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 restart_flags,
+                state_dirty,
+                state_capture_requested: std::sync::Arc::new(
+                    std::sync::atomic::AtomicBool::new(false),
+                ),
                 name,
                 in_channels,
                 out_channels,
@@ -998,10 +1091,17 @@ impl LinuxPlugin {
                 editor_window: None,
                 handler: std::ptr::null_mut(),
                 name: "dummy".into(),
+                slot_id: "dummy".into(),
+                controller_state: Vec::new(),
+                editor_open: false,
             })),
             editor_thread: None,
             editor_close: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             restart_flags: std::sync::Arc::new(std::sync::atomic::AtomicI32::new(0)),
+            state_dirty: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            state_capture_requested: std::sync::Arc::new(
+                std::sync::atomic::AtomicBool::new(false),
+            ),
             name: "dummy".into(),
             in_channels: 2,
             out_channels: 2,
@@ -1145,8 +1245,37 @@ impl LinuxPlugin {
         }
     }
 
+    pub fn take_state_dirty(&mut self) -> bool {
+        self.state_dirty
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Capture component+controller state and emit
+    /// `plugin-state`. While the editor thread runs it owns
+    /// the controller, so the request is flagged for its pump;
+    /// otherwise capture directly here.
+    pub fn request_state_capture(&mut self) {
+        if self.has_editor() {
+            self.state_capture_requested
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        } else {
+            capture_plugin_state(&self.editor);
+        }
+    }
+
     pub fn open_editor(&mut self) -> Result<(), String> {
         if self.editor_thread.as_ref().is_some_and(|thread| !thread.is_finished()) {
+            // Already open (or opening): if the window is up,
+            // re-report editor-opened so Electron clears its
+            // pending/opening state for this slot.
+            if let Ok(guard) = self.editor.lock() {
+                if guard.editor_open {
+                    eprintln!("{}", serde_json::json!({
+                        "type": "editor-opened", "slotId": guard.slot_id,
+                        "name": guard.name, "visible": true,
+                    }));
+                }
+            }
             return Ok(());
         }
         self.editor_thread = None;
@@ -1178,9 +1307,10 @@ impl LinuxPlugin {
         // never blocks on editor creation or plugin GUI code.
         let shared = self.editor.clone();
         let close = self.editor_close.clone();
+        let capture_requested = self.state_capture_requested.clone();
         let thread = std::thread::Builder::new()
             .name(format!("vst3-editor-{}", self.name))
-            .spawn(move || editor_thread_main(shared, close))
+            .spawn(move || editor_thread_main(shared, close, capture_requested))
             .map_err(|error| format!("editor thread spawn failed: {error}"))?;
         self.editor_thread = Some(thread);
         Ok(())
@@ -1204,10 +1334,13 @@ fn ensure_controller(shared: &mut EditorShared) -> Result<*mut c_void, String> {
         } else {
             let component_vtable = &**(shared.component as *const *const IComponentVTable);
             let mut controller_cid: Tuid = [0; 16];
-            if (component_vtable.get_controller_class_id)(shared.component, &mut controller_cid)
-                != K_RESULT_OK
-            {
-                return Err("plugin has no edit controller".into());
+            let cid_result =
+                (component_vtable.get_controller_class_id)(shared.component, &mut controller_cid);
+            if cid_result != K_RESULT_OK || !crate::vst3::controller_cid_valid(&controller_cid) {
+                return Err(format!(
+                    "no-controller: getControllerClassId result={cid_result} cidValid={}",
+                    crate::vst3::controller_cid_valid(&controller_cid)
+                ));
             }
             let factory_vtable = &**(shared.factory as *const *const IPluginFactoryVTable);
             let mut controller: *mut c_void = std::ptr::null_mut();
@@ -1221,25 +1354,64 @@ fn ensure_controller(shared: &mut EditorShared) -> Result<*mut c_void, String> {
                 return Err(format!("createInstance(IEditController) failed ({result})"));
             }
             let controller_vtable = &**(controller as *const *const IEditControllerVTable);
-            let _ = (controller_vtable.initialize)(controller, std::ptr::null_mut());
+            let initialize_result = (controller_vtable.initialize)(controller, std::ptr::null_mut());
+            if initialize_result != K_RESULT_OK {
+                release(controller);
+                return Err(format!(
+                    "controller-initialize: IEditController::initialize result={initialize_result}"
+                ));
+            }
             controller
         };
         let controller_vtable = &**(controller as *const *const IEditControllerVTable);
         // Handler first: state sync must not trigger edit callbacks
         // into a handler that is not registered yet.
-        let _ = (controller_vtable.set_component_handler)(controller, shared.handler);
+        let handler_result =
+            (controller_vtable.set_component_handler)(controller, shared.handler);
+        if handler_result != K_RESULT_OK {
+            eprintln!("{}", serde_json::json!({
+                "type": "error", "slotId": shared.slot_id,
+                "message": format!("setComponentHandler failed (result={handler_result}); editor edits may not persist"),
+            }));
+        }
+        // Restore saved controller state (UI-only settings),
+        // then sync from the component below. Failures are
+        // explicit, never silently defaulted.
+        if !shared.controller_state.is_empty() {
+            let stream = memory_stream(shared.controller_state.clone());
+            let result = (controller_vtable.set_state)(controller, stream);
+            release(stream);
+            if result != K_RESULT_OK {
+                eprintln!("{}", serde_json::json!({
+                    "type": "error", "slotId": shared.slot_id,
+                    "message": format!("plug-in controller state restore failed: IEditController::setState result={result}"),
+                }));
+            }
+        }
         // Sync controller UI from the processor's current state.
         let component_vtable = &**(shared.component as *const *const IComponentVTable);
         let state_stream = memory_stream(Vec::new());
-        if (component_vtable.get_state)(shared.component, state_stream) == K_RESULT_OK {
-            // Rewind and hand the same blob to the controller.
+        let get_state_result = (component_vtable.get_state)(shared.component, state_stream);
+        if get_state_result == K_RESULT_OK {
             let stream = &mut *(state_stream as *mut MemoryStream);
             let data = stream.data.clone();
             if !data.is_empty() {
                 let sync_stream = memory_stream(data);
-                let _ = (controller_vtable.set_component_state)(controller, sync_stream);
+                let result =
+                    (controller_vtable.set_component_state)(controller, sync_stream);
                 release(sync_stream);
+                if result != K_RESULT_OK {
+                    eprintln!("{}", serde_json::json!({
+                        "type": "error", "slotId": shared.slot_id,
+                        "message": format!("setComponentState failed (result={result}); editor may show default values"),
+                    }));
+                }
             }
+        } else {
+            eprintln!("{}", serde_json::json!({
+                "type": "error", "slotId": shared.slot_id,
+                "message": format!("IComponent::getState failed (result={get_state_result}) during editor state sync"),
+            }));
         }
         release(state_stream);
         shared.controller = controller;
@@ -1361,29 +1533,126 @@ const X_EVENT_DESTROY_NOTIFY: i32 = 17;
 const X_EVENT_CONFIGURE_NOTIFY: i32 = 22;
 const X_EVENT_CLIENT_MESSAGE: i32 = 33;
 
+/// Capture component + controller state and emit
+/// `plugin-state` for Electron to persist (mirrors Windows).
+/// When no controller exists yet, the restored controller
+/// state is preserved verbatim. Oversize/failure is reported,
+/// never saved truncated.
+fn capture_plugin_state(shared: &std::sync::Arc<std::sync::Mutex<EditorShared>>) {
+    let (slot_id, component, controller, fallback_controller) = {
+        let Ok(guard) = shared.lock() else { return };
+        if guard.component.is_null() {
+            return;
+        }
+        (
+            guard.slot_id.clone(),
+            guard.component,
+            guard.controller,
+            guard.controller_state.clone(),
+        )
+    };
+    unsafe {
+        let component_vtable = &**(component as *const *const IComponentVTable);
+        let stream = memory_stream(Vec::new());
+        let result = (component_vtable.get_state)(component, stream);
+        let component_state = if result == K_RESULT_OK {
+            (*(stream as *mut MemoryStream)).data.clone()
+        } else {
+            Vec::new()
+        };
+        release(stream);
+        if result != K_RESULT_OK {
+            eprintln!("{}", serde_json::json!({
+                "type": "error", "slotId": slot_id,
+                "message": format!("plug-in state capture failed: IComponent::getState result={result}"),
+            }));
+            return;
+        }
+        let mut controller_state = fallback_controller;
+        if !controller.is_null() {
+            let controller_vtable = &**(controller as *const *const IEditControllerVTable);
+            let stream = memory_stream(Vec::new());
+            let result = (controller_vtable.get_state)(controller, stream);
+            if result == K_RESULT_OK {
+                controller_state = (*(stream as *mut MemoryStream)).data.clone();
+            } else {
+                eprintln!("{}", serde_json::json!({
+                    "type": "error", "slotId": slot_id,
+                    "message": format!("plug-in controller state capture failed: IEditController::getState result={result}; keeping previous controller state"),
+                }));
+            }
+            release(stream);
+        }
+        match crate::vst3::encode_state_blob(&component_state, &controller_state) {
+            Some(state_base64) => {
+                if let Ok(mut guard) = shared.lock() {
+                    guard.controller_state = controller_state;
+                }
+                eprintln!("{}", serde_json::json!({
+                    "type": "plugin-state", "slotId": slot_id,
+                    "stateBase64": state_base64,
+                }));
+            }
+            None => {
+                eprintln!("{}", serde_json::json!({
+                    "type": "error", "slotId": slot_id,
+                    "message": "plug-in state too large to save (size validation); state not persisted",
+                }));
+            }
+        }
+    }
+}
+
+fn report_editor_failed(slot_id: &str, stage: &str, detail: &str) {
+    eprintln!("{}", serde_json::json!({
+        "type": "editor-failed", "slotId": slot_id, "stage": stage,
+        "message": format!("editor failed (stage={stage}): {detail}"),
+    }));
+}
+
 fn editor_thread_main(
     shared: std::sync::Arc<std::sync::Mutex<EditorShared>>,
     close_requested: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    capture_requested: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) {
+    // Every exit path reports editor-opened / editor-failed /
+    // editor-closed: without a completion event Electron keeps
+    // the slot in its opening set and a later engine death can
+    // misattribute a crash (and blacklist) to this slot.
+    let (slot_id, name) = match shared.lock() {
+        Ok(guard) => (guard.slot_id.clone(), guard.name.clone()),
+        Err(_) => return,
+    };
     // Create controller + view + window under the lock, pump
     // without it, tear down under it again. The Display and libX11
     // handle live only on this thread.
     let x11 = match X11::open() {
         Ok(x11) => x11,
-        Err(_) => return,
+        Err(error) => {
+            report_editor_failed(&slot_id, "x11-open", &error);
+            return;
+        }
     };
     let (view, window, wm_delete) = {
         let Ok(mut guard) = shared.lock() else {
+            report_editor_failed(&slot_id, "ui-thread", "editor state lock poisoned");
             x11.close();
             return;
         };
         if guard.editor_window.is_some() {
+            // Another editor thread already owns the window;
+            // report opened so pending state clears.
+            eprintln!("{}", serde_json::json!({
+                "type": "editor-opened", "slotId": slot_id,
+                "name": name, "visible": true,
+            }));
             x11.close();
             return;
         }
         let controller = match ensure_controller(&mut guard) {
             Ok(controller) => controller,
-            Err(_) => {
+            Err(error) => {
+                report_editor_failed(&slot_id, "controller", &error);
                 x11.close();
                 return;
             }
@@ -1393,6 +1662,7 @@ fn editor_thread_main(
             let view =
                 (controller_vtable.create_view)(controller, b"editor\0".as_ptr() as *const c_char);
             if view.is_null() {
+                report_editor_failed(&slot_id, "create-view", "createView(\"editor\") returned null");
                 x11.close();
                 return;
             }
@@ -1405,6 +1675,11 @@ fn editor_thread_main(
                 b"X11EmbedWindowID\0".as_ptr() as *const c_char,
             ) != K_RESULT_OK
             {
+                report_editor_failed(
+                    &slot_id,
+                    "platform-type",
+                    "editor does not support X11EmbedWindowID",
+                );
                 release(view);
                 x11.close();
                 return;
@@ -1426,6 +1701,7 @@ fn editor_thread_main(
                 0,
             );
             if window == 0 {
+                report_editor_failed(&slot_id, "x11-window", "XCreateSimpleWindow failed");
                 release(view);
                 x11.close();
                 return;
@@ -1442,12 +1718,17 @@ fn editor_thread_main(
             let _ = (x11.flush)(x11.display);
             // The parent handed to attached() is the X11 window id
             // itself, cast to a pointer (kPlatformTypeX11EmbedWindowID).
-            if (view_vtable.attached)(
+            let attached_result = (view_vtable.attached)(
                 view,
                 window as usize as *mut c_void,
                 b"X11EmbedWindowID\0".as_ptr() as *const c_char,
-            ) != K_RESULT_OK
-            {
+            );
+            if attached_result != K_RESULT_OK {
+                report_editor_failed(
+                    &slot_id,
+                    "attached",
+                    &format!("IPlugView::attached result={attached_result}"),
+                );
                 let _ = (x11.destroy_window)(x11.display, window);
                 let _ = (x11.flush)(x11.display);
                 release(view);
@@ -1463,9 +1744,14 @@ fn editor_thread_main(
             let _ = (view_vtable.on_size)(view, &mut size);
             guard.view = view;
             guard.editor_window = Some(window);
+            guard.editor_open = true;
             (view, window, wm_delete)
         }
     };
+    eprintln!("{}", serde_json::json!({
+        "type": "editor-opened", "slotId": slot_id,
+        "name": name, "visible": true,
+    }));
     // Event pump on the thread that created the window. Poll with a
     // short sleep so Drop can request close via the atomic flag
     // without touching Xlib from another thread (Xlib is not
@@ -1476,6 +1762,9 @@ fn editor_thread_main(
     'pump: loop {
         if close_requested.load(std::sync::atomic::Ordering::SeqCst) {
             break;
+        }
+        if capture_requested.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            capture_plugin_state(&shared);
         }
         let pending = unsafe { (x11.pending)(x11.display) };
         if pending <= 0 {
@@ -1511,8 +1800,10 @@ fn editor_thread_main(
             _ => {}
         }
     }
-    // Window closed (or close requested): detach and release the
-    // view here, on the editor thread, never on the audio loop.
+    // Window closed (or close requested): capture state first
+    // (editor edits persist), then detach and release the view
+    // here, on the editor thread, never on the audio loop.
+    capture_plugin_state(&shared);
     if let Ok(mut guard) = shared.lock() {
         unsafe {
             if !guard.view.is_null() {
@@ -1522,11 +1813,15 @@ fn editor_thread_main(
                 guard.view = std::ptr::null_mut();
             }
             guard.editor_window = None;
+            guard.editor_open = false;
             let _ = (x11.destroy_window)(x11.display, window);
             let _ = (x11.flush)(x11.display);
         }
     }
     x11.close();
+    eprintln!("{}", serde_json::json!({
+        "type": "editor-closed", "slotId": slot_id,
+    }));
 }
 
 impl Drop for LinuxPlugin {
@@ -1539,6 +1834,12 @@ impl Drop for LinuxPlugin {
             .store(true, std::sync::atomic::Ordering::SeqCst);
         if let Some(thread) = self.editor_thread.take() {
             let _ = thread.join();
+        }
+        // Unload capture: last chance to persist editor edits
+        // (the editor thread already captured on close; this
+        // covers unload without an editor ever opening).
+        if !self.component.is_null() {
+            capture_plugin_state(&self.editor);
         }
         unsafe {
             if let Ok(mut guard) = self.editor.lock() {
