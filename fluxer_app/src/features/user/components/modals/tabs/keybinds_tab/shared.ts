@@ -100,6 +100,9 @@ const SECTION_DISPLAY_ORDER: Partial<Record<KeybindSection, ReadonlyArray<Keybin
 		'chat_copy_channel_link',
 	],
 	voice_and_video: [
+		'voice_push_to_talk',
+		'voice_push_to_talk_priority',
+		'voice_push_to_mute',
 		'voice_toggle_mute',
 		'voice_toggle_deafen',
 		'voice_start_dm_call',
@@ -127,7 +130,6 @@ const SECTION_DISPLAY_ORDER: Partial<Record<KeybindSection, ReadonlyArray<Keybin
 		'studio_mixer_insert_open',
 		'studio_mixer_insert_reorder',
 		'studio_mixer_track_rename',
-		'studio_mixer_track_move',
 		'studio_mixer_close',
 		'studio_mixer_reset_control',
 		'studio_mixer_assign_scope',
