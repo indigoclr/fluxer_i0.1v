@@ -146,10 +146,12 @@ pub struct RouteConfig {
 
 impl RouteConfig {
     /// Canonical destination: "master" (the one transmitted OUT),
-    /// "local-monitor" (local cue send), or the bus id for bus
-    /// routes. Legacy Voice/Live/Discord labels are Master: no
-    /// Voice/Mix split, no direct Discord bypass, and no unset
-    /// state (a MasterIN route with no/legacy label is Master).
+    /// "local-monitor" (legacy Monitor route: local Master OUT
+    /// playback switch only, carries no signal), or the bus id
+    /// for bus routes. Legacy Voice/Live/Discord labels are
+    /// Master: no Voice/Mix split, no direct Discord bypass,
+    /// and no unset state (a MasterIN route with no/legacy
+    /// label is Master).
     pub fn destination(&self) -> &str {
         if self.to_id == MASTER_IN_ID {
             if self.master_destination.as_deref() == Some("local-monitor") {
@@ -166,7 +168,8 @@ impl RouteConfig {
         }
     }
     /// True when this route leaves the mixer graph: Master routes,
-    /// Monitor cue routes, and legacy destination routes.
+    /// Monitor switch routes, and legacy destination routes.
+    /// Only Master routes sum into the graph output.
     pub fn via_master(&self) -> bool {
         self.to_id == MASTER_IN_ID
             || matches!(
@@ -805,23 +808,34 @@ impl EngineConfig {
     }
 
     /// True when this mixer input captures a render endpoint and
-    /// reaches a send destination or the local monitor, closing
-    /// the self-capture cycle (see render_loopback_self_capture).
-    /// Per source: a render-loopback input routed nowhere near a
-    /// destination does not cap the other inputs.
+    /// reaches Master, closing the self-capture cycle (see
+    /// render_loopback_self_capture). Local Monitor playback is
+    /// Master OUT itself, so a Monitor switch route alone feeds
+    /// nothing back; only a Master route closes the loop. Per
+    /// source: a render-loopback input routed nowhere near
+    /// Master does not cap the other inputs.
     fn render_loopback_source_self_captures(&self, source_id: &str) -> bool {
-        // reaches_destination follows bus hops to Master/Monitor;
-        // empty routes reach nothing.
-        self.reaches_destination(source_id, &["master", "local-monitor"])
+        self.reaches_destination(source_id, &["master"])
+    }
+
+    /// Local Monitor playback switch: any enabled, unmuted
+    /// legacy Monitor route turns local listening to Master OUT
+    /// itself on. The route's gain/pan carry no signal (there
+    /// is no cue mix); muted/disabled routes keep it off. Old
+    /// profiles therefore keep their monitor intent without a
+    /// cue-only source ever reaching Master or a transmitter.
+    pub fn monitor_playback_enabled(&self) -> bool {
+        self.routes
+            .iter()
+            .any(|route| route.enabled && !route.muted && route.destination() == "local-monitor")
     }
 
     /// Render-loopback self-capture cycle: an output device taken
     /// as a mixer input via WASAPI render loopback also captures
     /// Fluxer's own playback (the other party's voice, monitor),
     /// unlike process loopback which excludes the own tree. If
-    /// that input reaches a send destination or the local
-    /// monitor, the remote voice is sent back / monitored into
-    /// itself. The assignment is kept (output-as-input
+    /// that input reaches Master, the remote voice is sent back
+    /// into itself (local Monitor playback is Master OUT). The assignment is kept (output-as-input
     /// exception); that source's outgoing gains are capped by
     /// effective_route_gains and the UI/engine warn.
     pub fn render_loopback_self_capture(&self) -> bool {
@@ -903,19 +917,19 @@ impl EngineConfig {
     fn worst_downstream_gain_db(&self, start: &str, gains: &[Option<f32>]) -> f32 {
         const DESTINATIONS: [&str; 6] =
             ["master", "local-monitor", MASTER_IN_ID, "fluxer-voice", "fluxer-live", "discord-bot"];
-        // Master routes pass the single master stage; a Monitor
-        // cue route bypasses master inserts/PTT, so its terminal
-        // gain carries no master stage here.
+        // Master routes pass the single master stage. A Monitor
+        // switch route carries no signal, so it contributes no
+        // downstream gain at all.
         let terminal_db = |route: &RouteConfig| {
             if route.destination() == "local-monitor" {
-                0.0
+                f32::NEG_INFINITY
             } else {
                 self.master_total_gain_db()
             }
         };
         if DESTINATIONS.contains(&start) {
             return if start == "local-monitor" {
-                0.0
+                f32::NEG_INFINITY
             } else {
                 self.master_total_gain_db()
             };
@@ -1050,8 +1064,9 @@ impl EngineConfig {
     }
 
     /// Routing-aware capture need: a source is captured when the
-    /// monitor UI is visible or when it reaches Master (or the
-    /// Monitor cue) while a send is live.
+    /// monitor UI is visible or when it reaches Master while a
+    /// send is live. A Monitor switch route alone wakes nothing:
+    /// local playback is Master OUT, which it does not feed.
     /// Track-off always releases capture.
     pub fn voice_capture_needed(&self, activity: &Activity) -> bool {
         !self.voice_strip.inactive
@@ -1063,12 +1078,12 @@ impl EngineConfig {
                 || (activity.live_sharing
                     && self.reaches_destination(
                         "voice-mic",
-                        &["master", "local-monitor"],
+                        &["master"],
                     ))
                 || (activity.discord_sending
                     && self.reaches_destination(
                         "voice-mic",
-                        &["master", "local-monitor"],
+                        &["master"],
                     )))
     }
 
@@ -1095,7 +1110,7 @@ impl EngineConfig {
         (activity.in_call || activity.live_sharing || activity.discord_sending)
             && self.reaches_destination(
                 source_id,
-                &["master", "local-monitor"],
+                &["master"],
             )
     }
 
@@ -1489,14 +1504,17 @@ pub struct Activity {
     /// Effective Fluxer-call voice mute excluding PTT
     /// (self/server/deafen/push-to-mute/permission/microphone
     /// disable) reported by the renderer. The graph gates
-    /// voice-mic before the master while set; other Out-routed
-    /// strips still sound and the local-monitor cue stays audible.
+    /// voice-mic before the master while set; other Master-routed
+    /// strips still sound. Local Monitor playback and the mic
+    /// test listen to Master OUT itself, so they hear the same
+    /// gated voice as every transmitter.
     pub voice_send_muted: bool,
     /// Push-to-talk closed. Applied after the master stage in
-    /// main.rs: the whole Master OUT (Fluxer Voice+Live and
-    /// Discord) is silent while a send is live. Local-monitor
-    /// cue and direct share/screen audio bypass it; mic test
-    /// with no live send stays audible.
+    /// main.rs: the whole Master OUT (Fluxer track, Discord,
+    /// local Monitor playback, mic test) is silent while a send
+    /// is live; direct share/screen audio bypasses it. With no
+    /// live send the gate stays open, so a mic test or Monitor
+    /// listening alone is audible without holding PTT.
     pub push_to_talk_gated: bool,
 }
 
