@@ -10,6 +10,7 @@ interface VoiceParticipantDisplaySnapshot extends VoiceEngineV2AppParticipantSpe
 	isMicrophoneEnabled?: boolean | null;
 	isCameraEnabled?: boolean | null;
 	isScreenShareEnabled?: boolean | null;
+	isAudioShareEnabled?: boolean | null;
 }
 
 export interface ResolveVoiceParticipantSpeakingArgs {
@@ -77,7 +78,9 @@ export function resolveVoiceParticipantDisplayState({
 	const selfMute = resolveSelfMute({participant, voiceState, isLocalConnection, localSelfMute}) || permissionMuted;
 	const selfDeaf = isLocalConnection ? localSelfDeaf : (voiceState?.self_deaf ?? false);
 	const remoteCameraOn = voiceState?.self_video ?? participant?.isCameraEnabled ?? false;
-	const remoteStreaming = voiceState?.self_stream ?? participant?.isScreenShareEnabled ?? false;
+	const remoteStreaming =
+		(voiceState?.self_stream ?? participant?.isScreenShareEnabled ?? false) ||
+		participant?.isAudioShareEnabled === true;
 	return {
 		speaking,
 		selfMute,
