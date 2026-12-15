@@ -32,7 +32,7 @@ export type StudioLatencyPathId = string;
 
 export const STUDIO_LATENCY_PATH_LABELS: Readonly<Record<string, string>> = {
 	voice: '声',
-	mix: 'Mix',
+	mix: 'Master',
 	'local-monitor': 'ローカルモニター',
 	'mic-test': 'マイクテスト返し',
 	'discord-receive': 'Discord受信再生',
