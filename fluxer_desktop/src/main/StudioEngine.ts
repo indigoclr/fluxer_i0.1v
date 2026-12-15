@@ -934,9 +934,17 @@ export class StudioEngine {
 
 	/** Profile saved: reconfigure a running engine; never spawn just for a save. */
 	public configure(profile: StudioProfile): void {
+		const previousAlwaysOnTop = this.profile?.settings.pluginEditorAlwaysOnTop === true;
 		this.profile = profile;
 		if (this.child != null && this.stoppingChild !== this.child) {
 			this.sendConfigure();
+			// The always-on-top checkbox must reach already-open
+			// editor popups, not only the next open (Windows
+			// topmost / Linux EWMH _NET_WM_STATE_ABOVE alike).
+			const alwaysOnTop = profile.settings.pluginEditorAlwaysOnTop === true;
+			if (alwaysOnTop !== previousAlwaysOnTop) {
+				this.setEditorAlwaysOnTop(alwaysOnTop);
+			}
 		} else if (this.child == null && this.wantsEngine() && this.restartTimer == null) {
 			// A save is user intervention: an exhausted restart budget
 			// must not lock the engine dead while activity stays on.
