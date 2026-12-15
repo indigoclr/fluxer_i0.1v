@@ -467,7 +467,7 @@ pub fn run_capture(
     let mut last_error_message = String::new();
     while !stop.load(Ordering::SeqCst) {
         let started = std::time::Instant::now();
-        match capture_once(&kind, &ring, &stop) {
+        match capture_once(&kind, &ring, &stop, &events, source_name, &mut last_error_message) {
             Ok(()) => break, // stopped cleanly
             Err(error) => {
                 if stop.load(Ordering::SeqCst) {
@@ -512,7 +512,14 @@ pub fn run_capture(
     }
 }
 
-fn capture_once(kind: &CaptureKind, ring: &Arc<Ring>, stop: &Arc<AtomicBool>) -> WinResult<()> {
+fn capture_once(
+    kind: &CaptureKind,
+    ring: &Arc<Ring>,
+    stop: &Arc<AtomicBool>,
+    events: &EventSink,
+    source_name: &'static str,
+    last_error_message: &mut String,
+) -> WinResult<()> {
     // Event-driven capture leaves CPU to a running DAW; if the event
     // handle cannot be wired, fall back to polling on a fresh client
     // rather than failing the path.
@@ -566,6 +573,17 @@ fn capture_once(kind: &CaptureKind, ring: &Arc<Ring>, stop: &Arc<AtomicBool>) ->
                     let mut frames: u32 = 0;
                     let mut flags: u32 = 0;
                     capture.GetBuffer(&mut data, &mut frames, &mut flags, None, None)?;
+                    if frames > 0 && !last_error_message.is_empty() {
+                        // First real packet after a failure: capture
+                        // recovered. Without this the UI would keep
+                        // showing the stale capture error (and, for
+                        // the fixed track, explicit no-send) forever.
+                        last_error_message.clear();
+                        events(serde_json::json!({
+                            "type": "capture-recovered",
+                            "source": source_name,
+                        }));
+                    }
                     if frames > 0 {
                         if flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 {
                             raw.clear();
