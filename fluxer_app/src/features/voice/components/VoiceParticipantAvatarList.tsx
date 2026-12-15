@@ -243,7 +243,7 @@ export function useVoiceParticipantAvatarEntries({
 				connectionId,
 				speaking: entryVoiceState.speaking,
 				hasCamera: snapshot?.isCameraEnabled ?? false,
-				hasScreenShare: snapshot?.isScreenShareEnabled ?? false,
+				hasScreenShare: (snapshot?.isScreenShareEnabled ?? false) || snapshot?.isAudioShareEnabled === true,
 				isLocal,
 				selfMute: entryVoiceState.selfMute,
 				selfDeaf: entryVoiceState.selfDeaf,
