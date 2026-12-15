@@ -250,6 +250,10 @@ const HTTP_CACHE_CLEARED_DESCRIPTOR = msg({
 	message: 'Cleared',
 	comment: 'Button label after the cached images and emoji were cleared.',
 });
+const HTTP_CACHE_CLEAR_FAILED_DESCRIPTOR = msg({
+	message: 'Clear failed. Retry',
+	comment: 'Button label after clearing cached images and emoji failed.',
+});
 
 /**
  * Standalone clear for re-fetchable cached images/emoji (Chromium HTTP
@@ -260,6 +264,7 @@ export const ClearHttpCacheControl = observer(() => {
 	const {i18n} = useLingui();
 	const [busy, setBusy] = useState(false);
 	const [cleared, setCleared] = useState(false);
+	const [failed, setFailed] = useState(false);
 	if (!getElectronAPI()?.clearDesktopHttpCache) return null;
 	return (
 		<Button
@@ -269,13 +274,18 @@ export const ClearHttpCacheControl = observer(() => {
 			onClick={() => {
 				setBusy(true);
 				setCleared(false);
+				setFailed(false);
 				void clearDesktopHttpCache()
-					.then((result) => setCleared(result !== null))
+					.then((result) => {
+						setCleared(result !== null);
+						setFailed(result === null);
+					})
+					.catch(() => setFailed(true))
 					.finally(() => setBusy(false));
 			}}
 			data-flx="user.advanced-settings-tab.button.clear-http-cache"
 		>
-			{i18n._(cleared ? HTTP_CACHE_CLEARED_DESCRIPTOR : CLEAR_HTTP_CACHE_DESCRIPTOR)}
+			{i18n._(cleared ? HTTP_CACHE_CLEARED_DESCRIPTOR : failed ? HTTP_CACHE_CLEAR_FAILED_DESCRIPTOR : CLEAR_HTTP_CACHE_DESCRIPTOR)}
 		</Button>
 	);
 });
