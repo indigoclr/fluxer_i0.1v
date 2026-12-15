@@ -21,12 +21,24 @@
 //!   (`pa_simple_new` sample spec + `pa_channel_map`), and the
 //!   requested pair is extracted locally from the full multichannel
 //!   stream. If the layout cannot be verified, the pair is outside
-//!   the source, or the map has unknown/duplicate positions, capture
-//!   is refused with an explicit error and no audio, retrying in
-//!   case the device (re)appears; a different pair is never
-//!   substituted silently. A mono source (pair 1-2 only) and a
-//!   two-channel source whose map `pactl` did not report keep the
-//!   plain stereo request, since no other pair exists to confuse.
+//!   the source, or a multichannel map has unknown/duplicate
+//!   positions, capture is refused with an explicit error and no
+//!   audio, retrying in case the device (re)appears; a different
+//!   pair is never substituted silently and a multichannel source
+//!   is never downmixed. The plain stereo request is kept only
+//!   where no other pair exists to confuse: a mono source and a
+//!   two-channel source (map absent, unknown or duplicated — the
+//!   only pair there is), pair 1-2 only; plus the one pragmatic
+//!   exception, pair 1-2 on the server default device when
+//!   `pactl` cannot answer at all, so the fixed mic still works
+//!   without pactl installed. A named device whose layout cannot
+//!   be verified (pactl absent/failing, source not listed, spec
+//!   and map disagreeing, channel count unknown) is refused
+//!   explicitly instead: its pair 1-2 might be one pair of a
+//!   multichannel interface, and a stereo request there would
+//!   silently downmix every pair into the voice. PulseAudio
+//!   caps a stream at 32 channels, so pair starts above 30
+//!   (selectable on Windows up to 62) are explicit errors here.
 //! - Clock drift: the server resamples to a nominal 48 kHz, but its
 //!   clock and the engine tick still drift apart. Both the Pulse
 //!   and the `pw-record` path therefore run the same
@@ -42,10 +54,21 @@
 //!   own playback and echo the other participants back). Targeting
 //!   Fluxer's own process tree is refused outright.
 //!
+//! Establishment proof is a real signal, not intent: an endpoint
+//! announces `capture-recovered` only after its first frame lands
+//! in the ring (as Windows does on its first packet), and
+//! per-app capture only after its first complete frame. A sink
+//! monitor is the one exception: an idle sink legitimately
+//! delivers no frames, so its opened stream is the proof
+//! (empty-but-valid, distinct from a stalled endpoint, which
+//! the engine's frame-stall tracker faults by deadline).
+//!
 //! libpulse-simple is bound by hand-written FFI (no headers, no extra
 //! crates) and loaded with dlopen at runtime, never linked, so a
 //! system without it still starts the engine and gets an explicit
-//! capture error instead of a silent loader death. The server
+//! capture error instead of a silent loader death. A failed
+//! dlopen is not cached, so installing the library while Fluxer
+//! runs recovers through the normal capture retry. The server
 //! resamples to 48 kHz float32 for us (sample spec); a mono source
 //! is upmixed by the server. The local resampler only applies the
 //! small clock-drift correction described above.
@@ -209,8 +232,31 @@ const RTLD_NOW: c_int = 2;
 const RTLD_LOCAL: c_int = 0;
 
 fn pulse_api() -> Result<&'static PulseApi, String> {
-    static API: std::sync::OnceLock<Result<PulseApi, String>> = std::sync::OnceLock::new();
-    API.get_or_init(|| unsafe {
+    // Only success is cached. Caching a dlopen failure would
+    // make the capture retry loop's "retrying" a lie: installing
+    // libpulse / pipewire-pulse while Fluxer runs could never
+    // recover capture until a restart, with nothing saying so.
+    // The retry backoff bounds how often a missing library is
+    // re-probed.
+    static API: Mutex<Option<&'static PulseApi>> = Mutex::new(None);
+    if let Ok(guard) = API.lock() {
+        if let Some(api) = *guard {
+            return Ok(api);
+        }
+    }
+    let loaded = load_pulse_api()?;
+    let api: &'static PulseApi = Box::leak(Box::new(loaded));
+    if let Ok(mut guard) = API.lock() {
+        if let Some(existing) = *guard {
+            return Ok(existing);
+        }
+        *guard = Some(api);
+    }
+    Ok(api)
+}
+
+fn load_pulse_api() -> Result<PulseApi, String> {
+    unsafe {
         let lib_name = CString::new("libpulse-simple.so.0").expect("static string");
         let handle = dlopen(lib_name.as_ptr(), RTLD_NOW | RTLD_LOCAL);
         if handle.is_null() {
@@ -266,9 +312,7 @@ fn pulse_api() -> Result<&'static PulseApi, String> {
             simple_free: sym!("pa_simple_free", PaSimpleFreeFn),
             strerror,
         })
-    })
-    .as_ref()
-    .map_err(|e| e.clone())
+    }
 }
 
 fn pa_error_message(error: i32) -> String {
@@ -313,6 +357,14 @@ impl SourceLayout {
         pair_start: usize,
     ) -> Result<Self, String> {
         let pair_label = format!("Ch {}-{}", pair_start + 1, pair_start + 2);
+        if pair_start + 2 > PA_CHANNELS_MAX {
+            return Err(format!(
+                "{pair_label} is above the Linux/PulseAudio limit of \
+                 {PA_CHANNELS_MAX} channels (pair start at most {}); \
+                 refusing to record a different pair instead",
+                PA_CHANNELS_MAX - 2
+            ));
+        }
         if channels > PA_CHANNELS_MAX {
             return Err(format!(
                 "source has {channels} channels, above the PulseAudio maximum of \
@@ -608,11 +660,24 @@ fn capture_once(
             // Resolve the exact source layout first; a pair that
             // cannot be verified is an explicit error here (no
             // audio, retry), never a substitute pair or downmix.
-            let layout = resolve_endpoint_layout(device_id, *channel_pair_start)?;
+            let layout = resolve_endpoint_layout(device_id, *channel_pair_start, stop)?;
             if stop.load(Ordering::SeqCst) {
                 return Ok(());
             }
-            pulse_session(device_id.clone(), layout, ring, events, source_name, stop, state)
+            // Endpoint proof is a real frame, as on Windows
+            // (first packet): a stream that opens on a suspended
+            // or dead source but never delivers must not clear
+            // the fixed-input error / explicit no-send.
+            pulse_session(
+                device_id.clone(),
+                layout,
+                false,
+                ring,
+                events,
+                source_name,
+                stop,
+                state,
+            )
         }
         CaptureKind::RenderLoopback { device_id } => {
             let dev = match device_id {
@@ -621,8 +686,11 @@ fn capture_once(
                 None => "@DEFAULT_MONITOR@".to_string(),
             };
             // A monitor is taken as a stereo downmix of the sink
-            // by design; no channel pair is selected here.
-            pulse_session(Some(dev), None, ring, events, source_name, stop, state)
+            // by design; no channel pair is selected here. An
+            // idle sink's monitor legitimately delivers no
+            // frames (empty-but-valid), so establishment proof
+            // is the opened stream, not a frame.
+            pulse_session(Some(dev), None, true, ring, events, source_name, stop, state)
         }
         CaptureKind::ProcessLoopback { target_process_id, .. } => {
             process_session(*target_process_id, ring, events, source_name, stop, state)
@@ -641,43 +709,103 @@ fn monitor_source_name(sink: &str) -> String {
 
 /// Layout decision for one enumerated source. `Ok(None)` is the
 /// plain stereo request, allowed only when no other pair exists:
-/// a mono source (server upmix) or a two-channel source whose map
-/// `pactl` did not report. A multichannel source always goes
-/// through verified full-layout extraction, pair 1-2 included —
-/// a stereo request there would be a downmix of every pair.
+/// a mono source (server upmix) or a two-channel source, pair 1-2
+/// only. A two-channel map that is absent, unknown or duplicated
+/// still has exactly one pair, so it keeps the plain request
+/// instead of no-send; a known distinct two-channel map goes
+/// through exact extraction so positions are preserved. A
+/// multichannel source always goes through verified full-layout
+/// extraction, pair 1-2 included — a stereo request there would
+/// be a downmix of every pair. An unknown channel count (no
+/// sample specification and no map; `channels == 0`) or a spec/
+/// map disagreement cannot prove that no other pair exists, so
+/// it is an explicit error, never a guessed stereo request:
+/// previously a missing specification defaulted to 2 channels,
+/// which let an 8-entry map take the plain-stereo downmix path.
 fn layout_for_device(
     device: &PactlDevice,
     pair_start: usize,
 ) -> Result<Option<SourceLayout>, String> {
-    let plain_stereo = device.channels == 1
-        || (device.channels == 2 && device.channel_map.len() != 2);
-    if pair_start == 0 && plain_stereo {
+    let pair_label = format!("Ch {}-{}", pair_start + 1, pair_start + 2);
+    // A reported map alone verifies the count when the sample
+    // specification is missing; the map is the layout itself.
+    let channels = if device.channels > 0 {
+        device.channels as usize
+    } else {
+        device.channel_map.len()
+    };
+    if channels == 0 {
+        return Err(format!(
+            "source '{}' reported neither a sample specification nor a \
+             channel map; the layout cannot be verified, so {pair_label} \
+             is not recorded from a guessed layout",
+            device.name
+        ));
+    }
+    if !device.channel_map.is_empty() && device.channel_map.len() != channels {
+        return Err(format!(
+            "source '{}' sample specification says {channels} channels but \
+             its channel map has {} entries; the layout cannot be \
+             verified, so {pair_label} is not recorded from a guessed layout",
+            device.name,
+            device.channel_map.len()
+        ));
+    }
+    if pair_start == 0 && channels <= 2 {
+        if channels == 2 && device.channel_map.len() == 2 {
+            // Exact extraction when the map verifies; plain
+            // stereo when it does not (unknown/duplicate): with
+            // two channels there is no other pair to substitute.
+            return Ok(SourceLayout::validate(channels, &device.channel_map, 0).ok());
+        }
         return Ok(None);
     }
-    SourceLayout::validate(device.channels as usize, &device.channel_map, pair_start).map(Some)
+    SourceLayout::validate(channels, &device.channel_map, pair_start).map(Some)
+}
+
+/// The one unverifiable-layout exception: pair 1-2 on the
+/// server default device keeps the plain stereo request when
+/// `pactl` cannot answer. Everything else (a named device at
+/// any pair, any non-first pair) is an explicit error: a named
+/// device may be multichannel, where plain stereo would be a
+/// silent downmix of every pair.
+fn unverifiable_layout(
+    device_id: &Option<String>,
+    pair_start: usize,
+    reason: String,
+) -> Result<Option<SourceLayout>, String> {
+    if device_id.is_none() && pair_start == 0 {
+        Ok(None)
+    } else {
+        Err(format!(
+            "{reason}; Ch {}-{} cannot be verified, refusing to record \
+             a different pair or a downmix instead (no audio from this \
+             source; install pulseaudio-utils for pactl, or select the \
+             default device)",
+            pair_start + 1,
+            pair_start + 2
+        ))
+    }
 }
 
 /// Resolve an endpoint's layout via `pactl`. Tool/source lookup
 /// failures fall back to the plain stereo request only for pair
-/// 1-2 (the pre-existing default-device behaviour, e.g. no pactl
-/// installed); for any other pair — and for a found multichannel
-/// source with an unverifiable layout — they are explicit errors
-/// with no capture, so a different pair is never recorded.
+/// 1-2 on the server default device (`device_id` is None), so
+/// the fixed mic still works with no pactl installed. A named
+/// device gets no such fallback: unverified, its pair 1-2 might
+/// be one pair of a multichannel interface and a stereo request
+/// would silently downmix every pair, so it is an explicit
+/// error with retry (installing pactl, the server recovering or
+/// the device appearing recovers capture without a restart).
+/// Any other pair, and a found source with an unverifiable
+/// layout, likewise errors explicitly with no capture, so a
+/// different pair is never recorded.
 fn resolve_endpoint_layout(
     device_id: &Option<String>,
     pair_start: usize,
+    stop: &AtomicBool,
 ) -> Result<Option<SourceLayout>, String> {
-    let pair_label = format!("Ch {}-{}", pair_start + 1, pair_start + 2);
-    let unverifiable = |reason: String| -> Result<Option<SourceLayout>, String> {
-        if pair_start == 0 {
-            Ok(None)
-        } else {
-            Err(format!(
-                "{reason}; {pair_label} cannot be verified, refusing to record \
-                 a different pair instead (no audio from this source)"
-            ))
-        }
-    };
+    let unverifiable = |reason: String| unverifiable_layout(device_id, pair_start, reason);
     let Some(pactl) = find_in_path("pactl") else {
         return unverifiable(
             "pactl not found in PATH, so the source channel layout is unknown".to_string(),
@@ -686,7 +814,7 @@ fn resolve_endpoint_layout(
     let source_name = match device_id {
         Some(name) => name.clone(),
         None => {
-            let defaults = run_tool(&pactl, &["info"], Duration::from_secs(3))
+            let defaults = run_tool_stoppable(&pactl, &["info"], Duration::from_secs(3), Some(stop))
                 .ok()
                 .filter(|out| out.status_success)
                 .map(|out| parse_pactl_defaults(&out.stdout).1)
@@ -701,7 +829,8 @@ fn resolve_endpoint_layout(
             }
         }
     };
-    let listed = run_tool(&pactl, &["list", "sources"], Duration::from_secs(3));
+    let listed =
+        run_tool_stoppable(&pactl, &["list", "sources"], Duration::from_secs(3), Some(stop));
     let devices = match listed {
         Ok(out) if out.status_success => parse_pactl_devices(&out.stdout, "Source #"),
         Ok(out) => {
@@ -714,8 +843,10 @@ fn resolve_endpoint_layout(
     };
     match devices.iter().find(|device| device.name == source_name) {
         Some(device) => layout_for_device(device, pair_start),
-        // Pair 1-2: let the Pulse open itself report a bad device
-        // name explicitly. Other pairs: nothing to verify against.
+        // Not listed: nothing to verify against. The default
+        // device pair 1-2 exception still opens plain stereo
+        // (the Pulse open reports a bad default explicitly);
+        // a named device errors and retries until it appears.
         None => unverifiable(format!("source '{source_name}' not found via pactl")),
     }
 }
@@ -725,7 +856,10 @@ fn resolve_endpoint_layout(
 // ---------------------------------------------------------------------
 
 enum SessionMsg {
-    Started,
+    /// Capture is proven established: first real frame pushed
+    /// (endpoint), or stream opened (monitor, where frame
+    /// absence is legitimate idle silence).
+    Established,
     Failed(String),
 }
 
@@ -858,6 +992,7 @@ fn pulse_reader_registry() -> &'static Arc<Mutex<ReaderRegistry>> {
 fn pulse_session(
     device: Option<String>,
     layout: Option<SourceLayout>,
+    proof_on_open: bool,
     ring: &Arc<Ring>,
     events: &EventSink,
     source_name: &str,
@@ -882,7 +1017,16 @@ fn pulse_session(
         std::thread::Builder::new()
             .name(format!("capture-linux-{source_name}"))
             .spawn(move || {
-                pulse_reader(device, layout, ring, reader_source, gate, tx, reader_guard)
+                pulse_reader(
+                    device,
+                    layout,
+                    proof_on_open,
+                    ring,
+                    reader_source,
+                    gate,
+                    tx,
+                    reader_guard,
+                )
             })
             // On spawn failure the closure (and guard) is dropped,
             // releasing the slot; nothing accumulates.
@@ -890,7 +1034,7 @@ fn pulse_session(
     };
     loop {
         match rx.recv_timeout(Duration::from_millis(50)) {
-            Ok(SessionMsg::Started) => {
+            Ok(SessionMsg::Established) => {
                 if state.mark_healthy() {
                     emit_capture_recovered(events, source_name);
                 }
@@ -930,6 +1074,7 @@ fn pulse_session(
 fn pulse_reader(
     device: Option<String>,
     layout: Option<SourceLayout>,
+    proof_on_open: bool,
     ring: Arc<Ring>,
     source_name: String,
     gate: SessionGate,
@@ -1001,7 +1146,10 @@ fn pulse_reader(
             format!("open source '{dev_label}': {}", pa_error_message(error)),
         );
     }
-    let _ = tx.send(SessionMsg::Started);
+    let mut established = proof_on_open;
+    if established {
+        let _ = tx.send(SessionMsg::Established);
+    }
 
     let mut buffer = vec![0u8; chunk_bytes];
     let mut samples = vec![0.0f32; CHUNK_FRAMES * channels];
@@ -1039,10 +1187,16 @@ fn pulse_reader(
         // Windows (see DriftCorrector). The gate makes the final
         // check-and-push atomic against session stop/detach.
         corrector.process(&stereo, &ring);
-        if !corrector.out().is_empty()
-            && !gate.push_if_active(&ring, corrector.out(), corrector.trim_cap_frames())
-        {
-            break;
+        if !corrector.out().is_empty() {
+            if !gate.push_if_active(&ring, corrector.out(), corrector.trim_cap_frames()) {
+                break;
+            }
+            if !established {
+                // First real frame reached the ring: only now
+                // may recovery clear a previous error/no-send.
+                established = true;
+                let _ = tx.send(SessionMsg::Established);
+            }
         }
     }
     unsafe { (api.simple_free)(simple) };
@@ -1070,7 +1224,7 @@ fn process_session(
                 .to_string(),
         );
     };
-    let dump = run_tool(&pw_dump, &[], Duration::from_secs(3))?;
+    let dump = run_tool_stoppable(&pw_dump, &[], Duration::from_secs(3), Some(stop))?;
     if !dump.status_success {
         return Err(format!("pw-dump failed: {}", first_line(&dump.stderr)));
     }
@@ -1192,12 +1346,6 @@ fn process_session(
                     let _ = child.wait();
                     return Ok(());
                 }
-                if !healthy {
-                    healthy = true;
-                    if state.mark_healthy() {
-                        emit_capture_recovered(events, source_name);
-                    }
-                }
                 let samples = bytes_to_stereo_f32(&mut carry, &bytes);
                 if !samples.is_empty() {
                     // Re-check stop immediately before pushing so
@@ -1208,6 +1356,15 @@ fn process_session(
                         return Ok(());
                     }
                     corrector.push_to_ring(&samples, ring);
+                    if !healthy {
+                        // Proof is a real frame in the ring, not
+                        // the first pipe bytes (a partial frame
+                        // proves nothing yet).
+                        healthy = true;
+                        if state.mark_healthy() {
+                            emit_capture_recovered(events, source_name);
+                        }
+                    }
                 }
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
@@ -1287,7 +1444,10 @@ fn find_pw_node_target(dump: &serde_json::Value, pid: u32) -> Option<(String, us
             continue;
         };
         let media_class = props.get("media.class").and_then(|v| v.as_str()).unwrap_or("");
-        if !media_class.starts_with("Stream/Output") {
+        // Exact audio class: Stream/Output/Video (camera) of
+        // the same pid must not be counted or targeted as the
+        // app's audio output.
+        if media_class != "Stream/Output/Audio" {
             continue;
         }
         if prop_pid(props.get("application.process.id")) != Some(pid) {
@@ -1352,6 +1512,12 @@ fn is_own_tree_with(
     target_ancestors: &[u32],
 ) -> bool {
     if target == self_pid || self_ancestors.contains(&target) {
+        return true;
+    }
+    // Descendant of the engine itself (plugin host / helper):
+    // refused even when the engine was orphaned to init, where
+    // the sibling check below cannot see the tree.
+    if target_ancestors.contains(&self_pid) {
         return true;
     }
     parent_pid > 1 && target_ancestors.contains(&parent_pid)
@@ -1486,6 +1652,19 @@ fn find_in_path(tool: &str) -> Option<PathBuf> {
 /// Run a short-lived tool with a timeout; a wedged audio server must
 /// not hang enumeration (or leave the tool behind).
 fn run_tool(path: &PathBuf, args: &[&str], timeout: Duration) -> Result<ToolOutput, String> {
+    run_tool_stoppable(path, args, timeout, None)
+}
+
+/// As `run_tool`, but a capture stop kills the tool at once:
+/// capture-thread joins (config change, shutdown) must not wait
+/// out a wedged pactl/pw-dump timeout with the audio loop
+/// blocked behind them.
+fn run_tool_stoppable(
+    path: &PathBuf,
+    args: &[&str],
+    timeout: Duration,
+    stop: Option<&AtomicBool>,
+) -> Result<ToolOutput, String> {
     let mut child = std::process::Command::new(path)
         // pactl labels are localized; pin the C locale so the
         // English-label parsers below work on any desktop
@@ -1539,6 +1718,11 @@ fn run_tool(path: &PathBuf, args: &[&str], timeout: Duration) -> Result<ToolOutp
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) => {
+                if stop.is_some_and(|stop| stop.load(Ordering::SeqCst)) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("{} stopped", path.display()));
+                }
                 if std::time::Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
@@ -1564,6 +1748,10 @@ fn first_line(text: &str) -> String {
 struct PactlDevice {
     name: String,
     description: String,
+    /// Sample-specification channel count; 0 = not reported /
+    /// unparseable (unknown, never defaulted to stereo: a
+    /// guessed 2 let a multichannel map take the plain-stereo
+    /// downmix path in layout verification).
     channels: u32,
     /// `Channel Map:` entries in order (e.g. aux0..aux7); empty
     /// when pactl did not report one. Used to verify a channel
@@ -1589,7 +1777,7 @@ fn parse_pactl_devices(text: &str, header: &str) -> Vec<PactlDevice> {
             current = Some(PactlDevice {
                 name: String::new(),
                 description: String::new(),
-                channels: 2,
+                channels: 0,
                 channel_map: Vec::new(),
             });
             continue;
@@ -1688,7 +1876,10 @@ fn parse_pw_dump_processes(dump: &serde_json::Value) -> Vec<(u32, String)> {
             continue;
         };
         let media_class = props.get("media.class").and_then(|v| v.as_str()).unwrap_or("");
-        if !media_class.starts_with("Stream/Output") {
+        // Exact audio class: Stream/Output/Video (camera) of
+        // the same pid must not be counted or targeted as the
+        // app's audio output.
+        if media_class != "Stream/Output/Audio" {
             continue;
         }
         let Some(pid) = prop_pid(props.get("application.process.id")) else {
@@ -1734,27 +1925,63 @@ fn processes_json(streams: Vec<(u32, String)>) -> Vec<serde_json::Value> {
 /// are excluded from `capture` (they are offered through `render`,
 /// whose sink name maps to `<sink>.monitor` at capture time).
 /// Failures degrade to empty/partial lists plus an honest `error`;
-/// capture by default/name still works via libpulse without pactl.
+/// default-device pair 1-2 capture still works via libpulse
+/// without pactl (a named device needs pactl layout verification).
+/// Audio-playing processes straight from PipeWire. This is the
+/// fallback whenever pactl cannot answer (missing, server down,
+/// wedged): per-app capture itself runs on pw-record, so apps
+/// must stay selectable on a pure-PipeWire system even when the
+/// Pulse layer is absent.
+fn pw_dump_processes(timeout: Duration) -> Option<Vec<serde_json::Value>> {
+    let pw_dump = find_in_path("pw-dump")?;
+    let out = run_tool(&pw_dump, &[], timeout).ok()?;
+    if !out.status_success {
+        return None;
+    }
+    let parsed = serde_json::from_str::<serde_json::Value>(&out.stdout).ok()?;
+    Some(processes_json(parse_pw_dump_processes(&parsed)))
+}
+
 pub fn list_audio_json() -> serde_json::Value {
     let mut error: Option<String> = None;
     let mut capture = Vec::new();
     let mut render = Vec::new();
     let mut processes = Vec::new();
+    let mut processes_known = false;
+    // One deadline for the whole enumeration: main kills
+    // list-audio at 15 s, and four sequential 3 s tool timeouts
+    // (wedged server) plus a fallback would blow past it and
+    // lose even the honest error. Each call gets what remains.
+    let deadline = std::time::Instant::now() + Duration::from_secs(9);
+    let remaining = move || {
+        deadline
+            .saturating_duration_since(std::time::Instant::now())
+            .min(Duration::from_secs(3))
+    };
 
     match find_in_path("pactl") {
         Some(pactl) => {
-            let run = |args: &[&str]| run_tool(&pactl, args, Duration::from_secs(3));
+            let run = |args: &[&str]| run_tool(&pactl, args, remaining());
+            let mut pactl_reachable = true;
             let (default_sink, default_source) = match run(&["info"]) {
                 Ok(out) if out.status_success => parse_pactl_defaults(&out.stdout),
                 Ok(out) => {
                     error = Some(format!("pactl info failed: {}", first_line(&out.stderr)));
+                    pactl_reachable = false;
                     (None, None)
                 }
                 Err(e) => {
                     error = Some(e);
+                    pactl_reachable = false;
                     (None, None)
                 }
             };
+            // Server unreachable: the list calls would fail the
+            // same way and only burn the deadline (12 s measured
+            // with a wedged pactl). Skip to the pw-dump process
+            // fallback below; device lists stay empty with the
+            // error above, and the next enumeration retries.
+            if pactl_reachable {
             match run(&["list", "sources"]) {
                 Ok(out) if out.status_success => {
                     capture = parse_pactl_devices(&out.stdout, "Source #")
@@ -1804,6 +2031,7 @@ pub fn list_audio_json() -> serde_json::Value {
             }
             match run(&["list", "sink-inputs"]) {
                 Ok(out) if out.status_success => {
+                    processes_known = true;
                     processes = processes_json(parse_pactl_sink_inputs(&out.stdout));
                 }
                 Ok(out) => {
@@ -1815,6 +2043,7 @@ pub fn list_audio_json() -> serde_json::Value {
                     error.get_or_insert(e);
                 }
             }
+            }
         }
         None => {
             error = Some(
@@ -1823,16 +2052,16 @@ pub fn list_audio_json() -> serde_json::Value {
                  Default-device capture still works via libpulse."
                     .to_string(),
             );
-            // Processes can still come from PipeWire directly.
-            if let Some(pw_dump) = find_in_path("pw-dump") {
-                if let Ok(out) = run_tool(&pw_dump, &[], Duration::from_secs(3)) {
-                    if out.status_success {
-                        if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&out.stdout) {
-                            processes = processes_json(parse_pw_dump_processes(&parsed));
-                        }
-                    }
-                }
-            }
+        }
+    }
+
+    // Processes from PipeWire directly whenever pactl could
+    // not answer (missing / unreachable / sink-inputs failed).
+    // An empty-but-valid pactl answer (nothing playing) is
+    // known-empty and does not re-ask pw-dump.
+    if !processes_known {
+        if let Some(found) = pw_dump_processes(remaining()) {
+            processes = found;
         }
     }
 
@@ -1866,6 +2095,26 @@ mod tests {
         assert!(!is_own_tree_with(200, 100, 50, &[50, 1], &[1]));
         // parent is init: no sibling false-positive
         assert!(!is_own_tree_with(200, 100, 1, &[1], &[1]));
+        // descendant of the engine itself (plugin host), even
+        // with the engine orphaned to init
+        assert!(is_own_tree_with(101, 100, 1, &[1], &[100, 1]));
+        assert!(is_own_tree_with(102, 100, 50, &[50, 1], &[101, 100, 50, 1]));
+    }
+
+    #[test]
+    fn stoppable_tool_run_kills_wedged_tool_on_stop() {
+        // A wedged pactl/pw-dump must not hold a capture stop
+        // (config change / shutdown) for its whole timeout.
+        let stop = AtomicBool::new(true);
+        let started = std::time::Instant::now();
+        let result = run_tool_stoppable(
+            &PathBuf::from("/bin/sleep"),
+            &["10"],
+            Duration::from_secs(30),
+            Some(&stop),
+        );
+        assert!(result.is_err());
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 
     #[test]
@@ -1952,6 +2201,15 @@ Sink Input #10
         let dump = serde_json::json!([
             {"id": 30, "type": "PipeWire:Interface:Client",
              "info": {"props": {"application.process.id": "4242"}}},
+            // Same pid's camera node, listed first: never the
+            // audio target, never counted as an audio stream.
+            {"id": 70, "type": "PipeWire:Interface:Node",
+             "info": {"props": {
+                 "media.class": "Stream/Output/Video",
+                 "application.process.id": "4242",
+                 "application.name": "REAPER",
+                 "node.name": "REAPER-video",
+                 "object.serial": 9999}}},
             {"id": 71, "type": "PipeWire:Interface:Node",
              "info": {"props": {
                  "media.class": "Stream/Output/Audio",
@@ -2129,6 +2387,56 @@ Sink Input #10
         assert!(layout_for_device(&device(8, vec![]), 0).is_err());
         assert!(layout_for_device(&device(8, aux_map(8)), 6).is_ok());
         assert!(layout_for_device(&device(1, vec!["mono".into()]), 2).is_err());
+        // Two channels is the only pair there is: an unknown or
+        // duplicated map keeps the plain stereo request instead
+        // of no-send (no other pair exists to substitute).
+        assert_eq!(
+            layout_for_device(&device(2, vec!["bogus".into(), "bogus2".into()]), 0),
+            Ok(None)
+        );
+        assert_eq!(
+            layout_for_device(
+                &device(2, vec!["front-left".into(), "front-left".into()]),
+                0
+            ),
+            Ok(None)
+        );
+        // But a spec/map disagreement cannot prove no other
+        // pair exists: 2ch spec with an 8-entry map (the old
+        // defaulted-to-stereo downmix hole) is refused, as is a
+        // wholly unknown layout.
+        assert!(layout_for_device(&device(2, aux_map(8)), 0).is_err());
+        assert!(layout_for_device(&device(1, aux_map(8)), 0).is_err());
+        assert!(layout_for_device(&device(0, vec![]), 0).is_err());
+        // A map alone (specification missing) verifies the
+        // layout: multichannel extraction, not a downmix.
+        let layout = layout_for_device(&device(0, aux_map(8)), 2)
+            .expect("ok")
+            .expect("layout");
+        assert_eq!(layout.channels, 8);
+        assert_eq!(layout.pair_start, 2);
+        // Above the Linux 32-channel limit (Windows pair starts
+        // up to 62) is an explicit error naming the limit.
+        let error = layout_for_device(&device(32, aux_map(32)), 32).unwrap_err();
+        assert!(error.contains("32"), "{error}");
+        assert!(layout_for_device(&device(32, aux_map(32)), 30).is_ok());
+    }
+
+    #[test]
+    fn unverifiable_layout_exception_is_default_pair_only() {
+        // Default device, pair 1-2: plain stereo (fixed mic
+        // without pactl).
+        assert_eq!(unverifiable_layout(&None, 0, "no pactl".into()), Ok(None));
+        // Named device pair 1-2: refused, never a silent
+        // downmix of a possibly multichannel interface.
+        assert!(unverifiable_layout(
+            &Some("alsa_input.if".to_string()),
+            0,
+            "no pactl".into()
+        )
+        .is_err());
+        // Non-first pair: refused even on the default device.
+        assert!(unverifiable_layout(&None, 2, "no pactl".into()).is_err());
     }
 
     #[test]
@@ -2143,6 +2451,15 @@ Source #54\n\
         assert_eq!(devices.len(), 1);
         assert_eq!(devices[0].channels, 8);
         assert_eq!(devices[0].channel_map, aux_map(8));
+        // No sample specification: channels stay unknown (0),
+        // never defaulted to stereo.
+        let text = "\
+Source #55\n\
+\tName: alsa_input.mystery\n\
+\tChannel Map: aux0,aux1,aux2,aux3\n";
+        let devices = parse_pactl_devices(text, "Source #");
+        assert_eq!(devices[0].channels, 0);
+        assert_eq!(devices[0].channel_map, aux_map(4));
     }
 
     #[test]
