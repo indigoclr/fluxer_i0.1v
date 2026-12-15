@@ -127,10 +127,6 @@ const ADD_EMAIL_REASONS: Readonly<Record<AccountGateAction, MessageDescriptor>> 
 		message: 'Add an email to create applications.',
 		comment: 'Reason shown when someone without an email tries to create an application.',
 	}),
-	[AccountGateActions.GIFT_REDEEM]: msg({
-		message: 'Add an email to redeem gifts.',
-		comment: 'Reason shown when someone without an email tries to redeem a gift.',
-	}),
 	[AccountGateActions.PROFILE_CUSTOMIZE]: msg({
 		message: 'Add an email to edit your profile.',
 		comment: 'Reason shown when someone without an email tries to change their profile.',
@@ -249,11 +245,6 @@ const ADD_EMAIL_NO_DELIVERY_REASONS: Readonly<Record<AccountGateAction, MessageD
 		comment:
 			'Reason shown on an instance that cannot send email, when someone without an email tries to create an application.',
 	}),
-	[AccountGateActions.GIFT_REDEEM]: msg({
-		message: 'Add an email and a password to redeem gifts.',
-		comment:
-			'Reason shown on an instance that cannot send email, when someone without an email tries to redeem a gift.',
-	}),
 	[AccountGateActions.PROFILE_CUSTOMIZE]: msg({
 		message: 'Add an email and a password to edit your profile.',
 		comment:
@@ -357,10 +348,6 @@ const CONFIRM_EMAIL_REASONS: Readonly<Record<AccountGateAction, MessageDescripto
 	[AccountGateActions.APPLICATION_CREATE]: msg({
 		message: 'Confirm your email to create applications.',
 		comment: 'Reason shown when someone with an unconfirmed email tries to create an application.',
-	}),
-	[AccountGateActions.GIFT_REDEEM]: msg({
-		message: 'Confirm your email to redeem gifts.',
-		comment: 'Reason shown when someone with an unconfirmed email tries to redeem a gift.',
 	}),
 	[AccountGateActions.PROFILE_CUSTOMIZE]: msg({
 		message: 'Confirm your email to edit your profile.',
@@ -466,10 +453,6 @@ const SET_PASSWORD_REASONS: Readonly<Record<AccountGateAction, MessageDescriptor
 	[AccountGateActions.APPLICATION_CREATE]: msg({
 		message: 'Set a password to create applications.',
 		comment: 'Reason shown when someone whose account has no password or passkey yet tries to create an application.',
-	}),
-	[AccountGateActions.GIFT_REDEEM]: msg({
-		message: 'Set a password to redeem gifts.',
-		comment: 'Reason shown when someone whose account has no password or passkey yet tries to redeem a gift.',
 	}),
 	[AccountGateActions.PROFILE_CUSTOMIZE]: msg({
 		message: 'Set a password to edit your profile.',
