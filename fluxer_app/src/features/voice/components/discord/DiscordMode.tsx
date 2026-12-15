@@ -50,7 +50,7 @@ import {DiscordPushToTalkToggle} from '@app/features/voice/components/discord/Di
 import {resolveDiscordVoiceActivation, type DiscordVoiceGesture} from '@app/features/voice/components/discord/DiscordVoiceJoinBehavior';
 import {discordSendUnavailableText} from '@app/features/voice/components/discord/DiscordVoiceSendState';
 import {isStudioMixerOpen, StudioMixerButton} from '@app/features/voice/components/mixer/StudioMixerPanel';
-import {reportPushToTalkGateToStudio} from '@app/features/voice/engine/VoiceAudioControls';
+import {reportStudioVoiceGateState} from '@app/features/voice/engine/VoiceAudioControls';
 import {observeDocumentDynamicDisplay} from '@app/features/voice/studio/DynamicDisplayVisibility';
 import {ensureFixedTrackInputVolumeMigrated} from '@app/features/voice/studio/FixedInputVolume';
 import {
@@ -648,7 +648,7 @@ interface GuildCacheEntry {channels:Array<DiscordChannelInfo>;members:Array<Disc
 // and unread locations are pinned and never evicted; the unread
 // badge map itself is not a cache and is never capped.
 const guildCache=new Map<string,GuildCacheEntry>();
-const CHANNEL_FRESH_MS=30_000;
+const CHANNEL_FRESH_MS=5_000;
 const historyCache=new Map<string,Array<DiscordMessageInfo>>();
 const historyGeneration=new Map<string,number>();
 const GUILD_CACHE_CAP=32;
@@ -947,7 +947,7 @@ function DiscordModeScreen() {
 		if (result == null) {
 			// No silent success: a thrown/empty save is a failure
 			// and callers roll their UI state back.
-			say('保存に失敗しました（設定は変更されていません）。', false);
+			say('保存失敗（設定は未変更）。', false);
 			return false;
 		}
 		if (result.ok) { profileRef.current = result.profile; return true; }
@@ -1062,7 +1062,7 @@ function DiscordModeScreen() {
 	useEffect(() => {
 		if (!selGuild || !displayVisible) return;
 		void refreshGuild(selGuild);
-		const timer = window.setInterval(() => { void refreshGuild(selGuild); }, 30_000);
+		const timer = window.setInterval(() => { void refreshGuild(selGuild); }, 10_000);
 		return () => window.clearInterval(timer);
 	}, [refreshGuild, selGuild, displayVisible]);
 
@@ -1434,10 +1434,10 @@ function DiscordModeScreen() {
 	const toggleSending = useCallback(() => {
 		if (api == null || !isDiscordVoiceSendUiVisible()) return;
 		const next = !(bot?.sending ?? false);
-		// PTT gates Master OUT after the master, Discord included;
-		// report the current gate before sending starts so Discord-
-		// only use never inherits a stale/open gate.
-		if (next) reportPushToTalkGateToStudio();
+		// Overall mute + PTT gate Master OUT after the master,
+		// Discord included; report current values before sending
+		// starts so Discord-only use never inherits a stale gate.
+		if (next) reportStudioVoiceGateState();
 		// Call-control toggle: the click itself is the explicit
 		// action (Fluxer mute/share toggles never confirm).
 		void (async () => {
@@ -2334,11 +2334,11 @@ function DiscordModeScreen() {
 							{hasToken ? (tokenDecryptable === false ? 'トークン保存済み（復号不可。再入力してください）' : 'トークン保存済み') : 'トークン未保存'}
 							{loggedIn ? ` ／ ログイン中: ${botName}${bot?.botUsername ? `（@${bot.botUsername}）` : ''}` : ' ／ 未ログイン'}
 						</p>
-						<p className={styles.note}>トークンは暗号化保存。再表示・平文・ログなし。表示はオフライン固定。</p>
+						<p className={styles.note}>トークンは暗号化保存（再表示・平文・ログなし）。表示はオフライン固定。</p>
 						<p className={styles.note} role="status" data-flx="discord.settings.intents">
 							{loggedIn
 								? `インテント: MessageContent ${bot?.messageContentEnabled ? '有効（本文表示可）' : '未許可（本文が空になる場合あり）'} ／ GuildMembers ${bot?.guildMembersEnabled ? '有効（メンバー同期）' : '未許可（REST同期）'}`
-								: 'インテント: ログイン時にMessageContent＋GuildMembersを段階試行し、Portalで承認された組み合わせだけ有効化します。'}
+								: 'インテント: ログイン時にMessageContent＋GuildMembersを試行し、Portal承認分のみ有効化。'}
 						</p>
 						<label className={styles.label}>Botトークン
 							<input className={styles.input} type="password" autoComplete="off" placeholder="トークンを貼り付け"
@@ -2370,7 +2370,7 @@ function DiscordModeScreen() {
 						</div>
 						<details className={styles.details} data-flx="discord.settings.direct-ids">
 							<summary>詳細（Bot招待用ID）</summary>
-							<p className={styles.note}>通常不要。サーバー／ボイスは一覧から名前で選択して参加。アプリIDは接続テストで自動保存。</p>
+							<p className={styles.note}>通常不要。参加は一覧から名前で選択。アプリIDは接続テストで自動保存。</p>
 							<label className={styles.label}>アプリケーションID（Bot招待URL用・通常は自動）
 								<input className={styles.input} inputMode="numeric" value={appId} onChange={(event) => setAppId(event.target.value)} data-flx="discord.settings.app-id" />
 							</label>
@@ -2399,14 +2399,14 @@ function DiscordModeScreen() {
 						</label>
 						)}
 						{isDiscordVoiceSendUiVisible() && (
-							<p className={styles.note}>Master OUT（＋指定出力の音声共有）へDiscord送信時だけ掛かる後段ゲイン。Fluxer送信とマイクテストには掛かりません。</p>
+							<p className={styles.note}>Discord送信にだけ掛かる後段ゲイン（Master OUT＋指定出力の音声共有）。Fluxer送信・マイクテストには掛からない。</p>
 						)}
 					</section>
 				)}
 				{settingsCategory === 'invite' && (
 					<section className={styles.card} data-flx="discord.settings.invite">
 						<h3 className={styles.settingsTitle}>Bot招待</h3>
-						<p className={styles.note}>Botをサーバーへ追加するURL。基本の最小権限（表示・送信・履歴・接続・発言）固定・管理者権限なし。追加権限はDiscord側のロールで付与。チャンネル招待リンクは設定＞操作で作成。</p>
+						<p className={styles.note}>Bot追加用URL。最小権限固定（表示・送信・履歴・接続・発言）、管理者権限なし。追加権限はDiscord側ロールで付与。チャンネル招待は設定＞操作。</p>
 						<div className={styles.row}>
 							<button type="button" className={styles.button}
 								onClick={() => void api.discordInviteUrl(appId || bot?.applicationId || '').then((result) => {
@@ -2432,10 +2432,10 @@ function DiscordModeScreen() {
 									const nextNotifications = event.target.checked;
 									setNotificationsEnabled(nextNotifications);
 									void saveDiscordSettings((draft) => { draft.discord.notificationsEnabled = nextNotifications; })
-										.then((ok) => { if (ok) { setDiscordNotificationsEnabled(nextNotifications); say(nextNotifications ? '通知・自動ログインを有効にしました。' : '通知・自動ログインを止めました（手動ログインは可）。'); } else setNotificationsEnabled(previousNotifications); });
+										.then((ok) => { if (ok) { setDiscordNotificationsEnabled(nextNotifications); say(nextNotifications ? '通知・自動ログインを有効にしました。' : '通知・自動ログイン停止（手動ログイン可）。'); } else setNotificationsEnabled(previousNotifications); });
 								}} data-flx="discord.settings.notifications-toggle" /> 通知・自動ログイン（バッジ・トースト／起動時ログイン）</span>
 						</label>
-						<p className={styles.note}>通知と自動ログインは同じ設定。OFFで両方停止（手動ログインは可）。参加・送信・投稿は明示操作のみ。切断で自動ログイン抑制。</p>
+						<p className={styles.note}>OFFで通知・自動ログインとも停止（手動ログイン可）。参加・送信・投稿は明示操作のみ。切断で自動ログイン抑制。</p>
 					</section>
 				)}
 				{settingsCategory === 'guide' && (
@@ -2446,8 +2446,8 @@ function DiscordModeScreen() {
 							<li>Bot追加→Reset Tokenをコピー。</li>
 							<li>「接続」に貼付・保存・テスト。</li>
 							<li>「Bot招待」URLでBotをサーバーへ追加。</li>
-							<li>特権インテント（MessageContent／GuildMembers）は段階フォールバックで要求し、Portalで承認された組み合わせだけ有効化（未承認でもログインは失敗しない）。有効状態は接続画面に表示。</li>
-							<li>フレンド・自分のDM・グループDM不可。1:1は同サーバーへのBot DMのみ。</li>
+							<li>特権インテントはPortal承認分のみ有効（未承認でもログイン可）。状態は「接続」に表示。</li>
+							<li>フレンド・自分のDM・グループDMは不可。1:1は同サーバーへのBot DMのみ。</li>
 							<li>一時チャット／サーバーなし。操作は参加＋権限のあるサーバー内のみ。</li>
 						</ol>
 					</section>
