@@ -17,12 +17,9 @@
 
 import {
 	additionalSelfCaptureGain,
-	minimalMixerProfileView,
 	selectMinimalMixer,
 } from '@app/features/voice/components/mixer/MinimalMixer';
 import {
-	FEEDBACK_LOOP_GAIN_CAP_DB,
-	feedbackLoopPath,
 	MixerStripBank,
 	MixerViewControls,
 } from '@app/features/voice/components/mixer/ChannelStrip';
@@ -53,7 +50,25 @@ import {
 	AudioShareOutputSelect,
 	useAudioShareOutputCandidates,
 } from '@app/features/voice/components/mixer/AudioShareControl';
-import {audioShareIsActive, parseAudioShareOutput} from '@app/features/voice/components/mixer/AudioShareOutput';
+import {
+	AUDIO_SHARE_RENDER_LOOPBACK_REASON,
+	audioShareIsActive,
+	isAudioShareOutputShareable,
+	parseAudioShareOutput,
+} from '@app/features/voice/components/mixer/AudioShareOutput';
+import {PlaybackOutputSelect} from '@app/features/voice/components/mixer/PlaybackOutputSelect';
+import {MASTER_IN_ID} from '@app/features/voice/components/mixer/MixerDestinations';
+import {
+	getStudioShareDirectState,
+	onStudioShareDirectChange,
+	type StudioShareDirectState,
+} from '@app/features/voice/studio/StudioBridgeLifecycle';
+import {
+	getStudioMonitorState,
+	onStudioMonitorChange,
+	setStudioMonitorWanted,
+	type StudioMonitorState,
+} from '@app/features/voice/studio/StudioLocalMonitor';
 import Keybind from '@app/features/input/state/InputKeybind';
 import {observeDynamicDisplay} from '@app/features/voice/studio/DynamicDisplayVisibility';
 import {applyProfilePatch, flushDeferredProfileSave, PROFILE_SAVED_EVENT, profilePatch, saveProfilePatch, saveRetryDelayMs} from '@app/features/voice/studio/ProfilePatch';
@@ -161,11 +176,9 @@ interface StudioProfile {
 		masterGainDb: number;
 		masterMuted: boolean;
 		masterSoloSafe?: boolean;
-		mixerNarrow?: boolean;
 		mixerPeakHold?: '3s' | 'infinite' | 'none';
 		mixerPanelHeightPx?: number;
 		mixerBottomCollapsed?: boolean;
-		mixerWideMeters?: boolean;
 		mixerFrozenInsertEnabled?: Record<string, boolean> | null;
 		audioShareEnabled?: boolean;
 		/** Designated output shared as screen share without video. */
@@ -217,6 +230,18 @@ interface EngineStatus {
 	activeSources?: Array<string>;
 	activity?: {inCall: boolean; liveSharing: boolean; discordSending: boolean; studioUiVisible: boolean};
 	monitorMode?: boolean;
+	/** Screen-share-direct suppression proof from the engine:
+	 * which sources are actually excluded right now, and the
+	 * peak of the excluded signal (proof it was audible). */
+	suppression?: {
+		screenShareDirect: boolean;
+		audioShareWanted: boolean;
+		audioShareDirectLive: boolean;
+		audioShareSuppressed: boolean;
+		suppressedSourceIds: Array<string>;
+		suppressedPeakDb: number;
+		suppressedRoutes: number;
+	} | null;
 }
 
 interface FluxerStudioApi {
@@ -410,16 +435,6 @@ function ToggleButton({
 		</button>
 	);
 }
-
-const DESTINATION_LABELS: Record<string, string> = {
-	'master-in': 'Master',
-	// Legacy labels canonicalize to the one Master OUT.
-	'fluxer-voice': 'Master',
-	'fluxer-live': 'Master',
-	'discord-bot': 'Master',
-	'local-monitor': 'Monitor',
-};
-
 
 const MixerHistoryButtons = observer(
 	({
@@ -886,6 +901,16 @@ function StudioMixerPanel() {
 					(next.loadingSlotIds ?? []).join(','),
 					next.latency == null ? '' : [next.latency.path?.estimatedLiveMs ?? next.latency.totalMs, next.latency.totalMs, next.latency.path?.compensationMs ?? 0, next.levels?.captureRingMs ?? -1, next.levels?.tickLateMs ?? -1].map((v) => Math.round(v * 10)).join(','),
 					(next.activeSources ?? []).join(','),
+					next.fixedInputError ?? '',
+					next.suppression == null
+						? ''
+						: [
+								next.suppression.screenShareDirect,
+								next.suppression.audioShareSuppressed,
+								next.suppression.audioShareDirectLive,
+								next.suppression.suppressedSourceIds.join(','),
+								Math.round(next.suppression.suppressedPeakDb),
+							].join(','),
 				].join('|');
 				const now = Date.now();
 				if (key !== lastStatusKey || now - lastStatusAt >= 1000) {
@@ -1014,17 +1039,15 @@ function StudioMixerPanel() {
 		if (typeof saved === 'number') setPanelHeightPx(saved > 0 ? saved : null);
 	}, [profile?.settings.mixerPanelHeightPx]);
 	const levels = status?.levels ?? null;
-	// Feedback-loop warnings depend only on routes + names, not on
-	// fader values: keying by content keeps drag frames from
-	// re-running the cycle search for every route.
-	// Warnings cover the displayed minimal configuration only;
-	// hidden saved routes must not surface as current faults.
-	const minimalProfile = profile == null || !isStudioRoutingUiVisible() ? null : minimalMixerProfileView(profile);
-	const routesKey = minimalProfile == null ? '' : JSON.stringify(minimalProfile.routes);
-	const namesKey = minimalProfile == null ? '' : minimalProfile.sources.map((x) => `${x.id}=${x.name}`).join('|') + '#' + minimalProfile.buses.map((x) => `${x.id}=${x.name}`).join('|');
 	// Self-capture depends on the additional source/strip/Bus gain
 	// stages, not just routes: key the warning by those values so
-	// the displayed effective gain tracks fader/preamp edits.
+	// the displayed effective gain tracks fader/preamp edits. The
+	// minimal route graph itself is a DAG (fixed/additional ->
+	// Bus1 -> Master), so no route cycle can form; the only
+	// feedback loop is render-loopback self-capture (output ->
+	// additional input -> Master OUT -> own playback), detected
+	// from the minimal selection here in the panel warning, with
+	// the cap and the current effective path gain.
 	const selfCaptureKey =
 		profile == null || !isStudioRoutingUiVisible()
 			? ''
@@ -1036,38 +1059,38 @@ function StudioMixerPanel() {
 						: `${selection.additionalSource.name}|${selection.additionalOutput}|${selection.bus.name}|${gain.savedDb.toFixed(2)}|${gain.externalGuarded ? 1 : 0}`;
 				})();
 	const loopWarnings = useMemo<Array<string>>(() => {
-		if (minimalProfile == null) return [];
+		if (profile == null || !isStudioRoutingUiVisible()) return [];
+		const selection = selectMinimalMixer(profile);
+		const gain = additionalSelfCaptureGain(selection);
+		if (gain == null) return [];
 		const formatDb = (value: number) => (value <= -59.95 ? '-∞dB' : `${value.toFixed(1)}dB`);
-		const nameById = new Map<string, string>([
-			...minimalProfile.buses.map((bus) => [bus.id, bus.name] as const),
-			...minimalProfile.sources.map((source) => [source.id, source.name] as const),
-		]);
-		const sourceName = (id: string) => nameById.get(id) ?? DESTINATION_LABELS[id] ?? id;
-		const warnings = minimalProfile.routes.flatMap((route) => {
-			if (!route.enabled || route.muted) return [];
-			const loop = feedbackLoopPath(minimalProfile.routes.filter((c) => c.id !== route.id), route.fromId, route.toId);
-			if (loop == null) return [];
-			const effectiveDb = Math.min(route.gainDb, FEEDBACK_LOOP_GAIN_CAP_DB);
-			return [
-				`循環: ${loop.map(sourceName).join(' → ')}。発振防止に実効ゲイン上限${FEEDBACK_LOOP_GAIN_CAP_DB}dB（現在 ${formatDb(effectiveDb)}、保存値 ${formatDb(route.gainDb)}）。割当は保持。`,
-			];
-		});
-		// Render-loopback self-capture (output -> additional input ->
-		// Master OUT -> own playback) closes no route-graph cycle, so
-		// it is detected from the minimal selection here in the panel
-		// warning, with the cap and the current effective path gain.
-		if (profile != null) {
-			const selection = selectMinimalMixer(profile);
-			const gain = additionalSelfCaptureGain(selection);
-			if (gain != null) {
-				warnings.push(
-					`自己キャプチャ循環: 出力ループバック → ${selection.additionalSource.name} → ${selection.additionalOutput === 'bus' ? `${selection.bus.name} → ` : ''}Master OUT → 自再生。実効ゲイン上限${gain.capDb}dB（現在 ${formatDb(gain.effectiveDb)}、保存値 ${formatDb(gain.savedDb)}${gain.externalGuarded ? '、外部VST3内部ゲインはチェーン出力で実測制限' : ''}）。割当は保持。追加入力のMボタンでワンクリックミュート。`,
-				);
-			}
-		}
-		return warnings;
-		// eslint-disable-next-line react-hooks/exhaustive-deps -- content keys above
-	}, [routesKey, namesKey, selfCaptureKey]);
+		return [
+			`自己キャプチャ循環: 出力ループバック → ${selection.additionalSource.name} → ${selection.additionalOutput === 'bus' ? `${selection.bus.name} → ` : ''}Master OUT → 自再生。実効ゲイン上限${gain.capDb}dB（現在 ${formatDb(gain.effectiveDb)}、保存値 ${formatDb(gain.savedDb)}${gain.externalGuarded ? '、外部VST3内部ゲインはチェーン出力で実測制限' : ''}）。割当は保持。追加入力のMボタンでワンクリックミュート。`,
+		];
+		// eslint-disable-next-line react-hooks/exhaustive-deps -- content key above
+	}, [selfCaptureKey]);
+	const [shareDirectState, setShareDirectState] =
+		useState<StudioShareDirectState>(getStudioShareDirectState);
+	useEffect(() => onStudioShareDirectChange((state) => setShareDirectState(state)), []);
+	const [monitorState, setMonitorState] = useState<StudioMonitorState>(getStudioMonitorState);
+	useEffect(() => onStudioMonitorChange((state) => setMonitorState(state)), []);
+	// Monitor switch intent for playback-stall proof. Kept
+	// registered after unmount (Monitor continues in-call).
+	const monitorWanted =
+		profile?.routes.some(
+			(route) =>
+				route.enabled &&
+				route.muted !== true &&
+				(route.toId === 'local-monitor' ||
+					(route.toId === MASTER_IN_ID && route.masterDestination === 'local-monitor')),
+		) ?? false;
+	useEffect(() => {
+		if (profile != null) setStudioMonitorWanted(monitorWanted);
+	}, [profile, monitorWanted]);
+	const suppression = status?.suppression ?? null;
+	const suppressedNames = (suppression?.suppressedSourceIds ?? []).map(
+		(id) => profile?.sources.find((source) => source.id === id)?.name ?? id,
+	);
 	const panelWarnings: Array<string> = [
 		// Every simultaneous silence warning shows; none hides another.
 		...((status?.silenceWarnings ?? (status?.silenceWarning ? [status.silenceWarning] : []))
@@ -1075,6 +1098,26 @@ function StudioMixerPanel() {
 			.map((warning) => `無音です。入力を確認してください。${warning.message}`)),
 		...(status?.fixedInputError ? [`入力デバイスから音声を取得できません（無送信）。${status.fixedInputError}`] : []),
 		...(status?.lastError ? [`エンジン警告。設定＞スタジオで状態を確認してください。${status.lastError}`] : []),
+		...(shareDirectState.mode === 'failed'
+			? [
+					shareDirectState.reason === 'share-suppression-unproven'
+						? '音声共有失敗: 画面共有直接音声との二重化防止（抑止）を確認できません。'
+						: '音声共有失敗（未送信）: 共有トラックの送出を確認できません。再試行しています。',
+				]
+			: []),
+		...(monitorState.mode === 'stalled' || monitorState.mode === 'failed'
+			? [
+					monitorState.reason === 'monitor-pcm-stopped' ||
+					monitorState.reason === 'monitor-pcm-timeout'
+						? 'Monitor停滞: Master OUTフレームが届いていません（再生停止）。'
+						: 'Monitor停滞: 再生コンテキスト／レンダリングが止まっています。',
+				]
+			: []),
+		...(suppression?.screenShareDirect &&
+		suppression.audioShareWanted &&
+		!suppression.audioShareSuppressed
+			? ['抑止未証明: 画面共有直接音声と音声共有が二重化している可能性があります。']
+			: []),
 		...(error != null ? [error] : []),
 		...problems,
 		...loopWarnings,
@@ -1140,11 +1183,23 @@ function StudioMixerPanel() {
 						<>
 							<ToggleButton
 								active={active}
-								label={active ? 'Audio ●' : 'Audio'}
+								label={
+								active && shareDirectState.mode === 'failed'
+									? 'Audio !'
+									: active && shareDirectState.mode === 'suppressed'
+										? 'Audio 抑止中'
+										: active && shareDirectState.mode === 'proving'
+											? 'Audio …'
+											: active
+												? 'Audio ●'
+												: 'Audio'
+							}
 								title={
 									designated == null
 										? '音声共有: クリックで共有するアウトプットを指定してください（画面共有・画面なし）'
-										: `音声共有を開始／停止: ${designated.name} を画面共有（画面なし）で直接共有（ルーティング・マスター・PTT経由なし）`
+										: isAudioShareOutputShareable(designated)
+											? `音声共有を開始／停止: ${designated.name} を画面共有（画面なし）で直接共有（ルーティング・マスター・PTT経由なし）`
+											: `音声共有: 保存済みの指定（${designated.name}）は共有できません（未指定扱い）: ${AUDIO_SHARE_RENDER_LOOPBACK_REASON}`
 								}
 								onClick={() => {
 									// No designation: never arm enabled, or a
@@ -1152,7 +1207,7 @@ function StudioMixerPanel() {
 									// without an explicit start (picker parity).
 									// Guide to the designation select instead of
 									// doing nothing: focus it and open its list.
-									if (!active && designated == null) {
+									if (!active && !isAudioShareOutputShareable(designated)) {
 										const select = panelRef.current?.querySelector<HTMLSelectElement>(
 											'[data-flx="voice.mixer.audio-share-output"]',
 										);
@@ -1180,7 +1235,7 @@ function StudioMixerPanel() {
 										// Selecting from undesignated never
 										// starts sharing by itself, even if a
 										// legacy profile left enabled armed.
-										if (parseAudioShareOutput(draft.settings.audioShareOutput) == null) {
+										if (!isAudioShareOutputShareable(parseAudioShareOutput(draft.settings.audioShareOutput))) {
 											draft.settings.audioShareEnabled = false;
 										}
 										draft.settings.audioShareOutput = selection;
@@ -1190,6 +1245,28 @@ function StudioMixerPanel() {
 						</>
 					);
 				})()}
+				{/* Playback output = standard output device, one
+				    state both ways (not Master OUT send, not the
+				    audio-share designated output above). */}
+				<PlaybackOutputSelect className={clsx(styles.select, styles.audioShareOutputSelect)} />
+				{suppression?.screenShareDirect &&
+					(suppression.audioShareSuppressed || suppressedNames.length > 0) && (
+						<span
+							className={styles.engineStatus}
+							role="status"
+							title={
+								suppression.suppressedPeakDb > -120
+									? `抑止中の実信号ピーク ${suppression.suppressedPeakDb.toFixed(1)}dB（除外を実測）`
+									: '抑止対象は現在無音（構造的抑止のみ）'
+							}
+							data-flx="voice.mixer.suppression-status"
+						>
+							抑止中:
+							{suppression.audioShareSuppressed ? ' 音声共有' : ''}
+							{suppressedNames.length > 0 ? ` ${suppressedNames.join('・')}` : ''}
+							（画面共有直接音声優先）
+						</span>
+					)}
 				<span className={styles.engineStatus} role="status" aria-label={status?.running ? 'エンジン稼働中' : 'エンジン停止中'} title={status?.running ? 'エンジン稼働中' : 'エンジン停止中'} data-flx="voice.mixer.engine-status">
 					{status?.running ? '●' : '○'}
 				</span>
@@ -1227,9 +1304,12 @@ function StudioMixerPanel() {
 
 
 			{warningsOpen && panelWarnings.length > 0 && (
-				<div className={styles.warningsPopover} role="alertdialog" aria-label="警告" tabIndex={-1} ref={(el) => el?.focus({preventScroll: true})} onKeyDown={(e) => {if (e.key === 'Escape') {e.stopPropagation(); setWarningsOpen(false);}}} data-flx="voice.mixer.warnings">
+				<>
+					<button type="button" className={styles.warningsBackdrop} tabIndex={-1} aria-label="警告を閉じる" onClick={() => setWarningsOpen(false)} data-flx="voice.mixer.warnings-backdrop" />
+					<div className={styles.warningsPopover} role="alertdialog" aria-label="警告" tabIndex={-1} ref={(el) => el?.focus({preventScroll: true})} onKeyDown={(e) => {if (e.key === 'Escape') {e.stopPropagation(); setWarningsOpen(false);}}} data-flx="voice.mixer.warnings">
 					{panelWarnings.map((warning, i) => <p key={i} className={styles.warning} role="alert">{warning}</p>)}
-				</div>
+					</div>
+				</>
 			)}
 			{loading && profile == null ? (
 				<p className={styles.note} data-flx="voice.mixer.loading">
@@ -1242,6 +1322,7 @@ function StudioMixerPanel() {
 			) : (
 				<div className={styles.body} data-flx="voice.mixer.body">
 					<MixerStripBank
+						popoverSurface="call"
 						profile={profile}
 						levels={levels}
 						engineRunning={status == null ? null : status.running}
