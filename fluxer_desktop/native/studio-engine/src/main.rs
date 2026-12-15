@@ -52,8 +52,8 @@ use capture::{
 };
 use config::{validate_process_loopback_target, Activity, EngineConfig};
 use dsp::{
-    apply_preamp, clamp_output, clipped, encode_pcm_frame, peak_db, peak_db_channel, BuiltinKind, BuiltinProcessor, DelayLine,
-    SilenceDetector, BLOCK_FRAMES,
+    apply_preamp, block_peak, clamp_output, clipped, encode_pcm_frame, peak_db, peak_db_channel, BuiltinKind, BuiltinProcessor, DelayLine,
+    LoopGainGuard, SilenceDetector, BLOCK_FRAMES,
 };
 use graph::MixerGraph;
 use std::collections::HashMap;
@@ -1088,6 +1088,12 @@ fn audio_loop(
     let mut share_direct_block = vec![0.0f32; BLOCK_FRAMES * 2];
     let mut input_part = vec![0.0f32; BLOCK_FRAMES * 2];
     let mut self_capture_warned = false;
+    // Dynamic loop-gain guards for external VST3 internal gain
+    // on the self-capture path (static cap cannot see it):
+    // (additional chain, Bus chain) allowances cached per config
+    // identity, guards reset whenever the config identity moves.
+    let mut loop_guards = (LoopGainGuard::default(), LoopGainGuard::default());
+    let mut loop_guard_plan: Option<((u64, u64), (Option<f32>, Option<f32>))> = None;
     // VST3 preload: new/changed plugins load on a side thread;
     // chains rebuild immediately with loading placeholders for
     // the missing slots (built-ins effective at once, loading
@@ -1767,14 +1773,39 @@ fn audio_loop(
 
         if config.render_loopback_self_capture() != self_capture_warned {
             self_capture_warned = config.render_loopback_self_capture();
+            if !self_capture_warned {
+                // Recovery: clear the sticky engine warning in
+                // main (the panel's live loop warning already
+                // follows the current routing).
+                events(serde_json::json!({
+                    "type": "capture-recovered",
+                    "source": config.mixer_inputs.first().map(|input| input.source_id.clone()),
+                }));
+            }
             if self_capture_warned {
                 events(serde_json::json!({
                     "type": "error",
                     "source": config.mixer_inputs.first().map(|input| input.source_id.clone()),
-                    "message": "出力デバイスのループバックはFluxer自身の再生音（相手の声）も拾います。送信先へ戻る自己キャプチャ循環のため、入力の実効ゲイン（プリアンプ＋内蔵インサート＋フェーダー＋下流）を制限しました。割当は保持されます。アプリ出力（プロセスループバック、自ツリー除外）への切替を推奨します。",
+                    "message": "出力デバイスのループバックはFluxer自身の再生音（相手の声）も拾います。送信先へ戻る自己キャプチャ循環のため、入力の実効ゲイン（プリアンプ＋内蔵インサート＋フェーダー＋下流）を制限し、外部VST3の内部ゲインもチェーン出力で実測制限して実効上限-12dBを保証します。割当は保持されます。アプリ出力（プロセスループバック、自ツリー除外）への切替を推奨します。",
                 }));
             }
         }
+
+        // Loop-gain guard plan for this config identity: which
+        // chains on the self-capture path carry an external
+        // plug-in, and each chain's measured-gain allowance.
+        let guard_key = (config.configure_sequence, config.revision);
+        if loop_guard_plan.as_ref().map(|(key, _)| *key) != Some(guard_key) {
+            loop_guard_plan = Some((guard_key, config.self_capture_guard_allowances()));
+            loop_guards.0.reset();
+            loop_guards.1.reset();
+        } else if guard_key == (0, 0) {
+            // Hand-built/test identity never caches (graph plan
+            // rule); refresh allowances without resetting state.
+            loop_guard_plan = Some((guard_key, config.self_capture_guard_allowances()));
+        }
+        let (additional_guard_allowance, bus_guard_allowance) =
+            loop_guard_plan.as_ref().map(|(_, plan)| *plan).unwrap_or((None, None));
 
         if voice_needed {
             let block = &mut voice_block;
@@ -1860,8 +1891,21 @@ fn audio_loop(
                 // not re-apply the preamp.
                 let strip = config.node_strip(source_id).unwrap_or_default();
                 apply_preamp(&mut input_part, strip.preamp_percent);
+                // Self-capture loop guard: bound the additional
+                // chain's measured peak gain (external VST3
+                // internal gain included) to its allowance, so
+                // the -12 dB effective loop cap holds in fact.
+                let guard_allowance = if config.additional_input_id.as_deref() == Some(source_id.as_str()) {
+                    additional_guard_allowance
+                } else {
+                    None
+                };
+                let chain_input_peak = guard_allowance.map(|_| block_peak(&input_part));
                 if let Some(node_chain) = node_chains.get_mut(source_id.as_str()) {
                     process_chain(node_chain, &mut input_part, activity.meters_visible, &events);
+                }
+                if let (Some(allowance), Some(input_peak)) = (guard_allowance, chain_input_peak) {
+                    loop_guards.0.process(input_peak, allowance, &mut input_part);
                 }
                 if activity.meters_visible {
                     let left = peak_db_channel(&input_part, 0);
@@ -2061,8 +2105,20 @@ fn audio_loop(
             &suppress_source_ids,
             &mut graph_out,
             &mut |bus_id, block| {
+                // Bus leg of the self-capture loop guard (only
+                // when the additional input routes through this
+                // Bus and its chain carries an external slot).
+                let guard_allowance = if config.bus_id.as_deref() == Some(bus_id) {
+                    bus_guard_allowance
+                } else {
+                    None
+                };
+                let chain_input_peak = guard_allowance.map(|_| block_peak(block));
                 if let Some(bus_chain) = node_chains.get_mut(bus_id) {
                     process_chain(bus_chain, block, activity.meters_visible, &events);
+                }
+                if let (Some(allowance), Some(input_peak)) = (guard_allowance, chain_input_peak) {
+                    loop_guards.1.process(input_peak, allowance, block);
                 }
             },
         );
