@@ -43676,8 +43676,8 @@ msgstr ""
 
 #. Settings section description. One-line summary.
 #: src/features/user/components/settings_utils/section_registry/StudioSections.ts
-msgid "開始はピッカー。範囲・シーン。"
-msgstr ""
+msgid "開始はピッカー。範囲はドラッグ枠指定、確定で開始。"
+msgstr "開始はピッカー。範囲はドラッグ枠指定、確定で開始。"
 
 #. Settings section description. One-line summary.
 #: src/features/user/components/settings_utils/section_registry/StudioSections.ts
