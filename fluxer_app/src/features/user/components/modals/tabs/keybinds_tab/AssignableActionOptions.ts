@@ -16,6 +16,10 @@ const UNASSIGNED_DESCRIPTOR = msg({
 });
 
 const CUSTOM_KEYBIND_ACTION_LABEL_DESCRIPTORS: Partial<Record<KeybindCommand, MessageDescriptor>> = {
+	studio_mixer_track_move: msg({
+		message: 'Mixer: move track (currently unavailable)',
+		comment: 'Label for a saved legacy keybind assignment. Track order is fixed; the row exists so it can be removed.',
+	}),
 	nav_guild_prev: msg({
 		message: 'Switch to previous community',
 		comment: 'Label in the keybinds tab action dropdown. Distinguishes previous from next.',
@@ -107,10 +111,13 @@ export function buildAssignableActionOptions(
 	const labelByAction = getCustomKeybindActionLabelMap(i18n, defaults);
 	const options: Array<ActionOption> = [{value: UNASSIGNED, label: i18n._(UNASSIGNED_DESCRIPTOR)}];
 	const includedActions = new Set<KeybindCommand>();
-	const appendAction = (action: KeybindCommand) => {
-		// Unwired gate actions are not assignable/displayed;
-		// saved assignments are preserved for their gate.
-		if (!isKeybindActionVisible(action) || includedActions.has(action)) return;
+	const appendAction = (action: KeybindCommand, isCurrent = false) => {
+		// Unwired gate actions are not assignable for new rows;
+		// saved assignments are preserved for their gate. The
+		// current row's own action is always listed so a saved
+		// assignment (e.g. legacy track move) stays visible and
+		// removable instead of rendering as an unknown value.
+		if ((!isCurrent && !isKeybindActionVisible(action)) || includedActions.has(action)) return;
 		const label = labelByAction.get(action) ?? getCustomKeybindActionLabel(i18n, action);
 		if (!label) return;
 		options.push({value: action, label});
@@ -124,7 +131,7 @@ export function buildAssignableActionOptions(
 		appendAction(entry.action);
 	}
 	if (currentAction) {
-		appendAction(currentAction);
+		appendAction(currentAction, true);
 	}
 	return options;
 }
