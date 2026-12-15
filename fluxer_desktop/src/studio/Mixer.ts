@@ -7,7 +7,6 @@ import {
 	MAX_BLACKLIST_ENTRIES,
 	MAX_BUSES,
 	MAX_MIXER_INPUTS,
-	MAX_MIXER_PRESETS,
 	MAX_PLUGIN_STATE_BASE64_CHARS,
 	MAX_ROUTES,
 	MAX_STRIPS,
@@ -757,7 +756,6 @@ export function validateRouting(profile: StudioProfile): Array<RoutingProblem> {
 		['バス', profile.buses.length, MAX_BUSES],
 		['ルート', profile.routes.length, MAX_ROUTES],
 		['ブラックリスト', profile.vst3Blacklist.length, MAX_BLACKLIST_ENTRIES],
-		['ミキサープリセット', profile.settings.mixerPresets.length, MAX_MIXER_PRESETS],
 	];
 	for (const [label, count, cap] of capChecks) {
 		if (count >= cap) {
