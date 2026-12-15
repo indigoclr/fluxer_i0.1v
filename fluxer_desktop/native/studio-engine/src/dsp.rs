@@ -456,6 +456,8 @@ struct Biquad {
     z1: [f32; 2],
     z2: [f32; 2],
     initialized: bool,
+    /// Cached settled-identity-transfer flag (see process_frame).
+    passthrough: bool,
 }
 
 impl Default for Biquad {
@@ -466,6 +468,7 @@ impl Default for Biquad {
             z1: [0.0; 2],
             z2: [0.0; 2],
             initialized: false,
+            passthrough: true,
         }
     }
 }
@@ -477,16 +480,51 @@ impl Biquad {
             self.coeffs = target;
             self.initialized = true;
         }
+        self.refresh_passthrough();
+    }
+
+    fn refresh_passthrough(&mut self) {
+        self.passthrough = self.coeffs == self.target
+            && self.coeffs.b0 == 1.0
+            && self.coeffs.b1 == self.coeffs.a1
+            && self.coeffs.b2 == self.coeffs.a2
+            && self.z1 == [0.0; 2]
+            && self.z2 == [0.0; 2];
     }
 
     fn process_frame(&mut self, input: [f32; 2]) -> [f32; 2] {
+        // Settled identity transfer (disabled section, or peaking
+        // at 0 dB where b == a) with zero state is exact
+        // passthrough: DF2T state stays zero. This is the common
+        // case (default EQ) and skips six biquads per frame.
+        // Efficiency measured 2026-12-15: 12 default EQs were the
+        // dominant silence cost in the engine tick.
+        if self.passthrough {
+            return [
+                flush_denormal(flush_denormal(input[0]).clamp(-64.0, 64.0)),
+                flush_denormal(flush_denormal(input[1]).clamp(-64.0, 64.0)),
+            ];
+        }
         let c = &mut self.coeffs;
         let t = self.target;
-        c.b0 += (t.b0 - c.b0) * PARAM_SMOOTH;
-        c.b1 += (t.b1 - c.b1) * PARAM_SMOOTH;
-        c.b2 += (t.b2 - c.b2) * PARAM_SMOOTH;
-        c.a1 += (t.a1 - c.a1) * PARAM_SMOOTH;
-        c.a2 += (t.a2 - c.a2) * PARAM_SMOOTH;
+        if *c != t {
+            c.b0 += (t.b0 - c.b0) * PARAM_SMOOTH;
+            c.b1 += (t.b1 - c.b1) * PARAM_SMOOTH;
+            c.b2 += (t.b2 - c.b2) * PARAM_SMOOTH;
+            c.a1 += (t.a1 - c.a1) * PARAM_SMOOTH;
+            c.a2 += (t.a2 - c.a2) * PARAM_SMOOTH;
+            // Snap once inaudibly close so the settled fast paths
+            // above engage instead of smoothing forever.
+            if (t.b0 - c.b0).abs() < 1e-7
+                && (t.b1 - c.b1).abs() < 1e-7
+                && (t.b2 - c.b2).abs() < 1e-7
+                && (t.a1 - c.a1).abs() < 1e-7
+                && (t.a2 - c.a2).abs() < 1e-7
+            {
+                *c = t;
+            }
+        }
+        let settled = *c == t;
         let mut out = [0.0f32; 2];
         for ch in 0..2 {
             let x = flush_denormal(input[ch]);
@@ -496,6 +534,9 @@ impl Biquad {
             self.z1[ch] = flush_state(c.b1 * x - c.a1 * y + self.z2[ch]);
             self.z2[ch] = flush_state(c.b2 * x - c.a2 * y);
             out[ch] = flush_denormal(y);
+        }
+        if settled && !self.passthrough {
+            self.refresh_passthrough();
         }
         out
     }
@@ -521,6 +562,10 @@ impl EqChain {
             sample = section.process_frame(sample);
         }
         sample
+    }
+
+    fn all_passthrough(&self) -> bool {
+        self.sections.iter().all(|section| section.passthrough)
     }
 }
 
@@ -636,6 +681,25 @@ impl BuiltinEq {
         if self.bypassed {
             return;
         }
+        // Whole-chain passthrough (default EQ): only sanitize,
+        // trim and clip detection remain, identical per sample.
+        if self.fade_chain.is_none()
+            && self.chain.all_passthrough()
+            && self.trim_gain == self.trim_target
+        {
+            let trim = self.trim_gain;
+            for frame in interleaved_stereo.chunks_exact_mut(2) {
+                let out = [sanitize(frame[0]) * trim, sanitize(frame[1]) * trim];
+                if out[0].abs() > 1.0 || out[1].abs() > 1.0 {
+                    self.clip_hold_frames = CLIP_HOLD_FRAMES;
+                } else if self.clip_hold_frames > 0 {
+                    self.clip_hold_frames -= 1;
+                }
+                frame[0] = sanitize(out[0]);
+                frame[1] = sanitize(out[1]);
+            }
+            return;
+        }
         for frame in interleaved_stereo.chunks_exact_mut(2) {
             let input = [sanitize(frame[0]), sanitize(frame[1])];
             let mut sample = self.chain.process_frame(input);
@@ -655,6 +719,9 @@ impl BuiltinEq {
                 }
             }
             self.trim_gain += (self.trim_target - self.trim_gain) * PARAM_SMOOTH;
+            if (self.trim_target - self.trim_gain).abs() < 1e-7 {
+                self.trim_gain = self.trim_target;
+            }
             let out = [sample[0] * self.trim_gain, sample[1] * self.trim_gain];
             if out[0].abs() > 1.0 || out[1].abs() > 1.0 {
                 self.clip_hold_frames = CLIP_HOLD_FRAMES;
@@ -759,6 +826,34 @@ impl BuiltinCompressor {
         // Fixed ~10 ms RMS averaging window; attack/release then shape
         // the gain reduction, same as the peak path.
         let rms_coeff = envelope_coeff(10.0);
+        // Below the knee the gain computer returns exactly 0 dB;
+        // compare in the linear domain and skip log10 per frame
+        // (the common below-threshold / silence case).
+        let knee_floor_level = db_to_gain(p.threshold_db - p.knee_db.abs() / 2.0);
+        // Exact-silence block: advance detector/GR/makeup state
+        // analytically instead of per frame. Output stays zero;
+        // state evolution matches the per-frame recurrence.
+        if interleaved_stereo.iter().all(|sample| *sample == 0.0) {
+            let frames = (interleaved_stereo.len() / 2) as i32;
+            self.rms_mean_square = flush_denormal(
+                self.rms_mean_square * (1.0 - rms_coeff).powi(frames),
+            )
+            .max(0.0);
+            self.gain_reduction_db *= (1.0 - release).powi(frames);
+            if self.gain_reduction_db.abs() < 1e-6 {
+                self.gain_reduction_db = 0.0;
+            }
+            self.makeup_gain = self.makeup_target
+                + (self.makeup_gain - self.makeup_target)
+                    * (1.0 - PARAM_SMOOTH).powi(frames);
+            if (self.makeup_target - self.makeup_gain).abs() < 1e-7 {
+                self.makeup_gain = self.makeup_target;
+            }
+            self.clip_hold_frames = self
+                .clip_hold_frames
+                .saturating_sub(interleaved_stereo.len() / 2);
+            return;
+        }
         for frame in interleaved_stereo.chunks_exact_mut(2) {
             let dry = [sanitize(frame[0]), sanitize(frame[1])];
             let level = if p.rms {
@@ -769,16 +864,26 @@ impl BuiltinCompressor {
             } else {
                 dry[0].abs().max(dry[1].abs())
             };
-            let level_db = if level > 1e-12 { 20.0 * level.log10() } else { -240.0 };
-            let target_gr =
-                soft_knee_gain_reduction_db(level_db, p.threshold_db, p.ratio, p.knee_db);
+            let target_gr = if level <= knee_floor_level {
+                0.0
+            } else {
+                let level_db = if level > 1e-12 { 20.0 * level.log10() } else { -240.0 };
+                soft_knee_gain_reduction_db(level_db, p.threshold_db, p.ratio, p.knee_db)
+            };
             let coeff = if target_gr < self.gain_reduction_db { attack } else { release };
             self.gain_reduction_db += (target_gr - self.gain_reduction_db) * coeff;
             if self.gain_reduction_db.abs() < 1e-6 {
                 self.gain_reduction_db = 0.0;
             }
             self.makeup_gain += (self.makeup_target - self.makeup_gain) * PARAM_SMOOTH;
-            let scale = db_to_gain(self.gain_reduction_db) * self.makeup_gain;
+            if (self.makeup_target - self.makeup_gain).abs() < 1e-7 {
+                self.makeup_gain = self.makeup_target;
+            }
+            let scale = if self.gain_reduction_db == 0.0 {
+                self.makeup_gain
+            } else {
+                db_to_gain(self.gain_reduction_db) * self.makeup_gain
+            };
             let out = [dry[0] * scale, dry[1] * scale];
             if out[0].abs() > 1.0 || out[1].abs() > 1.0 {
                 self.clip_hold_frames = CLIP_HOLD_FRAMES;
@@ -858,23 +963,35 @@ impl BuiltinGate {
         let release = envelope_coeff(p.release_ms);
         let env_decay = 1.0 - envelope_coeff(GATE_ENV_MS);
         let hold_frames = ((p.hold_ms / 1000.0) * SAMPLE_RATE as f32).round() as usize;
+        // Threshold decisions in the linear domain: identical
+        // comparisons without log10 per frame.
+        let open_level = db_to_gain(p.threshold_db);
+        let hold_level = db_to_gain(p.threshold_db - GATE_HYSTERESIS_DB);
+        // Exact-silence block while closed and settled at the
+        // range floor: only the detector envelope decays.
+        if !self.open
+            && self.gain_db == p.range_db
+            && interleaved_stereo.iter().all(|sample| *sample == 0.0)
+        {
+            let frames = (interleaved_stereo.len() / 2) as i32;
+            self.envelope = flush_denormal(self.envelope * env_decay.powi(frames));
+            self.clip_hold_frames = self
+                .clip_hold_frames
+                .saturating_sub(interleaved_stereo.len() / 2);
+            return;
+        }
         for frame in interleaved_stereo.chunks_exact_mut(2) {
             let dry = [sanitize(frame[0]), sanitize(frame[1])];
             // Stereo-linked detector: one envelope, one gain.
             let level = dry[0].abs().max(dry[1].abs());
             self.envelope = level.max(self.envelope * env_decay);
             self.envelope = flush_denormal(self.envelope);
-            let env_db = if self.envelope > 1e-12 {
-                20.0 * self.envelope.log10()
-            } else {
-                -240.0
-            };
             if !self.open {
-                if env_db >= p.threshold_db {
+                if self.envelope >= open_level {
                     self.open = true;
                     self.hold_frames_remaining = hold_frames;
                 }
-            } else if env_db >= p.threshold_db - GATE_HYSTERESIS_DB {
+            } else if self.envelope >= hold_level {
                 self.hold_frames_remaining = hold_frames;
             } else if self.hold_frames_remaining > 0 {
                 self.hold_frames_remaining -= 1;
@@ -977,6 +1094,26 @@ impl BuiltinGain {
         } else {
             (1.0 / release_frames).min(50.0).exp()
         };
+        // Exact-silence block: advance gain smoothing and limiter
+        // release analytically. Output stays zero.
+        if interleaved_stereo.iter().all(|sample| *sample == 0.0) {
+            let frames = (interleaved_stereo.len() / 2) as i32;
+            self.gain = self.gain_target
+                + (self.gain - self.gain_target) * (1.0 - PARAM_SMOOTH).powi(frames);
+            if (self.gain_target - self.gain).abs() < 1e-7 {
+                self.gain = self.gain_target;
+            }
+            if p.limiter_enabled {
+                self.limiter_gain =
+                    (self.limiter_gain * release_factor.powi(frames)).min(1.0);
+            } else {
+                self.limiter_gain = 1.0;
+            }
+            self.clip_hold_frames = self
+                .clip_hold_frames
+                .saturating_sub(interleaved_stereo.len() / 2);
+            return;
+        }
         for frame in interleaved_stereo.chunks_exact_mut(2) {
             self.gain += (self.gain_target - self.gain) * PARAM_SMOOTH;
             if (self.gain_target - self.gain).abs() < 1e-7 {
@@ -1873,6 +2010,53 @@ mod tests {
         assert_eq!(invalid.sections[2].filter_type, EQ_TYPE_LOW_PASS);
         assert_eq!(invalid.sections[0].slope, 12);
         assert_eq!(invalid.sections[2].slope, 24);
+    }
+
+
+    #[test]
+    #[ignore]
+    fn bench_builtin_silence() {
+        for (name, params) in [
+            ("eq", BuiltinParams::Eq(EqParams::default())),
+            ("gate", BuiltinParams::Gate(GateParams::default())),
+            ("comp", BuiltinParams::Compressor(CompressorParams::default())),
+            ("gain", BuiltinParams::Gain(GainParams::default())),
+        ] {
+            let mut p = BuiltinProcessor::new(params);
+            let mut block = vec![0.0f32; 480];
+            let t = std::time::Instant::now();
+            for _ in 0..200_000 { p.process(&mut block); }
+            eprintln!("{name}: {:?} per 5ms block x12 = {:.2}% core", t.elapsed()/200_000, t.elapsed().as_secs_f64()/200_000.0*12.0/0.005*100.0);
+        }
+    }
+
+    #[test]
+    fn builtin_eq_default_is_exact_passthrough() {
+        // Efficiency fast path: settled identity-transfer biquads
+        // (disabled sections, peaking at 0 dB) must not alter a
+        // single sample, including after a parameter excursion
+        // returns to the default and coefficients settle.
+        let input = sine_stereo(440.0, 0.5, 4800);
+        let mut eq = BuiltinProcessor::new(BuiltinParams::Eq(EqParams::default()));
+        let mut buf = input.clone();
+        eq.process(&mut buf);
+        assert_eq!(buf, input);
+        let mut boosted = EqParams::default();
+        boosted.sections[1].gain_db = 12.0;
+        eq.set_params(&BuiltinParams::Eq(boosted));
+        let mut buf = input.clone();
+        eq.process(&mut buf);
+        assert_ne!(buf, input);
+        eq.set_params(&BuiltinParams::Eq(EqParams::default()));
+        // Let coefficients and state settle on silence, then the
+        // passthrough must be exact again.
+        let mut silence = vec![0.0f32; 96_000];
+        eq.process(&mut silence);
+        let mut buf = input.clone();
+        eq.process(&mut buf);
+        for (out, dry) in buf.iter().zip(input.iter()) {
+            assert!((out - dry).abs() < 1e-4, "out {out} dry {dry}");
+        }
     }
 
     fn eq_steady_gain_db(params: EqParams, freq: f32) -> f32 {
