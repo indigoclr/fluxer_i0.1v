@@ -12,6 +12,7 @@ import {startFinalOutputMonitor, type FinalOutputMonitor} from '@app/features/us
 import {VOICE_SEND_GATE} from '@app/features/voice/studio/StudioSendPolicy';
 import {ensureFixedTrackInputVolumeMigrated} from '@app/features/voice/studio/FixedInputVolume';
 import {getStandardMicSyncState, verifyStandardMicSync} from '@app/features/voice/studio/MicDeviceSync';
+import LocalVoiceState from '@app/features/voice/state/LocalVoiceState';
 import {boostedVoiceVolumePercentToTrackVolume} from '@app/features/voice/utils/VoiceVolumeUtils';
 import {observeDocumentDynamicDisplay} from '@app/features/voice/studio/DynamicDisplayVisibility';
 import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
@@ -163,11 +164,11 @@ export const useMicTest = (settings: MicTestSettings) => {
 							inputDeviceId: settings.inputDeviceId,
 							outputDeviceId: settings.outputDeviceId,
 							stereoMicrophone: settings.stereoMicrophone,
-							outputGain: boostedVoiceVolumePercentToTrackVolume(settings.outputVolume),
+							outputGain: LocalVoiceState.getSelfDeaf() ? 0 : boostedVoiceVolumePercentToTrackVolume(settings.outputVolume),
 							delaySeconds: MIC_TEST_MONITOR_DELAY_SECONDS,
 						})
 					: await startFinalOutputMonitor({
-							outputGain: boostedVoiceVolumePercentToTrackVolume(settings.outputVolume),
+							outputGain: LocalVoiceState.getSelfDeaf() ? 0 : boostedVoiceVolumePercentToTrackVolume(settings.outputVolume),
 							delaySeconds: MIC_TEST_MONITOR_DELAY_SECONDS,
 							outputDeviceId: settings.outputDeviceId,
 						});
@@ -214,11 +215,19 @@ export const useMicTest = (settings: MicTestSettings) => {
 	}, [captureSignature, settings, updateLevel, stop, micExplicitlyDenied]);
 	useEffect(() => {
 		if (!isTesting) return;
-		if (finalMonitorRef.current) {
-			finalMonitorRef.current.outputGain.gain.value = boostedVoiceVolumePercentToTrackVolume(
-				settings.outputVolume,
-			);
-		}
+		// Mic-test return follows standard output volume AND
+		// speaker-mute (deafen), like every other local playback:
+		// deafen has no change event here, so poll while testing.
+		const applyGain = (): void => {
+			if (finalMonitorRef.current) {
+				finalMonitorRef.current.outputGain.gain.value = LocalVoiceState.getSelfDeaf()
+					? 0
+					: boostedVoiceVolumePercentToTrackVolume(settings.outputVolume);
+			}
+		};
+		applyGain();
+		const timer = window.setInterval(applyGain, 500);
+		return () => window.clearInterval(timer);
 	}, [isTesting, settings.outputVolume]);
 	useEffect(() => {
 		if (!isTesting) {
