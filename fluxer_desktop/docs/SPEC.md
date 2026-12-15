@@ -1947,3 +1947,9 @@ Windows実機・実プラグイン・実Discord未検証。
 - Discord受信キャッチアップ最大12フレーム、ジッタ120ms、保持30秒、再プライム60ms。
 - Discord履歴forceはIPC経由でmainキャッシュ無効化、エラー表示、中央はチャンネル行クリックのみ開、履歴ボタン、テーマ変数のみ。
 - 状態: 実装済み・配線済み、ビルド／実機確認未了。
+
+### Discord遠隔受信の安定化（2026-12-15）
+- `@discordjs/voice` receiverはUDP到着順にOpusをpushしRTP seq非公開・並び替え/欠落検出なし、復号失敗で話者ストリーム破棄。同一ホスト安定・遠隔受信ブツブツの原因として、join直後（UDP attach前）に `receiver.onUdpMessage` をRTP並び替え層でラップする（形状不一致・例外時は素通し）。
+- `RtpReorderBuffer`（SSRC別）: 順序通りは即時解放、順序外は80ms窓で保持し欠落到着で連続解放、窓超過は欠落宣言（上限25パケットで強制解放）、遅延/重複破棄、16bit wrap対応、窓超ジャンプは再同期。
+- 欠落はSSRC→user解決し、次パケット復号直前にopusscript空ペイロードPLC（60ms戻りの先頭20ms、最大5フレーム、500ms超の古い欠落は挿入なし）を挿入。復号エラー時は発話中（最終受信2秒以内）に500msレート制限で即再購読。
+- 診断カウンタ `receivedLostPackets/receivedReorderedPackets/receivedLatePackets/receivedPlcFrames` を状態とDiscordモード表示へ追加。状態: 実装済み・配線済み（単体26件・tsc）、実Discord遠隔確認未了。
