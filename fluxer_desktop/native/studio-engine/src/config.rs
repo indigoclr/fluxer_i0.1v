@@ -1094,7 +1094,10 @@ impl EngineConfig {
     /// unity. iLIMIT: its gain (the limiter only subtracts).
     /// External VST3 gain is plug-in-internal and cannot be
     /// bounded from the profile; it contributes 0 here, so the
-    /// effective value covers every engine-known stage.
+    /// effective value covers every engine-known stage. The
+    /// external remainder is bounded dynamically by
+    /// dsp::LoopGainGuard on self-capture paths, with the
+    /// allowance from self_capture_external_allowance_db.
     fn builtin_insert_gain_db(slot: &SlotConfig) -> f32 {
         if !slot.enabled || slot.bypassed {
             return 0.0;
@@ -1118,7 +1121,7 @@ impl EngineConfig {
 
     /// Total built-in insert gain on one node's chain (fixed
     /// track, additional input or Bus).
-    fn node_insert_gain_db(&self, node_id: &str) -> f32 {
+    pub fn node_insert_gain_db(&self, node_id: &str) -> f32 {
         let slots: &[SlotConfig] = if node_id == "voice-mic" {
             &self.slots
         } else {
@@ -1229,6 +1232,107 @@ impl EngineConfig {
             input.is_render_loopback()
                 && self.render_loopback_source_self_captures(&input.source_id)
         })
+    }
+
+    /// True when this node's displayed chain contains an enabled,
+    /// non-bypassed external VST3 slot. Its internal gain is not
+    /// in the profile, so the static feedback cap cannot bound
+    /// it; the dynamic LoopGainGuard must (see dsp.rs).
+    pub fn node_has_enabled_external(&self, node_id: &str) -> bool {
+        let slots: &[SlotConfig] = if node_id == "voice-mic" {
+            &self.slots
+        } else {
+            match self.node_slots.iter().find(|(id, _)| id == node_id) {
+                Some((_, slots)) => slots,
+                None => return false,
+            }
+        };
+        slots
+            .iter()
+            .any(|slot| slot.enabled && !slot.bypassed && slot.builtin_kind.is_none())
+    }
+
+    /// Headroom (dB, >= 0) the static self-capture loop total
+    /// leaves below FEEDBACK_LOOP_GAIN_CAP_DB for this render-
+    /// loopback source, after effective_route_gains applied its
+    /// correction. This is the total external plug-in gain the
+    /// loop may still pick up; the caller splits it across the
+    /// external-bearing chains on the path (additional, and Bus
+    /// when routed through it) and hands each share to a
+    /// LoopGainGuard. None when the source does not self-capture.
+    pub fn self_capture_external_allowance_db(&self, source_id: &str) -> Option<f32> {
+        let input = self.mixer_inputs.iter().find(|input| input.source_id == source_id)?;
+        if !input.is_render_loopback() || !self.render_loopback_source_self_captures(source_id) {
+            return None;
+        }
+        let gains = self.effective_route_gains();
+        let render_inputs = self.render_loopback_input_count().max(1) as f32;
+        let outgoing = self
+            .routes
+            .iter()
+            .filter(|route| route.enabled && !route.muted && route.from_id == source_id)
+            .count()
+            .max(1) as f32;
+        let coherent_db = 20.0 * (render_inputs * outgoing).log10();
+        let mut worst_total = f32::NEG_INFINITY;
+        for (index, route) in self.routes.iter().enumerate() {
+            if route.from_id != source_id {
+                continue;
+            }
+            let Some(gain) = gains[index] else { continue };
+            let downstream = self.worst_downstream_gain_db(&route.to_id, &gains);
+            if !downstream.is_finite() {
+                continue;
+            }
+            worst_total = worst_total
+                .max(self.node_tap_gain_db(route) + gain + downstream + coherent_db);
+        }
+        if !worst_total.is_finite() {
+            return None;
+        }
+        Some((FEEDBACK_LOOP_GAIN_CAP_DB - worst_total).clamp(0.0, 48.0))
+    }
+
+    /// Per-chain LoopGainGuard allowances for the self-capture
+    /// path: (additional chain, Bus chain), each None when that
+    /// chain needs no guard (no enabled external slot, or not on
+    /// the loop path). The external headroom is split evenly
+    /// across the external-bearing chains on the path, and each
+    /// chain's allowance adds its built-in worst-case gain back:
+    /// the guard measures the whole chain (built-in + external),
+    /// and the static cap already spent the built-in bound, so
+    /// capping the chain at headroom-share + built-in bound
+    /// bounds the external remainder without negating a
+    /// legitimate built-in boost the route correction paid for.
+    pub fn self_capture_guard_allowances(&self) -> (Option<f32>, Option<f32>) {
+        let Some(additional_id) = self.additional_input_id.as_deref() else {
+            return (None, None);
+        };
+        let Some(headroom) = self.self_capture_external_allowance_db(additional_id) else {
+            return (None, None);
+        };
+        let additional_external = self.node_has_enabled_external(additional_id);
+        let bus_id = self.bus_id.as_deref();
+        let routed_via_bus = bus_id.is_some_and(|bus| {
+            self.routes.iter().any(|route| {
+                route.enabled
+                    && !route.muted
+                    && route.from_id == additional_id
+                    && route.to_id == bus
+            })
+        });
+        let bus_external =
+            routed_via_bus && bus_id.is_some_and(|bus| self.node_has_enabled_external(bus));
+        let chains = usize::from(additional_external) + usize::from(bus_external);
+        if chains == 0 {
+            return (None, None);
+        }
+        let share = headroom / chains as f32;
+        (
+            additional_external
+                .then(|| share + self.node_insert_gain_db(additional_id)),
+            bus_external.then(|| share + self.node_insert_gain_db(bus_id.unwrap_or_default())),
+        )
     }
 
     /// Every simple directed cycle over enabled, unmuted routes, as
@@ -2147,6 +2251,90 @@ mod tests {
         });
         let config = EngineConfig::from_profile(&profile);
         assert_eq!(config.node_insert_gain_db("input-1"), 3.0 + 6.0 + 10.0);
+    }
+
+    #[test]
+    fn self_capture_external_allowance_is_static_headroom() {
+        // Quiet static path (fader -24): the loop total is -24,
+        // so an external plug-in may still add 12 dB before the
+        // -12 dB cap. The guard allowance must say exactly that.
+        let profile = |gain_db: f32, bypassed: bool| json!({
+            "sources": [{"id":"input-1","kind":"mixer-input","inputKind":"wasapi-loopback","inputGroup":"render-loopback","deviceId":"{spk}"}],
+            "strips": [{"sourceId":"input-1","gainDb":gain_db,"preampPercent":100,"inserts":[
+                {"id":"ext","name":"Boost","path":"C:/boost.vst3","classId":"AA","enabled":true,"bypassed":bypassed}
+            ]}],
+            "routes": [
+                {"id":"main","fromId":"input-1","toId":"master-in","enabled":true,"gainDb":0,"mainOutput":true}
+            ]
+        });
+        let config = EngineConfig::from_profile(&profile(-24.0, false));
+        assert!(config.node_has_enabled_external("input-1"));
+        let allowance = config.self_capture_external_allowance_db("input-1").unwrap();
+        assert!((allowance - 12.0).abs() < 0.01, "allowance={allowance}");
+        // Hot static path: route correction already spends the
+        // whole cap, so the external allowance is 0 dB (any
+        // internal boost is guarded back to unity peak gain).
+        let config = EngineConfig::from_profile(&profile(12.0, false));
+        let allowance = config.self_capture_external_allowance_db("input-1").unwrap();
+        assert!(allowance.abs() < 0.01, "allowance={allowance}");
+        // Bypassed external slot: no guard needed.
+        let config = EngineConfig::from_profile(&profile(0.0, true));
+        assert!(!config.node_has_enabled_external("input-1"));
+        // Not self-capturing (process loopback): no allowance.
+        let profile = json!({
+            "sources": [{"id":"input-1","kind":"mixer-input","inputKind":"process-loopback","inputGroup":"app","deviceId":"app"}],
+            "strips": [{"sourceId":"input-1","gainDb":0,"preampPercent":100}],
+            "routes": [
+                {"id":"main","fromId":"input-1","toId":"master-in","enabled":true,"gainDb":0,"mainOutput":true}
+            ]
+        });
+        let config = EngineConfig::from_profile(&profile);
+        assert_eq!(config.self_capture_external_allowance_db("input-1"), None);
+    }
+
+    #[test]
+    fn self_capture_guard_allowance_preserves_builtin_boost() {
+        // iLIMIT +48 (static-counted, route corrected to pay for
+        // it) plus an external slot on the same self-capture
+        // chain: headroom is 0, but the chain allowance must be
+        // +48 so the guard bounds only the external remainder
+        // and does not negate the built-in boost.
+        let profile = json!({
+            "sources": [{"id":"input-1","kind":"mixer-input","inputKind":"wasapi-loopback","inputGroup":"render-loopback","deviceId":"{spk}"}],
+            "strips": [{"sourceId":"input-1","gainDb":0,"preampPercent":100,"inserts":[
+                {"id":"lim","name":"iLIMIT","path":"","classId":null,"enabled":true,"bypassed":false,
+                 "builtinKind":"gain","builtinParams":{"gainDb":48}},
+                {"id":"ext","name":"Boost","path":"C:/boost.vst3","classId":"AA","enabled":true,"bypassed":false}
+            ]}],
+            "routes": [
+                {"id":"main","fromId":"input-1","toId":"master-in","enabled":true,"gainDb":0,"mainOutput":true}
+            ]
+        });
+        let config = EngineConfig::from_profile(&profile);
+        let (additional, bus) = config.self_capture_guard_allowances();
+        assert_eq!(additional, Some(48.0));
+        assert_eq!(bus, None);
+        // External on both additional and Bus (routed via Bus),
+        // quiet static path: headroom splits across both chains.
+        let profile = json!({
+            "sources": [{"id":"input-1","kind":"mixer-input","inputKind":"wasapi-loopback","inputGroup":"render-loopback","deviceId":"{spk}"}],
+            "strips": [{"sourceId":"input-1","gainDb":-24,"preampPercent":100,"inserts":[
+                {"id":"ext","name":"Boost","path":"C:/boost.vst3","classId":"AA","enabled":true,"bypassed":false}
+            ]}],
+            "buses": [{"id":"bus-1","gainDb":0,"preampPercent":100,"inserts":[
+                {"id":"ext2","name":"Boost2","path":"C:/boost.vst3","classId":"AA","enabled":true,"bypassed":false}
+            ]}],
+            "routes": [
+                {"id":"main","fromId":"input-1","toId":"bus-1","enabled":true,"gainDb":0,"mainOutput":true},
+                {"id":"busmain","fromId":"bus-1","toId":"master-in","enabled":true,"gainDb":0,"mainOutput":true}
+            ]
+        });
+        let config = EngineConfig::from_profile(&profile);
+        let (additional, bus) = config.self_capture_guard_allowances();
+        // Static total -24 (additional fader) + 0 (Bus) = -24,
+        // headroom 12, split 6 + 6, no built-in gain either side.
+        assert_eq!(additional, Some(6.0));
+        assert_eq!(bus, Some(6.0));
     }
 
     #[test]
