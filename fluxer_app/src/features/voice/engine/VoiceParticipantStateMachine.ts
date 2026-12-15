@@ -21,6 +21,8 @@ export type LivekitParticipantSnapshot = Readonly<{
 	isCameraEnabled: boolean;
 	isScreenShareEnabled: boolean;
 	isScreenShareAudioEnabled: boolean;
+	/** Audio-only share presenting (no video): streaming UI. */
+	isAudioShareEnabled?: boolean;
 	joinedAt: number | null;
 	lastSpokeAt: number | null;
 }>;
