@@ -16,14 +16,12 @@
 //!   latency / latency-diagnostics / load-failed / plugin-loaded /
 //!   editor-opened / editor-closed / editor-failed / plugin-loading /
 //!   editor-opening / plugin-state / error / pong)
-//! - stdout: binary PCM frames 'FXP1' (bus 0 = voice mono,
-//!   bus 1 = Fluxer live stereo, bus 2 = direct share audio
-//!   stereo (bypasses mixer routing/master), bus 253 = Discord
-//!   stereo, bus 254 = local-monitor destination stereo,
-//!   bus 255 = mic-test final-output monitor, 48 kHz f32 LE).
-//!   Each destination is its own graph sum: Discord no longer
-//!   shares the Fluxer Live bus, and local-monitor actually
-//!   reaches a playback path instead of being computed and dropped.
+//! - stdout: binary PCM frames 'FXP1' (bus 1 = Master OUT
+//!   stereo, the one transmitted signal; bus 2 = direct share
+//!   audio stereo (bypasses mixer routing/master), bus 253 =
+//!   Discord stereo (same Master OUT), bus 254 = Monitor cue
+//!   stereo (local only), bus 255 = mic-test Master OUT return,
+//!   48 kHz f32 LE). There is no Voice/Mix split bus.
 //! - `studio-engine scan <path>`: throwaway VST3 scan, JSON to stdout.
 //!
 //! Power: idle activity stops all capture, unloads every VST3 plugin
@@ -917,8 +915,7 @@ fn audio_loop(
     // must not retry (and re-popup) every loop iteration.
     let mut editor_load_attempts: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut editor_options: std::collections::HashMap<String, EditorRequest> = std::collections::HashMap::new();
-    let voice_seq = AtomicU64::new(0);
-    let live_seq = AtomicU64::new(0);
+    let master_seq = AtomicU64::new(0);
     let share_direct_seq = AtomicU64::new(0);
     let monitor_seq = AtomicU64::new(0);
     let discord_seq = AtomicU64::new(0);
@@ -1568,8 +1565,7 @@ fn audio_loop(
             apply_preamp(block, config.voice_strip.preamp_percent);
             // Voice chain output is always fully wet (Dry/Wet removed).
             process_chain(&mut chain, block, meters_visible, &events);
-            let routed = config.route_gain("voice-mic", "fluxer-voice").is_some()
-                || config.routes.iter().any(|r| r.enabled && !r.muted && r.from_id == "voice-mic");
+            let routed = config.routes.iter().any(|r| r.enabled && !r.muted && r.from_id == "voice-mic");
             if meters_visible {
                 source_levels.push((
                     std::borrow::Cow::Borrowed("voice-mic"),
@@ -1767,31 +1763,23 @@ fn audio_loop(
         };
 
         // Canonical output form (share audio exempt):
-        //   track Out -> MasterIN -> ONE MASTER (mute/fader ->
-        //   inserts A-E, one instance per slot) -> Master OUT
-        //   -> split to Voice / Mix.
-        // Out·Voice and Out·Live are changeable routing labels
-        // into that one master, never source-kind hardcode and
-        // no longer separate processing partitions. Latency
-        // compensation already happened input-side; the union
-        // is processed exactly once, then split: Voice = mono
-        // fold of Master OUT, Mix/Live = stereo Master OUT,
-        // Discord = Master OUT, mic-test / master meter =
-        // Master OUT. Monitor is the graph monitor component
-        // (below), never a second master instance.
-        let mut master_out = graph_out.master_voice.clone();
-        for (dst, src) in master_out.iter_mut().zip(graph_out.master_live.iter()) {
-            *dst = dsp::sanitize(*dst + *src);
-        }
+        //   track OUT -> Master -> ONE MASTER (mute/fader ->
+        //   inserts A-E, one instance per slot) -> Master OUT.
+        // Master is the only transmitted OUT destination and
+        // Master OUT is one stereo signal: Fluxer publishes it
+        // as a single stereo track, Discord receives the same
+        // signal, mic-test/master meter return it. No Voice/Mix
+        // split, so nothing is heard twice. Monitor cue is a
+        // separate local-only component (below).
+        let mut master_out = graph_out.master.clone();
         apply_master_stage(&mut master_chain, &mut master_out, &config, activity.meters_visible, &events);
         clamp_output(&mut master_out);
-        // PTT behind the master: gate Master OUT once so Fluxer
-        // Voice, Mix/Live, Discord, mic-test return and the
-        // master meter all carry the gated signal while a send
-        // is live. Mic test alone stays audible (checking
-        // without holding PTT); the Monitor split/cue and direct
-        // share are separate paths and are not gated here.
-        // Monitor (graph component) is pre-PTT by construction.
+        // PTT behind the master: gate Master OUT once so the
+        // Fluxer track, Discord, mic-test return and the master
+        // meter all carry the gated signal while a send is live.
+        // Mic test alone stays audible (checking without holding
+        // PTT); the Monitor cue and direct share are separate
+        // paths and are not gated here.
         let send_live =
             activity.in_call || activity.live_sharing || activity.discord_sending;
         apply_push_to_talk_gate_for_send(
@@ -1818,12 +1806,7 @@ fn audio_loop(
         }
 
         if activity.in_call || activity.live_sharing {
-            let mono: Vec<f32> = master_tap
-                .chunks_exact(2)
-                .map(|frame| (frame[0] + frame[1]) * 0.5)
-                .collect();
-            encode_pcm_frame(0, 1, voice_seq.fetch_add(1, Ordering::SeqCst) as u32, &mono, &mut frame_bytes);
-            encode_pcm_frame(1, 2, live_seq.fetch_add(1, Ordering::SeqCst) as u32, &master_tap, &mut frame_bytes);
+            encode_pcm_frame(1, 2, master_seq.fetch_add(1, Ordering::SeqCst) as u32, &master_tap, &mut frame_bytes);
             if share_direct_live {
                 encode_pcm_frame(2, 2, share_direct_seq.fetch_add(1, Ordering::SeqCst) as u32, &share_direct_block, &mut frame_bytes);
             }
@@ -1847,7 +1830,7 @@ fn audio_loop(
             }
         }
         // Local Monitor (bus 254): graph monitor component
-        // (every Out·Monitor send, gain/pan/mute effective,
+        // (every Monitor cue send, gain/pan/mute effective,
         // transmitting sources included) scaled by master
         // mute/fader only, pre-PTT so PTT-closed monitoring
         // continues. No master inserts here: the single master
