@@ -31,8 +31,8 @@
 export type StudioLatencyPathId = string;
 
 export const STUDIO_LATENCY_PATH_LABELS: Readonly<Record<string, string>> = {
-	voice: '声',
-	mix: 'Master',
+	voice: '固定',
+	mix: 'Master OUT',
 	'local-monitor': 'ローカルモニター',
 	'mic-test': 'マイクテスト返し',
 	'discord-receive': 'Discord受信再生',
@@ -369,16 +369,24 @@ export function formatStudioPluginLatencyBreakdown(
 				? '申告不明'
 				: `${ms2(slot.latencySamples / 48)}（${slot.latencySamples} samples）`;
 		const state = slot.failed
-			? '・読み込み失敗（バイパス中）'
+			? '・読み込み失敗（このトラック無音）'
 			: slot.bypassed
 				? '・バイパス中（0ms扱い）'
 				: '';
 		return `${name} ${declared}${state}`;
 	};
+	// Displayed chains only: fixed ('voice'), additional and Bus
+	// (node ids). Master has no chain; a legacy 'master' slot is
+	// shown as preserved-but-unwired, never as a live chain.
+	const otherChains = [...new Set(slots.map((slot) => slot.chain).filter((chain) => chain !== 'voice'))];
 	const groups: Array<[string, ReadonlyArray<StudioEngineLatencySlotDisplay>]> = [
-		['声チェーン', slots.filter((slot) => slot.chain === 'voice')],
-		['マスターチェーン', slots.filter((slot) => slot.chain === 'master')],
-		['チェーン未報告', slots.filter((slot) => slot.chain !== 'voice' && slot.chain !== 'master')],
+		['固定チェーン', slots.filter((slot) => slot.chain === 'voice')],
+		...otherChains.map(
+			(chain): [string, ReadonlyArray<StudioEngineLatencySlotDisplay>] => [
+				chain === 'master' ? '旧Master（保存のみ・未配線）' : `${chain}チェーン`,
+				slots.filter((slot) => slot.chain === chain),
+			],
+		),
 	];
 	const parts = groups
 		.filter(([, group]) => group.length > 0)
@@ -404,23 +412,20 @@ export function formatStudioLatencyDiagnostics(args: {
 	const voiceEntry = freshEntry(args.snapshot, 'voice', nowMs);
 	const mixEntry = freshEntry(args.snapshot, 'mix', nowMs);
 	const voicePlugin =
-		path?.voicePluginMs != null && path?.masterPluginMs != null
-			? `プラグイン申告 声 ${ms2(path.voicePluginMs)}＋マスター ${ms2(path.masterPluginMs)}`
-			: `プラグイン申告合計 ${ms2(latency.totalMs)}（声／マスター内訳は未報告）`;
+		path?.voicePluginMs != null
+			? `プラグイン申告 最長経路 ${ms2(latency.totalMs)}（固定 ${ms2(path.voicePluginMs)}）`
+			: `プラグイン申告 最長経路 ${ms2(latency.totalMs)}（チェーン内訳は未報告）`;
 	const mixPlugin =
 		path == null
-			? `補正遅延 未報告・プラグイン申告合計 ${ms2(latency.totalMs)}`
-			: `補正遅延 ${ms1(path.compensationMs)}（声プラグイン申告＋ユーザー補正設定。補正方式は従来通り）` +
-				(path.masterPluginMs == null
-					? ''
-					: `＋マスタープラグイン申告 ${ms2(path.masterPluginMs)}`);
+			? `補正遅延 未報告・プラグイン申告 最長経路 ${ms2(latency.totalMs)}`
+			: `補正遅延 ${ms1(path.compensationMs)}（追加入力を遅らせて固定チェーンと揃える。固定直行と固定→Bus経由の時間差は表示のみで補正対象外）`;
 	const lines = [
 		`レイテンシ推定合計（設計値ベース。実測断片は重なるため単純加算不可）: ` +
-			`声 約${(path?.estimatedVoiceMs ?? latency.totalMs).toFixed(0)}ms / Mix 約${(path?.estimatedLiveMs ?? latency.totalMs).toFixed(0)}ms` +
+			`固定 約${(path?.estimatedVoiceMs ?? latency.totalMs).toFixed(0)}ms / Master OUT 約${(path?.estimatedLiveMs ?? latency.totalMs).toFixed(0)}ms` +
 			`${args.droppedPcmFrames == null ? '' : ` / PCM欠落フレーム累計 ${args.droppedPcmFrames}`}`,
-		`声経路: ${captureSegment(measured, captureEstimateMs, 'voice')} → ${engineSegment(measured, blockMs)} → ` +
+		`固定経路: ${captureSegment(measured, captureEstimateMs, 'voice')} → ${engineSegment(measured, blockMs)} → ` +
 			`${voicePlugin} → ${pcmSegment(voiceEntry, nowMs)} → ${workletSegment(voiceEntry, workletDesignMs, nowMs)} → ${outputSegment(voiceEntry, true)}`,
-		`Mix経路: ${captureSegment(measured, captureEstimateMs, 'mix')} → ${engineSegment(measured, blockMs)} → ` +
+		`Master OUT経路: ${captureSegment(measured, captureEstimateMs, 'mix')} → ${engineSegment(measured, blockMs)} → ` +
 			`${mixPlugin} → ${pcmSegment(mixEntry, nowMs)} → ${workletSegment(mixEntry, workletDesignMs, nowMs)} → ${outputSegment(mixEntry, true)}`,
 	];
 	for (const monitorPath of ['local-monitor', 'mic-test', 'discord-receive']) {
