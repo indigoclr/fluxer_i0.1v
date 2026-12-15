@@ -9,10 +9,15 @@
 //! - RenderLoopback (output device as input): record stream on the
 //!   sink's monitor source (`<sink>.monitor`; `None` uses the server
 //!   magic name `@DEFAULT_MONITOR@`). A monitor hears everything sent
-//!   to that sink, including Fluxer's own playback; the engine's
-//!   self-capture warning / gain cap covers that path, exactly as on
-//!   Windows. It is never used as a silent fallback for per-app
-//!   capture.
+//!   to that sink, including Fluxer's own playback. As a mixer input
+//!   that path is kept with the self-capture warning / effective-gain
+//!   cap; as a direct audio-share designation it is refused before
+//!   capture (own playback cannot be separated). It is never used as
+//!   a silent fallback for per-app capture.
+//! - Channel pair: the PulseAudio simple API cannot select a
+//!   non-default pair of a multichannel source reliably, so a pair
+//!   starting above channel 1 is refused with an explicit error and
+//!   no capture, never silently recorded from the default pair.
 //! - ProcessLoopback (app output): PipeWire per-node capture via
 //!   `pw-record --target <object.serial>` after a `pw-dump` lookup of
 //!   the target pid's `Stream/Output/Audio` node. If the tools or the
@@ -38,7 +43,7 @@
 //! error arrives, or at process exit. The alternative — joining a
 //! blocked read — would hang config changes and shutdown.
 
-use super::{CaptureKind, EventSink, Ring};
+use super::{CaptureKind, EventSink, Ring, CAPTURE_RING_TRIM_FRAMES};
 use std::collections::HashSet;
 use std::ffi::{c_char, c_void, CString};
 use std::io::Read;
@@ -213,30 +218,57 @@ const CHUNK_BYTES: usize = CHUNK_FRAMES * 2 * 4;
 struct RetryState {
     backoff_ms: u64,
     last_error: Option<String>,
-    warned_channel_pair: bool,
 }
 
 impl RetryState {
     fn new() -> Self {
-        Self { backoff_ms: 250, last_error: None, warned_channel_pair: false }
+        Self { backoff_ms: 250, last_error: None }
     }
     /// A stream opened and is delivering: clear retry state so a
-    /// later failure is reported again even if it repeats verbatim.
-    fn mark_healthy(&mut self) {
+    /// later failure is reported again even if it repeats
+    /// verbatim. Returns true when a failure had been reported,
+    /// so the caller can emit `capture-recovered` (without it
+    /// the UI keeps showing the stale fixed-input error).
+    fn mark_healthy(&mut self) -> bool {
         self.backoff_ms = 250;
-        self.last_error = None;
+        self.last_error.take().is_some()
     }
+}
+
+fn emit_capture_recovered(events: &EventSink, source_name: &str) {
+    events(serde_json::json!({
+        "type": "capture-recovered",
+        "source": source_name,
+    }));
 }
 
 pub fn run_capture(
     kind: CaptureKind,
     ring: Arc<Ring>,
     events: EventSink,
-    source_name: &'static str,
+    source_name: &str,
     stop: Arc<AtomicBool>,
 ) {
     // Permanent refusals: report once, never capture, wait for stop.
     // Retrying these could only succeed by capturing the wrong thing.
+    if let CaptureKind::Endpoint { channel_pair_start, .. } = kind {
+        if channel_pair_start != 0 {
+            events(serde_json::json!({
+                "type": "error",
+                "source": source_name,
+                "message": format!(
+                    "capture '{source_name}': channel pair starting at {} cannot be \
+                     selected through the PulseAudio simple API on Linux; \
+                     refusing to record a different pair instead. No audio \
+                     is captured from this source until the first pair is \
+                     selected or pair selection is implemented.",
+                    channel_pair_start + 1
+                ),
+            }));
+            wait_for_stop(&stop);
+            return;
+        }
+    }
     if let CaptureKind::ProcessLoopback { target_process_id } = kind {
         let refusal = if target_process_id == 0 {
             Some("app-output capture has no target process selected".to_string())
@@ -251,6 +283,7 @@ pub fn run_capture(
         if let Some(message) = refusal {
             events(serde_json::json!({
                 "type": "error",
+                "source": source_name,
                 "message": format!("capture '{source_name}': {message}"),
             }));
             wait_for_stop(&stop);
@@ -271,6 +304,7 @@ pub fn run_capture(
                 if state.last_error.as_deref() != Some(error.as_str()) {
                     events(serde_json::json!({
                         "type": "error",
+                        "source": source_name,
                         "message": format!(
                             "capture '{source_name}' failed ({error}); retrying — \
                              check PipeWire/PulseAudio server and device selection"
@@ -303,25 +337,16 @@ fn capture_once(
     kind: &CaptureKind,
     ring: &Arc<Ring>,
     events: &EventSink,
-    source_name: &'static str,
+    source_name: &str,
     stop: &Arc<AtomicBool>,
     state: &mut RetryState,
 ) -> Result<(), String> {
     match kind {
         CaptureKind::Endpoint { device_id, channel_pair_start } => {
-            if *channel_pair_start != 0 && !state.warned_channel_pair {
-                state.warned_channel_pair = true;
-                events(serde_json::json!({
-                    "type": "error",
-                    "message": format!(
-                        "capture '{source_name}': channel pair starting at {} cannot be \
-                         selected through the PulseAudio simple API; capturing the \
-                         source's default stereo pair instead",
-                        channel_pair_start + 1
-                    ),
-                }));
-            }
-            pulse_session(device_id.clone(), ring, source_name, stop, state)
+            // Non-zero pairs are refused in run_capture before
+            // this point; never record a substitute pair.
+            debug_assert_eq!(*channel_pair_start, 0);
+            pulse_session(device_id.clone(), ring, events, source_name, stop, state)
         }
         CaptureKind::RenderLoopback { device_id } => {
             let dev = match device_id {
@@ -329,7 +354,7 @@ fn capture_once(
                 // Server magic name for the default sink's monitor.
                 None => "@DEFAULT_MONITOR@".to_string(),
             };
-            pulse_session(Some(dev), ring, source_name, stop, state)
+            pulse_session(Some(dev), ring, events, source_name, stop, state)
         }
         CaptureKind::ProcessLoopback { target_process_id, .. } => {
             process_session(*target_process_id, ring, events, source_name, stop, state)
@@ -355,26 +380,66 @@ enum SessionMsg {
     Failed(String),
 }
 
+/// Live pulse reader threads, including detached ones blocked
+/// in `pa_simple_read` on a suspended source. Each stop/start
+/// cycle on such a source would otherwise accumulate another
+/// blocked reader (and another server stream) forever; past
+/// the cap, new sessions fail explicitly instead.
+static LIVE_PULSE_READERS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+const MAX_LIVE_PULSE_READERS: usize = 8;
+
+struct PulseReaderGuard;
+impl PulseReaderGuard {
+    fn acquire() -> Option<Self> {
+        let live = LIVE_PULSE_READERS.fetch_add(1, Ordering::SeqCst);
+        if live >= MAX_LIVE_PULSE_READERS {
+            LIVE_PULSE_READERS.fetch_sub(1, Ordering::SeqCst);
+            None
+        } else {
+            Some(Self)
+        }
+    }
+}
+impl Drop for PulseReaderGuard {
+    fn drop(&mut self) {
+        LIVE_PULSE_READERS.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 fn pulse_session(
     device: Option<String>,
     ring: &Arc<Ring>,
-    source_name: &'static str,
+    events: &EventSink,
+    source_name: &str,
     stop: &Arc<AtomicBool>,
     state: &mut RetryState,
 ) -> Result<(), String> {
+    let Some(reader_guard) = PulseReaderGuard::acquire() else {
+        return Err(format!(
+            "{MAX_LIVE_PULSE_READERS} capture readers are already blocked on \
+             suspended sources; refusing to accumulate another. Restarting \
+             Fluxer clears them."
+        ));
+    };
     let session_stop = Arc::new(AtomicBool::new(false));
     let (tx, rx) = mpsc::channel::<SessionMsg>();
     let inner = {
         let session_stop = session_stop.clone();
         let ring = ring.clone();
+        let reader_source = source_name.to_string();
         std::thread::Builder::new()
             .name(format!("capture-linux-{source_name}"))
-            .spawn(move || pulse_reader(device, ring, source_name, session_stop, tx))
+            .spawn(move || pulse_reader(device, ring, reader_source, session_stop, tx, reader_guard))
             .map_err(|e| format!("spawn capture thread: {e}"))?
     };
     loop {
         match rx.recv_timeout(Duration::from_millis(50)) {
-            Ok(SessionMsg::Started) => state.mark_healthy(),
+            Ok(SessionMsg::Started) => {
+                if state.mark_healthy() {
+                    emit_capture_recovered(events, source_name);
+                }
+            }
             Ok(SessionMsg::Failed(error)) => {
                 let _ = inner.join();
                 return Err(error);
@@ -404,9 +469,10 @@ fn pulse_session(
 fn pulse_reader(
     device: Option<String>,
     ring: Arc<Ring>,
-    source_name: &'static str,
+    source_name: String,
     session_stop: Arc<AtomicBool>,
     tx: mpsc::Sender<SessionMsg>,
+    _reader_guard: PulseReaderGuard,
 ) {
     let dev_label = device.clone().unwrap_or_else(|| "(default source)".to_string());
     let fail = |tx: &mpsc::Sender<SessionMsg>, message: String| {
@@ -483,6 +549,12 @@ fn pulse_reader(
             *slot = if value.is_finite() { value } else { 0.0 };
         }
         ring.push(&samples);
+        // Drift/backlog bound, mirroring the Windows capture:
+        // the server resamples to 48 kHz but its clock and the
+        // engine tick still drift, and a stall backlog must be
+        // dropped oldest-first instead of sitting in the ring
+        // as permanent standing latency.
+        ring.trim_to_frames(CAPTURE_RING_TRIM_FRAMES.max(CHUNK_FRAMES * 2));
     }
     unsafe { (api.simple_free)(simple) };
 }
@@ -495,7 +567,7 @@ fn process_session(
     target_pid: u32,
     ring: &Arc<Ring>,
     events: &EventSink,
-    source_name: &'static str,
+    source_name: &str,
     stop: &Arc<AtomicBool>,
     state: &mut RetryState,
 ) -> Result<(), String> {
@@ -525,6 +597,7 @@ fn process_session(
     if stream_count > 1 {
         events(serde_json::json!({
             "type": "error",
+            "source": source_name,
             "message": format!(
                 "capture '{source_name}': pid {target_pid} has {stream_count} audio \
                  output streams; capturing the first one only"
@@ -549,9 +622,11 @@ fn process_session(
         .spawn()
         .map_err(|e| format!("spawn pw-record: {e}"))?;
 
-    let (tx, rx) = mpsc::channel::<Vec<u8>>();
-    if let Some(mut stdout) = child.stdout.take() {
-        std::thread::Builder::new()
+    // Bounded queue: a flooding pw-record backpressures into
+    // its pipe instead of accumulating unbounded chunks here.
+    let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(16);
+    let stdout_thread = match child.stdout.take() {
+        Some(mut stdout) => std::thread::Builder::new()
             .name(format!("pw-record-{source_name}"))
             .spawn(move || {
                 let mut buf = vec![0u8; 8192];
@@ -566,18 +641,44 @@ fn process_session(
                     }
                 }
             })
-            .ok();
+            .map_err(|e| format!("spawn pw-record reader thread: {e}")),
+        None => Err("pw-record stdout pipe missing".to_string()),
+    };
+    if let Err(error) = stdout_thread {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(error);
     }
     let stderr_text = Arc::new(Mutex::new(String::new()));
     if let Some(mut stderr) = child.stderr.take() {
         let stderr_text = stderr_text.clone();
-        std::thread::spawn(move || {
-            let mut buf = String::new();
-            let _ = stderr.read_to_string(&mut buf);
-            if let Ok(mut guard) = stderr_text.lock() {
-                *guard = buf.chars().take(4096).collect();
-            }
-        });
+        let spawned = std::thread::Builder::new()
+            .name(format!("pw-record-stderr-{source_name}"))
+            .spawn(move || {
+                // Cap what is retained while draining: a chatty
+                // child must neither block on a full pipe nor
+                // grow this buffer without bound.
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    match stderr.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if buf.len() < 4096 {
+                                buf.extend_from_slice(&chunk[..n.min(4096 - buf.len())]);
+                            }
+                        }
+                    }
+                }
+                if let Ok(mut guard) = stderr_text.lock() {
+                    *guard = String::from_utf8_lossy(&buf).into_owned();
+                }
+            });
+        if let Err(error) = spawned {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("spawn pw-record stderr thread: {error}"));
+        }
     }
 
     let mut carry: Vec<u8> = Vec::new();
@@ -594,11 +695,17 @@ fn process_session(
                 }
                 if !healthy {
                     healthy = true;
-                    state.mark_healthy();
+                    if state.mark_healthy() {
+                        emit_capture_recovered(events, source_name);
+                    }
                 }
                 let samples = bytes_to_stereo_f32(&mut carry, &bytes);
                 if !samples.is_empty() {
                     ring.push(&samples);
+                    // Drift/backlog bound (see pulse_reader).
+                    ring.trim_to_frames(
+                        CAPTURE_RING_TRIM_FRAMES.max(samples.len() / 2),
+                    );
                 }
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
@@ -757,6 +864,84 @@ fn ancestor_pids(pid: u32) -> Vec<u32> {
     out
 }
 
+/// Parse /proc/<pid>/stat into (comm, ppid). comm is
+/// parenthesized and may itself contain spaces and parens, so
+/// it spans the first '(' to the last ')'.
+fn parse_proc_stat(stat: &str) -> Option<(String, u32)> {
+    let open = stat.find('(')?;
+    let close = stat.rfind(')')?;
+    if close <= open {
+        return None;
+    }
+    let comm = stat[open + 1..close].to_string();
+    // Fields after comm: state, ppid, ...
+    let ppid = stat[close + 1..].split_whitespace().nth(1)?.parse().ok()?;
+    Some((comm, ppid))
+}
+
+fn basename_of(path: &str) -> Option<String> {
+    path.rsplit('/').next().filter(|name| !name.is_empty()).map(str::to_string)
+}
+
+/// Live process table from /proc for process-loopback target
+/// validation. Without this the validation saw an empty table
+/// on Linux and every app-output capture was refused as
+/// "app not found". Names: comm is primary; exe basename and
+/// argv[0] basename ride along as aliases because the saved
+/// target name is the PipeWire/Pulse application name, which
+/// need not equal comm. Processes that vanish mid-scan are
+/// skipped; an unreadable /proc yields an empty table and the
+/// validation then refuses explicitly, never guesses.
+pub fn list_processes() -> Vec<crate::config::ProcessInfo> {
+    let mut out = Vec::new();
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(pid) = file_name.to_str().and_then(|name| name.parse::<u32>().ok()) else {
+            continue;
+        };
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            continue;
+        };
+        let Some((comm, parent_pid)) = parse_proc_stat(&stat) else {
+            continue;
+        };
+        let mut aliases: Vec<String> = Vec::new();
+        let mut add_alias = |candidate: Option<String>| {
+            if let Some(candidate) = candidate {
+                if !candidate.is_empty()
+                    && candidate != comm
+                    && !aliases.contains(&candidate)
+                {
+                    aliases.push(candidate);
+                }
+            }
+        };
+        add_alias(
+            std::fs::read_link(format!("/proc/{pid}/exe"))
+                .ok()
+                .and_then(|path| basename_of(&path.to_string_lossy())),
+        );
+        add_alias(
+            std::fs::read(format!("/proc/{pid}/cmdline"))
+                .ok()
+                .and_then(|raw| {
+                    let argv0 = raw.split(|byte| *byte == 0).next()?;
+                    basename_of(&String::from_utf8_lossy(argv0))
+                }),
+        );
+        out.push(crate::config::ProcessInfo {
+            pid,
+            parent_pid,
+            name: comm,
+            aliases,
+        });
+    }
+    out
+}
+
 // ---------------------------------------------------------------------
 // list-audio: pactl enumeration (pw-dump for processes as fallback)
 // ---------------------------------------------------------------------
@@ -785,31 +970,52 @@ fn find_in_path(tool: &str) -> Option<PathBuf> {
 /// not hang enumeration (or leave the tool behind).
 fn run_tool(path: &PathBuf, args: &[&str], timeout: Duration) -> Result<ToolOutput, String> {
     let mut child = std::process::Command::new(path)
+        // pactl labels are localized; pin the C locale so the
+        // English-label parsers below work on any desktop
+        // language (pw-dump JSON is locale-independent).
+        .env("LC_ALL", "C")
         .args(args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()
         .map_err(|e| format!("spawn {}: {e}", path.display()))?;
-    let read_all = |pipe: Option<std::process::ChildStdout>| {
-        std::thread::spawn(move || {
-            let mut buf = String::new();
-            if let Some(mut pipe) = pipe {
-                let _ = pipe.read_to_string(&mut buf);
-            }
-            buf
-        })
+    let stdout_thread = {
+        let pipe = child.stdout.take();
+        std::thread::Builder::new()
+            .name("tool-stdout".into())
+            .spawn(move || {
+                let mut buf = String::new();
+                if let Some(mut pipe) = pipe {
+                    let _ = pipe.read_to_string(&mut buf);
+                }
+                buf
+            })
     };
-    let stdout_thread = read_all(child.stdout.take());
     let stderr_thread = {
         let pipe = child.stderr.take();
-        std::thread::spawn(move || {
-            let mut buf = String::new();
-            if let Some(mut pipe) = pipe {
-                let _ = pipe.read_to_string(&mut buf);
-            }
-            buf
-        })
+        std::thread::Builder::new()
+            .name("tool-stderr".into())
+            .spawn(move || {
+                let mut buf = String::new();
+                if let Some(mut pipe) = pipe {
+                    let _ = pipe.read_to_string(&mut buf);
+                }
+                buf
+            })
+    };
+    let (stdout_thread, stderr_thread) = match (stdout_thread, stderr_thread) {
+        (Ok(stdout_thread), Ok(stderr_thread)) => (stdout_thread, stderr_thread),
+        (stdout_result, stderr_result) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            let error = stdout_result
+                .err()
+                .or_else(|| stderr_result.err())
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| "unknown".to_string());
+            return Err(format!("spawn tool reader thread: {error}"));
+        }
     };
     let deadline = std::time::Instant::now() + timeout;
     let status = loop {
@@ -1238,6 +1444,59 @@ Sink Input #10
             parse_pw_dump_processes(&dump),
             vec![(4242, "REAPER".to_string()), (4242, "REAPER-2".to_string())]
         );
+    }
+
+    #[test]
+    fn proc_stat_parse_handles_parens_and_spaces_in_comm() {
+        assert_eq!(
+            parse_proc_stat("4242 (REAPER) S 100 4242 4242 0 -1 4194304"),
+            Some(("REAPER".to_string(), 100))
+        );
+        assert_eq!(
+            parse_proc_stat("777 (my (odd) app) R 1 777 777 0 -1 0"),
+            Some(("my (odd) app".to_string(), 1))
+        );
+        assert_eq!(parse_proc_stat("garbage"), None);
+    }
+
+    #[test]
+    fn process_table_from_proc_validates_live_target() {
+        // Regression (H-1): the table must not be empty on
+        // Linux, or every app-output capture is refused.
+        let processes = list_processes();
+        let me = processes
+            .iter()
+            .find(|proc| proc.pid == std::process::id())
+            .expect("own pid in /proc table");
+        assert!(!me.name.is_empty());
+        assert!(me.parent_pid > 0);
+        // A live target validates by comm and by alias; a
+        // reused PID (name mismatch) still refuses.
+        // Unrelated own pid: neither ancestor nor descendant.
+        let own = Some(u32::MAX - 1);
+        assert!(crate::config::validate_process_loopback_target(
+            me.pid,
+            Some(&me.name),
+            own,
+            &processes,
+        )
+        .is_ok());
+        if let Some(alias) = me.aliases.first() {
+            assert!(crate::config::validate_process_loopback_target(
+                me.pid,
+                Some(alias),
+                own,
+                &processes,
+            )
+            .is_ok());
+        }
+        assert!(crate::config::validate_process_loopback_target(
+            me.pid,
+            Some("definitely-not-this-process"),
+            own,
+            &processes,
+        )
+        .is_err());
     }
 
     #[test]
