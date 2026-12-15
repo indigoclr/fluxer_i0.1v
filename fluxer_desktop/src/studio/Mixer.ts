@@ -15,26 +15,64 @@ import {
 import type {ChannelStrip, Route, StudioProfile} from '@electron/studio/Types';
 
 /**
- * Canonical routing label of a route: 'fluxer-voice' |
- * 'fluxer-live' | 'local-monitor', the bus id for bus routes, or
- * '' for an unset MasterIN route (sends nowhere; no source-kind
- * default). Voice/Live labels enter the one internal master
- * instance and split after processing. Legacy Discord routes
- * join Live because Discord always receives the whole Master
- * OUT; there is no direct Discord bypass.
+ * Canonical destination of a route: 'master' (the one transmitted
+ * OUT), 'local-monitor' (local cue send), or the bus id for bus
+ * routes. Legacy Voice/Live/Discord labels are Master: there is
+ * no Voice/Mix split and no direct Discord bypass.
  */
 export function routeDestination(route: {readonly toId: string; readonly masterDestination?: string}): string {
 	if (route.toId === MASTER_IN_ID) {
-		if (
-			route.masterDestination === 'fluxer-voice' ||
-			route.masterDestination === 'fluxer-live' ||
-			route.masterDestination === 'local-monitor'
-		) {
-			return route.masterDestination;
-		}
-		return route.masterDestination === 'discord-bot' ? 'fluxer-live' : '';
+		return route.masterDestination === 'local-monitor' ? 'local-monitor' : 'master';
 	}
-	return route.toId === 'discord-bot' ? 'fluxer-live' : route.toId;
+	if (route.toId === 'local-monitor') return 'local-monitor';
+	if (route.toId === 'fluxer-voice' || route.toId === 'fluxer-live' || route.toId === 'discord-bot') {
+		return 'master';
+	}
+	return route.toId;
+}
+
+/** True when an enabled, unmuted route chain from `fromId`
+ * reaches Master (the transmitted OUT). Bus hops included;
+ * Monitor cue does not count. */
+export function reachesMaster(
+	routes: ReadonlyArray<RouteLike>,
+	fromId: string,
+): boolean {
+	const visited = new Set([fromId]);
+	const stack = [fromId];
+	while (stack.length > 0) {
+		const node = stack.pop() as string;
+		for (const route of routes) {
+			if (!route.enabled || route.muted || route.fromId !== node) continue;
+			const destination = routeDestination(route);
+			if (destination === 'master') return true;
+			if (destination !== 'local-monitor' && !visited.has(destination)) {
+				visited.add(destination);
+				stack.push(destination);
+			}
+		}
+	}
+	return false;
+}
+
+/**
+ * True when a source reaches Master: the studio send can sound.
+ * When false the bridge must not take over the call send (it
+ * would publish silence and remove the standard mic). An empty
+ * bus routed to Master does not count: `sourceIds` are the
+ * profile's source strip ids (Mic + mixer inputs). Without
+ * source ids, any enabled Master route counts (legacy callers).
+ */
+export function anyRouteReachesMaster(
+	routes: ReadonlyArray<RouteLike>,
+	sourceIds?: ReadonlyArray<string>,
+): boolean {
+	if (sourceIds != null && sourceIds.length > 0) {
+		return sourceIds.some((id) => reachesMaster(routes, id));
+	}
+	return routes.some(
+		(route) => route.enabled && !route.muted && routeDestination(route) === 'master',
+	);
 }
 
 /**
@@ -209,7 +247,7 @@ export interface RoutingProblem {
 	readonly kind: RoutingProblemKind;
 	readonly routeId: string | null;
 	readonly message: string;
-	/** Node-id loop path for cycle problems, e.g. ['live-bus','mix-bus','live-bus']. */
+	/** Node-id loop path for cycle problems, e.g. ['bus-1','bus-2','bus-1']. */
 	readonly loopPath?: ReadonlyArray<string>;
 	/** Effective gain cap applied to loop routes (dB); assignment is kept. */
 	readonly gainCapDb?: number;
@@ -235,7 +273,10 @@ export interface FeedbackLoop {
 	readonly gainCapDb: number;
 }
 
-type RouteLike = Pick<Route, 'id' | 'fromId' | 'toId' | 'enabled' | 'muted' | 'gainDb' | 'masterDestination'>;
+type RouteLike = Pick<Route, 'id' | 'fromId' | 'toId' | 'enabled' | 'muted' | 'gainDb'> & {
+	/** Legacy labels read as Master; only 'local-monitor' is live. */
+	readonly masterDestination?: string;
+};
 
 /** Shortest enabled/unmuted path from `from` to `to`, or null. */
 function findRoutePath(routes: ReadonlyArray<RouteLike>, from: string, to: string): Array<string> | null {
@@ -374,20 +415,14 @@ function renderLoopbackInputIds(sources: RouteGainContext['sources']): Set<strin
 
 /**
  * Per-source self-capture reachability, mirroring Rust
- * reaches_destination: follows bus hops and MasterIN routing
- * labels; an unset Out route (label '') sends nowhere and does
- * not close the cycle. Legacy empty route table keeps the
- * canonical first-mixer-input -> Live path.
+ * reaches_destination: follows bus hops to Master or the Monitor
+ * cue. An empty route table reaches nothing (no synthesized
+ * canonical paths).
  */
 function renderSourceSelfCaptures(
 	routes: ReadonlyArray<RouteLike>,
-	sources: RouteGainContext['sources'],
 	sourceId: string,
 ): boolean {
-	if (routes.length === 0) {
-		const firstInput = (sources ?? []).find((source) => source.kind === 'mixer-input');
-		return firstInput?.id === sourceId;
-	}
 	const visited = new Set([sourceId]);
 	const stack = [sourceId];
 	while (stack.length > 0) {
@@ -395,10 +430,8 @@ function renderSourceSelfCaptures(
 		for (const route of routes) {
 			if (!route.enabled || route.muted || route.fromId !== node) continue;
 			const label = routeDestination(route);
-			if (label === 'fluxer-voice' || label === 'fluxer-live' || label === 'local-monitor') {
-				return true;
-			}
-			if (label !== '' && !visited.has(label)) {
+			if (label === 'master' || label === 'local-monitor') return true;
+			if (!visited.has(label)) {
 				visited.add(label);
 				stack.push(label);
 			}
@@ -414,7 +447,7 @@ export function renderLoopbackSelfCapture(profile: {
 	const renderInputIds = renderLoopbackInputIds(profile.sources);
 	if (renderInputIds.size === 0) return false;
 	return [...renderInputIds].some((sourceId) =>
-		renderSourceSelfCaptures(profile.routes, profile.sources, sourceId),
+		renderSourceSelfCaptures(profile.routes, sourceId),
 	);
 }
 
@@ -536,10 +569,10 @@ export function effectiveRouteGainsDb(
 			settings?.masterMuted === true
 				? -120
 				: (settings?.masterGainDb ?? 0);
-		const destinations = ['fluxer-live', 'fluxer-voice', 'discord-bot', 'local-monitor', MASTER_IN_ID];
-		// Transmitted routes pass the single master; a Monitor cue
-		// route is cue-exclusive and bypasses master mute/fader, so
-		// its terminal gain carries no master stage (Rust
+		const destinations = ['master', 'local-monitor', MASTER_IN_ID, 'fluxer-voice', 'fluxer-live', 'discord-bot'];
+		// Master routes pass the single master stage; a Monitor
+		// cue route bypasses master inserts/PTT and its terminal
+		// gain carries no master stage here (Rust
 		// worst_downstream_gain_db terminal_db).
 		const terminalDb = (route: RouteLikeFull): number =>
 			routeDestination(route) === 'local-monitor' ? 0 : masterDb;
@@ -579,7 +612,7 @@ export function effectiveRouteGainsDb(
 		const renderInputIds = renderLoopbackInputIds(context.sources);
 		const renderInputs = Math.max(1, renderInputIds.size);
 		for (const sourceId of renderInputIds) {
-			if (!renderSourceSelfCaptures(routes, context.sources, sourceId)) continue;
+			if (!renderSourceSelfCaptures(routes, sourceId)) continue;
 			const outgoing = Math.max(
 				1,
 				active.filter((route) => route.fromId === sourceId).length,
@@ -704,16 +737,6 @@ export function validateRouting(profile: StudioProfile): Array<RoutingProblem> {
 				message: `Route ${route.id} starts at destination ${route.fromId}, which cannot be a source; use a bus output or output loopback instead`,
 			});
 		}
-		if (
-			route.toId === MASTER_IN_ID &&
-			routeDestination(route) === ''
-		) {
-			problems.push({
-				kind: 'unknown-endpoint',
-				routeId: route.id,
-				message: `Route ${route.id} is Out·未設定: pick Out·Voice, Out·Live or Out·Monitor; it sends nowhere until then`,
-			});
-		}
 		if (!known(route.fromId) || !known(route.toId)) {
 			problems.push({
 				kind: 'unknown-endpoint',
@@ -735,10 +758,9 @@ export function validateRouting(profile: StudioProfile): Array<RoutingProblem> {
 		const list = edges.get(route.fromId) ?? [];
 		list.push(route.toId);
 		const label = routeDestination(route);
-		if (label !== '' && label !== route.toId) list.push(label);
-		// Master OUT feeds Discord as a whole: Voice/Live labels
-		// reach Discord too (Monitor cue does not).
-		if (label === 'fluxer-voice' || label === 'fluxer-live') list.push('discord-bot');
+		if (label !== route.toId) list.push(label);
+		// Master OUT also feeds Discord (Monitor cue does not).
+		if (label === 'master') list.push('discord-bot');
 		edges.set(route.fromId, list);
 	}
 	const reaches = (from: string, target: string): boolean => {
@@ -772,13 +794,6 @@ export function validateRouting(profile: StudioProfile): Array<RoutingProblem> {
 		});
 	}
 	for (const source of profile.sources) {
-		if (source.kind === 'mixer-input' && reaches(source.id, 'fluxer-voice')) {
-			problems.push({
-				kind: 'input-into-voice-mic',
-				routeId: null,
-				message: 'Mixer input reaches the Fluxer voice (mic) destination; this must be an explicit choice',
-			});
-		}
 		if (source.kind === 'system-audio' && reaches(source.id, 'discord-bot')) {
 			problems.push({
 				kind: 'system-audio-feedback-risk',
@@ -801,5 +816,13 @@ export function validateRouting(profile: StudioProfile): Array<RoutingProblem> {
 	return problems;
 }
 
-/** Enabled, unmuted routes feeding a destination. Discord is
- * fed by every Voice/Live Out route via Master OUT. */
+/** Enabled, unmuted routes feeding a destination ('master' or
+ * 'local-monitor' or a bus id). */
+export function routesFeeding(
+	routes: ReadonlyArray<RouteLike>,
+	destination: string,
+): Array<RouteLike> {
+	return routes.filter(
+		(route) => route.enabled && !route.muted && routeDestination(route) === destination,
+	);
+}
