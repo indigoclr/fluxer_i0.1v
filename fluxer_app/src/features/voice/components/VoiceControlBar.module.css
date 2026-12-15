@@ -146,6 +146,14 @@
 	transform: none;
 }
 
+.bypassButton {
+	width: auto;
+	padding: 0 0.625rem;
+	font-size: 0.8125rem;
+	font-weight: 600;
+	white-space: nowrap;
+}
+
 .buttonMuted {
 	background-color: var(--vc-danger-bg);
 	color: var(--vc-danger);
