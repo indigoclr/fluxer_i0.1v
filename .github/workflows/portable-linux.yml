@@ -54,5 +54,10 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: Fluxer-Portable-linux-x64
-          path: dist-portable/*
+          # ZIP + checksum only, like portable-release.yml. Uploading
+          # dist-portable/* also shipped the staged unpacked folder,
+          # doubling the artifact (~861 MB).
+          path: |
+            dist-portable/*.zip
+            dist-portable/*.zip.sha256
           if-no-files-found: error
