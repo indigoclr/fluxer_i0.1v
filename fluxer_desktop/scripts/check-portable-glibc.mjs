@@ -20,13 +20,20 @@ const require = createRequire(import.meta.url);
 const {LINUX_PORTABLE_GLIBC_CEILING, parseGlibcVersionName, verifyPortableZipGlibc} = require('./package-verify.cjs');
 
 const args = process.argv.slice(2);
-const zipPath = args.find((arg) => !arg.startsWith('--'));
-const maxIndex = args.indexOf('--max');
+let zipPath = null;
 let ceiling = LINUX_PORTABLE_GLIBC_CEILING;
-if (maxIndex >= 0) {
-	ceiling = parseGlibcVersionName(`GLIBC_${args[maxIndex + 1] ?? ''}`);
-	if (ceiling == null) {
-		console.error(`Invalid --max value: ${args[maxIndex + 1]} (expected e.g. 2.39)`);
+for (let index = 0; index < args.length; index += 1) {
+	if (args[index] === '--max') {
+		ceiling = parseGlibcVersionName(`GLIBC_${args[index + 1] ?? ''}`);
+		if (ceiling == null) {
+			console.error(`Invalid --max value: ${args[index + 1]} (expected e.g. 2.39)`);
+			process.exit(2);
+		}
+		index += 1;
+	} else if (!args[index].startsWith('--') && zipPath == null) {
+		zipPath = args[index];
+	} else {
+		console.error(`Unknown argument: ${args[index]}`);
 		process.exit(2);
 	}
 }
