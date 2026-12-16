@@ -1,0 +1,267 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+import {describe, expect, it} from 'vitest';
+import {
+	evaluateStudioAudioContextProof,
+	evaluateStudioPublishGate,
+	isStudioPcmProofCurrent,
+	isStudioPcmRateValid,
+	StudioPcmContentMeter,
+	studioPcmContentAdvanceReason,
+	studioPcmContentAdvanced,
+} from './StudioPcmContent';
+
+function frame(samplesPerChannel: number, value = 0.25): Float32Array {
+	return new Float32Array(samplesPerChannel * 2).fill(value);
+}
+
+describe('StudioPcmContentMeter (content / rate / jitter evidence)', () => {
+	it('counts frames, samples, silence, peak and gaps', () => {
+		const meter = new StudioPcmContentMeter();
+		meter.note(frame(240), 2, 1000);
+		meter.note(frame(240, 0), 2, 1005);
+		meter.note(frame(240, 0.5), 2, 1120);
+		const snap = meter.snapshot();
+		expect(snap.frames).toBe(3);
+		expect(snap.samplesPerChannel).toBe(720);
+		expect(snap.silentFrames).toBe(1);
+		expect(snap.nonSilentFrames).toBe(2);
+		// One counted gap is evidence, not yet a verdict:
+		// jitter is unmeasured until a window completes and
+		// a single gap never invalidates the feed.
+		expect(snap.jitterValid).toBeNull();
+		expect(snap.invalidJitterGaps).toBe(1);
+		expect(snap.lastGapMs).toBe(115);
+		expect(snap.peak).toBe(0.5);
+		expect(snap.maxGapMs).toBe(115);
+		expect(snap.gapsOver50Ms).toBe(1);
+		expect(snap.rateValid).toBeNull();
+	});
+
+	it('measures a valid 48 kHz rate over the window', () => {
+		const meter = new StudioPcmContentMeter();
+		// 5 ms frames (240 samples/ch) for 600 ms.
+		for (let i = 0; i <= 120; i += 1) meter.note(frame(240), 2, i * 5);
+		const snap = meter.snapshot();
+		expect(snap.measuredRateHz).not.toBeNull();
+		expect(snap.rateValid).toBe(true);
+		expect(snap.invalidRateWindows).toBe(0);
+	});
+
+	it('names a 44.1 kHz feed labelled 48 kHz as rate-invalid', () => {
+		const meter = new StudioPcmContentMeter();
+		// 220.5 samples/ch per 5 ms ≈ 44.1 kHz.
+		for (let i = 0; i <= 120; i += 1) {
+			meter.note(frame(i % 2 === 0 ? 220 : 221), 2, i * 5);
+		}
+		const snap = meter.snapshot();
+		expect(snap.rateValid).toBe(false);
+		expect(snap.invalidRateWindows).toBeGreaterThan(0);
+		expect(isStudioPcmRateValid(44100)).toBe(false);
+		expect(isStudioPcmRateValid(48000)).toBe(true);
+		expect(isStudioPcmRateValid(null)).toBeNull();
+	});
+
+	it('a stall resets the rate verdict instead of proving the resumed feed', () => {
+		const meter = new StudioPcmContentMeter();
+		for (let i = 0; i <= 120; i += 1) meter.note(frame(240), 2, i * 5);
+		expect(meter.snapshot().rateValid).toBe(true);
+		meter.note(frame(240), 2, 600 + 5_000);
+		expect(meter.snapshot().rateValid).toBeNull();
+		expect(meter.snapshot().measuredRateHz).toBeNull();
+		// Jitter verdict also resets to unmeasured: the old
+		// episode neither proves nor condemns the resumed feed.
+		expect(meter.snapshot().jitterValid).toBeNull();
+		expect(meter.snapshot().windowCompletedAtMs).toBe(0);
+	});
+
+	it('content advance requires measured rate/jitter; silence is live, audible is separate', () => {
+		const meter = new StudioPcmContentMeter();
+		for (let i = 0; i <= 120; i += 1) meter.note(frame(240), 2, i * 5);
+		const baseline = meter.snapshot();
+		expect(baseline.rateValid).toBe(true);
+		expect(baseline.jitterValid).toBe(true);
+		expect(studioPcmContentAdvanced(baseline, meter.snapshot())).toBe(false);
+		meter.note(frame(240), 2, 605);
+		meter.note(frame(240), 2, 610);
+		expect(studioPcmContentAdvanced(baseline, meter.snapshot())).toBe(true);
+		// All-silence advance is quiet-but-live liveness;
+		// audible proof is the separate requireAudible check.
+		const silentBase = meter.snapshot();
+		meter.note(frame(240, 0), 2, 615);
+		meter.note(frame(240, 0), 2, 620);
+		expect(studioPcmContentAdvanceReason(silentBase, meter.snapshot())).toBeNull();
+		expect(studioPcmContentAdvanceReason(silentBase, meter.snapshot(), {requireAudible: true})).toBe(
+			'content-silent',
+		);
+		// Unmeasured rate/jitter never passes.
+		const fresh = new StudioPcmContentMeter();
+		fresh.note(frame(240), 2, 0);
+		const freshBase = fresh.snapshot();
+		fresh.note(frame(240), 2, 5);
+		fresh.note(frame(240), 2, 10);
+		expect(studioPcmContentAdvanceReason(freshBase, fresh.snapshot())).toBe('pcm-rate-unmeasured');
+		const bad = new StudioPcmContentMeter();
+		for (let i = 0; i <= 120; i += 1) bad.note(frame(240), 2, i * 5);
+		const badBase = bad.snapshot();
+		const nanFrame = frame(960);
+		nanFrame[0] = Number.NaN;
+		bad.note(nanFrame, 2, 620);
+		expect(bad.snapshot().nonFiniteSamples).toBe(1);
+		expect(studioPcmContentAdvanceReason(badBase, bad.snapshot())).toBe('content-invalid');
+		expect(studioPcmContentAdvanced(null, meter.snapshot())).toBe(false);
+		expect(studioPcmContentAdvanced(baseline, null)).toBe(false);
+	});
+
+	it('single jitter gap is counted evidence, not a dropped send', () => {
+		const meter = new StudioPcmContentMeter();
+		for (let i = 0; i <= 120; i += 1) meter.note(frame(240), 2, i * 5);
+		expect(meter.snapshot().jitterValid).toBe(true);
+		const baseline = meter.snapshot();
+		// 115 ms hole, then catch-up frames: counted, but one
+		// IPC stall must not invalidate the feed / drop a
+		// claimed send for a second.
+		meter.note(frame(240), 2, 715);
+		meter.note(frame(240), 2, 720);
+		expect(meter.snapshot().invalidJitterGaps).toBe(1);
+		expect(meter.snapshot().jitterValid).toBe(true);
+		expect(studioPcmContentAdvanceReason(baseline, meter.snapshot())).toBeNull();
+	});
+
+	it('single gap crossing a rate window does not read as wrong rate', () => {
+		const meter = new StudioPcmContentMeter();
+		// Valid feed up to just before the first window ends.
+		for (let i = 0; i <= 99; i += 1) meter.note(frame(240), 2, i * 5);
+		// One 120 ms IPC stall, then the queued burst lands.
+		// The gap is counted jitter evidence; neither jitter
+		// nor rate may invalidate (single-jitter no-send).
+		meter.note(frame(240), 2, 615);
+		for (let i = 0; i < 24; i += 1) meter.note(frame(240), 2, 615);
+		for (let i = 1; i <= 40; i += 1) meter.note(frame(240), 2, 615 + i * 5);
+		const snap = meter.snapshot();
+		expect(snap.invalidJitterGaps).toBe(1);
+		expect(snap.jitterValid).toBe(true);
+		expect(snap.rateValid).toBe(true);
+		expect(snap.invalidRateWindows).toBe(0);
+		// Lost-frame variant: no burst, cadence resumes after
+		// the hole. The lost stall time is forgiven in the
+		// rate denominator; the gap remains counted.
+		const lost = new StudioPcmContentMeter();
+		for (let i = 0; i <= 99; i += 1) lost.note(frame(240), 2, i * 5);
+		for (let i = 0; i <= 60; i += 1) lost.note(frame(240), 2, 615 + i * 5);
+		expect(lost.snapshot().invalidJitterGaps).toBe(1);
+		expect(lost.snapshot().jitterValid).toBe(true);
+		expect(lost.snapshot().rateValid).toBe(true);
+	});
+
+	it('sustained or severe jitter is a named failure until a clean window', () => {
+		const meter = new StudioPcmContentMeter();
+		for (let i = 0; i <= 120; i += 1) meter.note(frame(240), 2, i * 5);
+		expect(meter.snapshot().jitterValid).toBe(true);
+		const baseline = meter.snapshot();
+		// Five >50 ms gaps inside one window = sustained.
+		let atMs = 600;
+		for (let i = 0; i < 5; i += 1) {
+			atMs += 60;
+			meter.note(frame(240), 2, atMs);
+		}
+		expect(meter.snapshot().invalidJitterGaps).toBe(5);
+		expect(meter.snapshot().jitterValid).toBe(false);
+		expect(studioPcmContentAdvanceReason(baseline, meter.snapshot())).toBe('pcm-jitter-invalid');
+		// A full clean 500 ms window restores jitter validity;
+		// cumulative gap evidence is retained.
+		for (let i = 1; i <= 220; i += 1) meter.note(frame(240), 2, atMs + i * 5);
+		expect(meter.snapshot().jitterValid).toBe(true);
+		expect(meter.snapshot().invalidJitterGaps).toBe(5);
+		// One severe gap invalidates immediately.
+		const severe = new StudioPcmContentMeter();
+		for (let i = 0; i <= 120; i += 1) severe.note(frame(240), 2, i * 5);
+		severe.note(frame(240), 2, 600 + 300);
+		expect(severe.snapshot().jitterValid).toBe(false);
+		expect(severe.snapshot().invalidJitterGaps).toBe(1);
+	});
+
+	it('resetEpisode: verdict unmeasured and window contains only post-flip frames', () => {
+		const meter = new StudioPcmContentMeter();
+		for (let i = 0; i <= 120; i += 1) meter.note(frame(240), 2, i * 5);
+		expect(meter.snapshot().rateValid).toBe(true);
+		const framesBefore = meter.snapshot().frames;
+		meter.resetEpisode();
+		expect(meter.snapshot().rateValid).toBeNull();
+		expect(meter.snapshot().jitterValid).toBeNull();
+		expect(meter.snapshot().windowCompletedAtMs).toBe(0);
+		// Cumulative evidence is kept.
+		expect(meter.snapshot().frames).toBe(framesBefore);
+		// Post-flip frames at 48 kHz complete a fresh window;
+		// the flip gap itself is not charged as jitter.
+		for (let i = 0; i <= 120; i += 1) meter.note(frame(240), 2, 10_000 + i * 5);
+		expect(meter.snapshot().rateValid).toBe(true);
+		expect(meter.snapshot().jitterValid).toBe(true);
+		expect(meter.snapshot().windowCompletedAtMs).toBeGreaterThan(10_000);
+	});
+
+	it('proof current requires frames and a window after the episode start', () => {
+		const meter = new StudioPcmContentMeter();
+		for (let i = 0; i <= 120; i += 1) meter.note(frame(240), 2, 1000 + i * 5);
+		const proven = meter.snapshot();
+		expect(proven.rateValid).toBe(true);
+		expect(proven.windowCompletedAtMs).toBeGreaterThan(1000);
+		// Episode starting before the window: current.
+		expect(isStudioPcmProofCurrent(proven, 1000, 0)).toBe(true);
+		// Flip after the verdict: old PCM must not publish.
+		expect(isStudioPcmProofCurrent(proven, proven.windowCompletedAtMs + 1, proven.frames)).toBe(false);
+		// New frames after the flip but no new window yet.
+		meter.note(frame(240), 2, proven.windowCompletedAtMs + 10);
+		expect(isStudioPcmProofCurrent(meter.snapshot(), proven.windowCompletedAtMs + 1, proven.frames)).toBe(false);
+		expect(isStudioPcmProofCurrent(null, 0, 0)).toBe(false);
+	});
+});
+
+describe('AudioContext actual sampleRate proof', () => {
+	it('running 48 kHz only', () => {
+		expect(evaluateStudioAudioContextProof({state: 'running', sampleRate: 48000})).toMatchObject({
+			ok: true,
+			reason: 'context-ok',
+		});
+		expect(evaluateStudioAudioContextProof({state: 'running', sampleRate: 44100})).toMatchObject({
+			ok: false,
+			reason: 'context-sample-rate-mismatch',
+		});
+		expect(evaluateStudioAudioContextProof({state: 'suspended', sampleRate: 48000})).toMatchObject({
+			ok: false,
+			reason: 'context-not-running',
+		});
+		expect(evaluateStudioAudioContextProof({state: null, sampleRate: null})).toMatchObject({
+			ok: false,
+			reason: 'context-unknown',
+		});
+	});
+});
+
+describe('publish gate (nothing publishes before PCM proof)', () => {
+	const ok = {
+		desired: true,
+		pcmAgeMs: 10,
+		rateValid: true,
+		jitterValid: true,
+		contextState: 'running',
+		contextSampleRate: 48000,
+	};
+	it('allows only fresh valid PCM on a running 48 kHz context', () => {
+		expect(evaluateStudioPublishGate(ok)).toEqual({
+			allowed: true,
+			reason: 'publish-allowed',
+		});
+		expect(evaluateStudioPublishGate({...ok, pcmAgeMs: null}).reason).toBe('pcm-not-proven');
+		expect(evaluateStudioPublishGate({...ok, pcmAgeMs: 751}).reason).toBe('pcm-stale');
+		expect(evaluateStudioPublishGate({...ok, rateValid: false}).reason).toBe('pcm-rate-invalid');
+		expect(evaluateStudioPublishGate({...ok, rateValid: null}).reason).toBe('pcm-rate-unmeasured');
+		expect(evaluateStudioPublishGate({...ok, jitterValid: null}).reason).toBe('pcm-jitter-unmeasured');
+		expect(evaluateStudioPublishGate({...ok, jitterValid: false}).reason).toBe('pcm-jitter-invalid');
+		expect(evaluateStudioPublishGate({...ok, contextSampleRate: 44100}).reason).toBe('context-sample-rate-mismatch');
+		expect(evaluateStudioPublishGate({...ok, contextState: 'suspended'}).reason).toBe('context-not-running');
+		expect(evaluateStudioPublishGate({...ok, proofCurrent: false}).reason).toBe('pcm-proof-stale');
+		expect(evaluateStudioPublishGate({...ok, proofCurrent: true}).allowed).toBe(true);
+		expect(evaluateStudioPublishGate({...ok, desired: false}).reason).toBe('not-desired');
+		expect(evaluateStudioPublishGate({...ok, suppressed: true}).reason).toBe('suppressed');
+	});
+});
