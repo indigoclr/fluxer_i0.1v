@@ -40,6 +40,15 @@ import {runSequentialStartupImports} from '@app/app/StartupImportDiagnostics';
 // loaded first, in RestTransport's own static import order, as
 // RestTransport/<name> steps (type-only imports evaluate nothing
 // and are omitted). Keep that list in sync with RestTransport.
+//
+// 2026.1216.59 proved the @lingui/core/macro step itself was a
+// diagnostic artifact: macros are compile-time transforms, so a
+// runtime dynamic import of the macro entry never settles on
+// either architecture. That step is removed (the other 14 keep
+// their order); macro, type-only and other compile-time-only
+// imports must never become diagnostic steps, enforced by
+// StartupImportDiagnostics.test.ts. If all 14 finish and
+// RestTransport itself stops, the block is in its module body.
 console.info('[startup-stage] index-entry');
 void runSequentialStartupImports([
 	{name: 'ZodJitless', load: () => import(/* webpackMode: "eager" */ '@fluxer/schema/src/ZodJitless')},
@@ -118,10 +127,6 @@ void runSequentialStartupImports([
 	{
 		name: 'RestTransport/lingui-core',
 		load: () => import(/* webpackMode: "eager" */ '@lingui/core'),
-	},
-	{
-		name: 'RestTransport/lingui-core-macro',
-		load: () => import(/* webpackMode: "eager" */ '@lingui/core/macro'),
 	},
 	{
 		name: 'RuntimeConfigEffects/RestTransport',
