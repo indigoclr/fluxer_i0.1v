@@ -28,6 +28,11 @@ import {
 	recordStudioPcmReceipt,
 	recordStudioWorkletStats,
 } from '@app/features/voice/studio/LatencyDiagnostics';
+import {
+	evaluateStudioAudioContextProof,
+	STUDIO_PCM_SAMPLE_RATE,
+	StudioPcmContentMeter,
+} from '@app/features/voice/studio/StudioPcmContent';
 import {isStudioMixerUiVisible} from '@app/features/voice/studio/StudioSendPolicy';
 import {resolveStoredOutputSinkId, routeOutputToSink} from '@app/features/voice/utils/OutputSinkRouting';
 import {boostedVoiceVolumePercentToTrackVolume} from '@app/features/voice/utils/VoiceVolumeUtils';
@@ -45,6 +50,13 @@ export const DISCORD_RECEIVE_BUS = 252;
  * severely choppy while send was smooth. 120 ms absorbs those
  * stalls; the added latency is the stability-first trade. */
 export const DISCORD_RECEIVE_JITTER_MS = 120;
+/** Standing jitter prebuffer for Master OUT local Monitor.
+ * Engine-paced 5 ms IPC frames still cross the renderer main
+ * thread: a zero-standing ring underruns on any stall past
+ * the frame phase and never rebuilds fill at realtime input
+ * rate (perpetual choppiness, same defect class as Discord
+ * receive). 40 ms absorbs main-thread/IPC stalls. */
+export const LOCAL_MONITOR_JITTER_MS = 40;
 
 /** Discord receive playback proof report to main: cumulative
  * 20 ms frames posted to the worklet sink, AudioContext state,
@@ -81,10 +93,20 @@ function reportDiscordReceivePlayback(
 				fluxerStudio?: {discordReceivePlaybackReport?: (report: unknown) => void};
 			}
 		).fluxerStudio;
+		const receive = busState(DISCORD_RECEIVE_BUS);
+		const content = receive.meter.snapshot();
 		api?.discordReceivePlaybackReport?.({
 			frames: discordReceiveSinkFrames,
 			contextState,
 			error,
+			contextSampleRate:
+				receive.player?.context.sampleRate ?? receive.lastContextSampleRate,
+			pcmRateHz: content.measuredRateHz,
+			pcmRateValid: content.rateValid,
+			pcmFrames: content.frames,
+			pcmSilentFrames: content.silentFrames,
+			pcmNonFiniteSamples: content.nonFiniteSamples,
+			startFailures: receive.startFailures,
 		});
 	} catch {
 		// Bridge absent (web): main keeps proof unproven, honestly.
@@ -150,6 +172,12 @@ interface BusPlayer {
 	player: Player | null;
 	starting: Promise<void> | null;
 	pendingFrames: Array<Float32Array>;
+	/** PCM content/rate/jitter evidence for this bus. */
+	readonly meter: StudioPcmContentMeter;
+	startFailures: number;
+	lastStartFailureAtMs: number;
+	lastContextSampleRate: number | null;
+	lastStartError: string | null;
 	/** Bumped by stopPlayer: a startPlayer still in flight when
 	 * the player is stopped (mic test suppressing Monitor, sink
 	 * switch, idle release) must not resurrect a ringing player
@@ -160,7 +188,17 @@ const busPlayers = new Map<number, BusPlayer>();
 function busState(bus: number): BusPlayer {
 	let state = busPlayers.get(bus);
 	if (state == null) {
-		state = {player: null, starting: null, pendingFrames: [], generation: 0};
+		state = {
+			player: null,
+			starting: null,
+			pendingFrames: [],
+			generation: 0,
+			meter: new StudioPcmContentMeter(),
+			startFailures: 0,
+			lastStartFailureAtMs: 0,
+			lastContextSampleRate: null,
+			lastStartError: null,
+		};
 		busPlayers.set(bus, state);
 	}
 	return state;
@@ -317,11 +355,21 @@ export interface StudioMonitorState {
 	readonly lastFrameAtMs: number;
 	readonly framesReceived: number;
 	readonly contextState: string | null;
+	/** Actual context sampleRate (48 kHz required), measured
+	 * PCM rate and content counters: 'playing' is proven
+	 * content at the right rate, not frame arrival alone. */
+	readonly contextSampleRate: number | null;
+	readonly pcmRateHz: number | null;
+	readonly silentFrames: number;
+	readonly nonFiniteSamples: number;
+	readonly startFailures: number;
 }
 
-export const STUDIO_MONITOR_FRAME_STALL_MS = 1_500;
-export const STUDIO_MONITOR_PROOF_TIMEOUT_MS = 2_500;
-export const STUDIO_MONITOR_RENDER_STALL_MS = 3_000;
+/** 750 ms frame stall = 150 missed 5 ms frames: fail named
+ * inside a second instead of holding a stale 'playing'. */
+export const STUDIO_MONITOR_FRAME_STALL_MS = 750;
+export const STUDIO_MONITOR_PROOF_TIMEOUT_MS = 2_000;
+export const STUDIO_MONITOR_RENDER_STALL_MS = 2_000;
 
 export interface StudioMonitorProofInput {
 	readonly wanted: boolean;
@@ -331,6 +379,8 @@ export interface StudioMonitorProofInput {
 	readonly renderedAgeMs: number | null;
 	readonly provingAgeMs: number;
 	readonly episodeAgeMs: number;
+	readonly contextSampleRate?: number | null;
+	readonly pcmRateValid?: boolean | null;
 }
 
 /** Pure Monitor proof decision (exported for tests). */
@@ -339,6 +389,12 @@ export function evaluateStudioMonitorProof(
 ): {mode: StudioMonitorMode; reason: string} {
 	if (!input.wanted) return {mode: 'inactive', reason: 'monitor-off'};
 	if (input.micTestActive) return {mode: 'suppressed', reason: 'mic-test-active'};
+	if (input.contextSampleRate != null && input.contextSampleRate !== STUDIO_PCM_SAMPLE_RATE) {
+		return {mode: 'failed', reason: 'monitor-context-sample-rate-mismatch'};
+	}
+	if (input.pcmRateValid === false) {
+		return {mode: 'failed', reason: 'monitor-pcm-rate-invalid'};
+	}
 	if (input.frameAgeMs != null && input.frameAgeMs > STUDIO_MONITOR_FRAME_STALL_MS) {
 		return {mode: 'stalled', reason: 'monitor-pcm-stopped'};
 	}
@@ -376,6 +432,11 @@ let monitorState: StudioMonitorState = {
 	lastFrameAtMs: 0,
 	framesReceived: 0,
 	contextState: null,
+	contextSampleRate: null,
+	pcmRateHz: null,
+	silentFrames: 0,
+	nonFiniteSamples: 0,
+	startFailures: 0,
 };
 const monitorListeners = new Set<(state: StudioMonitorState) => void>();
 let monitorWatchdog: ReturnType<typeof setInterval> | null = null;
@@ -392,7 +453,11 @@ export function onStudioMonitorChange(
 }
 
 function publishStudioMonitorProof(nowMs: number): void {
-	const contextState = busState(MASTER_OUT_BUS).player?.context.state ?? null;
+	const bus = busState(MASTER_OUT_BUS);
+	const contextState = bus.player?.context.state ?? null;
+	const contextSampleRate =
+		bus.player?.context.sampleRate ?? bus.lastContextSampleRate;
+	const content = bus.meter.snapshot();
 	const decision = evaluateStudioMonitorProof({
 		wanted: monitorWanted,
 		micTestActive: isMicTestMonitorActive(),
@@ -402,6 +467,8 @@ function publishStudioMonitorProof(nowMs: number): void {
 			monitorLastRenderedAtMs > 0 ? nowMs - monitorLastRenderedAtMs : null,
 		provingAgeMs: monitorWantedSinceMs > 0 ? nowMs - monitorWantedSinceMs : 0,
 		episodeAgeMs: monitorFirstFrameAtMs > 0 ? nowMs - monitorFirstFrameAtMs : 0,
+		contextSampleRate,
+		pcmRateValid: content.rateValid,
 	});
 	const next: StudioMonitorState = {
 		mode: decision.mode,
@@ -409,11 +476,18 @@ function publishStudioMonitorProof(nowMs: number): void {
 		lastFrameAtMs: monitorLastFrameAtMs,
 		framesReceived: monitorFramesReceived,
 		contextState,
+		contextSampleRate,
+		pcmRateHz: content.measuredRateHz,
+		silentFrames: content.silentFrames,
+		nonFiniteSamples: content.nonFiniteSamples,
+		startFailures: bus.startFailures,
 	};
 	if (
 		monitorState.mode === next.mode &&
 		monitorState.reason === next.reason &&
-		monitorState.contextState === next.contextState
+		monitorState.contextState === next.contextState &&
+		monitorState.contextSampleRate === next.contextSampleRate &&
+		monitorState.startFailures === next.startFailures
 	) {
 		monitorState = next;
 		return;
@@ -478,10 +552,25 @@ function noteMonitorFrame(nowMs: number): void {
 async function startPlayer(bus: number): Promise<void> {
 	const generation = busState(bus).generation;
 	const sinkId = await selectedOutputDeviceId();
-	const context = new AudioContext({sampleRate: 48000, latencyHint: 'interactive'});
+	const context = new AudioContext({
+		sampleRate: STUDIO_PCM_SAMPLE_RATE,
+		latencyHint: 'interactive',
+	});
+	busState(bus).lastContextSampleRate = context.sampleRate;
 	let element: HTMLAudioElement | null = null;
 	let elementDestination: MediaStreamAudioDestinationNode | null = null;
 	try {
+		if (evaluateStudioAudioContextProof({state: 'running', sampleRate: context.sampleRate}).reason === 'context-sample-rate-mismatch') {
+			// Requested 48 kHz is intent, not evidence: a
+			// device-rate context would play 48 kHz PCM at
+			// wrong speed/pitch while frames/rendered counters
+			// still advanced. Fail named (monitor proof /
+			// Discord receive report) instead of claiming
+			// playback.
+			throw new Error(
+				`AudioContext sampleRate mismatch (actual ${context.sampleRate}, required ${STUDIO_PCM_SAMPLE_RATE})`,
+			);
+		}
 		const blob = new Blob([WORKLET_SOURCE], {type: 'application/javascript'});
 		const url = URL.createObjectURL(blob);
 		await context.audioWorklet.addModule(url).finally(() => URL.revokeObjectURL(url));
@@ -489,14 +578,16 @@ async function startPlayer(bus: number): Promise<void> {
 			numberOfInputs: 0,
 			numberOfOutputs: 1,
 			outputChannelCount: [2],
-			// Discord receive is network/main/IPC-paced 20 ms chunks:
-			// the jitter prebuffer keeps the ring from underrunning
-			// at every chunk boundary and through main/renderer
-			// stalls. Local monitor is engine-paced 5 ms frames and
-			// keeps the low-latency default.
+			// Discord receive is network/main/IPC-paced 20 ms chunks
+			// and takes the deep prebuffer; local Monitor is
+			// engine-paced 5 ms IPC frames and takes the shallow
+			// one. Neither ring may run zero-standing: any
+			// main-thread stall past the frame phase underruns it
+			// and realtime-rate input never rebuilds the fill.
 			processorOptions: {
 				channels: 2,
-				jitterBufferMs: bus === DISCORD_RECEIVE_BUS ? DISCORD_RECEIVE_JITTER_MS : 0,
+				jitterBufferMs:
+					bus === DISCORD_RECEIVE_BUS ? DISCORD_RECEIVE_JITTER_MS : LOCAL_MONITOR_JITTER_MS,
 			},
 		});
 		const outputGain = context.createGain();
@@ -587,6 +678,7 @@ async function startPlayer(bus: number): Promise<void> {
 			await context.close().catch(() => undefined);
 			return;
 		}
+		state.lastStartError = null;
 		state.player = current;
 		for (const frame of state.pendingFrames) {
 			node.port.postMessage(frame);
@@ -606,7 +698,14 @@ async function startPlayer(bus: number): Promise<void> {
 			window.addEventListener('keydown', retry, {once: true});
 		}
 	} catch (error) {
+		const failed = busState(bus);
+		failed.startFailures += 1;
+		failed.lastStartFailureAtMs = Date.now();
+		failed.lastStartError = error instanceof Error ? error.message : String(error);
 		console.warn('[studio] local-monitor playback failed to start', error);
+		if (bus === MASTER_OUT_BUS && monitorWanted) {
+			publishStudioMonitorProof(Date.now());
+		}
 		if (bus === DISCORD_RECEIVE_BUS) {
 			// Named sink failure in Discord state, not console-only.
 			reportDiscordReceivePlayback(
@@ -666,7 +765,7 @@ export function ensureStudioLocalMonitor(): void {
 			if (
 				(!isMonitorFrame && frame.bus !== DISCORD_RECEIVE_BUS) ||
 				frame.channels !== 2 ||
-				frame.sampleRate !== 48000
+				frame.sampleRate !== STUDIO_PCM_SAMPLE_RATE
 			) {
 				return;
 			}
@@ -678,7 +777,23 @@ export function ensureStudioLocalMonitor(): void {
 				isMonitorFrame ? 'local-monitor' : undefined,
 			);
 			const state = busState(frame.bus);
+			state.meter.note(frame.samples, frame.channels);
 			if (state.player != null) {
+				// A context whose actual rate changed under us
+				// (device switch) must not keep playing at the
+				// wrong pitch: stop named, restart re-proves.
+				if (state.player.context.sampleRate !== STUDIO_PCM_SAMPLE_RATE) {
+					state.lastContextSampleRate = state.player.context.sampleRate;
+					state.startFailures += 1;
+					state.lastStartFailureAtMs = Date.now();
+					state.lastStartError = `AudioContext sampleRate mismatch (actual ${state.player.context.sampleRate}, required ${STUDIO_PCM_SAMPLE_RATE})`;
+					stopPlayer(frame.bus);
+					if (frame.bus === DISCORD_RECEIVE_BUS) {
+						reportDiscordReceivePlayback(null, state.lastStartError, true);
+					}
+					if (isMonitorFrame) publishStudioMonitorProof(Date.now());
+					return;
+				}
 				// A context suspended by autoplay policy must not
 				// stay silent forever: retry resume on live frames
 				// (Discord receive arrives outside any gesture).
@@ -696,7 +811,12 @@ export function ensureStudioLocalMonitor(): void {
 			// (bounded standing latency, same policy as the bridge).
 			state.pendingFrames.push(frame.samples);
 			if (state.pendingFrames.length > 12) state.pendingFrames = state.pendingFrames.slice(-12);
-			if (state.starting == null) {
+			// Start-failure backoff: a wrong-rate/dead context
+			// must not be recreated on every 5/20 ms frame.
+			if (
+				state.starting == null &&
+				Date.now() - state.lastStartFailureAtMs >= 5_000
+			) {
 				state.starting = startPlayer(frame.bus).finally(() => {
 					state.starting = null;
 				});
