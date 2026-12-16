@@ -4,7 +4,10 @@
 // first, in the static import order below, as RestTransport/<name>
 // sequential eager steps (Windows arm64 synchronous evaluation
 // block, 2026.1216.58). Keep that list in sync with the value
-// imports here; type-only imports evaluate nothing and are omitted.
+// imports here; type-only imports evaluate nothing and are omitted,
+// and the @lingui/core/macro import is a compile-time transform
+// whose runtime dynamic import never settles (2026.1216.59, both
+// architectures), so it must never become a diagnostic step.
 
 import {accountRestrictionFromBody} from '@app/features/auth/state/AccountRestriction';
 import {isDesktopLocalAppDocument, isDesktopLocalAppOrigin} from '@app/features/platform/DesktopLocalAppRuntime';
