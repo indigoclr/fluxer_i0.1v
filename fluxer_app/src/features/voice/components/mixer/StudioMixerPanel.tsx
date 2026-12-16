@@ -1719,9 +1719,9 @@ function StudioMixerPanel() {
 							}
 								title={
 									designated == null
-										? '音声共有: クリックで共有するアウトプットを指定してください（画面共有・画面なし）'
+										? '音声共有: クリックで共有するアウトプットを指定してください（画面共有・黒画面）'
 										: designatedShareability.shareable
-											? `音声共有を開始／停止: ${designated.name} を画面共有（画面なし）で直接共有（ルーティング・マスター・PTT経由なし）`
+											? `音声共有を開始／停止: ${designated.name} を画面共有（黒画面）で直接共有（ルーティング・マスター・PTT経由なし）`
 											: `音声共有: 指定（${designated.name}）は共有できません（未指定扱い）: ${designatedShareability.reason}`
 								}
 								onClick={() => {
