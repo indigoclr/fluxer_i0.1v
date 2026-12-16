@@ -1,13 +1,23 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import {
-	masterSenderProofAdvanced,
+	evaluateStudioSenderProof,
+	studioSenderProofAudible,
 	startStudioPcmBridge,
+	studioShareDesignationKey,
 	type StudioBridgeHandle,
 	type StudioBridgeSettings,
+	type StudioBridgePublishCounters,
 	type StudioMasterSenderProof,
+	type StudioWorkletProofCounters,
 } from '@app/features/voice/studio/StudioPcmBridge';
-import {onStudioVoiceGateAckChange} from '@app/features/voice/engine/StudioVoiceGate';
+import {
+	applyStudioVoiceGateAckSnapshot,
+	getStudioVoiceGateAckState,
+	onStudioVoiceGateAckChange,
+	onStudioVoiceGateDesiredChange,
+	retryStudioVoiceGateAck,
+} from '@app/features/voice/engine/StudioVoiceGate';
 import {ensureFixedTrackInputVolumeMigrated} from '@app/features/voice/studio/FixedInputVolume';
 import {
 	getStandardMicSyncState,
@@ -15,11 +25,7 @@ import {
 	verifyStandardMicSync,
 } from '@app/features/voice/studio/MicDeviceSync';
 import {ensureStudioLocalMonitor} from '@app/features/voice/studio/StudioLocalMonitor';
-import {
-	resolveStudioSendMode,
-	VOICE_SEND_GATE,
-	type StudioSendMode,
-} from '@app/features/voice/studio/StudioSendPolicy';
+import {resolveStudioSendMode, VOICE_SEND_GATE, type StudioSendMode} from '@app/features/voice/studio/StudioSendPolicy';
 import type {LocalParticipant} from 'livekit-client';
 
 /**
@@ -100,47 +106,254 @@ export function notifyStudioEncodeOverload(overload: boolean): void {
 	}
 }
 
-/** Report real screen-share publish state (source 'screen'). */
+export interface StudioScreenShareIdentity {
+	readonly inputKind: string;
+	readonly inputGroup?: string | null;
+	readonly deviceId?: string | null;
+	readonly targetProcessId?: number | null;
+	readonly targetProcessName?: string | null;
+	readonly channelPairStart?: number | null;
+}
+
+export interface StudioScreenShareIntent {
+	readonly liveSharing: boolean;
+	readonly screenShareAudioDirect: boolean;
+	readonly screenShareAudioOutput: StudioScreenShareIdentity | null;
+}
+
+export interface StudioScreenShareReportAck {
+	readonly ok: boolean;
+	readonly engineAcked: boolean;
+	readonly error: string | null;
+	/** Main seq echoed by the engine ack (null on web). */
+	readonly seq: number | null;
+	readonly echo: StudioScreenShareIntent | null;
+}
+
+export interface StudioScreenShareReportState {
+	readonly intent: StudioScreenShareIntent | null;
+	readonly lastAckSeq: number | null;
+	readonly lastFailure: string | null;
+	readonly counters: {
+		readonly attempts: number;
+		readonly successes: number;
+		readonly failures: number;
+		readonly deadlineExpirations: number;
+		readonly echoMismatches: number;
+		readonly periodicReports: number;
+	};
+}
+
+const UNKNOWN_SCREEN_IDENTITY: StudioScreenShareIdentity = {
+	inputKind: 'unknown-system-audio',
+	inputGroup: null,
+	deviceId: null,
+	targetProcessId: null,
+	targetProcessName: null,
+	channelPairStart: null,
+};
+
+/**
+ * Single owner of the screen-share suppression report in
+ * the renderer. Every start/stop/restore/teardown/
+ * disconnect report goes through here: intent is sent to
+ * main, main binds it to this window under a lease, the
+ * engine acks applying the complete tuple with the main
+ * seq, and only then may a direct track publish. Failures
+ * are named, counted and kept in state (never swallowed);
+ * while live, the intent is re-reported periodically to
+ * renew the main lease.
+ */
+let screenIntent: StudioScreenShareIntent | null = null;
+let screenReportSeq = 0;
+let screenLastAckSeq: number | null = null;
+let screenLastFailure: string | null = null;
+let screenReportInFlight = false;
+let screenPeriodicTimer: ReturnType<typeof setInterval> | null = null;
+const screenCounters = {
+	attempts: 0,
+	successes: 0,
+	failures: 0,
+	deadlineExpirations: 0,
+	echoMismatches: 0,
+	periodicReports: 0,
+};
+let screenReportQueue: Promise<unknown> = Promise.resolve();
+
+export function getStudioScreenShareReportState(): StudioScreenShareReportState {
+	return {
+		intent: screenIntent,
+		lastAckSeq: screenLastAckSeq,
+		lastFailure: screenLastFailure,
+		counters: {...screenCounters},
+	};
+}
+
+function normalizeScreenIntent(
+	active: boolean,
+	audioDirect: boolean,
+	audioOutput?: StudioScreenShareIdentity | null,
+): StudioScreenShareIntent {
+	return {
+		liveSharing: active,
+		screenShareAudioDirect: active && audioDirect,
+		// Same-output identity: only the mixer input
+		// capturing this output is suppressed. A live
+		// direct share with unknown identity is
+		// unknown-system (render/process suppressed),
+		// never absent: doubling is worse.
+		screenShareAudioOutput:
+			active && audioDirect ? (audioOutput ?? UNKNOWN_SCREEN_IDENTITY) : null,
+	};
+}
+
+function screenIdentityMatches(
+	desired: StudioScreenShareIdentity | null,
+	echo: StudioScreenShareIdentity | null,
+): boolean {
+	if (desired == null || echo == null) return desired == null && echo == null;
+	return (
+		desired.inputKind === echo.inputKind &&
+		(desired.inputGroup ?? null) === (echo.inputGroup ?? null) &&
+		(desired.deviceId ?? null) === (echo.deviceId ?? null) &&
+		(desired.targetProcessId ?? null) === (echo.targetProcessId ?? null) &&
+		(desired.targetProcessName ?? null) === (echo.targetProcessName ?? null) &&
+		(desired.channelPairStart ?? null) === (echo.channelPairStart ?? null)
+	);
+}
+
+async function sendScreenIntentOnce(
+	intent: StudioScreenShareIntent,
+	deadlineMs: number,
+): Promise<StudioScreenShareReportAck> {
+	screenCounters.attempts += 1;
+	screenReportSeq += 1;
+	const fail = (error: string): StudioScreenShareReportAck => {
+		screenCounters.failures += 1;
+		screenLastFailure = error;
+		console.warn(`[studio] screen suppression report failed: ${error}`);
+		return {ok: false, engineAcked: false, error, seq: null, echo: null};
+	};
+	let api: StudioActivityGlobal | undefined;
+	try {
+		api = (window as unknown as {fluxerStudio?: StudioActivityGlobal}).fluxerStudio;
+	} catch {
+		api = undefined;
+	}
+	if (api?.updateActivity == null) {
+		// Web: no studio engine / Master OUT exists, so no
+		// suppression hop to prove.
+		screenCounters.successes += 1;
+		screenLastFailure = null;
+		return {ok: true, engineAcked: false, error: null, seq: null, echo: intent};
+	}
+	screenReportInFlight = true;
+	try {
+		const reply = await Promise.race([
+			api.updateActivity({
+				...intent,
+				screenReportSeq,
+				source: 'screen',
+			}),
+			new Promise<never>((_resolve, reject) => {
+				setTimeout(
+					() => reject(new Error('screen-suppression-ack-deadline')),
+					deadlineMs,
+				);
+			}),
+		]);
+		const ack = (reply as {screenAck?: Record<string, unknown>} | null)?.screenAck;
+		if (ack == null || typeof ack.seq !== 'number') {
+			screenCounters.echoMismatches += 1;
+			return fail('screen-suppression-ack-missing-echo');
+		}
+		const echo: StudioScreenShareIntent = {
+			liveSharing: ack.liveSharing === true,
+			screenShareAudioDirect: ack.screenShareAudioDirect === true,
+			screenShareAudioOutput:
+				(ack.screenShareAudioOutput as StudioScreenShareIdentity | null) ?? null,
+		};
+		if (
+			echo.liveSharing !== intent.liveSharing ||
+			echo.screenShareAudioDirect !== intent.screenShareAudioDirect ||
+			!screenIdentityMatches(intent.screenShareAudioOutput, echo.screenShareAudioOutput)
+		) {
+			screenCounters.echoMismatches += 1;
+			return fail('screen-suppression-ack-echo-mismatch');
+		}
+		if (ack.ok !== true) {
+			return fail(
+				typeof ack.error === 'string'
+					? ack.error
+					: 'screen-suppression-ack-failed',
+			);
+		}
+		screenCounters.successes += 1;
+		screenLastAckSeq = ack.seq;
+		screenLastFailure = null;
+		return {
+			ok: true,
+			engineAcked: ack.engineAcked === true,
+			error: null,
+			seq: ack.seq,
+			echo,
+		};
+	} catch (error) {
+		const message = error instanceof Error ? error.message : String(error);
+		if (message === 'screen-suppression-ack-deadline') {
+			screenCounters.deadlineExpirations += 1;
+		}
+		return fail(message);
+	} finally {
+		screenReportInFlight = false;
+	}
+}
+
+function armScreenPeriodicReport(): void {
+	if (screenPeriodicTimer != null) return;
+	screenPeriodicTimer = setInterval(() => {
+		if (screenIntent?.liveSharing !== true || screenReportInFlight) return;
+		screenCounters.periodicReports += 1;
+		void sendScreenIntentOnce(screenIntent, 2_500);
+	}, 1_000);
+}
+
+/**
+ * Report a screen-share suppression intent and wait for the
+ * engine-applied ack (complete echo + main seq) within the
+ * deadline. Serialized through the single owner queue so
+ * start/stop/restore/teardown reports cannot interleave.
+ */
+export function reportStudioScreenShareIntent(
+	active: boolean,
+	audioDirect = false,
+	audioOutput?: StudioScreenShareIdentity | null,
+	deadlineMs = 2_500,
+): Promise<StudioScreenShareReportAck> {
+	const intent = normalizeScreenIntent(active, audioDirect, audioOutput);
+	screenIntent = intent;
+	if (intent.liveSharing) armScreenPeriodicReport();
+	const run = screenReportQueue.then(() => sendScreenIntentOnce(intent, deadlineMs));
+	screenReportQueue = run.catch(() => undefined);
+	return run;
+}
+
+/** Clear the screen intent through the owner (disconnect /
+ * teardown finally paths). */
+export function clearStudioScreenShareReport(
+	deadlineMs = 2_500,
+): Promise<StudioScreenShareReportAck> {
+	return reportStudioScreenShareIntent(false, false, null, deadlineMs);
+}
+
+/** Fire-and-forget wrapper for legacy callers: still the
+ * single owner, failures named + counted in state. */
 export function notifyStudioScreenShareActive(
 	active: boolean,
 	audioDirect = false,
-	audioOutput?: {
-		inputKind: string;
-		inputGroup?: string | null;
-		deviceId?: string | null;
-		targetProcessId?: number | null;
-		targetProcessName?: string | null;
-		channelPairStart?: number | null;
-	} | null,
+	audioOutput?: StudioScreenShareIdentity | null,
 ): void {
-	try {
-		const api = (window as unknown as {fluxerStudio?: StudioActivityGlobal}).fluxerStudio;
-		void api
-			?.updateActivity?.({
-				liveSharing: active,
-				screenShareAudioDirect: active && audioDirect,
-				// Same-output identity: only the mixer input
-				// capturing this output is suppressed. A live
-				// direct share with unknown identity is
-				// unknown-system (render/process suppressed),
-				// never absent: doubling is worse.
-				screenShareAudioOutput:
-					active && audioDirect
-						? (audioOutput ?? {
-								inputKind: 'unknown-system-audio',
-								inputGroup: null,
-								deviceId: null,
-								targetProcessId: null,
-								targetProcessName: null,
-								channelPairStart: null,
-							})
-						: null,
-				source: 'screen',
-			})
-			.catch(() => undefined);
-	} catch {
-		// Desktop bridge absent (web).
-	}
+	void reportStudioScreenShareIntent(active, audioDirect, audioOutput);
 }
 
 let participant: LocalParticipant | null = null;
@@ -149,32 +362,286 @@ let handleKey: string | null = null;
 let handleParticipant: LocalParticipant | null = null;
 let generation = 0;
 let unsubscribeState: (() => void) | null = null;
-// Reconciles are serialized: a stop fully completes before a start,
-// and the latest desired state always wins (activity-off arriving
-// during a start stops the just-started bridge instead of leaking it).
-let reconcileChain: Promise<void> = Promise.resolve();
+// Reconciles are serialized AND coalesced by one owner: at
+// most one reconcile runs and at most one more is pending,
+// always against the latest desired state. The previous
+// unbounded promise chain appended a full reconcile (each
+// re-running migration/verification/start/stop timeouts)
+// per state push, so under churn the queue — and with it a
+// disconnect stop or a fail-closed flip — could lag without
+// bound behind stale work. Latest-state-wins coalescing
+// bounds the lag to one running + one pending reconcile.
+let reconcileRunning = false;
+let reconcilePending = false;
+let reconcilePendingPromise: Promise<void> | null = null;
+let reconcilePendingResolve: (() => void) | null = null;
 let latestState: StudioBridgeState | null = null;
+
+/**
+ * Reconcile-chain evidence counters. `coalesced` counts
+ * state pushes that replaced an already-pending reconcile
+ * instead of queueing behind it; `listenerTimeouts` counts
+ * voice-send callers released at their deadline;
+ * `listenerDeliveryTimeouts` counts individual listeners
+ * that missed the per-listener delivery deadline (delivery
+ * then moves on latest-wins instead of blocking every
+ * later state behind one hang); `listenerDeliveryFailures`
+ * counts listeners that threw/rejected inside the deadline;
+ * `listenerLateSettles` counts timed-out listeners that
+ * settled afterwards (discarded, never proof of delivery).
+ * Diagnostics read these through
+ * getStudioBridgeReconcileCounters / voice-send state.
+ */
+export interface StudioBridgeReconcileCounters {
+	readonly requested: number;
+	readonly coalesced: number;
+	readonly started: number;
+	readonly completed: number;
+	readonly failed: number;
+	readonly listenerTimeouts: number;
+	readonly listenerDeliveryTimeouts: number;
+	readonly listenerDeliveryFailures: number;
+	readonly listenerLateSettles: number;
+	readonly listenerCoalesced: number;
+	readonly activationCoalesced: number;
+	readonly stopFailures: number;
+	/** Reconciles abandoned at the overall deadline: the
+	 * chain moved on to the latest state instead of letting
+	 * one slow reconcile (migration/verify/update/start/
+	 * activation steps each bounded, sum unbounded)滞留
+	 * disconnect and fail-closed flips behind it. */
+	readonly deadlineExpiries: number;
+	/** Decision points where a deadline-abandoned (zombie)
+	 * reconcile reached a publish/start/stop/activation
+	 * mutation and was discarded by episode instead of
+	 * overwriting or resurrecting newer state. */
+	readonly zombieDiscards: number;
+	/** Abandoned reconciles whose promise settled after
+	 * their deadline (discarded, never counted completed). */
+	readonly zombieLateSettles: number;
+	/** Deadline expiries that drained the latest state
+	 * (pending drain, or bounded-backoff retry when the
+	 * latest state had no pending waiter). */
+	readonly deadlineDrains: number;
+	/** Reconcile callers released when the episode covering
+	 * their state completed or hit its deadline, instead
+	 * of waiting through unbounded later churn. */
+	readonly waiterReleases: number;
+	/** Orphaned handles registered for bounded stop retry
+	 * (late/superseded starts), and their stop outcomes. */
+	readonly orphanRegistrations: number;
+	readonly orphanStopAttempts: number;
+	readonly orphanStopFailures: number;
+	readonly orphanStopSuccesses: number;
+	readonly lastDurationMs: number;
+	readonly maxDurationMs: number;
+	/** Age of the currently running reconcile (滞留), 0 idle. */
+	readonly runningAgeMs: number;
+	/** Age of the pending latest-state reconcile, 0 none. */
+	readonly pendingAgeMs: number;
+	/** Orphaned bridge handles awaiting stop retry. */
+	readonly orphanedHandles: number;
+}
+
+const reconcileCounters = {
+	requested: 0,
+	coalesced: 0,
+	started: 0,
+	completed: 0,
+	failed: 0,
+	listenerTimeouts: 0,
+	listenerDeliveryTimeouts: 0,
+	listenerDeliveryFailures: 0,
+	listenerLateSettles: 0,
+	listenerCoalesced: 0,
+	activationCoalesced: 0,
+	stopFailures: 0,
+	deadlineExpiries: 0,
+	zombieDiscards: 0,
+	zombieLateSettles: 0,
+	deadlineDrains: 0,
+	waiterReleases: 0,
+	orphanRegistrations: 0,
+	orphanStopAttempts: 0,
+	orphanStopFailures: 0,
+	orphanStopSuccesses: 0,
+	lastDurationMs: 0,
+	maxDurationMs: 0,
+};
+
+let reconcileRunningSinceMs = 0;
+let reconcilePendingSinceMs = 0;
+const orphanedHandles = new Set<StudioBridgeHandle>();
+
+export function getStudioBridgeReconcileCounters(): StudioBridgeReconcileCounters {
+	const nowMs = Date.now();
+	return {
+		...reconcileCounters,
+		runningAgeMs: reconcileRunningSinceMs > 0 ? nowMs - reconcileRunningSinceMs : 0,
+		pendingAgeMs: reconcilePendingSinceMs > 0 ? nowMs - reconcilePendingSinceMs : 0,
+		orphanedHandles: orphanedHandles.size,
+	};
+}
+
+/**
+ * Master activation evidence counters. A Master claim is
+ * only ever the result of a counted proof (unmute + fresh
+ * advancing PCM + sender counters increasing); attempts that
+ * fail or are cancelled by a fail-closed condition are
+ * counted separately so diagnostics can tell "never tried",
+ * "tried and unproven" and "cancelled while proving" apart.
+ */
+export interface StudioMasterActivationCounters {
+	readonly attempts: number;
+	readonly proofs: number;
+	readonly failures: number;
+	readonly aborts: number;
+	readonly lastProofAtMs: number | null;
+	/** Sender probes (getStats) that never settled inside
+	 * STUDIO_SENDER_PROBE_TIMEOUT_MS and were discarded.
+	 * A hung probe must never disable a fail-closed
+	 * deadline; this counter is the evidence it happened. */
+	readonly probeTimeouts: number;
+	/** Sender probes that rejected/threw (not timeout):
+	 * counted and named, never silently read as no-proof. */
+	readonly probeFailures: number;
+	readonly lastProbeFailureReason: string | null;
+}
 
 export interface StudioVoiceSendState {
 	readonly mode: StudioSendMode;
 	readonly reason: string;
+	/** When this snapshot was published/refreshed; null =
+	 * never published. Diagnostics show its age so a frozen
+	 * claim cannot pose as current. */
+	readonly publishedAtMs?: number | null;
 	/** LiveKit sender proof counters at last proof (Master
 	 * claim requires these to have increased; 0/unreadable is
 	 * never claimed as sending). Diagnostics only. */
 	readonly senderBytesSent?: number | null;
 	readonly senderPacketsSent?: number | null;
 	readonly senderProofAtMs?: number | null;
+	readonly activationCounters?: StudioMasterActivationCounters;
+	/** Master PCM content evidence at last publish. */
+	readonly pcmFrames?: number;
+	readonly pcmRateHz?: number | null;
+	readonly pcmSilentFrames?: number;
+	readonly pcmNonSilentFrames?: number;
+	readonly workletDrawnFrames?: number | null;
+	readonly workletDrawnNonSilentFrames?: number | null;
+	readonly workletUnderrunFrames?: number | null;
+	readonly workletProcessFrames?: number | null;
+	readonly pcmNonFiniteSamples?: number;
+	/** Jitter/rate evidence, refreshed on the watchdog tick
+	 * while claimed (not only at publish transitions), so
+	 * counted gaps actually reach external diagnostics/UI
+	 * instead of dying inside the bridge meter. */
+	readonly pcmRateValid?: boolean | null;
+	readonly pcmJitterValid?: boolean | null;
+	readonly pcmInvalidJitterGaps?: number;
+	readonly pcmGapsOver50Ms?: number;
+	readonly pcmMaxGapMs?: number;
+	readonly pcmLastGapMs?: number;
+	readonly gateOpenProofCounters?: StudioGateOpenProofCounters;
+	readonly contextSampleRate?: number | null;
+	readonly publishCounters?: StudioBridgePublishCounters | null;
+	/** Reconcile-chain evidence (coalescing/deadlines). */
+	readonly reconcileCounters?: StudioBridgeReconcileCounters;
 }
 
-let voiceSendState: StudioVoiceSendState = {mode: 'inactive', reason: 'not-connected'};
+let voiceSendState: StudioVoiceSendState = {mode: 'inactive', reason: 'not-connected', publishedAtMs: null};
 /** Engine PCM arrived for the current handle: Master can send. */
 let masterReady = false;
+const activationCounters = {
+	attempts: 0,
+	proofs: 0,
+	failures: 0,
+	aborts: 0,
+	lastProofAtMs: null as number | null,
+	probeTimeouts: 0,
+	probeFailures: 0,
+	lastProbeFailureReason: null as string | null,
+};
+
+export function getStudioMasterActivationCounters(): StudioMasterActivationCounters {
+	return {...activationCounters};
+}
+
+/** Gate-open audible re-proof evidence: a claim proven
+ * silent behind a closed gate must re-prove DRAWN
+ * non-silent content after the gate opens. */
+export interface StudioGateOpenProofCounters {
+	readonly proofs: number;
+	readonly failures: number;
+	readonly lastFailureReason: string | null;
+	/** Gate-open episodes proven quiet-but-live (PCM and
+	 * drawn frames advancing, content silent): the claim
+	 * stands, audible proof stays pending for speech. */
+	readonly quietAlive: number;
+	/** Desired-gate close/open transitions observed
+	 * synchronously (PTT taps shorter than the watchdog
+	 * tick included), split by direction. */
+	readonly churnTransitions: number;
+	readonly gateCloses: number;
+	readonly gateOpens: number;
+	/** Gate-open re-proof episodes started on an open
+	 * transition (immediate evaluation or activation). */
+	readonly reproofAttempts: number;
+	/** Accumulated gate-open mismatch time (ms) toward
+	 * the re-proof deadline, preserved across close/open
+	 * churn; quiet-but-live does not add to it. */
+	readonly accumulatedOpenMismatchMs: number;
+	/** Total desired-gate open time (ms) observed. */
+	readonly totalOpenMs: number;
+	/** Most recent gate-open mismatch hop, if any. */
+	readonly lastMismatchReason?: StudioGateOpenProofReason | null;
+}
+
+const gateOpenProofCounters = {
+	proofs: 0,
+	failures: 0,
+	lastFailureReason: null as string | null,
+	quietAlive: 0,
+	churnTransitions: 0,
+	gateCloses: 0,
+	gateOpens: 0,
+	reproofAttempts: 0,
+};
+
+export function getStudioMasterGateOpenProofCounters(): StudioGateOpenProofCounters {
+	const nowMs = Date.now();
+	return {
+		...gateOpenProofCounters,
+		accumulatedOpenMismatchMs:
+			masterGateOpenAccumulatedMs +
+			(masterGateMismatchSinceMs != null ? Math.max(0, nowMs - masterGateMismatchSinceMs) : 0),
+		totalOpenMs:
+			masterGateTotalOpenMs +
+			(masterGateOpenSinceMs != null ? Math.max(0, nowMs - masterGateOpenSinceMs) : 0),
+		lastMismatchReason: masterGateLastMismatchReason,
+	};
+}
+
+/**
+ * Activation epoch: bumped by every fail-closed cancellation
+ * (gate ack failure, fixed-input failure, unresolved sync,
+ * PCM stall, participant change, disconnect, bridge restart
+ * or retirement). An activation whose epoch no longer
+ * matches must never claim Master, latch a sender failure,
+ * or overwrite the explicit no-send reason that cancelled
+ * it — its unmute/proof may still be in flight, but the
+ * cancellation already disabled the track and published
+ * the named reason synchronously.
+ */
+let activationEpoch = 0;
+/** Handle being stopped/retired: never (re)activated, even
+ * if its stop failed and it stays registered for retry. */
+let retiredHandle: StudioBridgeHandle | null = null;
 /** Why Master is not the send (shown with unavailable). */
 let unavailableReason = 'not-connected';
 const voiceSendListeners = new Set<(state: StudioVoiceSendState) => Promise<void> | void>();
 let startRetryTimer: ReturnType<typeof setTimeout> | null = null;
 let startRetryAttempts = 0;
-const START_RETRY_MAX_ATTEMPTS = 5;
 
 function clearStartRetry(): void {
 	if (startRetryTimer != null) clearTimeout(startRetryTimer);
@@ -189,10 +656,40 @@ export function studioBridgeRetryDelayMs(attempt: number): number {
 /** Bridge start/stop upper bounds: a hang must surface as
  * explicit unavailable and release the reconcile chain, never
  * leave a rejoined call silently muted with no indication. */
-export const STUDIO_BRIDGE_START_TIMEOUT_MS = 10_000;
+export const STUDIO_BRIDGE_START_TIMEOUT_MS = 7_000;
+export const STUDIO_BRIDGE_VERIFY_TIMEOUT_MS = 3_000;
 export const STUDIO_BRIDGE_STOP_TIMEOUT_MS = 5_000;
 export const STUDIO_BRIDGE_GET_STATE_TIMEOUT_MS = 5_000;
 export const STUDIO_BRIDGE_SEND_ACTIVE_TIMEOUT_MS = 5_000;
+/** Per-track flip bound: unpublish + publish are each
+ * bounded inside the bridge (2.5 s); the caller bound
+ * covers both plus queueing behind a prior flip. */
+export const STUDIO_BRIDGE_UPDATE_SETTINGS_TIMEOUT_MS = 9_000;
+/** Overall reconcile deadline. Each step is bounded, but
+ * their sum was not: migration + verify + flip + start +
+ * activation could滞留 the latest state (disconnect,
+ * fail-closed flip) for tens of seconds. At the deadline
+ * the chain abandons the stale reconcile (its late
+ * results are episode-guarded) and drains the latest. */
+export const STUDIO_RECONCILE_DEADLINE_MS = 10_000;
+/** Voice-send listener delivery deadline for the CALLER.
+ * The media-adapter listener awaits LiveKit publish/
+ * unpublish with no bound of its own; awaiting it inline
+ * let one hung listener stall the reconcile chain,
+ * activation and disconnect indefinitely. The caller is
+ * released at this deadline and activation treats a missed
+ * delivery as named fail-closed no-send instead of
+ * claiming Master behind an unproven standard-mic removal. */
+export const STUDIO_VOICE_SEND_LISTENER_TIMEOUT_MS = 2_000;
+/** Per-listener DELIVERY deadline, shorter than the caller
+ * deadline so the delivery verdict lands first. Delivery
+ * itself was previously unbounded: one hung listener
+ * blocked every later state (fail-closed, disconnect,
+ * recovery) behind it forever, latest-wins coalescing
+ * only bounding the queue, not the wait. Now each listener
+ * gets this bound, delivery moves on to the latest pending
+ * state, and a late settle is counted and discarded. */
+export const STUDIO_VOICE_SEND_LISTENER_DELIVERY_TIMEOUT_MS = 1_500;
 /** Consecutive Master unmute failures at which the retry
  * backoff reaches its cap. Retries do NOT stop there: the
  * watchdog keeps retrying at the capped interval, so a
@@ -246,6 +743,48 @@ export async function withStudioBridgeTimeout<T>(
 	}
 }
 
+/** One sender probe (RTCRtpSender.getStats) must settle
+ * inside this bound. 500 ms is well under the 2 s proof
+ * deadline and the 1.5 s stall deadline, so a hung probe
+ * is discarded and counted instead of disabling every
+ * fail-closed deadline that was evaluated after its await
+ * (proof loop, claimed-Master stall check, share proof). */
+export const STUDIO_SENDER_PROBE_TIMEOUT_MS = 500;
+
+/**
+ * Probe a sender with a hard deadline. Timeout or failure
+ * yields null (no proof — never success); a late settle is
+ * discarded by the race and can never overwrite newer
+ * proof state. Callers keep their own deadlines: the proof
+ * loop passes its remaining budget so the whole proof is
+ * bounded by STUDIO_SENDER_PROOF_TIMEOUT_MS even when
+ * every probe hangs.
+ */
+async function probeSenderBounded(
+	probe: () => Promise<StudioMasterSenderProof>,
+	timeoutMs: number,
+	counters: {probeTimeouts: number; probeFailures: number; lastProbeFailureReason: string | null},
+): Promise<StudioMasterSenderProof | null> {
+	try {
+		return await withStudioBridgeTimeout(probe(), Math.max(1, timeoutMs), 'sender-probe');
+	} catch (error) {
+		if (error instanceof Error && error.message.includes('timed out')) {
+			counters.probeTimeouts += 1;
+			counters.lastProbeFailureReason = 'sender-probe-timeout';
+		} else {
+			// A rejecting probe is evidence, not absence of
+			// evidence: count and name it so diagnostics and
+			// the proof deadline can tell a broken stats path
+			// from a merely silent sender.
+			counters.probeFailures += 1;
+			counters.lastProbeFailureReason =
+				error instanceof Error ? `sender-probe-failed: ${error.message}` : 'sender-probe-failed';
+			console.warn('[studio] sender probe failed', error);
+		}
+		return null;
+	}
+}
+
 export function isStudioVoiceSendActive(): boolean {
 	return voiceSendState.mode === 'master';
 }
@@ -259,9 +798,7 @@ export function getStudioVoiceSendState(): StudioVoiceSendState {
 }
 
 /** Media adapter registers here to enable/remove the standard mic. */
-export function onStudioVoiceSendChange(
-	listener: (state: StudioVoiceSendState) => Promise<void> | void,
-): () => void {
+export function onStudioVoiceSendChange(listener: (state: StudioVoiceSendState) => Promise<void> | void): () => void {
 	voiceSendListeners.add(listener);
 	return () => voiceSendListeners.delete(listener);
 }
@@ -275,25 +812,51 @@ export function onStudioVoiceSendChange(
  * suppressing the share is its own named state (not failure,
  * not sharing). Master proof never substitutes for this.
  */
-export type StudioShareDirectMode =
-	| 'inactive'
-	| 'proving'
-	| 'proven'
-	| 'failed'
-	| 'suppressed';
+export type StudioShareDirectMode = 'inactive' | 'proving' | 'proven' | 'failed' | 'suppressed';
 
 export interface StudioShareDirectState {
 	readonly mode: StudioShareDirectMode;
 	readonly reason: string;
+	/** When this snapshot was published/refreshed; null =
+	 * never published (see StudioVoiceSendState). */
+	readonly publishedAtMs?: number | null;
 	readonly senderBytesSent: number | null;
 	readonly senderPacketsSent: number | null;
 	readonly proofAtMs: number | null;
 	readonly pcmFrames: number;
+	/** Activation evidence counters (attempts/proofs/
+	 * failures/aborts), same contract as Master. */
+	readonly activationCounters?: StudioMasterActivationCounters;
+	/** Measured bus-2 PCM rate / actual context rate. */
+	readonly pcmRateHz?: number | null;
+	readonly contextSampleRate?: number | null;
+	readonly pcmSilentFrames?: number;
+	readonly pcmNonSilentFrames?: number;
+	readonly pcmNonFiniteSamples?: number;
+	/** Bus-2 jitter/rate + worklet evidence (external). */
+	readonly pcmRateValid?: boolean | null;
+	readonly pcmJitterValid?: boolean | null;
+	readonly pcmInvalidJitterGaps?: number;
+	readonly pcmGapsOver50Ms?: number;
+	readonly pcmMaxGapMs?: number;
+	readonly pcmLastGapMs?: number;
+	readonly workletDrawnFrames?: number | null;
+	readonly workletDrawnNonSilentFrames?: number | null;
+	readonly workletUnderrunFrames?: number | null;
+	readonly workletProcessFrames?: number | null;
+	/** Reconcile stagnation + publish deadline evidence,
+	 * same counters as the Master voice-send state. */
+	readonly reconcileCounters?: StudioBridgeReconcileCounters;
+	readonly publishCounters?: StudioBridgePublishCounters | null;
 }
 
-export const STUDIO_SHARE_PROOF_TIMEOUT_MS = 4_000;
-export const STUDIO_SHARE_PCM_STALL_MS = 2_500;
-export const STUDIO_SHARE_SENDER_STALL_MS = 6_000;
+export const STUDIO_SHARE_PROOF_TIMEOUT_MS = 2_500;
+/** PCM/sender fail-closed deadlines: 5 ms PCM frames and
+ * 20 ms packets make multi-second stalls proof of a dead
+ * path, not jitter. 750 ms PCM / 1.5 s sender bounds the
+ * claimed-but-silent window to about a second. */
+export const STUDIO_SHARE_PCM_STALL_MS = 750;
+export const STUDIO_SHARE_SENDER_STALL_MS = 1_500;
 
 export interface StudioShareDirectProofInput {
 	/** Designated + enabled + a live send surface. */
@@ -307,12 +870,28 @@ export interface StudioShareDirectProofInput {
 	readonly senderAdvancedAgeMs: number | null;
 	/** How long this wanted episode has been proving. */
 	readonly provingAgeMs: number;
+	/** Named sender abnormality (missing/muted/ended/context
+	 * wrong-rate or suspended): immediate failure, never a
+	 * stall-deadline wait while claiming sharing. */
+	readonly senderAbnormalReason?: string | null;
+	/** Measured PCM rate verdict; false = proven wrong rate. */
+	readonly pcmRateValid?: boolean | null;
+	/** Measured PCM jitter verdict; false = sustained/severe
+	 * jitter (named share-pcm-jitter-invalid failure). A
+	 * single counted >50 ms gap never flips this. */
+	readonly pcmJitterValid?: boolean | null;
+	/** Last sender content-proof failure reason (silent /
+	 * worklet-not-drawing / unmeasured), named at deadline. */
+	readonly contentProofReason?: string | null;
+	/** Actual bridge context sampleRate; non-48k = wrong pitch. */
+	readonly contextSampleRate?: number | null;
 }
 
 /** Pure share-proof decision (exported for tests). */
-export function evaluateStudioShareDirectProof(
-	input: StudioShareDirectProofInput,
-): {mode: StudioShareDirectMode; reason: string} {
+export function evaluateStudioShareDirectProof(input: StudioShareDirectProofInput): {
+	mode: StudioShareDirectMode;
+	reason: string;
+} {
 	if (!input.wanted) return {mode: 'inactive', reason: 'not-wanted'};
 	if (input.screenShareDirect) {
 		if (!input.published) {
@@ -321,6 +900,18 @@ export function evaluateStudioShareDirectProof(
 		return input.provingAgeMs > STUDIO_SHARE_PROOF_TIMEOUT_MS
 			? {mode: 'failed', reason: 'share-suppression-unproven'}
 			: {mode: 'proving', reason: 'share-suppression-pending'};
+	}
+	if (input.contextSampleRate != null && input.contextSampleRate !== 48_000) {
+		return {mode: 'failed', reason: 'share-context-sample-rate-mismatch'};
+	}
+	if (input.pcmRateValid === false) {
+		return {mode: 'failed', reason: 'share-pcm-rate-invalid'};
+	}
+	if (input.pcmJitterValid === false) {
+		return {mode: 'failed', reason: 'share-pcm-jitter-invalid'};
+	}
+	if (input.senderAbnormalReason != null) {
+		return {mode: 'failed', reason: input.senderAbnormalReason};
 	}
 	if (!input.published) {
 		return input.provingAgeMs > STUDIO_SHARE_PROOF_TIMEOUT_MS
@@ -336,9 +927,20 @@ export function evaluateStudioShareDirectProof(
 			: {mode: 'proving', reason: 'share-pcm-waiting'};
 	}
 	if (input.senderAdvancedAgeMs == null) {
-		return input.provingAgeMs > STUDIO_SHARE_PROOF_TIMEOUT_MS
-			? {mode: 'failed', reason: 'share-sender-unproven'}
-			: {mode: 'proving', reason: 'share-sender-waiting'};
+		if (input.provingAgeMs <= STUDIO_SHARE_PROOF_TIMEOUT_MS) {
+			return {mode: 'proving', reason: 'share-sender-waiting'};
+		}
+		// Name the hop that never proved (all-silence, undrawn
+		// worklet, unmeasured rate/jitter) instead of a generic
+		// sender-unproven that hides which proof failed.
+		const specific = input.contentProofReason;
+		return {
+			mode: 'failed',
+			reason:
+				specific != null && specific !== 'sender-counters-stalled' && specific !== 'sender-baseline-missing'
+					? `share-${specific}`
+					: 'share-sender-unproven',
+		};
 	}
 	if (input.senderAdvancedAgeMs > STUDIO_SHARE_SENDER_STALL_MS) {
 		return {mode: 'failed', reason: 'share-sender-stalled'};
@@ -346,13 +948,27 @@ export function evaluateStudioShareDirectProof(
 	return {mode: 'proven', reason: 'share-sender-proven'};
 }
 
+const shareActivationCounters = {
+	attempts: 0,
+	proofs: 0,
+	failures: 0,
+	aborts: 0,
+	lastProofAtMs: null as number | null,
+	probeTimeouts: 0,
+	probeFailures: 0,
+	lastProbeFailureReason: null as string | null,
+};
 let shareDirectState: StudioShareDirectState = {
 	mode: 'inactive',
 	reason: 'not-wanted',
+	publishedAtMs: null,
 	senderBytesSent: null,
 	senderPacketsSent: null,
 	proofAtMs: null,
 	pcmFrames: 0,
+	activationCounters: {...shareActivationCounters},
+	pcmRateHz: null,
+	contextSampleRate: null,
 };
 const shareDirectListeners = new Set<(state: StudioShareDirectState) => void>();
 
@@ -360,20 +976,47 @@ export function getStudioShareDirectState(): StudioShareDirectState {
 	return shareDirectState;
 }
 
-export function onStudioShareDirectChange(
-	listener: (state: StudioShareDirectState) => void,
-): () => void {
+/** Fresh share activation counters from the owner, bypassing
+ * the published share snapshot (which freezes exactly when
+ * its proof timer stalls). Diagnostics only. */
+export function getStudioShareActivationCounters(): StudioMasterActivationCounters {
+	return {...shareActivationCounters};
+}
+
+/** Fresh publish counters from the live bridge handle, or
+ * null when no handle is live. Diagnostics must not fall
+ * back to a frozen snapshot's counters once the handle is
+ * gone. A throwing accessor reads unknown, never crashes
+ * the diagnostics surface. */
+export function getStudioBridgePublishCounters(): StudioBridgePublishCounters | null {
+	try {
+		return typeof handle?.publishCounters === 'function' ? handle.publishCounters() : null;
+	} catch {
+		return null;
+	}
+}
+
+export function onStudioShareDirectChange(listener: (state: StudioShareDirectState) => void): () => void {
 	shareDirectListeners.add(listener);
 	return () => shareDirectListeners.delete(listener);
 }
 
-function setShareDirectState(next: StudioShareDirectState): void {
+function setShareDirectState(nextIn: StudioShareDirectState): void {
+	const next: StudioShareDirectState = {...nextIn, publishedAtMs: Date.now()};
 	if (
 		shareDirectState.mode === next.mode &&
 		shareDirectState.reason === next.reason &&
 		shareDirectState.senderBytesSent === next.senderBytesSent &&
-		shareDirectState.pcmFrames === next.pcmFrames
+		shareDirectState.pcmFrames === next.pcmFrames &&
+		shareDirectState.activationCounters?.attempts === next.activationCounters?.attempts &&
+		shareDirectState.activationCounters?.proofs === next.activationCounters?.proofs &&
+		shareDirectState.activationCounters?.failures === next.activationCounters?.failures &&
+		shareDirectState.activationCounters?.probeTimeouts === next.activationCounters?.probeTimeouts &&
+		shareDirectState.activationCounters?.probeFailures === next.activationCounters?.probeFailures &&
+		shareDirectState.pcmInvalidJitterGaps === next.pcmInvalidJitterGaps &&
+		shareDirectState.workletDrawnNonSilentFrames === next.workletDrawnNonSilentFrames
 	) {
+		shareDirectState = next;
 		return;
 	}
 	shareDirectState = next;
@@ -387,40 +1030,179 @@ function setShareDirectState(next: StudioShareDirectState): void {
 	}
 }
 
+/**
+ * Named sender abnormality from a proof snapshot, or null.
+ * Abnormal means the sender cannot be carrying the claimed
+ * content right now (missing/muted/ended/disabled, context
+ * suspended or wrong-rate, stats unreadable): fail closed
+ * immediately instead of waiting out a stall deadline while
+ * the UI still claims sending. `expectActive` distinguishes
+ * a claimed/proving sender (muted/disabled is abnormal)
+ * from a merely published one awaiting activation.
+ */
+export function studioSenderAbnormalReason(
+	proof: StudioMasterSenderProof | null,
+	options: {readonly expectActive: boolean; readonly prefix: 'master' | 'share'},
+): string | null {
+	if (proof == null) return null;
+	const p = options.prefix;
+	if (proof.contextSampleRate != null && proof.contextSampleRate !== 48_000) {
+		return `${p}-context-sample-rate-mismatch`;
+	}
+	if (proof.contextState != null && proof.contextState !== 'running') {
+		return `${p}-context-not-running`;
+	}
+	if (!proof.publicationPresent || !proof.senderPresent) {
+		return `${p}-sender-missing`;
+	}
+	if (proof.senderTrackState !== 'live') return `${p}-sender-track-ended`;
+	if (options.expectActive && proof.publicationMuted !== false) {
+		return `${p}-sender-muted`;
+	}
+	if (options.expectActive && proof.trackEnabled === false) {
+		return `${p}-sender-track-disabled`;
+	}
+	if (proof.content?.rateValid === false) return `${p}-pcm-rate-invalid`;
+	if (proof.content?.jitterValid === false) return `${p}-pcm-jitter-invalid`;
+	if (options.expectActive && (proof.worklet == null || proof.atMs - proof.worklet.lastReportAtMs > 750)) {
+		return `${p}-worklet-not-drawing`;
+	}
+	if (proof.error != null) return `${p}-sender-abnormal`;
+	return null;
+}
+
 let shareProofHandle: StudioBridgeHandle | null = null;
 let shareWantedSinceMs = 0;
 let shareBaselineProof: StudioMasterSenderProof | null = null;
 let shareLastProof: StudioMasterSenderProof | null = null;
 let shareLastAdvancedAtMs = 0;
 let shareProbeInFlight = false;
+/** Generation of the in-flight share probe/activation: a
+ * result settling after its deadline (or after a newer
+ * attempt started) is discarded, never applied. */
+let shareProbeGeneration = 0;
+let shareActivateGeneration = 0;
+let shareActive = false;
+let shareActivateInFlight = false;
+let shareFailureCount = 0;
+let shareRetryAtMs = 0;
+let shareProvenCounted = false;
+/** Audible (non-silent, drawn) share content proven once for
+ * this activation; afterwards quiet output is liveness, not
+ * a new audible claim. Reset on deactivate/handle change. */
+let shareAudibleProven = false;
+let shareContentProofReason: string | null = null;
+/** Designation identity the current share proof belongs to.
+ * A same-name output change is a new episode: old PCM/
+ * sender proof must not claim the new output. */
+let shareDesignationKey: string | null = null;
+
+function deactivateShareDirect(reason: string): void {
+	// Invalidate in-flight activation/probe even when not
+	// yet active: a flip/suppression/failure landing while
+	// activation was in flight used to let that activation
+	// resolve afterwards and resurrect shareActive for the
+	// old designation/episode.
+	const wasActiveOrActivating = shareActive || shareActivateInFlight;
+	shareActivateGeneration += 1;
+	shareProbeGeneration += 1;
+	shareActivateInFlight = false;
+	shareProbeInFlight = false;
+	if (!wasActiveOrActivating) return;
+	shareActive = false;
+	shareBaselineProof = null;
+	shareLastAdvancedAtMs = 0;
+	shareProvenCounted = false;
+	shareAudibleProven = false;
+	shareContentProofReason = null;
+	if (handle != null && typeof handle.setShareDirectActive === 'function') {
+		void handle.setShareDirectActive(false).catch(() => undefined);
+	}
+	console.info('[studio] direct share deactivated:', reason);
+}
 
 function publishShareDirectProof(nowMs: number): void {
 	const settings = latestState?.settings;
-	const designated =
-		settings?.audioShare?.enabled === true &&
-		(settings.audioShare.outputName?.trim() ?? '') !== '';
-	const live =
-		latestState?.activity.inCall === true || latestState?.activity.liveSharing === true;
+	const designated = settings?.audioShare?.enabled === true && (settings.audioShare.outputName?.trim() ?? '') !== '';
+	const live = latestState?.activity.inCall === true || latestState?.activity.liveSharing === true;
 	const wanted = participant != null && designated && live;
+	const suppressed = settings?.screenShareAudioDirect === true;
+	const designationKey = settings != null ? studioShareDesignationKey(settings) : null;
+	if (shareDesignationKey !== null && designationKey !== shareDesignationKey) {
+		// Designation flip (incl. same-name identity change):
+		// drop the old claim/proof and re-prove from fresh
+		// PCM; the bridge likewise unpublishes + resets its
+		// publish-proof episode for bus 2 only.
+		if (shareActive || shareActivateInFlight) {
+			shareActivationCounters.aborts += 1;
+			deactivateShareDirect('share-designation-changed');
+		}
+		shareBaselineProof = null;
+		shareLastProof = null;
+		shareLastAdvancedAtMs = 0;
+		shareAudibleProven = false;
+		shareContentProofReason = null;
+		shareProvenCounted = false;
+		shareFailureCount = 0;
+		shareRetryAtMs = 0;
+		shareWantedSinceMs = wanted ? nowMs : 0;
+	}
+	shareDesignationKey = designationKey;
 	if (handle !== shareProofHandle) {
 		shareProofHandle = handle;
 		shareBaselineProof = null;
 		shareLastProof = null;
 		shareLastAdvancedAtMs = 0;
+		shareActive = false;
+		shareAudibleProven = false;
+		shareContentProofReason = null;
+		shareFailureCount = 0;
+		shareRetryAtMs = 0;
+		shareProvenCounted = false;
 		shareWantedSinceMs = wanted ? nowMs : 0;
 	}
 	if (wanted && shareWantedSinceMs === 0) shareWantedSinceMs = nowMs;
 	if (!wanted) shareWantedSinceMs = 0;
 	const lastPcmAtMs = handle?.lastShareDirectPcmAtMs?.() ?? 0;
+	const pcmAgeMs = lastPcmAtMs > 0 ? nowMs - lastPcmAtMs : null;
+	const content = typeof handle?.shareDirectContentCounters === 'function' ? handle.shareDirectContentCounters() : null;
+	const contextSampleRate = typeof handle?.contextSampleRate === 'function' ? handle.contextSampleRate() : null;
+	const shareWorklet =
+		typeof handle?.shareDirectWorkletCounters === 'function'
+			? handle.shareDirectWorkletCounters()
+			: (shareLastProof?.worklet ?? null);
+	const published =
+		typeof handle?.shareDirectPublished === 'function'
+			? handle.shareDirectPublished()
+			: handle?.publishShareDirect === true;
+	// Abnormality only condemns an activated/proving sender;
+	// a muted unpublished share awaiting PCM is proving.
+	const abnormal =
+		shareActive && shareLastProof != null
+			? studioSenderAbnormalReason(shareLastProof, {
+					expectActive: true,
+					prefix: 'share',
+				})
+			: null;
 	const decision = evaluateStudioShareDirectProof({
 		wanted,
-		screenShareDirect: settings?.screenShareAudioDirect === true,
-		published: handle?.publishShareDirect === true,
-		pcmAgeMs: lastPcmAtMs > 0 ? nowMs - lastPcmAtMs : null,
-		senderAdvancedAgeMs:
-			shareLastAdvancedAtMs > 0 ? nowMs - shareLastAdvancedAtMs : null,
+		screenShareDirect: suppressed,
+		published,
+		pcmAgeMs,
+		senderAdvancedAgeMs: shareLastAdvancedAtMs > 0 ? nowMs - shareLastAdvancedAtMs : null,
 		provingAgeMs: shareWantedSinceMs > 0 ? nowMs - shareWantedSinceMs : 0,
+		senderAbnormalReason: abnormal,
+		pcmRateValid: content?.rateValid ?? null,
+		pcmJitterValid: content?.jitterValid ?? null,
+		contentProofReason: shareContentProofReason,
+		contextSampleRate,
 	});
+	if (decision.mode === 'proven' && !shareProvenCounted) {
+		shareProvenCounted = true;
+		shareActivationCounters.proofs += 1;
+		shareActivationCounters.lastProofAtMs = nowMs;
+		shareFailureCount = 0;
+	}
 	setShareDirectState({
 		mode: decision.mode,
 		reason: decision.reason,
@@ -428,68 +1210,458 @@ function publishShareDirectProof(nowMs: number): void {
 		senderPacketsSent: shareLastProof?.packetsSent ?? null,
 		proofAtMs: shareLastAdvancedAtMs > 0 ? shareLastAdvancedAtMs : null,
 		pcmFrames: handle?.shareDirectPcmFrames?.() ?? 0,
+		activationCounters: {...shareActivationCounters},
+		pcmRateHz: content?.measuredRateHz ?? null,
+		contextSampleRate,
+		pcmSilentFrames: content?.silentFrames ?? 0,
+		pcmNonSilentFrames: content?.nonSilentFrames ?? 0,
+		pcmNonFiniteSamples: content?.nonFiniteSamples ?? 0,
+		pcmRateValid: content?.rateValid ?? null,
+		pcmJitterValid: content?.jitterValid ?? null,
+		pcmInvalidJitterGaps: content?.invalidJitterGaps ?? 0,
+		pcmGapsOver50Ms: content?.gapsOver50Ms ?? 0,
+		pcmMaxGapMs: content?.maxGapMs ?? 0,
+		pcmLastGapMs: content?.lastGapMs ?? 0,
+		workletDrawnFrames: shareWorklet?.drawnFrames ?? null,
+		workletDrawnNonSilentFrames: shareWorklet?.drawnNonSilentFrames ?? null,
+		workletUnderrunFrames: shareWorklet?.underrunFrames ?? null,
+		workletProcessFrames: shareWorklet?.processFrames ?? null,
+		reconcileCounters: getStudioBridgeReconcileCounters(),
+		publishCounters: typeof handle?.publishCounters === 'function' ? handle.publishCounters() : null,
 	});
-	// Probe bus-2 sender counters while wanted and published.
-	// Optional-chained: a handle without the share surface
-	// simply never proves (explicit failed after deadline).
+	// An orphaned superseded handle still stopping beside
+	// this share is a double-publish risk: explicit share
+	// no-send until its bounded stop retry lands.
+	if (orphanedHandles.size > 0 && (shareActive || shareActivateInFlight)) {
+		shareActivationCounters.aborts += 1;
+		deactivateShareDirect('bridge-stop-failed');
+		setShareDirectState({
+			mode: wanted && !suppressed ? 'failed' : decision.mode,
+			reason: wanted && !suppressed ? 'bridge-stop-failed' : decision.reason,
+			senderBytesSent: shareLastProof?.bytesSent ?? null,
+			senderPacketsSent: shareLastProof?.packetsSent ?? null,
+			proofAtMs: shareLastAdvancedAtMs > 0 ? shareLastAdvancedAtMs : null,
+			pcmFrames: handle?.shareDirectPcmFrames?.() ?? 0,
+			activationCounters: {...shareActivationCounters},
+			pcmRateHz: content?.measuredRateHz ?? null,
+			contextSampleRate,
+			pcmSilentFrames: content?.silentFrames ?? 0,
+			pcmNonSilentFrames: content?.nonSilentFrames ?? 0,
+			pcmNonFiniteSamples: content?.nonFiniteSamples ?? 0,
+			pcmRateValid: content?.rateValid ?? null,
+			pcmJitterValid: content?.jitterValid ?? null,
+			pcmInvalidJitterGaps: content?.invalidJitterGaps ?? 0,
+			pcmGapsOver50Ms: content?.gapsOver50Ms ?? 0,
+			pcmMaxGapMs: content?.maxGapMs ?? 0,
+			pcmLastGapMs: content?.lastGapMs ?? 0,
+			workletDrawnFrames: shareWorklet?.drawnFrames ?? null,
+			workletDrawnNonSilentFrames: shareWorklet?.drawnNonSilentFrames ?? null,
+			workletUnderrunFrames: shareWorklet?.underrunFrames ?? null,
+		workletProcessFrames: shareWorklet?.processFrames ?? null,
+			reconcileCounters: getStudioBridgeReconcileCounters(),
+			publishCounters: typeof handle?.publishCounters === 'function' ? handle.publishCounters() : null,
+		});
+		return;
+	}
+	// Fail closed on a proven-bad share: deactivate the track
+	// now (not merely label it failed while it keeps sending
+	// silence/wrong content) and retry activation with
+	// backoff. PCM-stopped recovers as soon as frames resume.
+	if (decision.mode === 'failed' && shareActive) {
+		shareActivationCounters.failures += 1;
+		shareFailureCount += 1;
+		shareRetryAtMs =
+			nowMs + (decision.reason === 'share-pcm-stopped' ? 0 : studioSendActiveRetryDelayMs(shareFailureCount));
+		deactivateShareDirect(decision.reason);
+		shareWantedSinceMs = nowMs;
+	}
+	if (!wanted || suppressed) {
+		if (shareActive || shareActivateInFlight) {
+			shareActivationCounters.aborts += 1;
+			deactivateShareDirect(suppressed ? 'screen-share-direct-priority' : 'not-wanted');
+		}
+		return;
+	}
+	// Drive activation: publish happens inside the bridge
+	// only after bus-2 PCM proof; unmute here, claim only
+	// after sender+content counters advance (above).
 	if (
-		!wanted ||
-		settings?.screenShareAudioDirect === true ||
-		handle?.publishShareDirect !== true ||
-		shareProbeInFlight ||
-		typeof handle.probeShareDirectSender !== 'function'
+		!shareActive &&
+		!shareActivateInFlight &&
+		orphanedHandles.size === 0 &&
+		handle != null &&
+		!orphanedHandles.has(handle) &&
+		typeof handle.setShareDirectActive === 'function' &&
+		pcmAgeMs != null &&
+		pcmAgeMs <= STUDIO_SHARE_PCM_STALL_MS &&
+		content?.rateValid === true &&
+		content?.jitterValid === true &&
+		(contextSampleRate == null || contextSampleRate === 48_000) &&
+		nowMs >= shareRetryAtMs
 	) {
+		const activating = handle;
+		shareActivateInFlight = true;
+		const activateGeneration = ++shareActivateGeneration;
+		shareActivationCounters.attempts += 1;
+		// Bounded like Master unmute: a hung activation must
+		// not latch shareActivateInFlight (no retry, no
+		// deactivation) for the rest of the call.
+		void withStudioBridgeTimeout(
+			activating.setShareDirectActive(true),
+			STUDIO_BRIDGE_SEND_ACTIVE_TIMEOUT_MS,
+			'share-direct-activate',
+		)
+			.then(() => {
+				if (handle !== activating || activateGeneration !== shareActivateGeneration) return;
+				shareActive = true;
+				shareBaselineProof = null;
+				shareLastAdvancedAtMs = 0;
+				shareProvenCounted = false;
+				shareAudibleProven = false;
+				shareContentProofReason = null;
+				publishShareDirectProof(Date.now());
+			})
+			.catch((error: unknown) => {
+				if (handle !== activating || activateGeneration !== shareActivateGeneration) return;
+				shareActivationCounters.failures += 1;
+				shareFailureCount += 1;
+				shareRetryAtMs = Date.now() + studioSendActiveRetryDelayMs(shareFailureCount);
+				console.warn('[studio] direct share activation failed; explicit no-send', error);
+			})
+			.finally(() => {
+				if (activateGeneration === shareActivateGeneration) {
+					shareActivateInFlight = false;
+				}
+			});
+	}
+	// Probe bus-2 sender+content counters while active.
+	if (!shareActive || shareProbeInFlight || handle == null || typeof handle.probeShareDirectSender !== 'function') {
 		return;
 	}
 	const probing = handle;
 	shareProbeInFlight = true;
-	void probing
-		.probeShareDirectSender()
+	const probeGeneration = ++shareProbeGeneration;
+	void probeSenderBounded(
+		() => probing.probeShareDirectSender(),
+		STUDIO_SENDER_PROBE_TIMEOUT_MS,
+		shareActivationCounters,
+	)
 		.then((proof) => {
-			if (handle !== probing) return;
+			// Hung probe discarded at its deadline (counted);
+			// the periodic decision above still fails the
+			// share closed on sender-advance age, and the
+			// next tick may probe again.
+			if (proof == null || handle !== probing || probeGeneration !== shareProbeGeneration) return;
 			shareLastProof = proof;
 			if (shareBaselineProof == null) {
-				if (proof.senderPresent && proof.publicationMuted === false && proof.error == null) {
+				if (
+					proof.senderPresent &&
+					proof.publicationMuted === false &&
+					proof.error == null &&
+					proof.trackEnabled !== false &&
+					proof.worklet != null &&
+					proof.content != null
+				) {
 					shareBaselineProof = proof;
 				}
-			} else if (masterSenderProofAdvanced(shareBaselineProof, proof)) {
-				shareBaselineProof = proof;
-				shareLastAdvancedAtMs = Date.now();
+			} else {
+				const evaluation = evaluateStudioSenderProof(shareBaselineProof, proof);
+				shareContentProofReason = evaluation.advanced ? null : evaluation.reason;
+				if (evaluation.advanced) {
+					if (studioSenderProofAudible(shareBaselineProof, proof)) {
+						shareAudibleProven = true;
+					}
+					shareBaselineProof = proof;
+					shareLastAdvancedAtMs = Date.now();
+				}
 			}
 			publishShareDirectProof(Date.now());
 		})
-		.catch(() => undefined)
 		.finally(() => {
-			shareProbeInFlight = false;
+			if (probeGeneration === shareProbeGeneration) {
+				shareProbeInFlight = false;
+			}
 		});
 }
 
-async function setVoiceSendState(next: StudioVoiceSendState): Promise<void> {
-	if (voiceSendState.mode === next.mode && voiceSendState.reason === next.reason) return;
-	voiceSendState = next;
-	console.info('[studio] voice send:', next.mode, next.reason);
-	for (const listener of [...voiceSendListeners]) {
-		try {
-			await listener(next);
-		} catch (error) {
-			console.warn('[studio] voice-send listener failed', error);
+/**
+ * Voice-send listener delivery, single owner, latest-wins.
+ * States run serialized in publish order, but only the
+ * latest undelivered state is kept: a state superseded
+ * while an earlier delivery is still running is never
+ * delivered stale. Each LISTENER delivery is bounded by
+ * STUDIO_VOICE_SEND_LISTENER_DELIVERY_TIMEOUT_MS and
+ * listeners run concurrently, so one hung listener can
+ * neither stall the reconcile chain/activation nor block
+ * later states (fail-closed, disconnect, recovery) behind
+ * it. The caller waits at most
+ * STUDIO_VOICE_SEND_LISTENER_TIMEOUT_MS and learns whether
+ * delivery of its state (or a superseding one) actually
+ * completed inside the deadline; timeouts, failures and
+ * late settles are counted, never treated as delivered.
+ */
+let voiceSendDeliveryRunning = false;
+interface VoiceSendDeliveryWaiter {
+	settled: boolean;
+	fire: (delivered: boolean) => void;
+}
+let voiceSendDeliveryPending: {
+	readonly state: StudioVoiceSendState;
+	readonly waiters: Array<VoiceSendDeliveryWaiter>;
+} | null = null;
+
+async function deliverVoiceSendState(state: StudioVoiceSendState): Promise<boolean> {
+	const results = await Promise.all(
+		[...voiceSendListeners].map(
+			(listener) =>
+				new Promise<boolean>((resolve) => {
+					let settled = false;
+					const timer = setTimeout(() => {
+						if (settled) return;
+						settled = true;
+						reconcileCounters.listenerDeliveryTimeouts += 1;
+						console.warn('[studio] voice-send listener delivery deadline missed; moving on latest-wins', {
+							mode: state.mode,
+							reason: state.reason,
+						});
+						resolve(false);
+					}, STUDIO_VOICE_SEND_LISTENER_DELIVERY_TIMEOUT_MS);
+					let outcome: Promise<void> | void;
+					try {
+						outcome = listener(state);
+					} catch (error) {
+						settled = true;
+						clearTimeout(timer);
+						reconcileCounters.listenerDeliveryFailures += 1;
+						console.warn('[studio] voice-send listener failed', error);
+						resolve(false);
+						return;
+					}
+					Promise.resolve(outcome).then(
+						() => {
+							if (settled) {
+								// Late settle after the deadline:
+								// counted, discarded, never proof
+								// the state was observed in time.
+								reconcileCounters.listenerLateSettles += 1;
+								return;
+							}
+							settled = true;
+							clearTimeout(timer);
+							resolve(true);
+						},
+						(error: unknown) => {
+							if (settled) {
+								reconcileCounters.listenerLateSettles += 1;
+								return;
+							}
+							settled = true;
+							clearTimeout(timer);
+							reconcileCounters.listenerDeliveryFailures += 1;
+							console.warn('[studio] voice-send listener failed', error);
+							resolve(false);
+						},
+					);
+				}),
+		),
+	);
+	return results.every(Boolean);
+}
+
+function enqueueVoiceSendDelivery(state: StudioVoiceSendState): Promise<boolean> {
+	return new Promise<boolean>((resolve) => {
+		const waiter: VoiceSendDeliveryWaiter = {
+			settled: false,
+			fire: (delivered: boolean) => {
+				if (waiter.settled) return;
+				waiter.settled = true;
+				clearTimeout(timer);
+				resolve(delivered);
+			},
+		};
+		const timer = setTimeout(() => {
+			if (waiter.settled) return;
+			waiter.settled = true;
+			reconcileCounters.listenerTimeouts += 1;
+			console.warn('[studio] voice-send listener delivery timed out; caller released, delivery continues latest-wins', {
+				mode: state.mode,
+				reason: state.reason,
+			});
+			resolve(false);
+		}, STUDIO_VOICE_SEND_LISTENER_TIMEOUT_MS);
+		if (voiceSendDeliveryPending != null) {
+			// Superseded before delivery: its waiters are
+			// satisfied by the superseding delivery (the
+			// listener observes the newer state, never the
+			// stale one), counted as coalesced.
+			reconcileCounters.listenerCoalesced += 1;
+			voiceSendDeliveryPending = {
+				state,
+				// Drop deadline-expired waiters so a hung
+				// listener plus publish churn cannot
+				// accumulate callbacks without bound.
+				waiters: [...voiceSendDeliveryPending.waiters.filter((w) => !w.settled), waiter],
+			};
+		} else {
+			voiceSendDeliveryPending = {state, waiters: [waiter]};
 		}
-	}
+		if (voiceSendDeliveryRunning) return;
+		voiceSendDeliveryRunning = true;
+		void (async () => {
+			try {
+				while (voiceSendDeliveryPending != null) {
+					const current = voiceSendDeliveryPending;
+					voiceSendDeliveryPending = null;
+					const delivered = await deliverVoiceSendState(current.state);
+					for (const pendingWaiter of current.waiters) {
+						pendingWaiter.fire(delivered);
+					}
+				}
+			} finally {
+				voiceSendDeliveryRunning = false;
+			}
+		})();
+	});
 }
 
 /**
- * Recompute the send mode and notify listeners. Listeners run
- * before this returns, so on `master` the standard mic is
- * unpublished before the caller enables the Master track.
+ * Publish a voice-send state. The state assignment lands
+ * synchronously (fail-closed reasons are visible before any
+ * await); listener delivery is bounded as above. Returns
+ * true only when listeners actually observed this state or
+ * a superseding one inside the deadline.
  */
-async function publishSendMode(wanted: boolean, reason: string): Promise<void> {
+async function setVoiceSendState(nextIn: StudioVoiceSendState): Promise<boolean> {
+	const next: StudioVoiceSendState = {...nextIn, publishedAtMs: Date.now()};
+	if (
+		voiceSendState.mode === next.mode &&
+		voiceSendState.reason === next.reason &&
+		voiceSendState.senderBytesSent === next.senderBytesSent &&
+		voiceSendState.senderPacketsSent === next.senderPacketsSent &&
+		voiceSendState.activationCounters?.attempts === next.activationCounters?.attempts &&
+		voiceSendState.activationCounters?.proofs === next.activationCounters?.proofs &&
+		voiceSendState.activationCounters?.failures === next.activationCounters?.failures &&
+		voiceSendState.activationCounters?.aborts === next.activationCounters?.aborts &&
+		voiceSendState.activationCounters?.probeTimeouts === next.activationCounters?.probeTimeouts &&
+		voiceSendState.activationCounters?.probeFailures === next.activationCounters?.probeFailures &&
+		voiceSendState.reconcileCounters?.deadlineExpiries === next.reconcileCounters?.deadlineExpiries &&
+		voiceSendState.reconcileCounters?.zombieDiscards === next.reconcileCounters?.zombieDiscards &&
+		voiceSendState.reconcileCounters?.orphanedHandles === next.reconcileCounters?.orphanedHandles &&
+		voiceSendState.gateOpenProofCounters?.churnTransitions === next.gateOpenProofCounters?.churnTransitions &&
+		voiceSendState.gateOpenProofCounters?.accumulatedOpenMismatchMs ===
+			next.gateOpenProofCounters?.accumulatedOpenMismatchMs
+	) {
+		// Same claim already published. It counts as
+		// delivered only if no delivery is still pending
+		// behind a hung listener; otherwise re-enqueue so
+		// the caller gets a real deadline verdict instead
+		// of inheriting an unproven delivery.
+		// Refresh evidence counters on the published state
+		// without re-delivering an unchanged claim.
+		voiceSendState = {...voiceSendState, ...next, mode: voiceSendState.mode, reason: voiceSendState.reason};
+		if (!voiceSendDeliveryRunning && voiceSendDeliveryPending == null) {
+			return true;
+		}
+		return enqueueVoiceSendDelivery(voiceSendState);
+	}
+	voiceSendState = next;
+	console.info('[studio] voice send:', next.mode, next.reason);
+	return enqueueVoiceSendDelivery(next);
+}
+
+/** Current Master evidence counters for the external
+ * voice-send state. Worklet counters come from the bridge
+ * accessor (fresh), falling back to the last sender probe. */
+function masterCounterFields(): Partial<StudioVoiceSendState> {
+	const content =
+		typeof handle?.masterContentCounters === 'function'
+			? handle.masterContentCounters()
+			: (lastSenderProof?.content ?? null);
+	const worklet: StudioWorkletProofCounters | null =
+		typeof handle?.masterWorkletCounters === 'function'
+			? handle.masterWorkletCounters()
+			: (lastSenderProof?.worklet ?? null);
+	return {
+		pcmFrames: content?.frames ?? 0,
+		pcmRateHz: content?.measuredRateHz ?? null,
+		pcmSilentFrames: content?.silentFrames ?? 0,
+		pcmNonSilentFrames: content?.nonSilentFrames ?? 0,
+		workletDrawnFrames: worklet?.drawnFrames ?? null,
+		workletDrawnNonSilentFrames: worklet?.drawnNonSilentFrames ?? null,
+		workletUnderrunFrames: worklet?.underrunFrames ?? null,
+		workletProcessFrames: worklet?.processFrames ?? null,
+		pcmNonFiniteSamples: content?.nonFiniteSamples ?? 0,
+		pcmRateValid: content?.rateValid ?? null,
+		pcmJitterValid: content?.jitterValid ?? null,
+		pcmInvalidJitterGaps: content?.invalidJitterGaps ?? 0,
+		pcmGapsOver50Ms: content?.gapsOver50Ms ?? 0,
+		pcmMaxGapMs: content?.maxGapMs ?? 0,
+		pcmLastGapMs: content?.lastGapMs ?? 0,
+		gateOpenProofCounters: getStudioMasterGateOpenProofCounters(),
+		contextSampleRate:
+			typeof handle?.contextSampleRate === 'function'
+				? handle.contextSampleRate()
+				: (lastSenderProof?.contextSampleRate ?? null),
+		publishCounters: typeof handle?.publishCounters === 'function' ? handle.publishCounters() : null,
+	};
+}
+
+/** Refresh external counters without re-delivering an
+ * unchanged claim to listeners (the media adapter must not
+ * churn publish/unpublish on a 250 ms counter tick).
+ * getStudioVoiceSendState() readers see fresh jitter/
+ * worklet evidence while claimed; the next real publish
+ * delivers the same fields to listeners. */
+function refreshVoiceSendCounters(): void {
+	voiceSendState = {
+		...voiceSendState,
+		publishedAtMs: Date.now(),
+		...masterCounterFields(),
+		activationCounters: getStudioMasterActivationCounters(),
+		reconcileCounters: getStudioBridgeReconcileCounters(),
+		senderBytesSent: lastSenderProof?.bytesSent ?? voiceSendState.senderBytesSent ?? null,
+		senderPacketsSent: lastSenderProof?.packetsSent ?? voiceSendState.senderPacketsSent ?? null,
+		senderProofAtMs: lastSenderProof?.atMs ?? voiceSendState.senderProofAtMs ?? null,
+	};
+}
+
+/** Count a zombie discard and refresh the evidence
+ * counters riding the published voice-send state, so
+ * diagnostics see it without waiting for a claim flip. */
+function countZombieDiscard(): void {
+	reconcileCounters.zombieDiscards += 1;
+	if (participant != null) refreshVoiceSendCounters();
+}
+
+/**
+ * Recompute the send mode and notify listeners. Returns
+ * the bounded delivery verdict: on `master` a true result
+ * means the standard mic removal was actually observed by
+ * the media adapter before the caller claims/enables
+ * Master; false is a named fail-closed condition for
+ * activation, never a silent proceed.
+ */
+async function publishSendMode(
+	wanted: boolean,
+	reason: string,
+	episode: number | null = null,
+): Promise<boolean> {
+	if (episode != null && reconcileStale(episode)) {
+		// Deadline zombie publish: never overwrite the
+		// drain's claim/reason/counters with stale state.
+		countZombieDiscard();
+		return false;
+	}
 	const mode = resolveStudioSendMode({wanted, masterReady});
-	await setVoiceSendState({
+	return setVoiceSendState({
 		mode,
 		reason: mode === 'standard' ? 'gate0-standard-send' : reason,
 		senderBytesSent: lastSenderProof?.bytesSent ?? null,
 		senderPacketsSent: lastSenderProof?.packetsSent ?? null,
 		senderProofAtMs: lastSenderProof?.atMs ?? null,
+		activationCounters: getStudioMasterActivationCounters(),
+		reconcileCounters: getStudioBridgeReconcileCounters(),
+		...masterCounterFields(),
 	});
 }
 
@@ -499,17 +1671,294 @@ let lastSenderProofHandle: StudioBridgeHandle | null = null;
 /** When sender counters last actually increased. */
 let lastSenderAdvancedAtMs = 0;
 let senderProbeInFlight = false;
-/** Gate ack failure latch (StudioVoiceGate): while set, Master
- * is explicit no-send — an unacknowledged mute/PTT/block gate
- * is never claimed applied, and sending fails closed. */
-let gateAckFailed = false;
+let senderProbeGeneration = 0;
+/** Gate ack failure state: read from the StudioVoiceGate
+ * mirror of the main-process owner latch (plus IPC transport
+ * proof) — never a second latch copy here. While set, Master
+ * is explicit no-send and sending fails closed. */
+function gateAckFailed(): boolean {
+	return getStudioVoiceGateAckState().failed;
+}
+
+/** Silence is intentional only while the single gate owner
+ * says Master OUT is gated (mute / PTT / send-blocked).
+ * Sender proof may then prove the silent path; with the
+ * gate open it must prove audible drawn content. */
+function masterGateClosed(): boolean {
+	const desired = getStudioVoiceGateAckState().desired;
+	return desired.voiceSendMuted || desired.pushToTalkGated || desired.masterSendBlocked;
+}
+
+/** Audible drawn Master content proven for this claim. A
+ * claim proven while the gate was closed must re-prove
+ * audible DRAWN content within the deadline once the gate
+ * opens, or fail closed with the named hop. PCM non-silent
+ * frames alone never prove it: the ring/worklet can draw
+ * silence (starved, unprimed, wrong bus) while PCM arrives
+ * non-silent, and peers hear the drawn signal, not the PCM
+ * counter. */
+let masterAudibleProven = false;
+export const STUDIO_MASTER_GATE_OPEN_PROOF_MS = 2_000;
+/** Drawn frames that must advance after gate open (10 ms),
+ * mirroring sender proof. */
+export const STUDIO_GATE_OPEN_MIN_DRAWN_ADVANCE_FRAMES = 480;
+/** Worklet report older than this is not a live render path. */
+export const STUDIO_GATE_OPEN_WORKLET_FRESH_MS = 750;
+
+export interface StudioGateOpenProofBaseline {
+	readonly pcmNonSilentFrames: number;
+	/** Total PCM frames at baseline: quiet-but-live proof
+	 * needs frames (silent ones included) advancing. */
+	readonly pcmFrames?: number;
+	/** Null = no worklet report yet at baseline capture;
+	 * filled from the first fresh report after gate open,
+	 * never zero-filled (cumulative counters from before
+	 * the gate opened must not prove drawn content). */
+	readonly workletDrawnFrames: number | null;
+	readonly workletDrawnNonSilentFrames: number | null;
+}
+
+export type StudioGateOpenProofReason =
+	'master-content-silent' | 'master-worklet-not-drawing' | 'master-worklet-content-silent';
+
+/**
+ * Pure gate-open audible proof (exported for tests).
+ * Proven only when ALL hops advance past the gate-open
+ * baseline: PCM non-silent frames, worklet drawn frames
+ * (fresh report), and worklet drawn NON-SILENT frames.
+ * Pending names the first hop that has not proven, so the
+ * deadline failure distinguishes dead input, undrawn ring
+ * and drawn silence instead of one generic silent.
+ */
+export function evaluateStudioGateOpenAudibleProof(
+	baseline: StudioGateOpenProofBaseline,
+	current: {
+		readonly pcmNonSilentFrames: number | null;
+		readonly pcmFrames?: number | null;
+		readonly worklet: StudioWorkletProofCounters | null;
+		readonly nowMs: number;
+	},
+): {proven: boolean; quietAlive: boolean; reason: StudioGateOpenProofReason | null} {
+	const pcmNonSilentAdvanced =
+		current.pcmNonSilentFrames != null && current.pcmNonSilentFrames > baseline.pcmNonSilentFrames;
+	const workletDrawing =
+		baseline.workletDrawnFrames != null &&
+		baseline.workletDrawnNonSilentFrames != null &&
+		current.worklet != null &&
+		current.nowMs - current.worklet.lastReportAtMs <= STUDIO_GATE_OPEN_WORKLET_FRESH_MS &&
+		current.worklet.drawnFrames - baseline.workletDrawnFrames >= STUDIO_GATE_OPEN_MIN_DRAWN_ADVANCE_FRAMES;
+	if (!workletDrawing) {
+		return {proven: false, quietAlive: false, reason: 'master-worklet-not-drawing'};
+	}
+	const drawnNonSilentAdvanced =
+		current.worklet != null &&
+		baseline.workletDrawnNonSilentFrames != null &&
+		current.worklet.drawnNonSilentFrames > baseline.workletDrawnNonSilentFrames;
+	if (pcmNonSilentAdvanced && drawnNonSilentAdvanced) {
+		return {proven: true, quietAlive: false, reason: null};
+	}
+	if (pcmNonSilentAdvanced) {
+		// Real content entered the bridge but the track drew
+		// silence: the ring/worklet hop is broken.
+		return {proven: false, quietAlive: false, reason: 'master-worklet-content-silent'};
+	}
+	// No non-silent PCM yet. If PCM frames (silent ones
+	// included) and drawn frames both advance, the path is
+	// live and the user is simply quiet: empty-but-valid.
+	// The old rule failed this closed at 2 s
+	// (master-content-silent) and then required speech to
+	// re-prove, so a healthy send died for not speaking and
+	// speech onset during backoff was lost. Audible proof
+	// stays pending against this same baseline.
+	const pcmFramesAdvanced =
+		current.pcmFrames != null && baseline.pcmFrames != null && current.pcmFrames > baseline.pcmFrames;
+	if (pcmFramesAdvanced) {
+		return {proven: false, quietAlive: true, reason: null};
+	}
+	return {proven: false, quietAlive: false, reason: 'master-content-silent'};
+}
+
+/** Baseline captured on the last gate-closed watchdog tick,
+ * so speech starting between ticks is measured from before
+ * the gate opened, not from after it. */
+let masterGateClosedBaseline: StudioGateOpenProofBaseline | null = null;
+let masterGateOpenBaseline: StudioGateOpenProofBaseline | null = null;
+/** Start of the current desired-gate open stretch. */
+let masterGateOpenSinceMs: number | null = null;
+/** Gate-open MISMATCH time folded from earlier open
+ * stretches. Close/open churn (PTT taps shorter than the
+ * deadline) must not reset it: previously the close and
+ * open transition handlers both zeroed this accumulator,
+ * so repeated short taps kept a broken drawn-content hop
+ * claimed forever and fail-closed never fired. Only
+ * proven audible content, a quiet-but-live verdict that
+ * refutes the accumulated reason, a gate-open failure
+ * consuming it, or a full claim cancellation clears it. */
+let masterGateOpenAccumulatedMs = 0;
+/** Start of the current continuous mismatch stretch
+ * (null while quiet-but-live, proven, or gate closed). */
+let masterGateMismatchSinceMs: number | null = null;
+let masterGateLastMismatchReason: StudioGateOpenProofReason | null = null;
+let masterGateTotalOpenMs = 0;
+/** Last observed gate state for transition detection:
+ * closing re-arms audible re-proof, opening starts a fresh
+ * re-proof episode and immediately re-proves a latch left
+ * by a gate-open failure (no waiting out backoff with no
+ * proof attempt after the user releases mute/PTT).
+ * Transitions are noted synchronously on desired-gate
+ * change (taps between watchdog ticks included); the
+ * watchdog tick re-notes as a backstop. */
+let masterGateWasClosed: boolean | null = null;
+let masterGateQuietAliveCounted = false;
+
+/** Fold the current mismatch stretch into the accumulator. */
+function foldMasterGateMismatch(nowMs: number): void {
+	if (masterGateMismatchSinceMs != null) {
+		masterGateOpenAccumulatedMs += Math.max(0, nowMs - masterGateMismatchSinceMs);
+		masterGateMismatchSinceMs = null;
+	}
+}
+
+/** Baselines only: churn re-arms re-proof from a fresh
+ * closed-gate baseline without erasing accumulated
+ * mismatch evidence. */
+function resetMasterGateOpenBaselines(): void {
+	masterGateClosedBaseline = null;
+	masterGateOpenBaseline = null;
+	masterGateQuietAliveCounted = false;
+}
+
+function clearMasterGateOpenAccumulation(): void {
+	masterGateOpenAccumulatedMs = 0;
+	masterGateMismatchSinceMs = null;
+	masterGateLastMismatchReason = null;
+}
+
+function resetMasterGateOpenProof(): void {
+	resetMasterGateOpenBaselines();
+	clearMasterGateOpenAccumulation();
+}
+
+function captureGateOpenBaseline(started: StudioBridgeHandle): StudioGateOpenProofBaseline {
+	const content = typeof started.masterContentCounters === 'function' ? started.masterContentCounters() : null;
+	const worklet =
+		typeof started.masterWorkletCounters === 'function'
+			? started.masterWorkletCounters()
+			: lastSenderProofHandle === started
+				? (lastSenderProof?.worklet ?? null)
+				: null;
+	return {
+		pcmNonSilentFrames: content?.nonSilentFrames ?? 0,
+		pcmFrames: content?.frames ?? 0,
+		workletDrawnFrames: worklet?.drawnFrames ?? null,
+		workletDrawnNonSilentFrames: worklet?.drawnNonSilentFrames ?? null,
+	};
+}
+
+/** PCM older than this is not a live Master feed. */
+/** 750 ms = 150 missed 5 ms frames: past IPC jitter, inside
+ * a second of fail-closed. Mirrors STUDIO_PCM_FRESH_MS. */
+export const STUDIO_MASTER_PCM_FRESH_MS = 750;
+
+/**
+ * Named fail-closed reason blocking Master activation right
+ * now, or null when activation may proceed. Checked before
+ * unmute, after unmute, on every sender-proof poll and
+ * again before claiming, so a condition that turns bad
+ * while proving (gate ack lost, capture failed, sync
+ * unresolved, PCM stopped) stops the send inside the
+ * proving window instead of after it.
+ */
+function masterActivationBlockReason(
+	started: StudioBridgeHandle,
+	options: {readonly requirePcmFresh: boolean},
+): string | null {
+	if (started === retiredHandle || orphanedHandles.has(started)) return 'bridge-restarting';
+	// A superseded/late bridge handle is still stopping:
+	// claiming Master (or share) beside it could double
+	// publish. Explicit no-send until its bounded stop
+	// retry lands; the orphan owner re-reconciles then.
+	if (orphanedHandles.size > 0) return 'bridge-stop-failed';
+	if (gateAckFailed()) return 'gate-ack-failed';
+	if (latestState?.settings.fixedInputError != null) {
+		return 'fixed-input-capture-failed';
+	}
+	if (getStandardMicSyncState().unresolved) return 'standard-mic-unresolved';
+	if (!started.publishMaster) return 'master-not-routed';
+	if (!bridgeWanted(latestState)) return 'bridge-not-wanted';
+	if (typeof started.contextSampleRate === 'function' && started.contextSampleRate() !== 48_000) {
+		return 'master-context-sample-rate-mismatch';
+	}
+	if (typeof started.contextState === 'function' && started.contextState() !== 'running') {
+		return 'master-context-not-running';
+	}
+	if (typeof started.masterContentCounters === 'function') {
+		const content = started.masterContentCounters();
+		if (content.rateValid === false) return 'studio-pcm-rate-invalid';
+		if (content.jitterValid === false) return 'studio-pcm-jitter-invalid';
+		if (content.rateValid == null) return 'studio-pcm-rate-unmeasured';
+		if (content.jitterValid == null) return 'studio-pcm-jitter-unmeasured';
+	}
+	if (options.requirePcmFresh) {
+		const lastPcmAtMs = started.lastMasterPcmAtMs();
+		if (lastPcmAtMs <= 0 || Date.now() - lastPcmAtMs > STUDIO_MASTER_PCM_FRESH_MS) {
+			return 'studio-pcm-stopped';
+		}
+	}
+	return null;
+}
+
+/** Block reason knowable from bridge state alone (no handle
+ * needed): used to fail closed synchronously on a state
+ * push, before the serialized reconcile chain — which may
+ * be queued behind migration/verification/start timeouts —
+ * gets to deactivate a claimed or proving Master. */
+function stateBlockReason(state: StudioBridgeState | null): string | null {
+	if (gateAckFailed()) return 'gate-ack-failed';
+	if (state?.settings.fixedInputError != null) return 'fixed-input-capture-failed';
+	if (getStandardMicSyncState().unresolved) return 'standard-mic-unresolved';
+	return null;
+}
+
+/**
+ * Fail closed NOW: cancel any in-flight activation, drop
+ * the Master claim, disable the track and publish the
+ * explicit named no-send reason, all synchronously (the
+ * state assignment lands before any listener await). This
+ * is the single cancellation path for every fail-closed
+ * condition, claimed or merely proving — a proving Master
+ * is already unmuted, so waiting for proof to finish
+ * before muting would send stale/gated audio for seconds.
+ */
+function cancelMasterActivation(reason: string): void {
+	if (participant == null) return;
+	const wasClaimed = masterReady || voiceSendState.mode === 'master';
+	const wasProving = activateInFlight != null;
+	// Count each cancelled activation once: after the first
+	// cancellation bumps the epoch, the in-flight entry's
+	// epoch no longer matches and later cancels don't recount.
+	if (wasProving && activateInFlight?.epoch === activationEpoch) {
+		activationCounters.aborts += 1;
+	}
+	activationEpoch += 1;
+	masterReady = false;
+	masterAudibleProven = false;
+	resetMasterGateOpenProof();
+	unavailableReason = reason;
+	// Publish before deactivating so a mute failure cannot
+	// overwrite the more specific fail-closed reason.
+	void publishSendMode(true, reason);
+	if (handle != null && (wasClaimed || wasProving || voiceSendState.mode === 'unavailable')) {
+		void applySendActive(handle, false, generation);
+	}
+}
 
 /** Deadline for sender counters to increase after unmute. */
-export const STUDIO_SENDER_PROOF_TIMEOUT_MS = 3_000;
-export const STUDIO_SENDER_PROOF_POLL_MS = 150;
+export const STUDIO_SENDER_PROOF_TIMEOUT_MS = 2_000;
+export const STUDIO_SENDER_PROOF_POLL_MS = 100;
 /** Claimed Master whose counters stop increasing this long
  * (PCM still fresh) is downgraded to explicit no-send. */
-export const STUDIO_SENDER_STALL_MS = 6_000;
+export const STUDIO_SENDER_STALL_MS = 1_500;
 
 /** Master publication unmute failure latch for one handle. */
 let sendActiveFailureHandle: StudioBridgeHandle | null = null;
@@ -553,6 +2002,8 @@ function resetSendActiveFailure(): void {
 let sendActiveInFlight: {
 	readonly handle: StudioBridgeHandle;
 	readonly active: boolean;
+	readonly epoch: number;
+	readonly episode: number | null;
 	readonly promise: Promise<boolean>;
 } | null = null;
 
@@ -560,16 +2011,26 @@ function applySendActive(
 	started: StudioBridgeHandle,
 	active: boolean,
 	gen: number,
+	epoch: number = activationEpoch,
+	episode: number | null = null,
 ): Promise<boolean> {
+	// Join only within the same activation epoch and only
+	// a non-zombie transition: episode is a discard token,
+	// not an identity, so watchdog/reconcile callers in
+	// the same epoch still join one transition instead of
+	// queueing a second unmute behind the claim.
 	if (
 		sendActiveInFlight != null &&
 		sendActiveInFlight.handle === started &&
-		sendActiveInFlight.active === active
+		sendActiveInFlight.active === active &&
+		sendActiveInFlight.epoch === epoch &&
+		(episode == null || !reconcileStale(episode)) &&
+		(sendActiveInFlight.episode == null || !reconcileStale(sendActiveInFlight.episode))
 	) {
 		return sendActiveInFlight.promise;
 	}
-	const promise = applySendActiveOnce(started, active, gen);
-	sendActiveInFlight = {handle: started, active, promise};
+	const promise = applySendActiveOnce(started, active, gen, epoch, episode);
+	sendActiveInFlight = {handle: started, active, epoch, episode, promise};
 	void promise.finally(() => {
 		if (sendActiveInFlight?.promise === promise) sendActiveInFlight = null;
 	});
@@ -580,7 +2041,20 @@ async function applySendActiveOnce(
 	started: StudioBridgeHandle,
 	active: boolean,
 	gen: number,
+	epoch: number,
+	episode: number | null = null,
 ): Promise<boolean> {
+	if (episode != null && reconcileStale(episode)) {
+		countZombieDiscard();
+		return false;
+	}
+	if (active && epoch !== activationEpoch) {
+		// Issued by a superseded episode/epoch (deadline
+		// zombie or cancelled activation): never unmute,
+		// never touch the failure latch.
+		countZombieDiscard();
+		return false;
+	}
 	if (active && sendActiveFailureHandle != null && sendActiveFailureHandle !== started) {
 		// Republished bridge: fresh publication, fresh retries.
 		resetSendActiveFailure();
@@ -591,10 +2065,54 @@ async function applySendActiveOnce(
 			STUDIO_BRIDGE_SEND_ACTIVE_TIMEOUT_MS,
 			active ? 'send-active-unmute' : 'send-active-mute',
 		);
+		if (episode != null && reconcileStale(episode)) {
+			countZombieDiscard();
+			return false;
+		}
+		if (active && epoch !== activationEpoch) {
+			// Superseded while unmuting: the canceller/drain
+			// owns the track flag and the latch now. A late
+			// success must not clear a newer failure latch,
+			// and issuing a compensating mute here could
+			// mute a newer activation's unmute (bridge calls
+			// are sequenced by issue order; the canceller's
+			// disable was already issued after this unmute).
+			countZombieDiscard();
+			return false;
+		}
 		if (active) resetSendActiveFailure();
 		return true;
 	} catch (error) {
-		if (handle !== started || gen !== generation) return false;
+		if (episode != null && reconcileStale(episode)) {
+			countZombieDiscard();
+			return false;
+		}
+		if (handle !== started || gen !== generation) {
+			countZombieDiscard();
+			return false;
+		}
+		if (active && epoch !== activationEpoch) {
+			// Cancelled while unmuting (fail-closed condition,
+			// restart, participant change, reconcile
+			// deadline): the cancellation already disabled
+			// the track and published its named reason. A
+			// late unmute failure/timeout must not latch a
+			// sender failure, overwrite that reason, or
+			// issue a mute that could land after a newer
+			// activation's unmute.
+			countZombieDiscard();
+			return false;
+		}
+		if (active && error instanceof Error && error.message.includes('not proven')) {
+			// Publish gate refused (PCM/context unproven at the
+			// activation instant): named PCM no-send without
+			// the unmute backoff latch, so fresh PCM reactivates
+			// immediately through the watchdog.
+			masterReady = false;
+			unavailableReason = 'studio-pcm-stopped';
+			await publishSendMode(true, unavailableReason);
+			return false;
+		}
 		console.warn(
 			active
 				? '[studio] Master unmute failed; explicit no-send, will retry'
@@ -622,78 +2140,271 @@ async function applySendActiveOnce(
 	}
 }
 
+type MasterProofResult =
+	| {
+			readonly status: 'proven';
+			readonly proof: StudioMasterSenderProof;
+			/** Non-silent drawn content proven (gate was open). */
+			readonly audible: boolean;
+	  }
+	| {readonly status: 'unproven'; readonly reason: string}
+	| {readonly status: 'aborted'; readonly reason: string};
+
 /**
  * Prove the Master publication is really sending: sender
- * present, publication unmuted, sender track live, and
- * outbound bytes/packets increase past a post-unmute
- * baseline within the deadline. Publication existence or a
+ * present, publication unmuted, sender track live, outbound
+ * bytes/packets increase past a post-unmute baseline, AND
+ * new Master PCM frames arrive during the proof — all
+ * within the deadline. Publication existence or a
  * successful unmute alone never proves sending (a 0-byte
- * publication was the silent-call defect class).
+ * publication was the silent-call defect class), and
+ * sender counters alone do not either: with DTX off a dead
+ * PCM feed still emits silence packets, so counters
+ * advancing over a stopped feed must not claim Master.
+ * A fail-closed condition turning bad mid-proof aborts
+ * immediately with its named reason instead of running
+ * the deadline out while sending stale/gated audio.
  */
 async function proveMasterSender(
 	started: StudioBridgeHandle,
 	gen: number,
-): Promise<StudioMasterSenderProof | null> {
+	epoch: number,
+	episode: number | null = null,
+): Promise<MasterProofResult> {
 	const deadlineMs = Date.now() + STUDIO_SENDER_PROOF_TIMEOUT_MS;
+	const probeFailuresAtStart = activationCounters.probeFailures;
+	const pcmAtProofStartMs = started.lastMasterPcmAtMs();
 	let baseline: StudioMasterSenderProof | null = null;
+	let senderAdvanced = false;
+	let bytesAdvancedOnly = false;
+	let lastProofReason: string | null = null;
 	for (;;) {
-		if (handle !== started || gen !== generation) return null;
-		const proof = await started.probeMasterSender().catch(() => null);
+		if (handle !== started || gen !== generation || participant == null) {
+			return {status: 'aborted', reason: 'bridge-restarting'};
+		}
+		if (epoch !== activationEpoch || (episode != null && reconcileStale(episode))) {
+			if (episode != null && reconcileStale(episode)) countZombieDiscard();
+			return {status: 'aborted', reason: unavailableReason};
+		}
+		const block = masterActivationBlockReason(started, {requirePcmFresh: true});
+		if (block != null) return {status: 'aborted', reason: block};
+		// Bounded by the remaining proof budget: a hung
+		// getStats can neither stretch the deadline nor
+		// skip the fail-closed block re-check above.
+		const proof = await probeSenderBounded(
+			() => started.probeMasterSender(),
+			Math.min(STUDIO_SENDER_PROBE_TIMEOUT_MS, deadlineMs - Date.now()),
+			activationCounters,
+		);
 		if (proof != null) {
+			if (epoch !== activationEpoch || (episode != null && reconcileStale(episode))) {
+				countZombieDiscard();
+				return {status: 'aborted', reason: unavailableReason};
+			}
 			lastSenderProof = proof;
 			lastSenderProofHandle = started;
+			// Sender abnormality after a baseline (muted/ended/
+			// disabled/context lost) aborts now with its name,
+			// never runs the deadline out while unmuted.
+			if (baseline != null) {
+				const abnormal = studioSenderAbnormalReason(proof, {
+					expectActive: true,
+					prefix: 'master',
+				});
+				if (abnormal != null) return {status: 'aborted', reason: abnormal};
+				if (
+					proof.content != null &&
+					baseline.content != null &&
+					proof.content.nonFiniteSamples > baseline.content.nonFiniteSamples
+				) {
+					return {status: 'aborted', reason: 'studio-pcm-content-invalid'};
+				}
+				if (
+					(baseline.bytesSent != null && proof.bytesSent != null && proof.bytesSent > baseline.bytesSent) ||
+					(baseline.packetsSent != null && proof.packetsSent != null && proof.packetsSent > baseline.packetsSent)
+				) {
+					bytesAdvancedOnly = true;
+				}
+			}
 			if (baseline == null) {
 				// A baseline is only meaningful once the sender
 				// exists and is unmuted; keep polling for it
 				// until the deadline instead of failing fast on
 				// a sender that is still being created.
-				if (proof.senderPresent && proof.publicationMuted === false && proof.error == null) {
+				if (
+					proof.senderPresent &&
+					proof.publicationMuted === false &&
+					proof.error == null &&
+					proof.trackEnabled !== false &&
+					proof.content != null &&
+					proof.worklet != null
+				) {
 					baseline = proof;
 				}
-			} else if (masterSenderProofAdvanced(baseline, proof)) {
-				lastSenderAdvancedAtMs = Date.now();
-				return proof;
+			} else {
+				const evaluation = evaluateStudioSenderProof(baseline, proof);
+				lastProofReason = evaluation.advanced ? null : evaluation.reason;
+				if (evaluation.advanced) {
+					senderAdvanced = true;
+					lastSenderAdvancedAtMs = Date.now();
+					if (started.lastMasterPcmAtMs() > pcmAtProofStartMs) {
+						// Audible only when drawn non-silent
+						// content actually advanced; a quiet
+						// gate-open path claims as live with
+						// audible re-proof pending, never as
+						// proven-audible and never failed for
+						// silence alone.
+						return {
+							status: 'proven',
+							proof,
+							audible: !masterGateClosed() && studioSenderProofAudible(baseline, proof),
+						};
+					}
+				}
+				// Counters moved but no new PCM frame yet: keep
+				// polling until PCM advances or the deadline
+				// names it studio-pcm-stopped.
 			}
 		}
-		if (Date.now() >= deadlineMs) return null;
+		if (Date.now() >= deadlineMs) {
+			// Name the hop that never proved: all-silence,
+			// undrawn worklet and unmeasured rate/jitter are
+			// distinct failures, not generic content-unproven.
+			const specific =
+				lastProofReason != null &&
+				lastProofReason !== 'sender-counters-stalled' &&
+				lastProofReason !== 'sender-baseline-missing'
+					? `master-${lastProofReason}`
+					: null;
+			return {
+				status: 'unproven',
+				reason:
+					started.lastMasterPcmAtMs() <= pcmAtProofStartMs
+						? 'studio-pcm-stopped'
+						: (specific ??
+							(lastProofReason == null && activationCounters.probeFailures > probeFailuresAtStart
+								? 'master-sender-probe-failed'
+								: bytesAdvancedOnly && !senderAdvanced
+									? 'master-content-unproven'
+									: 'master-sender-unproven')),
+			};
+		}
 		await new Promise((resolve) => setTimeout(resolve, STUDIO_SENDER_PROOF_POLL_MS));
 	}
 }
 
-let activateInFlightHandle: StudioBridgeHandle | null = null;
+/**
+ * The one in-flight Master activation. Parallel callers
+ * (watchdog, first-PCM, reconcile, gate recovery) for the
+ * same handle+epoch JOIN it and await its outcome instead
+ * of returning early as if activation had finished. A
+ * caller arriving after a cancellation (new epoch) or for
+ * a replacement handle serializes behind the cancelled
+ * activation, so its late mute/proof-abort can never land
+ * after the new activation's unmute.
+ */
+let activateInFlight: {
+	readonly handle: StudioBridgeHandle;
+	readonly epoch: number;
+	readonly episode: number | null;
+	readonly promise: Promise<void>;
+} | null = null;
+/** At most one pending activation behind the in-flight one,
+ * latest request wins. The previous per-caller
+ * previous.then(...) chaining let every watchdog tick
+ * during a cancelled activation append another link, so
+ * the chain (and the reconcile awaiting it) grew without
+ * bound while the first activation was still settling. */
+let activatePending: {
+	handle: StudioBridgeHandle;
+	gen: number;
+	episode: number | null;
+	readonly promise: Promise<void>;
+	readonly resolve: () => void;
+} | null = null;
 
-async function activateStudioVoice(started: StudioBridgeHandle, gen: number): Promise<void> {
-	if (handle !== started || gen !== generation) return;
-	if (activateInFlightHandle === started) return;
-	activateInFlightHandle = started;
-	try {
-		await activateStudioVoiceOnce(started, gen);
-	} finally {
-		if (activateInFlightHandle === started) activateInFlightHandle = null;
+function activateStudioVoice(
+	started: StudioBridgeHandle,
+	gen: number,
+	episode: number | null = null,
+): Promise<void> {
+	if (episode != null && reconcileStale(episode)) {
+		countZombieDiscard();
+		return Promise.resolve();
 	}
+	if (handle !== started || gen !== generation || participant == null) {
+		return Promise.resolve();
+	}
+	const epoch = activationEpoch;
+	if (activateInFlight != null) {
+		if (
+			activateInFlight.handle === started &&
+			activateInFlight.epoch === epoch &&
+			(activateInFlight.episode == null || !reconcileStale(activateInFlight.episode))
+		) {
+			return activateInFlight.promise;
+		}
+		if (activatePending != null) {
+			reconcileCounters.activationCoalesced += 1;
+			activatePending.handle = started;
+			activatePending.gen = gen;
+			activatePending.episode = episode;
+			return activatePending.promise;
+		}
+		let resolvePending: () => void = () => undefined;
+		const promise = new Promise<void>((resolve) => {
+			resolvePending = resolve;
+		});
+		activatePending = {handle: started, gen, episode, promise, resolve: resolvePending};
+		return promise;
+	}
+	const promise = activateStudioVoiceOnce(started, gen, epoch, episode).finally(() => {
+		if (activateInFlight?.promise === promise) activateInFlight = null;
+		const pending = activatePending;
+		activatePending = null;
+		if (pending != null) {
+			void activateStudioVoice(pending.handle, pending.gen, pending.episode).then(
+				() => pending.resolve(),
+				() => pending.resolve(),
+			);
+		}
+	});
+	activateInFlight = {handle: started, epoch, episode, promise};
+	return promise;
 }
 
-async function activateStudioVoiceOnce(started: StudioBridgeHandle, gen: number): Promise<void> {
-	if (handle !== started || gen !== generation) return;
-	if (gateAckFailed) {
+/** True when this activation was superseded/cancelled and
+ * must neither claim nor publish over the newer state. */
+function activationStale(
+	started: StudioBridgeHandle,
+	gen: number,
+	epoch: number,
+	episode: number | null = null,
+): boolean {
+	return (
+		handle !== started ||
+		gen !== generation ||
+		participant == null ||
+		epoch !== activationEpoch ||
+		(episode != null && reconcileStale(episode))
+	);
+}
+
+async function activateStudioVoiceOnce(
+	started: StudioBridgeHandle,
+	gen: number,
+	epoch: number,
+	episode: number | null = null,
+): Promise<void> {
+	if (activationStale(started, gen, epoch, episode)) return;
+	const block = masterActivationBlockReason(started, {requirePcmFresh: true});
+	if (block != null) {
 		masterReady = false;
-		unavailableReason = 'gate-ack-failed';
-		await applySendActive(started, false, gen);
-		await publishSendMode(true, unavailableReason);
-		return;
-	}
-	if (latestState?.settings.fixedInputError != null) {
-		masterReady = false;
-		unavailableReason = 'fixed-input-capture-failed';
-		await applySendActive(started, false, gen);
-		await publishSendMode(true, unavailableReason);
-		return;
-	}
-	if (getStandardMicSyncState().unresolved) {
-		masterReady = false;
-		unavailableReason = 'standard-mic-unresolved';
-		await applySendActive(started, false, gen);
-		await publishSendMode(true, unavailableReason);
+		unavailableReason = block;
+		await applySendActive(started, false, gen, epoch, episode);
+		if (!activationStale(started, gen, epoch, episode)) {
+			await publishSendMode(true, unavailableReason, episode);
+		}
 		return;
 	}
 	if (
@@ -704,223 +2415,509 @@ async function activateStudioVoiceOnce(started: StudioBridgeHandle, gen: number)
 			nowMs: Date.now(),
 		})
 	) {
-		// Unmute failed recently / repeatedly: stay in explicit
+		// Unmute/proof failed recently: stay in explicit
 		// no-send until the backoff passes (watchdog retries),
 		// instead of flapping Master on/off every watchdog tick.
 		masterReady = false;
 		unavailableReason = sendActiveFailureReason;
-		await publishSendMode(true, unavailableReason);
+		await publishSendMode(true, unavailableReason, episode);
 		return;
 	}
-	// Unmute BEFORE claiming Master: masterReady / the
-	// 'master' send mode are only asserted after the
-	// publication unmute actually succeeds. Claiming first
-	// showed Master as the live send (and unpublished the
-	// standard mic) for a track that might never unmute.
+	// Explicit no-send BEFORE unmute: from activation start
+	// until sender+PCM proof lands, the published state is
+	// unavailable/master-activation-proving, never a stale
+	// previous reason, inactive/not-connected inside a call,
+	// or a Master claim. The claim is asserted only after
+	// proof (below); claiming first showed Master as the
+	// live send for a track that might never send.
 	// Gate >= 1 never publishes the standard mic, so there
 	// is no double-send window to protect by claiming early.
 	// Call mute/PTT are post-master engine gates, never a
 	// publication mute.
-	const unmuted = await applySendActive(started, true, gen);
-	if (!unmuted) return; // failure already published explicit unavailable
-	if (handle !== started || gen !== generation || participant == null) return;
-	// Conditions may have changed while the unmute was in
-	// flight (a deactivation superseding it in the bridge
-	// resolves as success there): re-check before claiming,
-	// so a superseded activation cannot resurrect Master
-	// behind an explicit no-send.
-	if (
-		!started.publishMaster ||
-		!bridgeWanted(latestState) ||
-		latestState?.settings.fixedInputError != null ||
-		getStandardMicSyncState().unresolved ||
-		Date.now() - started.lastMasterPcmAtMs() > 2500
-	) {
-		masterReady = false;
-		unavailableReason =
-			latestState?.settings.fixedInputError != null
-				? 'fixed-input-capture-failed'
-				: getStandardMicSyncState().unresolved
-					? 'standard-mic-unresolved'
-					: !started.publishMaster
-						? 'master-not-routed'
-						: 'studio-pcm-stopped';
-		await applySendActive(started, false, gen);
-		await publishSendMode(true, unavailableReason);
-		return;
-	}
-	// Sender proof before claiming Master: unmute success is
-	// not sending. On failure stay explicit no-send, force
-	// the track off, and retry activation with the same
-	// backoff latch as unmute failures (watchdog-driven).
-	const proof = await proveMasterSender(started, gen);
-	if (handle !== started || gen !== generation || participant == null) return;
-	if (proof == null) {
-		if (gateAckFailed) {
-			masterReady = false;
-			unavailableReason = 'gate-ack-failed';
-			await applySendActive(started, false, gen);
-			await publishSendMode(true, unavailableReason);
-			return;
-		}
-		console.warn('[studio] Master sender proof failed; explicit no-send, will retry', {
-			proof: lastSenderProof,
-		});
+	activationCounters.attempts += 1;
+	masterReady = false;
+	unavailableReason = 'master-activation-proving';
+	const provingDelivered = await publishSendMode(true, unavailableReason, episode);
+	if (activationStale(started, gen, epoch, episode)) return;
+	if (!provingDelivered) {
+		// The media adapter never observed the explicit
+		// no-send state inside the deadline (hung standard-
+		// mic publish/unpublish): unmuting Master behind it
+		// could double-send or claim over a stale send.
+		// Fail closed named, backoff, watchdog retries —
+		// the bounded delivery releases this activation
+		// instead of stalling it (and the chain) forever.
+		activationCounters.failures += 1;
 		sendActiveFailureHandle = started;
 		sendActiveFailureCount += 1;
 		sendActiveRetryAtMs = Date.now() + studioSendActiveRetryDelayMs(sendActiveFailureCount);
-		sendActiveFailureReason = 'master-sender-unproven';
+		sendActiveFailureReason = 'voice-send-listener-timeout';
 		masterReady = false;
-		unavailableReason = 'master-sender-unproven';
-		await applySendActive(started, false, gen);
-		await publishSendMode(true, unavailableReason);
+		unavailableReason = 'voice-send-listener-timeout';
+		await applySendActive(started, false, gen, epoch, episode);
+		if (!activationStale(started, gen, epoch, episode)) {
+			void publishSendMode(true, unavailableReason, episode);
+		}
 		return;
 	}
-	if (
-		gateAckFailed ||
-		latestState?.settings.fixedInputError != null ||
-		getStandardMicSyncState().unresolved ||
-		Date.now() - started.lastMasterPcmAtMs() > 2500
-	) {
-		masterReady = false;
-		unavailableReason = gateAckFailed
-			? 'gate-ack-failed'
-			: latestState?.settings.fixedInputError != null
-				? 'fixed-input-capture-failed'
-				: getStandardMicSyncState().unresolved
-					? 'standard-mic-unresolved'
-					: 'studio-pcm-stopped';
-		await applySendActive(started, false, gen);
-		await publishSendMode(true, unavailableReason);
+	const unmuted = await applySendActive(started, true, gen, epoch, episode);
+	if (!unmuted) {
+		// Failure already published explicit unavailable,
+		// unless this activation was cancelled meanwhile
+		// (then the cancelling reason owns the state).
+		if (!activationStale(started, gen, epoch, episode)) {
+			activationCounters.failures += 1;
+			await publishSendMode(true, unavailableReason, episode);
+		}
 		return;
 	}
+	if (activationStale(started, gen, epoch, episode)) {
+		// Cancelled/superseded while unmuting: the canceller
+		// already disabled the track and published its
+		// reason; re-disable defensively, publish nothing.
+		void started.setSendActive(false).catch(() => undefined);
+		return;
+	}
+	// Conditions may have changed while the unmute was in
+	// flight (a deactivation superseding it in the bridge
+	// resolves as success there): re-check, gate ack
+	// included, so a superseded activation cannot resurrect
+	// Master behind an explicit no-send.
+	const postUnmuteBlock = masterActivationBlockReason(started, {requirePcmFresh: true});
+	if (postUnmuteBlock != null) {
+		activationCounters.aborts += 1;
+		masterReady = false;
+		unavailableReason = postUnmuteBlock;
+		await applySendActive(started, false, gen, epoch, episode);
+		if (!activationStale(started, gen, epoch, episode)) {
+			await publishSendMode(true, unavailableReason, episode);
+		}
+		return;
+	}
+	// Sender+PCM proof before claiming Master: unmute
+	// success is not sending.
+	const result = await proveMasterSender(started, gen, epoch, episode);
+	if (activationStale(started, gen, epoch, episode)) {
+		void started.setSendActive(false).catch(() => undefined);
+		return;
+	}
+	if (result.status === 'aborted') {
+		activationCounters.aborts += 1;
+		masterReady = false;
+		unavailableReason = result.reason;
+		await applySendActive(started, false, gen, epoch, episode);
+		if (!activationStale(started, gen, epoch, episode)) {
+			await publishSendMode(true, unavailableReason, episode);
+		}
+		return;
+	}
+	if (result.status === 'unproven') {
+		activationCounters.failures += 1;
+		console.warn('[studio] Master sender proof failed; explicit no-send, will retry', {
+			reason: result.reason,
+			proof: lastSenderProof,
+			activationCounters: getStudioMasterActivationCounters(),
+		});
+		masterReady = false;
+		unavailableReason = result.reason;
+		if (result.reason !== 'studio-pcm-stopped') {
+			// Backoff latch as for unmute failures
+			// (watchdog-driven retry, never permanent).
+			// studio-pcm-stopped gets no latch: the watchdog
+			// reactivates as soon as PCM frames resume.
+			sendActiveFailureHandle = started;
+			sendActiveFailureCount += 1;
+			sendActiveRetryAtMs = Date.now() + studioSendActiveRetryDelayMs(sendActiveFailureCount);
+			sendActiveFailureReason = result.reason;
+		}
+		await applySendActive(started, false, gen, epoch, episode);
+		if (!activationStale(started, gen, epoch, episode)) {
+			await publishSendMode(true, unavailableReason, episode);
+		}
+		return;
+	}
+	const finalBlock = masterActivationBlockReason(started, {requirePcmFresh: true});
+	if (finalBlock != null) {
+		activationCounters.aborts += 1;
+		masterReady = false;
+		unavailableReason = finalBlock;
+		await applySendActive(started, false, gen, epoch, episode);
+		if (!activationStale(started, gen, epoch, episode)) {
+			await publishSendMode(true, unavailableReason, episode);
+		}
+		return;
+	}
+	activationCounters.proofs += 1;
+	activationCounters.lastProofAtMs = Date.now();
+	masterAudibleProven = result.audible;
+	// A silent/quiet claim does not erase accumulated
+	// gate-open mismatch evidence from churn before the
+	// claim; proven audible content does.
+	resetMasterGateOpenBaselines();
+	if (result.audible) clearMasterGateOpenAccumulation();
 	masterReady = true;
 	unavailableReason = started.voiceSend;
-	await publishSendMode(true, started.voiceSend);
+	const claimDelivered = await publishSendMode(true, started.voiceSend, episode);
+	if (!claimDelivered && !activationStale(started, gen, epoch, episode)) {
+		// Sender proof landed but the media adapter never
+		// observed the Master claim inside the deadline, so
+		// standard-mic removal is unproven: drop the claim
+		// to named explicit no-send with backoff instead of
+		// claiming Master over a possibly-live second send.
+		activationCounters.failures += 1;
+		sendActiveFailureHandle = started;
+		sendActiveFailureCount += 1;
+		sendActiveRetryAtMs = Date.now() + studioSendActiveRetryDelayMs(sendActiveFailureCount);
+		sendActiveFailureReason = 'voice-send-listener-timeout';
+		masterReady = false;
+		masterAudibleProven = false;
+		unavailableReason = 'voice-send-listener-timeout';
+		await applySendActive(started, false, gen, epoch, episode);
+		if (!activationStale(started, gen, epoch, episode)) {
+			void publishSendMode(true, unavailableReason, episode);
+		}
+	}
 }
 
-function watchVoicePcm(started: StudioBridgeHandle, gen: number): void {
-	// Mid-call watchdog: PCM cessation or a fixed-input capture
-	// failure deactivates Master and shows explicit no-send;
-	// recovery (fresh PCM, error cleared) reactivates it. The
-	// standard mic is never substituted.
-	const watchdog = setInterval(() => {
-		if (handle !== started || gen !== generation || participant == null) {
-			clearInterval(watchdog);
-			return;
+
+/**
+ * Gate-open audible re-proof evaluation (watchdog tick and
+ * synchronously on gate open). Returns true when it failed
+ * Master closed. Mismatch time accumulates across
+ * close/open churn in masterGateOpenAccumulatedMs;
+ * quiet-but-live (empty-but-valid) ends the current
+ * mismatch stretch without adding silence time and keeps
+ * the claim, audible proof pending against the baseline.
+ */
+function evaluateMasterGateOpenProof(started: StudioBridgeHandle): boolean {
+	if (!masterReady || masterAudibleProven) return false;
+	const nowMs = Date.now();
+	if (masterGateClosed()) {
+		foldMasterGateMismatch(nowMs);
+		if (masterGateOpenSinceMs != null) {
+			masterGateTotalOpenMs += Math.max(0, nowMs - masterGateOpenSinceMs);
+			masterGateOpenSinceMs = null;
 		}
-		const fixedError = latestState?.settings.fixedInputError ?? null;
-		const pcmFresh = Date.now() - started.lastMasterPcmAtMs() <= 2500;
-		if (gateAckFailed) {
-			if (masterReady || voiceSendState.mode === 'master') {
-				masterReady = false;
-				unavailableReason = 'gate-ack-failed';
-				void applySendActive(started, false, gen);
-				void publishSendMode(true, unavailableReason);
+		masterGateOpenBaseline = null;
+		masterGateClosedBaseline = captureGateOpenBaseline(started);
+		return false;
+	}
+	if (masterGateOpenSinceMs == null) masterGateOpenSinceMs = nowMs;
+	if (masterGateOpenBaseline == null) {
+		masterGateOpenBaseline = masterGateClosedBaseline ?? captureGateOpenBaseline(started);
+	}
+	const baseline = masterGateOpenBaseline;
+	const content = typeof started.masterContentCounters === 'function' ? started.masterContentCounters() : null;
+	const worklet =
+		typeof started.masterWorkletCounters === 'function'
+			? started.masterWorkletCounters()
+			: lastSenderProofHandle === started
+				? (lastSenderProof?.worklet ?? null)
+				: null;
+	// First fresh worklet report after gate open becomes
+	// the drawn baseline (advance must happen after it,
+	// never from cumulative pre-open drawing).
+	if (
+		baseline.workletDrawnFrames == null &&
+		worklet != null &&
+		nowMs - worklet.lastReportAtMs <= STUDIO_GATE_OPEN_WORKLET_FRESH_MS
+	) {
+		masterGateOpenBaseline = {
+			...baseline,
+			workletDrawnFrames: worklet.drawnFrames,
+			workletDrawnNonSilentFrames: worklet.drawnNonSilentFrames,
+		};
+	}
+	const evaluation = evaluateStudioGateOpenAudibleProof(masterGateOpenBaseline, {
+		pcmNonSilentFrames: content?.nonSilentFrames ?? null,
+		pcmFrames: content?.frames ?? null,
+		worklet,
+		nowMs,
+	});
+	if (evaluation.proven) {
+		masterAudibleProven = true;
+		gateOpenProofCounters.proofs += 1;
+		resetMasterGateOpenBaselines();
+		clearMasterGateOpenAccumulation();
+		refreshVoiceSendCounters();
+		return false;
+	}
+	if (evaluation.quietAlive) {
+		// Quiet-but-live: claim stands, audible proof stays
+		// pending against the same baseline, and silence
+		// itself adds no mismatch time. Mismatch folded
+		// from earlier churn stretches is preserved: a
+		// quiet tick does not erase a broken-hop history,
+		// it only stops the clock while content is silent.
+		foldMasterGateMismatch(nowMs);
+		if (!masterGateQuietAliveCounted) {
+			masterGateQuietAliveCounted = true;
+			gateOpenProofCounters.quietAlive += 1;
+		}
+		refreshVoiceSendCounters();
+		return false;
+	}
+	if (masterGateMismatchSinceMs == null) masterGateMismatchSinceMs = nowMs;
+	masterGateLastMismatchReason = evaluation.reason;
+	if (
+		evaluation.reason != null &&
+		masterGateOpenAccumulatedMs + (nowMs - masterGateMismatchSinceMs) >= STUDIO_MASTER_GATE_OPEN_PROOF_MS
+	) {
+		const reason = evaluation.reason;
+		activationCounters.failures += 1;
+		gateOpenProofCounters.failures += 1;
+		gateOpenProofCounters.lastFailureReason = reason;
+		sendActiveFailureHandle = started;
+		sendActiveFailureCount += 1;
+		sendActiveRetryAtMs = nowMs + studioSendActiveRetryDelayMs(sendActiveFailureCount);
+		sendActiveFailureReason = reason;
+		// The failure consumes the accumulated evidence;
+		// the next open re-proves immediately from zero.
+		cancelMasterActivation(reason);
+		return true;
+	}
+	return false;
+}
+
+/**
+ * Note a desired-gate transition synchronously. Closing
+ * re-arms audible re-proof (fresh closed baseline,
+ * audible proof dropped) while PRESERVING accumulated
+ * mismatch time; opening starts re-proof immediately
+ * (evaluation for a claimed Master, activation for a
+ * latched/unclaimed one) instead of waiting for the next
+ * watchdog tick or a backoff expiry. Called from the
+ * desired-gate subscription (PTT taps between ticks are
+ * seen) and re-noted on the watchdog tick as a backstop.
+ */
+function noteMasterGateTransition(): void {
+	const gateClosedNow = masterGateClosed();
+	const nowMs = Date.now();
+	if (masterGateWasClosed == null) {
+		masterGateWasClosed = gateClosedNow;
+		if (!gateClosedNow && masterGateOpenSinceMs == null) masterGateOpenSinceMs = nowMs;
+		if (gateClosedNow && handle != null && handle !== retiredHandle) {
+			masterGateClosedBaseline = captureGateOpenBaseline(handle);
+		}
+		return;
+	}
+	if (gateClosedNow === masterGateWasClosed) return;
+	masterGateWasClosed = gateClosedNow;
+	gateOpenProofCounters.churnTransitions += 1;
+	const started = handle != null && handle !== retiredHandle && !orphanedHandles.has(handle) ? handle : null;
+	if (gateClosedNow) {
+		gateOpenProofCounters.gateCloses += 1;
+		foldMasterGateMismatch(nowMs);
+		if (masterGateOpenSinceMs != null) {
+			masterGateTotalOpenMs += Math.max(0, nowMs - masterGateOpenSinceMs);
+			masterGateOpenSinceMs = null;
+		}
+		masterAudibleProven = false;
+		masterGateOpenBaseline = null;
+		masterGateQuietAliveCounted = false;
+		if (started != null) masterGateClosedBaseline = captureGateOpenBaseline(started);
+	} else {
+		gateOpenProofCounters.gateOpens += 1;
+		masterGateOpenSinceMs = nowMs;
+		masterGateOpenBaseline = masterGateClosedBaseline;
+		masterGateQuietAliveCounted = false;
+		if (started != null && participant != null && started.publishMaster) {
+			gateOpenProofCounters.reproofAttempts += 1;
+			if (
+				sendActiveFailureHandle === started &&
+				(sendActiveFailureReason === 'master-content-silent' ||
+					sendActiveFailureReason === 'master-worklet-not-drawing' ||
+					sendActiveFailureReason === 'master-worklet-content-silent')
+			) {
+				resetSendActiveFailure();
 			}
+			if (!masterReady) {
+				void activateStudioVoice(started, generation);
+			} else if (masterActivationBlockReason(started, {requirePcmFresh: true}) == null) {
+				evaluateMasterGateOpenProof(started);
+			}
+		}
+	}
+	if (participant != null) refreshVoiceSendCounters();
+}
+
+/** Handle that already owns a watchdog (one per handle). */
+let watchdogHandle: StudioBridgeHandle | null = null;
+
+function watchVoicePcm(started: StudioBridgeHandle): void {
+	// One watchdog per handle, owned by the handle — not by
+	// the room generation. A reconnect/hot-swap bumps the
+	// generation without restarting the bridge; tying the
+	// watchdog to the generation killed stall/PCM-cessation
+	// detection and reactivation for the rest of the call
+	// while Master stayed claimed. It dies only when the
+	// handle is replaced/retired or the call ends.
+	if (watchdogHandle === started) return;
+	watchdogHandle = started;
+	// Mid-call watchdog: PCM cessation, gate ack loss or a
+	// fixed-input capture failure deactivates Master (claimed
+	// or merely proving) and shows explicit no-send; recovery
+	// (fresh PCM, error cleared) reactivates it through the
+	// same proof. The standard mic is never substituted.
+	const watchdog = setInterval(() => {
+		if (handle !== started || participant == null || started === retiredHandle || orphanedHandles.has(started)) {
+			clearInterval(watchdog);
+			if (watchdogHandle === started) watchdogHandle = null;
 			return;
 		}
-		if (fixedError != null || getStandardMicSyncState().unresolved || !pcmFresh) {
-			if (masterReady || voiceSendState.mode === 'master') {
-				masterReady = false;
-				unavailableReason =
-					fixedError != null
-						? 'fixed-input-capture-failed'
-						: getStandardMicSyncState().unresolved
-							? 'standard-mic-unresolved'
-							: 'studio-pcm-stopped';
-				void applySendActive(started, false, gen);
-				void publishSendMode(true, unavailableReason);
+		noteMasterGateTransition();
+		const block = masterActivationBlockReason(started, {requirePcmFresh: true});
+		if (block != null) {
+			// Fail closed for a claimed OR proving Master.
+			// When neither, the explicit reason already
+			// published stands (no repeated mute calls).
+			if (masterReady || voiceSendState.mode === 'master' || activateInFlight?.handle === started) {
+				cancelMasterActivation(block);
+			} else if (unavailableReason !== block) {
+				// Named block (rate/jitter unmeasured or invalid)
+				// is the published no-send reason, not a stale one.
+				unavailableReason = block;
+				void publishSendMode(true, block);
 			}
 			return;
 		}
 		if (!masterReady && started.publishMaster) {
-			void activateStudioVoice(started, gen);
+			void activateStudioVoice(started, generation);
 			return;
 		}
+		// Gate-open audible re-proof (see
+		// evaluateMasterGateOpenProof): accumulated across
+		// churn, quiet-but-live keeps the claim.
+		if (evaluateMasterGateOpenProof(started)) return;
+		// External counter evidence stays fresh while claimed
+		// (jitter gaps, drawn/underrun frames), without
+		// re-delivering an unchanged claim to listeners.
+		if (masterReady) refreshVoiceSendCounters();
 		// Claimed Master: sender counters must keep increasing.
 		// PCM fresh + counters stalled = publication exists but
 		// nothing leaves; downgrade to explicit no-send and let
 		// the backoff latch retry activation (re-unmute+proof).
+		// The stall deadline is evaluated HERE, on the watchdog
+		// tick — never inside probe completion — so a hung
+		// getStats cannot disable it: counters that stop
+		// advancing fail closed at STUDIO_SENDER_STALL_MS
+		// whether probes hang, fail, or return frozen values.
+		if (masterReady && lastSenderAdvancedAtMs > 0 && Date.now() - lastSenderAdvancedAtMs > STUDIO_SENDER_STALL_MS) {
+			console.warn('[studio] Master sender stalled; explicit no-send, will retry', {
+				proof: lastSenderProof,
+				activationCounters: getStudioMasterActivationCounters(),
+			});
+			activationCounters.failures += 1;
+			sendActiveFailureHandle = started;
+			sendActiveFailureCount += 1;
+			sendActiveRetryAtMs = Date.now() + studioSendActiveRetryDelayMs(sendActiveFailureCount);
+			sendActiveFailureReason = 'master-sender-stalled';
+			cancelMasterActivation('master-sender-stalled');
+			return;
+		}
 		if (masterReady && !senderProbeInFlight) {
 			senderProbeInFlight = true;
-			void started
-				.probeMasterSender()
+			const probeGeneration = ++senderProbeGeneration;
+			void probeSenderBounded(() => started.probeMasterSender(), STUDIO_SENDER_PROBE_TIMEOUT_MS, activationCounters)
 				.then((proof) => {
-					if (handle !== started || gen !== generation || !masterReady) return;
-					const previous =
-						lastSenderProofHandle === started ? lastSenderProof : null;
-					lastSenderProof = proof;
-					lastSenderProofHandle = started;
-					if (masterSenderProofAdvanced(previous, proof)) {
-						lastSenderAdvancedAtMs = Date.now();
+					if (
+						proof == null ||
+						probeGeneration !== senderProbeGeneration ||
+						handle !== started ||
+						participant == null ||
+						!masterReady
+					) {
 						return;
 					}
-					if (
-						lastSenderAdvancedAtMs > 0 &&
-						Date.now() - lastSenderAdvancedAtMs > STUDIO_SENDER_STALL_MS
-					) {
-						console.warn('[studio] Master sender stalled; explicit no-send, will retry', {
+					const previous = lastSenderProofHandle === started ? lastSenderProof : null;
+					lastSenderProof = proof;
+					lastSenderProofHandle = started;
+					// Abnormal sender (muted/ended/disabled/
+					// context lost or wrong-rate/stats dead)
+					// fails closed on this probe, not after
+					// the stall deadline.
+					const abnormal = studioSenderAbnormalReason(proof, {
+						expectActive: true,
+						prefix: 'master',
+					});
+					const contentInvalid =
+						previous?.content != null &&
+						proof.content != null &&
+						proof.content.nonFiniteSamples > previous.content.nonFiniteSamples
+							? 'studio-pcm-content-invalid'
+							: null;
+					const failReason = abnormal ?? contentInvalid;
+					if (failReason != null) {
+						console.warn('[studio] Master sender abnormal; explicit no-send, will retry', {
+							reason: failReason,
 							proof,
+							activationCounters: getStudioMasterActivationCounters(),
 						});
+						activationCounters.failures += 1;
 						sendActiveFailureHandle = started;
 						sendActiveFailureCount += 1;
-						sendActiveRetryAtMs =
-							Date.now() + studioSendActiveRetryDelayMs(sendActiveFailureCount);
-						sendActiveFailureReason = 'master-sender-stalled';
-						masterReady = false;
-						unavailableReason = 'master-sender-stalled';
-						void applySendActive(started, false, gen);
-						void publishSendMode(true, unavailableReason);
+						sendActiveRetryAtMs = Date.now() + studioSendActiveRetryDelayMs(sendActiveFailureCount);
+						sendActiveFailureReason = failReason;
+						cancelMasterActivation(failReason);
+						return;
 					}
+					// Liveness after the audible claim: quiet is
+					// valid, drawn/rate/jitter/counters must move.
+					if (evaluateStudioSenderProof(previous, proof).advanced) {
+						lastSenderAdvancedAtMs = Date.now();
+						if (!masterGateClosed() && studioSenderProofAudible(previous, proof)) {
+							masterAudibleProven = true;
+						}
+					}
+					// Frozen counters need no action here: the
+					// watchdog tick owns the stall deadline.
 				})
-				.catch(() => undefined)
 				.finally(() => {
-					senderProbeInFlight = false;
+					if (probeGeneration === senderProbeGeneration) {
+						senderProbeInFlight = false;
+					}
 				});
 		}
-	}, 500);
+	}, 250);
 	let timedOut = false;
 	const timer = setTimeout(() => {
 		timedOut = true;
 		if (
 			handle === started &&
-			gen === generation &&
+			participant != null &&
+			started !== retiredHandle &&
 			!masterReady &&
+			activateInFlight?.handle !== started &&
 			unavailableReason !== sendActiveFailureReason
 		) {
 			unavailableReason = 'studio-pcm-timeout';
 			void publishSendMode(true, unavailableReason);
 		}
-	}, 2500);
+	}, STUDIO_MASTER_PCM_FRESH_MS);
 	void started.firstMasterPcm.then((arrived) => {
 		clearTimeout(timer);
 		if (!arrived) return;
+		if (handle !== started || participant == null || started === retiredHandle || orphanedHandles.has(started)) return;
 		if (timedOut) {
 			console.info('[studio] studio PCM arrived after unavailable; switching voice send');
 		}
-		void activateStudioVoice(started, gen);
+		void activateStudioVoice(started, generation);
 	});
 }
 
-/** Restart identity of a bridge shape (exported for tests). */
+/** Restart identity of a bridge shape (exported for tests).
+ * Only publish-options shape (bitrate/preset) restarts the
+ * bridge. Proof/intent flips — Master routing, share
+ * designation/output identity, screen-share suppression —
+ * are applied per track by updateSettings: restarting the
+ * whole bridge for a flip dropped the claimed Master (and
+ * the share) for a stop/start/re-proof gap, which is the
+ * proof-flip Master-drop defect. */
 export function studioBridgeKey(settings: StudioBridgeSettings): string {
 	try {
 		return JSON.stringify({
-			masterRouted: settings.masterRouted !== false,
 			audioBitrateKbps: settings.audioBitrateKbps ?? null,
 			musicPreset: settings.musicPreset ?? null,
-			audioShareEnabled: settings.audioShare?.enabled === true,
-			// Direct-audio handoff: screen direct live drops the
-			// audio-share track, mute/stop brings it back.
-			screenShareAudioDirect: settings.screenShareAudioDirect === true,
-			// Output identity, not just its display name: a
-			// same-named different device, another group, or
-			// another IF channel pair is a different capture.
-			audioShareOutputId: settings.audioShare?.outputId ?? null,
-			audioShareOutputGroup: settings.audioShare?.outputGroup ?? null,
-			audioShareOutputName: settings.audioShare?.outputName ?? null,
-			audioShareChannelPairStart: settings.audioShare?.channelPairStart ?? null,
 		});
 	} catch {
 		return '';
@@ -928,43 +2925,201 @@ export function studioBridgeKey(settings: StudioBridgeSettings): string {
 }
 
 function bridgeKey(state: StudioBridgeState): string {
-	// Only settings that change the published track shape may
-	// restart the bridge. The bridge state also carries low-spec
-	// hooks and the tier-change reason, which change under load
-	// during a call; restarting on those unpublishes Master
-	// mid-call for no audio reason. masterRouted is in the key:
-	// fixing dead-end routing live must publish Master.
 	return studioBridgeKey(state.settings);
 }
 
 /** Schedule one retry of the latest desired state (start or stop
  * failure) with backoff; a newer state/disconnect supersedes it. */
 function scheduleRetry(gen: number): void {
-	if (startRetryAttempts >= START_RETRY_MAX_ATTEMPTS) return;
+	// Retries never exhaust: the delay caps at 15 s, but a
+	// hung stop/start must keep retrying (counted) instead
+	// of abandoning a retired handle that blocks every
+	// replacement bridge until the next state push. A
+	// disconnect cleanup (participant null, latestState
+	// null) is still a live retry target; only a newer
+	// generation supersedes it.
 	clearStartRetry();
 	const delay = studioBridgeRetryDelayMs(startRetryAttempts);
 	startRetryAttempts += 1;
 	startRetryTimer = setTimeout(() => {
 		startRetryTimer = null;
-		if (gen !== generation || participant == null) return;
+		if (gen !== generation) return;
+		if (participant == null && latestState != null) return;
 		void reconcile(latestState);
 	}, delay);
+}
+
+/** Reconcile episode: bumped per reconcile start and at
+ * deadline abandonment. A reconcile abandoned at the
+ * overall deadline keeps running in the background, but
+ * every publish/start/stop/activation decision it makes
+ * afterwards is stale and discarded (counted as
+ * zombieDiscards); the latest-state reconcile owns the
+ * send, the handle, the claim and the counters. */
+let reconcileEpisode = 0;
+let inputVolumeMigrationDone = false;
+
+function reconcileStale(episode: number): boolean {
+	return episode !== reconcileEpisode;
+}
+
+/** True (counted) when this episode is a deadline zombie
+ * and its pending mutation must be discarded. */
+function discardZombie(episode: number): boolean {
+	if (!reconcileStale(episode)) return false;
+	countZombieDiscard();
+	return true;
+}
+
+/**
+ * Single-flight bounded stop per handle, shared by the
+ * current-handle stop and orphan stop retries: concurrent
+ * callers (zombie + drain, reconcile + orphan timer) join
+ * one stop() instead of issuing duplicates. Failures are
+ * counted once per actual attempt.
+ */
+const stopInFlight = new Map<StudioBridgeHandle, Promise<boolean>>();
+
+function stopHandleOnce(target: StudioBridgeHandle): Promise<boolean> {
+	const existing = stopInFlight.get(target);
+	if (existing != null) return existing;
+	let promise: Promise<boolean> = Promise.resolve(false);
+	promise = (async (): Promise<boolean> => {
+		try {
+			await withStudioBridgeTimeout(target.stop(), STUDIO_BRIDGE_STOP_TIMEOUT_MS, 'stop');
+			return true;
+		} catch (error) {
+			reconcileCounters.stopFailures += 1;
+			console.warn('[studio] PCM bridge stop failed; handle stays registered, will retry', error);
+			return false;
+		} finally {
+			if (stopInFlight.get(target) === promise) stopInFlight.delete(target);
+		}
+	})();
+	stopInFlight.set(target, promise);
+	return promise;
+}
+
+/**
+ * Orphaned handles: superseded/late starts that are not
+ * the current handle but may still hold published tracks.
+ * Their stop retries are single-flight, backoff-bounded
+ * (1s/2s/4s/8s/15s cap, timer-driven even without a next
+ * reconcile), and counted. While any orphan remains,
+ * Master/share activation is blocked (bridge-stop-failed)
+ * so a replacement never double-publishes beside it; when
+ * the last orphan stops, the latest state re-reconciles.
+ */
+const orphanStopState = new Map<
+	StudioBridgeHandle,
+	{attempts: number; nextAttemptAtMs: number}
+>();
+let orphanStopTimer: ReturnType<typeof setTimeout> | null = null;
+
+function scheduleOrphanStopTimer(): void {
+	if (orphanStopTimer != null) clearTimeout(orphanStopTimer);
+	orphanStopTimer = null;
+	if (orphanedHandles.size === 0) return;
+	const nowMs = Date.now();
+	let earliest = Number.POSITIVE_INFINITY;
+	for (const orphan of orphanedHandles) {
+		const state = orphanStopState.get(orphan);
+		if (state != null && !stopInFlight.has(orphan)) {
+			earliest = Math.min(earliest, state.nextAttemptAtMs);
+		}
+	}
+	if (!Number.isFinite(earliest)) return;
+	orphanStopTimer = setTimeout(
+		() => {
+			orphanStopTimer = null;
+			stopOrphanedHandles();
+		},
+		Math.max(0, earliest - nowMs),
+	);
+	(orphanStopTimer as {unref?: () => void}).unref?.();
+}
+
+function registerOrphanedHandle(orphan: StudioBridgeHandle): void {
+	if (orphan === handle) return; // owned by the current-handle path
+	if (!orphanedHandles.has(orphan)) {
+		orphanedHandles.add(orphan);
+		orphanStopState.set(orphan, {attempts: 0, nextAttemptAtMs: 0});
+		reconcileCounters.orphanRegistrations += 1;
+		if (participant != null) refreshVoiceSendCounters();
+	}
+	stopOrphanedHandles();
+}
+
+function stopOrphanedHandles(): void {
+	const nowMs = Date.now();
+	for (const orphan of [...orphanedHandles]) {
+		if (orphan === handle) {
+			// Became the current handle: its stop is owned
+			// by stopCurrentHandle, not the orphan retry.
+			orphanedHandles.delete(orphan);
+			orphanStopState.delete(orphan);
+			continue;
+		}
+		if (stopInFlight.has(orphan)) continue;
+		const state = orphanStopState.get(orphan) ?? {attempts: 0, nextAttemptAtMs: 0};
+		orphanStopState.set(orphan, state);
+		if (nowMs < state.nextAttemptAtMs) continue;
+		state.attempts += 1;
+		reconcileCounters.orphanStopAttempts += 1;
+		void stopHandleOnce(orphan).then((stopped) => {
+			if (stopped) {
+				reconcileCounters.orphanStopSuccesses += 1;
+				if (participant != null) refreshVoiceSendCounters();
+				orphanedHandles.delete(orphan);
+				orphanStopState.delete(orphan);
+				if (retiredHandle === orphan) retiredHandle = null;
+				scheduleOrphanStopTimer();
+				// Last orphan gone: the blocked latest state
+				// (start/claim/share) can proceed now.
+				if (orphanedHandles.size === 0 && participant != null && latestState != null) {
+					void reconcile(latestState);
+				}
+			} else {
+				reconcileCounters.orphanStopFailures += 1;
+				if (participant != null) refreshVoiceSendCounters();
+				state.nextAttemptAtMs = Date.now() + studioBridgeRetryDelayMs(state.attempts - 1);
+				scheduleOrphanStopTimer();
+			}
+		});
+	}
+	scheduleOrphanStopTimer();
 }
 
 /**
  * Stop the current handle. Returns false when stop failed: the
  * handle stays registered (its tracks may still be published) and
  * the caller must not start a replacement — that would double
- * publish Master/share. A retry is scheduled instead.
+ * publish Master/share. A retry is scheduled instead. A
+ * deadline-zombie episode never stops the (possibly
+ * replacement) current handle.
  */
-async function stopCurrentHandle(gen: number): Promise<boolean> {
+async function stopCurrentHandle(gen: number, episode: number | null = null): Promise<boolean> {
+	if (episode != null && discardZombie(episode)) return false;
 	if (handle == null) return true;
 	const current = handle;
-	try {
-		await withStudioBridgeTimeout(current.stop(), STUDIO_BRIDGE_STOP_TIMEOUT_MS, 'stop');
-	} catch (error) {
-		console.warn('[studio] PCM bridge stop failed; keeping handle, will retry', error);
-		scheduleRetry(gen);
+	// Retire before stopping: a proving/claimed Master on
+	// this handle is cancelled now, and if the stop fails
+	// the handle stays registered only so its stop can be
+	// retried — the watchdog must never reactivate the old
+	// shape/participant behind the explicit no-send.
+	retiredHandle = current;
+	activationEpoch += 1;
+	masterReady = false;
+	const stopped = await stopHandleOnce(current);
+	if (!stopped) {
+		if (handle !== current) {
+			// A replacement owns `handle` now: this handle
+			// becomes an orphan with bounded stop retries,
+			// never a resurrected current handle.
+			registerOrphanedHandle(current);
+		} else if (episode == null || !reconcileStale(episode)) {
+			scheduleRetry(gen);
+		}
 		return false;
 	}
 	if (handle === current) {
@@ -972,152 +3127,261 @@ async function stopCurrentHandle(gen: number): Promise<boolean> {
 		handleKey = null;
 		handleParticipant = null;
 	}
+	if (retiredHandle === current) retiredHandle = null;
 	return true;
 }
 
-async function reconcileNow(): Promise<void> {
+async function reconcileNow(episode: number): Promise<void> {
+	if (discardZombie(episode)) return;
 	const state = latestState;
 	const gen = generation;
+	stopOrphanedHandles();
 	if (VOICE_SEND_GATE >= 1 && participant != null && state != null) {
 		// One-time legacy input-volume fold and standard-device
 		// verification land before Master can publish, so the
 		// first audible frame already uses the unified state
 		// and the selected device.
-		await withStudioBridgeTimeout(
-			ensureFixedTrackInputVolumeMigrated(),
-			STUDIO_BRIDGE_START_TIMEOUT_MS,
-			'input-volume-migration',
-		).catch(() => null);
-		await withStudioBridgeTimeout(
-			verifyStandardMicSync(),
-			STUDIO_BRIDGE_START_TIMEOUT_MS,
-			'mic-sync-verify',
-		).catch(() => getStandardMicSyncState());
-		if (gen !== generation) return;
+		if (!inputVolumeMigrationDone) {
+			// One-time fold: re-running it on every state push
+			// only added滞留 to the chain. A timeout leaves it
+			// undone for the next reconcile.
+			await withStudioBridgeTimeout(
+				ensureFixedTrackInputVolumeMigrated(),
+				STUDIO_BRIDGE_VERIFY_TIMEOUT_MS,
+				'input-volume-migration',
+			).then(
+				() => {
+					// A zombie landing late must not mark the
+					// one-time fold done for the drain.
+					if (!reconcileStale(episode)) inputVolumeMigrationDone = true;
+					else countZombieDiscard();
+				},
+				() => null,
+			);
+		}
+		await withStudioBridgeTimeout(verifyStandardMicSync(), STUDIO_BRIDGE_VERIFY_TIMEOUT_MS, 'mic-sync-verify').catch(
+			() => getStandardMicSyncState(),
+		);
+		if (gen !== generation || discardZombie(episode)) return;
 	}
 	const voiceWanted = participant != null;
 	const wantBridge = voiceWanted && bridgeWanted(state);
 	if (!wantBridge || state == null || participant == null) {
+		if (discardZombie(episode)) return;
 		clearStartRetry();
 		startRetryAttempts = 0;
-		if (!(await stopCurrentHandle(gen))) {
+		if (!(await stopCurrentHandle(gen, episode))) {
 			// A share track may still be live; keep retrying its
 			// stop. The Gate 0 standard send is unaffected.
-			if (voiceWanted) await publishSendMode(true, unavailableReason);
+			if (voiceWanted && !discardZombie(episode)) {
+				unavailableReason = VOICE_SEND_GATE <= 0 ? 'gate0-standard-send' : 'bridge-stop-failed';
+				await publishSendMode(true, unavailableReason, episode);
+			}
 			return;
 		}
+		if (discardZombie(episode)) return;
 		masterReady = false;
 		unavailableReason = voiceWanted ? 'gate0-standard-send' : 'bridge-not-wanted';
-		await publishSendMode(voiceWanted, unavailableReason);
+		await publishSendMode(voiceWanted, unavailableReason, episode);
 		return;
 	}
-	const effectiveSettings: StudioBridgeSettings =
-		VOICE_SEND_GATE >= 1 && getStandardMicSyncState().unresolved
-			? {...state.settings, masterRouted: false}
-			: state.settings;
+	// Orphan gate: a superseded/late handle is still
+	// stopping beside the desired bridge. Starting or
+	// claiming beside it could double-publish, so this is
+	// explicit bridge-stop-failed no-send with bounded
+	// orphan stop retries; the orphan owner re-reconciles
+	// the latest state when the last orphan stops.
+	if (orphanedHandles.size > 0) {
+		if (masterReady || voiceSendState.mode === 'master' || activateInFlight != null) {
+			cancelMasterActivation('bridge-stop-failed');
+		} else {
+			masterReady = false;
+			unavailableReason = 'bridge-stop-failed';
+			await publishSendMode(true, unavailableReason, episode);
+		}
+		if (shareActive || shareActivateInFlight) {
+			shareActivationCounters.aborts += 1;
+			deactivateShareDirect('bridge-stop-failed');
+		}
+		scheduleRetry(gen);
+		return;
+	}
+	// Sync-unresolved is a Master block reason, not a routing
+	// rewrite: rewriting masterRouted flipped the bridge key
+	// and restarted/dropped Master on every sync flip. The
+	// track stays published muted; activation is blocked.
+	const effectiveSettings: StudioBridgeSettings = state.settings;
 	const key = bridgeKey({...state, settings: effectiveSettings});
-	if (handle != null && handleKey === key && handleParticipant === participant) {
+	if (handle != null && handle !== retiredHandle && handleKey === key && handleParticipant === participant) {
+		const current = handle;
+		if (discardZombie(episode)) return;
 		clearStartRetry();
 		startRetryAttempts = 0;
+		// Apply proof/intent flips per track first, even while
+		// Master is blocked: share suppression/designation and
+		// Master routing must take effect without a bridge
+		// restart and without dropping the other send. A flip
+		// failure is explicit share no-send + retry; it never
+		// drops a claimed Master.
+		if (typeof current.updateSettings === 'function') {
+			try {
+				await withStudioBridgeTimeout(
+					current.updateSettings(state.settings),
+					STUDIO_BRIDGE_UPDATE_SETTINGS_TIMEOUT_MS,
+					'update-settings',
+				);
+			} catch (error) {
+				if (discardZombie(episode)) return;
+				console.warn('[studio] bridge settings flip failed; share explicit no-send, retrying', error);
+				shareActivationCounters.failures += 1;
+				deactivateShareDirect('bridge-update-failed');
+				scheduleRetry(gen);
+			}
+			if (gen !== generation || participant == null || handle !== current || discardZombie(episode)) return;
+		}
+		if (discardZombie(episode)) return;
+		publishShareDirectProof(Date.now());
 		if (VOICE_SEND_GATE <= 0) {
-			await applySendActive(handle, false, gen);
-			await publishSendMode(true, unavailableReason);
+			await applySendActive(current, false, gen, activationEpoch, episode);
+			await publishSendMode(true, unavailableReason, episode);
+			return;
+		}
+		// Re-ensure the watchdog: a reconnect generation bump
+		// must not leave this handle unsupervised.
+		watchVoicePcm(current);
+		if (gateAckFailed()) {
+			masterReady = false;
+			unavailableReason = 'gate-ack-failed';
+			await applySendActive(current, false, gen, activationEpoch, episode);
+			await publishSendMode(true, unavailableReason, episode);
 			return;
 		}
 		if (state.settings.fixedInputError != null) {
 			masterReady = false;
 			unavailableReason = 'fixed-input-capture-failed';
-			await applySendActive(handle, false, gen);
-			await publishSendMode(true, unavailableReason);
+			await applySendActive(current, false, gen, activationEpoch, episode);
+			await publishSendMode(true, unavailableReason, episode);
 			return;
 		}
 		if (getStandardMicSyncState().unresolved) {
 			masterReady = false;
 			unavailableReason = 'standard-mic-unresolved';
-			await applySendActive(handle, false, gen);
-			await publishSendMode(true, unavailableReason);
+			await applySendActive(current, false, gen, activationEpoch, episode);
+			await publishSendMode(true, unavailableReason, episode);
 			return;
 		}
-		if (!handle.publishMaster) {
+		if (!current.publishMaster) {
 			masterReady = false;
 			unavailableReason = 'master-not-routed';
-			await applySendActive(handle, false, gen);
-			await publishSendMode(true, unavailableReason);
+			await applySendActive(current, false, gen, activationEpoch, episode);
+			await publishSendMode(true, unavailableReason, episode);
 			return;
 		}
-		if (masterReady) {
-			await applySendActive(handle, true, gen);
-		} else if (Date.now() - handle.lastMasterPcmAtMs() <= 2500 && handle.lastMasterPcmAtMs() > 0) {
-			await activateStudioVoice(handle, gen);
+		if (
+			masterReady &&
+			(current.lastMasterPcmAtMs() <= 0 || Date.now() - current.lastMasterPcmAtMs() > STUDIO_MASTER_PCM_FRESH_MS)
+		) {
+			// Claimed but PCM stopped: do not re-unmute a dead
+			// feed on a state push; fail closed now instead of
+			// waiting for the watchdog tick.
+			cancelMasterActivation('studio-pcm-stopped');
+		} else if (masterReady) {
+			await applySendActive(current, true, gen, activationEpoch, episode);
+		} else if (
+			Date.now() - current.lastMasterPcmAtMs() <= STUDIO_MASTER_PCM_FRESH_MS &&
+			current.lastMasterPcmAtMs() > 0
+		) {
+			await activateStudioVoice(current, gen, episode);
 		} else {
-			await applySendActive(handle, false, gen);
-			await publishSendMode(true, unavailableReason);
+			// Explicit named no-send, never a stale reason:
+			// PCM arrived before and stopped, or none yet.
+			unavailableReason = current.lastMasterPcmAtMs() > 0 ? 'studio-pcm-stopped' : 'master-activation-proving';
+			await applySendActive(current, false, gen, activationEpoch, episode);
+			await publishSendMode(true, unavailableReason, episode);
 		}
 		return;
 	}
-	// Captured before the restart drops the Master claim:
-	// the new publication may only re-claim Master after its
-	// own unmute succeeds.
-	const restartWasMaster = voiceSendState.mode === 'master';
+	// The new publication may only claim Master through its
+	// own activation proof.
 	if (handle != null) {
+		if (discardZombie(episode)) return;
 		// Settings or participant changed: restart with the new
 		// shape, but only after the old tracks are really gone.
-		// Nothing sends while restarting, so the Master claim
-		// is dropped up front instead of spanning the gap.
-		if (restartWasMaster) {
-			masterReady = false;
-			unavailableReason = 'bridge-restarting';
-			await publishSendMode(true, unavailableReason);
-		}
-		if (!(await stopCurrentHandle(gen))) {
+		// Nothing is claimed while restarting: the Master claim
+		// (or proving state) is dropped up front instead of
+		// spanning the stop/start/proof gap, whatever the
+		// previous state was.
+		activationEpoch += 1;
+		masterReady = false;
+		unavailableReason = VOICE_SEND_GATE <= 0 ? 'gate0-standard-send' : (stateBlockReason(state) ?? 'bridge-restarting');
+		await publishSendMode(true, unavailableReason, episode);
+		if (discardZombie(episode)) return;
+		if (!(await stopCurrentHandle(gen, episode))) {
 			// A hung/failed stop is explicit unavailable no-send
 			// (retry scheduled), never silent muted rejoin.
+			if (discardZombie(episode)) return;
 			masterReady = false;
 			unavailableReason = VOICE_SEND_GATE <= 0 ? 'gate0-standard-send' : 'bridge-stop-failed';
-			if (handle != null) await applySendActive(handle, false, gen);
-			await publishSendMode(true, unavailableReason);
+			if (handle != null) await applySendActive(handle, false, gen, activationEpoch, episode);
+			await publishSendMode(true, unavailableReason, episode);
+			return;
+		}
+		if (discardZombie(episode)) return;
+	}
+	const target = participant;
+	if (discardZombie(episode)) return;
+	if (handle != null) {
+		// A newer episode already owns a handle: this
+		// episode must not start a second bridge beside it.
+		countZombieDiscard();
+		return;
+	}
+	if (VOICE_SEND_GATE >= 1) {
+		masterReady = false;
+		unavailableReason =
+			stateBlockReason(state) ??
+			(effectiveSettings.masterRouted === false ? 'master-not-routed' : 'master-activation-proving');
+		await publishSendMode(true, unavailableReason, episode);
+		if (gen !== generation || participant !== target || discardZombie(episode)) return;
+		if (handle != null) {
+			countZombieDiscard();
 			return;
 		}
 	}
-	const target = participant;
 	try {
 		const started = await withStudioBridgeTimeout(
 			startStudioPcmBridge(target, effectiveSettings),
 			STUDIO_BRIDGE_START_TIMEOUT_MS,
 			'start',
 			// A start that resolves after the timeout must not
-			// leak a published Master/share track.
-			(late) => void late.stop().catch(() => undefined),
+			// leak a published Master/share track: register
+			// it as an orphan for single-flight, backoff-
+			// bounded stop retries (a fire-and-forget stop
+			// whose failure was swallowed leaked it live).
+			(late) => registerOrphanedHandle(late),
 		);
 		const stillWanted =
 			gen === generation &&
+			!reconcileStale(episode) &&
 			participant === target &&
+			handle == null &&
+			orphanedHandles.size === 0 &&
 			bridgeWanted(latestState) &&
 			latestState != null &&
-			bridgeKey({
-				...latestState,
-				settings:
-					VOICE_SEND_GATE >= 1 && getStandardMicSyncState().unresolved
-						? {...latestState.settings, masterRouted: false}
-						: latestState.settings,
-			}) === key;
+			bridgeKey(latestState) === key;
 		if (!stillWanted) {
-			// A newer desired state arrived while starting. Stop
-			// this one first; if that fails keep it registered so
-			// the retry stops it before any replacement publishes.
-			try {
-				await withStudioBridgeTimeout(started.stop(), STUDIO_BRIDGE_STOP_TIMEOUT_MS, 'stop');
-			} catch {
-				handle = started;
-				handleKey = null;
-				handleParticipant = target;
-				scheduleRetry(gen);
-				if (VOICE_SEND_GATE <= 0 && participant != null) {
-					await publishSendMode(true, unavailableReason);
-				}
-				return;
-			}
-			void reconcile(latestState);
+			// A newer desired state (or the deadline drain)
+			// superseded this start while it was in flight.
+			// The started handle is an orphan: bounded stop
+			// retries own it, it is never assigned as the
+			// current handle (zombie resurrection), never
+			// overwrites a replacement, and this episode
+			// publishes/schedules nothing further — the
+			// drain/latest state owns recovery, and the
+			// orphan gate blocks any replacement claim
+			// until its stop lands.
+			if (reconcileStale(episode)) countZombieDiscard();
+			registerOrphanedHandle(started);
 			return;
 		}
 		handle = started;
@@ -1125,13 +3389,42 @@ async function reconcileNow(): Promise<void> {
 		handleParticipant = target;
 		clearStartRetry();
 		startRetryAttempts = 0;
+		// Flips that arrived while starting apply per track;
+		// the watchdog supervises from the start even when
+		// Master is initially unrouted/blocked, so a later
+		// flip-on activates through proof without a restart.
+		if (latestState != null && typeof started.updateSettings === 'function') {
+			await withStudioBridgeTimeout(
+				started.updateSettings(latestState.settings),
+				STUDIO_BRIDGE_SEND_ACTIVE_TIMEOUT_MS,
+				'update-settings',
+			).catch((error: unknown) => {
+				if (reconcileStale(episode)) {
+					countZombieDiscard();
+					return;
+				}
+				console.warn('[studio] bridge settings flip after start failed', error);
+				shareActivationCounters.failures += 1;
+				scheduleRetry(gen);
+			});
+		}
+		// Deadline may have abandoned this episode while
+		// updateSettings ran: the handle assignment above
+		// was current when made (the drain adopts or stops
+		// it), but watchdog/share/activation/publish
+		// decisions from here are the drain's, not ours.
+		if (discardZombie(episode)) return;
+		if (handle !== started) return;
+		if (VOICE_SEND_GATE >= 1) watchVoicePcm(started);
+		publishShareDirectProof(Date.now());
+		if (discardZombie(episode)) return;
 		if (VOICE_SEND_GATE <= 0) {
 			// Share-only bridge: Master is not published and the
 			// standard foundation send remains the only voice send.
 			masterReady = false;
 			unavailableReason = 'gate0-standard-send';
-			await applySendActive(started, false, gen);
-			await publishSendMode(true, unavailableReason);
+			await applySendActive(started, false, gen, activationEpoch, episode);
+			await publishSendMode(true, unavailableReason, episode);
 			return;
 		}
 		// Restart while Master was already the send: the new
@@ -1147,53 +3440,305 @@ async function reconcileNow(): Promise<void> {
 			// until routing is fixed. An audio-share track may
 			// still be publishing.
 			masterReady = false;
-			unavailableReason = getStandardMicSyncState().unresolved
-				? 'standard-mic-unresolved'
-				: 'master-not-routed';
-			await publishSendMode(true, unavailableReason);
+			unavailableReason = getStandardMicSyncState().unresolved ? 'standard-mic-unresolved' : 'master-not-routed';
+			await publishSendMode(true, unavailableReason, episode);
 			return;
 		}
 		if (state.settings.fixedInputError != null) {
 			masterReady = false;
 			unavailableReason = 'fixed-input-capture-failed';
-			await applySendActive(started, false, gen);
-			await publishSendMode(true, unavailableReason);
+			await applySendActive(started, false, gen, activationEpoch, episode);
+			await publishSendMode(true, unavailableReason, episode);
 		} else if (getStandardMicSyncState().unresolved) {
 			masterReady = false;
 			unavailableReason = 'standard-mic-unresolved';
-			await applySendActive(started, false, gen);
-			await publishSendMode(true, unavailableReason);
-		} else if (restartWasMaster && Date.now() - started.lastMasterPcmAtMs() <= 2500 && started.lastMasterPcmAtMs() > 0) {
-			// PCM already flowing into the new bridge: activate
-			// now (unmute + sender proof inside). Otherwise the
-			// first-PCM/watchdog path below activates it; Master
-			// stays explicitly unclaimed until proof lands.
-			await activateStudioVoice(started, gen);
+			await applySendActive(started, false, gen, activationEpoch, episode);
+			await publishSendMode(true, unavailableReason, episode);
+		} else {
+			// Watchdog supervises the proving window too.
+			watchVoicePcm(started);
+			if (Date.now() - started.lastMasterPcmAtMs() <= STUDIO_MASTER_PCM_FRESH_MS && started.lastMasterPcmAtMs() > 0) {
+				// PCM already flowing into the new bridge:
+				// activate now (unmute + sender/PCM proof
+				// inside), first start or restart alike.
+				await activateStudioVoice(started, gen, episode);
+			} else {
+				// First-PCM/watchdog activates when PCM lands;
+				// until proof the state is explicit no-send.
+				unavailableReason = 'master-activation-proving';
+				await publishSendMode(true, unavailableReason, episode);
+			}
 		}
-		watchVoicePcm(started, gen);
 	} catch (error) {
 		// Contained: studio bridge failure must not break the
 		// call. Gate 0 keeps the standard send; from Gate 1 it
 		// is explicit unavailable. The start is retried with
 		// backoff while still wanted (for direct share / Master).
+		if (gen !== generation || participant !== target || discardZombie(episode)) return;
 		console.warn('[studio] PCM bridge start failed', error);
 		masterReady = false;
-		unavailableReason = VOICE_SEND_GATE <= 0 ? 'gate0-standard-send' : 'bridge-start-failed';
-		await publishSendMode(true, unavailableReason);
-		if (gen === generation && participant === target) scheduleRetry(gen);
+		unavailableReason =
+			VOICE_SEND_GATE <= 0
+				? 'gate0-standard-send'
+				: error instanceof Error && error.message.includes('sampleRate mismatch')
+					? 'master-context-sample-rate-mismatch'
+					: error instanceof Error && error.message.includes('AudioContext not running')
+						? 'master-context-not-running'
+						: 'bridge-start-failed';
+		await publishSendMode(true, unavailableReason, episode);
+		scheduleRetry(gen);
 	}
 }
 
 function reconcile(state: StudioBridgeState | null): Promise<void> {
 	latestState = state;
-	reconcileChain = reconcileChain.then(reconcileNow, reconcileNow);
-	return reconcileChain;
+	// Owner latch snapshot rides bridge state: a reloaded
+	// renderer or an owner-side respawn recovery updates the
+	// mirror before any activation decision below.
+	if (state?.settings.gateAck != null) {
+		applyStudioVoiceGateAckSnapshot(state.settings.gateAck);
+	}
+	// Fail closed synchronously on a state push: the
+	// serialized chain below may be queued behind
+	// migration/verification/start/stop timeouts, and a
+	// claimed or proving Master must not keep sending
+	// gated/stale audio until the chain reaches it.
+	if (participant != null && state != null) {
+		const block = stateBlockReason(state);
+		if (block != null && (masterReady || voiceSendState.mode === 'master' || activateInFlight != null)) {
+			cancelMasterActivation(block);
+		}
+		// Routing/suppression flips fail closed synchronously
+		// too: the per-track unpublish happens on the chain,
+		// but a claimed Master/share must not keep sending
+		// behind a flip that already landed.
+		if (
+			state.settings.masterRouted === false &&
+			(masterReady || voiceSendState.mode === 'master' || activateInFlight != null)
+		) {
+			cancelMasterActivation('master-not-routed');
+		}
+		if (state.settings.screenShareAudioDirect === true && (shareActive || shareActivateInFlight)) {
+			shareActivationCounters.aborts += 1;
+			deactivateShareDirect('screen-share-direct-priority');
+		}
+	}
+	reconcileCounters.requested += 1;
+	if (reconcileRunning) {
+		// Coalesce: one pending reconcile against the
+		// latest state replaces any earlier pending one.
+		// Callers resolve when the drain reaches the
+		// latest state, never behind an unbounded queue
+		// of stale full reconciles.
+		if (reconcilePending) reconcileCounters.coalesced += 1;
+		if (!reconcilePending) reconcilePendingSinceMs = Date.now();
+		reconcilePending = true;
+		// One shared waiter promise for the pending
+		// episode: churn cannot accumulate callbacks.
+		if (reconcilePendingPromise == null) {
+			reconcilePendingPromise = new Promise<void>((resolve) => {
+				reconcilePendingResolve = resolve;
+			});
+		}
+		return reconcilePendingPromise;
+	}
+	reconcileRunning = true;
+	// The first caller gets its own waiter, released when
+	// the episode covering its state completes or hits the
+	// deadline — never held through later churn drains.
+	let firstWaiterResolve: (() => void) | null = null;
+	const firstWaiter = new Promise<void>((resolve) => {
+		firstWaiterResolve = resolve;
+	});
+	void (async () => {
+		try {
+			let iterationWaiterResolve: (() => void) | null = firstWaiterResolve;
+			for (;;) {
+				reconcilePending = false;
+				reconcilePendingSinceMs = 0;
+				reconcileCounters.started += 1;
+				const episode = ++reconcileEpisode;
+				const startedAtMs = Date.now();
+				reconcileRunningSinceMs = startedAtMs;
+				let deadlineTimer: ReturnType<typeof setTimeout> | null = null;
+				let deadlineFired = false;
+				let outcome: 'completed' | 'deadline' | {failed: unknown};
+				try {
+					outcome = await Promise.race([
+						reconcileNow(episode).then(
+							() => {
+								if (deadlineFired) {
+									// Zombie late settle: counted,
+									// never completed, never applied.
+									reconcileCounters.zombieLateSettles += 1;
+									if (participant != null) refreshVoiceSendCounters();
+								}
+								return 'completed' as const;
+							},
+							(error: unknown) => {
+								if (deadlineFired) reconcileCounters.zombieLateSettles += 1;
+									if (participant != null) refreshVoiceSendCounters();
+								return {failed: error} as const;
+							},
+						),
+						new Promise<'deadline'>((resolve) => {
+							deadlineTimer = setTimeout(() => {
+								deadlineFired = true;
+								resolve('deadline');
+							}, STUDIO_RECONCILE_DEADLINE_MS);
+						}),
+					]);
+					const durationMs = Date.now() - startedAtMs;
+					reconcileCounters.lastDurationMs = durationMs;
+					if (durationMs > reconcileCounters.maxDurationMs) {
+						reconcileCounters.maxDurationMs = durationMs;
+					}
+					if (outcome === 'deadline') {
+						// Overall deadline: abandon this reconcile
+						// as a fully invalidated zombie and drain
+						// the latest state. Episode + activation
+						// epoch + sender/share probe generations
+						// all bump NOW, so no late landing can
+						// overwrite state, claim, handle, latch
+						// or counters; in-flight flags are
+						// cleared with their generations so the
+						// drain/watchdog can re-prove instead of
+						// joining zombie work. A claimed Master
+						// keeps its claim (sync fail-closed
+						// already handled flips); a proving one
+						// gets the named stalled state.
+						reconcileCounters.deadlineExpiries += 1;
+						reconcileEpisode += 1;
+						if (activateInFlight != null && activateInFlight.epoch === activationEpoch) {
+							activationCounters.aborts += 1;
+						}
+						activationEpoch += 1;
+						senderProbeGeneration += 1;
+						senderProbeInFlight = false;
+						if (shareActivateInFlight) {
+							shareActivationCounters.aborts += 1;
+							deactivateShareDirect('bridge-reconcile-stalled');
+						} else {
+							shareProbeGeneration += 1;
+							shareProbeInFlight = false;
+						}
+						console.warn('[studio] bridge reconcile deadline expired; draining latest state', {
+							durationMs,
+							reconcileCounters: getStudioBridgeReconcileCounters(),
+						});
+						if (participant != null && VOICE_SEND_GATE >= 1 && !masterReady) {
+							unavailableReason = 'bridge-reconcile-stalled';
+							void publishSendMode(true, unavailableReason);
+						} else if (masterReady) {
+							refreshVoiceSendCounters();
+						}
+						// Drain the latest state for real: a
+						// pending waiter drains immediately in
+						// the next iteration; with nothing
+						// pending the latest state was never
+						// executed to completion, so a bounded-
+						// backoff retry re-executes it instead
+						// of relying on a future state push.
+						reconcileCounters.deadlineDrains += 1;
+						if (!reconcilePending) scheduleRetry(generation);
+					} else if (outcome === 'completed') {
+						reconcileCounters.completed += 1;
+					} else {
+						// A reconcile failure must never wedge the
+						// owner: counted, logged, and the latest
+						// pending state still gets its reconcile.
+						reconcileCounters.failed += 1;
+						console.warn('[studio] bridge reconcile failed', outcome.failed);
+					}
+				} finally {
+					if (deadlineTimer != null) clearTimeout(deadlineTimer);
+					reconcileRunningSinceMs = 0;
+				}
+				// Release this episode's waiters now, whether
+				// it completed, failed or hit the deadline.
+				if (iterationWaiterResolve != null) {
+					reconcileCounters.waiterReleases += 1;
+					iterationWaiterResolve();
+					iterationWaiterResolve = null;
+				}
+				if (!reconcilePending) {
+					// Invalidate any late async work from the
+					// finished episode even with nothing
+					// pending; recovery runs through the
+					// deadline retry/watchdog/state pushes,
+					// which start a fresh episode.
+					reconcileEpisode += 1;
+					break;
+				}
+				// Drain: take the pending waiters for THIS
+				// next episode only. Callers arriving during
+				// it get a fresh shared waiter, so no caller
+				// waits through unbounded churn.
+				iterationWaiterResolve = reconcilePendingResolve;
+				reconcilePendingPromise = null;
+				reconcilePendingResolve = null;
+			}
+		} finally {
+			reconcileRunning = false;
+			reconcileRunningSinceMs = 0;
+			// Safety net: no waiter is ever left unreleased.
+			const resolvePending = reconcilePendingResolve;
+			reconcilePendingPromise = null;
+			reconcilePendingResolve = null;
+			if (resolvePending != null) {
+				reconcileCounters.waiterReleases += 1;
+				resolvePending();
+			}
+			// Already released per-episode above in every
+			// normal path; resolving again is a no-op.
+			(firstWaiterResolve as (() => void) | null)?.();
+		}
+	})();
+	return firstWaiter;
 }
 
 export function notifyStudioRoomConnected(localParticipant: LocalParticipant): void {
 	participant = localParticipant;
 	generation++;
 	const gen = generation;
+	// A (re)connect or hot-swap is a new transport: any
+	// Master/share claim from the previous participant or
+	// connection is stale evidence. Drop it synchronously —
+	// explicit proving no-send, old track disabled, sender
+	// proof and failure latch reset — instead of letting
+	// the old claim span getState/migration/verification/
+	// restart/proof. Re-proof on this participant is the
+	// only way back to a Master claim.
+	if (activateInFlight != null && activateInFlight.epoch === activationEpoch) {
+		activationCounters.aborts += 1;
+	}
+	activationEpoch += 1;
+	masterReady = false;
+	unavailableReason = 'master-activation-proving';
+	resetSendActiveFailure();
+	lastSenderProof = null;
+	lastSenderProofHandle = null;
+	lastSenderAdvancedAtMs = 0;
+	shareProofHandle = null;
+	shareWantedSinceMs = 0;
+	shareBaselineProof = null;
+	shareLastProof = null;
+	shareLastAdvancedAtMs = 0;
+	shareActive = false;
+	shareProvenCounted = false;
+	setShareDirectState({
+		mode: 'inactive',
+		reason: 'bridge-restarting',
+		senderBytesSent: null,
+		senderPacketsSent: null,
+		proofAtMs: null,
+		pcmFrames: 0,
+		activationCounters: {...shareActivationCounters},
+		pcmRateHz: null,
+		contextSampleRate: null,
+	});
+	void publishSendMode(true, unavailableReason);
+	if (handle != null) void applySendActive(handle, false, gen);
 	reportCallActivity(true);
 	// Re-report the current mute/PTT gate on join: the main
 	// aggregator keeps the last reported gate across calls
@@ -1225,14 +3770,9 @@ export function notifyStudioRoomConnected(localParticipant: LocalParticipant): v
 	// Initial getState is bounded: a hang must surface as
 	// explicit unavailable no-send, never silent inactivity.
 	// A late resolve still reconciles so recovery is possible.
-	void withStudioBridgeTimeout(
-		globalPcm.getState(),
-		STUDIO_BRIDGE_GET_STATE_TIMEOUT_MS,
-		'get-state',
-		(state) => {
-			if (gen === generation && participant === localParticipant) void reconcile(state);
-		},
-	)
+	void withStudioBridgeTimeout(globalPcm.getState(), STUDIO_BRIDGE_GET_STATE_TIMEOUT_MS, 'get-state', (state) => {
+		if (gen === generation && participant === localParticipant) void reconcile(state);
+	})
 		.then((state) => {
 			if (gen === generation && participant === localParticipant) return reconcile(state);
 			return undefined;
@@ -1245,22 +3785,24 @@ export function notifyStudioRoomConnected(localParticipant: LocalParticipant): v
 				masterReady = false;
 				const timedOut = error instanceof Error && error.message.includes('timed out');
 				unavailableReason =
-					VOICE_SEND_GATE <= 0
-						? 'gate0-standard-send'
-						: timedOut
-							? 'bridge-state-timeout'
-							: 'bridge-unavailable';
+					VOICE_SEND_GATE <= 0 ? 'gate0-standard-send' : timedOut ? 'bridge-state-timeout' : 'bridge-unavailable';
 				void publishSendMode(true, unavailableReason);
 			}
 		});
 }
 
 export function notifyStudioRoomDisconnected(): void {
+	if (activateInFlight != null && activateInFlight.epoch === activationEpoch) {
+		activationCounters.aborts += 1;
+	}
+	activationEpoch += 1;
 	participant = null;
 	shareWantedSinceMs = 0;
 	shareBaselineProof = null;
 	shareLastProof = null;
 	shareLastAdvancedAtMs = 0;
+	shareActive = false;
+	shareProvenCounted = false;
 	setShareDirectState({
 		mode: 'inactive',
 		reason: 'disconnected',
@@ -1268,6 +3810,9 @@ export function notifyStudioRoomDisconnected(): void {
 		senderPacketsSent: null,
 		proofAtMs: null,
 		pcmFrames: 0,
+		activationCounters: {...shareActivationCounters},
+		pcmRateHz: null,
+		contextSampleRate: null,
 	});
 	generation++;
 	clearStartRetry();
@@ -1280,7 +3825,7 @@ export function notifyStudioRoomDisconnected(): void {
 	unavailableReason = 'disconnected';
 	void publishSendMode(false, unavailableReason);
 	reportCallActivity(false);
-	notifyStudioScreenShareActive(false);
+	void clearStudioScreenShareReport();
 	unsubscribeState?.();
 	unsubscribeState = null;
 	void reconcile(null);
@@ -1296,6 +3841,11 @@ ensureStudioLocalMonitor();
 // re-reconcile the bridge: unresolved stops Master, resolved
 // republishes it. No raw-microphone substitution either way.
 onStandardMicSyncChange(() => {
+	// Unresolved sync fails closed immediately, claimed or
+	// proving, without waiting for the reconcile chain.
+	if (participant != null && getStandardMicSyncState().unresolved) {
+		cancelMasterActivation('standard-mic-unresolved');
+	}
 	if (participant != null && latestState != null) void reconcile(latestState);
 });
 
@@ -1304,17 +3854,22 @@ onStandardMicSyncChange(() => {
 // and shows explicit no-send until a gate report is acked by
 // main/engine again, when activation (with sender proof)
 // resumes. Direct audio share is a separate path, untouched.
+// Desired-gate transitions are noted synchronously so
+// PTT/mute churn shorter than the watchdog tick still
+// re-arms on close, re-proves immediately on open, and
+// accumulates mismatch time instead of resetting it.
+onStudioVoiceGateDesiredChange(() => {
+	noteMasterGateTransition();
+});
+
 onStudioVoiceGateAckChange((failed) => {
-	gateAckFailed = failed;
-	if (handle == null || participant == null) return;
+	if (participant == null) return;
 	if (failed) {
-		if (masterReady || voiceSendState.mode === 'master') {
-			masterReady = false;
-			unavailableReason = 'gate-ack-failed';
-			void applySendActive(handle, false, generation);
-			void publishSendMode(true, unavailableReason);
-		}
-	} else if (!masterReady && handle.publishMaster) {
+		// Claimed or merely proving: a proving Master is
+		// already unmuted, so gate ack loss must disable it
+		// now, not when proof finishes.
+		cancelMasterActivation('gate-ack-failed');
+	} else if (handle != null && handle !== retiredHandle && !masterReady && handle.publishMaster) {
 		void activateStudioVoice(handle, generation);
 	}
 });
@@ -1339,14 +3894,31 @@ function ensureMicReverifyTimer(): void {
 }
 ensureMicReverifyTimer();
 
+// Same liveness rule for the fail-closed gate ack state: a
+// transient ack failure at join must recover by itself once
+// main/engine ack again, not stay explicit no-send until a
+// mute/PTT toggle or rejoin. The gate module throttles and
+// no-ops while acked or while a report is in flight; the
+// ack-change listener above reactivates Master on recovery.
+let gateAckRetryTimer: ReturnType<typeof setInterval> | null = null;
+function ensureGateAckRetryTimer(): void {
+	if (gateAckRetryTimer != null) return;
+	gateAckRetryTimer = setInterval(() => {
+		if (!gateAckFailed()) return;
+		void retryStudioVoiceGateAck()?.catch(() => undefined);
+	}, STANDARD_MIC_REVERIFY_INTERVAL_MS);
+	(gateAckRetryTimer as {unref?: () => void}).unref?.();
+}
+ensureGateAckRetryTimer();
+
 // Direct-share proof watchdog: independent of the Master
 // watchdog (share must prove/fail even when Master is not
-// routed or already claimed). 500 ms is well inside every
+// routed or already claimed). 250 ms is well inside every
 // share deadline; idle ticks are a few field reads.
 let shareProofTimer: ReturnType<typeof setInterval> | null = null;
 function ensureShareProofTimer(): void {
 	if (shareProofTimer != null) return;
-	shareProofTimer = setInterval(() => publishShareDirectProof(Date.now()), 500);
+	shareProofTimer = setInterval(() => publishShareDirectProof(Date.now()), 250);
 	(shareProofTimer as {unref?: () => void}).unref?.();
 }
 ensureShareProofTimer();
