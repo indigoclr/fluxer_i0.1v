@@ -1541,3 +1541,5 @@
 - 2026-12-17 Windows 2026.1216.63（run 49834928039、対象HEAD `cbf0f11c`）診断ビルド失敗: x64成功337,945,040 bytes、arm64はbypassHeatCheck既定化後もRestTransport本体先頭マーカーbody-start未出力で停止継続し、preamble説に続きbypassHeatCheck説も棄却、高・実信号1、監査未通過。通常ビルド／アップロード停止・診断ビルドのみ。次の一変数としてプロトコル`codeCache: true`特権を製品仕様として除去する分離修正（再追加機械検査付き）を未コミット分として実装中。次は対応表付き再監査→診断ビルド1回でbody-start到達判定→特権根本固定とx64起動影響計測、なお停止ならキャッシュ系三要因全棄却としてチャンク分割／CDPプロファイルへ。実機全門未了。
 
 - 2026-12-17 Windows 2026.1216.64（run 49840688185、対象HEAD `a80d7c50`）診断ビルド失敗: x64成功337,944,946 bytes、arm64はcodeCache特権除去後もRestTransport本体先頭マーカーbody-start未出力で停止継続し、キャッシュ系三要因（preamble・bypassHeatCheck・codeCache特権）全棄却、高・実信号1、監査未通過。通常ビルド／アップロード停止・診断ビルドのみ。証明モード時CDP Debugger.pauseスタック取得（25秒未確認時、callFramesを診断へ、idle-timeout判定付き）を未コミット分として実装中。次は対応表付き再監査→診断ビルド1回で停止対象1点名指し→構造修正。実機全門未了。
+
+- 2026-12-17 Windows 2026.1216.65（run 49846002605、対象HEAD `6be76b1e`）診断ビルド失敗: x64成功337,944,641 bytes、arm64はCDP idle-timeout（未決着promise側）だがheartbeat無出力と矛盾し根本未確定、高・実信号1、監査未通過。通常ビルド／アップロード停止・診断ビルドのみ。RestTransportを初期チャンクから二分する診断専用分割（body-start・heartbeat ticks・CDP同時記録）を未コミット分として実装中。次は対応表付き再監査→診断ビルド1回で停止追随側名指し→構造修正（分割は除去）。実機全門未了。
