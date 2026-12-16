@@ -1,6 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import {describe, expect, it} from 'vitest';
-import {isStudioBridgeTrack, muteSyncTargetForPublication, registerStudioBridgeTrack} from './StudioBridgeTracks';
+import {
+	isAudioSharePlaceholderPresenting,
+	isStudioBridgeTrack,
+	muteSyncTargetForPublication,
+	registerAudioSharePlaceholderOwner,
+	registerStudioBridgeTrack,
+	withdrawAudioSharePlaceholderVideo,
+} from './StudioBridgeTracks';
 
 describe('muteSyncTargetForPublication (studio tracks excluded)', () => {
 	it('never mutes the Master OUT track on call mute', () => {
@@ -88,5 +95,37 @@ describe('studio bridge track registry', () => {
 		expect(isStudioBridgeTrack(standardMic)).toBe(false);
 		expect(isStudioBridgeTrack(null)).toBe(false);
 		expect(isStudioBridgeTrack(undefined)).toBe(false);
+	});
+});
+
+describe('audio-share placeholder owner registry', () => {
+	it('withdraw reaches the registered owner; stale unregister cannot clear its replacement', async () => {
+		let withdrawn = 0;
+		const unregisterFirst = registerAudioSharePlaceholderOwner({
+			withdraw: async () => {
+				withdrawn += 1;
+			},
+			isPresenting: () => true,
+		});
+		expect(isAudioSharePlaceholderPresenting()).toBe(true);
+		await withdrawAudioSharePlaceholderVideo();
+		expect(withdrawn).toBe(1);
+
+		let replacementWithdrawn = 0;
+		const unregisterReplacement = registerAudioSharePlaceholderOwner({
+			withdraw: async () => {
+				replacementWithdrawn += 1;
+			},
+			isPresenting: () => false,
+		});
+		unregisterFirst();
+		expect(isAudioSharePlaceholderPresenting()).toBe(false);
+		await withdrawAudioSharePlaceholderVideo();
+		expect(replacementWithdrawn).toBe(1);
+		expect(withdrawn).toBe(1);
+
+		unregisterReplacement();
+		await withdrawAudioSharePlaceholderVideo();
+		expect(replacementWithdrawn).toBe(1);
 	});
 });
