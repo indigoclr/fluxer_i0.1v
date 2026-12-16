@@ -86,11 +86,142 @@ function bridgeWanted(state: StudioBridgeState | null): boolean {
 	return shareDirectWanted;
 }
 
+/**
+ * Hop evidence for the join -> activity ack -> bridgeWanted
+ * -> bridge start -> bus-1 PCM -> publish-gate -> publication
+ * chain. A call that sits at no-publication must name which
+ * hop never fired (join seen? activity acked? bridge wanted?
+ * bridge started? bus-1 frames? gate refused why? stale
+ * publication republished?) instead of one opaque reason.
+ * Exposed on the voice-send state diagnostics.
+ */
+export interface StudioVoiceHopCounters {
+	readonly joinAttempts: number;
+	readonly activityAckAttempts: number;
+	readonly activityAckSuccesses: number;
+	readonly activityAckFailures: number;
+	readonly activityAckRetries: number;
+	readonly bridgeWantedFalse: number;
+	readonly bridgeStarts: number;
+	readonly bridgeStartSuccesses: number;
+	readonly bridgeStartFailures: number;
+	/** Bus-1 (Master) PCM frames seen by the current bridge. */
+	readonly bus1Frames: number;
+	/** Publish/activation gate refusals by named reason. */
+	readonly gateRefusalsByReason: Readonly<Record<string, number>>;
+	/** Stale publications cleared + republished (bridge). */
+	readonly staleRepublishes: number;
+	readonly selfRecoveryTicks: number;
+	readonly getStateRefetches: number;
+	readonly getStateRefetchFailures: number;
+}
+
+const hopCounters = {
+	joinAttempts: 0,
+	activityAckAttempts: 0,
+	activityAckSuccesses: 0,
+	activityAckFailures: 0,
+	activityAckRetries: 0,
+	bridgeWantedFalse: 0,
+	bridgeStarts: 0,
+	bridgeStartSuccesses: 0,
+	bridgeStartFailures: 0,
+	bus1Frames: 0,
+	gateRefusalsByReason: {} as Record<string, number>,
+	selfRecoveryTicks: 0,
+	getStateRefetches: 0,
+	getStateRefetchFailures: 0,
+};
+/** Last activation-block reason counted (transition-only). */
+let lastGateRefusalReason: string | null = null;
+
+function countGateRefusal(reason: string | null): void {
+	if (reason == null) {
+		lastGateRefusalReason = null;
+		return;
+	}
+	if (reason === lastGateRefusalReason) return;
+	lastGateRefusalReason = reason;
+	hopCounters.gateRefusalsByReason[reason] = (hopCounters.gateRefusalsByReason[reason] ?? 0) + 1;
+}
+
+export function getStudioVoiceHopCounters(): StudioVoiceHopCounters {
+	const content =
+		typeof handle?.masterContentCounters === 'function' ? handle.masterContentCounters() : null;
+	if (content != null && content.frames > hopCounters.bus1Frames) {
+		hopCounters.bus1Frames = content.frames;
+	}
+	const publish =
+		typeof handle?.publishCounters === 'function' ? handle.publishCounters() : null;
+	const gateRefusalsByReason: Record<string, number> = {...hopCounters.gateRefusalsByReason};
+	for (const [reason, count] of Object.entries(publish?.gateRefusalsByReason ?? {})) {
+		gateRefusalsByReason[reason] = (gateRefusalsByReason[reason] ?? 0) + count;
+	}
+	return {
+		...hopCounters,
+		bus1Frames: Math.max(hopCounters.bus1Frames, publish?.bus1Frames ?? 0),
+		gateRefusalsByReason,
+		staleRepublishes: publish?.staleRepublishes ?? 0,
+	};
+}
+
+/**
+ * Named reason when the bridge is not wanted. Gate 0 is the
+ * only gate whose wanted voice send is the standard mic;
+ * from Gate 1 a joined call whose activity/share state does
+ * not want the bridge is `bridge-not-wanted` explicit
+ * no-send, never mislabelled `gate0-standard-send` (that
+ * label hid the activity-ack hop behind a foundation send
+ * that does not exist at this gate). Pure, for tests.
+ */
+export function studioBridgeNotWantedReason(
+	voiceWanted: boolean,
+	gate: number = VOICE_SEND_GATE,
+): string {
+	if (voiceWanted && gate <= 0) return 'gate0-standard-send';
+	return 'bridge-not-wanted';
+}
+
+/**
+ * Self-recovery decision (pure, for tests): while a room
+ * participant exists and no Master publication is live, the
+ * 1 s timer re-reports activity and refetches bridge state
+ * instead of trusting that the join-time activity report /
+ * state broadcast / getState each landed exactly once.
+ * `masterPublished: null` = presence unknown (no bridge
+ * handle accessor); recover only when the bridge is not
+ * even wanted, since a wanted bridge is watchdog-owned.
+ */
+export function shouldStudioSelfRecover(input: {
+	readonly hasParticipant: boolean;
+	readonly masterPublished: boolean | null;
+	readonly bridgeWanted: boolean;
+}): boolean {
+	if (!input.hasParticipant) return false;
+	if (input.masterPublished === false) return true;
+	return input.masterPublished === null && !input.bridgeWanted;
+}
+
 /** Report call activity to main; contained so it can never break a call. */
-function reportCallActivity(inCall: boolean): void {
+function reportCallActivity(inCall: boolean, retry = false): void {
 	try {
 		const api = (window as unknown as {fluxerStudio?: StudioActivityGlobal}).fluxerStudio;
-		void api?.updateActivity?.({inCall, source: 'voice'}).catch(() => undefined);
+		if (api?.updateActivity == null) return;
+		// The ack is a hop, not fire-and-forget: main applies
+		// inCall before replying, so a lost/rejected report
+		// leaves activity.inCall false, bridgeWanted false and
+		// no publication for the whole call. Count the ack;
+		// the self-recovery timer retries while unpublished.
+		hopCounters.activityAckAttempts += 1;
+		if (retry) hopCounters.activityAckRetries += 1;
+		void api
+			.updateActivity({inCall, source: 'voice'})
+			.then(() => {
+				hopCounters.activityAckSuccesses += 1;
+			})
+			.catch(() => {
+				hopCounters.activityAckFailures += 1;
+			});
 	} catch {
 		// Desktop bridge absent (web): nothing to start.
 	}
@@ -547,6 +678,8 @@ export interface StudioVoiceSendState {
 	readonly publishCounters?: StudioBridgePublishCounters | null;
 	/** Reconcile-chain evidence (coalescing/deadlines). */
 	readonly reconcileCounters?: StudioBridgeReconcileCounters;
+	/** Join/activity/bridge/PCM/gate hop evidence. */
+	readonly hopCounters?: StudioVoiceHopCounters;
 }
 
 let voiceSendState: StudioVoiceSendState = {mode: 'inactive', reason: 'not-connected', publishedAtMs: null};
@@ -1619,6 +1752,7 @@ function refreshVoiceSendCounters(): void {
 		...masterCounterFields(),
 		activationCounters: getStudioMasterActivationCounters(),
 		reconcileCounters: getStudioBridgeReconcileCounters(),
+		hopCounters: getStudioVoiceHopCounters(),
 		senderBytesSent: lastSenderProof?.bytesSent ?? voiceSendState.senderBytesSent ?? null,
 		senderPacketsSent: lastSenderProof?.packetsSent ?? voiceSendState.senderPacketsSent ?? null,
 		senderProofAtMs: lastSenderProof?.atMs ?? voiceSendState.senderProofAtMs ?? null,
@@ -1661,6 +1795,7 @@ async function publishSendMode(
 		senderProofAtMs: lastSenderProof?.atMs ?? null,
 		activationCounters: getStudioMasterActivationCounters(),
 		reconcileCounters: getStudioBridgeReconcileCounters(),
+		hopCounters: getStudioVoiceHopCounters(),
 		...masterCounterFields(),
 	});
 }
@@ -1869,7 +2004,7 @@ export const STUDIO_MASTER_PCM_FRESH_MS = 750;
  * unresolved, PCM stopped) stops the send inside the
  * proving window instead of after it.
  */
-function masterActivationBlockReason(
+function masterActivationBlockReasonInner(
 	started: StudioBridgeHandle,
 	options: {readonly requirePcmFresh: boolean},
 ): string | null {
@@ -1906,6 +2041,15 @@ function masterActivationBlockReason(
 		}
 	}
 	return null;
+}
+
+function masterActivationBlockReason(
+	started: StudioBridgeHandle,
+	options: {readonly requirePcmFresh: boolean},
+): string | null {
+	const reason = masterActivationBlockReasonInner(started, options);
+	countGateRefusal(reason);
+	return reason;
 }
 
 /** Block reason knowable from bridge state alone (no handle
@@ -3165,7 +3309,9 @@ async function reconcileNow(episode: number): Promise<void> {
 		if (gen !== generation || discardZombie(episode)) return;
 	}
 	const voiceWanted = participant != null;
-	const wantBridge = voiceWanted && bridgeWanted(state);
+	const wanted = bridgeWanted(state);
+	if (voiceWanted && state != null && !wanted) hopCounters.bridgeWantedFalse += 1;
+	const wantBridge = voiceWanted && wanted;
 	if (!wantBridge || state == null || participant == null) {
 		if (discardZombie(episode)) return;
 		clearStartRetry();
@@ -3181,7 +3327,7 @@ async function reconcileNow(episode: number): Promise<void> {
 		}
 		if (discardZombie(episode)) return;
 		masterReady = false;
-		unavailableReason = voiceWanted ? 'gate0-standard-send' : 'bridge-not-wanted';
+		unavailableReason = studioBridgeNotWantedReason(voiceWanted);
 		await publishSendMode(voiceWanted, unavailableReason, episode);
 		return;
 	}
@@ -3349,6 +3495,7 @@ async function reconcileNow(episode: number): Promise<void> {
 		}
 	}
 	try {
+		hopCounters.bridgeStarts += 1;
 		const started = await withStudioBridgeTimeout(
 			startStudioPcmBridge(target, effectiveSettings),
 			STUDIO_BRIDGE_START_TIMEOUT_MS,
@@ -3384,6 +3531,7 @@ async function reconcileNow(episode: number): Promise<void> {
 			registerOrphanedHandle(started);
 			return;
 		}
+		hopCounters.bridgeStartSuccesses += 1;
 		handle = started;
 		handleKey = key;
 		handleParticipant = target;
@@ -3475,6 +3623,7 @@ async function reconcileNow(episode: number): Promise<void> {
 		// is explicit unavailable. The start is retried with
 		// backoff while still wanted (for direct share / Master).
 		if (gen !== generation || participant !== target || discardZombie(episode)) return;
+		hopCounters.bridgeStartFailures += 1;
 		console.warn('[studio] PCM bridge start failed', error);
 		masterReady = false;
 		unavailableReason =
@@ -3698,6 +3847,8 @@ function reconcile(state: StudioBridgeState | null): Promise<void> {
 }
 
 export function notifyStudioRoomConnected(localParticipant: LocalParticipant): void {
+	hopCounters.joinAttempts += 1;
+	ensureSelfRecoveryTimer();
 	participant = localParticipant;
 	generation++;
 	const gen = generation;
@@ -3792,6 +3943,11 @@ export function notifyStudioRoomConnected(localParticipant: LocalParticipant): v
 }
 
 export function notifyStudioRoomDisconnected(): void {
+	if (selfRecoveryTimer != null) clearInterval(selfRecoveryTimer);
+	selfRecoveryTimer = null;
+	// A refetch abandoned by disconnect must not block the
+	// next join's self-recovery until its deadline.
+	selfRecoveryRefetchInFlight = false;
 	if (activateInFlight != null && activateInFlight.epoch === activationEpoch) {
 		activationCounters.aborts += 1;
 	}
@@ -3922,3 +4078,63 @@ function ensureShareProofTimer(): void {
 	(shareProofTimer as {unref?: () => void}).unref?.();
 }
 ensureShareProofTimer();
+
+// Self-recovery reconcile timer: join is not a single-shot
+// chain (activity report -> main aggregate -> state
+// broadcast -> getState -> reconcile -> bridge start ->
+// PCM -> publish). Any one lost hop used to pin the call at
+// no-publication with no further trigger: no state push
+// arrives because nothing changed, and the watchdog only
+// exists once a bridge handle does. While a participant
+// exists and no Master publication is live, re-report the
+// activity (ack counted) and refetch bridge state every
+// second and reconcile it; reconcile coalescing and the
+// single-flight refetch bound the work, and the timer is a
+// no-op once Master is published.
+export const STUDIO_SELF_RECOVERY_INTERVAL_MS = 1_000;
+let selfRecoveryTimer: ReturnType<typeof setInterval> | null = null;
+let selfRecoveryRefetchInFlight = false;
+function ensureSelfRecoveryTimer(): void {
+	if (selfRecoveryTimer != null) return;
+	selfRecoveryTimer = setInterval(() => {
+		if (participant == null) return;
+		const masterPublished =
+			handle == null
+				? false
+				: typeof handle.masterPublished === 'function'
+					? handle.masterPublished()
+					: masterReady
+						? true
+						: null;
+		if (
+			!shouldStudioSelfRecover({
+				hasParticipant: true,
+				masterPublished,
+				bridgeWanted: bridgeWanted(latestState),
+			})
+		) {
+			return;
+		}
+		hopCounters.selfRecoveryTicks += 1;
+		reportCallActivity(true, true);
+		if (selfRecoveryRefetchInFlight) return;
+		const globalPcm = studioGlobal();
+		if (globalPcm?.getState == null) return;
+		const target = participant;
+		const gen = generation;
+		selfRecoveryRefetchInFlight = true;
+		hopCounters.getStateRefetches += 1;
+		void withStudioBridgeTimeout(globalPcm.getState(), STUDIO_BRIDGE_GET_STATE_TIMEOUT_MS, 'get-state')
+			.then((state) => {
+				if (gen === generation && participant === target) return reconcile(state);
+				return undefined;
+			})
+			.catch(() => {
+				hopCounters.getStateRefetchFailures += 1;
+			})
+			.finally(() => {
+				selfRecoveryRefetchInFlight = false;
+			});
+	}, STUDIO_SELF_RECOVERY_INTERVAL_MS);
+	(selfRecoveryTimer as {unref?: () => void}).unref?.();
+}
