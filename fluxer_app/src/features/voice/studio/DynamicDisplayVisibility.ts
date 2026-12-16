@@ -105,6 +105,47 @@ export function observeDynamicDisplay(
 	};
 }
 
+/**
+ * Callback-ref form of observeDynamicDisplay for surfaces whose
+ * root element appears (or is swapped) after mount — e.g. the
+ * settings tab renders a loading placeholder first and the real
+ * root only once the profile loads. Binding once from a mount
+ * effect (`observeDynamicDisplay(ref.current, …)` with `[]`)
+ * latched `visible=false` forever in that case: the effect ran
+ * while ref.current was still null, observe reported false with
+ * a no-op cleanup, and nothing ever re-observed the real root,
+ * so metersVisible stayed false and main never pushed levels to
+ * the visibly-open settings mixer. A callback ref rebinds on
+ * every element change: null (unmount/swap) reports false, a new
+ * element is observed immediately and reports its real
+ * visibility, and the same element never rebinds. Consecutive
+ * duplicate reports are suppressed. The returned function is
+ * stable for the caller's lifetime; create it once (useMemo).
+ */
+export function createDynamicDisplayRef(
+	onChange: (visible: boolean) => void,
+): (element: HTMLElement | null) => void {
+	let bound: HTMLElement | null = null;
+	let stop: (() => void) | null = null;
+	let last: boolean | null = null;
+	const report = (visible: boolean) => {
+		if (visible === last) return;
+		last = visible;
+		onChange(visible);
+	};
+	return (element) => {
+		if (element === bound) return;
+		stop?.();
+		stop = null;
+		bound = element;
+		if (element == null) {
+			report(false);
+			return;
+		}
+		stop = observeDynamicDisplay(element, report);
+	};
+}
+
 /** Document-level gate for surfaces without a stable root element. */
 export function observeDocumentDynamicDisplay(onChange: (visible: boolean) => void): () => void {
 	if (typeof document === 'undefined') {
