@@ -75,6 +75,40 @@ function assertDiagnosticsArtifact(text) {
 	assert.match(text, /attempt-manifest\.txt/);
 }
 
+describe('shared x64 renderer build path', () => {
+	// 2026.1216.69: the lingui SWC macro transform did not run
+	// on windows-11-arm, so the arm64 job must package the
+	// renderer built once on x64, never rebuild it per arch.
+	test('release workflow builds renderer on x64 and reuses it in both arch jobs', () => {
+		assert.match(workflow, /\n {2}renderer:\n {4}runs-on: windows-latest/);
+		assert.match(workflow, /node fluxer_desktop\/scripts\/build\.mjs --shared-assets/);
+		assert.match(workflow, /name: shared-renderer-\$\{\{ steps\.source\.outputs\.sha \}\}/);
+		assert.match(workflow, /\n {2}build:\n {4}needs: renderer/);
+		assert.match(workflow, /name: shared-renderer-\$\{\{ needs\.renderer\.outputs\.sha \}\}/);
+		assert.match(workflow, /path: fluxer_desktop\/dist\/renderer/);
+		assert.match(workflow, /package:dir --\$\{\{ matrix\.platform \}\} --\$\{\{ matrix\.arch \}\} --use-shared-renderer/);
+	});
+
+	test('linux workflow uses the same shared-renderer mechanism', () => {
+		const linux = normalizeLineEndings(
+			fs.readFileSync(path.join(path.dirname(workflowPath), 'portable-linux.yml'), 'utf8'),
+		);
+		assert.match(linux, /\n {2}renderer:\n {4}runs-on: ubuntu-24\.04/);
+		assert.match(linux, /node fluxer_desktop\/scripts\/build\.mjs --shared-assets/);
+		assert.match(linux, /\n {2}linux:\n {4}needs: renderer/);
+		assert.match(linux, /package:dir --linux --x64 --use-shared-renderer/);
+	});
+
+	test('package-dir forwards --use-shared-renderer to build.mjs only', () => {
+		const packageDir = fs.readFileSync(
+			path.join(path.dirname(fileURLToPath(import.meta.url)), 'package-dir.mjs'),
+			'utf8',
+		);
+		assert.match(packageDir, /argv\.includes\('--use-shared-renderer'\)/);
+		assert.match(packageDir, /\.\.\.argv\.filter\(\(argument\) => argument !== '--use-shared-renderer'\)/);
+	});
+});
+
 describe('startup proof workflow diagnostics', () => {
 	test('no bare Get-Content pipeline output in the proof step', () => {
 		assertProofStepDiagnostics(workflow);
