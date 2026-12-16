@@ -97,7 +97,19 @@ jobs:
         with:
           node-version: 26
           cache: pnpm
-      - name: Install and package Linux portable
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile --filter 'fluxer_desktop...' --filter 'fluxer_app...'
+      # Cheap JS test gate before the expensive packaging build
+      # (mirrors portable-release.yml).
+      # One step per package, mirroring portable-release.yml:
+      # each suite's exit code is its own step's exit code, so
+      # a red fluxer_app suite can never be masked by a green
+      # fluxer_desktop suite in the same run block.
+      - name: JS unit tests (fluxer_app)
+        run: pnpm --filter fluxer_app test
+      - name: JS unit tests (fluxer_desktop)
+        run: pnpm --filter fluxer_desktop test
+      - name: Package Linux portable
         env:
           BUILD_CHANNEL: stable
           BUILD_VERSION: ${{ inputs.version }}
@@ -109,7 +121,6 @@ jobs:
           # inside the ZIP; the launcher/startup doc disclose it too.
           FLUXER_ALLOW_STOCK_ELECTRON: '1'
         run: |
-          pnpm install --frozen-lockfile --filter 'fluxer_desktop...' --filter 'fluxer_app...'
           pnpm --filter fluxer_desktop package:dir --linux --x64
           node fluxer_desktop/scripts/package-portable.mjs --input fluxer_desktop/dist-electron/linux-unpacked --output dist-portable --name Fluxer-Portable-linux-x64 --source-sha "${{ steps.source.outputs.sha }}" --electron-kind stock
       - name: Verify ZIP metadata and glibc ceiling
