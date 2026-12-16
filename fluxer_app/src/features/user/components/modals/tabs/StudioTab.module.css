@@ -295,12 +295,35 @@
 	flex-direction: column;
 	gap: var(--spacing-2);
 	min-width: 0;
+	/* Meter draws (transform/paint) inside the bank must never
+	   invalidate layout outside it. */
+	contain: layout paint;
 }
 
 .embeddedMixerHeader {
 	display: flex;
-	flex-wrap: wrap;
+	/* No wrap: the 1 Hz meter-proof counters growing used to flip
+	   the wrap point and change header height, shifting the bank
+	   (がたつき). The proof line shrinks/truncates instead. */
+	flex-wrap: nowrap;
 	gap: var(--spacing-2);
 	align-items: center;
 	justify-content: space-between;
+	min-height: 2rem;
+	min-width: 0;
+}
+
+.embeddedMixerHeader > strong,
+.embeddedMixerHeader > :last-child {
+	flex: none;
+}
+
+/* Engine status + latency diagnostics above the scroll position:
+   tabular digits and containment so volatile text refreshes
+   (bounded cadence, MixerRenderStability) cannot reflow the
+   sections below at poll rate. */
+.engineStatus {
+	contain: layout paint;
+	font-variant-numeric: tabular-nums;
+	min-width: 0;
 }
