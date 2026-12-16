@@ -619,3 +619,13 @@
 .dmWindowHead { display: flex; align-items: center; justify-content: space-between; gap: var(--spacing-2); padding: 0.25rem 0.5rem var(--spacing-2); border-bottom: 0.0625rem solid var(--discord-border); }
 .dmWindowList { overflow-y: auto; min-height: 0; padding-top: var(--spacing-1); scrollbar-color: var(--scrollbar-thumb-bg) var(--scrollbar-track-bg); scrollbar-gutter: stable; }
 @media (forced-colors: active) { .dmWindow, .dmButtonBadge { border-color: CanvasText; }}
+
+/* Per-user receive volume slider (voice member lists + call tiles). */
+.receiveVolume { display: flex; align-items: center; gap: 0.375rem; padding: 0.125rem 0.5rem 0.25rem 1.75rem; color: var(--discord-muted); font-size: 0.75rem; }
+.receiveVolumeLabel { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 7rem; }
+.receiveVolume input[type='range'] { flex: 1; min-width: 3rem; accent-color: var(--discord-accent); }
+.receiveVolumeValue { min-width: 2.25rem; text-align: end; font-variant-numeric: tabular-nums; }
+.tile .receiveVolume { padding-inline-start: 0; }
+/* Composer reply target banner. */
+.replyBanner { display: flex; align-items: center; gap: var(--spacing-2); padding: var(--spacing-1-5) var(--spacing-3); color: var(--discord-muted); font-size: 0.8125rem; background: var(--discord-raised); border-top: 0.0625rem solid var(--discord-border); }
+.replyBanner span { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
