@@ -1,0 +1,526 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+/**
+ * PCM content / rate / AudioContext proof (single owner).
+ *
+ * Sender byte counters alone never prove what was sent: with
+ * DTX off a suspended context, a starved worklet ring or a
+ * dead PCM feed still emits silence packets whose counters
+ * increase. Every publish/playback claim therefore also
+ * carries content evidence from this meter — frames and
+ * samples actually received, silent vs non-silent frames,
+ * non-finite samples, peak, inter-frame gaps (jitter) and
+ * the measured sample rate over a wall-clock window — plus
+ * the AudioContext's ACTUAL sampleRate/state. A context
+ * requested at 48 kHz may run at the device rate (44.1 kHz);
+ * feeding it 48 kHz PCM unproven would play/send at the
+ * wrong speed and pitch while every counter still advanced.
+ */
+
+export const STUDIO_PCM_SAMPLE_RATE = 48_000;
+/** PCM older than this is not a live feed (5 ms engine frames:
+ * 750 ms is 150 missed frames, far past IPC jitter, and short
+ * enough that a stopped feed fails closed inside a second). */
+export const STUDIO_PCM_FRESH_MS = 750;
+/** Measured-rate window: long enough to average out IPC
+ * batching, short enough to name a wrong-rate feed quickly. */
+export const STUDIO_PCM_RATE_WINDOW_MS = 500;
+/** Measured rate must stay within ±8% of 48 kHz. A 44.1 kHz
+ * feed labelled 48 kHz (-8.125%) falls outside; IPC batching
+ * over a 500 ms window stays well inside. */
+export const STUDIO_PCM_RATE_TOLERANCE = 0.08;
+/** Content must advance at least this many samples/channel
+ * (10 ms) between proof baseline and claim. */
+export const STUDIO_PCM_CONTENT_MIN_ADVANCE_SAMPLES = 480;
+/** Inter-frame gap past this is counted as jitter evidence:
+ * engine frames are 5 ms and the publish ring holds a 40 ms
+ * prebuffer, so a >50 ms hole underruns the ring and is an
+ * audible gap, not ordinary IPC jitter. It is always counted
+ * (invalidJitterGaps), never absorbed into a rate average
+ * that still reads 48 kHz. */
+export const STUDIO_PCM_JITTER_MAX_GAP_MS = 50;
+/** Jitter only becomes the named fail-closed failure when it
+ * is sustained or severe. A single >50 ms IPC/main-thread
+ * stall used to invalidate the feed for ~1 s, cancel a
+ * claimed Master and force backoff + audible re-proof —
+ * turning a ~10 ms ring underrun into seconds of no-send
+ * (function lost, not protected). Sustained = this many
+ * >50 ms gaps inside one measured window; severe = one gap
+ * past STUDIO_PCM_JITTER_SEVERE_GAP_MS. Either lands
+ * jitterValid=false until a full clean window completes. */
+export const STUDIO_PCM_JITTER_INVALID_GAPS_PER_WINDOW = 5;
+export const STUDIO_PCM_JITTER_SEVERE_GAP_MS = 250;
+
+export interface StudioPcmContentCounters {
+	readonly frames: number;
+	readonly samplesPerChannel: number;
+	readonly silentFrames: number;
+	/** Frames carrying any non-zero sample. Sender content
+	 * proof requires this to advance (all-silence is a
+	 * distinct state, not audible proof) unless the caller
+	 * proves silence is intentional (gate closed). */
+	readonly nonSilentFrames: number;
+	readonly lastNonSilentFrameAtMs: number;
+	readonly nonFiniteSamples: number;
+	readonly peak: number;
+	readonly lastFrameAtMs: number;
+	readonly maxGapMs: number;
+	readonly gapsOver50Ms: number;
+	readonly lastGapMs: number;
+	/** Gaps past STUDIO_PCM_JITTER_MAX_GAP_MS (named-failure
+	 * evidence counter). */
+	readonly invalidJitterGaps: number;
+	/** null = jitter not yet measured over a full window
+	 * (unknown, not valid); false = sustained/severe jitter
+	 * landed and no clean window has completed since. A
+	 * single counted >50 ms gap does not flip this. */
+	readonly jitterValid: boolean | null;
+	/** Measured samples/sec over the last completed window,
+	 * or null before the first window completes. */
+	readonly measuredRateHz: number | null;
+	readonly rateWindows: number;
+	readonly invalidRateWindows: number;
+	/** null = rate not yet measured (unknown, not valid). */
+	readonly rateValid: boolean | null;
+	/** When the last measured rate/jitter window completed
+	 * (0 = none). Publish proof must be CURRENT: a verdict
+	 * whose window completed before the latest desired/
+	 * suppression flip is old-PCM evidence and must not
+	 * publish the flipped track. */
+	readonly windowCompletedAtMs: number;
+}
+
+const EMPTY_COUNTERS: StudioPcmContentCounters = {
+	frames: 0,
+	samplesPerChannel: 0,
+	silentFrames: 0,
+	nonSilentFrames: 0,
+	lastNonSilentFrameAtMs: 0,
+	nonFiniteSamples: 0,
+	peak: 0,
+	lastFrameAtMs: 0,
+	maxGapMs: 0,
+	gapsOver50Ms: 0,
+	lastGapMs: 0,
+	invalidJitterGaps: 0,
+	jitterValid: null,
+	measuredRateHz: null,
+	rateWindows: 0,
+	invalidRateWindows: 0,
+	rateValid: null,
+	windowCompletedAtMs: 0,
+};
+
+export function emptyStudioPcmContentCounters(): StudioPcmContentCounters {
+	return {...EMPTY_COUNTERS};
+}
+
+export function isStudioPcmRateValid(rateHz: number | null): boolean | null {
+	if (rateHz == null || !Number.isFinite(rateHz)) return null;
+	const low = STUDIO_PCM_SAMPLE_RATE * (1 - STUDIO_PCM_RATE_TOLERANCE);
+	const high = STUDIO_PCM_SAMPLE_RATE * (1 + STUDIO_PCM_RATE_TOLERANCE);
+	return rateHz >= low && rateHz <= high;
+}
+
+/**
+ * Per-bus content meter. One instance per PCM bus per owner
+ * (bridge Master, bridge share, monitor, Discord receive);
+ * counters are cumulative for the owner's lifetime so proof
+ * baselines are simple deltas, and a stall gap resets only
+ * the rate window (a catch-up burst after a stall must not
+ * read as a wrong-rate feed, nor hide one).
+ */
+export class StudioPcmContentMeter {
+	private frames = 0;
+	private samplesPerChannel = 0;
+	private silentFrames = 0;
+	private nonSilentFrames = 0;
+	private lastNonSilentFrameAtMs = 0;
+	private nonFiniteSamples = 0;
+	private peak = 0;
+	private lastFrameAtMs = 0;
+	private maxGapMs = 0;
+	private gapsOver50Ms = 0;
+	private lastGapMs = 0;
+	private invalidJitterGaps = 0;
+	private jitterValid: boolean | null = null;
+	private windowMaxGapMs = 0;
+	private windowInvalidGaps = 0;
+	private windowJitterInvalid = false;
+	private measuredRateHz: number | null = null;
+	private rateWindows = 0;
+	private invalidRateWindows = 0;
+	private rateValid: boolean | null = null;
+	private windowStartMs = 0;
+	private windowSamples = 0;
+	/** Counted-gap excess in this window, used to forgive
+	 * only the LOST part of a stall in the rate denominator:
+	 * a single >50 ms IPC gap crossing a window boundary
+	 * otherwise reads as a wrong-rate feed (rate-invalid),
+	 * so one jitter gap dropped the send through the rate
+	 * hop even when jitter itself was tolerated. Queued
+	 * burst frames preserve the samples and need no
+	 * forgiveness; lost frames do. The gap stays counted
+	 * as jitter evidence either way. */
+	private windowGapExcessMs = 0;
+	private lastCountedGapAtMs = 0;
+	private windowCompletedAtMs = 0;
+	/** Next frame opens a fresh measured window and is not
+	 * charged a gap against the previous episode (flip). */
+	private episodeResetPending = false;
+
+	note(samples: Float32Array, channels: number, nowMs: number = Date.now()): void {
+		if (channels <= 0 || samples.length === 0) return;
+		const perChannel = Math.floor(samples.length / channels);
+		if (perChannel <= 0) return;
+		let countInWindow = true;
+		if (this.episodeResetPending) {
+			this.episodeResetPending = false;
+			this.windowStartMs = 0;
+		} else if (this.lastFrameAtMs > 0) {
+			const gapMs = nowMs - this.lastFrameAtMs;
+			this.lastGapMs = gapMs;
+			if (gapMs > this.maxGapMs) this.maxGapMs = gapMs;
+			if (gapMs > this.windowMaxGapMs) this.windowMaxGapMs = gapMs;
+			if (gapMs > STUDIO_PCM_JITTER_MAX_GAP_MS) {
+				this.gapsOver50Ms += 1;
+				this.invalidJitterGaps += 1;
+				this.windowInvalidGaps += 1;
+				// Named jitter failure only when sustained or
+				// severe (see constants): one counted gap is
+				// evidence, not a reason to drop a claimed
+				// send. Once invalid it holds until a full
+				// clean window completes: a catch-up burst
+				// restoring the average rate must not erase it.
+				if (
+					gapMs > STUDIO_PCM_JITTER_SEVERE_GAP_MS ||
+					this.windowInvalidGaps >= STUDIO_PCM_JITTER_INVALID_GAPS_PER_WINDOW
+				) {
+					this.windowJitterInvalid = true;
+					this.jitterValid = false;
+				}
+				if (gapMs <= STUDIO_PCM_FRESH_MS) {
+					const frameMs = (perChannel * 1000) / STUDIO_PCM_SAMPLE_RATE;
+					this.windowGapExcessMs += Math.max(0, gapMs - frameMs);
+					this.lastCountedGapAtMs = nowMs;
+				}
+			}
+			if (gapMs > STUDIO_PCM_FRESH_MS) {
+				// New episode: the old rate/jitter verdicts are
+				// stale evidence and must not prove (or
+				// condemn) the resumed feed. Both return to
+				// unmeasured until a fresh window completes.
+				this.windowStartMs = nowMs;
+				this.windowSamples = 0;
+				this.windowMaxGapMs = 0;
+				this.windowInvalidGaps = 0;
+				this.windowJitterInvalid = false;
+				this.windowGapExcessMs = 0;
+				this.lastCountedGapAtMs = 0;
+				countInWindow = false;
+				this.measuredRateHz = null;
+				this.rateValid = null;
+				this.jitterValid = null;
+				this.windowCompletedAtMs = 0;
+			}
+		}
+		let framePeak = 0;
+		for (let i = 0; i < perChannel * channels; i += 1) {
+			const value = samples[i] ?? 0;
+			if (!Number.isFinite(value)) {
+				this.nonFiniteSamples += 1;
+			} else {
+				const abs = Math.abs(value);
+				if (abs > framePeak) framePeak = abs;
+			}
+		}
+		if (framePeak === 0) {
+			this.silentFrames += 1;
+		} else {
+			this.nonSilentFrames += 1;
+			this.lastNonSilentFrameAtMs = nowMs;
+		}
+		if (framePeak > this.peak) this.peak = framePeak;
+		this.frames += 1;
+		this.samplesPerChannel += perChannel;
+		this.lastFrameAtMs = nowMs;
+		if (this.windowStartMs === 0) {
+			this.windowStartMs = nowMs;
+			countInWindow = false;
+		}
+		// The window-opening frame belongs to the previous
+		// interval: counting it would bias the measured rate
+		// high by one frame per window (44.1 kHz read as
+		// 44.54 kHz and passed an ±8% gate).
+		if (countInWindow) this.windowSamples += perChannel;
+		const elapsedMs = nowMs - this.windowStartMs;
+		// Defer completion briefly after a counted gap so a
+		// queued catch-up burst lands inside this window
+		// instead of completing it on the first burst frame
+		// and poisoning the next window with the rest. The
+		// deferral is capped: continuous jitter still gets a
+		// verdict (and the jitter threshold names it).
+		const burstSettling =
+			this.lastCountedGapAtMs > 0 &&
+			nowMs - this.lastCountedGapAtMs < STUDIO_PCM_JITTER_MAX_GAP_MS &&
+			elapsedMs < STUDIO_PCM_RATE_WINDOW_MS * 2;
+		if (elapsedMs >= STUDIO_PCM_RATE_WINDOW_MS && !burstSettling) {
+			// Forgive only lost stall time: sample deficit
+			// against realtime expectation, capped at the
+			// counted-gap excess. Burst-preserved samples
+			// have no deficit and measure at true rate; a
+			// genuinely wrong-rate feed keeps its deficit
+			// beyond the cap and still reads invalid.
+			const expectedSamples = (elapsedMs * STUDIO_PCM_SAMPLE_RATE) / 1000;
+			const deficitMs = Math.max(0, expectedSamples - this.windowSamples) / (STUDIO_PCM_SAMPLE_RATE / 1000);
+			const lostMs = Math.min(this.windowGapExcessMs, deficitMs);
+			const windowMs = Math.max(1, elapsedMs - lostMs);
+			this.measuredRateHz = (this.windowSamples * 1000) / windowMs;
+			this.rateWindows += 1;
+			this.rateValid = isStudioPcmRateValid(this.measuredRateHz);
+			if (this.rateValid === false) this.invalidRateWindows += 1;
+			// Clean = no sustained/severe jitter in THIS
+			// window. Counted single gaps stay in the
+			// cumulative counters as evidence.
+			this.jitterValid = !this.windowJitterInvalid;
+			this.windowCompletedAtMs = nowMs;
+			this.windowStartMs = nowMs;
+			this.windowSamples = 0;
+			this.windowMaxGapMs = 0;
+			this.windowInvalidGaps = 0;
+			this.windowJitterInvalid = false;
+			this.windowGapExcessMs = 0;
+			this.lastCountedGapAtMs = 0;
+		}
+	}
+
+	/**
+	 * Start a fresh proof episode after an intent/designation
+	 * flip. Cumulative counters stay (lifetime evidence and
+	 * delta baselines), but the measured rate/jitter verdicts
+	 * return to unmeasured and the next window contains only
+	 * post-flip frames: a window straddling the flip would
+	 * prove the new designation with the old output's PCM.
+	 */
+	resetEpisode(): void {
+		this.measuredRateHz = null;
+		this.rateValid = null;
+		this.jitterValid = null;
+		this.windowCompletedAtMs = 0;
+		this.windowStartMs = 0;
+		this.windowSamples = 0;
+		this.windowMaxGapMs = 0;
+		this.windowInvalidGaps = 0;
+		this.windowJitterInvalid = false;
+		this.windowGapExcessMs = 0;
+		this.lastCountedGapAtMs = 0;
+		this.episodeResetPending = true;
+	}
+
+	snapshot(): StudioPcmContentCounters {
+		return {
+			frames: this.frames,
+			samplesPerChannel: this.samplesPerChannel,
+			silentFrames: this.silentFrames,
+			nonSilentFrames: this.nonSilentFrames,
+			lastNonSilentFrameAtMs: this.lastNonSilentFrameAtMs,
+			nonFiniteSamples: this.nonFiniteSamples,
+			peak: this.peak,
+			lastFrameAtMs: this.lastFrameAtMs,
+			maxGapMs: this.maxGapMs,
+			gapsOver50Ms: this.gapsOver50Ms,
+			lastGapMs: this.lastGapMs,
+			invalidJitterGaps: this.invalidJitterGaps,
+			jitterValid: this.jitterValid,
+			measuredRateHz: this.measuredRateHz,
+			rateWindows: this.rateWindows,
+			invalidRateWindows: this.invalidRateWindows,
+			rateValid: this.rateValid,
+			windowCompletedAtMs: this.windowCompletedAtMs,
+		};
+	}
+}
+
+export type StudioPcmContentAdvanceReason =
+	| 'content-missing'
+	| 'content-stalled'
+	| 'content-invalid'
+	| 'pcm-rate-unmeasured'
+	| 'pcm-rate-invalid'
+	| 'pcm-jitter-unmeasured'
+	| 'pcm-jitter-invalid'
+	| 'content-silent';
+
+/**
+ * Named reason PCM content did NOT advance as proof after
+ * the baseline, or null when it did. Every hop is proven
+ * from the real signal: new frames/samples, no new
+ * non-finite samples, a MEASURED valid rate (unmeasured is
+ * unknown, never valid), measured-valid jitter (sustained/
+ * severe gaps are the named pcm-jitter-invalid failure;
+ * single counted gaps are evidence, not a drop), and — unless
+ * the caller proves silence is intentional (Master gate
+ * closed) — at least one new non-silent frame. All-silence
+ * is empty-but-maybe-valid, a distinct state from audible
+ * proof; it must not claim a send peers can hear.
+ */
+export function studioPcmContentAdvanceReason(
+	baseline: StudioPcmContentCounters | null,
+	current: StudioPcmContentCounters | null,
+	options?: {readonly allowSilence?: boolean; readonly requireAudible?: boolean},
+): StudioPcmContentAdvanceReason | null {
+	if (baseline == null || current == null) return 'content-missing';
+	if (
+		current.frames <= baseline.frames ||
+		current.samplesPerChannel - baseline.samplesPerChannel < STUDIO_PCM_CONTENT_MIN_ADVANCE_SAMPLES ||
+		current.lastFrameAtMs <= baseline.lastFrameAtMs
+	) {
+		return 'content-stalled';
+	}
+	if (current.nonFiniteSamples > baseline.nonFiniteSamples) return 'content-invalid';
+	if (current.rateValid == null) return 'pcm-rate-unmeasured';
+	if (current.rateValid === false) return 'pcm-rate-invalid';
+	if (current.jitterValid == null) return 'pcm-jitter-unmeasured';
+	if (current.jitterValid === false) return 'pcm-jitter-invalid';
+	// Silence alone is empty-but-valid (a quiet user / paused
+	// designated output), not a dead path: frames advancing at
+	// a measured-valid rate/jitter prove liveness. Audible
+	// content is a separate proof (requireAudible) tracked by
+	// the caller; failing liveness on quiet dropped a healthy
+	// send after 2 s and then demanded speech to recover.
+	if (options?.requireAudible === true && current.nonSilentFrames <= baseline.nonSilentFrames) {
+		return 'content-silent';
+	}
+	return null;
+}
+
+export function studioPcmContentAdvanced(
+	baseline: StudioPcmContentCounters | null,
+	current: StudioPcmContentCounters | null,
+	options?: {readonly allowSilence?: boolean; readonly requireAudible?: boolean},
+): boolean {
+	return studioPcmContentAdvanceReason(baseline, current, options) == null;
+}
+
+export interface StudioAudioContextProof {
+	readonly ok: boolean;
+	readonly reason: 'context-ok' | 'context-not-running' | 'context-sample-rate-mismatch' | 'context-unknown';
+	readonly state: string | null;
+	readonly sampleRate: number | null;
+}
+
+/** Actual AudioContext proof: running AND really 48 kHz.
+ * The requested rate is intent, never evidence. */
+export function evaluateStudioAudioContextProof(input: {
+	readonly state: string | null | undefined;
+	readonly sampleRate: number | null | undefined;
+}): StudioAudioContextProof {
+	const state = input.state ?? null;
+	const sampleRate =
+		typeof input.sampleRate === 'number' && Number.isFinite(input.sampleRate) ? input.sampleRate : null;
+	if (state == null || sampleRate == null) {
+		return {ok: false, reason: 'context-unknown', state, sampleRate};
+	}
+	if (sampleRate !== STUDIO_PCM_SAMPLE_RATE) {
+		return {ok: false, reason: 'context-sample-rate-mismatch', state, sampleRate};
+	}
+	if (state !== 'running') {
+		return {ok: false, reason: 'context-not-running', state, sampleRate};
+	}
+	return {ok: true, reason: 'context-ok', state, sampleRate};
+}
+
+/**
+ * True only when PCM proof was earned in the current
+ * episode: at least one frame arrived after `proofStartMs`
+ * (frames counter past the episode baseline) AND a measured
+ * rate/jitter window completed after it. A verdict measured
+ * while the track was undesired/suppressed, or before an
+ * unpublish/republish flip, is old-PCM evidence.
+ */
+export function isStudioPcmProofCurrent(
+	content: StudioPcmContentCounters | null,
+	proofStartMs: number,
+	framesAtProofStart: number,
+): boolean {
+	if (content == null) return false;
+	return (
+		content.frames > framesAtProofStart &&
+		content.lastFrameAtMs > proofStartMs &&
+		content.windowCompletedAtMs > proofStartMs
+	);
+}
+
+export type StudioPublishGateReason =
+	| 'publish-allowed'
+	| 'not-desired'
+	| 'suppressed'
+	| 'pcm-not-proven'
+	| 'pcm-proof-stale'
+	| 'pcm-stale'
+	| 'pcm-rate-unmeasured'
+	| 'pcm-rate-invalid'
+	| 'pcm-jitter-unmeasured'
+	| 'pcm-jitter-invalid'
+	| 'context-not-running'
+	| 'context-sample-rate-mismatch'
+	| 'context-unknown';
+
+/**
+ * Publish gate: a track may publish only after its PCM feed
+ * is proven fresh at a valid measured rate on a running
+ * 48 kHz context. Publishing first and proving later put a
+ * silent tile/mic in front of peers and claimed a send that
+ * might never carry content.
+ */
+export function evaluateStudioPublishGate(input: {
+	readonly desired: boolean;
+	readonly suppressed?: boolean;
+	/** Age of latest PCM frame; null = none yet. */
+	readonly pcmAgeMs: number | null;
+	readonly rateValid: boolean | null;
+	readonly jitterValid: boolean | null;
+	/** Proof belongs to the CURRENT desired/suppression
+	 * episode: frames arrived AND a measured window
+	 * completed after the latest flip-on/unpublish.
+	 * False = only old-PCM evidence exists (the meter kept
+	 * measuring while undesired/suppressed, or the verdict
+	 * predates the flip): publishing on it put a track in
+	 * front of peers before its current feed was proven.
+	 * Absent = caller has no episode (legacy pure calls). */
+	readonly proofCurrent?: boolean;
+	readonly contextState: string | null | undefined;
+	readonly contextSampleRate: number | null | undefined;
+}): {allowed: boolean; reason: StudioPublishGateReason} {
+	if (!input.desired) return {allowed: false, reason: 'not-desired'};
+	if (input.suppressed === true) return {allowed: false, reason: 'suppressed'};
+	if (input.proofCurrent === false) {
+		return {allowed: false, reason: 'pcm-proof-stale'};
+	}
+	if (input.pcmAgeMs == null) return {allowed: false, reason: 'pcm-not-proven'};
+	if (input.pcmAgeMs > STUDIO_PCM_FRESH_MS) {
+		return {allowed: false, reason: 'pcm-stale'};
+	}
+	// Unmeasured rate/jitter is unknown, not valid: nothing
+	// publishes on a feed whose rate and gap behaviour have
+	// not completed one measured window.
+	if (input.rateValid == null) return {allowed: false, reason: 'pcm-rate-unmeasured'};
+	if (input.rateValid === false) return {allowed: false, reason: 'pcm-rate-invalid'};
+	if (input.jitterValid == null) {
+		return {allowed: false, reason: 'pcm-jitter-unmeasured'};
+	}
+	if (input.jitterValid === false) {
+		return {allowed: false, reason: 'pcm-jitter-invalid'};
+	}
+	const context = evaluateStudioAudioContextProof({
+		state: input.contextState,
+		sampleRate: input.contextSampleRate,
+	});
+	if (!context.ok) {
+		return {
+			allowed: false,
+			reason: context.reason === 'context-ok' ? 'context-unknown' : context.reason,
+		};
+	}
+	return {allowed: true, reason: 'publish-allowed'};
+}
