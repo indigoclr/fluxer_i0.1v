@@ -141,7 +141,6 @@ const sourceSha =
 	argValue('--source-sha') ??
 	process.env.SOURCE_SHA ??
 	process.env.FLUXER_SOURCE_SHA ??
-	process.env.GITHUB_SHA ??
 	deriveSourceSha();
 if (sourceSha == null || !/^[0-9a-f]{40}$/.test(sourceSha)) {
 	// Named failure: a package without the commit stamp
