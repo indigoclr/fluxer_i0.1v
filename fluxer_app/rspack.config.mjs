@@ -994,6 +994,7 @@ export default () => {
 			}),
 			staticFilesPlugin({
 				staticCdnEndpoint: normalizedStaticCdnEndpoint,
+				localStaticAssets: isDesktopRenderer,
 				fontsDir: path.join(MONOREPO_ROOT, 'fluxer_common', 'js', 'fluxer-fonts'),
 				wasmCratesDir: path.join(ROOT_DIR, 'rust'),
 			}),
