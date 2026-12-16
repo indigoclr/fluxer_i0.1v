@@ -167,6 +167,7 @@ const discordHistoryGate = new SerializedLoadGate<DiscordHistoryLoadResult>({
 	// fetch queues through it (bounded) or is answered with the
 	// remaining wait; it never bypasses it like generic backoff.
 	retryAfterMs: (data) => data.retryAfterMs,
+	retryAfterGlobal: (data) => data.retryAfterGlobal === true,
 	maxRateLimitWaitMs: DISCORD_HISTORY_MAX_RATE_LIMIT_WAIT_MS,
 	onRateLimited: (retryAfterMs) => ({
 		ok: false,
@@ -296,9 +297,12 @@ export interface DiscordActionResult<T = Record<string, never>> {
 	 * silently dropped with the hidden entries. */
 	readonly warning?: string;
 	readonly data?: T;
-	/** History only: Discord 429 wait the caller must honour
-	 * before the next fetch (renderer quiet backoff floor). */
+	/** Discord 429 wait the caller must honour before the next
+	 * fetch/send (renderer quiet backoff floor). */
 	readonly retryAfterMs?: number;
+	/** The 429 was a Discord GLOBAL rate limit: the wait binds
+	 * every route/channel, not just the one that hit it. */
+	readonly retryAfterGlobal?: boolean;
 	/** History only: when the returned messages actually landed
 	 * from Discord (SWR entry time; null = unknown). A stale
 	 * cache answer carries its original landing time, never the
@@ -388,6 +392,45 @@ export interface DiscordBotState {
 		| 'deafened';
 	readonly receivePlaybackError: string | null;
 	readonly receiveSinkFailures: number;
+	/** DM recipient-resolution proof counters (cumulative for the
+	 * process): every resolution entry (dm-send recipient hops and
+	 * DM channel resolution for history/actions) counts an attempt;
+	 * a terminal named failure counts a failure with its stopped
+	 * hop + Discord REST code, so a swallowed member/user/createDM
+	 * failure is visible as a counter gap, never silent. Probe
+	 * failures that another guild/cache still resolved count
+	 * separately instead of being dropped. Failures also count
+	 * per Discord REST code (key = code, 'none' = no REST code,
+	 * e.g. recipient mismatch): last-failure alone would lose an
+	 * earlier 50007 once a 50278 lands. Each by-code map sums to
+	 * its total. A resolved channel counts as success only after
+	 * its recipient is proven to be the requested user. */
+	readonly dmResolveAttempts: number;
+	readonly dmResolveSuccesses: number;
+	readonly dmResolveFailures: number;
+	readonly dmResolveFailuresByCode: Readonly<Record<string, number>>;
+	readonly dmResolveProbeFailures: number;
+	readonly dmResolveProbeFailuresByCode: Readonly<Record<string, number>>;
+	readonly dmResolveLastFailureStage: string | null;
+	readonly dmResolveLastFailureCode: number | null;
+	/** History sub-field degradation counters (cumulative): a
+	 * message whose reactions/attachments/embeds/stickers/thread/
+	 * reply/author/createdAt could not be read whole still shows,
+	 * but the dropped part is counted per field and named in the
+	 * history warning + the message's degradedFields, never
+	 * silently indistinguishable from genuinely empty. */
+	readonly historyDegradedMessages: number;
+	readonly historyDegradedFieldsByField: Readonly<Record<string, number>>;
+	readonly historyGlobalRateLimitEvents: number;
+	/** Remaining Discord GLOBAL 429 wait (ms, 0 = none). The wait
+	 * binds every route, so send paths (channel send, DM send,
+	 * message edit) refuse to issue REST inside it instead of
+	 * only history honouring it. */
+	readonly globalRateLimitRemainingMs: number;
+	/** Send attempts refused before any REST because a global
+	 * 429 wait was active (cumulative). Proof the wait reached
+	 * the send paths, not just the history gate. */
+	readonly globalRateLimitBlockedSends: number;
 	readonly lastSpeakerId: string | null;
 	/** Numeric voice diagnostics (2026-12-15): distinguish silent
 	 * master (sent bytes grow, peak -120) from Discord-side block
@@ -396,6 +439,10 @@ export interface DiscordBotState {
 	readonly sentFrames: number;
 	readonly sendPeakDb: number;
 	readonly droppedSendBytes: number;
+	/** Queued send-backlog bytes discarded because they
+	 * contained direct-share audio whose separation proof was
+	 * lost (pipe residual must not play out after the flip). */
+	readonly shareBacklogDroppedBytes: number;
 	readonly receivedPackets: number;
 	readonly decodedPackets: number;
 	readonly decodeErrors: number;
@@ -548,6 +595,10 @@ export interface DiscordMessageInfo {
 	readonly embeds: Array<DiscordEmbedInfo>;
 	readonly attachments: Array<DiscordAttachmentInfo>;
 	readonly stickers: Array<string>;
+	/** Sub-fields that arrived unreadable/incomplete and were
+	 * degraded (dropped/placeholder) for this message. Absent =
+	 * every sub-field read whole; empty arrays then mean empty. */
+	readonly degradedFields?: Array<string>;
 }
 
 /** Gateway event surfaced to the renderer as an in-app notification. */
@@ -598,6 +649,7 @@ interface ChannelLike {
 	createWebhook?: (options: unknown) => Promise<{id: string; url?: string}>;
 	permissionsFor?: (member: MemberLike) => PermissionsLike | null;
 	recipientId?: string | null;
+	recipientIds?: ReadonlyArray<string> | null;
 	recipient?: {id?: string} | null;
 	userLimit?: number;
 	messageCount?: number | null;
@@ -614,6 +666,11 @@ interface EmbedLike {
 	thumbnail?: {url?: string | null} | null;
 	fields?: Array<{name?: string; value?: string; inline?: boolean}>;
 	timestamp?: string | null;
+}
+interface DiscordReactionLike {
+	emoji?: {id?: string | null; name?: string | null; animated?: boolean};
+	count?: number;
+	me?: boolean;
 }
 interface AttachmentLike {
 	name?: string | null;
@@ -638,7 +695,12 @@ interface MessageLike {
 	startThread?: (options: unknown) => Promise<{id: string; name?: string}>;
 	hasThread?: boolean;
 	thread?: {id: string; name?: string; messageCount?: number | null} | null;
-	reactions?: CollectionLike<{emoji?: {id?: string | null; name?: string | null; animated?: boolean}; count?: number; me?: boolean}>;
+	/** discord.js Message.reactions is a ReactionManager, NOT a
+	 * Collection: it has no .values(); the Collection lives at
+	 * .cache. Typing it as CollectionLike made every history
+	 * conversion throw "…values is not a function" on the first
+	 * message (chat and DM alike), while posting still worked. */
+	reactions?: {cache?: CollectionLike<DiscordReactionLike>};
 	react?: (emoji: string) => Promise<unknown>;
 	editedAt?: Date | null;
 	mentions?: {repliedUser?: {globalName?: string | null; username?: string} | null};
@@ -1116,6 +1178,50 @@ let lastReceiveRendererSinkAtMs: number | null = null;
 let receiveRendererContextState: string | null = null;
 let receivePlaybackError: string | null = null;
 let receiveSinkFailures = 0;
+let dmResolveAttempts = 0;
+let dmResolveSuccesses = 0;
+let dmResolveFailures = 0;
+const dmResolveFailuresByCode = new Map<string, number>();
+let dmResolveProbeFailures = 0;
+const dmResolveProbeFailuresByCode = new Map<string, number>();
+let dmResolveLastFailureStage: string | null = null;
+let dmResolveLastFailureCode: number | null = null;
+let globalRateLimitBlockedSends = 0;
+let historyDegradedMessages = 0;
+const historyDegradedFieldsByField = new Map<string, number>();
+function recordHistoryDegradation(degradedByField: Readonly<Record<string, number>>, degradedMessages: number): void {
+	if (degradedMessages <= 0) return;
+	historyDegradedMessages += degradedMessages;
+	for (const [field, count] of Object.entries(degradedByField)) {
+		historyDegradedFieldsByField.set(field, (historyDegradedFieldsByField.get(field) ?? 0) + count);
+	}
+	logger.warn('Discord history sub-fields degraded', {degradedMessages, degradedByField});
+}
+
+/** Single owner of DM resolution failure counting: every terminal
+ * failure (resolve path, no-shared-server, dm-send recipient hops)
+ * goes through here so totals, per-code counts and last-failure
+ * can never drift apart. */
+function recordDmResolveFailure(stage: string, code: number | null): void {
+	dmResolveFailures += 1;
+	const key = code == null ? 'none' : String(code);
+	dmResolveFailuresByCode.set(key, (dmResolveFailuresByCode.get(key) ?? 0) + 1);
+	dmResolveLastFailureStage = stage;
+	dmResolveLastFailureCode = code;
+}
+function recordDmResolveProbeFailure(code: number | null): void {
+	dmResolveProbeFailures += 1;
+	const key = code == null ? 'none' : String(code);
+	dmResolveProbeFailuresByCode.set(key, (dmResolveProbeFailuresByCode.get(key) ?? 0) + 1);
+}
+/** Snapshot copy (numeric codes ascending, 'none' last) so state
+ * consumers cannot mutate the owner's counters. */
+function dmResolveByCodeSnapshot(map: Map<string, number>): Record<string, number> {
+	const keys = [...map.keys()].sort((a, b) =>
+		a === 'none' ? 1 : b === 'none' ? -1 : Number(a) - Number(b),
+	);
+	return Object.fromEntries(keys.map((key) => [key, map.get(key)!]));
+}
 /** Decoded PCM queued but no sink advance for this long is a
  * named stall, not silence: the pacing tick delivers every
  * 20 ms, so 1 s without a sink frame while audio is queued
@@ -1248,6 +1354,7 @@ export function noteDiscordReceivePlaybackReport(report: unknown): void {
 let sentFrames = 0;
 let sendPeakDb = -120;
 let droppedSendBytes = 0;
+let shareBacklogDroppedBytes = 0;
 let receivedPackets = 0;
 let decodedPackets = 0;
 let decodeErrors = 0;
@@ -1263,9 +1370,147 @@ let botServerDeaf = false;
 let lastSpeakerId: string | null = null;
 const receiveStreams = new Map<string, {destroy?: () => void}>();
 /** Rebuilds the send stream+resource (player idle recovery). */
-let restartSendResource: (() => void) | null = null;
+let restartSendResource: (() => number) | null = null;
 /** Current send-stream backlog bytes (prime deficit check). */
 let sendBacklogBytes: (() => number) | null = null;
+/** Drains the send-stream backlog; returns bytes discarded. */
+let sendBacklogFlush: (() => number) | null = null;
+/** Last accepted send frame contained direct share. Owned
+ * here, not by StudioIpc: adapter-internal stops (player
+ * error/idle, server mute, disconnect/destroyed, send-proof
+ * failure, stream rebuild on rejoin) drain the backlog
+ * before StudioIpc's sync could flush it under the share
+ * counter, so share bytes vanished into the generic dropped
+ * counter and the stale StudioIpc flag then charged the
+ * next episode's Master backlog to the share counter. */
+let sendBacklogContainsShare = false;
+/** The current send resource may hold frames the voice
+ * library already consumed from the stream (its encoder /
+ * player buffer): draining the stream cannot recall those,
+ * and unpausing the same resource on the next send would
+ * play a pre-stop (possibly share-containing) frame into
+ * the new episode. Any stop/flush marks the resource
+ * dirty; the next send start (or a proof-loss flush while
+ * sending) plays a fresh resource instead of resuming it. */
+let sendResourceDirty = false;
+/** Residual backlog bytes a drain measured but could not
+ * read out (consumer race): recorded so leave/destroyed,
+ * which null the drain handles, can still count them as
+ * dropped (under the share counter while the flag is set)
+ * instead of losing the share bytes from every counter.
+ * Cleared by a proven-empty drain or a fresh resource. */
+let sendBacklogResidualBytes = 0;
+
+/** Outcome of one counted backlog drain, pure for tests:
+ * only a proven-empty residual clears the share flag; a
+ * measured residual is recorded for settlement, and an
+ * unknown residual (flush or residual read failed)
+ * fabricates no amount. */
+export function discordSendBacklogDrainOutcome(input: {
+	readonly dropped: number;
+	readonly residual: number | null;
+	readonly containsShare: boolean;
+}): {
+	dropped: number;
+	shareDropped: number;
+	residualBytes: number | null;
+	clearShareFlag: boolean;
+	dirty: boolean;
+} {
+	return {
+		dropped: input.dropped,
+		shareDropped: input.containsShare ? input.dropped : 0,
+		residualBytes: input.residual,
+		clearShareFlag: input.residual === 0,
+		dirty: input.residual !== 0,
+	};
+}
+
+/** Settlement of a recorded residual when the stream is
+ * abandoned (leave/destroyed): the bytes can no longer
+ * play or be drained, so they count as dropped here. */
+export function discordSendResidualSettlement(
+	residualBytes: number,
+	containsShare: boolean,
+): {dropped: number; shareDropped: number} {
+	const dropped = Math.max(0, residualBytes);
+	return {dropped, shareDropped: containsShare ? dropped : 0};
+}
+
+function settleSendBacklogResidual(): void {
+	const settled = discordSendResidualSettlement(
+		sendBacklogResidualBytes,
+		sendBacklogContainsShare,
+	);
+	droppedSendBytes += settled.dropped;
+	shareBacklogDroppedBytes += settled.shareDropped;
+	sendBacklogResidualBytes = 0;
+	sendBacklogContainsShare = false;
+}
+
+/** Drain the queued send backlog, counting it as dropped
+ * send bytes and, when it contains direct share, under the
+ * share counter too. Every stop/rebuild path drains through
+ * here so the counter evidence cannot depend on which path
+ * ended the send. */
+function drainSendBacklogCounted(): number {
+	if (sendBacklogFlush == null) {
+		// No drain handle means the residual is unknown, not
+		// proven empty: clearing the share flag here erased
+		// the evidence for bytes a residual drain had left
+		// behind (leave/destroyed null the handle after a
+		// failed drain). The flag clears only on a proven
+		// empty drain or when a fresh resource replaces the
+		// stream in restartSendResource.
+		return 0;
+	}
+	let dropped = 0;
+	let flushFailed = false;
+	try {
+		dropped = sendBacklogFlush();
+	} catch {
+		// Stream already gone; the stop still proceeds, but
+		// the residual is unknown, so the share flag and the
+		// dirty-resource mark stay until a fresh resource
+		// replaces this stream.
+		flushFailed = true;
+	}
+	let residual: number | null = null;
+	if (!flushFailed) {
+		try {
+			// No residual reader means unknown, never proven
+			// empty: assuming 0 cleared the share flag on
+			// evidence nobody measured.
+			residual = sendBacklogBytes == null ? null : sendBacklogBytes();
+		} catch {
+			// Residual unknown: same fail-closed shape as a
+			// failed flush (flag + dirty mark stay).
+			residual = null;
+		}
+	}
+	const outcome = discordSendBacklogDrainOutcome({
+		dropped,
+		residual,
+		containsShare: sendBacklogContainsShare,
+	});
+	droppedSendBytes += outcome.dropped;
+	shareBacklogDroppedBytes += outcome.shareDropped;
+	if (outcome.residualBytes != null) {
+		sendBacklogResidualBytes = outcome.residualBytes;
+	}
+	if (outcome.clearShareFlag) {
+		sendBacklogContainsShare = false;
+	} else {
+		// Residual backlog survived the drain (consumer race
+		// / stream error): clearing the flag here let the
+		// remaining share-containing bytes play out counted
+		// as Master-only, or vanish from the share evidence.
+		// The measured residual stays recorded for the
+		// leave/destroyed settlement.
+		sendResourceDirty = true;
+	}
+	return dropped;
+}
 /** Per-speaker receive subscription for the current connection. */
 let subscribeReceiveUser: ((userId: string) => void) | null = null;
 /** Decoded receive PCM (interleaved stereo float32 48 kHz) sink:
@@ -1929,6 +2174,18 @@ function notifyVoiceStateChanged(): void {
 function resetSending(): void {
 	const was = sending;
 	sending = false;
+	// Drain the queued send backlog on every stop: pausing
+	// alone retained 60-160 ms of pre-stop audio (Master and,
+	// while proven, direct share) that played out on the next
+	// unpause, after mute/PTT/proof-loss had already ended
+	// that episode. Counted as dropped send bytes, and
+	// under the share counter when the backlog contains
+	// direct share (adapter-owned flag: internal stops reach
+	// here before StudioIpc could flush).
+	drainSendBacklogCounted();
+	// Frames already consumed into the player/encoder buffer
+	// survive the stream drain; never resume this resource.
+	if (player != null) sendResourceDirty = true;
 	stopSendProofTimer();
 	// A proof failure stays visible until the next arm/join;
 	// every other stop returns to idle.
@@ -2051,43 +2308,166 @@ export function safeDiscordHttpsUrl(value: unknown): string | null {
 function cappedText(value: unknown, max: number): string | null {
 	return typeof value === 'string' && value !== '' ? value.slice(0, max) : null;
 }
-export function mapDiscordEmbeds(embeds: Array<EmbedLike> | undefined): Array<DiscordEmbedInfo> {
-	if (!Array.isArray(embeds)) return [];
-	return embeds.slice(0, 10).map((embed) => ({
-		title: cappedText(embed.title, 256),
-		description: cappedText(embed.description, 4096),
-		url: safeDiscordHttpsUrl(embed.url),
-		color: typeof embed.color === 'number' && Number.isFinite(embed.color) ? embed.color & 0xffffff : null,
-		authorName: cappedText(embed.author?.name, 256),
-		authorUrl: safeDiscordHttpsUrl(embed.author?.url),
-		authorIconUrl: safeDiscordHttpsUrl(embed.author?.iconURL),
-		footerText: cappedText(embed.footer?.text, 2048),
-		footerIconUrl: safeDiscordHttpsUrl(embed.footer?.iconURL),
-		imageUrl: safeDiscordHttpsUrl(embed.image?.url),
-		thumbnailUrl: safeDiscordHttpsUrl(embed.thumbnail?.url),
-		fields: (Array.isArray(embed.fields) ? embed.fields : []).slice(0, 25).map((field) => ({
-			name: cappedText(field.name, 256) ?? '',
-			value: cappedText(field.value, 1024) ?? '',
-			inline: field.inline === true,
-		})),
-		timestamp: cappedText(embed.timestamp, 64),
-	}));
+export type DiscordHistoryDegradedField =
+	| 'reactions'
+	| 'attachments'
+	| 'embeds'
+	| 'stickers'
+	| 'thread'
+	| 'reply'
+	| 'author'
+	| 'content'
+	| 'createdAt';
+export const DISCORD_HISTORY_DEGRADED_FIELD_LABELS: Record<DiscordHistoryDegradedField, string> = {
+	reactions: 'リアクション',
+	attachments: '添付ファイル',
+	embeds: '埋め込み',
+	stickers: 'スタンプ',
+	thread: 'スレッド',
+	reply: '返信先',
+	author: '投稿者',
+	content: '本文',
+	createdAt: '投稿時刻',
+};
+type DegradedSink = (field: DiscordHistoryDegradedField) => void;
+
+export function mapDiscordEmbeds(
+	embeds: Array<EmbedLike> | undefined,
+	onDegraded?: DegradedSink,
+): Array<DiscordEmbedInfo> {
+	if (embeds == null) return [];
+	if (!Array.isArray(embeds)) {
+		onDegraded?.('embeds');
+		return [];
+	}
+	if (embeds.length > 10) onDegraded?.('embeds');
+	const mapped: Array<DiscordEmbedInfo> = [];
+	for (const embed of embeds.slice(0, 10)) {
+		if (embed == null || typeof embed !== 'object') {
+			onDegraded?.('embeds');
+			continue;
+		}
+		const url = (value: unknown): string | null => {
+			const safe = safeDiscordHttpsUrl(value);
+			if (safe == null && typeof value === 'string' && value !== '') onDegraded?.('embeds');
+			return safe;
+		};
+		if (embed.fields != null && !Array.isArray(embed.fields)) onDegraded?.('embeds');
+		const rawFields = Array.isArray(embed.fields) ? embed.fields : [];
+		if (rawFields.length > 25) onDegraded?.('embeds');
+		mapped.push({
+			title: cappedText(embed.title, 256),
+			description: cappedText(embed.description, 4096),
+			url: url(embed.url),
+			color: typeof embed.color === 'number' && Number.isFinite(embed.color) ? embed.color & 0xffffff : null,
+			authorName: cappedText(embed.author?.name, 256),
+			authorUrl: url(embed.author?.url),
+			authorIconUrl: url(embed.author?.iconURL),
+			footerText: cappedText(embed.footer?.text, 2048),
+			footerIconUrl: url(embed.footer?.iconURL),
+			imageUrl: url(embed.image?.url),
+			thumbnailUrl: url(embed.thumbnail?.url),
+			fields: rawFields.slice(0, 25).map((field) => {
+				if (field == null || typeof field !== 'object' || cappedText(field.name, 256) == null || cappedText(field.value, 1024) == null) {
+					onDegraded?.('embeds');
+				}
+				return {
+					name: cappedText(field?.name, 256) ?? '',
+					value: cappedText(field?.value, 1024) ?? '',
+					inline: field?.inline === true,
+				};
+			}),
+			timestamp: cappedText(embed.timestamp, 64),
+		});
+	}
+	return mapped;
 }
+/**
+ * Values of a discord.js collection-shaped field, whatever shape
+ * it actually arrived in. History conversion crosses several
+ * shapes that look alike but are not interchangeable:
+ * Collection/Map (has .values()), a Manager such as
+ * message.reactions (no .values(); Collection at .cache), an
+ * Array, and a plain object after an IPC/cache serialization
+ * boundary stripped the prototype. Assuming one shape threw
+ * "…values is not a function" and killed the whole 20-message
+ * history for one sub-field. Returns null for an unrecognized
+ * shape so callers can tell "empty" from "unreadable": sub-field
+ * mappers degrade to [], the history fetch itself fails loudly.
+ */
+export function discordCollectionValues<V>(value: unknown): Array<V> | null {
+	if (value == null) return null;
+	if (Array.isArray(value)) return [...value] as Array<V>;
+	if (typeof value !== 'object') return null;
+	const record = value as {values?: unknown; cache?: unknown};
+	if (typeof record.values === 'function') {
+		try {
+			return [...(record.values as () => Iterable<V>).call(value)];
+		} catch {
+			return null;
+		}
+	}
+	if (record.cache != null) return discordCollectionValues<V>(record.cache);
+	const proto: unknown = Object.getPrototypeOf(value);
+	if (proto === Object.prototype || proto === null) {
+		return Object.values(value as Record<string, V>);
+	}
+	return null;
+}
+
+/**
+ * Boundary validation for the history fetch response. The REST
+ * hop succeeding is not proof the conversion hop can run: an
+ * unrecognized container shape or a malformed entry must land in
+ * a named failure here, never crash mid-map with a minified
+ * "t.values is not a function" and never masquerade as an
+ * empty-but-valid history. An actually empty collection is
+ * valid and returns [].
+ */
+export function validateDiscordHistoryFetch(fetched: unknown): Array<MessageLike> {
+	const messages = discordCollectionValues<MessageLike>(fetched);
+	if (messages == null) {
+		throw new Error('Discord履歴の形式を読み取れませんでした（直近20件）。再取得してください。');
+	}
+	for (let index = 0; index < messages.length; index++) {
+		const message: unknown = messages[index];
+		if (message == null || typeof message !== 'object' || typeof (message as {id?: unknown}).id !== 'string') {
+			throw new Error(`Discord履歴の${index + 1}件目の形式を読み取れませんでした（直近20件）。再取得してください。`);
+		}
+	}
+	return messages;
+}
+
 export function mapDiscordAttachments(
 	attachments: CollectionLike<AttachmentLike> | undefined,
+	onDegraded?: DegradedSink,
 ): Array<DiscordAttachmentInfo> {
-	if (attachments == null) return [];
+	const values = discordCollectionValues<AttachmentLike>(attachments);
+	if (values == null) {
+		if (attachments != null) onDegraded?.('attachments');
+		return [];
+	}
 	const mapped: Array<DiscordAttachmentInfo> = [];
-	for (const attachment of attachments.values()) {
-		const url = safeDiscordHttpsUrl(attachment.url);
-		if (url == null) continue;
+	for (const attachment of values) {
+		if (mapped.length >= 10) {
+			onDegraded?.('attachments');
+			break;
+		}
+		const url = attachment != null && typeof attachment === 'object'
+			? safeDiscordHttpsUrl(attachment.url)
+			: null;
+		if (url == null) {
+			// Dropped (unreadable / non-https): named degradation,
+			// never silently the same as "no attachment".
+			onDegraded?.('attachments');
+			continue;
+		}
 		mapped.push({
 			name: cappedText(attachment.name, 256) ?? '添付ファイル',
 			url,
 			contentType: cappedText(attachment.contentType, 128),
 			size: typeof attachment.size === 'number' && Number.isFinite(attachment.size) ? attachment.size : null,
 		});
-		if (mapped.length >= 10) break;
 	}
 	return mapped;
 }
@@ -2095,12 +2475,31 @@ export function mapDiscordAttachments(
 /** Reaction chips (Fluxer shape: emoji + count + own highlight). */
 export function mapDiscordReactions(
 	reactions: MessageLike['reactions'],
+	onDegraded?: DegradedSink,
 ): Array<DiscordReactionInfo> {
-	if (reactions == null) return [];
+	// ReactionManager: the Collection is reactions.cache, and it
+	// exists (empty) on every message, reacted to or not.
+	const values = discordCollectionValues<DiscordReactionLike>(reactions);
+	if (values == null) {
+		if (reactions != null) onDegraded?.('reactions');
+		return [];
+	}
 	const mapped: Array<DiscordReactionInfo> = [];
-	for (const reaction of reactions.values()) {
-		const name = cappedText(reaction.emoji?.name, 64);
-		if (name == null) continue;
+	for (const reaction of values) {
+		if (mapped.length >= 20) {
+			onDegraded?.('reactions');
+			break;
+		}
+		const name = reaction != null && typeof reaction === 'object'
+			? cappedText(reaction.emoji?.name, 64)
+			: null;
+		if (name == null) {
+			onDegraded?.('reactions');
+			continue;
+		}
+		if (typeof reaction.count !== 'number' || !Number.isFinite(reaction.count)) {
+			onDegraded?.('reactions');
+		}
 		mapped.push({
 			emojiId: typeof reaction.emoji?.id === 'string' && /^\d+$/.test(reaction.emoji.id) ? reaction.emoji.id : null,
 			emojiName: name,
@@ -2108,9 +2507,124 @@ export function mapDiscordReactions(
 			count: typeof reaction.count === 'number' && Number.isFinite(reaction.count) ? Math.max(0, Math.floor(reaction.count)) : 0,
 			me: reaction.me === true,
 		});
-		if (mapped.length >= 20) break;
 	}
 	return mapped;
+}
+
+/**
+ * Convert validated history messages, tracking every sub-field
+ * that could not be read whole. The message still shows (one bad
+ * sub-field must not kill the 20), but the degradation is named
+ * per message (degradedFields), summarised in the result warning
+ * and counted in state — an unreadable reactions/attachments/
+ * embeds field is never silently the same as an empty one.
+ */
+export function mapDiscordHistoryMessages(
+	fetchedMessages: Array<MessageLike>,
+	ownUserId: string | null | undefined,
+): {
+	messages: Array<DiscordMessageInfo>;
+	degradedByField: Record<string, number>;
+	degradedMessages: number;
+	warning: string | null;
+} {
+	const degradedByField: Record<string, number> = {};
+	let degradedMessages = 0;
+	const messages = fetchedMessages.map((message) => {
+		const degraded = new Set<DiscordHistoryDegradedField>();
+		const sink: DegradedSink = (field) => {
+			if (!degraded.has(field)) {
+				degraded.add(field);
+				degradedByField[field] = (degradedByField[field] ?? 0) + 1;
+			}
+		};
+		const read = <T>(field: DiscordHistoryDegradedField, fn: () => T, fallback: T): T => {
+			try {
+				return fn();
+			} catch {
+				sink(field);
+				return fallback;
+			}
+		};
+		const reactions = read('reactions', () => mapDiscordReactions(message.reactions, sink), []);
+		const embeds = read('embeds', () => mapDiscordEmbeds(message.embeds, sink), []);
+		const attachments = read('attachments', () => mapDiscordAttachments(message.attachments, sink), []);
+		const stickers = read('stickers', () => {
+			const values = discordCollectionValues<{name?: string | null}>(message.stickers);
+			if (values == null) {
+				if (message.stickers != null) sink('stickers');
+				return [];
+			}
+			if (values.length > 10) sink('stickers');
+			return values.slice(0, 10).map((sticker) => {
+				const name = sticker != null && typeof sticker === 'object' ? cappedText(sticker.name, 100) : null;
+				if (name == null) sink('stickers');
+				return name ?? 'スタンプ';
+			});
+		}, []);
+		const thread = read('thread', () => {
+			if (message.thread == null) return null;
+			if (typeof message.thread.id !== 'string' || message.thread.id === '') {
+				sink('thread');
+				return null;
+			}
+			const name = cappedText(message.thread.name, 100);
+			if (name == null) sink('thread');
+			return {id: message.thread.id, name: name ?? 'スレッド', messageCount: message.thread.messageCount ?? null};
+		}, null);
+		const replyTo = read('reply', () => {
+			if (message.reference?.messageId == null) return null;
+			const author = message.mentions?.repliedUser?.globalName ?? message.mentions?.repliedUser?.username ?? null;
+			if (author == null) sink('reply');
+			return {author: author ?? 'メンバー', content: ''};
+		}, null);
+		const author = read('author', () => {
+			const name = message.member?.displayName ?? message.author?.globalName ?? message.author?.username ?? null;
+			if (name == null || message.author?.id == null) sink('author');
+			return name ?? '(不明)';
+		}, '(不明)');
+		const content = read('content', () => {
+			if (message.content == null) return '';
+			if (typeof message.content !== 'string') {
+				sink('content');
+				return '';
+			}
+			return message.content;
+		}, '');
+		const createdAt = read('createdAt', () => {
+			if (message.createdAt instanceof Date && Number.isFinite(message.createdAt.getTime())) {
+				return message.createdAt.toISOString();
+			}
+			sink('createdAt');
+			return '';
+		}, '');
+		if (degraded.size > 0) degradedMessages += 1;
+		return {
+			edited: message.editedAt != null,
+			replyTo,
+			reactions,
+			thread,
+			embeds,
+			attachments,
+			stickers,
+			id: message.id,
+			author,
+			authorUsername: message.author?.username ?? null,
+			authorAvatarUrl: safeAvatarUrl(message.member) ?? safeAvatarUrl(message.author),
+			authorId: message.author?.id ?? null,
+			own: message.author?.id != null && message.author.id === ownUserId,
+			pinned: message.pinned ?? false,
+			content,
+			createdAt,
+			...(degraded.size > 0 ? {degradedFields: [...degraded]} : {}),
+		};
+	});
+	const warning = degradedMessages > 0
+		? `履歴の一部を表示できませんでした（${degradedMessages}件: ${Object.entries(degradedByField)
+				.map(([field, count]) => `${DISCORD_HISTORY_DEGRADED_FIELD_LABELS[field as DiscordHistoryDegradedField] ?? field} ${count}件`)
+				.join('、')}）。再取得すると直る場合があります。`
+		: null;
+	return {messages, degradedByField, degradedMessages, warning};
 }
 
 /** Why Discord voice cannot speak/listen despite a Ready connection. */
@@ -2203,9 +2717,120 @@ export function scaleDiscordSendPcm(samples: Float32Array, gainDb: number): Floa
 	return scaled;
 }
 
-/** Feed Master OUT audio (interleaved stereo float32, 48 kHz). No-op unless sending. */
-export function pushDiscordPcm(samples: Float32Array): void {
-	if (!sending || voiceStatus !== 'ready') return;
+/** Drain every queued byte from a readable backlog. Pure
+ * over the read() shape so tests can prove the residual is
+ * actually discarded, not merely flagged. */
+export function drainDiscordSendBacklog(stream: {
+	read: () => Buffer | null;
+}): number {
+	let dropped = 0;
+	for (;;) {
+		const chunk = stream.read();
+		if (chunk == null || chunk.length === 0) break;
+		dropped += chunk.length;
+	}
+	return dropped;
+}
+
+/**
+ * Discard queued Discord send audio that contains direct
+ * share whose separation proof was lost. The send stream
+ * holds 60-160 ms of standing backlog; without this flush a
+ * proof flip only stopped NEW share frames while the queued
+ * share-containing mix played out to Discord. Master frames
+ * queued in the same backlog drop with it (a short hole is
+ * the fail-closed cost; the next Master-only frame follows
+ * immediately). Returns bytes discarded, counted in state.
+ */
+/**
+ * Over-cap trim of the send backlog, counted: the oldest
+ * bytes drop first, and while the backlog contains direct
+ * share those oldest bytes are share-containing, so they
+ * count under the share counter too (previously only the
+ * generic dropped counter moved, understating how much
+ * share audio was discarded unplayed). Pure over the
+ * read()/readableLength shape for tests.
+ */
+export function trimDiscordSendBacklog(
+	stream: {read: (size: number) => Buffer | null; readonly readableLength: number},
+	containsShare: boolean,
+): {dropped: number; shareDropped: number} {
+	let drop = discordSendBacklogDropBytes(stream.readableLength);
+	let dropped = 0;
+	while (drop > 0) {
+		const chunk = stream.read(Math.min(drop, DISCORD_SEND_FRAME_BYTES));
+		if (chunk == null || chunk.length === 0) break;
+		dropped += chunk.length;
+		drop -= chunk.length;
+	}
+	return {dropped, shareDropped: containsShare ? dropped : 0};
+}
+
+export function flushDiscordShareBacklog(): number {
+	try {
+		return flushDiscordShareBacklogInner();
+	} catch (error) {
+		// Callers include a 250 ms watchdog interval and PCM /
+		// event callbacks: a throwing resource rebuild (player
+		// .play on a dead player) escaped as an uncaught main
+		// -process exception instead of a named send stop. The
+		// backlog drain inside the rebuild already counted its
+		// dropped bytes; stop sending with the reason named
+		// rather than queue Master frames behind a resource
+		// whose state is unknown.
+		voiceError = `Mix送信を停止しました（送信リソース再構築失敗: ${plainDiscordError(error)}）。再度「Mix送信を開始」してください。`;
+		resetSending();
+		return 0;
+	}
+}
+
+function flushDiscordShareBacklogInner(): number {
+	// Share bytes count under the share counter only when
+	// the adapter's own flag says the queued backlog actually
+	// contains share: a stale StudioIpc flag must not charge
+	// a Master-only backlog to it.
+	if (sending && restartSendResource != null) {
+		// Proof loss while Master keeps sending: draining the
+		// stream alone left share frames already consumed
+		// into the player/encoder buffer to play out. Play a
+		// fresh resource (which drains+counts the stream
+		// backlog first) and re-prime with silence; the short
+		// hole is the fail-closed cost, Master-only frames
+		// queue behind the prime.
+		const dropped = restartSendResource();
+		const primeBytes = discordSendPrimeBytes(sendBacklogBytes?.() ?? 0);
+		if (primeBytes > 0) pcmPush?.(Buffer.alloc(primeBytes));
+		// Re-prime silence must not prove Master egress: an
+		// awaiting proof re-baselines behind the prime, so
+		// only Master frames queued after the flush count.
+		if (sendProof === 'awaiting-opus') armSendProof(primeBytes);
+		return dropped;
+	}
+	const dropped = drainSendBacklogCounted();
+	if (player != null) sendResourceDirty = true;
+	return dropped;
+}
+
+/** Feed Master OUT audio (interleaved stereo float32, 48 kHz).
+ * No-op unless sending; returns whether the frame was queued.
+ * `containsShare` marks bus-252 frames (Master + direct share)
+ * so every backlog drain can count share bytes under the
+ * share counter without depending on StudioIpc flushing first. */
+export function pushDiscordPcm(samples: Float32Array, containsShare = false): boolean {
+	if (!sending || voiceStatus !== 'ready') {
+		// A share frame arriving after the send already
+		// stopped (player error / server mute / disconnect
+		// raced the engine tap) is dropped share audio:
+		// count it under the share counter instead of
+		// vanishing, and never set the backlog flag for a
+		// frame that queued nothing.
+		if (containsShare) {
+			const dropped = samples.length * 2;
+			droppedSendBytes += dropped;
+			shareBacklogDroppedBytes += dropped;
+		}
+		return false;
+	}
 	// Opus baseline at first Master PCM after arming: packets
 	// dispatched before this (silence prime) cannot prove
 	// that Master audio egresses.
@@ -2214,14 +2839,31 @@ export function pushDiscordPcm(samples: Float32Array): void {
 	}
 	const chunk = float32ToS16le(samples);
 	sendPeakDb = pcmPeakDb(samples);
-	if (pcmPush == null) { droppedSendBytes += chunk.length; return; }
+	if (pcmPush == null) {
+		droppedSendBytes += chunk.length;
+		if (containsShare) shareBacklogDroppedBytes += chunk.length;
+		return false;
+	}
 	try {
 		pcmPush(chunk);
 		// Counted only after hand-off: dropped PCM must not
 		// satisfy the egress proof's PCM leg.
 		sentPcmBytes += chunk.length;
 		sentFrames += 1;
-	} catch { droppedSendBytes += chunk.length; }
+		// OR until drained, never last-frame-wins: consumer
+		// consumption is unobservable here, so a Master frame
+		// queued behind share frames (e.g. after a residual
+		// drain) must not clear the flag while share bytes
+		// may still be queued. StudioIpc flushes on the
+		// 252->253 transition, so the flag normally clears
+		// by drain before Master-only frames queue.
+		sendBacklogContainsShare = sendBacklogContainsShare || containsShare;
+		return true;
+	} catch {
+		droppedSendBytes += chunk.length;
+		if (containsShare) shareBacklogDroppedBytes += chunk.length;
+		return false;
+	}
 }
 
 /** Avatar URL if the library object offers one; never throws into state reads. */
@@ -2289,10 +2931,26 @@ export function getDiscordBotState(): DiscordBotState {
 		receivePlaybackProof: playback.proof,
 		receivePlaybackError: playback.error,
 		receiveSinkFailures,
+		dmResolveAttempts,
+		dmResolveSuccesses,
+		dmResolveFailures,
+		dmResolveFailuresByCode: dmResolveByCodeSnapshot(dmResolveFailuresByCode),
+		dmResolveProbeFailures,
+		dmResolveProbeFailuresByCode: dmResolveByCodeSnapshot(dmResolveProbeFailuresByCode),
+		dmResolveLastFailureStage,
+		dmResolveLastFailureCode,
+		historyDegradedMessages,
+		historyDegradedFieldsByField: Object.fromEntries(
+			[...historyDegradedFieldsByField.entries()].sort(([a], [b]) => a.localeCompare(b)),
+		),
+		historyGlobalRateLimitEvents: discordHistoryGate.globalRateLimitCount,
+		globalRateLimitRemainingMs: discordHistoryGate.globalRateLimitRemainingMs(),
+		globalRateLimitBlockedSends,
 		lastSpeakerId,
 		sentFrames,
 		sendPeakDb: Math.round(sendPeakDb * 10) / 10,
 		droppedSendBytes,
+		shareBacklogDroppedBytes,
 		receivedPackets,
 		decodedPackets,
 		decodeErrors,
@@ -2311,9 +2969,46 @@ export function getDiscordBotState(): DiscordBotState {
 	};
 }
 
-/** Plain-language error reasons; raw library text only as a suffix. */
+/**
+ * Discord REST JSON error code (DiscordAPIError.code), or null.
+ * The code is not part of error.message, so message-only matching
+ * cannot tell 50007 (DM closed / blocked) from 50278 (no mutual
+ * guilds): both messages start "Cannot send messages to this
+ * user". Diagnosis needs the code itself, displayed and logged.
+ */
+export function discordApiErrorCode(error: unknown): number | null {
+	if (error == null || typeof error !== 'object') return null;
+	const code = (error as {code?: unknown}).code;
+	if (typeof code === 'number' && Number.isFinite(code)) return code;
+	if (typeof code === 'string' && /^\d+$/.test(code)) return Number(code);
+	return null;
+}
+
+/**
+ * Plain-language error reasons; raw library text only as a suffix.
+ * The Discord REST code is always shown when present (50007,
+ * 50278, 10007, ...): a mapped reason without its code, or an
+ * unmapped code dropped entirely, makes distinct failures look
+ * identical in the UI and in logs.
+ */
 export function plainDiscordError(error: unknown): string {
+	const text = plainDiscordErrorText(error);
+	const code = discordApiErrorCode(error);
+	if (code != null && !text.includes(String(code))) {
+		return `${text}（Discordエラー ${code}）`;
+	}
+	return text;
+}
+
+function plainDiscordErrorText(error: unknown): string {
 	const message = error instanceof Error ? error.message : String(error);
+	const code = discordApiErrorCode(error);
+	if (code === 50278 || /no mutual guilds|50278/i.test(message)) {
+		return 'DMを送れません。Botと相手に共通サーバーがありません（Discordエラー 50278）。相手がいるサーバーにBotを招待してから再送してください。';
+	}
+	if (code === 50007) {
+		return 'DMを送れません。相手がサーバーメンバーからのDMを閉じているか、Botをブロックしている可能性があります（Discordエラー 50007）。';
+	}
 	if (message.includes('Cannot find')) {
 		return 'Discord連携ライブラリ（discord.js / @discordjs/voice）が含まれていません。';
 	}
@@ -2329,6 +3024,8 @@ export function plainDiscordError(error: unknown): string {
 	if (/missing permissions|50013/i.test(message)) {
 		return 'Botに必要な権限がありません。Discord側でBotのロール／チャンネルの権限上書きに権限を足してください。';
 	}
+	if (code === 10007 || /unknown member/i.test(message)) return 'そのユーザーはこのサーバーのメンバーではありません。Botと共通サーバーにいるユーザーのみ対象です。';
+	if (code === 10013 || /unknown user/i.test(message)) return 'そのユーザーを解決できませんでした（存在しないか削除済みです）。一覧を更新して再送してください。';
 	if (/unknown guild|10004/i.test(message)) return 'サーバーが見つかりません（Bot未参加か削除済みです）。招待URLからBotを追加してください。';
 	if (/unknown channel|10003/i.test(message)) return 'チャンネルが見つかりません（削除済みかBotに見えません）。一覧を更新してください。';
 	if (/unknown message|10008/i.test(message)) return 'メッセージが見つかりません（削除済みの可能性があります）。一覧を更新してください。';
@@ -2346,15 +3043,45 @@ export function plainDiscordError(error: unknown): string {
 	if (message === DISCORD_MESSAGE_SEND_BUSY_ERROR) return DISCORD_MESSAGE_SEND_BUSY_ERROR;
 	if (/abort|timed out|timeout/i.test(message)) return 'ボイス接続が時間内に完了しませんでした。Botの「接続」権限、チャンネルの権限上書き、ネットワーク（UDP）を確認して再試行してください。';
 	if (/cannot send messages to this user|50007/i.test(message)) {
-		return 'DMを送れません。相手がサーバーメンバーからのDMを閉じている可能性があります。';
+		return 'DMを送れません。相手がサーバーメンバーからのDMを閉じているか、Botをブロックしている可能性があります（Discordエラー 50007）。';
 	}
 	return message;
 }
 
+/** Named refusal for a send issued inside a Discord GLOBAL 429
+ * wait. The wait is learned on whichever route hit it (history,
+ * DM resolution, a send) and stored in the history gate as the
+ * single owner; every send path checks it before issuing REST,
+ * so a global limit learned from history also stops channel
+ * sends, DM sends and edits (and vice versa via fail()). The
+ * result carries retryAfterMs + retryAfterGlobal so the caller
+ * keeps the draft and can name the wait; nothing was sent. */
+export function discordGlobalRateLimitBlock<T = Record<string, never>>(): DiscordActionResult<T> | null {
+	const remainingMs = discordHistoryGate.globalRateLimitRemainingMs();
+	if (remainingMs <= 0) return null;
+	globalRateLimitBlockedSends += 1;
+	const seconds = Math.max(1, Math.ceil(remainingMs / 1000));
+	lastError = `Discordの全体レート制限に達しました。約${seconds}秒待ってから再送してください（送信は行われていません）。`;
+	logger.warn('Discord send blocked by global rate limit', {remainingMs, globalRateLimitBlockedSends});
+	return {ok: false, error: lastError, retryAfterMs: remainingMs, retryAfterGlobal: true};
+}
+
 function fail<T>(error: unknown): DiscordActionResult<T> {
+	const rateLimit = discordRateLimitInfo(error);
+	if (rateLimit?.global) discordHistoryGate.noteGlobalRateLimit(rateLimit.retryAfterMs);
 	lastError = plainDiscordError(error);
 	logger.warn('Discord bot action failed', {message: lastError});
-	return {ok: false, error: lastError};
+	// Carry the 429 wait (+global) on every failure result, not
+	// only DM/history: a channel send or edit that hit the limit
+	// must tell its caller how long to honour, and a global wait
+	// binds the other send paths through the gate above.
+	return {
+		ok: false,
+		error: lastError,
+		...(rateLimit != null
+			? {retryAfterMs: rateLimit.retryAfterMs, retryAfterGlobal: rateLimit.global}
+			: {}),
+	};
 }
 
 /** Dead-action guard: a missing library method must return
@@ -3375,19 +4102,38 @@ export async function joinDiscordVoice(
 		// unpause() silently did nothing and sending stayed
 		// "on" with no audio ever reaching Discord.
 		restartSendResource = () => {
+			// Drain the previous stream before replacing it: its
+			// backlog belongs to the previous send episode and
+			// must neither play out under the new resource nor
+			// vanish uncounted (share-containing backlog counts
+			// under the share counter here too).
+			const dropped = drainSendBacklogCounted();
 			const stream = new Readable({read() {}, highWaterMark: DISCORD_SEND_BACKLOG_CAP_BYTES});
+			// Play first, reassign handles after: a throwing
+			// createAudioResource/play previously left
+			// pcmPush/flush pointing at the new unplayed
+			// stream, so the stop path drained that empty
+			// stream, cleared the share flag, and the old
+			// residual backlog's share evidence vanished
+			// uncounted. On failure the old handles, flag
+			// and dirty mark stay for the next drain/retry.
+			player?.play(createAudioResource(stream, {inputType: StreamType.Raw}));
 			pcmPush = (chunk) => {
-				let drop = discordSendBacklogDropBytes(stream.readableLength);
-				while (drop > 0) {
-					const dropped = stream.read(Math.min(drop, DISCORD_SEND_FRAME_BYTES)) as Buffer | null;
-					if (dropped == null || dropped.length === 0) break;
-					droppedSendBytes += dropped.length;
-					drop -= dropped.length;
-				}
+				const trimmed = trimDiscordSendBacklog(stream, sendBacklogContainsShare);
+				droppedSendBytes += trimmed.dropped;
+				shareBacklogDroppedBytes += trimmed.shareDropped;
 				stream.push(chunk);
 			};
 			sendBacklogBytes = () => stream.readableLength;
-			player?.play(createAudioResource(stream, {inputType: StreamType.Raw}));
+			sendBacklogFlush = () => drainDiscordSendBacklog(stream);
+			// Fresh resource: nothing pre-stop can play out of
+			// it, and the drained stream's share flag is clear
+			// (a residual drain failure belonged to the old
+			// stream, which this resource replaced).
+			sendBacklogContainsShare = false;
+			sendResourceDirty = false;
+			sendBacklogResidualBytes = 0;
+			return dropped;
 		};
 		// maxMissedFrames: the library default (5 = 100 ms) stops
 		// the player permanently on any PCM stall (engine spawn,
@@ -3398,12 +4144,20 @@ export async function joinDiscordVoice(
 		const noSubscriberPlay =
 			(voiceLib.NoSubscriberBehavior as {Play?: unknown} | undefined)?.Play ?? 'play';
 		player = createAudioPlayer({behaviors: {noSubscriber: noSubscriberPlay, maxMissedFrames: 250}});
+		// Generation guard, same as the connection handlers
+		// below: a retired player (previous join, stopped by
+		// leave) can still emit error/idle after its successor
+		// started sending, and the unguarded handlers reset the
+		// NEW send, drained its backlog and paused its player.
+		const currentPlayer = player;
 		player.on?.('error', ((error: Error) => {
+			if (player !== currentPlayer) return;
 			voiceError = plainDiscordError(error);
 			resetSending();
 			logger.warn('Discord voice player error', {message: voiceError});
 		}) as never);
 		player.on?.('stateChange', ((_old: {status?: string}, next: {status?: string}) => {
+			if (player !== currentPlayer) return;
 			if (next.status === 'idle' && sending) {
 				// Player stopped under an active send (long stall /
 				// resource end): say so instead of a silent "sending".
@@ -3425,7 +4179,12 @@ export async function joinDiscordVoice(
 		daveTransitionId = null;
 		daveTransitionedAtMs = null;
 		sendPeakDb = -120;
-		droppedSendBytes = 0;
+		// droppedSendBytes / shareBacklogDroppedBytes are NOT
+		// reset on join: they are cumulative stop/drain proof
+		// counters, and resetting them here made the published
+		// evidence go backwards across a rejoin (a proof-loss
+		// backlog drain before the leave read as never having
+		// happened after it).
 		receivedPackets = 0;
 		decodedPackets = 0;
 		decodeErrors = 0;
@@ -3521,12 +4280,18 @@ export async function joinDiscordVoice(
 			} else if (next.status === 'destroyed') {
 				if (connection === current) {
 					resetSending();
+					// The stream is abandoned here: settle any
+					// recorded residual into the counters
+					// before the drain handles are nulled.
+					settleSendBacklogResidual();
 					voiceStatus = 'idle';
 					voiceGuildId = null;
 					voiceChannelId = null;
 					pcmPush = null;
 					restartSendResource = null;
 					sendBacklogBytes = null;
+					sendBacklogFlush = null;
+					sendResourceDirty = false;
 					subscribeReceiveUser = null;
 					clearReceiveDecoders();
 					try { player?.stop(); } catch { /* already gone */ }
@@ -3711,6 +4476,17 @@ export function leaveDiscordVoice(): DiscordBotState {
 	voiceJoinGeneration += 1;
 	const wasSending = sending;
 	sending = false;
+	// Drain the queued send backlog before dropping the flush
+	// handle: leave/disconnect used to null it undrained, so
+	// the queued share-containing mix vanished uncounted (and
+	// StudioIpc's share flag stayed set into the next join,
+	// where a later flush would charge the new stream's
+	// Master backlog to the share counter).
+	drainSendBacklogCounted();
+	// The stream is abandoned here: settle any recorded
+	// residual into the counters before the drain handles
+	// are nulled below.
+	settleSendBacklogResidual();
 	stopSendProofTimer();
 	sendProof = 'idle';
 	sendProofBaselineOpus = null;
@@ -3732,6 +4508,9 @@ export function leaveDiscordVoice(): DiscordBotState {
 	clearReceiveDecoders();
 	pcmPush = null;
 	restartSendResource = null;
+	sendBacklogBytes = null;
+	sendBacklogFlush = null;
+	sendResourceDirty = false;
 	subscribeReceiveUser = null;
 	// Each cleanup step is isolated: one throwing must not skip
 	// the rest (a half-left connection kept sending before).
@@ -3767,7 +4546,7 @@ export function setDiscordSending(enabled: unknown): DiscordActionResult<Discord
 		// Idle player (stopped after a long stall / error) cannot
 		// unpause: play a fresh resource. Paused resumes in place.
 		const status = player.state?.status;
-		if (status === 'idle' || pcmPush == null) {
+		if (status === 'idle' || pcmPush == null || sendResourceDirty) {
 			if (restartSendResource == null) throw new Error('送信ストリームがありません。再度参加してください。');
 			restartSendResource();
 		} else if (status === 'paused' || status === 'autopaused') {
@@ -3805,10 +4584,12 @@ export async function sendDiscordMessage(
 	if (content.length > MAX_MESSAGE_LENGTH) {
 		return {ok: false, error: `メッセージは${MAX_MESSAGE_LENGTH}文字までです。`};
 	}
+	const blocked = discordGlobalRateLimitBlock<{messageId: string}>();
+	if (blocked != null) return blocked;
 	try {
 		return await discordMessageMutationGate.run(() => sendDiscordMessageInner(channelId, content));
 	} catch (error) {
-		return {ok: false, error: plainDiscordError(error)};
+		return fail(error);
 	}
 }
 
@@ -3862,6 +4643,10 @@ async function sendDiscordMessageInner(
 		}
 		const staleBeforeSend = sessionStale();
 		if (staleBeforeSend != null) return staleBeforeSend;
+		// A global 429 may have been learned (history/DM) while
+		// this send was resolving: re-check at the REST hop.
+		const blockedBeforeSend = discordGlobalRateLimitBlock<{messageId: string}>();
+		if (blockedBeforeSend != null) return blockedBeforeSend;
 		lastMessageAt = Date.now();
 		const sent = await channel.send(content);
 		const staleAfterSend = sessionStale();
@@ -3904,7 +4689,23 @@ async function listDiscordMessagesUncached(
 		let channel: ChannelLike | null;
 		if (dmTarget != null) {
 			const resolved = await resolveDiscordDmChannel(active, dmTarget.guildId, dmTarget.userId);
-			if ('error' in resolved) return {ok: false, error: resolved.error};
+			if ('error' in resolved) {
+				// A 429 inside DM resolution (member/createDM hop)
+				// keeps its retry_after (+global): without it the
+				// gate treated the failure as deterministic and the
+				// next fetch re-issued inside the wait.
+				return {
+					ok: false,
+					error: resolved.error,
+					...(resolved.retryAfterMs != null
+						? {
+								transientFailure: true,
+								retryAfterMs: resolved.retryAfterMs,
+								retryAfterGlobal: resolved.retryAfterGlobal === true,
+							}
+						: {}),
+				};
+			}
 			channel = resolved;
 		} else {
 			channel = await resolveChannel(active, channelId as string);
@@ -3932,31 +4733,22 @@ async function listDiscordMessagesUncached(
 		}
 		const staleBeforeFetch = sessionStale();
 		if (staleBeforeFetch != null) return staleBeforeFetch;
-		const fetched = (await channel.messages.fetch({limit: capped})) as CollectionLike<MessageLike>;
+		const fetched: unknown = await channel.messages.fetch({limit: capped});
 		const staleAfterFetch = sessionStale();
 		if (staleAfterFetch != null) return staleAfterFetch;
-		const messages = [...fetched.values()].map((message) => ({
-			edited: message.editedAt != null,
-			replyTo: message.reference?.messageId != null
-				? {author: message.mentions?.repliedUser?.globalName ?? message.mentions?.repliedUser?.username ?? 'メンバー', content: ''}
-				: null,
-			reactions: mapDiscordReactions(message.reactions),
-			thread: message.thread != null ? {id: message.thread.id, name: cappedText(message.thread.name, 100) ?? 'スレッド', messageCount: message.thread.messageCount ?? null} : null,
-			embeds: mapDiscordEmbeds(message.embeds),
-			attachments: mapDiscordAttachments(message.attachments),
-			stickers: message.stickers == null ? [] : [...message.stickers.values()].map((sticker) => sticker.name ?? 'スタンプ').slice(0, 10),
-			id: message.id,
-			author: message.member?.displayName ?? message.author?.globalName ?? message.author?.username ?? '(不明)',
-			authorUsername: message.author?.username ?? null,
-			authorAvatarUrl: safeAvatarUrl(message.member) ?? safeAvatarUrl(message.author),
-			authorId: message.author?.id ?? null,
-			own: message.author?.id != null && message.author.id === (active.user as {id?: string} | null)?.id,
-			pinned: message.pinned ?? false,
-			content: message.content ?? '',
-			createdAt: message.createdAt instanceof Date ? message.createdAt.toISOString() : '',
-		}));
+		const fetchedMessages = validateDiscordHistoryFetch(fetched);
+		const mapped = mapDiscordHistoryMessages(
+			fetchedMessages,
+			(active.user as {id?: string} | null)?.id,
+		);
+		recordHistoryDegradation(mapped.degradedByField, mapped.degradedMessages);
+		const messages = mapped.messages;
 		messages.reverse();
-		return {ok: true, data: messages};
+		return {
+			ok: true,
+			data: messages,
+			...(mapped.warning != null ? {warning: mapped.warning} : {}),
+		};
 	} catch (error) {
 		// A REST-layer failure (rate limit, network, 5xx) backs off
 		// the next actual start; local/permission failures above
@@ -3974,6 +4766,7 @@ async function listDiscordMessagesUncached(
 				error: lastError,
 				transientFailure: true,
 				retryAfterMs: rateLimit.retryAfterMs,
+				retryAfterGlobal: rateLimit.global,
 			};
 		}
 		return {...fail<Array<DiscordMessageInfo>>(error), transientFailure: true};
@@ -4034,55 +4827,564 @@ async function fetchGuild(active: ClientLike, guildId: string): Promise<GuildLik
 	return (await active.guilds.fetch(guildId)) as GuildLike;
 }
 
+/**
+ * DM recipient resolution hops. Every hop failure is a named,
+ * coded failure (stage + Discord REST code), counted and logged;
+ * none is collapsed into "not a member" or "no shared server".
+ * The only valid-empty outcome is a proven non-member (10007)
+ * while probing other guilds, and it stays distinct from a
+ * fetch failure (50001/429/network/...). Callers return
+ * {ok:false,error} for every terminal failure, which is what
+ * lets the renderer keep/restore the DM draft instead of
+ * treating the send as done.
+ */
+export type DiscordDmResolveStage =
+	| 'guild-fetch'
+	| 'member-fetch'
+	| 'user-resolve'
+	| 'create-dm'
+	| 'recipient-mismatch'
+	| 'no-path';
+
+export const DISCORD_DM_RESOLVE_STAGE_LABELS: Record<DiscordDmResolveStage, string> = {
+	'guild-fetch': 'サーバー取得で失敗',
+	'member-fetch': 'メンバー取得で失敗',
+	'user-resolve': 'ユーザー解決で失敗',
+	'create-dm': 'DMチャンネル作成で失敗',
+	'recipient-mismatch': 'DM宛先照合で失敗',
+	'no-path': 'DM経路なし',
+};
+
+/** Named DM resolution failure: stopped hop + REST code + text. */
+export class DiscordDmResolveError extends Error {
+	readonly stage: DiscordDmResolveStage;
+	readonly code: number | null;
+	/** 429 wait carried by the stopped hop, when it was rate
+	 * limited. Callers (history gate, dm-send) must honour it
+	 * instead of re-issuing inside retry_after; global binds
+	 * every route. */
+	readonly retryAfterMs: number | null;
+	readonly retryAfterGlobal: boolean;
+	constructor(stage: DiscordDmResolveStage, cause: unknown) {
+		super(cause instanceof Error ? cause.message : String(cause));
+		this.name = 'DiscordDmResolveError';
+		this.stage = stage;
+		this.code = discordApiErrorCode(cause);
+		const rateLimit = cause instanceof DiscordDmResolveError
+			? (cause.retryAfterMs != null
+					? {retryAfterMs: cause.retryAfterMs, global: cause.retryAfterGlobal}
+					: null)
+			: discordRateLimitInfo(cause);
+		this.retryAfterMs = rateLimit?.retryAfterMs ?? null;
+		this.retryAfterGlobal = rateLimit?.global === true;
+	}
+}
+
+/** Terminal DM resolution failure as a result value, carrying
+ * any 429 wait so gates/callers honour it. */
+export interface DiscordDmResolveFailure {
+	error: string;
+	retryAfterMs?: number;
+	retryAfterGlobal?: boolean;
+	/** Stopped hop + REST code, so a caller that owns the terminal
+	 * count (dm-send: resolve + send is one attempt) records the
+	 * same stage/code the resolve-only path would have. */
+	stage?: DiscordDmResolveStage;
+	code?: number | null;
+}
+function dmResolveFailureResult(
+	error: DiscordDmResolveError,
+	countTerminal = true,
+): DiscordDmResolveFailure {
+	const text = noteDmResolveFailure(error, countTerminal);
+	return {
+		error: text,
+		stage: error.stage,
+		code: error.code,
+		...(error.retryAfterMs != null
+			? {retryAfterMs: error.retryAfterMs, retryAfterGlobal: error.retryAfterGlobal}
+			: {}),
+	};
+}
+
+/** Display text for a resolution failure: reason (with code)
+ * plus the hop that stopped, never a blanket guess. */
+export function discordDmResolveErrorText(error: DiscordDmResolveError): string {
+	const reason = plainDiscordError(error);
+	const stageLabel = DISCORD_DM_RESOLVE_STAGE_LABELS[error.stage];
+	return reason.startsWith('DMを送れません')
+		? `${reason}（${stageLabel}）`
+		: `DM宛先解決で失敗しました（${stageLabel}）。（${reason}）`;
+}
+
+/** Count + log a terminal resolution failure and surface it as
+ * the adapter's last error. Returns the display text. */
+function noteDmResolveFailure(error: DiscordDmResolveError, countTerminal = true): string {
+	const text = discordDmResolveErrorText(error);
+	if (countTerminal) recordDmResolveFailure(error.stage, error.code);
+	if (error.retryAfterGlobal && error.retryAfterMs != null) {
+		discordHistoryGate.noteGlobalRateLimit(error.retryAfterMs);
+	}
+	lastError = text;
+	logger.warn('Discord DM recipient resolution failed', {
+		stage: error.stage,
+		code: error.code,
+		message: error.message,
+	});
+	return text;
+}
+
+/** A probe-hop failure another guild/cache may still resolve:
+ * counted and logged, never silently dropped. */
+function noteDmResolveProbeFailure(error: DiscordDmResolveError): void {
+	recordDmResolveProbeFailure(error.code);
+	if (error.retryAfterGlobal && error.retryAfterMs != null) {
+		discordHistoryGate.noteGlobalRateLimit(error.retryAfterMs);
+	}
+	logger.warn('Discord DM recipient probe failed (continuing)', {
+		stage: error.stage,
+		code: error.code,
+		message: error.message,
+	});
+}
+
+/** Recipient proof for a DM channel: type 1, a real channel id,
+	 * and positive evidence the other end is exactly the requested
+	 * user (recipientId / recipient.id / recipientIds), with no
+	 * conflicting id. createDM() resolving is not proof by itself:
+	 * a stale/wrong channel must never receive history reads or a
+	 * send meant for someone else. discord.js DMChannel.recipientId
+	 * is a getter over recipientIds and throws on a partial channel
+	 * without them, so every access is guarded; unprovable = false. */
+export function discordDmChannelRecipientMatches(
+	channel: ChannelLike | null | undefined,
+	userId: string,
+): boolean {
+	if (channel == null || channel.type !== 1) return false;
+	if (typeof channel.id !== 'string' || channel.id === '') return false;
+	let proven = false;
+	try {
+		if (channel.recipientId != null) {
+			if (channel.recipientId !== userId) return false;
+			proven = true;
+		}
+	} catch { /* partial channel: fall through to other evidence */ }
+	try {
+		const recipientId = channel.recipient?.id;
+		if (recipientId != null) {
+			if (recipientId !== userId) return false;
+			proven = true;
+		}
+	} catch { /* as above */ }
+	try {
+		if (channel.recipientIds != null && channel.recipientIds.includes(userId)) {
+			proven = true;
+		}
+	} catch { /* as above */ }
+	return proven;
+}
+
+/** Member identity proof: the member (and its user, when present)
+	 * must be the requested user before any DM hop runs on it. A
+	 * cache entry keyed by one id but carrying another must not
+	 * silently redirect the DM. */
+export function discordDmMemberMatches(
+	member: {id: string; user?: {id?: string} | null},
+	userId: string,
+): boolean {
+	return member.id === userId && (member.user?.id == null || member.user.id === userId);
+}
+
+const DM_RECIPIENT_MISMATCH_TEXT =
+	'DM宛先を確認できませんでした（相手が一致しません）。一覧を更新して再送してください。';
+
 /** Resolve the Bot DM channel with a user, proving shared-guild
  * membership first (the same rule as dm-send): the named guild's
  * member, else a cached member of any joined guild, else a bounded
  * REST member probe, else an already-open DM channel in cache.
- * Never opens a DM with a user sharing no server with the Bot. */
-async function resolveDiscordDmChannel(
+ * Never opens a DM with a user sharing no server with the Bot.
+ * A proven member whose createDM/user resolution fails is a
+ * terminal named failure (50007/50278/...), not a probe miss. */
+export async function resolveDiscordDmChannel(
 	active: ClientLike,
 	guildId: string | null,
 	userId: string,
-): Promise<ChannelLike | {error: string}> {
-	const openFrom = async (member: MemberLike | null): Promise<ChannelLike | null> => {
-		if (member == null) return null;
-		try {
-			if (member.createDM != null) return await member.createDM();
-			if (member.user?.createDM != null) return await member.user.createDM();
-		} catch {
-			return null;
-		}
-		return null;
+	options?: {readonly countTerminal?: boolean},
+): Promise<ChannelLike | DiscordDmResolveFailure> {
+	// countTerminal=false: the caller (dm-send) owns the one
+	// terminal count for resolve+send together, so a resolved
+	// channel whose send then fails is one failure, not a success
+	// plus a failure. Attempts and probe failures always count.
+	const countTerminal = options?.countTerminal !== false;
+	dmResolveAttempts += 1;
+	const succeed = (channel: ChannelLike): ChannelLike => {
+		if (countTerminal) dmResolveSuccesses += 1;
+		return channel;
 	};
+	const openFrom = async (
+		member: MemberLike,
+	): Promise<{channel: ChannelLike} | {failure: DiscordDmResolveError}> => {
+		if (!discordDmMemberMatches(member, userId)) {
+			return {
+				failure: new DiscordDmResolveError(
+					'recipient-mismatch',
+					new Error(DM_RECIPIENT_MISMATCH_TEXT),
+				),
+			};
+		}
+		const create = async (
+			createDM: () => Promise<ChannelLike>,
+		): Promise<{channel: ChannelLike} | {failure: DiscordDmResolveError}> => {
+			let channel: ChannelLike;
+			try {
+				// Bound call on the owner object: extracting createDM
+				// unbound throws before any REST request.
+				channel = await createDM();
+			} catch (error) {
+				return {failure: new DiscordDmResolveError('create-dm', error)};
+			}
+			if (!discordDmChannelRecipientMatches(channel, userId)) {
+				return {
+					failure: new DiscordDmResolveError(
+						'recipient-mismatch',
+						new Error(DM_RECIPIENT_MISMATCH_TEXT),
+					),
+				};
+			}
+			return {channel};
+		};
+		if (member.createDM != null) return create(() => member.createDM!());
+		if (member.user?.createDM != null) {
+			// The user object is the DM owner here: its id must be
+			// proven, not merely non-conflicting.
+			if (member.user.id !== userId) {
+				return {
+					failure: new DiscordDmResolveError(
+						'recipient-mismatch',
+						new Error(DM_RECIPIENT_MISMATCH_TEXT),
+					),
+				};
+			}
+			return create(() => member.user!.createDM!());
+		}
+		// Member object carries no DM path (partial member/user):
+		// resolve the user explicitly instead of giving up unnamed.
+		if (active.users?.fetch != null) {
+			let user: {id: string; createDM?: () => Promise<ChannelLike>};
+			try {
+				user = await active.users.fetch(userId);
+			} catch (error) {
+				return {failure: new DiscordDmResolveError('user-resolve', error)};
+			}
+			if (user == null || user.id !== userId) {
+				return {
+					failure: new DiscordDmResolveError(
+						'user-resolve',
+						new Error('ユーザー解決結果を確認できません。一覧を更新して再送してください。'),
+					),
+				};
+			}
+			if (user.createDM != null) return create(() => user.createDM!());
+		}
+		return {
+			failure: new DiscordDmResolveError(
+				'no-path',
+				new Error('DMチャンネルを開く経路がありません（メンバー／ユーザー解決不可）。一覧を更新して再送してください。'),
+			),
+		};
+	};
+	// A named guild is a hint, not proof of the only shared
+	// server: a notification DM opened while another guild (or
+	// none) is selected names a guild the author may not be in.
+	// Proven non-membership (10007) there falls through to the
+	// shared-guild probe below instead of failing the DM; every
+	// other failure (50001/429/network) stays terminal and named.
+	let excludedGuildId: string | null = null;
 	if (guildId != null) {
-		const guild = await fetchGuild(active, guildId).catch(() => null);
-		const channel = guild == null ? null : await openFrom(await fetchMember(guild, userId));
-		if (channel != null) return channel;
-		return {error: 'そのユーザーはこのサーバーのメンバーとして確認できません（Botと共通サーバーにいるユーザーのみ対象です）。'};
+		let guild: GuildLike;
+		try {
+			guild = await fetchGuild(active, guildId);
+		} catch (error) {
+			return dmResolveFailureResult(new DiscordDmResolveError('guild-fetch', error), countTerminal);
+		}
+		const fetched = await fetchMemberResult(guild, userId);
+		if (fetched.member == null) {
+			if (!fetched.notMember) {
+				return dmResolveFailureResult(
+					new DiscordDmResolveError('member-fetch', fetched.error),
+					countTerminal,
+				);
+			}
+			excludedGuildId = guildId;
+		} else {
+			const opened = await openFrom(fetched.member);
+			if ('failure' in opened) return dmResolveFailureResult(opened.failure, countTerminal);
+			return succeed(opened.channel);
+		}
 	}
 	for (const guild of active.guilds.cache.values()) {
+		if (guild.id === excludedGuildId) continue;
 		const cached = collectionGet(guild.members.cache, userId);
-		const channel = await openFrom(cached ?? null);
-		if (channel != null) return channel;
+		if (cached == null) continue;
+		// Cached membership proves a shared server: a createDM /
+		// user-resolution failure here is terminal and named.
+		const opened = await openFrom(cached);
+		if ('failure' in opened) return dmResolveFailureResult(opened.failure, countTerminal);
+		return succeed(opened.channel);
 	}
 	// Notification DM before any guild is opened: the author shares
 	// a server with the Bot, but the member may not be cached
 	// (GuildMembers intent off). Bounded REST probe to prove it.
+	// 10007 (not a member of that guild) is a valid probe miss;
+	// any other failure is recorded and, if nothing proves
+	// membership, surfaced instead of the generic no-shared text.
 	let probed = 0;
+	let firstProbeFailure: DiscordDmResolveError | null = null;
 	for (const guild of active.guilds.cache.values()) {
+		if (guild.id === excludedGuildId) continue;
 		if (probed >= 25) break;
 		probed += 1;
-		const channel = await openFrom(await fetchMember(guild, userId));
-		if (channel != null) return channel;
+		const fetched = await fetchMemberResult(guild, userId);
+		if (fetched.member == null) {
+			if (!fetched.notMember) {
+				const failure = new DiscordDmResolveError('member-fetch', fetched.error);
+				noteDmResolveProbeFailure(failure);
+				firstProbeFailure ??= failure;
+				// A GLOBAL 429 binds every route: probing the
+				// remaining guilds cannot succeed inside
+				// retry_after and only multiplies REST + probe
+				// failures. Stop; the cached-DM check below may
+				// still resolve without REST, else this failure
+				// is terminal with its wait named.
+				if (failure.retryAfterGlobal) break;
+			}
+			continue;
+		}
+		const opened = await openFrom(fetched.member);
+		if ('failure' in opened) return dmResolveFailureResult(opened.failure, countTerminal);
+		return succeed(opened.channel);
 	}
 	if (active.channels.cache != null) {
 		for (const channel of active.channels.cache.values()) {
-			if (channel.type === 1 && (channel.recipientId === userId || channel.recipient?.id === userId)) {
-				return channel;
+			if (discordDmChannelRecipientMatches(channel, userId)) {
+				return succeed(channel);
 			}
 		}
 	}
-	return {error: '共通サーバーを確認できないためDM履歴を読めません。サーバーを選択してからDMを開いてください。'};
+	if (firstProbeFailure != null) {
+		// Membership could not be proven because member fetches
+		// failed, not because no guild is shared: name that.
+		return dmResolveFailureResult(firstProbeFailure, countTerminal);
+	}
+	if (countTerminal) recordDmResolveFailure('member-fetch', 10007);
+	const noShared = '共通サーバーを確認できないためDMを送れません／履歴を読めません（そのユーザーはBotと共通サーバーのメンバーではありません。Discordエラー 10007）。相手がいるサーバーにBotを招待してから再試行してください。';
+	lastError = noShared;
+	logger.warn('Discord DM recipient resolution failed', {
+		stage: 'member-fetch',
+		code: 10007,
+		message: 'no shared guild proven',
+	});
+	return {error: noShared, stage: 'member-fetch', code: 10007};
+}
+
+export interface DiscordDmMemberLike {
+	id: string;
+	createDM?: () => Promise<ChannelLike>;
+	user?: {id?: string; createDM?: () => Promise<ChannelLike>};
+}
+
+/**
+ * Send one Bot DM to a proven same-server member. Every hop is a
+ * bound method call on its owner: discord.js GuildMember.send is
+ * TextBasedChannel.send applied to the class and dereferences
+ * `this` (this.createDM()), so extracting it into a variable and
+ * calling it unbound throws before any REST request — DM failed
+ * for every recipient, open or closed, while channel posts
+ * (channel.send bound) succeeded. Prefer the explicit hops the
+ * history path already proves: createDM() then channel.send(),
+ * with the sent message id as proof. The member identity and the
+ * DM channel recipient are both verified against the requested
+ * user before send() runs, so a wrong/stale channel can never
+ * receive the message. There is deliberately no member.send()
+ * fallback: it hides the channel, so its recipient cannot be
+ * proven before the message leaves (real discord.js members
+ * always carry createDM). Throws a named error when no proven
+ * path exists.
+ */
+/** DM send failure tagged with the hop that stopped and the
+ * Discord REST error code, so display/log can name both instead
+ * of one blanket reason. Message keeps the original text. */
+export class DiscordDmSendError extends Error {
+	readonly stage: 'create-dm' | 'send' | 'recipient-mismatch' | 'no-path';
+	readonly code: number | null;
+	constructor(stage: 'create-dm' | 'send' | 'recipient-mismatch' | 'no-path', cause: unknown) {
+		super(cause instanceof Error ? cause.message : String(cause));
+		this.name = 'DiscordDmSendError';
+		this.stage = stage;
+		this.code = discordApiErrorCode(cause);
+	}
+}
+
+export async function sendDiscordDmToMember(
+	member: DiscordDmMemberLike,
+	content: string,
+	expectedUserId: string = member.id,
+): Promise<{id: string}> {
+	if (!discordDmMemberMatches(member, expectedUserId)) {
+		throw new DiscordDmSendError(
+			'recipient-mismatch',
+			new Error(DM_RECIPIENT_MISMATCH_TEXT),
+		);
+	}
+	let dmChannel: ChannelLike | null = null;
+	try {
+		if (member.createDM != null) dmChannel = await member.createDM();
+		else if (member.user?.createDM != null) {
+			if (member.user.id !== expectedUserId) {
+				throw new DiscordDmSendError(
+					'recipient-mismatch',
+					new Error(DM_RECIPIENT_MISMATCH_TEXT),
+				);
+			}
+			dmChannel = await member.user.createDM();
+		}
+	} catch (error) {
+		if (error instanceof DiscordDmSendError) throw error;
+		throw new DiscordDmSendError('create-dm', error);
+	}
+	if (dmChannel == null) {
+		throw new DiscordDmSendError(
+			'no-path',
+			new Error('DMチャンネルを開けませんでした。ログインし直して再送してください。'),
+		);
+	}
+	if (!discordDmChannelRecipientMatches(dmChannel, expectedUserId)) {
+		throw new DiscordDmSendError(
+			'recipient-mismatch',
+			new Error(DM_RECIPIENT_MISMATCH_TEXT),
+		);
+	}
+	if (typeof dmChannel.send !== 'function') {
+		throw new DiscordDmSendError(
+			'send',
+			new Error('DMチャンネルを開けましたが送信できませんでした。一覧を更新して再送してください。'),
+		);
+	}
+	let sent: {id: string};
+	try {
+		sent = await dmChannel.send(content);
+	} catch (error) {
+		throw new DiscordDmSendError('send', error);
+	}
+	if (sent == null || typeof sent.id !== 'string' || sent.id === '') {
+		throw new DiscordDmSendError(
+			'send',
+			new Error('DM送信結果を確認できません。履歴を確認してから再送してください。'),
+		);
+	}
+	return sent;
+}
+
+/**
+ * One Bot DM send end to end: resolve the proven DM channel
+ * (named guild as hint, else shared-guild probe — a notification
+ * DM has no guild of its own) and send on it. Resolve + send is
+ * ONE counted attempt with exactly one terminal: the resolver
+ * counts the attempt (and probe failures) but not the terminal;
+ * this function counts success only after Discord returns the
+ * sent message id, and a named failure (stage + REST code) for
+ * every other outcome, so the renderer keeps the draft.
+ * A global 429 wait blocks before resolution and again at the
+ * send hop; a blocked send counts as the attempt's failure only
+ * when resolution already counted the attempt.
+ */
+export async function sendDiscordDmViaResolvedChannel(
+	active: ClientLike,
+	guildId: string | null,
+	userId: string,
+	content: string,
+): Promise<DiscordActionResult<{messageId: string; userId: string}>> {
+	const blocked = discordGlobalRateLimitBlock<{messageId: string; userId: string}>();
+	if (blocked != null) return blocked;
+	const now = Date.now();
+	if (now - lastMessageAt < SEND_MESSAGE_COOLDOWN_MS) {
+		return {ok: false, error: '送信間隔が短すぎます。少し待ってから再送してください（レート制限対策）。'};
+	}
+	const sessionChanged = (): boolean => client != null && client !== active;
+	if (sessionChanged()) {
+		return {ok: false, error: 'Discord接続が終了したためDM送信を取り消しました。ログイン後に再送してください。'};
+	}
+	const resolved = await resolveDiscordDmChannel(active, guildId, userId, {countTerminal: false});
+	if ('error' in resolved) {
+		recordDmResolveFailure(resolved.stage ?? 'member-fetch', resolved.code ?? null);
+		return {
+			ok: false,
+			error: resolved.error,
+			...(resolved.retryAfterMs != null
+				? {retryAfterMs: resolved.retryAfterMs, retryAfterGlobal: resolved.retryAfterGlobal === true}
+				: {}),
+		};
+	}
+	const failSend = (error: unknown): DiscordActionResult<{messageId: string; userId: string}> => {
+		const reason = plainDiscordError(error);
+		const code = discordApiErrorCode(error);
+		const detail = code != null && !reason.includes(String(code)) ? `Discordエラー ${code}` : null;
+		const text = reason.startsWith('DMを送れません')
+			? detail
+				? `${reason}（DM送信で失敗、${detail}）`
+				: `${reason}（DM送信で失敗）`
+			: `DMを送れませんでした。（${reason}${detail ? `／DM送信で失敗、${detail}` : '／DM送信で失敗'}）`;
+		lastError = text;
+		recordDmResolveFailure('send', code);
+		logger.warn('Discord DM send failed', {
+			stage: 'send',
+			code,
+			message: error instanceof Error ? error.message : String(error),
+		});
+		const rateLimit = discordRateLimitInfo(error);
+		if (rateLimit?.global) discordHistoryGate.noteGlobalRateLimit(rateLimit.retryAfterMs);
+		return {
+			ok: false,
+			error: text,
+			...(rateLimit != null
+				? {retryAfterMs: rateLimit.retryAfterMs, retryAfterGlobal: rateLimit.global}
+				: {}),
+		};
+	};
+	if (typeof resolved.send !== 'function') {
+		return failSend(new Error('DMチャンネルを開けましたが送信できませんでした。一覧を更新して再送してください。'));
+	}
+	const blockedBeforeSend = discordGlobalRateLimitBlock<{messageId: string; userId: string}>();
+	if (blockedBeforeSend != null) {
+		recordDmResolveFailure('send', null);
+		return blockedBeforeSend;
+	}
+	if (sessionChanged()) {
+		recordDmResolveFailure('send', null);
+		return {ok: false, error: 'Discord接続が終了したためDM送信を取り消しました。ログイン後に再送してください。'};
+	}
+	lastMessageAt = Date.now();
+	let sent: {id: string};
+	try {
+		sent = await resolved.send(content);
+	} catch (error) {
+		return failSend(error);
+	}
+	if (sent == null || typeof sent.id !== 'string' || sent.id === '') {
+		return failSend(new Error('DM送信結果を確認できません。履歴を確認してから再送してください。'));
+	}
+	// Sent-message id is the success proof; count it even if the
+	// session then changed before the caller could be told.
+	dmResolveSuccesses += 1;
+	if (sessionChanged()) {
+		return {
+			ok: false,
+			error: 'Discord接続が終了したためDM送信結果を確認できません。ログイン後に履歴を確認してから再送してください。',
+		};
+	}
+	lastError = null;
+	discordCache.invalidate('messages:dm:');
+	return {ok: true, data: {messageId: sent.id, userId}};
 }
 
 function botPermissions(guild: GuildLike): Array<string> {
@@ -4117,14 +5419,46 @@ function missingPermission<T = Record<string, never>>(
 	};
 }
 
-async function fetchMember(guild: GuildLike, memberId: string): Promise<MemberLike | null> {
-	// Cache-first (was REST-first): member actions paid a round-trip
-	// even for members already in the gateway cache. Discord still
-	// enforces permission/hierarchy server-side on the action itself.
+export type DiscordMemberFetchResult =
+	| {member: MemberLike; error: null; notMember: false}
+	| {member: null; error: unknown; notMember: boolean};
+
+/**
+ * Cache-first member resolution that never swallows the REST
+ * failure: 10007 is the proven not-a-member outcome, every
+ * other error (50001, 429, network, malformed result) travels
+ * with its code so callers name it instead of guessing
+ * "not a member". Discord still enforces permission/hierarchy
+ * server-side on the action itself.
+ */
+export async function fetchMemberResult(
+	guild: GuildLike,
+	memberId: string,
+): Promise<DiscordMemberFetchResult> {
 	const hit = collectionGet(guild.members.cache, memberId);
-	if (hit != null) return hit;
-	const fetched = await (guild.members.fetch(memberId) as Promise<MemberLike>).catch(() => null);
-	return fetched ?? collectionGet(guild.members.cache, memberId) ?? null;
+	// A cache entry keyed by memberId but carrying another id is
+	// not this member: fall through to REST instead of acting on
+	// the wrong person (DM recipient, kick/ban target, ...).
+	if (hit != null && hit.id === memberId) return {member: hit, error: null, notMember: false};
+	let fetched: MemberLike | null;
+	try {
+		fetched = await (guild.members.fetch(memberId) as Promise<MemberLike>);
+	} catch (error) {
+		// Gateway may have filled the cache while REST failed.
+		const lateHit = collectionGet(guild.members.cache, memberId);
+		if (lateHit != null && lateHit.id === memberId) return {member: lateHit, error: null, notMember: false};
+		return {member: null, error, notMember: discordApiErrorCode(error) === 10007};
+	}
+	if (fetched != null && fetched.id === memberId) {
+		return {member: fetched, error: null, notMember: false};
+	}
+	const lateHit = collectionGet(guild.members.cache, memberId);
+	if (lateHit != null && lateHit.id === memberId) return {member: lateHit, error: null, notMember: false};
+	return {
+		member: null,
+		error: new Error('メンバー取得結果を確認できません。一覧を更新して再送してください。'),
+		notMember: false,
+	};
 }
 
 function hierarchyGuard<T = Record<string, never>>(guild: GuildLike, target: MemberLike): DiscordActionResult<T> | null {
@@ -4304,7 +5638,7 @@ export async function performDiscordAction(
 				performDiscordActionInner(action, rawPayload),
 			);
 		} catch (error) {
-			return {ok: false, error: plainDiscordError(error)};
+			return fail(error);
 		}
 	}
 	return performDiscordActionInner(action, rawPayload);
@@ -4314,29 +5648,89 @@ async function performDiscordActionInner(
 	action: unknown,
 	rawPayload: unknown,
 ): Promise<DiscordActionResult<Record<string, unknown>>> {
-	const active = requireClient<Record<string, unknown>>();
-	if (!('guilds' in active)) return active;
 	const payload: Payload =
 		rawPayload != null && typeof rawPayload === 'object' ? (rawPayload as Payload) : {};
 	const guildId = payloadId(payload, 'guildId');
-	if (guildId == null) return {ok: false, error: 'サーバーを選択してください。'};
+	const rawChannelId = typeof payload.channelId === 'string' ? payload.channelId.trim() : null;
+	const dmChannelTarget =
+		rawChannelId != null && /^dm:\d{17,20}$/.test(rawChannelId)
+			? {guildId, userId: rawChannelId.slice(3)}
+			: parseDiscordDmHistoryTarget(rawChannelId);
+	// DM send: a notification DM has no guild of its own, and the
+	// selected guild may not contain the author, so guildId is a
+	// hint for recipient resolution, never a requirement. The
+	// resolver proves a shared guild (hint, else probe) before
+	// any send. Validate the draft before any resolution hop so
+	// an invalid draft never counts as a resolution attempt.
+	if (action === 'dm-send') {
+		if (typeof payload.content === 'string' && payload.content.length > MAX_MESSAGE_LENGTH) {
+			return {ok: false, error: `メッセージは${MAX_MESSAGE_LENGTH}文字までです。`};
+		}
+		const content = payloadText(payload, 'content', MAX_MESSAGE_LENGTH);
+		if (content == null) return {ok: false, error: 'DM本文を入力してください（2000文字まで）。'};
+		const userId =
+			payloadId(payload, 'memberId') ?? payloadId(payload, 'userId') ?? dmChannelTarget?.userId ?? null;
+		if (userId == null) {
+			dmResolveAttempts += 1;
+			return {
+				ok: false,
+				error: noteDmResolveFailure(
+					new DiscordDmResolveError('member-fetch', new Error('DMの宛先が選択されていません。')),
+				),
+			};
+		}
+		if (dmChannelTarget != null && dmChannelTarget.userId !== userId) {
+			dmResolveAttempts += 1;
+			return {
+				ok: false,
+				error: noteDmResolveFailure(
+					new DiscordDmResolveError('recipient-mismatch', new Error(DM_RECIPIENT_MISMATCH_TEXT)),
+				),
+			};
+		}
+		const blocked = discordGlobalRateLimitBlock<Record<string, unknown>>();
+		if (blocked != null) return blocked;
+		const active = requireClient<Record<string, unknown>>();
+		if (!('guilds' in active)) return active;
+		return sendDiscordDmViaResolvedChannel(active, guildId, userId, content);
+	}
+	// Message actions on a DM channel likewise need no selected
+	// guild (notification DM); every other action operates on a
+	// guild and still requires one.
+	const dmMessageAction =
+		dmChannelTarget != null &&
+		(action === 'message-edit' ||
+			action === 'message-delete' ||
+			action === 'message-pin' ||
+			action === 'message-unpin' ||
+			action === 'message-react' ||
+			action === 'message-unreact');
+	if (guildId == null && !dmMessageAction) {
+		return {ok: false, error: 'サーバーを選択してください。'};
+	}
+	// A global 429 binds every route: no action issues REST
+	// inside the wait, whichever route learned it.
+	const blocked = discordGlobalRateLimitBlock<Record<string, unknown>>();
+	if (blocked != null) return blocked;
+	const active = requireClient<Record<string, unknown>>();
+	if (!('guilds' in active)) return active;
 	try {
-		const guild = await fetchGuild(active, guildId);
-		const rawChannelId = typeof payload.channelId === 'string' ? payload.channelId.trim() : null;
-		const dmChannelTarget =
-			rawChannelId != null && /^dm:\d{17,20}$/.test(rawChannelId)
-				? {guildId, userId: rawChannelId.slice(3)}
-				: parseDiscordDmHistoryTarget(rawChannelId);
+		// Invariant: guild is fetched whenever guildId is present;
+		// the only guildless path is a DM message action, whose
+		// branches touch guild only for non-DM channels (impossible
+		// guildless) — custom-emoji react is guarded below.
+		const guild: GuildLike =
+			guildId != null ? await fetchGuild(active, guildId) : (null as unknown as GuildLike);
 		const channelId = dmChannelTarget != null ? rawChannelId : payloadId(payload, 'channelId');
 		let channel: ChannelLike | null = null;
 		if (dmChannelTarget != null) {
 			const resolved = await resolveDiscordDmChannel(active, guildId, dmChannelTarget.userId);
-			if ('error' in resolved) return {ok: false, error: resolved.error};
+			if ('error' in resolved) return {ok: false, ...resolved};
 			channel = resolved;
 		} else if (channelId != null) {
 			channel = await resolveChannel(active, channelId).catch(() => null);
 		}
-		if (channel != null && discordChannelGuildMismatch(channel.guildId, guildId)) {
+		if (channel != null && guildId != null && discordChannelGuildMismatch(channel.guildId, guildId)) {
 			return {ok: false, error: 'そのチャンネルは選択中のサーバーのものではありません。一覧を更新してください。'};
 		}
 		if (channel != null && channel.guildId != null) {
@@ -4353,14 +5747,22 @@ async function performDiscordActionInner(
 		const needChannel = (): ChannelLike | DiscordActionResult<Record<string, unknown>> =>
 			channel ?? {ok: false, error: 'チャンネルを選択してください（Botに見えるチャンネルのみ操作できます）。'};
 		const needMember = async (): Promise<MemberLike | DiscordActionResult<Record<string, unknown>>> => {
-			if (memberId == null) return {ok: false, error: 'メンバーを選択してください。'};
-			const member = await fetchMember(guild, memberId);
-			return (
-				member ?? {
-					ok: false,
-					error: 'そのユーザーはこのサーバーのメンバーとして確認できません（Botと共通サーバーにいるユーザーのみ対象です）。',
-				}
-			);
+			if (memberId == null) {
+				return {ok: false, error: 'メンバーを選択してください。'};
+			}
+			const fetched = await fetchMemberResult(guild, memberId);
+			if (fetched.member != null) return fetched.member;
+			// Named, coded failure (10007 not-a-member vs 50001/429/
+			// network fetch failure), never one blanket guess.
+			const failure = new DiscordDmResolveError('member-fetch', fetched.error);
+			const text = `メンバー取得で失敗しました。（${plainDiscordError(failure)}）`;
+			lastError = text;
+			logger.warn('Discord member fetch failed', {
+				stage: failure.stage,
+				code: failure.code,
+				message: failure.message,
+			});
+			return {ok: false, error: text};
 		};
 		const fetchMessage = async (): Promise<MessageLike | DiscordActionResult<Record<string, unknown>>> => {
 			const target = needChannel();
@@ -4399,6 +5801,8 @@ async function performDiscordActionInner(
 					};
 				}
 				if (message.edit == null) return missingMethod('メッセージ編集');
+				const blockedBeforeEdit = discordGlobalRateLimitBlock<Record<string, unknown>>();
+				if (blockedBeforeEdit != null) return blockedBeforeEdit;
 				if (client !== active) {
 					return {ok: false, error: 'Discord接続が終了したため編集を取り消しました。ログイン後に履歴を確認してください。'};
 				}
@@ -4468,6 +5872,9 @@ async function performDiscordActionInner(
 				const emojiName = payloadText(payload, 'emojiName', 64);
 				let emoji: string | null = null;
 				if (emojiId != null && emojiName != null && /^[A-Za-z0-9_]+$/.test(emojiName)) {
+					if (guildId == null) {
+						return {ok: false, error: 'カスタム絵文字のサーバーを確認できません。サーバーを選択してから再試行してください。'};
+					}
 					const known = [...guild.emojis.cache.values()].some((entry) => entry.id === emojiId);
 					if (!known) return {ok: false, error: 'その絵文字はこのサーバーのものではありません。'};
 					emoji = `${emojiName}:${emojiId}`;
@@ -4550,7 +5957,7 @@ async function performDiscordActionInner(
 					if (member.timeout == null) return missingMethod('タイムアウト');
 					await member.timeout(minutes === 0 ? null : minutes * 60000, reason);
 				}
-				invalidateMembers(guildId);
+				invalidateMembers(guildId!);
 				discordCache.invalidate(`overview:${guildId}:`);
 				return {ok: true, data: {memberId: member.id}};
 			}
@@ -4582,7 +5989,7 @@ async function performDiscordActionInner(
 					if (member.roles?.remove == null) return missingMethod('ロール剥奪');
 					await member.roles.remove(role.id, reason);
 				}
-				invalidateMembers(guildId);
+				invalidateMembers(guildId!);
 				discordCache.invalidate(`overview:${guildId}:`);
 				return {ok: true, data: {memberId: member.id, roleId: role.id}};
 			}
@@ -4715,7 +6122,7 @@ async function performDiscordActionInner(
 					const destinationChannel = await resolveChannel(active, destination).catch(() => null);
 					if (
 						destinationChannel == null ||
-						discordChannelGuildMismatch(destinationChannel.guildId, guildId) ||
+						discordChannelGuildMismatch(destinationChannel.guildId, guildId!) ||
 						(destinationChannel.type !== 2 && destinationChannel.type !== 13)
 					) {
 						return {ok: false, error: '移動先はこのサーバーのボイスチャンネルを選択してください。'};
@@ -4729,54 +6136,14 @@ async function performDiscordActionInner(
 					if (member.voice.setMute == null) return missingMethod('サーバーミュート');
 					await member.voice.setMute(payload.muted === true, reason);
 				}
-				invalidateMembers(guildId);
+				invalidateMembers(guildId!);
 				return {ok: true, data: {memberId: member.id}};
-			}
-			case 'dm-send': {
-				// 1:1 only: direct Bot DM to a user sharing this server.
-				// No dedicated/temporary server or channel is created.
-				const member = await needMember();
-				if (!('id' in member)) return member;
-				if (typeof payload.content === 'string' && payload.content.length > MAX_MESSAGE_LENGTH) {
-					return {ok: false, error: `メッセージは${MAX_MESSAGE_LENGTH}文字までです。`};
-				}
-				const content = payloadText(payload, 'content', MAX_MESSAGE_LENGTH);
-				if (content == null) return {ok: false, error: 'DM本文を入力してください（2000文字まで）。'};
-				const now = Date.now();
-				if (now - lastMessageAt < SEND_MESSAGE_COOLDOWN_MS) {
-					return {ok: false, error: '送信間隔が短すぎます。少し待ってから再送してください（レート制限対策）。'};
-				}
-				if (client !== active) {
-					return {ok: false, error: 'Discord接続が終了したためDM送信を取り消しました。ログイン後に再送してください。'};
-				}
-				lastMessageAt = Date.now();
-				try {
-					const sendDm: ((content: string) => Promise<{id: string}>) | undefined = member.send;
-					const dmChannel = sendDm ? null : await member.user?.createDM?.();
-					const sent = sendDm ? await sendDm(content) : await dmChannel?.send?.(content);
-					if (sent == null) throw new Error('DMチャンネルを開けませんでした。');
-					if (client !== active) {
-						return {
-							ok: false,
-							error: 'Discord接続が終了したためDM送信結果を確認できません。ログイン後に履歴を確認してから再送してください。',
-						};
-					}
-					discordCache.invalidate('messages:dm:');
-					return {ok: true, data: {messageId: sent.id, userId: member.id}};
-				} catch (error) {
-					return {
-						ok: false,
-						error:
-							'DMを送れませんでした。相手がサーバーメンバーからのDMを閉じている可能性があります。' +
-							(error instanceof Error ? `（${error.message}）` : ''),
-					};
-				}
 			}
 			default:
 				return {ok: false, error: '未対応のBotアクションです。'};
 		}
 	} catch (error) {
-		return fail(error);
+		return fail<Record<string, unknown>>(error);
 	}
 }
 
