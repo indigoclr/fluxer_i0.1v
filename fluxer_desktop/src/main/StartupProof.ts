@@ -14,6 +14,7 @@ const logger = createChildLogger('StartupProof');
 export const STARTUP_PROOF_ENV = 'FLUXER_STARTUP_PROOF_FILE';
 const METRICS_DEADLINE_MS = 20_000;
 const METRICS_POLL_MS = 250;
+const DIAGNOSTIC_DEADLINE_MS = 60_000;
 
 export interface StartupProofHops {
 	windowReady: boolean;
@@ -31,6 +32,42 @@ export function startupProofSatisfied(hops: StartupProofHops): boolean {
 		hops.proofRenderer &&
 		hops.rendererSandboxed
 	);
+}
+
+export function startupProofMissingHops(hops: StartupProofHops): Array<string> {
+	const missing: Array<string> = [];
+	if (!hops.windowReady) missing.push('windowReady');
+	if (!hops.rendererConfirmed) missing.push('rendererConfirmed');
+	if (hops.noSandboxSwitch) missing.push('noSandboxSwitch');
+	if (!hops.proofRenderer) missing.push('proofRenderer');
+	if (!hops.rendererSandboxed) missing.push('rendererSandboxed');
+	return missing;
+}
+
+export function buildStartupProofDiagnostic(
+	hops: StartupProofHops,
+	metrics: readonly {type: string; sandboxed?: boolean}[],
+	platform: string,
+	arch: string,
+	status: 'pending' | 'expired',
+	elapsedMs: number,
+	at: string,
+): Record<string, unknown> {
+	// Diagnostic only, never proof: written beside the proof file on
+	// arm and on every hop transition so a failed CI launch names the
+	// exact hop it stopped at instead of silence. The verifier only
+	// ever reads the proof file itself.
+	return {
+		diagnostic: 'fluxer-startup-proof-diagnostic/v1',
+		status,
+		hops: {...hops},
+		missingHops: startupProofMissingHops(hops),
+		metrics: metrics.map((metric) => ({type: metric.type, sandboxed: metric.sandboxed ?? null})),
+		platform,
+		arch,
+		elapsedMs,
+		at,
+	};
 }
 
 export interface LinuxSandboxProbe {
@@ -171,6 +208,28 @@ export function armStartupProof(env: NodeJS.ProcessEnv = process.env): void {
 		rendererSandboxed: false,
 	};
 	let written = false;
+	const armedAt = Date.now();
+	let diagnosticTimer: NodeJS.Timeout | null = null;
+	const writeDiagnostic = (status: 'pending' | 'expired'): void => {
+		if (written) return;
+		try {
+			const payload = JSON.stringify(
+				buildStartupProofDiagnostic(
+					hops,
+					app.getAppMetrics(),
+					process.platform,
+					process.arch,
+					status,
+					Date.now() - armedAt,
+					new Date().toISOString(),
+				),
+			);
+			writeFileSync(`${proofFile}.diagnostic.json.tmp`, payload);
+			renameSync(`${proofFile}.diagnostic.json.tmp`, `${proofFile}.diagnostic.json`);
+		} catch (error) {
+			logger.error('Failed to write startup proof diagnostic', error);
+		}
+	};
 	let stopped = false;
 	let writeErrorLogged = false;
 	let polling: NodeJS.Timeout | null = null;
@@ -186,6 +245,8 @@ export function armStartupProof(env: NodeJS.ProcessEnv = process.env): void {
 		// the main window closes (window-all-closed would not fire),
 		// nor survive into quit as a focusable about:blank window.
 		stopped = true;
+		if (diagnosticTimer) clearTimeout(diagnosticTimer);
+		diagnosticTimer = null;
 		if (polling) clearInterval(polling);
 		polling = null;
 		destroyProofWindow();
@@ -207,6 +268,7 @@ export function armStartupProof(env: NodeJS.ProcessEnv = process.env): void {
 					// alive, not by the intent to create it.
 					if (proofWindow === created && !created.isDestroyed()) {
 						hops.proofRenderer = true;
+						writeDiagnostic('pending');
 						tryWrite();
 					}
 				})
@@ -262,6 +324,8 @@ export function armStartupProof(env: NodeJS.ProcessEnv = process.env): void {
 			return;
 		}
 		written = true;
+		if (diagnosticTimer) clearTimeout(diagnosticTimer);
+		diagnosticTimer = null;
 		if (polling) clearInterval(polling);
 		polling = null;
 		destroyProofWindow();
@@ -296,10 +360,26 @@ export function armStartupProof(env: NodeJS.ProcessEnv = process.env): void {
 	});
 	onMainWindowReady(() => {
 		hops.windowReady = true;
+		writeDiagnostic('pending');
 		maybePoll();
 	});
 	observeRendererLaunchConfirmed(() => {
 		hops.rendererConfirmed = true;
+		writeDiagnostic('pending');
 		maybePoll();
 	});
+	// Early-stop diagnosis: even if windowReady/rendererConfirmed
+	// never land (so the sandbox-hop deadline never arms), the
+	// diagnostic names the missing hops. Expiry does not stop the
+	// proof itself; a slower launch can still land it.
+	writeDiagnostic('pending');
+	diagnosticTimer = setTimeout(() => {
+		diagnosticTimer = null;
+		writeDiagnostic('expired');
+		logger.error('Startup proof diagnostic deadline expired', {
+			...hops,
+			missingHops: startupProofMissingHops(hops),
+		});
+	}, DIAGNOSTIC_DEADLINE_MS);
+	diagnosticTimer.unref();
 }
