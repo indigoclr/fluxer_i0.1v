@@ -23,48 +23,77 @@ const workflowPath = path.join(
 	'workflows',
 	'portable-release.yml',
 );
-const workflow = fs.readFileSync(workflowPath, 'utf8');
+// Windows checkouts may deliver CRLF (text=auto, no eol pin), so
+// every assertion and extraction below runs on LF-normalized text.
+// Normalizing is not relaxing: the regexes stay exactly as strict,
+// they just stop depending on the checkout's line endings
+// (2026.1216.52 failure at the Upload-step regex).
+function normalizeLineEndings(text) {
+	return text.replace(/\r\n/g, '\n');
+}
 
-function extractFunction(name, endMarker) {
-	const start = workflow.indexOf(`function ${name}`);
+const workflow = normalizeLineEndings(fs.readFileSync(workflowPath, 'utf8'));
+
+function extractFunction(name, endMarker, source = workflow) {
+	const start = source.indexOf(`function ${name}`);
 	assert.notEqual(start, -1, `${name} not found in workflow`);
-	const end = workflow.indexOf(endMarker, start);
+	const end = source.indexOf(endMarker, start);
 	assert.notEqual(end, -1, `${name} end marker not found`);
-	return workflow
+	return source
 		.slice(start, end)
 		.split('\n')
 		.map((line) => line.replace(/^ {10}/, ''))
 		.join('\n');
 }
 
+function assertProofStepDiagnostics(text) {
+	const proofStep = text.slice(text.indexOf('id: launch-proof'));
+	for (const line of proofStep.split('\n')) {
+		const trimmed = line.trim();
+		if (trimmed.startsWith('#')) continue;
+		assert.ok(
+			!/^Get-Content\b/.test(trimmed),
+			`bare Get-Content captures into function return value: ${trimmed}`,
+		);
+	}
+	assert.match(
+		proofStep,
+		/Write-Host \(Get-Content -LiteralPath \$proof -Raw -Encoding UTF8\)/,
+	);
+	assert.match(
+		proofStep,
+		/Write-Host \(Get-Content -LiteralPath \$evidence -Raw -Encoding UTF8\)/,
+	);
+}
+
+function assertDiagnosticsArtifact(text) {
+	assert.match(text, /name: Collect startup diagnostics[\s\S]{0,800}?\n\s+if: always\(\)/);
+	assert.match(text, /name: Upload startup diagnostics\n\s+if: always\(\)/);
+	assert.match(text, /if-no-files-found: error/);
+	assert.match(text, /include-hidden-files: true/);
+	assert.match(text, /GITHUB_STEP_SUMMARY/);
+	assert.match(text, /attempt-manifest\.txt/);
+}
+
 describe('startup proof workflow diagnostics', () => {
 	test('no bare Get-Content pipeline output in the proof step', () => {
-		const proofStep = workflow.slice(workflow.indexOf('id: launch-proof'));
-		for (const line of proofStep.split('\n')) {
-			const trimmed = line.trim();
-			if (trimmed.startsWith('#')) continue;
-			assert.ok(
-				!/^Get-Content\b/.test(trimmed),
-				`bare Get-Content captures into function return value: ${trimmed}`,
-			);
-		}
-		assert.match(
-			proofStep,
-			/Write-Host \(Get-Content -LiteralPath \$proof -Raw -Encoding UTF8\)/,
-		);
-		assert.match(
-			proofStep,
-			/Write-Host \(Get-Content -LiteralPath \$evidence -Raw -Encoding UTF8\)/,
-		);
+		assertProofStepDiagnostics(workflow);
 	});
 
 	test('diagnostics are collected and uploaded as an artifact', () => {
-		assert.match(workflow, /name: Collect startup diagnostics[\s\S]{0,800}?\n\s+if: always\(\)/);
-		assert.match(workflow, /name: Upload startup diagnostics\n\s+if: always\(\)/);
-		assert.match(workflow, /if-no-files-found: error/);
-		assert.match(workflow, /include-hidden-files: true/);
-		assert.match(workflow, /GITHUB_STEP_SUMMARY/);
-		assert.match(workflow, /attempt-manifest\.txt/);
+		assertDiagnosticsArtifact(workflow);
+	});
+
+	test('CRLF checkout passes the same assertions after normalization', () => {
+		const crlf = workflow.replace(/\n/g, '\r\n');
+		assert.ok(crlf.includes('\r\n'), 'synthetic CRLF input must actually use CRLF');
+		const normalized = normalizeLineEndings(crlf);
+		assert.equal(normalized, workflow);
+		assertProofStepDiagnostics(normalized);
+		assertDiagnosticsArtifact(normalized);
+		const fn = extractFunction('Test-StartupProof', '          # Primary attempt', normalized);
+		assert.ok(!fn.includes('\r'), 'extracted function must not carry CR');
+		assert.match(fn, /function Test-StartupProof/);
 	});
 
 	test('Test-StartupProof returns a single boolean and prints proof content', (t) => {
