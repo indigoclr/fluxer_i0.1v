@@ -15,7 +15,7 @@
   this path. Built-in noise suppression and AEC are intentionally absent.
 - **VST3 hosting**: native Rust audio engine in a separate process
   (`native/studio-engine/`, crash isolation), control via stdin JSON,
-  events via stderr JSON, audio via stdout binary PCM frames (`FXP1`).
+  events via stderr JSON, audio via stdout binary PCM frames (`FXP2`, proof-episode stamped).
   A failed/crashed slot is bypassed and blacklisted per class+module
   (WaveShell plug-ins enumerated individually). VST3 SDK 3.8+ is
   MIT-licensed; do not use pre-3.8 SDKs or GPLv3 bindings.
