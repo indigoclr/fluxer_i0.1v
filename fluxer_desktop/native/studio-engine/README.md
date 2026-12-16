@@ -48,15 +48,20 @@ than risk echoing the other party's voice back.
 
 ### stdout — binary PCM frames
 
-`'FXP1' | bus u8 | channels u8 | frames u16 LE | seq u32 LE | f32 LE samples`,
+`'FXP2' | bus u8 | channels u8 | frames u16 LE | seq u32 LE | proof-episode u32 LE | f32 LE samples`
+(the episode stamp binds share-containing bus 2/252 frames to the
+separation-proof verdict that generated them; main drops+counts
+frames from a superseded episode),
 48 kHz stereo.
 
 - bus 1: Master OUT — the one transmitted signal; also the local
   Monitor playback and mic-test return signal (they listen to Master
   OUT itself, there is no separate monitor/mic-test path).
 - bus 2: direct share audio (bypasses mixer routing/Master/PTT).
-- bus 253: Discord send (same Master OUT; Discord-only trim is
+- bus 253: Discord send, Master only (Discord-only trim is
   applied in Electron).
+- bus 252: Discord send, Master + designated-output direct share
+  (only under a fresh Proven separation proof).
 
 There is no Voice/Mix split bus. Underrun is zero-filled; the engine
 never blocks on capture.
