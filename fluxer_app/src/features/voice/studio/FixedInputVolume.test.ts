@@ -10,7 +10,7 @@ import {
 	resolveLegacyInputVolumeMigration,
 	withFixedTrackMigration,
 	withFixedTrackPreampPercent,
-} from './FixedInputVolume';
+} from './FixedInputVolumeCore';
 
 describe('input volume slider <-> fixed preamp mapping', () => {
 	it('silence and unity are exact, ceiling reaches the preamp max', () => {
