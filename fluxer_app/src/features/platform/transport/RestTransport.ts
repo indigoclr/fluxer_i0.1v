@@ -44,7 +44,6 @@ import {
 import {isObjectLike as isRecord} from '@fluxer/record_utils/src/RecordGuards';
 import {i18n} from '@lingui/core';
 import {
-	log,
 	RETRY_BACKOFF_BASE_MS,
 	RETRY_BACKOFF_CAP_MS,
 	RETRY_BACKOFF_FACTOR,
@@ -54,9 +53,9 @@ import {
 	SUDO_EMAIL_CODE_ERROR_CODES,
 	SUDO_HEADER,
 	SUDO_VERIFICATION_ERROR_FIELDS,
-	TOO_MANY_REQUESTS_DESCRIPTOR,
 	UNPACED_PATH_PREFIX,
 } from './RestTransportInit';
+import {log, TOO_MANY_REQUESTS_DESCRIPTOR} from './RestTransportInitMsg';
 
 // Startup diagnostics (2026.1216.60): all 14 value-import steps
 // completed on arm64 and evaluation then stopped inside this module
