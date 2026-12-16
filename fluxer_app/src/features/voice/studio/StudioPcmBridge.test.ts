@@ -2,9 +2,13 @@
 import {describe, expect, it} from 'vitest';
 import {
 	applyStudioMasterSendActive,
+	evaluateStudioSenderProof,
 	masterSenderProofAdvanced,
 	parseMasterSenderStats,
+	parseStudioWorkletProofStats,
 	planStudioTrackPublish,
+	studioShareDesignationKey,
+	StudioCoalescedTransitionQueue,
 	type StudioMasterSenderProof,
 } from './StudioPcmBridge';
 
@@ -26,10 +30,8 @@ describe('planStudioTrackPublish', () => {
 		expect(plan.publishShareDirect).toBe(true);
 		expect(plan.shareDirectName).toBe('音声共有: Speakers');
 		expect(
-			planStudioTrackPublish(
-				{audioShare: {enabled: true, destination: 'both', trackName: 'Share'}},
-				0,
-			).publishShareDirect,
+			planStudioTrackPublish({audioShare: {enabled: true, destination: 'both', trackName: 'Share'}}, 0)
+				.publishShareDirect,
 		).toBe(false);
 	});
 
@@ -80,12 +82,43 @@ describe('planStudioTrackPublish', () => {
 	});
 });
 
+describe('studioShareDesignationKey (same name is not same output)', () => {
+	const base = {
+		audioShare: {
+			enabled: true,
+			destination: 'both' as const,
+			trackName: 'Share',
+			outputName: 'Speakers',
+			outputId: '{a}',
+			outputGroup: 'render',
+			channelPairStart: 0,
+		},
+	};
+	it('identity/group/pair changes flip the key, identical settings do not', () => {
+		expect(studioShareDesignationKey(base)).toBe(studioShareDesignationKey(structuredClone(base)));
+		const otherId = structuredClone(base);
+		otherId.audioShare.outputId = '{b}';
+		expect(studioShareDesignationKey(otherId)).not.toBe(studioShareDesignationKey(base));
+		const otherPair = structuredClone(base);
+		otherPair.audioShare.channelPairStart = 2;
+		expect(studioShareDesignationKey(otherPair)).not.toBe(studioShareDesignationKey(base));
+	});
+});
+
 describe('applyStudioMasterSendActive (publication mute/unmute failure)', () => {
 	it('unmute success enables the track', async () => {
 		const track = {enabled: false};
 		let unmutes = 0;
 		await applyStudioMasterSendActive(
-			{track, publication: {mute: async () => undefined, unmute: async () => { unmutes += 1; }}},
+			{
+				track,
+				publication: {
+					mute: async () => undefined,
+					unmute: async () => {
+						unmutes += 1;
+					},
+				},
+			},
 			true,
 		);
 		expect(unmutes).toBe(1);
@@ -100,7 +133,9 @@ describe('applyStudioMasterSendActive (publication mute/unmute failure)', () => 
 					track,
 					publication: {
 						mute: async () => undefined,
-						unmute: async () => { throw new Error('unmute rejected'); },
+						unmute: async () => {
+							throw new Error('unmute rejected');
+						},
 					},
 				},
 				true,
@@ -126,7 +161,9 @@ describe('applyStudioMasterSendActive (publication mute/unmute failure)', () => 
 				{
 					track,
 					publication: {
-						mute: async () => { throw new Error('mute rejected'); },
+						mute: async () => {
+							throw new Error('mute rejected');
+						},
 						unmute: async () => undefined,
 					},
 				},
@@ -154,7 +191,9 @@ describe('applyStudioMasterSendActive (publication mute/unmute failure)', () => 
 					track,
 					publication: {
 						mute: async () => undefined,
-						unmute: async () => { throw new Error('stale unmute rejected'); },
+						unmute: async () => {
+							throw new Error('stale unmute rejected');
+						},
 					},
 				},
 				true,
@@ -166,6 +205,33 @@ describe('applyStudioMasterSendActive (publication mute/unmute failure)', () => 
 });
 
 describe('LiveKit Master sender proof', () => {
+	const content = (seq: number) => ({
+		frames: seq,
+		samplesPerChannel: seq * 960,
+		silentFrames: 0,
+		nonSilentFrames: seq,
+		lastNonSilentFrameAtMs: seq * 20,
+		nonFiniteSamples: 0,
+		peak: 0.5,
+		lastFrameAtMs: seq * 20,
+		maxGapMs: 5,
+		gapsOver50Ms: 0,
+		lastGapMs: 5,
+		invalidJitterGaps: 0,
+		jitterValid: true as boolean | null,
+		measuredRateHz: 48000,
+		rateWindows: 1,
+		invalidRateWindows: 0,
+		rateValid: true as boolean | null,
+		windowCompletedAtMs: seq * 20,
+	});
+	const worklet = (seq: number) => ({
+		processFrames: seq * 960,
+		drawnFrames: seq * 960,
+		drawnNonSilentFrames: seq * 960,
+		underrunFrames: 0,
+		lastReportAtMs: seq * 20,
+	});
 	const proof = (over: Partial<StudioMasterSenderProof> = {}): StudioMasterSenderProof => ({
 		publicationPresent: true,
 		senderPresent: true,
@@ -174,9 +240,25 @@ describe('LiveKit Master sender proof', () => {
 		bytesSent: 1000,
 		packetsSent: 10,
 		atMs: 1,
+		contextState: 'running',
+		contextSampleRate: 48000,
+		trackEnabled: true,
+		content: content(1),
+		worklet: worklet(1),
+		audioEnergy: null,
+		samplesDurationSec: null,
 		error: null,
 		...over,
 	});
+	const advanced = (over: Partial<StudioMasterSenderProof> = {}) =>
+		proof({
+			bytesSent: 2000,
+			packetsSent: 20,
+			atMs: 40,
+			content: content(2),
+			worklet: worklet(2),
+			...over,
+		});
 
 	it('parses audio outbound-rtp counters and ignores other reports', () => {
 		const entries = [
@@ -184,34 +266,186 @@ describe('LiveKit Master sender proof', () => {
 			{type: 'outbound-rtp', kind: 'video', bytesSent: 9999, packetsSent: 99},
 			{type: 'inbound-rtp', kind: 'audio', bytesSent: 777, packetsSent: 7},
 			{type: 'candidate-pair', bytesSent: 123},
+			{
+				type: 'media-source',
+				kind: 'audio',
+				totalAudioEnergy: 0.25,
+				totalSamplesDuration: 12.5,
+			},
+			{type: 'media-source', kind: 'video', totalAudioEnergy: 99},
 		];
 		expect(parseMasterSenderStats({forEach: (cb) => entries.forEach(cb)})).toEqual({
 			bytesSent: 500,
 			packetsSent: 5,
+			audioEnergy: 0.25,
+			samplesDurationSec: 12.5,
 		});
 		expect(parseMasterSenderStats({forEach: () => undefined})).toEqual({
 			bytesSent: null,
 			packetsSent: null,
+			audioEnergy: null,
+			samplesDurationSec: null,
 		});
-		expect(parseMasterSenderStats(null)).toEqual({bytesSent: null, packetsSent: null});
+		expect(parseMasterSenderStats(null)).toEqual({
+			bytesSent: null,
+			packetsSent: null,
+			audioEnergy: null,
+			samplesDurationSec: null,
+		});
 	});
 
 	it('0-byte / unchanged counters never prove sending', () => {
-		expect(masterSenderProofAdvanced(proof({bytesSent: 0, packetsSent: 0}), proof({bytesSent: 0, packetsSent: 0}))).toBe(false);
+		expect(
+			masterSenderProofAdvanced(proof({bytesSent: 0, packetsSent: 0}), proof({bytesSent: 0, packetsSent: 0})),
+		).toBe(false);
 		expect(masterSenderProofAdvanced(proof(), proof())).toBe(false);
 		expect(masterSenderProofAdvanced(null, proof({bytesSent: 99999}))).toBe(false);
 	});
 
-	it('increased bytes or packets with live unmuted sender proves sending', () => {
-		expect(masterSenderProofAdvanced(proof(), proof({bytesSent: 1001}))).toBe(true);
-		expect(masterSenderProofAdvanced(proof(), proof({packetsSent: 11}))).toBe(true);
+	it('increased bytes or packets with live unmuted sender and advancing content proves sending', () => {
+		expect(masterSenderProofAdvanced(proof(), advanced({bytesSent: 1001}))).toBe(true);
+		expect(masterSenderProofAdvanced(proof(), advanced({bytesSent: 1000, packetsSent: 11}))).toBe(true);
+	});
+
+	it('sender counters without content proof never prove sending', () => {
+		// Bytes advance, PCM content does not (dead feed /
+		// starved ring emitting DTX-off silence packets).
+		expect(masterSenderProofAdvanced(proof(), proof({bytesSent: 99999}))).toBe(false);
+		expect(masterSenderProofAdvanced(proof(), advanced({content: null}))).toBe(false);
+		// Wrong-rate content, non-finite samples, disabled
+		// track, suspended or wrong-rate context all void it.
+		expect(masterSenderProofAdvanced(proof(), advanced({content: {...content(2), rateValid: false}}))).toBe(false);
+		expect(masterSenderProofAdvanced(proof(), advanced({content: {...content(2), nonFiniteSamples: 3}}))).toBe(false);
+		expect(masterSenderProofAdvanced(proof(), advanced({trackEnabled: false}))).toBe(false);
+		expect(masterSenderProofAdvanced(proof(), advanced({contextState: 'suspended'}))).toBe(false);
+		expect(masterSenderProofAdvanced(proof(), advanced({contextSampleRate: 44100}))).toBe(false);
+		expect(masterSenderProofAdvanced(proof(), advanced({contextSampleRate: null}))).toBe(false);
 	});
 
 	it('missing sender, muted publication, or ended track never proves sending', () => {
-		expect(masterSenderProofAdvanced(proof(), proof({bytesSent: 2000, senderPresent: false}))).toBe(false);
-		expect(masterSenderProofAdvanced(proof(), proof({bytesSent: 2000, publicationMuted: true}))).toBe(false);
-		expect(masterSenderProofAdvanced(proof(), proof({bytesSent: 2000, publicationMuted: null}))).toBe(false);
-		expect(masterSenderProofAdvanced(proof(), proof({bytesSent: 2000, senderTrackState: 'ended'}))).toBe(false);
+		expect(masterSenderProofAdvanced(proof(), advanced({senderPresent: false}))).toBe(false);
+		expect(masterSenderProofAdvanced(proof(), advanced({publicationMuted: true}))).toBe(false);
+		expect(masterSenderProofAdvanced(proof(), advanced({publicationMuted: null}))).toBe(false);
+		expect(masterSenderProofAdvanced(proof(), advanced({senderTrackState: 'ended'}))).toBe(false);
 		expect(masterSenderProofAdvanced(proof(), proof({bytesSent: null, packetsSent: null}))).toBe(false);
+	});
+
+	it('a proof error voids increasing counters (suspended context emits DTX-off silence)', () => {
+		expect(masterSenderProofAdvanced(proof(), advanced({error: 'Master AudioContext not running (suspended)'}))).toBe(
+			false,
+		);
+	});
+
+	it('quiet-but-live proves liveness; audible proof is separate; undrawn/unmeasured fail by name', () => {
+		const silentContent = {...content(2), nonSilentFrames: 1, silentFrames: 1};
+		// All-silence PCM drawn as silence with advancing
+		// counters is a live quiet path, not a dead send.
+		expect(
+			evaluateStudioSenderProof(
+				proof(),
+				advanced({
+					content: silentContent,
+					worklet: {...worklet(2), drawnNonSilentFrames: 960},
+				}),
+			),
+		).toEqual({advanced: true, reason: 'sender-proven'});
+		// Audible proof explicitly required: silence fails by name.
+		expect(
+			evaluateStudioSenderProof(proof(), advanced({content: silentContent}), {requireAudible: true}),
+		).toEqual({
+			advanced: false,
+			reason: 'content-silent',
+		});
+		expect(evaluateStudioSenderProof(proof(), advanced({worklet: worklet(1)}))).toEqual({
+			advanced: false,
+			reason: 'worklet-not-drawing',
+		});
+		expect(evaluateStudioSenderProof(proof(), advanced({worklet: null}))).toEqual({
+			advanced: false,
+			reason: 'worklet-not-drawing',
+		});
+		expect(evaluateStudioSenderProof(proof(), advanced({worklet: {...worklet(2), drawnNonSilentFrames: 960}}))).toEqual(
+			{advanced: false, reason: 'worklet-content-silent'},
+		);
+		expect(evaluateStudioSenderProof(proof(), advanced({content: {...content(2), rateValid: null}}))).toEqual({
+			advanced: false,
+			reason: 'pcm-rate-unmeasured',
+		});
+		expect(evaluateStudioSenderProof(proof(), advanced({content: {...content(2), jitterValid: null}}))).toEqual({
+			advanced: false,
+			reason: 'pcm-jitter-unmeasured',
+		});
+		expect(evaluateStudioSenderProof(proof(), advanced({content: {...content(2), jitterValid: false}}))).toEqual({
+			advanced: false,
+			reason: 'pcm-jitter-invalid',
+		});
+	});
+
+	it('parses worklet proof stats; malformed is unknown, not zero proof', () => {
+		expect(
+			parseStudioWorkletProofStats(
+				{
+					type: 'studio-latency-stats',
+					processFrames: 4800,
+					drawnFrames: 4700,
+					drawnNonSilentFrames: 4600,
+					underrunFrames: 100,
+				},
+				1234,
+			),
+		).toEqual({
+			processFrames: 4800,
+			drawnFrames: 4700,
+			drawnNonSilentFrames: 4600,
+			underrunFrames: 100,
+			lastReportAtMs: 1234,
+		});
+		expect(parseStudioWorkletProofStats({type: 'studio-latency-stats'})).toBeNull();
+		expect(parseStudioWorkletProofStats(null)).toBeNull();
+	});
+});
+
+describe('StudioCoalescedTransitionQueue (send-active latest intent)', () => {
+	it('churn behind a hung transition coalesces to running + latest only', async () => {
+		const queue = new StudioCoalescedTransitionQueue();
+		const runs: Array<number> = [];
+		let release: () => void = () => undefined;
+		const first = queue.enqueue(async () => {
+			runs.push(0);
+			await new Promise<void>((resolve) => {
+				release = resolve;
+			});
+		});
+		const waiters: Array<Promise<void>> = [];
+		for (let i = 1; i <= 20; i += 1) {
+			waiters.push(
+				queue.enqueue(async () => {
+					runs.push(i);
+				}),
+			);
+		}
+		expect(queue.coalesced).toBe(19);
+		release();
+		await first;
+		await Promise.all(waiters);
+		// Stale transitions never replay: only the hung
+		// first and the latest intent ran.
+		expect(runs).toEqual([0, 20]);
+	});
+
+	it('a hung transition is abandoned at its deadline and the latest intent still runs', async () => {
+		const queue = new StudioCoalescedTransitionQueue(20);
+		const runs: Array<string> = [];
+		const hung = queue.enqueue(async () => {
+			runs.push('hung');
+			await new Promise<void>(() => undefined);
+		});
+		const latest = queue.enqueue(async () => {
+			runs.push('latest');
+		});
+		await expect(hung).rejects.toThrow('timed out');
+		await latest;
+		expect(runs).toEqual(['hung', 'latest']);
+		expect(queue.timeouts).toBe(1);
 	});
 });
