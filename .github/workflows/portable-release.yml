@@ -237,6 +237,7 @@ jobs:
           }
           Write-Host "BUILD-METADATA.json OK: $($metadata.name) $($metadata.version) $($metadata.sourceSha) $($metadata.electron.kind)"
       - name: Sandboxed launch proof (not a real-device guarantee)
+        id: launch-proof
         # Extracts the shipped ZIP and launches Fluxer.exe exactly as
         # shipped (no switches). CI passes only if a SANDBOXED launch
         # is proven by the app's startup proof file (StartupProof:
@@ -289,6 +290,7 @@ jobs:
             $stdout = Join-Path $root 'stdout.log'
             $stderr = Join-Path $root 'stderr.log'
             $env:FLUXER_STARTUP_PROOF_FILE = $proof
+            $attemptStarted = (Get-Date).ToUniversalTime().ToString('o')
             Write-Host "=== launch attempt: $Label (args: $($AppArgs -join ' ')) ==="
             $startParams = @{
               FilePath = $exe
@@ -307,11 +309,29 @@ jobs:
             }
             $proc.Refresh()
             $exited = $proc.HasExited
+            $exitCode = if ($exited) { $proc.ExitCode } else { 'still-running-killed' }
+            $attemptEnded = (Get-Date).ToUniversalTime().ToString('o')
             Stop-AppTree $proc
+            # Attempt manifest: command, times and exit outcome travel
+            # with the diagnostics artifact, so the stopping stage can
+            # be named without depending on CI log rendering.
+            @(
+              "label=$Label"
+              "command=$exe $($AppArgs -join ' ')"
+              "startedUtc=$attemptStarted"
+              "endedUtc=$attemptEnded"
+              "exitedBeforeWaitEnded=$exited"
+              "exitCode=$exitCode"
+              "proofFile=$proof"
+              "runnerArch=$env:PROCESSOR_ARCHITECTURE"
+            ) | Set-Content -LiteralPath (Join-Path $root 'attempt-manifest.txt') -Encoding UTF8
             foreach ($log in @($stdout, $stderr)) {
               if (Test-Path $log) {
-                Write-Host "--- $log ---"
-                Get-Content $log
+                $logItem = Get-Item -LiteralPath $log
+                Write-Host "--- $($logItem.FullName) Length=$($logItem.Length) ---"
+                Write-Host (Get-Content -LiteralPath $log -Raw -Encoding UTF8)
+              } else {
+                Write-Host "--- diagnostic file absent at $log ---"
               }
             }
             # Failure diagnosis: the startup-proof diagnostic names
@@ -328,18 +348,18 @@ jobs:
             foreach ($evidence in @($proof, "$proof.diagnostic.json", "$proof.diagnostic.json.tmp", "$proof.breadcrumb.log")) {
               if (Test-Path $evidence) {
                 $item = Get-Item $evidence
-                Write-Host "--- $evidence Length=$($item.Length) LastWriteTime=$($item.LastWriteTime.ToString('o')) ---"
-                Get-Content $evidence -Raw
+                Write-Host "--- $($item.FullName) Length=$($item.Length) LastWriteTime=$($item.LastWriteTime.ToString('o')) ---"
+                Write-Host (Get-Content -LiteralPath $evidence -Raw -Encoding UTF8)
               } else {
-                Write-Host "--- $evidence MISSING ---"
+                Write-Host "--- diagnostic file absent at $evidence ---"
               }
             }
             $dataDir = Join-Path $appDir 'data'
             if (Test-Path $dataDir) {
               Get-ChildItem $dataDir -Recurse -Filter '*.log' -ErrorAction SilentlyContinue |
                 ForEach-Object {
-                  Write-Host "--- $($_.FullName) (tail) ---"
-                  Get-Content $_.FullName -Tail 200
+                  Write-Host "--- $($_.FullName) Length=$($_.Length) (tail) ---"
+                  Write-Host ((Get-Content -LiteralPath $_.FullName -Tail 200 -Encoding UTF8) -join "`n")
                 }
             }
             Write-Host "launch attempt $Label exited before proof wait ended: $exited"
@@ -351,9 +371,13 @@ jobs:
               return $false
             }
             Write-Host 'startup proof file:'
-            Get-Content $proof
+            # Write-Host, never bare Get-Content: bare pipeline output
+            # inside a function is captured into its return value,
+            # which both hid diagnostics from the CI log and could
+            # turn this verdict into a truthy array.
+            Write-Host (Get-Content -LiteralPath $proof -Raw -Encoding UTF8)
             try {
-              $parsed = Get-Content $proof -Raw | ConvertFrom-Json
+              $parsed = Get-Content -LiteralPath $proof -Raw -Encoding UTF8 | ConvertFrom-Json
             } catch {
               Write-Host "::error::Startup proof file is not valid JSON: $_"
               return $false
@@ -390,6 +414,80 @@ jobs:
           }
           Write-Host "::error::Diagnostic --no-sandbox run finished (exited early: $($diagnostic.Exited)); diagnostic launches never satisfy this step, so this step fails."
           exit 1
+      - name: Collect startup diagnostics
+        # Always runs: a failed proof step must not skip the step
+        # that explains it. Copies breadcrumb/diagnostic/stdout/
+        # stderr/proof plus attempt manifests into the workspace
+        # (artifact paths resolve from the workspace root), prints
+        # absolute path, size and content, and appends the same to
+        # the job summary as a second retrieval path. Diagnostics
+        # never satisfy the proof step and carry no secrets.
+        if: always()
+        shell: pwsh
+        env:
+          PROOF_OUTCOME: ${{ steps.launch-proof.outcome }}
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $collectStarted = (Get-Date).ToUniversalTime().ToString('o')
+          $diagRoot = Join-Path $env:GITHUB_WORKSPACE 'startup-diagnostics'
+          New-Item -ItemType Directory -Force -Path $diagRoot | Out-Null
+          $manifest = Join-Path $diagRoot 'manifest.txt'
+          $lines = @(
+            "collectStartedUtc=$collectStarted"
+            "proofStepOutcome=$env:PROOF_OUTCOME"
+            "runnerArch=$env:PROCESSOR_ARCHITECTURE"
+            "matrixArch=${{ matrix.arch }}"
+            "runId=${{ github.run_id }}"
+            "runAttempt=${{ github.run_attempt }}"
+          )
+          foreach ($label in @('sandboxed', 'no-sandbox-diagnostic')) {
+            $root = Join-Path $env:RUNNER_TEMP "fluxer-smoke-$label"
+            $dest = Join-Path $diagRoot $label
+            New-Item -ItemType Directory -Force -Path $dest | Out-Null
+            foreach ($name in @('startup-proof.json', 'startup-proof.json.diagnostic.json', 'startup-proof.json.diagnostic.json.tmp', 'startup-proof.json.breadcrumb.log', 'stdout.log', 'stderr.log', 'attempt-manifest.txt')) {
+              $src = Join-Path $root $name
+              if (Test-Path -LiteralPath $src) {
+                Copy-Item -LiteralPath $src -Destination (Join-Path $dest $name) -Force
+                $item = Get-Item -LiteralPath $src
+                $lines += "$label/$name present Length=$($item.Length) LastWriteTime=$($item.LastWriteTime.ToString('o'))"
+              } else {
+                $lines += "$label/$name absent at $src"
+              }
+            }
+            $dataLogs = Join-Path $root "Fluxer-Portable-${{ matrix.platform }}-${{ matrix.arch }}/data"
+            if (Test-Path -LiteralPath $dataLogs) {
+              Get-ChildItem $dataLogs -Recurse -Filter '*.log' -ErrorAction SilentlyContinue |
+                ForEach-Object {
+                  $rel = $_.FullName.Substring($dataLogs.Length).TrimStart('\', '/') -replace '[\\/]', '_'
+                  Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $dest "data-$rel") -Force
+                  $lines += "$label/data-$rel present Length=$($_.Length)"
+                }
+            }
+          }
+          $lines += "collectEndedUtc=$((Get-Date).ToUniversalTime().ToString('o'))"
+          $lines | Set-Content -LiteralPath $manifest -Encoding UTF8
+          $summary = [System.Text.StringBuilder]::new()
+          foreach ($file in (Get-ChildItem $diagRoot -Recurse -File | Sort-Object FullName)) {
+            Write-Host "--- $($file.FullName) Length=$($file.Length) ---"
+            $content = Get-Content -LiteralPath $file.FullName -Raw -Encoding UTF8
+            Write-Host $content
+            [void]$summary.AppendLine("### $($file.Name) (Length=$($file.Length))")
+            [void]$summary.AppendLine('```')
+            [void]$summary.AppendLine($content)
+            [void]$summary.AppendLine('```')
+            if ($summary.Length -gt 900000) { break }
+          }
+          if ($env:GITHUB_STEP_SUMMARY) {
+            Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value $summary.ToString() -Encoding UTF8
+          }
+      - name: Upload startup diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: startup-diagnostics-win-${{ matrix.arch }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: startup-diagnostics/**
+          if-no-files-found: error
+          include-hidden-files: true
       - uses: actions/upload-artifact@v4
         with:
           name: Fluxer-Portable-${{ matrix.platform }}-${{ matrix.arch }}-${{ steps.source.outputs.short_sha }}
