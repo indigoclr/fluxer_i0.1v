@@ -46,6 +46,13 @@ import {isObjectLike as isRecord} from '@fluxer/record_utils/src/RecordGuards';
 import {i18n} from '@lingui/core';
 import {msg} from '@lingui/core/macro';
 
+// Startup diagnostics (2026.1216.60): all 14 value-import steps
+// completed on arm64 and evaluation then stopped inside this module
+// body with no heartbeat. These markers separate compilation /
+// code-cache generation from top-level execution: if body-start
+// never prints, evaluation never began (compile/code-cache); the
+// last marker printed names the execution point that blocks.
+console.info('[startup-stage] rest-transport-body-start');
 const TOO_MANY_REQUESTS_DESCRIPTOR = msg({message: 'Too many requests. Try again later.'});
 const log = new Logger('RestClient');
 const RETRY_BACKOFF_BASE_MS = 1000;
@@ -373,6 +380,7 @@ async function runWithSudoEscalation<T>(
 	}
 }
 
+console.info('[startup-stage] rest-transport-class-defined');
 function isSudoRequiredFailure(err: unknown): boolean {
 	if (!(err instanceof HttpError) || err.status !== HttpStatus.FORBIDDEN) return false;
 	const body = err.body;
@@ -1123,5 +1131,7 @@ function mergeBody(options: RestRequestOptions, augmentation: Record<string, unk
 }
 
 export const http = new RestClient();
+console.info('[startup-stage] rest-transport-http-generated');
 
 AccountScopedWork.registerCancellation(() => http.clearPacing());
+console.info('[startup-stage] rest-transport-body-end');
