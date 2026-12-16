@@ -7,7 +7,6 @@ import {
 	getModuleFiles,
 	getModuleResource,
 	getNodeModuleInfo,
-	isAssetFile,
 	isInRoot,
 	normalizePath,
 	stripQuery,
@@ -152,16 +151,24 @@ const collectModuleMetadata = (compilation: Compilation, root: string, includeDe
 	return {modules, packages};
 };
 
-const collectAssetHashes = (compilation: Compilation): Record<string, string> => {
+const collectAssetHashes = (compilation: Compilation, manifestFilename: string): Record<string, string> => {
 	const assets: Record<string, string> = {};
 
+	// Every emitted file is hashed: index.html, version.json,
+	// wasm, fonts, images and JSON beside the js/css chunks.
+	// Hashing only js/css left the rest of the tree swappable
+	// under a proven module-map. The manifest itself is the
+	// one exclusion (its hash cannot list itself); the proof
+	// requires the present set to equal this set plus the
+	// manifest, modulo the prune allowlist.
 	for (const asset of compilation.getAssets()) {
-		if (!isAssetFile(asset.name)) continue;
+		const name = normalizePath(asset.name);
+		if (name === manifestFilename) continue;
 
-		assets[asset.name] = crypto.createHash('sha256').update(asset.source.buffer()).digest('hex');
+		assets[name] = crypto.createHash('sha256').update(asset.source.buffer()).digest('hex');
 	}
 
-	return assets;
+	return Object.fromEntries(Object.entries(assets).sort(([a], [b]) => a.localeCompare(b)));
 };
 
 const createManifest = (
@@ -169,6 +176,7 @@ const createManifest = (
 	build: Record<string, unknown>,
 	root: string,
 	includeDependencies: boolean,
+	manifestFilename: string,
 ): ModuleMapManifest => {
 	const {modules, packages} = collectModuleMetadata(compilation, root, includeDependencies);
 
@@ -178,7 +186,7 @@ const createManifest = (
 		chunkLoadingGlobal: compilation.outputOptions.chunkLoadingGlobal ?? '',
 		modules,
 		packages,
-		assets: collectAssetHashes(compilation),
+		assets: collectAssetHashes(compilation, manifestFilename),
 	};
 };
 
@@ -196,10 +204,13 @@ export function moduleMapPlugin({
 				compilation.hooks.processAssets.tap(
 					{
 						name: 'ModuleMapPlugin',
-						stage: Compilation.PROCESS_ASSETS_STAGE_REPORT,
+						// After REPORT: boot-preload/auth-entry plugins
+						// rewrite/emit index.html at REPORT, and the
+						// manifest must hash the final bytes.
+						stage: Compilation.PROCESS_ASSETS_STAGE_REPORT + 100,
 					},
 					() => {
-						const manifest = createManifest(compilation, build, resolvedRoot, includeDependencies);
+						const manifest = createManifest(compilation, build, resolvedRoot, includeDependencies, filename);
 
 						compilation.emitAsset(filename, new sources.RawSource(JSON.stringify(manifest)));
 					},
