@@ -1978,11 +1978,29 @@ describe('StudioEngine lifecycle (fake engine process)', () => {
 	const engines: Array<StudioEngine> = [];
 	const dirs: Array<string> = [];
 
+	// Windows cannot exec a shebang script, so the fake engine is a
+	// .cmd wrapper around the same Node script there; POSIX keeps
+	// the executable script. The path is known before the file
+	// exists so the spawn-failure test can create it later.
+	function fakeEnginePath(dir: string): string {
+		return path.join(dir, process.platform === 'win32' ? 'studio-engine.cmd' : 'studio-engine');
+	}
+
+	function writeFakeEngine(dir: string): string {
+		const binary = fakeEnginePath(dir);
+		if (process.platform === 'win32') {
+			fs.writeFileSync(path.join(dir, 'fake-engine.cjs'), FAKE_ENGINE);
+			fs.writeFileSync(binary, `@echo off\r\n"${process.execPath}" "%~dp0fake-engine.cjs" %*\r\n`);
+		} else {
+			fs.writeFileSync(binary, FAKE_ENGINE, {mode: 0o755});
+		}
+		return binary;
+	}
+
 	function makeEngine(mode: string, options = {}, callbacks = {}): {engine: StudioEngine; logPath: string} {
 		const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fake-engine-'));
 		dirs.push(dir);
-		const binary = path.join(dir, 'studio-engine');
-		fs.writeFileSync(binary, FAKE_ENGINE, {mode: 0o755});
+		const binary = writeFakeEngine(dir);
 		const logPath = path.join(dir, 'commands.log');
 		process.env.FLUXER_STUDIO_ENGINE = binary;
 		process.env.FAKE_ENGINE_MODE = mode;
@@ -2314,7 +2332,7 @@ describe('StudioEngine lifecycle (fake engine process)', () => {
 		const strikes: Array<Array<string>> = [];
 		const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fake-engine-missing-'));
 		dirs.push(dir);
-		const binary = path.join(dir, 'studio-engine');
+		const binary = fakeEnginePath(dir);
 		process.env.FLUXER_STUDIO_ENGINE = binary;
 		process.env.FAKE_ENGINE_MODE = 'ready-pcm';
 		process.env.FAKE_ENGINE_LOG = path.join(dir, 'commands.log');
@@ -2336,7 +2354,7 @@ describe('StudioEngine lifecycle (fake engine process)', () => {
 		expect(engine.getStatus().restartCount).toBe(0);
 		// Binary appears; the scheduled retry (locate cache <= 2 s
 		// + backoff) picks it up without user action.
-		fs.writeFileSync(binary, FAKE_ENGINE, {mode: 0o755});
+		expect(writeFakeEngine(dir)).toBe(binary);
 		await waitFor(() => engine.getStatus().ready, 8000);
 		expect(strikes).toEqual([]);
 	});
