@@ -585,7 +585,6 @@ function resolveBuildInfo() {
 	const sourceSha = (
 		envString('SOURCE_SHA') ??
 		envString('FLUXER_SOURCE_SHA') ??
-		envString('GITHUB_SHA') ??
 		''
 	)
 		.trim()
@@ -597,7 +596,7 @@ function resolveBuildInfo() {
 		// shared-renderer proof cannot anchor either one.
 		const error = new Error(
 			'RendererSourceShaMissingError: desktop renderer build requires SOURCE_SHA ' +
-				'(or FLUXER_SOURCE_SHA / GITHUB_SHA) as a full commit SHA to stamp ' +
+				'(or FLUXER_SOURCE_SHA) as a full commit SHA to stamp ' +
 				'module-map.json build.sourceSha; build via build:desktop, which derives ' +
 				'it from the checkout when unset.',
 		);
