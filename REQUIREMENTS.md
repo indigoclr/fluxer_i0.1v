@@ -280,7 +280,7 @@ Busインサート入り）での表示／無音／二重化確認も必須。�
 
 ### 現在の状態（2026-12-16）
 
-- 状態ログの単一記録は `~/workspace/fluxer-portable/STATE-LOG.md`（2026-12-16 13:20 JST裁定で移管）。現行要約: 最新成功はWindows／Linuxとも2026.1216.40、arm64起動証明は.68（run 49862639803）でinit-end到達・init-msg-start未出力し停止はmsg／Logger半分へ追随と名指し（x64成功337,946,449 bytes）、高・実信号1、HEAD `32e51668` に対する未コミット分で通し構造修正（msg descriptor・Loggerを初回使用時遅延生成、定数はRestTransportへ復帰、診断分割cacheGroup3件・Init/InitMsgモジュール・RestTransport固有診断段/マーカー除去、一般起動証明診断は維持）を実装中（通し監査合格後最小ビルドでarm64 proof確認、棄却仮説は新証拠なしに復活させない）、証明定義緩和なし・arm64未証明の間は通常ビルド／アップロード停止、実機全門未了。
+- 状態ログの単一記録は `~/workspace/fluxer-portable/STATE-LOG.md`（2026-12-16 13:20 JST裁定で移管）。現行要約: 最新成功はWindows／Linuxとも2026.1216.40、arm64起動証明は.69（run 49889363861）でlingui macro未変換エラーにより根本がarm64ビルドのmacro変換欠落と明示（x64成功337,939,651 bytes）、高・実信号1、HEAD `cb1b30bb` に対する未コミット分で通し構造修正（レンダラーをx64で一度だけビルドし全archで共有する共有レンダラ方式へワークフロー変更、未変換macroスタブを検出するRendererUntransformedMacroErrorガードを証明三実装へ追加）を実装中（通し監査合格後最小ビルドでarm64 proof確認、棄却仮説は新証拠なしに復活させない）、証明定義緩和なし・arm64未証明の間は通常ビルド／アップロード停止、実機全門未了。
 - §0.5の確定構成・門・実機受入順序は本書に残る。状態の詳細と履歴はSTATE-LOGと工程表を参照する。
 
 ## 1. 目的と優先順位
