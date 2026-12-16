@@ -49,10 +49,11 @@ export {
 import {
 	AudioShareOutputSelect,
 	useAudioShareOutputCandidates,
+	useAudioShareShareabilityContext,
 } from '@app/features/voice/components/mixer/AudioShareControl';
 import {
-	AUDIO_SHARE_RENDER_LOOPBACK_REASON,
 	audioShareIsActive,
+	audioShareOutputShareability,
 	isAudioShareOutputShareable,
 	parseAudioShareOutput,
 } from '@app/features/voice/components/mixer/AudioShareOutput';
@@ -63,6 +64,20 @@ import {
 	onStudioShareDirectChange,
 	type StudioShareDirectState,
 } from '@app/features/voice/studio/StudioBridgeLifecycle';
+import {
+	formatStudioAudioShareProof,
+	observeStudioAudioShareNotEvaluated,
+	STUDIO_SHARE_PROOF_MAX_AGE_MS,
+	STUDIO_SUPPRESSION_REPORT_FRESH_MS,
+	studioAudioShareProofAgeMs,
+	studioAudioShareProofChipText,
+	studioAudioShareProofChipVisible,
+	studioAudioShareProofVerdict,
+	studioAudioShareProofWarning,
+	studioSuppressionReportAgeMs,
+	studioSuppressionReportExpired,
+	studioSuppressionVerdictState,
+} from '@app/features/voice/studio/StudioBridgeDiagnosticsFormat';
 import {
 	getStudioMonitorState,
 	onStudioMonitorChange,
@@ -239,8 +254,74 @@ interface EngineStatus {
 		audioShareDirectLive: boolean;
 		audioShareSuppressed: boolean;
 		suppressedSourceIds: Array<string>;
-		suppressedPeakDb: number;
+		/** Window peak; absent/null = unmeasured (不明), never
+		 * silence and never 0 dB. -120 = measured silence. */
+		suppressedPeakDb?: number | null;
+		/** Episode peak behind a signal-proven verdict. */
+		suppressedEpisodePeakDb?: number | null;
 		suppressedRoutes: number;
+		/** Suppression verdict from the engine owner: only
+		 * signal-proven/structural claim exclusion; unproven
+		 * means doubling is possible and must be named. */
+		suppressionVerdict?: 'signal-proven' | 'structural' | 'unproven' | 'none';
+		suppressionReason?: string;
+		suppressionGeneration?: number;
+		suppressionReportSeq?: number;
+		suppressionStartedEvents?: number;
+		suppressionReleasedEvents?: number;
+		suppressionUnprovenEvents?: number;
+		overlapExcluded?: boolean;
+		overlapExcludedStartedEvents?: number;
+		overlapExcludedReleasedEvents?: number;
+		retiringCaptureCount?: number;
+		retiringCaptureReapedEvents?: number;
+		retiringCapturePendingMs?: number | null;
+		retiringCaptureSource?: string | null;
+		retiringNoSendSources?: Array<string>;
+		retiringEpisodeEvents?: number;
+		retiringExpiryEvents?: number;
+		retiringRecoveryEvents?: number;
+		retiringDiscardedEvents?: number;
+		suppressionStaleReportsDiscarded?: number;
+		suppressionAgeMs?: number;
+		suppressionStale?: boolean;
+		/** Engine separation-proof verdict for the designated
+		 * output; blocked = direct share stopped with reason. */
+		audioShareProofShareable?: boolean;
+		audioShareProofCode?: string;
+		audioShareProofReason?: string;
+		/** Cumulative separation-proof counters across engine
+		 * generations (main-owned): external re-evaluation
+		 * evidence, updated at 1 Hz via latency diagnostics. */
+		audioShareProofEvaluations?: number;
+		audioShareProofBlockedEvents?: number;
+		audioShareProofResumedEvents?: number;
+		audioShareProofAgeMs?: number | null;
+		audioShareProofStaleEvents?: number;
+		audioShareSpawnAttempts?: number;
+		audioShareSpawnFailures?: number;
+		/** Proof generation the verdict is bound to + verdicts
+		 * discarded for generation mismatch (cumulative). These
+		 * reached main but were dropped here, so the UI could
+		 * not show stale-generation proof being thrown away. */
+		audioShareProofGeneration?: number;
+		audioShareProofDiscardedEvents?: number;
+		audioShareNotEvaluatedAgeMs?: number | null;
+		audioShareNotEvaluatedEpisodes?: number;
+		audioShareNotEvaluatedExpiries?: number;
+		/** Main single-owner wanted snapshot (state/seq/
+		 * generation): the only wanted this surface consumes. */
+		audioShareWantedState?: 'wanted' | 'idle' | 'unknown';
+		audioShareWantedSeq?: number;
+		audioShareWantedGeneration?: number;
+		suppressionIncompleteReportsDiscarded?: number;
+		audioShareCaptureLive?: boolean;
+		audioShareCaptureStopping?: boolean;
+		audioShareProofStopEvents?: number;
+		audioShareProofEpisode?: number;
+		shareDirectPcmDroppedEvents?: number;
+		discordSharePcmDroppedEvents?: number;
+		engineGeneration?: number;
 	} | null;
 }
 
@@ -466,13 +547,116 @@ const MixerHistoryButtons = observer(
 // Panel
 // ---------------------------------------------------------------------------
 
+interface MixerStatusPollState {
+	status: 'pending' | 'ok' | 'absent-bridge' | 'failed' | 'timeout';
+	attempts: number;
+	failures: number;
+	timeouts: number;
+	discardedLate: number;
+	absentChecks: number;
+	/** Displayed snapshots that crossed the freshness
+	 * window without a newer successful poll. */
+	staleSnapshots: number;
+	lastOkAtMs: number | null;
+	lastError: string | null;
+}
+
+/** Engine-status poll ownership is module-level, not per
+ * panel mount: closing/reopening the mixer used to reset
+ * attempts/timeouts/failures to 0, spawn a second concurrent
+ * poll beside the unmounted panel's in-flight one, and lose
+ * that poll's named timeout/discarded-late counters (its
+ * state updater never ran after unmount). One owner holds
+ * the snapshot, receipt time, counters and in-flight token;
+ * every mount renders it and writes through it. */
+const mixerStatusPollOwner = {
+	poll: {
+		status: 'pending',
+		attempts: 0,
+		failures: 0,
+		timeouts: 0,
+		discardedLate: 0,
+		absentChecks: 0,
+		staleSnapshots: 0,
+		lastOkAtMs: null,
+		lastError: null,
+	} as MixerStatusPollState,
+	status: null as EngineStatus | null,
+	receivedAtMs: null as number | null,
+	receivedMonoMs: null as number | null,
+	counters: {
+		attempts: 0,
+		absentChecks: 0,
+		discardedLate: 0,
+		staleCountedForReceivedAtMs: null as number | null,
+		pollInFlight: false,
+		pollGeneration: 0,
+	},
+	listeners: new Set<() => void>(),
+};
+const notifyMixerStatusPollOwner = (): void => {
+	for (const listener of mixerStatusPollOwner.listeners) listener();
+};
+
 function StudioMixerPanel() {
 	const [profile, setProfile] = useState<StudioProfile | null>(null);
 	// Designated-output candidates for audio share, shared with
 	// the screen-share picker Studio tab (same selector, same
 	// profile fields: one state, two entry points).
 	const audioShareOutputs = useAudioShareOutputCandidates(true);
-	const [status, setStatus] = useState<EngineStatus | null>(null);
+	const audioShareContext = useAudioShareShareabilityContext(audioShareOutputs);
+	const [status, setStatusState] = useState<EngineStatus | null>(() => mixerStatusPollOwner.status);
+	const setStatus = (next: EngineStatus | null): void => {
+		mixerStatusPollOwner.status = next;
+		notifyMixerStatusPollOwner();
+	};
+	// Engine-status poll hop: one owner, a deadline, a
+	// generation token and counters. A hung poll used to block
+	// every later poll (pollInFlight never cleared), freezing
+	// the separation-proof chip at 証明済み forever; a failed
+	// poll cleared the status and the chip vanished. Now the
+	// last snapshot stays as labelled evidence and expires by
+	// age (snapshotAgeMs below), and the poll failure itself
+	// is a named, counted state on the chip/warning.
+	const [statusPoll, setStatusPollState] = useState<MixerStatusPollState>(
+		() => mixerStatusPollOwner.poll,
+	);
+	// Write through the module owner (computing from its
+	// current value, not a React updater): a deadline timer
+	// left by an unmounted panel still counts its named
+	// timeout on the owner the next mount renders.
+	const setStatusPoll = (
+		update: (prev: MixerStatusPollState) => MixerStatusPollState,
+	): void => {
+		mixerStatusPollOwner.poll = update(mixerStatusPollOwner.poll);
+		notifyMixerStatusPollOwner();
+	};
+	const [chipExpiryTick, setChipExpiryTick] = useState(0);
+	const [_statusReceivedAtMs, setStatusReceivedAtState] = useState<number | null>(
+		() => mixerStatusPollOwner.receivedAtMs,
+	);
+	const [statusReceivedMonoMs, setStatusReceivedMonoState] = useState<number | null>(
+		() => mixerStatusPollOwner.receivedMonoMs,
+	);
+	const setStatusReceivedAtMs = (next: number | null): void => {
+		mixerStatusPollOwner.receivedAtMs = next;
+		mixerStatusPollOwner.receivedMonoMs = next == null ? null : performance.now();
+		notifyMixerStatusPollOwner();
+	};
+	const statusPollCountersRef = useRef(mixerStatusPollOwner.counters);
+	useEffect(() => {
+		const listener = (): void => {
+			setStatusPollState(mixerStatusPollOwner.poll);
+			setStatusState(mixerStatusPollOwner.status);
+			setStatusReceivedAtState(mixerStatusPollOwner.receivedAtMs);
+			setStatusReceivedMonoState(mixerStatusPollOwner.receivedMonoMs);
+		};
+		mixerStatusPollOwner.listeners.add(listener);
+		listener();
+		return () => {
+			mixerStatusPollOwner.listeners.delete(listener);
+		};
+	}, []);
 	const [error, setError] = useState<string | null>(null);
 	const [problems, setProblems] = useState<Array<string>>([]);
 	const [loading, setLoading] = useState(true);
@@ -874,7 +1058,9 @@ function StudioMixerPanel() {
 	useEffect(() => {
 		if (!displayVisible) return;
 		let cancelled = false;
-		let pollInFlight = false;
+		const counters = statusPollCountersRef.current;
+		let lastPollStateAt = 0;
+		const POLL_DEADLINE_MS = 2_000;
 		// The 250 ms poll used to setStatus a fresh object every time,
 		// re-rendering the whole strip bank 4x/s even when nothing
 		// visible changed (live meters arrive via the push feed, not
@@ -884,14 +1070,77 @@ function StudioMixerPanel() {
 		let lastStatusKey = '';
 		let lastStatusAt = 0;
 		const poll = async () => {
-			if (pollInFlight) return;
-			pollInFlight = true;
+			if (counters.pollInFlight) return;
 			const api = getStudioApi();
-			if (api == null) { pollInFlight = false; return; }
+			if (api == null) {
+				// Count every check; only the state sync is
+				// throttled to 1 Hz (the old code counted the
+				// syncs, under-reporting absent checks 4:1).
+				counters.absentChecks += 1;
+				const now = Date.now();
+				if (now - lastPollStateAt >= 1000) {
+					lastPollStateAt = now;
+					setStatusPoll((prev) => ({
+						...prev,
+						status: 'absent-bridge',
+						attempts: counters.attempts,
+						absentChecks: counters.absentChecks,
+						discardedLate: counters.discardedLate,
+					}));
+				}
+				return;
+			}
+			counters.pollInFlight = true;
+			counters.attempts += 1;
+			const generation = ++counters.pollGeneration;
+			const deadline = window.setTimeout(() => {
+				// Deadline counts and releases ownership even
+				// when this effect was hidden meanwhile: the
+				// cancelled check left pollInFlight stuck and
+				// the timeout uncounted for a hung poll.
+				if (generation !== counters.pollGeneration) return;
+				counters.pollGeneration += 1;
+				counters.pollInFlight = false;
+				setStatusPoll((prev) => ({
+					...prev,
+					status: 'timeout',
+					attempts: counters.attempts,
+					absentChecks: counters.absentChecks,
+					discardedLate: counters.discardedLate,
+					timeouts: prev.timeouts + 1,
+					lastError: 'engine-status-timeout',
+				}));
+			}, POLL_DEADLINE_MS);
 			try {
 				const raw = (await api.engineStatus()) as EngineStatus | null;
-				if (cancelled) return;
-				const next = raw != null && typeof raw === 'object' ? raw : null;
+				window.clearTimeout(deadline);
+				if (cancelled || generation !== counters.pollGeneration) {
+					// Late settles are counted even when the
+					// panel was hidden meanwhile; silently
+					// dropping them hid exactly the hangs the
+					// counter exists to prove.
+					counters.discardedLate += 1;
+					setStatusPoll((prev) => ({
+						...prev,
+						attempts: counters.attempts,
+						absentChecks: counters.absentChecks,
+						discardedLate: counters.discardedLate,
+					}));
+					return;
+				}
+				if (
+					raw == null ||
+					typeof raw !== 'object' ||
+					Array.isArray(raw) ||
+					(raw.suppression != null &&
+						(typeof raw.suppression !== 'object' || Array.isArray(raw.suppression)))
+				) {
+					// A malformed reply is a named failed read,
+					// not a successful "nothing reported" that
+					// refreshed the snapshot receipt time.
+					throw new Error('engine-status-malformed');
+				}
+				const next = raw;
 				const key = next == null ? 'null' : [
 					next.running, next.ready, next.version, next.restartCount,
 					next.desiredRunning, next.stopReason, next.monitorMode,
@@ -906,10 +1155,62 @@ function StudioMixerPanel() {
 						? ''
 						: [
 								next.suppression.screenShareDirect,
+								// Wanted/shareable/reason drive the proof chip
+								// and warning; without them in the key a verdict
+								// flip with unchanged counters waited for the
+								// 1 Hz fallback instead of applying at once.
+								next.suppression.audioShareWantedState ?? next.suppression.audioShareWanted,
+								next.suppression.audioShareWantedSeq ?? '',
 								next.suppression.audioShareSuppressed,
 								next.suppression.audioShareDirectLive,
-								next.suppression.suppressedSourceIds.join(','),
-								Math.round(next.suppression.suppressedPeakDb),
+								(next.suppression.suppressedSourceIds ?? []).join(','),
+								next.suppression.suppressedPeakDb == null ? '' : Math.round(next.suppression.suppressedPeakDb),
+								next.suppression.suppressedEpisodePeakDb == null ? '' : Math.round(next.suppression.suppressedEpisodePeakDb),
+								next.suppression.audioShareProofShareable ?? '',
+								next.suppression.audioShareProofCode ?? '',
+								next.suppression.audioShareProofReason ?? '',
+								next.suppression.audioShareProofEvaluations ?? '',
+								next.suppression.audioShareProofBlockedEvents ?? '',
+								next.suppression.audioShareProofResumedEvents ?? '',
+								next.suppression.audioShareProofAgeMs ?? '',
+								next.suppression.audioShareProofStaleEvents ?? '',
+								next.suppression.audioShareSpawnAttempts ?? '',
+								next.suppression.audioShareSpawnFailures ?? '',
+								next.suppression.audioShareProofGeneration ?? '',
+								next.suppression.audioShareProofDiscardedEvents ?? '',
+								next.suppression.audioShareNotEvaluatedAgeMs ?? '',
+						next.suppression.suppressionAgeMs ?? '',
+						next.suppression.audioShareNotEvaluatedExpiries ?? '',
+								next.suppression.audioShareNotEvaluatedEpisodes ?? '',
+								next.suppression.engineGeneration ?? '',
+								next.suppression.suppressionVerdict ?? '',
+								next.suppression.suppressionReason ?? '',
+								next.suppression.suppressedRoutes ?? '',
+								next.suppression.suppressionGeneration ?? '',
+								next.suppression.suppressionReportSeq ?? '',
+								next.suppression.suppressionStartedEvents ?? '',
+								next.suppression.suppressionReleasedEvents ?? '',
+								next.suppression.suppressionUnprovenEvents ?? '',
+						next.suppression.overlapExcluded ?? '',
+						next.suppression.overlapExcludedStartedEvents ?? '',
+						next.suppression.overlapExcludedReleasedEvents ?? '',
+						next.suppression.retiringCaptureCount ?? '',
+						next.suppression.retiringCaptureSource ?? '',
+						(next.suppression.retiringNoSendSources ?? []).join(','),
+						next.suppression.retiringExpiryEvents ?? '',
+						next.suppression.retiringDiscardedEvents ?? '',
+								next.suppression.suppressionStaleReportsDiscarded ?? '',
+								next.suppression.suppressionStale ?? '',
+								// Report-age expiry must apply at once even
+								// if the stale flag is absent/wrong.
+								studioSuppressionReportExpired(next.suppression) ? 'report-expired' : '',
+								next.suppression.suppressionIncompleteReportsDiscarded ?? '',
+								next.suppression.audioShareCaptureLive ?? '',
+								next.suppression.audioShareCaptureStopping ?? '',
+								next.suppression.audioShareProofStopEvents ?? '',
+								next.suppression.audioShareProofEpisode ?? '',
+								next.suppression.shareDirectPcmDroppedEvents ?? '',
+								next.suppression.discordSharePcmDroppedEvents ?? '',
 							].join(','),
 				].join('|');
 				const now = Date.now();
@@ -917,11 +1218,46 @@ function StudioMixerPanel() {
 					lastStatusKey = key;
 					lastStatusAt = now;
 					setStatus(next);
+					setStatusReceivedAtMs(now);
 				}
-			} catch {
-				if (!cancelled && lastStatusKey !== 'null') { lastStatusKey = 'null'; setStatus(null); }
+				if (now - lastPollStateAt >= 1000) {
+					lastPollStateAt = now;
+					setStatusPoll((prev) => ({
+						...prev,
+						status: 'ok',
+						attempts: counters.attempts,
+						absentChecks: counters.absentChecks,
+						discardedLate: counters.discardedLate,
+						lastOkAtMs: now,
+						lastError: null,
+					}));
+				}
+			} catch (error) {
+				window.clearTimeout(deadline);
+				if (cancelled || generation !== counters.pollGeneration) {
+					counters.discardedLate += 1;
+					setStatusPoll((prev) => ({
+						...prev,
+						attempts: counters.attempts,
+						absentChecks: counters.absentChecks,
+						discardedLate: counters.discardedLate,
+					}));
+					return;
+				}
+				// Keep the last snapshot as expiring evidence;
+				// clearing it made the proof chip vanish instead
+				// of reading 不明/古い報告 with the failure named.
+				setStatusPoll((prev) => ({
+					...prev,
+					status: 'failed',
+					attempts: counters.attempts,
+					absentChecks: counters.absentChecks,
+					discardedLate: counters.discardedLate,
+					failures: prev.failures + 1,
+					lastError: error instanceof Error ? error.message : String(error),
+				}));
 			} finally {
-				pollInFlight = false;
+				if (generation === counters.pollGeneration) counters.pollInFlight = false;
 			}
 		};
 		void poll();
@@ -1088,6 +1424,118 @@ function StudioMixerPanel() {
 		if (profile != null) setStudioMonitorWanted(monitorWanted);
 	}, [profile, monitorWanted]);
 	const suppression = status?.suppression ?? null;
+	// Age of the displayed snapshot since the renderer
+	// received it: added to the report age inside it so the
+	// proof/suppression chips expire on deadline even when
+	// the poll hangs or the panel was hidden.
+	// A future receipt time is clock skew, not a fresh 0 ms
+	// snapshot: Math.max(0, ...) froze the chip at 証明済み
+	// until the wall clock caught up.
+	// Held age on the monotonic receipt clock: wall steps
+	// froze the chip fresh (step back) or expired it early
+	// (step forward); freshness is a duration, not a date.
+	const suppressionSnapshotAgeMs =
+		statusReceivedMonoMs == null || statusReceivedMonoMs > performance.now()
+			? Number.POSITIVE_INFINITY
+			: performance.now() - statusReceivedMonoMs;
+	const suppressionReportExpired = studioSuppressionReportExpired(
+		suppression,
+		suppressionSnapshotAgeMs,
+	);
+	// Proven/structural suppression with an unmeasured report
+	// age is unproven on the chip face too, not only in the
+	// settings line (formatStudioSuppression).
+	const suppressionAgeUnmeasured =
+		suppression != null &&
+		studioSuppressionReportAgeMs(suppression, suppressionSnapshotAgeMs) == null;
+	// Verdict judged against its own evidence (shared with
+	// the settings line): a signal-proven/structural/none
+	// word contradicting its ids/routes/peak/direct flags,
+	// or carried by a stale/age-unmeasured report, is
+	// unproven on the chip face and in the warning alike.
+	// The old check trusted the word whenever the report
+	// was fresh, so a contradictory tuple read 抑止中.
+	const suppressionVerdictState = studioSuppressionVerdictState(
+		suppression,
+		suppressionSnapshotAgeMs,
+	);
+	const suppressionUnproven = suppression != null && suppressionVerdictState.unproven;
+	// Wanted is the main single snapshot (suppression.audioShareWanted:
+	// designated + enabled + live surface); no local enabled fallback.
+	// Single-owner not-evaluated deadline (shared with the
+	// settings diagnostics surface): a wanted share the
+	// engine never evaluates expires by name instead of
+	// reading 未評価 forever with no warning.
+	const notEvaluatedPending = observeStudioAudioShareNotEvaluated(
+		suppression,
+		performance.now(),
+		// Monotonic snapshot receipt orders this surface
+		// against the settings diagnostics poll: a held
+		// snapshot must not end/restart the episode a
+		// fresher read owns, and wall steps cannot move
+		// the deadline.
+		statusReceivedMonoMs,
+	);
+	// Re-render exactly when the displayed snapshot crosses
+	// its earliest deadline — proof age (1000 ms), report age
+	// (2500 ms), or held age alone when the inner ages are
+	// unmeasured — even if no poll ever settles again. The
+	// old tick only scheduled the report window, so a hung
+	// poll kept 証明済み on screen past the proof deadline,
+	// and never ticked at all for an unmeasured report age.
+	// Crossing the report window is also counted once per
+	// snapshot (staleSnapshots) as counter evidence.
+	useEffect(() => {
+		if (suppression == null || statusReceivedMonoMs == null) {
+			// No snapshot to expire, but a running not-evaluated
+			// episode still crosses its deadline on this surface:
+			// without a tick the named timeout waited for the
+			// next poll/render that might never come.
+			const deadlineAtMs = notEvaluatedPending.deadlineAtMs;
+			if (deadlineAtMs == null || deadlineAtMs <= performance.now()) return;
+			const timer = window.setTimeout(
+				() => setChipExpiryTick((value) => value + 1),
+				Math.max(0, deadlineAtMs - performance.now()) + 1,
+			);
+			return () => window.clearTimeout(timer);
+		}
+		const nowMs = performance.now();
+		const deadlines: Array<number> = [
+			statusReceivedMonoMs + STUDIO_SUPPRESSION_REPORT_FRESH_MS,
+		];
+		const reportAgeMs = studioSuppressionReportAgeMs(suppression, 0);
+		if (reportAgeMs != null && Number.isFinite(reportAgeMs)) {
+			deadlines.push(
+				statusReceivedMonoMs + (STUDIO_SUPPRESSION_REPORT_FRESH_MS - reportAgeMs),
+			);
+		}
+		const proofAgeMs = studioAudioShareProofAgeMs(suppression, 0);
+		if (proofAgeMs != null && Number.isFinite(proofAgeMs)) {
+			deadlines.push(statusReceivedMonoMs + (STUDIO_SHARE_PROOF_MAX_AGE_MS - proofAgeMs));
+		}
+		if (notEvaluatedPending.deadlineAtMs != null) {
+			deadlines.push(notEvaluatedPending.deadlineAtMs);
+		}
+		const nextDeadlineMs = Math.min(...deadlines.filter((at) => at >= nowMs));
+		if (!Number.isFinite(nextDeadlineMs)) return;
+		const timer = window.setTimeout(
+			() => {
+				const counters = statusPollCountersRef.current;
+				if (
+					performance.now() - statusReceivedMonoMs > STUDIO_SUPPRESSION_REPORT_FRESH_MS &&
+					counters.staleCountedForReceivedAtMs !== statusReceivedMonoMs
+				) {
+					counters.staleCountedForReceivedAtMs = statusReceivedMonoMs;
+					setStatusPoll((prev) => ({...prev, staleSnapshots: prev.staleSnapshots + 1}));
+				}
+				setChipExpiryTick((value) => value + 1);
+			},
+			nextDeadlineMs - nowMs + 1,
+		);
+		return () => window.clearTimeout(timer);
+		// chipExpiryTick re-arms the next deadline after the
+		// earliest one fires (proof -> report -> held age).
+	}, [suppression, statusReceivedMonoMs, chipExpiryTick, notEvaluatedPending.deadlineAtMs]);
 	const suppressedNames = (suppression?.suppressedSourceIds ?? []).map(
 		(id) => profile?.sources.find((source) => source.id === id)?.name ?? id,
 	);
@@ -1117,10 +1565,67 @@ function StudioMixerPanel() {
 						: 'Monitor停滞: 再生コンテキスト／レンダリングが止まっています。',
 				]
 			: []),
-		...(suppression?.screenShareDirect &&
-		suppression.audioShareWanted &&
-		!suppression.audioShareSuppressed
-			? ['抑止未証明: 画面共有直接音声と音声共有が二重化している可能性があります。']
+		...((suppressionUnproven &&
+			suppression != null &&
+			(suppression.screenShareDirect ||
+				suppression.audioShareDirectLive ||
+				suppression.audioShareSuppressed ||
+				(suppression.suppressedSourceIds?.length ?? 0) > 0)) &&
+		suppression != null &&
+		(suppression.screenShareDirect || suppression.audioShareWanted || suppression.audioShareDirectLive)
+			? [
+					`抑止未証明: 直接音声とミキサー経路が二重化している可能性があります（${suppressionReportExpired ? '報告が古い（期限切れ）' : `${suppressionVerdictState.verdict}・${suppression.suppressionReason ?? '理由不明'}`}）。`,
+				]
+			: []),
+		// Overlap-unproven exclusion: separation from the
+		// direct track is unproven, so the additional input
+		// is stopped (excluded from Master) with the reason
+		// and counters named; it returns automatically when
+		// separation is proven.
+		...(suppression?.overlapExcluded === true
+			? [
+					`重なり未証明のため追加入力を停止中（direct-overlap-unproven-excluded）: 直接音声と分離を証明できないためMasterから除外しています。証明でき次第自動で戻ります。開始${suppression.overlapExcludedStartedEvents ?? '不明'}回・解除${suppression.overlapExcludedReleasedEvents ?? '不明'}回`,
+				]
+			: []),
+		// Retiring capture: replacement withheld behind an
+		// unproven join = named no-send for that source.
+		...((suppression?.retiringNoSendSources?.length ?? 0) > 0
+			? [
+					`キャプチャ停止未証明のため無送信中（${suppression?.retiringNoSendSources?.join('・')}）: 旧キャプチャの終了（join）が証明できるまで代替を開始しません。source ${suppression?.retiringCaptureSource ?? '不明'}・retiring ${suppression?.retiringCaptureCount ?? '不明'}件・reaped ${suppression?.retiringCaptureReapedEvents ?? '不明'}回・pending ${suppression?.retiringCapturePendingMs == null ? '不明' : `${Math.round(suppression.retiringCapturePendingMs / 1000)}秒`}・満了 ${suppression?.retiringExpiryEvents ?? '不明'}回・旧世代イベント破棄 ${suppression?.retiringDiscardedEvents ?? '不明'}件`,
+				]
+			: []),
+		// Separation-proof owner blocked the direct share
+		// (explicit playback / designated became the default
+		// output / unprovable): named stopped state, no
+		// attenuated resend of own playback. The helper warns
+		// on the blocked verdict itself — a missing reason or
+		// missing counters no longer hides the stop, and absent
+		// counters read 不明 instead of a fabricated 0.
+		...(() => {
+			const proofWarning = studioAudioShareProofWarning(
+				suppression,
+				suppressionSnapshotAgeMs,
+				notEvaluatedPending,
+			);
+			return proofWarning != null ? [proofWarning] : [];
+		})(),
+		// Poll-hop failure while a share is wanted: named with
+		// counters, distinct from the proof verdict itself.
+		...((suppression?.audioShareWantedState === 'wanted' ||
+			(suppression?.audioShareWantedState == null && suppression?.audioShareWanted === true) ||
+			notEvaluatedPending.wantedState === 'wanted') &&
+		statusPoll.status !== 'ok' &&
+		statusPoll.status !== 'pending' &&
+		studioAudioShareProofVerdict(suppression, suppressionSnapshotAgeMs, notEvaluatedPending.ageMs) !== 'blocked'
+			? [
+					`分離証明未証明: エンジン状態取得${
+						statusPoll.status === 'timeout'
+							? '期限満了（engine-status-timeout）'
+							: statusPoll.status === 'absent-bridge'
+								? '不可（ブリッジ不在）'
+								: `失敗（${statusPoll.lastError ?? '理由不明'}）`
+					}・試行${statusPoll.attempts}回・失敗${statusPoll.failures}回・期限満了${statusPoll.timeouts}回・遅延破棄${statusPoll.discardedLate}回・ブリッジ不在確認${statusPoll.absentChecks}回・古いスナップショット${statusPoll.staleSnapshots}回`,
+				]
 			: []),
 		...(error != null ? [error] : []),
 		...problems,
@@ -1182,7 +1687,8 @@ function StudioMixerPanel() {
 			<header className={styles.header} data-flx="voice.mixer.header">
 				{profile != null && (() => {
 					const designated = parseAudioShareOutput(profile.settings.audioShareOutput);
-					const active = audioShareIsActive(profile.settings);
+					const designatedShareability = audioShareOutputShareability(designated, audioShareContext);
+					const active = audioShareIsActive(profile.settings, audioShareContext);
 					return (
 						<>
 							<ToggleButton
@@ -1201,9 +1707,9 @@ function StudioMixerPanel() {
 								title={
 									designated == null
 										? '音声共有: クリックで共有するアウトプットを指定してください（画面共有・画面なし）'
-										: isAudioShareOutputShareable(designated)
+										: designatedShareability.shareable
 											? `音声共有を開始／停止: ${designated.name} を画面共有（画面なし）で直接共有（ルーティング・マスター・PTT経由なし）`
-											: `音声共有: 保存済みの指定（${designated.name}）は共有できません（未指定扱い）: ${AUDIO_SHARE_RENDER_LOOPBACK_REASON}`
+											: `音声共有: 指定（${designated.name}）は共有できません（未指定扱い）: ${designatedShareability.reason}`
 								}
 								onClick={() => {
 									// No designation: never arm enabled, or a
@@ -1211,7 +1717,7 @@ function StudioMixerPanel() {
 									// without an explicit start (picker parity).
 									// Guide to the designation select instead of
 									// doing nothing: focus it and open its list.
-									if (!active && !isAudioShareOutputShareable(designated)) {
+									if (!active && !designatedShareability.shareable) {
 										const select = panelRef.current?.querySelector<HTMLSelectElement>(
 											'[data-flx="voice.mixer.audio-share-output"]',
 										);
@@ -1238,8 +1744,16 @@ function StudioMixerPanel() {
 									edit((draft) => {
 										// Selecting from undesignated never
 										// starts sharing by itself, even if a
-										// legacy profile left enabled armed.
-										if (!isAudioShareOutputShareable(parseAudioShareOutput(draft.settings.audioShareOutput))) {
+										// legacy profile left enabled armed; selecting an
+										// unproven output device likewise stops instead of
+										// arming a share that cannot separate own playback.
+										if (
+											!isAudioShareOutputShareable(
+												parseAudioShareOutput(draft.settings.audioShareOutput),
+												audioShareContext,
+											) ||
+											!isAudioShareOutputShareable(selection, audioShareContext)
+										) {
 											draft.settings.audioShareEnabled = false;
 										}
 										draft.settings.audioShareOutput = selection;
@@ -1253,26 +1767,87 @@ function StudioMixerPanel() {
 				    state both ways (not Master OUT send, not the
 				    audio-share designated output above). */}
 				<PlaybackOutputSelect className={clsx(styles.select, styles.audioShareOutputSelect)} />
-				{suppression?.screenShareDirect &&
-					(suppression.audioShareSuppressed || suppressedNames.length > 0) && (
+				{suppression != null &&
+					(suppression.audioShareSuppressed ||
+					suppressedNames.length > 0 ||
+					(suppressionUnproven &&
+						(suppression.screenShareDirect || suppression.audioShareDirectLive)) ||
+					(suppression?.suppressionVerdict != null && suppression.suppressionVerdict !== 'none')) && (
 						<span
 							className={styles.engineStatus}
 							role="status"
-							title={
-								suppression.suppressedPeakDb > -120
-									? `抑止中の実信号ピーク ${suppression.suppressedPeakDb.toFixed(1)}dB（除外を実測）`
-									: '抑止対象は現在無音（構造的抑止のみ）'
-							}
+							title={[
+								`判定 ${suppression.suppressionVerdict ?? '不明'}${suppression.suppressionReason ? `（${suppression.suppressionReason}）` : ''}`,
+								// Episode peak is the signal proof; the window
+								// peak resets every second and reading it as
+								// 現在無音 contradicted a signal-proven verdict.
+								// Absent peak is 不明, not measured silence.
+								suppression.suppressedEpisodePeakDb == null &&
+								suppression.suppressedPeakDb == null
+									? '抑止ピーク 不明（未測定）'
+									: (suppression.suppressedEpisodePeakDb ?? -120) > -120
+										? `抑止中の実信号ピーク（エピソード） ${(suppression.suppressedEpisodePeakDb as number).toFixed(1)}dB（除外を実測）・直近 ${suppression.suppressedPeakDb == null ? '不明' : `${suppression.suppressedPeakDb.toFixed(1)}dB`}`
+										: '抑止対象は無音（構造的抑止のみ）',
+								`経路 ${suppression.suppressedRoutes ?? '不明'}・世代 ${suppression.suppressionGeneration ?? '不明'}・報告 ${suppression.suppressionReportSeq ?? '不明'}`,
+								`開始 ${suppression.suppressionStartedEvents ?? '不明'}回・解除 ${suppression.suppressionReleasedEvents ?? '不明'}回・未証明 ${suppression.suppressionUnprovenEvents ?? '不明'}回・重なり除外 ${suppression.overlapExcluded == null ? '不明' : suppression.overlapExcluded ? '停止中' : '解除'}（開始${suppression.overlapExcludedStartedEvents ?? '不明'}回・解除${suppression.overlapExcludedReleasedEvents ?? '不明'}回）・古い報告破棄 ${suppression.suppressionStaleReportsDiscarded ?? '不明'}回・不完全報告破棄 ${suppression.suppressionIncompleteReportsDiscarded ?? '不明'}回`,
+								`共有キャプチャ ${suppression.audioShareCaptureLive == null ? '不明' : suppression.audioShareCaptureLive ? (suppression.audioShareCaptureStopping === true ? '停止中（未完了）' : '稼働') : '停止済み'}・証明喪失停止 ${suppression.audioShareProofStopEvents ?? '不明'}回・証明世代 ${suppression.audioShareProofEpisode ?? '不明'}・直接PCM破棄 ${suppression.shareDirectPcmDroppedEvents ?? '不明'}・Discord共有PCM破棄 ${suppression.discordSharePcmDroppedEvents ?? '不明'}`,
+								(() => {
+									const ageMs = studioSuppressionReportAgeMs(
+										suppression,
+										suppressionSnapshotAgeMs,
+									);
+									return ageMs == null || !Number.isFinite(ageMs)
+										? '報告鮮度 不明'
+										: `報告鮮度 ${Math.round(ageMs)}ms${suppressionReportExpired ? '（古い・期限切れ）' : ''}`;
+								})(),
+							].join('／')}
+							aria-label={`画面共有抑止 ${suppressionUnproven ? `未証明（${suppressionReportExpired ? '古い報告・期限切れ' : '鮮度未測定'}）` : (suppression.suppressionVerdict ?? '判定不明')}・世代 ${suppression.suppressionGeneration ?? '不明'}・報告 ${suppression.suppressionReportSeq ?? '不明'}`}
+							tabIndex={0}
 							data-flx="voice.mixer.suppression-status"
 						>
-							抑止中:
-							{suppression.audioShareSuppressed ? ' 音声共有' : ''}
+							{suppression.suppressionVerdict === 'unproven' || suppressionUnproven
+								? suppressionReportExpired
+									? '抑止未証明（古い報告）'
+									: suppressionAgeUnmeasured
+										? '抑止未証明（鮮度未測定）'
+										: '抑止未証明'
+								: '抑止中'}
+							{suppression.audioShareSuppressed ? ': 音声共有' : ''}
 							{suppressedNames.length > 0 ? ` ${suppressedNames.join('・')}` : ''}
-							（画面共有直接音声優先）
+							（{suppression.screenShareDirect ? '画面共有直接音声優先' : '直接音声優先'}・
+							{suppressionUnproven
+								? `unproven・最終判定 ${suppression.suppressionVerdict ?? '判定不明'}`
+								: (suppression.suppressionVerdict ?? '判定不明')}）
 						</span>
 					)}
-				<span className={styles.engineStatus} role="status" aria-label={status?.running ? 'エンジン稼働中' : 'エンジン停止中'} title={status?.running ? 'エンジン稼働中' : 'エンジン停止中'} data-flx="voice.mixer.engine-status">
-					{status?.running ? '●' : '○'}
+				{/* Separation-proof state is readable in normal
+				    operation (証明済み included), not only inside a
+				    blocked warning: the chip carries the verdict and
+				    its title the generation/discard/evaluation
+				    counters. Proven state never raises the warning
+				    badge; full diagnostics live in 設定＞スタジオ＞
+				    音声ブリッジ診断. */}
+				{studioAudioShareProofChipVisible(
+					suppression,
+					suppressionSnapshotAgeMs,
+					notEvaluatedPending,
+				) && (
+					<span
+						className={styles.engineStatus}
+						role="status"
+						tabIndex={0}
+						title={`${formatStudioAudioShareProof(suppression, suppressionSnapshotAgeMs, notEvaluatedPending)}／エンジン状態取得 ${statusPoll.status}・試行${statusPoll.attempts}回・失敗${statusPoll.failures}回・期限満了${statusPoll.timeouts}回・遅延破棄${statusPoll.discardedLate}回・ブリッジ不在確認${statusPoll.absentChecks}回・古いスナップショット${statusPoll.staleSnapshots}回`}
+						aria-label={`${formatStudioAudioShareProof(suppression, suppressionSnapshotAgeMs, notEvaluatedPending)}。エンジン状態取得 ${statusPoll.status}、試行${statusPoll.attempts}回、失敗${statusPoll.failures}回、期限満了${statusPoll.timeouts}回、遅延破棄${statusPoll.discardedLate}回、古いスナップショット${statusPoll.staleSnapshots}回`}
+						data-flx="voice.mixer.audio-share-proof-status"
+					>
+						{studioAudioShareProofChipText(suppression, suppressionSnapshotAgeMs, notEvaluatedPending)}
+					</span>
+				)}
+				{/* The engine dot is a freshness claim too: a
+				    frozen 'ok' poll (panel hidden, hung IPC)
+				    kept ● lit on an ancient snapshot. */}
+				<span className={styles.engineStatus} role="status" aria-label={status?.running && statusPoll.status === 'ok' && suppressionSnapshotAgeMs <= STUDIO_SUPPRESSION_REPORT_FRESH_MS ? 'エンジン稼働中' : statusPoll.status === 'pending' ? 'エンジン状態未取得' : 'エンジン状態不明（取得失敗・期限切れ）'} title={status?.running && statusPoll.status === 'ok' && suppressionSnapshotAgeMs <= STUDIO_SUPPRESSION_REPORT_FRESH_MS ? 'エンジン稼働中' : `エンジン状態不明（取得 ${statusPoll.status}・古いスナップショット${statusPoll.staleSnapshots}回）`} data-flx="voice.mixer.engine-status">
+					{status?.running && statusPoll.status === 'ok' && suppressionSnapshotAgeMs <= STUDIO_SUPPRESSION_REPORT_FRESH_MS ? '●' : '○'}
 				</span>
 				<span
 					className={clsx(styles.saveState, saveState === 'error' && styles.saveStateError)}
