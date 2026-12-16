@@ -9,6 +9,7 @@ import * as SoundCommands from '@app/features/ui/commands/SoundCommands';
 import {getElectronAPI} from '@app/features/ui/utils/NativeUtils';
 import * as VoiceSettingsCommands from '@app/features/voice/commands/VoiceSettingsCommands';
 import {getStreamKey} from '@app/features/voice/components/StreamKeys';
+import {isAudioSharePlaceholderVideoPublication} from '@app/features/voice/components/mixer/AudioShareOutput';
 import ScreenShareCodecNegotiation from '@app/features/voice/engine/ScreenShareCodecNegotiation';
 import {Store} from '@app/features/voice/engine/Store';
 import {
@@ -278,9 +279,15 @@ class VoiceEngineV2AppScreenShareExecutionAdapter extends Store {
 		this.lifecycle.queueStopRequest(options);
 	}
 
+	/** Real screen-share video present; the audio share's
+	 * black placeholder alone never counts. */
+	private hasRealScreenShareVideo(participant: LocalParticipant): boolean {
+		return getLocalScreenShareVideoPublications(participant).length > 0;
+	}
+
 	async applyPendingScreenShareRequestsInternal(room: Room | null, participant: LocalParticipant): Promise<void> {
 		await this.lifecycle.drainQueuedRequests({
-			isScreenShareEnabled: () => participant.isScreenShareEnabled,
+			isScreenShareEnabled: () => this.hasRealScreenShareVideo(participant),
 			applyStop: (request) => this.setScreenShareEnabled(room, false, request),
 		});
 	}
@@ -341,10 +348,10 @@ class VoiceEngineV2AppScreenShareExecutionAdapter extends Store {
 
 	prepareScreenShareReconnect(room: Room | null): ScreenShareReconnectSnapshot | null {
 		const participant = room?.localParticipant;
-		if (!participant?.isScreenShareEnabled) {
+		if (!participant || !this.hasRealScreenShareVideo(participant)) {
 			return null;
 		}
-		const screenSharePublication = participant.getTrackPublication(Track.Source.ScreenShare);
+		const screenSharePublication = getLocalScreenShareVideoPublications(participant)[0];
 		const videoTrack = screenSharePublication?.videoTrack?.mediaStreamTrack;
 		if (!videoTrack || videoTrack.readyState === 'ended') {
 			return null;
@@ -772,6 +779,11 @@ class VoiceEngineV2AppScreenShareExecutionAdapter extends Store {
 	}
 
 	handleLocalScreenShareTrackUnpublished(room: Room, playSound: boolean, publication?: LocalTrackPublication): void {
+		// The audio share's black placeholder ending is not a
+		// real share ending: no stop sound, no capture
+		// cleanup, no stream-state teardown here (the binder
+		// still syncs self_stream from the publication event).
+		if (isAudioSharePlaceholderVideoPublication(publication)) return;
 		recordScreenShareStopped(this.isScreenSharePending ? 'user' : 'server-unpublish');
 		this.clearScreenShareKeepAliveSinkInternal();
 		this.cleanupActiveScreenShareEndListenerInternal();
@@ -860,7 +872,7 @@ class VoiceEngineV2AppScreenShareExecutionAdapter extends Store {
 		linuxRule?: NonNullable<NativeAudioStartOptions['linuxRule']>,
 	): Promise<boolean> {
 		const participant = room?.localParticipant;
-		if (!participant?.isScreenShareEnabled) return false;
+		if (!participant || !this.hasRealScreenShareVideo(participant)) return false;
 		if (!linuxRule) return false;
 		const reconfigured = await reconfigureLinuxNativeAudioRouting(linuxRule);
 		if (reconfigured !== 'unsupported') {
@@ -892,7 +904,7 @@ class VoiceEngineV2AppScreenShareExecutionAdapter extends Store {
 
 	async ensureWindowScreenShareAudioPublication(room: Room | null, sourceId: string): Promise<boolean> {
 		const participant = room?.localParticipant;
-		if (!participant?.isScreenShareEnabled) return false;
+		if (!participant || !this.hasRealScreenShareVideo(participant)) return false;
 		const targetPid = await getElectronAPI()
 			?.nativeAudio?.resolveAudioRootPidForSource(sourceId)
 			.catch((error) => {
@@ -926,7 +938,7 @@ class VoiceEngineV2AppScreenShareExecutionAdapter extends Store {
 
 	async ensureDeviceScreenShareMicPublication(room: Room | null, audioDeviceId: string): Promise<boolean> {
 		const participant = room?.localParticipant;
-		if (!participant?.isScreenShareEnabled) return false;
+		if (!participant || !this.hasRealScreenShareVideo(participant)) return false;
 		await ensureNativeMicrophonePermissionForDeviceShare('replace');
 		const micTrack = await createLocalAudioTrack({
 			deviceId: audioDeviceId && audioDeviceId !== 'default' ? audioDeviceId : undefined,
@@ -992,7 +1004,7 @@ class VoiceEngineV2AppScreenShareExecutionAdapter extends Store {
 					enabled &&
 					this.screenShareTrackingHolds === 0 &&
 					generation === this.screenShareTrackingGeneration &&
-					room?.localParticipant?.isScreenShareEnabled !== true
+					(room?.localParticipant == null || !this.hasRealScreenShareVideo(room.localParticipant))
 				) {
 					this.endScreenShareTracking();
 				}
@@ -1142,8 +1154,8 @@ class VoiceEngineV2AppScreenShareExecutionAdapter extends Store {
 	): Promise<boolean> {
 		assert.ok(options === undefined || typeof options === 'object');
 		const participant = room?.localParticipant;
-		if (!participant?.isScreenShareEnabled) return false;
-		const screenSharePublication = participant.getTrackPublication(Track.Source.ScreenShare);
+		if (!participant || !this.hasRealScreenShareVideo(participant)) return false;
+		const screenSharePublication = getLocalScreenShareVideoPublications(participant)[0];
 		const screenShareTrack = screenSharePublication?.videoTrack as LocalVideoTrack | undefined;
 		if (!screenShareTrack) {
 			logger.warn('No active screen share track to update');
