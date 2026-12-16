@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 const {execFile} = require('node:child_process');
+const {createHash} = require('node:crypto');
 const {readFileSync} = require('node:fs');
 const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
 const {promisify} = require('node:util');
 const execFileAsync = promisify(execFile);
-const {verifyPackagedAppDir, verifyStudioEngineBinary} = require('./scripts/package-verify.cjs');
+const {verifyPackagedAppDir, verifyRendererDirectory, verifyStudioEngineBinary} = require('./scripts/package-verify.cjs');
 // Stable-only portable build (2026-12-14): canary/development channels,
 // their icons, entitlements and provisioning profile were removed.
 const buildChannel = process.env.BUILD_CHANNEL || 'stable';
@@ -55,6 +56,11 @@ if (allowStockLinuxElectron && customLinuxElectron) {
 	);
 }
 const verifiedLinuxElectronArtifacts = new Map();
+// Renderer + shell source proofs per platform/arch, recorded
+// in beforePack and held against the packaged trees in
+// afterPack: the shipped trees must be the proven source trees
+// minus the source maps electron-builder strips, byte for byte.
+const rendererSourceProofs = new Map();
 const productName = channel.productName;
 const linuxOptDirName = channel.linuxOptDirName;
 const installedProductName = isLinuxBuild ? linuxOptDirName : productName;
@@ -97,7 +103,16 @@ const metadataName = isLinuxBuild ? linuxPackageName : packageName;
 if (process.env.VERSION && !process.env.BUILD_VERSION) {
 	throw new Error('The desktop packaging no longer reads VERSION. Set BUILD_VERSION instead.');
 }
-const shellVersion = process.env.BUILD_VERSION || readBundledRendererVersion();
+// A development shell (BUILD_VERSION=dev, renderer stamped
+// "dev") keeps the source package.json version: "dev" is not a
+// package version electron-builder can stamp, and the packaged
+// shell proof expects 0.0.0 beside a dev renderer.
+const shellVersion =
+	process.env.BUILD_VERSION && process.env.BUILD_VERSION !== 'dev'
+		? process.env.BUILD_VERSION
+		: process.env.BUILD_VERSION
+			? null
+			: readBundledRendererVersion();
 const supportedTargetArchs = ['x64', 'arm64'];
 const supportedMacTargetArchs = [...supportedTargetArchs, 'universal'];
 const electronArch = process.env.ELECTRON_ARCH;
@@ -840,16 +855,162 @@ async function verifyStockLinuxElectronMajor(context) {
 }
 
 async function beforePack(context) {
+	// Prove the renderer SOURCE (dist/renderer) before
+	// electron-builder copies it, anchored to BUILD_VERSION
+	// (or "dev" without it): a direct electron-builder run on
+	// a stale/web dist fails here by name instead of packaging
+	// first and relying on afterPack alone. afterPack then
+	// re-proves the packaged bytes, compares their digest with
+	// this source proof, and logs both counters. The source is
+	// resolved through the packager's app directory, the same
+	// tree the files patterns package, never assumed to be the
+	// config file's directory.
+	const appDir = resolveAppDir(context);
+	const distDir = path.join(appDir, 'dist');
+	const expectedRendererVersion = process.env.BUILD_VERSION || 'dev';
+	const distStat = await fs.lstat(distDir).catch(() => null);
+	if (distStat == null || distStat.isSymbolicLink() || !distStat.isDirectory()) {
+		throw new Error(
+			`PackagedShellIncompleteError: ${distDir} is not a real directory; run the desktop build before packaging.`,
+		);
+	}
+	// An interrupted or shared-assets-only build leaves this
+	// marker (build.mjs removes it only after the final renderer
+	// proof). Packaging then would ship a shell whose main
+	// bundle is partial or absent beside a proven renderer.
+	if (await fileExists(path.join(distDir, '.build-in-progress'))) {
+		throw new Error(
+			'PackagedShellIncompleteError: dist/.build-in-progress is present, so the desktop build did not finish ' +
+				'(or only shared renderer assets were built). Run a full build before packaging.',
+		);
+	}
+	// The same shell entries the packaged proof requires
+	// (REQUIRED_SHELL_ASAR_ENTRIES minus package.json, which
+	// electron-builder rewrites): beforePack must not pass a
+	// dist/ the afterPack proof would reject, or vice versa.
+	for (const shellEntry of [
+		'build-info.json',
+		'main/index.js',
+		'main/Bootstrap.js',
+		'main/MainApp.js',
+		'preload/index.cjs',
+		'preload/legacy-harvest.cjs',
+		'preload/region-select.cjs',
+		'preload/splash.cjs',
+		'engine/AccountEngine.cjs',
+		'engine/FavoritesCopier.cjs',
+		'splash/index.html',
+		'splash/index.css',
+		'splash/symbol.svg',
+		'splash/fonts/FluxerSans-Medium.woff2',
+		'splash/fonts/FluxerSans-Regular.woff2',
+	]) {
+		if (!(await fileExists(path.join(distDir, ...shellEntry.split('/'))))) {
+			throw new Error(
+				`PackagedShellIncompleteError: dist/${shellEntry} is missing; a shared-assets renderer alone is not a packageable app. Run a full build before packaging.`,
+			);
+		}
+	}
+	let buildInfo = null;
+	try {
+		buildInfo = JSON.parse(await fs.readFile(path.join(distDir, 'build-info.json'), 'utf8'));
+	} catch {}
+	const expectedBuildVersions = expectedRendererVersion === 'dev' ? ['', 'dev'] : [expectedRendererVersion];
+	if (buildInfo == null || !expectedBuildVersions.includes(buildInfo.buildVersion) || buildInfo.buildChannel !== 'stable') {
+		throw new Error(
+			`PackagedShellVersionMismatchError: dist/build-info.json records buildVersion ${JSON.stringify(buildInfo?.buildVersion)} ` +
+				`channel ${JSON.stringify(buildInfo?.buildChannel)}, but this package is built for ${JSON.stringify(expectedRendererVersion)} (BUILD_VERSION) on stable: ` +
+				'the main bundle and renderer come from different builds.',
+		);
+	}
+	const rendererProof = verifyRendererDirectory(path.join(distDir, 'renderer'), {
+		expectedRendererVersion,
+		expectedSourceSha: buildInfo.sourceSha ?? undefined,
+	});
+	// Shell source digest over dist/ outside the renderer,
+	// with the packaged shell proof's digest definition
+	// (dist/<path>, size, sha256; source maps and the
+	// build-in-progress marker excluded, package.json not part
+	// of dist/). afterPack holds the packaged shell tree
+	// against it, so a main chunk dropped or swapped between
+	// the hooks fails by name.
+	const shellEntries = [];
+	const walkShellSource = async (dir, prefix) => {
+		for (const entry of await fs.readdir(dir, {withFileTypes: true})) {
+			const relative = prefix ? `${prefix}/${entry.name}` : entry.name;
+			if (relative === 'renderer' || relative.startsWith('renderer/')) continue;
+			if (relative === '.build-in-progress' || relative.endsWith('.map')) continue;
+			const full = path.join(dir, entry.name);
+			if (entry.isSymbolicLink()) {
+				throw new Error(
+					`PackagedShellIncompleteError: dist/${relative} is a symlink whose target could change after verification.`,
+				);
+			}
+			if (entry.isDirectory()) {
+				await walkShellSource(full, relative);
+			} else if (entry.isFile()) {
+				if ((await fs.lstat(full)).nlink > 1) {
+					throw new Error(
+						`PackagedShellIncompleteError: dist/${relative} is a hardlink whose other link could change the proven bytes.`,
+					);
+				}
+				shellEntries.push(relative);
+			} else {
+				throw new Error(`PackagedShellIncompleteError: dist/${relative} is not a regular file or directory.`);
+			}
+		}
+	};
+	await walkShellSource(distDir, '');
+	const shellDigest = createHash('sha256');
+	for (const relative of shellEntries.sort()) {
+		const content = await fs.readFile(path.join(distDir, ...relative.split('/')));
+		if (content.length === 0) {
+			throw new Error(`PackagedShellIncompleteError: dist/${relative} is empty; run a full build before packaging.`);
+		}
+		shellDigest.update(
+			`dist/${relative}\0${content.length}\0${createHash('sha256').update(content).digest('hex')}\0`,
+		);
+	}
+	const shellDigestWithoutPackageJson = shellDigest.digest('hex');
+	const proofKey = `${context.electronPlatformName}/${normalizeArch(context.arch)}/${context.appOutDir ?? ''}`;
+	rendererSourceProofs.set(proofKey, {
+		renderer: rendererProof,
+		shellDigestWithoutPackageJson,
+		shellFileCount: shellEntries.length,
+		engineDigest: null,
+	});
+	console.log(
+		`Verified renderer source ${rendererProof.version} ` +
+			`(${rendererProof.fileCount} files, ${rendererProof.verifiedAssetCount} sha256-verified assets, ` +
+			`${rendererProof.entryScripts.length} entry scripts, ${rendererProof.linkedAssets.length} linked assets, ` +
+			`${rendererProof.cssReferenceCount} CSS references, ` +
+			`digest ${rendererProof.digest.slice(0, 12)}, shell digest ${shellDigestWithoutPackageJson.slice(0, 12)} ` +
+			`(${shellEntries.length} shell files); no sw.js).`,
+	);
 	if (!allowMissingStudioEngine) {
-		verifyStudioEngineBinary(
-			path.join(
-				studioEngineDistBinDir,
-				context.electronPlatformName === 'win32' ? 'studio-engine.exe' : 'studio-engine',
-			),
-			{
-				platform: context.electronPlatformName,
-				arch: normalizeArch(context.arch),
-			},
+		const engineSourcePath = path.join(
+			studioEngineDistBinDir,
+			context.electronPlatformName === 'win32' ? 'studio-engine.exe' : 'studio-engine',
+		);
+		const engineStat = await fs.lstat(engineSourcePath).catch(() => null);
+		if (engineStat == null || engineStat.isSymbolicLink() || !engineStat.isFile() || engineStat.nlink > 1) {
+			throw new Error(
+				`PackagedShellIncompleteError: studio engine source ${engineSourcePath} is not a regular file.`,
+			);
+		}
+		verifyStudioEngineBinary(engineSourcePath, {
+			platform: context.electronPlatformName,
+			arch: normalizeArch(context.arch),
+		});
+		// Digest-chain the engine bytes beforePack -> afterPack:
+		// arch agreement alone would ship a same-arch engine
+		// swapped between the hooks.
+		rendererSourceProofs.get(proofKey).engineDigest = createHash('sha256')
+			.update(await fs.readFile(engineSourcePath))
+			.digest('hex');
+		console.log(
+			`Verified studio engine source (${context.electronPlatformName}/${normalizeArch(context.arch)}, ` +
+				`engine digest ${rendererSourceProofs.get(proofKey).engineDigest.slice(0, 12)}).`,
 		);
 	}
 	if (linuxElectronDist && context.electronPlatformName !== 'linux') {
@@ -1232,13 +1393,67 @@ async function readAsarEntry(asarPath, entryPath) {
 
 async function verifyPackagedApp(context) {
 	// Executable + studio engine (presence and platform/arch) +
-	// Discord runtime inside the asar, in one release gate.
-	verifyPackagedAppDir(context.appOutDir, {
+	// Discord runtime inside the asar + the packaged renderer
+	// re-proven against the BUILD_VERSION anchor, in one release
+	// gate. A direct electron-builder run (no build.mjs stage)
+	// must not ship a stale/web renderer from an old dist/: the
+	// anchor is BUILD_VERSION, or "dev" without it, never the
+	// bundled renderer's own version (self-agreement proves
+	// nothing about which release it came from).
+	const sourceProof = rendererSourceProofs.get(
+		`${context.electronPlatformName}/${normalizeArch(context.arch)}/${context.appOutDir ?? ''}`,
+	);
+	const packaged = verifyPackagedAppDir(context.appOutDir, {
 		platform: context.electronPlatformName,
 		arch: normalizeArch(context.arch),
 		productFilename: context.packager.appInfo.productFilename,
 		requireEngine: !allowMissingStudioEngine,
+		expectedRendererVersion: process.env.BUILD_VERSION || 'dev',
+		expectedSourceSha: sourceProof?.renderer?.sourceSha,
 	});
+	if (sourceProof == null) {
+		throw new Error(
+			'RendererChangedAfterVerificationError: afterPack ran without a beforePack renderer source proof for ' +
+				`${context.electronPlatformName}/${normalizeArch(context.arch)}; the packaged renderer cannot be tied to a proven source tree.`,
+		);
+	}
+	// electron-builder strips dist/**/*.map and nothing else from
+	// the renderer, so the packaged digest must equal the source
+	// digest computed without source maps. A dropped dotfile, a
+	// swapped chunk or an extra file between the hooks fails by
+	// name instead of shipping a tree different from the proof.
+	if (packaged.renderer.digest !== sourceProof.renderer.digestWithoutSourceMaps) {
+		throw new Error(
+			`RendererChangedAfterVerificationError: packaged renderer digest ${packaged.renderer.digest} ` +
+				`(${packaged.renderer.fileCount} files) does not match the beforePack source proof ` +
+				`${sourceProof.renderer.digestWithoutSourceMaps} without source maps (${sourceProof.renderer.fileCount} files with them).`,
+		);
+	}
+	if (packaged.shell.digestWithoutPackageJson !== sourceProof.shellDigestWithoutPackageJson) {
+		throw new Error(
+			`RendererChangedAfterVerificationError: packaged shell digest ${packaged.shell.digestWithoutPackageJson} ` +
+				`(${packaged.shell.fileCount} files) does not match the beforePack shell source proof ` +
+				`${sourceProof.shellDigestWithoutPackageJson} (${sourceProof.shellFileCount} files).`,
+		);
+	}
+	if (sourceProof.engineDigest != null && packaged.engineDigest !== sourceProof.engineDigest) {
+		throw new Error(
+			`RendererChangedAfterVerificationError: packaged studio engine digest ${packaged.engineDigest} ` +
+				`does not match the beforePack engine source proof ${sourceProof.engineDigest}.`,
+		);
+	}
+	console.log(
+		`Verified packaged renderer ${packaged.renderer.version} in app.asar ` +
+			`(${packaged.renderer.fileCount} files, ${packaged.renderer.verifiedAssetCount} sha256-verified assets, ` +
+			`${packaged.renderer.entryScripts.length} entry scripts, ${packaged.renderer.linkedAssets.length} linked assets, ` +
+			`${packaged.renderer.cssReferenceCount} CSS references, ` +
+			`shell ${packaged.shell.packageVersion} (${packaged.shell.fileCount} shell files, ${packaged.shell.importClosureCount} imports, ` +
+			`${packaged.shell.splashReferenceCount} splash references, shell digest ${packaged.shell.digest.slice(0, 12)}), ` +
+			`tree ${packaged.treeFileCount} files/${packaged.treeSymlinkCount} symlinks/${packaged.treeBytes} bytes ` +
+			`(tree digest ${packaged.treeFileDigest.slice(0, 12)}, executable digest ${packaged.executableDigest.slice(0, 12)}, ` +
+			`engine digest ${packaged.engineDigest?.slice(0, 12) ?? 'none'}), ` +
+			`digest ${packaged.renderer.digest.slice(0, 12)}; no sw.js).`,
+	);
 }
 
 async function afterPack(context) {
