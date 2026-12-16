@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-import {describe, expect, it} from 'vitest';
-import {dynamicDisplayVisible, NUMERIC_READOUT_INTERVAL_MS, numericReadoutDue} from './DynamicDisplayVisibility';
+import {afterEach, describe, expect, it, vi} from 'vitest';
+import {
+	createDynamicDisplayRef,
+	dynamicDisplayVisible,
+	NUMERIC_READOUT_INTERVAL_MS,
+	numericReadoutDue,
+} from './DynamicDisplayVisibility';
 
 describe('dynamicDisplayVisible', () => {
 	it('runs only when document, viewport and CSS all show it', () => {
@@ -19,5 +24,109 @@ describe('numericReadoutDue (~10 fps numeric text, bars stay display-rate)', () 
 		expect(numericReadoutDue(1000, 1099)).toBe(false);
 		expect(numericReadoutDue(1000, 1100)).toBe(true);
 		expect(numericReadoutDue(1000, 5000)).toBe(true);
+	});
+});
+
+// Regression (settings mixer meter dead, 2026-12-17): the settings
+// tab renders a loading placeholder first, so a mount effect
+// binding observeDynamicDisplay(rootRef.current) saw null,
+// latched visible=false forever, and main never pushed levels to
+// the visibly-open settings mixer. The callback ref must report
+// the real visibility of an element that appears after mount.
+describe('createDynamicDisplayRef (late-appearing root)', () => {
+	afterEach(() => {
+		vi.unstubAllGlobals();
+	});
+
+	function stubDom(visibilityState: 'visible' | 'hidden' = 'visible') {
+		const listeners = new Map<string, Set<() => void>>();
+		vi.stubGlobal('document', {
+			visibilityState,
+			addEventListener: (type: string, fn: () => void) => {
+				if (!listeners.has(type)) listeners.set(type, new Set());
+				listeners.get(type)?.add(fn);
+			},
+			removeEventListener: (type: string, fn: () => void) => listeners.get(type)?.delete(fn),
+		});
+		vi.stubGlobal('window', {getComputedStyle: () => ({display: 'block', visibility: 'visible'})});
+		const intersectionCallbacks: Array<(entries: Array<{isIntersecting: boolean}>) => void> = [];
+		vi.stubGlobal(
+			'IntersectionObserver',
+			class {
+				constructor(callback: (entries: Array<{isIntersecting: boolean}>) => void) {
+					intersectionCallbacks.push(callback);
+				}
+				observe() {}
+				disconnect() {}
+			},
+		);
+		vi.stubGlobal(
+			'MutationObserver',
+			class {
+				observe() {}
+				disconnect() {}
+			},
+		);
+		return {intersectionCallbacks};
+	}
+
+	const fakeElement = (cssVisible = true) =>
+		({
+			parentElement: null,
+			checkVisibility: () => cssVisible,
+		}) as unknown as HTMLElement;
+
+	it('reports true when the root appears after an initial null', () => {
+		stubDom();
+		const seen: Array<boolean> = [];
+		const ref = createDynamicDisplayRef((visible) => seen.push(visible));
+		// No root yet: nothing reported (callers start fail-closed).
+		ref(null);
+		expect(seen).toEqual([]);
+		// Profile finished loading: the real root mounts.
+		ref(fakeElement());
+		expect(seen).toEqual([true]);
+	});
+
+	it('rebinds on element swap and reports false on unmount', () => {
+		stubDom();
+		const seen: Array<boolean> = [];
+		const ref = createDynamicDisplayRef((visible) => seen.push(visible));
+		const loadingRoot = fakeElement();
+		ref(loadingRoot);
+		expect(seen).toEqual([true]);
+		// Same element again: no rebind, no duplicate report.
+		ref(loadingRoot);
+		expect(seen).toEqual([true]);
+		// Swap loading root -> loaded root (React: null, then new).
+		ref(null);
+		ref(fakeElement());
+		expect(seen).toEqual([true, false, true]);
+		ref(null);
+		expect(seen).toEqual([true, false, true, false]);
+	});
+
+	it('still stops while actually invisible (hidden document / CSS-hidden / off-screen)', () => {
+		stubDom('hidden');
+		const seen: Array<boolean> = [];
+		const ref = createDynamicDisplayRef((visible) => seen.push(visible));
+		ref(fakeElement());
+		expect(seen).toEqual([false]);
+
+		const {intersectionCallbacks} = stubDom('visible');
+		const seen2: Array<boolean> = [];
+		const ref2 = createDynamicDisplayRef((visible) => seen2.push(visible));
+		ref2(fakeElement(false));
+		expect(seen2).toEqual([false]);
+
+		const seen3: Array<boolean> = [];
+		const ref3 = createDynamicDisplayRef((visible) => seen3.push(visible));
+		ref3(fakeElement());
+		expect(seen3).toEqual([true]);
+		// Scrolls out of the viewport: gate closes; back in: resumes.
+		intersectionCallbacks[intersectionCallbacks.length - 1]?.([{isIntersecting: false}]);
+		expect(seen3).toEqual([true, false]);
+		intersectionCallbacks[intersectionCallbacks.length - 1]?.([{isIntersecting: true}]);
+		expect(seen3).toEqual([true, false, true]);
 	});
 });
