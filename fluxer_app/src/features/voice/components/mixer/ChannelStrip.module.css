@@ -599,6 +599,10 @@ button.slot:hover {
 	position: relative;
 	display: flex;
 	flex: none;
+	/* Display-rate meter paint (transform fill, peak line,
+	   clip light) is contained: it can never invalidate layout
+	   of the strip, bank, or settings scroller around it. */
+	contain: layout paint;
 	flex-direction: column;
 	align-items: stretch;
 	padding: 0;
@@ -638,6 +642,7 @@ button.slot:hover {
 	flex: none;
 	width: 0.5625rem;
 	overflow: hidden;
+	contain: layout paint;
 	border-radius: 0.1875rem;
 	background: linear-gradient(
 		to top,
