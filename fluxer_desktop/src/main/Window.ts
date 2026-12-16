@@ -42,6 +42,7 @@ import {
 import {signalMainWindowCreated, signalMainWindowReady} from '@electron/main/ModuleBootHandoff';
 import {openExternalDeduped} from '@electron/main/OpenExternal';
 import {registerSpellcheck} from '@electron/main/Spellcheck';
+import {installStartupLifecycleDiagnostics} from '@electron/main/StartupLifecycleDiagnostics';
 import {resetStreamingPriority} from '@electron/main/StreamingPriority';
 import {getMainWindowRendererGoneAction} from '@electron/main/WindowRendererLifecycle';
 import {forwardWindowShownChanges} from '@electron/main/WindowShown';
@@ -976,6 +977,14 @@ export function createWindow(options: CreateWindowOptions = {}): BrowserWindow {
 				openWindowDevTools(mainWindow, {forceDetach: true});
 			}
 		}, 0);
+	}
+	// Proof mode also records the main-frame lifecycle from the main
+	// process: 2026.1216.54 arm64 never printed the renderer entry
+	// stage, so navigation commit / index response / chunk evaluation
+	// could not be told apart. Registered before the app load is
+	// dispatched below, so the first navigation is captured.
+	if ((process.env.FLUXER_STARTUP_PROOF_FILE ?? '') !== '') {
+		installStartupLifecycleDiagnostics(webContents, logger);
 	}
 	// Proof mode forwards the renderer console too: the startup-stage
 	// records the renderer emits are the only way to tell a stopped
