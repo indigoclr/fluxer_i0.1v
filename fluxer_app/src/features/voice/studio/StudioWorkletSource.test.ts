@@ -107,20 +107,39 @@ describe('studioRingWorkletSource', () => {
 		expect(out![STUDIO_WORKLET_FADE_IN_FRAMES]).toBe(-1);
 	});
 
-	it('reports measured standing fill and underrun frames once per second', () => {
+	it('reports standing fill, underrun and drawn proof every 100 ms', () => {
 		const {processor, posted} = createProcessor(
 			{processorName: 'test-pcm', defaultChannels: 1},
 			1,
 		);
 		feed(processor, new Array(480).fill(0.25)); // 10 ms standing
-		render(processor, 1, 48000); // 480 real + 47520 underrun frames
+		render(processor, 1, 4800); // 480 drawn + 4320 underrun frames
 		expect(posted).toHaveLength(1);
 		expect(posted[0]).toMatchObject({
 			type: 'studio-latency-stats',
 			standingMs: 0,
 			maxStandingMs: 10,
-			underrunFrames: 48000 - 480,
-			underrunFramesDelta: 48000 - 480,
+			underrunFrames: 4800 - 480,
+			underrunFramesDelta: 4800 - 480,
+			processFrames: 4800,
+			drawnFrames: 480,
+			drawnNonSilentFrames: 480,
+		});
+	});
+
+	it('unprimed ring reports drawnFrames 0 (silence is not proof)', () => {
+		const {processor, posted} = createProcessor(
+			{processorName: 'test-jitter', defaultChannels: 2},
+			2,
+			60,
+		);
+		feed(processor, new Array(960 * 2).fill(0.5)); // below prebuffer
+		render(processor, 2, 4800);
+		expect(posted).toHaveLength(1);
+		expect(posted[0]).toMatchObject({
+			processFrames: 4800,
+			drawnFrames: 0,
+			drawnNonSilentFrames: 0,
 		});
 	});
 
