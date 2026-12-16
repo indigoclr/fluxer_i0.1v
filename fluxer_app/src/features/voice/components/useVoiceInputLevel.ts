@@ -16,6 +16,32 @@ import {
 } from '@app/features/voice/engine/VoiceTrackPublicationUtils';
 import {useEffect, useState} from 'react';
 
+/** Fallback re-evaluation period when no sample interval is
+ * set (menu rAF mode): without a track there is nothing to
+ * animate, but the reason must keep being re-evaluated. */
+export const VOICE_INPUT_LEVEL_NO_TRACK_INTERVAL_MS = 250;
+
+/**
+ * Evaluate now and on an interval until stopped. Used when
+ * there is no mic track / no AudioContext: previously the
+ * hook evaluated exactly once, so a no-publication call
+ * froze the reason (and its counters) at the first verdict
+ * for the whole call — gate/room/publication changes that
+ * arrived without a track change never re-named the hop.
+ * Exported for mechanical tests.
+ */
+export function startVoiceInputLevelNoTrackEvaluation(
+	evaluate: () => void,
+	sampleIntervalMs: number | null,
+): () => void {
+	evaluate();
+	const timer = setInterval(
+		evaluate,
+		sampleIntervalMs ?? VOICE_INPUT_LEVEL_NO_TRACK_INTERVAL_MS,
+	);
+	return () => clearInterval(timer);
+}
+
 /**
  * Single owner of the local input-level measurement: the
  * device menu meter and the bottom control-bar reason both
@@ -70,14 +96,18 @@ export function useVoiceInputLevel(options?: {
 		};
 		if (!micTrack) {
 			if (trackLevel) setLevel(0);
-			evaluate(null, null);
-			return undefined;
+			return startVoiceInputLevelNoTrackEvaluation(
+				() => evaluate(null, null),
+				sampleIntervalMs,
+			);
 		}
 		const AudioContextClass = resolveAudioContextConstructor();
 		if (!AudioContextClass) {
 			if (trackLevel) setLevel(0);
-			evaluate(null, null);
-			return undefined;
+			return startVoiceInputLevelNoTrackEvaluation(
+				() => evaluate(null, null),
+				sampleIntervalMs,
+			);
 		}
 		const audioContext = new AudioContextClass();
 		const source = audioContext.createMediaStreamSource(new MediaStream([micTrack]));
