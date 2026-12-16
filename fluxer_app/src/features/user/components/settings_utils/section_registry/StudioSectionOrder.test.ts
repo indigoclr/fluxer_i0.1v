@@ -16,8 +16,30 @@ describe('studio settings section order', () => {
 			'video',
 			'studio-screen-share',
 			'studio-low-spec',
+			'studio-bridge-diagnostics',
 			'in-call-behavior',
 		]);
+	});
+
+	// Bridge diagnostics must be discoverable in normal use:
+	// registered section (sidebar/deep link), search entry and
+	// rendered content all carry the same id. Rendering alone
+	// left it with no sidebar item, no search hit and no deep
+	// link, so the counters were unreachable in practice.
+	it('bridge diagnostics are registered, searchable and rendered', () => {
+		const sections = readFileSync(new URL('./StudioSections.ts', import.meta.url), 'utf8');
+		const index = readFileSync(new URL('../search_index/StudioIndex.ts', import.meta.url), 'utf8');
+		const tab = readFileSync(
+			new URL('../../modals/tabs/StudioTab.tsx', import.meta.url),
+			'utf8',
+		);
+		expect(sections).toContain("'studio-bridge-diagnostics'");
+		expect(sections).toContain('音声ブリッジ診断');
+		expect(index).toContain("'studio-bridge-diagnostics'");
+		expect(tab).toContain('id="studio-bridge-diagnostics"');
+		// Expanded by default: a collapsed accordion does not
+		// mount its children, so the counter read never ran.
+		expect(tab).toContain('title="音声ブリッジ診断" defaultOpen');
 	});
 
 	// Deleted functions leave no dead path or search terms:
@@ -88,6 +110,49 @@ describe('studio settings section order', () => {
 		);
 		expect(tab).not.toContain('編集はミキサー。');
 		expect(tab).not.toContain('開閉・前面化はミキサーのスロットから');
+	});
+
+	// Reach: sidebar/deep-link/search navigation must open a
+	// collapsed diagnostics section (children unmount while
+	// collapsed) on desktop, mobile and in search results,
+	// with bounded retry instead of a single dropped frame.
+	it('section navigation opens collapsed sections on every surface', () => {
+		const desktop = readFileSync(
+			new URL('../../../../app/components/dialogs/components/DesktopSettingsView.tsx', import.meta.url),
+			'utf8',
+		);
+		const mobile = readFileSync(
+			new URL('../../../../app/components/dialogs/components/MobileSettingsView.tsx', import.meta.url),
+			'utf8',
+		);
+		const search = readFileSync(
+			new URL('../../../../app/components/dialogs/components/AllSettingsRenderer.tsx', import.meta.url),
+			'utf8',
+		);
+		const scrollSpy = readFileSync(new URL('../../../hooks/useScrollSpy.ts', import.meta.url), 'utf8');
+		expect(scrollSpy).toContain('fluxer:settings-open-section');
+		// Mobile/search dispatch through the shared reach owner,
+		// which carries the open event, deadline and named
+		// failure; every surface shows the failure, not only logs.
+		expect(mobile).toContain('dispatchSettingsSectionOpen');
+		expect(search).toContain('dispatchSettingsSectionOpen');
+		expect(desktop).toContain('section navigation deadline expired');
+		expect(mobile).toContain('section navigation deadline expired');
+		expect(desktop).toContain('section-reach-failure');
+		expect(mobile).toContain('section-reach-failure');
+		expect(search).toContain('section-reach-failure');
+		// Reach proof on every surface: a reachable (expanded,
+		// visibly rendered) copy, not the first duplicate.
+		expect(desktop).toContain('findReachableSettingsSectionElement');
+		expect(mobile).toContain('findReachableSettingsSectionElement');
+		expect(search).toContain('findReachableSettingsSectionElement');
+		expect(desktop).toContain('isSettingsSectionInScrollView');
+		expect(mobile).toContain('isSettingsSectionInScrollView');
+		expect(search).toContain('isSettingsSectionInScrollView');
+		// Mobile content receives the parent-owned intent
+		// (shared gate/generation/deadline), not a fresh clock.
+		expect(mobile).toContain('reachStartedAtMs={reachIntent?.startedAtMs}');
+		expect(mobile).toContain('reachGate={reachOwner}');
 	});
 
 	it('has no duplicate section ids', () => {
