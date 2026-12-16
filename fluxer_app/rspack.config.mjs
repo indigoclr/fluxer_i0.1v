@@ -582,9 +582,32 @@ function resolveBuildChannel() {
 
 function resolveBuildInfo() {
 	rejectRenamedBuildEnv();
+	const sourceSha = (
+		envString('SOURCE_SHA') ??
+		envString('FLUXER_SOURCE_SHA') ??
+		envString('GITHUB_SHA') ??
+		''
+	)
+		.trim()
+		.toLowerCase();
+	if (isDesktopRenderer && isProduction && !/^[0-9a-f]{40}$/.test(sourceSha)) {
+		// Named failure, not a silent omission: without the
+		// commit stamp two same-version (especially "dev")
+		// desktop renderers are indistinguishable and the
+		// shared-renderer proof cannot anchor either one.
+		const error = new Error(
+			'RendererSourceShaMissingError: desktop renderer build requires SOURCE_SHA ' +
+				'(or FLUXER_SOURCE_SHA / GITHUB_SHA) as a full commit SHA to stamp ' +
+				'module-map.json build.sourceSha; build via build:desktop, which derives ' +
+				'it from the checkout when unset.',
+		);
+		error.name = 'RendererSourceShaMissingError';
+		throw error;
+	}
 	return {
 		version: envString('BUILD_VERSION', 'dev'),
 		channel: resolveBuildChannel(),
+		...(sourceSha ? {sourceSha} : {}),
 	};
 }
 
