@@ -2,7 +2,9 @@
 
 import {
 	isAudioShareOnlyPublications,
-	selectAudioShareOnlyPublication,
+	isAudioSharePlaceholderVideoPublication,
+	selectAudioSharePresentation,
+	type AudioSharePresentation,
 	type AudioSharePublicationLike,
 } from '@app/features/voice/components/mixer/AudioShareOutput';
 import {dedupeTrackRefsByParticipantAndSource} from '@app/features/voice/components/VoiceParticipantRenderUtils';
@@ -69,9 +71,11 @@ export function splitVoiceCallRenderableTracks(
 }
 
 
-/** Placeholder screen-share refs for audio-share-only participants.
- * A participant with a real screen-share track already present
- * never gets a second card. */
+/** Synthesized screen-share refs for audio-share participants
+ * whose black placeholder video track is not already in the
+ * track list (legacy audio-only publisher, or placeholder
+ * filtered upstream). A participant with a screen-share
+ * track already present never gets a second card. */
 export function audioShareOnlyScreenShareTracks(
 	participants: ReadonlyArray<TrackReferenceOrPlaceholder['participant']>,
 	existingScreenShareTracks: ReadonlyArray<TrackReferenceOrPlaceholder>,
@@ -88,24 +92,41 @@ export function audioShareOnlyScreenShareTracks(
 	return out;
 }
 
-/** The live audio-share publication behind a placeholder card
- * ref, for arrival proof and tile state; null for real video
- * shares and non-share refs. */
-export function audioShareOnlyPublicationForTrackRef(
+/** The audio-share presentation behind a screen-share ref
+ * (synthesized card or black placeholder video track), for
+ * arrival proof and tile state; null for real video shares
+ * and non-share refs. A real video track ref never reads as
+ * audio share even beside share audio. */
+export function audioSharePresentationForTrackRef(
 	trackRef: TrackReferenceOrPlaceholder,
-): AudioSharePublicationLike | null {
-	if (isTrackReference(trackRef)) return null;
+): AudioSharePresentation | null {
 	if (asVoiceTrackSource(trackRef.source) !== VoiceTrackSource.ScreenShare) return null;
+	if (
+		isTrackReference(trackRef) &&
+		!isAudioSharePlaceholderVideoPublication(trackRef.publication as AudioSharePublicationLike)
+	) {
+		return null;
+	}
 	const publications = Array.from(
 		trackRef.participant.trackPublications.values(),
 	) as Array<AudioSharePublicationLike>;
-	return selectAudioShareOnlyPublication(publications);
+	return selectAudioSharePresentation(publications);
 }
 
-/** True for the synthesized audio-only share card. It has no
- * preview image, so preview-visibility settings must never
- * hide it: the card is the only watch entry point, and hiding
- * it until watched deadlocks (no card, no watch, no card). */
+/** The live audio-share publication behind an audio-share
+ * card ref, for arrival proof and tile state; null for real
+ * video shares and non-share refs. */
+export function audioShareOnlyPublicationForTrackRef(
+	trackRef: TrackReferenceOrPlaceholder,
+): AudioSharePublicationLike | null {
+	return audioSharePresentationForTrackRef(trackRef)?.audio ?? null;
+}
+
+/** True for the audio-share card (synthesized or black
+ * placeholder video). It has no meaningful preview image,
+ * so preview-visibility settings must never hide it: the
+ * card is the only watch entry point, and hiding it until
+ * watched deadlocks (no card, no watch, no card). */
 export function isAudioShareOnlyScreenShareTrackRef(trackRef: TrackReferenceOrPlaceholder): boolean {
-	return audioShareOnlyPublicationForTrackRef(trackRef) !== null;
+	return audioSharePresentationForTrackRef(trackRef) !== null;
 }
