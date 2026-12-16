@@ -92,6 +92,17 @@ import {
 	parseDiscordDmHistoryTarget,
 	withDiscordLoginTimeout,
 	getDiscordNotifications,
+	emitDiscordNotification,
+	setDiscordNotificationSink,
+	setDiscordNotificationsEnabled,
+	evaluateDiscordReceiveArrival,
+	normalizeDiscordReceiveUserVolume,
+	setDiscordReceiveUserVolume,
+	setDiscordReceiveUserVolumes,
+	discordReceiveUserGain,
+	discordVoiceOccupantIds,
+	mergeDiscordActiveThreads,
+	discordReplyContentError,
 } from './DiscordBotAdapter';
 
 function guildWithMe(): never {
@@ -429,16 +440,19 @@ describe('Discord voice buffering', () => {
 		queueReceivedPcm('user-b', frame(0.125));
 		vi.advanceTimersByTime(20);
 		expect(out).toHaveLength(1);
-		expect(out[0]![0]).toBeCloseTo(0.375, 6); // a1 + b1 mixed
+		// a has 2 standing frames and plays; b (1 frame) is in
+		// its onset prebuffer this tick, so b1 is not summed
+		// early and cannot be PLC-lengthened by a late b2.
+		expect(out[0]![0]).toBeCloseTo(0.25, 6);
 		vi.advanceTimersByTime(20);
 		expect(out).toHaveLength(2);
-		expect(out[1]![0]).toBeCloseTo(0.5 + 0.125 * 0.7, 6); // a2 + b PLC tail, not overlapped
+		expect(out[1]![0]).toBeCloseTo(0.5 + 0.125, 6); // a2 + b1 mixed, not overlapped
 		// Short gap: PLC + explicit silence keep the 20 ms timeline
 		// (3 PLC + 2 silence frames) instead of a compressed hole.
 		vi.advanceTimersByTime(100);
 		expect(out).toHaveLength(2 + 5);
 		expect(out[2]![0]).toBeGreaterThan(0); // PLC decay of last frames
-		expect(out[2]![0]).toBeLessThan(0.5);
+		expect(out[2]![0]).toBeLessThan(0.625);
 		expect(out[out.length - 1]!.every((v) => v === 0)).toBe(true); // silence tail
 		// Silence keepalive: the 20 ms timeline continues as
 		// silence so the renderer ring stays primed between
@@ -848,6 +862,29 @@ describe('Discord fix regressions (function first)', () => {
 		expect(getDiscordNotifications()).toEqual([]);
 		expect(getDiscordBotState().error).toBeNull();
 		expect(getDiscordBotState().loggedIn).toBe(false);
+	});
+	it('voice (VC) notifications are live-only and never retained in replayable history', () => {
+		disconnectDiscordBot();
+		setDiscordNotificationsEnabled(true);
+		const delivered: Array<string> = [];
+		setDiscordNotificationSink((notice) => delivered.push(notice.kind));
+		try {
+			emitDiscordNotification({kind: 'voice', voiceAction: 'join', title: 'Discord ボイス', body: '参加', guildId: 'g1', channelId: 'vc1'});
+			emitDiscordNotification({kind: 'mention', title: 'Discord メンション', body: '本文', guildId: 'g1', channelId: 'ch1', authorId: 'u1'});
+			// Both delivered live; only the mention is retained for
+			// history replay after a renderer/app restart.
+			expect(delivered).toEqual(['voice', 'mention']);
+			expect(getDiscordNotifications().map((notice) => notice.kind)).toEqual(['mention']);
+			// Leaving voice does not resurrect or retain the VC
+			// notice; disconnect clears the rest.
+			leaveDiscordVoice();
+			expect(getDiscordNotifications().map((notice) => notice.kind)).toEqual(['mention']);
+			disconnectDiscordBot();
+			expect(getDiscordNotifications()).toEqual([]);
+		} finally {
+			setDiscordNotificationSink(null);
+			disconnectDiscordBot();
+		}
 	});
 });
 
@@ -1448,9 +1485,16 @@ describe('receive playback proof', () => {
 			const out: Array<Float32Array> = [];
 			setDiscordReceivePcmSink((samples) => { out.push(samples); });
 			queueReceivedPcm('user-proof', new Float32Array(960 * 2).fill(0.25));
+			// Onset prebuffer: first tick is timeline silence
+			// (not a sink/proof frame); the frame itself lands
+			// on the next tick within the 40 ms onset bound.
+			vi.advanceTimersByTime(20);
+			expect(getDiscordBotState().receiveSinkFrames).toBe(before.receiveSinkFrames);
 			vi.advanceTimersByTime(20);
 			const delivered = getDiscordBotState();
-			expect(out).toHaveLength(1);
+			expect(out).toHaveLength(2);
+			expect(out[0]!.every((v) => v === 0)).toBe(true);
+			expect(out[1]![0]).toBeCloseTo(0.25, 6);
 			expect(delivered.receiveSinkFrames).toBe(before.receiveSinkFrames + 1);
 			expect(delivered.receivedPcmBytes).toBe(before.receivedPcmBytes + 960 * 2 * 2);
 			expect(delivered.lastReceiveSinkAtMs).not.toBeNull();
@@ -1774,5 +1818,139 @@ describe('global 429 propagation to send paths + notification DM send', () => {
 		expect(channelSend.retryAfterGlobal).toBe(true);
 		expect(getDiscordBotState().globalRateLimitBlockedSends)
 			.toBe(before.globalRateLimitBlockedSends + 1);
+	});
+});
+
+describe('receive arrival hops + per-user volume (items 4/5)', () => {
+	afterEach(() => { vi.useRealTimers(); setDiscordReceivePcmSink(null); setDiscordReceiving(false); });
+	const arrival = (patch: Record<string, unknown> = {}) => evaluateDiscordReceiveArrival({
+		receiving: true, deafened: false, udpPackets: 0, speakingStarts: 0,
+		subscriptions: 0, streamDataPackets: 0, decodedPackets: 0, decodeErrors: 0,
+		sinkFrames: 0, rendererSinkFrames: 0, ...patch,
+	} as never);
+	it('names the first broken arrival hop', () => {
+		expect(arrival({receiving: false})).toBe('not-receiving');
+		expect(arrival({deafened: true})).toBe('deafened');
+		expect(arrival()).toBe('no-udp-packets');
+		expect(arrival({udpPackets: 10})).toBe('no-speaking');
+		expect(arrival({udpPackets: 10, speakingStarts: 1})).toBe('no-subscription');
+		// Subscribed but no stream data: decrypt/DAVE/no-subscription loss.
+		expect(arrival({udpPackets: 10, speakingStarts: 1, subscriptions: 1})).toBe('no-stream-data');
+		expect(arrival({subscriptions: 1, streamDataPackets: 5, decodeErrors: 5})).toBe('decode-failing');
+		expect(arrival({subscriptions: 1, streamDataPackets: 5, decodedPackets: 5})).toBe('no-sink');
+		expect(arrival({decodedPackets: 5, sinkFrames: 5, rendererSinkFrames: 5})).toBe('proven');
+		// Downstream evidence wins over a zeroed UDP counter
+		// (library shape change must not read as no packets).
+		expect(arrival({decodedPackets: 5, rendererSinkFrames: 5})).toBe('proven');
+	});
+	it('occupant ids exclude the Bot and other channels', () => {
+		const members = [
+			{id: 'bot', voice: {channelId: 'vc1'}},
+			{id: 'a', voice: {channelId: 'vc1'}},
+			{id: 'b', voice: {channelId: 'vc2'}},
+			{id: 'c', voice: null},
+		];
+		expect(discordVoiceOccupantIds(members, 'vc1', 'bot')).toEqual(['a']);
+		expect(discordVoiceOccupantIds(members, null, 'bot')).toEqual([]);
+	});
+	it('reorder resyncs at utterance onset instead of declaring the jump lost', () => {
+		const buffer = new RtpReorderBuffer();
+		const pkt = (seq: number) => Buffer.from([seq & 0xff]);
+		buffer.push(10, pkt(10), 0);
+		buffer.push(11, pkt(11), 20);
+		// Silence gap, then sequence jumped by the DTX cycle:
+		// released immediately, no loss declared, counted.
+		const onset = buffer.push(17, pkt(17), 1000);
+		expect(onset.packets).toEqual([pkt(17)]);
+		expect(onset.lost).toBe(0);
+		expect(onset.resynced).toBe(1);
+		expect(buffer.push(18, pkt(18), 1020).packets).toEqual([pkt(18)]);
+		// A jump inside an utterance still waits as reorder.
+		const held = buffer.push(20, pkt(20), 1040);
+		expect(held.packets).toEqual([]);
+		expect(held.resynced).toBe(0);
+	});
+	it('per-user volume normalizes, defaults to unity, bulk-syncs valid entries only', () => {
+		expect(normalizeDiscordReceiveUserVolume(150)).toBe(150);
+		expect(normalizeDiscordReceiveUserVolume(999)).toBe(200);
+		expect(normalizeDiscordReceiveUserVolume(-5)).toBe(0);
+		expect(normalizeDiscordReceiveUserVolume(Number.NaN)).toBe(100);
+		expect(normalizeDiscordReceiveUserVolume('50')).toBe(100);
+		const userId = '123456789012345678';
+		expect(discordReceiveUserGain(userId)).toBe(1);
+		expect(setDiscordReceiveUserVolume(userId, 50)).toBe(50);
+		expect(discordReceiveUserGain(userId)).toBe(0.5);
+		expect(getDiscordBotState().receiveUserVolumes[userId]).toBe(50);
+		// Bulk sync drops invalid ids/values, applies the rest.
+		expect(setDiscordReceiveUserVolumes({[userId]: 200, bad: 10, '234567890123456789': 'x'})).toBe(1);
+		expect(discordReceiveUserGain(userId)).toBe(2);
+		// Back to default removes the entry.
+		setDiscordReceiveUserVolume(userId, 100);
+		expect(getDiscordBotState().receiveUserVolumes[userId]).toBeUndefined();
+		expect(discordReceiveUserGain(userId)).toBe(1);
+	});
+	it('volume is real PCM gain before the mix (0% silent, 200% doubled)', () => {
+		vi.useFakeTimers();
+		const out: Array<Float32Array> = [];
+		setDiscordReceivePcmSink((samples) => { out.push(samples); });
+		const frame = (value: number) => new Float32Array(960 * 2).fill(value);
+		setDiscordReceiveUserVolume('vol-user', 0);
+		queueReceivedPcm('vol-user', frame(0.4));
+		queueReceivedPcm('vol-user', frame(0.4));
+		vi.advanceTimersByTime(20);
+		expect(out).toHaveLength(1);
+		expect(out[0]![0]).toBe(0); // muted by volume, not display-only
+		setDiscordReceiveUserVolume('vol-user', 200);
+		vi.advanceTimersByTime(20);
+		expect(out[1]![0]).toBeCloseTo(0.8, 6); // 0.4 * 2, pre-mix gain
+		setDiscordReceiveUserVolume('vol-user', 100);
+		setDiscordReceiving(false);
+	});
+	it('receive-user-volume action needs no guild/login and reports the gain in force', async () => {
+		const userId = '345678901234567890';
+		const result = await performDiscordAction('receive-user-volume', {userId, volumePercent: 25});
+		expect(result.ok).toBe(true);
+		expect(result.data).toEqual({userId, volumePercent: 25, gain: 0.25});
+		expect(discordReceiveUserGain(userId)).toBe(0.25);
+		const bad = await performDiscordAction('receive-user-volume', {volumePercent: 25});
+		expect(bad.ok).toBe(false);
+		setDiscordReceiveUserVolume(userId, 100);
+	});
+});
+
+describe('threads + voice in-chat + reply (items 7/8)', () => {
+	it('active threads merge by id, gateway cache wins', () => {
+		const cached = [{id: 't1', name: 'cached'}, {id: 'c1', name: 'text'}];
+		const active = [{id: 't1', name: 'fetched'}, {id: 't2', name: 'thread'}];
+		const merged = mergeDiscordActiveThreads(cached, active);
+		expect([...merged.keys()].sort()).toEqual(['c1', 't1', 't2']);
+		expect(merged.get('t1')!.name).toBe('cached');
+		expect(merged.get('t2')!.name).toBe('thread');
+	});
+	it('thread and voice channel types classify for chat destinations', () => {
+		expect(discordChannelKindForType(11)).toBe('thread');
+		expect(discordChannelKindForType(12)).toBe('thread');
+		expect(discordChannelKindForType(10)).toBe('thread');
+		// Voice in-chat: kind voice, history/send key off the
+		// channel id whether or not the Bot joined voice.
+		expect(discordChannelKindForType(2)).toBe('voice');
+		expect(discordChannelKindForType(13)).toBe('voice');
+	});
+	it('reply content validation matches post limits', () => {
+		expect(discordReplyContentError('hello')).toBeNull();
+		expect(discordReplyContentError('')).toContain('返信本文');
+		expect(discordReplyContentError('   ')).toContain('返信本文');
+		expect(discordReplyContentError(undefined)).toContain('返信本文');
+		expect(discordReplyContentError('x'.repeat(2001))).toContain('2000');
+	});
+	it('message-reply without login is a named failure, never ok', async () => {
+		const result = await performDiscordAction('message-reply', {
+			guildId: '111111111111111111',
+			channelId: '222222222222222222',
+			messageId: '333333333333333333',
+			content: 'hi',
+		});
+		expect(result.ok).toBe(false);
+		expect(result.error).toBeTruthy();
 	});
 });
