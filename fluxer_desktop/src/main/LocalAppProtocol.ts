@@ -112,7 +112,11 @@ export class DesktopLocalAppProtocol {
 					supportFetchAPI: true,
 					corsEnabled: true,
 					stream: true,
-					codeCache: true,
+					// No codeCache privilege: 2026.1216.63 showed the arm64
+					// renderer still stops before RestTransport body-start
+					// after the preamble and bypassHeatCheck hypotheses were
+					// rejected, so this privilege is removed as the next
+					// single variable (product specification, all arch).
 				},
 			},
 		]);
