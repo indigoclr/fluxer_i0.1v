@@ -21,7 +21,74 @@ on:
         description: 'Exact proven branch-tip commit SHA (40 hex); required, no manual bypass'
         required: true
 jobs:
+  # Same shared-renderer rule as portable-release.yml: renderer
+  # JS is arch-independent and the lingui SWC macro transform
+  # must run where it is proven (x64); build it once here and
+  # package that exact proven dist/renderer below
+  # (--use-shared-renderer re-proves anchors + macro guard).
+  renderer:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    outputs:
+      sha: ${{ steps.source.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.sha }}
+      - name: Pin and record source commit
+        id: source
+        env:
+          REQUESTED_SHA: ${{ inputs.sha }}
+        run: |
+          set -euo pipefail
+          head_sha="$(git rev-parse HEAD)"
+          if [ -z "$REQUESTED_SHA" ] || [ "${#REQUESTED_SHA}" -ne 40 ]; then
+            echo "::error::inputs.sha must be a full 40-hex commit SHA, got: $REQUESTED_SHA"
+            exit 1
+          fi
+          case "$REQUESTED_SHA" in
+            *[!0-9a-f]*)
+              echo "::error::inputs.sha must be a full 40-hex commit SHA, got: $REQUESTED_SHA"
+              exit 1
+              ;;
+          esac
+          if [ "$head_sha" != "$REQUESTED_SHA" ]; then
+            echo "::error::Checked out $head_sha but inputs.sha requested $REQUESTED_SHA"
+            exit 1
+          fi
+          tip="$(git ls-remote origin "refs/heads/${{ inputs.ref }}" | cut -f1)"
+          if [ "$tip" != "$head_sha" ]; then
+            echo "::error::inputs.sha $head_sha is not the current ${{ inputs.ref }} tip $tip; re-run syncbuild.py identity proof"
+            exit 1
+          fi
+          echo "sha=$head_sha" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: '1.100.1'
+          targets: wasm32-unknown-unknown
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26
+          cache: pnpm
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile --filter 'fluxer_desktop...' --filter 'fluxer_app...'
+      - name: Build shared renderer (x64)
+        env:
+          BUILD_CHANNEL: stable
+          BUILD_VERSION: ${{ inputs.version }}
+          SOURCE_SHA: ${{ steps.source.outputs.sha }}
+          NODE_ENV: production
+          FLUXER_DESKTOP_RENDERER: 'true'
+        run: node fluxer_desktop/scripts/build.mjs --shared-assets
+      - uses: actions/upload-artifact@v4
+        with:
+          name: shared-renderer-${{ steps.source.outputs.sha }}
+          path: fluxer_desktop/dist/renderer/**
+          if-no-files-found: error
+          include-hidden-files: true
   linux:
+    needs: renderer
     # ubuntu-24.04: PACKAGING.md requires PipeWire >= 0.3.65 headers;
     # 22.04 ships 0.3.48. Trade-off: artifact needs glibc from 24.04
     # (GLIBC_2.39 ceiling, enforced on the shipped ZIP below).
@@ -109,6 +176,11 @@ jobs:
         run: pnpm --filter fluxer_app test
       - name: JS unit tests (fluxer_desktop)
         run: pnpm --filter fluxer_desktop test
+      - name: Download shared x64 renderer
+        uses: actions/download-artifact@v4
+        with:
+          name: shared-renderer-${{ needs.renderer.outputs.sha }}
+          path: fluxer_desktop/dist/renderer
       - name: Package Linux portable
         env:
           BUILD_CHANNEL: stable
@@ -124,7 +196,7 @@ jobs:
           # inside the ZIP; the launcher/startup doc disclose it too.
           FLUXER_ALLOW_STOCK_ELECTRON: '1'
         run: |
-          pnpm --filter fluxer_desktop package:dir --linux --x64
+          pnpm --filter fluxer_desktop package:dir --linux --x64 --use-shared-renderer
           node fluxer_desktop/scripts/package-portable.mjs --input fluxer_desktop/dist-electron/linux-unpacked --output dist-portable --name Fluxer-Portable-linux-x64 --source-sha "${{ steps.source.outputs.sha }}" --electron-kind stock
       - name: Verify ZIP metadata and glibc ceiling
         env:
