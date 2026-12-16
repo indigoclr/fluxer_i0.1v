@@ -1590,6 +1590,33 @@ describe('asar/unpacked, shell and ZIP byte proof', () => {
 			],
 		});
 		expect(() => verifyPackagedAppDir(presentExternal, options)).not.toThrow();
+		// Node builtins in either spelling need no package:
+		// builtinModules lists most bare ('assert') while the
+		// shell imports the node: form ('node:assert', the
+		// 2026.1216.47 CI failure), and a few only prefixed
+		// ('node:sqlite'). A builtin-looking subpath or an
+		// unknown node: name is still a dropped external.
+		const builtins = stagedWinPortable({
+			extraShellFiles: [
+				[
+					'dist/engine/extra.cjs',
+					Buffer.from(
+						'const assert = require("node:assert"); const fs = require("fs"); ' +
+							'const fsp = require("node:fs/promises"); const strict = require("assert/strict"); ' +
+							'const sqlite = require("node:sqlite"); console.log(assert, fs, fsp, strict, sqlite);',
+					),
+				],
+			],
+		});
+		expect(() => verifyPackagedAppDir(builtins, options)).not.toThrow();
+		const fakeBuiltin = stagedWinPortable({
+			extraShellFiles: [['dist/main/extra.js', Buffer.from('import "node:not-a-builtin";')]],
+		});
+		expect(() => verifyPackagedAppDir(fakeBuiltin, options)).toThrow(/node:not-a-builtin is not in app\.asar/);
+		const builtinSubpath = stagedWinPortable({
+			extraShellFiles: [['dist/main/extra.js', Buffer.from('import "fs/not-a-builtin";')]],
+		});
+		expect(() => verifyPackagedAppDir(builtinSubpath, options)).toThrow(/fs is not in app\.asar/);
 		const httpsImport = stagedWinPortable({
 			extraShellFiles: [['dist/main/extra.js', Buffer.from('import "https://evil.example/x.js";')]],
 		});
