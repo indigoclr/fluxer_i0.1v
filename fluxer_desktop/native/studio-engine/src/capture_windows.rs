@@ -642,6 +642,20 @@ fn capture_once(
     }
 }
 
+/// Current default render endpoint id (eConsole), in the same
+/// id space as enumerated render candidates. None when COM
+/// cannot prove it.
+pub fn default_render_endpoint_id() -> Option<String> {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let enumerator: IMMDeviceEnumerator =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
+        let device = enumerator.GetDefaultAudioEndpoint(eRender, eConsole).ok()?;
+        let id = device.GetId().ok()?.to_string().ok()?;
+        if id.is_empty() { None } else { Some(id) }
+    }
+}
+
 /// Enumerate WASAPI capture + render endpoints and running processes as
 /// JSON, so the UI can offer outputs and apps as mixer inputs (the
 /// capture-only list made DAW outputs unselectable). Friendly names come
