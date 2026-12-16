@@ -41,7 +41,7 @@ import styles from '@app/features/voice/components/discord/DiscordMode.module.cs
 import {discordChannelKindLabel, groupDiscordChannels, groupUnreadCount, isDiscordForumLike} from '@app/features/voice/components/discord/DiscordChannelGroups';
 import {
 	applyDiscordNotificationUnread, canDeleteDiscordMessage, clearDiscordDmUnreadThrough,
-	clearDiscordUnread, clearDiscordUnreadThrough, discordHistoryProofsMatch,
+	clearDiscordUnread, clearDiscordUnreadThrough, clearDiscordVoiceUnread, discordHistoryProofsMatch,
 	discordDmDraftKey, discordDmHistoryKey, discordDmUnread, mergeDiscordOverview, resolveDiscordDmSendTarget,
 	discordDmUnreadAuthors, discordEmojiUrl, discordGuildUnread, discordMemberRoleColor,
 	discordThreadsByParent, discordUnreadTotal, groupDiscordMembers, setDiscordLru,
@@ -56,7 +56,12 @@ import {
 	type DiscordUnreadMap,
 } from '@app/features/voice/components/discord/DiscordChatModel';
 import {DiscordPushToTalkToggle} from '@app/features/voice/components/discord/DiscordPushToTalkToggle';
-import {resolveDiscordVoiceActivation, type DiscordVoiceGesture} from '@app/features/voice/components/discord/DiscordVoiceJoinBehavior';
+import {resolveDiscordVoiceActivation, resolveDiscordVoiceChatOpen, type DiscordVoiceGesture} from '@app/features/voice/components/discord/DiscordVoiceJoinBehavior';
+import {
+	DISCORD_RECEIVE_VOLUME_MAX, DISCORD_RECEIVE_VOLUME_STEP, DISCORD_RECEIVE_VOLUMES_STORAGE_KEY,
+	discordReceiveVolumeFor, parseDiscordReceiveVolumes, serializeDiscordReceiveVolumes,
+	setDiscordReceiveVolume, type DiscordReceiveVolumes,
+} from '@app/features/voice/components/discord/DiscordReceiveVolume';
 import {discordSendGateClosedText, discordSendUnavailableText} from '@app/features/voice/components/discord/DiscordVoiceSendState';
 import {isStudioMixerOpen, StudioMixerButton} from '@app/features/voice/components/mixer/StudioMixerPanel';
 import {isExplicitStudioVoiceMuted} from '@app/features/voice/engine/StudioVoiceGate';
@@ -230,6 +235,13 @@ interface DiscordBotStateInfo {
 	receivedLatePackets?: number;
 	receivedPlcFrames?: number;
 	receivePeakDb?: number;
+	receiveUdpPackets?: number;
+	receiveUdpReleasedPackets?: number;
+	receiveSpeakingStarts?: number;
+	receiveSubscriptions?: number;
+	receiveReorderResyncs?: number;
+	receiveArrivalStage?: string;
+	receiveUserVolumes?: Record<string, number>;
 	connectionStatus?: string;
 	rejoinAttempts?: number;
 	botSelfMute?: boolean;
@@ -363,6 +375,9 @@ export interface DiscordNotificationInfo {
 	guildId: string | null;
 	channelId: string | null;
 	authorId?: string | null;
+	/** Voice notices only: join badges live, leave clears it. */
+	voiceAction?: 'join' | 'leave' | null;
+	voicePreviousChannelId?: string | null;
 	createdAt: string;
 }
 interface StudioProfileLike {
@@ -443,9 +458,12 @@ let notifications: Array<DiscordNotificationInfo> = [];
 /**
  * Location badges live in the module store, not component state:
  * closing/reopening Discord mode (screen unmount) must retain
- * server/category/channel/DM/voice badges until that exact
- * target is opened. Opening the mode alone clears nothing but
- * the startup-history count.
+ * server/category/channel/DM badges until that exact target is
+ * opened. Voice (VC) badges are non-retained: live only, never
+ * replayed from history, cleared on voice leave / bot
+ * leave/disconnect, and never persisted to disk, localStorage
+ * or the profile (this map is renderer memory only). Opening
+ * the mode alone clears nothing.
  */
 let unreadByChannel: DiscordUnreadMap = new Map();
 /** Destination currently open on screen (badge suppression).
@@ -521,6 +539,16 @@ function clearDmBadgeThrough(authorId: string, throughMs: number | null): boolea
 /** Clear only the guild-level (server added) badge for a guild. */
 function clearGuildBadge(guildId: string): void {
 	clearChannelBadge(`guild:${guildId}`);
+}
+/** Bot voice leave/disconnect: drop live voice badges (one
+ * channel, or all when null) so none reappears stale; mention
+ * badges on the same channel keep their own count. */
+function clearVoiceBadges(channelId: string | null = null): void {
+	const next = clearDiscordVoiceUnread(unreadByChannel, channelId);
+	if (next !== unreadByChannel) {
+		unreadByChannel = next;
+		emit();
+	}
 }
 /** Logout / token deletion: no old badges, notices or toast remain. */
 function clearAllDiscordBadges(): void {
@@ -611,7 +639,7 @@ export function closeDiscordMode(): void {
 const seenNotificationIds = new Set<string>();
 const SEEN_NOTIFICATION_CAP = 200;
 
-function pushNotification(notification: DiscordNotificationInfo): void {
+function pushNotification(notification: DiscordNotificationInfo, replayedHistory: boolean = false): void {
 	if (!discordNotificationsEnabled) return;
 	if (seenNotificationIds.has(notification.id)) return;
 	seenNotificationIds.add(notification.id);
@@ -619,20 +647,27 @@ function pushNotification(notification: DiscordNotificationInfo): void {
 		const oldest = seenNotificationIds.values().next().value as string;
 		seenNotificationIds.delete(oldest);
 	}
+	// Voice notices are non-retained: a history replay (renderer
+	// restart / late subscription) must not resurrect a VC badge,
+	// list row or toast. The id stays in the seen set above so a
+	// repeated replay cannot revive it either.
+	if (replayedHistory && notification.kind === 'voice') return;
 	notifications = [notification, ...notifications].slice(0, 50);
-	// Live events and startup history badge identically: a notice
-	// that arrived while Discord mode was closed (or before this
-	// renderer subscribed, replayed from main-process history)
-	// must show at its server/category/channel/DM/voice location
-	// and stay until that target is opened. Only the destination
-	// already open on screen is suppressed.
+	// Mention/DM/guild live events and startup history badge
+	// identically: a notice that arrived while Discord mode was
+	// closed (or before this renderer subscribed, replayed from
+	// main-process history) must show at its
+	// server/category/channel/DM location and stay until that
+	// target is opened. Only the destination already open on
+	// screen is suppressed. Live voice notices badge only while
+	// relevant (see DiscordChatModel non-retention rules).
 	const authorName =
 		notification.kind === 'dm'
 			? notification.title.replace(/^Discord DM:\s*/, '') || null
 			: null;
 	unreadByChannel = applyDiscordNotificationUnread(
 		unreadByChannel,
-		{...notification, authorName},
+		{...notification, authorName, replayedHistory},
 		{modeOpen, ...openDestination},
 	);
 	if (!modeOpen) {
@@ -684,7 +719,7 @@ function ensureNotificationSubscription(): void {
 				if (Array.isArray(recent)) {
 					// Oldest first so counts/toast end at the newest;
 					// pushNotification dedupes ids already received live.
-					for (const entry of [...recent].reverse()) pushNotification(entry);
+					for (const entry of [...recent].reverse()) pushNotification(entry, true);
 				}
 			})
 			.catch(() => {
@@ -1045,6 +1080,19 @@ function DiscordModeScreen() {
 	const messageListRef = useRef<HTMLDivElement | null>(null);
 	const [manualUserId, setManualUserId] = useState('');
 	const [threadName, setThreadName] = useState('');
+	// Per-user receive volume: persisted here, pushed to main
+	// where it is applied as PCM gain before the mix. Loaded
+	// synchronously so sliders never flash 100% then jump.
+	const [receiveVolumes, setReceiveVolumes] = useState<DiscordReceiveVolumes>(() => {
+		try { return parseDiscordReceiveVolumes(window.localStorage.getItem(DISCORD_RECEIVE_VOLUMES_STORAGE_KEY)); }
+		catch { return {}; }
+	});
+	const receiveVolumesRef = useRef(receiveVolumes);
+	// Reply target for the composer (message in the open
+	// text/thread/voice-chat/DM destination).
+	const [replyTarget, setReplyTarget] = useState<{
+		messageId: string; author: string; content: string; historyKey: string;
+	} | null>(null);
 	const [newChannelName, setNewChannelName] = useState('');
 	const [newChannelKind, setNewChannelKind] = useState<'text' | 'voice'>('text');
 	const [timeoutMinutes, setTimeoutMinutes] = useState(10);
@@ -1064,6 +1112,43 @@ function DiscordModeScreen() {
 	const [message, setMessage] = useState<{text: string; ok: boolean} | null>(null);
 	const appliedTargetRef = useRef<string>('');
 	const say = useCallback((text: string, ok = true) => setMessage({text, ok}), []);
+	// Push the persisted per-user volumes to main once per
+	// mount (main restarts lose the map; the gain in force
+	// must match the sliders before the first utterance).
+	useEffect(() => {
+		if (api == null) return;
+		void api.discordAction('receive-user-volumes', {volumes: receiveVolumesRef.current}).catch(() => undefined);
+	}, [api]);
+	const changeReceiveVolume = useCallback((userId: string, percent: number) => {
+		setReceiveVolumes((previous) => {
+			const next = setDiscordReceiveVolume(previous, userId, percent);
+			receiveVolumesRef.current = next;
+			try { window.localStorage.setItem(DISCORD_RECEIVE_VOLUMES_STORAGE_KEY, serializeDiscordReceiveVolumes(next)); }
+			catch { /* persistence is best-effort; main still gets the gain */ }
+			return next;
+		});
+		if (api != null) {
+			void api.discordAction('receive-user-volume', {userId, volumePercent: percent})
+				.then((result) => { if (!result.ok) say(result.error ?? '音量を変更できませんでした。', false); })
+				.catch(() => say('音量を変更できませんでした。再度お試しください。', false));
+		}
+	}, [api, say]);
+	// Slider row for one voice member (sidebar occupants and
+	// call tiles share it): display name + percent, real gain.
+	const renderReceiveVolume = (member: DiscordMemberInfo) => {
+		const percent = discordReceiveVolumeFor(receiveVolumes, member.id);
+		return (
+			<label className={styles.receiveVolume} data-flx="discord.mode.receive-volume">
+				<span className={styles.receiveVolumeLabel}>{member.displayName}の音量</span>
+				<input type="range" min={0} max={DISCORD_RECEIVE_VOLUME_MAX} step={DISCORD_RECEIVE_VOLUME_STEP}
+					value={percent} aria-label={`${member.displayName}の受信音量`}
+					onChange={(event) => changeReceiveVolume(member.id, Number(event.target.value))}
+					onClick={(event) => event.stopPropagation()}
+					data-flx="discord.mode.receive-volume-slider" />
+				<span className={styles.receiveVolumeValue}>{percent}%</span>
+			</label>
+		);
+	};
 	// Settings screen (all Discord settings aggregate here).
 	const [view, setView] = useState<'main' | 'settings'>('main');
 	// Center chat is always expanded: there is no collapse
@@ -1319,8 +1404,24 @@ function DiscordModeScreen() {
 		if (overviewOpen && selGuild) void refreshGuild(selGuild, true);
 	}, [overviewOpen, refreshGuild, selGuild]);
 
+	// Non-retained VC badges: a bot voice leave/disconnect seen
+	// in polled state (incl. gateway drop clearing the joined
+	// channel, or logout) drops live voice badges instead of
+	// leaving them stale. The first loaded state only records
+	// itself, so live voice badges that arrived while the mode
+	// was closed are not erased by opening it.
+	const prevBotVoiceRef = useRef<{channelId: string | null; loggedIn: boolean} | null>(null);
+	useEffect(() => {
+		if (bot == null) return;
+		const prev = prevBotVoiceRef.current;
+		prevBotVoiceRef.current = {channelId: bot.voiceChannelId ?? null, loggedIn: bot.loggedIn};
+		if (prev == null) return;
+		if (prev.channelId != null && prev.channelId !== bot.voiceChannelId) clearVoiceBadges(prev.channelId);
+		if (prev.loggedIn && !bot.loggedIn) clearVoiceBadges(null);
+	}, [bot]);
 	// Location badges are module-store state (retained across
-	// mode open/close); opening a destination clears only it.
+	// mode open/close, except non-retained voice badges);
+	// opening a destination clears only it.
 	// Tell the store which destination is open so live notices
 	// for it do not badge the row the user is looking at — but
 	// suppression requires the history actually painted (main
@@ -1781,7 +1882,7 @@ function DiscordModeScreen() {
 			// Message send/edit: bounded pending. A result landing
 			// after the deadline is discarded here, so its success
 			// side effects (say/history) can never paint late.
-			const bounded = action === 'dm-send' || action === 'message-edit';
+			const bounded = action === 'dm-send' || action === 'message-edit' || action === 'message-reply';
 			let result: DiscordActionResult<Record<string, unknown>> | null;
 			try {
 				result = bounded
@@ -1816,6 +1917,16 @@ function DiscordModeScreen() {
 		[activeDm, api, loadHistory, refreshGuild, say, selGuild, selText, selVoice],
 	);
 
+	const startReply = useCallback((entry: DiscordMessageInfo, forHistoryKey: string) => {
+		setSelMessage(entry.id);
+		setReplyTarget({
+			messageId: entry.id,
+			author: entry.author,
+			content: entry.content.slice(0, 120),
+			historyKey: forHistoryKey,
+		});
+		requestAnimationFrame(() => composerRef.current?.focus());
+	}, []);
 	const sendChannel = useCallback(() => {
 		const chatId = selText || selVoice;
 		const key = `text:${chatId}`;
@@ -1827,10 +1938,18 @@ function DiscordModeScreen() {
 		if (generation == null) { say('送信中です。完了するか時間切れになるまで待ってください。', false); return; }
 		setSendPending(key, true);
 		setDraftFor(key, '');
-		void withDiscordMessageSendDeadline(api.discordSendMessage(chatId, content))
+		const reply = replyTarget != null && replyTarget.historyKey === chatId ? replyTarget : null;
+		const sendPromise = reply != null
+			? api.discordAction('message-reply', {guildId: selGuild, channelId: chatId, messageId: reply.messageId, content})
+			: api.discordSendMessage(chatId, content);
+		void withDiscordMessageSendDeadline(sendPromise)
 			.then((result) => {
 				if (!messageSendTrackerRef.current.isCurrent(key, generation)) return;
-				if (result.ok) { say('メッセージを送信しました。'); void loadHistory(chatId, true); }
+				if (result.ok) {
+					say(reply != null ? '返信を送信しました。' : 'メッセージを送信しました。');
+					if (reply != null) setReplyTarget(null);
+					void loadHistory(chatId, true);
+				}
 				else {
 					// Restore only into an empty draft: text typed
 					// while pending is newer intent, never clobbered.
@@ -1847,7 +1966,7 @@ function DiscordModeScreen() {
 				messageSendTrackerRef.current.finish(key, generation);
 				setSendPending(key, false);
 			});
-	}, [api, draftFor, loadHistory, say, selText, selVoice, setDraftFor, setSendPending]);
+	}, [api, draftFor, loadHistory, replyTarget, say, selGuild, selText, selVoice, setDraftFor, setSendPending]);
 	// Composer sends only to the open DM; the manual-ID entry is a
 	// separate explicit destination. Both share the per-user draft
 	// key, so the same user never has two drafts, and a residual
@@ -1867,12 +1986,17 @@ function DiscordModeScreen() {
 		if (generation == null) { say('送信中です。完了するか時間切れになるまで待ってください。', false); return; }
 		setSendPending(key, true);
 		setDraftFor(key, '');
-		void runAction('dm-send', {guildId: selGuild, userId: targetId, content}, null, 'Bot DMを送信しました。')
+		const dmReply = !manualEntry && replyTarget != null &&
+			replyTarget.historyKey === discordDmHistoryKey(selGuild, targetId) ? replyTarget : null;
+		void (dmReply != null
+			? runAction('message-reply', {guildId: selGuild, channelId: `dm:${targetId}`, messageId: dmReply.messageId, content}, null, '返信を送信しました。')
+			: runAction('dm-send', {guildId: selGuild, userId: targetId, content}, null, 'Bot DMを送信しました。'))
 			.then((ok) => {
 				if (!messageSendTrackerRef.current.isCurrent(key, generation)) return;
 				if (!ok) {
 					setDrafts((previous) => (previous[key] ? previous : {...previous, [key]: content}));
 				} else if (activeDm === targetId) {
+					if (dmReply != null) setReplyTarget(null);
 					void loadHistory(discordDmHistoryKey(selGuild, targetId), true);
 				}
 			})
@@ -1884,7 +2008,7 @@ function DiscordModeScreen() {
 				messageSendTrackerRef.current.finish(key, generation);
 				setSendPending(key, false);
 			});
-	}, [activeDm, draftFor, loadHistory, manualUserId, runAction, say, selGuild, selMember, setDraftFor, setSendPending]);
+	}, [activeDm, draftFor, loadHistory, manualUserId, replyTarget, runAction, say, selGuild, selMember, setDraftFor, setSendPending]);
 	// Inline edit entry: Bot's own message only (reason shown for
 	// others in the menu/hover/panel). Opens the editor in the row.
 	const startEditMessage = useCallback((entry: DiscordMessageInfo, forHistoryKey: string) => {
@@ -2128,7 +2252,7 @@ function DiscordModeScreen() {
 		}
 		joiningVoiceRef.current = channelId;
 		void api.discordJoinVoice(selGuild, channelId).then((result) => {
-			if (result.ok) { setBot(result.data ?? null); say('参加しました（送信停止中）。'); }
+			if (result.ok) { setBot(result.data ?? null); say('参加しました（受信中・送信停止中）。'); }
 			else say(result.error ?? '参加に失敗しました。', false);
 		}).catch(() => {
 			// IPC-level failure (main timeout/restart): explicit and
@@ -2158,6 +2282,22 @@ function DiscordModeScreen() {
 		if (activation === 'join') joinVoice(channelId, true);
 		else if (activation === 'confirm-join') joinVoice(channelId);
 	}, [bot?.voiceChannelId, bot?.voiceStatus, joinVoice]);
+	// Open a voice channel's in-chat WITHOUT joining voice:
+	// selection becomes the chat destination (history +
+	// composer already key off selVoice), the Bot's voice
+	// connection is untouched wherever it is.
+	const openVoiceChat = useCallback((channelId: string) => {
+		const open = resolveDiscordVoiceChatOpen(channelId, bot?.voiceChannelId ?? null);
+		if (open == null) return;
+		pendingBadgeClearRef.current = {historyKey: open.chatChannelId, channelId: open.chatChannelId};
+		setSelMessage('');
+		setReplyTarget(null);
+		setSelVoice(open.chatChannelId);
+		setSelText('');
+		setActiveDm('');
+		selTextRef.current = open.chatChannelId;
+		requestAnimationFrame(() => composerRef.current?.focus());
+	}, [bot?.voiceChannelId]);
 	const selectText = useCallback((channelId: string, focusComposer = false) => {
 		setSelText(channelId);
 		setSelVoice('');
@@ -2204,11 +2344,16 @@ function DiscordModeScreen() {
 	const leaveVoice = useCallback(() => {
 		if (api == null) return;
 		const cancelling = bot?.voiceStatus === 'connecting';
+		const leftChannelId = bot?.voiceChannelId ?? null;
 		void api.discordLeaveVoice().then((result) => {
+			// Non-retained VC badges: leaving drops the left
+			// channel's voice badge (all voice badges when the
+			// joined channel was unknown, e.g. cancelling a join).
+			if (result.data?.voiceChannelId == null) clearVoiceBadges(leftChannelId);
 			setBot(result.data ?? null);
 			say(cancelling ? 'ボイス参加を取り消しました。' : 'ボイスから退出しました。');
 		}).catch(() => say('退出に失敗しました。再度お試しください。', false));
-	}, [api, bot?.voiceStatus, say]);
+	}, [api, bot?.voiceChannelId, bot?.voiceStatus, say]);
 	const toggleSending = useCallback(() => {
 		if (api == null || !isDiscordVoiceSendUiVisible()) return;
 		const next = !(bot?.sending ?? false);
@@ -2475,6 +2620,7 @@ function DiscordModeScreen() {
 						className={selVoice === channel.id ? `${styles.channelRow} ${styles.channelActive}` : styles.channelRow}
 						onClick={() => activateVoice(channel.id, 'primary')} onDoubleClick={() => activateVoice(channel.id, 'double')}
 						onContextMenu={(event) => openMenu(event, `ボイスチャンネル ${channel.name}`, [
+							{label: 'チャットを開く（参加しない）', onSelect: () => openVoiceChat(channel.id)},
 							joined
 								? {label: 'ボイスから退出', danger: true, onSelect: leaveVoice}
 								: {label: 'ボイスに参加', onSelect: () => activateVoice(channel.id, 'context')},
@@ -2491,8 +2637,16 @@ function DiscordModeScreen() {
 						{joined ? <span className={styles.joinedBadge}>参加中</span> : occupants.length > 0 ? <span className={styles.occupantCount}>{occupants.length}</span> : null}
 					</button>
 					</Tooltip>
+					<button type="button" className={styles.threadRow}
+						aria-label={`${channel.name}のチャットを開く（ボイスに参加しない）`}
+						onClick={() => openVoiceChat(channel.id)}
+						data-nav="true" data-flx="discord.mode.sidebar.voice-chat-open">
+						<ChatCircleDotsIcon weight="bold" className={styles.channelIcon} aria-hidden="true" />
+						<span className={styles.channelName}>チャットを開く</span>
+					</button>
 					{occupants.map((m) => (
-						<Tooltip key={m.id} text={memberSubline(m) ? `${m.displayName}（${memberSubline(m)}）` : m.displayName} position="right" data-flx="discord.mode.sidebar.voice-member-tooltip">
+						<div key={m.id}>
+						<Tooltip text={memberSubline(m) ? `${m.displayName}（${memberSubline(m)}）` : m.displayName} position="right" data-flx="discord.mode.sidebar.voice-member-tooltip">
 						<div className={styles.voiceMember}>
 							<Avatar url={m.avatarUrl} name={m.displayName} speaking={bot?.lastSpeakerId === m.id} />
 							<UserText name={m.displayName} sub={m.username ? `@${m.username}` : undefined} />
@@ -2500,6 +2654,8 @@ function DiscordModeScreen() {
 							{m.selfDeaf ? <SpeakerSlashIcon aria-label="スピーカーミュート" className={styles.stateIcon} /> : null}
 						</div>
 						</Tooltip>
+						{renderReceiveVolume(m)}
+						</div>
 					))}
 				</div>
 			);
@@ -2798,7 +2954,7 @@ function DiscordModeScreen() {
 							<h3 className={styles.cardTitle}>ボイス</h3>
 							<p className={styles.note} role="status">
 								{bot?.voiceStatus === 'connecting' ? 'ボイス接続中…' : bot?.voiceStatus === 'ready' && bot?.voiceChannelId ? `参加中: ${joinedVoiceName}` : bot?.voiceStatus === 'disconnected' ? 'ボイス切断（再接続中）' : selVoice ? `選択中: ${voiceName}（未参加）` : '上のボイス選択から選んでください'} {isDiscordVoiceSendUiVisible() ? `／ Mix送信: ${sendUnavailableText != null ? 'Master無送信' : bot?.sendProof === 'failed' ? '失敗（無送信）' : bot?.sending && bot?.sendProof === 'proven' ? '送信中（Opus送出確認済み）' : bot?.sending ? '証明待ち（Opus送出未確認）' : '停止'} ` : ''}／ 受信:{' '}
-								{bot?.receiving ? `受信中（${bot.receivedPackets ?? 0} pkt／復号${bot.decodedPackets ?? 0}／欠落${bot.receivedLostPackets ?? 0}（PLC${bot.receivedPlcFrames ?? 0}）／並替${bot.receivedReorderedPackets ?? 0}／遅延破棄${bot.receivedLatePackets ?? 0}／エラー${bot.decodeErrors ?? 0}／ピーク${bot.receivePeakDb ?? -120}dB／再生証明: ${bot.receivePlaybackProof === 'proven' ? `sink到達 ${bot.receiveRendererSinkFrames ?? 0} frame（最終 ${bot.lastReceiveRendererSinkAtMs ? new Date(bot.lastReceiveRendererSinkAtMs).toLocaleTimeString('ja-JP') : '不明'}）` : bot.receivePlaybackProof === 'deafened' ? 'スピーカーミュート中のため無音（再生停止）' : bot.receivePlaybackProof === 'stalled' ? '停滞（sink未到達）' : bot.receivePlaybackProof === 'sink-failed' ? '再生sink失敗' : '証明待ち（sink未到達）'}／sink ${bot.receiveSinkFrames ?? 0} frame・${bot.receivedPcmBytes ?? 0} bytes）` : '停止'} {isDiscordVoiceSendUiVisible() ? `／ 送信PCM: ${bot?.sentPcmBytes ?? 0} bytes（${bot?.sentFrames ?? 0} frame／ピーク${bot?.sendPeakDb ?? -120}dB／破棄${bot?.droppedSendBytes ?? 0} bytes）／ Opus送出: ${bot?.opusPacketsSent ?? 0} pkt（DAVE遷移${bot?.daveTransitionId ?? '未'}）` : ''}{bot?.playerStatus ? ` ／ プレイヤー: ${bot.playerStatus}` : ''}{bot?.connectionStatus ? ` ／ 接続: ${bot.connectionStatus}（再接続${bot.rejoinAttempts ?? 0}）` : ''}{bot?.botServerMute || bot?.botSelfMute ? ' ／ Botミュート中' : ''}{bot?.botServerDeaf || bot?.botSelfDeaf ? ' ／ Botスピーカーミュート中' : ''}
+								{bot?.receiving ? `受信中（到達:${bot.receiveArrivalStage ?? '不明'} UDP${bot.receiveUdpPackets ?? 0}→解放${bot.receiveUdpReleasedPackets ?? 0}→発話${bot.receiveSpeakingStarts ?? 0}→購読${bot.receiveSubscriptions ?? 0}→${bot.receivedPackets ?? 0} pkt／復号${bot.decodedPackets ?? 0}／欠落${bot.receivedLostPackets ?? 0}（PLC${bot.receivedPlcFrames ?? 0}）／並替${bot.receivedReorderedPackets ?? 0}／遅延破棄${bot.receivedLatePackets ?? 0}／再同期${bot.receiveReorderResyncs ?? 0}／エラー${bot.decodeErrors ?? 0}／ピーク${bot.receivePeakDb ?? -120}dB／再生証明: ${bot.receivePlaybackProof === 'proven' ? `sink到達 ${bot.receiveRendererSinkFrames ?? 0} frame（最終 ${bot.lastReceiveRendererSinkAtMs ? new Date(bot.lastReceiveRendererSinkAtMs).toLocaleTimeString('ja-JP') : '不明'}）` : bot.receivePlaybackProof === 'deafened' ? 'スピーカーミュート中のため無音（再生停止）' : bot.receivePlaybackProof === 'stalled' ? '停滞（sink未到達）' : bot.receivePlaybackProof === 'sink-failed' ? '再生sink失敗' : '証明待ち（sink未到達）'}／sink ${bot.receiveSinkFrames ?? 0} frame・${bot.receivedPcmBytes ?? 0} bytes）` : '停止'} {isDiscordVoiceSendUiVisible() ? `／ 送信PCM: ${bot?.sentPcmBytes ?? 0} bytes（${bot?.sentFrames ?? 0} frame／ピーク${bot?.sendPeakDb ?? -120}dB／破棄${bot?.droppedSendBytes ?? 0} bytes）／ Opus送出: ${bot?.opusPacketsSent ?? 0} pkt（DAVE遷移${bot?.daveTransitionId ?? '未'}）` : ''}{bot?.playerStatus ? ` ／ プレイヤー: ${bot.playerStatus}` : ''}{bot?.connectionStatus ? ` ／ 接続: ${bot.connectionStatus}（再接続${bot.rejoinAttempts ?? 0}）` : ''}{bot?.botServerMute || bot?.botSelfMute ? ' ／ Botミュート中' : ''}{bot?.botServerDeaf || bot?.botSelfDeaf ? ' ／ Botスピーカーミュート中' : ''}
 							</p>
 							{sendUnavailableText ? <p className={styles.error} role="alert" data-flx="discord.mode.send-unavailable">{sendUnavailableText}</p> : null}{bot?.receiving && bot.receivePlaybackError ? <p className={styles.error} role="alert" data-flx="discord.mode.receive-playback-error">{bot.receivePlaybackError}</p> : null}
 							{bot?.voiceError ? <p className={styles.error} role="alert" data-flx="discord.mode.voice-error">{bot.voiceError}</p> : null}
@@ -3598,14 +3754,17 @@ function DiscordModeScreen() {
 						<div className={styles.callHeader} data-flx="discord.mode.call-header">
 							<SpeakerHighIcon weight="bold" className={styles.channelIcon} aria-hidden="true" />
 							<strong>{joinedVoiceName !== 'ボイスチャンネル' && bot?.voiceChannelId ? joinedVoiceName : voiceName}</strong>
-							<span className={styles.note}>{connectedMembers.length}人接続中{bot?.voiceChannelId ? '・Bot参加中' : '・未参加'}</span>
+							<span className={styles.note}>{connectedMembers.length}人接続中{bot?.voiceChannelId ? '・Bot参加中' : '・未参加（チャットのみ表示中）'}</span>
 						</div>
 						<div className={styles.tileGrid} data-flx="discord.mode.call-tiles">
 							{connectedMembers.length === 0 ? <p className={styles.note}>接続中のユーザーはいません</p> : null}
 							{connectedMembers.map((m) => (
 								<span key={m.id} className={`${styles.tile}${bot?.lastSpeakerId === m.id ? ` ${styles.tileSpeaking}` : ''}`}>
 									<Avatar url={m.avatarUrl} name={m.displayName} large status={m.status ?? null} speaking={bot?.lastSpeakerId === m.id} />
-									<UserText name={m.displayName} sub={memberSubline(m) || undefined} />
+									<span>
+										<UserText name={m.displayName} sub={memberSubline(m) || undefined} />
+										{renderReceiveVolume(m)}
+									</span>
 									{m.selfMute || m.serverMute ? <MicrophoneSlashIcon aria-label="ミュート" className={styles.stateIcon} /> : null}
 									{m.selfDeaf ? <SpeakerSlashIcon aria-label="スピーカーミュート" className={styles.stateIcon} /> : null}
 								</span>
@@ -3732,6 +3891,7 @@ function DiscordModeScreen() {
 											onContextMenu={(event) => {
 												setSelMessage(entry.id);
 												openMenu(event, 'メッセージ操作', [
+												{label: '返信', onSelect: () => startReply(entry, historyKey)},
 												{label: '編集', disabled: !canEditDiscordMessage({own: entry.own, content: entry.content, messageContentEnabled: bot?.messageContentEnabled}), disabledReason: discordMessageEditDisabledReason({own: entry.own, content: entry.content, messageContentEnabled: bot?.messageContentEnabled}) ?? undefined, onSelect: () => startEditMessage(entry, historyKey)},
 													{label: entry.pinned ? 'ピン解除' : 'ピン留め', disabled: !activeDm && !capAvailable(overview, 'message-pin'), disabledReason: !activeDm && !capAvailable(overview, 'message-pin') ? capReason(overview, 'message-pin') : undefined, onSelect: () => void runAction(entry.pinned ? 'message-unpin' : 'message-pin', {guildId: selGuild, channelId: activeDm ? `dm:${activeDm}` : chatChannelId, messageId: entry.id}, null, entry.pinned ? 'ピンを解除しました。' : 'ピン留めしました。')},
 													{label: 'リアクションを追加', disabled: !activeDm && !capAvailable(overview, 'message-react'), disabledReason: !activeDm && !capAvailable(overview, 'message-react') ? capReason(overview, 'message-react') : undefined, onSelect: () => setEmojiPicker({mode: 'react', messageId: entry.id})},
@@ -3742,6 +3902,14 @@ function DiscordModeScreen() {
 											}}
 											data-discord-context="true">
 											<span className={styles.messageActions}>
+												<Tooltip text="返信" data-flx="discord.mode.message.reply-tooltip">
+													<span className={styles.tooltipWrap}>
+														<button type="button" className={styles.messageAction} aria-label="返信"
+															onClick={(event) => { event.stopPropagation(); startReply(entry, historyKey); }}>
+															<ChatCircleDotsIcon weight="bold" className={styles.stateIcon} />
+														</button>
+													</span>
+												</Tooltip>
 												{(activeDm !== '' || capAvailable(overview, 'message-react')) && (
 												<Tooltip text="リアクションを追加" data-flx="discord.mode.message.react-tooltip">
 													<span className={styles.tooltipWrap}>
@@ -3917,6 +4085,15 @@ function DiscordModeScreen() {
 						{(overview?.emojis.length ?? 0) === 0 ? <p className={styles.note}>サーバー絵文字はありません（概要の読み込み後に表示）</p> : null}
 					</div>
 				)}
+				{replyTarget != null && replyTarget.historyKey === historyKey ? (
+					<div className={styles.replyBanner} role="status" data-flx="discord.mode.reply-banner">
+						<span>@{replyTarget.author} へ返信{replyTarget.content ? `: ${replyTarget.content}` : ''}</span>
+						<button type="button" className={styles.button} aria-label="返信を取り消す"
+							onClick={() => setReplyTarget(null)} data-flx="discord.mode.reply-cancel">
+							取り消す
+						</button>
+					</div>
+				) : null}
 				<div className={styles.composer} data-flx="discord.mode.composer">
 					{(() => {
 						const draftKey = activeDm ? discordDmDraftKey(activeDm) : `text:${chatChannelId}`;
@@ -3987,11 +4164,14 @@ function DiscordModeScreen() {
 							<span>接続中</span><span aria-hidden="true">—</span><span>{connectedMembers.length}</span>
 						</div>
 						{connectedMembers.map((m) => (
-							<div key={`connected-${m.id}`} className={styles.memberRow} data-flx="discord.mode.connected-user">
+							<div key={`connected-${m.id}`}>
+							<div className={styles.memberRow} data-flx="discord.mode.connected-user">
 								<Avatar url={m.avatarUrl} name={m.displayName} large status={m.status ?? null} speaking={bot?.lastSpeakerId === m.id} />
 								<UserText name={m.displayName} sub={m.username ? `@${m.username}` : undefined} />
 								{m.selfMute || m.serverMute ? <MicrophoneSlashIcon aria-label="ミュート" className={styles.stateIcon} /> : null}
 								{m.selfDeaf ? <SpeakerSlashIcon aria-label="スピーカーミュート" className={styles.stateIcon} /> : null}
+							</div>
+							{renderReceiveVolume(m)}
 							</div>
 						))}
 					</>
