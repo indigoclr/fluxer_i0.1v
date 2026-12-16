@@ -79,6 +79,11 @@ import {
 	newlyOpenedMixerPopover,
 } from '@app/features/voice/components/mixer/MixerPopovers';
 import {builtinInsertDefaults, builtinParamRange, type BuiltinInsertKind} from '@app/features/voice/studio/BuiltinDefaults';
+import {
+	BUILTIN_PLUGIN_DISPLAY_NAMES,
+	BUILTIN_PLUGIN_DISPLAY_NAMES_LABEL,
+	builtinPluginDisplayName,
+} from '@fluxer/desktop_ipc/src/DesktopLabels';
 import {formatKnobValue} from '@app/features/voice/components/mixer/BuiltinKnobFormat';
 import {masterLatencyLines, type MixerLatencyInfo} from '@app/features/voice/components/mixer/MasterLatency';
 import {isIoDetectErrorResponse, masterIoDetectLine, retainPreviousOnIoDetectError, type MixerIoDetectStatus} from '@app/features/voice/components/mixer/MasterIoDetect';
@@ -1054,7 +1059,7 @@ function PreampControl({
 					aria-valuemax={INPUT_PREAMP_MAX_PERCENT}
 					aria-valuenow={clamped}
 					aria-valuetext={`${clamped}% (${formatPreampDb(clamped)})`}
-					title={`${label}: ${clamped}% (${formatPreampDb(clamped)}) 内蔵・常設（Alt+クリックで100%）`}
+					title={`${label}: ${clamped}% (${formatPreampDb(clamped)}) 常設（Alt+クリックで100%）`}
 					onPointerDown={(event) => {
 						if (event.altKey) {
 							event.preventDefault();
@@ -1151,19 +1156,17 @@ export interface MixerInsertSlot {
 	/** External VST3 loading/reloading: slot face shows 読込中
 	 * (distinct from fault !); the track is silent, not dry. */
 	loading?: boolean;
-	/** Small badge text, e.g. 内蔵 for built-in inserts. */
+	/** Small badge text shown on the slot face, if any. */
 	badge?: string;
 	gr?: BuiltinLive;
 	onToggle?: () => void;
 	onToggleActive?: () => void;
 }
 
-const BUILTIN_INSERT_NAMES: Record<BuiltinInsertKind, string> = {
-	gate: 'iGATE',
-	eq: 'iEQ',
-	compressor: 'iCOMP',
-	gain: 'iLIMIT',
-};
+// Insert display names: shared constant (DesktopLabels), the
+// same values the backend and native engine use, no prefix.
+const BUILTIN_INSERT_NAMES: Record<BuiltinInsertKind, string> =
+	BUILTIN_PLUGIN_DISPLAY_NAMES;
 
 export interface MixerSendSlot {
 	routeId: string;
@@ -3346,7 +3349,7 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 	const scanPlugins = useCallback(async (explicit = false) => {
 		if (!isStudioPluginUiVisible()) return;
 		const api = (window as unknown as {fluxerStudio?: {scanVst3?: (f: Array<string>, mode?: unknown) => Promise<unknown>}}).fluxerStudio;
-		if (api?.scanVst3 == null) {setPluginError('VST3スキャンはデスクトップ版でのみ利用できます。内蔵プラグインは追加できます。'); setPluginScanned(true); return;}
+		if (api?.scanVst3 == null) {setPluginError(`VST3スキャンはデスクトップ版でのみ利用できます。${BUILTIN_PLUGIN_DISPLAY_NAMES_LABEL}は追加できます。`); setPluginScanned(true); return;}
 		setPluginLoading(true);
 		try {
 			// Scan cache is authoritative: opening the picker reads
@@ -3414,7 +3417,7 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 		).entries(),
 	];
 	return [
-		...(Object.keys(BUILTIN_INSERT_NAMES) as Array<BuiltinInsertKind>).map((kind) => ({id: `builtin:${kind}`, name: BUILTIN_INSERT_NAMES[kind], category: 'Built-in', badge: '内蔵'})),
+		...(Object.keys(BUILTIN_INSERT_NAMES) as Array<BuiltinInsertKind>).map((kind) => ({id: `builtin:${kind}`, name: BUILTIN_INSERT_NAMES[kind], category: 'プラグイン'})),
 		...shellModules.map(([path, mod]) => ({id: `shellgroup:${path}`, name: mod, category: 'WaveShell', badge: 'シェル', isShellGroup: true, groupKey: path})),
 		...pluginCatalog
 			// The shell file itself is never an insertable entry; its
@@ -3512,7 +3515,6 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 						label: slot.builtinKind != null ? BUILTIN_INSERT_NAMES[slot.builtinKind] : slot.name,
 						bypassed: slot.bypassed,
 						inactive: !slot.enabled,
-						badge: slot.builtinKind != null ? '内蔵' : undefined,
 						faultReason: (() => {
 							if (!slot.enabled || slot.bypassed) return undefined;
 							const fault = (props.latency?.pluginSlots ?? []).find(
@@ -3532,13 +3534,15 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 							const entry = (props.latency?.pluginSlots ?? []).find(
 								(candidate) => candidate.slotId === slot.id,
 							);
+							const displayName =
+								builtinPluginDisplayName(slot.builtinKind) ?? slot.name;
 							if (entry?.failed && slot.enabled && !slot.bypassed) {
-								return `${slot.name}: ${entry.reason ?? 'プラグイン故障（このトラックは無音）'}`;
+								return `${displayName}: ${entry.reason ?? 'プラグイン故障（このトラックは無音）'}`;
 							}
 							if (entry?.loading === true && slot.enabled && !slot.bypassed) {
-								return `${slot.name}: 読込中（このトラックは無音）`;
+								return `${displayName}: 読込中（このトラックは無音）`;
 							}
-							return slot.name;
+							return displayName;
 						})(),
 						onToggle: () =>
 							edit((draft) => {
@@ -3938,14 +3942,14 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 			.filter((slot) => faultReasonBySlotId.has(slot.id) && slot.enabled && !slot.bypassed)
 			.map(
 				(slot) =>
-					`プラグイン故障: ${slot.name || 'プラグイン'}（${faultReasonBySlotId.get(slot.id)}）。このトラックは無音です。手動バイパスにするとドライ通過できます。`,
+					`プラグイン故障: ${builtinPluginDisplayName(slot.builtinKind) ?? (slot.name || 'プラグイン')}（${faultReasonBySlotId.get(slot.id)}）。このトラックは無音です。手動バイパスにするとドライ通過できます。`,
 			);
 
 	const masterLatency: MixerLatencyInfo | null = (() => {
 		const base = props.latency ?? null;
 		if (base == null || base.pluginBreakdown || !base.pluginSlots?.length) return base;
 		const nameBySlot = new Map<string, string>(
-			displayedInsertSlots.map((slot) => [slot.id, slot.name || 'プラグイン'] as const),
+			displayedInsertSlots.map((slot) => [slot.id, builtinPluginDisplayName(slot.builtinKind) ?? (slot.name || 'プラグイン')] as const),
 		);
 		const parts = base.pluginSlots
 			.filter((slot) => slot.latencySamples > 0 || slot.failed)
