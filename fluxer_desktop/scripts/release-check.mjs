@@ -348,7 +348,7 @@ async function run() {
 	// neither, the proof fails by name instead of adopting
 	// the renderer's own stamp.
 	const expectedSourceSha =
-		[process.env.SOURCE_SHA, process.env.FLUXER_SOURCE_SHA, process.env.GITHUB_SHA]
+		[process.env.SOURCE_SHA, process.env.FLUXER_SOURCE_SHA]
 			.map((value) => value?.trim().toLowerCase())
 			.find((value) => value && /^[0-9a-f]{40}$/.test(value)) ?? undefined;
 	const packagedAppDir = packagedAppDirFor(options.app);
