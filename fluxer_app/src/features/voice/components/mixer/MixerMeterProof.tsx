@@ -143,7 +143,22 @@ export function MixerMeterProofLine({surface}: {surface: MixerMeterSurface}) {
 	}, []);
 	return (
 		<span
-			style={{fontSize: 11, opacity: 0.75, whiteSpace: 'nowrap'}}
+			// Fixed geometry: the counters grow every second, and as a
+			// nowrap flex item this line used to push the view controls
+			// and flip the settings mixer header's wrap point, shifting
+			// the strip bank below it (がたつき). It now shrinks and
+			// truncates inside its own box; siblings never move.
+			style={{
+				fontSize: 11,
+				opacity: 0.75,
+				whiteSpace: 'nowrap',
+				overflow: 'hidden',
+				textOverflow: 'ellipsis',
+				minWidth: 0,
+				flex: '1 1 0',
+				fontVariantNumeric: 'tabular-nums',
+				contain: 'layout paint',
+			}}
 			data-flx={`voice.mixer.meter-proof-${surface}`}
 		>
 			{formatMixerMeterProofCounters(surface, getMixerMeterProofCounters()[surface])}
