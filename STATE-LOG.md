@@ -1523,3 +1523,5 @@
 
 
 - 2026-12-16 Windows 2026.1216.55（run 49727786538、対象HEAD `5d1dcbdc`）診断ビルド失敗: x64成功337,939,460 bytes、arm64はindex配信・did-navigate 200・did-finish-load到達でもレンダラentry未実行、高・実信号1。通常ビルド／アップロード停止・診断ビルドのみ。証明モード全資産要求記録・NOT_FOUND常時警告・インラインnonceバンドル前マーカー＋error/unhandledrejection捕捉・void import catch段階記録を未コミット分として実装中。実機全門未了。
+
+- 2026-12-16 Windows 2026.1216.56（run 49731390193、対象HEAD `14184398`）診断ビルド失敗: x64成功337,939,923 bytes、arm64はinline-pre-bundle・index-entry到達、全資産23件200、エラー無しでもindexMain import未決着でentry未到達、高・実信号1、同一系統escalation。通常ビルド／アップロード停止・診断ビルドのみ。heartbeat5秒＋indexMain直接import16件逐次eagerマーカー（経過ms付き）を未コミット分として実装中。次は対応表付き再監査→診断ビルド1回で停止モジュール名指し→根本修正。実機全門未了。
