@@ -611,6 +611,7 @@ export function bindRoomEvents(
 				});
 				if (pub.source === Track.Source.Microphone) {
 					pub.setSubscribed(!getEffectiveAudioState().effectiveDeaf);
+					dependencies.participants.upsertParticipant(participant);
 					return;
 				}
 				const isWatchedScreenShare =
@@ -632,6 +633,11 @@ export function bindRoomEvents(
 					dependencies.subscriptions.reattachScreenShareAfterPublish(participant.identity, pub);
 					dependencies.subscriptions.reconcileSubscriptions();
 				}
+				// Snapshot must reflect the new publication now:
+				// an already-unmuted audio-share publish is the
+				// peer's only LIVE/card signal, and no later
+				// unmute event is guaranteed to refresh it.
+				dependencies.participants.upsertParticipant(participant);
 			} catch (error) {
 				logger.warn('Failed to handle published voice track', {
 					error,
