@@ -1883,6 +1883,12 @@ process.stdin.on('data', (chunk) => {
 		let command;
 		try { command = JSON.parse(line); } catch { continue; }
 		if (command.type === 'configure') {
+			// crash-after-ack: exit only on a reconfigure that
+			// arrives after an activity ack was emitted, so the
+			// parent establishes gate proof first and then
+			// triggers the exit deterministically (no wall-clock
+			// race against process start / pipe delivery).
+			if (mode === 'crash-after-ack' && globalThis.__activityAcked) process.exit(3);
 			const slots = [...(command.profile.voiceFx?.vst3Slots || []), ...(command.profile.masterInserts || [])];
 			for (const slot of slots) {
 				if (!slot.empty && slot.path && !slot.bypassed) {
@@ -1920,7 +1926,7 @@ process.stdin.on('data', (chunk) => {
 			emit({type: 'editor-closed', slotId: command.slotId, x: 1, y: 2});
 		}
 		if (command.type === 'activity') {
-			const ackGate = () => emit({type: 'activity-ack', gateSeq: command.gateSeq, voiceSendMuted: command.voiceSendMuted === true, pushToTalkGated: command.pushToTalkGated === true, masterSendBlocked: command.masterSendBlocked === true, playbackRoute: command.playbackRoute || 'unknown'});
+			const ackGate = () => { globalThis.__activityAcked = true; emit({type: 'activity-ack', gateSeq: command.gateSeq, voiceSendMuted: command.voiceSendMuted === true, pushToTalkGated: command.pushToTalkGated === true, masterSendBlocked: command.masterSendBlocked === true, playbackRoute: command.playbackRoute || 'unknown'}); };
 			if (mode === 'gate-ack' || !mode.startsWith('gate-')) ackGate();
 			else if (mode === 'gate-ack-after-block') {
 				if (command.masterSendBlocked === true) globalThis.__gateAckArmed = true;
@@ -2578,7 +2584,16 @@ describe('StudioEngine lifecycle (fake engine process)', () => {
 		const {engine} = makeEngine('gate-ack');
 		const profile = profileWithSlot();
 		engine.setActivity({...IDLE_ACTIVITY, studioUiVisible: true, playbackRoute: 'default'}, profile);
-		await waitFor(() => engine.getStatus().ready);
+		// Ready is not ack proof: establish that the engine
+		// actually acked the 'default' route before asking for
+		// 'explicit', so the failure below is a proven route
+		// mismatch, not merely an ack still in flight (slow
+		// runner pipe delivery made lastEngineAck null here).
+		await waitFor(
+			() =>
+				engine.getStatus().ready &&
+				engine.getGateAckSnapshot().lastEngineAck?.playbackRoute === 'default',
+		);
 		const ack = await engine.waitForGateAck(
 			{voiceSendMuted: false, pushToTalkGated: false, masterSendBlocked: false, playbackRoute: 'explicit'},
 			300,
@@ -2589,20 +2604,56 @@ describe('StudioEngine lifecycle (fake engine process)', () => {
 	});
 
 	it('engine exit in a live send discards gate proof and latches named no-send', async () => {
-		const {engine} = makeEngine('crash', {pcmWatchdogMs: 60000});
+		// Capture latch snapshots as they are broadcast: the
+		// latch is transient (respawn + owner self-recovery
+		// legitimately clears it), so polling the current
+		// snapshot can miss the named no-send state entirely.
+		const gateSnapshots: Array<{
+			failed: boolean;
+			lastError: string | null;
+			counters: {proofDiscards: number};
+			engineGeneration: number;
+		}> = [];
+		const {engine} = makeEngine(
+			'crash-after-ack',
+			{pcmWatchdogMs: 60000},
+			{
+				onGateAckChange: (snapshot: (typeof gateSnapshots)[number]) =>
+					gateSnapshots.push(snapshot),
+			},
+		);
 		const profile = profileWithSlot();
 		engine.setActivity({...IDLE_ACTIVITY, inCall: true, playbackRoute: 'default'}, profile);
-		await waitFor(() => engine.getStatus().ready);
+		// Establish proof first (ready alone is not proof);
+		// the fake exits only on the reconfigure below, never
+		// on a wall-clock timer racing proof delivery.
+		await waitFor(
+			() =>
+				engine.getStatus().ready &&
+				engine.getGateAckSnapshot().lastEngineAck?.playbackRoute === 'default',
+		);
 		const ack = await engine.waitForGateAck(
 			{voiceSendMuted: false, pushToTalkGated: false, masterSendBlocked: false, playbackRoute: 'default'},
 			1000,
 		);
 		expect(ack.ok).toBe(true);
-		await waitFor(() => engine.getGateAckSnapshot().failed);
-		const snapshot = engine.getGateAckSnapshot();
+		engine.configure({...profile, settings: {...profile.settings, masterGainDb: -3}});
+		await waitFor(() =>
+			gateSnapshots.some(
+				(snapshot) =>
+					snapshot.failed && (snapshot.lastError ?? '').includes('engine-proof-discarded'),
+			),
+		);
+		const snapshot = gateSnapshots.find(
+			(candidate) =>
+				candidate.failed && (candidate.lastError ?? '').includes('engine-proof-discarded'),
+		)!;
 		expect(snapshot.counters.proofDiscards).toBeGreaterThanOrEqual(1);
 		expect(snapshot.lastError).toContain('engine-proof-discarded');
 		expect(snapshot.engineGeneration).toBeGreaterThanOrEqual(1);
+		// The discard counter is cumulative evidence and must
+		// survive the respawn/recovery that clears the latch.
+		expect(engine.getGateAckSnapshot().counters.proofDiscards).toBeGreaterThanOrEqual(1);
 	});
 
 });
