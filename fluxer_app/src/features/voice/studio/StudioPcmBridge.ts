@@ -389,6 +389,53 @@ export interface StudioBridgePublishCounters {
 	 * instead of queueing behind a hung mute/unmute. */
 	readonly activeCoalesced: number;
 	readonly lastGateReason: string | null;
+	/** Publish-gate refusals by `label:reason` (episode-deduped
+	 * like gateRefusals): which hop refused, not just how many. */
+	readonly gateRefusalsByReason?: Readonly<Record<string, number>>;
+	/** Publications found stale (absent from the participant)
+	 * and cleared for republish instead of trusted forever. */
+	readonly staleRepublishes?: number;
+	/** Bus-1 (Master) PCM frames received by this bridge. */
+	readonly bus1Frames?: number;
+}
+
+/**
+ * Is this publication actually live in the participant?
+ * True: present by identity or track sid. False: the
+ * participant's publication map is readable and it is not
+ * there — the publication is stale (unpublished externally,
+ * reconnect/hot-swap, standard-mic removal sweep) and must
+ * be cleared + republished, never trusted as the send.
+ * Null: presence unknown (no readable map); callers keep
+ * the publication rather than churn on absent evidence.
+ * Pure, exported for tests.
+ */
+export function isStudioPublicationLiveInParticipant(
+	participant: {
+		readonly trackPublications?: {
+			values(): Iterable<{readonly trackSid?: string | null}>;
+		} | null;
+	} | null | undefined,
+	publication: {readonly trackSid?: string | null} | null | undefined,
+): boolean | null {
+	if (publication == null) return false;
+	const publications = participant?.trackPublications;
+	if (publications == null || typeof publications.values !== 'function') return null;
+	try {
+		for (const candidate of publications.values()) {
+			if (candidate === publication) return true;
+			if (
+				publication.trackSid != null &&
+				publication.trackSid !== '' &&
+				candidate?.trackSid === publication.trackSid
+			) {
+				return true;
+			}
+		}
+	} catch {
+		return null;
+	}
+	return false;
 }
 
 export interface StudioWorkletProofCounters {
@@ -887,6 +934,8 @@ export async function startStudioPcmBridge(
 		lastPublishFailureReason: null as string | null,
 		activeCoalesced: 0,
 		lastGateReason: null as string | null,
+		gateRefusalsByReason: {} as Record<string, number>,
+		staleRepublishes: 0,
 	};
 
 	/**
@@ -939,6 +988,8 @@ export async function startStudioPcmBridge(
 		 * let an older mute/unmute land last. */
 		activeSeq: number;
 		activeQueue: StudioCoalescedTransitionQueue;
+		/** Last stale-publication verification (frame throttle). */
+		lastStaleCheckAtMs: number;
 	}
 	const masterState: BusState = {
 		bus: 1,
@@ -963,6 +1014,7 @@ export async function startStudioPcmBridge(
 		nextPublishRetryAtMs: 0,
 		activeSeq: 0,
 		activeQueue: new StudioCoalescedTransitionQueue(STUDIO_PUBLISH_TIMEOUT_MS + STUDIO_TRACK_ACTIVE_TIMEOUT_MS + 1_000),
+		lastStaleCheckAtMs: 0,
 	};
 	const shareState: BusState = {
 		bus: 2,
@@ -987,6 +1039,7 @@ export async function startStudioPcmBridge(
 		nextPublishRetryAtMs: 0,
 		activeSeq: 0,
 		activeQueue: new StudioCoalescedTransitionQueue(STUDIO_PUBLISH_TIMEOUT_MS + STUDIO_TRACK_ACTIVE_TIMEOUT_MS + 1_000),
+		lastStaleCheckAtMs: 0,
 	};
 	// Share desired means designated+enabled; suppression is a
 	// separate flip so lifting it republishes without restart.
@@ -1088,8 +1141,32 @@ export async function startStudioPcmBridge(
 	}
 
 	function ensurePublished(state: BusState): Promise<LocalTrackPublication | null> {
-		if (stopped || state.publication != null) {
-			return Promise.resolve(state.publication);
+		if (stopped) return Promise.resolve(state.publication);
+		if (state.publication != null) {
+			// Verify, never trust: a publication the participant
+			// no longer holds (external unpublish, reconnect,
+			// removal sweep) is stale. Returning it forever
+			// pinned the call at no-publication while every
+			// local flag said published. Clear it and fall
+			// through to republish on the still-proven PCM
+			// episode (same bus feed; no intent flip happened).
+			state.lastStaleCheckAtMs = Date.now();
+			if (isStudioPublicationLiveInParticipant(participant, state.publication) !== false) {
+				return Promise.resolve(state.publication);
+			}
+			publishCounters.staleRepublishes += 1;
+			console.warn(`[studio] ${state.label} publication stale (absent from participant); republishing`);
+			const index = publications.indexOf(state.publication);
+			if (index >= 0) publications.splice(index, 1);
+			state.publication = null;
+			state.publishedName = null;
+			state.publishedIdentity = null;
+			if (state.created != null) {
+				state.created.track.enabled = false;
+				state.created.track.stop();
+				state.created = null;
+				state.worklet = null;
+			}
 		}
 		if (state.publishInFlight != null) return state.publishInFlight;
 		const gate = publishGate(state);
@@ -1098,7 +1175,10 @@ export async function startStudioPcmBridge(
 			// episode, not once per 5 ms PCM frame.
 			if (publishCounters.lastGateReason !== `${state.label}:${gate.reason}`) {
 				publishCounters.gateRefusals += 1;
-				publishCounters.lastGateReason = `${state.label}:${gate.reason}`;
+				const key = `${state.label}:${gate.reason}`;
+				publishCounters.gateRefusalsByReason[key] =
+					(publishCounters.gateRefusalsByReason[key] ?? 0) + 1;
+				publishCounters.lastGateReason = key;
 			}
 			return Promise.resolve(null);
 		}
@@ -1418,10 +1498,17 @@ export async function startStudioPcmBridge(
 			}
 			if (!state.desired || state.suppressed || stopped) return;
 			state.created?.node.port.postMessage(frame.samples);
-			if (state.publication == null && state.publishInFlight == null) {
+			if (
+				state.publishInFlight == null &&
+				(state.publication == null || nowMs - state.lastStaleCheckAtMs >= 250)
+			) {
 				// PCM just proved this bus: publish (muted) now.
-				// Failure backs off inside ensurePublished and
-				// the lifecycle watchdog names the no-send.
+				// A live publication is re-verified against the
+				// participant at most every 250 ms so an external
+				// unpublish is cleared + republished by the frame
+				// stream itself. Failure backs off inside
+				// ensurePublished and the lifecycle watchdog
+				// names the no-send.
 				void ensurePublished(state).catch((error: unknown) => {
 					console.warn(`[studio] ${state.label} publish failed; explicit no-send`, error);
 				});
@@ -1464,6 +1551,9 @@ export async function startStudioPcmBridge(
 		const publication = state.publication;
 		if (publication.track?.mediaStreamTrack !== track) {
 			return absent(`${state.label} publication missing`);
+		}
+		if (isStudioPublicationLiveInParticipant(participant, publication) === false) {
+			return absent(`${state.label} publication stale (absent from participant)`);
 		}
 		const sender = publication.track?.sender ?? null;
 		const base: StudioMasterSenderProof = {
@@ -1604,15 +1694,23 @@ export async function startStudioPcmBridge(
 		setShareDirectActive(active: boolean): Promise<void> {
 			return setActive(shareState, active);
 		},
-		masterPublished: () => masterState.publication != null,
-		shareDirectPublished: () => shareState.publication != null,
+		masterPublished: () =>
+			masterState.publication != null &&
+			isStudioPublicationLiveInParticipant(participant, masterState.publication) !== false,
+		shareDirectPublished: () =>
+			shareState.publication != null &&
+			isStudioPublicationLiveInParticipant(participant, shareState.publication) !== false,
 		masterContentCounters: () => masterState.meter.snapshot(),
 		shareDirectContentCounters: () => shareState.meter.snapshot(),
 		masterWorkletCounters: () => (masterState.worklet == null ? null : {...masterState.worklet}),
 		shareDirectWorkletCounters: () => (shareState.worklet == null ? null : {...shareState.worklet}),
 		contextSampleRate: () => context.sampleRate,
 		contextState: () => context.state,
-		publishCounters: () => ({...publishCounters}),
+		publishCounters: () => ({
+			...publishCounters,
+			gateRefusalsByReason: {...publishCounters.gateRefusalsByReason},
+			bus1Frames: masterState.meter.snapshot().frames,
+		}),
 		stop(): Promise<void> {
 			if (stopPromise != null) return stopPromise;
 			// Fail closed at stop START, not after cleanup:
