@@ -27,6 +27,7 @@ import {
 	STEREO_BUS_DISPLAY_NAME,
 } from '@app/features/voice/components/mixer/MinimalMixer';
 import {setStudioMixerOpen} from '@app/features/voice/components/mixer/StudioMixerPanel';
+import {BUILTIN_PLUGIN_DISPLAY_NAMES_LABEL} from '@fluxer/desktop_ipc/src/DesktopLabels';
 import {getSectionDefinition} from '@app/features/user/components/settings_utils/SettingsSectionRegistry';
 import {useLingui} from '@lingui/react/macro';
 import {observeDynamicDisplay} from '@app/features/voice/studio/DynamicDisplayVisibility';
@@ -42,6 +43,7 @@ import {
 	isStudioSettingsSectionVisible,
 } from '@app/features/voice/studio/StudioSendPolicy';
 import {ensureFixedTrackInputVolumeMigrated} from '@app/features/voice/studio/FixedInputVolume';
+import {StudioBridgeDiagnostics} from '@app/features/voice/studio/StudioBridgeDiagnostics';
 import {getNativePlatformSync, isLinuxWaylandDesktopSession} from '@app/features/ui/utils/NativeUtils';
 import type React from 'react';
 import {useCallback, useEffect, useId, useRef, useState} from 'react';
@@ -1072,6 +1074,17 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 		void detectMachineRef.current(true);
 	}, [profile]);
 
+	// Diagnostics render in every branch (no api / load error /
+	// loading / normal) and start expanded: they are the
+	// evidence for exactly the failures that land the user in
+	// the error branches, and a collapsed accordion does not
+	// mount its children, so the 1 s counter read never ran
+	// until a click the user had no reason to make.
+	const bridgeDiagnosticsSection = (
+		<Section id="studio-bridge-diagnostics" title="音声ブリッジ診断" defaultOpen>
+			<StudioBridgeDiagnostics />
+		</Section>
+	);
 	if (!api) {
 		return (
 			<SettingsTabContainer data-flx="user.studio-tab.settings-tab-container">
@@ -1079,6 +1092,7 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 					<p className={styles.err}>スタジオ未読込。標準の音声・ビデオ設定は使用可。</p>
 					<AudioSettingsSection data-flx="user.studio-tab.audio-settings-section" />
 					<VideoSettingsSection data-flx="user.studio-tab.video-settings-section" />
+					{bridgeDiagnosticsSection}
 					<InCallSettingsSection data-flx="user.studio-tab.in-call-settings-section" />
 				</div>
 			</SettingsTabContainer>
@@ -1091,6 +1105,7 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 					<p className={styles.err}>{loadError}</p>
 					<AudioSettingsSection data-flx="user.studio-tab.audio-settings-section" />
 					<VideoSettingsSection data-flx="user.studio-tab.video-settings-section" />
+					{bridgeDiagnosticsSection}
 					<InCallSettingsSection data-flx="user.studio-tab.in-call-settings-section" />
 				</div>
 			</SettingsTabContainer>
@@ -1103,6 +1118,7 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 					<Note>スタジオ読み込み中…</Note>
 					<AudioSettingsSection data-flx="user.studio-tab.audio-settings-section" />
 					<VideoSettingsSection data-flx="user.studio-tab.video-settings-section" />
+					{bridgeDiagnosticsSection}
 					<InCallSettingsSection data-flx="user.studio-tab.in-call-settings-section" />
 				</div>
 			</SettingsTabContainer>
@@ -1405,7 +1421,7 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 					<div className={styles.row}>
 						<Btn onClick={() => { setStudioMixerOpen(true); ModalCommands.popByModalType('user-settings'); }}>ミキサーを開く</Btn>
 					</div>
-					<Note>内蔵4種（iEQ／iGATE／iCOMP／iLIMIT）は固定・追加入力・{STEREO_BUS_DISPLAY_NAME}共用、レイテンシ0。Masterにプラグインなし。</Note>
+					<Note>{BUILTIN_PLUGIN_DISPLAY_NAMES_LABEL}は固定・追加入力・{STEREO_BUS_DISPLAY_NAME}共用、レイテンシ0。Masterにプラグインなし。</Note>
 					<div className={styles.row}>
 						<Btn
 							onClick={() => {
@@ -1598,6 +1614,7 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 				</Section>
 				</>}
 				/>
+				{bridgeDiagnosticsSection}
 				<InCallSettingsSection data-flx="user.studio-tab.in-call-settings-section" />
 			</div>
 		</SettingsTabContainer>
