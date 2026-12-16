@@ -14,8 +14,7 @@
 
 import {
 	AUDIO_SHARE_OUTPUT_GROUPS,
-	AUDIO_SHARE_RENDER_LOOPBACK_REASON,
-	isAudioShareOutputShareable,
+	audioShareOutputShareability,
 	audioShareCandidateLabel,
 	audioShareOutputCandidates,
 	maxChannelPairStartForPlatform,
@@ -24,17 +23,21 @@ import {
 	toAudioShareOutputSelection,
 	type AudioShareOutputCandidate,
 	type AudioShareOutputSelection,
+	type AudioShareShareabilityContext,
 } from '@app/features/voice/components/mixer/AudioShareOutput';
 import {isIoDetectErrorResponse} from '@app/features/voice/components/mixer/MasterIoDetect';
 import {getNativePlatformSync} from '@app/features/ui/utils/NativeUtils';
 import {enumerateShareInputs} from '@app/features/voice/studio/ShareInputsEnumeration';
-import {useEffect, useState} from 'react';
+import VoiceSettings from '@app/features/voice/state/VoiceSettings';
+import {studioPlaybackRouteForOutputDeviceId} from '@app/features/voice/engine/StudioVoiceGate';
+import {autorun} from 'mobx';
+import {useEffect, useMemo, useState} from 'react';
 
 export type {AudioShareOutputCandidate, AudioShareOutputSelection};
 
 /**
  * Designated-output candidates (app output / IF loopback
- * pair only; output-device loopback is never offered), enumerated through the same
+ * pair / output device), enumerated through the same
  * listShareInputs API as the strip I/O selectors. Null while
  * loading; empty when the bridge or enumeration is unavailable.
  * Enumeration only runs while `enabled` (picker Studio tab open /
@@ -71,6 +74,32 @@ export function useAudioShareOutputCandidates(
 	return candidates;
 }
 
+/**
+ * Current proof context for output-device shareability: the
+ * playback route from the single standard output setting
+ * (VoiceSettings.outputDeviceId; 'default' = default route,
+ * anything else = explicit device whose WASAPI identity cannot
+ * be proven from the renderer) plus the current candidates.
+ * Re-renders the caller when the playback route changes, so a
+ * live output-device share stops reading as shareable the
+ * moment playback leaves the default route.
+ */
+export function useAudioShareShareabilityContext(
+	candidates: Array<AudioShareOutputCandidate> | null,
+): AudioShareShareabilityContext {
+	const [playbackRoute, setPlaybackRoute] = useState<'default' | 'explicit'>(
+		studioPlaybackRouteForOutputDeviceId(VoiceSettings.outputDeviceId),
+	);
+	useEffect(
+		() =>
+			autorun(() => {
+				setPlaybackRoute(studioPlaybackRouteForOutputDeviceId(VoiceSettings.outputDeviceId));
+			}),
+		[],
+	);
+	return useMemo(() => ({playbackRoute, candidates}), [playbackRoute, candidates]);
+}
+
 interface AudioShareOutputSelectProps {
 	/** Saved designation (`settings.audioShareOutput`, unparsed). */
 	designatedRaw: unknown;
@@ -85,8 +114,9 @@ interface AudioShareOutputSelectProps {
  * The one designated-output selector. A saved designation that
  * enumeration no longer finds stays visible as （一覧に未検出）
  * instead of silently clearing the shared state. A saved
- * render-loopback designation stays visible with the reason it
- * cannot be shared and counts as undesignated until reselected.
+ * output-device designation stays visible; when separation
+ * from own playback is not proven it carries the explicit
+ * reason and counts as undesignated until the condition holds.
  */
 export function AudioShareOutputSelect({
 	designatedRaw,
@@ -96,7 +126,9 @@ export function AudioShareOutputSelect({
 	dataFlxPrefix,
 	onSelect,
 }: AudioShareOutputSelectProps) {
+	const shareabilityContext = useAudioShareShareabilityContext(candidates);
 	const designated = parseAudioShareOutput(designatedRaw);
+	const designatedShareability = audioShareOutputShareability(designated, shareabilityContext);
 	const designatedValue = audioShareOutputValue(designated);
 	const list = candidates ?? [];
 	const designatedInList = list.some(
@@ -106,7 +138,7 @@ export function AudioShareOutputSelect({
 		<select
 			className={className}
 			aria-label="音声共有アウトプット（共有する音声）"
-			title="音声共有アウトプット: 共有する音声（アプリ出力／IFループバック入力ペアのみ。出力デバイス直接共有は自再生音を分離できないため不可）。直接共有経路で送り、画面・システム音声とは二重にしません。再生アウトプット（標準出力）とは別の指定です"
+			title="音声共有アウトプット: 共有する音声（アプリ出力／IFループバック入力ペア／出力デバイス）。出力デバイスは再生先が既定経路で既定出力でない場合だけ共有でき、分離を証明できない場合は理由を表示して止めます。直接共有経路で送り、画面・システム音声とは二重にしません。再生アウトプット（標準出力）とは別の指定です"
 			value={designatedValue}
 			disabled={disabled || candidates == null}
 			onChange={(event) => {
@@ -128,13 +160,13 @@ export function AudioShareOutputSelect({
 			</option>
 			{designated != null && !designatedInList && (
 				<option value={designatedValue} data-flx={`${dataFlxPrefix}.audio-share-output-option`}>
-					{isAudioShareOutputShareable(designated)
+					{designatedShareability.shareable
 						? `${designated.name}${
 								designated.group === 'capture' && (designated.channelPairStart ?? 0) > 0
 									? `（Ch ${(designated.channelPairStart ?? 0) + 1}-${(designated.channelPairStart ?? 0) + 2}）`
 									: ''
 							}（一覧に未検出）`
-						: `${designated.name}（共有不可・未指定扱い: ${AUDIO_SHARE_RENDER_LOOPBACK_REASON}）`}
+						: `${designated.name}（共有不可・未指定扱い: ${designatedShareability.reason}）`}
 				</option>
 			)}
 			{AUDIO_SHARE_OUTPUT_GROUPS.map(([group, label]) => (
@@ -147,7 +179,7 @@ export function AudioShareOutputSelect({
 								value={audioShareOutputValue(candidate)}
 								data-flx={`${dataFlxPrefix}.audio-share-output-option`}
 							>
-								{audioShareCandidateLabel(candidate)}
+								{audioShareCandidateLabel(candidate, shareabilityContext)}
 							</option>
 						))}
 				</optgroup>
