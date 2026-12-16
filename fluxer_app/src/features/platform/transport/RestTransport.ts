@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-// Structural fix (2026.1216.68): arm64 evaluation stopped in the
-// msg/Logger initialization half (init-end reached, init-msg-start
-// absent). The msg descriptor and Logger are therefore created
-// lazily on first use, never during initial module evaluation;
-// diagnostic chunk splits/markers are removed.
+// Structural fix (2026.1216.68/.69): arm64 evaluation stopped in
+// the msg/Logger initialization half; .69 then rejected with
+// 'The macro you imported from "@lingui/core/macro" is being
+// executed outside the context of compilation', i.e. the msg macro
+// import was not transformed in the arm64 build. This module
+// therefore imports no macro: the descriptor is a plain
+// MessageDescriptor (locale msgid is the message itself) and the
+// Logger is created lazily on first use.
 
 import {accountRestrictionFromBody} from '@app/features/auth/state/AccountRestriction';
 import {isDesktopLocalAppDocument, isDesktopLocalAppOrigin} from '@app/features/platform/DesktopLocalAppRuntime';
@@ -40,8 +43,7 @@ import {
 	LOCAL_APP_UPLOAD_ID_HEADER,
 } from '@fluxer/desktop_ipc/src/LocalAppRouteContract';
 import {isObjectLike as isRecord} from '@fluxer/record_utils/src/RecordGuards';
-import {i18n} from '@lingui/core';
-import {msg} from '@lingui/core/macro';
+import {i18n, type MessageDescriptor} from '@lingui/core';
 
 const RETRY_BACKOFF_BASE_MS = 1000;
 const RETRY_BACKOFF_CAP_MS = 30_000;
@@ -70,11 +72,7 @@ function getLog(): Logger {
 	return cachedLog;
 }
 
-let cachedTooManyRequestsDescriptor: ReturnType<typeof msg> | null = null;
-function tooManyRequestsDescriptor(): ReturnType<typeof msg> {
-	cachedTooManyRequestsDescriptor ??= msg({message: 'Too many requests. Try again later.'});
-	return cachedTooManyRequestsDescriptor;
-}
+const TOO_MANY_REQUESTS_DESCRIPTOR: MessageDescriptor = {message: 'Too many requests. Try again later.'};
 
 type RestMode = NonNullable<RestRequestOptions['mode']>;
 type PlanOptions = RestRequestOptions & {skipIntercept?: boolean};
@@ -689,7 +687,7 @@ function synthesizePacingReply<T>(_plan: Plan, hit: PacingEntry): RestResponse<T
 		'content-type': 'application/json',
 	};
 	const payload = {
-		message: hit.note ?? i18n._(tooManyRequestsDescriptor()),
+		message: hit.note ?? i18n._(TOO_MANY_REQUESTS_DESCRIPTOR),
 		retry_after: remaining / 1000,
 		global: false,
 		...(hit.code !== undefined ? {code: hit.code} : {}),
