@@ -65,6 +65,7 @@ import {
 	getDiscordNotifications,
 	loginDiscordBot,
 	pushDiscordPcm,
+	flushDiscordShareBacklog,
 	scaleDiscordSendPcm,
 	setDiscordMessageActivitySink,
 	setDiscordNotificationSink,
@@ -76,10 +77,10 @@ import {
 	sendDiscordMessage,
 	setDiscordSending,
 } from '@electron/main/DiscordBotAdapter';
-import {locateStudioEngineBinary, mergePluginStateIntoProfile, StudioEngine} from '@electron/main/StudioEngine';
+import {audioShareProofBlockedState, audioShareProofProvenState, locateStudioEngineBinary, mergePluginStateIntoProfile, StudioEngine, suppressionMaterialKeyOf} from '@electron/main/StudioEngine';
 import {execFile, type ExecFileOptionsWithStringEncoding} from 'node:child_process';
 import * as os from 'node:os';
-import {ActivityAggregator, IDLE_ACTIVITY, PowerManager, type ActivityReport, type ActivityState} from '@electron/studio/Activity';
+import {ActivityAggregator, IDLE_ACTIVITY, PowerManager, ScreenReportLease, type ActivityReport, type ActivityState} from '@electron/studio/Activity';
 import {
 	allInsertSlots, defaultStudioProfile, FIXED_STUDIO_SETTINGS, isBuiltinSlot, type StudioProfile} from '@electron/studio/Types';
 import {app, BrowserWindow, ipcMain} from 'electron';
@@ -374,8 +375,11 @@ let registered = false;
 let lastEncodeOverload = false;
 const powerManager = new PowerManager();
 const activityAggregator = new ActivityAggregator();
-/** Latest renderer gate-report seq: only it may latch fail-closed. */
-let latestGateReportSeq = 0;
+// Gate-report ordering is owned by main StudioEngine's
+// monotonic wait token, never by renderer gateSeq: that seq
+// restarts at 1 on renderer reload and differs per window,
+// so comparing it here wedged every post-reload report as
+// "superseded" behind the pre-reload high-water mark.
 let lastActivity: ActivityState = IDLE_ACTIVITY;
 
 /**
@@ -435,6 +439,38 @@ function applyActivityReport(reportInput: ActivityReport, profile?: StudioProfil
 	broadcastBridgeState();
 	return lastActivity;
 }
+/** Screen suppression report lease (single owner in main):
+ * renderer owner re-reports periodically, reports are bound
+ * to the reporting window, and expiry/destruction clears
+ * the screen contribution with named counters. */
+const screenReportLease = new ScreenReportLease();
+const screenLeaseBoundWindows = new Set<number>();
+function clearScreenReportContribution(reason: string): void {
+	logger.warn('Studio screen report cleared', {reason});
+	studioEngine.noteScreenReportSeq(screenReportLease.snapshot(Date.now()).seq);
+	applyActivityReport({
+		source: 'screen',
+		liveSharing: false,
+		screenShareAudioDirect: false,
+		screenShareAudioOutput: null,
+	});
+	broadcastBridgeState();
+}
+function screenReportBridgeSnapshot(): unknown {
+	const lease = screenReportLease.snapshot(Date.now());
+	return {
+		ownerWindowId: lease.ownerWindowId,
+		seq: lease.seq,
+		liveSharing: lease.liveSharing,
+		screenShareAudioDirect: lease.screenShareAudioDirect,
+		lastFailure: lease.lastFailure,
+		counters: {
+			...lease.counters,
+			engineAck: studioEngine.getScreenAckCounters(),
+		},
+	};
+}
+
 /**
  * Low-spec auto-degradation sampling (main process): while a call /
  * live share is active, sample machine load every 2 s and drive the
@@ -686,10 +722,137 @@ function queuePcmForRenderer(
 	return true;
 }
 
+/**
+ * Engine separation-proof verdict is blocking only when it
+ * actually evaluated and blocked; 'not-evaluated' (no send
+ * needs the share yet) and no verdict keep the saved intent,
+ * and the engine evaluates before capturing anything.
+ */
+function audioShareProofBlocked(): boolean {
+	// Shared verdict rule (StudioEngine owner): any named
+	// blocked code blocks even if shareable disagrees, and an
+	// expired/unmeasured-age Proven blocks as proof-stale.
+	return audioShareProofBlockedState(studioEngine.getSuppressionState());
+}
+
+/**
+ * Same-output suppression snapshot for the renderer bridge:
+ * verdict (signal-proven / structural / unproven / none),
+ * suppressed ids, measured peaks, routes, generation and
+ * episode counters, with snapshot time + staleness. Without
+ * this hop the bridge consumer only saw separation-proof
+ * counters and could not tell proven suppression from an
+ * unproven doubling risk.
+ */
+function suppressionBridgeSnapshot(): unknown {
+	const suppression = studioEngine.getSuppressionState();
+	if (suppression == null) return null;
+	// Retiring-capture evidence rides the 1 Hz diagnostics,
+	// not the suppression snapshot: without this hop the
+	// count / reaped joins / oldest pending stop never
+	// reached the renderer, so a wedged capture thread was
+	// invisible where the user looks.
+	const diag = studioEngine.getLatencyDiagnostics();
+	return {
+		screenShareDirect: suppression.screenShareDirect,
+		// Wanted as overwritten by main's single snapshot,
+		// with its state/seq/generation and the not-evaluated
+		// episode counters (transported even when the engine
+		// has not reported: suppression is the main placeholder).
+		audioShareWanted: suppression.audioShareWanted,
+		audioShareWantedState: suppression.audioShareWantedState ?? null,
+		audioShareWantedSeq: suppression.audioShareWantedSeq ?? null,
+		audioShareWantedGeneration: suppression.audioShareWantedGeneration ?? null,
+		audioShareNotEvaluatedAgeMs: suppression.audioShareNotEvaluatedAgeMs ?? null,
+		audioShareNotEvaluatedEpisodes: suppression.audioShareNotEvaluatedEpisodes ?? null,
+		audioShareNotEvaluatedExpiries: suppression.audioShareNotEvaluatedExpiries ?? null,
+		audioShareDirectLive: suppression.audioShareDirectLive,
+		audioShareSuppressed: suppression.audioShareSuppressed,
+		suppressedSourceIds: [...suppression.suppressedSourceIds],
+		suppressedPeakDb: suppression.suppressedPeakDb,
+		suppressedEpisodePeakDb: suppression.suppressedEpisodePeakDb ?? null,
+		suppressedRoutes: suppression.suppressedRoutes,
+		verdict: suppression.suppressionVerdict ?? null,
+		reason: suppression.suppressionReason ?? null,
+		generation: suppression.suppressionGeneration ?? null,
+		reportSeq: suppression.suppressionReportSeq ?? null,
+		startedEvents: suppression.suppressionStartedEvents ?? null,
+		releasedEvents: suppression.suppressionReleasedEvents ?? null,
+		unprovenEvents: suppression.suppressionUnprovenEvents ?? null,
+		overlapExcluded: suppression.overlapExcluded ?? null,
+		overlapExcludedStartedEvents: suppression.overlapExcludedStartedEvents ?? null,
+		overlapExcludedReleasedEvents: suppression.overlapExcludedReleasedEvents ?? null,
+		staleReportsDiscarded: suppression.suppressionStaleReportsDiscarded ?? null,
+		incompleteReportsDiscarded: suppression.suppressionIncompleteReportsDiscarded ?? null,
+		captureLive: suppression.audioShareCaptureLive ?? null,
+		captureStopping: suppression.audioShareCaptureStopping ?? null,
+		proofStopEvents: suppression.audioShareProofStopEvents ?? null,
+		proofEpisode: suppression.audioShareProofEpisode ?? null,
+		shareDirectPcmDroppedEvents: suppression.shareDirectPcmDroppedEvents ?? null,
+		discordSharePcmDroppedEvents: suppression.discordSharePcmDroppedEvents ?? null,
+		staleEnginePcmChunksDropped: suppression.staleEnginePcmChunksDropped ?? null,
+		engineGeneration: suppression.engineGeneration ?? null,
+		retiringCaptureCount: diag?.retiringCaptureCount ?? null,
+		retiringCaptureReapedEvents: diag?.retiringCaptureReapedEvents ?? null,
+		shareCaptureStopPendingMs: diag?.shareCaptureStopPendingMs ?? null,
+		retiringCapturePendingMs: diag?.retiringCapturePendingMs ?? null,
+		retiringCaptureSource: diag?.retiringCaptureSource ?? null,
+		retiringNoSendSources: diag?.retiringNoSendSources ?? null,
+		retiringEpisodeEvents: diag?.retiringEpisodeEvents ?? null,
+		retiringExpiryEvents: diag?.retiringExpiryEvents ?? null,
+		retiringRecoveryEvents: diag?.retiringRecoveryEvents ?? null,
+		retiringDiscardedEvents: diag?.retiringDiscardedEvents ?? null,
+		atMs: suppression.atMs,
+		stale: suppression.suppressionStale ?? null,
+	};
+}
+
+/** Material suppression identity for bridge broadcasts:
+ * verdict/ids/routes/counters/generation changes push at
+ * once (including via the 1 Hz diagnostics snapshot when a
+ * state event was lost); peak/age churn does not. */
+function suppressionMaterialKey(): string {
+	// Shared material key (StudioEngine owner) includes the
+	// separation-proof tuple/generation/discard counters, so a
+	// proof flip healed by diagnostics broadcasts at once.
+	// Retiring count/reaped and the pending-stop deadline
+	// crossing are material too (pending age itself churns
+	// every second and stays out of the key).
+	const diag = studioEngine.getLatencyDiagnostics();
+	const retiringKey = [
+		diag?.retiringCaptureCount ?? '',
+		diag?.retiringCaptureReapedEvents ?? '',
+		diag?.retiringCaptureSource ?? '',
+		(diag?.retiringNoSendSources ?? []).join(','),
+		diag?.retiringEpisodeEvents ?? '',
+		diag?.retiringExpiryEvents ?? '',
+		diag?.retiringRecoveryEvents ?? '',
+		diag?.retiringDiscardedEvents ?? '',
+		(diag?.retiringCapturePendingMs ?? 0) > 5000 ? 'retiring-stop-overdue' : '',
+	].join('|');
+	return `${suppressionMaterialKeyOf(studioEngine.getSuppressionState())}|${retiringKey}`;
+}
+
 function bridgeState(): unknown {
 	const settings = cachedProfile?.settings;
+	const diag = studioEngine.getLatencyDiagnostics();
 	return {
 		activity: {inCall: lastActivity.inCall, liveSharing: lastActivity.liveSharing},
+		// Retiring capture evidence at top level (renderer
+		// reach): source, count, reaped, pending age, named
+		// no-send sources, episode/expiry/recovery/discarded
+		// counters. Null = not yet reported (unknown).
+		retiring: {
+			source: diag?.retiringCaptureSource ?? null,
+			count: diag?.retiringCaptureCount ?? null,
+			reapedEvents: diag?.retiringCaptureReapedEvents ?? null,
+			pendingMs: diag?.retiringCapturePendingMs ?? null,
+			noSendSources: diag?.retiringNoSendSources ?? null,
+			episodeEvents: diag?.retiringEpisodeEvents ?? null,
+			expiryEvents: diag?.retiringExpiryEvents ?? null,
+			recoveryEvents: diag?.retiringRecoveryEvents ?? null,
+			discardedEvents: diag?.retiringDiscardedEvents ?? null,
+		},
 		settings: {
 			publishSeparateTracks: FIXED_STUDIO_SETTINGS.publishSeparateTracks,
 			// Gate 1 synthesizes the canonical fixed-track ->
@@ -700,6 +863,14 @@ function bridgeState(): unknown {
 			// its direct share track).
 			masterRouted: cachedProfile != null && fixedTrackRoutedToMaster(),
 			fixedInputError: studioEngine.getFixedInputError(),
+			// Gate-ack latch owner snapshot (StudioEngine is the
+			// sole owner; renderer mirrors this, incl. after a
+			// renderer reload or engine respawn recovery).
+			gateAck: studioEngine.getGateAckSnapshot(),
+			// Screen suppression report lease + ack counters:
+			// named failure evidence reaches the renderer
+			// (diagnostics/mixer) instead of vanishing.
+			screenReport: screenReportBridgeSnapshot(),
 			// Screen-share direct audio is live: the audio-share
 			// direct track must not also publish (it would be
 			// silent, main suppresses its PCM). Part of the
@@ -714,7 +885,62 @@ function bridgeState(): unknown {
 			// routing/master/PTT; other audio exits via Master
 			// OUT. No destination/track-name choice.
 			audioShare: {
-				enabled: settings?.audioShareEnabled ?? false,
+				// Effective enable = saved intent AND the engine
+				// separation-proof owner's latest verdict. A
+				// blocked proof (explicit playback, designated =
+				// current default after an OS switch, unprovable)
+				// unpublishes the direct track instead of sending
+				// own playback; proof return republishes it. No
+				// verdict yet (share not needed) keeps intent.
+				enabled: (settings?.audioShareEnabled ?? false) && !audioShareProofBlocked(),
+				proofShareable: studioEngine.getSuppressionState()?.audioShareProofShareable ?? null,
+				proofCode: studioEngine.getSuppressionState()?.audioShareProofCode ?? null,
+				proofReason: studioEngine.getSuppressionState()?.audioShareProofReason ?? null,
+				// Separation-proof counters, cumulative across
+				// engine generations (main-owned): the external
+				// evidence that re-evaluation actually happens.
+				proofCounters: {
+					evaluations:
+						studioEngine.getSuppressionState()?.audioShareProofEvaluations ?? null,
+					blockedEvents:
+						studioEngine.getSuppressionState()?.audioShareProofBlockedEvents ?? null,
+					resumedEvents:
+						studioEngine.getSuppressionState()?.audioShareProofResumedEvents ?? null,
+					proofAgeMs:
+						studioEngine.getSuppressionState()?.audioShareProofAgeMs ?? null,
+					staleEvents:
+						studioEngine.getSuppressionState()?.audioShareProofStaleEvents ?? null,
+					spawnAttempts:
+						studioEngine.getSuppressionState()?.audioShareSpawnAttempts ?? null,
+					spawnFailures:
+						studioEngine.getSuppressionState()?.audioShareSpawnFailures ?? null,
+					// Proof generation the verdict is bound to +
+					// verdicts discarded for generation mismatch:
+					// without these the renderer could not show
+					// that stale-generation proof was thrown away.
+					generation:
+						studioEngine.getSuppressionState()?.audioShareProofGeneration ?? null,
+					discardedEvents:
+						studioEngine.getSuppressionState()?.audioShareProofDiscardedEvents ?? null,
+					captureLive: studioEngine.getSuppressionState()?.audioShareCaptureLive ?? null,
+					proofStopEvents:
+						studioEngine.getSuppressionState()?.audioShareProofStopEvents ?? null,
+					episode:
+						studioEngine.getSuppressionState()?.audioShareProofEpisode ?? null,
+					captureStopping:
+						studioEngine.getSuppressionState()?.audioShareCaptureStopping ?? null,
+					incompleteReportsDiscarded:
+						studioEngine.getSuppressionState()?.suppressionIncompleteReportsDiscarded ?? null,
+					shareDirectPcmDroppedEvents:
+						studioEngine.getSuppressionState()?.shareDirectPcmDroppedEvents ?? null,
+					discordSharePcmDroppedEvents:
+						studioEngine.getSuppressionState()?.discordSharePcmDroppedEvents ?? null,
+					staleEnginePcmChunksDropped:
+						studioEngine.getSuppressionState()?.staleEnginePcmChunksDropped ?? null,
+				},
+				proofEngineGeneration:
+					studioEngine.getSuppressionState()?.engineGeneration ?? null,
+				suppression: suppressionBridgeSnapshot(),
 				destination: 'both',
 				trackName: 'オーディオ共有',
 				outputName: settings?.audioShareOutput?.name ?? null,
@@ -752,6 +978,7 @@ function syncAudioShareActivity(profile: StudioProfile): void {
 }
 
 let lastBridgeStateJson = '';
+let lastSuppressionMaterialKey = '';
 function broadcastBridgeState(): void {
 	// Activity reports and profile saves broadcast repeatedly with the
 	// same payload (a save broadcasts twice via audio-share sync);
@@ -774,7 +1001,66 @@ function broadcastBridgeState(): void {
 	}
 }
 
+/**
+ * Proof-expiry / stale-report watchdog: suppression verdicts
+ * arrive on change + 1 Hz diagnostics, but if the engine
+ * hangs after a Proven verdict no event ever arrives to
+ * unpublish the direct track. Re-read the material key at
+ * 250 ms; when freshness expiry (proof-stale) or a PCM-drop
+ * counter moves it, broadcast so renderer bridge enable
+ * follows the named stop without waiting for an event that
+ * may never come. Recovery is the next fresh complete
+ * report, which broadcasts through the event path.
+ */
+let suppressionExpiryTimer: ReturnType<typeof setInterval> | null = null;
+function armSuppressionExpiryWatchdog(): void {
+	if (suppressionExpiryTimer != null) return;
+	suppressionExpiryTimer = setInterval(() => {
+		if (screenReportLease.expireIfStale(Date.now())) {
+			clearScreenReportContribution('screen-report-lease-expired');
+		}
+		if (
+			lastDiscordPcmContainedShare &&
+			!audioShareProofProvenState(studioEngine.getSuppressionState())
+		) {
+			// Share left the proven state for any reason
+			// (blocked, expired, not-evaluated after unwanted /
+			// screen-priority, capture stopping): the queued
+			// share-containing backlog must not play out.
+			flushDiscordShareBacklog();
+			lastDiscordPcmContainedShare = false;
+		}
+		const key = suppressionMaterialKey();
+		if (key !== lastSuppressionMaterialKey) {
+			lastSuppressionMaterialKey = key;
+			broadcastBridgeState();
+		}
+	}, 250);
+	suppressionExpiryTimer.unref?.();
+}
+
+/** Last forwarded Discord frame contained direct share:
+ * its departure (252 -> 253, or a blocked proof report)
+ * flushes the queued share-containing send backlog. */
+let lastDiscordPcmContainedShare = false;
+
+/** Flush the queued share-containing Discord backlog under
+ * its share counter and clear the flag. Every send-ending
+ * path (proof flip, gate close, leave, disconnect, token
+ * clear/replace) must run this BEFORE the adapter stop
+ * drains the rest, or the share bytes vanish into the
+ * generic dropped counter and the stale flag charges the
+ * next send episode's Master backlog to the share counter. */
+function flushQueuedDiscordShareBacklog(): void {
+	if (!lastDiscordPcmContainedShare) return;
+	flushDiscordShareBacklog();
+	lastDiscordPcmContainedShare = false;
+}
 const studioEngine = new StudioEngine({
+	// Latch transitions reach the renderer mirror immediately,
+	// even when recovery was proven owner-side after a respawn
+	// with no renderer gate report in flight.
+	onGateAckChange: () => broadcastBridgeState(),
 	onMasterPcm: (samples) => {
 		// Master OUT (bus 1) is the one signal for the Fluxer
 		// track, local Monitor playback and the mic-test return.
@@ -802,26 +1088,75 @@ const studioEngine = new StudioEngine({
 	onShareDirectPcm: (samples) => {
 		// Designated-output audio share (bus 2), bypassing
 		// routing/master/PTT. Screen-share direct wins: never
-		// forward both directs.
+		// forward both directs. Fresh Proven tuple required
+		// (not merely unblocked): not-evaluated / unknown
+		// proof forwards nothing.
 		if (
 			(lastActivity.liveSharing || lastActivity.inCall) &&
 			cachedProfile?.settings.audioShareEnabled === true &&
 			cachedProfile?.settings.audioShareOutput != null &&
+			audioShareProofProvenState(studioEngine.getSuppressionState()) &&
 			lastActivity.screenShareAudioDirect !== true
 		) {
 			queuePcmForRenderer(2, 2, samples);
 		}
 	},
-	onDiscordPcm: (samples) => {
-		// Engine Discord tap (bus 253): gated Master OUT plus
-		// the designated-output direct audio share, exactly as
-		// documented; screen-share direct audio is never added.
-		// Only the displayed Discord send gain applies on top.
-		if (!isDiscordVoiceSendGateOpen() || !lastActivity.discordSending) return;
-		pushDiscordPcm(scaleDiscordSendPcm(samples, cachedProfile?.discord.gainDb ?? 0));
+	onDiscordPcm: (samples, containsShare) => {
+		// Engine Discord tap: bus 253 Master-only, bus 252
+		// Master + designated-output direct share (proof-gated
+		// in StudioEngine by episode stamp). Screen-share
+		// direct audio is never added. Only the displayed
+		// Discord send gain applies on top.
+		if (!isDiscordVoiceSendGateOpen() || !lastActivity.discordSending) {
+			// Sending already ended (gate closed / activity
+			// off) but a share frame still arrived: the queued
+			// share-containing backlog must not survive into
+			// the next send episode, and the flag must not stay
+			// set to charge its Master backlog to the share
+			// counter.
+			flushQueuedDiscordShareBacklog();
+			return;
+		}
+		if (!containsShare && lastDiscordPcmContainedShare) {
+			// Share left the Discord mix (proof flip): discard
+			// the queued share-containing backlog instead of
+			// letting it play out, then queue Master-only.
+			flushDiscordShareBacklog();
+		}
+		const accepted = pushDiscordPcm(
+			scaleDiscordSendPcm(samples, cachedProfile?.discord.gainDb ?? 0),
+			containsShare,
+		);
+		// Only a queued frame moves the flag: a frame the
+		// adapter rejected (not sending / not ready) queued
+		// nothing, and flagging it would charge the next
+		// episode's Master backlog to the share counter.
+		if (accepted) lastDiscordPcmContainedShare = containsShare;
 	},
 	onBlacklistSlots: (slotIds, reason) => persistBlacklistedSlots(slotIds, reason),
 	onEvent: (event) => {
+		if (
+			(event.type === 'suppression-state' || event.type === 'latency-diagnostics') &&
+			lastDiscordPcmContainedShare &&
+			!audioShareProofProvenState(studioEngine.getSuppressionState())
+		) {
+			flushDiscordShareBacklog();
+			lastDiscordPcmContainedShare = false;
+		}
+		if (event.type === 'suppression-state' || event.type === 'latency-diagnostics') {
+			armSuppressionExpiryWatchdog();
+			// Separation-proof / suppression verdict changed:
+			// bridge effective audio-share enable and the
+			// suppression snapshot follow immediately. The 1 Hz
+			// diagnostics snapshot heals a lost state event;
+			// material-key gating keeps peak/age churn from
+			// pushing bridge state every second.
+			const key = suppressionMaterialKey();
+			if (event.type === 'suppression-state' || key !== lastSuppressionMaterialKey) {
+				lastSuppressionMaterialKey = key;
+				broadcastBridgeState();
+			}
+		}
 		if (
 			(event.type === 'error' && event.source === 'voice-mic') ||
 			(event.type === 'capture-recovered' && event.source === 'voice-mic')
@@ -1005,6 +1340,7 @@ export function shutdownStudio(): void {
 		});
 	}
 	lastActivity = activityAggregator.reset();
+	flushQueuedDiscordShareBacklog();
 	studioEngine.shutdownNow();
 	disconnectDiscordBot();
 }
@@ -1364,6 +1700,7 @@ export function registerStudioIpcHandlers(): void {
 			// (invisible) after the toggle goes off is not "off".
 			// Manual login remains available afterwards.
 			discordAutoLoginSuppressed = true;
+			flushQueuedDiscordShareBacklog();
 			disconnectDiscordBot();
 			if (lastActivity.discordSending) {
 				applyActivityReport({source: 'discord', discordSending: false}, saved);
@@ -1924,6 +2261,7 @@ export function registerStudioIpcHandlers(): void {
 			// Replace any session using the old token, including a
 			// login still in flight; the token itself is only written
 			// to encrypted storage, never logged/returned.
+			flushQueuedDiscordShareBacklog();
 			disconnectDiscordBot();
 			setStudioSecret(dataBase(), tokenName(), raw.trim());
 			discordAutoLoginSuppressed = false;
@@ -1934,6 +2272,7 @@ export function registerStudioIpcHandlers(): void {
 		}
 	});
 	ipcMain.handle(STUDIO_IPC_CHANNELS.discordClearToken, () => {
+		flushQueuedDiscordShareBacklog();
 		disconnectDiscordBot();
 		discordAutoLoginSuppressed = true;
 		clearStudioSecret(dataBase(), tokenName());
@@ -1955,6 +2294,7 @@ export function registerStudioIpcHandlers(): void {
 	});
 	ipcMain.handle(STUDIO_IPC_CHANNELS.discordDisconnect, () => {
 		discordAutoLoginSuppressed = true;
+		flushQueuedDiscordShareBacklog();
 		disconnectDiscordBot();
 		if (lastActivity.discordSending) {
 			applyActivityReport({source: 'discord', discordSending: false}, currentProfile());
@@ -1967,9 +2307,28 @@ export function registerStudioIpcHandlers(): void {
 	// return {ok:false,error} and never touch the Fluxer call.
 	const syncDiscordActivity = (): void => {
 		if (!isDiscordVoiceSendGateOpen() && getDiscordBotState().sending) {
+			// Gate closed (mute/PTT/block): flush the queued
+			// share-containing backlog under its share counter
+			// before the adapter stop drains the rest.
+			if (lastDiscordPcmContainedShare) {
+				flushDiscordShareBacklog();
+				lastDiscordPcmContainedShare = false;
+			}
 			setDiscordSending(false);
 		}
 		const sendingNow = isDiscordVoiceSendGateOpen() && getDiscordBotState().sending;
+		if (!sendingNow && lastActivity.discordSending && lastDiscordPcmContainedShare) {
+			// Sending ended by any path (leave, disconnect,
+			// player error, async disconnect): the queued
+			// share-containing backlog must not survive into
+			// the next send episode, and the share flag must
+			// not stay set to charge the next stream's Master
+			// backlog to the share counter. Adapter stops
+			// already drained; this flush then counts 0 and
+			// only clears the flag.
+			flushDiscordShareBacklog();
+			lastDiscordPcmContainedShare = false;
+		}
 		if (sendingNow !== lastActivity.discordSending) {
 			applyActivityReport({source: 'discord', discordSending: sendingNow}, currentProfile());
 		}
@@ -2020,11 +2379,16 @@ export function registerStudioIpcHandlers(): void {
 		return result;
 	});
 	ipcMain.handle(STUDIO_IPC_CHANNELS.discordLeaveVoice, () => {
+		flushQueuedDiscordShareBacklog();
 		const state = leaveDiscordVoice();
 		syncDiscordActivity();
 		return {ok: true, data: state};
 	});
 	ipcMain.handle(STUDIO_IPC_CHANNELS.discordSetSending, (_event, enabled: unknown) => {
+		if (enabled !== true && lastDiscordPcmContainedShare) {
+			flushDiscordShareBacklog();
+			lastDiscordPcmContainedShare = false;
+		}
 		if (enabled === true && studioEngine.getStatus().gateAck.failed) {
 			// Unacknowledged mute/PTT/block gate: fail closed
 			// instead of starting a send whose gate is unproven.
@@ -2082,6 +2446,88 @@ export function registerStudioIpcHandlers(): void {
 			bySource.set(report.source ?? 'legacy', report.metersVisible);
 			metersVisibleByWindow.set(event.sender.id, bySource);
 		}
+		// Screen suppression reports (source 'screen' with a
+		// liveSharing claim) go through the lease owner:
+		// window-bound, main seq assigned, applied, then
+		// acked only after the engine echoes the complete
+		// tuple (liveSharing/screenShareAudioDirect/
+		// identity/main seq) within the deadline. Publish
+		// waits for this ack renderer-side; expiry/failure
+		// is named + counted, never swallowed.
+		const isScreenReport =
+			report.source === 'screen' && typeof report.liveSharing === 'boolean';
+		if (isScreenReport) {
+			armSuppressionExpiryWatchdog();
+			if (!screenLeaseBoundWindows.has(event.sender.id)) {
+				screenLeaseBoundWindows.add(event.sender.id);
+				event.sender.once('destroyed', () => {
+					screenLeaseBoundWindows.delete(event.sender.id);
+					if (screenReportLease.windowDestroyed(event.sender.id)) {
+						clearScreenReportContribution(
+							'screen-report-window-destroyed',
+						);
+					}
+				});
+			}
+			const seq = screenReportLease.accept(
+				event.sender.id,
+				report.liveSharing === true,
+				report.screenShareAudioDirect === true,
+				Date.now(),
+			);
+			const plan = powerManager.update(lastActivity, Date.now());
+			if (seq == null) {
+				broadcastBridgeState();
+				return {
+					...plan,
+					screenAck: {
+						ok: false,
+						engineAcked: false,
+						error: 'screen-report-owner-conflict',
+						seq: screenReportLease.snapshot(Date.now()).seq,
+						liveSharing: lastActivity.liveSharing === true,
+						screenShareAudioDirect:
+							lastActivity.screenShareAudioDirect === true,
+						screenShareAudioOutput:
+							lastActivity.screenShareAudioOutput ?? null,
+						counters: screenReportLease.snapshot(Date.now()).counters,
+						engineAckCounters: studioEngine.getScreenAckCounters(),
+					},
+				};
+			}
+			studioEngine.noteScreenReportSeq(seq);
+			applyActivityReport(report);
+			const desired = {
+				liveSharing: lastActivity.liveSharing === true,
+				screenShareAudioDirect:
+					lastActivity.screenShareAudioDirect === true,
+				screenShareAudioOutput:
+					lastActivity.screenShareAudioOutput ?? null,
+			};
+			const ack = await studioEngine.waitForScreenAck(desired, seq, 2_000);
+			if (!ack.ok) {
+				screenReportLease.noteAckFailure(
+					ack.error ?? 'screen-suppression-ack-timeout',
+				);
+				logger.warn('Studio screen suppression ack failed', {
+					error: ack.error,
+					seq,
+				});
+			}
+			broadcastBridgeState();
+			return {
+				...plan,
+				screenAck: {
+					ok: ack.ok,
+					engineAcked: ack.engineAcked,
+					error: ack.error,
+					seq,
+					...(ack.echo ?? desired),
+					counters: screenReportLease.snapshot(Date.now()).counters,
+					engineAckCounters: ack.counters,
+				},
+			};
+		}
 		applyActivityReport(report);
 		const plan = powerManager.update(lastActivity, Date.now());
 		// Gate reports (mute/PTT/masterSendBlocked, source
@@ -2095,25 +2541,37 @@ export function registerStudioIpcHandlers(): void {
 		// too (its PCM tap is main-gated) instead of trusting
 		// a hung engine to honor the block. Direct audio
 		// share is a separate path and is not stopped.
+		// Playback-route-only reports (module-load autorun
+		// after reload, gate fields still unknown there) are
+		// acked too: the reply snapshot is how the reloaded
+		// renderer adopts main's preserved mute/block instead
+		// of overwriting them with initial values.
 		const isGateReport =
 			report.source === 'voice' &&
 			(typeof report.voiceSendMuted === 'boolean' ||
 				typeof report.pushToTalkGated === 'boolean' ||
-				typeof report.masterSendBlocked === 'boolean');
+				typeof report.masterSendBlocked === 'boolean' ||
+				report.playbackRoute === 'default' ||
+				report.playbackRoute === 'explicit' ||
+				report.playbackRoute === 'unknown');
 		if (!isGateReport) return plan;
 		const desired = {
 			voiceSendMuted: lastActivity.voiceSendMuted === true,
 			pushToTalkGated: lastActivity.pushToTalkGated === true,
 			masterSendBlocked: lastActivity.masterSendBlocked === true,
+			playbackRoute: lastActivity.playbackRoute ?? 'unknown',
 		};
-		const gateSeq = typeof report.gateSeq === 'number' ? report.gateSeq : 0;
-		if (gateSeq > latestGateReportSeq) latestGateReportSeq = gateSeq;
 		const ack = await studioEngine.waitForGateAck(
 			desired,
 			2_000,
-			() => gateSeq >= latestGateReportSeq,
+			() => true,
+			report.gateSeq,
 		);
-		if (!ack.ok && gateSeq >= latestGateReportSeq && getDiscordBotState().sending) {
+		// Only the latest (non-superseded) failed proof stops a
+		// live Discord send; a superseded attempt's outcome is
+		// owned by the newer report that replaced it.
+		if (!ack.ok && !ack.superseded && getDiscordBotState().sending) {
+			flushQueuedDiscordShareBacklog();
 			setDiscordSending(false);
 			syncDiscordActivity();
 		}
@@ -2124,6 +2582,15 @@ export function registerStudioIpcHandlers(): void {
 				engineAcked: ack.engineAcked,
 				error: ack.error,
 				...desired,
+				// Owner latch snapshot: renderer mirrors failed/
+				// counters from here, never decides them itself.
+				failed: ack.failed,
+				counters: {
+					...ack.counters,
+					gateOverwritePrevented: activityAggregator.gateOverwritePrevented,
+					pttGateOverwritePrevented: activityAggregator.pttGateOverwritePrevented,
+				},
+				snapshot: studioEngine.getGateAckSnapshot(),
 			},
 		};
 	});
@@ -2176,6 +2643,8 @@ export function registerStudioIpcHandlers(): void {
 	ipcMain.handle(STUDIO_IPC_CHANNELS.engineStatus, () => ({
 		...studioEngine.getStatus(),
 		activeSources: activityAggregator.activeSources(),
+		gateOverwritePrevented: activityAggregator.gateOverwritePrevented,
+		pttGateOverwritePrevented: activityAggregator.pttGateOverwritePrevented,
 	}));
 	ipcMain.handle(STUDIO_IPC_CHANNELS.openEditor, (_event, raw: unknown) => {
 		if (!isPluginGateOpen()) {
