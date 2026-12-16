@@ -4,6 +4,7 @@ import {
 	AUDIO_SHARE_OUTPUT_GROUPS,
 	audioShareCandidateLabel,
 	audioShareIsActive,
+	audioShareOutputShareability,
 	audioShareOutputCandidates,
 	audioShareOutputValue,
 	isAudioShareOutputShareable,
@@ -14,14 +15,14 @@ import {
 } from './AudioShareOutput';
 
 describe('audio share designated output', () => {
-	it('offers app outputs and IF loopback pairs only, never output-device loopback', () => {
+	it('offers app outputs, IF loopback pairs and output devices', () => {
 		const candidates = audioShareOutputCandidates({
 			capture: [
 				{id: '{if-loop}', name: 'Loopback In 1-2', inputKind: 'asio-loopback', hearsExclusiveDaw: true},
 				{id: '{mic}', name: 'Microphone', inputKind: 'hardware-loopback'},
 				{id: '{mix}', name: 'Stereo Mix', inputKind: 'wasapi-loopback'},
 			],
-			render: [{id: '{spk}', name: 'Speakers', inputKind: 'wasapi-loopback'}],
+			render: [{id: '{spk}', name: 'Speakers', inputKind: 'wasapi-loopback', isDefault: false}],
 			processes: [
 				{
 					id: 'process:200:DAW.exe',
@@ -36,8 +37,18 @@ describe('audio share designated output', () => {
 			'process-loopback:process:200:DAW.exe',
 			'capture:{if-loop}',
 			'capture:{mix}',
+			'render-loopback:{spk}',
 		]);
-		expect(AUDIO_SHARE_OUTPUT_GROUPS.map(([group]) => group)).toEqual(['process-loopback', 'capture']);
+		expect(AUDIO_SHARE_OUTPUT_GROUPS.map(([group]) => group)).toEqual([
+			'process-loopback',
+			'capture',
+			'render-loopback',
+		]);
+		// The render candidate carries its default-endpoint proof;
+		// the persisted selection does not (it is volatile).
+		const renderCandidate = candidates[3]!;
+		expect(renderCandidate.isDefaultRenderEndpoint).toBe(false);
+		expect('isDefaultRenderEndpoint' in toAudioShareOutputSelection(renderCandidate)).toBe(false);
 		const app = candidates[0];
 		expect(app && toAudioShareOutputSelection(app)).toEqual({
 			id: 'process:200:DAW.exe',
@@ -138,8 +149,8 @@ describe('audio share designated output', () => {
 		// No explicit toggle: follow the running direct-share state.
 		expect(planRegionShareAudio({audioShareEnabled: true, audioShareOutput: app}, null).audioShareEnabled).toBe(true);
 		expect(planRegionShareAudio({audioShareEnabled: false, audioShareOutput: app}, null).audioShareEnabled).toBe(false);
-		// A saved render-loopback designation is undesignated: armed
-	// region audio publishes nothing through it.
+		// An unproven output-device designation is undesignated:
+		// armed region audio publishes nothing through it.
 		const render = {id: '{spk}', group: 'render-loopback', name: 'Speakers'};
 		expect(planRegionShareAudio({audioShareEnabled: true, audioShareOutput: render}, true)).toEqual({
 			audioShareEnabled: false,
@@ -148,12 +159,126 @@ describe('audio share designated output', () => {
 		});
 		expect(isAudioShareOutputShareable(parseAudioShareOutput(render))).toBe(false);
 		expect(audioShareIsActive({audioShareEnabled: true, audioShareOutput: render})).toBe(false);
+		// Proven separation (default playback route + enumerated
+		// non-default endpoint) shares through the same path.
+		const candidates = audioShareOutputCandidates({
+			capture: [],
+			render: [{id: '{spk}', name: 'Speakers', inputKind: 'wasapi-loopback', isDefault: false}],
+			processes: [],
+		});
+		const proven = {playbackRoute: 'default' as const, candidates};
+		expect(isAudioShareOutputShareable(parseAudioShareOutput(render), proven)).toBe(true);
+		expect(audioShareIsActive({audioShareEnabled: true, audioShareOutput: render}, proven)).toBe(true);
+		expect(
+			planRegionShareAudio({audioShareEnabled: false, audioShareOutput: render}, true, proven)
+				.audioShareEnabled,
+		).toBe(true);
 		// Armed without a designated source publishes nothing.
 		expect(planRegionShareAudio({audioShareEnabled: false, audioShareOutput: null}, true)).toEqual({
 			audioShareEnabled: false,
 			designated: null,
 			includeDisplayAudio: false,
 		});
+	});
+	it('output device shareability needs proven separation, with explicit reasons', () => {
+		const render = parseAudioShareOutput({id: '{out-2}', group: 'render-loopback', name: 'IF Out 3-4'});
+		const candidate = (isDefault?: boolean) =>
+			audioShareOutputCandidates({
+				capture: [],
+				render: [
+					{
+						id: '{out-2}',
+						name: 'IF Out 3-4',
+						inputKind: 'wasapi-loopback',
+						...(isDefault == null ? {} : {isDefault}),
+					},
+				],
+				processes: [],
+			});
+		// Proven: default playback route + non-default endpoint.
+		expect(
+			audioShareOutputShareability(render, {playbackRoute: 'default', candidates: candidate(false)}),
+		).toEqual({shareable: true, reason: null});
+		expect(audioShareCandidateLabel(candidate(false)[0]!, {playbackRoute: 'default'})).toContain(
+			'出力・再生先と別',
+		);
+		// Same as default endpoint: blocked, reason named.
+		const same = audioShareOutputShareability(render, {
+			playbackRoute: 'default',
+			candidates: candidate(true),
+		});
+		expect(same.shareable).toBe(false);
+		expect(same.reason).toContain('既定出力（再生先）そのもの');
+		// Explicit playback device: identity unprovable, blocked.
+		const explicit = audioShareOutputShareability(render, {
+			playbackRoute: 'explicit',
+			candidates: candidate(false),
+		});
+		expect(explicit.shareable).toBe(false);
+		expect(explicit.reason).toContain('証明できません');
+		expect(audioShareCandidateLabel(candidate(false)[0]!, {playbackRoute: 'explicit'})).toContain(
+			'出力・共有不可',
+		);
+		// Missing enumeration / missing default flag: blocked.
+		expect(
+			audioShareOutputShareability(render, {playbackRoute: 'default', candidates: []}).shareable,
+		).toBe(false);
+		expect(
+			audioShareOutputShareability(render, {playbackRoute: 'default', candidates: candidate()})
+				.shareable,
+		).toBe(false);
+		// App output / IF pair need no such proof.
+		expect(
+			audioShareOutputShareability(
+				parseAudioShareOutput({id: '{if}', group: 'capture', name: 'Loopback'}),
+			).shareable,
+		).toBe(true);
+	});
+
+	it('Stereo Mix capture has no separation proof and never shares direct', () => {
+		// Stereo Mix mirrors a render mix (own playback included):
+		// blocked on every playback route, by name, including
+		// behind a generic display name (deviceName identity).
+		for (const raw of [
+			{id: '{mix}', group: 'capture', inputKind: 'wasapi-loopback', name: 'Stereo Mix (Realtek)'},
+			{id: '{mix}', group: 'capture', inputKind: 'wasapi-loopback', name: 'ステレオ ミキサー'},
+			{id: '{mix}', group: 'capture', inputKind: 'wasapi-loopback', name: 'What U Hear'},
+			{id: '{mix}', group: 'capture', inputKind: 'wasapi-loopback', name: 'In1', deviceName: 'Stereo Mix (Realtek)'},
+			{id: '{mix}', inputKind: 'wasapi-loopback', name: 'Stereo Mix'},
+		]) {
+			const selection = parseAudioShareOutput(raw);
+			expect(selection?.group).toBe('capture');
+			for (const playbackRoute of ['default', 'explicit', 'unknown'] as const) {
+				const verdict = audioShareOutputShareability(selection, {playbackRoute});
+				expect(verdict.shareable).toBe(false);
+				expect(verdict.reason).toContain('分離を証明できず');
+			}
+			expect(audioShareIsActive({audioShareEnabled: true, audioShareOutput: raw})).toBe(false);
+			expect(
+				planRegionShareAudio({audioShareEnabled: true, audioShareOutput: raw}, true).designated,
+			).toBeNull();
+		}
+		// deviceName identity round-trips through parse.
+		expect(
+			parseAudioShareOutput({id: '{mix}', group: 'capture', name: 'In1', deviceName: 'Stereo Mix'})?.deviceName,
+		).toBe('Stereo Mix');
+		// Candidate label names it unshareable up front.
+		const candidates = audioShareOutputCandidates({
+			capture: [
+				{id: '{mix}', name: 'Stereo Mix', inputKind: 'wasapi-loopback'},
+				{id: '{if}', name: 'Loopback 1-2 (TotalMix)', inputKind: 'wasapi-loopback'},
+			],
+			render: [],
+			processes: [],
+		});
+		expect(audioShareCandidateLabel(candidates[0]!)).toContain('共有不可・分離証明なし');
+		expect(audioShareCandidateLabel(candidates[1]!)).not.toContain('共有不可');
+		// Named IF/TotalMix pair still shares (user routing).
+		expect(
+			audioShareOutputShareability(
+				parseAudioShareOutput({id: '{if}', group: 'capture', name: 'Loopback 1-2 (TotalMix)'}),
+			).shareable,
+		).toBe(true);
 	});
 });
 
