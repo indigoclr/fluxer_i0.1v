@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+import {readFileSync} from 'node:fs';
 import {describe, expect, it} from 'vitest';
 import {runSequentialStartupImports, STARTUP_IMPORT_HEARTBEAT_MS} from './StartupImportDiagnostics';
 
@@ -136,5 +137,49 @@ describe('runSequentialStartupImports', () => {
 		expect(order).toEqual(['broken']);
 		expect(h.errors).toEqual(['[startup-stage] import-rejected:broken: evaluation failed elapsedMs=0']);
 		expect(h.cleared).toBe(true);
+	});
+});
+
+describe('startup diagnostic step list (index.tsx)', () => {
+	// 2026.1216.59: a diagnostic step dynamically importing
+	// @lingui/core/macro never settled on either architecture,
+	// because macros are compile-time transforms with no runtime
+	// module to evaluate. Macro, type-only and other
+	// compile-time-only imports must never become diagnostic
+	// steps; this check keeps them out mechanically.
+	const indexSource = readFileSync(new URL('../index.tsx', import.meta.url), 'utf8');
+	const stepSpecifiers = [...indexSource.matchAll(/import\(\/\* webpackMode: "eager" \*\/ '([^']+)'\)/g)].map(
+		(match) => match[1],
+	);
+	const stepNames = [...indexSource.matchAll(/name: '([^']+)'/g)].map((match) => match[1]);
+
+	it('contains no macro or compile-time-only import steps', () => {
+		expect(stepSpecifiers.length).toBeGreaterThan(0);
+		for (const specifier of stepSpecifiers) {
+			expect(specifier).not.toMatch(/(^|\/)macro(\/|$)/);
+			expect(specifier).not.toMatch(/\.d\.(ts|mts|cts)$/);
+		}
+		for (const name of stepNames) {
+			expect(name).not.toMatch(/macro/i);
+		}
+	});
+
+	it('keeps the 14 RestTransport value-import steps in static import order', () => {
+		expect(stepNames.filter((name) => name.startsWith('RestTransport/'))).toEqual([
+			'RestTransport/AccountRestriction',
+			'RestTransport/DesktopLocalAppRuntime',
+			'RestTransport/AccountScopedWork',
+			'RestTransport/EndpointError',
+			'RestTransport/URLOriginUtils',
+			'RestTransport/AppLogger',
+			'RestTransport/NativeUtils',
+			'RestTransport/ApiErrorCodes',
+			'RestTransport/Headers',
+			'RestTransport/HttpConstants',
+			'RestTransport/DateConstants',
+			'RestTransport/LocalAppRouteContract',
+			'RestTransport/RecordGuards',
+			'RestTransport/lingui-core',
+		]);
 	});
 });
