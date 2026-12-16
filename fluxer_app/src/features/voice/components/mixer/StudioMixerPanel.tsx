@@ -85,7 +85,8 @@ import {
 	type StudioMonitorState,
 } from '@app/features/voice/studio/StudioLocalMonitor';
 import Keybind from '@app/features/input/state/InputKeybind';
-import {observeDynamicDisplay} from '@app/features/voice/studio/DynamicDisplayVisibility';
+import {createDynamicDisplayRef} from '@app/features/voice/studio/DynamicDisplayVisibility';
+import {MixerMeterProofLine} from '@app/features/voice/components/mixer/MixerMeterProof';
 import {applyProfilePatch, flushDeferredProfileSave, PROFILE_SAVED_EVENT, profilePatch, saveProfilePatch, saveRetryDelayMs} from '@app/features/voice/studio/ProfilePatch';
 import {loadStudioUiState, patchStudioUiState} from '@app/features/voice/studio/StudioUiState';
 import {isStudioMixerUiVisible, isStudioRoutingUiVisible} from '@app/features/voice/studio/StudioSendPolicy';
@@ -664,7 +665,20 @@ function StudioMixerPanel() {
 	const [_savedAt, setSavedAt] = useState<string | null>(null);
 	const [warningsOpen, setWarningsOpen] = useState(false);
 	const panelRef = useRef<HTMLElement | null>(null);
-	const [displayVisible, setDisplayVisible] = useState(true);
+	// Callback-ref visibility (see createDynamicDisplayRef): the
+	// panel root exists at mount today, but binding from a mount
+	// effect over panelRef.current is the same latch that killed
+	// the settings mixer when its root appeared after load.
+	// Starts false (fail-closed) until the first observation.
+	const [displayVisible, setDisplayVisible] = useState(false);
+	const displayRef = useMemo(() => createDynamicDisplayRef(setDisplayVisible), []);
+	const panelCallbackRef = useCallback(
+		(element: HTMLElement | null) => {
+			panelRef.current = element;
+			displayRef(element);
+		},
+		[displayRef],
+	);
 	// Resizable panel height (top-edge drag / arrow keys on the handle),
 	// persisted as settings.mixerPanelHeightPx in the shared profile.
 	// 0/absent = stylesheet default height.
@@ -1040,7 +1054,6 @@ function StudioMixerPanel() {
 	// stops meters + status poll only. studioUiVisible stays true
 	// while the panel is open so capture/plugin/mix processing
 	// continues exactly as before; metersVisible is display-only.
-	useEffect(() => observeDynamicDisplay(panelRef.current, setDisplayVisible), []);
 	// Monitor mode: opening the mixer starts capture outside a call
 	// (no publish); meters run only while actually on screen.
 	// Partial activity merge in main preserves call flags.
@@ -1660,7 +1673,7 @@ function StudioMixerPanel() {
 
 	return (
 		<aside
-			ref={panelRef}
+			ref={panelCallbackRef}
 			className={styles.panel}
 			aria-label="ミキサー"
 			data-flx="voice.mixer.panel"
@@ -1878,6 +1891,7 @@ function StudioMixerPanel() {
 				>
 					<XIcon weight="bold" className={styles.icon} data-flx="voice.mixer.close-icon" />
 				</button>
+				<MixerMeterProofLine surface="call" />
 				{profile != null && <MixerViewControls profile={profile} onEdit={edit} />}
 			</header>
 
