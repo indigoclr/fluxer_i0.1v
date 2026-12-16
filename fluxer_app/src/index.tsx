@@ -33,22 +33,9 @@ import {runSequentialStartupImports} from '@app/app/StartupImportDiagnostics';
 // stops, the block is in its own module body. Keep both lists in
 // sync with indexMain and RuntimeConfigEffects respectively.
 //
-// 2026.1216.58 narrowed it further to RestTransport evaluation
-// (InstanceSnapshotStore/RuntimeConfig/RuntimeDocumentBranding
-// finished, RestTransport import-start at elapsedMs=35, heartbeat
-// still never printed), so RestTransport's value imports are
-// loaded first, in RestTransport's own static import order, as
-// RestTransport/<name> steps (type-only imports evaluate nothing
-// and are omitted). Keep that list in sync with RestTransport.
-//
-// 2026.1216.59 proved the @lingui/core/macro step itself was a
-// diagnostic artifact: macros are compile-time transforms, so a
-// runtime dynamic import of the macro entry never settles on
-// either architecture. That step is removed (the other 14 keep
-// their order); macro, type-only and other compile-time-only
-// imports must never become diagnostic steps, enforced by
-// StartupImportDiagnostics.test.ts. If all 14 finish and
-// RestTransport itself stops, the block is in its module body.
+// 2026.1216.68: stop followed msg/Logger initialization half;
+// structural fix makes both lazy and removes RestTransport-specific
+// diagnostic steps/splits. General sequential proof remains.
 console.info('[startup-stage] index-entry');
 void runSequentialStartupImports([
 	{name: 'ZodJitless', load: () => import(/* webpackMode: "eager" */ '@fluxer/schema/src/ZodJitless')},
@@ -71,62 +58,6 @@ void runSequentialStartupImports([
 	{
 		name: 'RuntimeConfigEffects/RuntimeDocumentBranding',
 		load: () => import(/* webpackMode: "eager" */ '@app/features/app/state/RuntimeDocumentBranding'),
-	},
-	{
-		name: 'RestTransport/AccountRestriction',
-		load: () => import(/* webpackMode: "eager" */ '@app/features/auth/state/AccountRestriction'),
-	},
-	{
-		name: 'RestTransport/DesktopLocalAppRuntime',
-		load: () => import(/* webpackMode: "eager" */ '@app/features/platform/DesktopLocalAppRuntime'),
-	},
-	{
-		name: 'RestTransport/AccountScopedWork',
-		load: () => import(/* webpackMode: "eager" */ '@app/features/platform/state/AccountScopedWork'),
-	},
-	{
-		name: 'RestTransport/EndpointError',
-		load: () => import(/* webpackMode: "eager" */ '@app/features/platform/types/EndpointError'),
-	},
-	{
-		name: 'RestTransport/URLOriginUtils',
-		load: () => import(/* webpackMode: "eager" */ '@app/features/platform/URLOriginUtils'),
-	},
-	{
-		name: 'RestTransport/AppLogger',
-		load: () => import(/* webpackMode: "eager" */ '@app/features/platform/utils/AppLogger'),
-	},
-	{
-		name: 'RestTransport/NativeUtils',
-		load: () => import(/* webpackMode: "eager" */ '@app/features/ui/utils/NativeUtils'),
-	},
-	{
-		name: 'RestTransport/ApiErrorCodes',
-		load: () => import(/* webpackMode: "eager" */ '@fluxer/constants/src/ApiErrorCodes'),
-	},
-	{
-		name: 'RestTransport/Headers',
-		load: () => import(/* webpackMode: "eager" */ '@fluxer/constants/src/Headers'),
-	},
-	{
-		name: 'RestTransport/HttpConstants',
-		load: () => import(/* webpackMode: "eager" */ '@fluxer/constants/src/HttpConstants'),
-	},
-	{
-		name: 'RestTransport/DateConstants',
-		load: () => import(/* webpackMode: "eager" */ '@fluxer/date_utils/src/DateConstants'),
-	},
-	{
-		name: 'RestTransport/LocalAppRouteContract',
-		load: () => import(/* webpackMode: "eager" */ '@fluxer/desktop_ipc/src/LocalAppRouteContract'),
-	},
-	{
-		name: 'RestTransport/RecordGuards',
-		load: () => import(/* webpackMode: "eager" */ '@fluxer/record_utils/src/RecordGuards'),
-	},
-	{
-		name: 'RestTransport/lingui-core',
-		load: () => import(/* webpackMode: "eager" */ '@lingui/core'),
 	},
 	{
 		name: 'RuntimeConfigEffects/RestTransport',
