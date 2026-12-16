@@ -95,6 +95,9 @@ import {
 	getStudioVoiceSendState,
 	getStudioVoiceHopCounters,
 	shouldStudioSelfRecover,
+	shouldStudioForceBridgeRestart,
+	STUDIO_FORCE_BRIDGE_RESTART_AFTER_TICKS,
+	STUDIO_FORCE_BRIDGE_RESTART_MIN_INTERVAL_MS,
 	studioBridgeNotWantedReason,
 	STUDIO_SELF_RECOVERY_INTERVAL_MS,
 	isStudioSendActiveRetryBlocked,
@@ -1813,6 +1816,90 @@ describe('voice publication self-recovery (no-publication latch)', () => {
 			expect(after.bridgeStarts).toBe(before.bridgeStarts + 1);
 			expect(after.bridgeStartSuccesses).toBe(before.bridgeStartSuccesses + 1);
 			expect(getStudioVoiceSendState().hopCounters?.bridgeStarts).toBe(after.bridgeStarts);
+		} finally {
+			notifyStudioRoomDisconnected();
+			delete (globalThis as Record<string, unknown>).window;
+			vi.useRealTimers();
+		}
+	});
+});
+
+describe('forced bridge restart escalation (sustained no-publication)', () => {
+	it('decision: only sustained unpublished + wanted + handle, spaced', () => {
+		const base = {
+			hasParticipant: true,
+			hasHandle: true,
+			bridgeWanted: true,
+			masterPublished: false as boolean | null,
+			consecutiveUnpublishedTicks: STUDIO_FORCE_BRIDGE_RESTART_AFTER_TICKS,
+			msSinceLastForceRestart: null as number | null,
+		};
+		expect(shouldStudioForceBridgeRestart(base)).toBe(true);
+		expect(
+			shouldStudioForceBridgeRestart({
+				...base,
+				consecutiveUnpublishedTicks: STUDIO_FORCE_BRIDGE_RESTART_AFTER_TICKS - 1,
+			}),
+		).toBe(false);
+		expect(shouldStudioForceBridgeRestart({...base, masterPublished: true})).toBe(false);
+		expect(shouldStudioForceBridgeRestart({...base, masterPublished: null})).toBe(false);
+		expect(shouldStudioForceBridgeRestart({...base, hasHandle: false})).toBe(false);
+		expect(shouldStudioForceBridgeRestart({...base, bridgeWanted: false})).toBe(false);
+		expect(
+			shouldStudioForceBridgeRestart({
+				...base,
+				msSinceLastForceRestart: STUDIO_FORCE_BRIDGE_RESTART_MIN_INTERVAL_MS - 1,
+			}),
+		).toBe(false);
+		expect(
+			shouldStudioForceBridgeRestart({
+				...base,
+				msSinceLastForceRestart: STUDIO_FORCE_BRIDGE_RESTART_MIN_INTERVAL_MS,
+			}),
+		).toBe(true);
+	});
+
+	it('escalates to a fresh bridge when replayed intents never publish', async () => {
+		vi.useFakeTimers();
+		const before = getStudioVoiceHopCounters();
+		let stops = 0;
+		const wanted = {
+			activity: {inCall: true, liveSharing: false},
+			settings: {masterRouted: true, fixedInputError: null, audioShare: {enabled: false}},
+		};
+		bridgeMock.startStudioPcmBridge.mockReset();
+		bridgeMock.startStudioPcmBridge.mockImplementation(async () => ({
+			stop: async () => {
+				stops += 1;
+			},
+			voiceSend: 'master',
+			publishMaster: true,
+			firstMasterPcm: Promise.resolve(false),
+			lastMasterPcmAtMs: () => 0,
+			setSendActive: async () => undefined,
+			updateSettings: async () => undefined,
+			masterPublished: () => false,
+		}));
+		(globalThis as Record<string, unknown>).window = {
+			fluxerStudio: {updateActivity: async () => ({})},
+			fluxerStudioPcm: {
+				getState: async () => wanted,
+				onState: () => () => undefined,
+			},
+		};
+		try {
+			notifyStudioRoomConnected({} as never);
+			await vi.advanceTimersByTimeAsync(0);
+			expect(bridgeMock.startStudioPcmBridge).toHaveBeenCalledTimes(1);
+			// Wedged bridge: wanted, handle exists, never publishes.
+			// Replayed intents dedupe; escalation must restart it.
+			await vi.advanceTimersByTimeAsync(
+				STUDIO_SELF_RECOVERY_INTERVAL_MS * STUDIO_FORCE_BRIDGE_RESTART_AFTER_TICKS,
+			);
+			expect(stops).toBeGreaterThanOrEqual(1);
+			expect(bridgeMock.startStudioPcmBridge.mock.calls.length).toBeGreaterThanOrEqual(2);
+			const after = getStudioVoiceHopCounters();
+			expect(after.forceBridgeRestarts).toBeGreaterThan(before.forceBridgeRestarts);
 		} finally {
 			notifyStudioRoomDisconnected();
 			delete (globalThis as Record<string, unknown>).window;
