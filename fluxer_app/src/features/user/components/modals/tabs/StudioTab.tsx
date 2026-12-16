@@ -33,6 +33,13 @@ import {useLingui} from '@lingui/react/macro';
 import {createDynamicDisplayRef} from '@app/features/voice/studio/DynamicDisplayVisibility';
 import {MixerMeterProofLine} from '@app/features/voice/components/mixer/MixerMeterProof';
 import {
+	engineMaterialKey,
+	noteSettingsPoll,
+	noteSettingsTabRender,
+	powerMaterialKey,
+	volatileRefreshDue,
+} from '@app/features/voice/components/mixer/MixerRenderStability';
+import {
 	formatStudioLatencyDiagnostics,
 	getStudioLatencySnapshot,
 } from '@app/features/voice/studio/LatencyDiagnostics';
@@ -628,6 +635,9 @@ function Btn(props: {
 type SectionMessage = {text: string; ok: boolean};
 
 export default function StudioTab(props: {embedded?: boolean} = {}): React.ReactElement {
+	// Render-count proof (MixerRenderStability): every body render
+	// is counted so poll-driven re-renders are measurable.
+	noteSettingsTabRender();
 	const apiRef = useRef<FluxerStudioApi | null>(getStudioApi());
 	const api = apiRef.current;
 	const [profile, setProfile] = useState<StudioProfile | null>(null);
@@ -874,35 +884,36 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 
 	const engineKeyRef = useRef('');
 	const planKeyRef = useRef('');
+	const engineAppliedAtRef = useRef(0);
 	const refreshEngine = useCallback(async () => {
 		if (!api) return;
 		try {
 			const status = await api.engineStatus();
-			// Skip the whole-tab re-render when nothing displayed
-			// changed (levels compared at the displayed 0.1 dB).
-			const lv = status?.levels;
-			const key = status == null ? 'null' : [
-				status.running, status.ready, status.version, status.platform,
-				status.restartCount, status.stopReason, status.monitorMode,
-				status.binaryPath, status.lastError,
-				status.silenceWarning?.silent, status.silenceWarning?.message,
-				(status.silenceWarnings ?? []).map((w) => `${w.source}:${w.kind ?? ''}:${w.message}`).join(','),
-				(status.slotFaults ?? []).map((f) => `${f.slotId}:${f.reason}`).join(','),
-			(status.loadingSlotIds ?? []).join(','),
-				(status.activeSources ?? []).join(','),
-				status.activity?.inCall, status.activity?.liveSharing, status.activity?.discordSending,
-				status.latency == null ? '' : [status.latency.totalMs, status.latency.path?.estimatedVoiceMs ?? 0, status.latency.path?.estimatedLiveMs ?? 0, status.latency.path?.captureRingMs ?? 0, status.latency.path?.compensationMs ?? 0, status.latency.path?.workletMs ?? 0].map((v) => Math.round(v)).join(','),
-				(status.latency?.slots ?? []).map((slot) => `${slot.slotId}:${slot.latencySamples ?? ''}:${slot.failed ? 1 : 0}:${slot.bypassed ? 1 : 0}`).join(','),
-				(() => { const d = status.latencyDiagnostics ?? lv; return d == null ? '' : [d.tickLateMs, d.captureRingMs, d.captureRingMicMs, d.captureRingInputMs, d.engineProcessMsMax].map((v) => (v == null ? '' : Math.round(v * 10))).join(','); })(),
-				status.droppedPcmFrames ?? '',
-				getStudioLatencySnapshot().map((entry) => `${entry.path}:${entry.pcmIpcMs == null ? '' : Math.round(entry.pcmIpcMs)}:${entry.workletStandingMs == null ? '' : Math.round(entry.workletStandingMs)}:${entry.underrunFrames ?? ''}`).join(','),
-			].join('|');
+			// Material gate (MixerRenderStability): the old key
+			// included volatile measured diagnostics (0.1 ms ring/
+			// tick values, dropped frames, latency snapshot), so
+			// this 1 Hz poll re-rendered the whole settings tab
+			// every second and the status/latency text above the
+			// scroll position shifted layout (がたつき). Now only
+			// material state applies at once; volatile diagnostics
+			// text refreshes on the bounded cadence. Live meters
+			// are unaffected (push feed, transform draw).
+			const key = engineMaterialKey(status);
+			const nowMs = Date.now();
 			if (key !== engineKeyRef.current) {
 				engineKeyRef.current = key;
+				engineAppliedAtRef.current = nowMs;
 				setEngine(status);
+				noteSettingsPoll('material');
+			} else if (volatileRefreshDue(engineAppliedAtRef.current, nowMs)) {
+				engineAppliedAtRef.current = nowMs;
+				setEngine(status);
+				noteSettingsPoll('volatile');
+			} else {
+				noteSettingsPoll('suppressed');
 			}
 			const plan = await api.powerPlan().catch(() => null);
-			const planKey = JSON.stringify([plan?.quality ?? null, plan?.load ?? null]);
+			const planKey = powerMaterialKey(plan);
 			if (planKey !== planKeyRef.current) {
 				planKeyRef.current = planKey;
 				if (plan?.quality) setMainQuality(plan.quality);
@@ -1103,6 +1114,57 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 			<StudioBridgeDiagnostics />
 		</Section>
 	);
+	// Stable bank props: fresh arrays/objects here re-rendered
+	// every strip on each tab render even when nothing material
+	// changed. Identity now follows the (material-gated) engine
+	// snapshot; the bank memo comparator does the rest.
+	const bankSilenceSources = useMemo(
+		() => (engine?.silenceWarnings ?? []).filter((warning) => warning.silent).map((warning) => warning.source),
+		[engine],
+	);
+	const bankCaptureStallSources = useMemo(
+		() =>
+			(engine?.silenceWarnings ?? [])
+				.filter((warning) => warning.silent && warning.kind === 'capture-stalled')
+				.map((warning) => warning.source),
+		[engine],
+	);
+	const bankLatency = useMemo(() => {
+		if (engine?.latency == null && (engine?.slotFaults?.length ?? 0) === 0 && (engine?.loadingSlotIds?.length ?? 0) === 0) {
+			return null;
+		}
+		const faults = new Map((engine?.slotFaults ?? []).map((f) => [f.slotId, f.reason]));
+		const loadingIds = new Set(engine?.loadingSlotIds ?? []);
+		const slots = (engine?.latency?.slots ?? []).map((slot) => ({
+			slotId: slot.slotId,
+			latencySamples: slot.latencySamples ?? 0,
+			failed: slot.failed || faults.has(slot.slotId),
+			reason: faults.get(slot.slotId),
+			loading: slot.loading === true || loadingIds.has(slot.slotId),
+		}));
+		for (const [slotId, reason] of faults) {
+			if (!slots.some((slot) => slot.slotId === slotId)) {
+				slots.push({slotId, latencySamples: 0, failed: true, reason, loading: false});
+			}
+		}
+		for (const slotId of loadingIds) {
+			if (!slots.some((slot) => slot.slotId === slotId)) {
+				slots.push({slotId, latencySamples: 0, failed: false, reason: undefined, loading: true});
+			}
+		}
+		return {
+			estimatedMs: engine?.latency?.path?.estimatedLiveMs ?? engine?.latency?.totalMs ?? null,
+			pluginMs: engine?.latency?.path?.pluginMs ?? engine?.latency?.totalMs ?? null,
+			compensationMs: engine?.latency?.path?.compensationMs ?? null,
+			measuredCaptureMs: engine?.levels?.captureRingMs ?? null,
+			tickLateMs: engine?.levels?.tickLateMs ?? null,
+			captureMs: engine?.latency?.path?.captureRingMs ?? null,
+			engineBlockMs: engine?.latency?.path?.engineBlockMs ?? null,
+			workletMs: engine?.latency?.path?.workletMs ?? null,
+			pluginSlots: slots,
+		};
+	}, [engine]);
+
 	if (!api) {
 		return (
 			<SettingsTabContainer data-flx="user.studio-tab.settings-tab-container">
@@ -1267,12 +1329,12 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 	return (
 		<SettingsTabContainer data-flx="user.studio-tab.settings-tab-container">
 			<div className={styles.root} ref={rootCallbackRef}>
-				<div>
+				<div className={styles.engineStatus}>
 					{props.embedded ? null : <h2 className={styles.sectionTitle}>スタジオ</h2>}
 					{showEngineStatus && <p className={engineIsError ? styles.err : styles.note}>{engineText}</p>}
 					{showEngineStatus && fixedInputText && <p className={styles.err}>{fixedInputText}</p>}
 					{showEngineStatus && (showPluginSettings || showMixerSettings) &&
-						latencyLines.map((line) => <Note key={line}>{line}</Note>)}
+						latencyLines.map((line, index) => <Note key={index}>{line}</Note>)}
 					<p className={dirty ? styles.note : styles.ok} role="status">
 						{dirty ? '未保存（自動保存・即時反映）' : savedText || '保存済み'}
 					</p>
@@ -1285,8 +1347,8 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 					<Note>追加入力の選択（デバイス／ループバック／アプリ）と出力先（Master／{STEREO_BUS_DISPLAY_NAME}／OFF）はミキサーI/O。ここはチャンネルペア開始番号のみ。音声共有の出力はピッカー／ミキサーAudioで選択。</Note>
 					{(engine?.silenceWarnings ?? (engine?.silenceWarning ? [engine.silenceWarning] : []))
 						.filter((warning) => warning.silent)
-						.map((warning, index) => (
-							<Note key={index}>{warning.kind === 'capture-stalled' ? `⚠ キャプチャ停滞。${warning.message}` : `⚠ 無音。${warning.message} ASIO排他出力はミキサーI/OでIFループバックを選択。`}</Note>
+						.map((warning) => (
+							<Note key={`${warning.source ?? ''}:${warning.kind ?? ''}`}>{warning.kind === 'capture-stalled' ? `⚠ キャプチャ停滞。${warning.message}` : `⚠ 無音。${warning.message} ASIO排他出力はミキサーI/OでIFループバックを選択。`}</Note>
 						))}
 					{(() => {
 						const additional = selectMinimalMixer(profile).additionalSource;
@@ -1497,34 +1559,9 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 								profile={profile}
 								levels={engine?.levels ?? null}
 								engineRunning={engine == null ? null : engine.running === true}
-								silenceSources={(engine?.silenceWarnings ?? [])
-								.filter((warning) => warning.silent)
-								.map((warning) => warning.source)}
-								captureStallSources={(engine?.silenceWarnings ?? [])
-								.filter((warning) => warning.silent && warning.kind === 'capture-stalled')
-								.map((warning) => warning.source)}
-								latency={engine?.latency == null && (engine?.slotFaults?.length ?? 0) === 0 && (engine?.loadingSlotIds?.length ?? 0) === 0 ? null : {
-									estimatedMs: engine?.latency?.path?.estimatedLiveMs ?? engine?.latency?.totalMs ?? null,
-									pluginMs: engine?.latency?.path?.pluginMs ?? engine?.latency?.totalMs ?? null,
-									compensationMs: engine?.latency?.path?.compensationMs ?? null,
-									measuredCaptureMs: engine?.levels?.captureRingMs ?? null,
-									tickLateMs: engine?.levels?.tickLateMs ?? null,
-									captureMs: engine?.latency?.path?.captureRingMs ?? null,
-									engineBlockMs: engine?.latency?.path?.engineBlockMs ?? null,
-									workletMs: engine?.latency?.path?.workletMs ?? null,
-									pluginSlots: (() => {
-										const faults = new Map((engine?.slotFaults ?? []).map((f) => [f.slotId, f.reason]));
-										const loadingIds = new Set(engine?.loadingSlotIds ?? []);
-										const slots = (engine?.latency?.slots ?? []).map((slot) => ({slotId: slot.slotId, latencySamples: slot.latencySamples ?? 0, failed: slot.failed || faults.has(slot.slotId), reason: faults.get(slot.slotId), loading: slot.loading === true || loadingIds.has(slot.slotId)}));
-										for (const [slotId, reason] of faults) {
-											if (!slots.some((slot) => slot.slotId === slotId)) slots.push({slotId, latencySamples: 0, failed: true, reason, loading: false});
-										}
-										for (const slotId of loadingIds) {
-											if (!slots.some((slot) => slot.slotId === slotId)) slots.push({slotId, latencySamples: 0, failed: false, reason: undefined, loading: true});
-										}
-										return slots;
-									})(),
-								}}
+								silenceSources={bankSilenceSources}
+								captureStallSources={bankCaptureStallSources}
+								latency={bankLatency}
 								onEdit={update}
 							/>
 						</section>
