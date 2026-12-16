@@ -3,7 +3,11 @@ import type {Compilation} from '@rspack/core';
 
 type CompilationModule = Parameters<Compilation['chunkGraph']['getModuleId']>[0];
 
-const ASSET_FILE_REGEX = /\.(?:m?js|cjs|css)$/i;
+// Module *code* files only: modules[].files names the js/css
+// a module loads through. The hashed asset set is wider
+// (every emitted file) and is collected in index.ts; keeping
+// this regex js/css-only must not shrink the hash proof.
+const MODULE_CODE_FILE_REGEX = /\.(?:m?js|cjs|css)$/i;
 
 export const normalizePath = (value: string): string => value.replace(/\\/g, '/');
 
@@ -35,7 +39,7 @@ export const getModuleFiles = (compilation: Compilation, module: CompilationModu
 
 	for (const chunk of compilation.chunkGraph.getModuleChunksIterable(module)) {
 		for (const file of chunk.files) {
-			if (ASSET_FILE_REGEX.test(file)) {
+			if (MODULE_CODE_FILE_REGEX.test(file)) {
 				files.add(file);
 			}
 		}
@@ -54,4 +58,4 @@ export const getModuleResource = (module: CompilationModule): string | undefined
 	return typeof rootModule?.resource === 'string' ? rootModule.resource : undefined;
 };
 
-export const isAssetFile = (file: string): boolean => ASSET_FILE_REGEX.test(file);
+export const isModuleCodeFile = (file: string): boolean => MODULE_CODE_FILE_REGEX.test(file);
