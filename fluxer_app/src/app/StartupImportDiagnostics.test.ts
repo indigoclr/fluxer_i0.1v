@@ -214,6 +214,20 @@ describe('startup diagnostic step list (index.tsx)', () => {
 		expect(windowSource).not.toContain("'bypassHeatCheck'");
 	});
 
+	it('keeps the codeCache protocol privilege out of LocalAppProtocol', () => {
+		// 2026.1216.63: bypassHeatCheck removal also did not move the
+		// arm64 stop (body-start still absent), so that hypothesis was
+		// rejected too. Next single variable: the protocol codeCache
+		// privilege. If body-start still does not print, all three
+		// cache factors are rejected and the next step is chunk
+		// splitting / CDP profiling, not another cache toggle.
+		const protocolSource = readFileSync(
+			new URL('../../../fluxer_desktop/src/main/LocalAppProtocol.ts', import.meta.url),
+			'utf8',
+		);
+		expect(protocolSource).not.toContain('codeCache: true');
+	});
+
 	it('keeps the 14 RestTransport value-import steps in static import order', () => {
 		expect(stepNames.filter((name) => name.startsWith('RestTransport/'))).toEqual([
 			'RestTransport/AccountRestriction',
