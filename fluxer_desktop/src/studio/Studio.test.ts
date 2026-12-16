@@ -1,5 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+import {
+	BUILTIN_PLUGIN_DISPLAY_NAMES,
+	BUILTIN_PLUGIN_DISPLAY_NAMES_LABEL,
+	builtinPluginDisplayName,
+} from '@fluxer/desktop_ipc/src/DesktopLabels';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -453,6 +458,21 @@ describe('built-in insert plugins (EQ / compressor / gate / gain+limiter)', () =
 			['attackMs', 'holdMs', 'rangeDb', 'releaseMs', 'thresholdDb'].sort(),
 		);
 		expect(BUILTIN_PLUGIN_DEFS.gate.label).toBe('iGATE');
+		// Unified display names, no prefix: shared constant is
+		// the single source (native engine mirrors it).
+		expect(BUILTIN_PLUGIN_DISPLAY_NAMES).toEqual({
+			gate: 'iGATE',
+			eq: 'iEQ',
+			compressor: 'iCOMP',
+			gain: 'iLIMIT',
+		});
+		expect(BUILTIN_PLUGIN_DISPLAY_NAMES_LABEL).toBe('iEQ／iGATE／iCOMP／iLIMIT');
+		for (const [kind, def] of Object.entries(BUILTIN_PLUGIN_DEFS)) {
+			expect(def.label).toBe(builtinPluginDisplayName(kind));
+			expect(def.label).not.toContain('内蔵');
+		}
+		expect(builtinPluginDisplayName('limiter')).toBeUndefined();
+		expect(builtinPluginDisplayName(null)).toBeUndefined();
 		expect(isBuiltinSlot(gate)).toBe(true);
 		// Gain (iLIMIT): -inf to +48 dB, 0 dB default, limiter off, attack 0.01ms.
 		const gain = createBuiltinSlot('gain', 'gain-1');
