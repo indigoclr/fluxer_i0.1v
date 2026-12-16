@@ -164,6 +164,27 @@ describe('startup diagnostic step list (index.tsx)', () => {
 		}
 	});
 
+	it('keeps RestTransport body markers in evaluation order', () => {
+		// 2026.1216.60: all 14 value-import steps completed on arm64
+		// and evaluation stopped inside the RestTransport body. The
+		// body markers separate compilation/code-cache generation
+		// (body-start never prints) from top-level execution (last
+		// marker printed names the blocking point).
+		const bodySource = readFileSync(
+			new URL('../features/platform/transport/RestTransport.ts', import.meta.url),
+			'utf8',
+		);
+		const markers = [...bodySource.matchAll(/\[startup-stage\] (rest-transport-[a-z-]+)/g)].map(
+			(match) => match[1],
+		);
+		expect(markers).toEqual([
+			'rest-transport-body-start',
+			'rest-transport-class-defined',
+			'rest-transport-http-generated',
+			'rest-transport-body-end',
+		]);
+	});
+
 	it('keeps the 14 RestTransport value-import steps in static import order', () => {
 		expect(stepNames.filter((name) => name.startsWith('RestTransport/'))).toEqual([
 			'RestTransport/AccountRestriction',
