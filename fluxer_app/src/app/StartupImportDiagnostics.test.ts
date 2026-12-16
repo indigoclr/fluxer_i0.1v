@@ -103,8 +103,8 @@ describe('runSequentialStartupImports', () => {
 		h.fireHeartbeat();
 		h.advance(5000);
 		h.fireHeartbeat();
-		expect(h.lines).toContain('[startup-stage] import-heartbeat pending=stuck elapsedMs=5000 completed=1/2');
-		expect(h.lines).toContain('[startup-stage] import-heartbeat pending=stuck elapsedMs=10000 completed=1/2');
+		expect(h.lines).toContain('[startup-stage] import-heartbeat pending=stuck elapsedMs=5000 completed=1/2 ticks=1');
+		expect(h.lines).toContain('[startup-stage] import-heartbeat pending=stuck elapsedMs=10000 completed=1/2 ticks=2');
 		expect(h.cleared).toBe(false);
 		release();
 		await run;
@@ -245,5 +245,13 @@ describe('startup diagnostic step list (index.tsx)', () => {
 			'RestTransport/RecordGuards',
 			'RestTransport/lingui-core',
 		]);
+	});
+});
+
+describe('chunk bisection diagnostic (2026.1216.65)', () => {
+	it('splits RestTransport out of the initial chunk as a diagnostic only', () => {
+		const rspackSource = readFileSync(new URL('../../rspack.config.mjs', import.meta.url), 'utf8');
+		expect(rspackSource).toContain('restTransportBisect');
+		expect(rspackSource).toContain('diagnostic only, never a');
 	});
 });
