@@ -172,7 +172,16 @@ import VoiceP2pConsent from '@app/features/voice/state/VoiceP2pConsent';
 import VoiceRegionTeleport from '@app/features/voice/state/VoiceRegionTeleport';
 import VoiceSessionRestore, {type VoiceSessionRestoreSnapshot} from '@app/features/voice/state/VoiceSessionRestore';
 import VoiceSettings from '@app/features/voice/state/VoiceSettings';
-import {setNativeAudioCaptureBridgeLifecycleBridge} from '@app/features/voice/utils/NativeAudioCaptureBridge';
+import {
+	getActiveScreenShareAudioOutputIdentity,
+	setNativeAudioCaptureBridgeLifecycleBridge,
+} from '@app/features/voice/utils/NativeAudioCaptureBridge';
+import {clearScreenShareRegionFlag} from '@app/features/voice/studio/ProfilePatch';
+import {
+	clearStudioScreenShareReport,
+	reportStudioScreenShareIntent,
+	type StudioScreenShareReportAck,
+} from '@app/features/voice/studio/StudioBridgeLifecycle';
 import {resolveDisplayShareEnvironment} from '@app/features/voice/utils/ScreenShareEnvironment';
 import {executeScreenShareOperation} from '@app/features/voice/utils/ScreenShareUtils';
 import {
@@ -412,7 +421,6 @@ class MediaEngineFacade extends Store {
 	private voiceEngineV2EstablishedConnectionKey: string | null = null;
 	private lastVoiceConnectFailed = false;
 	/** Monotonic screen-share report sequence (stale async guard). */
-	private studioScreenShareReportSeq = 0;
 	private studioScreenShareWasActive = false;
 
 	constructor() {
@@ -889,6 +897,10 @@ class MediaEngineFacade extends Store {
 		let restored = false;
 		let streamRestoreFailed = false;
 		try {
+			// Suppression intent acked BEFORE the restored
+			// direct track can publish; ack failure withholds
+			// the restore (named failure, no doubling).
+			await this.claimStudioScreenSuppression(true);
 			restored = await voiceEngineV2AppScreenShareExecutionAdapter.restoreScreenShareAfterReconnect(
 				args.room,
 				args.screenShareSnapshot,
@@ -897,6 +909,7 @@ class MediaEngineFacade extends Store {
 			streamRestoreFailed = true;
 			logger.warn('Failed to restore screen share during local media restore', {reason: args.reason, error});
 		}
+		await this.reportStudioScreenShareState();
 		if (restored) return;
 		if (streamRestoreFailed || args.screenShareSnapshot !== null) {
 			voiceEngineV2AppMediaStateAdapter.applyScreenShareState(false, {
@@ -1504,7 +1517,10 @@ class MediaEngineFacade extends Store {
 	}
 
 	private async stopActiveScreenShareForTeardown(context: 'disconnect' | 'channel_move'): Promise<void> {
-		if (!LocalVoiceState.getSelfStream()) return;
+		if (!LocalVoiceState.getSelfStream()) {
+			await clearStudioScreenShareReport(1_000);
+			return;
+		}
 		const room = this.room;
 		await runBoundedTeardown({
 			timeoutMs: VOICE_TEARDOWN_TIMEOUT_MS,
@@ -1518,6 +1534,10 @@ class MediaEngineFacade extends Store {
 			onTimeout: () =>
 				logger.warn('Screen-share stop timed out during teardown; disconnecting anyway', {context}),
 		});
+		// Teardown finally: clear the suppression intent
+		// through the single owner (bounded; lease expiry in
+		// main is the backstop, named + counted there).
+		await clearStudioScreenShareReport(1_000);
 	}
 
 	async disconnectFromVoiceChannel(reason: 'user' | 'error' | 'server' = 'user'): Promise<void> {
@@ -1583,6 +1603,7 @@ class MediaEngineFacade extends Store {
 				}
 			});
 		} finally {
+			await clearStudioScreenShareReport(1_000);
 			// Host disconnect and final facade clear are unconditional:
 			// room/engine/studio/share failure cannot leave the UI
 			// stuck connected or connecting.
@@ -1642,6 +1663,7 @@ class MediaEngineFacade extends Store {
 				}
 			});
 		} finally {
+			await clearStudioScreenShareReport(1_000);
 			this.runVoiceCleanupStep('host-disconnect-channel-move', () =>
 				voiceEngineV2AppConnectionHostAdapter.disconnectForChannelMove(),
 			);
@@ -2348,14 +2370,21 @@ class MediaEngineFacade extends Store {
 	}
 
 	/**
-	 * Report screen-share state to the studio engine. Direct
-	 * share audio exists only while a non-studio ScreenShareAudio
-	 * publication is live (the studio Live track rides the same
-	 * source and must not count); while it is live the engine
-	 * keeps the share-origin input out of Master OUT, preventing
-	 * the same audio arriving direct and through the master.
+	 * Screen-share suppression reporting (single owner in
+	 * StudioBridgeLifecycle). Direct share audio exists only
+	 * while a non-studio ScreenShareAudio publication is live
+	 * and unmuted. Publish paths claim suppression intent
+	 * BEFORE publishing and wait for the engine-applied ack
+	 * (complete echo + main seq, deadline-bound), so doubling
+	 * cannot precede suppression; afterwards the real state
+	 * is reported to refine/release. Stop paths stop first,
+	 * then report. Failures are named + counted by the owner,
+	 * never swallowed.
 	 */
-	private reportStudioScreenShareState(mutedOverride?: boolean): void {
+	private currentStudioScreenIntent(mutedOverride?: boolean): {
+		active: boolean;
+		audioDirect: boolean;
+	} {
 		const participant = this.room?.localParticipant;
 		const active = participant?.isScreenShareEnabled === true;
 		const audioDirect =
@@ -2373,39 +2402,52 @@ class MediaEngineFacade extends Store {
 					(mutedOverride ?? publication.isMuted) !== true &&
 					!isStudioBridgeTrack(publication.track?.mediaStreamTrack),
 			);
+		return {active, audioDirect};
+	}
+
+	private async reportStudioScreenShareState(
+		mutedOverride?: boolean,
+	): Promise<StudioScreenShareReportAck> {
+		const {active, audioDirect} = this.currentStudioScreenIntent(mutedOverride);
 		// Share stopped: clear the region flag so it cannot crop
 		// the next ordinary share (geometry is preserved).
 		if (!active && this.studioScreenShareWasActive) {
-			void import('@app/features/voice/studio/ProfilePatch')
-				.then((m) => m.clearScreenShareRegionFlag())
-				.catch(() => undefined);
+			void clearScreenShareRegionFlag().catch((error) =>
+				logger.warn('Failed to clear screen-share region flag', {error}),
+			);
 		}
 		this.studioScreenShareWasActive = active;
-		const seq = ++this.studioScreenShareReportSeq;
-		void Promise.all([
-			import('@app/features/voice/studio/StudioBridgeLifecycle'),
-			import('@app/features/voice/utils/NativeAudioCaptureBridge').catch(() => null),
-		])
-			.then(([m, nativeAudio]) => {
-				// A newer report already landed; never let a stale
-				// async report overwrite it.
-				if (seq !== this.studioScreenShareReportSeq) return;
-				m.notifyStudioScreenShareActive(
-					active,
-					audioDirect,
-					audioDirect
-						? (nativeAudio?.getActiveScreenShareAudioOutputIdentity() ?? {
-								inputKind: 'unknown-system-audio',
-								inputGroup: null,
-								deviceId: null,
-								targetProcessId: null,
-								targetProcessName: null,
-								channelPairStart: null,
-							})
-						: null,
-				);
-			})
-			.catch(() => undefined);
+		const ack = await reportStudioScreenShareIntent(
+			active,
+			audioDirect,
+			audioDirect ? getActiveScreenShareAudioOutputIdentity() : null,
+		);
+		if (!ack.ok) {
+			logger.warn('Studio screen suppression report not acked', {
+				error: ack.error,
+				active,
+				audioDirect,
+			});
+		}
+		return ack;
+	}
+
+	/** Claim suppression before a publish that may create or
+	 * change direct audio. Throws a named error on ack
+	 * failure/deadline: the publish is withheld. */
+	private async claimStudioScreenSuppression(audioMayBeDirect: boolean): Promise<void> {
+		const current = this.currentStudioScreenIntent();
+		const ack = await reportStudioScreenShareIntent(
+			true,
+			audioMayBeDirect || current.audioDirect,
+			current.audioDirect ? getActiveScreenShareAudioOutputIdentity() : null,
+		);
+		if (!ack.ok) {
+			throw new Error(
+				`screen-suppression-ack-failed: ${ack.error ?? 'unknown'} (direct share withheld until suppression is proven applied)`,
+			);
+		}
+		this.studioScreenShareWasActive = true;
 	}
 
 	async setScreenShareEnabled(
@@ -2419,23 +2461,33 @@ class MediaEngineFacade extends Store {
 		},
 		publishOptions?: TrackPublishOptions,
 	): Promise<void> {
-		await voiceEngineV2AppScreenShareExecutionAdapter.setScreenShareEnabled(
-			this.room,
-			enabled,
-			options,
-			publishOptions,
-		);
-		// Report real publish state so the studio engine/activity
-		// reflects screen sharing (was manual-test/audio-share only).
-		this.reportStudioScreenShareState();
+		if (enabled) {
+			await this.claimStudioScreenSuppression(options?.audio !== false);
+		}
+		try {
+			await voiceEngineV2AppScreenShareExecutionAdapter.setScreenShareEnabled(
+				this.room,
+				enabled,
+				options,
+				publishOptions,
+			);
+		} finally {
+			// Real publish state (also on internal failure):
+			// refines the claimed intent or releases it.
+			await this.reportStudioScreenShareState();
+		}
 	}
 
 	async startDeviceScreenShare(
 		options?: DeviceScreenShareCaptureOptions,
 		publishOptions?: TrackPublishOptions,
 	): Promise<void> {
-		await voiceEngineV2AppScreenShareExecutionAdapter.startDeviceScreenShare(this.room, options, publishOptions);
-		this.reportStudioScreenShareState();
+		await this.claimStudioScreenSuppression(options?.audioDeviceId != null);
+		try {
+			await voiceEngineV2AppScreenShareExecutionAdapter.startDeviceScreenShare(this.room, options, publishOptions);
+		} finally {
+			await this.reportStudioScreenShareState();
+		}
 	}
 
 	private createScreenShareControllerGateway(): VoiceEngineV2AppScreenShareControllerGateway {
@@ -2492,47 +2544,59 @@ class MediaEngineFacade extends Store {
 		publishOptions?: TrackPublishOptions,
 		captureContext?: DisplayScreenShareCaptureContext,
 	): Promise<boolean> {
-		const result = await voiceEngineV2AppScreenShareExecutionAdapter.replaceActiveDisplayScreenShare(
-			this.room,
-			options,
-			publishOptions,
-			captureContext,
-		);
-		this.reportStudioScreenShareState();
-		return result;
+		await this.claimStudioScreenSuppression(options?.audio !== false);
+		try {
+			return await voiceEngineV2AppScreenShareExecutionAdapter.replaceActiveDisplayScreenShare(
+				this.room,
+				options,
+				publishOptions,
+				captureContext,
+			);
+		} finally {
+			await this.reportStudioScreenShareState();
+		}
 	}
 
 	async replaceActiveDeviceScreenShare(
 		options?: DeviceScreenShareCaptureOptions,
 		publishOptions?: TrackPublishOptions,
 	): Promise<boolean> {
-		const result = await voiceEngineV2AppScreenShareExecutionAdapter.replaceActiveDeviceScreenShare(
-			this.room,
-			options,
-			publishOptions,
-		);
-		this.reportStudioScreenShareState();
-		return result;
+		await this.claimStudioScreenSuppression(options?.audioDeviceId != null);
+		try {
+			return await voiceEngineV2AppScreenShareExecutionAdapter.replaceActiveDeviceScreenShare(
+				this.room,
+				options,
+				publishOptions,
+			);
+		} finally {
+			await this.reportStudioScreenShareState();
+		}
 	}
 
 	async ensureLinuxScreenShareAudioPublication(
 		linuxRule?: NonNullable<NativeAudioStartOptions['linuxRule']>,
 	): Promise<boolean> {
-		const result = await voiceEngineV2AppScreenShareExecutionAdapter.ensureLinuxScreenShareAudioPublication(
-			this.room,
-			linuxRule,
-		);
-		this.reportStudioScreenShareState();
-		return result;
+		await this.claimStudioScreenSuppression(true);
+		try {
+			return await voiceEngineV2AppScreenShareExecutionAdapter.ensureLinuxScreenShareAudioPublication(
+				this.room,
+				linuxRule,
+			);
+		} finally {
+			await this.reportStudioScreenShareState();
+		}
 	}
 
 	async ensureWindowScreenShareAudioPublication(sourceId: string): Promise<boolean> {
-		const result = await voiceEngineV2AppScreenShareExecutionAdapter.ensureWindowScreenShareAudioPublication(
-			this.room,
-			sourceId,
-		);
-		this.reportStudioScreenShareState();
-		return result;
+		await this.claimStudioScreenSuppression(true);
+		try {
+			return await voiceEngineV2AppScreenShareExecutionAdapter.ensureWindowScreenShareAudioPublication(
+				this.room,
+				sourceId,
+			);
+		} finally {
+			await this.reportStudioScreenShareState();
+		}
 	}
 
 	getActiveScreenShareVideoDeviceId(): string {
@@ -2544,22 +2608,42 @@ class MediaEngineFacade extends Store {
 	}
 
 	async ensureDeviceScreenShareMicPublication(audioDeviceId: string): Promise<boolean> {
-		const result = await voiceEngineV2AppScreenShareExecutionAdapter.ensureDeviceScreenShareMicPublication(
-			this.room,
-			audioDeviceId,
-		);
-		this.reportStudioScreenShareState();
-		return result;
+		await this.claimStudioScreenSuppression(true);
+		try {
+			return await voiceEngineV2AppScreenShareExecutionAdapter.ensureDeviceScreenShareMicPublication(
+				this.room,
+				audioDeviceId,
+			);
+		} finally {
+			await this.reportStudioScreenShareState();
+		}
 	}
 
 	setScreenShareAudioMuted(muted: boolean): void {
-		const settled = voiceEngineV2AppScreenShareExecutionAdapter.setScreenShareAudioMuted(this.room, muted);
+		if (!muted) {
+			// Unmute makes direct audio sound again: claim
+			// suppression and wait for the ack BEFORE
+			// unmuting; ack failure keeps it muted (named).
+			void (async () => {
+				await this.claimStudioScreenSuppression(true);
+				const settled = voiceEngineV2AppScreenShareExecutionAdapter.setScreenShareAudioMuted(this.room, false);
+				await this.reportStudioScreenShareState(false);
+				await Promise.resolve(settled).catch((error) =>
+					logger.warn('Screen-share audio unmute settle failed', {error}),
+				);
+				await this.reportStudioScreenShareState();
+			})().catch((error) =>
+				logger.warn('Screen-share audio unmute withheld', {error}),
+			);
+			return;
+		}
+		const settled = voiceEngineV2AppScreenShareExecutionAdapter.setScreenShareAudioMuted(this.room, true);
 		// Report with the intended state immediately (publication
 		// isMuted lags the async mute), then again from the real
 		// publication state once it settles.
-		this.reportStudioScreenShareState(muted);
+		void this.reportStudioScreenShareState(true);
 		void Promise.resolve(settled)
-			.catch(() => undefined)
+			.catch((error) => logger.warn('Screen-share audio mute settle failed', {error}))
 			.then(() => this.reportStudioScreenShareState());
 	}
 
@@ -2567,13 +2651,16 @@ class MediaEngineFacade extends Store {
 		options?: ScreenShareCaptureOptions,
 		publishOptions?: TrackPublishOptions,
 	): Promise<boolean> {
-		const result = await voiceEngineV2AppScreenShareExecutionAdapter.updateActiveScreenShareSettings(
-			this.room,
-			options,
-			publishOptions,
-		);
-		this.reportStudioScreenShareState();
-		return result;
+		await this.claimStudioScreenSuppression(options?.audio !== false);
+		try {
+			return await voiceEngineV2AppScreenShareExecutionAdapter.updateActiveScreenShareSettings(
+				this.room,
+				options,
+				publishOptions,
+			);
+		} finally {
+			await this.reportStudioScreenShareState();
+		}
 	}
 
 	applyLocalAudioPreferencesForUser(userId: string): void {
