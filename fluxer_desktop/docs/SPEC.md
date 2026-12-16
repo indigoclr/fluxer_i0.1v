@@ -261,7 +261,7 @@ Busインサート入り）での表示／無音／二重化確認も必須。�
 
 ### 現在の状態（2026-12-16）
 
-- 状態ログの単一記録は `~/workspace/fluxer-portable/STATE-LOG.md`（2026-12-16 13:20 JST裁定で移管）。現行要約: 最新成功はWindows／Linuxとも2026.1216.40、arm64起動証明は.67でinit-start未出力し停止は初期化半分へ追随と名指し、高・実信号1、HEAD `b7ade41f` に対する未コミット分で初期化部内部二分（定数／Set側とmsg／Logger側を別モジュール・別チャンク化しinit／init-msgマーカー、heartbeat ticks・CDP・body-start同時記録、診断専用分割は構造修正で除去）を実装中（次診断で停止追随側を名指し→構造修正、棄却仮説は新証拠なしに復活させない）、証明定義緩和なし・arm64未証明の間は診断ビルドのみ、実機全門未了。
+- 状態ログの単一記録は `~/workspace/fluxer-portable/STATE-LOG.md`（2026-12-16 13:20 JST裁定で移管）。現行要約: 最新成功はWindows／Linuxとも2026.1216.40、arm64起動証明は.68（run 49862639803）でinit-end到達・init-msg-start未出力し停止はmsg／Logger半分へ追随と名指し（x64成功337,946,449 bytes）、高・実信号1、HEAD `32e51668` に対する未コミット分で通し構造修正（msg descriptor・Loggerを初回使用時遅延生成、定数はRestTransportへ復帰、診断分割cacheGroup3件・Init/InitMsgモジュール・RestTransport固有診断段/マーカー除去、一般起動証明診断は維持）を実装中（通し監査合格後最小ビルドでarm64 proof確認、棄却仮説は新証拠なしに復活させない）、証明定義緩和なし・arm64未証明の間は通常ビルド／アップロード停止、実機全門未了。
 - §0.5の確定構成・門・実機受入順序は本書に残る。状態の詳細と履歴はSTATE-LOGと工程表を参照する。
 
 ## 1. 目的と優先順位
@@ -1257,6 +1257,7 @@ HEAD `091c429f`、Linux CI最新成功427,106,599 bytes（ZIP二重化解消）�
 - 2026-12-17 チャンク二分診断（設計変更、本書が正）: .65診断artifact（run 49846002605、対象HEAD `6be76b1e`）でarm64はCDPがidle-timeout（未決着promise側）だがheartbeat無出力（同期ブロック示唆）と矛盾し根本未確定（高・実信号1、監査未通過、x64成功337,944,641 bytes）。キャッシュ系三要因は全棄却済みで復活させない。RestTransportを初期チャンクからモジュール境界で二分する診断専用分割（rspack cacheGroup `restTransportBisect`、enforce）を入れ、body-start到達なら初期チャンクの規模／構造、未到達ならRestTransport側チャンクへ停止が追随したと名指しする。各段でheartbeat（ticks付き）・CDP・body-startを同時記録して矛盾を解消する。二分ビルドは診断専用で配布せず、分割は構造修正で除去し修正として残さない。証明定義は緩和しない。
 - 2026-12-17 RestTransport内部二分診断（設計変更、本書が正）: .66診断artifact（run 49851813251、対象HEAD `919f3cfd`）でarm64は二分後もbody-start未到達、停止は初期チャンク規模ではなくRestTransport側チャンクへ追随と名指し（高・実信号1、監査未通過、x64成功337,947,624 bytes）。RestTransportのトップレベル初期化部（msg変換結果・Logger・定数・Set）を `RestTransportInit.ts` へ分け別チャンク（cacheGroup `restTransportInitBisect`）としinit-start／init-endマーカー、class／helper／http半分は既存bodyマーカーで判定する。init-start未出力なら初期化半分、init-end出力後body-start未出力ならclass／helper／http半分へ追随。各段heartbeat ticks・CDP・body-start同時記録。診断専用分割は配布せず構造修正で除去し修正として残さない。棄却仮説は復活させない。証明定義は緩和しない。
 - 2026-12-17 初期化部内部二分診断（設計変更、本書が正）: .67診断artifact（run 49857192081、対象HEAD `b7ade41f`）でarm64はinit-start未出力、停止は40行の初期化半分へ追随と名指し（高・実信号1、監査未通過、規模説はさらに後退）。初期化部を定数／Set側（`RestTransportInit.ts`）とmsg／Logger側（新規 `RestTransportInitMsg.ts`、cacheGroup `restTransportInitMsgBisect`）へ分け各別チャンク・init／init-msgマーカーで判定する。init-start未出力なら定数／Set半分、init-end後init-msg-start未出力ならmsg／Logger半分へ追随。各段heartbeat ticks・CDP・body-start同時記録。診断専用分割は配布せず構造修正で除去し修正として残さない。棄却仮説は復活させない。証明定義は緩和しない。
+- 2026-12-17 msg／Logger遅延生成の構造修正（設計変更、本書が正）: .68診断artifact（run 49862639803、対象HEAD `32e51668`）でarm64はinit-end到達・init-msg-start未出力、停止はmsg／Logger半分へ追随と名指し（高・実信号1、x64成功337,946,449 bytes）。通し修正として、msg descriptor（'Too many requests. Try again later.'）とLogger('RestClient')を初期モジュール評価で生成せず初回使用時に遅延生成・キャッシュし、定数／SetはRestTransportへ復帰、診断分割cacheGroup（restTransportBisect／restTransportInitBisect／restTransportInitMsgBisect）・Init/InitMsgモジュール・RestTransport固有診断段/マーカーを除去する。一般起動証明診断（逐次import・heartbeat・CDP等）は維持。i18nメッセージとログ挙動は不変。棄却仮説は復活させない。証明定義は緩和しない。arm64 proof・実機全門は未了。
 - 索引: Discord-Fluxer bridge（削除・置換済み）
 - 索引: ショートカットキー登録（全OS共通、2026-12-14標準割当全面削除）
 - 索引: 最終統合（2026-12-14深夜。履歴。マスターインサート等の旧設計は§0.5により置換済み）
