@@ -11,6 +11,7 @@ import {Scroller, type ScrollerHandle} from '@app/features/ui/components/Scrolle
 import FocusRing from '@app/features/ui/focus_ring/FocusRing';
 import FocusRingManager from '@app/features/ui/focus_ring/FocusRingManager';
 import FocusRingScope from '@app/features/ui/focus_ring/FocusRingScope';
+import {useDocumentScrollLock} from '@app/features/ui/overlay/DocumentScrollLock';
 import {usePortalHost} from '@app/features/ui/overlay/PortalHostContext';
 import KeyboardMode from '@app/features/ui/state/KeyboardMode';
 import MobileLayout from '@app/features/ui/state/MobileLayout';
@@ -191,6 +192,13 @@ const RootComponent = React.forwardRef<HTMLDivElement, ModalProps>(
 		const modalZIndex = acquiredZIndex ?? fallbackZIndex;
 		const backdropZIndex = acquiredZIndex != null ? acquiredZIndex - 1 : fallbackZIndex - 1;
 		const isInteractive = isVisible && isTopmost;
+		// Scroll locking goes through the single DocumentScrollLock owner,
+		// not FloatingOverlay's lockScroll: the library lock always locked
+		// the main document (even for popout-window modals) and its
+		// cleanup cleared body styles other surfaces (sheet, media
+		// viewer) still needed, which is how the settings modal could
+		// end up over an unlocked document.
+		useDocumentScrollLock(!isIOS && isInteractive, modalDocument);
 		const overlayStyle = useMemo(
 			() =>
 				({
@@ -225,7 +233,6 @@ const RootComponent = React.forwardRef<HTMLDivElement, ModalProps>(
 					/>
 				)}
 				<FloatingOverlay
-					lockScroll={!isIOS && isInteractive}
 					className="modal-backdrop"
 					aria-hidden={!isInteractive}
 					style={overlayStyle}
