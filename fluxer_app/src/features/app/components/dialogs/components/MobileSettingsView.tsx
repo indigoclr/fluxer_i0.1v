@@ -1,6 +1,17 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import {ClientInfo} from '@app/features/app/components/dialogs/components/ClientInfo';
+import {
+	dispatchSettingsSectionOpen,
+	settingsPendingSectionReachOwner,
+	findReachableSettingsSectionElement,
+	isSettingsSectionInScrollView,
+	type SettingsSectionReachGate,
+	SETTINGS_SECTION_REACH_DEADLINE_MS,
+	SETTINGS_SECTION_REACH_INTERVAL_MS,
+	settingsSectionReachDeadlinePassed,
+	settingsSectionReachFailureText,
+} from '@app/features/app/components/dialogs/components/SettingsSectionReach';
 import {LogoutModal} from '@app/features/app/components/dialogs/components/LogoutModal';
 import styles from '@app/features/app/components/dialogs/components/MobileSettingsView.module.css';
 import {
@@ -523,7 +534,18 @@ interface MobileContentWithScrollSpyProps {
 	initialSubtab?: string;
 	currentTabComponent: React.ComponentType<Record<string, unknown>> | null;
 	pendingSection?: string | null;
-	onPendingSectionConsumed?: () => void;
+	/** Wall-clock start of this intent, owned by the parent so
+	 * root<->content transitions share one deadline instead
+	 * of each surface restarting a fresh 5 s. */
+	reachStartedAtMs?: number;
+	/** Parent-owned gate + generation for this intent: root
+	 * and content are two surfaces of one intent, so their
+	 * counters and consume-once claim must not fragment into
+	 * per-surface gates that reset on every transition. */
+	reachGate?: SettingsSectionReachGate;
+	reachGeneration?: number;
+	onPendingSectionConsumed?: (section: string) => void;
+	onSectionReachFailure?: (message: string | null) => void;
 }
 
 const MobileContentWithScrollSpy: React.FC<MobileContentWithScrollSpyProps> = observer(
@@ -534,19 +556,127 @@ const MobileContentWithScrollSpy: React.FC<MobileContentWithScrollSpyProps> = ob
 		initialSubtab,
 		currentTabComponent,
 		pendingSection,
+		reachStartedAtMs,
+		reachGate,
+		reachGeneration,
 		onPendingSectionConsumed,
+		onSectionReachFailure,
 	}) => {
+		const onConsumedRef = useRef(onPendingSectionConsumed);
+		onConsumedRef.current = onPendingSectionConsumed;
+		const onFailureRef = useRef(onSectionReachFailure);
+		onFailureRef.current = onSectionReachFailure;
+		// No parent gate: fall back to the shared pending
+		// owner, never a private gate whose counters/deadline
+		// fragment from the desktop/mobile surfaces.
+		const gate = reachGate ?? settingsPendingSectionReachOwner();
 		useEffect(() => {
 			if (!pendingSection) return;
-			const frame = window.requestAnimationFrame(() => {
-				const element = document.getElementById(pendingSection);
-				if (element) {
-					element.scrollIntoView({behavior: 'auto', block: 'start'});
+			// Bounded retry with reach proof, same contract as
+			// desktop: the section must exist inside the mobile
+			// scroll container and a collapsible section must
+			// actually expand. Expiry is a visible named
+			// failure; consumption is once per generation.
+			const generation =
+				reachGeneration ??
+				settingsPendingSectionReachOwner().beginOrResume(
+					pendingSection,
+					Date.now(),
+					settingsTabType ?? '',
+				).generation;
+			onFailureRef.current?.(null);
+			// Attempts carry across root<->content surfaces:
+			// starting at 0 here under-reported the evidence
+			// when the deadline fired before the first tick.
+			let attempts = gate.attempts?.(generation) ?? 0;
+			const finish = (expired: boolean): void => {
+				const actuallyExpired =
+					expired ||
+					(reachStartedAtMs != null &&
+						settingsSectionReachDeadlinePassed(reachStartedAtMs, Date.now()));
+				const claimed = gate.claim(
+					generation,
+					actuallyExpired ? 'expired' : 'reached',
+					Date.now(),
+				);
+				// Stop this surface's loop even when another
+				// surface claimed the generation.
+				window.clearInterval(timer);
+				window.clearTimeout(deadlineTimer);
+				if (!claimed) {
+					// Mirror the settling surface's outcome and
+					// consume the stale prop (see desktop).
+					const owner = settingsPendingSectionReachOwner();
+					const settled = owner.settledIntent(generation);
+					if (settled != null && settled.outcome !== 'superseded' && !owner.hasLiveIntent()) {
+						if (settled.outcome === 'expired') {
+							onFailureRef.current?.(
+								settingsSectionReachFailureText(
+									pendingSection,
+									Math.max(attempts, settled.attempts),
+									gate.counters(),
+								),
+							);
+						}
+						onConsumedRef.current?.(pendingSection);
+					}
+					return;
 				}
-				onPendingSectionConsumed?.();
+				expired = actuallyExpired;
+				if (expired) {
+					console.warn(
+						`[settings] section navigation deadline expired: ${pendingSection}`,
+					);
+					onFailureRef.current?.(
+						settingsSectionReachFailureText(pendingSection, attempts, gate.counters()),
+					);
+				}
+				onConsumedRef.current?.(pendingSection);
+			};
+			const tryScroll = (): boolean => {
+				if (!gate.isLive(generation)) return true;
+				attempts = gate.recordAttempt?.(generation) ?? attempts + 1;
+				// Open first (the event reaches every copy), then
+				// prove a reachable copy inside the mobile scroll
+				// container, scanning past hidden duplicates.
+				dispatchSettingsSectionOpen(pendingSection);
+				const element = findReachableSettingsSectionElement(
+					document,
+					pendingSection,
+					(candidate) => candidate.closest('[data-settings-scroll-container]') != null,
+				);
+				if (!element) return false;
+				element.scrollIntoView({behavior: 'auto', block: 'start'});
+				// Landing proof: heading inside the viewport,
+				// not merely expanded somewhere below the fold.
+				return isSettingsSectionInScrollView(element);
+			};
+			const frame = window.requestAnimationFrame(() => {
+				if (tryScroll()) finish(false);
 			});
-			return () => window.cancelAnimationFrame(frame);
-		}, [pendingSection, onPendingSectionConsumed]);
+			const timer = window.setInterval(() => {
+				if (tryScroll()) finish(false);
+			}, SETTINGS_SECTION_REACH_INTERVAL_MS);
+			// One deadline for the intent, started by the
+			// parent when the intent arrived: time spent on the
+			// root list counts against it, and the deadline is
+			// its own timer rather than a check after a tick.
+			const startedAtMs = reachStartedAtMs ?? Date.now();
+			const deadlineTimer = window.setTimeout(
+				() => finish(!tryScroll()),
+				Math.max(0, startedAtMs + SETTINGS_SECTION_REACH_DEADLINE_MS - Date.now()),
+			);
+			return () => {
+				window.cancelAnimationFrame(frame);
+				window.clearInterval(timer);
+				window.clearTimeout(deadlineTimer);
+				// No invalidate here: root<->content transitions
+				// unmount this surface while the parent-owned
+				// intent is still live. Abandonment is owned by
+				// the parent when the pending section clears or
+				// is replaced.
+			};
+		}, [pendingSection, reachStartedAtMs, reachGeneration, gate, settingsTabType]);
 		return (
 			<Scroller
 				className={styles.scrollerFlex}
@@ -608,31 +738,168 @@ export const MobileSettingsView: React.FC<MobileSettingsViewProps> = observer(
 			const subtabKey = contentKey ?? initialSubtab ?? 'root';
 			return `user-settings-${currentTabId}-${subtabKey}`;
 		}, [contentKey, currentTabId, initialSubtab]);
+		const pendingScrollSection = pendingSection ?? initialPendingSection;
+		const [sectionReachFailure, setSectionReachFailure] = useState<string | null>(null);
+		// A newer explicit intent supersedes the initial
+		// deep-link section (see desktop): never queue it
+		// behind, never silently eat it in the same consume.
+		useEffect(() => {
+			if (pendingSection && initialPendingSection && pendingSection !== initialPendingSection) {
+				setInitialPendingSection(null);
+			}
+		}, [pendingSection, initialPendingSection]);
+		const handlePendingSectionConsumed = useCallback(
+			(section: string) => {
+				if (pendingSection === section) {
+					onPendingSectionConsumed?.();
+				}
+				if (initialPendingSection === section) {
+					setInitialPendingSection(null);
+				}
+			},
+			[initialPendingSection, onPendingSectionConsumed, pendingSection],
+		);
+		// Intent ownership, here in the parent: root list and
+		// content are surfaces of ONE intent sharing one gate,
+		// one generation and one 5 s deadline. Each surface
+		// used to begin its own gate/clock (and the content
+		// surface never even received the parent start time),
+		// so flipping root<->content restarted the deadline,
+		// fragmented the counters and could consume twice.
+		// Shared single owner across desktop/mobile surfaces
+		// (see SettingsSectionReach): a private gate/clock here
+		// restarted the deadline and reset counters whenever
+		// the window crossed the mobile breakpoint.
+		const reachOwner = settingsPendingSectionReachOwner();
+		const reachIntentRef = useRef<{
+			section: string;
+			scope: string;
+			startedAtMs: number;
+			generation: number;
+		} | null>(null);
+		// Abandonment (pending cleared) settles in an effect
+		// below, never during render: a discarded render
+		// (concurrent transition) invalidated the shared
+		// intent while the committed tree kept the dead
+		// generation in reachIntentRef, so the content loop
+		// read isLive=false, claimed nothing, consumed
+		// nothing and the pending section hung with no named
+		// failure.
+		if (
+			pendingScrollSection != null &&
+			(reachIntentRef.current?.section !== pendingScrollSection ||
+			// Same section requested in a different tab is a new
+			// intent (owner decides fresh vs resume; an unknown
+			// root scope resumes and adopts the tab).
+				(reachIntentRef.current.scope !== '' &&
+					currentTabId != null &&
+					reachIntentRef.current.scope !== currentTabId))
+		) {
+			const intent = reachOwner.beginOrResume(
+				pendingScrollSection,
+				Date.now(),
+				currentTabId ?? '',
+			);
+			reachIntentRef.current = {
+				section: pendingScrollSection,
+				scope: intent.scope,
+				startedAtMs: intent.startedAtMs,
+				generation: intent.generation,
+			};
+		}
+		const reachIntent = pendingScrollSection == null ? null : reachIntentRef.current;
+		useEffect(() => {
+			if (pendingScrollSection != null || reachIntentRef.current == null) return;
+			// Cleared without a terminal claim (manual
+			// navigation superseded it): counted, and late
+			// surface ticks can no longer claim.
+			reachOwner.invalidate(Date.now(), reachIntentRef.current.generation);
+			reachIntentRef.current = null;
+			// reachOwner is the module-scope shared owner.
+			// eslint-disable-next-line react-hooks/exhaustive-deps
+		}, [pendingScrollSection]);
+		// Manual navigation is the newest intent: supersede a
+		// pending section intent and clear a stale failure
+		// alert instead of letting the old intent hijack the
+		// scroll or expire spuriously on the new surface.
+		const supersedePendingSection = useCallback(() => {
+			if (pendingScrollSection != null) {
+				handlePendingSectionConsumed(pendingScrollSection);
+			}
+			setSectionReachFailure(null);
+		}, [handlePendingSectionConsumed, pendingScrollSection]);
 		const handleBack = useCallback(() => {
 			if (checkUnsavedChanges()) return;
+			supersedePendingSection();
 			if (currentTabId === 'applications' && ApplicationsTabState.isDetailView) {
 				void ApplicationsTabState.navigateToList();
 				return;
 			}
 			onBack();
-		}, [checkUnsavedChanges, currentTabId, onBack]);
+		}, [checkUnsavedChanges, currentTabId, onBack, supersedePendingSection]);
 		const handleTabSelect = useCallback(
 			(tab: string, title: string) => {
 				if (checkUnsavedChanges()) return;
+				supersedePendingSection();
 				onTabSelect(tab, title);
 			},
-			[checkUnsavedChanges, onTabSelect],
+			[checkUnsavedChanges, onTabSelect, supersedePendingSection],
 		);
-		const pendingScrollSection = pendingSection ?? initialPendingSection;
-		const handlePendingSectionConsumed = useCallback(() => {
-			if (pendingSection) {
-				onPendingSectionConsumed?.();
-			}
-			if (initialPendingSection) {
-				setInitialPendingSection(null);
-			}
-		}, [initialPendingSection, onPendingSectionConsumed, pendingSection]);
 		const showMobileList = mobileNav.isRootView;
+		useEffect(() => {
+			if (!showMobileList || !pendingScrollSection || reachIntent == null) return;
+			const generation = reachIntent.generation;
+			setSectionReachFailure(null);
+			let attempts = reachOwner.attempts(generation);
+			const timer = window.setInterval(() => {
+				attempts = reachOwner.recordAttempt(generation);
+			}, SETTINGS_SECTION_REACH_INTERVAL_MS);
+			const deadlineTimer = window.setTimeout(
+				() => {
+					window.clearInterval(timer);
+					if (!reachOwner.claim(generation, 'expired', Date.now())) {
+						// Another surface settled it: mirror the
+						// outcome instead of ticking recordAttempt
+						// against a dead generation forever.
+						const settled = reachOwner.settledIntent(generation);
+						if (settled != null && settled.outcome !== 'superseded' && !reachOwner.hasLiveIntent()) {
+							if (settled.outcome === 'expired') {
+								setSectionReachFailure(
+									settingsSectionReachFailureText(
+										pendingScrollSection,
+										Math.max(attempts, settled.attempts),
+										reachOwner.counters(),
+									),
+								);
+							}
+							handlePendingSectionConsumed(pendingScrollSection);
+						}
+						return;
+					}
+					console.warn(
+						`[settings] section navigation deadline expired: ${pendingScrollSection}`,
+					);
+					setSectionReachFailure(
+						settingsSectionReachFailureText(
+							pendingScrollSection,
+							Math.max(attempts, reachOwner.attempts(generation)),
+							reachOwner.counters(),
+						),
+					);
+					handlePendingSectionConsumed(pendingScrollSection);
+				},
+				Math.max(0, reachIntent.startedAtMs + SETTINGS_SECTION_REACH_DEADLINE_MS - Date.now()),
+			);
+			return () => {
+				window.clearInterval(timer);
+				window.clearTimeout(deadlineTimer);
+				// Transition to content keeps the intent live;
+				// abandonment is parent-owned (above).
+			};
+			// handlePendingSectionConsumed identity follows the
+			// pending values already in deps.
+			// eslint-disable-next-line react-hooks/exhaustive-deps
+		}, [showMobileList, pendingScrollSection, reachIntent]);
 		const showMobileContent = !mobileNav.isRootView;
 		const mobileContentTitle =
 			currentTabId === 'applications' && ApplicationsTabState.isDetailView
@@ -712,7 +979,12 @@ export const MobileSettingsView: React.FC<MobileSettingsViewProps> = observer(
 						)}
 					</AnimatePresence>
 				</div>
-				<div className={userSettingsStyles.mobileContentContainer} data-flx="app.mobile-settings-view.div--5">
+				{sectionReachFailure != null && (
+				<p role="alert" data-flx="app.mobile-settings-view.section-reach-failure">
+					{sectionReachFailure}
+				</p>
+			)}
+			<div className={userSettingsStyles.mobileContentContainer} data-flx="app.mobile-settings-view.div--5">
 					<AnimatePresence
 						mode="wait"
 						custom={mobileNav.direction}
@@ -758,7 +1030,11 @@ export const MobileSettingsView: React.FC<MobileSettingsViewProps> = observer(
 									initialSubtab={initialSubtab}
 									currentTabComponent={currentTabComponent}
 									pendingSection={pendingScrollSection}
+									reachStartedAtMs={reachIntent?.startedAtMs}
+									reachGate={reachOwner}
+									reachGeneration={reachIntent?.generation}
 									onPendingSectionConsumed={handlePendingSectionConsumed}
+									onSectionReachFailure={setSectionReachFailure}
 									data-flx="app.mobile-settings-view.mobile-content-with-scroll-spy"
 								/>
 							</motion.div>
