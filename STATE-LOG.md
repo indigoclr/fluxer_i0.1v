@@ -2,6 +2,21 @@
 
 2026-12-16 13:20 JST 質問裁定により、要件書・仕様書 §0.5「現在の状態」ログをここへ移管した。状態ログは工程記録であり、両書には参照のみ残す。§0.5の確定構成・門・実機受入順序は両書に残る。移管範囲は移管時点の「現在の状態」全文（1,448行）で、内容は削除していない。以後の状態追記はここへ行い、現行HEAD・最新成功・監査判定・実機門の要約は工程表と両書の参照行で示す。
 
+- Windows arm64 rendererConfirmed診断（対象HEAD `589ef3d3` に対する未コミット修正、
+  未ビルド・実機未検証）: Windows 2026.1216.53（run 49721456451）はx64成功
+  （337,937,668 bytes）、arm64は診断artifact回収に成功し停止段階を
+  rendererConfirmed未到達と名指しした（breadcrumb entry→storage-configured→
+  bootstrap-imported→app-ready→windowReady→expired、missingHops=
+  rendererConfirmed/proofRenderer/rendererSandboxed）。監査有限条件に従い、
+  confirmLaunch棄却理由（untrusted sender／main window不在／sender不一致／
+  origin不一致）をメインログへ名指しし、証明モード時はレンダラconsoleを
+  メインログへ転送してレンダラ段階（entry／boot-frame-settled／
+  domain-migration-done／storage-start／storage-done／runApp-start／
+  runApp-done／confirm-preload-absent／confirm-call／confirm-resolved／
+  confirm-rejected／bootstrap-error）を記録する。confirm前倒しはせず証明
+  意味は不変。次診断ビルドで候補（レンダラbootstrap停止／confirm棄却／
+  preload不在）を一意化し、名指し段階を根本修正する。実機全門未了。
+
 - Windows CIテスト移植性修正（対象HEAD `78dea455` に対する未コミット修正、
   未ビルド・実機未検証）: Windows 2026.1216.52（run 49720911948）は
   両archともJS unit tests段で失敗した。startup-proof-workflow.test.mjsの
