@@ -45,9 +45,11 @@ export async function runSequentialStartupImports(
 	const elapsedMs = () => Math.round(now() - startedAt);
 	let pending: string | null = null;
 	let completed = 0;
+	let heartbeatTicks = 0;
 	const heartbeat = setIntervalFn(() => {
+		heartbeatTicks += 1;
 		log(
-			`[startup-stage] import-heartbeat pending=${pending ?? 'none'} elapsedMs=${elapsedMs()} completed=${completed}/${steps.length}`,
+			`[startup-stage] import-heartbeat pending=${pending ?? 'none'} elapsedMs=${elapsedMs()} completed=${completed}/${steps.length} ticks=${heartbeatTicks}`,
 		);
 	}, options.heartbeatMs ?? STARTUP_IMPORT_HEARTBEAT_MS);
 	try {
