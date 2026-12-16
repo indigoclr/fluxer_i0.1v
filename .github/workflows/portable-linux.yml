@@ -156,6 +156,7 @@ jobs:
           # The published checksum must match the shipped ZIP bytes.
           (cd dist-portable && sha256sum -c Fluxer-Portable-linux-x64.zip.sha256)
       - name: Headless sandboxed launch proof (not a real-device guarantee)
+        id: launch-proof
         # Extracts the shipped ZIP and launches via the bundled
         # launcher under Xvfb. CI passes only if a SANDBOXED launch
         # is proven by the app's startup proof file (main window
@@ -188,11 +189,21 @@ jobs:
             rm -rf "/tmp/fluxer-smoke/home-$label" data/fluxer
             mkdir -p "/tmp/fluxer-smoke/home-$label"
             rm -f "/tmp/fluxer-smoke/$label.proof.json"
+            started_utc="$(date -u +%FT%TZ)"
             HOME="/tmp/fluxer-smoke/home-$label" \
               FLUXER_STARTUP_PROOF_FILE="/tmp/fluxer-smoke/$label.proof.json" \
               timeout --signal=TERM --kill-after=5s 25s \
               xvfb-run -a ./fluxer-launcher.sh "$@" > "/tmp/fluxer-smoke/$label.log" 2>&1
             code=$?
+            {
+              echo "label=$label"
+              echo "command=xvfb-run -a ./fluxer-launcher.sh $*"
+              echo "startedUtc=$started_utc"
+              echo "endedUtc=$(date -u +%FT%TZ)"
+              echo "exitCode=$code"
+              echo "proofFile=/tmp/fluxer-smoke/$label.proof.json"
+              echo "runnerArch=$(uname -m)"
+            } > "/tmp/fluxer-smoke/$label.attempt-manifest.txt"
             cat "/tmp/fluxer-smoke/$label.log"
             echo "smoke $label exit code: $code"
             # Proof is the app-written file, not liveness: exit 0 or
@@ -209,7 +220,7 @@ jobs:
                   echo "--- $evidence $(stat -c 'Length=%s LastWriteTime=%y' "$evidence" 2>/dev/null) ---"
                   cat "$evidence"; echo
                 else
-                  echo "--- $evidence MISSING ---"
+                  echo "--- diagnostic file absent at $evidence ---"
                 fi
               done
               find data -name '*.log' -exec sh -c 'echo "--- $1 (tail) ---"; tail -n 200 "$1"' _ {} \; 2>/dev/null || true
@@ -286,6 +297,62 @@ jobs:
             echo "::error::Diagnostic: headless launch failed even with --no-sandbox; see logs above."
           fi
           exit 1
+      - name: Collect startup diagnostics
+        # Always runs, mirroring portable-release.yml: copy proof /
+        # diagnostic / breadcrumb / attempt manifest / smoke log
+        # into the workspace, print path, size and content, and
+        # append to the job summary as a second retrieval path.
+        if: always()
+        env:
+          PROOF_OUTCOME: ${{ steps.launch-proof.outcome }}
+        run: |
+          set -uo pipefail
+          diag_root="$GITHUB_WORKSPACE/startup-diagnostics"
+          mkdir -p "$diag_root"
+          {
+            echo "collectStartedUtc=$(date -u +%FT%TZ)"
+            echo "proofStepOutcome=${PROOF_OUTCOME:-unknown}"
+            echo "runnerArch=$(uname -m)"
+            echo "runId=${{ github.run_id }}"
+            echo "runAttempt=${{ github.run_attempt }}"
+          } > "$diag_root/manifest.txt"
+          for label in sandboxed sandboxed-apparmor no-sandbox-diagnostic; do
+            dest="$diag_root/$label"
+            mkdir -p "$dest"
+            for name in "$label.proof.json" "$label.proof.json.diagnostic.json" "$label.proof.json.diagnostic.json.tmp" "$label.proof.json.breadcrumb.log" "$label.log" "$label.attempt-manifest.txt"; do
+              src="/tmp/fluxer-smoke/$name"
+              if [ -e "$src" ]; then
+                cp "$src" "$dest/$name"
+                echo "$label/$name present Length=$(stat -c %s "$src")" >> "$diag_root/manifest.txt"
+              else
+                echo "$label/$name absent at $src" >> "$diag_root/manifest.txt"
+              fi
+            done
+          done
+          echo "collectEndedUtc=$(date -u +%FT%TZ)" >> "$diag_root/manifest.txt"
+          find "$diag_root" -type f | sort | while read -r file; do
+            echo "--- $file Length=$(stat -c %s "$file") ---"
+            cat "$file"; echo
+          done
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            {
+              echo '## Startup diagnostics'
+              find "$diag_root" -type f | sort | while read -r file; do
+                echo "### $(basename "$file") (Length=$(stat -c %s "$file"))"
+                echo '```'
+                head -c 200000 "$file"; echo
+                echo '```'
+              done
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Upload startup diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: startup-diagnostics-linux-x64-${{ github.run_id }}-${{ github.run_attempt }}
+          path: startup-diagnostics/**
+          if-no-files-found: error
+          include-hidden-files: true
       - uses: actions/upload-artifact@v4
         with:
           name: Fluxer-Portable-linux-x64-${{ steps.source.outputs.short_sha }}
