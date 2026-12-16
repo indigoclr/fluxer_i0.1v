@@ -61,7 +61,7 @@ import {discordSendGateClosedText, discordSendUnavailableText} from '@app/featur
 import {isStudioMixerOpen, StudioMixerButton} from '@app/features/voice/components/mixer/StudioMixerPanel';
 import {isExplicitStudioVoiceMuted} from '@app/features/voice/engine/StudioVoiceGate';
 import {
-	isOverallVoiceMutedFromAppState, isPushToTalkGatedFromAppState, reportStudioVoiceGateState,
+	isOverallVoiceMutedFromAppState, isPushToTalkGateKnownFromAppState, isPushToTalkGatedFromAppState, reportStudioVoiceGateState,
 } from '@app/features/voice/engine/VoiceAudioControls';
 import {getEffectiveAudioState} from '@app/features/voice/engine/VoiceEffectiveAudioState';
 import {observeDocumentDynamicDisplay} from '@app/features/voice/studio/DynamicDisplayVisibility';
@@ -200,6 +200,21 @@ interface DiscordBotStateInfo {
 	receivePlaybackProof?: 'idle' | 'awaiting-sink' | 'proven' | 'stalled' | 'sink-failed' | 'deafened';
 	receivePlaybackError?: string | null;
 	receiveSinkFailures?: number;
+	/** DM recipient-resolution proof counters from main, incl.
+	 * failures per Discord REST code ('none' = no REST code). */
+	dmResolveAttempts?: number;
+	dmResolveSuccesses?: number;
+	dmResolveFailures?: number;
+	dmResolveFailuresByCode?: Record<string, number>;
+	dmResolveProbeFailures?: number;
+	dmResolveProbeFailuresByCode?: Record<string, number>;
+	dmResolveLastFailureStage?: string | null;
+	dmResolveLastFailureCode?: number | null;
+	historyDegradedMessages?: number;
+	historyDegradedFieldsByField?: Record<string, number>;
+	historyGlobalRateLimitEvents?: number;
+	globalRateLimitRemainingMs?: number;
+	globalRateLimitBlockedSends?: number;
 	sentPcmBytes?: number;
 	playerStatus?: string | null;
 	lastSpeakerId?: string | null;
@@ -221,6 +236,11 @@ interface DiscordBotStateInfo {
 	botServerMute?: boolean;
 	botServerDeaf?: boolean;
 	error: string | null;
+}
+/** Compact per-code counter text: '50007×2・none×1' or 'なし'. */
+function formatDmResolveByCode(byCode: Record<string, number> | undefined): string {
+	const entries = Object.entries(byCode ?? {});
+	return entries.length === 0 ? 'なし' : entries.map(([code, count]) => `${code}×${count}`).join('・');
 }
 interface DiscordGuildInfo {
 	id: string;
@@ -305,7 +325,15 @@ interface DiscordMessageInfo {
 	embeds?: Array<DiscordEmbedInfo>;
 	attachments?: Array<DiscordAttachmentInfo>;
 	stickers?: Array<string>;
+	/** Sub-fields degraded (unreadable/dropped) in main; shown
+	 * on the row so empty never silently means unreadable. */
+	degradedFields?: Array<string>;
 }
+const DISCORD_DEGRADED_FIELD_LABELS: Record<string, string> = {
+	reactions: 'リアクション', attachments: '添付ファイル', embeds: '埋め込み',
+	stickers: 'スタンプ', thread: 'スレッド', reply: '返信先',
+	author: '投稿者', content: '本文', createdAt: '投稿時刻',
+};
 interface DiscordOverviewInfo {
 	guildId: string;
 	botPermissions: Array<string>;
@@ -738,7 +766,7 @@ const CHANNEL_FRESH_MS=5_000;
 // Renderer history cache entries carry their fetch proof, so a
 // cached paint reports the original fetch time as cache and
 // never as a fetch that just happened.
-interface HistoryCacheEntry {messages:Array<DiscordMessageInfo>;proof:DiscordHistoryFetchProof}
+interface HistoryCacheEntry {messages:Array<DiscordMessageInfo>;proof:DiscordHistoryFetchProof;warning?:string|null}
 const historyCache=new Map<string,HistoryCacheEntry>();
 // One sequential history flight per channel (see DiscordHistoryFlight):
 // a slow fetch is never discarded because a poll/activity/explicit
@@ -924,6 +952,9 @@ function DiscordModeScreen() {
 	// history — the invisible-history regression.
 	const [historyChannelId, setHistoryChannelId] = useState('');
 	const [historyError, setHistoryError] = useState<string | null>(null);
+	// Named sub-field degradation alongside landed history
+	// (result.warning): messages show, dropped parts are named.
+	const [historyWarning, setHistoryWarning] = useState<string | null>(null);
 	// Fetch/store proof for the last landed history result; the
 	// header reports this, never the click intent, and a cache
 	// answer keeps its original fetch time (see proof model).
@@ -1163,7 +1194,7 @@ function DiscordModeScreen() {
 		setGuilds([]); setChannels([]); setChannelsWarning(null); setMembers([]); setOverview(null);
 		setSelGuild(''); setSelText(''); setSelVoice(''); setSelMember('');
 		setSelRole(''); setSelMessage(''); setActiveDm(''); setManualUserId('');
-		setHistory([]); setHistoryChannelId(''); setHistoryError(null);
+		setHistory([]); setHistoryChannelId(''); setHistoryError(null); setHistoryWarning(null);
 		setHistoryProof(null); setHistoryRenderProof(null);
 		setHistoryLoading(false); historyLoadingOwnerRef.current = '';
 		setOutput(''); setInviteUrl(''); setDiscordSendUnavailable(null);
@@ -1188,7 +1219,7 @@ function DiscordModeScreen() {
 		sessionClearedRef.current = false;
 		historyGenerationRef.current += 1;
 		historyFlight.abandonAll();
-		setHistory([]); setHistoryChannelId(''); setHistoryError(null);
+		setHistory([]); setHistoryChannelId(''); setHistoryError(null); setHistoryWarning(null);
 		setHistoryProof(null); setHistoryRenderProof(null);
 		setHistoryLoading(false); historyLoadingOwnerRef.current = '';
 		pendingBadgeClearRef.current = null;
@@ -1518,6 +1549,7 @@ function DiscordModeScreen() {
 				setHistory(cached.messages);
 				setHistoryChannelId(channelId);
 				setHistoryError(null);
+				setHistoryWarning(cached.warning ?? null);
 				// Cached paint, cached proof: original fetch time,
 				// marked cache (stale past the main freshness
 				// window), never a just-fetched claim.
@@ -1575,7 +1607,7 @@ function DiscordModeScreen() {
 							stale: result.historyStale === true,
 							sessionGeneration: generation,
 						};
-						setHistoryCache(channelId, {messages: rows, proof});
+						setHistoryCache(channelId, {messages: rows, proof, warning: result.warning ?? null});
 						// The header proof belongs to the channel on
 						// screen: a background fetch landing after a
 						// switch must not overwrite the new channel's
@@ -1602,6 +1634,7 @@ function DiscordModeScreen() {
 					setHistory(result.data ?? []);
 					setHistoryChannelId(channelId);
 					setHistoryError(null);
+					setHistoryWarning(result.warning ?? null);
 				} else if (outcome.retry == null || outcome.attempt > 1) {
 					// Never render a failure as an empty channel. A
 					// first failure with a trailing retry already
@@ -1827,7 +1860,10 @@ function DiscordModeScreen() {
 		const key = discordDmDraftKey(targetId);
 		const content = draftFor(key);
 		if (!targetId || content.trim() === '') return;
-		if (!selGuild) { say('共通サーバー確認のため、まずサーバーを選択してください。', false); return; }
+		// No selected guild is not a send blocker: a notification
+		// DM has no guild of its own. selGuild travels only as a
+		// resolution hint; main proves a shared guild (hint, else
+		// probe) before sending, and names the failure if none.
 		const contentError = discordMessageContentError(content);
 		if (contentError != null) { say(contentError, false); return; }
 		const generation = messageSendTrackerRef.current.begin(key);
@@ -2153,7 +2189,7 @@ function DiscordModeScreen() {
 		setInviteUrl('');
 		setManualUserId('');
 		pendingBadgeClearRef.current = null;
-		setHistoryError(null);
+		setHistoryError(null); setHistoryWarning(null);
 		const joinedVoice = bot?.voiceGuildId === guildId ? bot?.voiceChannelId ?? '' : '';
 		if (joinedVoice) pendingBadgeClearRef.current = {historyKey: joinedVoice, channelId: joinedVoice};
 		setSelVoice(joinedVoice);
@@ -2360,6 +2396,7 @@ function DiscordModeScreen() {
 	// the previous channel/DM is treated as not-yet-loaded.
 	const visibleHistory = historyKey !== '' && historyChannelId === historyKey ? history : [];
 	const visibleHistoryError = historyKey !== '' && historyChannelId === historyKey ? historyError : null;
+	const visibleHistoryWarning = historyKey !== '' && historyChannelId === historyKey ? historyWarning : null;
 	// Master gate closed (overall/effective/explicit mute, PTT) or
 	// Discord-side Bot mute: explicit no-send reason on this surface.
 	void gateTick;
@@ -2372,7 +2409,7 @@ function DiscordModeScreen() {
 				serverMute: effective.serverMute,
 				serverDeaf: effective.serverDeaf,
 				explicitMuted: isExplicitStudioVoiceMuted(),
-				pushToTalkGated: isPushToTalkGatedFromAppState(),
+				pushToTalkGated: !isPushToTalkGateKnownFromAppState() || isPushToTalkGatedFromAppState(),
 				botServerMute: bot?.botServerMute,
 				botSelfMute: bot?.botSelfMute,
 			});
@@ -3149,6 +3186,9 @@ function DiscordModeScreen() {
 
 						<details className={styles.details} open={persistedDetailsOpen('dm') || activeDm !== ''} onToggle={(e) => persistDetailsOpen('dm', e)} data-flx="discord.mode.dm">
 							<summary className={styles.cardTitle}>DM</summary>
+						<p className={styles.note} role="status" data-flx="discord.mode.dm-resolve-counters">
+							宛先解決: 試行{bot?.dmResolveAttempts ?? 0}／成功{bot?.dmResolveSuccesses ?? 0}／失敗{bot?.dmResolveFailures ?? 0}（コード別 {formatDmResolveByCode(bot?.dmResolveFailuresByCode)}）／探査失敗{bot?.dmResolveProbeFailures ?? 0}（コード別 {formatDmResolveByCode(bot?.dmResolveProbeFailuresByCode)}）{bot?.dmResolveLastFailureStage ? `／最終失敗: ${bot.dmResolveLastFailureStage}${bot.dmResolveLastFailureCode != null ? `（${bot.dmResolveLastFailureCode}）` : ''}` : ''}／履歴劣化 {bot?.historyDegradedMessages ?? 0}件（{formatDmResolveByCode(bot?.historyDegradedFieldsByField)}）／全体レート制限 {bot?.historyGlobalRateLimitEvents ?? 0}回（残り{Math.ceil((bot?.globalRateLimitRemainingMs ?? 0) / 1000)}秒／送信遮断{bot?.globalRateLimitBlockedSends ?? 0}件）
+						</p>
 							{activeDm || selMember ? (
 								<div className={styles.dmRecipient} data-flx="discord.mode.dm-recipient">
 									<Avatar url={dmMember?.avatarUrl} name={memberName} large />
@@ -3641,7 +3681,12 @@ function DiscordModeScreen() {
 							{!activeDm && shouldShowDiscordMessageContentNote(bot?.messageContentEnabled, historyChannelId, chatChannelId) ? (
 								<p className={styles.note} role="status" data-flx="discord.mode.history-intent-note">MessageContent未許可のため本文が空になる場合があります（Developer Portalで有効化してください）。</p>
 							) : null}
-							{discordHistoryErrorPlacement(visibleHistoryError, visibleHistory.length) === 'banner' ? (
+							{visibleHistoryWarning != null ? (
+							<p className={styles.note} role="status" data-flx="discord.mode.history-degraded-warning">
+								{visibleHistoryWarning}
+							</p>
+						) : null}
+						{discordHistoryErrorPlacement(visibleHistoryError, visibleHistory.length) === 'banner' ? (
 								<p className={styles.error} role="alert" data-flx="discord.mode.history-error-banner">
 									{visibleHistoryError}
 									{' '}
@@ -3805,6 +3850,11 @@ function DiscordModeScreen() {
 											</div>
 											)}
 											<DiscordEmbeds entry={entry} members={members} channels={visibleChannels} roles={overview?.roles ?? []} />
+											{(entry.degradedFields?.length ?? 0) > 0 ? (
+												<p className={styles.note} role="status" data-flx="discord.mode.message-degraded">
+													（一部表示不可: {entry.degradedFields!.map((field) => DISCORD_DEGRADED_FIELD_LABELS[field] ?? field).join('、')}）
+												</p>
+											) : null}
 											{(entry.reactions?.length ?? 0) > 0 && (
 												<div className={styles.reactionRow} data-flx="discord.mode.reactions">
 													{entry.reactions!.map((reaction) => (
