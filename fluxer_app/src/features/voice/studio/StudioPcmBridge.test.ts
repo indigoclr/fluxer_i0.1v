@@ -8,6 +8,8 @@ import {
 	parseMasterSenderStats,
 	parseStudioWorkletProofStats,
 	planStudioTrackPublish,
+	shouldBypassStudioPublishGate,
+	STUDIO_PUBLISH_GATE_BYPASS_MS,
 	studioShareDesignationKey,
 	StudioCoalescedTransitionQueue,
 	type StudioMasterSenderProof,
@@ -29,6 +31,9 @@ describe('planStudioTrackPublish', () => {
 		expect(plan.publishMaster).toBe(false);
 		expect(plan.voiceSend).toBe('standard');
 		expect(plan.publishShareDirect).toBe(true);
+		// Black placeholder video rides with the share audio:
+		// peers require a ScreenShare video publication.
+		expect(plan.publishShareDirectVideo).toBe(true);
 		expect(plan.shareDirectName).toBe('音声共有: Speakers');
 		expect(
 			planStudioTrackPublish({audioShare: {enabled: true, destination: 'both', trackName: 'Share'}}, 0)
@@ -79,6 +84,7 @@ describe('planStudioTrackPublish', () => {
 			1,
 		);
 		expect(plan.publishShareDirect).toBe(false);
+		expect(plan.publishShareDirectVideo).toBe(false);
 		expect(plan.publishMaster).toBe(true);
 	});
 });
@@ -474,5 +480,40 @@ describe('isStudioPublicationLiveInParticipant (stale publication verification)'
 		expect(isStudioPublicationLiveInParticipant(null, publication)).toBeNull();
 		expect(isStudioPublicationLiveInParticipant({}, publication)).toBeNull();
 		expect(isStudioPublicationLiveInParticipant(participant, null)).toBe(false);
+	});
+});
+
+describe('shouldBypassStudioPublishGate (sustained refusal, fresh PCM)', () => {
+	const base = {
+		reason: 'pcm-jitter-invalid' as const,
+		desired: true,
+		suppressed: false,
+		pcmAgeMs: 5,
+		refusedForMs: STUDIO_PUBLISH_GATE_BYPASS_MS,
+	};
+	it('bypasses only after the sustained interval with fresh PCM', () => {
+		expect(shouldBypassStudioPublishGate(base)).toBe(true);
+		expect(
+			shouldBypassStudioPublishGate({...base, refusedForMs: STUDIO_PUBLISH_GATE_BYPASS_MS - 1}),
+		).toBe(false);
+		for (const reason of [
+			'pcm-proof-stale',
+			'pcm-rate-unmeasured',
+			'pcm-rate-invalid',
+			'pcm-jitter-unmeasured',
+			'context-not-running',
+			'context-sample-rate-mismatch',
+		] as const) {
+			expect(shouldBypassStudioPublishGate({...base, reason})).toBe(true);
+		}
+	});
+	it('never bypasses intent, suppression, or absent/stale PCM', () => {
+		expect(shouldBypassStudioPublishGate({...base, desired: false})).toBe(false);
+		expect(shouldBypassStudioPublishGate({...base, suppressed: true})).toBe(false);
+		expect(shouldBypassStudioPublishGate({...base, pcmAgeMs: null})).toBe(false);
+		expect(shouldBypassStudioPublishGate({...base, pcmAgeMs: 10_000})).toBe(false);
+		for (const reason of ['not-desired', 'suppressed', 'pcm-not-proven', 'pcm-stale'] as const) {
+			expect(shouldBypassStudioPublishGate({...base, reason})).toBe(false);
+		}
 	});
 });
