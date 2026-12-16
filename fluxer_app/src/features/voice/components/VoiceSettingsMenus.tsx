@@ -24,17 +24,23 @@ import * as VoiceSettingsCommands from '@app/features/voice/commands/VoiceSettin
 import {HideOwnCameraConfirmModal} from '@app/features/voice/components/modals/HideOwnCameraConfirmModal';
 import styles from '@app/features/voice/components/VoiceSettingsMenus.module.css';
 import MediaEngine, {useMediaEngineVersion} from '@app/features/voice/engine/MediaEngineFacade';
-import {resolveAudioContextConstructor} from '@app/features/voice/engine/VoiceSharedAudioContext';
 import {
-	getLocalPublicationMediaStreamTrack,
-	getPrimaryLocalMicrophonePublication,
-} from '@app/features/voice/engine/VoiceTrackPublicationUtils';
+	formatVoiceInputLevelReasonCounters,
+	VOICE_INPUT_LEVEL_REASON_LABELS,
+} from '@app/features/voice/components/VoiceInputLevelReason';
+import {useVoiceInputLevel} from '@app/features/voice/components/useVoiceInputLevel';
 import CallState from '@app/features/voice/state/CallState';
 import {isActiveVoiceChannelP2p} from '@app/features/voice/state/ChannelP2pStatus';
 import VoiceCallLayout from '@app/features/voice/state/VoiceCallLayout';
 import VoicePrompts from '@app/features/voice/state/VoicePrompts';
 import VoiceSettings from '@app/features/voice/state/VoiceSettings';
-import {failStandardMicExplicitChange, getStandardMicSyncState, noteStandardMicExplicitChange, onStandardMicSyncChange, verifyStandardMicSync} from '@app/features/voice/studio/MicDeviceSync';
+import {
+	failStandardMicExplicitChange,
+	getStandardMicSyncState,
+	noteStandardMicExplicitChange,
+	onStandardMicSyncChange,
+	verifyStandardMicSync,
+} from '@app/features/voice/studio/MicDeviceSync';
 import {useFixedTrackInputVolume} from '@app/features/voice/studio/FixedInputVolume';
 import {isStandardInputVolumeUiVisible} from '@app/features/voice/studio/StudioSendPolicy';
 import {
@@ -94,9 +100,6 @@ const INPUT_LEVEL_DESCRIPTOR = msg({
 });
 
 const logger = new Logger('VoiceSettingsMenus');
-
-const INPUT_LEVEL_MIN_DB = -60;
-const INPUT_LEVEL_MAX_DB = 0;
 
 type VoiceVideoSettingsSection = 'audio' | 'video';
 
@@ -195,58 +198,9 @@ const VoiceAudioDeviceSubmenu: React.FC<VoiceAudioDeviceSubmenuProps> = observer
 
 const VoiceInputLevelItem: React.FC = () => {
 	const {i18n} = useLingui();
-	useMediaEngineVersion();
-	const room = MediaEngine.room;
-	const micPublication = room ? getPrimaryLocalMicrophonePublication(room.localParticipant) : null;
-	const micTrack = micPublication ? getLocalPublicationMediaStreamTrack(micPublication) : null;
-	const [level, setLevel] = useState(0);
-	useEffect(() => {
-		if (!micTrack) {
-			setLevel(0);
-			return;
-		}
-		const AudioContextClass = resolveAudioContextConstructor();
-		if (!AudioContextClass) {
-			return;
-		}
-		const audioContext = new AudioContextClass();
-		const source = audioContext.createMediaStreamSource(new MediaStream([micTrack]));
-		const analyser = audioContext.createAnalyser();
-		analyser.fftSize = 2048;
-		analyser.smoothingTimeConstant = 0.2;
-		source.connect(analyser);
-		const timeDomain = new Float32Array(analyser.fftSize);
-		let frame = 0;
-		let disposed = false;
-		void audioContext.resume().catch(() => undefined);
-		const sampleLevel = () => {
-			if (disposed) {
-				return;
-			}
-			analyser.getFloatTimeDomainData(timeDomain);
-			let sumOfSquares = 0;
-			for (let i = 0; i < timeDomain.length; i++) {
-				sumOfSquares += timeDomain[i] * timeDomain[i];
-			}
-			const rms = Math.sqrt(sumOfSquares / timeDomain.length);
-			const decibels = 20 * Math.log10(Math.max(rms, 1e-10));
-			const normalized = Math.max(
-				0,
-				Math.min(1, (decibels - INPUT_LEVEL_MIN_DB) / (INPUT_LEVEL_MAX_DB - INPUT_LEVEL_MIN_DB)),
-			);
-			setLevel(normalized);
-			frame = requestAnimationFrame(sampleLevel);
-		};
-		frame = requestAnimationFrame(sampleLevel);
-		return () => {
-			disposed = true;
-			cancelAnimationFrame(frame);
-			source.disconnect();
-			analyser.disconnect();
-			void audioContext.close().catch(() => undefined);
-		};
-	}, [micTrack]);
+	const {level, reason, reasonCounters} = useVoiceInputLevel();
 	const label = i18n._(INPUT_LEVEL_DESCRIPTOR);
+	const reasonLabel = VOICE_INPUT_LEVEL_REASON_LABELS[reason];
 	return (
 		<div className={styles.inputLevelItem} data-flx="voice.voice-settings-menus.input-level">
 			<div
@@ -254,6 +208,7 @@ const VoiceInputLevelItem: React.FC = () => {
 				data-flx="voice.voice-settings-menus.voice-input-level-item.input-level-label"
 			>
 				{label}
+				{reason !== 'audible' ? `（${reasonLabel}）` : null}
 			</div>
 			<AudioLevelMeter
 				level={level}
@@ -263,8 +218,15 @@ const VoiceInputLevelItem: React.FC = () => {
 				aria-valuemin={0}
 				aria-valuemax={100}
 				aria-valuenow={Math.round(level * 100)}
+				aria-valuetext={reasonLabel}
 				data-flx="voice.voice-settings-menus.voice-input-level-item.input-level-meter"
 			/>
+			<div
+				className={styles.inputLevelLabel}
+				data-flx="voice.voice-settings-menus.voice-input-level-item.input-level-reason-counters"
+			>
+				{formatVoiceInputLevelReasonCounters(reasonCounters)}
+			</div>
 		</div>
 	);
 };
@@ -272,13 +234,8 @@ const VoiceInputLevelItem: React.FC = () => {
 const VoiceInputVolumeItems: React.FC = observer(() => {
 	const {i18n} = useLingui();
 	const fixedInputVolume = useFixedTrackInputVolume();
-	const [micSyncMessage, setMicSyncMessage] = useState<string | null>(
-		() => getStandardMicSyncState().message,
-	);
-	useEffect(
-		() => onStandardMicSyncChange((state) => setMicSyncMessage(state.message)),
-		[],
-	);
+	const [micSyncMessage, setMicSyncMessage] = useState<string | null>(() => getStandardMicSyncState().message);
+	useEffect(() => onStandardMicSyncChange((state) => setMicSyncMessage(state.message)), []);
 	return (
 		<>
 			{micSyncMessage && (
@@ -289,20 +246,24 @@ const VoiceInputVolumeItems: React.FC = observer(() => {
 				</div>
 			)}
 			{fixedInputVolume.error && (
-				<div className={styles.inputLevelItem} role="alert" data-flx="voice.voice-settings-menus.fixed-input-volume-error">
+				<div
+					className={styles.inputLevelItem}
+					role="alert"
+					data-flx="voice.voice-settings-menus.fixed-input-volume-error"
+				>
 					<div className={styles.inputLevelLabel}>{fixedInputVolume.error}</div>
 				</div>
 			)}
 			{isStandardInputVolumeUiVisible() && fixedInputVolume.sliderPercent != null && (
-			<MenuItemSlider
-				label={i18n._(VOICE_INPUT_VOLUME_DESCRIPTOR)}
-				value={fixedInputVolume.sliderPercent}
-				minValue={0}
-				maxValue={VOICE_VOLUME_MAX_PERCENT}
-				onChange={(value) => fixedInputVolume.setSliderPercent(value)}
-				onFormat={(value) => formatRoundedPercentage(getFormattingLocale(), value)}
-				data-flx="voice.voice-settings-menus.input-volume"
-			/>
+				<MenuItemSlider
+					label={i18n._(VOICE_INPUT_VOLUME_DESCRIPTOR)}
+					value={fixedInputVolume.sliderPercent}
+					minValue={0}
+					maxValue={VOICE_VOLUME_MAX_PERCENT}
+					onChange={(value) => fixedInputVolume.setSliderPercent(value)}
+					onFormat={(value) => formatRoundedPercentage(getFormattingLocale(), value)}
+					data-flx="voice.voice-settings-menus.input-volume"
+				/>
 			)}
 			<VoiceInputLevelItem data-flx="voice.voice-settings-menus.voice-input-volume-items.voice-input-level-item" />
 		</>
