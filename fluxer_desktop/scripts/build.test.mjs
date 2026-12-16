@@ -1508,6 +1508,26 @@ describe('verifyRendererDist (--use-shared-renderer proof)', () => {
 				allowPrunedModuleAssets: false,
 			}),
 		);
+		// Untransformed lingui macro stub (windows-11-arm SWC
+		// plugin miss, 2026.1216.69) fails in all three, even
+		// with a fully consistent module-map; the same text in
+		// a source map is legitimate sourcesContent quoting.
+		const macroStub =
+			'throw new Error("The macro you imported from \"@lingui/core/macro\" is being executed outside the context of compilation.");';
+		const macroDir = rendererDir({extraFiles: {'assets/macro.js': macroStub}});
+		assert.throws(() => verifyRendererDist(macroDir, options), /RendererUntransformedMacroError/);
+		assert.throws(() => verifyDesktopRendererOutput(macroDir, options), /RendererUntransformedMacroError/);
+		assert.throws(
+			() =>
+				verifyRendererDirectory(macroDir, {
+					expectedRendererVersion: '1.2.3',
+					expectedSourceSha: SOURCE_SHA,
+					allowPrunedModuleAssets: false,
+				}),
+			/RendererUntransformedMacroError/,
+		);
+		const mapOnly = rendererDir({extraFiles: {'assets/main.js.map': macroStub}});
+		assert.equal(verifyRendererDist(mapOnly, options).version, '1.2.3');
 		// Meta format constant parity with its source constants.
 		const contract = fs.readFileSync(
 			path.join(
