@@ -2365,6 +2365,18 @@ describe('StudioEngine lifecycle (fake engine process)', () => {
 		expect(strikes).toEqual([]);
 	});
 
+	it('crash restart budget exhaustion retries at capped delay while wanted, never latches dead', async () => {
+		const {engine} = makeEngine('crash', {pcmWatchdogMs: 60000, restartMaxDelayMs: 100});
+		engine.setActivity({...IDLE_ACTIVITY, inCall: true}, profileWithSlot());
+		// Fast budget (5) exhausts, then capped retries continue:
+		// a live call must not sit at permanent no-send until rejoin.
+		await waitFor(() => engine.getStatus().restartBudgetRetries >= 1, 15000);
+		expect(engine.getStatus().restartCount).toBeGreaterThanOrEqual(5);
+		expect(engine.getStatus().lastError).toContain('再試行中');
+		// And it really respawns after the capped delay.
+		await waitFor(() => engine.getStatus().running, 5000);
+	});
+
 	it('PCM watchdog does not fire while PCM is flowing', async () => {
 		const {engine} = makeEngine('ready-pcm', {startupTimeoutMs: 5000, pcmWatchdogMs: 300});
 		const profile = profileWithSlot();
