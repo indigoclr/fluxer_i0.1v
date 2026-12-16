@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import {isAudioShareOnlyPublications, type AudioSharePublicationLike} from '@app/features/voice/components/mixer/AudioShareOutput';
+import {
+	isAudioShareOnlyPublications,
+	selectAudioShareOnlyPublication,
+	type AudioSharePublicationLike,
+} from '@app/features/voice/components/mixer/AudioShareOutput';
 import {dedupeTrackRefsByParticipantAndSource} from '@app/features/voice/components/VoiceParticipantRenderUtils';
 import ScreenSharePublicationMigration, {
 	isScreenShareMigrationCandidatePublication,
@@ -65,7 +69,9 @@ export function splitVoiceCallRenderableTracks(
 }
 
 
-/** Placeholder screen-share refs for audio-share-only participants. */
+/** Placeholder screen-share refs for audio-share-only participants.
+ * A participant with a real screen-share track already present
+ * never gets a second card. */
 export function audioShareOnlyScreenShareTracks(
 	participants: ReadonlyArray<TrackReferenceOrPlaceholder['participant']>,
 	existingScreenShareTracks: ReadonlyArray<TrackReferenceOrPlaceholder>,
@@ -80,4 +86,26 @@ export function audioShareOnlyScreenShareTracks(
 		}
 	}
 	return out;
+}
+
+/** The live audio-share publication behind a placeholder card
+ * ref, for arrival proof and tile state; null for real video
+ * shares and non-share refs. */
+export function audioShareOnlyPublicationForTrackRef(
+	trackRef: TrackReferenceOrPlaceholder,
+): AudioSharePublicationLike | null {
+	if (isTrackReference(trackRef)) return null;
+	if (asVoiceTrackSource(trackRef.source) !== VoiceTrackSource.ScreenShare) return null;
+	const publications = Array.from(
+		trackRef.participant.trackPublications.values(),
+	) as Array<AudioSharePublicationLike>;
+	return selectAudioShareOnlyPublication(publications);
+}
+
+/** True for the synthesized audio-only share card. It has no
+ * preview image, so preview-visibility settings must never
+ * hide it: the card is the only watch entry point, and hiding
+ * it until watched deadlocks (no card, no watch, no card). */
+export function isAudioShareOnlyScreenShareTrackRef(trackRef: TrackReferenceOrPlaceholder): boolean {
+	return audioShareOnlyPublicationForTrackRef(trackRef) !== null;
 }
