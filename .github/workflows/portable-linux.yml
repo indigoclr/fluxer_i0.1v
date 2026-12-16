@@ -113,6 +113,9 @@ jobs:
         env:
           BUILD_CHANNEL: stable
           BUILD_VERSION: ${{ inputs.version }}
+          # Stamp the renderer with the proven branch-tip commit
+          # (GITHUB_SHA is the workflow branch, not inputs.sha).
+          SOURCE_SHA: ${{ steps.source.outputs.sha }}
           NODE_ENV: production
           FLUXER_DESKTOP_RENDERER: 'true'
           # Stock Electron disclosure: this workflow intentionally
