@@ -1543,3 +1543,5 @@
 - 2026-12-17 Windows 2026.1216.64（run 49840688185、対象HEAD `a80d7c50`）診断ビルド失敗: x64成功337,944,946 bytes、arm64はcodeCache特権除去後もRestTransport本体先頭マーカーbody-start未出力で停止継続し、キャッシュ系三要因（preamble・bypassHeatCheck・codeCache特権）全棄却、高・実信号1、監査未通過。通常ビルド／アップロード停止・診断ビルドのみ。証明モード時CDP Debugger.pauseスタック取得（25秒未確認時、callFramesを診断へ、idle-timeout判定付き）を未コミット分として実装中。次は対応表付き再監査→診断ビルド1回で停止対象1点名指し→構造修正。実機全門未了。
 
 - 2026-12-17 Windows 2026.1216.65（run 49846002605、対象HEAD `6be76b1e`）診断ビルド失敗: x64成功337,944,641 bytes、arm64はCDP idle-timeout（未決着promise側）だがheartbeat無出力と矛盾し根本未確定、高・実信号1、監査未通過。通常ビルド／アップロード停止・診断ビルドのみ。RestTransportを初期チャンクから二分する診断専用分割（body-start・heartbeat ticks・CDP同時記録）を未コミット分として実装中。次は対応表付き再監査→診断ビルド1回で停止追随側名指し→構造修正（分割は除去）。実機全門未了。
+
+- 2026-12-17 Windows 2026.1216.66（run 49851813251、対象HEAD `919f3cfd`）診断ビルド失敗: x64成功337,947,624 bytes、arm64はRestTransport二分後もbody-start未到達で停止は初期チャンク規模ではなくRestTransport側チャンクへ追随と名指し、高・実信号1、監査未通過。通常ビルド／アップロード停止・診断ビルドのみ。RestTransport内部二分（初期化部を別モジュール・別チャンク化しinitマーカー、heartbeat ticks・CDP・body-start同時記録）を未コミット分として実装中。次は対応表付き再監査→診断ビルド1回で停止追随側名指し→構造修正（診断分割は除去）。実機全門未了。
