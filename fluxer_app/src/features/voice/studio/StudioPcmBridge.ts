@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import {audioShareTrackName} from '@app/features/voice/components/mixer/AudioShareOutput';
+import {
+	audioShareTrackName,
+	isAudioSharePlaceholderVideoPublication,
+	isScreenShareVideoSource,
+} from '@app/features/voice/components/mixer/AudioShareOutput';
 import {
 	buildStudioMasterPublishOptions,
 	buildStudioMixPublishOptions,
@@ -12,15 +16,26 @@ import {
 	recordStudioWorkletStats,
 	studioLatencyPathForBus,
 } from '@app/features/voice/studio/LatencyDiagnostics';
-import {registerStudioBridgeTrack} from '@app/features/voice/studio/StudioBridgeTracks';
+import {
+	buildAudioSharePlaceholderPublishOptions,
+	createAudioSharePlaceholderVideo,
+	type AudioSharePlaceholderVideo,
+} from '@app/features/voice/studio/AudioSharePlaceholderVideo';
+import {
+	isStudioBridgeTrack,
+	registerAudioSharePlaceholderOwner,
+	registerStudioBridgeTrack,
+} from '@app/features/voice/studio/StudioBridgeTracks';
 import {
 	evaluateStudioAudioContextProof,
 	evaluateStudioPublishGate,
 	isStudioPcmProofCurrent,
+	STUDIO_PCM_FRESH_MS,
 	STUDIO_PCM_SAMPLE_RATE,
 	StudioPcmContentMeter,
 	studioPcmContentAdvanceReason,
 	type StudioPcmContentCounters,
+	type StudioPublishGateReason,
 } from '@app/features/voice/studio/StudioPcmContent';
 import {VOICE_SEND_GATE} from '@app/features/voice/studio/StudioSendPolicy';
 import type {StudioVoiceGateAckSnapshot} from '@app/features/voice/engine/StudioVoiceGate';
@@ -203,8 +218,9 @@ export interface StudioBridgeSettings extends StudioMixPublishSettings {
 	/** Gate-ack latch owner snapshot from main (sole owner);
 	 * renderer mirrors it, never decides the latch itself. */
 	readonly gateAck?: StudioVoiceGateAckSnapshot | null;
-	/** Audio share: designated output as screen share without
-	 * video, direct, bypassing routing/master/PTT. */
+	/** Audio share: designated output as screen share (black
+	 * placeholder video + direct audio), bypassing
+	 * routing/master/PTT. */
 	readonly audioShare?: StudioAudioShareSettings;
 	/** Screen-share direct audio is live (unmuted): the audio-share
 	 * direct track does not publish alongside it (main suppresses
@@ -218,10 +234,16 @@ export interface StudioTrackPublishPlan {
 	readonly publishMaster: boolean;
 	readonly masterName: 'Master';
 	/** Audio share with a designated output: screen-share
-	 * audio-only track (bus 2, ScreenShareAudio source, no
-	 * video track), bypassing routing/master/PTT. Peers present
-	 * it as a screen-share tile via its track name marker. */
+	 * audio track (bus 2, ScreenShareAudio source), bypassing
+	 * routing/master/PTT. */
 	readonly publishShareDirect: boolean;
+	/** Black placeholder ScreenShare video published beside
+	 * the share audio on activation: peers require a
+	 * ScreenShare video publication to present/watch the
+	 * stream at all. Same condition as publishShareDirect;
+	 * a live real video share suppresses it at publish time
+	 * (priority, one ScreenShare source). */
+	readonly publishShareDirectVideo: boolean;
 	readonly shareDirectName: string;
 	/** Back-compat alias for publishShareDirect. */
 	readonly audioShareToFluxer: boolean;
@@ -234,7 +256,8 @@ export interface StudioTrackPublishPlan {
  * direct audio-share track. From Gate 1, Master OUT publishes
  * as one stereo track unless nothing reaches Master; audio
  * share publishes the designated output as its own
- * screen-share audio-only track bypassing routing/master/PTT.
+ * screen-share audio track plus black placeholder video,
+ * bypassing routing/master/PTT.
  */
 export function planStudioTrackPublish(
 	settings: StudioBridgeSettings,
@@ -248,6 +271,7 @@ export function planStudioTrackPublish(
 		publishMaster,
 		masterName: 'Master',
 		publishShareDirect,
+		publishShareDirectVideo: publishShareDirect,
 		shareDirectName: audioShareTrackName(outputName),
 		audioShareToFluxer: publishShareDirect,
 		voiceSend: gate > 0 ? 'master' : 'standard',
@@ -340,14 +364,23 @@ export interface StudioBridgeHandle {
 	 * Activate/deactivate the direct-share track, same
 	 * contract as setSendActive: activation first proves
 	 * bus-2 PCM fresh and publishes (muted), then enables +
-	 * unmutes; the lifecycle claims sharing only after
-	 * sender+content proof. Deactivation disables now.
+	 * unmutes and publishes the black placeholder video
+	 * (unless a real video share already occupies the
+	 * ScreenShare source); the lifecycle claims sharing only
+	 * after sender+content proof. Placeholder publish
+	 * failure rejects activation (audio peers cannot present
+	 * is not sharing). Deactivation disables now and
+	 * withdraws the placeholder with the share.
 	 */
 	setShareDirectActive(active: boolean): Promise<void>;
 	/** Actual publication presence (desired != published:
 	 * nothing publishes before its PCM proof). */
 	masterPublished(): boolean;
 	shareDirectPublished(): boolean;
+	/** Black placeholder video actually published + live in
+	 * the participant (sender-side videoPublished proof).
+	 * False while a real video share wins or share inactive. */
+	shareDirectVideoPublished(): boolean;
 	/** Per-bus PCM content/rate/jitter counters (proof). */
 	masterContentCounters(): StudioPcmContentCounters;
 	shareDirectContentCounters(): StudioPcmContentCounters;
@@ -370,6 +403,17 @@ export interface StudioBridgePublishCounters {
 	readonly masterUnpublishes: number;
 	readonly sharePublishes: number;
 	readonly shareUnpublishes: number;
+	/** Black placeholder video publish/unpublish evidence:
+	 * publishes>0 with peer videoPublished=0 names the
+	 * receive hop; publishes=0 while share audio publishes
+	 * names this sender hop. */
+	readonly shareVideoPublishes?: number;
+	readonly shareVideoUnpublishes?: number;
+	readonly shareVideoPublishFailures?: number;
+	/** Activations/reconciles where a live real video share
+	 * occupied the ScreenShare source, so the placeholder
+	 * correctly stayed unpublished (priority). */
+	readonly shareVideoSuppressedByRealShare?: number;
 	/** Publish attempts refused by the PCM/context gate. */
 	readonly gateRefusals: number;
 	readonly publishFailures: number;
@@ -397,6 +441,32 @@ export interface StudioBridgePublishCounters {
 	readonly staleRepublishes?: number;
 	/** Bus-1 (Master) PCM frames received by this bridge. */
 	readonly bus1Frames?: number;
+	/** Master->publish arrival proof: publishTrack attempts
+	 * actually issued for Master (gate refusals excluded), so
+	 * bus1Frames>0 with masterPublishAttempts=0 names the
+	 * gate hop, and attempts>0 with masterPublishes=0 names
+	 * the LiveKit publish hop. */
+	readonly masterPublishAttempts?: number;
+	/** Internal publish-retry timer ticks that re-drove a
+	 * desired-but-unpublished bus without waiting for a PCM
+	 * frame / settings flip (both dedupe away when nothing
+	 * changed, which latched no-publication). */
+	readonly publishRetryTicks?: number;
+	/** Muted publications issued after a sustained gate
+	 * refusal with fresh PCM (existence only; activation
+	 * still requires full sender/content proof). */
+	readonly gateBypassPublishes?: number;
+	/** publishTrack resolved but the publication was absent
+	 * from the participant map (room/participant identity
+	 * mismatch): counted and retried, never claimed. */
+	readonly participantAbsentPublishes?: number;
+	/** AudioContext resume attempts from the retry timer. */
+	readonly contextResumeAttempts?: number;
+	/** Date.now() of the latest Master publish attempt, 0 none. */
+	readonly lastMasterPublishAttemptAtMs?: number;
+	/** Master publication verified present in the participant
+	 * at counter-read time (null = presence unknown). */
+	readonly masterPublicationPresent?: boolean | null;
 }
 
 /**
@@ -436,6 +506,55 @@ export function isStudioPublicationLiveInParticipant(
 		return null;
 	}
 	return false;
+}
+
+/** How long a publish-gate refusal may persist with fresh
+ * PCM before the track publishes MUTED anyway. Publication
+ * existence is not a send claim: activation (unmute) still
+ * requires the full rate/jitter/context/sender proof, so a
+ * sustained refusal (jitter-invalid under main-thread load,
+ * rate window never completing, context suspended) must not
+ * also erase the publication itself — that pinned the call
+ * at no-publication with PCM flowing and no recovery hop
+ * left to move. */
+export const STUDIO_PUBLISH_GATE_BYPASS_MS = 5_000;
+/** Publish-retry timer period: re-drives desired-but-
+ * unpublished buses and stale-publication verification
+ * without depending on PCM frames or settings flips. */
+export const STUDIO_PUBLISH_RETRY_INTERVAL_MS = 250;
+
+const STUDIO_PUBLISH_BYPASSABLE_REASONS: ReadonlySet<StudioPublishGateReason> = new Set([
+	'pcm-proof-stale',
+	'pcm-rate-unmeasured',
+	'pcm-rate-invalid',
+	'pcm-jitter-unmeasured',
+	'pcm-jitter-invalid',
+	'context-not-running',
+	'context-sample-rate-mismatch',
+	'context-unknown',
+]);
+
+/**
+ * May a sustained gate refusal be bypassed to publish the
+ * track muted? Only when the bus is desired, unsuppressed
+ * and its PCM is actually fresh: not-desired / suppressed /
+ * PCM absent-or-stale never bypass (nothing to publish, or
+ * publishing would claim a feed that does not exist).
+ * Pure, exported for tests.
+ */
+export function shouldBypassStudioPublishGate(input: {
+	readonly reason: StudioPublishGateReason;
+	readonly desired: boolean;
+	readonly suppressed: boolean;
+	/** Age of latest PCM frame; null = none yet. */
+	readonly pcmAgeMs: number | null;
+	/** How long this refusal episode has persisted. */
+	readonly refusedForMs: number;
+}): boolean {
+	if (!input.desired || input.suppressed) return false;
+	if (!STUDIO_PUBLISH_BYPASSABLE_REASONS.has(input.reason)) return false;
+	if (input.pcmAgeMs == null || input.pcmAgeMs > STUDIO_PCM_FRESH_MS) return false;
+	return input.refusedForMs >= STUDIO_PUBLISH_GATE_BYPASS_MS;
 }
 
 export interface StudioWorkletProofCounters {
@@ -919,12 +1038,17 @@ export async function startStudioPcmBridge(
 	let stopped = false;
 	let stopPromise: Promise<void> | null = null;
 	let unsubscribe: (() => void) | null = null;
+	let publishRetryTimer: ReturnType<typeof setInterval> | null = null;
 	const publications: Array<LocalTrackPublication> = [];
 	const publishCounters = {
 		masterPublishes: 0,
 		masterUnpublishes: 0,
 		sharePublishes: 0,
 		shareUnpublishes: 0,
+		shareVideoPublishes: 0,
+		shareVideoUnpublishes: 0,
+		shareVideoPublishFailures: 0,
+		shareVideoSuppressedByRealShare: 0,
 		gateRefusals: 0,
 		publishFailures: 0,
 		publishTimeouts: 0,
@@ -936,6 +1060,12 @@ export async function startStudioPcmBridge(
 		lastGateReason: null as string | null,
 		gateRefusalsByReason: {} as Record<string, number>,
 		staleRepublishes: 0,
+		masterPublishAttempts: 0,
+		publishRetryTicks: 0,
+		gateBypassPublishes: 0,
+		participantAbsentPublishes: 0,
+		contextResumeAttempts: 0,
+		lastMasterPublishAttemptAtMs: 0,
 	};
 
 	/**
@@ -990,6 +1120,11 @@ export async function startStudioPcmBridge(
 		activeQueue: StudioCoalescedTransitionQueue;
 		/** Last stale-publication verification (frame throttle). */
 		lastStaleCheckAtMs: number;
+		/** When the current publish-gate refusal episode began
+		 * (0 = gate allowed / no refusal). A refusal sustained
+		 * past STUDIO_PUBLISH_GATE_BYPASS_MS with fresh PCM
+		 * publishes muted instead of latching no-publication. */
+		gateRefusedSinceMs: number;
 	}
 	const masterState: BusState = {
 		bus: 1,
@@ -1015,6 +1150,7 @@ export async function startStudioPcmBridge(
 		activeSeq: 0,
 		activeQueue: new StudioCoalescedTransitionQueue(STUDIO_PUBLISH_TIMEOUT_MS + STUDIO_TRACK_ACTIVE_TIMEOUT_MS + 1_000),
 		lastStaleCheckAtMs: 0,
+		gateRefusedSinceMs: 0,
 	};
 	const shareState: BusState = {
 		bus: 2,
@@ -1040,11 +1176,252 @@ export async function startStudioPcmBridge(
 		activeSeq: 0,
 		activeQueue: new StudioCoalescedTransitionQueue(STUDIO_PUBLISH_TIMEOUT_MS + STUDIO_TRACK_ACTIVE_TIMEOUT_MS + 1_000),
 		lastStaleCheckAtMs: 0,
+		gateRefusedSinceMs: 0,
 	};
 	// Share desired means designated+enabled; suppression is a
 	// separate flip so lifting it republishes without restart.
 	shareState.desired =
 		currentSettings.audioShare?.enabled === true && (currentSettings.audioShare.outputName?.trim() ?? '') !== '';
+
+	/**
+	 * Black placeholder ScreenShare video beside the share
+	 * audio. Published only on share activation (never for a
+	 * muted/unproven share: no silent black tile), withdrawn
+	 * with the share on deactivation/flip/suppression/stop,
+	 * and withdrawn before a real share publishes its own
+	 * ScreenShare track (one publication per source; real
+	 * video has priority and the placeholder republishes
+	 * from the PCM-frame reconcile once the real share ends
+	 * and the audio share is still active).
+	 */
+	const placeholder = {
+		created: null as AudioSharePlaceholderVideo | null,
+		publication: null as LocalTrackPublication | null,
+		publishedName: null as string | null,
+		publishInFlight: null as Promise<'published' | 'suppressed' | 'not-wanted'> | null,
+		unpublishInFlight: null as Promise<void> | null,
+		generation: 0,
+		nextRetryAtMs: 0,
+		lastReconcileAtMs: 0,
+		suppressedCounted: false,
+	};
+	let unregisterPlaceholderOwner: (() => void) | null = null;
+
+	function realScreenShareVideoPresent(): boolean {
+		try {
+			for (const publication of participant.trackPublications.values()) {
+				if (!isScreenShareVideoSource(publication.source)) continue;
+				// Ours (bridge-owned / marker name) is not real
+				// video; anything else occupies the source,
+				// muted or not, and wins over the placeholder.
+				if (isStudioBridgeTrack(publication.track?.mediaStreamTrack)) continue;
+				if (isAudioSharePlaceholderVideoPublication(publication)) continue;
+				return true;
+			}
+		} catch {
+			return false;
+		}
+		return false;
+	}
+
+	function placeholderWanted(): boolean {
+		return (
+			!stopped &&
+			shareState.desired &&
+			!shareState.suppressed &&
+			shareState.activeDesired &&
+			shareState.publication != null &&
+			shareState.publication.isMuted !== true
+		);
+	}
+
+	function placeholderPublished(): boolean {
+		return (
+			placeholder.publication != null &&
+			isStudioPublicationLiveInParticipant(participant, placeholder.publication) !== false
+		);
+	}
+
+	async function withdrawPlaceholder(fromPublish = false): Promise<void> {
+		placeholder.generation += 1;
+		placeholder.suppressedCounted = false;
+		if (placeholder.created != null) placeholder.created.track.enabled = false;
+		// A publish landing after its withdraw unpublishes
+		// itself via fromPublish: joining the outer withdraw
+		// (which awaits this publish) would deadlock.
+		if (!fromPublish && placeholder.unpublishInFlight != null) return placeholder.unpublishInFlight;
+		const run = (async (): Promise<void> => {
+			if (!fromPublish && placeholder.publishInFlight != null) {
+				await placeholder.publishInFlight.catch(() => undefined);
+			}
+			const publication = placeholder.publication;
+			if (publication?.track != null) {
+				// Failure keeps the publication registered so a
+				// retry/stop/real-share start can finish it: a
+				// real ScreenShare publish must never proceed
+				// beside a live placeholder.
+				try {
+					await withStudioPublishTimeout(
+						participant.unpublishTrack(publication.track),
+						STUDIO_UNPUBLISH_TIMEOUT_MS,
+						'Direct share placeholder video unpublish',
+					);
+				} catch (error) {
+					if (error instanceof Error && error.message.includes('timed out')) {
+						publishCounters.unpublishTimeouts += 1;
+						publishCounters.lastPublishFailureReason = 'Direct share placeholder video-unpublish-timeout';
+					}
+					throw error;
+				}
+				const index = publications.indexOf(publication);
+				if (index >= 0) publications.splice(index, 1);
+				publishCounters.shareVideoUnpublishes += 1;
+			}
+			placeholder.publication = null;
+			placeholder.publishedName = null;
+			placeholder.created?.stop();
+			placeholder.created = null;
+		})();
+		placeholder.unpublishInFlight = run.finally(() => {
+			placeholder.unpublishInFlight = null;
+		});
+		return placeholder.unpublishInFlight;
+	}
+
+	function ensurePlaceholderPublished(): Promise<'published' | 'suppressed' | 'not-wanted'> {
+		if (placeholder.publication != null) {
+			if (placeholderPublished() && placeholder.publishedName === shareState.name) {
+				return Promise.resolve('published');
+			}
+			// Stale (absent from participant) or renamed by a
+			// designation flip: clear and republish fresh.
+			const index = publications.indexOf(placeholder.publication);
+			if (index >= 0) publications.splice(index, 1);
+			placeholder.publication = null;
+			placeholder.publishedName = null;
+			placeholder.created?.stop();
+			placeholder.created = null;
+		}
+		if (placeholder.publishInFlight != null) return placeholder.publishInFlight;
+		if (!placeholderWanted()) return Promise.resolve('not-wanted');
+		if (realScreenShareVideoPresent()) {
+			// Priority: the real share's tile already presents
+			// the stream; a second ScreenShare source would
+			// duplicate/conflict. Counted once per episode.
+			if (!placeholder.suppressedCounted) {
+				placeholder.suppressedCounted = true;
+				publishCounters.shareVideoSuppressedByRealShare += 1;
+			}
+			return Promise.resolve('suppressed');
+		}
+		if (Date.now() < placeholder.nextRetryAtMs) {
+			return Promise.reject(
+				new Error('Direct share placeholder video publish backing off after failure; not sharing'),
+			);
+		}
+		const generation = placeholder.generation;
+		const publishName = shareState.name;
+		const run = (async (): Promise<'published' | 'suppressed' | 'not-wanted'> => {
+			try {
+				const created = createAudioSharePlaceholderVideo();
+				registerStudioBridgeTrack(created.track);
+				created.track.enabled = true;
+				placeholder.created = created;
+				const publication = await withStudioPublishTimeout(
+					participant.publishTrack(
+						created.track,
+						buildAudioSharePlaceholderPublishOptions(publishName),
+					),
+					STUDIO_PUBLISH_TIMEOUT_MS,
+					'Direct share placeholder video publish',
+					(late) => {
+						if (late?.track != null) {
+							void participant.unpublishTrack(late.track).catch(() => undefined);
+						}
+					},
+				);
+				publications.push(publication);
+				placeholder.publication = publication;
+				placeholder.publishedName = publishName;
+				publishCounters.shareVideoPublishes += 1;
+				placeholder.suppressedCounted = false;
+				created.requestFrame();
+				if (generation !== placeholder.generation || !placeholderWanted() || realScreenShareVideoPresent()) {
+					// Withdraw/flip/real-share landed while
+					// publishing: the landed black track belongs
+					// to the old episode and unpublishes itself.
+					await withdrawPlaceholder(true);
+					return realScreenShareVideoPresent() ? 'suppressed' : 'not-wanted';
+				}
+				return 'published';
+			} catch (error) {
+				publishCounters.shareVideoPublishFailures += 1;
+				publishCounters.publishFailures += 1;
+				if (error instanceof Error && error.message.includes('timed out')) {
+					publishCounters.publishTimeouts += 1;
+					publishCounters.lastPublishFailureReason = 'Direct share placeholder video-publish-timeout';
+				} else {
+					publishCounters.lastPublishFailureReason =
+						error instanceof Error ? error.message : String(error);
+				}
+				placeholder.nextRetryAtMs = Date.now() + 1_000;
+				const publication = placeholder.publication;
+				if (publication?.track != null) {
+					const removed = await withStudioPublishTimeout(
+						participant.unpublishTrack(publication.track),
+						STUDIO_UNPUBLISH_TIMEOUT_MS,
+						'Direct share placeholder video publish-cleanup-unpublish',
+					).then(
+						() => true,
+						() => false,
+					);
+					if (!removed) {
+						// May still be live: keep it registered
+						// (track disabled) so withdraw/stop can
+						// finish it and nothing double-publishes.
+						if (placeholder.created != null) placeholder.created.track.enabled = false;
+						throw error;
+					}
+					const index = publications.indexOf(publication);
+					if (index >= 0) publications.splice(index, 1);
+				}
+				placeholder.publication = null;
+				placeholder.publishedName = null;
+				placeholder.created?.stop();
+				placeholder.created = null;
+				throw error;
+			}
+		})();
+		placeholder.publishInFlight = run.finally(() => {
+			placeholder.publishInFlight = null;
+		});
+		return placeholder.publishInFlight;
+	}
+
+	/**
+	 * Placeholder reconcile, driven by bus-2 PCM frames
+	 * (throttled): republishes after a real share ends,
+	 * withdraws if a real share somehow published beside it
+	 * or the share stopped being wanted, and retries a
+	 * failed publish after its backoff. Activation itself
+	 * awaits ensurePlaceholderPublished directly.
+	 */
+	function reconcilePlaceholder(): void {
+		const nowMs = Date.now();
+		if (nowMs - placeholder.lastReconcileAtMs < 250) return;
+		placeholder.lastReconcileAtMs = nowMs;
+		if (placeholder.publication != null && (!placeholderWanted() || realScreenShareVideoPresent())) {
+			void withdrawPlaceholder().catch((error: unknown) => {
+				console.warn('[studio] Direct share placeholder video withdraw failed', error);
+			});
+			return;
+		}
+		if (placeholderWanted() && placeholder.publication == null && placeholder.publishInFlight == null) {
+			void ensurePlaceholderPublished().catch((error: unknown) => {
+				console.warn('[studio] Direct share placeholder video publish failed; explicit no-share', error);
+			});
+		}
+	}
 
 	/** Start a fresh publish-proof episode for one bus:
 	 * only PCM frames and a measured window after now can
@@ -1061,6 +1438,7 @@ export async function startStudioPcmBridge(
 		state.meter.resetEpisode();
 		state.lastPcmAtMs = 0;
 		state.worklet = null;
+		state.gateRefusedSinceMs = 0;
 	};
 
 	const publishGate = (state: BusState) => {
@@ -1087,6 +1465,10 @@ export async function startStudioPcmBridge(
 		const run = (async (): Promise<void> => {
 			state.generation += 1;
 			state.activeDesired = false;
+			// The black placeholder stops with the share audio:
+			// a card without its share (or a share republish
+			// beside a stale card) must never linger.
+			if (state.bus === 2) await withdrawPlaceholder();
 			state.activeSeq += 1;
 			// Republish must re-prove on PCM after this
 			// unpublish, never on the verdict that published
@@ -1170,6 +1552,7 @@ export async function startStudioPcmBridge(
 		}
 		if (state.publishInFlight != null) return state.publishInFlight;
 		const gate = publishGate(state);
+		let gateBypass = false;
 		if (!gate.allowed) {
 			// Count each distinct refusal reason once per
 			// episode, not once per 5 ms PCM frame.
@@ -1180,7 +1563,25 @@ export async function startStudioPcmBridge(
 					(publishCounters.gateRefusalsByReason[key] ?? 0) + 1;
 				publishCounters.lastGateReason = key;
 			}
-			return Promise.resolve(null);
+			const nowMs = Date.now();
+			if (state.gateRefusedSinceMs === 0) state.gateRefusedSinceMs = nowMs;
+			gateBypass = shouldBypassStudioPublishGate({
+				reason: gate.reason,
+				desired: state.desired,
+				suppressed: state.suppressed,
+				pcmAgeMs: state.lastPcmAtMs > 0 ? nowMs - state.lastPcmAtMs : null,
+				refusedForMs: nowMs - state.gateRefusedSinceMs,
+			});
+			if (!gateBypass) return Promise.resolve(null);
+			// Sustained refusal with fresh PCM: publish MUTED
+			// for existence; activation still requires the
+			// full proof, so nothing claims to send.
+			publishCounters.gateBypassPublishes += 1;
+			console.warn(
+				`[studio] ${state.label} publish gate refused (${gate.reason}) for ${nowMs - state.gateRefusedSinceMs}ms with fresh PCM; publishing muted, activation still proof-gated`,
+			);
+		} else {
+			state.gateRefusedSinceMs = 0;
 		}
 		if (Date.now() < state.nextPublishRetryAtMs) return Promise.resolve(null);
 		const generation = state.generation;
@@ -1214,10 +1615,32 @@ export async function startStudioPcmBridge(
 				// Re-prove at the publish instant: PCM/context
 				// may have gone stale while the track was made,
 				// and a flip may have superseded this publish.
-				if (stopped || generation !== state.generation || !publishGate(state).allowed) {
+				// A gate-bypass publish re-checks only intent +
+				// PCM freshness (the sustained refusal is the
+				// reason it exists); activation proof is unchanged.
+				const gateNow = publishGate(state);
+				if (
+					stopped ||
+					generation !== state.generation ||
+					(!gateNow.allowed &&
+						!(
+							gateBypass &&
+							shouldBypassStudioPublishGate({
+								reason: gateNow.reason,
+								desired: state.desired,
+								suppressed: state.suppressed,
+								pcmAgeMs: state.lastPcmAtMs > 0 ? Date.now() - state.lastPcmAtMs : null,
+								refusedForMs: STUDIO_PUBLISH_GATE_BYPASS_MS,
+							})
+						))
+				) {
 					return null;
 				}
 				const publishingTrack = state.created.track;
+				if (state.bus === 1) {
+					publishCounters.masterPublishAttempts += 1;
+					publishCounters.lastMasterPublishAttemptAtMs = Date.now();
+				}
 				const publication = await withStudioPublishTimeout(
 					participant.publishTrack(publishingTrack, {
 						...(state.bus === 1
@@ -1249,9 +1672,20 @@ export async function startStudioPcmBridge(
 					STUDIO_TRACK_ACTIVE_TIMEOUT_MS,
 					`${state.label} publish-mute`,
 				);
+				// Arrival proof: a resolved publishTrack whose
+				// publication is absent from the participant map
+				// (room/participant identity mismatch, removal
+				// sweep) is not a publication the UI/peers can
+				// see. Count it and fail into the retry path
+				// instead of registering a phantom send.
+				if (isStudioPublicationLiveInParticipant(participant, publication) === false) {
+					publishCounters.participantAbsentPublishes += 1;
+					throw new Error(`${state.label} publication absent from participant after publish`);
+				}
 				if (state.bus === 1) publishCounters.masterPublishes += 1;
 				else publishCounters.sharePublishes += 1;
 				publishCounters.lastGateReason = null;
+				state.gateRefusedSinceMs = 0;
 				if (
 					stopped ||
 					generation !== state.generation ||
@@ -1308,7 +1742,13 @@ export async function startStudioPcmBridge(
 				state.created?.track.stop();
 				state.created = null;
 				state.worklet = null;
+				// Proof re-earns on fresh PCM, but the gate-
+				// refusal episode survives a publish failure:
+				// resetting it here made every bypass retry
+				// wait another full bypass interval.
+				const gateRefusedSinceMs = state.gateRefusedSinceMs;
 				resetProofEpisode(state);
+				state.gateRefusedSinceMs = gateRefusedSinceMs;
 				throw error;
 			}
 		})();
@@ -1336,6 +1776,9 @@ export async function startStudioPcmBridge(
 		// Immediate flag: deactivation silences now, even while
 		// an earlier unmute/publish is still in flight.
 		if (state.created != null) state.created.track.enabled = active;
+		if (state.bus === 2 && !active && placeholder.created != null) {
+			placeholder.created.track.enabled = false;
+		}
 		const run = async (): Promise<void> => {
 			if (active) {
 				const publication = await ensurePublished(state);
@@ -1351,6 +1794,42 @@ export async function startStudioPcmBridge(
 					STUDIO_TRACK_ACTIVE_TIMEOUT_MS,
 					`${state.label} unmute`,
 				);
+				if (state.bus === 2 && seq === state.activeSeq && !stopped) {
+					// Presenting is part of sharing: publish the
+					// black placeholder beside the now-live audio
+					// (suppressed only by a real video share).
+					// Failure mutes the audio back and rejects:
+					// audio peers cannot present is not sharing,
+					// and the lifecycle retries activation.
+					try {
+						await ensurePlaceholderPublished();
+					} catch (error) {
+						if (seq === state.activeSeq) {
+							state.created.track.enabled = false;
+							await withStudioPublishTimeout(
+								publication.mute(),
+								STUDIO_TRACK_ACTIVE_TIMEOUT_MS,
+								`${state.label} placeholder-failure-mute`,
+							).catch(() => undefined);
+						}
+						throw error;
+					}
+				}
+			} else if (state.bus === 2 && !active) {
+				// Withdraw the placeholder with the share even
+				// when the audio publication is already gone.
+				await withdrawPlaceholder();
+				if (state.created != null && state.publication != null) {
+					await withStudioPublishTimeout(
+						applyStudioMasterSendActive(
+							{track: state.created.track, publication: state.publication},
+							false,
+							() => seq === state.activeSeq && !stopped,
+						),
+						STUDIO_TRACK_ACTIVE_TIMEOUT_MS,
+						`${state.label} mute`,
+					);
+				}
 			} else if (state.created != null && state.publication != null) {
 				await withStudioPublishTimeout(
 					applyStudioMasterSendActive(
@@ -1417,6 +1896,9 @@ export async function startStudioPcmBridge(
 		state.name = intent.name;
 		state.identity = intent.identity;
 		resetProofEpisode(state);
+		// Placeholder follows the share intent flip even when
+		// the audio track itself was never published.
+		if (state.bus === 2) await withdrawPlaceholder();
 		if (state.publication != null || state.publishInFlight != null) {
 			await unpublishState(state);
 			// unpublishState reset the episode at its start;
@@ -1438,12 +1920,19 @@ export async function startStudioPcmBridge(
 	);
 
 	const cleanup = async (): Promise<void> => {
+		if (publishRetryTimer != null) clearInterval(publishRetryTimer);
+		publishRetryTimer = null;
 		unsubscribe?.();
 		unsubscribe = null;
 		// Unpublish failures are surfaced, not swallowed: the
 		// lifecycle must not publish a replacement bridge while
 		// these tracks may still be live (double publish).
 		const failures: Array<unknown> = [];
+		try {
+			await withdrawPlaceholder();
+		} catch (error) {
+			failures.push(error);
+		}
 		for (const state of [masterState, shareState]) {
 			try {
 				await unpublishState(state);
@@ -1457,6 +1946,8 @@ export async function startStudioPcmBridge(
 		if (failures.length > 0) {
 			throw new Error(`studio bridge unpublish failed for ${failures.length} track(s)`);
 		}
+		unregisterPlaceholderOwner?.();
+		unregisterPlaceholderOwner = null;
 	};
 
 	try {
@@ -1472,14 +1963,24 @@ export async function startStudioPcmBridge(
 		if (!contextProof.ok) {
 			// A suspended context renders silence and a
 			// wrong-rate context renders 48 kHz PCM at the
-			// wrong speed/pitch: publishing either would claim
-			// the send with a dead/distorted track. Fail named
-			// so the lifecycle shows explicit no-send + retries.
-			throw new Error(
-				contextProof.reason === 'context-sample-rate-mismatch'
-					? `studio AudioContext sampleRate mismatch (actual ${context.sampleRate}, required ${STUDIO_PCM_SAMPLE_RATE})`
-					: `studio AudioContext not running (${context.state})`,
+			// wrong speed/pitch: neither may ever be CLAIMED
+			// (activation/sender proof still refuse both by
+			// name). But throwing here latched the whole call
+			// at no-publication: every start retry minted a
+			// fresh context in the same state, PCM frames had
+			// no bridge to land in, and no hop could recover
+			// (a suspended context can resume on gesture; the
+			// retry timer keeps asking). Start the bridge,
+			// subscribe PCM, publish muted only, and let
+			// activation proof name the block until the
+			// context actually runs at 48 kHz.
+			console.warn(
+				`[studio] AudioContext proof not ok at bridge start (${contextProof.reason}, state=${context.state}, sampleRate=${context.sampleRate}); bridge starts muted-only, activation remains proof-gated`,
 			);
+			publishCounters.lastPublishFailureReason =
+				contextProof.reason === 'context-sample-rate-mismatch'
+					? `Master-context-sample-rate-mismatch`
+					: `Master-context-not-running`;
 		}
 		await withStudioPublishTimeout(ensureWorklet(context), STUDIO_WORKLET_READY_TIMEOUT_MS, 'worklet-ready');
 		unsubscribe = globalPcm.subscribe((frame) => {
@@ -1496,6 +1997,11 @@ export async function startStudioPcmBridge(
 				firstMasterPcmSeen = true;
 				resolveFirstMasterPcm(true);
 			}
+			// Placeholder reconcile rides bus-2 frames even
+			// while suppressed/undesired, so a real share
+			// ending (republish) or starting (withdraw) is
+			// followed without a settings flip.
+			if (frame.bus === 2) reconcilePlaceholder();
 			if (!state.desired || state.suppressed || stopped) return;
 			state.created?.node.port.postMessage(frame.samples);
 			if (
@@ -1514,6 +2020,42 @@ export async function startStudioPcmBridge(
 				});
 			}
 			// Bus 0 (legacy Voice mono fold) is dropped, never folded in.
+		});
+		// Publish-retry timer: publication generation must not
+		// depend solely on PCM frames / settings flips. Both
+		// dedupe away when nothing changed, so a publish
+		// timeout backoff expiring, a gate refusal clearing, a
+		// context resuming, or a stale publication with PCM
+		// stopped had no trigger left and latched
+		// no-publication for the whole call. This timer
+		// re-drives ensurePublished (gate still enforced,
+		// bypass only as documented) and context resume.
+		publishRetryTimer = setInterval(() => {
+			if (stopped) return;
+			reconcilePlaceholder();
+			if (context.state === 'suspended') {
+				publishCounters.contextResumeAttempts += 1;
+				void context.resume().catch(() => undefined);
+			}
+			for (const state of [masterState, shareState]) {
+				if (!state.desired || state.suppressed || state.publishInFlight != null) continue;
+				const needsPublish = state.publication == null;
+				const needsStaleCheck =
+					state.publication != null && Date.now() - state.lastStaleCheckAtMs >= 1_000;
+				if (!needsPublish && !needsStaleCheck) continue;
+				publishCounters.publishRetryTicks += 1;
+				void ensurePublished(state).catch((error: unknown) => {
+					console.warn(`[studio] ${state.label} publish retry failed; explicit no-send`, error);
+				});
+			}
+		}, STUDIO_PUBLISH_RETRY_INTERVAL_MS);
+		(publishRetryTimer as {unref?: () => void}).unref?.();
+		// Real-share flows withdraw the placeholder through
+		// this owner before publishing their ScreenShare
+		// track; unregistered on cleanup success.
+		unregisterPlaceholderOwner = registerAudioSharePlaceholderOwner({
+			withdraw: () => withdrawPlaceholder(),
+			isPresenting: () => placeholderWanted() || placeholder.publication != null,
 		});
 	} catch (error) {
 		await cleanup().catch(() => undefined);
@@ -1686,6 +2228,7 @@ export async function startStudioPcmBridge(
 					(result): result is PromiseRejectedResult => result.status === 'rejected',
 				);
 				if (publishFailure != null) throw publishFailure.reason;
+				reconcilePlaceholder();
 			};
 			const result = updateQueue.enqueue(run);
 			publishCounters.flipCoalesced = updateQueue.coalesced;
@@ -1700,6 +2243,7 @@ export async function startStudioPcmBridge(
 		shareDirectPublished: () =>
 			shareState.publication != null &&
 			isStudioPublicationLiveInParticipant(participant, shareState.publication) !== false,
+		shareDirectVideoPublished: () => placeholderPublished(),
 		masterContentCounters: () => masterState.meter.snapshot(),
 		shareDirectContentCounters: () => shareState.meter.snapshot(),
 		masterWorkletCounters: () => (masterState.worklet == null ? null : {...masterState.worklet}),
@@ -1710,6 +2254,10 @@ export async function startStudioPcmBridge(
 			...publishCounters,
 			gateRefusalsByReason: {...publishCounters.gateRefusalsByReason},
 			bus1Frames: masterState.meter.snapshot().frames,
+			masterPublicationPresent:
+				masterState.publication == null
+					? false
+					: isStudioPublicationLiveInParticipant(participant, masterState.publication),
 		}),
 		stop(): Promise<void> {
 			if (stopPromise != null) return stopPromise;
@@ -1726,6 +2274,7 @@ export async function startStudioPcmBridge(
 				state.activeDesired = false;
 				if (state.created != null) state.created.track.enabled = false;
 			}
+			if (placeholder.created != null) placeholder.created.track.enabled = false;
 			if (!firstMasterPcmSeen) resolveFirstMasterPcm(false);
 			stopPromise = cleanup().catch((error: unknown) => {
 				stopPromise = null;
