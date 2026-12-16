@@ -56,7 +56,6 @@ export const DiscordPushToTalkToggle = observer(
 					data-flx={`discord.mode.ptt-${variant}`}
 				>
 					<HandTapIcon weight={on ? 'fill' : 'bold'} className={styles.icon} aria-hidden="true" />
-					{variant === 'user-panel' ? <span className={styles.text}>PTT</span> : null}
 				</button>
 			</Tooltip>
 		);
