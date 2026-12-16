@@ -66,15 +66,23 @@ export const Accordion: React.FC<AccordionProps> = observer(
 		}, [anchor, expanded, isControlled, onExpandedChange]);
 		const transition = reducedMotion ? INSTANT_TRANSITION : EXPAND_TRANSITION;
 	useEffect(() => {
-		if (isControlled) return;
+		// Navigation reach (sidebar / search / deep link) opens
+		// the target section. A controlled accordion used to
+		// ignore the event entirely, so the reach loop retried
+		// against a heading that could never expand and the
+		// intent expired although the section was on screen;
+		// route it through the owner's change callback instead.
 		const handleOpenSection = (event: Event) => {
-			if ((event as CustomEvent<string>).detail === id) {
+			if ((event as CustomEvent<string>).detail !== id || expanded) return;
+			if (isControlled) {
+				onExpandedChange?.(true);
+			} else {
 				setInternalExpanded(true);
 			}
 		};
 		window.addEventListener('fluxer:settings-open-section', handleOpenSection);
 		return () => window.removeEventListener('fluxer:settings-open-section', handleOpenSection);
-	}, [id, isControlled]);
+	}, [id, isControlled, expanded, onExpandedChange]);
 		return (
 			<div className={clsx(styles.accordion, className)} id={id} data-flx="ui.accordion.accordion.accordion">
 				<div className={styles.headerRow} data-flx="ui.accordion.accordion.header-row">
