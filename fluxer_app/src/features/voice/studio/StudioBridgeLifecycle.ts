@@ -114,6 +114,18 @@ export interface StudioVoiceHopCounters {
 	readonly selfRecoveryTicks: number;
 	readonly getStateRefetches: number;
 	readonly getStateRefetchFailures: number;
+	/** Forced bridge restarts after sustained no-publication:
+	 * replaying deduped intents (activity re-report, state
+	 * refetch, same-key reconcile) cannot revive a wedged
+	 * bridge/context/track, so recovery escalates to a fresh
+	 * bridge instead of ticking forever. */
+	readonly forceBridgeRestarts: number;
+	/** Master->publish arrival proof from the bridge. */
+	readonly masterPublishAttempts: number;
+	readonly gateBypassPublishes: number;
+	readonly participantAbsentPublishes: number;
+	readonly publishRetryTicks: number;
+	readonly masterPublicationPresent: boolean | null;
 }
 
 const hopCounters = {
@@ -131,6 +143,7 @@ const hopCounters = {
 	selfRecoveryTicks: 0,
 	getStateRefetches: 0,
 	getStateRefetchFailures: 0,
+	forceBridgeRestarts: 0,
 };
 /** Last activation-block reason counted (transition-only). */
 let lastGateRefusalReason: string | null = null;
@@ -162,6 +175,11 @@ export function getStudioVoiceHopCounters(): StudioVoiceHopCounters {
 		bus1Frames: Math.max(hopCounters.bus1Frames, publish?.bus1Frames ?? 0),
 		gateRefusalsByReason,
 		staleRepublishes: publish?.staleRepublishes ?? 0,
+		masterPublishAttempts: publish?.masterPublishAttempts ?? 0,
+		gateBypassPublishes: publish?.gateBypassPublishes ?? 0,
+		participantAbsentPublishes: publish?.participantAbsentPublishes ?? 0,
+		publishRetryTicks: publish?.publishRetryTicks ?? 0,
+		masterPublicationPresent: publish?.masterPublicationPresent ?? null,
 	};
 }
 
@@ -200,6 +218,34 @@ export function shouldStudioSelfRecover(input: {
 	if (!input.hasParticipant) return false;
 	if (input.masterPublished === false) return true;
 	return input.masterPublished === null && !input.bridgeWanted;
+}
+
+/** Consecutive unpublished self-recovery ticks (1 s each)
+ * before recovery escalates from replaying deduped intents
+ * to forcing a fresh bridge (new AudioContext/worklet/track/
+ * publication). Re-report + refetch + same-key reconcile all
+ * dedupe when nothing changed, so a wedged bridge/context/
+ * publish path otherwise ticks forever at no-publication. */
+export const STUDIO_FORCE_BRIDGE_RESTART_AFTER_TICKS = 5;
+/** Minimum spacing between forced restarts while still
+ * unpublished (bounded churn; each restart re-proves PCM). */
+export const STUDIO_FORCE_BRIDGE_RESTART_MIN_INTERVAL_MS = 15_000;
+
+export function shouldStudioForceBridgeRestart(input: {
+	readonly hasParticipant: boolean;
+	readonly hasHandle: boolean;
+	readonly bridgeWanted: boolean;
+	readonly masterPublished: boolean | null;
+	readonly consecutiveUnpublishedTicks: number;
+	readonly msSinceLastForceRestart: number | null;
+}): boolean {
+	if (!input.hasParticipant || !input.hasHandle || !input.bridgeWanted) return false;
+	if (input.masterPublished !== false) return false;
+	if (input.consecutiveUnpublishedTicks < STUDIO_FORCE_BRIDGE_RESTART_AFTER_TICKS) return false;
+	return (
+		input.msSinceLastForceRestart == null ||
+		input.msSinceLastForceRestart >= STUDIO_FORCE_BRIDGE_RESTART_MIN_INTERVAL_MS
+	);
 }
 
 /** Report call activity to main; contained so it can never break a call. */
@@ -493,6 +539,13 @@ let handleKey: string | null = null;
 let handleParticipant: LocalParticipant | null = null;
 let generation = 0;
 let unsubscribeState: (() => void) | null = null;
+/** Self-recovery escalation state: consecutive unpublished
+ * ticks, last forced restart, and the pending force flag the
+ * next reconcile consumes (same-key handle is stopped and a
+ * fresh bridge started instead of reusing the wedged one). */
+let consecutiveUnpublishedTicks = 0;
+let lastForceBridgeRestartAtMs = 0;
+let forceBridgeRestartPending = false;
 // Reconciles are serialized AND coalesced by one owner: at
 // most one reconcile runs and at most one more is pending,
 // always against the latest desired state. The previous
@@ -3358,7 +3411,20 @@ async function reconcileNow(episode: number): Promise<void> {
 	// track stays published muted; activation is blocked.
 	const effectiveSettings: StudioBridgeSettings = state.settings;
 	const key = bridgeKey({...state, settings: effectiveSettings});
-	if (handle != null && handle !== retiredHandle && handleKey === key && handleParticipant === participant) {
+	// Forced-restart escalation: consume the flag here so the
+	// same-key handle is stopped and a fresh bridge started
+	// below, instead of the same-handle branch replaying
+	// deduped updateSettings/activation against a wedged
+	// bridge/context/track forever.
+	const forceRestart = forceBridgeRestartPending && handle != null;
+	if (forceRestart) forceBridgeRestartPending = false;
+	if (
+		!forceRestart &&
+		handle != null &&
+		handle !== retiredHandle &&
+		handleKey === key &&
+		handleParticipant === participant
+	) {
 		const current = handle;
 		if (discardZombie(episode)) return;
 		clearStartRetry();
@@ -3849,6 +3915,8 @@ function reconcile(state: StudioBridgeState | null): Promise<void> {
 export function notifyStudioRoomConnected(localParticipant: LocalParticipant): void {
 	hopCounters.joinAttempts += 1;
 	ensureSelfRecoveryTimer();
+	consecutiveUnpublishedTicks = 0;
+	forceBridgeRestartPending = false;
 	participant = localParticipant;
 	generation++;
 	const gen = generation;
@@ -3948,6 +4016,8 @@ export function notifyStudioRoomDisconnected(): void {
 	// A refetch abandoned by disconnect must not block the
 	// next join's self-recovery until its deadline.
 	selfRecoveryRefetchInFlight = false;
+	consecutiveUnpublishedTicks = 0;
+	forceBridgeRestartPending = false;
 	if (activateInFlight != null && activateInFlight.epoch === activationEpoch) {
 		activationCounters.aborts += 1;
 	}
@@ -4113,10 +4183,40 @@ function ensureSelfRecoveryTimer(): void {
 				bridgeWanted: bridgeWanted(latestState),
 			})
 		) {
+			consecutiveUnpublishedTicks = 0;
 			return;
 		}
 		hopCounters.selfRecoveryTicks += 1;
+		consecutiveUnpublishedTicks += 1;
 		reportCallActivity(true, true);
+		// Escalation: sustained no-publication despite replayed
+		// intents means a hop is wedged (bridge/context/track/
+		// publish), not merely lost. Force a fresh bridge via
+		// the next reconcile; also reconcile the latest state
+		// directly so escalation never depends on the refetch
+		// below landing.
+		if (
+			shouldStudioForceBridgeRestart({
+				hasParticipant: true,
+				hasHandle: handle != null,
+				bridgeWanted: bridgeWanted(latestState),
+				masterPublished,
+				consecutiveUnpublishedTicks,
+				msSinceLastForceRestart:
+					lastForceBridgeRestartAtMs > 0 ? Date.now() - lastForceBridgeRestartAtMs : null,
+			})
+		) {
+			lastForceBridgeRestartAtMs = Date.now();
+			forceBridgeRestartPending = true;
+			hopCounters.forceBridgeRestarts += 1;
+			resetSendActiveFailure();
+			console.warn('[studio] sustained no-publication; forcing fresh bridge restart', {
+				consecutiveUnpublishedTicks,
+				forceBridgeRestarts: hopCounters.forceBridgeRestarts,
+				hopCounters: getStudioVoiceHopCounters(),
+			});
+			if (latestState != null) void reconcile(latestState);
+		}
 		if (selfRecoveryRefetchInFlight) return;
 		const globalPcm = studioGlobal();
 		if (globalPcm?.getState == null) return;
