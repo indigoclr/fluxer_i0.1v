@@ -1270,7 +1270,10 @@ export default () => {
 						format: {
 							comments: false,
 							asciiOnly: isDesktopRenderer,
-							...(isDesktopRenderer ? {preamble: '//# allFunctionsCalledOnLoad\n'} : {}),
+							// No eager-compile preamble: forcing V8 to compile every
+							// function of a chunk before evaluation stalls first launch
+							// on arm64 (2026.1216.61, body-start never printed).
+							// Lazy compilation plus code cache stays enabled.
 						},
 					},
 					exclude: /\.worklet\.js$/,
