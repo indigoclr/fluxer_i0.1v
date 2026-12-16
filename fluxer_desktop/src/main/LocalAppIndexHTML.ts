@@ -42,6 +42,10 @@ interface LocalAppIndexHTMLInput {
 	readonly productName: string | null;
 	readonly bootStateExpectedFor: (declaredFormat: string | null) => boolean;
 	readonly bootSession: boolean | null;
+	// Startup-proof mode only: stamp a pre-bundle inline marker so
+	// the next artifact can tell "inline script never ran" from
+	// "bundle chunk never evaluated" (2026.1216.55 arm64).
+	readonly startupDiagnostics?: boolean;
 }
 
 export function randomLocalAppCSPNonce(): string {
@@ -65,7 +69,8 @@ export function rewriteLocalAppIndexHTML(input: LocalAppIndexHTMLInput): string 
 	const bootStateExpected = input.bootStateExpectedFor(readDeclaredBootStateFormat(substituted));
 	const stamped = stampHTMLOpenTag(substituted, input.prebootTheme, bootStateExpected, input.bootSession);
 	const preloaded = bootStateExpected ? stampSignedInPreloads(stamped) : stamped;
-	return stampProductName(preloaded, input.productName);
+	const diagnosed = input.startupDiagnostics ? stampStartupDiagnostics(preloaded, input.nonce) : preloaded;
+	return stampProductName(diagnosed, input.productName);
 }
 
 function stampSignedInPreloads(html: string): string {
@@ -156,4 +161,33 @@ function bootStateAttribute(tag: string, expected: boolean): string {
 		return '';
 	}
 	return ` ${BOOT_STATE_EXPECTED_ATTRIBUTE}="${BOOT_STATE_EXPECTED_VALUE}"`;
+}
+
+const HEAD_OPEN_TAG = /<head(?=[\s>])[^>]*>/iu;
+
+// Runs before any bundle chunk: proves inline script execution and
+// captures errors/rejections/resource failures that happen before
+// the bundle installs its own handlers. Proof mode forwards the
+// renderer console into the main log, so these lines reach the
+// diagnostic artifact. The nonce is the same CSP nonce the other
+// inline scripts carry.
+function stampStartupDiagnostics(html: string, nonce: string): string {
+	const head = HEAD_OPEN_TAG.exec(html);
+	if (head == null) {
+		return html;
+	}
+	const script =
+		`<script nonce="${nonce}">` +
+		`console.info('[startup-stage] inline-pre-bundle');` +
+		`window.addEventListener('error',function(e){` +
+		`var t=e&&e.target;` +
+		`if(t&&(t.src||t.href)){console.error('[startup-stage] resource-error: '+(t.src||t.href));return;}` +
+		`console.error('[startup-stage] window-error: '+((e&&e.message)||'unknown')+' @ '+((e&&e.filename)||'')+':'+((e&&e.lineno)||0));` +
+		`},true);` +
+		`window.addEventListener('unhandledrejection',function(e){` +
+		`var r=e&&e.reason;` +
+		`console.error('[startup-stage] unhandled-rejection: '+((r&&r.message)||String(r)));` +
+		`});</script>`;
+	const insertAt = head.index + head[0].length;
+	return `${html.slice(0, insertAt)}${script}${html.slice(insertAt)}`;
 }
