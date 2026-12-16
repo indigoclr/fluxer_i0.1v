@@ -198,6 +198,22 @@ describe('startup diagnostic step list (index.tsx)', () => {
 		expect(rspackSource).not.toContain('allFunctionsCalledOnLoad');
 	});
 
+	it('keeps bypassHeatCheck out of the shared web preferences', () => {
+		// 2026.1216.62: removing the eager-compile preamble alone did
+		// not move the arm64 stop (body-start still absent), so the
+		// preamble-as-main-cause claim was rejected. Next single
+		// variable: bypassHeatCheck, which forces code-cache
+		// generation on first load. The product specification is the
+		// default heat-check behaviour ('code'); this check keeps
+		// bypassHeatCheck from returning without a one-variable
+		// measurement.
+		const windowSource = readFileSync(
+			new URL('../../../fluxer_desktop/src/main/Window.ts', import.meta.url),
+			'utf8',
+		);
+		expect(windowSource).not.toContain("'bypassHeatCheck'");
+	});
+
 	it('keeps the 14 RestTransport value-import steps in static import order', () => {
 		expect(stepNames.filter((name) => name.startsWith('RestTransport/'))).toEqual([
 			'RestTransport/AccountRestriction',
