@@ -280,12 +280,30 @@ Busインサート入り）での表示／無音／二重化確認も必須。�
 
 ### 現在の状態（2026-12-16）
 
-- **現行HEADの正はこの1行だけである: 対象HEAD `6a64ad7c` に対する
+- **現行HEADの正はこの1行だけである: 対象HEAD `2a45a5f4` に対する
   未コミット修正まで。Windows最新ビルド2026.1216.40（x64、
   337,683,793 bytes、HEAD `7bc707de`）成功、Linux最新ビルド
   2026.1216.40（332,986,507 bytes、HEAD `09e6eea1`）成功・CIスモーク証明通過、
   Windows共通影響・監査中高修正は未ビルド、実機全門未了。本文書の他の
   HEAD記載は履歴・監査対象であり現行HEADではない。**
+
+- Windows CI失敗修正（対象HEAD `2a45a5f4` に対する未コミット修正、
+  未ビルド・実機未検証）: Windows 2026.1216.46は両archとも
+  renderer証明と`build.mjs`通過後に
+  `[package:dir] electron-builder is not installed`で失敗した。
+  原因はpnpmレイアウトではなく、electron-builder
+  27.0.0-alpha.8の`package.json` `exports`が`.`と`./internal`
+  だけを公開し`./package.json`を含まないため、
+  `require.resolve('electron-builder/package.json')`が正しい
+  インストールでも`ERR_PACKAGE_PATH_NOT_EXPORTED`になること。
+  `package:dir`は`cli.js`自体を、pnpmがリンクする
+  `fluxer_desktop/node_modules/electron-builder/cli.js`
+  （Windowsではjunction）から解決し、無ければ公開main entry
+  （`dist/index.js`）の解決先パッケージルートから辿り、
+  どちらも無ければ探したパスを名指しして失敗すること。
+  Windows `.cmd`シム回避（Nodeで`cli.js`を直接起動）は維持する。
+  実機全門未了で、テスト緑を実機保証と書かない。HEAD表記は
+  §0.5「現在の状態」冒頭の1行を正とする。
 
 - Windows CI失敗2系統修正（対象HEAD `6a64ad7c` に対する未コミット修正、
   未ビルド・実機未検証）: Windows 2026.1216.45の実dist renderer証明は
