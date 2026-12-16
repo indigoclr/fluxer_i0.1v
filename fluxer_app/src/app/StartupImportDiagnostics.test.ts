@@ -254,4 +254,23 @@ describe('chunk bisection diagnostic (2026.1216.65)', () => {
 		expect(rspackSource).toContain('restTransportBisect');
 		expect(rspackSource).toContain('diagnostic only, never a');
 	});
+
+	it('splits RestTransport initialization into its own chunk (2026.1216.66)', () => {
+		// .66: bisection showed the stop follows RestTransport's own
+		// chunk. Internal bisection: initialization half (msg/Logger/
+		// constants/Sets) in its own chunk with init markers, class/
+		// helper/http half keeps body markers. Heartbeat ticks, CDP
+		// and body-start are recorded in the same artifact.
+		const rspackSource = readFileSync(new URL('../../rspack.config.mjs', import.meta.url), 'utf8');
+		expect(rspackSource).toContain('restTransportInitBisect');
+		const initSource = readFileSync(
+			new URL('../features/platform/transport/RestTransportInit.ts', import.meta.url),
+			'utf8',
+		);
+		const markers = [...initSource.matchAll(/\[startup-stage\] (rest-transport-[a-z-]+)/g)].map(
+			(match) => match[1],
+		);
+		expect(markers).toEqual(['rest-transport-init-start', 'rest-transport-init-end']);
+		expect(initSource).toContain('Diagnostic only, never a shipped fix');
+	});
 });
