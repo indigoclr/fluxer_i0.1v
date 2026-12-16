@@ -58,6 +58,7 @@ import {
 	noteMixerMeterDroppedInvisible,
 	noteMixerMeterRendered,
 } from '@app/features/voice/components/mixer/MixerMeterProof';
+import {mixerLevelsMaterialKey} from '@app/features/voice/components/mixer/MixerRenderStability';
 import {
 	BUILTIN_EDITOR_HEIGHT_PX,
 	BUILTIN_EDITOR_WIDTH_PX,
@@ -136,7 +137,7 @@ import type {
 	PointerEvent as ReactPointerEvent,
 	ReactNode,
 } from 'react';
-import {useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore} from 'react';
+import {memo, useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore} from 'react';
 import {createPortal} from 'react-dom';
 
 // ---------------------------------------------------------------------------
@@ -3260,7 +3261,7 @@ function parseShareInputs(raw: unknown, group: ShareInputGroup): Array<MixerShar
 	return inputs;
 }
 
-export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBankProps<P>) {
+function MixerStripBankInner<P extends MixerProfileLike>(props: MixerStripBankProps<P>) {
 	const rawProfile = props.profile as MixerProfileLike;
 	// Display scope (§0.5 minimal configuration): fixed + one
 	// stereo additional input + one stereo Bus1 + Master meter,
@@ -4505,3 +4506,41 @@ soloSafe={false}
 		</div>
 	);
 }
+
+/** Latency readout identity at 1 ms: measured fragments move
+ * every poll and must not re-render the bank for sub-ms wobble. */
+function latencyMaterialKey(latency: MixerLatencyInfo | null | undefined): string {
+	return JSON.stringify(latency ?? null, (_key, value: unknown) =>
+		typeof value === 'number' ? Math.round(value) : value,
+	);
+}
+
+/**
+ * Bank memo (settings がたつき fix): the settings tab and the
+ * call panel both re-render around the bank on slow polls, and
+ * the bank used to re-render every strip with them because
+ * `levels`/`latency`/source arrays arrived as fresh identities.
+ * Live meters never depended on these props (push feed +
+ * transform draw), so identity is material: profile/onEdit by
+ * reference, levels at displayed 0.5 dB resolution, latency and
+ * warning sources by content. Internal bank state (selection,
+ * catalog, enumeration) still re-renders normally.
+ */
+function mixerStripBankPropsEqual<P extends MixerProfileLike>(
+	prev: MixerStripBankProps<P>,
+	next: MixerStripBankProps<P>,
+): boolean {
+	return (
+		prev.popoverSurface === next.popoverSurface &&
+		prev.profile === next.profile &&
+		prev.onEdit === next.onEdit &&
+		prev.engineRunning === next.engineRunning &&
+		prev.fillHeight === next.fillHeight &&
+		mixerLevelsMaterialKey(prev.levels) === mixerLevelsMaterialKey(next.levels) &&
+		(prev.silenceSources ?? []).join(',') === (next.silenceSources ?? []).join(',') &&
+		(prev.captureStallSources ?? []).join(',') === (next.captureStallSources ?? []).join(',') &&
+		latencyMaterialKey(prev.latency) === latencyMaterialKey(next.latency)
+	);
+}
+
+export const MixerStripBank = memo(MixerStripBankInner, mixerStripBankPropsEqual) as typeof MixerStripBankInner;
