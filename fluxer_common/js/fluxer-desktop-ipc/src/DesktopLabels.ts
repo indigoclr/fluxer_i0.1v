@@ -17,6 +17,45 @@
  */
 export const STEREO_BUS_DISPLAY_NAME = 'Bus1';
 
+/**
+ * Display names of the four insert plug-ins (eq / gate /
+ * compressor / gain). Single source of truth for the notation:
+ * insert picker, slot face, editor, settings, search and
+ * backend log / diagnostic / error text all reference these
+ * values, with no prefix. The native engine mirrors them in
+ * config.rs (BUILTIN_PLUGIN_DISPLAY_NAMES /
+ * builtin_plugin_display_name; it cannot import TS, so the
+ * literals are mirrored there and the two must move together).
+ * Internal ids / saved builtinKind values are unchanged, and a
+ * saved slot name is preserved in the profile; only the
+ * displayed name is unified to these values.
+ * Key order is the insert-picker order.
+ */
+export const BUILTIN_PLUGIN_DISPLAY_NAMES = {
+	gate: 'iGATE',
+	eq: 'iEQ',
+	compressor: 'iCOMP',
+	gain: 'iLIMIT',
+} as const;
+
+export type BuiltinPluginDisplayKind = keyof typeof BUILTIN_PLUGIN_DISPLAY_NAMES;
+
+/** All four names as one label, e.g. for settings / error text. */
+export const BUILTIN_PLUGIN_DISPLAY_NAMES_LABEL = (
+	['eq', 'gate', 'compressor', 'gain'] as const
+)
+	.map((kind) => BUILTIN_PLUGIN_DISPLAY_NAMES[kind])
+	.join('／');
+
+/** Unified display name for a saved builtinKind, if it is one. */
+export function builtinPluginDisplayName(
+	kind: string | null | undefined,
+): string | undefined {
+	return kind != null && kind in BUILTIN_PLUGIN_DISPLAY_NAMES
+		? BUILTIN_PLUGIN_DISPLAY_NAMES[kind as BuiltinPluginDisplayKind]
+		: undefined;
+}
+
 export function formatReleaseChannelLabel(value: string): string {
 	const normalized = value.trim().toLowerCase();
 	return normalized.charAt(0).toUpperCase() + normalized.slice(1);
