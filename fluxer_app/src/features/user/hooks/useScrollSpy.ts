@@ -1,5 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+import {
+	isSettingsElementVisiblyRendered,
+	isSettingsSectionExpanded,
+	isSettingsSectionInScrollView,
+	SETTINGS_SECTION_REACH_DEADLINE_MS,
+} from '@app/features/app/components/dialogs/components/SettingsSectionReach';
 import {useCallback, useEffect, useRef, useState} from 'react';
 
 export interface UseScrollSpyOptions {
@@ -25,17 +31,62 @@ interface SectionThreshold {
 interface PinnedSection {
 	id: string;
 	expectedScrollTop: number;
+	pinnedAtMs: number;
+}
+
+/** A pin is navigation evidence, not a permanent scroll
+ * lock: layout shifts minutes later (plugin lists loading,
+ * accordion expansion) re-anchored the container back to a
+ * section the user had long left, because the pin never
+ * expired. It lives at most one reach deadline. */
+export function isScrollSpyPinExpired(pinnedAtMs: number, nowMs: number): boolean {
+	return (
+		!Number.isFinite(pinnedAtMs) ||
+		!Number.isFinite(nowMs) ||
+		nowMs < pinnedAtMs ||
+		nowMs - pinnedAtMs > SETTINGS_SECTION_REACH_DEADLINE_MS
+	);
 }
 
 const SCROLL_EPSILON = 2;
 const SCROLL_OFFSET = 24;
 
 function getSectionElement(container: HTMLElement, id: string): HTMLElement | null {
-	const element = document.getElementById(id);
-	if (!(element instanceof HTMLElement) || !container.contains(element)) {
-		return null;
+	// Scan inside the container: document.getElementById
+	// returns the first duplicate in the document, so a copy
+	// mounted outside (search results, a hidden tab) shadowed
+	// the visible section and scroll/reach proof failed
+	// although the section was on screen. Within the
+	// container, prefer a visibly rendered copy over a
+	// hidden duplicate (retained pane, collapsed result tab):
+	// scrolling to the hidden copy's position landed nowhere
+	// while the reach proof read the visible copy.
+	let first: HTMLElement | null = null;
+	let firstRendered: HTMLElement | null = null;
+	let firstExpanded: HTMLElement | null = null;
+	for (const candidate of container.querySelectorAll('[id]')) {
+		if (candidate.id !== id || !(candidate instanceof HTMLElement)) continue;
+		if (first == null) first = candidate;
+		// Prefer the expanded copy: scrolling to a rendered but
+		// collapsed duplicate landed on its heading while the
+		// reach proof read the expanded copy elsewhere in the
+		// container, so the intent expired below the fold.
+		// Among expanded copies prefer one already landed in
+		// its scroll viewport: the first expanded copy can be
+		// the occluded retained pane, and scrolling/pinning
+		// to it fought the visible duplicate's proof.
+		if (isSettingsSectionExpanded(candidate, id)) {
+			if (isSettingsSectionInScrollView(candidate)) return candidate;
+			if (firstExpanded == null) firstExpanded = candidate;
+			continue;
+		}
+		if (firstRendered == null && isSettingsElementVisiblyRendered(candidate)) {
+			// Rects alone preferred a visibility:hidden /
+			// opacity:0 retained copy over a later visible one.
+			firstRendered = candidate;
+		}
 	}
-	return element;
+	return firstExpanded ?? firstRendered ?? first;
 }
 
 function getMaxScrollTop(container: HTMLElement): number {
@@ -118,7 +169,9 @@ export function useScrollSpy({sectionIds, container}: UseScrollSpyOptions): UseS
 			const scrollTop = container.scrollTop;
 			const pinned = pinnedRef.current;
 			if (pinned) {
-				if (Math.abs(scrollTop - pinned.expectedScrollTop) <= SCROLL_EPSILON) {
+				if (isScrollSpyPinExpired(pinned.pinnedAtMs, Date.now())) {
+					pinnedRef.current = null;
+				} else if (Math.abs(scrollTop - pinned.expectedScrollTop) <= SCROLL_EPSILON) {
 					setActiveSectionId(pinned.id);
 					return;
 				}
@@ -140,6 +193,10 @@ export function useScrollSpy({sectionIds, container}: UseScrollSpyOptions): UseS
 		const reanchorPinnedSection = () => {
 			const pinned = pinnedRef.current;
 			if (!pinned) {
+				return;
+			}
+			if (isScrollSpyPinExpired(pinned.pinnedAtMs, Date.now())) {
+				pinnedRef.current = null;
 				return;
 			}
 			const top = sectionTopsRef.current.get(pinned.id);
@@ -227,7 +284,7 @@ export function useScrollSpy({sectionIds, container}: UseScrollSpyOptions): UseS
 			const elementRect = element.getBoundingClientRect();
 			const top = container.scrollTop + (elementRect.top - containerRect.top);
 			const target = clampScrollTop(top - SCROLL_OFFSET, getMaxScrollTop(container));
-			pinnedRef.current = {id: sectionId, expectedScrollTop: target};
+			pinnedRef.current = {id: sectionId, expectedScrollTop: target, pinnedAtMs: Date.now()};
 			container.scrollTo({top: target, behavior: 'auto'});
 			setActiveSectionId(sectionId);
 			return true;
