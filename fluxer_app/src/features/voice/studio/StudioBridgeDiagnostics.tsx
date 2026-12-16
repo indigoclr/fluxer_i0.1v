@@ -389,7 +389,13 @@ export function StudioBridgeDiagnostics(): React.ReactElement {
 			pcmFrames: 0,
 		} as const);
 	return (
-		<p data-flx="voice.studio-bridge-diagnostics" style={{whiteSpace: 'pre-line'}}>
+		<p
+			data-flx="voice.studio-bridge-diagnostics"
+			// 4 Hz counter text inside the settings scroller: contained
+			// with tabular digits so tick updates cannot reflow the
+			// sections around it at tick rate (がたつき).
+			style={{whiteSpace: 'pre-line', contain: 'layout paint', fontVariantNumeric: 'tabular-nums', minWidth: 0}}
+		>
 			{formatStudioBridgeDiagnostics(voice, share, {
 				reconcileCounters: safeRead(getStudioBridgeReconcileCounters),
 				activationCounters: safeRead(getStudioMasterActivationCounters),
