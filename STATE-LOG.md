@@ -1,0 +1,1476 @@
+# Fluxer 状態ログ（単一記録）
+
+2026-12-16 13:20 JST 質問裁定により、要件書・仕様書 §0.5「現在の状態」ログをここへ移管した。状態ログは工程記録であり、両書には参照のみ残す。§0.5の確定構成・門・実機受入順序は両書に残る。移管範囲は移管時点の「現在の状態」全文（1,448行）で、内容は削除していない。以後の状態追記はここへ行い、現行HEAD・最新成功・監査判定・実機門の要約は工程表と両書の参照行で示す。
+
+- Windows CI診断回収修正（対象HEAD `03567c6f` に対する未コミット修正、
+  未ビルド・実機未検証）: Windows 2026.1216.51（run 49717398942）は
+  x64成功（337,938,641 bytes）、arm64はSandboxed launch proofで失敗し
+  同一系統3回目となった。breadcrumb（872 bytes）・diagnostic
+  （633 bytes）・stdout（8,950 bytes）は実在したが中身がCIログへ
+  出ず停止段階を名指しできなかった。三回詰まり裁定（2026-12-16
+  13:43 JST、質問）により診断回収をartifact化した。両workflowは
+  証明ステップ後に `if: always()` で回収し、attempt-manifest
+  （実行コマンド・開始終了時刻・終了コード・runner arch）と
+  breadcrumb／diagnostic／stdout／stderr／proof／dataログを
+  ワークスペース配下へ集め、絶対パス・バイト数・中身をCIログと
+  ジョブサマリ（UTF8、約900KB上限）へ二重出力し、
+  `if-no-files-found: error`・隠しファイル明示で診断artifactを
+  アップロードする。artifact自体が空・欠落なら停止段階は
+  「回収ステップ」と名指しする。主原因はPowerShell関数内の素
+  Get-Contentが戻り値へ吸われ中身がログへ出なかったことで、
+  Test-StartupProofの素Get-Contentも戻り値配列化による証明合否
+  汚染があり得たため、表示は全てWrite-Host（Get-Content
+  -LiteralPath -Raw -Encoding UTF8）へ統一し、pwsh fixture回帰
+  （proof存在＋不一致で単一真偽・必ず失敗、表示到達）を追加した。
+  証明定義緩和なし、arm64未証明の
+  間は診断ビルドのみ。次は対応表付き再監査（診断ビルド1回可の
+  判定）→診断ビルドで停止段階名指し。実機全門未了。
+
+### 現在の状態（2026-12-16）
+
+- **現行HEADの正はこの1行だけである: 対象HEAD `b841aeeb` に対する
+  未コミット修正まで。Windows最新ビルド2026.1216.40（x64、
+  337,683,793 bytes、HEAD `7bc707de`）成功、Linux最新ビルド
+  2026.1216.40（332,986,507 bytes、HEAD `09e6eea1`）成功・CIスモーク証明通過、
+  Windows共通影響・監査中高修正は未ビルド、実機全門未了。本文書の他の
+  HEAD記載は履歴・監査対象であり現行HEADではない。**
+
+- Windows CI失敗修正（対象HEAD `b841aeeb` に対する未コミット修正、
+  未ビルド・実機未検証）: Windows 2026.1216.50（run 49713835722）は
+  x64成功（337,934,999 bytes）、arm64はSandboxed launch proofで
+  失敗し、診断ファイル・main.log・stdout/stderrはいずれも中身が
+  無かった（同一系統2回目）。監査有限クリア条件に従い最速
+  breadcrumbを実装した。LaunchEntryはBootstrap import前に
+  `FLUXER_STARTUP_PROOF_FILE` を直接読み、証明ファイル隣へ
+  entry／bootstrap-imported／storage-configured／app-ready／
+  windowReady／rendererConfirmed／proofRenderer／expiredの各段階を
+  同期追記する（getAppMetrics・logger・portable設定に非依存、
+  書込エラーはfd 2へ同期出力）。StartupProofの診断はmetrics取得を
+  別tryとし、例外でもmetricsError付きで診断を残し、書込失敗も
+  fd 2へ出す。両workflowは失敗時にproof／diagnostic／.tmp／
+  breadcrumbの有無・Length・LastWriteTime・生内容とroot一覧を
+  CIログへ表示する。証明定義は緩和しない。次ビルドで停止段階を
+  名指しして根本修正する。実機全門未了で、ビルド成功・テスト緑を
+  実機保証と書かない。HEAD表記は§0.5「現在の状態」冒頭の1行を正とする。
+
+- Windows CI失敗修正（対象HEAD `27e0e09b` に対する未コミット修正、
+  未ビルド・実機未検証）: Windows 2026.1216.49（run 49710215273）は
+  x64全ステップ通過（artifact 337,935,199 bytes、起動証明含む）、
+  arm64はSandboxed launch proofで失敗した（90秒生存、proof未生成、
+  stdout/stderr空）。静的調査ではarm64固有原因を特定できず、
+  監査有限クリア条件1（診断到達）を実装した。StartupProofは
+  arm時と各ホップ遷移時にproofファイル隣へ診断ファイル
+  （`.diagnostic.json`、hops・missingHops・metrics・platform/arch・
+  経過時間）を書き、windowReady／rendererConfirmed未成立でも
+  60秒期限でexpired診断を残す（証明自体は止めず、遅い起動でも
+  後から証明が成立し得る）。診断は証明ではなく、検証器は
+  proofファイルのみ読む。両workflowは失敗時に診断ファイルと
+  `data/` 配下アプリログ末尾をCIログへ表示する。次ビルドで
+  止まったホップを名指しして根本修正する。証明定義は緩和しない。
+  実機全門未了で、ビルド成功・テスト緑を実機保証と書かない。
+  HEAD表記は§0.5「現在の状態」冒頭の1行を正とする。
+
+- Windows CI失敗修正（対象HEAD `0db3407e` に対する未コミット修正、
+  未ビルド・実機未検証）: Windows 2026.1216.48は両archとも
+  Build unpacked appを通過し、Package portable ZIPで
+  `RendererSourceShaMismatchError`（renderer刻印
+  `37871899914e73d02f71994207c364d57fcf0b2b` に対し期待値
+  証明済みbranch tip `34cc4c43fe4f058d34a6b11a967edc49c1b50158`）
+  で失敗した。原因は `workflow_dispatch` の `GITHUB_SHA` が
+  チェックアウトした `inputs.sha` ではなくworkflowのある
+  mainブランチのコミットを指し、renderer刻印・証明アンカーが
+  それを優先していたこと。sourceShaアンカーは明示
+  `SOURCE_SHA`／`FLUXER_SOURCE_SHA`、無ければチェックアウトの
+  HEADとし、`GITHUB_SHA` はアンカーに使わない（build-desktop／
+  build／rspack刻印／package-portable／release-check共通）。
+  両workflowのビルド段は証明済みbranch tipを `SOURCE_SHA`
+  として渡し、package側 `--source-sha` と同一SHAを刻印する。
+  不一致は今後も名前付き失敗とし、証明を弱めない。
+  実機全門未了で、テスト緑を実機保証と書かない。HEAD表記は
+  §0.5「現在の状態」冒頭の1行を正とする。
+
+- Windows CI失敗修正（対象HEAD `1de7f988` に対する未コミット修正、
+  未ビルド・実機未検証）: Windows 2026.1216.47は両archとも
+  Build unpacked appで、shell import閉包証明が
+  `dist/engine/AccountEngine.cjs` の `node:assert` importを
+  app.asar node_modulesに無い外部依存として拒否して失敗した。
+  原因は `module.builtinModules` が大半のbuiltinを裸表記
+  （`assert`、`fs/promises`）で列挙し `node:` 形式を含まないため、
+  `node:` 接頭辞付きspecifierがbuiltin判定を外れること。
+  shell import閉包証明は、`node:` 接頭辞付きは接頭辞あり・なし
+  どちらの表記が `builtinModules` にあってもbuiltinとし
+  （`node:sqlite` 等の接頭辞必須builtin含む）、裸specifierは
+  裸表記で列挙された場合だけbuiltinとすること
+  （`fs/not-a-builtin`、`node:not-a-builtin`、裸の `test` は
+  従来どおり欠落外部依存として拒否し、証明を弱めない）。
+  実機全門未了で、テスト緑を実機保証と書かない。HEAD表記は
+  §0.5「現在の状態」冒頭の1行を正とする。
+
+- Windows CI失敗修正（対象HEAD `2a45a5f4` に対する未コミット修正、
+  未ビルド・実機未検証）: Windows 2026.1216.46は両archとも
+  renderer証明と`build.mjs`通過後に
+  `[package:dir] electron-builder is not installed`で失敗した。
+  原因はpnpmレイアウトではなく、electron-builder
+  27.0.0-alpha.8の`package.json` `exports`が`.`と`./internal`
+  だけを公開し`./package.json`を含まないため、
+  `require.resolve('electron-builder/package.json')`が正しい
+  インストールでも`ERR_PACKAGE_PATH_NOT_EXPORTED`になること。
+  `package:dir`は`cli.js`自体を、pnpmがリンクする
+  `fluxer_desktop/node_modules/electron-builder/cli.js`
+  （Windowsではjunction）から解決し、無ければ公開main entry
+  （`dist/index.js`）の解決先パッケージルートから辿り、
+  どちらも無ければ探したパスを名指しして失敗すること。
+  Windows `.cmd`シム回避（Nodeで`cli.js`を直接起動）は維持する。
+  実機全門未了で、テスト緑を実機保証と書かない。HEAD表記は
+  §0.5「現在の状態」冒頭の1行を正とする。
+
+- Windows CI失敗2系統修正（対象HEAD `6a64ad7c` に対する未コミット修正、
+  未ビルド・実機未検証）: Windows 2026.1216.45の実dist renderer証明は
+  通過した（2664 files、2663 sha256-verified assets、digest
+  `850a00dedbeb`）。x64のBuild unpacked app失敗は、`package:dir`も
+  workflowもstudio-engineをビルドせずbeforePack証明だけが
+  `dist-bin/studio-engine.exe`を要求する配線欠落であり、
+  `package:dir`はelectron-builder実行前に、パッケージ対象
+  platform/archから導出したRust target（Windows
+  x64=`x86_64-pc-windows-msvc`、Windows
+  arm64=`aarch64-pc-windows-msvc`、Linux
+  x64=`x86_64-unknown-linux-gnu`等）を明示してstudio-engineを
+  ビルドし、検証付きで`native/studio-engine/dist-bin/`へ配置しなければ
+  ならず、エンジン欠落・arch不一致のままパッケージを通してはならない
+  （CI・ローカル共通の順序とし、beforePack/afterPackのarch一致証明は
+  維持する）。arm64のJS unit tests失敗2件は実装欠陥ではなくテストの
+  順序前提であり、gate ack証明のテストはready到達を証明とみなさず、
+  対象routeのack到着を待ってから不一致・終了時の破棄を検証し、
+  エンジン終了は壁時計ではなく証明確立後の決定的トリガーで起こすこと
+  （遅いランナーでも順序が崩れないこと）。実機全門未了で、テスト緑を
+  実機保証と書かない。HEAD表記は§0.5「現在の状態」冒頭の1行を正とする。
+
+- Windows CIテスト失敗修正（対象HEAD `2fd34d3e` に対する未コミット修正、
+  未ビルド・実機未検証）: Windows 2026.1216.43のJS unit tests失敗30件は
+  テストfixtureの移植性が原因で、偽エンジンはWindowsでは`.cmd`ラッパー
+  経由で同じNodeスクリプトを起動し（POSIXは実行可能スクリプトのまま）、
+  エンジンspawnは明示上書きの`.cmd`／`.bat`だけshell経由とし配布
+  `studio-engine.exe`は直接起動のままである。package-verifyの
+  ディレクトリexec bit検証はUnix modeを記録するホストでのみ行い
+  （win32ホストでは検証器自体がskipする小項目だけを分岐）、ZIPの
+  exec bit検証はfixtureがUnix modeとcreator hostを明示記録して
+  全ホストで維持する。実機全門未了で、テスト緑を実機保証と書かない。
+  HEAD表記は§0.5「現在の状態」冒頭の1行を正とする。
+
+- Windows CI失敗2件修正（対象HEAD `e5c573fc` に対する未コミット修正、
+  未ビルド・実機未検証）: Windows 2026.1216.44のx64テスト失敗
+  （slow plug-in loadがeditor-creation deadlineを消費）は、作成期限の
+  起点が「作成開始（editor-opening）」である仕様に対し、要求送信時の
+  バックストップが作成予算だけで武装され、エンジンspawn遅延で
+  plugin-loading信号が届く前に満了していたことが原因である。
+  バックストップ予算は起動期限＋作成期限とし、editor-openingで
+  作成予算だけに再武装、読込中は読込側期限が所有する形へ戻す。
+  arm64のBuild unpacked app失敗は、desktop renderer生成が
+  browserconfig.xml／manifest.jsonへshellプレースホルダ
+  `{{STATIC_CDN_ENDPOINT}}` を出していたためshared-renderer証明が
+  実distを拒否したもので、生成側でdesktopはプレースホルダでなく
+  ローカル`/web/...`参照を出す（web/は証明ツリー内に同梱・掲載済みで、
+  実行時書き換え結果と同一）。証明側の外部参照・プレースホルダ拒否は
+  弱めず、browserconfig形状fixture（ローカル通過、
+  プレースホルダ／外部／欠落拒否）で固定する。
+  実機全門未了で、テスト緑を実機保証と書かない。
+  HEAD表記は§0.5「現在の状態」冒頭の1行を正とする。
+
+- 監査中高6系統の核心修正（対象HEAD `a2819456` に対する未コミット修正、
+  未ビルド・実機未検証、監査クリア条件の有限化1〜6に対応）:
+  1. unproven停止はグラフ評価前にoverlap-unproven＋実効would-sound
+  （グラフ計画と同一判定: solo／故障・読込silent／Bus下流／合算ゲイン／
+  capture実働）で追加入力を除外し、証明回復で自動復帰する。停止／解除は
+  名前付き状態＋カウンタで診断・ミキサーへ到達し、両direct tupleは
+  `unproven / both-direct-tracks-live` として受理してPCM proven gateで
+  停止を継続する（Masterのみ253継続）。
+  2. 画面共有抑止報告は静的import単一所有者がpublish前に抑止意図を送り、
+  mainリース（窓束縛・main seq・失効）→engine適用ack＋full echo
+  （liveSharing／screenShareAudioDirect／identity／main seq）を期限付きで
+  受けてからpublishする。満了・不一致は名前付き失敗＋カウンタでpublishを
+  保留し、開始／停止／復元／内部故障／窓破棄はfinallyへ集約、定期再報告で
+  リースを更新する。
+  3. retiringはmic／追加入力も旧join証明まで置換spawnを抑止して名前付き
+  無送信とし、reap後に自動spawnする（生マイク迂回なし）。captureイベントは
+  世代刻印し旧世代破棄を計数、episode／満了／回復・source・count・reaped・
+  pending ageはbridgeState・診断・ミキサー警告へ到達する。
+  4. 設定診断はMaster／共有PCM・rate／jitter／gap・worklet・sender実数、
+  gate ack全カウンタ＋最終ack年齢＋lastError＋lastMismatchReason、
+  合流／stop総数、不完全報告破棄を表示し、欠落は「不明」で測定0と区別する。
+  5. 未評価期限のwantedはmain単一スナップショット（三条件・世代・seq・
+  単調受信時刻）で、fallback定義を持たない。輸送`audioShareWanted`は
+  mainスナップショットで上書きし（unknownはfail-closedでfalse、
+  `audioShareWantedState`でmeasured idleと区別）、rendererは
+  stateだけを消費する。placeholderも同一定義で作り、suppression
+  nullでもepisode・カウンタ・wantedを輸送する（報告年齢は未測定）。
+  初期unknown／報告なし／wanted不明にも名前付き期限＋カウンタを持ち、
+  明示idleは鮮度切れでも警告・チップを出さない。鮮度は単調時計で
+  判定し、seqは世代を跨いでも単調順序で旧seqを棄却する。
+  6. shared-rendererはmodule-map生成を全asset＋index／versionへ拡大し、
+  build.sourceShaを刻印する（desktop productionで欠落は名前付き失敗）。
+  3実装の1回検証で全ファイル掲載＋hash・集合一致・index hash・sourceSha
+  完全一致・meta完全一致＋単一化・link／CSS参照掲載・カウンタ関係を示し、
+  prune欠落は許可リスト内のみ許容する。
+  母集団は前回中高6系統＋対応表の行に固定し、同系統の新規箇所は
+  次回候補へ回す。監査通過前ビルド禁止は維持する。
+
+- 監査中高修正（診断到達／未評価期限到達、対象HEAD `9c88a6a7` に対する未コミット修正、未ビルド・実機未検証）: 診断到達は決定可能なcalc四則（inset・mask-size・filter opacity/brightness/contrast含む）を評価し、箱の外に全体が位置するpolygon・rect/xywh（round付き含む）・circle/ellipse、legacy clipのauto辺で空になる軸、maskのnone層・層別mask-modeリスト（luminance, luminance）・oklch/oklab/lab/lch/colorの全透明/全黒stopを可視とせず、到達カウンタ（意図／到達／満了／上書き）と試行数で証拠を出す。未評価期限は世代変更時にmainアンカーが古ければ連続上限（2×期限）の起点も戻して次世代churnで時間を回復させず、episodeを開始しない部分タプル／wanted不明経路でもmainのepisode・満了カウンタを丸ごと採用し（満了のみでepisode 0と読ませない）、保持pendingの継続が期限を超えていればexpiredフラグ前でもチップ・警告・診断で`proof-not-evaluated-timeout`と名指しする。実機全門未了で、ビルド成功・テスト緑を実機保証と書かない。HEAD表記は§0.5「現在の状態」冒頭の1行を正とする。
+
+- 監査中高修正（抑止報告／unproven停止／retiring世代、対象HEAD `9c88a6a7` に対する未コミット修正、未ビルド・実機未検証）: 抑止報告のepisode前進財源は遷移カウンタのみとし（blocked／resumed増分、stale満了と証明世代前進は各2倍まで、not-evaluated／proof-staleからの初回Proven入場1回分）、同一verdict再評価と破棄verdict churnではepisode跳躍を賄えず、抑止episodeのstarted／released増分には抑止世代前進を必須として、違反は全体破棄＋保持Proven即時降格とする。retiring pending age（最古／共有）はreaped join増分なしに若返らず、単調時計アンカー固定で緩やかな若返りも蓄積させず、reaped後は次点pendingへ再アンカーする。Discord共有backlog排水の残量は測定値を記録し、leave／destroyedで排水ハンドルを落とす前に破棄／共有カウンタへ精算し、残量読取手段が無い排水を証明済み空とみなさない。Masterのみ253継続、TotalMix経路不変、減衰再送なし、証明不能は停止＋理由明示。実機全門未了で、ビルド成功・テスト緑を実機保証と書かない。HEAD表記は§0.5「現在の状態」冒頭の1行を正とする。
+
+- 監査中高修正（shared-renderer証明、対象HEAD `9c88a6a7` に対する未コミット修正、未ビルド・実機未検証）: shared-renderer証明は掲載済みextra HTMLだけでなくSVG/XML/XSLT文書自身の参照閉包も証明し、文書内のimage/script href・style参照・xml-stylesheet処理命令・XSLT document()の外部／欠落参照を拒否して相対参照は文書自身のディレクトリで解決しlinked資産として数える。xml-stylesheet／document()で到達するSVG/XML/XSLTはmodule-map掲載＋sha256一致を必須とし、splashのSVG/XML/XSLT文書にも同じPI／document()検査を適用してsplash参照カウンタへ数える。SVG image要素のdata:SVGは画像文脈としてinertとし、共有ヘルパー3実装（build／build-desktop／package-verify）のバイト一致を維持する。実機全門未了で、ビルド成功・テスト緑を実機保証と書かない。HEAD表記は§0.5「現在の状態」冒頭の1行を正とする。
+
+- 監査中高修正（診断到達／未評価期限到達／抑止報告／unproven停止／shared-renderer／retiring世代、対象HEAD `7f2d7126` に対する未コミット修正、未ビルド・実機未検証）: 診断到達はmask-sizeをレイヤー単位で判定し（片層ゼロは可視、.0/calc(0)全層ゼロは不可視）legacy clip空rectを可視とせず、settled結果・試行数は上限付き履歴で後続intent settle後も敗北表面へ届き、アンカー前の到達claimは満了計上・検索の窓内時計後退は元期限で再開し、ミキサーengine-statusポーリング所有はパネルunmountを跨いで単一ownerがカウンタ・snapshot・in-flightを保持する。未評価期限はmain満了カウンタを回復/inner-staleレポートで採用する際に計上済みとして二重計上せず、明示idleは時計後退後もローカル有効化フォールバックに勝ち、コード欠落＋shareableの部分タプルはmain・rendererとも時計を保持して開始せず、mainのnull観測は順序トークンを進めない。抑止報告は、proofStops＋live captureが成功spawn数を超える・stale満了が評価回数を超える矛盾タプル、code／世代／遷移カウンタ不変のまま再評価だけで進むepisode跳躍、stoppingからspawn試行増分なしのdirectLive復帰、diagnostics間でreaped join増分を超えるproofStops増分、同一seqでretiring証拠だけ差し替えた報告を受理せず全体破棄＋保持Proven即時降格とし、Discord共有backlogの共有フラグは証明済み空排水かfresh resource置換でのみ消去する。shared-renderer証明は、data:SVGを画像文脈でのみinertとし、form/button/input formaction・SMIL付け替え・param経由を含むdocument文脈の未掲載SVG/XML、掲載済みextra HTMLとsplash extra文書自身の参照、param codebase/filenameとSMILイベントハンドラ付け替えを拒否し、shell import閉包は全distスクリプトからコメント前置・import.meta.resolveを含め収集してbare exports/main/subpath・#imports・相対ディレクトリmainの実ターゲット（unpacked実在・integrity含む）まで解決し、拡張子なしバイナリhelperのexec bitをdir/ZIPで証明する。Masterのみ253継続、TotalMix経路不変、減衰再送なし。実機全門未了で、ビルド成功・テスト緑を実機保証と書かない。HEAD表記は§0.5「現在の状態」冒頭の1行を正とする。
+
+- 監査中高修正（診断到達／未評価期限到達／抑止報告／unproven停止／shared-renderer／retiring世代、対象HEAD `2c4ef4bb` に対する未コミット修正、未ビルド・実機未検証）: 診断到達は小数ゼロ・単純calcの退化clip形状、brightness(0)/contrast(0)/opacity(.0)のfilter、全透明HSL maskを可視とせずmaskはレイヤー単位で判定し、claim敗北表面もsettled結果と試行数を取得でき、無スコープ放棄・検索clearは別表面の新intentを殺さず、診断read期限カウンタはunmount後も永続ownerへ計上され、ミキサーengine-statusポーリング所有は表示切替で分裂しない。未評価期限は評価済みidleもexplicit idleを記録し部分タプルでidleガードを回避できず、main満了カウンタの初出・回復レポート採用で二重計上も喪失もせず、内側staleレポートはepisodeを終了/再開できず、main trackerは順序外観測を無視しnot-evaluated＋測定age矛盾をblockedとして終える。抑止報告は評価カウンタ不変のままproof ageが若返る鮮度捏造、遷移カウンタ無しのepisode跳躍、proofStopsがreapedを超えるretiring証拠捏造を受理せず全体破棄＋保持Proven即時降格とする。shared-renderer証明はSVG script/style内foreign template、SMIL srcset/imagesrcset/ping/srcdoc retarget、applet URL属性を検査し、shell import閉包はbare external・行コメント・非Nodeスキームまで含め、ZIP extra fieldは許可リスト外を拒否しversion-needed local/central一致を必須とし、実行ファイルのexec bitとパッケージ内symlink解決を証明しrelease-checkはchmodで起動不能を隠さない。Masterのみ253継続、TotalMix経路不変、減衰再送なし。実機全門未了で、ビルド成功・テスト緑を実機保証と書かない。HEAD表記は§0.5「現在の状態」冒頭の1行を正とする。
+
+- 監査中高修正（診断到達／未評価期限到達／抑止報告／unproven停止／shared-renderer／retiring世代、対象HEAD `6577763a` に対する未コミット修正、未ビルド・実機未検証）: 診断到達は面積0 polygon・半径0 ellipse・全透明/全黒mask等の退化paintと、クリップ祖先で消えた領域のヒットを可視とせず、遮蔽された保持コピーより着地済み重複コピーを優先し、表面マウントだけでは他表面のpending/検索意図をsettleせず、期限延長は他表面タイマーの旧snapshot満了に敗北せず、settled済みpendingは検索着地を待たせない。未評価期限は明示idle直後のローカル有効化フォールバック再開始でリセットせず、保持staleスナップショットの初回観測でも名前付き満了とカウンタへ到達し、矛盾タプル（判定欠落＋shareable、測定年齢付きnot-evaluated）で期限をリセット/延長しない。抑止報告は遷移カウンタ関係（code変更・blocked/resumed/stale/unproven入場・capture出現・spawn失敗/停止の増分整合）とretiring診断タプル整合を満たす場合のみ受理し、違反・後退は全体破棄＋保持中Proven即時降格とする。unproven停止は送信停止後・拒否された共有フレームも共有破棄カウンタへ計上し、Discord resource再構築失敗時に旧handle・共有フラグ・dirty印を保持する。shared-renderer証明はSVG script/style子マークアップとentityデコード後CSSを検査し、CSS `attr(type(<image>))` を拒否しつつimage-set/cross-fadeのtype文字列と@namespace URIを誤拒否せず、ZIP Unicode Path extra・disk-start・未対応flagの名前差し替えを拒否し、release-checkは証明したパッケージ全体をstageして証明済み実行ファイルと同一相対パスを起動し旧ログで起動証明を満たさない。retiring世代のreaped/pending証拠は後退させず診断・bridgeへ到達する。Masterのみ253継続、TotalMix経路不変、減衰再送なし。実機全門未了で、ビルド成功・テスト緑を実機保証と書かない。HEAD表記は§0.5「現在の状態」冒頭の1行を正とする。
+
+- 監査中高修正（unproven停止／retiring世代、対象HEAD `05900626` に対する未コミット修正、未ビルド・実機未検証）: retiring captureの5秒超未証明停止は最古1件だけでなくsourceごとに名前付き失敗として報告し、回復は期限超過が全て解消した時だけ解除する。共有captureは停止完了まで代替を開始せず直接音声共有を止めたままである旨、mic／ミキサー入力は代替開始済みで旧スレッド終了のみ未確認である旨を区別して明示し、retiring数・reaped joinカウンタ・最古pending ageが証拠となる。captureイベントgateがpoisonしても停止要求とretiringイベント破棄はpanicせず継続する。Discordでは旧joinのplayerが遅れて出すerror／idleが後継送信を止めず（世代guard）、証明喪失flushのresource再構築失敗は例外を外へ漏らさず理由明示の送信停止とし、排水後の残量読取失敗も共有フラグと汚れたresource印を残して再開させない。Masterのみ253は継続しTotalMix経路は不変、減衰再送は行わない。実機全門未了で、ビルド成功・テスト緑を実機保証と書かない。HEAD表記は§0.5「現在の状態」冒頭の1行を正とする。
+
+- 監査中高修正（shared-renderer証明、対象HEAD `05900626` に対する未コミット修正、未ビルド・実機未検証）: shared-renderer証明は、HTML `<noscript>` をスクリプト有効時のraw textとして読み要素マークアップ入りnoscriptを拒否し（引用符内・入れ子raw要素内の `</noscript>` で早期終了して後続が実働する形を証明にしない）、template／integration point内を含む `<plaintext>` 以降をテキストとしてentry証明に使わず、`annotation-xml` のencodingは空白なし完全一致の場合だけintegration pointとする。CSSの `image-set()`／`cross-fade()` 内 `var()`・`attr()` 間接参照（varフォールバック文字列含む）と型付き `attr(... url)`、SMIL `animateColor`、`<object><param name="movie">` の読み込み参照、大文字Xの数値entityを検査する。splashは `index.css`／`symbol.svg` だけでなく `dist/splash` 下の全CSS／SVGの参照閉包とscript不在を証明し、shell import閉包はtemplate literal・ブロックコメント・`require.resolve`・`new URL(..., import.meta.url)` のchunk参照まで含める。ZIPは展開されないdirectory entry含め全entryのlocal headerとcentral recordの名前・flags・方式・サイズ一致を必須とし、mode typeは通常file／directory／symlinkで末尾スラッシュと一致させる。input→stage digestの除外は対象OSで実際に上書きするportable fileだけとし（win/macでLinux用fileを除外しない）、`data/.keep` symlinkは書込み前にリンク自体を除去する。共有ヘルパー3実装（build／build-desktop／package-verify）のバイト一致はテストで機械確認し、証明カウンタ（file／verified asset／entry／linked／CSS参照／shell file・import・splash参照／tree file・symlink・directory・byte／reconciled entry）とdigest接頭辞をbuild最終段・shared-assets・beforePack engine・input→stage→ZIP・afterPack・release-check結果の各段へ出す。実機全門未了で、ビルド成功・テスト緑を実機保証と書かない。HEAD表記は§0.5「現在の状態」冒頭の1行を正とする。
+
+- 監査中高修正（診断到達／未評価期限到達／抑止報告、対象HEAD `05900626` に対する未コミット修正、未ビルド・実機未検証）: 診断到達は退化clip-path（round付きinset・同一点polygon・空rect/xywh）、積算filter opacity、mask-size 0、contain:paintクリップ、大部分が遮蔽された着地を可視とせず、検索意図は終了後の同一一致集合で復活せず（満了は再表示・到達後の手動折りたたみと競合しない、新規セクションのみ上限内で再開）、死んだ世代の試行は計数もlast-seen更新もせず、他表面がclaimしたループは止まり、期限後の放棄・beginは上書きでなく満了カウンタへ到達し、非有限時刻はNaN期限を作らない。診断取得は所有世代トークンで遅延settleが後継所有を消さず、破棄カウンタは生存表面へ通知され、未来の最終試行時刻で取得が凍結しない。未評価期限はmain・rendererともwanted中の未知placeholder／判定欠落でもエピソードを開始して期限満了・カウンタへ到達し（判定欠落は名前付き未証明警告、満了は`proof-not-evaluated-timeout`）、同着時刻・順序不明スナップショットはエピソードを終了・再錨せず、負のmainカウンタは基準にせず、main満了判定は単調時計の実効時刻で行う。抑止報告は判定語と証拠（除外ID・経路・ピーク・direct状態）の明示矛盾、unwanted／評価0／理由付きProven、測定年齢付きnot-evaluatedを証明として表示せず設定行・ミキサーチップ・警告で同一にunproven／blockedへ降格し、指紋・material keyの除外IDはJSON符号化でカンマ入りIDの曖昧性を除く。実機全門未了で、ビルド成功・テスト緑を実機保証と書かない。HEAD表記は§0.5「現在の状態」冒頭の1行を正とする。
+
+- 監査中高修正（担当A、対象HEAD `c6272927` に対する未コミット修正、未ビルド・実機未検証）: 設定セクション到達は、展開済みコンテンツの可視性（不透明度積・clip-path・filter・content-visibility）に加え、スクロールコンテナ／ウィンドウとの読み取り可能な重なり、クリップ祖先（入れ子スクローラ・モーダルpane含む）、および他表面による遮蔽が無いことまでを証明とし、pending意図はタブ同一性（scope）込みで単一ownerが期限・試行・到達/満了/上書きカウンタを保持する。検索到達も共有ownerが保持し、アンマウントやマッチ集合churnで期限・カウンタをリセットせず、延長は錨+2×期限を上限とし、pending所有者がスクロールを握る間の着地待ちは同上限まで満了を保留する。未評価期限はmainとrendererの単一トラッカーが所有し、古い/順序逆転した表面スナップショットはエピソードを開始・終了・再錨せず、main満了カウンタの増加は即時に満了として表示され、wanted不明と非有限時刻は期限をリセットも無期限化もしない。実機全門未了で、ビルド成功・テスト緑を実機保証と書かない。HEAD表記は§0.5「現在の状態」冒頭の1行を正とする。
+
+- 監査中高修正（担当B、対象HEAD `c6272927` に対する未コミット修正、未ビルド・実機未検証）: 抑止・分離証明スナップショットは、proof codeとreasonの閉じた対応、proof-staleのage形状（未計測または期限超）、generation/episodeがreport seq以下であること、duplicate seqの全フィールド指紋一致、未来でないemission stamp、seq連続性（ギャップは破棄・降格・再同期し次連続報告で回復）を全て満たす場合にのみ受理し、鮮度は単調時計で測って壁時計ステップで証明を延長しない。破棄された診断報告はcapture age・stalledラッチ・retiring証拠を一切動かさず、retiring停止の最古pending ageとsourceは診断およびbridgeへ到達し、5秒超の未証明停止は名前付き失敗として報告され回復で解除される。Discordの証明喪失flushはstream backlogだけでなくplayer/encoder消費済みフレームを含むsend resource自体を破棄して再primeし、share含有backlogのtrim・排水はshare破棄として計上され、汚れたresourceは再開されない。Masterのみ253とTotalMix経路は不変であり、減衰再送は行わない。実機全門未了で、ビルド成功・テスト緑を実機保証と書かない。HEAD表記は§0.5「現在の状態」冒頭の1行を正とする。
+
+- 監査中高修正（担当C、対象HEAD `c6272927` に対する未コミット修正、未ビルド・実機未検証）: shared-renderer証明は、index.html をブラウザのトークナイザと同じ規則で読む：コメント・bogus comment・引用符内・doctype 内のマークアップ、script-data double-escaped 状態内の meta/entry、HTML空白でない文字で区切られたタグは証明にならず、HTML template 内容のみが完全 inert で、foreign content 内 template・SVG/MathML/noscript 内容は実働として全参照・ハンドラを検査し、integration point・breakout タグ・CDATA・self-closing の扱いもパーサに合わせる。CSS参照はコメントと文字列をトークンとして読み、文字列中のコメント開始で後続 url() を隠せず、文字列中の url() は読み込まれないものとして扱う。shell placeholder（CSP nonce・static-CDN・media）は shell が置換する形式以外（entity 符号化含む）を拒否し、SVG presentation 属性と SMIL retarget の url() も局所ファイルへ解決しなければならない。digest連鎖は renderer・shell・executable・engine・whole-tree の全てで beforePack→afterPack→input→stage→ZIP→release-check staged まで同一定義で突き合わせ、各段階が file/verified-asset/entry/linked/CSS参照・shell import/splash・tree file/symlink/byte counter と digest 接頭辞を記録する。実機全門未了で、ビルド成功・テスト緑を実機保証と書かない。HEAD表記は§0.5「現在の状態」冒頭の1行を正とする。
+
+- 監査中高修正（担当A、対象HEAD `811bfc2e` に対する未コミット修正、未ビルド・実機未検証）: 診断到達の証明は祖先opacityの積・全面clip-path・overflow hidden/clipラッパーのスリバー・窓外/横スリバーを可視とせず、スクロール先は展開済みコピーを優先する。pending意図は表面切替が期限を跨いでも元アンカーで再開して名前付き満了し、2倍期限超の放置・時刻ずれ・期限後の放棄/別セクション/検索クエリ変更は上書きでなく満了カウンタへ到達させ、絞り込みタイマーの遅延着地は到達でなく満了として数える。検索は一致集合が空のまま戻らなくても期限タイマーで満了し、旧クエリの警告を残さない。wanted中 `not-evaluated` は明示wanted=false（idle）がローカル有効化フォールバックに勝ち、shareable矛盾はpendingでなくエピソードを終え、mainのnull/不明コード下idleで時計を戻さず/事前満了させず、過去のmain満了数が次の満了計数を抑止せず（遅れて開いた表面の二重計数もしない）、証明スナップショット欠落中もミキサーチップが期限tickで `proof-not-evaluated-timeout` へ到達する。実機全門未了で、ビルド成功・テスト緑を実機保証と書かない。HEAD表記は§0.5「現在の状態」冒頭の1行を正とする。
+
+- 監査中高修正（担当B、対象HEAD `811bfc2e` に対する未コミット修正、未ビルド・実機未検証）: 抑止報告は32フィールド完全でも、未知の証明code、Proven／not-evaluatedに理由が乗る形、wantedでない／画面優先／抑止中の評価済みverdict（blocked含む）、verdictと理由・証拠の形の不一致（signal形のstructural、idsとdirect併存のunproven、停止中をdirect-in-forceとみなすsignal／structural）、証明喪失停止がspawn試行を超える・episodeがblocked+resumedに満たない・現在のblocked／proof-stale／unprovenが未計数のカウンタ関係違反を矛盾として全体破棄し、同一seqで内容が差し替わった報告とepisode前進なしの証明code変化はstale／不完全破棄計数のうえ保持中Provenを即時降格して鮮度内のbus2／252転送を続けず（同一内容の重複・旧seq再送は破棄計数のみ）、Masterのみ253は継続しTotalMix経路不変・減衰再送なし。unproven停止のDiscord共有混入backlogは共有フラグをアダプタ所有とし、player error／idle・サーバーミュート・切断／destroyed・送信証明失敗・再join時のstream再構築・leave／disconnect・gate閉／gate ack失敗・アプリ終了の全停止経路で共有カウンタへ排水計数し、未受理フレームでフラグを立てず、gate閉後に届いた共有フレームでも排水してフラグを残さない。停止要求済みエンジンプロセスは要求時点で証明を破棄し、そのPCM・抑止報告・gate ackを旧世代として破棄計数する。retiring captureのjoin証拠は実際に開始したスレッドだけをreaped／証明喪失停止カウンタへ数え、spawn失敗handleで停止証明を捏造せず、reapedカウンタはmain所有の累積としてエンジン再起動・stale診断報告で後退／消失させず、診断のcaptureフレーム・retiring数・停止pending年齢も受理済み報告からだけ更新する。実機全門未了で、ビルド成功・テスト緑を実機保証と書かない。HEAD表記は§0.5「現在の状態」冒頭の1行を正とする（対象HEAD正本は `811bfc2e`）。
+
+- 監査中高修正（担当A、対象HEAD `05db53c9` に対する未コミット修正、未ビルド・実機未検証）: 診断到達のpending意図はdesktop／mobile共通の単一所有者で世代・単一期限5秒・試行／到達／満了／上書きカウンタを保持し、表面切替（モバイル境界の再マウント）で期限・カウンタを再開せず、検索は一致集合が空へchurnしても同クエリの期限アンカーを保ち、pending所有中も着地を仮定せずビューポート内実在で証明し、後段到達で古い満了警告を消す。到達証明は横方向画面外・下端スリバー・画面外コンテナ・ほぼ透明な祖先を可視とせず、入れ子重複アコーディオンのトグル／コンテンツで偽陽性・偽陰性にしない。wanted中 `not-evaluated` の継続はmainが全受理報告で測る単一所有トラッカー（年齢・エピソード・満了カウンタを診断スナップショットへ載せる）とrendererトラッカーの二重所有で、表面未表示でも進み、遅れて開いた表面はmain年齢で既に満了として `proof-not-evaluated-timeout` をチップ・警告・診断へ出し、不明なwanted／世代欠落・世代churnで時計を戻さず連続上限2倍期限で必ず満了し、証明スナップショット欠落時も満了カウンタを届ける。idleは期限対象外。実機全門未了で、ビルド成功・テスト緑を実機保証と書かない。HEAD表記は§0.5「現在の状態」冒頭の1行を正とする。
+
+- 監査中高修正（担当B、対象HEAD `05db53c9` に対する未コミット修正、未ビルド・実機未検証）: 抑止報告は32フィールド完全でも、wantedでない／画面優先／抑止中のProven、評価回数0の評価済みverdict、spawn試行0のlive capture・証明喪失停止、世代／seq 0を矛盾として全体破棄し、seqが進みながら世代・episode・累積カウンタ・発信時刻が後退する報告はstale破棄計数のうえ保持中Provenを即時降格して鮮度内のbus2／252転送を続けず（重複・旧seqの再送は従来通り破棄のみ）、Masterのみ253は継続しTotalMix経路不変・減衰再送なし。unproven停止のDiscord共有混入backlogはleave・disconnect・トークン消去／差替でもアダプタ停止前に共有カウンタで排水して共有フラグを残さず、送信終了の全経路でフラグを消し、排水／破棄カウンタは再joinで後退させない。retiring captureは停止要求とイベント発行を同一gateで直列化して旧世代イベントが後継へ割り込まず、再構築と同tickの証明喪失停止・自己終了した共有captureの停止もretiring経由でjoin時に証明喪失停止／reapedカウンタへ到達させる。実機全門未了で、ビルド成功・テスト緑を実機保証と書かない。HEAD表記は§0.5「現在の状態」冒頭の1行を正とする。
+
+- 監査中高修正（担当C、対象HEAD `05db53c9` に対する未コミット修正、未ビルド・実機未検証）: shared-renderer証明は `<template>` 内のみ完全inertとし、`<svg>`／`<math>`／`<noscript>` 内はdesktop証明（boot-state meta・実行可能entry）に使えない一方でload参照・event handler・inline scriptは通常markup同様に検査し（自己閉鎖 `<svg/>` は実際に閉じる）、全要素のURL属性、CSS comment除去・escape decode後の `@import`／`url()`／string `image-set()`、meta CSP・非UTF-8 charset、実bytesと合わないSRI integrity、`type="module;charset=..."` の非entry化、boot-state metaの形式欠落・競合を拒否する。asarはpickle header fieldの完全一致と4byte padding後の実data開始位置（Electronが読む位置）で読み、shellはsplash必須・相対import閉包・tree全体digestを証明し、digest連鎖はrendererに加えshell／executable／engineをbeforePack→afterPack、input→stage→ZIP、release-checkのstaged copyまで束縛する。ZIPは全entryの暗号化・非対応圧縮方式と、Windows抽出で剥がれて証明済みファイルへ上書きされる末尾ドット等・win/macのcase／normalization重複を拒否する。3実装（package-verify／build／build-desktop）の共通helperは同一文で同期する。実機全門未了で、ビルド成功・テスト緑を実機保証と書かない。HEAD表記は§0.5「現在の状態」冒頭の1行を正とする。
+- 監査中高修正（担当C、対象HEAD `811bfc2e` に対する未コミット修正、未ビルド・実機未検証）: shared-renderer証明はshell自身の読み方と一致させる。boot-state metaはshellがraw走査で最初に読む二重引用符形式で証明形式と一致しなければならず（コメント内meta先行・単一引用符・entity形式は不可）、signed-in preload JSONとmedia preconnectはshellがstamp／除去する正確な形式のみ、{{STATIC_CDN_ENDPOINT}} placeholderは置換後に平文ローカルpathになる形のみ許可する。全要素の汎用 `src`、SMIL `animate`／`set` によるhref／src付け替え、無視される `href` 併記のinline script、画像文脈外のSVG `data:` 文書、最強algorithmが合わないSRI integrityを拒否し、証明済みstylesheet自身の `@import`／`url()`／`image-set()` 全候補の閉包もtree内へ解決させる。pruneはprune前証明に対する削除のみの部分集合とし、splash文書・CSS・SVG参照は `dist/splash` 内解決・script無し、shell bundleの絶対／host path importを拒否し、asar packed entryのarchive内範囲・block単位integrity・`dist/` case重複を証明する。ZIPはlocal recordがarchiveを正確に敷き詰めること（orphan local・prepend stub・重なり不可）、ZIP64 extra fieldと非UTF-8／UTF-8 flag無し非ASCII名の拒否、backslash区切りはWindows PowerShell形状のみ、file／symlink entryが他entryの祖先にならないこと、必須entryが通常fileであること、Linux開示をZIP bytes自体で証明し、stage照合はsize+CRCでなくbyte一致とする。全体tree digestでinput→stage（strip対象と追加portable fileを除く）・stage→ZIP・beforePack engine→afterPack・release-check package→staged copyを束縛し、証明カウンタ（file／verified asset／entry／linked／CSS参照／shell import／splash参照／tree file・symlink・byte／reconciled entry）を各段ログとrelease-check結果へ出す。3実装（package-verify／build／build-desktop）の共通helperは同一文で同期する。実機全門未了で、ビルド成功・テスト緑を実機保証と書かない。HEAD表記は§0.5「現在の状態」冒頭の1行を正とし、本修正の対象HEAD正本は `811bfc2e` とする。
+
+- 監査中高6系統再修正（対象HEAD `3476d9fe` に対する未コミット修正、未ビルド・実機未検証）: 診断到達は重複IDの到達可能コピーを走査し、展開・コンテンツ可視（高さ・visibility・祖先opacity）・矛盾トグルなし・スクロールビューポート着地までを証明とし、モバイルroot/content・検索churn・手動遷移でも親所有の単一期限5秒・世代・消費1回を維持し満了は名前付き失敗とカウンタで出す。wanted中の音声共有 `not-evaluated` は単一所有トラッカーでエンジン／証明世代束縛エピソードの継続を測り、2500ms超過で `proof-not-evaluated-timeout` の名前付き失敗へ降格してチップ・診断へ継続・期限・満了回数を出し、idleは正常な空状態として期限対象外、unknownでは時計を戻さず、評価なしのshareable主張はblockedとする。抑止報告は32フィールド完全でもlive captureの停止逃れ・verdictと証拠の矛盾・proof年齢とcodeの矛盾・世代だけ進みepisodeが進まない報告を全体破棄し、保持中Provenは `suppression-report-incomplete` へ即時降格して鮮度内の転送を続けず、発信時刻後退はstale破棄計数する。unproven停止はDiscord共有混入backlogをProvenでない全遷移・gate閉・送信停止・再構築で排水計数し、旧エンジンプロセスのPCMは子束縛で破棄計数する（Masterのみ253は継続、TotalMix経路不変、減衰再送なし）。retiring captureは証明世代変化でもepisodeを進め、micリングを世代ごとに分け、停止要求後の旧イベントを破棄し、全retiringをjoinして停止実証カウンタとpending年齢を診断へ出す。shared-renderer証明はブラウザ寄りHTML tokenizerで実行可能entry・全load参照・extra HTML・Windows path smuggle・hardlinkを検査し、asar/unpackedをmergeせずunpacked実treeとshell本体の版・channelを証明し、ZIPは実inflated bytesのsize/CRCとlocal/central一致を検証し、input→stage→ZIPとbeforePack→afterPackのdigest連鎖を必須化する。実機全門未了で、ビルド成功・テスト緑・スモーク合格を実機保証と書かない。HEAD表記は§0.5「現在の状態」冒頭の1行を正とする。
+
+- 監査中高6系統修正（対象HEAD `ea854920` に対する未コミット修正、未ビルド・実機未検証）: 診断到達は要素存在＋アコーディオン展開（トグル真かつcontentマウント・可視rects）で証明し、重複ID・敵対的id・検索全一致・モバイル遷移でも単一期限5秒・世代・消費1回で、満了は名前付き失敗と到達カウンタ（意図／到達／満了／上書き）を画面へ出す。分離証明チップは実効証明年齢（内蔵年齢＋保持時間）で判定し、未測定年齢・未来時刻・不正応答・ポーリングハングでは証明済み表示を凍結せず失効・降格し、ポーリング／診断取得カウンタは表面切替で後退しない。画面共有抑止報告は32フィールド完全スナップショットのみ受理し、矛盾タプル・カウンタ関係違反・未来発信は全体破棄計数、鮮度は発信時刻アンカーとし、停止進行中（blocked＋live＋stopping）は受理して停止実証を届ける。unproven停止はキャプチャ停止を非ブロッキング化しjoin完了時だけ停止カウンタを増やし、PCMはFXP2証明episode刻印でmainが新鮮Proven完全タプル＋episode一致のbus2／252だけ転送し、Discord共有混入backlogは遷移・blocked・失効で破棄計数する（Masterのみ253は継続、TotalMix経路不変、減衰再送なし）。shared-renderer証明はコメント内meta・外部参照・base/meta refresh・大文字SW・case重複・バックスラッシュ経路を拒否し、js/cssはツリー全体でmodule-map掲載＋sha256一致、梱包前beforePackでも証明し、証明カウンタ（digest／件数）を各段で出す。Windows／Linuxテスト段はpackageごとに分割し各スイートの終了コードを段へ伝播させ、appテスト失敗（lingui macro shim、explicit guard強制報告、廃止プリセット型違反除去）を緑化する。実機全門未了で、ビルド成功・テスト緑・スモーク合格を実機保証と書かない。HEAD表記は§0.5「現在の状態」冒頭の1行を正とする。
+
+- 監査中高修正（担当A、対象HEAD `8d7c79d9` に対する未コミット修正、未ビルド・実機未検証）: reconcileには全体期限10秒を置き、満了した旧reconcileの後段判断をエピソードで破棄して最新状態をドレインし、滞留（実行中／保留の経過、最大所要、期限満了、孤児ハンドル）をカウンタで常時読めるようにする。sender probeのrejectはtimeoutと区別して数え・名付け（`master-sender-probe-failed`）、診断は設定＞スタジオの音声ブリッジ診断へ到達させる。gate開放後の無言は empty-but-valid として生存証明（PCM・描画・sender前進）で主張を維持し、可聴証明は発話で別途成立させる。2秒期限でfail-closedするのは描画不一致・描画停止のみとし、gate解除時は即時再証明する。フリップ（指定・抑止・ルーティング）ではactivation／probe世代を進め、旧トラック・リング内旧PCM・測定窓・鮮度・worklet証拠を持ち越さず、着地した旧publishは自己unpublishする。publish／unpublish／mute・unmute／worklet生成は各2.5秒で束縛し、期限満了を数え・名付けてバックオフ再試行で回復し、遅延着地publishは即unpublishして二重化しない。実機全門未了で、ビルド成功・スモーク合格を実機保証と書かない。
+
+- 監査中高修正（担当B、対象HEAD `8d7c79d9` に対する未コミット修正、未ビルド・実機未検証）: 入力レベル理由は単一所有カウンタで理由別に入口（エピソード）数と評価数を数え、設定メニューの入力レベル項目と下部チップのツールチップ／aria-labelへ到達させる（両表面の二重観測で入口を二重計上しない）。Stereo Mix（ステレオ ミキサー／What U Hear）captureは再生デバイス全体のミックスで自再生音との分離を証明できないため、rendererとエンジン（`stereo-mix-unproven`）の両証明所有者が全再生経路で名前付きブロックし、候補ラベルにも共有不可と明示する。端末身元 `deviceName` は選択・保存・エンジンparseまで保持し汎用名の裏でも判定する。IF/TotalMixループバックペアとアプリ出力は従来どおり証明済みとし、ミキサー追加入力としてのStereo Mix利用は変えない。音声共有分離証明の世代と世代破棄カウンタは bridgeState・型・ミキサーパネル警告文まで到達させ、ポーリングキーにも含める。実機全門未了で、ビルド成功・スモーク合格を実機保証と書かない。
+
+- 監査中高修正（担当C、対象HEAD `8d7c79d9` に対する未コミット修正、未ビルド・実機未検証）: Discord global 429の待ちは履歴だけでなく送信系（チャンネル送信・DM送信・メッセージ編集・Botアクション）にも伝播し、待ち時間内の送信はRESTを発行せず名前付き拒否（retry_after＋global付き、下書き保持）とし、残り待ち時間と送信遮断件数を状態・診断カウンタで常時読める。`--use-shared-renderer`は再利用する`dist/renderer`へ必須エントリと`sw.js`不在の検査を必ず行い、古い／Web版レンダラーを成功ビルドで出荷しない。通知DMはサーバー未選択・別サーバー選択中でも送信でき、選択サーバーは解決ヒントに過ぎず、共通サーバーを証明（ヒント→探査、10007は探査へフォールスルー）してから宛先証明済みDMチャンネルへ送り、解決＋送信は試行1・終端1で数える。実機全門未了で、ビルド成功・スモーク合格を実機保証と書かない。HEAD表記は§0.5「現在の状態」冒頭の1行を正とする。
+
+- 監査中高4系統修正（対象HEAD `3d231ff9` に対する未コミット修正、
+  未ビルド・実機未検証）: 診断は報告鮮度を現在値の証明に含め、古い報告・
+  取得期限満了・未取得・ブリッジ不在・取得失敗を区別して名前付きで示し、
+  欠落カウンタを0や「なし」に捏造せず、検索・サイドバー・ディープリンクから
+  折り畳みセクションを開いて到達できる。音声共有分離証明は指定・経路・
+  端末名・自プロセス等の同一性に世代束縛し、鮮度は評価開始時刻から数え、
+  期限超過・未測定・矛盾タプルは名前付き停止とし、世代・破棄カウンタを
+  UIへ届ける。画面共有抑止報告は部分報告で抑止状態を捏造せず、世代・seq
+  後退を破棄して計数し、判定は同一報告内の実信号証拠と照合して矛盾すれば
+  未証明へ降格し、経路数・ピークはMaster到達可聴性で数え、欠落ピークを
+  無音・0dBとしない。shared-rendererは版をBUILD_VERSION（未設定時はdev）に
+  アンカー照合し、旧版・混在チャンク・Web版を名前付きで拒否し、源泉側
+  build:desktopも同じ正の証明を行う。実機全門未了で、ビルド成功・
+  スモーク合格を実機保証と書かない。HEAD表記は§0.5「現在の状態」冒頭の
+  1行を正とする。
+
+- 監査中高6系統修正（対象HEAD `21b399ff` に対する未コミット修正、
+  未ビルド・実機未検証）: reconcile期限満了後の旧実行（zombie）は
+  episode・activation・probe世代の即時無効化で後段判断・開始割当・
+  publish・再試行予約の全てを破棄し（破棄・遅延決着を計数）、
+  pending無しでも上限付き再試行で最新状態をドレインし、waiterは
+  episode単位で解放する。孤児ハンドルstopは単一飛行＋バックオフで
+  継続し、残存中は明示無送信で二重主張を遮断する。gate開閉churnでは
+  mismatch蓄積を閉で折り込み・開で保持し、短いPTTタップ反復でも
+  再証明期限へ到達する。遷移は同期通知で即時再武装・再証明し、
+  無言はempty-but-validのまま可聴証明は実信号のみで成立する。
+  音声ブリッジ診断は設定セクションとして登録・検索・初期表示し、
+  全分岐でカウンタ所有者を直接読んで更新し、未知と0を区別する。
+  音声共有分離証明はミキサー常時チップで判定・世代・破棄等の
+  カウンタまで通常操作で確認でき、欠落を0と表示しない。
+  画面共有抑止は判定（signal-proven／structural／unproven／none）・
+  理由・世代・報告seq・開始／解除／未証明カウンタ・鮮度を
+  エンジン→main→IPC→ミキサー表示まで到達させ、未証明・古い報告は
+  二重化可能性として明示し、欠落ピークを信号証明と表示しない。
+  `--use-shared-renderer`は正のデスクトップ証拠（必須エントリ・
+  boot-state・module-map一致・参照実在とdigest・sw不在・symlink禁止）で
+  証明し、検査後差し替え・元先重なり・Web偽装を名前付き失敗とする。
+  実機全門未了で、ビルド成功・スモーク合格を実機保証と書かない。
+  HEAD表記は§0.5「現在の状態」冒頭の1行を正とする。
+
+- 監査中高9件＋高2修正（対象HEAD `4708304a` に対する未コミット修正、
+  未ビルド・実機未検証）: senderはgate開放後もworklet描画内容まで
+  証明し、描画無音のままMaster主張を残さない。jitterは単発ギャップで
+  即無送信化せず、持続的不正だけを名前付き失敗とし、判定カウンタを
+  状態・診断へ到達させる。入力レベル理由は下部表示にも出し、未測定と
+  真の無音を混同しない。音声共有分離証明は世代に束縛し、旧世代の証明で
+  共有を開始・継続しない。証明前publishは旧PCMに依存せず、鮮度のある
+  内容証明後にのみ公開する。リスナー配送には期限を置き、期限内に配送が
+  証明できなければ名前付き明示無送信とする。Discord DMは会計を
+  コード別に数え、global 429を通常の失敗と区別してretry_afterに従う。
+  Discord履歴の子フィールド劣化は無言で落とさず、劣化箇所を名前付きで
+  表示・記録し、履歴全体は可能な範囲で表示する。`build:desktop`直接経路は
+  `fluxer_app/scripts/build-desktop.mjs`が単一所有者として
+  `FLUXER_DESKTOP_RENDERER=true`等を固定し、成果物に`sw.js`が混入すれば
+  発生源で名前付き失敗とする（呼出側の重複指定は無害）。文書HEAD正本は
+  §0.5「現在の状態」冒頭の1行とし、旧共有記述（出力デバイス直接共有を
+  一律不可とする記述）は確定構成の「出力も選択可能、ただし分離証明できる
+  場合のみ」へ置換済みとして読む。実機全門未了であり、ビルド成功を
+  解消扱いしない。HEAD表記は§0.5「現在の状態」冒頭の1行を正とする。
+
+- 監査中高7件修正（対象HEAD `bfc4de44` に対する未コミット修正、
+  未ビルド・実機未検証）: PTT押下中再読込で採用した開gateは
+  未証明として2秒期限を持ち、既知報告が無ければ
+  `ptt-adopted-open-expired`でフェイルクローズし、未知解放でも
+  閉じる。sender内容証明は全無音・worklet未描画・worklet無音・
+  PCMレート／jitter未測定を名前付き失敗とし、ゲート閉の意図的
+  無音だけを許可して開放後2秒以内の可聴再証明を要求する。
+  50ms超jitterギャップは即`pcm-jitter-invalid`等で
+  フェイルクローズし、クリーンな500ms窓完了まで回復しない。
+  下部入力レベル0は通話／publication／トラック／analyser／
+  ゲート／真の無音等の理由を区別して表示し、`silent`は
+  全ホップ生存証明時のみ主張する。音声共有spawn失敗は
+  対象未出現・スレッド起動失敗とも250ms→5s上限バックオフで
+  継続再試行し、指定・経路・証明変化で即時再試行する。
+  分離証明は250ms周期で継続再評価し、評価後1000msを超えた
+  `Proven`は`proof-stale`で失効してキャプチャ・直接送信を
+  止め、新鮮な証明で自動再開する。Discord DMは送信前に
+  member本人性とDM type／recipientを照合し、証明不能な
+  `member.send()`経路を使わず、解決失敗をRESTコード別
+  カウンタで表示・記録する。証拠カウンタはPTT期限満了、
+  worklet描画、jitter不正、共有証明鮮度・失効・spawn試行／失敗、
+  DMコード別失敗を常時読める。実機全門未了で、ビルド成功・
+  スモーク合格を実機保証と書かない。HEAD表記は§0.5「現在の状態」
+  冒頭の1行を正とする。
+
+- 監査全機能再判定・未通過の修正（対象HEAD `18122147` に対する
+  未コミット修正、未ビルド・実機未検証。高1: sender probeハング）:
+  sender probe（getStats）は1回500msで束縛し、期限内に決着しない
+  probeは破棄してprobeTimeoutsカウンタへ数える（遅延決着は世代
+  トークンで捨て、新しい証明状態を上書きしない）。Master証明
+  ループはprobeを残り証明予算で束縛するため、全probeがハングしても
+  証明期限（2秒）で名前付き無送信（master-sender-unproven）へ落ち、
+  fail-closed条件の再確認も止まらない。主張中Masterのsender
+  stall期限（1.5秒）はprobe完了ではなくwatchdog tickで評価する
+  ため、probeハング・失敗・凍結値のいずれでも期限で
+  master-sender-stalledとして無送信化し、バックオフ後に再証明して
+  回復する。直接音声共有のprobeと有効化、bridge設定フリップも
+  同じく期限で束縛し、ハングでin-flightが固まって再試行・無効化が
+  止まらない。証拠カウンタはMaster／共有activation countersの
+  probeTimeoutsで常時読める。実機全門未了で、ビルド成功・
+  スモーク合格を実機保証と書かない。HEAD表記は§0.5「現在の状態」
+  冒頭の1行を正とする。
+
+- 監査中高10件＋高4修正（対象HEAD `3ee78d11` に対する未コミット修正、
+  未ビルド・実機未検証）: gate証明期限は最初の未証明報告にアンカーし
+  同一報告は合流、交互churnでも期限で名前付き失敗としてラッチする
+  （無限リセットなし）。音声共有分離証明カウンタは1Hz診断経由で
+  世代跨ぎ累積しIPC・ミキサー警告へ到達する。playbackRouteは単一導出・
+  単一所有とし、native/main/IPC/renderer全段のack echo一致を証明条件に
+  含め、未知時は部分報告で保持値を上書きしない。エンジン証明破棄・
+  spawn失敗は名前付き無送信ラッチ＋共有ブロックとし、spawn再試行は
+  クラッシュ予算と分離して上限付きバックオフで継続する。PTTは再読込・
+  hydration前は未知として部分報告し、保持PTTゲートを初期値で開けない。
+  Master／直接共有はPCM内容・実測レート・AudioContext実48kHz証明前に
+  publishせずmuted開始し、証明／意図フリップは対象トラックのみ
+  unpublish/republishしてbridge再起動でMasterを落とさない。PCM停止・
+  sender異常は短い期限・即時probeでfail-closedし、sender証明は
+  bytes増加だけでなく対象busのPCM内容前進を必須とする。jitter／PCM
+  レートはbus毎メーターで実測し不正は名前付き失敗とする。Discord DM
+  宛先解決は段階（guild/member/user/create-dm/no-path）とRESTコード付き
+  名前付き失敗として表示・記録し、下書きを保持する。証拠カウンタは
+  gate合流・期限満了・証明破棄・spawn・PTT上書き防止、共有証明評価・
+  停止・再開、publish・activation・PCM内容、DM解決試行・成功・失敗・
+  プローブ失敗を常時読める。実機全門未了で、ビルド成功・スモーク合格を
+  実機保証と書かない。HEAD表記は§0.5「現在の状態」冒頭の1行を正とする。
+
+- 監査全機能再判定・未通過の修正（対象HEAD `b963900b` に対する
+  未コミット修正、未ビルド・実機未検証。高1・中高10）:
+  再読込で初期値gateが保持中のミュート／ブロックを上書きする経路を
+  塞いだ。rendererのgate各項目は所有者がこのページで報告するまで
+  未知とし、初期値（false）を送らず部分報告で省略してmainの保持値を
+  残し、ownerスナップショットから未知項目を採用する。再生経路のみの
+  報告（モジュール読込時のautorun）もack付きとし、その応答で保持中の
+  ミュート／ブロックを採用する。明示ミュートラッチが未知の計算ゲートは
+  `explicitGateKnown=false` を付け、mainは保持中のミュートをその報告では
+  解かず、既知の報告でのみ解く（fail-closed）。入力同期の初回状態は
+  初期値と同値でも必ず報告し、再読込後に保持されたブロックが
+  解消報告なしで残らない。証拠カウンタは部分報告数・採用項目数・
+  未知explicit報告数（renderer）と上書き防止数（main、
+  gateAck応答・engineStatus）で常時読める。実機全門未了で、
+  ビルド成功・スモーク合格を実機保証と書かない。HEAD表記は§0.5
+  「現在の状態」冒頭の1行を正とする。
+
+- .40実機不具合修正（対象HEAD `72e53609` に対する未コミット修正、
+  未ビルド・実機未検証。2026-12-16 05:41 JST報告: テスト返しの断裂、
+  Fluxer音声がVCで送れない、下部マイク入力レベル0）:
+  ゲートack失敗ラッチは5秒間隔で再報告して自己回復し、参加直後の
+  一過性失敗で通話中ずっと無送信に固定しない（fail-closedと明示表示は
+  維持）。bridge AudioContextが開始後にsuspendしたらsender証明を
+  無効化しresumeを試行する（無音パケットのカウンタ増加で証明通過・
+  Master主張しない）。下部マイク入力レベルはMaster OUT
+  （studio bridgeトラック）を優先して読み、Analyser用contextの
+  suspend時はresumeする。publish／Master OUTモニターのリングに
+  40ms、マイクテスト返しに120msのjitter prebufferを置き、standing
+  fill 0による恒常的underrun（断裂）を止める。音声共有の出力選択と
+  プラグイン名称統一は上記確定構成のとおり。実機全門未了で、
+  ビルド成功・スモーク合格を実機保証と書かない。HEAD表記は§0.5
+  「現在の状態」冒頭の1行を正とする。
+
+- .40実機不具合追加修正＋監査未通過分（対象HEAD `c8b56e94` に対する
+  未コミット修正、未ビルド・実機未検証。2026-12-16 05:52 JST報告:
+  設定画面スクロール固定が稀に外れる、Discordチャット/DM履歴取得不能
+  「t.calues is not a function」、Discord DM送信不能）:
+  履歴は変換ホップで停止していた。discord.jsの`Message.reactions`は
+  CollectionでなくReactionManager（`.cache`がCollection）であり、
+  `.values()`呼び出しが全履歴で例外になっていた。実形状へ修正し、
+  取得応答は境界で型検証して想定外は名前付き失敗とし、空履歴と
+  区別する。DMは`member.send`の未束縛呼び出しでREST発行前に落ちて
+  いたため、`createDM()`→`send()`の束縛ホップへ修正し、50007
+  （DM閉鎖/ブロック）と50278（共通サーバーなし）をコード付きで
+  区別表示・記録する。スクロール固定はDocument単位の単一所有者
+  （refcount＋世代トークン、解放冪等）へ一本化し、シート/メディアを
+  閉じても設定モーダルの固定が外れない。gate ack失敗ラッチは
+  main `StudioEngine`単一所有とし、完全echo・2段階回復・停止時保持・
+  attempts/successes/failures/recoveriesカウンタで証明する。
+  Windows .41ビルド失敗はworkflow同期で消えた
+  `FLUXER_DESKTOP_RENDERER: 'true'`が原因で、workflow復元に加え、固定の正は
+  `fluxer_app/scripts/build-desktop.mjs`（`build:desktop`直接経路の単一所有者）
+  とし再発を止める。実機全門未了で、ビルド成功・
+  スモーク合格を実機保証と書かない。HEAD表記は§0.5「現在の状態」
+  冒頭の1行を正とする。
+
+- 監査全機能再判定・未通過の修正（対象HEAD `2464cf7b` に対する
+  未コミット修正、未ビルド・実機未検証。高4系統・中高5）:
+  gate報告の順序はmain `StudioEngine`所有の単調waitトークンだけで
+  決め、renderer `gateSeq`は診断専用とする。再読込でseqが巻き
+  戻っても最新報告をsupersededにせず、巻き戻りは
+  `gateSeqRegressions`に記録する。gate waitは直列化し、
+  provisional lift中も回復を主張せず（failed維持）、新waitは
+  liftを即時ロールバックして証明済み回復を潰さない。エンジン
+  ackは子プロセス束縛・単調範囲内のみ受理し、stale ackは
+  `staleEngineAcks`に記録して破棄する。音声共有の分離証明の
+  所有者はエンジン単一とし、再生経路（既定/explicit/unknown）を
+  受けて常時再判定する。証明前・証明喪失時はキャプチャせず
+  理由を明示し、証明復帰で自動再開する。保存有効のまま再起動、
+  Discord単独送信、共有中の既定出力切替でも再判定し、自再生音を
+  再送しない。アプリ出力とIF/TotalMixループバック入力ペアは
+  構造上証明済みとして全再生経路で共有できる。Master activationは
+  証明前を明示無送信（送信確認中）とし、主張はunmute＋sender
+  カウンタ増加＋証明中の新規PCM到達の証明後のみとする。条件悪化
+  （gate ack失敗・固定入力故障・sync未解決・PCM停止・再接続・
+  切断）は主張中・証明中を問わず同期的に主張取消・track無効化・
+  名前付き理由publishで即時fail-closedとし、旧接続の主張・証明を
+  跨がせない。watchdogはhandle所有とし世代交代で死なせず、
+  stop失敗handleはretiredとして再主張しない。カウンタ証拠
+  （gate attempts/successes/failures/recoveries/superseded/
+  provisionalRollbacks/staleEngineAcks/gateSeqRegressions、
+  音声共有証明evaluations/blocked/resumed、activation
+  attempts/proofs/failures/aborts）を状態に同梱する。実機全門
+  未了で、ビルド成功・スモーク合格を実機保証と書かない。
+  HEAD表記は§0.5「現在の状態」冒頭の1行を正とする。
+
+- Windowsビルド前監査中高5件修正（対象HEAD `ee173bec` に対する未コミット修正、
+  未ビルド・実機未検証）: エディタopen/closeは最新意図を単一所有者とし
+  作成中の再openは合流のみで二重作成をキューしない（認証ポップアップは
+  止めず、キャンセル後の再ポップアップ・ブラックリスト化なし、遅れて
+  開けば回復）。プラグインDropは音声ループで実行せず退役スレッドで行い
+  再構築・unloadで全トラック／通話を止めない（当該トラックのみ無音、
+  ドライ通過なし）。Windows CIは出荷ZIPをスイッチなしで起動し
+  StartupProof証明ファイルの内容検証でのみ合格とし、`--no-sandbox`診断は
+  合格にしない（ワークフローのmain同期が必要）。ZIP検証は全エントリと
+  ステージ済みフォルダを双方向照合し、`data/`配下は空の`.keep`のみ許可、
+  全ネイティブバイナリのarchを対象と厳密一致で確認して不一致は明示失敗
+  とする。実機全門未了。
+
+- Windows監査再判定・未通過の修正（対象HEAD `8903d43e` に対する
+  未コミット修正、未ビルド・実機未検証。高1・中高1）:
+  ポータブルZIPの構造は全OSで単一の包みフォルダ
+  `Fluxer-Portable-<platform>-<arch>/` を正とし、Windows梱包
+  （`CreateFromDirectory`）も `includeBaseDirectory` で同じ構造を
+  作る。ZIP検証は包みフォルダの無いアーカイブルート配置を
+  梱包時点で明示失敗とし、CI起動証明が展開先で
+  `Fluxer.exe` を見つけられず到達不能になる形を出荷しない。
+  Windows CIは `ref`／`sha` 入力でビルド対象コミットを固定し
+  （既定 `portable-phase1`、`sha` は40桁一致必須）、
+  `--source-sha` と `BUILD_VERSION` を梱包へ渡す。アップロード前に
+  ZIPファイル名・包みフォルダ・`BUILD-METADATA.json`
+  （name／platform／arch／version／sourceSha／Electron種別開示）・
+  `.sha256` サイドカー（実ハッシュとファイル名）・成果物名
+  （短縮SHA付き）を全て照合し、不一致は明示失敗で
+  アップロードしない。メタデータの name／version 不一致は
+  梱包検証でも明示失敗とする。ワークフローのmain同期が必要。
+  実機全門未了で、ビルド成功・スモーク合格を実機保証と書かない。
+  HEAD表記は§0.5「現在の状態」冒頭の1行を正とする。
+
+- Windows監査再判定・未通過の修正（対象HEAD `03267b30` に対する
+  未コミット修正、未ビルド・実機未検証。高1・中高1）:
+  Windows CI照合はZIPエントリ名をバックスラッシュ→スラッシュへ
+  正規化した名前で照合し、`BUILD-METADATA.json` も正規化名で
+  検索する（Windows `ZipFile` のバックスラッシュ形状で
+  `GetEntry` が外れて起動証明へ到達不能になる形を出荷しない）。
+  ワークフローはdispatch元であるmainへ同期し、同期スクリプトが
+  main上のblob SHAとHEAD内容のblob SHA一致を証明してから
+  dispatchする。不一致は明示失敗とし、旧ワークフローで
+  無言ビルドしない。実機全門未了で、ビルド成功・スモーク合格を
+  実機保証と書かない。HEAD表記は§0.5「現在の状態」冒頭の
+  1行を正とする。
+
+- Windows監査再判定・未通過の修正（対象HEAD `b08ce8d1` に対する
+  未コミット修正、未ビルド・実機未検証。高0・中高1）:
+  ビルド対象の同一性を証明してからdispatchする。同期スクリプトは
+  同期後の対象ブランチHEADコミットを取得し、そのツリー全体を
+  ローカルHEADツリーと照合する（GitHub直コミットでGitHub側が正の
+  3ファイルと、ビルドブランチに無い上流ワークフローのみ許容差分とし、
+  ブランチだけに残る余分ファイルは削除して同一化する）。許容外の
+  差分・欠落・余分は明示失敗でdispatchしない。dispatchは
+  `ref`＝対象ブランチ、`sha`＝証明済みブランチHEADコミットを渡し、
+  ワークフロー側のcheckout一致確認と合わせて、証明したツリー以外を
+  無言ビルドしない。実機全門未了で、ビルド成功・スモーク合格を
+  実機保証と書かない。HEAD表記は§0.5「現在の状態」冒頭の
+  1行を正とする。
+
+- Windows監査再判定・未通過の修正（対象HEAD `2b987a2b` に対する
+  未コミット修正、未ビルド・実機未検証。高0・中高1）:
+  同一性証明の許容差分を無制限にしない。GitHub直コミット3ファイルは
+  ローカル／リモート両blob SHAを固定値で照合し、同期で上書きせず、
+  どちらかが変われば明示失敗とする。欠落許容は上流ワークフローの
+  明示リストの部分集合のみ、余分ファイル削除は固定blobの既知残存
+  2件のみとし、それ以外は削除せず明示失敗とする。SPEC.mdも
+  Linuxブランチへ同期し許容差分にしない。手動dispatch迂回を塞ぐ:
+  両ワークフローで `sha` 必須・`ref` は対象ブランチ固定の選択肢とし、
+  checkoutしたSHAが対象ブランチ先端と一致しない場合は明示失敗で
+  ビルドしない。実機全門未了で、ビルド成功・スモーク合格を
+  実機保証と書かない。HEAD表記は§0.5「現在の状態」冒頭の
+  1行を正とする。
+
+- 設計確定。門0はWindowsビルド2026.1215.22（x64、337,606,347 bytes）、
+  門1は2026.1215.23（x64、337,602,857 bytes）、門2は2026.1215.24
+  （x64、337,602,025 bytes）、門3は2026.1215.25
+  （x64、337,618,055 bytes）、門4は2026.1215.26
+  （x64、337,619,381 bytes）、門5は2026.1215.27
+  （x64、337,619,728 bytes）が成功したが、いずれも**実機未検証**であり、
+  門合格／発見可能／実機確認済みとは書かない。門0〜5レビューは条件付き
+  合格で、レビュー修正第1弾（高・中高＋裁定2点）はWindowsビルド
+  2026.1215.28（x64、337,621,801 bytes）成功・実機未検証。
+  レビュー修正第2弾（中項目）はWindowsビルド2026.1215.29
+  （x64、337,622,076 bytes）成功・実機未検証。レビュー修正第3弾
+  （低項目＋仕上げ）はWindowsビルド2026.1215.30
+  （x64、337,621,289 bytes）成功・実機未検証。2026.1215.31
+  （x64、337,623,536 bytes）成功・実機未検証。
+  2026.1215.32（x64、337,625,361 bytes、HEAD `e0c1257f`）成功・実機未検証。
+  当時のWindows最新は2026.1215.39（履歴。x64、337,640,931 bytes、HEAD `091c429f`、
+  .37実機修正（入力双方向同期、In1初期未割当、設定ミキサー操作、
+  レイテンシー分散、ナロー統一、メーターボタン削除、プリセット削除、
+  Bus1表記統一、警告詳細と選択プルタブ競合）、.37再確認残件修正、
+  .38再確認残件修正（入力同期仮ガード、語幹誤判定、列挙所有者
+  一本化、文書.38反映、プリセット保存文言・設定案内文・死に経路／
+  検索語の整理、固定センド警告の実状態化補完、パネル警告
+  ポップオーバー協調と回帰テスト）を含む）ビルド成功・
+  GitHubアップロード済み・実機未検証。Linux CI最新成功は
+  427,106,599 bytes（ZIP二重化解消を実測。実機未確認）。
+  .39最終チェック残件のコード修正（列挙エラー重複、世代管理、
+  死に経路・検索語、固定センド常時点灯、ポップオーバー回帰
+  テスト、例外時仮ガード残留、プラグイン節案内文、文書.39表記・
+  中段・後段矛盾の解消）は未ビルド・実機未検証であり、
+  門合格ではない。例外時も仮ガードは残留せず、非仮ガード＋
+  明示表示へ落ちて標準側で同じ機器を選べば回復できる。
+  監査ビルド前判定（対象HEAD `2468cebc`、母集団は.39残件に固定、
+  高・中高ゼロ、修正済み1・一部7）の残件修正も未ビルド・実機
+  未検証である: verifyハングは上限でinFlightを解除し仮ガードを
+  降格して明示無送信＋回復案内とし、遅延解決した旧attemptは
+  状態・ガード・プロファイルを汚染しない。列挙のinFlightは世代・
+  ブリッジ差替によらずsettleで解除し、列挙エラー詳細の表示
+  所有者はMaster I/O検出行のみで同期メッセージへ重複させない。
+  Bus1入力サマリーは固定／追加入力チェーンの故障／
+  プラグイン読込中を反映して無音フィーダーを外す（Bus1自身の故障／読込中は送り元表示を消さず
+  Bus1の！バッジで示す）。ポップオーバーはパネル警告詳細・
+  カラーパレット含め外側クリックで閉じ、回帰テストで固定する。
+  旧センド送り先ピッカー・Bus入力セレクタ等の死に経路は削除し、
+  文書中段の旧記述は§0.5へ揃えた。
+  監査再判定残件3件の修正（削除済み機能の旧コメント・履歴見出し・
+  検索語の整理、固定センド二重化警告とBus1入力サマリーへの
+  プラグイン読込中無音の反映、文書中段・後段のドライ通過／
+  DAW複数選択／マイクテスト旧経路記述の§0.5への整合）は
+  HEAD `de9bc3be` に含まれ、未ビルド・実機未検証である。
+  読込中（loading）のフィーダーは故障と同様に無音として扱い、
+  サマリーと警告は実状態と一致させる。
+  2026-12-16 00:00 JST実機報告（対象2026.1215.39: ボイスチャンネルへ
+  声が届かない、ミキサー上のアウトプットと標準アウトプットが
+  同期していない）への修正はHEAD `de9bc3be` に含まれ、
+  未ビルド・実機未検証である。入力同期の受動検証（参加・再照合）は、
+  ブラウザ側ラベル空（権限未付与）・列挙の一時失敗・同名曖昧でも、
+  プロファイルの固定ソースとvoiceFxが既に同一機器で合意し
+  （列挙がある場合はその機器が実在し）明示選択が進行中でなければ、
+  同期済みの固定機器で送信を継続する。ただし明示選択の失敗ガードが
+  その選択IDに残る間と、標準選択IDが前回解決済み検証から変わった
+  場合はこのフォールバックを使わず、名前解決できるまで明示無送信
+  とし、古い機器から黙って送らない（定期再検証で名前解決できれば
+  回復する）。故障時無送信＋
+  明示表示・生マイクバイパスなしは維持する。通話中に同期未解決の
+  間は定期再検証し、解決すればMasterを再publishする（参加時の一時
+  失敗で無送信に固定しない）。参加時はサーバー／権限ミュートを含む
+  実効ミュート／PTTゲートを再報告し、前回通話の閉じたゲートが
+  新しい通話を無音化しない。アウトプットは、ミキサー側に
+  「再生アウトプット」選択を置き、標準出力デバイス設定と同一状態
+  （単一の真実）で双方向同期する。再生アウトプットは相手の声・
+  Discord受信・Monitor／マイクテスト返し・PTT SEの再生先であり、
+  送信Master OUT（送信信号そのもの）とも、音声共有アウトプット
+  （共有する音声の指定、ミキサー上で「音声共有アウトプット／
+  音声共有未指定」と明示）とも別概念で混同しない。画面に見える
+  選択と実際の再生先は一致させる。
+  監査再判定残件（入力同期2件）修正（未ビルド・実機未検証）:
+  再起動後の初回受動検証は、メモリ内の前回解決基準が無いため、
+  プロファイル合意だけでは送信継続しない。名前解決成功時に
+  標準選択ID・合意機器・ブラウザgroupを結ぶ証明
+  （voiceFx.standardMicSync）をデバイス同期と同一の
+  プロファイル書込みで永続化し、再起動後は現在の標準選択IDと
+  合意機器が証明と一致する場合のみラベル空・列挙失敗・同名曖昧でも
+  送信を継続する（.39の声が届かない修正はこの証明がある場合に維持）。
+  証明が無い旧プロファイル、閉じている間に選択が変わった場合、
+  証明が別機器を指す場合は名前解決できるまで明示無送信＋
+  選び直し案内とし、定期再検証で名前解決できれば証明を書いて回復する。
+  保存IDが列挙に無く実効表示が既定ルートになる場合もフォールバック
+  せず明示無送信とする（ラベルが読めれば実効表示の機器で名前解決する）。
+  既定／通信ルート選択は再起動後、列挙したルート行のgroupが証明と
+  一致する場合のみ継続し、ルート付け替え・列挙不能では無送信とする。
+  初回検証の開始時点で未証明状態は明示無送信として表示し、
+  検証待ちを打ち切った参加処理が旧機器をpublishしない。
+  新デバイス接続プロンプトでの入力切替とドメイン移行の自動
+  リマップも、設定・音声メニュー・ミキサーと同じく明示選択ガードを
+  書込み前に立て、書込み後に検証を通す。検証なしに旧／新機器で
+  送信する経路は残さない。故障時無送信＋明示表示・
+  生マイクバイパスなしは維持する。
+  今回の監査重点修正（明示選択永続ガード、ゲート報告一本化、
+  Master unmute失敗表面化、合意フォールバックの選択不変証明）と、
+  アウトプット表示面の統一（ミキサー再生アウトプットは標準設定・
+  音声メニューと同一の整形済みデバイス一覧・既定／通信の畳み込み・
+  ラベル空時フォールバックで表示する）は未ビルド・実機未検証である。
+  Master OUTゲートは全体ミュート・実効ミュート（サーバー／権限／
+  deafen）・explicit mute・PTTを含む単一計算（StudioVoiceGate）で
+  全経路から報告し、弱い報告がサーバーミュート等を上書きして
+  開けない。Master publicationのunmute失敗時はMaster有効と主張
+  せず明示無送信（master-unmute-failed）としてバックオフ再試行する。
+  Discord履歴は直近20件のみ取得し、取得ボタン・再取得・右クリックに
+  20件を明示し、MessageContent未許可時は本文が空になる理由を履歴欄に
+  表示し、権限不足は不足権限名、取得失敗・時間切れはエラーと再取得
+  ボタンを表示して無言で空にせず、空・失敗のキャッシュは次回表示で
+  再取得する（2026-12-16実機報告③対応、未ビルド・実機未検証）。
+  監査再判定残件（遅いDiscord履歴取得の破棄）修正: 履歴取得は
+  チャンネルごとに直列の単一フライトとし、通常表示は実行中の取得へ
+  合流し、明示取得・新着無効化・静かな定期更新（force）は実行中の
+  取得を世代で破棄せず、完了直後に始まるtrailing force取得を1件だけ
+  予約する（予約中の追加forceは合流し、明示取得はクリック後の
+  スナップショットで必ずDiscordへ届く）。遅く返った成功結果は
+  表示（表示中チャンネルの場合）とキャッシュへ必ず反映し、後続の
+  trailing結果が着地した時点で上書きする（古い結果が新しい表示を
+  上書きすることはない）。キャッシュ無効化は意図の時点でだけ行い、
+  trailing開始時に着地済み成功を消さない。失敗はtrailing再取得が
+  予約済みの初回だけその再取得へ委ねてローディングを保持し、
+  繰り返しの失敗・再取得なしの失敗はエラー＋再取得を表示する。
+  main側SWRキャッシュも、無効化で切り離された旧取得が実行中の間は
+  世代行を保持し、遅い旧結果が新しいキャッシュを上書きしない。
+  直近20件・MessageContent未許可理由・権限不足名・空／失敗
+  キャッシュの次回再取得は維持する（未ビルド・実機未検証）。
+  通話ミキサーパネル本体は設定モーダルより背面（モーダル層−2）に
+  置き、ミキサーを開いたまま設定を開いても設定が最前面で操作でき、
+  設定画面ミキサーのポップオーバーだけが設定モーダルより前面
+  （popout層）で操作できる（同④対応、未ビルド・実機未検証）。
+  2026-12-15 21:21 JST実機報告（RME Babyface Pro、標準・ミキサー両方で
+  「Analog (1+2) (RME Babyface Pro)」表示なのに同期失敗で送信停止）を受け、
+  同一機器判定を修正した（2026.1215.37に含む・実機未検証）。
+  同期は世代管理し、古い非同期結果が新しい選択を巻き戻さず、
+  標準側の明示変更で古いミキサーガードは解除される（.37再確認
+  残件修正、2026.1215.38に含む・実機未検証）: Chromiumの
+  default/communications/物理行は同一エンドポイントとして畳み（物理行優先、
+  同名の別物理機器は曖昧のまま推測しない）、役割接頭辞（Default/
+  Communications/既定/通信）とUSB VID:PID接尾辞を正規化で除去し、
+  ミキサー選択ガードは表示名の厳密一致ではなく標準ラベルをWASAPI
+  エンドポイントIDへ解決して同一判定する（プロファイル書込み前に判定し、
+  別機器なら無送信＋明示表示を維持）。古い保存IDは設定画面の実効表示
+  （既定ルート機器）と同じ機器で検証する。
+  Windows版コンプリートとは、門0〜5実装＋レビュー修正＋ビルド成功を
+  指し、実機確認は未了である。門合格は実機確認後にのみ付ける。
+  門5後は長時間安定性（ソーク）と実機受け入れが残る。
+  監査再判定残件の他項目修正（対象HEAD `a19bd923` に対する未コミット分、
+  未ビルド・実機未検証）: 再生アウトプット選択の回帰テスト
+  （標準出力との双方向同期、既定／通信畳み込み済み一覧、
+  ラベル空フォールバック、音声共有アウトプットとの区別）を
+  追加し、デバイス選択の純粋モデルを切り出して標準設定と
+  同一整形を固定する。削除済み機能の死に経路（旧プリセット
+  上限定数、未使用ミキサーCSS、旧z-index上書き）を削除し、
+  保存済み`mixerPresets`／`mixerNarrow`／`mixerWideMeters`は
+  保持のみで表示・配線しない。設定モーダルとミキサー
+  ポップオーバーの重なりは、通話ミキサーのポップオーバーを
+  モーダル層より背面（バックドロップはパネル層、メニューは
+  モーダル直下）に置き、設定画面ミキサーのポップオーバー
+  だけをpopout層で前面とし、同時1つ協調と外側クリック
+  閉鎖を維持して回帰テストで固定する。
+  監査残件修正（系統C・その他、対象HEAD `957d1729` に対する
+  未コミット分、未ビルド・実機未検証）: 対象HEAD `957d1729`（履歴）で、当時のWindows最新ビルド2026.1215.39（履歴、HEAD
+  `091c429f`）より後の修正はすべて未ビルドである（本文書の
+  旧HEAD記載は履歴であり現行HEADではない）。再生
+  アウトプットの保存IDが列挙に無い場合、保存選択を黙って
+  既定へ書き換えず保持し、実効再生だけ既定ルートとして
+  ミキサー・標準設定・音声メニュー共通文言「選択した出力が
+  未検出のため既定で再生中（選択は保持）」を明示する。
+  機器が再接続すれば保存選択が自動で再適用される。内蔵
+  エディタは複数開いた際に重なりをカスケードで避け、
+  前面順序は全ストリップ・両画面共通で管理してクリックで
+  前面化する。VST3スキャンは有限のハードタイムアウト
+  （10分）でハングを明示エラー化し、明示再スキャン時は
+  60秒以上継続中の保留スキャンを終了して再実行できる
+  （ブラックリスト化しない。カタログ読取は起動も終了も
+  しない）。削除済み経路を現行のように書くコメント
+  （Monitorセンド・汎用バス・voice/liveメーター・
+  スキャンのブラックリスト候補等）は現行構成へ揃えた。
+  監査残件修正（系統A・入力同期の陳腐ID証明汚染、対象HEAD
+  `957d1729` に対する未コミット分、未ビルド・実機未検証）:
+  陳腐な標準選択ID（列挙に無く実効表示が既定ルート）で
+  実効ルートを名前解決しても、その機器を陳腐IDへ結ぶ証明
+  （voiceFx.standardMicSync）は書かず消去し、陳腐IDの
+  セッション内基準も立てない。証明は選択ID自体が列挙に
+  在り自らのラベルで解決した場合のみ書く。既定行が無い
+  列挙では任意の先頭行を実効表示として解決しない。
+  陳腐ID・group矛盾で否認された既存証明は受動検証時に
+  パージし基準も落とすため、後の列挙失敗・ラベル空で
+  旧機器へフォールバックしない。voiceFx.inputDeviceIdと
+  食い違う証明はプロファイル移行時に落とす。ラベルが
+  読める間の実効ルート名前解決による送信と、故障時
+  無送信＋明示表示・生マイクバイパスなしは維持する。
+  監査再判定・未通過の中残件修正（対象HEAD `b0bda69f` に対する
+  未コミット分、未ビルド・実機未検証）: 対象HEAD `b0bda69f`（履歴）で、当時のWindows最新ビルド2026.1215.39（履歴、HEAD
+  `091c429f`）より後の修正はすべて未ビルドである。
+  (1) 証明パージ失敗時tombstone: 否認された証明はパージ書込みを
+  試みる前に選択ID単位のtombstoneを記録し（localStorageへ
+  best-effortミラー）、パージ書込み・読取・証明置換が失敗しても
+  残った証明を列挙失敗・ラベル空時のフォールバック根拠に
+  使わない。解除は名前解決で新しい証明が実際に書かれた時と
+  保存証明を再証明した時のみ。ミラーが効かない移行・再起動では
+  列挙できる最初の検証が再否認して再記録する。
+  (2) 履歴ゲート総期限: main側履歴ゲートは待機者ごとに受付から
+  応答まで20秒、renderer側連続フライトは40秒の総期限を持ち、
+  満了時は明示タイムアウトエラー＋再取得表示でゲートを解放し、
+  無期限ローディングにしない。遅い結果はキャッシュ・表示を
+  上書きしない。期限内の遅い成功は従来どおり反映する。
+  (3) Discord受信／Monitor陳腐sink既定起動: 保存再生sinkが
+  未検出ならDiscord受信・Monitor・マイクテスト返し・PTT SEは
+  既定ルートで起動し、保存選択は保持して表示文言と実効再生を
+  一致させる。機器再接続で保存機器へ自動再適用し、開始直前に
+  機器が消えた場合も既定へフォールバックして鳴らす。
+  (4) 内蔵エディタ面別z: 設定画面ミキサーから開いた内蔵
+  エディタは設定モーダルより前面（popout層）で操作でき、
+  通話ミキサーから開いたエディタは設定モーダルより背面に
+  回り設定を最前面で操作できる。前面順序・カスケード・
+  クリック前面化は維持する。
+  監査再判定・未通過の残件修正（対象HEAD `c53fba5a` に対する
+  未コミット分、未ビルド・実機未検証）: 対象HEAD `c53fba5a`（履歴）で、当時のWindows最新ビルド2026.1215.39（履歴、HEAD
+  `091c429f`）より後の修正はすべて未ビルドである。
+  判断優先順位は2026-12-16 01:15 JSTに機能 ＞ 安定性 ＞
+  ポータブル性 ＞ 軽量・低CPU/メモリへ変更し、§1と低スペック節の
+  旧順序表記は除去した。確定条件（故障時無送信＋明示表示、
+  見えているチェーン＝実際の信号の流れ、削除決定の再提案禁止、
+  実機未確認を解消扱いしない）は変更なし。
+  (1) 証明tombstone復活経路: 否認・未確定の証明チェック
+  （pending）を選択ID単位で記録し、プロファイル読取・書込み・
+  purge失敗、合意不一致、検証キャッシュ、ミラーcap／書込み失敗、
+  ミキサー同期成功のいずれでも否認証明が復活して旧機器へ
+  フォールバックしない。解除は名前解決で新しい証明が実際に
+  書かれた時と保存証明を正当に再証明した時のみ。
+  (2) 列挙失敗時の陳腐sink: 空・失敗列挙は未検出として扱い、
+  保存再生選択は保持したまま実効再生は既定ルートとし、共通文言
+  「選択した出力が未検出のため既定で再生中（選択は保持）」と
+  実効再生を一致させる。列挙に機器が戻れば自動再適用する。
+  (3) 履歴ゲートrenderer期限はタイマー遅延時も壁時計で執行し、
+  期限満了後の合流・loading残留・遅延結果反映をしない。
+  (4) 内蔵エディタrankは面別に算出し、帯域（設定面・通話面）を
+  越えず、閉鎖・再オープン・複数同時追加でも前面順序が崩れない。
+  (5) VST3スキャンのハードタイムアウト・明示再スキャンは
+  プロセスツリーを終了して保留を明示エラーで確定し、同一
+  モジュールの二重スキャンと遅延結果のキャッシュ汚染をしない。
+  ブラックリスト化しない。カタログ読取は起動も終了もしない。
+  (6) 新デバイスプロンプト経由の入力切替は実コンポーネント経路の
+  テストでガード→書込み→検証順序を固定し、検証例外時も即時に
+  明示無送信＋選び直し案内へ降格する。
+  監査残件修正（スキル文書ドライ通過矛盾、対象HEAD `8a7a2af5`、
+  未ビルド・実機未検証）: 対象HEAD `8a7a2af5`（履歴）で、当時のWindows
+  最新ビルド2026.1215.39（履歴、HEAD `091c429f`）より後の修正はすべて
+  未ビルドである（本文書の旧HEAD記載は履歴であり現行HEADではない）。
+  スキル文書でプラグイン故障・読込中・未認可時にドライ通過を現行設計
+  として述べる記述は§0.5へ揃えた: 故障スロットのあるトラックだけ
+  無音＋！バッジと理由、ドライ通過しない、手動バイパスは可。
+
+  監査残件修正（履歴明示取得保証、未ビルド・実機未検証）:
+  Discord履歴の明示取得（履歴ボタン／再取得／右クリック）は
+  静かな定期更新・新着無効化のforceと区別してrenderer→IPC→
+  mainゲートまで配線し、失敗バックオフを回避して保留中の
+  バックオフ開始を即時起こし、総期限はハング取得の放棄＋
+  自身の待機枠まで保証して、バックオフ・総期限・
+  single-flight・trailing合流・pollのいずれでも未発行のまま
+  捨てられない。必ずクリック後のスナップショットで発行され
+  結果が表示されるか、明示エラー＋再取得表示になる。
+  合流した静かな取得は明示へ格上げされ格下げされない。
+  直近20件固定・MessageContent未許可理由・権限不足名・
+  無言で空にしない表示は維持する。
+
+- 門0の標準マイク送信は標準土台の復旧であり、**最終形の故障時バイパスではない**。
+  門1で固定トラック→Masterへ差し替える継ぎ目は、送信モード判定
+  （`StudioSendPolicy` の `VOICE_SEND_GATE`）と、それを受ける
+  `StudioBridgeLifecycle`／メディア実行アダプタの1系統に限定する。
+- 現在のコードとプロファイルには旧構造（多数トラック／Bus、旧Master
+  インサート等）が保存値として残るが、表示も配線もしない。旧内蔵名称・μsは
+  門3でi名称・msへ移行した。門5でも実行時プロファイル射影と表示側の
+  最小構成選択で、固定1本・
+  追加入力1本・ステレオBus1本・Masterメーターだけへ隔離し、使えないUIを
+  表示しない。保存済み割当は削除しない。
+  旧構造が残っていることを、最終形が実装済みである根拠にしない。
+- 停止時点の未コミット変更は隔離済みであり、再設計の土台に使わない。
+- Linux（2026-12-15、Windowsコンプリート後）: `portable-linux`と
+  `portable-phase1`の差分はSPEC.mdとLinux固有3ファイル
+  （`capture_linux.rs`、`vst3_linux.rs`、`portable-linux.yml`）だけだったが、
+  共通変更のper-file同期で配線側（main/capture/vst3）が上書きされ、
+  Linux固有ファイルは未配線の孤児になっていた。今回、固定1・追加入力1・
+  ステレオBus1・Masterメーターのみの最小構成のまま配線し直した。
+  キャプチャはPipeWire（Pulse互換層）／PulseAudio、出力はmonitor
+  ループバック、アプリ出力はpw-record＋自ツリー除外、VST3は.so
+  ホスト＋X11エディタ（IRunLoop未実装。エディタ位置・常時最前面は
+  当初Linuxでは未適用だったが、後述の修正（.34以降）でEWMH
+  `_NET_WM_STATE_ABOVE`＋位置保存・復元を実装した。実WMでの適用は
+  未検証）。libpulseは同梱せず実行時dlopenとし、無い環境では
+  エンジンが起動した上で明示エラーを出す（黙って落ちない）。
+  Waylandではドラッグ範囲指定を表示しない（ポータルが選択を所有し
+  クロップ対象が無いため）。エンジンテスト102件合格・release
+  ビルド・list-audio・ready/pongはこのLinux環境で確認済み。
+  実デスクトップ音声・実VST3/JUCEエディタ・Wayland共有・CI成果物の
+  実機確認は未了で、Windowsの結果をLinux対応済みと書かない。
+  Linux CI初回は、検証がproductFilename（Fluxer）を実行ファイル名として
+  探し小文字fluxerと不一致で失敗したため、検証側をfluxerへ合わせた
+  （package-portable.mjsと一致）。Linux CI最新成功は427,106,599 bytes
+  （旧861,488,394 bytesは置換済み）。CI成功は実機確認ではない。
+  Linux残件の現状（コード修正は.34以降に含む・実機未検証。CI・実機で
+  確認するまで解消・門合格と書かない）:
+  (a) Linux CIは対象SHA固定を実装した（`workflow_dispatch`の`sha`
+  40桁指定が`ref`より優先、checkout後HEAD一致を検証し、不一致は失敗。
+  成果物名とZIP内`BUILD-METADATA.json`に解決済みHEADを記録し、
+  パッケージ後にも照合する）。ただし既存の861,558,526 bytes成果物は
+  固定前のもので対応SHA不明のまま。(b) ZIP二重化は.33でupload対象を
+  ZIP＋SHAのみへ修正済み。(c) stock Electron同梱を開示する（自前
+  ビルドではない）。開示はZIP内`BUILD-METADATA.json`と同梱
+  `LINUX-STARTUP.md`にも入れ、欠落時はCIが失敗する。stock置換は
+  未実装。(d) プラグインエディタ常時最前面・位置保存はX11/EWMHで
+  実装した（初期状態`_NET_WM_STATE_ABOVE`、開いたままの切替は
+  client message、閉じる時に位置を保存し次回クランプして復元。
+  設定変更は開いているエディタへ即時送信する。Windowsも同じ）。
+  ただしXvfb（WMなし）で確認できたのはEWMH要求側のみで、実WM
+  （KWin/Mutter等）・XWaylandでの適用、装飾分だけ位置がずれる
+  可能性、EWMH非対応WMでは最前面が無視される点は未検証・残件。
+  (e) 起動サンドボックス: 同梱`fluxer-launcher.sh`はサンドボックス
+  有効で起動し`--no-sandbox`を既定にしない。user namespace制限時は
+  警告と案内のみ出す。AppArmorプロファイル雛形と起動案内
+  `LINUX-STARTUP.md`を同梱する。CIにxvfbヘッドレス起動スモークを
+  入れた（サンドボックス有効で25秒生存または正常終了で合格。
+  サンドボックスのみ失敗は明示警告＋診断用`--no-sandbox`試行で
+  切り分け、両方失敗時のみCI失敗）。スモーク合格は実機保証ではない。
+  Ubuntu 24.04実機でのサンドボックス有効起動・AppArmor雛形の実効性は
+  未検証。(f) glibc検査を配布ZIPへ適用した（ZIP内`fluxer`・
+  `chrome-sandbox`・`studio-engine`・`*.so*`・`*.node`の
+  `.gnu.version_r`を直接読み、最大`GLIBC_2.39`超過またはELF無しは
+  失敗しZIPを残さない。単体確認は
+  `scripts/check-portable-glibc.mjs`）。最低環境はUbuntu 24.04相当
+  （glibc 2.39）で、下位環境での起動は検証済みと書かない。
+  セクションヘッダの無いELF（sstrip等）は文字列走査へフォールバック
+  する。(g) 別ペア実送信を実装した: ソースと同レイアウトで全
+  チャンネル取得し選択ペアだけをローカル抽出する（サーバー側
+  リミックスは恒等、他ペアを混ぜない）。レイアウトを検証できない
+  場合（pactl不在・ソース不在・未知／重複位置・長不一致・範囲外・
+  32ch超）は明示エラー＋無送信＋再試行とし、別ペアを黙って録らない。
+  例外は他ペアが存在しない場合のみ（モノラル、2chでマップ無し、
+  pactl不在時の既定デバイスのペア1-2）。monitorループバックは
+  設計上ステレオダウンミックスのまま。実サーバーの恒等リミックスと
+  実IFの別ペア音声は未検証。設定UIのペア開始は最大62まで表示
+  できるがLinuxは32chまでで、超過は明示エラー＋無送信になる
+  （表示制限はプラットフォーム情報が要るため判断残件）。
+  レイアウト解決はキャプチャ試行ごとに`pactl`を実行し（最大3秒
+  タイムアウト）、pactlが固まる環境では開始・停止がその分遅れ得る。
+  (h) ドリフト補正をPulse／pw-record両経路へ適用した（Windowsと
+  同じ`DriftController`、目標240フレーム＝5ms）。reader上限は
+  ソース別2・全体12へ変更し、上限時は明示エラー＋再試行、空けば
+  自動回復する。停止後に旧断片が再利用リングへ入る競合と
+  pw-record子プロセス／スレッドのリークも修正した。いずれも
+  VM合成・単体テストの範囲で、実PipeWire/Pulse音声は未検証。
+  効率実測（2026-12-15、このLinux環境・エンジン単体、実デスクトップ
+  ではない）: 起動からready中央値1.30ms、list-audio中央値1.38ms
+  （pactl不在を正直に報告）、待機10秒CPU 0.000%・RSS 3,372KiB不変。
+  合成ソーク120秒（固定／追加入力／Bus各チェーンに内蔵4種＝計12、
+  メーター60fps、Discord送信、キャプチャはPulseサーバー不在で無音）で
+  CPUは1コアの4.80%から2.45%へ、RSSは7,328KiBで横ばい（増加なし）、
+  PCMフレーム欠落なし、クラッシュなし。改善は、確定した恒等EQの
+  素通し、無音ブロックの状態解析進行、ゲート／コンプの線形しきい値
+  比較、メーターピークの再計算削減による。音の結果を変えない意図の
+  変更だが、合成ソークの範囲の話であり実信号・実機で音が不変とは
+  保証しない（言い過ぎを避ける）。
+  未測定: 実デスクトップでの起動時間、待機・通話中CPU／メモリ、
+  実信号での処理負荷、実VST3負荷、画面共有エンコード負荷、低スペック
+  実機での値。これらを測ったとは書かない。
+- Linux配布・起動系統の残件修正（対象HEAD `7bc707de` に対する未コミット分、
+  Windows 2026.1216.40成功後、未ビルド・実機未検証）: Linux固有として、
+  ZIP生成でシンボリックリンクをリンクのまま格納し（`zip -y`＋
+  `verbatimSymlinks`）、レガシー`fluxer_desktop -> fluxer`の実体二重化と
+  ビルド機絶対パスへの書換えを止める。glibc検査は拡張子なしヘルパー
+  （`chrome_crashpad_handler`等）も対象にし、ZIP内`fluxer`・
+  `studio-engine`・`chrome-sandbox`・ランチャーの実行権限、
+  `chrome-sandbox`同梱、`LINUX-STARTUP.md`のstock Electron／glibc 2.39
+  開示、AppArmor雛形の`userns`許可、メタデータのglibc上限・最低環境を
+  パッケージ時に証明する（欠落・削除は失敗）。ランチャーはシンボリック
+  リンク／PATH経由でも実体横の`fluxer`を起動し、setuidビットだけでは
+  なく所有者がrootでない`chrome-sandbox`と欠落を警告する（サンドボックス
+  有効が既定、`--no-sandbox`は診断のみ、という原則は不変）。Linux CIは
+  `pnpm install --frozen-lockfile`で対象SHAの再現性を守り、ZIPの
+  SHA-256照合と、試行ごとに分離したヘッドレス起動スモークを行う。
+  Windows流用可能として、`BUILD-METADATA.json`（対象SHA・Electron種別
+  開示）の検証を全OSのポータブルZIPへ広げ、ZIP重複エントリ・パッケージ
+  外へ逃げるシンボリックリンク・ZIP64を明示失敗にする。文書・手順として
+  `LINUX-STARTUP.md`から`PORTABLE.md`の音声要件・既知制限へ案内し、
+  AppArmorプロファイルのパスに空白がある場合の引用を両文書と雛形に
+  明記した。いずれもVM合成パッケージ・単体テストの範囲であり、実機
+  サンドボックス起動・AppArmor実効性・CI成功・実デスクトップ確認では
+  ない。GLIBCXX等のglibc以外の版要件は未検査のままである。
+- Linux UI・プラットフォーム系統の残件修正（対象HEAD `7bc707de` に対する
+  未コミット分、Windows 2026.1216.40成功後、未ビルド・実機未検証）:
+  Linux固有として、画面共有は実効セッションで判定する（Waylandデスクトップ
+  でも`--ozone-platform=x11`（flags設定含む）ならXWaylandクライアントとして
+  通常ピッカー＋範囲指定を使い、ポータルへ委譲して先頭ソースを無言共有
+  しない。検証不能な相対`WAYLAND_DISPLAY`はWaylandと判定しXWaylandの
+  `DISPLAY`へ誤判定しない）。ポータル解決は85秒期限（rendererの90秒期限の
+  内側）を持ち、期限後の遅延成功は破棄して共有せず、空・エラー・時間切れを
+  区別して明示する。画面／ウィンドウのポータル希望は次の要求だけに15秒
+  有効で、開始がポータル到達前に失敗しても次の共有へ漏れない。範囲指定は
+  ピッカーに加え設定の画面共有節と設定検索でもWaylandでは表示せず
+  （保存済み範囲は保持）、設定のVST3追加フォルダ例はOS別パスにする。
+  VST3は素の`.so`モジュールもスキャンで発見し、バンドル内`.so`の更新で
+  スキャンキャッシュが失効する。エディタはX11/EWMH最前面・位置保存を維持し、
+  閉じる時に`_NET_FRAME_EXTENTS`分を差し引いて装飾分の再オープンずれを
+  止め、Waylandのみ（XWaylandなし）・DISPLAY空白・X11非対応エディタは
+  日本語で明示エラーにして音声処理は止めない。PTT既定キーはWindowsのみ
+  右CtrlでLinuxは未割当のまま（Waylandポータルは修飾キー単独を扱えず、
+  割当済みに見せて無言失敗させない。設定で未割当と表示し、右Ctrlを
+  割り当てればevdev/X11経路で使える）。Windows流用可能として、ポータブル
+  判定が不明（取得失敗）の間は自動起動トグル・検索・既定有効化を一切
+  行わず、ポータブルでは自動起動の無効化・Flatpak修復でもホスト登録
+  （通常版の`.desktop`／Runキー）を触らない。文書・手順として本段落を
+  両文書へ同一文で置く。いずれもVM単体テスト（セッション判定・ポータル
+  期限／希望失効・.soスキャン、Xvfb下EWMH最前面・位置・frame extents
+  読み取り）の範囲であり、実Waylandコンポジタ／ポータル共有、実WM
+  （KWin/Mutter等）での最前面・位置適用、実VST3 .soエディタ、実機
+  設定表示の確認ではない。
+- Linux監査残件修正（音声キャプチャ系統、対象HEAD `201d5e51` に対する
+  未コミット修正、未ビルド・実機未検証）: (1) 追加入力停滞期限:
+  追加入力が入力デバイス（エンドポイント）選択の間、固定入力と
+  同じフレーム到達証明（開始猶予2.5秒、フレーム途絶1.5秒）で
+  期限内に名前付き故障（kind `capture-stalled`、フレーム数・
+  最終フレーム経過付き）としてそのストリップだけ無音＋！バッジ・
+  理由表示にし、固定・Bus1・Master OUT・通話は継続する
+  （Master無送信にはしない）。無音サンプルが届く間は故障に
+  せず、フレーム再開で回復し、ミュート／OFF／抑制／割当変更で
+  表示が消える場合は回復と主張せず解除として区別する。表示は
+  既存の追加入力警告条件（選択・ルーティング有り、ミュート／
+  OFF／抑制でない）に従い、集約無音警告は停滞表示を上書き
+  しない。出力ループバック（Linuxモニター）／アプリ出力
+  （pw-record）は無音時にフレームが来ないのが空だが有効な
+  状態のため停滞故障にせず、キャプチャ自体のエラー／再試行と
+  送信中の無音警告で名前付ける。1Hz診断にも追加入力の
+  フレーム数・経過・停滞ラッチを出す。(2) ペア例外範囲:
+  Linuxチャンネルペア抽出の例外を絞り直した。モノラルと
+  2ch（マップ無し・未知・重複含む、他ペアが存在しない）は
+  ペア1-2の通常ステレオ要求を維持して無送信にせず、既知の
+  2chマップは正確抽出する。検証不能時の通常ステレオ例外は
+  既定デバイスのペア1-2だけとし、名前付きデバイスは
+  pactl不在・失敗・未列挙でも明示エラー＋再試行とする
+  （多チャンネルIFの全ペアを黙ってダウンミックスしない）。
+  サンプル仕様欠落を2chと推測せず、マップ単独で検証できる
+  場合は抽出し、仕様とマップの不一致・両方不明は明示
+  エラーとする。上記Linux残件(g)の例外・表示上限の記述は
+  本段落で置換する。設定UIのペア開始上限はLinuxでは30
+  （32ch上限）、Windowsでは62とし、音声共有のペア候補も
+  同じ上限で制限する。Linux上限を超える保存値は保持した
+  まま設定に明示し、キャプチャは上限を名指しした明示
+  エラーで無音とする（別ペア代替なし）。いずれも単体テスト
+  の範囲であり、実PipeWire/Pulse・実IF別ペア・実機表示の
+  確認ではない。
+- 画像／絵文字キャッシュは単独クリアを.33に含めビルド成功・実機未検証。
+  上限値は未決定で未実装（アプリ所有キャッシュが無くChromium任せ。
+  上限実装済みと書かない。UIはクリア専用表示で上限値を主張しない。
+  決定待ち: 上限値／対象範囲／追い出し方式／ポータブル容量予算との
+  関係／使用量表示の要否。数値は勝手に決めない）。
+
+- .32再確認残件のWindows優先修正は2026.1215.33
+  （HEAD `038d0923`）に含まれビルド成功・GitHubアップロード済み・
+  実機未検証: サーバーdeafen時も
+  Discord受信／Monitor／マイクテスト返しを無音化。プラグイン読込中は
+  スロット面に「読込中…」バッジ（故障！と区別、読込中はそのトラック無音）。
+  フィードバック実効上限-12dBは、外部VST3内部ゲインもチェーン出力の
+  ピーク実測ガードで制限する（ピーク基準。広帯域RMSのみの増幅は
+  ピーク天井＋クレスト低減分までが保証範囲）。自己キャプチャ表示へ
+  内蔵インサートゲインを反映。Monitorとマイクテスト返しの二重再生を一本化。
+  画像／絵文字キャッシュは単独クリアを実装（再ダウンロード可能な
+  HTTPキャッシュのみ。ログイン・設定は保持）。上限値は未決定で未実装。
+  Linux成果物のZIP二重化はupload対象をZIP＋SHAのみへ修正（Windowsは
+  二重化なし）。設定説明文の意味欠落3点（範囲指定手順、Busインサート、
+  フリーズ・バイパス保持）を簡潔に復元。getStateハング合流・警告、
+  複数main保存残留、旧wasapi表示判定、警告常時残留を修正。
+  Linux固有残件はその後再開し、上記Linux残件(a)〜(h)のとおり
+  コード修正済み（.34以降）・実機未検証。
+- .33再確認レビュー残件（警告常時表示、外部VST3増幅ガードのRMS限界と
+  Bus合算後測定、getStateのteardown/WM_CLOSE迂回、旧wasapi移行、
+  Monitor重複、Discord新着遅れ最大約10秒）はコード修正済み（.34以降）・
+  実機未検証であり、門合格ではない。警告！バッジは正常時（通常
+  アイドル・未選択入力・情報メモ）には出ず、異常時のみ実際の発生
+  ストリップに理由付きで出る。増幅ガードはピークとRMSの両方を
+  上限化し、Busは寄与別（ループ成分／その他）に合算前測定する。
+  ただし自己キャプチャ経由Bus＋外部プラグイン構成では固定センドの
+  外部増幅も内蔵上限に抑えられ、ピーク/RMS両上限未満の周波数選択的
+  増幅は個別に保証しない（上限到達後は静的-12dB帰還で減衰。
+  割当・保存ゲインは不変）。getStateの永続化キャプチャはteardown/
+  WM_CLOSE含めゲート経由に統一したが、コントローラUI同期用の
+  getStateは未ゲート（同一UIスレッド直列実行のため見送り。ハング時の
+  ウォッチドッグ帰属は不正確になり得る）。画像キャッシュ上限値は
+  未決定・未実装のままで、UIはクリア専用表示と一致している。
+  旧グループ無しwasapi-loopbackは名前ヒントで正規化され（TS／
+  エンジン同一規則）、Monitor重複とDiscord新着遅れ（Gatewayイベントで
+  開いているチャンネルを即時更新、10秒ポーリングはフォールバック）は
+  修正済み。いずれも実機確認後にのみ解消・門合格とする。
+- VM実地試験の発見（2026-12-15、Ubuntu 24.04.5／glibc 2.39、
+  pactl・pw-record不在のVM。疑似確認であり実機確認ではない）:
+  現行ソースのエンジンは起動・list-audio（pactl不在を明示）・合成
+  serve（最小構成レベル・キャプチャ明示エラー・正常終了）を確認。
+  古い`dist-bin/studio-engine`（12-14生成）が残っており旧構成の
+  イベントを出したため、staleなdist-binをHEADの証拠にしないこと
+  （文書・手順）。パッケージングはエンジンの鮮度を再ビルド／検証
+  する前提で扱う。エンジンREADMEの旧記述（Linux stub・旧バス・
+  ドライ通過）は現行へ更新した。
+
+- 監査残件修正（系統B・Discord履歴、対象HEAD `957d1729` に対する
+  未コミット分、未ビルド・実機未検証）: main側履歴RESTは
+  チャンネルごとに直列化し（通常は実行中へ合流、forceは
+  合流するtrailing1件だけ予約）、無効化・poll・新着・明示取得が
+  並行RESTを積まない。待機上限15秒でエラー＋再取得を表示しても
+  実行中RESTの枠は保持し、45秒で放棄してゾンビとして数え
+  （全体上限4件、到達時は新規RESTを発行せず混雑エラー＋再取得）、
+  遅延結果は破棄する。discord.jsのmessages.fetchに
+  AbortSignalが無いため発行済みREST自体は止められず、上限と
+  破棄で有界化する。一時的失敗（レート制限・ネットワーク・
+  時間切れ）は次回実開始を5秒→30秒上限で指数バックオフし、
+  未ログイン・権限不足等の決定的失敗は遅らせない。切断・
+  無効化・トークン差替時は予約を発行せず取り消しエラーとし、
+  実行中はゾンビ化して遅延結果を捨て、セッションが変わった
+  取得は次のREST段へ進まない。renderer側pollは固定10秒間隔を
+  やめ、失敗で10秒→20秒→40秒→80秒→120秒上限へバックオフし
+  （成功で復帰）、新着refreshもバックオフと最小間隔1秒を守る。
+  明示取得はどちらも迂回する。履歴single-flightは20秒で
+  放棄でき（明示放棄も可）、待機者へエラー＋再取得を表示して
+  trailing／次回取得を解放し、放棄済み取得の遅延結果は
+  表示・キャッシュへ反映しない。直近20件・失敗はエラー＋
+  再取得・無言で空にしない原則は維持する。
+
+- 監査残件修正（Discord送信の画面依存停止・固定入力故障、未ビルド・
+  実機未検証）: Discord送信のMaster OUT部分の無送信条件（入力同期
+  未解決・明示選択ガード・固定入力キャプチャ故障）はDiscordモード
+  画面のmount/unmountに依存せず常時効く。同期状態の所有者が遷移
+  ごとにエンジンへ報告し、固定キャプチャ故障はmainが合成して、
+  エンジンのMasterゲートが即時遮断する（旧機器からのランプ漏れ
+  なし）。画面を閉じても旧機器から送らず、解決・回復で同じ送信の
+  Master部分が自動再開する。固定チェーン故障／プラグイン読込中は
+  従来どおりそのトラックだけ無音で他トラックと通話は継続し、
+  Discord tapにも同じ無音が効く。指定出力の直接音声共有はMasterを
+  通らない別経路として遮断対象に含めず、画面共有直接音声は
+  Discordへ加えない（§0.5の分離を維持）。
+
+- 全機能自己確認・監査残件修正（対象HEAD `a5b24cba` に対する未コミット分、
+  未ビルド・実機未検証）: 対象HEAD `a5b24cba`（履歴）で、当時のWindows最新
+  ビルド2026.1215.39（履歴、HEAD `091c429f`）より後の修正はすべて未ビルド
+  である（本文書の旧HEAD記載は履歴であり現行HEADではない）。
+  機能＞安定性＞ポータブル性＞軽量・低CPU/メモリで、要件書・仕様書・
+  設定UI・画面上の全操作・ショートカット・保存済み設定を母集団に
+  音声とDiscordチャット履歴を重点確認し、使えない・届かない・残存を
+  修正した。音声は、固定入力キャプチャがデバイス変更等で作り直されて
+  成功したら回復を照合して旧エラーの無送信を解除し、Masterは
+  publication unmute成功後にのみ送信中と主張し（再起動中は主張を降ろす）、
+  unmute失敗は並行照合で多重計上せず上限15秒バックオフで再試行を
+  継続して回復可能とし、group観測不能な名前解決で既存group付き証明を
+  格下げ上書きしない（null証明は弱い証明で、既定／通信ルートの
+  再起動フォールバックは証明しない）。フリーズは固定・追加入力・Bus1の
+  トラック名右クリックで操作でき操作方法を表示し、メーター表示は
+  計測点の実態と一致させ、手動テスト用Activity死に経路は削除した。
+  Discordは、Bot自身のメッセージ削除をManageMessages無しでも表示・
+  実行でき、手入力ユーザーID DMと開いたDMの下書き・送信入口を統一し、
+  DM直近20件履歴を表示して読めた後に未読を消し、ログイン完了・
+  サーバー追加／削除で一覧が追随し未ログイン・トークン削除で旧表示を
+  消し、操作パネルは表示中チャンネル（ボイス内蔵チャット・DM含む）を
+  対象とし、概要の未取得を「なし」と表示せず、フォーラム／メディアは
+  通常投稿・履歴不可を明示し、全体ミュート等でMasterゲートが閉じたら
+  Discord面へ理由を表示し、ログインは有界時間で失敗理由を表示する。
+  共有・通話は、音声共有候補をアプリ出力・IF／TotalMixループバック
+  入力ペア・出力デバイスとし、出力デバイスは分離証明できる場合のみ
+  共有して証明不能なら理由表示のうえ開始せず（旧「候補のみ」記述は置換済み）、DM切断は鳴動停止HTTPに塞がれず、
+  セルフdeafenで画面共有音声も止め、参加・カメラ・共有停止失敗を
+  UIに明示し、音声共有のみ共有中はON表示で停止できる。
+  ショートカットは保存済み優先PTT（通常PTTとして動作）を発見・
+  個別解除でき、全解除は非表示・レガシー含め本当に全解除し、競合
+  検出はdisable marker含む全カスタムで判定する。設定は、画像／絵文字
+  キャッシュ単独クリアが検索着地先で到達でき、ポータブルで効かない
+  自動起動を表示せず、開発者設定深リンクが着地し、プラグイン警告
+  段数は固定／追加入力／Bus1の外部VST3のみを数え、設定検索は
+  可視性変化に追随する。いずれも実機・実Discord確認後にのみ解消・
+  門合格とし、ビルド成功を解消扱いしない。
+
+- 監査全機能判定・未通過の修正（対象HEAD `c735eaf3` に対する未コミット分、
+  未ビルド・実機未検証）: Discord中央パネルは既定格納のまま、
+  結果が中央にある明示操作はすべて中央を開く（チャンネル／
+  スレッド／ボイス／DM行クリック、右クリックの開く・履歴更新・
+  DM・ボイス参加、通知ジャンプ、明示履歴取得、常設の
+  「操作を開く／格納」）。履歴は取得・保存・描画を分けて証明し、
+  UIはクリック意図でなく着地した取得証明（件数・最新ID・時刻、
+  キャッシュ保存と同時）で状態表示する。格納中もヘッダー下に
+  取得中／取得済み（未描画）／空（有効）／失敗理由＋再取得を
+  区別して表示し、取得できても見えない経路を残さない。
+  権限不足表示は全表面で「Botに権限「…」がありません。
+  Discord側でBotのロール／チャンネルの権限上書きに権限を
+  足してください。」へ統一し（能力行列・右クリック無効理由・
+  履歴・ボイス・各アクション）、右クリック無効項目は理由を
+  項目内とaria-labelに表示する。HEAD表記は§0.5「現在の状態」
+  冒頭の1行を正とし、他は履歴・対象HEADとして読む。
+  実機・実Discord確認後にのみ解消・門合格とし、ビルド成功を
+  解消扱いしない。
+
+- 監査全機能再判定・未通過の修正（対象HEAD `5635a7d2` に対する
+  未コミット分、未ビルド・実機未検証。高9・中高4）:
+  Discord履歴は取得・保存・描画を分けて証明し、SWRキャッシュ回答は
+  元の取得時刻とキャッシュ／stale区別で表示して新規取得と主張しない
+  （時刻不明は不明と表示）。描画済みは中央展開後にDOMの件数・最新
+  メッセージIDが取得証明と一致した場合のみ主張し、開いただけ・不一致は
+  区別して再取得を表示し、未読バッジは描画証明一致時にのみ消す。
+  ログイン・切断・トークン変更・サーバー切替は履歴世代を進めて飛行中
+  取得を放棄し、旧セッション／旧サーバーの遅延結果・証明・キャッシュを
+  新側へ混入させない。右クリック無効項目は全表面で理由を項目内と
+  aria-labelに表示し（理由なし無効・全無効で開かないメニューを残さず）、
+  キーボードでも理由へ到達できる。Discord 429はretry_afterを尊重し、
+  明示取得も回避せず上限45秒までキューして発行するか、上限超は残り待ちを
+  明示して未取得エラー＋再取得とし、無言失敗・無限リトライ・
+  ゾンビ化をしない。直近20件・権限不足名・MessageContent未許可理由・
+  明示取得保証・single-flight／ゲート／バックオフは維持する。
+  VC参加は全経路で接続証明（LiveKit RoomEvent.Connected）到達か、
+  名前付き失敗状態＋日本語理由表示＋再参加導線のどちらかで必ず終わり、
+  無言return・無期限の接続中表示・証明前の接続中主張はしない。各ホップに
+  期限を持つ（ランタイム読込15秒、teardown待ち10秒、ボイスサーバー応答
+  5秒、E2EE初期化10秒、room connect15秒、roomReady後の接続証明10秒）。
+  範囲指定共有はオーバーレイ読込10秒・範囲選択5分・設定保存／フラグ復旧
+  各15秒の期限を持ち、満了・失敗時は理由を表示して何も共有せず、
+  キャンセルでは何も共有しない。画面共有の開始・停止・切替・設定反映は
+  単一mutation所有者を通し世代トークンと操作時点からの期限（表示開始／
+  切替90秒、デバイス30秒、停止15秒、設定30秒）を持ち、置換された保留は
+  成功扱いにせず、期限切れ開始の遅延成功は最新意図が停止ならロールバック
+  停止して失敗表示後に共有を残さない。インサートフリーズ／解除は表示中
+  スロット（固定・In1・Bus1）の項目だけを対象とし非表示スロットの保存項目を
+  破棄せず、凍結中の挿入・複製・コピー・トグルは意図を記録／編集して
+  実スロットは無効のまま、置換は意図移転・削除は自項目のみ、保存・再起動を
+  跨いでも解除でき、項目なしスナップショットは凍結なしへ正規化する。
+  Fluxer Master送信の主張はpublication／unmute成功ではなくLiveKit sender
+  実在・publication unmuted・sender track live・outbound-rtp bytes／packets
+  増加の証明に基づき、0バイト・停滞は明示無送信
+  （master-sender-unproven／stalled）＋バックオフ再試行とし再起動時も同一
+  証明を通す。Discord Mix送信の「中」主張はDAVE遷移後にOpusパケットが
+  実際に送出され（packetsPlayed増加＋最終送出時刻）Master PCMが入った証明に
+  基づき、送出前は「証明待ち」、期限内未証明・送出停滞は明示失敗＋無送信と
+  する。ミュート／PTT／masterSendBlockedゲート変更はrenderer→main→
+  ネイティブエンジンのack（適用値エコー）で確定し、ackなしを適用済みと
+  主張せず、期限・失敗時は再試行のうえフェイルクローズ（Master非活性化＋
+  明示無送信、Discord送信停止／開始拒否、直接音声共有は別経路で不停止）と
+  する。故障時無送信＋明示表示・生マイクバイパスなし、プラグイン故障は
+  当該トラックのみ無音、Discord／Fluxer egress独立は維持する。
+  実機・実Discord確認後にのみ解消・門合格とし、ビルド成功を解消扱いしない。
+
+- 監査全機能再判定・未通過の修正（対象HEAD `7862ac47` に対する
+  未コミット分、未ビルド・実機未検証。高3・中高9）:
+  固定入力キャプチャはフレーム停滞（無音ではなくフレーム自体が
+  来ない）を期限内に明示故障＋無送信とし、回復を検知して再開する。
+  直接音声共有（bus2）はMaster証明と混同せず、publish／sender
+  bytes増加等の到達証明を持ち、未証明・停滞は明示失敗とする。
+  画面共有直接音声有効時の音声共有直接出力・同一出力追加入力の
+  抑止は実信号で証明し、抑止中表示と実信号を一致させ、解除で復帰する。
+  Monitor／マイクテスト返し（Master OUTそのもの）の再生停滞は
+  検知して明示し、無言で止まらない。Discordメッセージ編集は
+  Bot自身のメッセージのみ入口・実行・結果反映・失敗表示を持ち、
+  他者は理由付きで不可とする。Discord受信は復号量と再生sink到達量を
+  分けて証明し、停滞・sink失敗を明示してdeafen無音と区別する。
+  未読／通知バッジは描画証明一致時に取得スナップショット以前の分だけ
+  消去し、格納中・描画前の抑制や古い証明による復活をしない。
+  履歴証明は世代厳密一致・鮮度再判定・直近20件ID列一致で主張し、
+  明示取得は期限内に結果表示か明示エラー＋再取得で必ず終わる
+  （429合算キュー・タイマー遅延時の壁時計執行を含む）。
+  hiddenチャンネルは権限判定不能時にfail-closedで隠し理由を表示する。
+  Discord送信／編集は期限・世代・単一フライトを持ち、期限切れは
+  届いた可能性を明示して二重送信を防ぐ。HEAD表記は§0.5
+  「現在の状態」冒頭の1行を正とする。故障時無送信＋明示表示・
+  生マイクバイパスなし、直近20件・権限不足名・MessageContent
+  未許可理由は維持する。実機・実Discord確認後にのみ解消・門合格とし、
+  ビルド成功を解消扱いしない。
+
+
+- 監査全機能再判定・未通過の修正（対象HEAD `4ffca39b` に対する
+  未コミット分、未ビルド・実機未検証。高0・中高2）:
+  Discord送信証明は汚染を排除する: 無音プライムのOpusパケットは
+  基準後に送出されても証明に数えず、PCMは送信ストリームへ実際に
+  渡せた分だけ数え、DAVE遷移の発見・再遷移・パケットカウンタの
+  後退では旧証明を破棄して再基準化し、証明待ちへ戻す。
+  Discord受信証明も汚染を排除する: rendererのsinkフレーム数は
+  累積カウンタのため、参加・退出後の最初の報告は基準値としてのみ
+  扱い、前回参加のフレームでは今の受信を証明しない。基準を超えた
+  増加だけがsink到達証明になる。Discordボイス参加は全段階合計
+  45秒の総期限を持ち、各段階は残り予算だけを使い、満了は日本語の
+  明示失敗＋再参加導線で終わる。接続中は参加ボタンが取り消しに
+  なり、取り消しで旧参加が復活しない。送信・受信の表示は
+  「送信中（Opus送出確認済み）」「受信中」と証明状態を明示し、
+  意図だけで「中」と主張しない。HEAD表記は§0.5「現在の状態」
+  冒頭の1行を正とする。故障時無送信＋明示表示・生マイク
+  バイパスなしは維持する。実機・実Discord確認後にのみ解消・
+  門合格とし、ビルド成功を解消扱いしない。
+
+
+- 監査全機能再判定・未通過の修正（対象HEAD `d67e5aa7` に対する
+  未コミット分、未ビルド・実機未検証。高0・中高1）:
+  共有rollback／範囲フラグ復旧の失敗を無言にしない。期限切れ・
+  停止後に遅れて開始した画面共有のrollbackは15秒期限を持ち、
+  停止証明（画面共有publication／自ストリーム無し）が取れた場合
+  のみ停止済みとし、失敗・期限切れ・停止未証明・rollback経路
+  無しは「画面共有がまだ続いている可能性」のモーダルで明示する。
+  範囲共有の失敗時に範囲共有／音声共有フラグを復旧できなかった
+  場合は、開始失敗の表示に加えて復旧失敗と影響（次の通常共有の
+  範囲切り取り・音声共有の有効残留の可能性）と設定確認の案内を
+  表示する。HEAD表記は§0.5「現在の状態」冒頭の1行を正とする。
+  故障時無送信＋明示表示・生マイクバイパスなしは維持する。
+  実機確認後にのみ解消・門合格とし、ビルド成功を解消扱いしない。
+
+- Linux音声キャプチャ／エンジン残件修正（対象HEAD `7bc707de`に
+  対する未コミット分、未ビルド・実機未検証。VM実地試験:
+  Ubuntu 24.04.5／glibc 2.39、PipeWire/Pulseサーバーと
+  pw-record/pw-dump/pactl不在、libpulse有。fakeツール合成を
+  含む疑似確認であり実機確認ではない）: 【Linux固有】列挙は
+  pactl不在・故障・固着のいずれでもpw-dumpでアプリ一覧を返し
+  （pactl到達不能時はlist系を省略し総期限9秒で有界化、固着
+  pactlの列挙はVM実測12.09秒→3.04秒）、pw-dumpの対象判定は
+  `Stream/Output/Audio`完全一致とし同一PIDのVideoノードを
+  数えも狙いもしない。自ツリー除外はエンジン自身の子孫も
+  含める（エンジン孤児化時も）。libpulseのdlopen失敗は
+  キャッシュせず、実行中の導入でもキャプチャ再試行で回復
+  する。レイアウト解決／pw-dump実行はキャプチャ停止で即時
+  終了し、固着ツールが設定変更・終了を塞がない（VM実測で
+  shutdown遅延約2.2秒→ほぼ即時）。【Windows流用可能】回復
+  証明は実信号とする: エンドポイント入力とアプリ出力は初回
+  実フレームがリングへ入った後にのみ`capture-recovered`を
+  出し、ストリームが開いただけ・部分フレームでは固定入力
+  エラー／明示無送信を解除しない。出力モニターは無音sinkで
+  フレームが来ないのが正常な空のため開通を証明とし、停滞
+  エンドポイントの期限故障とは区別する。【文書・手順】
+  staleなエンジンバイナリを現行HEADの証拠にしない。
+  実PipeWire/Pulseサーバー、実IF別ペア、実アプリ出力の
+  到達、Waylandは未検証で、実機確認後にのみ解消・門合格と
+  し、ビルド成功を解消扱いしない。
+
+- Linux監査残件修正（サンドボックス起動証明・ozone hint、対象HEAD
+  `201d5e51`に対する未コミット修正、未ビルド・実機未検証）:
+  (1) Ubuntu 24.04サンドボックス起動証明: Linux CIのヘッドレス
+  スモークは、サンドボックス有効起動を証明できなければ失敗する。
+  まず同梱ランチャーのままサンドボックス有効で起動し、失敗したら
+  ZIP同梱`fluxer.apparmor.profile`のパスを展開先`fluxer`の絶対
+  パスへ調整して`/etc/apparmor.d/fluxer`へインストールし
+  `apparmor_parser -r`で読み込んでからサンドボックス有効で再試行
+  する（`LINUX-STARTUP.md`／`PORTABLE.md`の利用者案内と同じ手順。
+  両文書にもCI証明条件を明記した）。どちらかで25秒生存または
+  正常終了した場合のみ合格とし、両方失敗・プロファイル欠落・
+  調整／インストール／読み込み失敗のいずれでもCIを失敗させる。
+  `--no-sandbox`試行は診断ログのみで通過条件にしない。本項は
+  上記Linux残件(e)の「サンドボックスのみ失敗は警告＋診断で
+  切り分け、両方失敗時のみCI失敗」という旧CI通過条件を置換する。
+  Ubuntu 24.04 CIランナーでのAppArmorインストール実効性と実機
+  サンドボックス起動（プロファイル有無とも）は未検証であり、
+  スモーク合格を実機保証と書かない。
+  (2) ozone hint無言共有: 実効セッション判定は
+  `--ozone-platform`だけでなく`--ozone-platform-hint`（flags設定
+  含む）と`ELECTRON_OZONE_PLATFORM_HINT`も入力とし、優先順位は
+  明示`--ozone-platform`＞hintスイッチ＞環境変数hint＞デスク
+  トップセッションとする。`hint=x11`はWaylandデスクトップでも
+  XWaylandとして通常ピッカー＋範囲指定を使い、ポータル経路で
+  列挙先頭ソースを無言共有しない。`hint=auto`はセッションに
+  従い、`hint=wayland`はWaylandセッションでのみWaylandとする
+  （X11／不明セッションでポータル扱いにして無言共有する経路を
+  作らない）。認識できない非空値はWaylandへ解決せず不明として
+  明示ピッカー経路にする。DisplayMedia／PlatformInfo／
+  RegionSelectOverlay／GlobalShortcutsIpc（ポータル親ウィンドウ
+  種別）／LinuxAudioCaptureは単一の読み取り・判定
+  （`ozoneSelectionFromCommandLine`／
+  `resolveEffectiveLinuxSessionType`）を共有し、呼び出し側が
+  `--ozone-platform`だけを見る経路を残さない。グローバル
+  ショートカットのポータル要否はデスクトップセッションのまま
+  とする（XWaylandクライアントでもWaylandデスクトップでは
+  ポータル／evdevが要るため）。優先順位は単体テストで固定した。
+  実Waylandコンポジタでのhint指定起動・共有は未検証であり、
+  実機確認後にのみ解消・門合格とし、ビルド成功を解消扱いしない。
+- Linux監査残件修正（VST3エディタ期限・文書HEAD正本、対象HEAD
+  `201d5e51` に対する未コミット分、未ビルド・実機未検証）:
+  VST3エディタ作成は30秒の期限を持ち、期限の単一所有者は
+  Electron（`EDITOR_OPEN_TIMEOUT_MS`、ネイティブは
+  `EDITOR_OPEN_TIMEOUT_SECS`で鏡写し）とする。Windows側にも
+  エディタ作成期限は無かった（状態取得watchdogのみ）ため
+  両OS共通で、送信から30秒以内に`editor-opened`／
+  `editor-failed`が無ければ名前付き失敗
+  `editor-open-timeout`として状態・ミキサー！バッジへ
+  表面化し、保留主張を解除して再試行可能にする。ベンダー
+  GUI作成はプロセス内で殺せず認証ポップアップ待ちに上限を
+  設けないため、期限満了でも作成・ポップアップは止めず
+  エンジンを保持し、遅れて開けば失敗表示を消して回復する。
+  期限はブラックリスト登録に使わない。Linuxでは作成ハングが
+  共有ロックを保持しても音声ループ側の開く／最前面切替が
+  ロック待ちで止まらず、期限超過後の再試行は同じ名前付き
+  失敗で即答し、二重のエディタスレッドは作らない。
+  プラグイン破棄時のエディタスレッド待ちは3秒で打ち切り、
+  ハング時はオブジェクトを漏らして離脱し音声・通話を
+  止めない（Windowsの3秒ackと同型）。プラグイン故障時の
+  当該トラックのみ無音＋！バッジ、ドライ通過なし、手動
+  バイパス可は維持する。文書HEAD正本は§0.5「現在の状態」
+  冒頭の1行へ統一し、旧HEAD・旧Windows最新表記は履歴と
+  分かる形にした。実VST3エディタのハング・認証
+  ポップアップ・実機表示は未検証であり、ビルド成功を
+  解消扱いしない。HEAD表記は§0.5「現在の状態」冒頭の
+  1行を正とする。
+
+- Linux監査再判定・未通過の修正（サンドボックス起動証明信号・
+  文書HEAD正本、対象HEAD `dac78075` に対する未コミット分、
+  未ビルド・実機未検証）: CIスモークの合格信号を「25秒生存
+  または終了コード0」から、アプリ自身が書く起動証明ファイル
+  （`FLUXER_STARTUP_PROOF_FILE`指定時のみ）へ強めた。証明は
+  メインウィンドウ表示、レンダラのIPC起動確認、
+  `--no-sandbox`スイッチ不在、レンダラプロセスがOSレベル
+  サンドボックス有効と報告することの全てが揃った場合にのみ
+  書かれ、CIは証明ファイルの存在と内容を検証する。生存・
+  終了コード0だけ（スプラッシュ固着、レンダラ消失、
+  サンドボックス無言無効）では合格にしない。
+  `--no-sandbox`診断実行は証明を書かず合格にならない。
+  文書HEAD正本は§0.5「現在の状態」冒頭の1行を対象HEAD
+  `dac78075` へ更新した。実機サンドボックス起動とCI実証明は
+  未検証であり、スモーク合格を実機保証と書かない。HEAD表記は
+  §0.5「現在の状態」冒頭の1行を正とする。
+
+
+- Linux再ビルド失敗の修正（起動証明の成立条件、対象HEAD
+  `c5c1bc63` に対する未コミット分、未ビルド・実機未検証）:
+  最新ワークフロー初実行（run 49628040777）は、AppArmor
+  プロファイル導入後にアプリが起動しメインウィンドウ表示と
+  レンダラIPC起動確認まで届いたが、証明が書かれず失敗した。
+  原因は証明条件の設計不整合で、メインウィンドウのレンダラは
+  上流設計で意図的に `webPreferences.sandbox: false`
+  （preloadが `process.argv`／`process.platform` に依存）のため
+  OSレベルサンドボックス有効を報告できず、条件が原理的に
+  成立しなかった。メインウィンドウのサンドボックス姿勢は変えず、
+  証明が有効化された場合（`FLUXER_STARTUP_PROOF_FILE`指定時）に
+  限り、非表示の証明専用レンダラ（`sandbox: true`、preloadなし、
+  Nodeなし、`about:blank`）を生成し、そのレンダラがOSレベル
+  サンドボックス有効と報告することを証明条件とした。これにより
+  出荷バイナリのChromiumサンドボックス機構（namespace／SUID／
+  AppArmor userns経路）が当該環境で実際に効くことを実証する。
+  証明ファイルには `proofRenderer: true` とサンドボックス有効
+  プロセス種別一覧を含め、CIはそれも検証する。期限満了時は
+  全プロセスの種別とサンドボックス状態をログへ出し、証明専用
+  レンダラは証明書込み後または期限満了時に破棄する。
+  `--no-sandbox`診断実行が証明にならない原則は不変。CI実証明と
+  実機サンドボックス起動は未検証であり、スモーク合格を実機保証と
+  書かない。HEAD表記は§0.5「現在の状態」冒頭の1行を正とする。
+
+
+- Linux監査再判定・未通過の修正（CI証明ペイロードの
+  `proofRenderer` 欠落、対象HEAD `de2cda0d` に対する
+  未コミット分、未ビルド・実機未検証）: CIワークフローは
+  証明ファイルに `proofRenderer: true` を必須としていたが、
+  アプリ側ペイロードがその項目を書いておらず、CI証明が
+  原理的に必ず失敗する状態だった。ペイロード生成を単一関数へ
+  集約し、CI必須項目（`proof`・`windowReady`・
+  `rendererConfirmed`・`rendererSandboxed`・`proofRenderer`・
+  `noSandboxSwitch`）を全て書くことと、サンドボックス有効
+  プロセス種別一覧を含めることを単体テストで固定した。
+  あわせて `proofRenderer` は意図ではなく、証明専用レンダラ
+  自身の読込が解決し生存していることをホップとして証明した
+  場合にのみ主張し、読込失敗・破棄では主張しない。
+  `--no-sandbox`診断実行が証明にならない原則は不変。
+  CI実証明と実機サンドボックス起動は未検証であり、スモーク
+  合格を実機保証と書かない。HEAD表記は§0.5「現在の状態」
+  冒頭の1行を正とする。
+- Linux再ビルド失敗の修正（起動証明のLinux実信号、対象HEAD
+  `77158568` に対する未コミット分、未ビルド・実機未検証）:
+  run 49631560585は証明ステップのみ失敗し、AppArmor
+  プロファイル導入後にメインウィンドウ表示・レンダラIPC起動
+  確認・証明専用レンダラ読込まで届いたが
+  `rendererSandboxed: false` のまま期限満了した。原因は
+  Electronの `ProcessMetric.sandboxed` がdarwin/win32専用
+  （electron.d.tsの `@platform darwin,win32`）で、Linuxでは
+  常に未定義のため、証明条件が原理的に成立しなかったこと。
+  Linuxの証明信号を証明専用レンダラ自身の `/proc` 実証へ
+  置換した: ブラウザプロセスと異なるPID・ネットワーク
+  namespace（Chromium Linuxサンドボックス第1層。namespace
+  経路・SUID経路共通）＋seccomp-bpf有効（
+  `/proc/<pid>/status` の `Seccomp: 2`、第2層）。user
+  namespaceの分離はnamespace経路でのみ生じるため必須とせず
+  証拠として記録し、NoNewPrivsも記録する。`/proc` が読めない
+  場合は不明として証明にしない（フェイルクローズ）。
+  darwin/win32は従来のmetrics信号のまま。証明ファイルには
+  Linux証拠（`linuxSandbox`）を含め、CI必須項目は不変。
+  `--no-sandbox`診断実行が証明にならない原則は不変。
+  CI実証明と実機サンドボックス起動は未検証であり、スモーク
+  合格を実機保証と書かない。HEAD表記は§0.5「現在の状態」
+  冒頭の1行を正とする。
+
+- Windows共通影響チェック（対象HEAD `09e6eea1` に対する未コミット修正、
+  未ビルド・実機未検証）: StartupProofは`FLUXER_STARTUP_PROOF_FILE`未設定時に
+  即終了しWindows通常起動へ影響しない。証明有効時のWindows経路は
+  `ProcessMetric.sandboxed`で判定し、期限はメインウィンドウ表示＋レンダラIPC
+  確認から20秒とする。証明専用ウィンドウはメイン閉鎖・終了開始で破棄し、
+  書込み過性失敗は期限まで再試行する。package-verify全OS検証はWindows ZIP
+  （ルート直下・バックスラッシュ名・DOS属性）で成立し、大文字小文字のみ異なる
+  重複（win32）、ドライブ／UNC／バックスラッシュ形式のリンク脱出、ZIPコメント内
+  EOCD誤認を明示失敗にする。`--platform windows`等の別名は入口で正規化し、
+  対象外platform/archは早期に明示エラーとする。追加入力停滞判定はエンドポイント
+  選択のみに適用し、出力ループバック／アプリ出力の無音時フレーム無しは停滞故障に
+  しない。名前付きエラーで上限付きバックオフ再試行中は停滞期限を凍結し分類済み
+  案内を上書きしない。次のオープン試行には開始猶予2.5秒を全量与え、停滞ラッチは
+  フレーム再開でのみ回復とする。VST3エディタ作成期限30秒は作成開始から測り、
+  読込中は読込側期限（60秒）が所有する。作成中の再オープンは二重作成をキューせず
+  期限内は合流、期限後は`editor-open-timeout`で即答する。認証ポップアップは止めず
+  遅れて開けば回復し、期限はブラックリストに使わず音声・通話は継続する。
+  実Windows・実WASAPI無効化・実認証ポップアップ・実機表示は未検証であり、
+  ビルド成功を解消扱いしない。HEAD表記は§0.5「現在の状態」冒頭の1行を正とする。
+
+- 監査全機能再判定・未通過の修正（bridge reconcile chain無期限滞留、
+  対象HEAD `3b878d4c` に対する未コミット分、未ビルド・実機未検証）:
+  reconcileは単一所有者で直列化＋合流し、実行中1件＋pending1件
+  （最新状態）を超えて積まない。状態push churnで古いフルreconcile
+  （移行・検証・開始/停止期限の再実行）が無制限に滞留し、切断停止や
+  フェイルクローズ反転が末尾で無期限に遅れる経路を閉じた。合流・開始・
+  完了・失敗はカウンタで証拠化しvoice-send状態へ同梱する。
+  voice-sendリスナー（標準マイクpublish/unpublish）配送も単一所有者
+  最新勝ちで合流し、呼び出し側は2秒期限で解放される。期限内に配送が
+  証明できないactivationは`voice-send-listener-timeout`の名前付き
+  明示無送信＋バックオフとし、未証明の標準マイク除去の背後でMasterを
+  主張しない。陳腐化した状態は配送せず、配送timeout・合流は数える。
+  activation待機も最新意図1件へ合流し、再帰チェーン増殖を止める。
+  bridge側send-active遷移も最新意図キューへ合流し、ハングした
+  mute/unmute/publishの背後に陳腐化遷移を積んで再生しない
+  （track.enabled即時無音化は不変、合流はpublishカウンタへ）。
+  bridge開始/停止リトライは上限で放棄せず15秒上限バックオフで継続し、
+  切断時cleanupもリトライ対象とし、停止失敗を数える。固定入力音量移行の
+  単一フライトと標準マイク有効化の単一フライトにも期限（各10秒/15秒）を
+  置き、ハングした下層IPC/デバイス取得が以後の全入口を毒化しない。
+  期限切れは数えて名前付き失敗とし、遅延着地は世代/冪等性で捨てる。
+  実機・実LiveKit・実デバイス未検証であり、ビルド成功を解消扱いしない。
+  HEAD表記は§0.5「現在の状態」冒頭の1行を正とする。
+
+- 監査中高修正（対象HEAD `9dee1466` に対する未コミット修正、未ビルド・実機未検証）: 設定セクション到達は単一所有者・期限5秒・世代・消費1回で管理し、到達証明は要素存在＋アコーディオン展開済みとし、満了は名前付き失敗 `settings-section-navigation-timeout` を画面表示する。分離証明・抑止チップは実効報告年齢（報告内年齢＋レンダラ保持時間）で期限判定し、年齢超過・未測定のProvenはフラグによらず失効・降格し、ポーリング期限2秒・世代・カウンタで凍結を防ぐ。抑止報告は全フィールド完全スナップショットのみ受理し、部分・矛盾・seq/世代/カウンタ後退報告は全体破棄して計数し鮮度を更新しない。証明は実効年齢1000ms期限で失効し、新鮮なProvenでない限り直接共有PCM（bus2）とDiscord共有混入PCM（bus252）はmainで破棄・計数し、Masterのみ（bus253）は止めない。キャプチャ停止は実証カウンタで示す。shared-renderer証明は版アンカー（BUILD_VERSION）必須とし、欠落は名前付き失敗、梱包段でも梱包内レンダラーを再証明する。テストはfluxer_app／fluxer_desktop双方の通常実行経路とCIへ配線し、到達をファイル数・テスト数で証明する。実機全門未了で、ビルド成功・スモーク合格を実機保証と書かない。HEAD表記は§0.5「現在の状態」冒頭の1行を正とする。
+
