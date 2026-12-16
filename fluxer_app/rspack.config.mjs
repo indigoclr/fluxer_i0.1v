@@ -1052,7 +1052,21 @@ export default () => {
 							// still absent means it follows RestTransport's own
 							// chunk. This split is diagnostic only, never a
 							// shipped fix; the structural fix removes it.
-							restTransportBisect: {
+							// Diagnostic only (2026.1216.66): RestTransport
+						// internal bisection. The initialization half
+						// (msg/Logger/constants/Sets) gets its own chunk;
+						// init-start absent means the stop follows it,
+						// init-end without body-start means it follows
+						// the class/helper/http half. Never a shipped
+						// fix; the structural fix removes both splits.
+						restTransportInitBisect: {
+							test: /[\\/]features[\\/]platform[\\/]transport[\\/]RestTransportInit\.ts$/,
+							name: 'rest-transport-init-bisect',
+							priority: 72,
+							enforce: true,
+							chunks: (chunk) => isMainRuntimeChunk(chunk) && chunk.canBeInitial(),
+						},
+						restTransportBisect: {
 								test: /[\\/]features[\\/]platform[\\/]transport[\\/]RestTransport\.ts$/,
 								name: 'rest-transport-bisect',
 								priority: 71,
