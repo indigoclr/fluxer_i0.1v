@@ -1925,15 +1925,31 @@ impl DelayLine {
     }
 }
 
-/// PCM frame framing on stdout: 'FXP1' | bus u8 | channels u8 |
-/// frames u16 LE | seq u32 LE | f32 LE samples.
-pub fn encode_pcm_frame(bus: u8, channels: u8, seq: u32, samples: &[f32], out: &mut Vec<u8>) {
+/// PCM frame framing on stdout: 'FXP2' | bus u8 | channels u8 |
+/// frames u16 LE | seq u32 LE | proof-episode u32 LE | f32 LE
+/// samples. The episode stamps which separation-proof verdict
+/// episode generated the frame: stdout PCM and stderr reports
+/// travel on separate pipes with no cross-stream ordering, so
+/// a bus-2/252 frame generated under a since-blocked (or
+/// since-replaced) Proven verdict could otherwise reach main
+/// after the flip and be forwarded on the new verdict's word.
+/// Main forwards share-containing frames only when the stamp
+/// equals the current fresh Proven episode.
+pub fn encode_pcm_frame(
+    bus: u8,
+    channels: u8,
+    seq: u32,
+    proof_episode: u32,
+    samples: &[f32],
+    out: &mut Vec<u8>,
+) {
     let frames = if channels == 0 { 0 } else { samples.len() / channels as usize };
-    out.extend_from_slice(b"FXP1");
+    out.extend_from_slice(b"FXP2");
     out.push(bus);
     out.push(channels);
     out.extend_from_slice(&(frames as u16).to_le_bytes());
     out.extend_from_slice(&seq.to_le_bytes());
+    out.extend_from_slice(&proof_episode.to_le_bytes());
     for sample in samples {
         out.extend_from_slice(&sanitize(*sample).to_le_bytes());
     }
@@ -2195,13 +2211,16 @@ mod tests {
     #[test]
     fn framing_roundtrip_header() {
         let mut out = Vec::new();
-        encode_pcm_frame(1, 2, 7, &[0.5, -0.5, 0.25, -0.25], &mut out);
-        assert_eq!(&out[0..4], b"FXP1");
-        assert_eq!(out[4], 1);
+        encode_pcm_frame(252, 2, 7, 41, &[0.5, -0.5, 0.25, -0.25], &mut out);
+        assert_eq!(&out[0..4], b"FXP2");
+        assert_eq!(out[4], 252);
         assert_eq!(out[5], 2);
         assert_eq!(u16::from_le_bytes([out[6], out[7]]), 2);
         assert_eq!(u32::from_le_bytes([out[8], out[9], out[10], out[11]]), 7);
-        assert_eq!(out.len(), 12 + 16);
+        // Proof-episode stamp: main drops share frames whose
+        // stamp is not the current Proven episode.
+        assert_eq!(u32::from_le_bytes([out[12], out[13], out[14], out[15]]), 41);
+        assert_eq!(out.len(), 16 + 16);
     }
 
     #[test]
