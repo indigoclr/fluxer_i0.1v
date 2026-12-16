@@ -2,6 +2,16 @@
 
 import '@app/features/app/components/dialogs/components/SettingsSearchHighlight.css';
 import styles from '@app/features/app/components/dialogs/components/AllSettingsRenderer.module.css';
+import {
+	dispatchSettingsSectionOpen,
+	findReachableSettingsSectionElement,
+	isSettingsSectionInScrollView,
+	SETTINGS_SECTION_REACH_DEADLINE_MS,
+	SETTINGS_SECTION_REACH_INTERVAL_MS,
+	settingsPendingSectionReachOwner,
+	settingsSearchReachOwner,
+	settingsSectionReachFailureText,
+} from '@app/features/app/components/dialogs/components/SettingsSectionReach';
 import {FavoritesSettingsInlineContent} from '@app/features/favorites/components/FavoritesSettings';
 import {
 	clearHighlights,
@@ -49,6 +59,13 @@ interface AllSettingsRendererProps {
 	searchResults: Array<SettingsSearchResult>;
 	groupedSettingsTabs: Record<string, Array<SettingsTab>>;
 	initialGuildId?: string;
+	/** A live pending-section intent (sidebar/deep link) owns
+	 * the scroll landing: search still proves every matched
+	 * section expanded, but must not scroll-fight the pending
+	 * owner. Landing is still proven, never assumed: search
+	 * claims reached only when the first match is actually in
+	 * the scroll viewport (landed by whichever owner). */
+	pendingSectionId?: string | null;
 }
 
 interface SettingsSectionProps {
@@ -230,10 +247,13 @@ const SettingsSection: React.FC<SettingsSectionProps> = React.memo(
 	settingsSectionPropsEqual,
 );
 export const AllSettingsRenderer: React.FC<AllSettingsRendererProps> = observer(
-	({searchQuery, searchResults, initialGuildId}) => {
+	({searchQuery, searchResults, initialGuildId, pendingSectionId = null}) => {
 		const containerRef = useRef<HTMLDivElement>(null);
 		const [expandedTabs, setExpandedTabs] = useState<Set<UserSettingsTabType>>(new Set());
 		const previousQueryRef = useRef<string>('');
+		const [sectionReachFailure, setSectionReachFailure] = useState<string | null>(null);
+		const pendingSectionIdRef = useRef(pendingSectionId);
+		pendingSectionIdRef.current = pendingSectionId;
 		const isSearchActive = searchQuery.trim().length > 0;
 		useEffect(() => {
 			if (searchQuery !== previousQueryRef.current) {
@@ -241,6 +261,318 @@ export const AllSettingsRenderer: React.FC<AllSettingsRendererProps> = observer(
 				previousQueryRef.current = searchQuery;
 			}
 		}, [searchQuery, searchResults]);
+		// Search reach: every matched collapsible section must
+		// open (its children are unmounted while collapsed, so
+		// the matched control neither highlights nor updates)
+		// and the first match must land in view. Reach is
+		// proven only when every matched section exists in the
+		// results container and is expanded — proving only the
+		// first left later matched sections collapsed with no
+		// failure named, and stopping the open dispatch at
+		// first proof meant a late-mounting section never even
+		// received it. Retry until the deadline (tab expansion,
+		// profile load), then show a named failure for the
+		// first unreached section. Once proven the loop stops,
+		// so a later manual collapse is not fought. The intent
+		// is owned by the shared search owner (module scope):
+		// clearing the query or crossing the breakpoint
+		// unmounts this renderer, and a private gate/clock here
+		// restarted the deadline and zeroed the counters on
+		// every remount.
+		const matchedSectionIds = searchResults.flatMap((result) =>
+			result.matchedItems.flatMap((item) => (item.sectionId ? [item.sectionId] : [])),
+		);
+		const matchedSectionKey = [...new Set(matchedSectionIds)].join('\u0000');
+		const hadSearchQueryRef = useRef(false);
+		const searchGenerationRef = useRef(0);
+		useEffect(() => {
+			const owner = settingsSearchReachOwner();
+			if (!searchQuery.trim()) {
+				// Clear only on this instance's own
+				// non-empty -> empty transition: mounting with
+				// an empty query (breakpoint switch, a retained
+				// duplicate copy) settled the shared intent
+				// another surface was still proving, resetting
+				// its deadline and counters.
+				if (hadSearchQueryRef.current && searchGenerationRef.current !== 0) {
+					// Scoped to this surface's generation: a
+					// newer query another surface began must
+					// not be settled by this empty transition.
+					owner.clear(Date.now(), searchGenerationRef.current);
+					setSectionReachFailure(null);
+				}
+				hadSearchQueryRef.current = false;
+				return;
+			}
+			hadSearchQueryRef.current = true;
+			if (matchedSectionKey === '') {
+				const churned = owner.peek();
+				if (churned != null && churned.query !== searchQuery) {
+					// New query with no matched sections: the old
+					// intent ends (expired if past its deadline,
+					// else superseded) and its failure alert must
+					// not stay up over the new query's results.
+					owner.clear(Date.now(), churned.generation);
+					setSectionReachFailure(null);
+					return;
+				}
+				// Matched set churned to empty under the same
+				// query (async index/profile load): keep the
+				// intent and its deadline. The deadline timer
+				// must survive the empty segment too: cleanup
+				// cleared the previous segment's timer, so
+				// matches that never returned left the intent
+				// live forever with no named failure and no
+				// expiry counter.
+				if (churned == null || !owner.isLive(churned.generation)) return;
+				const churnGeneration = churned.generation;
+				searchGenerationRef.current = churnGeneration;
+				let deadlineTimer = 0;
+				const armChurnDeadline = (deadlineAtMs: number): void => {
+					deadlineTimer = window.setTimeout(
+						() => {
+							// A duplicate surface may have extended
+							// the deadline (never-seen sections)
+							// after this segment armed: expiring on
+							// the stale snapshot defeated the
+							// extension and counted a false expiry.
+							const current = owner.peek();
+							if (
+								current?.generation === churnGeneration &&
+								owner.isLive(churnGeneration) &&
+								current.deadlineAtMs > Date.now()
+							) {
+								armChurnDeadline(current.deadlineAtMs);
+								return;
+							}
+							if (!owner.claim(churnGeneration, 'expired', Date.now())) return;
+							setSectionReachFailure(
+								settingsSectionReachFailureText(
+									current?.lastSectionIds[0] ??
+										churned.lastSectionIds[0] ??
+										searchQuery,
+									Math.max(churned.attempts, current?.attempts ?? 0),
+									owner.counters(),
+								),
+							);
+						},
+						Math.max(0, deadlineAtMs - Date.now()),
+					);
+				};
+				armChurnDeadline(churned.deadlineAtMs);
+				return () => window.clearTimeout(deadlineTimer);
+			}
+			const sectionIds = matchedSectionKey.split('\u0000');
+			const intent = owner.beginOrResume(searchQuery, sectionIds, Date.now());
+			searchGenerationRef.current = intent.generation;
+			if (!intent.resumed) setSectionReachFailure(null);
+			if (!owner.isLive(intent.generation)) {
+				// Terminated generation with the same matched
+				// set (remount after a reach/expiry): nothing
+				// owes proof. Re-show a settled expiry instead
+				// of arming a loop whose every tick reads
+				// 'reached' against a dead generation.
+				if (intent.outcome === 'expired') {
+					setSectionReachFailure(
+						settingsSectionReachFailureText(
+							sectionIds[0] ?? searchQuery,
+							intent.attempts,
+							owner.counters(),
+							),
+					);
+				} else if (intent.outcome === 'reached') {
+					setSectionReachFailure(null);
+				}
+				return;
+			}
+			const generation = intent.generation;
+			const firstId = sectionIds[0] as string;
+			let unreachedId = firstId;
+			let attempts = intent.attempts;
+			const finish = (expired: boolean): void => {
+				// A late landing past the generation deadline is
+				// an expiry, not a reach (owner.claim converts).
+				const claimed = owner.claim(
+					generation,
+					expired ? 'expired' : 'reached',
+					Date.now(),
+				);
+				// Stop this surface's loop even when another
+				// surface claimed the generation: returning
+				// with the interval armed ticked tryReach ->
+				// 'reached' -> finish forever.
+				window.clearInterval(timer);
+				window.clearTimeout(deadlineTimer);
+				if (!claimed) {
+					// Another surface settled this generation:
+					// mirror its outcome instead of leaving this
+					// copy's stale alert (or missing failure)
+					// up after the claiming surface unmounts.
+					const settled = owner.peek();
+					if (settled?.generation === generation && settled.outcome === 'expired') {
+						setSectionReachFailure(
+							settingsSectionReachFailureText(
+								unreachedId,
+								Math.max(attempts, settled.attempts),
+								owner.counters(),
+							),
+						);
+					} else if (settled?.generation === generation && settled.outcome === 'reached') {
+						setSectionReachFailure(null);
+					}
+					return;
+				}
+				// The owner may have extended the deadline
+				// (never-seen sections from a duplicate
+				// surface) after this segment's snapshot:
+				// judge expiry by the owner's current
+				// deadline, not the stale snapshot, or a
+				// reach inside the extension showed the
+				// failure alert beside a reached counter.
+				const currentDeadlineAtMs =
+					owner.peek()?.generation === generation
+						? (owner.peek()?.deadlineAtMs ?? intent.deadlineAtMs)
+						: intent.deadlineAtMs;
+				const actuallyExpired =
+					expired || Date.now() > currentDeadlineAtMs + SETTINGS_SECTION_REACH_INTERVAL_MS;
+				if (actuallyExpired) {
+					setSectionReachFailure(
+						settingsSectionReachFailureText(unreachedId, attempts, owner.counters()),
+					);
+				} else {
+					// A later churn segment reaching the sections
+					// clears an earlier segment's expiry alert:
+					// leaving it up claimed failure for a section
+					// now proven on screen.
+					setSectionReachFailure(null);
+				}
+			};
+			// 'unlanded' (all expanded, first match not in the
+			// viewport) is distinct from 'unexpanded': while a
+			// pending-section intent owns the scroll, landing is
+			// that owner's job and the search deadline must not
+			// expire as a false failure for a scroll it was
+			// forbidden to perform.
+			// The pending prop alone is not ownership proof:
+			// once that intent settled (claimed/invalidated)
+			// and no live pending intent owns the scroll, a
+			// stale prop must not defer search landing to the
+			// cap and expire it. A not-yet-begun intent (no
+			// settled record) still owns the wait.
+			const pendingOwnsScroll = (): boolean => {
+				const pendingId = pendingSectionIdRef.current;
+				if (pendingId == null) return false;
+				const pendingOwner = settingsPendingSectionReachOwner();
+				return (
+					pendingOwner.hasLiveIntent() ||
+					!pendingOwner.hasSettledSectionIntent(pendingId)
+				);
+			};
+			const tryReach = (): 'reached' | 'unexpanded' | 'unlanded' => {
+				if (!owner.isLive(generation)) return 'reached';
+				attempts = owner.recordAttempt(generation, Date.now());
+				for (const sectionId of sectionIds) dispatchSettingsSectionOpen(sectionId);
+				let firstElement: HTMLElement | null = null;
+				for (const sectionId of sectionIds) {
+					// Reachable copy, scanning past hidden duplicates
+					// of the same section in other result tabs.
+					const element = findReachableSettingsSectionElement(containerRef.current, sectionId);
+					if (!element) {
+						unreachedId = sectionId;
+						return 'unexpanded';
+					}
+					if (sectionId === firstId) firstElement = element;
+				}
+				if (firstElement == null) return 'unexpanded';
+				if (pendingOwnsScroll()) {
+					// A live pending-section intent owns the
+					// scroll: do not scroll-fight it, but do not
+					// claim landing on expansion alone either.
+					// Proof is the first match actually in the
+					// viewport; until then keep retrying, and
+					// once the pending intent lands/consumes,
+					// the next tick scrolls and proves here.
+					if (!isSettingsSectionInScrollView(firstElement)) {
+						unreachedId = firstId;
+						return 'unlanded';
+					}
+					return 'reached';
+				}
+				const scroller = firstElement.closest('[data-settings-scroll-container]');
+				if (scroller instanceof HTMLElement) {
+					const top =
+						scroller.scrollTop +
+						(firstElement.getBoundingClientRect().top -
+							scroller.getBoundingClientRect().top) -
+						24;
+					scroller.scrollTo({top: Math.max(0, top), behavior: 'auto'});
+				} else {
+					firstElement.scrollIntoView({behavior: 'auto', block: 'start'});
+				}
+				// Landing proof, not scroll intent: the first match
+				// heading must be inside the viewport after scrolling.
+				if (!isSettingsSectionInScrollView(firstElement)) {
+					unreachedId = firstId;
+					return 'unlanded';
+				}
+				return 'reached';
+			};
+			const frame = window.requestAnimationFrame(() => {
+				if (tryReach() === 'reached') finish(false);
+			});
+			const timer = window.setInterval(() => {
+				if (tryReach() === 'reached') finish(false);
+			}, SETTINGS_SECTION_REACH_INTERVAL_MS);
+			// Deadline, with a bounded wait while the pending
+			// owner holds the scroll: recheck each interval
+			// until it consumes or the intent cap
+			// (anchor + 2*deadline) passes, then expire by name.
+			// Expiring at the first deadline while forbidden to
+			// scroll named a failure the search never had a
+			// chance to prevent; waiting unbounded would let a
+			// stuck pending intent postpone it forever.
+			let deadlineTimer = 0;
+			const armDeadline = (delayMs: number): void => {
+				deadlineTimer = window.setTimeout(() => {
+					// Deadline extension by a duplicate surface
+					// (never-seen sections) after this segment
+					// armed: re-arm to the owner's current
+					// deadline instead of expiring inside the
+					// extension on the stale snapshot.
+					const current = owner.peek();
+					if (
+						current?.generation === generation &&
+						owner.isLive(generation) &&
+						current.deadlineAtMs > Date.now() + SETTINGS_SECTION_REACH_INTERVAL_MS
+					) {
+						armDeadline(current.deadlineAtMs - Date.now());
+						return;
+					}
+					const outcome = tryReach();
+					if (outcome === 'reached') {
+						finish(false);
+						return;
+					}
+					const capAtMs =
+						intent.startedAtMs + 2 * SETTINGS_SECTION_REACH_DEADLINE_MS;
+					if (outcome === 'unlanded' && pendingOwnsScroll() && Date.now() < capAtMs) {
+						armDeadline(SETTINGS_SECTION_REACH_INTERVAL_MS);
+						return;
+					}
+					finish(true);
+				}, delayMs);
+			};
+			armDeadline(Math.max(0, intent.deadlineAtMs - Date.now()));
+			return () => {
+				window.cancelAnimationFrame(frame);
+				window.clearInterval(timer);
+				window.clearTimeout(deadlineTimer);
+				// No abandonment on unmount/churn: the shared
+				// owner keeps the intent, anchor and counters for
+				// the next segment/surface. Query clear and query
+				// change settle it in the owner.
+			};
+		}, [searchQuery, matchedSectionKey]);
 		useEffect(() => {
 			if (!searchQuery.trim() || !containerRef.current) {
 				clearHighlights();
@@ -300,7 +632,12 @@ export const AllSettingsRenderer: React.FC<AllSettingsRendererProps> = observer(
 				className={styles.searchResultsContainer}
 				data-flx="app.all-settings-renderer.search-results-container"
 			>
-				<div className={styles.resultsHeader} data-flx="app.all-settings-renderer.results-header">
+				{sectionReachFailure != null && (
+				<p role="alert" data-flx="app.all-settings-renderer.section-reach-failure">
+					{sectionReachFailure}
+				</p>
+			)}
+			<div className={styles.resultsHeader} data-flx="app.all-settings-renderer.results-header">
 					<Trans>
 						Found{' '}
 						<Plural value={resultCount} one="# result" other="# results" data-flx="app.all-settings-renderer.plural" />{' '}
