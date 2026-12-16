@@ -10,6 +10,16 @@ import styles from '@app/features/app/components/dialogs/components/DesktopSetti
 import {LogoutModal} from '@app/features/app/components/dialogs/components/LogoutModal';
 import {SettingsModalHeader} from '@app/features/app/components/dialogs/components/SettingsModalHeader';
 import {SettingsSearch} from '@app/features/app/components/dialogs/components/SettingsSearch';
+import {
+	findReachableSettingsSectionElement,
+	isSettingsSectionInScrollView,
+	SETTINGS_SECTION_REACH_DEADLINE_MS,
+	SETTINGS_SECTION_REACH_INTERVAL_MS,
+	settingsPendingSectionReachOwner,
+	settingsSearchReachOwner,
+	settingsSectionReachDeadlinePassed,
+	settingsSectionReachFailureText,
+} from '@app/features/app/components/dialogs/components/SettingsSectionReach';
 import {SettingsCurrentTabProvider} from '@app/features/app/components/dialogs/shared/SettingsCurrentTabContext';
 import {
 	SettingsModalDesktopContent,
@@ -123,17 +133,155 @@ interface DesktopSettingsViewProps {
 	onPendingSectionConsumed?: () => void;
 }
 
-const PendingSectionScroller: React.FC<{section: string | null; onConsumed: () => void}> = ({section, onConsumed}) => {
+const PendingSectionScroller: React.FC<{
+	section: string | null;
+	/** Tab identity of the intent: the same section id
+	 * requested in a different tab is a new intent with its
+	 * own deadline, not a continuation of the old tab's. */
+	intentKey: string;
+	onConsumed: (section: string) => void;
+	onFailure: (message: string | null) => void;
+}> = ({section, intentKey, onConsumed, onFailure}) => {
 	const ctx = useScrollSpyContext();
+	const ctxRef = useRef(ctx);
+	ctxRef.current = ctx;
+	const onConsumedRef = useRef(onConsumed);
+	onConsumedRef.current = onConsumed;
+	const onFailureRef = useRef(onFailure);
+	onFailureRef.current = onFailure;
+	const hadSectionRef = useRef(false);
+	const generationRef = useRef(0);
 	useEffect(() => {
-		if (!section || !ctx) return;
-		const frame = window.requestAnimationFrame(() => {
-			if (ctx.scrollToSection(section)) {
-				onConsumed();
+		// Shared single owner across desktop/mobile surfaces:
+		// crossing the mobile breakpoint unmounts this view,
+		// and a private gate/clock here restarted the 5 s
+		// deadline, reset counters and dropped the failure.
+		const owner = settingsPendingSectionReachOwner();
+		if (!section) {
+			// Invalidate only on this surface's own
+			// section -> cleared transition: mounting with
+			// no section (breakpoint switch before the
+			// pending prop lands, a duplicate copy) killed
+			// the live intent another surface owned, and
+			// the section arriving a tick later restarted
+			// a fresh 5 s deadline with a superseded count.
+			if (hadSectionRef.current) {
+				// Scoped to this surface's generation: a newer
+				// intent another surface began meanwhile must
+				// not be killed by this cleared prop.
+				owner.invalidate(Date.now(), generationRef.current);
 			}
+			hadSectionRef.current = false;
+			return;
+		}
+		hadSectionRef.current = true;
+		// Bounded retry with a named deadline and reach proof:
+		// the target section may mount after the first frame
+		// (tab switch, profile load, search clearing), and a
+		// collapsible section must actually expand — scrolling
+		// to a closed heading is not arrival. Expiry is shown
+		// to the user, not only logged; consumption is once
+		// per intent generation.
+		const intent = owner.beginOrResume(section, Date.now(), intentKey);
+		const generation = intent.generation;
+		generationRef.current = generation;
+		onFailureRef.current(null);
+		let attempts = intent.attempts;
+		const finish = (expired: boolean): void => {
+			// A throttled tick landing long after the deadline
+			// is an expiry, not a reach (see owner.claim).
+			const actuallyExpired =
+				expired || settingsSectionReachDeadlinePassed(intent.startedAtMs, Date.now());
+			const claimed = owner.claim(
+				generation,
+				actuallyExpired ? 'expired' : 'reached',
+				Date.now(),
+			);
+			// Stop this surface's loop even when the other
+			// surface claimed the generation (breakpoint
+			// switch): an armed interval ticked tryScroll ->
+			// true -> finish forever.
+			window.clearInterval(timer);
+			window.clearTimeout(deadlineTimer);
+			if (!claimed) {
+				// Another surface settled this generation:
+				// mirror its outcome and consume the stale
+				// prop, or this copy hangs with no failure
+				// shown after the claiming surface unmounts.
+				const settled = owner.settledIntent(generation);
+				if (settled != null && settled.outcome !== 'superseded' && !owner.hasLiveIntent()) {
+					if (settled.outcome === 'expired') {
+						onFailureRef.current(
+							settingsSectionReachFailureText(
+								section,
+								Math.max(attempts, settled.attempts),
+								owner.counters(),
+							),
+						);
+					}
+					onConsumedRef.current(section);
+				}
+				return;
+			}
+			expired = actuallyExpired;
+			if (expired) {
+				console.warn(`[settings] section navigation deadline expired: ${section}`);
+				onFailureRef.current(
+					settingsSectionReachFailureText(section, attempts, owner.counters()),
+				);
+			}
+			onConsumedRef.current(section);
+		};
+		const tryScroll = (): boolean => {
+			if (!owner.isLive(generation)) return true;
+			attempts = owner.recordAttempt(generation);
+			try {
+				if (!(ctxRef.current?.scrollToSection(section) ?? false)) return false;
+			} catch {
+				// A throwing scroll hop is a failed attempt, not
+				// a dead loop: the deadline below still names it.
+				return false;
+			}
+			// Proof reads a reachable copy inside the settings
+			// scroll container (scanning past hidden duplicates,
+			// not the first duplicate in the document) whose
+			// heading has actually landed in the container's
+			// viewport: expanded-but-below-the-fold is not arrival.
+			const element = findReachableSettingsSectionElement(
+				document,
+				section,
+				(candidate) => candidate.closest('[data-settings-scroll-container]') != null,
+			);
+			return element != null && isSettingsSectionInScrollView(element);
+		};
+		const frame = window.requestAnimationFrame(() => {
+			if (tryScroll()) finish(false);
 		});
-		return () => window.cancelAnimationFrame(frame);
-	}, [section, ctx, onConsumed]);
+		const timer = window.setInterval(() => {
+			if (tryScroll()) finish(false);
+		}, SETTINGS_SECTION_REACH_INTERVAL_MS);
+		// The deadline is its own timer: checking it only after
+		// a failed interval tick let a throttled/throwing tick
+		// postpone the named failure past the deadline.
+		const deadlineTimer = window.setTimeout(
+			() => {
+				if (!tryScroll()) finish(true);
+				else finish(false);
+			},
+			Math.max(0, intent.startedAtMs + SETTINGS_SECTION_REACH_DEADLINE_MS - Date.now()),
+		);
+		return () => {
+			window.cancelAnimationFrame(frame);
+			window.clearInterval(timer);
+			window.clearTimeout(deadlineTimer);
+			// No invalidate on unmount: a surface switch
+			// (desktop<->mobile) remounts the other surface
+			// with the same pending section, which resumes
+			// this intent under the shared owner. Abandonment
+			// is owned by the section clearing (above) or by
+			// a newer intent superseding it in beginOrResume.
+		};
+	}, [section, intentKey]);
 	return null;
 };
 
@@ -207,10 +355,11 @@ interface SidebarSectionsProps {
 	isSelectedTab: boolean;
 	expanded: boolean;
 	currentUserCreatedAt: Date | null;
+	onSectionNavigate?: () => void;
 }
 
 const SidebarSections: React.FC<SidebarSectionsProps> = observer(
-	({tabType, tabId, isSelectedTab, expanded, currentUserCreatedAt}) => {
+	({tabType, tabId, isSelectedTab, expanded, currentUserCreatedAt, onSectionNavigate}) => {
 		const {i18n} = useLingui();
 		const scrollSpyContext = useScrollSpyContext();
 		const sections = getSidebarSectionsForTab(tabType, i18n, currentUserCreatedAt);
@@ -219,10 +368,15 @@ const SidebarSections: React.FC<SidebarSectionsProps> = observer(
 		}
 		const activeSectionId = isSelectedTab ? (scrollSpyContext?.activeSectionId ?? null) : null;
 		const handleSectionClick = (sectionId: string) => {
-			if (isSelectedTab && scrollSpyContext) {
-				scrollSpyContext.scrollToSection(sectionId);
-				return;
-			}
+			// Every sidebar section click goes through the
+			// pending-section reach loop. The old same-tab fast
+			// path returned on scrollToSection's boolean alone:
+			// landing on a still-collapsed accordion (or a
+			// hidden duplicate) counted as arrival with no
+			// expansion proof, no deadline and no failure
+			// display, and a stale failure alert from an earlier
+			// intent stayed up after a successful click.
+			onSectionNavigate?.();
 			ComponentBus.dispatch('USER_SETTINGS_TAB_SELECT', {tab: tabType, section: sectionId});
 		};
 		return (
@@ -339,17 +493,39 @@ export const DesktopSettingsView: React.FC<DesktopSettingsViewProps> = observer(
 			return () => clearTimeout(timer);
 		}, [searchQuery]);
 		const isSearchActive = debouncedSearchQuery.trim().length > 0;
+		const wasSearchActiveRef = useRef(false);
+		const lastSearchQueryRef = useRef('');
+		useEffect(() => {
+			// Clearing the query unmounts the search renderer
+			// before its empty-query branch can run: settle the
+			// shared search intent here (expired past its
+			// deadline, else superseded; counters persist), so
+			// retyping the same query starts a fresh intent
+			// instead of inheriting the capped old anchor.
+			// Only the active -> cleared transition settles
+			// the intent: mounting inactive (breakpoint
+			// switch, query state not yet restored) cleared
+			// the shared search intent another surface was
+			// proving and reset its deadline/counters.
+			if (isSearchActive) lastSearchQueryRef.current = debouncedSearchQuery;
+			if (!isSearchActive && wasSearchActiveRef.current) {
+				// Scoped to the intent for the query this surface
+				// cleared: a newer query another surface began
+				// meanwhile must not be settled by this transition.
+				const searchOwner = settingsSearchReachOwner();
+				const current = searchOwner.peek();
+				if (current != null && current.query === lastSearchQueryRef.current) {
+					searchOwner.clear(Date.now(), current.generation);
+				}
+			}
+			wasSearchActiveRef.current = isSearchActive;
+		}, [isSearchActive, debouncedSearchQuery]);
 		const {showUnsavedBanner, flashBanner, tabData, checkUnsavedChanges} = useUnsavedChangesFlash(
 			selectedTab ?? undefined,
 		);
 		const handleLogout = () => {
 			if (checkUnsavedChanges()) return;
 			ModalCommands.push(modal(() => <LogoutModal data-flx="app.desktop-settings-view.handle-logout.logout-modal" />));
-		};
-		const handleTabSelect = (tabType: UserSettingsTabType) => {
-			if (checkUnsavedChanges()) return;
-			onTabSelect(tabType);
-			setSearchQuery('');
 		};
 		const handleApplicationsBreadcrumbClick = useCallback(() => {
 			if (checkUnsavedChanges()) return;
@@ -360,14 +536,42 @@ export const DesktopSettingsView: React.FC<DesktopSettingsViewProps> = observer(
 			ModalCommands.pop();
 		};
 		const pendingScrollSection = pendingSection ?? initialPendingSection;
-		const handlePendingSectionConsumed = useCallback(() => {
-			if (pendingSection) {
-				onPendingSectionConsumed?.();
-			}
-			if (initialPendingSection) {
+		const [sectionReachFailure, setSectionReachFailure] = useState<string | null>(null);
+		// A newer explicit intent supersedes the initial
+		// deep-link section instead of queueing behind it (the
+		// old consume cleared both, so the initial intent was
+		// silently eaten; consuming only the landed one would
+		// yank the user back to the stale section afterwards).
+		useEffect(() => {
+			if (pendingSection && initialPendingSection && pendingSection !== initialPendingSection) {
 				setInitialPendingSection(null);
 			}
-		}, [initialPendingSection, onPendingSectionConsumed, pendingSection]);
+		}, [pendingSection, initialPendingSection]);
+		const handlePendingSectionConsumed = useCallback(
+			(section: string) => {
+				if (pendingSection === section) {
+					onPendingSectionConsumed?.();
+				}
+				if (initialPendingSection === section) {
+					setInitialPendingSection(null);
+				}
+			},
+			[initialPendingSection, onPendingSectionConsumed, pendingSection],
+		);
+		const handleTabSelect = (tabType: UserSettingsTabType) => {
+			if (checkUnsavedChanges()) return;
+			// Manual tab navigation is the newest intent: it
+			// supersedes a pending section intent (which would
+			// otherwise hijack the scroll in the new tab or
+			// expire as a spurious failure) and clears a stale
+			// reach-failure alert from an earlier intent.
+			if (pendingScrollSection != null) {
+				handlePendingSectionConsumed(pendingScrollSection);
+			}
+			setSectionReachFailure(null);
+			onTabSelect(tabType);
+			setSearchQuery('');
+		};
 		const filterResult: FilteredSettingsResult = useMemo(() => {
 			if (!isSearchActive) {
 				return {groupedTabs: groupedSettingsTabs, searchResults: []};
@@ -663,6 +867,11 @@ export const DesktopSettingsView: React.FC<DesktopSettingsViewProps> = observer(
 						onClose={handleClose}
 						data-flx="app.desktop-settings-view.settings-modal-header"
 					/>
+					{sectionReachFailure != null && (
+						<p role="alert" data-flx="app.desktop-settings-view.section-reach-failure">
+							{sectionReachFailure}
+						</p>
+					)}
 					<SettingsModalDesktopScroll
 						scrollKey={scrollKey}
 						scrollerRef={setScrollContainer}
@@ -674,6 +883,7 @@ export const DesktopSettingsView: React.FC<DesktopSettingsViewProps> = observer(
 								searchResults={searchResults}
 								groupedSettingsTabs={filteredGroupedTabs}
 								initialGuildId={initialGuildId}
+								pendingSectionId={pendingScrollSection}
 								data-flx="app.desktop-settings-view.all-settings-renderer"
 							/>
 						) : (
@@ -712,9 +922,17 @@ export const DesktopSettingsView: React.FC<DesktopSettingsViewProps> = observer(
 				<SettingsTreeProvider value={treeApi} data-flx="app.desktop-settings-view.settings-tree-provider">
 					{content}
 				</SettingsTreeProvider>
+				{/* Search no longer suspends the pending intent:
+				    nulling the section stopped its deadline clock
+				    with no failure display for as long as the
+				    query stayed up. The reach loop proves the
+				    section inside the scroll container (search
+				    results included) or expires by name. */}
 				<PendingSectionScroller
 					section={pendingScrollSection}
+					intentKey={selectedTab ?? ''}
 					onConsumed={handlePendingSectionConsumed}
+					onFailure={setSectionReachFailure}
 					data-flx="app.desktop-settings-view.pending-section-scroller"
 				/>
 			</ScrollSpyProvider>
