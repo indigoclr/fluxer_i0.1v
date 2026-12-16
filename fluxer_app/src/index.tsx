@@ -12,4 +12,12 @@ import '@app/features/theme/styles/generated/color-system.css';
 import '@app/features/theme/styles/generated/message-layout.css';
 import '@app/features/theme/styles/preflight.css';
 
-void import(/* webpackMode: "eager" */ '@app/indexMain');
+// Startup-stage records (see indexMain): this line proves the entry
+// chunk itself evaluated; the catch names an import-graph rejection
+// that would otherwise be silent before indexMain's entry stage.
+console.info('[startup-stage] index-entry');
+void import(/* webpackMode: "eager" */ '@app/indexMain').catch((error: unknown) => {
+	console.error(
+		`[startup-stage] indexMain-import-rejected: ${error instanceof Error ? error.message : String(error)}`,
+	);
+});
