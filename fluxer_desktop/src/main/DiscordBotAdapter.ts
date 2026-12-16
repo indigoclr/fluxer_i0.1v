@@ -477,6 +477,27 @@ export interface DiscordBotState {
 	 * counted as sink/proof frames. */
 	readonly receiveSilenceKeepaliveFrames: number;
 	readonly receivePeakDb: number;
+	/** Arrival hop counters (packet -> subscribe -> decode ->
+	 * mix -> playback): UDP RTP packets seen by the reorder
+	 * wrapper, packets released to the library receiver,
+	 * speaking-start events, per-user subscriptions created,
+	 * and reorder resyncs after an utterance gap. The first
+	 * hop whose counter stays 0 while its predecessor grows
+	 * names the break (e.g. UDP grows, stream data 0 =
+	 * decrypt/DAVE or no subscription; speaking grows,
+	 * subscriptions 0 = receiving gate closed). */
+	readonly receiveUdpPackets: number;
+	readonly receiveUdpReleasedPackets: number;
+	readonly receiveSpeakingStarts: number;
+	readonly receiveSubscriptions: number;
+	readonly receiveReorderResyncs: number;
+	/** First broken arrival hop, or 'proven' once the renderer
+	 * sink accepted frames. See evaluateDiscordReceiveArrival. */
+	readonly receiveArrivalStage: DiscordReceiveArrivalStage;
+	/** Per-user receive volume percent (0-200, default 100)
+	 * actually applied as PCM gain before the mix. Only
+	 * non-default entries are listed. */
+	readonly receiveUserVolumes: Readonly<Record<string, number>>;
 	readonly connectionStatus: string;
 	readonly rejoinAttempts: number;
 	/** Bot's own voice state as Discord reports it. Server mute/deaf
@@ -631,6 +652,11 @@ export interface DiscordNotification {
 	readonly channelId: string | null;
 	/** Author user id for DM/mention badge placement (never a label). */
 	readonly authorId?: string | null;
+	/** Voice notices only: 'join' badges live in the renderer,
+	 * 'leave' clears that channel's live voice badge. */
+	readonly voiceAction?: 'join' | 'leave' | null;
+	/** Voice move: previous channel, whose badge must clear. */
+	readonly voicePreviousChannelId?: string | null;
 	readonly createdAt: string;
 }
 
@@ -722,6 +748,7 @@ interface MessageLike {
 	 * message (chat and DM alike), while posting still worked. */
 	reactions?: {cache?: CollectionLike<DiscordReactionLike>};
 	react?: (emoji: string) => Promise<unknown>;
+	reply?: (content: string) => Promise<{id: string}>;
 	editedAt?: Date | null;
 	mentions?: {repliedUser?: {globalName?: string | null; username?: string} | null};
 	reference?: {messageId?: string} | null;
@@ -786,6 +813,11 @@ interface GuildLike {
 		cache: CollectionLike<ChannelLike>;
 		fetch(id?: string): Promise<CollectionLike<ChannelLike | null> | ChannelLike | null>;
 		create(options: unknown): Promise<ChannelLike>;
+		/** discord.js GuildChannelManager.fetchActiveThreads:
+		 * active threads are NOT in guild.channels.cache until
+		 * a gateway thread event caches them, so listing from
+		 * cache alone hid every pre-existing thread. */
+		fetchActiveThreads?: () => Promise<{threads: CollectionLike<ChannelLike>}>;
 	};
 	members: {
 		cache: CollectionLike<MemberLike>;
@@ -1261,6 +1293,52 @@ export const DISCORD_RECEIVE_SINK_STALL_MS = 1_000;
 
 export type DiscordReceivePlaybackProof = DiscordBotState['receivePlaybackProof'];
 
+/** First broken hop on the receive arrival path. */
+export type DiscordReceiveArrivalStage =
+	| 'not-receiving'
+	| 'deafened'
+	| 'no-udp-packets'
+	| 'no-speaking'
+	| 'no-subscription'
+	| 'no-stream-data'
+	| 'decode-failing'
+	| 'no-sink'
+	| 'proven';
+
+/**
+ * Pure arrival evaluation: walk packet -> speaking ->
+ * subscription -> stream data (decrypt/DAVE) -> decode ->
+ * sink and name the first hop that never advanced while its
+ * predecessor did. Downstream evidence wins over an upstream
+ * counter that a library shape change could zero (e.g. the
+ * reorder wrapper absent leaves UDP counters 0 while data
+ * still flows, which must not read as 'no-udp-packets').
+ */
+export function evaluateDiscordReceiveArrival(input: {
+	readonly receiving: boolean;
+	readonly deafened: boolean;
+	readonly udpPackets: number;
+	readonly speakingStarts: number;
+	readonly subscriptions: number;
+	readonly streamDataPackets: number;
+	readonly decodedPackets: number;
+	readonly decodeErrors: number;
+	readonly sinkFrames: number;
+	readonly rendererSinkFrames: number;
+}): DiscordReceiveArrivalStage {
+	if (input.deafened) return 'deafened';
+	if (!input.receiving) return 'not-receiving';
+	if (input.rendererSinkFrames > 0) return 'proven';
+	if (input.decodedPackets > 0) return 'no-sink';
+	if (input.streamDataPackets > 0) {
+		return input.decodeErrors > 0 ? 'decode-failing' : 'no-sink';
+	}
+	if (input.subscriptions > 0) return 'no-stream-data';
+	if (input.speakingStarts > 0) return 'no-subscription';
+	if (input.udpPackets > 0) return 'no-speaking';
+	return 'no-udp-packets';
+}
+
 /** Pure receive-playback proof evaluation (see state fields). */
 export function evaluateDiscordReceivePlayback(input: {
 	readonly receiving: boolean;
@@ -1432,6 +1510,11 @@ let receivePendingDroppedFrames = 0;
 let receiveWorkletUnderrunFrames = 0;
 let receiveWorkletReprimes = 0;
 let receiveSilenceKeepaliveFrames = 0;
+let receiveUdpPackets = 0;
+let receiveUdpReleasedPackets = 0;
+let receiveSpeakingStarts = 0;
+let receiveSubscriptions = 0;
+let receiveReorderResyncs = 0;
 /** Renderer cumulative counters (pending drops, worklet
  * underrun/reprimes) never reset on join; the first report
  * after a proof reset is baseline only, like sink frames. */
@@ -1609,6 +1692,58 @@ interface OpusDecoderLike {
 }
 let opusDecoderCtor: (new (rate: number, channels: number) => OpusDecoderLike) | null = null;
 const receiveDecoders = new Map<string, OpusDecoderLike>();
+/** Per-user receive volume: percent 0-200, default 100,
+ * applied as real PCM gain to that speaker's frame before
+ * the mix sum (never display-only). The renderer persists
+ * the map and pushes it here on mount/join/change through
+ * the 'receive-user-volume(s)' actions; main is the single
+ * owner of the gain actually applied. */
+export const DISCORD_RECEIVE_USER_VOLUME_DEFAULT = 100;
+export const DISCORD_RECEIVE_USER_VOLUME_MAX = 200;
+const receiveUserVolumes = new Map<string, number>();
+
+export function normalizeDiscordReceiveUserVolume(percent: unknown): number {
+	if (typeof percent !== 'number' || !Number.isFinite(percent)) {
+		return DISCORD_RECEIVE_USER_VOLUME_DEFAULT;
+	}
+	return Math.max(0, Math.min(DISCORD_RECEIVE_USER_VOLUME_MAX, Math.round(percent)));
+}
+
+/** Gain multiplier for one user (1 = default/unity). */
+export function discordReceiveUserGain(userId: string): number {
+	return (receiveUserVolumes.get(userId) ?? DISCORD_RECEIVE_USER_VOLUME_DEFAULT) / 100;
+}
+
+/** Set one user's volume; returns the stored percent. A
+ * default value removes the entry so state lists only
+ * non-default volumes. Bounded like every per-user map. */
+export function setDiscordReceiveUserVolume(userId: string, percent: unknown): number {
+	const normalized = normalizeDiscordReceiveUserVolume(percent);
+	if (normalized === DISCORD_RECEIVE_USER_VOLUME_DEFAULT) {
+		receiveUserVolumes.delete(userId);
+	} else {
+		if (!receiveUserVolumes.has(userId)) pruneBoundedMap(receiveUserVolumes, RECEIVE_USER_MAP_CAP);
+		receiveUserVolumes.set(userId, normalized);
+	}
+	return normalized;
+}
+
+/** Bulk sync from the renderer's persisted map. Invalid
+ * ids/values are dropped, never stored; returns how many
+ * entries were applied. */
+export function setDiscordReceiveUserVolumes(volumes: unknown): number {
+	if (volumes == null || typeof volumes !== 'object' || Array.isArray(volumes)) return 0;
+	let applied = 0;
+	for (const [userId, percent] of Object.entries(volumes as Record<string, unknown>)) {
+		if (!isSnowflake(userId)) continue;
+		if (typeof percent !== 'number' || !Number.isFinite(percent)) continue;
+		setDiscordReceiveUserVolume(userId, percent);
+		applied += 1;
+		if (applied >= RECEIVE_USER_MAP_CAP) break;
+	}
+	return applied;
+}
+
 /** Receive pacing (2026-12-15 choppy-audio fix): decoded 20 ms
  * frames queue per speaker and a 20 ms tick mixes exactly one
  * frame per speaker. The previous design summed every packet
@@ -1648,7 +1783,20 @@ interface ReceiveSpeaker {
 	lastFrame: Float32Array | null;
 	/** Consecutive ticks with no real audio (PLC/silence progress). */
 	missingTicks: number;
+	/** Onset prebuffer: consumption starts only once this many
+	 * frames stand queued (or the onset bound passes), so a
+	 * packet arriving one tick late is absorbed by standing
+	 * depth instead of forcing a PLC frame that lengthens the
+	 * timeline (PLC + late real frame = 40 ms for 20 ms of
+	 * speech, the crackle/drone cycle). Re-armed whenever the
+	 * speaker timeline is dropped after its silence tail. */
+	started: boolean;
+	firstQueuedAtMs: number;
 }
+/** Standing frames required before a speaker starts playing. */
+export const RECEIVE_ONSET_PREBUFFER_FRAMES = 2;
+/** Onset latency bound: a lone short utterance still plays. */
+export const RECEIVE_ONSET_MAX_WAIT_MS = 40;
 const receiveSpeakers = new Map<string, ReceiveSpeaker>();
 let receiveTickTimer: ReturnType<typeof setInterval> | null = null;
 /** Wall-clock time the next receive tick is due (schedule debt). */
@@ -1722,11 +1870,23 @@ export function plcFrame(lastFrame: Float32Array | null, step: number): Float32A
 
 /** Mix one 20 ms frame from every speaker; null when no speaker
  * timeline remains (all dropped after their silence tails). */
-function mixOneReceiveFrame(): Float32Array | null {
+function mixOneReceiveFrame(nowMs: number = Date.now()): {frame: Float32Array; real: boolean} | null {
 	const mix = new Float32Array(RECEIVE_FRAME_FRAMES * 2);
 	let any = false;
+	let anyReal = false;
 	for (const [userId, speaker] of receiveSpeakers) {
 		const availableFrames = Math.floor(speaker.buffer.length / 2);
+		if (
+			!speaker.started &&
+			availableFrames < RECEIVE_ONSET_PREBUFFER_FRAMES * RECEIVE_FRAME_FRAMES &&
+			nowMs - speaker.firstQueuedAtMs < RECEIVE_ONSET_MAX_WAIT_MS
+		) {
+			// Prebuffering: contribute silence this tick (not a
+			// real/proof frame) while standing depth builds.
+			any = true;
+			continue;
+		}
+		speaker.started = true;
 		let frame: Float32Array;
 		if (availableFrames >= RECEIVE_FRAME_FRAMES / 2) {
 			// Real audio: consume per drift servo (stretch a short
@@ -1763,11 +1923,20 @@ function mixOneReceiveFrame(): Float32Array | null {
 			}
 		}
 		any = true;
-		for (let i = 0; i < mix.length; i++) mix[i] = (mix[i] ?? 0) + (frame[i] ?? 0);
+		anyReal = true;
+		// Per-user volume is real PCM gain on this speaker's
+		// frame (PLC frames included: lastFrame is stored
+		// pre-gain) before the mix sum and final clip.
+		const gain = discordReceiveUserGain(userId);
+		if (gain === 1) {
+			for (let i = 0; i < mix.length; i++) mix[i] = (mix[i] ?? 0) + (frame[i] ?? 0);
+		} else if (gain !== 0) {
+			for (let i = 0; i < mix.length; i++) mix[i] = (mix[i] ?? 0) + (frame[i] ?? 0) * gain;
+		}
 	}
 	if (!any) return null;
 	for (let i = 0; i < mix.length; i++) mix[i] = Math.max(-1, Math.min(1, mix[i] ?? 0));
-	return mix;
+	return {frame: mix, real: anyReal};
 }
 
 /** Bot self/server deafen: Discord receive playback must be
@@ -1806,12 +1975,14 @@ function receiveTick(): void {
 	receiveNextTickAtMs += framesDue * RECEIVE_TICK_MS;
 	if (receiveNextTickAtMs <= now) receiveNextTickAtMs = now + RECEIVE_TICK_MS;
 	const frames: Array<Float32Array> = [];
+	let realFrames = 0;
 	for (let i = 0; i < framesDue; i++) {
-		const frame = mixOneReceiveFrame();
-		if (frame == null) break;
-		frames.push(frame);
+		const mixed = mixOneReceiveFrame(now);
+		if (mixed == null) break;
+		frames.push(mixed.frame);
+		// Onset-prebuffer silence is timeline, not proof.
+		if (mixed.real) realFrames += 1;
 	}
-	const realFrames = frames.length;
 	if (frames.length < framesDue && receiveKeepaliveArmed) {
 		// Silence keepalive (chosen over removing the worklet
 		// reprime): while receiving, main keeps emitting the
@@ -1922,7 +2093,7 @@ export function queueReceivedPcm(userId: string, samples: Float32Array): void {
 			const oldest = receiveSpeakers.keys().next().value as string;
 			receiveSpeakers.delete(oldest);
 		}
-		speaker = {buffer: new Float32Array(0), lastFrame: null, missingTicks: 0};
+		speaker = {buffer: new Float32Array(0), lastFrame: null, missingTicks: 0, started: false, firstQueuedAtMs: Date.now()};
 		receiveSpeakers.set(userId, speaker);
 	} else {
 		// LRU touch: actively speaking users are evicted last.
@@ -2144,6 +2315,11 @@ function pruneBoundedMap<K, V>(map: Map<K, V>, cap: number): void {
  */
 export const RECEIVE_REORDER_WINDOW_MS = 80;
 export const RECEIVE_REORDER_MAX_PACKETS = 25; // 500 ms hard cap
+/** Arrival gap after which a sequence jump is a new utterance
+ * (silence/DTX/mute cycle), not loss: resync immediately
+ * instead of holding the onset for the reorder window and
+ * declaring the jumped sequences lost (onset crackle). */
+export const RECEIVE_REORDER_RESYNC_GAP_MS = 300;
 
 /** Forward distance from `expected` to `seq` in 16-bit RTP space. */
 export function rtpSeqDiff(seq: number, expected: number): number {
@@ -2155,12 +2331,15 @@ export interface RtpRelease {
 	lost: number;
 	droppedLate: number;
 	reordered: number;
+	/** 1 when this push resynced after an utterance gap. */
+	resynced: number;
 }
 
 export class RtpReorderBuffer {
 	private expected: number | null = null;
 	private readonly buffered = new Map<number, Buffer>();
 	private gapSinceMs: number | null = null;
+	private lastPushAtMs: number | null = null;
 
 	get hasGap(): boolean {
 		return this.gapSinceMs != null && this.buffered.size > 0;
@@ -2181,6 +2360,7 @@ export class RtpReorderBuffer {
 		this.expected = null;
 		this.buffered.clear();
 		this.gapSinceMs = null;
+		this.lastPushAtMs = null;
 	}
 
 	private drain(release: RtpRelease): void {
@@ -2213,8 +2393,27 @@ export class RtpReorderBuffer {
 	}
 
 	push(seq: number, packet: Buffer, nowMs: number): RtpRelease {
-		const release: RtpRelease = {packets: [], lost: 0, droppedLate: 0, reordered: 0};
+		const release: RtpRelease = {packets: [], lost: 0, droppedLate: 0, reordered: 0, resynced: 0};
 		seq %= 0x10000;
+		const utteranceGap =
+			this.lastPushAtMs != null && nowMs - this.lastPushAtMs > RECEIVE_REORDER_RESYNC_GAP_MS;
+		this.lastPushAtMs = nowMs;
+		if (
+			utteranceGap &&
+			this.expected != null &&
+			this.buffered.size === 0 &&
+			rtpSeqDiff(seq, this.expected) !== 0
+		) {
+			// New utterance after silence: the sequence jump is
+			// the silence/DTX/mute cycle, not packet loss.
+			// Release at once; holding it for the reorder window
+			// and declaring the jump lost crackled every onset.
+			this.expected = (seq + 1) % 0x10000;
+			this.gapSinceMs = null;
+			release.resynced = 1;
+			release.packets.push(packet);
+			return release;
+		}
 		if (this.expected == null) {
 			this.expected = (seq + 1) % 0x10000;
 			release.packets.push(packet);
@@ -2260,7 +2459,7 @@ export class RtpReorderBuffer {
 	/** Release buffered packets whose missing predecessors have
 	 * been awaited past the reorder window. */
 	flushExpired(nowMs: number): RtpRelease {
-		const release: RtpRelease = {packets: [], lost: 0, droppedLate: 0, reordered: 0};
+		const release: RtpRelease = {packets: [], lost: 0, droppedLate: 0, reordered: 0, resynced: 0};
 		if (this.gapSinceMs == null || nowMs - this.gapSinceMs < RECEIVE_REORDER_WINDOW_MS) {
 			return release;
 		}
@@ -2304,6 +2503,8 @@ function installReceiveReorder(receiver: VoiceReceiverLike | undefined): void {
 		receivedLostPackets += release.lost;
 		receivedReorderedPackets += release.reordered;
 		receivedLatePackets += release.droppedLate;
+		receiveReorderResyncs += release.resynced;
+		receiveUdpReleasedPackets += release.packets.length;
 		// Declared loss needs no decode-side action: the pacing
 		// tick's PLC (single PLC layer) already bridged the gap
 		// while the reorder window ran, and bridges any remainder
@@ -2334,6 +2535,7 @@ function installReceiveReorder(receiver: VoiceReceiverLike | undefined): void {
 		entry.timer.unref?.();
 	};
 	receiver.onUdpMessage = (msg: Buffer): void => {
+		receiveUdpPackets += 1;
 		try {
 			// RTP v2, Opus payload type 120, 12-byte header — the
 			// only packets the library itself would accept.
@@ -2498,10 +2700,22 @@ export function setDiscordNotificationSink(
 }
 
 export function getDiscordNotifications(): Array<DiscordNotification> {
-	return [...recentNotifications];
+	// Voice notices are non-retained (see emitDiscordNotification):
+	// filter defensively so history replay can never resurrect a
+	// stale VC badge after a renderer/app restart.
+	return recentNotifications.filter((notice) => notice.kind !== 'voice');
 }
 
-function emitNotification(notification: Omit<DiscordNotification, 'id' | 'createdAt'>): void {
+/** Drop any retained voice notices (bot voice leave). Voice
+ * notices are no longer stored at all; this also purges any
+ * entry recorded before that rule within the same session. */
+function purgeRetainedVoiceNotifications(): void {
+	for (let i = recentNotifications.length - 1; i >= 0; i--) {
+		if (recentNotifications[i]?.kind === 'voice') recentNotifications.splice(i, 1);
+	}
+}
+
+export function emitDiscordNotification(notification: Omit<DiscordNotification, 'id' | 'createdAt'>): void {
 	if (!discordNotificationsEnabled) return;
 	notificationSeq += 1;
 	const full: DiscordNotification = {
@@ -2509,8 +2723,15 @@ function emitNotification(notification: Omit<DiscordNotification, 'id' | 'create
 		id: `discord-notification-${notificationSeq}`,
 		createdAt: new Date().toISOString(),
 	};
-	recentNotifications.unshift(full);
-	if (recentNotifications.length > 50) recentNotifications.length = 50;
+	// VC notification badges are non-retained: a voice notice is
+	// delivered live only and never enters the replayable
+	// history (memory, disk, localStorage or profile), so it
+	// cannot reappear stale after restart, channel leave or
+	// disconnect. Mention/DM/guild history is unchanged.
+	if (full.kind !== 'voice') {
+		recentNotifications.unshift(full);
+		if (recentNotifications.length > 50) recentNotifications.length = 50;
+	}
 	try {
 		notificationSink?.(full);
 	} catch {
@@ -3218,6 +3439,24 @@ export function getDiscordBotState(): DiscordBotState {
 		receiveWorkletReprimes,
 		receiveSilenceKeepaliveFrames,
 		receivePeakDb: Math.round(receivePeakDb * 10) / 10,
+		receiveUdpPackets,
+		receiveUdpReleasedPackets,
+		receiveSpeakingStarts,
+		receiveSubscriptions,
+		receiveReorderResyncs,
+		receiveArrivalStage: evaluateDiscordReceiveArrival({
+			receiving,
+			deafened: discordBotDeafened(),
+			udpPackets: receiveUdpPackets,
+			speakingStarts: receiveSpeakingStarts,
+			subscriptions: receiveSubscriptions,
+			streamDataPackets: receivedPackets,
+			decodedPackets,
+			decodeErrors,
+			sinkFrames: receiveSinkFrames,
+			rendererSinkFrames: receiveRendererSinkFrames,
+		}),
+		receiveUserVolumes: Object.fromEntries(receiveUserVolumes),
 		connectionStatus: connection?.state?.status ?? 'none',
 		rejoinAttempts: (connection as {rejoinAttempts?: number} | null)?.rejoinAttempts ?? 0,
 		botSelfMute,
@@ -3572,7 +3811,7 @@ function registerGatewayHandlers(active: ClientLike): void {
 	active.on('guildCreate', ((guild: {id?: string; name?: string}) => {
 		discordCache.invalidate('guilds');
 		prefetchDiscordGuild(guild.id ?? '');
-		emitNotification({
+		emitDiscordNotification({
 			kind: 'guild',
 			title: 'Discord: サーバーへ追加されました',
 			body: guild.name ?? 'サーバー',
@@ -3603,7 +3842,7 @@ function registerGatewayHandlers(active: ClientLike): void {
 			!botCanViewChannel(message.guild as never, message.channel as never)) return;
 if(message.guildId) prefetchDiscordGuild(message.guildId);
 		const author = message.author?.globalName ?? message.author?.username ?? '不明なユーザー';
-		emitNotification({
+		emitDiscordNotification({
 			kind: isDm ? 'dm' : 'mention',
 			title: isDm ? `Discord DM: ${author}` : `Discord メンション: ${author}`,
 			// Body may be empty without the privileged MessageContent
@@ -3691,6 +3930,16 @@ if(message.guildId) prefetchDiscordGuild(message.guildId);
 			return;
 		}
 		if (newState.member?.user?.bot) return;
+		// A user joining the channel the Bot is receiving in
+		// gets a subscription immediately, before they speak.
+		if (
+			receiving &&
+			voiceChannelId != null &&
+			newState.channelId === voiceChannelId &&
+			typeof newState.id === 'string'
+		) {
+			subscribeReceiveUser?.(newState.id);
+		}
 		// Voice state is overlaid live per listing; no invalidation
 		// (it used to force a full REST member re-pagination).
 		if ((oldState.channelId ?? null) === (newState.channelId ?? null)) return;
@@ -3708,8 +3957,10 @@ if(message.guildId) prefetchDiscordGuild(message.guildId);
 			newState.channelId == null
 				? `${name} がボイスから退出しました${guildName ? `（${guildName}）` : ''}`
 				: `${name} が ${channelName} に参加しました${guildName ? `（${guildName}）` : ''}`;
-		emitNotification({
+		emitDiscordNotification({
 			kind: 'voice',
+			voiceAction: newState.channelId == null ? 'leave' : 'join',
+			voicePreviousChannelId: oldState.channelId ?? null,
 			title: 'Discord ボイス',
 			body,
 			guildId: newState.guild?.id ?? null,
@@ -3994,6 +4245,32 @@ function visibleChannelRefs(
 	return refs;
 }
 
+/** Merge fetched active threads into the cached channel
+ * set by id (cache wins: it is gateway-live). Pure so the
+ * thread-listing contract is testable without a client. */
+export function mergeDiscordActiveThreads<T extends {id: string}>(
+	cached: Iterable<T>,
+	activeThreads: Iterable<T>,
+): Map<string, T> {
+	const byId = new Map<string, T>();
+	for (const channel of cached) byId.set(channel.id, channel);
+	for (const thread of activeThreads) {
+		if (!byId.has(thread.id)) byId.set(thread.id, thread);
+	}
+	return byId;
+}
+
+/** Reply body validation shared by the action branch. */
+export function discordReplyContentError(content: unknown): string | null {
+	if (typeof content !== 'string' || content.trim() === '') {
+		return '返信本文を入力してください。';
+	}
+	if (content.length > MAX_MESSAGE_LENGTH) {
+		return `メッセージは${MAX_MESSAGE_LENGTH}文字までです。`;
+	}
+	return null;
+}
+
 /** Text/voice channels of one guild. Read-only. */
 async function listDiscordChannelsUncached(
 	guildId: unknown,
@@ -4010,9 +4287,29 @@ async function listDiscordChannelsUncached(
 		if (collectionSize(guild.channels.cache) === 0) {
 			await guild.channels.fetch();
 		}
+		// Active threads (text/forum/voice parents): fetched
+		// explicitly and merged by id, because the gateway
+		// cache only holds threads seen since login. A fetch
+		// failure degrades to cache-only listing with the
+		// degradation named in the warning, never a silent
+		// thread-less list. Archived threads stay out (they
+		// reopen on post; active is the readable set).
+		let channelById = mergeDiscordActiveThreads(guild.channels.cache.values(), []);
+		let threadFetchFailed = false;
+		if (typeof guild.channels.fetchActiveThreads === 'function') {
+			try {
+				const activeThreads = await guild.channels.fetchActiveThreads();
+				channelById = mergeDiscordActiveThreads(
+					guild.channels.cache.values(),
+					activeThreads.threads.values(),
+				);
+			} catch {
+				threadFetchFailed = true;
+			}
+		}
 		const channels: Array<DiscordChannelInfo> = [];
 		let viewUnknownCount = 0;
-		for (const channel of guild.channels.cache.values()) {
+		for (const channel of channelById.values()) {
 			// discord.js ChannelType: 0 GuildText, 2 GuildVoice,
 			// 4 Category, 5 Announcement, 13 StageVoice, 15 Forum,
 			// 16 Media. Categories ship too: the renderer groups by
@@ -4075,9 +4372,16 @@ async function listDiscordChannelsUncached(
 			data: channels,
 			// Hidden-by-unknown is named (count only, never the
 			// channel names) instead of a silently shorter list.
-			...(viewUnknownCount > 0
+			...(viewUnknownCount > 0 || threadFetchFailed
 				? {
-						warning: `権限「チャンネルを見る」を判定できないチャンネル${viewUnknownCount}件を隠しています。一覧を更新するか、ログインし直してください。Discord側でBotのロール／チャンネルの権限上書きも確認してください。`,
+						warning: [
+							viewUnknownCount > 0
+								? `権限「チャンネルを見る」を判定できないチャンネル${viewUnknownCount}件を隠しています。一覧を更新するか、ログインし直してください。Discord側でBotのロール／チャンネルの権限上書きも確認してください。`
+								: null,
+							threadFetchFailed
+								? 'アクティブなスレッド一覧を取得できませんでした（キャッシュ済みスレッドのみ表示）。一覧を更新してください。'
+								: null,
+						].filter(Boolean).join(' '),
 					}
 				: {}),
 		};
@@ -4456,6 +4760,11 @@ export async function joinDiscordVoice(
 		receiveStreamResubscribes = 0;
 		receiveQueueDroppedSamples = 0;
 		receiveSilenceKeepaliveFrames = 0;
+		receiveUdpPackets = 0;
+		receiveUdpReleasedPackets = 0;
+		receiveSpeakingStarts = 0;
+		receiveSubscriptions = 0;
+		receiveReorderResyncs = 0;
 		receivePeakDb = -120;
 		// Opus decoder for receive playback (direct dependency,
 		// shipped in the portable build). Missing decoder degrades
@@ -4577,9 +4886,31 @@ export async function joinDiscordVoice(
 		// "no output audio" defect.)
 		subscribeReceiveUser = (userId: string) => {
 			if (!receiving || connection?.receiver == null || receiveStreams.has(userId)) return;
+			// Manual-end streams persist across silence, so bound
+			// them against occupant churn: evict the oldest.
+			while (receiveStreams.size >= RECEIVE_MAX_SPEAKERS) {
+				const oldest = receiveStreams.keys().next().value as string;
+				try { receiveStreams.get(oldest)?.destroy?.(); } catch { /* already gone */ }
+				receiveStreams.delete(oldest);
+				const staleDecoder = receiveDecoders.get(oldest);
+				if (staleDecoder != null) {
+					receiveDecoders.delete(oldest);
+					try { staleDecoder.delete(); } catch { /* already gone */ }
+				}
+			}
 			try {
-				const userStream = connection.receiver.subscribe(userId, {end: {behavior: 1, duration: 1000}});
+				// Manual end (0), not AfterSilence: occupants are
+				// subscribed proactively (below) and the stream
+				// must survive silence between utterances. The
+				// old silence-timeout end destroyed the stream +
+				// decoder 1 s after every utterance, so each new
+				// utterance depended on the single speaking-start
+				// edge re-subscribing in time; a missed/raced edge
+				// lost the whole utterance. Teardown is explicit
+				// (leave / receiving off / deafen / destroyed).
+				const userStream = connection.receiver.subscribe(userId, {end: {behavior: 0}});
 				receiveStreams.set(userId, userStream);
+				receiveSubscriptions += 1;
 				let decoder: OpusDecoderLike | null = null;
 				if (opusDecoderCtor != null) {
 					try {
@@ -4706,6 +5037,7 @@ export async function joinDiscordVoice(
 			}
 		};
 		current.receiver?.speaking.on('start', (userId) => {
+			receiveSpeakingStarts += 1;
 			lastSpeakerId = userId;
 			subscribeReceiveUser?.(userId);
 		});
@@ -4737,6 +5069,17 @@ export async function joinDiscordVoice(
 		botServerDeaf = guild.members.me?.voice?.serverDeaf ?? false;
 		botCanSpeak = channelPerms == null || channelPerms.has('Speak') || channelPerms.has('Administrator');
 		refreshBotVoiceBlockError();
+		// Joining a voice channel means hearing it: receiving
+		// turns on with the join (the toggle can still stop
+		// it). Before this, join left receiving=false and
+		// every speaking-start was silently dropped at the
+		// subscribe gate until a second, separate toggle —
+		// "joined but no receive audio" with no counter
+		// naming the closed gate. A deafened Bot stays off
+		// with the block reason already surfaced above.
+		if (discordReceiveBlockReason() == null) {
+			setDiscordReceiving(true);
+		}
 		logger.info('Discord bot joined voice channel');
 		return {ok: true, data: getDiscordBotState()};
 	} catch (error) {
@@ -4752,6 +5095,9 @@ export async function joinDiscordVoice(
 /** Leave voice (stops sending). Login stays, so listing/actions remain available. */
 export function leaveDiscordVoice(): DiscordBotState {
 	voiceJoinGeneration += 1;
+	// Non-retained VC badges: leaving voice drops any retained
+	// voice notice so none can replay stale afterwards.
+	purgeRetainedVoiceNotifications();
 	const wasSending = sending;
 	sending = false;
 	// Drain the queued send backlog before dropping the flush
@@ -5832,6 +6178,45 @@ async function getDiscordGuildOverviewUncached(
 	}
 }
 
+/** Current occupants of the joined voice channel (Bot
+ * excluded) from the gateway member cache. Receive
+ * subscribes them proactively so no utterance depends on
+ * the speaking-start edge; newcomers are subscribed from
+ * voiceStateUpdate, and speaking-start remains a fallback
+ * for anyone the cache missed. */
+export function discordVoiceOccupantIds(
+	members: Iterable<{id: string; voice?: {channelId?: string | null} | null}>,
+	voiceChannelId: string | null,
+	botId: string | null,
+): Array<string> {
+	if (voiceChannelId == null) return [];
+	const ids: Array<string> = [];
+	for (const member of members) {
+		if (member.id === botId) continue;
+		if (member.voice?.channelId === voiceChannelId) ids.push(member.id);
+	}
+	return ids;
+}
+
+function subscribeCurrentVoiceOccupants(): void {
+	if (!receiving || subscribeReceiveUser == null || client == null) return;
+	try {
+		const guild = voiceGuildId != null
+			? collectionGet(client.guilds.cache, voiceGuildId)
+			: undefined;
+		if (guild == null) return;
+		for (const userId of discordVoiceOccupantIds(
+			guild.members.cache.values(),
+			voiceChannelId,
+			client.user?.id ?? null,
+		)) {
+			subscribeReceiveUser(userId);
+		}
+	} catch {
+		// Speaking-start fallback still subscribes on speech.
+	}
+}
+
 /** Explicit user action: start/stop receiving voice (speaker + byte count). */
 export function setDiscordReceiving(enabled: unknown): DiscordActionResult<DiscordBotState> {
 	if (connection == null && enabled === true) {
@@ -5863,6 +6248,9 @@ export function setDiscordReceiving(enabled: unknown): DiscordActionResult<Disco
 		for (const userId of discordSpeakingUserIds(connection?.receiver?.speaking)) {
 			subscribeReceiveUser?.(userId);
 		}
+		// Proactive occupant subscriptions: hearing must not
+		// depend on catching the next speaking-start edge.
+		subscribeCurrentVoiceOccupants();
 		// Prime the renderer ring with silence keepalive before
 		// the first utterance, so it never pays the prebuffer
 		// hold (or a reprime) on speech onset.
@@ -5877,6 +6265,9 @@ export function setDiscordReceiving(enabled: unknown): DiscordActionResult<Disco
 }
 
 export type DiscordBotAction =
+	| 'receive-user-volume'
+	| 'receive-user-volumes'
+	| 'message-reply'
 	| 'message-edit'
 	| 'message-delete'
 	| 'message-pin'
@@ -5912,7 +6303,7 @@ export async function performDiscordAction(
 ): Promise<DiscordActionResult<Record<string, unknown>>> {
 	// Message send (DM) and edit share the send deadline /
 	// generation / single-flight gate with channel sends.
-	if (action === 'dm-send' || action === 'message-edit') {
+	if (action === 'dm-send' || action === 'message-edit' || action === 'message-reply') {
 		try {
 			return await discordMessageMutationGate.run(() =>
 				performDiscordActionInner(action, rawPayload),
@@ -5936,6 +6327,22 @@ async function performDiscordActionInner(
 		rawChannelId != null && /^dm:\d{17,20}$/.test(rawChannelId)
 			? {guildId, userId: rawChannelId.slice(3)}
 			: parseDiscordDmHistoryTarget(rawChannelId);
+	// Per-user receive volume: local PCM gain only, no REST,
+	// no guild/login requirement (the renderer pushes its
+	// persisted map on mount, before any join). Applied in
+	// the mix, so the returned percent is the gain in force.
+	if (action === 'receive-user-volume') {
+		const userId = payloadId(payload, 'userId') ?? payloadId(payload, 'memberId');
+		if (userId == null) return {ok: false, error: '音量を変更するユーザーを選択してください。'};
+		const percent = payloadNumber(payload, 'volumePercent');
+		if (percent == null) return {ok: false, error: '音量（0〜200%）を指定してください。'};
+		const stored = setDiscordReceiveUserVolume(userId, percent);
+		return {ok: true, data: {userId, volumePercent: stored, gain: stored / 100}};
+	}
+	if (action === 'receive-user-volumes') {
+		const applied = setDiscordReceiveUserVolumes(payload.volumes);
+		return {ok: true, data: {applied, volumes: Object.fromEntries(receiveUserVolumes)}};
+	}
 	// DM send: a notification DM has no guild of its own, and the
 	// selected guild may not contain the author, so guildId is a
 	// hint for recipient resolution, never a requirement. The
@@ -5979,7 +6386,8 @@ async function performDiscordActionInner(
 	// guild and still requires one.
 	const dmMessageAction =
 		dmChannelTarget != null &&
-		(action === 'message-edit' ||
+		(action === 'message-reply' ||
+			action === 'message-edit' ||
 			action === 'message-delete' ||
 			action === 'message-pin' ||
 			action === 'message-unpin' ||
@@ -6177,6 +6585,41 @@ async function performDiscordActionInner(
 				}
 				if (channelId != null) discordCache.invalidate(channelId.startsWith('dm:') ? 'messages:dm:' : `messages:${channelId}:`);
 				return {ok: true, data: {messageId: message.id}};
+			}
+			case 'message-reply': {
+				// Reply in place (text / thread / voice in-chat /
+				// DM): same send permission, cooldown and cache
+				// invalidation as a plain post, with the reply
+				// reference carried by message.reply itself.
+				const contentError = discordReplyContentError(payload.content);
+				if (contentError != null) return {ok: false, error: contentError};
+				const content = payload.content as string;
+				if (dmChannelTarget == null) {
+					const denied = missingPermission(guild, 'SendMessages', channel);
+					if (denied) return denied;
+				}
+				const now = Date.now();
+				if (now - lastMessageAt < SEND_MESSAGE_COOLDOWN_MS) {
+					return {ok: false, error: '送信間隔が短すぎます。少し待ってから再送してください（レート制限対策）。'};
+				}
+				const message = await fetchMessage();
+				if (!('id' in message)) return message;
+				if (message.reply == null) return missingMethod('返信');
+				const blockedBeforeReply = discordGlobalRateLimitBlock<Record<string, unknown>>();
+				if (blockedBeforeReply != null) return blockedBeforeReply;
+				if (client !== active) {
+					return {ok: false, error: 'Discord接続が終了したため返信を取り消しました。ログイン後に履歴を確認してください。'};
+				}
+				lastMessageAt = Date.now();
+				const sent = await message.reply(content);
+				if (client !== active) {
+					return {
+						ok: false,
+						error: 'Discord接続が終了したため返信結果を確認できません。ログイン後に履歴を確認してから再送してください。',
+					};
+				}
+				if (channelId != null) discordCache.invalidate(channelId.startsWith('dm:') ? 'messages:dm:' : `messages:${channelId}:`);
+				return {ok: true, data: {messageId: sent.id, replyToMessageId: message.id}};
 			}
 			case 'thread-create': {
 				if (dmChannelTarget != null) return {ok: false, error: 'DMではスレッドを作成できません。'};
