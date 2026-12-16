@@ -98,13 +98,18 @@ export function expectedDesktopRendererVersion(env = process.env) {
 /**
  * The commit anchor stamped into module-map.json
  * build.sourceSha and required back by the proof: an
- * explicit SOURCE_SHA / FLUXER_SOURCE_SHA / GITHUB_SHA, else
- * this checkout's HEAD. Without it two "dev" renderers from
+ * explicit SOURCE_SHA / FLUXER_SOURCE_SHA, else this
+ * checkout's HEAD. GITHUB_SHA is deliberately NOT an anchor:
+ * under workflow_dispatch it names the workflow branch
+ * (main), not the checked-out inputs.sha, so trusting it
+ * stamped the renderer with the wrong commit and the
+ * package proof then refused it (2026.1216.48). Without an
+ * anchor two "dev" renderers from
  * different commits are indistinguishable, so generation
  * and proof both fail by name when no anchor exists.
  */
 export function expectedDesktopRendererSourceSha(env = process.env) {
-	for (const name of ['SOURCE_SHA', 'FLUXER_SOURCE_SHA', 'GITHUB_SHA']) {
+	for (const name of ['SOURCE_SHA', 'FLUXER_SOURCE_SHA']) {
 		const value = env[name]?.trim().toLowerCase();
 		if (value && /^[0-9a-f]{40}$/u.test(value)) return value;
 	}
