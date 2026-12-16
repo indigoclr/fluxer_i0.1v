@@ -20,6 +20,7 @@ export type StartupBreadcrumbStage =
 	| 'windowReady'
 	| 'rendererConfirmed'
 	| 'proofRenderer'
+	| 'cdp-stack'
 	| 'expired';
 
 export interface StartupBreadcrumbDeps {
