@@ -169,7 +169,12 @@ export const GroupedVoiceParticipant = observer(function GroupedVoiceParticipant
 			const connectionId = state.connection_id ?? '';
 			if (!connectionId) continue;
 			const participant = VoiceRuntime.getParticipantByUserIdAndConnectionId(user.id, connectionId);
-			const live = state.self_stream === true || (participant ? participant.isScreenShareEnabled : false);
+			// Audio-only share never sets self_stream and is not
+			// isScreenShareEnabled; without this the grouped row
+			// has no LIVE hover/watch entry for it.
+			const live =
+				state.self_stream === true ||
+				(participant ? participant.isScreenShareEnabled || participant.isAudioShareEnabled === true : false);
 			if (live) return state;
 		}
 		if (isCurrentUser && containsLocalConnection && localSelfStream) {
