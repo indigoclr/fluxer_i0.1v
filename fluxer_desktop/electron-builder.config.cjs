@@ -137,8 +137,11 @@ const targetArchs = electronArch && electronArch !== 'universal' ? [electronArch
 const macTargetArchs = targetNativeArch ? [targetNativeArch] : supportedTargetArchs;
 const winGameCaptureTargetArchs =
 	targetPlatform === 'win32' && targetNativeArch ? [targetNativeArch] : supportedTargetArchs;
-// Native studio engine (Rust, native/studio-engine). Built separately via
-// `pnpm build:studio-engine`, which copies the binary into dist-bin/.
+// Native studio engine (Rust, native/studio-engine). `package:dir`
+// (scripts/package-dir.mjs) builds it for the packaged platform/arch
+// via scripts/build-studio-engine.mjs before invoking electron-builder,
+// which copies the binary into dist-bin/; a direct electron-builder run
+// still needs that build done first (`pnpm build:studio-engine`).
 // Packaging FAILS when it is missing or built for the wrong
 // platform/architecture (beforePack verifies dist-bin/, afterPack
 // verifies the packaged copy): a release without the engine, or with
