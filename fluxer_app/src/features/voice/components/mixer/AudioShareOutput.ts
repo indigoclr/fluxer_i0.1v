@@ -5,13 +5,21 @@
  *
  * Audio share means: share the designated output as a screen
  * share with no video (ScreenShareAudio track only). The
- * designated output is one app output (process loopback) or
- * one IF/TotalMix loopback input pair carrying a DAW output
- * (裁定). An output-device (render) loopback is never a
- * candidate: it cannot separate Fluxer's own playback, so it
- * is not shared at all (no attenuated resend). It is captured
- * directly and bypasses mixer routing, strip controls, the
- * master and PTT.
+ * designated output is one app output (process loopback), one
+ * IF/TotalMix loopback input pair carrying a DAW output, or one
+ * output device (render loopback, 2026-12-16). A Stereo Mix
+ * style capture endpoint mirrors a render device's whole mix,
+ * own playback included, and which render device it mirrors
+ * cannot be proven from the designation, so it is never
+ * shareable as a direct share (named block, no attenuated
+ * resend); it stays usable as a mixer additional input. An
+ * output device is selectable, but it is shareable only when
+ * separation from Fluxer's own playback is proven: playback follows the default
+ * route AND the designated endpoint is enumerated as not the
+ * default render endpoint. Otherwise it is stopped with the
+ * reason shown (no attenuated resend of own playback). It is
+ * captured directly and bypasses mixer routing, strip controls,
+ * the master and PTT.
  */
 
 export type AudioShareOutputGroup = 'capture' | 'render-loopback' | 'process-loopback';
@@ -75,10 +83,18 @@ export interface AudioShareOutputSelection {
 	targetProcessName: string | null;
 	/** IF loopback pair start; absent = pair 1-2. */
 	channelPairStart?: number;
+	/** Endpoint identity name when the display name is generic
+	 * (legacy 'In1'): separation decisions read both names, so
+	 * a Stereo Mix endpoint cannot hide behind a track name. */
+	deviceName?: string | null;
 }
 
 export interface AudioShareOutputCandidate extends AudioShareOutputSelection {
 	hearsExclusiveDaw: boolean;
+	/** Render candidates only: true when enumeration proves this
+	 * endpoint is the current default render endpoint, false when
+	 * it proves it is not, absent when enumeration did not say. */
+	isDefaultRenderEndpoint?: boolean;
 	/** Endpoint channel count when enumeration reports it; capture
 	 * candidates expand into one selectable pair per 2 channels. */
 	channelCount?: number;
@@ -140,6 +156,9 @@ function parseCandidates(raw: unknown, group: AudioShareOutputGroup, maxPairStar
 			targetProcessId: typeof record.targetProcessId === 'number' ? record.targetProcessId : null,
 			targetProcessName: typeof record.targetProcessName === 'string' ? record.targetProcessName : null,
 			hearsExclusiveDaw: record.hearsExclusiveDaw === true,
+			...(group === 'render-loopback' && typeof record.isDefault === 'boolean'
+				? {isDefaultRenderEndpoint: record.isDefault}
+				: {}),
 			...(channelCount != null ? {channelCount} : {}),
 		};
 		if (group === 'capture' && channelCount != null && channelCount > 2) {
@@ -164,11 +183,14 @@ function parseCandidates(raw: unknown, group: AudioShareOutputGroup, maxPairStar
 export function audioShareOutputCandidates(raw: unknown, maxPairStart = 62): Array<AudioShareOutputCandidate> {
 	if (raw == null || typeof raw !== 'object') return [];
 	const lists = raw as Record<string, unknown>;
-	// Render-loopback endpoints are deliberately not offered:
-	// own playback cannot be separated from them (裁定).
+	// Output devices are offered after app outputs and IF
+	// loopback pairs (the TotalMix path stays first-class);
+	// shareability is decided per designation, see
+	// audioShareOutputShareability.
 	return [
 		...parseCandidates(lists.processes, 'process-loopback', maxPairStart),
 		...parseCandidates(lists.capture, 'capture', maxPairStart),
+		...parseCandidates(lists.render, 'render-loopback', maxPairStart),
 	];
 }
 
@@ -223,26 +245,114 @@ export function parseAudioShareOutput(raw: unknown): AudioShareOutputSelection |
 		deviceId: typeof record.deviceId === 'string' ? record.deviceId : null,
 		targetProcessId: typeof record.targetProcessId === 'number' ? record.targetProcessId : null,
 		targetProcessName: typeof record.targetProcessName === 'string' ? record.targetProcessName : null,
+		...(typeof record.deviceName === 'string' && record.deviceName !== ''
+			? {deviceName: record.deviceName}
+			: {}),
 		...(typeof record.channelPairStart === 'number' && Number.isFinite(record.channelPairStart)
 			? {channelPairStart: normalizeChannelPairStart(record.channelPairStart)}
 			: {}),
 	};
 }
 
-/** Why a saved render-loopback designation cannot be shared. */
+/** Stereo Mix style capture endpoint: mirrors a render
+ * device's whole mix (own playback included). Unlike an
+ * IF/TotalMix loopback pair, whose routing the user controls,
+ * separation from own playback cannot be proven for it from
+ * the designation (no render-endpoint identity to compare),
+ * so direct share blocks it by name on every playback route. */
+export function isStereoMixCaptureName(name: string | null | undefined): boolean {
+	const lower = (name ?? '').toLowerCase();
+	return (
+		lower.includes('stereo mix') ||
+		lower.includes('ステレオ ミキサー') ||
+		lower.includes('what u hear')
+	);
+}
+
+export const AUDIO_SHARE_STEREO_MIX_REASON =
+	'Stereo Mix（ステレオ ミキサー）は再生デバイス全体のミックスで自再生音（相手の声）が乗るため、分離を証明できず共有できません。アプリ出力かIFループバック入力ペア（TotalMix等）を選んでください';
+
+/** Why a render-loopback designation cannot be shared as-is. */
 export const AUDIO_SHARE_RENDER_LOOPBACK_REASON =
-	'出力デバイスの直接共有はできません（自再生音を分離できないため）。アプリ出力かIFループバック入力ペアを選び直してください';
+	'出力デバイス共有は、再生先（標準出力）が既定経路で、選んだ出力が既定出力でない場合だけ共有できます（自再生音を分離できない経路は止めます）。再生先を既定にするか、アプリ出力かIFループバック入力ペアを選んでください';
 
 /**
- * Whether a designation may actually be shared. A saved
- * render-loopback selection (from before the 裁定) parses so
- * the UI can show the reason, but it is treated as
- * undesignated: it never starts a silent/attenuated share.
+ * Proof context for an output-device designation. Own playback
+ * is separable from a render endpoint only when both facts are
+ * proven at decision time: Fluxer playback follows the default
+ * route (so own playback lands on the default render endpoint)
+ * and current enumeration proves the designated endpoint is not
+ * that default endpoint. An explicitly chosen playback device
+ * cannot be matched to a WASAPI endpoint id from the renderer
+ * (different id namespaces; name matching is not identity), so
+ * it never proves separation.
+ */
+export interface AudioShareShareabilityContext {
+	readonly playbackRoute?: 'default' | 'explicit' | 'unknown';
+	readonly candidates?: ReadonlyArray<AudioShareOutputCandidate> | null;
+}
+
+export interface AudioShareShareability {
+	readonly shareable: boolean;
+	/** Explicit reason when not shareable; null when shareable. */
+	readonly reason: string | null;
+}
+
+export function audioShareOutputShareability(
+	selection: AudioShareOutputSelection | null | undefined,
+	context: AudioShareShareabilityContext = {},
+): AudioShareShareability {
+	if (selection == null) return {shareable: false, reason: '共有するアウトプットを指定してください'};
+	if (
+		selection.group === 'capture' &&
+		(isStereoMixCaptureName(selection.name) || isStereoMixCaptureName(selection.deviceName))
+	) {
+		return {shareable: false, reason: AUDIO_SHARE_STEREO_MIX_REASON};
+	}
+	if (selection.group !== 'render-loopback') return {shareable: true, reason: null};
+	if (context.playbackRoute === 'explicit') {
+		return {
+			shareable: false,
+			reason:
+				'再生先（標準出力）に個別デバイスが選ばれているため、選んだ出力に自再生音が乗っていないことを証明できません。再生先を既定経路にするか、アプリ出力かIFループバック入力ペアを選んでください',
+		};
+	}
+	if (context.playbackRoute !== 'default') {
+		return {shareable: false, reason: AUDIO_SHARE_RENDER_LOOPBACK_REASON};
+	}
+	const candidate = context.candidates?.find(
+		(entry) => entry.group === 'render-loopback' && entry.id === selection.id,
+	);
+	if (candidate == null) {
+		return {
+			shareable: false,
+			reason:
+				'選んだ出力デバイスが現在の一覧で確認できないため、自再生音が乗っていないことを証明できません。一覧を再検出するか、アプリ出力かIFループバック入力ペアを選んでください',
+		};
+	}
+	if (candidate.isDefaultRenderEndpoint === true) {
+		return {
+			shareable: false,
+			reason:
+				'選んだ出力は既定出力（再生先）そのもので、自再生音（相手の声）を分離できません。既定でない出力、アプリ出力、またはIFループバック入力ペアを選んでください',
+		};
+	}
+	if (candidate.isDefaultRenderEndpoint !== false) {
+		return {shareable: false, reason: AUDIO_SHARE_RENDER_LOOPBACK_REASON};
+	}
+	return {shareable: true, reason: null};
+}
+
+/**
+ * Whether a designation may actually be shared. Without a proof
+ * context an output-device designation is not shareable: it
+ * never starts a silent/attenuated resend of own playback.
  */
 export function isAudioShareOutputShareable(
 	selection: AudioShareOutputSelection | null | undefined,
+	context: AudioShareShareabilityContext = {},
 ): selection is AudioShareOutputSelection {
-	return selection != null && selection.group !== 'render-loopback';
+	return audioShareOutputShareability(selection, context).shareable;
 }
 
 export function audioShareOutputValue(selection: AudioShareOutputSelection | null): string {
@@ -255,17 +365,36 @@ export function audioShareOutputValue(selection: AudioShareOutputSelection | nul
 }
 
 /** Candidate option label, with the pair when the endpoint has more. */
-export function audioShareCandidateLabel(candidate: AudioShareOutputCandidate): string {
+export function audioShareCandidateLabel(
+	candidate: AudioShareOutputCandidate,
+	context: AudioShareShareabilityContext = {},
+): string {
 	const pair = candidate.group === 'capture' ? normalizeChannelPairStart(candidate.channelPairStart) : null;
 	const pairLabel =
 		pair != null && (candidate.channelCount ?? 0) > 2 ? `（Ch ${pair + 1}-${pair + 2}）` : '';
-	return `${candidate.name}${pairLabel}${candidate.hearsExclusiveDaw ? ' ★' : ''}`;
+	// Output devices carry their current shareability in the
+	// label itself: selectable never reads as silently shareable.
+	const renderLabel =
+		candidate.group === 'render-loopback'
+			? isAudioShareOutputShareable(candidate, {...context, candidates: [candidate]})
+				? '（出力・再生先と別）'
+				: '（出力・共有不可）'
+			: candidate.group === 'capture' &&
+					(isStereoMixCaptureName(candidate.name) || isStereoMixCaptureName(candidate.deviceName))
+				? '（共有不可・分離証明なし）'
+				: '';
+	return `${candidate.name}${pairLabel}${renderLabel}${candidate.hearsExclusiveDaw ? ' ★' : ''}`;
 }
 
 export function toAudioShareOutputSelection(
 	candidate: AudioShareOutputCandidate,
 ): AudioShareOutputSelection {
-	const {hearsExclusiveDaw: _hearsExclusiveDaw, channelCount: _channelCount, ...selection} = candidate;
+	const {
+		hearsExclusiveDaw: _hearsExclusiveDaw,
+		channelCount: _channelCount,
+		isDefaultRenderEndpoint: _isDefaultRenderEndpoint,
+		...selection
+	} = candidate;
 	return selection;
 }
 
@@ -279,16 +408,20 @@ export interface AudioShareSettingsState {
  * AND an output designated. Enabled without a designation never
  * publishes a silent track, on either surface.
  */
-export function audioShareIsActive(settings: AudioShareSettingsState | null | undefined): boolean {
+export function audioShareIsActive(
+	settings: AudioShareSettingsState | null | undefined,
+	context: AudioShareShareabilityContext = {},
+): boolean {
 	return (
 		settings?.audioShareEnabled === true &&
-		isAudioShareOutputShareable(parseAudioShareOutput(settings.audioShareOutput))
+		isAudioShareOutputShareable(parseAudioShareOutput(settings.audioShareOutput), context)
 	);
 }
 
 export const AUDIO_SHARE_OUTPUT_GROUPS: ReadonlyArray<readonly [AudioShareOutputGroup, string]> = [
 	['process-loopback', 'アプリ出力'],
 	['capture', 'IFループバック入力'],
+	['render-loopback', '出力デバイス'],
 ];
 
 export interface RegionShareAudioPlan {
@@ -319,12 +452,13 @@ export interface RegionShareAudioPlan {
 export function planRegionShareAudio(
 	settings: AudioShareSettingsState | null | undefined,
 	armed: boolean | null | undefined,
+	context: AudioShareShareabilityContext = {},
 ): RegionShareAudioPlan {
 	const parsed = parseAudioShareOutput(settings?.audioShareOutput);
-	// A saved render-loopback designation is undesignated here:
-	// region audio never rides it, silently or attenuated.
-	const designated = isAudioShareOutputShareable(parsed) ? parsed : null;
-	const want = armed ?? audioShareIsActive(settings);
+	// An unproven output-device designation is undesignated
+	// here: region audio never rides it, silently or attenuated.
+	const designated = isAudioShareOutputShareable(parsed, context) ? parsed : null;
+	const want = armed ?? audioShareIsActive(settings, context);
 	return {
 		audioShareEnabled: want && designated != null,
 		designated,
