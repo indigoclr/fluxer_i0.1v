@@ -319,10 +319,20 @@ jobs:
             # logs live under data/ (stdout/stderr alone are empty
             # when the app logs to file). Diagnostic output never
             # satisfies this step; only the proof file does.
-            $diagnosticFile = "$proof.diagnostic.json"
-            if (Test-Path $diagnosticFile) {
-              Write-Host "--- $diagnosticFile ---"
-              Get-Content $diagnosticFile
+            # Evidence, not just content: existence, size and mtime
+            # for proof/diagnostic/tmp/breadcrumb plus the root
+            # listing distinguish "never written" from "empty".
+            Write-Host "--- $root (listing) ---"
+            Get-ChildItem $root -ErrorAction SilentlyContinue |
+              ForEach-Object { Write-Host "$($_.Name) Length=$($_.Length) LastWriteTime=$($_.LastWriteTime.ToString('o'))" }
+            foreach ($evidence in @($proof, "$proof.diagnostic.json", "$proof.diagnostic.json.tmp", "$proof.breadcrumb.log")) {
+              if (Test-Path $evidence) {
+                $item = Get-Item $evidence
+                Write-Host "--- $evidence Length=$($item.Length) LastWriteTime=$($item.LastWriteTime.ToString('o')) ---"
+                Get-Content $evidence -Raw
+              } else {
+                Write-Host "--- $evidence MISSING ---"
+              }
             }
             $dataDir = Join-Path $appDir 'data'
             if (Test-Path $dataDir) {
