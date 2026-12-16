@@ -2,6 +2,7 @@
 import {describe, expect, it} from 'vitest';
 import {
 	applyStudioMasterSendActive,
+	isStudioPublicationLiveInParticipant,
 	evaluateStudioSenderProof,
 	masterSenderProofAdvanced,
 	parseMasterSenderStats,
@@ -447,5 +448,31 @@ describe('StudioCoalescedTransitionQueue (send-active latest intent)', () => {
 		await latest;
 		expect(runs).toEqual(['hung', 'latest']);
 		expect(queue.timeouts).toBe(1);
+	});
+});
+
+describe('isStudioPublicationLiveInParticipant (stale publication verification)', () => {
+	it('present by identity or sid is live; absent is stale; unreadable is unknown', () => {
+		const publication = {trackSid: 'TR_master'};
+		const participant = {trackPublications: new Map([['TR_master', publication]])};
+		expect(isStudioPublicationLiveInParticipant(participant, publication)).toBe(true);
+		// Same sid under a replaced publication object is still live.
+		expect(
+			isStudioPublicationLiveInParticipant(participant, {trackSid: 'TR_master'}),
+		).toBe(true);
+		// Externally unpublished: stale, must clear + republish.
+		expect(
+			isStudioPublicationLiveInParticipant({trackPublications: new Map()}, publication),
+		).toBe(false);
+		expect(
+			isStudioPublicationLiveInParticipant(
+				{trackPublications: new Map([['TR_other', {trackSid: 'TR_other'}]])},
+				publication,
+			),
+		).toBe(false);
+		// No readable map: unknown, never churn on absent evidence.
+		expect(isStudioPublicationLiveInParticipant(null, publication)).toBeNull();
+		expect(isStudioPublicationLiveInParticipant({}, publication)).toBeNull();
+		expect(isStudioPublicationLiveInParticipant(participant, null)).toBe(false);
 	});
 });
