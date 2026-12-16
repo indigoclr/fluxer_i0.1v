@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import {readFileSync, readlinkSync, renameSync, writeFileSync} from 'node:fs';
+import {readFileSync, readlinkSync, renameSync, writeFileSync, writeSync} from 'node:fs';
 import {app, BrowserWindow} from 'electron';
 import {createChildLogger} from '@electron/common/Logger';
+import {appendStartupBreadcrumb} from '@electron/main/StartupBreadcrumb';
 import {
 	observeRendererLaunchConfirmed,
 	onMainWindowCreated,
@@ -52,6 +53,7 @@ export function buildStartupProofDiagnostic(
 	status: 'pending' | 'expired',
 	elapsedMs: number,
 	at: string,
+	metricsError: string | null = null,
 ): Record<string, unknown> {
 	// Diagnostic only, never proof: written beside the proof file on
 	// arm and on every hop transition so a failed CI launch names the
@@ -63,6 +65,7 @@ export function buildStartupProofDiagnostic(
 		hops: {...hops},
 		missingHops: startupProofMissingHops(hops),
 		metrics: metrics.map((metric) => ({type: metric.type, sandboxed: metric.sandboxed ?? null})),
+		metricsError,
 		platform,
 		arch,
 		elapsedMs,
@@ -212,21 +215,43 @@ export function armStartupProof(env: NodeJS.ProcessEnv = process.env): void {
 	let diagnosticTimer: NodeJS.Timeout | null = null;
 	const writeDiagnostic = (status: 'pending' | 'expired'): void => {
 		if (written) return;
+		// Metrics are evidence, not a precondition: a getAppMetrics
+		// throw/hang must not silence the diagnostic itself.
+		let metrics: ReturnType<typeof app.getAppMetrics> = [];
+		let metricsError: string | null = null;
+		try {
+			metrics = app.getAppMetrics();
+		} catch (error) {
+			metricsError = error instanceof Error ? error.message : String(error);
+		}
 		try {
 			const payload = JSON.stringify(
 				buildStartupProofDiagnostic(
 					hops,
-					app.getAppMetrics(),
+					metrics,
 					process.platform,
 					process.arch,
 					status,
 					Date.now() - armedAt,
 					new Date().toISOString(),
+					metricsError,
 				),
 			);
 			writeFileSync(`${proofFile}.diagnostic.json.tmp`, payload);
 			renameSync(`${proofFile}.diagnostic.json.tmp`, `${proofFile}.diagnostic.json`);
 		} catch (error) {
+			// The logger may have no file sink yet; fd 2 is captured
+			// by CI as stderr.log.
+			try {
+				writeSync(
+					2,
+					`[startup-proof] failed to write diagnostic: ${
+						error instanceof Error ? error.message : String(error)
+					}\n`,
+				);
+			} catch {
+				// Never break startup for diagnosis.
+			}
 			logger.error('Failed to write startup proof diagnostic', error);
 		}
 	};
@@ -268,6 +293,7 @@ export function armStartupProof(env: NodeJS.ProcessEnv = process.env): void {
 					// alive, not by the intent to create it.
 					if (proofWindow === created && !created.isDestroyed()) {
 						hops.proofRenderer = true;
+						appendStartupBreadcrumb('proofRenderer', env);
 						writeDiagnostic('pending');
 						tryWrite();
 					}
@@ -297,14 +323,26 @@ export function armStartupProof(env: NodeJS.ProcessEnv = process.env): void {
 			linuxProbe = probeLinuxRendererSandbox(pid);
 			hops.rendererSandboxed = linuxSandboxProbeSatisfied(linuxProbe);
 		} else {
-			hops.rendererSandboxed = rendererSandboxedFromMetrics(app.getAppMetrics());
+			// A metrics throw is unknown, never proof, and must not
+			// break the hop handlers that called tryWrite.
+			try {
+				hops.rendererSandboxed = rendererSandboxedFromMetrics(app.getAppMetrics());
+			} catch {
+				hops.rendererSandboxed = false;
+			}
 		}
 		if (!startupProofSatisfied(hops)) return;
 		// Build the payload before destroying the proof renderer so its
 		// evidence is still present in the metrics snapshot.
+		let payloadMetrics: ReturnType<typeof app.getAppMetrics> = [];
+		try {
+			payloadMetrics = app.getAppMetrics();
+		} catch {
+			payloadMetrics = [];
+		}
 		const payload = JSON.stringify(
 			buildStartupProofPayload(
-				app.getAppMetrics(),
+				payloadMetrics,
 				process.platform,
 				new Date().toISOString(),
 				linuxProbe,
@@ -343,7 +381,7 @@ export function armStartupProof(env: NodeJS.ProcessEnv = process.env): void {
 				logger.error('Startup proof deadline expired without a sandboxed renderer', {
 					...hops,
 					linuxProbe,
-					metrics: app.getAppMetrics().map((metric) => ({type: metric.type, sandboxed: metric.sandboxed})),
+					metrics: (() => { try { return app.getAppMetrics().map((metric) => ({type: metric.type, sandboxed: metric.sandboxed})); } catch { return []; } })(),
 				});
 				stop();
 			}
@@ -360,11 +398,13 @@ export function armStartupProof(env: NodeJS.ProcessEnv = process.env): void {
 	});
 	onMainWindowReady(() => {
 		hops.windowReady = true;
+		appendStartupBreadcrumb('windowReady', env);
 		writeDiagnostic('pending');
 		maybePoll();
 	});
 	observeRendererLaunchConfirmed(() => {
 		hops.rendererConfirmed = true;
+		appendStartupBreadcrumb('rendererConfirmed', env);
 		writeDiagnostic('pending');
 		maybePoll();
 	});
@@ -375,6 +415,7 @@ export function armStartupProof(env: NodeJS.ProcessEnv = process.env): void {
 	writeDiagnostic('pending');
 	diagnosticTimer = setTimeout(() => {
 		diagnosticTimer = null;
+		appendStartupBreadcrumb('expired', env);
 		writeDiagnostic('expired');
 		logger.error('Startup proof diagnostic deadline expired', {
 			...hops,
