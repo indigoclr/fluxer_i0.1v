@@ -136,6 +136,10 @@ jobs:
         env:
           BUILD_CHANNEL: stable
           BUILD_VERSION: ${{ inputs.version }}
+          # Stamp the renderer with the proven branch-tip commit.
+          # GITHUB_SHA would be the workflow branch (main), not
+          # the checked-out inputs.sha (2026.1216.48 failure).
+          SOURCE_SHA: ${{ steps.source.outputs.sha }}
           NODE_ENV: production
           FLUXER_DESKTOP_RENDERER: 'true'
         run: pnpm --filter fluxer_desktop package:dir --${{ matrix.platform }} --${{ matrix.arch }}
