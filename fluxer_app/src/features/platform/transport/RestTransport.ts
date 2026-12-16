@@ -1,5 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+// Startup diagnostics: index.tsx loads this module's value imports
+// first, in the static import order below, as RestTransport/<name>
+// sequential eager steps (Windows arm64 synchronous evaluation
+// block, 2026.1216.58). Keep that list in sync with the value
+// imports here; type-only imports evaluate nothing and are omitted.
+
 import {accountRestrictionFromBody} from '@app/features/auth/state/AccountRestriction';
 import {isDesktopLocalAppDocument, isDesktopLocalAppOrigin} from '@app/features/platform/DesktopLocalAppRuntime';
 import {
