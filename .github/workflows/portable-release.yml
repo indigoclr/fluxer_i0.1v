@@ -314,6 +314,24 @@ jobs:
                 Get-Content $log
               }
             }
+            # Failure diagnosis: the startup-proof diagnostic names
+            # the exact hop a failed launch stopped at, and the app
+            # logs live under data/ (stdout/stderr alone are empty
+            # when the app logs to file). Diagnostic output never
+            # satisfies this step; only the proof file does.
+            $diagnosticFile = "$proof.diagnostic.json"
+            if (Test-Path $diagnosticFile) {
+              Write-Host "--- $diagnosticFile ---"
+              Get-Content $diagnosticFile
+            }
+            $dataDir = Join-Path $appDir 'data'
+            if (Test-Path $dataDir) {
+              Get-ChildItem $dataDir -Recurse -Filter '*.log' -ErrorAction SilentlyContinue |
+                ForEach-Object {
+                  Write-Host "--- $($_.FullName) (tail) ---"
+                  Get-Content $_.FullName -Tail 200
+                }
+            }
             Write-Host "launch attempt $Label exited before proof wait ended: $exited"
             return [pscustomobject]@{ Proof = $proof; Exited = $exited }
           }
