@@ -3470,11 +3470,21 @@ function verifyShellAsarEntries(entries, readEntry, expectedRendererVersion, whe
 		const packageName = specifier.startsWith('@')
 			? specifier.split('/').slice(0, 2).join('/')
 			: specifier.split('/')[0];
+		// Node builtins need no package in app.asar, but
+		// builtinModules spells most of them bare ('assert',
+		// 'fs/promises') even though the node: form loads the
+		// same module, and a few only with the prefix
+		// ('node:sqlite', 'node:test'). A node:-prefixed
+		// specifier is a builtin when either spelling is
+		// listed; a bare specifier only when listed bare, so
+		// 'test' still resolves to a real package and
+		// 'fs/not-a-builtin' / 'node:not-a-builtin' still fail
+		// as dropped externals below.
+		const unprefixed = specifier.startsWith('node:') ? specifier.slice('node:'.length) : null;
 		if (
 			packageName === 'electron' ||
 			builtinModules.includes(specifier) ||
-			builtinModules.includes(packageName) ||
-			builtinModules.includes(`node:${specifier}`)
+			(unprefixed != null && builtinModules.includes(unprefixed))
 		) {
 			return;
 		}
