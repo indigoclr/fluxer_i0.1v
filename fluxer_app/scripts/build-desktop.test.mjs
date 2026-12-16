@@ -12,6 +12,7 @@ import {
 	DESKTOP_BUILD_STEPS,
 	DesktopRendererOutputError,
 	DesktopRendererVersionAnchorMissingError,
+	expectedDesktopRendererSourceSha,
 	expectedDesktopRendererVersion,
 	pinnedDesktopBuildEnv,
 	UnsupportedDesktopBuildChannelError,
@@ -43,6 +44,22 @@ describe('pinnedDesktopBuildEnv', () => {
 	test('refuses an explicitly non-stable channel instead of silently overriding it', () => {
 		assert.throws(() => pinnedDesktopBuildEnv({BUILD_CHANNEL: 'canary'}), UnsupportedDesktopBuildChannelError);
 		assert.equal(pinnedDesktopBuildEnv({BUILD_CHANNEL: ' Stable '}).BUILD_CHANNEL, 'stable');
+	});
+});
+
+describe('expectedDesktopRendererSourceSha', () => {
+	test('explicit SOURCE_SHA wins and is normalized', () => {
+		assert.equal(expectedDesktopRendererSourceSha({SOURCE_SHA: 'A'.repeat(40)}), 'a'.repeat(40));
+	});
+
+	test('GITHUB_SHA is not an anchor (workflow_dispatch names the workflow branch, not the checkout)', () => {
+		// 2026.1216.48: renderer stamped with main's GITHUB_SHA while
+		// packaging expected the proven branch tip. The anchor must
+		// fall back to this checkout's HEAD, never GITHUB_SHA.
+		const anchor = expectedDesktopRendererSourceSha({GITHUB_SHA: 'b'.repeat(40)});
+		assert.notEqual(anchor, 'b'.repeat(40));
+		assert.match(anchor ?? '', /^[0-9a-f]{40}$/u);
+		assert.equal(pinnedDesktopBuildEnv({GITHUB_SHA: 'b'.repeat(40)}).SOURCE_SHA, anchor);
 	});
 });
 
