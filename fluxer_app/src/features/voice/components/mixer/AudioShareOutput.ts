@@ -41,29 +41,70 @@ export function audioShareTrackName(outputName: string | null | undefined): stri
 export interface AudioSharePublicationLike {
 	readonly source?: unknown;
 	readonly trackName?: string | null;
+	readonly trackSid?: string | null;
 	readonly isMuted?: boolean;
 }
 
+/** Source spellings peers may observe for the same LiveKit
+ * sources (proto enum names, camelCase, legacy labels). The
+ * presentation decision must not hinge on one exact string. */
+const SCREEN_SHARE_VIDEO_SOURCES: ReadonlySet<unknown> = new Set(['screen_share', 'screenshare']);
+const SCREEN_SHARE_AUDIO_SOURCES: ReadonlySet<unknown> = new Set([
+	'screen_share_audio',
+	'screenshareAudio',
+	'screenshare_audio',
+	'screen_audio',
+	'system_audio',
+]);
+
+export function isScreenShareVideoSource(source: unknown): boolean {
+	return SCREEN_SHARE_VIDEO_SOURCES.has(source);
+}
+
+export function isScreenShareAudioSource(source: unknown): boolean {
+	return SCREEN_SHARE_AUDIO_SOURCES.has(source);
+}
+
 /**
- * Audio-only share presentation: share audio publication with
- * no screen-share video. Peers synthesize a placeholder
- * screen-share tile; a real video share wins.
+ * Audio-only share presentation: a live ScreenShareAudio
+ * publication with no live screen-share video. Peers
+ * synthesize a placeholder screen-share tile; a real video
+ * share wins (no duplicate card).
+ *
+ * The track-name marker is a label, not the presentation
+ * signal: gating the card on the exact published name made
+ * the share invisible whenever the name did not survive the
+ * publish path verbatim, while the source + liveness already
+ * say everything the card needs. Every ScreenShareAudio
+ * publisher in the app is either a real share's audio (video
+ * present, wins above) or the direct audio share.
  */
 export function isAudioShareOnlyPublications(
 	publications: Iterable<AudioSharePublicationLike>,
 ): boolean {
 	let hasAudioShare = false;
 	for (const publication of publications) {
-		if (publication.source === 'screen_share' && publication.isMuted !== true) return false;
-		if (
-			publication.source === 'screen_share_audio' &&
-			publication.isMuted !== true &&
-			isAudioShareTrackName(publication.trackName)
-		) {
-			hasAudioShare = true;
-		}
+		if (publication.isMuted === true) continue;
+		if (isScreenShareVideoSource(publication.source)) return false;
+		if (isScreenShareAudioSource(publication.source)) hasAudioShare = true;
 	}
 	return hasAudioShare;
+}
+
+/** The live audio-share publication driving the placeholder
+ * card, or null when a live video share wins / none is live. */
+export function selectAudioShareOnlyPublication(
+	publications: Iterable<AudioSharePublicationLike>,
+): AudioSharePublicationLike | null {
+	let audioShare: AudioSharePublicationLike | null = null;
+	for (const publication of publications) {
+		if (publication.isMuted === true) continue;
+		if (isScreenShareVideoSource(publication.source)) return null;
+		if (audioShare === null && isScreenShareAudioSource(publication.source)) {
+			audioShare = publication;
+		}
+	}
+	return audioShare;
 }
 
 export function isAudioShareTrackName(trackName: string | null | undefined): boolean {
