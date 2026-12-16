@@ -261,7 +261,7 @@ Busインサート入り）での表示／無音／二重化確認も必須。�
 
 ### 現在の状態（2026-12-16）
 
-- 状態ログの単一記録は `~/workspace/fluxer-portable/STATE-LOG.md`（2026-12-16 13:20 JST裁定で移管）。現行要約: 最新成功はWindows／Linuxとも2026.1216.40、arm64起動証明は.61でRestTransport本体先頭マーカー未出力＝評価未開始（コンパイル／codeCache生成側）と確定し高・実信号1、HEAD `969bbb98` に対する未コミット分で主因を全関数eagerコンパイルpreambleと名指しして製品仕様として除去（遅延コンパイル＋codeCache自体は維持）する構造修正を実装中、証明定義緩和なし・arm64未証明の間は診断ビルドのみ、実機全門未了。
+- 状態ログの単一記録は `~/workspace/fluxer-portable/STATE-LOG.md`（2026-12-16 13:20 JST裁定で移管）。現行要約: 最新成功はWindows／Linuxとも2026.1216.40、arm64起動証明は.62でeagerコンパイルpreamble除去後もRestTransport本体先頭マーカー未出力が継続しpreamble主因説を棄却、高・実信号1、HEAD `ded16aaf` に対する未コミット分で次の一変数として`v8CacheOptions: 'bypassHeatCheck'`を製品仕様として既定の`'code'`へ戻す分離修正を実装中（body-start到達で主因確定として固定しx64起動影響計測、なお停止ならプロトコル`codeCache: true`除去が次変数）、証明定義緩和なし・arm64未証明の間は診断ビルドのみ、実機全門未了。
 - §0.5の確定構成・門・実機受入順序は本書に残る。状態の詳細と履歴はSTATE-LOGと工程表を参照する。
 
 ## 1. 目的と優先順位
@@ -1251,6 +1251,7 @@ HEAD `091c429f`、Linux CI最新成功427,106,599 bytes（ZIP二重化解消）�
 - 2026-12-16 macro診断段の人工停止と除去（設計変更、本書が正）: .59診断artifactで両archとも `RestTransport/lingui-core-macro` のimport-startで停止しheartbeatが出なかった。macroはコンパイル時変換であり実行時モジュールとして決着しないため、診断段自体の人工物と確定した（高・実信号1はarm64 RestTransport同期停止のまま、中高・証明診断1を追加）。macro段を除去し他14件の順序は不変とし、macro・型のみ・コンパイル時変換を診断段へ入れない機械検査を `StartupImportDiagnostics.test.ts` に追加した。全14件完了後にRestTransport本体で停止すれば本体トップレベルと確定する。証明定義は緩和しない。
 - 2026-12-16 RestTransport本体停止の根本分離（設計変更、本書が正）: .60診断artifactでarm64は値import14件全完了後、RestTransport本体のimport-startで停止しheartbeatが出なかったため、停止点が本体トップレベルと確定した（高・実信号1、監査未通過）。本体のトップレベル実行はmsg変換結果・Logger・Set生成・class定義・`http = new RestClient()`・キャンセル登録のみで無限ループ等は無く、実行行かコンパイル／codeCache生成（`v8CacheOptions: 'bypassHeatCheck'`＋プロトコル`codeCache: true`）かは未分離である。本体先頭（body-start）・class定義後（class-defined）・http生成後（http-generated）・末尾（body-end）にマーカーを置き、body-start未出力なら評価未開始（コンパイル／codeCache）、出力後の停止なら最後のマーカーが実行停止点を名指しする。次artifactで分離してから根本修正し（コンパイル／codeCache確定なら製品仕様として構造修正、実行行なら遅延・分割）、証明モードのみの無効化・期限延長のみ・表層マーカー追加の先送りは行わず、証明定義は緩和しない。
 - 2026-12-17 eagerコンパイルpreamble除去（設計変更、本書が正）: .61診断artifactでarm64はRestTransport本体先頭マーカー（body-start）未出力のまま停止し、評価未開始＝コンパイル／codeCache生成側と確定した（高・実信号1、監査未通過、x64成功337,950,801 bytes）。併存三要因のうち `v8CacheOptions: 'bypassHeatCheck'`（Window.ts）とプロトコル `codeCache: true`（LocalAppProtocol.ts）はキャッシュ生成を許可・強制するのみで、チャンク内全関数のコンパイルを評価前に強制するのはrspack minimizerのeagerコンパイルpreambleだけであるため、主因をpreambleと名指しし、製品仕様として除去した（証明モードのみ無効化ではない）。遅延コンパイルとcodeCache自体は維持し、初回起動のコンパイル負荷を評価に必要な分へ戻す。再追加禁止を `StartupImportDiagnostics.test.ts` で機械検査する。x64起動影響は次診断ビルドのx64継続で計測し、arm64 proof全項目通過＋x64継続で閉鎖する。証明定義は緩和しない。
+- 2026-12-17 bypassHeatCheck一変数分離（設計変更、本書が正）: .62診断artifact（run 49829476980、対象HEAD `ded16aaf`）でarm64はpreamble除去後もRestTransport本体先頭マーカーbody-start未出力のまま停止し、preamble主因説は棄却された（高・実信号1、監査未通過、x64成功337,943,890 bytes）。残り二要因のうち、初回起動でキャッシュ生成を強制する `v8CacheOptions: 'bypassHeatCheck'`（Window.ts）を製品仕様として既定の `'code'` へ戻す一変数変更を行う（証明モードのみ無効化ではない）。body-start到達で主因確定として固定しx64起動影響を計測する。なお停止する場合はプロトコル `codeCache: true` 除去を次の一変数とし、両方外しても停止する場合はチャンク分割・CDPプロファイルへ進み同じ試行を繰り返さない。再追加禁止を `StartupImportDiagnostics.test.ts` で機械検査する。要因名指しは一変数実測を必須とする。証明定義は緩和しない。
 - 索引: Discord-Fluxer bridge（削除・置換済み）
 - 索引: ショートカットキー登録（全OS共通、2026-12-14標準割当全面削除）
 - 索引: 最終統合（2026-12-14深夜。履歴。マスターインサート等の旧設計は§0.5により置換済み）
