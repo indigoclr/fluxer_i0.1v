@@ -45,6 +45,13 @@ import {
 } from '@app/features/voice/components/VoiceControlBarStateMachine';
 import {useMaybeVoiceRoom} from '@app/features/voice/components/VoiceRoomContext';
 import {
+	formatVoiceInputLevelReasonCounters,
+	shouldShowVoiceInputLevelReason,
+	VOICE_INPUT_LEVEL_REASON_LABELS,
+	VOICE_INPUT_LEVEL_REASON_SHOW_AFTER_MS,
+} from '@app/features/voice/components/VoiceInputLevelReason';
+import {useVoiceInputLevel} from '@app/features/voice/components/useVoiceInputLevel';
+import {
 	getStudioShareDirectState,
 	getStudioVoiceSendState,
 	onStudioShareDirectChange,
@@ -222,6 +229,46 @@ function useVoiceControlLocalMediaState(): VoiceControlLocalMediaState {
 		isConnected,
 	};
 }
+
+/**
+ * Bottom-bar input-level reason: a level pinned at 0 names
+ * its hop here (where the user looks), not only inside the
+ * device menu. Shown after the reason persists past the
+ * show-after delay so speech pauses do not flicker it;
+ * suppressed while the explicit no-send chip already names
+ * the failure. Unmeasured is its own label, never silence.
+ */
+const VoiceInputLevelReasonChip: React.FC<{suppressed: boolean}> = ({suppressed}) => {
+	const {reason, reasonCounters} = useVoiceInputLevel({trackLevel: false, sampleIntervalMs: 250});
+	const [visible, setVisible] = useState(false);
+	useEffect(() => {
+		setVisible(false);
+		if (reason === 'audible') return undefined;
+		const sinceMs = Date.now();
+		const timer = setTimeout(() => {
+			setVisible(shouldShowVoiceInputLevelReason({reason, reasonSinceMs: sinceMs, nowMs: Date.now()}));
+		}, VOICE_INPUT_LEVEL_REASON_SHOW_AFTER_MS);
+		return () => clearTimeout(timer);
+	}, [reason]);
+	if (suppressed || !visible) return null;
+	const label = VOICE_INPUT_LEVEL_REASON_LABELS[reason];
+	const countersText = formatVoiceInputLevelReasonCounters(reasonCounters);
+	return (
+		<Tooltip
+			text={`入力レベル: ${label}（${countersText}）`}
+			data-flx="voice.voice-control-bar.input-level-reason.tooltip"
+		>
+			<span
+				className={clsx(styles.button, styles.bypassButton, styles.buttonUnmuted)}
+				role="status"
+				aria-label={`入力レベル: ${label}（${countersText}）`}
+				data-flx="voice.voice-control-bar.input-level-reason"
+			>
+				{label}
+			</span>
+		</Tooltip>
+	);
+};
 
 const VoiceControlBarInner = observer(function VoiceControlBarInner() {
 	const {i18n} = useLingui();
@@ -576,8 +623,7 @@ const VoiceControlBarInner = observer(function VoiceControlBarInner() {
 	useEffect(() => onStudioVoiceSendChange((state) => setStudioSendState(state)), []);
 	// Direct audio-share proof (bus 2), independent of Master:
 	// enabled alone never claims sharing.
-	const [shareDirectState, setShareDirectState] =
-		useState<StudioShareDirectState>(getStudioShareDirectState);
+	const [shareDirectState, setShareDirectState] = useState<StudioShareDirectState>(getStudioShareDirectState);
 	useEffect(() => onStudioShareDirectChange((state) => setShareDirectState(state)), []);
 	const unavailableText =
 		studioSendState.reason === 'fixed-input-capture-failed'
@@ -586,18 +632,40 @@ const VoiceControlBarInner = observer(function VoiceControlBarInner() {
 				? '送信不可（無送信）: 標準入力デバイスを特定できません。設定で選び直してください'
 				: studioSendState.reason === 'master-not-routed'
 					? '送信不可（無送信）: Master OUTへ接続されていません'
-					: studioSendState.reason === 'master-sender-unproven' ||
-						  studioSendState.reason === 'master-sender-stalled'
+					: studioSendState.reason.startsWith('master-sender-')
 						? '送信不可（無送信）: Master OUTの送信（sender送出）を確認できません。再試行しています'
-						: studioSendState.reason === 'gate-ack-failed'
-							? '送信不可（無送信）: ミュート／PTTゲートの適用を確認できません'
-							: '送信不可（無送信）: 音声エンジン／Master OUTが未準備です';
+						: studioSendState.reason === 'master-worklet-content-silent' ||
+							  studioSendState.reason === 'master-worklet-not-drawing'
+							? '送信不可（無送信）: Master OUTが描画されていません（worklet無音）。再試行しています'
+							: studioSendState.reason === 'master-content-silent'
+								? '送信不可（無送信）: Master OUTが無音です（入力を確認してください）。再試行しています'
+								: studioSendState.reason === 'studio-pcm-jitter-invalid' ||
+									  studioSendState.reason === 'master-pcm-jitter-invalid'
+									? '送信不可（無送信）: Master OUTのフレーム間隔が不正です（jitter）。再試行しています'
+									: studioSendState.reason === 'studio-pcm-jitter-unmeasured' ||
+										  studioSendState.reason === 'studio-pcm-rate-unmeasured'
+										? '送信確認中（無送信）: Master OUTのレート／jitterを測定しています'
+										: studioSendState.reason === 'master-content-unproven' ||
+											  studioSendState.reason === 'studio-pcm-content-invalid'
+											? '送信不可（無送信）: Master OUTの音声内容を確認できません。再試行しています'
+											: studioSendState.reason === 'studio-pcm-stopped' ||
+												  studioSendState.reason === 'studio-pcm-timeout'
+												? '送信不可（無送信）: 音声エンジンからMaster OUTフレームが届いていません'
+												: studioSendState.reason === 'studio-pcm-rate-invalid'
+													? '送信不可（無送信）: Master OUTのサンプルレートが不正です'
+													: studioSendState.reason === 'master-context-sample-rate-mismatch'
+														? '送信不可（無送信）: オーディオのサンプルレート（48kHz）を確認できません'
+														: studioSendState.reason === 'master-context-not-running'
+															? '送信不可（無送信）: オーディオコンテキストが停止しています。再試行しています'
+															: studioSendState.reason === 'gate-ack-failed'
+																? '送信不可（無送信）: ミュート／PTTゲートの適用を確認できません'
+																: studioSendState.reason === 'master-activation-proving' ||
+																	  studioSendState.reason === 'bridge-restarting'
+																	? '送信確認中（無送信）: Master OUTの送信を確認しています'
+																	: '送信不可（無送信）: 音声エンジン／Master OUTが未準備です';
 	const unavailableControl =
 		studioSendState.mode === 'unavailable' ? (
-			<Tooltip
-				text={unavailableText}
-				data-flx="voice.voice-control-bar.voice-control-bar-inner.tooltip.unavailable"
-			>
+			<Tooltip text={unavailableText} data-flx="voice.voice-control-bar.voice-control-bar-inner.tooltip.unavailable">
 				<span
 					className={clsx(styles.button, styles.bypassButton, styles.buttonUnmuted)}
 					role="status"
@@ -680,16 +748,23 @@ const VoiceControlBarInner = observer(function VoiceControlBarInner() {
 	const shareFailedText =
 		shareDirectState.reason === 'share-suppression-unproven'
 			? '音声共有失敗: 画面共有直接音声との二重化防止（抑止）を確認できません'
-			: shareDirectState.reason === 'share-pcm-stopped' ||
-				  shareDirectState.reason === 'share-pcm-timeout'
+			: shareDirectState.reason === 'share-pcm-stopped' || shareDirectState.reason === 'share-pcm-timeout'
 				? '音声共有失敗（未送信）: 共有音声フレームが届いていません'
-				: '音声共有失敗（未送信）: 共有トラックの送出（sender）を確認できません';
+				: shareDirectState.reason === 'share-pcm-jitter-invalid'
+					? '音声共有失敗（未送信）: 共有音声のフレーム間隔が不正です（jitter）'
+					: shareDirectState.reason === 'share-worklet-content-silent' ||
+						  shareDirectState.reason === 'share-worklet-not-drawing'
+						? '音声共有失敗（未送信）: 共有音声が描画されていません（worklet無音）'
+						: shareDirectState.reason === 'share-content-silent'
+							? '音声共有失敗（未送信）: 共有音声が無音です'
+							: shareDirectState.reason === 'share-pcm-rate-invalid'
+								? '音声共有失敗（未送信）: 共有音声のサンプルレートが不正です'
+								: shareDirectState.reason === 'share-context-sample-rate-mismatch'
+									? '音声共有失敗（未送信）: オーディオのサンプルレート（48kHz）を確認できません'
+									: '音声共有失敗（未送信）: 共有トラックの送出（sender・音声内容）を確認できません';
 	const shareFailedControl =
 		shareDirectState.mode === 'failed' ? (
-			<Tooltip
-				text={shareFailedText}
-				data-flx="voice.voice-control-bar.voice-control-bar-inner.tooltip.share-failed"
-			>
+			<Tooltip text={shareFailedText} data-flx="voice.voice-control-bar.voice-control-bar-inner.tooltip.share-failed">
 				<span
 					className={clsx(styles.button, styles.bypassButton, styles.buttonUnmuted)}
 					role="status"
@@ -861,8 +936,8 @@ const VoiceControlBarInner = observer(function VoiceControlBarInner() {
 						className={clsx(
 							styles.button,
 							isScreenShareEnabled || isAudioShareOnlyEnabled || isCameraEnabled
-							? styles.buttonScreenShareOn
-							: styles.buttonScreenShareOff,
+								? styles.buttonScreenShareOn
+								: styles.buttonScreenShareOff,
 						)}
 						onClick={resolvedScreenShareDisabled ? undefined : () => void handleScreenShare()}
 						onContextMenu={resolvedScreenShareDisabled ? undefined : openScreenShareMenu}
@@ -1000,6 +1075,10 @@ const VoiceControlBarInner = observer(function VoiceControlBarInner() {
 				micControl
 			)}
 			{outputControl}
+			<VoiceInputLevelReasonChip
+				suppressed={studioSendState.mode === 'unavailable'}
+				data-flx="voice.voice-control-bar.input-level-reason-chip"
+			/>
 			{unavailableControl}
 			{shareFailedControl}
 			{stageChannel && (
