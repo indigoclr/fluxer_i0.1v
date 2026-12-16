@@ -169,9 +169,10 @@ export const GroupedVoiceParticipant = observer(function GroupedVoiceParticipant
 			const connectionId = state.connection_id ?? '';
 			if (!connectionId) continue;
 			const participant = VoiceRuntime.getParticipantByUserIdAndConnectionId(user.id, connectionId);
-			// Audio-only share never sets self_stream and is not
-			// isScreenShareEnabled; without this the grouped row
-			// has no LIVE hover/watch entry for it.
+			// Audio share (black placeholder video) is not a
+			// real isScreenShareEnabled; without this the
+			// grouped row has no LIVE hover/watch entry if
+			// self_stream has not arrived yet.
 			const live =
 				state.self_stream === true ||
 				(participant ? participant.isScreenShareEnabled || participant.isAudioShareEnabled === true : false);
