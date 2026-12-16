@@ -1,0 +1,254 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+/**
+ * Settings/mixer render-stability gate (がたつき / jitter fix).
+ *
+ * Named redraw source: the settings tab polls engine status at
+ * 1 Hz, and its change key used to include volatile measured
+ * diagnostics (latencyDiagnostics at 0.1 ms resolution, the
+ * latency snapshot's pcmIpc/workletStanding/underrun values,
+ * droppedPcmFrames) plus the raw power-plan load sample. Those
+ * numbers move on essentially every poll while the engine runs,
+ * so the whole settings tab (audio + video sections + embedded
+ * strip bank) re-rendered 1-2x/s, and the layout-affecting text
+ * above the scroll position (engine status line with Master dB,
+ * latency diagnostic lines keyed by their own text, silence
+ * notes, load sample) changed height/wrap under a scroller with
+ * overflow-anchor: none — the visible content shook.
+ *
+ * Structural rule: a poll may re-render the tab only when a
+ * MATERIAL field changed (running/ready, silence, slot faults,
+ * declared plug-in latency, quality tier, ...). Volatile
+ * measured numbers are diagnostics text only; they refresh on a
+ * bounded cadence (VOLATILE_REFRESH_MS) instead of every poll,
+ * inside fixed-geometry containers, so they can never move
+ * layout at poll rate. Live meters never used this poll: they
+ * arrive via the push feed and draw by transform (ChannelStrip).
+ *
+ * The counters below are the render-count proof: polls,
+ * material applies, volatile refreshes and suppressed polls are
+ * counted separately, so "the tab re-rendered N times while
+ * nothing material changed" is a measurable regression, not a
+ * feeling. The guard test drives 60 volatile-only polls and
+ * asserts the apply count stays at the cadence bound.
+ */
+
+export const VOLATILE_REFRESH_MS = 10_000;
+
+export interface EngineStatusMaterialLike {
+	running?: boolean;
+	ready?: boolean;
+	version?: string | null;
+	platform?: string | null;
+	restartCount?: number;
+	stopReason?: string | null;
+	monitorMode?: boolean;
+	binaryPath?: string | null;
+	lastError?: string | null;
+	fixedInputError?: string | null;
+	silenceWarning?: { source?: string; silent?: boolean; message?: string; kind?: string } | null;
+	silenceWarnings?: ReadonlyArray<{ source: string; silent?: boolean; message?: string; kind?: string }>;
+	slotFaults?: ReadonlyArray<{ slotId: string; reason: string }>;
+	loadingSlotIds?: ReadonlyArray<string>;
+	activeSources?: ReadonlyArray<string>;
+	activity?: { inCall?: boolean; liveSharing?: boolean; discordSending?: boolean } | null;
+	levels?: {
+		sources?: ReadonlyArray<{ sourceId: string; state: string }>;
+		builtinGr?: ReadonlyArray<{ slotId: string; clip: boolean; gateOpen?: boolean | null }>;
+		chainSlots?: ReadonlyArray<{
+			slotId: string;
+			loaded: boolean;
+			bypassed: boolean;
+			failed: boolean;
+			processed: boolean;
+		}>;
+	} | null;
+	latency?: {
+		totalMs: number;
+		slots: ReadonlyArray<{
+			slotId: string;
+			latencySamples?: number;
+			failed?: boolean;
+			bypassed?: boolean;
+			loading?: boolean;
+		}>;
+	} | null;
+}
+
+/**
+ * Material identity of an engine-status snapshot: everything the
+ * settings tab renders as state, excluding volatile measured
+ * numbers (levels dB, latencyDiagnostics, dropped frames, ring/
+ * worklet measurements). Declared plug-in latency (totalMs,
+ * per-slot samples) is material: it changes only on chain edits.
+ */
+export function engineMaterialKey(status: EngineStatusMaterialLike | null | undefined): string {
+	if (status == null) return "null";
+	return [
+		status.running,
+		status.ready,
+		status.version,
+		status.platform,
+		status.restartCount,
+		status.stopReason,
+		status.monitorMode,
+		status.binaryPath,
+		status.lastError,
+		status.fixedInputError,
+		status.silenceWarning?.silent,
+		status.silenceWarning?.source,
+		status.silenceWarning?.kind,
+		status.silenceWarning?.message,
+		(status.silenceWarnings ?? [])
+			.map((w) => `${w.source}:${w.silent ? 1 : 0}:${w.kind ?? ""}:${w.message ?? ""}`)
+			.join(","),
+		(status.slotFaults ?? []).map((f) => `${f.slotId}:${f.reason}`).join(","),
+		(status.loadingSlotIds ?? []).join(","),
+		(status.activeSources ?? []).join(","),
+		status.activity?.inCall,
+		status.activity?.liveSharing,
+		status.activity?.discordSending,
+		(status.levels?.sources ?? []).map((s) => `${s.sourceId}:${s.state}`).join(","),
+		(status.levels?.builtinGr ?? []).map((g) => `${g.slotId}:${g.clip ? 1 : 0}:${g.gateOpen ?? ""}`).join(","),
+		(status.levels?.chainSlots ?? [])
+			.map((s) => `${s.slotId}:${s.loaded ? 1 : 0}${s.bypassed ? 1 : 0}${s.failed ? 1 : 0}${s.processed ? 1 : 0}`)
+			.join(","),
+		status.latency == null ? "" : Math.round(status.latency.totalMs),
+		(status.latency?.slots ?? [])
+			.map(
+				(s) => `${s.slotId}:${s.latencySamples ?? ""}:${s.failed ? 1 : 0}:${s.bypassed ? 1 : 0}:${s.loading ? 1 : 0}`,
+			)
+			.join(","),
+	].join("|");
+}
+
+export interface PowerPlanMaterialLike {
+	quality?: unknown;
+	load?: {
+		cpuPercent?: number;
+		systemCpuPercent?: number | null;
+		appTreeCpuPercent?: number | null;
+		memoryPressure01?: number;
+		rssMB?: number;
+	} | null;
+}
+
+const bucket = (value: number | null | undefined, size: number): string =>
+	value == null || !Number.isFinite(value) ? "" : String(Math.floor(value / size));
+
+/**
+ * Material identity of a power plan: the quality controller
+ * output verbatim, plus the load sample bucketed to the
+ * resolution a human can act on (CPU 5 %, memory pressure 5 %,
+ * RSS 16 MB). The raw sample used to be JSON-compared, so the
+ * load line re-rendered the whole tab every second.
+ */
+export function powerMaterialKey(plan: PowerPlanMaterialLike | null | undefined): string {
+	if (plan == null) return "null";
+	const load = plan.load;
+	return [
+		JSON.stringify(plan.quality ?? null),
+		bucket(load?.cpuPercent, 5),
+		bucket(load?.systemCpuPercent, 5),
+		bucket(load?.appTreeCpuPercent, 5),
+		bucket(load?.memoryPressure01 == null ? null : load.memoryPressure01 * 100, 5),
+		bucket(load?.rssMB, 16),
+	].join("|");
+}
+
+/** Volatile diagnostics text refresh: material change, or cadence. */
+export function volatileRefreshDue(lastAppliedMs: number, nowMs: number): boolean {
+	return lastAppliedMs <= 0 || nowMs - lastAppliedMs >= VOLATILE_REFRESH_MS;
+}
+
+export interface MixerLevelsMaterialLike {
+	voiceDb: number;
+	liveLeftDb: number;
+	liveRightDb: number;
+	masterLeftDb?: number;
+	masterRightDb?: number;
+	sources?: ReadonlyArray<{ sourceId: string; leftDb: number; rightDb: number; state: string }>;
+	buses?: ReadonlyArray<{ busId: string; leftDb: number; rightDb: number }>;
+	builtinGr?: ReadonlyArray<{
+		slotId: string;
+		grDb: number;
+		clip: boolean;
+		gateOpen?: boolean | null;
+		inDb?: number;
+		outDb?: number;
+	}>;
+}
+
+const dbBucket = (value: number | null | undefined): string =>
+	value == null || !Number.isFinite(value) ? "" : String(Math.round(value * 2));
+
+/**
+ * Strip-bank levels identity at displayed resolution (0.5 dB,
+ * the same step that already gates the numeric aria readout).
+ * The bank's `levels` prop is only the slow-poll fallback/aria
+ * snapshot — live bars draw from the push feed by transform —
+ * so a sub-0.5 dB snapshot wobble must not re-render every
+ * strip. State/clip/gate booleans stay exact.
+ */
+export function mixerLevelsMaterialKey(levels: MixerLevelsMaterialLike | null | undefined): string {
+	if (levels == null) return "null";
+	return [
+		dbBucket(levels.voiceDb),
+		dbBucket(levels.liveLeftDb),
+		dbBucket(levels.liveRightDb),
+		dbBucket(levels.masterLeftDb),
+		dbBucket(levels.masterRightDb),
+		(levels.sources ?? [])
+			.map((s) => `${s.sourceId}:${s.state}:${dbBucket(s.leftDb)}/${dbBucket(s.rightDb)}`)
+			.join(","),
+		(levels.buses ?? []).map((b) => `${b.busId}:${dbBucket(b.leftDb)}/${dbBucket(b.rightDb)}`).join(","),
+		(levels.builtinGr ?? [])
+			.map(
+				(g) =>
+					`${g.slotId}:${dbBucket(g.grDb)}:${g.clip ? 1 : 0}:${g.gateOpen ?? ""}:${dbBucket(g.inDb)}/${dbBucket(g.outDb)}`,
+			)
+			.join(","),
+	].join("|");
+}
+
+export interface SettingsRenderCounters {
+	/** Engine-status polls executed while the tab is visible. */
+	polls: number;
+	/** Polls that applied state (material change or volatile cadence). */
+	applies: number;
+	/** Applies caused only by the volatile-diagnostics cadence. */
+	volatileApplies: number;
+	/** Polls suppressed because nothing material changed. */
+	suppressed: number;
+	/** StudioTab body renders (any cause). */
+	tabRenders: number;
+}
+
+const counters: SettingsRenderCounters = { polls: 0, applies: 0, volatileApplies: 0, suppressed: 0, tabRenders: 0 };
+
+export function noteSettingsPoll(applied: "material" | "volatile" | "suppressed"): void {
+	counters.polls += 1;
+	if (applied === "suppressed") {
+		counters.suppressed += 1;
+	} else {
+		counters.applies += 1;
+		if (applied === "volatile") counters.volatileApplies += 1;
+	}
+}
+
+export function noteSettingsTabRender(): void {
+	counters.tabRenders += 1;
+}
+
+export function getSettingsRenderCounters(): SettingsRenderCounters {
+	return { ...counters };
+}
+
+/** Test-only: production counters are session-cumulative. */
+export function resetSettingsRenderCountersForTest(): void {
+	counters.polls = 0;
+	counters.applies = 0;
+	counters.volatileApplies = 0;
+	counters.suppressed = 0;
+	counters.tabRenders = 0;
+}
