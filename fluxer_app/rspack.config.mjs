@@ -1042,6 +1042,23 @@ export default () => {
 						maxInitialRequests: 15,
 						maxAsyncSize: 2_000_000,
 						cacheGroups: mirrorCacheGroups({
+							// Diagnostic chunk bisection only (2026.1216.65):
+							// cache-family hypotheses were all rejected and CDP
+							// reported idle-timeout while the renderer heartbeat
+							// never printed. Splitting RestTransport out of the
+							// initial chunk at a module boundary shows which
+							// side the hang follows: body-start printing means
+							// the initial chunk's size/structure carries it;
+							// still absent means it follows RestTransport's own
+							// chunk. This split is diagnostic only, never a
+							// shipped fix; the structural fix removes it.
+							restTransportBisect: {
+								test: /[\\/]features[\\/]platform[\\/]transport[\\/]RestTransport\.ts$/,
+								name: 'rest-transport-bisect',
+								priority: 71,
+								enforce: true,
+								chunks: (chunk) => isMainRuntimeChunk(chunk) && chunk.canBeInitial(),
+							},
 							reactServer: {
 								test: /[\\/]node_modules[\\/]react-dom[\\/](server\.|cjs[\\/]react-dom-server)/,
 								name: 'react-server',
