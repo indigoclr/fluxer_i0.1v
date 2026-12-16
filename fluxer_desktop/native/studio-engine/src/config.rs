@@ -19,6 +19,38 @@ use serde_json::Value;
 /// never a saved bus name. Internal ids are unchanged.
 pub const STEREO_BUS_DISPLAY_NAME: &str = "Bus1";
 
+/// Display names of the four insert plug-ins, mirroring
+/// BUILTIN_PLUGIN_DISPLAY_NAMES in
+/// fluxer_common/js/fluxer-desktop-ipc/src/DesktopLabels.ts
+/// (the single source of truth shared by frontend and
+/// backend; this engine cannot import TS, so the literals are
+/// mirrored here and the two must move together). Engine log /
+/// diagnostic / error text that names one of these plug-ins
+/// uses these values with no prefix, never a saved slot name.
+/// Internal ids / saved builtinKind values are unchanged, and
+/// the saved profile is never rewritten; only the engine's
+/// runtime copy carries the unified name.
+pub const BUILTIN_PLUGIN_DISPLAY_NAMES: [(&str, &str); 4] = [
+    ("gate", "iGATE"),
+    ("eq", "iEQ"),
+    ("compressor", "iCOMP"),
+    ("gain", "iLIMIT"),
+];
+
+/// All four names as one label, mirroring
+/// BUILTIN_PLUGIN_DISPLAY_NAMES_LABEL in DesktopLabels.ts.
+pub const BUILTIN_PLUGIN_DISPLAY_NAMES_LABEL: &str = "iEQ／iGATE／iCOMP／iLIMIT";
+
+/// Unified display name for one insert plug-in kind.
+pub fn builtin_plugin_display_name(kind: BuiltinKind) -> &'static str {
+    match kind {
+        BuiltinKind::Gate => BUILTIN_PLUGIN_DISPLAY_NAMES[0].1,
+        BuiltinKind::Eq => BUILTIN_PLUGIN_DISPLAY_NAMES[1].1,
+        BuiltinKind::Compressor => BUILTIN_PLUGIN_DISPLAY_NAMES[2].1,
+        BuiltinKind::Gain => BUILTIN_PLUGIN_DISPLAY_NAMES[3].1,
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct SlotConfig {
     pub id: String,
@@ -115,6 +147,12 @@ pub struct CaptureInputConfig {
     /// None = not carried by the selection (pair 0 at capture;
     /// audio-share matching then ignores the pair, as before).
     pub channel_pair_start: Option<usize>,
+    /// Endpoint identity names (`deviceName` + `name`) as saved.
+    /// The separation proof reads them: a Stereo Mix capture
+    /// endpoint mirrors a render mix (own playback included)
+    /// and must not pass as an anonymous IF loopback pair just
+    /// because its display name is generic.
+    pub device_name: Option<String>,
 }
 
 impl CaptureInputConfig {
@@ -149,6 +187,38 @@ impl CaptureInputConfig {
                 _ => "capture",
             },
         }
+    }
+    /// Stereo Mix style capture endpoint: mirrors a render
+    /// device's whole mix, own playback included. Unlike an
+    /// IF/TotalMix loopback pair (user-controlled routing),
+    /// separation cannot be proven from the designation, so
+    /// the direct-share proof blocks it by name. Mixer
+    /// additional-input use is unaffected.
+    pub fn is_stereo_mix_capture(&self) -> bool {
+        if self.capture_category() != "capture" {
+            return false;
+        }
+        let name = self.device_name.as_deref().unwrap_or_default().to_lowercase();
+        name.contains("stereo mix")
+            || name.contains("ステレオ ミキサー")
+            || name.contains("what u hear")
+    }
+}
+
+/// Saved endpoint identity names combined, so a generic
+/// display name ('In1') cannot hide the endpoint identity
+/// carried by `deviceName` (and vice versa).
+fn device_name_of(raw: &Value) -> Option<String> {
+    let combined = format!(
+        "{} {}",
+        str_of(raw.get("deviceName")).unwrap_or_default(),
+        str_of(raw.get("name")).unwrap_or_default()
+    );
+    let trimmed = combined.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
     }
 }
 
@@ -557,6 +627,7 @@ fn parse_capture_input(input: &Value) -> Option<CaptureInputConfig> {
             .and_then(|v| u32::try_from(v).ok()),
         target_process_name: str_of(input.get("targetProcessName")),
         channel_pair_start: channel_pair_start_of(input),
+        device_name: device_name_of(input),
     };
     canonicalize_capture_input(&mut parsed, input);
     Some(parsed)
@@ -599,6 +670,7 @@ fn parse_mixer_input_sources(profile: &Value) -> Vec<CaptureInputConfig> {
                 .and_then(|v| u32::try_from(v).ok()),
             target_process_name: str_of(source.get("targetProcessName")),
             channel_pair_start: channel_pair_start_of(source),
+            device_name: device_name_of(source),
         };
         canonicalize_capture_input(&mut parsed, source);
         inputs.push(parsed);
@@ -654,6 +726,7 @@ fn parse_legacy_mixer_inputs(profile: &Value) -> Vec<CaptureInputConfig> {
                 .and_then(|v| u32::try_from(v).ok()),
             target_process_name: str_of(legacy.get("targetProcessName")),
             channel_pair_start: None,
+            device_name: device_name_of(legacy),
         };
         canonicalize_capture_input(&mut parsed, legacy);
         inputs.push(parsed);
@@ -685,7 +758,14 @@ fn parse_slots(slots: &[Value], capacity: usize, chain_bypassed: bool) -> Vec<Sl
             SlotConfig {
                 id: str_of(slot.get("id")).unwrap_or_default(),
                 class_id: class_id_of(slot.get("classId")),
-                name: str_of(slot.get("name")).unwrap_or_default(),
+                // Unified display name on the runtime copy
+                // (saved profile name is preserved untouched),
+                // so log / diagnostic / error text never shows
+                // a legacy or prefixed saved name.
+                name: match builtin_kind {
+                    Some(kind) => builtin_plugin_display_name(kind).to_string(),
+                    None => str_of(slot.get("name")).unwrap_or_default(),
+                },
                 path: str_of(slot.get("path")).unwrap_or_default(),
                 enabled: bool_of(slot.get("enabled"), true),
                 bypassed: chain_bypassed || bool_of(slot.get("bypassed"), false),
@@ -850,6 +930,7 @@ impl EngineConfig {
                         target_process_id: None,
                         target_process_name: None,
                         channel_pair_start: Some(0),
+                        device_name: None,
                     },
                     false,
                 )
@@ -1689,13 +1770,14 @@ impl EngineConfig {
         if activity.studio_ui_visible || activity.mic_test_monitor {
             return true;
         }
-        if self
-            .screen_share_suppressed_source_ids(activity)
-            .iter()
-            .any(|id| id == source_id)
-        {
-            return false;
-        }
+        // Screen-share suppression does NOT stop this capture:
+        // the graph excludes the same-output route from
+        // Bus/Master, and keeping capture alive is what makes
+        // the suppression report carry a measured would-be peak
+        // (signal proof) instead of a permanent structural-only
+        // -120 dB whenever the mixer UI is hidden. The audio-
+        // share suppression path already captured this way; the
+        // asymmetry made screen-share proof impossible off-screen.
         (activity.in_call || activity.live_sharing || activity.discord_sending)
             && self.reaches_destination(
                 source_id,
@@ -1842,18 +1924,34 @@ impl EngineConfig {
         }
     }
 
-    /// Direct audio-share self-capture: the designated output
-    /// may contain Fluxer's own playback and it cannot be
-    /// separated (render-endpoint loopback, or an unknown
-    /// system-audio identity). Such a designation is refused
-    /// for direct share with an explicit reason; attenuating
-    /// the whole share by a fixed cap and resending own
-    /// playback quieter is not an accepted substitute.
-    /// Process loopback excludes the own tree and is shareable;
-    /// capture endpoints (IF/TotalMix loopback input pairs)
-    /// hear only what the interface routes in and are
-    /// shareable. The test is exactly "can this input contain
-    /// own-process playback?".
+    /// Direct audio-share self-capture risk: the designated
+    /// output may contain Fluxer's own playback (render-endpoint
+    /// loopback, or an unknown system-audio identity). Such a
+    /// designation is refused for direct share with an explicit
+    /// reason unless separation is proven (render endpoint
+    /// proven not to be the default render endpoint; see
+    /// audio_share_capture_kind in main.rs). Attenuating the
+    /// whole share by a fixed cap and resending own playback
+    /// quieter is not an accepted substitute. Process loopback
+    /// excludes the own tree and is shareable; capture endpoints
+    /// (IF/TotalMix loopback input pairs) hear only what the
+    /// interface routes in and are shareable.
+    /// Identity key of the designated audio-share output for
+    /// proof generation checks (a verdict computed for a
+    /// superseded designation is discarded).
+    pub fn audio_share_output_key(&self) -> String {
+        match &self.settings.audio_share_output {
+            None => "none".to_string(),
+            Some(output) => format!(
+                "{}|{}|{}|{}",
+                output.capture_category(),
+                output.device_id.as_deref().unwrap_or(""),
+                output.target_process_id.unwrap_or(0),
+                output.channel_pair_start.unwrap_or(0),
+            ),
+        }
+    }
+
     pub fn audio_share_self_captures(&self) -> bool {
         self.settings.audio_share_output.as_ref().is_some_and(|output| {
             output.is_render_loopback() || output.capture_category() == "unknown-system"
@@ -1874,6 +1972,69 @@ impl EngineConfig {
             .filter(|input| Self::same_output(designated, input))
             .map(|input| input.source_id.clone())
             .collect()
+    }
+
+    /// True when a direct-share identity is too incomplete to
+    /// prove the additional input is a different output: an
+    /// unknown-system identity may contain any render/process
+    /// output (and a capture-endpoint loopback pair may carry
+    /// it), a process identity with neither PID nor exe name
+    /// matches nothing, and a capture identity with no device
+    /// id matches nothing. Suppression of a same-output input
+    /// cannot be proven from such an identity, so the report
+    /// must say unproven (doubling possible) instead of silent.
+    pub fn direct_identity_incomplete(identity: &CaptureInputConfig) -> bool {
+        match identity.capture_category() {
+            "unknown-system" => true,
+            "process" => {
+                identity.target_process_id.is_none()
+                    && identity
+                        .target_process_name
+                        .as_deref()
+                        .is_none_or(|name| name.is_empty())
+            }
+            "capture" => identity
+                .device_id
+                .as_deref()
+                .is_none_or(|id| id.is_empty()),
+            // Render with no device id is the default endpoint;
+            // same_output already treats it as matching a
+            // specific render input, so suppression is provable.
+            _ => false,
+        }
+    }
+
+    /// True when the additional input is NOT suppressed for
+    /// this direct identity yet cannot be proven to carry a
+    /// different signal: cross-category pairs can overlap in
+    /// fact (a process output is contained in the render mix;
+    /// an IF/TotalMix capture pair may carry any render or
+    /// process output the user routes into it, and a render /
+    /// process input may carry what a designated capture pair
+    /// hears). Only same-category identities with complete,
+    /// different identity prove separation; same_output pairs
+    /// are suppressed, not unproven. The report must name this
+    /// unproven instead of claiming none/structural.
+    pub fn direct_overlap_unproven(&self, identity: &CaptureInputConfig) -> bool {
+        let Some(additional_id) = self.additional_input_id.as_deref() else {
+            return false;
+        };
+        let Some(additional) = self
+            .mixer_inputs
+            .iter()
+            .find(|input| input.source_id == additional_id)
+        else {
+            return false;
+        };
+        if Self::same_output(identity, additional) {
+            return false;
+        }
+        if Self::direct_identity_incomplete(identity)
+            || Self::direct_identity_incomplete(additional)
+        {
+            return true;
+        }
+        identity.capture_category() != additional.capture_category()
     }
 
     /// Effective gain per route (None = disabled/muted), with the
@@ -2167,6 +2328,31 @@ pub fn validate_process_loopback_target(
     Ok(())
 }
 
+/// Standard playback route reported by the renderer (the
+/// single standard-output setting owner): own playback lands
+/// on the OS default render endpoint only on the default
+/// route. An explicit device cannot be matched to a WASAPI
+/// endpoint id (different id namespaces), and an unreported
+/// route proves nothing: both block output-device audio
+/// share in the engine proof owner (main.rs).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PlaybackRoute {
+    Default,
+    Explicit,
+    #[default]
+    Unknown,
+}
+
+impl PlaybackRoute {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            PlaybackRoute::Default => "default",
+            PlaybackRoute::Explicit => "explicit",
+            PlaybackRoute::Unknown => "unknown",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Activity {
     pub in_call: bool,
@@ -2210,6 +2396,10 @@ pub struct Activity {
     /// not gated. Snaps shut (no ramp leak from the old
     /// device); resolution/recovery reopens it.
     pub master_send_blocked: bool,
+    /// Standard playback route (see PlaybackRoute). Part of
+    /// the audio-share separation proof, re-evaluated by the
+    /// engine on every change; absent = unknown = unproven.
+    pub playback_route: PlaybackRoute,
 }
 
 impl Activity {
@@ -2233,6 +2423,11 @@ impl Activity {
             voice_send_muted: bool_of(value.get("voiceSendMuted"), false),
             push_to_talk_gated: bool_of(value.get("pushToTalkGated"), false),
             master_send_blocked: bool_of(value.get("masterSendBlocked"), false),
+            playback_route: match value.get("playbackRoute").and_then(|v| v.as_str()) {
+                Some("default") => PlaybackRoute::Default,
+                Some("explicit") => PlaybackRoute::Explicit,
+                _ => PlaybackRoute::Unknown,
+            },
         }
     }
     pub fn any_audio(&self) -> bool {
@@ -2523,6 +2718,18 @@ mod tests {
         let config = EngineConfig::from_profile(&profile);
         assert_eq!(config.mixer_inputs[0].input_group.as_deref(), Some("capture"));
         assert!(!config.render_loopback_self_capture());
+        // Endpoint identity is retained for the separation
+        // proof: this capture is Stereo Mix, not an anonymous
+        // IF pair, even though the mixer input itself is fine.
+        assert!(config.mixer_inputs[0].is_stereo_mix_capture());
+        // Designated audio-share output keeps the same identity
+        // through parse (generic name + deviceName).
+        let profile = json!({
+            "settings": {"audioShareEnabled": true, "audioShareOutput": {"id":"{cap-1}","group":"capture","inputKind":"wasapi-loopback","name":"In1","deviceName":"Stereo Mix (Realtek)","deviceId":"{cap-1}"}}
+        });
+        let config = EngineConfig::from_profile(&profile);
+        let designated = config.settings.audio_share_output.expect("designated");
+        assert!(designated.is_stereo_mix_capture());
     }
 
     #[test]
@@ -2582,6 +2789,7 @@ mod tests {
             target_process_id: None,
             target_process_name: None,
             channel_pair_start: Some(0),
+            device_name: None,
         };
         // Capture-endpoint loopback (legacy kind, capture group)
         // is not render loopback and does not match it.
@@ -2608,6 +2816,68 @@ mod tests {
         assert!(config.audio_share_self_captures());
         config.settings.audio_share_output = Some(capture);
         assert!(!config.audio_share_self_captures());
+    }
+
+    #[test]
+    fn screen_suppressed_input_keeps_capturing_for_signal_proof() {
+        // Same-output additional input while screen-share direct
+        // audio sounds: capture stays alive (graph excludes the
+        // route) so the suppression peak is measurable with the
+        // mixer UI hidden, exactly like audio-share suppression.
+        let config = EngineConfig::from_profile(&json!({
+            "sources": [{"id":"input-1","kind":"mixer-input","inputKind":"wasapi-loopback","inputGroup":"render-loopback","deviceId":"{spk}"}],
+            "routes": [{"fromId":"input-1","toId":"master-in","enabled":true,"mainOutput":true}]
+        }));
+        let identity = CaptureInputConfig {
+            source_id: String::new(),
+            input_kind: "wasapi-loopback".into(),
+            input_group: Some("render-loopback".into()),
+            device_id: Some("{spk}".into()),
+            target_process_id: None,
+            target_process_name: None,
+            channel_pair_start: Some(0),
+            device_name: None,
+        };
+        let activity = Activity {
+            in_call: true,
+            live_sharing: true,
+            screen_share_audio_direct: true,
+            screen_share_output: Some(identity.clone()),
+            ..Default::default()
+        };
+        assert_eq!(config.screen_share_suppressed_source_ids(&activity), vec!["input-1".to_string()]);
+        assert!(config.mixer_input_capture_needed(&activity, "input-1"));
+        // Identity completeness: unknown-system / nameless
+        // process / deviceless capture cannot prove separation;
+        // a specific render endpoint can.
+        assert!(!EngineConfig::direct_identity_incomplete(&identity));
+        let mut unknown = identity.clone();
+        unknown.input_kind = "unknown-system-audio".into();
+        unknown.input_group = None;
+        unknown.device_id = None;
+        assert!(EngineConfig::direct_identity_incomplete(&unknown));
+        let mut process = identity.clone();
+        process.input_kind = "wasapi-process-loopback".into();
+        process.input_group = Some("process-loopback".into());
+        process.device_id = None;
+        assert!(EngineConfig::direct_identity_incomplete(&process));
+        process.target_process_name = Some("DAW.exe".into());
+        assert!(!EngineConfig::direct_identity_incomplete(&process));
+        // Overlap proof: the suppressed same-output input is
+        // not unproven; a different render endpoint proves
+        // separation; cross-category identities (process in
+        // the render mix, capture pair possibly carrying it)
+        // cannot prove separation and must read unproven.
+        assert!(!config.direct_overlap_unproven(&identity));
+        let mut other_render = identity.clone();
+        other_render.device_id = Some("{other-spk}".into());
+        assert!(!config.direct_overlap_unproven(&other_render));
+        assert!(config.direct_overlap_unproven(&process));
+        let mut capture_pair = identity.clone();
+        capture_pair.input_kind = "asio-loopback".into();
+        capture_pair.input_group = Some("capture".into());
+        capture_pair.device_id = Some("{if-1}".into());
+        assert!(config.direct_overlap_unproven(&capture_pair));
     }
 
     #[test]
@@ -2718,6 +2988,24 @@ mod tests {
         });
         let config = EngineConfig::from_profile(&profile);
         assert_eq!(config.slots.len(), 6);
+        // Unified display names on the runtime copy, whatever
+        // legacy name was saved (profile itself untouched);
+        // mirrors BUILTIN_PLUGIN_DISPLAY_NAMES in
+        // DesktopLabels.ts. Legacy limiter reads as iLIMIT.
+        let names: Vec<&str> = config
+            .slots
+            .iter()
+            .map(|slot| slot.name.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            vec!["iEQ", "iCOMP", "iLIMIT", "iGATE", "iLIMIT", "Plug"]
+        );
+        assert_eq!(BUILTIN_PLUGIN_DISPLAY_NAMES_LABEL, "iEQ／iGATE／iCOMP／iLIMIT");
+        assert_eq!(builtin_plugin_display_name(BuiltinKind::Eq), "iEQ");
+        assert_eq!(builtin_plugin_display_name(BuiltinKind::Gate), "iGATE");
+        assert_eq!(builtin_plugin_display_name(BuiltinKind::Compressor), "iCOMP");
+        assert_eq!(builtin_plugin_display_name(BuiltinKind::Gain), "iLIMIT");
 
         let eq = &config.slots[0];
         assert_eq!(eq.builtin_kind, Some(BuiltinKind::Eq));
