@@ -87,7 +87,7 @@ describe('Monitor playback proof (Master OUT return)', () => {
 			mode: 'playing',
 			reason: 'monitor-playing',
 		});
-		expect(evaluateStudioMonitorProof({...base, frameAgeMs: 1_501})).toEqual({
+		expect(evaluateStudioMonitorProof({...base, frameAgeMs: 751})).toEqual({
 			mode: 'stalled',
 			reason: 'monitor-pcm-stopped',
 		});
@@ -95,16 +95,26 @@ describe('Monitor playback proof (Master OUT return)', () => {
 			evaluateStudioMonitorProof({
 				...base,
 				contextState: 'suspended',
-				provingAgeMs: 2_501,
+				provingAgeMs: 2_001,
 			}),
 		).toEqual({mode: 'failed', reason: 'monitor-context-not-running'});
-		expect(evaluateStudioMonitorProof({...base, renderedAgeMs: 3_001})).toEqual({
+		expect(evaluateStudioMonitorProof({...base, renderedAgeMs: 2_001})).toEqual({
 			mode: 'stalled',
 			reason: 'monitor-render-stopped',
 		});
 		expect(
-			evaluateStudioMonitorProof({...base, frameAgeMs: null, provingAgeMs: 2_501}),
+			evaluateStudioMonitorProof({...base, frameAgeMs: null, provingAgeMs: 2_001}),
 		).toEqual({mode: 'failed', reason: 'monitor-pcm-timeout'});
+		expect(
+			evaluateStudioMonitorProof({...base, contextSampleRate: 44100}),
+		).toEqual({mode: 'failed', reason: 'monitor-context-sample-rate-mismatch'});
+		expect(evaluateStudioMonitorProof({...base, pcmRateValid: false})).toEqual({
+			mode: 'failed',
+			reason: 'monitor-pcm-rate-invalid',
+		});
+		expect(
+			evaluateStudioMonitorProof({...base, contextSampleRate: 48000, pcmRateValid: true}),
+		).toEqual({mode: 'playing', reason: 'monitor-playing'});
 	});
 	it('mic-test suppression and off are named, not failures; recovery plays', async () => {
 		const {evaluateStudioMonitorProof} = await import('./StudioLocalMonitor');
