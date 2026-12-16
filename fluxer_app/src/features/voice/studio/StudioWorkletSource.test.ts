@@ -121,6 +121,8 @@ describe('studioRingWorkletSource', () => {
 			maxStandingMs: 10,
 			underrunFrames: 4800 - 480,
 			underrunFramesDelta: 4800 - 480,
+			reprimes: 0,
+			reprimesDelta: 0,
 			processFrames: 4800,
 			drawnFrames: 480,
 			drawnNonSilentFrames: 480,
@@ -196,7 +198,7 @@ describe('studioRingWorkletSource jitter buffer (Discord receive)', () => {
 		expect(left![0]).toBe(0.5);
 	});
 	it('single underrun does not re-arm the 60 ms prebuffer; sustained outage does', () => {
-		const {processor} = createProcessor({processorName: 'test-jitter', defaultChannels: 2}, 2, 60);
+		const {processor, posted} = createProcessor({processorName: 'test-jitter', defaultChannels: 2}, 2, 60);
 		feed(processor, new Array(2880 * 2).fill(0.5)); // 60 ms prebuffer
 		render(processor, 2, 2880); // drain exactly
 		expect(processor.primed).toBe(true);
@@ -212,6 +214,13 @@ describe('studioRingWorkletSource jitter buffer (Discord receive)', () => {
 		render(processor, 2, 960 - 128);
 		render(processor, 2, 2880 + 128);
 		expect(processor.primed).toBe(false);
+		// The re-prime is counted in the stats report (once, not
+		// per underrun frame) so diagnostics can see it.
+		render(processor, 2, 4800);
+		expect(posted.at(-1)).toMatchObject({reprimes: 1});
+		expect(
+			posted.reduce((sum, entry) => sum + (entry.reprimesDelta as number), 0),
+		).toBe(1);
 	});
 	it('120 ms Discord prebuffer: catch-up burst re-primes instantly after a stall', () => {
 		const {processor} = createProcessor({processorName: 'test-jitter120', defaultChannels: 2}, 2, 120);
