@@ -17,6 +17,7 @@ import {
 	applyDiscordNotificationUnread,
 	clearDiscordDmUnread,
 	clearDiscordUnread,
+	clearDiscordVoiceUnread,
 	discordDmUnread,
 	discordDmUnreadAuthors,
 	discordGuildUnread,
@@ -612,8 +613,10 @@ describe('history load application guard', () => {
 describe('startup/live notification badges (module store)', () => {
 	const closed = {modeOpen: false, channelId: null, dmAuthorId: null, voiceChannelId: null};
 	it('history replay badges exact locations and survives mode opening', () => {
-		// Notifications that arrived while Discord mode was closed /
-		// at startup, replayed from main-process history.
+		// Mention/DM/guild notifications that arrived while Discord
+		// mode was closed / at startup, replayed from main-process
+		// history (the voice entry below is a live notice; replayed
+		// voice notices never badge — see non-retention test).
 		let unread: DiscordUnreadMap = new Map();
 		unread = applyDiscordNotificationUnread(unread, {kind: 'mention', guildId: 'g1', channelId: 'ch1', authorId: 'u1'}, closed);
 		unread = applyDiscordNotificationUnread(unread, {kind: 'voice', guildId: 'g1', channelId: 'vc1'}, closed);
@@ -657,6 +660,47 @@ describe('startup/live notification badges (module store)', () => {
 		const unread = applyDiscordNotificationUnread(new Map(), {kind: 'dm', guildId: null, channelId: null, authorId: 'u7', authorName: '七'}, closed);
 		expect(discordDmUnread(unread, 'u7')).toBe(1);
 		expect(clearDiscordDmUnread(unread, 'u7').size).toBe(0);
+	});
+	it('voice (VC) badges are non-retained: live only, cleared on leave/disconnect', () => {
+		const voiceJoin = {kind: 'voice', guildId: 'g1', channelId: 'vc1', voiceAction: 'join' as const};
+		// Restart / late subscription: history replay never badges,
+		// while a replayed mention still does.
+		let unread = applyDiscordNotificationUnread(new Map(), {...voiceJoin, replayedHistory: true}, closed);
+		expect(discordUnreadTotal(unread)).toBe(0);
+		unread = applyDiscordNotificationUnread(unread, {kind: 'mention', guildId: 'g1', channelId: 'ch1', replayedHistory: true}, closed);
+		expect(discordUnreadTotal(unread)).toBe(1);
+		// Live voice join badges while relevant.
+		unread = applyDiscordNotificationUnread(unread, voiceJoin, closed);
+		unread = applyDiscordNotificationUnread(unread, {kind: 'voice', guildId: 'g1', channelId: 'vc2', voiceAction: 'join'}, closed);
+		expect(unread.get('vc1')?.count).toBe(1);
+		expect(discordUnreadTotal(unread)).toBe(3);
+		// A mention in the same VC text chat shares the entry; the
+		// voice leave clears only the voice portion.
+		unread = applyDiscordNotificationUnread(unread, {kind: 'mention', guildId: 'g1', channelId: 'vc1'}, closed);
+		expect(unread.get('vc1')?.count).toBe(2);
+		unread = applyDiscordNotificationUnread(unread, {kind: 'voice', guildId: 'g1', channelId: 'vc1', voiceAction: 'leave'}, closed);
+		expect(unread.get('vc1')?.count).toBe(1); // mention survives
+		expect(unread.get('vc2')?.count).toBe(1);
+		// Bot leave of one channel clears only that channel's voice
+		// badge; disconnect (null) clears every voice badge and
+		// leaves mention/DM/guild badges untouched.
+		unread = clearDiscordVoiceUnread(unread, 'vc2');
+		expect(unread.has('vc2')).toBe(false);
+		unread = applyDiscordNotificationUnread(unread, voiceJoin, closed);
+		unread = clearDiscordVoiceUnread(unread, null);
+		expect(unread.get('vc1')?.count).toBe(1);
+		expect(discordUnreadTotal(unread)).toBe(2); // ch1 + vc1 mentions
+		// No voice badge present: same map back (no spurious emit).
+		expect(clearDiscordVoiceUnread(unread, null)).toBe(unread);
+		// A voice move clears the previous channel's voice badge
+		// and badges the new channel live.
+		let moved = applyDiscordNotificationUnread(new Map(), voiceJoin, closed);
+		moved = applyDiscordNotificationUnread(moved, {kind: 'voice', guildId: 'g1', channelId: 'vc2', voiceAction: 'join', voicePreviousChannelId: 'vc1'}, closed);
+		expect(moved.has('vc1')).toBe(false);
+		expect(moved.get('vc2')?.count).toBe(1);
+		// Voice notice without a channel never becomes a retained
+		// guild badge.
+		expect(discordUnreadTotal(applyDiscordNotificationUnread(new Map(), {kind: 'voice', guildId: 'g1', channelId: null}, closed))).toBe(0);
 	});
 });
 
