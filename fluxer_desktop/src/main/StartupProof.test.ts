@@ -219,6 +219,12 @@ describe('armStartupProof (Windows path)', () => {
 			once: (event: string, listener: () => void) => {
 				if (event === 'closed') closed = listener;
 			},
+			isDestroyed: () => false,
+			webContents: {
+				isLoading: () => true,
+				isLoadingMainFrame: () => true,
+				getURL: () => 'fluxer-app://app/',
+			},
 		};
 		mockState.mainWindowCreated?.(window);
 		return {emitClosed: () => closed?.()};
@@ -334,6 +340,14 @@ describe('armStartupProof (Windows path)', () => {
 		});
 		expect(diagnostic.missingHops).toContain('rendererConfirmed');
 		expect(diagnostic.missingHops).not.toContain('windowReady');
+		// Expiry diagnostic carries the main-window loading state so a
+		// navigation still in flight is distinguishable from a
+		// committed document whose renderer stopped (2026.1216.54).
+		expect(diagnostic.windowState).toEqual({
+			isLoading: true,
+			isLoadingMainFrame: true,
+			currentUrl: 'fluxer-app://app/',
+		});
 		expect(startupProofMissingHops({
 			windowReady: true,
 			rendererConfirmed: true,
