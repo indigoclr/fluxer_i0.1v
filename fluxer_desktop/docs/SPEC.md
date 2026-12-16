@@ -261,7 +261,7 @@ Busインサート入り）での表示／無音／二重化確認も必須。�
 
 ### 現在の状態（2026-12-16）
 
-- 状態ログの単一記録は `~/workspace/fluxer-portable/STATE-LOG.md`（2026-12-16 13:20 JST裁定で移管）。現行要約: 最新成功はWindows／Linuxとも2026.1216.40、arm64起動証明は.54でレンダラentry未実行と確定し高・実信号1、メイン側ライフサイクル全記録・プロトコルindex受付/応答記録・期限切れ診断isLoading/現在URLが対象HEAD `3d62ea09` に対する未コミット分として進行中、証明定義緩和なし・arm64未証明の間は診断ビルドのみ、実機全門未了。
+- 状態ログの単一記録は `~/workspace/fluxer-portable/STATE-LOG.md`（2026-12-16 13:20 JST裁定で移管）。現行要約: 最新成功はWindows／Linuxとも2026.1216.40、arm64起動証明は.55でindex配信・finish-load後entry前停止（チャンク評価停止）と一意化し高・実信号1、証明モード全資産要求記録・NOT_FOUND常時警告・インラインnonceバンドル前マーカーとerror/unhandledrejection捕捉・void import catch段階記録が対象HEAD `5d1dcbdc` に対する未コミット分として進行中、証明定義緩和なし・arm64未証明の間は診断ビルドのみ、実機全門未了。
 - §0.5の確定構成・門・実機受入順序は本書に残る。状態の詳細と履歴はSTATE-LOGと工程表を参照する。
 
 ## 1. 目的と優先順位
@@ -1244,6 +1244,7 @@ HEAD `091c429f`、Linux CI最新成功427,106,599 bytes（ZIP二重化解消）�
 - 2026-12-16 workflowテスト改行正規化（設計変更、本書が正）: Windows CRLFチェックアウトでstartup-proof-workflow.test.mjsのLF前提regexが不一致となり.52がJS unit tests段で停止したため、workflow読込直後にCRLF→LF正規化し全assertと関数抽出を正規化済み文字列で実行する。regex自体は緩めず、合成CRLF入力の回帰テストで固定する。workflow／テキスト読込テストは改行正規化を規約とする。
 - 2026-12-16 rendererConfirmed診断（設計変更、本書が正）: .53診断artifactでarm64停止段階がrendererConfirmed未到達と確定したため、confirmLaunchの棄却理由（untrusted sender document／live main window不在／senderがmain window webContentsでない／sender frame origin不一致）をメインログへ名指しし無言returnを廃止する。証明モード（FLUXER_STARTUP_PROOF_FILE指定時）はレンダラconsoleをメインログへ転送し、レンダラは起動段階（entry／boot-frame-settled／domain-migration-done／storage-start／storage-done／runApp-start／runApp-done／confirm-preload-absent／confirm-call／confirm-resolved／confirm-rejected／bootstrap-error）をconsoleへ記録する。preload不在はrunApp解決後のconfirm-preload-absentで区別する。confirmLaunchはrunApp解決後のままで前倒しせず、証明の意味は変えない。
 - 2026-12-16 レンダラentry未実行診断（設計変更、本書が正）: .54診断artifactでarm64はwindowReady到達・レンダラ段階entry未実行（x64は全段階到達）と確定し高・実信号1となったため、証明モード時はメイン側でwebContentsライフサイクル全イベント（did-start-loading／will-navigate／did-start-navigation／did-navigate／dom-ready／did-frame-finish-load／did-finish-load／did-fail-load等）をURL・isMainFrame・isLoading・現在URL付きで記録する。プロトコルはdocument（index）要求の受付と応答status・所要時間、index応答内のbootStatePrewarmed／bootSession各待機の決着を記録し、期限切れ診断にはメインウィンドウのisLoading／isLoadingMainFrame／現在URLを含める。次artifactで候補（ナビ未commit・index応答待ち／チャンク評価停止／GPUハング）を一意化してから根本修正する。証明モードのみのdisable-gpuは行わず、証明定義は緩和しない。
+- 2026-12-16 チャンク評価停止診断（設計変更、本書が正）: .55診断artifactでarm64はdid-navigate 200・dom-ready・did-finish-load到達、index boot待機settled、現在URL `/channels/@me` でもレンダラentry未実行と確定したため、証明モード時はプロトコルの全資産要求をpath・destination・status・所要時間で記録し、NOT_FOUNDは証明モード外でも常時警告する。index配信時はCSP nonce付きインラインスクリプトでバンドル前マーカー（inline-pre-bundle）とerror／unhandledrejection／リソース失敗捕捉を刻み、entryチャンクはindex-entry段階とvoid importのcatch段階（indexMain-import-rejected）を記録する。次artifactで資産取得失敗／importグラフ未決着／グラフ例外／V8 codeCacheを一意化してから根本修正する。証明モードのみのcache無効化は行わず、証明定義は緩和しない。
 - 索引: Discord-Fluxer bridge（削除・置換済み）
 - 索引: ショートカットキー登録（全OS共通、2026-12-14標準割当全面削除）
 - 索引: 最終統合（2026-12-14深夜。履歴。マスターインサート等の旧設計は§0.5により置換済み）
