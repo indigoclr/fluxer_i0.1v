@@ -13,7 +13,7 @@ import {
 	getPrimaryLocalScreenShareAudioPublication,
 	unpublishLocalMediaPublications,
 } from '@app/features/voice/engine/VoiceTrackPublicationUtils';
-import {isStudioBridgeTrack} from '@app/features/voice/studio/StudioBridgeTracks';
+import {isStudioBridgeTrack, withdrawAudioSharePlaceholderVideo} from '@app/features/voice/studio/StudioBridgeTracks';
 import {VoiceTrackSource} from '@app/features/voice/engine/VoiceTrackSource';
 import {isPermissionDeniedError} from '@app/features/voice/engine/v2/VoiceEngineV2AppAdapterAssertions';
 import type {
@@ -87,6 +87,13 @@ function isUserCancelledScreenShareError(error: unknown): boolean {
 }
 
 const COMMITTED_PUBLICATION_INVARIANT_ATTEMPTS = 2;
+
+/** Real screen-share video present. The audio share's black
+ * placeholder also makes isScreenShareEnabled true, so
+ * every real-share active/actual decision reads this. */
+function hasRealScreenShareVideo(participant: LocalParticipant): boolean {
+	return hasRealScreenShareVideo(participant);
+}
 const SCREEN_SHARE_PUBLISH_CODEC_CORRECTION_MAX = 1;
 
 class ScreenSharePublishCodecPolicyError extends Error {
@@ -257,7 +264,7 @@ export class VoiceEngineV2AppScreenShareLiveKitFlows {
 		} else {
 			logger.error('Failed', {enabled, error});
 		}
-		const actual = participant.isScreenShareEnabled;
+		const actual = hasRealScreenShareVideo(participant);
 		if (enabled && !actual) {
 			this.adapter.setStreamingPriorityInternal(false);
 			this.adapter.clearScreenShareKeepAliveSinkInternal();
@@ -324,6 +331,24 @@ export class VoiceEngineV2AppScreenShareLiveKitFlows {
 			return;
 		}
 		const existingScreenSharePublications = getLocalScreenSharePublications(participant);
+		if (!enabled && existingScreenSharePublications.length === 0) {
+			// No real share to stop. LiveKit
+			// setScreenShareEnabled(false) unpublishes by
+			// source and would take the audio share (its
+			// ScreenShareAudio + black placeholder video)
+			// with it; stopping audio share is its own path.
+			return;
+		}
+		if (enabled) {
+			// Real video has priority over the audio share's
+			// black placeholder: withdraw it first, or the
+			// one-publication-per-source publish below would
+			// return/unmute the black track instead of
+			// starting the real share. Audio share keeps
+			// sounding; the placeholder republishes when
+			// the real share ends.
+			await withdrawAudioSharePlaceholderVideo();
+		}
 		if (this.shouldRestartScreenShare(enabled, restartIfEnabled, existingScreenSharePublications.length)) {
 			await this.restartScreenShareViaSetEnabled(room, restOptions, sendUpdate, playSound, publishOptions);
 			return;
@@ -590,7 +615,7 @@ export class VoiceEngineV2AppScreenShareLiveKitFlows {
 			adapter: this.adapter,
 			room,
 			participant,
-			actual: participant.isScreenShareEnabled,
+			actual: hasRealScreenShareVideo(participant),
 			applyState,
 			onInactiveAfterSync: null,
 			monitorEndOnActive: false,
@@ -631,6 +656,9 @@ export class VoiceEngineV2AppScreenShareLiveKitFlows {
 		if (pendingVerdict === 'share-pending') {
 			return;
 		}
+		// Real video priority: withdraw the audio share's
+		// black placeholder before publishing device video.
+		await withdrawAudioSharePlaceholderVideo();
 		if (getLocalScreenSharePublications(participant).length > 0) {
 			await this.setEnabled(room, false, {sendUpdate: false, playSound: false});
 		}
@@ -692,8 +720,10 @@ export class VoiceEngineV2AppScreenShareLiveKitFlows {
 		}
 		this.adapter.transitionScreenShareLifecycleInternal({
 			type: 'share.reject',
-			active: participant.isScreenShareEnabled,
-			sourceType: participant.isScreenShareEnabled ? this.adapter.getActiveScreenShareSourceTypeInternal() : null,
+			active: hasRealScreenShareVideo(participant),
+			sourceType: hasRealScreenShareVideo(participant)
+				? this.adapter.getActiveScreenShareSourceTypeInternal()
+				: null,
 		});
 	}
 
@@ -716,7 +746,7 @@ export class VoiceEngineV2AppScreenShareLiveKitFlows {
 				audioIncluded: failureContext.options?.audioDeviceId != null,
 			});
 		}
-		const active = participant.isScreenShareEnabled;
+		const active = hasRealScreenShareVideo(participant);
 		const sourceType = active ? this.adapter.getActiveScreenShareSourceTypeInternal() : null;
 		this.adapter.transitionScreenShareLifecycleInternal(
 			buildScreenShareFailureTransition({cancelled, active, sourceType}),
@@ -731,7 +761,9 @@ export class VoiceEngineV2AppScreenShareLiveKitFlows {
 		captureContext?: DisplayScreenShareCaptureContext,
 	): Promise<boolean> {
 		const participant = room?.localParticipant;
-		if (!room || !participant?.isScreenShareEnabled) {
+		if (!room || !participant || !hasRealScreenShareVideo(participant)) {
+			// Placeholder black video alone is not a real
+			// share to replace.
 			logger.warn('No active screen share to replace');
 			return false;
 		}
@@ -769,7 +801,7 @@ export class VoiceEngineV2AppScreenShareLiveKitFlows {
 		publishOptions?: TrackPublishOptions,
 	): Promise<boolean> {
 		const participant = room?.localParticipant;
-		if (!room || !participant?.isScreenShareEnabled) {
+		if (!room || !participant || !hasRealScreenShareVideo(participant)) {
 			logger.warn('No active screen share to replace');
 			return false;
 		}
@@ -805,7 +837,7 @@ export class VoiceEngineV2AppScreenShareLiveKitFlows {
 		codec: VideoCodec,
 	): Promise<boolean> {
 		const participant = room?.localParticipant;
-		if (!room || !participant?.isScreenShareEnabled) {
+		if (!room || !participant || !hasRealScreenShareVideo(participant)) {
 			logger.warn('No active screen share to republish');
 			return false;
 		}
@@ -891,7 +923,7 @@ export class VoiceEngineV2AppScreenShareLiveKitFlows {
 			return true;
 		} catch (error) {
 			logger.warn('Failed to republish active screen share with a different codec', {error, codec, videoPublished});
-			const actual = participant.isScreenShareEnabled;
+			const actual = hasRealScreenShareVideo(participant);
 			if (!actual) {
 				await this.adapter.cleanupLingeringScreenShareTracks(participant).catch((cleanupError) => {
 					logger.warn('Failed to clean up screen share after codec republish failure', {error: cleanupError});
@@ -1639,7 +1671,7 @@ export class VoiceEngineV2AppScreenShareLiveKitFlows {
 			adapter: this.adapter,
 			room,
 			participant,
-			actual: participant.isScreenShareEnabled,
+			actual: hasRealScreenShareVideo(participant),
 			applyState: (actualNow) => applyScreenShareState(this.adapter, actualNow, false),
 			onInactiveAfterSync: () => {
 				ActiveScreenShareSource.clear();
@@ -1683,11 +1715,14 @@ export class VoiceEngineV2AppScreenShareLiveKitFlows {
 			this.restoreReconnectTracking(snapshot);
 			return false;
 		}
-		if (participant.isScreenShareEnabled) {
+		if (hasRealScreenShareVideo(participant)) {
 			await enforceLocalMediaPublicationCap(participant, VoiceTrackSource.ScreenShare);
 			this.restoreReconnectTracking(snapshot);
 			return this.finalizeReconnectAlreadyEnabled(room, participant);
 		}
+		// Real video priority on restore too: a placeholder
+		// republished after reconnect withdraws first.
+		await withdrawAudioSharePlaceholderVideo();
 		if (snapshot.videoTrack.readyState === 'ended') {
 			logger.warn('Cannot restore screen share reconnect from ended video track');
 			return false;
