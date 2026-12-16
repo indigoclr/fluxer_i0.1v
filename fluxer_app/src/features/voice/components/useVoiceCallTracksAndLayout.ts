@@ -1,13 +1,21 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import type {Channel} from '@app/features/channel/models/Channel';
+import {Logger} from '@app/features/platform/utils/AppLogger';
 import Users from '@app/features/user/state/Users';
 import * as VoiceCallLayoutCommands from '@app/features/voice/commands/VoiceCallLayoutCommands';
 import {getStreamKey, parseStreamKey} from '@app/features/voice/components/StreamKeys';
 import {usePinnedTrackRef} from '@app/features/voice/components/usePinnedTrackRef';
 import {
+	getAudioShareArrivalCounters,
+	noteAudioShareEnded,
+	noteAudioSharePublished,
+} from '@app/features/voice/components/AudioShareArrivalProof';
+import {
+	audioShareOnlyPublicationForTrackRef,
 	audioShareOnlyScreenShareTracks,
 	dedupeScreenShareTracks,
+	isAudioShareOnlyScreenShareTrackRef,
 	splitVoiceCallRenderableTracks,
 } from '@app/features/voice/components/VoiceCallTrackPartition';
 import {
@@ -60,6 +68,7 @@ interface VoiceGridTrackActivityState {
 	promotedOrder: number;
 }
 
+const logger = new Logger('useVoiceCallTracksAndLayout');
 const VOICE_GRID_SPEAKER_PRIORITY_HOLD_MS = 4500;
 const CAMERA_SOURCE = VoiceTrackSource.Camera as Track.Source;
 const SCREEN_SHARE_SOURCE = VoiceTrackSource.ScreenShare as Track.Source;
@@ -335,6 +344,31 @@ export function useVoiceCallTracksAndLayout({channel, expandedUserIds}: UseVoice
 			),
 		[screenShareTracks, virtualScreenShareTracks, screenSharePublicationMigrationVersion],
 	);
+	// Arrival proof, hop 1: a live audio-share publication was
+	// observed on this peer and synthesized its placeholder
+	// card. Counted once per share episode; disappearance
+	// clears the episode for the next share.
+	const audioShareIdentitiesRef = useRef<ReadonlySet<string>>(new Set());
+	useEffect(() => {
+		const current = new Set<string>();
+		for (const trackRef of screenShareTracks) {
+			const publication = audioShareOnlyPublicationForTrackRef(trackRef);
+			if (!publication) continue;
+			current.add(trackRef.participant.identity);
+			if (noteAudioSharePublished(trackRef.participant.identity, publication.trackSid)) {
+				logger.info('Audio-share publication observed; placeholder card synthesized', {
+					participantIdentity: trackRef.participant.identity,
+					trackSid: publication.trackSid ?? null,
+					trackName: publication.trackName ?? null,
+					arrival: getAudioShareArrivalCounters(),
+				});
+			}
+		}
+		for (const identity of audioShareIdentitiesRef.current) {
+			if (!current.has(identity)) noteAudioShareEnded(identity);
+		}
+		audioShareIdentitiesRef.current = current;
+	}, [screenShareTracks]);
 	const trackSnapshotMembers = useMemo(
 		() =>
 			[...cameraTracksAll, ...screenShareTracksWithVirtual].map((trackRef) => {
@@ -377,6 +411,10 @@ export function useVoiceCallTracksAndLayout({channel, expandedUserIds}: UseVoice
 		let tracks = screenShareTracksWithVirtual;
 		if (!showScreenSharePreviews)
 			tracks = tracks.filter((trackRef) => {
+				// Audio-only share cards have no preview and are
+				// the only watch entry point; hiding unwatched
+				// ones deadlocks the share out of existence.
+				if (isAudioShareOnlyScreenShareTrackRef(trackRef)) return true;
 				const {connectionId} = parseVoiceParticipantIdentity(trackRef.participant.identity);
 				if (!connectionId) return true;
 				if (connectionId === localConnectionId) return true;
