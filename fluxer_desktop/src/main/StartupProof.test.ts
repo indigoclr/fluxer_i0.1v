@@ -378,6 +378,28 @@ describe('armStartupProof (Windows path)', () => {
 			.trim()
 			.split('\n')
 			.map((line) => (JSON.parse(line) as {stage: string}).stage);
-		expect(stages).toEqual(['windowReady', 'expired']);
+		expect(stages).toEqual(['windowReady', 'cdp-stack', 'expired']);
+	});
+});
+
+describe('CDP stack capture formatting', () => {
+	it('extracts paused call frames naming function and chunk position', async () => {
+		const {formatCdpCallFrames, buildStartupProofDiagnostic} = await import('./StartupProof');
+		const frames = formatCdpCallFrames([
+			{functionName: 'compileChunk', url: 'fluxer-app://app/assets/index-abc.js', location: {lineNumber: 12, columnNumber: 345}},
+			{functionName: '', url: '', location: {}},
+			'junk',
+		]);
+		expect(frames).toEqual([
+			{functionName: 'compileChunk', url: 'fluxer-app://app/assets/index-abc.js', lineNumber: 12, columnNumber: 345},
+			{functionName: '', url: '', lineNumber: -1, columnNumber: -1},
+		]);
+		expect(formatCdpCallFrames(undefined)).toEqual([]);
+		const diagnostic = buildStartupProofDiagnostic(
+			{windowReady: true, rendererConfirmed: false, noSandboxSwitch: false, proofRenderer: false, rendererSandboxed: false},
+			[], 'win32', 'arm64', 'pending', 25000, '2026-12-17T00:00:00.000Z', null, null,
+			{status: 'paused', frames, error: null, at: '2026-12-17T00:00:25.000Z'},
+		);
+		expect(diagnostic.cdpStack).toMatchObject({status: 'paused'});
 	});
 });
