@@ -5,8 +5,11 @@ import {Logger} from '@app/features/platform/utils/AppLogger';
 import {PushToTalkSoundPlayer} from '@app/features/voice/engine/PushToTalkSound';
 import {
 	computeStudioVoiceGateState,
+	reportStudioPlaybackRoute,
 	reportStudioVoiceGate,
+	studioPlaybackRouteForOutputDeviceId,
 } from '@app/features/voice/engine/StudioVoiceGate';
+import {autorun, reaction} from 'mobx';
 import {resolveAudioContextConstructor} from '@app/features/voice/engine/VoiceSharedAudioContext';
 import LocalVoiceState from '@app/features/voice/state/LocalVoiceState';
 import VoiceSettings from '@app/features/voice/state/VoiceSettings';
@@ -85,6 +88,45 @@ function loadEffectiveAudioStateModule(): Promise<EffectiveAudioStateModule> {
 // report time, not here.
 void loadEffectiveAudioStateModule().catch(() => undefined);
 
+/**
+ * Standard playback route for the engine separation-proof
+ * owner: the single standard-output setting, 'default' only
+ * on the default route. Reported on module load and on
+ * every selection change (mixer/settings/menu all write the
+ * same setting), so a saved enabled output-device share is
+ * re-judged after restart, on Discord-only sending, and
+ * when playback moves during the share. The renderer start
+ * gate is a display mirror; this report feeds the owner.
+ */
+export function studioPlaybackRoute(): 'default' | 'explicit' {
+	return studioPlaybackRouteForOutputDeviceId(VoiceSettings.outputDeviceId);
+}
+
+autorun(() => {
+	void reportStudioPlaybackRoute(studioPlaybackRoute());
+});
+
+/** PTT state known only after keybind/transmit-mode
+ * hydration; before that a computed gate is partial
+ * (PTT omitted/adopted, held gate preserved in main). */
+export function isPushToTalkGateKnownFromAppState(): boolean {
+	return Keybind.isPushToTalkStateKnown();
+}
+
+// Hydration completes after reload: re-report the now-known
+// PTT gate at once instead of leaving main's held gate (or
+// an adopted value) in place until the next toggle/press.
+reaction(
+	() => Keybind.isPushToTalkStateKnown(),
+	(known) => {
+		if (known) void reportStudioVoiceGateState();
+	},
+	// This module may load after hydration already finished;
+	// without fireImmediately the knowing re-report would
+	// never fire and an adopted gate could stay as-is.
+	{fireImmediately: true},
+);
+
 let studioVoiceGateReportSeq = 0;
 
 /**
@@ -109,7 +151,12 @@ export async function reportStudioVoiceGateState(): Promise<void> {
 			// Effective state unknown: fail closed (explicit
 			// no-send) instead of reporting a weaker gate.
 			if (seq === studioVoiceGateReportSeq) {
-				await reportStudioVoiceGate({voiceSendMuted: true, pushToTalkGated: isPushToTalkGatedFromAppState()});
+				await reportStudioVoiceGate({
+					voiceSendMuted: true,
+					pushToTalkGated: isPushToTalkGatedFromAppState(),
+					pushToTalkKnown: isPushToTalkGateKnownFromAppState(),
+					playbackRoute: studioPlaybackRoute(),
+				});
 			}
 			return;
 		}
@@ -123,13 +170,15 @@ export async function reportStudioVoiceGateState(): Promise<void> {
 	// never weaker than the current state.
 	// Await the main/engine gate ack: callers that start
 	// sending must not proceed on an unacknowledged gate.
-	await reportStudioVoiceGate(
-		computeStudioVoiceGateState({
+	await reportStudioVoiceGate({
+		...computeStudioVoiceGateState({
 			overallMuted: isOverallVoiceMutedFromAppState(),
 			effectiveMute: effectiveAudioStateModule?.getEffectiveAudioState().effectiveMute ?? true,
 			pushToTalkGated: isPushToTalkGatedFromAppState(),
+			pushToTalkKnown: isPushToTalkGateKnownFromAppState(),
 		}),
-	);
+		playbackRoute: studioPlaybackRoute(),
+	});
 }
 
 /** Same single gate report; kept name for the room-connect path. */
