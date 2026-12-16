@@ -12,7 +12,10 @@
  * or plugin licence must never be written into the profile as plain text.
  */
 
-import {STEREO_BUS_DISPLAY_NAME} from '@fluxer/desktop_ipc/src/DesktopLabels';
+import {
+	BUILTIN_PLUGIN_DISPLAY_NAMES,
+	STEREO_BUS_DISPLAY_NAME,
+} from '@fluxer/desktop_ipc/src/DesktopLabels';
 import type {QualityTier} from '@electron/studio/QualityTier';
 
 export const STUDIO_PROFILE_VERSION = 1;
@@ -222,25 +225,25 @@ export interface BuiltinPluginDef {
 export const BUILTIN_PLUGIN_DEFS: Readonly<Record<BuiltinPluginKind, BuiltinPluginDef>> = {
 	eq: {
 		kind: 'eq',
-		label: 'iEQ',
+		label: BUILTIN_PLUGIN_DISPLAY_NAMES.eq,
 		description: '3セクションEQ（各セクションHP／ピーキング／LP切替、既定HP→ピーキング→LP）。追加レイテンシなし。',
 		latencySamples: 0,
 	},
 	compressor: {
 		kind: 'compressor',
-		label: 'iCOMP',
+		label: BUILTIN_PLUGIN_DISPLAY_NAMES.compressor,
 		description: 'ソフトニー・コンプレッサー（ピーク/RMS検出）。追加レイテンシなし。',
 		latencySamples: 0,
 	},
 	gate: {
 		kind: 'gate',
-		label: 'iGATE',
+		label: BUILTIN_PLUGIN_DISPLAY_NAMES.gate,
 		description: 'ステレオリンク・ゲート（しきい値／アタック／ホールド／リリース／レンジ、レンジ下限は-∞で完全無音、開閉GR表示、チャタリング防止）。チェーン内任意位置に置ける。追加レイテンシなし。',
 		latencySamples: 0,
 	},
 	gain: {
 		kind: 'gain',
-		label: 'iLIMIT',
+		label: BUILTIN_PLUGIN_DISPLAY_NAMES.gain,
 		description: 'ゲイン（-∞〜+48dB、既定0dBで透明、下限-∞は完全無音）＋リミッター統合（既定オフ、シーリング／しきい値／アタック最短0.01ms・リリース最短1ms、GR・クリップ表示）。チェーン内任意位置に置ける。追加レイテンシなし。',
 		latencySamples: 0,
 	},
@@ -639,6 +642,10 @@ export interface ShareInputSelection {
 	 * The designated audio-share output must keep the pair the
 	 * mixer input was set to, or it captures the wrong pair. */
 	readonly channelPairStart?: number;
+	/** Endpoint identity name when `name` is generic (legacy
+	 * 'In1'): the separation proof reads both, so a Stereo Mix
+	 * endpoint cannot hide behind a track name. */
+	readonly deviceName?: string | null;
 }
 
 export interface DiscordBotConfig {
