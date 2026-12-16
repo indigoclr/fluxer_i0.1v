@@ -694,7 +694,14 @@ function getSharedWebPreferences(
 		spellcheck: process.platform !== 'linux',
 		transparent: allowTransparency,
 		additionalArguments: getRendererAdditionalArguments(allowTransparency, useNativeTitleBar, allowNativeGateway),
-		v8CacheOptions: shouldDisableV8CodeCache(process.argv) ? 'none' : 'bypassHeatCheck',
+		// 2026.1216.62: bypassHeatCheck forced code-cache generation on
+		// first load and arm64 evaluation never began (RestTransport
+		// body-start marker absent) even after the eager-compile
+		// preamble was removed. Return to the default heat-check
+		// behaviour ('code') as a product specification, one variable
+		// at a time; protocol codeCache privilege is the next variable
+		// only if arm64 still stops.
+		v8CacheOptions: shouldDisableV8CodeCache(process.argv) ? 'none' : 'code',
 	};
 }
 
