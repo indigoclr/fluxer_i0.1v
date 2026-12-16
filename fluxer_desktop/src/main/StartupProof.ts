@@ -45,6 +45,12 @@ export function startupProofMissingHops(hops: StartupProofHops): Array<string> {
 	return missing;
 }
 
+export interface StartupProofWindowState {
+	isLoading: boolean | null;
+	isLoadingMainFrame: boolean | null;
+	currentUrl: string | null;
+}
+
 export function buildStartupProofDiagnostic(
 	hops: StartupProofHops,
 	metrics: readonly {type: string; sandboxed?: boolean}[],
@@ -54,6 +60,7 @@ export function buildStartupProofDiagnostic(
 	elapsedMs: number,
 	at: string,
 	metricsError: string | null = null,
+	windowState: StartupProofWindowState | null = null,
 ): Record<string, unknown> {
 	// Diagnostic only, never proof: written beside the proof file on
 	// arm and on every hop transition so a failed CI launch names the
@@ -66,6 +73,11 @@ export function buildStartupProofDiagnostic(
 		missingHops: startupProofMissingHops(hops),
 		metrics: metrics.map((metric) => ({type: metric.type, sandboxed: metric.sandboxed ?? null})),
 		metricsError,
+		// Main-window loading state at write time: on expiry this
+		// distinguishes a navigation still in flight (isLoading,
+		// blank/current URL) from a committed document whose
+		// renderer stopped before confirming (2026.1216.54 arm64).
+		windowState,
 		platform,
 		arch,
 		elapsedMs,
@@ -213,6 +225,20 @@ export function armStartupProof(env: NodeJS.ProcessEnv = process.env): void {
 	let written = false;
 	const armedAt = Date.now();
 	let diagnosticTimer: NodeJS.Timeout | null = null;
+	let mainWindow: BrowserWindow | null = null;
+	const snapshotWindowState = (): StartupProofWindowState | null => {
+		try {
+			if (!mainWindow || mainWindow.isDestroyed()) return null;
+			const webContents = mainWindow.webContents;
+			return {
+				isLoading: webContents.isLoading(),
+				isLoadingMainFrame: webContents.isLoadingMainFrame(),
+				currentUrl: webContents.getURL() || null,
+			};
+		} catch {
+			return {isLoading: null, isLoadingMainFrame: null, currentUrl: null};
+		}
+	};
 	const writeDiagnostic = (status: 'pending' | 'expired'): void => {
 		if (written) return;
 		// Metrics are evidence, not a precondition: a getAppMetrics
@@ -235,6 +261,7 @@ export function armStartupProof(env: NodeJS.ProcessEnv = process.env): void {
 					Date.now() - armedAt,
 					new Date().toISOString(),
 					metricsError,
+					snapshotWindowState(),
 				),
 			);
 			writeFileSync(`${proofFile}.diagnostic.json.tmp`, payload);
@@ -389,7 +416,9 @@ export function armStartupProof(env: NodeJS.ProcessEnv = process.env): void {
 		polling.unref();
 	};
 	onMainWindowCreated((window) => {
+		mainWindow = window;
 		window?.once('closed', () => {
+			if (mainWindow === window) mainWindow = null;
 			if (!written) stop();
 		});
 	});
@@ -420,6 +449,7 @@ export function armStartupProof(env: NodeJS.ProcessEnv = process.env): void {
 		logger.error('Startup proof diagnostic deadline expired', {
 			...hops,
 			missingHops: startupProofMissingHops(hops),
+			windowState: snapshotWindowState(),
 		});
 	}, DIAGNOSTIC_DEADLINE_MS);
 	diagnosticTimer.unref();
