@@ -100,6 +100,16 @@ export interface ActivityState {
 	 * capture recovery clears it and the same send resumes.
 	 */
 	readonly masterSendBlocked?: boolean;
+	/**
+	 * Standard playback route from the single standard-output
+	 * setting (renderer, source 'voice'): 'default' = own
+	 * playback lands on the OS default render endpoint,
+	 * 'explicit' = a chosen device whose WASAPI identity
+	 * cannot be proven, 'unknown' = not yet reported. The
+	 * engine is the audio-share separation-proof owner and
+	 * re-evaluates on every change; unknown never proves.
+	 */
+	readonly playbackRoute?: 'default' | 'explicit' | 'unknown';
 }
 
 export interface PowerPlan {
@@ -122,6 +132,7 @@ export const IDLE_ACTIVITY: ActivityState = {
 	voiceSendMuted: false,
 	pushToTalkGated: false,
 	masterSendBlocked: false,
+	playbackRoute: 'unknown',
 	shareAudioDirect: false,
 	screenShareAudioDirect: false,
 	screenShareAudioOutput: null,
@@ -226,11 +237,156 @@ export type ActivitySource = 'voice' | 'mixer' | 'settings' | 'discord' | 'share
 
 export interface ActivityReport extends Partial<ActivityState> {
 	readonly source?: string;
-	/** Renderer gate-report sequence (ack correlation only;
-	 * the aggregator ignores it, main echoes applied values). */
+	/** Renderer gate-report sequence: page-local diagnostic
+	 * only (restarts on reload, per-window). Report ordering
+	 * is main StudioEngine's monotonic wait token; the
+	 * aggregator ignores this and main echoes applied values. */
 	readonly gateSeq?: number;
+	/** False while the renderer's explicit microphone-disable
+	 * latch is still unknown in this page lifetime (reload):
+	 * such a report must not clear a mute main still holds.
+	 * Absent = legacy/full report, treated as knowing. */
+	readonly explicitGateKnown?: boolean;
+	/** False while the renderer's PTT state is still unknown
+	 * in this page lifetime (reload before keybind/transmit-
+	 * mode hydration: initial values read as PTT inactive /
+	 * not gated). Such a report must not clear a PTT gate main
+	 * still holds. Absent = knowing report. */
+	readonly pushToTalkGateKnown?: boolean;
 	/** Encoder overload reported by the share surface (low-spec). */
 	readonly encodeOverload?: boolean;
+	/** Renderer screen-report sequence (single owner in the
+	 * renderer; diagnostic ordering only -- main assigns its
+	 * own seq for the engine ack echo and lease). */
+	readonly screenReportSeq?: number;
+}
+
+/**
+ * Single owner of the screen-share suppression report lease
+ * in main. The renderer owner re-reports its intent
+ * periodically; each accepted report is bound to the
+ * reporting window (webContents id) and gets a main seq the
+ * engine ack must echo. A report from another window while
+ * the lease is live is a named conflict, never a silent
+ * takeover. Lease expiry (renderer hung / window gone
+ * without a clear) and window destruction clear the screen
+ * contribution with counters, so a stale direct claim can
+ * neither suppress forever nor leave doubling unreported.
+ */
+export interface ScreenReportLeaseSnapshot {
+	readonly ownerWindowId: number | null;
+	readonly seq: number;
+	readonly liveSharing: boolean;
+	readonly screenShareAudioDirect: boolean;
+	readonly leaseAgeMs: number | null;
+	readonly counters: {
+		readonly accepted: number;
+		readonly conflicts: number;
+		readonly leaseExpiries: number;
+		readonly windowDestroyedClears: number;
+		readonly ackFailures: number;
+	};
+	readonly lastFailure: string | null;
+}
+
+export class ScreenReportLease {
+	public static readonly LEASE_MS = 3500;
+	private ownerWindowId: number | null = null;
+	private seq = 0;
+	private liveSharing = false;
+	private screenShareAudioDirect = false;
+	private lastReportAtMs: number | null = null;
+	private accepted = 0;
+	private conflicts = 0;
+	private leaseExpiries = 0;
+	private windowDestroyedClears = 0;
+	private ackFailures = 0;
+	private lastFailure: string | null = null;
+
+	/** Accept a screen report from a window. Returns the
+	 * main seq to echo, or null on owner conflict. A clear
+	 * report (liveSharing false) releases ownership. */
+	public accept(
+		windowId: number,
+		liveSharing: boolean,
+		screenShareAudioDirect: boolean,
+		nowMs: number,
+	): number | null {
+		if (
+			this.ownerWindowId != null &&
+			this.ownerWindowId !== windowId &&
+			this.liveSharing &&
+			!this.expired(nowMs)
+		) {
+			this.conflicts += 1;
+			this.lastFailure = 'screen-report-owner-conflict';
+			return null;
+		}
+		this.ownerWindowId = liveSharing ? windowId : null;
+		this.liveSharing = liveSharing;
+		this.screenShareAudioDirect = liveSharing && screenShareAudioDirect;
+		this.lastReportAtMs = nowMs;
+		this.seq += 1;
+		this.accepted += 1;
+		return this.seq;
+	}
+
+	public expired(nowMs: number): boolean {
+		return (
+			this.liveSharing &&
+			this.lastReportAtMs != null &&
+			nowMs - this.lastReportAtMs > ScreenReportLease.LEASE_MS
+		);
+	}
+
+	/** Expire a stale lease. True when the caller must clear
+	 * the screen activity contribution. */
+	public expireIfStale(nowMs: number): boolean {
+		if (!this.expired(nowMs)) return false;
+		this.leaseExpiries += 1;
+		this.lastFailure = 'screen-report-lease-expired';
+		this.ownerWindowId = null;
+		this.liveSharing = false;
+		this.screenShareAudioDirect = false;
+		this.seq += 1;
+		return true;
+	}
+
+	/** Window destruction clears only its own lease. */
+	public windowDestroyed(windowId: number): boolean {
+		if (this.ownerWindowId !== windowId || !this.liveSharing) return false;
+		this.windowDestroyedClears += 1;
+		this.lastFailure = 'screen-report-window-destroyed';
+		this.ownerWindowId = null;
+		this.liveSharing = false;
+		this.screenShareAudioDirect = false;
+		this.seq += 1;
+		return true;
+	}
+
+	public noteAckFailure(reason: string): void {
+		this.ackFailures += 1;
+		this.lastFailure = reason;
+	}
+
+	public snapshot(nowMs: number): ScreenReportLeaseSnapshot {
+		return {
+			ownerWindowId: this.ownerWindowId,
+			seq: this.seq,
+			liveSharing: this.liveSharing,
+			screenShareAudioDirect: this.screenShareAudioDirect,
+			leaseAgeMs:
+				this.lastReportAtMs == null ? null : Math.max(0, nowMs - this.lastReportAtMs),
+			counters: {
+				accepted: this.accepted,
+				conflicts: this.conflicts,
+				leaseExpiries: this.leaseExpiries,
+				windowDestroyedClears: this.windowDestroyedClears,
+				ackFailures: this.ackFailures,
+			},
+			lastFailure: this.lastFailure,
+		};
+	}
 }
 
 
@@ -250,6 +406,19 @@ export class ActivityAggregator {
 	private voiceSendMuted = false;
 	private pushToTalkGated = false;
 	private masterSendBlocked = false;
+	private playbackRoute: 'default' | 'explicit' | 'unknown' = 'unknown';
+	/** Held mutes an unknown-explicit report tried to clear. */
+	private gateOverwritePreventedCount = 0;
+	/** Held PTT gates an unknown-PTT (reload) report tried to clear. */
+	private pttGateOverwritePreventedCount = 0;
+
+	public get gateOverwritePrevented(): number {
+		return this.gateOverwritePreventedCount;
+	}
+
+	public get pttGateOverwritePrevented(): number {
+		return this.pttGateOverwritePreventedCount;
+	}
 	private readonly uiVisibleBySource = new Map<ActivitySource, boolean>();
 	private readonly metersVisibleBySource = new Map<ActivitySource, boolean>();
 
@@ -272,6 +441,7 @@ export class ActivityAggregator {
 			voiceSendMuted: this.voiceSendMuted,
 			pushToTalkGated: this.pushToTalkGated,
 			masterSendBlocked: this.masterSendBlocked,
+			playbackRoute: this.playbackRoute,
 		};
 	}
 
@@ -304,9 +474,36 @@ export class ActivityAggregator {
 		switch (source) {
 			case 'voice':
 				if (typeof report.inCall === 'boolean') this.voiceInCall = report.inCall;
-				if (typeof report.voiceSendMuted === 'boolean') this.voiceSendMuted = report.voiceSendMuted;
-				if (typeof report.pushToTalkGated === 'boolean') this.pushToTalkGated = report.pushToTalkGated;
+				if (typeof report.voiceSendMuted === 'boolean') {
+					if (report.explicitGateKnown === false && this.voiceSendMuted && !report.voiceSendMuted) {
+						// Reload initial/unknown-explicit gate must
+						// not overwrite a held mute (explicit
+						// disable survives in main only). Keep it
+						// until a knowing report clears it.
+						this.gateOverwritePreventedCount += 1;
+					} else {
+						this.voiceSendMuted = report.voiceSendMuted;
+					}
+				}
+				if (typeof report.pushToTalkGated === 'boolean') {
+					if (report.pushToTalkGateKnown === false && this.pushToTalkGated && !report.pushToTalkGated) {
+						// Reload initial PTT state (transmit mode /
+						// keybind not hydrated yet) must not open a
+						// held PTT gate. Keep it until a knowing
+						// report clears it.
+						this.pttGateOverwritePreventedCount += 1;
+					} else {
+						this.pushToTalkGated = report.pushToTalkGated;
+					}
+				}
 				if (typeof report.masterSendBlocked === 'boolean') this.masterSendBlocked = report.masterSendBlocked;
+				if (
+					report.playbackRoute === 'default' ||
+					report.playbackRoute === 'explicit' ||
+					report.playbackRoute === 'unknown'
+				) {
+					this.playbackRoute = report.playbackRoute;
+				}
 				// Leaving the call does NOT clear the mute gate:
 				// overall mute is current user state shared by
 				// Fluxer and Discord sending, and Discord-only
@@ -392,6 +589,7 @@ export class ActivityAggregator {
 		this.voiceSendMuted = false;
 		this.pushToTalkGated = false;
 		this.masterSendBlocked = false;
+		this.playbackRoute = 'unknown';
 		this.uiVisibleBySource.clear();
 		this.metersVisibleBySource.clear();
 		return this.state;
