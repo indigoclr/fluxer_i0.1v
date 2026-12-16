@@ -50,7 +50,74 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # Renderer JS is arch-independent, but the lingui SWC macro
+  # transform does not run on the windows-11-arm runner
+  # (2026.1216.69: arm64 bundle carried the untransformed
+  # @lingui/core/macro stub and rejected at import, while the
+  # x64 renderer from the same commit booted). Build the shared
+  # renderer once on x64 and let both arch jobs package that
+  # exact proven dist/renderer (--use-shared-renderer re-proves
+  # version/sourceSha anchors and the untransformed-macro guard
+  # in build.mjs before packaging).
+  renderer:
+    runs-on: windows-latest
+    timeout-minutes: 120
+    outputs:
+      sha: ${{ steps.source.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.sha }}
+      - name: Pin and record source commit
+        id: source
+        shell: pwsh
+        env:
+          REQUESTED_SHA: ${{ inputs.sha }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $headSha = (git rev-parse HEAD).Trim()
+          if (-not $env:REQUESTED_SHA -or $env:REQUESTED_SHA -notmatch '^[0-9a-f]{40}$') {
+            Write-Host "::error::inputs.sha must be a full 40-hex commit SHA, got: $env:REQUESTED_SHA"
+            exit 1
+          }
+          if ($headSha -ne $env:REQUESTED_SHA) {
+            Write-Host "::error::Checked out $headSha but inputs.sha requested $env:REQUESTED_SHA"
+            exit 1
+          }
+          $tip = ((git ls-remote origin "refs/heads/${{ inputs.ref }}") -split "\s+")[0]
+          if ($tip -ne $headSha) {
+            Write-Host "::error::inputs.sha $headSha is not the current ${{ inputs.ref }} tip $tip; re-run syncbuild.py identity proof"
+            exit 1
+          }
+          "sha=$headSha" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: '1.100.1'
+          targets: wasm32-unknown-unknown
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26
+          cache: pnpm
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile --filter 'fluxer_desktop...' --filter 'fluxer_app...'
+      - name: Build shared renderer (x64)
+        env:
+          BUILD_CHANNEL: stable
+          BUILD_VERSION: ${{ inputs.version }}
+          SOURCE_SHA: ${{ steps.source.outputs.sha }}
+          NODE_ENV: production
+          FLUXER_DESKTOP_RENDERER: 'true'
+        run: node fluxer_desktop/scripts/build.mjs --shared-assets
+      - uses: actions/upload-artifact@v4
+        with:
+          name: shared-renderer-${{ steps.source.outputs.sha }}
+          path: fluxer_desktop/dist/renderer/**
+          if-no-files-found: error
+          include-hidden-files: true
   build:
+    needs: renderer
     strategy:
       fail-fast: false
       matrix:
@@ -132,6 +199,11 @@ jobs:
         run: pnpm --filter fluxer_app test
       - name: JS unit tests (fluxer_desktop)
         run: pnpm --filter fluxer_desktop test
+      - name: Download shared x64 renderer
+        uses: actions/download-artifact@v4
+        with:
+          name: shared-renderer-${{ needs.renderer.outputs.sha }}
+          path: fluxer_desktop/dist/renderer
       - name: Build unpacked app
         env:
           BUILD_CHANNEL: stable
@@ -142,7 +214,7 @@ jobs:
           SOURCE_SHA: ${{ steps.source.outputs.sha }}
           NODE_ENV: production
           FLUXER_DESKTOP_RENDERER: 'true'
-        run: pnpm --filter fluxer_desktop package:dir --${{ matrix.platform }} --${{ matrix.arch }}
+        run: pnpm --filter fluxer_desktop package:dir --${{ matrix.platform }} --${{ matrix.arch }} --use-shared-renderer
       - name: Package portable ZIP
         working-directory: fluxer_desktop
         env:
