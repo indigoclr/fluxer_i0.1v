@@ -16,12 +16,13 @@
 	},
 	"scripts": {
 		"build": "pnpm codegen && rm -rf dist && rspack build --mode production && pnpm tsx scripts/build-sw.mjs",
-		"build:desktop": "pnpm codegen && pnpm build:renderer",
+		"build:desktop": "node scripts/build-desktop.mjs",
 		"build:renderer": "rspack build --mode production",
 		"codegen": "pnpm wasm:codegen && pnpm generate:colors && pnpm generate:message-layout && pnpm generate:theme-variables && pnpm generate:masks && pnpm generate:css-types && pnpm lingui:compile",
 		"dev": "TOKIO_WORKER_THREADS=4 RAYON_NUM_THREADS=4 ../tools/ci/run.sh app-dev-server",
 		"typecheck": "pnpm wasm:codegen && pnpm generate:colors && pnpm generate:message-layout && pnpm generate:theme-variables && pnpm generate:masks && pnpm generate:css-types && pnpm lingui:compile && tsc --noEmit",
 		"typecheck:only": "tsc --noEmit",
+		"test": "node --test scripts/build-desktop.test.mjs && vitest run",
 		"generate:colors": "pnpm tsx scripts/GenerateColorSystem.ts",
 		"generate:css-types": "pnpm tsx scripts/GenerateCssTypes.ts",
 		"generate:css-types:watch": "pnpm tsx scripts/GenerateCssTypes.ts --watch",
@@ -263,7 +264,8 @@
 		"sharp": "catalog:",
 		"tsx": "catalog:",
 		"typed-css-modules": "catalog:",
-		"typescript": "catalog:ts7"
+		"typescript": "catalog:ts7",
+		"vitest": "catalog:"
 	},
 	"packageManager": "pnpm@11.27.0"
 }
