@@ -6,6 +6,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import {describe, test} from 'node:test';
+import {pathToFileURL} from 'node:url';
 
 import {
 	assertRendererCopyPathsDisjoint,
@@ -1424,7 +1425,9 @@ describe('verifyRendererDist (--use-shared-renderer proof)', () => {
 
 	test('three implementations agree on the same fixture (parity)', async () => {
 		const {verifyDesktopRendererOutput} = await import(
-			path.join(import.meta.dirname, '..', '..', 'fluxer_app', 'scripts', 'build-desktop.mjs')
+			pathToFileURL(
+				path.join(import.meta.dirname, '..', '..', 'fluxer_app', 'scripts', 'build-desktop.mjs'),
+			).href
 		);
 		const {createRequire} = await import('node:module');
 		const {verifyRendererDirectory} = createRequire(import.meta.url)('./package-verify.cjs');
