@@ -61,7 +61,15 @@ import {
 	shouldShowTileStreamAudioControls,
 	type VoiceParticipantTileScreenShareSignals,
 } from '@app/features/voice/components/VoiceParticipantTileStateMachine';
-import {isAudioShareTrackName} from '@app/features/voice/components/mixer/AudioShareOutput';
+import {
+	getAudioShareArrivalCounters,
+	noteAudioShareSubscribed,
+	noteAudioShareTileRendered,
+} from '@app/features/voice/components/AudioShareArrivalProof';
+import {
+	isAudioShareOnlyPublications,
+	type AudioSharePublicationLike,
+} from '@app/features/voice/components/mixer/AudioShareOutput';
 import {useVoiceTileGroup} from '@app/features/voice/components/VoiceTileGroupContext';
 import {FocusedCameraPlaceholder} from '@app/features/voice/components/voice_participant_tile/FocusedCameraPlaceholder';
 import {
@@ -376,11 +384,41 @@ const VoiceParticipantTileInner = observer(function VoiceParticipantTileInner({
 		isScreenShare,
 	);
 	const hasScreenShareAudio = Boolean(screenShareAudioPublication);
+	// Audio-only share card: placeholder ref backed by a live
+	// ScreenShareAudio publication and no live video share.
+	// Source + liveness decide, never the published track name.
 	const isAudioOnlyScreenShare =
 		isScreenShare &&
 		!isTrackReference(trackRef) &&
 		screenShareAudioPublication != null &&
-		isAudioShareTrackName(screenShareAudioPublication.trackName);
+		isAudioShareOnlyPublications(
+			Array.from(participant.trackPublications.values()) as Array<AudioSharePublicationLike>,
+		);
+	// Arrival proof, hops 2-3: placeholder tile rendered, and
+	// (once watching) the audio track actually subscribed.
+	const audioShareTrackSid = isAudioOnlyScreenShare ? (screenShareAudioPublication?.trackSid ?? null) : null;
+	const isAudioShareSubscribed =
+		isAudioOnlyScreenShare && Boolean(screenShareAudioPublication?.isSubscribed) && hasScreenShareAudioTrack;
+	useEffect(() => {
+		if (!isAudioOnlyScreenShare || isOwnScreenShare) return;
+		if (noteAudioShareTileRendered(identity, audioShareTrackSid)) {
+			logger.info('Audio-share placeholder tile rendered', {
+				participantIdentity: identity,
+				trackSid: audioShareTrackSid,
+				arrival: getAudioShareArrivalCounters(),
+			});
+		}
+	}, [isAudioOnlyScreenShare, isOwnScreenShare, identity, audioShareTrackSid]);
+	useEffect(() => {
+		if (!isAudioShareSubscribed || isOwnScreenShare) return;
+		if (noteAudioShareSubscribed(identity, audioShareTrackSid)) {
+			logger.info('Audio-share track subscribed', {
+				participantIdentity: identity,
+				trackSid: audioShareTrackSid,
+				arrival: getAudioShareArrivalCounters(),
+			});
+		}
+	}, [isAudioShareSubscribed, isOwnScreenShare, identity, audioShareTrackSid]);
 	const hasVideo = useMemo(() => {
 		if (!isTrackReference(trackRef)) return false;
 		const pub = trackRef.publication;
@@ -955,6 +993,20 @@ const VoiceParticipantTileInner = observer(function VoiceParticipantTileInner({
 				<div className={styles.frozenFrame} data-flx="voice.voice-participant-tile.media-node.paused-preview-frame" />
 			);
 		}
+		if (isAudioOnlyScreenShare && !isOwnScreenShare) {
+			// No video will ever arrive: the card itself is the
+			// share. Avatar + LIVE badge, watch overlay and
+			// volume controls ride on top of this surface.
+			return (
+				<ScreenSharePlaceholder
+					guildId={guildId}
+					participantUser={participantUser}
+					showLiveBadge
+					style={screenSharePlaceholderStyle}
+					data-flx="voice.voice-participant-tile.media-node.audio-share-placeholder"
+				/>
+			);
+		}
 		if (isScreenShare && !isOwnScreenShare) {
 			if (previewUrl) {
 				return (
@@ -1208,6 +1260,7 @@ const VoiceParticipantTileInner = observer(function VoiceParticipantTileInner({
 						</div>
 					)}
 					{isScreenShare &&
+						!isAudioOnlyScreenShare &&
 						!isFocusPresentationTile &&
 						!isFocusedPlaceholderTile &&
 						!showStreamEnded &&
