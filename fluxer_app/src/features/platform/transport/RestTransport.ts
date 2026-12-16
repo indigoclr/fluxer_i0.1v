@@ -30,7 +30,6 @@ import type {
 	SudoBindings,
 } from '@app/features/platform/types/TransportTypes';
 import {resolveDocumentURLFromRoot} from '@app/features/platform/URLOriginUtils';
-import {Logger} from '@app/features/platform/utils/AppLogger';
 import {getElectronAPI} from '@app/features/ui/utils/NativeUtils';
 import {APIErrorCodes} from '@fluxer/constants/src/ApiErrorCodes';
 import {Headers} from '@fluxer/constants/src/Headers';
@@ -44,7 +43,20 @@ import {
 } from '@fluxer/desktop_ipc/src/LocalAppRouteContract';
 import {isObjectLike as isRecord} from '@fluxer/record_utils/src/RecordGuards';
 import {i18n} from '@lingui/core';
-import {msg} from '@lingui/core/macro';
+import {
+	log,
+	RETRY_BACKOFF_BASE_MS,
+	RETRY_BACKOFF_CAP_MS,
+	RETRY_BACKOFF_FACTOR,
+	RETRY_BACKOFF_JITTER,
+	RETRYABLE_STATUSES,
+	strippedAuthorizationOrigins,
+	SUDO_EMAIL_CODE_ERROR_CODES,
+	SUDO_HEADER,
+	SUDO_VERIFICATION_ERROR_FIELDS,
+	TOO_MANY_REQUESTS_DESCRIPTOR,
+	UNPACED_PATH_PREFIX,
+} from './RestTransportInit';
 
 // Startup diagnostics (2026.1216.60): all 14 value-import steps
 // completed on arm64 and evaluation then stopped inside this module
@@ -53,27 +65,6 @@ import {msg} from '@lingui/core/macro';
 // never prints, evaluation never began (compile/code-cache); the
 // last marker printed names the execution point that blocks.
 console.info('[startup-stage] rest-transport-body-start');
-const TOO_MANY_REQUESTS_DESCRIPTOR = msg({message: 'Too many requests. Try again later.'});
-const log = new Logger('RestClient');
-const RETRY_BACKOFF_BASE_MS = 1000;
-const RETRY_BACKOFF_CAP_MS = 30_000;
-const RETRY_BACKOFF_FACTOR = 2;
-const RETRY_BACKOFF_JITTER = 0.25;
-const RETRYABLE_STATUSES: ReadonlySet<number> = new Set([502, 504, 507, 522, 523, 524, 598, 599]);
-const SUDO_HEADER = 'x-fluxer-sudo-mode-jwt';
-const UNPACED_PATH_PREFIX = '/reports/';
-const SUDO_VERIFICATION_ERROR_FIELDS: ReadonlySet<string> = new Set([
-	'password',
-	'mfa_method',
-	'mfa_code',
-	'webauthn_response',
-	'webauthn_challenge',
-]);
-const SUDO_EMAIL_CODE_ERROR_CODES: ReadonlySet<string> = new Set([
-	APIErrorCodes.INVALID_SIGN_IN_CODE,
-	APIErrorCodes.SIGN_IN_CODE_EXPIRED,
-	APIErrorCodes.UNKNOWN_SIGN_IN_TICKET,
-]);
 
 type RestMode = NonNullable<RestRequestOptions['mode']>;
 type PlanOptions = RestRequestOptions & {skipIntercept?: boolean};
@@ -153,8 +144,6 @@ interface OnlineWaiter {
 	signal: AbortSignal | undefined;
 	onAbort: () => void;
 }
-
-const strippedAuthorizationOrigins = new Set<string>();
 
 const onlineWaiters = new Set<OnlineWaiter>();
 let onlineListenerActive = false;
