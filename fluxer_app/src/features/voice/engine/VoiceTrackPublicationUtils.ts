@@ -86,7 +86,14 @@ export function getLocalCameraPublications(
 export function getLocalScreenShareVideoPublications(
 	participant: LocalParticipantWithTrackPublications,
 ): Array<LocalTrackPublication> {
-	return getLocalTrackPublicationsBySource(participant, VoiceTrackSourceValue.ScreenShare);
+	// The audio share's black placeholder video rides the
+	// ScreenShare source but is not a real share: share
+	// stop/cap/cleanup/codec/restore handling must never
+	// touch it (the bridge owns its lifecycle and withdraws
+	// it before a real share publishes).
+	return getLocalTrackPublicationsBySource(participant, VoiceTrackSourceValue.ScreenShare).filter(
+		(publication) => !isStudioBridgeTrack(getLocalPublicationMediaStreamTrack(publication)),
+	);
 }
 
 export function getLocalScreenShareAudioPublications(
