@@ -261,7 +261,7 @@ Busインサート入り）での表示／無音／二重化確認も必須。�
 
 ### 現在の状態（2026-12-16）
 
-- 状態ログの単一記録は `~/workspace/fluxer-portable/STATE-LOG.md`（2026-12-16 13:20 JST裁定で移管）。現行要約: 最新成功はWindows／Linuxとも2026.1216.40、arm64起動証明は.55でindex配信・finish-load後entry前停止（チャンク評価停止）と一意化し高・実信号1、証明モード全資産要求記録・NOT_FOUND常時警告・インラインnonceバンドル前マーカーとerror/unhandledrejection捕捉・void import catch段階記録が対象HEAD `5d1dcbdc` に対する未コミット分として進行中、証明定義緩和なし・arm64未証明の間は診断ビルドのみ、実機全門未了。
+- 状態ログの単一記録は `~/workspace/fluxer-portable/STATE-LOG.md`（2026-12-16 13:20 JST裁定で移管）。現行要約: 最新成功はWindows／Linuxとも2026.1216.40、arm64起動証明は.56でindex-entry到達・全資産200・エラー無しでもindexMain import未決着と一意化し高・実信号1、heartbeat5秒とindexMain直接import16件の逐次eagerマーカー（経過ms付き）が対象HEAD `14184398` に対する未コミット分として進行中、証明定義緩和なし・arm64未証明の間は診断ビルドのみ、実機全門未了。
 - §0.5の確定構成・門・実機受入順序は本書に残る。状態の詳細と履歴はSTATE-LOGと工程表を参照する。
 
 ## 1. 目的と優先順位
@@ -1245,6 +1245,7 @@ HEAD `091c429f`、Linux CI最新成功427,106,599 bytes（ZIP二重化解消）�
 - 2026-12-16 rendererConfirmed診断（設計変更、本書が正）: .53診断artifactでarm64停止段階がrendererConfirmed未到達と確定したため、confirmLaunchの棄却理由（untrusted sender document／live main window不在／senderがmain window webContentsでない／sender frame origin不一致）をメインログへ名指しし無言returnを廃止する。証明モード（FLUXER_STARTUP_PROOF_FILE指定時）はレンダラconsoleをメインログへ転送し、レンダラは起動段階（entry／boot-frame-settled／domain-migration-done／storage-start／storage-done／runApp-start／runApp-done／confirm-preload-absent／confirm-call／confirm-resolved／confirm-rejected／bootstrap-error）をconsoleへ記録する。preload不在はrunApp解決後のconfirm-preload-absentで区別する。confirmLaunchはrunApp解決後のままで前倒しせず、証明の意味は変えない。
 - 2026-12-16 レンダラentry未実行診断（設計変更、本書が正）: .54診断artifactでarm64はwindowReady到達・レンダラ段階entry未実行（x64は全段階到達）と確定し高・実信号1となったため、証明モード時はメイン側でwebContentsライフサイクル全イベント（did-start-loading／will-navigate／did-start-navigation／did-navigate／dom-ready／did-frame-finish-load／did-finish-load／did-fail-load等）をURL・isMainFrame・isLoading・現在URL付きで記録する。プロトコルはdocument（index）要求の受付と応答status・所要時間、index応答内のbootStatePrewarmed／bootSession各待機の決着を記録し、期限切れ診断にはメインウィンドウのisLoading／isLoadingMainFrame／現在URLを含める。次artifactで候補（ナビ未commit・index応答待ち／チャンク評価停止／GPUハング）を一意化してから根本修正する。証明モードのみのdisable-gpuは行わず、証明定義は緩和しない。
 - 2026-12-16 チャンク評価停止診断（設計変更、本書が正）: .55診断artifactでarm64はdid-navigate 200・dom-ready・did-finish-load到達、index boot待機settled、現在URL `/channels/@me` でもレンダラentry未実行と確定したため、証明モード時はプロトコルの全資産要求をpath・destination・status・所要時間で記録し、NOT_FOUNDは証明モード外でも常時警告する。index配信時はCSP nonce付きインラインスクリプトでバンドル前マーカー（inline-pre-bundle）とerror／unhandledrejection／リソース失敗捕捉を刻み、entryチャンクはindex-entry段階とvoid importのcatch段階（indexMain-import-rejected）を記録する。次artifactで資産取得失敗／importグラフ未決着／グラフ例外／V8 codeCacheを一意化してから根本修正する。証明モードのみのcache無効化は行わず、証明定義は緩和しない。
+- 2026-12-16 import未決着診断（設計変更、本書が正）: .56診断artifactでarm64はinline-pre-bundle・index-entry到達、全資産23件200、window-error／unhandledrejection／import-rejected無しでもindexMainのentry未到達（importグラフ未決着）と確定し高・実信号1（同一系統escalation、技能はelectron_portable_desktopのRenderer startup and module-loading diagnosis節）となったため、entryチャンクはindexMainの直接import16件をその静的import順に逐次eager importし、各importの開始・完了・棄却を経過ms・所要ms付きで記録して最後にindexMain自体を読み込む。5秒heartbeatがpending中のimport名・経過ms・完了数を記録し、heartbeat継続は非同期待機（トップレベルawait／循環import等）、停止は同期評価ブロックを示す。次artifactで停止モジュールを名指ししてから根本修正する。証明モードのみのcache無効化は行わず、証明定義は緩和しない。
 - 索引: Discord-Fluxer bridge（削除・置換済み）
 - 索引: ショートカットキー登録（全OS共通、2026-12-14標準割当全面削除）
 - 索引: 最終統合（2026-12-14深夜。履歴。マスターインサート等の旧設計は§0.5により置換済み）
