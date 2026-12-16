@@ -1259,6 +1259,50 @@ describe('verifyRendererDist (--use-shared-renderer proof)', () => {
 		assert.deepEqual(proof.linkedAssets, ['assets/doc.svg', 'assets/pic.png']);
 	});
 
+	test('browserconfig local tile reference resolves to the listed web asset', () => {
+		// The real desktop dist shape after generation: the
+		// tile logo is a plain local /web/... reference and
+		// web/mstile-150x150.png is listed with its hash. The
+		// shell placeholder form and an external form stay
+		// unproven references and are rejected.
+		const browserconfig = (src) =>
+			'<?xml version="1.0" encoding="utf-8"?>\n<browserconfig>\n  <msapplication>\n    <tile>\n' +
+			`      <square150x150logo src="${src}"/>\n      <TileColor>#4641D9</TileColor>\n` +
+			'    </tile>\n  </msapplication>\n</browserconfig>';
+		const options = {expectedVersion: '1.2.3', expectedSourceSha: SOURCE_SHA};
+		const proof = verifyRendererDist(
+			rendererDir({
+				extraFiles: {
+					'browserconfig.xml': browserconfig('/web/mstile-150x150.png'),
+					'web/mstile-150x150.png': 'png-bytes',
+				},
+			}),
+			options,
+		);
+		assert.ok(proof.linkedAssets.includes('web/mstile-150x150.png'));
+		for (const src of [
+			'{{STATIC_CDN_ENDPOINT}}/web/mstile-150x150.png',
+			'https://evil.example/web/mstile-150x150.png',
+			'/web/missing.png',
+		]) {
+			assert.throws(
+				() =>
+					verifyRendererDist(
+						rendererDir({
+							extraFiles: {
+								'browserconfig.xml': browserconfig(src),
+								'web/mstile-150x150.png': 'png-bytes',
+							},
+						}),
+						options,
+					),
+				(error) =>
+					error instanceof RendererNotDesktopError || error instanceof RendererOutputIncompleteError,
+				src,
+			);
+		}
+	});
+
 	test('module-map set proof: all files listed, sourceSha exact, meta exact and single', () => {
 		const indexWith = (head) =>
 			`<!doctype html><html><head>${head}</head><body><script type="module" src="/assets/main.js"></script></body></html>`;
