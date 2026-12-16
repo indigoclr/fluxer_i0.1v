@@ -3557,8 +3557,21 @@ export class StudioEngine {
 		// unless the slot is already known to be loading: the
 		// load phase owns its own deadline and the creation
 		// deadline re-arms at plugin-loaded / editor-opening.
+		// The backstop budget is startup + creation, not the
+		// creation budget alone: until the first breadcrumb
+		// (plugin-loading / editor-opening) the request may
+		// still be queued behind engine spawn, and measuring
+		// creation from the click would fault a slow load
+		// before its loading signal can disarm the deadline
+		// (Windows spawn through the test .cmd wrapper made
+		// exactly that race fire). editor-opening re-arms
+		// with the creation budget alone.
 		if (!this.loadingSlotIds.has(slotId)) {
-			this.armEditorOpenDeadline(slotId, restartDeadline);
+			this.armEditorOpenDeadline(
+				slotId,
+				restartDeadline,
+				this.startupTimeoutMs + this.editorOpenTimeoutMs,
+			);
 		}
 	}
 
@@ -3572,7 +3585,11 @@ export class StudioEngine {
 	 * process restarts it. Queued requests
 	 * (stopping/restart backoff) arm only when actually sent.
 	 */
-	private armEditorOpenDeadline(slotId: string, restart: boolean): void {
+	private armEditorOpenDeadline(
+		slotId: string,
+		restart: boolean,
+		budgetMs: number = this.editorOpenTimeoutMs,
+	): void {
 		if (this.editorOpenTimers.has(slotId) && !restart) return;
 		this.clearEditorOpenTimer(slotId);
 		const timer = setTimeout(() => {
@@ -3589,11 +3606,11 @@ export class StudioEngine {
 				stage: 'editor-open-timeout',
 				message:
 					`editor failed (stage=editor-open-timeout): エディタ作成が` +
-					`${Math.round(this.editorOpenTimeoutMs / 1000)}秒以内に完了しませんでした。` +
+					`${Math.round(budgetMs / 1000)}秒以内に完了しませんでした。` +
 					'認証ポップアップ待ちの場合は完了後に開きます。' +
 					'音声・通話は継続しています。作成が終わればもう一度開けます。',
 			});
-		}, this.editorOpenTimeoutMs);
+		}, budgetMs);
 		timer.unref?.();
 		this.editorOpenTimers.set(slotId, timer);
 	}
