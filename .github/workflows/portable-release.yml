@@ -119,11 +119,25 @@ jobs:
           cache: pnpm
       - name: Install dependencies
         run: pnpm install --frozen-lockfile --filter 'fluxer_desktop...' --filter 'fluxer_app...'
+      # Cheap JS test gate before the expensive packaging build:
+      # fluxer_app vitest + node:test script tests, fluxer_desktop
+      # vitest + node:test build-script tests. A red suite stops
+      # the release here instead of after a 120-minute build.
+      # One step per package: on Windows (pwsh) a multi-command
+      # run block does not stop at a failing native command, so
+      # a red fluxer_app suite followed by a green fluxer_desktop
+      # suite would report this gate green. Separate steps make
+      # each suite's exit code the step's exit code.
+      - name: JS unit tests (fluxer_app)
+        run: pnpm --filter fluxer_app test
+      - name: JS unit tests (fluxer_desktop)
+        run: pnpm --filter fluxer_desktop test
       - name: Build unpacked app
         env:
           BUILD_CHANNEL: stable
           BUILD_VERSION: ${{ inputs.version }}
           NODE_ENV: production
+          FLUXER_DESKTOP_RENDERER: 'true'
         run: pnpm --filter fluxer_desktop package:dir --${{ matrix.platform }} --${{ matrix.arch }}
       - name: Package portable ZIP
         working-directory: fluxer_desktop
