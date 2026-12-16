@@ -25,13 +25,23 @@ const WASM_LICENSE_FILES = [
 	{source: 'libfluxwebp/simd/LICENSE', asset: 'assets/libfluxwebp-LICENSE-EMSCRIPTEN.txt'},
 ];
 
-function resolveStaticCdnEndpoint(staticCdnEndpoint) {
+function resolveStaticCdnEndpoint(staticCdnEndpoint, localStaticAssets = false) {
+	// The desktop renderer ships web/ inside the proven tree
+	// and the shell serves it locally, so its manifest and
+	// browserconfig must carry plain local /web/... references
+	// the shared-renderer proof can resolve to listed files.
+	// Emitting the shell placeholder there made the proof
+	// reject the real dist (browserconfig square150x150logo),
+	// and the runtime rewrite would only have turned it into
+	// the same local path. The placeholder stays for the web
+	// build, whose server substitutes it.
+	if (localStaticAssets) return '';
 	const value = staticCdnEndpoint?.trim().replace(/\/+$/, '');
 	return value || STATIC_CDN_ENDPOINT_PLACEHOLDER;
 }
 
-function generateManifest(staticCdnEndpoint) {
-	const cdn = resolveStaticCdnEndpoint(staticCdnEndpoint);
+function generateManifest(staticCdnEndpoint, localStaticAssets = false) {
+	const cdn = resolveStaticCdnEndpoint(staticCdnEndpoint, localStaticAssets);
 	const manifest = {
 		name: 'Fluxer',
 		short_name: 'Fluxer',
@@ -81,8 +91,8 @@ function generateManifest(staticCdnEndpoint) {
 	return JSON.stringify(manifest, null, 2);
 }
 
-function generateBrowserConfig(staticCdnEndpoint) {
-	const cdn = resolveStaticCdnEndpoint(staticCdnEndpoint);
+function generateBrowserConfig(staticCdnEndpoint, localStaticAssets = false) {
+	const cdn = resolveStaticCdnEndpoint(staticCdnEndpoint, localStaticAssets);
 	return `<?xml version="1.0" encoding="utf-8"?>
 <browserconfig>
   <msapplication>
@@ -101,6 +111,7 @@ function generateRobotsTxt() {
 class StaticFilesPlugin {
 	constructor(options = {}) {
 		this.staticCdnEndpoint = options.staticCdnEndpoint;
+		this.localStaticAssets = options.localStaticAssets === true;
 		this.fontsDir = options.fontsDir;
 		this.wasmCratesDir = options.wasmCratesDir;
 	}
@@ -147,10 +158,13 @@ class StaticFilesPlugin {
 					stage: compilation.PROCESS_ASSETS_STAGE_ADDITIONAL,
 				},
 				() => {
-					compilation.emitAsset('manifest.json', new sources.RawSource(generateManifest(this.staticCdnEndpoint)));
+					compilation.emitAsset(
+						'manifest.json',
+						new sources.RawSource(generateManifest(this.staticCdnEndpoint, this.localStaticAssets)),
+					);
 					compilation.emitAsset(
 						'browserconfig.xml',
-						new sources.RawSource(generateBrowserConfig(this.staticCdnEndpoint)),
+						new sources.RawSource(generateBrowserConfig(this.staticCdnEndpoint, this.localStaticAssets)),
 					);
 					compilation.emitAsset('robots.txt', new sources.RawSource(generateRobotsTxt()));
 					fontNoticeAsset = this.emitLicenseFiles(compilation, this.fontsDir, FONT_LICENSE_FILES, 'fonts').get(
