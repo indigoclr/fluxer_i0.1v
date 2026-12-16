@@ -31,6 +31,8 @@ export interface WindowsCaptureEndpoint {
 	readonly name: string;
 	/** Channel count reported by the endpoint; stereo needs >= 2. */
 	readonly channels: number;
+	/** True when this endpoint is the current default for its flow. */
+	readonly isDefault?: boolean;
 }
 
 export type WindowsEndpointKind = 'asio-loopback' | 'virtual-device' | 'wasapi-loopback' | 'microphone' | 'other';
