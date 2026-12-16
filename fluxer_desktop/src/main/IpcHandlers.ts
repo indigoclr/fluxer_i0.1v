@@ -172,16 +172,46 @@ export function registerIpcHandlers(): void {
 	});
 	// desktop-update IPC removed (2026-12-14): no official updater.
 	ipcMain.handle(DESKTOP_MODULE_CHANNELS.confirmLaunch, (event) => {
-		requirePrivilegedRendererDocumentSender(event, DESKTOP_MODULE_CHANNELS.confirmLaunch);
+		// Every rejection names its reason in the main log: a silent
+		// return here once left the arm64 startup proof stuck at
+		// rendererConfirmed with no way to tell a rejected confirm
+		// from a renderer that never called it (2026.1216.53).
+		try {
+			requirePrivilegedRendererDocumentSender(event, DESKTOP_MODULE_CHANNELS.confirmLaunch);
+		} catch (error) {
+			log.warn('[confirmLaunch] rejected: untrusted sender document', {
+				frameUrl: event.senderFrame?.url,
+				frameOrigin: event.senderFrame?.origin,
+				detached: event.senderFrame?.detached,
+				hasParentFrame: event.senderFrame?.parent != null,
+				error: error instanceof Error ? error.message : String(error),
+			});
+			throw error;
+		}
 		const mainWindow = getMainWindow();
-		if (
-			mainWindow == null ||
-			mainWindow.isDestroyed() ||
-			event.sender !== mainWindow.webContents ||
-			event.senderFrame?.origin !== DESKTOP_APP_ORIGIN
-		) {
+		if (mainWindow == null || mainWindow.isDestroyed()) {
+			log.warn('[confirmLaunch] rejected: no live main window', {
+				hasMainWindow: mainWindow != null,
+				frameOrigin: event.senderFrame?.origin,
+			});
 			return;
 		}
+		if (event.sender !== mainWindow.webContents) {
+			log.warn('[confirmLaunch] rejected: sender is not the main window webContents', {
+				frameUrl: event.senderFrame?.url,
+				frameOrigin: event.senderFrame?.origin,
+			});
+			return;
+		}
+		if (event.senderFrame?.origin !== DESKTOP_APP_ORIGIN) {
+			log.warn('[confirmLaunch] rejected: sender frame origin mismatch', {
+				frameOrigin: event.senderFrame?.origin,
+				expectedOrigin: DESKTOP_APP_ORIGIN,
+				frameUrl: event.senderFrame?.url,
+			});
+			return;
+		}
+		log.info('[confirmLaunch] renderer launch confirmed');
 		signalRendererLaunchConfirmed();
 	});
 	ipcMain.handle('get-desktop-info', () => getDesktopInfo());
