@@ -33,14 +33,19 @@
  * Samples that are present are passed through untouched; only
  * the missing-sample gap and its immediate resume are shaped.
  *
- * Once per second of processed audio the processor reports its
- * measured standing fill, the interval maximum and underrun
- * frame counts on its port for the latency diagnostics display.
+ * Every 100 ms of processed audio the processor reports its
+ * measured standing fill, the interval maximum, underrun
+ * frame counts and drawn-frame proof counters (frames
+ * actually taken from the ring, and how many carried a
+ * non-zero sample) on its port. Sender content proof reads
+ * the drawn counters: PCM arriving at the bridge while this
+ * processor never draws (starved/unprimed ring, dead render
+ * quantum) sends silence packets and must not prove a send.
  */
 
 export const STUDIO_WORKLET_FADE_OUT_FRAMES = 128;
 export const STUDIO_WORKLET_FADE_IN_FRAMES = 32;
-export const STUDIO_WORKLET_STATS_INTERVAL_FRAMES = 48000;
+export const STUDIO_WORKLET_STATS_INTERVAL_FRAMES = 4800; // 100 ms
 /** Continuous underrun beyond this re-arms the jitter prebuffer. */
 export const STUDIO_WORKLET_REPRIME_UNDERRUN_FRAMES = 2880; // 60 ms
 /** Max standing-backlog trim per render block (gradual). */
@@ -101,6 +106,11 @@ class StudioRingProcessor extends AudioWorkletProcessor {
 		this.maxStandingFrames = 0;
 		this.underrunFramesTotal = 0;
 		this.underrunFramesSinceReport = 0;
+		// Drawn-frame proof: cumulative, so proof baselines are
+		// simple deltas like the PCM content counters.
+		this.processFramesTotal = 0;
+		this.drawnFramesTotal = 0;
+		this.drawnNonSilentFramesTotal = 0;
 		this.port.onmessage = (event) => {
 			const samples = event.data;
 			// Whole frames only: a partial frame would swap L/R forever.
@@ -123,6 +133,22 @@ class StudioRingProcessor extends AudioWorkletProcessor {
 			if (standingFrames > this.maxStandingFrames) this.maxStandingFrames = standingFrames;
 		};
 	}
+	reportStatsIfDue() {
+		if (this.framesSinceReport < ${STUDIO_WORKLET_STATS_INTERVAL_FRAMES}) return;
+		this.framesSinceReport = 0;
+		this.port.postMessage({
+			type: 'studio-latency-stats',
+			standingMs: this.available / this.channels / 48,
+			maxStandingMs: this.maxStandingFrames / 48,
+			underrunFrames: this.underrunFramesTotal,
+			underrunFramesDelta: this.underrunFramesSinceReport,
+			processFrames: this.processFramesTotal,
+			drawnFrames: this.drawnFramesTotal,
+			drawnNonSilentFrames: this.drawnNonSilentFramesTotal,
+		});
+		this.maxStandingFrames = this.available / this.channels;
+		this.underrunFramesSinceReport = 0;
+	}
 	process(_inputs, outputs) {
 		const output = outputs[0];
 		const frames = output[0].length;
@@ -144,6 +170,10 @@ class StudioRingProcessor extends AudioWorkletProcessor {
 			this.lastOut[0] = 0;
 			this.lastOut[1] = 0;
 			this.framesSinceReport += frames;
+			this.processFramesTotal += frames;
+			// Report even while unprimed: drawnFrames staying at
+			// zero is the proof evidence, silence is not.
+			this.reportStatsIfDue();
 			return true;
 		}
 		for (let frame = 0; frame < frames; frame++) {
@@ -153,6 +183,13 @@ class StudioRingProcessor extends AudioWorkletProcessor {
 					this.fadeInStep = 0;
 				}
 				this.continuousUnderrunFrames = 0;
+				this.drawnFramesTotal++;
+				for (let ch = 0; ch < this.channels; ch++) {
+					if (this.ring[(this.read + ch) % this.capacity] !== 0) {
+						this.drawnNonSilentFramesTotal++;
+						break;
+					}
+				}
 				const crossfading = this.fadeInStep < ${STUDIO_WORKLET_FADE_IN_FRAMES};
 				const alpha = crossfading ? (this.fadeInStep + 1) / ${STUDIO_WORKLET_FADE_IN_FRAMES} : 1;
 				for (let ch = 0; ch < output.length; ch++) {
@@ -191,18 +228,8 @@ class StudioRingProcessor extends AudioWorkletProcessor {
 			}
 		}
 		this.framesSinceReport += frames;
-		if (this.framesSinceReport >= ${STUDIO_WORKLET_STATS_INTERVAL_FRAMES}) {
-			this.framesSinceReport = 0;
-			this.port.postMessage({
-				type: 'studio-latency-stats',
-				standingMs: this.available / this.channels / 48,
-				maxStandingMs: this.maxStandingFrames / 48,
-				underrunFrames: this.underrunFramesTotal,
-				underrunFramesDelta: this.underrunFramesSinceReport,
-			});
-			this.maxStandingFrames = this.available / this.channels;
-			this.underrunFramesSinceReport = 0;
-		}
+		this.processFramesTotal += frames;
+		this.reportStatsIfDue();
 		return true;
 	}
 }
