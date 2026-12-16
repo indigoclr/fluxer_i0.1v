@@ -63,6 +63,24 @@ interface DesktopLocalAppFileRequestHandlerDependencies {
 	readonly files: DesktopLocalAppFiles;
 	readonly indexContext: () => LocalAppIndexContext;
 	readonly logger: LocalAppFileRequestLogger;
+	// Startup-proof mode records every asset request: 2026.1216.55
+	// arm64 served the index and finished loading, yet the renderer
+	// entry stage never printed, and asset requests were unrecorded,
+	// so a failed chunk fetch could not be told from a chunk that
+	// never evaluated. Outside proof mode only NOT_FOUND warns.
+	readonly proofMode?: () => boolean;
+}
+
+function defaultProofMode(): boolean {
+	return (process.env.FLUXER_STARTUP_PROOF_FILE ?? '') !== '';
+}
+
+function requestPath(request: Request): string {
+	try {
+		return new URL(request.url).pathname;
+	} catch {
+		return request.url;
+	}
 }
 
 interface ResolvedLocalAppFileRequest {
@@ -81,11 +99,13 @@ export class DesktopLocalAppFileRequestHandler {
 	private readonly files: DesktopLocalAppFiles;
 	private readonly indexContext: () => LocalAppIndexContext;
 	private readonly logger: LocalAppFileRequestLogger;
+	private readonly proofMode: () => boolean;
 
 	constructor(dependencies: DesktopLocalAppFileRequestHandlerDependencies) {
 		this.files = dependencies.files;
 		this.indexContext = dependencies.indexContext;
 		this.logger = dependencies.logger;
+		this.proofMode = dependencies.proofMode ?? defaultProofMode;
 	}
 
 	async handle(request: Request, signal: AbortSignal): Promise<Response> {
@@ -101,6 +121,15 @@ export class DesktopLocalAppFileRequestHandler {
 		}
 		try {
 			const response = await this.handleRequest(request, signal);
+			if (!documentRequest && this.proofMode()) {
+				this.logger.info?.('[local-app-asset] response', {
+					method: request.method,
+					path: requestPath(request),
+					destination: request.destination,
+					status: response.status,
+					durationMs: Date.now() - receivedAt,
+				});
+			}
 			if (documentRequest) {
 				this.logger.info?.('[local-app-index] response', {
 					method: request.method,
@@ -111,6 +140,16 @@ export class DesktopLocalAppFileRequestHandler {
 			}
 			return response;
 		} catch (error) {
+			if (!documentRequest && this.proofMode()) {
+				this.logger.error('[local-app-asset] request failed', {
+					method: request.method,
+					path: requestPath(request),
+					destination: request.destination,
+					durationMs: Date.now() - receivedAt,
+					aborted: signal.aborted,
+					error,
+				});
+			}
 			if (documentRequest) {
 				this.logger.error('[local-app-index] request failed', {
 					method: request.method,
@@ -148,6 +187,14 @@ export class DesktopLocalAppFileRequestHandler {
 			return notFoundResponse();
 		}
 		if (resolved.type === LocalAppFileResolution.NOT_FOUND) {
+			// Always warn, proof mode or not: a missing chunk is a
+			// renderer that can never reach its entry stage, and it
+			// must not be silent in the main log.
+			this.logger.warn('[local-app-asset] not found', {
+				method: request.method,
+				path: requestPath(request),
+				destination: request.destination,
+			});
 			return notFoundResponse();
 		}
 		try {
@@ -223,6 +270,7 @@ export class DesktopLocalAppFileRequestHandler {
 			productName: context.productName,
 			bootStateExpectedFor: context.bootStateExpectedFor,
 			bootSession,
+			startupDiagnostics: this.proofMode(),
 		});
 		headers.set('Content-Security-Policy', buildLocalAppCSP({nonce, instanceOrigins: context.instanceOrigins}));
 		return buildRewrittenResponse(request, headers, file, html);
