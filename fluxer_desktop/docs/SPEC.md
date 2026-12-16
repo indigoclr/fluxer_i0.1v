@@ -261,7 +261,7 @@ Busインサート入り）での表示／無音／二重化確認も必須。�
 
 ### 現在の状態（2026-12-16）
 
-- **現行HEADの正はこの1行だけである: 対象HEAD `2fd34d3e` に対する
+- **現行HEADの正はこの1行だけである: 対象HEAD `e5c573fc` に対する
   未コミット修正まで。Windows最新ビルド2026.1216.40（x64、
   337,683,793 bytes、HEAD `7bc707de`）成功、Linux最新ビルド
   2026.1216.40（332,986,507 bytes、HEAD `09e6eea1`）成功・CIスモーク証明通過、
@@ -278,6 +278,25 @@ Busインサート入り）での表示／無音／二重化確認も必須。�
   （win32ホストでは検証器自体がskipする小項目だけを分岐）、ZIPの
   exec bit検証はfixtureがUnix modeとcreator hostを明示記録して
   全ホストで維持する。実機全門未了で、テスト緑を実機保証と書かない。
+  HEAD表記は§0.5「現在の状態」冒頭の1行を正とする。
+
+- Windows CI失敗2件修正（対象HEAD `e5c573fc` に対する未コミット修正、
+  未ビルド・実機未検証）: Windows 2026.1216.44のx64テスト失敗
+  （slow plug-in loadがeditor-creation deadlineを消費）は、作成期限の
+  起点が「作成開始（editor-opening）」である仕様に対し、要求送信時の
+  バックストップが作成予算だけで武装され、エンジンspawn遅延で
+  plugin-loading信号が届く前に満了していたことが原因である。
+  バックストップ予算は起動期限＋作成期限とし、editor-openingで
+  作成予算だけに再武装、読込中は読込側期限が所有する形へ戻す。
+  arm64のBuild unpacked app失敗は、desktop renderer生成が
+  browserconfig.xml／manifest.jsonへshellプレースホルダ
+  `{{STATIC_CDN_ENDPOINT}}` を出していたためshared-renderer証明が
+  実distを拒否したもので、生成側でdesktopはプレースホルダでなく
+  ローカル`/web/...`参照を出す（web/は証明ツリー内に同梱・掲載済みで、
+  実行時書き換え結果と同一）。証明側の外部参照・プレースホルダ拒否は
+  弱めず、browserconfig形状fixture（ローカル通過、
+  プレースホルダ／外部／欠落拒否）で固定する。
+  実機全門未了で、テスト緑を実機保証と書かない。
   HEAD表記は§0.5「現在の状態」冒頭の1行を正とする。
 
 - 監査中高6系統の核心修正（対象HEAD `a2819456` に対する未コミット修正、
