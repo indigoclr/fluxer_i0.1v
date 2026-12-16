@@ -93,6 +93,10 @@ import {
 	getStudioMasterGateOpenProofCounters,
 	getStudioShareDirectState,
 	getStudioVoiceSendState,
+	getStudioVoiceHopCounters,
+	shouldStudioSelfRecover,
+	studioBridgeNotWantedReason,
+	STUDIO_SELF_RECOVERY_INTERVAL_MS,
 	isStudioSendActiveRetryBlocked,
 	STUDIO_SEND_ACTIVE_MAX_FAILURES,
 	studioSendActiveRetryDelayMs,
@@ -1723,6 +1727,96 @@ describe('screen suppression report owner (intent -> engine ack)', () => {
 			await clearStudioScreenShareReport();
 		} finally {
 			delete (globalThis as Record<string, unknown>).window;
+		}
+	});
+});
+
+describe('voice publication self-recovery (no-publication latch)', () => {
+	it('names bridge-not-wanted from Gate 1, gate0 only at Gate 0', () => {
+		expect(studioBridgeNotWantedReason(true, 5)).toBe('bridge-not-wanted');
+		expect(studioBridgeNotWantedReason(true, 1)).toBe('bridge-not-wanted');
+		expect(studioBridgeNotWantedReason(true, 0)).toBe('gate0-standard-send');
+		expect(studioBridgeNotWantedReason(false, 5)).toBe('bridge-not-wanted');
+	});
+
+	it('recovers only while a participant exists without a Master publication', () => {
+		expect(STUDIO_SELF_RECOVERY_INTERVAL_MS).toBe(1_000);
+		expect(shouldStudioSelfRecover({hasParticipant: true, masterPublished: false, bridgeWanted: false})).toBe(true);
+		expect(shouldStudioSelfRecover({hasParticipant: true, masterPublished: false, bridgeWanted: true})).toBe(true);
+		expect(shouldStudioSelfRecover({hasParticipant: true, masterPublished: true, bridgeWanted: true})).toBe(false);
+		expect(shouldStudioSelfRecover({hasParticipant: false, masterPublished: false, bridgeWanted: false})).toBe(false);
+		expect(shouldStudioSelfRecover({hasParticipant: true, masterPublished: null, bridgeWanted: false})).toBe(true);
+		expect(shouldStudioSelfRecover({hasParticipant: true, masterPublished: null, bridgeWanted: true})).toBe(false);
+	});
+
+	it('retries activity ack + refetches getState at 1 s and starts the bridge when activity lands', async () => {
+		vi.useFakeTimers();
+		const before = getStudioVoiceHopCounters();
+		let activityReports = 0;
+		let getStateCalls = 0;
+		let inCall = false;
+		const notWanted = {
+			activity: {inCall: false, liveSharing: false},
+			settings: {masterRouted: true, fixedInputError: null, audioShare: {enabled: false}},
+		};
+		const wanted = {...notWanted, activity: {inCall: true, liveSharing: false}};
+		bridgeMock.startStudioPcmBridge.mockReset();
+		bridgeMock.startStudioPcmBridge.mockResolvedValue({
+			stop: async () => undefined,
+			voiceSend: 'master',
+			publishMaster: true,
+			firstMasterPcm: Promise.resolve(false),
+			lastMasterPcmAtMs: () => 0,
+			setSendActive: async () => undefined,
+			updateSettings: async () => undefined,
+			masterPublished: () => false,
+		});
+		(globalThis as Record<string, unknown>).window = {
+			fluxerStudio: {
+				updateActivity: async () => {
+					activityReports += 1;
+					return {};
+				},
+			},
+			fluxerStudioPcm: {
+				getState: async () => {
+					getStateCalls += 1;
+					return inCall ? wanted : notWanted;
+				},
+				// No state push ever arrives: the lost-broadcast latch.
+				onState: () => () => undefined,
+			},
+		};
+		try {
+			notifyStudioRoomConnected({} as never);
+			await vi.advanceTimersByTimeAsync(0);
+			// Joined but activity not applied: named bridge-not-wanted,
+			// no bridge, no publication.
+			expect(getStudioVoiceSendState()).toMatchObject({mode: 'unavailable', reason: 'bridge-not-wanted'});
+			expect(bridgeMock.startStudioPcmBridge).not.toHaveBeenCalled();
+			const afterJoin = getStudioVoiceHopCounters();
+			expect(afterJoin.joinAttempts).toBe(before.joinAttempts + 1);
+			expect(afterJoin.bridgeWantedFalse).toBeGreaterThan(before.bridgeWantedFalse);
+			// Main applies inCall late; only the 1 s self-recovery
+			// timer (activity retry + getState refetch) can see it.
+			inCall = true;
+			await vi.advanceTimersByTimeAsync(1_000);
+			expect(activityReports).toBeGreaterThanOrEqual(2);
+			expect(getStateCalls).toBeGreaterThanOrEqual(2);
+			expect(bridgeMock.startStudioPcmBridge).toHaveBeenCalledTimes(1);
+			const after = getStudioVoiceHopCounters();
+			expect(after.activityAckAttempts).toBeGreaterThan(before.activityAckAttempts);
+			expect(after.activityAckSuccesses).toBeGreaterThan(before.activityAckSuccesses);
+			expect(after.activityAckRetries).toBeGreaterThan(before.activityAckRetries);
+			expect(after.selfRecoveryTicks).toBeGreaterThan(before.selfRecoveryTicks);
+			expect(after.getStateRefetches).toBeGreaterThan(before.getStateRefetches);
+			expect(after.bridgeStarts).toBe(before.bridgeStarts + 1);
+			expect(after.bridgeStartSuccesses).toBe(before.bridgeStartSuccesses + 1);
+			expect(getStudioVoiceSendState().hopCounters?.bridgeStarts).toBe(after.bridgeStarts);
+		} finally {
+			notifyStudioRoomDisconnected();
+			delete (globalThis as Record<string, unknown>).window;
+			vi.useRealTimers();
 		}
 	});
 });
