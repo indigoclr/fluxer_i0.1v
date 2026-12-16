@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import {STEREO_BUS_DISPLAY_NAME} from '@fluxer/desktop_ipc/src/DesktopLabels';
+import {
+	BUILTIN_PLUGIN_DISPLAY_NAMES,
+	STEREO_BUS_DISPLAY_NAME,
+} from '@fluxer/desktop_ipc/src/DesktopLabels';
 import NativePermission from '@app/features/permissions/system/state/NativePermission';
 import {isDesktop} from '@app/features/ui/utils/NativeUtils';
 import type {SearchableSettingDescriptor} from '@app/features/user/components/settings_utils/search_index/SearchIndexTypes';
@@ -55,7 +58,7 @@ export const studioIndex: Array<SearchableSettingDescriptor> = [
 		'studio-chain-bypass',
 		'studio-mixer',
 		'インサートチェーン全体バイパス',
-		['バイパス', 'bypass', '内蔵プラグイン', 'EQ', 'コンプ', 'リミッター', 'ゲート'],
+		['バイパス', 'bypass', ...Object.values(BUILTIN_PLUGIN_DISPLAY_NAMES), 'EQ', 'コンプ', 'リミッター', 'ゲート'],
 		'固定トラックのインサートチェーン全体バイパス。',
 	),
 	studioItem(
@@ -98,7 +101,7 @@ export const studioIndex: Array<SearchableSettingDescriptor> = [
 		'studio-vst3',
 		'プラグインポップアップを常に手前に表示',
 		['常に手前', 'always on top', 'ポップアップ', 'エディタ', 'プラグイン'],
-		'内蔵／VST3エディタの前面表示。位置はスロット毎に保存。',
+		'プラグインエディタの前面表示。位置はスロット毎に保存。',
 	),
 	studioItem(
 		'studio-blacklist-clear',
@@ -130,6 +133,13 @@ export const studioIndex: Array<SearchableSettingDescriptor> = [
 		// Wayland: drag-region cannot start (portal owns source
 		// selection); do not offer it in search either.
 		() => !NativePermission.isLinuxWaylandDesktop,
+	),
+	studioItem(
+		'studio-bridge-diagnostics',
+		'studio-bridge-diagnostics',
+		'音声ブリッジ診断',
+		['診断', 'diagnostics', 'ブリッジ', 'bridge', 'reconcile', 'probe', 'publish', 'gate', '証明', '分離証明', '滞留', '期限満了', '世代破棄'],
+		'reconcile滞留・probe・publish・gate開放証明・分離証明の実カウンタ（1秒更新）。',
 	),
 	studioItem(
 		'studio-quality-lock-heavy',
