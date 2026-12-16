@@ -4,6 +4,7 @@ import {useBottomSheetBackHandler} from '@app/features/app/hooks/useBottomSheetB
 import {CLOSE_DESCRIPTOR} from '@app/features/i18n/utils/CommonMessageDescriptors';
 import {useAccountTransitionDismissal} from '@app/features/platform/hooks/useAccountTransitionDismissal';
 import {clamp} from '@app/features/ui/components/slider/SliderMath';
+import {useDocumentScrollLock} from '@app/features/ui/overlay/DocumentScrollLock';
 import {resolvePortalHost, usePortalHost} from '@app/features/ui/overlay/PortalHostContext';
 import styles from '@app/features/ui/sheet/Sheet.module.css';
 import OverlayStack from '@app/features/ui/state/OverlayStack';
@@ -98,17 +99,6 @@ const surfaceClassMap: Record<Surface, string> = {
 	tertiary: styles.surfaceTertiary,
 };
 const useIsomorphicLayoutEffect = typeof window === 'undefined' ? useEffect : useLayoutEffect;
-
-let scrollLockCount = 0;
-let scrollLockState: {
-	bodyOverflow: string;
-	bodyPosition: string;
-	bodyTop: string;
-	bodyWidth: string;
-	documentOverflow: string;
-	documentOverscrollBehavior: string;
-	scrollY: number;
-} | null = null;
 
 function getViewportHeight(): number {
 	if (typeof window === 'undefined') return 0;
@@ -222,47 +212,6 @@ function shouldIgnoreDragStart(target: EventTarget | null): boolean {
 
 function isEventTargetInsideContainer(target: EventTarget | null, container: HTMLElement): boolean {
 	return target instanceof Node && container.contains(target);
-}
-
-function lockDocumentScroll(): () => void {
-	if (typeof document === 'undefined') {
-		return () => undefined;
-	}
-	scrollLockCount += 1;
-	if (scrollLockCount === 1) {
-		const body = document.body;
-		const documentElement = document.documentElement;
-		scrollLockState = {
-			bodyOverflow: body.style.overflow,
-			bodyPosition: body.style.position,
-			bodyTop: body.style.top,
-			bodyWidth: body.style.width,
-			documentOverflow: documentElement.style.overflow,
-			documentOverscrollBehavior: documentElement.style.overscrollBehavior,
-			scrollY: window.scrollY,
-		};
-		body.style.overflow = 'hidden';
-		body.style.position = 'fixed';
-		body.style.top = `-${scrollLockState.scrollY}px`;
-		body.style.width = '100%';
-		documentElement.style.overflow = 'hidden';
-		documentElement.style.overscrollBehavior = 'none';
-	}
-	return () => {
-		scrollLockCount = Math.max(0, scrollLockCount - 1);
-		if (scrollLockCount !== 0 || !scrollLockState) return;
-		const body = document.body;
-		const documentElement = document.documentElement;
-		const previousScrollY = scrollLockState.scrollY;
-		body.style.overflow = scrollLockState.bodyOverflow;
-		body.style.position = scrollLockState.bodyPosition;
-		body.style.top = scrollLockState.bodyTop;
-		body.style.width = scrollLockState.bodyWidth;
-		documentElement.style.overflow = scrollLockState.documentOverflow;
-		documentElement.style.overscrollBehavior = scrollLockState.documentOverscrollBehavior;
-		scrollLockState = null;
-		window.scrollTo(0, previousScrollY);
-	};
 }
 
 function cleanupModalEffect(rootId: string | undefined): void {
@@ -639,10 +588,10 @@ const RootComponent: React.FC<RootProps> = ({
 			setAcquiredZIndex(null);
 		};
 	}, [isMounted]);
-	useEffect(() => {
-		if (!isMounted) return undefined;
-		return lockDocumentScroll();
-	}, [isMounted]);
+	// Pinned hold on the single DocumentScrollLock owner: closing this
+	// sheet above a still-open modal unpins the body but must not
+	// restore the pre-sheet styles over that modal's lock.
+	useDocumentScrollLock(isMounted, sheetPortalHost?.ownerDocument ?? document, {pinBody: true});
 	useAccountTransitionDismissal(isOpen, onClose);
 	useEffect(() => {
 		if (!isOpen) return undefined;
