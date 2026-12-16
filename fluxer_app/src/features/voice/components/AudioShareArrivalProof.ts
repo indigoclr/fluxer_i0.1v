@@ -1,28 +1,41 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 /**
- * Peer-side arrival proof for the audio-only share card.
+ * Peer-side arrival proof for the audio-share card.
  *
- * The share reaches a peer in three hops, and a missing card
+ * The share reaches a peer in four hops, and a missing card
  * can break at any of them: the live ScreenShareAudio
- * publication is observed (published), the placeholder tile
- * renders (tileRendered), and watching subscribes the audio
- * track (subscribed). Each hop is counted once per share
- * episode (participant identity + trackSid) so re-renders and
- * memo recomputes never inflate the proof, and an ended share
+ * publication is observed (audioPublished), the black
+ * placeholder ScreenShare video publication is observed
+ * (videoPublished — the publication peers require before
+ * they present/watch a stream at all), the tile renders
+ * (tileRendered), and watching subscribes the audio track
+ * (subscribed). Each hop is counted once per share episode
+ * (participant identity + trackSid) so re-renders and memo
+ * recomputes never inflate the proof, and an ended share
  * clears its episode so a later share counts again. A hop
- * that stays at zero while an earlier hop advanced names the
- * broken stage on a real device instead of guessing.
+ * that stays at zero while an earlier hop advanced names
+ * the broken stage on a real device instead of guessing:
+ * audioPublished without videoPublished means the sender
+ * never published (or the peer never received) the black
+ * placeholder video.
  */
 export interface AudioShareArrivalCounters {
-	published: number;
+	videoPublished: number;
+	audioPublished: number;
 	subscribed: number;
 	tileRendered: number;
 }
 
-const counters: AudioShareArrivalCounters = {published: 0, subscribed: 0, tileRendered: 0};
+const counters: AudioShareArrivalCounters = {
+	videoPublished: 0,
+	audioPublished: 0,
+	subscribed: 0,
+	tileRendered: 0,
+};
 const countedEpisodes: Record<keyof AudioShareArrivalCounters, Set<string>> = {
-	published: new Set(),
+	videoPublished: new Set(),
+	audioPublished: new Set(),
 	subscribed: new Set(),
 	tileRendered: new Set(),
 };
@@ -40,10 +53,17 @@ function note(hop: keyof AudioShareArrivalCounters, identity: string, trackSid?:
 	return true;
 }
 
-/** Peer observed a live audio-share publication. Returns true
- * only for the first observation of this share episode. */
-export function noteAudioSharePublished(identity: string, trackSid?: string | null): boolean {
-	return note('published', identity, trackSid);
+/** Peer observed the live black placeholder ScreenShare
+ * video publication. Returns true only for the first
+ * observation of this share episode. */
+export function noteAudioShareVideoPublished(identity: string, trackSid?: string | null): boolean {
+	return note('videoPublished', identity, trackSid);
+}
+
+/** Peer observed a live audio-share publication. Returns
+ * true only for the first observation of this episode. */
+export function noteAudioShareAudioPublished(identity: string, trackSid?: string | null): boolean {
+	return note('audioPublished', identity, trackSid);
 }
 
 /** Peer subscribed the audio-share track (watching, track live). */
@@ -51,7 +71,7 @@ export function noteAudioShareSubscribed(identity: string, trackSid?: string | n
 	return note('subscribed', identity, trackSid);
 }
 
-/** Peer rendered the placeholder screen-share tile. */
+/** Peer rendered the audio-share screen-share tile. */
 export function noteAudioShareTileRendered(identity: string, trackSid?: string | null): boolean {
 	return note('tileRendered', identity, trackSid);
 }
@@ -73,7 +93,8 @@ export function getAudioShareArrivalCounters(): AudioShareArrivalCounters {
 }
 
 export function resetAudioShareArrivalProofForTest(): void {
-	counters.published = 0;
+	counters.videoPublished = 0;
+	counters.audioPublished = 0;
 	counters.subscribed = 0;
 	counters.tileRendered = 0;
 	for (const hop of Object.keys(countedEpisodes) as Array<keyof AudioShareArrivalCounters>) {
