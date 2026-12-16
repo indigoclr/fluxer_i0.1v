@@ -22,12 +22,24 @@ import {configure} from 'mobx';
 
 const logger = new Logger('index');
 
+// Startup-stage records for the desktop startup proof: in proof mode
+// the main process forwards the renderer console into its log, so the
+// last stage reached names where a renderer that never confirms its
+// launch stopped (storage, runApp, mount, preload absence). Outside
+// proof mode these are ordinary console lines. Confirm semantics are
+// unchanged: confirmLaunch still fires only after runApp resolves.
+function startupStage(stage: string): void {
+	console.info(`[startup-stage] ${stage}`);
+}
+
 function loadAppBootstrap() {
 	return loadLazyModule(() => import(/* webpackChunkName: "app-bootstrap" */ '@app/app/AppBootstrap'));
 }
 
 async function bootstrap(): Promise<void> {
+	startupStage('entry');
 	await whenBootFrameSettled();
+	startupStage('boot-frame-settled');
 	captureAccountHandoffFromLocation();
 	captureCustomCssOffFromLocation();
 	installBrowserStorageAccessProtection();
@@ -41,26 +53,42 @@ async function bootstrap(): Promise<void> {
 	const passkeyBridgeSide =
 		window.location.pathname === PASSKEY_BRIDGE_PATH ? await loadDocumentDomainMigrationSide() : null;
 	if (passkeyBridgeSide !== null) {
+		startupStage('passkey-bridge');
 		const {runPasskeyBridge} = await loadAppBootstrap();
 		await runPasskeyBridge(passkeyBridgeSide);
 		return;
 	}
 	if (await runDomainMigrationPreMount()) {
+		startupStage('domain-migration-pre-mount-returned');
 		return;
 	}
+	startupStage('domain-migration-done');
+	startupStage('storage-start');
 	const [storageBootstrap, {runApp}] = await Promise.all([startAppStorage(), loadAppBootstrap()]);
+	startupStage('storage-done');
+	startupStage('runApp-start');
 	await runApp(storageBootstrap);
+	startupStage('runApp-done');
 	confirmDesktopLaunch();
 }
 
 function confirmDesktopLaunch(): void {
 	const confirmLaunch = globalThis.window?.electron?.desktopModules?.confirmLaunch;
 	if (confirmLaunch == null) {
+		// Distinguish preload absence from a stopped bootstrap: this
+		// stage only prints when runApp already resolved.
+		startupStage('confirm-preload-absent');
 		return;
 	}
-	confirmLaunch().catch((error: unknown) => {
-		logger.warn('Failed to confirm the desktop launch:', error);
-	});
+	startupStage('confirm-call');
+	confirmLaunch()
+		.then(() => {
+			startupStage('confirm-resolved');
+		})
+		.catch((error: unknown) => {
+			startupStage(`confirm-rejected: ${error instanceof Error ? error.message : String(error)}`);
+			logger.warn('Failed to confirm the desktop launch:', error);
+		});
 }
 
 async function showBootstrapError(error: unknown): Promise<void> {
@@ -83,6 +111,7 @@ function showPlainBootstrapError(): void {
 }
 
 bootstrap().catch((error: unknown) => {
+	startupStage(`bootstrap-error: ${error instanceof Error ? error.message : String(error)}`);
 	showBootstrapError(error).catch((renderError: unknown) => {
 		logger.error('Failed to bootstrap app:', error);
 		logger.error('Failed to show the bootstrap error screen:', renderError);
