@@ -280,12 +280,29 @@ Busインサート入り）での表示／無音／二重化確認も必須。�
 
 ### 現在の状態（2026-12-16）
 
-- **現行HEADの正はこの1行だけである: 対象HEAD `2a45a5f4` に対する
+- **現行HEADの正はこの1行だけである: 対象HEAD `1de7f988` に対する
   未コミット修正まで。Windows最新ビルド2026.1216.40（x64、
   337,683,793 bytes、HEAD `7bc707de`）成功、Linux最新ビルド
   2026.1216.40（332,986,507 bytes、HEAD `09e6eea1`）成功・CIスモーク証明通過、
   Windows共通影響・監査中高修正は未ビルド、実機全門未了。本文書の他の
   HEAD記載は履歴・監査対象であり現行HEADではない。**
+
+- Windows CI失敗修正（対象HEAD `1de7f988` に対する未コミット修正、
+  未ビルド・実機未検証）: Windows 2026.1216.47は両archとも
+  Build unpacked appで、shell import閉包証明が
+  `dist/engine/AccountEngine.cjs` の `node:assert` importを
+  app.asar node_modulesに無い外部依存として拒否して失敗した。
+  原因は `module.builtinModules` が大半のbuiltinを裸表記
+  （`assert`、`fs/promises`）で列挙し `node:` 形式を含まないため、
+  `node:` 接頭辞付きspecifierがbuiltin判定を外れること。
+  shell import閉包証明は、`node:` 接頭辞付きは接頭辞あり・なし
+  どちらの表記が `builtinModules` にあってもbuiltinとし
+  （`node:sqlite` 等の接頭辞必須builtin含む）、裸specifierは
+  裸表記で列挙された場合だけbuiltinとすること
+  （`fs/not-a-builtin`、`node:not-a-builtin`、裸の `test` は
+  従来どおり欠落外部依存として拒否し、証明を弱めない）。
+  実機全門未了で、テスト緑を実機保証と書かない。HEAD表記は
+  §0.5「現在の状態」冒頭の1行を正とする。
 
 - Windows CI失敗修正（対象HEAD `2a45a5f4` に対する未コミット修正、
   未ビルド・実機未検証）: Windows 2026.1216.46は両archとも
