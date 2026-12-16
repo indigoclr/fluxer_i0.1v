@@ -1920,6 +1920,40 @@ function rendererSourceShaProblem(build, expectedSourceSha) {
 }
 
 /**
+ * Untransformed lingui macro guard: @lingui/core/macro is a
+ * compile-time transform; when the SWC plugin does not run
+ * (observed on the windows-11-arm CI runner, 2026.1216.69:
+ * every other proof passed and the renderer then rejected at
+ * import with the macro runtime error), the bundle carries the
+ * macro stub, whose only job is throwing "being executed
+ * outside the context of compilation" on first evaluation.
+ * That stub text in a shipped .js file is therefore proof the
+ * macro transform was missing for that build, however
+ * internally consistent module-map.json is. Source maps are
+ * excluded: sourcesContent legitimately quotes macro imports.
+ * Returns a problem string or null.
+ */
+const UNTRANSFORMED_MACRO_MARKERS = Object.freeze([
+	'being executed outside the context of compilation',
+	'@lingui/core/macro',
+]);
+function untransformedMacroProblem(relative, content) {
+	if (!relative.toLowerCase().endsWith('.js')) return null;
+	const text = content.toString('utf8');
+	for (const marker of UNTRANSFORMED_MACRO_MARKERS) {
+		if (text.includes(marker)) {
+			return (
+				`RendererUntransformedMacroError: ${relative} carries ${JSON.stringify(marker)}, ` +
+				'the untransformed @lingui/core/macro runtime stub; the lingui SWC macro transform ' +
+				'did not run for this build, so the renderer would reject at import. ' +
+				'Rebuild the renderer where the macro transform runs (shared x64 renderer) instead of shipping it.'
+			);
+		}
+	}
+	return null;
+}
+
+/**
  * The version anchor must be a plain version token: whitespace,
  * path separators and control characters can never equal a
  * stamped renderer version and would smuggle a path into
@@ -2054,6 +2088,10 @@ export function verifyRendererDist(
 					]);
 				}
 				const content = fs.readFileSync(entryPath);
+				const macroProblem = untransformedMacroProblem(relative, content);
+				if (macroProblem != null) {
+					throw new RendererNotDesktopError(rendererDir, macroProblem);
+				}
 				const hash = sha256Hex(content);
 				fileHashes.set(relative, hash);
 				fileSizes.set(relative, content.length);
