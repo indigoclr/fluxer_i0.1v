@@ -273,4 +273,21 @@ describe('chunk bisection diagnostic (2026.1216.65)', () => {
 		expect(markers).toEqual(['rest-transport-init-start', 'rest-transport-init-end']);
 		expect(initSource).toContain('Diagnostic only, never a shipped fix');
 	});
+
+	it('bisects initialization into constants/Set and msg/Logger halves (2026.1216.67)', () => {
+		// .67: init-start never printed; stop follows initialization
+		// half. Constants/Sets stay in RestTransportInit, msg/Logger
+		// move to RestTransportInitMsg, each own chunk with markers.
+		const rspackSource = readFileSync(new URL('../../rspack.config.mjs', import.meta.url), 'utf8');
+		expect(rspackSource).toContain('restTransportInitMsgBisect');
+		const msgSource = readFileSync(
+			new URL('../features/platform/transport/RestTransportInitMsg.ts', import.meta.url),
+			'utf8',
+		);
+		const markers = [...msgSource.matchAll(/\[startup-stage\] (rest-transport-[a-z-]+)/g)].map(
+			(match) => match[1],
+		);
+		expect(markers).toEqual(['rest-transport-init-msg-start', 'rest-transport-init-msg-end']);
+		expect(msgSource).toContain('Diagnostic only, never a shipped fix');
+	});
 });
