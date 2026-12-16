@@ -123,9 +123,134 @@ pub struct GraphOutput {
     pub suppressed_routes: usize,
 }
 
+/// Live state the graph plan cannot see, supplied by the
+/// caller for the effective would-sound judgment: whether the
+/// source capture is actually running (started, not stalled),
+/// and whether the source / Bus insert chain is silenced by a
+/// fault or loading slot (process_chain zeroes the track).
+/// Unknown external insert gain is read from the config: an
+/// enabled, non-bypassed VST3 slot's internal gain cannot be
+/// bounded from the profile, so a path carrying one is never
+/// judged inaudible from fader/route sums alone.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SourceSoundState {
+    pub capture_live: bool,
+    pub chain_silent: bool,
+    pub bus_chain_silent: bool,
+}
+
 impl MixerGraph {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Effective would-sound into Master for one source, judged
+    /// by the SAME plan evaluate() uses (minimal routes,
+    /// effective gains, solo gating, strip mute/inactive/fader/
+    /// preamp, Bus downstream route) plus the live state above
+    /// and the summed known path gain (preamp + built-in insert
+    /// gain + fader + route, Bus leg included). A path whose
+    /// summed known gain puts even a full-scale input at or
+    /// below the -70 dB audibility threshold cannot sound
+    /// audibly; a path with unknown external insert gain can,
+    /// unless its chain is fault/loading-silent. This is the
+    /// judgment that excludes an overlap-unproven additional
+    /// input BEFORE graph evaluation, so the exclusion and the
+    /// evaluation can never disagree about whether it sounds.
+    pub fn source_would_sound_into_master(
+        &mut self,
+        config: &EngineConfig,
+        inputs: &HashMap<String, Vec<f32>>,
+        source_id: &str,
+        state: SourceSoundState,
+    ) -> bool {
+        if !state.capture_live || state.chain_silent {
+            return false;
+        }
+        let plan = self.plan_for(config, inputs);
+        let source_strip = plan.strips.get(source_id).copied().unwrap_or_default();
+        if source_strip.muted
+            || source_strip.inactive
+            || source_strip.gain_db <= -60.0
+            || source_strip.preamp_percent <= 0.0
+        {
+            return false;
+        }
+        let preamp_db = |percent: f32| {
+            if percent > 0.0 {
+                20.0 * (percent.clamp(0.0, 398.0) / 100.0).log10()
+            } else {
+                f32::NEG_INFINITY
+            }
+        };
+        let source_gain_db = preamp_db(source_strip.preamp_percent)
+            + config.node_insert_gain_db(source_id)
+            + source_strip.gain_db;
+        let source_unknown_gain = config.node_has_enabled_external(source_id);
+        for (index, route) in plan.routes.iter().enumerate() {
+            if route.from_id != source_id || plan.solo_gated[index] {
+                continue;
+            }
+            let Some(route_gain_db) = plan.gains.get(index).copied().flatten() else {
+                continue;
+            };
+            if route_gain_db <= -60.0 {
+                continue;
+            }
+            match route.destination() {
+                "master" => {
+                    if source_unknown_gain || source_gain_db + route_gain_db > -70.0 {
+                        return true;
+                    }
+                }
+                "local-monitor" => {}
+                _ => {
+                    // Bus leg: the Bus chain, strip and its
+                    // Master route are all part of the path.
+                    if state.bus_chain_silent {
+                        continue;
+                    }
+                    let Some(bus_strip) = plan.strips.get(&route.to_id).copied() else {
+                        continue;
+                    };
+                    if bus_strip.muted
+                        || bus_strip.inactive
+                        || bus_strip.gain_db <= -60.0
+                        || bus_strip.preamp_percent <= 0.0
+                    {
+                        continue;
+                    }
+                    let bus_gain_db = preamp_db(bus_strip.preamp_percent)
+                        + config.node_insert_gain_db(&route.to_id)
+                        + bus_strip.gain_db;
+                    let unknown_gain =
+                        source_unknown_gain || config.node_has_enabled_external(&route.to_id);
+                    for (next_index, next) in plan.routes.iter().enumerate() {
+                        if next.from_id != route.to_id
+                            || next.destination() != "master"
+                            || plan.solo_gated[next_index]
+                        {
+                            continue;
+                        }
+                        let Some(next_gain_db) =
+                            plan.gains.get(next_index).copied().flatten()
+                        else {
+                            continue;
+                        };
+                        if next_gain_db <= -60.0 {
+                            continue;
+                        }
+                        if unknown_gain
+                            || source_gain_db + route_gain_db + bus_gain_db + next_gain_db
+                                > -70.0
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
     }
 
     /// Evaluate one block. `inputs` maps source id -> stereo block
@@ -509,21 +634,88 @@ impl MixerGraph {
             // suppression claim carries signal proof, and only
             // count routes that otherwise would have sounded.
             if suppress_source_ids.iter().any(|id| id == &route.from_id) {
-                if gain_db.is_some_and(|gain| gain > -60.0) && !plan.solo_gated[index] {
+                // Count only routes that otherwise would have
+                // sounded into Bus/Master this block: enabled
+                // gain, not solo-gated, source strip not
+                // muted/inactive (its tap is zeroed), destination
+                // node not muted/inactive, and not a Monitor
+                // switch route (carries no signal). Counting a
+                // muted/OFF route would claim audible suppression
+                // proof for a path that could not sound.
+                let source_strip = plan.strips.get(&route.from_id).copied().unwrap_or_default();
+                let destination_strip = plan.strips.get(&route.to_id).copied();
+                // Downstream audibility: a route into the Bus
+                // only doubles the direct track if the Bus
+                // itself audibly reaches Master (unmuted, fader
+                // up, an audible Bus->Master route not
+                // solo-gated). Counting a Bus-only path claimed
+                // signal proof for signal that could never reach
+                // the send. The downstream factor (Bus fader x
+                // Bus->Master gain) scales the would-be Master
+                // peak so the reported peak is the Master
+                // contribution, not the Bus input.
+                let downstream_factor: Option<f32> = if route.destination() == "master" {
+                    Some(1.0)
+                } else if route.destination() == "local-monitor" {
+                    None
+                } else {
+                    destination_strip.and_then(|strip| {
+                        if strip.muted
+                            || strip.inactive
+                            || strip.gain_db <= -60.0
+                            || strip.preamp_percent <= 0.0
+                        {
+                            return None;
+                        }
+                        plan.routes
+                            .iter()
+                            .enumerate()
+                            .filter(|(next_index, next)| {
+                                next.from_id == route.to_id
+                                    && next.destination() == "master"
+                                    && !plan.solo_gated[*next_index]
+                                    && plan
+                                        .gains
+                                        .get(*next_index)
+                                        .copied()
+                                        .flatten()
+                                        .is_some_and(|gain| gain > -60.0)
+                            })
+                            .map(|(next_index, _)| {
+                                fader_gain_db(strip.gain_db) * plan.linear_gains[next_index]
+                            })
+                            .fold(None, |best: Option<f32>, factor| {
+                                Some(best.map_or(factor, |current| current.max(factor)))
+                            })
+                    })
+                };
+                let would_sound = gain_db.is_some_and(|gain| gain > -60.0)
+                    && !plan.solo_gated[index]
+                    && !source_strip.muted
+                    && !source_strip.inactive
+                    && source_strip.gain_db > -60.0
+                    && source_strip.preamp_percent > 0.0
+                    && downstream_factor.is_some();
+                if would_sound {
                     let tap = if plan.is_cycle_leg[index] {
                         prev_post.get(&route.from_id)
                     } else {
                         post_taps.get(&route.from_id)
                     };
                     if let Some(tap) = tap {
+                        // Exact would-be contribution peak: route
+                        // pan matrix and gain applied, as
+                        // add_scaled would have summed it.
+                        let matrix = plan.matrices[index];
                         let peak = tap
-                            .iter()
-                            .map(|sample| {
-                                if sample.is_finite() {
-                                    sample.abs() * plan.linear_gains[index]
-                                } else {
-                                    0.0
-                                }
+                            .chunks_exact(2)
+                            .map(|frame| {
+                                let left = if frame[0].is_finite() { frame[0] } else { 0.0 };
+                                let right = if frame[1].is_finite() { frame[1] } else { 0.0 };
+                                let (out_left, out_right) = matrix.apply(left, right);
+                                out_left.abs().max(out_right.abs())
+                                    * plan.linear_gains[index]
+                                    * downstream_factor.unwrap_or(0.0)
                             })
                             .fold(0.0f32, f32::max);
                         suppressed.0 = suppressed.0.max(peak);
@@ -1226,6 +1418,7 @@ mod tests {
             "buses": [{"id":"live-bus","gainDb":0}],
             "routes": [
                 {"id":"main","fromId":"input-1","toId":"live-bus","enabled":true,"gainDb":0,"mainOutput":true},
+                {"id":"bus-out","fromId":"live-bus","toId":"master-in","enabled":true,"gainDb":0,"mainOutput":true},
                 {"id":"d2","fromId":"input-2","toId":"master-in","enabled":true,"gainDb":0,"mainOutput":true}
             ]
         }));
@@ -1248,6 +1441,21 @@ mod tests {
         assert!((out.master[0] - 0.75).abs() < 1e-6, "{}", out.master[0]);
         assert_eq!(out.suppressed_routes, 0);
         assert_eq!(out.suppressed_peak, 0.0);
+        // Muted suppressed source: the route could not have
+        // sounded, so it is not counted as suppression proof.
+        let muted_cfg = config(json!({
+            "sources": [
+                {"id":"input-1","kind":"mixer-input","inputKind":"asio-loopback","deviceId":"{if-1}"}
+            ],
+            "strips": [{"sourceId":"input-1","muted":true}],
+            "buses": [{"id":"live-bus","gainDb":0}],
+            "routes": [
+                {"id":"main","fromId":"input-1","toId":"live-bus","enabled":true,"gainDb":0,"mainOutput":true}
+            ]
+        }));
+        graph.evaluate_into(&muted_cfg, &inputs, &["voice-mic"], &["input-1".to_string()], &mut out);
+        assert_eq!(out.suppressed_routes, 0, "muted route must not count as would-have-sounded");
+        assert_eq!(out.suppressed_peak, 0.0);
         // Silent suppressed source: structural suppression
         // only -- routes counted, peak honestly zero.
         let silent_inputs = HashMap::from([
@@ -1257,6 +1465,132 @@ mod tests {
         graph.evaluate_into(&cfg, &silent_inputs, &["voice-mic"], &["input-1".to_string()], &mut out);
         assert!(out.suppressed_routes >= 1);
         assert_eq!(out.suppressed_peak, 0.0);
+        // Bus muted downstream: the excluded signal could
+        // never reach Master, so it is not counted as
+        // suppression proof (routes/peak stay 0) even though
+        // the source is audible into the Bus.
+        let bus_only_cfg = config(json!({
+            "sources": [
+                {"id":"input-1","kind":"mixer-input","inputKind":"asio-loopback","deviceId":"{if-1}"}
+            ],
+            "buses": [{"id":"live-bus","gainDb":0,"muted":true}],
+            "routes": [
+                {"id":"main","fromId":"input-1","toId":"live-bus","enabled":true,"gainDb":0,"mainOutput":true}
+            ]
+        }));
+        graph.evaluate_into(&bus_only_cfg, &inputs, &["voice-mic"], &["input-1".to_string()], &mut out);
+        assert_eq!(out.suppressed_routes, 0, "muted-bus path must not count as would-have-sounded into Master");
+        assert_eq!(out.suppressed_peak, 0.0);
+    }
+
+    #[test]
+    fn overlap_would_sound_uses_graph_plan_and_exclusion_stops_master() {
+        // Cross-category additional input (capture pair) routed
+        // to Master while a direct track sounds: the effective
+        // would-sound judgment (graph plan: solo, Bus
+        // downstream, summed gain; live capture; chain
+        // fault/loading) decides the pre-evaluation exclusion.
+        let profile = |extra: serde_json::Value| {
+            let mut base = json!({
+                "sources": [{"id":"input-1","kind":"mixer-input","inputKind":"asio-loopback","inputGroup":"capture","deviceId":"{if-1}"}],
+                "strips": [{"sourceId":"input-1","gainDb":0,"preampPercent":100}],
+                "routes": [
+                    {"id":"main","fromId":"input-1","toId":"master-in","enabled":true,"gainDb":0,"mainOutput":true}
+                ]
+            });
+            if let (Some(base_obj), Some(extra_obj)) = (base.as_object_mut(), extra.as_object()) {
+                for (key, value) in extra_obj {
+                    base_obj.insert(key.clone(), value.clone());
+                }
+            }
+            config(base)
+        };
+        let inputs = HashMap::from([
+            ("voice-mic".to_string(), block(0.5)),
+            ("input-1".to_string(), block(0.25)),
+        ]);
+        let live = SourceSoundState {capture_live: true, chain_silent: false, bus_chain_silent: false};
+        let mut graph = MixerGraph::new();
+        let cfg = profile(json!({}));
+        assert!(graph.source_would_sound_into_master(&cfg, &inputs, "input-1", live));
+        // Excluded before evaluation: additional signal does
+        // not enter Master; released (separation proven), the
+        // same signal returns.
+        let mut out = GraphOutput::default();
+        graph.evaluate_into(&cfg, &inputs, &["voice-mic"], &["input-1".to_string()], &mut out);
+        assert!((out.master[0] - 0.5).abs() < 1e-6, "{}", out.master[0]);
+        graph.evaluate_into(&cfg, &inputs, &["voice-mic"], &[], &mut out);
+        assert!((out.master[0] - 0.75).abs() < 1e-6, "{}", out.master[0]);
+        // Capture not actually running / chain fault-loading
+        // silent: not would-sound (residual is zeroed by the
+        // caller, fault chain zeroes the track).
+        assert!(!graph.source_would_sound_into_master(
+            &cfg, &inputs, "input-1",
+            SourceSoundState {capture_live: false, ..live},
+        ));
+        assert!(!graph.source_would_sound_into_master(
+            &cfg, &inputs, "input-1",
+            SourceSoundState {chain_silent: true, ..live},
+        ));
+        // Solo on the fixed track gates the additional route
+        // in the same plan evaluation uses.
+        let solo_cfg = profile(json!({
+            "strips": [
+                {"sourceId":"voice-mic","gainDb":0,"preampPercent":100,"solo":true},
+                {"sourceId":"input-1","gainDb":0,"preampPercent":100}
+            ],
+            "routes": [
+                {"id":"fixed","fromId":"voice-mic","toId":"master-in","enabled":true,"gainDb":0,"mainOutput":true},
+                {"id":"main","fromId":"input-1","toId":"master-in","enabled":true,"gainDb":0,"mainOutput":true}
+            ]
+        }));
+        assert!(!graph.source_would_sound_into_master(&solo_cfg, &inputs, "input-1", live));
+        // Summed known gain at/below -70 dB cannot sound
+        // audibly even at full scale...
+        let quiet_cfg = profile(json!({
+            "strips": [{"sourceId":"input-1","gainDb":-59,"preampPercent":10}],
+            "routes": [
+                {"id":"main","fromId":"input-1","toId":"master-in","enabled":true,"gainDb":0,"mainOutput":true}
+            ]
+        }));
+        assert!(!graph.source_would_sound_into_master(&quiet_cfg, &inputs, "input-1", live));
+        // ...but iLIMIT +48 on the chain brings it back...
+        let boosted_cfg = profile(json!({
+            "strips": [{"sourceId":"input-1","gainDb":-59,"preampPercent":10,"inserts":[
+                {"id":"lim","name":"iLIMIT","path":"","classId":null,"enabled":true,"bypassed":false,
+                 "builtinKind":"gain","builtinParams":{"gainDb":48}}
+            ]}],
+            "routes": [
+                {"id":"main","fromId":"input-1","toId":"master-in","enabled":true,"gainDb":0,"mainOutput":true}
+            ]
+        }));
+        assert!(graph.source_would_sound_into_master(&boosted_cfg, &inputs, "input-1", live));
+        // ...and unknown external insert gain is never judged
+        // inaudible from the known sum alone.
+        let external_cfg = profile(json!({
+            "strips": [{"sourceId":"input-1","gainDb":-59,"preampPercent":10,"inserts":[
+                {"id":"ext","name":"Boost","path":"C:/boost.vst3","classId":"AA","enabled":true,"bypassed":false}
+            ]}],
+            "routes": [
+                {"id":"main","fromId":"input-1","toId":"master-in","enabled":true,"gainDb":0,"mainOutput":true}
+            ]
+        }));
+        assert!(graph.source_would_sound_into_master(&external_cfg, &inputs, "input-1", live));
+        // Bus downstream muted / Bus chain silent: the Bus
+        // path cannot reach Master.
+        let bus_cfg = |muted: bool| profile(json!({
+            "buses": [{"id":"bus-1","gainDb":0,"preampPercent":100,"muted":muted}],
+            "routes": [
+                {"id":"main","fromId":"input-1","toId":"bus-1","enabled":true,"gainDb":0,"mainOutput":true},
+                {"id":"bus-out","fromId":"bus-1","toId":"master-in","enabled":true,"gainDb":0,"mainOutput":true}
+            ]
+        }));
+        assert!(graph.source_would_sound_into_master(&bus_cfg(false), &inputs, "input-1", live));
+        assert!(!graph.source_would_sound_into_master(&bus_cfg(true), &inputs, "input-1", live));
+        assert!(!graph.source_would_sound_into_master(
+            &bus_cfg(false), &inputs, "input-1",
+            SourceSoundState {bus_chain_silent: true, ..live},
+        ));
     }
 
     #[test]
