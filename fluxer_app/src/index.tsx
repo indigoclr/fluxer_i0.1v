@@ -23,6 +23,15 @@ import {runSequentialStartupImports} from '@app/app/StartupImportDiagnostics';
 // imports are already evaluated by then. The catch names an
 // import-graph rejection that would otherwise be silent before
 // indexMain's entry stage.
+//
+// 2026.1216.57 narrowed the synchronous block (heartbeat never
+// printed) to RuntimeConfigEffects evaluation, so its six direct
+// dependencies are loaded first, in RuntimeConfigEffects' own
+// static import order, as RuntimeConfigEffects/<name> steps. The
+// last import-start without import-done names the stopping
+// dependency; if all six finish and RuntimeConfigEffects itself
+// stops, the block is in its own module body. Keep both lists in
+// sync with indexMain and RuntimeConfigEffects respectively.
 console.info('[startup-stage] index-entry');
 void runSequentialStartupImports([
 	{name: 'ZodJitless', load: () => import(/* webpackMode: "eager" */ '@fluxer/schema/src/ZodJitless')},
@@ -34,6 +43,27 @@ void runSequentialStartupImports([
 				/* webpackMode: "eager" */ '@app/features/app/domain_migration/DomainMigrationPreMount'
 			),
 	},
+	{
+		name: 'RuntimeConfigEffects/InstanceSnapshotStore',
+		load: () => import(/* webpackMode: "eager" */ '@app/features/app/state/InstanceSnapshotStore'),
+	},
+	{
+		name: 'RuntimeConfigEffects/RuntimeConfig',
+		load: () => import(/* webpackMode: "eager" */ '@app/features/app/state/RuntimeConfig'),
+	},
+	{
+		name: 'RuntimeConfigEffects/RuntimeDocumentBranding',
+		load: () => import(/* webpackMode: "eager" */ '@app/features/app/state/RuntimeDocumentBranding'),
+	},
+	{
+		name: 'RuntimeConfigEffects/RestTransport',
+		load: () => import(/* webpackMode: "eager" */ '@app/features/platform/transport/RestTransport'),
+	},
+	{
+		name: 'RuntimeConfigEffects/NativeUtils',
+		load: () => import(/* webpackMode: "eager" */ '@app/features/ui/utils/NativeUtils'),
+	},
+	{name: 'RuntimeConfigEffects/mobx', load: () => import(/* webpackMode: "eager" */ 'mobx')},
 	{
 		name: 'RuntimeConfigEffects',
 		load: () => import(/* webpackMode: "eager" */ '@app/features/app/state/RuntimeConfigEffects'),
