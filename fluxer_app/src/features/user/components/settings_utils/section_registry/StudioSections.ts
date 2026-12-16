@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import {isDesktop} from '@app/features/ui/utils/NativeUtils';
+import {BUILTIN_PLUGIN_DISPLAY_NAMES} from '@fluxer/desktop_ipc/src/DesktopLabels';
 import {isStudioSettingsSectionVisible} from '@app/features/voice/studio/StudioSendPolicy';
 import type {SectionDefinition} from '@app/features/user/components/settings_utils/section_registry/SectionRegistryTypes';
 import type {MessageDescriptor} from '@lingui/core';
@@ -72,7 +73,7 @@ export const studioSections: ReadonlyArray<SectionDefinition> = [
 		'studio-vst3',
 		msg({message: 'プラグイン読み込み', comment: 'Studio settings section label.'}),
 		msg({message: 'スキャン・認可・ブラックリスト。', comment: 'Settings section description. One-line summary.'}),
-		['VST3', 'プラグイン', 'plugin', 'WaveShell', 'Waves', 'インサート', 'insert', 'EQ', 'コンプ', 'リミッター', 'ゲート', 'ゲイン', '内蔵', 'ブラックリスト', 'オーソライズ', '常に手前'],
+		['VST3', 'プラグイン', 'plugin', 'WaveShell', 'Waves', 'インサート', 'insert', 'EQ', 'コンプ', 'リミッター', 'ゲート', 'ゲイン', ...Object.values(BUILTIN_PLUGIN_DISPLAY_NAMES), 'ブラックリスト', 'オーソライズ', '常に手前'],
 	),
 	studioSection(
 		'studio-mixer',
@@ -103,5 +104,18 @@ export const studioSections: ReadonlyArray<SectionDefinition> = [
 		msg({message: '低スペック', comment: 'Studio settings section label.'}),
 		msg({message: '品質ティア・自動降格。', comment: 'Settings section description. One-line summary.'}),
 		['低スペック', 'low spec', '品質ティア', 'quality tier', '負荷', 'ティア固定', '演出オフ', '重い演出', '再検出', 'プリセット'],
+	),
+	// Bridge diagnostics are always visible (no gate): the
+	// reconcile/probe/publish/gate/separation-proof counters
+	// are the evidence needed exactly when a send path stalls,
+	// including before any mixer surface is wired. Without
+	// this registration + STUDIO_SECTION_ORDER entry the
+	// rendered section had no sidebar item, no search hit and
+	// no deep link, so it was undiscoverable in normal use.
+	studioSection(
+		'studio-bridge-diagnostics',
+		msg({message: '音声ブリッジ診断', comment: 'Studio settings section label.'}),
+		msg({message: 'reconcile滞留・probe・publish・gate開放証明・分離証明の実カウンタ（1秒更新）。', comment: 'Settings section description. One-line summary.'}),
+		['診断', 'diagnostics', 'ブリッジ', 'bridge', 'reconcile', 'probe', 'publish', 'gate', '証明', '分離証明', '滞留', '期限満了', '世代破棄', '音声共有停止'],
 	),
 ];
