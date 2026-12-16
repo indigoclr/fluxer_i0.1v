@@ -2,7 +2,10 @@
 
 import assert from 'node:assert/strict';
 import type {LivekitParticipantSnapshot} from '@app/features/voice/engine/VoiceParticipantStateMachine';
-import {isAudioShareTrackName} from '@app/features/voice/components/mixer/AudioShareOutput';
+import {
+	isAudioShareOnlyPublications,
+	type AudioSharePublicationLike,
+} from '@app/features/voice/components/mixer/AudioShareOutput';
 import {asVoiceConnectionQuality, VoiceTrackSource} from '@app/features/voice/engine/VoiceTrackSource';
 import {assertNonNullObject, assertString} from '@app/features/voice/engine/v2/VoiceEngineV2AppAdapterAssertions';
 import type {VoiceEngineV2Event} from '@fluxer/voice_engine_v2/src/protocol/events';
@@ -48,21 +51,15 @@ function isScreenShareAudioEnabled(participant: Participant): boolean {
 	return false;
 }
 
-/** Audio-only share presenting: share audio track, no video.
- * Display/streaming UI only; isScreenShareEnabled stays the
- * real video share so share controls never confuse the two. */
+/** Audio-only share presenting: live share-audio track, no
+ * live video. Display/streaming UI only; isScreenShareEnabled
+ * stays the real video share so share controls never confuse
+ * the two. Source + liveness decide, never the track name. */
 function isAudioShareEnabled(participant: Participant): boolean {
 	if (participant.isScreenShareEnabled) return false;
-	for (const publication of participant.audioTrackPublications.values()) {
-		if (
-			publication.source === VoiceTrackSource.ScreenShareAudio &&
-			!publication.isMuted &&
-			isAudioShareTrackName(publication.trackName)
-		) {
-			return true;
-		}
-	}
-	return false;
+	return isAudioShareOnlyPublications(
+		Array.from(participant.trackPublications.values()) as Array<AudioSharePublicationLike>,
+	);
 }
 
 function v2TrackSource(source: unknown): string {
