@@ -610,6 +610,9 @@ export interface StudioEngineStatus {
 	 * While set, Master OUT is explicit no-send in Gate 1. */
 	readonly fixedInputError: string | null;
 	readonly restartCount: number;
+	/** Crash restarts scheduled after the fast budget was
+	 * exhausted (capped-delay retries while wanted). */
+	readonly restartBudgetRetries: number;
 	/** PCM frames dropped because a sequence gap was observed. */
 	readonly droppedPcmFrames: number;
 	readonly activity: ActivityState;
@@ -736,6 +739,8 @@ export interface StudioEngineOptions {
 	readonly editorOpenTimeoutMs?: number;
 	/** Test seam; production self-recovery deadline is 2 s. */
 	readonly gateAckRecoveryTimeoutMs?: number;
+	/** Test seam; production uses RESTART_MAX_DELAY_MS. */
+	readonly restartMaxDelayMs?: number;
 }
 
 export const ENGINE_NOT_FOUND_ERROR =
@@ -2915,6 +2920,7 @@ export class StudioEngine {
 	private lastErrorSource: string | null = null;
 	private fixedInputError: string | null = null;
 	private restartCount = 0;
+	private restartBudgetRetries = 0;
 	private droppedPcmFrames = 0;
 
 	private profile: StudioProfile | null = null;
@@ -2955,6 +2961,7 @@ export class StudioEngine {
 	private readonly pcmWatchdogMs: number;
 	private readonly powerGraceMs: number;
 	private readonly editorOpenTimeoutMs: number;
+	private readonly restartMaxDelayMs: number;
 
 	private stderrBuffer = '';
 	private pcmBuffer: Buffer = Buffer.alloc(0);
@@ -3212,6 +3219,7 @@ export class StudioEngine {
 		this.powerGraceMs = options.powerGraceMs ?? 10000;
 		this.editorOpenTimeoutMs = options.editorOpenTimeoutMs ?? EDITOR_OPEN_TIMEOUT_MS;
 		this.gateAckRecoveryTimeoutMs = options.gateAckRecoveryTimeoutMs ?? 2_000;
+		this.restartMaxDelayMs = options.restartMaxDelayMs ?? RESTART_MAX_DELAY_MS;
 	}
 
 	/** Activity, an open editor, or a queued editor all demand the engine. */
@@ -3283,6 +3291,12 @@ export class StudioEngine {
 		return this.latencyDiagnostics;
 	}
 
+	/** Cheap liveness for activity re-drive decisions (no
+	 * binary locate / status assembly on the 1 s recovery path). */
+	public isRunning(): boolean {
+		return this.child != null;
+	}
+
 	public getStatus(): StudioEngineStatus {
 		const binaryPath = this.child != null ? this.binaryPath : locateStudioEngineBinary();
 		return {
@@ -3307,6 +3321,7 @@ export class StudioEngine {
 			lastError: binaryPath == null ? (this.lastError ?? ENGINE_NOT_FOUND_ERROR) : this.lastError,
 			fixedInputError: this.fixedInputError,
 			restartCount: this.restartCount,
+			restartBudgetRetries: this.restartBudgetRetries,
 			droppedPcmFrames: this.droppedPcmFrames,
 			activity: this.activity,
 			monitorMode: this.activity.studioUiVisible && !this.activity.inCall && !this.activity.liveSharing && !this.activity.discordSending,
@@ -3378,7 +3393,12 @@ export class StudioEngine {
 				// Budget resets only on idle->active; repeated reports
 				// during a crash loop must not defeat backoff/limit.
 				if (!wasDesired) this.restartCount = 0;
-				if (this.restartTimer == null && this.restartCount < MAX_RESTARTS) this.spawnEngine();
+				// No budget stop here either: an activity report
+				// while wanted with no child and no pending
+				// restart timer is a recovery drive (renderer
+				// self-recovery re-report), not crash churn —
+				// the timer/backoff paths own churn bounding.
+				if (this.restartTimer == null) this.spawnEngine();
 			} else if (this.stoppingChild === this.child) {
 				// Re-activated while the old process is shutting
 				// down: configure/activity sent to it would be lost
@@ -5381,18 +5401,37 @@ export class StudioEngine {
 		});
 	}
 
-	/** Restart with exponential backoff, bounded by the budget. */
+	/**
+	 * Restart with exponential backoff. The fast budget
+	 * (MAX_RESTARTS) bounds crash-loop churn, but exhausting
+	 * it must not latch a live call at permanent no-send
+	 * until rejoin: while the engine is still wanted, retries
+	 * continue at the capped delay (counted), exactly like
+	 * spawn-failure retry. Function over stability: a wedged
+	 * plugin crash-looping every 30 s with explicit no-send
+	 * between attempts still recovers the moment the cause
+	 * clears, instead of never.
+	 */
 	private scheduleRestart(reason: string): void {
 		if (this.restartCount >= MAX_RESTARTS) {
-			this.lastError = `${reason} 再起動上限（${MAX_RESTARTS}回）に達したため停止しました。通話・共有を再開すると再試行します。`;
-			logger.warn('Studio engine restart budget exhausted');
+			this.restartBudgetRetries += 1;
+			this.lastError = `${reason} 再起動上限（${MAX_RESTARTS}回）到達後も上限間隔で再試行中です（${this.restartBudgetRetries}回目）。`;
+			logger.warn('Studio engine restart budget exhausted; capped retry continues while wanted', {
+				restartBudgetRetries: this.restartBudgetRetries,
+			});
 			this.openEditorSlotIds.clear();
 			this.pendingEditorSlotIds.clear();
 			this.clearAllEditorOpenDeadlines();
+			this.clearRestartTimer();
+			this.restartTimer = setTimeout(() => {
+				this.restartTimer = null;
+				if (this.wantsEngine() && this.child == null) this.spawnEngine();
+			}, this.restartMaxDelayMs);
+			this.restartTimer.unref?.();
 			return;
 		}
 		this.restartCount += 1;
-		const delay = Math.min(RESTART_BASE_DELAY_MS * 2 ** (this.restartCount - 1), RESTART_MAX_DELAY_MS);
+		const delay = Math.min(RESTART_BASE_DELAY_MS * 2 ** (this.restartCount - 1), this.restartMaxDelayMs);
 		this.clearRestartTimer();
 		this.restartTimer = setTimeout(() => {
 			this.restartTimer = null;
