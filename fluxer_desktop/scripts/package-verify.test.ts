@@ -246,17 +246,36 @@ function elfWithGlibc(versions: Array<string>): Buffer {
 	return buffer;
 }
 
-function zipOf(root: string, zipPath: string, prefix: string): void {
+// Record an explicit Unix mode + creator host for every entry so
+// the ZIP exec-bit proof means the same on a Windows host (where
+// chmod and st_mode carry no execute bit) as on POSIX. Callers
+// state the intended mode of executable entries via modeOverrides
+// (relative POSIX path -> permission bits); other entries keep
+// their on-disk mode.
+function zipOf(
+	root: string,
+	zipPath: string,
+	prefix: string,
+	modeOverrides: Record<string, number> = {},
+): void {
 	execFileSync('python3', [
 		'-c',
 		[
-			'import os, zipfile',
+			'import os, stat, zipfile',
 			`root = ${JSON.stringify(root)}`,
+			`prefix = ${JSON.stringify(prefix)}`,
+			`overrides = ${JSON.stringify(modeOverrides)}`,
 			`with zipfile.ZipFile(${JSON.stringify(zipPath)}, 'w', zipfile.ZIP_DEFLATED) as z:`,
 			'    for dp, dn, fn in os.walk(root):',
 			'        for f in fn:',
 			'            full = os.path.join(dp, f)',
-			`            z.write(full, ${JSON.stringify(prefix)} + os.path.relpath(full, root))`,
+			'            rel = os.path.relpath(full, root).replace(os.sep, "/")',
+			'            info = zipfile.ZipInfo(prefix + rel)',
+			'            info.create_system = 3',
+			'            mode = overrides.get(rel, stat.S_IMODE(os.stat(full).st_mode))',
+			'            info.external_attr = (0o100000 | mode) << 16',
+			"            with open(full, 'rb') as fh:",
+			'                z.writestr(info, fh.read())',
 		].join('\n'),
 	]);
 }
@@ -515,10 +534,16 @@ describe('package verification (release gate)', () => {
 		).not.toThrow();
 		// A non-executable engine is a dead package, not a
 		// present one; an escaping/dangling symlink loads bytes
-		// the proof never read.
-		fs.chmodSync(path.join(app, 'resources', 'studio-engine', 'studio-engine'), 0o644);
-		expect(() => verifyPackagedAppDir(app, options)).toThrow(/studio engine is not executable/);
-		fs.chmodSync(path.join(app, 'resources', 'studio-engine', 'studio-engine'), 0o755);
+		// the proof never read. The directory mode check only
+		// runs where the host records Unix modes (the verifier
+		// itself skips it on a win32 host); the ZIP exec-bit
+		// assertions below run on every host via explicit
+		// recorded modes.
+		if (process.platform !== 'win32') {
+			fs.chmodSync(path.join(app, 'resources', 'studio-engine', 'studio-engine'), 0o644);
+			expect(() => verifyPackagedAppDir(app, options)).toThrow(/studio engine is not executable/);
+			fs.chmodSync(path.join(app, 'resources', 'studio-engine', 'studio-engine'), 0o755);
+		}
 		fs.symlinkSync('/etc/hostname', path.join(app, 'evil-link'));
 		expect(() => verifyPackagedAppDir(app, options)).toThrow(/symlink evil-link escapes/);
 		fs.rmSync(path.join(app, 'evil-link'));
@@ -537,8 +562,15 @@ describe('package verification (release gate)', () => {
 		for (const file of ['fluxer', 'chrome-sandbox', 'fluxer-launcher.sh', 'resources/studio-engine/studio-engine']) {
 			fs.chmodSync(path.join(app, file), 0o755);
 		}
+		const execModes = {
+			fluxer: 0o755,
+			'chrome-sandbox': 0o755,
+			'fluxer-launcher.sh': 0o755,
+			'resources/studio-engine/studio-engine': 0o755,
+			chrome_crashpad_handler: 0o755,
+		};
 		const zipPath = path.join(root, 'Fluxer-Portable-linux-x64.zip');
-		zipOf(app, zipPath, 'Fluxer-Portable-linux-x64/');
+		zipOf(app, zipPath, 'Fluxer-Portable-linux-x64/', execModes);
 		expect(() =>
 			verifyPortableZip(zipPath, {
 				name: 'Fluxer-Portable-linux-x64',
@@ -555,7 +587,7 @@ describe('package verification (release gate)', () => {
 		// (or never recorded a Unix mode) unpacks dead.
 		fs.chmodSync(path.join(app, 'fluxer'), 0o644);
 		const deadZip = path.join(root, 'dead.zip');
-		zipOf(app, deadZip, 'Fluxer-Portable-linux-x64/');
+		zipOf(app, deadZip, 'Fluxer-Portable-linux-x64/', {...execModes, fluxer: 0o644});
 		expect(() =>
 			verifyPortableZip(deadZip, {
 				name: 'Fluxer-Portable-linux-x64',
@@ -570,12 +602,17 @@ describe('package verification (release gate)', () => {
 		// an execve target too: non-exec ships dead beside a
 		// proven main executable, in the directory and the ZIP.
 		fs.writeFileSync(path.join(app, 'chrome_crashpad_handler'), elfWithGlibc(['GLIBC_2.39']));
-		fs.chmodSync(path.join(app, 'chrome_crashpad_handler'), 0o644);
-		expect(() => verifyPackagedAppDir(app, options)).toThrow(
-			/chrome_crashpad_handler\) is not executable/,
-		);
+		if (process.platform !== 'win32') {
+			fs.chmodSync(path.join(app, 'chrome_crashpad_handler'), 0o644);
+			expect(() => verifyPackagedAppDir(app, options)).toThrow(
+				/chrome_crashpad_handler\) is not executable/,
+			);
+		}
 		const helperZip = path.join(root, 'helper.zip');
-		zipOf(app, helperZip, 'Fluxer-Portable-linux-x64/');
+		zipOf(app, helperZip, 'Fluxer-Portable-linux-x64/', {
+			...execModes,
+			chrome_crashpad_handler: 0o644,
+		});
 		expect(() =>
 			verifyPortableZip(helperZip, {
 				name: 'Fluxer-Portable-linux-x64',
