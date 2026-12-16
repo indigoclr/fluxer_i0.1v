@@ -1818,6 +1818,17 @@ fn parse_sample_spec_channels(spec: &str) -> Option<u32> {
 }
 
 /// `pactl info` -> (default sink, default source).
+/// Current default sink name (the render candidate id space),
+/// or None when pactl cannot prove it.
+pub fn default_render_endpoint_id() -> Option<String> {
+    let pactl = find_in_path("pactl")?;
+    let out = run_tool(&pactl, &["info"], std::time::Duration::from_secs(3)).ok()?;
+    if !out.status_success {
+        return None;
+    }
+    parse_pactl_defaults(&out.stdout).0.filter(|id| !id.is_empty())
+}
+
 fn parse_pactl_defaults(text: &str) -> (Option<String>, Option<String>) {
     let mut sink = None;
     let mut source = None;
