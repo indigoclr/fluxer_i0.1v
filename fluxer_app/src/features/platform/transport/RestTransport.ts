@@ -1,13 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-// Startup diagnostics: index.tsx loads this module's value imports
-// first, in the static import order below, as RestTransport/<name>
-// sequential eager steps (Windows arm64 synchronous evaluation
-// block, 2026.1216.58). Keep that list in sync with the value
-// imports here; type-only imports evaluate nothing and are omitted,
-// and the @lingui/core/macro import is a compile-time transform
-// whose runtime dynamic import never settles (2026.1216.59, both
-// architectures), so it must never become a diagnostic step.
+// Structural fix (2026.1216.68): arm64 evaluation stopped in the
+// msg/Logger initialization half (init-end reached, init-msg-start
+// absent). The msg descriptor and Logger are therefore created
+// lazily on first use, never during initial module evaluation;
+// diagnostic chunk splits/markers are removed.
 
 import {accountRestrictionFromBody} from '@app/features/auth/state/AccountRestriction';
 import {isDesktopLocalAppDocument, isDesktopLocalAppOrigin} from '@app/features/platform/DesktopLocalAppRuntime';
@@ -30,6 +27,7 @@ import type {
 	SudoBindings,
 } from '@app/features/platform/types/TransportTypes';
 import {resolveDocumentURLFromRoot} from '@app/features/platform/URLOriginUtils';
+import {Logger} from '@app/features/platform/utils/AppLogger';
 import {getElectronAPI} from '@app/features/ui/utils/NativeUtils';
 import {APIErrorCodes} from '@fluxer/constants/src/ApiErrorCodes';
 import {Headers} from '@fluxer/constants/src/Headers';
@@ -43,27 +41,40 @@ import {
 } from '@fluxer/desktop_ipc/src/LocalAppRouteContract';
 import {isObjectLike as isRecord} from '@fluxer/record_utils/src/RecordGuards';
 import {i18n} from '@lingui/core';
-import {
-	RETRY_BACKOFF_BASE_MS,
-	RETRY_BACKOFF_CAP_MS,
-	RETRY_BACKOFF_FACTOR,
-	RETRY_BACKOFF_JITTER,
-	RETRYABLE_STATUSES,
-	strippedAuthorizationOrigins,
-	SUDO_EMAIL_CODE_ERROR_CODES,
-	SUDO_HEADER,
-	SUDO_VERIFICATION_ERROR_FIELDS,
-	UNPACED_PATH_PREFIX,
-} from './RestTransportInit';
-import {log, TOO_MANY_REQUESTS_DESCRIPTOR} from './RestTransportInitMsg';
+import {msg} from '@lingui/core/macro';
 
-// Startup diagnostics (2026.1216.60): all 14 value-import steps
-// completed on arm64 and evaluation then stopped inside this module
-// body with no heartbeat. These markers separate compilation /
-// code-cache generation from top-level execution: if body-start
-// never prints, evaluation never began (compile/code-cache); the
-// last marker printed names the execution point that blocks.
-console.info('[startup-stage] rest-transport-body-start');
+const RETRY_BACKOFF_BASE_MS = 1000;
+const RETRY_BACKOFF_CAP_MS = 30_000;
+const RETRY_BACKOFF_FACTOR = 2;
+const RETRY_BACKOFF_JITTER = 0.25;
+const RETRYABLE_STATUSES: ReadonlySet<number> = new Set([502, 504, 507, 522, 523, 524, 598, 599]);
+const SUDO_HEADER = 'x-fluxer-sudo-mode-jwt';
+const UNPACED_PATH_PREFIX = '/reports/';
+const SUDO_VERIFICATION_ERROR_FIELDS: ReadonlySet<string> = new Set([
+	'password',
+	'mfa_method',
+	'mfa_code',
+	'webauthn_response',
+	'webauthn_challenge',
+]);
+const SUDO_EMAIL_CODE_ERROR_CODES: ReadonlySet<string> = new Set([
+	APIErrorCodes.INVALID_SIGN_IN_CODE,
+	APIErrorCodes.SIGN_IN_CODE_EXPIRED,
+	APIErrorCodes.UNKNOWN_SIGN_IN_TICKET,
+]);
+const strippedAuthorizationOrigins = new Set<string>();
+
+let cachedLog: Logger | null = null;
+function getLog(): Logger {
+	cachedLog ??= new Logger('RestClient');
+	return cachedLog;
+}
+
+let cachedTooManyRequestsDescriptor: ReturnType<typeof msg> | null = null;
+function tooManyRequestsDescriptor(): ReturnType<typeof msg> {
+	cachedTooManyRequestsDescriptor ??= msg({message: 'Too many requests. Try again later.'});
+	return cachedTooManyRequestsDescriptor;
+}
 
 type RestMode = NonNullable<RestRequestOptions['mode']>;
 type PlanOptions = RestRequestOptions & {skipIntercept?: boolean};
@@ -368,7 +379,6 @@ async function runWithSudoEscalation<T>(
 	}
 }
 
-console.info('[startup-stage] rest-transport-class-defined');
 function isSudoRequiredFailure(err: unknown): boolean {
 	if (!(err instanceof HttpError) || err.status !== HttpStatus.FORBIDDEN) return false;
 	const body = err.body;
@@ -558,7 +568,7 @@ function reportStrippedAuthorization(state: RuntimeState, apiOrigin: string, aut
 	if (auth === 'none' || strippedAuthorizationOrigins.has(apiOrigin)) return;
 	if (!state.authProvider()) return;
 	strippedAuthorizationOrigins.add(apiOrigin);
-	log.warn(`authorization withheld from off-origin api base: ${apiOrigin} (page ${window.location.origin})`);
+	getLog().warn(`authorization withheld from off-origin api base: ${apiOrigin} (page ${window.location.origin})`);
 }
 
 function encodeBody(options: RestRequestOptions): BodyShape {
@@ -679,7 +689,7 @@ function synthesizePacingReply<T>(_plan: Plan, hit: PacingEntry): RestResponse<T
 		'content-type': 'application/json',
 	};
 	const payload = {
-		message: hit.note ?? i18n._(TOO_MANY_REQUESTS_DESCRIPTOR),
+		message: hit.note ?? i18n._(tooManyRequestsDescriptor()),
 		retry_after: remaining / 1000,
 		global: false,
 		...(hit.code !== undefined ? {code: hit.code} : {}),
@@ -1022,7 +1032,7 @@ async function finalizeAfterRetriesExhausted<T>(
 	outcome: TransportOutcome,
 ): Promise<RestResponse<T>> {
 	if (outcome.status === 'transport-error') {
-		log.warn(`transport gave up after retries: ${plan.method} ${plan.path}`);
+		getLog().warn(`transport gave up after retries: ${plan.method} ${plan.path}`);
 		throw outcome.error;
 	}
 	if (outcome.status === 'aborted') {
@@ -1119,7 +1129,5 @@ function mergeBody(options: RestRequestOptions, augmentation: Record<string, unk
 }
 
 export const http = new RestClient();
-console.info('[startup-stage] rest-transport-http-generated');
 
 AccountScopedWork.registerCancellation(() => http.clearPacing());
-console.info('[startup-stage] rest-transport-body-end');
