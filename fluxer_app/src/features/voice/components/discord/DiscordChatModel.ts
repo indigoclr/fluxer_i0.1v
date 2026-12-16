@@ -83,6 +83,12 @@ export function discordMemberRoleColor(
 
 export interface DiscordUnreadEntry {
 	count: number;
+	/** Portion of `count` from live voice (VC join/leave) notices.
+	 * Voice badges are non-retained: they are never replayed from
+	 * history and are subtracted on channel leave / disconnect
+	 * (clearDiscordVoiceUnread) without erasing a mention badge
+	 * for the same voice channel's text chat. */
+	voiceCount?: number;
 	guildId: string | null;
 	/** DM author user id when kind is a DM. */
 	authorId: string | null;
@@ -108,11 +114,13 @@ export function addDiscordUnread(
 	authorId: string | null,
 	authorName: string | null = null,
 	nowMs: number = Date.now(),
+	isVoice: boolean = false,
 ): DiscordUnreadMap {
 	const next = new Map(previous);
 	const entry = next.get(channelId);
 	next.set(channelId, {
 		count: (entry?.count ?? 0) + 1,
+		voiceCount: (entry?.voiceCount ?? 0) + (isVoice ? 1 : 0),
 		guildId: guildId ?? entry?.guildId ?? null,
 		authorId: authorId ?? entry?.authorId ?? null,
 		authorName: authorName ?? entry?.authorName ?? null,
@@ -128,6 +136,18 @@ export interface DiscordNotificationLike {
 	authorId?: string | null;
 	/** Display name parsed by the caller (DM row label). */
 	authorName?: string | null;
+	/** True when replayed from main-process notification history
+	 * (renderer/app restart, late subscription) rather than a
+	 * live Gateway event. Voice notices are non-retained, so a
+	 * replayed voice notice must never (re)create a badge. */
+	replayedHistory?: boolean;
+	/** Voice notices only: 'leave' clears that channel's live
+	 * voice badge instead of adding one (the presence it pointed
+	 * at is gone); 'join' (or absent, legacy) badges live. */
+	voiceAction?: 'join' | 'leave' | null;
+	/** Voice move: channel the member left to join `channelId`;
+	 * its live voice badge is cleared so it cannot go stale. */
+	voicePreviousChannelId?: string | null;
 }
 export interface DiscordOpenDestination {
 	modeOpen: boolean;
@@ -157,14 +177,22 @@ export interface DiscordOpenDestination {
 }
 
 /**
- * One notification -> one location badge. Live events and startup
- * history (notifications that arrived while Discord mode was
- * closed / before the renderer subscribed, replayed from the main
- * process) go through this same path: both must badge the exact
- * server/category/channel/DM/voice location and stay until that
- * target is opened. The only suppression is the destination
- * already open on screen. Opening Discord mode itself clears
- * nothing.
+ * One notification -> one location badge. Mention/DM/guild live
+ * events and startup history (notifications that arrived while
+ * Discord mode was closed / before the renderer subscribed,
+ * replayed from the main process) badge the exact
+ * server/category/channel/DM location and stay until that
+ * target is opened; the only suppression is the destination
+ * already open on screen, and opening Discord mode itself
+ * clears nothing.
+ *
+ * Voice (VC) notices are the exception — non-retained by
+ * requirement: only a live voice notice badges (while it is
+ * relevant), a history-replayed voice notice never badges, a
+ * voice leave clears that channel's voice badge, and
+ * clearDiscordVoiceUnread drops voice badges on bot
+ * leave/disconnect. A voice notice without a channel id never
+ * falls back to a retained guild badge.
  */
 export function applyDiscordNotificationUnread(
 	previous: DiscordUnreadMap,
@@ -189,6 +217,17 @@ export function applyDiscordNotificationUnread(
 				open.sidebarVisible !== false &&
 				notification.channelId != null &&
 				notification.channelId === open.voiceChannelId));
+	if (notification.kind === 'voice') {
+		if (notification.replayedHistory === true) return previous;
+		if (notification.channelId == null) return previous;
+		if (notification.voiceAction === 'leave') {
+			return clearDiscordVoiceUnread(previous, notification.channelId);
+		}
+		if (notification.voicePreviousChannelId != null &&
+			notification.voicePreviousChannelId !== notification.channelId) {
+			previous = clearDiscordVoiceUnread(previous, notification.voicePreviousChannelId);
+		}
+	}
 	if (isOpenDestination) return previous;
 	if (notification.channelId != null) {
 		return addDiscordUnread(
@@ -198,6 +237,7 @@ export function applyDiscordNotificationUnread(
 			notification.kind === 'dm' ? notification.authorId ?? null : null,
 			notification.kind === 'dm' ? notification.authorName ?? null : null,
 			nowMs,
+			notification.kind === 'voice',
 		);
 	}
 	if (notification.kind === 'dm' && notification.authorId != null) {
@@ -272,6 +312,28 @@ export function clearDiscordUnread(previous: DiscordUnreadMap, channelId: string
 	const next = new Map(previous);
 	next.delete(channelId);
 	return next;
+}
+/** Drop only the voice-notice portion of badge(s): one channel
+ * when `channelId` is given, every channel when it is null
+ * (bot leave/disconnect). A mention badge sharing the voice
+ * channel entry survives with its own count. Returns the
+ * previous map unchanged when no voice badge was present. */
+export function clearDiscordVoiceUnread(
+	previous: DiscordUnreadMap,
+	channelId: string | null = null,
+): DiscordUnreadMap {
+	let changed = false;
+	const next = new Map(previous);
+	for (const [id, entry] of next) {
+		if (channelId != null && id !== channelId) continue;
+		const voiceCount = entry.voiceCount ?? 0;
+		if (voiceCount <= 0) continue;
+		changed = true;
+		const count = entry.count - voiceCount;
+		if (count <= 0) next.delete(id);
+		else next.set(id, {...entry, count, voiceCount: 0});
+	}
+	return changed ? next : previous;
 }
 export function clearDiscordDmUnread(previous: DiscordUnreadMap, authorId: string): DiscordUnreadMap {
 	let changed = false;
