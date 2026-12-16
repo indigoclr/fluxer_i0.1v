@@ -214,7 +214,7 @@ describe('startup diagnostic step list (index.tsx)', () => {
 	});
 });
 
-describe('RestTransport structural fix (2026.1216.68)', () => {
+describe('RestTransport structural fix (2026.1216.68/.69)', () => {
 	it('removes diagnostic chunk splits and Init modules', () => {
 		const rspackSource = readFileSync(new URL('../../rspack.config.mjs', import.meta.url), 'utf8');
 		expect(rspackSource).not.toContain('restTransportBisect');
@@ -224,17 +224,21 @@ describe('RestTransport structural fix (2026.1216.68)', () => {
 		expect(existsSync(new URL('../features/platform/transport/RestTransportInitMsg.ts', import.meta.url))).toBe(false);
 	});
 
-	it('creates msg descriptor and Logger lazily, not at module evaluation', () => {
+	it('imports no lingui macro and creates Logger lazily (.69 root)', () => {
 		const source = readFileSync(
 			new URL('../features/platform/transport/RestTransport.ts', import.meta.url),
 			'utf8',
 		);
 		expect(source).not.toContain('[startup-stage] rest-transport-');
 		expect(source).not.toMatch(/^export const log = new Logger/m);
-		expect(source).not.toMatch(/^export const TOO_MANY_REQUESTS_DESCRIPTOR/m);
+		// .69: arm64 rejected because the msg macro import was not
+		// transformed there; no macro import may return to this module.
+		expect(source).not.toContain("from '@lingui/core/macro'");
 		expect(source).toContain("cachedLog ??= new Logger('RestClient')");
-		expect(source).toContain("msg({message: 'Too many requests. Try again later.'})");
+		expect(source).toContain(
+			"const TOO_MANY_REQUESTS_DESCRIPTOR: MessageDescriptor = {message: 'Too many requests. Try again later.'};",
+		);
 		expect(source).toContain('getLog().warn(');
-		expect(source).toContain('i18n._(tooManyRequestsDescriptor())');
+		expect(source).toContain('i18n._(TOO_MANY_REQUESTS_DESCRIPTOR)');
 	});
 });
