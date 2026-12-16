@@ -461,10 +461,13 @@ export function noteStandardMicExplicitChange(deviceId: string | null = null): n
 	mixerSelectionGuard = null;
 	standardSelectionGuard = {generation, deviceId, provisional: true};
 	if (deviceId != null) lastSeenStandardDeviceId = deviceId;
-	setStandardMicSyncState({
-		unresolved: true,
-		message: '入力デバイスを同期しています。送信は停止しています。',
-	});
+	setStandardMicSyncState(
+		{
+			unresolved: true,
+			message: '入力デバイスを同期しています。送信は停止しています。',
+		},
+		{forceReport: true},
+	);
 	armProvisionalGuardWatchdog(generation);
 	return generation;
 }
@@ -488,10 +491,13 @@ export function beginMixerMicExplicitSelection(name: string, deviceId: string | 
 		provisional: true,
 		none: false,
 	};
-	setStandardMicSyncState({
-		unresolved: true,
-		message: `ミキサーで選んだ入力「${name}」を同期しています。送信は停止しています。`,
-	});
+	setStandardMicSyncState(
+		{
+			unresolved: true,
+			message: `ミキサーで選んだ入力「${name}」を同期しています。送信は停止しています。`,
+		},
+		{forceReport: true},
+	);
 	armProvisionalGuardWatchdog(generation);
 	return generation;
 }
@@ -509,10 +515,13 @@ export function beginMixerMicNoneExplicitSelection(): number {
 		provisional: true,
 		none: true,
 	};
-	setStandardMicSyncState({
-		unresolved: true,
-		message: '既定のマイクへ同期しています。送信は停止しています。',
-	});
+	setStandardMicSyncState(
+		{
+			unresolved: true,
+			message: '既定のマイクへ同期しています。送信は停止しています。',
+		},
+		{forceReport: true},
+	);
 	armProvisionalGuardWatchdog(generation);
 	return generation;
 }
@@ -570,17 +579,46 @@ function syncUnresolvedReverifyTimer(): void {
 	}
 }
 
-function setStandardMicSyncState(next: StandardMicSyncState): void {
-	if (standardMicSyncState.unresolved === next.unresolved && standardMicSyncState.message === next.message) {
+let standardMicSyncReported = false;
+// Counter evidence for the report hop: how many states were
+// reported to the gate owner, how many identical restatements
+// dedup swallowed, and how many explicit-selection guards
+// forced a report past dedup. A guard that raises unresolved
+// must reach main/engine even when the visible state text is
+// unchanged (same message as the previous unresolved state):
+// the generation changed, the bridge/main may have restarted
+// since the last report, and deduping on message text alone
+// left the new explicit selection with no Master block report
+// at all.
+const standardMicSyncReportCounters = {reports: 0, deduped: 0, forcedReports: 0};
+export function getStandardMicSyncReportCounters(): Readonly<typeof standardMicSyncReportCounters> {
+	return {...standardMicSyncReportCounters};
+}
+function setStandardMicSyncState(next: StandardMicSyncState, options?: {forceReport?: boolean}): void {
+	// First state in this page lifetime always reports, even
+	// when it equals the initial resolved value: after a
+	// reload main may still hold masterSendBlocked=true, and
+	// deduping the first resolved state would leave the
+	// preserved block stuck with no owner report to clear it.
+	if (
+		!options?.forceReport &&
+		standardMicSyncReported &&
+		standardMicSyncState.unresolved === next.unresolved &&
+		standardMicSyncState.message === next.message
+	) {
+		standardMicSyncReportCounters.deduped += 1;
 		return;
 	}
+	if (options?.forceReport) standardMicSyncReportCounters.forcedReports += 1;
+	standardMicSyncReportCounters.reports += 1;
+	standardMicSyncReported = true;
 	standardMicSyncState = next;
 	// Screen-independent Master no-send: every unresolved
 	// transition (explicit-selection guards raise unresolved
 	// synchronously) gates the Master OUT portion of Fluxer
 	// and Discord sending in the engine until resolution.
 	// Direct audio share is not gated by this report.
-	reportMasterSendBlocked(next.unresolved);
+	reportMasterSendBlocked(next.unresolved, options?.forceReport ? {force: true} : undefined);
 	syncUnresolvedReverifyTimer();
 	for (const listener of [...standardMicSyncListeners]) {
 		try {
