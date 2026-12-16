@@ -73,6 +73,47 @@ export function discordReceiveReportDue(
 	return force || nowMs - lastReportAtMs >= DISCORD_RECEIVE_REPORT_INTERVAL_MS;
 }
 let discordReceiveSinkFrames = 0;
+/** Cumulative Discord-receive drop/underrun evidence for main:
+ * pending-chunk drops while the player starts/stops, and
+ * worklet underrun sample-frames / prebuffer re-primes summed
+ * from the worklet's per-report deltas (a restarted player
+ * resets its own totals; these never go backwards). */
+let discordReceivePendingDroppedFrames = 0;
+let discordReceiveWorkletUnderrunFrames = 0;
+let discordReceiveWorkletReprimes = 0;
+export function discordReceivePendingDroppedFrameCount(): number {
+	return discordReceivePendingDroppedFrames;
+}
+export function discordReceiveWorkletUnderrunFrameCount(): number {
+	return discordReceiveWorkletUnderrunFrames;
+}
+export function discordReceiveWorkletReprimeCount(): number {
+	return discordReceiveWorkletReprimes;
+}
+
+/** Pending-chunk cap while a player context starts. */
+export const STUDIO_PENDING_FRAME_CAP = 12;
+
+/**
+ * Append one chunk to the pending queue, keeping only the
+ * newest `cap` chunks. Dropped chunks count as 20 ms frames
+ * (a catch-up chunk holds several), so pending loss while the
+ * context starts is a number, not a silent slice.
+ */
+export function appendPendingFrame(
+	pending: Array<Float32Array>,
+	frame: Float32Array,
+	cap: number = STUDIO_PENDING_FRAME_CAP,
+): {pending: Array<Float32Array>; droppedFrames: number} {
+	const next = [...pending, frame];
+	if (next.length <= cap) return {pending: next, droppedFrames: 0};
+	const dropped = next.slice(0, next.length - cap);
+	let droppedFrames = 0;
+	for (const chunk of dropped) {
+		droppedFrames += Math.max(1, Math.round(chunk.length / 2 / 960));
+	}
+	return {pending: next.slice(next.length - cap), droppedFrames};
+}
 let discordReceiveLastReportAtMs = 0;
 let discordReceiveLastContextState: string | null = null;
 function reportDiscordReceivePlayback(
@@ -107,15 +148,27 @@ function reportDiscordReceivePlayback(
 			pcmSilentFrames: content.silentFrames,
 			pcmNonFiniteSamples: content.nonFiniteSamples,
 			startFailures: receive.startFailures,
+			pendingDroppedFrames: discordReceivePendingDroppedFrames,
+			workletUnderrunFrames: discordReceiveWorkletUnderrunFrames,
+			workletReprimes: discordReceiveWorkletReprimes,
 		});
 	} catch {
 		// Bridge absent (web): main keeps proof unproven, honestly.
 	}
 }
-/** Count one chunk posted to the Discord receive worklet sink. */
+/**
+ * Count one chunk posted to the Discord receive worklet sink.
+ * All-zero chunks (main's silence keepalive between utterances,
+ * PLC silence tail) do not count: they keep the ring primed
+ * but must not prove playback of speech that never arrived.
+ * They still trigger the throttled report so drop/underrun
+ * counters reach main during silence.
+ */
 export function noteDiscordReceiveSinkChunk(samples: Float32Array, contextState: string): void {
-	// Interleaved stereo: 960 samples/channel = one 20 ms frame.
-	discordReceiveSinkFrames += Math.max(1, Math.round(samples.length / 2 / 960));
+	if (samples.some((sample) => sample !== 0)) {
+		// Interleaved stereo: 960 samples/channel = one 20 ms frame.
+		discordReceiveSinkFrames += Math.max(1, Math.round(samples.length / 2 / 960));
+	}
 	reportDiscordReceivePlayback(contextState, null);
 }
 export function discordReceiveSinkFrameCount(): number {
@@ -597,6 +650,21 @@ async function startPlayer(bus: number): Promise<void> {
 		node.port.onmessage = (event) => {
 			recordStudioWorkletStats(path, event.data);
 			if (bus === MASTER_OUT_BUS) monitorLastRenderedAtMs = Date.now();
+			if (bus === DISCORD_RECEIVE_BUS) {
+				// Sum per-report deltas: this player's totals
+				// reset on restart, the cumulative evidence
+				// reported to main must not.
+				const stats = event.data as {
+					underrunFramesDelta?: unknown;
+					reprimesDelta?: unknown;
+				} | null;
+				if (typeof stats?.underrunFramesDelta === 'number' && stats.underrunFramesDelta > 0) {
+					discordReceiveWorkletUnderrunFrames += Math.floor(stats.underrunFramesDelta);
+				}
+				if (typeof stats?.reprimesDelta === 'number' && stats.reprimesDelta > 0) {
+					discordReceiveWorkletReprimes += Math.floor(stats.reprimesDelta);
+				}
+			}
 		};
 		recordStudioContextLatency(path, context);
 		// Stale selection already resolved to the default route
@@ -718,6 +786,14 @@ async function startPlayer(bus: number): Promise<void> {
 		if (element != null) element.srcObject = null;
 		elementDestination?.stream.getTracks().forEach((track) => track.stop());
 		await context.close().catch(() => undefined);
+		if (bus === DISCORD_RECEIVE_BUS) {
+			for (const chunk of busState(bus).pendingFrames) {
+				discordReceivePendingDroppedFrames += Math.max(
+					1,
+					Math.round(chunk.length / 2 / 960),
+				);
+			}
+		}
 		busState(bus).pendingFrames = [];
 	}
 }
@@ -725,8 +801,17 @@ async function startPlayer(bus: number): Promise<void> {
 function stopPlayer(bus: number): void {
 	const state = busState(bus);
 	// Invalidate any in-flight start and drop queued frames:
-	// neither may sound after the stop.
+	// neither may sound after the stop. Discord-receive drops
+	// are counted, not silent.
 	state.generation += 1;
+	if (bus === DISCORD_RECEIVE_BUS) {
+		for (const chunk of state.pendingFrames) {
+			discordReceivePendingDroppedFrames += Math.max(
+				1,
+				Math.round(chunk.length / 2 / 960),
+			);
+		}
+	}
 	state.pendingFrames = [];
 	const current = state.player;
 	state.player = null;
@@ -808,9 +893,13 @@ export function ensureStudioLocalMonitor(): void {
 				return;
 			}
 			// Keep only the newest frames while the context starts
-			// (bounded standing latency, same policy as the bridge).
-			state.pendingFrames.push(frame.samples);
-			if (state.pendingFrames.length > 12) state.pendingFrames = state.pendingFrames.slice(-12);
+			// (bounded standing latency, same policy as the bridge);
+			// dropped Discord-receive frames are counted.
+			const appended = appendPendingFrame(state.pendingFrames, frame.samples);
+			state.pendingFrames = appended.pending;
+			if (frame.bus === DISCORD_RECEIVE_BUS) {
+				discordReceivePendingDroppedFrames += appended.droppedFrames;
+			}
 			// Start-failure backoff: a wrong-rate/dead context
 			// must not be recreated on every 5/20 ms frame.
 			if (
