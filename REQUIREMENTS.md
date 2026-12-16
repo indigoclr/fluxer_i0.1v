@@ -280,7 +280,7 @@ Busインサート入り）での表示／無音／二重化確認も必須。�
 
 ### 現在の状態（2026-12-16）
 
-- 状態ログの単一記録は `~/workspace/fluxer-portable/STATE-LOG.md`（2026-12-16 13:20 JST裁定で移管）。現行要約: 最新成功はWindows／Linuxとも2026.1216.40、arm64起動証明は.58でRestTransport評価の同期ブロック（heartbeatゼロ）と名指しし高・実信号1、.59はlingui macro診断段の人工停止で両arch未通過（中高・証明診断1、製品側の新たな故障ではない）、HEAD `40c4ae60` に対する未コミット分でmacro段除去（他14件順序不変）とmacro／型のみ／コンパイル時変換除外の機械検査を実装中、証明定義緩和なし・arm64未証明の間は診断ビルドのみ、実機全門未了。
+- 状態ログの単一記録は `~/workspace/fluxer-portable/STATE-LOG.md`（2026-12-16 13:20 JST裁定で移管）。現行要約: 最新成功はWindows／Linuxとも2026.1216.40、arm64起動証明は.60でRestTransportの値import14件全完了後に本体評価で同期停止（heartbeatゼロ）と確定し高・実信号1、HEAD `780b1ce4` に対する未コミット分で本体内部マーカー（body-start／class-defined／http-generated／body-end）によりコンパイル・codeCache生成とトップレベル実行を分離する診断を実装中、証明定義緩和なし・arm64未証明の間は診断ビルドのみ、実機全門未了。
 - §0.5の確定構成・門・実機受入順序は本書に残る。状態の詳細と履歴はSTATE-LOGと工程表を参照する。
 
 ## 1. 目的と優先順位
