@@ -261,7 +261,7 @@ Busインサート入り）での表示／無音／二重化確認も必須。�
 
 ### 現在の状態（2026-12-16）
 
-- 状態ログの単一記録は `~/workspace/fluxer-portable/STATE-LOG.md`（2026-12-16 13:20 JST裁定で移管）。現行要約: 最新成功はWindows／Linuxとも2026.1216.40、arm64起動証明は.65でCDPがidle-timeout（未決着promise側）だがheartbeat無出力と矛盾し根本未確定、高・実信号1、HEAD `6be76b1e` に対する未コミット分でRestTransportを初期チャンクから二分する診断専用分割（body-start・heartbeat ticks・CDPを同時記録し停止追随側を名指し、分割は構造修正で除去し修正として残さない）を実装中（次診断で停止対象を1点名指し→構造修正、棄却仮説は新証拠なしに復活させない）、証明定義緩和なし・arm64未証明の間は診断ビルドのみ、実機全門未了。
+- 状態ログの単一記録は `~/workspace/fluxer-portable/STATE-LOG.md`（2026-12-16 13:20 JST裁定で移管）。現行要約: 最新成功はWindows／Linuxとも2026.1216.40、arm64起動証明は.66で二分後もbody-start未到達し停止はRestTransport側チャンクへ追随と名指し、高・実信号1、HEAD `919f3cfd` に対する未コミット分でRestTransport内部二分（初期化部msg／Logger／定数／Setを別モジュール・別チャンク化しinitマーカー、class／helper／http半分はbodyマーカー、heartbeat ticks・CDP・body-start同時記録、診断専用分割は構造修正で除去）を実装中（次診断で停止追随側を名指し→構造修正、棄却仮説は新証拠なしに復活させない）、証明定義緩和なし・arm64未証明の間は診断ビルドのみ、実機全門未了。
 - §0.5の確定構成・門・実機受入順序は本書に残る。状態の詳細と履歴はSTATE-LOGと工程表を参照する。
 
 ## 1. 目的と優先順位
@@ -1255,6 +1255,7 @@ HEAD `091c429f`、Linux CI最新成功427,106,599 bytes（ZIP二重化解消）�
 - 2026-12-17 codeCache特権一変数分離（設計変更、本書が正）: .63診断artifact（run 49834928039、対象HEAD `cbf0f11c`）でarm64はbypassHeatCheck既定化後もRestTransport本体先頭マーカーbody-start未出力のまま停止し、preamble説に続きbypassHeatCheck説も棄却された（高・実信号1、監査未通過、x64成功337,945,040 bytes）。残る一要因としてプロトコル `codeCache: true` 特権（LocalAppProtocol.ts）を製品仕様として除去する一変数変更を行う（証明モードのみ無効化ではない）。body-start到達で特権が根本として固定しx64起動影響を計測する。なお停止する場合はキャッシュ系三要因全棄却としてチャンク分割／CDPプロファイルでコンパイル対象を名指しし、同じ試行を繰り返さない。再追加禁止を `StartupImportDiagnostics.test.ts` で機械検査する。棄却仮説は新証拠なしに復活させない。証明定義は緩和しない。
 - 2026-12-17 CDPスタック取得診断（設計変更、本書が正）: .64診断artifact（run 49840688185、対象HEAD `a80d7c50`）でarm64はcodeCache特権除去後もRestTransport本体先頭マーカーbody-start未出力で停止継続し、キャッシュ系三要因（preamble・bypassHeatCheck・codeCache特権）は全棄却された（高・実信号1、監査未通過、x64成功337,944,946 bytes）。根本はチャンク自体のarm64コンパイル／特定構文／規模のいずれか。証明モード時のみ、rendererConfirmed未到達のまま25秒経過したらwebContents.debuggerでDebugger.enable→Debugger.pauseし、Debugger.pausedのcallFrames（関数名・URL・行・列、上限30）を診断JSONのcdpStackとbreadcrumb（cdp-stack）へ記録して必ずresume・detachする。pausedスタックがコンパイル中関数・チャンク位置を名指しすれば特定構文／規模、5秒以内にpausedが来なければidle-timeoutとして未決着promise側と確定する（反証観測の事前固定）。次artifactで停止対象を1点名指ししてから構造修正（分割固定・構文回避・遅延読込等を製品仕様として）し、同じ試行を繰り返さず、棄却仮説は新証拠なしに復活させない。証明定義は緩和しない。
 - 2026-12-17 チャンク二分診断（設計変更、本書が正）: .65診断artifact（run 49846002605、対象HEAD `6be76b1e`）でarm64はCDPがidle-timeout（未決着promise側）だがheartbeat無出力（同期ブロック示唆）と矛盾し根本未確定（高・実信号1、監査未通過、x64成功337,944,641 bytes）。キャッシュ系三要因は全棄却済みで復活させない。RestTransportを初期チャンクからモジュール境界で二分する診断専用分割（rspack cacheGroup `restTransportBisect`、enforce）を入れ、body-start到達なら初期チャンクの規模／構造、未到達ならRestTransport側チャンクへ停止が追随したと名指しする。各段でheartbeat（ticks付き）・CDP・body-startを同時記録して矛盾を解消する。二分ビルドは診断専用で配布せず、分割は構造修正で除去し修正として残さない。証明定義は緩和しない。
+- 2026-12-17 RestTransport内部二分診断（設計変更、本書が正）: .66診断artifact（run 49851813251、対象HEAD `919f3cfd`）でarm64は二分後もbody-start未到達、停止は初期チャンク規模ではなくRestTransport側チャンクへ追随と名指し（高・実信号1、監査未通過、x64成功337,947,624 bytes）。RestTransportのトップレベル初期化部（msg変換結果・Logger・定数・Set）を `RestTransportInit.ts` へ分け別チャンク（cacheGroup `restTransportInitBisect`）としinit-start／init-endマーカー、class／helper／http半分は既存bodyマーカーで判定する。init-start未出力なら初期化半分、init-end出力後body-start未出力ならclass／helper／http半分へ追随。各段heartbeat ticks・CDP・body-start同時記録。診断専用分割は配布せず構造修正で除去し修正として残さない。棄却仮説は復活させない。証明定義は緩和しない。
 - 索引: Discord-Fluxer bridge（削除・置換済み）
 - 索引: ショートカットキー登録（全OS共通、2026-12-14標準割当全面削除）
 - 索引: 最終統合（2026-12-14深夜。履歴。マスターインサート等の旧設計は§0.5により置換済み）
