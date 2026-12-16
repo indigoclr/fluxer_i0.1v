@@ -280,7 +280,7 @@ Busインサート入り）での表示／無音／二重化確認も必須。�
 
 ### 現在の状態（2026-12-16）
 
-- 状態ログの単一記録は `~/workspace/fluxer-portable/STATE-LOG.md`（2026-12-16 13:20 JST裁定で移管）。現行要約: 最新成功はWindows／Linuxとも2026.1216.40、arm64起動証明は.67でinit-start未出力し停止は初期化半分へ追随と名指し、高・実信号1、HEAD `b7ade41f` に対する未コミット分で初期化部内部二分（定数／Set側とmsg／Logger側を別モジュール・別チャンク化しinit／init-msgマーカー、heartbeat ticks・CDP・body-start同時記録、診断専用分割は構造修正で除去）を実装中（次診断で停止追随側を名指し→構造修正、棄却仮説は新証拠なしに復活させない）、証明定義緩和なし・arm64未証明の間は診断ビルドのみ、実機全門未了。
+- 状態ログの単一記録は `~/workspace/fluxer-portable/STATE-LOG.md`（2026-12-16 13:20 JST裁定で移管）。現行要約: 最新成功はWindows／Linuxとも2026.1216.40、arm64起動証明は.68（run 49862639803）でinit-end到達・init-msg-start未出力し停止はmsg／Logger半分へ追随と名指し（x64成功337,946,449 bytes）、高・実信号1、HEAD `32e51668` に対する未コミット分で通し構造修正（msg descriptor・Loggerを初回使用時遅延生成、定数はRestTransportへ復帰、診断分割cacheGroup3件・Init/InitMsgモジュール・RestTransport固有診断段/マーカー除去、一般起動証明診断は維持）を実装中（通し監査合格後最小ビルドでarm64 proof確認、棄却仮説は新証拠なしに復活させない）、証明定義緩和なし・arm64未証明の間は通常ビルド／アップロード停止、実機全門未了。
 - §0.5の確定構成・門・実機受入順序は本書に残る。状態の詳細と履歴はSTATE-LOGと工程表を参照する。
 
 ## 1. 目的と優先順位
