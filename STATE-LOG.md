@@ -2,6 +2,24 @@
 
 2026-12-16 13:20 JST 質問裁定により、要件書・仕様書 §0.5「現在の状態」ログをここへ移管した。状態ログは工程記録であり、両書には参照のみ残す。§0.5の確定構成・門・実機受入順序は両書に残る。移管範囲は移管時点の「現在の状態」全文（1,448行）で、内容は削除していない。以後の状態追記はここへ行い、現行HEAD・最新成功・監査判定・実機門の要約は工程表と両書の参照行で示す。
 
+- Windows arm64 レンダラentry未実行診断（対象HEAD `3d62ea09` に対する
+  未コミット修正、未ビルド・実機未検証）: Windows 2026.1216.54
+  （run 49724185494）はx64成功（337,939,144 bytes、レンダラ段階
+  entry→storage→runApp→confirm-call→confirmed全到達）、arm64は
+  breadcrumb windowReady→expired・レンダラconsole段階ゼロ（entry
+  すら無し）・confirm棄却ログ無しで、候補は①レンダラbootstrap
+  停止（JS entry未実行／ページ読込失敗）に一意化され高・実信号1。
+  静的には根本原因を一意化できず、監査有限条件に従い診断を実装:
+  証明モード時はメイン側webContentsライフサイクル全イベントを
+  URL・isMainFrame・isLoading・現在URL付きで記録し、プロトコルは
+  document（index）要求の受付・応答status・所要時間と
+  bootStatePrewarmed／bootSession各待機の決着を記録し、期限切れ
+  診断にisLoading／isLoadingMainFrame／現在URLを含める。次診断
+  ビルドartifactで候補（ナビ未commit・index応答待ち／チャンク
+  評価停止／GPUハング）を一意化し名指し段階を根本修正する。
+  証明モードのみdisable-gpu不可、証明定義緩和なし、arm64未証明の
+  間は診断ビルドのみ。実機全門未了。
+
 - Windows arm64 rendererConfirmed診断（対象HEAD `589ef3d3` に対する未コミット修正、
   未ビルド・実機未検証）: Windows 2026.1216.53（run 49721456451）はx64成功
   （337,937,668 bytes）、arm64は診断artifact回収に成功し停止段階を
