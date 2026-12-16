@@ -56,6 +56,7 @@ import {
 	type SplashStatus,
 	setSplashState,
 } from '@electron/main/SplashWindow';
+import {appendStartupBreadcrumb} from '@electron/main/StartupBreadcrumb';
 import {armStartupProof} from '@electron/main/StartupProof';
 import {createWindow, getMainWindow} from '@electron/main/Window';
 import {repairWindowsShortcuts} from '@electron/main/WindowsShortcuts';
@@ -198,6 +199,7 @@ async function runBootstrap(): Promise<void> {
 		});
 	await appendWindowsGpuDriverWorkaroundSwitches();
 	await app.whenReady();
+	appendStartupBreadcrumb('app-ready');
 	const whenReadyMs = process.uptime() * 1000;
 	if (hasQuitStarted()) return;
 	mainApp.initializeMainWindowStartup();
@@ -348,6 +350,7 @@ function configureProcessStorage(): ReturnType<typeof configureUserDataPath> {
 		writeLogFilesUnder(app.getPath('logs'));
 	}
 	armNativeProbeCache(userDataConfig.base);
+	appendStartupBreadcrumb('storage-configured');
 	return userDataConfig;
 }
 
