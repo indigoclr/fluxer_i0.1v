@@ -29,6 +29,7 @@ import {
 	isOverallVoiceMutedFromAppState,
 	isPushToMuteActiveFromAppState,
 	isPushToTalkActiveFromAppState,
+	isPushToTalkGateKnownFromAppState,
 	isPushToTalkGatedFromAppState,
 	playPushToTalkSound,
 	preparePushToTalkSound,
@@ -209,6 +210,9 @@ class VoiceEngineV2AppMediaExecutionAdapter extends Store {
 	private microphoneEnablePromise: Promise<void> | null = null;
 	private microphoneEnableRoom: Room | null = null;
 	private microphoneEnableGeneration = 0;
+	/** Hung-enable evidence: enables abandoned at the
+	 * deadline instead of poisoning the single flight. */
+	private microphoneEnableTimeouts = 0;
 	private microphoneRefreshQueue: Promise<void> = Promise.resolve();
 	private queuedMicrophoneRefresh: QueuedMicrophoneRefresh | null = null;
 	private cameraBackgroundRefreshQueue: Promise<void> = Promise.resolve();
@@ -676,6 +680,7 @@ class VoiceEngineV2AppMediaExecutionAdapter extends Store {
 				effectiveMute: this.getEffectiveAudioState().effectiveMute,
 				publicationMuted: muted,
 				pushToTalkGated: isPushToTalkGatedFromAppState(),
+				pushToTalkKnown: isPushToTalkGateKnownFromAppState(),
 			}),
 		);
 	}
@@ -888,7 +893,33 @@ class VoiceEngineV2AppMediaExecutionAdapter extends Store {
 				channelId,
 			});
 		}
-		const enable = this.enableMicrophoneNow(room, channelId, options);
+		// Bounded single flight: a hung device/permission/
+		// getUserMedia/publish hop must not poison every
+		// later enable and the refresh queue behind it.
+		// On expiry the flight is abandoned counted, the
+		// generation advances so a late landing is stale,
+		// and the caller gets a named failure.
+		const enable = (async (): Promise<void> => {
+			let timer: ReturnType<typeof setTimeout> | null = null;
+			try {
+				await Promise.race([
+					this.enableMicrophoneNow(room, channelId, options),
+					new Promise<never>((_resolve, reject) => {
+						timer = setTimeout(() => {
+							this.microphoneEnableTimeouts += 1;
+							this.microphoneEnableGeneration += 1;
+							reject(
+								new Error(
+									`microphone enable timed out after 15000ms (timeouts=${this.microphoneEnableTimeouts})`,
+								),
+							);
+						}, 15_000);
+					}),
+				]);
+			} finally {
+				if (timer != null) clearTimeout(timer);
+			}
+		})();
 		this.microphoneEnablePromise = enable;
 		this.microphoneEnableRoom = room;
 		try {
@@ -1008,11 +1039,14 @@ class VoiceEngineV2AppMediaExecutionAdapter extends Store {
 			state.audioTrack = audioTrack;
 			if (audioTrack) {
 				let muted: boolean;
-				do {
+				// Bounded convergence: mute-state churn must
+				// not livelock the publish hop.
+				for (let attempt = 0; attempt < 10; attempt += 1) {
 					muted = this.shouldMuteMicrophonePublication();
 					if (muted) await audioTrack.mute();
 					else await audioTrack.unmute();
-				} while (muted !== this.shouldMuteMicrophonePublication());
+					if (muted === this.shouldMuteMicrophonePublication()) break;
+				}
 				this.reportRawMicrophoneRuntime(audioTrack);
 			}
 			this.bindMicrophoneLifecycle(audioTrack?.mediaStream?.getAudioTracks()[0]);
