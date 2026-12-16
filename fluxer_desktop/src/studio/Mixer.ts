@@ -14,6 +14,7 @@ import {
 } from '@electron/studio/Types';
 import type {ChannelStrip, Route, StudioProfile} from '@electron/studio/Types';
 import {canonicalCaptureSelection} from '@electron/studio/WindowsAudio';
+import {builtinPluginDisplayName} from '@fluxer/desktop_ipc/src/DesktopLabels';
 
 /**
  * Canonical destination of a route: 'master' (the one transmitted
@@ -772,7 +773,7 @@ export function validateRouting(profile: StudioProfile): Array<RoutingProblem> {
 			problems.push({
 				kind: 'cap-exceeded',
 				routeId: null,
-				message: `プラグイン状態（${slot.name}）が上限を超えています。状態は保持されません`,
+				message: `プラグイン状態（${builtinPluginDisplayName(slot.builtinKind) ?? slot.name}）が上限を超えています。状態は保持されません`,
 			});
 		}
 	}
