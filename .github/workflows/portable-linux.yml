@@ -200,6 +200,10 @@ jobs:
             # (splash stuck, renderer gone, sandbox silently off).
             if [ ! -f "/tmp/fluxer-smoke/$label.proof.json" ]; then
               echo "::error::smoke $label produced no startup proof file; sandboxed startup is NOT proven."
+              # Diagnostic only, never proof: name the stopped hop
+              # and show app logs under data/.
+              cat "/tmp/fluxer-smoke/$label.proof.json.diagnostic.json" 2>/dev/null || true
+              find data -name '*.log' -exec sh -c 'echo "--- $1 (tail) ---"; tail -n 200 "$1"' _ {} \; 2>/dev/null || true
               return 1
             fi
             cat "/tmp/fluxer-smoke/$label.proof.json"; echo
