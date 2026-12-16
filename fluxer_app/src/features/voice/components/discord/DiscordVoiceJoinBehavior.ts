@@ -34,3 +34,34 @@ export function resolveDiscordVoiceActivation(
 	if (gesture === 'double' || gesture === 'context') return 'join';
 	return state.confirmBeforeJoining ? 'confirm-join' : 'join';
 }
+
+/**
+ * Opening a voice channel's in-chat never joins voice.
+ * Discord/Fluxer voice channels carry a text chat that is
+ * readable/postable from outside the call; the row's chat
+ * affordance and context menu select the channel as the
+ * chat destination only. Joining stays the row activation /
+ * explicit join button above, so opening chat while the Bot
+ * is connected elsewhere (or nowhere) moves nothing.
+ */
+export interface DiscordVoiceChatOpen {
+	/** Channel whose in-chat becomes the chat destination. */
+	readonly chatChannelId: string;
+	/** Always false: opening chat is not a join. */
+	readonly joinVoice: false;
+	/** True when the Bot is already in this channel (the chat
+	 * is then the joined channel's chat, still no re-join). */
+	readonly alreadyJoined: boolean;
+}
+
+export function resolveDiscordVoiceChatOpen(
+	channelId: string,
+	joinedVoiceChannelId: string | null,
+): DiscordVoiceChatOpen | null {
+	if (channelId === '') return null;
+	return {
+		chatChannelId: channelId,
+		joinVoice: false,
+		alreadyJoined: joinedVoiceChannelId === channelId,
+	};
+}
