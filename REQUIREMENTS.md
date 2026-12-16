@@ -280,7 +280,7 @@ Busインサート入り）での表示／無音／二重化確認も必須。�
 
 ### 現在の状態（2026-12-16）
 
-- 状態ログの単一記録は `~/workspace/fluxer-portable/STATE-LOG.md`（2026-12-16 13:20 JST裁定で移管）。現行要約: 最新成功はWindows／Linuxとも2026.1216.40、arm64起動証明は.64でcodeCache特権除去後もRestTransport本体先頭マーカー未出力が継続しキャッシュ系三要因（preamble・bypassHeatCheck・codeCache特権）を全棄却、高・実信号1、HEAD `a80d7c50` に対する未コミット分で証明モード時のCDP Debugger.pauseスタック取得（25秒未確認時にpauseしcallFramesを診断へ記録、idle-timeoutなら未決着promiseと確定）を実装中（次診断で停止対象を1点名指し→構造修正、棄却仮説は新証拠なしに復活させない）、証明定義緩和なし・arm64未証明の間は診断ビルドのみ、実機全門未了。
+- 状態ログの単一記録は `~/workspace/fluxer-portable/STATE-LOG.md`（2026-12-16 13:20 JST裁定で移管）。現行要約: 最新成功はWindows／Linuxとも2026.1216.40、arm64起動証明は.65でCDPがidle-timeout（未決着promise側）だがheartbeat無出力と矛盾し根本未確定、高・実信号1、HEAD `6be76b1e` に対する未コミット分でRestTransportを初期チャンクから二分する診断専用分割（body-start・heartbeat ticks・CDPを同時記録し停止追随側を名指し、分割は構造修正で除去し修正として残さない）を実装中（次診断で停止対象を1点名指し→構造修正、棄却仮説は新証拠なしに復活させない）、証明定義緩和なし・arm64未証明の間は診断ビルドのみ、実機全門未了。
 - §0.5の確定構成・門・実機受入順序は本書に残る。状態の詳細と履歴はSTATE-LOGと工程表を参照する。
 
 ## 1. 目的と優先順位
