@@ -10,13 +10,15 @@
 // http half. Diagnostic only, never a shipped fix; the structural
 // fix removes this split.
 
-import {Logger} from '@app/features/platform/utils/AppLogger';
 import {APIErrorCodes} from '@fluxer/constants/src/ApiErrorCodes';
-import {msg} from '@lingui/core/macro';
 
+// Startup diagnostics (2026.1216.67): init-start never printed, so
+// the stop follows this initialization half. This module now holds
+// only constants/Sets; msg/Logger moved to RestTransportInitMsg.
+// init-start absent = constants/Set half; init-end printed but
+// init-msg-start absent = msg/Logger half. Diagnostic only, never
+// a shipped fix; the structural fix removes these splits.
 console.info('[startup-stage] rest-transport-init-start');
-export const TOO_MANY_REQUESTS_DESCRIPTOR = msg({message: 'Too many requests. Try again later.'});
-export const log = new Logger('RestClient');
 export const RETRY_BACKOFF_BASE_MS = 1000;
 export const RETRY_BACKOFF_CAP_MS = 30_000;
 export const RETRY_BACKOFF_FACTOR = 2;
