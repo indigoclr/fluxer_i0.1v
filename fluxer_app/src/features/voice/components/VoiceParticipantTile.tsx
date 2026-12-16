@@ -68,6 +68,7 @@ import {
 } from '@app/features/voice/components/AudioShareArrivalProof';
 import {
 	isAudioShareOnlyPublications,
+	isAudioSharePlaceholderVideoPublication,
 	type AudioSharePublicationLike,
 } from '@app/features/voice/components/mixer/AudioShareOutput';
 import {useVoiceTileGroup} from '@app/features/voice/components/VoiceTileGroupContext';
@@ -384,17 +385,21 @@ const VoiceParticipantTileInner = observer(function VoiceParticipantTileInner({
 		isScreenShare,
 	);
 	const hasScreenShareAudio = Boolean(screenShareAudioPublication);
-	// Audio-only share card: placeholder ref backed by a live
-	// ScreenShareAudio publication and no live video share.
-	// Source + liveness decide, never the published track name.
+	// Audio-share card: black placeholder video track (or a
+	// legacy synthesized ref) backed by a live
+	// ScreenShareAudio publication and no live REAL video
+	// share. A real video track ref never reads as audio
+	// share. Buffering/watch-failed surfaces stay suppressed
+	// for it: ~0 fps black is the intended picture.
 	const isAudioOnlyScreenShare =
 		isScreenShare &&
-		!isTrackReference(trackRef) &&
+		(!isTrackReference(trackRef) ||
+			isAudioSharePlaceholderVideoPublication(trackRef.publication as AudioSharePublicationLike)) &&
 		screenShareAudioPublication != null &&
 		isAudioShareOnlyPublications(
 			Array.from(participant.trackPublications.values()) as Array<AudioSharePublicationLike>,
 		);
-	// Arrival proof, hops 2-3: placeholder tile rendered, and
+	// Arrival proof, hops 3-4: audio-share tile rendered, and
 	// (once watching) the audio track actually subscribed.
 	const audioShareTrackSid = isAudioOnlyScreenShare ? (screenShareAudioPublication?.trackSid ?? null) : null;
 	const isAudioShareSubscribed =
@@ -402,7 +407,7 @@ const VoiceParticipantTileInner = observer(function VoiceParticipantTileInner({
 	useEffect(() => {
 		if (!isAudioOnlyScreenShare || isOwnScreenShare) return;
 		if (noteAudioShareTileRendered(identity, audioShareTrackSid)) {
-			logger.info('Audio-share placeholder tile rendered', {
+			logger.info('Audio-share tile rendered', {
 				participantIdentity: identity,
 				trackSid: audioShareTrackSid,
 				arrival: getAudioShareArrivalCounters(),
@@ -994,9 +999,10 @@ const VoiceParticipantTileInner = observer(function VoiceParticipantTileInner({
 			);
 		}
 		if (isAudioOnlyScreenShare && !isOwnScreenShare) {
-			// No video will ever arrive: the card itself is the
-			// share. Avatar + LIVE badge, watch overlay and
-			// volume controls ride on top of this surface.
+			// Not watching yet (black video unsubscribed): the
+			// card itself is the share surface. Avatar + LIVE
+			// badge, watch overlay and volume controls ride
+			// on top; watching subscribes black video + audio.
 			return (
 				<ScreenSharePlaceholder
 					guildId={guildId}
