@@ -280,12 +280,33 @@ Busインサート入り）での表示／無音／二重化確認も必須。�
 
 ### 現在の状態（2026-12-16）
 
-- **現行HEADの正はこの1行だけである: 対象HEAD `e5c573fc` に対する
+- **現行HEADの正はこの1行だけである: 対象HEAD `6a64ad7c` に対する
   未コミット修正まで。Windows最新ビルド2026.1216.40（x64、
   337,683,793 bytes、HEAD `7bc707de`）成功、Linux最新ビルド
   2026.1216.40（332,986,507 bytes、HEAD `09e6eea1`）成功・CIスモーク証明通過、
   Windows共通影響・監査中高修正は未ビルド、実機全門未了。本文書の他の
   HEAD記載は履歴・監査対象であり現行HEADではない。**
+
+- Windows CI失敗2系統修正（対象HEAD `6a64ad7c` に対する未コミット修正、
+  未ビルド・実機未検証）: Windows 2026.1216.45の実dist renderer証明は
+  通過した（2664 files、2663 sha256-verified assets、digest
+  `850a00dedbeb`）。x64のBuild unpacked app失敗は、`package:dir`も
+  workflowもstudio-engineをビルドせずbeforePack証明だけが
+  `dist-bin/studio-engine.exe`を要求する配線欠落であり、
+  `package:dir`はelectron-builder実行前に、パッケージ対象
+  platform/archから導出したRust target（Windows
+  x64=`x86_64-pc-windows-msvc`、Windows
+  arm64=`aarch64-pc-windows-msvc`、Linux
+  x64=`x86_64-unknown-linux-gnu`等）を明示してstudio-engineを
+  ビルドし、検証付きで`native/studio-engine/dist-bin/`へ配置しなければ
+  ならず、エンジン欠落・arch不一致のままパッケージを通してはならない
+  （CI・ローカル共通の順序とし、beforePack/afterPackのarch一致証明は
+  維持する）。arm64のJS unit tests失敗2件は実装欠陥ではなくテストの
+  順序前提であり、gate ack証明のテストはready到達を証明とみなさず、
+  対象routeのack到着を待ってから不一致・終了時の破棄を検証し、
+  エンジン終了は壁時計ではなく証明確立後の決定的トリガーで起こすこと
+  （遅いランナーでも順序が崩れないこと）。実機全門未了で、テスト緑を
+  実機保証と書かない。HEAD表記は§0.5「現在の状態」冒頭の1行を正とする。
 
 - Windows CIテスト失敗修正（対象HEAD `2fd34d3e` に対する未コミット修正、
   未ビルド・実機未検証）: Windows 2026.1216.43のJS unit tests失敗30件は
