@@ -448,14 +448,34 @@ export interface DiscordBotState {
 	readonly decodeErrors: number;
 	/** WAN receive diagnostics (2026-12-15): RTP packets declared
 	 * lost by the reorder buffer, packets that arrived out of
-	 * order, late/duplicate packets dropped, and Opus PLC frames
-	 * inserted at the loss position. Same-host/LAN receive shows
-	 * ~0 here; remote receive choppiness must show up in these
-	 * numbers instead of being invisible. */
+	 * order, late/duplicate packets dropped, and tick PLC frames
+	 * concealed by the pacing tick (the single PLC layer; decode
+	 * inserts no Opus PLC). Same-host/LAN receive shows ~0 here;
+	 * remote receive choppiness must show up in these numbers
+	 * instead of being invisible. */
 	readonly receivedLostPackets: number;
 	readonly receivedReorderedPackets: number;
 	readonly receivedLatePackets: number;
 	readonly receivedPlcFrames: number;
+	/** Receive stream lifecycle: per-user stream errors, clean
+	 * ends, and resubscribe attempts actually fired (a stale
+	 * generation-bound timer that drops itself counts nothing). */
+	readonly receiveStreamErrors: number;
+	readonly receiveStreamEnds: number;
+	readonly receiveStreamResubscribes: number;
+	/** Per-speaker queue cap drop-oldest, in interleaved samples. */
+	readonly receiveQueueDroppedSamples: number;
+	/** Renderer pending-chunk drops (20 ms frames) while the
+	 * playback player was starting/stopped, reported over IPC. */
+	readonly receivePendingDroppedFrames: number;
+	/** Renderer worklet underrun sample-frames and prebuffer
+	 * re-primes for Discord receive, reported over IPC. */
+	readonly receiveWorkletUnderrunFrames: number;
+	readonly receiveWorkletReprimes: number;
+	/** Silence keepalive frames emitted while receiving so the
+	 * renderer ring stays primed between utterances. Never
+	 * counted as sink/proof frames. */
+	readonly receiveSilenceKeepaliveFrames: number;
 	readonly receivePeakDb: number;
 	readonly connectionStatus: string;
 	readonly rejoinAttempts: number;
@@ -813,7 +833,13 @@ interface ClientLike {
 	rest?: {get(route: string, options?: {query?: URLSearchParams}): Promise<unknown>};
 }
 interface VoiceReceiverLike {
-	speaking: {on(event: string, handler: (userId: string) => void): void};
+	/** @discordjs/voice SpeakingMap: an EventEmitter whose
+	 * currently-speaking users live in `users` (Map userId ->
+	 * speaking-since ms). It has no keys() of its own. */
+	speaking: {
+		on(event: string, handler: (userId: string) => void): void;
+		users?: Map<string, number>;
+	};
 	subscribe(
 		userId: string,
 		options?: unknown,
@@ -1161,6 +1187,10 @@ let botCanSpeak = true;
 let lastError: string | null = null;
 let lastMessageAt = 0;
 let receiving = false;
+/** Bumped whenever receive state is torn down (receiving off,
+ * leave, deafen, destroyed): a resubscribe timer captured under
+ * an older generation must not resurrect a subscription. */
+let receiveGeneration = 0;
 let receivedBytes = 0;
 let sentPcmBytes = 0;
 let receivedPcmBytes = 0;
@@ -1304,6 +1334,12 @@ function resetReceivePlaybackProof(): void {
 	lastDecodedPcmAtMs = null;
 	receiveRendererSinkFrames = 0;
 	receiveRendererSinkBaseline = null;
+	receivePendingDroppedFrames = 0;
+	receiveWorkletUnderrunFrames = 0;
+	receiveWorkletReprimes = 0;
+	for (const key of Object.keys(receiveRendererCounterBaselines)) {
+		receiveRendererCounterBaselines[key] = null;
+	}
 	lastReceiveRendererSinkAtMs = null;
 	receiveRendererContextState = null;
 	receivePlaybackError = null;
@@ -1344,6 +1380,32 @@ export function noteDiscordReceivePlaybackReport(report: unknown): void {
 	// one can name a failure, but suppressing it could hide a
 	// real sink failure before any frame this join. Frames
 	// themselves never carry over (baseline above).
+	// Renderer cumulative drop/underrun/reprime counters: same
+	// baseline rule as sink frames, so a previous join's totals
+	// never leak into this one and a renderer restart re-baselines.
+	const rendererDelta = (key: string): number | null => {
+		const value = record[key];
+		if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return null;
+		const capped = Math.min(Math.floor(value), Number.MAX_SAFE_INTEGER);
+		const baseline = receiveRendererCounterBaselines[key] ?? null;
+		if (baseline == null || capped < baseline) {
+			receiveRendererCounterBaselines[key] = capped;
+			return 0;
+		}
+		return capped - baseline;
+	};
+	const pendingDropped = rendererDelta('pendingDroppedFrames');
+	if (pendingDropped != null) {
+		receivePendingDroppedFrames = Math.max(receivePendingDroppedFrames, pendingDropped);
+	}
+	const workletUnderrun = rendererDelta('workletUnderrunFrames');
+	if (workletUnderrun != null) {
+		receiveWorkletUnderrunFrames = Math.max(receiveWorkletUnderrunFrames, workletUnderrun);
+	}
+	const workletReprimes = rendererDelta('workletReprimes');
+	if (workletReprimes != null) {
+		receiveWorkletReprimes = Math.max(receiveWorkletReprimes, workletReprimes);
+	}
 	if (typeof record.contextState === 'string' && record.contextState.length <= 32) {
 		receiveRendererContextState = record.contextState;
 	}
@@ -1362,6 +1424,22 @@ let receivedLostPackets = 0;
 let receivedReorderedPackets = 0;
 let receivedLatePackets = 0;
 let receivedPlcFrames = 0;
+let receiveStreamErrors = 0;
+let receiveStreamEnds = 0;
+let receiveStreamResubscribes = 0;
+let receiveQueueDroppedSamples = 0;
+let receivePendingDroppedFrames = 0;
+let receiveWorkletUnderrunFrames = 0;
+let receiveWorkletReprimes = 0;
+let receiveSilenceKeepaliveFrames = 0;
+/** Renderer cumulative counters (pending drops, worklet
+ * underrun/reprimes) never reset on join; the first report
+ * after a proof reset is baseline only, like sink frames. */
+const receiveRendererCounterBaselines: Record<string, number | null> = {
+	pendingDroppedFrames: null,
+	workletUnderrunFrames: null,
+	workletReprimes: null,
+};
 let receivePeakDb = -120;
 let botSelfMute = false;
 let botSelfDeaf = false;
@@ -1673,6 +1751,11 @@ function mixOneReceiveFrame(): Float32Array | null {
 			} else {
 				frame = plcFrame(speaker.lastFrame, speaker.missingTicks);
 			}
+			// Single PLC layer: this tick concealment is the only
+			// PLC. Decode inserts no Opus PLC frames, so a gap the
+			// tick already concealed during the reorder wait is
+			// never lengthened a second time at decode.
+			if (speaker.missingTicks < RECEIVE_PLC_FRAMES) receivedPlcFrames += 1;
 			speaker.missingTicks += 1;
 			if (speaker.missingTicks > RECEIVE_PLC_FRAMES + RECEIVE_SILENCE_FRAMES) {
 				receiveSpeakers.delete(userId);
@@ -1706,6 +1789,7 @@ function receiveTick(): void {
 		// Drop queued receive audio instead of playing it out
 		// after a server/self deafen lands mid-utterance.
 		receiveSpeakers.clear();
+		receiveKeepaliveArmed = false;
 		if (receiveTickTimer != null) clearInterval(receiveTickTimer);
 		receiveTickTimer = null;
 		receiveNextTickAtMs = 0;
@@ -1727,6 +1811,25 @@ function receiveTick(): void {
 		if (frame == null) break;
 		frames.push(frame);
 	}
+	const realFrames = frames.length;
+	if (frames.length < framesDue && receiveKeepaliveArmed) {
+		// Silence keepalive (chosen over removing the worklet
+		// reprime): while receiving, main keeps emitting the
+		// 20 ms timeline as silence between utterances so the
+		// renderer ring stays primed at its standing fill. The
+		// alternative (never reprime + 60 ms prebuffer) leaves
+		// the ring at zero standing fill after every gap, so
+		// each later IPC/network jitter underruns again; a
+		// continuous timeline is also the same contract the
+		// tick PLC tail already provides inside an utterance.
+		// Keepalive silence is counted separately and never as
+		// sink/proof frames (see below and the renderer, which
+		// does not count all-zero chunks as proof either).
+		while (frames.length < framesDue) {
+			frames.push(new Float32Array(RECEIVE_FRAME_FRAMES * 2));
+			receiveSilenceKeepaliveFrames += 1;
+		}
+	}
 	if (frames.length === 0) {
 		if (receiveTickTimer != null) clearInterval(receiveTickTimer);
 		receiveTickTimer = null;
@@ -1746,35 +1849,52 @@ function receiveTick(): void {
 		// Decoded audio with nowhere to play is a named sink
 		// failure, never silent drop (the old optional-call
 		// discarded every frame while state claimed 再生).
-		noteReceiveSinkFailure(
-			'Discord受信の再生sinkが接続されていません。アプリ画面を開いて出力デバイスを確認してください。',
-		);
+		// Pure keepalive silence names nothing: it retries every
+		// tick and the first real frame names a missing sink.
+		if (realFrames > 0) {
+			noteReceiveSinkFailure(
+				'Discord受信の再生sinkが接続されていません。アプリ画面を開いて出力デバイスを確認してください。',
+			);
+		}
 		return;
 	}
 	try {
 		const delivered = receivePcmSink(chunk);
 		if (delivered === false) {
-			noteReceiveSinkFailure(
-				'Discord受信音声を再生画面へ届けられませんでした。アプリ画面を開いて出力デバイスを確認してください。',
-			);
+			if (realFrames > 0) {
+				noteReceiveSinkFailure(
+					'Discord受信音声を再生画面へ届けられませんでした。アプリ画面を開いて出力デバイスを確認してください。',
+				);
+			}
 			return;
 		}
-		receiveSinkFrames += frames.length;
+		// Only real (speech/PLC/silence-tail) frames count as
+		// sink delivery; keepalive silence must not inflate the
+		// playback proof or the delivered-bytes diagnostic.
+		receiveSinkFrames += realFrames;
 		// s16-equivalent bytes, matching the pre-proof scale.
-		receivedPcmBytes += chunk.length * 2;
-		lastReceiveSinkAtMs = Date.now();
+		receivedPcmBytes += realFrames * RECEIVE_FRAME_FRAMES * 2 * 2;
+		if (realFrames > 0) lastReceiveSinkAtMs = Date.now();
 		if (receiveRendererSinkFrames > 0) receivePlaybackError = null;
 	} catch (error) {
 		// Playback sink failure must not break the voice
-		// connection, but it must be named in state.
-		noteReceiveSinkFailure(
-			`Discord受信の再生sinkでエラーが発生しました: ${error instanceof Error ? error.message : String(error)}`,
-		);
+		// connection, but it must be named in state. Keepalive
+		// silence alone does not name it (see above).
+		if (realFrames > 0) {
+			noteReceiveSinkFailure(
+				`Discord受信の再生sinkでエラーが発生しました: ${error instanceof Error ? error.message : String(error)}`,
+			);
+		}
 	}
 }
 
+/** Silence keepalive armed while receiving (set on receiving
+ * start and on first queued audio; cleared by every receive
+ * teardown via clearReceiveDecoders / deafen). */
+let receiveKeepaliveArmed = false;
+
 function ensureReceiveTick(): void {
-	if (receiveTickTimer == null && receiveSpeakers.size > 0) {
+	if (receiveTickTimer == null && (receiveSpeakers.size > 0 || receiveKeepaliveArmed)) {
 		receiveNextTickAtMs = Date.now() + RECEIVE_TICK_MS;
 		receiveTickTimer = setInterval(receiveTick, RECEIVE_TICK_MS);
 	}
@@ -1813,8 +1933,14 @@ export function queueReceivedPcm(userId: string, samples: Float32Array): void {
 	joined.set(speaker.buffer);
 	joined.set(samples, speaker.buffer.length);
 	const capSamples = RECEIVE_QUEUE_CAP_FRAMES * RECEIVE_FRAME_FRAMES * 2;
-	speaker.buffer = joined.length > capSamples ? joined.slice(joined.length - capSamples) : joined;
+	if (joined.length > capSamples) {
+		receiveQueueDroppedSamples += joined.length - capSamples;
+		speaker.buffer = joined.slice(joined.length - capSamples);
+	} else {
+		speaker.buffer = joined;
+	}
 	speaker.missingTicks = 0;
+	receiveKeepaliveArmed = true;
 	ensureReceiveTick();
 }
 
@@ -1825,6 +1951,16 @@ export function receiveSpeakerQueuedSamples(userId: string): number {
 
 /** Consecutive stream failures per user (resubscribe backoff). */
 const receiveStreamFailures = new Map<string, number>();
+/** Start of the current continuous-data run per user. The
+ * backoff resets only after RECEIVE_BACKOFF_RESET_MS of
+ * continuous data: a single packet after a decrypt failure
+ * used to reset the backoff, so a stream that delivered one
+ * packet then died again looped at the 50 ms floor forever. */
+const receiveStreamDataSinceMs = new Map<string, number>();
+export const RECEIVE_BACKOFF_RESET_MS = 1_000;
+/** Packet gap beyond this breaks a continuous-data run
+ * (packets arrive every 20 ms; 250 ms tolerates jitter). */
+export const RECEIVE_DATA_CONTINUITY_GAP_MS = 250;
 
 /** Resubscribe delay after the n-th consecutive stream failure:
  * 50 ms first (decrypt ratchet usually recovers at once), then
@@ -1840,21 +1976,137 @@ export function receiveResubscribeDelayMs(consecutiveFailures: number): number {
  * queued audio or kill playback: the queue and last frame stay,
  * the pacing tick plays the queue out, then PLC/fade + silence
  * tail (mixOneReceiveFrame) bridges until the resubscribed
- * stream delivers again. Returns the resubscribe delay for an
- * error (null for a clean end / when not receiving).
+ * stream delivers again. Returns the resubscribe delay, or null
+ * when no resubscribe should be scheduled: not receiving, or a
+ * clean end from a user who is no longer speaking (normal
+ * utterance end; the next speaking-start resubscribes). A clean
+ * end while the user is STILL speaking is premature (the
+ * library's silence-timeout end cannot fire mid-speech), so it
+ * resubscribes with the same backoff as an error instead of
+ * abandoning a continuously speaking user until their next
+ * utterance.
  */
-export function noteReceiveStreamFailure(userId: string, isError: boolean): number | null {
+export function noteReceiveStreamFailure(
+	userId: string,
+	isError: boolean,
+	stillSpeaking = false,
+): number | null {
 	ensureReceiveTick();
-	if (!isError) return null;
+	receiveStreamDataSinceMs.delete(userId);
+	if (isError) receiveStreamErrors += 1;
+	else receiveStreamEnds += 1;
+	if (!isError && !stillSpeaking) return null;
 	const failures = (receiveStreamFailures.get(userId) ?? 0) + 1;
 	if (!receiveStreamFailures.has(userId)) pruneBoundedMap(receiveStreamFailures, RECEIVE_USER_MAP_CAP);
 	receiveStreamFailures.set(userId, failures);
 	return receiving ? receiveResubscribeDelayMs(failures) : null;
 }
 
-/** Real decoded data resets the failure backoff. */
-export function noteReceiveStreamData(userId: string): void {
-	receiveStreamFailures.delete(userId);
+/** Consecutive stream failures for one user; diagnostics/tests. */
+export function receiveStreamFailureCount(userId: string): number {
+	return receiveStreamFailures.get(userId) ?? 0;
+}
+
+/**
+ * Real decoded data: the failure backoff resets only once data
+ * has flowed continuously for RECEIVE_BACKOFF_RESET_MS. A gap
+ * beyond RECEIVE_DATA_CONTINUITY_GAP_MS (or a stream failure,
+ * which clears the run) restarts the clock.
+ */
+export function noteReceiveStreamData(userId: string, nowMs: number = Date.now()): void {
+	const lastAtMs = lastReceiveDataAtMs.get(userId);
+	let sinceMs = receiveStreamDataSinceMs.get(userId);
+	if (sinceMs == null || lastAtMs == null || nowMs - lastAtMs > RECEIVE_DATA_CONTINUITY_GAP_MS) {
+		sinceMs = nowMs;
+		if (!receiveStreamDataSinceMs.has(userId)) {
+			pruneBoundedMap(receiveStreamDataSinceMs, RECEIVE_USER_MAP_CAP);
+		}
+		receiveStreamDataSinceMs.set(userId, sinceMs);
+	}
+	if (!lastReceiveDataAtMs.has(userId)) pruneBoundedMap(lastReceiveDataAtMs, RECEIVE_USER_MAP_CAP);
+	lastReceiveDataAtMs.set(userId, nowMs);
+	if (nowMs - sinceMs >= RECEIVE_BACKOFF_RESET_MS) {
+		receiveStreamFailures.delete(userId);
+	}
+}
+
+/**
+ * Currently-speaking user ids from a @discordjs/voice
+ * SpeakingMap. The library shape is `speaking.users`
+ * (Map userId -> since ms); SpeakingMap itself has no keys().
+ * The old `speaking.keys()` read therefore always yielded
+ * nobody, so enabling receive mid-utterance subscribed no one
+ * until the next speaking-start. Compat fallbacks (a Map-like
+ * speaking, a Set/array users) keep a library shape change
+ * from silently returning to that defect. Never throws.
+ */
+export function discordSpeakingUserIds(speaking: unknown): Array<string> {
+	const ids = new Set<string>();
+	const collect = (source: unknown): boolean => {
+		try {
+			if (source == null || typeof source !== 'object') return false;
+			const keys = (source as {keys?: unknown}).keys;
+			if (typeof keys === 'function') {
+				for (const key of (keys as () => Iterable<unknown>).call(source)) {
+					if (typeof key === 'string' && key !== '') ids.add(key);
+				}
+				return true;
+			}
+			if (Array.isArray(source)) {
+				for (const entry of source) {
+					if (typeof entry === 'string' && entry !== '') ids.add(entry);
+					else if (Array.isArray(entry) && typeof entry[0] === 'string') ids.add(entry[0]);
+				}
+				return true;
+			}
+			return false;
+		} catch {
+			return false;
+		}
+	};
+	try {
+		const users = (speaking as {users?: unknown} | null | undefined)?.users;
+		if (!collect(users)) collect(speaking);
+	} catch {
+		// Best-effort; the next speaking start subscribes.
+	}
+	return [...ids];
+}
+
+/** Whether one user is currently speaking (see above). */
+export function discordUserIsSpeaking(speaking: unknown, userId: string): boolean {
+	try {
+		const users = (speaking as {users?: {has?: unknown}} | null | undefined)?.users;
+		if (users != null && typeof users.has === 'function') {
+			return (users.has as (id: string) => boolean).call(users, userId) === true;
+		}
+	} catch {
+		// Fall through to the id list.
+	}
+	return discordSpeakingUserIds(speaking).includes(userId);
+}
+
+/**
+ * A scheduled resubscribe fires only under the exact join +
+ * receive generation it was scheduled in, while still
+ * receiving. Leave/rejoin, receiving off/on, deafen and
+ * connection destruction all bump a generation, so a stale
+ * timer can never resurrect a subscription into a later
+ * session (where it would subscribe a possibly silent user
+ * and churn a stream/decoder).
+ */
+export function isReceiveResubscribeCurrent(
+	capturedJoinGeneration: number,
+	capturedReceiveGeneration: number,
+	joinGeneration: number,
+	receiveGenerationNow: number,
+	receivingNow: boolean,
+): boolean {
+	return (
+		receivingNow &&
+		capturedJoinGeneration === joinGeneration &&
+		capturedReceiveGeneration === receiveGenerationNow
+	);
 }
 
 /** Drop oldest entries until a per-user bookkeeping map fits. */
@@ -1881,8 +2133,10 @@ function pruneBoundedMap<K, V>(map: Map<K, V>, cap: number): void {
  * handler: in-order packets pass immediately (zero added latency
  * in the stable case), out-of-order packets wait up to
  * RECEIVE_REORDER_WINDOW_MS for the missing sequence, a gap that
- * outlives the window is declared lost (counted, and concealed
- * with Opus PLC at the correct position by the decode handler),
+ * outlives the window is declared lost (counted; concealed by
+ * the pacing tick's PLC, the single PLC layer — decode inserts
+ * no Opus PLC, which used to double-conceal a gap the tick had
+ * already bridged during the reorder wait),
  * and late/duplicate packets are dropped instead of decoded out
  * of order. Sequence arithmetic is 16-bit wrap-safe; a jump far
  * beyond the window resyncs (SSRC reuse / new session) instead
@@ -1890,9 +2144,6 @@ function pruneBoundedMap<K, V>(map: Map<K, V>, cap: number): void {
  */
 export const RECEIVE_REORDER_WINDOW_MS = 80;
 export const RECEIVE_REORDER_MAX_PACKETS = 25; // 500 ms hard cap
-export const RECEIVE_MAX_PLC_INSERT_FRAMES = 5;
-/** Pending PLC older than this is stale (utterance already over). */
-export const RECEIVE_PLC_PENDING_TTL_MS = 500;
 
 /** Forward distance from `expected` to `seq` in 16-bit RTP space. */
 export function rtpSeqDiff(seq: number, expected: number): number {
@@ -1913,6 +2164,17 @@ export class RtpReorderBuffer {
 
 	get hasGap(): boolean {
 		return this.gapSinceMs != null && this.buffered.size > 0;
+	}
+
+	/** Ms until the current gap's flush is due (null = no gap).
+	 * The flush timer re-arms from this whenever a gap remains
+	 * after a flush (a second missing sequence behind the first
+	 * released run) or the gap moved while the timer was
+	 * pending; without re-arming those buffered packets waited
+	 * for a later arrival that might never come. */
+	flushDueInMs(nowMs: number): number | null {
+		if (!this.hasGap || this.gapSinceMs == null) return null;
+		return Math.max(0, this.gapSinceMs + RECEIVE_REORDER_WINDOW_MS - nowMs);
 	}
 
 	reset(): void {
@@ -2007,22 +2269,12 @@ export class RtpReorderBuffer {
 	}
 }
 
-/** PLC frames to insert before the next real packet for a user:
- * capped, and zero when the loss is stale (utterance ended). */
-export function receivePlcFramesToInsert(pending: number, ageMs: number): number {
-	if (!Number.isFinite(pending) || pending <= 0) return 0;
-	if (!Number.isFinite(ageMs) || ageMs > RECEIVE_PLC_PENDING_TTL_MS) return 0;
-	return Math.min(Math.floor(pending), RECEIVE_MAX_PLC_INSERT_FRAMES);
-}
-
 interface ReorderEntry {
 	buffer: RtpReorderBuffer;
 	timer: ReturnType<typeof setTimeout> | null;
 }
 const reorderBySsrc = new Map<number, ReorderEntry>();
-/** Declared-lost frames awaiting PLC insertion, per user. */
-const pendingPlcByUser = new Map<string, {frames: number; atMs: number}>();
-/** Last decoded-packet time per user (error resubscribe gate). */
+/** Last decoded-packet time per user (data-continuity clock). */
 const lastReceiveDataAtMs = new Map<string, number>();
 const lastReceiveResubscribeAtMs = new Map<string, number>();
 
@@ -2031,10 +2283,10 @@ function clearReceiveReorder(): void {
 		if (entry.timer != null) clearTimeout(entry.timer);
 	}
 	reorderBySsrc.clear();
-	pendingPlcByUser.clear();
 	lastReceiveDataAtMs.clear();
 	lastReceiveResubscribeAtMs.clear();
 	receiveStreamFailures.clear();
+	receiveStreamDataSinceMs.clear();
 }
 
 /**
@@ -2048,32 +2300,38 @@ function clearReceiveReorder(): void {
 function installReceiveReorder(receiver: VoiceReceiverLike | undefined): void {
 	if (receiver == null || typeof receiver.onUdpMessage !== 'function') return;
 	const original = receiver.onUdpMessage.bind(receiver);
-	const deliver = (ssrc: number, release: RtpRelease): void => {
+	const deliver = (_ssrc: number, release: RtpRelease): void => {
 		receivedLostPackets += release.lost;
 		receivedReorderedPackets += release.reordered;
 		receivedLatePackets += release.droppedLate;
-		if (release.lost > 0 && receiving) {
-			// Conceal at the exact timeline position: the decode
-			// handler inserts PLC frames before this user's next
-			// real packet.
-			try {
-				const userId = receiver.ssrcMap?.get(ssrc)?.userId;
-				if (userId != null) {
-					if (!pendingPlcByUser.has(userId)) pruneBoundedMap(pendingPlcByUser, RECEIVE_USER_MAP_CAP);
-					const pending = pendingPlcByUser.get(userId);
-					pendingPlcByUser.set(userId, {
-						frames: Math.min(
-							(pending?.frames ?? 0) + release.lost,
-							RECEIVE_MAX_PLC_INSERT_FRAMES,
-						),
-						atMs: Date.now(),
-					});
-				}
-			} catch {
-				// SSRC map shape changed: loss is still counted.
-			}
-		}
+		// Declared loss needs no decode-side action: the pacing
+		// tick's PLC (single PLC layer) already bridged the gap
+		// while the reorder window ran, and bridges any remainder
+		// if the queue empties. Inserting Opus PLC here too
+		// lengthened the same gap twice.
 		for (const packet of release.packets) original(packet);
+	};
+	// Flush timer with re-arm: after a flush, a remaining gap
+	// (second missing sequence behind the released run) gets a
+	// fresh timer for its own window instead of waiting for a
+	// later packet arrival that might never come.
+	const armFlush = (entry: ReorderEntry, ssrc: number): void => {
+		if (entry.timer != null || !entry.buffer.hasGap) return;
+		const delayMs = Math.max(
+			1,
+			entry.buffer.flushDueInMs(Date.now()) ?? RECEIVE_REORDER_WINDOW_MS,
+		);
+		entry.timer = setTimeout(() => {
+			entry.timer = null;
+			try {
+				deliver(ssrc, entry.buffer.flushExpired(Date.now()));
+			} catch {
+				// Flush failure must not break the connection;
+				// buffered packets release on later arrivals.
+			}
+			armFlush(entry, ssrc);
+		}, delayMs);
+		entry.timer.unref?.();
 	};
 	receiver.onUdpMessage = (msg: Buffer): void => {
 		try {
@@ -2100,18 +2358,7 @@ function installReceiveReorder(receiver: VoiceReceiverLike | undefined): void {
 			}
 			const current = entry;
 			deliver(ssrc, current.buffer.push(seq, msg, Date.now()));
-			if (current.buffer.hasGap && current.timer == null) {
-				current.timer = setTimeout(() => {
-					current.timer = null;
-					try {
-						deliver(ssrc, current.buffer.flushExpired(Date.now()));
-					} catch {
-						// Flush failure must not break the connection;
-						// buffered packets release on later arrivals.
-					}
-				}, RECEIVE_REORDER_WINDOW_MS);
-				current.timer.unref?.();
-			}
+			armFlush(current, ssrc);
 		} catch {
 			original(msg);
 		}
@@ -2127,6 +2374,10 @@ function clearReceiveDecoders(): void {
 	receiveTickTimer = null;
 	receiveNextTickAtMs = 0;
 	receiveSpeakers.clear();
+	receiveKeepaliveArmed = false;
+	// Every receive teardown invalidates pending resubscribe
+	// timers captured under the old generation.
+	receiveGeneration += 1;
 	clearReceiveReorder();
 }
 let notificationSink: ((notification: DiscordNotification) => void) | null = null;
@@ -2958,6 +3209,14 @@ export function getDiscordBotState(): DiscordBotState {
 		receivedReorderedPackets,
 		receivedLatePackets,
 		receivedPlcFrames,
+		receiveStreamErrors,
+		receiveStreamEnds,
+		receiveStreamResubscribes,
+		receiveQueueDroppedSamples,
+		receivePendingDroppedFrames,
+		receiveWorkletUnderrunFrames,
+		receiveWorkletReprimes,
+		receiveSilenceKeepaliveFrames,
 		receivePeakDb: Math.round(receivePeakDb * 10) / 10,
 		connectionStatus: connection?.state?.status ?? 'none',
 		rejoinAttempts: (connection as {rejoinAttempts?: number} | null)?.rejoinAttempts ?? 0,
@@ -4192,6 +4451,11 @@ export async function joinDiscordVoice(
 		receivedReorderedPackets = 0;
 		receivedLatePackets = 0;
 		receivedPlcFrames = 0;
+		receiveStreamErrors = 0;
+		receiveStreamEnds = 0;
+		receiveStreamResubscribes = 0;
+		receiveQueueDroppedSamples = 0;
+		receiveSilenceKeepaliveFrames = 0;
 		receivePeakDb = -120;
 		// Opus decoder for receive playback (direct dependency,
 		// shipped in the portable build). Missing decoder degrades
@@ -4327,11 +4591,13 @@ export async function joinDiscordVoice(
 				}
 				userStream.on('data', (chunk: Buffer) => {
 					if (receiveStreams.get(userId) !== userStream) return;
+					// A packet racing receiving-off/destroy must not
+					// queue audio or re-arm the silence keepalive
+					// into a session that already tore down.
+					if (!receiving) return;
 					receivedBytes += chunk.length;
 					receivedPackets += 1;
 					noteReceiveStreamData(userId);
-					pruneBoundedMap(lastReceiveDataAtMs, RECEIVE_USER_MAP_CAP);
-					lastReceiveDataAtMs.set(userId, Date.now());
 					if (decoder == null) {
 						noteReceiveSinkFailure(
 							'Discord受信音声のデコーダ（opusscript）が無いため再生できません。',
@@ -4339,34 +4605,12 @@ export async function joinDiscordVoice(
 						return;
 					}
 					try {
-						// Declared-lost frames before this packet:
-						// Opus PLC (empty payload) keeps the 20 ms
-						// timeline and decoder state continuous
-						// instead of compressing the gap into a
-						// discontinuity. opusscript returns a 60 ms
-						// buffer; only the first 20 ms is the frame.
-						const pending = pendingPlcByUser.get(userId);
-						if (pending != null) {
-							pendingPlcByUser.delete(userId);
-							const insert = receivePlcFramesToInsert(
-								pending.frames,
-								Date.now() - pending.atMs,
-							);
-							for (let i = 0; i < insert; i++) {
-								const plcPcm = decoder.decode(Buffer.alloc(0)).subarray(
-									0,
-									RECEIVE_FRAME_FRAMES * 2 * 2,
-								);
-								const plcSamples = new Float32Array(
-									Math.floor(plcPcm.length / 2),
-								);
-								for (let s = 0; s < plcSamples.length; s++) {
-									plcSamples[s] = plcPcm.readInt16LE(s * 2) / 32768;
-								}
-								receivedPlcFrames += 1;
-								queueReceivedPcm(userId, plcSamples);
-							}
-						}
+						// Single PLC layer: no Opus PLC insertion here.
+						// Declared-lost frames were already concealed
+						// by the pacing tick's PLC while the reorder
+						// window ran; inserting decoder PLC frames
+						// before this packet lengthened the same gap
+						// a second time (double concealment/drone).
 						const pcm = decoder.decode(chunk);
 						// Decode is not playback: receivedPcmBytes
 						// only grows at the sink (receiveTick).
@@ -4397,6 +4641,36 @@ export async function joinDiscordVoice(
 					}
 					return true;
 				};
+				// Generation-bound resubscribe: the timer fires
+				// only in the join + receive generation that
+				// scheduled it, on this same connection, while
+				// still receiving. A leave/rejoin or receiving
+				// off/on in between drops it instead of
+				// resurrecting a subscription into the new
+				// session.
+				const scheduleResubscribe = (delay: number): void => {
+					pruneBoundedMap(lastReceiveResubscribeAtMs, RECEIVE_USER_MAP_CAP);
+					lastReceiveResubscribeAtMs.set(userId, Date.now());
+					const capturedJoinGeneration = voiceJoinGeneration;
+					const capturedReceiveGeneration = receiveGeneration;
+					const subscribe = subscribeReceiveUser;
+					setTimeout(() => {
+						if (
+							connection !== current ||
+							!isReceiveResubscribeCurrent(
+								capturedJoinGeneration,
+								capturedReceiveGeneration,
+								voiceJoinGeneration,
+								receiveGeneration,
+								receiving,
+							)
+						) {
+							return;
+						}
+						receiveStreamResubscribes += 1;
+						subscribe?.(userId);
+					}, delay).unref?.();
+				};
 				userStream.on('error', () => {
 					if (!releaseStream()) return;
 					decodeErrors += 1;
@@ -4411,17 +4685,21 @@ export async function joinDiscordVoice(
 					// user, and gating on recent data abandoned
 					// recovery exactly when decrypt kept failing.
 					const delay = noteReceiveStreamFailure(userId, true);
-					if (delay != null) {
-						pruneBoundedMap(lastReceiveResubscribeAtMs, RECEIVE_USER_MAP_CAP);
-						lastReceiveResubscribeAtMs.set(userId, Date.now());
-						setTimeout(() => subscribeReceiveUser?.(userId), delay).unref?.();
-					}
+					if (delay != null) scheduleResubscribe(delay);
 				});
 				userStream.on('end', () => {
 					if (!releaseStream()) return;
-					// Clean end (silence timeout): same queue/PLC
-					// retention; next speaking-start resubscribes.
-					noteReceiveStreamFailure(userId, false);
+					// Clean end: same queue/PLC retention. If the
+					// user is still speaking this end is premature
+					// (the silence-timeout end cannot fire
+					// mid-speech) and resubscribes with backoff;
+					// otherwise the next speaking-start does.
+					const stillSpeaking = discordUserIsSpeaking(
+						current.receiver?.speaking,
+						userId,
+					);
+					const delay = noteReceiveStreamFailure(userId, false, stillSpeaking);
+					if (delay != null) scheduleResubscribe(delay);
 				});
 			} catch {
 				// A failed per-user stream must not drop the voice connection.
@@ -5579,15 +5857,17 @@ export function setDiscordReceiving(enabled: unknown): DiscordActionResult<Disco
 		clearReceiveDecoders();
 	} else {
 		// Subscribe to anyone already speaking: speaking 'start'
-		// only fires on the next utterance otherwise.
-		const speaking = connection?.receiver?.speaking as
-			| {keys?: () => Iterable<string>}
-			| undefined;
-		try {
-			for (const userId of speaking?.keys?.() ?? []) subscribeReceiveUser?.(userId);
-		} catch {
-			// Best-effort; the next speaking start subscribes.
+		// only fires on the next utterance otherwise. The
+		// library shape is speaking.users (a Map); SpeakingMap
+		// itself has no keys() — reading it subscribed nobody.
+		for (const userId of discordSpeakingUserIds(connection?.receiver?.speaking)) {
+			subscribeReceiveUser?.(userId);
 		}
+		// Prime the renderer ring with silence keepalive before
+		// the first utterance, so it never pays the prebuffer
+		// hold (or a reprime) on speech onset.
+		receiveKeepaliveArmed = true;
+		ensureReceiveTick();
 		if (opusDecoderCtor == null) {
 			voiceError = '受信音声のデコーダ（opusscript）がビルドに含まれていないため、受信音声を再生できません。';
 			noteReceiveSinkFailure(voiceError);
