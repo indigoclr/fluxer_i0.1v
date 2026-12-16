@@ -1533,3 +1533,5 @@
 - 2026-12-16 Windows 2026.1216.59（run 49741728197、対象HEAD `40c4ae60`）診断ビルド失敗: 両archともRestTransport/lingui-core-macro段で停止しheartbeatゼロ。macroはコンパイル時変換で実行時importが決着しない診断人工物と確定し、高・実信号1（arm64 RestTransport同期停止未解消）＋中高・証明診断1、監査未通過。通常ビルド／アップロード停止・診断ビルドのみ。macro段除去（他14件順序不変）とmacro／型のみ／コンパイル時変換除外の機械検査を未コミット分として実装中。次は対応表付き再監査→診断ビルド1回でRestTransport本体判定→根本修正。実機全門未了。
 
 - 2026-12-16 Windows 2026.1216.60（run 49746600770、対象HEAD `780b1ce4`）診断ビルド失敗: x64成功337,950,481 bytes、arm64はRestTransport値import14件全完了後、本体import-startで停止しheartbeatゼロ＝本体トップレベル停止と確定、高・実信号1、監査未通過。通常ビルド／アップロード停止・診断ビルドのみ。本体内部マーカー（body-start／class-defined／http-generated／body-end）でコンパイル・codeCache生成とトップレベル実行を分離する診断を未コミット分として実装中。次は対応表付き再監査→診断ビルド1回で停止1点名指し→根本修正。実機全門未了。
+
+- 2026-12-17 Windows 2026.1216.61（run 49823981657、対象HEAD `969bbb98`）診断ビルド失敗: x64成功337,950,801 bytes、arm64はRestTransport本体先頭マーカーbody-start未出力で停止し、評価未開始＝コンパイル／codeCache生成側と確定、高・実信号1、監査未通過。通常ビルド／アップロード停止・診断ビルドのみ。併存三要因（bypassHeatCheck／プロトコルcodeCache／eagerコンパイルpreamble）のうち全関数コンパイルを評価前に強制するpreambleを主因と名指しし、製品仕様として除去する構造修正（遅延コンパイル＋codeCache維持、再追加機械検査付き）を未コミット分として実装中。次は対応表付き再監査→診断ビルド1回でarm64 proof全項目＋x64継続を確認→根本修正閉鎖判断。実機全門未了。
