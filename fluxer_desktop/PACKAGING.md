@@ -104,7 +104,7 @@ pnpm --filter fluxer_desktop package:dir -c.electronDist=/path/to/electron -c.el
 
 The result is in `fluxer_desktop/dist-electron/linux-unpacked/`, or `linux-arm64-unpacked/` on arm64. The executable is `fluxer`.
 
-`package:dir` runs `node scripts/build.mjs` and then `electron-builder --dir`. The build script runs these steps in order.
+`package:dir` (scripts/package-dir.mjs) first builds the native studio engine for the packaged platform/arch (`node scripts/build-studio-engine.mjs --target <rust-target>`, which copies the verified binary into `native/studio-engine/dist-bin/`), then runs `node scripts/build.mjs`, and then `electron-builder --dir`. The build script runs these steps in order.
 
 1. Builds `tools/ci` once without its S3 and HTTP features. Set `FLUXER_CI_BIN` to a prebuilt `fluxer-ci` binary to skip this step, for example when you build it as its own package.
 2. Builds the 11 Linux native modules with cargo and copies each `.node` file into `node_modules`.
