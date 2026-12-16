@@ -64,6 +64,7 @@ import {
 	parseProcStatusSandbox,
 	probeLinuxRendererSandbox,
 	rendererSandboxedFromMetrics,
+	startupProofMissingHops,
 	startupProofSatisfied,
 } from './StartupProof';
 
@@ -303,5 +304,37 @@ describe('armStartupProof (Windows path)', () => {
 		await vi.advanceTimersByTimeAsync(300);
 		expect(fs.existsSync(proofFile)).toBe(true);
 		expect(mockState.proofWindows[0]?.destroyed).toBe(true);
+	});
+
+	it('win32: early stop before rendererConfirmed leaves a diagnostic naming the missing hop', async () => {
+		Object.defineProperty(process, 'platform', {value: 'win32'});
+		vi.useFakeTimers();
+		const proofFile = proofFilePath();
+		mockState.metrics = [{type: 'Tab', sandboxed: false}];
+		armStartupProof({FLUXER_STARTUP_PROOF_FILE: proofFile});
+		fakeMainWindow();
+		mockState.mainWindowReady?.();
+		// rendererConfirmed never lands: no proof, but the diagnostic
+		// must name the stopped hop instead of silence.
+		vi.advanceTimersByTime(61_000);
+		await flushLoad();
+		expect(fs.existsSync(proofFile)).toBe(false);
+		const diagnostic = JSON.parse(
+			fs.readFileSync(`${proofFile}.diagnostic.json`, 'utf8'),
+		) as Record<string, unknown>;
+		expect(diagnostic).toMatchObject({
+			diagnostic: 'fluxer-startup-proof-diagnostic/v1',
+			status: 'expired',
+			platform: 'win32',
+		});
+		expect(diagnostic.missingHops).toContain('rendererConfirmed');
+		expect(diagnostic.missingHops).not.toContain('windowReady');
+		expect(startupProofMissingHops({
+			windowReady: true,
+			rendererConfirmed: true,
+			noSandboxSwitch: false,
+			proofRenderer: true,
+			rendererSandboxed: true,
+		})).toEqual([]);
 	});
 });
