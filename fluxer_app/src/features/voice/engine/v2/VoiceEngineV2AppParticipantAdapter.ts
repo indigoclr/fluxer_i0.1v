@@ -3,7 +3,9 @@
 import assert from 'node:assert/strict';
 import type {LivekitParticipantSnapshot} from '@app/features/voice/engine/VoiceParticipantStateMachine';
 import {
+	isAudioSharePlaceholderVideoPublication,
 	isAudioShareOnlyPublications,
+	isScreenShareVideoSource,
 	type AudioSharePublicationLike,
 } from '@app/features/voice/components/mixer/AudioShareOutput';
 import {asVoiceConnectionQuality, VoiceTrackSource} from '@app/features/voice/engine/VoiceTrackSource';
@@ -51,15 +53,28 @@ function isScreenShareAudioEnabled(participant: Participant): boolean {
 	return false;
 }
 
-/** Audio-only share presenting: live share-audio track, no
- * live video. Display/streaming UI only; isScreenShareEnabled
- * stays the real video share so share controls never confuse
- * the two. Source + liveness decide, never the track name. */
+/** Audio share presenting: live share-audio track plus its
+ * black placeholder video (or legacy audio-only), no live
+ * REAL video. Display/streaming UI only; the snapshot
+ * isScreenShareEnabled stays the real video share so share
+ * controls never confuse the two, even though the
+ * placeholder makes LiveKit's raw flag true. */
 function isAudioShareEnabled(participant: Participant): boolean {
-	if (participant.isScreenShareEnabled) return false;
 	return isAudioShareOnlyPublications(
 		Array.from(participant.trackPublications.values()) as Array<AudioSharePublicationLike>,
 	);
+}
+
+function isRealScreenShareEnabled(participant: Participant): boolean {
+	// Any real ScreenShare publication, muted or not (raw
+	// LiveKit semantics), placeholder excluded.
+	for (const publication of participant.trackPublications.values()) {
+		const like = publication as AudioSharePublicationLike;
+		if (isScreenShareVideoSource(like.source) && !isAudioSharePlaceholderVideoPublication(like)) {
+			return true;
+		}
+	}
+	return false;
 }
 
 function v2TrackSource(source: unknown): string {
@@ -101,7 +116,7 @@ function snapshotFromParticipant(
 		videoTrackSids: Object.freeze([...participant.videoTrackPublications.keys()].sort()),
 		isMicrophoneEnabled: participant.isMicrophoneEnabled,
 		isCameraEnabled: participant.isCameraEnabled,
-		isScreenShareEnabled: participant.isScreenShareEnabled,
+		isScreenShareEnabled: isRealScreenShareEnabled(participant),
 		isScreenShareAudioEnabled: isScreenShareAudioEnabled(participant),
 		isAudioShareEnabled: isAudioShareEnabled(participant),
 		joinedAt: participant.joinedAt ? participant.joinedAt.getTime() : null,
