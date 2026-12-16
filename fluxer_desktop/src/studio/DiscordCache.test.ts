@@ -525,3 +525,66 @@ describe('SerializedLoadGate explicit deadline wall-clock + combined 429 queue',
   await sleep(0);
  });
 });
+
+describe('global 429 (wait + global flag on different nodes, gate-wide not-before)',()=>{
+ it('extraction keeps a nested global flag and x-ratelimit-global header',()=>{
+  // Wait on the outer node, global in the API body underneath:
+  // returning at the first wait used to drop global:true.
+  expect(discordRateLimitInfo({name:'RateLimitError',retryAfter:2500,rawError:{global:true,retry_after:2.5}}))
+   .toEqual({retryAfterMs:2500,global:true});
+  expect(discordRateLimitInfo({status:429,headers:{'retry-after':'3','x-ratelimit-global':'true'}}))
+   .toEqual({retryAfterMs:3000,global:true});
+  expect(discordRateLimitInfo({status:429,rawError:{global:true}}))
+   .toEqual({retryAfterMs:1000,global:true});
+ });
+ type R={ok:boolean;error?:string;transientFailure?:boolean;retryAfterMs?:number;retryAfterGlobal?:boolean};
+ const sleep=(ms:number)=>new Promise((r)=>setTimeout(r,ms));
+ const gate=(over:Partial<ConstructorParameters<typeof SerializedLoadGate<R>>[0]>={})=>new SerializedLoadGate<R>({
+  waiterTimeoutMs:1000,totalDeadlineMs:5000,abandonMs:5000,maxZombies:2,backoffBaseMs:30,backoffMaxMs:90,
+  isTransientFailure:(d)=>d.transientFailure===true,
+  retryAfterMs:(d)=>d.retryAfterMs,
+  retryAfterGlobal:(d)=>d.retryAfterGlobal===true,
+  maxRateLimitWaitMs:500,
+  onTimeout:()=>({ok:false,error:'timeout',transientFailure:true}),
+  onBusy:()=>({ok:false,error:'busy',transientFailure:true}),
+  onAbandoned:()=>({ok:false,error:'abandoned'}),
+  onRateLimited:(ms)=>({ok:false,error:`rate-limited:${ms}`,transientFailure:true,retryAfterMs:ms}),
+  ...over,
+ });
+ it('a global 429 on one key holds every other key, explicit included',async()=>{
+  const g=gate();
+  let calls=0;
+  const limited=async():Promise<R>=>{calls++;return{ok:false,error:'429',transientFailure:true,retryAfterMs:150,retryAfterGlobal:true};};
+  expect((await g.run('c1',true,limited)).error).toBe('429');
+  expect(g.globalRateLimitCount).toBe(1);
+  expect(g.globalRateLimitRemainingMs()).toBeGreaterThan(0);
+  const started=Date.now();
+  const other=g.run('c2',true,async()=>{calls++;return{ok:true};},true);
+  await sleep(40);
+  expect(calls).toBe(1); // other channel not issued inside the global wait
+  expect((await other).ok).toBe(true);
+  expect(Date.now()-started).toBeGreaterThanOrEqual(120);
+  expect(calls).toBe(2);
+ });
+ it('a non-global 429 does not hold other keys',async()=>{
+  const g=gate();
+  const limited=async():Promise<R>=>({ok:false,error:'429',transientFailure:true,retryAfterMs:5000});
+  expect((await g.run('c1',true,limited)).error).toBe('429');
+  expect(g.globalRateLimitCount).toBe(0);
+  const started=Date.now();
+  expect((await g.run('c2',true,async()=>({ok:true}),true)).ok).toBe(true);
+  expect(Date.now()-started).toBeLessThan(200);
+ });
+ it('global wait beyond the bounded queue answers named rate-limit on other keys; abandonAll clears it',async()=>{
+  const g=gate({maxRateLimitWaitMs:100});
+  const limited=async():Promise<R>=>({ok:false,error:'429',transientFailure:true,retryAfterMs:60000,retryAfterGlobal:true});
+  expect((await g.run('c1',true,limited)).error).toBe('429');
+  let calls=0;
+  const other=await g.run('c2',true,async()=>{calls++;return{ok:true};},true);
+  expect(other.error).toMatch(/^rate-limited:/);
+  expect(calls).toBe(0);
+  g.abandonAll();
+  expect(g.globalRateLimitRemainingMs()).toBe(0);
+  expect((await g.run('c2',true,async()=>({ok:true}),true)).ok).toBe(true);
+ });
+});
